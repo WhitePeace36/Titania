@@ -1499,6 +1499,7 @@ static HRESULT WINAPI oss_req(IMFMediaStream *i, IUnknown *tok)
         IMFSample_Release(s);
     } else {
         IMFMediaEventQueue_QueueEventParamVar(o->q, MEEndOfStream, &kGUID_NULL, S_OK, &v);
+        IMFMediaSource_QueueEvent(o->src, MEEndOfPresentation, &kGUID_NULL, S_OK, &v);
     }
     return S_OK;
 }

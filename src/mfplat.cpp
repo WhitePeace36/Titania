@@ -863,7 +863,7 @@ public:
             if (shutdown_) return MF_E_SHUTDOWN;
         }
         tt::IUnknown *o = nullptr;
-        if (result->GetObject(&o) < 0 || !o) return E_INVALIDARG;
+        if (result->GetObject(&o) < 0 || !o) return E_FAIL;
         HRESULT hr = o->QueryInterface(IID_IMFMediaEvent, (void **)ev);
         o->Release();
         return hr;

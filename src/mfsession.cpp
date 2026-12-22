@@ -823,7 +823,7 @@ static std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h, bool *en
         v.push_back(t);
         return v;
     }
-    if (cur_hr == E_FAIL) return v;   /* sink explicitly has no media types to enumerate */
+    if (cur_hr == E_FAIL || cur_hr == (HRESULT)0xC00D6D60 /* MF_E_TRANSFORM_TYPE_NOT_SET */) return v;   /* sink explicitly has no media types to enumerate */
     if (enumerated_out) *enumerated_out = true;
     for (DWORD i = 0; i < 64; i++) {
         t = nullptr;
@@ -2728,7 +2728,9 @@ public:
     int kind;           /* 0 source, 1 stream, 2 stream sink */
     bool stopped = false; /* guarded by anchor->lock */
     bool dead = false;    /* guarded by anchor->lock: no BeginGetEvent pending */
+    bool discarded = false; /* guarded by anchor->lock: session shutting down */
     uint64_t generation = 0; /* guarded by anchor->lock: incremented on park/reuse */
+    std::deque<IMFMediaEvent_ *> parked_events; /* kind==2 sample requests buffered while parked */
     EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k);
     ~EventListener();
     void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; generation++; }
@@ -2745,6 +2747,7 @@ struct Branch {
     ComRef<IMFMediaStream_> stream;
     std::vector<IMFTransform_ *> transforms;
     std::vector<bool> drained;
+    std::vector<bool> mft_waiting_input;
     std::vector<bool> async_mft;
     std::vector<int> mft_need_input;
     std::vector<int> mft_have_output;
@@ -2754,11 +2757,16 @@ struct Branch {
     IMFMediaSink_ *media_sink = nullptr;
     std::deque<IMFSample_ *> queued;   /* source samples not yet consumed */
     int sink_requests = 0, source_pending = 0;
-    bool source_eos = false, marker_sent = false, done = false;
+    bool source_eos = false, marker_sent = false, done = false, failed = false;
+    bool has_markin = false, trim_active = false;
+    LONGLONG trim_pos = 0;
+    IMFSample_ *trim_held = nullptr;
     /* seeks sent to the source whose MEStreamSeeked (or MEStreamStarted) is still to come on the stream's
      * queue: samples and end-of-stream before it belong to the old position. The source's queue (that
      * completes the Start) is separate, so they can arrive after the session restarted the branch. */
     int await_start = 0;
+    bool await_stop = false;
+    bool await_sink_start = false;
     std::deque<IMFSample_ *> early;   /* the new position's samples that came before the Start completed */
     bool early_eos = false;
     void reset()
@@ -2766,11 +2774,14 @@ struct Branch {
         for (auto *s : queued) s->Release();
         for (auto *s : early) s->Release();
         queued.clear(); early.clear();
+        if (trim_held) { trim_held->Release(); trim_held = nullptr; }
+        trim_active = false;
         early_eos = false;
         source_pending = 0;
-        source_eos = marker_sent = done = false;
+        source_eos = marker_sent = done = failed = false;
         for (size_t i = 0; i < drained.size(); i++) {
             drained[i] = false;
+            if (i < mft_waiting_input.size()) mft_waiting_input[i] = false;
             if (i < mft_need_input.size()) mft_need_input[i] = 0;
             if (i < mft_have_output.size()) mft_have_output[i] = 0;
             if (i < mft_drain_done.size()) mft_drain_done[i] = false;
@@ -2801,16 +2812,23 @@ public:
     IMFAttributes_ *attrs_ = nullptr;
     IMFTopoLoader_ *custom_loader_ = nullptr;
     /* the command waiting for its sources */
-    enum Pending { P_NONE, P_START, P_PREROLL, P_PAUSE, P_STOP } pending_ = P_NONE;
+    enum Pending { P_NONE, P_RATE_BEFORE_START, P_SEEK_STOP, P_START, P_PREROLL, P_SINK_START, P_PAUSE, P_STOP } pending_ = P_NONE;
     int pending_count_ = 0;
+    int pending_stream_stops_ = 0;
     int preroll_count_ = 0;
     HRESULT pending_start_status_ = S_OK;
     LONGLONG start_pos_ = 0;
-    bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false, attached_ = false;
+    PROPVARIANT pending_pos_ = {};
+    bool seek_ = false, has_start_pos_ = false, first_start_ = true, ended_ = false, source_eop_ = false;
+    bool attached_ = false, sinks_clocked_ = false, sinks_listening_ = false;
+    bool pending_init_rate_ = false;
+    float pending_init_rate_val_ = 1.0f;
+    BOOL pending_init_thin_ = FALSE;
     float rate_ = 1.0f;
     BOOL thin_ = FALSE;
     struct Command { int op; IMFTopology_ *topo; DWORD flags; PROPVARIANT pos; float rate; BOOL thin; };
-    struct EventItem { EventListener *l; uint64_t ev_gen; IMFMediaEvent_ *e; };
+    struct EventItem { EventListener *l; uint64_t ev_gen; IMFMediaEvent_ *e; uint64_t seq; bool ready; bool shutdown_err; };
+    uint64_t ev_seq_ = 0;
     std::deque<Command> commands_;
     std::deque<EventItem> pending_events_;
     bool draining_ = false;
@@ -2865,7 +2883,7 @@ public:
         clock_->Release();
         attrs_->Release();
         if (custom_loader_) { tt::AppCall app; custom_loader_->Release(); }
-        for (auto &ev : pending_events_) { ev.e->Release(); ev.l->Release(); }
+        for (auto &ev : pending_events_) { if (ev.e) ev.e->Release(); ev.l->Release(); }
         for (auto &c : commands_) { if (c.topo) c.topo->Release(); prop_clear(&c.pos); }
         tt_mf_ifaces::delete_session_ext_state(ext_);
         pthread_cond_destroy(&drain_cond_);
@@ -2895,9 +2913,11 @@ public:
     HRESULT listen(IMFMediaEventGenerator_ *g, int kind)
     {
         for (auto *l : listeners_) if (l->gen == g && l->kind == kind) return S_OK;
-        if (kind == 0 || kind == 2) {
+        if (kind == 0 || kind == 1 || kind == 2) {
             std::vector<EventListener *> drop;
             EventListener *reused = nullptr;
+            uint64_t reused_gen = 0;
+            std::deque<IMFMediaEvent_ *> saved;
             {
                 tt::ScopedLock lk(anchor_->lock);
                 for (size_t i = 0; i < parked_.size(); ) {
@@ -2907,6 +2927,8 @@ public:
                         parked_.erase(parked_.begin() + (long)i);
                         p->stopped = false;
                         p->generation++;
+                        reused_gen = p->generation;
+                        saved.swap(p->parked_events);
                         reused = p;
                         continue;
                     }
@@ -2914,7 +2936,16 @@ public:
                 }
             }
             for (auto *p : drop) p->Release();
-            if (reused) { listeners_.push_back(reused); return S_OK; }
+            if (reused) {
+                listeners_.push_back(reused);
+                if (!saved.empty()) {
+                    for (size_t k = 0; k < saved.size(); k++) reused->AddRef();
+                    tt::ScopedLock lk(lock_);
+                    for (auto *pe : saved)
+                        pending_events_.push_back({ reused, reused_gen, pe, ++ev_seq_, true, false });
+                }
+                return S_OK;
+            }
         }
         EventListener *l = new EventListener(anchor_, g, kind);
         listeners_.push_back(l);
@@ -2942,7 +2973,7 @@ public:
             for (auto *l : listeners_) {
                 l->stopped = true;
                 l->generation++;
-                if ((l->kind == 0 || l->kind == 2) && !l->dead) parked_.push_back(l);
+                if ((l->kind == 0 || l->kind == 1 || l->kind == 2) && !l->dead) parked_.push_back(l);
                 else drop.push_back(l);
             }
             listeners_.clear();
@@ -2959,6 +2990,11 @@ public:
         }
         branches_.clear();
         attached_ = false;
+        sinks_clocked_ = false;
+        sinks_listening_ = false;
+        pending_init_rate_ = false;
+        source_eop_ = false;
+        tt_mf_ifaces::session_ext_set_topology(ext_, nullptr);
         std::vector<ComRef<IMFMediaSource_>> old_sources;
         std::vector<ComRef<IMFMediaSink_>> old_sinks;
         Topology *old_topo = nullptr;
@@ -3028,11 +3064,20 @@ public:
         transforms.swap(all_transforms_);
         teardown();
         std::vector<EventListener *> drop;
+        std::deque<IMFMediaEvent_ *> drop_ev;
         {
             tt::ScopedLock lk(anchor_->lock);
             drop.swap(parked_);
-            for (auto *p : drop) p->stopped = true;
+            for (auto *p : drop) {
+                p->stopped = true;
+                p->discarded = true;
+                while (!p->parked_events.empty()) {
+                    drop_ev.push_back(p->parked_events.front());
+                    p->parked_events.pop_front();
+                }
+            }
         }
+        for (auto *pe : drop_ev) pe->Release();
         for (auto *p : drop) p->Release();
         for (auto &a : acts) {
             tt::AppCall app;
@@ -3088,8 +3133,12 @@ public:
                             }
                         }
                         remember_transform(tr);
+                        static constexpr GUID kMarkIn = { 0x494bbd00, 0xb031, 0x4e38, { 0x97, 0xc4, 0xd5, 0x42, 0x2d, 0xd6, 0x18, 0xdc } };
+                        UINT32 mi = 0;
+                        if (cur->GetUINT32(kMarkIn, &mi) >= 0 && mi) b.has_markin = true;
                         b.transforms.push_back(tr);
                         b.drained.push_back(false);
+                        b.mft_waiting_input.push_back(false);
                         b.async_mft.push_back(is_async);
                         b.mft_need_input.push_back(0);
                         b.mft_have_output.push_back(0);
@@ -3204,6 +3253,7 @@ public:
                 HRESULT hr;
                 { tt::AppCall app; hr = b.stream.get()->RequestSample(nullptr); }
                 if (hr == MF_E_END_OF_STREAM_) { b.source_eos = true; return END; }
+                if (hr == MF_E_MEDIA_SOURCE_WRONGSTATE) return PENDING;
                 if (hr < 0) return FAIL;
                 b.source_pending++;
             }
@@ -3261,68 +3311,73 @@ public:
             return PENDING;
         }
         for (int guard = 0; guard < 100000; guard++) {
-            MFT_OUTPUT_STREAM_INFO_ info = {};
-            { tt::AppCall app; t->GetOutputStreamInfo(0, &info); }
-            MFT_OUTPUT_DATA_BUFFER_ buf = {};
-            if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
-                IMFMediaBuffer_ *mb = nullptr;
-                DWORD align = info.cbSize ? info.cbSize : 1u;
-                DWORD cb = info.cbSize >= 65536u ? info.cbSize : (65536u / align * align);
-                if (!cb) cb = align;
-                if (tt_mf_create_sample(&buf.pSample) < 0 || tt_mf_create_memory_buffer(cb, &mb) < 0) {
-                    if (buf.pSample) buf.pSample->Release();
-                    return FAIL;
-                }
-                buf.pSample->AddBuffer(mb);
-                mb->Release();
-            }
-            DWORD status = 0;
-            HRESULT hr;
-            { tt::AppCall app; hr = t->ProcessOutput(0, 1, &buf, &status); }
-            if (buf.pEvents) { tt::AppCall app; buf.pEvents->Release(); }
-            if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
-            if (buf.pSample) { tt::AppCall app; buf.pSample->Release(); }
-            if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {   /* keep the subtype, take the new geometry */
-                IMFMediaType_ *cur = nullptr, *avail = nullptr;
-                GUID want = {}, sub;
-                IMFMediaTypeHandler_ *h = nullptr;
-                if (level == b.transforms.size()) {
-                    HRESULT hhr;
-                    { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
-                    if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
-                        tt::AppCall app;
-                        if (h->GetCurrentMediaType(&cur) >= 0 && cur) { cur->GetGUID(MF_MT_SUBTYPE, &want); cur->Release(); }
-                    } else if (hhr >= 0) {
-                        if (tt_probe_com_iface(h, 3, true)) { tt::AppCall app; h->Release(); }
-                        h = nullptr;
+            if (!b.mft_waiting_input[level - 1]) {
+                MFT_OUTPUT_STREAM_INFO_ info = {};
+                { tt::AppCall app; t->GetOutputStreamInfo(0, &info); }
+                MFT_OUTPUT_DATA_BUFFER_ buf = {};
+                if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
+                    IMFMediaBuffer_ *mb = nullptr;
+                    DWORD align = info.cbSize ? info.cbSize : 1u;
+                    DWORD cb = info.cbSize >= 65536u ? info.cbSize : (65536u / align * align);
+                    if (!cb) cb = align;
+                    if (tt_mf_create_sample(&buf.pSample) < 0 || tt_mf_create_memory_buffer(cb, &mb) < 0) {
+                        if (buf.pSample) buf.pSample->Release();
+                        return FAIL;
                     }
+                    buf.pSample->AddBuffer(mb);
+                    mb->Release();
                 }
-                bool set = false;
-                for (DWORD i = 0; !set; i++) {
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = t->GetOutputAvailableType(0, i, &avail); }
-                    if (ghr < 0 || !avail) break;
-                    if (avail->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
-                        { tt::AppCall app; set = t->SetOutputType(0, avail, 0) >= 0; }
-                        if (set && h) {
-                            IMFMediaType_ *full = nullptr;
+                DWORD status = 0;
+                HRESULT hr;
+                { tt::AppCall app; hr = t->ProcessOutput(0, 1, &buf, &status); }
+                if (buf.pEvents) { tt::AppCall app; buf.pEvents->Release(); }
+                if (hr >= 0 && buf.pSample) { *out = buf.pSample; return GOT; }
+                if (buf.pSample) { tt::AppCall app; buf.pSample->Release(); }
+                if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {   /* keep the subtype, take the new geometry */
+                    IMFMediaType_ *cur = nullptr, *avail = nullptr;
+                    GUID want = {}, sub;
+                    IMFMediaTypeHandler_ *h = nullptr;
+                    if (level == b.transforms.size()) {
+                        HRESULT hhr;
+                        { tt::AppCall app; hhr = b.sink->GetMediaTypeHandler(&h); }
+                        if (hhr >= 0 && tt_probe_com_iface(h, 9, true)) {
                             tt::AppCall app;
-                            if (t->GetOutputCurrentType(0, &full) >= 0 && full) { h->SetCurrentMediaType(full); full->Release(); }
+                            if (h->GetCurrentMediaType(&cur) >= 0 && cur) { cur->GetGUID(MF_MT_SUBTYPE, &want); cur->Release(); }
+                        } else if (hhr >= 0) {
+                            if (tt_probe_com_iface(h, 3, true)) { tt::AppCall app; h->Release(); }
+                            h = nullptr;
                         }
                     }
-                    { tt::AppCall app; avail->Release(); }
+                    bool set = false;
+                    for (DWORD i = 0; !set; i++) {
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = t->GetOutputAvailableType(0, i, &avail); }
+                        if (ghr < 0 || !avail) break;
+                        if (avail->GetGUID(MF_MT_SUBTYPE, &sub) >= 0 && (guid_eq(sub, want) || guid_eq(want, GUID{}))) {
+                            { tt::AppCall app; set = t->SetOutputType(0, avail, 0) >= 0; }
+                            if (set && h) {
+                                IMFMediaType_ *full = nullptr;
+                                tt::AppCall app;
+                                if (t->GetOutputCurrentType(0, &full) >= 0 && full) { h->SetCurrentMediaType(full); full->Release(); }
+                            }
+                        }
+                        { tt::AppCall app; avail->Release(); }
+                    }
+                    if (h) { tt::AppCall app; h->Release(); }
+                    if (!set) return FAIL;
+                    continue;
                 }
-                if (h) { tt::AppCall app; h->Release(); }
-                if (!set) return FAIL;
-                continue;
+                if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return FAIL;
+                b.mft_waiting_input[level - 1] = true;
             }
-            if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return FAIL;
             if (b.drained[level - 1]) return END;
             IMFSample_ *in = nullptr;
             Pull p = pull(b, level - 1, &in);
             if (p == GOT) {
+                HRESULT hr;
                 { tt::AppCall app; hr = t->ProcessInput(0, in, 0); in->Release(); }
                 if (hr < 0 && hr != MF_E_NOTACCEPTING) return FAIL;
+                b.mft_waiting_input[level - 1] = false;
                 continue;
             }
             if (p == END) {
@@ -3332,6 +3387,7 @@ public:
                     t->ProcessMessage(1 /* COMMAND_DRAIN */, 0);
                 }
                 b.drained[level - 1] = true;
+                b.mft_waiting_input[level - 1] = false;
                 continue;
             }
             return p;
@@ -3340,17 +3396,49 @@ public:
     }
     void pump(Branch &b)
     {
+        if (pending_ != P_NONE && pending_ != P_PREROLL && pending_ != P_SINK_START &&
+            !(pending_ == P_SEEK_STOP && b.source_eos)) return;
         if (exec_state_ != STARTED && exec_state_ != PAUSED && pending_ != P_PREROLL) return;
         while (b.sink_requests > 0 && !b.marker_sent) {
             IMFSample_ *s = nullptr;
             Pull p = pull(b, b.transforms.size(), &s);
             if (p == GOT) {
+                if (b.trim_active) {
+                    LONGLONG st = 0, sd = 0;
+                    if (s->GetSampleTime(&st) >= 0) {
+                        if (st >= b.trim_pos) {
+                            if (b.trim_held) { b.trim_held->Release(); b.trim_held = nullptr; }
+                            b.trim_active = false;
+                        } else if (s->GetSampleDuration(&sd) >= 0 && sd > 0) {
+                            if (st + sd <= b.trim_pos) {
+                                if (b.trim_held) b.trim_held->Release();
+                                b.trim_held = s;
+                                continue;
+                            }
+                            if (b.trim_held) { b.trim_held->Release(); b.trim_held = nullptr; }
+                            s->SetSampleTime(b.trim_pos);
+                            s->SetSampleDuration((st + sd) - b.trim_pos);
+                            b.trim_active = false;
+                        }
+                    }
+                }
                 b.sink_requests--;
                 { tt::AppCall app; b.sink->ProcessSample(s); s->Release(); }
                 continue;
             }
+            if (p == END && b.trim_active && b.trim_held) {
+                IMFSample_ *last = b.trim_held;
+                b.trim_held = nullptr;
+                b.trim_active = false;
+                b.sink_requests--;
+                { tt::AppCall app; b.sink->ProcessSample(last); last->Release(); }
+                continue;
+            }
             if (p == END || p == FAIL) {
-                if (p == FAIL) TT_TRACE("mf: media session: a branch failed, ending it\n");
+                if (p == FAIL) {
+                    TT_TRACE("mf: media session: a branch failed, ending it\n");
+                    b.failed = true;
+                }
                 b.marker_sent = true;
                 { tt::AppCall app; b.sink->PlaceMarker(MFSTREAMSINK_MARKER_ENDOFSEGMENT, nullptr, nullptr); }
             }
@@ -3359,9 +3447,15 @@ public:
     }
     void check_end()
     {
-        if (ended_ || exec_state_ != STARTED || branches_.empty()) return;
-        for (auto &b : branches_) if (!b.done) return;
+        if (ended_ || exec_state_ != STARTED || pending_ != P_NONE || branches_.empty()) return;
+        bool any_failed = false;
+        for (auto &b : branches_) {
+            if (!b.done) return;
+            if (b.failed) any_failed = true;
+        }
+        if (!source_eop_ && !any_failed) return;
         ended_ = true;
+        source_eop_ = false;
         session_event(MEEndOfPresentation, S_OK);
         topology_status(MF_TOPOSTATUS_ENDED);
         clock_->Stop();
@@ -3377,20 +3471,55 @@ public:
     }
 
     /* ---- events from sources, streams, sinks ---- */
-    void on_event(EventListener *l, uint64_t ev_gen, IMFMediaEvent_ *e)
+    /* Reserve a FIFO slot before BeginGetEvent re-arms so the re-arm always completes before
+     * drain() dispatches this event, while keeping multi-event order strictly FIFO. */
+    uint64_t reserve_event(EventListener *l, uint64_t ev_gen)
     {
         l->AddRef();
-        e->AddRef();
+        uint64_t seq = 0;
+        {
+            tt::ScopedLock lk(lock_);
+            if (state_ != SHUTDOWN && !shutdown_requested_ && !l->is_stopped_or_stale(ev_gen)) {
+                seq = ++ev_seq_;
+                pending_events_.push_back({ l, ev_gen, nullptr, seq, false, false });
+            }
+        }
+        if (!seq) l->Release();
+        return seq;
+    }
+    void publish_event(uint64_t seq, IMFMediaEvent_ *e)
+    {
+        if (!seq) return;
+        if (e) e->AddRef();
+        bool kick = false, found = false;
+        {
+            tt::ScopedLock lk(lock_);
+            for (auto &it : pending_events_) {
+                if (it.seq == seq) {
+                    it.e = e;
+                    it.ready = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (found && state_ != SHUTDOWN && !shutdown_requested_) kick = claim_drain_locked();
+        }
+        if (!found && e) e->Release();
+        if (kick) tt_mf_queue_work(run_drain, this);
+    }
+    void post_listener_shutdown(EventListener *l, uint64_t ev_gen)
+    {
+        l->AddRef();
         bool drop = false, kick = false;
         {
             tt::ScopedLock lk(lock_);
             if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stopped_or_stale(ev_gen)) drop = true;
             else {
-                pending_events_.push_back({ l, ev_gen, e });
+                pending_events_.push_back({ l, ev_gen, nullptr, ++ev_seq_, true, true });
                 kick = claim_drain_locked();
             }
         }
-        if (drop) { e->Release(); l->Release(); }
+        if (drop) l->Release();
         else if (kick) tt_mf_queue_work(run_drain, this);
     }
     void handle_event(EventListener *l, uint64_t ev_gen, IMFMediaEvent_ *e)
@@ -3417,12 +3546,20 @@ public:
             if (!new_stream || !stream_src) break;
             for (auto &b : branches_) {
                 if (b.stream_id != stream_id || stream_src != b.source) continue;
-                if (b.stream.get() == new_stream.get()) continue;
-                b.stream = new_stream;
-                if (type == MENewStream) listen(new_stream.get(), 1);
+                bool changed = (b.stream.get() != new_stream.get());
+                if (changed) b.stream = new_stream;
+                if (type == MENewStream || changed) listen(new_stream.get(), 1);
             }
             break;
         }
+        case 217 /* MESourceRateChanged */:
+            if (l->kind == 0 && pending_ == P_RATE_BEFORE_START && --pending_count_ <= 0) {
+                pending_ = P_NONE;
+                attach_sink_clocks();
+                clock_->set_rate(pending_init_rate_val_);
+                start_sources(pending_pos_);
+            }
+            break;
         case MESourceStarted: case MESourceSeeked:
             if (l->kind == 0 && pending_ == P_START && --pending_count_ <= 0) complete_pending(status);
             break;
@@ -3431,12 +3568,33 @@ public:
             break;
         case MESourceStopped:
             if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
+            else if (l->kind == 0 && pending_ == P_SEEK_STOP) {
+                if (pending_count_ > 0) pending_count_--;
+                if (pending_count_ <= 0 && pending_stream_stops_ <= 0) complete_pending(status);
+            }
+            break;
+        case MEEndOfPresentation:
+            if (l->kind == 0 && pending_ != P_SEEK_STOP && pending_ != P_STOP &&
+                (pending_ == P_PREROLL || pending_ == P_SINK_START || pending_ == P_START ||
+                 exec_state_ == STARTED || exec_state_ == PAUSED)) {
+                source_eop_ = true;
+                check_end();
+            }
             break;
         case MEStreamStarted: case MEStreamSeeked:
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && b.await_start) b.await_start--;
             break;
         case MEStreamStopped:   /* everything before it on the queue is gone: a start event a source skipped is owed no more */
-            for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen) b.await_start = 0;
+            for (auto &b : branches_) {
+                if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen) {
+                    b.await_start = 0;
+                    if (pending_ == P_SEEK_STOP && b.await_stop) {
+                        b.await_stop = false;
+                        if (pending_stream_stops_ > 0) pending_stream_stops_--;
+                    }
+                }
+            }
+            if (pending_ == P_SEEK_STOP && pending_count_ <= 0 && pending_stream_stops_ <= 0) complete_pending(S_OK);
             break;
         case MEMediaSample: {
             Branch *b = nullptr;
@@ -3450,6 +3608,7 @@ public:
                 if (b->source_pending) b->source_pending--;
                 b->queued.push_back(s);
                 pump(*b);
+                if (pending_ == P_SINK_START && pending_count_ <= 0) maybe_emit_session_started();
             } else if (s) s->Release();
             break;
         }
@@ -3457,6 +3616,19 @@ public:
             if (exec_state_ == STOPPED && pending_ != P_START && pending_ != P_PREROLL) break;   /* from before a Stop */
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ == P_START) b.early_eos = true;
             for (auto &b : branches_) if (static_cast<IMFMediaEventGenerator_ *>(b.stream.get()) == l->gen && !b.await_start && pending_ != P_START) { b.source_eos = true; b.source_pending = 0; pump(b); }
+            if (pending_ == P_SINK_START && pending_count_ <= 0) maybe_emit_session_started();
+            break;
+        }
+        case MEStreamSinkStarted: {
+            if (l->kind == 2 && pending_ == P_SINK_START) {
+                for (auto &b : branches_) {
+                    if (static_cast<IMFMediaEventGenerator_ *>(b.sink) == l->gen && b.await_sink_start) {
+                        b.await_sink_start = false;
+                        if (pending_count_ > 0) pending_count_--;
+                    }
+                }
+                if (pending_count_ <= 0) maybe_emit_session_started();
+            }
             break;
         }
         case MEStreamSinkRequestSample: {
@@ -3560,6 +3732,11 @@ public:
     }
     void finish_shutdown_unlocked()
     {
+        {
+            tt::ScopedLock lk(anchor_->lock);
+            for (auto *l : listeners_) { l->stopped = true; l->discarded = true; l->generation++; }
+            for (auto *p : parked_) { p->stopped = true; p->discarded = true; p->generation++; }
+        }
         if (exec_state_ == STARTED || exec_state_ == PAUSED) {
             clock_->Stop();
             for (const auto &s : sources_) s.get()->Stop();
@@ -3576,7 +3753,7 @@ public:
             drain_tid_set_ = true;
         }
         for (;;) {
-            EventItem ev = { nullptr, 0, nullptr };
+            EventItem ev = { nullptr, 0, nullptr, 0, false, false };
             Command cmd = {};
             bool have_ev = false, have_cmd = false, do_shutdown = false;
             {
@@ -3589,11 +3766,11 @@ public:
                         pthread_cond_broadcast(&drain_cond_);
                         return;
                     }
-                } else if (!pending_events_.empty()) {
+                } else if (!pending_events_.empty() && pending_events_.front().ready) {
                     ev = pending_events_.front();
                     pending_events_.pop_front();
                     have_ev = true;
-                } else if (pending_ == P_NONE && !commands_.empty()) {
+                } else if (pending_events_.empty() && pending_ == P_NONE && !commands_.empty()) {
                     cmd = commands_.front();
                     commands_.pop_front();
                     have_cmd = true;
@@ -3617,13 +3794,23 @@ public:
                     drain_tid_set_ = false;
                     pthread_cond_broadcast(&drain_cond_);
                 }
-                for (auto &x : leftover_ev) { x.e->Release(); x.l->Release(); }
+                for (auto &x : leftover_ev) { if (x.e) x.e->Release(); x.l->Release(); }
                 for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
                 return;
             }
             if (have_ev) {
-                handle_event(ev.l, ev.ev_gen, ev.e);
-                ev.e->Release();
+                if (ev.shutdown_err) {
+                    if (pending_ == P_SEEK_STOP || pending_ == P_START) {
+                        pending_ = P_NONE;
+                        pending_count_ = 0;
+                        pending_stream_stops_ = 0;
+                        for (auto &b : branches_) b.await_stop = false;
+                        session_event(MESessionStarted, seek_ ? S_OK : MF_E_INVALIDREQUEST);
+                    }
+                } else if (ev.e) {
+                    handle_event(ev.l, ev.ev_gen, ev.e);
+                    ev.e->Release();
+                }
                 ev.l->Release();
             } else if (have_cmd) {
                 execute(cmd);
@@ -3632,11 +3819,62 @@ public:
             }
         }
     }
-    void finish_start(HRESULT status)
+    void attach_sink_clocks()
     {
-        set_exec_state(STARTED);
-        ended_ = false;
-        clock_->Start(has_start_pos_ || seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
+        for (const auto &k : sinks_) {
+            IMFPresentationClock_ *cur_clk = nullptr;
+            HRESULT ghr;
+            { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
+            if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) {
+                tt::AppCall app;
+                cur_clk->Release();
+            } else {
+                cur_clk = nullptr;
+            }
+            if (!sinks_clocked_) {
+                tt::AppCall app;
+                k.get()->SetPresentationClock(clock_);
+            }
+        }
+        sinks_clocked_ = true;
+    }
+    void query_sink_counts()
+    {
+        for (const auto &k : sinks_) {
+            DWORD scnt = 0;
+            { tt::AppCall app; k.get()->GetStreamSinkCount(&scnt); }
+        }
+    }
+    void start_sources(const PROPVARIANT &pos)
+    {
+        pending_ = P_START;
+        pending_count_ = (int)sources_.size();
+        for (const auto &s : sources_) {
+            IMFPresentationDescriptor_ *pd = nullptr;
+            for (auto &b : branches_) if (b.source == s.get() && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
+            static const GUID null_fmt = {};
+            HRESULT hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
+            if (pd) { tt::AppCall app; hr = s.get()->Start(pd, &null_fmt, &pos); pd->Release(); }
+            if (hr < 0) {
+                pending_ = P_NONE;
+                if (hr == MF_E_SHUTDOWN) hr = seek_ ? S_OK : MF_E_INVALIDREQUEST;
+                session_event(MESessionStarted, hr);
+                return;
+            }
+            /* a seek, or a restart after Stop, can leave old samples queued (events queue in pending_events_ until drain resumes) */
+            for (auto &b : branches_) if (b.source == s.get() && (seek_ || (exec_state_ == STOPPED && b.stream))) b.await_start++;
+        }
+        if (!sinks_listening_) {
+            for (auto &b : branches_) {
+                listen(b.sink, 2);
+                for (auto &eg : b.mft_evgen) if (eg) listen(eg.get(), 3);
+            }
+            sinks_listening_ = true;
+        }
+    }
+    void emit_session_started(HRESULT status)
+    {
+        pending_ = P_NONE;
         first_start_ = false;
         IMFMediaEvent_ *e;
         static const GUID null = {};
@@ -3645,29 +3883,89 @@ public:
         queue_->QueueEvent(e);
         e->Release();
         for (auto &b : branches_) pump(b);
+        check_end();
+    }
+    void maybe_emit_session_started()
+    {
+        if (pending_ != P_SINK_START || pending_count_ > 0) return;
+        if (first_start_ && rate_ == 0.0f) {
+            for (auto &b : branches_) {
+                if (b.sink_requests > 0 && b.source_pending > 0 && !b.source_eos) return;
+            }
+        }
+        emit_session_started(pending_start_status_);
+    }
+    void finish_start(HRESULT status)
+    {
+        set_exec_state(STARTED);
+        ended_ = false;
+        int sink_wait = 0;
+        if (status >= 0) {
+            for (auto &b : branches_) {
+                b.await_sink_start = false;
+                if (b.media_sink) {
+                    IMFClockStateSink_ *cs = nullptr;
+                    HRESULT qhr;
+                    { tt::AppCall app; qhr = b.media_sink->QueryInterface(IID_IMFClockStateSink, (void **)&cs); }
+                    if (qhr >= 0 && tt_probe_com_iface(cs, 8, true)) {
+                        b.await_sink_start = true;
+                        sink_wait++;
+                        { tt::AppCall app; cs->Release(); }
+                    } else if (qhr >= 0 && tt_probe_com_iface(cs, 3, true)) {
+                        tt::AppCall app; cs->Release();
+                    }
+                }
+            }
+        }
+        if (sink_wait > 0) {
+            pending_ = P_SINK_START;
+            pending_count_ = sink_wait;
+            pending_start_status_ = status;
+        }
+        clock_->Start(has_start_pos_ || seek_ || first_start_ ? start_pos_ : PRESENTATION_CURRENT_POSITION);
+        for (auto &b : branches_) pump(b);
+        if (sink_wait == 0) emit_session_started(status);
     }
     void complete_pending(HRESULT status)
     {
         Pending p = pending_;
         pending_ = P_NONE;
+        if (p == P_SEEK_STOP) {
+            for (auto &b : branches_) {
+                for (auto *t : b.transforms) { tt::AppCall app; t->ProcessMessage(0 /* COMMAND_FLUSH */, 0); }
+            }
+            start_sources(pending_pos_);
+            return;
+        }
         if (p == P_START) {
+            if (!sinks_clocked_) attach_sink_clocks();
+            else {
+                for (const auto &k : sinks_) {
+                    IMFPresentationClock_ *cur_clk = nullptr;
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
+                    if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) { tt::AppCall app; cur_clk->Release(); }
+                }
+            }
             for (auto &b : branches_) {
                 std::deque<IMFSample_ *> early;
                 early.swap(b.early);
                 bool eos = b.early_eos;
                 b.early_eos = false;
-                if (seek_) {
-                    for (auto *t : b.transforms) t->ProcessMessage(0 /* COMMAND_FLUSH */, 0);
-                    b.sink->Flush();
-                    b.reset();
-                }
+                if (seek_) b.reset();
+                b.trim_pos = start_pos_;
+                b.trim_active = b.has_markin && has_start_pos_ && start_pos_ > 0;
                 for (auto *x : early) { b.queued.push_back(x); if (b.source_pending) b.source_pending--; }
                 if (eos) { b.source_eos = true; b.source_pending = 0; }
+                if (seek_) {
+                    { tt::AppCall app; b.sink->Flush(); }
+                }
             }
             if (first_start_) {
-                for (auto &b : branches_) for (auto *t : b.transforms) t->ProcessMessage(0x10000003 /* NOTIFY_START_OF_STREAM */, 0);
+                for (auto &b : branches_) for (auto *t : b.transforms) { tt::AppCall app; t->ProcessMessage(0x10000003 /* NOTIFY_START_OF_STREAM */, 0); }
                 topology_status(MF_TOPOSTATUS_STARTED_SOURCE);
             }
+            query_sink_counts();
             if (first_start_ && rate_ != 0.0f && status >= 0) {
                 int pr_cnt = 0;
                 for (const auto &k : sinks_) {
@@ -3707,6 +4005,7 @@ public:
                 b.reset();
                 b.sink_requests = 0;
             }
+            source_eop_ = false;
             first_start_ = true;
             session_event(MESessionStopped, status);
         }
@@ -3759,6 +4058,7 @@ public:
                 teardown();
                 t->AddRef();
                 { tt::ScopedLock lk(lock_); topo_ = t; }
+                tt_mf_ifaces::session_ext_set_topology(ext_, t);
                 hr = build(t);
                 if (hr < 0) teardown();
             }
@@ -3787,6 +4087,8 @@ public:
             has_start_pos_ = has_pos;
             seek_ = has_pos && (exec_state_ == STARTED || exec_state_ == PAUSED);
             start_pos_ = has_pos ? c.pos.hVal : 0;
+            pending_pos_.vt = c.pos.vt;
+            pending_pos_.hVal = c.pos.hVal;
             if (!attached_) {
                 /* Deselect any streams in each source's PresentationDescriptor not present in topology branches */
                 for (const auto &s : sources_) {
@@ -3814,31 +4116,41 @@ public:
                 }
                 for (const auto &s : sources_) {
                     HRESULT lhr = listen(s.get(), 0);
-                    if (lhr < 0) { session_event(MESessionStarted, lhr); return; }
-                }
-                for (const auto &k : sinks_) {
-                    IMFPresentationClock_ *cur_clk = nullptr;
-                    HRESULT ghr;
-                    { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
-                    if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) {
-                        tt::AppCall app;
-                        cur_clk->Release();
-                    } else {
-                        cur_clk = nullptr;
+                    if (lhr < 0) {
+                        if (lhr == MF_E_SHUTDOWN) lhr = MF_E_INVALIDREQUEST;
+                        session_event(MESessionStarted, lhr);
+                        return;
                     }
-                    if (cur_clk != static_cast<IMFPresentationClock_ *>(clock_)) {
-                        tt::AppCall app;
-                        k.get()->SetPresentationClock(clock_);
-                    }
-                    DWORD scnt = 0;
-                    { tt::AppCall app; k.get()->GetStreamSinkCount(&scnt); }
-                }
-                for (auto &b : branches_) {
-                    listen(b.sink, 2);
-                    for (auto &eg : b.mft_evgen) if (eg) listen(eg.get(), 3);
                 }
                 attached_ = true;
-            } else {
+                if (pending_init_rate_) {
+                    pending_init_rate_ = false;
+                    int rate_wait = 0;
+                    for (const auto &s : sources_) {
+                        IMFGetService_ *gs = nullptr;
+                        HRESULT ghr;
+                        { tt::AppCall app; ghr = s.get()->QueryInterface(IID_IMFGetService, (void **)&gs); }
+                        if (ghr >= 0 && tt_probe_com_iface(gs, 4, true)) {
+                            IMFRateControl_ *rc = nullptr;
+                            { tt::AppCall app; ghr = gs->GetService(MF_RATE_CONTROL_SERVICE, IID_IMFRateControl, (void **)&rc); }
+                            { tt::AppCall app; gs->Release(); }
+                            if (ghr >= 0 && tt_probe_com_iface(rc, 5, true)) {
+                                HRESULT rhr;
+                                { tt::AppCall app; rhr = rc->SetRate(pending_init_thin_, pending_init_rate_val_); rc->Release(); }
+                                if (rhr >= 0) rate_wait++;
+                            } else if (ghr >= 0 && tt_probe_com_iface(rc, 3, true)) { tt::AppCall app; rc->Release(); }
+                        } else if (ghr >= 0 && tt_probe_com_iface(gs, 3, true)) { tt::AppCall app; gs->Release(); }
+                    }
+                    if (rate_wait > 0) {
+                        pending_ = P_RATE_BEFORE_START;
+                        pending_count_ = rate_wait;
+                        break;
+                    }
+                    attach_sink_clocks();
+                    clock_->set_rate(pending_init_rate_val_);
+                }
+            }
+            if (exec_state_ == STARTED && !has_pos) {
                 for (const auto &k : sinks_) {
                     IMFPresentationClock_ *cur_clk = nullptr;
                     HRESULT ghr;
@@ -3847,20 +4159,44 @@ public:
                     DWORD scnt = 0;
                     { tt::AppCall app; k.get()->GetStreamSinkCount(&scnt); }
                 }
+                session_event(MESessionStarted, S_OK);
+                break;
             }
-            if (exec_state_ == STARTED && !has_pos) { session_event(MESessionStarted, S_OK); break; }
-            pending_ = P_START;
-            pending_count_ = (int)sources_.size();
-            for (const auto &s : sources_) {
-                IMFPresentationDescriptor_ *pd = nullptr;
-                for (auto &b : branches_) if (b.source == s.get() && !pd) b.source_node->GetUnknown(MF_TOPONODE_PRESENTATION_DESCRIPTOR, IID_IMFPresentationDescriptor, (void **)&pd);
-                static const GUID null_fmt = {};
-                HRESULT hr = MF_E_TOPO_MISSING_PRESENTATION_DESCRIPTOR;
-                if (pd) { tt::AppCall app; hr = s.get()->Start(pd, &null_fmt, &c.pos); pd->Release(); }
-                if (hr < 0) { pending_ = P_NONE; session_event(MESessionStarted, hr); return; }
-                /* a seek, or a restart after Stop, can leave old samples queued (events queue in pending_events_ until drain resumes) */
-                for (auto &b : branches_) if (b.source == s.get() && (seek_ || (exec_state_ == STOPPED && b.stream))) b.await_start++;
+            if (has_pos || exec_state_ == STOPPED || first_start_) source_eop_ = false;
+            if (seek_) {
+                pending_ = P_SEEK_STOP;
+                pending_count_ = (int)sources_.size();
+                pending_stream_stops_ = 0;
+                for (auto &b : branches_) {
+                    b.await_stop = (bool)b.stream;
+                    if (b.await_stop) pending_stream_stops_++;
+                }
+                bool any_shutdown = false;
+                for (const auto &s : sources_) {
+                    HRESULT shr;
+                    { tt::AppCall app; shr = s.get()->Stop(); }
+                    if (shr < 0) {
+                        if (shr == MF_E_SHUTDOWN) any_shutdown = true;
+                        pending_count_--;
+                        for (auto &b : branches_) {
+                            if (b.source == s.get() && b.await_stop) {
+                                b.await_stop = false;
+                                if (pending_stream_stops_ > 0) pending_stream_stops_--;
+                            }
+                        }
+                    }
+                }
+                if (pending_count_ <= 0 && pending_stream_stops_ <= 0) {
+                    if (any_shutdown) {
+                        pending_ = P_NONE;
+                        session_event(MESessionStarted, S_OK);
+                    } else {
+                        complete_pending(S_OK);
+                    }
+                }
+                break;
             }
+            start_sources(pending_pos_);
             break;
         }
         case C_PAUSE: {
@@ -3884,7 +4220,15 @@ public:
             break;
         }
         case C_CLOSE: {
-            if (exec_state_ == STARTED || exec_state_ == PAUSED) { clock_->Stop(); for (const auto &s : sources_) s.get()->Stop(); }
+            HRESULT close_hr = S_OK;
+            if (exec_state_ == STARTED || exec_state_ == PAUSED) {
+                clock_->Stop();
+                for (const auto &s : sources_) {
+                    HRESULT shr;
+                    { tt::AppCall app; shr = s.get()->Stop(); }
+                    if (shr == MF_E_SHUTDOWN && close_hr >= 0) close_hr = shr;
+                }
+            }
             std::vector<ComRef<IMFActivate_>> close_acts;
             std::vector<ComRef<IMFMediaSink_>> close_sinks;
             close_acts.swap(cur_acts_);
@@ -3896,7 +4240,7 @@ public:
             }
             for (auto &k : close_sinks) { tt::AppCall app; k.get()->Shutdown(); }
             set_exec_state(CLOSED);
-            session_event(MESessionClosed, S_OK);
+            session_event(MESessionClosed, close_hr);
             break;
         }
         case C_CLEAR:
@@ -3904,6 +4248,14 @@ public:
             break;
         case C_RATE: {
             if (topo_) {
+                if (exec_state_ == STARTED && c.rate == 0.0f) break;
+                if (!attached_ && !c.thin && c.rate == 0.0f) {
+                    pending_init_rate_ = true;
+                    pending_init_rate_val_ = c.rate;
+                    pending_init_thin_ = c.thin;
+                    { tt::ScopedLock lk(lock_); rate_ = c.rate; thin_ = c.thin; }
+                    break;
+                }
                 HRESULT rhr = S_OK;
                 for (const auto &s : sources_) {
                     IMFGetService_ *gs = nullptr;
@@ -4065,7 +4417,7 @@ public:
                 drain_tid_set_ = false;
                 pthread_cond_broadcast(&drain_cond_);
             }
-            for (auto &x : leftover_ev) { x.e->Release(); x.l->Release(); }
+            for (auto &x : leftover_ev) { if (x.e) x.e->Release(); x.l->Release(); }
             for (auto &x : leftover_cmd) { if (x.topo) x.topo->Release(); prop_clear(&x.pos); }
         } else if (wait_drain) {
             tt::ScopedLock l(lock_);
@@ -4123,6 +4475,8 @@ EventListener::EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k
 }
 EventListener::~EventListener()
 {
+    for (auto *pe : parked_events) pe->Release();
+    parked_events.clear();
     gen->Release();
     anchor->release();
 }
@@ -4132,33 +4486,57 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
     IMFMediaEvent_ *e = nullptr;
     HRESULT hr = gen->EndGetEvent(r, &e);
     if (hr >= 0 && e) {
+        MediaEventType et = 0;
+        e->GetType(&et);
         Session *s = nullptr;
         uint64_t ev_gen = 0;
+        bool parked_keep = false;
+        e->AddRef();
         {
             tt::ScopedLock lk(anchor->lock);
             if (!stopped && anchor->session && anchor->session->try_addref()) {
                 s = anchor->session;
                 ev_gen = generation;
-            } else { stopped = true; dead = true; }
+            } else if (stopped && !discarded && kind == 2 && et == MEStreamSinkRequestSample && anchor->session && parked_events.size() < 64) {
+                parked_events.push_back(e);
+                parked_keep = true;
+            } else {
+                stopped = true;
+                dead = true;
+            }
         }
-        if (s) {
-            s->on_event(this, ev_gen, e);
-            s->Release();
-        }
-        e->Release();
+        if (!parked_keep) e->Release();
+        uint64_t seq = s ? s->reserve_event(this, ev_gen) : 0;
         bool rearm = false;
         {
             tt::ScopedLock lk(anchor->lock);
-            rearm = !stopped && !dead;
+            rearm = (!stopped || parked_keep) && !dead && !discarded;
             if (!rearm) dead = true;
         }
         if (rearm && gen->BeginGetEvent(this, nullptr) < 0) {
             tt::ScopedLock lk(anchor->lock);
             stopped = true; dead = true;
         }
+        if (s) {
+            s->publish_event(seq, e);
+            s->Release();
+        }
+        e->Release();
     } else {
-        tt::ScopedLock lk(anchor->lock);
-        stopped = true; dead = true;
+        Session *s = nullptr;
+        uint64_t ev_gen = 0;
+        {
+            tt::ScopedLock lk(anchor->lock);
+            if (!stopped && (kind == 0 || kind == 1) && hr == MF_E_SHUTDOWN && anchor->session && anchor->session->try_addref()) {
+                s = anchor->session;
+                ev_gen = generation;
+            }
+            stopped = true; dead = true;
+        }
+        if (s) {
+            s->post_listener_shutdown(this, ev_gen);
+            s->Release();
+        }
     }
     Release();
     return S_OK;

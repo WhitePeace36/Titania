@@ -373,9 +373,42 @@ public:
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
 
-    LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 per presenter/timer) */
+    LONG app_refs_ = 1, int_refs_ = 1;   /* external COM refs; internal refs (+1 while app_refs_ > 0, +1 per presenter/timer/stream) */
+    ULONG stream_refs_ = 0;              /* external COM refs on stream_/type_handler_ (guarded by lock_) */
+    bool stream_holds_app_ = false;      /* stream_ holds 1 app_ref_ on Sink until Shutdown() or stream_refs_==0 */
     void ref() { __atomic_add_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL); }
     void unref() { if (!__atomic_sub_fetch(&int_refs_, 1, __ATOMIC_ACQ_REL)) delete this; }
+    ULONG stream_addref_locked()
+    {
+        ref();
+        ULONG r = ++stream_refs_;
+        if (r == 1 && !shutdown_ && !stream_holds_app_) {
+            AddRef();
+            stream_holds_app_ = true;
+        }
+        return r;
+    }
+    ULONG stream_addref()
+    {
+        tt::ScopedLock l(lock_);
+        return stream_addref_locked();
+    }
+    ULONG stream_release()
+    {
+        bool drop_app = false;
+        ULONG r = 0;
+        {
+            tt::ScopedLock l(lock_);
+            r = --stream_refs_;
+            if (r == 0 && stream_holds_app_) {
+                stream_holds_app_ = false;
+                drop_app = true;
+            }
+        }
+        if (drop_app) Release();
+        unref();
+        return r;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -631,7 +664,7 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (i) return MF_E_INVALIDINDEX;
-            AddRef();
+            stream_addref_locked();
         }
         *out = &stream_;
         return S_OK;
@@ -644,7 +677,7 @@ public:
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             if (id) return MF_E_INVALIDSTREAMNUMBER;
-            AddRef();
+            stream_addref_locked();
         }
         *out = &stream_;
         return S_OK;
@@ -710,10 +743,13 @@ public:
         ComRef<tt::IUnknown> k;
         ComRef<IMFMediaType_> old_cur;
         std::deque<Item> dropped;
+        bool drop_stream_app = false;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             shutdown_ = true;
+            drop_stream_app = stream_holds_app_;
+            stream_holds_app_ = false;
             old_cur.swap(current_);
             dropped = std::move(items_);
             clock.swap(clock_);
@@ -740,13 +776,14 @@ public:
         if (clock) { clock.get()->RemoveClockStateSink(&clock_sink_); clock.reset(); }
         r_->shutdown();
         old_cur.reset();
+        if (drop_stream_app) Release();
         return S_OK;
     }
 };
 
 HRESULT WINAPI TypeHandler::QueryInterface(const GUID &iid, void **out) { return sink->stream_.QueryInterface(iid, out); }
-ULONG WINAPI TypeHandler::AddRef() { return sink->AddRef(); }
-ULONG WINAPI TypeHandler::Release() { return sink->Release(); }
+ULONG WINAPI TypeHandler::AddRef() { return sink->stream_addref(); }
+ULONG WINAPI TypeHandler::Release() { return sink->stream_release(); }
 HRESULT WINAPI TypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest)
 {
     if (closest && !tt_mem_writable(closest, sizeof(*closest))) return E_POINTER;
@@ -963,8 +1000,8 @@ HRESULT WINAPI StreamSink::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IMFGetService) return sink->QueryInterface(*piid, out);
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
-ULONG WINAPI StreamSink::AddRef() { return sink->AddRef(); }
-ULONG WINAPI StreamSink::Release() { return sink->Release(); }
+ULONG WINAPI StreamSink::AddRef() { return sink->stream_addref(); }
+ULONG WINAPI StreamSink::Release() { return sink->stream_release(); }
 HRESULT WINAPI StreamSink::GetEvent(DWORD flags, IMFMediaEvent_ **ev)
 {
     if (ev && tt_mem_writable(ev, sizeof(*ev))) *ev = nullptr;
@@ -1016,7 +1053,7 @@ HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
-        AddRef();
+        sink->stream_addref_locked();
     }
     *out = &sink->type_handler_;
     return S_OK;

@@ -8211,3 +8211,7 @@ src/clipboard.cpp              ^(wave_cc_u32_aux_marshal_1439|clipboard)\b
 src/devenum.cpp                ^(wave_cc_u32_aux_marshal_1439|hid)\b
 src/registry.cpp               ^(wave_cc_u32_aux_marshal_1439|registry)\b
 tests/test_wave_cc_u32_aux_marshal_1439.c ^wave_cc_u32_aux_marshal_1439\b
+src/mfsession.cpp              ^wave_ca_mf_dinput_1439\b
+src/mfsinks.cpp                ^wave_ca_mf_dinput_1439\b
+src/mfplat.cpp                 ^wave_ca_mf_dinput_1439\b
+tests/test_wave_ca_mf_dinput_1439.c ^wave_ca_mf_dinput_1439\b
