@@ -112,12 +112,19 @@ struct whandle {
     bool ws_upgrade = false;                              /* request: WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET */
     bool received = false;   /* request: WinHttpReceiveResponse got the headers; cleared by the next send (__atomic) */
     bool send_failed = false;   /* request: the last send failed, nothing to receive (__atomic; cleared by the next send) */
+    HANDLE unload_event = nullptr;                        /* session: WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT */
     struct wsock *ws = nullptr;                           /* socket handle (WinHttpWebSocketCompleteUpgrade) */
     std::atomic<int> ws_busy{ 0 };
     ~whandle() {
         if (req) delete req;
         if (worker) delete worker;
         if (kind == K_SESSION && share) tt_http_share_free(share);
+        if (kind == K_SESSION && unload_event) {
+            static BOOL (WINAPI *set_ev)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "SetEvent");
+            static BOOL (WINAPI *close_h)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+            if (set_ev) set_ev(unload_event);
+            if (close_h) close_h(unload_event);
+        }
         if (parent) unref(parent);
         pthread_mutex_destroy(&mu);
     }
@@ -1316,6 +1323,17 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
         __atomic_store_n(&h->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(h->req);
+        std::string eff = tt_http_effective_url(h->req);
+        if (h->req->follow && !eff.empty() && eff != h->url) {
+            notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
+            tt::U16 weff(eff.c_str());
+            DWORD wlen = (DWORD)(tt_wcslen(weff.c_str()) + 1);
+            notify(h.get(), 0x4000 /* REDIRECT */, (void *)weff.c_str(), wlen);
+            notify(h.get(), 0x10 /* SENDING_REQUEST */, nullptr, 0);
+            DWORD sent_n = (DWORD)tt_http_up_sent(h->req);
+            notify(h.get(), 0x20 /* REQUEST_SENT */, &sent_n, sizeof sent_n);
+            notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        }
         notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         tt_set_last_error(0);
         return TRUE;
@@ -1326,6 +1344,17 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         if (!tt_http_wait_headers(hp->req)) { fail_async(hp, 1 /* API_RECEIVE_RESPONSE */, map_err(tt_http_get_err(hp->req))); return; }
         __atomic_store_n(&hp->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(hp->req);
+        std::string eff = tt_http_effective_url(hp->req);
+        if (hp->req->follow && !eff.empty() && eff != hp->url) {
+            notify(hp, 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
+            tt::U16 weff(eff.c_str());
+            DWORD wlen = (DWORD)(tt_wcslen(weff.c_str()) + 1);
+            notify(hp, 0x4000 /* REDIRECT */, (void *)weff.c_str(), wlen);
+            notify(hp, 0x10 /* SENDING_REQUEST */, nullptr, 0);
+            DWORD sent_n = (DWORD)tt_http_up_sent(hp->req);
+            notify(hp, 0x20 /* REQUEST_SENT */, &sent_n, sizeof sent_n);
+            notify(hp, 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        }
         notify(hp, 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) notify(hp, 0x20000 /* HEADERS_AVAILABLE */, nullptr, 0);
     })) {
@@ -1519,8 +1548,15 @@ static WINAPI BOOL tt_WinHttpQueryHeaders(void *r, DWORD level, const WCHAR *nam
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     /* the request's own method needs no response (Windows answers it before WinHttpSendRequest) */
-    bool reqh = (level & 0x80000000u) || (level & 0xFFFF) == 45 /* WINHTTP_QUERY_REQUEST_METHOD */;
+    DWORD qid = level & 0xFFFFu;
+    bool reqh = (level & 0x80000000u) || qid == 45 /* WINHTTP_QUERY_REQUEST_METHOD */;
     if (!reqh && !have_response(h.get())) return FALSE;
+    if (qid != 0xFFFFu /* WINHTTP_QUERY_CUSTOM */ && qid > 78 /* WINHTTP_QUERY_MAX */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if ((level & 0x08000000u /* WINHTTP_QUERY_FLAG_NUMBER64 */) && qid != 5 /* WINHTTP_QUERY_CONTENT_LENGTH */ && qid != 0xFFFFu) {
+        tt_set_last_error(ERROR_WINHTTP_INVALID_QUERY_REQUEST); return FALSE;
+    }
     std::string custom;
     if ((level & 0xFFFF) == 0xFFFF && name) {
         size_t nlen = 0;
@@ -2193,6 +2229,30 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             h->reject_userpwd = v;
             break;
+        case 99: { /* WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT */
+            if (h->kind != K_SESSION) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
+            if (!buf || len != sizeof(HANDLE) || !tt_mem_readable(buf, sizeof(HANDLE))) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+            }
+            HANDLE ev = nullptr;
+            memcpy(&ev, buf, sizeof ev);
+            HANDLE dup = nullptr;
+            if (ev) {
+                static BOOL (WINAPI *dup_h)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD) =
+                    (BOOL (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD))tt_builtin_lookup("kernel32", "DuplicateHandle");
+                if (!dup_h || !dup_h((HANDLE)(LONG_PTR)-1, ev, (HANDLE)(LONG_PTR)-1, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+                }
+            }
+            pthread_mutex_lock(&h->mu);
+            HANDLE old = h->unload_event;
+            h->unload_event = dup;
+            pthread_mutex_unlock(&h->mu);
+            if (old) {
+                static BOOL (WINAPI *close_h)(HANDLE) = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+                if (close_h) close_h(old);
+            }
+        } break;
         case 118:
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             h->decompress = v;

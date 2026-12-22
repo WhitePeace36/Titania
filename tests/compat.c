@@ -1291,7 +1291,11 @@ static void test_misc(void)
     typedef BOOL (WINAPI *gcs_t)(DWORD *, DWORD);
     DWORD flags = 0;
     CHECK(wi && GetProcAddress(wi, "InternetGetConnectedState"));
-    if (wi) { ((gcs_t)GetProcAddress(wi, "InternetGetConnectedState"))(&flags, 0); CHECK(flags & 0x40 /* INTERNET_CONNECTION_CONFIGURED */); }
+    if (wi) {
+        BOOL on = ((gcs_t)GetProcAddress(wi, "InternetGetConnectedState"))(&flags, 0);
+        CHECK((flags & 0x10 /* INTERNET_RAS_INSTALLED */) &&
+              (on ? ((flags & 0x02 /* LAN */) && !(flags & 0x40 /* CONFIGURED */)) : (flags & 0x40)));
+    }
 }
 
 /* Set/GetCurrentProcessExplicitAppUserModelID: Unity Hub (Electron) delay-loads the getter and

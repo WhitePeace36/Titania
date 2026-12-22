@@ -6567,7 +6567,59 @@ public:
         if (stm && sz != size_) { stm->Release(); return nullptr; }
         return stm;
     }
+    std::u16string materialize_file()
+    {
+        if (!file_ && !spill()) return {};
+        close();
+        return file_->path;
+    }
 };
+
+static pthread_mutex_t g_http_found_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::string> *g_http_found_hosts = nullptr;
+static bool http_host_first_find(const std::u16string &host_u16)
+{
+    if (host_u16.empty()) return false;
+    std::string key = ascii_lower((const WCHAR *)host_u16.c_str(), host_u16.size());
+    pthread_mutex_lock(&g_http_found_mu);
+    if (!g_http_found_hosts) g_http_found_hosts = new std::vector<std::string>();
+    bool first = true;
+    for (const auto &s : *g_http_found_hosts) { if (s == key) { first = false; break; } }
+    if (first && g_http_found_hosts->size() < 256) g_http_found_hosts->push_back(std::move(key));
+    pthread_mutex_unlock(&g_http_found_mu);
+    return first;
+}
+
+static std::u16string http_extract_mime_and_raw(HANDLE hUrl,
+    BOOL (WINAPI *hquery)(HANDLE, DWORD, void *, DWORD *, DWORD *),
+    std::u16string &raw_hdrs_out, ULONG &cl_out)
+{
+    cl_out = 0;
+    raw_hdrs_out.clear();
+    std::u16string mime = u"text/html";
+    if (!hquery) return mime;
+    DWORD rlen = 0;
+    hquery(hUrl, 22 /* HTTP_QUERY_RAW_HEADERS_CRLF */, nullptr, &rlen, nullptr);
+    if (rlen > 0 && rlen <= 65536) {
+        std::vector<WCHAR> rbuf((rlen / sizeof(WCHAR)) + 2, 0);
+        DWORD got = (DWORD)(rbuf.size() * sizeof(WCHAR));
+        if (hquery(hUrl, 22, rbuf.data(), &got, nullptr))
+            raw_hdrs_out.assign((const char16_t *)rbuf.data(), got / sizeof(WCHAR));
+    }
+    WCHAR ct[256] = {};
+    DWORD ctlen = sizeof(ct);
+    if (hquery(hUrl, 1 /* HTTP_QUERY_CONTENT_TYPE */, ct, &ctlen, nullptr) && ctlen > 0) {
+        std::u16string s((const char16_t *)ct, ctlen / sizeof(WCHAR));
+        size_t semi = s.find(';');
+        if (semi != std::u16string::npos) s.resize(semi);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+        if (!s.empty()) mime = std::move(s);
+    }
+    DWORD cl = 0, clsz = sizeof(cl);
+    if (hquery(hUrl, 5 | 0x20000000u /* HTTP_QUERY_CONTENT_LENGTH | NUMBER */, &cl, &clsz, nullptr))
+        cl_out = cl;
+    return mime;
+}
 
 static bool read_file_to_vec(const std::u16string &path, std::vector<BYTE> &out)
 {
@@ -7541,7 +7593,7 @@ static bool clsid_from_mime(const std::u16string &mime, GUID *out)
             }
         }
         std::string lo = ascii_lower((const WCHAR *)mime.c_str(), mime.size());
-        if (lo == "text/html") { *out = CLSID_HTMLDocument_um; return true; }
+        if (lo == "text/html" || lo == "text/plain") { *out = CLSID_HTMLDocument_um; return true; }
     } else {
         *out = CLSID_HTMLDocument_um;
         return true;
@@ -7904,11 +7956,131 @@ public:
             }
         }
 
-        if (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_) {
+        if (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_ ||
+            scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
             std::u16string dos, mime = u"text/html";
             std::vector<BYTE> body;
-            const GUID &proto_clsid = (scheme == URL_SCHEME_FILE_) ? CLSID_FileProtocol_um : CLSID_AboutProtocol_um;
-            if (scheme == URL_SCHEME_FILE_) {
+            const GUID &proto_clsid = (scheme == URL_SCHEME_FILE_) ? CLSID_FileProtocol_um
+                : (scheme == URL_SCHEME_ABOUT_) ? CLSID_AboutProtocol_um
+                : (scheme == URL_SCHEME_HTTPS_) ? CLSID_HttpsProtocol_um : CLSID_HttpProtocol_um;
+            SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+            if (!bind) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
+            if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
+                std::u16string host_u16;
+                IUri_ *u2 = get_uri_ref();
+                if (u2) {
+                    iuri_get_str(u2, Uri_PROPERTY_HOST_, host_u16);
+                    u2->Release();
+                }
+                auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
+                auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
+                auto hquery = api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoW");
+                auto iread = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
+                auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+                if (!iopen || !iopenurl || !iread || !iclose) {
+                    bind->Release();
+                    if (bsc) bsc->Release();
+                    return INET_E_CANNOT_CONNECT_;
+                }
+                if (bsc) {
+                    HRESULT sh = bsc->OnStartBinding(0xff, bind);
+                    if (FAILED(sh) || bind->is_aborted()) {
+                        HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+                        bind->set_result(GUID{}, (DWORD)err);
+                        bsc->OnStopBinding(err, nullptr);
+                        bind->Release(); bsc->Release();
+                        return err;
+                    }
+                    bind->enable_http_info();
+                    IHttpNegotiate_um *hn = nullptr;
+                    if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                        WCHAR *extra_hdrs = nullptr;
+                        HRESULT bthr = hn->BeginningTransaction((const WCHAR *)url_str.c_str(), (const WCHAR *)u"", 0, &extra_hdrs);
+                        if (extra_hdrs) tt_CoTaskMemFree(extra_hdrs);
+                        hn->Release();
+                        if (FAILED(bthr) || bind->is_aborted()) {
+                            HRESULT err = FAILED(bthr) ? bthr : (HRESULT)0x80004004;
+                            bind->set_result(proto_clsid, (DWORD)err);
+                            bsc->OnStopBinding(err, nullptr);
+                            bind->Release(); bsc->Release();
+                            return err;
+                        }
+                    }
+                    IHttpNegotiate2_um *hn2 = nullptr;
+                    if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate2_um, (void **)&hn2)) && hn2) {
+                        BYTE sec_id[512] = {};
+                        DWORD sec_len = sizeof(sec_id);
+                        hn2->GetRootSecurityId(sec_id, &sec_len, 0);
+                        hn2->Release();
+                    }
+                    if (http_host_first_find(host_u16))
+                        bsc->OnProgress(0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, (const WCHAR *)host_u16.c_str());
+                    if (!bind->is_aborted())
+                        bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                    if (!bind->is_aborted())
+                        bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
+                    if (bind->is_aborted()) {
+                        bind->set_result(proto_clsid, (DWORD)0x80004004);
+                        bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                        bind->Release(); bsc->Release();
+                        return (HRESULT)0x80004004;
+                    }
+                }
+                std::u16string ua = tt_ascii_to_u16(get_current_ua());
+                HANDLE hInet = iopen((const WCHAR *)ua.c_str(), 0, nullptr, nullptr, 0);
+                HANDLE hUrl = hInet ? iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0, 0x80000000u, 0) : nullptr;
+                if (!hUrl) {
+                    DWORD le = tt_get_last_error();
+                    if (hInet) iclose(hInet);
+                    HRESULT err = (le == 12007) ? (HRESULT)0x80072EE7 : INET_E_RESOURCE_NOT_FOUND_;
+                    if (bsc) {
+                        if (err != (HRESULT)0x80072EE7) {
+                            bind->set_result(proto_clsid, (DWORD)err);
+                            bsc->OnStopBinding(err, nullptr);
+                        }
+                        bsc->Release();
+                    }
+                    bind->Release();
+                    return err;
+                }
+                DWORD status = 200, scb = sizeof(status);
+                if (hquery && hquery(hUrl, 0x20000013u, &status, &scb, nullptr))
+                    bind->set_http_status(status);
+                else
+                    bind->set_http_status(200);
+                std::u16string raw_hdrs;
+                ULONG cl_val = 0;
+                mime = http_extract_mime_and_raw(hUrl, hquery, raw_hdrs, cl_val);
+                if (bsc) {
+                    IHttpNegotiate_um *hn = nullptr;
+                    if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                        WCHAR *extra_req = nullptr;
+                        hn->OnResponse(status, (const WCHAR *)raw_hdrs.c_str(), nullptr, &extra_req);
+                        if (extra_req) tt_CoTaskMemFree(extra_req);
+                        hn->Release();
+                    }
+                }
+                if (status >= 400) {
+                    iclose(hUrl); iclose(hInet);
+                    HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
+                    if (bsc) { bind->set_result(proto_clsid, (DWORD)err); bsc->OnStopBinding(err, nullptr); bsc->Release(); }
+                    bind->Release();
+                    return err;
+                }
+                if (bsc) {
+                    bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
+                    bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                }
+                BYTE chunk[16384];
+                for (;;) {
+                    DWORD got = 0;
+                    if (!iread(hUrl, chunk, sizeof chunk, &got) || got == 0) break;
+                    if (body.size() + got > 0x4000000u) break;
+                    body.insert(body.end(), chunk, chunk + got);
+                }
+                iclose(hUrl); iclose(hInet);
+                if (bsc) bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+            } else if (scheme == URL_SCHEME_FILE_) {
                 std::u16string path, host;
                 IUri_ *u2 = get_uri_ref();
                 if (u2) {
@@ -7919,15 +8091,12 @@ public:
                 dos = file_uri_to_dos_path(host, path);
                 if (!read_file_to_vec(dos, body)) {
                     if (bsc) {
-                        SimpleBinding *bind = new (std::nothrow) SimpleBinding();
-                        if (bind) {
-                            bsc->OnStartBinding(0xff, bind);
-                            bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
-                            bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
-                            bind->Release();
-                        }
+                        bsc->OnStartBinding(0xff, bind);
+                        bind->set_result(proto_clsid, (DWORD)INET_E_RESOURCE_NOT_FOUND_);
+                        bsc->OnStopBinding(INET_E_RESOURCE_NOT_FOUND_, nullptr);
                         bsc->Release();
                     }
+                    bind->Release();
                     return INET_E_RESOURCE_NOT_FOUND_;
                 }
                 mime = u"application/octet-stream";
@@ -7956,9 +8125,7 @@ public:
                 body.assign(txt.begin(), txt.end());
             }
 
-            SimpleBinding *bind = new (std::nothrow) SimpleBinding();
-            if (!bind) { if (bsc) bsc->Release(); return E_OUTOFMEMORY_; }
-            if (bsc) {
+            if (bsc && (scheme == URL_SCHEME_FILE_ || scheme == URL_SCHEME_ABOUT_)) {
                 HRESULT sh = bsc->OnStartBinding(0xff, bind);
                 if (FAILED(sh) || bind->is_aborted()) {
                     HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
@@ -8055,25 +8222,6 @@ public:
         }
 
         HRESULT err = MK_E_UNAVAILABLE_;
-        if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
-            auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
-            auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
-            auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
-            if (iopen && iopenurl && iclose) {
-                std::u16string ua = tt_ascii_to_u16(get_current_ua());
-                HANDLE hInet = iopen((const WCHAR *)ua.c_str(), 0, nullptr, nullptr, 0);
-                if (hInet) {
-                    HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0, 0x80000000u, 0);
-                    DWORD le = tt_get_last_error();
-                    if (hUrl) iclose(hUrl);
-                    else if (le == 12007 /* ERROR_INTERNET_NAME_NOT_RESOLVED */)
-                        err = (HRESULT)0x80072EE7; /* HRESULT_FROM_WIN32(ERROR_INTERNET_NAME_NOT_RESOLVED) */
-                    else
-                        err = INET_E_RESOURCE_NOT_FOUND_;
-                    iclose(hInet);
-                }
-            }
-        }
         if (bsc) {
             if (err != (HRESULT)0x80072EE7) {
                 SimpleBinding *bind = new (std::nothrow) SimpleBinding();
@@ -8336,6 +8484,8 @@ public:
             return S_OK;
         }
         if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
+            std::u16string host_u16;
+            iuri_get_str(u, Uri_PROPERTY_HOST_, host_u16);
             u->Release();
             auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
             auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
@@ -8387,7 +8537,10 @@ public:
                     hn2->GetRootSecurityId(sec_id, &sec_len, 0);
                     hn2->Release();
                 }
-                bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
+                if (http_host_first_find(host_u16))
+                    bsc->OnProgress(0, 0, 1 /* BINDSTATUS_FINDINGRESOURCE */, (const WCHAR *)host_u16.c_str());
+                if (!bind->is_aborted())
+                    bsc->OnProgress(0, 0, 2 /* BINDSTATUS_CONNECTING */, (const WCHAR *)url_str.c_str());
                 if (!bind->is_aborted())
                     bsc->OnProgress(0, 0, 11 /* BINDSTATUS_SENDINGREQUEST */, (const WCHAR *)u"");
                 if (bind->is_aborted()) {
@@ -8395,7 +8548,7 @@ public:
                     bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
                     bind->Release();
                     bsc->Release();
-                    return (HRESULT)0x80004004;
+                    return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : (HRESULT)0x80004004;
                 }
             }
 
@@ -8426,25 +8579,47 @@ public:
                 }
                 return err;
             }
-            if (hquery) {
-                DWORD status = 0, cb = sizeof status;
-                if (hquery(hUrl, 0x20000013u /* HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER */, &status, &cb, nullptr)) {
-                    if (bind) bind->set_http_status(status);
-                    if (status >= 400) {
-                        iclose(hUrl);
-                        iclose(hInet);
-                        HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
-                        if (bsc) {
-                            bind->set_result(proto_clsid, (DWORD)err);
-                            bsc->OnStopBinding(err, nullptr);
-                            bind->Release();
-                            bsc->Release();
-                        }
-                        return err;
-                    }
-                }
+            DWORD status = 200, cb = sizeof status;
+            if (hquery && hquery(hUrl, 0x20000013u /* HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER */, &status, &cb, nullptr)) {
+                if (bind) bind->set_http_status(status);
             } else if (bind) {
                 bind->set_http_status(200);
+            }
+            std::u16string raw_hdrs;
+            ULONG cl_val = 0;
+            std::u16string mime = http_extract_mime_and_raw(hUrl, hquery, raw_hdrs, cl_val);
+            if (bsc) {
+                IHttpNegotiate_um *hn = nullptr;
+                if (SUCCEEDED(bsc->QueryInterface(IID_IHttpNegotiate_um, (void **)&hn)) && hn) {
+                    WCHAR *extra_req = nullptr;
+                    hn->OnResponse(status, (const WCHAR *)raw_hdrs.c_str(), nullptr, &extra_req);
+                    if (extra_req) tt_CoTaskMemFree(extra_req);
+                    hn->Release();
+                }
+            }
+            if (status >= 400) {
+                iclose(hUrl);
+                iclose(hInet);
+                HRESULT err = (status == 404) ? INET_E_RESOURCE_NOT_FOUND_ : INET_E_DOWNLOAD_FAILURE_;
+                if (bsc) {
+                    bind->set_result(proto_clsid, (DWORD)err);
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release();
+                    bsc->Release();
+                }
+                return err;
+            }
+            if (bsc) {
+                bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
+                if (!bind->is_aborted())
+                    bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                if (bind->is_aborted()) {
+                    iclose(hUrl); iclose(hInet);
+                    bind->set_result(proto_clsid, (DWORD)0x80004004);
+                    bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                    bind->Release(); bsc->Release();
+                    return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : (HRESULT)0x80004004;
+                }
             }
 
             SpillBody body;   /* large bodies go to a temp file: no size cap */
@@ -8464,7 +8639,7 @@ public:
                     break;
                 }
                 if (bsc) {
-                    bsc->OnProgress(ulong_size(body.size()), 0, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
+                    bsc->OnProgress(ulong_size(body.size()), cl_val, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_str.c_str());
                     if (bind->is_aborted()) { aborted = true; break; }
                 }
             }
@@ -8479,9 +8654,11 @@ public:
                     bind->Release();
                     bsc->Release();
                 }
-                return err;
+                return (aborted && (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */)) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : err;
             }
 
+            std::u16string file_path;
+            if (want_file) file_path = body.materialize_file();
             IStream_um *stm = body.make_stream();
             if (!stm) {
                 if (bsc) {
@@ -8500,18 +8677,38 @@ public:
                     bind->Release();
                     bsc->Release();
                     stm->Release();
-                    return (HRESULT)0x80004004;
+                    return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : (HRESULT)0x80004004;
                 }
                 FORMATETC_ fe = {};
-                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                fe.cfFormat = mime_clipformat(mime);
+                fe.dwAspect = 1; fe.lindex = -1;
                 STGMEDIUM_ stg = {};
-                stg.tymed = TYMED_ISTREAM_;
-                stg.h = stm;
-                bsc->OnDataAvailable(0x1 | 0x4 | 0x8, ulong_size(body.size()), &fe, &stg);
+                if (want_file && !file_path.empty()) {
+                    fe.tymed = TYMED_FILE_;
+                    stg.tymed = TYMED_FILE_;
+                    stg.h = tt_co_wcsdup_alloc((const WCHAR *)file_path.c_str());
+                    bind->AddRef();
+                    stg.pUnkForRelease = bind;
+                    bsc->OnDataAvailable(0x1 | 0x4 | 0x8, ulong_size(body.size()), &fe, &stg);
+                    if (stg.h) tt_CoTaskMemFree(stg.h);
+                    bind->Release();
+                } else {
+                    fe.tymed = TYMED_ISTREAM_;
+                    stg.tymed = TYMED_ISTREAM_;
+                    stg.h = stm;
+                    stm->AddRef();
+                    stg.pUnkForRelease = stm;
+                    bsc->OnDataAvailable(0x1 | 0x4 | 0x8, ulong_size(body.size()), &fe, &stg);
+                    stm->Release();
+                }
                 bind->set_result(GUID{}, S_OK);
                 bsc->OnStopBinding(S_OK, nullptr);
                 bind->Release();
                 bsc->Release();
+            }
+            if (want_file) {
+                stm->Release();
+                return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : S_OK;
             }
             *ppvObj = stm;
             return S_OK;

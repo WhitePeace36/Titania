@@ -8112,3 +8112,8 @@ src/loader.cpp                 ^wave_bn_nt_k32_1439\b
 src/process.cpp                ^wave_bn_nt_k32_1439\b
 src/debugapi.cpp               ^(wave_bn_nt_k32_1439|debugapi)\b
 tests/test_wave_bn_nt_k32_1439.c ^wave_bn_nt_k32_1439\b
+src/dhcpcsvc.cpp               ^wave_bk_net_http_1439\b
+src/winhttp.cpp                ^wave_bk_net_http_1439\b
+src/wininet.cpp                ^wave_bk_net_http_1439\b
+src/urlmon.cpp                 ^wave_bk_net_http_1439\b
+tests/test_wave_bk_net_http_1439.c ^wave_bk_net_http_1439\b

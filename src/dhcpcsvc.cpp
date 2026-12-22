@@ -839,6 +839,7 @@ DWORD do_dhcp4_request_params(DWORD flags, void *reserved, const WCHAR *adapter_
 
     DWORD cap = *pSize;
     if (cap > 0 && !buffer) return DHCP_ERR_INVALID_PARAMETER;
+    if (!buffer && recd_params.nParams == 0) return DHCP_ERR_INVALID_PARAMETER;
 
     std::vector<tt_net::ifc> list = tt_net::interfaces();
     const tt_net::ifc *ifc = find_adapter_by_name(list, adapter_utf8);
@@ -2416,6 +2417,7 @@ static WINAPI DWORD tt_Dhcpv6RequestParams(
 
     DWORD cap = *pSize;
     if (cap > 0 && !buffer) return DHCP_ERR_INVALID_PARAMETER;
+    if (!buffer && recdParams.nParams == 0) return DHCP_ERR_INVALID_PARAMETER;
 
     std::vector<tt_net::ifc> list = tt_net::interfaces();
     const tt_net::ifc *ifc = find_adapter_by_name(list, a_utf8);

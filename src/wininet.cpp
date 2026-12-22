@@ -147,7 +147,8 @@ static WINAPI BOOL tt_InternetGetConnectedState(DWORD *flags, DWORD reserved)
     bool on = host_online();
     if (flags) {
         if (!tt_mem_writable(flags, sizeof *flags)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        *flags = 0x10 /* INTERNET_RAS_INSTALLED */ | INTERNET_CONNECTION_CONFIGURED | (on ? INTERNET_CONNECTION_LAN : INTERNET_CONNECTION_OFFLINE);
+        *flags = on ? (0x10u /* INTERNET_RAS_INSTALLED */ | INTERNET_CONNECTION_LAN)
+                    : (0x10u /* INTERNET_RAS_INSTALLED */ | INTERNET_CONNECTION_CONFIGURED | INTERNET_CONNECTION_OFFLINE);
     }
     tt_set_last_error(0);
     return on;
@@ -631,6 +632,16 @@ bool sec_cache_find(const std::string &url, SecEntry &out)
     return found;
 }
 
+/* process-wide DNS resolution cache for RESOLVING_NAME/NAME_RESOLVED parity across sessions */
+pthread_mutex_t g_resolved_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<std::string> *g_resolved_hosts = nullptr;
+void clear_resolved_hosts()
+{
+    pthread_mutex_lock(&g_resolved_mu);
+    if (g_resolved_hosts) g_resolved_hosts->clear();
+    pthread_mutex_unlock(&g_resolved_mu);
+}
+
 /* sending: progress callbacks, then the response headers; returns the error (0: ok) */
 DWORD finish_send(inet *h)
 {
@@ -638,13 +649,13 @@ DWORD finish_send(inet *h)
     std::string host;
     if (h->parent && !h->parent->host.empty()) {
         host = h->parent->host;
-        if (inet *ses = session_of(h)) {
-            pthread_mutex_lock(&ses->mu);
-            first_resolve = ses->resolved_hosts.find(host) == ses->resolved_hosts.end();
-            pthread_mutex_unlock(&ses->mu);
+        pthread_mutex_lock(&g_resolved_mu);
+        first_resolve = !g_resolved_hosts || g_resolved_hosts->find(host) == g_resolved_hosts->end();
+        pthread_mutex_unlock(&g_resolved_mu);
+        if (first_resolve) {
+            std::string hbuf = host;
+            notify(h, 10 /* RESOLVING_NAME */, hbuf.data(), (DWORD)(hbuf.size() + 1));
         }
-        if (first_resolve)
-            notify(h, 10 /* RESOLVING_NAME */, (void *)host.c_str(), (DWORD)(host.size() + 1));
     }
     bool connected = tt_http_wait_sent(h->req, 0);
     if (connected) {
@@ -652,15 +663,17 @@ DWORD finish_send(inet *h)
             tt_http_conn_info ci;
             std::string ip = tt_http_conn_peer(h->req, ci) && !ci.remote_ip.empty() ? ci.remote_ip : host;
             if (first_resolve) {
-                if (inet *ses = session_of(h)) {
-                    pthread_mutex_lock(&ses->mu);
-                    if (ses->resolved_hosts.size() < 256) ses->resolved_hosts.insert(host);
-                    pthread_mutex_unlock(&ses->mu);
-                }
-                notify(h, 11 /* NAME_RESOLVED */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
+                pthread_mutex_lock(&g_resolved_mu);
+                if (!g_resolved_hosts) g_resolved_hosts = new std::unordered_set<std::string>();
+                if (g_resolved_hosts->size() < 256) g_resolved_hosts->insert(host);
+                pthread_mutex_unlock(&g_resolved_mu);
+                std::string ibuf = ip;
+                notify(h, 11 /* NAME_RESOLVED */, ibuf.data(), (DWORD)(ibuf.size() + 1));
             }
-            notify(h, 20 /* CONNECTING_TO_SERVER */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
-            notify(h, 21 /* CONNECTED_TO_SERVER */, (void *)ip.c_str(), (DWORD)(ip.size() + 1));
+            std::string ibuf1 = ip;
+            notify(h, 20 /* CONNECTING_TO_SERVER */, ibuf1.data(), (DWORD)(ibuf1.size() + 1));
+            std::string ibuf2 = ip;
+            notify(h, 21 /* CONNECTED_TO_SERVER */, ibuf2.data(), (DWORD)(ibuf2.size() + 1));
         }
         notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
         bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
@@ -670,6 +683,16 @@ DWORD finish_send(inet *h)
     h->received.store(true, std::memory_order_release);
     sec_cache_record(h->req);
     DWORD n = (DWORD)tt_http_raw_size(h->req);
+    std::string eff = tt_http_effective_url(h->req);
+    if (h->req->follow && !eff.empty() && eff != h->url) {
+        notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
+        std::string rbuf = eff;
+        notify(h, 110 /* INTERNET_STATUS_REDIRECT */, rbuf.data(), (DWORD)(rbuf.size() + 1));
+        notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
+        DWORD sent_n = (DWORD)tt_http_up_sent(h->req);
+        notify(h, 31 /* REQUEST_SENT */, &sent_n, sizeof sent_n);
+        notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+    }
     notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
     return 0;
 }
@@ -1090,14 +1113,14 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
 }
 static WINAPI HANDLE tt_InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f)
 {
-    if (f & ~0x11000000u /* ASYNC | FROM_CACHE/OFFLINE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (f & ~0x15000000u /* ASYNC | FROM_CACHE/OFFLINE | NO_CACHE_WRITE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string sa, sp, sb;
     if (!safe_u8(a, sa) || !safe_u8(p, sp) || !safe_u8(b, sb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     return open_session(sa, t, sp, sb, f);
 }
 static WINAPI HANDLE tt_InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f)
 {
-    if (f & ~0x11000000u /* ASYNC | FROM_CACHE/OFFLINE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (f & ~0x15000000u /* ASYNC | FROM_CACHE/OFFLINE | NO_CACHE_WRITE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string sa, sp, sb;
     if (!safe_a8(a, sa) || !safe_a8(p, sp) || !safe_a8(b, sb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     return open_session(sa, t, sp, sb, f);
@@ -1241,6 +1264,25 @@ static BOOL add_headers(void *r, const std::string &text, DWORD mod)
 {
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
+    if (!(mod & 0x80000000u /* HTTP_ADDREQ_FLAG_REPLACE */)) {
+        size_t pos = 0;
+        while (pos < text.size()) {
+            while (pos < text.size() && (text[pos] == '\r' || text[pos] == '\n')) pos++;
+            if (pos >= text.size()) break;
+            size_t end = text.find_first_of("\r\n", pos);
+            if (end == std::string::npos) end = text.size();
+            size_t col = text.find(':', pos);
+            if (col != std::string::npos && col < end) {
+                size_t vs = col + 1;
+                while (vs < end && (text[vs] == ' ' || text[vs] == '\t')) vs++;
+                if (vs >= end) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
+            }
+            pos = end;
+        }
+    }
     pthread_mutex_lock(&h->mu);
     int rerr = tt_http_add_headers(h->headers, text, mod);
     pthread_mutex_unlock(&h->mu);
@@ -1466,8 +1508,8 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
     href h = get(r);
     if (!h) return FALSE;
     if (!got || !tt_mem_writable(got, sizeof *got)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (n && (!buf || !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *got = 0;
+    if (!buf || (n && !tt_mem_writable(buf, n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (h->kind == K_FTP_FILE || h->kind == K_GOPHER_FILE) {
         pthread_mutex_lock(&h->mu);
         if (h->data_write) {
@@ -1509,7 +1551,7 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!ready(h.get())) return FALSE;
-    if (h->async && n && tt_http_avail(h->req, false)) {
+    if (h->async && (!n || tt_http_avail(h->req, false) >= n || tt_http_is_done(h->req))) {
         long k = tt_http_read(h->req, buf, n, false);
         if (k < 0) {
             DWORD err = map_err(tt_http_get_err(h->req));
@@ -1520,13 +1562,16 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         return TRUE;
     }
     inet *hp = h.get();
+    if (hp->async) notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
     return run(hp, [hp, buf, n, got] {
-        long k = tt_http_read(hp->req, buf, n, !hp->async);
+        long k = tt_http_read(hp->req, buf, n, true);
         if (k < 0) {
             DWORD err = map_err(tt_http_get_err(hp->req));
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
-        if (tt_mem_writable(got, sizeof *got)) *got = (DWORD)k;
+        DWORD dk = (DWORD)k;
+        if (hp->async) notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
+        if (tt_mem_writable(got, sizeof *got)) *got = dk;
         return (DWORD)0;
     });
 }
@@ -1546,9 +1591,12 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!ready(h.get())) return FALSE;
-    if ((flags & 8 /* IRF_NO_WAIT */) || (h->async && tt_http_avail(h->req, false))) {
-        size_t k = tt_http_avail(h->req, false);
-        long got = k ? tt_http_read(h->req, buf, n, false) : 0;
+    bool no_wait = (flags & 8 /* IRF_NO_WAIT */) != 0;
+    size_t av = tt_http_avail(h->req, false);
+    bool done = tt_http_is_done(h->req);
+    if ((no_wait && (!n || av > 0 || done)) ||
+        (!no_wait && h->async && (!n || av >= n || done))) {
+        long got = av ? tt_http_read(h->req, buf, n, false) : 0;
         if (got < 0) {
             DWORD err = map_err(tt_http_get_err(h->req));
             tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
@@ -1558,13 +1606,26 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         return TRUE;
     }
     inet *hp = h.get();
+    if (hp->async) notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+    if (no_wait && hp->async) {
+        return run(hp, [hp] {
+            size_t k = tt_http_avail(hp->req, true);
+            tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
+            if (!k && e != TT_HTTP_OK) return map_err(e);
+            DWORD dk = (DWORD)k;
+            notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
+            return (DWORD)0;
+        });
+    }
     return run(hp, [hp, b, buf, n] {
-        long k = tt_http_read(hp->req, buf, n, !hp->async);
+        long k = tt_http_read(hp->req, buf, n, true);
         if (k < 0) {
             DWORD err = map_err(tt_http_get_err(hp->req));
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
-        if (tt_mem_writable(b, sizeof *b)) b->dwBufferLength = (DWORD)k;
+        DWORD dk = (DWORD)k;
+        if (hp->async) notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
+        if (tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
         return (DWORD)0;
     });
 }
@@ -1722,15 +1783,27 @@ template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD
         if (ok) tt_set_last_error(0);
         return ok;
     }
-    if (!reqh && !received && (!h->req || !tt_http_is_started(h->req)) && (level & 0xFFFF) == 21 /* HTTP_QUERY_RAW_HEADERS */ && !(level & 0x68000000u)) {
+    if (!reqh && !received && (!h->req || !tt_http_is_started(h->req)) &&
+        ((level & 0xFFFF) == 21 /* HTTP_QUERY_RAW_HEADERS */ || (level & 0xFFFF) == 22 /* HTTP_QUERY_RAW_HEADERS_CRLF */) &&
+        !(level & 0x68000000u)) {
         if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
         }
-        BOOL ok = put_string<C>("", buf, len);
+        BOOL ok = put_string<C>((level & 0xFFFF) == 22 ? "\r\n\r\n" : "", buf, len);
         if (ok) tt_set_last_error(0);
         return ok;
     }
-    if (!reqh && !received) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
+    if (!reqh && !received) {
+        tt_set_last_error(h->send_ex_failed.load(std::memory_order_acquire) ? ERROR_HTTP_HEADER_NOT_FOUND : ERROR_INTERNET_INCORRECT_HANDLE_STATE);
+        return FALSE;
+    }
+    if (!reqh && h->decoding && (level & 0xFFFF) == 5 /* HTTP_QUERY_CONTENT_LENGTH */) {
+        std::string ce;
+        if (tt_http_query(h->req, 29 /* HTTP_QUERY_CONTENT_ENCODING */, "", nullptr, ce) == 0 && !ce.empty()) {
+            tt_set_last_error(ERROR_HTTP_HEADER_NOT_FOUND);
+            return FALSE;
+        }
+    }
     if ((len && !tt_mem_writable(len, sizeof *len)) || (index && !tt_mem_writable(index, sizeof *index))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -2438,6 +2511,7 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         return TRUE;
     }
     if (!h) {   /* other process-wide settings (proxy refresh, settings changed, ...): accepted; unknown numbers are not */
+        if (opt == 39 /* SETTINGS_CHANGED */ || opt == 42 /* END_BROWSER_SESSION */) clear_resolved_hosts();
         if (opt == 42 /* END_BROWSER_SESSION */) tt_http_end_session_cookies(tt_http_share_global());
         tt_set_last_error(0);
         return TRUE;
