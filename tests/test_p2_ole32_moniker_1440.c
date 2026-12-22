@@ -31,9 +31,10 @@ static int g_pass = 0, g_fail = 0;
     else { g_fail++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); printf("\n"); } \
 } while (0)
 
-DEFINE_GUID(T_CLSID_CustomMoniker, 0xb306bfbc, 0x496e, 0x4f53, 0xb9, 0x3e, 0x2f, 0xf9, 0xc8, 0x32, 0x23, 0xd8);
-DEFINE_GUID(T_CLSID_ActiveTest,    0xa1b2c3d4, 0x1122, 0x3344, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc);
-DEFINE_GUID(T_CLSID_StdFont,       0x0be35203, 0x8f91, 0x11ce, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
+DEFINE_GUID(T_CLSID_CustomMoniker,  0xb306bfbc, 0x496e, 0x4f53, 0xb9, 0x3e, 0x2f, 0xf9, 0xc8, 0x32, 0x23, 0xd8);
+DEFINE_GUID(T_CLSID_CustomMoniker2, 0xb306bfbc, 0x496e, 0x4f53, 0xb9, 0x3e, 0x2f, 0xf9, 0xc8, 0x32, 0x23, 0xd9);
+DEFINE_GUID(T_CLSID_ActiveTest,     0xa1b2c3d4, 0x1122, 0x3344, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc);
+DEFINE_GUID(T_CLSID_StdFont,        0x0be35203, 0x8f91, 0x11ce, 0x9d, 0xe3, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51);
 
 /* ---- Minimal dummy COM object with refcount & IExternalConnection tracking ---- */
 typedef struct {
@@ -144,8 +145,13 @@ typedef struct {
     IMoniker mk;
     IROTData rd;
     LONG refs;
+    LONG addref_calls;
+    LONG release_calls;
     BOOL support_rotdata;
+    CLSID clsid;
     FILETIME custom_ft;
+    IEnumMoniker *enum_to_release;
+    int enum_released;
     char log[256];
 } SpyMoniker;
 
@@ -165,6 +171,7 @@ static HRESULT WINAPI spy_qi(IMoniker *iface, REFIID riid, void **out)
     if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IPersist) ||
         IsEqualIID(riid, &IID_IPersistStream) || IsEqualIID(riid, &IID_IMoniker)) {
         *out = &s->mk;
+        InterlockedIncrement(&s->addref_calls);
         InterlockedIncrement(&s->refs);
         return S_OK;
     }
@@ -172,14 +179,37 @@ static HRESULT WINAPI spy_qi(IMoniker *iface, REFIID riid, void **out)
         spy_log(s, "QI_ROT");
         if (!s->support_rotdata) return E_NOINTERFACE;
         *out = &s->rd;
+        InterlockedIncrement(&s->addref_calls);
         InterlockedIncrement(&s->refs);
         return S_OK;
     }
     return E_NOINTERFACE;
 }
-static ULONG WINAPI spy_addref(IMoniker *iface) { return (ULONG)InterlockedIncrement(&spy_from_mk(iface)->refs); }
-static ULONG WINAPI spy_release(IMoniker *iface) { return (ULONG)InterlockedDecrement(&spy_from_mk(iface)->refs); }
-static HRESULT WINAPI spy_get_clsid(IMoniker *iface, CLSID *c) { SpyMoniker *s = spy_from_mk(iface); spy_log(s, "GetClassID"); *c = T_CLSID_CustomMoniker; return S_OK; }
+static ULONG WINAPI spy_addref(IMoniker *iface)
+{
+    SpyMoniker *s = spy_from_mk(iface);
+    InterlockedIncrement(&s->addref_calls);
+    if (s->enum_to_release) {
+        IEnumMoniker *en = s->enum_to_release;
+        s->enum_to_release = NULL;
+        s->enum_released++;
+        IEnumMoniker_Release(en);
+    }
+    return (ULONG)InterlockedIncrement(&s->refs);
+}
+static ULONG WINAPI spy_release(IMoniker *iface)
+{
+    SpyMoniker *s = spy_from_mk(iface);
+    InterlockedIncrement(&s->release_calls);
+    return (ULONG)InterlockedDecrement(&s->refs);
+}
+static HRESULT WINAPI spy_get_clsid(IMoniker *iface, CLSID *c)
+{
+    SpyMoniker *s = spy_from_mk(iface);
+    spy_log(s, "GetClassID");
+    *c = s->clsid;
+    return S_OK;
+}
 static HRESULT WINAPI spy_is_dirty(IMoniker *iface) { (void)iface; return S_FALSE; }
 static HRESULT WINAPI spy_load(IMoniker *iface, IStream *stm) { (void)iface; (void)stm; return E_NOTIMPL; }
 static HRESULT WINAPI spy_save(IMoniker *iface, IStream *stm, BOOL clr) { (void)iface; (void)stm; (void)clr; return E_NOTIMPL; }
@@ -192,6 +222,7 @@ static HRESULT WINAPI spy_reduce(IMoniker *iface, IBindCtx *bc, DWORD how, IMoni
     (void)bc; (void)how; (void)l;
     spy_log(s, "Reduce");
     if (!out) return E_POINTER;
+    InterlockedIncrement(&s->addref_calls);
     InterlockedIncrement(&s->refs);
     *out = iface;
     return MK_S_REDUCED_TO_SELF;
@@ -438,6 +469,7 @@ static void test_rot_win11_protocol(void *ro_page)
     spy.rd.lpVtbl = &g_spy_rd_vtbl;
     spy.refs = 1;
     spy.support_rotdata = FALSE;
+    spy.clsid = T_CLSID_CustomMoniker;
     spy.custom_ft.dwLowDateTime = 0x11223344;
     spy.custom_ft.dwHighDateTime = 0x01DB1440;
 
@@ -447,11 +479,16 @@ static void test_rot_win11_protocol(void *ro_page)
           "Register no-IROTData sequence=%s", spy.log);
     CHECK(obj.ext_conns == 1 && obj.refs > 1, "ext_conns=%ld refs=%ld", obj.ext_conns, obj.refs);
 
+    /* Finding #4a: MK_S_REDUCED_TO_SELF must not trigger redundant Release()+AddRef() */
     spy.log[0] = 0;
+    spy.addref_calls = 0;
+    spy.release_calls = 0;
     hr = IRunningObjectTable_IsRunning(rot, &spy.mk);
     CHECK(hr == S_OK, "ROT::IsRunning no-IROTData hr=%#lx", hr);
     CHECK(strcmp(spy.log, "Reduce,QI_ROT,GetDisp,GetClassID") == 0,
           "IsRunning no-IROTData sequence=%s", spy.log);
+    CHECK(spy.addref_calls == 1 && spy.release_calls == 1,
+          "MK_S_REDUCED_TO_SELF stray AddRef/Release: addref=%ld release=%ld", spy.addref_calls, spy.release_calls);
 
     hr = IRunningObjectTable_GetTimeOfLastChange(rot, &spy.mk, &ft);
     CHECK(hr == S_OK && ft.dwLowDateTime == 0x11223344 && ft.dwHighDateTime == 0x01DB1440,
@@ -472,10 +509,14 @@ static void test_rot_win11_protocol(void *ro_page)
     CHECK(obj.ext_conns == 1 && obj.refs > 1, "with-IROTData ext=%ld refs=%ld", obj.ext_conns, obj.refs);
 
     spy.log[0] = 0;
+    spy.addref_calls = 0;
+    spy.release_calls = 0;
     hr = IRunningObjectTable_IsRunning(rot, &spy.mk);
     CHECK(hr == S_OK, "ROT::IsRunning with-IROTData hr=%#lx", hr);
     CHECK(strcmp(spy.log, "Reduce,QI_ROT,GetCompData") == 0,
           "IsRunning with-IROTData sequence=%s", spy.log);
+    CHECK(spy.addref_calls == 2 && spy.release_calls == 2,
+          "with-IROTData stray AddRef/Release: addref=%ld release=%ld", spy.addref_calls, spy.release_calls);
 
     got = NULL;
     hr = IRunningObjectTable_GetObject(rot, &spy.mk, &got);
@@ -485,6 +526,74 @@ static void test_rot_win11_protocol(void *ro_page)
     hr = IRunningObjectTable_Revoke(rot, cookie);
     CHECK(hr == S_OK && obj.ext_conns == 0 && obj.refs == 1 && spy.refs == 1,
           "Revoke with-IROTData hr=%#lx ext=%ld obj_refs=%ld spy_refs=%ld", hr, obj.ext_conns, obj.refs, spy.refs);
+
+    /* Case 2b (Finding #1): Repeated Register/Revoke cycles + re-lookup on same moniker */
+    for (int iter = 0; iter < 32; iter++) {
+        DWORD ck = 0;
+        hr = IRunningObjectTable_Register(rot, 0, &obj.unk, &spy.mk, &ck);
+        CHECK(hr == S_OK && ck != 0, "cycle %d Register hr=%#lx", iter, hr);
+        hr = IRunningObjectTable_Revoke(rot, ck);
+        CHECK(hr == S_OK, "cycle %d Revoke hr=%#lx", iter, hr);
+    }
+    CHECK(IRunningObjectTable_IsRunning(rot, &spy.mk) == S_FALSE, "after 32 cycles IsRunning should be S_FALSE");
+    CHECK(obj.refs == 1 && spy.refs == 1, "after 32 cycles obj_refs=%ld spy_refs=%ld", obj.refs, spy.refs);
+
+    /* Case 2c (Finding #3): Two non-IROTData monikers with distinct CLSIDs & identical GetDisplayName must NOT collide */
+    {
+        DummyObj obj2;
+        dummy_init(&obj2);
+        SpyMoniker spyA, spyB;
+        memset(&spyA, 0, sizeof(spyA));
+        memset(&spyB, 0, sizeof(spyB));
+        spyA.mk.lpVtbl = &g_spy_mk_vtbl; spyA.rd.lpVtbl = &g_spy_rd_vtbl; spyA.refs = 1; spyA.clsid = T_CLSID_CustomMoniker;
+        spyB.mk.lpVtbl = &g_spy_mk_vtbl; spyB.rd.lpVtbl = &g_spy_rd_vtbl; spyB.refs = 1; spyB.clsid = T_CLSID_CustomMoniker2;
+
+        DWORD ckA = 0, ckB = 0;
+        hr = IRunningObjectTable_Register(rot, 0, &obj.unk, &spyA.mk, &ckA);
+        CHECK(hr == S_OK && ckA != 0, "CLSID A Register hr=%#lx", hr);
+        CHECK(IRunningObjectTable_IsRunning(rot, &spyB.mk) == S_FALSE, "CLSID B must not match CLSID A in IsRunning");
+        got = (IUnknown *)(uintptr_t)0xdeadbeef;
+        hr = IRunningObjectTable_GetObject(rot, &spyB.mk, &got);
+        CHECK(hr == MK_E_UNAVAILABLE && got == NULL, "CLSID B GetObject hr=%#lx got=%p", hr, got);
+
+        hr = IRunningObjectTable_Register(rot, 0, &obj2.unk, &spyB.mk, &ckB);
+        CHECK(hr == S_OK && ckB != 0 && ckB != ckA, "CLSID B Register hr=%#lx (must be S_OK, not ALREADYREGISTERED)", hr);
+
+        got = NULL;
+        hr = IRunningObjectTable_GetObject(rot, &spyA.mk, &got);
+        CHECK(hr == S_OK && got == &obj.unk, "CLSID A GetObject got=%p", got);
+        if (got) IUnknown_Release(got);
+        got = NULL;
+        hr = IRunningObjectTable_GetObject(rot, &spyB.mk, &got);
+        CHECK(hr == S_OK && got == &obj2.unk, "CLSID B GetObject got=%p", got);
+        if (got) IUnknown_Release(got);
+
+        IRunningObjectTable_Revoke(rot, ckA);
+        IRunningObjectTable_Revoke(rot, ckB);
+    }
+
+    /* Case 2d (Finding #4b): Re-entrant MonikerEnum::Next releasing last caller ref on IEnumMoniker */
+    {
+        DWORD ckE = 0;
+        IEnumMoniker *en = NULL;
+        hr = IRunningObjectTable_Register(rot, 0, &obj.unk, &spy.mk, &ckE);
+        CHECK(hr == S_OK && ckE != 0, "Enum reentrant Register hr=%#lx", hr);
+        hr = IRunningObjectTable_EnumRunning(rot, &en);
+        CHECK(hr == S_OK && en != NULL, "EnumRunning hr=%#lx", hr);
+        if (en) {
+            spy.enum_to_release = en;
+            spy.enum_released = 0;
+            IMoniker *item = NULL;
+            ULONG fetched = 0;
+            hr = IEnumMoniker_Next(en, 1, &item, &fetched);
+            CHECK(hr == S_OK && fetched == 1 && item == &spy.mk && spy.enum_released == 1,
+                  "Reentrant MonikerEnum::Next hr=%#lx fetched=%lu item=%p rel=%d", hr, fetched, item, spy.enum_released);
+            if (item) IMoniker_Release(item);
+            /* en was already released inside spy_addref */
+        }
+        IRunningObjectTable_Revoke(rot, ckE);
+        CHECK(obj.refs == 1 && spy.refs == 1, "after EnumRunning obj_refs=%ld spy_refs=%ld", obj.refs, spy.refs);
+    }
 
     /* Case 3: PointerMoniker(NULL) -> E_INVALIDARG, PointerMoniker(non-NULL) -> E_NOTIMPL */
     IMoniker *pm = NULL, *im = NULL;
@@ -502,16 +611,18 @@ static void test_rot_win11_protocol(void *ro_page)
     hr = IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE, &obj.unk, pm, &cookie);
     CHECK(hr == E_NOTIMPL && cookie == 0, "ROT::Register(PM(non-NULL)) hr=%#lx cookie=%#lx", hr, cookie);
 
-    /* Case 4: Composite (I1, I1, P) registers cleanly in ROT while (P, I1) IROTData returns E_NOTIMPL */
+    /* Case 4 (Finding #2): Composite (I1, I1, P) registers cleanly with strong IExternalConnection while (P, I1) IROTData returns E_NOTIMPL */
     IMoniker *c1 = NULL, *c2 = NULL, *cpi = NULL;
     CreateGenericComposite(im, pm, &c1);
     CreateGenericComposite(im, c1, &c2);
     cookie = 0;
     hr = IRunningObjectTable_Register(rot, ROTFLAGS_REGISTRATIONKEEPSALIVE, &obj.unk, c2, &cookie);
     CHECK(hr == S_OK && cookie != 0, "ROT::Register(I1,I1,P) hr=%#lx", hr);
+    CHECK(obj.ext_conns == 1 && obj.refs > 1, "ROT::Register(I1,I1,P) strong ext_conns=%ld refs=%ld", obj.ext_conns, obj.refs);
     if (hr == S_OK) {
         hr = IRunningObjectTable_Revoke(rot, cookie);
-        CHECK(hr == S_OK, "ROT::Revoke(I1,I1,P) hr=%#lx", hr);
+        CHECK(hr == S_OK && obj.ext_conns == 0 && obj.refs == 1,
+              "ROT::Revoke(I1,I1,P) hr=%#lx ext=%ld refs=%ld", hr, obj.ext_conns, obj.refs);
     }
 
     CreateGenericComposite(pm, im, &cpi);

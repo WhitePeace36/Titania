@@ -1130,37 +1130,23 @@ static WINAPI HRESULT tt_CoLockObjectExternal(tt::IUnknown *obj, BOOL lock, BOOL
  * (IsEqual) within the process and by display name across processes. RegisterActiveObject /
  * GetActiveObject use the name "!{CLSID}" (Windows' item moniker) without a moniker object. */
 namespace {
-struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; WCHAR *display; std::vector<BYTE> comp; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; bool exported = false; };
+struct rot_entry { DWORD cookie; tt::IUnknown *obj; IMoniker *name; FILETIME changed; std::vector<BYTE> comp; std::string file; orpc::ObjRef ref; int in_use = 0; bool revoked = false; bool exported = false; };
 pthread_rwlock_t rot_lock = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<DWORD, rot_entry> rot;
-std::unordered_map<uint64_t, std::vector<DWORD>> rot_by_hash;
 std::unordered_map<uint64_t, std::vector<DWORD>> rot_by_comp;
 std::unordered_map<IMoniker *, std::vector<DWORD>> rot_by_moniker;
 DWORD rot_next;
 
-uint64_t name_hash(const WCHAR *d)
-{
-    uint64_t h = TT_FNV1A_64_OFFSET;
-    for (; d && *d; d++) { WCHAR c = *d >= 'a' && *d <= 'z' ? *d - 32 : *d; h = (h ^ c) * TT_FNV1A_64_PRIME; }
-    return h;
-}
 uint64_t bytes_hash(const BYTE *p, size_t n)
 {
     uint64_t h = TT_FNV1A_64_OFFSET;
     for (size_t i = 0; i < n; i++) h = (h ^ p[i]) * TT_FNV1A_64_PRIME;
     return h;
 }
-void rot_erase_locked(std::unordered_map<DWORD, rot_entry>::iterator it)
+/* Unlinks `it` from all secondary indices BEFORE moving out its `comp` vector and erasing from `rot`. */
+rot_entry rot_take_and_erase_locked(std::unordered_map<DWORD, rot_entry>::iterator it)
 {
     DWORD ck = it->first;
-    if (it->second.display) {
-        auto hit = rot_by_hash.find(name_hash(it->second.display));
-        if (hit != rot_by_hash.end()) {
-            auto &v = hit->second;
-            for (size_t i = 0; i < v.size(); i++) if (v[i] == ck) { v.erase(v.begin() + (long)i); break; }
-            if (v.empty()) rot_by_hash.erase(hit);
-        }
-    }
     if (!it->second.comp.empty()) {
         auto cit = rot_by_comp.find(bytes_hash(it->second.comp.data(), it->second.comp.size()));
         if (cit != rot_by_comp.end()) {
@@ -1177,7 +1163,9 @@ void rot_erase_locked(std::unordered_map<DWORD, rot_entry>::iterator it)
             if (v.empty()) rot_by_moniker.erase(mit);
         }
     }
+    rot_entry out = std::move(it->second);
     rot.erase(it);
+    return out;
 }
 void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
@@ -1185,7 +1173,6 @@ void rot_destroy_unlocked(rot_entry &e)
     rot_unpublish(e);
     tt_com_safe_release(e.obj);
     if (e.name) tt_com_safe_release(e.name);
-    tt_CoTaskMemFree(e.display);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */
 void rot_unpin(const std::vector<DWORD> &cookies)
@@ -1207,10 +1194,8 @@ void rot_unpin(const std::vector<DWORD> &cookies)
         tt::ScopedWrLock l(rot_lock);
         for (DWORD ck : maybe_dead) {
             auto it = rot.find(ck);
-            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
-                dead.push_back(std::move(it->second));
-                rot_erase_locked(it);
-            }
+            if (it != rot.end() && it->second.revoked && __atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0)
+                dead.push_back(rot_take_and_erase_locked(it));
         }
     }
     for (rot_entry &e : dead) rot_destroy_unlocked(e);
@@ -1237,10 +1222,8 @@ public:
     {
         if (!out || (n > 1 && !fetched)) return E_INVALIDARG;
         if (fetched && !tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
-        if (n > 0) {
-            size_t bytes = 0;
-            if (!tt::checked_mul((size_t)n, sizeof(IMoniker *), &bytes) || !tt_mem_writable(out, bytes)) return E_POINTER;
-        }
+        if (!tt_probe_write_array(out, n, sizeof(IMoniker *))) return E_POINTER;
+        AddRef();
         ULONG k = 0;
         while (k < n && pos_ < items_.size()) {
             IMoniker *m = items_[pos_++];
@@ -1248,7 +1231,9 @@ public:
             out[k++] = m;
         }
         if (fetched) *fetched = k;
-        return k == n ? S_OK : S_FALSE;
+        HRESULT hr = (k == n) ? S_OK : S_FALSE;
+        Release();
+        return hr;
     }
     HRESULT WINAPI Skip(ULONG n) override { size_t left = items_.size() - pos_; if (n > left) { pos_ = items_.size(); return S_FALSE; } pos_ += n; return S_OK; }
     HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
@@ -1264,10 +1249,9 @@ public:
 /* Win11 ROT moniker preparation: Reduce -> (optional GetTimeOfLastChange) -> QI(IROTData)->GetComparisonData,
  * or fallback GetDisplayName + GetClassID. Returns owning reduced moniker ref on success. */
 HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduced_out, FILETIME *ft_out,
-                            std::vector<BYTE> *comp_out, WCHAR **disp_out)
+                            std::vector<BYTE> *comp_out)
 {
     if (reduced_out) *reduced_out = nullptr;
-    if (disp_out) *disp_out = nullptr;
     comp_out->clear();
     if (!name || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
     typedef HRESULT (WINAPI *cbc_t)(DWORD, IBindCtx **);
@@ -1278,8 +1262,9 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     IMoniker *reduced = nullptr;
     HRESULT rhr = E_FAIL;
     { tt::AppCall app; rhr = name->Reduce(bc, 0 /* MKRREDUCE_ALL */, nullptr, &reduced); }
-    IMoniker *use_mk = (rhr >= 0 && reduced && tt_probe_com_iface(reduced, 23, true)) ? reduced : name;
-    if (use_mk == name) {
+    bool use_reduced = (rhr >= 0 && reduced && tt_probe_com_iface(reduced, 23, true));
+    IMoniker *use_mk = use_reduced ? reduced : name;
+    if (!use_reduced) {
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         reduced = nullptr;
         { tt::AppCall app; name->AddRef(); }
@@ -1367,15 +1352,14 @@ HRESULT rot_prepare_moniker(IMoniker *name, bool for_register, IMoniker **reduce
     comp_out->resize(sizeof(GUID) + (dlen + 1) * sizeof(WCHAR));
     memcpy(comp_out->data(), &clsid, sizeof(GUID));
     memcpy(comp_out->data() + sizeof(GUID), disp, (dlen + 1) * sizeof(WCHAR));
-    if (disp_out) *disp_out = disp;
-    else tt_CoTaskMemFree(disp);
+    tt_CoTaskMemFree(disp);
     if (reduced_out) *reduced_out = use_mk;
     else if (tt_probe_com_iface(use_mk, 3, true)) { tt::AppCall app; use_mk->Release(); }
     return S_OK;
 }
-/* Finds a live registered entry matching comp / display / name without calling guest IMoniker::IsEqual
- * under rot_lock. Returns the entry's cookie (0 if not found). */
-DWORD rot_find_cookie(IMoniker *name, const WCHAR *display, const std::vector<BYTE> *comp = nullptr)
+/* Finds a live registered entry matching comp (or name via IsEqual when comp is empty) without
+ * calling guest IMoniker::IsEqual under rot_lock. Returns the entry's cookie (0 if not found). */
+DWORD rot_find_cookie(IMoniker *name, const std::vector<BYTE> *comp)
 {
     std::vector<std::pair<DWORD, IMoniker *>> cand;
     std::vector<DWORD> pinned;
@@ -1389,18 +1373,9 @@ DWORD rot_find_cookie(IMoniker *name, const WCHAR *display, const std::vector<BY
                     if (it != rot.end() && !it->second.revoked && it->second.comp == *comp) return ck;
                 }
             }
+            return 0;
         }
-        if (display) {
-            auto hit = rot_by_hash.find(name_hash(display));
-            if (hit != rot_by_hash.end()) {
-                for (DWORD ck : hit->second) {
-                    auto it = rot.find(ck);
-                    if (it != rot.end() && !it->second.revoked && it->second.display && !wcs_cmp(it->second.display, display))
-                        return ck;
-                }
-            }
-        }
-        if (name && (!comp || comp->empty())) {
+        if (name) {
             auto mit = rot_by_moniker.find(name);
             if (mit != rot_by_moniker.end()) {
                 for (DWORD ck : mit->second) {
@@ -1428,10 +1403,10 @@ DWORD rot_find_cookie(IMoniker *name, const WCHAR *display, const std::vector<BY
     rot_unpin(pinned);
     return hit;
 }
-/* Pin and AddRef the object of entry `cookie` (or matching name/display/comp) outside rot_lock. */
-bool rot_lookup_obj(IMoniker *name, const WCHAR *display, const std::vector<BYTE> *comp, tt::IUnknown **out)
+/* Pin and AddRef the object of entry `cookie` (or matching name/comp) outside rot_lock. */
+bool rot_lookup_obj(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
 {
-    DWORD ck = rot_find_cookie(name, display, comp);
+    DWORD ck = rot_find_cookie(name, comp);
     if (!ck) return false;
     tt::IUnknown *obj = nullptr;
     {
@@ -1457,42 +1432,25 @@ std::string rot_dir(void)
     mkdir(d.c_str(), 0700);
     return d;
 }
-/* publishes entry e for the other processes */
+/* publishes entry e for the other processes (and holds strong IExternalConnection when requested) */
 void rot_publish(rot_entry &e, bool strong)
 {
-    if (e.comp.empty() && !e.display) return;
+    if (!strong && e.comp.empty()) return;
     std::string dir = rot_dir();
     if (dir.empty()) return;
     if (orpc::export_itf(e.obj, IID_IUnknown, 0, &e.ref, strong) < 0) return;
     e.ref.flags = orpc::REF_TABLE;
     e.exported = true;
-    char kind = 0;
-    uint64_t h = 0;
-    const void *key = nullptr;
-    uint32_t len = 0;
-    size_t elem = 1;
-    if (!e.comp.empty()) {
-        kind = 'c';
-        h = bytes_hash(e.comp.data(), e.comp.size());
-        key = e.comp.data();
-        len = (uint32_t)e.comp.size();
-        elem = 1;
-    } else if (e.display) {
-        kind = 'd';
-        h = name_hash(e.display);
-        key = e.display;
-        len = (uint32_t)tt_wcslen(e.display);
-        elem = 2;
-    } else {
-        return; /* keep e.exported = true so strong IExternalConnection stays held until Revoke */
-    }
-    char n[96]; snprintf(n, sizeof n, "/%c%016llx-%u-%u", kind, (unsigned long long)h, (unsigned)getpid(), (unsigned)e.cookie);
+    if (e.comp.empty()) return; /* keep e.exported = true so strong IExternalConnection stays held until Revoke */
+    uint64_t h = bytes_hash(e.comp.data(), e.comp.size());
+    uint32_t len = (uint32_t)e.comp.size();
+    char n[96]; snprintf(n, sizeof n, "/c%016llx-%u-%u", (unsigned long long)h, (unsigned)getpid(), (unsigned)e.cookie);
     std::string f = dir + n, tmp = f + ".tmp";
     unlink(tmp.c_str());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);   /* never through a symlink (review 103 F6) */
     FILE *o = fd >= 0 ? fdopen(fd, "wb") : nullptr;
     if (!o) { if (fd >= 0) { close(fd); unlink(tmp.c_str()); } orpc::drop_ref(e.ref); e.exported = false; return; }
-    bool ok = fwrite(&e.ref, sizeof e.ref, 1, o) == 1 && fwrite(&len, 4, 1, o) == 1 && fwrite(key, elem, len, o) == len;
+    bool ok = fwrite(&e.ref, sizeof e.ref, 1, o) == 1 && fwrite(&len, 4, 1, o) == 1 && fwrite(e.comp.data(), 1, len, o) == len;
     if (fclose(o) || !ok || rename(tmp.c_str(), f.c_str())) { unlink(tmp.c_str()); orpc::drop_ref(e.ref); e.exported = false; return; }
     e.file = f;
 }
@@ -1501,15 +1459,13 @@ void rot_unpublish(rot_entry &e)
     if (!e.file.empty()) { unlink(e.file.c_str()); e.file.clear(); }
     if (e.exported) { orpc::drop_ref(e.ref); e.exported = false; }
 }
-/* another process's registration of comp/display: its object (referenced), or null */
-tt::IUnknown *rot_remote(const WCHAR *display, const std::vector<BYTE> *comp, bool probe_only, bool *found)
+/* another process's registration of comp: its object (referenced), or null */
+tt::IUnknown *rot_remote(const std::vector<BYTE> *comp, bool probe_only, bool *found)
 {
     *found = false;
-    bool use_comp = (comp && !comp->empty());
-    if (!use_comp && !display) return nullptr;
+    if (!comp || comp->empty()) return nullptr;
     char pre[24];
-    if (use_comp) snprintf(pre, sizeof pre, "c%016llx-", (unsigned long long)bytes_hash(comp->data(), comp->size()));
-    else snprintf(pre, sizeof pre, "d%016llx-", (unsigned long long)name_hash(display));
+    snprintf(pre, sizeof pre, "c%016llx-", (unsigned long long)bytes_hash(comp->data(), comp->size()));
     std::string dir = rot_dir();
     if (dir.empty()) return nullptr;
     DIR *d = opendir(dir.c_str());
@@ -1524,22 +1480,13 @@ tt::IUnknown *rot_remote(const WCHAR *display, const std::vector<BYTE> *comp, bo
         FILE *in = fopen(f.c_str(), "rbe");
         if (!in) continue;
         orpc::ObjRef ref; uint32_t len = 0;
-        bool match = false;
-        if (use_comp) {
-            bool ok = fread(&ref, sizeof ref, 1, in) == 1 && fread(&len, 4, 1, in) == 1 && len == comp->size();
-            if (ok) {
-                std::vector<BYTE> buf(len);
-                ok = fread(buf.data(), 1, len, in) == len && memcmp(buf.data(), comp->data(), len) == 0;
-            }
-            match = ok;
-        } else {
-            bool ok = fread(&ref, sizeof ref, 1, in) == 1 && fread(&len, 4, 1, in) == 1 && len < 4096;
-            std::vector<WCHAR> name;
-            if (ok) { name.resize(len + 1); ok = fread(name.data(), 2, len, in) == len; name[len] = 0; }
-            match = ok && !wcs_cmp(name.data(), display);
+        bool ok = fread(&ref, sizeof ref, 1, in) == 1 && fread(&len, 4, 1, in) == 1 && len == comp->size();
+        if (ok) {
+            std::vector<BYTE> buf(len);
+            ok = fread(buf.data(), 1, len, in) == len && memcmp(buf.data(), comp->data(), len) == 0;
         }
         fclose(in);
-        if (!match) continue;
+        if (!ok) continue;
         if (probe_only) { *found = true; break; }
         void *obj = nullptr;
         if (orpc::import_itf(ref, IID_IUnknown, &obj) >= 0 && obj) { res = (tt::IUnknown *)obj; *found = true; break; }
@@ -1547,10 +1494,10 @@ tt::IUnknown *rot_remote(const WCHAR *display, const std::vector<BYTE> *comp, bo
     closedir(d);
     return res;
 }
-HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *display, std::vector<BYTE> comp,
+HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, std::vector<BYTE> comp,
                      const FILETIME *changed, DWORD *cookie)
 {
-    bool dup = rot_find_cookie(name, display, &comp) != 0;
+    bool dup = rot_find_cookie(name, &comp) != 0;
     if (tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->AddRef(); }
     if (name && tt_probe_com_iface(name, 3, true)) { tt::AppCall app; name->AddRef(); }
     rot_entry copy;
@@ -1558,21 +1505,20 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *disp
     {
         tt::ScopedWrLock l(rot_lock);
         do { k = ++rot_next; } while (!k || rot.count(k));
-        rot_entry e = { k, obj, name, {}, display, std::move(comp), {}, {}, 1 /* pinned during rot_publish */, false, false };
+        rot_entry e = { k, obj, name, {}, std::move(comp), {}, {}, 1 /* pinned during rot_publish */, false, false };
         if (changed) e.changed = *changed;
         else now_filetime(&e.changed);
         copy = e;
         if (!e.comp.empty()) rot_by_comp[bytes_hash(e.comp.data(), e.comp.size())].push_back(k);
-        if (display) rot_by_hash[name_hash(display)].push_back(k);
         if (name) rot_by_moniker[name].push_back(k);
         rot.emplace(k, std::move(e));
     }
     if (!dup) {
         bool other = false;
-        rot_remote(display, &copy.comp, true, &other);
+        rot_remote(&copy.comp, true, &other);
         dup = other;
     }
-    /* published outside the lock (exporting may start the COM server thread); in_use == 1 keeps copy.obj/display alive.
+    /* published outside the lock (exporting may start the COM server thread); in_use == 1 keeps copy.obj alive.
      * Both strong and weak registrations are published cross-process; only ROTFLAGS_REGISTRATIONKEEPSALIVE takes IExternalConnection. */
     rot_publish(copy, (flags & 1u /* ROTFLAGS_REGISTRATIONKEEPSALIVE */) != 0);
     bool drop_pub = false;
@@ -1583,10 +1529,8 @@ HRESULT rot_register(DWORD flags, tt::IUnknown *obj, IMoniker *name, WCHAR *disp
         if (it != rot.end()) {
             if (!it->second.revoked) { it->second.file = copy.file; it->second.ref = copy.ref; it->second.exported = copy.exported; }
             else drop_pub = true;
-            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked) {
-                dead.push_back(std::move(it->second));
-                rot_erase_locked(it);
-            }
+            if (__atomic_sub_fetch(&it->second.in_use, 1, __ATOMIC_ACQ_REL) == 0 && it->second.revoked)
+                dead.push_back(rot_take_and_erase_locked(it));
         }
     }
     if (drop_pub) rot_unpublish(copy);
@@ -1604,19 +1548,18 @@ HRESULT rot_revoke(DWORD cookie)
         if (it == rot.end() || it->second.revoked) return E_INVALIDARG;
         it->second.revoked = true;
         if (__atomic_load_n(&it->second.in_use, __ATOMIC_ACQUIRE) == 0) {
-            dead = std::move(it->second);
-            rot_erase_locked(it);
+            dead = rot_take_and_erase_locked(it);
             destroy_now = true;
         }
     }
     if (destroy_now) rot_destroy_unlocked(dead);
     return S_OK;
 }
-HRESULT rot_get(IMoniker *name, const WCHAR *display, const std::vector<BYTE> *comp, tt::IUnknown **out)
+HRESULT rot_get(IMoniker *name, const std::vector<BYTE> *comp, tt::IUnknown **out)
 {
-    if (rot_lookup_obj(name, display, comp, out)) return S_OK;
+    if (rot_lookup_obj(name, comp, out)) return S_OK;
     bool found;
-    *out = rot_remote(display, comp, false, &found);
+    *out = rot_remote(comp, false, &found);
     return *out ? S_OK : MK_E_UNAVAILABLE;
 }
 
@@ -1643,10 +1586,9 @@ public:
         IMoniker *reduced = nullptr;
         FILETIME ft = {};
         std::vector<BYTE> comp;
-        WCHAR *disp = nullptr;
-        HRESULT hr = rot_prepare_moniker(name, true, &reduced, &ft, &comp, &disp);
+        HRESULT hr = rot_prepare_moniker(name, true, &reduced, &ft, &comp);
         if (hr < 0) return hr;
-        hr = rot_register(flags, obj, reduced, disp, std::move(comp), &ft, cookie);
+        hr = rot_register(flags, obj, reduced, std::move(comp), &ft, cookie);
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         return hr;
     }
@@ -1656,12 +1598,10 @@ public:
         if (!name || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         std::vector<BYTE> comp;
-        WCHAR *disp = nullptr;
-        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp, &disp);
+        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return S_FALSE;
-        bool found = rot_find_cookie(reduced, disp, &comp) != 0;
-        if (!found) rot_remote(disp, &comp, true, &found);
-        tt_CoTaskMemFree(disp);
+        bool found = rot_find_cookie(reduced, &comp) != 0;
+        if (!found) rot_remote(&comp, true, &found);
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         return found ? S_OK : S_FALSE;
     }
@@ -1672,11 +1612,9 @@ public:
         if (!name || !tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         std::vector<BYTE> comp;
-        WCHAR *disp = nullptr;
-        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp, &disp);
+        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return hr;
-        hr = rot_get(reduced, disp, &comp, out);
-        tt_CoTaskMemFree(disp);
+        hr = rot_get(reduced, &comp, out);
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         return hr;
     }
@@ -1696,11 +1634,9 @@ public:
         if (!tt_probe_com_iface(name, 23, true)) return E_INVALIDARG;
         IMoniker *reduced = nullptr;
         std::vector<BYTE> comp;
-        WCHAR *disp = nullptr;
-        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp, &disp);
+        HRESULT hr = rot_prepare_moniker(name, false, &reduced, nullptr, &comp);
         if (hr < 0) return MK_E_UNAVAILABLE;
-        DWORD ck = rot_find_cookie(reduced, disp, &comp);
-        tt_CoTaskMemFree(disp);
+        DWORD ck = rot_find_cookie(reduced, &comp);
         if (reduced && tt_probe_com_iface(reduced, 3, true)) { tt::AppCall app; reduced->Release(); }
         if (!ck) return MK_E_UNAVAILABLE;
         bool ok = false;
@@ -1739,23 +1675,19 @@ public:
 };
 RunningObjectTable the_rot;
 
-/* "!{CLSID}": the name RegisterActiveObject registers under */
+/* "!{CLSID}": ItemMoniker comparison data that RegisterActiveObject registers under */
 TT_GUID(CLSID_ItemMoniker_r, 0x00000304, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-WCHAR *active_name(const GUID &clsid)
+std::vector<BYTE> active_comp(const GUID &clsid)
 {
-    char b[48]; WCHAR *w = (WCHAR *)tt_CoTaskMemAlloc(48 * sizeof(WCHAR));
-    if (!w) return nullptr;
-    snprintf(b, sizeof b, "!{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", clsid.d1, clsid.d2, clsid.d3,
-             clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
-    for (int i = 0;; i++) { w[i] = (WCHAR)b[i]; if (!b[i]) break; }
-    return w;
-}
-std::vector<BYTE> active_comp(const WCHAR *w)
-{
-    size_t n = tt_wcslen(w) + 1;
+    char b[48];
+    int len = snprintf(b, sizeof b, "!{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", clsid.d1, clsid.d2, clsid.d3,
+                       clsid.d4[0], clsid.d4[1], clsid.d4[2], clsid.d4[3], clsid.d4[4], clsid.d4[5], clsid.d4[6], clsid.d4[7]);
+    if (len < 0) len = 0;
+    size_t n = (size_t)len + 1;
     std::vector<BYTE> c(sizeof(GUID) + n * sizeof(WCHAR));
     memcpy(c.data(), &CLSID_ItemMoniker_r, sizeof(GUID));
-    memcpy(c.data() + sizeof(GUID), w, n * sizeof(WCHAR));
+    WCHAR *w = (WCHAR *)(c.data() + sizeof(GUID));
+    for (size_t i = 0; i < n; i++) w[i] = (WCHAR)(unsigned char)b[i];
     return c;
 }
 }
@@ -1778,9 +1710,7 @@ static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *cls
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     if (obj->QueryInterface(IID_IUnknown, (void **)&u) < 0 || !u) return E_NOINTERFACE;
-    WCHAR *n = active_name(*clsid);
-    if (!n) { u->Release(); return E_OUTOFMEMORY; }
-    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, n, active_comp(n), nullptr, reg);
+    HRESULT hr = rot_register(flags & 1 /* ACTIVEOBJECT_WEAK */ ? 0 : 1, u, nullptr, active_comp(*clsid), nullptr, reg);
     u->Release();
     return hr == MK_S_MONIKERALREADYREGISTERED ? S_OK : hr;
 }
@@ -1797,12 +1727,8 @@ static WINAPI HRESULT tt_GetActiveObject(const GUID *clsid, void *reserved, tt::
     *out = nullptr;
     if (!clsid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
-    WCHAR *n = active_name(*clsid);
-    if (!n) return E_OUTOFMEMORY;
-    std::vector<BYTE> c = active_comp(n);
-    HRESULT hr = rot_get(nullptr, n, &c, out);
-    tt_CoTaskMemFree(n);
-    return hr;
+    std::vector<BYTE> c = active_comp(*clsid);
+    return rot_get(nullptr, &c, out);
 }
 
 /* ------------------------------------------------------------------ bind contexts */
