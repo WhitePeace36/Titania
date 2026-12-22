@@ -341,11 +341,139 @@ static void test_wow64_dbghelp_and_debug_events(void)
     CloseHandle(pi.hProcess);
 }
 
-int main(void)
+/* ---- 4. DebugActiveProcess while child holds HeapLock(GetProcessHeap()) ---- */
+
+static int run_heaplock_child(const char *ready_name, const char *unlock_name, const char *stop_name)
 {
+    HANDLE hready = OpenEventA(EVENT_MODIFY_STATE, FALSE, ready_name);
+    HANDLE hunlock = OpenEventA(SYNCHRONIZE, FALSE, unlock_name);
+    HANDLE hstop = OpenEventA(SYNCHRONIZE, FALSE, stop_name);
+    if (!hready || !hunlock || !hstop) return 2;
+    HANDLE heap = GetProcessHeap();
+    if (!HeapLock(heap)) return 3;
+    SetEvent(hready);
+    /* Hold HeapLock while parent attaches and drains all initial LOAD_DLL_DEBUG_EVENTs. */
+    DWORD wr1 = WaitForSingleObject(hunlock, 15000);
+    HeapUnlock(heap);
+    DWORD wr2 = WaitForSingleObject(hstop, 15000);
+    CloseHandle(hready);
+    CloseHandle(hunlock);
+    CloseHandle(hstop);
+    return (wr1 == WAIT_OBJECT_0 && wr2 == WAIT_OBJECT_0) ? 0 : 4;
+}
+
+static void test_attach_under_heaplock(void)
+{
+    DWORD pid = GetCurrentProcessId();
+    char ready_name[64], unlock_name[64], stop_name[64];
+    snprintf(ready_name, sizeof ready_name, "tt_p2_conf_reg_hl_r_%lu", (unsigned long)pid);
+    snprintf(unlock_name, sizeof unlock_name, "tt_p2_conf_reg_hl_u_%lu", (unsigned long)pid);
+    snprintf(stop_name, sizeof stop_name, "tt_p2_conf_reg_hl_s_%lu", (unsigned long)pid);
+
+    HANDLE hready = CreateEventA(NULL, TRUE, FALSE, ready_name);
+    HANDLE hunlock = CreateEventA(NULL, TRUE, FALSE, unlock_name);
+    HANDLE hstop = CreateEventA(NULL, TRUE, FALSE, stop_name);
+    CHECK(hready != NULL && hunlock != NULL && hstop != NULL, "CreateEvent for heaplock attach");
+    if (!hready || !hunlock || !hstop) return;
+
+    char self[MAX_PATH];
+    DWORD slen = GetModuleFileNameA(NULL, self, sizeof self);
+    CHECK(slen > 0 && slen < sizeof self, "GetModuleFileNameA");
+    if (!slen) { CloseHandle(hready); CloseHandle(hunlock); CloseHandle(hstop); return; }
+
+    char cmd[MAX_PATH + 256];
+    snprintf(cmd, sizeof cmd, "\"%s\" --heaplock-child %s %s %s", self, ready_name, unlock_name, stop_name);
+
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "CreateProcessA(--heaplock-child) err=%lu", GetLastError());
+    if (!ok) { CloseHandle(hready); CloseHandle(hunlock); CloseHandle(hstop); return; }
+
+    DWORD wr = WaitForSingleObject(hready, 10000);
+    CHECK(wr == WAIT_OBJECT_0, "child HeapLock ready wait=%lu", wr);
+    if (wr == WAIT_OBJECT_0) {
+        BOOL attached = DebugActiveProcess(pi.dwProcessId);
+        CHECK(attached, "DebugActiveProcess under HeapLock err=%lu", GetLastError());
+        if (attached) {
+            DebugSetProcessKillOnExit(FALSE);
+            struct path_counts ev_cnt = { pi.hProcess, NULL, 0, 0, 0 };
+            DEBUG_EVENT de;
+            BOOL saw_cp = FALSE, saw_bp = FALSE, unlocked = FALSE;
+            for (int iters = 0; iters < 300 && !saw_bp; iters++) {
+                if (!WaitForDebugEvent(&de, unlocked ? 5000 : 300)) {
+                    if (!unlocked) {
+                        /* All initial attach events drained while HeapLock was held; now unlock so break-in can run. */
+                        SetEvent(hunlock);
+                        unlocked = TRUE;
+                        continue;
+                    }
+                    break;
+                }
+                if (de.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+                    void *ptr = NULL;
+                    SIZE_T r = 0;
+                    WCHAR name[MAX_PATH];
+                    memset(name, 0, sizeof name);
+                    if (de.u.LoadDll.lpImageName &&
+                        ReadProcessMemory(pi.hProcess, de.u.LoadDll.lpImageName, &ptr, sizeof(void *), &r) &&
+                        r == sizeof(void *) && ptr) {
+                        /* Fixed-size MAX_PATH*sizeof(WCHAR) read verifies bump page readable slack. */
+                        BOOL rpm_ok = ReadProcessMemory(pi.hProcess, ptr, name, MAX_PATH * sizeof(WCHAR), &r);
+                        CHECK(rpm_ok && r == MAX_PATH * sizeof(WCHAR),
+                              "fixed MAX_PATH ReadProcessMemory failed err=%lu r=%Iu", GetLastError(), r);
+                        if (rpm_ok) {
+                            name[MAX_PATH - 1] = 0;
+                            classify_path(&ev_cnt, name);
+                        }
+                    }
+                    if (de.u.LoadDll.hFile) CloseHandle(de.u.LoadDll.hFile);
+                } else if (de.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+                    saw_cp = TRUE;
+                    if (de.u.CreateProcessInfo.hFile) CloseHandle(de.u.CreateProcessInfo.hFile);
+                } else if (de.dwDebugEventCode == EXCEPTION_DEBUG_EVENT &&
+                           de.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
+                    saw_bp = TRUE;
+                }
+                ContinueDebugEvent(de.dwProcessId, de.dwThreadId, DBG_CONTINUE);
+            }
+            CHECK(saw_cp, "attach under HeapLock received CREATE_PROCESS_DEBUG_EVENT");
+            CHECK(saw_bp, "attach under HeapLock reached break-in without deadlocking");
+#ifdef _WIN64
+            CHECK(ev_cnt.sys32 >= 2, "x64 attach LOAD_DLL sys32=%u", ev_cnt.sys32);
+#else
+            CHECK(ev_cnt.wow64 >= 3 && ev_cnt.sys32 == 0,
+                  "i386 attach LOAD_DLL wow64=%u sys32=%u", ev_cnt.wow64, ev_cnt.sys32);
+#endif
+            CHECK(DebugActiveProcessStop(pi.dwProcessId), "DebugActiveProcessStop err=%lu", GetLastError());
+        }
+    }
+
+    SetEvent(hunlock);
+    SetEvent(hstop);
+    DWORD exit_wait = WaitForSingleObject(pi.hProcess, 10000);
+    DWORD ec = 99;
+    CHECK(exit_wait == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &ec) && ec == 0,
+          "heaplock child exit wait=%lu ec=%lu", exit_wait, ec);
+    if (exit_wait != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(hready);
+    CloseHandle(hunlock);
+    CloseHandle(hstop);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 5 && strcmp(argv[1], "--heaplock-child") == 0)
+        return run_heaplock_child(argv[2], argv[3], argv[4]);
     test_gdi_dib_virtualquery();
     test_shellfolder2_defaults();
     test_wow64_dbghelp_and_debug_events();
+    test_attach_under_heaplock();
     if (g_fail) {
         fprintf(stderr, "TEST_P2_CONF_REG_1440 FAILED (%d)\n", g_fail);
         return 1;

@@ -52,13 +52,13 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <poll.h>
 #include <signal.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
-#include <unordered_map>
 #include <vector>
 #include <time.h>
 
@@ -343,54 +343,77 @@ bool control(const dbg_msg &m)
 }
 #if !TT_64
 /* Win11 WoW64 LOAD_DLL_DEBUG_EVENT reports 32-bit system DLLs under SysWOW64 (the real mapped section path),
- * while PEB32->Ldr (m->win_path / GetModuleFileNameW) holds C:\windows\system32\. Cache a guest-readable
- * WCHAR* slot per distinct system32 DLL path so lpImageName points to a valid 32-bit pointer in the debuggee. */
+ * while PEB32->Ldr (m->win_path / GetModuleFileNameW) holds C:\windows\system32\. Cache guest-readable
+ * WCHAR* slots in dedicated anonymous bump pages (never tt_heap_alloc, so DebugActiveProcess cannot deadlock
+ * if a frozen guest thread holds HeapLock(GetProcessHeap())), leaving >= MAX_PATH*sizeof(WCHAR) readable slack
+ * at the end of every chunk so fixed-size ReadProcessMemory(..., MAX_PATH*sizeof(WCHAR)) never hits unmapped pages. */
 pthread_mutex_t wow_dbg_name_mu = PTHREAD_MUTEX_INITIALIZER;
-struct wow_dbg_name_entry { WCHAR *ptr; WCHAR text[1]; };
-std::unordered_map<std::u16string, WCHAR **> &wow_dbg_names()
-{
-    static std::unordered_map<std::u16string, WCHAR **> m;
-    return m;
-}
+struct wow_dbg_name_entry { wow_dbg_name_entry *next; uint32_t len; WCHAR *ptr; WCHAR text[1]; };
+wow_dbg_name_entry *wow_dbg_name_head = nullptr;
+uint8_t *wow_dbg_arena = nullptr;
+size_t wow_dbg_arena_pos = 0, wow_dbg_arena_cap = 0;
+
 WCHAR **wow_dbg_syswow64_slot(const WCHAR *wp, std::string *utf8_out)
 {
     if (!wp) return nullptr;
     size_t len = tt_wcslen(wp);
-    if (len <= 20 || wp[1] != (WCHAR)':') return nullptr;
+    if (len <= 20 || len > 32768 || wp[1] != (WCHAR)':') return nullptr;
     static const char k_sys[] = "\\windows\\system32\\";
     for (size_t i = 0; i < 18; i++) {
         WCHAR c = wp[2 + i];
         if (c >= (WCHAR)'A' && c <= (WCHAR)'Z') c = (WCHAR)(c + 32);
         if (c != (WCHAR)k_sys[i]) return nullptr;
     }
-    std::u16string rew((const char16_t *)wp, len);
-    static const char16_t k_wow[] = u"\\windows\\SysWOW64\\";
-    for (size_t i = 0; i < 18; i++) rew[2 + i] = k_wow[i];
-    if (utf8_out) {
-        char *u = tt_w2u((const WCHAR *)rew.c_str(), (int)rew.size());
+    static const WCHAR k_wow[18] = {
+        '\\','w','i','n','d','o','w','s','\\','S','y','s','W','O','W','6','4','\\'
+    };
+    const size_t slack = 260u * sizeof(WCHAR);
+    const size_t align = alignof(wow_dbg_name_entry);
+    size_t raw = offsetof(wow_dbg_name_entry, text) + (len + 1) * sizeof(WCHAR);
+    size_t need = (raw + align - 1) & ~(align - 1);
+    WCHAR **slot = nullptr;
+    const WCHAR *cached_text = nullptr;
+
+    pthread_mutex_lock(&wow_dbg_name_mu);
+    for (wow_dbg_name_entry *e = wow_dbg_name_head; e; e = e->next) {
+        if (e->len == len && e->text[0] == wp[0] &&
+            memcmp(e->text + 20, wp + 20, (len - 20) * sizeof(WCHAR)) == 0) {
+            slot = &e->ptr;
+            cached_text = e->text;
+            break;
+        }
+    }
+    if (!slot) {
+        if (!wow_dbg_arena || need + slack > wow_dbg_arena_cap - wow_dbg_arena_pos) {
+            size_t chunk = need + slack <= 65536u ? 65536u : ((need + slack + 4095u) & ~(size_t)4095u);
+            void *p = tt_vm_mmap_user(chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                wow_dbg_arena = (uint8_t *)p;
+                wow_dbg_arena_pos = 0;
+                wow_dbg_arena_cap = chunk;
+            }
+        }
+        if (wow_dbg_arena && need + slack <= wow_dbg_arena_cap - wow_dbg_arena_pos) {
+            auto *e = (wow_dbg_name_entry *)(wow_dbg_arena + wow_dbg_arena_pos);
+            wow_dbg_arena_pos += need;
+            e->len = (uint32_t)len;
+            e->text[0] = wp[0];
+            e->text[1] = (WCHAR)':';
+            memcpy(e->text + 2, k_wow, sizeof k_wow);
+            memcpy(e->text + 20, wp + 20, (len - 20 + 1) * sizeof(WCHAR));
+            e->ptr = e->text;
+            e->next = wow_dbg_name_head;
+            wow_dbg_name_head = e;
+            slot = &e->ptr;
+            cached_text = e->text;
+        }
+    }
+    pthread_mutex_unlock(&wow_dbg_name_mu);
+
+    if (cached_text && utf8_out) {
+        char *u = tt_w2u(cached_text, (int)len);
         if (u) { *utf8_out = u; free(u); }
     }
-    pthread_mutex_lock(&wow_dbg_name_mu);
-    auto &tab = wow_dbg_names();
-    auto it = tab.find(rew);
-    if (it != tab.end()) {
-        WCHAR **slot = it->second;
-        pthread_mutex_unlock(&wow_dbg_name_mu);
-        return slot;
-    }
-    pthread_mutex_unlock(&wow_dbg_name_mu);
-    size_t bytes = offsetof(wow_dbg_name_entry, text) + (len + 1) * sizeof(WCHAR);
-    auto *e = (wow_dbg_name_entry *)tt_heap_alloc(bytes, false);
-    if (!e) return nullptr;
-    memcpy(e->text, rew.c_str(), len * sizeof(WCHAR));
-    e->text[len] = 0;
-    e->ptr = e->text;
-    WCHAR **slot = &e->ptr;
-    pthread_mutex_lock(&wow_dbg_name_mu);
-    auto res = tab.emplace(std::move(rew), slot);
-    if (!res.second) slot = res.first->second;
-    pthread_mutex_unlock(&wow_dbg_name_mu);
-    if (!res.second) tt_heap_free(e);
     return slot;
 }
 #endif

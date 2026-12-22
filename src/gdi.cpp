@@ -877,7 +877,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
         DWORD vm_err = 0;
         uint8_t *mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
         if (!mem) { delete b; return nullptr; }
-        b->map = mem; b->map_len = n ? n : 1; b->mem = mem;
+        b->map = mem; b->mem = mem;
         if (src->pitch > 0) { b->top = mem; b->pitch = b->stride; }
         else { b->top = mem + (size_t)b->stride * (size_t)(h - 1); b->pitch = -b->stride; }
         memcpy(b->pal, src->pal, sizeof b->pal); b->ncolors = src->ncolors;
@@ -1107,7 +1107,7 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         DWORD vm_err = 0;
         mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
         if (!mem) { delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-        b->map = mem; b->map_len = n ? n : 1;
+        b->map = mem;
     }
     b->mem = mem;
     if (d.h < 0) { b->top = mem; b->pitch = b->stride; }

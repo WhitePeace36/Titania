@@ -44,7 +44,7 @@ struct gdi_bitmap : gdi_obj {
     uint8_t *mem = nullptr;    /* what to free */
     bool owned = false, dib = false;
     bool kmt = false;          /* D3DKMTCreateDCFromMemory: the caller's top-down memory (pitch may exceed stride), never freed */
-    void *map = nullptr; size_t map_len = 0;   /* a DIB section's own anonymous memory */
+    void *map = nullptr;   /* a DIB section's own VirtualAlloc memory */
     void *view = nullptr;   /* a DIB section in a file mapping: GDI's MapViewOfFile view (UnmapViewOfFile on delete) */
     uint32_t pal[256] = {}; int ncolors = 0;   /* 0x00RRGGBB, for bpp <= 8 */
     uint32_t masks[4] = {}; bool bitfields = false;
