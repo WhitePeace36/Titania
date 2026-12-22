@@ -3412,6 +3412,7 @@ run "test_p7b_hybrid_nvapi_gamescope_1440 (Phase 7.1B: Hybrid GPU PRIME/DXCore/D
   python3 -I -c "import os,socket,subprocess,sys; d=sys.argv[1]; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.bind(d+\"/gamescope-test-7b\"); s.listen(2); s.settimeout(5); env={k:v for k,v in os.environ.items() if k != \"WAYLAND_SOCKET\"}; env.update({\"WAYLAND_DISPLAY\":\"\",\"XDG_RUNTIME_DIR\":d,\"GAMESCOPE_WAYLAND_DISPLAY\":\"gamescope-test-7b\",\"TITANIA_TEST_ENV\":\"1\",\"PIPEWIRE_REMOTE\":\"titania-no-such-server\",\"TITANIA_STRICT\":\"1\"}); p=subprocess.Popen([\"../titania\",\"test_p7b_hybrid_nvapi_gamescope_1440.exe\",\"--mode\",\"gamescope-env\"],env=env); c,_=s.accept(); c.close(); s.close(); sys.exit(p.wait())" "$D" &&
   echo "TEST_P7B_HYBRID_NVAPI_GAMESCOPE_1440 ALL OK"
 '
+run "test_p7f3_seq_fuzz_tail_1440 (Phase 7.2 Part 3: differential multi-stage stateful sequence fuzzer — tail subsystems)" "TEST_P7F3_SEQ_FUZZ_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f3_seq_fuzz_tail_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

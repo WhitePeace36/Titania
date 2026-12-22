@@ -69,6 +69,8 @@ TT_GUID(IID_IAsyncAction_ws,           0x5a648006, 0x843a, 0x4da9, 0x86, 0x5b, 0
 TT_GUID(IID_IStorageItem_,             0x4207a996, 0xca2f, 0x42f7, 0xbd, 0xe8, 0x8b, 0x10, 0x45, 0x7a, 0x7f, 0x30);
 TT_GUID(IID_IStorageFile_ws,           0xfa3f6186, 0x4214, 0x428c, 0xa6, 0x4c, 0x14, 0xc9, 0xac, 0x73, 0x15, 0xea);
 TT_GUID(IID_IStorageFolder_ws,         0x72d1cb78, 0xb3ef, 0x4f75, 0xa8, 0x0b, 0x6f, 0xd9, 0xda, 0xe2, 0x94, 0x4b);
+TT_GUID(IID_IStorageFileStatics_ws,    0x5984c710, 0xdaf2, 0x43c8, 0x8b, 0xb4, 0xa4, 0xd3, 0xea, 0xcf, 0xd0, 0x3f);
+TT_GUID(IID_IStorageFolderStatics_ws,  0x08f327ff, 0x85d5, 0x48b9, 0xae, 0xe9, 0x28, 0x51, 0x1e, 0x33, 0x9f, 0x9f);
 TT_GUID(IID_IStorageStreamTransaction_ws, 0xf67cf363, 0xa53d, 0x4d94, 0xae, 0x2c, 0x67, 0x23, 0x2d, 0x93, 0xac, 0xdd);
 TT_GUID(IID_IAsyncOp_StorageStreamTx_ws,  0x0d81405a, 0x9bd3, 0x5e87, 0x82, 0xf4, 0x9b, 0x41, 0x28, 0xa8, 0x87, 0xeb);
 TT_GUID(IID_IAsyncOp_Ras_ws,           0x430ecece, 0x1418, 0x5d19, 0x81, 0xb2, 0x5d, 0xdb, 0x38, 0x16, 0x03, 0xcc);
@@ -3200,10 +3202,178 @@ static bool path_is_equal_or_under(const std::u16string &cand_raw, const std::u1
     return c.size() == r.size() || r.back() == u'\\' || c[r.size()] == u'\\';
 }
 
+struct IStorageFolderStatics_ws : tt::IInspectable {
+    virtual HRESULT WINAPI GetFolderFromPathAsync(HSTRING path, tt::IInspectable **operation) = 0;
+};
+
+struct IStorageFileStatics_ws : tt::IInspectable {
+    virtual HRESULT WINAPI GetFileFromPathAsync(HSTRING path, tt::IInspectable **operation) = 0;
+    virtual HRESULT WINAPI GetFileFromApplicationUriAsync(IUriRuntimeClass_ws *uri, tt::IInspectable **operation) = 0;
+    virtual HRESULT WINAPI CreateStreamedFileAsync(HSTRING displayName, tt::IUnknown *dataRequested, tt::IInspectable *thumbnail, tt::IInspectable **operation) = 0;
+    virtual HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *fileToReplace, tt::IUnknown *dataRequested, tt::IInspectable *thumbnail, tt::IInspectable **operation) = 0;
+    virtual HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING displayName, IUriRuntimeClass_ws *uri, tt::IInspectable *thumbnail, tt::IInspectable **operation) = 0;
+    virtual HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *fileToReplace, IUriRuntimeClass_ws *uri, tt::IInspectable *thumbnail, tt::IInspectable **operation) = 0;
+};
+
+static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, tt::IInspectable **op)
+{
+    if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
+    *op = nullptr;
+    uint32_t len = 0;
+    const WCHAR *buf = path ? tt_hstring_buffer(path, &len) : nullptr;
+    if (!buf || !len) return E_INVALIDARG;
+    std::u16string full((const char16_t *)buf, len);
+    const GUID &op_iid = want_folder ? IID_IAsyncOp_StorageFolder_ws : IID_IAsyncOp_StorageFile_ws;
+    const char16_t *op_cls = want_folder
+        ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
+        : u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFile>";
+    struct { DWORD attrs; DWORD ctLo, ctHi; DWORD atLo, atHi; DWORD wtLo, wtHi; DWORD szHi, szLo; } fad = {};
+    auto gx = (BOOL (WINAPI *)(const WCHAR *, int, void *))tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    if (!gx || !gx((const WCHAR *)full.c_str(), 0, &fad)) {
+        DWORD e = tt_get_last_error();
+        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(e ? e : 2), op_iid, op_cls);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+    bool is_dir = (fad.attrs & 0x10u) != 0;
+    if (is_dir != want_folder) {
+        *op = new (std::nothrow) CompletedOpenReadOp(nullptr, hr_from_win32(2), op_iid, op_cls);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+    int64_t created = (int64_t)(((uint64_t)fad.ctHi << 32) | fad.ctLo);
+    auto *obj = new (std::nothrow) StorageItemObj(std::move(full), fad.attrs, created);
+    if (!obj) return E_OUTOFMEMORY;
+    tt::IInspectable *res = want_folder
+        ? static_cast<tt::IInspectable *>(obj->as_folder())
+        : static_cast<tt::IInspectable *>(obj->as_file());
+    *op = new (std::nothrow) CompletedOpenReadOp(res, S_OK, op_iid, op_cls);
+    obj->Release();
+    return *op ? S_OK : E_OUTOFMEMORY;
+}
+
+class StorageFolderFactory final : public tt::IActivationFactory {
+    struct StaticsTearOff final : IStorageFolderStatics_ws {
+        StorageFolderFactory *p;
+        explicit StaticsTearOff(StorageFolderFactory *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI GetFolderFromPathAsync(HSTRING path, tt::IInspectable **op) override
+        {
+            return get_storage_item_from_path_async(path, true, op);
+        }
+    };
+    std::atomic<ULONG> ref{1};
+    StaticsTearOff statics{this};
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IActivationFactory) {
+            AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (*piid == IID_IStorageFolderStatics_ws) {
+            AddRef(); *out = static_cast<IStorageFolderStatics_ws *>(&statics); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IStorageFolderStatics_ws }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    }
+};
+
+class StorageFileFactory final : public tt::IActivationFactory {
+    struct StaticsTearOff final : IStorageFileStatics_ws {
+        StorageFileFactory *p;
+        explicit StaticsTearOff(StorageFileFactory *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &i, void **o) override { return p->QueryInterface(i, o); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
+        HRESULT WINAPI GetFileFromPathAsync(HSTRING path, tt::IInspectable **op) override
+        {
+            return get_storage_item_from_path_async(path, false, op);
+        }
+        HRESULT WINAPI GetFileFromApplicationUriAsync(IUriRuntimeClass_ws *, tt::IInspectable **op) override
+        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI CreateStreamedFileAsync(HSTRING, tt::IUnknown *, tt::IInspectable *, tt::IInspectable **op) override
+        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI ReplaceWithStreamedFileAsync(IStorageFile_ws *, tt::IUnknown *, tt::IInspectable *, tt::IInspectable **op) override
+        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI CreateStreamedFileFromUriAsync(HSTRING, IUriRuntimeClass_ws *, tt::IInspectable *, tt::IInspectable **op) override
+        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *, IUriRuntimeClass_ws *, tt::IInspectable *, tt::IInspectable **op) override
+        { if (op && tt_mem_writable(op, sizeof(*op))) *op = nullptr; return E_NOTIMPL; }
+    };
+    std::atomic<ULONG> ref{1};
+    StaticsTearOff statics{this};
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
+            *piid == IID_IActivationFactory) {
+            AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (*piid == IID_IStorageFileStatics_ws) {
+            AddRef(); *out = static_cast<IStorageFileStatics_ws *>(&statics); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **iids) override { return ws_get_iids(c, iids, { &IID_IActivationFactory, &IID_IStorageFileStatics_ws }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+    }
+};
+
+static HRESULT get_storage_folder_factory(const GUID &iid, void **out)
+{
+    auto *f = new (std::nothrow) StorageFolderFactory();
+    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+
+static HRESULT get_storage_file_factory(const GUID &iid, void **out)
+{
+    auto *f = new (std::nothrow) StorageFileFactory();
+    if (!f) { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+
 } // namespace tt_windows_storage
 
 TT_WINRT_CLASS(ws_inmem_ras, u"Windows.Storage.Streams.InMemoryRandomAccessStream", tt_windows_storage::get_inmem_ras_factory)
 TT_WINRT_CLASS(ws_ras_ref, u"Windows.Storage.Streams.RandomAccessStreamReference", tt_windows_storage::get_ras_ref_factory)
+TT_WINRT_CLASS(ws_storage_folder, u"Windows.Storage.StorageFolder", tt_windows_storage::get_storage_folder_factory)
+TT_WINRT_CLASS(ws_storage_file, u"Windows.Storage.StorageFile", tt_windows_storage::get_storage_file_factory)
 
 /* ------------------------------------------------------------------ DLL entry points */
 
@@ -3256,6 +3426,12 @@ static WINAPI HRESULT tt_ws_DllGetActivationFactory(HSTRING classid, tt::IActiva
     }
     if (cls == u"Windows.Storage.Streams.RandomAccessStreamReference") {
         return tt_windows_storage::get_ras_ref_factory(IID_IActivationFactory, (void **)factory);
+    }
+    if (cls == u"Windows.Storage.StorageFolder") {
+        return tt_windows_storage::get_storage_folder_factory(IID_IActivationFactory, (void **)factory);
+    }
+    if (cls == u"Windows.Storage.StorageFile") {
+        return tt_windows_storage::get_storage_file_factory(IID_IActivationFactory, (void **)factory);
     }
     if (cls == u"Windows.Storage.KnownFolders" || cls == u"Windows.Storage.PathIO") {
         return tt_winrt_get_class_factory(cls.c_str(), IID_IActivationFactory, (void **)factory);
