@@ -215,6 +215,7 @@ int exiting;                /* EXIT_PROCESS went out */
 uint32_t attach_pending;    /* attach_events() is still delivering initial attach records */
 uint32_t pending_breakin;   /* a break-in arrived while attach_pending was set (deferred until attach finishes) */
 uint32_t port_gen;          /* futex: bumped when a port is installed (the DEBUG_PROCESS start waits for it) */
+bool port_created;          /* true while current port came from HD_CREATED (not HD_ATTACH) */
 bool kill_on_exit = true;
 bool no_inherit;            /* DEBUG_ONLY_THIS_PROCESS: our children are not debugged with us */
 pthread_t port_thread;
@@ -296,6 +297,7 @@ void detach(void)
     pthread_mutex_lock(&state_lock);
     int fd = port_fd;
     __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&port_created, false, __ATOMIC_RELEASE);
     __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE);
     to_res.swap(dbg_attach_susp);
@@ -655,6 +657,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     kill_on_exit = true;
     __atomic_store_n(&no_inherit, ni, __ATOMIC_RELEASE);
     __atomic_store_n(&port_fd, fd, __ATOMIC_RELEASE);
+    __atomic_store_n(&port_created, created, __ATOMIC_RELEASE);
     __atomic_store_n(&start_sent, 0, __ATOMIC_RELEASE);   /* (set once CREATE_PROCESS went out: process_start, attach_events) */
     __atomic_store_n(&attach_pending, created ? 0u : 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, (!created && auto_breakin) ? 1u : 0u, __ATOMIC_RELEASE);
@@ -664,7 +667,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     pthread_t th;
     int r = pthread_create(&th, &a, port_main, created ? NULL : (void *)1);
     pthread_attr_destroy(&a);
-    if (r) { __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE); __atomic_store_n(&no_inherit, prev_ni, __ATOMIC_RELEASE); __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (r) { __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE); __atomic_store_n(&port_created, false, __ATOMIC_RELEASE); __atomic_store_n(&no_inherit, prev_ni, __ATOMIC_RELEASE); __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
     if (ni && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_NO_DEBUG_INHERIT_LIVE, __ATOMIC_RELEASE);
     port_thread = th; port_thread_set = true;
     pthread_mutex_unlock(&state_lock);
@@ -825,19 +828,24 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
 extern "C" void tt_heap_apply_debug_flags(void);
 void tt_dbg_process_start(tt_module *main)
 {
-    /* the creator hands the port over right after CreateProcess; wait on port_gen==0 (not port_fd<0) so a
-     * kill_on_exit=false debugger that already detached before process_start does not stall us for 30s */
-    for (int i = 0; __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) == 0; i++) {
-        if (i >= 300 || !tt_pid_alive((pid_t)tt_spawn_info->parent_pid)) {
+    /* the creator hands the port over right after CreateProcess; wait on port_gen==0 (not port_fd<0) against a
+     * fixed CLOCK_MONOTONIC deadline so an early kill_on_exit=false detach or EINTR never stalls/kills us */
+    const uint64_t deadline = tt_monotonic_100ns() + 300000000ULL;   /* 30 s */
+    while (__atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) == 0) {
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= deadline || !tt_pid_alive((pid_t)tt_spawn_info->parent_pid)) {
+            if (__atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) != 0) break;
             tt_log("created for a debugger that never attached: ending\n");
             tt_exit_process((int)STATUS_DEBUGGER_INACTIVE_);
         }
         uint32_t g = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
         if (g != 0) break;
-        struct timespec ts = { 0, 100 * 1000000 };
+        uint64_t rem_ns = (deadline - now) * 100ULL;
+        if (rem_ns > 100000000ULL) rem_ns = 100000000ULL;
+        struct timespec ts = { 0, (long)rem_ns };
         tt_futex_wait(&port_gen, g, &ts);
     }
-    if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0) return;
+    if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&port_created, __ATOMIC_ACQUIRE)) return;
     /* a process created by a debugger has the debug heap flags (FLG_HEAP_ENABLE_TAIL_CHECK | FREE_CHECK |
      * VALIDATE_PARAMETERS), as on Windows, unless _NO_DEBUG_HEAP=1 */
     char *nd = tt_env_get("_NO_DEBUG_HEAP");

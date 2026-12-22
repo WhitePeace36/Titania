@@ -144,6 +144,7 @@ typedef LONG (WINAPI *fn_NtQIP)(HANDLE, ULONG, void *, ULONG, ULONG *);
 typedef LONG (WINAPI *fn_NtWow64QIP64)(HANDLE, ULONG, void *, ULONG, ULONG *);
 typedef LONG (WINAPI *fn_NtWow64RVM64)(HANDLE, uint64_t, void *, uint64_t, uint64_t *);
 typedef LONG (WINAPI *fn_NtCreateDebugObject)(HANDLE *, ACCESS_MASK, OA_T *, ULONG);
+typedef LONG (WINAPI *fn_NtDebugActiveProcess)(HANDLE, HANDLE);
 typedef void (WINAPI *fn_DbgUiSetThreadDebugObject)(HANDLE);
 typedef BOOL (WINAPI *fn_Wow64Disable)(void **);
 typedef BOOL (WINAPI *fn_Wow64Revert)(void *);
@@ -397,9 +398,10 @@ static void test_i386_wow64_peb64_ldr(HMODULE nt)
 static void test_debug_early_detach(HMODULE nt)
 {
     fn_NtCreateDebugObject pNtCreateDbg = (fn_NtCreateDebugObject)GetProcAddress(nt, "NtCreateDebugObject");
+    fn_NtDebugActiveProcess pNtDbgAttach = (fn_NtDebugActiveProcess)GetProcAddress(nt, "NtDebugActiveProcess");
     fn_DbgUiSetThreadDebugObject pSetDbg = (fn_DbgUiSetThreadDebugObject)GetProcAddress(nt, "DbgUiSetThreadDebugObject");
-    CHECK(pNtCreateDbg && pSetDbg, "NtCreateDebugObject / DbgUiSetThreadDebugObject missing");
-    if (!pNtCreateDbg || !pSetDbg) return;
+    CHECK(pNtCreateDbg && pNtDbgAttach && pSetDbg, "NtCreateDebugObject / NtDebugActiveProcess / DbgUiSetThreadDebugObject missing");
+    if (!pNtCreateDbg || !pNtDbgAttach || !pSetDbg) return;
 
     char self_a[MAX_PATH] = "";
     GetModuleFileNameA(NULL, self_a, MAX_PATH);
@@ -503,6 +505,79 @@ static void test_debug_early_detach(HMODULE nt)
                 CloseHandle(pi.hThread);
                 CloseHandle(pi.hProcess);
             }
+        }
+    }
+
+    /* Case D: CREATE_SUSPENDED | DEBUG_PROCESS (kill_on_exit=0) -> close dbg1 -> attach dbg2 -> ResumeThread:
+     * dbg2 must receive exactly ONE CREATE_PROCESS_DEBUG_EVENT (no duplicate from tt_dbg_process_start) */
+    {
+        HANDLE dbg1 = NULL, dbg2 = NULL;
+        LONG st1 = pNtCreateDbg(&dbg1, 0x001F000Fu, &oa, 0);
+        LONG st2 = pNtCreateDbg(&dbg2, 0x001F000Fu, &oa, 0);
+        CHECK(st1 == 0 && dbg1 && st2 == 0 && dbg2, "Case D NtCreateDebugObject st1=0x%lx st2=0x%lx",
+              (unsigned long)st1, (unsigned long)st2);
+        if (st1 == 0 && dbg1 && st2 == 0 && dbg2) {
+            pSetDbg(dbg1);
+            STARTUPINFOA si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof si);
+            si.cb = sizeof si;
+            memset(&pi, 0, sizeof pi);
+            BOOL ok = CreateProcessA(self_a, cmd_exit0, NULL, NULL, FALSE,
+                                     DEBUG_PROCESS | CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+            CHECK(ok, "Case D CreateProcessA failed gle=%lu", GetLastError());
+            CloseHandle(dbg1);
+            pSetDbg(NULL);
+            if (ok) {
+                /* Retry briefly until dbg1's async DBGM_DETACH clears port_fd in the child */
+                LONG ast = -1;
+                for (int tries = 0; tries < 100; tries++) {
+                    ast = pNtDbgAttach(pi.hProcess, dbg2);
+                    if (ast == 0) break;
+                    Sleep(10);
+                }
+                CHECK(ast == 0, "Case D NtDebugActiveProcess(dbg2) failed st=0x%lx", (unsigned long)ast);
+                pSetDbg(dbg2);
+                ResumeThread(pi.hThread);
+
+                int create_proc_cnt = 0, exit_proc_cnt = 0;
+                DWORD exit_ev_code = 0xdeadbeefU;
+                DWORD start_ms = GetTickCount();
+                while (GetTickCount() - start_ms < 5000) {
+                    DEBUG_EVENT ev;
+                    memset(&ev, 0, sizeof ev);
+                    if (!WaitForDebugEvent(&ev, 500)) continue;
+                    if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
+                        create_proc_cnt++;
+                        if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
+                    } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+                        if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
+                    } else if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
+                        exit_proc_cnt++;
+                        exit_ev_code = ev.u.ExitProcess.dwExitCode;
+                    }
+                    ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
+                    if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) break;
+                }
+                CHECK(create_proc_cnt == 1, "Case D expected 1 CREATE_PROCESS_DEBUG_EVENT, got %d", create_proc_cnt);
+                CHECK(exit_proc_cnt == 1 && exit_ev_code == 0,
+                      "Case D expected EXIT_PROCESS code=0 (cnt=%d code=0x%lx)",
+                      exit_proc_cnt, (unsigned long)exit_ev_code);
+
+                DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+                DWORD ec = 0xdeadbeefU;
+                GetExitCodeProcess(pi.hProcess, &ec);
+                CHECK(w == WAIT_OBJECT_0 && ec == 0,
+                      "Case D child exit wait=%lu ec=0x%lx", (unsigned long)w, (unsigned long)ec);
+                if (w != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 1);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            pSetDbg(NULL);
+            CloseHandle(dbg2);
+        } else {
+            if (dbg1) CloseHandle(dbg1);
+            if (dbg2) CloseHandle(dbg2);
         }
     }
 }

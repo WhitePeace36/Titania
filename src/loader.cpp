@@ -192,13 +192,14 @@ static void ldr64_sync_links(ldr_global_mem *g)
         uint64_t e_init = (uint64_t)(uintptr_t)&g->main_ent64.InInitializationOrderLinks;
         uint64_t e_hash = (uint64_t)(uintptr_t)&g->main_ent64.HashLinks;
         uint64_t e_node = (uint64_t)(uintptr_t)&g->main_ent64.NodeModuleLink;
-        g->ldr64.InLoadOrderModuleList = { e_load, e_load };
         g->main_ent64.InLoadOrderLinks = { l_load, l_load };
-        g->ldr64.InMemoryOrderModuleList = { e_mem, e_mem };
         g->main_ent64.InMemoryOrderLinks = { l_mem, l_mem };
         g->main_ent64.InInitializationOrderLinks = { e_init, e_init };
         g->main_ent64.HashLinks = { e_hash, e_hash };
         g->main_ent64.NodeModuleLink = { e_node, e_node };
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        g->ldr64.InLoadOrderModuleList = { e_load, e_load };
+        g->ldr64.InMemoryOrderModuleList = { e_mem, e_mem };
     } else {
         g->ldr64.InLoadOrderModuleList = { l_load, l_load };
         g->ldr64.InMemoryOrderModuleList = { l_mem, l_mem };
@@ -563,6 +564,14 @@ void tt_ldr_rehash_module(tt_module *m)
     list_unlink(&m->ldr->HashLinks);
     m->ldr->BaseNameHashValue = ldr_hash_base_name(m->ldr->BaseDllName);
     list_append(&ldr_hash_table[m->ldr->BaseNameHashValue & 31u], &m->ldr->HashLinks);
+#if !TT_64
+    if (m == tt_main_module) {
+        ldr_global_mem *g = ldr_globals();
+        g->main_ent64.FullDllName = { m->ldr->FullDllName.Length, m->ldr->FullDllName.MaximumLength, 0, (uint64_t)(uintptr_t)m->ldr->FullDllName.Buffer };
+        g->main_ent64.BaseDllName = { m->ldr->BaseDllName.Length, m->ldr->BaseDllName.MaximumLength, 0, (uint64_t)(uintptr_t)m->ldr->BaseDllName.Buffer };
+        g->main_ent64.BaseNameHashValue = m->ldr->BaseNameHashValue;
+    }
+#endif
 }
 
 /* waits until every module list read section that began before the call has ended: a module
