@@ -115,6 +115,7 @@ struct tcp_bind_ent {
     socklen_t ss_len;
 };
 static pthread_mutex_t excl_bind_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t bind_reuse_retry_m = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uint32_t, std::vector<tcp_bind_ent>> excl_binds_by_key;
 static std::unordered_map<tt_sock *, uint32_t> excl_bind_sock_key;
 static inline uint32_t excl_bind_key(int type, uint16_t port)
@@ -245,6 +246,7 @@ static int tcp_bind_reserve(const tcp_bind_ent &b)
                     if (e.excl) { err = WSAEACCES; break; }
                 } else if (ov == 3) {   /* b strictly broader than e */
                     if (b.excl) err = WSAEADDRINUSE;
+                    else if (e.excl && b.reuse) { err = WSAEACCES; break; }
                 }
             }
         }
@@ -506,8 +508,6 @@ static void sock_teardown(tt_object *o)
     if (!own) retire_fd_locked(s, fd);
     pthread_mutex_unlock(&s->m);
     if (close_hwnd) post_msg(close_hwnd, close_msg, (WPARAM)close_wp, (LPARAM)WS_FD_CLOSE);
-    uint16_t freed_port = 0;
-    excl_bind_remove(s, &freed_port);
     /* a connection WSAAccept deferred goes with the listener, not with the last reference to it */
     if (int dfd = __atomic_exchange_n(&s->deferred_fd, -1, __ATOMIC_ACQ_REL); dfd >= 0) close(dfd);
     if (fin) {
@@ -585,6 +585,8 @@ static void sock_teardown(tt_object *o)
     } else {
         free(tail_buf);
     }
+    uint16_t freed_port = 0;
+    excl_bind_remove(s, &freed_port);
     if (freed_port) excl_bind_promote_port(freed_port);
     if (ev) tt_object_release(ev);
     if (note_armed) addr_note_disarm(o);   /* (the caller still holds o) */
@@ -686,24 +688,26 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
     }
     if (bind(r.fd, (sockaddr *)&ss, n)) {
         int e = errno;
-        if (e == EADDRINUSE && is_ip_bind && !win_excl) {
+        if (e == EADDRINUSE && is_ip_bind && (!win_excl || is_udp_ip)) {
             /* In-process wildcard + specific bind (e.g. 0.0.0.0:P + 127.0.0.1:P) already passed
              * Windows conflict rules in tcp_bind_reserve above; enable SO_REUSEADDR (+ SO_REUSEPORT
              * for TCP, where Linux requires it alongside a listening wildcard socket) on both sockets
-             * so Linux allows both to bind/listen and routes specific-IP traffic to the specific socket. */
+             * so Linux allows both to bind/listen and routes specific-IP traffic to the specific socket.
+             * For UDP, restore kernel SO_REUSEADDR unconditionally after bind() so SO_EXCLUSIVEADDRUSE
+             * and default cross-process exclusivity are never weakened. */
             std::vector<tt::Ref> peers;
             {
                 tt::ScopedLock lk(excl_bind_m);
                 auto bit = excl_binds_by_key.find(excl_bind_key(r.s->type, bent.port));
                 if (bit != excl_binds_by_key.end()) {
                     for (const auto &ex : bit->second) {
-                        if (ex.s == r.s || !ex.o || ex.excl) continue;
+                        if (ex.s == r.s || !ex.o) continue;
                         int ov = bind_overlap(ex, bent);
-                        if (ov == 2 || ov == 3) {
-                            int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
-                            while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
-                            if (refs > 0) peers.push_back(tt::Ref(ex.o));
-                        }
+                        if (ov != 2 && ov != 3) continue;
+                        if (ex.excl && !(is_udp_ip && ov == 3)) continue;
+                        int refs = __atomic_load_n(&ex.o->refs, __ATOMIC_RELAXED);
+                        while (refs > 0 && !__atomic_compare_exchange_n(&ex.o->refs, &refs, refs + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+                        if (refs > 0) peers.push_back(tt::Ref(ex.o));
                     }
                 }
             }
@@ -712,6 +716,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 std::vector<saved_peer> saved;
                 saved.reserve(peers.size());
                 int one = 1;
+                tt::ScopedLock retry_lk(bind_reuse_retry_m);
                 for (auto &po : peers) {
                     int pfd = __atomic_load_n(&po->u.file.fd, __ATOMIC_ACQUIRE);
                     if (pfd >= 0) {
@@ -728,9 +733,10 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
                 if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
                 if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
-                else {
-                    e = errno;
-                    /* Restore peer and r.fd reuse options on failed retry so cross-process exclusivity is not weakened */
+                else e = errno;
+                if (e || is_udp_ip) {
+                    /* Restore peer and r.fd reuse options on failed retry (and always for UDP, where Linux
+                     * does not re-check SO_REUSEADDR after bind) so cross-process exclusivity is preserved. */
                     for (const auto &sp : saved) {
                         if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
                         if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
