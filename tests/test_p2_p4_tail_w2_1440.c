@@ -42,6 +42,23 @@ struct win_pcap_send_queue { uint32_t maxlen; uint32_t len; char *buffer; };
 struct win_pcap_etherent { uint8_t addr[6]; char name[122]; };
 struct win_eproto { const char *s; uint16_t p; };
 
+/* Concurrent lazy-init worker context (Finding 3 regression test) */
+struct RaceCtx {
+    void *handle;
+    void *(__cdecl *fn_ptr)(void *);
+    HANDLE (__cdecl *fn_ev)(void *);
+    void *out_ptr;
+    HANDLE out_ev;
+};
+
+static DWORD WINAPI race_get_worker(LPVOID arg)
+{
+    struct RaceCtx *c = (struct RaceCtx *)arg;
+    if (c->fn_ptr) c->out_ptr = c->fn_ptr(c->handle);
+    if (c->fn_ev) c->out_ev = c->fn_ev(c->handle);
+    return 0;
+}
+
 static void test_wpcap(void)
 {
     HMODULE h = LoadLibraryA("wpcap.dll");
@@ -90,6 +107,11 @@ static void test_wpcap(void)
         CHECK(fn_validate(bad_div, 2) == 0, "bpf_validate rejects div-by-zero");
         struct win_bpf_insn bad_end[1] = { { 0x00 /* LD|W|IMM */, 0, 0, 1 } };
         CHECK(fn_validate(bad_end, 1) == 0, "bpf_validate rejects non-RET ending");
+        /* Finding 4 regression: upper 8 bits of 16-bit opcode must be rejected */
+        struct win_bpf_insn bad_hi[1] = { { 0xFF06 /* garbage high byte + RET|K */, 0, 0, 1500 } };
+        CHECK(fn_validate(bad_hi, 1) == 0, "bpf_validate rejects nonzero upper opcode byte");
+        uint8_t dummy_pkt[16] = {0};
+        CHECK(fn_filter(bad_hi, dummy_pkt, 16, 16) == 0, "bpf_filter rejects nonzero upper opcode byte");
 
         /* Craft IPv4 Ethernet packet vs ARP packet */
         uint8_t ip_pkt[34]; memset(ip_pkt, 0, sizeof(ip_pkt)); ip_pkt[12] = 0x08; ip_pkt[13] = 0x00;
@@ -119,6 +141,10 @@ static void test_wpcap(void)
         int ty = 0; char rh[256] = {0}, rp[256] = {0}, rn[256] = {0};
         CHECK(fn_psrc(src, &ty, rh, rp, rn, err) == 0 && ty == 3 && strcmp(rh, "10.0.0.1") == 0 && strcmp(rp, "2002") == 0 && strcmp(rn, "eth0") == 0, "parsesrcstr round-trip");
         CHECK(fn_mksrc(src, 1, NULL, NULL, "C:\\cap.pcap", err) == 0 && strcmp(src, "file://C:\\cap.pcap") == 0, "createsrcstr file");
+        /* Finding 8 regression: PCAP_SRC_IFLOCAL round-trip */
+        CHECK(fn_mksrc(src, 2, NULL, NULL, "eth0", err) == 0 && strcmp(src, "rpcap://eth0") == 0, "createsrcstr local");
+        ty = 0; rh[0] = rp[0] = rn[0] = '\0';
+        CHECK(fn_psrc(src, &ty, rh, rp, rn, err) == 0 && ty == 2 && strcmp(rn, "eth0") == 0 && rh[0] == '\0', "parsesrcstr round-trip local");
         CHECK(fn_mksrc(NULL, 1, NULL, NULL, "a", err) < 0, "createsrcstr NULL buf fails");
         CHECK(fn_mksrc(src, 99, NULL, NULL, "a", err) < 0, "createsrcstr bad type fails");
     }
@@ -299,6 +325,60 @@ static void test_wpcap(void)
                 CHECK(hoff2 != NULL, "pcap_hopen_offline");
                 if (hoff2) fn_close(hoff2); else CloseHandle(hr2);
             }
+            /* Finding 6 regression: pcap_dump_open on NANO handle writes NANO magic, and MICRO append rejects it */
+            char cap_nano[MAX_PATH] = {0};
+            snprintf(cap_nano, sizeof(cap_nano), "%swpcap_w2_nano_1440.pcap", tmpdir);
+            typedef void *(__cdecl *dump_open_t)(void *, const char *);
+            dump_open_t fn_dopen = (dump_open_t)GetProcAddress(h, "pcap_dump_open");
+            CHECK(fn_dopen != NULL, "pcap_dump_open resolved");
+            if (fn_dopen) {
+                void *dn = fn_dopen(dead, cap_nano);
+                CHECK(dn != NULL, "pcap_dump_open on NANO handle");
+                if (dn) {
+                    /* Finding 3 regression: concurrent pcap_dump_file returns identical FILE* */
+                    struct RaceCtx rc[4]; HANDLE th[4];
+                    for (int i = 0; i < 4; i++) {
+                        rc[i].handle = dn; rc[i].fn_ptr = fn_dfile; rc[i].fn_ev = NULL; rc[i].out_ptr = NULL; rc[i].out_ev = NULL;
+                        th[i] = CreateThread(NULL, 0, race_get_worker, &rc[i], 0, NULL);
+                    }
+                    WaitForMultipleObjects(4, th, TRUE, 5000);
+                    for (int i = 0; i < 4; i++) {
+                        CloseHandle(th[i]);
+                        CHECK(rc[i].out_ptr != NULL && rc[i].out_ptr == rc[0].out_ptr, "concurrent pcap_dump_file returns single FILE*");
+                    }
+                    uint8_t npkt[14] = {0};
+                    struct win_pcap_pkthdr nhdr = { { 1700000010, 777666555 }, 14, 14 };
+                    fn_dump_pkt((uint8_t *)dn, &nhdr, npkt);
+                    fn_dclose(dn);
+                }
+                void *dead_micro = fn_dead_p(1, 65535, 0 /* MICRO */);
+                CHECK(dead_micro != NULL, "open MICRO dead handle");
+                if (dead_micro) {
+                    CHECK(fn_dapp(dead_micro, cap_nano) == NULL, "MICRO dump_open_append rejects NANO file");
+                    fn_close(dead_micro);
+                }
+                void *off_nano = fn_ooff_p(cap_nano, 1 /* NANO */, err);
+                CHECK(off_nano != NULL, "open NANO dump offline");
+                if (off_nano) {
+                    /* Finding 3 regression: concurrent pcap_getevent & pcap_file return identical handles */
+                    struct RaceCtx rc[4]; HANDLE th[4];
+                    for (int i = 0; i < 4; i++) {
+                        rc[i].handle = off_nano; rc[i].fn_ptr = fn_pfile; rc[i].fn_ev = fn_getev; rc[i].out_ptr = NULL; rc[i].out_ev = NULL;
+                        th[i] = CreateThread(NULL, 0, race_get_worker, &rc[i], 0, NULL);
+                    }
+                    WaitForMultipleObjects(4, th, TRUE, 5000);
+                    for (int i = 0; i < 4; i++) {
+                        CloseHandle(th[i]);
+                        CHECK(rc[i].out_ptr != NULL && rc[i].out_ptr == rc[0].out_ptr, "concurrent pcap_file returns single FILE*");
+                        CHECK(rc[i].out_ev != NULL && rc[i].out_ev == rc[0].out_ev, "concurrent pcap_getevent returns single HANDLE");
+                    }
+                    struct win_pcap_pkthdr *ph = NULL; const uint8_t *pd = NULL;
+                    CHECK(fn_nextex(off_nano, &ph, &pd) == 1 && ph && ph->ts.tv_usec == 777666555, "NANO dump_open wrote NANO magic & preserved ns");
+                    fn_close(off_nano);
+                }
+                DeleteFileA(cap_nano);
+            }
+
             DeleteFileA(cap1);
         }
 
@@ -324,6 +404,12 @@ static void test_wpcap(void)
                 uint8_t dbig[60] = {0};
                 CHECK(fn_sqq(q, &hbig, dbig) < 0, "sendqueue_queue overflow rejected");
                 CHECK(fn_sqt(dead, q, 0) == 0, "sendqueue_transmit on dead handle returns 0");
+                /* Finding 1 regression: guest-tampered maxlen/buffer/len must not OOB, wrap, or free bad ptr */
+                q->maxlen = 0xFFFFFFFFu;
+                q->len = 0xFFFFFFF8u;
+                q->buffer = (char *)(uintptr_t)0x1234u;
+                CHECK(fn_sqq(q, &h1, d1) < 0, "tampered sendqueue_queue rejects overflow safely");
+                CHECK(fn_sqt(dead, q, 0) == 0, "tampered sendqueue_transmit handles near-4G len without wrap");
                 fn_sqd(q);
             }
         }
@@ -548,6 +634,29 @@ static void test_ntprint(void)
         DeleteFileW(infw);
     }
 
+    /* Finding 5 regression: guest-mutated NtPrintSelectedDrvInfo string pointers must not crash under lock or on destroy */
+    void *sel_tamper = fn_getsel(dev);
+    CHECK(sel_tamper != NULL, "PSetupGetSelectedDriverInfo for tamper test");
+    if (sel_tamper) {
+        struct { DWORD cbSize; LPWSTR pszModelName; LPWSTR pszInfName; LPWSTR pszDriverSection; } *si_view = (void *)sel_tamper;
+        si_view->pszModelName = (LPWSTR)(uintptr_t)0x1234u;
+        si_view->pszInfName = (LPWSTR)(uintptr_t)0x5678u;
+        void *di3_t = fn_gdi3(sel_tamper);
+        CHECK(di3_t != NULL, "PSetupGetDriverInfo3 uses host metadata on tampered si");
+        if (di3_t) {
+            /* Also tamper DRIVER_INFO_3W::pName before destroy */
+            struct { DWORD ver; LPWSTR pName; } *d3_view = (void *)di3_t;
+            d3_view->pName = (LPWSTR)(uintptr_t)0x9ABCu;
+            fn_ddi3(di3_t);
+        }
+        struct { DWORD dwType; LPWSTR pszData; } ft = {0, NULL};
+        CHECK(fn_gfield(sel_tamper, 0, &ft) == TRUE && ft.pszData != NULL && ft.pszData[0] != 0, "PSetupGetLocalDataField safe on tampered si");
+        if (ft.pszData) fn_ffield(ft.pszData);
+        CHECK(fn_idrv(dev, sel_tamper, plat, NULL, 0, NULL, NULL) == ERROR_SUCCESS, "PSetupInstallPrinterDriver safe on tampered si");
+        CHECK(fn_isinf(NULL, sel_tamper, plat, 3) == TRUE, "PSetupIsTheDriverFoundInInfInstalled safe on tampered si");
+        fn_dsel(sel_tamper);
+    }
+
     fn_dsel(sel);
     CHECK(fn_dl(dev) == TRUE, "PSetupDestroyPrinterDeviceInfoList");
     CHECK(fn_dl(dev) == FALSE, "double destroy rejected");
@@ -587,16 +696,19 @@ static void test_cryptext(void)
         }
     }
 
-    /* Verify CryptExtOpenCATW succeeds on an existing file */
+    /* Verify CryptExtOpenCATW succeeds on an existing file, and Finding 7: CryptExtOpenCRLW preserves CRYPT_E_* */
     WCHAR tmpw[MAX_PATH] = {0}, catw[MAX_PATH] = {0};
     GetTempPathW(MAX_PATH, tmpw);
     swprintf(catw, MAX_PATH, L"%stest_w2_1440.cat", tmpw);
     FILE *fc = _wfopen(catw, L"wb");
     if (fc) {
-        fputs("dummy", fc);
+        fputs("not-a-valid-crl-binary-payload", fc);
         fclose(fc);
         ext_w_t fcat = (ext_w_t)GetProcAddress(h, "CryptExtOpenCATW");
         CHECK(fcat && SUCCEEDED(fcat(NULL, NULL, catw, SW_SHOW)), "CryptExtOpenCATW on existing file");
+        ext_w_t fcrl = (ext_w_t)GetProcAddress(h, "CryptExtOpenCRLW");
+        HRESULT hrcrl = fcrl ? fcrl(NULL, NULL, catw, SW_SHOW) : S_OK;
+        CHECK(FAILED(hrcrl) && (((uint32_t)hrcrl & 0xFFFF0000u) == 0x80090000u), "CryptExtOpenCRLW preserves 0x8009xxxx CRYPT_E_* HRESULT");
         DeleteFileW(catw);
     }
     FreeLibrary(h);
@@ -606,6 +718,10 @@ static int g_pages_added = 0;
 static BOOL WINAPI test_add_page_cb(HANDLE hPage, LPARAM lParam)
 {
     g_pages_added++;
+    /* Finding 2 regression: invoke Win32 syscalls inside guest callback (tests tt::AppCall nesting) */
+    MEMORY_BASIC_INFORMATION mbi;
+    CHECK(VirtualQuery(&g_pages_added, &mbi, sizeof(mbi)) == sizeof(mbi), "syscall inside AddInternetPropertySheets callback");
+    Sleep(0);
     CHECK(hPage != NULL && lParam == 0x1440, "AddInternetPropertySheets callback args valid");
     /* Return FALSE so AddInternetPropertySheetsEx destroys the page and stops cleanly */
     return FALSE;
@@ -736,6 +852,9 @@ static void test_connect(void)
     CHECK(fn_hrig(&zero_g, &bc) == S_FALSE && bc == FALSE, "HrIsInternetConnectedGUID(zero) == S_FALSE");
     CHECK(fn_ig(&nz_g, &bc) == hi, "IsInternetConnectedGUID(nonzero) matches internet state");
     CHECK(fn_hrig(NULL, NULL) == E_INVALIDARG, "HrIsInternetConnectedGUID(NULL) == E_INVALIDARG");
+    /* Finding 9 regression: unwritable non-NULL pbConnected returns E_POINTER */
+    CHECK(fn_hrig(&nz_g, (BOOL *)(uintptr_t)0x1000u) == E_POINTER, "HrIsInternetConnectedGUID unwritable pbConnected -> E_POINTER");
+    CHECK(fn_ig(&nz_g, (BOOL *)(uintptr_t)0x1000u) == E_POINTER, "IsInternetConnectedGUID unwritable pbConnected -> E_POINTER");
 
     CHECK(fn_uniq(L"UniqueConn_1440_Test") == TRUE, "IsUniqueConnectionName unique");
     CHECK(fn_uniq(L"lo") == FALSE, "IsUniqueConnectionName detects existing lo interface");

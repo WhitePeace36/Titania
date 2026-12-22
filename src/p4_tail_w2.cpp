@@ -214,10 +214,19 @@ struct WinSpoolMonitorInfo2W {
     LPWSTR pDLLName;
 };
 
+struct NtPrintSelRecord {
+    NtPrintDriverEntry entry;
+    WCHAR *ptrs[7];
+};
+
+struct NtPrintDi3Record {
+    WCHAR *ptrs[9];
+};
+
 static pthread_mutex_t g_ntprint_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<NtPrintDevList *> g_ntprint_devlists;
-static std::unordered_set<NtPrintSelectedDrvInfo *> g_ntprint_selinfos;
-static std::unordered_set<NtPrintDriverInfo3W *> g_ntprint_di3s;
+static std::unordered_map<NtPrintSelectedDrvInfo *, NtPrintSelRecord> g_ntprint_selinfos;
+static std::unordered_map<NtPrintDriverInfo3W *, NtPrintDi3Record> g_ntprint_di3s;
 static std::unordered_set<void *> g_ntprint_drv_fields;
 static std::vector<std::u16string> g_ntprint_installed_drivers;
 static std::vector<std::u16string> g_ntprint_installed_monitors;
@@ -318,8 +327,17 @@ static NtPrintSelectedDrvInfo *ntprint_alloc_selected(const NtPrintDriverEntry &
         free(si);
         return nullptr;
     }
+    NtPrintSelRecord rec;
+    rec.entry = e;
+    rec.ptrs[0] = si->pszModelName;
+    rec.ptrs[1] = si->pszInfName;
+    rec.ptrs[2] = si->pszDriverSection;
+    rec.ptrs[3] = si->pszHardwareID;
+    rec.ptrs[4] = si->pszManufacturer;
+    rec.ptrs[5] = si->pszOEMUrl;
+    rec.ptrs[6] = si->pszProvider;
     tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_selinfos.insert(si);
+    g_ntprint_selinfos[si] = std::move(rec);
     return si;
 }
 
@@ -510,7 +528,9 @@ static HRESULT cryptext_query_and_maybe_add(LPCWSTR pszFile, DWORD content_flags
     HRESULT hr = S_OK;
     if (!ok) {
         DWORD err = tt_get_last_error();
-        hr = err ? (HRESULT)(0x80070000u | (err & 0xFFFFu)) : (HRESULT)0x80092009u /* CRYPT_E_NO_MATCH */;
+        if (!err) hr = (HRESULT)0x80092009u /* CRYPT_E_NO_MATCH */;
+        else if (err & 0x80000000u) hr = (HRESULT)err;
+        else hr = (HRESULT)(0x80070000u | (err & 0xFFFFu));
     } else if (do_add && pvCtx) {
         auto fn_open = (HANDLE (WINAPI *)(HANDLE, LPCWSTR))tt_cached_builtin(&s_copen_sys, "crypt32", "CertOpenSystemStoreW");
         HANDLE dstStore = fn_open ? fn_open(nullptr, (LPCWSTR)u"MY") : nullptr;
@@ -763,17 +783,15 @@ static WINAPI void tt_PSetupDestroySelectedDriverInfo(void *pSelectedDrvInfo)
 {
     auto *si = (NtPrintSelectedDrvInfo *)pSelectedDrvInfo;
     if (!si) return;
+    WCHAR *ptrs[7] = {};
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        if (!g_ntprint_selinfos.erase(si)) return;
+        auto it = g_ntprint_selinfos.find(si);
+        if (it == g_ntprint_selinfos.end()) return;
+        memcpy(ptrs, it->second.ptrs, sizeof(ptrs));
+        g_ntprint_selinfos.erase(it);
     }
-    free(si->pszModelName);
-    free(si->pszInfName);
-    free(si->pszDriverSection);
-    free(si->pszHardwareID);
-    free(si->pszManufacturer);
-    free(si->pszOEMUrl);
-    free(si->pszProvider);
+    for (WCHAR *p : ptrs) free(p);
     free(si);
 }
 
@@ -822,28 +840,33 @@ static WINAPI BOOL tt_PSetupSelectDriver(HANDLE hDevInfo)
 static WINAPI void *tt_PSetupGetDriverInfo3(void *pDriverInfo)
 {
     auto *si = (NtPrintSelectedDrvInfo *)pDriverInfo;
-    std::u16string model;
+    NtPrintDriverEntry entry;
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        if (!si || !g_ntprint_selinfos.count(si)) {
+        auto it = si ? g_ntprint_selinfos.find(si) : g_ntprint_selinfos.end();
+        if (it == g_ntprint_selinfos.end()) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return nullptr;
         }
-        if (si->pszModelName) model.assign((const char16_t *)si->pszModelName, tt_wcslen(si->pszModelName));
+        entry = it->second.entry;
     }
     auto *di3 = (NtPrintDriverInfo3W *)calloc(1, sizeof(NtPrintDriverInfo3W));
     if (!di3) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return nullptr; }
-    di3->cVersion = 3;
-    di3->pName = alloc_wstr_copy(model);
+    di3->cVersion = entry.version ? entry.version : 3;
+    di3->pName = alloc_wstr_copy(entry.model);
     di3->pEnvironment = alloc_wstr_copy(ntprint_env_name(ntprint_this_platform()));
-    di3->pDriverPath = alloc_wstr_copy(u"C:\\Windows\\System32\\spool\\drivers\\unidrv.dll");
-    di3->pDataFile = alloc_wstr_copy(u"generic.gpd");
-    di3->pConfigFile = alloc_wstr_copy(u"unidrvui.dll");
-    di3->pHelpFile = alloc_wstr_copy(u"unidrv.hlp");
+    di3->pDriverPath = alloc_wstr_copy(entry.driver_file.empty() ? u"C:\\Windows\\System32\\spool\\drivers\\unidrv.dll" : entry.driver_file);
+    di3->pDataFile = alloc_wstr_copy(entry.data_file.empty() ? u"generic.gpd" : entry.data_file);
+    di3->pConfigFile = alloc_wstr_copy(entry.config_file.empty() ? u"unidrvui.dll" : entry.config_file);
+    di3->pHelpFile = alloc_wstr_copy(entry.help_file.empty() ? u"unidrv.hlp" : entry.help_file);
     di3->pMonitorName = alloc_wstr_copy(u"Local Port");
     di3->pDefaultDataType = alloc_wstr_copy(u"RAW");
+    NtPrintDi3Record rec = {{
+        di3->pName, di3->pEnvironment, di3->pDriverPath, di3->pDataFile, di3->pConfigFile,
+        di3->pHelpFile, di3->pDependentFiles, di3->pMonitorName, di3->pDefaultDataType
+    }};
     tt::ScopedLock lk(g_ntprint_mu);
-    g_ntprint_di3s.insert(di3);
+    g_ntprint_di3s[di3] = rec;
     return di3;
 }
 
@@ -851,19 +874,15 @@ static WINAPI void tt_PSetupDestroyDriverInfo3(void *pDriverInfo3)
 {
     auto *di3 = (NtPrintDriverInfo3W *)pDriverInfo3;
     if (!di3) return;
+    NtPrintDi3Record rec{};
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        if (!g_ntprint_di3s.erase(di3)) return;
+        auto it = g_ntprint_di3s.find(di3);
+        if (it == g_ntprint_di3s.end()) return;
+        rec = it->second;
+        g_ntprint_di3s.erase(it);
     }
-    free(di3->pName);
-    free(di3->pEnvironment);
-    free(di3->pDriverPath);
-    free(di3->pDataFile);
-    free(di3->pConfigFile);
-    free(di3->pHelpFile);
-    free(di3->pDependentFiles);
-    free(di3->pMonitorName);
-    free(di3->pDefaultDataType);
+    for (WCHAR *p : rec.ptrs) free(p);
     free(di3);
 }
 
@@ -887,19 +906,19 @@ static WINAPI BOOL tt_PSetupGetLocalDataField(void *pLocalData, DWORD dwField, v
     std::u16string val;
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        if (!g_ntprint_selinfos.count(si)) {
+        auto it = g_ntprint_selinfos.find(si);
+        if (it == g_ntprint_selinfos.end()) {
             tt_set_last_error(ERR_INVALID_HANDLE_);
             return FALSE;
         }
-        LPCWSTR src = nullptr;
+        const NtPrintDriverEntry &e = it->second.entry;
         switch (dwField) {
-        case 0: src = si->pszModelName; break;
-        case 1: src = si->pszInfName; break;
-        case 2: src = si->pszManufacturer; break;
-        case 3: src = si->pszHardwareID; break;
-        default: src = si->pszDriverSection; break;
+        case 0: val = e.model; break;
+        case 1: val = e.inf_path; break;
+        case 2: val = e.manufacturer; break;
+        case 3: val = e.hw_id; break;
+        default: val = e.model; break;
         }
-        if (src) val.assign((const char16_t *)src, tt_wcslen(src));
     }
     WCHAR *copy = alloc_wstr_copy(val);
     if (!copy) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY_); return FALSE; }
@@ -1027,8 +1046,9 @@ static WINAPI DWORD tt_PSetupInstallPrinterDriver(HANDLE hDevInfo, void *pSelect
         tt::ScopedLock lk(g_ntprint_mu);
         if (!list || !g_ntprint_devlists.count(list)) return ERR_INVALID_HANDLE_;
         if (si) {
-            if (!g_ntprint_selinfos.count(si)) return ERR_INVALID_PARAMETER_;
-            if (si->pszModelName) model.assign((const char16_t *)si->pszModelName, tt_wcslen(si->pszModelName));
+            auto it = g_ntprint_selinfos.find(si);
+            if (it == g_ntprint_selinfos.end()) return ERR_INVALID_PARAMETER_;
+            model = it->second.entry.model;
         } else if (list->selected_idx >= 0 && (size_t)list->selected_idx < list->drivers.size()) {
             model = list->drivers[(size_t)list->selected_idx].model;
         } else {
@@ -1069,11 +1089,12 @@ static WINAPI BOOL tt_PSetupIsTheDriverFoundInInfInstalled(LPCWSTR pszServerName
     std::u16string model;
     {
         tt::ScopedLock lk(g_ntprint_mu);
-        if (!si || !g_ntprint_selinfos.count(si) || !si->pszModelName) {
+        auto it = si ? g_ntprint_selinfos.find(si) : g_ntprint_selinfos.end();
+        if (it == g_ntprint_selinfos.end() || it->second.entry.model.empty()) {
             tt_set_last_error(ERR_INVALID_PARAMETER_);
             return FALSE;
         }
-        model.assign((const char16_t *)si->pszModelName, tt_wcslen(si->pszModelName));
+        model = it->second.entry.model;
     }
     return tt_PSetupIsDriverInstalled(pszServerName, (LPCWSTR)model.c_str(), dwPlatform, dwVersion);
 }
@@ -1100,8 +1121,9 @@ static WINAPI BOOL tt_PSetupIsOemDriver(HANDLE hDevInfo, void *pSelectedDrvInfo)
         return FALSE;
     }
     if (si) {
-        if (!g_ntprint_selinfos.count(si)) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-        return si->is_oem ? TRUE : FALSE;
+        auto it = g_ntprint_selinfos.find(si);
+        if (it == g_ntprint_selinfos.end()) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+        return it->second.entry.is_oem ? TRUE : FALSE;
     }
     if (list && list->selected_idx >= 0 && (size_t)list->selected_idx < list->drivers.size())
         return list->drivers[(size_t)list->selected_idx].is_oem ? TRUE : FALSE;
@@ -1266,7 +1288,11 @@ static WINAPI BOOL tt_AddInternetPropertySheetsEx(LPFNADDPROPSHEETPAGE_ lpfnAddP
     for (const char16_t *tab : kTabs) {
         HANDLE hPage = create_real_propsheet_page(tab);
         if (!hPage) continue;
-        BOOL added = lpfnAddPage(hPage, lParam);
+        BOOL added = FALSE;
+        {
+            tt::AppCall app;
+            added = lpfnAddPage(hPage, lParam);
+        }
         if (!added) {
             destroy_real_propsheet_page(hPage);
             break;
@@ -1533,10 +1559,11 @@ static WINAPI HRESULT tt_HrIsInternetConnected(void)
 static WINAPI HRESULT tt_HrIsInternetConnectedGUID(const GUID *pguidConnection, BOOL *pbConnected)
 {
     if (!pguidConnection || !tt_mem_readable(pguidConnection, sizeof(GUID))) return E_INVALIDARG;
+    if (pbConnected && !tt_mem_writable(pbConnected, sizeof(BOOL))) return E_POINTER;
     GUID g{};
     memcpy(&g, pguidConnection, sizeof(GUID));
     bool conn = !guid_is_zero(g) && host_has_live_iface(true, false);
-    if (pbConnected && tt_mem_writable(pbConnected, sizeof(BOOL)))
+    if (pbConnected)
         *pbConnected = conn ? TRUE : FALSE;
     return conn ? S_OK : S_FALSE;
 }
