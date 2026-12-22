@@ -141,6 +141,59 @@ typedef struct {
     OA *pObjAttrib;
     HANDLE hNtHandle;
 } KMT_OPENNTFROMNAME;
+typedef struct {
+    UINT Type;
+    UINT Flags;
+    union {
+        struct {
+            UINT64 InitialFenceValue;
+            void *FenceValueCPUVirtualAddress;
+            UINT64 FenceValueGPUVirtualAddress;
+            UINT EngineAffinity;
+        } MonitoredFence;
+        UINT64 Reserved[8];
+    };
+    UINT SharedHandle;
+} KMT_SYNCINFO2;
+typedef struct {
+    UINT hDevice;
+    KMT_SYNCINFO2 Info;
+    UINT hSyncObject;
+} KMT_CREATESYNC2;
+typedef struct { UINT hSyncObject; } KMT_DESTROYSYNC;
+typedef struct {
+    UINT hSharedHandle;
+    UINT hSyncObject;
+    UINT64 Reserved[8];
+} KMT_OPENSYNC;
+typedef struct {
+    UINT hDevice;
+    UINT ObjectCount;
+    const UINT *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    UINT Flags;
+} KMT_SIGNALCPU;
+typedef struct {
+    UINT hDevice;
+    UINT ObjectCount;
+    const UINT *ObjectHandleArray;
+    const UINT64 *FenceValueArray;
+    HANDLE hAsyncEvent;
+    UINT Flags;
+} KMT_WAITCPU;
+typedef struct {
+    ULONG Attributes;
+    ULONG GrantedAccess;
+    ULONG HandleCount;
+    ULONG PointerCount;
+    ULONG PagedPoolCharge;
+    ULONG NonPagedPoolCharge;
+    ULONG Reserved[3];
+    ULONG NameInfoSize;
+    ULONG TypeInfoSize;
+    ULONG SecurityDescriptorSize;
+    LARGE_INTEGER CreationTime;
+} OBJ_BASIC_INFO;
 
 typedef NTSTATUS (WINAPI *PFN_D3DKMTEnumAdapters)(KMT_ENUMADAPTERS *);
 typedef NTSTATUS (WINAPI *PFN_D3DKMTCreateDevice)(KMT_CREATEDEVICE *);
@@ -156,6 +209,33 @@ typedef NTSTATUS (WINAPI *PFN_D3DKMTReleaseKeyedMutex)(KMT_RELEASEKM *);
 typedef NTSTATUS (WINAPI *PFN_D3DKMTDestroyKeyedMutex)(KMT_DESTROYKM *);
 typedef NTSTATUS (WINAPI *PFN_D3DKMTShareObjects)(UINT, const UINT *, OA *, DWORD, HANDLE *);
 typedef NTSTATUS (WINAPI *PFN_D3DKMTOpenNtHandleFromName)(KMT_OPENNTFROMNAME *);
+typedef NTSTATUS (WINAPI *PFN_D3DKMTCreateSynchronizationObject2)(KMT_CREATESYNC2 *);
+typedef NTSTATUS (WINAPI *PFN_D3DKMTDestroySynchronizationObject)(KMT_DESTROYSYNC *);
+typedef NTSTATUS (WINAPI *PFN_D3DKMTOpenSynchronizationObject)(KMT_OPENSYNC *);
+typedef NTSTATUS (WINAPI *PFN_D3DKMTSignalSynchronizationObjectFromCpu)(KMT_SIGNALCPU *);
+typedef NTSTATUS (WINAPI *PFN_D3DKMTWaitForSynchronizationObjectFromCpu)(KMT_WAITCPU *);
+typedef NTSTATUS (WINAPI *PFN_NtQueryObject)(HANDLE, ULONG, void *, ULONG, ULONG *);
+
+static void build_empty_dacl_sd(SECURITY_DESCRIPTOR *sd, ACL *acl, DWORD acl_sz)
+{
+    InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl(acl, acl_sz, ACL_REVISION);
+    SetSecurityDescriptorDacl(sd, TRUE, acl, FALSE);
+}
+
+static void build_readonly_dacl_sd(SECURITY_DESCRIPTOR *sd, ACL *acl, DWORD acl_sz)
+{
+    SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+    PSID world_sid = NULL;
+    AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world_sid);
+    InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION);
+    InitializeAcl(acl, acl_sz, ACL_REVISION);
+    if (world_sid) {
+        AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_READ, world_sid);
+        FreeSid(world_sid);
+    }
+    SetSecurityDescriptorDacl(sd, TRUE, acl, FALSE);
+}
 
 static LRESULT CALLBACK wproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -741,6 +821,143 @@ static int child_d3dkmt(const char *res_hex, const char *km_hex, const char *nt_
     return fails ? 1 : 0;
 }
 
+static int child_review_checks(const char *mode, const char *arg1, const char *arg2)
+{
+    HMODULE gdi = LoadLibraryA("gdi32.dll");
+    HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    CHECK(gdi && ntdll, "child_review modules");
+    if (!gdi || !ntdll) return 1;
+    PFN_D3DKMTEnumAdapters pEnum = (PFN_D3DKMTEnumAdapters)GetProcAddress(gdi, "D3DKMTEnumAdapters");
+    PFN_D3DKMTCreateDevice pCreateDev = (PFN_D3DKMTCreateDevice)GetProcAddress(gdi, "D3DKMTCreateDevice");
+    PFN_D3DKMTDestroyDevice pDestroyDev = (PFN_D3DKMTDestroyDevice)GetProcAddress(gdi, "D3DKMTDestroyDevice");
+    PFN_D3DKMTCreateAllocation pCreateAlloc = (PFN_D3DKMTCreateAllocation)GetProcAddress(gdi, "D3DKMTCreateAllocation");
+    PFN_D3DKMTDestroyAllocation pDestroyAlloc = (PFN_D3DKMTDestroyAllocation)GetProcAddress(gdi, "D3DKMTDestroyAllocation");
+    PFN_D3DKMTShareObjects pShareObjs = (PFN_D3DKMTShareObjects)GetProcAddress(gdi, "D3DKMTShareObjects");
+    PFN_D3DKMTOpenNtHandleFromName pOpenNtName = (PFN_D3DKMTOpenNtHandleFromName)GetProcAddress(gdi, "D3DKMTOpenNtHandleFromName");
+    PFN_D3DKMTOpenSynchronizationObject pOpenSync = (PFN_D3DKMTOpenSynchronizationObject)GetProcAddress(gdi, "D3DKMTOpenSynchronizationObject");
+    PFN_D3DKMTDestroySynchronizationObject pDestroySync = (PFN_D3DKMTDestroySynchronizationObject)GetProcAddress(gdi, "D3DKMTDestroySynchronizationObject");
+    PFN_D3DKMTSignalSynchronizationObjectFromCpu pSigCpu = (PFN_D3DKMTSignalSynchronizationObjectFromCpu)GetProcAddress(gdi, "D3DKMTSignalSynchronizationObjectFromCpu");
+    PFN_D3DKMTWaitForSynchronizationObjectFromCpu pWaitCpu = (PFN_D3DKMTWaitForSynchronizationObjectFromCpu)GetProcAddress(gdi, "D3DKMTWaitForSynchronizationObjectFromCpu");
+    PFN_NtQueryObject pNtQueryObj = (PFN_NtQueryObject)GetProcAddress(ntdll, "NtQueryObject");
+
+    if (strcmp(mode, "sd_deny") == 0) {
+        WCHAR wname[160] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, arg1, -1, wname, 160);
+        USTR us = { (USHORT)(wcslen(wname) * sizeof(WCHAR)), (USHORT)((wcslen(wname) + 1) * sizeof(WCHAR)), wname };
+        OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
+        KMT_OPENNTFROMNAME onfn = { GENERIC_ALL, &oa, NULL };
+        NTSTATUS st = pOpenNtName(&onfn);
+        CHECK(st == (NTSTATUS)0xC0000022 && onfn.hNtHandle == NULL,
+              "child sd_deny(%s) GENERIC_ALL expected ACCESS_DENIED got %#lx h=%p", arg1, (unsigned long)st, onfn.hNtHandle);
+        onfn.dwDesiredAccess = GENERIC_READ;
+        onfn.hNtHandle = NULL;
+        st = pOpenNtName(&onfn);
+        CHECK(st == (NTSTATUS)0xC0000022 && onfn.hNtHandle == NULL,
+              "child sd_deny(%s) GENERIC_READ expected ACCESS_DENIED got %#lx h=%p", arg1, (unsigned long)st, onfn.hNtHandle);
+        onfn.dwDesiredAccess = MAXIMUM_ALLOWED;
+        onfn.hNtHandle = NULL;
+        st = pOpenNtName(&onfn);
+        /* Win11 SeAccessCheck: owner implicitly receives READ_CONTROL|WRITE_DAC (0x60000), never object R/W rights (0x3) or 0x1F0003. */
+        if (st == 0 && onfn.hNtHandle != NULL) {
+            OBJ_BASIC_INFO bi = { 0 };
+            ULONG retlen = 0;
+            CHECK(pNtQueryObj(onfn.hNtHandle, 0 /* ObjectBasicInformation */, &bi, sizeof bi, &retlen) == 0, "sd_deny NtQueryObject");
+            CHECK((bi.GrantedAccess & 0x3u) == 0 && bi.GrantedAccess != 0x1F0003u,
+                  "child sd_deny(%s) MAXIMUM_ALLOWED must not grant R/W or full: GrantedAccess=%#lx", arg1, (unsigned long)bi.GrantedAccess);
+            CloseHandle(onfn.hNtHandle);
+        } else {
+            CHECK(st == (NTSTATUS)0xC0000022 && onfn.hNtHandle == NULL,
+                  "child sd_deny(%s) MAXIMUM_ALLOWED unexpected st=%#lx h=%p", arg1, (unsigned long)st, onfn.hNtHandle);
+        }
+    } else if (strcmp(mode, "sd_ro") == 0) {
+        WCHAR wname[160] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, arg1, -1, wname, 160);
+        USTR us = { (USHORT)(wcslen(wname) * sizeof(WCHAR)), (USHORT)((wcslen(wname) + 1) * sizeof(WCHAR)), wname };
+        OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
+        KMT_OPENNTFROMNAME onfn = { GENERIC_ALL, &oa, NULL };
+        NTSTATUS st = pOpenNtName(&onfn);
+        CHECK(st == (NTSTATUS)0xC0000022 && onfn.hNtHandle == NULL,
+              "child sd_ro(%s) GENERIC_ALL expected ACCESS_DENIED got %#lx", arg1, (unsigned long)st);
+        onfn.dwDesiredAccess = GENERIC_READ;
+        onfn.hNtHandle = NULL;
+        st = pOpenNtName(&onfn);
+        CHECK(st == 0 && onfn.hNtHandle != NULL,
+              "child sd_ro(%s) GENERIC_READ expected 0 got %#lx", arg1, (unsigned long)st);
+        if (onfn.hNtHandle) CloseHandle(onfn.hNtHandle);
+        onfn.dwDesiredAccess = MAXIMUM_ALLOWED;
+        onfn.hNtHandle = NULL;
+        st = pOpenNtName(&onfn);
+        CHECK(st == 0 && onfn.hNtHandle != NULL,
+              "child sd_ro(%s) MAXIMUM_ALLOWED expected 0 got %#lx", arg1, (unsigned long)st);
+        if (onfn.hNtHandle) {
+            OBJ_BASIC_INFO bi = { 0 };
+            ULONG retlen = 0;
+            CHECK(pNtQueryObj(onfn.hNtHandle, 0 /* ObjectBasicInformation */, &bi, sizeof bi, &retlen) == 0, "NtQueryObject basic");
+            CHECK((bi.GrantedAccess & 0x2u) == 0 && (bi.GrantedAccess & 0x1u) != 0,
+                  "child sd_ro MAXIMUM_ALLOWED GrantedAccess=%#lx (must have READ, no WRITE)", (unsigned long)bi.GrantedAccess);
+            CloseHandle(onfn.hNtHandle);
+        }
+    } else if (strcmp(mode, "claim_name") == 0) {
+        KMT_ENUMADAPTERS ea = { 0 };
+        CHECK(pEnum(&ea) == 0 && ea.NumAdapters > 0, "child claim_name EnumAdapters");
+        KMT_CREATEDEVICE cd = { 0 };
+        cd.hAdapter = ea.Adapters[0].hAdapter;
+        CHECK(pCreateDev(&cd) == 0 && cd.hDevice != 0, "child claim_name CreateDevice");
+        KMT_ALLOCINFO ai = { 0 };
+        KMT_CREATEALLOC ca = { 0 };
+        ca.hDevice = cd.hDevice;
+        ca.NumAllocations = 1;
+        ca.pAllocationInfo = &ai;
+        ca.Flags = 0x1 | 0x2 | 0x40;
+        CHECK(pCreateAlloc(&ca) == 0 && ca.hResource != 0, "child claim_name CreateAllocation");
+        WCHAR wname[160] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, arg1, -1, wname, 160);
+        USTR us = { (USHORT)(wcslen(wname) * sizeof(WCHAR)), (USHORT)((wcslen(wname) + 1) * sizeof(WCHAR)), wname };
+        OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
+        HANDLE h = NULL;
+        NTSTATUS st = pShareObjs(1, &ca.hResource, &oa, GENERIC_ALL, &h);
+        CHECK(st == 0 && h != NULL, "child claim_name(%s) after rollback expected 0 got %#lx", arg1, (unsigned long)st);
+        if (h) CloseHandle(h);
+        KMT_DESTROYALLOC da = { cd.hDevice, ca.hResource, NULL, 0 };
+        pDestroyAlloc(&da);
+        KMT_DESTROYDEVICE dd = { cd.hDevice };
+        pDestroyDev(&dd);
+    } else if (strcmp(mode, "open_name") == 0) {
+        WCHAR wname[160] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, arg1, -1, wname, 160);
+        USTR us = { (USHORT)(wcslen(wname) * sizeof(WCHAR)), (USHORT)((wcslen(wname) + 1) * sizeof(WCHAR)), wname };
+        OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
+        KMT_OPENNTFROMNAME onfn = { GENERIC_ALL, &oa, NULL };
+        NTSTATUS st = pOpenNtName(&onfn);
+        CHECK(st == 0 && onfn.hNtHandle != NULL, "child open_name(%s) expected 0 got %#lx", arg1, (unsigned long)st);
+        if (onfn.hNtHandle) CloseHandle(onfn.hNtHandle);
+    } else if (strcmp(mode, "gfence") == 0) {
+        KMT_ENUMADAPTERS ea = { 0 };
+        CHECK(pEnum(&ea) == 0 && ea.NumAdapters > 0, "child gfence EnumAdapters");
+        KMT_CREATEDEVICE cd = { 0 };
+        cd.hAdapter = ea.Adapters[0].hAdapter;
+        CHECK(pCreateDev(&cd) == 0 && cd.hDevice != 0, "child gfence CreateDevice");
+        UINT gh = (UINT)strtoul(arg1, NULL, 16);
+        KMT_OPENSYNC os = { 0 };
+        os.hSharedHandle = gh;
+        NTSTATUS st = pOpenSync(&os);
+        CHECK(st == 0 && os.hSyncObject != 0, "child OpenSynchronizationObject(%#x): st=%#lx", gh, (unsigned long)st);
+        if (os.hSyncObject) {
+            UINT64 wait_v = 7;
+            KMT_WAITCPU wc = { cd.hDevice, 1, &os.hSyncObject, &wait_v, NULL, 0 };
+            CHECK(pWaitCpu(&wc) == 0, "child WaitForSyncFromCpu(7) on global monitored fence");
+            UINT64 sig_v = (UINT64)strtoull(arg2, NULL, 10);
+            KMT_SIGNALCPU sc = { cd.hDevice, 1, &os.hSyncObject, &sig_v, 0 };
+            CHECK(pSigCpu(&sc) == 0, "child SignalSyncFromCpu(%llu) on global monitored fence", (unsigned long long)sig_v);
+            KMT_DESTROYSYNC ds = { os.hSyncObject };
+            pDestroySync(&ds);
+        }
+        KMT_DESTROYDEVICE dd = { cd.hDevice };
+        pDestroyDev(&dd);
+    }
+    return fails ? 1 : 0;
+}
+
 static void test_xproc_vk_and_d3dkmt(const char *exe)
 {
     DWORD pid = GetCurrentProcessId();
@@ -853,6 +1070,49 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
 
                     snprintf(args, sizeof args, "child_vk mem_name_expect_fail %s x", name_lo);
                     CHECK(run_child(exe, args) == 0, "child xproc closed named NT rejected");
+
+                    /* 1b. Cross-process deny-all SD on named Vulkan export (pAttributes) */
+                    {
+                        char deny_name[64], deny_nt[96];
+                        snprintf(deny_name, sizeof deny_name, "wave_bf_1439_vkdeny_%lu", (unsigned long)pid);
+                        snprintf(deny_nt, sizeof deny_nt, "\\BaseNamedObjects\\%s", deny_name);
+                        WCHAR wdeny[64] = { 0 };
+                        MultiByteToWideChar(CP_UTF8, 0, deny_name, -1, wdeny, 64);
+                        SECURITY_DESCRIPTOR sd;
+                        BYTE acl_buf[128];
+                        build_empty_dacl_sd(&sd, (ACL *)acl_buf, sizeof acl_buf);
+                        SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+
+                        VkBuffer dbuf = VK_NULL_HANDLE;
+                        CHECK(vkCreateBuffer(dev, &bci, NULL, &dbuf) == VK_SUCCESS, "parent buf deny SD");
+                        VkMemoryRequirements dmr = { 0 };
+                        vkGetBufferMemoryRequirements(dev, dbuf, &dmr);
+                        uint32_t dmt = find_mem_type(vkGetPhysicalDeviceMemoryProperties, pd, dmr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                        VkMemoryDedicatedAllocateInfo dded = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, NULL, VK_NULL_HANDLE, dbuf };
+                        VkExportMemoryWin32HandleInfoKHR dewh = {
+                            VK_STRUCTURE_TYPE_EXPORT_MEMORY_WIN32_HANDLE_INFO_KHR, &dded, &sa, GENERIC_ALL, wdeny
+                        };
+                        VkExportMemoryAllocateInfo demai = {
+                            VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO, &dewh, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+                        };
+                        VkMemoryAllocateInfo dmai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, &demai, dmr.size, dmt };
+                        VkDeviceMemory dmem = VK_NULL_HANDLE;
+                        CHECK(vkAllocateMemory(dev, &dmai, NULL, &dmem) == VK_SUCCESS, "parent alloc deny SD");
+                        VkMemoryGetWin32HandleInfoKHR dghi = {
+                            VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR, NULL, dmem, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT
+                        };
+                        HANDLE h_deny = NULL;
+                        CHECK(vkGetMemoryWin32HandleKHR(dev, &dghi, &h_deny) == VK_SUCCESS && h_deny != NULL, "parent export deny SD");
+
+                        snprintf(args, sizeof args, "child_vk mem_name_expect_fail %s x", deny_name);
+                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan named import rejected");
+                        snprintf(args, sizeof args, "child_rev sd_deny %s x", deny_name);
+                        CHECK(run_child(exe, args) == 0, "child xproc deny-all Vulkan OpenNtHandleFromName rejected");
+
+                        CloseHandle(h_deny);
+                        vkFreeMemory(dev, dmem, NULL);
+                        vkDestroyBuffer(dev, dbuf, NULL);
+                    }
 
                     /* 2. Global KMT external memory -> child import + props + post-free rejection */
                     emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_KMT_BIT;
@@ -1042,6 +1302,107 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
     KMT_RELEASEKM rel = { ckm.hKeyedMutex, 0, 0 };
     pRelKM(&rel);
 
+    /* --- Part C: Review regression checks (D3DKMT SDs, Event collision rollback, close+recreate, global monitored fence) --- */
+    PFN_D3DKMTCreateSynchronizationObject2 pCreateSync2 =
+        (PFN_D3DKMTCreateSynchronizationObject2)GetProcAddress(gdi, "D3DKMTCreateSynchronizationObject2");
+    PFN_D3DKMTDestroySynchronizationObject pDestroySync =
+        (PFN_D3DKMTDestroySynchronizationObject)GetProcAddress(gdi, "D3DKMTDestroySynchronizationObject");
+    CHECK(pCreateSync2 && pDestroySync, "D3DKMT sync exports");
+
+    /* C1. D3DKMTShareObjects deny-all & read-only SD enforcement cross-process */
+    {
+        SECURITY_DESCRIPTOR sd_deny, sd_ro;
+        BYTE acl_deny[128], acl_ro[256];
+        build_empty_dacl_sd(&sd_deny, (ACL *)acl_deny, sizeof acl_deny);
+        build_readonly_dacl_sd(&sd_ro, (ACL *)acl_ro, sizeof acl_ro);
+
+        char n_deny[96], n_ro[96];
+        snprintf(n_deny, sizeof n_deny, "\\BaseNamedObjects\\wave_bf_1439_sddeny_%lu", (unsigned long)pid);
+        snprintf(n_ro, sizeof n_ro, "\\BaseNamedObjects\\wave_bf_1439_sdro_%lu", (unsigned long)pid);
+        WCHAR wn_deny[96] = { 0 }, wn_ro[96] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, n_deny, -1, wn_deny, 96);
+        MultiByteToWideChar(CP_UTF8, 0, n_ro, -1, wn_ro, 96);
+
+        USTR u_deny = { (USHORT)(wcslen(wn_deny) * sizeof(WCHAR)), (USHORT)((wcslen(wn_deny) + 1) * sizeof(WCHAR)), wn_deny };
+        OA oa_deny = { sizeof(OA), NULL, &u_deny, 0, &sd_deny, NULL };
+        HANDLE h_sd_deny = NULL;
+        CHECK(pShareObjs(1, &ca2.hResource, &oa_deny, GENERIC_ALL, &h_sd_deny) == 0 && h_sd_deny != NULL, "parent ShareObjects deny SD");
+        snprintf(args, sizeof args, "child_rev sd_deny %s x", n_deny);
+        CHECK(run_child(exe, args) == 0, "child D3DKMTShareObjects deny-all SD enforcement");
+        if (h_sd_deny) CloseHandle(h_sd_deny);
+
+        USTR u_ro = { (USHORT)(wcslen(wn_ro) * sizeof(WCHAR)), (USHORT)((wcslen(wn_ro) + 1) * sizeof(WCHAR)), wn_ro };
+        OA oa_ro = { sizeof(OA), NULL, &u_ro, 0, &sd_ro, NULL };
+        HANDLE h_sd_ro = NULL;
+        CHECK(pShareObjs(1, &ca2.hResource, &oa_ro, GENERIC_ALL, &h_sd_ro) == 0 && h_sd_ro != NULL, "parent ShareObjects ro SD");
+        snprintf(args, sizeof args, "child_rev sd_ro %s x", n_ro);
+        CHECK(run_child(exe, args) == 0, "child D3DKMTShareObjects read-only SD + MAXIMUM_ALLOWED");
+        if (h_sd_ro) CloseHandle(h_sd_ro);
+    }
+
+    /* C2. Non-KMT named Event collision -> failed D3DKMTShareObjects -> CloseHandle(ev) -> child claims name */
+    {
+        char ev_short[64], ev_nt[96];
+        snprintf(ev_short, sizeof ev_short, "Global\\wave_bf_1439_evcol_%lu", (unsigned long)pid);
+        snprintf(ev_nt, sizeof ev_nt, "\\BaseNamedObjects\\wave_bf_1439_evcol_%lu", (unsigned long)pid);
+        WCHAR wev[64] = { 0 }, wnt[96] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, ev_short, -1, wev, 64);
+        MultiByteToWideChar(CP_UTF8, 0, ev_nt, -1, wnt, 96);
+        HANDLE ev = CreateEventW(NULL, FALSE, FALSE, wev);
+        CHECK(ev != NULL, "parent CreateEventW for collision rollback");
+        USTR u_ev = { (USHORT)(wcslen(wnt) * sizeof(WCHAR)), (USHORT)((wcslen(wnt) + 1) * sizeof(WCHAR)), wnt };
+        OA oa_ev = { sizeof(OA), NULL, &u_ev, 0, NULL, NULL };
+        HANDLE h_col = (HANDLE)(uintptr_t)0xdead;
+        NTSTATUS cst = pShareObjs(1, &ca2.hResource, &oa_ev, GENERIC_ALL, &h_col);
+        CHECK(cst == (NTSTATUS)0xC0000035 && h_col == NULL, "ShareObjects vs Event expected COLLISION got %#lx", (unsigned long)cst);
+        CloseHandle(ev);
+        snprintf(args, sizeof args, "child_rev claim_name %s x", ev_nt);
+        CHECK(run_child(exe, args) == 0, "child claims name after non-KMT Event collision rollback");
+    }
+
+    /* C3. Rapid close+recreate of named KMT object -> child opens final live handle */
+    {
+        char rname[96];
+        snprintf(rname, sizeof rname, "\\BaseNamedObjects\\wave_bf_1439_recreate_%lu", (unsigned long)pid);
+        WCHAR wr[96] = { 0 };
+        MultiByteToWideChar(CP_UTF8, 0, rname, -1, wr, 96);
+        USTR u_r = { (USHORT)(wcslen(wr) * sizeof(WCHAR)), (USHORT)((wcslen(wr) + 1) * sizeof(WCHAR)), wr };
+        OA oa_r = { sizeof(OA), NULL, &u_r, 0, NULL, NULL };
+        HANDLE h_cur = NULL;
+        for (int it = 0; it < 16; it++) {
+            HANDLE h_next = NULL;
+            if (h_cur) { CloseHandle(h_cur); h_cur = NULL; }
+            CHECK(pShareObjs(1, &ca2.hResource, &oa_r, GENERIC_ALL, &h_next) == 0 && h_next != NULL,
+                  "rapid recreate iter %d", it);
+            h_cur = h_next;
+        }
+        snprintf(args, sizeof args, "child_rev open_name %s x", rname);
+        CHECK(run_child(exe, args) == 0, "child opens named KMT object after rapid close+recreate");
+        if (h_cur) CloseHandle(h_cur);
+    }
+
+    /* C4. Cross-process global-shared monitored fence (shm page live signal/observe) */
+    if (pCreateSync2 && pDestroySync) {
+        KMT_CREATESYNC2 cs = { 0 };
+        cs.hDevice = cd.hDevice;
+        cs.Info.Type = 5 /* KMT_SYNC_MONITORED_FENCE */;
+        cs.Info.Flags = 0x1 /* KMT_SYNC_FLAG_SHARED (global, non-NT) */;
+        cs.Info.MonitoredFence.InitialFenceValue = 7;
+        NTSTATUS st = pCreateSync2(&cs);
+        CHECK(st == 0 && cs.hSyncObject != 0 && cs.Info.SharedHandle != 0 && cs.Info.MonitoredFence.FenceValueCPUVirtualAddress != NULL,
+              "parent global monitored fence: st=%#lx h=%#x g=%#x va=%p",
+              (unsigned long)st, cs.hSyncObject, cs.Info.SharedHandle, cs.Info.MonitoredFence.FenceValueCPUVirtualAddress);
+        if (st == 0 && cs.Info.SharedHandle && cs.Info.MonitoredFence.FenceValueCPUVirtualAddress) {
+            volatile UINT64 *fva = (volatile UINT64 *)cs.Info.MonitoredFence.FenceValueCPUVirtualAddress;
+            CHECK(*fva == 7, "parent global fence initial value %llu", (unsigned long long)*fva);
+            snprintf(args, sizeof args, "child_rev gfence %x 99", cs.Info.SharedHandle);
+            CHECK(run_child(exe, args) == 0, "child xproc global monitored fence wait+signal");
+            CHECK(*fva == 99, "parent observes child global monitored fence value: got %llu expected 99", (unsigned long long)*fva);
+            KMT_DESTROYSYNC ds = { cs.hSyncObject };
+            pDestroySync(&ds);
+        }
+    }
+
     if (h_nt_d3d) CloseHandle(h_nt_d3d);
     KMT_DESTROYALLOC da1 = { cd.hDevice, ca.hResource, NULL, 0 };
     KMT_DESTROYALLOC da2 = { cd.hDevice, ca2.hResource, NULL, 0 };
@@ -1059,6 +1420,8 @@ int main(int argc, char **argv)
         return child_vk_import(argv[2], argv[3], argc >= 5 ? argv[4] : NULL);
     if (argc >= 5 && strcmp(argv[1], "child_d3dkmt") == 0)
         return child_d3dkmt(argv[2], argv[3], argv[4]);
+    if (argc >= 5 && strcmp(argv[1], "child_rev") == 0)
+        return child_review_checks(argv[2], argv[3], argv[4]);
 
     test_minimized_wsi();
     test_xproc_vk_and_d3dkmt(argv[0]);

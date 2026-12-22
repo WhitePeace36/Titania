@@ -1609,14 +1609,17 @@ int tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint
 tt_object *tt_hbroker_kmt_fetch(pid_t pid, uint64_t expected_start, uint32_t is_global, uint32_t handle,
                                 uint32_t want_kind, uint64_t prefix_hash, const char *canon_name)
 {
-    if (pid <= 0 || !expected_start || tt_proc_start(pid) != expected_start) return nullptr;
+    if (pid <= 0 || pid == getpid() || !expected_start || tt_proc_start(pid) != expected_start) return nullptr;
     hb_msg m = {};
     m.op = HB_KMT;
     m.flags = is_global ? 1u : 0u;
     m.handle = handle;
     m.access = want_kind;
     m.e.a = prefix_hash;
-    if (canon_name && canon_name[0]) snprintf(m.path, sizeof m.path, "%s", canon_name);
+    if (canon_name && canon_name[0]) {
+        if (strlen(canon_name) >= sizeof m.path) return nullptr;
+        snprintf(m.path, sizeof m.path, "%s", canon_name);
+    }
     hb_msg r = {};
     int rfd = -1;
     if (call(pid, m, -1, &r, &rfd) != 0 || rfd < 0) {

@@ -22,6 +22,7 @@
 #include <limits.h>
 #include <linux/futex.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -79,6 +80,9 @@ extern bool tt_pid_alive(pid_t pid);
 extern const char *tt_rt_dir(void);
 extern uint64_t tt_pidns_id(void);
 extern bool tt_object_sd_export(tt_object *o, std::string *out);
+extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
+extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
 extern tt_object *tt_hbroker_kmt_fetch(pid_t pid, uint64_t expected_start, uint32_t is_global, uint32_t handle,
                                        uint32_t want_kind, uint64_t prefix_hash, const char *canon_name);
 static void kmt_reg_unpublish_global(UINT h);
@@ -1420,6 +1424,7 @@ struct vidpn_owner {
 };
 
 struct kmt_state {
+    pthread_mutex_t name_reg_lock = PTHREAD_MUTEX_INITIALIZER; /* ordered outside lock; serializes named_ci_map + kmt_reg_* */
     pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
     UINT next_seq = 1;
     UINT next_global_seq = 1;
@@ -1472,6 +1477,7 @@ static void kmt_nt_bundle_destroy(void *p)
 {
     auto *b = (kmt_nt_bundle *)p;
     if (b && !b->ci_key.empty() && g_kmt) {
+        tt::ScopedLock nl(g_kmt->name_reg_lock);
         std::string key;
         {
             tt::ScopedWrLock l(g_kmt->lock);
@@ -1502,29 +1508,51 @@ static uint64_t kmt_prefix_hash(void)
     return tt_fnv1a_64(pfx, strlen(pfx));
 }
 
-static bool kmt_reg_dir(char *out, size_t cap)
+/* Returns an open, validated dirfd (0700, owned by getuid(), O_NOFOLLOW) or -1. */
+static int kmt_reg_open_dir(void)
 {
     const char *rt = tt_rt_dir();
-    if (!rt || !*rt) return false;
-    int n = snprintf(out, cap, "%s/kmt-%08llx-%llx", rt,
+    if (!rt || !*rt) return -1;
+    char dir[160];
+    int n = snprintf(dir, sizeof dir, "%s/kmt-%08llx-%llx", rt,
                      (unsigned long long)(kmt_prefix_hash() & 0xFFFFFFFFull),
                      (unsigned long long)tt_pidns_id());
-    if (n <= 0 || (size_t)n >= cap) return false;
-    if (mkdir(out, 0700) != 0 && errno != EEXIST) return false;
+    if (n <= 0 || (size_t)n >= sizeof dir) return -1;
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return -1;
     int fd;
-    do { fd = open(out, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }
+    do { fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); }
     while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
+    if (fd < 0) return -1;
     struct stat st = {};
-    bool ok = fstat(fd, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077);
-    close(fd);
-    return ok;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != getuid() || (st.st_mode & 077) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
 }
 
-static bool kmt_reg_read_file(const char *path, kmt_reg_entry *out)
+struct KmtRegDirLock {
+    int dirfd;
+    bool locked;
+    explicit KmtRegDirLock(int fd) : dirfd(fd), locked(false) {
+        if (dirfd >= 0) {
+            tt_nosuspend_enter();
+            while (flock(dirfd, LOCK_EX) < 0 && errno == EINTR) {}
+            locked = true;
+        }
+    }
+    ~KmtRegDirLock() {
+        if (locked) {
+            while (flock(dirfd, LOCK_UN) < 0 && errno == EINTR) {}
+            tt_nosuspend_leave();
+        }
+    }
+};
+
+static bool kmt_reg_read_at(int dirfd, const char *leaf, kmt_reg_entry *out)
 {
     int fd;
-    do { fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }
+    do { fd = openat(dirfd, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC); }
     while (fd < 0 && errno == EINTR);
     if (fd < 0) return false;
     struct stat st = {};
@@ -1544,70 +1572,82 @@ static bool kmt_reg_read_file(const char *path, kmt_reg_entry *out)
     return out->magic == KMT_REG_MAGIC && out->prefix_hash == kmt_prefix_hash() && out->pid != 0 && out->start != 0;
 }
 
-/* Returns 0 on success, 1 if a live peer already owns leaf, -1 on I/O error. */
+/* Returns 0 if newly published, 2 if already owned by this process, 1 if owned by a live peer, -1 on I/O error. */
 static int kmt_reg_publish_file(const char *leaf)
 {
-    char dir[160];
-    if (!kmt_reg_dir(dir, sizeof dir)) return -1;
-    char dst[224], tmp[256];
-    if (snprintf(dst, sizeof dst, "%s/%s", dir, leaf) >= (int)sizeof dst) return -1;
+    int dirfd = kmt_reg_open_dir();
+    if (dirfd < 0) return -1;
     static uint32_t tmp_seq;
     uint32_t seq = __atomic_add_fetch(&tmp_seq, 1u, __ATOMIC_RELAXED);
     uint32_t my_pid = kmt_my_pid();
     uint64_t my_start = kmt_my_start();
-    if (!my_pid || !my_start) return -1;
-    if (snprintf(tmp, sizeof tmp, "%s/.t-%u-%u", dir, my_pid, seq) >= (int)sizeof tmp) return -1;
+    if (!my_pid || !my_start) { close(dirfd); return -1; }
+    char tmp[48];
+    if (snprintf(tmp, sizeof tmp, ".t-%u-%u", my_pid, seq) >= (int)sizeof tmp) { close(dirfd); return -1; }
 
     int fd;
-    do { fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); }
+    do { fd = openat(dirfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600); }
     while (fd < 0 && errno == EINTR);
-    if (fd < 0) return -1;
+    if (fd < 0) { close(dirfd); return -1; }
     kmt_reg_entry rec = { KMT_REG_MAGIC, my_pid, my_start, kmt_prefix_hash() };
     const uint8_t *bp = (const uint8_t *)&rec;
     size_t rem = sizeof rec;
     while (rem > 0) {
         ssize_t w = write(fd, bp, rem);
-        if (w < 0) { if (errno == EINTR) continue; close(fd); unlink(tmp); return -1; }
+        if (w < 0) { if (errno == EINTR) continue; close(fd); unlinkat(dirfd, tmp, 0); close(dirfd); return -1; }
         bp += w; rem -= (size_t)w;
     }
     close(fd);
 
     int res = -1;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        if (link(tmp, dst) == 0) { res = 0; break; }
-        if (errno != EEXIST) break;
-        kmt_reg_entry ex = {};
-        if (kmt_reg_read_file(dst, &ex) && tt_proc_alive((pid_t)ex.pid, ex.start)) {
-            res = (ex.pid == my_pid && ex.start == my_start) ? 0 : 1;
-            break;
+    {
+        KmtRegDirLock lk(dirfd);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (linkat(dirfd, tmp, dirfd, leaf, 0) == 0) { res = 0; break; }
+            if (errno != EEXIST) break;
+            kmt_reg_entry ex = {};
+            if (kmt_reg_read_at(dirfd, leaf, &ex) && tt_proc_alive((pid_t)ex.pid, ex.start)) {
+                res = (ex.pid == my_pid && ex.start == my_start) ? 2 : 1;
+                break;
+            }
+            unlinkat(dirfd, leaf, 0);
         }
-        unlink(dst);
     }
-    unlink(tmp);
+    unlinkat(dirfd, tmp, 0);
+    close(dirfd);
     return res;
 }
 
 static void kmt_reg_unpublish_file(const char *leaf)
 {
-    char dir[160], dst[224];
-    if (!kmt_reg_dir(dir, sizeof dir)) return;
-    if (snprintf(dst, sizeof dst, "%s/%s", dir, leaf) >= (int)sizeof dst) return;
-    kmt_reg_entry ex = {};
-    if (kmt_reg_read_file(dst, &ex) && ex.pid == kmt_my_pid() && ex.start == kmt_my_start())
-        unlink(dst);
+    int dirfd = kmt_reg_open_dir();
+    if (dirfd < 0) return;
+    {
+        KmtRegDirLock lk(dirfd);
+        kmt_reg_entry ex = {};
+        if (kmt_reg_read_at(dirfd, leaf, &ex) && ex.pid == kmt_my_pid() && ex.start == kmt_my_start())
+            unlinkat(dirfd, leaf, 0);
+    }
+    close(dirfd);
 }
 
 static bool kmt_reg_lookup_file(const char *leaf, pid_t *out_pid, uint64_t *out_start)
 {
-    char dir[160], dst[224];
-    if (!kmt_reg_dir(dir, sizeof dir)) return false;
-    if (snprintf(dst, sizeof dst, "%s/%s", dir, leaf) >= (int)sizeof dst) return false;
+    int dirfd = kmt_reg_open_dir();
+    if (dirfd < 0) return false;
     kmt_reg_entry ex = {};
-    if (!kmt_reg_read_file(dst, &ex)) return false;
+    if (!kmt_reg_read_at(dirfd, leaf, &ex)) { close(dirfd); return false; }
     if (!tt_proc_alive((pid_t)ex.pid, ex.start)) {
-        unlink(dst);
-        return false;
+        KmtRegDirLock lk(dirfd);
+        kmt_reg_entry ex2 = {};
+        if (!kmt_reg_read_at(dirfd, leaf, &ex2) || !tt_proc_alive((pid_t)ex2.pid, ex2.start)) {
+            unlinkat(dirfd, leaf, 0);
+            close(dirfd);
+            return false;
+        }
+        ex = ex2;
     }
+    close(dirfd);
     if (ex.pid == kmt_my_pid() && ex.start == kmt_my_start()) return false;
     *out_pid = (pid_t)ex.pid;
     *out_start = ex.start;
@@ -1722,6 +1762,21 @@ static UINT alloc_global_handle_locked(kmt_state *st)
     return 0;
 }
 
+/* Allocate a global KMT handle and publish it cross-process, retrying on 24-bit live-peer collision. */
+static UINT kmt_alloc_global_published(kmt_state *st)
+{
+    for (int attempt = 0; attempt < 64; attempt++) {
+        UINT h = 0;
+        {
+            tt::ScopedWrLock l(st->lock);
+            h = alloc_global_handle_locked(st);
+        }
+        if (!h) return 0;
+        if (kmt_reg_publish_global(h) != 1) return h;
+    }
+    return 0;
+}
+
 static std::string to_lower_ascii(const std::string &in)
 {
     std::string s = in;
@@ -1734,8 +1789,9 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     std::string lc = to_lower_ascii(canon);
     o->name = strdup(canon.c_str());
     if (!o->name) return KMT_STATUS_NO_MEMORY;
+    kmt_state *st = kmt();
+    tt::ScopedLock nl(st->name_reg_lock);
     {
-        kmt_state *st = kmt();
         tt::ScopedRdLock l(st->lock);
         auto it = st->named_ci_map.find(lc);
         if (it != st->named_ci_map.end()) {
@@ -1754,7 +1810,6 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     if (pr == 1) return KMT_STATUS_OBJECT_NAME_COLLISION;
     tt_object *collision = nullptr;
     {
-        kmt_state *st = kmt();
         tt::ScopedWrLock l(st->lock);
         auto it = st->named_ci_map.find(lc);
         if (it != st->named_ci_map.end() && it->second.first != canon) {
@@ -1770,6 +1825,7 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     }
     if (collision) {
         tt_object_release(collision);
+        if (pr == 0) kmt_reg_unpublish_name(lc);
         return KMT_STATUS_OBJECT_NAME_COLLISION;
     }
     return KMT_STATUS_SUCCESS;
@@ -2288,15 +2344,15 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         }
         st->devices.erase(it);
         vidpn_release_locked(st, hDevice);
-        /* Clean up local device-owned resources, allocations, and sync handles. */
+        /* Clean up local device-owned resources, allocations, and sync handles; drop shared_ptrs after releasing st->lock. */
+        std::vector<std::shared_ptr<kmt_resource_obj>> drop_res;
+        std::vector<std::shared_ptr<kmt_sync_obj>> drop_sync;
+        std::vector<UINT> res_ghs, sync_ghs;
         for (auto rit = st->resources.begin(); rit != st->resources.end(); ) {
             if (rit->second.device == hDevice) {
-                UINT gh = rit->second.obj ? rit->second.obj->global_handle : 0;
+                if (rit->second.obj && rit->second.obj->global_handle) res_ghs.push_back(rit->second.obj->global_handle);
+                drop_res.push_back(std::move(rit->second.obj));
                 rit = st->resources.erase(rit);
-                if (gh) {
-                    auto git = st->global_resources.find(gh);
-                    if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
-                }
             } else ++rit;
         }
         for (auto ait = st->allocations.begin(); ait != st->allocations.end(); ) {
@@ -2305,22 +2361,33 @@ static WINAPI NTSTATUS tt_D3DKMTDestroyDevice(void *p)
         }
         for (auto sit = st->syncs.begin(); sit != st->syncs.end(); ) {
             if (sit->second.device == hDevice) {
-                UINT gh = sit->second.obj ? sit->second.obj->global_handle : 0;
+                if (sit->second.obj && sit->second.obj->global_handle) sync_ghs.push_back(sit->second.obj->global_handle);
                 if (sit->second.alive) {
                     __atomic_store_n(sit->second.alive.get(), false, __ATOMIC_SEQ_CST);
                     dead_alives.push_back(std::move(sit->second.alive));
                 }
                 if (sit->second.obj && __atomic_load_n(sit->second.obj->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
                     dead_objs.push_back(sit->second.obj);
+                drop_sync.push_back(std::move(sit->second.obj));
                 sit = st->syncs.erase(sit);
-                if (gh) {
-                    auto git = st->global_syncs.find(gh);
-                    if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
-                }
             } else {
                 if (sit->second.obj && __atomic_load_n(sit->second.obj->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
                     dead_objs.push_back(sit->second.obj);
                 ++sit;
+            }
+        }
+        l.unlock();
+        drop_res.clear();
+        drop_sync.clear();
+        if (!res_ghs.empty() || !sync_ghs.empty()) {
+            tt::ScopedWrLock l2(st->lock);
+            for (UINT gh : res_ghs) {
+                auto git = st->global_resources.find(gh);
+                if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
+            }
+            for (UINT gh : sync_ghs) {
+                auto git = st->global_syncs.find(gh);
+                if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
             }
         }
     }
@@ -3368,28 +3435,35 @@ static NTSTATUS kmt_create_sync_impl(KMT_CREATESYNCHRONIZATIONOBJECT2 &d)
     } else if (d.Info.Type == KMT_SYNC_MONITORED_FENCE) {
         obj->fence_value = d.Info.MonitoredFence.InitialFenceValue;
     }
-    if (nt_shared && kmt_sync_is_fence(d.Info.Type)) {   /* other processes open it: the value goes in a page */
+    if (shared && kmt_sync_is_fence(d.Info.Type)) {   /* other processes open it (NT or global KMT): the value goes in a page */
         obj->shm = kmt_fence_map_create(obj->fence_value);
         if (!obj->shm || !kmt_fence_watch_add(obj->shm)) return KMT_STATUS_NO_MEMORY;
     }
 
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
+    if (shared && !nt_shared) {
+        h_global = kmt_alloc_global_published(st);
+        if (!h_global) return KMT_STATUS_NO_MEMORY;
+    }
+    NTSTATUS ins_err = KMT_STATUS_SUCCESS;
     {
         tt::ScopedWrLock l(st->lock);
-        if (!find_device_locked(st, d.hDevice)) return KMT_STATUS_INVALID_PARAMETER;
-        h_local = alloc_handle_locked(st);
-        if (!h_local) return KMT_STATUS_NO_MEMORY;
-        if (shared && !nt_shared) {
-            h_global = alloc_global_handle_locked(st);
-            if (!h_global) return KMT_STATUS_NO_MEMORY;
-            obj->global_handle = h_global;
-            st->global_syncs[h_global] = obj;
+        if (!find_device_locked(st, d.hDevice)) ins_err = KMT_STATUS_INVALID_PARAMETER;
+        else if (!(h_local = alloc_handle_locked(st))) ins_err = KMT_STATUS_NO_MEMORY;
+        else {
+            if (h_global) {
+                obj->global_handle = h_global;
+                st->global_syncs[h_global] = obj;
+            }
+            st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::make_shared<bool>(true) };
         }
-        st->syncs[h_local] = { h_local, d.hDevice, d.Info.Flags, obj, std::make_shared<bool>(true) };
+    }
+    if (ins_err != KMT_STATUS_SUCCESS) {
+        if (h_global) kmt_reg_unpublish_global(h_global);
+        return ins_err;
     }
     if (h_global) {
-        kmt_reg_publish_global(h_global);
         char dir[64];
         if (kmt_gsync_dir(dir, sizeof dir)) {
             char path[128], tmp[160];
@@ -3480,6 +3554,7 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
     std::shared_ptr<kmt_sync_obj> dropped;
     std::shared_ptr<kmt_sync_obj> wake_obj;
     std::shared_ptr<bool> dead_alive;
+    UINT gh = 0;
     {
         tt::ScopedWrLock l(st->lock);
         auto it = st->syncs.find(d.hSyncObject);
@@ -3487,15 +3562,16 @@ static WINAPI NTSTATUS tt_D3DKMTDestroySynchronizationObject(void *p)
         dropped = std::move(it->second.obj);
         dead_alive = std::move(it->second.alive);
         if (dead_alive) __atomic_store_n(dead_alive.get(), false, __ATOMIC_SEQ_CST);
-        UINT gh = dropped ? dropped->global_handle : 0;
+        gh = dropped ? dropped->global_handle : 0;
         if (dropped && __atomic_load_n(dropped->single_waiters_ptr(), __ATOMIC_SEQ_CST) > 0)
             wake_obj = dropped;
         st->syncs.erase(it);
-        dropped.reset();
-        if (gh) {
-            auto git = st->global_syncs.find(gh);
-            if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
-        }
+    }
+    dropped.reset();
+    if (gh) {
+        tt::ScopedWrLock l(st->lock);
+        auto git = st->global_syncs.find(gh);
+        if (git != st->global_syncs.end() && git->second.expired()) st->global_syncs.erase(git);
     }
     kmt_sync_mark_dead(st, { dead_alive }, wake_obj ? std::vector<std::shared_ptr<kmt_sync_obj>>{ wake_obj } : std::vector<std::shared_ptr<kmt_sync_obj>>{});
     return KMT_STATUS_SUCCESS;
@@ -3674,7 +3750,23 @@ static NTSTATUS kmt_open_nt_handle_from_name(void *p, bool want_sync)
         tt_object_release(o);
         return KMT_STATUS_ACCESS_DENIED;
     }
-    HANDLE h = tt_handle_alloc_access(o, map_kmt_nt_access(d.dwDesiredAccess));
+    DWORD mapped = map_kmt_nt_access(d.dwDesiredAccess);
+    DWORD req = mapped & ~0x00800000u;
+    if (!req && !(d.dwDesiredAccess & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+        tt_object_release(o);
+        return KMT_STATUS_ACCESS_DENIED;
+    }
+    DWORD check_mask = (d.dwDesiredAccess & 0x02000000u)
+        ? d.dwDesiredAccess
+        : (req | (d.dwDesiredAccess & 0x0DE00000u) | (d.dwDesiredAccess & ~0x001F0003u & 0x00FFFFFFu));
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+        tt_object_release(o);
+        return se == 1314 /* ERROR_PRIVILEGE_NOT_HELD */ ? (NTSTATUS)0xC0000061 : KMT_STATUS_ACCESS_DENIED;
+    }
+    if ((d.dwDesiredAccess & 0x02000000u) && granted_sd) mapped = granted_sd | 0x00800000u;
+    else if (d.dwDesiredAccess & 0x01000000u) mapped |= 0x01000000u;
+    HANDLE h = tt_handle_alloc_access(o, mapped);
     if (!h) {
         tt_object_release(o);
         return KMT_STATUS_NO_MEMORY;
@@ -3955,19 +4047,24 @@ static NTSTATUS kmt_create_mutex_impl(KMT_CREATEKEYEDMUTEX2 &d)
 
     kmt_state *st = kmt();
     UINT h_local = 0, h_global = 0;
+    if (!nt_shared) {
+        h_global = kmt_alloc_global_published(st);
+        if (!h_global) return KMT_STATUS_NO_MEMORY;
+    }
     {
         tt::ScopedWrLock l(st->lock);
         h_local = alloc_handle_locked(st);
-        if (!h_local) return KMT_STATUS_NO_MEMORY;
-        if (!nt_shared) {
-            h_global = alloc_global_handle_locked(st);
-            if (!h_global) return KMT_STATUS_NO_MEMORY;
+        if (!h_local) {
+            l.unlock();
+            if (h_global) kmt_reg_unpublish_global(h_global);
+            return KMT_STATUS_NO_MEMORY;
+        }
+        if (h_global) {
             obj->global_handle = h_global;
             st->global_mutexes[h_global] = obj;
         }
         st->mutexes[h_local] = { h_local, obj, std::make_shared<bool>(true) };
     }
-    if (h_global) kmt_reg_publish_global(h_global);
     d.hSharedHandle = h_global;
     d.hKeyedMutex = h_local;
     return KMT_STATUS_SUCCESS;
@@ -4529,66 +4626,78 @@ static NTSTATUS kmt_create_allocation_impl(void *p, bool is_v2)
     std::vector<UINT> new_allocs;
     new_allocs.reserve(d.NumAllocations);
     UINT h_res = 0, h_global = 0;
+    if (create_res && create_shared && !nt_shared) {
+        h_global = kmt_alloc_global_published(st);
+        if (!h_global) return KMT_STATUS_NO_MEMORY;
+    }
+    NTSTATUS ca_err = KMT_STATUS_SUCCESS;
     {
         tt::ScopedWrLock l(st->lock);
         kmt_device *dev = find_device_locked(st, d.hDevice);
-        if (!dev) return KMT_STATUS_INVALID_PARAMETER;
-
-        kmt_resource_local *existing_res = nullptr;
-        if (!create_res && d.hResource) {
-            auto rit = st->resources.find(d.hResource);
-            if (rit == st->resources.end() || rit->second.device != d.hDevice)
-                return KMT_STATUS_INVALID_HANDLE;
-            /* Shared resources are immutable after creation (also prevents races with concurrent Open/Query);
-             * Win11 also rejects attaching standard allocations to an existing resource. */
-            if (std_alloc || (rit->second.obj && rit->second.obj->shared)) return KMT_STATUS_INVALID_PARAMETER;
-            existing_res = &rit->second;
-            h_res = d.hResource;
-        }
-
-        std::shared_ptr<kmt_resource_obj> res_obj;
-        if (create_res) {
-            h_res = alloc_handle_locked(st);
-            if (!h_res) return KMT_STATUS_NO_MEMORY;
-            res_obj = std::make_shared<kmt_resource_obj>();
-            res_obj->shared = create_shared;
-            res_obj->nt_shared = nt_shared;
-            res_obj->adapter_luid = dev->adapter_luid;
-            res_obj->private_runtime_data = std::move(rt_data);
-            res_obj->resource_driver_data = std::move(res_drv_data);
-            res_obj->alloc_driver_data = std::move(alloc_drv_data);
-            if (create_shared && !nt_shared) {
-                h_global = alloc_global_handle_locked(st);
-                if (!h_global) return KMT_STATUS_NO_MEMORY;
-                res_obj->global_handle = h_global;
-                st->global_resources[h_global] = res_obj;
+        if (!dev) { ca_err = KMT_STATUS_INVALID_PARAMETER; }
+        else {
+            kmt_resource_local *existing_res = nullptr;
+            if (!create_res && d.hResource) {
+                auto rit = st->resources.find(d.hResource);
+                if (rit == st->resources.end() || rit->second.device != d.hDevice)
+                    ca_err = KMT_STATUS_INVALID_HANDLE;
+                else if (std_alloc || (rit->second.obj && rit->second.obj->shared))
+                    ca_err = KMT_STATUS_INVALID_PARAMETER;
+                else {
+                    existing_res = &rit->second;
+                    h_res = d.hResource;
+                }
             }
-            st->resources[h_res] = { h_res, d.hDevice, res_obj, {} };
-        }
 
-        bool alloc_ok = true;
-        for (UINT i = 0; i < d.NumAllocations; i++) {
-            UINT ha = alloc_handle_locked(st);
-            if (!ha) { alloc_ok = false; break; }
-            st->allocations[ha] = { ha, d.hDevice, h_res };
-            new_allocs.push_back(ha);
-        }
-        if (!alloc_ok) {
-            for (UINT ha : new_allocs) st->allocations.erase(ha);
-            if (create_res) {
-                st->resources.erase(h_res);
-                if (h_global) st->global_resources.erase(h_global);
+            std::shared_ptr<kmt_resource_obj> res_obj;
+            if (ca_err == KMT_STATUS_SUCCESS && create_res) {
+                h_res = alloc_handle_locked(st);
+                if (!h_res) ca_err = KMT_STATUS_NO_MEMORY;
+                else {
+                    res_obj = std::make_shared<kmt_resource_obj>();
+                    res_obj->shared = create_shared;
+                    res_obj->nt_shared = nt_shared;
+                    res_obj->adapter_luid = dev->adapter_luid;
+                    res_obj->private_runtime_data = std::move(rt_data);
+                    res_obj->resource_driver_data = std::move(res_drv_data);
+                    res_obj->alloc_driver_data = std::move(alloc_drv_data);
+                    if (h_global) {
+                        res_obj->global_handle = h_global;
+                        st->global_resources[h_global] = res_obj;
+                    }
+                    st->resources[h_res] = { h_res, d.hDevice, res_obj, {} };
+                }
             }
-            return KMT_STATUS_NO_MEMORY;
-        }
-        if (create_res) {
-            st->resources[h_res].allocations = new_allocs;
-        } else if (existing_res) {
-            for (UINT ha : new_allocs) existing_res->allocations.push_back(ha);
-            for (auto &ad : alloc_drv_data) existing_res->obj->alloc_driver_data.push_back(std::move(ad));
+
+            if (ca_err == KMT_STATUS_SUCCESS) {
+                bool alloc_ok = true;
+                for (UINT i = 0; i < d.NumAllocations; i++) {
+                    UINT ha = alloc_handle_locked(st);
+                    if (!ha) { alloc_ok = false; break; }
+                    st->allocations[ha] = { ha, d.hDevice, h_res };
+                    new_allocs.push_back(ha);
+                }
+                if (!alloc_ok) {
+                    for (UINT ha : new_allocs) st->allocations.erase(ha);
+                    if (create_res) {
+                        if (res_obj) res_obj->global_handle = 0; /* unpublish below outside st->lock */
+                        st->resources.erase(h_res);
+                        if (h_global) st->global_resources.erase(h_global);
+                    }
+                    ca_err = KMT_STATUS_NO_MEMORY;
+                } else if (create_res) {
+                    st->resources[h_res].allocations = new_allocs;
+                } else if (existing_res) {
+                    for (UINT ha : new_allocs) existing_res->allocations.push_back(ha);
+                    for (auto &ad : alloc_drv_data) existing_res->obj->alloc_driver_data.push_back(std::move(ad));
+                }
+            }
         }
     }
-    if (h_global) kmt_reg_publish_global(h_global);
+    if (ca_err != KMT_STATUS_SUCCESS) {
+        if (h_global) kmt_reg_unpublish_global(h_global);
+        return ca_err;
+    }
 
     for (UINT i = 0; i < d.NumAllocations; i++) {
         if (is_v2) {
@@ -4632,6 +4741,8 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
     }
 
     kmt_state *st = kmt();
+    std::shared_ptr<kmt_resource_obj> dropped_res;
+    UINT dropped_gh = 0;
     {
         tt::ScopedWrLock l(st->lock);
         if (!find_device_locked(st, hDevice)) return KMT_STATUS_INVALID_PARAMETER;
@@ -4650,13 +4761,10 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
 
         if (hResource) {
             std::vector<UINT> owned = std::move(rit->second.allocations);
-            UINT gh = rit->second.obj ? rit->second.obj->global_handle : 0;
+            dropped_res = std::move(rit->second.obj);
+            dropped_gh = dropped_res ? dropped_res->global_handle : 0;
             st->resources.erase(rit);
             for (UINT ha : owned) st->allocations.erase(ha);
-            if (gh) {
-                auto git = st->global_resources.find(gh);
-                if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
-            }
         }
         for (UINT ha : handles) {
             auto ait = st->allocations.find(ha);
@@ -4671,6 +4779,12 @@ static NTSTATUS kmt_destroy_allocation_impl(UINT hDevice, UINT hResource, const 
                 }
             }
         }
+    }
+    dropped_res.reset();
+    if (dropped_gh) {
+        tt::ScopedWrLock l(st->lock);
+        auto git = st->global_resources.find(dropped_gh);
+        if (git != st->global_resources.end() && git->second.expired()) st->global_resources.erase(git);
     }
     return KMT_STATUS_SUCCESS;
 }
@@ -5040,6 +5154,16 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
         }
     }
 
+    std::vector<BYTE> init_sd;
+    if (oa.SecurityDescriptor) {
+        struct KMT_SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+        static_assert(sizeof(KMT_SA_) == (TT_64 ? 24 : 12));
+        KMT_SA_ sa_ = { (DWORD)sizeof(KMT_SA_), oa.SecurityDescriptor, (oa.Attributes & 2) ? TRUE : FALSE };
+        if (DWORD se = tt_sa_check(&sa_))
+            return se == 1338 /* ERROR_INVALID_SECURITY_DESCR */ ? (NTSTATUS)0xC0000079 : KMT_STATUS_INVALID_PARAMETER;
+        tt_sa_build_sd_for_type(TT_OBJ_CUSTOM, KMT_NT_KIND, &sa_, &init_sd);
+    }
+
     kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ std::move(res), std::move(km), std::move(sync), nullptr };
     if (!bundle) return KMT_STATUS_NO_MEMORY;
 
@@ -5048,6 +5172,7 @@ static WINAPI NTSTATUS tt_D3DKMTShareObjects(UINT count, const UINT *objects, vo
     o->u.custom.kind = KMT_NT_KIND;
     o->u.custom.data = bundle;
     o->u.custom.destroy = kmt_nt_bundle_destroy;
+    if (init_sd.size() >= 20) tt_object_sd_set_raw(o, init_sd.data(), init_sd.size());
 
     if (has_name) {
         NTSTATUS ierr = kmt_insert_named_bundle(o, bundle, canon);
@@ -5204,8 +5329,6 @@ static bool kmt_same_fd_inode(int a, int b)
     return !fstat(a, &sa) && !fstat(b, &sb) && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 
-extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
-
 static bool kmt_create_nt_bundle_handle(kmt_nt_bundle *bundle, const WCHAR *host_name, DWORD access, bool inherit, HANDLE *out_handle,
                                         const BYTE *sd_raw = nullptr, size_t sd_len = 0)
 {
@@ -5359,16 +5482,14 @@ bool tt_kmt_export_vk_memory_sd(int fd, bool nt_handle, const WCHAR *name, DWORD
     }
 
     kmt_state *st = kmt();
-    UINT h_global = 0;
+    UINT h_global = kmt_alloc_global_published(st);
+    if (!h_global) return false;
     {
         tt::ScopedWrLock l(st->lock);
-        h_global = alloc_global_handle_locked(st);
-        if (!h_global) return false;
         res->global_handle = h_global;
         st->global_resources[h_global] = res;
         st->vk_kmt_resources[h_global] = std::move(res);
     }
-    kmt_reg_publish_global(h_global);
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
@@ -5428,6 +5549,10 @@ int tt_kmt_dup_vk_memory_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = kmt_lookup_named_bundle_ci(canon);
     if (!o) return -1;
+    if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
+        tt_object_release(o);
+        return -1;
+    }
     int fd = -1;
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND && o->u.custom.data) {
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
@@ -5949,7 +6074,7 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     sync->sem_fd = fd; /* owned by sync; closed automatically by ~kmt_sync_obj on any error */
     sync->sw_sem = sw_sem;
     sync->fence_value = initial_value;
-    if (sw_sem && nt_handle) sync->shm = kmt_fence_map_create(initial_value);
+    if (sw_sem) sync->shm = kmt_fence_map_create(initial_value);
 
     if (nt_handle) {
         kmt_nt_bundle *bundle = new (std::nothrow) kmt_nt_bundle{ nullptr, nullptr, std::move(sync), nullptr };
@@ -5958,16 +6083,14 @@ bool tt_kmt_export_vk_semaphore_sd(int fd, bool nt_handle, const WCHAR *name, DW
     }
 
     kmt_state *st = kmt();
-    UINT h_global = 0;
+    UINT h_global = kmt_alloc_global_published(st);
+    if (!h_global) return false;
     {
         tt::ScopedWrLock l(st->lock);
-        h_global = alloc_global_handle_locked(st);
-        if (!h_global) return false;
         sync->global_handle = h_global;
         st->global_syncs[h_global] = sync;
         st->vk_kmt_syncs[h_global] = std::move(sync);
     }
-    kmt_reg_publish_global(h_global);
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
@@ -6032,6 +6155,10 @@ int tt_kmt_dup_vk_semaphore_fd(HANDLE handle, const WCHAR *name, bool nt_handle,
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = kmt_lookup_named_bundle_ci(canon);
     if (!o) return -1;
+    if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
+        tt_object_release(o);
+        return -1;
+    }
     int fd = -1;
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND && o->u.custom.data) {
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
@@ -6079,16 +6206,14 @@ bool tt_kmt_export_vk_fence_sd(int fd, bool nt_handle, const WCHAR *name, DWORD 
     }
 
     kmt_state *st = kmt();
-    UINT h_global = 0;
+    UINT h_global = kmt_alloc_global_published(st);
+    if (!h_global) return false;
     {
         tt::ScopedWrLock l(st->lock);
-        h_global = alloc_global_handle_locked(st);
-        if (!h_global) return false;
         fence->global_handle = h_global;
         st->global_fences[h_global] = fence;
         st->vk_kmt_fences[h_global] = std::move(fence);
     }
-    kmt_reg_publish_global(h_global);
     *out_handle = (HANDLE)(uintptr_t)h_global;
     if (out_global_kmt) *out_global_kmt = h_global;
     return true;
@@ -6137,6 +6262,10 @@ int tt_kmt_dup_vk_fence_fd(HANDLE handle, const WCHAR *name, bool nt_handle)
     if (!kmt_canon_win32_name_guest(name, &canon)) return -1;
     tt_object *o = kmt_lookup_named_bundle_ci(canon);
     if (!o) return -1;
+    if (tt_object_access_check(o, 0x80000000u /* GENERIC_READ / DXGI_SHARED_RESOURCE_READ */, false, nullptr) != 0) {
+        tt_object_release(o);
+        return -1;
+    }
     int fd = -1;
     if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == KMT_NT_KIND && o->u.custom.data) {
         kmt_nt_bundle *b = (kmt_nt_bundle *)o->u.custom.data;
