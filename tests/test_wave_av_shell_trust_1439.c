@@ -149,11 +149,26 @@ static void reg_set_default(HKEY root, const char *subkey, const char *val)
 
 static void test_shell32_iat_dde_wfii(void)
 {
+    /* Walk and patch shell32.dll's IAT immediately after LoadLibraryA("shell32.dll"), before any GetProcAddress. */
     void *orig_wfii = NULL;
     int patched = patch_shell32_wfii_iat((void *)hooked_wfii, &orig_wfii);
     CHECK(patched == 1, "patch shell32.dll user32!WaitForInputIdle IAT");
     CHECK(orig_wfii != NULL, "initial shell32 WaitForInputIdle IAT non-null");
     if (!patched) return;
+
+    /* Initial IAT entry must be user32.dll's in-image thunk (GetProcAddress & FROM_ADDRESS identity). */
+    HMODULE hu32 = GetModuleHandleA("user32.dll");
+    CHECK(hu32 != NULL, "user32.dll loaded alongside shell32.dll");
+    if (hu32 && orig_wfii) {
+        void *gpa_wfii = (void *)GetProcAddress(hu32, "WaitForInputIdle");
+        CHECK(orig_wfii == gpa_wfii, "shell32 IAT orig_wfii (%p) == GetProcAddress(user32, WaitForInputIdle) (%p)",
+              orig_wfii, gpa_wfii);
+        HMODULE howner = NULL;
+        BOOL gmhe = GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCSTR)orig_wfii, &howner);
+        CHECK(gmhe && howner == hu32, "GetModuleHandleExA(FROM_ADDRESS, orig_wfii) ok=%d owner=%p want=%p",
+              gmhe, (void *)howner, (void *)hu32);
+    }
 
     char self[MAX_PATH] = {0}, tmpdir[MAX_PATH] = {0}, doc[MAX_PATH + 32] = {0};
     char ev_name[64], done_name[64], cmd[MAX_PATH + 160];

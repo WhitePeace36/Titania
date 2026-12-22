@@ -1523,6 +1523,7 @@ static_assert(SH_IMP_ILT_OFF + 2u * sizeof(uintptr_t) <= SH_IMP_DESC_OFF, "shell
 static_assert(SH_IMP_DESC_OFF + 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR) <= SH_IMP_DLL_OFF, "shell32 desc fits before dll");
 static_assert(SH_IMP_DLL_OFF + sizeof("user32.dll") <= SH_IMP_BYNAME_OFF, "shell32 dll fits before byname");
 static_assert(SH_IMP_BYNAME_OFF + 2u + sizeof("WaitForInputIdle") <= SH_IMP_RESERVE, "shell32 byname fits SH_IMP_RESERVE");
+static void *sh_wfii_resolved;
 /* shell32.dll synthetic IMAGE_DIRECTORY_ENTRY_IMPORT + DIR_IAT for user32.dll!WaitForInputIdle so
  * programs/tests that IAT-hook shell32!WaitForInputIdle (e.g. shell32:shlexec DDE tests) find and patch it. */
 static void sh_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat)
@@ -1533,7 +1534,7 @@ static void sh_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat
     memcpy(buf + SH_IMP_DLL_OFF, dll_name, sizeof dll_name);
     memcpy(buf + SH_IMP_BYNAME_OFF + 2u, fn_name, sizeof fn_name);
     uintptr_t ilt = (uintptr_t)(base_rva + SH_IMP_BYNAME_OFF);
-    uintptr_t iat = resolve_iat ? (uintptr_t)tt_builtin_lookup("user32", fn_name) : ilt;
+    uintptr_t iat = resolve_iat ? (uintptr_t)__atomic_load_n(&sh_wfii_resolved, __ATOMIC_ACQUIRE) : ilt;
     if (resolve_iat && !iat) iat = ilt;
     memcpy(buf + SH_IMP_ILT_OFF, &ilt, sizeof ilt);
     memcpy(buf + SH_IMP_IAT_OFF, &iat, sizeof iat);
@@ -4744,6 +4745,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             }
         }
 #endif
+        if (L.sh_imp_rva) {
+            /* Resolve shell32's user32.dll!WaitForInputIdle IAT target now (locks allowed; user32 loaded first)
+             * so sh_import_dir_fill snaps the .rdata IAT lock-free inside SIGSEGV to user32's in-image thunk. */
+            if (tt_module *u32 = tt::with_module_by_name("user32", [](tt_module *um) { return um && um->builtin ? um : nullptr; })) {
+                if (void *fn = tt_get_proc_address(u32, "WaitForInputIdle", 0))
+                    __atomic_store_n(&sh_wfii_resolved, fn, __ATOMIC_RELEASE);
+            }
+        }
         lazy_dir &d = lazy_dirs[lazy_dir_count];
         d.base = m->base;
         d.table = m->base + L.table_rva;
@@ -5772,6 +5781,14 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
+            if (!strcmp(blname, "shell32")) {
+                for (const char *dep : { "win32u", "user32" }) {
+                    if (!builtin_by_lname(dep)) {
+                        tt_module *tm = builtin_module(dep);
+                        if (tm) notify_dll(tm, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
+                    }
+                }
+            }
             m = builtin_module(blname, ags_file);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);

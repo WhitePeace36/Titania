@@ -622,7 +622,10 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
         auto fn_wfii = resolve_wfii();
         auto fn_wfso = k32<wfso_t>("WaitForSingleObject");
         auto fn_sleep = k32<sleep_t>("Sleep");
-        if (fn_wfii) fn_wfii(hproc, 5000);
+        if (fn_wfii) {
+            tt::AppCall app;
+            fn_wfii(hproc, 5000);
+        }
         for (int tries = 0; tries < 60 && !hconv && hsz_app && hsz_top; ++tries) {
             hconv = fn_conn(inst, hsz_app, hsz_top, nullptr);
             if (hconv) break;
