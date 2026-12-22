@@ -69,7 +69,7 @@ static void put_u64(BYTE *p, uint64_t v) { memcpy(p, &v, 8); }
 
 static size_t build_synthetic_asf(BYTE *buf, size_t cap, DWORD max_br, DWORD pkt_sz,
                                   DWORD aud_avg_bps, WORD aud_blk, DWORD explicit_vid_br,
-                                  uint64_t play_dur)
+                                  uint64_t play_dur, BOOL dup_streams)
 {
     memset(buf, 0, cap);
     size_t pos = 30;
@@ -100,8 +100,8 @@ static size_t build_synthetic_asf(BYTE *buf, size_t cap, DWORD max_br, DWORD pkt
         obj_cnt++;
     }
 
-    /* Stream 1: WMV1 video 64x48 */
-    {
+    /* Stream 1: WMV1 video 64x48 (duplicated when dup_streams is set) */
+    for (int rep = 0; rep < (dup_streams ? 2 : 1); rep++) {
         DWORD tlen = 11 + sizeof(BITMAPINFOHEADER);
         size_t sz = 78 + tlen;
         memcpy(buf + pos, &kAsfStreamProp, 16);
@@ -129,8 +129,8 @@ static size_t build_synthetic_asf(BYTE *buf, size_t cap, DWORD max_br, DWORD pkt
         obj_cnt++;
     }
 
-    /* Stream 2: WMAV1 audio */
-    {
+    /* Stream 2: WMAV1 audio (duplicated when dup_streams is set) */
+    for (int rep = 0; rep < (dup_streams ? 2 : 1); rep++) {
         DWORD tlen = sizeof(WAVEFORMATEX) + 4;
         size_t sz = 78 + tlen;
         memcpy(buf + pos, &kAsfStreamProp, 16);
@@ -265,15 +265,17 @@ static void check_wmvcore_reader_bitrate(IWMSyncReader *reader, DWORD want_br, c
 
 static void test_asf_bitrate_unification(void)
 {
-    BYTE asf_est[1024], asf_exp[1024], asf_nodur[1024];
-    size_t sz_est = build_synthetic_asf(asf_est, sizeof(asf_est), 328000, 3200, 16000, 743, 0, 51460000ULL);
-    size_t sz_exp = build_synthetic_asf(asf_exp, sizeof(asf_exp), 328000, 3200, 16000, 743, 250000, 51460000ULL);
-    size_t sz_nodur = build_synthetic_asf(asf_nodur, sizeof(asf_nodur), 328000, 3200, 16000, 743, 0, 0ULL);
+    BYTE asf_est[1024], asf_exp[1024], asf_nodur[1024], asf_dup[1024];
+    size_t sz_est = build_synthetic_asf(asf_est, sizeof(asf_est), 328000, 3200, 16000, 743, 0, 51460000ULL, FALSE);
+    size_t sz_exp = build_synthetic_asf(asf_exp, sizeof(asf_exp), 328000, 3200, 16000, 743, 250000, 51460000ULL, FALSE);
+    size_t sz_nodur = build_synthetic_asf(asf_nodur, sizeof(asf_nodur), 328000, 3200, 16000, 743, 0, 0ULL, FALSE);
+    size_t sz_dup = build_synthetic_asf(asf_dup, sizeof(asf_dup), 328000, 3200, 16000, 743, 0, 51460000ULL, TRUE);
 
-    WCHAR tdir[MAX_PATH], p_est[MAX_PATH], p_exp[MAX_PATH];
+    WCHAR tdir[MAX_PATH], p_est[MAX_PATH], p_exp[MAX_PATH], p_dup[MAX_PATH];
     GetTempPathW(MAX_PATH, tdir);
     _snwprintf(p_est, MAX_PATH, L"%ls\\wave_bo_est.wmv", tdir);
     _snwprintf(p_exp, MAX_PATH, L"%ls\\wave_bo_exp.wmv", tdir);
+    _snwprintf(p_dup, MAX_PATH, L"%ls\\wave_bo_dup.wmv", tdir);
 
     HANDLE hf = CreateFileW(p_est, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(est) err=%lu", GetLastError());
@@ -281,11 +283,15 @@ static void test_asf_bitrate_unification(void)
     hf = CreateFileW(p_exp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(exp) err=%lu", GetLastError());
     if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, asf_exp, (DWORD)sz_exp, &wr, NULL); CloseHandle(hf); }
+    hf = CreateFileW(p_dup, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    CHECK(hf != INVALID_HANDLE_VALUE, "CreateFileW(dup) err=%lu", GetLastError());
+    if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, asf_dup, (DWORD)sz_dup, &wr, NULL); CloseHandle(hf); }
 
     /* Both WMAsfReader and wmvcore must agree on 0x0002e418 (189464) with packet-overhead estimation
-     * and 250000 when Stream Bitrate Properties is explicitly present. */
+     * (including deduplicating malformed duplicate Stream Properties) and 250000 when explicit. */
     check_wmasfreader_bitrate(p_est, 0x0002e418u);
     check_wmasfreader_bitrate(p_exp, 250000u);
+    check_wmasfreader_bitrate(p_dup, 0x0002e418u);
 
     HMODULE mod = LoadLibraryA("wmvcore.dll");
     CHECK(mod != NULL, "LoadLibrary(wmvcore.dll) err=%lu", GetLastError());
@@ -344,10 +350,12 @@ static void test_asf_bitrate_unification(void)
 
     DeleteFileW(p_est);
     DeleteFileW(p_exp);
+    DeleteFileW(p_dup);
 }
 
-static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD alpha_mode,
-                                const BYTE px0[4], const BYTE px1[4], const char *label)
+static void check_dds_roundtrip_dim(IWICImagingFactory *fac, UINT base_w, UINT base_h,
+                                    DWORD dxgi_fmt, DWORD alpha_mode,
+                                    const BYTE px0[4], const BYTE px1[4], const char *label)
 {
     BYTE mem[4096];
     memset(mem, 0, sizeof(mem));
@@ -370,11 +378,11 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
     hr = IWICBitmapEncoder_QueryInterface(enc, &kIID_IWICDdsEncoder, (void **)&dds_enc);
     CHECK(hr == S_OK && dds_enc, "%s QI(IWICDdsEncoder) hr=0x%lx", label, (unsigned long)hr);
 
-    WICDdsParameters wp = { 4, 4, 1, 2, 1, (DXGI_FORMAT)dxgi_fmt, WICDdsTexture2D, (WICDdsAlphaMode)alpha_mode };
+    WICDdsParameters wp = { base_w, base_h, 1, 2, 1, (DXGI_FORMAT)dxgi_fmt, WICDdsTexture2D, (WICDdsAlphaMode)alpha_mode };
     hr = IWICDdsEncoder_SetParameters(dds_enc, &wp);
     CHECK(hr == S_OK, "%s SetParameters hr=0x%lx", label, (unsigned long)hr);
 
-    /* Encode 2 mips: mip 0 (4x4) and mip 1 (2x2) */
+    /* Encode 2 mips: mip 0 (base_w x base_h) and mip 1 (max(1, base_w>>1) x max(1, base_h>>1)) */
     for (UINT mip = 0; mip < 2; mip++) {
         UINT ai = 99, ml = 99, si = 99;
         IWICBitmapFrameEncode *fe = NULL;
@@ -384,8 +392,9 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
         if (FAILED(hr) || !fe) break;
         hr = IWICBitmapFrameEncode_Initialize(fe, NULL);
         CHECK(hr == S_OK, "%s fe Init(%u) hr=0x%lx", label, mip, (unsigned long)hr);
-        UINT dim = mip == 0 ? 4 : 2;
-        hr = IWICBitmapFrameEncode_SetSize(fe, dim, dim);
+        UINT mw = (base_w >> mip) ? (base_w >> mip) : 1u;
+        UINT mh = (base_h >> mip) ? (base_h >> mip) : 1u;
+        hr = IWICBitmapFrameEncode_SetSize(fe, mw, mh);
         CHECK(hr == S_OK, "%s fe SetSize(%u) hr=0x%lx", label, mip, (unsigned long)hr);
         GUID pf = kPF_24bppBGR;
         hr = IWICBitmapFrameEncode_SetPixelFormat(fe, &pf);
@@ -393,8 +402,8 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
         CHECK(hr == S_OK && IsEqualGUID(&pf, want_pf), "%s fe SetPixelFormat(%u) hr=0x%lx", label, mip, (unsigned long)hr);
         BYTE img[4 * 4 * 4];
         const BYTE *src = mip == 0 ? px0 : px1;
-        for (UINT i = 0; i < dim * dim; i++) memcpy(img + i * 4, src, 4);
-        hr = IWICBitmapFrameEncode_WritePixels(fe, dim, dim * 4, dim * dim * 4, img);
+        for (UINT i = 0; i < mw * mh; i++) memcpy(img + i * 4, src, 4);
+        hr = IWICBitmapFrameEncode_WritePixels(fe, mh, mw * 4, mw * mh * 4, img);
         CHECK(hr == S_OK, "%s fe WritePixels(%u) hr=0x%lx", label, mip, (unsigned long)hr);
         hr = IWICBitmapFrameEncode_Commit(fe);
         CHECK(hr == S_OK, "%s fe Commit(%u) hr=0x%lx", label, mip, (unsigned long)hr);
@@ -437,7 +446,7 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
             WICDdsParameters dp;
             memset(&dp, 0, sizeof(dp));
             hr = IWICDdsDecoder_GetParameters(dds_dec, &dp);
-            CHECK(hr == S_OK && dp.Width == 4 && dp.Height == 4 && dp.Depth == 1 && dp.MipLevels == 2 &&
+            CHECK(hr == S_OK && dp.Width == base_w && dp.Height == base_h && dp.Depth == 1 && dp.MipLevels == 2 &&
                   dp.ArraySize == 1 && (DWORD)dp.DxgiFormat == dxgi_fmt && dp.Dimension == WICDdsTexture2D &&
                   (DWORD)dp.AlphaMode == alpha_mode,
                   "%s dec params mismatch w=%u h=%u m=%u fmt=%u dim=%u a=%u",
@@ -451,11 +460,12 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
             if (SUCCEEDED(hr) && fd) {
                 UINT w = 0, h = 0;
                 IWICBitmapFrameDecode_GetSize(fd, &w, &h);
-                UINT want_d = mip == 0 ? 4 : 2;
-                CHECK(w == want_d && h == want_d, "%s frame(%u) size=%ux%u want %u", label, mip, w, h, want_d);
+                UINT want_w = (base_w >> mip) ? (base_w >> mip) : 1u;
+                UINT want_h = (base_h >> mip) ? (base_h >> mip) : 1u;
+                CHECK(w == want_w && h == want_h, "%s frame(%u) size=%ux%u want %ux%u", label, mip, w, h, want_w, want_h);
                 BYTE out[4 * 4 * 4];
                 memset(out, 0, sizeof(out));
-                hr = IWICBitmapFrameDecode_CopyPixels(fd, NULL, want_d * 4, want_d * want_d * 4, out);
+                hr = IWICBitmapFrameDecode_CopyPixels(fd, NULL, want_w * 4, want_w * want_h * 4, out);
                 CHECK(hr == S_OK, "%s CopyPixels(%u) hr=0x%lx", label, mip, (unsigned long)hr);
                 const BYTE *exp = mip == 0 ? px0 : px1;
                 /* Solid color RGB565 quantization stays within +/-8 per channel */
@@ -469,6 +479,12 @@ static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD a
         IWICBitmapDecoder_Release(dec);
     }
     IWICStream_Release(rstm);
+}
+
+static void check_dds_roundtrip(IWICImagingFactory *fac, DWORD dxgi_fmt, DWORD alpha_mode,
+                                const BYTE px0[4], const BYTE px1[4], const char *label)
+{
+    check_dds_roundtrip_dim(fac, 4, 4, dxgi_fmt, alpha_mode, px0, px1, label);
 }
 
 static void test_wic_dds_encoder(void)
@@ -522,16 +538,54 @@ static void test_wic_dds_encoder(void)
                       p.ArraySize == 1 && p.DxgiFormat == DXGI_FORMAT_BC3_UNORM && p.Dimension == WICDdsTexture2D &&
                       p.AlphaMode == WICDdsAlphaModeUnknown, "Default params mismatch");
 
-                /* Reject uncompressed & cubemap */
+                /* Reject uncompressed, cubemap, and huge/overflowing dimensions */
                 WICDdsParameters bad_uncomp = { 4, 4, 1, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, WICDdsTexture2D, WICDdsAlphaModeUnknown };
                 CHECK(IWICDdsEncoder_SetParameters(dds, &bad_uncomp) == WINCODEC_ERR_BADHEADER, "Reject uncompressed");
                 WICDdsParameters bad_cube = { 4, 4, 1, 1, 1, DXGI_FORMAT_BC1_UNORM, WICDdsTextureCube, WICDdsAlphaModeUnknown };
                 CHECK(IWICDdsEncoder_SetParameters(dds, &bad_cube) == WINCODEC_ERR_BADHEADER, "Reject cubemap");
+                WICDdsParameters bad_huge_w = { 65537, 4, 1, 1, 1, DXGI_FORMAT_BC3_UNORM, WICDdsTexture2D, WICDdsAlphaModeUnknown };
+                CHECK(IWICDdsEncoder_SetParameters(dds, &bad_huge_w) == WINCODEC_ERR_BADHEADER, "Reject width > 65536");
+                WICDdsParameters bad_huge_3d = { 4, 4, 4096, 1, 1, DXGI_FORMAT_BC3_UNORM, WICDdsTexture3D, WICDdsAlphaModeUnknown };
+                CHECK(IWICDdsEncoder_SetParameters(dds, &bad_huge_3d) == WINCODEC_ERR_BADHEADER, "Reject depth > 2048");
+                WICDdsParameters bad_huge_arr = { 4, 4, 1, 1, 4096, DXGI_FORMAT_BC3_UNORM, WICDdsTexture2D, WICDdsAlphaModeUnknown };
+                CHECK(IWICDdsEncoder_SetParameters(dds, &bad_huge_arr) == WINCODEC_ERR_BADHEADER, "Reject array > 2048");
+                WICDdsParameters bad_ovf_bytes = { 65536, 65536, 1, 1, 1, DXGI_FORMAT_BC3_UNORM, WICDdsTexture2D, WICDdsAlphaModeUnknown };
+                CHECK(IWICDdsEncoder_SetParameters(dds, &bad_ovf_bytes) == WINCODEC_ERR_BADHEADER, "Reject >2GiB DDS");
 
-                /* Frame gating & SetPixelFormat before Initialize */
+                /* Invalid non-NULL guest pointer probing must fail cleanly without corrupting state */
+                void *bad_ptr = (void *)(uintptr_t)1;
+                void *dummy_out = (void *)(uintptr_t)0xdeadbeef;
+                CHECK(IWICBitmapEncoder_QueryInterface(enc, (const GUID *)bad_ptr, &dummy_out) == E_POINTER && dummy_out == NULL,
+                      "Encoder::QI bad riid");
+                CHECK(IWICBitmapEncoder_QueryInterface(enc, &kIID_IWICDdsEncoder, (void **)bad_ptr) == E_POINTER,
+                      "Encoder::QI bad ppv");
+                dummy_out = (void *)(uintptr_t)0xdeadbeef;
+                CHECK(IWICDdsEncoder_QueryInterface(dds, (const GUID *)bad_ptr, &dummy_out) == E_POINTER && dummy_out == NULL,
+                      "DdsEncoder::QI bad riid");
+                CHECK(IWICDdsEncoder_QueryInterface(dds, &kIID_IWICDdsEncoder, (void **)bad_ptr) == E_POINTER,
+                      "DdsEncoder::QI bad ppv");
+                CHECK(IWICDdsEncoder_SetParameters(dds, (WICDdsParameters *)bad_ptr) == E_INVALIDARG,
+                      "SetParameters bad ptr");
+                CHECK(IWICDdsEncoder_GetParameters(dds, (WICDdsParameters *)bad_ptr) == E_INVALIDARG,
+                      "GetParameters bad ptr");
+                CHECK(IWICBitmapEncoder_CreateNewFrame(enc, (IWICBitmapFrameEncode **)bad_ptr, NULL) == E_INVALIDARG,
+                      "Encoder::CreateNewFrame bad out");
+                IWICBitmapFrameEncode *tmp_fe = NULL;
+                CHECK(IWICBitmapEncoder_CreateNewFrame(enc, &tmp_fe, (IPropertyBag2 **)bad_ptr) == E_INVALIDARG && !tmp_fe,
+                      "Encoder::CreateNewFrame bad opts");
+                CHECK(IWICDdsEncoder_CreateNewFrame(dds, &tmp_fe, (UINT *)bad_ptr, NULL, NULL) == E_INVALIDARG && !tmp_fe,
+                      "DdsEncoder::CreateNewFrame bad arrayIndex");
+                CHECK(IWICDdsEncoder_CreateNewFrame(dds, &tmp_fe, NULL, (UINT *)bad_ptr, NULL) == E_INVALIDARG && !tmp_fe,
+                      "DdsEncoder::CreateNewFrame bad mipLevel");
+                CHECK(IWICDdsEncoder_CreateNewFrame(dds, &tmp_fe, NULL, NULL, (UINT *)bad_ptr) == E_INVALIDARG && !tmp_fe,
+                      "DdsEncoder::CreateNewFrame bad sliceIndex");
+
+                /* Frame gating & SetPixelFormat before Initialize / with bad ptr (state still clean!) */
                 IWICBitmapFrameEncode *f0 = NULL, *f1 = NULL;
                 hr = IWICBitmapEncoder_CreateNewFrame(enc, &f0, NULL);
                 CHECK(hr == S_OK && f0, "CreateNewFrame(f0) hr=0x%lx", (unsigned long)hr);
+                CHECK(IWICBitmapFrameEncode_SetPixelFormat(f0, (GUID *)bad_ptr) == E_INVALIDARG,
+                      "SetPixelFormat bad ptr");
                 GUID pf = kPF_8bppGray;
                 CHECK(IWICBitmapFrameEncode_SetPixelFormat(f0, &pf) == WINCODEC_ERR_NOTINITIALIZED,
                       "SetPixelFormat before Init");
@@ -547,7 +601,7 @@ static void test_wic_dds_encoder(void)
         IWICStream_Release(stm);
     }
 
-    /* 2. Real BC1, BC2, BC3 multi-mip round-trips */
+    /* 2. Real BC1, BC2, BC3 multi-mip round-trips + non-4x4-aligned 3x3->1x1 mip tail */
     const BYTE red_opaque[4]   = { 0, 0, 255, 255 };
     const BYTE green_opaque[4] = { 0, 255, 0, 255 };
     const BYTE blue_semi[4]    = { 248, 0, 0, 136 };
@@ -557,6 +611,41 @@ static void test_wic_dds_encoder(void)
     check_dds_roundtrip(fac, DXGI_FORMAT_BC1_UNORM, WICDdsAlphaModeUnknown, red_opaque, trans_zero, "BC1");
     check_dds_roundtrip(fac, DXGI_FORMAT_BC2_UNORM, WICDdsAlphaModeUnknown, blue_semi, green_opaque, "BC2");
     check_dds_roundtrip(fac, DXGI_FORMAT_BC3_UNORM, WICDdsAlphaModePremultiplied, cyan_alpha, red_opaque, "BC3-premul");
+    check_dds_roundtrip_dim(fac, 3, 3, DXGI_FORMAT_BC1_UNORM, WICDdsAlphaModeUnknown, green_opaque, red_opaque, "BC1-3x3");
+    check_dds_roundtrip_dim(fac, 3, 3, DXGI_FORMAT_BC3_UNORM, WICDdsAlphaModeUnknown, blue_semi, cyan_alpha, "BC3-3x3");
+
+    /* 3. Tiny stream Commit() error propagation (64B buffer < 148B header + 16B BC3 block) */
+    {
+        BYTE tiny[64];
+        memset(tiny, 0, sizeof(tiny));
+        IWICStream *tstm = NULL;
+        IWICImagingFactory_CreateStream(fac, &tstm);
+        IWICStream_InitializeFromMemory(tstm, tiny, sizeof(tiny));
+        IWICBitmapEncoder *enc = NULL;
+        CoCreateInstance(&kCLSID_WICDdsEncoder, NULL, CLSCTX_INPROC_SERVER, &kIID_IWICBitmapEncoder, (void **)&enc);
+        if (enc && tstm) {
+            CHECK(IWICBitmapEncoder_Initialize(enc, (IStream *)tstm, WICBitmapEncoderNoCache) == S_OK, "tiny enc Init");
+            IWICBitmapFrameEncode *fe = NULL;
+            CHECK(IWICBitmapEncoder_CreateNewFrame(enc, &fe, NULL) == S_OK && fe, "tiny CreateNewFrame");
+            if (fe) {
+                GUID pf = kPF_32bppBGRA;
+                BYTE px[4] = { 10, 20, 30, 255 };
+                CHECK(IWICBitmapFrameEncode_Initialize(fe, NULL) == S_OK, "tiny fe Init");
+                CHECK(IWICBitmapFrameEncode_SetSize(fe, 1, 1) == S_OK, "tiny fe SetSize");
+                CHECK(IWICBitmapFrameEncode_SetPixelFormat(fe, &pf) == S_OK, "tiny fe SetPixelFormat");
+                CHECK(IWICBitmapFrameEncode_WritePixels(fe, 1, 4, 4, px) == S_OK, "tiny fe WritePixels");
+                CHECK(IWICBitmapFrameEncode_Commit(fe) == S_OK, "tiny fe Commit");
+                IWICBitmapFrameEncode_Release(fe);
+            }
+            hr = IWICBitmapEncoder_Commit(enc);
+            CHECK(FAILED(hr), "tiny stream Commit must fail, got hr=0x%lx", (unsigned long)hr);
+            /* Must not be marked committed on write failure */
+            HRESULT hr2 = IWICBitmapEncoder_Commit(enc);
+            CHECK(FAILED(hr2) && hr2 != WINCODEC_ERR_WRONGSTATE, "tiny stream second Commit hr=0x%lx", (unsigned long)hr2);
+            IWICBitmapEncoder_Release(enc);
+        }
+        if (tstm) IWICStream_Release(tstm);
+    }
 
     IWICImagingFactory_Release(fac);
 }

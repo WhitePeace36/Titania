@@ -44,8 +44,13 @@ static inline void tt_asf_estimate_video_bitrates(uint32_t file_max_bitrate,
 
     uint64_t known_wire_Bps = 0;
     size_t missing = 0;
-    for (size_t i = 0; i < n_aud; ++i) {
+    size_t na = aud ? n_aud : 0;
+    bool seen_aud[128] = {};
+    bool seen_vid[128] = {};
+    for (size_t i = 0; i < na; ++i) {
         uint16_t sn = aud[i].stream_num & 0x7Fu;
+        if (seen_aud[sn]) continue;
+        seen_aud[sn] = true;
         uint64_t avg_Bps = aud[i].avg_bytes_per_sec ? aud[i].avg_bytes_per_sec : (bitrates[sn] / 8u);
         if (!avg_Bps) continue;
         if (pkt_size > TT_ASF_PKT_HDR_BYTES && aud[i].block_align > 0) {
@@ -60,6 +65,8 @@ static inline void tt_asf_estimate_video_bitrates(uint32_t file_max_bitrate,
     }
     for (size_t i = 0; i < n_vid; ++i) {
         uint16_t sn = vid_snums[i] & 0x7Fu;
+        if (seen_vid[sn]) continue;
+        seen_vid[sn] = true;
         if (bitrates[sn]) {
             uint64_t v_Bps = bitrates[sn] / 8u;
             known_wire_Bps += (pkt_size > TT_ASF_PKT_HDR_BYTES)
@@ -106,6 +113,8 @@ static inline bool tt_asf_parse_header_rates(const uint8_t *buf, size_t len, tt_
 
     tt_asf_audio_rate aud_info[128];
     uint16_t vid_snums[128];
+    bool seen_aud[128] = {};
+    bool seen_vid[128] = {};
     size_t n_aud = 0, n_vid = 0;
 
     for (size_t pos = 30; pos + 24 <= hdr_end; ) {
@@ -152,14 +161,18 @@ static inline bool tt_asf_parse_header_rates(const uint8_t *buf, size_t len, tt_
             if (tlen <= oend - tdata) {
                 uint16_t sn = (uint16_t)(flags & 0x7Fu);
                 if (memcmp(stype, kAsfAudioMedia, 16) == 0 && tlen >= 16 && tlen <= 4096) {
-                    if (n_aud < 128) {
+                    if (!seen_aud[sn] && n_aud < 128) {
+                        seen_aud[sn] = true;
                         aud_info[n_aud].stream_num = sn;
                         aud_info[n_aud].avg_bytes_per_sec = tt_rd32_le(buf + tdata + 8);
                         aud_info[n_aud].block_align = tt_rd16_le(buf + tdata + 12);
                         n_aud++;
                     }
                 } else if (memcmp(stype, kAsfVideoMedia, 16) == 0 && tlen >= 51 && tlen <= 4096) {
-                    if (n_vid < 128) vid_snums[n_vid++] = sn;
+                    if (!seen_vid[sn] && n_vid < 128) {
+                        seen_vid[sn] = true;
+                        vid_snums[n_vid++] = sn;
+                    }
                 }
             }
         }

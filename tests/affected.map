@@ -8092,7 +8092,7 @@ src/explorer.cpp               ^wave_bg_p1_tail_1439\b
 src/taskschd_engine.cpp        ^wave_bg_p1_tail_1439\b
 src/nls.cpp                    ^(wave_bg_p1_tail_1439|wave_1085_wine_conf_nls_locale|test_conf_nls_comctl_gl_1437)\b
 src/dinput.cpp                 ^(wave_bg_p1_tail_1439|dinput)\b
-src/wmvcore.cpp                ^(wave_bg_p1_tail_1439|wmvcore)\b
+src/wmvcore.cpp                ^(wave_bg_p1_tail_1439|wave_bo_wmvcore_tail_1439|wmvcore)\b
 tests/test_wave_bg_p1_tail_1439.c ^wave_bg_p1_tail_1439\b
 src/msgbox.cpp                 ^test_wave_bh_u32_sibs_1439\b
 src/tooltips.cpp               ^test_wave_bh_u32_sibs_1439\b
@@ -8118,6 +8118,7 @@ src/wininet.cpp                ^wave_bk_net_http_1439\b
 src/urlmon.cpp                 ^wave_bk_net_http_1439\b
 tests/test_wave_bk_net_http_1439.c ^wave_bk_net_http_1439\b
 src/util/asf_bitrate.h         ^(wave_bo_wmvcore_tail_1439|wave_bl_media_1439|wmvcore)\b
+src/util/asf_bitrate.h         ^(wave_bo_wmvcore_tail_1439|wave_bl_media_1439|wave_bg_p1_tail_1439|wmvcore)\b
 src/wic_codecs.cpp             ^(wave_bo_wmvcore_tail_1439|wic)\b
 src/wic.h                      ^(wave_bo_wmvcore_tail_1439|wic)\b
 tests/test_wave_bo_wmvcore_tail_1439.c ^wave_bo_wmvcore_tail_1439\b
