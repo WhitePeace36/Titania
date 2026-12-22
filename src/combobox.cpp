@@ -410,7 +410,14 @@ void focus_change(Combo *c, bool gained, HWND other)
         if (c->dead) return;
         notify(c, CBN_SETFOCUS);
     } else {
-        close_up(c, false);
+        if (c->dropped) {
+            close_up(c, false);
+        } else if (drops(c)) {
+            /* Win11 26100 (user32:msg:8264,8278): CBKillFocusHelper calls CBHideListBoxWindow -> WM_LBUTTONUP + CBN_SELENDCANCEL */
+            send(c->hwnd, 0x0202 /* WM_LBUTTONUP */, 0, (LPARAM)-1);
+            if (c->dead) return;
+            notify(c, CBN_SELENDCANCEL);
+        }
         if (c->dead) return;
         if (c->edit) send(c->edit, 0x00B1, 0, 0);
         if (c->dead) return;
@@ -478,10 +485,6 @@ LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
             if (pin.alive() && !c->focused) focus_change(c, true, (HWND)wp);
             return r;
         }
-    case 0x0008:   /* WM_KILLFOCUS */
-        focus_change(c, false, (HWND)wp);
-        if (!pin.alive()) return 0;
-        break;
     }
     return tt_call_proc_raw(old, h, m, wp, lp);
 }
@@ -756,7 +759,13 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     LRESULT r = combo_msg(c, m, wp, lp, &handled);
     if (handled) return r;
     switch (m) {
-    case 0x000B: c->redraw = wp != 0; break;                            /* WM_SETREDRAW */
+    case 0x000B:                                                        /* WM_SETREDRAW */
+        c->redraw = wp != 0;
+        if (c->edit) send(c->edit, m, wp, lp);
+        if (c->dead) return 0;
+        if (c->list) send(c->list, m, wp, lp);
+        if (c->dead) return 0;
+        break;
     case 0x000F: paint(c); return 0;                                    /* WM_PAINT */
     case 0x0014: return 1;                                              /* WM_ERASEBKGND */
     case 0x0005: {                                                      /* WM_SIZE: a drop-down combo clamps back to its closed height */
@@ -836,6 +845,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         focus_change(c, true, (HWND)wp);
         return 0;
     case 0x0008: focus_change(c, false, (HWND)wp); return 0;            /* WM_KILLFOCUS */
+    case 0x0167: focus_change(c, false, (HWND)wp); return 0;            /* CBEC_KILLCOMBOFOCUS from child Edit */
     case 0x0087: {                                                      /* WM_GETDLGCODE */
         LRESULT code = 0x0001 | 0x0080;   /* DLGC_WANTARROWS | DLGC_WANTCHARS */
         const MSG_ *msg = (const MSG_ *)lp;
@@ -962,6 +972,15 @@ void tt_combo_forget(HWND h)
 {
     tt::ScopedLock l(combos_lock);
     for (Combo **pp = &combos; *pp; pp = &(*pp)->next) if ((*pp)->hwnd == h) { *pp = (*pp)->next; break; }
+}
+
+bool tt_is_combobox(HWND h)
+{
+    if (!h) return false;
+    tt::ScopedLock l(combos_lock);
+    for (Combo *c = combos; c; c = c->next)
+        if (c->hwnd == h) return true;
+    return false;
 }
 
 /* what a program reads as these classes' procedure: thunks in user32's image (include/titania.h) */

@@ -590,14 +590,19 @@ static void test_tv_and_combo(void)
         DestroyWindow(tv);
     }
 
-    /* Parentless ComboBox WM_CTLCOLOR* returns 0 */
+    /* Parentless ComboBox WM_CTLCOLOR*: non-v6 delegates to DefWindowProc brush (Win11 user32:combo:912);
+     * comctl32 v6 returns 0 (Win11 comctl32:combo:1527). */
     HWND cb0 = CreateWindowA("ComboBox", "", CBS_DROPDOWN, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
     CHECK(cb0 != NULL, "parentless ComboBox");
     if (cb0) {
         COMBOBOXINFO ci = { sizeof(ci) };
         GetComboBoxInfo(cb0, &ci);
-        CHECK(SendMessageA(cb0, WM_CTLCOLOREDIT, 0, (LPARAM)ci.hwndItem) == 0, "parentless WM_CTLCOLOREDIT -> 0");
-        CHECK(SendMessageA(cb0, WM_CTLCOLORLISTBOX, 0, (LPARAM)ci.hwndList) == 0, "parentless WM_CTLCOLORLISTBOX -> 0");
+        LRESULT br_edit = SendMessageA(cb0, WM_CTLCOLOREDIT, 0, (LPARAM)ci.hwndItem);
+        LRESULT br_list = SendMessageA(cb0, WM_CTLCOLORLISTBOX, 0, (LPARAM)ci.hwndList);
+        CHECK(br_edit != 0 && br_edit == DefWindowProcA(cb0, WM_CTLCOLOREDIT, 0, (LPARAM)ci.hwndItem),
+              "parentless non-v6 WM_CTLCOLOREDIT -> DefWindowProc brush");
+        CHECK(br_list != 0 && br_list == DefWindowProcA(cb0, WM_CTLCOLORLISTBOX, 0, (LPARAM)ci.hwndList),
+              "parentless non-v6 WM_CTLCOLORLISTBOX -> DefWindowProc brush");
         /* WS_VSCROLL preserved across CB_SHOWDROPDOWN */
         SendMessageA(cb0, CB_ADDSTRING, 0, (LPARAM)"a");
         LONG ls = GetWindowLongA(ci.hwndList, GWL_STYLE);
@@ -606,6 +611,48 @@ static void test_tv_and_combo(void)
         SendMessageA(cb0, CB_SHOWDROPDOWN, FALSE, 0);
         CHECK((GetWindowLongA(ci.hwndList, GWL_STYLE) & WS_VSCROLL) != 0, "ComboBox list WS_VSCROLL preserved");
         DestroyWindow(cb0);
+    }
+    {
+        static const char v6_xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"W1244.CC6\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof(mp), "%sw1244_cc6_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, "create v6 manifest");
+        if (hf != INVALID_HANDLE_VALUE) {
+            DWORD wr = 0;
+            WriteFile(hf, v6_xml, (DWORD)(sizeof(v6_xml) - 1), &wr, NULL);
+            CloseHandle(hf);
+            ACTCTXA act = { sizeof(act) };
+            act.lpSource = mp;
+            HANDLE hctx = CreateActCtxA(&act);
+            CHECK(hctx != INVALID_HANDLE_VALUE, "CreateActCtxA v6");
+            if (hctx != INVALID_HANDLE_VALUE) {
+                ULONG_PTR cookie = 0;
+                if (ActivateActCtx(hctx, &cookie)) {
+                    HWND cb6 = CreateWindowA("ComboBox", "", CBS_DROPDOWN, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+                    CHECK(cb6 != NULL, "parentless v6 ComboBox");
+                    if (cb6) {
+                        COMBOBOXINFO ci6 = { sizeof(ci6) };
+                        GetComboBoxInfo(cb6, &ci6);
+                        CHECK(SendMessageA(cb6, WM_CTLCOLOREDIT, 0, (LPARAM)ci6.hwndItem) == 0,
+                              "parentless v6 WM_CTLCOLOREDIT -> 0");
+                        CHECK(SendMessageA(cb6, WM_CTLCOLORLISTBOX, 0, (LPARAM)ci6.hwndList) == 0,
+                              "parentless v6 WM_CTLCOLORLISTBOX -> 0");
+                        DestroyWindow(cb6);
+                    }
+                    DeactivateActCtx(0, cookie);
+                }
+                ReleaseActCtx(hctx);
+            }
+            DeleteFileA(mp);
+        }
     }
 
     /* Owner-draw ComboBox WM_MEASUREITEM count & closed height */

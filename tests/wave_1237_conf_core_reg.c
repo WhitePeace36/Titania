@@ -744,10 +744,23 @@ static void test_compobj(void)
         if (hctx != INVALID_HANDLE_VALUE) {
             ULONG_PTR cookie = 0;
             if (ActivateActCtx(hctx, &cookie)) {
+                static const CLSID raw_clsid = { 0x12370001u, 0x1237, 0x1237, { 0x12,0x37,0x12,0x37,0x00,0x00,0x00,0x01 } };
+                static const CLSID zero_clsid = { 0 };
                 CLSID c1 = {0}, c2 = {0};
                 HRESULT hr1 = pFromProg(L"W1237.SxSProgId", &c1);
                 HRESULT hr2 = pFromStr(L"W1237.SxSProgId", &c2);
-                CHECK(hr1 == S_OK && c1.Data1 == 0x12370001u, "CLSIDFromProgID SxS hr=0x%lx", (unsigned long)hr1);
+                /* Win11 26100 (ole32:compobj:491,501): SxS CLSIDFromProgID returns generated alias CLSID (distinct from raw manifest CLSID and CLSID_NULL) */
+                CHECK(hr1 == S_OK && memcmp(&c1, &raw_clsid, sizeof(CLSID)) != 0 && memcmp(&c1, &zero_clsid, sizeof(CLSID)) != 0,
+                      "CLSIDFromProgID SxS alias hr=0x%lx", (unsigned long)hr1);
+                HRESULT (WINAPI *pProgFromClsid)(const CLSID *, LPOLESTR *) =
+                    (HRESULT (WINAPI *)(const CLSID *, LPOLESTR *))GetProcAddress(ole, "ProgIDFromCLSID");
+                if (pProgFromClsid) {
+                    LPOLESTR back = NULL;
+                    HRESULT hr_back = pProgFromClsid(&c1, &back);
+                    CHECK(hr_back == S_OK && back != NULL && lstrcmpW(back, L"W1237.SxSProgId") == 0,
+                          "ProgIDFromCLSID SxS alias round-trip hr=0x%lx", (unsigned long)hr_back);
+                    if (back) CoTaskMemFree(back);
+                }
                 CHECK(hr2 == (HRESULT)0x800401F3u, "CLSIDFromString SxS expected CO_E_CLASSSTRING got 0x%lx", (unsigned long)hr2);
                 DeactivateActCtx(0, cookie);
             }

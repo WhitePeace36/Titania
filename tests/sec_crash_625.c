@@ -258,7 +258,7 @@ static void test_inetcomm(void)
             IUnknown_Release(unk);
         }
         hr = IClassFactory_CreateInstance(cf, (IUnknown *)&outer, &k_IID_IInternetProtocol, (void **)&proto);
-        CHECK(hr == E_NOINTERFACE, "MimeHtmlProtocol agg non-IUnknown -> E_NOINTERFACE");
+        CHECK(hr == CLASS_E_NOAGGREGATION, "MimeHtmlProtocol agg non-IUnknown -> CLASS_E_NOAGGREGATION");
         hr = IClassFactory_CreateInstance(cf, (IUnknown *)(uintptr_t)0xdeadbeefu, &IID_IUnknown, (void **)&unk);
         CHECK(hr == E_INVALIDARG, "MimeHtmlProtocol agg bad outer -> E_INVALIDARG");
         /* 3-slot IUnknown-only vtable sitting at end of a page before a PAGE_NOACCESS guard page */

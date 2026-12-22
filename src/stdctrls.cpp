@@ -27,6 +27,7 @@
 
 extern "C" void tt_set_real_class(HWND, const char *);
 int WINAPI tt_path_word_break(LPWSTR s, int cur, int len, int code);   /* comctl32.cpp: SetPathWordBreakProc */
+bool tt_is_combobox(HWND h);                                            /* combobox.cpp */
 
 namespace {
 
@@ -1142,7 +1143,7 @@ struct edit : ctl_base {
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
     bool modified = false, can_undo = false, focused = false, mouse = false;
-    bool created = false, in_dialog = false;
+    bool created = false, in_dialog = false, no_redraw = false, in_combo = false;
     UINT ime_status = 0;
     WCHAR password = 0;
     HANDLE font = nullptr;
@@ -1570,14 +1571,21 @@ void edit_paint(HWND h, edit *e)
     }
     g.select(old);
 }
-void set_sel(HWND h, edit *e, int a, int c)
+void set_sel(HWND h, edit *e, int a, int c, bool paint_ctlcolor = false)
 {
     int n = (int)e->text.size();
-    e->anchor = a < 0 ? 0 : a > n ? n : a;
-    e->caret = c < 0 ? 0 : c > n ? n : c;
+    int na = a < 0 ? 0 : a > n ? n : a;
+    int nc = c < 0 ? 0 : c > n ? n : c;
+    bool sel_changed = (na != e->anchor || nc != e->caret);
+    e->anchor = na;
+    e->caret = nc;
     scroll_to_caret(h, e);
     caret_update(h, e);
     invalidate(h);
+    if (paint_ctlcolor && sel_changed && !multiline(h) && !e->no_redraw && is_visible(h)) {
+        measure mm(h, e);
+        ctl_brush(h, mm.dc, WM_CTLCOLOREDIT_, COLOR_WINDOW);
+    }
 }
 void edit_key(HWND h, edit *e, WPARAM vk)
 {
@@ -1708,6 +1716,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             tt_window *w = tt_window_get(h);
             e->v6 = comctl_v6_active();
             e->hloc_unicode = (w && w->unicode) || e->v6;
+            e->in_combo = tt_is_combobox(parent_of(h));
             if (style_of(h) & ES_PASSWORD) e->password = '*';
         }
         return r;
@@ -1745,6 +1754,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return code;
     }
     case WM_ERASEBKGND_: return 1;
+    case 0x000B: /* WM_SETREDRAW */ e->no_redraw = (wp == 0); return def(h, m, wp, lp);
     case WM_PAINT_: edit_paint(h, e); return 0;
     case WM_ENABLE_: invalidate(h); return 0;
     case WM_SETFONT_:
@@ -1766,7 +1776,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         vscroll_update(h, e);
         caret_update(h, e);
         invalidate(h);
-        if (!multiline(h)) { notify(h, EN_UPDATE); if (!e->dead) notify(h, EN_CHANGE); }
+        if (!multiline(h) && !e->no_redraw) { notify(h, EN_UPDATE); if (!e->dead) notify(h, EN_CHANGE); }
         return TRUE;
     }
     case 0x000D: {                                                                           /* WM_GETTEXT */
@@ -1807,7 +1817,7 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         FN("user32", BOOL (WINAPI *)(HWND, HANDLE, int, int), CreateCaret);
         FN("user32", BOOL (WINAPI *)(HWND), ShowCaret);
         measure mm(h, e);
-        if (!multiline(h) && is_visible(h)) {
+        if (!multiline(h) && !e->in_combo && is_visible(h)) {
             ctl_brush(h, mm.dc, WM_CTLCOLOREDIT_, COLOR_WINDOW);
             if (e->dead) return 0;
         }
@@ -1824,7 +1834,11 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DestroyCaret_();
         FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
         if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
-        notify(h, EN_KILLFOCUS);
+        if (e->in_combo) {
+            if (HWND p = parent_of(h)) send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
+        } else {
+            notify(h, EN_KILLFOCUS);
+        }
         return 0;
     }
     case WM_KEYDOWN_: edit_key(h, e, wp); return 1;   /* Win11 26100: TRUE */
@@ -1932,8 +1946,8 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x00B1: {                                                                           /* EM_SETSEL */
         /* both ends unsigned, clamped to the text: -5 is its end (Win11 26100); a start of -1 deselects */
         UINT a = (UINT)wp, c = (UINT)lp, n = (UINT)e->text.size();
-        if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret); return 1; }
-        set_sel(h, e, (int)(a < n ? a : n), (int)(c < n ? c : n));
+        if (a == 0xFFFFFFFFu) { set_sel(h, e, e->caret, e->caret, true); return 1; }
+        set_sel(h, e, (int)(a < n ? a : n), (int)(c < n ? c : n), true);
         return 1;
     }
     case 0x00B7: scroll_to_caret(h, e); caret_update(h, e); invalidate(h); return TRUE;    /* EM_SCROLLCARET */

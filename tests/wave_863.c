@@ -141,7 +141,9 @@ static void test_msi(void)
         CHECK(pSetPropW(0xdead, NULL, NULL) == ERROR_INVALID_HANDLE, "MsiSetPropertyW(bogus)");
     }
     if (pDoActionW) {
-        CHECK(pDoActionW(0xdead, NULL) == ERROR_INVALID_HANDLE, "MsiDoActionW(bogus)");
+        /* Win11 26100 (msi:package:983,998): NULL action -> ERROR_INVALID_PARAMETER before handle check; non-NULL + bogus handle -> ERROR_INVALID_HANDLE */
+        CHECK(pDoActionW(0xdead, NULL) == ERROR_INVALID_PARAMETER, "MsiDoActionW(bogus, NULL)");
+        CHECK(pDoActionW(0xdead, L"boo") == ERROR_INVALID_HANDLE, "MsiDoActionW(bogus, boo)");
     }
     if (pVerifyPkgW) {
         CHECK(pVerifyPkgW(NULL) == ERROR_INVALID_PARAMETER, "MsiVerifyPackageW(NULL)");
