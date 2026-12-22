@@ -3215,6 +3215,23 @@ struct IStorageFileStatics_ws : tt::IInspectable {
     virtual HRESULT WINAPI ReplaceWithStreamedFileFromUriAsync(IStorageFile_ws *fileToReplace, IUriRuntimeClass_ws *uri, tt::IInspectable *thumbnail, tt::IInspectable **operation) = 0;
 };
 
+static bool is_valid_storage_abs_path(const std::u16string &full)
+{
+    if (full.empty() || full.find(u'\0') != std::u16string::npos || full.find(u'/') != std::u16string::npos)
+        return false;
+    const char16_t *p = full.c_str();
+    size_t n = full.size();
+    if (tt_win_path_is_drive(p, n))
+        return n >= 3 && p[2] == u'\\';
+    if (tt_win_path_is_unc(p, n))
+        return n >= 3 && p[2] != u'\\';
+    if (tt_win_path_is_prefixed_disk(p, n))
+        return n >= 7 && p[6] == u'\\';
+    if (tt_win_path_is_prefixed_unc(p, n))
+        return n >= 9 && p[8] != u'\\';
+    return false;
+}
+
 static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, tt::IInspectable **op)
 {
     if (!op || !tt_mem_writable(op, sizeof(*op))) return E_POINTER;
@@ -3223,6 +3240,7 @@ static HRESULT get_storage_item_from_path_async(HSTRING path, bool want_folder, 
     const WCHAR *buf = path ? tt_hstring_buffer(path, &len) : nullptr;
     if (!buf || !len) return E_INVALIDARG;
     std::u16string full((const char16_t *)buf, len);
+    if (!is_valid_storage_abs_path(full)) return E_INVALIDARG;
     const GUID &op_iid = want_folder ? IID_IAsyncOp_StorageFolder_ws : IID_IAsyncOp_StorageFile_ws;
     const char16_t *op_cls = want_folder
         ? u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.StorageFolder>"
@@ -3274,11 +3292,13 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IActivationFactory) {
+        GUID g{};
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
+            g == IID_IActivationFactory) {
             AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
-        if (*piid == IID_IStorageFolderStatics_ws) {
+        if (g == IID_IStorageFolderStatics_ws) {
             AddRef(); *out = static_cast<IStorageFolderStatics_ws *>(&statics); return S_OK;
         }
         return E_NOINTERFACE;
@@ -3290,8 +3310,9 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-        return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
     }
 };
 
@@ -3329,11 +3350,13 @@ public:
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IActivationFactory) {
+        GUID g{};
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
+            g == IID_IActivationFactory) {
             AddRef(); *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
         }
-        if (*piid == IID_IStorageFileStatics_ws) {
+        if (g == IID_IStorageFileStatics_ws) {
             AddRef(); *out = static_cast<IStorageFileStatics_ws *>(&statics); return S_OK;
         }
         return E_NOINTERFACE;
@@ -3345,8 +3368,9 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-        return (HRESULT)0x80040111 /* CLASS_E_CLASSNOTAVAILABLE */;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOTIMPL;
     }
 };
 

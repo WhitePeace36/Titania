@@ -2701,12 +2701,13 @@ static void run_regressions(void)
                 }
                 op->v->base.Release(op);
             }
-            /* Missing path must fail (either async error status or failed HR) */
+            /* Missing path must fail (either async error status or failed HR; never S_OK + NULL op) */
             HSTRING_C badp = NULL;
             g_api.WindowsCreateString(L"C:\\definitely_missing_dir_1440", 29, &badp);
             void *op_bad = NULL;
             hr = sfs->v->GetFolderFromPathAsync(sfs, badp, &op_bad);
             g_api.WindowsDeleteString(badp);
+            CHECK(FAILED(hr) || op_bad != NULL, "reg1 missing path returned S_OK with NULL op");
             if (SUCCEEDED(hr) && op_bad) {
                 IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_bad;
                 void *res = (void *)(ULONG_PTR)0x1;
@@ -2722,15 +2723,52 @@ static void run_regressions(void)
             g_api.WindowsCreateString(rfpath, (uint32_t)wcslen(rfpath), &fp);
             void *op_wrong = NULL;
             hr = sfs->v->GetFolderFromPathAsync(sfs, fp, &op_wrong);
+            CHECK(FAILED(hr) || op_wrong != NULL, "reg1 file-to-folder returned S_OK with NULL op");
             if (SUCCEEDED(hr) && op_wrong) {
                 IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_wrong;
                 void *res = NULL;
                 CHECK(FAILED(op->v->GetResults(op, &res)), "reg1 file path to GetFolderFromPathAsync must fail");
                 op->v->base.Release(op);
             }
+            /* Review follow-ups: ActivateInstance(NULL)->E_POINTER, ActivateInstance(&inst)->E_NOTIMPL,
+             * GetFolderFromPathAsync NULL op->E_POINTER, and NULL/empty/relative/slash/embedded-NUL->E_INVALIDARG */
+            IActFactC *sf_af = NULL;
+            CHECK(sfs->v->base.QueryInterface(sfs, &kIID_IActivationFactory, (void **)&sf_af) == S_OK && sf_af,
+                  "reg1 StorageFolder QI IActivationFactory");
+            if (sf_af) {
+                CHECK(sf_af->v->ActivateInstance(sf_af, NULL) == E_POINTER, "reg1 StorageFolder ActivateInstance(NULL)");
+                void *inst = (void *)(ULONG_PTR)0x1;
+                CHECK(sf_af->v->ActivateInstance(sf_af, &inst) == E_NOTIMPL && inst == NULL,
+                      "reg1 StorageFolder ActivateInstance(&inst)");
+                sf_af->v->base.Release(sf_af);
+            }
+            CHECK(sfs->v->GetFolderFromPathAsync(sfs, fp, NULL) == E_POINTER, "reg1 GetFolderFromPathAsync NULL op");
+            void *op_inv = (void *)(ULONG_PTR)0x1;
+            CHECK(sfs->v->GetFolderFromPathAsync(sfs, NULL, &op_inv) == E_INVALIDARG && op_inv == NULL,
+                  "reg1 GetFolderFromPathAsync NULL path");
+            static const WCHAR *kBadPaths[] = { L"", L".", L"sub", L"C:rel", L"C:/windows" };
+            for (int bi = 0; bi < 5; bi++) {
+                HSTRING_C bp = NULL;
+                g_api.WindowsCreateString(kBadPaths[bi], (uint32_t)wcslen(kBadPaths[bi]), &bp);
+                op_inv = (void *)(ULONG_PTR)0x1;
+                HRESULT bhr = sfs->v->GetFolderFromPathAsync(sfs, bp, &op_inv);
+                g_api.WindowsDeleteString(bp);
+                CHECK(bhr == E_INVALIDARG && op_inv == NULL,
+                      "reg1 GetFolderFromPathAsync bad[%d] hr=0x%08lx", bi, (unsigned long)bhr);
+            }
+            /* Embedded NUL after a real existing prefix must be rejected synchronously with E_INVALIDARG */
+            WCHAR nulbuf[MAX_PATH];
+            size_t tlen = wcslen(g_tmp_root);
+            memcpy(nulbuf, g_tmp_root, tlen * sizeof(WCHAR));
+            nulbuf[tlen] = 0; nulbuf[tlen + 1] = L'x'; nulbuf[tlen + 2] = 0;
+            HSTRING_C hnul = NULL;
+            g_api.WindowsCreateString(nulbuf, (uint32_t)(tlen + 2), &hnul);
+            op_inv = (void *)(ULONG_PTR)0x1;
+            CHECK(sfs->v->GetFolderFromPathAsync(sfs, hnul, &op_inv) == E_INVALIDARG && op_inv == NULL,
+                  "reg1 GetFolderFromPathAsync embedded NUL");
             sfs->v->base.Release(sfs);
 
-            /* Sibling: Windows.Storage.StorageFile GetFileFromPathAsync on file & rejecting folder */
+            /* Sibling: Windows.Storage.StorageFile GetFileFromPathAsync on file & rejecting folder/bad paths */
             HSTRING_C fcls = NULL;
             g_api.WindowsCreateString(L"Windows.Storage.StorageFile", 27, &fcls);
             IStorageFolderStaticsC *files_st = NULL; /* same slot 6 ABI: GetFileFromPathAsync(HSTRING, op**) */
@@ -2738,6 +2776,20 @@ static void run_regressions(void)
             g_api.WindowsDeleteString(fcls);
             CHECK(hr == S_OK && files_st != NULL, "reg1 StorageFile RoGetActivationFactory hr=0x%08lx", (unsigned long)hr);
             if (files_st) {
+                IActFactC *fl_af = NULL;
+                CHECK(files_st->v->base.QueryInterface(files_st, &kIID_IActivationFactory, (void **)&fl_af) == S_OK && fl_af,
+                      "reg1 StorageFile QI IActivationFactory");
+                if (fl_af) {
+                    CHECK(fl_af->v->ActivateInstance(fl_af, NULL) == E_POINTER, "reg1 StorageFile ActivateInstance(NULL)");
+                    void *inst = (void *)(ULONG_PTR)0x1;
+                    CHECK(fl_af->v->ActivateInstance(fl_af, &inst) == E_NOTIMPL && inst == NULL,
+                          "reg1 StorageFile ActivateInstance(&inst)");
+                    fl_af->v->base.Release(fl_af);
+                }
+                CHECK(files_st->v->GetFolderFromPathAsync(files_st, fp, NULL) == E_POINTER, "reg1 GetFileFromPathAsync NULL op");
+                op_inv = (void *)(ULONG_PTR)0x1;
+                CHECK(files_st->v->GetFolderFromPathAsync(files_st, hnul, &op_inv) == E_INVALIDARG && op_inv == NULL,
+                      "reg1 GetFileFromPathAsync embedded NUL");
                 void *op_f = NULL;
                 hr = files_st->v->GetFolderFromPathAsync(files_st, fp, &op_f);
                 CHECK(hr == S_OK && op_f != NULL, "reg1 GetFileFromPathAsync hr=0x%08lx", (unsigned long)hr);
@@ -2754,6 +2806,7 @@ static void run_regressions(void)
                 void *op_d = NULL;
                 hr = files_st->v->GetFolderFromPathAsync(files_st, dp, &op_d);
                 g_api.WindowsDeleteString(dp);
+                CHECK(FAILED(hr) || op_d != NULL, "reg1 dir-to-file returned S_OK with NULL op");
                 if (SUCCEEDED(hr) && op_d) {
                     IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_d;
                     void *res = NULL;
@@ -2762,8 +2815,34 @@ static void run_regressions(void)
                 }
                 files_st->v->base.Release(files_st);
             }
+            g_api.WindowsDeleteString(hnul);
             g_api.WindowsDeleteString(fp);
             DeleteFileW(rfpath);
+
+            /* Direct windows.storage.dll!DllGetActivationFactory check for both classes */
+            HMODULE m_ws = LoadLibraryA("windows.storage.dll");
+            if (m_ws) {
+                HRESULT (WINAPI *pDllGaf)(HSTRING_C, void **) = NULL;
+                *(FARPROC *)&pDllGaf = GetProcAddress(m_ws, "DllGetActivationFactory");
+                if (pDllGaf) {
+                    static const WCHAR *kWsCls[2] = { L"Windows.Storage.StorageFolder", L"Windows.Storage.StorageFile" };
+                    const GUID *kWsIids[2] = { &kIID_IStorageFolderStatics, &kIID_IStorageFileStatics };
+                    for (int ci = 0; ci < 2; ci++) {
+                        HSTRING_C hc = NULL; void *af = NULL; void *st_if = NULL;
+                        g_api.WindowsCreateString(kWsCls[ci], (uint32_t)wcslen(kWsCls[ci]), &hc);
+                        HRESULT ghr = pDllGaf(hc, &af);
+                        g_api.WindowsDeleteString(hc);
+                        CHECK(ghr == S_OK && af != NULL, "reg1 DllGetActivationFactory[%d] hr=0x%08lx", ci, (unsigned long)ghr);
+                        if (af) {
+                            IInspC *afi = (IInspC *)af;
+                            CHECK(afi->v->QueryInterface(afi, kWsIids[ci], &st_if) == S_OK && st_if != NULL,
+                                  "reg1 DllGetActivationFactory[%d] QI statics", ci);
+                            if (st_if) { ((IInspC *)st_if)->v->Release(st_if); }
+                            afi->v->Release(afi);
+                        }
+                    }
+                }
+            }
         }
     }
 }
