@@ -866,6 +866,8 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         if (!erased_now && !unred_layered) set_paint_flags(w, true, false, false);
         if (!(flags & SWP_NOREDRAW) && !unred_layered)
             invalidate_resize_update(w, old_cw, old_ch, erased_now, full_redraw);
+        else
+            clip_update_tree(w);
     } else if (frame_changed && !(flags & SWP_NOREDRAW) && (flags & 0x2000 /* SWP_DEFERERASE */) && !unred_layered) {
         set_paint_flags(w, true, true, false, true);
     }

@@ -164,6 +164,31 @@ int main(void)
     CHECK(ValidateRect(h, NULL), "ValidateRect clears explicit dirty rect");
     CHECK(!GetUpdateRect(h, NULL, FALSE), "ValidateRect cleared dirty rect");
 
+    /* 3b. Review regression #2: shrinking an explicitly-invalidated ULW window past its dirty rect clears needs_paint */
+    RECT far_dirty = { 100, 100, 200, 200 };
+    g_do_begin_paint = FALSE;
+    reset_counts();
+    CHECK(InvalidateRect(h, &far_dirty, FALSE), "explicit InvalidateRect far_dirty on ULW window");
+    CHECK(SetWindowPos(h, NULL, 130, 130, 50, 50, SWP_NOZORDER | SWP_NOACTIVATE), "SetWindowPos shrink ULW window to 50x50");
+    CHECK(!GetUpdateRect(h, NULL, FALSE), "shrinking past dirty rect empties update region");
+    iters = drain_messages();
+    CHECK(iters < 200 && g_paint_count == 0, "shrinking past dirty rect clears needs_paint (no spurious WM_PAINT)");
+
+    /* 3c. Review regression #1: hidden explicit InvalidateRect survives PeekMessageW drain and delivers WM_PAINT on ShowWindow */
+    ShowWindow(h, SW_HIDE);
+    CHECK(SetWindowPos(h, NULL, 130, 130, 200, 200, SWP_NOZORDER | SWP_NOACTIVATE), "restore ULW window size while hidden");
+    g_do_begin_paint = TRUE;
+    reset_counts();
+    CHECK(InvalidateRect(h, &dirty, FALSE), "explicit InvalidateRect while ULW window hidden");
+    iters = drain_messages(); /* clears q->paint_hint while hidden */
+    CHECK(iters < 200 && g_paint_count == 0, "hidden ULW window receives 0 WM_PAINT while hidden");
+    ShowWindow(h, SW_SHOW);
+    CHECK(GetUpdateRect(h, &got, FALSE) && EqualRect(&got, &dirty), "hidden dirty rect preserved on ShowWindow");
+    CHECK((HIWORD(GetQueueStatus(QS_PAINT)) & QS_PAINT) != 0, "QS_PAINT re-armed on ShowWindow for explicitly dirty ULW window");
+    iters = drain_messages();
+    CHECK(iters < 200 && g_paint_count == 1, "explicit hidden InvalidateRect delivers WM_PAINT once on ShowWindow");
+    CHECK(!GetUpdateRect(h, NULL, FALSE), "hidden dirty rect validated by BeginPaint");
+
     /* 4. Removing WS_EX_LAYERED restores normal ShowWindow WM_PAINT */
     ShowWindow(h, SW_HIDE);
     SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) & ~(LONG_PTR)WS_EX_LAYERED);

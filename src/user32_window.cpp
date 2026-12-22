@@ -2023,7 +2023,21 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             }
             tt_wl_show(w->wl, show);
         }
-        if (show && !was && !tt_window_is_unredirected_layered(w)) redraw_tree(w);
+        if (show && !was) {
+            if (!tt_window_is_unredirected_layered(w)) {
+                redraw_tree(w);
+            } else if (w->thread) {
+                /* re-arm paint_hint/QS_PAINT if this window or a descendant was explicitly invalidated while hidden */
+                queue_ref ref(w->thread);
+                if (ref.q != &dead_queue && __atomic_load_n(&ref.q->paint_dirty, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&ref.q->paint_hint, 1, __ATOMIC_RELEASE);
+                    if (__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE)) {
+                        __atomic_or_fetch(&ref.q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);
+                        tt_thread_wake(w->thread);
+                    }
+                }
+            }
+        }
         if (!show && was && tt_is_child(w)) redraw_parent_area(w, tt_rect_load(&w->rect));
         if (show != was) {
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
