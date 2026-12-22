@@ -39,6 +39,9 @@ jobs:
             $cc -O2 -Wall -Wextra -static -Itests/seq_fuzz -o stage/$arch/core.exe tests/seq_fuzz/seq_fuzz_core.c -lws2_32 -lole32 -loleaut32 -luuid -luser32
             $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/sec.exe tests/test_p7f2_seq_fuzz_sec_1440.c $TEST_LIBS $SEC_EXTRA
             $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/tail.exe tests/test_p7f3_seq_fuzz_tail_1440.c $TEST_LIBS
+            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/gaps.exe tests/test_p7f4_seq_fuzz_gaps_1440.c $TEST_LIBS
+            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/ui_img.exe tests/test_p7f5_seq_fuzz_ui_img_1440.c $TEST_LIBS
+            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/kern_data.exe tests/test_p7f6_seq_fuzz_kern_data_1440.c $TEST_LIBS
           done
           ls -lh stage/x64 stage/x86
       - uses: actions/upload-artifact@v4
@@ -55,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [core, sec, tail]
+        suite: [core, sec, tail, gaps, ui_img, kern_data]
         arch: [x64, x86]
     steps:
       - uses: actions/download-artifact@v4
