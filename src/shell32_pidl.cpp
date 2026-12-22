@@ -682,11 +682,18 @@ public:
         if (r == 0) delete this;
         return (ULONG)r;
     }
+    struct SelfPin {
+        TransferStub_s32 *s;
+        explicit SelfPin(TransferStub_s32 *p) : s(p) { s->AddRef(); }
+        ~SelfPin() { s->Release(); }
+    };
+
     HRESULT WINAPI Advise(ITransferAdviseSink *psink, DWORD *pdwCookie) override
     {
         if (!pdwCookie || !tt_shell::can_write(pdwCookie, sizeof(*pdwCookie))) return E_POINTER;
         *pdwCookie = 0;
         if (!tt_probe_com_iface(psink, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         ITransferAdviseSink *sink = nullptr;
         HRESULT qhr = E_NOINTERFACE;
         { tt::AppCall app; qhr = psink->QueryInterface(IID_ITransferAdviseSink, (void **)&sink); }
@@ -724,6 +731,7 @@ public:
     HRESULT WINAPI SetProperties(void *pproparray) override
     {
         if (pproparray && !tt_probe_com_iface(pproparray, 3, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         UnkBox *nbox = nullptr;
         if (pproparray) {
             tt::IUnknown *next = static_cast<tt::IUnknown *>(pproparray);
@@ -745,10 +753,12 @@ public:
         *p = nullptr;
         const GUID *piid = tt_refiid_ptr(riid);
         if (!piid || !tt_shell::can_read(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID giid{};
+        memcpy(&giid, piid, sizeof(GUID));
         if (!psi || !tt_probe_com_iface(psi, 6, true)) return E_INVALIDARG;
-        if (*piid == IID_IShellItem_s32 || *piid == IID_IShellItem2_s32 || *piid == IID_IUnknown) {
+        if (giid == IID_IShellItem_s32 || giid == IID_IShellItem2_s32 || giid == IID_IUnknown) {
             tt::AppCall app;
-            return static_cast<tt::IUnknown *>(psi)->QueryInterface(*piid, p);
+            return static_cast<tt::IUnknown *>(psi)->QueryInterface(giid, p);
         }
         wstr path;
         HRESULT hr = item_display_name(psi, 0x80058000u /* SIGDN_FILESYSPATH */, path);
@@ -759,7 +769,7 @@ public:
         tt::IUnknown *stm = nullptr;
         hr = scs(path.c_str(), mode, (void **)&stm);
         if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
-        hr = stm->QueryInterface(*piid, p);
+        hr = stm->QueryInterface(giid, p);
         stm->Release();
         return hr;
     }
@@ -867,6 +877,7 @@ public:
         if (!p || !tt_shell::can_write(p, sizeof(*p))) return E_POINTER;
         *p = nullptr;
         if (!psiSource || !tt_probe_com_iface(psiSource, 6, true)) return E_INVALIDARG;
+        SelfPin pin(this);
         UnkBox *pr = nullptr;
         pthread_mutex_lock(&mu_);
         pr = props_;
@@ -876,13 +887,13 @@ public:
             IPropertyStore_s32 *src_ps = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             if (tt_probe_com_iface(pr->ptr, 3, true)) { tt::AppCall app; qhr = pr->ptr->QueryInterface(IID_IPropertyStore_s32, (void **)&src_ps); }
-            if (qhr >= 0 && src_ps && tt_probe_com_iface(src_ps, 7, true)) {
+            if (qhr >= 0 && src_ps && tt_probe_com_iface(src_ps, 8, true)) {
                 IShellItem2_s32 *si2 = nullptr;
                 { tt::AppCall app; qhr = static_cast<tt::IUnknown *>(psiSource)->QueryInterface(IID_IShellItem2_s32, (void **)&si2); }
                 if (qhr >= 0 && si2 && tt_probe_com_iface(si2, 9, true)) {
                     IPropertyStore_s32 *dst_ps = nullptr;
                     { tt::AppCall app; qhr = si2->GetPropertyStore(2 /* GPS_READWRITE */, IID_IPropertyStore_s32, (void **)&dst_ps); }
-                    if (qhr >= 0 && dst_ps && tt_probe_com_iface(dst_ps, 7, true)) {
+                    if (qhr >= 0 && dst_ps && tt_probe_com_iface(dst_ps, 8, true)) {
                         DWORD cnt = 0;
                         { tt::AppCall app; (void)src_ps->GetCount(&cnt); }
                         for (DWORD i = 0; i < cnt && i < 256; i++) {
@@ -928,6 +939,7 @@ public:
     }
     HRESULT WINAPI EnterFolder(void *psiChildFolderDest) override
     {
+        SelfPin pin(this);
         wstr dir;
         if (psiChildFolderDest && item_display_name(psiChildFolderDest, 0x80058000u, dir) >= 0 && !dir.empty()) {
             pthread_mutex_lock(&mu_);
@@ -943,6 +955,7 @@ public:
     }
     HRESULT WINAPI LeaveFolder(void *) override
     {
+        SelfPin pin(this);
         pthread_mutex_lock(&mu_);
         if (folder_stack_.size() > 1) folder_stack_.pop_back();
         pthread_mutex_unlock(&mu_);
@@ -964,8 +977,20 @@ public:
             if (!tt_shell::can_write(p2, sizeof(*p2))) return E_POINTER;
             *p2 = nullptr;
         }
+        GUID gi{}, gr{};
+        if (p1) {
+            const GUID *pgi = tt_refiid_ptr(riidItem);
+            if (!pgi || !tt_shell::can_read(pgi, sizeof(GUID))) return E_INVALIDARG;
+            memcpy(&gi, pgi, sizeof(GUID));
+        }
+        if (p2) {
+            const GUID *pgr = tt_refiid_ptr(riidResources);
+            if (!pgr || !tt_shell::can_read(pgr, sizeof(GUID))) return E_INVALIDARG;
+            memcpy(&gr, pgr, sizeof(GUID));
+        }
         wstr nm;
         if (!read_wstr_safe(pszName, nm, 260) || nm.empty() ||
+            (nm.size() == 1 && nm[0] == '.') || (nm.size() == 2 && nm[0] == '.' && nm[1] == '.') ||
             nm.find('\\') != wstr::npos || nm.find('/') != wstr::npos)
             return E_INVALIDARG;
         wstr dir;
@@ -997,20 +1022,25 @@ public:
             ch(hf);
         }
         if (p1) {
-            const GUID *gi = tt_refiid_ptr(riidItem);
-            if (!gi || !tt_shell::can_read(gi, sizeof(GUID))) return E_INVALIDARG;
-            HRESULT hr = tt_SHCreateItemFromParsingName(full.c_str(), nullptr, gi, p1);
+            HRESULT hr = tt_SHCreateItemFromParsingName(full.c_str(), nullptr, &gi, p1);
             if (hr < 0) return hr;
         }
         if (p2 && !(dwAttributes & 0x10u)) {
-            const GUID *gr = tt_refiid_ptr(riidResources);
-            if (gr && tt_shell::can_read(gr, sizeof(GUID))) {
-                auto scs = TT_BUILTIN_FN("shlwapi", SHCreateStreamOnFileW, HRESULT, const WCHAR *, DWORD, void **);
-                tt::IUnknown *stm = nullptr;
-                if (scs && scs(full.c_str(), 2u /* STGM_READWRITE */, (void **)&stm) >= 0 && stm) {
-                    (void)stm->QueryInterface(*gr, p2);
-                    stm->Release();
+            auto scs = TT_BUILTIN_FN("shlwapi", SHCreateStreamOnFileW, HRESULT, const WCHAR *, DWORD, void **);
+            tt::IUnknown *stm = nullptr;
+            HRESULT hr = scs ? scs(full.c_str(), 2u /* STGM_READWRITE */, (void **)&stm) : E_FAIL;
+            if (hr >= 0 && stm) {
+                hr = stm->QueryInterface(gr, p2);
+                stm->Release();
+            } else if (hr >= 0) {
+                hr = E_FAIL;
+            }
+            if (hr < 0) {
+                if (p1 && *p1) {
+                    static_cast<tt::IUnknown *>(*p1)->Release();
+                    *p1 = nullptr;
                 }
+                return hr;
             }
         }
         return S_OK;
@@ -1514,16 +1544,19 @@ public:
         const GUID *pr = tt_refiid_ptr(riid);
         if (!pb || !pr || !tt_shell::can_read(pb, sizeof(GUID)) || !tt_shell::can_read(pr, sizeof(GUID)))
             return E_INVALIDARG;
+        GUID gb{}, gr{};
+        memcpy(&gb, pb, sizeof(GUID));
+        memcpy(&gr, pr, sizeof(GUID));
         static const GUID BHID_EnumItems_arr = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
-        if (*pb == BHID_EnumItems_arr) {
+        if (gb == BHID_EnumItems_arr) {
             IEnumShellItems_s32 *en = nullptr;
             HRESULT hr = EnumItems(&en);
             if (hr < 0 || !en) return hr < 0 ? hr : E_FAIL;
-            hr = en->QueryInterface(*pr, ppv);
+            hr = en->QueryInterface(gr, ppv);
             en->Release();
             return hr;
         }
-        if (*pb == BHID_DataObject_s32 && !items_.empty()) {
+        if (gb == BHID_DataObject_s32 && !items_.empty()) {
             std::vector<void *> raw_pidls;
             for (auto *it : items_) {
                 void *pidl = nullptr;
@@ -1532,14 +1565,15 @@ public:
             if (!raw_pidls.empty()) {
                 auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
                 tt_shell::Pidl desk = tt_shell::pidl_desktop();
-                HRESULT hr = scdo ? scdo(desk.data(), (UINT)raw_pidls.size(), raw_pidls.data(), nullptr, pr, ppv) : E_FAIL;
+                HRESULT hr = scdo ? scdo(desk.data(), (UINT)raw_pidls.size(), raw_pidls.data(), nullptr, &gr, ppv) : E_FAIL;
                 for (void *p : raw_pidls) sh_free_mem(p);
                 return hr;
             }
         }
         if (items_.size() == 1 && items_[0]) {
+            if (!tt_probe_com_iface(items_[0], 4, true)) return E_FAIL;
             tt::AppCall app;
-            return items_[0]->BindToHandler(pbc, *pb, *pr, ppv);
+            return items_[0]->BindToHandler(pbc, gb, gr, ppv);
         }
         return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
     }
@@ -1549,18 +1583,24 @@ public:
         *ppv = nullptr;
         const GUID *pr = tt_refiid_ptr(riid);
         if (!pr || !tt_shell::can_read(pr, sizeof(GUID))) return E_INVALIDARG;
-        if (items_.size() == 1 && items_[0]) {
+        GUID gr{};
+        memcpy(&gr, pr, sizeof(GUID));
+        if (items_.size() == 1 && items_[0] && tt_probe_com_iface(items_[0], 3, true)) {
             IShellItem2_s32 *si2 = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = items_[0]->QueryInterface(IID_IShellItem2_s32, (void **)&si2); }
             if (hr >= 0 && si2) {
-                { tt::AppCall app; hr = si2->GetPropertyStore((DWORD)flags, *pr, ppv); }
+                if (!tt_probe_com_iface(si2, 9, true)) {
+                    tt::com_release_safe(si2);
+                    return E_FAIL;
+                }
+                { tt::AppCall app; hr = si2->GetPropertyStore((DWORD)flags, gr, ppv); }
                 tt::com_release_safe(si2);
                 return hr;
             }
         }
         auto fn = TT_BUILTIN_FN("propsys", PSCreateMemoryPropertyStore, HRESULT, const GUID *, void **);
-        return fn ? fn(pr, ppv) : E_FAIL;
+        return fn ? fn(&gr, ppv) : E_FAIL;
     }
     HRESULT WINAPI GetPropertyDescriptionList(const PROPERTYKEY &keyType, const GUID &riid, void **ppv) override
     {
@@ -1702,7 +1742,7 @@ public:
             return E_INVALIDARG;
         FORMATETC_s32 fcopy = *fmt;
         STGMEDIUM_s32 mcopy = *med;
-        if (!(mcopy.tymed & (1u /* TYMED_HGLOBAL */ | 4u /* TYMED_ISTREAM */)) || !(fcopy.tymed & mcopy.tymed))
+        if ((mcopy.tymed != 1u /* TYMED_HGLOBAL */ && mcopy.tymed != 4u /* TYMED_ISTREAM */) || !(fcopy.tymed & mcopy.tymed))
             return (HRESULT)0x80040069 /* DV_E_TYMED */;
         std::vector<uint8_t> out;
         bool found = false;
@@ -3270,8 +3310,10 @@ static WINAPI HRESULT tt_CStorageItem_GetValidatedStorageItemObject(tt::IUnknown
     *ppv = nullptr;
     if (!pUnk || !tt_probe_com_iface(pUnk, 3, true) || !riid || !tt_shell::can_read(riid, sizeof(GUID)))
         return E_INVALIDARG;
+    GUID giid{};
+    memcpy(&giid, riid, sizeof(GUID));
     tt::AppCall app;
-    return pUnk->QueryInterface(*riid, ppv);
+    return pUnk->QueryInterface(giid, ppv);
 }
 static WINAPI HRESULT tt_GetSystemPersistedStorageItemList(const GUID *riid, void **ppv)
 {

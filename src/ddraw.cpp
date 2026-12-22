@@ -333,9 +333,10 @@ enum : HRESULT {
     DDERR_NOTFLIPPABLE = DDH(582), DDERR_CANTDUPLICATE = DDH(583), DDERR_NOTLOCKED = DDH(584), DDERR_CANTCREATEDC = DDH(585),
     DDERR_NODC = DDH(586), DDERR_NOTPALETTIZED = DDH(589), DDERR_INVALIDSURFACETYPE = DDH(592), DDERR_NOFOCUSWINDOW = DDH(602), DDERR_DCALREADYCREATED = DDH(620), DDERR_MOREDATA = DDH(690),
     DDERR_NOTONMIPMAPSUBLEVEL = DDH(603),
-    D3DERR_ZBUFFER_NOTPRESENT = DDH(720), D3DERR_INVALIDPRIMITIVETYPE = DDH(736), D3DERR_INVALIDVERTEXTYPE = DDH(737),
+    D3DERR_ZBUFFER_NOTPRESENT = DDH(2070), D3DERR_INVALIDPRIMITIVETYPE = DDH(736), D3DERR_INVALIDVERTEXTYPE = DDH(737),
     D3DERR_SCENE_IN_SCENE = DDH(760), D3DERR_SCENE_NOT_IN_SCENE = DDH(761),
     D3DERR_INBEGIN = DDH(770), D3DERR_NOTINBEGIN = DDH(771),
+    D3DERR_INBEGINSTATEBLOCK = DDH(2101), D3DERR_NOTINBEGINSTATEBLOCK = DDH(2102),
     DDERR_NOTINITIALIZED = (HRESULT)0x800401F0,
 };
 enum : DWORD {
@@ -3881,10 +3882,13 @@ struct D3DLight7_ {
     float range, falloff, atten0, atten1, atten2, theta, phi;
 };
 struct D3DClipStatus7_ { DWORD dwFlags, dwStatus; float minx, maxx, miny, maxy, minz, maxz; };
+#pragma pack(push, 4)
 struct D3DPtrStride7_ { void *lpvData; DWORD dwStride; };
 struct D3DStridedData7_ { D3DPtrStride7_ position, normal, diffuse, specular, tex[8]; };
+#pragma pack(pop)
 static_assert(sizeof(D3DDeviceDesc7_) == 236 && sizeof(D3DViewport7_) == 24 && sizeof(D3DMaterial7_) == 68 &&
-              sizeof(D3DLight7_) == 104 && sizeof(D3DClipStatus7_) == 32);
+              sizeof(D3DLight7_) == 104 && sizeof(D3DClipStatus7_) == 32 &&
+              sizeof(D3DPtrStride7_) == sizeof(void *) + sizeof(DWORD));
 
 /* the device IDirect3D7::CreateDevice gives: its own reference count, holding the DirectDraw object and the target */
 class Device7 final : public IDev7 {
@@ -3893,6 +3897,7 @@ class Device7 final : public IDev7 {
     struct Mat4 { float m[16]; };
     struct LightEntry { D3DLight7_ light{}; bool enabled = false; };
     struct StateBlock {
+        DWORD sb_type = 0; /* 0 = recorded, 1 = ALL, 2 = PIXELSTATE, 3 = VERTEXSTATE */
         bool has_rs = false, has_tss = false, has_tex = false, has_vp = false, has_mat = false, has_clip = false;
         std::unordered_map<DWORD, DWORD> rs;
         std::unordered_map<DWORD, DWORD> tss[kMaxStages];
@@ -4422,7 +4427,7 @@ public:
     HRESULT WINAPI BeginStateBlock() override
     {
         tt::ScopedLock l(dev_mtx_);
-        if (recording_) return D3DERR_INBEGIN;
+        if (recording_) return D3DERR_INBEGINSTATEBLOCK;
         rec_sb_ = std::make_unique<StateBlock>();
         recording_ = true;
         return DD_OK;
@@ -4431,7 +4436,7 @@ public:
     {
         if (!handle || !tt_mem_writable(handle, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
         tt::ScopedLock l(dev_mtx_);
-        if (!recording_ || !rec_sb_) return D3DERR_NOTINBEGIN;
+        if (!recording_ || !rec_sb_) return D3DERR_NOTINBEGINSTATEBLOCK;
         DWORD h = next_sb_handle_++;
         if (h == 0) h = next_sb_handle_++;
         state_blocks_.emplace(h, std::move(rec_sb_));
@@ -4444,17 +4449,30 @@ public:
         if (!handle || !tt_mem_writable(handle, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
         if (sb_type < 1 || sb_type > 3) return DDERR_INVALIDPARAMS;
         tt::ScopedLock l(dev_mtx_);
-        if (recording_) return D3DERR_INBEGIN;
+        if (recording_) return D3DERR_INBEGINSTATEBLOCK;
         auto sb = std::make_unique<StateBlock>();
+        sb->sb_type = sb_type;
+        auto rs_matches = [sb_type](DWORD rs) {
+            return sb_type == 1 || (sb_type == 2 && is_pixel_rs(rs)) || (sb_type == 3 && is_vertex_rs(rs));
+        };
+        sb->has_rs = true;
+        for (DWORD rs = 1; rs <= 160; rs++) {
+            if (!rs_matches(rs)) continue;
+            auto it = render_states_.find(rs);
+            sb->rs[rs] = (it != render_states_.end()) ? it->second : default_render_state(rs);
+        }
         for (const auto &kv : render_states_) {
-            if (sb_type == 1 || (sb_type == 2 && is_pixel_rs(kv.first)) || (sb_type == 3 && is_vertex_rs(kv.first))) {
-                sb->has_rs = true;
-                sb->rs[kv.first] = kv.second;
-            }
+            if (rs_matches(kv.first)) sb->rs[kv.first] = kv.second;
         }
         if (sb_type == 1 || sb_type == 2) {
             sb->has_tss = true;
-            for (DWORD s = 0; s < kMaxStages; s++) sb->tss[s] = tss_[s];
+            for (DWORD s = 0; s < kMaxStages; s++) {
+                for (DWORD t = 1; t <= 24; t++) {
+                    auto it = tss_[s].find(t);
+                    sb->tss[s][t] = (it != tss_[s].end()) ? it->second : default_tss(s, t);
+                }
+                for (const auto &kv : tss_[s]) sb->tss[s][kv.first] = kv.second;
+            }
         }
         if (sb_type == 1) {
             sb->has_tex = true;
@@ -4465,7 +4483,12 @@ public:
             }
             sb->has_vp = true; sb->vp = vp_;
             sb->has_mat = true; sb->mat = mat_;
-            sb->transforms = transforms_;
+            static constexpr DWORD kStdTransforms[] = { 1, 2, 3, 4, 5, 6, 16, 17, 18, 19, 20, 21, 22, 23 };
+            for (DWORD tid : kStdTransforms) {
+                auto it = transforms_.find(tid);
+                sb->transforms[tid] = (it != transforms_.end()) ? it->second : identity_mat();
+            }
+            for (const auto &kv : transforms_) sb->transforms[kv.first] = kv.second;
         }
         if (sb_type == 1 || sb_type == 3) {
             for (const auto &kv : lights_) {
@@ -4490,6 +4513,28 @@ public:
             auto it = state_blocks_.find(handle);
             if (it == state_blocks_.end()) return DDERR_INVALIDPARAMS;
             const StateBlock &sb = *it->second;
+            if (sb.sb_type != 0) {
+                for (auto rit = render_states_.begin(); rit != render_states_.end(); ) {
+                    bool match = (sb.sb_type == 1) || (sb.sb_type == 2 && is_pixel_rs(rit->first)) ||
+                                 (sb.sb_type == 3 && is_vertex_rs(rit->first));
+                    if (match && sb.rs.find(rit->first) == sb.rs.end()) rit = render_states_.erase(rit);
+                    else ++rit;
+                }
+                if (sb.sb_type == 1 || sb.sb_type == 2) {
+                    for (DWORD s = 0; s < kMaxStages; s++) {
+                        for (auto tit = tss_[s].begin(); tit != tss_[s].end(); ) {
+                            if (sb.tss[s].find(tit->first) == sb.tss[s].end()) tit = tss_[s].erase(tit);
+                            else ++tit;
+                        }
+                    }
+                }
+                if (sb.sb_type == 1) {
+                    for (auto mit = transforms_.begin(); mit != transforms_.end(); ) {
+                        if (sb.transforms.find(mit->first) == sb.transforms.end()) mit = transforms_.erase(mit);
+                        else ++mit;
+                    }
+                }
+            }
             for (const auto &kv : sb.rs) render_states_[kv.first] = kv.second;
             for (DWORD s = 0; s < kMaxStages; s++)
                 for (const auto &kv : sb.tss[s]) tss_[s][kv.first] = kv.second;
@@ -4684,16 +4729,30 @@ public:
             float len = sqrtf(planes[p][0]*planes[p][0] + planes[p][1]*planes[p][1] + planes[p][2]*planes[p][2]);
             if (len > 0.0f) { for (int k = 0; k < 4; k++) planes[p][k] /= len; }
         }
-        const float *cptr = (const float *)centers;
+        const char *cbytes_p = (const char *)centers;
+        const char *rbytes_p = (const char *)radii;
+        char *obytes_p = (char *)ret;
         for (DWORD i = 0; i < count; i++) {
-            float cx = cptr[i * 3 + 0], cy = cptr[i * 3 + 1], cz = cptr[i * 3 + 2], r = radii[i];
+            float c[3] = {};
+            float r = 0.0f;
+            memcpy(c, cbytes_p + (size_t)i * 3 * sizeof(float), sizeof(c));
+            memcpy(&r, rbytes_p + (size_t)i * sizeof(float), sizeof(r));
             DWORD vis = 0;
+            bool any_outside = false, any_intersect = false;
             for (int p = 0; p < 6; p++) {
-                float dist = planes[p][0]*cx + planes[p][1]*cy + planes[p][2]*cz + planes[p][3];
-                if (dist < -r) vis |= (1u << p) | (1u << (p + 12)); /* UNION + INTERSECTION (fully outside) */
-                else if (dist < r) vis |= (1u << p);                /* UNION (intersecting plane) */
+                float dist = planes[p][0]*c[0] + planes[p][1]*c[1] + planes[p][2]*c[2] + planes[p][3];
+                unsigned shift = (unsigned)(p + 1) * 2u; /* bits 2..3 left, 4..5 right, 6..7 top, 8..9 bottom, 10..11 near, 12..13 far */
+                if (dist < -r) {
+                    vis |= (2u << shift); /* D3DVIS_OUTSIDE_<PLANE> */
+                    any_outside = true;
+                } else if (dist < r) {
+                    vis |= (1u << shift); /* D3DVIS_INTERSECT_<PLANE> */
+                    any_intersect = true;
+                }
             }
-            ret[i] = vis;
+            if (any_outside) vis |= 2u;       /* D3DVIS_OUTSIDE_FRUSTUM */
+            else if (any_intersect) vis |= 1u; /* D3DVIS_INTERSECT_FRUSTUM */
+            memcpy(obytes_p + (size_t)i * sizeof(DWORD), &vis, sizeof(vis));
         }
         return DD_OK;
     }

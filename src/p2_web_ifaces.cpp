@@ -2755,9 +2755,9 @@ public:
     {
         if (!ppTInfo || !tt_mem_writable(ppTInfo, sizeof(void *))) return E_POINTER_;
         *ppTInfo = nullptr;
-        const GUID *pg = tt_refiid_ptr(guid);
-        if (!pg) return E_POINTER_;
-        if (*pg != iid_) return TYPE_E_ELEMENTNOTFOUND_;
+        GUID g{};
+        if (!tt_probe_guid_ref(guid, &g)) return E_POINTER_;
+        if (g != iid_) return TYPE_E_ELEMENTNOTFOUND_;
         return GetTypeInfo(0, ppTInfo);
     }
     HRESULT WINAPI GetLibAttr(TLIBATTR **ppTLibAttr) override
@@ -2905,7 +2905,7 @@ public:
     {
         if (!pcNames || !tt_mem_writable(pcNames, sizeof(UINT))) return E_POINTER_;
         *pcNames = 0;
-        if (cMaxNames && (!rgBstrNames || !tt_mem_writable(rgBstrNames, sizeof(BSTR) * cMaxNames))) return E_POINTER_;
+        if (cMaxNames && !tt_probe_write_array(rgBstrNames, cMaxNames, sizeof(BSTR))) return E_POINTER_;
         for (UINT i = 0; i < kVbSaxReaderMemberCount; i++) {
             if (kVbSaxReaderMembers[i].id == memid) {
                 if (cMaxNames > 0) {
@@ -3139,9 +3139,10 @@ public:
     }
     HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **rgszNames, UINT cNames, LCID, DISPID *rgDispId) override
     {
-        const GUID *pr = tt_refiid_ptr(riid);
+        GUID g{};
         static const GUID kNullGuid = {};
-        if (!pr || *pr != kNullGuid) return (HRESULT)0x80020001 /* DISP_E_UNKNOWNINTERFACE */;
+        if (!tt_probe_guid_ref(riid, &g)) return E_POINTER_;
+        if (g != kNullGuid) return (HRESULT)0x80020001 /* DISP_E_UNKNOWNINTERFACE */;
         SimpleSaxTypeInfo ti(IID_IVBSAXXMLReader);
         return ti.GetIDsOfNames(rgszNames, cNames, rgDispId);
     }

@@ -5149,10 +5149,14 @@ public:
         self.vt = VT_I4;
         self.lVal = CHILDID_SELF_;
         struct AccDispParams_ { AccVar_ *rgvarg; LONG *rgdispidNamedArgs; UINT cArgs; UINT cNamedArgs; };
+        AccDispParams_ dp{};
+        bool have_dp = false;
         if (pDispParams && tt_mem_readable(pDispParams, sizeof(AccDispParams_))) {
-            AccDispParams_ dp{};
             memcpy(&dp, pDispParams, sizeof(dp));
-            if (dp.cArgs >= 1 && dp.cArgs <= 16 && dp.rgvarg && tt_mem_readable(dp.rgvarg + (dp.cArgs - 1), sizeof(AccVar_))) {
+            have_dp = true;
+            if (!(wFlags & 4 /* DISPATCH_PROPERTYPUT */) &&
+                dp.cArgs >= 1 && dp.cArgs <= 16 && dp.rgvarg &&
+                tt_mem_readable(dp.rgvarg + (dp.cArgs - 1), sizeof(AccVar_))) {
                 memcpy(&self, &dp.rgvarg[dp.cArgs - 1], sizeof(AccVar_));
             }
         }
@@ -5178,7 +5182,28 @@ public:
             WCHAR *b = nullptr; return set_bstr(get_accName(self, &b), b);
         }
         if (dispIdMember == -5004 /* accValue */) {
-            if (wFlags & 4 /* DISPATCH_PROPERTYPUT */) return put_accValue(self, nullptr);
+            if (wFlags & 4 /* DISPATCH_PROPERTYPUT */) {
+                if (!have_dp || dp.cArgs < 1 || dp.cArgs > 16 || !tt_probe_read_array(dp.rgvarg, dp.cArgs, sizeof(AccVar_)))
+                    return (HRESULT)0x8002000E /* DISP_E_BADPARAMCOUNT */;
+                AccVar_ val{};
+                memcpy(&val, &dp.rgvarg[0], sizeof(AccVar_));
+                AccVar_ child = self;
+                if (dp.cArgs >= 2) memcpy(&child, &dp.rgvarg[1], sizeof(AccVar_));
+                WCHAR *bstr = nullptr;
+                if (val.vt == VT_BSTR) {
+                    bstr = (WCHAR *)val.pdispVal;
+                } else if (val.vt == (VT_BSTR | 0x4000 /* VT_BYREF */)) {
+                    if (!val.pdispVal || !tt_mem_readable(val.pdispVal, sizeof(WCHAR *))) return E_INVALIDARG_;
+                    memcpy(&bstr, val.pdispVal, sizeof(WCHAR *));
+                } else if (val.vt != VT_EMPTY && val.vt != VT_NULL) {
+                    return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
+                }
+                if (bstr) {
+                    size_t blen = 0;
+                    if (!tt_safe_cwcsnlen(bstr, 65536, &blen)) return E_INVALIDARG_;
+                }
+                return put_accValue(child, bstr);
+            }
             WCHAR *b = nullptr; return set_bstr(get_accValue(self, &b), b);
         }
         if (dispIdMember == -5005 /* accDescription */) {
@@ -7136,7 +7161,7 @@ struct CommandProviderObj final : tt::IUnknown {
         const GUID *g = tt_refiid_ptr(riid);
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
         static constexpr GUID kIUnk = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
-        static constexpr GUID kIExpCmdProv = { 0x64961751, 0x0835, 0x43c0, { 0x8a, 0xfe, 0xd5, 0x79, 0xee, 0x55, 0x77, 0x3b } };
+        static constexpr GUID kIExpCmdProv = { 0x64961751, 0x0835, 0x43c0, { 0x8f, 0xfe, 0xd5, 0x76, 0x86, 0x53, 0x0e, 0x64 } };
         if (*g == kIUnk || *g == kIExpCmdProv) { AddRef(); *ppv = this; return S_OK; }
         return E_NOINTERFACE;
     }

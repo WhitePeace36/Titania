@@ -74,8 +74,10 @@ typedef struct {
     DWORD dwVertexProcessingCaps;
     DWORD dwReserved1, dwReserved2, dwReserved3, dwReserved4;
 } D3D_DESC7;
+#pragma pack(push, 4)
 typedef struct { void *lpvData; DWORD dwStride; } D3D_STRIDE;
 typedef struct { D3D_STRIDE pos, norm, diff, spec, tex[8]; } D3D_STRIDED;
+#pragma pack(pop)
 
 typedef struct IDD7Vtbl {
     HRESULT (WINAPI *QI)(void *, const GUID *, void **);
@@ -255,9 +257,10 @@ static void test_ddraw_device7(void)
     CHECK(dev->v->GetRenderTarget(dev, &cur_rt) == S_OK && cur_rt == rt2, "GetRenderTarget == rt2");
     if (cur_rt) ((IDDS7 *)cur_rt)->v->Release(cur_rt);
 
-    /* Clear target pixel fill + missing zbuf error */
+    /* Clear target pixel fill + missing zbuf exact DX7 D3DERR_ZBUFFER_NOTPRESENT (0x88760816) */
     CHECK(dev->v->Clear(dev, 0, NULL, 0, 0, 1.0f, 0) == E_INVALIDARG, "Clear flags=0");
-    CHECK(dev->v->Clear(dev, 0, NULL, 2 /* ZBUFFER */, 0, 1.0f, 0) != S_OK, "Clear ZBUFFER without zbuf fails");
+    CHECK(dev->v->Clear(dev, 0, NULL, 2 /* ZBUFFER */, 0, 1.0f, 0) == (HRESULT)0x88760816u,
+          "Clear ZBUFFER without zbuf -> D3DERR_ZBUFFER_NOTPRESENT (0x88760816)");
     hr = dev->v->Clear(dev, 0, NULL, 1 /* TARGET */, 0x00123456u, 1.0f, 0);
     CHECK(hr == S_OK, "Clear TARGET hr=0x%08lx", (unsigned long)hr);
     DD_SD2 lsd;
@@ -307,11 +310,14 @@ static void test_ddraw_device7(void)
     CHECK(dev->v->GetLight(dev, 20, &lt2) == S_OK && lt2.dltType == 3 && lt2.dir[2] == 1.0f && lt2.diffuse[0] == 1.0f,
           "LightEnable default directional light");
 
-    /* RenderState, Texture, TextureStageState, StateBlock */
+    /* RenderState, Texture, TextureStageState, StateBlock (exact DX7 HRESULTs + default restoration) */
     DWORD val = 0, sb = 0;
+    CHECK(dev->v->EndStateBlock(dev, &sb) == (HRESULT)0x88760836u, "EndStateBlock outside -> D3DERR_NOTINBEGINSTATEBLOCK");
     CHECK(dev->v->SetRenderState(dev, 22 /* CULLMODE */, 1 /* NONE */) == S_OK, "SetRenderState");
     CHECK(dev->v->GetRenderState(dev, 22, &val) == S_OK && val == 1, "GetRenderState == 1");
     CHECK(dev->v->BeginStateBlock(dev) == S_OK, "BeginStateBlock");
+    CHECK(dev->v->BeginStateBlock(dev) == (HRESULT)0x88760835u, "nested BeginStateBlock -> D3DERR_INBEGINSTATEBLOCK");
+    CHECK(dev->v->CreateStateBlock(dev, 1, &sb) == (HRESULT)0x88760835u, "CreateStateBlock while recording -> D3DERR_INBEGINSTATEBLOCK");
     CHECK(dev->v->SetRenderState(dev, 22, 2 /* CW */) == S_OK, "record SetRenderState");
     CHECK(dev->v->EndStateBlock(dev, &sb) == S_OK && sb != 0, "EndStateBlock sb=%lu", (unsigned long)sb);
     CHECK(dev->v->GetRenderState(dev, 22, &val) == S_OK && val == 1, "recorded RS did not mutate live state");
@@ -322,7 +328,13 @@ static void test_ddraw_device7(void)
     CHECK(dev->v->GetRenderState(dev, 22, &val) == S_OK && val == 3, "captured RS==3");
     CHECK(dev->v->DeleteStateBlock(dev, sb) == S_OK && dev->v->DeleteStateBlock(dev, sb) == E_INVALIDARG, "DeleteStateBlock");
     DWORD sb2 = 0;
-    CHECK(dev->v->CreateStateBlock(dev, 1 /* ALL */, &sb2) == S_OK && sb2 != 0 && dev->v->DeleteStateBlock(dev, sb2) == S_OK, "CreateStateBlock");
+    CHECK(dev->v->CreateStateBlock(dev, 1 /* ALL */, &sb2) == S_OK && sb2 != 0, "CreateStateBlock ALL");
+    /* Mutate previously untouched default RS (26 DITHERENABLE, default 0) and TSS (stage 0 MAGFILTER 16, default 1) */
+    CHECK(dev->v->SetRenderState(dev, 26, 1) == S_OK && dev->v->SetTextureStageState(dev, 0, 16, 2) == S_OK, "mutate untouched defaults");
+    CHECK(dev->v->ApplyStateBlock(dev, sb2) == S_OK, "ApplyStateBlock ALL restores defaults");
+    CHECK(dev->v->GetRenderState(dev, 26, &val) == S_OK && val == 0, "CreateStateBlock restored default RS 26 == 0 (got %lu)", (unsigned long)val);
+    CHECK(dev->v->GetTextureStageState(dev, 0, 16, &val) == S_OK && val == 1, "CreateStateBlock restored default TSS 16 == 1 (got %lu)", (unsigned long)val);
+    CHECK(dev->v->DeleteStateBlock(dev, sb2) == S_OK, "DeleteStateBlock sb2");
 
     CHECK(dev->v->SetTexture(dev, 0, rt1) == S_OK, "SetTexture stage 0");
     void *tex_out = NULL;
@@ -339,14 +351,33 @@ static void test_ddraw_device7(void)
     CHECK(dev->v->SetClipPlane(dev, 0, pl) == S_OK && dev->v->GetClipPlane(dev, 0, pl2) == S_OK && pl2[3] == -2.0f, "ClipPlane");
     CHECK(dev->v->SetClipPlane(dev, 6, pl) == E_INVALIDARG, "ClipPlane idx 6 invalid");
 
-    /* Reset transforms to identity for sphere visibility test */
+    /* Reset transforms to identity for exact D3DVIS_* sphere visibility test (plus unaligned buffers) */
     float idm[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
     dev->v->SetTransform(dev, 1, idm);
-    float centers[6] = { 0.0f, 0.0f, 0.5f, 100.0f, 0.0f, 0.5f };
-    float radii[2] = { 0.1f, 0.1f };
-    DWORD vis[2] = { 0xFF, 0 };
-    CHECK(dev->v->ComputeSphereVisibility(dev, centers, radii, 2, 0, vis) == S_OK && vis[0] == 0 && vis[1] != 0,
-          "ComputeSphereVisibility vis[0]=0x%lx vis[1]=0x%lx", (unsigned long)vis[0], (unsigned long)vis[1]);
+    float centers[12] = {
+        0.0f, 0.0f, 0.5f,   /* inside frustum */
+        1.0f, 0.0f, 0.5f,   /* intersecting right plane */
+       -5.0f, 0.0f, 0.5f,   /* outside left plane */
+        5.0f, 0.0f, 0.5f,   /* outside right plane */
+    };
+    float radii[4] = { 0.1f, 0.2f, 0.1f, 0.1f };
+    DWORD vis[4] = { 0xFF, 0, 0, 0 };
+    CHECK(dev->v->ComputeSphereVisibility(dev, centers, radii, 4, 0, vis) == S_OK, "ComputeSphereVisibility");
+    CHECK(vis[0] == 0x00u, "D3DVIS inside == 0 (got 0x%lx)", (unsigned long)vis[0]);
+    CHECK(vis[1] == (1u | (1u << 4)), "D3DVIS intersect right == 0x11 (got 0x%lx)", (unsigned long)vis[1]);
+    CHECK(vis[2] == (2u | (2u << 2)), "D3DVIS outside left == 0x0A (got 0x%lx)", (unsigned long)vis[2]);
+    CHECK(vis[3] == (2u | (2u << 4)), "D3DVIS outside right == 0x22 (got 0x%lx)", (unsigned long)vis[3]);
+    /* Unaligned guest buffers */
+    BYTE u_c[16], u_r[8], u_v[8];
+    memcpy(u_c + 1, &centers[6], 12);
+    memcpy(u_r + 1, &radii[2], 4);
+    memset(u_v, 0, sizeof(u_v));
+    CHECK(dev->v->ComputeSphereVisibility(dev, (const float *)(u_c + 1), (const float *)(u_r + 1), 1, 0, (DWORD *)(u_v + 1)) == S_OK,
+          "ComputeSphereVisibility unaligned");
+    DWORD uvis = 0;
+    memcpy(&uvis, u_v + 1, 4);
+    CHECK(uvis == (2u | (2u << 2)), "ComputeSphereVisibility unaligned result 0x%lx", (unsigned long)uvis);
+    CHECK(sizeof(D3D_STRIDE) == sizeof(void *) + sizeof(DWORD), "D3D_STRIDE packed size=%u", (unsigned)sizeof(D3D_STRIDE));
 
     DWORD passes = 0;
     CHECK(dev->v->PreLoad(dev, rt1) == S_OK && dev->v->PreLoad(dev, NULL) == E_INVALIDARG, "PreLoad");
@@ -407,6 +438,8 @@ static void test_sax_typeinfo(void)
         BSTR nm = NULL; UINT nc = 0;
         CHECK(ITypeInfo_GetNames(ti, 0x507, &nm, 1, &nc) == S_OK && nc == 1 && nm && wcscmp(nm, L"contentHandler") == 0, "GetNames 0x507");
         if (nm) SysFreeString(nm);
+        nm = NULL; nc = 99;
+        CHECK(ITypeInfo_GetNames(ti, 0x507, &nm, 0x40000000u, &nc) == E_POINTER && nc == 0, "GetNames mul-overflow -> E_POINTER");
 
         LPOLESTR qn = L"contentHandler", badn = L"noSuchMember";
         MEMBERID mid = -1;
@@ -414,6 +447,7 @@ static void test_sax_typeinfo(void)
         CHECK(ITypeInfo_GetIDsOfNames(ti, &badn, 1, &mid) == DISP_E_UNKNOWNNAME, "ITypeInfo GetIDsOfNames unknown");
         DISPID did = -1;
         CHECK(IDispatch_GetIDsOfNames(rdr, &GUID_NULL, &qn, 1, 0, &did) == S_OK && did == 0x507, "IDispatch GetIDsOfNames");
+        CHECK(IDispatch_GetIDsOfNames(rdr, (const GUID *)(uintptr_t)0x1000, &qn, 1, 0, &did) == E_POINTER, "IDispatch GetIDsOfNames bad REFIID");
 
         BSTR doc = NULL;
         CHECK(ITypeInfo_GetDocumentation(ti, MEMBERID_NIL, &doc, NULL, NULL, NULL) == S_OK && doc && wcscmp(doc, L"IVBSAXXMLReader") == 0, "GetDocumentation(-1)");
@@ -458,6 +492,9 @@ static void test_sax_typeinfo(void)
             TLIBATTR *tla = NULL;
             CHECK(ITypeLib_GetLibAttr(tl, &tla) == S_OK && tla != NULL, "TypeLib GetLibAttr");
             if (tla) ITypeLib_ReleaseTLibAttr(tl, tla);
+            ITypeInfo *bad_ti = (ITypeInfo *)0x1;
+            CHECK(ITypeLib_GetTypeInfoOfGuid(tl, (const GUID *)(uintptr_t)0x1000, &bad_ti) == E_POINTER && bad_ti == NULL,
+                  "TypeLib GetTypeInfoOfGuid bad REFIID");
             ITypeLib_Release(tl);
         }
         ITypeInfo_Release(ti);
@@ -506,6 +543,34 @@ typedef struct ITransferDstVtbl {
 } ITransferDstVtbl;
 typedef struct { ITransferDstVtbl *v; } ITransferDst;
 
+static IUnknownVtbl g_reent_ts_vtbl;
+typedef struct ReentTsObj {
+    IUnknownVtbl *lpVtbl;
+    LONG refs;
+    ITransferSrc *target_ts;
+    int released_target;
+} ReentTsObj;
+static HRESULT WINAPI reent_ts_qi(IUnknown *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *ppv = self; IUnknown_AddRef(self); return S_OK; }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI reent_ts_addref(IUnknown *self) {
+    ReentTsObj *o = (ReentTsObj *)self;
+    LONG r = InterlockedIncrement(&o->refs);
+    if (o->target_ts && !o->released_target) {
+        o->released_target = 1;
+        o->target_ts->v->Release(o->target_ts);
+        o->target_ts = NULL;
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI reent_ts_release(IUnknown *self) {
+    ReentTsObj *o = (ReentTsObj *)self;
+    return (ULONG)InterlockedDecrement(&o->refs);
+}
+static IUnknownVtbl g_reent_ts_vtbl = { reent_ts_qi, reent_ts_addref, reent_ts_release };
+
 static void test_shell32_pidl(void)
 {
     HMODULE hsh = LoadLibraryA("shell32.dll");
@@ -533,6 +598,26 @@ static void test_shell32_pidl(void)
         if (td) {
             IShellItem *created = NULL, *sub_item = NULL;
             IStream *stm = NULL;
+            /* Pre-validation before touching disk: dot names, bad riidItem, bad riidResources */
+            CHECK(td->v->CreateItem(td, L".", FILE_ATTRIBUTE_NORMAL, 0, 2, &IID_IShellItem, (void **)&created, &IID_IStream, NULL) == E_INVALIDARG,
+                  "CreateItem '.' rejected");
+            CHECK(td->v->CreateItem(td, L"..", FILE_ATTRIBUTE_NORMAL, 0, 2, &IID_IShellItem, (void **)&created, &IID_IStream, NULL) == E_INVALIDARG,
+                  "CreateItem '..' rejected");
+            CHECK(td->v->CreateItem(td, L"never_created.txt", FILE_ATTRIBUTE_NORMAL, 0, 2,
+                                    (const GUID *)(uintptr_t)0x1000, (void **)&created, &IID_IStream, NULL) == E_INVALIDARG,
+                  "CreateItem bad riidItem rejected");
+            WCHAR never_path[MAX_PATH];
+            wsprintfW(never_path, L"%s\\never_created.txt", work);
+            CHECK(GetFileAttributesW(never_path) == INVALID_FILE_ATTRIBUTES, "CreateItem bad riidItem did not touch disk");
+            static const GUID kBogusResIid = { 0xdeadbeef, 0x1111, 0x2222, { 1,2,3,4,5,6,7,8 } };
+            created = (IShellItem *)0x1; stm = (IStream *)0x1;
+            CHECK(td->v->CreateItem(td, L"bad_res.txt", FILE_ATTRIBUTE_NORMAL, 0, 2,
+                                    &IID_IShellItem, (void **)&created, &kBogusResIid, (void **)&stm) == E_NOINTERFACE &&
+                  created == NULL && stm == NULL,
+                  "CreateItem bad riidResources propagates error & zeros out-params");
+            wsprintfW(never_path, L"%s\\bad_res.txt", work);
+            DeleteFileW(never_path);
+            created = NULL; stm = NULL;
             CHECK(td->v->CreateItem(td, L"a.txt", FILE_ATTRIBUTE_NORMAL, 16, 2, &IID_IShellItem, (void **)&created, &IID_IStream, (void **)&stm) == S_OK && created && stm, "CreateItem file");
             if (stm) IStream_Release(stm);
             CHECK(td->v->CreateItem(td, L"sub", FILE_ATTRIBUTE_DIRECTORY, 0, 0, &IID_IShellItem, (void **)&sub_item, &IID_IUnknown, NULL) == S_OK && sub_item, "CreateItem dir");
@@ -580,6 +665,13 @@ static void test_shell32_pidl(void)
         }
         ts->v->Release(ts);
     }
+    /* SelfPin test on TransferStub_s32::SetProperties: guest AddRef drops caller's last ref to ts2 */
+    ITransferSrc *ts2 = NULL;
+    if (IShellItem2_BindToHandler(dir_item, NULL, &kBHID_Transfer, &kIID_ITransferSource, (void **)&ts2) == S_OK && ts2) {
+        ReentTsObj rts = { &g_reent_ts_vtbl, 1, ts2, 0 };
+        CHECK(ts2->v->SetProperties(ts2, (void *)&rts) == S_OK && rts.released_target == 1 && rts.refs == 1,
+              "TransferStub_s32::SetProperties SelfPin on re-entrant Release (refs=%ld)", (long)rts.refs);
+    }
 
     /* IShellItem2::GetPropertyDescriptionList */
     PROPERTYKEY pk = { { 0xB725F130, 0x47EF, 0x101A, { 0xA5,0xF1,0x02,0x60,0x8C,0x9E,0xEB,0xAC } }, 10 };
@@ -618,6 +710,8 @@ static void test_shell32_pidl(void)
             GlobalFree(sm.hGlobal);
             sm.hGlobal = GlobalAlloc(GMEM_MOVEABLE, 4096);
             CHECK(IDataObject_GetDataHere(dto, &fe, &sm) == S_OK, "GetDataHere HGLOBAL S_OK");
+            sm.tymed = TYMED_HGLOBAL | TYMED_ISTREAM;
+            CHECK(IDataObject_GetDataHere(dto, &fe, &sm) == DV_E_TYMED, "GetDataHere multi-bit tymed -> DV_E_TYMED");
             GlobalFree(sm.hGlobal);
             IDataObject_Release(dto);
         }
@@ -753,6 +847,40 @@ typedef struct ISFVVtbl_w4 {
 } ISFVVtbl_w4;
 typedef struct { ISFVVtbl_w4 *v; } ISFV_w4;
 
+/* Re-entrant guest COM object for off-lock PropVariantCopy (GetViewProperty) */
+
+typedef struct ReentPropUnk {
+    IUnknownVtbl *lpVtbl;
+    LONG refs;
+    IFolderView2 *fv;
+    const void *pidl;
+    const PROPERTYKEY *key;
+    int reentered;
+    int in_reenter;
+} ReentPropUnk;
+static HRESULT WINAPI reent_pv_qi(IUnknown *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *ppv = self; IUnknown_AddRef(self); return S_OK; }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI reent_pv_addref(IUnknown *self) {
+    ReentPropUnk *o = (ReentPropUnk *)self;
+    LONG r = InterlockedIncrement(&o->refs);
+    if (o->fv && !o->in_reenter) {
+        o->in_reenter = 1;
+        /* Re-enter view_mtx_ via GetGroupBy during GetViewProperty's PropVariantCopy */
+        PROPERTYKEY tmp_k; BOOL tmp_a = FALSE;
+        if (IFolderView2_GetGroupBy(o->fv, &tmp_k, &tmp_a) == S_OK) o->reentered++;
+        o->in_reenter = 0;
+    }
+    return (ULONG)r;
+}
+static ULONG WINAPI reent_pv_release(IUnknown *self) {
+    ReentPropUnk *o = (ReentPropUnk *)self;
+    return (ULONG)InterlockedDecrement(&o->refs);
+}
+static IUnknownVtbl g_reent_pv_vtbl = { reent_pv_qi, reent_pv_addref, reent_pv_release };
+
 static void test_shell32_ui(void)
 {
     HMODULE hsh = LoadLibraryA("shell32.dll");
@@ -809,18 +937,52 @@ static void test_shell32_ui(void)
             CHECK(IShellView_QueryInterface(sv, &kIID_IFolderView2, (void **)&fv2) == S_OK && fv2, "QI IFolderView2");
             CHECK(IShellView_QueryInterface(sv, &kIID_IShellFolderView, (void **)&sfv) == S_OK && sfv, "QI IShellFolderView");
             if (fv2 && sfv) {
-                WCHAR tdir_ui[MAX_PATH] = { 0 };
+                WCHAR tdir_ui[MAX_PATH] = { 0 }, sub_ui[MAX_PATH] = { 0 };
                 GetTempPathW(MAX_PATH, tdir_ui);
+                wsprintfW(sub_ui, L"%sw4_1440_ui_%lu", tdir_ui, (unsigned long)GetCurrentProcessId());
+                CreateDirectoryW(sub_ui, NULL);
                 PIDLIST_ABSOLUTE real_pidl = ILCreateFromPathW(tdir_ui);
+                PIDLIST_ABSOLUTE real_pidl2 = ILCreateFromPathW(sub_ui);
                 BYTE fallback_pidl[8] = { 6, 0, 0x31, 0, 'x', 0, 0, 0 };
+                BYTE pidl2_fallback[8] = { 6, 0, 0x31, 0, 'y', 0, 0, 0 };
                 void *test_pidl = real_pidl ? (void *)real_pidl : (void *)fallback_pidl;
-                UINT idx = 99, cnt = 0;
-                CHECK(sfv->v->AddObject(sfv, test_pidl, &idx) == S_OK && idx == 0, "AddObject");
-                CHECK(sfv->v->GetObjectCount(sfv, &cnt) == S_OK && cnt == 1, "GetObjectCount == 1");
+                void *test_pidl2 = real_pidl2 ? (void *)real_pidl2 : (void *)pidl2_fallback;
+                UINT idx = 99, cnt = 0, scnt = 0;
+                CHECK(sfv->v->AddObject(sfv, test_pidl, &idx) == S_OK && idx == 0, "AddObject 0");
+                CHECK(sfv->v->AddObject(sfv, test_pidl2, &idx) == S_OK && idx == 1, "AddObject 1");
+                CHECK(sfv->v->GetObjectCount(sfv, &cnt) == S_OK && cnt == 2, "GetObjectCount == 2");
                 POINT pt = { 12, 34 }, pt2 = { 0, 0 };
                 CHECK(sfv->v->SetItemPos(sfv, test_pidl, &pt) == S_OK, "SetItemPos");
                 CHECK(IFolderView2_GetItemPosition(fv2, (LPCITEMIDLIST)test_pidl, &pt2) == S_OK && pt2.x == 12 && pt2.y == 34, "GetItemPosition");
                 CHECK(sfv->v->MoveIcons(sfv, NULL) == E_NOTIMPL, "Win11 parity: MoveIcons == E_NOTIMPL");
+
+                /* Bad REFIID probe in GetItemObject */
+                void *bad_obj = (void *)0x1;
+                CHECK(IShellView_GetItemObject(sv, SVGIO_BACKGROUND, (const GUID *)(uintptr_t)0x1000, &bad_obj) == E_INVALIDARG && bad_obj == NULL,
+                      "GetItemObject bad REFIID");
+
+                /* Selection round-trip: SelectItem, GetSelectedCount, GetSelectedObjects, GetItemObject(SELECTION), Items(SELECTION), InvokeVerbOnSelection */
+                CHECK(IFolderView2_InvokeVerbOnSelection(fv2, "open") == S_FALSE, "InvokeVerbOnSelection empty");
+                CHECK(IFolderView2_SelectItem(fv2, 0, SVSI_SELECT) == S_OK, "IFolderView2::SelectItem(0, SVSI_SELECT)");
+                CHECK(sfv->v->GetSelectedCount(sfv, &scnt) == S_OK && scnt == 1, "GetSelectedCount == 1 (got %u)", scnt);
+                int ic_sel = 0;
+                CHECK(IFolderView2_ItemCount(fv2, SVGIO_SELECTION, &ic_sel) == S_OK && ic_sel == 1, "ItemCount(SVGIO_SELECTION) == 1");
+                CHECK(IFolderView2_InvokeVerbOnSelection(fv2, "open") == S_OK, "InvokeVerbOnSelection non-empty -> S_OK");
+                const void **sel_objs = NULL; UINT sel_n = 0;
+                CHECK(sfv->v->GetSelectedObjects(sfv, &sel_objs, &sel_n) == S_OK && sel_n == 1 && sel_objs != NULL, "GetSelectedObjects == 1");
+                if (sel_objs) LocalFree((HLOCAL)sel_objs);
+                IDataObject *sel_do = NULL;
+                CHECK(IShellView_GetItemObject(sv, SVGIO_SELECTION, &IID_IDataObject, (void **)&sel_do) == S_OK && sel_do != NULL, "GetItemObject(SELECTION)");
+                if (sel_do) IDataObject_Release(sel_do);
+                IShellItemArray *sel_ia = NULL;
+                CHECK(IFolderView2_Items(fv2, SVGIO_SELECTION, &IID_IShellItemArray, (void **)&sel_ia) == S_OK && sel_ia != NULL, "Items(SELECTION)");
+                if (sel_ia) IShellItemArray_Release(sel_ia);
+                CHECK(IFolderView2_SelectItem(fv2, 1, SVSI_SELECT | SVSI_DESELECTOTHERS) == S_OK, "SelectItem(1, DESELECTOTHERS)");
+                int sel_idx = -1;
+                CHECK(sfv->v->GetSelectedCount(sfv, &scnt) == S_OK && scnt == 1 &&
+                      IFolderView2_GetSelectedItem(fv2, -1, &sel_idx) == S_OK && sel_idx == 1, "Selected switched to idx 1");
+                CHECK(IShellView_SelectItem(sv, (LPCITEMIDLIST)test_pidl2, SVSI_DESELECT) == S_OK, "IShellView::SelectItem DESELECT");
+                CHECK(sfv->v->GetSelectedCount(sfv, &scnt) == S_OK && scnt == 0, "GetSelectedCount == 0 after deselect");
 
                 PROPERTYKEY gk = { { 0x11111111, 0x2222, 0x3333, { 1,2,3,4,5,6,7,8 } }, 42 }, gk2;
                 BOOL asc = FALSE;
@@ -832,17 +994,34 @@ static void test_shell32_ui(void)
                 pv.vt = VT_UI4; pv.ulVal = 0xCAFE;
                 CHECK(IFolderView2_SetViewProperty(fv2, (LPCITEMIDLIST)test_pidl, &gk, &pv) == S_OK, "SetViewProperty");
                 CHECK(IFolderView2_GetViewProperty(fv2, (LPCITEMIDLIST)test_pidl, &gk, &pv2) == S_OK && pv2.vt == VT_UI4 && pv2.ulVal == 0xCAFE, "GetViewProperty");
+                /* Re-entrant VT_UNKNOWN in GetViewProperty (proves PropVariantCopy runs off view_mtx_) */
+                ReentPropUnk rpu = { &g_reent_pv_vtbl, 1, fv2, test_pidl, &gk, 0, 0 };
+                PROPVARIANT pvu, pvu2;
+                memset(&pvu, 0, sizeof(pvu)); memset(&pvu2, 0, sizeof(pvu2));
+                pvu.vt = VT_UNKNOWN; pvu.punkVal = (IUnknown *)&rpu;
+                CHECK(IFolderView2_SetViewProperty(fv2, (LPCITEMIDLIST)test_pidl, &gk, &pvu) == S_OK, "SetViewProperty VT_UNKNOWN");
+                rpu.reentered = 0;
+                CHECK(IFolderView2_GetViewProperty(fv2, (LPCITEMIDLIST)test_pidl, &gk, &pvu2) == S_OK &&
+                      pvu2.vt == VT_UNKNOWN && pvu2.punkVal == (IUnknown *)&rpu && rpu.reentered >= 1,
+                      "GetViewProperty VT_UNKNOWN off-lock re-entry (reentered=%d)", rpu.reentered);
+                if (pvu2.vt == VT_UNKNOWN && pvu2.punkVal) IUnknown_Release(pvu2.punkVal);
+                /* Overwrite back to VT_UI4 so stack rpu is unpinned before returning */
+                CHECK(IFolderView2_SetViewProperty(fv2, (LPCITEMIDLIST)test_pidl, &gk, &pv) == S_OK && rpu.refs == 1,
+                      "SetViewProperty overwrite unpinned VT_UNKNOWN (refs=%ld)", (long)rpu.refs);
+
                 CHECK(IFolderView2_SetTileViewProperties(fv2, (LPCITEMIDLIST)test_pidl, L"prop:System.Size") == S_OK, "SetTileViewProperties");
                 CHECK(IFolderView2_SetExtendedTileViewProperties(fv2, (LPCITEMIDLIST)test_pidl, L"prop:System.Author") == S_OK, "SetExtendedTileViewProperties");
-                CHECK(IFolderView2_InvokeVerbOnSelection(fv2, "open") == S_FALSE, "InvokeVerbOnSelection empty");
 
                 IShellItemArray *ia = NULL;
                 CHECK(IFolderView2_Items(fv2, SVGIO_ALLVIEW, &IID_IShellItemArray, (void **)&ia) == S_OK && ia != NULL, "IFolderView2::Items");
                 if (ia) IShellItemArray_Release(ia);
 
-                CHECK(sfv->v->RemoveObject(sfv, test_pidl, &idx) == S_OK && idx == 0, "RemoveObject");
+                CHECK(sfv->v->RemoveObject(sfv, test_pidl2, &idx) == S_OK && idx == 1, "RemoveObject 1");
+                CHECK(sfv->v->RemoveObject(sfv, test_pidl, &idx) == S_OK && idx == 0, "RemoveObject 0");
                 CHECK(sfv->v->GetObjectCount(sfv, &cnt) == S_OK && cnt == 0, "GetObjectCount == 0");
                 if (real_pidl) ILFree(real_pidl);
+                if (real_pidl2) ILFree(real_pidl2);
+                RemoveDirectoryW(sub_ui);
             }
             if (sfv) sfv->v->Release(sfv);
             if (fv2) IFolderView2_Release(fv2);
@@ -873,7 +1052,8 @@ static void test_shell32_ui(void)
 
 static const GUID kIID_IAppAssocReg      = { 0x4e530b0a, 0xe611, 0x4c77, { 0xa3,0xac,0x90,0x31,0xd0,0x22,0x28,0x1b } };
 static const GUID kIID_IRunnableTask     = { 0x85788d00, 0x6807, 0x11d0, { 0xb8,0x10,0x00,0xc0,0x4f,0xd7,0x06,0xec } };
-static const GUID kIID_IExpCmdProvider   = { 0x64961751, 0x0835, 0x43c0, { 0x8a,0xfe,0xd5,0x79,0xee,0x55,0x77,0x3b } };
+static const GUID kIID_IExpCmdProvider   = { 0x64961751, 0x0835, 0x43c0, { 0x8f,0xfe,0xd5,0x76,0x86,0x53,0x0e,0x64 } };
+static const GUID kIID_IExpCmdProvWrong  = { 0x64961751, 0x0835, 0x43c0, { 0x8a,0xfe,0xd5,0x79,0xee,0x55,0x77,0x3b } };
 static const GUID kIID_IExplorerCommand  = { 0xa08ce4d0, 0xfa25, 0x44ab, { 0xb5,0x7c,0xc7,0xb1,0xc3,0x23,0xe0,0xb9 } };
 
 typedef struct IAARVtbl {
@@ -984,7 +1164,12 @@ static void test_shell_ext(void)
     if (pTc) { IUnknown *u = NULL; CHECK(pTc(NULL, &IID_IUnknown, (void **)&u) == S_OK && u, "CTransferConfirmation"); if (u) IUnknown_Release(u); }
 
     gcp_t pGcp = (gcp_t)GetProcAddress(hsh, "SHELL32_GetCommandProviderForFolderType");
-    if (pGcp) { IUnknown *u = NULL; CHECK(pGcp(&GUID_NULL, &kIID_IExpCmdProvider, (void **)&u) == S_OK && u, "GetCommandProviderForFolderType"); if (u) IUnknown_Release(u); }
+    if (pGcp) {
+        IUnknown *u = NULL;
+        CHECK(pGcp(&GUID_NULL, &kIID_IExpCmdProvWrong, (void **)&u) == E_NOINTERFACE && u == NULL, "GetCommandProvider rejects wrong GUID");
+        CHECK(pGcp(&GUID_NULL, &kIID_IExpCmdProvider, (void **)&u) == S_OK && u, "GetCommandProviderForFolderType real IID");
+        if (u) IUnknown_Release(u);
+    }
     uic_t pUic = (uic_t)GetProcAddress(hsh, "SHELL32_SHUICommandFromGUID");
     if (pUic) { IUnknown *u = NULL; CHECK(pUic(&GUID_NULL, &kIID_IExplorerCommand, (void **)&u) == S_OK && u, "SHUICommandFromGUID"); if (u) IUnknown_Release(u); }
 
@@ -1011,6 +1196,39 @@ static void test_shell_ext(void)
                 IDispatch_Release(acc);
             }
             DestroyWindow(hw);
+        }
+        /* StdAccessible::Invoke DISPATCH_PROPERTYPUT for accValue on EDIT control (1-arg and 2-arg) */
+        HWND ed = CreateWindowA("EDIT", "init", WS_POPUP, 0, 0, 60, 20, NULL, NULL, NULL, NULL);
+        if (pCsao && ed) {
+            IDispatch *acc = NULL;
+            if (pCsao(ed, OBJID_CLIENT, &IID_IDispatch, (void **)&acc) == S_OK && acc) {
+                VARIANT arg1;
+                VariantInit(&arg1);
+                arg1.vt = VT_BSTR;
+                arg1.bstrVal = SysAllocString(L"HelloW4");
+                DISPID put_id = DISPID_PROPERTYPUT;
+                DISPPARAMS dp1 = { &arg1, &put_id, 1, 1 };
+                CHECK(IDispatch_Invoke(acc, -5004, &GUID_NULL, 0, DISPATCH_PROPERTYPUT, &dp1, NULL, NULL, NULL) == S_OK,
+                      "StdAccessible Invoke PROPERTYPUT accValue (1-arg)");
+                WCHAR ed_txt[64] = { 0 };
+                GetWindowTextW(ed, ed_txt, 64);
+                CHECK(wcscmp(ed_txt, L"HelloW4") == 0, "accValue PROPERTYPUT 1-arg wrote EDIT text");
+                VariantClear(&arg1);
+
+                VARIANT args2[2];
+                VariantInit(&args2[0]); VariantInit(&args2[1]);
+                args2[0].vt = VT_BSTR; args2[0].bstrVal = SysAllocString(L"TwoArgs");
+                args2[1].vt = VT_I4;   args2[1].lVal = CHILDID_SELF;
+                DISPPARAMS dp2 = { args2, &put_id, 2, 1 };
+                CHECK(IDispatch_Invoke(acc, -5004, &GUID_NULL, 0, DISPATCH_PROPERTYPUT, &dp2, NULL, NULL, NULL) == S_OK,
+                      "StdAccessible Invoke PROPERTYPUT accValue (2-arg)");
+                memset(ed_txt, 0, sizeof(ed_txt));
+                GetWindowTextW(ed, ed_txt, 64);
+                CHECK(wcscmp(ed_txt, L"TwoArgs") == 0, "accValue PROPERTYPUT 2-arg wrote EDIT text");
+                VariantClear(&args2[0]); VariantClear(&args2[1]);
+                IDispatch_Release(acc);
+            }
+            DestroyWindow(ed);
         }
         if (pPml) {
             VARIANT pv; BOOL has = TRUE;
