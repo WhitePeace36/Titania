@@ -59,6 +59,8 @@ EXTRA_BUILTINS = {
     "xaudio2_9": "xaudio2_9",
     "xaudio2_9redist": "xaudio2_9redist",
     "hrtfapo": "hrtfapo",
+    "dstorage": "dstorage",
+    "dstoragecore": "dstoragecore",
 }
 
 SPEC_LINE_RE = re.compile(r"^\s*(?:\d+|@)\s+(\S+)\s+(.*)$")

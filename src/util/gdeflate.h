@@ -1,0 +1,1058 @@
+#pragma once
+/*
+ * Real Microsoft DirectStorage GDeflate codec (TileStream container + 32-stream
+ * interleaved Deflate64 / RFC 1951 Huffman coding, 64 KiB tiles).
+ *
+ * Container layout (little-endian):
+ *   u8  id             = 0x04 (kGDeflateId)
+ *   u8  magic          = 0xFB (id ^ 0xFF)
+ *   u16 num_tiles      = number of 64 KiB tiles (0 for 0-byte payload)
+ *   u32 flags          = tile_size_idx:2 | last_tile_size:18 | reserved:12
+ *                        (tile_size = 32768 << tile_size_idx; idx=1 -> 64 KiB;
+ *                         last_tile_size==0 means full tile_size when num_tiles>0)
+ *   u32 tile_offsets[num_tiles]:
+ *       tile_offsets[0]     = compressed byte size of the last tile
+ *       tile_offsets[1..N-1]= byte offset of tile i from end of tile_offsets table
+ *
+ * Per-tile bitstream: 32 independent bitstreams interleaved as little-endian u32 words
+ * with bulk-synchronous refill (bitcnt[lane] <= 32 loads next u32 word in lane order 0..31).
+ * Block headers (BFINAL, BTYPE, stored LEN, dynamic HLIT/HDIST/HCLEN + RLE lengths) are on
+ * lane 0; HCLEN 3-bit code-length widths and all symbols/stored bytes are striped across
+ * lanes 0..31. Supports BTYPE=0 (stored, no NLEN, no byte alignment), BTYPE=1 (fixed
+ * Huffman), and BTYPE=2 (dynamic Huffman) with Deflate64 length/distance extensions.
+ */
+#include "endian.h"
+#include <pthread.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <algorithm>
+#include <new>
+#include <vector>
+
+namespace tt_gdeflate {
+
+inline constexpr uint8_t  kId              = 0x04u;
+inline constexpr uint8_t  kMagic           = 0xFBu;
+inline constexpr uint32_t kDefaultTileIdx  = 1u;
+inline constexpr uint32_t kDefaultTileSize = 65536u;
+inline constexpr uint32_t kNumStreams      = 32u;
+inline constexpr uint32_t kMaxCodeBits     = 15u;
+inline constexpr uint32_t kTableBits       = 10u;
+inline constexpr uint32_t kTableSize       = 1u << kTableBits;
+inline constexpr uint32_t kNumLitLenSyms   = 286u;
+inline constexpr uint32_t kNumDistSyms     = 32u;
+
+/* RFC 1951 + Deflate64 length table for symbols 257..285 */
+inline constexpr uint16_t kLenBase[29] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 3
+};
+inline constexpr uint8_t kLenExtra[29] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 16
+};
+
+/* RFC 1951 + Deflate64 distance table for symbols 0..31 (distances up to 65536) */
+inline constexpr uint32_t kDistBase[32] = {
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289,
+    16385, 24577, 32769, 49153
+};
+inline constexpr uint8_t kDistExtra[32] = {
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14
+};
+
+inline constexpr uint8_t kClenOrder[19] = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
+};
+
+static inline uint32_t reverse_bits(uint32_t v, uint32_t n)
+{
+    uint32_t r = 0;
+    for (uint32_t i = 0; i < n; i++) { r = (r << 1) | (v & 1u); v >>= 1; }
+    return r;
+}
+
+/* ---- Canonical Huffman decoder table (primary 10-bit lookup + 15-bit fallback) ---- */
+
+struct HuffDec {
+    uint16_t fast[kTableSize];          /* (len << 10) | sym, or 0 if > kTableBits / invalid */
+    uint16_t count[kMaxCodeBits + 1];
+    uint32_t first_code[kMaxCodeBits + 1];
+    uint16_t first_sym[kMaxCodeBits + 1];
+    uint16_t syms[288];
+    uint32_t max_bits = 0;
+
+    bool build(const uint8_t *lens, uint32_t num_syms, uint32_t max_allowed)
+    {
+        memset(fast, 0, sizeof fast);
+        memset(count, 0, sizeof count);
+        max_bits = 0;
+        for (uint32_t i = 0; i < num_syms; i++) {
+            if (lens[i] > max_allowed || lens[i] > kMaxCodeBits) return false;
+            if (lens[i]) {
+                count[lens[i]]++;
+                if (lens[i] > max_bits) max_bits = lens[i];
+            }
+        }
+        if (max_bits == 0) return false;
+
+        /* Validate Kraft sum (must not be oversubscribed; allow single-symbol incomplete tree) */
+        uint32_t left = 1;
+        uint32_t total_syms = 0;
+        for (uint32_t b = 1; b <= max_bits; b++) {
+            left <<= 1;
+            if (count[b] > left) return false;
+            left -= count[b];
+            total_syms += count[b];
+        }
+        if (left != 0 && !(total_syms == 1 && max_bits == 1)) return false;
+
+        uint32_t code = 0;
+        uint16_t off = 0;
+        uint16_t next_idx[kMaxCodeBits + 1] = {};
+        for (uint32_t b = 1; b <= max_bits; b++) {
+            first_code[b] = code;
+            first_sym[b] = off;
+            next_idx[b] = off;
+            off = (uint16_t)(off + count[b]);
+            code = (code + count[b]) << 1;
+        }
+        for (uint32_t s = 0; s < num_syms; s++) {
+            uint8_t l = lens[s];
+            if (!l) continue;
+            uint16_t idx = next_idx[l]++;
+            syms[idx] = (uint16_t)s;
+            if (l <= kTableBits) {
+                uint32_t c = first_code[l] + (uint32_t)(idx - first_sym[l]);
+                uint32_t rc = reverse_bits(c, l);
+                uint32_t step = 1u << l;
+                uint16_t entry = (uint16_t)(((uint32_t)l << 10) | s);
+                for (uint32_t k = rc; k < kTableSize; k += step) fast[k] = entry;
+            }
+        }
+        return true;
+    }
+
+    inline bool decode(uint64_t &bitbuf, uint32_t &bitcnt, uint32_t &sym_out) const
+    {
+        uint16_t e = fast[bitbuf & (kTableSize - 1u)];
+        if (e) {
+            uint32_t l = e >> 10;
+            if (l > bitcnt) return false;
+            bitbuf >>= l;
+            bitcnt -= l;
+            sym_out = e & 0x3FFu;
+            return true;
+        }
+        uint32_t code = 0;
+        for (uint32_t b = 1; b <= max_bits; b++) {
+            if (b > bitcnt) return false;
+            code = (code << 1) | (uint32_t)((bitbuf >> (b - 1u)) & 1u);
+            if (count[b] && code >= first_code[b] && code - first_code[b] < count[b]) {
+                sym_out = syms[first_sym[b] + (code - first_code[b])];
+                bitbuf >>= b;
+                bitcnt -= b;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+/* ---- 32-stream cooperative bit reader ---- */
+
+struct Stream32Reader {
+    const uint8_t *data;
+    size_t size;
+    size_t pos;
+    uint64_t bitbuf[kNumStreams];
+    uint32_t bitcnt[kNumStreams];
+    uint32_t pad_bits[kNumStreams]; /* virtual zero bits past EOF */
+
+    void init(const uint8_t *p, size_t n)
+    {
+        data = p;
+        size = n;
+        pos = 0;
+        memset(bitbuf, 0, sizeof bitbuf);
+        memset(bitcnt, 0, sizeof bitcnt);
+        memset(pad_bits, 0, sizeof pad_bits);
+    }
+
+    inline uint32_t read_u32(uint32_t &pad_out)
+    {
+        if (pos + 4 <= size) {
+            uint32_t w = tt_rd32_le(data + pos);
+            pos += 4;
+            pad_out = 0;
+            return w;
+        }
+        if (pos < size) {
+            uint32_t w = 0;
+            size_t rem = size - pos;
+            for (size_t i = 0; i < rem; i++) w |= (uint32_t)data[pos + i] << (8u * i);
+            pos = size;
+            pad_out = (uint32_t)((4 - rem) * 8);
+            return w;
+        }
+        pad_out = 32;
+        return 0;
+    }
+
+    inline void refill_all()
+    {
+        for (uint32_t s = 0; s < kNumStreams; s++) {
+            if (bitcnt[s] <= 32u) {
+                uint32_t pad = 0;
+                uint32_t w = read_u32(pad);
+                bitbuf[s] |= (uint64_t)w << bitcnt[s];
+                bitcnt[s] += 32u;
+                pad_bits[s] += pad;
+            }
+        }
+    }
+
+    inline bool consume_ok(uint32_t lane, uint32_t n)
+    {
+        if (n > bitcnt[lane]) return false;
+        uint32_t real_bits = bitcnt[lane] > pad_bits[lane] ? (bitcnt[lane] - pad_bits[lane]) : 0u;
+        if (n > real_bits) return false;
+        return true;
+    }
+
+    inline bool read_bits(uint32_t lane, uint32_t n, uint32_t &out)
+    {
+        if (!consume_ok(lane, n)) return false;
+        out = (n == 32u) ? (uint32_t)bitbuf[lane] : (uint32_t)(bitbuf[lane] & ((1ull << n) - 1ull));
+        bitbuf[lane] >>= n;
+        bitcnt[lane] -= n;
+        return true;
+    }
+
+    inline bool decode_sym(uint32_t lane, const HuffDec &h, uint32_t &sym)
+    {
+        uint32_t before = bitcnt[lane];
+        uint32_t real_bits = before > pad_bits[lane] ? (before - pad_bits[lane]) : 0u;
+        if (!h.decode(bitbuf[lane], bitcnt[lane], sym)) return false;
+        return (before - bitcnt[lane]) <= real_bits;
+    }
+};
+
+static inline void build_fixed_tables(HuffDec &litlen, HuffDec &dist)
+{
+    uint8_t ll[288];
+    for (uint32_t i = 0; i < 144; i++) ll[i] = 8;
+    for (uint32_t i = 144; i < 256; i++) ll[i] = 9;
+    for (uint32_t i = 256; i < 280; i++) ll[i] = 7;
+    for (uint32_t i = 280; i < 288; i++) ll[i] = 8;
+    uint8_t dl[32];
+    memset(dl, 5, sizeof dl);
+    litlen.build(ll, 288, kMaxCodeBits);
+    dist.build(dl, 32, kMaxCodeBits);
+}
+
+static inline bool decompress_tile(const uint8_t *src, size_t src_size, uint8_t *dst, size_t dst_size)
+{
+    if (!src_size) return dst_size == 0;
+    Stream32Reader r;
+    r.init(src, src_size);
+    size_t out_pos = 0;
+    uint32_t bfinal = 0;
+    HuffDec litlen_dec, dist_dec, clen_dec;
+
+    do {
+        r.refill_all();
+        uint32_t hdr = 0;
+        if (!r.read_bits(0, 3, hdr)) return false;
+        bfinal = hdr & 1u;
+        uint32_t btype = (hdr >> 1) & 3u;
+
+        if (btype == 0u) {
+            /* Stored block: 16-bit LEN on lane 0 (no NLEN, no byte alignment), bytes striped across 32 lanes */
+            r.refill_all();
+            uint32_t len = 0;
+            if (!r.read_bits(0, 16, len)) return false;
+            if (len > dst_size - out_pos) return false;
+            uint32_t rem = len;
+            while (rem > 0) {
+                r.refill_all();
+                uint32_t n = rem < kNumStreams ? rem : kNumStreams;
+                for (uint32_t s = 0; s < n; s++) {
+                    uint32_t b = 0;
+                    if (!r.read_bits(s, 8, b)) return false;
+                    dst[out_pos++] = (uint8_t)b;
+                }
+                rem -= n;
+            }
+        } else if (btype == 1u || btype == 2u) {
+            if (btype == 1u) {
+                build_fixed_tables(litlen_dec, dist_dec);
+            } else {
+                r.refill_all();
+                uint32_t hlit = 0, hdist = 0, hclen = 0;
+                if (!r.read_bits(0, 5, hlit) || !r.read_bits(0, 5, hdist) || !r.read_bits(0, 4, hclen))
+                    return false;
+                uint32_t nlit = hlit + 257u;
+                uint32_t ndist = hdist + 1u;
+                uint32_t nclen = hclen + 4u;
+                if (nlit > kNumLitLenSyms || ndist > kNumDistSyms) return false;
+
+                uint8_t clen_lens[19] = {};
+                r.refill_all();
+                for (uint32_t i = 0; i < nclen; i++) {
+                    uint32_t v = 0;
+                    if (!r.read_bits(i, 3, v)) return false;
+                    clen_lens[kClenOrder[i]] = (uint8_t)v;
+                }
+                if (!clen_dec.build(clen_lens, 19, 7)) return false;
+
+                uint8_t code_lens[kNumLitLenSyms + kNumDistSyms] = {};
+                uint32_t total = nlit + ndist;
+                uint32_t idx = 0;
+                while (idx < total) {
+                    r.refill_all();
+                    uint32_t sym = 0;
+                    if (!r.decode_sym(0, clen_dec, sym)) return false;
+                    if (sym < 16u) {
+                        code_lens[idx++] = (uint8_t)sym;
+                    } else if (sym == 16u) {
+                        if (idx == 0) return false;
+                        uint32_t extra = 0;
+                        if (!r.read_bits(0, 2, extra)) return false;
+                        uint32_t rep = 3u + extra;
+                        if (idx + rep > total) return false;
+                        uint8_t prev = code_lens[idx - 1u];
+                        for (uint32_t k = 0; k < rep; k++) code_lens[idx++] = prev;
+                    } else if (sym == 17u) {
+                        uint32_t extra = 0;
+                        if (!r.read_bits(0, 3, extra)) return false;
+                        uint32_t rep = 3u + extra;
+                        if (idx + rep > total) return false;
+                        for (uint32_t k = 0; k < rep; k++) code_lens[idx++] = 0;
+                    } else if (sym == 18u) {
+                        uint32_t extra = 0;
+                        if (!r.read_bits(0, 7, extra)) return false;
+                        uint32_t rep = 11u + extra;
+                        if (idx + rep > total) return false;
+                        for (uint32_t k = 0; k < rep; k++) code_lens[idx++] = 0;
+                    } else {
+                        return false;
+                    }
+                }
+                if (code_lens[256] == 0) return false; /* EOB must be present */
+                if (!litlen_dec.build(code_lens, nlit, kMaxCodeBits)) return false;
+                bool any_dist = false;
+                for (uint32_t i = 0; i < ndist; i++) if (code_lens[nlit + i]) { any_dist = true; break; }
+                if (any_dist) {
+                    if (!dist_dec.build(code_lens + nlit, ndist, kMaxCodeBits)) return false;
+                } else {
+                    dist_dec = HuffDec{};
+                }
+            }
+
+            /* 32-lane symbol decode loop */
+            bool block_done = false;
+            while (!block_done) {
+                uint32_t syms[kNumStreams];
+                uint32_t lens[kNumStreams];
+                uint32_t dists[kNumStreams];
+                uint32_t active = kNumStreams;
+                bool any_match = false;
+
+                r.refill_all();
+                for (uint32_t s = 0; s < kNumStreams; s++) {
+                    uint32_t sym = 0;
+                    if (!r.decode_sym(s, litlen_dec, sym)) return false;
+                    syms[s] = sym;
+                    if (sym == 256u) {
+                        active = s;
+                        block_done = true;
+                        break;
+                    } else if (sym > 256u) {
+                        uint32_t li = sym - 257u;
+                        if (li >= 29u) return false;
+                        uint32_t ex = 0;
+                        if (kLenExtra[li] && !r.read_bits(s, kLenExtra[li], ex)) return false;
+                        lens[s] = (uint32_t)kLenBase[li] + ex;
+                        any_match = true;
+                    }
+                }
+                if (any_match) {
+                    if (dist_dec.max_bits == 0) return false;
+                    r.refill_all();
+                    for (uint32_t s = 0; s < active; s++) {
+                        if (syms[s] <= 256u) continue;
+                        uint32_t ds = 0;
+                        if (!r.decode_sym(s, dist_dec, ds) || ds >= kNumDistSyms) return false;
+                        uint32_t ex = 0;
+                        if (kDistExtra[ds] && !r.read_bits(s, kDistExtra[ds], ex)) return false;
+                        dists[s] = kDistBase[ds] + ex;
+                    }
+                }
+                for (uint32_t s = 0; s < active; s++) {
+                    if (syms[s] < 256u) {
+                        if (out_pos >= dst_size) return false;
+                        dst[out_pos++] = (uint8_t)syms[s];
+                    } else {
+                        uint32_t mlen = lens[s];
+                        uint32_t dist = dists[s];
+                        if (dist == 0 || dist > out_pos || mlen > dst_size - out_pos) return false;
+                        size_t src_off = out_pos - dist;
+                        for (uint32_t k = 0; k < mlen; k++) dst[out_pos++] = dst[src_off + k];
+                    }
+                }
+            }
+        } else {
+            return false; /* reserved BTYPE=3 */
+        }
+    } while (!bfinal);
+
+    return out_pos == dst_size;
+}
+
+/* ---- 32-stream lock-step cooperative bit writer ---- */
+
+struct Stream32Writer {
+    struct Step { uint8_t lane; uint8_t nbits; uint32_t val; };
+    /* Replay-exact cooperative word interleaver: emits u32 words in identical order to Stream32Reader::refill_all() */
+    std::vector<uint32_t> lane_words[kNumStreams];
+    uint64_t acc_buf[kNumStreams] = {};
+    uint32_t acc_cnt[kNumStreams] = {};
+    std::vector<uint32_t> refill_marks;
+    struct Consume { uint8_t lane; uint8_t nbits; };
+    std::vector<Consume> ops;
+
+    void write_bits(uint32_t lane, uint32_t val, uint32_t nbits)
+    {
+        if (!nbits) return;
+        uint64_t mask = (nbits == 32u) ? 0xFFFFFFFFull : ((1ull << nbits) - 1ull);
+        acc_buf[lane] |= ((uint64_t)val & mask) << acc_cnt[lane];
+        acc_cnt[lane] += nbits;
+        while (acc_cnt[lane] >= 32u) {
+            lane_words[lane].push_back((uint32_t)acc_buf[lane]);
+            acc_buf[lane] >>= 32;
+            acc_cnt[lane] -= 32u;
+        }
+        ops.push_back({ (uint8_t)lane, (uint8_t)nbits });
+    }
+
+    void mark_refill() { refill_marks.push_back((uint32_t)ops.size()); }
+
+    bool finish(std::vector<uint8_t> &out)
+    {
+        for (uint32_t s = 0; s < kNumStreams; s++) {
+            if (acc_cnt[s] > 0) {
+                lane_words[s].push_back((uint32_t)acc_buf[s]);
+                acc_buf[s] = 0;
+                acc_cnt[s] = 0;
+            }
+        }
+        uint32_t sim_cnt[kNumStreams] = {};
+        size_t lane_idx[kNumStreams] = {};
+        std::vector<uint32_t> out_words;
+        out_words.reserve(64);
+
+        size_t mark_i = 0;
+        auto do_refill = [&]() {
+            for (uint32_t s = 0; s < kNumStreams; s++) {
+                if (sim_cnt[s] <= 32u) {
+                    uint32_t w = (lane_idx[s] < lane_words[s].size()) ? lane_words[s][lane_idx[s]++] : 0u;
+                    out_words.push_back(w);
+                    sim_cnt[s] += 32u;
+                }
+            }
+        };
+
+        for (size_t i = 0; i < ops.size(); i++) {
+            while (mark_i < refill_marks.size() && refill_marks[mark_i] == i) {
+                do_refill();
+                mark_i++;
+            }
+            if (sim_cnt[ops[i].lane] < ops[i].nbits) return false;
+            sim_cnt[ops[i].lane] -= ops[i].nbits;
+        }
+        while (mark_i < refill_marks.size()) { do_refill(); mark_i++; }
+
+        out.resize(out_words.size() * 4u);
+        for (size_t i = 0; i < out_words.size(); i++) tt_wr32_le(out.data() + i * 4u, out_words[i]);
+        return true;
+    }
+};
+
+/* ---- Length-limited canonical Huffman encoder ---- */
+
+struct HuffEnc {
+    uint16_t code[288] = {}; /* LSB-first (bit-reversed) canonical codes */
+    uint8_t  len[288]  = {};
+
+    void build_from_lens(const uint8_t *lens, uint32_t n)
+    {
+        uint16_t count[kMaxCodeBits + 1] = {};
+        uint32_t max_b = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            len[i] = lens[i];
+            if (lens[i]) { count[lens[i]]++; if (lens[i] > max_b) max_b = lens[i]; }
+        }
+        uint32_t next_code[kMaxCodeBits + 1] = {};
+        uint32_t c = 0;
+        for (uint32_t b = 1; b <= max_b; b++) {
+            c = (c + count[b - 1u]) << 1;
+            next_code[b] = c;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            if (len[i]) code[i] = (uint16_t)reverse_bits(next_code[len[i]]++, len[i]);
+            else code[i] = 0;
+        }
+    }
+
+    static void build_lengths(const uint32_t *freqs, uint32_t n, uint32_t max_bits, uint8_t *lens)
+    {
+        memset(lens, 0, n);
+        struct Node { uint64_t freq; int32_t left, right; uint16_t sym; };
+        std::vector<Node> nodes;
+        nodes.reserve(n * 2u);
+        std::vector<int32_t> active;
+        active.reserve(n);
+        for (uint32_t i = 0; i < n; i++) {
+            if (freqs[i]) {
+                int32_t idx = (int32_t)nodes.size();
+                nodes.push_back({ freqs[i], -1, -1, (uint16_t)i });
+                active.push_back(idx);
+            }
+        }
+        if (active.empty()) return;
+        if (active.size() == 1) { lens[nodes[active[0]].sym] = 1; return; }
+
+        auto cmp = [&](int32_t a, int32_t b) {
+            if (nodes[a].freq != nodes[b].freq) return nodes[a].freq > nodes[b].freq;
+            return a > b;
+        };
+        std::make_heap(active.begin(), active.end(), cmp);
+        while (active.size() > 1) {
+            std::pop_heap(active.begin(), active.end(), cmp);
+            int32_t a = active.back(); active.pop_back();
+            std::pop_heap(active.begin(), active.end(), cmp);
+            int32_t b = active.back(); active.pop_back();
+            int32_t p = (int32_t)nodes.size();
+            nodes.push_back({ nodes[a].freq + nodes[b].freq, a, b, 0xFFFFu });
+            active.push_back(p);
+            std::push_heap(active.begin(), active.end(), cmp);
+        }
+
+        /* Compute depths iteratively */
+        std::vector<std::pair<int32_t, uint32_t>> stack;
+        stack.push_back({ active[0], 0 });
+        uint32_t bl_count[32] = {};
+        uint32_t overflow = 0;
+        while (!stack.empty()) {
+            auto [u, d] = stack.back(); stack.pop_back();
+            if (nodes[u].left < 0) {
+                uint32_t cl = d;
+                if (cl > max_bits) { cl = max_bits; overflow++; }
+                lens[nodes[u].sym] = (uint8_t)cl;
+                bl_count[cl]++;
+            } else {
+                stack.push_back({ nodes[u].left, d + 1 });
+                stack.push_back({ nodes[u].right, d + 1 });
+            }
+        }
+        if (overflow) {
+            /* Restore Kraft equality after depth clamping */
+            uint32_t kraft = 0;
+            uint32_t target = 1u << max_bits;
+            for (uint32_t b = 1; b <= max_bits; b++) kraft += bl_count[b] << (max_bits - b);
+            /* Sort used symbols by ascending frequency so least-frequent symbols absorb length increases */
+            std::vector<uint32_t> used;
+            for (uint32_t i = 0; i < n; i++) if (lens[i]) used.push_back(i);
+            std::sort(used.begin(), used.end(), [&](uint32_t a, uint32_t b) {
+                if (freqs[a] != freqs[b]) return freqs[a] < freqs[b];
+                return lens[a] > lens[b];
+            });
+            while (kraft > target) {
+                for (uint32_t s : used) {
+                    if (lens[s] < max_bits) {
+                        uint32_t old_w = 1u << (max_bits - lens[s]);
+                        lens[s]++;
+                        kraft -= old_w >> 1;
+                        if (kraft <= target) break;
+                    }
+                }
+            }
+            while (kraft < target) {
+                bool changed = false;
+                for (auto it = used.rbegin(); it != used.rend(); ++it) {
+                    uint32_t s = *it;
+                    if (lens[s] > 1) {
+                        uint32_t add = 1u << (max_bits - lens[s]);
+                        if (kraft + add <= target) {
+                            lens[s]--;
+                            kraft += add;
+                            changed = true;
+                            if (kraft == target) break;
+                        }
+                    }
+                }
+                if (!changed) break;
+            }
+        }
+    }
+};
+
+struct LzToken {
+    uint16_t litlen;  /* 0..255 literal, 257..285 match length symbol */
+    uint16_t len_ex;
+    uint8_t  dist_sym;
+    uint16_t dist_ex;
+};
+
+static inline void encode_len_sym(uint32_t mlen, uint16_t &sym, uint16_t &ex)
+{
+    if (mlen <= 257u) {
+        for (uint32_t i = 0; i < 28u; i++) {
+            uint32_t max_v = (uint32_t)kLenBase[i] + ((1u << kLenExtra[i]) - 1u);
+            if (mlen <= max_v) { sym = (uint16_t)(257u + i); ex = (uint16_t)(mlen - kLenBase[i]); return; }
+        }
+    }
+    /* Deflate64 sym 285: base 3 + 16 extra bits (3..65538) */
+    sym = 285u;
+    ex = (uint16_t)(mlen - 3u);
+}
+
+static inline void encode_dist_sym(uint32_t dist, uint8_t &sym, uint16_t &ex)
+{
+    for (uint32_t i = 0; i < kNumDistSyms; i++) {
+        uint32_t max_v = kDistBase[i] + ((1u << kDistExtra[i]) - 1u);
+        if (dist <= max_v) { sym = (uint8_t)i; ex = (uint16_t)(dist - kDistBase[i]); return; }
+    }
+    sym = 31u;
+    ex = (uint16_t)(dist - kDistBase[31]);
+}
+
+static inline bool encode_stored_tile(const uint8_t *src, size_t n, std::vector<uint8_t> &out)
+{
+    Stream32Writer w;
+    size_t pos = 0;
+    do {
+        size_t chunk = n - pos;
+        if (chunk > 65535u) chunk = 65535u;
+        bool last = (pos + chunk == n);
+        w.mark_refill();
+        w.write_bits(0, last ? 1u : 0u, 3u); /* BFINAL | (BTYPE=0 << 1) */
+        w.mark_refill();
+        w.write_bits(0, (uint32_t)chunk, 16u);
+        size_t rem = chunk;
+        while (rem > 0) {
+            w.mark_refill();
+            size_t k = rem < kNumStreams ? rem : kNumStreams;
+            for (size_t s = 0; s < k; s++) w.write_bits((uint32_t)s, src[pos++], 8u);
+            rem -= k;
+        }
+    } while (pos < n);
+    return w.finish(out);
+}
+
+static inline bool encode_dynamic_tile(const std::vector<LzToken> &toks, std::vector<uint8_t> &out)
+{
+    uint32_t ll_freq[kNumLitLenSyms] = {};
+    uint32_t d_freq[kNumDistSyms] = {};
+    for (const auto &t : toks) {
+        ll_freq[t.litlen]++;
+        if (t.litlen > 256u) d_freq[t.dist_sym]++;
+    }
+    ll_freq[256] = 1; /* EOB */
+
+    uint8_t ll_lens[kNumLitLenSyms] = {};
+    uint8_t d_lens[kNumDistSyms] = {};
+    HuffEnc::build_lengths(ll_freq, kNumLitLenSyms, kMaxCodeBits, ll_lens);
+    HuffEnc::build_lengths(d_freq, kNumDistSyms, kMaxCodeBits, d_lens);
+
+    uint32_t nlit = kNumLitLenSyms;
+    while (nlit > 257u && ll_lens[nlit - 1u] == 0) nlit--;
+    uint32_t ndist = kNumDistSyms;
+    while (ndist > 1u && d_lens[ndist - 1u] == 0) ndist--;
+
+    /* RLE-encode combined code lengths */
+    uint8_t combined[kNumLitLenSyms + kNumDistSyms];
+    memcpy(combined, ll_lens, nlit);
+    memcpy(combined + nlit, d_lens, ndist);
+    uint32_t total = nlit + ndist;
+
+    struct RleOp { uint8_t sym; uint8_t ex_bits; uint8_t ex_val; };
+    std::vector<RleOp> rle;
+    uint32_t cl_freq[19] = {};
+    for (uint32_t i = 0; i < total; ) {
+        uint8_t v = combined[i];
+        uint32_t run = 1;
+        while (i + run < total && combined[i + run] == v) run++;
+        if (v == 0) {
+            while (run >= 11u) {
+                uint32_t c = run > 138u ? 138u : run;
+                rle.push_back({ 18, 7, (uint8_t)(c - 11u) });
+                cl_freq[18]++;
+                run -= c; i += c;
+            }
+            if (run >= 3u) {
+                rle.push_back({ 17, 3, (uint8_t)(run - 3u) });
+                cl_freq[17]++;
+                i += run; run = 0;
+            }
+            while (run > 0) {
+                rle.push_back({ 0, 0, 0 });
+                cl_freq[0]++;
+                run--; i++;
+            }
+        } else {
+            rle.push_back({ v, 0, 0 });
+            cl_freq[v]++;
+            i++; run--;
+            while (run >= 3u) {
+                uint32_t c = run > 6u ? 6u : run;
+                rle.push_back({ 16, 2, (uint8_t)(c - 3u) });
+                cl_freq[16]++;
+                run -= c; i += c;
+            }
+            while (run > 0) {
+                rle.push_back({ v, 0, 0 });
+                cl_freq[v]++;
+                run--; i++;
+            }
+        }
+    }
+
+    uint8_t cl_lens[19] = {};
+    HuffEnc::build_lengths(cl_freq, 19, 7, cl_lens);
+    uint32_t nclen = 19u;
+    while (nclen > 4u && cl_lens[kClenOrder[nclen - 1u]] == 0) nclen--;
+
+    HuffEnc cl_enc, ll_enc, d_enc;
+    cl_enc.build_from_lens(cl_lens, 19);
+    ll_enc.build_from_lens(ll_lens, nlit);
+    d_enc.build_from_lens(d_lens, ndist);
+
+    Stream32Writer w;
+    w.mark_refill();
+    w.write_bits(0, 1u | (2u << 1), 3u); /* BFINAL=1, BTYPE=2 */
+    w.mark_refill();
+    w.write_bits(0, nlit - 257u, 5u);
+    w.write_bits(0, ndist - 1u, 5u);
+    w.write_bits(0, nclen - 4u, 4u);
+
+    w.mark_refill();
+    for (uint32_t i = 0; i < nclen; i++) w.write_bits(i, cl_lens[kClenOrder[i]], 3u);
+
+    for (const auto &op : rle) {
+        w.mark_refill();
+        w.write_bits(0, cl_enc.code[op.sym], cl_enc.len[op.sym]);
+        if (op.ex_bits) w.write_bits(0, op.ex_val, op.ex_bits);
+    }
+
+    /* Emit tokens in 32-lane groups, terminating with EOB (256) */
+    size_t ti = 0;
+    size_t ntoks = toks.size();
+    bool eob_emitted = false;
+    while (!eob_emitted) {
+        w.mark_refill();
+        uint32_t active = 0;
+        bool any_match = false;
+        size_t group_start = ti;
+        for (uint32_t s = 0; s < kNumStreams; s++) {
+            if (ti == ntoks) {
+                w.write_bits(s, ll_enc.code[256], ll_enc.len[256]);
+                eob_emitted = true;
+                break;
+            }
+            const LzToken &t = toks[ti++];
+            w.write_bits(s, ll_enc.code[t.litlen], ll_enc.len[t.litlen]);
+            if (t.litlen > 256u) {
+                uint32_t exb = kLenExtra[t.litlen - 257u];
+                if (exb) w.write_bits(s, t.len_ex, exb);
+                any_match = true;
+            }
+            active++;
+        }
+        if (any_match) {
+            w.mark_refill();
+            for (uint32_t s = 0; s < active; s++) {
+                const LzToken &t = toks[group_start + s];
+                if (t.litlen <= 256u) continue;
+                w.write_bits(s, d_enc.code[t.dist_sym], d_enc.len[t.dist_sym]);
+                uint32_t exb = kDistExtra[t.dist_sym];
+                if (exb) w.write_bits(s, t.dist_ex, exb);
+            }
+        }
+    }
+    return w.finish(out);
+}
+
+static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, std::vector<uint8_t> &out)
+{
+    if (n == 0) return encode_stored_tile(src, 0, out);
+
+    /* Fast hash-chain LZ77 over the 64 KiB tile */
+    constexpr uint32_t kHashBits = 12u;
+    constexpr uint32_t kHashSize = 1u << kHashBits;
+    int32_t head[kHashSize];
+    memset(head, -1, sizeof head);
+    std::vector<int32_t> prev(n, -1);
+
+    uint32_t max_chain = (level == 1 /* FASTEST */) ? 4u : (level == 2 /* BEST_RATIO */) ? 48u : 16u;
+    auto hash3 = [](const uint8_t *p) -> uint32_t {
+        uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+        return (v * 2654435761u) >> (32u - kHashBits);
+    };
+
+    std::vector<LzToken> toks;
+    toks.reserve(n / 2u + 16u);
+
+    size_t pos = 0;
+    while (pos < n) {
+        uint32_t best_len = 0;
+        uint32_t best_dist = 0;
+        if (pos + 3 <= n) {
+            uint32_t h = hash3(src + pos);
+            int32_t cand = head[h];
+            prev[pos] = cand;
+            head[h] = (int32_t)pos;
+            uint32_t steps = max_chain;
+            size_t max_len = n - pos;
+            while (cand >= 0 && steps--) {
+                size_t cpos = (size_t)cand;
+                size_t dist = pos - cpos;
+                if (dist > kDefaultTileSize) break;
+                if (best_len < 3u || src[cpos + best_len] == src[pos + best_len]) {
+                    size_t ml = 0;
+                    while (ml < max_len && src[cpos + ml] == src[pos + ml]) ml++;
+                    if (ml >= 3u && ml > best_len) {
+                        best_len = (uint32_t)ml;
+                        best_dist = (uint32_t)dist;
+                        if (best_len >= 258u || pos + best_len == n) break;
+                    }
+                }
+                cand = prev[cpos];
+            }
+        }
+        if (best_len >= 3u) {
+            LzToken t = {};
+            encode_len_sym(best_len, t.litlen, t.len_ex);
+            encode_dist_sym(best_dist, t.dist_sym, t.dist_ex);
+            toks.push_back(t);
+            /* Insert intermediate positions into hash chains for better matches */
+            size_t end = pos + best_len;
+            size_t lim = (end > 2) ? (end - 2) : 0;
+            size_t step_ins = best_len > 32u ? 4u : 1u;
+            for (size_t p = pos + 1; p < lim; p += step_ins) {
+                uint32_t h = hash3(src + p);
+                prev[p] = head[h];
+                head[h] = (int32_t)p;
+            }
+            pos = end;
+        } else {
+            toks.push_back({ src[pos], 0, 0, 0 });
+            pos++;
+        }
+    }
+
+    std::vector<uint8_t> dyn_out;
+    bool dyn_ok = encode_dynamic_tile(toks, dyn_out);
+    if (dyn_ok && dyn_out.size() <= n) {
+        out.swap(dyn_out);
+        return true;
+    }
+    std::vector<uint8_t> st_out;
+    if (!encode_stored_tile(src, n, st_out)) return false;
+    if (dyn_ok && dyn_out.size() < st_out.size()) out.swap(dyn_out);
+    else out.swap(st_out);
+    return true;
+}
+
+/* ---- Public TileStream API ---- */
+
+static inline size_t compress_bound(size_t uncompressed_size)
+{
+    if (uncompressed_size == 0) return 8u;
+    size_t num_tiles = (uncompressed_size + kDefaultTileSize - 1u) / kDefaultTileSize;
+    /* Worst-case stored tile: header + 32-stream initial words + raw bytes + padding */
+    return 8u + num_tiles * 4u + uncompressed_size + num_tiles * 384u;
+}
+
+static inline bool parse_header(const uint8_t *src, size_t src_size,
+                                uint16_t &num_tiles, uint32_t &tile_size, uint32_t &last_tile_size,
+                                size_t &uncompressed_size)
+{
+    if (!src || src_size < 8u) return false;
+    if (src[0] != kId || src[1] != kMagic) return false;
+    num_tiles = tt_rd16_le(src + 2);
+    uint32_t flags = tt_rd32_le(src + 4);
+    uint32_t idx = flags & 3u;
+    last_tile_size = (flags >> 2) & 0x3FFFFu;
+    uint32_t reserved = (flags >> 20) & 0xFFFu;
+    if (reserved != 0) return false;
+    tile_size = 32768u << idx;
+    if (last_tile_size > tile_size) return false;
+    if (num_tiles == 0) {
+        if (last_tile_size != 0) return false;
+        uncompressed_size = 0;
+        return true;
+    }
+    size_t hdr_bytes = 8u + (size_t)num_tiles * 4u;
+    if (hdr_bytes > src_size) return false;
+    size_t full_tiles = (size_t)(num_tiles - 1u);
+    size_t tail = last_tile_size ? (size_t)last_tile_size : (size_t)tile_size;
+    if (full_tiles > (SIZE_MAX - tail) / tile_size) return false;
+    uncompressed_size = full_tiles * (size_t)tile_size + tail;
+    return true;
+}
+
+static inline bool compress(const uint8_t *src, size_t src_size, int32_t level,
+                            uint8_t *dst, size_t dst_cap, size_t *out_size)
+{
+    if (!out_size) return false;
+    *out_size = 0;
+    if (src_size == 0) {
+        if (!dst || dst_cap < 8u) return false;
+        dst[0] = kId;
+        dst[1] = kMagic;
+        tt_wr16_le(dst + 2, 0);
+        tt_wr32_le(dst + 4, kDefaultTileIdx);
+        *out_size = 8u;
+        return true;
+    }
+    if (!src || !dst) return false;
+    size_t ntiles = (src_size + kDefaultTileSize - 1u) / kDefaultTileSize;
+    if (ntiles > 65535u) return false;
+
+    size_t data_base = 8u + ntiles * 4u;
+    if (data_base > dst_cap) return false;
+
+    std::vector<uint32_t> offsets(ntiles, 0);
+    size_t write_pos = data_base;
+    std::vector<uint8_t> tile_buf;
+    for (size_t i = 0; i < ntiles; i++) {
+        size_t off = i * kDefaultTileSize;
+        size_t tlen = (src_size - off < kDefaultTileSize) ? (src_size - off) : kDefaultTileSize;
+        tile_buf.clear();
+        if (!compress_tile(src + off, tlen, level, tile_buf)) return false;
+        if (tile_buf.size() > dst_cap - write_pos) return false;
+        if (tile_buf.size() > UINT32_MAX) return false;
+        if (i > 0) {
+            size_t rel = write_pos - data_base;
+            if (rel > UINT32_MAX) return false;
+            offsets[i] = (uint32_t)rel;
+        }
+        if (i + 1 == ntiles) offsets[0] = (uint32_t)tile_buf.size();
+        memcpy(dst + write_pos, tile_buf.data(), tile_buf.size());
+        write_pos += tile_buf.size();
+    }
+
+    uint32_t last_sz = (uint32_t)(src_size % kDefaultTileSize);
+    uint32_t flags = kDefaultTileIdx | (last_sz << 2);
+    dst[0] = kId;
+    dst[1] = kMagic;
+    tt_wr16_le(dst + 2, (uint16_t)ntiles);
+    tt_wr32_le(dst + 4, flags);
+    for (size_t i = 0; i < ntiles; i++) tt_wr32_le(dst + 8u + i * 4u, offsets[i]);
+    *out_size = write_pos;
+    return true;
+}
+
+struct MtTileJob {
+    const uint8_t *src_data;
+    size_t data_size;
+    const uint32_t *offsets;
+    uint16_t num_tiles;
+    uint32_t tile_size;
+    uint32_t last_tile_size;
+    uint8_t *dst;
+    uint32_t first_tile;
+    uint32_t end_tile;
+    bool ok;
+};
+
+static inline void *mt_tile_worker(void *arg)
+{
+    MtTileJob *j = (MtTileJob *)arg;
+    j->ok = true;
+    for (uint32_t i = j->first_tile; i < j->end_tile; i++) {
+        size_t t_start = (i == 0) ? 0u : (size_t)j->offsets[i];
+        size_t t_len = (i + 1u < j->num_tiles) ? ((size_t)j->offsets[i + 1u] - t_start) : (size_t)j->offsets[0];
+        size_t u_len = (i + 1u < j->num_tiles) ? (size_t)j->tile_size
+                                               : (j->last_tile_size ? (size_t)j->last_tile_size : (size_t)j->tile_size);
+        if (!decompress_tile(j->src_data + t_start, t_len, j->dst + (size_t)i * j->tile_size, u_len)) {
+            j->ok = false;
+            return nullptr;
+        }
+    }
+    return nullptr;
+}
+
+static inline bool decompress(const uint8_t *src, size_t src_size,
+                              uint8_t *dst, size_t dst_cap, size_t *out_size,
+                              uint32_t max_threads = 1)
+{
+    if (out_size) *out_size = 0;
+    uint16_t num_tiles = 0;
+    uint32_t tile_size = 0, last_tile_size = 0;
+    size_t uncomp_size = 0;
+    if (!parse_header(src, src_size, num_tiles, tile_size, last_tile_size, uncomp_size)) return false;
+    if (uncomp_size > dst_cap) return false;
+    if (num_tiles == 0) {
+        if (out_size) *out_size = 0;
+        return true;
+    }
+    if (!dst) return false;
+
+    size_t data_base = 8u + (size_t)num_tiles * 4u;
+    size_t data_size = src_size - data_base;
+    std::vector<uint32_t> offsets(num_tiles);
+    for (uint32_t i = 0; i < num_tiles; i++) offsets[i] = tt_rd32_le(src + 8u + (size_t)i * 4u);
+
+    /* Validate all tile boundaries up front (overflow-safe) */
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        size_t t_start = (i == 0) ? 0u : (size_t)offsets[i];
+        if (t_start > data_size) return false;
+        size_t t_len = 0;
+        if (i + 1u < num_tiles) {
+            if ((size_t)offsets[i + 1u] < t_start || (size_t)offsets[i + 1u] > data_size) return false;
+            t_len = (size_t)offsets[i + 1u] - t_start;
+        } else {
+            t_len = (size_t)offsets[0];
+            if (t_len > data_size - t_start) return false;
+        }
+        if (t_len == 0) return false;
+    }
+
+    const uint8_t *src_data = src + data_base;
+    uint32_t nthreads = (max_threads > 1u && num_tiles >= 8u) ? (max_threads > 4u ? 4u : max_threads) : 1u;
+    if (nthreads <= 1u) {
+        MtTileJob j = { src_data, data_size, offsets.data(), num_tiles, tile_size, last_tile_size, dst, 0, num_tiles, true };
+        mt_tile_worker(&j);
+        if (!j.ok) return false;
+    } else {
+        MtTileJob jobs[4];
+        pthread_t ths[4];
+        bool started[4] = {};
+        uint32_t per = (num_tiles + nthreads - 1u) / nthreads;
+        uint32_t actual = 0;
+        for (uint32_t t = 0; t < nthreads; t++) {
+            uint32_t lo = t * per;
+            if (lo >= num_tiles) break;
+            uint32_t hi = (lo + per < num_tiles) ? (lo + per) : num_tiles;
+            jobs[t] = { src_data, data_size, offsets.data(), num_tiles, tile_size, last_tile_size, dst, lo, hi, false };
+            actual++;
+        }
+        for (uint32_t t = 1; t < actual; t++) {
+            if (pthread_create(&ths[t], nullptr, mt_tile_worker, &jobs[t]) == 0) started[t] = true;
+            else mt_tile_worker(&jobs[t]);
+        }
+        mt_tile_worker(&jobs[0]);
+        for (uint32_t t = 1; t < actual; t++) if (started[t]) pthread_join(ths[t], nullptr);
+        for (uint32_t t = 0; t < actual; t++) if (!jobs[t].ok) return false;
+    }
+    if (out_size) *out_size = uncomp_size;
+    return true;
+}
+
+} // namespace tt_gdeflate

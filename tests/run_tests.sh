@@ -3306,6 +3306,8 @@ run "test_p4_peripherals_1440 evdev (Phase 4: XInput/DirectInput/winmm_joy Steam
   echo "TEST_P4_PERIPHERALS_1440 EVDEV ALL OK"
 '
 run "test_p5b2_cups_devchange_1440 (Phase 5 Wave 5B2: CUPS printing bridge & winspool probing, RegisterDeviceNotificationA/W & WM_DEVICECHANGE removable volume hot-plug)" "TEST_P5B2_CUPS_DEVCHANGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_p5b2_cups_devchange_1440.exe
+run "test_p6c_dstorage_1440 (Phase 6C: DirectStorage 1.2+ dstorage/dstoragecore, batched io_uring + pread fallback, GDeflate, custom decomp & D3D12 upload)" "TEST_P6C_DSTORAGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p6c_dstorage_1440.exe
+run "test_p6c_dstorage_1440_pread (Phase 6C: DirectStorage pread fallback with TITANIA_IO_URING=0)" "TEST_P6C_DSTORAGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_IO_URING=0 TITANIA_STRICT=1 ../titania test_p6c_dstorage_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
