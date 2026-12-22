@@ -14,6 +14,7 @@
 #include <new>
 #include <pthread.h>
 #include <strings.h>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -121,9 +122,10 @@ struct IHTMLXDomainRequestFactory_x : IDispatch {
 class SimpleDispTypeInfo final : public ::ITypeInfo {
     LONG refs_ = 1;
     GUID diid_;
+    bool coclass_ = false;
     ~SimpleDispTypeInfo() = default;
 public:
-    explicit SimpleDispTypeInfo(const GUID &diid) : diid_(diid) {}
+    SimpleDispTypeInfo(const GUID &diid, bool coclass) : diid_(diid), coclass_(coclass) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE;
@@ -148,7 +150,7 @@ public:
         auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
         if (!ta) return E_OUTOFMEMORY;
         ta->guid = diid_;
-        ta->typekind = 4; /* TKIND_DISPATCH */
+        ta->typekind = coclass_ ? 5 : 4; /* TKIND_COCLASS vs TKIND_DISPATCH */
         *pp = ta;
         return S_OK;
     }
@@ -177,11 +179,11 @@ public:
     void WINAPI ReleaseVarDesc(VARDESC *) override {}
 };
 
-HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out)
+HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    auto *ti = new (std::nothrow) SimpleDispTypeInfo(diid);
+    auto *ti = new (std::nothrow) SimpleDispTypeInfo(diid, coclass);
     if (!ti) return E_OUTOFMEMORY;
     *out = ti;
     return S_OK;
@@ -193,6 +195,7 @@ enum : UINT {
     WM_MSHTML_DOC_READY = 0x0400 + 0x61,
     WM_MSHTML_XHR_STATE = 0x0400 + 0x62,
     WM_MSHTML_XDR_DONE  = 0x0400 + 0x63,
+    WM_MSHTML_UPDATE_UI = 0x0400 + 0x64,
 };
 
 struct MSG_x {
@@ -216,6 +219,47 @@ static void release_xdr_obj(HtmlXdrObj *x);
 static pthread_once_t g_mshtml_wnd_once = PTHREAD_ONCE_INIT;
 static pthread_key_t  g_mshtml_wnd_key;
 static bool           g_mshtml_wnd_key_ok = false;
+
+/* Weak-token registry for WM_MSHTML_DOC_READY so queued async notifications never pin HtmlDocumentObj alive. */
+static pthread_mutex_t g_doc_reg_mu = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t g_doc_next_token = 1;
+static std::unordered_map<uintptr_t, IMshtmlDocumentHost *> &doc_host_registry()
+{
+    static auto *m = new std::unordered_map<uintptr_t, IMshtmlDocumentHost *>();
+    return *m;
+}
+
+uintptr_t tt_mshtml_register_doc_host(IMshtmlDocumentHost *host)
+{
+    if (!host) return 0;
+    pthread_mutex_lock(&g_doc_reg_mu);
+    uintptr_t tok = g_doc_next_token++;
+    if (tok == 0) tok = g_doc_next_token++;
+    doc_host_registry()[tok] = host;
+    pthread_mutex_unlock(&g_doc_reg_mu);
+    return tok;
+}
+
+void tt_mshtml_unregister_doc_host(uintptr_t token)
+{
+    if (!token) return;
+    pthread_mutex_lock(&g_doc_reg_mu);
+    doc_host_registry().erase(token);
+    pthread_mutex_unlock(&g_doc_reg_mu);
+}
+
+static IMshtmlDocumentHost *acquire_live_doc_host(uintptr_t token)
+{
+    if (!token) return nullptr;
+    IMshtmlDocumentHost *host = nullptr;
+    pthread_mutex_lock(&g_doc_reg_mu);
+    auto &reg = doc_host_registry();
+    auto it = reg.find(token);
+    if (it != reg.end() && it->second && it->second->host_try_addref())
+        host = it->second;
+    pthread_mutex_unlock(&g_doc_reg_mu);
+    return host;
+}
 
 static void init_mshtml_wnd_key()
 {
@@ -246,7 +290,7 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             while (peek(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_XDR_DONE, 1 /* PM_REMOVE */)) {
                 if (!m.lParam) continue;
                 if (m.message == WM_MSHTML_DOC_READY)
-                    reinterpret_cast<IMshtmlDocumentHost *>(m.lParam)->host_release();
+                    continue; /* weak token, no COM ref held */
                 else if (m.message == WM_MSHTML_XHR_STATE)
                     release_xhr_obj(reinterpret_cast<HtmlXhrObj *>(m.lParam));
                 else if (m.message == WM_MSHTML_XDR_DONE)
@@ -256,9 +300,17 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     if (msg == WM_MSHTML_DOC_READY && lp) {
-        auto *host = reinterpret_cast<IMshtmlDocumentHost *>(lp);
-        host->host_fire_readystate_notify();
-        host->host_release();
+        if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
+            host->host_fire_readystate_notify();
+            host->host_release();
+        }
+        return 0;
+    }
+    if (msg == WM_MSHTML_UPDATE_UI && lp) {
+        if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
+            host->host_fire_update_ui(wp);
+            host->host_release();
+        }
         return 0;
     }
     if (msg == WM_MSHTML_XHR_STATE && lp) {
@@ -286,13 +338,17 @@ static HWND mshtml_thread_window()
     if (cur && is_window && is_window(cur)) return cur;
 
     static const WCHAR kCls[] = { 'T','T','M','S','H','T','M','L','A','S','Y','N','C', 0 };
+    static const WCHAR kHiddenCls[] = { 'I','n','t','e','r','n','e','t',' ','E','x','p','l','o','r','e','r','_','H','i','d','d','e','n', 0 };
     struct WNDCLASSW_x { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
     typedef WORD (WINAPI *reg_fn)(const WNDCLASSW_x *);
     typedef HWND (WINAPI *create_fn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    typedef HWND (WINAPI *find_fn)(const WCHAR *, const WCHAR *);
     static void *reg_slot_;
     static void *create_slot_;
+    static void *find_slot_;
     reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
     create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
+    find_fn const find = (find_fn)tt_cached_builtin(&find_slot_, "user32", "FindWindowW");
     if (!reg || !create) return nullptr;
 
     static bool mod_loaded = false;
@@ -304,19 +360,59 @@ static HWND mshtml_thread_window()
     wc.proc = (void *)mshtml_msg_wndproc;
     wc.name = kCls;
     reg(&wc);
-    HWND w = create(0, kCls, kCls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    /* Also ensure Win11 Trident's top-level "Internet Explorer_Hidden" window exists (htmldoc:6025) */
+    if (!find || !find(kHiddenCls, nullptr)) {
+        WNDCLASSW_x hwc = {};
+        hwc.proc = (void *)mshtml_msg_wndproc;
+        hwc.name = kHiddenCls;
+        reg(&hwc);
+        create(0, kHiddenCls, kHiddenCls, 0, 0, 0, 0, 0, nullptr, nullptr, nullptr, nullptr);
+    }
+    HWND w = create(0, kCls, kCls, 0, 0, 0, 0, 0, (HWND)(intptr_t)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
     set_thread_mshtml_wnd(w);
     return w;
 }
 
-void tt_mshtml_post_doc_ready(IMshtmlDocumentHost *host)
+void tt_mshtml_post_doc_ready(uintptr_t token)
 {
-    if (!host) return;
+    if (!token) return;
     HWND w = mshtml_thread_window();
     if (!w) return;
-    host->host_addref();
-    if (!tt_post_native(w, WM_MSHTML_DOC_READY, 0, (LPARAM)host))
-        host->host_release();
+    tt_post_native(w, WM_MSHTML_DOC_READY, 0, (LPARAM)token);
+}
+
+HWND tt_mshtml_create_server_hwnd(HWND parent)
+{
+    static const WCHAR kSrvCls[] = { 'I','n','t','e','r','n','e','t',' ','E','x','p','l','o','r','e','r','_','S','e','r','v','e','r', 0 };
+    struct WNDCLASSW_x { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
+    typedef WORD (WINAPI *reg_fn)(const WNDCLASSW_x *);
+    typedef HWND (WINAPI *create_fn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    static void *reg_slot_;
+    static void *create_slot_;
+    reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
+    create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
+    if (!reg || !create) return nullptr;
+    WNDCLASSW_x wc = {};
+    wc.proc = (void *)mshtml_msg_wndproc;
+    wc.name = kSrvCls;
+    reg(&wc);
+    DWORD style = parent ? 0x40000000u /* WS_CHILD */ : 0u;
+    return create(0, kSrvCls, kSrvCls, style, 0, 0, 100, 100, parent, nullptr, nullptr, nullptr);
+}
+
+void tt_mshtml_destroy_server_hwnd(HWND hwnd)
+{
+    if (!hwnd) return;
+    typedef BOOL (WINAPI *destroy_fn)(HWND);
+    static void *destroy_slot_;
+    destroy_fn const fn = (destroy_fn)tt_cached_builtin(&destroy_slot_, "user32", "DestroyWindow");
+    if (fn) fn(hwnd);
+}
+
+void tt_mshtml_post_update_ui(HWND hwnd, uintptr_t token, WPARAM kind)
+{
+    if (!hwnd || !token) return;
+    tt_post_native(hwnd, WM_MSHTML_UPDATE_UI, kind, (LPARAM)token);
 }
 
 /* ================================================================== Helpers */
