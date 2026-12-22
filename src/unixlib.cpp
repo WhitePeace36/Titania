@@ -290,9 +290,14 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
     switch (cls) {
     case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
         if (!buf || len < sizeof(UINT64)) return ST_INFO_LENGTH_MISMATCH;
-        tt::ScopedLock l(libs_lock);
-        const unixlib_entry_t *f = lib_for_module(addr);
+        const unixlib_entry_t *f = nullptr;
+        {
+            tt::ScopedLock l(libs_lock);
+            f = lib_for_module(addr);
+        }
         if (!f) return ST_DLL_NOT_FOUND;
+        if (!tt_probe_write_range(buf, sizeof(UINT64), &pst)) return pst;
+        if (ret && !tt_probe_write_range(ret, sizeof(SIZE_T), &pst)) return pst;
         UINT64 h = (UINT64)(ULONG_PTR)f;
         memcpy(buf, &h, sizeof h);
         if (ret) { SIZE_T r = sizeof(UINT64); memcpy(ret, &r, sizeof r); }
@@ -309,23 +314,34 @@ NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE
         memcpy(wbuf.data(), us.Buffer, ulen);
         std::string n;
         n.reserve(wbuf.size() + 3);
-        for (WCHAR ch : wbuf) n += (char)(ch < 0x80 ? ch : '_');
+        for (WCHAR ch : wbuf) {
+            if (!ch) return ST_INVALID_PARAMETER;
+            n += (char)(ch < 0x80 ? ch : '_');
+        }
         if (n.empty() || n == "." || n == ".." || n.find('/') != std::string::npos || n.find('\\') != std::string::npos)
             return ST_INVALID_PARAMETER;
         if (n.size() < 3 || n.compare(n.size() - 3, 3, ".so")) n += ".so";
-        tt::ScopedLock l(libs_lock);
-        for (auto &d : unix_dirs()) {
-            std::string p = d + "/" + n;
-            if (!exists(p)) continue;
-            const unixlib_entry_t *f = load_lib(p);
-            if (!f) return ST_DLL_NOT_FOUND;
-            UINT64 out[2] = { 0, (UINT64)(ULONG_PTR)f };
-            for (auto &lib : libs) if (lib.funcs == f) { out[0] = (UINT64)(ULONG_PTR)lib.so; break; }
-            memcpy(buf, out, len);
-            if (ret) memcpy(ret, &len, sizeof len);
-            return ST_SUCCESS;
+        UINT64 out[2] = { 0, 0 };
+        bool found = false;
+        {
+            tt::ScopedLock l(libs_lock);
+            for (auto &d : unix_dirs()) {
+                std::string p = d + "/" + n;
+                if (!exists(p)) continue;
+                const unixlib_entry_t *f = load_lib(p);
+                if (!f) return ST_DLL_NOT_FOUND;
+                out[1] = (UINT64)(ULONG_PTR)f;
+                for (auto &lib : libs) if (lib.funcs == f) { out[0] = (UINT64)(ULONG_PTR)lib.so; break; }
+                found = true;
+                break;
+            }
         }
-        return ST_DLL_NOT_FOUND;
+        if (!found) return ST_DLL_NOT_FOUND;
+        if (!tt_probe_write_range(buf, len, &pst)) return pst;
+        if (ret && !tt_probe_write_range(ret, sizeof(SIZE_T), &pst)) return pst;
+        memcpy(buf, out, len);
+        if (ret) memcpy(ret, &len, sizeof len);
+        return ST_SUCCESS;
     }
     case 1004: {                                                   /* MemoryWineUnloadUnixLib: addr points at the module id */
         if (!addr) return ST_INVALID_PARAMETER;

@@ -131,6 +131,16 @@ static void test_guest_pointer_probing(void)
     CHECK(qvm(GetCurrentProcess(), &odd_us, 1002, out2, sizeof out2, NULL) == ST_INVALID_PARAMETER);
     USTR dotdot = { 4, 6, (WCHAR *)L".." };
     CHECK(qvm(GetCurrentProcess(), &dotdot, 1002, out2, sizeof out2, NULL) == ST_INVALID_PARAMETER);
+    /* Embedded NULs must never truncate path or bypass .so / dot-segment checks */
+    static const WCHAR nul_so[] = { 'f', 'o', 'o', 0, '.', 's', 'o' };
+    static const WCHAR nul_dotdot[] = { '.', '.', 0, 'x' };
+    static const WCHAR nul_trail[] = { 'x', '.', 's', 'o', 0 };
+    USTR us_nul1 = { (USHORT)sizeof nul_so, (USHORT)sizeof nul_so, (WCHAR *)nul_so };
+    USTR us_nul2 = { (USHORT)sizeof nul_dotdot, (USHORT)sizeof nul_dotdot, (WCHAR *)nul_dotdot };
+    USTR us_nul3 = { (USHORT)sizeof nul_trail, (USHORT)sizeof nul_trail, (WCHAR *)nul_trail };
+    CHECK(qvm(GetCurrentProcess(), &us_nul1, 1002, out2, sizeof out2, NULL) == ST_INVALID_PARAMETER);
+    CHECK(qvm(GetCurrentProcess(), &us_nul2, 1002, out2, sizeof out2, NULL) == ST_INVALID_PARAMETER);
+    CHECK(qvm(GetCurrentProcess(), &us_nul3, 1002, out2, sizeof out2, NULL) == ST_INVALID_PARAMETER);
     CHECK(qvm(GetCurrentProcess(), bad, 1004, NULL, 0, NULL) == ST_ACCESS_VIOLATION);
 
     /* __wine_unix_call: bogus / unregistered / stack handles must never dereference or jump */
@@ -172,6 +182,29 @@ static void test_guest_pointer_probing(void)
     CHECK(u16to8(ctmp, sizeof ctmp, (ULONG *)bad, L"abc", 6) == ST_ACCESS_VIOLATION);
     CHECK(u16to8(ctmp, sizeof ctmp, &r, (const WCHAR *)bad, 6) == ST_ACCESS_VIOLATION);
     CHECK(u16to8((char *)bad, 8, &r, L"abc", 6) == ST_ACCESS_VIOLATION);
+    /* Zero-length input with bad non-NULL destination writes 0 bytes and succeeds (Win11 parity) */
+    r = 99;
+    CHECK(u8to16((WCHAR *)bad, 64, &r, "abc", 0) == ST_SUCCESS && r == 0);
+    r = 99;
+    CHECK(u16to8((char *)bad, 64, &r, L"abc", 0) == ST_SUCCESS && r == 0);
+    /* Page-end small buffer with oversized caller-declared capacity must probe only actual bytes written */
+    BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(pg != NULL);
+    if (pg) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+        WCHAR *w_end = (WCHAR *)(pg + 4096 - 6);
+        r = 0;
+        CHECK(u8to16(w_end, 0x7FFFFFFFu, &r, "abc", 3) == ST_SUCCESS && r == 6 &&
+              w_end[0] == 'a' && w_end[1] == 'b' && w_end[2] == 'c');
+        /* Only 2 bytes available before PAGE_NOACCESS while 6 bytes are needed -> STATUS_ACCESS_VIOLATION */
+        CHECK(u8to16((WCHAR *)(pg + 4096 - 2), 65536u, &r, "abc", 3) == ST_ACCESS_VIOLATION);
+        char *c_end = (char *)(pg + 4096 - 3);
+        r = 0;
+        CHECK(u16to8(c_end, 0x7FFFFFFFu, &r, L"abc", 6) == ST_SUCCESS && r == 3 && !memcmp(c_end, "abc", 3));
+        CHECK(u16to8((char *)(pg + 4096 - 1), 65536u, &r, L"abc", 6) == ST_ACCESS_VIOLATION);
+        VirtualFree(pg, 0, MEM_RELEASE);
+    }
 }
 
 /* ---- Child modes ---- */

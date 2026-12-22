@@ -433,7 +433,13 @@ static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const 
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(r, sizeof(ULONG), &pst)) return pst;
     if (sl && !tt_probe_read_range(s, sl, &pst)) return pst;
-    if (d && db && !tt_probe_write_range(d, db, &pst)) return pst;
+    if (d && db >= 2) {
+        ULONG need = 0;
+        utf8_to_utf16(nullptr, 0, &need, s, sl);
+        ULONG cap_bytes = db & ~1u;
+        ULONG wlen = need < cap_bytes ? need : cap_bytes;
+        if (wlen && !tt_probe_write_range(d, wlen, &pst)) return pst;
+    }
     ULONG out = 0;
     NTSTATUS st = utf8_to_utf16(d, db, &out, s, sl);
     memcpy(r, &out, sizeof out);
@@ -447,7 +453,12 @@ static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const W
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(r, sizeof(ULONG), &pst)) return pst;
     if (sb && !tt_probe_read_range(s, sb, &pst)) return pst;
-    if (d && dl && !tt_probe_write_range(d, dl, &pst)) return pst;
+    if (d && dl) {
+        ULONG need = 0;
+        utf16_to_utf8(nullptr, 0, &need, s, sb);
+        ULONG wlen = need < dl ? need : dl;
+        if (wlen && !tt_probe_write_range(d, wlen, &pst)) return pst;
+    }
     ULONG out = 0;
     NTSTATUS st = utf16_to_utf8(d, dl, &out, s, sb);
     memcpy(r, &out, sizeof out);
