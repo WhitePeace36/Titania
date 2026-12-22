@@ -8633,3 +8633,11 @@ src/seh_host_unwind.cpp               ^test_perf_storm_seh_vm_1440\b
 src/ntdll_vm.cpp                      ^test_perf_storm_seh_vm_1440\b
 src/kernel32_vm.cpp                   ^test_perf_storm_seh_vm_1440\b
 tests/test_perf_storm_seh_vm_1440.c   ^test_perf_storm_seh_vm_1440\b
+src/sync.cpp                   ^test_perf_storm_sync_ipc_1440\b
+src/rtl_sync.cpp               ^test_perf_storm_sync_ipc_1440\b
+src/iocp.cpp                   ^test_perf_storm_sync_ipc_1440\b
+src/ntdll.cpp                  ^test_perf_storm_sync_ipc_1440\b
+src/ntdll_sysinfo.cpp          ^test_perf_storm_sync_ipc_1440\b
+src/ntdll_thread.cpp           ^test_perf_storm_sync_ipc_1440\b
+src/ntdll_obj.cpp              ^test_perf_storm_sync_ipc_1440\b
+tests/test_perf_storm_sync_ipc_1440.c ^test_perf_storm_sync_ipc_1440\b

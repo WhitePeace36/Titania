@@ -3541,6 +3541,7 @@ run "test_veh_fastpath_1440 (Wave 1440: Aion 2 SEH/VEH lock-free RCU snapshot, F
 run "test_wwm_layered_clickthrough_1440 (WWM DuiShadowWnd WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 click-through parity)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
 run "test_ww_dup_access_1440 (Wuthering Waves / Chromium WebView2 ObDuplicateObject ValidAccessMask masking, cross-process restricted-token dup & reserved-bit/widening parity)" "TEST_WW_DUP_ACCESS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_dup_access_1440.exe
 run "test_perf_storm_seh_vm_1440 (Wave 1440: Performance Storm Benchmark Suite 1 — SEH/VEH & Virtual Memory 1T/8T)" "TEST_PERF_STORM_SEH_VM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_seh_vm_1440.exe
+run "test_perf_storm_sync_ipc_1440 (Perf Storm Suite 2: sync, wait, WFMO64, SRW/CS, IOCP, handle dup/close, NtQueryInfo & clocks 1T/8T)" "TEST_PERF_STORM_SYNC_IPC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_sync_ipc_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
