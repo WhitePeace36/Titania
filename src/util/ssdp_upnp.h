@@ -141,6 +141,30 @@ static inline std::string tt_upnp_xml_unescape(std::string_view s)
     return out;
 }
 
+static inline bool tt_upnp_is_xml_ncname(std::string_view s)
+{
+    if (s.empty() || s.size() > 128) return false;
+    unsigned char c0 = (unsigned char)s[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) return false;
+    for (size_t i = 1; i < s.size(); i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.'))
+            return false;
+    }
+    return true;
+}
+
+static inline bool tt_upnp_is_safe_service_type(std::string_view s)
+{
+    if (s.empty() || s.size() > 256) return false;
+    for (unsigned char c : s) {
+        if (c <= 0x20u || c >= 0x7Fu || c == '"' || c == '\'' || c == '<' || c == '>' || c == '#' || c == '&')
+            return false;
+    }
+    return true;
+}
+
 /* Strict http://host[:port][/path] parser rejecting control chars, spaces, userinfo, and bad ports. */
 static inline bool tt_upnp_parse_http_url(std::string_view url, tt_upnp_url &out)
 {
@@ -152,6 +176,8 @@ static inline bool tt_upnp_parse_http_url(std::string_view url, tt_upnp_url &out
     }
     if (!tt_ascii_ieq(url.substr(0, 7), "http://")) return false;
     std::string_view rest = url.substr(7);
+    size_t frag = rest.find('#');
+    if (frag != std::string_view::npos) rest = rest.substr(0, frag);
     size_t slash = rest.find('/');
     std::string_view auth = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
     std::string_view path = (slash == std::string_view::npos) ? std::string_view("/") : rest.substr(slash);
@@ -189,17 +215,29 @@ static inline bool tt_upnp_resolve_rel_url(const tt_upnp_url &base, std::string_
 {
     rel = tt_upnp_trim(rel);
     if (rel.empty() || rel.size() > 1024) return false;
-    if (rel.size() >= 7 && tt_ascii_ieq(rel.substr(0, 7), "http://"))
-        return tt_upnp_parse_http_url(rel, out);
     for (unsigned char c : rel) {
         if (c <= 0x20u || c >= 0x7Fu) return false;
     }
+    if (rel.size() >= 7 && tt_ascii_ieq(rel.substr(0, 7), "http://"))
+        return tt_upnp_parse_http_url(rel, out);
+    /* Reject protocol-relative //host/... and any non-http scheme (https:, file:, etc.). */
+    if (rel.size() >= 2 && rel[0] == '/' && rel[1] == '/') return false;
+    size_t frag = rel.find('#');
+    if (frag != std::string_view::npos) rel = rel.substr(0, frag);
+    if (rel.empty()) return false;
+    size_t first_sep = rel.find_first_of("/?");
+    size_t colon = rel.find(':');
+    if (colon != std::string_view::npos && (first_sep == std::string_view::npos || colon < first_sep))
+        return false;
     out = base;
     if (rel.front() == '/') {
         out.path = std::string(rel);
     } else {
-        size_t sl = base.path.rfind('/');
-        std::string dir = (sl == std::string::npos) ? "/" : base.path.substr(0, sl + 1);
+        std::string_view bp = base.path;
+        size_t q = bp.find('?');
+        if (q != std::string_view::npos) bp = bp.substr(0, q);
+        size_t sl = bp.rfind('/');
+        std::string dir = (sl == std::string_view::npos) ? "/" : std::string(bp.substr(0, sl + 1));
         out.path = dir + std::string(rel);
     }
     return true;
@@ -329,6 +367,19 @@ static inline void tt_ssdp_msearch(const std::vector<std::string> &targets, int 
     close(fd);
 }
 
+static inline bool tt_upnp_is_allowed_ipv4(uint32_t ip_host_order, bool test_mode)
+{
+    uint32_t a = (ip_host_order >> 24) & 0xFFu;
+    uint32_t b = (ip_host_order >> 16) & 0xFFu;
+    if (test_mode) return a == 127u; /* loopback-only under TITANIA_TEST_HOOKS=1 */
+    /* Normal LAN UPnP: private RFC 1918 or link-local (excluding cloud metadata 169.254.169.254). */
+    if (a == 10u) return true;
+    if (a == 172u && b >= 16u && b <= 31u) return true;
+    if (a == 192u && b == 168u) return true;
+    if (a == 169u && b == 254u && ip_host_order != 0xA9FEA9FEu) return true;
+    return false;
+}
+
 static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *method,
                                          const std::string &extra_headers, const std::string &req_body,
                                          int timeout_ms, int &http_status, std::string &resp_body)
@@ -337,17 +388,13 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
     resp_body.clear();
     if (!tt_ssdp_is_safe_token(url.host, 253) || !tt_ssdp_is_safe_token(url.path, 1024)) return false;
 
+    /* Numeric IPv4 literals only: never block in getaddrinfo() and block SSRF to non-LAN/metadata targets. */
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(url.port);
-    if (inet_pton(AF_INET, url.host.c_str(), &sa.sin_addr) != 1) {
-        addrinfo hints{}, *res = nullptr;
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        if (getaddrinfo(url.host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
-        sa.sin_addr = ((const sockaddr_in *)res->ai_addr)->sin_addr;
-        freeaddrinfo(res);
-    }
+    if (inet_pton(AF_INET, url.host.c_str(), &sa.sin_addr) != 1) return false;
+    if (!tt_upnp_is_allowed_ipv4(ntohl(sa.sin_addr.s_addr), tt_upnp_test_ssdp_port() != 0))
+        return false;
 
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP);
     if (fd < 0) return false;
@@ -469,7 +516,8 @@ static inline bool tt_upnp_http_exchange(const tt_upnp_url &url, const char *met
 
 /* Case-insensitive, namespace-prefix-tolerant XML element extractor (for UPnP description & SOAP). */
 static inline bool tt_upnp_xml_find_tag(std::string_view xml, std::string_view local_tag,
-                                        size_t start_pos, std::string &content_out, size_t *next_pos_out = nullptr)
+                                        size_t start_pos, std::string &content_out, size_t *next_pos_out = nullptr,
+                                        bool unescape = true)
 {
     size_t pos = start_pos;
     while (pos < xml.size()) {
@@ -505,7 +553,8 @@ static inline bool tt_upnp_xml_find_tag(std::string_view xml, std::string_view l
             size_t ccol = cname.rfind(':');
             if (ccol != std::string_view::npos) cname = cname.substr(ccol + 1);
             if (tt_ascii_ieq(cname, local_tag)) {
-                content_out = tt_upnp_xml_unescape(tt_upnp_trim(xml.substr(gt + 1, clt - (gt + 1))));
+                std::string_view inner = tt_upnp_trim(xml.substr(gt + 1, clt - (gt + 1)));
+                content_out = unescape ? tt_upnp_xml_unescape(inner) : std::string(inner);
                 if (next_pos_out) *next_pos_out = cgt + 1;
                 return true;
             }
@@ -549,7 +598,7 @@ static inline bool tt_upnp_fetch_device_desc(const std::string &location, tt_upn
 
     size_t pos = 0;
     std::string svc_blk;
-    while (out.services.size() < 64 && tt_upnp_xml_find_tag(xml, "service", pos, svc_blk, &pos)) {
+    while (out.services.size() < 64 && tt_upnp_xml_find_tag(xml, "service", pos, svc_blk, &pos, false)) {
         tt_upnp_service_desc s;
         tt_upnp_xml_find_tag(svc_blk, "serviceType", 0, s.service_type);
         tt_upnp_xml_find_tag(svc_blk, "serviceId", 0, s.service_id);
@@ -572,7 +621,7 @@ static inline bool tt_upnp_soap_action(const tt_upnp_url &ctrl_url, const std::s
                                        const std::string &action, const std::string &args_xml,
                                        int &http_status, std::string &resp_xml)
 {
-    if (!tt_ssdp_is_safe_token(service_type, 256) || !tt_ssdp_is_safe_token(action, 128)) return false;
+    if (!tt_upnp_is_safe_service_type(service_type) || !tt_upnp_is_xml_ncname(action)) return false;
     std::string body =
         "<?xml version=\"1.0\"?>\r\n"
         "<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "

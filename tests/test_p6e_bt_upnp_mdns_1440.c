@@ -181,6 +181,22 @@ static void test_bluetooth(void *ro_page)
     CHECK(pGRI(NULL, &ri) == ERROR_INVALID_HANDLE, "BtGRI NULL handle");
     CHECK(pGRI((HANDLE)(uintptr_t)0x1234, &ri) == ERROR_INVALID_HANDLE, "BtGRI bad handle");
 
+    /* Radio handle type safety / ABA check: an unrelated kernel Event handle must be rejected */
+    HANDLE hEv = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(hEv != NULL, "CreateEventW for radio handle type check");
+    if (hEv) {
+        CHECK(pGRI(hEv, &ri) == ERROR_INVALID_HANDLE, "BtGRI rejects non-radio kernel handle");
+        BT_DEV_SEARCH_PARAMS_ sp2; memset(&sp2, 0, sizeof(sp2));
+        sp2.dwSize = sizeof(sp2); sp2.fConn = TRUE; sp2.hRadio = hEv;
+        BT_DEV_INFO_ di2; memset(&di2, 0, sizeof(di2)); di2.dwSize = sizeof(di2);
+        CHECK(pFFD(&sp2, &di2) == NULL && GetLastError() == ERROR_INVALID_HANDLE, "BtFFD rejects non-radio hRadio");
+        CHECK(pGDI(hEv, &di2) == ERROR_INVALID_HANDLE, "BtGDI rejects non-radio hRadio");
+        CloseHandle(hEv);
+    }
+    /* phRadio == NULL must not leak or fail unexpectedly */
+    SetLastError(0);
+    CHECK(pFFR(&frp, NULL) == NULL && GetLastError() == ERROR_NO_MORE_ITEMS, "BtFFR NULL phRadio headless");
+
     /* BluetoothFindFirstDevice / NextDevice / GetDeviceInfo probing */
     BT_DEV_SEARCH_PARAMS_ sp; memset(&sp, 0, sizeof(sp));
     BT_DEV_INFO_ di; memset(&di, 0, sizeof(di));
@@ -571,7 +587,21 @@ static void test_mdns(void *ro_page)
         struct sockaddr_in *s4 = (struct sockaddr_in *)ai->ai_addr;
         CHECK(s4->sin_addr.s_addr == peer_ip && ntohs(s4->sin_port) == 27015, "ws2_32 .local IP+port match");
         freeaddrinfo(ai);
+        ai = NULL;
     }
+
+    /* Review #5: invalid numeric/out-of-range service on .local getaddrinfo must fail, never return port 0/truncated */
+    struct addrinfo nhints;
+    memset(&nhints, 0, sizeof(nhints));
+    nhints.ai_family = AF_INET;
+    nhints.ai_socktype = SOCK_DGRAM;
+    nhints.ai_flags = AI_NUMERICSERV;
+    CHECK(getaddrinfo("remotepeer.local", "notaport", &nhints, &ai) != 0 && ai == NULL,
+          "ws2_32 .local AI_NUMERICSERV non-numeric rejected");
+    CHECK(getaddrinfo("remotepeer.local", "99999", &nhints, &ai) != 0 && ai == NULL,
+          "ws2_32 .local AI_NUMERICSERV port > 65535 rejected");
+    CHECK(getaddrinfo("remotepeer.local", "no_such_svc_p6e", &hints, &ai) != 0 && ai == NULL,
+          "ws2_32 .local unknown service rejected");
 
     /* Non-existent .local lookup must return cleanly with bounded short timeout */
     DWORD qt0 = GetTickCount();
@@ -652,6 +682,24 @@ typedef struct IUPnPNATVtbl_ {
 } IUPnPNATVtbl_;
 struct IUPnPNAT_ { const IUPnPNATVtbl_ *lpVtbl; };
 
+typedef struct IUPnPService_ IUPnPService_;
+typedef struct IUPnPServiceVtbl_ {
+    HRESULT (WINAPI *QueryInterface)(IUPnPService_ *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(IUPnPService_ *);
+    ULONG   (WINAPI *Release)(IUPnPService_ *);
+    HRESULT (WINAPI *GetTypeInfoCount)(IUPnPService_ *, UINT *);
+    HRESULT (WINAPI *GetTypeInfo)(IUPnPService_ *, UINT, LCID, void **);
+    HRESULT (WINAPI *GetIDsOfNames)(IUPnPService_ *, const GUID *, LPOLESTR *, UINT, LCID, DISPID *);
+    HRESULT (WINAPI *Invoke)(IUPnPService_ *, DISPID, const GUID *, LCID, WORD, void *, VARIANT *, void *, UINT *);
+    HRESULT (WINAPI *QueryStateVariable)(IUPnPService_ *, BSTR, VARIANT *);
+    HRESULT (WINAPI *InvokeAction)(IUPnPService_ *, BSTR, VARIANT, VARIANT *, VARIANT *);
+    HRESULT (WINAPI *get_ServiceTypeIdentifier)(IUPnPService_ *, BSTR *);
+    HRESULT (WINAPI *AddCallback)(IUPnPService_ *, IUnknown *);
+    HRESULT (WINAPI *get_Id)(IUPnPService_ *, BSTR *);
+    HRESULT (WINAPI *get_LastTransportStatus)(IUPnPService_ *, LONG *);
+} IUPnPServiceVtbl_;
+struct IUPnPService_ { const IUPnPServiceVtbl_ *lpVtbl; };
+
 typedef struct IUPnPServices_ IUPnPServices_;
 typedef struct IUPnPServicesVtbl_ {
     HRESULT (WINAPI *QueryInterface)(IUPnPServices_ *, const GUID *, void **);
@@ -663,7 +711,7 @@ typedef struct IUPnPServicesVtbl_ {
     HRESULT (WINAPI *Invoke)(IUPnPServices_ *, DISPID, const GUID *, LCID, WORD, void *, VARIANT *, void *, UINT *);
     HRESULT (WINAPI *get_Count)(IUPnPServices_ *, LONG *);
     HRESULT (WINAPI *get__NewEnum)(IUPnPServices_ *, IUnknown **);
-    HRESULT (WINAPI *get_Item)(IUPnPServices_ *, BSTR, void **);
+    HRESULT (WINAPI *get_Item)(IUPnPServices_ *, BSTR, IUPnPService_ **);
 } IUPnPServicesVtbl_;
 struct IUPnPServices_ { const IUPnPServicesVtbl_ *lpVtbl; };
 
@@ -783,6 +831,24 @@ static const MockFinderCbVtbl_ g_mock_cb_vtbl = {
     mock_cb_qi, mock_cb_addref, mock_cb_release, mock_cb_added, mock_cb_removed, mock_cb_complete
 };
 
+/* Hostile IUnknown whose QueryInterface returns a non-readable vtable pointer for IUPnPDeviceFinderCallback */
+typedef struct HostileCb_ HostileCb_;
+typedef struct HostileCbVtbl_ {
+    HRESULT (WINAPI *QueryInterface)(HostileCb_ *, const GUID *, void **);
+    ULONG   (WINAPI *AddRef)(HostileCb_ *);
+    ULONG   (WINAPI *Release)(HostileCb_ *);
+} HostileCbVtbl_;
+struct HostileCb_ { const HostileCbVtbl_ *lpVtbl; void *bad_obj; };
+static HRESULT WINAPI hostile_qi(HostileCb_ *self, const GUID *riid, void **ppv)
+{
+    (void)riid;
+    *ppv = self->bad_obj;
+    return S_OK;
+}
+static ULONG WINAPI hostile_ar(HostileCb_ *self) { (void)self; return 2; }
+static ULONG WINAPI hostile_rel(HostileCb_ *self) { (void)self; return 1; }
+static const HostileCbVtbl_ g_hostile_vtbl = { hostile_qi, hostile_ar, hostile_rel };
+
 /* Loopback mock SSDP + HTTP/SOAP UPnP IGD server */
 typedef struct {
     int used;
@@ -834,10 +900,27 @@ static DWORD WINAPI mock_ssdp_thread(void *arg)
         buf[n] = '\0';
         if (strstr(buf, "M-SEARCH") == NULL) continue;
         char resp[1024];
-        int rn = snprintf(resp, sizeof(resp),
+        int rn = 0;
+        if (strstr(buf, "ST: urn:titania:ssrf-test")) {
+            /* Spoofed metadata IP & hostname LOCATIONs: must be rejected immediately with 0 DNS stall */
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 200 OK\r\n"
+                "LOCATION: http://169.254.169.254/latest/meta-data\r\n"
+                "ST: urn:titania:ssrf-test\r\n"
+                "USN: uuid:ssrf-meta-1440::urn:titania:ssrf-test\r\n\r\n");
+            sendto(st->udp_sock, resp, rn, 0, (struct sockaddr *)&from, flen);
+            rn = snprintf(resp, sizeof(resp),
+                "HTTP/1.1 200 OK\r\n"
+                "LOCATION: http://nonexistent.invalid/igd.xml\r\n"
+                "ST: urn:titania:ssrf-test\r\n"
+                "USN: uuid:ssrf-host-1440::urn:titania:ssrf-test\r\n\r\n");
+            sendto(st->udp_sock, resp, rn, 0, (struct sockaddr *)&from, flen);
+            continue;
+        }
+        rn = snprintf(resp, sizeof(resp),
             "HTTP/1.1 200 OK\r\n"
             "CACHE-CONTROL: max-age=120\r\n"
-            "LOCATION: http://127.0.0.1:%u/igd.xml\r\n"
+            "LOCATION: http://127.0.0.1:%u/igd.xml#frag\r\n"
             "SERVER: TitaniaMockIGD/1.0 UPnP/1.1\r\n"
             "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n"
             "USN: uuid:titania-mock-igd-1440::urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n",
@@ -875,7 +958,7 @@ static DWORD WINAPI mock_http_thread(void *arg)
         }
         char body[4096];
         int code = 200;
-        if (strncmp(req, "GET /igd.xml", 12) == 0) {
+        if (strncmp(req, "GET /igd.xml ", 13) == 0) {
             snprintf(body, sizeof(body),
                 "<?xml version=\"1.0\"?>"
                 "<root xmlns=\"urn:schemas-upnp-org:device-1-0\">"
@@ -888,7 +971,7 @@ static DWORD WINAPI mock_http_thread(void *arg)
                 "<serviceList><service>"
                 "<serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType>"
                 "<serviceId>urn:upnp-org:serviceId:WANIPConn1</serviceId>"
-                "<controlURL>/ctl/IPConn</controlURL>"
+                "<controlURL>/ctl/IPConn#frag</controlURL>"
                 "<eventSubURL>/evt/IPConn</eventSubURL>"
                 "<SCPDURL>/scpd.xml</SCPDURL>"
                 "</service></serviceList>"
@@ -1088,12 +1171,70 @@ static void test_upnp_ssdp(void *ro_page)
             if (svcs) {
                 LONG scnt = 0;
                 CHECK(svcs->lpVtbl->get_Count(svcs, &scnt) == S_OK && scnt == 1, "UPnPServices count=%ld", (long)scnt);
+                /* Review #3a: SOAP XML/header injection via InvokeAction must be rejected with E_INVALIDARG */
+                BSTR bSid = SysAllocString(L"urn:upnp-org:serviceId:WANIPConn1");
+                IUPnPService_ *svc = NULL;
+                CHECK(svcs->lpVtbl->get_Item(svcs, bSid, &svc) == S_OK && svc != NULL, "UPnPServices get_Item");
+                if (svc) {
+                    VARIANT in_v, out_v, ret_v;
+                    VariantInit(&in_v); VariantInit(&out_v); VariantInit(&ret_v);
+                    const WCHAR *bad_acts[] = {
+                        L"AddPortMapping><Evil/>",
+                        L"Foo\"Bar",
+                        L"Act#Inject",
+                        L"Act With Space",
+                        L"123BadStart",
+                    };
+                    for (size_t i = 0; i < sizeof(bad_acts) / sizeof(bad_acts[0]); i++) {
+                        BSTR ba = SysAllocString(bad_acts[i]);
+                        CHECK(svc->lpVtbl->InvokeAction(svc, ba, in_v, &out_v, &ret_v) == E_INVALIDARG,
+                              "UPnPService InvokeAction rejects injected action #%u", (unsigned)i);
+                        SysFreeString(ba);
+                    }
+                    svc->lpVtbl->Release(svc);
+                }
+                SysFreeString(bSid);
                 svcs->lpVtbl->Release(svcs);
             }
             dev->lpVtbl->Release(dev);
         }
         SysFreeString(bUdn);
         devs->lpVtbl->Release(devs);
+    }
+
+    /* Review #3b: spoofed metadata/hostname LOCATIONs rejected immediately (0 DNS stall, 0 devices) */
+    {
+        BSTR bSsrf = SysAllocString(L"urn:titania:ssrf-test");
+        IUPnPDevices_ *sdevs = NULL;
+        DWORD st0 = GetTickCount();
+        CHECK(finder->lpVtbl->FindByType(finder, bSsrf, 0, &sdevs) == S_OK && sdevs != NULL, "Finder SSRF target");
+        CHECK(GetTickCount() - st0 < 1000, "Finder SSRF no DNS hang");
+        if (sdevs) {
+            LONG sc = -1;
+            CHECK(sdevs->lpVtbl->get_Count(sdevs, &sc) == S_OK && sc == 0, "Finder SSRF rejected count=%ld", (long)sc);
+            sdevs->lpVtbl->Release(sdevs);
+        }
+        SysFreeString(bSsrf);
+    }
+
+    /* Review #2: hostile QI returning unprobed callback vtable + immediate StartAsyncFind/CancelAsyncFind drain */
+    {
+        HostileCb_ hcb = { &g_hostile_vtbl, (void *)(uintptr_t)0x1000 };
+        LONG bad_id = 0;
+        CHECK(finder->lpVtbl->CreateAsyncFind(finder, bIgdType, 0, (IUnknown *)&hcb, &bad_id) == E_INVALIDARG && bad_id == 0,
+              "Finder CreateAsyncFind rejects hostile QI bad vtable");
+
+        for (int iter = 0; iter < 5; iter++) {
+            MockFinderCb_ fast_cb = { &g_mock_cb_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
+            LONG fid = 0;
+            CHECK(finder->lpVtbl->CreateAsyncFind(finder, bIgdType, 0, (IUnknown *)&fast_cb, &fid) == S_OK && fid > 0,
+                  "Finder fast-cancel CreateAsyncFind #%d", iter);
+            CHECK(finder->lpVtbl->StartAsyncFind(finder, fid) == S_OK, "Finder fast-cancel StartAsyncFind #%d", iter);
+            CHECK(finder->lpVtbl->CancelAsyncFind(finder, fid) == S_OK, "Finder fast-cancel CancelAsyncFind #%d", iter);
+            /* CancelAsyncFind must have drained the worker before returning, so fast_cb.refs is back to 1 */
+            CHECK(fast_cb.refs == 1, "Finder fast-cancel worker drained refs=%ld #%d", (long)fast_cb.refs, iter);
+            CloseHandle(fast_cb.ev_done);
+        }
     }
 
     /* 2b. IUPnPDeviceFinder CreateAsyncFind / StartAsyncFind / CancelAsyncFind */
@@ -1123,6 +1264,30 @@ static void test_upnp_ssdp(void *ro_page)
 
             CHECK(coll->lpVtbl->Add(coll, 27015, bProto, 27015, bClient, VARIANT_TRUE, bDesc, (IStaticPortMapping_ **)ro_page) == E_POINTER,
                   "SPMColl Add ro out");
+
+            /* Review #4: non-NUL-terminated BSTR 2 bytes before PAGE_NOACCESS must return E_INVALIDARG, not AV */
+            {
+                BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                if (guard) {
+                    DWORD oldp = 0;
+                    WCHAR *bad_bstr = (WCHAR *)(guard + 4096 - sizeof(WCHAR));
+                    *bad_bstr = L'U'; /* 2 readable bytes followed immediately by PAGE_NOACCESS */
+                    VirtualProtect(guard + 4096, 4096, PAGE_NOACCESS, &oldp);
+                    IStaticPortMapping_ *bpm = NULL;
+                    CHECK(coll->lpVtbl->Add(coll, 27016, (BSTR)bad_bstr, 27016, bClient, VARIANT_TRUE, bDesc, &bpm) == E_INVALIDARG,
+                          "SPMColl Add non-NUL proto near PAGE_NOACCESS");
+                    CHECK(coll->lpVtbl->Add(coll, 27016, bProto, 27016, (BSTR)bad_bstr, VARIANT_TRUE, bDesc, &bpm) == E_INVALIDARG,
+                          "SPMColl Add non-NUL client near PAGE_NOACCESS");
+                    CHECK(coll->lpVtbl->Add(coll, 27016, bProto, 27016, bClient, VARIANT_TRUE, (BSTR)bad_bstr, &bpm) == E_INVALIDARG,
+                          "SPMColl Add non-NUL desc near PAGE_NOACCESS");
+                    CHECK(coll->lpVtbl->get_Item(coll, 27015, (BSTR)bad_bstr, &bpm) == E_INVALIDARG,
+                          "SPMColl get_Item non-NUL proto near PAGE_NOACCESS");
+                    CHECK(coll->lpVtbl->Remove(coll, 27015, (BSTR)bad_bstr) == E_INVALIDARG,
+                          "SPMColl Remove non-NUL proto near PAGE_NOACCESS");
+                    VirtualFree(guard, 0, MEM_RELEASE);
+                }
+            }
+
             CHECK(coll->lpVtbl->Add(coll, 27015, bProto, 27015, bClient, VARIANT_TRUE, bDesc, &pm) == S_OK && pm != NULL,
                   "SPMColl Add SOAP round-trip");
             if (pm) {
@@ -1136,6 +1301,18 @@ static void test_upnp_ssdp(void *ro_page)
                 CHECK(pm->lpVtbl->get_Protocol(pm, &proto) == S_OK && proto && wcscmp(proto, L"UDP") == 0, "SPM Proto");
                 CHECK(pm->lpVtbl->get_InternalClient(pm, &cl) == S_OK && cl && wcscmp(cl, L"192.168.1.50") == 0, "SPM Client");
                 CHECK(pm->lpVtbl->get_Description(pm, &ds) == S_OK && ds && wcscmp(ds, L"TitaniaCoop") == 0, "SPM Desc");
+                {
+                    BYTE *g2 = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    if (g2) {
+                        DWORD op2 = 0;
+                        WCHAR *bb = (WCHAR *)(g2 + 4096 - sizeof(WCHAR));
+                        *bb = L'X';
+                        VirtualProtect(g2 + 4096, 4096, PAGE_NOACCESS, &op2);
+                        CHECK(pm->lpVtbl->EditInternalClient(pm, (BSTR)bb) == E_INVALIDARG, "SPM EditInternalClient bad BSTR");
+                        CHECK(pm->lpVtbl->EditDescription(pm, (BSTR)bb) == E_INVALIDARG, "SPM EditDescription bad BSTR");
+                        VirtualFree(g2, 0, MEM_RELEASE);
+                    }
+                }
                 if (ext_ip) SysFreeString(ext_ip);
                 if (proto) SysFreeString(proto);
                 if (cl) SysFreeString(cl);

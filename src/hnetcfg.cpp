@@ -3078,7 +3078,25 @@ public:
     }
 };
 
-/* ---- UPnP NAT (IUPnPNAT, INATEventManager, IStaticPortMapping(Collection)) ---- */
+static bool probe_bstr_opt(BSTR b, OptStr &out)
+{
+    if (!b) { out.set = false; out.val.clear(); return true; }
+    std::u16string tmp;
+    if (!tt_read_guest_wstr((const WCHAR *)b, tmp, 4096)) return false;
+    out.set = true;
+    out.val = std::move(tmp);
+    return true;
+}
+
+static bool probe_valid_proto(BSTR p, std::u16string &out)
+{
+    if (!p) return false;
+    std::u16string tmp;
+    if (!tt_read_guest_wstr((const WCHAR *)p, tmp, 32)) return false;
+    if (tmp != u"TCP" && tmp != u"UDP") return false;
+    out = std::move(tmp);
+    return true;
+}
 struct StaticPortMappingData {
     OptStr ext_ip;
     LONG ext_port = 0;
@@ -3157,8 +3175,8 @@ public:
     }
     HRESULT WINAPI EditInternalClient(BSTR client) override
     {
-        if (!client || !tt_mem_readable(client, sizeof(WCHAR)) || !*client) return E_INVALIDARG;
-        OptStr s; s.assign_bstr(client);
+        OptStr s;
+        if (!client || !probe_bstr_opt(client, s) || s.val.empty()) return E_INVALIDARG;
         StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_client = s; return tmp; });
         HRESULT hr = push_update(snap);
         if (hr >= 0) { tt::ScopedLock g(lock_); d_.int_client = std::move(s); }
@@ -3174,8 +3192,8 @@ public:
     }
     HRESULT WINAPI EditDescription(BSTR desc) override
     {
-        if (desc && !tt_mem_readable(desc, sizeof(WCHAR))) return E_INVALIDARG;
-        OptStr s; s.assign_bstr(desc);
+        OptStr s;
+        if (!probe_bstr_opt(desc, s)) return E_INVALIDARG;
         StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.description = s; return tmp; });
         HRESULT hr = push_update(snap);
         if (hr >= 0) { tt::ScopedLock g(lock_); d_.description = std::move(s); }
@@ -3196,12 +3214,6 @@ class StaticPortMappingCollection final : public tt::Com<StaticPortMappingCollec
     std::vector<StaticPortMappingData> entries_;
     tt_upnp_igd igd_;
 
-    static bool valid_proto(BSTR p)
-    {
-        if (!p || !tt_mem_readable(p, sizeof(WCHAR))) return false;
-        std::u16string s = bstr_to_u16(p);
-        return s == u"TCP" || s == u"UDP";
-    }
     std::vector<StaticPortMappingData> enumerate_live()
     {
         if (!igd_.valid) return locked(lock_, [&] { return entries_; });
@@ -3241,8 +3253,8 @@ public:
     {
         if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
         *mapping = nullptr;
-        if (port < 0 || port > 65535 || !valid_proto(protocol)) return E_INVALIDARG;
-        std::u16string proto = bstr_to_u16(protocol);
+        std::u16string proto;
+        if (port < 0 || port > 65535 || !probe_valid_proto(protocol, proto)) return E_INVALIDARG;
         StaticPortMappingData snap;
         if (igd_.valid) {
             tt_upnp_port_mapping m;
@@ -3268,8 +3280,8 @@ public:
     }
     HRESULT WINAPI Remove(LONG port, BSTR protocol) override
     {
-        if (port < 0 || port > 65535 || !valid_proto(protocol)) return E_INVALIDARG;
-        std::u16string proto = bstr_to_u16(protocol);
+        std::u16string proto;
+        if (port < 0 || port > 65535 || !probe_valid_proto(protocol, proto)) return E_INVALIDARG;
         if (igd_.valid) {
             return tt_upnp_igd_delete_port_mapping(igd_, port, tt_u16_to_utf8(proto)) ? S_OK : HR_FILE_NOT_FOUND;
         }
@@ -3284,18 +3296,20 @@ public:
     {
         if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
         *mapping = nullptr;
-        if (external <= 0 || external > 65535 || internal <= 0 || internal > 65535 || !valid_proto(protocol) ||
-            !client || !tt_mem_readable(client, sizeof(WCHAR)) || !*client)
+        std::u16string proto;
+        OptStr cl_s, desc_s;
+        if (external <= 0 || external > 65535 || internal <= 0 || internal > 65535 ||
+            !probe_valid_proto(protocol, proto) || !client || !probe_bstr_opt(client, cl_s) ||
+            cl_s.val.empty() || !probe_bstr_opt(description, desc_s))
             return E_INVALIDARG;
-        if (description && !tt_mem_readable(description, sizeof(WCHAR))) return E_INVALIDARG;
         StaticPortMappingData d;
         if (igd_.valid && !igd_.external_ip.empty()) { d.ext_ip.set = true; d.ext_ip.val = tt_utf8_to_u16(igd_.external_ip); }
         d.ext_port = external;
         d.int_port = internal;
-        d.protocol.assign_bstr(protocol);
-        d.int_client.assign_bstr(client);
+        d.protocol.set = true; d.protocol.val = std::move(proto);
+        d.int_client = std::move(cl_s);
         d.enabled = (enabled != VARIANT_FALSE);
-        d.description.assign_bstr(description);
+        d.description = std::move(desc_s);
         if (igd_.valid) {
             std::string proto_u8 = tt_u16_to_utf8(d.protocol.val);
             std::string client_u8 = tt_u16_to_utf8(d.int_client.val);

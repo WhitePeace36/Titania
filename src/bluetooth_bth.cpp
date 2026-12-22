@@ -204,40 +204,38 @@ struct BthState {
     bool incoming = false;
     std::unordered_map<HANDLE, AuthRegEntry> auth_regs;
     std::unordered_map<HANDLE, BthFindKind> find_handles;
-    std::unordered_map<HANDLE, tt_bt_adapter> radios;
     std::unordered_map<HANDLE, BthRadioFind> radio_finds;
     std::unordered_map<HANDLE, BthDeviceFind> device_finds;
 };
 BthState &bth_state() { static BthState s; return s; }
 
+static constexpr int BTH_RADIO_KIND_ = 0x42544852; /* "BTHR" */
+
+static void bth_radio_destroy(void *p)
+{
+    delete static_cast<tt_bt_adapter *>(p);
+}
+
 static HANDLE bth_create_radio_handle(const tt_bt_adapter &adapter)
 {
-    using create_ev_t = HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *);
-    static create_ev_t ce = (create_ev_t)tt_builtin_lookup("kernel32", "CreateEventW");
-    HANDLE h = ce ? ce(nullptr, TRUE, FALSE, nullptr) : nullptr;
-    if (!h) return nullptr;
-    auto &st = bth_state();
-    tt::ScopedLock lk(st.mu);
-    st.radios[h] = adapter;
+    auto *copy = new (std::nothrow) tt_bt_adapter(adapter);
+    if (!copy) return nullptr;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete copy; return nullptr; }
+    o->u.custom.kind = BTH_RADIO_KIND_;
+    o->u.custom.data = copy;
+    o->u.custom.destroy = bth_radio_destroy;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return nullptr; }
     return h;
 }
 
 static bool bth_lookup_radio(HANDLE hRadio, tt_bt_adapter &out)
 {
     if (!hRadio || hRadio == INVALID_HANDLE_VALUE) return false;
-    using get_hi_t = BOOL (WINAPI *)(HANDLE, DWORD *);
-    static get_hi_t ghi = (get_hi_t)tt_builtin_lookup("kernel32", "GetHandleInformation");
-    DWORD flags = 0;
-    bool alive = ghi ? (ghi(hRadio, &flags) != FALSE) : true;
-    auto &st = bth_state();
-    tt::ScopedLock lk(st.mu);
-    auto it = st.radios.find(hRadio);
-    if (it == st.radios.end()) return false;
-    if (!alive) {
-        st.radios.erase(it);
-        return false;
-    }
-    out = it->second;
+    tt::Ref o = tt::handle(hRadio, TT_OBJ_CUSTOM);
+    if (!o || o->u.custom.kind != BTH_RADIO_KIND_ || !o->u.custom.data) return false;
+    out = *static_cast<const tt_bt_adapter *>(o->u.custom.data);
     return true;
 }
 
@@ -629,10 +627,13 @@ static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAM
         tt_set_last_error(ERR_NO_MORE_ITEMS_);
         return nullptr;
     }
-    HANDLE hRadio = bth_create_radio_handle(snap.adapters[0]);
-    if (!hRadio) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
+    HANDLE hRadio = nullptr;
+    if (phRadio) {
+        hRadio = bth_create_radio_handle(snap.adapters[0]);
+        if (!hRadio) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
     }
     HANDLE hFind = nullptr;
     {
@@ -681,12 +682,14 @@ static WINAPI BOOL tt_BluetoothFindNextRadio(HANDLE hFind, HANDLE *phRadio)
         tt_set_last_error(ERR_NO_MORE_ITEMS_);
         return FALSE;
     }
-    HANDLE hRadio = bth_create_radio_handle(next_adapter);
-    if (!hRadio) {
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return FALSE;
+    if (phRadio) {
+        HANDLE hRadio = bth_create_radio_handle(next_adapter);
+        if (!hRadio) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        *phRadio = hRadio;
     }
-    if (phRadio) *phRadio = hRadio;
     tt_set_last_error(ERROR_SUCCESS);
     return TRUE;
 }

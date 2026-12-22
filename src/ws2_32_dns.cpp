@@ -387,13 +387,27 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     int r = host_getaddrinfo(node, service, &h, &res);
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) {
-        if (node && !(h.ai_flags & AI_NUMERICHOST) && (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET || h.ai_family == AF_INET6)) {
+        if ((r == EAI_NONAME || r == EAI_NODATA || r == EAI_AGAIN) &&
+            node && !(h.ai_flags & AI_NUMERICHOST) &&
+            (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET || h.ai_family == AF_INET6)) {
+            uint16_t port_num = 0;
+            bool serv_ok = true;
+            if (service) {
+                if (service[0] < '0' || service[0] > '9') {
+                    serv_ok = false;
+                } else {
+                    char *ep = nullptr;
+                    unsigned long pv = strtoul(service, &ep, 10);
+                    if (!ep || *ep != '\0' || pv > 65535ul) serv_ok = false;
+                    else port_num = (uint16_t)pv;
+                }
+            }
+            if (!serv_ok) return WSATYPE_NOT_FOUND;
             std::vector<uint32_t> v4s;
             std::vector<std::array<uint8_t, 16>> v6s;
             bool w4 = (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET);
             bool w6 = (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET6);
             if (tt_mdns_resolve_local(node, w4, w6, v4s, v6s)) {
-                uint16_t port_num = service ? (uint16_t)strtoul(service, nullptr, 10) : 0;
                 ws_addrinfo *head = nullptr, **tail = &head;
                 size_t cn = (h.ai_flags & AI_CANONNAME) ? strlen(node) + 1 : 0;
                 auto append_sa = [&](int fam, const void *sa, size_t salen) -> bool {

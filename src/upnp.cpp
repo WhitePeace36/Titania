@@ -176,7 +176,7 @@ public:
         copy.reserve(items_.size());
         for (auto *p : items_) { p->AddRef(); copy.push_back(p); }
         auto *e = new (std::nothrow) UpnpVariantEnum(std::move(copy));
-        if (!e) return E_OUTOFMEMORY;
+        if (!e) { for (auto *p : copy) p->Release(); return E_OUTOFMEMORY; }
         e->pos_ = pos_;
         *ppEnum = e;
         return S_OK;
@@ -223,7 +223,7 @@ public:
         if (out_args) tt_VariantInit(out_args);
         if (ret_val) tt_VariantInit(ret_val);
         std::string act;
-        if (!action_name || !read_bstr_u8(action_name, act) || !tt_ssdp_is_safe_token(act, 128))
+        if (!action_name || !read_bstr_u8(action_name, act) || !tt_upnp_is_xml_ncname(act))
             return E_INVALIDARG;
         tt_upnp_url cu;
         if (desc_.control_url.empty() || !tt_upnp_parse_http_url(desc_.control_url, cu)) return E_FAIL;
@@ -392,6 +392,8 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
         std::string type_uri;
         IUPnPDeviceFinderCallback_ *cb = nullptr;
         std::atomic<bool> cancelled{ false };
+        std::atomic<DWORD> worker_tid{ 0 };
+        HANDLE thread_handle = nullptr;
         bool started = false;
         LONG refs = 1;
         void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -408,9 +410,31 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
     LONG next_id_ = 1;
     std::unordered_map<LONG, AsyncFindJob *> jobs_;
 
+    static DWORD cur_tid()
+    {
+        using get_tid_t = DWORD (WINAPI *)();
+        static get_tid_t gtid = (get_tid_t)tt_builtin_lookup("kernel32", "GetCurrentThreadId");
+        return gtid ? gtid() : 0;
+    }
+
+    static void drain_job_off_lock(AsyncFindJob *job, HANDLE th)
+    {
+        if (!th) return;
+        using wait_t = DWORD (WINAPI *)(HANDLE, DWORD);
+        using close_h_t = BOOL (WINAPI *)(HANDLE);
+        static wait_t wfso = (wait_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        DWORD self = cur_tid();
+        DWORD wt = job->worker_tid.load(std::memory_order_acquire);
+        if (wfso && (wt == 0 || wt != self))
+            wfso(th, 0xFFFFFFFFu /* INFINITE */);
+        if (ch) ch(th);
+    }
+
     static WINAPI DWORD async_find_worker(void *arg)
     {
         auto *job = (AsyncFindJob *)arg;
+        job->worker_tid.store(cur_tid(), std::memory_order_release);
         if (!job->cancelled.load(std::memory_order_acquire)) {
             std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(job->type_uri);
             for (const auto &d : devs) {
@@ -432,16 +456,21 @@ class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDev
 public:
     ~UPnPDeviceFinderImpl()
     {
-        std::vector<AsyncFindJob *> to_drop;
+        std::vector<std::pair<AsyncFindJob *, HANDLE>> to_drop;
         {
             tt::ScopedLock l(mu_);
             for (auto &kv : jobs_) {
                 kv.second->cancelled.store(true, std::memory_order_release);
-                to_drop.push_back(kv.second);
+                HANDLE th = kv.second->thread_handle;
+                kv.second->thread_handle = nullptr;
+                to_drop.push_back({ kv.second, th });
             }
             jobs_.clear();
         }
-        for (auto *j : to_drop) j->release();
+        for (auto &p : to_drop) {
+            drain_job_off_lock(p.first, p.second);
+            p.first->release();
+        }
         pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDeviceFinder_ }); }
@@ -474,6 +503,10 @@ public:
         HRESULT hr;
         { tt::AppCall app; hr = punkCb->QueryInterface(IID_IUPnPDeviceFinderCallback_, (void **)&cb); }
         if (hr < 0 || !cb) return E_NOINTERFACE;
+        if (!tt_probe_com_iface(cb, 6, true)) {
+            if (tt_probe_com_iface(cb, 3, true)) { tt::AppCall app; cb->Release(); }
+            return E_INVALIDARG;
+        }
 
         auto *job = new (std::nothrow) AsyncFindJob;
         if (!job) {
@@ -505,10 +538,11 @@ public:
             job->addref();
         }
         using create_thr_t = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        using close_h_t = BOOL (WINAPI *)(HANDLE);
+        using resume_thr_t = DWORD (WINAPI *)(HANDLE);
         static create_thr_t ct = (create_thr_t)tt_builtin_lookup("kernel32", "CreateThread");
-        static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
-        HANDLE t = ct ? ct(nullptr, 0, async_find_worker, job, 0, nullptr) : nullptr;
+        static resume_thr_t rt = (resume_thr_t)tt_builtin_lookup("kernel32", "ResumeThread");
+        DWORD tid = 0;
+        HANDLE t = ct ? ct(nullptr, 0, async_find_worker, job, 0x4u /* CREATE_SUSPENDED */, &tid) : nullptr;
         if (!t) {
             {
                 tt::ScopedLock l(mu_);
@@ -518,13 +552,27 @@ public:
             job->release();
             return E_OUTOFMEMORY;
         }
-        if (ch) ch(t);
+        bool keep = false;
+        {
+            tt::ScopedLock l(mu_);
+            job->worker_tid.store(tid, std::memory_order_release);
+            auto it = jobs_.find(lFindData);
+            if (it != jobs_.end() && it->second == job && !job->cancelled.load(std::memory_order_acquire)) {
+                job->thread_handle = t;
+                keep = true;
+            } else {
+                job->cancelled.store(true, std::memory_order_release);
+            }
+            if (rt) rt(t);
+        }
+        if (!keep) drain_job_off_lock(job, t);
         return S_OK;
     }
 
     HRESULT WINAPI CancelAsyncFind(LONG lFindData) override
     {
         AsyncFindJob *job = nullptr;
+        HANDLE th = nullptr;
         {
             tt::ScopedLock l(mu_);
             auto it = jobs_.find(lFindData);
@@ -532,7 +580,10 @@ public:
             job = it->second;
             jobs_.erase(it);
             job->cancelled.store(true, std::memory_order_release);
+            th = job->thread_handle;
+            job->thread_handle = nullptr;
         }
+        drain_job_off_lock(job, th);
         job->release();
         return S_OK;
     }

@@ -406,7 +406,7 @@ static inline bool tt_bluez_fetch_live(tt_bt_snapshot &out)
 }
 
 /* Short-TTL cached BlueZ snapshot (1s positive, 2s negative); strictly 0 delay when headless/--unshare-net. */
-static inline bool tt_bluez_query_snapshot(tt_bt_snapshot &out, bool force_refresh = false)
+inline bool tt_bluez_query_snapshot(tt_bt_snapshot &out, bool force_refresh = false)
 {
     out = {};
     if (!tt_bluez_should_probe()) return false;
