@@ -880,25 +880,38 @@ void tt_thread_list_add(tt_thread *t)
 static tt_thread *ended_threads;   /* tt_threads_lock */
 void tt_process::thread_list_remove(tt_thread *t)
 {
+    bool self = tt_thread_has_teb() && t == tt_current();
     DWORD tid = (DWORD)__atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
     uintptr_t teb = (uintptr_t)__atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
     dead_tid_record(tid, t->exit_code);
-    tt::ScopedWrLock wlk(tt_threads_lock);
-    for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
-        *pp = t->next;
-        t->next = NULL;
-        if (t->handle_obj) { t->next = ended_threads; ended_threads = t; }
-        break;
-    }
-    if (teb) {
-        for (size_t i = 0; i < live_teb_hwm; i++) {
-            if (live_tebs[i].teb == teb && live_tebs[i].t == t) {
-                __atomic_store_n(&live_tebs[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
-                break;
-            }
+    /* An exiting thread unlinking itself from tt_threads can no longer be found by tt_unfreeze():
+     * keep tt_nosuspend > 0 across the unlink, block SIG_SUSPEND, and clear tt_suspend_pending
+     * before leaving so ~ScopedWrLock() never parks a dead, unlisted thread permanently. */
+    if (self) tt_nosuspend_enter();
+    {
+        tt::ScopedWrLock wlk(tt_threads_lock);
+        for (tt_thread **pp = &tt_threads; *pp; pp = &(*pp)->next) if (*pp == t) {
+            *pp = t->next;
+            t->next = NULL;
+            if (t->handle_obj) { t->next = ended_threads; ended_threads = t; }
+            break;
         }
-        while (live_teb_hwm > 0 && !live_tebs[live_teb_hwm - 1].teb)
-            __atomic_store_n(&live_teb_hwm, live_teb_hwm - 1, __ATOMIC_RELEASE);
+        if (teb) {
+            for (size_t i = 0; i < live_teb_hwm; i++) {
+                if (live_tebs[i].teb == teb && live_tebs[i].t == t) {
+                    __atomic_store_n(&live_tebs[i].teb, (uintptr_t)0, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+            while (live_teb_hwm > 0 && !live_tebs[live_teb_hwm - 1].teb)
+                __atomic_store_n(&live_teb_hwm, live_teb_hwm - 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (self) {
+        sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
+        pthread_sigmask(SIG_BLOCK, &m, NULL);
+        tt_suspend_pending = 0;
+        tt_nosuspend_leave();
     }
 }
 

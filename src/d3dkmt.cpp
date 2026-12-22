@@ -10,6 +10,7 @@
 #include "util/display_guid.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
+#include "util/flock_ns.h"
 #include "util/fnv1a.h"
 #include "util/rwlock.h"
 #include "xwindow.h"
@@ -1535,17 +1536,11 @@ struct KmtRegDirLock {
     int dirfd;
     bool locked;
     explicit KmtRegDirLock(int fd) : dirfd(fd), locked(false) {
-        if (dirfd >= 0) {
-            tt_nosuspend_enter();
-            while (flock(dirfd, LOCK_EX) < 0 && errno == EINTR) {}
+        if (dirfd >= 0 && tt_flock_lock_ns(dirfd, LOCK_EX) == 0)
             locked = true;
-        }
     }
     ~KmtRegDirLock() {
-        if (locked) {
-            while (flock(dirfd, LOCK_UN) < 0 && errno == EINTR) {}
-            tt_nosuspend_leave();
-        }
+        if (locked) tt_flock_unlock_ns(dirfd);
     }
 };
 

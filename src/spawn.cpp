@@ -3911,7 +3911,15 @@ bool job_ofd_lk(int fd, int cmd, short type, off_t off)
     struct flock fl = {};
     fl.l_type = type; fl.l_whence = SEEK_SET; fl.l_start = off; fl.l_len = 1;
     int r;
-    do { r = fcntl(fd, cmd, &fl); } while (r < 0 && errno == EINTR);
+    if (cmd == F_OFD_SETLKW) {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        do { r = fcntl(fd, cmd, &fl); } while (r < 0 && errno == EINTR);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    } else {
+        do { r = fcntl(fd, cmd, &fl); } while (r < 0 && errno == EINTR);
+    }
     return r == 0;
 }
 bool job_ofd_held(int fd, off_t off)
@@ -3929,28 +3937,45 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, int *fd_out, j
     if (path.empty()) return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
     int fd = open(path.c_str(), create ? (O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW) : (O_RDWR | O_CLOEXEC | O_NOFOLLOW), 0600);
     if (fd < 0) return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
-    if (!job_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 1)) { close(fd); return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND; }
+    tt_nosuspend_enter();
+    if (!job_ofd_lk(fd, F_OFD_SETLKW, F_WRLCK, 1)) {
+        tt_nosuspend_leave();
+        close(fd);
+        return create ? J_SUCCESS : J_OBJECT_NAME_NOT_FOUND;
+    }
+    struct JobOfdUnlock {
+        int fd;
+        bool held;
+        void unlock() {
+            if (held) {
+                held = false;
+                job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+                tt_nosuspend_leave();
+            }
+        }
+        ~JobOfdUnlock() { unlock(); }
+    } ofd_guard{ fd, true };
     bool alive = job_ofd_held(fd, 0);
     if (!create && !alive) {
-        job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+        ofd_guard.unlock();
         close(fd);
         return J_OBJECT_NAME_NOT_FOUND;
     }
     if (create && alive && !openif) {
-        job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+        ofd_guard.unlock();
         close(fd);
         return J_OBJECT_NAME_COLLISION;
     }
     if (!alive) {
         if (!tt_fd_fill(fd, sizeof(job_shm))) {
-            job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+            ofd_guard.unlock();
             close(fd);
             return J_NO_MEMORY;
         }
     }
     void *m = mmap(nullptr, sizeof(job_shm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (m == MAP_FAILED) {
-        job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+        ofd_guard.unlock();
         close(fd);
         return create ? J_NO_MEMORY : J_OBJECT_NAME_NOT_FOUND;
     }
@@ -3961,11 +3986,11 @@ NTSTATUS job_shm_open(const char *name, bool create, bool openif, int *fd_out, j
     }
     if (!job_ofd_lk(fd, F_OFD_SETLK, F_RDLCK, 0)) {
         munmap(m, sizeof(job_shm));
-        job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+        ofd_guard.unlock();
         close(fd);
         return J_NO_MEMORY;
     }
-    job_ofd_lk(fd, F_OFD_SETLK, F_UNLCK, 1);
+    ofd_guard.unlock();
     *fd_out = fd;
     *shm_out = shm;
     *existed_out = alive;

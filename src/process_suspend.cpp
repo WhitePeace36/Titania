@@ -408,7 +408,21 @@ static bool pc_no_stop(void *uc)
 #endif
     return in_ranges(ns->r, ns->n, pc);
 }
-static bool in_waiting_syscall(void *uc) { uintptr_t caller; return at_syscall(uc, &caller); }
+static bool in_waiting_syscall(void *uc)
+{
+    uintptr_t caller;
+    if (!at_syscall(uc, &caller)) return false;
+    const uint8_t *pc = (const uint8_t *)UC_PC(uc);
+    /* Post-syscall return (!syscall_insn(pc)) with rv >= 0 means the syscall already succeeded
+     * (e.g. acquired a lock) — never park immediately as if still waiting in the kernel. */
+#ifdef __x86_64__
+    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_RAX];
+#else
+    intptr_t rv = (intptr_t)((ucontext_t *)uc)->uc_mcontext.gregs[REG_EAX];
+#endif
+    if (!syscall_insn(pc) && rv >= 0) return false;
+    return true;
+}
 /* A thread that lives inside libc (a loop of large zeroed allocations spends 99 % of its time in calloc's
  * memset) is hardly ever met outside it by asking again: SuspendThread took 11-170 ms at worst there. So the
  * handler, when it answers "busy" from inside libc itself, arranges for the stop to happen when the libc call

@@ -8234,3 +8234,10 @@ src/ddraw.cpp                  ^(wave_ce_ddraw_reg_1439|ddraw|wave_t_conf_win32u
 src/user32_geom.cpp            ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|wave_by_u32_burn3_1439)\b
 src/user32_window.cpp          ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|winhier)\b
 tests/test_wave_ce_ddraw_reg_1439.c ^wave_ce_ddraw_reg_1439\b
+src/util/rwlock.h              ^(wave_cf_dbg_d3dkmt_1439|wave_bs_threads_rwlock_1439|debugapi|threads|process)\b
+src/process.cpp                ^(wave_cf_dbg_d3dkmt_1439|wave_bs_threads_rwlock_1439|debugapi|threads|process)\b
+src/process_suspend.cpp        ^(wave_cf_dbg_d3dkmt_1439|wave_bs_threads_rwlock_1439|debugapi|threads|process)\b
+src/sync.cpp                   ^(wave_cf_dbg_d3dkmt_1439|sync|threads)\b
+src/d3dkmt.cpp                 ^(wave_cf_dbg_d3dkmt_1439|wave_bf_shell_vk_1439)\b
+src/spawn.cpp                  ^(wave_cf_dbg_d3dkmt_1439|process)\b
+tests/test_wave_cf_dbg_d3dkmt_1439.c ^wave_cf_dbg_d3dkmt_1439\b
