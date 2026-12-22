@@ -319,6 +319,18 @@ void drop(Combo *c, bool on)
     }
     if (!c->dead) invalidate(c->hwnd);
 }
+void cleanup_popup(Combo *c)
+{
+    if (!c->popup || !c->list) return;
+    HWND l = c->list;
+    c->dropped = false;
+    c->popup = false;
+    show(l, false);
+    tt_window_set_popup(l, c->hwnd, false);
+    FN("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+    if (DestroyWindow_) DestroyWindow_(l);
+    c->list = nullptr;
+}
 void close_up(Combo *c, bool ok)
 {
     if (!c->dropped) return;
@@ -401,7 +413,10 @@ LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
     HWND owner = lw ? (lw->parent ? lw->parent : lw->owner) : GetParent_(h);
     tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(owner);
     Combo *c = pin.get();
-    if (!c || !c->list_old) return 0;
+    if (!c || !c->list_old) {
+        FN("user32", DefWindowProcW, wndproc_t);
+        return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
+    }
     WNDPROC old = (WNDPROC)c->list_old;
     if (m == 0x001F /* WM_CANCELMODE */ && c->dropped && c->popup) {
         FN("kernel32", GetTickCount, DWORD (WINAPI *)(void));
@@ -422,7 +437,10 @@ LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
     tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(GetParent_(h));
     Combo *c = pin.get();
-    if (!c || !c->edit_old) return 0;
+    if (!c || !c->edit_old) {
+        FN("user32", DefWindowProcW, wndproc_t);
+        return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
+    }
     WNDPROC old = (WNDPROC)c->edit_old;
     switch (m) {
     case 0x0100:   /* WM_KEYDOWN */
@@ -908,7 +926,11 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0132: case 0x0133: case 0x0134: case 0x0135:                 /* WM_CTLCOLOR* */
     case 0x0136: case 0x0137: case 0x0138:
         return c->parent ? send(c->parent, m, wp, lp) : (c->v6 ? 0 : DefWindowProcW_(h, m, wp, lp));
+    case 0x0002:                                                        /* WM_DESTROY */
+        cleanup_popup(c);
+        break;
     case 0x0082: {                                                      /* WM_NCDESTROY */
+        cleanup_popup(c);
         tt_combo_forget(h);
         tt::ctl_detach<Combo>(h);
         break;

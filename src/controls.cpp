@@ -798,17 +798,18 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
             NotifyWinEvent_(0x8001 /* EVENT_OBJECT_DESTROY */, hw, -4 /* OBJID_CLIENT */, idx + 1);
             if (!lb_alive(hw, b)) return LB_ERR;
         }
+        if (rem == 0) {
+            send(hw, 0x0184 /* LB_RESETCONTENT */, 0, 0);
+            if (!lb_alive(hw, b)) return LB_ERR;
+            delete_notify_item(hw, par, id, od, idx, data);
+            if (!lb_alive(hw, b)) return LB_ERR;
+            return count(b);
+        }
         delete_notify_item(hw, par, id, od, idx, data);
         if (!lb_alive(hw, b)) return LB_ERR;
-        if (rem == 0) {
-            b->top = 0; b->cur = b->caret = b->anchor = -1;
-            update_scroll(b);
-            redraw(b);
-            return 0;
-        }
         set_top(b, b->top);
         redraw(b);
-        return rem;
+        return count(b);
     }
     case 0x0184: {                                                                 /* LB_RESETCONTENT */
         std::vector<lb_item> old;

@@ -7973,3 +7973,6 @@ tests/test_wave_ao_sec_xml_sync_1439.c ^wave_ao_sec_xml_sync_1439\b
 src/loader.cpp                   ^wave_aq_loader_tray_1439\b
 src/loader_api.cpp               ^wave_aq_loader_tray_1439\b
 tests/test_wave_aq_loader_tray_1439.c ^wave_aq_loader_tray_1439\b
+src/combobox.cpp               ^wave_am_comctl_combo_1439\b
+src/controls.cpp               ^wave_am_comctl_combo_1439\b
+tests/test_wave_am_comctl_combo_1439.c ^wave_am_comctl_combo_1439\b
