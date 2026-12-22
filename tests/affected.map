@@ -8625,3 +8625,11 @@ src/ntdll.cpp                  ^test_ww_dup_access_1440\b
 src/hbroker.cpp                ^test_ww_dup_access_1440\b
 src/security_objects.cpp       ^test_ww_dup_access_1440\b
 tests/test_ww_dup_access_1440.c ^test_ww_dup_access_1440\b
+src/seh.cpp                           ^test_perf_storm_seh_vm_1440\b
+src/seh32.cpp                         ^test_perf_storm_seh_vm_1440\b
+src/seh_asm.S                         ^test_perf_storm_seh_vm_1440\b
+src/seh_diag.h                        ^test_perf_storm_seh_vm_1440\b
+src/seh_host_unwind.cpp               ^test_perf_storm_seh_vm_1440\b
+src/ntdll_vm.cpp                      ^test_perf_storm_seh_vm_1440\b
+src/kernel32_vm.cpp                   ^test_perf_storm_seh_vm_1440\b
+tests/test_perf_storm_seh_vm_1440.c   ^test_perf_storm_seh_vm_1440\b
