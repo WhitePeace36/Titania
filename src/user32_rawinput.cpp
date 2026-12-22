@@ -268,7 +268,8 @@ static WINAPI TT_NOSP UINT tt_GetRawInputData(HANDLE h, UINT cmd, void *data, UI
      * cbSizeHeader is ERROR_INVALID_PARAMETER (checked before handle lookup, matching Windows;
      * unknown command checked after handle lookup) */
     const UINT hsize = (UINT)offsetof(RAWINPUT, d);
-    if (__builtin_expect(hdr != hsize, 0)) {
+    /* Win11 WoW64 accepts both sizeof(RAWINPUTHEADER32) (16) and sizeof(RAWINPUTHEADER64) (24). */
+    if (__builtin_expect(hdr != hsize && (TT_64 || hdr != 24u), 0)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return (UINT)-1;
     }

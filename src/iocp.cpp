@@ -2337,6 +2337,9 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof *out, &pst)) return (LONG)pst;
+#if !TT_64
+    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return (LONG)0xC000000D; }
+#endif
     if (!oa || !iocp_probe_read_range(oa, sizeof(IOCP_OA_), &pst)) return oa ? (LONG)pst : (LONG)0xC000000D;
     IOCP_OA_ oa_copy = {};
     memcpy(&oa_copy, oa, sizeof oa_copy);
@@ -2356,6 +2359,9 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     bool has_name = !name_u16.empty();
     if (LONG rst = iocp_expand_root(oa_copy, name_u16, has_name, false)) return rst;
     if (!has_name) return (LONG)0xC000003B;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     bool ci = (oa_copy.Attributes & 0x40) != 0;
     std::u16string key = iocp_norm_name(name_u16, ci);
     tt::Ref found;

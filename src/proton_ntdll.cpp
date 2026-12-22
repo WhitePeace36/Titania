@@ -561,6 +561,9 @@ static NTSTATUS nt_open_process_impl(HANDLE *out, DWORD access, const OBJECT_ATT
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+#if !TT_64
+        { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     } else if (!out) {
         return STATUS_ACCESS_VIOLATION;
     }

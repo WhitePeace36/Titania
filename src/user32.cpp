@@ -618,6 +618,8 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
     if (gone) return nullptr;
     int extra = 0, kind = -1; UINT style = 0;
     WNDPROC proc = tt_system_class_proc(sys_name, &extra, &style, &kind);
+    /* Win11 WoW64 reports 64-bit cbWndExtra (8) for Edit even in 32-bit processes (user32:class:1110). */
+    if (!TT_64 && !wcscmp_ci(sys_name, (const WCHAR *)u"Edit") && extra == 4) extra = 8;
     /* system classes without a procedure of their own (MDICLIENT: yet), with Windows' styles and extra bytes (Wine's
      * class tests; bug: they took what a lookup above had left, RichEdit's 0xB) */
     static const struct { const char16_t *name; UINT style; int extra; } plain[] = {
@@ -887,6 +889,7 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     return c->atom;
 }
 extern void tt_gdi_class_destroyed(unsigned serial);
+namespace tt_user32 { void proc_handle_invalidate(WNDPROC p, bool unicode); }
 static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
 {
     class_key k(name, unicode, inst);
@@ -913,13 +916,20 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         memcpy(sys_unregistered[n_sys_unregistered], c->name, sizeof sys_unregistered[0] - sizeof(WCHAR));
         sys_unregistered[n_sys_unregistered++][31] = 0;
     }
+    WNDPROC gone_proc = nullptr;
+    bool gone_unicode = false, still_used = false;
     if (!err) {
         cls_serial = c->serial;
+        gone_proc = c->proc; gone_unicode = c->unicode;
         tt_class **pp = &classes;
         while (*pp != c) pp = &(*pp)->next;
         *pp = c->next;
         c->gone = true;
         class_ver_names.erase(c);
+        for (tt_class *oc = classes; oc && !still_used; oc = oc->next)
+            if (oc->proc == gone_proc && oc->unicode == gone_unicode) still_used = true;
+        for (tt_window *ow = win_first; ow && !still_used; ow = ow->lnext)
+            if (ow->proc == gone_proc && ow->proc_unicode == gone_unicode) still_used = true;
     }
     if (!err && !orphan) {
         mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;
@@ -928,6 +938,9 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         c->next = class_pool; class_pool = c;
     }
     pthread_mutex_unlock(&win_lock);
+    if (!err && gone_proc && !still_used) {
+        tt_user32::proc_handle_invalidate(gone_proc, gone_unicode);
+    }
     if (!err && cls_serial) tt_gdi_class_destroyed(cls_serial);
     menu_name_free(mn); free(extra); destroy_small_icon(sm_intern);
     if (err) tt_set_last_error(err);
@@ -1376,7 +1389,14 @@ RECT tt_user32::virtual_desktop_rect(void)
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
 /* an HMONITOR is its monitor's stable id (tt_monitor.id): a handle a program kept (DXGI outputs) still names the same
  * monitor after another one was unplugged or became primary, and a removed monitor's handle stays invalid */
-int tt_user32::monitor_index(HMONITOR h) { uint32_t v = (uint32_t)(uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 0x1000) ? tt_wl_monitor_by_id(v - 0x6D000) : -1; }
+int tt_user32::monitor_index(HMONITOR h)
+{
+    uint32_t u = (uint32_t)(uintptr_t)h;
+    if (u >= 0x6D000u && u < 0x6E000u) return tt_wl_monitor_by_id(u - 0x6D000u);
+    /* Win32 16-bit-truncated HMONITOR (upper 16 bits zero): accepted on i386 (user32:monitor:2557). */
+    if (!TT_64 && u >= 0xD000u && u < 0xE000u) return tt_wl_monitor_by_id(u - 0xD000u);
+    return -1;
+}
 
 /* the monitor with the largest part of r, else (on_screen: false) the nearest one. An empty rectangle counts as the
  * point at its left top corner, as on Windows */

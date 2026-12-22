@@ -736,6 +736,8 @@ void tt_loader::release_module(tt_module *m)
                 { tt::AppCall app; fn((HMODULE)m->base, 0 /* DLL_PROCESS_DETACH */, nullptr); }
             }
             notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+            pe_unload_info pe = read_pe_unload_info(m->base, m->size);
+            record_unload(m, pe);
             tt_alt_res_unload((HMODULE)m->base);
             if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;

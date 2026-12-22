@@ -1464,8 +1464,69 @@ static void susp_ymm_take(tt_thread *t, void *ucv)
     if (y) memcpy(t->susp_ymmh, y, 256);
     t->susp_ymm = y ? 1 : 0;
 }
+#if !TT_64
+[[gnu::noinline, gnu::noipa]] static void save_x64_ext_regs(uint64_t *out)
+{
+    __asm__ __volatile__(
+        "push %%cs\n\t"
+        "call 1f\n\t"
+        "1: addl $(2f - 1b), (%%esp)\n\t"
+        "pushl $0x33\n\t"
+        "call 3f\n\t"
+        "3: addl $(4f - 3b), (%%esp)\n\t"
+        "lret\n\t"
+        "4:\n\t"
+        ".byte 0x89, 0xc0\n\t"             /* mov %eax, %eax */
+        ".byte 0x4c, 0x89, 0x00\n\t"       /* mov %r8,  0x00(%rax) */
+        ".byte 0x4c, 0x89, 0x48, 0x08\n\t" /* mov %r9,  0x08(%rax) */
+        ".byte 0x4c, 0x89, 0x50, 0x10\n\t" /* mov %r10, 0x10(%rax) */
+        ".byte 0x4c, 0x89, 0x58, 0x18\n\t" /* mov %r11, 0x18(%rax) */
+        ".byte 0x4c, 0x89, 0x60, 0x20\n\t" /* mov %r12, 0x20(%rax) */
+        ".byte 0x4c, 0x89, 0x68, 0x28\n\t" /* mov %r13, 0x28(%rax) */
+        ".byte 0x4c, 0x89, 0x70, 0x30\n\t" /* mov %r14, 0x30(%rax) */
+        ".byte 0x4c, 0x89, 0x78, 0x38\n\t" /* mov %r15, 0x38(%rax) */
+        ".byte 0xcb\n\t"                   /* lret -> 2f */
+        "2:\n\t"
+        : : "a"(out) : "memory", "cc");
+}
+[[gnu::noinline, gnu::noipa]] static void restore_x64_ext_regs(const uint64_t *in)
+{
+    __asm__ __volatile__(
+        "push %%cs\n\t"
+        "call 1f\n\t"
+        "1: addl $(2f - 1b), (%%esp)\n\t"
+        "pushl $0x33\n\t"
+        "call 3f\n\t"
+        "3: addl $(4f - 3b), (%%esp)\n\t"
+        "lret\n\t"
+        "4:\n\t"
+        ".byte 0x89, 0xc0\n\t"             /* mov %eax, %eax */
+        ".byte 0x4c, 0x8b, 0x00\n\t"       /* mov 0x00(%rax), %r8  */
+        ".byte 0x4c, 0x8b, 0x48, 0x08\n\t" /* mov 0x08(%rax), %r9  */
+        ".byte 0x4c, 0x8b, 0x50, 0x10\n\t" /* mov 0x10(%rax), %r10 */
+        ".byte 0x4c, 0x8b, 0x58, 0x18\n\t" /* mov 0x18(%rax), %r11 */
+        ".byte 0x4c, 0x8b, 0x60, 0x20\n\t" /* mov 0x20(%rax), %r12 */
+        ".byte 0x4c, 0x8b, 0x68, 0x28\n\t" /* mov 0x28(%rax), %r13 */
+        ".byte 0x4c, 0x8b, 0x70, 0x30\n\t" /* mov 0x30(%rax), %r14 */
+        ".byte 0x4c, 0x8b, 0x78, 0x38\n\t" /* mov 0x38(%rax), %r15 */
+        ".byte 0xcb\n\t"                   /* lret -> 2f */
+        "2:\n\t"
+        : : "a"(in) : "memory", "cc");
+}
+#endif
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
+#if !TT_64
+    /* Linux compat syscalls inside suspend_handler zero %r8-%r15; preserve them when interrupting 64-bit Heaven's Gate code. */
+    struct X64RegsGuard {
+        uint64_t r[8];
+        bool active;
+        X64RegsGuard(void *u) : active((((ucontext_t *)u)->uc_mcontext.gregs[REG_CS] & 0xFFFF) == 0x33) {
+            if (active) save_x64_ext_regs(r);
+        }
+        ~X64RegsGuard() { if (active) restore_x64_ext_regs(r); }
+    } x64_guard(ucv);
+#endif
     struct ErrnoGuard { int e; ~ErrnoGuard() { errno = e; } } eg{errno};
     if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
@@ -2205,6 +2266,15 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
  * (a running thread is stopped for the copy, as the registers would be stale anyway) */
 /* another thread's context: 0 or a Win32 error (no TEB needed: the handle broker does this for the parent on our
  * main thread) */
+static inline DWORD apply_exception_request_flags(DWORD f, DWORD active_bit)
+{
+    DWORD out = f | CONTEXT_ARCH;
+    if (f & 0x40000000u /* CONTEXT_EXCEPTION_REQUEST */) {
+        out &= ~(DWORD)0x18000000u; /* clear CONTEXT_SERVICE_ACTIVE | CONTEXT_EXCEPTION_ACTIVE */
+        out |= 0x80000000u | active_bit; /* CONTEXT_EXCEPTION_REPORTING | active_bit */
+    }
+    return out;
+}
 static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
 /* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp).
  * ymm: a CONTEXT_XSTATE call's YMM upper halves (tt_ymm) */
@@ -2220,7 +2290,13 @@ extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm 
 DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
     /* stopped at a debug event: dbg_ctx already carries its own DRs; do NOT clobber with live t->dr[] */
-    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && ::tt_dbg_thread_context_ex(t, c, set, ymm)) return 0;
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE)) {
+        DWORD req_f = c->ContextFlags;
+        if (::tt_dbg_thread_context_ex(t, c, set, ymm)) {
+            if (!set) c->ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+            return 0;
+        }
+    }
     DWORD err = thread_context_regs(t, c, set, ymm);
     if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
     return err;
@@ -2241,7 +2317,13 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     /* stopped at a debug event: the context of the event (the exception's; what a debugger changes there is where the
      * thread goes on), not the registers of the wait it sits in */
     extern bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
-    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE) && tt_dbg_thread_context_ex(t, c, set, ymm)) return 0;
+    if (__atomic_load_n(&t->dbg_ctx, __ATOMIC_ACQUIRE)) {
+        DWORD req_f = c->ContextFlags;
+        if (tt_dbg_thread_context_ex(t, c, set, ymm)) {
+            if (!set) c->ContextFlags = apply_exception_request_flags(req_f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
+            return 0;
+        }
+    }
     /* Created suspended and not started yet: its initial context, which a SetThreadContext changes for the start
      * (thread_trampoline). (Bug: both calls failed with ERROR_NOT_SUPPORTED; before that, with a SuspendThread
      * on top, they waited 250 ms and read a context that was never allocated.) */
@@ -2270,7 +2352,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             else {
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
-                DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0x40) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
+                DWORD sf = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? (f & ~(DWORD)0xF8000040u) : 0;   /* Set without this architecture's bit applies nothing and succeeds */
 #ifdef __x86_64__
                 DWORD prev_mx = t->init_ctx->MxCsr, prev_fmx = t->init_ctx->FltSave.MxCsr;
 #endif
@@ -2291,7 +2373,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
 #ifdef __x86_64__
                 if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
-                c->ContextFlags = f | CONTEXT_ARCH;
+                c->ContextFlags = apply_exception_request_flags(f, 0x08000000u /* CONTEXT_EXCEPTION_ACTIVE */);
             }
             return 0;
         }
@@ -2323,6 +2405,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
     CONTEXT mine;
     if (set) memcpy(&mine, c, sizeof mine);   /* (memcpy: the program's may be less aligned) */
     DWORD err = 0;
+    DWORD exc_active = 0;
     pthread_mutex_lock(&suspend_lock);
     susp_ctx_lock(t);
     CONTEXT *sctx = __atomic_load_n(&t->susp_ctx, __ATOMIC_ACQUIRE);
@@ -2333,6 +2416,8 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         err = ERROR_NOT_SUPPORTED;
     } else if (!set) {
         mine = *sctx;
+        if (!TT_64 && (sctx->SegCs & 0xFFFF) == 0x33) exc_active = 0x08000000u; /* CONTEXT_EXCEPTION_ACTIVE */
+        else if (t->susp_pe || t->susp_rgn) exc_active = 0x10000000u; /* CONTEXT_SERVICE_ACTIVE */
         ymm_xfer(t, ymm, false);
         if (t->susp_rgn) __atomic_store_n(&t->susp_seen, true, __ATOMIC_RELAXED);
     } else {
@@ -2343,7 +2428,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
-        DWORD sf = f & ~(DWORD)0x40;
+        DWORD sf = f & ~(DWORD)0xF8000040u;
 #ifdef __x86_64__
         DWORD prev_mx = s->MxCsr, prev_fmx = s->FltSave.MxCsr;
 #endif
@@ -2368,7 +2453,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
 #ifdef __x86_64__
         if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
-        c->ContextFlags = f | CONTEXT_ARCH;
+        c->ContextFlags = apply_exception_request_flags(f, exc_active);
     }
     return err;
 }
@@ -2468,7 +2553,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
 #ifdef __x86_64__
         if ((f & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) c->FltSave.MxCsr = c->MxCsr;
 #endif
-        c->ContextFlags = f | CONTEXT_ARCH;
+        c->ContextFlags = apply_exception_request_flags(f, 0x10000000u /* CONTEXT_SERVICE_ACTIVE */);
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
             if (self) memcpy(ymm->h, self->ymmh, 256);

@@ -1741,6 +1741,14 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         if (write(2, msg, sizeof msg - 1) < 0) { }
         abort();
     }
+    /* Heaven's Gate (32->64 lret to cs=0x33 + xchg %r14, %rsp): Linux compat syscalls zero %r14,
+     * so the first 64-bit stack write faults with CS=0x33, ESP=0, addr near 0; supply per-thread 64-bit stack. */
+    if (sig == SIGSEGV && (g[REG_CS] & 0xFFFF) == 0x33 && (uintptr_t)g[REG_ESP] == 0 &&
+        (g[REG_ERR] & 2) && (uintptr_t)si->si_addr >= 0xFFFFF000u && (g[REG_FS] & 0xFFFF) != 0) {
+        extern uintptr_t tt_wow64_stack_top(tt_thread *);
+        uintptr_t sp64 = tt_wow64_stack_top(tt_current());
+        if (sp64) { g[REG_ESP] = (greg_t)sp64; return; }
+    }
     extern __thread int tt_in_fault_handler;
     struct FaultHandlerGuard {
         FaultHandlerGuard() { tt_in_fault_handler++; }

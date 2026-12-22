@@ -2953,10 +2953,46 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
  * thread was faster). 0: none; (uintptr_t)-1: no pools. */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
-    if (!vm_npool) return (uintptr_t)-1;
-    uintptr_t max = tt_max_app_address(); vm_free_node *fn = NULL;
+    uintptr_t max = tt_max_app_address();
+    uintptr_t alo = lo > 0x10000 ? lo : 0x10000;
+    uintptr_t ahi = !hi || hi > max ? max : hi;
+    size_t aalign = align < 0x10000 ? 0x10000 : align;
+    size_t span = up64k(size);
+    if (!span || span < size || alo > ahi) return 0;
+    if (!vm_npool) {
+        uintptr_t mask = aalign - 1;
+        uintptr_t a = (alo + mask) & ~mask;
+        if (a < alo) return 0;
+        uintptr_t best = 0;
+        int budget = 4096;
+        while (a <= ahi && span - 1 <= ahi - a && budget-- > 0) {
+#ifdef __i386__
+            if (vm_exe_hi && a < vm_exe_hi && a + span > vm_exe_lo) {
+                uintptr_t nxt = (vm_exe_hi + mask) & ~mask;
+                if (nxt <= a) break;
+                a = nxt;
+                continue;
+            }
+#endif
+            tt_host_vma_info v;
+            int r = tt_host_vma(a, true, &v);
+            if (r < 0) return (uintptr_t)-1;
+            uintptr_t gap_end = r ? (v.lo - 1 < ahi ? v.lo - 1 : ahi) : ahi;
+            if (!r || (v.lo > a && span - 1 <= gap_end - a)) {
+                if (!top_down) return a;
+                uintptr_t cand = (gap_end - (span - 1)) & ~mask;
+                if (cand >= a) best = cand;
+            }
+            if (!r || v.hi >= ahi) break;
+            uintptr_t nxt = (v.hi + mask) & ~mask;
+            if (nxt <= a) break;
+            a = nxt;
+        }
+        return best;
+    }
+    vm_free_node *fn = NULL;
     mem_lock_enter();
-    uintptr_t a = vm_place(up64k(size), lo > 0x10000 ? lo : 0x10000, !hi || hi > max ? max : hi, align < 0x10000 ? 0x10000 : align, top_down, &fn);
+    uintptr_t a = vm_place(span, alo, ahi, aalign, top_down, &fn);
     mem_lock_leave();
     return a;
 }

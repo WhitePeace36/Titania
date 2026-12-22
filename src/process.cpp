@@ -1019,8 +1019,8 @@ void tt_thread_enum_tids(std::vector<DWORD> &out)
 #define SYSSTACK_TOTAL (SYSSTACK_GUARD + SYSSTACK_SIZE)
 #else
 #define SYSSTACK_GUARD 0
-#define SYSSTACK_SIZE  0
-#define SYSSTACK_TOTAL 0
+#define SYSSTACK_SIZE  0x4000   /* 16 KiB per-thread 64-bit WoW64 stack for Heaven's Gate (%r14) */
+#define SYSSTACK_TOTAL SYSSTACK_SIZE
 #endif
 #define ALTSTACK_SIZE 0x10000
 #if !TT_64
@@ -1041,6 +1041,12 @@ static inline void dead_lock_leave(void) { pthread_mutex_unlock(&dead_lock); }
 static tt_thread *dead_threads;
 static uint8_t *block_pool[16];
 static int block_pool_n;
+#if !TT_64
+uintptr_t tt_wow64_stack_top(tt_thread *t)
+{
+    return (t && t->teb) ? (uintptr_t)(t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE) : 0;
+}
+#endif
 static uint8_t *thread_block_alloc(void)
 {
     uint8_t *blk = NULL;

@@ -2174,7 +2174,6 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
     if ((commit_align & (commit_align - 1u)) != 0 || (reserve_align & (reserve_align - 1u)) != 0)
         return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(stack, sizeof(INITIAL_TEB_), &st)) return st;
-    if (!TT_64 && zero_bits >= 32) return (NTSTATUS)0xC00000F1u;   /* STATUS_INVALID_PARAMETER_3 */
     SIZE_T def_res = 0, def_com = 0;
     main_image_stack_defaults(&def_res, &def_com);
     if (!reserve) reserve = def_res;

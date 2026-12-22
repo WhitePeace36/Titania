@@ -8320,3 +8320,12 @@ tests/test_p2_i386_gfx_d3dkmt_1440.c ^test_p2_i386_gfx_d3dkmt_1440\b
 src/wpcap.cpp                  ^p2_p4_tail_w2_1440\b
 src/p4_tail_w2.cpp             ^(p2_p4_tail_w2_1440|p4_other_460)\b
 tests/test_p2_p4_tail_w2_1440.c ^p2_p4_tail_w2_1440\b
+src/seh32.cpp                  ^(test_p2_i386_core_burn_1440|seh32)\b
+src/process_suspend.cpp        ^(test_p2_i386_core_burn_1440|process|seh|seh32)\b
+src/ntdll_vm.cpp               ^(test_p2_i386_core_burn_1440|vm|ntdll)\b
+src/ntdll_sysinfo.cpp          ^(test_p2_i386_core_burn_1440|ntdll)\b
+src/ntdll_syscalls_ext.cpp     ^(test_p2_i386_core_burn_1440|ntdll_ext_433|ntdll)\b
+src/user32_rawinput.cpp        ^(test_p2_i386_core_burn_1440|rawinput)\b
+src/user32_geom.cpp            ^(test_p2_i386_core_burn_1440|winhier|user32sizes)\b
+src/user32_xlate.cpp           ^(test_p2_i386_core_burn_1440|winhier)\b
+tests/test_p2_i386_core_burn_1440.c ^test_p2_i386_core_burn_1440\b

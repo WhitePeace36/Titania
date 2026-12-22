@@ -688,7 +688,10 @@ static WINAPI NTSTATUS_ tt_NtCreateNamedPipeFile(HANDLE *out, ULONG access, OBJE
     if (oac.SecurityDescriptor && !nt_probe_sd(oac.SecurityDescriptor, &pst)) return (NTSTATUS_)pst;
     int64_t tval = 0;
     if (timeout && !tt_probe_read_i64(timeout, &tval, &pst)) return (NTSTATUS_)pst;
-    /* Win11 26100 (ntdll:om:172,181): probe *out above but leave it untouched on failure */
+    /* Win11 26100 (ntdll:om:172,181): native x64 leaves *out untouched on failure; WoW64 thunk zeroes it. */
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     if (!oac.has_name) return io->Status = oac.RootDirectory ? ST_OBJECT_NAME_INVALID : (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     OBJECT_ATTRIBUTES_ oa_raw;
     if (!tt_probe_read_val(oa, &oa_raw, &pst)) return (NTSTATUS_)pst;
@@ -831,7 +834,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     int64_t aval = 0;
     if (alloc && !tt_probe_read_i64(alloc, &aval, &pst)) return (NTSTATUS_)pst;
     if (ealen && !tt_probe_read_range(ea, ealen, &pst)) return (NTSTATUS_)pst;
-    /* Win11 26100 (ntdll:om:197,206): leave *out untouched on failure */
+    /* Win11 26100 (ntdll:om:197,206): native x64 leaves *out untouched on failure; WoW64 thunk zeroes it. */
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
     if (share & ~7u) return io->Status = ST_INVALID_PARAMETER;
     if (opts & ~0x00FFFFFFu) return io->Status = ST_INVALID_PARAMETER;
@@ -1234,10 +1240,49 @@ bool tt_ndis_ioctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *ou
 struct FBASIC { int64_t Creation, Access, Write, Change; ULONG Attributes; ULONG pad; };
 struct FSTANDARD { int64_t AllocationSize, EndOfFile; ULONG NumberOfLinks; BOOLEAN DeletePending, Directory; WORD pad; };
 static_assert(sizeof(FBASIC) == 40 && sizeof(FSTANDARD) == 24, "FILE_*_INFORMATION");
+#if !TT_64
+/* i386 struct stat has 32-bit time_t: setting a post-2038 timestamp directly on the host inode makes
+ * subsequent 32-bit stat()/fstat() calls fail with EOVERFLOW. Clamp the host inode to INT32_MAX and
+ * preserve the exact 64-bit FILETIME keyed by (st_dev, st_ino) whenever a clamped sentinel is read back. */
+static pthread_mutex_t ft_hi_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, std::pair<int64_t, int64_t>> ft_hi_map;
+static inline uint64_t ft_hi_key(dev_t d, ino_t i) { return ((uint64_t)d << 32) ^ (uint64_t)i; }
+static void ft_hi_record(const struct stat &st, int64_t access_ft, int64_t write_ft)
+{
+    bool a_hi = access_ft > 0 && tt_ft100_to_unix_sec((uint64_t)access_ft) > 0x7FFFFFFFLL;
+    bool w_hi = write_ft > 0 && tt_ft100_to_unix_sec((uint64_t)write_ft) > 0x7FFFFFFFLL;
+    if (!a_hi && !w_hi && access_ft <= 0 && write_ft <= 0) return;
+    tt::ScopedLock l(ft_hi_lock);
+    uint64_t k = ft_hi_key(st.st_dev, st.st_ino);
+    auto it = ft_hi_map.find(k);
+    if (!a_hi && !w_hi) {
+        if (it == ft_hi_map.end()) return;
+        if (access_ft > 0) it->second.first = 0;
+        if (write_ft > 0) it->second.second = 0;
+        if (!it->second.first && !it->second.second) ft_hi_map.erase(it);
+        return;
+    }
+    auto &e = ft_hi_map[k];
+    if (access_ft > 0) e.first = a_hi ? access_ft : 0;
+    if (write_ft > 0) e.second = w_hi ? write_ft : 0;
+}
+static void ft_hi_apply(const struct stat &st, FBASIC *b)
+{
+    if (st.st_atim.tv_sec != (time_t)0x7FFFFFFF && st.st_mtim.tv_sec != (time_t)0x7FFFFFFF) return;
+    tt::ScopedLock l(ft_hi_lock);
+    auto it = ft_hi_map.find(ft_hi_key(st.st_dev, st.st_ino));
+    if (it == ft_hi_map.end()) return;
+    if (st.st_atim.tv_sec == (time_t)0x7FFFFFFF && it->second.first) b->Access = it->second.first;
+    if (st.st_mtim.tv_sec == (time_t)0x7FFFFFFF && it->second.second) b->Write = it->second.second;
+}
+#endif
 static void fill_basic(const struct stat &st, const struct timespec &birth, const std::string &path, FBASIC *b)
 {
     /* the same creation time as GetFileTime (bug: the write time) */
     b->Creation = to_ft(birth); b->Access = to_ft(st.st_atim); b->Write = to_ft(st.st_mtim); b->Change = to_ft(st.st_ctim);
+#if !TT_64
+    ft_hi_apply(st, b);
+#endif
     b->Attributes = attrs_of(st, path); b->pad = 0;
 }
 /* NumberOfLinks: NTFS counts a directory's one name, not Unix's "." and subdirectory ".." links (Win11) */
@@ -2107,7 +2152,20 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                         tt_link_mark_refresh_mtime(cur.c_str(), &old_ls);
                 }
             }
-        } else { tt::Malloc<char> fp(tt_file_path_dup(o.get())); if (fp) utimensat(AT_FDCWD, fp, ts, 0); }
+#if !TT_64
+            struct stat cur_st;
+            if (!fstat(o->u.file.fd, &cur_st)) ft_hi_record(cur_st, bi.Access, bi.Write);
+#endif
+        } else {
+            tt::Malloc<char> fp(tt_file_path_dup(o.get()));
+            if (fp) {
+                utimensat(AT_FDCWD, fp, ts, 0);
+#if !TT_64
+                struct stat cur_st;
+                if (!lstat(fp, &cur_st)) ft_hi_record(cur_st, bi.Access, bi.Write);
+#endif
+            }
+        }
         if (bi.Attributes && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
             if (o->u.file.link == TT_FILE_LINK) {
                 extern bool tt_handle_name(tt_object *o, std::string *out);
@@ -3240,7 +3298,8 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                         if (!sb) sb = *(void **)(t->teb + TEB_StackBase);
                         if (!sl) sl = *(void **)(t->teb + TEB_StackLimit);
                     }
-                    self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, t->teb, sb, sl, ct });
+                    void *teb_rep = (TT_64 || !t->teb) ? (void *)t->teb : (void *)(t->teb - 0x2000u);   /* WoW64 reports TEB64 */
+                    self_p.threads.push_back({ (DWORD)t->tid, fallback_start, w32, teb_rep, sb, sl, ct });
                 }
             }
             /* tt_threads is LIFO: creation order (main thread first), as Windows' thread list and toolhelp's */
@@ -3936,7 +3995,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         return pre;
     }
-    const bool pre_probe_cls = len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88;
+    const bool pre_probe_cls = len && cls != 1 && cls != 3 && cls != 27 && cls != 37 && cls != 43 && cls != 47 && cls != 60 && cls != 61 && cls != 64 && cls != 88 && (TT_64 || cls != 30);
     /* Probe non-NULL user buffers before handle lookup; Win11 does not fault on NULL before ObReferenceObjectByHandle. */
     if (pre_probe_cls && buf && probe_guest) {
         NTSTATUS pst = 0;
@@ -4030,6 +4089,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             memcpy(b + sizeof(SIZE_T) + sizeof o, &flags, sizeof flags);
             if (ret) memcpy(ret, &len, sizeof len);
         } else {
+#if !TT_64
+            /* Win11 WoW64 whNtQueryInformationProcess leaves BasePriority untouched in 32-bit PBI. */
+            memcpy(&o.BasePriority, b + offsetof(PBI, BasePriority), sizeof o.BasePriority);
+#endif
             memcpy(b, &o, sizeof o);
             if (ret) { ULONG sz = sizeof(PBI); memcpy(ret, &sz, sizeof sz); }
         }
@@ -4144,17 +4207,23 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         return ST_SUCCESS;
     }
     case 30: {   /* ProcessDebugObjectHandle: a handle to the debug object while debugged */
-        if (!b || len != sizeof(HANDLE)) {
+        if (len != sizeof(HANDLE)) {
             if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
             return ST_INFO_LENGTH_MISMATCH;
         }
+        if (!b) return ST_ACCESS_VIOLATION;
         bool dbg, only; tt_dbg_query(h, &dbg, &only);
         HANDLE null_h = NULL;
-        if (TT_64 || dbg) memcpy(b, &null_h, sizeof null_h);
+        if (TT_64) memcpy(b, &null_h, sizeof null_h);
         if (!dbg) {
             if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
             return ST_PORT_NOT_SET;
         }
+        if (!TT_64 && probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_aligned(buf, sizeof(HANDLE), 4u, &pst)) return (NTSTATUS_)pst;
+        }
+        memcpy(b, &null_h, sizeof null_h);
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
         if (o) o->u.custom.kind = 'D';   /* (no data: the debugger's side is in the debugger) */
         HANDLE dh = o ? tt_handle_alloc(o) : NULL;
@@ -4829,9 +4898,10 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
                   * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
         if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
         if (!TT_64) {
+            if (len != 4 && len != 12) return ST_INFO_LENGTH_MISMATCH;
             void *cb = nullptr;
-            if (len == 4 || len == 12) memcpy(&cb, (uint8_t *)buf + (len == 12 ? 8 : 0), sizeof cb);
-            if ((len != 4 && len != 12) || cb) return ST_NOT_SUPPORTED;
+            memcpy(&cb, (uint8_t *)buf + (len == 12 ? 8 : 0), sizeof cb);
+            if (cb) return ST_NOT_SUPPORTED;
             if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
             return ST_SUCCESS;
         }

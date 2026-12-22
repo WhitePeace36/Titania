@@ -3165,6 +3165,8 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         if (t->u.thread.machine != (TT_64 ? 0x8664u : 0x14Cu)) { tt_set_last_error(TT_64 ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD out, err = byid_call(t, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, sizeof *c, TT_64 ? 0x8664u : 0x14Cu, &out);
         if (err) { tt_set_last_error(err); return FALSE; }
+        if (!set && (c->ContextFlags & 0x40000000u /* CONTEXT_EXCEPTION_REQUEST */))
+            c->ContextFlags = (c->ContextFlags & ~(DWORD)0x18000000u) | 0x88000000u /* CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE */;
         return TRUE;
     }
     tt_object *p = t->u.thread.proc;
@@ -3196,7 +3198,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
             if ((f & arch) == arch) tt_context_copy(c, &cur, f & ~(DWORD)0x40 /* no XSTATE part in it */);
-            c->ContextFlags = f;
+            c->ContextFlags = (f & 0x40000000u) ? ((f & ~(DWORD)0x18000000u) | 0x88000000u) : f;
             return TRUE;
         }
         DWORD all = cur.ContextFlags;
@@ -3234,6 +3236,8 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     DWORD out = 0;
     DWORD err = tt_hbroker_thread_op(p->u.process.pid, set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, &out);
     if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
+    if (!set && (c->ContextFlags & 0x40000000u /* CONTEXT_EXCEPTION_REQUEST */))
+        c->ContextFlags = (c->ContextFlags & ~(DWORD)0x18000000u) | 0x88000000u /* CONTEXT_EXCEPTION_REPORTING | CONTEXT_EXCEPTION_ACTIVE */;
     return TRUE;
 }
 BOOL tt_rthread_terminate(tt_object *t, DWORD code)
@@ -4976,11 +4980,19 @@ static NTSTATUS open_job_nt(HANDLE *out, DWORD access, const JOA *oa)
 {
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
-    if (!oa) return J_INVALID_PARAMETER;
+    if (!oa) {
+#if !TT_64
+        HANDLE zero = NULL; memcpy(out, &zero, sizeof zero);
+#endif
+        return J_INVALID_PARAMETER;
+    }
     probed_job_oa poa;
     if (NTSTATUS st = probe_job_oa(oa, &poa, false)) return st;
     std::u16string n;
     if (NTSTATUS st = tt_nt_object_name(&poa.local_oa, n, true)) return st;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     tt::U8 name((const WCHAR *)n.c_str());
     HANDLE h = NULL;
     NTSTATUS st = job_open(&h, name, (poa.local_oa.Attributes & J_OBJ_INHERIT) != 0, access);

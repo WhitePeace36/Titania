@@ -442,12 +442,12 @@ NTSTATUS alloc_ex(void **base, SIZE_T *size, ULONG type, ULONG prot, const ADDR_
     /* the pages the range touches: from the start of base's page (a new reservation: of its 64 KiB unit,
      * except MEM_REPLACE_PLACEHOLDER which replaces a 4 KiB-aligned split placeholder) */
     uintptr_t want = (uintptr_t)*base, start = want & ~(uintptr_t)(((type & MEM_RESERVE_) && !(type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) ? 0xFFFF : 0xFFF);
-    /* beyond user space (bug: tried like any address, and reported as a conflict) */
-    if (want > tt_max_app_address()) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_2;
+    /* beyond user space: Win11 x64 returns STATUS_INVALID_PARAMETER; Win11 WoW64 returns STATUS_CONFLICTING_ADDRESSES */
+    if (want > tt_max_app_address()) return TT_64 ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
     /* the first 64 KiB are never user memory: always taken, as Win11 26100 reports it (VirtualAlloc checks first: 87).
      * Bug: start rounded to 0 there and was placed anywhere. */
     if (want && want < 0x10000) return ST_CONFLICTING_ADDRESSES;
-    if (want && *size > tt_max_app_address() - want + 1) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_4;
+    if (want && *size > tt_max_app_address() - want + 1) return TT_64 ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
     if (want + *size < want) return ST_INVALID_PARAMETER;
     SIZE_T n = page_up(want - start + *size);
     if (!*size || !n) return ST_INVALID_PARAMETER;
@@ -694,7 +694,9 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
     if (!*size && total - offset > (uint64_t)(SIZE_MAX - 0xFFFF)) return ST_NO_MEMORY;
     if (*size > SIZE_MAX - 0xFFF) return ST_NO_MEMORY;
     SIZE_T n = *size ? *size : (SIZE_T)(total - offset);
-    if ((uintptr_t)*base > tt_max_app_address() || (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)) return TT_64 ? ST_INVALID_PARAMETER : ST_INVALID_PARAMETER_3;   /* beyond user space */
+    if ((uintptr_t)*base > tt_max_app_address()) return ST_INVALID_PARAMETER;   /* beyond user space */
+    if (*base && n > tt_max_app_address() - (uintptr_t)*base + 1)
+        return TT_64 ? ST_INVALID_PARAMETER : ST_CONFLICTING_ADDRESSES;
     if (pid) {
         uint64_t rbase = (uint64_t)(uintptr_t)*base;
         uint64_t rsize = (uint64_t)*size;
@@ -725,7 +727,8 @@ NTSTATUS map_view(HANDLE sec, HANDLE process, void **base, uint64_t offset, SIZE
         if (!(rsec = tt_memory_file_view_section(o->u.mapping.fd, vis, std::min<uint64_t>(total, (uint64_t)st.st_size),
                                                  (o->u.mapping.prot & SEC_COMMIT) != 0))) return ST_NO_MEMORY;
     }
-    void *p = ::tt_map_view_raw_from(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, *base ? 0 : hi_limit, &err, caller);
+    uintptr_t local_hi = *base ? 0 : (hi_limit ? hi_limit : (TT_64 ? (uintptr_t)0 : tt_max_app_address()));
+    void *p = ::tt_map_view_raw_from(o->u.mapping.fd, vis, o->u.mapping.prot, rsec, o.get(), access, offset, n, *base, local_hi, &err, caller);
     if (file_rsv) tt_memory_section_put(rsec);   /* the view holds its own reference */
     if (!p) return err == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : from_error(err);
     SIZE_T mapped_sz = page_up(n);
@@ -1284,7 +1287,7 @@ static NTSTATUS nt_map_view_of_section_ex_impl(HANDLE sec, HANDLE process, void 
         SIZE_T align = 0x10000;
         for (int tries = 0;; tries++) {   /* another thread may take the gap first */
             uintptr_t at = tt_vm_find(n, lo, hi, align, false);
-            if (at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
+            if (!at || at == (uintptr_t)-1) { at = tries ? 0 : gap_hint(lo, hi, n, align); if (!at) at = find_gap(lo, hi, n, align); }
             if (!at) return trace(ST_NO_MEMORY);
             void *b = (void *)at; SIZE_T sz = local_size;
             NTSTATUS st = map_view(sec, process, &b, off, &sz, alloc_type, prot);
@@ -1537,7 +1540,13 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
     for (uintptr_t p = a; p < e;) {   /* every page committed and accessible */
         MBI m;
-        if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */)) return ST_ACCESS_VIOLATION;
+        if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */)) return ST_ACCESS_VIOLATION;
+        if (m.Protect & 0x100 /* PAGE_GUARD */) {
+            /* Windows NtLockVirtualMemory lifts PAGE_GUARD (without triggering write watches) and fails STATUS_GUARD_PAGE_VIOLATION. */
+            DWORD old_p = 0;
+            tt_virtual_protect((void *)p, 0x1000, m.Protect & ~0x100u, &old_p);
+            return (NTSTATUS)0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */;
+        }
         uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
         if (next <= p) break;
         p = next;
@@ -1962,7 +1971,11 @@ static WINAPI BOOL tt_K32QueryWorkingSet(HANDLE process, void *buf, DWORD size)
 static WINAPI BOOL tt_VirtualLock(void *addr, SIZE_T size)
 {
     NTSTATUS st = nt_lock_virtual_memory_impl((HANDLE)(LONG_PTR)-1, &addr, &size, 1, false);
-    if (st) { tt_set_last_nt_error(st); return FALSE; }
+    if (st) {
+        if (st == (NTSTATUS)0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */) tt_set_last_error((DWORD)st);
+        else tt_set_last_nt_error(st);
+        return FALSE;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualUnlock(void *addr, SIZE_T size)

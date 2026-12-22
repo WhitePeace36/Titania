@@ -1738,7 +1738,22 @@ static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENT
             if (!rmods.empty()) out.push_back(rmods[0].me);
             for (const auto &rm : w64) out.push_back(rm.me);
             if (flags & 0x10u /* TH32CS_SNAPMODULE32 */) {
-                for (const auto &rm : rmods) out.push_back(rm.me);
+                static const char16_t sys32_pat[] = u"\\windows\\system32\\";
+                static const char16_t wow64_rep[] = u"\\windows\\syswow64\\";
+                for (const auto &rm : rmods) {
+                    MODULEENTRY32W_ me = rm.me;
+                    /* Win11 x64 TH32CS_SNAPMODULE32 on a 32-bit WoW64 process reports 32-bit system DLLs under SysWOW64. */
+                    if (me.szExePath[0] && me.szExePath[1] == (WCHAR)':') {
+                        bool match = true;
+                        for (size_t k = 0; k < 18 && match; k++) {
+                            WCHAR c = me.szExePath[2 + k];
+                            if (c >= (WCHAR)'A' && c <= (WCHAR)'Z') c = (WCHAR)(c + 32);
+                            if (c != (WCHAR)sys32_pat[k]) match = false;
+                        }
+                        if (match) memcpy(&me.szExePath[2], wow64_rep, 18 * sizeof(WCHAR));
+                    }
+                    out.push_back(me);
+                }
             }
             return true;
         }

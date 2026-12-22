@@ -88,6 +88,12 @@ constexpr sc_entry sc_list[] = {
 #include "syscall_table.inc"
 #undef TT_SYSCALL
 #undef TT_SYSCALL_NOSTUB
+#if !TT_64
+    { 0x01e9, 4, true, "NtWow64GetNativeSystemInformation" },
+    { 0x01ea, 5, true, "NtWow64QueryInformationProcess64" },
+    { 0x01eb, 7, true, "NtWow64ReadVirtualMemory64" },
+    { 0x01ec, 7, true, "NtWow64WriteVirtualMemory64" },
+#endif
 };
 constexpr unsigned NSYS = sizeof sc_list / sizeof sc_list[0];
 constexpr bool numbered_in_order()
@@ -1926,6 +1932,7 @@ void *tt_syscall_wow64_transition(void)
     void *tr = tt_ntdll_wow64_transition();
     return tr ? tr : (void *)tt_wow64_transition;
 }
+uint32_t tt_syscall_stub_count32(void) { return NSYS; }
 int tt_syscall_stub_info32(const char *name, int *nargs_out)
 {
     int idx = tt_syscall_stub_index(TT_STUBS_NTDLL, name);

@@ -288,8 +288,22 @@ bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
 {
     unsigned i = (unsigned)((uintptr_t)h & 0xFFFF);
     if (i >= (unsigned)__atomic_load_n(&proc_slots, __ATOMIC_ACQUIRE)) return false;
-    *p = proc_slot[i].proc; *unicode = proc_slot[i].unicode;
+    WNDPROC fn = __atomic_load_n(&proc_slot[i].proc, __ATOMIC_ACQUIRE);
+    if (!fn) return false;
+    *p = fn; *unicode = proc_slot[i].unicode;
     return true;
+}
+namespace tt_user32 {
+void proc_handle_invalidate(WNDPROC p, bool unicode)
+{
+    pthread_mutex_lock(&proc_lock);
+    int n = __atomic_load_n(&proc_slots, __ATOMIC_RELAXED);
+    for (int i = 0; i < n; i++) {
+        if (proc_slot[i].proc == p && proc_slot[i].unicode == unicode)
+            __atomic_store_n(&proc_slot[i].proc, (WNDPROC)nullptr, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&proc_lock);
+}
 }
 /* procedure p of kind `unicode` as a caller of kind want_unicode sees it */
 WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool force_handle)

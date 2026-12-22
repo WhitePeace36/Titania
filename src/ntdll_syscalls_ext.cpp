@@ -394,13 +394,50 @@ int cond_wait_deadline(pthread_cond_t *cv, pthread_mutex_t *mu, const struct tim
     return pthread_cond_clockwait(cv, mu, CLOCK_MONOTONIC, deadline);
 }
 
+#if !TT_64
+struct PORT_MESSAGE64_ {
+    union { struct { USHORT DataLength; USHORT TotalLength; } s1; ULONG Length; } u1;
+    union { struct { USHORT Type; USHORT DataInfoOffset; } s2; ULONG ZeroInit; } u2;
+    uint64_t UniqueProcess;
+    uint64_t UniqueThread;
+    ULONG MessageId;
+    ULONG Pad;
+    uint64_t ClientViewSize;
+};
+static_assert(sizeof(PORT_MESSAGE64_) == 40, "PORT_MESSAGE64 size");
+#endif
+
 NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out)
 {
     NTSTATUS st = 0;
     if (!probe_rd(src, sizeof *src, &st)) return st;
-    memcpy(&out.hdr, src, sizeof out.hdr);
-    USHORT dlen = out.hdr.u1.s1.DataLength;
-    USHORT tlen = out.hdr.u1.s1.TotalLength;
+    PORT_MESSAGE_ h32{};
+    memcpy(&h32, src, sizeof h32);
+    USHORT dlen = h32.u1.s1.DataLength;
+    USHORT tlen = h32.u1.s1.TotalLength;
+#if !TT_64
+    if (tlen >= sizeof(PORT_MESSAGE64_) && dlen <= tlen - sizeof(PORT_MESSAGE64_)) {
+        if (tlen > max_len) return ST_INVALID_PARAMETER;
+        if (!probe_rd(src, sizeof(PORT_MESSAGE64_), &st)) return st;
+        PORT_MESSAGE64_ h64{};
+        memcpy(&h64, src, sizeof h64);
+        out.hdr.u1.Length = h64.u1.Length;
+        out.hdr.u2.ZeroInit = h64.u2.ZeroInit;
+        out.hdr.ClientId.UniqueProcess = (HANDLE)(uintptr_t)h64.UniqueProcess;
+        out.hdr.ClientId.UniqueThread = (HANDLE)(uintptr_t)h64.UniqueThread;
+        out.hdr.MessageId = h64.MessageId;
+        out.hdr.ClientViewSize = (SIZE_T)h64.ClientViewSize;
+        out.is_msg64 = true;
+        if (dlen) {
+            if (!probe_rd((const BYTE *)src + sizeof(PORT_MESSAGE64_), dlen, &st)) return st;
+            out.payload.resize(dlen);
+            memcpy(out.payload.data(), (const BYTE *)src + sizeof(PORT_MESSAGE64_), dlen);
+        }
+        return ST_OK;
+    }
+#endif
+    out.hdr = h32;
+    out.is_msg64 = false;
     if (tlen < sizeof(PORT_MESSAGE_) || dlen > tlen - sizeof(PORT_MESSAGE_)) return ST_INVALID_PARAMETER;
     if (tlen > max_len) return ST_INVALID_PARAMETER;
     if (dlen) {
@@ -414,6 +451,30 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
 NTSTATUS copy_port_msg_out(const PortMsg &msg, PORT_MESSAGE_ *dst, SIZE_T *buf_sz_inout)
 {
     NTSTATUS st = 0;
+#if !TT_64
+    if (msg.is_msg64) {
+        SIZE_T need = sizeof(PORT_MESSAGE64_) + msg.payload.size();
+        if (buf_sz_inout) {
+            SIZE_T avail = 0;
+            if (!probe_rd(buf_sz_inout, sizeof avail, &st) || !probe_wr(buf_sz_inout, sizeof avail, &st)) return st;
+            memcpy(&avail, buf_sz_inout, sizeof avail);
+            memcpy(buf_sz_inout, &need, sizeof need);
+            if (avail < need) return ST_BUFFER_TOO_SMALL;
+        }
+        if (!probe_wr(dst, need, &st)) return st;
+        PORT_MESSAGE64_ h64{};
+        h64.u1.s1.DataLength = (USHORT)msg.payload.size();
+        h64.u1.s1.TotalLength = (USHORT)need;
+        h64.u2.ZeroInit = msg.hdr.u2.ZeroInit;
+        h64.UniqueProcess = (uint64_t)(uintptr_t)msg.hdr.ClientId.UniqueProcess;
+        h64.UniqueThread = (uint64_t)(uintptr_t)msg.hdr.ClientId.UniqueThread;
+        h64.MessageId = msg.hdr.MessageId;
+        h64.ClientViewSize = (uint64_t)msg.hdr.ClientViewSize;
+        memcpy(dst, &h64, sizeof h64);
+        if (!msg.payload.empty()) memcpy((BYTE *)dst + sizeof(PORT_MESSAGE64_), msg.payload.data(), msg.payload.size());
+        return ST_OK;
+    }
+#endif
     SIZE_T need = sizeof(PORT_MESSAGE_) + msg.payload.size();
     if (buf_sz_inout) {
         SIZE_T avail = 0;

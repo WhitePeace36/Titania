@@ -2640,7 +2640,7 @@ static WINAPI LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicod
     case -2: return (LONG_PTR)(w->cls && w->cls->atom ? w->cls->atom : 1);   /* internal Win11 win32k window header slots */
     case -1: return (LONG_PTR)(w->style | 1u);
     default:
-        if (idx == 0 && size == sizeof(LONG_PTR) && w->extra && w->ctl_attached && w->cls && !w->cls->system && w->wnd_extra >= (int)sizeof(LONG_PTR))
+        if (idx == 0 && size == sizeof(LONG_PTR) && w->extra && w->ctl_attached && w->cls && !w->cls->system && w->cls->global && w->wnd_extra >= (int)sizeof(LONG_PTR))
             return extra_read(w, 0, sizeof(LONG_PTR));
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
         if (__builtin_expect(is_dlgproc_idx(w, idx, size), 0)) return get_window_long_proc(w, idx, size, unicode);

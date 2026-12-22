@@ -2007,9 +2007,15 @@ static NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+#if !TT_64
+    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
+#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     API(oe, "kernel32", OpenEventW, HANDLE (WINAPI *OpenEventW_t)(DWORD, BOOL, const WCHAR *));
     return opened(oe(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
@@ -2075,9 +2081,15 @@ static NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+#if !TT_64
+    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
+#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     API(om, "kernel32", OpenMutexW, HANDLE (WINAPI *OpenMutexW_t)(DWORD, BOOL, const WCHAR *));
     return opened(om(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
@@ -2170,9 +2182,15 @@ static NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+#if !TT_64
+    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
+#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     API(os, "kernel32", OpenSemaphoreW, HANDLE (WINAPI *OpenSemaphoreW_t)(DWORD, BOOL, const WCHAR *));
     return opened(os(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }
@@ -2239,9 +2257,15 @@ static NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
     KeepLastError keep;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
+#if !TT_64
+    if (!oa) { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); return ST_INVALID_PARAMETER; }
+#endif
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, true, &oa_copy);
     if (st) return st;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(out, &zero, sizeof zero); }
+#endif
     API(ot, "kernel32", OpenWaitableTimerW, HANDLE (WINAPI *OpenWaitableTimerW_t)(DWORD, BOOL, const WCHAR *));
     return opened(ot(access, (oa_copy.Attributes & OBJ_INHERIT) != 0, wname(n)), out, access);
 }

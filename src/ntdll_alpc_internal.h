@@ -194,6 +194,7 @@ struct PortMsg {
     PORT_MESSAGE_ hdr{};
     std::vector<BYTE> payload;
     ULONG_PTR port_context = 0;
+    bool is_msg64 = false;   /* i386 WoW64 legacy LPC 40-byte PORT_MESSAGE64 header */
     std::weak_ptr<struct PortChannel> reply_chan;
 };
 

@@ -234,10 +234,10 @@ static void leak(void)
     CHECK(GetEnvironmentVariableA("DXVK_TT_TEST", e, sizeof e) && !strcmp(e, "1"));
     CHECK(GetEnvironmentVariableA("WINE_TT_WANTED", e, sizeof e) && !strcmp(e, "2"));
     CHECK(GetEnvironmentVariableA("WINEX", e, sizeof e) == 0);
-    /* module paths: Windows paths, the builtins in the system directory (WOW64: SysWOW64) */
-    WCHAR sys[MAX_PATH]; UINT sl = GetSystemDirectoryW(sys, MAX_PATH);
+    /* module paths: Windows paths, the builtins in C:\windows\system32 (Win11 26100 reports system32 on WoW64 too) */
+    WCHAR sys[MAX_PATH], wow[MAX_PATH]; UINT sl = GetSystemDirectoryW(sys, MAX_PATH);
     CHECK(sl > 3 && !_wcsicmp(sys, L"C:\\windows\\system32"));   /* system32 also in WOW64, as Windows */
-    if (sizeof(void *) == 4) { sl = GetSystemWow64DirectoryW(sys, MAX_PATH); CHECK(sl > 3 && !_wcsicmp(sys, L"C:\\windows\\syswow64")); }
+    if (sizeof(void *) == 4) { UINT wl = GetSystemWow64DirectoryW(wow, MAX_PATH); CHECK(wl > 3 && !_wcsicmp(wow, L"C:\\windows\\syswow64")); }
     HMODULE mods[512]; DWORD need = 0;
     CHECK(EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need) && need >= 3 * sizeof(HMODULE));
     for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 512; i++) {

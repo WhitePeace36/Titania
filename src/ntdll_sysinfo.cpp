@@ -662,7 +662,8 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
     static_assert(sizeof(ga_t) == (TT_64 ? 16 : 12), "GROUP_AFFINITY ABI size");
     unsigned long long avail = 0;
     const ULONG entry = memory ? (ULONG)sizeof avail : (ULONG)sizeof ga;
-    ULONG n = len >= 8 + entry ? 8 + entry : (ULONG)sizeof(ULONG);
+    const ULONG min_len = (!TT_64 && !memory) ? 24u /* 8 + sizeof(GROUP_AFFINITY64) */ : 8u + entry;
+    ULONG n = len >= min_len ? 8u + entry : (ULONG)sizeof(ULONG);
     if (!tt_probe_write_range(buf, n, &pst)) return pst;
     memcpy(buf, &zero, sizeof zero);   /* HighestNodeNumber */
     if (n > sizeof(ULONG)) {
@@ -900,7 +901,7 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
 #if TT_64
     if (!query || qlen == 0) return ST_INVALID_PARAMETER;
 #endif
-    if (qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
+    if (query && qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
 #if !TT_64
     /* Win11 26100 WoW64 (wow64.dll!whNtQuerySystemInformationEx) only thunks a fixed set of classes;
      * every other class fails STATUS_INVALID_INFO_CLASS before checking InputBuffer. */
@@ -983,14 +984,50 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
 /* the native view of the system; a 32-bit process here runs on a 64-bit CPU */
 static WINAPI NTSTATUS tt_RtlGetNativeSystemInformation(int cls, void *buf, ULONG len, ULONG *ret)
 {
-    if (cls == 1) {
-        NTSTATUS pst = 0;
-        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
-        if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
-        return processor_info(buf, len, ret, 9);
+    NTSTATUS pst = 0;
+    if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
+    if (cls == 1) return processor_info(buf, len, ret, 9);
+#if !TT_64
+    /* Win11 26100 WoW64 RtlGetNativeSystemInformation supports only the basic/processor/emulation/native-basic classes. */
+    if (cls == 114 /* SystemNativeBasicInformation */) {
+        if (len != 64u || !buf) {
+            if (ret) { ULONG sz = 64u; memcpy(ret, &sz, sizeof sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        /* Fill 64-bit SYSTEM_BASIC_INFORMATION (64 bytes). */
+        struct SBI64 {
+            ULONG Reserved, TimerResolution, PageSize, NumberOfPhysicalPages, LowestPhysicalPageNumber,
+                  HighestPhysicalPageNumber, AllocationGranularity, pad0;
+            uint64_t MinimumUserModeAddress, MaximumUserModeAddress, ActiveProcessorsAffinityMask;
+            char NumberOfProcessors;
+            char pad1[7];
+        } o = {};
+        static_assert(sizeof(SBI64) == 64, "SBI64");
+        ULONG pages = (ULONG)(tt_phys_total() / 4096);
+        o.TimerResolution = 156250; o.PageSize = 4096; o.NumberOfPhysicalPages = pages;
+        o.LowestPhysicalPageNumber = 1; o.HighestPhysicalPageNumber = pages; o.AllocationGranularity = 0x10000;
+        o.MinimumUserModeAddress = 0x10000;
+        o.MaximumUserModeAddress = 0x00007FFFFFFEFFFFull;
+        int n = tt_ncpus();
+        o.ActiveProcessorsAffinityMask = n >= 64 ? ~0ull : ((1ull << n) - 1);
+        o.NumberOfProcessors = (char)n;
+        memcpy(buf, &o, sizeof o);
+        if (ret) { ULONG sz = 64u; memcpy(ret, &sz, sizeof sz); }
+        return ST_SUCCESS;
     }
+    if (cls != 0 && cls != 62 && cls != 63) return ST_INVALID_INFO_CLASS;
+#endif
     typedef NTSTATUS (WINAPI *q_t)(int, void *, ULONG, ULONG *);
-    return ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, buf, len, ret);
+    NTSTATUS qst = ((q_t)tt_builtin_lookup("ntdll", "NtQuerySystemInformation"))(cls, buf, len, ret);
+#if !TT_64
+    /* Win11 WoW64 RtlGetNativeSystemInformation(SystemBasicInformation) reports 4 GiB limit (0xFFFEFFFF). */
+    if (!qst && cls == 0 && buf && len == 44) {
+        ULONG max_addr = 0xFFFEFFFFu;
+        memcpy((char *)buf + 32, &max_addr, sizeof max_addr);
+    }
+#endif
+    return qst;
 }
 
 /* ================================================================== CPU sets */

@@ -355,7 +355,6 @@ static WINAPI NTSTATUS tt_RtlCreateUserThread(HANDLE process, void *sd, BOOLEAN 
     if (out && !tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     if (cid && !tt_probe_write_range(cid, sizeof(CLIENT_ID_), &pst)) return pst;
     if (zero_bits) {
-        if (!TT_64 && zero_bits >= 32) return (NTSTATUS)0xC00000F1u;   /* STATUS_INVALID_PARAMETER_3 */
         SIZE_T rsz = max_stack ? max_stack : 0x100000u;
         if (commit > rsz) rsz = commit;
         if (rsz > SIZE_MAX - 0xFFFFu) return ST_INVALID_PARAMETER;
@@ -836,7 +835,74 @@ __attribute__((visibility("hidden"))) WINAPI NTSTATUS tt_nt_set_context_entry(HA
 }
 }
 #else
-static WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx) { return nt_get_context_thread_impl(h, ctx, true); }
+extern void tt_capture_fp_context32(CONTEXT *ctx);
+extern "C" {
+WINAPI NTSTATUS tt_NtGetContextThread(HANDLE h, void *ctx);
+extern char tt_wow64_transition[], tt_wow64_transition_end[];
+extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_wow64_last_ebp __attribute__((tls_model("initial-exec")));
+__attribute__((visibility("hidden"), used)) NTSTATUS tt_nt_get_context_entry32(HANDLE h, void *ctx, const uint32_t *regs)
+{
+    alignas(16) tt_self_context self = {};
+    CONTEXT &sc = self.ctx;
+    sc.ContextFlags = 0x0001003Fu /* CONTEXT_i386 | CONTEXT_ALL */;
+    sc.Ebx = regs[0];
+    sc.Esi = regs[1];
+    sc.Edi = regs[2];
+    sc.EFlags = regs[4];
+    uintptr_t w_ebp = tt_wow64_last_ebp;
+    uintptr_t ret_eip = regs[5];
+    if (w_ebp && regs[3] == w_ebp && ret_eip >= (uintptr_t)tt_wow64_transition && ret_eip < (uintptr_t)tt_wow64_transition_end) {
+        const uint32_t *wf = (const uint32_t *)w_ebp;
+        sc.Ebp = wf[0];
+        sc.Eip = wf[1];
+        sc.Esp = (DWORD)(w_ebp + 4u);
+    } else {
+        sc.Ebp = regs[3];
+        sc.Eip = (DWORD)ret_eip;
+        sc.Esp = (DWORD)(uintptr_t)&regs[5];
+    }
+    uint16_t cs_v = 0, ds_v = 0, es_v = 0, fs_v = 0, gs_v = 0, ss_v = 0;
+    __asm__ __volatile__("movw %%cs, %0; movw %%ds, %1; movw %%es, %2; movw %%fs, %3; movw %%gs, %4; movw %%ss, %5"
+                         : "=r"(cs_v), "=r"(ds_v), "=r"(es_v), "=r"(fs_v), "=r"(gs_v), "=r"(ss_v));
+    sc.SegCs = cs_v; sc.SegDs = ds_v; sc.SegEs = es_v;
+    sc.SegFs = fs_v; sc.SegGs = gs_v; sc.SegSs = ss_v;
+    tt_capture_fp_context32(&sc);
+    if (tt_xstate_flags() & TT_XS_AVX) tt_ymmh_save(self.ymmh);
+    return nt_get_context_thread_impl(h, ctx, true, &self);
+}
+}
+__asm__(".pushsection .text\n"
+        ".globl tt_NtGetContextThread\n.hidden tt_NtGetContextThread\n.type tt_NtGetContextThread,@function\n"
+        "tt_NtGetContextThread:\n"
+        "    .cfi_startproc\n"
+        "    pushfl\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %ebp\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %edi\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %esi\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    pushl %ebx\n"
+        "    .cfi_adjust_cfa_offset 4\n"
+        "    movl %esp, %eax\n"           /* regs: [ebx, esi, edi, ebp, eflags, ret_eip, h, ctx] */
+        "    movl %esp, %ebp\n"
+        "    andl $-16, %esp\n"
+        "    subl $4, %esp\n"
+        "    pushl %eax\n"                /* arg3: regs */
+        "    pushl 28(%eax)\n"            /* arg2: ctx */
+        "    pushl 24(%eax)\n"            /* arg1: h */
+        "    call tt_nt_get_context_entry32\n"
+        "    movl %ebp, %esp\n"
+        "    popl %ebx\n"
+        "    popl %esi\n"
+        "    popl %edi\n"
+        "    popl %ebp\n"
+        "    addl $4, %esp\n"
+        "    ret $8\n"
+        "    .cfi_endproc\n"
+        ".size tt_NtGetContextThread, .-tt_NtGetContextThread\n"
+        ".popsection\n");
 static WINAPI NTSTATUS tt_NtSetContextThread(HANDLE h, const void *ctx)
 {
     extern bool tt_i386_set_self_context(HANDLE h, const CONTEXT *c, NTSTATUS *nt_st_out);
@@ -909,7 +975,13 @@ static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULO
 /* reserve: a UserApc reserve object or, in Ex on Windows 10 1809+, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1) */
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, 1u, fn, a1, a2, a3);
+    if ((ULONG_PTR)reserve == 1) {
+#if !TT_64
+        return ST_INVALID_HANDLE;
+#else
+        return queue_apc_with_reserve(h, nullptr, 1u, fn, a1, a2, a3);
+#endif
+    }
     return queue_apc_with_reserve(h, reserve, 0, fn, a1, a2, a3);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
@@ -1059,6 +1131,9 @@ static WINAPI NTSTATUS tt_NtOpenProcessTokenEx(HANDLE process, DWORD access, ULO
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(token, &zero, sizeof zero); }
+#endif
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (process != (HANDLE)(LONG_PTR)-1) {
         LONG_PTR v = (LONG_PTR)process;
@@ -1080,6 +1155,9 @@ static WINAPI NTSTATUS tt_NtOpenThreadTokenEx(HANDLE thread, DWORD access, BOOLE
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(token, sizeof *token, &pst)) return pst;
+#if !TT_64
+    { HANDLE zero = NULL; memcpy(token, &zero, sizeof zero); }
+#endif
     if (attrs & ~0x7F2u) return ST_INVALID_PARAMETER;
     if (thread != (HANDLE)(LONG_PTR)-2) {
         LONG_PTR v = (LONG_PTR)thread;

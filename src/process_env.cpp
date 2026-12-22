@@ -918,9 +918,9 @@ char *tt_win_to_unix(const char *win)
     char *res = res_stack;
     auto alloc_res = [&](size_t need) -> char * { return need <= sizeof res_stack ? res_stack : (char *)malloc(need); };
     size_t l = 0, keep = 0;
-    auto map_drive = [&](char drive, char *rest) -> bool {
+    auto map_drive = [&](char drive, char *rest, bool allow_redir = true) -> bool {
         if (!verbatim && *rest) { rest--; *rest = '/'; normalize_win_path(rest, true); rest++; }
-        if (drive == 'c') wow64_redirect(rest);
+        if (drive == 'c' && allow_redir) wow64_redirect(rest);
         size_t rlen = strlen(rest);
         if (drive == 'z') {
             res = alloc_res(rlen + 2);
@@ -956,6 +956,7 @@ char *tt_win_to_unix(const char *win)
          s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4));
     if (s[0] && s[1] == ':') {
         char drive = (char)tolower((unsigned char)s[0]);
+        bool double_root_slash = verbatim && s[2] == '/' && s[3] == '/';
         char *rest = s + 2;
         while (*rest == '/') rest++;
         static __thread int dosdev_depth = 0;
@@ -970,7 +971,7 @@ char *tt_win_to_unix(const char *win)
             dosdev_depth--;
             return r;
         }
-        if (!map_drive(drive, rest)) { free_tmp(); return NULL; }
+        if (!map_drive(drive, rest, !double_root_slash)) { free_tmp(); return NULL; }
     } else if (win_rooted) {
         /* "\foo" / "\": root of the current drive from tt_cwd_get() (never hardcoded drive_c or host Linux /) */
         char drive = 'c';
