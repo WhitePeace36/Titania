@@ -18,6 +18,7 @@
 #include "com.h"
 #include "util/file_url.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <algorithm>
 #include <cctype>
@@ -64,37 +65,6 @@
 #endif
 
 namespace tt_shdocvw_com {
-struct IOleClientSite_wb : tt::IUnknown {
-    virtual HRESULT WINAPI SaveObject() = 0;
-    virtual HRESULT WINAPI GetMoniker(DWORD, DWORD, void **) = 0;
-    virtual HRESULT WINAPI GetContainer(void **) = 0;
-    virtual HRESULT WINAPI ShowObject() = 0;
-    virtual HRESULT WINAPI OnShowWindow(BOOL) = 0;
-    virtual HRESULT WINAPI RequestNewObjectLayout() = 0;
-};
-struct IOleObject_wb : tt::IUnknown {
-    virtual HRESULT WINAPI SetClientSite(IOleClientSite_wb *pClientSite) = 0;
-    virtual HRESULT WINAPI GetClientSite(IOleClientSite_wb **ppClientSite) = 0;
-    virtual HRESULT WINAPI SetHostNames(LPCWSTR szContainerApp, LPCWSTR szContainerObj) = 0;
-    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
-    virtual HRESULT WINAPI SetMoniker(DWORD dwWhichMoniker, void *pmk) = 0;
-    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
-    virtual HRESULT WINAPI InitFromData(void *pDataObject, BOOL fCreation, DWORD dwReserved) = 0;
-    virtual HRESULT WINAPI GetClipboardData(DWORD dwReserved, void **ppDataObject) = 0;
-    virtual HRESULT WINAPI DoVerb(LONG iVerb, void *lpmsg, IOleClientSite_wb *pActiveSite, LONG lindex, HWND hwndParent, const void *lprcPosRect) = 0;
-    virtual HRESULT WINAPI EnumVerbs(void **ppEnumOleVerb) = 0;
-    virtual HRESULT WINAPI Update() = 0;
-    virtual HRESULT WINAPI IsUpToDate() = 0;
-    virtual HRESULT WINAPI GetUserClassID(GUID *pClsid) = 0;
-    virtual HRESULT WINAPI GetUserType(DWORD dwFormOfType, WCHAR **pszUserType) = 0;
-    virtual HRESULT WINAPI SetExtent(DWORD dwDrawAspect, const void *psizel) = 0;
-    virtual HRESULT WINAPI GetExtent(DWORD dwDrawAspect, void *psizel) = 0;
-    virtual HRESULT WINAPI Advise(void *pAdvSink, DWORD *pdwConnection) = 0;
-    virtual HRESULT WINAPI Unadvise(DWORD dwConnection) = 0;
-    virtual HRESULT WINAPI EnumAdvise(void **ppenumAdvise) = 0;
-    virtual HRESULT WINAPI GetMiscStatus(DWORD dwAspect, DWORD *pdwStatus) = 0;
-    virtual HRESULT WINAPI SetColorScheme(void *pLogpal) = 0;
-};
 struct IShellFolder_sd : tt::IUnknown {
     virtual HRESULT WINAPI ParseDisplayName(HWND, void *, LPWSTR, ULONG *, void **, ULONG *) = 0;
     virtual HRESULT WINAPI EnumObjects(HWND, DWORD, void **) = 0;
@@ -220,7 +190,6 @@ namespace {
 
 TT_GUID(CLSID_WebBrowser_,        0x8856f961, 0x340a, 0x11d0, 0xa9, 0x6b, 0x00, 0xc0, 0x4f, 0xd7, 0x05, 0xa2);
 TT_GUID(CLSID_WebBrowser_V1_,     0xeab22ac3, 0x30c1, 0x11cf, 0xa7, 0xeb, 0x00, 0x00, 0xc0, 0x5b, 0xae, 0x0b);
-TT_GUID(IID_IOleObject_wb_,       0x00000112, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InternetExplorer_,  0x0002df01, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InternetShortcut_,  0xfbf23b40, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
 TT_GUID(CLSID_CUrlHistory_,       0x3c374a40, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
@@ -713,6 +682,16 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             pthread_mutex_lock(&owner_->lock_);
             const UrlShortcutData d = owner_->data_;
             pthread_mutex_unlock(&owner_->lock_);
+            auto cleanup_oom = [&](ULONG count) {
+                for (ULONG j = 0; j < count; j++) {
+                    PROPVARIANT prev{};
+                    memcpy(&prev, rgpropvar + j, sizeof(prev));
+                    if (prev.vt == VT_LPWSTR && prev.pwszVal)
+                        tt_CoTaskMemFree(prev.pwszVal);
+                }
+                memset(rgpropvar, 0, sz_pv);
+                return E_OUTOFMEMORY;
+            };
             for (ULONG i = 0; i < cpspec; i++) {
                 tt_shdocvw_com::PROPSPEC_sd spec{};
                 memcpy(&spec, rgpspec + i, sizeof(spec));
@@ -724,7 +703,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     if (!d.url.empty()) {
                         pv.vt = VT_LPWSTR;
                         pv.pwszVal = tt_co_wcsdup_alloc((const WCHAR *)d.url.c_str());
-                        if (!pv.pwszVal) return E_OUTOFMEMORY;
+                        if (!pv.pwszVal) return cleanup_oom(i);
                         found = true;
                     }
                     break;
@@ -732,7 +711,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     if (d.has_icon_file) {
                         pv.vt = VT_LPWSTR;
                         pv.pwszVal = tt_co_wcsdup_alloc((const WCHAR *)d.icon_file.c_str());
-                        if (!pv.pwszVal) return E_OUTOFMEMORY;
+                        if (!pv.pwszVal) return cleanup_oom(i);
                         found = true;
                     }
                     break;
@@ -747,7 +726,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     if (d.has_working_dir) {
                         pv.vt = VT_LPWSTR;
                         pv.pwszVal = tt_co_wcsdup_alloc((const WCHAR *)d.working_dir.c_str());
-                        if (!pv.pwszVal) return E_OUTOFMEMORY;
+                        if (!pv.pwszVal) return cleanup_oom(i);
                         found = true;
                     }
                     break;
@@ -769,7 +748,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     if (d.has_description) {
                         pv.vt = VT_LPWSTR;
                         pv.pwszVal = tt_co_wcsdup_alloc((const WCHAR *)d.description.c_str());
-                        if (!pv.pwszVal) return E_OUTOFMEMORY;
+                        if (!pv.pwszVal) return cleanup_oom(i);
                         found = true;
                     }
                     break;
@@ -777,7 +756,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                     if (d.has_comment) {
                         pv.vt = VT_LPWSTR;
                         pv.pwszVal = tt_co_wcsdup_alloc((const WCHAR *)d.comment.c_str());
-                        if (!pv.pwszVal) return E_OUTOFMEMORY;
+                        if (!pv.pwszVal) return cleanup_oom(i);
                         found = true;
                     }
                     break;
@@ -805,9 +784,10 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                 return E_INVALIDARG;
 
             /* Snapshot and validate all guest strings before locking. */
+            if (cpspec > 4096) return E_INVALIDARG;
             struct Item { ULONG pid; USHORT vt; std::u16string s; int32_t i4; bool clear; };
             std::vector<Item> items;
-            items.reserve(cpspec);
+            items.reserve(cpspec < 64 ? cpspec : 64);
             for (ULONG i = 0; i < cpspec; i++) {
                 tt_shdocvw_com::PROPSPEC_sd spec{};
                 PROPVARIANT pv{};
@@ -889,16 +869,22 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         {
             if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
             if (cpspec == 0) return S_OK;
+            if (cpspec > 4096) return E_INVALIDARG;
             size_t sz = 0;
             if (!rgpspec || !tt::checked_mul((size_t)cpspec, sizeof(tt_shdocvw_com::PROPSPEC_sd), &sz) ||
                 !tt_mem_readable(rgpspec, sz))
                 return E_INVALIDARG;
-            pthread_mutex_lock(&owner_->lock_);
+            std::vector<ULONG> pids;
+            pids.reserve(cpspec < 64 ? cpspec : 64);
             for (ULONG i = 0; i < cpspec; i++) {
                 tt_shdocvw_com::PROPSPEC_sd spec{};
                 memcpy(&spec, rgpspec + i, sizeof(spec));
-                if (spec.ulKind != 1) continue;
-                switch (spec.propid) {
+                if (spec.ulKind == 1) pids.push_back(spec.propid);
+            }
+            pthread_mutex_lock(&owner_->lock_);
+            for (ULONG pid : pids) {
+                switch (pid) {
+                case PID_IS_URL_: owner_->data_.url.clear(); break;
                 case PID_IS_ICONFILE_: owner_->data_.icon_file.clear(); owner_->data_.has_icon_file = false; break;
                 case PID_IS_ICONINDEX_: owner_->data_.icon_index = 0; owner_->data_.has_icon_index = false; break;
                 case PID_IS_WORKINGDIR_: owner_->data_.working_dir.clear(); owner_->data_.has_working_dir = false; break;
@@ -1607,6 +1593,7 @@ public:
             !tt_mem_writable(lpwszSearchURL, bytes))
             return E_INVALIDARG;
         if (pSearchContext) {
+            if (!tt_probe_com_iface(pSearchContext, 4, true)) return E_INVALIDARG;
             WCHAR *bstr = nullptr;
             HRESULT shr;
             { tt::AppCall app; shr = pSearchContext->GetSearchUrl(&bstr); }
