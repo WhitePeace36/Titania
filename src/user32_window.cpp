@@ -344,10 +344,6 @@ bool tt_user32::set_active_cas(tt_window *w, HWND expected)
     if (w) {
         __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
         xproc_fg_clear();
-        if (cur != h) {
-            if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
-            window_event(EVENT_SYSTEM_FOREGROUND_, w);
-        }
     }
     return true;
 }

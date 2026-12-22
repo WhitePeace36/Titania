@@ -1212,6 +1212,7 @@ retry:
 
     /* Win11 releases capture on cross-queue deactivation, not when activating another window on the same input queue. */
     bool same_q = prev_tid && new_tid && same_input_queue(prev_tid, new_tid);
+    bool sent_cap = false;
     HWND cur_c = __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE);
     if (cur_c) {
         tt_window *cw = tt_window_get(cur_c);
@@ -1220,6 +1221,7 @@ retry:
             HWND exp_c = cur_c;
             if (__atomic_compare_exchange_n(&capture_hwnd, &exp_c, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
                 if (cw && !cw->destroyed) {
+                    sent_cap = true;
                     window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, cw);
                     send_notify(cur_c, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
                 }
@@ -1228,7 +1230,10 @@ retry:
         }
     }
     pw = prev ? tt_window_get(prev) : nullptr;
-    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
+    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) {
+        if (!sent_cap && !from_async && ++cas_retry < 8) goto retry;
+        return;
+    }
 
     /* Cross-thread foreground steal (win.c:4160,11506-11635): defer previous thread's deactivation
      * so its queue keeps GetActiveWindow()/GetFocus() until it pumps messages, and deliver
@@ -1244,10 +1249,10 @@ retry:
             if (pw && !pw->destroyed)
                 send_notify(prev, WM_ACTIVATE, pw->minimized ? 0x10000 : 0 /* WA_INACTIVE */, same_thread ? (LPARAM)nh : 0);
         }
+        /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here. */
+        if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
     }
 
-    /* If a re-entrant activation inside WM_NCACTIVATE/WM_ACTIVATE already changed foreground, stop here. */
-    if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
     if (nh) {
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
@@ -1286,6 +1291,10 @@ retry:
         if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
     }
     if (!same_thread && nw) clip_cursor_reset();
+    if (nw && prev != nh) {
+        if (nw->thread) sync_queue_cursor_state((DWORD)nw->thread->tid);
+        window_event(EVENT_SYSTEM_FOREGROUND_, nw);
+    }
 
     if (async_deact_prev) {
         if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
@@ -1322,6 +1331,8 @@ retry:
         }
         return;
     }
+    nw = tt_window_get(nh);
+    if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     /* Reclaiming foreground for our own already-active window (before async deactivation ran):
      * restore focus_hwnd without re-sending WM_ACTIVATEAPP/WM_ACTIVATE (win.c:4162,11637). */
     if (nw_prev_local_act == nh) {
@@ -1331,8 +1342,6 @@ retry:
             __atomic_store_n(&focus_hwnd, nh, __ATOMIC_RELEASE);
         return;
     }
-    nw = tt_window_get(nh);
-    if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
     if (!nw->parent && !tt_is_child(nw) && !nw->message_only && !nw->minimized && (!nw->thread || nw->thread == me)) {
         WINDOWPOS nwp = { nw->hwnd, NULL, nw->rect.left, nw->rect.top,
                           nw->rect.right - nw->rect.left, nw->rect.bottom - nw->rect.top,

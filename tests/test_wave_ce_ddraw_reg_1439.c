@@ -489,6 +489,119 @@ static void test_xthread_activateapp_race(void)
     stop_fg_thread(&fg, thr);
 }
 
+/* Test 7: In-context EVENT_SYSTEM_FOREGROUND hook must observe updated thread-active state
+ * and its cross-thread SetForegroundWindow(other) redirect must not be wiped/canceled by
+ * pending_fg_hwnd exchange / stolen_pending_fg. */
+static struct {
+    HWND trigger_win;
+    HWND redirect_win;
+    int fired;
+    HWND active_in_hook;
+    BOOL redirect_ret;
+    int target_actapp_true;
+    int target_actapp_false;
+    HANDLE target_act_ev;
+} g_fghook;
+
+static LRESULT CALLBACK fghook_target_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_ACTIVATEAPP) {
+        if (wp) {
+            g_fghook.target_actapp_true++;
+            if (g_fghook.target_act_ev) SetEvent(g_fghook.target_act_ev);
+        } else {
+            g_fghook.target_actapp_false++;
+        }
+    }
+    return DefWindowProcA(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI fghook_target_thread(void *arg)
+{
+    FgThreadCtx *ctx = (FgThreadCtx *)arg;
+    WNDCLASSA wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = fghook_target_wndproc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "WaveCEFghookTargetCls";
+    RegisterClassA(&wc);
+    ctx->hwnd = CreateWindowA(wc.lpszClassName, "wave_ce_fghook_tgt", WS_POPUP,
+                              0, 0, 16, 16, NULL, NULL, wc.hInstance, NULL);
+    SetEvent(ctx->ready_ev);
+    MSG msg;
+    while (WaitForSingleObject(ctx->quit_ev, 0) != WAIT_OBJECT_0) {
+        while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
+        Sleep(5);
+    }
+    if (ctx->hwnd) DestroyWindow(ctx->hwnd);
+    UnregisterClassA(wc.lpszClassName, wc.hInstance);
+    return 0;
+}
+
+static void CALLBACK fg_winevent_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
+                                      LONG idObject, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime)
+{
+    (void)hook; (void)idObject; (void)idChild; (void)dwEventThread; (void)dwmsEventTime;
+    if (event == EVENT_SYSTEM_FOREGROUND && hwnd == g_fghook.trigger_win && !g_fghook.fired) {
+        g_fghook.fired = 1;
+        g_fghook.active_in_hook = GetActiveWindow();
+        g_fghook.redirect_ret = SetForegroundWindow(g_fghook.redirect_win);
+    }
+}
+
+static void test_fg_winevent_hook_xthread_redirect(void)
+{
+    FgThreadCtx tgt;
+    memset(&tgt, 0, sizeof(tgt));
+    tgt.ready_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    tgt.release_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    tgt.quit_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE thr = CreateThread(NULL, 0, fghook_target_thread, &tgt, 0, NULL);
+    CHECK(thr != NULL, "fghook CreateThread");
+    CHECK(WaitForSingleObject(tgt.ready_ev, 5000) == WAIT_OBJECT_0 && tgt.hwnd != NULL, "fghook target ready");
+
+    HWND win1 = CreateWindowA("static", "wave_ce_h1", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              0, 0, 100, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    HWND win2 = CreateWindowA("static", "wave_ce_h2", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              20, 20, 100, 100, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    CHECK(win1 != NULL && win2 != NULL, "fghook win1/win2");
+    CHECK(SetForegroundWindow(win1) != 0, "fghook SetForegroundWindow(win1)");
+
+    memset(&g_fghook, 0, sizeof(g_fghook));
+    g_fghook.trigger_win = win2;
+    g_fghook.redirect_win = tgt.hwnd;
+    g_fghook.target_act_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+
+    HWINEVENTHOOK hook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
+                                         GetModuleHandleA(NULL), fg_winevent_proc,
+                                         GetCurrentProcessId(), 0, WINEVENT_INCONTEXT);
+    CHECK(hook != NULL, "fghook SetWinEventHook");
+
+    CHECK(SetForegroundWindow(win2) != 0, "fghook SetForegroundWindow(win2)");
+    CHECK(g_fghook.fired == 1, "fghook EVENT_SYSTEM_FOREGROUND fired for win2");
+    CHECK(g_fghook.active_in_hook == win2, "fghook GetActiveWindow() in hook=%p want %p",
+          (void *)g_fghook.active_in_hook, (void *)win2);
+    CHECK(g_fghook.redirect_ret != 0, "fghook SetForegroundWindow(tgt.hwnd) inside hook succeeded");
+
+    CHECK(WaitForSingleObject(g_fghook.target_act_ev, 3000) == WAIT_OBJECT_0, "fghook target received WM_ACTIVATEAPP(1)");
+    Sleep(30); /* allow any spurious stolen_pending_fg deactivation to drain if buggy */
+    CHECK(GetForegroundWindow() == tgt.hwnd, "fghook foreground=%p want tgt %p",
+          (void *)GetForegroundWindow(), (void *)tgt.hwnd);
+    CHECK(GetActiveWindow() == NULL, "fghook main GetActiveWindow()=%p want NULL", (void *)GetActiveWindow());
+    CHECK(g_fghook.target_actapp_true == 1 && g_fghook.target_actapp_false == 0,
+          "fghook target WM_ACTIVATEAPP true=%d false=%d (want 1/0)",
+          g_fghook.target_actapp_true, g_fghook.target_actapp_false);
+
+    if (hook) UnhookWinEvent(hook);
+    CloseHandle(g_fghook.target_act_ev);
+    DestroyWindow(win2);
+    DestroyWindow(win1);
+    stop_fg_thread(&tgt, thr);
+}
+
 int main(void)
 {
     test_non_fg_no_topmost();
@@ -497,6 +610,7 @@ int main(void)
     test_desktop_fg_loss();
     test_activateapp_show_and_clear_nowinchg();
     test_xthread_activateapp_race();
+    test_fg_winevent_hook_xthread_redirect();
     printf("test_wave_ce_ddraw_reg_1439: %d passed, %d failed\n", g_pass, g_fail);
     if (g_fail == 0) printf("TEST_WAVE_CE_DDRAW_REG_1439 OK\n");
     return g_fail ? 1 : 0;
