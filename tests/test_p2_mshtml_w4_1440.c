@@ -806,6 +806,32 @@ static void test_activex_object_hosting(void)
                         IDispatchEx_Release(el_dx);
                     }
 
+                    /* Direct IDispatch::GetIDsOfNames + IDispatch::Invoke on <object> (non-IDispatchEx callers / VBScript) */
+                    IDispatch *el_disp = NULL;
+                    CHECK(IHTMLElement_QueryInterface(el, &IID_IDispatch, (void **)&el_disp) == S_OK && el_disp != NULL,
+                          "QI IDispatch on <object>");
+                    if (el_disp) {
+                        LPOLESTR nm_c1 = L"axCollideOne";
+                        LPOLESTR nm_pg = L"ping";
+                        DISPID id_c1 = -1, id_pg = -1;
+                        DISPPARAMS dp0 = { NULL, NULL, 0, 0 };
+                        VARIANT vr;
+                        VariantInit(&vr);
+                        CHECK(IDispatch_GetIDsOfNames(el_disp, &IID_NULL, &nm_c1, 1, 0, &id_c1) == S_OK && id_c1 >= 0x40000000,
+                              "IDispatch::GetIDsOfNames('axCollideOne') remapped >= 0x40000000");
+                        CHECK(IDispatch_Invoke(el_disp, id_c1, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &vr, NULL, NULL) == S_OK &&
+                              V_VT(&vr) == VT_I4 && V_I4(&vr) == 1111,
+                              "IDispatch::Invoke('axCollideOne') -> 1111 (vt=%d val=%ld)", V_VT(&vr), V_I4(&vr));
+                        VariantClear(&vr);
+                        CHECK(IDispatch_GetIDsOfNames(el_disp, &IID_NULL, &nm_pg, 1, 0, &id_pg) == S_OK && id_pg >= 0x40000000,
+                              "IDispatch::GetIDsOfNames('ping') remapped >= 0x40000000");
+                        CHECK(IDispatch_Invoke(el_disp, id_pg, &IID_NULL, 0, DISPATCH_METHOD, &dp0, &vr, NULL, NULL) == S_OK &&
+                              V_VT(&vr) == VT_I4 && V_I4(&vr) == 4242,
+                              "IDispatch::Invoke('ping') -> 4242 (vt=%d val=%ld)", V_VT(&vr), V_I4(&vr));
+                        VariantClear(&vr);
+                        IDispatch_Release(el_disp);
+                    }
+
                     /* Bad-pointer probes on IHTMLObjectElement */
                     CHECK(IHTMLObjectElement_get_object(obj, NULL) == E_POINTER, "get_object(NULL) -> E_POINTER");
                     CHECK(IHTMLObjectElement_get_object(obj, (IDispatch **)0x1) == E_POINTER, "get_object(0x1) -> E_POINTER");

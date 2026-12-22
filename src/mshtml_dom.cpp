@@ -5100,12 +5100,18 @@ HRESULT WINAPI DomNode::GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, 
     return kDispEUnknown;
 }
 
-HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp,
-                               VARIANT *res, EXCEPINFO *, UINT *)
+HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, DISPPARAMS *dp,
+                               VARIANT *res, EXCEPINFO *ei, UINT *)
 {
     if (res) {
         if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(res);
+    }
+    /* Forward remapped ActiveX DISPIDs (kAxDispidBase..kAxDispidMax) before expando/select checks */
+    if (id >= kAxDispidBase && id <= kAxDispidMax) {
+        std::shared_ptr<IActiveXObjectHost> ax;
+        pthread_mutex_lock(&tree_->mu_); ax = ax_host_; pthread_mutex_unlock(&tree_->mu_);
+        return ax ? ax->forward_invoke(id, lcid, flags, dp, res, ei, nullptr) : kDispEMember;
     }
     const bool is_get = (flags & 2) != 0;
     const bool is_put = (flags & 4) != 0 || (flags & 8) != 0;
@@ -5130,7 +5136,7 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
         return kDispEMember;
     }
 
-    if (id >= kNodeExpandoBase) {
+    if (id >= kNodeExpandoBase && id < kAxDispidBase) {
         size_t idx = (size_t)(id - kNodeExpandoBase);
         if (is_get && res) {
             std::shared_ptr<VariantBox> box;
@@ -5399,12 +5405,6 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
             if (hr != kDispEMember) return hr;
         }
     }
-    /* Forward remapped ActiveX DISPIDs (kAxDispidBase..kAxDispidMax) to the hosted ActiveX control */
-    if (id >= kAxDispidBase && id <= kAxDispidMax) {
-        std::shared_ptr<IActiveXObjectHost> ax;
-        pthread_mutex_lock(&tree_->mu_); ax = ax_host_; pthread_mutex_unlock(&tree_->mu_);
-        if (ax) return ax->forward_invoke(id, 0, flags, dp, res, nullptr, nullptr);
-    }
     return kDispEMember;
 }
 
@@ -5484,7 +5484,7 @@ HRESULT WINAPI DomNode::DispExSub::GetMemberName(DISPID id, BSTR *pbstrName)
 {
     if (!pbstrName || !tt_mem_writable(pbstrName, sizeof(BSTR))) return E_POINTER;
     *pbstrName = nullptr;
-    if (id >= kNodeExpandoBase) {
+    if (id >= kNodeExpandoBase && id < kAxDispidBase) {
         size_t idx = (size_t)(id - kNodeExpandoBase);
         pthread_mutex_lock(&n_->tree_->mu_);
         std::u16string nm;
