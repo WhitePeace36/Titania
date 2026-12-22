@@ -222,6 +222,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
     };
     SiteBox *site = NULL;
+    struct SelfPin {
+        HttpRequest *p;
+        explicit SelfPin(HttpRequest *x) : p(x) { p->AddRef(); }
+        ~SelfPin() { p->Release(); }
+    };
 
     struct SafetyTearOff final : IObjectSafety_ {
         HttpRequest *owner;
@@ -271,6 +276,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
             if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
+            SelfPin pin(owner);
             SiteBox *next = NULL;
             SiteBox *probe = NULL;
             if (s) {
@@ -499,11 +505,6 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         pthread_cond_broadcast(&sink_cv);
     }
-    struct SelfPin {
-        HttpRequest *p;
-        explicit SelfPin(HttpRequest *x) : p(x) { p->AddRef(); }
-        ~SelfPin() { p->Release(); }
-    };
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
@@ -1096,6 +1097,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
     {
+        SelfPin pin(this);
         if (d) {
             if (!tt_probe_com_iface(d, 7, true)) return E_INVALIDARG;
             tt::AppCall app;

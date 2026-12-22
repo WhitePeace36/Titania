@@ -15,6 +15,7 @@
 #include <winhttp.h>
 #include <initguid.h>
 #include <ole2.h>
+#include <ocidl.h>
 #include <msxml6.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -246,6 +247,19 @@ static void test_winhttp_proxy_settings_ex_abi(void)
                   (unsigned long)r1, (unsigned long long)out->ullGenerationId);
             DWORD r2 = fn_free(0, out);
             CHECK(r2 == 0 && out->ullGenerationId == 0, "WinHttpFreeProxySettingsEx r=%lu", (unsigned long)r2);
+            /* Unaligned (+1 byte) guest out buffer round-trip (must use bounce buffer, zero UB) */
+            BYTE ubuf[sizeof(TestProxySettingsEx) + 8];
+            memset(ubuf, 0xA5, sizeof ubuf);
+            TestProxySettingsEx *uout = (TestProxySettingsEx *)(ubuf + 1);
+            DWORD ur1 = fn_res(res, uout);
+            TestProxySettingsEx snap;
+            memcpy(&snap, uout, sizeof snap);
+            CHECK(ur1 == 0 && snap.ullGenerationId >= 1 && ubuf[0] == 0xA5 && ubuf[1 + sizeof(TestProxySettingsEx)] == 0xA5,
+                  "WinHttpGetProxySettingsResultEx unaligned(+1) ur1=%lu gen=%llu", (unsigned long)ur1, (unsigned long long)snap.ullGenerationId);
+            DWORD ur2 = fn_free(0, uout);
+            memcpy(&snap, uout, sizeof snap);
+            CHECK(ur2 == 0 && snap.ullGenerationId == 0 && ubuf[0] == 0xA5 && ubuf[1 + sizeof(TestProxySettingsEx)] == 0xA5,
+                  "WinHttpFreeProxySettingsEx unaligned(+1) ur2=%lu", (unsigned long)ur2);
             VirtualFree(mem, 0, MEM_RELEASE);
         }
         WinHttpCloseHandle(res);
@@ -502,9 +516,142 @@ static void test_msxml_http_uafs(WORD port)
         }
     }
 
+    /* 4e. Review #371 #2: IObjectWithSite::SetSite and put_onreadystatechange re-entrant Release UAF */
+    {
+        extern void test_msxml_setsite_and_put_sink_reent(void);
+        test_msxml_setsite_and_put_sink_reent();
+    }
+
     SysFreeString(mget);
     SysFreeString(uok);
     SysFreeString(uslow);
+}
+
+/* ---- 4e. IObjectWithSite::SetSite and put_onreadystatechange re-entrant Release SelfPin ---- */
+static const GUID iid_iobjectwithsite_local = { 0xfc4801a3, 0x2ba9, 0x11cf, { 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52 } };
+
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    IXMLHTTPRequest *req_to_drop;
+    IObjectWithSite *ows_to_drop;
+    int dropped;
+    LONG destroyed;
+} ReentSiteObj;
+
+static HRESULT WINAPI rsite_qi(IUnknown *u, REFIID iid, void **out)
+{
+    ReentSiteObj *s = (ReentSiteObj *)u;
+    *out = NULL;
+    if (!s->dropped && s->req_to_drop) {
+        /* Drop the caller's last external ref on HttpRequest mid-SetSite before owner->mu lock! */
+        IXMLHTTPRequest *r = s->req_to_drop; s->req_to_drop = NULL;
+        IObjectWithSite *o = s->ows_to_drop; s->ows_to_drop = NULL;
+        s->dropped = 1;
+        if (o) o->lpVtbl->Release(o);
+        IXMLHTTPRequest_Release(r);
+    }
+    if (IsEqualGUID(iid, &IID_IUnknown)) { InterlockedIncrement(&s->refs); *out = u; return S_OK; }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rsite_addref(IUnknown *u) { return (ULONG)InterlockedIncrement(&((ReentSiteObj *)u)->refs); }
+static ULONG WINAPI rsite_release(IUnknown *u)
+{
+    ReentSiteObj *s = (ReentSiteObj *)u;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 0) InterlockedExchange(&s->destroyed, 1);
+    return (ULONG)r;
+}
+static IUnknownVtbl g_rsite_vtbl = { rsite_qi, rsite_addref, rsite_release };
+
+typedef struct {
+    IDispatch iface;
+    LONG refs;
+    IXMLHTTPRequest *req_to_drop;
+    int dropped;
+    LONG destroyed;
+} ReentAddRefSink;
+
+static HRESULT WINAPI rad_qi(IDispatch *d, REFIID iid, void **out)
+{
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &IID_IDispatch)) {
+        InterlockedIncrement(&((ReentAddRefSink *)d)->refs);
+        *out = d;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rad_addref(IDispatch *d)
+{
+    ReentAddRefSink *s = (ReentAddRefSink *)d;
+    ULONG nr = (ULONG)InterlockedIncrement(&s->refs);
+    if (!s->dropped && s->req_to_drop) {
+        /* Drop the caller's last external ref on HttpRequest inside put_onreadystatechange -> d->AddRef()! */
+        IXMLHTTPRequest *r = s->req_to_drop;
+        s->req_to_drop = NULL;
+        s->dropped = 1;
+        IXMLHTTPRequest_Release(r);
+    }
+    return nr;
+}
+static ULONG WINAPI rad_release(IDispatch *d)
+{
+    ReentAddRefSink *s = (ReentAddRefSink *)d;
+    LONG r = InterlockedDecrement(&s->refs);
+    if (r == 0) InterlockedExchange(&s->destroyed, 1);
+    return (ULONG)r;
+}
+static HRESULT WINAPI rad_tic(IDispatch *d, UINT *n) { (void)d; *n = 0; return S_OK; }
+static HRESULT WINAPI rad_ti(IDispatch *d, UINT i, LCID l, ITypeInfo **t) { (void)d; (void)i; (void)l; *t = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI rad_ids(IDispatch *d, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)d; (void)r; (void)n; (void)c; (void)l; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI rad_invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *a)
+{ (void)d; (void)id; (void)r; (void)l; (void)f; (void)p; (void)res; (void)e; (void)a; return S_OK; }
+static IDispatchVtbl g_rad_vtbl = { rad_qi, rad_addref, rad_release, rad_tic, rad_ti, rad_ids, rad_invoke };
+
+void test_msxml_setsite_and_put_sink_reent(void)
+{
+    /* SetSite re-entrant Release: site QI drops last external ref on HttpRequest */
+    {
+        IXMLHTTPRequest *req = NULL;
+        IObjectWithSite *ows = NULL;
+        CHECK(CoCreateInstance(&clsid_xmlhttp60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&req) == S_OK && req,
+              "4e SetSite CoCreateInstance");
+        if (req) {
+            CHECK(IXMLHTTPRequest_QueryInterface(req, &iid_iobjectwithsite_local, (void **)&ows) == S_OK && ows,
+                  "4e QI IObjectWithSite");
+            if (ows) {
+                ReentSiteObj site;
+                memset(&site, 0, sizeof site);
+                site.iface.lpVtbl = &g_rsite_vtbl;
+                site.refs = 1;
+                site.req_to_drop = req;
+                site.ows_to_drop = ows;
+                /* SetSite must survive last-ref drop inside site->QI via SelfPin(owner) and destroy HttpRequest on exit */
+                HRESULT hr = ows->lpVtbl->SetSite(ows, &site.iface);
+                CHECK(hr == S_OK && site.dropped == 1, "4e SetSite re-entrant Release hr=0x%lx dropped=%d", (unsigned long)hr, site.dropped);
+                CHECK(rsite_release(&site.iface) == 0 && site.destroyed == 1, "4e site cleaned up (refs=%ld)", (long)site.refs);
+            } else {
+                IXMLHTTPRequest_Release(req);
+            }
+        }
+    }
+    /* put_onreadystatechange re-entrant Release: sink AddRef drops last external ref on HttpRequest */
+    {
+        IXMLHTTPRequest *req = NULL;
+        CHECK(CoCreateInstance(&clsid_xmlhttp60, NULL, CLSCTX_INPROC_SERVER, &IID_IXMLHTTPRequest, (void **)&req) == S_OK && req,
+              "4e put_onreadystatechange CoCreateInstance");
+        if (req) {
+            ReentAddRefSink sk;
+            memset(&sk, 0, sizeof sk);
+            sk.iface.lpVtbl = &g_rad_vtbl;
+            sk.refs = 1;
+            sk.req_to_drop = req;
+            HRESULT hr = IXMLHTTPRequest_put_onreadystatechange(req, &sk.iface);
+            CHECK(hr == S_OK && sk.dropped == 1, "4e put_onreadystatechange re-entrant Release hr=0x%lx dropped=%d", (unsigned long)hr, sk.dropped);
+            CHECK(rad_release(&sk.iface) == 0 && sk.destroyed == 1, "4e addref-sink cleaned up (refs=%ld)", (long)sk.refs);
+        }
+    }
 }
 
 /* ---- 5. msxml3 DOMDocument.3.0 loadXML + transformNode (deps/lib/{arch}/{libxml2,libxslt}) ---- */

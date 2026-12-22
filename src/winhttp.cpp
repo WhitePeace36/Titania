@@ -3500,7 +3500,11 @@ struct alignas(TT_64 ? 8 : 4) WinHttpProxySettingsEx_ {
 #if !TT_64
 #pragma pack(pop)
 #endif
-static_assert(sizeof(WinHttpProxySettingsEx_) == (TT_64 ? 72 : 44), "WINHTTP_PROXY_SETTINGS_EX size");
+static_assert(sizeof(WinHttpProxySettingsEx_) == (TT_64 ? 72 : 44) &&
+              offsetof(WinHttpProxySettingsEx_, pac_url) == 16 &&
+              offsetof(WinHttpProxySettingsEx_, bypasses) == (TT_64 ? 48 : 32) &&
+              offsetof(WinHttpProxySettingsEx_, conn_name) == (TT_64 ? 64 : 40),
+              "WINHTTP_PROXY_SETTINGS_EX ABI");
 struct WinHttpQueryConnGroupResult_ { DWORD count; void *groups; };
 
 struct ConnProxyStore {
@@ -3867,12 +3871,13 @@ static WINAPI DWORD tt_WinHttpGetProxySettingsResultEx(void *resolver, WinHttpPr
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     PROXY_SETTINGS base = {};
     if (w->parent) tt_WinHttpReadProxySettings(w->parent->self, nullptr, FALSE, FALSE, nullptr, nullptr, &base);
-    memset(out, 0, sizeof *out);
-    out->generation_id = base.dwCurrentSettingsVersion ? base.dwCurrentSettingsVersion : 1u;
-    out->flags = base.dwFlags ? base.dwFlags : 1u;
-    out->pac_url = base.pwszAutoconfigUrl; base.pwszAutoconfigUrl = nullptr;
-    out->proxy = base.pwszProxy; base.pwszProxy = nullptr;
-    out->conn_name = base.pwszConnectionName; base.pwszConnectionName = nullptr;
+    WinHttpProxySettingsEx_ tmp{};
+    tmp.generation_id = base.dwCurrentSettingsVersion ? base.dwCurrentSettingsVersion : 1u;
+    tmp.flags = base.dwFlags ? base.dwFlags : 1u;
+    tmp.pac_url = base.pwszAutoconfigUrl; base.pwszAutoconfigUrl = nullptr;
+    tmp.proxy = base.pwszProxy; base.pwszProxy = nullptr;
+    tmp.conn_name = base.pwszConnectionName; base.pwszConnectionName = nullptr;
+    memcpy(out, &tmp, sizeof tmp);
     tt_WinHttpFreeProxySettings(&base);
     return 0;
 }
@@ -3880,13 +3885,20 @@ static WINAPI DWORD tt_WinHttpFreeProxySettingsEx(DWORD type, WinHttpProxySettin
 {
     (void)type;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    wh_local_free(out->pac_url); wh_local_free(out->proxy); wh_local_free(out->secure_proxy);
-    wh_local_free(out->conn_name);
-    if (out->bypasses) {
+    WinHttpProxySettingsEx_ tmp{};
+    memcpy(&tmp, out, sizeof tmp);
+    wh_local_free(tmp.pac_url); wh_local_free(tmp.proxy); wh_local_free(tmp.secure_proxy);
+    wh_local_free(tmp.conn_name);
+    if (tmp.bypasses) {
         size_t bytes = 0;
-        if (out->bypass_count && !__builtin_mul_overflow((size_t)out->bypass_count, sizeof(WCHAR *), &bytes) && tt_mem_readable(out->bypasses, bytes))
-            for (DWORD i = 0; i < out->bypass_count; i++) wh_local_free(out->bypasses[i]);
-        wh_local_free(out->bypasses);
+        if (tmp.bypass_count && !__builtin_mul_overflow((size_t)tmp.bypass_count, sizeof(WCHAR *), &bytes) && tt_mem_readable(tmp.bypasses, bytes)) {
+            for (DWORD i = 0; i < tmp.bypass_count; i++) {
+                WCHAR *bp = nullptr;
+                memcpy(&bp, (const char *)tmp.bypasses + (size_t)i * sizeof(WCHAR *), sizeof bp);
+                wh_local_free(bp);
+            }
+        }
+        wh_local_free(tmp.bypasses);
     }
     memset(out, 0, sizeof *out);
     return 0;
