@@ -379,22 +379,60 @@ int main(int argc, char **argv)
         CloseHandle(s1);
     }
 
-    /* ---- B. SIB-SD-4: dup_access invalid specific bits + Token SD persistence ---- */
+    /* ---- B. SIB-SD-4: Win11 ObDuplicateObject ValidAccessMask masking + Token SD persistence ---- */
     {
+        typedef LONG (WINAPI *pNtQueryObject_t)(HANDLE, ULONG, void *, ULONG, ULONG *);
+        pNtQueryObject_t pNtQO = (pNtQueryObject_t)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+        struct { ULONG attr, access, hcnt, pcnt; ULONG pad[10]; } obi;
+
+        /* Win11 ObDuplicateObject: TargetAccess = DesiredAccess & (ValidAccessMask | ACCESS_SYSTEM_SECURITY);
+         * unsupported specific bits in 0x0000FFFF are stripped, reserved high bits (0x0CE00000) fail with
+         * ERROR_ACCESS_DENIED, and widening beyond SourceAccess is still checked against the object's SD. */
         HANDLE ev = CreateEventW(&sa_empty, TRUE, FALSE, NULL);
-        HANDLE dup = NULL;
+        HANDLE dup = NULL, ev_sync = NULL;
+        /* Event ValidAccessMask is 0x001F0003; bit 0x00000004 is masked to 0 */
+        CHECK(DuplicateHandle(cur, ev, cur, &dup, 0x00000004u, FALSE, 0) && dup,
+              "DuplicateHandle(Event, invalid bit 0x4) masks to 0");
+        if (dup) {
+            memset(&obi, 0, sizeof obi);
+            CHECK(pNtQO && pNtQO(dup, 0, &obi, sizeof obi, NULL) == 0 && obi.access == 0,
+                  "Event dup 0x4 GrantedAccess == 0");
+            CloseHandle(dup); dup = NULL;
+        }
         SetLastError(0);
-        /* Event ValidAccessMask is 0x001F0003; bit 0x00000004 is invalid */
-        CHECK(!DuplicateHandle(cur, ev, cur, &dup, 0x00000004u, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
-              "DuplicateHandle(Event, invalid bit 0x4) denied");
-        if (dup) { CloseHandle(dup); dup = NULL; }
+        CHECK(!DuplicateHandle(cur, ev, cur, &dup, 0x04000000u, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
+              "DuplicateHandle(Event, reserved bit 0x04000000) denied");
+        CHECK(DuplicateHandle(cur, ev, cur, &ev_sync, SYNCHRONIZE, FALSE, 0) && ev_sync, "downgrade Event to SYNCHRONIZE");
+        SetLastError(0);
+        CHECK(!DuplicateHandle(cur, ev_sync, cur, &dup, EVENT_MODIFY_STATE, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
+              "empty-DACL Event cannot widen SYNCHRONIZE -> EVENT_MODIFY_STATE");
+        if (ev_sync) CloseHandle(ev_sync);
 
         HANDLE mtx = CreateMutexW(&sa_empty, FALSE, NULL);
+        HANDLE mtx_sync = NULL;
+        /* Mutex ValidAccessMask is 0x001F0001; bit 0x00000002 is masked out */
+        CHECK(DuplicateHandle(cur, mtx, cur, &dup, 0x00000002u, FALSE, 0) && dup,
+              "DuplicateHandle(Mutex, invalid bit 0x2) masks to 0");
+        if (dup) {
+            memset(&obi, 0, sizeof obi);
+            CHECK(pNtQO && pNtQO(dup, 0, &obi, sizeof obi, NULL) == 0 && obi.access == 0,
+                  "Mutex dup 0x2 GrantedAccess == 0");
+            CloseHandle(dup); dup = NULL;
+        }
+        CHECK(DuplicateHandle(cur, mtx, cur, &mtx_sync, 0x00100002u, FALSE, 0) && mtx_sync,
+              "DuplicateHandle(Mutex, 0x100002) masks to SYNCHRONIZE");
+        if (mtx_sync) {
+            memset(&obi, 0, sizeof obi);
+            CHECK(pNtQO && pNtQO(mtx_sync, 0, &obi, sizeof obi, NULL) == 0 && obi.access == SYNCHRONIZE,
+                  "Mutex dup 0x100002 GrantedAccess == SYNCHRONIZE");
+            SetLastError(0);
+            CHECK(!DuplicateHandle(cur, mtx_sync, cur, &dup, MUTANT_QUERY_STATE, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
+                  "empty-DACL Mutex cannot widen SYNCHRONIZE -> MUTANT_QUERY_STATE");
+            CloseHandle(mtx_sync);
+        }
         SetLastError(0);
-        /* Mutex ValidAccessMask is 0x001F0001; bit 0x00000002 is invalid */
-        CHECK(!DuplicateHandle(cur, mtx, cur, &dup, 0x00000002u, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
-              "DuplicateHandle(Mutex, invalid bit 0x2) denied");
-        if (dup) { CloseHandle(dup); dup = NULL; }
+        CHECK(!DuplicateHandle(cur, mtx, cur, &dup, 0x04000000u, FALSE, 0) && GetLastError() == ERROR_ACCESS_DENIED,
+              "DuplicateHandle(Mutex, reserved bit 0x04000000) denied");
         CloseHandle(mtx);
         CloseHandle(ev);
 

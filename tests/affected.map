@@ -8620,3 +8620,8 @@ src/user32_events.cpp                    ^test_wwm_layered_clickthrough_1440\b
 src/wlhints.cpp                          ^test_wwm_layered_clickthrough_1440\b
 src/wayland_surface.cpp                  ^test_wwm_layered_clickthrough_1440\b
 tests/test_wwm_layered_clickthrough_1440.c ^test_wwm_layered_clickthrough_1440\b
+src/sync.cpp                   ^test_ww_dup_access_1440\b
+src/ntdll.cpp                  ^test_ww_dup_access_1440\b
+src/hbroker.cpp                ^test_ww_dup_access_1440\b
+src/security_objects.cpp       ^test_ww_dup_access_1440\b
+tests/test_ww_dup_access_1440.c ^test_ww_dup_access_1440\b

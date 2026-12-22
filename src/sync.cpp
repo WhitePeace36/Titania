@@ -673,7 +673,8 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
     }
     if (o->type == TT_OBJ_FILE) {
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
-        if (access & ~0xF31F01FFu) return false;
+        /* Win11 ObDuplicateObject: reject reserved high bits (0x0CE00000); tt_file_access masks specific bits to ValidAccessMask. */
+        if (access & 0x0CE00000u) return false;
         DWORD have = granted ? (granted & 0x001F01FFu) : (o->u.file.access ? (o->u.file.access & 0x001F01FFu) : 0x001F01FFu);
         DWORD sacl = access & 0x01000000u;
         bool have_sacl = (granted & 0x01000000u) || (!granted && (o->u.file.access & 0x01000000u));
@@ -700,30 +701,31 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
     auto dup_checked = [&](auto map_fn, DWORD all_mask, DWORD valid_extra = 0) -> bool {
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
         DWORD valid = all_mask | valid_extra;
-        if (access & ~(0xF3000000u | valid)) return false;
+        /* Win11 ObDuplicateObject: reject reserved high bits (0x0CE00000), mask specific bits to ValidAccessMask. */
+        if (access & 0x0CE00000u) return false;
         DWORD m = map_fn(access);
         DWORD have = granted ? (granted & valid) : all_mask;
         DWORD sacl = access & 0x01000000u;
         bool have_sacl = (granted & 0x01000000u) != 0;
         bool need_sacl = sacl && !have_sacl;
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
-            DWORD explicit_req = map_fn(access & ~0x02000000u) & ~TT_ACCESS_TRACKED_;
+            DWORD explicit_req = map_fn(access & ~0x02000000u) & valid;
             DWORD eff = 0;
-            if (!check_max(explicit_req, sacl, have, have_sacl, valid, (m & ~TT_ACCESS_TRACKED_) & valid, &eff)) return false;
+            if (!check_max(explicit_req, sacl, have, have_sacl, valid, m & valid, &eff)) return false;
             *want = (eff & valid) | sacl | TT_ACCESS_TRACKED_;
             return true;
         }
-        DWORD req = m & ~TT_ACCESS_TRACKED_;
+        DWORD req = m & valid;
         if (((req & ~have) || need_sacl) && !check_widen(req | sacl)) return false;
-        *want = (req & valid) | sacl | TT_ACCESS_TRACKED_;
+        *want = req | sacl | TT_ACCESS_TRACKED_;
         return true;
     };
     if (o->type == TT_OBJ_CUSTOM) {
         if (o->u.custom.kind == 'K') {   /* tokens: the rights asked for, by the token mapping */
             extern DWORD tt_token_rights(DWORD access);   /* security.cpp */
             if (opts & 2) { *want = granted; return true; }
-            if (access & ~0xF31F01FFu) return false;
-            DWORD have = (granted && granted != 0x80000000u) ? (granted & 0x001F01FFu) : 0x000F01FFu;
+            if (access & 0x0CE00000u) return false;
+            DWORD have = !granted ? 0x000F01FFu : (granted == 0x80000000u ? 0u : (granted & 0x001F01FFu));
             DWORD sacl = access & 0x01000000u;
             bool have_sacl = (granted & 0x01000000u) != 0;
             bool need_sacl = sacl && !have_sacl;

@@ -3539,6 +3539,7 @@ run "test_apiset_local_ucrt_1440 (FragPunk API-set/KnownDLL system32 resolution 
 run "test_arc_ulw_paint_1440 (Arc Raiders splash ULW/unredirected WS_EX_LAYERED paint suppression & Win11 explicit-invalidation parity)" "TEST_ARC_ULW_PAINT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_arc_ulw_paint_1440.exe
 run "test_veh_fastpath_1440 (Wave 1440: Aion 2 SEH/VEH lock-free RCU snapshot, FSGSBASE, modtab cache, NtContinue & debug-log fastpath)" "TEST_VEH_FASTPATH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_veh_fastpath_1440.exe
 run "test_wwm_layered_clickthrough_1440 (WWM DuiShadowWnd WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 click-through parity)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
+run "test_ww_dup_access_1440 (Wuthering Waves / Chromium WebView2 ObDuplicateObject ValidAccessMask masking, cross-process restricted-token dup & reserved-bit/widening parity)" "TEST_WW_DUP_ACCESS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_dup_access_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
