@@ -1790,45 +1790,50 @@ static NTSTATUS kmt_insert_named_bundle(tt_object *o, kmt_nt_bundle *b, const st
     o->name = strdup(canon.c_str());
     if (!o->name) return KMT_STATUS_NO_MEMORY;
     kmt_state *st = kmt();
-    tt::ScopedLock nl(st->name_reg_lock);
+    tt_object *drop_ex = nullptr;
+    NTSTATUS status = KMT_STATUS_SUCCESS;
     {
-        tt::ScopedRdLock l(st->lock);
-        auto it = st->named_ci_map.find(lc);
-        if (it != st->named_ci_map.end()) {
-            if (tt_object *ex = tt_named_lookup(it->second.first.c_str())) {
-                tt_object_release(ex);
-                return KMT_STATUS_OBJECT_NAME_COLLISION;
+        tt::ScopedLock nl(st->name_reg_lock);
+        {
+            tt::ScopedRdLock l(st->lock);
+            auto it = st->named_ci_map.find(lc);
+            if (it != st->named_ci_map.end()) {
+                drop_ex = tt_named_lookup(it->second.first.c_str());
+            }
+        }
+        if (drop_ex) {
+            status = KMT_STATUS_OBJECT_NAME_COLLISION;
+        } else if ((drop_ex = tt_named_lookup(canon.c_str())) != nullptr) {
+            status = KMT_STATUS_OBJECT_NAME_COLLISION;
+        } else {
+            /* Publish cross-process name BEFORE tt_named_insert(o) so a live-peer collision never leaves o in tt_named. */
+            int pr = kmt_reg_publish_name(lc);
+            if (pr == 1) {
+                status = KMT_STATUS_OBJECT_NAME_COLLISION;
+            } else {
+                {
+                    tt::ScopedWrLock l(st->lock);
+                    auto it = st->named_ci_map.find(lc);
+                    if (it != st->named_ci_map.end() && it->second.first != canon) {
+                        drop_ex = tt_named_lookup(it->second.first.c_str());
+                    }
+                    if (!drop_ex) {
+                        drop_ex = tt_named_insert(o);
+                        if (!drop_ex) {
+                            b->ci_key = lc;
+                            st->named_ci_map[lc] = { canon, b };
+                        }
+                    }
+                }
+                if (drop_ex) {
+                    if (pr == 0) kmt_reg_unpublish_name(lc);
+                    status = KMT_STATUS_OBJECT_NAME_COLLISION;
+                }
             }
         }
     }
-    if (tt_object *ex = tt_named_lookup(canon.c_str())) {
-        tt_object_release(ex);
-        return KMT_STATUS_OBJECT_NAME_COLLISION;
-    }
-    /* Publish cross-process name BEFORE tt_named_insert(o) so a live-peer collision never leaves o in tt_named. */
-    int pr = kmt_reg_publish_name(lc);
-    if (pr == 1) return KMT_STATUS_OBJECT_NAME_COLLISION;
-    tt_object *collision = nullptr;
-    {
-        tt::ScopedWrLock l(st->lock);
-        auto it = st->named_ci_map.find(lc);
-        if (it != st->named_ci_map.end() && it->second.first != canon) {
-            collision = tt_named_lookup(it->second.first.c_str());
-        }
-        if (!collision) {
-            collision = tt_named_insert(o);
-            if (!collision) {
-                b->ci_key = lc;
-                st->named_ci_map[lc] = { canon, b };
-            }
-        }
-    }
-    if (collision) {
-        tt_object_release(collision);
-        if (pr == 0) kmt_reg_unpublish_name(lc);
-        return KMT_STATUS_OBJECT_NAME_COLLISION;
-    }
-    return KMT_STATUS_SUCCESS;
+    if (drop_ex) tt_object_release(drop_ex);
+    return status;
 }
 
 static tt_object *kmt_lookup_named_bundle_ci(const std::string &canon, bool allow_remote = true)

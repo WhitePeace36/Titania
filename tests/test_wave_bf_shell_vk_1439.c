@@ -958,6 +958,37 @@ static int child_review_checks(const char *mode, const char *arg1, const char *a
     return fails ? 1 : 0;
 }
 
+typedef struct {
+    PFN_D3DKMTShareObjects pShareObjs;
+    UINT hResource;
+    WCHAR wname[96];
+    volatile LONG ok_count;
+    volatile LONG bad_status;
+    volatile LONG start_go;
+} mt_hammer_ctx;
+
+static DWORD WINAPI mt_share_hammer_thread(LPVOID param)
+{
+    mt_hammer_ctx *ctx = (mt_hammer_ctx *)param;
+    USTR us = { (USHORT)(wcslen(ctx->wname) * sizeof(WCHAR)), (USHORT)((wcslen(ctx->wname) + 1) * sizeof(WCHAR)), ctx->wname };
+    OA oa = { sizeof(OA), NULL, &us, 0, NULL, NULL };
+    while (!InterlockedCompareExchange(&ctx->start_go, 0, 0)) SwitchToThread();
+    for (int i = 0; i < 120; i++) {
+        HANDLE h = NULL;
+        NTSTATUS st = ctx->pShareObjs(1, &ctx->hResource, &oa, GENERIC_ALL, &h);
+        if (st == 0 && h != NULL) {
+            InterlockedIncrement(&ctx->ok_count);
+            CloseHandle(h);
+        } else if (st == (NTSTATUS)0xC0000035 && h == NULL) {
+            /* Expected race collision against the peer thread's live handle. */
+        } else {
+            InterlockedIncrement(&ctx->bad_status);
+            if (h) CloseHandle(h);
+        }
+    }
+    return 0;
+}
+
 static void test_xproc_vk_and_d3dkmt(const char *exe)
 {
     DWORD pid = GetCurrentProcessId();
@@ -1379,6 +1410,35 @@ static void test_xproc_vk_and_d3dkmt(const char *exe)
         snprintf(args, sizeof args, "child_rev open_name %s x", rname);
         CHECK(run_child(exe, args) == 0, "child opens named KMT object after rapid close+recreate");
         if (h_cur) CloseHandle(h_cur);
+    }
+
+    /* C3b. Multi-threaded D3DKMTShareObjects + CloseHandle collision hammer on same name (regression for name_reg_lock reentrancy deadlock) */
+    {
+        mt_hammer_ctx hctx;
+        memset(&hctx, 0, sizeof hctx);
+        hctx.pShareObjs = pShareObjs;
+        hctx.hResource = ca2.hResource;
+        char hname[96];
+        snprintf(hname, sizeof hname, "\\BaseNamedObjects\\wave_bf_1439_mthammer_%lu", (unsigned long)pid);
+        MultiByteToWideChar(CP_UTF8, 0, hname, -1, hctx.wname, 96);
+        HANDLE th[2];
+        th[0] = CreateThread(NULL, 0, mt_share_hammer_thread, &hctx, 0, NULL);
+        th[1] = CreateThread(NULL, 0, mt_share_hammer_thread, &hctx, 0, NULL);
+        CHECK(th[0] != NULL && th[1] != NULL, "mt hammer CreateThread");
+        InterlockedExchange(&hctx.start_go, 1);
+        if (th[0] && th[1]) {
+            DWORD wr = WaitForMultipleObjects(2, th, TRUE, 15000);
+            CHECK(wr == WAIT_OBJECT_0, "mt hammer WaitForMultipleObjects (wr=%lu, deadlock check)", (unsigned long)wr);
+            CHECK(hctx.bad_status == 0 && hctx.ok_count > 0, "mt hammer ok=%ld bad=%ld", (long)hctx.ok_count, (long)hctx.bad_status);
+        }
+        if (th[0]) CloseHandle(th[0]);
+        if (th[1]) CloseHandle(th[1]);
+        /* Verify name is completely clean after hammer finishes. */
+        USTR u_h = { (USHORT)(wcslen(hctx.wname) * sizeof(WCHAR)), (USHORT)((wcslen(hctx.wname) + 1) * sizeof(WCHAR)), hctx.wname };
+        OA oa_h = { sizeof(OA), NULL, &u_h, 0, NULL, NULL };
+        HANDLE h_post = NULL;
+        CHECK(pShareObjs(1, &ca2.hResource, &oa_h, GENERIC_ALL, &h_post) == 0 && h_post != NULL, "post-hammer ShareObjects clean");
+        if (h_post) CloseHandle(h_post);
     }
 
     /* C4. Cross-process global-shared monitored fence (shm page live signal/observe) */
