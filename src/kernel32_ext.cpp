@@ -1707,7 +1707,7 @@ extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD
 }
 
 #ifdef __x86_64__
-static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out);
+static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out, bool *ntdll_live_out = nullptr);
 #endif
 static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
 {
@@ -2102,7 +2102,7 @@ static const remote_mod *psapi_find_remote_mod(const std::vector<remote_mod> &rm
 }
 #ifdef __x86_64__
 /* Win11 26100 64-bit WoW64 host layer modules visible to 64-bit PSAPI callers inspecting a 32-bit process. */
-static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out)
+static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out, bool *ntdll_live_out)
 {
     static const char *const names[] = {
         "ntdll.dll", "wow64.dll", "wow64base.dll", "wow64win.dll", "wow64con.dll", "wow64cpu.dll"
@@ -2121,6 +2121,7 @@ static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out)
             }
         }
     }
+    if (ntdll_live_out) *ntdll_live_out = (nt_base != 0);
     const uintptr_t synth_base = UINT64_C(0x7FF000100000);
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         remote_mod rm = {};
@@ -2185,10 +2186,11 @@ static void wow64_build_pe64_hdr(uint8_t hdr[0x1000], uint64_t image_base, uint3
 static bool wow64_host_rpm(HANDLE p, pid_t pid, const void *addr, void *buf, SIZE_T n, ssize_t *got_out, int *err_out)
 {
     extern int tt_process_is_32bit(HANDLE h);
-    if ((uintptr_t)addr < UINT64_C(0x100000000) || tt_process_is_32bit(p) <= 0) return false;
-    std::vector<remote_mod> w64;
-    psapi_wow64_host_mods((DWORD)pid, w64);
     uintptr_t a = (uintptr_t)addr;
+    if (a < UINT64_C(0x100000000) || n > ~(uintptr_t)0 - a || tt_process_is_32bit(p) <= 0) return false;
+    std::vector<remote_mod> w64;
+    bool ntdll_live = false;
+    psapi_wow64_host_mods((DWORD)pid, w64, &ntdll_live);
     for (size_t i = 0; i < w64.size(); i++) {
         uintptr_t base = (uintptr_t)w64[i].me.modBaseAddr;
         size_t msz = (size_t)w64[i].me.modBaseSize;
@@ -2196,27 +2198,36 @@ static bool wow64_host_rpm(HANDLE p, pid_t pid, const void *addr, void *buf, SIZ
         size_t off = a - base;
         size_t avail = msz - off;
         size_t take = n <= avail ? n : avail;
-        if (!tt_mem_writable(buf, take)) {
-            *got_out = -1;
-            *err_out = EFAULT;
-            return true;
-        }
-        if (i == 0) {
+        if (i == 0 && ntdll_live) {
             /* Live 64-bit ntdll.dll mapped in this x64 process shares the exact Win11 PE64 layout */
             struct iovec lv = { buf, take }, rv = { (void *)a, take };
             ssize_t r = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
-            if (r > 0) { *got_out = r; return true; }
+            *got_out = r;
+            if (r < 0) *err_out = errno;
+            return true;
         }
-        if (off < 0x1000u) {
-            uint8_t hdr[0x1000];
-            wow64_build_pe64_hdr(hdr, base, (uint32_t)msz);
-            size_t htake = std::min<size_t>(take, 0x1000u - off);
-            memcpy(buf, hdr + off, htake);
-            if (take > htake) memset((uint8_t *)buf + htake, 0, take - htake);
-        } else {
-            memset(buf, 0, take);
+        /* Copy via process_vm_writev(getpid(), ...) so bad/PAGE_GUARD/concurrently-unmapped guest buf
+         * never faults and never strips PAGE_GUARD before tt_ReadProcessMemory's single check. */
+        uint8_t hdr[0x1000];
+        if (off < sizeof hdr) wow64_build_pe64_hdr(hdr, base, (uint32_t)msz);
+        static const uint8_t zero_page[0x1000] = {};
+        size_t done_b = 0;
+        while (done_b < take) {
+            size_t cur_off = off + done_b;
+            const uint8_t *src = cur_off < sizeof hdr ? (hdr + cur_off) : zero_page;
+            size_t chunk = cur_off < sizeof hdr
+                ? std::min<size_t>(take - done_b, sizeof hdr - cur_off)
+                : std::min<size_t>(take - done_b, sizeof zero_page);
+            struct iovec li = { (void *)src, chunk }, ri = { (uint8_t *)buf + done_b, chunk };
+            ssize_t w = process_vm_writev(getpid(), &li, 1, &ri, 1, 0);
+            if (w <= 0) {
+                if (!done_b) { *got_out = w; *err_out = errno; return true; }
+                break;
+            }
+            done_b += (size_t)w;
+            if ((size_t)w < chunk) break;
         }
-        *got_out = (ssize_t)take;
+        *got_out = (ssize_t)done_b;
         return true;
     }
     return false;
@@ -2981,16 +2992,16 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (pid && p != (HANDLE)(LONG_PTR)-1) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) pidfd = o->u.process.pidfd; }
     if (!n) { if (done) *done = 0; return TRUE; }
     if (!buf) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
+        if (done) *done = 0;
+        tt_set_last_nt_error((NTSTATUS)0x8000000D);
+        return FALSE;
+    }
     bool self = !pid;
     if (self) {
         /* Win11 MmCopyVirtualMemory validates the entire source range before copying: a span crossing
          * into PAGE_NOACCESS / PAGE_GUARD / uncommitted memory returns ERROR_PARTIAL_COPY with *done = 0. */
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
-        if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
-            if (done) *done = 0;
-            tt_set_last_nt_error((NTSTATUS)0x8000000D);
-            return FALSE;
-        }
         uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
         uintptr_t last = (uintptr_t)addr + n - 1;
         bool retried_lazy = false;
@@ -3017,7 +3028,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got != (ssize_t)n) {
+    if (got < 0 || (SIZE_T)got != n) {
         int saved_errno = errno;
         extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
         extern bool tt_vm_cow_materialize(void *addr, size_t len);        /* kernel32_vm.cpp */
@@ -3055,7 +3066,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
      * ended); ended meanwhile: what was read may be another process's (review 145 (d)) */
     if (!self && !still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
-    if (got != (ssize_t)n) { tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
+    if (got < 0 || (SIZE_T)got != n) { tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     return TRUE;
 }
 /* pages a write may put bytes into as they are: committed, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE or

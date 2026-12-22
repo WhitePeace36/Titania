@@ -118,7 +118,6 @@ int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);  
 #if !TT_64
 extern uint8_t *tt_peb64_shadow;
 #else
-extern int tt_process_is_32bit(HANDLE h);
 extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx);
 #endif
 extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);

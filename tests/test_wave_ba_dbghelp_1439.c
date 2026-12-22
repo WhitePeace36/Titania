@@ -28,6 +28,7 @@ typedef BOOL (WINAPI *pSymInitialize_t)(HANDLE, PCSTR, BOOL);
 typedef BOOL (WINAPI *pSymCleanup_t)(HANDLE);
 typedef BOOL (WINAPI *pSymRefresh_t)(HANDLE);
 typedef DWORD64 (WINAPI *pSymLoadModuleExW_t)(HANDLE, HANDLE, PCWSTR, PCWSTR, DWORD64, DWORD, PMODLOAD_DATA, DWORD);
+typedef DWORD64 (WINAPI *pSymGetModuleBase64_t)(HANDLE, DWORD64);
 typedef BOOL (WINAPI *pSymGetModuleInfoW64_t)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
 typedef BOOL (WINAPI *pEnumLoadedW64_t)(HANDLE, PENUMLOADED_MODULES_CALLBACKW64, PVOID);
 typedef BOOL (WINAPI *pSymEnumW64_t)(HANDLE, PSYM_ENUMMODULES_CALLBACKW64, PVOID);
@@ -38,6 +39,7 @@ static pSymInitialize_t pSymInitialize;
 static pSymCleanup_t pSymCleanup;
 static pSymRefresh_t pSymRefreshModuleList;
 static pSymLoadModuleExW_t pSymLoadModuleExW;
+static pSymGetModuleBase64_t pSymGetModuleBase64;
 static pSymGetModuleInfoW64_t pSymGetModuleInfoW64;
 static pEnumLoadedW64_t pEnumerateLoadedModulesW64;
 static pSymEnumW64_t pSymEnumerateModulesW64;
@@ -81,6 +83,55 @@ static void test_self_modules_dual_arch(void)
     }
     CHECK(pSymRefreshModuleList(self), "SymRefreshModuleList(self) failed: %lu", GetLastError());
     CHECK(pSymCleanup(self), "SymCleanup(self) failed: %lu", GetLastError());
+
+    /* Review finding 2a: SymLoadModuleExW on a fake handle with missing image must not clobber LastError to ERROR_INVALID_HANDLE */
+    HANDLE fake = (HANDLE)(ULONG_PTR)0x1234;
+    CHECK(pSymInitialize(fake, NULL, FALSE), "SymInitialize(fake) failed: %lu", GetLastError());
+    SetLastError(0);
+    DWORD64 fbase = pSymLoadModuleExW(fake, NULL, L"C:\\nonexistent_wave_ba_1439.dll", NULL, 0x20000000ULL, 0x1000, NULL, 0);
+    DWORD fle = GetLastError();
+    CHECK(fbase == 0x20000000ULL && fle != ERROR_INVALID_HANDLE,
+          "fake handle SymLoadModuleExW: base=0x%llx err=%lu (must not be ERROR_INVALID_HANDLE)",
+          (unsigned long long)fbase, fle);
+    CHECK(pSymCleanup(fake), "SymCleanup(fake) failed");
+
+#ifndef _WIN64
+    /* Review finding 2b (i386): >4 GiB base must not truncate and read low-32-bit remote PE memory */
+    if (hnt) {
+        WCHAR self_path[MAX_PATH], cmd[MAX_PATH + 32];
+        if (GetModuleFileNameW(NULL, self_path, ARRAYSIZE(self_path)) > 0) {
+            _snwprintf(cmd, ARRAYSIZE(cmd), L"\"%s\" --child-sleep", self_path);
+            STARTUPINFOW si;
+            PROCESS_INFORMATION pi;
+            memset(&si, 0, sizeof si);
+            si.cb = sizeof si;
+            memset(&pi, 0, sizeof pi);
+            if (CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                CHECK(pSymInitialize(pi.hProcess, NULL, FALSE), "SymInitialize(i386 child) failed");
+                DWORD64 hi_base = 0x100000000ULL | (DWORD)(ULONG_PTR)hnt;
+                DWORD64 lb = pSymLoadModuleExW(pi.hProcess, NULL, L"C:\\nonexistent_wave_ba_hi32.dll", NULL, hi_base, 0x1000, NULL, 0);
+                CHECK(lb == hi_base, "i386 >4GiB SymLoadModuleExW got 0x%llx", (unsigned long long)lb);
+                IMAGEHLP_MODULEW64 mi;
+                memset(&mi, 0, sizeof mi);
+                mi.SizeOfStruct = sizeof mi;
+                CHECK(pSymGetModuleInfoW64(pi.hProcess, hi_base, &mi), "i386 >4GiB SymGetModuleInfoW64 failed");
+                CHECK(mi.ImageSize == 0x1000 && mi.TimeDateStamp == 0,
+                      "i386 >4GiB truncated into low-32 ntdll: size=0x%lx ts=0x%lx", mi.ImageSize, mi.TimeDateStamp);
+                /* Also with size == 0: must not read low-32 ntdll's SizeOfImage, so +0x100 has no module base */
+                DWORD64 hi_base2 = 0x200000000ULL | (DWORD)(ULONG_PTR)hnt;
+                CHECK(pSymLoadModuleExW(pi.hProcess, NULL, L"C:\\nonexistent_wave_ba_hi32b.dll", NULL, hi_base2, 0, NULL, 0) == hi_base2,
+                      "i386 >4GiB size=0 SymLoadModuleExW failed");
+                CHECK(pSymGetModuleBase64(pi.hProcess, hi_base2 + 0x100) == 0,
+                      "i386 >4GiB size=0 read truncated low-32 ntdll SizeOfImage");
+                CHECK(pSymCleanup(pi.hProcess), "SymCleanup(i386 child) failed");
+                TerminateProcess(pi.hProcess, 0);
+                WaitForSingleObject(pi.hProcess, 3000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+        }
+    }
+#endif
 }
 
 #ifdef _WIN64
@@ -321,7 +372,23 @@ static void test_wow64_debug_and_dbghelp(void)
               "wow64.dll MachineType=0x%lx ts=0x%lx", mi.MachineType, mi.TimeDateStamp);
         CHECK(pSymCleanup(pi.hProcess), "SymCleanup failed");
 
-        /* Boundary & access checks on ReadProcessMemory / GetMappedFileNameW for synthetic wow64.dll */
+        /* Review finding 2c: SymLoadModuleExW under SYMOPT_DEFERRED_LOADS with size == 0 discovers ImageSize */
+        pSymSetOptions((old_opt & ~SYMOPT_INCLUDE_32BIT_MODULES) | SYMOPT_DEFERRED_LOADS);
+        CHECK(pSymInitialize(pi.hProcess, NULL, FALSE), "SymInitialize(deferred) failed");
+        DWORD64 db = pSymLoadModuleExW(pi.hProcess, NULL, w64_path, NULL, en0.wow64_dll_base, 0, NULL, 0);
+        CHECK(db == en0.wow64_dll_base, "deferred SymLoadModuleExW(wow64.dll, size=0) got 0x%llx", (unsigned long long)db);
+        memset(&mi, 0, sizeof mi);
+        mi.SizeOfStruct = sizeof mi;
+        CHECK(pSymGetModuleInfoW64(pi.hProcess, en0.wow64_dll_base, &mi), "deferred SymGetModuleInfoW64 failed");
+        CHECK(mi.ImageSize == en0.wow64_dll_size && mi.SymType == SymDeferred,
+              "deferred wow64.dll size=0x%lx (want 0x%lx) symtype=%d", mi.ImageSize, en0.wow64_dll_size, (int)mi.SymType);
+        DWORD64 hit_base = pSymGetModuleBase64(pi.hProcess, en0.wow64_dll_base + 0x100);
+        CHECK(hit_base == en0.wow64_dll_base, "deferred SymGetModuleBase64(+0x100) got 0x%llx want 0x%llx",
+              (unsigned long long)hit_base, (unsigned long long)en0.wow64_dll_base);
+        CHECK(pSymCleanup(pi.hProcess), "SymCleanup(deferred) failed");
+        pSymSetOptions(old_opt & ~SYMOPT_INCLUDE_32BIT_MODULES);
+
+        /* Boundary, wraparound, PAGE_GUARD & access checks on ReadProcessMemory / GetMappedFileNameW for synthetic wow64.dll */
         BYTE tmp[64];
         SIZE_T nread = 0;
         CHECK(ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)(en0.wow64_dll_base + 0x1000), tmp, sizeof tmp, &nread) &&
@@ -334,6 +401,29 @@ static void test_wow64_debug_and_dbghelp(void)
         SetLastError(0);
         CHECK(!ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)en0.wow64_dll_base, NULL, 16, &nread) &&
               GetLastError() == ERROR_NOACCESS, "RPM NULL buf: err=%lu want NOACCESS", GetLastError());
+
+        /* Review finding 1a: wrapping size (SIZE_T)-1 must fail with *done == 0 and leave buffer untouched */
+        memset(tmp, 0xA5, sizeof tmp);
+        SetLastError(0);
+        nread = 999;
+        CHECK(!ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)en0.wow64_dll_base, tmp, (SIZE_T)-1, &nread) &&
+              nread == 0, "RPM wraparound (SIZE_T)-1: nread=%Iu want 0 (err=%lu)", nread, GetLastError());
+        CHECK(tmp[0] == 0xA5 && tmp[sizeof(tmp) - 1] == 0xA5, "RPM wraparound overwrote destination buffer");
+
+        /* Review finding 1b: PAGE_READWRITE | PAGE_GUARD destination fails with ERROR_NOACCESS and *done == 0 */
+        BYTE *gpage = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(gpage != NULL, "VirtualAlloc guard page failed");
+        if (gpage) {
+            memset(gpage, 0x5A, 64);
+            DWORD oldp = 0;
+            CHECK(VirtualProtect(gpage, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect PAGE_GUARD failed");
+            SetLastError(0);
+            nread = 999;
+            CHECK(!ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)en0.wow64_dll_base, gpage, 64, &nread) &&
+                  GetLastError() == ERROR_NOACCESS && nread == 0,
+                  "RPM PAGE_GUARD buf: err=%lu nread=%Iu want NOACCESS/0", GetLastError(), nread);
+            VirtualFree(gpage, 0, MEM_RELEASE);
+        }
 
         WCHAR small_buf[4];
         SetLastError(0);
@@ -432,8 +522,12 @@ static void test_wow64_debug_and_dbghelp(void)
 }
 #endif
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc > 1 && strcmp(argv[1], "--child-sleep") == 0) {
+        Sleep(10000);
+        return 0;
+    }
     HMODULE hdbg = LoadLibraryA("dbghelp.dll");
     CHECK(hdbg != NULL, "LoadLibraryA(dbghelp.dll) failed: %lu", GetLastError());
     if (hdbg) {
@@ -443,11 +537,13 @@ int main(void)
         pSymCleanup = (pSymCleanup_t)GetProcAddress(hdbg, "SymCleanup");
         pSymRefreshModuleList = (pSymRefresh_t)GetProcAddress(hdbg, "SymRefreshModuleList");
         pSymLoadModuleExW = (pSymLoadModuleExW_t)GetProcAddress(hdbg, "SymLoadModuleExW");
+        pSymGetModuleBase64 = (pSymGetModuleBase64_t)GetProcAddress(hdbg, "SymGetModuleBase64");
         pSymGetModuleInfoW64 = (pSymGetModuleInfoW64_t)GetProcAddress(hdbg, "SymGetModuleInfoW64");
         pEnumerateLoadedModulesW64 = (pEnumLoadedW64_t)GetProcAddress(hdbg, "EnumerateLoadedModulesW64");
         pSymEnumerateModulesW64 = (pSymEnumW64_t)GetProcAddress(hdbg, "SymEnumerateModulesW64");
         CHECK(pSymGetOptions && pSymSetOptions && pSymInitialize && pSymCleanup && pSymRefreshModuleList &&
-              pSymLoadModuleExW && pSymGetModuleInfoW64 && pEnumerateLoadedModulesW64 && pSymEnumerateModulesW64,
+              pSymLoadModuleExW && pSymGetModuleBase64 && pSymGetModuleInfoW64 &&
+              pEnumerateLoadedModulesW64 && pSymEnumerateModulesW64,
               "missing dbghelp exports");
         if (!g_fails) {
             test_self_modules_dual_arch();
