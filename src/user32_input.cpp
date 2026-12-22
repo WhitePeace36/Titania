@@ -492,9 +492,17 @@ static int kbd_list_effective(int n, HANDLE *out)
             if (!dup && eff_n < 32) eff[eff_n++] = h;
         }
     }
-    if (n <= 0 || !out) return eff_n;
+    if (n == 0 || !out) return eff_n;
+    if (n < 0) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     int copy_n = std::min(n, eff_n);
-    if (copy_n > 0) memcpy(out, eff, (size_t)copy_n * sizeof(HANDLE));
+    if (copy_n > 0) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(out, (size_t)copy_n * sizeof(HANDLE), &pst)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
+        memcpy(out, eff, (size_t)copy_n * sizeof(HANDLE));
+    }
     return copy_n;
 }
 static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l)
@@ -539,6 +547,12 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
      * plain KLF_ACTIVATE sets the calling thread's HKL without clobbering other threads. */
     HANDLE h = tt_kbd_load(n, (activate && for_proc) ? f : (f & ~0x1u));
     if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        kbd_replaced.erase(std::remove_if(kbd_replaced.begin(), kbd_replaced.end(), [&](const auto &e) {
+            return e.first == h;
+        }), kbd_replaced.end());
+    }
     if (activate) {
         thread_hkl_set(ser, h, for_proc);
         if (h != prev) layout_changed(h);
@@ -556,22 +570,28 @@ HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT fl
     HANDLE nh = tt_LoadKeyboardLayoutW(klid, flags);
     if (!nh) return NULL;
     if (nh != hkl) {
-        tt::ScopedLock g(thread_hkl_lock);
-        bool updated = false;
-        for (auto it = kbd_replaced.begin(); it != kbd_replaced.end(); ++it) {
-            if (it->second == hkl) {
-                if (it->first == nh) kbd_replaced.erase(it);
-                else it->second = nh;
-                updated = true;
-                break;
-            }
-        }
-        if (!updated) kbd_replaced.push_back({ hkl, nh });
-        for (auto &e : thread_hkls) if (e.second == hkl) e.second = nh;
-    }
-    if (nh != hkl) {
         tt_imm_unload_hkl(hkl);
         tt_kbd_unload(hkl);
+        /* Only record an in-place replacement in kbd_replaced when hkl stays in tt_kbd_list
+         * (e.g. compositor-owned layouts that cannot be unloaded); dynamic layouts are gone. */
+        HANDLE raw[32];
+        int raw_n = tt_kbd_list(32, raw);
+        if (raw_n > 32) raw_n = 32;
+        bool still_present = false;
+        for (int i = 0; i < raw_n; i++) if (raw[i] == hkl) { still_present = true; break; }
+        tt::ScopedLock g(thread_hkl_lock);
+        bool updated = false;
+        for (auto it = kbd_replaced.begin(); it != kbd_replaced.end(); ) {
+            if (it->second == hkl) {
+                updated = true;
+                if (it->first == nh) it = kbd_replaced.erase(it);
+                else { it->second = nh; ++it; }
+            } else {
+                ++it;
+            }
+        }
+        if (!updated && still_present) kbd_replaced.push_back({ hkl, nh });
+        for (auto &e : thread_hkls) if (e.second == hkl) e.second = nh;
     }
     return nh;
 }
@@ -590,6 +610,9 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
     bool ok = tt_imm_unload_hkl(l) || tt_kbd_unload(l);
     if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock g(thread_hkl_lock);
+    kbd_replaced.erase(std::remove_if(kbd_replaced.begin(), kbd_replaced.end(), [&](const auto &e) {
+        return e.first == l || e.second == l;
+    }), kbd_replaced.end());
     thread_hkls.erase(std::remove_if(thread_hkls.begin(), thread_hkls.end(), [&](const auto &e) {
         return e.second == l;
     }), thread_hkls.end());

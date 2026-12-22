@@ -769,6 +769,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
 
 void show_dialog(HWND h)
 {
+    if (visible(h)) return;
     if (style_of(h) & WS_CHILD_) { show_window(h, 5 /* SW_SHOW */); return; }
     send(h, WM_SHOWWINDOW_, TRUE, 0);
     if (!is_window(h)) return;

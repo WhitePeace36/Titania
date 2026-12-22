@@ -49,7 +49,15 @@ static void test_load_kbd_layout_ex(void)
 
     CHECK(pLKLE(NULL, L"00000409", 0) == NULL, "LoadKeyboardLayoutEx(NULL) must fail");
 
+    /* Negative count and unmapped buffer must fail with ERROR_NOACCESS */
     HKL list0[32] = { 0 };
+    SetLastError(0);
+    CHECK(GetKeyboardLayoutList(-1, list0) == 0 && GetLastError() == ERROR_NOACCESS,
+          "GetKeyboardLayoutList(-1, buf) fails with ERROR_NOACCESS (err=%lu)", GetLastError());
+    SetLastError(0);
+    CHECK(GetKeyboardLayoutList(1, (HKL *)(uintptr_t)0x100) == 0 && GetLastError() == ERROR_NOACCESS,
+          "GetKeyboardLayoutList(1, bad) fails with ERROR_NOACCESS (err=%lu)", GetLastError());
+
     int n0 = GetKeyboardLayoutList(32, list0);
     CHECK(n0 >= 1, "GetKeyboardLayoutList >= 1 (got %d)", n0);
     HKL orig = list0[0];
@@ -65,11 +73,38 @@ static void test_load_kbd_layout_ex(void)
     for (int i = 0; i < n1; i++) if (list1[i] == h_new) found_new = 1;
     CHECK(found_new, "new HKL %p present in GetKeyboardLayoutList", (void *)h_new);
 
-    HKL h_back = pLKLE(h_new, L"00000409", 0);
-    CHECK(h_back != NULL, "LoadKeyboardLayoutEx restore returned %p", (void *)h_back);
+    /* UnloadKeyboardLayout of replacement must clear stale kbd_replaced mapping */
+    CHECK(UnloadKeyboardLayout(h_new), "UnloadKeyboardLayout(h_new) succeeded");
+    HKL list_u[32] = { 0 };
+    int nu = GetKeyboardLayoutList(32, list_u);
+    int found_dead = 0, found_orig = 0;
+    for (int i = 0; i < nu; i++) {
+        if (list_u[i] == h_new) found_dead = 1;
+        if (list_u[i] == orig) found_orig = 1;
+    }
+    CHECK(!found_dead && found_orig, "unloaded replacement absent (%d) and orig restored (%d)", found_dead, found_orig);
+
+    /* Replacing a dynamic layout and later reloading it must not be poisoned by kbd_replaced */
+    HKL h_d1 = LoadKeyboardLayoutW(L"00000429", 0);
+    CHECK(h_d1 != NULL, "LoadKeyboardLayoutW dynamic 0429");
+    HKL h_d2 = pLKLE(h_d1, L"0000040c", 0);
+    CHECK(h_d2 != NULL && ((ULONG_PTR)h_d2 & 0xFFFFu) == 0x040cu, "replace dynamic 0429 -> 040c (%p)", (void *)h_d2);
+    HKL h_d1_re = LoadKeyboardLayoutW(L"00000429", 0);
+    CHECK(h_d1_re != NULL, "reload dynamic 0429 after replace");
+    HKL list_r[32] = { 0 };
+    int nr = GetKeyboardLayoutList(32, list_r);
+    int has_d1 = 0, has_d2 = 0;
+    for (int i = 0; i < nr; i++) {
+        if (list_r[i] == h_d1_re) has_d1 = 1;
+        if (list_r[i] == h_d2) has_d2 = 1;
+    }
+    CHECK(has_d1 && has_d2, "reloaded dynamic layout visible alongside replacement (d1=%d d2=%d)", has_d1, has_d2);
+    UnloadKeyboardLayout(h_d1_re);
+    UnloadKeyboardLayout(h_d2);
+
     HKL list2[32] = { 0 };
     int n2 = GetKeyboardLayoutList(32, list2);
-    CHECK(n2 == n0, "restore unloads temporary layout, count %d (got %d)", n0, n2);
+    CHECK(n2 == n0, "cleanup restores original layout count %d (got %d)", n0, n2);
 }
 
 /* ---- 2. Sticky alpha==0 click-through ---- */
@@ -213,6 +248,18 @@ static void test_xproc_and_httransparent(const char *argv0)
     }
     CHECK(got_click == sib_low, "hit_test_input routes click through HTTRANSPARENT sibling to sib_low (got %p, want %p)",
           (void *)got_click, (void *)sib_low);
+    /* Disabled sibling under HTTRANSPARENT child must fall through to parent, not disabled sibling */
+    EnableWindow(sib_low, FALSE);
+    pump_all();
+    mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+    mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+    got_click = NULL;
+    while (PeekMessageW(&hm, NULL, 0, 0, PM_REMOVE)) {
+        if (hm.message == WM_LBUTTONDOWN) got_click = hm.hwnd;
+        DispatchMessageW(&hm);
+    }
+    CHECK(got_click == par, "HTTRANSPARENT over disabled sibling routes click to parent (got %p, want %p)",
+          (void *)got_click, (void *)par);
     DestroyWindow(sib_hi);
     DestroyWindow(sib_low);
 
@@ -314,11 +361,27 @@ static DWORD WINAPI parent_thread_fn(LPVOID arg)
     return 0;
 }
 
+static HHOOK g_cancel_cbt = NULL;
+static LRESULT CALLBACK cancel_create_cbt(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND) return 1;
+    return CallNextHookEx(g_cancel_cbt, code, wp, lp);
+}
+
 static void test_xthread_child_attach_and_winfo(void)
 {
     ParentThreadCtx c = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL), NULL };
     HANDLE th = CreateThread(NULL, 0, parent_thread_fn, &c, 0, NULL);
     WaitForSingleObject(c.ready, 5000);
+
+    /* HCBT_CREATEWND cancel must detach implicit AttachThreadInput */
+    g_cancel_cbt = SetWindowsHookExW(WH_CBT, cancel_create_cbt, NULL, GetCurrentThreadId());
+    HWND cancelled = CreateWindowExW(0, L"STATIC", L"xcancel", WS_CHILD | WS_VISIBLE,
+                                     5, 5, 40, 30, c.hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    UnhookWindowsHookEx(g_cancel_cbt);
+    g_cancel_cbt = NULL;
+    CHECK(cancelled == NULL, "HCBT_CREATEWND cancelled cross-thread child");
+    CHECK(SetFocus(c.hwnd) == NULL, "cancelled cross-thread child did not leak implicit AttachThreadInput");
 
     HWND child = CreateWindowExW(0, L"STATIC", L"xchild", WS_CHILD | WS_VISIBLE,
                                  5, 5, 50, 40, c.hwnd, NULL, GetModuleHandleW(NULL), NULL);
@@ -333,7 +396,24 @@ static void test_xthread_child_attach_and_winfo(void)
     CHECK(GetWindowInfo(c.hwnd, &wi) && wi.dwWindowStatus == WS_ACTIVECAPTION,
           "GetWindowInfo reports WS_ACTIVECAPTION for active window (got %lu)", (unsigned long)wi.dwWindowStatus);
 
+    /* DestroyWindow(child) must detach implicit AttachThreadInput */
     DestroyWindow(child);
+    CHECK(SetFocus(c.hwnd) == NULL, "DestroyWindow(child) detached implicit AttachThreadInput");
+
+    /* SetParent to desktop detaches; SetParent back to other thread's window re-attaches */
+    HWND child2 = CreateWindowExW(0, L"STATIC", L"xchild2", WS_CHILD | WS_VISIBLE,
+                                  5, 5, 50, 40, c.hwnd, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(child2 != NULL, "second cross-thread WS_CHILD created");
+    SetFocus(child2);
+    CHECK(GetFocus() == child2, "second child attached");
+    SetParent(child2, GetDesktopWindow());
+    CHECK(SetFocus(c.hwnd) == NULL, "SetParent(child, desktop) detached implicit AttachThreadInput");
+    SetParent(child2, c.hwnd);
+    SetFocus(child2);
+    CHECK(GetFocus() == child2, "SetParent(child, xparent) re-attached implicit AttachThreadInput");
+    DestroyWindow(child2);
+    CHECK(SetFocus(c.hwnd) == NULL, "DestroyWindow(child2) detached implicit AttachThreadInput");
+
     SetEvent(c.stop);
     WaitForSingleObject(th, 5000);
     CloseHandle(th);
@@ -406,16 +486,125 @@ static void test_async_xthread_fg(void)
     CHECK(GetActiveWindow() == NULL && GetFocus() == NULL,
           "after pump active=%p focus=%p (want NULL)", (void *)GetActiveWindow(), (void *)GetFocus());
 
-    /* Reclaim before pump cancels pending deactivation without WM_ACTIVATEAPP(0) */
-    SetForegroundWindow(c.hA);
-    pump_all();
-    c.app_deact = 0;
-    /* Re-use a second quick thread to steal and immediately reclaim before pumping */
     SetEvent(c.done);
     WaitForSingleObject(th, 5000);
     CloseHandle(th);
     DestroyWindow(c.hA);
     CloseHandle(c.ready); CloseHandle(c.ev1); CloseHandle(c.ev2); CloseHandle(c.done);
+}
+
+/* ---- 5b. 3-thread SetForegroundWindow, already-fg no-op, and back-to-back superseded pending_fg_hwnd ---- */
+typedef struct {
+    HANDLE ready, cmd_ev, ack_ev;
+    volatile int cmd; /* 1=pump, 2=setfg_self, 3=exit */
+    HWND hwnd;
+    volatile int app_act, app_deact;
+} FgPeer;
+
+static LRESULT CALLBACK fg_peer_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    FgPeer *p = (FgPeer *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (p && m == WM_ACTIVATEAPP) {
+        if (wp) p->app_act++;
+        else p->app_deact++;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static DWORD WINAPI fg_peer_thread(LPVOID arg)
+{
+    FgPeer *p = (FgPeer *)arg;
+    p->hwnd = CreateWindowExW(0, L"WaveBMFgPeer", L"peer", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              180, 60, 100, 80, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetWindowLongPtrW(p->hwnd, GWLP_USERDATA, (LONG_PTR)p);
+    pump_all();
+    SetEvent(p->ready);
+    for (;;) {
+        WaitForSingleObject(p->cmd_ev, 5000);
+        ResetEvent(p->cmd_ev);
+        int cmd = p->cmd;
+        if (cmd == 1) {
+            pump_all();
+            SetEvent(p->ack_ev);
+        } else if (cmd == 2) {
+            SetForegroundWindow(p->hwnd);
+            pump_all();
+            SetEvent(p->ack_ev);
+        } else {
+            break;
+        }
+    }
+    DestroyWindow(p->hwnd);
+    return 0;
+}
+
+static void fg_peer_cmd(FgPeer *p, int cmd)
+{
+    p->cmd = cmd;
+    ResetEvent(p->ack_ev);
+    SetEvent(p->cmd_ev);
+    if (cmd != 3) WaitForSingleObject(p->ack_ev, 5000);
+}
+
+static void test_async_fg_3thread(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = fg_peer_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"WaveBMFgPeer";
+    RegisterClassW(&wc);
+
+    HWND hA = CreateWindowExW(0, L"WaveBMFgPeer", L"fg3A", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              40, 60, 100, 80, NULL, NULL, wc.hInstance, NULL);
+    FgPeer b = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
+                 CreateEventA(NULL, TRUE, FALSE, NULL), 0, NULL, 0, 0 };
+    FgPeer c = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
+                 CreateEventA(NULL, TRUE, FALSE, NULL), 0, NULL, 0, 0 };
+    HANDLE thB = CreateThread(NULL, 0, fg_peer_thread, &b, 0, NULL);
+    HANDLE thC = CreateThread(NULL, 0, fg_peer_thread, &c, 0, NULL);
+    WaitForSingleObject(b.ready, 5000);
+    WaitForSingleObject(c.ready, 5000);
+
+    /* Case A: 3-thread SetForegroundWindow (C holds fg, A moves fg to B) */
+    fg_peer_cmd(&c, 2);
+    CHECK(GetForegroundWindow() == c.hwnd, "3-thread setup: C holds fg (%p vs %p)", (void *)GetForegroundWindow(), (void *)c.hwnd);
+    b.app_act = b.app_deact = 0;
+    c.app_act = c.app_deact = 0;
+    CHECK(SetForegroundWindow(b.hwnd), "3-thread SetForegroundWindow(hB) from A succeeded");
+    fg_peer_cmd(&b, 1);
+    CHECK(GetForegroundWindow() == b.hwnd, "3-thread: after B pumps, fg is hB (%p vs %p)", (void *)GetForegroundWindow(), (void *)b.hwnd);
+    fg_peer_cmd(&c, 1);
+    CHECK(c.app_deact == 1, "3-thread: C received WM_ACTIVATEAPP(0) once (got %d)", c.app_deact);
+
+    /* Case B: SetForegroundWindow(hB) while hB is already fg must not queue duplicate deactivation */
+    b.app_act = b.app_deact = 0;
+    CHECK(SetForegroundWindow(b.hwnd), "already-fg SetForegroundWindow(hB) returns TRUE");
+    CHECK(SetForegroundWindow(hA), "reclaim fg to hA");
+    pump_all();
+    fg_peer_cmd(&b, 1);
+    CHECK(b.app_deact == 1, "already-fg SetForegroundWindow(hB) then reclaim delivers single WM_ACTIVATEAPP(0) (got %d)", b.app_deact);
+
+    /* Case C: Back-to-back SetForegroundWindow(hB); SetForegroundWindow(hC) before either pumps */
+    b.app_act = b.app_deact = 0;
+    c.app_act = c.app_deact = 0;
+    CHECK(SetForegroundWindow(b.hwnd), "back-to-back SetForegroundWindow(hB)");
+    CHECK(SetForegroundWindow(c.hwnd), "back-to-back SetForegroundWindow(hC)");
+    /* Pump B FIRST, then C: B must stay deactivated (paired act/deact) and C must win foreground */
+    fg_peer_cmd(&b, 1);
+    fg_peer_cmd(&c, 1);
+    CHECK(GetForegroundWindow() == c.hwnd, "back-to-back: C wins fg even when B pumps first (%p vs %p)",
+          (void *)GetForegroundWindow(), (void *)c.hwnd);
+    CHECK(b.app_act == 1 && b.app_deact == 1,
+          "back-to-back: displaced B got paired WM_ACTIVATEAPP(1)=%d and (0)=%d", b.app_act, b.app_deact);
+
+    fg_peer_cmd(&b, 3);
+    fg_peer_cmd(&c, 3);
+    WaitForSingleObject(thB, 5000);
+    WaitForSingleObject(thC, 5000);
+    CloseHandle(thB); CloseHandle(thC);
+    CloseHandle(b.ready); CloseHandle(b.cmd_ev); CloseHandle(b.ack_ev);
+    CloseHandle(c.ready); CloseHandle(c.cmd_ev); CloseHandle(c.ack_ev);
+    DestroyWindow(hA);
 }
 
 /* ---- 6. WM_SYSTIMER (0x0118) must not invoke guest TIMERPROC ---- */
@@ -501,6 +690,18 @@ static INT_PTR CALLBACK radio_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return FALSE;
 }
 
+static int g_init_show_sw = 0;
+static INT_PTR CALLBACK init_show_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    (void)lp;
+    if (m == WM_SHOWWINDOW && wp) g_init_show_sw++;
+    if (m == WM_INITDIALOG) {
+        ShowWindow(h, SW_SHOW);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 static void test_dialog_sequences(void)
 {
     WNDCLASSW wc = { 0 };
@@ -576,6 +777,13 @@ static void test_dialog_sequences(void)
           "radio VK_DOWN queries parent WM_GETDLGCODE (%d) before DM_GETDEFID (%d)",
           g_radio_parent_dlgcode_before_getdefid, g_radio_saw_getdefid);
     DestroyWindow(r2); DestroyWindow(r1); DestroyWindow(rdlg);
+
+    /* Modeless WS_VISIBLE dialog calling ShowWindow(SW_SHOW) in WM_INITDIALOG gets WM_SHOWWINDOW(TRUE) once */
+    g_init_show_sw = 0;
+    HWND mdlg = CreateDialogIndirectParamW(wc.hInstance, &tmpl.t, NULL, init_show_dlg_proc, 0);
+    CHECK(mdlg != NULL && IsWindowVisible(mdlg), "modeless init-show dialog created visible");
+    CHECK(g_init_show_sw == 1, "modeless dialog ShowWindow in WM_INITDIALOG emits WM_SHOWWINDOW(TRUE) once (got %d)", g_init_show_sw);
+    DestroyWindow(mdlg);
     DestroyWindow(par);
 }
 
@@ -727,6 +935,23 @@ static void test_setparent_visible_popup(void)
     DestroyWindow(pop);
     DestroyWindow(hid_ch);
     DestroyWindow(par);
+
+    /* Cyclic SetParent(visible_parent, child_of_parent) must fail BEFORE hiding or deactivating parent */
+    HWND cyc_par = CreateWindowExW(0, L"STATIC", L"cyc_par", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                   40, 40, 120, 120, NULL, NULL, wc.hInstance, NULL);
+    HWND cyc_ch = CreateWindowExW(0, L"STATIC", L"cyc_ch", WS_CHILD | WS_VISIBLE,
+                                  10, 10, 80, 80, cyc_par, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(cyc_par);
+    pump_all();
+    SetLastError(0);
+    HWND cyc_r = SetParent(cyc_par, cyc_ch);
+    CHECK(cyc_r == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+          "cyclic SetParent fails with ERROR_INVALID_PARAMETER (r=%p err=%lu)", (void *)cyc_r, GetLastError());
+    CHECK(IsWindowVisible(cyc_par) && GetActiveWindow() == cyc_par,
+          "cyclic SetParent left parent visible (%d) and active (%p vs %p)",
+          IsWindowVisible(cyc_par), (void *)GetActiveWindow(), (void *)cyc_par);
+    DestroyWindow(cyc_ch);
+    DestroyWindow(cyc_par);
 }
 
 int main(int argc, char **argv)
@@ -740,6 +965,7 @@ int main(int argc, char **argv)
     test_xproc_and_httransparent(argv[0]);
     test_xthread_child_attach_and_winfo();
     test_async_xthread_fg();
+    test_async_fg_3thread();
     test_wm_systimer_no_double_fire();
     test_dialog_sequences();
     test_setactive_when_not_fg_mine();

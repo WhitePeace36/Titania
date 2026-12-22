@@ -27,6 +27,48 @@ static std::unordered_set<HWND> promoted_owners;   /* protected by win_lock */
 struct zlist { tt_window *first = nullptr, *last = nullptr; };
 static zlist top_zlist, msg_zlist;                 /* protected by win_lock */
 static std::unordered_map<HWND, zlist> foreign_zlists; /* protected by win_lock */
+static pthread_mutex_t implicit_attach_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, std::pair<DWORD, DWORD>> implicit_attach_map;
+static uint32_t implicit_attach_count = 0;
+
+static void implicit_attach_detach(HWND h)
+{
+    if (!h || __builtin_expect(__atomic_load_n(&implicit_attach_count, __ATOMIC_ACQUIRE) == 0, 1)) return;
+    std::pair<DWORD, DWORD> pair = { 0, 0 };
+    {
+        tt::ScopedLock g(implicit_attach_lock);
+        auto it = implicit_attach_map.find(h);
+        if (it == implicit_attach_map.end()) return;
+        pair = it->second;
+        implicit_attach_map.erase(it);
+        __atomic_store_n(&implicit_attach_count, (uint32_t)implicit_attach_map.size(), __ATOMIC_RELEASE);
+    }
+    DWORD saved_err = tt_get_last_error();
+    attach_thread_input_internal(pair.first, pair.second, FALSE);
+    tt_set_last_error(saved_err);
+}
+
+static void implicit_attach_update(HWND h, DWORD child_tid, DWORD parent_tid)
+{
+    if (!h || !child_tid || !parent_tid || child_tid == parent_tid) {
+        implicit_attach_detach(h);
+        return;
+    }
+    {
+        tt::ScopedLock g(implicit_attach_lock);
+        auto it = implicit_attach_map.find(h);
+        if (it != implicit_attach_map.end() && it->second.first == child_tid && it->second.second == parent_tid)
+            return;
+    }
+    implicit_attach_detach(h);
+    DWORD saved_err = tt_get_last_error();
+    if (attach_thread_input_internal(child_tid, parent_tid, TRUE)) {
+        tt::ScopedLock g(implicit_attach_lock);
+        implicit_attach_map[h] = { child_tid, parent_tid };
+        __atomic_store_n(&implicit_attach_count, (uint32_t)implicit_attach_map.size(), __ATOMIC_RELEASE);
+    }
+    tt_set_last_error(saved_err);
+}
 
 static bool zlist_endpoints_locked(HWND parent, bool msg_only, tt_window **zp_out, uint8_t *kind_out,
                                    tt_window ***first_out, tt_window ***last_out, bool create)
@@ -599,7 +641,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     /* Win11: creating a child of another thread's window attaches their input queues (win.c:847,879). */
     if (tt_is_child_style(style) && parent) {
         if (tt_window *pw = tt_window_get(parent); pw && pw->thread && pw->thread != me)
-            attach_thread_input_internal((DWORD)me->tid, (DWORD)pw->thread->tid, TRUE);
+            implicit_attach_update(w->hwnd, (DWORD)me->tid, (DWORD)pw->thread->tid);
     }
 
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
@@ -624,6 +666,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             TT_TRACE("CreateWindow cancelled by a CBT hook\n");
             if (!__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST))
                 __atomic_sub_fetch(&win_live_count, 1, __ATOMIC_RELEASE);
+            implicit_attach_detach(w->hwnd);
             { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* tt_scroll_created ran above */
             tt_menu_window_destroyed(w->hwnd, class_menu);
             pthread_mutex_lock(&win_lock);
@@ -642,7 +685,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         bool dead = __atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE);
         if (!dead) { win_link(w); zlist_insert_by_zorder_locked(w); }
         pthread_mutex_unlock(&win_lock);
-        if (dead) return NULL;
+        if (dead) { implicit_attach_detach(w->hwnd); return NULL; }
         if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
         else w->style &= ~WS_VISIBLE;
         if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
@@ -1510,6 +1553,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     tt_menu_window_destroyed(h, tt_is_child(w) ? NULL : w->menu);   /* a window takes its menu with it */
     tt_clip_window_destroyed(h);
     tt_shell_window_destroyed(h);
+    implicit_attach_detach(h);
     tt_user32_focus_window_destroyed(h);   /* shell_ext: property store, animations, appbar, theme/notify state */
     tt_user32_purge_window_msgs(w->thread, h);
     props_free(w);              /* the system removes properties left after WM_NCDESTROY */
@@ -2209,6 +2253,26 @@ WINAPI HWND tt_user32::tt_GetAncestor(HWND h, UINT f)
  * thread re-parents it (another process's window: asked through its owner), and the new parent's
  * process learns of its child there (XC_CHILD_ADD: EnumChildWindows, FindWindowEx, destruction with
  * the parent) */
+static bool setparent_local_cycle_locked(HWND h, tt_window *lpw)
+{
+    /* Win11 cycle check (user32:win:4962-4967): reject parent-chain cycles, and reject owner-chain
+     * cycles only when new_parent is top-level (!lpw->parent); SetParent(parent, child_of_owned) succeeds. */
+    tt_window *anc = lpw;
+    for (int d = 0; anc && d < 1024; d++) {
+        if (anc->hwnd == h) return true;
+        anc = anc->parent ? tt_window_get(anc->parent) : nullptr;
+    }
+    if (anc) return true;
+    if (lpw && !lpw->parent) {
+        anc = lpw;
+        for (int d = 0; anc && d < 1024; d++) {
+            if (anc->hwnd == h) return true;
+            anc = anc->owner ? tt_window_get(anc->owner) : nullptr;
+        }
+        if (anc) return true;
+    }
+    return false;
+}
 WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
 {
     tt_window *w = tt_window_get(h);
@@ -2239,6 +2303,13 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     if (pw && (pw->dpi_ctx & 0xf) != (w->dpi_ctx & 0xf) && !pw->dpi_hosting && !w->dpi_hosting) {
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
+    if (pw) {
+        tt::ScopedLock l(win_lock);
+        if (setparent_local_cycle_locked(h, tt_window_get(new_parent))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+    }
     bool was_vis = w->visible;
     bool top_to_child_vis = was_vis && !w->parent && new_parent && !to_msg;
     if (top_to_child_vis) {
@@ -2262,22 +2333,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         tt_window *lpw = new_parent ? tt_window_get(new_parent) : nullptr;
         if (pw && !lpw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         local_parent = (lpw != nullptr);
-        /* Win11 cycle check (user32:win:4962-4967): reject parent-chain cycles, and reject owner-chain
-         * cycles only when new_parent is top-level (!lpw->parent); SetParent(parent, child_of_owned) succeeds. */
-        tt_window *anc = lpw;
-        for (int d = 0; anc && d < 1024; d++) {
-            if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-            anc = anc->parent ? tt_window_get(anc->parent) : nullptr;
-        }
-        if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        if (lpw && !lpw->parent) {
-            anc = lpw;
-            for (int d = 0; anc && d < 1024; d++) {
-                if (anc->hwnd == h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-                anc = anc->owner ? tt_window_get(anc->owner) : nullptr;
-            }
-            if (anc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        }
+        if (lpw && setparent_local_cycle_locked(h, lpw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
         o = w->parent;
         was_msg = w->message_only;
         w->parent = new_parent;
@@ -2291,6 +2347,12 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         rx = w->rect.left; ry = w->rect.top;
     }
     if (changed) {   /* the other processes involved learn of it */
+        DWORD new_pt = 0;
+        if (new_parent && local_parent && !to_msg) {
+            if (tt_window *npw = tt_window_get(new_parent); npw && !npw->destroyed && npw->thread)
+                new_pt = (DWORD)npw->thread->tid;
+        }
+        implicit_attach_update(h, w->thread ? (DWORD)w->thread->tid : 0, new_pt);
         if (o && !tt_window_get(o) && tt_xwin_owner(o, NULL)) xcall(o, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);
         if (new_parent && !local_parent && !to_msg) {
             xcall(p, XC_CHILD_ADD, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);

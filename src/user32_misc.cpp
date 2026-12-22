@@ -2061,7 +2061,7 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
         if (e->parent && !tt_window_get(e->parent)) {
             LONG pox = ox - e->rect.left, poy = oy - e->rect.top;
             POINT pcp = { pt.x - pox, pt.y - poy };
-            if (tt_window *best = topmost_child(e->parent, [&](tt_window *c) { return c->visible && on_window(c, pcp); }))
+            if (tt_window *best = topmost_child(e->parent, [&](tt_window *c) { return c->visible && on_window(c, pcp); }); best && best->enabled)
                 top_sib = best;
         }
         t = deepest_child(top_sib, pt);
@@ -2258,7 +2258,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
                     tt_window *sib = topmost_child(w->parent, [&](tt_window *c) {
                         return c != w && c->visible && z_above(w, c) && on_window(c, pcp);
                     });
-                    if (sib) {
+                    if (sib && sib->enabled) {
                         tt_window *tgt = deepest_child(sib, m->pt);
                         if (tgt->thread && w->thread && tgt->thread != w->thread) {
                             retarget(m, tgt);
