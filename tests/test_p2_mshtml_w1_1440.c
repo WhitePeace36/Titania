@@ -237,6 +237,16 @@ static void test_protocols(void)
         g_bi_calls = g_res_calls = 0;
         CHECK(IInternetProtocol_Start(res, L"res://mshtml.dll", &g_sink, &g_bi, 0, 0) == HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) &&
               g_bi_calls == 1 && g_res_calls == 1, "Res missing resource -> ERROR_RESOURCE_TYPE_NOT_FOUND");
+        /* Review #5: trailing-slash full-path res:// URL returns ERROR_RESOURCE_TYPE_NOT_FOUND without leaking HMODULE */
+        {
+            WCHAR full_ms[MAX_PATH] = { 0 }, trail_url[MAX_PATH + 32] = { 0 };
+            if (SearchPathW(NULL, L"mshtml.dll", NULL, MAX_PATH, full_ms, NULL) > 0) {
+                wsprintfW(trail_url, L"res://%s/", full_ms);
+                g_bi_calls = g_res_calls = 0;
+                CHECK(IInternetProtocol_Start(res, trail_url, &g_sink, &g_bi, 0, 0) == HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) &&
+                      g_bi_calls == 1 && g_res_calls == 1, "Res trailing-slash full path -> ERROR_RESOURCE_TYPE_NOT_FOUND");
+            }
+        }
         g_bi_calls = g_prog_calls = g_data_calls = g_res_calls = 0;
         CHECK(IInternetProtocol_Start(res, L"res://mshtml.dll/blank.htm", &g_sink, &g_bi, 0, 0) == S_OK &&
               g_bi_calls == 1 && g_prog_calls == 1 && g_data_calls == 1 && g_res_calls == 1, "Res blank.htm Start");
@@ -348,6 +358,16 @@ static void test_misc_and_location(void)
             SysFreeString(nh);
             CHECK(IHTMLLocation_get_hash(loc, &s) == S_OK && s && wcscmp(s, L"#sec2") == 0, "updated hash");
             SysFreeString(s); s = NULL;
+            /* Review #10: invalid port validation on put_port / put_host */
+            BSTR badp1 = SysAllocString(L"abc"), badp2 = SysAllocString(L"99999"), badh = SysAllocString(L"example.org:70000"), goodp = SysAllocString(L"8080");
+            CHECK(IHTMLLocation_put_port(loc, badp1) == E_INVALIDARG, "put_port(abc) -> E_INVALIDARG");
+            CHECK(IHTMLLocation_put_port(loc, badp2) == E_INVALIDARG, "put_port(99999) -> E_INVALIDARG");
+            CHECK(IHTMLLocation_put_host(loc, badh) == E_INVALIDARG, "put_host(bad port) -> E_INVALIDARG");
+            CHECK(IHTMLLocation_put_port(loc, goodp) == S_OK, "put_port(8080)");
+            CHECK(IHTMLLocation_get_href(loc, &s) == S_OK && s && wcsstr(s, L":8080/") != NULL, "href includes :8080");
+            SysFreeString(s); s = NULL;
+            SysFreeString(badp1); SysFreeString(badp2); SysFreeString(badh); SysFreeString(goodp);
+
             BSTR rep = SysAllocString(L"ftp://ftp.example.org/pub");
             CHECK(IHTMLLocation_replace(loc, rep) == S_OK, "replace");
             SysFreeString(rep);
@@ -356,6 +376,24 @@ static void test_misc_and_location(void)
             IHTMLLocation_Release(loc);
         }
         IHTMLDocument2_Release(http_doc);
+    }
+
+    /* Review #7: file:/// URL preserves triple slash on hash/search/pathname mutation */
+    IHTMLDocument2 *file_doc = load_doc_url(L"file:///C:/dir/index.html");
+    if (file_doc) {
+        IHTMLLocation *loc = NULL;
+        CHECK(IHTMLDocument2_get_location(file_doc, &loc) == S_OK && loc != NULL, "file get_location");
+        if (loc) {
+            BSTR h = SysAllocString(L"sec"), q = SysAllocString(L"k=v"), np = SysAllocString(L"/C:/dir/next.html"), s = NULL;
+            CHECK(IHTMLLocation_put_hash(loc, h) == S_OK, "file put_hash");
+            CHECK(IHTMLLocation_put_search(loc, q) == S_OK, "file put_search");
+            CHECK(IHTMLLocation_put_pathname(loc, np) == S_OK, "file put_pathname");
+            CHECK(IHTMLLocation_get_href(loc, &s) == S_OK && s && wcscmp(s, L"file:///C:/dir/next.html?k=v#sec") == 0,
+                  "file:/// preserved after mutation, got '%ls'", s ? s : L"(null)");
+            SysFreeString(s); SysFreeString(h); SysFreeString(q); SysFreeString(np);
+            IHTMLLocation_Release(loc);
+        }
+        IHTMLDocument2_Release(file_doc);
     }
 
     /* IHTMLStorage: http/https shared origin vs ftp & other domain isolated, remainingSpace, NULL key/val */
@@ -463,6 +501,11 @@ static DWORD WINAPI http_server_thread(LPVOID arg)
                 int len = snprintf(resp, sizeof(resp),
                     "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n%s", body);
                 send(c, resp, len, 0);
+            } else if (strstr(req, "GET /slowbody ")) {
+                const char *hdr = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n";
+                send(c, hdr, (int)strlen(hdr), 0);
+                Sleep(500);
+                send(c, "0123456789", 10, 0);
             }
         }
         closesocket(c);
@@ -474,7 +517,10 @@ static int g_xhr_states[16];
 static int g_xhr_state_n = 0;
 static BOOL g_xhr_done = FALSE;
 static BOOL g_xdr_loaded = FALSE;
+static BOOL g_xdr_timedout = FALSE;
+static BOOL g_xdr_errored = FALSE;
 static BOOL g_doc_ready = FALSE;
+static BOOL g_xhr_release_on_done = FALSE;
 static IHTMLXMLHttpRequest *g_cb_xhr = NULL;
 static IHTMLDocument2 *g_cb_doc = NULL;
 
@@ -530,7 +576,15 @@ static HRESULT WINAPI xhr_invex(IDispatchEx *i, DISPID id, LCID l, WORD f, DISPP
         LONG st = -1;
         IHTMLXMLHttpRequest_get_readyState(g_cb_xhr, &st);
         if (g_xhr_state_n < 16) g_xhr_states[g_xhr_state_n++] = (int)st;
-        if (st == 4) g_xhr_done = TRUE;
+        if (st == 4) {
+            g_xhr_done = TRUE;
+            if (g_xhr_release_on_done) {
+                g_xhr_release_on_done = FALSE;
+                IHTMLXMLHttpRequest *tmp = g_cb_xhr;
+                g_cb_xhr = NULL;
+                IHTMLXMLHttpRequest_Release(tmp);
+            }
+        }
     }
     return S_OK;
 }
@@ -543,11 +597,45 @@ static HRESULT WINAPI xdr_invex(IDispatchEx *i, DISPID id, LCID l, WORD f, DISPP
     g_xdr_loaded = TRUE;
     return S_OK;
 }
+static HRESULT WINAPI xdr_to_invex(IDispatchEx *i, DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, IServiceProvider *sp)
+{
+    (void)i;(void)id;(void)l;(void)f;(void)dp;(void)vr;(void)ei;(void)sp;
+    g_xdr_timedout = TRUE;
+    return S_OK;
+}
+static HRESULT WINAPI xdr_err_invex(IDispatchEx *i, DISPID id, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, IServiceProvider *sp)
+{
+    (void)i;(void)id;(void)l;(void)f;(void)dp;(void)vr;(void)ei;(void)sp;
+    g_xdr_errored = TRUE;
+    return S_OK;
+}
 
 static IDispatchExVtbl kXhrEvVtbl = { ev_qi, ev_ar, ev_rl, ev_gtic, ev_gti, ev_gion, ev_inv, ev_gdi, xhr_invex, ev_dmn, ev_dmd, ev_gmp, ev_gmn, ev_gnd, ev_gnp };
 static IDispatchExVtbl kXdrEvVtbl = { ev_qi, ev_ar, ev_rl, ev_gtic, ev_gti, ev_gion, ev_inv, ev_gdi, xdr_invex, ev_dmn, ev_dmd, ev_gmp, ev_gmn, ev_gnd, ev_gnp };
+static IDispatchExVtbl kXdrToVtbl = { ev_qi, ev_ar, ev_rl, ev_gtic, ev_gti, ev_gion, ev_inv, ev_gdi, xdr_to_invex, ev_dmn, ev_dmd, ev_gmp, ev_gmn, ev_gnd, ev_gnp };
+static IDispatchExVtbl kXdrErVtbl = { ev_qi, ev_ar, ev_rl, ev_gtic, ev_gti, ev_gion, ev_inv, ev_gdi, xdr_err_invex, ev_dmn, ev_dmd, ev_gmp, ev_gmn, ev_gnd, ev_gnp };
 static IDispatchEx g_xhr_ev = { &kXhrEvVtbl };
 static IDispatchEx g_xdr_ev = { &kXdrEvVtbl };
+static IDispatchEx g_xdr_to = { &kXdrToVtbl };
+static IDispatchEx g_xdr_er = { &kXdrErVtbl };
+
+static DWORD WINAPI destroy_drain_thread(LPVOID arg)
+{
+    const WCHAR *url = (const WCHAR *)arg;
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    IHTMLDocument2 *d = load_doc_url(url);
+    if (d) {
+        /* Destroy thread's hidden TTMSHTMLASYNC window while WM_MSHTML_DOC_READY is still queued;
+         * WM_DESTROY must drain and release the queued document reference cleanly. */
+        HWND w = FindWindowExW(HWND_MESSAGE, NULL, L"TTMSHTMLASYNC", NULL);
+        CHECK(w != NULL, "Review #8: found thread TTMSHTMLASYNC window");
+        if (w) DestroyWindow(w);
+        ULONG r = IHTMLDocument2_Release(d);
+        CHECK(r == 0, "Review #8: queued doc ref drained on WM_DESTROY (rem=%lu)", (unsigned long)r);
+    }
+    CoUninitialize();
+    return 0;
+}
 
 static void pump_until(BOOL *flag, DWORD timeout_ms)
 {
@@ -582,13 +670,21 @@ static void test_xhr_and_xdr(void)
     HANDLE hSrv = CreateThread(NULL, 0, http_server_thread, NULL, 0, NULL);
     CHECK(hSrv != NULL, "CreateThread server");
 
-    WCHAR base_url[128], xml_url[128], echo_url[128], cors_url[128], nosniff_url[128], slow_url[128];
-    wsprintfW(base_url,    L"http://127.0.0.1:%u/", (unsigned)g_srv_port);
-    wsprintfW(xml_url,     L"http://127.0.0.1:%u/xml", (unsigned)g_srv_port);
-    wsprintfW(echo_url,    L"http://127.0.0.1:%u/echo", (unsigned)g_srv_port);
-    wsprintfW(cors_url,    L"http://127.0.0.1:%u/cors", (unsigned)g_srv_port);
-    wsprintfW(nosniff_url, L"http://127.0.0.1:%u/nosniff", (unsigned)g_srv_port);
-    wsprintfW(slow_url,    L"http://127.0.0.1:%u/slow", (unsigned)g_srv_port);
+    WCHAR base_url[128], xml_url[128], echo_url[128], cors_url[128], nosniff_url[128], slow_url[128], slowbody_url[128];
+    wsprintfW(base_url,     L"http://127.0.0.1:%u/", (unsigned)g_srv_port);
+    wsprintfW(xml_url,      L"http://127.0.0.1:%u/xml", (unsigned)g_srv_port);
+    wsprintfW(echo_url,     L"http://127.0.0.1:%u/echo", (unsigned)g_srv_port);
+    wsprintfW(cors_url,     L"http://127.0.0.1:%u/cors", (unsigned)g_srv_port);
+    wsprintfW(nosniff_url,  L"http://127.0.0.1:%u/nosniff", (unsigned)g_srv_port);
+    wsprintfW(slow_url,     L"http://127.0.0.1:%u/slow", (unsigned)g_srv_port);
+    wsprintfW(slowbody_url, L"http://127.0.0.1:%u/slowbody", (unsigned)g_srv_port);
+
+    /* Review #8: WM_DESTROY drains queued WM_MSHTML_DOC_READY ref on separate thread */
+    {
+        HANDLE hDrain = CreateThread(NULL, 0, destroy_drain_thread, (LPVOID)base_url, 0, NULL);
+        CHECK(hDrain != NULL, "Review #8: CreateThread destroy_drain_thread");
+        if (hDrain) { WaitForSingleObject(hDrain, 3000); CloseHandle(hDrain); }
+    }
 
     /* Document IPersistMoniker::Load + IPropertyNotifySink async DISPID_READYSTATE */
     IHTMLDocument2 *doc = load_doc_url(base_url);
@@ -668,6 +764,15 @@ static void test_xhr_and_xdr(void)
                 CHECK(IHTMLXMLHttpRequest_get_statusText(xhr, &b) == E_FAIL && b == NULL, "statusText before open");
                 CHECK(IHTMLXMLHttpRequest_getResponseHeader(xhr, NULL, NULL) == E_POINTER, "getResponseHeader(NULL,NULL) -> E_POINTER");
                 CHECK(IHTMLXMLHttpRequest_getResponseHeader(xhr, NULL, &b) == E_INVALIDARG && b == NULL, "getResponseHeader(NULL,&b) -> E_INVALIDARG");
+
+                /* Review #9: HTTP method injection rejected */
+                {
+                    BSTR bm1 = SysAllocString(L"GET\r\nEvil: 1"), bm2 = SysAllocString(L"G ET"), bu = SysAllocString(xml_url);
+                    VARIANT ve; VariantInit(&ve);
+                    CHECK(IHTMLXMLHttpRequest_open(xhr, bm1, bu, ve, ve, ve) == E_INVALIDARG, "XHR open CR/LF method rejected");
+                    CHECK(IHTMLXMLHttpRequest_open(xhr, bm2, bu, ve, ve, ve) == E_INVALIDARG, "XHR open space method rejected");
+                    SysFreeString(bm1); SysFreeString(bm2); SysFreeString(bu);
+                }
 
                 /* Sync GET /xml */
                 g_cb_xhr = xhr;
@@ -757,6 +862,36 @@ static void test_xhr_and_xdr(void)
                 SysFreeString(m); SysFreeString(u);
                 IHTMLXMLHttpRequest_Release(xhr);
             }
+
+            /* Review #1 & #4: release external ref while async XHR in flight + reentrant Release() inside abort() callback */
+            CHECK(IHTMLXMLHttpRequestFactory_create(xfac, &xhr) == S_OK && xhr, "Review #1: create fire-and-forget XHR");
+            if (xhr) {
+                BSTR m = SysAllocString(L"GET"), u = SysAllocString(cors_url);
+                VARIANT vtrue, ve; VariantInit(&vtrue); VariantInit(&ve); vtrue.vt = VT_BOOL; vtrue.boolVal = VARIANT_TRUE;
+                CHECK(IHTMLXMLHttpRequest_open(xhr, m, u, vtrue, ve, ve) == S_OK, "Review #1: open");
+                CHECK(IHTMLXMLHttpRequest_send(xhr, ve) == S_OK, "Review #1: send");
+                IHTMLXMLHttpRequest_Release(xhr); /* caller drops last ref while worker is running */
+                xhr = NULL;
+                Sleep(80);
+                MSG msg;
+                while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                SysFreeString(m); SysFreeString(u);
+            }
+            CHECK(IHTMLXMLHttpRequestFactory_create(xfac, &xhr) == S_OK && xhr, "Review #4: create reentrant-release XHR");
+            if (xhr) {
+                g_cb_xhr = xhr;
+                g_xhr_done = FALSE;
+                g_xhr_release_on_done = TRUE;
+                VARIANT vh; VariantInit(&vh); vh.vt = VT_DISPATCH; vh.pdispVal = (IDispatch *)&g_xhr_ev;
+                IHTMLXMLHttpRequest_put_onreadystatechange(xhr, vh);
+                BSTR m = SysAllocString(L"GET"), u = SysAllocString(slow_url);
+                VARIANT vtrue, ve; VariantInit(&vtrue); VariantInit(&ve); vtrue.vt = VT_BOOL; vtrue.boolVal = VARIANT_TRUE;
+                CHECK(IHTMLXMLHttpRequest_open(xhr, m, u, vtrue, ve, ve) == S_OK, "Review #4: open");
+                CHECK(IHTMLXMLHttpRequest_send(xhr, ve) == S_OK, "Review #4: send");
+                CHECK(IHTMLXMLHttpRequest_abort(xhr) == S_OK, "Review #4: abort survives reentrant last Release()");
+                CHECK(g_xhr_done == TRUE && g_cb_xhr == NULL, "Review #4: callback released xhr cleanly");
+                SysFreeString(m); SysFreeString(u);
+            }
             IHTMLXMLHttpRequestFactory_Release(xfac);
         }
 
@@ -802,7 +937,47 @@ static void test_xhr_and_xdr(void)
                     ct = NULL;
                     CHECK(IHTMLXDomainRequest_get_contentType(xdr, &ct) == S_OK && ct && wcscmp(ct, L"text/plain") == 0,
                           "XDR nosniff preserved text/plain, got %ls", ct ? ct : L"(null)");
-                    SysFreeString(ct); SysFreeString(u); SysFreeString(m);
+                    SysFreeString(ct); SysFreeString(u);
+
+                    /* Review #9: XDR rejects invalid HTTP method */
+                    {
+                        BSTR bm = SysAllocString(L"GET\r\nX"), bu = SysAllocString(cors_url);
+                        CHECK(IHTMLXDomainRequest_open(xdr, bm, bu) == E_INVALIDARG, "XDR open CR/LF method rejected");
+                        SysFreeString(bm); SysFreeString(bu);
+                    }
+
+                    /* Review #2: stale XDR completion queued before abort()/open() must not fire onload or clobber contentType */
+                    g_xdr_loaded = FALSE;
+                    u = SysAllocString(cors_url);
+                    CHECK(IHTMLXDomainRequest_open(xdr, m, u) == S_OK && IHTMLXDomainRequest_send(xdr, ve) == S_OK, "Review #2: XDR send /cors");
+                    Sleep(80); /* allow worker to finish and post WM_MSHTML_XDR_DONE before abort/open */
+                    CHECK(IHTMLXDomainRequest_abort(xdr) == S_OK, "Review #2: XDR abort before pump");
+                    CHECK(IHTMLXDomainRequest_open(xdr, m, u) == S_OK, "Review #2: XDR re-open resets contentType");
+                    {
+                        MSG msg;
+                        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+                    }
+                    ct = (BSTR)(uintptr_t)0x1234;
+                    CHECK(g_xdr_loaded == FALSE, "Review #2: stale XDR onload suppressed after abort/open");
+                    CHECK(IHTMLXDomainRequest_get_contentType(xdr, &ct) == S_OK && ct == NULL, "Review #2: stale XDR did not clobber contentType");
+                    SysFreeString(u);
+
+                    /* Review #3: XDR body-read timeout fires ontimeout (not onerror/onload) */
+                    g_xdr_loaded = FALSE;
+                    g_xdr_timedout = FALSE;
+                    g_xdr_errored = FALSE;
+                    VARIANT vto, ver; VariantInit(&vto); VariantInit(&ver);
+                    vto.vt = VT_DISPATCH; vto.pdispVal = (IDispatch *)&g_xdr_to;
+                    ver.vt = VT_DISPATCH; ver.pdispVal = (IDispatch *)&g_xdr_er;
+                    CHECK(IHTMLXDomainRequest_put_ontimeout(xdr, vto) == S_OK, "Review #3: put_ontimeout");
+                    CHECK(IHTMLXDomainRequest_put_onerror(xdr, ver) == S_OK, "Review #3: put_onerror");
+                    CHECK(IHTMLXDomainRequest_put_timeout(xdr, 120) == S_OK, "Review #3: put_timeout(120)");
+                    u = SysAllocString(slowbody_url);
+                    CHECK(IHTMLXDomainRequest_open(xdr, m, u) == S_OK && IHTMLXDomainRequest_send(xdr, ve) == S_OK, "Review #3: send /slowbody");
+                    pump_until(&g_xdr_timedout, 3000);
+                    CHECK(g_xdr_timedout == TRUE && g_xdr_errored == FALSE && g_xdr_loaded == FALSE,
+                          "Review #3: XDR body timeout fired ontimeout (to=%d err=%d load=%d)", g_xdr_timedout, g_xdr_errored, g_xdr_loaded);
+                    SysFreeString(u); SysFreeString(m);
                     IHTMLXDomainRequest_Release(xdr);
                 }
                 IHTMLXDomainRequestFactory_Release(dfac);

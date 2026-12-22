@@ -31,6 +31,7 @@ struct MshtmlParsedUrl {
     std::u16string pathname; /* IE/Win11 IHTMLLocation pathname (leading '/' stripped for hierarchical URLs) */
     std::u16string search;
     std::u16string hash;
+    bool hierarchical = false;
     bool has_host = false;
     bool has_port = false;
     bool has_search = false;

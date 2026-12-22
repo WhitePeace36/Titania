@@ -1274,6 +1274,10 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
         }
     }
     if (!hm || mod_slash == std::u16string::npos || mod_slash + 1 >= rest.size()) {
+        bool had_mod = (hm != nullptr);
+        if (hm && need_free) fl(hm);
+        if (had_mod)
+            return fail((HRESULT)0x80070715u /* HRESULT_FROM_WIN32(ERROR_RESOURCE_TYPE_NOT_FOUND) */);
         DWORD werr = gle ? gle() : 0;
         if (!werr) werr = ERROR_FILE_NOT_FOUND;
         return fail((HRESULT)(0x80070000u | (werr & 0xFFFFu)));
@@ -5563,8 +5567,8 @@ public:
             pthread_mutex_unlock(&mu_);
             if (pOIProtSink) {
                 DWORD fl = BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m | BSCF_DATAFULLYAVAILABLE_m;
-                pOIProtSink->ReportData(fl, 0, 0);
-                pOIProtSink->ReportResult(S_OK, 0, nullptr);
+                { tt::AppCall ac; pOIProtSink->ReportData(fl, 0, 0); }
+                { tt::AppCall ac; pOIProtSink->ReportResult(S_OK, 0, nullptr); }
             }
             return S_OK;
         }

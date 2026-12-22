@@ -82,10 +82,21 @@ MshtmlParsedUrl tt_mshtml_parse_url(const std::u16string &raw_url)
     }
 
     if (is_hierarchical_scheme(scheme) && rest.size() >= 2 && rest[0] == u'/' && rest[1] == u'/') {
+        r.hierarchical = true;
         std::u16string after_slashes = rest.substr(2);
-        size_t path_pos = after_slashes.find(u'/');
-        std::u16string authority = (path_pos == std::u16string::npos) ? after_slashes : after_slashes.substr(0, path_pos);
-        std::u16string path = (path_pos == std::u16string::npos) ? std::u16string(u"/") : after_slashes.substr(path_pos);
+        std::u16string authority, path;
+        if (scheme == u"file" && after_slashes.size() >= 2 &&
+            ((after_slashes[0] >= u'A' && after_slashes[0] <= u'Z') ||
+             (after_slashes[0] >= u'a' && after_slashes[0] <= u'z')) &&
+            (after_slashes[1] == u':' || after_slashes[1] == u'|')) {
+            /* Windows URLMoniker canonicalizes file:///C:/... to file://c:\... */
+            path = u"/" + after_slashes;
+            for (char16_t &ch : path) if (ch == u'\\') ch = u'/';
+        } else {
+            size_t path_pos = after_slashes.find(u'/');
+            authority = (path_pos == std::u16string::npos) ? after_slashes : after_slashes.substr(0, path_pos);
+            path = (path_pos == std::u16string::npos) ? std::u16string(u"/") : after_slashes.substr(path_pos);
+        }
 
         /* Strip userinfo@ if present */
         size_t at_pos = authority.rfind(u'@');
@@ -164,15 +175,30 @@ std::u16string tt_mshtml_storage_origin_key(const std::u16string &raw_url)
     return scheme + u"://" + p.hostname;
 }
 
+static bool is_valid_port_str(const std::u16string &s)
+{
+    if (s.empty() || s.size() > 5) return false;
+    uint32_t v = 0;
+    for (char16_t c : s) {
+        if (c < u'0' || c > u'9') return false;
+        v = v * 10u + (uint32_t)(c - u'0');
+        if (v > 65535u) return false;
+    }
+    return true;
+}
+
 static std::u16string rebuild_url(const MshtmlParsedUrl &p)
 {
-    if (p.has_host) {
+    if (p.hierarchical) {
         std::u16string scheme = p.protocol;
         if (!scheme.empty() && scheme.back() == u':') scheme.pop_back();
         const char16_t *def_port = default_port_for_scheme(scheme);
-        std::u16string u = p.protocol + u"//" + p.hostname;
-        if (p.has_port && !p.port.empty() && (!def_port || p.port != def_port))
-            u += u":" + p.port;
+        std::u16string u = p.protocol + u"//";
+        if (p.has_host) {
+            u += p.hostname;
+            if (p.has_port && !p.port.empty() && (!def_port || p.port != def_port))
+                u += u":" + p.port;
+        }
         u += u"/";
         if (!p.pathname.empty() && p.pathname[0] == u'/')
             u += p.pathname.substr(1);
@@ -377,8 +403,10 @@ public:
         if (!u.has_host) return E_FAIL;
         size_t col = s.rfind(u':');
         if (col != std::u16string::npos && (s.empty() || s[0] != u'[' || s.find(u']') < col)) {
+            std::u16string port_part = s.substr(col + 1);
+            if (!port_part.empty() && !is_valid_port_str(port_part)) return E_INVALIDARG;
             u.hostname = tt_u16_ascii_lower(s.substr(0, col));
-            u.port = s.substr(col + 1);
+            u.port = std::move(port_part);
             u.has_port = !u.port.empty();
         } else {
             u.hostname = tt_u16_ascii_lower(s);
@@ -412,6 +440,7 @@ public:
     {
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
+        if (!s.empty() && !is_valid_port_str(s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
         if (!u.has_host) return E_FAIL;
         u.port = s;
@@ -429,7 +458,7 @@ public:
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
-        u.pathname = (!s.empty() && s[0] == u'/' && u.has_host) ? s.substr(1) : s;
+        u.pathname = (!s.empty() && s[0] == u'/' && u.hierarchical) ? s.substr(1) : s;
         host_->host_set_url(rebuild_url(u));
         return S_OK;
     }
@@ -658,19 +687,24 @@ public:
         std::u16string k, v;
         if (!read_bstr_safe(bstrKey, k) || !read_bstr_safe(bstrValue, v)) return E_INVALIDARG;
         tt::ScopedLock l(g_storage_mu);
-        auto &bucket = store_map()[origin_];
+        auto &m = store_map();
+        auto it = m.find(origin_);
         size_t used = 0;
-        for (const auto &kv : bucket.entries) used += kv.first.size() + kv.second.size();
-        for (auto &kv : bucket.entries) {
-            if (kv.first == k) {
-                size_t new_used = used - kv.second.size() + v.size();
-                if (new_used > (size_t)kMaxStorageSpace) return E_OUTOFMEMORY;
-                kv.second = std::move(v);
-                return S_OK;
+        if (it != m.end()) {
+            for (const auto &kv : it->second.entries) used += kv.first.size() + kv.second.size();
+            for (auto &kv : it->second.entries) {
+                if (kv.first == k) {
+                    if (v.size() > (size_t)kMaxStorageSpace || used - kv.second.size() > (size_t)kMaxStorageSpace - v.size())
+                        return E_OUTOFMEMORY;
+                    kv.second = std::move(v);
+                    return S_OK;
+                }
             }
         }
-        if (used + k.size() + v.size() > (size_t)kMaxStorageSpace) return E_OUTOFMEMORY;
-        bucket.entries.emplace_back(std::move(k), std::move(v));
+        if (k.size() > (size_t)kMaxStorageSpace || v.size() > (size_t)kMaxStorageSpace - k.size() ||
+            used > (size_t)kMaxStorageSpace - k.size() - v.size())
+            return E_OUTOFMEMORY;
+        m[origin_].entries.emplace_back(std::move(k), std::move(v));
         return S_OK;
     }
 
@@ -689,6 +723,7 @@ public:
                     break;
                 }
             }
+            if (vec.empty()) m.erase(it);
         }
         return S_OK;
     }
@@ -698,7 +733,7 @@ public:
         tt::ScopedLock l(g_storage_mu);
         auto &m = store_map();
         auto it = m.find(origin_);
-        if (it != m.end()) it->second.entries.clear();
+        if (it != m.end()) m.erase(it);
         return S_OK;
     }
 };
