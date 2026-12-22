@@ -31,7 +31,7 @@ struct tt_portal_shortcut {
     UINT vk;        /* Win32 virtual key */
 };
 using tt_portal_shortcut_cb = void (*)(uint64_t key);
-void tt_portal_shortcuts_sync(const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb);
+void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb);
 
 /* non-blocking D-Bus idle/sleep inhibition (org.freedesktop.portal.Inhibit / org.freedesktop.ScreenSaver) */
 void tt_portal_idle_inhibit(bool display, bool system);

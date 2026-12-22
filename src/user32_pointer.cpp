@@ -407,7 +407,7 @@ static void fill_device_info(const PointerDevice &d, POINTER_DEVICE_INFO_ *out)
 static PointerDevice *find_device_locked(HANDLE h, bool synthetic_only = false)
 {
     if (!h) return nullptr;
-    for (auto &d : pointer_devices) if (d.handle == h) return &d;
+    for (auto &d : pointer_devices) if (d.handle == h && (!synthetic_only || d.synthetic)) return &d;
     if (!synthetic_only && touch_inj_ready && touch_inj_dev.handle == h) return &touch_inj_dev;
     return nullptr;
 }
@@ -2071,7 +2071,7 @@ static WINAPI void tt_DestroySyntheticPointerDevice(HANDLE device)
     bool removed = false;
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < pointer_devices.size(); i++) {
-        if (pointer_devices[i].handle == device) {
+        if (pointer_devices[i].handle == device && pointer_devices[i].synthetic) {
             pointer_devices.erase(pointer_devices.begin() + (ptrdiff_t)i);
             removed = true;
             break;

@@ -1450,6 +1450,7 @@ static std::vector<tt_hotkey> hotkeys;
 static pthread_mutex_t hotkey_lock = PTHREAD_MUTEX_INITIALIZER;
 static int hotkey_count;   /* read without the lock: no registrations, no lookup per key */
 static uint64_t hotkey_next_token = 1;
+static uint64_t hotkey_portal_gen = 0;
 static UINT current_mods(void)
 {
     UINT m = 0;
@@ -1483,15 +1484,16 @@ static void hotkey_portal_activated(uint64_t token)
     tt_hotkey hit = {};
     bool found = false;
     bool pruned = false;
+    uint64_t pgen = 0;
     std::vector<tt_portal_shortcut> snap;
     pthread_mutex_lock(&hotkey_lock);
     pruned = hotkeys_prune_locked();
     for (const tt_hotkey &k : hotkeys) {
         if (k.token == token) { hit = k; found = true; break; }
     }
-    if (pruned) snap = hotkeys_portal_snapshot_locked();
+    if (pruned) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
     pthread_mutex_unlock(&hotkey_lock);
-    if (pruned) tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
+    if (pruned) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
     if (found)
         queue_post(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)), false, QS_POSTED_ | QS_HOTKEY_);
 }
@@ -1517,14 +1519,15 @@ void tt_user32::hotkeys_window_destroyed(HWND h)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return;
     bool removed = false;
+    uint64_t pgen = 0;
     std::vector<tt_portal_shortcut> snap;
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = hotkeys.size(); i-- > 0;)
         if (hotkeys[i].hwnd == h) { hotkeys.erase(hotkeys.begin() + (long)i); removed = true; }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
-    if (removed) snap = hotkeys_portal_snapshot_locked();
+    if (removed) { pgen = ++hotkey_portal_gen; snap = hotkeys_portal_snapshot_locked(); }
     pthread_mutex_unlock(&hotkey_lock);
-    if (removed) tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
+    if (removed) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
 }
 /* the window's owner check: NULL is the thread, else a window of this thread */
 static bool hotkey_owner(HWND h)
@@ -1554,9 +1557,10 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     if (same) { same->mods = mods; same->vk = vk; same->token = hotkey_next_token++; }   /* the same window and id: a new combination */
     else { tt_thread_pin(me); hotkeys.push_back({ h, me, id, mods, vk, hotkey_next_token++ }); }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    uint64_t pgen = ++hotkey_portal_gen;
     snap = hotkeys_portal_snapshot_locked();
     pthread_mutex_unlock(&hotkey_lock);
-    tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
+    tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
     return TRUE;
 }
 static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
@@ -1569,9 +1573,10 @@ static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
         if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
             hotkeys.erase(hotkeys.begin() + (long)i);
             __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+            uint64_t pgen = ++hotkey_portal_gen;
             snap = hotkeys_portal_snapshot_locked();
             pthread_mutex_unlock(&hotkey_lock);
-            tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
+            tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
             return TRUE;
         }
     pthread_mutex_unlock(&hotkey_lock);

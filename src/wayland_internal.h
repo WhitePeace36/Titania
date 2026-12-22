@@ -397,7 +397,6 @@ void ensure_text_input(void);
 void text_input_forget(struct tt_wl_window *ww);
 void dnd_forget_window(struct tt_wl_window *ww);
 void ensure_tablet_seat(void);
-void release_tablet_seat(void);
 void touch_tablet_forget(struct tt_wl_window *ww);
 void reset_touch_state(void);
 void sync_idle_inhibit_locked(void);

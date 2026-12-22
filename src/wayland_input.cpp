@@ -1545,7 +1545,11 @@ static const struct zwp_tablet_tool_v2_listener tablet_tool_listener = {
 static void tab_seat_tablet_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_v2 *tab)
 {
     (void)d; (void)s;
-    if (tab) zwp_tablet_v2_destroy(tab);
+    if (!tab) return;
+    tt_wl_lock();
+    zwp_tablet_v2_destroy(tab);
+    wl_mark_flush();
+    tt_wl_unlock();
 }
 static void tab_seat_tool_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_tool_v2 *tool)
 {
@@ -1562,7 +1566,11 @@ static void tab_seat_tool_added(void *d, struct zwp_tablet_seat_v2 *s, struct zw
 static void tab_seat_pad_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_pad_v2 *pad)
 {
     (void)d; (void)s;
-    if (pad) zwp_tablet_pad_v2_destroy(pad);
+    if (!pad) return;
+    tt_wl_lock();
+    zwp_tablet_pad_v2_destroy(pad);
+    wl_mark_flush();
+    tt_wl_unlock();
 }
 static const struct zwp_tablet_seat_v2_listener tablet_seat_listener = {
     tab_seat_tablet_added, tab_seat_tool_added, tab_seat_pad_added
@@ -1574,15 +1582,6 @@ void tt_wl::ensure_tablet_seat(void)
     wl.tablet_seat = zwp_tablet_manager_v2_get_tablet_seat(wl.tablet_mgr, wl.seat);
     if (wl.tablet_seat) zwp_tablet_seat_v2_add_listener(wl.tablet_seat, &tablet_seat_listener, NULL);
     wl_mark_flush();
-}
-void tt_wl::release_tablet_seat(void)
-{
-    for (wl_tablet_tool_state *st : tablet_tools) {
-        if (st->tool) zwp_tablet_tool_v2_destroy(st->tool);
-        delete st;
-    }
-    tablet_tools.clear();
-    if (wl.tablet_seat) { zwp_tablet_seat_v2_destroy(wl.tablet_seat); wl.tablet_seat = NULL; }
 }
 void tt_wl::touch_tablet_forget(struct tt_wl_window *ww)
 {

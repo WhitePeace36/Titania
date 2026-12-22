@@ -1056,7 +1056,7 @@ void tt_wl::sync_idle_inhibit_locked(void)
         }
         return;
     }
-    struct wl_surface *target = (wl.keyboard_focus && wl.keyboard_focus->surface) ? wl.keyboard_focus->surface : NULL;
+    struct wl_surface *target = (wl.keyboard_focus && wl.keyboard_focus->shown && wl.keyboard_focus->surface) ? wl.keyboard_focus->surface : NULL;
     if (!target) {
         for (struct tt_wl_window *w : wl.toplevels) {
             if (w && w->shown && w->surface) { target = w->surface; break; }

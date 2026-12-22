@@ -2725,9 +2725,7 @@ void tt_power_hold(int display_delta, int system_delta)
     pthread_mutex_lock(&power_hold_lock);
     bool was_disp = power_display_holds > 0, was_sys = power_system_holds > 0;
     power_display_holds += display_delta;
-    if (power_display_holds < 0) power_display_holds = 0;
     power_system_holds += system_delta;
-    if (power_system_holds < 0) power_system_holds = 0;
     bool now_disp = power_display_holds > 0, now_sys = power_system_holds > 0;
     if (display_delta != 0 || now_disp) tt_wl_idle_inhibit(now_disp);
     if (was_disp != now_disp || was_sys != now_sys) tt_portal_idle_inhibit(now_disp, now_sys);

@@ -469,6 +469,21 @@ static void test_pointer(HWND hwnd)
         CHECK(pGetPen(77, &ppi) && ppi.pressure == 512 && ppi.tiltX == 15 && ppi.tiltY == -10 && ppi.rotation == 45 && (ppi.penFlags & 4),
               "GetPointerPenInfo(77) p=%u tx=%d ty=%d rot=%u", ppi.pressure, ppi.tiltX, ppi.tiltY, ppi.rotation);
         pDestroyDev(hPenDev);
+        /* Destroyed synthetic device handle must be rejected by InjectSyntheticPointerInput */
+        SetLastError(0);
+        CHECK(!pInject(hPenDev, &item, 1) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "InjectSyntheticPointerInput on destroyed device -> ERROR_INVALID_PARAMETER (err=%lu)", GetLastError());
+    }
+    /* Non-synthetic / bogus handle must be ignored by DestroySyntheticPointerDevice and rejected by Inject */
+    pDestroyDev((HANDLE)(uintptr_t)0x50440001u);
+    {
+        TT_POINTER_TYPE_INFO bad_item;
+        memset(&bad_item, 0, sizeof bad_item);
+        bad_item.type = PT_TOUCH;
+        bad_item.touchInfo.pointerInfo.pointerFlags = 0x00010000u;
+        SetLastError(0);
+        CHECK(!pInject((HANDLE)(uintptr_t)0x50440001u, &bad_item, 1) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "InjectSyntheticPointerInput on non-synthetic handle rejected");
     }
 }
 
@@ -537,6 +552,30 @@ static void test_hotkeys(HWND hwnd)
         CHECK(RegisterHotKey(NULL, 501, MOD_SHIFT | MOD_WIN, 'J'), "combo freed after worker thread exit");
         CHECK(UnregisterHotKey(NULL, 501), "UnregisterHotKey 501");
     }
+
+    /* Rapid register/unregister churn (exercises monotonic portal snapshot gen & empty-while-creating cleanup) */
+    for (int i = 0; i < 16; i++) {
+        CHECK(RegisterHotKey(hwnd, 600 + i, MOD_CONTROL | MOD_ALT, 'A' + (i % 10)), "churn RegisterHotKey %d", i);
+        CHECK(UnregisterHotKey(hwnd, 600 + i), "churn UnregisterHotKey %d", i);
+    }
+}
+
+typedef struct {
+    HANDLE pr;
+    pPowerSetReq_t pSet;
+    pPowerClearReq_t pClear;
+} PowerRaceArg;
+
+static DWORD WINAPI power_race_worker(void *p)
+{
+    PowerRaceArg *a = (PowerRaceArg *)p;
+    for (int i = 0; i < 64; i++) {
+        if (!a->pSet(a->pr, 0)) return 1;
+        if (!a->pClear(a->pr, 0)) return 2;
+        if (!a->pSet(a->pr, 1)) return 3;
+        if (!a->pClear(a->pr, 1)) return 4;
+    }
+    return 0;
 }
 
 /* ---- 5. Idle / Sleep Inhibition (SetThreadExecutionState + PowerRequest) ---- */
@@ -611,7 +650,23 @@ static void test_execution_state(void)
             CHECK(pSet(pr, 0 /* PowerRequestDisplayRequired */), "PowerSetRequest Display");
             CHECK(pSet(pr, 1 /* PowerRequestSystemRequired */), "PowerSetRequest System");
             CHECK(pClear(pr, 0), "PowerClearRequest Display");
-            /* Close handle with System still held to verify destroy release */
+            CHECK(pClear(pr, 1), "PowerClearRequest System");
+            /* Concurrent Set/Clear race on shared handle (regression for unclamped paired +1/-1 holds) */
+            PowerRaceArg pra = { pr, pSet, pClear };
+            HANDLE pt[2];
+            pt[0] = CreateThread(NULL, 0, power_race_worker, &pra, 0, NULL);
+            pt[1] = CreateThread(NULL, 0, power_race_worker, &pra, 0, NULL);
+            for (int i = 0; i < 2; i++) {
+                CHECK(pt[i] != NULL && WaitForSingleObject(pt[i], 5000) == WAIT_OBJECT_0, "power_race_worker[%d] exited", i);
+                if (pt[i]) {
+                    DWORD code = 99;
+                    GetExitCodeThread(pt[i], &code);
+                    CHECK(code == 0, "power_race_worker[%d] code=%lu", i, code);
+                    CloseHandle(pt[i]);
+                }
+            }
+            /* Re-arm System before CloseHandle to verify destroy release */
+            CHECK(pSet(pr, 1), "PowerSetRequest System before close");
             CloseHandle(pr);
         }
     }

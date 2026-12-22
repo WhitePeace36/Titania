@@ -397,8 +397,14 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (ww->surface) sync_gl_children(ww, false);
     if (wl.idle_inhibitor && wl.inhibit_surface == old) {
         zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor);
-        wl.inhibit_surface = ww->surface;
-        wl.idle_inhibitor = ww->surface ? zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, ww->surface) : NULL;
+        wl.idle_inhibitor = NULL;
+        wl.inhibit_surface = NULL;
+        sync_idle_inhibit_locked();
+        if (!wl.idle_inhibitor && wl.want_idle_inhibit && ww->surface) {
+            wl.inhibit_surface = ww->surface;
+            wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, ww->surface);
+        }
+        wl_mark_flush();
     }
     if (wl.confined && wl.confined_surface == old) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
     if (wl.locked && wl.locked_surface == old) drop_lock(false);
@@ -801,8 +807,11 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
             if (ww->xdg) { xdg_surface_destroy(ww->xdg); ww->xdg = NULL; }
             ww->geom_w = ww->geom_h = 0;
             if (queued) lost |= replace_surface(ww, true);
-            else if (ww->surface) { create_roles(ww); update_constraint(); }
-            else if (lost & 2) update_constraint();
+            else {
+                if (ww->surface) { create_roles(ww); update_constraint(); }
+                else if (lost & 2) update_constraint();
+                sync_idle_inhibit_locked();
+            }
         }
     }
     tt_window *w = ww->win;

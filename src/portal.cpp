@@ -395,10 +395,28 @@ std::string xdg_trigger_of(UINT mods, UINT vk)
 pthread_mutex_t gs_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<tt_portal_shortcut> gs_desired;
 tt_portal_shortcut_cb gs_cb = nullptr;
+uint64_t gs_last_gen = 0;
 bool gs_dirty = false;
 bool gs_started = false;
 int gs_wake_fd = -1;
 int gs_unavailable = 0;
+
+bool valid_dbus_object_path(const char *s)
+{
+    if (!s || s[0] != '/') return false;
+    if (s[1] == '\0') return true;
+    char prev = '/';
+    for (size_t i = 1; s[i]; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '/') {
+            if (prev == '/') return false;
+        } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+            return false;
+        }
+        prev = (char)c;
+    }
+    return prev != '/';
+}
 
 void gs_close_session(DBusConnection *c, std::string &session_path)
 {
@@ -451,7 +469,7 @@ void *gs_worker(void *)
         if (dirty) {
             if (cur_list.empty()) {
                 gs_close_session(c, session_path);
-                creating = false; need_bind = false; pending_req_path.clear(); create_serial = 0;
+                need_bind = false;
             } else if (session_path.empty()) {
                 if (!creating) {
                     char tok[64], stok[64];
@@ -557,12 +575,22 @@ void *gs_worker(void *)
                             if (vt == T_STRING || vt == 'o') {
                                 const char *sh = nullptr;
                                 dbus.iter_get_basic(&v, &sh);
-                                if (sh && *sh) { session_path = sh; need_bind = !cur_list.empty(); }
+                                if (valid_dbus_object_path(sh)) {
+                                    session_path = sh;
+                                } else {
+                                    fatal = true;
+                                }
                             }
                         }
                     }
                 }
-                if (code != 0 || session_path.empty()) fatal = true;
+                if (code != 0 || session_path.empty()) {
+                    fatal = true;
+                } else if (cur_list.empty()) {
+                    gs_close_session(c, session_path);
+                } else {
+                    need_bind = true;
+                }
             } else if (dbus.is_signal(msg, "org.freedesktop.portal.GlobalShortcuts", "Activated")) {
                 DBusMessageIter_ si;
                 if (dbus.iter_init(msg, &si) && (dbus.iter_get_arg_type(&si) == 'o' || dbus.iter_get_arg_type(&si) == T_STRING)) {
@@ -583,6 +611,7 @@ void *gs_worker(void *)
             dbus.message_unref(msg);
         }
         if (fatal) { __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE); break; }
+        if (need_bind) continue;
 
         struct pollfd pfds[2] = { { dbus_fd, POLLIN, 0 }, { gs_wake_fd, POLLIN, 0 } };
         if (tt_poll_eintr(pfds, 2, -1) < 0) break;
@@ -710,10 +739,12 @@ void *inh_worker(void *)
 
 }   /* namespace */
 
-void tt_portal_shortcuts_sync(const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb)
+void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb)
 {
     if (__atomic_load_n(&gs_unavailable, __ATOMIC_ACQUIRE) || !dbus_desktop_ready()) return;
     pthread_mutex_lock(&gs_lock);
+    if (gen < gs_last_gen) { pthread_mutex_unlock(&gs_lock); return; }
+    gs_last_gen = gen;
     gs_desired = list;
     gs_cb = cb;
     gs_dirty = true;
