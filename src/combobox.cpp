@@ -264,7 +264,7 @@ void sync_text(Combo *c, bool immediate_paint = false)
 
 void drop(Combo *c, bool on)
 {
-    if (!drops(c) || c->dropped == on) return;
+    if (!drops(c) || !c->list || c->dropped == on) return;
     tt_window *lw_style = tt_window_get(c->list);
     bool keep_vscroll = lw_style && (lw_style->style & 0x00200000u /* WS_VSCROLL */);
     auto restore_vscroll = [&]() {
@@ -321,15 +321,21 @@ void drop(Combo *c, bool on)
 }
 void cleanup_popup(Combo *c)
 {
-    if (!c->popup || !c->list) return;
+    if (!drops(c) || !c->list) return;
     HWND l = c->list;
+    bool was_popup = c->popup;
+    c->list = nullptr;
     c->dropped = false;
     c->popup = false;
-    show(l, false);
-    tt_window_set_popup(l, c->hwnd, false);
-    FN("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
-    if (DestroyWindow_) DestroyWindow_(l);
-    c->list = nullptr;
+    if (was_popup) {
+        show(l, false);
+        tt_window_set_popup(l, c->hwnd, false);
+    }
+    tt_window *lw = tt_window_get(l);
+    if (lw && !lw->destroyed && (was_popup || lw->parent == c->hwnd || lw->owner == c->hwnd)) {
+        FN("user32", DestroyWindow, BOOL (WINAPI *)(HWND));
+        if (DestroyWindow_) DestroyWindow_(l);
+    }
 }
 void close_up(Combo *c, bool ok)
 {

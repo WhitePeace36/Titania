@@ -1152,6 +1152,7 @@ wayland_tests() {  # compositor-label
     run "MessageBox with TITANIA_MSGBOX=auto on Wayland: answered at once" "MSGBOX AUTO OK" env TITANIA_STRICT=1 TITANIA_MSGBOX=auto ../titania dialog.exe msgbox-auto
     run "MessageBox with a host TITANIA_MSGBOX=auto (not in the environment block) on Wayland: answered at once (review 170 M2)" "MSGBOX AUTO OK" env -u TITANIA_TEST_ENV TITANIA_STRICT=1 TITANIA_MSGBOX=auto ../titania dialog.exe msgbox-auto
     run "combobox on Wayland (the drop-down list as an xdg_popup)" "COMBOBOX OK" env TITANIA_STRICT=1 ../titania combobox.exe
+    run "wave_am_comctl_combo_1439 on Wayland (ComboBox xdg_popup open/close/destroy & ListBox LB_RESETCONTENT)" "TEST_WAVE_AM_COMCTL_COMBO_1439 OK" env TITANIA_STRICT=1 ../titania test_wave_am_comctl_combo_1439.exe
     run "windows shown, hidden and shown again, painted at once (no buffer before the configure)" "^RESHOW CLEAN" sh -c 'o=$(../titania repaint.exe reshow 2>&1); echo "$o"; echo "$o" | grep -q "RESHOW OK" && ! echo "$o" | grep -q "error 3\|connection lost\|never been configured" && echo RESHOW CLEAN'
     run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe
     run "layered windows and window regions on Wayland (constant alpha by wp_alpha_modifier_v1 or premultiplied pixels, colour key, UpdateLayeredWindow, SetWindowRgn input/visual clip)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe layered

@@ -43,6 +43,18 @@ static int g_checks, g_fails;
 /* ---- 1. ComboBox dropped-popup teardown & bounded message drain ---- */
 
 static int g_combo_delete_items;
+static HWND g_reent_combo;
+static WNDPROC g_reent_list_orig;
+static int g_reent_redrop_fired;
+
+static LRESULT CALLBACK reent_list_sub_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (((msg == WM_SHOWWINDOW && !wp) || msg == WM_DESTROY) && g_reent_combo && !g_reent_redrop_fired) {
+        g_reent_redrop_fired = 1;
+        SendMessageA(g_reent_combo, CB_SHOWDROPDOWN, TRUE, 0);
+    }
+    return CallWindowProcW(g_reent_list_orig, hwnd, msg, wp, lp);
+}
 
 static LRESULT CALLBACK combo_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -143,6 +155,78 @@ static void test_combo_dropped_destroy(HINSTANCE inst)
     CHECK(!IsWindow(ci.hwndList), "owner-draw dropped ComboLBox must be destroyed");
     CHECK(g_combo_delete_items == 2, "owner-draw dropped combo WM_DELETEITEM count=%d expected 2", g_combo_delete_items);
 
+    /* Case 1e: Drop -> close (CB_SHOWDROPDOWN(FALSE)) -> DestroyWindow(cb) must not leak ComboLBox */
+    g_combo_delete_items = 0;
+    cb = CreateWindowExW(0, L"ComboBox", L"",
+                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS,
+                         10, 70, 140, 120, parent, (HMENU)105, inst, NULL);
+    CHECK(cb != NULL, "drop-close-destroy combo create failed");
+    SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"cd0");
+    SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"cd1");
+    SendMessageA(cb, CB_SETITEMDATA, 0, 0x3333);
+    SendMessageA(cb, CB_SETITEMDATA, 1, 0x4444);
+    SendMessageA(cb, CB_SHOWDROPDOWN, TRUE, 0);
+    CHECK(SendMessageA(cb, CB_GETDROPPEDSTATE, 0, 0) != 0, "expected dropped before close");
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    CHECK(GetComboBoxInfo(cb, &ci) && IsWindow(ci.hwndList), "drop-close hwndList live");
+    SendMessageA(cb, CB_SHOWDROPDOWN, FALSE, 0);
+    CHECK(SendMessageA(cb, CB_GETDROPPEDSTATE, 0, 0) == 0, "expected closed after CB_SHOWDROPDOWN(FALSE)");
+    CHECK(IsWindow(ci.hwndList), "hwndList should stay valid after closing dropdown");
+    DestroyWindow(cb);
+    CHECK(!IsWindow(cb) && !IsWindow(ci.hwndList), "close-then-destroy must destroy ComboLBox (no leak)");
+    CHECK(g_combo_delete_items == 2, "close-then-destroy WM_DELETEITEM count=%d expected 2", g_combo_delete_items);
+    drained = drain_messages_bounded(200);
+    CHECK(drained < 200, "PeekMessageA spun after close-then-destroy (%d msgs)", drained);
+
+    /* Case 1f: Reentrant CB_SHOWDROPDOWN(TRUE) during DestroyWindow(cb) hide/destroy cannot re-open dying list */
+    cb = CreateWindowExW(0, L"ComboBox", L"",
+                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
+                         10, 100, 140, 120, parent, (HMENU)106, inst, NULL);
+    CHECK(cb != NULL, "reentrant-redrop combo create failed");
+    SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"r0");
+    SendMessageA(cb, CB_SHOWDROPDOWN, TRUE, 0);
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    CHECK(GetComboBoxInfo(cb, &ci) && IsWindow(ci.hwndList), "reentrant hwndList live");
+    g_reent_combo = cb;
+    g_reent_redrop_fired = 0;
+    g_reent_list_orig = (WNDPROC)SetWindowLongPtrW(ci.hwndList, GWLP_WNDPROC, (LONG_PTR)reent_list_sub_proc);
+    DestroyWindow(cb);
+    g_reent_combo = NULL;
+    CHECK(g_reent_redrop_fired == 1, "reentrant CB_SHOWDROPDOWN hook should have fired");
+    CHECK(!IsWindow(cb) && !IsWindow(ci.hwndList), "reentrant redrop during destroy must still destroy ComboLBox");
+    drained = drain_messages_bounded(200);
+    CHECK(drained < 200, "PeekMessageA spun after reentrant redrop destroy (%d msgs)", drained);
+
+    /* Case 1g: Reparented/orphaned ComboLBox & Edit validate WM_PAINT via DefWindowProcW (even headless) */
+    HWND other = CreateWindowExW(0, L"WaveAMComboParent", L"other",
+                                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 380, 40, 240, 200, NULL, NULL, inst, NULL);
+    CHECK(other != NULL, "other parent create failed");
+    cb = CreateWindowExW(0, L"ComboBox", L"",
+                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWN,
+                         10, 10, 140, 120, parent, (HMENU)107, inst, NULL);
+    CHECK(cb != NULL, "reparent combo create failed");
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    CHECK(GetComboBoxInfo(cb, &ci) && IsWindow(ci.hwndList) && IsWindow(ci.hwndItem) && ci.hwndItem != cb,
+          "reparent combo children live");
+    SetParent(ci.hwndList, other);
+    SetParent(ci.hwndItem, other);
+    ShowWindow(ci.hwndList, SW_SHOW);
+    ShowWindow(ci.hwndItem, SW_SHOW);
+    DestroyWindow(cb);
+    CHECK(!IsWindow(cb), "reparented combo destroyed");
+    CHECK(IsWindow(ci.hwndList) && IsWindow(ci.hwndItem), "reparented ComboLBox and Edit survive combo destroy");
+    InvalidateRect(ci.hwndList, NULL, TRUE);
+    InvalidateRect(ci.hwndItem, NULL, TRUE);
+    drained = drain_messages_bounded(200);
+    CHECK(drained < 200, "orphaned ComboLBox/Edit spun WM_PAINT (%d msgs)", drained);
+    CHECK(!GetUpdateRect(ci.hwndList, NULL, FALSE), "orphaned ComboLBox update rect should be validated");
+    CHECK(!GetUpdateRect(ci.hwndItem, NULL, FALSE), "orphaned Edit update rect should be validated");
+    DestroyWindow(other);
+
     /* Case 1d: Destroying parent while child combo is dropped destroys ComboLBox too */
     cb = CreateWindowExW(0, L"ComboBox", L"",
                          WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
@@ -176,6 +260,7 @@ static HWND g_lb_watch;
 static WNDPROC g_lb_orig_proc;
 static int g_lb_destroy_on_reset;
 static int g_lb_insert_on_deleteitem;
+static int g_lb_insert_on_destroy_hook;
 static ULONG_PTR g_lb_last_del_data;
 static UINT g_lb_last_del_id;
 
@@ -189,8 +274,14 @@ static void CALLBACK lb_winevent_cb(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                     LONG idObject, LONG idChild, DWORD thread, DWORD time)
 {
     (void)hook; (void)thread; (void)time;
-    if (hwnd == g_lb_watch && event == EVENT_OBJECT_DESTROY && idObject == OBJID_CLIENT && idChild >= 1)
+    if (hwnd == g_lb_watch && event == EVENT_OBJECT_DESTROY && idObject == OBJID_CLIENT && idChild >= 1) {
         lb_push(EV_LB_DESTROY_HOOK);
+        if (g_lb_insert_on_destroy_hook) {
+            g_lb_insert_on_destroy_hook = 0;
+            SendMessageA(hwnd, LB_ADDSTRING, 0, (LPARAM)"reborn");
+            SendMessageA(hwnd, LB_SETITEMDATA, 0, 0xE005);
+        }
+    }
 }
 
 static LRESULT CALLBACK lb_sub_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -356,6 +447,30 @@ static void test_listbox_delete_reset(HINSTANCE inst)
           SendMessageW(lb, LB_GETITEMDATA, 1, 0) == 11 &&
           SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 33,
           "reentrant insert items mismatch");
+    DestroyWindow(lb);
+
+    /* Case 2e: EVENT_OBJECT_DESTROY hook inserts an item when last item is deleted -> no LB_RESETCONTENT wipe */
+    lb = CreateWindowExW(0, L"ListBox", L"",
+                         WS_CHILD | WS_VISIBLE | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+                         10, 10, 160, 120, parent, (HMENU)205, inst, NULL);
+    CHECK(lb != NULL, "hook-insert listbox create failed");
+    g_lb_watch = lb;
+    g_lb_orig_proc = (WNDPROC)SetWindowLongPtrW(lb, GWLP_WNDPROC, (LONG_PTR)lb_sub_proc);
+    SendMessageA(lb, LB_ADDSTRING, 0, (LPARAM)"only");
+    SendMessageA(lb, LB_SETITEMDATA, 0, 0xD004);
+    g_lb_nseq = 0;
+    g_lb_insert_on_destroy_hook = 1;
+    r = SendMessageA(lb, LB_DELETESTRING, 0, 0);
+    CHECK(r == 1, "EVENT_OBJECT_DESTROY hook insert should return live count 1, got %ld", (long)r);
+    CHECK(SendMessageA(lb, LB_GETCOUNT, 0, 0) == 1, "item inserted in EVENT_OBJECT_DESTROY must survive (no LB_RESETCONTENT)");
+    CHECK(SendMessageA(lb, LB_GETITEMDATA, 0, 0) == 0xE005, "reborn item data mismatch");
+    CHECK(g_lb_nseq == 3 &&
+          g_lb_seq[0] == EV_LB_DEL &&
+          g_lb_seq[1] == EV_LB_DESTROY_HOOK &&
+          g_lb_seq[2] == EV_LB_WM_DELETEITEM,
+          "hook-insert delete seq mismatch (n=%d: %d,%d,%d)",
+          g_lb_nseq, g_lb_seq[0], g_lb_seq[1], g_lb_seq[2]);
+    CHECK(g_lb_last_del_data == 0xD004, "hook-insert WM_DELETEITEM data mismatch");
     DestroyWindow(lb);
 
     g_lb_watch = NULL;

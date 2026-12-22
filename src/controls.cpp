@@ -798,7 +798,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
             NotifyWinEvent_(0x8001 /* EVENT_OBJECT_DESTROY */, hw, -4 /* OBJID_CLIENT */, idx + 1);
             if (!lb_alive(hw, b)) return LB_ERR;
         }
-        if (rem == 0) {
+        if (rem == 0 && count(b) == 0) {
             send(hw, 0x0184 /* LB_RESETCONTENT */, 0, 0);
             if (!lb_alive(hw, b)) return LB_ERR;
             delete_notify_item(hw, par, id, od, idx, data);
