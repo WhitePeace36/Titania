@@ -500,8 +500,9 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
         if (local || type == T_A_ || type == T_AAAA_) return DNS_INFO_NO_RECORDS_;
     }
     /* Win11 resolves the local computer's own hostname locally to its adapter addresses (preferring
-     * up non-loopback interfaces, falling back to loopback) unless DNS_QUERY_WIRE_ONLY is set. */
-    if ((type == T_A_ || type == T_AAAA_) && !(opts & 0x100u /* DNS_QUERY_WIRE_ONLY */)) {
+     * up non-loopback interfaces, falling back to loopback) unless DNS_QUERY_WIRE_ONLY or
+     * DNS_QUERY_NO_LOCAL_NAME is set. */
+    if ((type == T_A_ || type == T_AAAA_) && !(opts & (0x100u /* DNS_QUERY_WIRE_ONLY */ | 0x20u /* DNS_QUERY_NO_LOCAL_NAME */))) {
         std::string host = tt_fp::dns_host_name(), dom = tt_fp::dns_domain();
         bool self_host = !host.empty() &&
             (!strcasecmp(nm.c_str(), host.c_str()) ||

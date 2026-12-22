@@ -346,10 +346,18 @@ static void test_dns_query_and_extract_wdatalength(void)
                 DnsRecordListFree((PDNS_RECORD)rec, DnsFreeRecordList);
             }
 
-            /* WIRE_ONLY bypasses local hostname synthesis -> hits loopback responder -> NXDOMAIN */
+            /* WIRE_ONLY / NO_LOCAL_NAME bypass local hostname synthesis */
             rec = NULL;
             st = DnsQuery_W(host, DNS_TYPE_A, DNS_QUERY_WIRE_ONLY, NULL, (PDNS_RECORD *)&rec, NULL);
             CHECK(st == DNS_ERROR_RCODE_NAME_ERROR && rec == NULL);
+
+            rec = NULL;
+            st = DnsQuery_W(host, DNS_TYPE_A, DNS_QUERY_NO_LOCAL_NAME, NULL, (PDNS_RECORD *)&rec, NULL);
+            CHECK(st == DNS_ERROR_RCODE_NAME_ERROR && rec == NULL);
+
+            rec = NULL;
+            st = DnsQuery_W(host, DNS_TYPE_A, DNS_QUERY_NO_LOCAL_NAME | DNS_QUERY_NO_WIRE_QUERY, NULL, (PDNS_RECORD *)&rec, NULL);
+            CHECK(st == DNS_ERROR_RECORD_DOES_NOT_EXIST && rec == NULL);
         }
 
         InterlockedExchange(&g_dns_stop, 1);
