@@ -1,27 +1,25 @@
 # Titania Master Execution Roadmap
 
 > **Source of truth** for Titania's phased roadmap toward complete Windows 11 (`10.0.26100`) user-mode compatibility on Linux (pure Wayland + PipeWire).  
-> Updated **2026-12-22** (HEAD `b366fd9f5`, Wave 1439).
+> Updated **2026-12-22** (HEAD `eef187d28`, Phase 1 Closed — Phase 2 In Progress).
 
 ---
 
 ## Locked-In Master Roadmap (Strict Phase Order)
 
-### Phase 1 — Win11 `10.0.26100` x86_64 Conformance, P1/P2/P3 Surface & Hunt-6 Closure *(In Progress — Finishing Now)*
+### Phase 1 — Win11 `10.0.26100` x86_64 Conformance, P1/P2/P3 Surface & Hunt-6 Closure *(DONE — Closed @ `eef187d28`)*
 1. **P1/P2/P3 API surface & missing non-redistributable DLLs/CLIs:**
    - **P1 gaming DLLs:** 100.0% real (`18,718 / 18,718`, 0 stubs, 0 missing).
    - **P2 launchers/DRM/installers:** 100.0% real (`7,146 / 7,146`, 0 stubs, 0 missing).
    - **P3 (`p3-1..p3-6`):** 0 missing, 0 stubs; non-redistributable conformance CLIs/DLLs implemented (`xcopy`, `find`, `findstr`, `fc`, `net`, `sc`, `tasklist`, `timeout`, `wscript`, `conhost`, `mlang`, `msscript.ocx`, `opcservices`, `dmband`/`dmcompos`/`dmime`/`dmscript`/`dmstyle`, `windows.gaming.ui.gamebar`).
-2. **Finish final Phase 1 / Hunt-6 waves:**
-   - Land remaining in-flight `user32`/`comctl32`/`wayland_popup`, `tt::AggCom` `AppCall` + `tt::Com::try_addref()`, `skeleton` / `services` env forwarding, `Authenticode` (`tests/authenticode.c:44`), and the final `tt_threads_lock` → `pthread_rwlock_t` header wave.
-3. **Phase 1 Closure Gate:**
-   - Run full x86_64 Win11 `10.0.26100` conformance refresh (`make conformance-bins DLL=all && python3 -I gen/conformance/conformance.py run x86_64 build -j 6 all`).
-   - Close any remaining fixable Titania `BUG-P0`, `BUG`, or `BAIL` defects (never chase `WINDRIFT` or introduce `WINEISM`s).
-   - Update `tests/conformance/expected-x86_64.tsv` and `docs/CONFORMANCE.md`.
+2. **Final Phase 1 / Hunt-6 waves (Waves AW–CH, 35 waves landed):**
+   - `user32`/`comctl32`/`wayland_popup`, `tt::AggCom` `AppCall` + `tt::Com::try_addref()`, `skeleton`/`services` env forwarding, `Authenticode`, `tt_threads_lock` → writer-preferring `pthread_rwlock_t` across all 52 scopes, `rwlock.h` + exiting-thread + `tt_ns_blocked` whole-codebase sibling fixes, `mfplat` D3D12 allocator, `ddraw`/NULL-foreground CAS fixes.
+3. **Phase 1 Closure Gate (PASSED @ `eef187d28`):**
+   - Full x86_64 Win11 `10.0.26100` conformance refresh: **625 ok, 133 fail, 11 crash, 5 timeout, 0 noload; 105 better, 0 real regressions** (`133` units updated in `tests/conformance/expected-x86_64.tsv` + `docs/CONFORMANCE.md`).
 
 ---
 
-### Phase 2 — Deferred Subsystems, P4/COM Tail & Full i386 Parity *(Starts Only After Phase 1 Closure Gate)*
+### Phase 2 — Deferred Subsystems, P4/COM Tail & Full i386 Parity *(In Progress)*
 1. **Deferred subsystems (`tests/conformance/status.txt`):**
    - Un-defer `mshtml` and `ieframe` (Trident HTML engine / WebBrowser control), implement real Win11 `10.0.26100` parity, and burn down their Wine conformance suites.
 2. **Deep COM/WinRT & P4 tail:**
@@ -30,20 +28,6 @@
 3. **Full i386 Win11 `10.0.26100` parity:**
    - Establish and track `tests/conformance/expected-i386.tsv` against `tests/conformance/windows-26100-i386.tsv`.
    - Fix all i386-specific crashes, timeouts, and Win11 `BUG`s (including `kernel32:process` i386 ASLR timeout, `conhost:tty`, `ddraw` i386 `d7vk` binding, and WoW64/i386 ABI gaps).
-
----
-
-### Post-Phase-2 Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase
-1. **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, including all Phase 1 & 2 code):**
-   - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
-   - Lock contention & multi-thread scaling bottlenecks (global mutexes, O(N²) hot paths, false sharing, thundering herds).
-   - General hot-path performance (0-XMM spills, unnecessary syscalls/allocations, cacheline/atomic layout).
-   - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
-   - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
-   - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
-   - Fix, independently review, and pin every verified finding with dual-arch regression tests.
-2. **Dedicated Post-Hunt-7 Sibling Scan Phase:**
-   - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
 
 ---
 
@@ -116,6 +100,20 @@
    - Launchers: Steam, Epic, Battle.net, EA App, Ubisoft Connect, Rockstar, GOG Galaxy, HoYoPlay.
    - Engines: UE4/UE5, Unity, Frostbite, RE Engine, Creation Engine, plus installers (MSI, NSIS, Inno Setup).
    - Capture minimal reproducers for every real-world bug, validate on Win11 `10.0.26100`, fix with whole-codebase sibling scans, and pin with dual-arch regression tests.
+
+---
+
+### Final Phase (Post-Phase-7) — Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase
+1. **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, covering all Phases 1–7):**
+   - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
+   - Lock contention & multi-thread scaling bottlenecks (global mutexes, O(N²) hot paths, false sharing, thundering herds).
+   - General hot-path performance (0-XMM spills, unnecessary syscalls/allocations, cacheline/atomic layout).
+   - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
+   - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
+   - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
+   - Fix, independently review, and pin every verified finding with dual-arch regression tests.
+2. **Dedicated Post-Hunt-7 Sibling Scan Phase:**
+   - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
 
 ---
 
