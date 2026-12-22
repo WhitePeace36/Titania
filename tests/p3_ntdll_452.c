@@ -1029,12 +1029,13 @@ static void test_review_regressions(void)
         }
     }
 
-    /* M8: RtlLcidToLocaleName size query writes str->Length */
+    /* M8: Win11 10.0.26100 (kernel32:locale:3255-3262): RtlLcidToLocaleName returns STATUS_BUFFER_TOO_SMALL
+     * and leaves str->Length / str->MaximumLength untouched when MaximumLength is too small */
     {
         NTSTATUS (WINAPI *pLcid2Name)(DWORD, UNICODE_STRING *, ULONG, BOOLEAN) = (void *)GET_PROC(g_ntdll, RtlLcidToLocaleName);
-        UNICODE_STRING u = { 0, 0, NULL };
-        CHECK(pLcid2Name(0x0409, &u, 0, FALSE) == (NTSTATUS)0xC0000023 && u.Length > 0,
-              "M8: RtlLcidToLocaleName size query writes Length");
+        UNICODE_STRING u = { 0xbeef, 0, NULL };
+        CHECK(pLcid2Name(0x0409, &u, 0, FALSE) == (NTSTATUS)0xC0000023 && u.Length == 0xbeef && u.MaximumLength == 0,
+              "M8: RtlLcidToLocaleName STATUS_BUFFER_TOO_SMALL preserves Length");
     }
 
     /* M1: RtlFreeActivationContextStack(NULL) is a no-op */

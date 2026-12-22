@@ -709,28 +709,51 @@ static void test_dup_close_protected(void)
     if (pNtDup) {
         NTSTATUS_ st = pNtDup(GetCurrentProcess(), ev, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE);
         CHECK(st == (NTSTATUS_)0xC0000235, "NtDuplicateObject(CLOSE_SOURCE) on protected -> STATUS_HANDLE_NOT_CLOSABLE");
-        /* Review #4: non-NULL target with DUPLICATE_SAME_ATTRIBUTES must roll back newly allocated handle (no leak) */
-        DWORD hc0 = 0, hc1 = 0;
+        /* Win11 10.0.26100 (kernel32:process:2569-2579): close-only (NULL dst) fails with
+         * STATUS_HANDLE_NOT_CLOSABLE and leaks 0 handles; with a valid target &dst it succeeds,
+         * returning a new distinct handle while leaving the protected source open. */
+        DWORD hc0 = 0, hc1 = 0, hc2 = 0;
         GetProcessHandleCount(GetCurrentProcess(), &hc0);
+        NTSTATUS_ st_nodst = pNtDup(GetCurrentProcess(), ev, GetCurrentProcess(), NULL, 0, 0,
+                                    DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | 4 /* DUPLICATE_SAME_ATTRIBUTES */);
+        GetProcessHandleCount(GetCurrentProcess(), &hc1);
+        CHECK(st_nodst == (NTSTATUS_)0xC0000235 && hc1 == hc0,
+              "NtDuplicateObject(CLOSE_SOURCE+SAME_ATTRS, NULL dst) -> STATUS_HANDLE_NOT_CLOSABLE with 0 leaks");
         HANDLE dup_out = (HANDLE)(uintptr_t)0x1234;
         NTSTATUS_ st2 = pNtDup(GetCurrentProcess(), ev, GetCurrentProcess(), &dup_out, 0, 0,
                                DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | 4 /* DUPLICATE_SAME_ATTRIBUTES */);
         GetProcessHandleCount(GetCurrentProcess(), &hc1);
-        CHECK(st2 == (NTSTATUS_)0xC0000235, "NtDuplicateObject(CLOSE_SOURCE+SAME_ATTRS, &dst) -> STATUS_HANDLE_NOT_CLOSABLE");
-        CHECK(dup_out == NULL, "NtDuplicateObject rollback zeroes *dst on STATUS_HANDLE_NOT_CLOSABLE");
-        CHECK(hc1 == hc0, "NtDuplicateObject rollback leaks 0 handles");
+        CHECK(st2 == 0 && dup_out != NULL && dup_out != ev && hc1 == hc0 + 1,
+              "NtDuplicateObject(CLOSE_SOURCE+SAME_ATTRS, &dst) on protected succeeds with distinct handle");
+        if (st2 == 0 && dup_out && dup_out != ev) {
+            DWORD dfl = 0;
+            CHECK(GetHandleInformation(dup_out, &dfl) && (dfl & HANDLE_FLAG_PROTECT_FROM_CLOSE),
+                  "DUPLICATE_SAME_ATTRIBUTES preserved HANDLE_FLAG_PROTECT_FROM_CLOSE");
+            SetHandleInformation(dup_out, HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+            CHECK(CloseHandle(dup_out), "close unprotected NtDuplicateObject duplicate");
+        }
+        GetProcessHandleCount(GetCurrentProcess(), &hc2);
+        CHECK(hc2 == hc0, "handle count restored after closing NtDuplicateObject duplicate");
     }
-    /* Same check via Win32 DuplicateHandle with non-NULL target */
+    /* Same check via Win32 DuplicateHandle with non-NULL target (kernel32:process:2571-2577) */
     {
-        DWORD hc0 = 0, hc1 = 0;
+        DWORD hc0 = 0, hc1 = 0, hc2 = 0;
         GetProcessHandleCount(GetCurrentProcess(), &hc0);
         HANDLE dup_out = (HANDLE)(uintptr_t)0x5678;
         SetLastError(0);
         BOOL ok2 = DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(), &dup_out, 0, FALSE,
                                    DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS);
         GetProcessHandleCount(GetCurrentProcess(), &hc1);
-        CHECK(!ok2 && GetLastError() == ERROR_INVALID_HANDLE && dup_out == NULL && hc1 == hc0,
-              "DuplicateHandle(CLOSE_SOURCE, &dst) on protected rolls back with 0 leaked handles");
+        CHECK(ok2 && dup_out != NULL && dup_out != ev && hc1 == hc0 + 1,
+              "DuplicateHandle(CLOSE_SOURCE, &dst) on protected succeeds with distinct handle");
+        if (ok2 && dup_out && dup_out != ev) {
+            DWORD dfl = 0;
+            CHECK(GetHandleInformation(dup_out, &dfl) && dfl == 0,
+                  "DuplicateHandle without SAME_ATTRIBUTES yields unprotected duplicate");
+            CHECK(CloseHandle(dup_out), "close Win32 DuplicateHandle duplicate");
+        }
+        GetProcessHandleCount(GetCurrentProcess(), &hc2);
+        CHECK(hc2 == hc0, "handle count restored after closing Win32 duplicate");
     }
     /* Handle must still be alive */
     DWORD fl = 0;

@@ -623,9 +623,15 @@ int main(int argc, char **argv)
         g_fls_cb_ran = 0; g_fls_reused_in_cb = 0;
         CHECK(FlsFree(idx), "FlsFree");
         CHECK(g_fls_cb_ran == 1 && g_fls_reused_in_cb == 0, "FlsFree did not reuse slot during callback");
-        SetLastError(0);
+        /* Win11 10.0.26100 (kernel32:fiber:576-634): FlsGetValue on a freed slot <= fls_high_index returns
+         * NULL and clears LastError to ERROR_SUCCESS; double FlsFree and FlsGetValue(0) fail with ERROR_INVALID_PARAMETER. */
+        SetLastError(0xdeadbeef);
         void *gv = FlsGetValue(idx);
-        CHECK(gv == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "FlsGetValue on freed slot -> ERROR_INVALID_PARAMETER");
+        CHECK(gv == NULL && GetLastError() == ERROR_SUCCESS, "FlsGetValue on freed slot -> NULL + ERROR_SUCCESS");
+        SetLastError(0);
+        CHECK(!FlsFree(idx) && GetLastError() == ERROR_INVALID_PARAMETER, "FlsFree double-free -> ERROR_INVALID_PARAMETER");
+        SetLastError(0);
+        CHECK(FlsGetValue(0) == NULL && GetLastError() == ERROR_INVALID_PARAMETER, "FlsGetValue(0) -> ERROR_INVALID_PARAMETER");
 
         /* Concurrent FlsFree + exiting worker thread must skip FLS_CB_FREEING_ in fls_snapshot_locked */
         g_fls_race_ready = CreateEventW(NULL, TRUE, FALSE, NULL);

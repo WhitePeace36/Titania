@@ -243,31 +243,33 @@ static void test_tls_slots(void)
     GetTempPathA(sizeof dir, dir);
     enum { MAXD = 70 };
     HMODULE mods[MAXD];
-    int n = 0, failed_at = -1;
-    DWORD err = 0;
+    int n = 0;
     for (; n < MAXD; n++) {
         snprintf(path, sizeof path, "%sw1021_t%02d.dll", dir, n);
         if (!CopyFileA(src, path, FALSE)) { CHECK(!"CopyFile"); break; }
         SetLastError(0);
         mods[n] = LoadLibraryA(path);
-        if (!mods[n]) { failed_at = n; err = GetLastError(); break; }
+        if (!mods[n]) break;
     }
-    /* 64 slots, slot 0 the program's: at most 63 TLS DLLs live, this test's loaded fewer than that before */
-    CHECK(failed_at > 0 && failed_at <= 63);
-    CHECK(err == ERROR_NOT_ENOUGH_MEMORY);
-    if (failed_at >= 0) {
-        snprintf(path, sizeof path, "w1021_t%02d.dll", failed_at);
-        CHECK(!GetModuleHandleA(path));   /* the failed load left nothing behind */
-        /* a slot given back is taken again */
-        CHECK(failed_at > 0 && FreeLibrary(mods[failed_at - 1]));
-        snprintf(path, sizeof path, "%sw1021_t%02d.dll", dir, failed_at);
+    /* Static TLS grows dynamically past the old 64-slot cap (matching Win11 LdrpAllocateTlsEntry) */
+    CHECK(n == MAXD);
+    if (n == MAXD) {
+        int (*bar0)(void) = (int (*)(void))GetProcAddress(mods[0], "w1021_bar");
+        int (*bar63)(void) = (int (*)(void))GetProcAddress(mods[63], "w1021_bar");
+        int (*bar_last)(void) = (int (*)(void))GetProcAddress(mods[MAXD - 1], "w1021_bar");
+        CHECK(bar0 && bar0() == 42 && bar63 && bar63() == 42 && bar_last && bar_last() == 42);
+        /* Unloading a high-slot TLS DLL frees it cleanly and a reload reuses a slot */
+        CHECK(FreeLibrary(mods[MAXD - 1]));
+        mods[MAXD - 1] = NULL;
+        snprintf(path, sizeof path, "w1021_t%02d.dll", MAXD - 1);
+        CHECK(!GetModuleHandleA(path));
+        snprintf(path, sizeof path, "%sw1021_t%02d.dll", dir, MAXD - 1);
         HMODULE again = LoadLibraryA(path);
         CHECK(again != NULL);
         if (again) { int (*bar)(void) = (int (*)(void))GetProcAddress(again, "w1021_bar"); CHECK(bar && bar() == 42); FreeLibrary(again); }
-        n = failed_at - 1;
     }
-    for (int i = 0; i < n; i++) FreeLibrary(mods[i]);
-    for (int i = 0; i <= (failed_at >= 0 ? failed_at : n) && i < MAXD; i++) {
+    for (int i = 0; i < n; i++) if (mods[i]) FreeLibrary(mods[i]);
+    for (int i = 0; i < MAXD; i++) {
         snprintf(path, sizeof path, "%sw1021_t%02d.dll", dir, i);
         DeleteFileA(path);
     }

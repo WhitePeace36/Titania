@@ -288,7 +288,25 @@ static void test_actctx(void)
 {
     WCHAR exe[MAX_PATH]; GetModuleFileNameW(NULL, exe, MAX_PATH);
     ACTCTXW ac = { sizeof ac };
+    /* Win11 10.0.26100: an exe with no .rsrc section fails with ERROR_RESOURCE_DATA_NOT_FOUND (1812);
+     * a PE with .rsrc but no RT_MANIFEST fails with ERROR_RESOURCE_TYPE_NOT_FOUND (1813). */
     ac.lpSource = exe;
+    SetLastError(0xdeadbeef);
+    CHECK(CreateActCtxW(&ac) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_RESOURCE_DATA_NOT_FOUND);
+    char adir[MAX_PATH], apath[MAX_PATH + 32];
+    GetTempPathA(MAX_PATH, adir);
+    snprintf(apath, sizeof apath, "%stt_compat_%lu.manifest", adir, GetCurrentProcessId());
+    static const char minimal_manifest[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+        "<assemblyIdentity version=\"1.0.0.0\" name=\"Titania.Compat\" type=\"win32\"/>"
+        "</assembly>";
+    FILE *mf = fopen(apath, "wb");
+    CHECK(mf != NULL);
+    if (mf) { fwrite(minimal_manifest, 1, sizeof minimal_manifest - 1, mf); fclose(mf); }
+    WCHAR mpath[MAX_PATH + 32];
+    MultiByteToWideChar(CP_ACP, 0, apath, -1, mpath, MAX_PATH + 32);
+    ac.lpSource = mpath;
     HANDLE h = CreateActCtxW(&ac);
     CHECK(h != INVALID_HANDLE_VALUE);
     ULONG_PTR c1 = 0, c2 = 0;
@@ -317,7 +335,7 @@ static void test_actctx(void)
     CHECK(!ZombifyActCtx((HANDLE)fake) && GetLastError() == ERROR_INVALID_PARAMETER);
     ReleaseActCtx((HANDLE)fake); AddRefActCtx((HANDLE)fake);   /* ignored */
     CHECK(fake[1] == 5);
-    ac.lpSource = exe;
+    ac.lpSource = mpath;
     h = CreateActCtxW(&ac);
     CHECK(h != INVALID_HANDLE_VALUE);
     ReleaseActCtx(h);
@@ -332,11 +350,12 @@ static void test_actctx(void)
     printf("actctx: Activate+Deactivate %.0f ns\n", (double)(t1.QuadPart - t0.QuadPart) * 1e9 / f0.QuadPart / 200000);
     ReleaseActCtx(h);
     HANDLE th[4];
-    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, actctx_churn, exe, 0, NULL);
+    for (int i = 0; i < 4; i++) th[i] = CreateThread(NULL, 0, actctx_churn, mpath, 0, NULL);
     WaitForMultipleObjects(4, th, TRUE, INFINITE);
     for (int i = 0; i < 4; i++) CloseHandle(th[i]);
     CHECK(actctx_bad == 0);
-    test_actctx_shared(exe);
+    test_actctx_shared(mpath);
+    DeleteFileA(apath);
 }
 
 /* QueryActCtxSettingsW: <windowsSettings> of a context's manifest (cases from Wine's kernel32 actctx
@@ -1146,7 +1165,10 @@ static LRESULT CALLBACK cbt_proc(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HCBT_CREATEWND) {
         CBT_CREATEWNDW *c = (CBT_CREATEWNDW *)lp;
-        if (IsWindow((HWND)wp) && c->lpcs) cbt_creates++;
+        /* Ignore the system "IME" ("Default IME") window Windows auto-creates on the thread's first window */
+        WCHAR cls[32] = { 0 };
+        GetClassNameW((HWND)wp, cls, 32);
+        if (IsWindow((HWND)wp) && c->lpcs && lstrcmpiW(cls, L"IME") != 0) cbt_creates++;
         if (c->lpcs && c->lpcs->lpszName && !wcscmp(c->lpcs->lpszName, L"veto")) return 1;
     }
     if (code == HCBT_DESTROYWND) cbt_destroys++;
@@ -1190,7 +1212,8 @@ static void test_windows(void)
     CHECK(SendMessageW(lb, LB_GETTEXTLEN, 3, 0) == 8);
     CHECK(SendMessageW(lb, LB_FINDSTRING, -1, (LPARAM)L"PE") == 2);
     CHECK(SendMessageW(lb, LB_FINDSTRINGEXACT, -1, (LPARAM)L"pe") == LB_ERR);
-    CHECK(SendMessageW(lb, LB_SETITEMDATA, 2, 1234) == 0 && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 1234);
+    /* Win11 10.0.26100 (user32:listbox:989-990, comctl32:listbox:1202-1203): LB_SETITEMDATA returns TRUE (1) */
+    CHECK(SendMessageW(lb, LB_SETITEMDATA, 2, 1234) == TRUE && SendMessageW(lb, LB_GETITEMDATA, 2, 0) == 1234);
     CHECK(SendMessageW(lb, LB_SETCURSEL, 3, 0) == 3 && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 3);
     CHECK(SendMessageW(lb, LB_GETSEL, 3, 0) > 0 && SendMessageW(lb, LB_GETSEL, 2, 0) == 0);
     CHECK(SendMessageW(lb, LB_DELETESTRING, 0, 0) == 3 && SendMessageW(lb, LB_GETCURSEL, 0, 0) == 2);
@@ -1206,7 +1229,8 @@ static void test_windows(void)
     CHECK(measured == 2 && SendMessageW(od, LB_GETITEMHEIGHT, 1, 0) == 20);
     CHECK(SendMessageW(od, LB_GETITEMDATA, 1, 0) == 0x2222);
     CHECK(SendMessageW(od, LB_SELITEMRANGEEX, 0, 1) == 0 && SendMessageW(od, LB_GETSELCOUNT, 0, 0) == 2);
-    RECT r; CHECK(SendMessageW(od, LB_GETITEMRECT, 1, (LPARAM)&r) == 0 && r.top == 20 && r.bottom == 40);
+    /* Win11 10.0.26100 (user32:listbox:925-926, 950-953): LB_GETITEMRECT returns 1 for visible items */
+    RECT r; CHECK(SendMessageW(od, LB_GETITEMRECT, 1, (LPARAM)&r) == 1 && r.top == 20 && r.bottom == 40);
     DestroyWindow(od);
     CHECK(deleted == 2);
     /* scroll bars keep their state */

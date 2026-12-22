@@ -221,13 +221,17 @@ int main(void)
         HeapFree(hp, 0, blk);
         HeapDestroy(hp);
 
-        /* FromApp rejects PAGE_EXECUTE_READWRITE */
+        /* VirtualAllocFromApp rejects RWX; on Win11 10.0.26100 desktop (kernelbase:process:502-519),
+         * VirtualProtectFromApp delegates to NtProtectVirtualMemory (rejects PAGE_GUARD / NULL old_prot,
+         * allows PAGE_EXECUTE_READWRITE on desktop processes). */
         CHECK(pVAFA(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) == NULL, "VirtualAllocFromApp should reject RWX");
         void *app_mem = pVAFA(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         CHECK(app_mem != NULL, "VirtualAllocFromApp RW failed");
         ULONG oldp = 0;
-        CHECK(!pVPFA(app_mem, 4096, PAGE_EXECUTE_READWRITE, &oldp), "VirtualProtectFromApp should reject RWX");
-        CHECK(pVPFA(app_mem, 4096, PAGE_READONLY, &oldp) && oldp == PAGE_READWRITE, "VirtualProtectFromApp RO failed");
+        CHECK(!pVPFA(app_mem, 4096, PAGE_GUARD, &oldp), "VirtualProtectFromApp should reject bare PAGE_GUARD");
+        CHECK(!pVPFA(app_mem, 4096, PAGE_EXECUTE_READ, NULL), "VirtualProtectFromApp should reject NULL old_prot");
+        CHECK(pVPFA(app_mem, 4096, PAGE_EXECUTE_READWRITE, &oldp) && oldp == PAGE_READWRITE, "VirtualProtectFromApp desktop RWX failed");
+        CHECK(pVPFA(app_mem, 4096, PAGE_READONLY, &oldp) && oldp == PAGE_EXECUTE_READWRITE, "VirtualProtectFromApp RO failed");
 
         MY_MEM_REGION_INFO mri = {0};
         SIZE_T rsz = 0;
