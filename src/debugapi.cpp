@@ -1029,9 +1029,14 @@ bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set) { return tt_dbg_t
 bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
 {
     *debugged = *only_this = false;
-    DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
+    if (h == (HANDLE)(LONG_PTR)-1) {
+        *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0;
+        *only_this = __atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE);
+        return true;
+    }
+    DWORD pid = tt_spawn_pid(h);
     if (!pid) return false;
-    if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = __atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE); return true; }
+    if (pid == tt_self_pid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = __atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE); return true; }
     extern bool tt_spawn_no_debug_inherit(HANDLE h);
     if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) {
         *only_this = tt_spawn_no_debug_inherit(h);

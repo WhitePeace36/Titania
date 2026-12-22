@@ -194,13 +194,14 @@ enum { W_WAITING, W_PACKET, W_ABANDONED, W_GONE, W_CANCELLED };
 struct waiter { tt_thread *t; packet pk; uint32_t state; waiter *next; const uint32_t *cancel_flag; };
 static uint64_t g_port_id_seq = 0;
 static __thread uint64_t tls_iocp_id = 0;
-struct port {
-    uint64_t id = __atomic_add_fetch(&g_port_id_seq, 1, __ATOMIC_RELAXED);
-    uint32_t lock = 0;                   /* 0 free, 1 locked, 2 locked with sleepers */
+struct alignas(64) port {
+    uint32_t lock = 0;                   /* bit 0 = locked, bits 1..31 = sleeper count (Waiter-Count futex lock) */
+    alignas(64) uint64_t id = __atomic_add_fetch(&g_port_id_seq, 1, __ATOMIC_RELAXED);
     packet *ring = nullptr; uint32_t cap = 0, head = 0, count = 0;
+    uint32_t pub_sig = 0;                /* last value published to obj->u.iocp.queued (avoids redundant cross-core writes) */
     waiter *waiters = nullptr;           /* most recent first */
     bool closed = false;                 /* its last handle was closed: waiters return ERROR_ABANDONED_WAIT_0 */
-    tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors count) */
+    tt_object *obj = nullptr;            /* the port object (u.iocp.queued mirrors signaled state) */
     tt_iocp_sink_fn sink = nullptr;      /* a thread pool's port: packets go to it, not to the queue */
     tt_iocp_unbind_fn unbind = nullptr;  /* (sink ports) a bound file was destroyed */
     ~port() { free(ring); }
@@ -242,24 +243,36 @@ TT_AI void iocp_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATO
 TT_AI void iocp_thread_unref(tt_thread *t) { if (__builtin_expect(__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL) == 0, 0)) ms_thread_unref_zero(t); }
 WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
 {
-    for (int i = 0; i < 100; i++) {
+    /* Waiter-count futex lock: bit 0 = locked, bits 1..31 = sleeper count (+2 per sleeper).
+     * Eliminates Drepper's sticky lock==2 permanent FUTEX_WAKE trap under multi-thread contention. */
+    for (int i = 0; i < 160; i++) {
+        uint32_t v = __atomic_load_n(&p->lock, __ATOMIC_RELAXED);
+        if (!(v & 1u)) {
+            if (__atomic_compare_exchange_n(&p->lock, &v, v | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
         __builtin_ia32_pause();
-        uint32_t z = 0;
-        if (__atomic_load_n(&p->lock, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
-    while (__atomic_exchange_n(&p->lock, 2, __ATOMIC_ACQUIRE)) {
+    uint32_t v = __atomic_add_fetch(&p->lock, 2u, __ATOMIC_RELAXED);
+    for (;;) {
+        if (!(v & 1u)) {
+            if (__atomic_compare_exchange_n(&p->lock, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+            continue;
+        }
         tt_ns_blocked++;   /* waiting for it, holding nothing */
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        tt_futex_wait(&p->lock, 2, NULL);
+        tt_futex_wait(&p->lock, v, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
+        v = __atomic_load_n(&p->lock, __ATOMIC_RELAXED);
     }
 }
 /* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
-TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
+TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
 TT_AI void port_unlock(port *p)
 {
-    if (__builtin_expect(__atomic_exchange_n(&p->lock, 0, __ATOMIC_RELEASE) == 2, 0)) ms_futex_wake(&p->lock, 1);
+    /* SEQ_CST sub pairs Dekker-wise with sync.cpp entry_link's SEQ_CST wait_head store. */
+    if (__builtin_expect(__atomic_sub_fetch(&p->lock, 1u, __ATOMIC_SEQ_CST) != 0, 0)) ms_futex_wake(&p->lock, 1);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
 }
@@ -279,18 +292,29 @@ WINAPI __attribute__((noinline, cold)) bool ring_grow(port *p)
 TT_AI bool ring_push(port *p, const packet &pk)
 {
     if (__builtin_expect(p->count == p->cap, 0) && !ring_grow(p)) return false;
-    p->ring[(p->head + p->count++) & (p->cap - 1)] = pk;
+    uint32_t c = p->count;
+    p->ring[(p->head + c) & (p->cap - 1)] = pk;
+    __atomic_store_n(&p->count, c + 1, __ATOMIC_RELEASE);
     return true;
 }
 TT_AI size_t ring_take(port *p, packet *out, size_t max)
 {
     size_t n = 0;
-    for (; n < max && p->count; n++) { out[n] = p->ring[p->head]; p->head = (p->head + 1) & (p->cap - 1); p->count--; }
+    uint32_t c = p->count;
+    for (; n < max && c; n++, c--) { out[n] = p->ring[p->head]; p->head = (p->head + 1) & (p->cap - 1); }
+    if (n) __atomic_store_n(&p->count, c, __ATOMIC_RELEASE);
     return n;
 }
-/* lock held: publish the queue length to waits on the port object; a closed port stays signaled (PORT_CLOSED_BIT) */
+/* lock held: publish non-empty/closed state to waits on the port object only on transitions */
 constexpr uint32_t PORT_CLOSED_BIT = TT_IOCP_CLOSED_BIT;
-TT_AI void publish_count(port *p) { if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, p->count | (p->closed ? PORT_CLOSED_BIT : 0), __ATOMIC_RELEASE); }
+TT_AI void publish_count(port *p)
+{
+    uint32_t sig = (p->count != 0 ? 1u : 0u) | (p->closed ? PORT_CLOSED_BIT : 0u);
+    if (__builtin_expect(sig != p->pub_sig, 0)) {
+        p->pub_sig = sig;
+        if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, sig, __ATOMIC_RELEASE);
+    }
+}
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
 TT_AI void wake_thread(tt_thread *t)
 {
@@ -449,7 +473,8 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
         publish_count(p);
         bool first = p->count == 1;
         port_unlock(p);
-        if (first) ms_obj_wake_port(o);   /* threads waiting on the port object */
+        if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+            ms_obj_wake_port(o);   /* threads waiting on the port object */
         return 1;
     }
     p->waiters = w->next;
@@ -495,7 +520,7 @@ int tt_iocp_wcp_queue_op(tt_object *o, uint64_t wcp_tag, bool remove)
                     p->ring[(p->head + j) & (p->cap - 1)] = p->ring[(p->head + j + 1) & (p->cap - 1)];
                 }
             }
-            p->count--;
+            __atomic_store_n(&p->count, p->count - 1, __ATOMIC_RELEASE);
             publish_count(p);
             port_unlock(p);
             return 1;
@@ -2401,7 +2426,8 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     if (!tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
     tt::Ref o;
     if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
-    ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) & ~PORT_CLOSED_BIT;
+    port *p = port_of(o.get());
+    ULONG depth = p ? (ULONG)__atomic_load_n(&p->count, __ATOMIC_ACQUIRE) : 0;
     memcpy(buf, &depth, sizeof depth);
     if (ret_len) memcpy(ret_len, &need, sizeof need);
     return 0;

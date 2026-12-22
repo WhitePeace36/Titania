@@ -78,13 +78,12 @@ static inline uint64_t tt_boot_filetime_measure(void)
 
 /* Process-wide cached boot FILETIME (CLOCK_REALTIME - tt_boottime_100ns(), bracketed once and
  * refreshed only when the wall-clock/boot offset steps by more than 10 ms). */
-inline uint64_t tt_boot_filetime_100ns(void)
+inline uint64_t tt_boot_filetime_100ns_at(uint64_t real)
 {
     static uint64_t cached = 0;
     auto diff100 = [](uint64_t a, uint64_t b) { return a >= b ? a - b : b - a; };
     uint64_t c = __atomic_load_n(&cached, __ATOMIC_RELAXED);
-    uint64_t real = tt_now_ft100();
-    uint64_t up = tt_boottime_100ns();
+    uint64_t up = tt_qpc_fast_100ns();
     uint64_t est = real >= up ? real - up : 0;
     if (__builtin_expect(c != 0 && diff100(est, c) <= 100000ull /* 10 ms */, 1))
         return c;
@@ -94,4 +93,8 @@ inline uint64_t tt_boot_filetime_100ns(void)
     if (__atomic_compare_exchange_n(&cached, &c, fresh, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
         return fresh;
     return (c != 0 && diff100(c, fresh) <= 100000ull) ? c : fresh;
+}
+inline uint64_t tt_boot_filetime_100ns(void)
+{
+    return tt_boot_filetime_100ns_at(tt_now_ft100());
 }

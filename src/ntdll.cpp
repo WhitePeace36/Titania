@@ -3200,13 +3200,48 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         }
         int64_t tod[6] = {};
         struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-        int64_t cur = to_ft(now), boot = (int64_t)tt_boot_filetime_100ns();
+        int64_t cur = to_ft(now), boot = (int64_t)tt_boot_filetime_100ns_at((uint64_t)cur);
         if (boot > cur) boot = cur;
-        time_t sec = now.tv_sec; struct tm lt; localtime_r(&sec, &lt);
+        /* Lock-free seqlock TZ bias cache keyed by whole second: avoids hammering glibc's global
+         * tzset_lock on every poll while staying exact across DST transitions. */
+        struct alignas(64) TzBiasCache {
+            uint32_t seq;
+            uint32_t tz_id;
+            int64_t sec;
+            int64_t bias_100ns;
+            pthread_mutex_t lock;
+        };
+        static TzBiasCache tz_cache = { 0, 1u, INT64_MIN, 0, PTHREAD_MUTEX_INITIALIZER };
+        int64_t sec = (int64_t)now.tv_sec;
+        int64_t tz_bias = 0;
+        uint32_t tz_id = 1u;
+        bool hit = false;
+        uint32_t s1 = __atomic_load_n(&tz_cache.seq, __ATOMIC_ACQUIRE);
+        if (__builtin_expect((s1 & 1u) == 0 && __atomic_load_n(&tz_cache.sec, __ATOMIC_RELAXED) == sec, 1)) {
+            tz_bias = __atomic_load_n(&tz_cache.bias_100ns, __ATOMIC_RELAXED);
+            tz_id = __atomic_load_n(&tz_cache.tz_id, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__builtin_expect(__atomic_load_n(&tz_cache.seq, __ATOMIC_RELAXED) == s1, 1)) hit = true;
+        }
+        if (__builtin_expect(!hit, 0)) {
+            time_t tsec = now.tv_sec; struct tm lt; localtime_r(&tsec, &lt);
+            tz_bias = -(int64_t)lt.tm_gmtoff * 10000000LL;
+            tz_id = lt.tm_isdst > 0 ? 2u : 1u;
+            if (pthread_mutex_trylock(&tz_cache.lock) == 0) {
+                uint32_t s = tz_cache.seq;
+                __atomic_store_n(&tz_cache.seq, s + 1u, __ATOMIC_RELEASE);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                __atomic_store_n(&tz_cache.sec, sec, __ATOMIC_RELAXED);
+                __atomic_store_n(&tz_cache.bias_100ns, tz_bias, __ATOMIC_RELAXED);
+                __atomic_store_n(&tz_cache.tz_id, tz_id, __ATOMIC_RELAXED);
+                __atomic_store_n(&tz_cache.seq, s + 2u, __ATOMIC_RELEASE);
+                pthread_mutex_unlock(&tz_cache.lock);
+            }
+        }
         tod[0] = boot;
         tod[1] = cur;
-        tod[2] = -(int64_t)lt.tm_gmtoff * 10000000LL;   /* TimeZoneBias */
-        tod[3] = (int64_t)(lt.tm_isdst > 0 ? 2u : 1u);  /* TimeZoneId: DAYLIGHT / STANDARD */
+        tod[2] = tz_bias;                               /* TimeZoneBias */
+        tod[3] = (int64_t)tz_id;                        /* TimeZoneId: DAYLIGHT / STANDARD */
         tod[5] = (int64_t)tt_suspend_bias_100ns();      /* SleepTimeBias */
         if (len) memcpy(b, tod, len);
         if (ret) memcpy(ret, &len, sizeof len);
