@@ -359,8 +359,9 @@ template <class I, class O> struct Part : I {
     HRESULT WINAPI GetTrustLevel(int *t) override { return o_->GetTrustLevel(t); }
 };
 
-HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out) return E_POINTER; return tt_hstring_create(n, out); }
-HRESULT trust(int *t) { if (!t) return E_POINTER; *t = 0; return S_OK; }
+template <class T> static inline bool out_ok(T *p) { return p && tt_mem_writable(p, sizeof(*p)); }
+HRESULT class_name(const char16_t *n, HSTRING *out) { if (!out_ok(out)) return E_POINTER; return tt_hstring_create(n, out); }
+HRESULT trust(int *t) { if (!out_ok(t)) return E_POINTER; *t = 0; return S_OK; }
 
 std::u16string hstr_to_u16(HSTRING h)
 {
@@ -377,7 +378,7 @@ std::u16string utf8_to_u16(const std::string &s)
 
 HRESULT u16_to_hstr(const std::u16string &s, HSTRING *out)
 {
-    if (!out) return E_POINTER;
+    if (!out_ok(out)) return E_POINTER;
     return tt_hstring_create(s.c_str(), out);
 }
 
@@ -405,7 +406,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { iid_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(name_, n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_Value(T *v) override { if (!v) return E_POINTER; *v = val_; return S_OK; }
+    HRESULT WINAPI get_Value(T *v) override { if (!out_ok(v)) return E_POINTER; *v = val_; return S_OK; }
 };
 
 /* ------------------------------------------------------------------ Safe QI & lock-free COM holder */
@@ -507,9 +508,9 @@ class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     struct Info final : Part<IAsyncInfo, CompletedAsyncObj> {
         using Part::Part;
-        HRESULT WINAPI get_Id(UINT32 *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = o_->id_; return S_OK; }
-        HRESULT WINAPI get_Status(int32_t *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = 1 /* Completed */; return S_OK; }
-        HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!v) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = S_OK; return S_OK; }
+        HRESULT WINAPI get_Id(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = o_->id_; return S_OK; }
+        HRESULT WINAPI get_Status(int32_t *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = 1 /* Completed */; return S_OK; }
+        HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = S_OK; return S_OK; }
         HRESULT WINAPI Cancel() override { return o_->closed() ? E_ILLEGAL_METHOD_CALL_ : S_OK; }
         HRESULT WINAPI Close() override { __atomic_store_n(&o_->closed_, true, __ATOMIC_RELEASE); return S_OK; }
     } info_{ this };
@@ -620,10 +621,10 @@ public:
     const ViewIids *ids;
     struct IterPart final : Part<IIterable_Obj, ObjView> {
         using Part::Part;
-        HRESULT WINAPI First(IIterator_Obj **v) override { if (!v) return E_POINTER; *v = new (std::nothrow) ObjIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI First(IIterator_Obj **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) ObjIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
     } iterable{ this };
     explicit ObjView(const ViewIids *i) : ids(i) {}
-    ~ObjView() { for (auto *p : items) p->Release(); }
+    ~ObjView() { for (auto *p : items) { tt::AppCall app; p->Release(); } }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         GUID g{};
@@ -640,13 +641,15 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI GetAt(UINT32 i, IInspectable **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         if (i >= items.size()) return E_BOUNDS;
-        (*v = items[i])->AddRef();
+        IInspectable *item = items[i];
+        { tt::AppCall app; item->AddRef(); }
+        *v = item;
         return S_OK;
     }
-    HRESULT WINAPI get_Size(UINT32 *v) override { if (!v) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
+    HRESULT WINAPI get_Size(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
     HRESULT WINAPI IndexOf(IInspectable *item, UINT32 *idx, BYTE *found) override
     {
         if (!idx || !found || !tt_mem_writable(idx, sizeof(*idx)) || !tt_mem_writable(found, sizeof(*found)))
@@ -673,12 +676,21 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, IInspectable **out, UINT32 *n) override
     {
-        if (!n) return E_POINTER;
+        if (!out_ok(n)) return E_POINTER;
         *n = 0;
-        if (cap && !out) return E_POINTER;
+        if (cap) {
+            size_t bytes = 0;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+                return E_POINTER;
+            memset(out, 0, bytes);
+        }
         if (start > items.size()) return E_BOUNDS;
         UINT32 k = 0;
-        for (; k < cap && start + k < items.size(); k++) (out[k] = items[start + k])->AddRef();
+        for (; k < cap && start + k < items.size(); k++) {
+            IInspectable *item = items[start + k];
+            { tt::AppCall app; item->AddRef(); }
+            out[k] = item;
+        }
         *n = k;
         return S_OK;
     }
@@ -699,7 +711,7 @@ HRESULT WINAPI ObjIterator::QueryInterface(const GUID &iid, void **out)
 HRESULT WINAPI ObjIterator::GetIids(ULONG *c, GUID **g) { return tt_winrt_iids(c, g, { v_->ids->iterator }); }
 HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
 {
-    if (!v) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     *v = nullptr;
     IInspectable *item = nullptr;
     {
@@ -707,13 +719,13 @@ HRESULT WINAPI ObjIterator::get_Current(IInspectable **v)
         if (i_ >= v_->items.size()) return E_BOUNDS;
         item = v_->items[i_];
     }
-    item->AddRef();
+    { tt::AppCall app; item->AddRef(); }
     *v = item;
     return S_OK;
 }
 HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     BYTE has = 0;
     { tt::ScopedLock l(lock_); has = i_ < v_->items.size() ? 1 : 0; }
     *v = has;
@@ -721,7 +733,7 @@ HRESULT WINAPI ObjIterator::get_HasCurrent(BYTE *v)
 }
 HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 {
-    if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     BYTE has = 0;
     {
         tt::ScopedLock l(lock_);
@@ -733,16 +745,24 @@ HRESULT WINAPI ObjIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI ObjIterator::GetMany(UINT32 cap, IInspectable **out, UINT32 *n)
 {
-    if (!n) return E_POINTER;
+    if (!out_ok(n)) return E_POINTER;
     *n = 0;
-    if (cap && !out) return E_POINTER;
+    if (cap) {
+        size_t bytes = 0;
+        if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+            return E_POINTER;
+    }
     UINT32 start = 0, k = 0;
     {
         tt::ScopedLock l(lock_);
         start = i_;
         while (k < cap && i_ < v_->items.size()) { k++; i_++; }
     }
-    for (UINT32 j = 0; j < k; j++) (out[j] = v_->items[start + j])->AddRef();
+    for (UINT32 j = 0; j < k; j++) {
+        IInspectable *item = v_->items[start + j];
+        { tt::AppCall app; item->AddRef(); }
+        out[j] = item;
+    }
     *n = k;
     return S_OK;
 }
@@ -773,7 +793,7 @@ public:
     std::vector<std::u16string> items;
     struct IterPart final : Part<IIterable_Str, StrView> {
         using Part::Part;
-        HRESULT WINAPI First(IIterator_Str **v) override { if (!v) return E_POINTER; *v = new (std::nothrow) StrIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
+        HRESULT WINAPI First(IIterator_Str **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) StrIterator(o_); return *v ? S_OK : E_OUTOFMEMORY; }
     } iterable{ this };
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -791,15 +811,15 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI GetAt(UINT32 i, HSTRING *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         if (i >= items.size()) return E_BOUNDS;
         return u16_to_hstr(items[i], v);
     }
-    HRESULT WINAPI get_Size(UINT32 *v) override { if (!v) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
+    HRESULT WINAPI get_Size(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; *v = (UINT32)items.size(); return S_OK; }
     HRESULT WINAPI IndexOf(HSTRING item, UINT32 *idx, BYTE *found) override
     {
-        if (!idx || !found) return E_POINTER;
+        if (!out_ok(idx) || !out_ok(found)) return E_POINTER;
         *idx = 0; *found = 0;
         std::u16string needle = hstr_to_u16(item);
         for (UINT32 k = 0; k < items.size(); k++) if (items[k] == needle) { *idx = k; *found = 1; break; }
@@ -807,9 +827,14 @@ public:
     }
     HRESULT WINAPI GetMany(UINT32 start, UINT32 cap, HSTRING *out, UINT32 *n) override
     {
-        if (!n) return E_POINTER;
+        if (!out_ok(n)) return E_POINTER;
         *n = 0;
-        if (cap && !out) return E_POINTER;
+        if (cap) {
+            size_t bytes = 0;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+                return E_POINTER;
+            memset(out, 0, bytes);
+        }
         if (start > items.size()) return E_BOUNDS;
         UINT32 k = 0;
         for (; k < cap && start + k < items.size(); k++) {
@@ -828,7 +853,7 @@ StrIterator::StrIterator(StrView *v) : v_(v) { v_->AddRef(); }
 StrIterator::~StrIterator() { v_->Release(); pthread_mutex_destroy(&lock_); }
 HRESULT WINAPI StrIterator::get_Current(HSTRING *v)
 {
-    if (!v) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     *v = nullptr;
     std::u16string cur;
     {
@@ -840,7 +865,7 @@ HRESULT WINAPI StrIterator::get_Current(HSTRING *v)
 }
 HRESULT WINAPI StrIterator::get_HasCurrent(BYTE *v)
 {
-    if (!v) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     BYTE has = 0;
     {
         tt::ScopedLock l(lock_);
@@ -851,7 +876,7 @@ HRESULT WINAPI StrIterator::get_HasCurrent(BYTE *v)
 }
 HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 {
-    if (!v) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     BYTE has = 0;
     {
         tt::ScopedLock l(lock_);
@@ -863,9 +888,13 @@ HRESULT WINAPI StrIterator::MoveNext(BYTE *v)
 }
 HRESULT WINAPI StrIterator::GetMany(UINT32 cap, HSTRING *out, UINT32 *n)
 {
-    if (!n) return E_POINTER;
+    if (!out_ok(n)) return E_POINTER;
     *n = 0;
-    if (cap && !out) return E_POINTER;
+    if (cap) {
+        size_t bytes = 0;
+        if (!out || !tt::checked_mul((size_t)cap, sizeof(*out), &bytes) || !tt_mem_writable(out, bytes))
+            return E_POINTER;
+    }
     std::vector<std::u16string> batch;
     {
         tt::ScopedLock l(lock_);
@@ -1152,10 +1181,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_INetworkItem_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.NetworkItem", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_NetworkId(GUID *v) override { if (!v) return E_POINTER; *v = net_id_; return S_OK; }
+    HRESULT WINAPI get_NetworkId(GUID *v) override { if (!out_ok(v)) return E_POINTER; *v = net_id_; return S_OK; }
     HRESULT WINAPI GetNetworkTypes(uint32_t *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         if (!conn_) *v = 0;
         else if (conn_ & TT_NLM_INTERNET) *v = 1 /* Internet */;
         else *v = 2 /* PrivateNetwork */;
@@ -1174,16 +1203,16 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_INetworkAdapter_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.NetworkAdapter", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_OutboundMaxBitsPerSecond(uint64_t *v) override { if (!v) return E_POINTER; *v = snap_.speed; return S_OK; }
-    HRESULT WINAPI get_InboundMaxBitsPerSecond(uint64_t *v) override { if (!v) return E_POINTER; *v = snap_.speed; return S_OK; }
-    HRESULT WINAPI get_IanaInterfaceType(UINT32 *v) override { if (!v) return E_POINTER; *v = snap_.iftype; return S_OK; }
+    HRESULT WINAPI get_OutboundMaxBitsPerSecond(uint64_t *v) override { if (!out_ok(v)) return E_POINTER; *v = snap_.speed; return S_OK; }
+    HRESULT WINAPI get_InboundMaxBitsPerSecond(uint64_t *v) override { if (!out_ok(v)) return E_POINTER; *v = snap_.speed; return S_OK; }
+    HRESULT WINAPI get_IanaInterfaceType(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; *v = snap_.iftype; return S_OK; }
     HRESULT WINAPI get_NetworkItem(INetworkItem **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = new (std::nothrow) NetworkItemObj(snap_.guid, snap_.connectivity);
         return *v ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_NetworkAdapterId(GUID *v) override { if (!v) return E_POINTER; *v = snap_.guid; return S_OK; }
+    HRESULT WINAPI get_NetworkAdapterId(GUID *v) override { if (!out_ok(v)) return E_POINTER; *v = snap_.guid; return S_OK; }
     HRESULT WINAPI GetConnectedProfileAsync(IAsyncOp_Obj **v) override;
 };
 
@@ -1202,13 +1231,13 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_NetworkAdapter(INetworkAdapter **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         (*v = adapter_)->AddRef();
         return S_OK;
     }
     HRESULT WINAPI get_PrefixLength(IReference_T<BYTE> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = new (std::nothrow) ReferenceVal<BYTE>(prefix_, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>");
         return *v ? S_OK : E_OUTOFMEMORY;
     }
@@ -1223,10 +1252,10 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IConnectionCost_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.ConnectionCost", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_NetworkCostType(int32_t *v) override { if (!v) return E_POINTER; *v = COST_UNRESTRICTED; return S_OK; }
-    HRESULT WINAPI get_Roaming(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_OverDataLimit(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_ApproachingDataLimit(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_NetworkCostType(int32_t *v) override { if (!out_ok(v)) return E_POINTER; *v = COST_UNRESTRICTED; return S_OK; }
+    HRESULT WINAPI get_Roaming(BYTE *v) override { if (!out_ok(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_OverDataLimit(BYTE *v) override { if (!out_ok(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_ApproachingDataLimit(BYTE *v) override { if (!out_ok(v)) return E_POINTER; *v = 0; return S_OK; }
 };
 
 static const GUID IID_IReference_DateTime_ = { 0x5541d8a7, 0x497c, 0x5aa4, { 0x86,0xfc,0x77,0x13,0xad,0xbf,0x2a,0x2c } };
@@ -1253,38 +1282,38 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_DataPlanUsage(IInspectable **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
-        if (usage_) { usage_->ptr->AddRef(); *v = usage_->ptr; }
+        if (usage_) { { tt::AppCall app; usage_->ptr->AddRef(); } *v = usage_->ptr; }
         return S_OK;
     }
     HRESULT WINAPI get_DataLimitInMegabytes(IReference_T<UINT32> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = has_limit_ ? new (std::nothrow) ReferenceVal<UINT32>(limit_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
         return (has_limit_ && !*v) ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI get_InboundBitsPerSecond(IReference_T<uint64_t> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = has_in_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(in_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
         return (has_in_bps_ && !*v) ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI get_OutboundBitsPerSecond(IReference_T<uint64_t> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = has_out_bps_ ? new (std::nothrow) ReferenceVal<uint64_t>(out_bps_, &IID_IReference_UINT64_, u"Windows.Foundation.IReference`1<UInt64>") : nullptr;
         return (has_out_bps_ && !*v) ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI get_NextBillingCycle(IReference_T<DateTime_> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = has_next_billing_ ? new (std::nothrow) ReferenceVal<DateTime_>(next_billing_, &IID_IReference_DateTime_, u"Windows.Foundation.IReference`1<Windows.Foundation.DateTime>") : nullptr;
         return (has_next_billing_ && !*v) ? E_OUTOFMEMORY : S_OK;
     }
     HRESULT WINAPI get_MaxTransferSizeInMegabytes(IReference_T<UINT32> **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = has_max_transfer_ ? new (std::nothrow) ReferenceVal<UINT32>(max_transfer_mb_, &IID_IReference_UINT32_, u"Windows.Foundation.IReference`1<UInt32>") : nullptr;
         return (has_max_transfer_ && !*v) ? E_OUTOFMEMORY : S_OK;
     }
@@ -1301,8 +1330,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IDataUsage_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.DataUsage", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_BytesSent(uint64_t *v) override { if (!v) return E_POINTER; *v = sent_; return S_OK; }
-    HRESULT WINAPI get_BytesReceived(uint64_t *v) override { if (!v) return E_POINTER; *v = recv_; return S_OK; }
+    HRESULT WINAPI get_BytesSent(uint64_t *v) override { if (!out_ok(v)) return E_POINTER; *v = sent_; return S_OK; }
+    HRESULT WINAPI get_BytesReceived(uint64_t *v) override { if (!out_ok(v)) return E_POINTER; *v = recv_; return S_OK; }
 };
 
 class SecuritySettingsObj final : public tt::Com<SecuritySettingsObj, INetworkSecuritySettings> {
@@ -1316,8 +1345,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_INetworkSecuritySettings_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.NetworkSecuritySettings", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_NetworkAuthenticationType(int32_t *v) override { if (!v) return E_POINTER; *v = auth_; return S_OK; }
-    HRESULT WINAPI get_NetworkEncryptionType(int32_t *v) override { if (!v) return E_POINTER; *v = enc_; return S_OK; }
+    HRESULT WINAPI get_NetworkAuthenticationType(int32_t *v) override { if (!out_ok(v)) return E_POINTER; *v = auth_; return S_OK; }
+    HRESULT WINAPI get_NetworkEncryptionType(int32_t *v) override { if (!out_ok(v)) return E_POINTER; *v = enc_; return S_OK; }
 };
 
 class WlanDetailsObj final : public tt::Com<WlanDetailsObj, IWlanConnectionProfileDetails> {
@@ -1333,7 +1362,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI GetConnectedSsid(HSTRING *v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         std::string ssid;
         tt_wlan_query_link(ifname_.c_str(), &ssid, nullptr, nullptr, nullptr);
@@ -1350,8 +1379,8 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IProxyConfiguration_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Networking.Connectivity.ProxyConfiguration", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI get_ProxyUris(IVectorView_Obj **v) override { if (!v) return E_POINTER; *v = new (std::nothrow) ObjView(&vv_uri); return *v ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI get_CanConnectDirectly(BYTE *v) override { if (!v) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_ProxyUris(IVectorView_Obj **v) override { if (!out_ok(v)) return E_POINTER; *v = new (std::nothrow) ObjView(&vv_uri); return *v ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_CanConnectDirectly(BYTE *v) override { if (!out_ok(v)) return E_POINTER; *v = 1; return S_OK; }
 };
 
 class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnectionProfile> {
@@ -1511,7 +1540,7 @@ public:
 
 HRESULT WINAPI NetworkAdapterObj::GetConnectedProfileAsync(IAsyncOp_Obj **v)
 {
-    if (!v) return E_POINTER;
+    if (!out_ok(v)) return E_POINTER;
     *v = nullptr;
     ConnectionProfileObj *cp = nullptr;
     for (const adapter_snap &s : connected_snaps()) {
@@ -1555,25 +1584,27 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_IPInformation(IIPInformation **v) override
     {
-        if (!v) return E_INVALIDARG;
+        if (!out_ok(v)) return E_INVALIDARG;
         if ((*v = ip_info_)) ip_info_->AddRef();
         return S_OK;
     }
-    HRESULT WINAPI get_RawName(HSTRING *v) override { if (!v) return E_INVALIDARG; return u16_to_hstr(host_.raw, v); }
-    HRESULT WINAPI get_DisplayName(HSTRING *v) override { if (!v) return E_INVALIDARG; return u16_to_hstr(host_.display, v); }
-    HRESULT WINAPI get_CanonicalName(HSTRING *v) override { if (!v) return E_INVALIDARG; return u16_to_hstr(host_.canonical, v); }
-    HRESULT WINAPI get_Type(int32_t *v) override { if (!v) return E_INVALIDARG; *v = host_.type; return S_OK; }
+    HRESULT WINAPI get_RawName(HSTRING *v) override { if (!out_ok(v)) return E_INVALIDARG; return u16_to_hstr(host_.raw, v); }
+    HRESULT WINAPI get_DisplayName(HSTRING *v) override { if (!out_ok(v)) return E_INVALIDARG; return u16_to_hstr(host_.display, v); }
+    HRESULT WINAPI get_CanonicalName(HSTRING *v) override { if (!out_ok(v)) return E_INVALIDARG; return u16_to_hstr(host_.canonical, v); }
+    HRESULT WINAPI get_Type(int32_t *v) override { if (!out_ok(v)) return E_INVALIDARG; *v = host_.type; return S_OK; }
     HRESULT WINAPI IsEqual(IHostName *other, BYTE *eq) override
     {
-        if (!eq) return E_INVALIDARG;
+        if (!out_ok(eq)) return E_INVALIDARG;
         *eq = 0;
         if (!other) return S_OK;
+        if (!tt_probe_com_iface(other, 11, true)) return E_INVALIDARG;
         int32_t otype = -1;
-        HRESULT hr = other->get_Type(&otype);
+        HRESULT hr;
+        { tt::AppCall app; hr = other->get_Type(&otype); }
         if (hr < 0) return hr;
         if (otype != host_.type) return S_OK;
         HSTRING ocanon = nullptr;
-        hr = other->get_CanonicalName(&ocanon);
+        { tt::AppCall app; hr = other->get_CanonicalName(&ocanon); }
         if (hr < 0) return hr;
         *eq = (hstr_to_u16(ocanon) == host_.canonical) ? 1 : 0;
         tt_hstring_delete(ocanon);
@@ -1586,7 +1617,7 @@ class HostNameFactory final : public tt::IActivationFactory {
         using Part::Part;
         HRESULT WINAPI CreateHostName(HSTRING name, IHostName **value) override
         {
-            if (!value) return E_POINTER;
+            if (!out_ok(value)) return E_POINTER;
             *value = nullptr;
             parsed_host h;
             if (!parse_hostname(name, h)) return E_INVALIDARG;
@@ -1598,7 +1629,7 @@ class HostNameFactory final : public tt::IActivationFactory {
         using Part::Part;
         HRESULT WINAPI Compare(HSTRING value1, HSTRING value2, int32_t *result) override
         {
-            if (!result) return E_POINTER;
+            if (!out_ok(result)) return E_POINTER;
             parsed_host h1, h2;
             if (!parse_hostname(value1, h1) || !parse_hostname(value2, h2)) return E_INVALIDARG;
             int cmp = h1.canonical.compare(h2.canonical);
@@ -1659,11 +1690,11 @@ public:
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
     HRESULT WINAPI get_LocalHostName(IHostName **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         ComBox<IHostName> cur;
         { tt::ScopedLock l(lock_); cur = local_host_; }
-        if (cur) { cur->ptr->AddRef(); *v = cur->ptr; }
+        if (cur) { { tt::AppCall app; cur->ptr->AddRef(); } *v = cur->ptr; }
         return S_OK;
     }
     HRESULT WINAPI put_LocalHostName(IHostName *v) override
@@ -1673,15 +1704,15 @@ public:
         { tt::ScopedLock l(lock_); old = std::move(local_host_); local_host_ = std::move(next); }
         return S_OK;
     }
-    HRESULT WINAPI get_LocalServiceName(HSTRING *v) override { tt::ScopedLock l(lock_); return u16_to_hstr(local_svc_, v); }
-    HRESULT WINAPI put_LocalServiceName(HSTRING v) override { tt::ScopedLock l(lock_); local_svc_ = hstr_to_u16(v); return S_OK; }
+    HRESULT WINAPI get_LocalServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = local_svc_; } return u16_to_hstr(s, v); }
+    HRESULT WINAPI put_LocalServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::ScopedLock l(lock_); local_svc_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_RemoteHostName(IHostName **v) override
     {
-        if (!v) return E_POINTER;
+        if (!out_ok(v)) return E_POINTER;
         *v = nullptr;
         ComBox<IHostName> cur;
         { tt::ScopedLock l(lock_); cur = remote_host_; }
-        if (cur) { cur->ptr->AddRef(); *v = cur->ptr; }
+        if (cur) { { tt::AppCall app; cur->ptr->AddRef(); } *v = cur->ptr; }
         return S_OK;
     }
     HRESULT WINAPI put_RemoteHostName(IHostName *v) override
@@ -1691,8 +1722,8 @@ public:
         { tt::ScopedLock l(lock_); old = std::move(remote_host_); remote_host_ = std::move(next); }
         return S_OK;
     }
-    HRESULT WINAPI get_RemoteServiceName(HSTRING *v) override { tt::ScopedLock l(lock_); return u16_to_hstr(remote_svc_, v); }
-    HRESULT WINAPI put_RemoteServiceName(HSTRING v) override { tt::ScopedLock l(lock_); remote_svc_ = hstr_to_u16(v); return S_OK; }
+    HRESULT WINAPI get_RemoteServiceName(HSTRING *v) override { if (!out_ok(v)) return E_POINTER; std::u16string s; { tt::ScopedLock l(lock_); s = remote_svc_; } return u16_to_hstr(s, v); }
+    HRESULT WINAPI put_RemoteServiceName(HSTRING v) override { std::u16string s = hstr_to_u16(v); tt::ScopedLock l(lock_); remote_svc_ = std::move(s); return S_OK; }
 };
 
 class EndpointPairFactory final : public tt::IActivationFactory {
@@ -1700,7 +1731,7 @@ class EndpointPairFactory final : public tt::IActivationFactory {
         using Part::Part;
         HRESULT WINAPI CreateEndpointPair(IHostName *lh, HSTRING ls, IHostName *rh, HSTRING rs, IEndpointPair **out) override
         {
-            if (!out) return E_POINTER;
+            if (!out_ok(out)) return E_POINTER;
             *out = nullptr;
             ComBox<IHostName> lbox = retain_com(lh), rbox = retain_com(rh);
             if ((lh && !lbox) || (rh && !rbox)) return E_OUTOFMEMORY;
@@ -1924,7 +1955,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetProxyConfigurationAsync(IInspectable *uri, IAsyncOp_Obj **value) override
         {
-            if (!value) return E_POINTER;
+            if (!out_ok(value)) return E_POINTER;
             *value = nullptr;
             if (!uri) return E_INVALIDARG;
             ProxyConfigObj *cfg = new (std::nothrow) ProxyConfigObj();
@@ -1936,28 +1967,40 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetSortedEndpointPairs(IIterable_Obj *endpoints, uint32_t, IVectorView_Obj **value) override
         {
-            if (!value) return E_POINTER;
+            if (!out_ok(value)) return E_POINTER;
             *value = nullptr;
-            if (!endpoints) return E_INVALIDARG;
+            if (!endpoints || !tt_probe_com_iface(endpoints, 7, true)) return E_INVALIDARG;
             IIterator_Obj *it = nullptr;
-            HRESULT hr = endpoints->First(&it);
+            HRESULT hr;
+            { tt::AppCall app; hr = endpoints->First(&it); }
             if (hr < 0) return hr;
+            if (it && !tt_probe_com_iface(it, 9, true)) {
+                if (tt_probe_com_iface(it, 3, true)) { tt::AppCall app; it->Release(); }
+                return E_INVALIDARG;
+            }
             ObjView *view = new (std::nothrow) ObjView(&vv_ep);
-            if (!view) { if (it) it->Release(); return E_OUTOFMEMORY; }
+            if (!view) { if (it) { tt::AppCall app; it->Release(); } return E_OUTOFMEMORY; }
             if (it) {
                 BYTE has = 0;
                 for (;;) {
-                    hr = it->get_HasCurrent(&has);
-                    if (hr < 0) { it->Release(); view->Release(); return hr; }
+                    { tt::AppCall app; hr = it->get_HasCurrent(&has); }
+                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
                     if (!has) break;
                     IInspectable *cur = nullptr;
-                    hr = it->get_Current(&cur);
-                    if (hr < 0) { it->Release(); view->Release(); return hr; }
-                    if (cur) view->items.push_back(cur);
-                    hr = it->MoveNext(&has);
-                    if (hr < 0) { it->Release(); view->Release(); return hr; }
+                    { tt::AppCall app; hr = it->get_Current(&cur); }
+                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
+                    if (cur) {
+                        if (!tt_probe_com_iface(cur, 3, true)) {
+                            { tt::AppCall app; it->Release(); }
+                            view->Release();
+                            return E_INVALIDARG;
+                        }
+                        view->items.push_back(cur);
+                    }
+                    { tt::AppCall app; hr = it->MoveNext(&has); }
+                    if (hr < 0) { { tt::AppCall app; it->Release(); } view->Release(); return hr; }
                 }
-                it->Release();
+                { tt::AppCall app; it->Release(); }
             }
             *value = view;
             return S_OK;

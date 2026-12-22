@@ -8188,6 +8188,7 @@ src/security.cpp               ^(wave_bz_sec_dup_kf_1439|security)\b
 src/security_access.cpp        ^(wave_bz_sec_dup_kf_1439|security)\b
 src/security_objects.cpp       ^(wave_bz_sec_dup_kf_1439|security)\b
 tests/test_wave_bz_sec_dup_kf_1439.c ^wave_bz_sec_dup_kf_1439\b
+src/com_runtime.cpp            ^wave_cb_p1_tail_1439\b
 src/qmgr.cpp                   ^wave_cb_p1_tail_1439\b
 src/msxml_http.cpp             ^(wave_cb_p1_tail_1439|msxml)\b
 src/msxml.cpp                  ^(wave_cb_p1_tail_1439|msxml)\b

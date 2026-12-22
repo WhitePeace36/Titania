@@ -105,12 +105,12 @@ struct IMyBCJ5 { const IMyBCJ5Vtbl *lpVtbl; };
 static void test_qmgr_bits45(void)
 {
     IMyBCM *mgr = NULL;
-    HRESULT hr = CoCreateInstance(&CLSID_BCM2_5, NULL, CLSCTX_INPROC_SERVER, &IID_IBCM, (void **)&mgr);
-    CHECK(hr == S_OK && mgr != NULL, "CLSID_BackgroundCopyManager2_5 hr=0x%08lx", (unsigned long)hr);
+    HRESULT hr = CoCreateInstance(&CLSID_BCM2_5, NULL, CLSCTX_LOCAL_SERVER, &IID_IBCM, (void **)&mgr);
+    CHECK(hr == S_OK && mgr != NULL, "CLSID_BackgroundCopyManager2_5 LOCAL_SERVER hr=0x%08lx", (unsigned long)hr);
     if (mgr) { mgr->lpVtbl->Release(mgr); mgr = NULL; }
 
-    hr = CoCreateInstance(&CLSID_BCM3_0, NULL, CLSCTX_INPROC_SERVER, &IID_IBCM, (void **)&mgr);
-    CHECK(hr == S_OK && mgr != NULL, "CLSID_BackgroundCopyManager3_0 hr=0x%08lx", (unsigned long)hr);
+    hr = CoCreateInstance(&CLSID_BCM3_0, NULL, CLSCTX_LOCAL_SERVER, &IID_IBCM, (void **)&mgr);
+    CHECK(hr == S_OK && mgr != NULL, "CLSID_BackgroundCopyManager3_0 LOCAL_SERVER hr=0x%08lx", (unsigned long)hr);
     if (mgr) { mgr->lpVtbl->Release(mgr); mgr = NULL; }
 
     hr = CoCreateInstance(&CLSID_BCM, NULL, CLSCTX_LOCAL_SERVER, &IID_IBCM, (void **)&mgr);
@@ -354,6 +354,10 @@ static void test_msxml_http_safety(void)
         CHECK(hr == E_INVALIDARG && out == NULL, "GetSite(NULL) hr=0x%08lx", (unsigned long)hr);
         hr = site->lpVtbl->GetSite(site, &IID_IUnknown, (void **)(uintptr_t)0x1);
         CHECK(hr == E_POINTER, "GetSite(bad ppv) hr=0x%08lx", (unsigned long)hr);
+        static void *zero_vtbl_site[8] = {0};
+        struct { void **vt; } zero_site_obj = { zero_vtbl_site };
+        hr = site->lpVtbl->SetSite(site, (IUnknown *)&zero_site_obj);
+        CHECK(hr == E_INVALIDARG, "SetSite(zeroed vtable) hr=0x%08lx", (unsigned long)hr);
         site->lpVtbl->Release(site);
     }
 
@@ -382,9 +386,13 @@ static void test_msxml_http_safety(void)
     hr = xhr->lpVtbl->waitForResponse(xhr, vempty, (VARIANT_BOOL *)(uintptr_t)0x1);
     CHECK(hr == E_POINTER, "waitForResponse(bad) hr=0x%08lx", (unsigned long)hr);
 
-    /* put_onreadystatechange: reject bad vtable, invoke valid guest sink under AppCall */
+    /* put_onreadystatechange: reject bad pointer & zeroed vtable, invoke valid guest sink under AppCall */
     hr = xhr->lpVtbl->put_onreadystatechange(xhr, (IDispatch *)(uintptr_t)0x1);
     CHECK(hr == E_INVALIDARG, "put_onreadystatechange(bad) hr=0x%08lx", (unsigned long)hr);
+    static void *zero_vtbl_disp[8] = {0};
+    struct { void **vt; } zero_disp_obj = { zero_vtbl_disp };
+    hr = xhr->lpVtbl->put_onreadystatechange(xhr, (IDispatch *)&zero_disp_obj);
+    CHECK(hr == E_INVALIDARG, "put_onreadystatechange(zeroed vtable) hr=0x%08lx", (unsigned long)hr);
 
     GuestSink sink = { { &g_sink_vtbl }, 1, 0 };
     hr = xhr->lpVtbl->put_onreadystatechange(xhr, &sink.iface);
@@ -625,11 +633,15 @@ typedef struct {
     HRESULT (WINAPI *QueryInterface)(IMyNetInfo *, REFIID, void **);
     ULONG   (WINAPI *AddRef)(IMyNetInfo *);
     ULONG   (WINAPI *Release)(IMyNetInfo *);
-    void *pad_insp[3];
+    HRESULT (WINAPI *GetIids)(IMyNetInfo *, ULONG *, GUID **);
+    HRESULT (WINAPI *GetRuntimeClassName)(IMyNetInfo *, HSTRING_ *);
+    HRESULT (WINAPI *GetTrustLevel)(IMyNetInfo *, int *);
     HRESULT (WINAPI *GetConnectionProfiles)(IMyNetInfo *, void **);
     HRESULT (WINAPI *GetInternetConnectionProfile)(IMyNetInfo *, void **);
     HRESULT (WINAPI *GetLanIdentifiers)(IMyNetInfo *, void **);
     HRESULT (WINAPI *GetHostNames)(IMyNetInfo *, void **);
+    HRESULT (WINAPI *GetProxyConfigurationAsync)(IMyNetInfo *, IUnknown *, void **);
+    HRESULT (WINAPI *GetSortedEndpointPairs)(IMyNetInfo *, IUnknown *, UINT32, void **);
 } IMyNetInfoVtbl;
 struct IMyNetInfo { const IMyNetInfoVtbl *lpVtbl; };
 
@@ -711,6 +723,8 @@ static void test_winrt_storage_and_net(void)
     hr = pRoGetAF(hs_net, &IID_INetInfoStatics_, (void **)&ni);
     CHECK(hr == S_OK && ni != NULL, "RoGetActivationFactory NetworkInformation hr=0x%08lx", (unsigned long)hr);
     if (ni) {
+        hr = ni->lpVtbl->GetTrustLevel(ni, (int *)(uintptr_t)0x1);
+        CHECK(hr == E_POINTER, "GetTrustLevel(bad) hr=0x%08lx", (unsigned long)hr);
         hr = ni->lpVtbl->GetConnectionProfiles(ni, (void **)(uintptr_t)0x1);
         CHECK(hr == E_POINTER, "GetConnectionProfiles(bad) hr=0x%08lx", (unsigned long)hr);
         hr = ni->lpVtbl->GetInternetConnectionProfile(ni, (void **)(uintptr_t)0x1);
@@ -719,6 +733,15 @@ static void test_winrt_storage_and_net(void)
         CHECK(hr == E_POINTER, "GetLanIdentifiers(bad) hr=0x%08lx", (unsigned long)hr);
         hr = ni->lpVtbl->GetHostNames(ni, (void **)(uintptr_t)0x1);
         CHECK(hr == E_POINTER, "GetHostNames(bad) hr=0x%08lx", (unsigned long)hr);
+        hr = ni->lpVtbl->GetProxyConfigurationAsync(ni, NULL, (void **)(uintptr_t)0x1);
+        CHECK(hr == E_POINTER, "GetProxyConfigurationAsync(bad) hr=0x%08lx", (unsigned long)hr);
+        hr = ni->lpVtbl->GetSortedEndpointPairs(ni, NULL, 0, (void **)(uintptr_t)0x1);
+        CHECK(hr == E_POINTER, "GetSortedEndpointPairs(bad out) hr=0x%08lx", (unsigned long)hr);
+        void *sorted_out = (void *)0xdeadbeef;
+        static void *zero_vtbl_ep[10] = {0};
+        struct { void **vt; } zero_ep = { zero_vtbl_ep };
+        hr = ni->lpVtbl->GetSortedEndpointPairs(ni, (IUnknown *)&zero_ep, 0, &sorted_out);
+        CHECK(hr == E_INVALIDARG && sorted_out == NULL, "GetSortedEndpointPairs(zeroed vtable) hr=0x%08lx out=%p", (unsigned long)hr, sorted_out);
         ni->lpVtbl->Release(ni);
     }
     pDeleteStr(hs_net);

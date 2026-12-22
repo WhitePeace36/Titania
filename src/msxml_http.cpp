@@ -270,7 +270,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI SetSite(IUnknown *s) override
         {
-            if (s && !probe_vtable(s, 3)) return E_INVALIDARG;
+            if (s && !tt_probe_com_iface(s, 3, true)) return E_INVALIDARG;
             SiteBox *next = NULL;
             SiteBox *probe = NULL;
             if (s) {
@@ -289,11 +289,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 IServiceProvider_ *sp = NULL;
                 HRESULT qi_sp;
                 { tt::AppCall app; qi_sp = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
-                if (qi_sp >= 0 && sp && probe_vtable(sp, 4)) {
+                if (qi_sp >= 0 && sp && tt_probe_com_iface(sp, 4, true)) {
                     void *p = NULL;
                     HRESULT qs_hr;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p); }
-                    if (qs_hr >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                    if (qs_hr >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                     IUnknown *doc2 = NULL;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2); }
                     if (qs_hr < 0 || !doc2) {
@@ -302,7 +302,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                     } else {
                         void *p2 = NULL;
                         { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2); }
-                        if (qs_hr >= 0 && p2 && probe_vtable(p2, 3)) { tt::AppCall app; ((IUnknown *)p2)->Release(); }
+                        if (qs_hr >= 0 && p2 && tt_probe_com_iface(p2, 3, true)) { tt::AppCall app; ((IUnknown *)p2)->Release(); }
                     }
                     if (owner->version >= 6) {
                         static const GUID kIID_IInternetHostSecurityManager = { 0x3af280b6, 0xcb3f, 0x11d0, { 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4 } };
@@ -314,7 +314,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                 typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
                                 BYTE sid[512]; DWORD cb = sizeof(sid);
                                 HRESULT sid_hr = E_FAIL;
-                                if (svt[3]) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
+                                if (svt[3] && tt_mem_readable(svt[3], 1)) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
                                 if (sid_hr >= 0 && cb > 4 && cb <= sizeof(sid)) {
                                     /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
                                     std::string raw((const char *)sid, cb - 4);
@@ -323,7 +323,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                         doc_url = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
                                 }
                             }
-                            if (probe_vtable(sm, 3)) { tt::AppCall app; sm->Release(); }
+                            if (tt_probe_com_iface(sm, 3, true)) { tt::AppCall app; sm->Release(); }
                         }
                     } else if (doc2 && probe_vtable(doc2, 41)) {
                         void **vt = *(void ***)doc2;
@@ -332,38 +332,38 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
                         IUnknown *all = NULL;
                         HRESULT all_hr = E_FAIL;
-                        if (vt[8]) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
+                        if (vt[8] && tt_mem_readable(vt[8], 1)) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
                         if (all_hr >= 0 && all && probe_vtable(all, 10)) {
                             void **avt = *(void ***)all;
                             LONG len = 0;
-                            if (avt[9]) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
-                            { tt::AppCall app; all->Release(); }
+                            if (avt[9] && tt_mem_readable(avt[9], 1)) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
+                            if (tt_probe_com_iface(all, 3, true)) { tt::AppCall app; all->Release(); }
                         }
                         BSTR u = NULL;
                         HRESULT url_hr = E_FAIL;
-                        if (vt[40]) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
+                        if (vt[40] && tt_mem_readable(vt[40], 1)) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
                         if (url_hr >= 0 && u) {
                             size_t ulen = 0;
                             if (tt_safe_cwcsnlen(u, 65536, &ulen)) doc_url = utf8(u);
                             tt_SysFreeString(u);
                         }
                     }
-                    if (doc2 && probe_vtable(doc2, 3)) { tt::AppCall app; doc2->Release(); }
+                    if (doc2 && tt_probe_com_iface(doc2, 3, true)) { tt::AppCall app; doc2->Release(); }
                     p = NULL;
                     { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p); }
-                    if (qs_hr >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                    if (qs_hr >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                     { tt::AppCall app; sp->Release(); }
-                } else if (sp && probe_vtable(sp, 3)) {
+                } else if (sp && tt_probe_com_iface(sp, 3, true)) {
                     tt::AppCall app;
                     sp->Release();
                 }
                 void *p = NULL;
                 HRESULT qi_p;
                 { tt::AppCall app; qi_p = su->QueryInterface(IID_IXMLDOMDocument_, &p); }
-                if (qi_p >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                if (qi_p >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                 p = NULL;
                 { tt::AppCall app; qi_p = su->QueryInterface(IID_IOleClientSite_, &p); }
-                if (qi_p >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                if (qi_p >= 0 && p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                 if (!doc_url.empty()) {
                     tt::ScopedLock l(owner->mu);
                     if (owner->site == probe) owner->site_url = std::move(doc_url);
@@ -642,7 +642,9 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         VARIANT v = in;
         if (v.vt == (VT_VARIANT | VT_BYREF)) {
             if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
-            v = *v.pvarVal;
+            VARIANT inner;
+            memcpy(&inner, v.pvarVal, sizeof(inner));
+            v = inner;
         }
         switch (v.vt) {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
@@ -654,10 +656,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
             if (v.parray) {
                 if (!tt_mem_readable(v.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
-                if (v.parray->cDims < 1) return E_INVALIDARG;
-                ULONG n = v.parray->rgsabound[0].cElements;
-                if (n && (!v.parray->pvData || !tt_mem_readable(v.parray->pvData, n))) return E_INVALIDARG;
-                if (n) out.assign((const char *)v.parray->pvData, n);
+                SAFEARRAY sa;
+                memcpy(&sa, v.parray, sizeof(sa));
+                if (sa.cDims < 1) return E_INVALIDARG;
+                ULONG n = sa.rgsabound[0].cElements;
+                const void *pv = sa.pvData;
+                if (n && (!pv || !tt_mem_readable(pv, n))) return E_INVALIDARG;
+                if (n) out.assign((const char *)pv, n);
             }
             return S_OK;
         case VT_UNKNOWN: case VT_DISPATCH: {
@@ -1056,7 +1061,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
     {
         if (d) {
-            if (!probe_vtable(d, 7)) return E_INVALIDARG;
+            if (!tt_probe_com_iface(d, 7, true)) return E_INVALIDARG;
             tt::AppCall app;
             d->AddRef();
         }
