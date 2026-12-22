@@ -8127,3 +8127,6 @@ src/http.cpp                   ^wave_bp_http_com_1439\b
 include/http.h                 ^wave_bp_http_com_1439\b
 src/p2_web_mshtml_classes.cpp  ^wave_bp_http_com_1439\b
 tests/test_wave_bp_http_com_1439.c ^wave_bp_http_com_1439\b
+src/comdlg.cpp                 ^wave_bq_sec_ldap_1439\b
+src/wldap32.cpp                ^wave_bq_sec_ldap_1439\b
+tests/test_wave_bq_sec_ldap_1439.c ^wave_bq_sec_ldap_1439\b

@@ -1497,8 +1497,15 @@ protected:
         auto cit = self->ctrls_.find(cid);
         if (cit == self->ctrls_.end()) return;
         CtrlKind kind = cit->second.kind;
-        if ((kind == CtrlKind::PushButton || kind == CtrlKind::CheckButton) && notify != 0 /* BN_CLICKED */)
-            return;
+        if (kind == CtrlKind::PushButton || kind == CtrlKind::CheckButton ||
+            kind == CtrlKind::RadioButtonList || kind == CtrlKind::OpenDropDown || kind == CtrlKind::Menu) {
+            if (notify != 0 /* BN_CLICKED */) return;
+        } else if (kind == CtrlKind::ComboBox) {
+            if (notify != 1 /* CBN_SELCHANGE */ && notify != 7 /* CBN_DROPDOWN */ && notify != 9 /* CBN_SELENDOK */)
+                return;
+        } else {
+            return; /* EditBox, Text, Separator, VisualGroup have no IFileDialogControlEvents */
+        }
         if (kind == CtrlKind::CheckButton)
             cit->second.checked = !cit->second.checked;
         BOOL checked = cit->second.checked;
@@ -1518,8 +1525,6 @@ protected:
                 } else if (is_container(kind)) {
                     { tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid); }
                     if (has_sel) { tt::AppCall app; ce->OnItemSelected(static_cast<IFileDialogCustomize_ *>(self), cid, sel_item); }
-                } else if (notify == 0) {
-                    tt::AppCall app; ce->OnControlActivating(static_cast<IFileDialogCustomize_ *>(self), cid);
                 }
                 { tt::AppCall app; ce->Release(); }
             }

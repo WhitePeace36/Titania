@@ -1198,6 +1198,7 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
      * and any guest VERIFYSERVERCERT callback. */
     std::string host_str = s->host;
     ULONG port = s->port;
+    ULONG version = s->pub.ld_version;
     bool use_ssl = s->use_ssl;
     bool use_udp = s->use_udp;
     ULONG send_timeout = s->send_timeout;
@@ -1262,7 +1263,9 @@ static ULONG session_connect_locked(LdapSession *s, const LDAP_TIMEVAL_ *timeout
         freeaddrinfo(res);
 
         if (fd >= 0) {
-            if (use_ssl && !use_udp) {
+            /* Windows automatically uses TLS on LDAPS ports (636/3269) with LDAPv3 even if LDAP_OPT_SSL is off. */
+            bool want_ssl = use_ssl || ((p == LDAP_SSL_PORT_DEFAULT || p == 3269) && version >= LDAP_VERSION3_);
+            if (want_ssl && !use_udp) {
                 int64_t rem = overall_deadline - now_ms();
                 ULONG tls_rc = session_tls_handshake_fd(fd, s, server_cert_cb, h,
                                                         (int)std::max<int64_t>(rem, 1000),
@@ -3612,7 +3615,10 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
     /* H4: handles LDAP_OPT_OFF/ON (0/1), LDAP_CHASE_* (0x20/0x40/0x60), and pointer-to-ULONG */
     case LDAP_OPT_REFERRALS_:           if (!read_flag_opt(tmp)) return LDAP_PARAM_ERROR; s->referrals = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_RESTART_:             if (!read_bool_opt(tmp)) return LDAP_PARAM_ERROR; s->restart = tmp; return LDAP_SUCCESS;
-    case LDAP_OPT_SSL_:                 if (!read_bool_opt(tmp)) return LDAP_PARAM_ERROR; s->use_ssl = tmp != 0; return LDAP_SUCCESS;
+    case LDAP_OPT_SSL_:
+        if (!read_flag_opt(tmp) || (tmp != 0 && tmp != 1)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+        s->use_ssl = tmp != 0;
+        return LDAP_SUCCESS;
     case LDAP_OPT_REFERRAL_HOP_LIMIT_:  if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->pub.ld_refhoplimit = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_PROTOCOL_VERSION_:
         if (!read_u32(tmp)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
@@ -4470,8 +4476,16 @@ static CDECL ULONG tt_ldap_parse_resultA(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
                                          char **errmsg, char ***referrals, LDAPControlA_ ***sctrls, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+    if (!s) {
+        set_ldap_err(nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    if (!res) {
+        set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
+        return LDAP_NO_RESULTS_RETURNED;
+    }
+    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     if ((retcode && !probe_write(retcode, sizeof(*retcode))) ||
@@ -4522,8 +4536,16 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
                                          WCHAR **errmsg, WCHAR ***referrals, LDAPControlW_ ***sctrls, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !res || !track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+    if (!s) {
+        set_ldap_err(nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    if (!res) {
+        set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
+        return LDAP_NO_RESULTS_RETURNED;
+    }
+    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res))) {
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     if ((retcode && !probe_write(retcode, sizeof(*retcode))) ||
@@ -5288,7 +5310,7 @@ static CDECL ULONG tt_ldap_get_next_page(LDAP_ *ld, void *search_block, ULONG pa
     std::vector<ParsedControl> ctrls;
     {
         tt::ScopedLock l(st->lock);
-        if (st->done) return LDAP_NO_RESULTS_RETURNED;
+        if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
         base = st->base; filter = st->filter; scope = st->scope;
         attrs_only = st->attrs_only; tlim = st->time_limit; slim = st->size_limit;
         attrs = st->attrs; ctrls = st->server_ctrls;
@@ -5338,11 +5360,10 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
 
 static CDECL ULONG tt_ldap_get_next_page_s(LDAP_ *ld, void *search_block, LDAP_TIMEVAL_ *tv, ULONG page_size, ULONG *total_count, LDAPMessage_ **results)
 {
-    if (results) {
-        if (!probe_write(results, sizeof(*results))) return LDAP_PARAM_ERROR;
-        *results = nullptr;
-    }
+    if (results && !probe_write(results, sizeof(*results))) return LDAP_PARAM_ERROR;
     if (total_count && !probe_write(total_count, sizeof(*total_count))) return LDAP_PARAM_ERROR;
+    if (results) *results = nullptr;
+    if (total_count) *total_count = 0;
     SearchRef st = search_acquire(search_block);
     SessionRef s = session_acquire(ld);
     if (!st || !s) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
@@ -5352,7 +5373,7 @@ static CDECL ULONG tt_ldap_get_next_page_s(LDAP_ *ld, void *search_block, LDAP_T
     std::vector<ParsedControl> ctrls;
     {
         tt::ScopedLock l(st->lock);
-        if (st->done) return LDAP_NO_RESULTS_RETURNED;
+        if (st->done) { set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED); return LDAP_NO_RESULTS_RETURNED; }
         base = st->base; filter = st->filter; scope = st->scope;
         attrs_only = st->attrs_only; slim = st->size_limit;
         attrs = st->attrs; ctrls = st->server_ctrls;
