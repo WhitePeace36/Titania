@@ -248,9 +248,10 @@ void sync_text(Combo *c, bool immediate_paint = false)
         return;
     }
     if (i < 0) {
+        bool prev_sync = c->in_sync;
         c->in_sync = true;
         send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
-        c->in_sync = false;
+        c->in_sync = prev_sync;
         if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
         return;
     }
@@ -260,9 +261,10 @@ void sync_text(Combo *c, bool immediate_paint = false)
     if (!buf) return;
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
     if (!c->dead) {
+        bool prev_sync = c->in_sync;
         c->in_sync = true;
         send(c->edit, 0x000C, 0, (LPARAM)buf);
-        c->in_sync = false;
+        c->in_sync = prev_sync;
     }
     free(buf);
     if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);

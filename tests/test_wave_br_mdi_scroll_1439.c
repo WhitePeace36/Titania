@@ -135,6 +135,32 @@ static void test_scrollbar_and_listbox(HINSTANCE inst)
     CHECK(!GetScrollInfo((HWND)(ULONG_PTR)0xDEAD1439, SB_CTL, &si) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
           "GetScrollInfo invalid HWND should fail with ERROR_INVALID_WINDOW_HANDLE");
 
+    /* Review #157-3: GetScrollRange probes guest lo/hi pointers on both window bars and SB_CTL ScrollBar */
+    int *ro = (int *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    CHECK(ro != NULL, "VirtualAlloc PAGE_READONLY failed");
+    if (ro) {
+        SetLastError(0);
+        CHECK(!GetScrollRange(host, SB_VERT, ro, &hi) && GetLastError() == ERROR_NOACCESS,
+              "GetScrollRange(SB_VERT, ro lo) should fail with ERROR_NOACCESS (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(!GetScrollRange(host, SB_VERT, &lo, ro) && GetLastError() == ERROR_NOACCESS,
+              "GetScrollRange(SB_VERT, ro hi) should fail with ERROR_NOACCESS (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(!GetScrollRange(host, SB_VERT, (int *)(ULONG_PTR)1, &hi) && GetLastError() == ERROR_NOACCESS,
+              "GetScrollRange(SB_VERT, bad lo) should fail with ERROR_NOACCESS (err=%lu)", GetLastError());
+        HWND sb_ctl = CreateWindowExW(0, L"ScrollBar", NULL, WS_CHILD | WS_VISIBLE,
+                                      0, 0, 100, 20, host, NULL, inst, NULL);
+        CHECK(sb_ctl != NULL, "ScrollBar create failed");
+        SetLastError(0);
+        CHECK(!SendMessageW(sb_ctl, SBM_GETRANGE, (WPARAM)ro, (LPARAM)&hi) && GetLastError() == ERROR_NOACCESS,
+              "SBM_GETRANGE(ro lo) should fail with ERROR_NOACCESS (err=%lu)", GetLastError());
+        SetLastError(0);
+        CHECK(!SendMessageW(sb_ctl, SBM_GETRANGE, (WPARAM)&lo, (LPARAM)ro) && GetLastError() == ERROR_NOACCESS,
+              "SBM_GETRANGE(ro hi) should fail with ERROR_NOACCESS (err=%lu)", GetLastError());
+        DestroyWindow(sb_ctl);
+        VirtualFree(ro, 0, MEM_RELEASE);
+    }
+
     /* 1b. SetScrollInfo EVENT_OBJECT_VALUECHANGE gating (redraw flag + bar presence) */
     HWINEVENTHOOK hook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_VALUECHANGE,
                                          NULL, wev_cb, GetCurrentProcessId(), GetCurrentThreadId(),
@@ -242,6 +268,54 @@ static void test_scrollbar_and_listbox(HINSTANCE inst)
     DeleteObject(hrgn); DeleteObject(exprgn); DeleteObject(tmprgn); DeleteObject(clip);
     DestroyWindow(c2);
     DestroyWindow(s1);
+
+    /* Review #157-1 & #157-2: ScrollDC SYSRGN uses surface rect (no frame-inset shift on decorated
+     * WS_OVERLAPPEDWINDOW or small non-CS_PARENTDC child at (0,0)), and GetWindowDC on WS_CLIPCHILDREN
+     * does not carve out children at client offsets. */
+    hrgn = CreateRectRgn(0, 0, 0, 0);
+    exprgn = CreateRectRgn(0, 0, 0, 0);
+    tmprgn = CreateRectRgn(0, 0, 0, 0);
+    HWND framed = CreateWindowExW(0, L"WaveBRScrollHost", L"framed",
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+                                  80, 80, 300, 240, NULL, NULL, inst, NULL);
+    CHECK(framed != NULL, "framed window create failed");
+    RECT frc;
+    GetClientRect(framed, &frc);
+    HDC fdc = GetDC(framed);
+    CHECK(ScrollDC(fdc, -10, -5, &frc, &frc, hrgn, &rcu), "ScrollDC on framed client DC failed");
+    SetRectRgn(exprgn, frc.right - 10, 0, frc.right, frc.bottom - 5);
+    SetRectRgn(tmprgn, 0, frc.bottom - 5, frc.right, frc.bottom);
+    CombineRgn(exprgn, exprgn, tmprgn, RGN_OR);
+    CHECK(EqualRgn(exprgn, hrgn), "ScrollDC on decorated WS_OVERLAPPEDWINDOW client DC shifted by frame insets");
+    ReleaseDC(framed, fdc);
+
+    /* Small non-CS_PARENTDC child at (0,0) inside framed window */
+    HWND small_c = CreateWindowExW(0, L"WaveBRScrollHost", NULL, WS_CHILD | WS_VISIBLE,
+                                   0, 0, 40, 40, framed, NULL, inst, NULL);
+    CHECK(small_c != NULL, "small non-CS_PARENTDC child create failed");
+    RECT crc; GetClientRect(small_c, &crc);
+    HDC cdc = GetDC(small_c);
+    CHECK(ScrollDC(cdc, -5, -5, &crc, &crc, hrgn, &rcu), "ScrollDC on small child failed");
+    SetRectRgn(exprgn, crc.right - 5, 0, crc.right, crc.bottom - 5);
+    SetRectRgn(tmprgn, 0, crc.bottom - 5, crc.right, crc.bottom);
+    CombineRgn(exprgn, exprgn, tmprgn, RGN_OR);
+    CHECK(EqualRgn(exprgn, hrgn), "ScrollDC on small non-CS_PARENTDC child at (0,0) returned wrong/empty region");
+    ReleaseDC(small_c, cdc);
+
+    /* GetWindowDC on framed WS_CLIPCHILDREN window with visible child at (0,0): must not carve client-offset rect */
+    RECT wrc; GetWindowRect(framed, &wrc);
+    RECT wlocal = { 0, 0, wrc.right - wrc.left, wrc.bottom - wrc.top };
+    HDC wdc = GetWindowDC(framed);
+    CHECK(ScrollDC(wdc, -10, -10, &wlocal, &wlocal, hrgn, &rcu), "ScrollDC on GetWindowDC failed");
+    SetRectRgn(exprgn, wlocal.right - 10, 0, wlocal.right, wlocal.bottom - 10);
+    SetRectRgn(tmprgn, 0, wlocal.bottom - 10, wlocal.right, wlocal.bottom);
+    CombineRgn(exprgn, exprgn, tmprgn, RGN_OR);
+    CHECK(EqualRgn(exprgn, hrgn), "ScrollDC on GetWindowDC erroneously clipped child rect at client offset");
+    ReleaseDC(framed, wdc);
+
+    DeleteObject(hrgn); DeleteObject(exprgn); DeleteObject(tmprgn);
+    DestroyWindow(small_c);
+    DestroyWindow(framed);
     DestroyWindow(host);
 }
 
@@ -251,6 +325,8 @@ static int g_mdi_refresh_sent, g_in_child_defproc, g_child_act_in_defproc;
 static WNDPROC g_orig_client_proc;
 static int g_swp_order[16], g_nswp_order; /* 1 = child SWP_FRAMECHANGED, 2 = frame SWP_FRAMECHANGED */
 static HWND g_track_frame, g_track_child;
+static HWND g_reent_prev_child, g_reent_third_child;
+static int g_reent_triggered;
 
 static LRESULT CALLBACK mdi_frame_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -274,6 +350,10 @@ static LRESULT CALLBACK mdi_child_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         const WINDOWPOS *p = (const WINDOWPOS *)lp;
         UINT want = SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE;
         if ((p->flags & want) == want && g_nswp_order < 16) g_swp_order[g_nswp_order++] = 1;
+    }
+    if (h == g_reent_prev_child && m == WM_SIZE && wp == SIZE_RESTORED && g_reent_third_child && !g_reent_triggered) {
+        g_reent_triggered = 1;
+        ShowWindow(g_reent_third_child, SW_MAXIMIZE);
     }
     g_in_child_defproc++;
     LRESULT r = DefMDIChildProcW(h, m, wp, lp);
@@ -365,6 +445,19 @@ static void test_mdi(HINSTANCE inst)
     CHECK(GetWindowTextLengthA(frame) == 20 && GetWindowTextA(frame, abuf, 128) == 20 &&
           strcmp(abuf, "MainFrame - [MaxDoc]") == 0,
           "frame A caption mismatch: '%s'", abuf);
+
+    /* Review #157-4: DefFrameProcW/A(WM_GETTEXT) rejects negative (int)wp without overflowing buffer */
+    WCHAR wguard[8] = { 'X', 'X', 'X', 'X', 'X', 'X', 'X', 0 };
+    char aguard[8] = "XXXXXXX";
+    CHECK(SendMessageW(frame, WM_GETTEXT, (WPARAM)-1, (LPARAM)wguard) == 0 && wguard[0] == 'X',
+          "SendMessageW(WM_GETTEXT, -1) did not return 0 or corrupted buffer");
+    CHECK(DefFrameProcW(frame, g_mdi_client, WM_GETTEXT, (WPARAM)-1, (LPARAM)wguard) == 0 && wguard[0] == 'X',
+          "DefFrameProcW(WM_GETTEXT, -1) did not return 0 or corrupted buffer");
+    CHECK(DefFrameProcA(frame, g_mdi_client, WM_GETTEXT, (WPARAM)-1, (LPARAM)aguard) == 0 && aguard[0] == 'X',
+          "DefFrameProcA(WM_GETTEXT, -1) did not return 0 or corrupted buffer");
+    CHECK(SendMessageW(frame, WM_GETTEXT, 0, (LPARAM)wguard) == 0 && wguard[0] == 'X',
+          "DefFrameProcW(WM_GETTEXT, 0) did not return 0");
+
     CHECK(GetMenuItemCount(fmenu) == 4 && GetMenuItemID(fmenu, 3) == SC_CLOSE,
           "augmented frame menu count=%d", GetMenuItemCount(fmenu));
 
@@ -399,6 +492,35 @@ static void test_mdi(HINSTANCE inst)
     CHECK(cr_after.bottom > cr_max.bottom, "frame client height did not grow back after removing menu bar (%ld vs %ld)",
           cr_after.bottom, cr_max.bottom);
 
+    /* Review #157-5: Reentrant maximize of a 3rd child during prev_max restore must not corrupt frame bar */
+    HWND r1 = CreateMDIWindowW(L"WaveBRMDIChild", L"R1", WS_MAXIMIZE | WS_SYSMENU | WS_MAXIMIZEBOX,
+                               0, 0, 180, 140, g_mdi_client, inst, 0);
+    HWND r2 = CreateMDIWindowW(L"WaveBRMDIChild", L"R2", WS_SYSMENU | WS_MAXIMIZEBOX,
+                               10, 10, 180, 140, g_mdi_client, inst, 0);
+    HWND r3 = CreateMDIWindowW(L"WaveBRMDIChild", L"R3", WS_SYSMENU | WS_MAXIMIZEBOX,
+                               20, 20, 180, 140, g_mdi_client, inst, 0);
+    ShowWindow(r1, SW_MAXIMIZE);
+    drain_msgs();
+    g_reent_prev_child = r1;
+    g_reent_third_child = r3;
+    g_reent_triggered = 0;
+    ShowWindow(r2, SW_MAXIMIZE);
+    g_reent_prev_child = NULL;
+    g_reent_third_child = NULL;
+    drain_msgs();
+    CHECK(g_reent_triggered == 1 && IsZoomed(r3) && !IsZoomed(r1) && !IsZoomed(r2),
+          "reentrant maximize states: trig=%d z1=%d z2=%d z3=%d", g_reent_triggered, IsZoomed(r1), IsZoomed(r2), IsZoomed(r3));
+    CHECK(GetMenuItemCount(fmenu) == 4 && GetSubMenu(fmenu, 0) == GetSystemMenu(r3, FALSE) &&
+          GetMenuItemID(fmenu, 3) == SC_CLOSE,
+          "reentrant maximize corrupted frame menu: cnt=%d sub0=%p r3sys=%p",
+          GetMenuItemCount(fmenu), (void *)GetSubMenu(fmenu, 0), (void *)GetSystemMenu(r3, FALSE));
+    wbuf[0] = 0;
+    GetWindowTextW(frame, wbuf, 128);
+    CHECK(wcscmp(wbuf, L"MainFrame - [R3]") == 0, "reentrant maximize frame caption='%ls' want 'MainFrame - [R3]'", wbuf);
+    SendMessageW(g_mdi_client, WM_MDIDESTROY, (WPARAM)r3, 0);
+    SendMessageW(g_mdi_client, WM_MDIDESTROY, (WPARAM)r2, 0);
+    SendMessageW(g_mdi_client, WM_MDIDESTROY, (WPARAM)r1, 0);
+
     /* 2f. MDICLIENT without scroll styles still posts 0x003F but GetScrollInfo keeps failing */
     DestroyWindow(g_mdi_client);
     g_mdi_client = CreateWindowExW(0, L"MDICLIENT", NULL, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
@@ -424,6 +546,19 @@ static void test_mdi(HINSTANCE inst)
 
 /* ---- 3. ComboBox in_sync notification suppression ---- */
 static int g_cb_editupdate, g_cb_editchange;
+static HWND g_cb_reent_combo;
+static WNDPROC g_cb_orig_edit_proc;
+static int g_cb_reent_done;
+
+static LRESULT CALLBACK cb_reent_edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_SETTEXT && g_cb_reent_combo && !g_cb_reent_done) {
+        g_cb_reent_done = 1;
+        SendMessageW(g_cb_reent_combo, CB_SETCURSEL, 0, 0);
+    }
+    return CallWindowProcW(g_cb_orig_edit_proc, h, m, wp, lp);
+}
+
 static LRESULT CALLBACK cb_parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_COMMAND && LOWORD(wp) == 301) {
@@ -468,6 +603,18 @@ static void test_combobox_sync_notifications(HINSTANCE inst)
     SendMessageW(ci.hwndItem, WM_CHAR, 'z', 0);
     CHECK(g_cb_editupdate == 1 && g_cb_editchange == 1,
           "user WM_CHAR typing notifications missing: upd=%d chg=%d", g_cb_editupdate, g_cb_editchange);
+
+    /* Review #157-6: Nested CB_SETCURSEL inside edit WM_SETTEXT must preserve outer in_sync guard */
+    g_cb_reent_combo = cb;
+    g_cb_reent_done = 0;
+    g_cb_orig_edit_proc = (WNDPROC)SetWindowLongPtrW(ci.hwndItem, GWLP_WNDPROC, (LONG_PTR)cb_reent_edit_proc);
+    g_cb_editupdate = g_cb_editchange = 0;
+    SendMessageW(cb, CB_SETCURSEL, 1, 0);
+    SetWindowLongPtrW(ci.hwndItem, GWLP_WNDPROC, (LONG_PTR)g_cb_orig_edit_proc);
+    g_cb_reent_combo = NULL;
+    CHECK(g_cb_reent_done == 1 && g_cb_editupdate == 0 && g_cb_editchange == 0,
+          "nested CB_SETCURSEL leaked edit notifications: reent=%d upd=%d chg=%d",
+          g_cb_reent_done, g_cb_editupdate, g_cb_editchange);
 
     DestroyWindow(p);
 }

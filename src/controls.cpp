@@ -1910,7 +1910,7 @@ static LRESULT frame_proc(HWND h, HWND client, UINT m, WPARAM wp, LPARAM lp, boo
         return def();
     case WM_GETTEXT_:
         if (!ci.frame_caption.empty()) {
-            if (!wp || !lp) return 0;
+            if ((int)wp <= 0 || !lp) return 0;
             if (uni) {
                 size_t n = std::min<size_t>(ci.frame_caption.size(), (size_t)wp - 1);
                 if (!tt_mem_writable((void *)lp, (n + 1) * sizeof(WCHAR))) return 0;
@@ -1979,7 +1979,8 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
         if (is_mdi && mdi_child_of(u, client, h) && !ci.scroll_pending) {
             bool post = false;
             mdi_set(client, [&](mdi_info &i) { if (!i.scroll_pending) { i.scroll_pending = true; post = true; } });
-            if (post) u->PostMessageW(client, WM_MDICALCCHILDSCROLL_, 0, 0);
+            if (post && !u->PostMessageW(client, WM_MDICALCCHILDSCROLL_, 0, 0))
+                mdi_set(client, [](mdi_info &i) { i.scroll_pending = false; });
         }
         return r;
     }
@@ -2054,10 +2055,12 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
                 u->SendMessageW(prev_max, WM_SETREDRAW_, FALSE, 0);
                 u->ShowWindow(prev_max, SW_SHOWNOACTIVATE_);
                 u->SendMessageW(prev_max, WM_SETREDRAW_, TRUE, 0);
+                if (!mdi_get(u, client, &ci) || ci.maxed != h) return def();
                 mdi_unaugment(u, frame, nullptr, false);
             }
             if (ci.pending != h) mdi_augment(u, frame, h, false);   /* one still in creation: mdi_created adds it */
             mdi_frame_text(u, client, frame, false, true);
+            if (!mdi_get(u, client, &ci) || ci.maxed != h) return def();
             if (u->IsZoomed(h)) {   /* fill the client only if not already sized to mdi_max_rect */
                 RECT r = mdi_max_rect(u, client, h);
                 tt_window *hw = tt_window_get(h);

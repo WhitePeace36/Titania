@@ -551,6 +551,9 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
     tt_window *w = tt_window_get(h);
     if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((lo && !tt_mem_writable(lo, sizeof *lo)) || (hi && !tt_mem_writable(hi, sizeof *hi))) {
+        tt_set_last_error(ERROR_NOACCESS); return FALSE;
+    }
     if (w) flush_deferred_scroll(h);
     int min = 0, max = 0;   /* no state yet: ERROR_NO_SCROLLBARS */
     {
@@ -928,37 +931,44 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     if (!rect_empty(dst)) gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - dx, dst.top - dy);
     HANDLE vis = CreateRectRgn_(cl.left, cl.top, cl.right, cl.bottom);
     HANDLE tmp = CreateRectRgn_(0, 0, 0, 0);
+    HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr;
+    POINT org = {};
+    RECT sr = {};
+    tt_window *top_w = nullptr;
+    if (hw) {
+        if (GetDCOrgEx_) GetDCOrgEx_(dc, &org);
+        HWND top = GetAncestor_ ? GetAncestor_(hw, 2 /* GA_ROOT */) : hw;
+        top_w = tt_window_get(top ? top : hw);
+        if (top_w) tt_window_surface_rect(top_w, &sr);
+    }
     if (GetRandomRgn_ && GetRandomRgn_(dc, tmp, 4 /* SYSRGN */) == 1) {
-        if (HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr) {
-            POINT org = {};
-            if (GetDCOrgEx_) GetDCOrgEx_(dc, &org);
-            HWND top = GetAncestor_ ? GetAncestor_(hw, 2 /* GA_ROOT */) : hw;
-            RECT sr = {};
-            window_rect(top ? top : hw, &sr);
-            OffsetRgn_(tmp, -(sr.left + org.x), -(sr.top + org.y));
-        }
+        if (top_w) OffsetRgn_(tmp, -(sr.left + org.x), -(sr.top + org.y));
         CombineRgn_(vis, vis, tmp, 1 /* RGN_AND */);
     }
-    if (HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr) {
-        if (tt_window *w = tt_window_get(hw); w && !w->destroyed) {
-            UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
-            if (w->parent && (w->style & 0x04000000u /* WS_CLIPSIBLINGS */) && GetWindow_) {
-                LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
-                for (HWND s = GetWindow_(w->parent, 5 /* GW_CHILD */); s && s != hw; s = GetWindow_(s, 2 /* GW_HWNDNEXT */)) {
-                    tt_window *sw = tt_window_get(s);
-                    if (!sw || sw->destroyed || !(sw->style & 0x10000000u /* WS_VISIBLE */)) continue;
-                    HANDLE srgn = CreateRectRgn_(sw->rect.left - ox, sw->rect.top - oy, sw->rect.right - ox, sw->rect.bottom - oy);
-                    CombineRgn_(vis, vis, srgn, 4 /* RGN_DIFF */);
-                    DeleteObject_(srgn);
+    if (hw && top_w) {
+        if (tt_window *w = tt_window_get(hw); w && !w->destroyed && w->cls && (w->cls->style & 0x80u /* CS_PARENTDC */)) {
+            LONG cx = 0, cy = 0;
+            tt_window_client_origin(w, &cx, &cy);
+            if (sr.left + org.x == cx && sr.top + org.y == cy) {
+                UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
+                if (w->parent && (w->style & 0x04000000u /* WS_CLIPSIBLINGS */) && GetWindow_) {
+                    LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+                    for (HWND s = GetWindow_(w->parent, 5 /* GW_CHILD */); s && s != hw; s = GetWindow_(s, 2 /* GW_HWNDNEXT */)) {
+                        tt_window *sw = tt_window_get(s);
+                        if (!sw || sw->destroyed || !(sw->style & 0x10000000u /* WS_VISIBLE */)) continue;
+                        HANDLE srgn = CreateRectRgn_(sw->rect.left - ox, sw->rect.top - oy, sw->rect.right - ox, sw->rect.bottom - oy);
+                        CombineRgn_(vis, vis, srgn, 4 /* RGN_DIFF */);
+                        DeleteObject_(srgn);
+                    }
                 }
-            }
-            if ((w->style & 0x02000000u /* WS_CLIPCHILDREN */) && GetWindow_) {
-                for (HWND c = GetWindow_(hw, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
-                    tt_window *cw = tt_window_get(c);
-                    if (!cw || cw->destroyed || !(cw->style & 0x10000000u /* WS_VISIBLE */)) continue;
-                    HANDLE crgn = CreateRectRgn_(cw->rect.left, cw->rect.top, cw->rect.right, cw->rect.bottom);
-                    CombineRgn_(vis, vis, crgn, 4 /* RGN_DIFF */);
-                    DeleteObject_(crgn);
+                if ((w->style & 0x02000000u /* WS_CLIPCHILDREN */) && GetWindow_) {
+                    for (HWND c = GetWindow_(hw, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+                        tt_window *cw = tt_window_get(c);
+                        if (!cw || cw->destroyed || !(cw->style & 0x10000000u /* WS_VISIBLE */)) continue;
+                        HANDLE crgn = CreateRectRgn_(cw->rect.left, cw->rect.top, cw->rect.right, cw->rect.bottom);
+                        CombineRgn_(vis, vis, crgn, 4 /* RGN_DIFF */);
+                        DeleteObject_(crgn);
+                    }
                 }
             }
         }
