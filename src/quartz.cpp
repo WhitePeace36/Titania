@@ -21,6 +21,7 @@
 #include "dshow.h"
 #include "com_server.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/unwind_lock.h"
@@ -341,8 +342,9 @@ struct FilterBox {
     void unpin()
     {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
-            if (f) f->Release();
+            IBaseFilter_ *p = f;
             delete this;
+            tt::com_release_safe(p);
         }
     }
 };
@@ -1623,13 +1625,15 @@ public:
         HRESULT hr = E_NOINTERFACE;
         { tt::AppCall ac; hr = moniker->QueryInterface(IID_IMoniker_q, (void **)&mk); }
         if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
+        if (!tt_probe_com_iface(mk, 9, true)) { tt::com_release_safe(mk); return E_FAIL; }
         IBaseFilter_ *flt = nullptr;
         { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, IID_IBaseFilter, (void **)&flt); }
-        mk->Release();
+        tt::com_release_safe(mk);
         if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(flt)) return E_FAIL;
         hr = AddFilter(flt, name);
         if (hr < 0) {
-            flt->Release();
+            tt::com_release_safe(flt);
             return hr;
         }
         *f = flt;
@@ -3035,8 +3039,8 @@ namespace {
 class FilterInfoImpl final : public tt::Com<FilterInfoImpl, IFilterInfo_q> {
     IBaseFilter_ *f_;
 public:
-    explicit FilterInfoImpl(IBaseFilter_ *f) : f_(f) { if (f_) f_->AddRef(); }
-    ~FilterInfoImpl() { if (f_) f_->Release(); }
+    explicit FilterInfoImpl(IBaseFilter_ *f) : f_(tt::com_addref_safe(f) ? f : nullptr) {}
+    ~FilterInfoImpl() { tt::com_release_safe(f_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IFilterInfo_q, &IID_IDispatch_ }); }
     DS_GRAPH_DISPATCH(IID_IFilterInfo_q)
     HRESULT WINAPI FindPin(BSTR id, IDispatch **out) override
@@ -3044,20 +3048,25 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (!id) return E_POINTER;
+        if (!f_) return E_FAIL;
         IPin_ *p = nullptr;
-        HRESULT hr = f_ ? f_->FindPin(id, &p) : E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall ac; hr = f_->FindPin(id, &p); }
         if (hr < 0 || !p) return hr < 0 ? hr : VFW_E_NOT_FOUND;
-        p->Release();
+        tt::com_release_safe(p);
         return E_NOINTERFACE;
     }
     HRESULT WINAPI get_Name(BSTR *out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!f_) return E_FAIL;
         FILTER_INFO fi{};
-        HRESULT hr = f_ ? f_->QueryFilterInfo(&fi) : E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall ac; hr = f_->QueryFilterInfo(&fi); }
         if (hr < 0) return hr;
-        if (fi.pGraph) fi.pGraph->Release();
+        tt::com_release_safe(fi.pGraph);
+        fi.achName[127] = 0;
         *out = tt_SysAllocString(fi.achName);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -3065,8 +3074,10 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!f_) return E_FAIL;
         WCHAR *v = nullptr;
-        HRESULT hr = f_ ? f_->QueryVendorInfo(&v) : E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall ac; hr = f_->QueryVendorInfo(&v); }
         if (hr < 0) return hr;
         *out = v ? tt_SysAllocString(v) : tt_SysAllocString(DSW(""));
         if (v) tt_CoTaskMemFree(v);
@@ -3075,9 +3086,10 @@ public:
     HRESULT WINAPI get_Filter(tt::IUnknown **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!f_ || !tt::com_addref_safe(f_)) return E_FAIL;
         *out = f_;
-        if (f_) f_->AddRef();
-        return f_ ? S_OK : E_FAIL;
+        return S_OK;
     }
     HRESULT WINAPI get_Pins(IDispatch **out) override
     {
@@ -3089,8 +3101,10 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         IFileSourceFilter_ *fs = nullptr;
-        bool is_src = f_ && f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) >= 0 && fs;
-        if (fs) fs->Release();
+        HRESULT hr = E_NOINTERFACE;
+        if (f_) { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        bool is_src = (hr >= 0 && fs != nullptr);
+        tt::com_release_safe(fs);
         *out = is_src ? -1 : 0;
         return S_OK;
     }
@@ -3098,11 +3112,14 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        if (!f_) return E_NOINTERFACE;
         IFileSourceFilter_ *fs = nullptr;
-        if (!f_ || f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) < 0 || !fs) return E_NOINTERFACE;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { tt::com_release_safe(fs); return E_NOINTERFACE; }
         WCHAR *fn = nullptr;
-        HRESULT hr = fs->GetCurFile(&fn, nullptr);
-        fs->Release();
+        { tt::AppCall ac; hr = fs->GetCurFile(&fn, nullptr); }
+        tt::com_release_safe(fs);
         if (hr < 0) return hr;
         *out = fn ? tt_SysAllocString(fn) : tt_SysAllocString(DSW(""));
         if (fn) tt_CoTaskMemFree(fn);
@@ -3111,10 +3128,13 @@ public:
     HRESULT WINAPI put_Filename(BSTR file) override
     {
         if (!file) return E_POINTER;
+        if (!f_) return E_NOINTERFACE;
         IFileSourceFilter_ *fs = nullptr;
-        if (!f_ || f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) < 0 || !fs) return E_NOINTERFACE;
-        HRESULT hr = fs->Load(file, nullptr);
-        fs->Release();
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall ac; hr = f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs); }
+        if (hr < 0 || !fs || !tt_probe_com_iface(fs, 5, true)) { tt::com_release_safe(fs); return E_NOINTERFACE; }
+        { tt::AppCall ac; hr = fs->Load(file, nullptr); }
+        tt::com_release_safe(fs);
         return hr;
     }
 };
@@ -3225,7 +3245,10 @@ HRESULT MediaControl::get_FilterCollection(IDispatch **out)
         if (b) b->unpin();
     }
     auto *col = new (std::nothrow) AMCollectionImpl(std::move(items));
-    if (!col) return E_OUTOFMEMORY;
+    if (!col) {
+        for (auto *u : items) tt::com_release_safe(u);
+        return E_OUTOFMEMORY;
+    }
     *out = static_cast<IDispatch *>(col);
     return S_OK;
 }
@@ -3248,18 +3271,31 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
     if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
     IPin_ *out = nullptr, *in = nullptr;
-    if (pOut) { out = pOut; out->AddRef(); }
-    else {
-        if (pIn->ConnectedTo(&out) < 0 || !out) return VFW_E_NOT_CONNECTED;
+    if (pOut) {
+        if (!tt::com_addref_safe(pOut)) return E_POINTER;
+        out = pOut;
+    } else {
+        HRESULT chr = VFW_E_NOT_CONNECTED;
+        { tt::AppCall ac; chr = pIn->ConnectedTo(&out); }
+        if (chr < 0 || !out || !tt_probe_com_iface(out)) { tt::com_release_safe(out); return VFW_E_NOT_CONNECTED; }
     }
-    if (pIn) { in = pIn; in->AddRef(); }
-    else {
-        if (out->ConnectedTo(&in) < 0 || !in) { out->Release(); return VFW_E_NOT_CONNECTED; }
+    if (pIn) {
+        if (!tt::com_addref_safe(pIn)) { tt::com_release_safe(out); return E_POINTER; }
+        in = pIn;
+    } else {
+        HRESULT chr = VFW_E_NOT_CONNECTED;
+        { tt::AppCall ac; chr = out->ConnectedTo(&in); }
+        if (chr < 0 || !in || !tt_probe_com_iface(in)) { tt::com_release_safe(in); tt::com_release_safe(out); return VFW_E_NOT_CONNECTED; }
     }
     auto disc_pin = [](IPin_ *p) {
         IPin_ *peer = nullptr;
-        if (p->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
-        p->Disconnect();
+        HRESULT chr = E_FAIL;
+        { tt::AppCall ac; chr = p->ConnectedTo(&peer); }
+        if (chr >= 0 && peer) {
+            if (tt_probe_com_iface(peer)) { tt::AppCall ac; peer->Disconnect(); }
+            tt::com_release_safe(peer);
+        }
+        { tt::AppCall ac; p->Disconnect(); }
     };
     disc_pin(out);
     disc_pin(in);
@@ -3269,7 +3305,7 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
         RemoveFilterFromCache(pUsing);
         if (!g->has_filter_locked(pUsing)) {
             hr = g->AddFilter(pUsing, nullptr);
-            if (hr < 0) { out->Release(); in->Release(); return hr; }
+            if (hr < 0) { tt::com_release_safe(out); tt::com_release_safe(in); return hr; }
         }
         std::vector<IPin_ *> ins = filter_pins(pUsing, PINDIR_INPUT);
         std::vector<IPin_ *> outs = filter_pins(pUsing, PINDIR_OUTPUT);
@@ -3294,8 +3330,8 @@ HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE 
     } else {
         hr = g->Connect(out, in);
     }
-    out->Release();
-    in->Release();
+    tt::com_release_safe(out);
+    tt::com_release_safe(in);
     return hr;
 }
 HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE hAbort)
@@ -3324,7 +3360,7 @@ HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
     }
     auto *box = new (std::nothrow) FilterBox(pFilter);
     if (!box) return E_OUTOFMEMORY;
-    pFilter->AddRef();
+    if (!tt::com_addref_safe(pFilter)) { delete box; return E_POINTER; }
     bool dup = false;
     {
         tt::ScopedLock l(g->lock_);
@@ -3383,26 +3419,33 @@ HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort
 {
     if (!pOut || !tt_probe_com_iface(pOut)) return E_POINTER;
     if (pConn && !tt_probe_com_iface(pConn)) return E_POINTER;
+    if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
     PIN_DIRECTION dir = PINDIR_INPUT;
-    if (pOut->QueryDirection(&dir) < 0 || dir != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall ac; hr = pOut->QueryDirection(&dir); }
+    if (hr < 0 || dir != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
     IPin_ *peer = nullptr;
-    if (pOut->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
+    { tt::AppCall ac; hr = pOut->ConnectedTo(&peer); }
+    if (hr < 0 || !peer || !tt_probe_com_iface(peer)) { tt::com_release_safe(peer); return VFW_E_NOT_CONNECTED; }
     IPinConnection_q *pc = nullptr;
     bool owned_pc = false;
     if (pConn) {
-        void *vt = nullptr;
-        memcpy(&vt, pConn, sizeof(vt));
-        if (vt && tt_mem_readable(vt, 5 * sizeof(void *))) pc = static_cast<IPinConnection_q *>(pConn);
-    } else if (peer->QueryInterface(IID_IPinConnection_q, (void **)&pc) >= 0 && pc) {
-        owned_pc = true;
+        if (tt_probe_com_iface(pConn, 5, true)) pc = static_cast<IPinConnection_q *>(pConn);
+    } else {
+        HRESULT qhr = E_NOINTERFACE;
+        { tt::AppCall ac; qhr = peer->QueryInterface(IID_IPinConnection_q, (void **)&pc); }
+        if (qhr >= 0 && pc) {
+            if (tt_probe_com_iface(pc, 5, true)) owned_pc = true;
+            else { tt::com_release_safe(pc); pc = nullptr; }
+        }
     }
     if (pc) {
         tt::AppCall ac;
-        pc->NotifyEndOfStream(hAbort);
+        pc->NotifyEndOfStream(nullptr);
     }
-    if (owned_pc && pc) pc->Release();
+    if (owned_pc && pc) tt::com_release_safe(pc);
     { tt::AppCall ac; peer->EndOfStream(); }
-    peer->Release();
+    tt::com_release_safe(peer);
     return S_OK;
 }
 HRESULT GraphConfigImpl::SetFilterFlags(IBaseFilter_ *pFilter, DWORD dwFlags)
@@ -3439,7 +3482,7 @@ HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
         pin_box = e->box;
         if (pin_box) pin_box->pin();
     }
-    pFilter->JoinFilterGraph(nullptr, nullptr);
+    { tt::AppCall ac; pFilter->JoinFilterGraph(nullptr, nullptr); }
     FilterBox *drop = nullptr;
     ComBoxQ *seek = nullptr;
     {

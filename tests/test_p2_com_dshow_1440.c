@@ -189,6 +189,89 @@ static const void *g_dsink_vtbl[] = {
     (void *)dsink_stub, (void *)dsink_stub, (void *)dsink_stub, (void *)dsink_stub
 };
 
+/* Guest ISequentialStream mock simulating a short write (returns S_OK with wr < cb) */
+typedef struct T_ShortStream {
+    const void *lpVtbl;
+    LONG refs;
+    int writes;
+} T_ShortStream;
+static HRESULT WINAPI sstm_qi(T_ShortStream *s, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_ISequentialStream) || IsEqualIID(riid, &IID_IStream)) {
+        *out = s; s->refs++; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI sstm_addref(T_ShortStream *s) { return (ULONG)++s->refs; }
+static ULONG WINAPI sstm_release(T_ShortStream *s) { return (ULONG)--s->refs; }
+static HRESULT WINAPI sstm_read(T_ShortStream *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    (void)s; (void)pv; (void)cb;
+    if (pcbRead) *pcbRead = 0;
+    return S_FALSE;
+}
+static HRESULT WINAPI sstm_write(T_ShortStream *s, const void *pv, ULONG cb, ULONG *pcbWritten)
+{
+    (void)pv;
+    s->writes++;
+    if (pcbWritten) *pcbWritten = cb > 1 ? cb - 1 : 0;
+    return S_OK;
+}
+static const void *g_sstm_vtbl[] = {
+    (void *)sstm_qi, (void *)sstm_addref, (void *)sstm_release, (void *)sstm_read, (void *)sstm_write
+};
+
+/* Minimal guest output IPin mock for PushThroughData & DynamicDisconnect tests */
+typedef struct T_MockOutPin {
+    const void *lpVtbl;
+    LONG refs;
+    IPin *peer;
+} T_MockOutPin;
+static HRESULT WINAPI mpin_qi(T_MockOutPin *s, REFIID riid, void **out)
+{
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IPin)) { *out = s; s->refs++; return S_OK; }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI mpin_addref(T_MockOutPin *s) { return (ULONG)++s->refs; }
+static ULONG WINAPI mpin_release(T_MockOutPin *s) { return (ULONG)--s->refs; }
+static HRESULT WINAPI mpin_connect(T_MockOutPin *s, IPin *rx, const AM_MEDIA_TYPE *mt) { (void)s; (void)rx; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI mpin_rxconn(T_MockOutPin *s, IPin *c, const AM_MEDIA_TYPE *mt) { (void)s; (void)c; (void)mt; return E_UNEXPECTED; }
+static HRESULT WINAPI mpin_disc(T_MockOutPin *s) { s->peer = NULL; return S_OK; }
+static HRESULT WINAPI mpin_connto(T_MockOutPin *s, IPin **pp)
+{
+    if (!pp) return E_POINTER;
+    *pp = s->peer;
+    if (!s->peer) return VFW_E_NOT_CONNECTED;
+    IPin_AddRef(s->peer);
+    return S_OK;
+}
+static HRESULT WINAPI mpin_connmt(T_MockOutPin *s, AM_MEDIA_TYPE *mt) { (void)s; (void)mt; return E_NOTIMPL; }
+static HRESULT WINAPI mpin_qinfo(T_MockOutPin *s, PIN_INFO *pi)
+{
+    (void)s;
+    if (!pi) return E_POINTER;
+    memset(pi, 0, sizeof(*pi));
+    pi->dir = PINDIR_OUTPUT;
+    wcscpy(pi->achName, L"MockOut");
+    return S_OK;
+}
+static HRESULT WINAPI mpin_qdir(T_MockOutPin *s, PIN_DIRECTION *d) { (void)s; if (!d) return E_POINTER; *d = PINDIR_OUTPUT; return S_OK; }
+static HRESULT WINAPI mpin_qid(T_MockOutPin *s, LPWSTR *id) { (void)s; if (!id) return E_POINTER; *id = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mpin_qacc(T_MockOutPin *s, const AM_MEDIA_TYPE *mt) { (void)s; (void)mt; return S_OK; }
+static HRESULT WINAPI mpin_enum(T_MockOutPin *s, IEnumMediaTypes **pp) { (void)s; if (pp) *pp = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI mpin_qic(T_MockOutPin *s, IPin **p, ULONG *n) { (void)s; (void)p; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI mpin_eos(T_MockOutPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI mpin_bf(T_MockOutPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI mpin_ef(T_MockOutPin *s) { (void)s; return S_OK; }
+static HRESULT WINAPI mpin_ns(T_MockOutPin *s, REFERENCE_TIME a, REFERENCE_TIME b, double r) { (void)s; (void)a; (void)b; (void)r; return S_OK; }
+static const void *g_mpin_vtbl[] = {
+    (void *)mpin_qi, (void *)mpin_addref, (void *)mpin_release,
+    (void *)mpin_connect, (void *)mpin_rxconn, (void *)mpin_disc, (void *)mpin_connto,
+    (void *)mpin_connmt, (void *)mpin_qinfo, (void *)mpin_qdir, (void *)mpin_qid,
+    (void *)mpin_qacc, (void *)mpin_enum, (void *)mpin_qic,
+    (void *)mpin_eos, (void *)mpin_bf, (void *)mpin_ef, (void *)mpin_ns
+};
+
 /* ---- Section 1: quartz.cpp (IGraphConfig, AddSourceFilterForMoniker, MediaControl collections, TypeInfo) ---- */
 static void test_quartz_graph_config(void)
 {
@@ -321,6 +404,77 @@ static void test_quartz_graph_config(void)
         CHECK(gc->lpVtbl->RemoveFilterEx(gc, flt1, 1 /* REMFILTERF_LEAVECONNECTED */) == S_OK, "RemoveFilterEx LEAVECONNECTED");
         CHECK(gc->lpVtbl->Reconnect(gc, NULL, NULL, NULL, NULL, NULL, 0) == E_INVALIDARG, "Reconnect NULL+NULL");
         CHECK(gc->lpVtbl->PushThroughData(gc, NULL, NULL, NULL) == E_POINTER, "PushThroughData NULL");
+
+        /* PushThroughData: pre-signaled hAbort -> E_ABORT; connected VR pin + unsignaled hAbort -> S_OK & hAbort untouched */
+        {
+            IBaseFilter *vr_pt = NULL;
+            if (CoCreateInstance(&T_CLSID_VideoRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&vr_pt) == S_OK && vr_pt) {
+                IPin *vr_in = NULL;
+                if (IBaseFilter_FindPin(vr_pt, L"In", &vr_in) == S_OK && vr_in) {
+                    VIDEOINFOHEADER vih;
+                    memset(&vih, 0, sizeof(vih));
+                    vih.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    vih.bmiHeader.biWidth = 16;
+                    vih.bmiHeader.biHeight = 16;
+                    vih.bmiHeader.biPlanes = 1;
+                    vih.bmiHeader.biBitCount = 32;
+                    vih.bmiHeader.biSizeImage = 16 * 16 * 4;
+                    AM_MEDIA_TYPE mt;
+                    memset(&mt, 0, sizeof(mt));
+                    mt.majortype = MEDIATYPE_Video;
+                    mt.subtype = MEDIASUBTYPE_RGB32;
+                    mt.bFixedSizeSamples = TRUE;
+                    mt.lSampleSize = 16 * 16 * 4;
+                    mt.formattype = FORMAT_VideoInfo;
+                    mt.cbFormat = sizeof(vih);
+                    mt.pbFormat = (BYTE *)&vih;
+
+                    T_MockOutPin mout = { g_mpin_vtbl, 1, NULL };
+                    HRESULT rhr = IPin_ReceiveConnection(vr_in, (IPin *)&mout, &mt);
+                    CHECK(rhr == S_OK, "PushThroughData ReceiveConnection hr=0x%lx", (unsigned long)rhr);
+                    if (rhr == S_OK) {
+                        mout.peer = vr_in;
+                        HANDLE ab_sig = CreateEventW(NULL, TRUE, TRUE, NULL);
+                        CHECK(gc->lpVtbl->PushThroughData(gc, (IPin *)&mout, NULL, ab_sig) == E_ABORT, "PushThroughData signaled hAbort -> E_ABORT");
+                        CloseHandle(ab_sig);
+
+                        HANDLE ab_unsig = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        CHECK(gc->lpVtbl->PushThroughData(gc, (IPin *)&mout, NULL, ab_unsig) == S_OK, "PushThroughData connected VR pin");
+                        CHECK(WaitForSingleObject(ab_unsig, 0) == WAIT_TIMEOUT, "PushThroughData leaves caller hAbort unsignaled");
+                        CloseHandle(ab_unsig);
+
+                        /* Also pin IPinConnection::DynamicDisconnect while VideoRenderer is paused */
+                        typedef struct T_IPinConnQ T_IPinConnQ;
+                        typedef struct {
+                            HRESULT (WINAPI *QI)(T_IPinConnQ *, REFIID, void **);
+                            ULONG (WINAPI *AR)(T_IPinConnQ *);
+                            ULONG (WINAPI *Rel)(T_IPinConnQ *);
+                            HRESULT (WINAPI *DQA)(T_IPinConnQ *, const AM_MEDIA_TYPE *);
+                            HRESULT (WINAPI *NEOS)(T_IPinConnQ *, HANDLE);
+                            HRESULT (WINAPI *IEP)(T_IPinConnQ *);
+                            HRESULT (WINAPI *DynamicDisconnect)(T_IPinConnQ *);
+                        } T_IPinConnQVtbl;
+                        struct T_IPinConnQ { const T_IPinConnQVtbl *lpVtbl; };
+                        T_IPinConnQ *pc = NULL;
+                        CHECK(IPin_QueryInterface(vr_in, &T_IID_IPinConnection, (void **)&pc) == S_OK && pc != NULL, "VR QI IPinConnection for DynamicDisconnect");
+                        if (pc) {
+                            CHECK(IBaseFilter_Pause(vr_pt) >= 0, "VR Pause before DynamicDisconnect");
+                            CHECK(IPin_Disconnect(vr_in) == VFW_E_NOT_STOPPED, "VR regular Disconnect while paused -> VFW_E_NOT_STOPPED");
+                            CHECK(pc->lpVtbl->DynamicDisconnect(pc) == S_OK, "VR DynamicDisconnect while paused -> S_OK");
+                            IPin *chk_peer = NULL;
+                            CHECK(IPin_ConnectedTo(vr_in, &chk_peer) == VFW_E_NOT_CONNECTED && chk_peer == NULL, "VR disconnected after DynamicDisconnect");
+                            IBaseFilter_Stop(vr_pt);
+                            pc->lpVtbl->Rel(pc);
+                        } else {
+                            IPin_Disconnect(vr_in);
+                        }
+                        mout.peer = NULL;
+                    }
+                    IPin_Release(vr_in);
+                }
+                IBaseFilter_Release(vr_pt);
+            }
+        }
 
         /* AddSourceFilterForMoniker */
         IFilterGraph2 *fg2 = NULL;
@@ -637,6 +791,15 @@ static void test_dshow_renderers(void)
             DWORD_PTR cookie = 0;
             CHECK(IReferenceClock_AdviseTime(clk, now, 5000000, (HEVENT)(uintptr_t)ev, &cookie) == S_OK && cookie != 0, "AudioClock AdviseTime");
             CHECK(IReferenceClock_Unadvise(clk, cookie) == S_OK, "AudioClock Unadvise");
+            /* Verify GetTime and AdviseTime share the exact same epoch: 40 ms offset must not fire immediately, must fire within 500 ms */
+            ResetEvent(ev);
+            HRESULT ghr = IReferenceClock_GetTime(clk, &now);
+            CHECK(ghr == S_OK || ghr == S_FALSE, "AudioClock GetTime 2 hr=0x%lx", (unsigned long)ghr);
+            cookie = 0;
+            CHECK(IReferenceClock_AdviseTime(clk, now, 400000 /* 40 ms */, (HEVENT)(uintptr_t)ev, &cookie) == S_OK && cookie != 0, "AudioClock AdviseTime 40ms");
+            CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT, "AudioClock AdviseTime 40ms does not fire immediately");
+            CHECK(WaitForSingleObject(ev, 500) == WAIT_OBJECT_0, "AudioClock AdviseTime 40ms fires within 500ms");
+            IReferenceClock_Unadvise(clk, cookie);
             CloseHandle(ev);
             IReferenceClock_Release(clk);
         }
@@ -795,11 +958,29 @@ static void test_dshow_classes(void)
                 CHECK(IPropertyBag_Read(bag, L"dwRate", &vr, NULL) == S_OK && vr.vt == VT_I4 && vr.lVal == 42, "AviMux PropBag Read");
                 CHECK(IPropertyBag_Read(bag, L"Missing", &vr, NULL) == E_INVALIDARG, "AviMux PropBag missing");
                 VariantClear(&vr);
+                /* VT_UNKNOWN refcount & overwrite test (off-lock VariantCopy/VariantClear) */
+                T_DispSink obj1 = { g_dsink_vtbl, 1 }, obj2 = { g_dsink_vtbl, 1 };
+                VARIANT vu1, vu2, vout;
+                VariantInit(&vu1); VariantInit(&vu2); VariantInit(&vout);
+                vu1.vt = VT_UNKNOWN; vu1.punkVal = (IUnknown *)&obj1;
+                vu2.vt = VT_UNKNOWN; vu2.punkVal = (IUnknown *)&obj2;
+                CHECK(IPropertyBag_Write(bag, L"ObjKey", &vu1) == S_OK && obj1.refs == 2, "AviMux PropBag Write VT_UNKNOWN refs=%ld", (long)obj1.refs);
+                CHECK(IPropertyBag_Read(bag, L"ObjKey", &vout, NULL) == S_OK && vout.vt == VT_UNKNOWN && vout.punkVal == (IUnknown *)&obj1 && obj1.refs == 3,
+                      "AviMux PropBag Read VT_UNKNOWN refs=%ld", (long)obj1.refs);
+                VariantClear(&vout);
+                CHECK(obj1.refs == 2, "AviMux PropBag VariantClear refs=%ld", (long)obj1.refs);
+                CHECK(IPropertyBag_Write(bag, L"ObjKey", &vu2) == S_OK && obj1.refs == 1 && obj2.refs == 2,
+                      "AviMux PropBag overwrite VT_UNKNOWN obj1=%ld obj2=%ld", (long)obj1.refs, (long)obj2.refs);
                 IPropertyBag_Release(bag);
+                IPin_Release(in_pin);
+                in_pin = NULL;
+                IBaseFilter_Release(avi);
+                avi = NULL;
+                CHECK(obj2.refs == 1, "AviMux PropBag destroy releases VT_UNKNOWN refs=%ld", (long)obj2.refs);
             }
-            IPin_Release(in_pin);
+            if (in_pin) IPin_Release(in_pin);
         }
-        IBaseFilter_Release(avi);
+        if (avi) IBaseFilter_Release(avi);
     }
 
     /* AllocPresenter IVMRWindowlessControl */
@@ -857,6 +1038,11 @@ static void test_dshow_classes(void)
             ULARGE_INTEGER sz = {0};
             CHECK(IPersistStream_GetSizeMax(ps1, &sz) == S_OK && sz.QuadPart > 12, "FW GetSizeMax");
             CHECK(IPersistStream_Save(ps1, stm, TRUE) == S_OK && IPersistStream_IsDirty(ps1) == S_FALSE, "FW Save");
+            /* SetMode alone marks dirty, and short-write Save fails without clearing dirty */
+            CHECK(IFileSinkFilter2_SetMode(fs1, 0) == S_OK && IPersistStream_IsDirty(ps1) == S_OK, "FW SetMode marks IsDirty");
+            T_ShortStream sstm = { g_sstm_vtbl, 1, 0 };
+            CHECK(FAILED(IPersistStream_Save(ps1, (IStream *)&sstm, TRUE)) && sstm.writes >= 1 && IPersistStream_IsDirty(ps1) == S_OK,
+                  "FW Save short write fails & preserves dirty (writes=%d)", sstm.writes);
             LARGE_INTEGER zero = {0};
             IStream_Seek(stm, zero, STREAM_SEEK_SET, NULL);
             CHECK(IPersistStream_Load(ps2, stm) == S_OK, "FW Load");

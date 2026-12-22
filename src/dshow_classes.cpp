@@ -20,6 +20,7 @@
 #include "util/guid.h"
 #include "util/mpeg_audio.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/unwind_lock.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
@@ -5063,18 +5064,21 @@ public:
                 auto *ctx = ev ? new (std::nothrow) RecThreadCtx{ std::move(a), std::move(inp), ev } : nullptr;
                 HANDLE th = ctx ? ds::thread_start(rec_thread_proc, ctx) : nullptr;
                 if (th) {
-                    bool keep = false;
+                    bool keep = false, detached = false;
                     {
                         tt::ScopedLock l(lock_);
                         if (!rec_thread_ && state_ == State_Running) {
                             rec_ctx_ = ctx;
                             rec_thread_ = th;
                             keep = true;
+                        } else if (state_ == State_Paused) {
+                            rec_detached_.push_back(th);
+                            detached = true;
                         }
                     }
                     if (!keep) {
                         ds::w32.SetEvent(ev);
-                        { tt::ScopedLock l(lock_); rec_detached_.push_back(th); }
+                        if (!detached) ds::thread_join(th);
                         rec_ctx_release(ctx);
                     }
                 } else {
@@ -12074,7 +12078,7 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetClassID(GUID *clsid) override;
-    HRESULT WINAPI IsDirty() override { return dirty_ ? S_OK : S_FALSE; }
+    HRESULT WINAPI IsDirty() override;
     HRESULT WINAPI Load(void *pStm) override;
     HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) override;
     HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override;
@@ -12227,6 +12231,11 @@ HRESULT WINAPI FileWriterPersistStream::QueryInterface(const GUID &iid, void **o
 ULONG WINAPI FileWriterPersistStream::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI FileWriterPersistStream::Release() { return owner_->Release(); }
 HRESULT WINAPI FileWriterPersistStream::GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
+HRESULT WINAPI FileWriterPersistStream::IsDirty()
+{
+    tt::ScopedLock l(owner_->lock_);
+    return dirty_ ? S_OK : S_FALSE;
+}
 HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
 {
     if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
@@ -12234,11 +12243,12 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
     if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
     DWORD hdr[3] = {};
     ULONG got = 0;
     { tt::AppCall ac; hr = stm->Read(hdr, sizeof(hdr), &got); }
     if (hr < 0 || got != sizeof(hdr) || hdr[0] != 1u || hdr[2] > 4096u) {
-        stm->Release();
+        tt::com_release_safe(stm);
         return hr < 0 ? hr : E_FAIL;
     }
     std::u16string path;
@@ -12247,9 +12257,9 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
         ULONG bytes = hdr[2] * (ULONG)sizeof(char16_t);
         got = 0;
         { tt::AppCall ac; hr = stm->Read(path.data(), bytes, &got); }
-        if (hr < 0 || got != bytes) { stm->Release(); return hr < 0 ? hr : E_FAIL; }
+        if (hr < 0 || got != bytes) { tt::com_release_safe(stm); return hr < 0 ? hr : E_FAIL; }
     }
-    stm->Release();
+    tt::com_release_safe(stm);
     {
         tt::ScopedLock l(owner_->lock_);
         owner_->mode_ = hdr[1] & 1u;
@@ -12265,6 +12275,7 @@ HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
     if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
     DWORD mode = 0;
     std::u16string path;
     {
@@ -12275,11 +12286,14 @@ HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
     DWORD hdr[3] = { 1u, mode, (DWORD)path.size() };
     ULONG wr = 0;
     { tt::AppCall ac; hr = stm->Write(hdr, sizeof(hdr), &wr); }
+    if (hr >= 0 && wr != sizeof(hdr)) hr = E_FAIL;
     if (hr >= 0 && !path.empty()) {
         ULONG bytes = (ULONG)(path.size() * sizeof(char16_t));
+        wr = 0;
         { tt::AppCall ac; hr = stm->Write(path.data(), bytes, &wr); }
+        if (hr >= 0 && wr != bytes) hr = E_FAIL;
     }
-    stm->Release();
+    tt::com_release_safe(stm);
     if (hr >= 0 && fClearDirty) {
         tt::ScopedLock l(owner_->lock_);
         dirty_ = false;
@@ -12355,6 +12369,7 @@ HRESULT WINAPI FileWriterSink::SetMode(DWORD dwFlags)
     if (dwFlags & ~1u /* AM_FILE_OVERWRITE */) return E_INVALIDARG;
     tt::ScopedLock l(owner_->lock_);
     owner_->mode_ = dwFlags;
+    owner_->pstream_.dirty_ = true;
     return S_OK;
 }
 HRESULT WINAPI FileWriterSink::GetMode(DWORD *pdwFlags)
@@ -12407,10 +12422,14 @@ public:
         HRESULT WINAPI GetInfo(void *info) override { return sc_.get_info(pin_->filter_->lock_, info); }
     };
     struct PropBagTearOff final : public IPropertyBag_ {
+        struct OwnedVar {
+            VARIANT v;
+            OwnedVar() { tt_VariantInit(&v); }
+            ~OwnedVar() { tt_VariantClear(&v); }
+        };
         AviMuxInPin *pin_;
-        std::map<std::u16string, VARIANT> props_;
+        std::map<std::u16string, std::shared_ptr<OwnedVar>> props_;
         explicit PropBagTearOff(AviMuxInPin *p) : pin_(p) {}
-        ~PropBagTearOff() { for (auto &kv : props_) tt_VariantClear(&kv.second); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return pin_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return pin_->AddRef(); }
         ULONG WINAPI Release() override { return pin_->Release(); }
@@ -12419,27 +12438,34 @@ public:
             if (!name || !var || !tt_mem_writable(var, sizeof(*var))) return E_POINTER;
             std::u16string key;
             if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-            tt::ScopedLock l(pin_->filter_->lock_);
-            auto it = props_.find(key);
-            if (it == props_.end()) return E_INVALIDARG;
-            return tt_VariantCopy(var, &it->second);
+            std::shared_ptr<OwnedVar> cur;
+            {
+                tt::ScopedLock l(pin_->filter_->lock_);
+                auto it = props_.find(key);
+                if (it == props_.end()) return E_INVALIDARG;
+                cur = it->second;
+            }
+            return tt_VariantCopy(var, &cur->v);
         }
         HRESULT WINAPI Write(const WCHAR *name, VARIANT *var) override
         {
             if (!name || !var || !tt_mem_readable(var, sizeof(*var))) return E_POINTER;
             std::u16string key;
             if (!safe_read_wstr(name, 256, &key)) return E_POINTER;
-            VARIANT copy;
-            tt_VariantInit(&copy);
-            HRESULT hr = tt_VariantCopy(&copy, var);
+            std::shared_ptr<OwnedVar> nv(new (std::nothrow) OwnedVar());
+            if (!nv) return E_OUTOFMEMORY;
+            HRESULT hr = tt_VariantCopy(&nv->v, var);
             if (hr < 0) return hr;
-            tt::ScopedLock l(pin_->filter_->lock_);
-            auto it = props_.find(key);
-            if (it != props_.end()) {
-                tt_VariantClear(&it->second);
-                it->second = copy;
-            } else {
-                props_.emplace(std::move(key), copy);
+            std::shared_ptr<OwnedVar> old;
+            {
+                tt::ScopedLock l(pin_->filter_->lock_);
+                auto it = props_.find(key);
+                if (it != props_.end()) {
+                    old = std::move(it->second);
+                    it->second = std::move(nv);
+                } else {
+                    props_.emplace(std::move(key), std::move(nv));
+                }
             }
             return S_OK;
         }
@@ -13354,12 +13380,9 @@ public:
             return (HRESULT)(0x80070000u | (err & 0xFFFFu));
         }
         IAMCopyCapProg_ds *cb = nullptr;
-        if (pCallback) {
-            void *vt = nullptr;
-            memcpy(&vt, pCallback, sizeof(vt));
-            if (vt && tt_mem_readable(vt, 4 * sizeof(void *))) cb = static_cast<IAMCopyCapProg_ds *>(pCallback);
-        }
-        BYTE buf[16384];
+        if (pCallback && tt_probe_com_iface(pCallback, 4, true))
+            cb = static_cast<IAMCopyCapProg_ds *>(pCallback);
+        BYTE buf[4096];
         LONGLONG copied = 0;
         HRESULT hr = S_OK;
         for (;;) {
@@ -13377,7 +13400,11 @@ public:
                 if (chr < 0) { hr = chr; break; }
             }
         }
-        if (hr == S_OK && cb && total == 0) { tt::AppCall ac; cb->Progress(100); }
+        if (hr == S_OK && cb && total == 0) {
+            HRESULT chr = S_OK;
+            { tt::AppCall ac; chr = cb->Progress(100); }
+            if (chr < 0) hr = chr;
+        }
         ch(hdst);
         ch(hsrc);
         return hr;
@@ -14452,10 +14479,11 @@ HRESULT WINAPI DmoWrapperPersistStreamTearOff::Load(void *pStm)
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
     if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
     GUID g[2]{};
     ULONG got = 0;
     { tt::AppCall ac; hr = stm->Read(g, sizeof(g), &got); }
-    stm->Release();
+    tt::com_release_safe(stm);
     if (hr < 0 || got != sizeof(g)) return hr < 0 ? hr : E_FAIL;
     if (g[0] == GUID_NULL_) return S_OK;
     return owner_->init_.Init(g[0], g[1]);
@@ -14467,6 +14495,7 @@ HRESULT WINAPI DmoWrapperPersistStreamTearOff::Save(void *pStm, BOOL)
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
     if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
     GUID g[2]{};
     {
         tt::ScopedLock l(owner_->lock_);
@@ -14475,7 +14504,7 @@ HRESULT WINAPI DmoWrapperPersistStreamTearOff::Save(void *pStm, BOOL)
     }
     ULONG wr = 0;
     { tt::AppCall ac; hr = stm->Write(g, sizeof(g), &wr); }
-    stm->Release();
+    tt::com_release_safe(stm);
     return (hr >= 0 && wr == sizeof(g)) ? S_OK : (hr < 0 ? hr : E_FAIL);
 }
 
@@ -15420,9 +15449,10 @@ HRESULT WINAPI DvdControl2TearOff::SetState(tt::IUnknown *st, DWORD, tt::IUnknow
     HRESULT hr = E_NOINTERFACE;
     { tt::AppCall ac; hr = st->QueryInterface(IID_IDvdState_ds, (void **)&ds); }
     if (hr < 0 || !ds) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(ds, 5, true)) { tt::com_release_safe(ds); return E_FAIL; }
     ULONG lvl = 0;
     { tt::AppCall ac; hr = ds->GetParentalLevel(&lvl); }
-    ds->Release();
+    tt::com_release_safe(ds);
     if (hr >= 0 && lvl >= 1 && lvl <= 8) {
         tt::ScopedLock l(owner_->lock_);
         owner_->parental_level_ = lvl;
@@ -16567,17 +16597,17 @@ public:
         memcpy(pBuffer, &bih, sizeof(bih));
         return S_OK;
     }
-    HRESULT WINAPI WriteBitmapBits(double t, LONG Width, LONG Height, BSTR Filename) override
+    HRESULT WINAPI WriteBitmapBits(double, LONG Width, LONG Height, BSTR Filename) override
     {
+        if (Width <= 0 || Height <= 0) return E_INVALIDARG;
         if (!Filename) return E_POINTER;
         std::u16string path;
         if (!safe_read_wstr(Filename, 4096, &path) || path.empty()) return E_INVALIDARG;
-        LONG dib_sz = 0;
-        HRESULT hr = GetBitmapBits(t, &dib_sz, nullptr, Width, Height);
-        if (hr < 0 || dib_sz <= 0) return hr < 0 ? hr : E_FAIL;
-        std::vector<char> dib((size_t)dib_sz);
-        hr = GetBitmapBits(t, &dib_sz, dib.data(), Width, Height);
-        if (hr < 0) return hr;
+        uint64_t stride = 0, img_sz = 0;
+        if (!tt_dib_size((uint64_t)(uint32_t)Width, (uint64_t)(uint32_t)Height, 24, &stride, &img_sz, 0x3FFFFFFFULL))
+            return E_OUTOFMEMORY;
+        uint64_t dib_sz = sizeof(BITMAPINFOHEADER_) + img_sz;
+        if (dib_sz > (uint64_t)INT32_MAX) return E_OUTOFMEMORY;
         typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
         typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
         typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -16591,9 +16621,24 @@ public:
         bfh.bfType = 0x4D42u;
         bfh.bfSize = (DWORD)(sizeof(bfh) + (size_t)dib_sz);
         bfh.bfOffBits = (DWORD)(sizeof(bfh) + sizeof(BITMAPINFOHEADER_));
+        BITMAPINFOHEADER_ bih{};
+        bih.biSize = sizeof(bih);
+        bih.biWidth = Width;
+        bih.biHeight = Height;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biSizeImage = (DWORD)img_sz;
         DWORD wr = 0;
         BOOL ok = wf(h, &bfh, sizeof(bfh), &wr, nullptr) && wr == sizeof(bfh) &&
-                  wf(h, dib.data(), (DWORD)dib_sz, &wr, nullptr) && wr == (DWORD)dib_sz;
+                  wf(h, &bih, sizeof(bih), &wr, nullptr) && wr == sizeof(bih);
+        BYTE zeros[4096] = {};
+        uint64_t rem = img_sz;
+        while (ok && rem > 0) {
+            DWORD chunk = rem > sizeof(zeros) ? (DWORD)sizeof(zeros) : (DWORD)rem;
+            wr = 0;
+            ok = wf(h, zeros, chunk, &wr, nullptr) && wr == chunk;
+            rem -= chunk;
+        }
         ch(h);
         return ok ? S_OK : E_FAIL;
     }
@@ -17423,7 +17468,7 @@ public:
         while (k < n && pos_ < items_.size()) {
             out[k].dwCookie = items_[pos_].first;
             out[k].pUnk = items_[pos_].second.get();
-            if (out[k].pUnk) out[k].pUnk->AddRef();
+            if (out[k].pUnk) tt::com_addref_safe(out[k].pUnk);
             ++pos_; ++k;
         }
         if (got) *got = k;
@@ -18777,7 +18822,9 @@ public:
         pthread_mutex_unlock(&lock_);
         for (const auto &pl : snap) {
             BSTR bn = nullptr;
-            if (pl->get_name(&bn) == S_OK && bn) {
+            HRESULT ghr = E_FAIL;
+            { tt::AppCall ac; ghr = pl->get_name(&bn); }
+            if (ghr == S_OK && bn) {
                 std::u16string pn;
                 if (safe_read_wstr(bn, 4096, &pn) && pn == want) match.push_back(pl);
                 tt_SysFreeString(bn);
@@ -18808,12 +18855,12 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
         *pp = nullptr;
-        if (!pItem || !tt_probe_com_iface(pItem)) return E_POINTER;
+        if (!pItem || !tt_probe_com_iface(pItem, 9, true)) return E_POINTER;
         auto sp = make_com_shared(pItem);
         pthread_mutex_lock(&lock_);
         items_.push_back(sp);
         pthread_mutex_unlock(&lock_);
-        sp->AddRef();
+        tt::com_addref_safe(sp.get());
         *pp = sp.get();
         return S_OK;
     }
@@ -18848,9 +18895,9 @@ public:
         return E_NOINTERFACE;
     }
     DS_DISPATCH_STUBS
-    HRESULT WINAPI switchToPlayerApplication() override { docked_ = VARIANT_FALSE; return S_OK; }
-    HRESULT WINAPI switchToControl() override { docked_ = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_playerDocked(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = docked_; return S_OK; }
+    HRESULT WINAPI switchToPlayerApplication() override { __atomic_store_n(&docked_, VARIANT_FALSE, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI switchToControl() override { __atomic_store_n(&docked_, VARIANT_TRUE, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI get_playerDocked(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = __atomic_load_n(&docked_, __ATOMIC_ACQUIRE); return S_OK; }
     HRESULT WINAPI get_hasDisplay(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
 };
 

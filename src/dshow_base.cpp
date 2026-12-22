@@ -1151,6 +1151,25 @@ HRESULT InputPin::Disconnect()
     peer_box.reset();
     return S_OK;
 }
+HRESULT input_pin_dynamic_disconnect(InputPin *pin)
+{
+    if (!pin) return E_FAIL;
+    DShowRef alloc_box;
+    DShowRef peer_box;
+    {
+        tt::UnwindLock l(pin->filter_->lock_);
+        if (!pin->peer_) return S_FALSE;
+        pin->alloc_ = nullptr;
+        alloc_box = slot_take(&pin->alloc_);
+        pin->peer_ = nullptr;
+        peer_box = slot_take(&pin->peer_);
+        mt_free(&pin->mt_); memset(&pin->mt_, 0, sizeof pin->mt_);
+        pin->on_disconnect();
+    }
+    alloc_box.reset();
+    peer_box.reset();
+    return S_OK;
+}
 HRESULT InputPin::EndOfStream() { return filter_->end_of_stream(this); }
 HRESULT InputPin::BeginFlush() { return filter_->begin_flush(this); }
 HRESULT InputPin::EndFlush() { return filter_->end_flush(this); }

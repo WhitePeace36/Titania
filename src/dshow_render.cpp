@@ -456,6 +456,7 @@ struct IPersistPropertyBag_r_ : tt::IUnknown {
 };
 
 namespace ds {
+HRESULT input_pin_dynamic_disconnect(InputPin *pin);
 namespace {
 
 enum Kind { KIND_VR, KIND_VMR7, KIND_VMR9, KIND_EVR };
@@ -942,6 +943,11 @@ struct VMR9MonitorInfo_r_ {
     alignas(8) int64_t liDriverVersion;
     DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
 };
+static_assert(sizeof(VMRAlphaBitmap_r_) == (sizeof(void *) == 8 ? 64 : 52));
+static_assert(sizeof(VMR9AlphaBitmap_r_) == (sizeof(void *) == 8 ? 72 : 56));
+static_assert(sizeof(VMRGUID_r_) == (sizeof(void *) == 8 ? 24 : 20));
+static_assert(sizeof(VMRMONITORINFO_r_) == (sizeof(void *) == 8 ? 656 : 648));
+static_assert(sizeof(VMR9MonitorInfo_r_) == (sizeof(void *) == 8 ? 1152 : 1144));
 
 class MixerControl9 final : public IVMRMixerControl9_ {
 public:
@@ -3066,7 +3072,7 @@ HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
 HRESULT FilterConfig::SetImageCompositor(tt::IUnknown *c)
 {
     if (!c || !tt_probe_com_iface(c)) return E_POINTER;
-    c->AddRef();
+    if (!tt::com_addref_safe(c)) return E_POINTER;
     VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(c);
     if (!nb) return E_OUTOFMEMORY;
     VideoRenderer::ApBox *old = nullptr;
@@ -3666,7 +3672,7 @@ HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
 HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
 {
     if (!notify || !tt_probe_com_iface(notify)) return E_POINTER;
-    notify->AddRef();
+    if (!tt::com_addref_safe(notify)) return E_POINTER;
     VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(notify);
     if (!nb) return E_OUTOFMEMORY;
     bool already = false;
@@ -3861,7 +3867,7 @@ HRESULT VideoRenderer::DDrawVideoStub::SetDirectDraw(void *dd)
     if (u && !tt_probe_com_iface(u)) return E_POINTER;
     VideoRenderer::ApBox *nb = nullptr;
     if (u) {
-        u->AddRef();
+        if (!tt::com_addref_safe(u)) return E_POINTER;
         nb = VideoRenderer::ApBox::adopt(u);
         if (!nb) return E_OUTOFMEMORY;
     }
@@ -3877,7 +3883,7 @@ HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
     VideoRenderer::ApBox *b = nullptr;
     { tt::ScopedLock l(r_->lock_); b = r_->ddv_ddraw_; if (b) b->pin(); }
     if (!b) return S_FALSE;
-    b->p->AddRef();
+    if (!tt::com_addref_safe(b->p)) { b->unpin(); return E_FAIL; }
     *dd = b->p;
     b->unpin();
     return S_OK;
@@ -3982,7 +3988,7 @@ HRESULT VideoRenderer::PinConnStub::NotifyEndOfStream(HANDLE ev)
 }
 HRESULT VideoRenderer::PinConnStub::DynamicDisconnect()
 {
-    return r_->in_ ? r_->in_->Disconnect() : E_FAIL;
+    return input_pin_dynamic_disconnect(r_->in_);
 }
 
 HRESULT VideoRenderer::VmrDeintStub::GetNumberOfDeinterlaceModes(void *desc, DWORD *num, GUID *modes)
@@ -4271,7 +4277,15 @@ public:
             if (sc) sc->AddRef();
             return sc;
         }
-        HRESULT WINAPI GetTime(REFERENCE_TIME *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = now_100ns(); return S_OK; }
+        HRESULT WINAPI GetTime(REFERENCE_TIME *t) override
+        {
+            if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER;
+            IReferenceClock_ *sc = ensure_sys_clock();
+            if (!sc) { *t = now_100ns(); return S_OK; }
+            HRESULT hr = sc->GetTime(t);
+            sc->Release();
+            return hr;
+        }
         HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME off, HANDLE ev, DWORD_PTR *c) override
         {
             if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
@@ -4346,19 +4360,19 @@ public:
         HRESULT WINAPI ReleaseDirectSoundInterface(void *p) override
         {
             if (!p || !tt_probe_com_iface(p)) return E_POINTER;
-            static_cast<tt::IUnknown *>(p)->Release();
+            tt::com_release_safe(static_cast<tt::IUnknown *>(p));
             return S_OK;
         }
         HRESULT WINAPI ReleasePrimaryBufferInterface(void *p) override
         {
             if (!p || !tt_probe_com_iface(p)) return E_POINTER;
-            static_cast<tt::IUnknown *>(p)->Release();
+            tt::com_release_safe(static_cast<tt::IUnknown *>(p));
             return S_OK;
         }
         HRESULT WINAPI ReleaseSecondaryBufferInterface(void *p) override
         {
             if (!p || !tt_probe_com_iface(p)) return E_POINTER;
-            static_cast<tt::IUnknown *>(p)->Release();
+            tt::com_release_safe(static_cast<tt::IUnknown *>(p));
             return S_OK;
         }
         HRESULT WINAPI SetFocusWindow(HWND hwnd, BOOL global) override
