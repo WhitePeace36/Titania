@@ -8587,5 +8587,6 @@ src/user32_events.cpp          ^test_p7f_san_fixes_1440\b
 src/user32_ext.cpp             ^test_p7f_san_fixes_1440\b
 src/gdi_region.cpp             ^test_p7f_san_fixes_1440\b
 src/controls.cpp               ^test_p7f_san_fixes_1440\b
+src/nonclient.cpp              ^test_p7f_san_fixes_1440\b
 src/scrollbar.cpp              ^test_p7f_san_fixes_1440\b
 tests/test_p7f_san_fixes_1440.c ^test_p7f_san_fixes_1440\b

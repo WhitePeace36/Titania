@@ -41,11 +41,20 @@ struct tt_wl_window;
  * (its TestwndChild looks at both bits). */
 static inline bool tt_is_child_style(DWORD style) { return (style & 0xC0000000u) == 0x40000000u; }
 
+struct tt_atomic_dword {
+    DWORD v;
+    operator DWORD() const { return __atomic_load_n(&v, __ATOMIC_RELAXED); }
+    DWORD operator=(DWORD x) { __atomic_store_n(&v, x, __ATOMIC_RELAXED); return x; }
+    DWORD operator|=(DWORD x) { return __atomic_or_fetch(&v, x, __ATOMIC_RELAXED); }
+    DWORD operator&=(DWORD x) { return __atomic_and_fetch(&v, x, __ATOMIC_RELAXED); }
+    DWORD operator^=(DWORD x) { return __atomic_xor_fetch(&v, x, __ATOMIC_RELAXED); }
+};
+
 typedef struct tt_window {
     HWND hwnd;
     tt_class *cls;
     WNDPROC proc;
-    DWORD style, exstyle;
+    tt_atomic_dword style, exstyle;
     HWND parent, owner;
     WCHAR *title;
     RECT rect;                 /* window rect, screen coordinates (virtual: Wayland has no global positions) */

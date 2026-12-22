@@ -32,7 +32,8 @@ constexpr DWORD WS_CHILD_ = 0x40000000, WS_THICKFRAME_ = 0x40000, WS_DLGFRAME_ =
 static POINT window_origin(tt_window *w)
 {
     LONG x, y; tt_window_client_origin(w, &x, &y);
-    return { x - w->client.left, y - w->client.top };
+    RECT wc = tt_rect_load(&w->client);
+    return { x - wc.left, y - wc.top };
 }
 
 LRESULT tt_nc_hittest(HWND h, POINT pt)
@@ -41,9 +42,10 @@ LRESULT tt_nc_hittest(HWND h, POINT pt)
     if (!w) return HTNOWHERE;
     POINT o = window_origin(w);
     POINT p = { pt.x - o.x, pt.y - o.y };
-    RECT wr = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    RECT r = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
+    RECT wr = { 0, 0, r.right - r.left, r.bottom - r.top };
     if (!pt_in(wr, p)) return HTNOWHERE;
-    if (pt_in(w->client, p)) return HTCLIENT;
+    if (pt_in(wc, p)) return HTCLIENT;
     tt_nc_parts n; tt_nc_layout(w, &n);
     if (pt_in(n.caption, p)) {
         if ((w->style & 0x00080000u /* WS_SYSMENU */) && !(w->exstyle & 0x00000080u /* WS_EX_TOOLWINDOW */) &&
@@ -99,7 +101,8 @@ void tt_nc_paint(HWND h, WPARAM wp)
         }
     }
     gdi g(d.dc);
-    RECT wr = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+    RECT r0 = tt_rect_load(&w->rect);
+    RECT wr = { 0, 0, r0.right - r0.left, r0.bottom - r0.top };
     if (child && n.border > 0) {
         RECT r = wr;
         bool stat = w->exstyle & 0x20000 /* WS_EX_STATICEDGE */;

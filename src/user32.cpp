@@ -1514,9 +1514,10 @@ void tt_user32::nc_calc(tt_window *w, DWORD style, DWORD ex, RECT *r)
 void tt_nc_layout(tt_window *w, tt_nc_parts *p)
 {
     memset(p, 0, sizeof *p);
-    int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
+    RECT wr = tt_rect_load(&w->rect);
+    int ww = wr.right - wr.left, hh = wr.bottom - wr.top;
     RECT ins; frame_insets(w, &ins);
-    if (w->fullscreen || w->custom_frame) memset(&ins, 0, sizeof ins);
+    if (w->fullscreen || __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE)) memset(&ins, 0, sizeof ins);
     RECT r = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (r.right < r.left) r.right = r.left;
     if (r.bottom < r.top) r.bottom = r.top;
@@ -1563,15 +1564,15 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
                               const RECT *old_rect, const RECT *old_client,
                               const WINDOWPOS *wp)
 {
-    RECT r = w->rect;
+    RECT r = tt_rect_load(&w->rect);
     if (ask && !w->destroyed) {
         if (use_params) {
-            RECT prev_r = old_rect ? *old_rect : w->rect;
-            RECT prev_c = old_client ? *old_client : w->client;
+            RECT prev_r = old_rect ? *old_rect : r;
+            RECT prev_c = old_client ? *old_client : tt_rect_load(&w->client);
             WINDOWPOS local_wp;
             if (wp) local_wp = *wp;
-            else local_wp = { w->hwnd, NULL, w->rect.left, w->rect.top,
-                              w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+            else local_wp = { w->hwnd, NULL, r.left, r.top,
+                              r.right - r.left, r.bottom - r.top,
                               SWP_NOZORDER | SWP_NOACTIVATE };
             NCCALCSIZE_PARAMS_ p = {
                 { r, prev_r, { prev_r.left + prev_c.left, prev_r.top + prev_c.top,

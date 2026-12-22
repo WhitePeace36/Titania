@@ -328,7 +328,8 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
         ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_ALPHA_) && !bf) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
-    int cur_w = (int)(w->rect.right - w->rect.left), cur_h = (int)(w->rect.bottom - w->rect.top);
+    RECT wr = tt_rect_load(&w->rect);
+    int cur_w = (int)(wr.right - wr.left), cur_h = (int)(wr.bottom - wr.top);
     if (sz && (sz->cx <= 0 || sz->cy <= 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_EX_NORESIZE_) && sz && (sz->cx != cur_w || sz->cy != cur_h)) { tt_set_last_error(1462 /* ERROR_INCORRECT_SIZE */); return FALSE; }
     typedef HDC (WINAPI *gdc_t)(HWND);
@@ -337,8 +338,8 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
     bool resize = sz && !(flags & ULW_EX_NORESIZE_);
     if (pt || resize) {
         /* UpdateLayeredWindow moves/resizes silently without WM_WINDOWPOSCHANGING/CHANGED or invalidation (Win11). */
-        int nx = pt ? pt->x : (int)w->rect.left;
-        int ny = pt ? pt->y : (int)w->rect.top;
+        int nx = pt ? pt->x : (int)wr.left;
+        int ny = pt ? pt->y : (int)wr.top;
         int ncx = resize ? sz->cx : cur_w;
         int ncy = resize ? sz->cy : cur_h;
         int dw = ncx - cur_w, dh = ncy - cur_h;
@@ -508,8 +509,9 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
     }
     bool client_only = (flags & 1u /* PW_CLIENTONLY */) != 0;
     bool vis = u32<isvis_t>("IsWindowVisible")(h) != 0;
-    int rw = client_only ? (w->client.right - w->client.left) : (w->rect.right - w->rect.left);
-    int rh = client_only ? (w->client.bottom - w->client.top) : (w->rect.bottom - w->rect.top);
+    RECT pr = client_only ? tt_rect_load(&w->client) : tt_rect_load(&w->rect);
+    int rw = pr.right - pr.left;
+    int rh = pr.bottom - pr.top;
     if (rw < 0) rw = 0;
     if (rh < 0) rh = 0;
     if (w->minimized) {
@@ -549,8 +551,9 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
                     /* Blit full window DC (or client area into its NC offset) */
                     HDC cdc = u32<gdc_t>("GetDC")(h);
                     if (cdc) {
-                        int cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
-                        if (cw > 0 && ch > 0) pBb(dc, w->client.left, w->client.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
+                        RECT wc = tt_rect_load(&w->client);
+                        int cw = wc.right - wc.left, ch = wc.bottom - wc.top;
+                        if (cw > 0 && ch > 0) pBb(dc, wc.left, wc.top, cw, ch, cdc, 0, 0, 0x00CC0020 /* SRCCOPY */);
                         u32<rdc_t>("ReleaseDC")(h, cdc);
                     }
                 }

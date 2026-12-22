@@ -755,8 +755,9 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
         }
     }
     if (dc->whole_window) {
-        dc->origin = { cx - w->client.left - sr.left, cy - w->client.top - sr.top };
-        dc->vis = { 0, 0, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top };
+        RECT wc = tt_rect_load(&w->client), wr = tt_rect_load(&w->rect);
+        dc->origin = { cx - wc.left - sr.left, cy - wc.top - sr.top };
+        dc->vis = { 0, 0, wr.right - wr.left, wr.bottom - wr.top };
     } else if (pw_win) {
         dc->origin = { cx - sr.left, cy - sr.top };
         LONG px, py; tt_window_client_origin(pw_win, &px, &py);

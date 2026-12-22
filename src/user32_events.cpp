@@ -766,11 +766,12 @@ void tt_user32::handle_internal(MSG *m)
     /* Leaving maximized into floating without a compositor-dictated size (0x0 floating configure or
      * non-resizable window): restore the saved floating rect and sync the backend's app_size back to it. */
     if (!fs && !mx && was_cfg_max && !sized && w->has_normal_rect) {
-        if (!was_max && memcmp(&w->rect, &w->normal_rect, sizeof w->rect) == 0) {
+        RECT old_r = tt_rect_load(&w->rect);
+        if (!was_max && memcmp(&old_r, &w->normal_rect, sizeof old_r) == 0) {
             if (w->visible && w->wl) sync_backend(w);
             return;
         }
-        RECT old_r = tt_rect_load(&w->rect), old_c = tt_rect_load(&w->client);
+        RECT old_c = tt_rect_load(&w->client);
         tt_rect_store(&w->rect, w->normal_rect);
         update_client(w, true, true, &old_r, &old_c, nullptr);
         if (w->visible && w->wl) sync_backend(w);
@@ -800,15 +801,18 @@ void tt_user32::handle_internal(MSG *m)
         apply_cfg_rect();
         update_client(w, true, true, &old_r, &old_c, nullptr);
         if (w->destroyed) return;
-        if (w->custom_frame != old_custom) {
+        bool cur_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
+        if (cur_custom != old_custom) {
             apply_cfg_rect();
             update_client(w, true, true, &old_r, &old_c, nullptr);
             if (w->destroyed) return;
+            cur_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
         }
         if (w->wl) {
-            if (w->custom_frame != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+            if (cur_custom != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             RECT sr2 = surface_of(w);
-            tt_wl_set_content_offset(w->wl, std::max<LONG>(0, w->client.left - sr2.left), std::max<LONG>(0, w->client.top - sr2.top));
+            RECT wc2 = tt_rect_load(&w->client);
+            tt_wl_set_content_offset(w->wl, std::max<LONG>(0, wc2.left - sr2.left), std::max<LONG>(0, wc2.top - sr2.top));
         }
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);

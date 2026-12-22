@@ -1197,15 +1197,17 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
     tt_window *p = (w && tt_is_child(w)) ? tt_window_get(w->parent) : nullptr;
     if (!p) return;
     bool is_composited = ((p->exstyle | w->exstyle) & 0x02000000u /* WS_EX_COMPOSITED */) != 0;
-    bool rect_moved = memcmp(&old_rect, &w->rect, sizeof old_rect) != 0;
+    RECT wr = tt_rect_load(&w->rect);
+    bool rect_moved = memcmp(&old_rect, &wr, sizeof old_rect) != 0;
     if (!rect_moved && !(z_changed && is_composited)) return;
-    RECT pc = { 0, 0, p->client.right - p->client.left, p->client.bottom - p->client.top };
+    RECT prc = tt_rect_load(&p->client);
+    RECT pc = { 0, 0, prc.right - prc.left, prc.bottom - prc.top };
     auto clip_rect = [&](const RECT &r) -> RECT {
         RECT o = { std::max(r.left, pc.left), std::max(r.top, pc.top), std::min(r.right, pc.right), std::min(r.bottom, pc.bottom) };
         if (o.right <= o.left || o.bottom <= o.top) return { 0, 0, 0, 0 };
         return o;
     };
-    RECT old_vis = clip_rect(old_rect), new_vis = clip_rect(w->rect);
+    RECT old_vis = clip_rect(old_rect), new_vis = clip_rect(wr);
     pthread_mutex_lock(&upd_lock);
     /* 1. Parent update region: WS_EX_COMPOSITED unions old_vis|new_vis (even under WS_CLIPCHILDREN);
      * non-composited uncovers old_vis \ new_vis (msg.c:9542). */
@@ -1230,9 +1232,10 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
         pixman_region32_fini(&unc); pixman_region32_fini(&nw);
     }
     /* 2. Child update region: WS_EX_COMPOSITED invalidates child client clipped to parent client (msg.c:9603). */
+    RECT wc = tt_rect_load(&w->client);
     if (is_composited) {
-        LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
-        LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+        LONG cw = wc.right - wc.left, ch = wc.bottom - wc.top;
+        LONG ox = wr.left + wc.left, oy = wr.top + wc.top;
         RECT cc = { std::max<LONG>(0, pc.left - ox), std::max<LONG>(0, pc.top - oy),
                     std::min<LONG>(cw, pc.right - ox), std::min<LONG>(ch, pc.bottom - oy) };
         if (cc.right > cc.left && cc.bottom > cc.top) {
@@ -1249,15 +1252,16 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
             pixman_region32_t pu;
             pixman_region32_init(&pu);
             pixman_region32_copy(&pu, w->update);
-            pixman_region32_translate(&pu, w->rect.left + w->client.left, w->rect.top + w->client.top);
+            pixman_region32_translate(&pu, wr.left + wc.left, wr.top + wc.top);
             upd_add(p, &pu, w->erase_pending);
             pixman_region32_fini(&pu);
         }
         for (tt_window *c : visible_children(w)) {
+            RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
             pixman_region32_t cu;
             pixman_region32_init(&cu);
             pixman_region32_copy(&cu, w->update);
-            pixman_region32_translate(&cu, -(c->rect.left + c->client.left), -(c->rect.top + c->client.top));
+            pixman_region32_translate(&cu, -(crc.left + ccl.left), -(crc.top + ccl.top));
             upd_add(c, &cu, w->erase_pending);
             pixman_region32_fini(&cu);
         }
@@ -1268,7 +1272,8 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
 }
 void tt_user32::invalidate_resize_update(tt_window *w, LONG old_cw, LONG old_ch, bool erased_now, bool full_redraw)
 {
-    LONG new_cw = w->client.right - w->client.left, new_ch = w->client.bottom - w->client.top;
+    RECT wc = tt_rect_load(&w->client);
+    LONG new_cw = wc.right - wc.left, new_ch = wc.bottom - wc.top;
     if (erased_now) {
         if (new_cw > 0 && new_ch > 0) {
             pixman_region32_t cr;
@@ -1659,7 +1664,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                 /* Other-thread children survive parent thread exit as hidden orphaned windows until
                  * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
                 c->visible = false;
-                __atomic_and_fetch(&c->style, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
+                __atomic_and_fetch(&c->style.v, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
                 c->destroy_sent = true;   /* Win11: thread exit sends WM_NCDESTROY (no WM_DESTROY) to cross-thread children */
                 xdestroy.push_back({ c->thread, c->hwnd });
             } else if (top_owner && c->owner == h && (!c->parent || c->parent == desk)) {
@@ -1708,7 +1713,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
         tt_richedit_window_destroyed(w);
     if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); }   /* no WM_NCDESTROY told them */
-    if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
+    if (uncover) redraw_parent_area(w, tt_rect_load(&w->rect));   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
     bool had_paint = w->needs_paint;
@@ -1969,8 +1974,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
     if (tt_debug > 1) {
         static unsigned sw_traces;
-        if (tt_trace_budget(&sw_traces, "ShowWindow"))
-            TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
+        if (tt_trace_budget(&sw_traces, "ShowWindow")) {
+            RECT tr = tt_rect_load(&w->rect);
+            TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, (DWORD)w->style, (DWORD)w->exstyle, (long)(tr.right - tr.left), (long)(tr.bottom - tr.top));
+        }
     }
     bool hide_no_activate = (from_swp && cmd == -1);
     if (hide_no_activate) cmd = SW_HIDE;
@@ -2013,7 +2020,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             tt_wl_show(w->wl, show);
         }
         if (show && !was) redraw_tree(w);
-        if (!show && was && tt_is_child(w)) redraw_parent_area(w, w->rect);
+        if (!show && was && tt_is_child(w)) redraw_parent_area(w, tt_rect_load(&w->rect));
         if (show != was) {
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
             embed_sync(w); tt_xembed_relayout();

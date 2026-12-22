@@ -144,9 +144,9 @@ static void test_user32_paint_flags_race(void)
     HBITMAP bmp = memdc ? CreateCompatibleBitmap(memdc, 64, 64) : NULL;
     HGDIOBJ old = (memdc && bmp) ? SelectObject(memdc, bmp) : NULL;
 
-    for (int i = 0; i < 160; i++) {
+    for (int i = 0; i < 200; i++) {
         HWND target = (i & 1) ? ctx.child : ctx.hwnd;
-        switch (i % 7) {
+        switch (i % 10) {
         case 0:
             ShowWindow(ctx.hwnd, (i & 2) ? SW_SHOWNORMAL : SW_SHOWNA);
             break;
@@ -173,6 +173,25 @@ static void test_user32_paint_flags_race(void)
             if (memdc) PrintWindow(ctx.hwnd, memdc, 0);
             ValidateRect(target, NULL);
             break;
+        case 7: {
+            /* Exercise SetWindowLongW(GWL_STYLE/EXSTYLE) custom_frame & rect/client concurrency */
+            LONG_PTR st = GetWindowLongPtrW(ctx.hwnd, GWL_STYLE);
+            SetWindowLongPtrW(ctx.hwnd, GWL_STYLE, st ^ WS_THICKFRAME);
+            LONG_PTR ex = GetWindowLongPtrW(ctx.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(ctx.hwnd, GWL_EXSTYLE, ex ^ WS_EX_CLIENTEDGE);
+            break;
+        }
+        case 8: {
+            RECT wr, cr;
+            GetWindowRect(ctx.hwnd, &wr);
+            GetClientRect(ctx.hwnd, &cr);
+            break;
+        }
+        case 9: {
+            HDC wdc = GetWindowDC(ctx.hwnd);
+            if (wdc) ReleaseDC(ctx.hwnd, wdc);
+            break;
+        }
         }
     }
 

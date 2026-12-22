@@ -822,8 +822,9 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
             cr.top += dy; cr.bottom += dy;
             tt_rect_store(&cw->rect, cr);
             if (!scroll) {
-                LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cw->rect.top + cw->client.top) << 16) |
-                                     (uint32_t)(uint16_t)(cw->rect.left + cw->client.left));
+                RECT cc = tt_rect_load(&cw->client);
+                LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cr.top + cc.top) << 16) |
+                                     (uint32_t)(uint16_t)(cr.left + cc.left));
                 SendMessageW_(c, 0x0003 /* WM_MOVE */, 0, mv);
             }
         }
@@ -841,7 +842,7 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
         std::vector<RECT> kids;
         for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
             tt_window *cw = tt_window_get(c);
-            if (cw && !cw->destroyed && (cw->style & 0x10000000u /* WS_VISIBLE */)) kids.push_back(cw->rect);
+            if (cw && !cw->destroyed && (cw->style & 0x10000000u /* WS_VISIBLE */)) kids.push_back(tt_rect_load(&cw->rect));
         }
         if (!kids.empty()) {
             UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
