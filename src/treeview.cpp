@@ -1159,31 +1159,47 @@ HWND edit_label(treeview *t, node *n)
     if (r.bottom - r.top < lh) r.bottom = r.top + lh;
     DWORD est = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
     HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)s.c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
-    if (t->dead || !ed) return nullptr;
+    if (!ed) return nullptr;
+    auto abort_unowned = [&]() -> HWND {
+        if (win_alive(ed)) label_edit_finish(ed);
+        return nullptr;
+    };
+    if (t->dead || t->edit || !win_alive(ed)) return abort_unowned();
     send(ed, 0x0030 /* WM_SETFONT */, (WPARAM)(t->font ? t->font : default_font()), FALSE);
+    if (t->dead || t->edit || !win_alive(ed)) return abort_unowned();
     SetWindowSubclass_(ed, (void *)label_edit_subclass, 1, (DWORD_PTR)t->hwnd);
     send(ed, 0x00C5 /* EM_SETLIMITTEXT */, 259 /* MAX_PATH - 1 */, 0);
+    if (t->dead || t->edit || !win_alive(ed) || !item_of(t, n)) return abort_unowned();
     t->edit = ed;
-    t->edit_item = item_of(t, n) ? n : nullptr;
-    if (!t->edit_item) { label_edit_finish(ed); t->edit = nullptr; return nullptr; }
+    t->edit_item = n;
+    auto keep_edit = [&]() -> bool {
+        if (t->dead || t->edit != ed) return false;
+        if (!win_alive(ed)) { t->edit = nullptr; t->edit_item = nullptr; return false; }
+        return true;
+    };
+    auto cancel_edit = [&]() -> HWND {
+        if (!t->dead && t->edit == ed) {
+            t->edit = nullptr;
+            t->edit_item = nullptr;
+            if (win_alive(ed)) label_edit_finish(ed);
+        }
+        return nullptr;
+    };
     NMTVDISPINFO_ di = {};
     di.item.mask = TVIF_HANDLE | TVIF_STATE | TVIF_PARAM | TVIF_TEXT; di.item.hItem = n; di.item.state = n->state; di.item.lParam = n->lparam;
     WCHAR wbuf[260] = {}; char abuf[260] = {};
     text_out(s, t->unicode_notify ? (void *)wbuf : (void *)abuf, 260, !t->unicode_notify);
     di.item.pszText = t->unicode_notify ? (void *)wbuf : (void *)abuf; di.item.cchTextMax = 260;
-    if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) {
-        if (!t->dead && t->edit == ed) { t->edit = nullptr; t->edit_item = nullptr; label_edit_finish(ed); }
-        return nullptr;
-    }
-    if (t->dead || !item_of(t, n)) {
-        if (!t->dead && t->edit == ed) { t->edit = nullptr; t->edit_item = nullptr; label_edit_finish(ed); }
-        return nullptr;
-    }
+    if (tv_notify(t, &di.hdr, (int)code(t, TVN_BEGINLABELEDIT))) return cancel_edit();
+    if (!keep_edit() || !item_of(t, n)) return cancel_edit();
     send(ed, 0x00B1 /* EM_SETSEL */, 0, -1);
+    if (!keep_edit()) return nullptr;
     /* Focus before showing so WM_KILLFOCUS/UpdateWindow and Edit WM_SETFOCUS emit EN_SETFOCUS before WM_CTLCOLOREDIT (Win11). */
     set_focus(ed);
-    if (!t->dead && t->edit == ed) ShowWindow_(ed, 5 /* SW_SHOW */);
-    return t->dead ? nullptr : t->edit;
+    if (!keep_edit()) return nullptr;
+    ShowWindow_(ed, 5 /* SW_SHOW */);
+    if (!keep_edit()) return nullptr;
+    return ed;
 }
 
 /* ------------------------------------------------------------------ input */

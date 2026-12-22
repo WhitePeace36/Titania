@@ -241,26 +241,6 @@ inline LRESULT WINAPI label_edit_subclass(HWND h, UINT m, WPARAM wp, LPARAM lp, 
     }
     return DefSubclassProc_(h, m, wp, lp);
 }
-inline HWND label_edit_create(HWND owner, const std::u16string &text, RECT r, HANDLE font, bool ansi)
-{
-    UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
-    UI("user32", CreateWindowExA, HWND (WINAPI *)(DWORD, const char *, const char *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
-    UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
-    int lh = font_height(owner, font) + 4;
-    if (r.bottom - r.top < lh) r.bottom = r.top + lh;
-    DWORD st = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
-    HWND e;
-    if (ansi) { tt::A8 a((const WCHAR *)text.c_str()); e = CreateWindowExA_(0, "Edit", a.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr); }
-    else e = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)text.c_str(), st, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, nullptr, nullptr, nullptr);
-    if (!e) return nullptr;
-    send(e, 0x0030 /* WM_SETFONT */, (WPARAM)(font ? font : default_font()), FALSE);
-    SetWindowSubclass_(e, (void *)label_edit_subclass, 1, (DWORD_PTR)owner);
-    send(e, 0x00B1 /* EM_SETSEL */, 0, -1);
-    UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
-    ShowWindow_(e, 5);
-    set_focus(e);
-    return e;
-}
 /* the edit's text, and the window gone (without its focus loss ending the edit again) */
 inline std::u16string label_edit_finish(HWND e)
 {

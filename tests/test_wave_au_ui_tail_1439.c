@@ -104,7 +104,11 @@ static int g_tv_recording;
 static WNDPROC g_tv_orig_proc;
 static int g_tv_begin_cancel;
 static int g_tv_begin_alter;
+static int g_tv_begin_end_now;
+static int g_tv_begin_destroy_ed;
+static int g_tv_killfocus_destroy_ed;
 static int g_tv_begin_calls;
+static int g_tv_killfocus_destroyed;
 
 static void tv_rec(int ev)
 {
@@ -129,11 +133,28 @@ static LRESULT CALLBACK tv_parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
         if (hdr && (hdr->code == TVN_BEGINLABELEDITA || hdr->code == TVN_BEGINLABELEDITW)) {
             g_tv_begin_calls++;
             if (g_tv_begin_cancel) return TRUE;
+            if (g_tv_begin_end_now) {
+                SendMessageW(hdr->hwndFrom, TVM_ENDEDITLABELNOW, TRUE, 0);
+                return FALSE;
+            }
+            if (g_tv_begin_destroy_ed) {
+                HWND ed = (HWND)SendMessageW(hdr->hwndFrom, TVM_GETEDITCONTROL, 0, 0);
+                if (ed) DestroyWindow(ed);
+                return FALSE;
+            }
             if (g_tv_begin_alter) {
                 HWND ed = (HWND)SendMessageW(hdr->hwndFrom, TVM_GETEDITCONTROL, 0, 0);
                 if (ed) SetWindowTextW(ed, L"AlteredText");
             }
             return FALSE;
+        }
+        if (hdr && hdr->code == NM_KILLFOCUS && g_tv_killfocus_destroy_ed) {
+            HWND ed = (HWND)SendMessageW(hdr->hwndFrom, TVM_GETEDITCONTROL, 0, 0);
+            if (ed) {
+                g_tv_killfocus_destroy_ed = 0;
+                g_tv_killfocus_destroyed = 1;
+                DestroyWindow(ed);
+            }
         }
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -262,6 +283,36 @@ static void test_treeview_focus_and_editlabel(HINSTANCE inst)
         if (g_tv_ev[i] == TV_EV_ERASEBKGND) saw_erase++;
     }
     CHECK(saw_paint == 1 && saw_erase == 0, "WM_KILLFOCUS painted once without WM_ERASEBKGND (paint=%d erase=%d)", saw_paint, saw_erase);
+
+    /* Case 1e: Reentrant TVM_ENDEDITLABELNOW inside TVN_BEGINLABELEDIT returning FALSE */
+    SetFocus(tv);
+    g_tv_begin_cancel = 0;
+    g_tv_begin_alter = 0;
+    g_tv_begin_end_now = 1;
+    g_tv_begin_destroy_ed = 0;
+    g_tv_killfocus_destroy_ed = 0;
+    HWND ed_end = (HWND)SendMessageW(tv, TVM_EDITLABELW, 0, (LPARAM)hChild);
+    g_tv_begin_end_now = 0;
+    CHECK(ed_end == NULL, "TVN_BEGINLABELEDIT->TVM_ENDEDITLABELNOW returned NULL (got %p)", ed_end);
+    CHECK(SendMessageW(tv, TVM_GETEDITCONTROL, 0, 0) == 0, "TVM_GETEDITCONTROL is NULL after TVN_BEGINLABELEDIT->TVM_ENDEDITLABELNOW");
+
+    /* Case 1f: Reentrant DestroyWindow(ed) inside TVN_BEGINLABELEDIT returning FALSE */
+    SetFocus(tv);
+    g_tv_begin_destroy_ed = 1;
+    HWND ed_dest = (HWND)SendMessageW(tv, TVM_EDITLABELW, 0, (LPARAM)hChild);
+    g_tv_begin_destroy_ed = 0;
+    CHECK(ed_dest == NULL, "TVN_BEGINLABELEDIT->DestroyWindow(ed) returned NULL (got %p)", ed_dest);
+    CHECK(SendMessageW(tv, TVM_GETEDITCONTROL, 0, 0) == 0, "TVM_GETEDITCONTROL is NULL after TVN_BEGINLABELEDIT->DestroyWindow(ed)");
+
+    /* Case 1g: Reentrant DestroyWindow(ed) inside NM_KILLFOCUS during set_focus(ed) */
+    SetFocus(tv);
+    g_tv_killfocus_destroyed = 0;
+    g_tv_killfocus_destroy_ed = 1;
+    HWND ed_kf = (HWND)SendMessageW(tv, TVM_EDITLABELW, 0, (LPARAM)hChild);
+    g_tv_killfocus_destroy_ed = 0;
+    CHECK(g_tv_killfocus_destroyed == 1, "NM_KILLFOCUS fired and destroyed ed during set_focus(ed)");
+    CHECK(ed_kf == NULL, "NM_KILLFOCUS->DestroyWindow(ed) returned NULL (got %p)", ed_kf);
+    CHECK(SendMessageW(tv, TVM_GETEDITCONTROL, 0, 0) == 0, "TVM_GETEDITCONTROL is NULL after NM_KILLFOCUS->DestroyWindow(ed)");
 
     DestroyWindow(par);
 }
