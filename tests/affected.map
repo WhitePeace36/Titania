@@ -8397,3 +8397,8 @@ src/windows_storage.cpp        ^(test_p2_winrt_uwp_edge_1440|p2_com_winrt_1440|s
 src/appmodel.cpp               ^(test_p2_winrt_uwp_edge_1440|appmodel)\b
 src/kernelbase_appmodel_ext.cpp ^(test_p2_winrt_uwp_edge_1440|kernelbase_appmodel_547)\b
 tests/test_p2_winrt_uwp_edge_1440.c ^test_p2_winrt_uwp_edge_1440\b
+src/com_moniker.h              ^(test_p2_ole32_moniker_1440|com_conformance_586|comrt|marshal)\b
+src/com_runtime.cpp            ^test_p2_ole32_moniker_1440\b
+src/ole32_ext.cpp              ^test_p2_ole32_moniker_1440\b
+src/ole32_moniker.cpp          ^test_p2_ole32_moniker_1440\b
+tests/test_p2_ole32_moniker_1440.c ^test_p2_ole32_moniker_1440\b

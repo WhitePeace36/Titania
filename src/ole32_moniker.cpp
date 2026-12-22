@@ -39,7 +39,6 @@ TT_GUID(IID_IPersistStream, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 
 TT_GUID(IID_IPersistFile, 0x0000010b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IOleItemContainer, 0x0000011c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumMoniker_, 0x00000102, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_IROTData, 0xf29f6bc0, 0x5021, 0x11ce, 0xaa, 0x15, 0x00, 0x00, 0x69, 0x01, 0x29, 0x3f);
 TT_GUID(IID_IMarshal_m, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_NULL_, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
 /* private: answered only by Titania's monikers, so their fields are read only from our own objects */
@@ -71,9 +70,6 @@ struct IOleItemContainer : tt::IUnknown {
     virtual HRESULT WINAPI GetObject(WCHAR *item, DWORD speed, IBindCtx *, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI GetObjectStorage(WCHAR *item, IBindCtx *, const GUID &iid, void **out) = 0;
     virtual HRESULT WINAPI IsRunning(WCHAR *item) = 0;
-};
-struct IROTData_m : tt::IUnknown {
-    virtual HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) = 0;
 };
 struct IMarshal_m : tt::IUnknown {
     virtual HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *cid) = 0;
@@ -226,7 +222,7 @@ static __thread int moniker_cp_depth = 0;
 
 template <class D> class MonikerBase : public IMoniker {
     LONG refs_ = 1;
-    struct ROTData final : IROTData_m {
+    struct ROTData final : IROTData {
         MonikerBase *owner;
         explicit ROTData(MonikerBase *o) : owner(o) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner->QueryInterface(iid, out); }
@@ -259,14 +255,14 @@ public:
         auto &lm = MonikerLiveMap<D>::instance();
         D *self = static_cast<D *>(this);
         lm.add(static_cast<IMoniker *>(this), self);
-        lm.add(static_cast<IROTData_m *>(&rot_), self);
+        lm.add(static_cast<IROTData *>(&rot_), self);
         lm.add(static_cast<IMarshal_m *>(&marshal_), self);
     }
     void unpublish()
     {
         auto &lm = MonikerLiveMap<D>::instance();
         lm.remove(static_cast<IMoniker *>(this));
-        lm.remove(static_cast<IROTData_m *>(&rot_));
+        lm.remove(static_cast<IROTData *>(&rot_));
         lm.remove(static_cast<IMarshal_m *>(&marshal_));
     }
     ~MonikerBase()
@@ -318,7 +314,7 @@ public:
         if (*piid == IID_IUnknown || *piid == IID_IMoniker || *piid == IID_IPersistStream || *piid == D::cls()) {   /* its own CLSID: how Windows' monikers know each other */
             this->AddRef(); *out = static_cast<IMoniker *>(this); return S_OK;
         }
-        if (*piid == IID_IROTData) { this->AddRef(); *out = static_cast<IROTData_m *>(&rot_); return S_OK; }
+        if (*piid == IID_IROTData) { this->AddRef(); *out = static_cast<IROTData *>(&rot_); return S_OK; }
         if (*piid == IID_IMarshal_m) { this->AddRef(); *out = static_cast<IMarshal_m *>(&marshal_); return S_OK; }
         return E_NOINTERFACE;
     }
@@ -1130,7 +1126,7 @@ public:
         if (tt_probe_com_iface(left, 3, true)) { tt::AppCall app; left->Release(); }
         if (hr >= 0) hr = cgmsm(&s2, &IID_IMoniker, parts.back(), ctx, pvctx, flags);
         if (hr >= 0) {
-            uint64_t total = (uint64_t)s1 + (uint64_t)s2 + 96ull;
+            uint64_t total = (uint64_t)s1 + (uint64_t)s2 + 16ull;
             if (total > 0xFFFFFFFFull) return E_OUTOFMEMORY;
             *sz = (DWORD)total;
         }
@@ -1526,7 +1522,7 @@ public:
         ULONG pos = sizeof(GUID);
         for (IMoniker *m : parts) {
             if (!tt_probe_com_iface(m, 3, true)) { *got = 0; return E_INVALIDARG; }
-            IROTData_m *rd = nullptr;
+            IROTData *rd = nullptr;
             HRESULT qhr = E_NOINTERFACE;
             { tt::AppCall app; qhr = m->QueryInterface(IID_IROTData, (void **)&rd); }
             if (qhr < 0 || !rd) { *got = 0; return E_NOTIMPL; }
@@ -1978,34 +1974,36 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     ustr s = wz(name);
     if (s.size() > 6 && s[5] == u':' && (s[0] | 32) == u'c' && (s[1] | 32) == u'l' && (s[2] | 32) == u's' && (s[3] | 32) == u'i' && (s[4] | 32) == u'd')
         return tt_class_moniker_parse(s, eaten, out);
-    /* ProgID prefix: at least 2 characters of [A-Za-z0-9._-] followed by ':' (excludes drive letters like "C:\...") */
-    size_t colon = s.find(u':');
-    if (colon >= 2 && colon != ustr::npos) {
+    /* ProgID prefix: "@ProgID[:...]" or "ProgID:..." (ProgID >= 2 chars of [A-Za-z0-9._-], excludes drive letters like "C:\...") */
+    bool has_at = (!s.empty() && s[0] == u'@');
+    size_t pstart = has_at ? 1 : 0;
+    size_t colon = s.find(u':', pstart);
+    size_t pend = (colon != ustr::npos) ? colon : (has_at ? s.size() : ustr::npos);
+    if (pend != ustr::npos && pend - pstart >= 2) {
         bool progid_ok = true;
-        for (size_t i = 0; i < colon; i++) {
+        for (size_t i = pstart; i < pend; i++) {
             char16_t c = s[i];
             if (!((c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || (c >= u'0' && c <= u'9') || c == u'.' || c == u'_' || c == u'-')) {
                 progid_ok = false; break;
             }
         }
         if (progid_ok) {
-            ustr prefix = s.substr(0, colon);
+            ustr prefix = s.substr(pstart, pend - pstart);
             GUID clsid = {};
             typedef HRESULT (WINAPI *cfp_t)(const WCHAR *, GUID *);
             if (api<cfp_t>("ole32", "CLSIDFromProgID")((const WCHAR *)prefix.c_str(), &clsid) == S_OK) {
                 IParseDisplayName *pdn = nullptr;
-                typedef HRESULT (WINAPI *cgco_t)(const GUID &, DWORD, void *, const GUID &, void **);
-                typedef HRESULT (WINAPI *cci_t)(const GUID &, void *, DWORD, const GUID &, void **);
-                HRESULT hr = api<cgco_t>("ole32", "CoGetClassObject")(clsid, 0x17, nullptr, IID_IParseDisplayName, (void **)&pdn);
+                typedef HRESULT (WINAPI *cgco_t)(const GUID *, DWORD, void *, const GUID *, void **);
+                typedef HRESULT (WINAPI *cci_t)(const GUID *, void *, DWORD, const GUID *, void **);
+                HRESULT hr = api<cgco_t>("ole32", "CoGetClassObject")(&clsid, 0x17, nullptr, &IID_IParseDisplayName, (void **)&pdn);
                 if (hr < 0 || !pdn)
-                    hr = api<cci_t>("ole32", "CoCreateInstance")(clsid, nullptr, 0x17, IID_IParseDisplayName, (void **)&pdn);
+                    hr = api<cci_t>("ole32", "CoCreateInstance")(&clsid, nullptr, 0x17, &IID_IParseDisplayName, (void **)&pdn);
                 if (hr >= 0 && pdn) {
                     if (!tt_probe_com_iface(pdn, 4, true)) { if (tt_probe_com_iface(pdn, 3, true)) { tt::AppCall app; pdn->Release(); } return E_INVALIDARG; }
                     { tt::AppCall app; hr = pdn->ParseDisplayName(bc, (WCHAR *)name, eaten, out); pdn->Release(); }
                     return hr;
                 }
             }
-            return MK_E_SYNTAX;
         }
     }
     size_t k = s.find(u'!');

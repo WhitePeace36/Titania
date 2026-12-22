@@ -379,7 +379,6 @@ struct MedBox {
 
 /* ================================================================== ClassMoniker */
 
-struct IROTData : tt::IUnknown { virtual HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) = 0; };
 class ClassMoniker final : public IMoniker, public IROTData {
     class MarshalTearOff final : public IMarshal_e {
         ClassMoniker *owner_;
@@ -489,27 +488,31 @@ public:
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override { if (!sz) return E_POINTER; *sz = sizeof(GUID) + 4 + data_bytes(); return S_OK; }
     HRESULT WINAPI BindToObject(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (!bc || !tt_probe_com_iface(bc, 8, true)) return E_INVALIDARG;
+        GUID want = *piid;
+        GUID cls = clsid_;
+        AddRef();
         DWORD ctx = 23; /* CLSCTX_ALL */
         BIND_OPTS3 bo = {};
         bo.cbStruct = sizeof(BIND_OPTS3);
         HRESULT bhr = E_FAIL;
         { tt::AppCall app; bhr = bc->GetBindOptions(&bo); }
         if (bhr >= 0 && bo.dwClassContext) ctx = bo.dwClassContext;
+        HRESULT hr = MK_E_NOTBINDABLE_;
         if (!left) {
-            return api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject")(
-                &clsid_, ctx, nullptr, &iid, out);
+            hr = api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject")(
+                &cls, ctx, nullptr, &want, out);
         }
-        return MK_E_NOTBINDABLE_;
+        Release();
+        return hr;
     }
-    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *, const GUID &, void **out) override
+    HRESULT WINAPI BindToStorage(IBindCtx *bc, IMoniker *left, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        if (!bc) return E_INVALIDARG;
-        return E_UNEXPECTED_;
+        return BindToObject(bc, left, iid, out);
     }
     HRESULT WINAPI Reduce(IBindCtx *, DWORD, IMoniker **, IMoniker **out) override
     {

@@ -80,4 +80,8 @@ TT_GUID(IID_IParseDisplayName, 0x0000011a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x0
 struct IParseDisplayName : tt::IUnknown {
     virtual HRESULT WINAPI ParseDisplayName(IBindCtx *bc, WCHAR *name, ULONG *eaten, IMoniker **out) = 0;
 };
+TT_GUID(IID_IROTData, 0xf29f6bc0, 0x5021, 0x11ce, 0xaa, 0x15, 0x00, 0x00, 0x69, 0x01, 0x29, 0x3f);
+struct IROTData : tt::IUnknown {
+    virtual HRESULT WINAPI GetComparisonData(BYTE *data, ULONG max, ULONG *got) = 0;
+};
 }
