@@ -3543,6 +3543,7 @@ run "test_ww_dup_access_1440 (Wuthering Waves / Chromium WebView2 ObDuplicateObj
 run "test_perf_storm_seh_vm_1440 (Wave 1440: Performance Storm Benchmark Suite 1 — SEH/VEH & Virtual Memory 1T/8T)" "TEST_PERF_STORM_SEH_VM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_seh_vm_1440.exe
 run "test_perf_storm_sync_ipc_1440 (Perf Storm Suite 2: sync, wait, WFMO64, SRW/CS, IOCP, handle dup/close, NtQueryInfo & clocks 1T/8T)" "TEST_PERF_STORM_SYNC_IPC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_sync_ipc_1440.exe
 run "test_perf_storm_loader_io_1440 (Performance Storm Suite 3: Loader, Heap, Filesystem, Registry, Winsock & TLS/FLS 1T/8T)" "TEST_PERF_STORM_LOADER_IO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_loader_io_1440.exe
+run "test_perf_storm_ui_com_1440 (Wave 1440 Performance Storm Suite 4: User32, GDI & COM 1T/8T latency & scaling)" "TEST_PERF_STORM_UI_COM_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_perf_storm_ui_com_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

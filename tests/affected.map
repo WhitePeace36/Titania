@@ -8645,3 +8645,16 @@ src/registry.cpp               ^test_perf_storm_loader_io_1440\b
 src/ws2_32.cpp                 ^test_perf_storm_loader_io_1440\b
 src/ws2_32_sock.cpp            ^test_perf_storm_loader_io_1440\b
 tests/test_perf_storm_loader_io_1440.c ^test_perf_storm_loader_io_1440\b
+src/user32_msg.cpp             ^test_perf_storm_ui_com_1440\b
+src/user32_events.cpp          ^test_perf_storm_ui_com_1440\b
+src/user32_window.cpp          ^test_perf_storm_ui_com_1440\b
+src/user32_geom.cpp            ^test_perf_storm_ui_com_1440\b
+src/user32_input.cpp           ^test_perf_storm_ui_com_1440\b
+src/user32_misc.cpp            ^test_perf_storm_ui_com_1440\b
+src/gdi.cpp                    ^test_perf_storm_ui_com_1440\b
+src/gdi_dc.cpp                 ^test_perf_storm_ui_com_1440\b
+src/gdi_blit.cpp               ^test_perf_storm_ui_com_1440\b
+src/com_runtime.cpp            ^test_perf_storm_ui_com_1440\b
+src/ole32_git.cpp              ^test_perf_storm_ui_com_1440\b
+src/ole32_storage.cpp          ^test_perf_storm_ui_com_1440\b
+tests/test_perf_storm_ui_com_1440.c ^test_perf_storm_ui_com_1440\b
