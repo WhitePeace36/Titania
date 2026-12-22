@@ -904,6 +904,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         w->style = (w->style & ~WS_CHILD) | WS_POPUP;
         w->parent = NULL; w->owner = owner;
         w->zorder = --zorder_top;
+        zlist_sync_locked(w);
         pthread_mutex_unlock(&win_lock);
         w->wl_popup = true;
         __atomic_store_n(&w->wl, tt_wl_create_popup(w, o->wl, true), __ATOMIC_RELEASE);
@@ -920,6 +921,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         w->style = (w->style & ~WS_POPUP) | WS_CHILD;
         w->parent = owner; w->owner = NULL;
         w->zorder = ++zorder_bottom;
+        zlist_sync_locked(w);
         pthread_mutex_unlock(&win_lock);
     }
     return true;

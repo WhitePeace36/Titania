@@ -513,6 +513,7 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
         return TRUE;
     }
     if (!vis) {
+        w->erase_pending = false;
         u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0020 | 0x0400 /* RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME */);
         u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
         auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");

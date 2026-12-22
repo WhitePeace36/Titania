@@ -480,7 +480,9 @@ static void test_reentrant_destroy_uaf(void)
     destroy_in_idle_dlg = NULL; destroy_in_idle_seen = 0;
     DialogBoxIndirectParamW(inst, build_template(0), owner, stay_open_dlg, 0);
     CHECK(destroy_in_idle_seen == 1 && destroy_in_idle_dlg != NULL && !IsWindow(destroy_in_idle_dlg));
-    CHECK(IsWindowEnabled(owner));
+    /* Win11 26100 (user32:win:5765): destroying modal dialog without EndDialog leaves owner disabled */
+    CHECK(!IsWindowEnabled(owner));
+    EnableWindow(owner, TRUE);
     /* Topic 402: EndDialog + DestroyWindow inside modal WM_COMMAND and WM_INITDIALOG (and M1: single WM_ENABLE(TRUE)) */
     end_destroy_cmd_seen = 0; owner_enable_true_count = 0;
     CHECK(DialogBoxIndirectParamW(inst, build_template(0), owner, end_and_destroy_cmd_dlg, 0) == 42);
@@ -596,7 +598,9 @@ int main(int argc, char **argv)
         CHECK(en_destroy_seen == 1 && !IsWindow(en_dlg_hwnd) && IsWindowEnabled(eo));
         en_dlg_hwnd = NULL; en_destroy_seen = 0;
         DialogBoxIndirectParamW(inst, build_template(0), eo, en_dlg_proc, 2);
-        CHECK(en_destroy_seen == 1 && !IsWindow(en_dlg_hwnd) && IsWindowEnabled(eo));
+        /* Win11 26100 (user32:win:5758): exiting modal loop via WM_QUIT without EndDialog leaves owner disabled */
+        CHECK(en_destroy_seen == 0 && !IsWindow(en_dlg_hwnd) && !IsWindowEnabled(eo));
+        EnableWindow(eo, TRUE);
         MSG qm;
         while (PeekMessageW(&qm, NULL, 0, 0, PM_REMOVE)) {}   /* consume re-posted WM_QUIT */
         DestroyWindow(eo);

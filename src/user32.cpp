@@ -268,6 +268,10 @@ bool tt_user32::queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bo
         uint8_t org = (uint8_t)(in_send_input ? IMO_INJECTED_ : (sys_mm ? IMO_SYSTEM_ : IMO_HARDWARE_));
         input_src = input_src_pack(dev, org);
     }
+    if (qs == QS_KEY_ && (m == WM_KEYDOWN || m == WM_KEYUP) &&
+        !__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) && h && h == __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE)) {
+        m = (m == WM_KEYDOWN) ? 0x0104u /* WM_SYSKEYDOWN */ : 0x0105u /* WM_SYSKEYUP */;
+    }
     if (qs == QS_KEY_ && (m == WM_KEYDOWN || m == 0x0104 /* WM_SYSKEYDOWN */ || m == WM_KEYUP || m == 0x0105 /* WM_SYSKEYUP */)) {
         /* Target thread updates sync_keys when PeekMessage/GetMessage dequeues the key message,
          * so suppress lazy async-pull in GetKeyState until then (Windows sync vs async key state). */

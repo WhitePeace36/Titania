@@ -812,11 +812,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
     if (NotifyWinEvent_ && is_window(h)) NotifyWinEvent_(0x0011 /* EVENT_SYSTEM_DIALOGEND */, h, 0, 0);
     INT_PTR r = d->ended ? d->result : (quit_exit ? 1 : 0);
-    if (d->owner_disabled) {
-        HWND reenable = d->owner;
-        d->owner_disabled = false;
-        if (reenable && is_window(reenable)) enable_window(reenable, true);
-    }
+    /* Win11: only EndDialog (and creation failure bail()) re-enable the owner; WM_QUIT / DestroyWindow leave it disabled. */
     if (is_window(h)) destroy_window(h);
     return r;
 }

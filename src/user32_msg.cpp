@@ -194,8 +194,10 @@ static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *
     NTSTATUS pst = 0;
     if (r && !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     LRESULT x;
-    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
-    if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) {
+    /* Win11: uTimeout == 0 means infinite; negative signed 32-bit values (>= 0x80000000) time out immediately. */
+    UINT eff_t = (t == 0) ? XM_NO_TIMEOUT : ((int32_t)t < 0) ? 0u : t;
+    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, eff_t); if (r) *r = 0; return TRUE; }
+    if (!send_message_ex(h, m, w, l, from ? from : 2, f, eff_t, &x)) {
         if (r && tt_get_last_error() == ERROR_INVALID_WINDOW_HANDLE) *r = 0;
         return FALSE;
     }
@@ -609,14 +611,6 @@ static void msg_src_stash(const MSG *m, uint16_t src)
         if (e.src && msg_src_match(e, m)) { e.src = src; return; }
     }
     if (src) msg_src_stashes[msg_src_stash_next++ & 7] = { m->hwnd, m->message, m->wParam, m->lParam, m->time, src };
-}
-static uint16_t msg_src_peek(const MSG *m)
-{
-    for (unsigned k = 1; k <= 8; k++) {
-        const msg_src_stash_ent &e = msg_src_stashes[(msg_src_stash_next - k) & 7];
-        if (e.src && msg_src_match(e, m)) return e.src;
-    }
-    return 0;
 }
 static uint16_t msg_src_take(const MSG *m)
 {
@@ -1649,9 +1643,8 @@ static WINAPI __attribute__((noinline, cold)) BOOL translate_keydown_slow(const 
     UINT msg = dead ? (sys ? 0x0107 /* WM_SYSDEADCHAR */ : 0x0103 /* WM_DEADCHAR */) : (sys ? WM_SYSCHAR : WM_CHAR);
     LPARAM lp = m->lParam & ~((LPARAM)1 << 31);
     if (n > 0) {
-        uint16_t src = msg_src_peek(m);
         tt_window *w = tt_window_get(m->hwnd);
-        if (w) post_chars(w, msg, c, n, lp, src);   /* an ANSI window: the ANSI code page */
+        if (w) post_chars(w, msg, c, n, lp, 0);   /* Win11: WM_CHAR/WM_SYSCHAR/WM_*DEADCHAR report IMDT_UNAVAILABLE/IMO_UNAVAILABLE */
         else for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], lp);
     }
     return TRUE;

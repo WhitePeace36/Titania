@@ -357,6 +357,8 @@ static void test_capture_deactivation(void)
     ShowWindow(h1, SW_SHOW);
     ShowWindow(h2, SW_SHOW);
 
+    /* Win11 (user32:win:4316,4319): same-queue SetActiveWindow(h2) preserves capture;
+     * deactivating to NULL releases capture with WM_CAPTURECHANGED before WA_INACTIVE. */
     SetActiveWindow(h1);
     SetCapture(h1);
     CHECK(GetCapture() == h1, "SetCapture(h1)");
@@ -364,18 +366,25 @@ static void test_capture_deactivation(void)
     g_cap_changed_hwnd = NULL;
     g_cap_changed_new = (HWND)(uintptr_t)0xdead;
     SetActiveWindow(h2);
-    CHECK(GetCapture() == NULL, "capture released on SetActiveWindow(h2), got %p", GetCapture());
+    CHECK(GetCapture() == h1 && g_cap_changed_seq == 0,
+          "same-queue SetActiveWindow(h2) must preserve capture (got %p seq=%d)", GetCapture(), g_cap_changed_seq);
+    g_cap_seq = g_cap_changed_seq = g_inact_seq = 0;
+    SetActiveWindow(NULL);
+    CHECK(GetCapture() == NULL, "capture released on SetActiveWindow(NULL), got %p", GetCapture());
     CHECK(g_cap_changed_hwnd == h1 && g_cap_changed_new == NULL, "WM_CAPTURECHANGED on h1 got hwnd=%p lp=%p", g_cap_changed_hwnd, g_cap_changed_new);
     CHECK(g_cap_changed_seq > 0 && (g_inact_seq == 0 || g_cap_changed_seq < g_inact_seq), "WM_CAPTURECHANGED before WA_INACTIVE");
 
-    /* Child window capture also released when parent top-level deactivates */
+    /* Child window capture preserved on same-queue switch and released when deactivating to NULL */
     SetActiveWindow(h1);
     SetCapture(ch);
     CHECK(GetCapture() == ch, "SetCapture(ch)");
+    g_cap_seq = g_cap_changed_seq = g_inact_seq = 0;
     g_cap_changed_hwnd = NULL;
     g_cap_changed_new = (HWND)(uintptr_t)0xdead;
     SetActiveWindow(h2);
-    CHECK(GetCapture() == NULL, "child capture released on parent deactivation");
+    CHECK(GetCapture() == ch && g_cap_changed_seq == 0, "same-queue SetActiveWindow(h2) preserves child capture");
+    SetActiveWindow(NULL);
+    CHECK(GetCapture() == NULL, "child capture released on deactivation");
     CHECK(g_cap_changed_hwnd == ch && g_cap_changed_new == NULL, "WM_CAPTURECHANGED delivered to child");
 
     DestroyWindow(h2);

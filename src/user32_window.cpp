@@ -147,7 +147,7 @@ static void zlist_detach_children_locked(tt_window *w)
     }
     w->first_child = w->last_child = nullptr;
 }
-static void zlist_sync_locked(tt_window *w)
+void tt_user32::zlist_sync_locked(tt_window *w)
 {
     if (!w || !w->zlist_kind) return;
     tt_window **first = nullptr, **last = nullptr, *zp = nullptr; uint8_t kind = 0;
@@ -277,7 +277,7 @@ static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = N
     tt_wev_send(pids, q);
 }
 void tt_user32::window_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, 0 /* OBJID_WINDOW */, 0 /* CHILDID_SELF */, w->thread); }
-void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, -4 /* OBJID_CLIENT */, 0 /* CHILDID_SELF */, w->thread); }
+void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w ? w->hwnd : NULL, -4 /* OBJID_CLIENT */, 0 /* CHILDID_SELF */, w ? w->thread : tt_ensure_thread()); }
 /* the foreground window changes (GetForegroundWindow): EVENT_SYSTEM_FOREGROUND for a new one */
 void tt_user32::set_active(tt_window *w)
 {
@@ -966,7 +966,7 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         upd_add(w, rgn, f & RDW_ERASE_);
         if ((f & RDW_FRAME_) && !upd_has_client_dirty(w) && !w->internal_paint &&
             client_w(w) > 0 && client_h(w) > 0 &&
-            (!rgn || !pixman_region32_not_empty((pixman_region32_t *)rgn))) {
+            (!rgn || pixman_region32_not_empty(&win))) {
             w->ncpaint_dirty = true;
             upd_changed(w);
         }
@@ -1250,11 +1250,12 @@ static void send_destroy(tt_window *w)
     w->destroy_sent = true;
     HWND h = w->hwnd;
     tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
-    call_wndproc(w, WM_DESTROY, 0, 0);
+    if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_DESTROY, 0, 0);
+    else send_message(h, WM_DESTROY, 0, 0);
     std::vector<HWND> kids;        /* (the walk does not survive program code) */
     pthread_mutex_lock(&win_lock);
     for (tt_window *c = w->first_child; c; c = c->next_sib)
-        if (!c->destroyed && c->parent == h && (!c->thread || c->thread == w->thread)) kids.push_back(c->hwnd);
+        if (!c->destroyed && c->parent == h) kids.push_back(c->hwnd);
     pthread_mutex_unlock(&win_lock);
     for (HWND k : kids) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
 }
@@ -1262,7 +1263,8 @@ static void send_destroy(tt_window *w)
  * code, and a window may be created meanwhile (another thread, a WM_DESTROY handler) behind a node the walk
  * stands on: walk again until a pass destroys nothing (review F7). A child whose destruction a CBT hook vetoes
  * counts as nothing, so the passes end. */
-static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true)
+static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true,
+                             std::vector<std::pair<tt_thread *, HWND>> *deferred_cross = nullptr)
 {
     tt_thread *me = tt_ensure_thread();
     HWND desk = tt_GetDesktopWindow();
@@ -1297,7 +1299,10 @@ static void destroy_children(HWND h, bool owned_only, bool destroy_owned = true)
             tt_window *c = tt_window_get(ch);
             if (!c || c->destroyed || c->destroying) continue;
             if (c->thread && c->thread != me) {
-                if (cross_queued.insert(ch).second) destroy_on_thread(c->thread, ch);
+                if (cross_queued.insert(ch).second) {
+                    if (deferred_cross) deferred_cross->push_back({ c->thread, ch });
+                    else destroy_on_thread(c->thread, ch);
+                }
                 continue;
             }
             tt_DestroyWindow(ch);
@@ -1427,6 +1432,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
                  * the child's thread next pumps messages (Win11 user32:win:867,990; user32_585). */
                 c->visible = false;
                 __atomic_and_fetch(&c->style, ~(DWORD)WS_VISIBLE, __ATOMIC_RELEASE);
+                c->destroy_sent = true;   /* Win11: thread exit sends WM_NCDESTROY (no WM_DESTROY) to cross-thread children */
                 xdestroy.push_back({ c->thread, c->hwnd });
             } else if (top_owner && c->owner == h && (!c->parent || c->parent == desk)) {
                 xdestroy.push_back({ c->thread, c->hwnd });
@@ -1442,9 +1448,11 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
         send_destroy(w);
     }
     if (messages) {
-        destroy_children(h, false, top_owner);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
+        std::vector<std::pair<tt_thread *, HWND>> cross_ncdestroy;
+        destroy_children(h, false, top_owner, &cross_ncdestroy);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
         __atomic_store_n(&w->ncdestroying, true, __ATOMIC_RELEASE);
         call_wndproc(w, WM_NCDESTROY, 0, 0);
+        for (auto &o : cross_ncdestroy) destroy_on_thread(o.first, o.second);
     }
     bool uncover = was_vis && (tt_is_child(w));
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
@@ -1797,7 +1805,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         bool no_act = tt_is_child(w) || cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 8 /* SW_SHOWNA */ ||
                       (show && (w->overlay || w->wl_popup || w->message_only || (w->exstyle & 0x08000000u) || (w->style & WS_DISABLED)));
         if (no_act) sf |= SWP_NOACTIVATE;
-        if (!show || tt_is_child(w) || cmd == 4 || cmd == 8) sf |= SWP_NOZORDER;
+        if (!show || tt_is_child(w) || cmd == 4) sf |= SWP_NOZORDER;
         if (!show && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != h) sf |= SWP_NOACTIVATE;
         if (show == was) {   /* SW_SHOWNA on already visible window: WM_WINDOWPOSCHANGING only */
             WINDOWPOS p = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, sf };
@@ -1895,6 +1903,14 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (no_act) sf |= SWP_NOACTIVATE;
     if (new_min && (tt_is_child(w) || no_act)) sf |= SWP_NOZORDER;
 
+    if (was_min && !new_min && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+        send(WM_NCACTIVATE, TRUE, 0);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+        WINDOWPOS pre_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, SWP_NOSIZE | SWP_NOMOVE };
+        send(WM_WINDOWPOSCHANGING, 0, (LPARAM)&pre_wp);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    }
+
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, target.left, target.top, target.right - target.left, target.bottom - target.top, sf, false, false);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
 
@@ -1919,6 +1935,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             }
             if (owned_active) {
                 if (cmd == SW_MINIMIZE || cmd == 7 || cmd == 11) {
+                    if (!(w->exstyle & 0x8u)) set_zorder(w, (HWND)1 /* HWND_BOTTOM */, false, nullptr);
                     tt_window *next_w = next_active_zorder(w, true, true);
                     if (next_w && !next_w->destroyed) set_zorder(next_w, (HWND)0 /* HWND_TOP */, false, nullptr);
                     activate_change(next_w);
@@ -2050,26 +2067,17 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     if (was != now) {
         w->enabled = now;
         if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;
-        window_event(0x800Au /* EVENT_OBJECT_STATECHANGE */, w);
-        if (!(w = tt_window_get(h)) || w->destroyed) return !was;
         if (!now) {
             HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
             if (cur_focus == h) {
                 tt_window *fw = tt_window_get(cur_focus);
-                if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid)) {
+                if (fw && fw->thread && same_input_queue((DWORD)tt_ensure_thread()->tid, (DWORD)fw->thread->tid))
                     tt_SetFocus(nullptr);
-                } else {
-                    HWND expected = cur_focus;
-                    if (__atomic_compare_exchange_n(&focus_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                        if (!fw) tt_xembed_take_focus(cur_focus);
-                        if (HWND oe = embed_root(fw)) tt_xembed_focus(oe, NULL, false);
-                        if (fw && !fw->destroyed) send_notify(cur_focus, WM_KILLFOCUS, 0, 0);
-                        tt_imm_focus_changed(fw ? cur_focus : NULL, NULL);
-                    }
-                }
             }
             if (!(w = tt_window_get(h)) || w->destroyed) return !was;
         }
+        window_event(0x800Au /* EVENT_OBJECT_STATECHANGE */, w);
+        if (!(w = tt_window_get(h)) || w->destroyed) return !was;
         tt_SendMessageW(h, 0x000A /* WM_ENABLE */, now, 0);
         tt_window *w2 = tt_window_get(h);
         tt_wlhints_enabled_changed(w2);
@@ -2542,12 +2550,27 @@ static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notifi
         place_owned_above_locked(owned[i], notified, depth + 1);
     }
 }
+static tt_window *owner_chain_root_locked(tt_window *w)
+{
+    tt_window *cur = w;
+    for (int d = 0; cur && d < 32 && cur->owner; d++) {
+        tt_window *ow = tt_window_get(cur->owner);
+        for (int k = 0; ow && ow->parent && k < 64; k++) ow = tt_window_get(ow->parent);
+        if (!ow || ow == cur || ow->destroyed) break;
+        cur = ow;
+    }
+    return cur;
+}
 static tt_window *lowest_topmost_locked(tt_window *skip)
 {
+    tt_window *skip_root = skip ? owner_chain_root_locked(skip) : nullptr;
     tt_window *best = NULL;
     for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
         if (c == skip || c->destroyed || c->parent || tt_is_child(c) || c->message_only) continue;
-        if (!(c->exstyle & 0x8u) && !promoted_owners.count(c->hwnd)) continue;
+        if (!(c->exstyle & 0x8u)) {
+            if (!promoted_owners.count(c->hwnd)) continue;
+            if (skip_root && owner_chain_root_locked(c) == skip_root) continue;
+        }
         best = c;
     }
     return best;
@@ -2569,6 +2592,26 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
     auto place_bottom = [&](tt_window *x) {
         x->zorder = ++zorder_bottom;
         if (x->zlist_kind) zlist_insert_back_locked(x);
+    };
+    auto collect_nontopmost_owners = [&](tt_window *x, std::vector<tt_window *> &owners) {
+        tt_window *cur = x;
+        for (int d = 0; d < 32 && cur->owner; d++) {
+            tt_window *ow = tt_window_get(cur->owner);
+            for (int k = 0; ow && ow->parent && k < 64; k++) ow = tt_window_get(ow->parent);
+            if (!ow || ow == cur || ow->destroyed || (ow->exstyle & 0x8u)) break;
+            owners.push_back(ow);
+            cur = ow;
+        }
+    };
+    auto raise_nontopmost_owners = [&](tt_window *x) {
+        if (no_owner_zorder || !x->owner) return;
+        std::vector<tt_window *> owners;
+        collect_nontopmost_owners(x, owners);
+        for (int i = (int)owners.size() - 1; i >= 0; i--) {
+            if (tt_window *lt = lowest_topmost_locked(owners[i])) insert_below_locked(owners[i], lt);
+            else place_top(owners[i]);
+            place_owned_above_locked(owners[i], nullptr);
+        }
     };
     if (toplevel && shell_h && w->hwnd == shell_h) {
         w->exstyle &= ~0x8u;
@@ -2630,6 +2673,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
     } else if (after == (HWND)0) {   /* HWND_TOP */
         if (toplevel) promoted_owners.erase(w->hwnd);
         if (toplevel && !(w->exstyle & 0x8u)) {
+            raise_nontopmost_owners(w);
             if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
             else place_top(w);
         } else {
@@ -2642,8 +2686,25 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             promoted_owners.erase(w->hwnd);
             if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
         }
-        place_bottom(w);
-        if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
+        if (toplevel && !no_owner_zorder && w->owner) {
+            std::vector<tt_window *> owners;
+            collect_nontopmost_owners(w, owners);
+            if (!owners.empty()) {
+                tt_window *base = owners.back();
+                place_bottom(base);
+                for (int i = (int)owners.size() - 2; i >= 0; i--) {
+                    insert_above_locked(owners[i], base);
+                    base = owners[i];
+                }
+                insert_above_locked(w, base);
+            } else {
+                place_bottom(w);
+            }
+            place_owned_above_locked(w, owned_notified);
+        } else {
+            place_bottom(w);
+            if (toplevel && !no_owner_zorder) place_owned_above_locked(w, owned_notified);
+        }
     } else if (tt_window *a = tt_window_get(after); a && a != w && a->parent == w->parent && (w->parent || a->message_only == w->message_only)) {
         if (toplevel) {
             bool a_tm = (a->exstyle & 0x8u) != 0;

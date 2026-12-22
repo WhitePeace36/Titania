@@ -515,6 +515,7 @@ static inline LONG_PTR extra_read(tt_window *w, int idx, size_t n)
     if (n == sizeof(LONG)) { LONG lv; memcpy(&lv, w->extra + idx, sizeof lv); return lv; }
     LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v); return v;
 }
+void zlist_sync_locked(tt_window *w);
 bool set_zorder(tt_window *w, HWND after, bool no_owner_zorder = false, std::vector<HWND> *owned_notified = nullptr);
 void activate_change(tt_window *nw, bool click_active = false);
 WINAPI BOOL set_window_pos_internal(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked = true);

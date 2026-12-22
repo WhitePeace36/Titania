@@ -7980,3 +7980,13 @@ src/kernel32_ext.cpp           ^test_wave_as_svc_prof_1439\b
 src/misc.cpp                   ^test_wave_as_svc_prof_1439\b
 gen/skeleton.txt               ^test_wave_as_svc_prof_1439\b
 tests/test_wave_as_svc_prof_1439.c ^test_wave_as_svc_prof_1439\b
+src/dialog.cpp                 ^test_wave_an_u32_win_msg_1439\b
+src/user32.cpp                 ^test_wave_an_u32_win_msg_1439\b
+src/user32_events.cpp          ^test_wave_an_u32_win_msg_1439\b
+src/user32_ext.cpp             ^test_wave_an_u32_win_msg_1439\b
+src/user32_geom.cpp            ^test_wave_an_u32_win_msg_1439\b
+src/user32_internal.h          ^test_wave_an_u32_win_msg_1439\b
+src/user32_msg.cpp             ^test_wave_an_u32_win_msg_1439\b
+src/user32_window.cpp          ^test_wave_an_u32_win_msg_1439\b
+src/user32_xlate.cpp           ^test_wave_an_u32_win_msg_1439\b
+tests/test_wave_an_u32_win_msg_1439.c ^test_wave_an_u32_win_msg_1439\b

@@ -436,11 +436,11 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     tt_thread *me = tt_ensure_thread();
     if (!w->thread || w->thread == me) {
         uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-        if (from) { cur_input_src_device = 0; cur_input_src_origin = 0; }
+        cur_input_src_device = 0; cur_input_src_origin = 0;
         if (from && __builtin_expect(sent_hooked(), 0)) *res = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
         else if (from && __builtin_expect(xlate_msg(m), 0)) *res = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
         else *res = call_wndproc(w, m, wp, lp);
-        if (from) { cur_input_src_device = pd; cur_input_src_origin = po; }
+        cur_input_src_device = pd; cur_input_src_origin = po;
         return true;
     }
     if ((flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
@@ -521,12 +521,12 @@ WINAPI LRESULT tt_user32::send_message_from(HWND h, UINT m, WPARAM wp, LPARAM lp
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w && w->thread == tt_ensure_thread(), 1)) {   /* the fast path: no change since the translation came */
         uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
-        if (from) { cur_input_src_device = 0; cur_input_src_origin = 0; }
+        cur_input_src_device = 0; cur_input_src_origin = 0;
         LRESULT r;
         if (from && __builtin_expect(sent_hooked(), 0)) r = call_wndproc_hooked(w, m, wp, lp, from, MAP_SEND, true);
         else if (from && __builtin_expect(xlate_msg(m), 0)) r = call_wndproc_from(w, m, wp, lp, from == 2, MAP_SEND);
         else r = call_wndproc(w, m, wp, lp);
-        if (from) { cur_input_src_device = pd; cur_input_src_origin = po; }
+        cur_input_src_device = pd; cur_input_src_origin = po;
         return r;
     }
     /* cross-thread or another process: queued to the owner, waited for (our own sent messages handled meanwhile).
@@ -614,12 +614,15 @@ void tt_user32::process_sent(struct tt_msgq *q)
         if (!s) return;
         if (s->kind == SENT_REPLY) { if (s->cb) s->cb(s->hwnd, s->msg, s->cb_data, s->result); free(s); continue; }
         if (s->kind == SENT_WINEVENT) { wev_run(s); sent_free_unwaited(s); continue; }   /* (its window may be gone: EVENT_OBJECT_DESTROY) */
-        /* a sender that gave up (timeout): Windows still runs the message. Not one of this process
-         * whose parameters point at memory: the sender's buffers may be gone (another process's are
-         * copies in s) */
-        if (s->kind == SENT_WAIT && s->sender && pointer_message(s->msg, s->w, s->l)) {
-            int z = 0;   /* claim it (5: running) first: a sender past its timeout then waits instead of returning */
-            if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s); continue; }   /* 2: abandoned */
+        /* Win11: if a SendMessageTimeout sender already timed out before the receiver starts the message,
+         * drop it without calling WndProc (pointer messages also claim done=5 so buffers stay alive once started). */
+        if (s->kind == SENT_WAIT && s->sender) {
+            if (pointer_message(s->msg, s->w, s->l)) {
+                int z = 0;
+                if (!__atomic_compare_exchange_n(&s->done, &z, 5, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(s); continue; }
+            } else if (__atomic_load_n(&s->done, __ATOMIC_ACQUIRE) == 2) {
+                free(s); continue;
+            }
         }
         bool is_xproc = !s->sender && s->xsock != 0;
         tt_window *sw = tt_window_get(s->hwnd);
@@ -633,9 +636,12 @@ void tt_user32::process_sent(struct tt_msgq *q)
                           s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
             sent_frame frame = { s, ismex, false, active_sent_frame };
             active_sent_frame = &frame;
+            uint32_t pd = cur_input_src_device, po = cur_input_src_origin;
+            cur_input_src_device = 0; cur_input_src_origin = 0;
             LRESULT res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
                         : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)
                         : call_wndproc(sw, s->msg, s->w, s->l);
+            cur_input_src_device = pd; cur_input_src_origin = po;
             active_sent_frame = frame.prev;
             if (frame.replied) {
                 /* ReplyMessage already answered/queued/freed same-process s; for cross-process XM_SEND

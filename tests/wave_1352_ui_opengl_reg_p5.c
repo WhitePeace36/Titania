@@ -863,15 +863,17 @@ static void test_ui_part_b(void)
               "REG2-3: sync_queue_cursor_state did not apply worker thread cursor (got %p)", ci.hCursor);
     }
 
-    /* SIB5A-9: Cross-thread EnableWindow(FALSE) clears focus and delivers WM_KILLFOCUS to worker thread */
+    /* SIB5A-9: Win11 (user32:win:8477): cross-thread unattached EnableWindow(FALSE) disables wt.hwnd
+     * without clearing its thread's focus or sending WM_KILLFOCUS; same-thread EnableWindow(FALSE) clears focus. */
     wt.killfocus_seen = 0;
     wt.killfocus_enabled = TRUE;
     EnableWindow(wt.hwnd, FALSE);
-    /* Wait briefly for worker thread to process sent/notified WM_KILLFOCUS */
-    for (int i = 0; i < 50 && !wt.killfocus_seen; i++) Sleep(10);
-    CHECK(wt.killfocus_seen > 0 && !wt.killfocus_enabled,
-          "SIB5A-9: cross-thread EnableWindow(FALSE) killfocus_seen=%ld enabled=%d", wt.killfocus_seen, wt.killfocus_enabled);
+    Sleep(30);
+    CHECK(!IsWindowEnabled(wt.hwnd) && wt.killfocus_seen == 0,
+          "SIB5A-9: cross-thread unattached EnableWindow(FALSE) enabled=%d killfocus_seen=%ld",
+          IsWindowEnabled(wt.hwnd), wt.killfocus_seen);
     EnableWindow(wt.hwnd, TRUE);
+    CHECK(IsWindowEnabled(wt.hwnd), "SIB5A-9: EnableWindow(TRUE) re-enabled wt.hwnd");
 
     SetEvent(wt.done);
     WaitForSingleObject(hth, 5000);
