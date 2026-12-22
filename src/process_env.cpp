@@ -309,10 +309,10 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
-    /* Read CLOCK_REALTIME_COARSE AFTER fstat(dirfd): on coarse-only kernels fdst.st_ctim <= coarse_now,
-     * so ctim < coarse_now proves the next mutation lands on a strictly newer tick; on Linux 6.13+
-     * multi-grain timestamps ctim > coarse_now (within 50ms) proves fine nanosecond timestamps where
-     * fstat() sets I_CTIME_QUERIED so any later mutation strictly advances ctim. FAT32 (tv_nsec==0): 3s. */
+    /* Read CLOCK_REALTIME_COARSE AFTER fstat(dirfd): on whole-ms / 10ms FSes (exFAT, ms-rounded FUSE/SMB,
+     * coarse jiffy ticks) require a >= 50ms margin; on sub-ms nanosecond timestamps (including Linux 6.13+
+     * multi-grain fine clock where fstat sets I_CTIME_QUERIED), settle once earlier or within 10ms ahead.
+     * FAT32 (tv_nsec == 0): 3s. */
     struct timespec coarse_now;
     clock_gettime(CLOCK_REALTIME_COARSE, &coarse_now);
     bool settled = false;
@@ -321,14 +321,19 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             time_t dsec = coarse_now.tv_sec - fdst.st_ctim.tv_sec;
             settled = (coarse_now.tv_sec > fdst.st_ctim.tv_sec) &&
                       (dsec > 3 || (dsec == 3 && coarse_now.tv_nsec >= 0));
+        } else if (fdst.st_ctim.tv_nsec % 1000000L == 0) {
+            time_t dsec = coarse_now.tv_sec - fdst.st_ctim.tv_sec;
+            long dnsec = coarse_now.tv_nsec - fdst.st_ctim.tv_nsec;
+            settled = (coarse_now.tv_sec >= fdst.st_ctim.tv_sec) &&
+                      (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
         } else {
             bool earlier = (fdst.st_ctim.tv_sec < coarse_now.tv_sec) ||
                            (fdst.st_ctim.tv_sec == coarse_now.tv_sec && fdst.st_ctim.tv_nsec < coarse_now.tv_nsec);
             bool mg_fine = false;
-            if (!earlier && (fdst.st_ctim.tv_sec != coarse_now.tv_sec || fdst.st_ctim.tv_nsec != coarse_now.tv_nsec)) {
+            if (!earlier) {
                 int64_t diff_ns = ((int64_t)fdst.st_ctim.tv_sec - (int64_t)coarse_now.tv_sec) * 1000000000LL +
                                   ((int64_t)fdst.st_ctim.tv_nsec - (int64_t)coarse_now.tv_nsec);
-                mg_fine = (diff_ns > 0 && diff_ns <= 50000000LL);
+                mg_fine = (diff_ns > 0 && diff_ns <= 10000000LL);
             }
             settled = earlier || mg_fine;
         }
@@ -530,6 +535,7 @@ static char *resolve_ci_ex(const char *path, size_t keep, char *sbo_buf, size_t 
         if (out_state) *out_state = 1;
         return copy_path_sbo(path, strlen(path), sbo_buf, sbo_cap);
     }
+    int lerr = errno;
     size_t plen = strlen(path);
     /* Fast path: if only the final component is mismatched or missing, stat() the parent
      * directory once and resolve the leaf via the LRU cache instead of lstat()ing every ancestor. */
@@ -558,7 +564,7 @@ static char *resolve_ci_ex(const char *path, size_t keep, char *sbo_buf, size_t 
                     bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst, &settled_miss);
                     if (dir_buf != dir_stack) free(dir_buf);
                     if (!hit) {
-                        if (out_state && settled_miss) *out_state = -1;
+                        if (out_state && settled_miss && lerr == ENOENT) *out_state = -1;
                         return copy_path_sbo(path, plen, sbo_buf, sbo_cap);
                     }
                     size_t mlen = strlen(matched);

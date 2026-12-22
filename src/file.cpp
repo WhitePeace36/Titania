@@ -926,6 +926,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         int fd = open(up, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (of & O_NOFOLLOW));
         if (fd < 0 && (of & O_NOFOLLOW) && (errno == ELOOP || errno == ENOTDIR)) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
+        struct stat dfst{};
+        bool have_dfst = (fstat(fd, &dfst) == 0);
         std::string resolved;
         if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path_fd(fd);
         tt_object *o = !resolved.empty() ? (free(up), file_obj(fd, resolved.c_str())) : file_obj_own(fd, up);
@@ -937,7 +939,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         /* (a prefix folder's handle names the prefix link too: never the host folder behind it, e.g. $HOME/Videos) */
         if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
-        if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, &st)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
+        if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_dfst ? &dfst : nullptr)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
@@ -1008,8 +1010,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_win_err(e);
         return INVALID_HANDLE_VALUE;
     }
-    struct stat nst{};
-    bool have_st = existed && link != TT_LINK_DANGLING;
+    struct stat fst{};
+    bool have_fst = (fstat(fd, &fst) == 0);
     if (!existed) {
         DWORD dos = flags & tt_file::DOSATTRIB_STORED;
         const char *bn = strrchr(up, '/');
@@ -1024,7 +1026,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
-        if (!fstat(fd, &nst)) { tt_reparse_raw_del(nst.st_dev, nst.st_ino); st = nst; have_st = true; }
+        if (have_fst) tt_reparse_raw_del(fst.st_dev, fst.st_ino);
         tt_ci_cache_invalidate_dir(up);
     }
     bool defer_canon = !(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE && tt_prefix && *tt_prefix;
@@ -1033,17 +1035,17 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     if (defer_canon) o->u.file.path_raw = 1;
     o->u.file.access = rights;
-    if (have_st && S_ISREG(st.st_mode)) o->u.file.waits = 2u;   /* regular file: sync_waits never needs fstat on first ReadFile */
+    if (have_fst && S_ISREG(fst.st_mode)) o->u.file.waits = 2u;   /* regular file: sync_waits never needs fstat on first ReadFile */
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
-    if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_st ? &st : nullptr)) {
+    if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_fst ? &fst : nullptr)) {
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
         tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
-    struct stat now;   /* a file this call created is empty already: no change event for it */
-    if (truncate && !fstat(fd, &now) && now.st_size) {
+    /* a file this call created is empty already: no change event for it */
+    if (truncate && have_fst && fst.st_size) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
         extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
-        if (tt_vm_file_is_mapped(now.st_dev, now.st_ino) || tt_file_map_has_section(now.st_dev, now.st_ino)) {
+        if (tt_vm_file_is_mapped(fst.st_dev, fst.st_ino) || tt_file_map_has_section(fst.st_dev, fst.st_ino)) {
             tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
         if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
@@ -1051,8 +1053,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
-    struct stat rs;   /* the sector rules apply to regular files (unbuffered_misaligned) */
-    o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && (have_st ? S_ISREG(st.st_mode) : (!fstat(fd, &rs) && S_ISREG(rs.st_mode)));
+    /* the sector rules apply to regular files (unbuffered_misaligned) */
+    o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && have_fst && S_ISREG(fst.st_mode);
     o->u.file.append = append;
     DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
                        ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);

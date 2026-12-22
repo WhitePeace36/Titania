@@ -178,13 +178,14 @@ void init_lock_dir(void)
         (size_t)snprintf(hp, sizeof hp, "%s/.hint", lock_dir) < sizeof hp) {
         int fd = open(hp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd >= 0) {
-            if (tt_fd_fill(fd, 4096)) {
+            struct stat hst;
+            if (tt_fd_fill(fd, 4096) && !fstat(fd, &hst) && S_ISREG(hst.st_mode) &&
+                hst.st_uid == geteuid() && !(hst.st_mode & 077) && hst.st_size >= 4096) {
                 void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
                 if (m != MAP_FAILED) {
                     auto *h = (share_hint *)m;
-                    tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    tt_nosuspend_enter();
                     lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
-                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
                     if (!others(fd, 1)) {
                         __atomic_store_n(&h->magic, HINT_MAGIC, __ATOMIC_RELAXED);
                         __atomic_store_n(&h->multi, 0u, __ATOMIC_RELAXED);
@@ -194,6 +195,7 @@ void init_lock_dir(void)
                     }
                     lk(fd, F_OFD_SETLK, F_RDLCK, 1);
                     lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+                    tt_nosuspend_leave();
                     hint_fd = fd;
                     __atomic_store_n(&hint_ptr, h, __ATOMIC_RELEASE);
                 } else close(fd);
@@ -258,13 +260,13 @@ void set_pending(entry *e, bool on)
 
 void idle_unlink_locked(entry *e)
 {
-    if (!e->idle) return;
+    if (!__atomic_load_n(&e->idle, __ATOMIC_RELAXED)) return;
     if (e->idle_prev) e->idle_prev->idle_next = e->idle_next;
     else idle_head = e->idle_next;
     if (e->idle_next) e->idle_next->idle_prev = e->idle_prev;
     else idle_tail = e->idle_prev;
     e->idle_prev = e->idle_next = nullptr;
-    e->idle = false;
+    __atomic_store_n(&e->idle, false, __ATOMIC_RELAXED);
     __atomic_sub_fetch(&idle_count, 1, __ATOMIC_RELAXED);
 }
 void idle_remove(entry *e)
@@ -276,8 +278,8 @@ void idle_remove(entry *e)
 void idle_add(entry *e)
 {
     tt::ScopedLock il(idle_mu);
-    if (!e->removed && !e->idle) {
-        e->idle = true;
+    if (!e->removed && !__atomic_load_n(&e->idle, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&e->idle, true, __ATOMIC_RELAXED);
         e->idle_prev = idle_tail;
         e->idle_next = nullptr;
         if (idle_tail) idle_tail->idle_next = e;
@@ -332,24 +334,27 @@ bool ensure_guarded_locked(entry *e)
         guard(e->fd);
         idle_remove(e);
         /* B_PIN is held for the lifetime of e->fd, so no other process can unlink our lock file. */
-        if (e->cnt[B_OPEN] == 0 && pending(e) && !others(e->fd, B_OPEN)) set_pending(e, false);
+        if (e->cnt[B_OPEN] == 0 && !others(e->fd, B_OPEN) && pending_raw(e)) set_pending(e, false);
         return true;
     }
     lock_name pbuf;
     const char *p = lock_path_in(pbuf, e->dev, e->ino);
     int fd;
+    struct stat a{};
     for (int tries = 0;; tries++) {
         fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
         if (fd < 0) return false;
         guard(fd);
-        struct stat a, b;
+        struct stat b;
         if (!fstat(fd, &a) && !stat(p, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) break;
         close(fd);   /* the last user removed it meanwhile: take the new one */
         if (tries > 100) return false;
     }
     lk(fd, F_OFD_SETLK, F_RDLCK, B_PIN);
     e->fd = fd;
-    if (pending(e) && !others(fd, B_OPEN)) set_pending(e, false);   /* left by a process that died */
+    /* Clear any stale delete_pending=1 left on disk by a SIGKILLed process even when solo startup reset h->del_pending=0. */
+    if (a.st_size >= (off_t)sizeof(content) && !others(fd, B_OPEN) && pending_raw(e))
+        set_pending(e, false);
     return true;
 }
 /* the process' entry for a file, its mutex & OFD guard taken; NULL when no lock file can be
@@ -579,7 +584,7 @@ DWORD tt_share_open_st(tt_object *o, DWORD access, DWORD share, bool delete_on_c
                               !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE), 1)) {
         if (entry *e = lookup_entry(st->st_dev, st->st_ino)) {
             entry_lock(e);
-            if (!e->removed && e->fd >= 0) {
+            if (!e->removed && e->fd >= 0 && !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE)) {
                 idle_remove(e);
                 if (acc && conflict_local(e, acc, deny)) {
                     if (e->cnt[B_OPEN] == 0) idle_add(e);
@@ -1207,7 +1212,7 @@ void tt_share_exit(void)
     for (entry *e = idle_head; e; ) {
         entry *next = e->idle_next;
         e->idle_prev = e->idle_next = nullptr;
-        e->idle = false;
+        __atomic_store_n(&e->idle, false, __ATOMIC_RELAXED);
         entry_ref(e);
         to_drop.push_back(e);
         e = next;

@@ -218,6 +218,167 @@ static void test_share_and_xproc(const WCHAR *dir)
     DeleteFileW(f2);
 }
 
+/* 2b. Regression for review #1: stale delete_pending=1 left on disk by SIGKILLed process
+ * must be cleared in ensure_guarded_locked() even after solo startup resets h->del_pending=0. */
+static void test_stale_delpend_after_crash(const WCHAR *dir)
+{
+    DWORD pid = GetCurrentProcessId();
+    WCHAR rt_win[MAX_PATH], rt_unix[MAX_PATH], fa[MAX_PATH], fb[MAX_PATH], ev_name[64];
+    swprintf(rt_win, MAX_PATH, L"Z:\\tmp\\tt_ci_rt_%lu", (unsigned long)pid);
+    swprintf(rt_unix, MAX_PATH, L"/tmp/tt_ci_rt_%lu", (unsigned long)pid);
+    swprintf(fa, MAX_PATH, L"%s\\StaleInnocent.dat", dir);
+    swprintf(fb, MAX_PATH, L"%s\\StaleOther.dat", dir);
+    swprintf(ev_name, 64, L"Local\\tt_ci_kill_ev_%lu", (unsigned long)pid);
+    CHECK(CreateDirectoryW(rt_win, NULL), "create isolated XDG_RUNTIME_DIR failed gle=%lu", (unsigned long)GetLastError());
+    CHECK(write_small(fa, "keep-me-alive", FILE_ATTRIBUTE_NORMAL), "fa write failed");
+    CHECK(write_small(fb, "other-file", FILE_ATTRIBUTE_NORMAL), "fb write failed");
+
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, ev_name);
+    CHECK(ev != NULL, "CreateEventW failed");
+
+    WCHAR old_rt[MAX_PATH];
+    DWORD old_n = GetEnvironmentVariableW(L"XDG_RUNTIME_DIR", old_rt, MAX_PATH);
+    SetEnvironmentVariableW(L"XDG_RUNTIME_DIR", rt_unix);
+
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH * 3];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH * 3, L"\"%s\" --child-kill-delpend \"%s\" \"%s\"", exe, ev_name, fa);
+    STARTUPINFOW si = { sizeof(si) };
+    PROCESS_INFORMATION pi = {};
+    BOOL ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "spawn kill-delpend child failed gle=%lu", (unsigned long)GetLastError());
+    if (ok) {
+        CHECK(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "kill-delpend ready wait failed");
+        CHECK(TerminateProcess(pi.hProcess, 9), "TerminateProcess failed");
+        CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0, "kill-delpend exit wait failed");
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    /* Fresh solo child in the same XDG_RUNTIME_DIR resets h->del_pending=0, opens fa,
+     * marks unrelated fb delete-pending, then verifies fa is NOT ACCESS_DENIED and NOT deleted on close. */
+    swprintf(cmd, MAX_PATH * 3, L"\"%s\" --child-verify-stale \"%s\" \"%s\"", exe, fa, fb);
+    memset(&pi, 0, sizeof pi);
+    ok = CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(ok, "spawn verify-stale child failed gle=%lu", (unsigned long)GetLastError());
+    if (ok) {
+        CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0, "verify-stale wait failed");
+        DWORD code = 99;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CHECK(code == 0, "stale delete_pending regression failed exit=%lu", (unsigned long)code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+
+    if (old_n > 0 && old_n < MAX_PATH) SetEnvironmentVariableW(L"XDG_RUNTIME_DIR", old_rt);
+    else SetEnvironmentVariableW(L"XDG_RUNTIME_DIR", NULL);
+    if (ev) CloseHandle(ev);
+
+    /* Confirm fa still exists with intact contents */
+    char got[32];
+    DWORD gn = 0;
+    CHECK(read_small(fa, got, sizeof got, &gn) && strcmp(got, "keep-me-alive") == 0,
+          "fa missing or corrupted after stale delete_pending recovery");
+    DeleteFileW(fa);
+    DeleteFileW(fb);
+    /* Clean up isolated runtime dir */
+    WCHAR sh_dir[MAX_PATH], sh_pat[MAX_PATH];
+    swprintf(sh_dir, MAX_PATH, L"%s\\titania-share", rt_win);
+    swprintf(sh_pat, MAX_PATH, L"%s\\*", sh_dir);
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(sh_pat, &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L"..")) {
+                WCHAR p[MAX_PATH];
+                swprintf(p, MAX_PATH, L"%s\\%s", sh_dir, fd.cFileName);
+                DeleteFileW(p);
+            }
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+    }
+    RemoveDirectoryW(sh_dir);
+    RemoveDirectoryW(rt_win);
+}
+
+/* 2c. Regression for review #2: concurrent atomic MoveFileExW(REPLACE_EXISTING) vs exclusive open
+ * must bind share locks to the opened fd's real inode (fstat), never pre-open lstat. */
+typedef struct {
+    const WCHAR *target;
+    const WCHAR *tmp;
+    volatile LONG stop;
+} repl_ctx_t;
+
+static DWORD WINAPI replacer_worker(LPVOID arg)
+{
+    repl_ctx_t *c = (repl_ctx_t *)arg;
+    while (!InterlockedCompareExchange(&c->stop, 0, 0)) {
+        if (write_small(c->tmp, "R", FILE_ATTRIBUTE_NORMAL))
+            MoveFileExW(c->tmp, c->target, MOVEFILE_REPLACE_EXISTING);
+    }
+    DeleteFileW(c->tmp);
+    return 0;
+}
+
+static void test_concurrent_replace_fstat(const WCHAR *dir)
+{
+    WCHAR target[MAX_PATH], tmp[MAX_PATH];
+    swprintf(target, MAX_PATH, L"%s\\ReplTarget.dat", dir);
+    swprintf(tmp, MAX_PATH, L"%s\\ReplTmp.dat", dir);
+    CHECK(write_small(target, "INIT", FILE_ATTRIBUTE_NORMAL), "repl init write failed");
+
+    repl_ctx_t rc = { target, tmp, 0 };
+    HANDLE th = CreateThread(NULL, 0, replacer_worker, &rc, 0, NULL);
+    CHECK(th != NULL, "replacer CreateThread failed");
+    for (int i = 0; i < 300; i++) {
+        HANDLE h1 = CreateFileW(target, GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h1 == INVALID_HANDLE_VALUE) continue;
+        BY_HANDLE_FILE_INFORMATION fi1 = {}, fi2 = {};
+        BOOL got1 = GetFileInformationByHandle(h1, &fi1);
+        HANDLE h2 = CreateFileW(target, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h2 != INVALID_HANDLE_VALUE) {
+            /* Allowed ONLY if target was atomically replaced with a different inode between h1 and h2! */
+            BOOL got2 = GetFileInformationByHandle(h2, &fi2);
+            CHECK(got1 && got2 &&
+                  (fi1.nFileIndexHigh != fi2.nFileIndexHigh || fi1.nFileIndexLow != fi2.nFileIndexLow),
+                  "share=0 bypassed on same inode during concurrent replace (iter %d)", i);
+            CloseHandle(h2);
+        }
+        CloseHandle(h1);
+    }
+    InterlockedExchange(&rc.stop, 1);
+    if (th) { WaitForSingleObject(th, 10000); CloseHandle(th); }
+    DeleteFileW(target);
+    DeleteFileW(tmp);
+}
+
+/* 2d. Regression for review #3: readable non-searchable (chmod 0444) dir must report ERROR_ACCESS_DENIED,
+ * never ERROR_FILE_NOT_FOUND from CiDirCache settled miss. */
+static void test_noexec_dir_eacces(void)
+{
+    WCHAR ndir[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"TT_TEST_NOEXEC_DIR", ndir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return;
+    WCHAR probe[MAX_PATH];
+    swprintf(probe, MAX_PATH, L"%s\\no_such_in_0444.dat", ndir);
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 1) Sleep(65);   /* ensure CiDirCache entry settles across 50ms window */
+        SetLastError(0);
+        DWORD a = GetFileAttributesW(probe);
+        DWORD g1 = GetLastError();
+        CHECK(a == INVALID_FILE_ATTRIBUTES && g1 == ERROR_ACCESS_DENIED,
+              "noexec dir GetFileAttributesW pass=%d expected ACCESS_DENIED(5), got a=0x%lx gle=%lu",
+              pass, (unsigned long)a, (unsigned long)g1);
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        SetLastError(0);
+        BOOL ok = GetFileAttributesExW(probe, GetFileExInfoStandard, &fad);
+        DWORD g2 = GetLastError();
+        CHECK(!ok && g2 == ERROR_ACCESS_DENIED,
+              "noexec dir GetFileAttributesExW pass=%d expected ACCESS_DENIED(5), got ok=%d gle=%lu",
+              pass, ok, (unsigned long)g2);
+    }
+}
+
 /* 3. Concurrent multi-threaded same-directory create/stat/rename/delete stress */
 typedef struct {
     const WCHAR *dir;
@@ -259,17 +420,72 @@ static void test_mt_stress(const WCHAR *dir)
     for (int i = 0; i < 4; i++) CloseHandle(th[i]);
 }
 
+static const WCHAR *parse_quoted_arg(const WCHAR *p, WCHAR *out, size_t cap)
+{
+    while (*p == L' ') p++;
+    BOOL quoted = (*p == L'"');
+    if (quoted) p++;
+    size_t i = 0;
+    while (*p && (quoted ? (*p != L'"') : (*p != L' '))) {
+        if (i + 1 < cap) out[i++] = *p;
+        p++;
+    }
+    out[i] = 0;
+    if (quoted && *p == L'"') p++;
+    return p;
+}
+
 int main(void)
 {
     const WCHAR *cmd = GetCommandLineW();
-    const WCHAR *arg = cmd ? wcsstr(cmd, L"--child-ok ") : NULL;
+    const WCHAR *arg = cmd ? wcsstr(cmd, L"--child-kill-delpend ") : NULL;
     if (arg) {
-        const WCHAR *p = arg + 11;
-        while (*p == L' ' || *p == L'"') p++;
+        WCHAR ev_name[128], path[MAX_PATH];
+        const WCHAR *rest = parse_quoted_arg(arg + 21, ev_name, 128);
+        parse_quoted_arg(rest, path, MAX_PATH);
+        HANDLE h = CreateFileW(path, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h == INVALID_HANDLE_VALUE) return 10;
+        FILE_DISPOSITION_INFO fdi = { TRUE };
+        if (!SetFileInformationByHandle(h, FileDispositionInfo, &fdi, sizeof fdi)) return 11;
+        HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, ev_name);
+        if (!ev) return 12;
+        SetEvent(ev);
+        Sleep(60000);
+        return 13;
+    }
+    arg = cmd ? wcsstr(cmd, L"--child-verify-stale ") : NULL;
+    if (arg) {
+        WCHAR fa[MAX_PATH], fb[MAX_PATH];
+        const WCHAR *rest = parse_quoted_arg(arg + 21, fa, MAX_PATH);
+        parse_quoted_arg(rest, fb, MAX_PATH);
+        /* Open fa first while h->del_pending==0 (must clear stale delete_pending=1 on disk). */
+        HANDLE ha = CreateFileW(fa, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (ha == INVALID_HANDLE_VALUE) return 20;
+        /* Mark unrelated fb delete-pending so h->del_pending becomes 1. */
+        HANDLE hb = CreateFileW(fb, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hb == INVALID_HANDLE_VALUE) { CloseHandle(ha); return 21; }
+        FILE_DISPOSITION_INFO fdi = { TRUE };
+        if (!SetFileInformationByHandle(hb, FileDispositionInfo, &fdi, sizeof fdi)) {
+            CloseHandle(hb); CloseHandle(ha); return 22;
+        }
+        /* Innocent fa must NOT appear delete-pending and must NOT be deleted when ha closes! */
+        if (GetFileAttributesW(fa) == INVALID_FILE_ATTRIBUTES) {
+            CloseHandle(hb); CloseHandle(ha); return 23;
+        }
+        CloseHandle(ha);
+        if (GetFileAttributesW(fa) == INVALID_FILE_ATTRIBUTES) {
+            CloseHandle(hb); return 24;
+        }
+        CloseHandle(hb);
+        return 0;
+    }
+    arg = cmd ? wcsstr(cmd, L"--child-ok ") : NULL;
+    if (arg) {
         WCHAR path[MAX_PATH];
-        size_t i = 0;
-        while (p[i] && p[i] != L'"' && i + 1 < MAX_PATH) { path[i] = p[i]; i++; }
-        path[i] = 0;
+        parse_quoted_arg(arg + 11, path, MAX_PATH);
         HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (h == INVALID_HANDLE_VALUE) return 3;
@@ -278,12 +494,8 @@ int main(void)
     }
     arg = cmd ? wcsstr(cmd, L"--child ") : NULL;
     if (arg) {
-        const WCHAR *p = arg + 8;
-        while (*p == L' ' || *p == L'"') p++;
         WCHAR path[MAX_PATH];
-        size_t i = 0;
-        while (p[i] && p[i] != L'"' && i + 1 < MAX_PATH) { path[i] = p[i]; i++; }
-        path[i] = 0;
+        parse_quoted_arg(arg + 8, path, MAX_PATH);
         SetLastError(0);
         HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -300,6 +512,9 @@ int main(void)
 
     test_rapid_ci_transitions(dir);
     test_share_and_xproc(dir);
+    test_stale_delpend_after_crash(dir);
+    test_concurrent_replace_fstat(dir);
+    test_noexec_dir_eacces();
     test_mt_stress(dir);
 
     RemoveDirectoryW(dir);
