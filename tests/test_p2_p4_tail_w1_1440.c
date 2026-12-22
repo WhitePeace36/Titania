@@ -161,6 +161,14 @@ static void test_rtutils(void)
     CHECK(pPrintfW(tid, L"hello %d %s", 42, L"world") == 0, "TracePrintfW valid");
     CHECK(pPrintfExA(tid, 1, "ex %u", 7u) == 0, "TracePrintfExA valid");
     CHECK(pPrintfExW(tid, 1, L"ex %u", 7u) == 0, "TracePrintfExW valid");
+    /* Review #2: bad %s pointer, %n format, and NULL/unmapped va_list must never crash or abort */
+    int n_guard = 0x5A5A5A5A;
+    CHECK(pPrintfA(tid, "bad %s %n", (const char *)(uintptr_t)0x1234, &n_guard) == 0 && n_guard == 0x5A5A5A5A,
+          "TracePrintfA bad %%s and %%n safe");
+    CHECK(pPrintfW(tid, L"bad %s %n", (const WCHAR *)(uintptr_t)0x1234, &n_guard) == 0 && n_guard == 0x5A5A5A5A,
+          "TracePrintfW bad %%s and %%n safe");
+    CHECK(pVprintfExA(tid, 0, "va %d %s", (va_list)0) == 0, "TraceVprintfExA NULL va_list safe");
+    CHECK(pVprintfExW(tid, 0, L"va %d %s", (va_list)(uintptr_t)0x1234) == 0, "TraceVprintfExW bad va_list safe");
     CHECK(pPrintfA(tid, NULL) == ERROR_INVALID_PARAMETER, "TracePrintfA NULL fmt");
     CHECK(pPrintfW(999999u, L"x") == ERROR_INVALID_PARAMETER, "TracePrintfW bad ID");
     CHECK(call_vprintf_a(pVprintfExA, tid, 0, "va %d", 9) == 0, "TraceVprintfExA valid");
@@ -267,6 +275,9 @@ static void test_rtutils(void)
     siocp_t pSiocp = (siocp_t)GetProcAddress(h, "SetIoCompletionProc");
     CHECK(pQwi && pSiocp, "QueueWorkItem/SetIoCompletionProc resolved");
     CHECK(pQwi(NULL, NULL, FALSE) == ERROR_INVALID_PARAMETER, "QueueWorkItem NULL fn");
+    /* Review #5: unmapped guest callbacks rejected synchronously */
+    CHECK(pQwi((WORKERFUNCTION_T)(uintptr_t)0x1234, NULL, FALSE) == ERROR_INVALID_PARAMETER,
+          "QueueWorkItem unmapped fn rejected");
     g_work_ran = 0;
     g_work_done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
     CHECK(pQwi(test_worker_cb, (PVOID)&g_work_ran, FALSE) == 0, "QueueWorkItem valid");
@@ -278,6 +289,10 @@ static void test_rtutils(void)
     }
     CHECK(pSiocp(NULL, dummy_io_cb) == ERROR_INVALID_PARAMETER, "SetIoCompletionProc NULL handle");
     CHECK(pSiocp(INVALID_HANDLE_VALUE, dummy_io_cb) == ERROR_INVALID_PARAMETER, "SetIoCompletionProc INVALID_HANDLE");
+    HANDLE hTmpEv = CreateEventA(NULL, TRUE, FALSE, NULL);
+    CHECK(pSiocp(hTmpEv, (LPOVERLAPPED_COMPLETION_ROUTINE)(uintptr_t)0x1234) == ERROR_INVALID_PARAMETER,
+          "SetIoCompletionProc unmapped cb rejected");
+    if (hTmpEv) CloseHandle(hTmpEv);
 
     /* WaitEvent / WaitEventBinding / WaitTimer / WTFree / DebugPrint */
     typedef WT_EVENT_ENTRY_T *(WINAPI *cwe_t)(HANDLE, LPSECURITY_ATTRIBUTES, BOOL, BOOL, LPCWSTR, BOOL, WORKERFUNCTION_T, PVOID, DWORD, BOOL);
@@ -315,7 +330,17 @@ static void test_rtutils(void)
     void *b2 = pCweb(ev, test_worker_cb, NULL, 0, FALSE);
     CHECK(b1 != NULL && b2 != NULL, "CreateWaitEventBinding");
     CHECK(pRegBind(b1) == 0 && pDeregBind(b1) == 0, "Register/DeRegisterWaitEventBinding");
-    CHECK(pRegBind(b2) == 0 && pDeregBindSelf(b2) == 0, "Register/DeRegisterWaitEventBindingSelf");
+    /* Review #3: corrupt guest wi_Links before DeRegisterWaitEventBinding must not fault under lock */
+    if (b2) {
+        typedef struct {
+            WORKERFUNCTION_T wi_Function; PVOID wi_Context; DWORD wi_ContextSz; BOOL wi_RunInServer;
+            WT_EVENT_ENTRY_T *wiP_ee; RT_LIST_ENTRY wi_ServerLinks; RT_LIST_ENTRY wi_Links;
+        } WT_WORK_ITEM_T;
+        WT_WORK_ITEM_T *wi2 = (WT_WORK_ITEM_T *)b2;
+        wi2->wi_Links.Flink = (void *)(uintptr_t)0xDEAD1000u;
+        wi2->wi_Links.Blink = (void *)(uintptr_t)0xDEAD2000u;
+    }
+    CHECK(pRegBind(b2) == 0 && pDeregBindSelf(b2) == 0, "Register/DeRegisterWaitEventBindingSelf corrupted wi_Links safe");
     CHECK(pRegBind(NULL) == ERROR_INVALID_PARAMETER, "RegisterWaitEventBinding NULL");
 
     WT_TIMER_ENTRY_T *tm = pCwt(test_worker_cb, &ctxData, sizeof(ctxData), FALSE);
@@ -335,6 +360,8 @@ static void test_rtutils(void)
     CHECK(pDeregETSelf(&evHead, &tmHead) == 0, "DeRegisterWaitEventsTimersSelf");
     CHECK(pRegET(NULL, NULL) == ERROR_INVALID_PARAMETER, "RegisterWaitEventsTimers NULL/NULL");
     pFreeEv(ev);
+    /* Review #4: binding to a freed event is rejected */
+    CHECK(pCweb(ev, test_worker_cb, NULL, 0, FALSE) == NULL, "CreateWaitEventBinding freed event rejected");
     pFreeTm(tm);
     pFreeEv(NULL);
     pFreeTm(NULL);
@@ -369,6 +396,7 @@ static void test_winbrand(void)
     load_ico_t pLoadIco = (load_ico_t)GetProcAddress(h, "BrandingLoadIcon");
     load_cur_t pLoadCur = (load_cur_t)GetProcAddress(h, "BrandingLoadCursor");
     get_hinst_t pGetHinst = (get_hinst_t)GetProcAddress(h, "GetHinstanceByNamespace");
+    get_hinst_t pGetHinstCap = (get_hinst_t)GetProcAddress(h, "GetHinstanceByNameSpace");
     eula_path_t pGetInst = (eula_path_t)GetProcAddress(h, "GetInstalledEULAPath");
     eula_path_t pGetCurLang = (eula_path_t)GetProcAddress(h, "GetEULAInCurrentUILanguage");
     get_eula_t pGetEula = (get_eula_t)GetProcAddress(h, "GetEULAFile");
@@ -402,6 +430,7 @@ static void test_winbrand(void)
     CHECK(pLoadIco(L"Basebrd", 100) != NULL, "BrandingLoadIcon");
     CHECK(pLoadCur(L"Basebrd", 100) != NULL, "BrandingLoadCursor");
     CHECK(pGetHinst(L"Basebrd") != NULL, "GetHinstanceByNamespace");
+    CHECK(pGetHinstCap != NULL && pGetHinstCap(L"Basebrd") != NULL, "GetHinstanceByNameSpace Win11 casing");
     CHECK(pGetHinst(NULL) == NULL, "GetHinstanceByNamespace NULL");
 
     LPWSTR p1 = NULL, p2 = NULL, p3 = NULL, p4 = NULL;
@@ -455,6 +484,9 @@ static void test_cryptdll(void)
     CHECK(pBV(&cap, vec) == 0 && cap == cnt && vec[0] == 18u, "CDBuildVect fill");
     ULONG small_cap = 1;
     CHECK(pBV(&small_cap, vec) == (LONG)0xC0000023u, "CDBuildVect too small");
+    ULONG untouched_cap = 16;
+    CHECK(pBV(&untouched_cap, (ULONG *)(uintptr_t)0x1234) == (LONG)0xC000000Du && untouched_cap == 16,
+          "CDBuildVect unwritable out leaves *pCount untouched");
     CHECK(pBV(NULL, vec) == (LONG)0xC000000Du, "CDBuildVect NULL");
 
     ULONG icnt = 0;
@@ -479,14 +511,19 @@ static void test_cryptdll(void)
     CHECK(nonzero, "CDGenerateRandomBits non-zero");
     CHECK(pRand(NULL, 16) == (LONG)0xC000000Du, "CDGenerateRandomBits NULL");
 
-    /* Register custom etype/checksum/rng and locate them back */
-    struct {
+    /* Register custom etype/checksum/rng, locate, and verify re-registration keeps old pointer immutable */
+    struct custom_cs_t {
         ULONG EncryptionType, BlockSize, ExportableType, KeySize, HeaderSize, PreferredCheckSum, Attributes;
         LPCWSTR Name;
         void *fns[10];
     } customCS = { 777u, 16u, 777u, 16u, 16u, 15u, 0u, L"CUSTOM-777", {0} };
     void *found = NULL;
     CHECK(pRegCS(&customCS) == 0 && pLocCS(777u, &found) == 0 && found != NULL, "CDRegisterCSystem round-trip");
+    struct custom_cs_t customCS2 = { 777u, 32u, 777u, 32u, 16u, 16u, 0u, L"CUSTOM-777-V2", {0} };
+    void *found2 = NULL;
+    CHECK(pRegCS(&customCS2) == 0 && pLocCS(777u, &found2) == 0 && found2 != NULL && found2 != found &&
+          ((struct custom_cs_t *)found)->KeySize == 16u && ((struct custom_cs_t *)found2)->KeySize == 32u,
+          "CDRegisterCSystem re-register immutable old node");
     CHECK(pRegCS(NULL) == (LONG)0xC000000Du, "CDRegisterCSystem NULL");
 
     struct { ULONG Type, Size, Attrs; void *fns[6]; } customSum = { 778u, 16u, 0u, {0} };
@@ -533,14 +570,14 @@ static void test_mscat32(void)
 
 static void test_pidgen_winnls_and_small_dlls(void)
 {
-    /* pidgen (5) */
+    /* pidgen (5) — exact 14-arg PIDGenA/W (@56) and 7-arg SetupPIDGenA/W (@28) */
     HMODULE hPid = LoadLibraryA("pidgen.dll");
     CHECK(hPid != NULL, "LoadLibraryA(pidgen.dll)");
     if (hPid) {
-        typedef BOOL (WINAPI *pga_t)(LPSTR, LPCSTR, LPCSTR, LPCSTR, LPSTR, LPSTR, LPBYTE, LPBOOL);
-        typedef BOOL (WINAPI *pgw_t)(LPWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, LPWSTR, LPBYTE, LPBOOL);
-        typedef BOOL (WINAPI *spga_t)(LPSTR, LPCSTR, LPCSTR, BOOL, LPSTR, LPBYTE, LPBOOL);
-        typedef BOOL (WINAPI *spgw_t)(LPWSTR, LPCWSTR, LPCWSTR, BOOL, LPWSTR, LPBYTE, LPBOOL);
+        typedef BOOL (WINAPI *pga_t)(LPSTR, LPCSTR, LPCSTR, LPCSTR, LPSTR, BYTE *, DWORD, DWORD, BOOL, LPSTR, BYTE *, DWORD *, BOOL *, BOOL *);
+        typedef BOOL (WINAPI *pgw_t)(LPWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPWSTR, BYTE *, DWORD, DWORD, BOOL, LPWSTR, BYTE *, DWORD *, BOOL *, BOOL *);
+        typedef BOOL (WINAPI *spga_t)(LPSTR, LPCSTR, LPCSTR, BOOL, LPSTR, BYTE *, BOOL *);
+        typedef BOOL (WINAPI *spgw_t)(LPWSTR, LPCWSTR, LPCWSTR, BOOL, LPWSTR, BYTE *, BOOL *);
         typedef DWORD (WINAPI *vseq_t)(BOOL, DWORD, LPCWSTR);
         pga_t pA = (pga_t)GetProcAddress(hPid, "PIDGenA");
         pgw_t pW = (pgw_t)GetProcAddress(hPid, "PIDGenW");
@@ -551,16 +588,28 @@ static void test_pidgen_winnls_and_small_dlls(void)
         char pid2a[32] = {0};
         WCHAR pid2w[32] = {0};
         BYTE pid3[164]; memset(pid3, 0, sizeof(pid3)); *(DWORD *)pid3 = sizeof(pid3);
-        BOOL ccp = TRUE;
+        BYTE pubKey[16] = { 1, 2, 3, 4 };
+        DWORD seq = 0;
+        BOOL ccp = TRUE, pss = TRUE;
         char keyA[] = "ABCDE-FGHIJ-KLMNO-PQRST-UVWXY";
         WCHAR keyW[] = L"ABCDE-FGHIJ-KLMNO-PQRST-UVWXY";
-        CHECK(pA(keyA, "55274", "123-45678", "OEM", NULL, pid2a, pid3, &ccp) == TRUE &&
-              strncmp(pid2a, "55274-OEM-", 10) == 0 && ccp == FALSE, "PIDGenA valid");
-        CHECK(pW(keyW, L"55274", L"123-45678", NULL, NULL, pid2w, pid3, &ccp) == TRUE &&
-              wcsncmp(pid2w, L"55274-640-", 10) == 0, "PIDGenW valid");
+        CHECK(pA(keyA, "55274", "123-45678", "OEM", NULL, pubKey, sizeof(pubKey), 0, TRUE,
+                 pid2a, pid3, &seq, &ccp, &pss) == TRUE &&
+              strncmp(pid2a, "55274-OEM-", 10) == 0 && seq != 0 && ccp == FALSE && pss == FALSE,
+              "PIDGenA 14-arg valid");
+        CHECK(pW(keyW, L"55274", L"123-45678", NULL, NULL, NULL, 0, 0, FALSE,
+                 pid2w, pid3, &seq, &ccp, &pss) == TRUE &&
+              wcsncmp(pid2w, L"55274-640-", 10) == 0, "PIDGenW 14-arg valid");
+        CHECK(pA(keyA, "55274", "123-45678", NULL, NULL, (BYTE *)(uintptr_t)0x1234, 16, 0, FALSE,
+                 pid2a, NULL, NULL, NULL, NULL) == FALSE, "PIDGenA bad pubkey rejected");
+        CHECK(pA(keyA, "55274", "123-45678", NULL, NULL, NULL, 0, 0, FALSE,
+                 pid2a, (BYTE *)(uintptr_t)0x1234, NULL, NULL, NULL) == FALSE, "PIDGenA unwritable pid3 rejected");
+        CHECK(pA(keyA, "55274", "123-45678", NULL, NULL, NULL, 0, 0, FALSE,
+                 pid2a, NULL, NULL, (BOOL *)(uintptr_t)0x1234, NULL) == FALSE, "PIDGenA unwritable pfCCP rejected");
         CHECK(pSA(keyA, "55274", "123-45678", TRUE, pid2a, NULL, NULL) == TRUE, "SetupPIDGenA");
         CHECK(pSW(keyW, L"55274", L"123-45678", FALSE, pid2w, NULL, NULL) == TRUE, "SetupPIDGenW");
-        CHECK(pA((LPSTR)"SHORT", "55274", "1", NULL, NULL, pid2a, NULL, NULL) == FALSE, "PIDGenA invalid key");
+        CHECK(pA((LPSTR)"SHORT", "55274", "1", NULL, NULL, NULL, 0, 0, FALSE,
+                 pid2a, NULL, NULL, NULL, NULL) == FALSE, "PIDGenA invalid key");
         CHECK(pV(FALSE, 100, L"123-45678") == 0, "VerifyPIDSequenceW valid");
         CHECK(pV(FALSE, 0, NULL) == ERROR_INVALID_PARAMETER, "VerifyPIDSequenceW bad");
     }
@@ -609,6 +658,19 @@ static void test_pidgen_winnls_and_small_dlls(void)
         st->fnc = 0x0005u /* IME_GETOPEN */; st->wParam = 0;
         GlobalUnlock(hg);
         CHECK(pSnd(NULL, (LPARAM)hg) == 1, "IME32SendIMEMessageEx GETOPEN");
+        HWND hImeWnd = CreateWindowExA(0, "STATIC", "ime", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+        if (hImeWnd) {
+            st = (IMESTRUCT_T *)GlobalLock(hg);
+            st->fnc = 0x0010u /* IME_SETCONVERSIONMODE */; st->wParam = 0x1234;
+            GlobalUnlock(hg);
+            pSnd(hImeWnd, (LPARAM)hg);
+            st = (IMESTRUCT_T *)GlobalLock(hg);
+            st->fnc = 0x0011u /* IME_GETCONVERSIONMODE */; st->wParam = 0;
+            GlobalUnlock(hg);
+            CHECK(pSnd(hImeWnd, (LPARAM)hg) == 0x1234, "IME32SendIMEMessageEx conv mode round-trip");
+            DestroyWindow(hImeWnd);
+            CHECK(pSnd(hImeWnd, (LPARAM)hg) == 0, "IME32SendIMEMessageEx conv mode cleared on DestroyWindow");
+        }
         GlobalFree(hg);
     }
 
@@ -680,8 +742,16 @@ static void test_pidgen_winnls_and_small_dlls(void)
     HMODULE hCtl = LoadLibraryA("ctl3d32.dll");
     if (hCtl) {
         typedef WORD (WINAPI *setstyle_t)(HANDLE, LPSTR, WORD);
+        typedef BOOL (WINAPI *unreg_t)(HINSTANCE);
         setstyle_t pSetStyle = (setstyle_t)GetProcAddress(hCtl, "Ctl3dSetStyle");
+        unreg_t pUnreg = (unreg_t)GetProcAddress(hCtl, "Ctl3dUnregister");
         CHECK(pSetStyle != NULL && pSetStyle((HANDLE)(uintptr_t)0x1000, "StyleA", 0x0003u) == 0x0003u, "Ctl3dSetStyle");
+        if (pUnreg && pSetStyle) {
+            pUnreg((HINSTANCE)(uintptr_t)0x1000);
+            /* After Ctl3dUnregister clears stored style, new Ctl3dSetStyle returns new grbit (not stale 0x0003) */
+            CHECK(pSetStyle((HANDLE)(uintptr_t)0x1000, "StyleB", 0x0007u) == 0x0007u, "Ctl3dUnregister clears Ctl3dSetStyle");
+            pUnreg((HINSTANCE)(uintptr_t)0x1000);
+        }
     }
 
     /* gameux (1) */
