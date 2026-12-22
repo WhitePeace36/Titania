@@ -1013,15 +1013,13 @@ void tt_thread_enum_tids(std::vector<DWORD> &out)
  * tt_thread itself goes to thread_pool once nothing references it (tt_thread_unref).
  * Bug: nothing was ever freed (~90 KB a thread: TEB, alt stack, TLS arrays), and the mmap results were not
  * checked: a 32-bit process crashed in thread_alloc once ~50000 threads had used up its address space. */
-#ifdef __x86_64__
 #define SYSSTACK_GUARD 0x1000
+#ifdef __x86_64__
 #define SYSSTACK_SIZE  0x40000
-#define SYSSTACK_TOTAL (SYSSTACK_GUARD + SYSSTACK_SIZE)
 #else
-#define SYSSTACK_GUARD 0
 #define SYSSTACK_SIZE  0x4000   /* 16 KiB per-thread 64-bit WoW64 stack for Heaven's Gate (%r14) */
-#define SYSSTACK_TOTAL SYSSTACK_SIZE
 #endif
+#define SYSSTACK_TOTAL (SYSSTACK_GUARD + SYSSTACK_SIZE)
 #define ALTSTACK_SIZE 0x10000
 #if !TT_64
 #define WOW_TEB64_SIZE 0x2000
@@ -1056,9 +1054,7 @@ static uint8_t *thread_block_alloc(void)
     if (blk) { memset(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE, 0, WOW_TEB64_SIZE + TEB_SIZE); return blk; }
     blk = (uint8_t *)tt_vm_mmap_user(THREAD_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (blk == MAP_FAILED) return NULL;
-#ifdef __x86_64__
     mprotect(blk, SYSSTACK_GUARD, PROT_NONE);
-#endif
     tt_vm_hide_range(blk, SYSSTACK_TOTAL + ALTSTACK_SIZE);
     return blk;
 }

@@ -1628,9 +1628,11 @@ static HWND bg_focus_swap_queue(DWORD tid, HWND nh)
     pthread_mutex_unlock(&bg_focus_lock);
     return prev;
 }
+namespace tt_user32 { void proc_subclass_note(HWND h, WNDPROC p, bool unicode); void proc_subclass_clear(HWND h); }
 extern "C" void tt_user32_focus_window_destroyed(HWND h)
 {
     if (!h) return;
+    tt_user32::proc_subclass_clear(h);
     HWND exp_pfg = h;
     __atomic_compare_exchange_n(&pending_fg_hwnd, &exp_pfg, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     if (!__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE)) return;
@@ -2675,6 +2677,8 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
         WNDPROC in = proc_in(p);
         if (in != p && (const void *)in != ::tt_comctl32_subclass_proc) k = w->unicode;   /* Titania's own procedure keeps the window's kind (review 575 M2) */
+        if (w->proc && (w->proc != in || w->proc_unicode != k))
+            tt_user32::proc_subclass_note(w->hwnd, w->proc, w->proc_unicode);
         w->proc = in; w->proc_unicode = k;
         break;
     }
@@ -2825,6 +2829,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
                 tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
             }
             if (!extra_copy(w, idx, nullptr, &p, sizeof p)) return 0;
+            if (p) tt_user32::proc_subclass_note(w->hwnd, p, k);
             w->dlgproc_unicode = k;
             break;
         }

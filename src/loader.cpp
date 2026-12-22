@@ -2781,25 +2781,66 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         extern int tt_syscall_stub_info32(const char *name, int *nargs_out);
         bool nt_ssn_layout = is_ntdll && !relay && L.nt_body;
         uint32_t nt_nstubs = nt_ssn_layout ? tt_syscall_stub_count32() : 0;
-        if (nt_nstubs > 512u || nt_nstubs >= n) nt_ssn_layout = false;
-        int ssn_ex_idx[512];
+        static constexpr uint32_t NT_SSN_MAX = 1024u;
+        if (nt_nstubs > NT_SSN_MAX || nt_nstubs >= n) nt_ssn_layout = false;
+        int ssn_ex_idx[NT_SSN_MAX];
         if (nt_ssn_layout) {
             for (uint32_t k = 0; k < nt_nstubs; k++) ssn_ex_idx[k] = -1;
+            size_t ssn_matched = 0;
             for (size_t i = 0; i < n; i++) {
                 const char *en = ex[i]->name;
                 if (en[0] == 'N' && en[1] == 't' && is_code(ex[i]->fn) && !export_forwarder(lname, en, fbuf, sizeof fbuf)) {
                     int nargs = 0;
                     int ssn = tt_syscall_stub_info32(en, &nargs);
                     if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
-                    if (ssn >= 0 && (uint32_t)ssn < nt_nstubs) ssn_ex_idx[ssn] = (int)i;
+                    if (ssn >= 0 && (uint32_t)ssn < nt_nstubs && ssn_ex_idx[ssn] < 0) {
+                        ssn_ex_idx[ssn] = (int)i;
+                        ssn_matched++;
+                    }
                 }
             }
-            for (uint32_t k = 0; k < nt_nstubs; k++) {
-                if (ssn_ex_idx[k] >= 0) {
-                    const tt_export *e = ex[ssn_ex_idx[k]];
-                    emit_thunk(k, e->fn, e->name, 0);
-                } else {
-                    emit_pad(k);
+            /* Count extra slots needed after 0..nt_nstubs-1 and verify total <= n before emitting. */
+            size_t extra_slots = 0;
+            for (size_t i = 0; i < n; i++) {
+                const char *en = ex[i]->name;
+                if (export_forwarder(lname, en, fbuf, sizeof fbuf)) continue;
+                if (!strcmp(en, "LdrSystemDllInitBlock") || !strcmp(en, "__wine_unix_call_dispatcher") ||
+                    !strcmp(en, "_fltused") || !strcmp(en, "Wow64Transition")) continue;
+                if (!is_code(ex[i]->fn)) { extra_slots++; continue; }
+                if (!strcmp(en, "KiUserExceptionDispatcher") || !strcmp(en, "KiUserApcDispatcher") ||
+                    !strcmp(en, "KiUserCallbackDispatcher") || !strcmp(en, "RtlUserThreadStart") ||
+                    !strcmp(en, "LdrInitializeThunk") || !strcmp(en, "DbgBreakPoint") || !strcmp(en, "DbgUserBreakPoint"))
+                    continue;
+                if (en[0] == 'Z' && en[1] == 'w') {
+                    char nt_alias[128];
+                    if (strlen(en) < sizeof nt_alias) {
+                        nt_alias[0] = 'N'; nt_alias[1] = 't'; strcpy(nt_alias + 2, en + 2);
+                        size_t lo = 0, hi = n;
+                        bool found = false;
+                        while (lo < hi) {
+                            size_t mid = (lo + hi) / 2;
+                            int c = strcmp(ex[mid]->name, nt_alias);
+                            if (!c) { found = is_code(ex[mid]->fn); break; }
+                            if (c < 0) lo = mid + 1; else hi = mid;
+                        }
+                        if (found) continue;
+                    }
+                }
+                int ssn = (en[0] == 'N' && en[1] == 't') ? tt_syscall_stub_info32(en, nullptr) : -1;
+                if (ssn < 0 && !strcmp(en, "NtQuerySystemTime")) ssn = 0x005a;
+                if (ssn >= 0 && (uint32_t)ssn < nt_nstubs && ssn_ex_idx[ssn] == (int)i) continue;
+                extra_slots++;
+            }
+            if ((size_t)nt_nstubs + extra_slots > n || !ssn_matched) {
+                nt_ssn_layout = false;
+            } else {
+                for (uint32_t k = 0; k < nt_nstubs; k++) {
+                    if (ssn_ex_idx[k] >= 0) {
+                        const tt_export *e = ex[ssn_ex_idx[k]];
+                        emit_thunk(k, e->fn, e->name, 0);
+                    } else {
+                        emit_pad(k);
+                    }
                 }
             }
         }

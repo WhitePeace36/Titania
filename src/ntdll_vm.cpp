@@ -1542,10 +1542,11 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
         MBI m;
         if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */)) return ST_ACCESS_VIOLATION;
         if (m.Protect & 0x100 /* PAGE_GUARD */) {
-            /* Windows NtLockVirtualMemory lifts PAGE_GUARD (without triggering write watches) and fails STATUS_GUARD_PAGE_VIOLATION. */
-            DWORD old_p = 0;
-            tt_virtual_protect((void *)p, 0x1000, m.Protect & ~0x100u, &old_p);
-            return (NTSTATUS)0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */;
+            /* Windows NtLockVirtualMemory lifts PAGE_GUARD atomically under mem_lock (without triggering write watches)
+             * and fails STATUS_GUARD_PAGE_VIOLATION. If another thread already modified p, re-query p. */
+            extern bool tt_vm_consume_guard_page(uintptr_t addr);
+            if (tt_vm_consume_guard_page(p)) return (NTSTATUS)0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */;
+            continue;
         }
         uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
         if (next <= p) break;

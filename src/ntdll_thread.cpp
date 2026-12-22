@@ -855,7 +855,7 @@ __attribute__((visibility("hidden"), used)) NTSTATUS tt_nt_get_context_entry32(H
         const uint32_t *wf = (const uint32_t *)w_ebp;
         sc.Ebp = wf[0];
         sc.Eip = wf[1];
-        sc.Esp = (DWORD)(w_ebp + 4u);
+        sc.Esp = (DWORD)(w_ebp + 8u);
     } else {
         sc.Ebp = regs[3];
         sc.Eip = (DWORD)ret_eip;

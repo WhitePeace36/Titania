@@ -928,8 +928,19 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         class_ver_names.erase(c);
         for (tt_class *oc = classes; oc && !still_used; oc = oc->next)
             if (oc->proc == gone_proc && oc->unicode == gone_unicode) still_used = true;
-        for (tt_window *ow = win_first; ow && !still_used; ow = ow->lnext)
-            if (ow->proc == gone_proc && ow->proc_unicode == gone_unicode) still_used = true;
+        for (tt_window *ow = win_first; ow && !still_used; ow = ow->lnext) {
+            if ((ow->proc == gone_proc && ow->proc_unicode == gone_unicode) ||
+                (ow->cls && ow->cls->proc == gone_proc && ow->cls->unicode == gone_unicode))
+                still_used = true;
+            else if (ow->extra && ow->wnd_extra >= (int)(2 * sizeof(void *)) && ow->dlgproc_unicode == gone_unicode) {
+                WNDPROC dp = nullptr;
+                memcpy(&dp, ow->extra + sizeof(void *), sizeof dp);
+                if (dp == gone_proc) still_used = true;
+            }
+        }
+        /* Invalidate under win_lock so a concurrent RegisterClass using gone_proc cannot race. */
+        if (gone_proc && !still_used)
+            tt_user32::proc_handle_invalidate(gone_proc, gone_unicode);
     }
     if (!err && !orphan) {
         mn = { c->menu_w, c->menu_a }; c->menu_w = nullptr; c->menu_a = nullptr;
@@ -938,9 +949,6 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         c->next = class_pool; class_pool = c;
     }
     pthread_mutex_unlock(&win_lock);
-    if (!err && gone_proc && !still_used) {
-        tt_user32::proc_handle_invalidate(gone_proc, gone_unicode);
-    }
     if (!err && cls_serial) tt_gdi_class_destroyed(cls_serial);
     menu_name_free(mn); free(extra); destroy_small_icon(sm_intern);
     if (err) tt_set_last_error(err);

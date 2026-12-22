@@ -1,6 +1,8 @@
 /* user32_xlate.cpp: A/W message translation, window procedures, SendMessage to other threads (split from user32.cpp) */
 #include "user32_internal.h"
 #include "module_lookup.h"
+#include <unordered_map>
+#include <vector>
 
 /* ------------------------------------------------------------------ A/W message translation */
 /* Windows translates the parameters of character and text messages whenever the API that hands a message
@@ -281,26 +283,56 @@ void *tt_user32::xl_str(const void *s, bool to_uni)
  * 0xFFFF0000 | index instead of the procedure (Windows and Wine do the same), and CallWindowProcA/W
  * translate through it */
 #define PROC_SLOTS 4096
-static struct { WNDPROC proc; bool unicode; } proc_slot[PROC_SLOTS];
-static int proc_slots;
+static struct { WNDPROC proc; bool unicode; uint8_t gen; } proc_slot[PROC_SLOTS];
+static int proc_slots, proc_next;
 static pthread_mutex_t proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, std::vector<std::pair<WNDPROC, bool>>> subproc_map;
 bool tt_user32::proc_from_handle(const void *h, WNDPROC *p, bool *unicode)
 {
-    unsigned i = (unsigned)((uintptr_t)h & 0xFFFF);
-    if (i >= (unsigned)__atomic_load_n(&proc_slots, __ATOMIC_ACQUIRE)) return false;
-    WNDPROC fn = __atomic_load_n(&proc_slot[i].proc, __ATOMIC_ACQUIRE);
-    if (!fn) return false;
-    *p = fn; *unicode = proc_slot[i].unicode;
-    return true;
+    unsigned raw = (unsigned)((uintptr_t)h & 0xFFFFu);
+    unsigned idx = raw & 0x0FFFu;
+    uint8_t gen = (uint8_t)((raw >> 12) & 0xFu);
+    pthread_mutex_lock(&proc_lock);
+    bool ok = idx < (unsigned)proc_slots && proc_slot[idx].proc && proc_slot[idx].gen == gen;
+    if (ok) { *p = proc_slot[idx].proc; *unicode = proc_slot[idx].unicode; }
+    pthread_mutex_unlock(&proc_lock);
+    return ok;
 }
 namespace tt_user32 {
+void proc_subclass_note(HWND h, WNDPROC p, bool unicode)
+{
+    if (!h || !p) return;
+    pthread_mutex_lock(&proc_lock);
+    auto &v = subproc_map[h];
+    bool dup = false;
+    for (const auto &e : v) if (e.first == p && e.second == unicode) { dup = true; break; }
+    if (!dup && v.size() < 64) v.push_back({ p, unicode });
+    pthread_mutex_unlock(&proc_lock);
+}
+void proc_subclass_clear(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&proc_lock);
+    subproc_map.erase(h);
+    pthread_mutex_unlock(&proc_lock);
+}
 void proc_handle_invalidate(WNDPROC p, bool unicode)
 {
     pthread_mutex_lock(&proc_lock);
-    int n = __atomic_load_n(&proc_slots, __ATOMIC_RELAXED);
-    for (int i = 0; i < n; i++) {
-        if (proc_slot[i].proc == p && proc_slot[i].unicode == unicode)
-            __atomic_store_n(&proc_slot[i].proc, (WNDPROC)nullptr, __ATOMIC_RELEASE);
+    bool pinned = false;
+    for (const auto &kv : subproc_map) {
+        for (const auto &e : kv.second) {
+            if (e.first == p && e.second == unicode) { pinned = true; break; }
+        }
+        if (pinned) break;
+    }
+    if (!pinned) {
+        for (int i = 0; i < proc_slots; i++) {
+            if (proc_slot[i].proc == p && proc_slot[i].unicode == unicode) {
+                proc_slot[i].proc = nullptr;
+                proc_slot[i].gen = (uint8_t)((proc_slot[i].gen + 1u) & 0xFu);
+            }
+        }
     }
     pthread_mutex_unlock(&proc_lock);
 }
@@ -320,15 +352,26 @@ WNDPROC tt_user32::proc_for(WNDPROC p, bool unicode, bool want_unicode, bool for
      * receive a WNDPROC handle (0xFFFFxxxx) rather than the raw image thunk, matching Windows. */
     if (unicode == want_unicode || (!force_handle && out != p && (const void *)p != tt_comctl32_subclass_proc)) return out;
     pthread_mutex_lock(&proc_lock);
-    int i = 0;
-    while (i < proc_slots && !(proc_slot[i].proc == p && proc_slot[i].unicode == unicode)) i++;
-    if (i == proc_slots) {
-        if (i == PROC_SLOTS) { pthread_mutex_unlock(&proc_lock); return p; }   /* full (Wine: the same): the procedure itself */
-        proc_slot[i].proc = p; proc_slot[i].unicode = unicode;
-        __atomic_store_n(&proc_slots, i + 1, __ATOMIC_RELEASE);
+    int i = -1;
+    for (int j = 0; j < proc_slots; j++) {
+        if (proc_slot[j].proc == p && proc_slot[j].unicode == unicode) { i = j; break; }
     }
+    if (i < 0) {
+        for (int step = 0; step < proc_slots; step++) {
+            int cand = (proc_next + step) % proc_slots;
+            if (!proc_slot[cand].proc) { i = cand; proc_next = (cand + 1) % PROC_SLOTS; break; }
+        }
+    }
+    if (i < 0) {
+        if (proc_slots == PROC_SLOTS) { pthread_mutex_unlock(&proc_lock); return p; }
+        i = proc_slots++;
+        proc_next = (i + 1) % PROC_SLOTS;
+    }
+    proc_slot[i].proc = p;
+    proc_slot[i].unicode = unicode;
+    uint8_t gen = proc_slot[i].gen;
     pthread_mutex_unlock(&proc_lock);
-    return (WNDPROC)(uintptr_t)(0xFFFF0000u | (unsigned)i);
+    return (WNDPROC)(uintptr_t)(0xFFFF0000u | ((unsigned)gen << 12) | (unsigned)i);
 }
 /* calls window w's procedure with a message handed over by an API of kind from_unicode; the translation
  * is out of line so that the common case stays a bit test and a call */

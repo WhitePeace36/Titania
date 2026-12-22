@@ -416,12 +416,13 @@ NTSTATUS copy_port_msg_in(const PORT_MESSAGE_ *src, SIZE_T max_len, PortMsg &out
     USHORT dlen = h32.u1.s1.DataLength;
     USHORT tlen = h32.u1.s1.TotalLength;
 #if !TT_64
-    if (tlen >= sizeof(PORT_MESSAGE64_) && dlen <= tlen - sizeof(PORT_MESSAGE64_)) {
+    if (tlen >= sizeof(PORT_MESSAGE64_) && tlen - sizeof(PORT_MESSAGE64_) == dlen) {
         if (tlen > max_len) return ST_INVALID_PARAMETER;
         if (!probe_rd(src, sizeof(PORT_MESSAGE64_), &st)) return st;
         PORT_MESSAGE64_ h64{};
         memcpy(&h64, src, sizeof h64);
-        out.hdr.u1.Length = h64.u1.Length;
+        out.hdr.u1.s1.DataLength = dlen;
+        out.hdr.u1.s1.TotalLength = tlen;
         out.hdr.u2.ZeroInit = h64.u2.ZeroInit;
         out.hdr.ClientId.UniqueProcess = (HANDLE)(uintptr_t)h64.UniqueProcess;
         out.hdr.ClientId.UniqueThread = (HANDLE)(uintptr_t)h64.UniqueThread;
@@ -745,6 +746,11 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
 {
     NTSTATUS pst = 0;
     if (!probe_wr(conn_req, sizeof *conn_req, &pst)) return pst;
+#if !TT_64
+    PORT_MESSAGE_ init_hdr{};
+    memcpy(&init_hdr, conn_req, sizeof init_hdr);
+    bool want_msg64 = init_hdr.u1.s1.TotalLength >= sizeof(tt_alpc::PORT_MESSAGE64_);
+#endif
     std::shared_ptr<PortChannel> srv;
     if (NTSTATUS st = get_port_chan(port_h, true, false, srv)) return st;
     pthread_mutex_lock(&srv->mu);
@@ -754,6 +760,9 @@ static WINAPI NTSTATUS tt_NtListenPort(HANDLE port_h, PORT_MESSAGE_ *conn_req)
                 PortMsg m = std::move(*it);
                 srv->inbox.erase(it);
                 pthread_mutex_unlock(&srv->mu);
+#if !TT_64
+                if (want_msg64) m.is_msg64 = true;
+#endif
                 return copy_port_msg_out(m, conn_req, nullptr);
             }
         }
@@ -768,18 +777,10 @@ static WINAPI NTSTATUS tt_NtAcceptConnectPort(HANDLE *out, ULONG_PTR port_ctx, P
     (void)server_view; (void)client_view;
     NTSTATUS st = 0;
     if (!probe_wr(out, sizeof *out, &st)) return st;
-    if (!probe_rd(conn_req, sizeof *conn_req, &st)) return st;
-    PORT_MESSAGE_ hdr{};
-    memcpy(&hdr, conn_req, sizeof hdr);
-    if (hdr.u1.s1.TotalLength < sizeof(PORT_MESSAGE_) ||
-        hdr.u1.s1.DataLength > hdr.u1.s1.TotalLength - sizeof(PORT_MESSAGE_))
-        return ST_INVALID_PARAMETER;
-    std::vector<BYTE> reply_data;
-    if (hdr.u1.s1.DataLength) {
-        if (!probe_rd((const BYTE *)conn_req + sizeof(PORT_MESSAGE_), hdr.u1.s1.DataLength, &st)) return st;
-        reply_data.assign((const BYTE *)conn_req + sizeof(PORT_MESSAGE_),
-                          (const BYTE *)conn_req + sizeof(PORT_MESSAGE_) + hdr.u1.s1.DataLength);
-    }
+    PortMsg parsed{};
+    if (NTSTATUS pst = copy_port_msg_in(conn_req, 65535, parsed)) return pst;
+    PORT_MESSAGE_ hdr = parsed.hdr;
+    std::vector<BYTE> reply_data = std::move(parsed.payload);
 
     /* Find the pending client by MessageId across active listening ports */
     std::shared_ptr<PortChannel> client_ch;

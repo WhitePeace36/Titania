@@ -118,6 +118,11 @@ static void test_exception_i386(void)
     CHECK((uintptr_t)ctx.Eip >= (uintptr_t)pNtGetContextThread - 0x40000u &&
           (uintptr_t)ctx.Eip <= (uintptr_t)pNtGetContextThread + 0x40000u,
           "self Eip=%#lx near %p", (unsigned long)ctx.Eip, (void *)pNtGetContextThread);
+    /* Finding 7: Esp through tt_wow64_transition points at caller's return address (in test exe, not ntdll stub). */
+    uintptr_t stack_ret = *(const uintptr_t *)(uintptr_t)ctx.Esp;
+    HMODULE self_mod = GetModuleHandleA(NULL);
+    CHECK(stack_ret >= (uintptr_t)self_mod && stack_ret < (uintptr_t)self_mod + 0x200000u,
+          "self *(Esp)=%#lx expected inside test exe %p", (unsigned long)stack_ret, (void *)self_mod);
     (void)saved_ebx; (void)saved_esi; (void)saved_edi;
 
     /* 1b. CREATE_SUSPENDED thread -> REPORTING | EXCEPTION_ACTIVE + SetThreadContext masks 0xF8000000 */
@@ -305,8 +310,12 @@ static DWORD WINAPI lpc_client_thread(LPVOID arg)
     USTR un = { (USHORT)(wcslen(g_lpc_name) * 2), (USHORT)((wcslen(g_lpc_name) + 1) * 2), g_lpc_name };
     SECURITY_QUALITY_OF_SERVICE sqos = { sizeof(sqos), SecurityImpersonation, SECURITY_DYNAMIC_TRACKING, TRUE };
     HANDLE cp = NULL;
-    NTSTATUS st = pConnect(&cp, &un, &sqos, NULL, NULL, NULL, NULL, NULL);
+    char conn_buf[16] = "CONN1234";
+    ULONG conn_len = 9;
+    NTSTATUS st = pConnect(&cp, &un, &sqos, NULL, NULL, NULL, conn_buf, &conn_len);
     CHECK(st == 0 && cp != NULL, "NtConnectPort st=%#lx", (unsigned long)st);
+    CHECK(conn_len == 8 && memcmp(conn_buf, "ACK5678", 8) == 0, "NtConnectPort64 conn_info reply len=%lu '%s'",
+          (unsigned long)conn_len, conn_buf);
     if (st == 0 && cp) {
         struct { PORT_MSG64 h; DWORD val; } req, rep;
         memset(&req, 0, sizeof(req));
@@ -318,6 +327,46 @@ static DWORD WINAPI lpc_client_thread(LPVOID arg)
         CHECK(st == 0, "NtRequestWaitReplyPort64 st=%#lx", (unsigned long)st);
         CHECK(rep.h.DataLength == 4 && rep.val == 0x24681357u, "PORT_MESSAGE64 reply val=%#lx len=%u",
               (unsigned long)rep.val, rep.h.DataLength);
+        CloseHandle(cp);
+    }
+    return 0;
+}
+
+typedef struct {
+    USHORT DataLength, TotalLength, Type, DataInfoOffset;
+    ULONG UniqueProcess, UniqueThread, MessageId, ClientViewSize;
+} PORT_MSG32;
+
+static HANDLE g_lpc32_ready;
+static WCHAR g_lpc32_name[128];
+
+static DWORD WINAPI lpc32_client_thread(LPVOID arg)
+{
+    (void)arg;
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    typedef NTSTATUS (WINAPI *NtConnectPort_t)(HANDLE *, USTR *, PVOID, PVOID, PVOID, PULONG, PVOID, PULONG);
+    typedef NTSTATUS (WINAPI *NtReqReply_t)(HANDLE, PVOID, PVOID);
+    NtConnectPort_t pConnect = (NtConnectPort_t)GetProcAddress(nt, "NtConnectPort");
+    NtReqReply_t pReqReply = (NtReqReply_t)GetProcAddress(nt, "NtRequestWaitReplyPort");
+    WaitForSingleObject(g_lpc32_ready, 3000);
+    USTR un = { (USHORT)(wcslen(g_lpc32_name) * 2), (USHORT)((wcslen(g_lpc32_name) + 1) * 2), g_lpc32_name };
+    SECURITY_QUALITY_OF_SERVICE sqos = { sizeof(sqos), SecurityImpersonation, SECURITY_DYNAMIC_TRACKING, TRUE };
+    HANDLE cp = NULL;
+    NTSTATUS st = pConnect(&cp, &un, &sqos, NULL, NULL, NULL, NULL, NULL);
+    CHECK(st == 0 && cp != NULL, "NtConnectPort32 st=%#lx", (unsigned long)st);
+    if (st == 0 && cp) {
+        /* Padded 32-bit PORT_MESSAGE: DataLength=4, TotalLength=40 (12B trailing slack) must NOT mis-detect as 64-bit! */
+        struct { PORT_MSG32 h; DWORD val; BYTE pad[12]; } req;
+        struct { PORT_MSG32 h; DWORD val; } rep;
+        memset(&req, 0, sizeof(req));
+        memset(&rep, 0, sizeof(rep));
+        req.h.DataLength = 4;
+        req.h.TotalLength = 40;
+        req.val = 0xCAFEBABEu;
+        st = pReqReply(cp, &req, &rep);
+        CHECK(st == 0 && rep.h.TotalLength == 28 && rep.h.DataLength == 4 && rep.val == 0xBEEFCAFEu,
+              "padded 32-bit PORT_MESSAGE reply st=%#lx tlen=%u dlen=%u val=%#lx",
+              (unsigned long)st, rep.h.TotalLength, rep.h.DataLength, (unsigned long)rep.val);
         CloseHandle(cp);
     }
     return 0;
@@ -352,7 +401,11 @@ static void test_port64_i386(void)
     memset(&msg, 0, sizeof(msg));
     msg.h.TotalLength = sizeof(PORT_MSG64);
     st = pListen(srv, &msg);
-    CHECK(st == 0, "NtListenPort64 st=%#lx", (unsigned long)st);
+    CHECK(st == 0 && msg.h.DataLength == 9 && memcmp(msg.buf, "CONN1234", 9) == 0,
+          "NtListenPort64 conn_info st=%#lx dlen=%u", (unsigned long)st, msg.h.DataLength);
+    memcpy(msg.buf, "ACK5678", 8);
+    msg.h.DataLength = 8;
+    msg.h.TotalLength = sizeof(PORT_MSG64) + 8;
     HANDLE comm = NULL;
     st = pAccept(&comm, NULL, &msg, TRUE, NULL, NULL);
     CHECK(st == 0 && comm != NULL, "NtAcceptConnectPort64 st=%#lx", (unsigned long)st);
@@ -371,6 +424,40 @@ static void test_port64_i386(void)
     CHECK(st == 0, "NtReplyPort64 st=%#lx", (unsigned long)st);
     WaitForSingleObject(ct, 3000);
     CloseHandle(ct); CloseHandle(g_lpc_ready); CloseHandle(comm); CloseHandle(srv);
+
+    /* Padded 32-bit PORT_MESSAGE regression (DataLength=4, TotalLength=40) */
+    swprintf(g_lpc32_name, 128, L"\\RPC Control\\tt_p2_1440_port32_%lu", (unsigned long)GetCurrentProcessId());
+    USTR un32 = { (USHORT)(wcslen(g_lpc32_name) * 2), (USHORT)((wcslen(g_lpc32_name) + 1) * 2), g_lpc32_name };
+    OA oa32 = { sizeof(oa32), NULL, &un32, 0, NULL, NULL };
+    HANDLE srv32 = NULL;
+    st = pCreate(&srv32, &oa32, 64, 128, 0);
+    CHECK(st == 0 && srv32 != NULL, "NtCreatePort32 st=%#lx", (unsigned long)st);
+    if (st == 0 && srv32) {
+        g_lpc32_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ct32 = CreateThread(NULL, 0, lpc32_client_thread, NULL, 0, NULL);
+        SetEvent(g_lpc32_ready);
+        struct { PORT_MSG32 h; BYTE buf[64]; } m32;
+        memset(&m32, 0, sizeof(m32));
+        st = pListen(srv32, &m32);
+        CHECK(st == 0 && m32.h.TotalLength == sizeof(PORT_MSG32), "NtListenPort32 st=%#lx tlen=%u", (unsigned long)st, m32.h.TotalLength);
+        HANDLE comm32 = NULL;
+        st = pAccept(&comm32, NULL, &m32, TRUE, NULL, NULL);
+        CHECK(st == 0 && comm32 != NULL, "NtAcceptConnectPort32 st=%#lx", (unsigned long)st);
+        st = pComplete(comm32);
+        CHECK(st == 0, "NtCompleteConnectPort32 st=%#lx", (unsigned long)st);
+        memset(&m32, 0, sizeof(m32));
+        st = pReplyWait(srv32, NULL, NULL, &m32);
+        CHECK(st == 0 && m32.h.TotalLength == sizeof(PORT_MSG32) + 4 && m32.h.DataLength == 4,
+              "padded 32-bit rx st=%#lx tlen=%u dlen=%u", (unsigned long)st, m32.h.TotalLength, m32.h.DataLength);
+        DWORD v32 = 0; memcpy(&v32, m32.buf, 4);
+        CHECK(v32 == 0xCAFEBABEu, "padded 32-bit rx val=%#lx", (unsigned long)v32);
+        v32 = 0xBEEFCAFEu; memcpy(m32.buf, &v32, 4);
+        m32.h.DataLength = 4; m32.h.TotalLength = sizeof(PORT_MSG32) + 4;
+        st = pReply(comm32, &m32);
+        CHECK(st == 0, "NtReplyPort32 st=%#lx", (unsigned long)st);
+        WaitForSingleObject(ct32, 3000);
+        CloseHandle(ct32); CloseHandle(g_lpc32_ready); CloseHandle(comm32); CloseHandle(srv32);
+    }
 }
 #endif
 
@@ -422,6 +509,20 @@ static void test_file_post2038(void)
         CloseHandle(hf);
         /* Subsequent SetFileAttributesW must not hit 32-bit stat() EOVERFLOW. */
         CHECK(SetFileAttributesW(path, FILE_ATTRIBUTE_READONLY), "SetFileAttributesW(RO) after post2038 failed %lu", GetLastError());
+        /* Finding 3: failed NtSetInformationFile (read-only handle, no FILE_WRITE_ATTRIBUTES) must not poison cached post-2038 timestamp. */
+        HANDLE hro = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hro != INVALID_HANDLE_VALUE, "CreateFileW(GENERIC_READ) failed");
+        if (hro != INVALID_HANDLE_VALUE) {
+            memset(&fbi, 0, sizeof(fbi));
+            fbi.LastWriteTime.QuadPart = 0x0210000000000000LL;
+            st = pSet(hro, &iosb, &fbi, sizeof(fbi), 4);
+            CHECK(st == (NTSTATUS)0xC0000022, "NtSetInformationFile on RO handle st=%#lx", (unsigned long)st);
+            memset(&fbi, 0, sizeof(fbi));
+            st = pQry(hro, &iosb, &fbi, sizeof(fbi), 4);
+            CHECK(st == 0 && fbi.LastWriteTime.QuadPart == 0x01FC000000000000LL,
+                  "failed NtSetInformationFile poisoned post2038 ft=%#llx", (unsigned long long)fbi.LastWriteTime.QuadPart);
+            CloseHandle(hro);
+        }
         CHECK(SetFileAttributesW(path, FILE_ATTRIBUTE_NORMAL), "SetFileAttributesW(NORMAL) failed %lu", GetLastError());
         DeleteFileW(path);
     }
@@ -536,6 +637,12 @@ static void test_virtual_parity(void)
         CHECK(st == 0 && a != NULL && (ULONG_PTR)a + sz <= 0x20001000u,
               "NtMapViewOfSectionEx(HighestEndingAddress=0x20000FFF) st=%#lx a=%p", (unsigned long)st, a);
         if (st == 0 && a) pUnmap(GetCurrentProcess(), a);
+        /* Finding 4: MEM_TOP_DOWN with HighestEndingAddress=0x20000FFF respects exe image range. */
+        a = NULL; sz = 0x40000;
+        st = pMapEx(hm, GetCurrentProcess(), &a, &off, &sz, MEM_TOP_DOWN, PAGE_READWRITE, &ep, 1);
+        CHECK(st == 0 && a != NULL && (ULONG_PTR)a + sz <= 0x20001000u,
+              "NtMapViewOfSectionEx(TOP_DOWN, 0x20000FFF) st=%#lx a=%p", (unsigned long)st, a);
+        if (st == 0 && a) pUnmap(GetCurrentProcess(), a);
         CloseHandle(hm);
     }
 
@@ -614,7 +721,13 @@ static void test_module_system32_path(void)
 }
 
 /* ================================================================== 10. user32 */
-static LRESULT CALLBACK temp_wndproc_a(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcA(h, m, w, l); }
+static int g_wp_calls;
+static LRESULT CALLBACK temp_wndproc_a(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m == WM_USER + 7) { g_wp_calls++; return 0x42; }
+    return DefWindowProcA(h, m, w, l);
+}
+static LRESULT CALLBACK sub_wndproc_w(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
 static void test_user32_parity(void)
 {
@@ -701,9 +814,48 @@ static void test_user32_parity(void)
         CHECK(((ULONG_PTR)wp_h & 0xFFFF0000u) == 0xFFFF0000u, "expected winproc handle, got %p", (void *)wp_h);
         DestroyWindow(hw2);
         CHECK(UnregisterClassA("tt_p2_1440_unreg_wp", GetModuleHandleA(NULL)), "UnregisterClassA failed");
-        LRESULT lr = CallWindowProcW(wp_h, NULL, WM_NULL, 0, 0);
-        CHECK(lr == 0, "CallWindowProcW on invalidated handle returned %Id", (INT_PTR)lr);
+        g_wp_calls = 0;
+        LRESULT lr = CallWindowProcW(wp_h, NULL, WM_USER + 7, 0, 0);
+        CHECK(lr == 0 && g_wp_calls == 0, "CallWindowProcW on invalidated handle returned %Id calls=%d", (INT_PTR)lr, g_wp_calls);
     }
+
+    /* Finding 2a: Subclassed window's saved WNDPROC handle survives sibling class UnregisterClassA. */
+    WNDCLASSEXA c1 = { sizeof(c1) }, c2 = { sizeof(c2) };
+    c1.lpfnWndProc = temp_wndproc_a; c1.hInstance = GetModuleHandleA(NULL); c1.lpszClassName = "tt_p2_1440_sub_c1";
+    c2.lpfnWndProc = temp_wndproc_a; c2.hInstance = GetModuleHandleA(NULL); c2.lpszClassName = "tt_p2_1440_sub_c2";
+    CHECK(RegisterClassExA(&c1) != 0 && RegisterClassExA(&c2) != 0, "RegisterClassExA c1/c2 failed");
+    HWND hsub = CreateWindowA("tt_p2_1440_sub_c1", "", WS_POPUP, 0, 0, 10, 10, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    CHECK(hsub != NULL, "CreateWindowA(c1) failed");
+    if (hsub) {
+        WNDPROC saved_h = (WNDPROC)SetWindowLongPtrW(hsub, GWLP_WNDPROC, (LONG_PTR)sub_wndproc_w);
+        CHECK(((ULONG_PTR)saved_h & 0xFFFF0000u) == 0xFFFF0000u, "expected subclass handle, got %p", (void *)saved_h);
+        CHECK(UnregisterClassA("tt_p2_1440_sub_c2", GetModuleHandleA(NULL)), "UnregisterClassA(c2) failed");
+        g_wp_calls = 0;
+        LRESULT sr = CallWindowProcW(saved_h, hsub, WM_USER + 7, 0, 0);
+        CHECK(sr == 0x42 && g_wp_calls == 1, "subclassed handle broken after sibling unregister: sr=%Id calls=%d", (INT_PTR)sr, g_wp_calls);
+        DestroyWindow(hsub);
+        CHECK(UnregisterClassA("tt_p2_1440_sub_c1", GetModuleHandleA(NULL)), "UnregisterClassA(c1) failed");
+        g_wp_calls = 0;
+        sr = CallWindowProcW(saved_h, NULL, WM_USER + 7, 0, 0);
+        CHECK(sr == 0 && g_wp_calls == 0, "handle not invalidated after last owner destroyed: sr=%Id calls=%d", (INT_PTR)sr, g_wp_calls);
+    }
+
+    /* Finding 2b: >4096 register/unregister cycles must reclaim proc_slot without exhausting PROC_SLOTS (4096). */
+    int ok_cycles = 0;
+    WNDCLASSEXA cyc = { sizeof(cyc) };
+    cyc.lpfnWndProc = temp_wndproc_a;
+    cyc.hInstance = GetModuleHandleA(NULL);
+    cyc.lpszClassName = "tt_p2_1440_cyc";
+    for (int i = 0; i < 4200; i++) {
+        if (!RegisterClassExA(&cyc)) break;
+        WNDCLASSEXW cw = { sizeof(cw) };
+        if (GetClassInfoExW(cyc.hInstance, L"tt_p2_1440_cyc", &cw) &&
+            (((ULONG_PTR)cw.lpfnWndProc & 0xFFFF0000u) == 0xFFFF0000u)) {
+            ok_cycles++;
+        }
+        UnregisterClassA("tt_p2_1440_cyc", cyc.hInstance);
+    }
+    CHECK(ok_cycles == 4200, "proc_slot exhausted after %d/4200 register/unregister cycles", ok_cycles);
 }
 
 int main(void)

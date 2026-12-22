@@ -2949,8 +2949,18 @@ NTSTATUS tt_vm_unmap_view_preserve(const void *p)
     return 0;
 }
 
+/* Atomically lift PAGE_GUARD on the single page containing addr under mem_lock (NtLockVirtualMemory). */
+bool tt_vm_consume_guard_page(uintptr_t addr)
+{
+    if (!__atomic_load_n(&vm_guards, __ATOMIC_RELAXED)) return false;
+    mem_lock_enter();
+    bool lifted = guard_consume_locked(addr);
+    mem_lock_leave();
+    return lifted;
+}
+
 /* a free address for size bytes inside [lo, hi] (not taken: the caller maps there and retries when another
- * thread was faster). 0: none; (uintptr_t)-1: no pools. */
+ * thread was faster). 0: none; (uintptr_t)-1: no pools / scan budget exhausted. */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
     uintptr_t max = tt_max_app_address();
@@ -2965,7 +2975,8 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
         if (a < alo) return 0;
         uintptr_t best = 0;
         int budget = 4096;
-        while (a <= ahi && span - 1 <= ahi - a && budget-- > 0) {
+        while (a <= ahi && span - 1 <= ahi - a && budget > 0) {
+            budget--;
 #ifdef __i386__
             if (vm_exe_hi && a < vm_exe_hi && a + span > vm_exe_lo) {
                 uintptr_t nxt = (vm_exe_hi + mask) & ~mask;
@@ -2978,16 +2989,32 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
             int r = tt_host_vma(a, true, &v);
             if (r < 0) return (uintptr_t)-1;
             uintptr_t gap_end = r ? (v.lo - 1 < ahi ? v.lo - 1 : ahi) : ahi;
-            if (!r || (v.lo > a && span - 1 <= gap_end - a)) {
+#ifdef __i386__
+            bool clamped_exe = false;
+            if (vm_exe_hi && a < vm_exe_lo && gap_end >= vm_exe_lo) {
+                gap_end = vm_exe_lo - 1;
+                clamped_exe = true;
+            }
+#endif
+            if ((!r || v.lo > a) && gap_end >= a && span - 1 <= gap_end - a) {
                 if (!top_down) return a;
                 uintptr_t cand = (gap_end - (span - 1)) & ~mask;
                 if (cand >= a) best = cand;
             }
+#ifdef __i386__
+            if (clamped_exe) {
+                uintptr_t nxt = (vm_exe_hi + mask) & ~mask;
+                if (nxt <= a) break;
+                a = nxt;
+                continue;
+            }
+#endif
             if (!r || v.hi >= ahi) break;
             uintptr_t nxt = (v.hi + mask) & ~mask;
             if (nxt <= a) break;
             a = nxt;
         }
+        if (!best && budget == 0) return (uintptr_t)-1;
         return best;
     }
     vm_free_node *fn = NULL;
