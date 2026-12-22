@@ -24,29 +24,22 @@ jobs:
     container: archlinux:latest
     timeout-minutes: 30
     steps:
-      - run: pacman -Sy --noconfirm --needed git make mingw-w64-gcc >/dev/null
+      - run: pacman -Syu --noconfirm --needed git mingw-w64-gcc >/dev/null
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - name: Build x64 and x86 fuzzer binaries
         run: |
           set -eu
-          git config --global --add safe.directory '*'
-          make -j4 \
-            build/tests/test_p7f1_seq_fuzz_core_1440.exe \
-            build/tests/test_p7f2_seq_fuzz_sec_1440.exe \
-            build/tests/test_p7f3_seq_fuzz_tail_1440.exe
-          make -j4 ARCH=i386 \
-            build32/tests/test_p7f1_seq_fuzz_core_1440.exe \
-            build32/tests/test_p7f2_seq_fuzz_sec_1440.exe \
-            build32/tests/test_p7f3_seq_fuzz_tail_1440.exe
           mkdir -p stage/x64 stage/x86
-          cp build/tests/test_p7f1_seq_fuzz_core_1440.exe   stage/x64/core.exe
-          cp build/tests/test_p7f2_seq_fuzz_sec_1440.exe    stage/x64/sec.exe
-          cp build/tests/test_p7f3_seq_fuzz_tail_1440.exe   stage/x64/tail.exe
-          cp build32/tests/test_p7f1_seq_fuzz_core_1440.exe stage/x86/core.exe
-          cp build32/tests/test_p7f2_seq_fuzz_sec_1440.exe  stage/x86/sec.exe
-          cp build32/tests/test_p7f3_seq_fuzz_tail_1440.exe stage/x86/tail.exe
+          TEST_LIBS="-lqwave -llz32 -lshell32 -limm32 -lwininet -lwinhttp -lsecur32 -lwintrust -lopengl32 -lpdh -lversion -lmsimg32 -lmswsock -liphlpapi -lcomctl32 -ldwrite -lrpcrt4 -lshlwapi -loleaut32 -lpsapi -lbcrypt -ladvapi32 -lcrypt32 -lwinmm -lxinput -lpathcch -lole32 -lavrt -lhttpapi -lws2_32 -lsynchronization -luser32 -lgdi32 -ld3d11 -ld3d12 -ldxgi -lwbemuuid -luuid"
+          SEC_EXTRA="-lncrypt -ld2d1 -ldwrite -lwindowscodecs -lmf -lmfplat -lmfuuid -lstrmiids -lmmdevapi -ldinput8 -ldxguid -lhid -lole32 -loleaut32 -luuid"
+          for pair in "x64:x86_64-w64-mingw32-gcc" "x86:i686-w64-mingw32-gcc"; do
+            arch="${pair%%:*}"; cc="${pair#*:}"
+            $cc -O2 -Wall -Wextra -static -Itests/seq_fuzz -o stage/$arch/core.exe tests/seq_fuzz/seq_fuzz_core.c -lws2_32 -lole32 -loleaut32 -luuid -luser32
+            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/sec.exe tests/test_p7f2_seq_fuzz_sec_1440.c $TEST_LIBS $SEC_EXTRA
+            $cc -O2 -static -Ithird_party/vulkan -o stage/$arch/tail.exe tests/test_p7f3_seq_fuzz_tail_1440.c $TEST_LIBS
+          done
           ls -lh stage/x64 stage/x86
       - uses: actions/upload-artifact@v4
         with:
