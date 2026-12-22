@@ -123,9 +123,10 @@ static void test_sibling_owned(void)
     DestroyWindow(o);
 }
 
-/* ---- 5. promotion ends with the topmost owned popup ---- */
+/* ---- 5. promotion ends when the topmost owned popup is destroyed or demoted ---- */
 static void test_promotion_cleared(void)
 {
+    /* 5a. destroy topmost owned popup */
     HWND o = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
     HWND p = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, o);
     CHECK(SetWindowPos(p, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "p topmost");
@@ -135,6 +136,34 @@ static void test_promotion_cleared(void)
     HWND n2 = mk("BhCls", 0, WS_POPUP, NULL);
     CHECK(n2 && above(n2, o), "new hidden window must land above the no longer promoted owner");
     DestroyWindow(n2); DestroyWindow(n); DestroyWindow(o);
+
+    /* 5b. demote topmost owned popup via HWND_NOTOPMOST */
+    o = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    p = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, o);
+    CHECK(SetWindowPos(p, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "p topmost (notopmost)");
+    CHECK(SetWindowPos(p, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "p HWND_NOTOPMOST");
+    n = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    CHECK(n && above(n, o), "new window must land above owner after HWND_NOTOPMOST");
+    DestroyWindow(n); DestroyWindow(o);
+
+    /* 5c. demote topmost owned popup via HWND_BOTTOM | SWP_NOOWNERZORDER */
+    o = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    p = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, o);
+    CHECK(SetWindowPos(p, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "p topmost (bottom)");
+    CHECK(SetWindowPos(p, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER), "p HWND_BOTTOM");
+    n = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    CHECK(n && above(n, o), "new window must land above owner after HWND_BOTTOM|SWP_NOOWNERZORDER");
+    DestroyWindow(n); DestroyWindow(o);
+
+    /* 5d. demote topmost owned popup via explicit non-topmost after */
+    o = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    HWND b = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    p = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, o);
+    CHECK(SetWindowPos(p, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE), "p topmost (after)");
+    CHECK(SetWindowPos(p, b, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER), "p after non-topmost b");
+    n = mk("BhCls", 0, WS_POPUP | WS_VISIBLE, NULL);
+    CHECK(n && above(n, o), "new window must land above owner after explicit non-topmost after");
+    DestroyWindow(n); DestroyWindow(b); DestroyWindow(o);
 }
 
 /* ---- 6. new hidden owned window below its promoted owner ---- */
@@ -160,6 +189,17 @@ static BOOL CALLBACK mon_proc(HMONITOR hm, HDC dc, LPRECT r, LPARAM lp)
     g_mon_count++;
     MONITORINFOEXA mi = { 0 }; mi.cbSize = sizeof mi;
     MONITORINFOEXW miw = { 0 }; miw.cbSize = sizeof miw;
+    RECT wa = { 0 };
+    BOOL wa_ok = SystemParametersInfoA(SPI_GETWORKAREA, 0, &wa, 0) &&
+                 wa.left == 0 && wa.top == 0 && wa.right == 1024 && wa.bottom == 768;
+    HWND w_on = CreateWindowExA(0, "STATIC", "", WS_POPUP, 100, 100, 100, 100, NULL, NULL, NULL, NULL);
+    HWND w_off = CreateWindowExA(0, "STATIC", "", WS_POPUP, 1100, 100, 100, 100, NULL, NULL, NULL, NULL);
+    BOOL mfw_ok = w_on && w_off &&
+                  MonitorFromWindow(w_on, MONITOR_DEFAULTTONULL) == hm &&
+                  MonitorFromWindow(w_off, MONITOR_DEFAULTTONULL) == NULL &&
+                  MonitorFromWindow(w_off, MONITOR_DEFAULTTONEAREST) == hm;
+    if (w_off) DestroyWindow(w_off);
+    if (w_on) DestroyWindow(w_on);
     g_mon_ok = GetMonitorInfoA(hm, (MONITORINFO *)&mi) && GetMonitorInfoW(hm, (MONITORINFO *)&miw) &&
                r->left == 0 && r->top == 0 && r->right == 1024 && r->bottom == 768 &&
                mi.rcMonitor.right == 1024 && mi.rcMonitor.bottom == 768 && mi.rcWork.right == 1024 && mi.rcWork.bottom == 768 &&
@@ -168,7 +208,7 @@ static BOOL CALLBACK mon_proc(HMONITOR hm, HDC dc, LPRECT r, LPARAM lp)
                MonitorFromPoint((POINT){ 100, 740 }, MONITOR_DEFAULTTONULL) == hm &&
                MonitorFromPoint((POINT){ 1100, 100 }, MONITOR_DEFAULTTONULL) == NULL &&
                GetSystemMetrics(SM_CXSCREEN) == 1024 && GetSystemMetrics(SM_CYSCREEN) == 768 &&
-               GetSystemMetrics(SM_CMONITORS) == 1;
+               GetSystemMetrics(SM_CMONITORS) == 1 && wa_ok && mfw_ok;
     return TRUE;
 }
 static DWORD WINAPI svc_handler(DWORD c, DWORD t, void *d, void *x)

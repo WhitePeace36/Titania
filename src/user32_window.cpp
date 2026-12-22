@@ -412,6 +412,7 @@ static tt_window *lowest_topmost_locked(tt_window *skip);
 static HWND owner_root_locked(tt_window *c);
 static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int depth);
 static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0);
+static void unpromote_owners_locked(tt_window *w);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
 static void apply_create_minmax(tt_window *w, int cmd);
 extern "C" { void tt_mdi_child_created(HWND client, HWND child); }
@@ -1545,21 +1546,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     zlist_unlink_locked(w);
     win_unlink(w);
     promoted_owners.erase(h);
-    if (w->owner && !promoted_owners.empty()) {   /* owners it promoted stop being promoted without a topmost owned window left */
-        tt_window *o = w;
-        for (int d = 0; d < 32; d++) {
-            tt_window *ow = tt_window_get(owner_root_locked(o));
-            if (!ow || ow == w || ow == o) break;
-            if (promoted_owners.count(ow->hwnd)) {
-                std::vector<HWND> owned;
-                collect_owned_locked(ow, owned, 0);
-                bool tm = false;
-                for (HWND x : owned) if (tt_window *c = tt_window_get(x); c && (c->exstyle & 0x8u)) { tm = true; break; }
-                if (!tm) promoted_owners.erase(ow->hwnd);
-            }
-            o = ow;
-        }
-    }
+    unpromote_owners_locked(w);
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
     w->title = NULL;
     uint8_t *extra = w->extra;   /* other threads copy it under win_lock (extra_copy), this one is its own */
@@ -2589,6 +2576,23 @@ static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notifi
         place_owned_above_locked(owned[i], notified, depth + 1);
     }
 }
+static void unpromote_owners_locked(tt_window *w)
+{
+    if (!w->owner || promoted_owners.empty()) return;
+    tt_window *o = w;
+    for (int d = 0; d < 32; d++) {
+        tt_window *ow = tt_window_get(owner_root_locked(o));
+        if (!ow || ow == w || ow == o) break;
+        if (promoted_owners.count(ow->hwnd)) {
+            std::vector<HWND> owned;
+            collect_owned_locked(ow, owned, 0);
+            bool tm = false;
+            for (HWND x : owned) if (tt_window *c = tt_window_get(x); c && (c->exstyle & 0x8u)) { tm = true; break; }
+            if (!tm) promoted_owners.erase(ow->hwnd);
+        }
+        o = ow;
+    }
+}
 static tt_window *owner_chain_root_locked(tt_window *w)
 {
     tt_window *cur = w;
@@ -2697,6 +2701,8 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
                 promoted_owners.erase(root->hwnd);
                 promoted_owners.erase(w->hwnd);
                 if (!no_owner_zorder) set_owned_topmost_flags_locked(root->hwnd, false);
+                unpromote_owners_locked(root);
+                if (root != w) unpromote_owners_locked(w);
                 if (tt_window *lt = lowest_topmost_locked(root)) insert_below_locked(root, lt);
                 else place_top(root);
                 if (!no_owner_zorder) place_owned_above_locked(root, owned_notified);
@@ -2724,6 +2730,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             w->exstyle &= ~0x8u;
             promoted_owners.erase(w->hwnd);
             if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, false);
+            unpromote_owners_locked(w);
         }
         if (toplevel && !no_owner_zorder && w->owner) {
             std::vector<tt_window *> owners;
@@ -2758,6 +2765,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             else w->exstyle &= ~0x8u;
             promoted_owners.erase(w->hwnd);
             if (!no_owner_zorder) set_owned_topmost_flags_locked(w->hwnd, tm);
+            if (!tm) unpromote_owners_locked(w);
             insert_below_locked(w, a);
             if (!no_owner_zorder) place_owned_above_locked(w, owned_notified);
         } else {

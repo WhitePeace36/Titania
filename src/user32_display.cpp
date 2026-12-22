@@ -10,13 +10,22 @@ extern int tt_mouse_buttons_swapped;
 
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; WCHAR szDevice[32]; } MONITORINFOEXW;
 typedef struct { DWORD cbSize; RECT rcMonitor, rcWork; DWORD dwFlags; char szDevice[32]; } MONITORINFOEXA;
+static bool windisc_rect_on(const RECT *r)
+{
+    int64_t l = r->left, t = r->top, rt = r->right, bt = r->bottom;
+    if (l >= rt || t >= bt) { rt = l + 1; bt = t + 1; }
+    return rt > 0 && l < 1024 && bt > 0 && t < 768;
+}
 int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
 {
+    bool non_inter = tt_thread_has_teb() && !is_interactive_winsta();
     if (on_screen) *on_screen = true;
-    if (w->fullscreen) return w->fs_monitor;
-    int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_ACQUIRE);
-    if (mon1 > 0 && mon1 - 1 < tt_wl_monitor_count())
-        return mon1 - 1;
+    if (!non_inter) {
+        if (w->fullscreen) return w->fs_monitor;
+        int mon1 = __atomic_load_n(&w->inherited_mon1, __ATOMIC_ACQUIRE);
+        if (mon1 > 0 && mon1 - 1 < tt_wl_monitor_count())
+            return mon1 - 1;
+    }
     RECT r = w->rect;
     if (tt_is_child(w)) {
         if (tt_window *p = tt_window_get(w->parent)) {
@@ -25,6 +34,10 @@ int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
             LONG x = 0, y = 0;
             if (foreign_parent_origin(w, &x, &y)) OffsetRect_(&r, x, y);
         }
+    }
+    if (non_inter) {
+        if (on_screen) *on_screen = windisc_rect_on(&r);
+        return 0;
     }
     uint32_t saved_ctx = thread_dpi_ctx;
     if (w->dpi_ctx) thread_dpi_ctx = w->dpi_ctx;
@@ -59,12 +72,7 @@ static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
     if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     NTSTATUS pst = 0;
     if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
-    if (!is_interactive_winsta()) {
-        int64_t l = r->left, t = r->top, rt = r->right, bt = r->bottom;
-        if (l >= rt || t >= bt) { rt = l + 1; bt = t + 1; }
-        bool on = rt > 0 && l < 1024 && bt > 0 && t < 768;
-        return monitor_by_flags(0, on, f);
-    }
+    if (!is_interactive_winsta()) return monitor_by_flags(0, windisc_rect_on(r), f);
     bool on_screen;
     int i = monitor_from_rect(r, &on_screen);
     return monitor_by_flags(i, on_screen, f);
@@ -2215,7 +2223,7 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return spi_get_const(5000);
     case 0x30: /* SPI_GETWORKAREA */
         if (!p || !tt_mem_writable(p, sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-        *(RECT *)p = monitor_rect(0);
+        *(RECT *)p = is_interactive_winsta() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 };
         return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ return spi_get_u32(spi_kbd_speed);
     case 0x0B: /* SPI_SETKEYBOARDSPEED */
