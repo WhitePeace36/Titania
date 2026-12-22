@@ -95,7 +95,9 @@ static WINAPI __attribute__((noinline, cold)) void handle_lock_slow(uint32_t *l)
             if (__atomic_compare_exchange_n(l, &v, (v - 2u) | 1u, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
             continue;
         }
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         ms_futex_wait(l, v, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
         v = __atomic_load_n(l, __ATOMIC_RELAXED);
     }
 }
@@ -131,6 +133,7 @@ static inline __attribute__((always_inline)) int stripe_pop_slot(uint32_t s)
     while (st.next_fresh < MAX_HANDLES) {
         uint32_t cand = st.next_fresh;
         st.next_fresh += HSTRIPE_CNT;
+        if (__builtin_expect(cand >= 0x1380u && cand < 0x1390u, 0)) continue;   /* reserved for user objects 0x4E00..0x4E3F */
         if (!handles[cand]) return (int)cand;
     }
     if (st.free_head != st.free_tail)
@@ -172,6 +175,9 @@ static FreeObjectsState g_free_objs;
 static constexpr uint32_t TLS_OBJ_CAP = 16;
 static __thread tt_object *tls_free_objs = nullptr;
 static __thread uint32_t tls_free_objs_n = 0;
+static pthread_key_t tls_free_objs_key;
+static pthread_once_t tls_free_objs_once = PTHREAD_ONCE_INIT;
+static bool tls_free_objs_key_ready = false;
 static void tls_free_objs_flush(void)
 {
     if (!tls_free_objs) return;
@@ -183,6 +189,18 @@ static void tls_free_objs_flush(void)
     *(tt_object **)&tail->name = free_objects;
     free_objects = head;
     pthread_mutex_unlock(&free_objects_lock);
+}
+static void tls_free_objs_dtor(void *) { tls_free_objs_flush(); }
+static void tls_free_objs_key_init(void)
+{
+    if (pthread_key_create(&tls_free_objs_key, tls_free_objs_dtor) == 0)
+        __atomic_store_n(&tls_free_objs_key_ready, true, __ATOMIC_RELEASE);
+}
+static __attribute__((noinline, cold)) void tls_free_objs_arm(void)
+{
+    pthread_once(&tls_free_objs_once, tls_free_objs_key_init);
+    if (__atomic_load_n(&tls_free_objs_key_ready, __ATOMIC_ACQUIRE))
+        pthread_setspecific(tls_free_objs_key, (void *)1);
 }
 tt_object *tt_object_new(int type)
 {
@@ -210,6 +228,7 @@ tt_object *tt_object_new(int type)
             }
         }
         pthread_mutex_unlock(&free_objects_lock);
+        if (tls_free_objs_n) tls_free_objs_arm();
     }
     if (o) {
         /* refs stays 0 until the rest is clear: a racing tt_handle_get never revives it early */
@@ -231,6 +250,7 @@ tt_object *tt_object_new(int type)
 static void object_recycle(tt_object *o)
 {
     if (__builtin_expect(tls_free_objs_n < TLS_OBJ_CAP, 1)) {
+        if (__builtin_expect(tls_free_objs_n == 0, 0)) tls_free_objs_arm();
         *(tt_object **)&o->name = tls_free_objs;
         tls_free_objs = o;
         tls_free_objs_n++;
@@ -1886,7 +1906,7 @@ static TT_AI bool obj_signaled(tt_object *o, pid_t tid)
     case TT_OBJ_SEMAPHORE: return tt_sms(o)->count > 0;
     case TT_OBJ_THREAD: return o->u.thread.t ? o->u.thread.t->finished : ms_rthread_ended(o);   /* (a child's primary thread: no tt_thread) */
     case TT_OBJ_PROCESS: return o->u.process.exited;
-    case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) != 0;   /* a wait does not take the packet */
+    case TT_OBJ_IOCP: return __atomic_load_n(&o->u.iocp.queued, __ATOMIC_SEQ_CST) != 0;   /* a wait does not take the packet (Dekker pair with iocp.cpp) */
     case TT_OBJ_FILE: {
         uint8_t pf = __atomic_load_n(&o->port_flags, __ATOMIC_ACQUIRE);
         if (pf & 2u) return false;

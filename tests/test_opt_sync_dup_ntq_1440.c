@@ -58,16 +58,30 @@ static void test_striped_handles_and_dup(void)
     CHECK(GetProcessHandleCount(self, &hc1) && hc1 == hc0 + 1,
           "handle count +1: got %lu expected %lu", (unsigned long)hc1, (unsigned long)(hc0 + 1));
 
-    /* Allocate 1400 duplicates on one thread (> 1024 single-stripe capacity) to test overflow. */
+    /* Allocate 1400 duplicates on one thread (> 1024 single-stripe capacity) to test overflow
+     * AND verify no kernel handle collides with reserved user-object handles [0x4E00, 0x4E40). */
     enum { NOVER = 1400 };
     HANDLE hs[NOVER];
     for (int i = 0; i < NOVER; i++) {
         hs[i] = NULL;
         BOOL ok = DuplicateHandle(self, base, self, &hs[i], 0, (i & 1) ? TRUE : FALSE, DUPLICATE_SAME_ACCESS);
         CHECK(ok && hs[i] != NULL && hs[i] != base, "overflow dup %d", i);
+        uintptr_t hv = (uintptr_t)hs[i];
+        CHECK(hv < 0x4E00u || hv >= 0x4E40u, "dup %d collided with user-object range: %p", i, hs[i]);
         DWORD info = 0;
         CHECK(GetHandleInformation(hs[i], &info) && info == ((i & 1) ? HANDLE_FLAG_INHERIT : 0u),
               "dup %d inherit flag=%lu", i, (unsigned long)info);
+    }
+    /* Verify GetProcessWindowStation() (0x4E00) stays intact while >100 handles are open on main thread. */
+    HWINSTA ws = GetProcessWindowStation();
+    CHECK(ws != NULL, "GetProcessWindowStation");
+    if (ws) {
+        DWORD ws_fl = 0;
+        CHECK(GetHandleInformation((HANDLE)ws, &ws_fl), "GetHandleInformation(winsta)");
+        HANDLE ws_dup = NULL;
+        CHECK(DuplicateHandle(self, (HANDLE)ws, self, &ws_dup, 0, FALSE, DUPLICATE_SAME_ACCESS) && ws_dup != NULL,
+              "DuplicateHandle(winsta)");
+        if (ws_dup) CHECK(CloseHandle(ws_dup), "CloseHandle(ws_dup)");
     }
     CHECK(GetProcessHandleCount(self, &hc2) && hc2 == hc1 + NOVER,
           "handle count +%d: got %lu expected %lu", NOVER, (unsigned long)hc2, (unsigned long)(hc1 + NOVER));

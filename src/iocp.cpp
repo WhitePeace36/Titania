@@ -271,8 +271,7 @@ WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
 TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
 TT_AI void port_unlock(port *p)
 {
-    /* SEQ_CST sub pairs Dekker-wise with sync.cpp entry_link's SEQ_CST wait_head store. */
-    if (__builtin_expect(__atomic_sub_fetch(&p->lock, 1u, __ATOMIC_SEQ_CST) != 0, 0)) ms_futex_wake(&p->lock, 1);
+    if (__builtin_expect(__atomic_sub_fetch(&p->lock, 1u, __ATOMIC_RELEASE) != 0, 0)) ms_futex_wake(&p->lock, 1);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     if (__builtin_expect(--tt_nosuspend == 0 && tt_suspend_pending, 0)) ms_nosuspend_slow();
 }
@@ -312,7 +311,7 @@ TT_AI void publish_count(port *p)
     uint32_t sig = (p->count != 0 ? 1u : 0u) | (p->closed ? PORT_CLOSED_BIT : 0u);
     if (__builtin_expect(sig != p->pub_sig, 0)) {
         p->pub_sig = sig;
-        if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, sig, __ATOMIC_RELEASE);
+        if (p->obj) __atomic_store_n(&p->obj->u.iocp.queued, sig, __ATOMIC_SEQ_CST);   /* Dekker pair with sync.cpp entry_link/obj_signaled */
     }
 }
 /* the waiting thread's wake word (the wake_sleeping protocol of sync.cpp: no syscall while it is awake) */
@@ -473,7 +472,7 @@ WINAPI TT_NOSP int iocp_post_wcp_ms(tt_object *o, ULONG_PTR key, void *ov, DWORD
         publish_count(p);
         bool first = p->count == 1;
         port_unlock(p);
-        if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_ACQUIRE) != nullptr, 0))
+        if (first && __builtin_expect(__atomic_load_n(&o->wait_head, __ATOMIC_SEQ_CST) != nullptr, 0))
             ms_obj_wake_port(o);   /* threads waiting on the port object */
         return 1;
     }
