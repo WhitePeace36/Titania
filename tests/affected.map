@@ -8017,3 +8017,7 @@ src/util/service_profile.h     ^(wave_ax_com_skel_1439|test_wave_as_svc_prof_143
 src/kernel32_ext.cpp           ^wave_ax_com_skel_1439\b
 src/misc.cpp                   ^wave_ax_com_skel_1439\b
 tests/test_wave_ax_com_skel_1439.c ^wave_ax_com_skel_1439\b
+src/dbghelp.cpp                ^(wave_ba_dbghelp_1439|test_wow64_dbghelp_1435|dbghelp)\b
+src/kernel32_ext.cpp           ^(wave_ba_dbghelp_1439|test_wow64_dbghelp_1435)\b
+src/debugapi.cpp               ^(wave_ba_dbghelp_1439|debugapi)\b
+tests/test_wave_ba_dbghelp_1439.c ^wave_ba_dbghelp_1439\b

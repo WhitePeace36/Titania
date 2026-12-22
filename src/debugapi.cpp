@@ -117,6 +117,9 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process
 int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);   /* builtin_programs.cpp */
 #if !TT_64
 extern uint8_t *tt_peb64_shadow;
+#else
+extern int tt_process_is_32bit(HANDLE h);
+extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx);
 #endif
 extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);
 namespace {
@@ -961,12 +964,34 @@ struct target_thread { DWORD tid; HANDLE h; tt_object *obj; };
 struct target {
     DWORD pid; int fd; HANDLE hproc; tt_object *hproc_obj = nullptr;
     bool hung, exit_reported, pending, synth, only_this;   /* only_this: DEBUG_ONLY_THIS_PROCESS (no NEWCHILD from it) */
+    bool is_attach = false;
+    bool wow64_mods_queued = false;
+    bool wow64_init_bp_done = false;
     DWORD ptid, pcode;
     std::vector<target_thread> threads;   /* the thread handles of its events (ours to close) */
     std::vector<queued_ev> attach_q;                 /* initial attach events buffered synchronously on attach */
     size_t attach_pos = 0;
     std::vector<DWORD> attach_susp_tids;             /* threads suspended at NtDebugActiveProcess until their fake CREATE is continued */
 };
+#if TT_64
+void append_wow64_host_dll_events(DWORD pid, DWORD tid, std::vector<queued_ev> &dst)
+{
+    struct Ctx { DWORD tid; std::vector<queued_ev> *dst; };
+    Ctx c = { tid, &dst };
+    auto cb = [](void *p, DWORD64 base, DWORD size, const WCHAR *wpath) {
+        (void)size; (void)wpath;
+        Ctx *x = (Ctx *)p;
+        queued_ev q = {};
+        q.m.op = DBGM_EVENT;
+        q.m.tid = x->tid;
+        q.m.code = 6;   /* LOAD_DLL_DEBUG_EVENT */
+        q.m.a[0] = base;
+        q.fd = -1;
+        x->dst->push_back(q);
+    };
+    tt_k32_enum_wow64_host_modules(pid, cb, &c);
+}
+#endif
 struct debug_object {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     std::vector<target *> t;
@@ -1518,6 +1543,24 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 continue;
             }
             if (m.op != DBGM_EVENT || m.code < 1 || m.code > 8) { if (fd >= 0) close(fd); continue; }
+#if TT_64
+            /* Win11 64->32 WoW64 debugging: emit 64-bit WoW64 host DLL loads right after CREATE_PROCESS
+             * and follow the initial 64-bit EXCEPTION_BREAKPOINT with STATUS_WX86_BREAKPOINT. */
+            if (t->hproc && tt_process_is_32bit(t->hproc) > 0) {
+                if (m.code == 3 && !t->wow64_mods_queued) {
+                    t->wow64_mods_queued = true;
+                    append_wow64_host_dll_events(t->pid, m.tid, t->attach_q);
+                } else if (m.code == 1 && m.exc_code == 0x80000003u && (m.flags & 1) &&
+                           !t->is_attach && !t->wow64_init_bp_done) {
+                    t->wow64_init_bp_done = true;
+                    queued_ev q = {};
+                    q.m = m;
+                    q.m.exc_code = 0x4000001Fu;   /* STATUS_WX86_BREAKPOINT */
+                    q.fd = -1;
+                    t->attach_q.push_back(q);
+                }
+            }
+#endif
             if (win_ev) convert_win(t, m, win_ev, ex, fd);
             else convert_nt(t, m, nt_ev, fd);
             pthread_mutex_unlock(&d->mu);
@@ -1865,8 +1908,22 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
         if ((q.m.code == 2 || q.m.code == 3) && q.m.tid) attach_susp_tids.push_back(q.m.tid);
     }
 
+#if TT_64
+    bool wow64_attach_mods = false;
+    if (hp && tt_process_is_32bit(hp) > 0 && !init_q.empty() && init_q[0].m.code == 3) {
+        std::vector<queued_ev> w64_evs;
+        append_wow64_host_dll_events(pid, init_q[0].m.tid, w64_evs);
+        init_q.insert(init_q.begin() + 1, w64_evs.begin(), w64_evs.end());
+        wow64_attach_mods = true;
+    }
+#endif
+
     pthread_mutex_lock(&d->mu);
     target *t = add_target_locked(d, pid, sv[0], hp, true);
+    t->is_attach = true;
+#if TT_64
+    t->wow64_mods_queued = wow64_attach_mods;
+#endif
     t->attach_q = std::move(init_q);
     t->attach_pos = 0;
     t->attach_susp_tids = std::move(attach_susp_tids);

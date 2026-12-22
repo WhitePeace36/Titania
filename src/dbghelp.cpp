@@ -336,13 +336,17 @@ struct remote_mod_dbg {
     WORD machine = 0;
 };
 extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx, DWORD *err_out);
+#ifdef __x86_64__
+extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx);
+#endif
 
 bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out, DWORD *err_out, bool for_enum = false, DWORD opts = 0xFFFFFFFFu)
 {
     out.clear();
     if (!process) { if (err_out) *err_out = 0xC0000008u /* STATUS_INVALID_HANDLE */; return false; }
     auto gpid = api<DWORD (WINAPI *)(HANDLE)>("kernel32", "GetProcessId");
-    if (!gpid || !gpid(process)) { if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */; return false; }
+    DWORD pid = gpid ? gpid(process) : 0;
+    if (!pid) { if (err_out) *err_out = 0xC000000Bu /* STATUS_INVALID_CID */; return false; }
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     struct Ctx { HANDLE proc; rpm_t rpm; std::vector<remote_mod_dbg> *out; };
     Ctx ctx = { process, api<rpm_t>("kernel32", "ReadProcessMemory"), &out };
@@ -384,23 +388,30 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
         return false;
     }
 #ifdef __x86_64__
-    /* Windows 64-bit dbghelp filters 32-bit WoW64 DLLs unless SYMOPT_INCLUDE_32BIT_MODULES (0x2000) is set,
-     * keeping only 64-bit modules plus the main executable; with it set, EnumerateLoadedModules* visits the
-     * main .exe in both the 64-bit and 32-bit module lists. */
+    /* Win11 64-bit dbghelp on a 32-bit WoW64 process enumerates the 64-bit PEB view (main 32-bit .exe +
+     * 64-bit WoW64 host layer modules in system32: ntdll, wow64*), and when SYMOPT_INCLUDE_32BIT_MODULES
+     * (0x2000) is set, also appends the 32-bit PEB32 module list (EnumerateLoadedModules* visits the main
+     * .exe in both lists; SymInitialize/SymRefreshModuleList deduplicate by base). */
     auto is_wow = api<BOOL (WINAPI *)(HANDLE, BOOL *)>("kernel32", "IsWow64Process");
     BOOL wow64 = FALSE;
     if (is_wow && is_wow(process, &wow64) && wow64 && !out.empty()) {
+        std::vector<remote_mod_dbg> host_mods;
+        Ctx hctx = { process, ctx.rpm, &host_mods };
+        tt_k32_enum_wow64_host_modules(pid, on_mod, &hctx);
+        for (auto &hm : host_mods) if (!hm.machine) hm.machine = 0x8664u;
         DWORD eff_opts = (opts == 0xFFFFFFFFu) ? __atomic_load_n(&global_options, __ATOMIC_RELAXED) : opts;
-        if (!(eff_opts & 0x00002000u)) {
-            std::vector<remote_mod_dbg> filt;
-            filt.reserve(out.size());
-            for (size_t i = 0; i < out.size(); i++) {
-                if (i == 0 || out[i].machine != 0x14Cu) filt.push_back(std::move(out[i]));
-            }
-            out.swap(filt);
-        } else if (for_enum) {
-            out.push_back(out[0]);
+        std::vector<remote_mod_dbg> combined;
+        combined.reserve(out.size() + host_mods.size() + 1);
+        combined.push_back(out[0]);
+        for (auto &hm : host_mods) combined.push_back(std::move(hm));
+        if (eff_opts & 0x00002000u) {
+            if (for_enum) combined.push_back(out[0]);
+            for (size_t i = 1; i < out.size(); i++) combined.push_back(std::move(out[i]));
+        } else {
+            for (size_t i = 1; i < out.size(); i++)
+                if (out[i].machine != 0x14Cu) combined.push_back(std::move(out[i]));
         }
+        out.swap(combined);
     }
 #else
     (void)for_enum; (void)opts;
@@ -826,6 +837,30 @@ static WINAPI DWORD64 tt_SymLoadModuleExW(HANDLE process, HANDLE file, const WCH
                 base = fbase;
             }
             if (!size && have_file_layout) size = fsize;
+        }
+    }
+    if (!have_file_layout && !self_proc && base && !(flags & 1 /* SLMFLAG_VIRTUAL */) && !is_deferred) {
+        typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+        auto rpm = api<rpm_t>("kernel32", "ReadProcessMemory");
+        uint8_t hdr[1024];
+        SIZE_T got = 0;
+        if (rpm && rpm(process, (const void *)(uintptr_t)base, hdr, sizeof hdr, &got) && got >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
+            uint32_t pe = 0;
+            memcpy(&pe, hdr + 0x3C, 4);
+            if (pe <= got && got - pe >= 24 && memcmp(hdr + pe, "PE\0\0", 4) == 0) {
+                memcpy(&fmach, hdr + pe + 4, 2);
+                memcpy(&ftstamp, hdr + pe + 8, 4);
+                if (got - pe >= 24 + 0x44) {
+                    uint16_t magic = 0;
+                    memcpy(&magic, hdr + pe + 24, 2);
+                    if (magic == 0x10B || magic == 0x20B) {
+                        memcpy(&fsize, hdr + pe + 24 + 0x38, 4);
+                        memcpy(&fcsum, hdr + pe + 24 + 0x40, 4);
+                        if (!size && fsize) size = fsize;
+                    }
+                }
+                have_file_layout = true;
+            }
         }
     }
     if (!base) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return 0; }

@@ -242,8 +242,12 @@ static void test_self_suspend_stack_walk(void)
 
 #ifdef _WIN64
 struct mod_counts {
+    HANDLE proc;
     unsigned total;
     unsigned exe;
+    unsigned ntdll;
+    unsigned mod32;
+    unsigned mod64;
     DWORD64 exe_base;
 };
 
@@ -252,6 +256,28 @@ static BOOL is_exe_name(const WCHAR *name)
     if (!name) return FALSE;
     size_t n = wcslen(name);
     return (n >= 4 && _wcsicmp(name + n - 4, L".exe") == 0) || _wcsicmp(name, L"msinfo32") == 0;
+}
+
+static BOOL is_ntdll_name(const WCHAR *name)
+{
+    if (!name) return FALSE;
+    const WCHAR *s = wcsrchr(name, L'\\');
+    const WCHAR *base = s ? s + 1 : name;
+    return _wcsicmp(base, L"ntdll.dll") == 0 || _wcsicmp(base, L"ntdll") == 0;
+}
+
+static WORD read_remote_machine(HANDLE proc, DWORD64 base)
+{
+    IMAGE_DOS_HEADER dos;
+    DWORD sig = 0;
+    IMAGE_FILE_HEADER fh;
+    if (!ReadProcessMemory(proc, (const void *)(ULONG_PTR)base, &dos, sizeof dos, NULL) ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    if (!ReadProcessMemory(proc, (const void *)(ULONG_PTR)(base + dos.e_lfanew), &sig, sizeof sig, NULL) ||
+        sig != IMAGE_NT_SIGNATURE) return 0;
+    if (!ReadProcessMemory(proc, (const void *)(ULONG_PTR)(base + dos.e_lfanew + sizeof sig), &fh, sizeof fh, NULL))
+        return 0;
+    return fh.Machine;
 }
 
 static BOOL CALLBACK enum_cb_w(PCWSTR name, DWORD64 base, ULONG size, PVOID ctx)
@@ -263,6 +289,10 @@ static BOOL CALLBACK enum_cb_w(PCWSTR name, DWORD64 base, ULONG size, PVOID ctx)
         c->exe++;
         if (!c->exe_base) c->exe_base = base;
     }
+    if (is_ntdll_name(name)) c->ntdll++;
+    WORD mach = read_remote_machine(c->proc, base);
+    if (mach == IMAGE_FILE_MACHINE_I386) c->mod32++;
+    else if (mach == IMAGE_FILE_MACHINE_AMD64) c->mod64++;
     return TRUE;
 }
 
@@ -271,7 +301,33 @@ static BOOL CALLBACK sym_cb_w(PCWSTR name, DWORD64 base, PVOID ctx)
     struct mod_counts *c = (struct mod_counts *)ctx;
     c->total++;
     if ((c->exe_base && base == c->exe_base) || is_exe_name(name)) c->exe++;
+    if (is_ntdll_name(name)) c->ntdll++;
+    WORD mach = read_remote_machine(c->proc, base);
+    if (mach == IMAGE_FILE_MACHINE_I386) c->mod32++;
+    else if (mach == IMAGE_FILE_MACHINE_AMD64) c->mod64++;
     return TRUE;
+}
+
+struct win_wait_ctx { DWORD pid; BOOL found; };
+static BOOL CALLBACK win_wait_cb(HWND hwnd, LPARAM lp)
+{
+    struct win_wait_ctx *c = (struct win_wait_ctx *)lp;
+    DWORD pid = 0;
+    if (GetWindowThreadProcessId(hwnd, &pid) && pid == c->pid && IsWindowVisible(hwnd)) {
+        c->found = TRUE;
+        return FALSE;
+    }
+    return TRUE;
+}
+static void wait_child_window_visible(DWORD pid, DWORD timeout_ms)
+{
+    DWORD end = GetTickCount() + timeout_ms;
+    for (;;) {
+        struct win_wait_ctx c = { pid, FALSE };
+        EnumWindows(win_wait_cb, (LPARAM)&c);
+        if (c.found || (int)(GetTickCount() - end) >= 0) break;
+        Sleep(25);
+    }
 }
 
 static void test_wow64_symopt_32bit(void)
@@ -309,39 +365,45 @@ static void test_wow64_symopt_32bit(void)
         /* If 32-bit runtime isn't present in this environment, skip gracefully */
         return;
     }
-    WaitForInputIdle(pi.hProcess, 3000);
-    Sleep(150);
+    WaitForInputIdle(pi.hProcess, 5000);
+    wait_child_window_visible(pi.dwProcessId, 5000);
 
     DWORD old_opt = pGetOpt();
-    /* Default (no SYMOPT_INCLUDE_32BIT_MODULES): only main .exe (no extra 32-bit DLLs) */
+    /* Default (no SYMOPT_INCLUDE_32BIT_MODULES): Win11 yields 1 32-bit main .exe + 64-bit WoW64 host modules */
     pSetOpt(old_opt & ~SYMOPT_INCLUDE_32BIT_MODULES);
-    struct mod_counts ec0 = {0, 0, 0}, sc0 = {0, 0, 0};
+    struct mod_counts ec0 = {pi.hProcess, 0, 0, 0, 0, 0, 0}, sc0 = {pi.hProcess, 0, 0, 0, 0, 0, 0};
     CHECK(pEnumL(pi.hProcess, enum_cb_w, &ec0), "EnumerateLoadedModulesW64 (default) failed: %lu", GetLastError());
-    CHECK(ec0.exe == 1 && ec0.total == 1, "default enum: total=%u exe=%u (want 1/1)", ec0.total, ec0.exe);
+    CHECK(ec0.exe == 1 && ec0.mod32 == 1 && ec0.mod64 >= 4 && ec0.ntdll == 1 && ec0.total == ec0.mod32 + ec0.mod64,
+          "default enum: total=%u exe=%u mod32=%u mod64=%u ntdll=%u", ec0.total, ec0.exe, ec0.mod32, ec0.mod64, ec0.ntdll);
 
     sc0.exe_base = ec0.exe_base;
     CHECK(pInit(pi.hProcess, NULL, TRUE), "SymInitialize (default) failed: %lu", GetLastError());
     CHECK(pSymEnum(pi.hProcess, sym_cb_w, &sc0), "SymEnumerateModulesW64 (default) failed");
-    CHECK(sc0.exe == 1 && sc0.total == 1, "default sym: total=%u exe=%u (want 1/1)", sc0.total, sc0.exe);
+    CHECK(sc0.exe == 1 && sc0.mod32 == 1 && sc0.mod64 == ec0.mod64 && sc0.ntdll == 1 && sc0.total == ec0.total,
+          "default sym: total=%u exe=%u mod32=%u mod64=%u ntdll=%u", sc0.total, sc0.exe, sc0.mod32, sc0.mod64, sc0.ntdll);
 
     /* Toggle SYMOPT_INCLUDE_32BIT_MODULES on and SymRefreshModuleList on same initialized handle */
     pSetOpt(old_opt | SYMOPT_INCLUDE_32BIT_MODULES);
     CHECK(pRefresh(pi.hProcess), "SymRefreshModuleList (+32bit) failed: %lu", GetLastError());
-    struct mod_counts scr = {0, 0, ec0.exe_base};
+    struct mod_counts scr = {pi.hProcess, 0, 0, 0, 0, 0, ec0.exe_base};
     CHECK(pSymEnum(pi.hProcess, sym_cb_w, &scr), "SymEnumerateModulesW64 (refresh +32bit) failed");
-    CHECK(scr.exe == 1 && scr.total > 2, "refresh +32bit sym: total=%u exe=%u (want >2/1)", scr.total, scr.exe);
+    CHECK(scr.exe == 1 && scr.mod32 > 2 && scr.mod64 == ec0.mod64 && scr.ntdll == 2 && scr.total > sc0.total,
+          "refresh +32bit sym: total=%u exe=%u mod32=%u mod64=%u ntdll=%u", scr.total, scr.exe, scr.mod32, scr.mod64, scr.ntdll);
     pClean(pi.hProcess);
 
-    /* With SYMOPT_INCLUDE_32BIT_MODULES: all 32-bit modules, enum visits .exe twice, sym once */
+    /* With SYMOPT_INCLUDE_32BIT_MODULES: 64-bit WoW64 host + all 32-bit modules, enum visits .exe twice, sym once */
     pSetOpt(old_opt | SYMOPT_INCLUDE_32BIT_MODULES);
-    struct mod_counts ec1 = {0, 0, 0}, sc1 = {0, 0, 0};
+    struct mod_counts ec1 = {pi.hProcess, 0, 0, 0, 0, 0, 0}, sc1 = {pi.hProcess, 0, 0, 0, 0, 0, 0};
     CHECK(pEnumL(pi.hProcess, enum_cb_w, &ec1), "EnumerateLoadedModulesW64 (+32bit) failed: %lu", GetLastError());
     sc1.exe_base = ec1.exe_base;
     CHECK(pInit(pi.hProcess, NULL, TRUE), "SymInitialize (+32bit) failed: %lu", GetLastError());
     CHECK(pSymEnum(pi.hProcess, sym_cb_w, &sc1), "SymEnumerateModulesW64 (+32bit) failed");
     CHECK(sc1.exe == 1 && ec1.exe == 2, "+32bit exe counts: sym=%u enum=%u (want 1/2)", sc1.exe, ec1.exe);
-    CHECK(sc1.total > 2 && ec1.total == sc1.total + 1,
-          "+32bit total counts: sym=%u enum=%u (want >2 and sym+1)", sc1.total, ec1.total);
+    CHECK(sc1.ntdll == 2 && ec1.ntdll == 2, "+32bit ntdll counts: sym=%u enum=%u (want 2/2)", sc1.ntdll, ec1.ntdll);
+    CHECK(sc1.mod64 == ec0.mod64 && ec1.mod64 == ec0.mod64 && sc1.mod32 > 2 && ec1.mod32 == sc1.mod32 + 1,
+          "+32bit arch counts: sym32=%u enum32=%u sym64=%u enum64=%u", sc1.mod32, ec1.mod32, sc1.mod64, ec1.mod64);
+    CHECK(sc1.total > sc0.total && ec1.total == sc1.total + 1,
+          "+32bit total counts: sym=%u enum=%u (want >%u and sym+1)", sc1.total, ec1.total, sc0.total);
     pClean(pi.hProcess);
 
     pSetOpt(old_opt);

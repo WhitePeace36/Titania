@@ -2142,6 +2142,85 @@ static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out)
         out.push_back(rm);
     }
 }
+extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, DWORD64 base, DWORD size, const WCHAR *wpath), void *ctx)
+{
+    if (!cb) return;
+    std::vector<remote_mod> w64;
+    psapi_wow64_host_mods(pid, w64);
+    for (const auto &rm : w64)
+        cb(ctx, (DWORD64)(uintptr_t)rm.me.modBaseAddr, rm.me.modBaseSize, rm.me.szExePath);
+}
+static void wow64_build_pe64_hdr(uint8_t hdr[0x1000], uint64_t image_base, uint32_t image_size)
+{
+    memset(hdr, 0, 0x1000);
+    auto put16 = [&](size_t off, uint16_t v) { memcpy(hdr + off, &v, 2); };
+    auto put32 = [&](size_t off, uint32_t v) { memcpy(hdr + off, &v, 4); };
+    auto put64 = [&](size_t off, uint64_t v) { memcpy(hdr + off, &v, 8); };
+    put16(0x00, 0x5A4Du);             /* MZ */
+    put32(0x3C, 0x80u);               /* e_lfanew */
+    memcpy(hdr + 0x80, "PE\0\0", 4);
+    put16(0x84, 0x8664u);             /* IMAGE_FILE_MACHINE_AMD64 */
+    put16(0x86, 1u);                  /* NumberOfSections */
+    put32(0x88, 0x67000000u);         /* TimeDateStamp */
+    put16(0x94, 0xF0u);               /* SizeOfOptionalHeader */
+    put16(0x96, 0x2022u);             /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL */
+    put16(0x98, 0x020Bu);             /* PE32+ Magic */
+    put32(0xA8, 0x1000u);             /* AddressOfEntryPoint */
+    put64(0xB0, image_base);          /* ImageBase */
+    put32(0xB8, 0x1000u);             /* SectionAlignment */
+    put32(0xBC, 0x200u);              /* FileAlignment */
+    put16(0xC0, 10u);                 /* MajorOperatingSystemVersion */
+    put16(0xC8, 10u);                 /* MajorSubsystemVersion */
+    put32(0xD0, image_size);          /* SizeOfImage */
+    put32(0xD4, 0x1000u);             /* SizeOfHeaders */
+    put16(0xDC, 3u);                  /* Subsystem = CUI */
+    put32(0x104, 16u);                /* NumberOfRvaAndSizes */
+    memcpy(hdr + 0x188, ".text", 5);
+    put32(0x190, image_size > 0x1000u ? image_size - 0x1000u : 0x1000u);
+    put32(0x194, 0x1000u);            /* VirtualAddress */
+    put32(0x198, 0x1000u);            /* SizeOfRawData */
+    put32(0x19C, 0x1000u);            /* PointerToRawData */
+    put32(0x1AC, 0x60000020u);        /* CODE | EXECUTE | READ */
+}
+static bool wow64_host_rpm(HANDLE p, pid_t pid, const void *addr, void *buf, SIZE_T n, ssize_t *got_out, int *err_out)
+{
+    extern int tt_process_is_32bit(HANDLE h);
+    if ((uintptr_t)addr < UINT64_C(0x100000000) || tt_process_is_32bit(p) <= 0) return false;
+    std::vector<remote_mod> w64;
+    psapi_wow64_host_mods((DWORD)pid, w64);
+    uintptr_t a = (uintptr_t)addr;
+    for (size_t i = 0; i < w64.size(); i++) {
+        uintptr_t base = (uintptr_t)w64[i].me.modBaseAddr;
+        size_t msz = (size_t)w64[i].me.modBaseSize;
+        if (a < base || a - base >= msz) continue;
+        size_t off = a - base;
+        size_t avail = msz - off;
+        size_t take = n <= avail ? n : avail;
+        if (!tt_mem_writable(buf, take)) {
+            *got_out = -1;
+            *err_out = EFAULT;
+            return true;
+        }
+        if (i == 0) {
+            /* Live 64-bit ntdll.dll mapped in this x64 process shares the exact Win11 PE64 layout */
+            struct iovec lv = { buf, take }, rv = { (void *)a, take };
+            ssize_t r = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+            if (r > 0) { *got_out = r; return true; }
+        }
+        if (off < 0x1000u) {
+            uint8_t hdr[0x1000];
+            wow64_build_pe64_hdr(hdr, base, (uint32_t)msz);
+            size_t htake = std::min<size_t>(take, 0x1000u - off);
+            memcpy(buf, hdr + off, htake);
+            if (take > htake) memset((uint8_t *)buf + htake, 0, take - htake);
+        } else {
+            memset(buf, 0, take);
+        }
+        *got_out = (ssize_t)take;
+        return true;
+    }
+    return false;
+}
 static void psapi_normalize_wow64_dll_path(WCHAR *path)
 {
     /* In a Win11 WoW64 process, 32-bit DLLs loaded via FS redirection appear under system32, not SysWOW64. */
@@ -2960,6 +3039,16 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
             errno = saved_errno;
         }
     }
+#ifdef __x86_64__
+    if (!self && got <= 0 && (uintptr_t)addr >= UINT64_C(0x100000000)) {
+        ssize_t sgot = 0;
+        int serr = 0;
+        if (wow64_host_rpm(p, pid, addr, buf, n, &sgot, &serr)) {
+            got = sgot;
+            if (sgot < 0) errno = serr;
+        }
+    }
+#endif
     if (got < 0 && errno == EPERM) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
@@ -4669,7 +4758,45 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         st = tt_nt_query_virtual_memory_internal(p, addr, 2, dyn.data(), dyn.size(), &ret);
         us = (const UNICODE_STRING *)dyn.data();
     }
-    if (st) { tt_set_last_nt_error(st); return 0; }
+    if (st) {
+#ifdef __x86_64__
+        if ((st == (NTSTATUS)0xC0000141 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC0000098) &&
+            (uintptr_t)addr >= UINT64_C(0x100000000) && p != (HANDLE)(LONG_PTR)-1) {
+            tt::Ref pr = tt::handle(p, TT_OBJ_PROCESS);
+            extern int tt_process_is_32bit(HANDLE h);
+            if (pr && pr->u.process.pid != (pid_t)getpid() &&
+                tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */) &&
+                tt_process_is_32bit(p) > 0) {
+                std::vector<remote_mod> w64;
+                psapi_wow64_host_mods((DWORD)pr->u.process.pid, w64);
+                uintptr_t a = (uintptr_t)addr;
+                for (const auto &rm : w64) {
+                    uintptr_t base = (uintptr_t)rm.me.modBaseAddr;
+                    size_t msz = (size_t)rm.me.modBaseSize;
+                    if (a < base || a - base >= msz) continue;
+                    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)rm.me.szExePath));
+                    if (nt.empty()) break;
+                    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+                    DWORD len = (DWORD)nt.size();
+                    DWORD write_chars = len >= size ? size : (len + 1);
+                    if (!tt_mem_writable(buf, (size_t)write_chars * sizeof(WCHAR)))
+                        return set_error_ret(ERROR_NOACCESS, 0);
+                    if (len >= size) {
+                        memcpy(buf, nt.data(), (size - 1) * sizeof(WCHAR));
+                        buf[size - 1] = 0;
+                        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+                        return size;
+                    }
+                    memcpy(buf, nt.data(), len * sizeof(WCHAR));
+                    buf[len] = 0;
+                    tt_set_last_error(0);
+                    return len;
+                }
+            }
+        }
+#endif
+        tt_set_last_nt_error(st); return 0;
+    }
     DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
     if (len >= size) {
