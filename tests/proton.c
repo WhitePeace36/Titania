@@ -186,7 +186,13 @@ int main(void)
         CHECK(qtok(tok, 1, buf, sizeof buf, &r) == ST_SUCCESS && IsValidSid(((TOKEN_USER *)buf)->User.Sid));
         CloseHandle(tok);
         HANDLE p = (HANDLE)1; OA oa = { sizeof oa }; CID cid = { (HANDLE)(ULONG_PTR)0x7ffffff0, NULL };
+#ifdef __i386__
+        /* Win11 26100 WoW64 whNtOpenProcess zeroes *ProcessHandle on failure (ntdll:om:2180/2187). */
+        CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && p == NULL);
+#else
+        /* Win11 26100 native x64 NtOpenProcess leaves *ProcessHandle untouched on failure. */
         CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_INVALID_CID && p == (HANDLE)1);
+#endif
         CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, NULL) == (NTSTATUS)0xC0000030);   /* STATUS_INVALID_PARAMETER_MIX, as Windows */
         cid.UniqueProcess = (HANDLE)(ULONG_PTR)GetCurrentProcessId();
         CHECK(openproc(&p, PROCESS_QUERY_LIMITED_INFORMATION, &oa, &cid) == ST_SUCCESS && p && GetProcessId(p) == GetCurrentProcessId());

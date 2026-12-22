@@ -8422,3 +8422,8 @@ src/proton_ntdll.cpp           ^(test_p3_eac_battleye_1440|proton|anticheat)\b
 tests/test_p3_eac_battleye_1440.c ^test_p3_eac_battleye_1440\b
 tests/p3_ac_bridge_pe.c        ^test_p3_eac_battleye_1440\b
 tests/p3_ac_bridge_unix.c      ^test_p3_eac_battleye_1440\b
+src/wintrust_cat.cpp           ^test_p3_drm_integrity_1440\b
+src/crypt_msg.cpp              ^test_p3_drm_integrity_1440\b
+src/debugapi.cpp               ^test_p3_drm_integrity_1440\b
+src/process_suspend.cpp        ^test_p3_drm_integrity_1440\b
+tests/test_p3_drm_integrity_1440.c ^test_p3_drm_integrity_1440\b

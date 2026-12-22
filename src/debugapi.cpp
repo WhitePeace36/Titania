@@ -430,7 +430,7 @@ void attach_events(void)
     {
         tt::ScopedRdLock rlk(tt_threads_lock);
         for (tt_thread *t = tt_threads; t; t = t->next) {   /* LIFO: each older thread goes before the newer ones, after main */
-            if (t->finished || !t->tid || !t->teb || t->dbg_hidden) continue;
+            if (t->finished || !t->tid || !t->teb || __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE)) continue;
             void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
             th e = { (DWORD)t->tid, (uint64_t)(uintptr_t)t->teb, (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start) };
             if (e.tid == main_tid) { threads.insert(threads.begin(), e); have_main = true; }
@@ -556,7 +556,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
     struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
     uint32_t none = m->code == 1 ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_;
-    if (self && self->dbg_hidden) return none;   /* ThreadHideFromDebugger */
+    if (self && __atomic_load_n(&self->dbg_hidden, __ATOMIC_ACQUIRE)) return none;   /* ThreadHideFromDebugger */
     if (port_thread_set && pthread_equal(pthread_self(), port_thread)) return none;   /* (not from the port thread itself) */
     /* a created process: nothing before its CREATE_PROCESS (the port arrives while its imports load; those DLLs are
      * reported after it, as on Windows. Bug: they went out first, then again) */

@@ -1088,13 +1088,16 @@ static WINAPI TT_K32_NOSP BOOL tt_IsDebuggerPresent(void)
         return *(const volatile uint8_t *)(peb + PEB_BeingDebugged);
     return is_debugger_present_slow_ms();
 }
-/* ProcessDebugPort of the process (another Titania process answers for itself) */
+/* ProcessDebugPort of the process (via NtQueryInformationProcess so PROCESS_QUERY_INFORMATION is enforced) */
 static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
 {
     if (!h || !p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    bool dbg, only;
-    if (!tt_dbg_query(h, &dbg, &only)) { tt_set_last_nt_error((NTSTATUS)0xC0000008 /* STATUS_INVALID_HANDLE */); return FALSE; }
-    *p = dbg;
+    if (!tt_mem_writable(p, sizeof *p)) { tt_set_last_nt_error(STATUS_ACCESS_VIOLATION); return FALSE; }
+    ULONG_PTR port = 0;
+    NTSTATUS st = tt_nt_query_info_process_internal(h, 7 /* ProcessDebugPort */, &port, (ULONG)sizeof port, nullptr);
+    if (st < 0) { tt_set_last_nt_error(st); return FALSE; }
+    BOOL v = port != 0;
+    memcpy(p, &v, sizeof v);
     return TRUE;
 }
 static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }

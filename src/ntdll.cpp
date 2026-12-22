@@ -4578,7 +4578,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
             return ST_INFO_LENGTH_MISMATCH;
         }
         int pol; memcpy(&pol, b, 4);
-        if (pol == 0) return ST_NOT_SUPPORTED;   /* ProcessDEPPolicy: Win11 26100 returns STATUS_NOT_SUPPORTED */
+        if (pol == 0 || pol == 17) return ST_NOT_SUPPORTED;   /* DEP / UserPointerAuth (ARM64): Win11 26100 */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
         ULONG f = self_process(h) ? tt_mitigation_flags(pol) : 0;
         memcpy(b + 4, &f, 4);
@@ -4966,6 +4966,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 52: {   /* ProcessMitigationPolicy: PROCESS_MITIGATION_POLICY_INFORMATION {Policy, Flags}; flags only add up */
         if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH;
         int pol; ULONG f; memcpy(&pol, buf, 4); memcpy(&f, (uint8_t *)buf + 4, 4);
+        if (pol == 17) return ST_NOT_SUPPORTED;   /* ProcessUserPointerAuthPolicy: ARM64-only */
         if (!mitigation_policy_ok(pol)) return ST_INVALID_PARAMETER;
         if (!self_process(h)) return ST_ACCESS_DENIED;
         pthread_mutex_lock(&proc_mitigation_lock);
@@ -5410,7 +5411,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         memcpy(b, &sa, sizeof sa);
         return ST_SUCCESS;
     }   /* ThreadQuerySetWin32StartAddress */
-    case 17: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = t->dbg_hidden; return ST_SUCCESS; }           /* ThreadHideFromDebugger */
+    case 17: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = __atomic_load_n(&t->dbg_hidden, __ATOMIC_ACQUIRE); return ST_SUCCESS; }           /* ThreadHideFromDebugger */
     case 20: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = t->finished ? 1 : 0; memcpy(b, &v, 4); return ST_SUCCESS; } /* ThreadIsTerminated */
     case 23: {   /* ThreadCycleTime: THREAD_CYCLE_TIME_INFORMATION (16 bytes) */
         struct TCTI { uint64_t AccumulatedCycles, CurrentCycleCount; };
@@ -5784,7 +5785,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     }
     if (cls == 17) {   /* ThreadHideFromDebugger: no length; the thread's events no longer reach a debugger (debugapi.cpp) */
         if (len) return ST_INFO_LENGTH_MISMATCH;
-        t->dbg_hidden = true;
+        __atomic_store_n(&t->dbg_hidden, true, __ATOMIC_RELEASE);
         return ST_SUCCESS;
     }
     if (cls == 38) {   /* ThreadNameInformation */

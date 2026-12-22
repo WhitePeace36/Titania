@@ -2360,9 +2360,13 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     }
     GUID action_snap = {};
     const GUID *action_p = nullptr;
-    if (action && tt_mem_readable(action, sizeof action_snap)) {
-        memcpy(&action_snap, action, sizeof action_snap);
-        action_p = &action_snap;
+    if (!action || !tt_mem_readable(action, sizeof action_snap)) {
+        tt_set_last_error(0);
+        return (LONG)0x800B0001; /* TRUST_E_PROVIDER_UNKNOWN */
+    }
+    memcpy(&action_snap, action, sizeof action_snap);
+    action_p = &action_snap;
+    {
         typedef BOOL (WINAPI *load_pfns_t)(const GUID *, void *);
         auto fn_load = (load_pfns_t)tt_builtin_lookup("wintrust", "WintrustLoadFunctionPointers");
         if (fn_load) {

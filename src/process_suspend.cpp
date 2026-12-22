@@ -2524,7 +2524,8 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
                 tt_capture_context_self(&sc);
                 tt_capture_fp_context32(&sc);
                 tt_context_copy(&sc, c, CONTEXT_ARCH | regs);
-                sc.ContextFlags = CONTEXT_ARCH | regs | (parts & 0x10u);
+                /* tt_dr_set(t, c) already applied parts & 0x10u above; omit 0x10u here because sc.Dr0..Dr7 are zeroed */
+                sc.ContextFlags = CONTEXT_ARCH | regs;
                 tt_restore_context_self32(&sc, ((parts & 0x40u) && ymm && ymm->state) ? ymm->h : nullptr);
             }
             if (regs & 0x28u) {

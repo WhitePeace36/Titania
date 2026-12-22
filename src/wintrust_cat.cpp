@@ -1653,17 +1653,26 @@ static WINAPI BOOL tt_WintrustLoadFunctionPointers(GUID_ *pgActionID, CRYPT_PROV
     size_t copy_sz = std::min<size_t>(cb, sizeof *pPfns);
     if (!tt_mem_writable(pPfns, copy_sz)) return FALSE;
 
+    GUID_ action_guid{};
+    memcpy(&action_guid, pgActionID, sizeof action_guid);
+    CRYPT_PROVIDER_FUNCTIONS_ cached{};
+    bool hit = false;
     {
         tt::ScopedLock l(action_lock);
         if (g_action_cache) {
             for (const auto &e : *g_action_cache) {
-                if (guid_eq(e.guid, *pgActionID)) {
-                    memcpy(pPfns, &e.pfns, copy_sz);
-                    pPfns->cbStruct = cb;
-                    return TRUE;
+                if (guid_eq(e.guid, action_guid)) {
+                    cached = e.pfns;
+                    hit = true;
+                    break;
                 }
             }
         }
+    }
+    if (hit) {
+        memcpy(pPfns, &cached, copy_sz);
+        pPfns->cbStruct = cb;
+        return TRUE;
     }
 
     CRYPT_PROVIDER_FUNCTIONS_ f{};
@@ -2336,9 +2345,16 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext(void **out, const GUID_ *subsy
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(ERROR_INVALID_PARAMETER);
+    GUID_ sub_snap{};
+    bool has_sub = false;
+    if (subsystem) {
+        if (!tt_mem_readable(subsystem, sizeof sub_snap)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(&sub_snap, subsystem, sizeof sub_snap);
+        has_sub = true;
+    }
     cat_admin *c = new (std::nothrow) cat_admin();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    if (subsystem && tt_mem_readable(subsystem, sizeof *subsystem)) c->subsystem = *subsystem;
+    if (has_sub) c->subsystem = sub_snap;
     ensure_catroot_dirs(c->subsystem);
     {
         tt::ScopedLock l(cat_lock);
@@ -2356,8 +2372,16 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
     (void)policy;
     if (!out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(ERROR_INVALID_PARAMETER);
+    GUID_ sub_snap{};
+    bool has_sub = false;
+    if (subsystem) {
+        if (!tt_mem_readable(subsystem, sizeof sub_snap)) return fail(ERROR_INVALID_PARAMETER);
+        memcpy(&sub_snap, subsystem, sizeof sub_snap);
+        has_sub = true;
+    }
     const EVP_MD *md = EVP_sha1();
     if (alg) {
+        if (!tt_safe_cwcsnlen(alg, 256, nullptr)) return fail(ERROR_INVALID_PARAMETER);
         std::string a = w2u(alg);
         /* catalogs hash with SHA1 or SHA256 only: MD5, SHA384, SHA512 are NTE_BAD_ALGID (Win11 26100) */
         if (!strcasecmp(a.c_str(), "SHA256")) md = EVP_sha256();
@@ -2366,7 +2390,7 @@ static WINAPI BOOL tt_CryptCATAdminAcquireContext2(void **out, const GUID_ *subs
     cat_admin *c = new (std::nothrow) cat_admin();
     if (!c) return fail(ERROR_NOT_ENOUGH_MEMORY);
     c->md = md;
-    if (subsystem && tt_mem_readable(subsystem, sizeof *subsystem)) c->subsystem = *subsystem;
+    if (has_sub) c->subsystem = sub_snap;
     ensure_catroot_dirs(c->subsystem);
     {
         tt::ScopedLock l(cat_lock);
@@ -2428,7 +2452,10 @@ static WINAPI BOOL tt_CryptCATAdminCalcHashFromFileHandle2(void *h, HANDLE file,
 
 static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHAR *selectBaseName, DWORD flags)
 {
-    if (!catalogFile || flags) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+    if (!catalogFile || flags || !tt_safe_cwcsnlen(catalogFile, 4096, nullptr))
+        return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
+    if (selectBaseName && !tt_safe_cwcsnlen(selectBaseName, 4096, nullptr))
+        return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     uint64_t admin_id = 0;
     {
@@ -2521,8 +2548,8 @@ static WINAPI BOOL tt_CryptCATAdminRemoveCatalog(void *h, const WCHAR *catalogFi
 
 static WINAPI BOOL tt_CryptCATAdminResolveCatalogPath(void *h, WCHAR *catalogFile, CATALOG_INFO_ *info, DWORD flags)
 {
-    if (!catalogFile || !info || flags || !tt_mem_writable(info, sizeof *info) ||
-        info->cbStruct != sizeof *info || !is_safe_cat_filename(catalogFile))
+    if (!catalogFile || !info || flags || !tt_safe_cwcsnlen(catalogFile, 4096, nullptr) ||
+        !tt_mem_writable(info, sizeof *info) || info->cbStruct != sizeof *info || !is_safe_cat_filename(catalogFile))
         return fail(ERROR_INVALID_PARAMETER);
     GUID_ sub{};
     {
@@ -2544,47 +2571,65 @@ static WINAPI void *tt_CryptCATAdminEnumCatalogFromHash(void *h, BYTE *hash, DWO
     if (!hash || !len || flags || !tt_mem_readable(hash, len)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     if (prev && !tt_mem_writable(prev, sizeof *prev)) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
 
+    void *prev_val = nullptr;
+    if (prev) memcpy(&prev_val, prev, sizeof prev_val);
+
     GUID_ sub{};
     uint64_t admin_id = 0;
+    if (prev_val) {
+        cat_info *next_ci = nullptr;
+        DWORD err = 0;
+        {
+            tt::ScopedLock l(cat_lock);
+            cat_admin *c = find_cat_admin_locked(h);
+            if (!c) {
+                err = ERROR_INVALID_PARAMETER;
+            } else {
+                admin_id = c->id;
+                cat_info *old_ci = find_cat_info_locked(prev_val);
+                if (!old_ci || old_ci->owner_id != admin_id) {
+                    err = ERROR_INVALID_PARAMETER;
+                } else {
+                    /* Remove old_ci from live list (Windows releases *prev automatically) */
+                    for (auto it = g_cat_infos->begin(); it != g_cat_infos->end(); ++it) {
+                        if (*it == old_ci) { g_cat_infos->erase(it); break; }
+                    }
+                    if (old_ci->next_idx < old_ci->matches.size()) {
+                        next_ci = new (std::nothrow) cat_info();
+                        if (!next_ci) {
+                            err = ERROR_NOT_ENOUGH_MEMORY;
+                        } else {
+                            next_ci->owner_id = admin_id;
+                            next_ci->win_path = old_ci->matches[old_ci->next_idx];
+                            next_ci->matches = std::move(old_ci->matches);
+                            next_ci->next_idx = old_ci->next_idx + 1;
+                            g_cat_infos->push_back(next_ci);
+                        }
+                    } else {
+                        err = ERROR_NOT_FOUND_;
+                    }
+                    tt::kill_magic(old_ci->magic);
+                    delete old_ci;
+                }
+            }
+        }
+        if (next_ci) {
+            memcpy(prev, &next_ci, sizeof next_ci);
+            return next_ci;
+        }
+        if (err != ERROR_INVALID_PARAMETER) {
+            void *z = nullptr;
+            memcpy(prev, &z, sizeof z);
+        }
+        tt_set_last_error(err);
+        return nullptr;
+    }
     {
         tt::ScopedLock l(cat_lock);
         cat_admin *c = find_cat_admin_locked(h);
         if (!c) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
         sub = c->subsystem;
         admin_id = c->id;
-
-        if (prev && *prev) {
-            cat_info *old_ci = find_cat_info_locked(*prev);
-            if (!old_ci || old_ci->owner_id != admin_id) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
-            /* Remove old_ci from live list (Windows releases *prev automatically) */
-            for (auto it = g_cat_infos->begin(); it != g_cat_infos->end(); ++it) {
-                if (*it == old_ci) { g_cat_infos->erase(it); break; }
-            }
-            if (old_ci->next_idx < old_ci->matches.size()) {
-                cat_info *next_ci = new (std::nothrow) cat_info();
-                if (!next_ci) {
-                    tt::kill_magic(old_ci->magic);
-                    delete old_ci;
-                    *prev = nullptr;
-                    tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                    return nullptr;
-                }
-                next_ci->owner_id = admin_id;
-                next_ci->win_path = old_ci->matches[old_ci->next_idx];
-                next_ci->matches = std::move(old_ci->matches);
-                next_ci->next_idx = old_ci->next_idx + 1;
-                g_cat_infos->push_back(next_ci);
-                tt::kill_magic(old_ci->magic);
-                delete old_ci;
-                *prev = next_ci;
-                return next_ci;
-            }
-            tt::kill_magic(old_ci->magic);
-            delete old_ci;
-            *prev = nullptr;
-            tt_set_last_error(ERROR_NOT_FOUND_);
-            return nullptr;
-        }
     }
 
     std::string unix_dir, win_dir;
@@ -2687,7 +2732,10 @@ static WINAPI BOOL tt_IsCatalogFile(HANDLE hFile, WCHAR *pwszFileName)
     FileView data;   /* a catalog is at most MAX_CAT_FILE_BYTES: a bigger file is not read */
     bool ok = false;
     if (hFile && hFile != (HANDLE)(intptr_t)-1) ok = map_handle(hFile, data, MAX_CAT_FILE_BYTES);
-    else if (pwszFileName) ok = map_file_w(pwszFileName, data, MAX_CAT_FILE_BYTES);
+    else if (pwszFileName) {
+        if (!tt_safe_cwcsnlen(pwszFileName, 4096, nullptr)) return fail(ERROR_INVALID_PARAMETER);
+        ok = map_file_w(pwszFileName, data, MAX_CAT_FILE_BYTES);
+    }
     else return fail(ERROR_INVALID_PARAMETER);
     if (!ok) return FALSE;
     return data.file_size <= MAX_CAT_FILE_BYTES && is_catalog_bytes(data) ? TRUE : FALSE;
