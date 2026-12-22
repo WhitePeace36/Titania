@@ -3285,6 +3285,7 @@ run "test_p2_unit_triage_1440 (Phase 2 Wave 2T: Win11 26100 parity across mscms 
 run "test_p2_com_notimpl_w6_1440 (Phase 2 Wave 2S: PEB64.NtGlobalFlag, ProcessInstrumentationCallback i386/x64, shdocvw/dshow_render/dshow_classes/richedit/urlmon E_NOTIMPL burn-down)" "TEST_P2_COM_NOTIMPL_W6_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_com_notimpl_w6_1440.exe
 run "test_p2_winrt_uwp_edge_1440 (Phase 2 Wave 2U: WinRT/CoreMessaging/Net/GameBar/Storage/AppModel edge cases + probing + ANSI AppModel)" "TEST_P2_WINRT_UWP_EDGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_winrt_uwp_edge_1440.exe
 run "test_p2_ole32_moniker_1440 (Phase 2 Wave 2X: ole32:moniker crash fix & Win11 26100 parity — ClassMoniker::BindToStorage, CompositeMoniker marshal size, MkParseDisplayName @ProgID, ROT Reduce/IROTData protocol)" "TEST_P2_OLE32_MONIKER_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_ole32_moniker_1440.exe
+run "test_p2_conhost_tty_heap_1440 (Phase 2 Wave 2V: ConPTY VT100 output/input + i386 8-byte heap header & alignment parity)" "TEST_P2_CONHOST_TTY_HEAP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_conhost_tty_heap_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -192,7 +192,7 @@ static DWORD WINAPI mt_heap_worker(void *arg)
             /* Cap huge 1 MiB allocations so 32-bit stays comfortable */
             if (sz >= 1048576 && (iter & 31) != 0) sz = 24576;
             BYTE *p = (BYTE *)HeapAlloc(ph, 0, sz);
-            if (!p || ((ULONG_PTR)p & 15) != 0 || HeapSize(ph, 0, p) != sz) {
+            if (!p || ((ULONG_PTR)p & (2 * sizeof(void *) - 1)) != 0 || HeapSize(ph, 0, p) != sz) {
                 InterlockedIncrement(&g_mt_fails);
                 if (p) HeapFree(ph, 0, p);
                 continue;
@@ -215,7 +215,7 @@ static DWORD WINAPI mt_heap_worker(void *arg)
                 InterlockedIncrement(&g_mt_fails);
             }
             BYTE *q = (BYTE *)HeapReAlloc(ph, HEAP_ZERO_MEMORY, p, new_sz);
-            if (!q || ((ULONG_PTR)q & 15) != 0 || HeapSize(ph, 0, q) != new_sz) {
+            if (!q || ((ULONG_PTR)q & (2 * sizeof(void *) - 1)) != 0 || HeapSize(ph, 0, q) != new_sz) {
                 InterlockedIncrement(&g_mt_fails);
                 continue;
             }

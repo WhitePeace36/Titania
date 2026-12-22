@@ -67,6 +67,10 @@ void tt_ctrl_handlers_reset(void);
 int tt_hbroker_console_fd(pid_t pid, DWORD *err_out);
 bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h);
 bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows);
+bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_fd_out, int *out_fd_out);
+int tt_pcon_in_fd(void);
+int tt_pcon_out_fd(void);
+void tt_console_pcon_echo(const WCHAR *s, size_t n);
 
 /* tt_spawn_console_info flags */
 static constexpr uint32_t TT_SCON_NO_WINDOW      = 1u;

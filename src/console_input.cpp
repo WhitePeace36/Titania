@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "console_session.h"
+#include "kbdlayout.h"
 #include "util/poll_eintr.h"
 #include <errno.h>
 #include <poll.h>
@@ -49,10 +50,12 @@ struct INPUT_RECORD_ { WORD EventType; WORD pad; union { KEY_EVENT_RECORD_ Key; 
 static_assert(sizeof(INPUT_RECORD_) == 20, "INPUT_RECORD");
 enum : WORD { KEY_EVENT = 1, MOUSE_EVENT = 2, WINDOW_BUFFER_SIZE_EVENT = 4 };
 constexpr DWORD RIGHT_ALT = 1, LEFT_ALT = 2, RIGHT_CTRL = 4, LEFT_CTRL = 8, SHIFT = 0x10, ENHANCED = 0x100;
-constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_WINDOW_INPUT = 8;
+constexpr DWORD ENABLE_PROCESSED_INPUT = 1, ENABLE_LINE_INPUT = 2, ENABLE_ECHO_INPUT = 4, ENABLE_WINDOW_INPUT = 8;
+struct CONSOLE_READCONSOLE_CONTROL_ { ULONG nLength, nInitialChars, dwCtrlWakeupMask, dwControlKeyState; };
 
 pthread_mutex_t qlock = PTHREAD_MUTEX_INITIALIZER;
 std::deque<INPUT_RECORD_> queue;
+std::vector<WCHAR> line_rem;                   /* unread tail of a completed line in ENABLE_LINE_INPUT mode */
 std::string pending;                           /* terminal bytes not yet complete as a key */
 volatile sig_atomic_t resized;
 int wake_efd = -1;
@@ -79,8 +82,9 @@ void drain_wake()
 constexpr int CIB_KIND = TT_CIB_KIND;
 tt_object *cib_cur;
 void cib_destroy(void *p) { tt_console_sess_release((tt_console_sess *)p); }
+static bool is_pcon() { return tt_pcon_in_fd() >= 0; }
 /* no terminal on stdin: the input is the queue alone; fd 0 holds the program's data and is never read as keys */
-bool headless() { static const bool h = !isatty(0); return h; }
+bool headless() { if (is_pcon()) return false; static const bool h = !isatty(0); return h; }
 /* the queue's length for waits on the input object; qlock held */
 void publish_locked()
 {
@@ -167,9 +171,164 @@ int parse_escape(const std::string &s, size_t i)
 /* console_output.cpp: terminal bytes read while asking for the cursor position belong to the input */
 void tt_console_input_unread(const char *bytes, size_t n) { tt::ScopedLock l(qlock); pending.append(bytes, n); signal_wake(); }
 namespace {
+/* ConPTY VT100 input parser: emits Win10/11 KEY_EVENT records (including synthesized modifier key-downs/ups) */
+static void push_pcon_key(WCHAR ch, WORD vk, DWORD ctrl)
+{
+    auto emit = [&](WCHAR c, WORD k, BOOL down, DWORD st) {
+        WORD sc = k ? (WORD)tt_kbd_map_vk(nullptr, k, 0) : 0;
+        INPUT_RECORD_ r = {};
+        r.EventType = KEY_EVENT;
+        r.Event.Key = { down, 1, k, sc, { c }, st };
+        queue.push_back(r);
+    };
+    if (ctrl & SHIFT) emit(0, 0x10 /* VK_SHIFT */, TRUE, SHIFT);
+    if (ctrl & LEFT_ALT) emit(0, 0x12 /* VK_MENU */, TRUE, LEFT_ALT | (ctrl & SHIFT));
+    if (ctrl & RIGHT_ALT) emit(0, 0x12, TRUE, RIGHT_ALT | LEFT_CTRL | ENHANCED | (ctrl & SHIFT));
+    else if (ctrl & LEFT_CTRL) emit(0, 0x11 /* VK_CONTROL */, TRUE, LEFT_CTRL | (ctrl & (SHIFT | LEFT_ALT)));
+    emit(ch, vk, TRUE, ctrl);
+    emit(ch, vk, FALSE, ctrl);
+    if (ctrl & RIGHT_ALT) emit(0, 0x12, FALSE, ENHANCED | (ctrl & SHIFT));
+    else if (ctrl & LEFT_CTRL) emit(0, 0x11, FALSE, ctrl & (SHIFT | LEFT_ALT));
+    if (ctrl & LEFT_ALT) emit(0, 0x12, FALSE, ctrl & SHIFT);
+    if (ctrl & SHIFT) emit(0, 0x10, FALSE, 0);
+}
+static void push_pcon_char(WCHAR ch, DWORD extra_ctrl)
+{
+    DWORD ctrl = extra_ctrl;
+    WORD vk = 0;
+    SHORT s = tt_kbd_vk_scan(nullptr, ch);
+    if (s != -1) {
+        vk = (WORD)(s & 0xFF);
+        if (s & 0x0100) ctrl |= SHIFT;
+        if ((s & 0x0600) == 0x0600 && !(ctrl & LEFT_ALT)) ctrl |= RIGHT_ALT;
+        if (s & 0x0200) ctrl |= LEFT_CTRL;
+    }
+    push_pcon_key(ch, vk, ctrl);
+}
+static bool pcon_has_incomplete_esc(const std::string &s)
+{
+    if (s.empty() || (unsigned char)s[0] != 0x1B) return false;
+    if (s.size() == 1) return true;
+    if (s[1] == 'O') return s.size() < 3;
+    if (s[1] == '[') {
+        size_t j = 2;
+        while (j < s.size() && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';')) j++;
+        return j >= s.size();
+    }
+    return false;
+}
+static void parse_pending_pcon(bool flush_escape)
+{
+    size_t i = 0;
+    while (i < pending.size()) {
+        unsigned char c = (unsigned char)pending[i];
+        if (c == 0x1B) {
+            if (i + 1 >= pending.size()) {
+                if (!flush_escape) break;
+                push_pcon_char(0x1B, 0);
+                i++;
+                continue;
+            }
+            unsigned char k = (unsigned char)pending[i + 1];
+            if (k == 0x1B) {
+                push_pcon_char(0x1B, LEFT_ALT);
+                i += 2;
+                continue;
+            }
+            if (k == 'O') {
+                if (i + 2 >= pending.size()) {
+                    if (!flush_escape) break;
+                    push_pcon_char('O', LEFT_ALT);
+                    i += 2;
+                    continue;
+                }
+                static const struct { char c; WORD vk; } ss3[] = {
+                    { 'P', 0x70 }, { 'Q', 0x71 }, { 'R', 0x72 }, { 'S', 0x73 },
+                    { 'A', 0x26 }, { 'B', 0x28 }, { 'C', 0x27 }, { 'D', 0x25 }, { 'H', 0x24 }, { 'F', 0x23 }
+                };
+                bool hit = false;
+                for (auto &e : ss3) if (e.c == pending[i + 2]) { push_pcon_key(0, e.vk, 0); hit = true; break; }
+                if (hit) { i += 3; continue; }
+                push_pcon_char('O', LEFT_ALT);
+                i += 2;
+                continue;
+            }
+            if (k == '[') {
+                size_t j = i + 2;
+                int p[4] = { 0, 0, 0, 0 }, np = 0;
+                while (j < pending.size() && ((pending[j] >= '0' && pending[j] <= '9') || pending[j] == ';')) {
+                    if (pending[j] == ';') np++;
+                    else if (np < 4) p[np] = p[np] * 10 + (pending[j] - '0');
+                    j++;
+                }
+                if (j >= pending.size()) {
+                    if (!flush_escape) break;
+                    push_pcon_char('[', LEFT_ALT);
+                    i += 2;
+                    continue;
+                }
+                char fin = pending[j];
+                DWORD mods = (np == 1 && p[1] > 0) ? modifiers_from_param(((p[1] - 1) & 7) + 1) : 0;
+                if (fin == 'Z') {
+                    push_pcon_char(0x09, SHIFT);
+                    i = j + 1;
+                    continue;
+                }
+                static const struct { char c; WORD vk; } csi[] = {
+                    { 'A', 0x26 }, { 'B', 0x28 }, { 'C', 0x27 }, { 'D', 0x25 },
+                    { 'H', 0x24 }, { 'F', 0x23 }, { 'P', 0x70 }, { 'Q', 0x71 }, { 'R', 0x72 }, { 'S', 0x73 }
+                };
+                bool hit = false;
+                for (auto &e : csi) if (e.c == fin) { push_pcon_key(0, e.vk, mods); hit = true; break; }
+                if (!hit && fin == '~') {
+                    static const struct { int n; WORD vk; } tilde[] = {
+                        { 1, 0x24 }, { 2, 0x2D }, { 3, 0x2E }, { 4, 0x23 }, { 5, 0x21 }, { 6, 0x22 },
+                        { 7, 0x24 }, { 8, 0x23 }, { 11, 0x70 }, { 12, 0x71 }, { 13, 0x72 }, { 14, 0x73 },
+                        { 15, 0x74 }, { 17, 0x75 }, { 18, 0x76 }, { 19, 0x77 }, { 20, 0x78 }, { 21, 0x79 },
+                        { 23, 0x7A }, { 24, 0x7B }
+                    };
+                    for (auto &e : tilde) if (e.n == p[0]) { push_pcon_key(0, e.vk, mods); break; }
+                }
+                i = j + 1;
+                continue;
+            }
+            if (k >= 0x20 && k < 0x7F) {
+                push_pcon_char((WCHAR)k, LEFT_ALT);
+                i += 2;
+                continue;
+            }
+            push_pcon_char(0x1B, 0);
+            i++;
+            continue;
+        }
+        if (c == '\r') { push_pcon_key('\r', 0x0D, 0); i++; continue; }
+        if (c == '\n') { push_pcon_key('\n', 0x0D, LEFT_CTRL); i++; continue; }
+        if (c == 0x08) { push_pcon_key('\b', 'H', LEFT_CTRL); i++; continue; }
+        if (c == 0x7F) { push_pcon_char('\b', 0); i++; continue; }
+        if (c < 0x80) { push_pcon_char((WCHAR)c, 0); i++; continue; }
+        /* UTF-8: discard invalid standalone bytes (>= 0x80) without emitting keys or output */
+        if ((c & 0xC0) == 0x80 || c < 0xC2 || c >= 0xF5) { i++; continue; }
+        int len = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : 2;
+        if (i + (size_t)len > pending.size()) {
+            if (!flush_escape) break;
+            i++;
+            continue;
+        }
+        bool valid = true;
+        for (int k = 1; k < len; k++)
+            if (((unsigned char)pending[i + (size_t)k] & 0xC0) != 0x80) { valid = false; break; }
+        if (!valid) { i++; continue; }
+        WCHAR w[2];
+        int n = tt_utf8_to_utf16(pending.data() + i, len, w, 2);
+        for (int k = 0; k < n; k++) push_pcon_char(w[k], 0);
+        i += (size_t)len;
+    }
+    pending.erase(0, i);
+}
 /* turn the pending bytes into key records; a lone ESC is a key only once nothing follows it */
 void parse_pending(bool flush_escape)
 {
+    if (is_pcon()) { parse_pending_pcon(flush_escape); return; }
     size_t i = 0;
     while (i < pending.size()) {
         unsigned char c = (unsigned char)pending[i];
@@ -272,13 +431,15 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     if (!pending.empty()) parse_pending(true);
     bool had = !queue.empty();
     if (had && timeout_ms != 0) return true;
-    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && !headless() && tty_fg();
+    bool pcon = is_pcon();
+    int rfd = pcon ? tt_pcon_in_fd() : 0;
+    bool poll_fd0 = !(skip_fd0 && *skip_fd0) && !fd0_busy && (pcon || (!headless() && tty_fg()));
     bool wait_wfd = !had && timeout_ms != 0 && wfd >= 0;
     if (!poll_fd0 && !wait_wfd) return true;
     if (poll_fd0) fd0_busy = true;
     if (wait_wfd) waiters++;
     bool is_tty = false;
-    if (poll_fd0) {
+    if (poll_fd0 && !pcon) {
         raw_tty_acquire_locked();
         is_tty = raw_saved_ok;
     }
@@ -286,7 +447,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 
     struct pollfd pf[2];
     nfds_t nfds = 0;
-    if (poll_fd0) pf[nfds++] = { 0, POLLIN, 0 };
+    if (poll_fd0) pf[nfds++] = { rfd, POLLIN, 0 };
     if (wait_wfd) pf[nfds++] = { wfd, POLLIN, 0 };
     tt::SyncIo sio(!had && timeout_ms);
     int pr = sio.poll(pf, nfds, had ? 0 : timeout_ms);
@@ -294,7 +455,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
         pthread_mutex_lock(&qlock);
         if (wait_wfd) waiters--;
         if (poll_fd0) {
-            raw_tty_release_locked();
+            if (!pcon) raw_tty_release_locked();
             fd0_busy = false;
             if (waiters > 0 || !queue.empty()) signal_wake();
         }
@@ -306,10 +467,15 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
         if (pf[0].revents & POLLIN) {
             char buf[256];
             for (;;) {
-                n = read(0, buf, sizeof buf);
+                n = read(rfd, buf, sizeof buf);
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
                 chunk.append(buf, (size_t)n);
+                if (pcon) {
+                    short more = 0;
+                    if (tt_poll_fd_eintr(rfd, POLLIN, 0, &more) <= 0 || !(more & POLLIN)) break;
+                    continue;
+                }
                 if (!is_tty) break;
             }
         }
@@ -320,15 +486,15 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 
     pthread_mutex_lock(&qlock);
     if (!chunk.empty()) pending.append(chunk);
-    bool lone_esc = pending.size() == 1 && pending[0] == 0x1B;
-    if (lone_esc && poll_fd0) {                                           /* ESC: a key unless a sequence follows within 30 ms */
+    bool need_esc_wait = pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B);
+    if (need_esc_wait && poll_fd0) {                                       /* ESC/CSI: flush unless more bytes follow within 30 ms */
         pthread_mutex_unlock(&qlock);
         short erev = 0;
-        int ep = tt_poll_fd_eintr(0, POLLIN, 30, &erev);
+        int ep = tt_poll_fd_eintr(rfd, POLLIN, 30, &erev);
         char buf[64];
         ssize_t n = 0;
         if (ep > 0 && (erev & POLLIN)) {
-            do { n = read(0, buf, sizeof buf); } while (n < 0 && errno == EINTR);
+            do { n = read(rfd, buf, sizeof buf); } while (n < 0 && errno == EINTR);
         }
         pthread_mutex_lock(&qlock);
         if (n > 0) pending.append(buf, (size_t)n);
@@ -337,7 +503,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
     window_event_if_resized();
     if (wait_wfd) waiters--;
     if (poll_fd0) {
-        raw_tty_release_locked();
+        if (!pcon) raw_tty_release_locked();
         fd0_busy = false;
         if (waiters > 0 || !queue.empty()) signal_wake();
     }
@@ -420,8 +586,8 @@ static WINAPI BOOL tt_FlushConsoleInputBuffer(HANDLE h)
 {
     if (!input_handle(h)) return FALSE;
     tt::ScopedLock l(qlock);
-    queue.clear(); pending.clear();
-    if (!headless() && tty_fg()) tcflush(0, TCIFLUSH);
+    queue.clear(); line_rem.clear(); pending.clear();
+    if (!is_pcon() && !headless() && tty_fg()) tcflush(0, TCIFLUSH);
     publish_locked();
     signal_wake();
     return TRUE;
@@ -508,31 +674,77 @@ static size_t utf8_cut(const char *s, size_t n)
     return 0;
 }
 namespace {
-/* the characters of queued key-downs (ReadConsole): up to Enter in line mode, else one. With a terminal it takes what
- * is queued (the terminal's bytes follow); without one it waits for them, as conhost does. false: CancelSynchronousIo.
- * shortcut: no echo or line editing of cooked input; add them when a headless program needs them. */
-bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got)
+/* the characters of queued key-downs (ReadConsole): in line mode collects up to Enter or a
+ * CONSOLE_READCONSOLE_CONTROL wakeup character (echoing incrementally when ENABLE_ECHO_INPUT is set
+ * in ConPTY and saving any excess past `n` in `line_rem`); in raw mode returns available chars up to `n`.
+ * false: CancelSynchronousIo. */
+bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask = 0, DWORD init_chars = 0, DWORD *wakeup_state_out = nullptr)
 {
+    bool pcon = is_pcon();
+    bool echo = pcon && (tt_console_input_mode() & ENABLE_ECHO_INPUT);
     std::vector<WCHAR> out;
+    DWORD wakeup_state = 0;
     bool ok = true;
     {
         tt::ScopedLock l(qlock);
-        bool done = false, skip_fd0 = true;
+        if (line && !line_rem.empty()) {
+            size_t take = (size_t)n < line_rem.size() ? (size_t)n : line_rem.size();
+            out.assign(line_rem.begin(), line_rem.begin() + take);
+            line_rem.erase(line_rem.begin(), line_rem.begin() + take);
+            if (wakeup_state_out) *wakeup_state_out = 0;
+            if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
+            *got = (DWORD)out.size();
+            return true;
+        }
+        if (line && init_chars) out.assign(buf, buf + init_chars);
+        bool done = false, skip_fd0 = !pcon;
+        std::vector<WCHAR> echo_buf;
         for (;;) {
-            while (!done && !queue.empty() && out.size() < n) {
+            while (!done && !queue.empty() && (line || out.size() < n)) {
                 INPUT_RECORD_ r = queue.front();
                 queue.pop_front();
                 if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
                 WCHAR c = r.Event.Key.uChar.UnicodeChar;
+                if (line && c < 32 && (wakeup_mask & (1u << c))) {
+                    out.push_back(c);
+                    wakeup_state = r.Event.Key.dwControlKeyState;
+                    done = true;
+                    break;
+                }
+                if (line && c == '\r') {
+                    out.push_back('\r');
+                    out.push_back('\n');
+                    if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
+                    wakeup_state = 0;
+                    done = true;
+                    break;
+                }
                 out.push_back(c);
-                if (line && c == '\r' && out.size() < n) out.push_back('\n');
-                done = !line || c == '\r' || c == '\n';
+                if (echo) {
+                    if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
+                    else echo_buf.push_back(c);
+                }
+                if (!line && !pcon) done = true;
             }
             publish_locked();
-            if (!headless() || done || out.size() == n || get_wake_fd() < 0) break;   /* no eventfd: nothing could wake the wait */
+            if (!echo_buf.empty()) {
+                std::vector<WCHAR> to_echo;
+                to_echo.swap(echo_buf);
+                pthread_mutex_unlock(&qlock);
+                tt_console_pcon_echo(to_echo.data(), to_echo.size());
+                pthread_mutex_lock(&qlock);
+            }
+            if (!line && pcon && !out.empty()) break;
+            if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
+            if (skip_fd0 && !headless()) break;
             if (!pump_locked(-1, &skip_fd0)) { ok = false; break; }
         }
+        if (line && out.size() > n) {
+            line_rem.assign(out.begin() + n, out.end());
+            out.resize(n);
+        }
     }
+    if (wakeup_state_out) *wakeup_state_out = wakeup_state;
     if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
     *got = (DWORD)out.size();
     return ok;
@@ -561,7 +773,16 @@ bool tt_console_input_read(HANDLE h, void *buf, DWORD n, DWORD *nread, BOOL *ok)
         int ml = tt_utf16_to_mb(cp, w + used_w, (int)step, mb, sizeof mb);
         if (ml <= 0) { used_w += step; continue; }
         if (out_b + (size_t)ml > n) {
-            if (out_b == 0) { memcpy(dst, mb, n); out_b = n; used_w += step; }
+            if (is_pcon() && out_b < n) {
+                /* Win10/11 conhost DBCS quirk: copies bytes that fit in n without overflowing, reports full DBCS length */
+                memcpy(dst + out_b, mb, n - out_b);
+                out_b += (size_t)ml;
+                used_w += step;
+            } else if (out_b == 0) {
+                memcpy(dst, mb, n);
+                out_b = n;
+                used_w += step;
+            }
             break;
         }
         memcpy(dst + out_b, mb, (size_t)ml);
@@ -591,6 +812,7 @@ void tt_console_input_clear(void)
     {
         tt::ScopedLock l(qlock);
         queue.clear();
+        line_rem.clear();
         pending.clear();
         old = cib_cur;
         cib_cur = nullptr;
@@ -602,7 +824,7 @@ void tt_console_input_clear(void)
 HANDLE tt_console_open_conin(void)
 {
     extern bool tt_console_attached(void);   /* kernel32.cpp */
-    if (!headless() || !tt_console_attached()) return nullptr;
+    if ((!headless() && !is_pcon()) || !tt_console_attached()) return nullptr;
     tt_console_sess *s = tt_console_sess_current();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_object *o = nullptr, *old = nullptr;
@@ -632,7 +854,6 @@ HANDLE tt_console_open_conin(void)
 /* ReadConsoleW: queued key events first (WriteConsoleInput, keys read as events), then the terminal's lines */
 static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, void *ctl)
 {
-    (void)ctl;
     if (!input_handle(h, true)) return FALSE;
     if (n) {
         size_t bytes = 0;
@@ -645,11 +866,29 @@ static WINAPI BOOL tt_ReadConsoleW(HANDLE h, WCHAR *buf, DWORD n, DWORD *nread, 
         if (!tt_mem_writable(nread, sizeof *nread)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         *nread = 0;
     }
+    CONSOLE_READCONSOLE_CONTROL_ crc = {};
+    bool has_ctl = false;
+    if (ctl) {
+        if (!tt_mem_readable(ctl, sizeof crc) || !tt_mem_writable(ctl, sizeof crc)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+        memcpy(&crc, ctl, sizeof crc);
+        if (crc.nLength != sizeof crc || crc.nInitialChars > n) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        has_ctl = true;
+    }
     if (!n) return TRUE;
-    bool line = tt_console_input_mode() & ENABLE_LINE_INPUT;
-    DWORD q = 0;
-    if (!read_queue(buf, n, line, &q)) { tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */); return FALSE; }
-    if (q || headless()) { if (nread) *nread = q; return TRUE; }
+    bool line = (tt_console_input_mode() & ENABLE_LINE_INPUT) != 0;
+    DWORD q = 0, wstate = 0;
+    if (!read_queue(buf, n, line, &q, has_ctl ? crc.dwCtrlWakeupMask : 0, has_ctl ? crc.nInitialChars : 0, has_ctl ? &wstate : nullptr)) {
+        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+        return FALSE;
+    }
+    if (has_ctl) ((CONSOLE_READCONSOLE_CONTROL_ *)ctl)->dwControlKeyState = wstate;
+    if (q || headless() || is_pcon()) { if (nread) *nread = q; return TRUE; }
     /* read UTF-8 bytes up to a newline or until the UTF-16 buffer could overflow; terminal bytes not yet taken as
        keys (a cancelled read's, a character cut off) come first */
     char tmp[4096]; size_t got = 0, cap = n < sizeof tmp / 4 ? n : sizeof tmp / 4;

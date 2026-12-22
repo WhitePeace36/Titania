@@ -986,6 +986,10 @@ bool tt_spawn_child_il(pid_t pid, DWORD *il)
 }
 
 static int main_end_fd = -1;   /* the end pipe of our primary thread (TT_SPAWN_MAIN_THREAD) */
+static int g_pcon_in_fd = -1, g_pcon_out_fd = -1;
+int tt_pcon_in_fd(void) { return __atomic_load_n(&g_pcon_in_fd, __ATOMIC_ACQUIRE); }
+int tt_pcon_out_fd(void) { return __atomic_load_n(&g_pcon_out_fd, __ATOMIC_ACQUIRE); }
+static bool spawn_read_startup_ext_fds(int *in_fd_out, int *out_fd_out);
 static bool main_shared(void) { return tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_MAIN_THREAD); }
 /* The broker's thread calls (suspend, resume, context, terminate on our main thread) come only from the process that
  * created us: our main thread's handle cannot leave it (thread objects are not exported). A top-level process (no
@@ -1066,6 +1070,14 @@ void tt_spawn_child_init(void)
          * the descriptor table of a process with threads waits for an RCU grace period: 5 ms on every start) */
         int efd = tt_spawn_info->main_end_fd;
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
+    }
+    {
+        int pin = -1, pout = -1;
+        if (spawn_read_startup_ext_fds(&pin, &pout)) {
+            int min_fd = crt_count > 16 ? crt_count : 16;
+            if (pin >= 3) { __atomic_store_n(&g_pcon_in_fd, fcntl(pin, F_DUPFD_CLOEXEC, min_fd), __ATOMIC_RELEASE); close(pin); }
+            if (pout >= 3) { __atomic_store_n(&g_pcon_out_fd, fcntl(pout, F_DUPFD_CLOEXEC, min_fd), __ATOMIC_RELEASE); close(pout); }
+        }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
         DWORD hflags = (e->type & TT_INH_HFLAGS_PRESENT) ? ((e->type >> 24) & 3u) : 1u;
@@ -1778,6 +1790,12 @@ struct spawn_opts {
     DWORD creation_flags = 0;
     bool has_pcon = false;
     int16_t pcon_cols = 0, pcon_rows = 0;
+    int pcon_in_fd = -1, pcon_out_fd = -1;
+    ~spawn_opts()
+    {
+        if (pcon_in_fd >= 0) close(pcon_in_fd);
+        if (pcon_out_fd >= 0) close(pcon_out_fd);
+    }
 };
 struct tt_spawn_startup_ext {
     uint32_t magic;        /* 0x54545349 "TTST" */
@@ -1789,6 +1807,7 @@ struct tt_spawn_startup_ext {
     uint32_t reserved_off, reserved_chars;
     uint32_t console_flags;
     int16_t  pcon_cols, pcon_rows;
+    int32_t  pcon_in_fd, pcon_out_fd;
 };
 struct tt_spawn_startup_footer {
     uint32_t ext_off;
@@ -1853,7 +1872,7 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
     if (ext.str_present & 4u) apply_str(pp->ShellInfo, ext.reserved_off, ext.reserved_chars, false);
 }
 
-bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
+static bool spawn_read_startup_ext(tt_spawn_startup_ext *out)
 {
     if (!tt_spawn_info) return false;
     uint32_t sz = tt_spawn_info->size;
@@ -1868,6 +1887,21 @@ bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
     tt_spawn_startup_ext ext;
     memcpy(&ext, base + foot.ext_off, sizeof ext);
     if (ext.magic != SPAWN_STARTUP_MAGIC || ext.total_size != foot_off - foot.ext_off) return false;
+    *out = ext;
+    return true;
+}
+static bool spawn_read_startup_ext_fds(int *in_fd_out, int *out_fd_out)
+{
+    tt_spawn_startup_ext ext;
+    if (!spawn_read_startup_ext(&ext)) return false;
+    if (in_fd_out) *in_fd_out = ext.pcon_in_fd;
+    if (out_fd_out) *out_fd_out = ext.pcon_out_fd;
+    return true;
+}
+bool tt_spawn_console_info(uint32_t *flags_out, int *pcon_w, int *pcon_h)
+{
+    tt_spawn_startup_ext ext;
+    if (!spawn_read_startup_ext(&ext)) return false;
     if (flags_out) *flags_out = ext.console_flags;
     if (pcon_w) *pcon_w = ext.pcon_cols;
     if (pcon_h) *pcon_h = ext.pcon_rows;
@@ -2122,12 +2156,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
             }
         }
     }
-    /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
+    /* the child's dup2s into 3.. (the page, then these, then the end pipe + pcon pipes) run in order: none of ours below them */
+    int fd_floor = 7 + (int)inh_fds.size();
     for (int &f : inh_fds)
-        if (!fd_at_least(f, 5 + (int)inh_fds.size())) {
+        if (!fd_at_least(f, fd_floor)) {
             abort_inh();
             return ERROR_TOO_MANY_OPEN_FILES;
         }
+    if (opt.pcon_in_fd >= 0 && !fd_at_least(opt.pcon_in_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
+    if (opt.pcon_out_fd >= 0 && !fd_at_least(opt.pcon_out_fd, fd_floor)) { abort_inh(); return ERROR_TOO_MANY_OPEN_FILES; }
 
     /* the shared page */
     uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
@@ -2193,7 +2230,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
-    if (mfd < 0 || !fd_at_least(mfd, 5 + (int)inh_fds.size()) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (mfd < 0 || !fd_at_least(mfd, fd_floor) || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
     if (sh == MAP_FAILED) { close(mfd); abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     sh->magic = SPAWN_MAGIC; sh->size = size;
@@ -2254,6 +2291,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         ext.console_flags = scon_flags;
         ext.pcon_cols = opt.pcon_cols;
         ext.pcon_rows = opt.pcon_rows;
+        ext.pcon_in_fd = -1;
+        ext.pcon_out_fd = -1;
         memcpy((uint8_t *)sh + st_off, &ext, sizeof ext);
         auto write_ws = [&](uint32_t off, const ws &s, uint32_t len) {
             if (len) memcpy((uint8_t *)sh + off, s.data(), (size_t)len * 2u);
@@ -2282,13 +2321,27 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     /* the end pipe of its primary thread, after the inherited ones: the child writes to it when that thread ends,
      * and it closes with the process */
     int end_pipe[2] = { -1, -1 };
-    if (!pipe2(end_pipe, O_CLOEXEC) && !fd_at_least(end_pipe[1], 5 + (int)inh_fds.size())) { close(end_pipe[0]); close(end_pipe[1]); end_pipe[0] = end_pipe[1] = -1; }
+    if (!pipe2(end_pipe, O_CLOEXEC) && !fd_at_least(end_pipe[1], fd_floor)) { close(end_pipe[0]); close(end_pipe[1]); end_pipe[0] = end_pipe[1] = -1; }
+    int next_fd = 4 + (int)inh_fds.size();
     if (end_pipe[1] >= 0) {
-        sh->main_end_fd = 4 + (int)inh_fds.size();
+        sh->main_end_fd = next_fd++;
         sh->flags |= TT_SPAWN_MAIN_THREAD | TT_SPAWN_HAS_PEB;
         posix_spawn_file_actions_adddup2(&fa, end_pipe[1], sh->main_end_fd);
     }
-    posix_spawn_file_actions_addclosefrom_np(&fa, 4 + (int)inh_fds.size() + (end_pipe[1] >= 0 ? 1 : 0));
+    if (write_startup_ext && (opt.pcon_in_fd >= 0 || opt.pcon_out_fd >= 0)) {
+        tt_spawn_startup_ext ext;
+        memcpy(&ext, (const uint8_t *)sh + st_off, sizeof ext);
+        if (opt.pcon_in_fd >= 0) {
+            ext.pcon_in_fd = next_fd++;
+            posix_spawn_file_actions_adddup2(&fa, opt.pcon_in_fd, ext.pcon_in_fd);
+        }
+        if (opt.pcon_out_fd >= 0) {
+            ext.pcon_out_fd = next_fd++;
+            posix_spawn_file_actions_adddup2(&fa, opt.pcon_out_fd, ext.pcon_out_fd);
+        }
+        memcpy((uint8_t *)sh + st_off, &ext, sizeof ext);
+    }
+    posix_spawn_file_actions_addclosefrom_np(&fa, next_fd);
     if (!opt.cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, opt.cwd.c_str());
 
     std::vector<char *> envp;
@@ -2564,10 +2617,15 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                     } else if (al->a[i].attr == 0x20016 /* PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE */) {
                         void *hpcon = al->a[i].value;
                         SHORT cols = 0, rows = 0;
-                        if (hpcon && tt_pseudoconsole_dims(hpcon, &cols, &rows)) {
+                        int pin = -1, pout = -1;
+                        if (hpcon && tt_pseudoconsole_export_fds(hpcon, &cols, &rows, &pin, &pout)) {
+                            if (opt.pcon_in_fd >= 0) close(opt.pcon_in_fd);
+                            if (opt.pcon_out_fd >= 0) close(opt.pcon_out_fd);
                             opt.has_pcon = true;
                             opt.pcon_cols = cols;
                             opt.pcon_rows = rows;
+                            opt.pcon_in_fd = pin;
+                            opt.pcon_out_fd = pout;
                         }
                     }
                 }

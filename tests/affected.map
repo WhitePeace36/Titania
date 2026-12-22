@@ -8402,3 +8402,10 @@ src/com_runtime.cpp            ^test_p2_ole32_moniker_1440\b
 src/ole32_ext.cpp              ^test_p2_ole32_moniker_1440\b
 src/ole32_moniker.cpp          ^test_p2_ole32_moniker_1440\b
 tests/test_p2_ole32_moniker_1440.c ^test_p2_ole32_moniker_1440\b
+src/console_output.cpp         ^(test_p2_conhost_tty_heap_1440|console)\b
+src/console_input.cpp          ^(test_p2_conhost_tty_heap_1440|console)\b
+src/console_session.h          ^(test_p2_conhost_tty_heap_1440|console)\b
+src/kernel32_p3_ext.cpp        ^(test_p2_conhost_tty_heap_1440|console|p3_kernel_sat_445)\b
+src/spawn.cpp                  ^(test_p2_conhost_tty_heap_1440|process|console)\b
+src/kernel32_heap.cpp          ^(test_p2_conhost_tty_heap_1440|heapexec|realgame_bdo_heap_464|rtlheap_growable_aoe3)\b
+tests/test_p2_conhost_tty_heap_1440.c ^test_p2_conhost_tty_heap_1440\b

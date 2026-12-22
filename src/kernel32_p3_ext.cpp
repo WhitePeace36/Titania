@@ -3239,6 +3239,30 @@ bool tt_pseudoconsole_dims(void *hpcon, SHORT *cols, SHORT *rows)
     if (rows) *rows = pc->rows;
     return true;
 }
+bool tt_pseudoconsole_export_fds(void *hpcon, SHORT *cols, SHORT *rows, int *in_fd_out, int *out_fd_out)
+{
+    if (in_fd_out) *in_fd_out = -1;
+    if (out_fd_out) *out_fd_out = -1;
+    if (!hpcon) return false;
+    tt::Ref oin, oout;
+    {
+        tt::ScopedLock lk(g_hpcon_lock);
+        auto *pc = (PseudoConsoleObj *)hpcon;
+        if (!g_hpcons.count(pc) || pc->magic != HPCON_MAGIC) return false;
+        if (cols) *cols = pc->cols;
+        if (rows) *rows = pc->rows;
+        oin = tt::handle(pc->input, TT_OBJ_FILE);
+        oout = tt::handle(pc->output, TT_OBJ_FILE);
+    }
+    extern void tt_pipe_shared(tt_object *o);
+    if (oin && oin->u.file.pipe) tt_pipe_shared(oin.get());
+    if (oout && oout->u.file.pipe) tt_pipe_shared(oout.get());
+    if (in_fd_out && oin && oin->u.file.fd >= 0)
+        *in_fd_out = fcntl(oin->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    if (out_fd_out && oout && oout->u.file.fd >= 0)
+        *out_fd_out = fcntl(oout->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    return true;
+}
 namespace {
 
 static WINAPI HANDLE tt_OpenConsoleW(const WCHAR *name, DWORD access, BOOL inherit, DWORD creation)

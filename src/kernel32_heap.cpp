@@ -184,9 +184,7 @@ static_assert(offsetof(nt_heap_hdr, FreeLists) == (TT_64 ? 0x150 : 0xC0), "_HEAP
 static_assert(offsetof(nt_heap_hdr, FrontEndHeapType) == (TT_64 ? 0x1A2 : 0xEA), "_HEAP.FrontEndHeapType");
 struct xseg {
     xseg *next, *prev; size_t size, reserved; size_t hdr_off;
-#ifdef __x86_64__
     xheap *vblk_heap; size_t vblk_csize, vblk_n, vblk_magic;
-#endif
 };   /* every extra segment starts with one; seg0 lives after hdr */
 #ifdef __x86_64__
 /* Compact 8-byte x64 xchunk header [meta] at 8 mod 16 (user ptr p = c + 8 is 16B-aligned),
@@ -198,9 +196,18 @@ struct xseg {
  *                               seg = c - 0xB8 holds vblk_{heap,csize,n,magic}. */
 struct xchunk { size_t size; };
 #else
-struct xchunk { size_t size; xheap *heap; };   /* then n and magic (in use) or the next link and 0 (free); the block */
+/* Compact 8-byte i386 xchunk header [size, meta] at 0 mod 8 (user ptr p = c + 8 is 8B-aligned),
+ * matching Windows x86 _HEAP_ENTRY 8-byte overhead and 8-byte granularity:
+ *   free (XH_INUSE=0):          size = csize | (flags & 7); [1]=nextf (0 mod 8), [2]=prevf, end[-1]=csize (XMIN=16).
+ *   in-use normal (XH_VBLK=0):  size = (flags(4) | (csize>>3)(18)) ^ xchunk_tag0(c);
+ *                               meta = (XH_LIVE(1) | slack(15) | (heap>>16)(16)) ^ xchunk_tag1(c);
+ *                               XH_LIVE=0 when freed into fast/tcache ([2]=fast_next inside user area).
+ *   in-use vblk (XH_VBLK=1):    size = (flags | XH_INUSE | XH_VBLK) ^ xchunk_tag0(c);
+ *                               meta = (XH_LIVE | 2) ^ xchunk_tag1(c);
+ *                               seg = c - 0x58 holds vblk_{heap,csize,n,magic}. */
+struct xchunk { size_t size; size_t meta; };
 #endif
-static const size_t XNBINS = 64 + 4 * (sizeof(size_t) == 8 ? 38 : 22), XMAPW = (XNBINS + 63) / 64;
+static const size_t XNBINS = 64 + 4 * (sizeof(size_t) == 8 ? 38 : 23), XMAPW = (XNBINS + 63) / 64;
 /* (h->lock is a no-suspend region like Titania's other plain mutexes: pthread_mutex_lock is tt_mutex_lock_ns,
  * titania.h; SuspendThread never stops a thread holding it. HeapLock takes it with the plain functions:
  * the program holds it across calls) */
@@ -236,6 +243,9 @@ struct xheap {
     xchunk *fast[64];                  /* freed small chunks by size (16-byte classes): still "in use", magic 0 */
 };
 static const size_t XW = sizeof(size_t);
+static const size_t XALIGN = 2 * sizeof(void *);
+static const unsigned XSHIFT = sizeof(void *) == 8 ? 4u : 3u;
+static const size_t XFAST_MAX = 64u * XALIGN;
 static const size_t XH_INUSE = 1, XH_PINUSE = 2, XH_FIRST = 4, XH_VBLK = 8, XH_FLAGS = 15;
 #ifdef __x86_64__
 static const size_t XHDR = 8;                              /* [meta]: 8B header at 8 mod 16 -> user ptr 16B-aligned */
@@ -244,27 +254,32 @@ static const size_t XSEG = 88;                             /* 8 mod 16, >= sizeo
 static const size_t XFENCE = 8, XSEG_MIN = 1u << 20;
 static const size_t XHEAP_HDR = (((sizeof(xheap) + XW + 7) & ~(size_t)15) + 8);
 static const size_t XFREE_HDR = 24;                        /* c(8 mod 16) + 24 -> 16B-aligned lpData for HeapWalk */
+static const size_t XVBLK_OFF = 0xB8u;
 static const size_t XH_LIVE = (size_t)1u << 32;
 #else
-static const size_t XHDR = 4 * XW;                         /* [size, heap, n, magic]: the user block is 16-aligned */
-static const size_t XMIN = (6 * XW + 15) & ~(size_t)15;    /* a free chunk: + the back link (in the block) and the size at its end */
-static const size_t XSEG = 48;
-static const size_t XFENCE = 16, XSEG_MIN = 1u << 20, XHEAP_HDR = (sizeof(xheap) + XW + 15) & ~(size_t)15;
-static const size_t XFREE_HDR = 4 * sizeof(void *);
+static const size_t XHDR = 8;                              /* [size, meta]: 8B header at 0 mod 8 -> user ptr 8B-aligned */
+static const size_t XMIN = 16;                             /* free chunk: [size, nextf, prevf, footer] = 16B */
+static const size_t XSEG = 40;                             /* 0 mod 8, >= sizeof(xseg) + XW */
+static const size_t XFENCE = 8, XSEG_MIN = 1u << 20;
+static const size_t XHEAP_HDR = (sizeof(xheap) + XW + 7) & ~(size_t)7;
+static const size_t XFREE_HDR = 16;                        /* c + 16 = c + XHDR + 2*sizeof(void*) for HeapWalk */
+static const size_t XVBLK_OFF = 0x58u;                     /* 0x58 + 8 = 0x60: 0x20-aligned with 0x20 bit set */
+static const size_t XH_LIVE = 1u;
 #endif
 static const size_t XFIXED_MAX = sizeof(void *) == 8 ? 0xFE000 : 0x7F000;   /* a fixed-size heap's blocks: "slightly less" than 1 MiB / 512 KiB */
-static_assert(offsetof(xheap, hdr) == 0 && sizeof(xseg) + XW <= XSEG && XW <= XFENCE &&
+static_assert(offsetof(xheap, hdr) == 0 && sizeof(xseg) + XW <= XSEG && sizeof(xchunk) <= XFENCE &&
               XHEAP_HDR < 0x1000 && XHEAP_HDR + XFENCE + XMIN <= 0x400 * sizeof(void *) &&
-              ((XHEAP_HDR + XFENCE) & 15) == 0 && ((XSEG + XFENCE) & 15) == 0 &&
-              ((XHEAP_HDR + XHDR) & 15) == 0 && ((XSEG + XHDR) & 15) == 0,
+              ((XHEAP_HDR + XFENCE) & (XALIGN - 1)) == 0 && ((XSEG + XFENCE) & (XALIGN - 1)) == 0 &&
+              ((XHEAP_HDR + XHDR) & (XALIGN - 1)) == 0 && ((XSEG + XHDR) & (XALIGN - 1)) == 0 &&
+              ((XVBLK_OFF + XHDR) & (8 * sizeof(void *) - 1)) == 0 && ((XVBLK_OFF + XHDR) & (8 * sizeof(void *))) != 0,
               "segment layout");
 static inline size_t xheap_magic(const void *user) { return heap_magic(user) ^ (size_t)0x58484541ul; }
 static inline size_t xheap_sig(const xheap *h) { return (size_t)0x5054484541504853ull ^ (size_t)(uintptr_t)h; }
 static inline xchunk *xh_chunk(const void *user) { return (xchunk *)((uint8_t *)user - XHDR); }
 static inline size_t &xh_word(xchunk *c, size_t i) { return ((size_t *)c)[i]; }
+static inline xseg *xh_vblk_seg(const xchunk *c) { return (xseg *)((uint8_t *)c - XVBLK_OFF); }
 #ifdef __x86_64__
 static inline size_t xchunk_tag(const xchunk *c) { return ((((uintptr_t)c * 0x9E3779B97F4A7C15ull) ^ 0x5848454100000000ull) & ~(size_t)0xFu); }
-static inline xseg *xh_vblk_seg(const xchunk *c) { return (xseg *)((uint8_t *)c - 0xB8u); }
 static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (8 mod 16) */
 static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
 static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[1]; }  /* fast/tcache/given: inside user area */
@@ -361,26 +376,108 @@ static inline xheap *xh_chunk_heap_raw(const xchunk *c)
     return (xheap *)((d >> 33) << 16);
 }
 #else
-static inline size_t &xh_magic_of(xchunk *c) { return xh_word(c, 3); }
-static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[2]; }   /* free: the next chunk of its list */
-static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[4]; }   /* free, in a bin: the one before */
-static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[2]; }
-static inline size_t xh_csize(const xchunk *c) { return __atomic_load_n(&c->size, __ATOMIC_RELAXED) & ~XH_FLAGS; }
+static inline size_t xchunk_tag0(const xchunk *c) { return ((((uintptr_t)c * 0x9E3779B1u) ^ 0x58484540u) & ~(size_t)0xFu); }
+static inline size_t xchunk_tag1(const xchunk *c) { return (((uintptr_t)c * 0x85EBCA6Bu) ^ 0x41504853u); }
+static inline xchunk *&xh_nextf(xchunk *c) { return ((xchunk **)c)[1]; }      /* free in bin: next chunk (0 mod 8) */
+static inline xchunk *&xh_prevf(xchunk *c) { return ((xchunk **)c)[2]; }      /* free in bin: prev chunk */
+static inline xchunk *&xh_fast_next(xchunk *c) { return ((xchunk **)c)[2]; }  /* fast/tcache/given: inside user area */
+static inline size_t xh_csize(const xchunk *c)
+{
+    size_t m = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    if (!(m & XH_INUSE)) return m & ~(size_t)7u;
+    if (m & XH_VBLK) return xh_vblk_seg(c)->vblk_csize;
+    size_t d = m ^ xchunk_tag0(c);
+    return ((d >> 4) & 0x3FFFFu) << 3;
+}
 static inline void xh_set_size(xchunk *c, size_t v) { __atomic_store_n(&c->size, v, __ATOMIC_RELAXED); }
-static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, fl | XH_INUSE); }
+static inline void xh_set_fence(xchunk *f, size_t fl) { xh_set_size(f, (fl | XH_INUSE) ^ xchunk_tag0(f)); }
 static inline void xh_or_size(xchunk *c, size_t f) { __atomic_fetch_or(&c->size, f, __ATOMIC_RELAXED); }
 static inline void xh_and_size(xchunk *c, size_t m) { __atomic_fetch_and(&c->size, m, __ATOMIC_RELAXED); }
-static inline bool xh_is_live(const xchunk *c) { return (c->size & XH_INUSE) && __atomic_load_n(&((const size_t *)c)[3], __ATOMIC_ACQUIRE) != 0; }
-static inline void xh_set_inuse(xchunk *c, size_t csz, size_t n, xheap *h, bool)
+static inline bool xh_is_live(const xchunk *c)
 {
-    c->heap = h;
-    ((size_t *)((uint8_t *)c + XHDR))[-2] = n;
-    xh_set_size(c, csz | (c->size & (XH_PINUSE | XH_FIRST)) | XH_INUSE);
+    size_t m1 = __atomic_load_n(&c->meta, __ATOMIC_ACQUIRE);
+    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    return (m0 & XH_INUSE) && ((m1 ^ xchunk_tag1(c)) & XH_LIVE);
 }
-static inline void xh_clear_inuse_for_release(xchunk *c) { xh_and_size(c, ~XH_INUSE); }
-static inline size_t xh_user_size(const void *p) { return ((const size_t *)p)[-2]; }
-static inline void xh_set_user_size(void *p, size_t n) { ((size_t *)p)[-2] = n; }
-static inline xheap *xh_chunk_heap_raw(const xchunk *c) { return c->heap; }
+static inline void xh_set_inuse(xchunk *c, size_t csz, size_t n, xheap *h, bool is_vblk)
+{
+    size_t fl = __atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST);
+    if (is_vblk) {
+        xseg *s = xh_vblk_seg(c);
+        s->vblk_heap = h;
+        s->vblk_csize = csz;
+        s->vblk_n = n;
+        s->vblk_magic = xheap_magic((uint8_t *)c + XHDR);
+        __atomic_store_n(&c->size, (fl | XH_INUSE | XH_VBLK) ^ xchunk_tag0(c), __ATOMIC_RELAXED);
+        __atomic_store_n(&c->meta, (XH_LIVE | 2u) ^ xchunk_tag1(c), __ATOMIC_RELEASE);
+    } else {
+        size_t slack = csz > n ? csz - n : 0;
+        size_t raw0 = fl | XH_INUSE | (((csz >> 3) & 0x3FFFFu) << 4);
+        size_t raw1 = XH_LIVE | ((slack & 0x7FFFu) << 1) | (((uintptr_t)h >> 16) << 16);
+        __atomic_store_n(&c->size, raw0 ^ xchunk_tag0(c), __ATOMIC_RELAXED);
+        __atomic_store_n(&c->meta, raw1 ^ xchunk_tag1(c), __ATOMIC_RELEASE);
+    }
+}
+static inline void xh_revive(xchunk *c, size_t n)
+{
+    size_t csz = xh_csize(c);
+    size_t slack = csz > n ? csz - n : 0;
+    size_t tag1 = xchunk_tag1(c);
+    size_t cur = __atomic_load_n(&c->meta, __ATOMIC_RELAXED);
+    for (;;) {
+        size_t d = cur ^ tag1;
+        size_t nd = (d & ~(size_t)0xFFFFu) | ((slack & 0x7FFFu) << 1) | XH_LIVE;
+        if (__atomic_compare_exchange_n(&c->meta, &cur, nd ^ tag1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
+    }
+}
+static inline bool xh_try_clear_live(xchunk *c)
+{
+    if (!(__atomic_load_n(&c->size, __ATOMIC_RELAXED) & XH_INUSE)) return false;
+    size_t tag1 = xchunk_tag1(c);
+    size_t cur = __atomic_load_n(&c->meta, __ATOMIC_ACQUIRE);
+    for (;;) {
+        size_t d = cur ^ tag1;
+        if (!(d & XH_LIVE)) return false;
+        if (__atomic_compare_exchange_n(&c->meta, &cur, (d & ~XH_LIVE) ^ tag1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return true;
+    }
+}
+static inline void xh_clear_inuse_for_release(xchunk *c)
+{
+    size_t sz = xh_csize(c);
+    xh_set_size(c, sz | (__atomic_load_n(&c->size, __ATOMIC_RELAXED) & (XH_PINUSE | XH_FIRST)));
+}
+static inline size_t xh_user_size(const void *p)
+{
+    const xchunk *c = xh_chunk(p);
+    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    if (m0 & XH_VBLK) return xh_vblk_seg(c)->vblk_n;
+    size_t csz = (((m0 ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+    size_t slack = ((__atomic_load_n(&c->meta, __ATOMIC_RELAXED) ^ xchunk_tag1(c)) >> 1) & 0x7FFFu;
+    return csz > slack ? csz - slack : 0;
+}
+static inline void xh_set_user_size(void *p, size_t n)
+{
+    xchunk *c = xh_chunk(p);
+    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    if (m0 & XH_VBLK) { xh_vblk_seg(c)->vblk_n = n; return; }
+    size_t csz = (((m0 ^ xchunk_tag0(c)) >> 4) & 0x3FFFFu) << 3;
+    size_t slack = csz > n ? csz - n : 0;
+    size_t tag1 = xchunk_tag1(c);
+    size_t cur = __atomic_load_n(&c->meta, __ATOMIC_RELAXED);
+    for (;;) {
+        size_t d = cur ^ tag1;
+        size_t nd = (d & ~((size_t)0x7FFFu << 1)) | ((slack & 0x7FFFu) << 1);
+        if (__atomic_compare_exchange_n(&c->meta, &cur, nd ^ tag1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    }
+}
+static inline xheap *xh_chunk_heap_raw(const xchunk *c)
+{
+    size_t m0 = __atomic_load_n(&c->size, __ATOMIC_RELAXED);
+    if (!(m0 & XH_INUSE)) return NULL;
+    if (m0 & XH_VBLK) return xh_vblk_seg(c)->vblk_heap;
+    size_t d1 = __atomic_load_n(&c->meta, __ATOMIC_RELAXED) ^ xchunk_tag1(c);
+    return (xheap *)((d1 >> 16) << 16);
+}
 #endif
 static inline xchunk *xh_next(xchunk *c) { return (xchunk *)((uint8_t *)c + xh_csize(c)); }
 static inline xchunk *xh_prev(xchunk *c) { return (xchunk *)((uint8_t *)c - ((size_t *)c)[-1]); }   /* when !PINUSE */
@@ -455,9 +552,9 @@ static inline void xh_leave(xheap *h, xh_held taken)
 }
 static inline unsigned xh_bin(size_t sz)
 {
-    if (sz < 1024) return (unsigned)(sz >> 4);
+    if (sz < XFAST_MAX) return (unsigned)(sz >> XSHIFT);
     unsigned lg = 63 - (unsigned)__builtin_clzll((unsigned long long)sz);
-    unsigned b = 64 + (lg - 10) * 4 + (unsigned)((sz >> (lg - 2)) & 3);
+    unsigned b = 64 + (lg - (XSHIFT + 6u)) * 4 + (unsigned)((sz >> (lg - 2)) & 3);
     return b < XNBINS ? b : (unsigned)(XNBINS - 1);
 }
 /* the first non-empty bin from b on, or -1 */
@@ -469,14 +566,11 @@ static inline int xh_next_bin(const xheap *h, unsigned b)
     while (!m) { if (++w >= XMAPW) return -1; m = h->map[w]; }
     return (int)(w * 64 + (unsigned)__builtin_ctzll(m));
 }
-/* a free chunk into its bin: its links, magic 0 (a stale pointer to it is no block), its size at its end */
+/* a free chunk into its bin: its links and its size at its end */
 static void xh_link(xheap *h, xchunk *c)
 {
     size_t sz = xh_csize(c);
     unsigned b = xh_bin(sz);
-#ifndef __x86_64__
-    xh_magic_of(c) = 0;
-#endif
     ((size_t *)((uint8_t *)c + sz))[-1] = sz;
     xh_prevf(c) = NULL; xh_nextf(c) = h->bins[b];
     if (h->bins[b]) xh_prevf(h->bins[b]) = c;
@@ -487,7 +581,7 @@ static void xh_link(xheap *h, xchunk *c)
 static inline xseg *xh_find_seg(xheap *h, const void *p)
 {
     uintptr_t a = (uintptr_t)p;
-    if (!a || (a & 15) != (XHDR & 15)) return NULL;
+    if (!a || (a & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) return NULL;
     for (xseg *s = &h->seg0; s; s = s->next) {
         uintptr_t lo = (uintptr_t)xh_first(s, h), hi = (uintptr_t)xh_fence(s, h);
         if (a >= lo && hi > a && hi - a >= XMIN) return s;
@@ -506,13 +600,8 @@ static bool xh_unlink(xheap *h, xchunk *c)   /* (c's size as it was linked; vali
     if (!sc) { xh_corrupt_log("xh_unlink(seg)", h, c); return false; }
     size_t sz = xh_csize(c);
     uintptr_t hi = (uintptr_t)xh_fence(sc, h);
-    if ((c->size & XH_INUSE) || sz < XMIN || (sz & 15) || sz > hi - (uintptr_t)c
-#ifdef __x86_64__
-        || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & 15) != 8)
-#else
-        || xh_magic_of(c) != 0
-#endif
-    ) {
+    if ((c->size & XH_INUSE) || sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c
+        || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & (XALIGN - 1)) != (XHDR & (XALIGN - 1)))) {
         xh_corrupt_log("xh_unlink(hdr)", h, c);
         return false;
     }
@@ -559,7 +648,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
         if (!(old_fence->size & XH_PINUSE)) {
             size_t psz = ((size_t *)old_fence)[-1];
             uintptr_t lo = (uintptr_t)xh_first(s, h);
-            if (psz >= XMIN && (psz & 15) == 0 && psz <= (uintptr_t)old_fence - lo) {
+            if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
                 xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
                 if (xh_csize(pv) == psz && !(pv->size & XH_INUSE)) { tail = pv; tail_sz = psz; }
             }
@@ -597,7 +686,7 @@ static xchunk *xh_grow_commit(xheap *h, size_t need, xh_held &held)
             if (!(old_fence->size & XH_PINUSE)) {
                 size_t psz = ((size_t *)old_fence)[-1];
                 uintptr_t lo = (uintptr_t)xh_first(s, h);
-                if (psz >= XMIN && (psz & 15) == 0 && psz <= (uintptr_t)old_fence - lo) {
+                if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)old_fence - lo) {
                     xchunk *pv = (xchunk *)((uint8_t *)old_fence - psz);
                     if (xh_csize(pv) == psz && !(pv->size & XH_INUSE)) { tail = pv; tail_sz = psz; }
                 }
@@ -632,7 +721,7 @@ static xchunk *xh_grow(xheap *h, size_t need)
     /* Allocations above the virtual-memory threshold get a dedicated segment aligned to 8*sizeof(void*)
      * (0x40 on x64, 0x20 on x86) with that bit set, matching Windows HEAP_VIRTUAL_ALLOC_ENTRY alignment. */
     bool vblk = need > XFIXED_MAX;
-    size_t seg_hdr = vblk ? (TT_64 ? 0xB8u : 0x50u) : XSEG;
+    size_t seg_hdr = vblk ? XVBLK_OFF : XSEG;
     size_t want = need + seg_hdr + XFENCE, min_sz = (want + 0xFFFF) & ~(size_t)0xFFFF;
     size_t g = h->next_grow ? h->next_grow : XSEG_MIN;
     size_t sz = (vblk || min_sz >= g) ? min_sz : g;
@@ -683,7 +772,7 @@ static size_t xh_split_raw(xheap *h, xchunk *c, size_t csz, size_t need)
     xh_link(h, r);
     return need;
 }
-static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + 15) & ~(size_t)15; return need < XMIN ? XMIN : need; }
+static inline size_t xh_need(size_t n) { size_t need = (n + XHDR + XALIGN - 1) & ~(XALIGN - 1); return need < XMIN ? XMIN : need; }
 
 /* the thread caches: small chunks this thread freed, for the one heap it used last (gen tells a heap made
  * at the same address later from it). Taken and given without the lock; given back to the heap (its given
@@ -751,14 +840,12 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
         if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_fast_next(c);
         size_t sz = xh_csize(c);
-        if (sz < 1024) { xh_fast_next(c) = h->fast[sz >> 4]; h->fast[sz >> 4] = c; h->nfast++; }
+        if (sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
         else { xh_clear_inuse_for_release(c); xh_release(h, c); }
     }
 }
 static void xh_consolidate(xheap *h);
-/* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room.
- * Writes [n, xheap_magic(p)] before releasing h->lock so concurrent HeapValidate(h, 0, NULL)
- * never observes an in-use large chunk with zero magic. */
+/* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room. */
 __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out = NULL)
 {
     unsigned b = xh_bin(need);
@@ -766,15 +853,9 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     xchunk *c = NULL;
     bool fresh = false;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
-    if (need < 1024 && (c = h->fast[need >> 4])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> 4] = xh_fast_next(c); h->nfast--;
-#ifdef __x86_64__
+    if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
+        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--;
         xh_revive(c, n);
-#else
-        uint8_t *p = (uint8_t *)c + XHDR;
-        xh_set_user_size(p, n);
-        __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
-#endif
         xh_leave(h, taken);
         if (fresh_out) *fresh_out = false;
         return c;
@@ -785,7 +866,7 @@ search:
     if (want_vblk) {
         c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL);
     } else {
-        if (need >= 1024) {
+        if (need >= XFAST_MAX) {
             xchunk *prev = NULL;
             for (xchunk *x = h->bins[b]; x; prev = x, x = xh_nextf(x)) {
                 if (!xh_find_seg(h, x) || (x->size & XH_INUSE) || xh_prevf(x) != prev) {
@@ -817,10 +898,6 @@ search:
     if (!want_vblk) csz = xh_split_raw(h, c, csz, need);
     xh_set_inuse(c, csz, n, h, want_vblk);
     xh_or_size((xchunk *)((uint8_t *)c + csz), XH_PINUSE);
-#ifndef __x86_64__
-    uint8_t *p = (uint8_t *)c + XHDR;
-    __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
-#endif
     xh_leave(h, taken);
     if (fresh_out) *fresh_out = fresh;
     return c;
@@ -833,16 +910,11 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
     xh_tcache *t;
     uint8_t *p;
     bool fresh = false;
-    if (need < 16 * XTC_CLASSES && (t = xtc_for(h)) && (c = t->bin[need >> 4])
+    if (need < XALIGN * XTC_CLASSES && (t = xtc_for(h)) && (c = t->bin[need >> XSHIFT])
         && !__atomic_load_n(&h->owner, __ATOMIC_RELAXED)) {   /* this thread's cache; not while a HeapLock holds the heap */
-        t->bin[need >> 4] = xh_fast_next(c); t->n[need >> 4]--; t->total--;
+        t->bin[need >> XSHIFT] = xh_fast_next(c); t->n[need >> XSHIFT]--; t->total--;
         p = (uint8_t *)c + XHDR;
-#ifdef __x86_64__
         xh_revive(c, n);
-#else
-        xh_set_user_size(p, n);
-        __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
-#endif
     } else {
         if (!(c = xh_take(h, need, n, &fresh))) return NULL;
         p = (uint8_t *)c + XHDR;
@@ -873,14 +945,14 @@ static void xh_release(xheap *h, xchunk *c)
     if (!seg) { xh_corrupt_log("xh_release(seg)", h, c); return; }
     uintptr_t lo = (uintptr_t)xh_first(seg, h), hi = (uintptr_t)xh_fence(seg, h);
     size_t sz = xh_csize(c);
-    if (sz < XMIN || (sz & 15) || sz > hi - (uintptr_t)c) {
+    if (sz < XMIN || (sz & (XALIGN - 1)) || sz > hi - (uintptr_t)c) {
         xh_corrupt_log("xh_release(hdr)", h, c);
         return;
     }
     xchunk *nx = (xchunk *)((uint8_t *)c + sz);
     if (!(c->size & XH_PINUSE) && !(c->size & XH_FIRST)) {
         size_t psz = ((size_t *)c)[-1];
-        if (psz >= XMIN && (psz & 15) == 0 && psz <= (uintptr_t)c - lo) {
+        if (psz >= XMIN && (psz & (XALIGN - 1)) == 0 && psz <= (uintptr_t)c - lo) {
             xchunk *pv = (xchunk *)((uint8_t *)c - psz);
             if (xh_csize(pv) == psz && !(pv->size & XH_INUSE) && xh_unlink(h, pv)) {
                 sz += psz;
@@ -896,7 +968,7 @@ static void xh_release(xheap *h, xchunk *c)
     if ((uintptr_t)nx < hi) {
         size_t nsz = xh_csize(nx);
         if (!(nx->size & XH_INUSE)) {
-            if (nsz >= XMIN && (nsz & 15) == 0 && nsz <= hi - (uintptr_t)nx && xh_unlink(h, nx))
+            if (nsz >= XMIN && (nsz & (XALIGN - 1)) == 0 && nsz <= hi - (uintptr_t)nx && xh_unlink(h, nx))
                 sz += nsz;
         }
     }
@@ -932,29 +1004,20 @@ static void xh_consolidate(xheap *h)
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
-    xh_held taken = xh_enter(h);
-#ifdef __x86_64__
     (void)p;
+    xh_held taken = xh_enter(h);
     if (!xh_try_clear_live(c)) {
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
-#else
-    size_t exp = xheap_magic(p);
-    if (!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        xh_leave(h, taken);
-        return ERROR_INVALID_PARAMETER;
-    }
-#endif
     size_t sz = xh_csize(c);
-    if (sz < 1024 && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> 4]; h->fast[sz >> 4] = c; h->nfast++; }
+    if (sz < XFAST_MAX && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
     else { xh_clear_inuse_for_release(c); xh_release(h, c); }
     xh_leave(h, taken);
     return 0;
 }
 static inline xheap *xh_chunk_heap(const void *p)
 {
-#ifdef __x86_64__
     const xchunk *c = xh_chunk(p);
     size_t m = 0;
     if (!peek_inline(&c->size, &m) || !(m & XH_INUSE)) return NULL;
@@ -963,19 +1026,21 @@ static inline xheap *xh_chunk_heap(const void *p)
         if (!peek_inline((const size_t *)&xh_vblk_seg(c)->vblk_heap, &hw)) return NULL;
         return xheap_lookup((HANDLE)(uintptr_t)hw);
     }
+#ifdef __x86_64__
     size_t d = m ^ xchunk_tag(c);
     return xheap_lookup((HANDLE)((d >> 33) << 16));
 #else
-    size_t hw = 0;
-    if (!peek_inline((const size_t *)&xh_chunk(p)->heap, &hw)) return NULL;
-    return xheap_lookup((HANDLE)(uintptr_t)hw);
+    size_t m1 = 0;
+    if (!peek_inline(&c->meta, &m1)) return NULL;
+    size_t d1 = m1 ^ xchunk_tag1(c);
+    return xheap_lookup((HANDLE)((d1 >> 16) << 16));
 #endif
 }
 static WINAPI __attribute__((noinline, cold)) bool xh_match_live(const void *p, size_t w, xheap **out_h = NULL)
 {
-#ifdef __x86_64__
-    if (((uintptr_t)p & 15) != 0) return false;
+    if (((uintptr_t)p & (XALIGN - 1)) != 0) return false;
     const xchunk *c = xh_chunk(p);
+#ifdef __x86_64__
     size_t d = w ^ xchunk_tag(c);
     if ((d & (XH_INUSE | XH_LIVE)) != (XH_INUSE | XH_LIVE)) return false;
     if (d & XH_VBLK) {
@@ -995,12 +1060,28 @@ static WINAPI __attribute__((noinline, cold)) bool xh_match_live(const void *p, 
     if (out_h) *out_h = h;
     return true;
 #else
-    if (w != xheap_magic(p)) return false;
-    if (out_h) {
-        xheap *h = xh_chunk_heap(p);
+    size_t d1 = w ^ xchunk_tag1(c);
+    if (!(d1 & XH_LIVE)) return false;
+    size_t m0 = 0;
+    if (!peek_inline(&c->size, &m0) || !(m0 & XH_INUSE)) return false;
+    if (m0 & XH_VBLK) {
+        if (d1 != (XH_LIVE | 2u)) return false;
+        size_t mg = 0, hw = 0;
+        if (!peek_inline(&xh_vblk_seg(c)->vblk_magic, &mg) || mg != xheap_magic(p)) return false;
+        if (!peek_inline((const size_t *)&xh_vblk_seg(c)->vblk_heap, &hw)) return false;
+        xheap *h = xheap_lookup((HANDLE)(uintptr_t)hw);
         if (!h) return false;
-        *out_h = h;
+        if (out_h) *out_h = h;
+        return true;
     }
+    size_t d0 = m0 ^ xchunk_tag0(c);
+    if ((d0 >> 22) != 0) return false;
+    size_t csz = ((d0 >> 4) & 0x3FFFFu) << 3;
+    size_t slack = (d1 >> 1) & 0x7FFFu;
+    if (csz < XMIN || slack > csz) return false;
+    xheap *h = xheap_lookup((HANDLE)((d1 >> 16) << 16));
+    if (!h) return false;
+    if (out_h) *out_h = h;
     return true;
 #endif
 }
@@ -1011,17 +1092,11 @@ static inline DWORD xh_free(void *p)
     if (__builtin_expect(!h, 0)) return ERROR_INVALID_PARAMETER;
     size_t sz = xh_csize(c);
     xh_tcache *t;
-    if (sz < 16 * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
-        && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[sz >> 4] < xtc_cap(sz)) {
-#ifdef __x86_64__
+    if (sz < XALIGN * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
+        && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[sz >> XSHIFT] < xtc_cap(sz)) {
         if (__builtin_expect(!xh_try_clear_live(c), 0))
             return ERROR_INVALID_PARAMETER;
-#else
-        size_t exp = xheap_magic(p);
-        if (__builtin_expect(!__atomic_compare_exchange_n(&((size_t *)p)[-1], &exp, (size_t)0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED), 0))
-            return ERROR_INVALID_PARAMETER;
-#endif
-        xh_fast_next(c) = t->bin[sz >> 4]; t->bin[sz >> 4] = c; t->n[sz >> 4]++; t->total++; t->misses = 0;
+        xh_fast_next(c) = t->bin[sz >> XSHIFT]; t->bin[sz >> XSHIFT] = c; t->n[sz >> XSHIFT]++; t->total++; t->misses = 0;
         return 0;
     }
     return xh_free_locked(h, c, p);
@@ -1048,7 +1123,7 @@ static bool xh_resize_in_place(void *p, size_t n)
         xchunk *nx = xh_next(c);
         if (!xh_span_writable(nx, sizeof(xchunk))) { xh_leave(h, taken); return false; }
         if ((nx->size & XH_INUSE) && xh_csize(nx) && !xh_is_live(nx)) {   /* freed: in this thread's cache or a fast list */
-            size_t k = xh_csize(nx) >> 4;
+            size_t k = xh_csize(nx) >> XSHIFT;
             if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
                     if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
@@ -1749,11 +1824,11 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
         init_commit = initial >= 0x1000 ? ((initial + 0xFFFu) & ~(size_t)0xFFFu) : 0x1000;
         sz = maximum >= init_commit ? ((maximum + 0xFFFu) & ~(size_t)0xFFFu) : init_commit;
         if (init_commit <= XHEAP_HDR + XFENCE + XMIN) return NULL;
-        area = (init_commit - XHEAP_HDR - XFENCE) & ~(size_t)15;
+        area = (init_commit - XHEAP_HDR - XFENCE) & ~(XALIGN - 1);
     } else if (maximum) {   /* a fixed heap: rounded to 0x2000 (x64) / 0x1000 (i386), matching Windows */
         const size_t fix_align = 0x400 * sizeof(void *);
         size_t m = (maximum + fix_align - 1) & ~(fix_align - 1);
-        area = m > XHEAP_HDR + XFENCE + XMIN ? (m - XHEAP_HDR - XFENCE) & ~(size_t)15 : XMIN;
+        area = m > XHEAP_HDR + XFENCE + XMIN ? (m - XHEAP_HDR - XFENCE) & ~(XALIGN - 1) : XMIN;
         sz = (XHEAP_HDR + area + XFENCE + fix_align - 1) & ~(fix_align - 1);
         init_commit = sz;
     } else if (is_process) {   /* default process heap: at least 1 MiB */
@@ -1950,17 +2025,11 @@ static bool xh_check(xheap *h)
         bool prev_used = true;
         while (c != end) {
             size_t sz = xh_csize(c);
-            if (sz < XMIN || (sz & 15) || (uint8_t *)c + sz > (uint8_t *)end) return false;
+            if (sz < XMIN || (sz & (XALIGN - 1)) || (uint8_t *)c + sz > (uint8_t *)end) return false;
             if (!(c->size & XH_PINUSE) != !prev_used) return false;
             bool used = c->size & XH_INUSE;
-#ifdef __x86_64__
-            if (used && (xh_chunk_heap_raw(c) != h || (!xh_is_live(c) && sz >= 16 * XTC_CLASSES))) return false;   /* (!live: cached or in a fast list) */
-            if (!used && (!prev_used || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & 15) != 8) || ((size_t *)((uint8_t *)c + sz))[-1] != sz)) return false;
-#else
-            size_t mg = xh_magic_of(c);
-            if (used && (xh_chunk_heap_raw(c) != h || (mg != xheap_magic((uint8_t *)c + XHDR) && (mg || sz >= 16 * XTC_CLASSES)))) return false;   /* (magic 0: cached or in a fast list) */
-            if (!used && (!prev_used || mg || ((size_t *)((uint8_t *)c + sz))[-1] != sz)) return false;   /* (two free chunks in a row: not merged) */
-#endif
+            if (used && (xh_chunk_heap_raw(c) != h || (!xh_is_live(c) && sz >= XALIGN * XTC_CLASSES))) return false;   /* (!live: cached or in a fast list) */
+            if (!used && (!prev_used || (xh_nextf(c) && ((uintptr_t)xh_nextf(c) & (XALIGN - 1)) != (XHDR & (XALIGN - 1))) || ((size_t *)((uint8_t *)c + sz))[-1] != sz)) return false;
             prev_used = used;
             c = xh_next(c);
         }
@@ -2456,7 +2525,7 @@ static WINAPI BOOL tt_HeapValidate(HANDLE h, DWORD f, const void *p)
         return ok;
     }
     if ((uintptr_t)p < 2 * sizeof(size_t) || !tt_peek_word((const size_t *)p - 1, &w)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    if (((uintptr_t)p & 15) != 0) return FALSE;
+    if (((uintptr_t)p & (XALIGN - 1)) != 0) return FALSE;
     if (w == heap_magic(p)) {
         lfh_slab *s = NULL;
         size_t hw = 0;
@@ -2911,7 +2980,7 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
                     size_t hdr_off = (local.wFlags & PROCESS_HEAP_ENTRY_BUSY_) ? XHDR : XFREE_HDR;
                     if ((uintptr_t)local.lpData < (uintptr_t)xh_first(seg, h) + hdr_off
                         || (uintptr_t)local.lpData > (uintptr_t)xh_fence(seg, h) - XMIN + hdr_off
-                        || ((uintptr_t)local.lpData & 15)) {
+                        || ((uintptr_t)local.lpData & (XALIGN - 1))) {
                         err = ERROR_INVALID_PARAMETER;
                     } else {
                         xchunk *cur = (xchunk *)((uint8_t *)local.lpData - hdr_off);
@@ -3782,9 +3851,8 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     } else if (k == HEAP_PRIVATE) {
                         xchunk *c = xh_chunk(old);
                         size_t csz = xh_csize(c), need = xh_need(n);
-                        bool hdr_ok = mem_probe_fault((const size_t *)old - 1, sizeof(size_t), true, &fault_st, &fault_addr);
+                        bool hdr_ok = mem_probe_fault(c, sizeof(xchunk), true, &fault_st, &fault_addr);
                         if (hdr_ok && need <= csz) {
-#ifdef __x86_64__
                             if (c->size & XH_VBLK) {
                                 xheap *xh = xh_chunk_heap(old);
                                 xseg *seg = xh ? xh_vblk_seg(c) : NULL;
@@ -3793,9 +3861,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                                     if (new_commit < seg->size)
                                         hdr_ok = mem_probe_fault(xh_seg_base(seg, xh) + new_commit - XFENCE, sizeof(xchunk), true, &fault_st, &fault_addr);
                                 }
-                            } else
-#endif
-                            if (csz <= XFIXED_MAX && csz - need >= XMIN) {
+                            } else if (csz <= XFIXED_MAX && csz - need >= XMIN) {
                                 hdr_ok = mem_probe_fault((const uint8_t *)c + need, XMIN, true, &fault_st, &fault_addr) &&
                                          mem_probe_fault((const uint8_t *)c + csz - sizeof(size_t), sizeof(size_t), true, &fault_st, &fault_addr);
                             }

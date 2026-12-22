@@ -72,6 +72,7 @@ struct Buffer {
     int fd = -1;        /* the terminal it is drawn on while active */
     bool primary = false;
     bool shm_backed = false;
+    bool delayed_eol = false;
     tt_console_sess *sess = nullptr;
     int refs = 1;       /* handle references under console lock */
     ~Buffer()
@@ -99,6 +100,7 @@ struct Buffer {
         w = nw; h = nh; top = 0;
         if (cx >= w) cx = w - 1;
         if (cy >= h) cy = h - 1;
+        delayed_eol = false;
         window = { 0, 0, (short)(w - 1), (short)(h - 1) };
         return true;
     }
@@ -236,6 +238,187 @@ static tt_console_sess *ensure_sess_locked(int def_w = 80, int def_h = 25)
         pthread_mutex_unlock(&sess_cnt_lock);
     }
     return g_sess;
+}
+
+/* ---- ConPTY VT100 output state (under `lock`) ---- */
+struct PconVt {
+    bool inited = false;
+    bool broken = false;
+    int cx = 0, cy = 0;
+    WORD attr = 0x07;
+} pcon_vt;
+
+static int pcon_out_fd()
+{
+    if (pcon_vt.broken) return -1;
+    return tt_pcon_out_fd();
+}
+static void pcon_write(const std::string &out)
+{
+    int fd = pcon_out_fd();
+    if (fd < 0 || out.empty()) return;
+    size_t off = 0;
+    while (off < out.size()) {
+        ssize_t r = write(fd, out.data() + off, out.size() - off);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            short rev = 0;
+            int pr = tt_poll_fd_eintr(fd, POLLOUT, 500, &rev);
+            if (pr > 0 && (rev & POLLOUT) && !(rev & (POLLERR | POLLHUP | POLLNVAL))) continue;
+            pcon_vt.broken = true;
+            break;
+        }
+        if (r <= 0) { pcon_vt.broken = true; break; }
+        off += (size_t)r;
+    }
+}
+static bool pcon_ensure_init(std::string &out)
+{
+    if (pcon_vt.inited) return false;
+    pcon_vt.inited = true;
+    pcon_vt.cx = 0; pcon_vt.cy = 0;
+    pcon_vt.attr = 0x07;
+    out += "\033[2J\033[m\033[H";
+    return true;
+}
+static void pcon_sgr(std::string &out, WORD a)
+{
+    WORD old_a = pcon_vt.attr & 0xFFu, new_a = a & 0xFFu;
+    if (new_a == old_a) return;
+    pcon_vt.attr = new_a;
+    if (new_a == 0x07u) { out += "\033[m"; return; }
+    auto ansi = [](int c) { return (c & 4 ? 1 : 0) | (c & 2 ? 2 : 0) | (c & 1 ? 4 : 0); };
+    if ((new_a & 0x0Fu) != (old_a & 0x0Fu)) {
+        int fg = new_a & 0x0Fu;
+        char b[16]; snprintf(b, sizeof b, "\033[%dm", (fg & 8 ? 90 : 30) + ansi(fg));
+        out += b;
+    }
+    if ((new_a & 0xF0u) != (old_a & 0xF0u)) {
+        int bg = (new_a >> 4) & 0x0Fu;
+        char b[16]; snprintf(b, sizeof b, "\033[%dm", (bg & 8 ? 100 : 40) + ansi(bg));
+        out += b;
+    }
+}
+static void pcon_move_abs(std::string &out, Buffer *b, int x, int y)
+{
+    int ry = y - b->window.Top;
+    if (x == 0 && ry == 0) out += "\033[H";
+    else { char s[32]; snprintf(s, sizeof s, "\033[%d;%dH", ry + 1, x + 1); out += s; }
+    pcon_vt.cx = x; pcon_vt.cy = ry;
+}
+static void pcon_emit_cells(std::string &out, Buffer *b, int y, int x0, int x1)
+{
+    std::u16string run;
+    for (int x = x0; x <= x1 && x < b->w; x++) {
+        Cell &c = b->at(x, y);
+        if ((c.attr & 0xFFu) != (pcon_vt.attr & 0xFFu)) {
+            if (!run.empty()) { out += tt_u16_to_utf8(run); run.clear(); }
+            pcon_sgr(out, c.attr);
+        }
+        run.push_back((char16_t)(c.ch >= 0x20 ? c.ch : ' '));
+    }
+    if (!run.empty()) out += tt_u16_to_utf8(run);
+    pcon_vt.cx = x1 + 1;
+}
+static void pcon_draw_span(Buffer *b, int cx0, int cy0, DWORD wrote)
+{
+    if (b != active || pcon_out_fd() < 0 || !wrote) return;
+    int last_idx = cy0 * b->w + cx0 + (int)wrote - 1;
+    int y0 = cy0, y1 = last_idx / b->w, x1 = last_idx % b->w;
+    if (y0 < b->window.Top) y0 = b->window.Top;
+    if (y1 > b->window.Bottom) y1 = b->window.Bottom;
+    if (y0 > y1) return;
+    std::string out;
+    pcon_ensure_init(out);
+    out += "\033[?25l";
+    if (y0 == y1) {
+        pcon_sgr(out, b->at(cx0, y0).attr);
+        if (cx0 != pcon_vt.cx || (y0 - b->window.Top) != pcon_vt.cy) pcon_move_abs(out, b, cx0, y0);
+        pcon_emit_cells(out, b, y0, cx0, x1);
+    } else {
+        pcon_sgr(out, b->at(0, y0).attr);
+        pcon_move_abs(out, b, 0, y0);
+        for (int y = y0; y < y1; y++) {
+            pcon_emit_cells(out, b, y, 0, b->w - 1);
+            out += "\r\n";
+            pcon_vt.cx = 0; pcon_vt.cy = y + 1 - b->window.Top;
+        }
+        int end_x = x1;
+        for (int x = b->w - 1; x > end_x; x--) {
+            Cell &c = b->at(x, y1);
+            if (c.ch != ' ' || (c.attr & 0xFFu) != 0x07u) { end_x = x; break; }
+        }
+        pcon_emit_cells(out, b, y1, 0, end_x);
+        if (end_x < b->w - 1) out += "\033[K";
+    }
+    if (pcon_vt.cx != b->cx || pcon_vt.cy != b->cy - b->window.Top) pcon_move_abs(out, b, b->cx, b->cy);
+    out += "\033[?25h";
+    pcon_write(out);
+}
+static void pcon_draw_rect(Buffer *b, int l0, int t0, int r0, int b0)
+{
+    if (b != active || pcon_out_fd() < 0) return;
+    if (t0 < b->window.Top) t0 = b->window.Top;
+    if (b0 > b->window.Bottom) b0 = b->window.Bottom;
+    if (l0 < 0) l0 = 0;
+    if (r0 >= b->w) r0 = b->w - 1;
+    if (l0 > r0 || t0 > b0) return;
+    std::string out;
+    pcon_ensure_init(out);
+    out += "\033[?25l";
+    pcon_sgr(out, b->at(l0, t0).attr);
+    for (int y = t0; y <= b0; y++) {
+        if (y == t0 || l0 > 0) pcon_move_abs(out, b, l0, y);
+        else { out += "\r\n"; pcon_vt.cx = 0; pcon_vt.cy = y - b->window.Top; }
+        pcon_emit_cells(out, b, y, l0, r0);
+    }
+    pcon_move_abs(out, b, b->cx, b->cy);
+    out += "\033[?25h";
+    pcon_write(out);
+}
+static void pcon_draw_screen(Buffer *b)
+{
+    if (b != active || pcon_out_fd() < 0) return;
+    std::string out;
+    pcon_ensure_init(out);
+    out += "\033[?25l";
+    if (pcon_vt.cx != 0 || pcon_vt.cy != 0) pcon_move_abs(out, b, 0, b->window.Top);
+    for (int y = b->window.Top; y <= b->window.Bottom && y < b->h; y++) {
+        int end_x = -1;
+        for (int x = b->w - 1; x >= 0; x--) {
+            Cell &c = b->at(x, y);
+            if (c.ch != ' ' || (c.attr & 0xFFu) != 0x07u) { end_x = x; break; }
+        }
+        if (end_x >= 0) pcon_emit_cells(out, b, y, 0, end_x);
+        if (end_x < b->w - 1) { pcon_sgr(out, 0x07); out += "\033[K"; }
+        if (y < b->window.Bottom && y + 1 < b->h) out += "\r\n";
+    }
+    pcon_move_abs(out, b, b->cx, b->cy);
+    out += "\033[?25h";
+    pcon_write(out);
+}
+static void pcon_set_cursor(Buffer *b)
+{
+    if (b != active || pcon_out_fd() < 0) return;
+    int ry = b->cy - b->window.Top;
+    if (b->cx == pcon_vt.cx && ry == pcon_vt.cy) return;
+    std::string out;
+    pcon_ensure_init(out);
+    if (ry == pcon_vt.cy && b->cx == pcon_vt.cx - 1) {
+        out += '\b';
+        pcon_vt.cx = b->cx;
+        pcon_write(out);
+        return;
+    }
+    out += "\033[?25l";
+    if (ry == pcon_vt.cy && b->cx > pcon_vt.cx) {
+        char s[32]; snprintf(s, sizeof s, "\033[%dC", b->cx - pcon_vt.cx);
+        out += s; pcon_vt.cx = b->cx;
+    } else {
+        pcon_move_abs(out, b, b->cx, b->cy);
+    }
+    out += "\033[?25h";
+    pcon_write(out);
 }
 
 /* ---- terminal output ---- */
@@ -445,14 +628,16 @@ Buffer *get(HANDLE h)
 void scroll_up(Buffer *b)
 {
     b->top = (b->top + 1) % b->h;
+    b->delayed_eol = false;
     for (int x = 0; x < b->w; x++) b->at(x, b->h - 1) = Cell{ ' ', b->attr };
 }
-void newline(Buffer *b) { b->cx = 0; if (++b->cy >= b->h) { b->cy = b->h - 1; scroll_up(b); } }
+void newline(Buffer *b) { b->cx = 0; b->delayed_eol = false; if (++b->cy >= b->h) { b->cy = b->h - 1; scroll_up(b); } }
 
 /* text into the model as processed output would place it; escape sequences are skipped */
 void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, int *y1)
 {
     bool processed = b->mode & ENABLE_PROCESSED_OUTPUT, wrap = b->mode & ENABLE_WRAP_AT_EOL_OUTPUT;
+    bool vt_delay = wrap && (b->mode & 4) && pcon_out_fd() >= 0;
     int top_scrolls = 0, start_x = b->cx;
     for (size_t i = 0; i < n; i++) {
         WCHAR c = s[i];
@@ -463,20 +648,235 @@ void put_text(Buffer *b, const WCHAR *s, size_t n, int *x0, int *y0, int *x1, in
             continue;
         }
         if (processed) {
-            if (c == '\r') { b->cx = 0; start_x = 0; continue; }
+            if (c == '\r') { b->cx = 0; b->delayed_eol = false; start_x = 0; continue; }
             if (c == '\n') { int was = b->cy; newline(b); start_x = 0; if (b->cy == was) top_scrolls++; continue; }
-            if (c == '\b') { if (b->cx > 0) b->cx--; continue; }
-            if (c == '\t') { int to = (b->cx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1; while (b->cx < to) { b->at(b->cx, b->cy) = Cell{ ' ', b->attr }; b->cx++; } continue; }
+            if (c == '\b') { b->delayed_eol = false; if (b->cx > 0) b->cx--; continue; }
+            if (c == '\t') { b->delayed_eol = false; int to = (b->cx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1; while (b->cx < to) { b->at(b->cx, b->cy) = Cell{ ' ', b->attr }; b->cx++; } continue; }
             if (c == 7) continue;
+        }
+        if (b->delayed_eol) {
+            int was = b->cy;
+            newline(b);
+            start_x = 0;
+            if (b->cy == was) top_scrolls++;
         }
         b->at(b->cx, b->cy) = Cell{ c, b->attr };
         if (*y0 > b->cy || (*y0 == b->cy && *x0 > b->cx)) { *x0 = b->cx; *y0 = b->cy; }
         if (*y1 < b->cy || (*y1 == b->cy && *x1 < b->cx)) { *x1 = b->cx; *y1 = b->cy; }
-        /* the last column: with wrapping the cursor moves to the next line at once (conhost);
+        /* the last column: with wrapping + VT mode (ConPTY), cursor stays at w-1 with delayed EOL;
+         * with wrapping without VT mode, cursor moves to the next line at once;
          * without wrapping, conhost wraps X back to the start of the write run on the same row */
-        if (++b->cx >= b->w) { if (wrap) { int was = b->cy; newline(b); start_x = 0; if (b->cy == was) top_scrolls++; } else b->cx = start_x; }
+        if (b->cx + 1 < b->w) {
+            b->cx++;
+        } else if (wrap) {
+            if (vt_delay) b->delayed_eol = true;
+            else { int was = b->cy; newline(b); start_x = 0; if (b->cy == was) top_scrolls++; }
+        } else {
+            b->cx = start_x;
+        }
     }
     if (top_scrolls) { *y0 = 0; *x0 = 0; *y1 = b->h - 1; *x1 = b->w - 1; }
+}
+
+/* ConPTY WriteConsoleW emitter: updates model and emits Win10/11 ConPTY VT sequences */
+static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
+{
+    if (!n) return;
+    bool processed = (b->mode & ENABLE_PROCESSED_OUTPUT) != 0;
+    bool wrap = (b->mode & ENABLE_WRAP_AT_EOL_OUTPUT) != 0;
+    bool vt_mode = (b->mode & 4) != 0;
+    int orig_cx = b->cx, orig_cy = b->cy;
+    bool was_delayed = b->delayed_eol;
+
+    /* Detect complex redraw patterns: non-wrap overwrite, mid-line CR+overwrite, or non-bottom wrap with VT */
+    bool has_cr_overwrite = false;
+    bool wrote_before_cr = false, saw_cr = false;
+    bool has_nowrap_wrap = false, nowrap_pending = false;
+    bool has_midscreen_wrap = false;
+    {
+        int tx = b->cx, ty = b->cy;
+        bool tdel = b->delayed_eol;
+        int sx = tx;
+        for (size_t i = 0; i < n; i++) {
+            WCHAR c = s[i];
+            if (processed && c == '\r') { tx = 0; tdel = false; sx = 0; nowrap_pending = false; if (wrote_before_cr) saw_cr = true; continue; }
+            if (processed && c == '\n') { tx = 0; tdel = false; sx = 0; nowrap_pending = false; if (ty + 1 < b->h) ty++; wrote_before_cr = false; saw_cr = false; continue; }
+            if (processed && c == '\b') { tdel = false; nowrap_pending = false; if (tx > 0) tx--; continue; }
+            if (processed && c == '\t') { tdel = false; nowrap_pending = false; int to = (tx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1; tx = to; continue; }
+            if (processed && c == 7) continue;
+            if (saw_cr) has_cr_overwrite = true;
+            if (nowrap_pending) has_nowrap_wrap = true;
+            if (tdel) {
+                tdel = false; tx = 0; sx = 0;
+                if (ty + 1 < b->h) {
+                    if (!was_delayed && orig_cx > 0 && vt_mode && ty == orig_cy) has_midscreen_wrap = true;
+                    ty++;
+                }
+            }
+            wrote_before_cr = true;
+            if (tx + 1 < b->w) tx++;
+            else if (wrap) {
+                if (vt_mode) tdel = true;
+                else { tx = 0; sx = 0; if (ty + 1 < b->h) ty++; }
+            } else {
+                tx = sx;
+                nowrap_pending = true;
+            }
+        }
+    }
+
+    std::string out;
+    bool active_pcon = (b == active && pcon_out_fd() >= 0);
+    if (active_pcon) pcon_ensure_init(out);
+
+    if (has_cr_overwrite || has_nowrap_wrap || has_midscreen_wrap) {
+        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+        put_text(b, s, n, &x0, &y0, &x1, &y1);
+        shm_push(b);
+        if (!active_pcon) return;
+        pcon_sgr(out, b->attr);
+        if (has_cr_overwrite && b->cy == orig_cy) {
+            int max_x = x1 >= orig_cx ? x1 : orig_cx;
+            out += "\033[?25l\r";
+            pcon_vt.cx = 0;
+            pcon_emit_cells(out, b, orig_cy, 0, max_x);
+            pcon_move_abs(out, b, b->cx, b->cy);
+            out += "\033[?25h";
+        } else if (has_midscreen_wrap && b->cy > orig_cy) {
+            out += "\r";
+            pcon_vt.cx = 0;
+            pcon_emit_cells(out, b, orig_cy, 0, b->w - 1);
+            out += "\r\n";
+            pcon_vt.cx = 0; pcon_vt.cy = b->cy - b->window.Top;
+            if (b->cx > 0) pcon_emit_cells(out, b, b->cy, 0, b->cx - 1);
+            if (b->cx < b->w) out += "\033[K";
+            pcon_vt.cx = b->cx;
+        } else if (has_nowrap_wrap) {
+            if (b->cy == orig_cy) {
+                int span = b->w - orig_cx;
+                if (b->cx == orig_cx + 1 && span == 2) {
+                    pcon_emit_cells(out, b, orig_cy, orig_cx, b->w - 1);
+                    out += '\b';
+                    pcon_vt.cx = b->cx;
+                } else {
+                    out += "\033[?25l";
+                    pcon_emit_cells(out, b, orig_cy, orig_cx, b->w - 1);
+                    int back = b->w - b->cx;
+                    char mv[24]; snprintf(mv, sizeof mv, "\033[%dD", back);
+                    out += mv;
+                    pcon_vt.cx = b->cx;
+                    out += "\033[?25h";
+                }
+            } else {
+                out += "\033[?25l\r";
+                pcon_vt.cx = 0;
+                pcon_emit_cells(out, b, orig_cy, 0, b->w - 1);
+                for (int y = orig_cy + 1; y <= b->cy; y++) {
+                    out += "\r\n";
+                    pcon_vt.cx = 0; pcon_vt.cy = y - b->window.Top;
+                    pcon_emit_cells(out, b, y, 0, b->w - 1);
+                }
+                if (b->cx < b->w) {
+                    char mv[24]; snprintf(mv, sizeof mv, "\033[%dD", b->w - b->cx);
+                    out += mv;
+                }
+                pcon_vt.cx = b->cx;
+                out += "\033[?25h";
+            }
+        }
+        pcon_write(out);
+        return;
+    }
+
+    /* Streaming path: update model and emit VT sequences directly */
+    if (active_pcon) pcon_sgr(out, b->attr);
+    int start_x = b->cx;
+    bool prev_cr = false;
+    for (size_t i = 0; i < n; i++) {
+        WCHAR c = s[i];
+        if (processed && c == 0x1B && vt_mode && i + 1 < n) {
+            size_t st = i;
+            if (s[i + 1] == '[') { i += 2; while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++; }
+            else if (s[i + 1] == ']') { i += 2; while (i < n && s[i] != 7 && !(s[i] == 0x1B && i + 1 < n && s[i + 1] == '\\')) i++; if (i < n && s[i] == 0x1B) i++; }
+            else i++;
+            if (active_pcon) out += tt_u16_to_utf8(s + st, (i < n ? i : n - 1) - st + 1);
+            prev_cr = false;
+            continue;
+        }
+        if (processed) {
+            if (c == '\r') {
+                b->cx = 0; b->delayed_eol = false; start_x = 0;
+                if (active_pcon) { out += '\r'; pcon_vt.cx = 0; }
+                prev_cr = true;
+                continue;
+            }
+            if (c == '\n') {
+                newline(b); start_x = 0;
+                if (active_pcon) {
+                    out += prev_cr ? "\n" : "\r\n";
+                    pcon_vt.cx = 0;
+                    if (pcon_vt.cy < b->window.Bottom - b->window.Top) pcon_vt.cy++;
+                }
+                prev_cr = false;
+                continue;
+            }
+            if (c == '\b') {
+                b->delayed_eol = false;
+                if (b->cx > 0) {
+                    b->cx--;
+                    if (active_pcon) { out += '\b'; if (pcon_vt.cx > 0) pcon_vt.cx--; }
+                }
+                prev_cr = false;
+                continue;
+            }
+            if (c == '\t') {
+                b->delayed_eol = false;
+                int to = (b->cx / 8 + 1) * 8; if (to >= b->w) to = b->w - 1;
+                while (b->cx < to) {
+                    b->at(b->cx, b->cy) = Cell{ ' ', b->attr };
+                    b->cx++;
+                    if (active_pcon) { out += ' '; pcon_vt.cx++; }
+                }
+                prev_cr = false;
+                continue;
+            }
+            if (c == 7) { prev_cr = false; continue; }
+        }
+        prev_cr = false;
+        if (b->delayed_eol) {
+            newline(b); start_x = 0;
+            if (active_pcon) {
+                out += "\r\n";
+                pcon_vt.cx = 0;
+                if (pcon_vt.cy < b->window.Bottom - b->window.Top) pcon_vt.cy++;
+            }
+        }
+        b->at(b->cx, b->cy) = Cell{ c, b->attr };
+        if (active_pcon) {
+            char16_t u16 = (char16_t)(c >= 0x20 ? c : ' ');
+            out += tt_u16_to_utf8(&u16, 1);
+        }
+        if (b->cx + 1 < b->w) {
+            b->cx++;
+            if (active_pcon) pcon_vt.cx = b->cx;
+        } else if (wrap) {
+            if (vt_mode) {
+                b->delayed_eol = true;
+                if (active_pcon) pcon_vt.cx = b->cx;
+            } else {
+                newline(b); start_x = 0;
+                if (active_pcon) {
+                    out += "\r\n";
+                    pcon_vt.cx = 0;
+                    if (pcon_vt.cy < b->window.Bottom - b->window.Top) pcon_vt.cy++;
+                }
+            }
+        } else {
+            b->cx = start_x;
+        }
+    }
+    shm_push(b);
+    if (active_pcon) pcon_write(out);
 }
 
 /* back from an off-screen buffer: leaving the alternate screen restores what the terminal showed
@@ -629,10 +1029,14 @@ bool tt_console_buffer_write(HANDLE h, const void *buf, DWORD n, DWORD *written,
         tt::ScopedLock l(lock);
         Buffer *b = buffer_of(h);
         if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); *ok = FALSE; return true; }
-        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-        if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
-        shm_push(b);
-        if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
+        if (pcon_out_fd() >= 0) {
+            if (w.data && w.len) pcon_write_console(b, w.data, w.len);
+        } else {
+            int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+            if (w.data && w.len) put_text(b, w.data, w.len, &x0, &y0, &x1, &y1);
+            shm_push(b);
+            if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
+        }
     }
     if (written) *written = (DWORD)conv_n;
     *ok = TRUE;
@@ -649,10 +1053,14 @@ static BOOL write_console_w_host(HANDLE h, const WCHAR *s, DWORD n, DWORD *writt
     if (o && (o->u.custom.kind == CSB_KIND || o->u.custom.kind == TT_CONDRV_OUT_KIND)) {
         Buffer *b = buffer_of(h);
         if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
-        if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
-        shm_push(b);
-        if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
+        if (pcon_out_fd() >= 0) {
+            if (n) pcon_write_console(b, s, n);
+        } else {
+            int x0 = b->w, y0 = b->h, x1 = -1, y1 = -1;
+            if (n) put_text(b, s, n, &x0, &y0, &x1, &y1);
+            shm_push(b);
+            if (x1 >= 0) draw(b, 0, y0, b->w - 1, y1);
+        }
         if (written) *written = n;
         return TRUE;
     }
@@ -845,14 +1253,20 @@ static WINAPI BOOL tt_SetConsoleCursorPosition(HANDLE h, COORD_ c)
     if (!b) return FALSE;
     if (c.X < 0 || c.Y < 0 || c.X >= b->w || c.Y >= b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     b->cx = c.X; b->cy = c.Y;
+    b->delayed_eol = false;
     if (b->cy < b->window.Top || b->cy > b->window.Bottom) {   /* the window follows the cursor */
         int hgt = b->window.Bottom - b->window.Top;
         b->window.Top = (short)(b->cy < b->window.Top ? b->cy : b->cy - hgt);
         b->window.Bottom = (short)(b->window.Top + hgt);
-        draw_all(b);
+        if (pcon_out_fd() >= 0) pcon_draw_screen(b);
+        else draw_all(b);
     }
     shm_push(b);
-    std::string out; move(out, b, b->cx, b->cy); flush(b, out);
+    if (pcon_out_fd() >= 0) {
+        pcon_set_cursor(b);
+    } else {
+        std::string out; move(out, b, b->cx, b->cy); flush(b, out);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_GetConsoleCursorInfo(HANDLE h, CURSOR_INFO_ *ci)
@@ -905,7 +1319,10 @@ static BOOL fill(HANDLE h, bool chars, WCHAR ch, WORD attr, DWORD n, COORD_ c, D
         Buffer *b = get(h);
         if (!b) return FALSE;
         wrote = each_cell(b, c, n, [&](Cell &cell, DWORD) { if (chars) cell.ch = ch; else cell.attr = attr; });
-        if (wrote) { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+        if (wrote) {
+            if (pcon_out_fd() >= 0) pcon_draw_span(b, c.X, c.Y, wrote);
+            else { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+        }
     }
     *done = wrote;
     return TRUE;
@@ -925,7 +1342,10 @@ static BOOL write_cells_host(HANDLE h, const WCHAR *chars, const WORD *attrs, DW
         Buffer *b = get(h);
         if (!b) return FALSE;
         wrote = each_cell(b, c, n, [&](Cell &cell, DWORD k) { if (chars) cell.ch = chars[k]; else cell.attr = attrs[k]; });
-        if (wrote) { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+        if (wrote) {
+            if (pcon_out_fd() >= 0) pcon_draw_span(b, c.X, c.Y, wrote);
+            else { int last = c.Y * b->w + c.X + (int)wrote - 1; draw(b, 0, c.Y, b->w - 1, last / b->w); }
+        }
     }
     *done = wrote;
     return TRUE;
@@ -1111,7 +1531,10 @@ static BOOL rect_io(HANDLE h, CHAR_INFO_ *ci, COORD_ size, COORD_ at, SMALL_RECT
                         c.Attributes = cell.attr;
                     }
                 }
-            if (write) draw(b, l0, t0, r0, b0);
+            if (write) {
+                if (pcon_out_fd() >= 0) pcon_draw_rect(b, l0, t0, r0, b0);
+                else draw(b, l0, t0, r0, b0);
+            }
         }
     }
     if (empty) {
@@ -1174,7 +1597,22 @@ static BOOL scroll(HANDLE h, const SMALL_RECT_ *src, const SMALL_RECT_ *clip, CO
             b->at(dx, dy) = copy[(size_t)y * b->w + x];
         }
     free(copy);
-    draw(b, c.Left, c.Top, c.Right, c.Bottom);
+    if (pcon_out_fd() >= 0) {
+        int dl = b->w, dt = b->h, dr = -1, db = -1;
+        auto mark = [&](int x, int y) {
+            if (!in(c, x, y)) return;
+            if (x < dl) dl = x; if (x > dr) dr = x;
+            if (y < dt) dt = y; if (y > db) db = y;
+        };
+        for (int y = s.Top; y <= s.Bottom; y++)
+            for (int x = s.Left; x <= s.Right; x++) {
+                mark(x, y);
+                mark(dest.X + (x - s.Left), dest.Y + (y - s.Top));
+            }
+        if (dr >= dl && db >= dt) pcon_draw_rect(b, dl, dt, dr, db);
+    } else {
+        draw(b, c.Left, c.Top, c.Right, c.Bottom);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_ScrollConsoleScreenBufferW(HANDLE h, const SMALL_RECT_ *s, const SMALL_RECT_ *c, COORD_ d, const CHAR_INFO_ *f) { return scroll(h, s, c, d, f, true); }
@@ -1267,6 +1705,11 @@ static WINAPI BOOL tt_SetConsoleActiveScreenBuffer(HANDLE h)
         if (b == active) return TRUE;
         Buffer *was = active;
         active = b;
+        b->delayed_eol = false;
+        if (pcon_out_fd() >= 0) {
+            pcon_draw_screen(b);
+            return TRUE;
+        }
         wfd = b->fd;
         if (b->primary) {
             if (wfd >= 0) build_show_primary(out, b);
@@ -1347,6 +1790,19 @@ static WINAPI BOOL tt_SetConsoleTitleW(const WCHAR *t)
     {
         tt::ScopedLock l(lock);
         memcpy(title, copy, (n + 1) * sizeof(WCHAR));
+        if (pcon_out_fd() >= 0) {
+            std::string out;
+            bool first = pcon_ensure_init(out);
+            out += "\033]0;";
+            WCHAR clean[1024];
+            size_t cn = 0;
+            for (size_t i = 0; i < n; i++) if (copy[i] >= 0x20) clean[cn++] = copy[i];
+            out += tt_u16_to_utf8(clean, cn);
+            out += "\007";
+            if (first) out += "\033[?25h";
+            pcon_write(out);
+            return TRUE;
+        }
     }
     int fd = isatty(1) ? 1 : isatty(2) ? 2 : -1;
     if (fd >= 0) {
@@ -1455,7 +1911,7 @@ static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { return get_t
 HANDLE tt_console_open_conout(void)
 {
     if (!tt_console_attached()) return nullptr;
-    bool headless = !isatty(1) && !isatty(2);
+    bool headless = (tt_pcon_out_fd() >= 0) || (!isatty(1) && !isatty(2));
     tt::ScopedLock l(lock);
     if (!active && !primary_buf && headless) primary(-1);
     if (active) {
@@ -1532,6 +1988,13 @@ bool tt_console_cp_io(bool output, UINT *get, const UINT *set)
 }
 
 /* ---- shared console session & ConDrv helpers ---- */
+void tt_console_pcon_echo(const WCHAR *s, size_t n)
+{
+    if (!s || !n || tt_pcon_out_fd() < 0) return;
+    tt::ScopedLock l(lock);
+    Buffer *b = active ? active : primary(-1);
+    if (b) pcon_write_console(b, s, n);
+}
 void tt_console_sess_release(tt_console_sess *s)
 {
     if (!s) return;
