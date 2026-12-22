@@ -31,6 +31,7 @@
 #include <errno.h>
 #include <stdio.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string.h>
@@ -269,6 +270,11 @@ const char *const image_dlls[] = {
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemsvc", "fastprox", "wbemdisp", "wmiutils" };
+#if !TT_64
+/* 64-bit-only DLLs that exist in system32/ (not SysWOW64/): written as PE32+ stubs by i386-only prefixes
+ * and recognized by tt_builtin_stub_file so SfcIsFileProtected / loader checks match x64. */
+const char *const x64_only_image_dlls[] = { "qmgr", "wiaservc" };
+#endif
 static int tt_winver_main(void) { return 0; }
 static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -967,6 +973,45 @@ bool write_stub(const char *path, bool pe64, const char *name, bool dll)
     std::string f = stub_file(name, dll);
     return write_file(path, stub_pe(pe64, f.c_str(), dll), f.c_str(), dll);
 }
+
+bool stamp_matches(const char *stamp, const char *key)
+{
+    if (!key[0]) return false;
+    char have[160] = "";
+    int fd = open(stamp, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t r;
+    do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r <= 0) return false;
+    have[r] = 0;
+    return !strcmp(have, key);
+}
+
+/* Serializes concurrent 32-bit and 64-bit prefix stub/image installs on the same prefix so
+ * neither process can race place_new/rename over system32/. */
+struct PrefixInstallLock {
+    int fd = -1;
+    explicit PrefixInstallLock(const char *prefix)
+    {
+        char lp[4200];
+        int wn = snprintf(lp, sizeof lp, "%s/.titania-images.lock", prefix);
+        if (wn <= 0 || wn >= (int)sizeof lp) return;
+        fd = open(lp, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            while (flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+        }
+    }
+    ~PrefixInstallLock()
+    {
+        if (fd >= 0) {
+            flock(fd, LOCK_UN);
+            close(fd);
+        }
+    }
+    PrefixInstallLock(const PrefixInstallLock &) = delete;
+    PrefixInstallLock &operator=(const PrefixInstallLock &) = delete;
+};
 } // namespace
 
 /* the stubs of every builtin program in a prefix. Review 75 F6: a stamp in the prefix (this runtime's binary and
@@ -974,22 +1019,16 @@ bool write_stub(const char *path, bool pe64, const char *name, bool dll)
  * changed (an update brings new stubs) or the stamp is missing. A stub deleted meanwhile stays deleted until then. */
 void tt_builtin_programs_install(const char *prefix)
 {
-    char p[4096], key[160] = "", have[160] = "";
+    char p[4096], key[160] = "";
     struct stat st;
     if (!stat("/proc/self/exe", &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
                  (unsigned long long)st.st_size, (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
     char stamp[4200];
     snprintf(stamp, sizeof stamp, "%s/.titania-stubs-%d", prefix, TT_64 ? 64 : 32);
-    if (key[0]) {
-        int fd = open(stamp, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t r;
-            do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
-            close(fd);
-            if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
-        }
-    }
+    if (stamp_matches(stamp, key)) return;
+    PrefixInstallLock lk(prefix);
+    if (stamp_matches(stamp, key)) return;
     bool all = true;
     char win[4096], sys64[4096], sys32[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
     tt_prefix_path(win, sizeof win, prefix, "drive_c/windows");
@@ -1084,7 +1123,7 @@ void tt_builtin_images_install(const char *prefix)
     extern bool tt_syscall_stubs_active(void);
     extern bool tt_syscall_stubs_native(void);
     if (TT_64 && !tt_syscall_stubs_active()) return;
-    char p[4096], key[160] = "", have[160] = "";
+    char p[4096], key[160] = "";
     struct stat st;
     if (!stat("/proc/self/exe", &st))
         snprintf(key, sizeof key, "%llx:%llx:%llx:%lld.%09ld:n%d", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
@@ -1092,15 +1131,9 @@ void tt_builtin_images_install(const char *prefix)
                  TT_64 && tt_syscall_stubs_native() ? 1 : 0);
     char stamp[4200];
     snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", prefix, TT_64 ? 64 : 32);
-    if (key[0]) {
-        int fd = open(stamp, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            ssize_t r;
-            do { r = read(fd, have, sizeof have - 1); } while (r < 0 && errno == EINTR);
-            close(fd);
-            if (r > 0) { have[r] = 0; if (!strcmp(have, key)) return; }
-        }
-    }
+    if (stamp_matches(stamp, key)) return;
+    PrefixInstallLock lk(prefix);
+    if (stamp_matches(stamp, key)) return;
     bool all = true;
     std::vector<uint8_t> img;
     char sys[4096];   /* in the prefix's case: a Wine-made one has windows/syswow64 (audit 6.6) */
@@ -1146,7 +1179,8 @@ void tt_builtin_images_install(const char *prefix)
      * never overwrites existing full 64-bit images or native DLLs, and write_image() upgrades these
      * stubs cleanly once a 64-bit process runs. */
     char sys64[4096];
-    if (*tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32") && safe_prefix_dir(sys64, nullptr)) {
+    bool sys64_skipped = false;
+    if (*tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32") && safe_prefix_dir(sys64, &sys64_skipped)) {
         static const char *const x86_only[] = {
             "olepro32", "dmime", "dmstyle", "dmband", "dmcompos", "dmscript", "msscript.ocx",
         };
@@ -1161,7 +1195,7 @@ void tt_builtin_images_install(const char *prefix)
             all &= write_file(p, stub_pe(true, fn.c_str(), true), fn.c_str(), true);
         };
         for (const char *d : image_dlls) if (!is_x86_only(d)) install_sys64_stub(sys64, d);
-        for (const char *d : { "qmgr", "wiaservc" }) install_sys64_stub(sys64, d);
+        for (const char *d : x64_only_image_dlls) install_sys64_stub(sys64, d);
         char wbem64[4200];
         int wn = snprintf(wbem64, sizeof wbem64, "%s/wbem", sys64);
         bool wbem_skipped = false;
@@ -1170,6 +1204,8 @@ void tt_builtin_images_install(const char *prefix)
         } else if (!wbem_skipped) {
             all = false;
         }
+    } else if (!sys64_skipped) {
+        all = false;
     }
 #endif
     if (!key[0] || !all) return;
@@ -1307,6 +1343,14 @@ bool tt_builtin_stub_file(const char *unix_path)
             if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) { known_dll = true; break; }
         }
     }
+#if !TT_64
+    if (!known_dll) {
+        for (const char *d : x64_only_image_dlls) {
+            size_t n = strlen(d);
+            if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) { known_dll = true; break; }
+        }
+    }
+#endif
     if (known_dll && file_is_stub(unix_path, base, true)) return true;
     for (const KernelStub &ks : kernel_stubs)
         if (!strcasecmp(base, ks.file)) return file_is_stub(unix_path, ks.file, is_dll_file(ks.file));
@@ -1327,6 +1371,12 @@ bool tt_builtin_image_at(const char *unix_path)
         size_t n = strlen(d);
         if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
     }
+#if !TT_64
+    for (const char *d : x64_only_image_dlls) {
+        size_t n = strlen(d);
+        if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
+    }
+#endif
     /* any other builtin's (tt_builtin_image_ensure), also one served only while something is installed (atiadlxx) */
     extern bool tt_is_builtin_name(const char *lname);   /* loader_builtin.cpp */
     char stem[128];

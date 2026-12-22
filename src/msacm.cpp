@@ -949,7 +949,13 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
         } else if (hdr.cbSrcLength && stream_size(st, hdr.cbSrcLength, &max_dst, true) == MMSYSERR_NOERROR) {
             uint64_t cap = (uint64_t)max_dst + (st->kind == K_PCM ? (uint64_t)st->dst.align : 0ull);
             if (cap < probe_dst) probe_dst = (DWORD)cap;
-        } else if (hdr.cbSrcLength < st->src.align) {
+        } else if (st->kind == K_DECODE && (st->src.tag == TAG_IMA || st->src.tag == TAG_MSADPCM) &&
+                   !(flags & CONVERT_BLOCKALIGN) && hdr.cbSrcLength >= min_unit(st->src) && hdr.cbSrcLength < st->src.align) {
+            /* Partial-block ADPCM decode without BLOCKALIGN writes up to one decoded block. */
+            uint64_t cap = (uint64_t)st->src.spb * st->dst.align;
+            if (cap < probe_dst) probe_dst = (DWORD)cap;
+        } else if (hdr.cbSrcLength < st->src.align ||
+                   (st->kind == K_ENCODE && st->dst.tag == TAG_IMA && hdr.cbSrcLength < (uint64_t)st->dst.spb * st->src.align)) {
             probe_dst = 1;
             hdr.cbDstLength = 0;
         }
