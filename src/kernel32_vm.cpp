@@ -3711,13 +3711,13 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
             if (vm_npool && !rflags && !__builtin_expect(vm_test_remap_fail, 0) &&
                 vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
-                /* Pool VA [u_lo, u_hi): MADV_DONTNEED + mprotect(PROT_NONE) avoids mmap(MAP_FIXED) VMA teardown/re-creation
-                 * under mem_lock (serializing in userspace avoids 8-way Linux mmap_lock rwsem contention); untouched MEM_RESERVE
-                 * allocations need zero syscalls. */
+                /* Pool VA [u_lo, u_hi): mprotect(PROT_NONE) first revokes access atomically (blocking concurrent stale
+                 * writers and merging split VMAs), then MADV_DONTNEED drops pages cleanly; VirtualLock/mlock falls back
+                 * to mmap(MAP_FIXED). Untouched MEM_RESERVE allocations need zero syscalls. */
                 vm_low_freed(lo);
                 bool ok = true;
                 if (had_commit) {
-                    ok = (madvise(ab, total, MADV_DONTNEED) == 0 && mprotect(ab, total, PROT_NONE) == 0) ||
+                    ok = (mprotect(ab, total, PROT_NONE) == 0 && madvise(ab, total, MADV_DONTNEED) == 0) ||
                          mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
                 }
                 if (ok) vm_give(u_lo, u_hi);
@@ -5039,7 +5039,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         int new_kprot = win_to_prot_cow(sp, cow_ro);
         int old_kprot = win_to_prot_pure(old_prot, cow_ro);
         bool want_ws_evict = (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
-                             len <= 0x10000u && !tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len));
+                             len <= 0x10000u && !(len == 4096u && tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len)));
         if (want_ws_evict && rtype == MEM_PRIVATE && old_kprot == PROT_NONE &&
             ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
             /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */

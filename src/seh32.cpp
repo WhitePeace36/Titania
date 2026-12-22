@@ -200,14 +200,6 @@ struct veh_call_stack {
     void leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id);
 };
 static __thread veh_call_stack veh_calls;
-extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
-{
-    for (size_t i = veh_calls.n; i > 0; i--) {
-        uintptr_t fa = veh_calls.items[i - 1].fault_addr;
-        if (fa && fa >= lo && fa < hi) return true;
-    }
-    return false;
-}
 
 static void *add_veh(veh *head, ULONG first, veh_fn fn)
 {
@@ -532,6 +524,17 @@ void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_
         else items[n++] = items[j];
     }
     veh_drop_ref_fast(head, v, id);
+}
+extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
+{
+    if (__builtin_expect(!veh_calls.n, 1)) return false;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    for (size_t i = veh_calls.n; i > 0; i--) {
+        if (frame_left32(veh_calls.items[i - 1].sp, sp)) continue;
+        uintptr_t fa = veh_calls.items[i - 1].fault_addr;
+        if (fa && fa >= lo && fa < hi) return true;
+    }
+    return false;
 }
 extern "C" void tt_seh_frames_left(uintptr_t sp)
 {
@@ -1904,7 +1907,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
-    if (sig == SIGSEGV && !vm && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
+    if (sig == SIGSEGV && (vm == 0 || vm == 3) && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
     if (stack_end) vm = 1;

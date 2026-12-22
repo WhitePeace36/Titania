@@ -1619,14 +1619,6 @@ struct veh_call_stack {
     void leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id);
 };
 static __thread veh_call_stack veh_calls;
-extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
-{
-    for (size_t i = veh_calls.n; i > 0; i--) {
-        uintptr_t fa = veh_calls.items[i - 1].fault_addr;
-        if (fa && fa >= lo && fa < hi) return true;
-    }
-    return false;
-}
 
 static void *add_veh(veh *head, ULONG first, veh_fn fn)
 {
@@ -1863,6 +1855,22 @@ void veh_call_stack::leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_
         else items[n++] = items[j];
     }
     veh_drop_ref_fast(head, v, id);
+}
+extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
+{
+    if (__builtin_expect(!veh_calls.n, 1)) return false;
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    extern __attribute__((visibility("hidden"))) __thread uintptr_t tt_sud_last_guest_rsp __attribute__((tls_model("local-exec")));
+    if (tt_syscall_on_stack(sp)) {
+        uintptr_t gsp = tt_sud_last_guest_rsp;
+        if (gsp && !tt_syscall_on_stack(gsp)) sp = gsp;
+    }
+    for (size_t i = veh_calls.n; i > 0; i--) {
+        if (frame_left(veh_calls.items[i - 1].sp, sp)) continue;
+        uintptr_t fa = veh_calls.items[i - 1].fault_addr;
+        if (fa && fa >= lo && fa < hi) return true;
+    }
+    return false;
 }
 extern "C" __attribute__((weak)) void __asan_unpoison_memory_region(const volatile void *addr, size_t size);
 static void asan_unpoison_left_stack(uintptr_t sp)
@@ -4435,7 +4443,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection. That comes
      * first: a fault-safe read below then fails having used the guard up, as a probe of the Windows kernel does. */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]) : 0;
-    if (sig == SIGSEGV && !vm && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
+    if (sig == SIGSEGV && (vm == 0 || vm == 3) && tt_lazy_export_dir(si->si_addr, 1)) return;   /* a base DLL's export directory, built now: the access runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
     if (stack_end) vm = 1;

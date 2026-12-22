@@ -8679,3 +8679,8 @@ src/file_path.cpp              ^test_fs_ci_cache_1440\b
 src/file.cpp                   ^test_fs_ci_cache_1440\b
 src/share.cpp                  ^test_fs_ci_cache_1440\b
 tests/test_fs_ci_cache_1440.c  ^test_fs_ci_cache_1440\b
+src/kernel32_vm.cpp            ^test_opt_vm_alloc_prot_1440\b
+src/seh.cpp                    ^test_opt_vm_alloc_prot_1440\b
+src/seh32.cpp                  ^test_opt_vm_alloc_prot_1440\b
+src/seh_diag.h                 ^test_opt_vm_alloc_prot_1440\b
+tests/test_opt_vm_alloc_prot_1440.c ^test_opt_vm_alloc_prot_1440\b
