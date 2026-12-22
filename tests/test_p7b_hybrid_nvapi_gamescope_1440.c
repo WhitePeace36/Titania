@@ -382,6 +382,59 @@ static void test_nvapi_loaded(int expect_non_nvidia)
 
 /* ---- Part 3: AMD AGS probing & dual-arch ABI parity ---- */
 #define AGS_MAKE_VERSION(a, b, c) (((a) << 22) | ((b) << 12) | (c))
+#ifdef _WIN64
+__attribute__((noinline))
+static int call_depth_check_calleesaved_x64(void *fn, void *bad_ctx)
+{
+    struct {
+        void *fn;          /* 0 */
+        void *ctx;         /* 8 */
+        uint64_t srdi;     /* 16 */
+        uint64_t srsi;     /* 24 */
+        uint64_t sx6[2];   /* 32 */
+        uint64_t ordi;     /* 48 */
+        uint64_t orsi;     /* 56 */
+        uint64_t ox6[2];   /* 64 */
+    } st = {
+        fn, bad_ctx,
+        0x1122334455667788ULL,
+        0x99AABBCCDDEEFF01ULL,
+        { 0xCAFEBABE12345678ULL, 0xDEADBEEF87654321ULL },
+        0, 0, { 0, 0 }
+    };
+    int rc = -1;
+    __asm__ volatile(
+        "pushq %%rbp\n\t"
+        "movq %%rsp, %%rbp\n\t"
+        "pushq %%rdi\n\t"
+        "pushq %%rsi\n\t"
+        "andq $-16, %%rsp\n\t"
+        "subq $64, %%rsp\n\t"
+        "movdqu %%xmm6, 48(%%rsp)\n\t"
+        "movq $0, 32(%%rsp)\n\t"
+        "movq 16(%%rbx), %%rdi\n\t"
+        "movq 24(%%rbx), %%rsi\n\t"
+        "movdqu 32(%%rbx), %%xmm6\n\t"
+        "movq 8(%%rbx), %%rcx\n\t"
+        "xorl %%edx, %%edx\n\t"
+        "movl $1, %%r8d\n\t"
+        "xorps %%xmm3, %%xmm3\n\t"
+        "call *0(%%rbx)\n\t"
+        "movq %%rdi, 48(%%rbx)\n\t"
+        "movq %%rsi, 56(%%rbx)\n\t"
+        "movdqu %%xmm6, 64(%%rbx)\n\t"
+        "movdqu 48(%%rsp), %%xmm6\n\t"
+        "leaq -16(%%rbp), %%rsp\n\t"
+        "popq %%rsi\n\t"
+        "popq %%rdi\n\t"
+        "popq %%rbp\n\t"
+        : "=a"(rc)
+        : "b"(&st)
+        : "rcx", "rdx", "r8", "r9", "r10", "r11", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "memory", "cc");
+    return (rc == 2 && st.ordi == st.srdi && st.orsi == st.srsi &&
+            st.ox6[0] == st.sx6[0] && st.ox6[1] == st.sx6[1]) ? 1 : 0;
+}
+#endif
 static void test_amd_ags_probing(void)
 {
     const char *dll = sizeof(void *) == 8 ? "amd_ags_x64.dll" : "amd_ags_x86.dll";
@@ -477,6 +530,10 @@ static void test_amd_ags_probing(void)
         CHECK(pDepth(bad, NULL, 1, 0.0f, 1.0f) == 2);
         CHECK(pUavBeg(bad, NULL) == 2);
         CHECK(pMdi(bad, NULL, 1, NULL, 0, 16) == 2);
+#ifdef _WIN64
+        /* Verify MS x64 callee-saved rdi/rsi/xmm6 survive AGS_ENTRY thunk call to tt_ags_is_old */
+        CHECK(call_depth_check_calleesaved_x64((void *)pDepth, bad) == 1);
+#endif
     }
 
     if (bad) VirtualFree(bad, 0, MEM_RELEASE);

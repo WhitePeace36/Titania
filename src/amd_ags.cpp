@@ -759,16 +759,17 @@ static CDECL int tt_agsDriverExtensionsDX11_DeInit(AGSContext *c)
 }
 
 /* The extension calls: from 5.3 on (context, device context, ...), before (context, ...) on the immediate context.
- * One export serves both: its entry thunk asks tt_ags_is_old(c) (which checks the live context registry without ever
- * dereferencing bogus/unmapped/freed pointers) and jumps to the matching function with all arguments untouched. */
-extern "C" __attribute__((visibility("hidden"), used)) int tt_ags_is_old(const AGSContext *c)
+ * One export serves both: its entry thunk asks tt_ags_is_old(c) (AGS_HIDDEN: ms_abi on x64 so the compiler preserves
+ * Windows callee-saved rdi/rsi/xmm6-15, cdecl on i386; checks the live context registry without dereferencing invalid
+ * pointers) and jumps to the matching function with all arguments untouched. */
+#define AGS_HIDDEN extern "C" __attribute__((visibility("hidden"), used)) CDECL
+AGS_HIDDEN int tt_ags_is_old(const AGSContext *c)
 {
     if (!c) return 0;
     tt::ScopedLock l(ags_ctx_lock);
     if (std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) == ags_live_ctxs.end()) return 0;
     return c->ver < V530 ? 1 : 0;
 }
-#define AGS_HIDDEN extern "C" __attribute__((visibility("hidden"), used)) CDECL
 #ifdef __x86_64__
 #define AGS_ENTRY(name) \
     extern "C" __attribute__((naked, noinline, noipa, used)) void tt_ags_##name##_entry() \
@@ -778,25 +779,24 @@ extern "C" __attribute__((visibility("hidden"), used)) int tt_ags_is_old(const A
         "pushq %%rbp\n\t" \
         "movq %%rsp, %%rbp\n\t" \
         "andq $-16, %%rsp\n\t" \
-        "subq $96, %%rsp\n\t" \
-        "movq %%rcx, 0(%%rsp)\n\t" \
-        "movq %%rdx, 8(%%rsp)\n\t" \
-        "movq %%r8, 16(%%rsp)\n\t" \
-        "movq %%r9, 24(%%rsp)\n\t" \
-        "movaps %%xmm0, 32(%%rsp)\n\t" \
-        "movaps %%xmm1, 48(%%rsp)\n\t" \
-        "movaps %%xmm2, 64(%%rsp)\n\t" \
-        "movaps %%xmm3, 80(%%rsp)\n\t" \
-        "movq %%rcx, %%rdi\n\t" \
+        "subq $128, %%rsp\n\t" \
+        "movq %%rcx, 32(%%rsp)\n\t" \
+        "movq %%rdx, 40(%%rsp)\n\t" \
+        "movq %%r8, 48(%%rsp)\n\t" \
+        "movq %%r9, 56(%%rsp)\n\t" \
+        "movaps %%xmm0, 64(%%rsp)\n\t" \
+        "movaps %%xmm1, 80(%%rsp)\n\t" \
+        "movaps %%xmm2, 96(%%rsp)\n\t" \
+        "movaps %%xmm3, 112(%%rsp)\n\t" \
         "call tt_ags_is_old\n\t" \
-        "movaps 80(%%rsp), %%xmm3\n\t" \
-        "movaps 64(%%rsp), %%xmm2\n\t" \
-        "movaps 48(%%rsp), %%xmm1\n\t" \
-        "movaps 32(%%rsp), %%xmm0\n\t" \
-        "movq 24(%%rsp), %%r9\n\t" \
-        "movq 16(%%rsp), %%r8\n\t" \
-        "movq 8(%%rsp), %%rdx\n\t" \
-        "movq 0(%%rsp), %%rcx\n\t" \
+        "movaps 112(%%rsp), %%xmm3\n\t" \
+        "movaps 96(%%rsp), %%xmm2\n\t" \
+        "movaps 80(%%rsp), %%xmm1\n\t" \
+        "movaps 64(%%rsp), %%xmm0\n\t" \
+        "movq 56(%%rsp), %%r9\n\t" \
+        "movq 48(%%rsp), %%r8\n\t" \
+        "movq 40(%%rsp), %%rdx\n\t" \
+        "movq 32(%%rsp), %%rcx\n\t" \
         "movq %%rbp, %%rsp\n\t" \
         "popq %%rbp\n\t" \
         "testl %%eax, %%eax\n\t" \
