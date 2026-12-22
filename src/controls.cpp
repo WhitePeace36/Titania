@@ -847,7 +847,8 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         return text_out(b, b->items[(int)wp].text, lp);
     case 0x018A:                                                                   /* LB_GETTEXTLEN */
         if (!valid) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
-        if (is_nodata(b)) return (LRESULT)sizeof(ULONG_PTR);
+        /* Win11 26100 (x64 & WOW64 x86): comctl32 v6 returns 8 on LBS_NODATA even under WOW64; user32 v5 returns sizeof(ULONG_PTR). */
+        if (is_nodata(b)) return b->v6 ? 8 : (LRESULT)sizeof(ULONG_PTR);
         if ((int)wp >= (int)b->items.size()) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return LB_ERR; }
         return has_strings(b) ? text_len(b, b->items[(int)wp].text) : (LRESULT)sizeof(ULONG_PTR);
     case 0x018B: return n;                                                         /* LB_GETCOUNT */

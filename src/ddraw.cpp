@@ -798,6 +798,7 @@ public:
     Surface *s = nullptr;
     int ver = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT qi_from(const GUID &iid, void **out, void *caller);
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI AddAttachedSurface(void *s) override;
@@ -1123,6 +1124,7 @@ public:
     DirectDraw *d = nullptr;
     int ver = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    HRESULT qi_from(const GUID &iid, void **out, void *caller);
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI Compact() override { return DD_OK; }
@@ -2821,29 +2823,34 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
 
 HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    return qi_from(iid, out, __builtin_return_address(0));
+}
+HRESULT SurfIface::qi_from(const GUID &iid, void **out, void *caller)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) return E_POINTER;
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    const GUID g = *piid;
     int v = 0;
-    if (*piid == IID_IUnknown) v = ver;
-    else if (*piid == IID_IDirectDrawSurface) v = 1;
-    else if (*piid == IID_IDirectDrawSurface2) v = 2;
-    else if (*piid == IID_IDirectDrawSurface3) v = 3;
-    else if (*piid == IID_IDirectDrawSurface4) v = 4;
-    else if (*piid == IID_IDirectDrawSurface7) v = 7;
+    if (g == IID_IUnknown) v = ver;
+    else if (g == IID_IDirectDrawSurface) v = 1;
+    else if (g == IID_IDirectDrawSurface2) v = 2;
+    else if (g == IID_IDirectDrawSurface3) v = 3;
+    else if (g == IID_IDirectDrawSurface4) v = 4;
+    else if (g == IID_IDirectDrawSurface7) v = 7;
     if (!v) {
         /* IDirect3DTexture/2: the shells d7vk loads textures through (only for it); IDirect3DDevice*, gamma/colour
          * control: not here */
-        if ((*piid == IID_IDirect3DTexture || *piid == IID_IDirect3DTexture2) && from_wrapper(__builtin_return_address(0))) {
+        if ((g == IID_IDirect3DTexture || g == IID_IDirect3DTexture2) && from_wrapper(caller)) {
             int expected = 0;
             __atomic_compare_exchange_n(&s->tex_ref_ver, &expected, ver, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             int tv = __atomic_load_n(&s->tex_ref_ver, __ATOMIC_ACQUIRE);
             surf_iface_addref(s, tv ? tv : ver);
-            *out = *piid == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
+            *out = g == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
             return S_OK;
         }
-        if (*piid == IID_IDirect3DRGBDevice && (s->desc.caps.dwCaps & DDSCAPS_3DDEVICE) && !s->dd->is_dd7)
+        if (g == IID_IDirect3DRGBDevice && (s->desc.caps.dwCaps & DDSCAPS_3DDEVICE) && !s->dd->is_dd7)
             return E_OUTOFMEMORY;
         return E_NOINTERFACE;
     }
@@ -3707,19 +3714,21 @@ bool from_wrapper(void *ret)
     uint8_t *mod_base = nullptr;
     std::string unix_path;
     bool is_native_ddraw = tt::with_module_by_addr(ret, [&](tt_module *m) {
-        if (!m || m->builtin || strcmp(m->name, "ddraw.dll")) return false;
+        if (!m || m->builtin || strcasecmp(m->name, "ddraw.dll")) return false;
         mod_base = m->base;
         if (m->unix_path) unix_path = m->unix_path;
         return true;
     });
     if (!is_native_ddraw) return false;
     static uint8_t *known_base;   /* the last module asked about (under g_lock) and its answer */
+    static char known_path[512];
     static bool known_d7vk;
     Guard g;
-    if (known_base != mod_base) {
+    if (known_base != mod_base || strncmp(known_path, unix_path.c_str(), sizeof known_path) != 0) {
         std::string product;
         known_d7vk = !unix_path.empty() && tt_pe_version_string(unix_path.c_str(), u"ProductName", product) && product == "DXVK";
         known_base = mod_base;
+        snprintf(known_path, sizeof known_path, "%s", unix_path.c_str());
     }
     return known_d7vk;
 }
@@ -3829,11 +3838,11 @@ static int surf_tex_ref_ver(Surface *s)
     int v = __atomic_load_n(&s->tex_ref_ver, __ATOMIC_ACQUIRE);
     return v ? v : 1;
 }
-HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].QueryInterface(iid, out); }
+HRESULT Tex1Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex1Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex1Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
 HRESULT Tex1Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
-HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].QueryInterface(iid, out); }
+HRESULT Tex2Iface::QueryInterface(const GUID &iid, void **out) { return s->ifs[ver_index(surf_tex_ref_ver(s))].qi_from(iid, out, __builtin_return_address(0)); }
 ULONG Tex2Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex2Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
 HRESULT Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
@@ -3847,10 +3856,10 @@ public:
     Device7(DirectDraw *dd, Surface *t) : d(dd), target(t) { d->i7.AddRef(); surf_addref(t); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) return E_POINTER;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid != IID_IUnknown && *piid != IID_IDirect3DDevice7) return E_NOINTERFACE;
         AddRef();
         *out = static_cast<IDev7 *>(this);
@@ -3865,14 +3874,14 @@ public:
     }
     HRESULT WINAPI GetDirect3D(void **out) override
     {
-        if (!out) return DDERR_INVALIDPARAMS;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
         d->d3d7.AddRef();
         *out = static_cast<ID3D7 *>(&d->d3d7);
         return DD_OK;
     }
     HRESULT WINAPI GetRenderTarget(void **out) override
     {
-        if (!out) return DDERR_INVALIDPARAMS;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
         surf_iface_addref(target, 7);
         *out = surf_iface(target, 7);
         return DD_OK;
@@ -3880,10 +3889,20 @@ public:
     HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) override
     {
         if (flags) return DDERR_INVALIDPARAMS;   /* cube map faces: no cube maps here */
+        POINT dpt_loc = {};
+        RECT srect_loc = {};
+        if (dst_point) {
+            if (!tt_mem_readable(dst_point, sizeof(POINT))) return DDERR_INVALIDPARAMS;
+            memcpy(&dpt_loc, dst_point, sizeof(POINT));
+        }
+        if (src_rect) {
+            if (!tt_mem_readable(src_rect, sizeof(RECT))) return DDERR_INVALIDPARAMS;
+            memcpy(&srect_loc, src_rect, sizeof(RECT));
+        }
         auto ds = to_surface(dst), ss = to_surface(src);
         if ((dst && !ds) || (src && !ss)) return DDERR_INVALIDPARAMS;
         Guard g;
-        return device_load(ds.get(), dst_point, ss.get(), src_rect);
+        return device_load(ds.get(), dst_point ? &dpt_loc : nullptr, ss.get(), src_rect ? &srect_loc : nullptr);
     }
 };
 
@@ -3894,11 +3913,11 @@ static int dd_d3d_ref_ver(DirectDraw *d, int fallback)
 }
 HRESULT D3D1Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IDirect3D || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D1 *>(this); return S_OK; }
-    return d->i1.QueryInterface(*piid, out);
+    return d->i1.qi_from(*piid, out, __builtin_return_address(0));
 }
 ULONG D3D1Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 1)); }
 ULONG D3D1Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 1)); }
@@ -4014,11 +4033,11 @@ HRESULT D3D1Iface::EnumDevices(A cb, A ctx) { return d3d_enum_devices_impl(1, (v
 HRESULT D3D1Iface::FindDevice(A search, A result) { return d3d_find_device_impl(1, (void *)search, (void *)result); }
 HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IDirect3D2 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D2 *>(this); return S_OK; }
-    return d->i2.QueryInterface(*piid, out);
+    return d->i2.qi_from(*piid, out, __builtin_return_address(0));
 }
 ULONG D3D2Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 2)); }
 ULONG D3D2Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 2)); }
@@ -4026,31 +4045,34 @@ HRESULT D3D2Iface::EnumDevices(A cb, A ctx) { return d3d_enum_devices_impl(2, (v
 HRESULT D3D2Iface::FindDevice(A search, A result) { return d3d_find_device_impl(2, (void *)search, (void *)result); }
 HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IDirect3D3 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D3 *>(this); return S_OK; }
-    return d->i4.QueryInterface(*piid, out);
+    return d->i4.qi_from(*piid, out, __builtin_return_address(0));
 }
 ULONG D3D3Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 4)); }
 ULONG D3D3Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 4)); }
 HRESULT D3D7Iface::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
     if (*piid == IID_IDirect3D7 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D7 *>(this); return S_OK; }
-    return d->i7.QueryInterface(*piid, out);
+    return d->i7.qi_from(*piid, out, __builtin_return_address(0));
 }
 ULONG D3D7Iface::AddRef() { return d->i7.AddRef(); }
 ULONG D3D7Iface::Release() { return d->i7.Release(); }
 /* the target: a 3D render target of this DirectDraw object, not palettized (Windows); the device types d7vk asks for */
 HRESULT D3D7Iface::CreateDevice(const GUID &clsid, void *surface, void **out)
 {
-    if (!out) return DDERR_INVALIDPARAMS;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
     *out = nullptr;
-    if (clsid != IID_IDirect3DHALDevice && clsid != IID_IDirect3DTnLHalDevice && clsid != IID_IDirect3DRGBDevice &&
-        clsid != IID_IDirect3DRefDevice && clsid != IID_IDirect3DMMXDevice) return DDERR_INVALIDPARAMS;
+    const GUID *pclsid = tt_refiid_ptr(clsid);
+    if (!pclsid || !tt_mem_readable(pclsid, sizeof(GUID))) return DDERR_INVALIDPARAMS;
+    const GUID cid = *pclsid;
+    if (cid != IID_IDirect3DHALDevice && cid != IID_IDirect3DTnLHalDevice && cid != IID_IDirect3DRGBDevice &&
+        cid != IID_IDirect3DRefDevice && cid != IID_IDirect3DMMXDevice) return DDERR_INVALIDPARAMS;
     auto tp = to_surface(surface);
     Guard g;
     Surface *t = tp.get();
@@ -4297,6 +4319,10 @@ Clipper *clipper_new()
 
 template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out)
 {
+    return qi_from(iid, out, __builtin_return_address(0));
+}
+template <class B> HRESULT DDImpl<B>::qi_from(const GUID &iid, void **out, void *caller)
+{
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
@@ -4320,7 +4346,7 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
             return S_OK;
         }
         /* Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw: the shells it needs, only for it */
-        if ((g == IID_IDirect3D3 || g == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
+        if ((g == IID_IDirect3D3 || g == IID_IDirect3D7) && from_wrapper(caller)) {
             if (g == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
             else { d->d3d7.AddRef(); *out = static_cast<ID3D7 *>(&d->d3d7); }
             return S_OK;
@@ -4532,7 +4558,9 @@ void fill_caps(DDCAPS *c, bool is_hel, DirectDraw *d, int ver)
     DWORD size = c->dwSize;
     DDCAPS x = {};
     x.dwSize = size;
-    if ((!is_hel && d->emulation_only) || (is_hel && d->hardware_only && ver >= 4)) {
+    /* Win11 26100: DDCREATE_HARDWAREONLY zeroes HEL caps on i386 for all versions (v1-v7),
+     * and on x64 for v4/v7 while preserving HEL caps on x64 v1/v2. */
+    if ((!is_hel && d->emulation_only) || (is_hel && d->hardware_only && (!TT_64 || ver >= 4))) {
         memcpy(c, &x, size);
         return;
     }

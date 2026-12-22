@@ -401,7 +401,11 @@ static void test_misc_win11_parity(void)
         DDCAPS hal, hel;
         memset(&hal, 0, sizeof hal); hal.dwSize = sizeof hal;
         memset(&hel, 0, sizeof hel); hel.dwSize = sizeof hel;
-        CHECK(IDirectDraw_GetCaps(hw1, &hal, &hel) == DD_OK && hel.ddsCaps.dwCaps != 0, "HARDWAREONLY v1 keeps hel caps");
+#ifdef _WIN64
+        CHECK(IDirectDraw_GetCaps(hw1, &hal, &hel) == DD_OK && hel.ddsCaps.dwCaps != 0, "HARDWAREONLY v1 keeps hel caps on x64");
+#else
+        CHECK(IDirectDraw_GetCaps(hw1, &hal, &hel) == DD_OK && hel.ddsCaps.dwCaps == 0, "HARDWAREONLY v1 zeroes hel caps on i386");
+#endif
         IDirectDraw4 *hw4 = NULL;
         if (IDirectDraw_QueryInterface(hw1, &IID_IDirectDraw4, (void **)&hw4) == DD_OK && hw4) {
             memset(&hal, 0, sizeof hal); hal.dwSize = sizeof hal;

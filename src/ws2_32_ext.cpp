@@ -676,6 +676,8 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done(0);
     }
     case 0x48000016: {   /* SIO_ADDRESS_LIST_QUERY: SOCKET_ADDRESS_LIST of this family's local addresses */
+        /* Win11 26100 (x64 & WOW64 x86): IOC_OUT-only; non-zero input buffer returns WSAEINVAL with *ret = 0. */
+        if (inl) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         ifaddrs *ifs = nullptr;
         if (getifaddrs(&ifs)) return fail();
         std::vector<sockaddr_storage> addrs;
@@ -687,15 +689,13 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             }
         freeifaddrs(ifs);
         int alen = r.s->family == AF_INET6 ? 28 : 16;
-        /* SOCKET_ADDRESS_LIST: the count, then the array at pointer alignment (bug: at 8, so 32-bit programs read
-         * the count's padding as the first pointer) */
+        /* SOCKET_ADDRESS_LIST: iAddressCount then Address[] at pointer alignment (4 on i386, 8 on x64).
+         * Win11 26100: 0 < outl < sizeof(void *) returns WSAEINVAL with *ret = 0; else WSAEFAULT with need. */
         DWORD need = (DWORD)(sizeof(void *) + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
-        if (need < 8) need = 8;
-        /* Win11 26100 (x64 & WOW64 x86): non-zero outl < 8 returns WSAEINVAL with *ret = 0; else WSAEFAULT with need. */
-        if (outl && outl < 8) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (outl && outl < sizeof(void *)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         *ret = need;
         if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
-        if (addrs.empty()) memset(out, 0, 8);
+        if (addrs.empty()) memset(out, 0, sizeof(void *));
         *(INT *)out = (INT)addrs.size();
         WS_SOCKET_ADDRESS *sa = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
         char *data = (char *)(sa + addrs.size());

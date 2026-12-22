@@ -279,7 +279,11 @@ static void test_ddraw(void)
         memset(&hel, 0, sizeof hel); hel.dwSize = sizeof hel;
         hr = dd->lpVtbl->GetCaps(dd, &hal, &hel);
         CHECK(hr == S_OK, "GetCaps hr=0x%lx", (unsigned long)hr);
-        DWORD want_hel = 0x10u | 0x40u | 0x100u | 0x200u | 0x1000u | 0x20000u | 0x400000u; /* caps_hel */
+#ifdef _WIN64
+        DWORD want_hel = 0x10u | 0x40u | 0x100u | 0x200u | 0x1000u | 0x20000u | 0x400000u; /* caps_hel (Win11 x64 v1/v2) */
+#else
+        DWORD want_hel = 0u; /* Win11 26100 WOW64 i386 zeroes HEL caps on DDCREATE_HARDWAREONLY */
+#endif
         CHECK(hel.ddsCaps[0] == want_hel && hel.ddsOldCaps == want_hel,
               "HARDWAREONLY hel caps=0x%lx old=0x%lx expected 0x%lx",
               (unsigned long)hel.ddsCaps[0], (unsigned long)hel.ddsOldCaps, (unsigned long)want_hel);
