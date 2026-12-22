@@ -12,6 +12,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "video_device_handles.h"
+#include "util/guest_probe.h"
 #include <pthread.h>
 #include <memory>
 #include <vector>
@@ -331,7 +332,7 @@ public:
         if (staging_) tt_d3d::unk(staging_)->Release();
         private_.clear();
         if (pool_) pool_->give_back(tex_);
-        else tt_d3d::unk(tex_)->Release();
+        else if (tex_ && tt_probe_com_iface(tex_, 3, true)) { tt::AppCall app; tt_d3d::unk(tex_)->Release(); }
         free(linear_buf_);
         pthread_mutex_destroy(&lock_);
     }
@@ -625,10 +626,15 @@ ULONG WINAPI DxgiIface::AddRef() { return b->AddRef(); }
 ULONG WINAPI DxgiIface::Release() { return b->Release(); }
 HRESULT WINAPI DxgiIface::GetResource(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof(*out), &pst)) return E_POINTER;
+    *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) { *out = nullptr; return E_POINTER; }
-    return tt_d3d::unk(b->tex_)->QueryInterface(*piid, out);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    GUID g = *piid;
+    if (!tt_probe_com_iface(b->tex_, 3, true)) return E_NOINTERFACE;
+    tt::AppCall app;
+    return tt_d3d::unk(b->tex_)->QueryInterface(g, out);
 }
 HRESULT WINAPI DxgiIface::GetSubresourceIndex(UINT *index) { if (!index) return E_POINTER; *index = b->sub_; return S_OK; }
 HRESULT WINAPI DxgiIface::GetUnknown(const GUID &key, const GUID &iid, void **out)
@@ -699,17 +705,19 @@ HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *surface, UINT sub, bool bottom_up
 
 HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT h, UINT format, IMFMediaBuffer_ **out)
 {
-    static constexpr GUID IID_ID3D12Resource_ = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad } };
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!resource) return E_POINTER;
+    if (!tt_probe_com_iface(resource, 3, true)) return E_INVALIDARG;
     UINT row_bytes = 0, rows = 0;
     if (!tt_mf_dxgi_layout(format, w, h, &row_bytes, &rows)) return MF_E_INVALIDMEDIATYPE;
     void *res = nullptr;
-    HRESULT hr = resource->QueryInterface(IID_ID3D12Resource_, &res);
+    HRESULT hr;
+    { tt::AppCall app; hr = resource->QueryInterface(IID_ID3D12Resource, &res); }
     if (hr < 0 || !res) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
     DxgiBuffer *b = new (std::nothrow) DxgiBuffer(res, sub);
-    if (!b) { tt_d3d::unk(res)->Release(); return E_OUTOFMEMORY; }
+    if (!b) { tt::AppCall app; tt_d3d::unk(res)->Release(); return E_OUTOFMEMORY; }
     b->d3d12_ = true;
     b->row_bytes_ = row_bytes;
     b->rows_ = rows;

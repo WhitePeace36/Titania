@@ -15,6 +15,7 @@ TT_GUID(IID_ID3D11Device, 0xdb6f6ddb, 0xac77, 0x4e88, 0x82, 0x53, 0x81, 0x9d, 0x
 TT_GUID(IID_ID3D11Texture2D, 0x6f15aaf2, 0xd208, 0x4e89, 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c);
 TT_GUID(IID_ID3D10Multithread, 0x9b7e4e00, 0x342c, 0x4106, 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0);
 TT_GUID(IID_ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
+TT_GUID(IID_ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
 TT_GUID(MF_SOURCE_READER_D3D_MANAGER, 0xec822da2, 0xe1e9, 0x4b29, 0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69);
 TT_GUID(MF_SOURCE_READER_DISABLE_DXVA, 0xaa456cfd, 0x3943, 0x4a1e, 0xa7, 0x7d, 0x18, 0x38, 0xc0, 0xea, 0x2e, 0x35);
 TT_GUID(MF_SA_D3D11_BINDFLAGS, 0xeacf97ad, 0x065c, 0x4408, 0xbe, 0xe3, 0xfd, 0xcb, 0xfd, 0x12, 0x8b, 0xe2);
@@ -99,6 +100,8 @@ struct IMFDXGIDeviceManager_ : tt::IUnknown {
 bool tt_mf_dxgi_layout(UINT format, UINT width, UINT height, UINT *row_bytes, UINT *rows);
 /* a DXGI surface buffer on subresource `sub` of a D3D11 texture (MFCreateDXGISurfaceBuffer) */
 HRESULT tt_mf_create_dxgi_buffer(tt::IUnknown *texture, UINT sub, bool bottom_up, IMFMediaBuffer_ **out);
+/* a DXGI buffer wrapping a D3D12 ID3D12Resource (for IMFVideoSampleAllocator D3D12 samples) */
+HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT width, UINT height, UINT format, IMFMediaBuffer_ **out);
 /* writes a CPU image (rows of row_bytes, `pitch` apart; NV12: the UV rows follow the Y rows) into
  * subresource `sub` of a 2D texture of the same size and format, on its device's immediate context */
 HRESULT tt_mf_d3d11_write(void *texture, UINT sub, const BYTE *data, UINT pitch);

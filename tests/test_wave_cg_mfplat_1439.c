@@ -1,25 +1,29 @@
 /*
  * Wave CG (1439) regression test: IMFVideoSampleAllocator(Ex) D3D12 resource allocation
- * (fixes Phase 1 Closure Gate regression mfplat:mfplat:13824 E_NOINTERFACE & 13861 heap flags).
+ * (fixes Phase 1 Closure Gate regression mfplat:mfplat:13824 E_NOINTERFACE & 13861 heap flags,
+ * plus Wave CG review findings 1-6).
  *
- * Uses lightweight COM mock ID3D12Device / ID3D12Resource objects so this test verifies exact
- * dual-arch (x86_64 + i386) struct layout and __stdcall ABI inside headless bwrap without GPU:
- *  1. IMFDXGIDeviceManager::ResetDevice accepts ID3D12Device; without MF_MT_D3D_RESOURCE_VERSION,
- *     InitializeSampleAllocator requests IID_ID3D11Device -> E_NOINTERFACE; invalid version > 1
- *     returns E_INVALIDARG.
- *  2. With MF_MT_D3D_RESOURCE_VERSION = MF_D3D12_RESOURCE (1) and MFVideoFormat_RGB32 64x64,
- *     InitializeSampleAllocator succeeds, calls ID3D12Device::CreateCommittedResource with exact
- *     Win11 D3D12_HEAP_PROPERTIES (DEFAULT) / D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES (0x44)
- *     / D3D12_RESOURCE_DESC (TEXTURE2D 64x64 B8G8R8X8_UNORM, layout=0, flags=0) / COMMON state.
+ * Uses lightweight COM mock ID3D12Device / ID3D12Resource / IMFDXGIDeviceManager objects so this
+ * test verifies exact dual-arch (x86_64 + i386) struct layout, __stdcall ABI, off-lock COM calls,
+ * short-vtable probing, atomic error rollback, and zero leaks inside headless bwrap without GPU:
+ *  1. IMFDXGIDeviceManager::ResetDevice accepts ID3D12Device; default D3D11 resource version ->
+ *     E_NOINTERFACE; invalid version > 1 -> E_INVALIDARG.
+ *  2. MF_MT_D3D_RESOURCE_VERSION = MF_D3D12_RESOURCE (1), RGB32 64x64: InitializeSampleAllocator
+ *     passes exact Win11 D3D12_HEAP_PROPERTIES (DEFAULT), heap_flags 0x44 (NON_RT_DS),
+ *     D3D12_RESOURCE_DESC (TEXTURE2D 64x64 B8G8R8X8_UNORM, layout=0, flags=0), COMMON state.
  *  3. Allocated sample buffer exposes IMFMediaBuffer, IMF2DBuffer, IMF2DBuffer2, IMFDXGIBuffer,
- *     rejects IMFGetService (E_NOINTERFACE), returns ID3D12Resource from GetResource with exact
- *     refcounts, rejects GetResource(NULL, ...) with E_POINTER, supports Get/SetUnknown, reports
- *     MaxLength/ContiguousLength = 64*64*4, and returns E_NOTIMPL on Lock/Lock2D without calling
- *     any D3D11 vtable slot on the ID3D12Resource.
- *  4. InitializeSampleAllocatorEx(1, 3, attrs, type) with ALLOW_RENDER_TARGET sets resource flag
- *     0x1 and default heap flags 0x84 (ALLOW_ONLY_RT_DS_TEXTURES), supports explicit heap flag/type
- *     overrides, allocates cold on-demand samples via D3D12, returns MF_E_SAMPLEALLOCATOR_EMPTY at
- *     max, recycles released samples without extra allocations, and leaks zero COM references.
+ *     rejects IMFGetService, GetResource returns ID3D12Resource with exact refcounts, rejects
+ *     NULL and invalid non-null out/riid pointers with E_POINTER, supports Get/SetUnknown,
+ *     reports MaxLength/ContiguousLength = 64*64*4, returns E_NOTIMPL on Lock/Lock2D with 0
+ *     D3D11 vtable poison hits.
+ *  4. Cold allocation, RT flags (0x1 -> heap_flags 0x84), heap type/flags overrides, recycling,
+ *     failed cold AllocateSample preserving cold_ + 0 leaks, failed InitializeSampleAllocator
+ *     leaving MF_E_NOT_INITIALIZED + 0 leaks.
+ *  5. Cross-thread GetFreeSampleCount from inside CreateCommittedResource AND ID3D12Resource::Release
+ *     proving Allocator::lock_ is dropped around guest COM calls (zero deadlock).
+ *  6. Short-vtable ID3D12Device (<28 slots), short-vtable ID3D12Resource (<3 slots), custom
+ *     IMFDXGIDeviceManager returning S_OK + NULL device -> clean errors, zero crashes/leaks.
+ *  7. D3D12 -> SetDirectXManager(NULL) (CPU 2D buffer) -> D3D12 re-init with 0 leaked refs.
  */
 #define COBJMACROS
 #define INITGUID
@@ -45,7 +49,6 @@ static const GUID kIID_ID3D12Resource = { 0x696442be, 0xa72e, 0x4059, { 0xbc, 0x
 static const GUID kIID_IMFDXGIDeviceManager = { 0xeb533d5d, 0x2db6, 0x40f8, { 0x97, 0xa9, 0x49, 0x46, 0x92, 0x01, 0x4f, 0x07 } };
 static const GUID kIID_IMFDXGIBuffer = { 0xe7174cfa, 0x1c9e, 0x48b1, { 0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58 } };
 static const GUID kIID_IMF2DBuffer2 = { 0x33ae5ea6, 0x4316, 0x436f, { 0x8d, 0xdd, 0xd7, 0x3d, 0x22, 0xf8, 0x29, 0xec } };
-static const GUID kIID_IMFVideoSampleAllocator = { 0x86cbc910, 0xe533, 0x4751, { 0x8e, 0x3b, 0xf1, 0x9b, 0x5b, 0x80, 0x6a, 0x03 } };
 static const GUID kIID_IMFVideoSampleAllocatorEx = { 0x545b3a48, 0x3283, 0x4f62, { 0x86, 0x6f, 0xa6, 0x2d, 0x8f, 0x59, 0x8f, 0x9f } };
 static const GUID kIID_IMFVideoSampleAllocatorCallback = { 0x992388b4, 0x3372, 0x4f67, { 0x8b, 0x6f, 0xc8, 0x4c, 0x07, 0x1f, 0x47, 0x51 } };
 
@@ -80,6 +83,33 @@ typedef struct {
 static volatile LONG g_live_resources = 0;
 static volatile LONG g_poison_hits = 0;
 
+/* Cross-thread GetFreeSampleCount probe hook (proves Allocator::lock_ is not held during guest COM) */
+static IMFVideoSampleAllocatorCallback *g_probe_cb = NULL;
+static volatile LONG g_probe_on_create = 0;
+static volatile LONG g_probe_on_release = 0;
+static volatile LONG g_probe_create_ok = 0;
+static volatile LONG g_probe_release_ok = 0;
+
+static DWORD WINAPI probe_free_count_thread(LPVOID param)
+{
+    IMFVideoSampleAllocatorCallback *cb = (IMFVideoSampleAllocatorCallback *)param;
+    LONG n = -1;
+    HRESULT hr = IMFVideoSampleAllocatorCallback_GetFreeSampleCount(cb, &n);
+    return (hr == S_OK && n >= 0) ? 1u : 0u;
+}
+
+static BOOL run_cross_thread_free_count_probe(void)
+{
+    if (!g_probe_cb) return FALSE;
+    HANDLE th = CreateThread(NULL, 0, probe_free_count_thread, g_probe_cb, 0, NULL);
+    if (!th) return FALSE;
+    DWORD wr = WaitForSingleObject(th, 2000);
+    DWORD code = 0;
+    if (wr == WAIT_OBJECT_0) GetExitCodeThread(th, &code);
+    CloseHandle(th);
+    return wr == WAIT_OBJECT_0 && code == 1u;
+}
+
 typedef struct MockResource {
     void **lpVtbl;
     LONG refs;
@@ -111,6 +141,10 @@ static ULONG WINAPI res_release(void *iface)
     MockResource *r = (MockResource *)iface;
     LONG n = InterlockedDecrement(&r->refs);
     if (n == 0) {
+        if (InterlockedCompareExchange(&g_probe_on_release, 0, 1) == 1) {
+            if (run_cross_thread_free_count_probe())
+                InterlockedIncrement(&g_probe_release_ok);
+        }
         InterlockedDecrement(&g_live_resources);
         HeapFree(GetProcessHeap(), 0, r);
     }
@@ -142,6 +176,8 @@ typedef struct MockDevice {
     const void *last_clear;
     GUID last_riid;
     BOOL fail_create;
+    int fail_after; /* >0: fail once create_count reaches fail_after */
+    void *bad_res_override;
 } MockDevice;
 
 static HRESULT WINAPI dev_qi(void *iface, REFIID riid, void **out)
@@ -178,6 +214,10 @@ static HRESULT WINAPI dev_create_committed_resource(void *iface, const MyHeapPro
     MockDevice *d = (MockDevice *)iface;
     if (!hp || !desc || !riid || !out) return E_INVALIDARG;
     *out = NULL;
+    if (InterlockedCompareExchange(&g_probe_on_create, 0, 1) == 1) {
+        if (run_cross_thread_free_count_probe())
+            InterlockedIncrement(&g_probe_create_ok);
+    }
     d->create_count++;
     d->last_hp = *hp;
     d->last_heap_flags = heap_flags;
@@ -185,8 +225,13 @@ static HRESULT WINAPI dev_create_committed_resource(void *iface, const MyHeapPro
     d->last_initial_state = initial_state;
     d->last_clear = clear_val;
     d->last_riid = *riid;
-    if (d->fail_create) return E_OUTOFMEMORY;
+    if (d->fail_create || (d->fail_after > 0 && d->create_count >= d->fail_after))
+        return E_OUTOFMEMORY;
     if (!IsEqualGUID(riid, &kIID_ID3D12Resource)) return E_NOINTERFACE;
+    if (d->bad_res_override) {
+        *out = d->bad_res_override;
+        return S_OK;
+    }
     MockResource *r = (MockResource *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*r));
     if (!r) return E_OUTOFMEMORY;
     r->lpVtbl = g_res_vtbl;
@@ -201,6 +246,61 @@ static HRESULT WINAPI dev_create_committed_resource(void *iface, const MyHeapPro
 }
 
 static void *g_dev_vtbl[28];
+
+/* Custom IMFDXGIDeviceManager whose LockDevice returns S_OK with *device == NULL (Finding #5) */
+typedef struct NullDevMgr {
+    void **lpVtbl;
+    LONG refs;
+    LONG opens, closes, locks, unlocks;
+} NullDevMgr;
+
+static HRESULT WINAPI nm_qi(void *iface, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IMFDXGIDeviceManager)) {
+        NullDevMgr *m = (NullDevMgr *)iface;
+        InterlockedIncrement(&m->refs);
+        *out = iface;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI nm_addref(void *iface) { return (ULONG)InterlockedIncrement(&((NullDevMgr *)iface)->refs); }
+static ULONG WINAPI nm_release(void *iface) { return (ULONG)InterlockedDecrement(&((NullDevMgr *)iface)->refs); }
+static HRESULT WINAPI nm_close(void *iface, HANDLE h)
+{
+    (void)h;
+    InterlockedIncrement(&((NullDevMgr *)iface)->closes);
+    return S_OK;
+}
+static HRESULT WINAPI nm_getvs(void *iface, HANDLE h, REFIID riid, void **out) { (void)iface; (void)h; (void)riid; if (out) *out = NULL; return E_NOINTERFACE; }
+static HRESULT WINAPI nm_lock(void *iface, HANDLE h, REFIID riid, void **out, BOOL block)
+{
+    (void)h; (void)riid; (void)block;
+    InterlockedIncrement(&((NullDevMgr *)iface)->locks);
+    if (out) *out = NULL; /* buggy manager returns S_OK with NULL device */
+    return S_OK;
+}
+static HRESULT WINAPI nm_open(void *iface, HANDLE *h)
+{
+    InterlockedIncrement(&((NullDevMgr *)iface)->opens);
+    *h = (HANDLE)(uintptr_t)0x1234;
+    return S_OK;
+}
+static HRESULT WINAPI nm_reset(void *iface, IUnknown *dev, UINT tok) { (void)iface; (void)dev; (void)tok; return S_OK; }
+static HRESULT WINAPI nm_test(void *iface, HANDLE h) { (void)iface; (void)h; return S_OK; }
+static HRESULT WINAPI nm_unlock(void *iface, HANDLE h, BOOL save)
+{
+    (void)h; (void)save;
+    InterlockedIncrement(&((NullDevMgr *)iface)->unlocks);
+    return S_OK;
+}
+static void *g_nm_vtbl[10] = {
+    (void *)nm_qi, (void *)nm_addref, (void *)nm_release,
+    (void *)nm_close, (void *)nm_getvs, (void *)nm_lock,
+    (void *)nm_open, (void *)nm_reset, (void *)nm_test, (void *)nm_unlock
+};
 
 typedef HRESULT (WINAPI *pMFCreateDXGIDeviceManager_t)(UINT *, IMFDXGIDeviceManager **);
 typedef HRESULT (WINAPI *pMFCreateVideoSampleAllocatorEx_t)(REFIID, void **);
@@ -274,25 +374,40 @@ int main(void)
     IMFVideoSampleAllocatorCallback *alloc_cb = NULL;
     hr = IMFVideoSampleAllocatorEx_QueryInterface(alloc, &kIID_IMFVideoSampleAllocatorCallback, (void **)&alloc_cb);
     CHECK(hr == S_OK && alloc_cb != NULL, "QI IMFVideoSampleAllocatorCallback hr=0x%lx", (unsigned long)hr);
+    g_probe_cb = alloc_cb;
 
     hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc, (IUnknown *)mgr);
     CHECK(hr == S_OK, "SetDirectXManager hr=0x%lx", (unsigned long)hr);
 
-    /* 1. Default resource version (D3D11) against D3D12 manager -> E_NOINTERFACE */
+    /* 1. Default resource version (D3D11) against D3D12 manager -> E_NOINTERFACE; version 2 -> E_INVALIDARG */
     IMFMediaType *mt = make_rgb32_type(64, 64);
     CHECK(mt != NULL, "make_rgb32_type");
     hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 1, mt);
     CHECK(hr == E_NOINTERFACE, "D3D11 type on D3D12 manager expected E_NOINTERFACE got 0x%lx", (unsigned long)hr);
 
-    /* Invalid MF_MT_D3D_RESOURCE_VERSION > 1 -> E_INVALIDARG */
     IMFMediaType_SetUINT32(mt, &kMF_MT_D3D_RESOURCE_VERSION, 2);
     hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 1, mt);
     CHECK(hr == E_INVALIDARG, "invalid resource version expected E_INVALIDARG got 0x%lx", (unsigned long)hr);
 
-    /* 2. MF_D3D12_RESOURCE (1) -> S_OK with exact Win11 desc & heap flags 0x44 */
+    /* 2. Failed InitializeSampleAllocator leaves MF_E_NOT_INITIALIZED + 0 leaked resources (Finding #3) */
     IMFMediaType_SetUINT32(mt, &kMF_MT_D3D_RESOURCE_VERSION, 1);
+    dev.fail_after = 2; /* 1st sample succeeds, 2nd fails -> partial rollback */
+    dev.create_count = 0;
+    hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 2, mt);
+    CHECK(hr == E_OUTOFMEMORY, "failed init expected E_OUTOFMEMORY got 0x%lx", (unsigned long)hr);
+    CHECK(g_live_resources == 0, "leaked resources after failed partial init=%ld", (long)g_live_resources);
+    IMFSample *sample = NULL;
+    hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &sample);
+    CHECK(hr == MF_E_NOT_INITIALIZED && sample == NULL,
+          "AllocateSample after failed init expected MF_E_NOT_INITIALIZED got 0x%lx", (unsigned long)hr);
+    dev.fail_after = 0;
+    dev.create_count = 0;
+
+    /* 3. MF_D3D12_RESOURCE (1) -> S_OK + cross-thread GetFreeSampleCount inside CreateCommittedResource (Finding #2) */
+    InterlockedExchange(&g_probe_on_create, 1);
     hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 1, mt);
     CHECK(hr == S_OK, "InitializeSampleAllocator(D3D12) hr=0x%lx", (unsigned long)hr);
+    CHECK(g_probe_create_ok == 1, "cross-thread GetFreeSampleCount inside CreateCommittedResource failed/deadlocked");
     CHECK(dev.create_count == 1, "create_count=%d expected 1", dev.create_count);
     CHECK(dev.last_hp.Type == 1 && dev.last_hp.CPUPageProperty == 0 && dev.last_hp.MemoryPoolPreference == 0,
           "heap_props Type=%u CPU=%u Pool=%u", dev.last_hp.Type, dev.last_hp.CPUPageProperty, dev.last_hp.MemoryPoolPreference);
@@ -309,8 +424,7 @@ int main(void)
     CHECK(dev.last_initial_state == 0 && dev.last_clear == NULL && IsEqualGUID(&dev.last_riid, &kIID_ID3D12Resource),
           "initial_state=%u clear=%p", dev.last_initial_state, dev.last_clear);
 
-    /* 3. AllocateSample + interface / buffer / GetResource / safety checks */
-    IMFSample *sample = NULL;
+    /* 4. AllocateSample + interface / buffer / GetResource / bad-ptr / Lock2D safety checks (Findings #1 & #4) */
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &sample);
     CHECK(hr == S_OK && sample != NULL, "AllocateSample hr=0x%lx", (unsigned long)hr);
 
@@ -342,10 +456,15 @@ int main(void)
           (unsigned long)hr, res ? res->refs : -1L);
     if (res) res_release(res);
 
-    /* NULL IID guard on GetResource */
+    /* NULL and unmapped non-null pointer guards on GetResource (Finding #4) */
     void *bad_res = (void *)0xdeadbeef;
     hr = IMFDXGIBuffer_GetResource(dxgi_buf, NULL, &bad_res);
-    CHECK(hr == E_POINTER && bad_res == NULL, "GetResource(NULL) hr=0x%lx", (unsigned long)hr);
+    CHECK(hr == E_POINTER && bad_res == NULL, "GetResource(NULL riid) hr=0x%lx", (unsigned long)hr);
+    bad_res = (void *)0xdeadbeef;
+    hr = IMFDXGIBuffer_GetResource(dxgi_buf, (REFIID)(uintptr_t)0x1000, &bad_res);
+    CHECK(hr == E_POINTER && bad_res == NULL, "GetResource(unmapped riid) hr=0x%lx", (unsigned long)hr);
+    hr = IMFDXGIBuffer_GetResource(dxgi_buf, &kIID_ID3D12Resource, (void **)(uintptr_t)0x1000);
+    CHECK(hr == E_POINTER, "GetResource(unmapped out) hr=0x%lx", (unsigned long)hr);
 
     UINT sub = 99;
     hr = IMFDXGIBuffer_GetSubresourceIndex(dxgi_buf, &sub);
@@ -382,29 +501,40 @@ int main(void)
     IMFSample_Release(sample);
     CHECK(wait_free_count(alloc_cb, 1) == 1, "free count after releasing initial sample");
 
-    /* 4. Cold on-demand allocation, RT resource/heap flags, overrides & recycling */
+    /* 5. Cold on-demand allocation, RT flags (0x84), failed cold AllocateSample preserving cold_, and off-lock Release (Findings #2 & #3) */
     IMFMediaType_SetUINT32(mt, &kMF_MT_D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 1);
     dev.create_count = 0;
+    /* Re-init releases the previous sample off-lock: verify cross-thread GetFreeSampleCount inside Release! */
+    InterlockedExchange(&g_probe_on_release, 1);
     hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocatorEx(alloc, 1, 3, NULL, mt);
     CHECK(hr == S_OK && dev.create_count == 1, "InitEx(RT) hr=0x%lx cnt=%d", (unsigned long)hr, dev.create_count);
+    CHECK(g_probe_release_ok == 1, "cross-thread GetFreeSampleCount inside Release failed/deadlocked");
     CHECK(dev.last_desc.Flags == 0x1u && dev.last_heap_flags == 0x84u,
           "RT flags=0x%x heap_flags=0x%x", dev.last_desc.Flags, dev.last_heap_flags);
 
     IMFSample *s1 = NULL, *s2 = NULL, *s3 = NULL, *s4 = NULL;
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s1);
     CHECK(hr == S_OK && dev.create_count == 1, "Alloc #1 (warm) hr=0x%lx cnt=%d", (unsigned long)hr, dev.create_count);
+
+    /* Fail cold allocation once -> must preserve cold_ so retry succeeds! */
+    dev.fail_create = TRUE;
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s2);
-    CHECK(hr == S_OK && dev.create_count == 2, "Alloc #2 (cold) hr=0x%lx cnt=%d", (unsigned long)hr, dev.create_count);
+    CHECK(hr == E_OUTOFMEMORY && s2 == NULL, "failed cold Alloc #2 expected OOM got 0x%lx", (unsigned long)hr);
+    dev.fail_create = FALSE;
+
+    hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s2);
+    CHECK(hr == S_OK && s2 != NULL, "retry cold Alloc #2 hr=0x%lx", (unsigned long)hr);
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s3);
-    CHECK(hr == S_OK && dev.create_count == 3, "Alloc #3 (cold) hr=0x%lx cnt=%d", (unsigned long)hr, dev.create_count);
+    CHECK(hr == S_OK && s3 != NULL, "cold Alloc #3 hr=0x%lx", (unsigned long)hr);
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s4);
     CHECK(hr == (HRESULT)0xC00D4A3E && s4 == NULL, "Alloc #4 expected EMPTY got 0x%lx", (unsigned long)hr);
 
-    /* Release s1 -> recycled into free list -> AllocateSample reuses without new resource */
+    int cnt_before_recycle = dev.create_count;
     IMFSample_Release(s1);
     CHECK(wait_free_count(alloc_cb, 1) == 1, "free count after releasing s1");
     hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &s4);
-    CHECK(hr == S_OK && s4 == s1 && dev.create_count == 3, "Alloc recycled hr=0x%lx cnt=%d", (unsigned long)hr, dev.create_count);
+    CHECK(hr == S_OK && s4 == s1 && dev.create_count == cnt_before_recycle,
+          "Alloc recycled hr=0x%lx cnt=%d/%d", (unsigned long)hr, dev.create_count, cnt_before_recycle);
     IMFSample_Release(s4);
     IMFSample_Release(s2);
     IMFSample_Release(s3);
@@ -420,6 +550,100 @@ int main(void)
     CHECK(hr == S_OK && dev.last_hp.Type == 2 && dev.last_heap_flags == 0x1u,
           "Attr override hr=0x%lx type=%u flags=0x%x", (unsigned long)hr, dev.last_hp.Type, dev.last_heap_flags);
     IMFAttributes_Release(attrs);
+
+    /* 6. D3D12 -> SetDirectXManager(NULL) (system memory 2D buffer) -> D3D12 re-init (Finding #6e) */
+    hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc, NULL);
+    CHECK(hr == S_OK && g_live_resources == 0, "SetDirectXManager(NULL) hr=0x%lx live=%ld",
+          (unsigned long)hr, (long)g_live_resources);
+    hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 1, mt);
+    CHECK(hr == S_OK, "Init CPU fallback after SetDirectXManager(NULL) hr=0x%lx", (unsigned long)hr);
+    IMFSample *cpu_s = NULL;
+    hr = IMFVideoSampleAllocatorEx_AllocateSample(alloc, &cpu_s);
+    CHECK(hr == S_OK && cpu_s != NULL, "AllocateSample CPU hr=0x%lx", (unsigned long)hr);
+    IMFMediaBuffer *cpu_b = NULL;
+    hr = IMFSample_GetBufferByIndex(cpu_s, 0, &cpu_b);
+    CHECK(hr == S_OK && cpu_b != NULL, "CPU GetBufferByIndex hr=0x%lx", (unsigned long)hr);
+    void *no_dxgi = NULL;
+    hr = IMFMediaBuffer_QueryInterface(cpu_b, &kIID_IMFDXGIBuffer, &no_dxgi);
+    CHECK(hr == E_NOINTERFACE && no_dxgi == NULL, "CPU buffer should not expose IMFDXGIBuffer hr=0x%lx", (unsigned long)hr);
+    IMFMediaBuffer_Release(cpu_b);
+    IMFSample_Release(cpu_s);
+    CHECK(wait_free_count(alloc_cb, 1) == 1, "CPU sample recycled");
+    hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc, (IUnknown *)mgr);
+    CHECK(hr == S_OK, "re-attach D3D12 manager hr=0x%lx", (unsigned long)hr);
+    hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc, 1, mt);
+    CHECK(hr == S_OK && g_live_resources == 1, "re-init D3D12 hr=0x%lx live=%ld", (unsigned long)hr, (long)g_live_resources);
+
+    /* 7. Short-vtable ID3D12Device (<28 slots) and short-vtable ID3D12Resource (<3 slots) (Finding #1) */
+    {
+        /* Place 3-slot vtable at end of a committed page followed by PAGE_NOACCESS guard page */
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(pages != NULL, "VirtualAlloc guard pages");
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            void **short_dev_vtbl = (void **)(pages + 4096 - 3 * sizeof(void *));
+            short_dev_vtbl[0] = (void *)dev_qi;
+            short_dev_vtbl[1] = (void *)dev_addref;
+            short_dev_vtbl[2] = (void *)dev_release;
+
+            MockDevice short_dev;
+            memset(&short_dev, 0, sizeof(short_dev));
+            short_dev.lpVtbl = short_dev_vtbl;
+            short_dev.refs = 1;
+
+            UINT tok2 = 0;
+            IMFDXGIDeviceManager *mgr2 = NULL;
+            hr = pCreateMgr(&tok2, &mgr2);
+            CHECK(hr == S_OK, "create mgr2 hr=0x%lx", (unsigned long)hr);
+            hr = IMFDXGIDeviceManager_ResetDevice(mgr2, (IUnknown *)&short_dev, tok2);
+            CHECK(hr == S_OK, "ResetDevice(short_dev) hr=0x%lx", (unsigned long)hr);
+
+            IMFVideoSampleAllocatorEx *alloc2 = NULL;
+            hr = pCreateAlloc(&kIID_IMFVideoSampleAllocatorEx, (void **)&alloc2);
+            CHECK(hr == S_OK, "create alloc2 hr=0x%lx", (unsigned long)hr);
+            hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc2, (IUnknown *)mgr2);
+            CHECK(hr == S_OK, "alloc2 SetDirectXManager hr=0x%lx", (unsigned long)hr);
+            hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc2, 1, mt);
+            CHECK(hr == E_INVALIDARG, "short-vtable ID3D12Device expected E_INVALIDARG got 0x%lx", (unsigned long)hr);
+            /* Detach and release mgr2 while short_dev_vtbl is still intact */
+            hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc2, (IUnknown *)mgr);
+            CHECK(hr == S_OK, "alloc2 SetDirectXManager(mgr) hr=0x%lx", (unsigned long)hr);
+            IMFDXGIDeviceManager_Release(mgr2);
+            CHECK(short_dev.refs == 1, "short_dev refs=%ld", (long)short_dev.refs);
+
+            /* Short-vtable ID3D12Resource (only 2 slots readable before guard page) */
+            void **short_res_vtbl = (void **)(pages + 4096 - 2 * sizeof(void *));
+            short_res_vtbl[0] = (void *)res_qi;
+            short_res_vtbl[1] = (void *)res_addref;
+            MockResource short_res;
+            memset(&short_res, 0, sizeof(short_res));
+            short_res.lpVtbl = short_res_vtbl;
+            short_res.refs = 1;
+
+            dev.bad_res_override = &short_res;
+            hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc2, 1, mt);
+            CHECK(hr == E_NOINTERFACE, "short-vtable ID3D12Resource expected E_NOINTERFACE got 0x%lx", (unsigned long)hr);
+            dev.bad_res_override = NULL;
+
+            /* Custom IMFDXGIDeviceManager returning S_OK with NULL *device (Finding #5) */
+            NullDevMgr nm;
+            memset(&nm, 0, sizeof(nm));
+            nm.lpVtbl = g_nm_vtbl;
+            nm.refs = 1;
+            hr = IMFVideoSampleAllocatorEx_SetDirectXManager(alloc2, (IUnknown *)&nm);
+            CHECK(hr == S_OK, "alloc2 SetDirectXManager(NullDevMgr) hr=0x%lx", (unsigned long)hr);
+            hr = IMFVideoSampleAllocatorEx_InitializeSampleAllocator(alloc2, 1, mt);
+            CHECK(hr == E_NOINTERFACE, "NullDevMgr expected E_NOINTERFACE got 0x%lx", (unsigned long)hr);
+            CHECK(nm.opens == 1 && nm.locks == 1 && nm.unlocks == 1 && nm.closes == 1,
+                  "NullDevMgr open=%ld lock=%ld unlock=%ld close=%ld",
+                  (long)nm.opens, (long)nm.locks, (long)nm.unlocks, (long)nm.closes);
+
+            IMFVideoSampleAllocatorEx_Release(alloc2);
+            CHECK(nm.refs == 1, "NullDevMgr refs=%ld", (long)nm.refs);
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
 
     IMFVideoSampleAllocatorEx_UninitializeSampleAllocator(alloc);
 

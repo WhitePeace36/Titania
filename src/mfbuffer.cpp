@@ -9,6 +9,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include <deque>
 #include <vector>
@@ -22,7 +23,6 @@ TT_GUID(IID_IMFVideoSampleAllocatorEx, 0x545b3a48, 0x3283, 0x4f62, 0x86, 0x6f, 0
 TT_GUID(IID_IMFVideoSampleAllocatorCallback, 0x992388b4, 0x3372, 0x4f67, 0x8b, 0x6f, 0xc8, 0x4c, 0x07, 0x1f, 0x47, 0x51);
 TT_GUID(MF_SA_BUFFERS_PER_SAMPLE, 0x873c5171, 0x1e3d, 0x4e25, 0x98, 0x8d, 0xb4, 0x33, 0xce, 0x04, 0x19, 0x83);
 TT_GUID(MF_SA_D3D11_USAGE, 0xe85fe442, 0x2ca3, 0x486e, 0xa9, 0xc7, 0x10, 0x9d, 0xda, 0x60, 0x98, 0x80);
-TT_GUID(IID_ID3D12Resource_, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad);
 TT_GUID(MF_MT_D3D_RESOURCE_VERSION, 0x174f1e85, 0xfe26, 0x453d, 0xb5, 0x2e, 0x5b, 0xdd, 0x4e, 0x55, 0xb9, 0x44);
 TT_GUID(MF_MT_D3D12_TEXTURE_LAYOUT, 0x97c85caa, 0x0beb, 0x4ee1, 0x97, 0x15, 0xf2, 0x2f, 0xad, 0x8c, 0x10, 0xf5);
 TT_GUID(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0xeeac2585, 0x3430, 0x498c, 0x84, 0xa2, 0x77, 0xb1, 0xbb, 0xa5, 0x70, 0xf6);
@@ -34,8 +34,6 @@ TT_GUID(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, 0x0a4940b2, 0xcfd6,
 TT_GUID(MF_SA_D3D12_HEAP_FLAGS, 0x496b3266, 0xd28f, 0x4f8c, 0x93, 0xa7, 0x4a, 0x59, 0x6b, 0x1a, 0x31, 0xa1);
 TT_GUID(MF_SA_D3D12_HEAP_TYPE, 0x56f26a76, 0xbbc1, 0x4ce0, 0xbb, 0x11, 0xe2, 0x23, 0x68, 0xd8, 0x74, 0xed);
 constexpr HRESULT MF_E_SAMPLEALLOCATOR_EMPTY = (HRESULT)0xC00D4A3E;
-
-extern HRESULT tt_mf_create_d3d12_buffer(tt::IUnknown *resource, UINT sub, UINT w, UINT h, UINT format, IMFMediaBuffer_ **out);
 
 struct D3D12_HEAP_PROPERTIES_ { UINT Type, CPUPageProperty, MemoryPoolPreference, CreationNodeMask, VisibleNodeMask; };
 struct D3D12_RESOURCE_DESC_ {
@@ -467,56 +465,70 @@ public:
     tt_mf_ifaces::ComRef<IMFVideoSampleAllocatorNotify_> *notify_ = nullptr;
     IMFMediaType_ *type_ = nullptr;
     IMFAttributes_ *attrs_ = nullptr;
-    UINT width_ = 0, height_ = 0;
-    DWORD code_ = 0;
-    UINT buffers_ = 1, usage_ = D3D11_USAGE_DEFAULT_, bind_ = 0;
-    bool d3d12_ = false;
-    UINT d3d12_flags_ = 0, d3d12_layout_ = 0, d3d12_heap_type_ = 1 /* D3D12_HEAP_TYPE_DEFAULT */, d3d12_heap_flags_ = 0;
+    struct Config {
+        UINT width = 0, height = 0;
+        DWORD code = 0;
+        UINT buffers = 1, usage = D3D11_USAGE_DEFAULT_, bind = 0;
+        bool d3d12 = false;
+        UINT d3d12_flags = 0, d3d12_layout = 0, d3d12_heap_type = 1 /* D3D12_HEAP_TYPE_DEFAULT */, d3d12_heap_flags = 0;
+    };
+    Config cfg_;
+    uint64_t init_gen_ = 0;
     std::deque<IMFSample_ *> free_;             /* free_ holds a reference, used_ does not */
     std::vector<IMFSample_ *> used_;
     DWORD cold_ = 0;                            /* samples still to create on demand */
 
     explicit Allocator(bool ex) : ex_(ex) {}
-    ~Allocator() { release_samples(); if (type_) type_->Release(); if (attrs_) attrs_->Release(); if (dxgi_) dxgi_->drop(); if (notify_) notify_->drop(); pthread_mutex_destroy(&lock_); }
-    void release_samples()
+    ~Allocator()
     {
         for (auto *s : free_) s->Release();
         free_.clear(); used_.clear(); cold_ = 0;
+        if (type_) type_->Release();
+        if (attrs_) attrs_->Release();
+        if (dxgi_) dxgi_->drop();
+        if (notify_) notify_->drop();
+        pthread_mutex_destroy(&lock_);
     }
-    HRESULT make_buffer(void *device, IMFMediaBuffer_ **out)
+    static HRESULT make_buffer(const Config &cfg, void *device, IMFMediaBuffer_ **out)
     {
-        if (!device) return tt_mf_create_2d_buffer(width_, height_, code_, false, out);
-        UINT fmt = dxgi_format(code_);
-        if (d3d12_) {
-            D3D12_HEAP_PROPERTIES_ hp = { d3d12_heap_type_, 0, 0, 0, 0 };
-            D3D12_RESOURCE_DESC_ rd = { 3 /* TEXTURE2D */, 0, width_, height_, 1, 1, fmt, 1, 0, d3d12_layout_, d3d12_flags_ };
+        if (!device) return tt_mf_create_2d_buffer(cfg.width, cfg.height, cfg.code, false, out);
+        UINT fmt = dxgi_format(cfg.code);
+        if (cfg.d3d12) {
+            if (!tt_probe_com_iface(device, 28, true)) return E_INVALIDARG;
+            D3D12_HEAP_PROPERTIES_ hp = { cfg.d3d12_heap_type, 0, 0, 0, 0 };
+            D3D12_RESOURCE_DESC_ rd = { 3 /* TEXTURE2D */, 0, cfg.width, cfg.height, 1, 1, fmt, 1, 0, cfg.d3d12_layout, cfg.d3d12_flags };
             void *res = nullptr;
+            HRESULT hr;
             /* ID3D12Device::CreateCommittedResource = slot 27 */
-            HRESULT hr = tt_d3d::call<HRESULT>(device, 27, &hp, d3d12_heap_flags_, &rd, (UINT)0 /* COMMON */,
-                                               (const void *)nullptr, &IID_ID3D12Resource_, &res);
+            { tt::AppCall app; hr = tt_d3d::call<HRESULT>(device, 27, &hp, cfg.d3d12_heap_flags, &rd, (UINT)0 /* COMMON */,
+                                                          (const void *)nullptr, &IID_ID3D12Resource, &res); }
             if (hr < 0 || !res) return hr < 0 ? hr : E_FAIL;
-            hr = tt_mf_create_d3d12_buffer((tt::IUnknown *)res, 0, width_, height_, fmt, out);
-            tt_d3d::unk(res)->Release();
+            if (!tt_probe_com_iface(res, 3, true)) return E_NOINTERFACE;
+            hr = tt_mf_create_d3d12_buffer((tt::IUnknown *)res, 0, cfg.width, cfg.height, fmt, out);
+            { tt::AppCall app; tt_d3d::unk(res)->Release(); }
             return hr;
         }
-        D3D11_TEXTURE2D_DESC_ d = { width_, height_, 1, 1, fmt, 1, 0, usage_, bind_, 0, 0 };
-        if (usage_ == D3D11_USAGE_DYNAMIC_) d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE_;
-        else if (usage_ == D3D11_USAGE_STAGING_) d.CPUAccessFlags = D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_;
+        if (!tt_probe_com_iface(device, 6, true)) return E_INVALIDARG;
+        D3D11_TEXTURE2D_DESC_ d = { cfg.width, cfg.height, 1, 1, fmt, 1, 0, cfg.usage, cfg.bind, 0, 0 };
+        if (cfg.usage == D3D11_USAGE_DYNAMIC_) d.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE_;
+        else if (cfg.usage == D3D11_USAGE_STAGING_) d.CPUAccessFlags = D3D11_CPU_ACCESS_READ_ | D3D11_CPU_ACCESS_WRITE_;
         void *tex = nullptr;
-        HRESULT hr = tt_d3d::create_tex2d(device, &d, &tex);
-        if (hr < 0) return hr;
+        HRESULT hr;
+        { tt::AppCall app; hr = tt_d3d::create_tex2d(device, &d, &tex); }
+        if (hr < 0 || !tex) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(tex, 3, true)) return E_NOINTERFACE;
         hr = tt_mf_create_dxgi_buffer((tt::IUnknown *)tex, 0, false, out);
-        tt_d3d::unk(tex)->Release();
+        { tt::AppCall app; tt_d3d::unk(tex)->Release(); }
         return hr;
     }
-    HRESULT make_sample(void *device, IMFSample_ **out)
+    static HRESULT make_sample(const Config &cfg, void *device, IMFSample_ **out)
     {
         IMFSample_ *s;
         HRESULT hr = tt_mf_create_tracked_sample(&s);
         if (hr < 0) return hr;
-        for (UINT i = 0; i < buffers_ && hr >= 0; i++) {
+        for (UINT i = 0; i < cfg.buffers && hr >= 0; i++) {
             IMFMediaBuffer_ *b = nullptr;
-            if ((hr = make_buffer(device, &b)) >= 0) { s->AddBuffer(b); b->Release(); }
+            if ((hr = make_buffer(cfg, device, &b)) >= 0) { s->AddBuffer(b); b->Release(); }
         }
         if (hr < 0) { s->Release(); return hr; }
         *out = s;
@@ -527,20 +539,23 @@ public:
     {
         *h = nullptr; *device = nullptr;
         if (!m) return S_OK;
-        HRESULT hr = m->OpenDeviceHandle(h);
+        if (!tt_probe_com_iface(m, 10, true)) return E_INVALIDARG;
+        HRESULT hr;
+        { tt::AppCall app; hr = m->OpenDeviceHandle(h); }
         if (hr < 0) return hr;
-        if ((hr = m->LockDevice(*h, d3d12 ? IID_ID3D12Device : IID_ID3D11Device, device, TRUE)) < 0) {
-            m->CloseDeviceHandle(*h);
+        { tt::AppCall app; hr = m->LockDevice(*h, d3d12 ? IID_ID3D12Device : IID_ID3D11Device, device, TRUE); }
+        if (hr < 0 || !*device) {
+            { tt::AppCall app; if (hr >= 0) m->UnlockDevice(*h, FALSE); m->CloseDeviceHandle(*h); }
             *h = nullptr;
+            return hr < 0 ? hr : E_NOINTERFACE;
         }
-        return hr;
+        return S_OK;
     }
     static void unlock_device(IMFDXGIDeviceManager_ *m, HANDLE h, void *device)
     {
         if (!h) return;
-        if (device) tt_d3d::unk(device)->Release();
-        m->UnlockDevice(h, FALSE);
-        m->CloseDeviceHandle(h);
+        if (device && tt_probe_com_iface(device, 3, true)) { tt::AppCall app; tt_d3d::unk(device)->Release(); }
+        if (m && tt_probe_com_iface(m, 10, true)) { tt::AppCall app; m->UnlockDevice(h, FALSE); m->CloseDeviceHandle(h); }
     }
     /* Locks lock_, with the current manager's device locked first when `need()` (evaluated under
      * lock_) says samples are to be made: device, then lock_, as an application holding the device
@@ -596,13 +611,19 @@ public:
             attrs->GetUINT32(MF_SA_D3D11_USAGE, &usage);
         }
         if (usage == D3D11_USAGE_IMMUTABLE_ || usage > D3D11_USAGE_STAGING_) return E_INVALIDARG;
-        UINT d3d12_flags = 0, d3d12_layout = 0, d3d12_heap_type = 1 /* DEFAULT */, d3d12_heap_flags = 0;
+        Config cfg;
+        cfg.width = (UINT)(size >> 32); cfg.height = (UINT)size; cfg.code = sub.d1;
+        cfg.buffers = buffers ? buffers : 1; cfg.usage = usage; cfg.d3d12 = want_d3d12;
+        bool rgb = sub.d1 == 21 || sub.d1 == 22;
+        if (usage == D3D11_USAGE_DEFAULT_) cfg.bind = rgb ? D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_ : 0;
+        else if (usage == D3D11_USAGE_DYNAMIC_) cfg.bind = D3D11_BIND_SHADER_RESOURCE_;
+        if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &cfg.bind);
         if (want_d3d12) {
             UINT v = 0;
-            if (type->GetUINT32(MF_MT_D3D12_TEXTURE_LAYOUT, &v) >= 0) d3d12_layout = v;
+            if (type->GetUINT32(MF_MT_D3D12_TEXTURE_LAYOUT, &v) >= 0) cfg.d3d12_layout = v;
             auto flag_bit = [&](const GUID &g, UINT bit) {
                 UINT fv = 0;
-                if (type->GetUINT32(g, &fv) >= 0 && fv) d3d12_flags |= bit;
+                if (type->GetUINT32(g, &fv) >= 0 && fv) cfg.d3d12_flags |= bit;
             };
             flag_bit(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, 0x1);
             flag_bit(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, 0x2);
@@ -611,58 +632,70 @@ public:
             flag_bit(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER, 0x10);
             flag_bit(MF_MT_D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS, 0x20);
             /* Match Win11 implicit heap deny flags for committed Texture2D samples. */
-            d3d12_heap_flags = (d3d12_flags & 0x3u) ? 0x84u /* ALLOW_ONLY_RT_DS_TEXTURES */
-                                                    : 0x44u /* ALLOW_ONLY_NON_RT_DS_TEXTURES */;
+            cfg.d3d12_heap_flags = (cfg.d3d12_flags & 0x3u) ? 0x84u /* ALLOW_ONLY_RT_DS_TEXTURES */
+                                                            : 0x44u /* ALLOW_ONLY_NON_RT_DS_TEXTURES */;
             if (attrs) {
-                if (attrs->GetUINT32(MF_SA_D3D12_HEAP_TYPE, &v) >= 0) d3d12_heap_type = v;
-                if (attrs->GetUINT32(MF_SA_D3D12_HEAP_FLAGS, &v) >= 0) d3d12_heap_flags = v;
+                if (attrs->GetUINT32(MF_SA_D3D12_HEAP_TYPE, &v) >= 0) cfg.d3d12_heap_type = v;
+                if (attrs->GetUINT32(MF_SA_D3D12_HEAP_FLAGS, &v) >= 0) cfg.d3d12_heap_flags = v;
             }
         }
-        IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
-        if ((hr = lock_all([&] { return initial > 0; }, [&] { return want_d3d12; }, &m, &h, &dev)) < 0) return hr;
-        IMFAttributes_ *drop_attrs = nullptr;
-        IMFMediaType_ *drop_type = nullptr;
-        hr = init_locked(initial, max, sub, size, usage, buffers, want_d3d12, d3d12_flags, d3d12_layout,
-                         d3d12_heap_type, d3d12_heap_flags, attrs, type, dev, &drop_attrs, &drop_type);
-        unlock_all(m, h, dev);
-        if (drop_type) drop_type->Release();
-        if (drop_attrs) drop_attrs->Release();
-        return hr;
-    }
-    HRESULT init_locked(DWORD initial, DWORD max, const GUID &sub, ULONGLONG size, UINT usage, UINT buffers,
-                        bool want_d3d12, UINT d3d12_flags, UINT d3d12_layout, UINT d3d12_heap_type, UINT d3d12_heap_flags,
-                        IMFAttributes_ *attrs, IMFMediaType_ *type, void *dev, IMFAttributes_ **drop_attrs, IMFMediaType_ **drop_type)
-    {
-        HRESULT hr = S_OK;
-        UINT bind = 0;
-        bool yuv;
-        if (dxgi_ ? !dxgi_format(sub.d1) : !tt_mf_video_stride(sub.d1, (UINT)(size >> 32), &yuv)) return MF_E_INVALIDMEDIATYPE;
-        bool rgb = sub.d1 == 21 || sub.d1 == 22;
-        if (usage == D3D11_USAGE_DEFAULT_) bind = rgb ? D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_ : 0;
-        else if (usage == D3D11_USAGE_DYNAMIC_) bind = D3D11_BIND_SHADER_RESOURCE_;
-        if (attrs) attrs->GetUINT32(MF_SA_D3D11_BINDFLAGS, &bind);
-        release_samples();
-        if (type_ != type) {
-            *drop_type = type_;
-            type_ = type;
-            if (type_) type_->AddRef();
+        for (;;) {
+            IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
+            if ((hr = lock_all([&] { return initial > 0; }, [&] { return want_d3d12; }, &m, &h, &dev)) < 0) return hr;
+            bool yuv;
+            if (dxgi_ ? !dxgi_format(sub.d1) : !tt_mf_video_stride(sub.d1, cfg.width, &yuv)) {
+                unlock_all(m, h, dev);
+                return MF_E_INVALIDMEDIATYPE;
+            }
+            /* Drop lock_ (keeping the DXGI device lock) while invoking guest Create* COM calls. */
+            pthread_mutex_unlock(&lock_);
+            std::deque<IMFSample_ *> built;
+            hr = S_OK;
+            for (DWORD i = 0; i < initial && hr >= 0; i++) {
+                IMFSample_ *s = nullptr;
+                if ((hr = make_sample(cfg, dev, &s)) >= 0) built.push_back(s);
+            }
+            if (hr < 0) {
+                unlock_device(m, h, dev);
+                if (m) m->Release();
+                for (auto *s : built) s->Release();
+                return hr;
+            }
+            /* Pre-AddRef type/attrs off-lock so the commit block holds lock_ with zero COM calls. */
+            if (type) type->AddRef();
+            if (attrs) attrs->AddRef();
+            std::deque<IMFSample_ *> old_free;
+            IMFAttributes_ *drop_attrs = attrs;
+            IMFMediaType_ *drop_type = type;
+            bool committed = false;
+            {
+                tt::ScopedLock l(lock_);
+                IMFDXGIDeviceManager_ *cur = dxgi_ ? dxgi_->ptr : nullptr;
+                if (cur == m) {
+                    old_free.swap(free_);
+                    free_.swap(built);
+                    used_.clear();
+                    cold_ = max - initial;
+                    drop_type = type_;
+                    type_ = type;
+                    drop_attrs = attrs_;
+                    attrs_ = attrs;
+                    cfg_ = cfg;
+                    init_gen_++;
+                    committed = true;
+                }
+            }
+            unlock_device(m, h, dev);
+            if (m) m->Release();
+            if (drop_type) drop_type->Release();
+            if (drop_attrs) drop_attrs->Release();
+            if (!committed) {
+                for (auto *s : built) s->Release();
+                continue;
+            }
+            for (auto *s : old_free) s->Release();
+            return S_OK;
         }
-        if (attrs_ != attrs) {
-            *drop_attrs = attrs_;
-            attrs_ = attrs;
-            if (attrs_) attrs_->AddRef();
-        }
-        width_ = (UINT)(size >> 32); height_ = (UINT)size; code_ = sub.d1;
-        buffers_ = buffers ? buffers : 1; usage_ = usage; bind_ = bind;
-        d3d12_ = want_d3d12; d3d12_flags_ = d3d12_flags; d3d12_layout_ = d3d12_layout;
-        d3d12_heap_type_ = d3d12_heap_type; d3d12_heap_flags_ = d3d12_heap_flags;
-        for (DWORD i = 0; i < initial && hr >= 0; i++) {
-            IMFSample_ *s;
-            if ((hr = make_sample(dev, &s)) >= 0) free_.push_back(s);
-        }
-        if (hr < 0) { release_samples(); return hr; }
-        cold_ = max - initial;
-        return S_OK;
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -679,21 +712,34 @@ public:
     {
         IMFDXGIDeviceManager_ *m = nullptr;
         if (manager) {
-            HRESULT hr = manager->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&m);
+            if (!tt_probe_com_iface(manager, 3, true)) return E_INVALIDARG;
+            HRESULT hr;
+            { tt::AppCall app; hr = manager->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&m); }
             if (hr < 0) return hr;   /* Direct3D 9 device managers: Titania has none */
+            if (!m || !tt_probe_com_iface(m, 10, true)) {
+                if (m && tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); }
+                return E_NOINTERFACE;
+            }
         }
         tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *next_dxgi = nullptr;
         if (m) {
             next_dxgi = new (std::nothrow) tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_>(m, false);
-            if (!next_dxgi) { m->Release(); return E_OUTOFMEMORY; }
+            if (!next_dxgi) { if (tt_probe_com_iface(m, 3, true)) { tt::AppCall app; m->Release(); } return E_OUTOFMEMORY; }
         }
         tt_mf_ifaces::ComRef<IMFDXGIDeviceManager_> *old_dxgi = nullptr;
+        std::deque<IMFSample_ *> old_free;
         {
             tt::ScopedLock l(lock_);
-            if (m != (dxgi_ ? dxgi_->ptr : nullptr)) release_samples();   /* the samples hold the old device's textures */
+            if (m != (dxgi_ ? dxgi_->ptr : nullptr)) {
+                old_free.swap(free_);
+                used_.clear();
+                cold_ = 0;
+                init_gen_++;
+            }
             old_dxgi = dxgi_;
             dxgi_ = next_dxgi;
         }
+        for (auto *s : old_free) s->Release();
         if (old_dxgi) old_dxgi->drop();
         return S_OK;
     }
@@ -708,6 +754,7 @@ public:
             pruned.swap(free_);
             used_.clear();
             cold_ = 0;
+            init_gen_++;
             old_type = type_;
             type_ = nullptr;
             old_attrs = attrs_;
@@ -746,36 +793,63 @@ public:
         return init(initial, max, attrs, type);
     }
     /* the sample is the application's until its last Release: then it returns to the free list */
-    HRESULT WINAPI AllocateSample(IMFSample_ **out) override
+    HRESULT track_and_issue_locked(IMFSample_ *s, IMFSample_ **out)
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
-        HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, [&] { return d3d12_; }, &m, &h, &dev);
-        if (hr < 0) return hr;
-        hr = allocate_locked(dev, out);
-        unlock_all(m, h, dev);
-        return hr;
-    }
-    HRESULT allocate_locked(void *dev, IMFSample_ **out)
-    {
-        if (!type_) return MF_E_NOT_INITIALIZED;
-        IMFSample_ *s = nullptr;
-        HRESULT hr;
-        if (!free_.empty()) { s = free_.front(); free_.pop_front(); }
-        else if (!cold_) return MF_E_SAMPLEALLOCATOR_EMPTY;
-        else {
-            if ((hr = make_sample(dev, &s)) < 0) return hr;
-            cold_--;
-        }
-        IMFTrackedSample_ *t;
+        IMFTrackedSample_ *t = nullptr;
         s->QueryInterface(IID_IMFTrackedSample, (void **)&t);
-        hr = t->SetAllocator(&tracking_, nullptr);
+        HRESULT hr = t->SetAllocator(&tracking_, nullptr);
         t->Release();
         if (hr < 0) { free_.push_front(s); return hr; }
         used_.push_back(s);
         *out = s;   /* the free list's reference */
         return S_OK;
+    }
+    HRESULT WINAPI AllocateSample(IMFSample_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        for (;;) {
+            IMFDXGIDeviceManager_ *m; HANDLE h; void *dev;
+            HRESULT hr = lock_all([&] { return type_ && free_.empty() && cold_; }, [&] { return cfg_.d3d12; }, &m, &h, &dev);
+            if (hr < 0) return hr;
+            if (!type_) { unlock_all(m, h, dev); return MF_E_NOT_INITIALIZED; }
+            IMFSample_ *s = nullptr;
+            if (!free_.empty()) {
+                s = free_.front();
+                free_.pop_front();
+                hr = track_and_issue_locked(s, out);
+                unlock_all(m, h, dev);
+                return hr;
+            }
+            if (!cold_) { unlock_all(m, h, dev); return MF_E_SAMPLEALLOCATOR_EMPTY; }
+            /* Reserve a cold slot, snapshot config+generation, and drop lock_ during guest COM calls. */
+            cold_--;
+            Config cfg = cfg_;
+            uint64_t gen = init_gen_;
+            pthread_mutex_unlock(&lock_);
+            hr = make_sample(cfg, dev, &s);
+            bool retry = false;
+            bool stale = false;
+            {
+                tt::ScopedLock l(lock_);
+                if (hr < 0) {
+                    if (init_gen_ == gen) cold_++;
+                } else if (init_gen_ != gen || !type_) {
+                    stale = true;
+                    retry = (init_gen_ != gen);
+                } else {
+                    hr = track_and_issue_locked(s, out);
+                }
+            }
+            unlock_device(m, h, dev);
+            if (m) m->Release();
+            if (stale) {
+                s->Release();
+                if (retry) continue;
+                return MF_E_NOT_INITIALIZED;
+            }
+            return hr;
+        }
     }
 };
 
