@@ -6,6 +6,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <winspool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -113,9 +114,66 @@ static void test_prntvpt_thread_affinity(void)
     CHECK(pOpen(def_name, 2, &hbad) == (HRESULT)0x80040001u && hbad == NULL, "PTOpenProvider ver=2 failed");
 }
 
+static void test_enum_display_settings_dmsize(void)
+{
+    const size_t wend = offsetof(DEVMODEW, dmICMMethod);
+    const size_t aend = offsetof(DEVMODEA, dmICMMethod);
+    const size_t wf_off = offsetof(DEVMODEW, dmFields);
+    const size_t af_off = offsetof(DEVMODEA, dmFields);
+
+    /* Non-Ex EnumDisplaySettingsW/A ignore input dmSize (even dmSize=1) and write disp_sz */
+    DEVMODEW dmw;
+    memset(&dmw, 0xAB, sizeof dmw);
+    dmw.dmSize = 1;
+    dmw.dmDriverExtra = 0xCCCC;
+    CHECK(EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dmw), "EnumDisplaySettingsW(dmSize=1) failed");
+    CHECK(dmw.dmSize == wend && dmw.dmDriverExtra == 0 && dmw.dmSpecVersion == DM_SPECVERSION,
+          "EnumDisplaySettingsW(dmSize=1): dmSize=%u extra=%u spec=%#x", dmw.dmSize, dmw.dmDriverExtra, dmw.dmSpecVersion);
+    CHECK(dmw.dmPelsWidth > 0 && dmw.dmPelsWidth != 0xABABABABu && dmw.dmBitsPerPel == 32,
+          "EnumDisplaySettingsW(dmSize=1): w=%lu bpp=%lu", dmw.dmPelsWidth, dmw.dmBitsPerPel);
+    CHECK(((BYTE *)&dmw)[wend] == 0xAB, "EnumDisplaySettingsW wrote past dmICMMethod");
+
+    DEVMODEA dma;
+    memset(&dma, 0xAB, sizeof dma);
+    dma.dmSize = 1;
+    dma.dmDriverExtra = 0xCCCC;
+    CHECK(EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dma), "EnumDisplaySettingsA(dmSize=1) failed");
+    CHECK(dma.dmSize == aend && dma.dmDriverExtra == 0 && dma.dmSpecVersion == DM_SPECVERSION,
+          "EnumDisplaySettingsA(dmSize=1): dmSize=%u extra=%u spec=%#x", dma.dmSize, dma.dmDriverExtra, dma.dmSpecVersion);
+    CHECK(dma.dmPelsWidth > 0 && dma.dmPelsWidth != 0xABABABABu && dma.dmBitsPerPel == 32,
+          "EnumDisplaySettingsA(dmSize=1): w=%lu bpp=%lu", dma.dmPelsWidth, dma.dmBitsPerPel);
+    CHECK(((BYTE *)&dma)[aend] == 0xAB, "EnumDisplaySettingsA wrote past dmICMMethod");
+
+    /* Ex forms still clamp to caller's small dmSize (user32:sysparams parity) */
+    memset(&dmw, 0, sizeof dmw);
+    dmw.dmSize = (WORD)wf_off;
+    CHECK(EnumDisplaySettingsExW(NULL, ENUM_CURRENT_SETTINGS, &dmw, 0), "EnumDisplaySettingsExW(wf_off) failed");
+    CHECK(dmw.dmSize == wf_off && dmw.dmFields == 0 && dmw.dmPelsWidth == 0,
+          "EnumDisplaySettingsExW(wf_off): dmSize=%u fields=%#lx w=%lu", dmw.dmSize, dmw.dmFields, dmw.dmPelsWidth);
+
+    memset(&dmw, 0, sizeof dmw);
+    dmw.dmSize = (WORD)(wf_off + 1);
+    CHECK(EnumDisplaySettingsExW(NULL, ENUM_CURRENT_SETTINGS, &dmw, 0), "EnumDisplaySettingsExW(wf_off+1) failed");
+    CHECK(dmw.dmSize == wf_off + 1 && dmw.dmPelsWidth == 0,
+          "EnumDisplaySettingsExW(wf_off+1): dmSize=%u w=%lu", dmw.dmSize, dmw.dmPelsWidth);
+
+    memset(&dma, 0, sizeof dma);
+    dma.dmSize = (WORD)af_off;
+    CHECK(EnumDisplaySettingsExA(NULL, ENUM_CURRENT_SETTINGS, &dma, 0), "EnumDisplaySettingsExA(af_off) failed");
+    CHECK(dma.dmSize == af_off && dma.dmFields == 0 && dma.dmPelsWidth == 0,
+          "EnumDisplaySettingsExA(af_off): dmSize=%u fields=%#lx w=%lu", dma.dmSize, dma.dmFields, dma.dmPelsWidth);
+
+    memset(&dma, 0, sizeof dma);
+    dma.dmSize = (WORD)(af_off + 1);
+    CHECK(EnumDisplaySettingsExA(NULL, ENUM_CURRENT_SETTINGS, &dma, 0), "EnumDisplaySettingsExA(af_off+1) failed");
+    CHECK(dma.dmSize == af_off + 1 && dma.dmPelsWidth == 0,
+          "EnumDisplaySettingsExA(af_off+1): dmSize=%u w=%lu", dma.dmSize, dma.dmPelsWidth);
+}
+
 int main(void)
 {
     test_prntvpt_thread_affinity();
+    test_enum_display_settings_dmsize();
     printf("%d checks, %d failures\n", g_checks, g_fails);
     if (!g_fails) printf("TEST_P2_I386_URLMON_SHELL_1440 OK\n");
     return g_fails != 0;
