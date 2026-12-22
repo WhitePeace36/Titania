@@ -73,7 +73,9 @@ typedef UINT (WINAPI *pfn_MsiOpenDatabaseW)(LPCWSTR, LPCWSTR, DWORD *);
 typedef UINT (WINAPI *pfn_MsiDatabaseOpenViewW)(DWORD, LPCWSTR, DWORD *);
 typedef UINT (WINAPI *pfn_MsiViewExecute)(DWORD, DWORD);
 typedef UINT (WINAPI *pfn_MsiDatabaseCommit)(DWORD);
+typedef UINT (WINAPI *pfn_MsiGetSummaryInformationW)(DWORD, LPCWSTR, UINT, DWORD *);
 typedef UINT (WINAPI *pfn_MsiCloseHandle)(DWORD);
+typedef HRESULT (WINAPI *pfn_StgCreateDocfile)(LPCWSTR, DWORD, DWORD, void **);
 
 static void test_winhttp_parity(void)
 {
@@ -360,9 +362,10 @@ static void test_msi_open_sharing_parity(void)
     pfn_MsiDatabaseOpenViewW pView = (pfn_MsiDatabaseOpenViewW)(void *)GetProcAddress(m, "MsiDatabaseOpenViewW");
     pfn_MsiViewExecute pExec = (pfn_MsiViewExecute)(void *)GetProcAddress(m, "MsiViewExecute");
     pfn_MsiDatabaseCommit pCommit = (pfn_MsiDatabaseCommit)(void *)GetProcAddress(m, "MsiDatabaseCommit");
+    pfn_MsiGetSummaryInformationW pSumInfo = (pfn_MsiGetSummaryInformationW)(void *)GetProcAddress(m, "MsiGetSummaryInformationW");
     pfn_MsiCloseHandle pClose = (pfn_MsiCloseHandle)(void *)GetProcAddress(m, "MsiCloseHandle");
-    CHECK(pOpen && pView && pExec && pCommit && pClose, "msi exports missing");
-    if (!pOpen || !pView || !pExec || !pCommit || !pClose) return;
+    CHECK(pOpen && pView && pExec && pCommit && pSumInfo && pClose, "msi exports missing");
+    if (!pOpen || !pView || !pExec || !pCommit || !pSumInfo || !pClose) return;
 
     WCHAR tmp[MAX_PATH], dbp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
@@ -387,12 +390,97 @@ static void test_msi_open_sharing_parity(void)
         CHECK(r == ERROR_OPEN_FAILED && hdb2 == 0,
               "MsiOpenDatabaseW(TRANSACT) while view open: r=%u h=%lu (want 110)", r, (unsigned long)hdb2);
 
+        /* MsiGetSummaryInformationW(0, locked_path, ...) must respect sharing lock (ERROR_OPEN_FAILED) */
+        DWORD hsi = 0x1234;
+        UINT rs0 = pSumInfo(0, dbp, 0, &hsi);
+        CHECK(rs0 == ERROR_OPEN_FAILED && hsi == 0,
+              "MsiGetSummaryInformationW(0, locked, 0) r=%u h=%lu (want 110)", rs0, (unsigned long)hsi);
+        hsi = 0x1234;
+        UINT rs1 = pSumInfo(0, dbp, 1, &hsi);
+        CHECK(rs1 == ERROR_OPEN_FAILED && hsi == 0,
+              "MsiGetSummaryInformationW(0, locked, 1) r=%u h=%lu (want 110)", rs1, (unsigned long)hsi);
+
         if (hv) pClose(hv);
         CHECK(pOpen(dbp, (LPCWSTR)(ULONG_PTR)1 /* TRANSACT */, &hdb2) == ERROR_SUCCESS && hdb2 != 0,
               "MsiOpenDatabaseW(TRANSACT) after view close failed");
         if (hdb2) pClose(hdb2);
+        hsi = 0;
+        CHECK(pSumInfo(0, dbp, 0, &hsi) == ERROR_SUCCESS && hsi != 0,
+              "MsiGetSummaryInformationW(0, unlocked, 0) failed");
+        if (hsi) pClose(hsi);
     }
     DeleteFileW(dbp);
+
+    /* Bare relative CREATE path must lock canonical path before & after file creation */
+    WCHAR old_cwd[MAX_PATH], rel_name[64];
+    DWORD old_len = GetCurrentDirectoryW(MAX_PATH, old_cwd);
+    wsprintfW(rel_name, L"msi_rel_1440_%lu.msi", (unsigned long)GetCurrentProcessId());
+    if (old_len && SetCurrentDirectoryW(tmp)) {
+        DeleteFileW(rel_name);
+        DWORD rh1 = 0, rh2 = 0x1234;
+        CHECK(pOpen(rel_name, (LPCWSTR)(ULONG_PTR)3 /* CREATE */, &rh1) == ERROR_SUCCESS && rh1 != 0,
+              "relative CREATE failed");
+        if (rh1) {
+            UINT r1 = pOpen(rel_name, (LPCWSTR)(ULONG_PTR)1 /* TRANSACT */, &rh2);
+            CHECK(r1 == ERROR_OPEN_FAILED && rh2 == 0, "relative TRANSACT conflict r=%u", r1);
+            rh2 = 0x1234;
+            UINT r2 = pOpen(rel_name, (LPCWSTR)(ULONG_PTR)3 /* CREATE */, &rh2);
+            CHECK(r2 == ERROR_OPEN_FAILED && rh2 == 0, "relative CREATE conflict r=%u", r2);
+            rh2 = 0x1234;
+            UINT r3 = pOpen(rel_name, (LPCWSTR)(ULONG_PTR)0 /* READONLY */, &rh2);
+            CHECK(r3 == ERROR_OPEN_FAILED && rh2 == 0, "relative READONLY conflict r=%u", r3);
+            CHECK(pCommit(rh1) == ERROR_SUCCESS, "relative commit failed");
+            pClose(rh1);
+        }
+        DeleteFileW(rel_name);
+        SetCurrentDirectoryW(old_cwd);
+    }
+
+    /* CREATEDIRECT case-variant conflict before file exists on disk */
+    WCHAR cd_lo[MAX_PATH], cd_hi[MAX_PATH];
+    wsprintfW(cd_lo, L"%lsMsiCase_1440_%lu.msi", tmp, (unsigned long)GetCurrentProcessId());
+    wsprintfW(cd_hi, L"%lsMSICASE_1440_%lu.MSI", tmp, (unsigned long)GetCurrentProcessId());
+    DeleteFileW(cd_lo);
+    DWORD ch1 = 0, ch2 = 0x1234;
+    CHECK(pOpen(cd_lo, (LPCWSTR)(ULONG_PTR)4 /* CREATEDIRECT */, &ch1) == ERROR_SUCCESS && ch1 != 0,
+          "CREATEDIRECT lo failed");
+    if (ch1) {
+        UINT rc = pOpen(cd_hi, (LPCWSTR)(ULONG_PTR)4 /* CREATEDIRECT */, &ch2);
+        CHECK(rc == ERROR_OPEN_FAILED && ch2 == 0, "CREATEDIRECT case-variant conflict r=%u", rc);
+        pClose(ch1);
+    }
+    DeleteFileW(cd_lo);
+
+    /* Failed copy-on-save (valid CFB lacking _StringPool -> created_new=true then E_INSTALL_PACKAGE_INVALID)
+     * must unlink out_path while still holding the lock, then release both locks cleanly. */
+    WCHAR bad_src[MAX_PATH], cos_out[MAX_PATH];
+    wsprintfW(bad_src, L"%lsmsi_empty_cfb_1440_%lu.msi", tmp, (unsigned long)GetCurrentProcessId());
+    wsprintfW(cos_out, L"%lsmsi_cos_out_1440_%lu.msi", tmp, (unsigned long)GetCurrentProcessId());
+    DeleteFileW(bad_src);
+    DeleteFileW(cos_out);
+    HMODULE m_ole = LoadLibraryA("ole32.dll");
+    pfn_StgCreateDocfile pStgCreate = m_ole ? (pfn_StgCreateDocfile)(void *)GetProcAddress(m_ole, "StgCreateDocfile") : NULL;
+    if (pStgCreate) {
+        void *istg = NULL;
+        HRESULT shr = pStgCreate(bad_src, 0x1012 /* STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE */, 0, &istg);
+        CHECK(shr == S_OK && istg != NULL, "StgCreateDocfile empty CFB failed hr=0x%08lx", (unsigned long)shr);
+        if (istg) {
+            typedef ULONG (WINAPI *pfn_Rel)(void *);
+            ((pfn_Rel)(*(void ***)istg)[2])(istg);
+            DWORD coh = 0x1234;
+            UINT rbad = pOpen(bad_src, cos_out, &coh);
+            CHECK(rbad == 1620 /* ERROR_INSTALL_PACKAGE_INVALID */ && coh == 0,
+                  "copy-on-save empty CFB src r=%u h=%lu", rbad, (unsigned long)coh);
+            CHECK(GetFileAttributesW(cos_out) == INVALID_FILE_ATTRIBUTES,
+                  "failed copy-on-save left out_path on disk");
+            DWORD coh2 = 0;
+            CHECK(pOpen(cos_out, (LPCWSTR)(ULONG_PTR)3 /* CREATE */, &coh2) == ERROR_SUCCESS && coh2 != 0,
+                  "out_path lock leaked after failed copy-on-save");
+            if (coh2) pClose(coh2);
+            DeleteFileW(cos_out);
+        }
+        DeleteFileW(bad_src);
+    }
 }
 
 int main(void)

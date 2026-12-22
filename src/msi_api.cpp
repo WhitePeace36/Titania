@@ -751,7 +751,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
         Ptr<Database> db(new Database());
         UINT r = db->open(path, updates ? 1 : 0, ustr());
-        if (r) {
+        if (r == E_INSTALL_PACKAGE_INVALID) {
             /* MsiGetSummaryInformation(0, path, ...) also works on raw CFB files (.mst/.msp) without _StringPool */
             std::string up = unix_path(path);
             if (!up.empty() && db->stg.open(up.c_str())) {
@@ -772,6 +772,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
                 return r;
             }
         }
+        if (r) return r;
         s->db = db;
         s->si = make_tracked_suminfo(*db->suminfo);
         if (!s->si) return 14 /* ERROR_OUTOFMEMORY */;

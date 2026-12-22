@@ -631,19 +631,24 @@ std::unordered_map<std::string, DbLockCounts> g_db_locks;
 
 std::string canonical_db_key(const std::string &unix_path)
 {
+    std::string key;
     char resolved[PATH_MAX];
-    if (realpath(unix_path.c_str(), resolved)) return resolved;
-    size_t slash = unix_path.rfind('/');
-    if (slash != std::string::npos) {
-        std::string dir = slash == 0 ? "/" : unix_path.substr(0, slash);
-        std::string base = unix_path.substr(slash + 1);
+    if (realpath(unix_path.c_str(), resolved)) {
+        key = resolved;
+    } else {
+        size_t slash = unix_path.rfind('/');
+        std::string dir = (slash == std::string::npos) ? "." : (slash == 0 ? "/" : unix_path.substr(0, slash));
+        std::string base = (slash == std::string::npos) ? unix_path : unix_path.substr(slash + 1);
         if (realpath(dir.c_str(), resolved)) {
-            std::string res = resolved;
-            if (!res.empty() && res.back() != '/') res += '/';
-            return res + base;
+            key = resolved;
+            if (!key.empty() && key.back() != '/') key += '/';
+            key += base;
+        } else {
+            key = unix_path;
         }
     }
-    return unix_path;
+    for (char &ch : key) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    return key;
 }
 
 bool db_lock_acquire(const std::string &key, bool write)
@@ -716,12 +721,30 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     if (!u) return E_OPEN_FAILED;
     unix_path = u;
     free(u);
-    if (!out.empty()) { char *o = tt_win_to_unix(u8(out).c_str()); if (o) { out_path = o; free(o); } }
+    if (!out.empty()) {
+        char *o = tt_win_to_unix(u8(out).c_str());
+        if (!o) return E_OPEN_FAILED;
+        out_path = o;
+        free(o);
+    }
     read_only = m == 0;
     /* Win11 StgOpenStorage/StgCreateDocfile sharing: READONLY (and copy-on-save source) takes
      * STGM_SHARE_DENY_WRITE; TRANSACT/DIRECT/CREATE/CREATEDIRECT (and persist output) takes
      * STGM_SHARE_EXCLUSIVE, held until the Database object (including open views) is destroyed. */
-    struct LockGuard { Database *d; bool ok = false; ~LockGuard() { if (!ok) d->release_locks(); } } lg{ this };
+    struct LockGuard {
+        Database *d;
+        bool ok = false;
+        ~LockGuard() {
+            if (!ok) {
+                if (d->created_new && !d->committed) {
+                    const std::string &dest = d->out_path.empty() ? d->unix_path : d->out_path;
+                    if (!dest.empty()) unlink(dest.c_str());
+                    d->created_new = false;
+                }
+                d->release_locks();
+            }
+        }
+    } lg{ this };
     bool in_write = (m != 0 && out_path.empty());
     std::string ik = canonical_db_key(unix_path);
     if (!db_lock_acquire(ik, in_write)) return E_OPEN_FAILED;
