@@ -258,7 +258,7 @@ const tt_nls_locale *tt_nls_user(void)
 const tt_nls_locale *tt_nls_ui(void)
 {
     const tt_nls_locale *l = ui_loc.load(std::memory_order_acquire);
-    if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
+    if (!l) { l = env_locale({ "TITANIA_UI_LANGUAGE", "TITANIA_LOCALE", "LC_ALL", "LC_MESSAGES", "LANG" }); ui_loc.store(l, std::memory_order_release); }
     return l;
 }
 const tt_nls_locale *tt_nls_invariant(void)

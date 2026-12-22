@@ -1323,9 +1323,9 @@ static bool keep_env(const char *e)
                                         "DBUS_SESSION_BUS_ADDRESS=", "TMPDIR=",
                                         /* only the runtime's own knobs a service needs (DLL lookup, token, logs, locale);
                                          * none of a game's tuning */
-                                        "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "TITANIA_BUNDLED=", "TITANIA_PROTON=",
+                                        "TITANIA_DLL_PATH=", "TITANIA_WINE_DLLS=", "TITANIA_DLLOVERRIDES=", "WINEDLLOVERRIDES=", "TITANIA_BUNDLED=", "TITANIA_PROTON=",
                                         "TITANIA_VCREDIST=", "TITANIA_UAC=", "TITANIA_DEBUG=", "TITANIA_LOG=", "TITANIA_STRICT=",
-                                        "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=",
+                                        "TITANIA_USERNAME=", "TITANIA_LOCALE=", "TITANIA_UI_LANGUAGE=", "TITANIA_ACP=", "TITANIA_CODEPAGE=",
                                         "TITANIA_IMAGE_CACHE", "TITANIA_SCHED_STDERR=", "TITANIA_TEST_HOOKS=", "TITANIA_TEST_SKELETON_VERSION=",
                                         "TITANIA_NO_AUTOSTART_SERVICES=",
                                         "TITANIA32=", "TITANIA64=",

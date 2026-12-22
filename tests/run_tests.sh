@@ -3355,6 +3355,30 @@ run "test_p5a_wayland_hdr_vrr_dpi_1440 (Phase 5 Wave 5A: Pure-Wayland HDR/color-
 run "test_p6e_bt_upnp_mdns_1440 (Phase 6E: Bluetooth BlueZ/WinRT BLE, mDNS wire/.local, UPnP/SSDP IGD SOAP & upnp.dll)" "TEST_P6E_BT_UPNP_MDNS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_p6e_bt_upnp_mdns_1440.exe
 run "test_p5c_hwvideo_capture_1440 headless (Phase 5 Wave 5C: VA-API/Vulkan Video MFTs, H264 encode/decode round-trip, DXVA2, V4L2/MF/DShow webcam & WGC headless)" "TEST_P5C_HWVIDEO_CAPTURE_1440 HEADLESS OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5c_hwvideo_capture_1440.exe
 run "test_p5c_hwvideo_capture_1440 synth (Phase 5 Wave 5C: synthetic V4L2 webcam MF/DirectShow capture & WGC off-lock FrameArrived)" "TEST_P5C_HWVIDEO_CAPTURE_1440 SYNTH OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_TEST_WEBCAM=1 TITANIA_TEST_WGC=1 ../titania test_p5c_hwvideo_capture_1440.exe --synth
+run "test_p6d_mods_locale_1440 (Phase 6 Wave 6D: native-before-builtin DLL proxy overrides & WINEDLLOVERRIDES, MinHook/Detours hot-patching, Locale-Emulator TITANIA_LOCALE/TITANIA_CODEPAGE, CJK/RTL/Emoji GDI+DirectWrite fallback)" "TEST_P6D_MODS_LOCALE_1440 OK" sh -c '
+  D=$(mktemp -d /tmp/tt-p6d-XXXXXX)
+  trap "rm -rf \"$D\"" EXIT
+  mkdir -p "$D/with" "$D/without"
+  cp test_p6d_mods_locale_1440.exe "$D/with/app.exe"
+  cp p6d_proxy/version.dll "$D/with/version.dll"
+  cp test_p6d_mods_locale_1440.exe "$D/without/app.exe"
+  E="WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1"
+  env $E ../titania test_p6d_mods_locale_1440.exe | grep -q "TEST_P6D_MODS_LOCALE_1440 OK" &&
+  env $E WINEDLLOVERRIDES="version=n,b" ../titania "$D/with/app.exe" --proxy-chain &&
+  env $E WINEDLLOVERRIDES="version=b" ../titania "$D/with/app.exe" --proxy-builtin &&
+  env $E WINEDLLOVERRIDES="version=b,n" ../titania "$D/with/app.exe" --proxy-builtin &&
+  env $E WINEDLLOVERRIDES="version=d" ../titania "$D/with/app.exe" --proxy-fail &&
+  env $E WINEDLLOVERRIDES="version=n" ../titania "$D/without/app.exe" --proxy-fail &&
+  env $E WINEDLLOVERRIDES="version=n,b" ../titania "$D/without/app.exe" --proxy-builtin &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=ja-JP ../titania test_p6d_mods_locale_1440.exe --locale ja &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=zh-CN ../titania test_p6d_mods_locale_1440.exe --locale zh-cn &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=zh-TW ../titania test_p6d_mods_locale_1440.exe --locale zh-tw &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=ko-KR ../titania test_p6d_mods_locale_1440.exe --locale ko &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=ru-RU ../titania test_p6d_mods_locale_1440.exe --locale ru &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=ja-JP TITANIA_CODEPAGE=65001 ../titania test_p6d_mods_locale_1440.exe --locale cp65001 &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=en-US TITANIA_CODEPAGE=932 ../titania test_p6d_mods_locale_1440.exe --locale cp932 &&
+  echo "TEST_P6D_MODS_LOCALE_1440 OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -8528,3 +8528,11 @@ src/mfdxgi.cpp                 ^(test_p5c_hwvideo_capture_1440|mfplat|mfengine)\
 src/dxva2.cpp                  ^(test_p5c_hwvideo_capture_1440|dxva2)\b
 src/portal.cpp                 ^(test_p5c_hwvideo_capture_1440|filedlg|test_p5b1_wayland_desktop_1440)\b
 tests/test_p5c_hwvideo_capture_1440.c ^test_p5c_hwvideo_capture_1440\b
+src/loader.cpp                 ^test_p6d_mods_locale_1440\b
+src/loader_api.cpp             ^test_p6d_mods_locale_1440\b
+src/codepage.cpp               ^test_p6d_mods_locale_1440\b
+src/nls.cpp                    ^test_p6d_mods_locale_1440\b
+src/gdi_text.cpp               ^test_p6d_mods_locale_1440\b
+src/dwrite.cpp                 ^test_p6d_mods_locale_1440\b
+tests/test_p6d_mods_locale_1440.c ^test_p6d_mods_locale_1440\b
+tests/p6d_version_proxy_dll.c  ^test_p6d_mods_locale_1440\b

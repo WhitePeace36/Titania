@@ -695,15 +695,18 @@ static bool manifest_wants_utf8(const char *m, size_t n)
 }
 
 /* once, before the program's code runs: the system locale's code pages (TITANIA_LOCALE, else the
- * host's LC_ALL / LC_CTYPE / LANG), UTF-8 for a program whose manifest asks for it; TITANIA_ACP
- * (a code page number, or "utf8") overrides both */
+ * host's LC_ALL / LC_CTYPE / LANG), UTF-8 for a program whose manifest asks for it; TITANIA_CODEPAGE
+ * or TITANIA_ACP (a code page number, or "utf8") overrides both */
 static void code_pages(bool utf8_manifest, bool log, unsigned *acp_out, unsigned *oem_out)
 {
     const char *loc = nullptr;
     for (const char *var : { "TITANIA_LOCALE", "LC_ALL", "LC_CTYPE", "LANG" }) { loc = getenv(var); if (loc && *loc) break; loc = nullptr; }
     unsigned oem = locale_oemcp(loc), acp = ansi_of_oem(oem);
     if (utf8_manifest) acp = oem = 65001;
-    if (const char *v = getenv("TITANIA_ACP"); v && *v) {
+    const char *vname = "TITANIA_CODEPAGE";
+    const char *v = getenv(vname);
+    if (!v || !*v) { vname = "TITANIA_ACP"; v = getenv(vname); }
+    if (v && *v) {
         char *end;
         unsigned long c = strtoul(v, &end, 10);
         if (!tt_ascii_strcasecmp(v, "utf8") || !tt_ascii_strcasecmp(v, "utf-8")) acp = oem = 65001;
@@ -711,7 +714,7 @@ static void code_pages(bool utf8_manifest, bool log, unsigned *acp_out, unsigned
             acp = (unsigned)c;
             if (ansi_of_oem(oem) != acp) oem = acp == 65001 ? 65001 : oem_of_ansi(acp);
         }
-        else if (log) tt_log("TITANIA_ACP=%s: not a code page Titania knows, ignored\n", v);
+        else if (log) tt_log("%s=%s: not a code page Titania knows, ignored\n", vname, v);
     }
     *acp_out = acp; *oem_out = oem;
 }

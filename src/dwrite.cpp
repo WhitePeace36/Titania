@@ -326,8 +326,24 @@ void build_system(void)
     /* aliases: fontconfig's match for well-known Windows families that are not installed */
     static const char *const windows_families[] = { "Segoe UI", "Arial", "Times New Roman", "Courier New", "Tahoma", "Verdana", "Calibri",
         "Cambria", "Consolas", "Georgia", "Trebuchet MS", "Microsoft Sans Serif", "Segoe UI Emoji", "Segoe UI Symbol", "Lucida Console",
-        "Microsoft YaHei", "SimSun", "Malgun Gothic", "Meiryo", "MS Gothic", "Yu Gothic", "Arial Black", "Comic Sans MS", "Impact",
+        "Microsoft YaHei", "SimSun", "Malgun Gothic", "Gulim", "Meiryo", "MS Gothic", "MS PGothic", "MS Mincho", "Yu Gothic",
+        "Arabic Typesetting", "David",
+        "Arial Black", "Comic Sans MS", "Impact",
         "Segoe UI Variable", "Segoe UI Semibold", "Segoe Print", "Palatino Linotype", "Book Antiqua", "Garamond" };
+    static const char *const dw_jp_sans[]  = { "noto sans cjk jp", "noto sans mono cjk jp", "ipaexgothic", "ipagothic", "vl gothic", "takaopgothic", nullptr };
+    static const char *const dw_jp_serif[] = { "noto serif cjk jp", "ipaexmincho", "ipamincho", "takaomincho", "noto sans cjk jp", nullptr };
+    static const char *const dw_sc_sans[]  = { "noto sans cjk sc", "wenquanyi micro hei", "wenquanyi zen hei", nullptr };
+    static const char *const dw_sc_serif[] = { "noto serif cjk sc", "ar pl uming cn", "noto sans cjk sc", nullptr };
+    static const char *const dw_kr_sans[]  = { "noto sans cjk kr", "nanumgothic", "undotum", "baekmuk gulim", nullptr };
+    static const char *const dw_ar[]       = { "noto naskh arabic", "noto sans arabic", "amiri", "dejavu sans", nullptr };
+    static const char *const dw_he[]       = { "noto sans hebrew", "noto serif hebrew", "noto rashi hebrew", "liberation sans", "dejavu sans", nullptr };
+    static const struct { const char *win; const char *lang; const char *const *prefs; } script_aliases[] = {
+        { "MS Gothic", "ja", dw_jp_sans }, { "MS PGothic", "ja", dw_jp_sans },
+        { "Meiryo", "ja", dw_jp_sans }, { "Yu Gothic", "ja", dw_jp_sans }, { "MS Mincho", "ja", dw_jp_serif },
+        { "Microsoft YaHei", "zh-cn", dw_sc_sans }, { "SimSun", "zh-cn", dw_sc_serif },
+        { "Malgun Gothic", "ko", dw_kr_sans }, { "Gulim", "ko", dw_kr_sans },
+        { "Arabic Typesetting", "ar", dw_ar }, { "David", "he", dw_he },
+    };
     std::unordered_map<std::string, int> installed;   /* ASCII family names, lowercased -> index */
     for (size_t i = 0; i < c->families.size(); i++) {
         std::string n; bool ascii = true;
@@ -338,14 +354,27 @@ void build_system(void)
         if (c->find_family(W(wf)) >= 0) continue;
         /* Prefer DejaVu Sans for Tahoma (hhea lineGap=0, USE_TYPO_METRICS=0, <=20 OT features) and Segoe UI Symbol (U+25A0..U+27BF coverage). */
         int target = -1;
+        const char *alias_lang = nullptr;
         if (!strcmp(wf, "Tahoma") || !strcmp(wf, "Segoe UI Symbol")) {
             auto it = installed.find("dejavu sans");
             if (it != installed.end()) target = it->second;
+        }
+        if (target < 0) {
+            for (const auto &sa : script_aliases) {
+                if (strcmp(wf, sa.win) != 0) continue;
+                alias_lang = sa.lang;
+                for (const char *const *p = sa.prefs; *p; p++) {
+                    auto it = installed.find(*p);
+                    if (it != installed.end()) { target = it->second; break; }
+                }
+                break;
+            }
         }
         /* the first installed family of fontconfig's substitution list: what FcFontMatch picks for
          * the family, without scoring every font (30 matches cost ~13 ms of every start) */
         if (target < 0) {
             FcPattern *q = FcNameParse((const FcChar8 *)wf);
+            if (alias_lang) FcPatternAddString(q, FC_LANG, (const FcChar8 *)alias_lang);
             FcConfigSubstitute(NULL, q, FcMatchPattern); FcDefaultSubstitute(q);
             FcChar8 *fam = NULL;
             for (int k = 0; target < 0 && FcPatternGetString(q, FC_FAMILY, k, &fam) == FcResultMatch; k++) {
@@ -390,10 +419,10 @@ void build_system(void)
         }
         FamilyEntry alias{ W(wf), {} };
         int fam_idx = (int)c->families.size();
-        bool tahoma_only = !strcmp(wf, "Tahoma");
+        bool reg_bold_only = !strcmp(wf, "Tahoma") || alias_lang != nullptr;
         for (int fi : std::vector<int>(c->families[target].fonts)) {
             FontEntry e = c->fonts[fi];
-            if (tahoma_only && (e.style != 0 || (e.weight != 400 && e.weight != 700))) continue;
+            if (reg_bold_only && (e.style != 0 || (e.weight != 400 && e.weight != 700))) continue;
             e.family = W(wf); e.family_idx = fam_idx;
             e.full_name = (e.weight == 400 && e.style == 0 && e.stretch == 5) ? e.family : (e.family + u" " + e.face_name);
             alias.fonts.push_back((int)c->fonts.size());

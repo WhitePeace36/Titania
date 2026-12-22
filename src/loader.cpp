@@ -5264,6 +5264,93 @@ extern int tt_redist_is_trigger(const char *lname);
  * Titania has no builtin for (xaudio2_*, msxml*, jscript ...) run on Titania's APIs, as they did before the skip
  * (review 220 M1). Not what a Microsoft redistributable installs while it can (msvcp*, d3dx*, xactengine*: the
  * redist's trigger, src/redist.cpp), and never wined3d or what imports it (DXVK, VKD3D-Proton and d7vk serve those) */
+/* Full WINEDLLOVERRIDES / TITANIA_DLLOVERRIDES parser (n,b / b,n / n / b / d, prefix *, .dll optional).
+ * TITANIA_DLLOVERRIDES overrides WINEDLLOVERRIDES when both specify the same DLL. */
+enum DllOverride : uint8_t {
+    OVR_NONE = 0,
+    OVR_NATIVE_ONLY,     /* n / native */
+    OVR_BUILTIN_ONLY,    /* b / builtin */
+    OVR_NATIVE_BUILTIN,  /* n,b / native,builtin */
+    OVR_BUILTIN_NATIVE,  /* b,n / builtin,native */
+    OVR_DISABLED,        /* d / disabled / empty */
+};
+static void parse_dll_override_env(const char *env, const char *lname, DllOverride &mode)
+{
+    if (!env || !*env) return;
+    size_t llen = strlen(lname);
+    for (const char *g = env; *g;) {
+        const char *ge = strchr(g, ';'); if (!ge) ge = g + strlen(g);
+        const char *eq = (const char *)memchr(g, '=', (size_t)(ge - g));
+        if (eq) {
+            const char *vs = eq + 1, *ve = ge;
+            while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
+            while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
+            DllOverride parsed = OVR_NONE;
+            if (vs == ve) {
+                parsed = OVR_DISABLED;
+            } else {
+                const char *comma = (const char *)memchr(vs, ',', (size_t)(ve - vs));
+                char c1 = (char)tolower((unsigned char)*vs);
+                char c2 = 0;
+                if (comma) {
+                    const char *v2 = comma + 1;
+                    while (v2 < ve && (*v2 == ' ' || *v2 == '\t')) v2++;
+                    if (v2 < ve) c2 = (char)tolower((unsigned char)*v2);
+                }
+                if (c1 == 'd') parsed = OVR_DISABLED;
+                else if (c1 == 'n') parsed = (c2 == 'b') ? OVR_NATIVE_BUILTIN : OVR_NATIVE_ONLY;
+                else if (c1 == 'b') parsed = (c2 == 'n') ? OVR_BUILTIN_NATIVE : OVR_BUILTIN_ONLY;
+            }
+            for (const char *n = g; n < eq;) {
+                const char *ne = (const char *)memchr(n, ',', (size_t)(eq - n)); if (!ne) ne = eq;
+                const char *ns = n, *ne_trim = ne;
+                while (ns < ne_trim && (*ns == ' ' || *ns == '\t')) ns++;
+                while (ne_trim > ns && (ne_trim[-1] == ' ' || ne_trim[-1] == '\t')) ne_trim--;
+                size_t l = (size_t)(ne_trim - ns);
+                if (l > 4 && !strncasecmp(ne_trim - 4, ".dll", 4)) l -= 4;
+                bool star = l && ns[l - 1] == '*';
+                if (star ? !strncasecmp(lname, ns, l - 1) : (llen == l && !strncasecmp(lname, ns, l)))
+                    mode = parsed;
+                n = ne + 1;
+            }
+        }
+        g = *ge ? ge + 1 : ge;
+    }
+}
+static DllOverride dll_override_mode(const char *lname)
+{
+    static const char *wine_env = (const char *)-1, *tt_env = (const char *)-1;
+    if (wine_env == (const char *)-1) wine_env = getenv("WINEDLLOVERRIDES");
+    if (tt_env == (const char *)-1) tt_env = getenv("TITANIA_DLLOVERRIDES");
+    DllOverride mode = OVR_NONE;
+    parse_dll_override_env(wine_env, lname, mode);
+    parse_dll_override_env(tt_env, lname, mode);
+    return mode;
+}
+/* Mod-loader proxy-eligible builtins: native copy placed next to the game (outside system32) wins by default;
+ * an explicit system32 path resolves to Titania's builtin so proxies can forward without infinite recursion. */
+static bool is_proxy_eligible_builtin(const char *lname)
+{
+    static const char *const proxy[] = {
+        "version", "winmm", "dsound", "xinput1_1", "xinput1_2", "xinput1_3", "xinput1_4",
+        "xinput9_1_0", "dbghelp", "winhttp", "opengl32", "d3d10", "d3d10_1",
+    };
+    for (const char *p : proxy) if (!strcmp(lname, p)) return true;
+    return false;
+}
+/* Win11 KnownDLLs: resolved from system32 regardless of LOAD_LIBRARY_SEARCH_* flags. */
+static bool is_known_dll(const char *lname)
+{
+    static const char *const known[] = {
+        "advapi32", "bcrypt", "cfgmgr32", "clbcatq", "combase", "comctl32", "comdlg32", "crypt32",
+        "difxapi", "gdi32", "gdiplus", "imagehlp", "imm32", "kernel32", "kernelbase", "msctf",
+        "msvcrt", "ncrypt", "normaliz", "nsi", "ntdll", "ntmarta", "ole32", "oleaut32", "profapi",
+        "psapi", "rpcrt4", "sechost", "setupapi", "shcore", "shell32", "shlwapi", "ucrtbase",
+        "user32", "win32u", "wldap32", "ws2_32",
+    };
+    for (const char *k : known) if (!strcmp(lname, k)) return true;
+    return false;
+}
 static bool wine_fallback_ok(const char *fname, const char *path)
 {
     char lname[128];
@@ -5271,7 +5358,7 @@ static bool wine_fallback_ok(const char *fname, const char *path)
     if (tt_redist_automatic() && tt_redist_is_trigger(lname)) return false;
     /* never over a builtin unless the user said native only (=n): bug, Wine's gdiplus.dll in a Wine-made prefix won
      * over the builtin default (review 261 M1); wine_dll_allowed names those Wine's file may serve */
-    if (builtin_group(lname) && dll_override(lname) != 'n') return false;
+    if (builtin_group(lname) && dll_override_mode(lname) != OVR_NATIVE_ONLY) return false;
     static const char *const d3d[] = { "wined3d", "d3d8", "d3d9", "d3d10", "d3d10_1", "d3d10core", "d3d11", "d3d12", "d3d12core",
                                        "dxgi", "ddraw", NULL };
     for (int i = 0; d3d[i]; i++) if (!strcmp(lname, d3d[i])) return false;
@@ -5575,9 +5662,12 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         const int from = todo[i].second;
         char lname[64], low[128], found[4096];
         base_name_lower(name.c_str(), lname, sizeof lname, true);
-        if (is_builtin_only(lname) || !strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
-        char ovr = dll_override(lname);
-        if (ovr == 'b' && builtin_group(lname)) continue;
+        if (!strncmp(lname, "api-ms-", 7) || !strncmp(lname, "ext-ms-", 7)) continue;
+        DllOverride ovr = dll_override_mode(lname);
+        if (is_builtin_only(lname) && !is_proxy_eligible_builtin(lname) &&
+            (is_known_dll(lname) || (ovr != OVR_NATIVE_BUILTIN && ovr != OVR_NATIVE_ONLY))) continue;
+        if (ovr == OVR_DISABLED) continue;
+        if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname)) continue;
         if (tt::with_module_by_name(name.c_str(), [](tt_module *m) { return m != nullptr; })) continue;   /* loaded already: the load takes that module, no search */
         snprintf(low, sizeof low, "%s", name.c_str());
         for (char *c = low; *c; c++) *c = (char)tolower((unsigned char)*c);
@@ -5612,7 +5702,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
             for (const std::string &n : imps) todo.push_back({ n, (int)files.size() - 1 });
             continue;
         }
-        if (builtin_group(lname) && ovr != 'n') continue;
+        if (builtin_group(lname) && ovr != OVR_NATIVE_ONLY) continue;
         if (tt_redist_is_trigger(lname) && std::find(missing.begin(), missing.end(), lname) == missing.end()) missing.push_back(lname);
     }
 }
@@ -5692,20 +5782,6 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-/* Win11 KnownDLLs: resolved from system32 regardless of LOAD_LIBRARY_SEARCH_* flags. */
-static bool is_known_dll(const char *lname)
-{
-    static const char *const known[] = {
-        "advapi32", "bcrypt", "cfgmgr32", "clbcatq", "combase", "comctl32", "comdlg32", "crypt32",
-        "difxapi", "gdi32", "gdiplus", "imagehlp", "imm32", "kernel32", "kernelbase", "msctf",
-        "msvcrt", "ncrypt", "normaliz", "nsi", "ntdll", "ntmarta", "ole32", "oleaut32", "profapi",
-        "psapi", "rpcrt4", "sechost", "setupapi", "shcore", "shell32", "shlwapi", "ucrtbase",
-        "user32", "win32u", "wldap32", "ws2_32",
-    };
-    for (const char *k : known) if (!strcmp(lname, k)) return true;
-    return false;
-}
-
 tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
 {
     DWORD dummy; if (!err) err = &dummy;
@@ -5742,23 +5818,33 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     DWORD eff_lf = load_flags & 0x1f00;
     if (!eff_lf && !(load_flags & 8)) eff_lf = tt_default_dll_dirs() & 0x1e00;
     if (eff_lf & 0x1000) eff_lf |= 0xe00;
-    bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || is_known_dll(lname);
+    bool known = is_known_dll(lname);
+    bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
+    bool builtin_only_dll = is_builtin_only(lname);
+    bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
+    DllOverride ovr = (builtin_only_dll && known) ? OVR_NONE : dll_override_mode(lname);
+    if (ovr == OVR_DISABLED) {
+        pthread_mutex_unlock(&tt_loader_lock);
+        *err = ERROR_MOD_NOT_FOUND;
+        return NULL;
+    }
     bool only_builtin = false;
-    if (is_builtin_only(lname)) {
+    if (builtin_only_dll) {
         if (by_path && !strcmp(lname, "psapi")) {
             char *up = dll_unix_path(name);
             bool local_real = up && !in_system_dir(up) && access(up, R_OK) == 0;
             free(up);
             if (!local_real) only_builtin = true;
+        } else if (proxy_builtin || (!known && (ovr == OVR_NATIVE_BUILTIN || ovr == OVR_NATIVE_ONLY))) {
+            if (ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) only_builtin = true;
         } else if (by_path || allow_sys_builtin) {
             only_builtin = true;
         }
     }
-    char ovr = only_builtin ? 0 : dll_override(lname);
-    /* =b: the builtin without a search, except AGS, whose builtin needs the game's file to know its interface version
+    /* =b / =b,n: the builtin without a search, except AGS, whose builtin needs the game's file to know its interface version
      * (bug: amd_ags_x64=b, Proton's habit, made a 5.0-5.4.0 game run on the 5.4.1 layouts); the builtin wins below */
     bool ags = !strcmp(lname, TT_64 ? "amd_ags_x64" : "amd_ags_x86");
-    if (ovr == 'b' && builtin_group(lname) && !ags) only_builtin = true;
+    if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname) && !ags) only_builtin = true;
 
     char sxs_path[4096] = "";
     bool sxs_redirect = !by_path && !only_builtin && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
@@ -5818,14 +5904,15 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
              * the builtin), never the program's own copy of that name */
             have_file = c < 0 ? (sys_path ? search_dll(bn, path, sizeof path, true) : find_dll(name, path, sizeof path)) : c == 1;
         }
-        /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL */
-        if (have_file && in_system_dir(path) && tt_builtin_stub_file(path)) have_file = false;
-        bool has_builtin = builtin_group(lname) && ovr != 'n';
+        /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL;
+         * default proxy-eligible builtins only load native proxies placed outside system32/SysWOW64. */
+        if (have_file && in_system_dir(path) && (tt_builtin_stub_file(path) || (builtin_only_dll && ovr == OVR_NONE))) have_file = false;
+        bool has_builtin = builtin_group(lname) && ovr != OVR_NATIVE_ONLY;
         /* a load from outside a scan (a LoadLibrary; the program's start has its own, redist_start_scan): the import
          * closure of the file found, or the name itself (a bare name: a full path that does not exist is a missing
          * file, not a missing runtime, review 73b L6), installed before anything maps, without the loader lock */
         /* (not for a game's amd_ags DLL: the builtin stands in, the file never maps) */
-        if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && !(ags && ovr != 'n') && tt_redist_automatic()) {
+        if (!tt_list_imports && !scan_hits && !loading_exe_imports && loader_lock_depth() == 1 && !(ags && ovr != OVR_NATIVE_ONLY) && tt_redist_automatic()) {
             std::vector<std::string> missing;
             std::vector<scan_file> files;
             std::vector<std::pair<std::string, int>> todo;
@@ -5860,7 +5947,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
      * (TITANIA_DLLOVERRIDES=amd_ags_x64=n keeps it), as Proton does. The game's file stays the module's name and
      * tells the builtin which AGS interface version the game was built with (src/amd_ags.cpp). */
     char *ags_file = NULL;
-    if (!only_builtin && ovr != 'n' && ags) {
+    if (!only_builtin && ovr != OVR_NATIVE_ONLY && ags) {
         if (have_file) {
             ags_file = strdup(path);
             free(ags_replaced);
@@ -5871,7 +5958,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     }
     /* an anti-cheat client DLL the Proton runtime's bridge stands in for (src/anticheat.cpp; TITANIA_EAC, TITANIA_BATTLEYE) */
     char *stands_for = NULL;   /* the game's DLL a bridge is loaded for */
-    if (!only_builtin && ovr != 'n' && (lname[0] == 'e' || lname[0] == 'b')) {
+    if (!only_builtin && ovr != OVR_NATIVE_ONLY && (lname[0] == 'e' || lname[0] == 'b')) {
         char bridge[4096];
         if (tt_anticheat_bridge(lname, have_file ? path : NULL, bridge, sizeof bridge)) {
             if (have_file) stands_for = strdup(path);
@@ -6033,7 +6120,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
             if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
-    } else if (((builtin_group(lname) && ovr != 'n') && (by_path || allow_sys_builtin)) || only_builtin) {
+    } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
         if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {

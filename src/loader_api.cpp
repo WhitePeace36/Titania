@@ -238,10 +238,13 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         tt::ScopedLock l(tt_loader_lock);
         tt_module *loaded = rp ? module_by_file(rp) : NULL;
         if (!loaded && sys && (!rp || tt_builtin_stub_file(rp))) {
-            char bn[128];
-            base_name_lower(name, bn, sizeof bn, false);
-            tt_module *b = find_live_module_by_name_locked(bn);
-            if (b && b->builtin && b->refcount > 0 && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) loaded = b;
+            char lname[64], have[64];
+            base_name_lower(name, lname, sizeof lname, true);
+            TT_FOR_EACH_MODULE(b) {
+                if (!b->builtin || b->refcount <= 0 || (tt_module_ldr_flags(b) & LDRP_REDIRECTED)) continue;
+                base_name_lower(b->name, have, sizeof have, true);
+                if (!strcmp(have, lname) && nt_headers(b->base)->OptionalHeader.DataDirectory[2].Size) { loaded = b; break; }
+            }
         }
         free(rp);
         if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */

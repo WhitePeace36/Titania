@@ -498,7 +498,19 @@ const char *const metric_sans[] = { "Liberation Sans", "Arimo", nullptr }, *cons
     *const metric_mono[] = { "Liberation Mono", "Cousine", nullptr }, *const carlito[] = { "Carlito", nullptr },
     *const caladea[] = { "Caladea", nullptr }, *const selawik[] = { "Selawik", "Carlito", "Liberation Sans", "DejaVu Sans", nullptr }, *const narrow[] = { "Liberation Sans Narrow", nullptr },
     *const gelasio[] = { "Gelasio", nullptr }, *const dejavu[] = { "DejaVu Sans", nullptr },
-    *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr };
+    *const metric_tahoma[] = { "Adwaita Sans", "Carlito", "DejaVu Sans", nullptr },
+    *const cjk_jp_sans[] = { "Noto Sans CJK JP", "Noto Sans Mono CJK JP", "IPAexGothic", "IPAGothic", "VL Gothic", "TakaoPGothic", "Droid Sans Fallback", nullptr },
+    *const cjk_jp_mono[] = { "Noto Sans Mono CJK JP", "Noto Sans CJK JP", "IPAGothic", "IPAexGothic", "VL Gothic", "TakaoGothic", "Droid Sans Fallback", nullptr },
+    *const cjk_jp_serif[] = { "Noto Serif CJK JP", "IPAexMincho", "IPAMincho", "TakaoMincho", "Noto Sans CJK JP", nullptr },
+    *const cjk_sc_sans[] = { "Noto Sans CJK SC", "WenQuanYi Micro Hei", "WenQuanYi Zen Hei", "Droid Sans Fallback", nullptr },
+    *const cjk_sc_serif[] = { "Noto Serif CJK SC", "AR PL UMing CN", "Noto Sans CJK SC", "WenQuanYi Micro Hei", nullptr },
+    *const cjk_tc_sans[] = { "Noto Sans CJK TC", "Noto Sans CJK HK", "WenQuanYi Micro Hei", "Droid Sans Fallback", nullptr },
+    *const cjk_tc_serif[] = { "Noto Serif CJK TC", "AR PL UMing TW", "Noto Sans CJK TC", "Noto Sans CJK HK", nullptr },
+    *const cjk_kr_sans[] = { "Noto Sans CJK KR", "NanumGothic", "UnDotum", "Baekmuk Gulim", "Droid Sans Fallback", nullptr },
+    *const cjk_kr_serif[] = { "Noto Serif CJK KR", "NanumMyeongjo", "UnBatang", "Baekmuk Batang", "Noto Sans CJK KR", nullptr },
+    *const rtl_arabic[] = { "Noto Naskh Arabic", "Noto Sans Arabic", "Amiri", "DejaVu Sans", nullptr },
+    *const rtl_hebrew[] = { "Noto Sans Hebrew", "Noto Serif Hebrew", "Noto Rashi Hebrew", "Liberation Sans", "DejaVu Sans", nullptr },
+    *const emoji_fam[] = { "Noto Color Emoji", "Twemoji Mozilla", "EmojiOne Color", "Symbola", "DejaVu Sans", nullptr };
 const char *const *metric_family(const std::string &lface)   /* constant tables: no function-local statics to construct */
 {
     const char *const *sans = metric_sans, *const *serif = metric_serif, *const *mono = metric_mono;
@@ -508,6 +520,31 @@ const char *const *metric_family(const std::string &lface)   /* constant tables:
         { "courier new", mono }, { "courier", mono },
         { "calibri", carlito }, { "cambria", caladea }, { "segoe ui", selawik }, { "arial narrow", narrow },
         { "georgia", gelasio }, { "tahoma", metric_tahoma }, { "verdana", dejavu }, { "system", dejavu }, { "marlett", sans },
+    };
+    for (auto &m : map) if (lface == m.win) return m.to;
+    return nullptr;
+}
+/* Non-core Windows CJK/RTL/Emoji families -> installed Linux fallback chains (used for CreateFont/FontLink
+ * realization without claiming the Windows family itself is installed in EnumFontFamiliesEx). */
+const char *const *script_fallback_family(const std::string &lface)
+{
+    const struct { const char *win; const char *const *to; } map[] = {
+        { "ms gothic", cjk_jp_mono }, { "ms pgothic", cjk_jp_sans }, { "ms ui gothic", cjk_jp_sans },
+        { "meiryo", cjk_jp_sans }, { "meiryo ui", cjk_jp_sans },
+        { "yu gothic", cjk_jp_sans }, { "yu gothic ui", cjk_jp_sans }, { "yu gothic medium", cjk_jp_sans },
+        { "ms mincho", cjk_jp_serif }, { "ms pmincho", cjk_jp_serif }, { "yu mincho", cjk_jp_serif },
+        { "microsoft yahei", cjk_sc_sans }, { "microsoft yahei ui", cjk_sc_sans }, { "simhei", cjk_sc_sans }, { "dengxian", cjk_sc_sans },
+        { "simsun", cjk_sc_serif }, { "nsimsun", cjk_sc_serif }, { "fangsong", cjk_sc_serif }, { "kaiti", cjk_sc_serif },
+        { "microsoft jhenghei", cjk_tc_sans }, { "microsoft jhenghei ui", cjk_tc_sans },
+        { "pmingliu", cjk_tc_serif }, { "mingliu", cjk_tc_serif }, { "dfkai-sb", cjk_tc_serif },
+        { "malgun gothic", cjk_kr_sans }, { "gulim", cjk_kr_sans }, { "gulimche", cjk_kr_sans },
+        { "dotum", cjk_kr_sans }, { "dotumche", cjk_kr_sans },
+        { "batang", cjk_kr_serif }, { "batangche", cjk_kr_serif }, { "gungsuh", cjk_kr_serif }, { "gungsuhche", cjk_kr_serif },
+        { "arabic typesetting", rtl_arabic }, { "traditional arabic", rtl_arabic }, { "simplified arabic", rtl_arabic },
+        { "sakkal majalla", rtl_arabic }, { "andalus", rtl_arabic },
+        { "david", rtl_hebrew }, { "miriam", rtl_hebrew }, { "miriam fixed", rtl_hebrew }, { "narkisim", rtl_hebrew },
+        { "frankruehl", rtl_hebrew }, { "gisha", rtl_hebrew },
+        { "segoe ui emoji", emoji_fam },
     };
     for (auto &m : map) if (lface == m.win) return m.to;
     return nullptr;
@@ -561,7 +598,10 @@ std::string installed_for(const std::string &face, bool allow_unlock = false)
 {
     if (face.empty()) return {};
     if (installed_family(face, allow_unlock)) return face;
-    if (const char *const *m = metric_family(lower(face)))
+    std::string lf = lower(face);
+    if (const char *const *m = metric_family(lf))
+        for (; *m; m++) if (installed_family(*m, allow_unlock)) return *m;
+    if (const char *const *m = script_fallback_family(lf))
         for (; *m; m++) if (installed_family(*m, allow_unlock)) return *m;
     return {};
 }
@@ -899,7 +939,8 @@ void set_size(gdi_face_impl &f, int em, double xscale)
     f.em = em; f.xscale = xscale;
     tt::ScopedLock fl(f.file->mu);
     activate(f);
-    FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
+    if (!FT_IS_SCALABLE(f.face) && f.face->num_fixed_sizes > 0) FT_Select_Size(f.face, 0);
+    else FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
     FT_Size_Metrics &sm = f.face->size->metrics;
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f.face, FT_SFNT_OS2);
     double scale = (double)em / std::max<int>(1, f.face->units_per_EM);
@@ -1109,8 +1150,12 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     if (find_file(find_name, match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     if (!file && vertical && !core_sub && find_file(want.substr(1), match_weight, match_italic, lf.lfPitchAndFamily, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
     if (!file && find_file("sans-serif", match_weight, match_italic, 0, &path, &index, &mem, 0, true)) file = open_file(path, index, mem, true);
-    /* unnamed font with an explicit charset: pick an installed face that covers it (Windows font mapper) */
-    if (want.empty() && lf.lfCharSet != 1 /* DEFAULT_CHARSET */) {
+    /* unnamed font (or unknown fallback family with explicit non-Latin charset): pick an installed face covering it */
+    bool explicit_script_cs = lf.lfCharSet != 0 && lf.lfCharSet != 1 && lf.lfCharSet != 2 && lf.lfCharSet != 255;
+    bool charset_fallback = (want.empty() && lf.lfCharSet != 1 /* DEFAULT_CHARSET */) ||
+                            (!want.empty() && explicit_script_cs && !core_sub && !raster_req &&
+                             !installed_family(base_want, true) && !metric_family(lbase) && !script_fallback_family(lbase));
+    if (charset_fallback) {
         uint32_t need_bit = charset_bit_for(lf.lfCharSet);
         bool has_bit = false;
         if (need_bit && file) { tt::ScopedLock fl(file->mu); has_bit = (codepage_bits(file->face) & need_bit) != 0; }
