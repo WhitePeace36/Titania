@@ -959,6 +959,7 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
     case 18: { DWORD *v = (DWORD *)reserve(o, 4, 4); if (v) *v = tk->acct ? 1u : (tk->elevated ? 2u : 3u); return TRUE; }   /* TokenElevationType: Default / Full / Limited */
     case 19: {   /* TokenLinkedToken: the other half of the split token, at SecurityIdentification; a primary token for a
                   * caller with SeTcbPrivilege (LocalSystem: here a session-0 process, a service or its child), as on Windows */
+        if (tk->acct != TOK_ACCT_USER) { tt_set_last_error(1312 /* ERROR_NO_SUCH_LOGON_SESSION */); return FALSE; }
         HANDLE *v = (HANDLE *)reserve(o, sizeof(HANDLE), sizeof(HANDLE));
         if (v) {   /* a fresh token: privilege changes of this one do not carry over */
             token *n = token_new(tt_session0 ? KIND_PRIMARY : imp_kind(1));
@@ -1239,7 +1240,8 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (cls == 4) {
             /* the owner: the user, or a group the token holds with SE_GROUP_OWNER (enabled Administrators) */
             tt::ScopedLock l(tk->lock);   /* the token's state read and written under its own lock */
-            bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << 8));
+            int admin_idx = tk->acct == TOK_ACCT_SYSTEM ? 0 : 8;
+            bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << admin_idx));
             if (!sid_eq(local_sid.b, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
             tk->owner_admins = admins;
             return TRUE;

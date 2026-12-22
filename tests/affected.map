@@ -7965,6 +7965,7 @@ tests/test_wave_al_psapi_mon_seh32_1439.c ^test_wave_al_psapi_mon_seh32_1439\b
 src/security_access.cpp        ^(security|wave_ao_sec_xml_sync_1439)\b
 src/security.cpp               ^(security|wave_ao_sec_xml_sync_1439)\b
 src/security_internal.h        ^(security|wave_ao_sec_xml_sync_1439)\b
+src/advapi32_sec_audit_ext.cpp ^wave_ao_sec_xml_sync_1439\b
 src/kernel32_sysinfo.cpp       ^wave_ao_sec_xml_sync_1439\b
 src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436|wave_ao_sec_xml_sync_1439)\b
 tests/msgqueue.c               ^(msgqueue|wave_ao_sec_xml_sync_1439)\b

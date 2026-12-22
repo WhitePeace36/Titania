@@ -194,6 +194,63 @@ static void test_logon_user_nt_authority(void)
     if (t_ls) check_svc_token("LocalService", t_ls, WinLocalServiceSid, "LOCAL SERVICE", orig_un);
     if (t_ns) check_svc_token("NetworkService", t_ns, WinNetworkServiceSid, ns_un, orig_un);
 
+    /* Review Finding 1: TokenLinkedToken on non-user service accounts -> ERROR_NO_SUCH_LOGON_SESSION (1312) */
+    HANDLE svc_toks[3] = { t_sys, t_ls, t_ns };
+    for (int i = 0; i < 3; i++) {
+        if (!svc_toks[i]) continue;
+        TOKEN_LINKED_TOKEN linked = { (HANDLE)(uintptr_t)0xdeadbeef };
+        DWORD lsz = 0;
+        SetLastError(0);
+        BOOL lok = GetTokenInformation(svc_toks[i], TokenLinkedToken, &linked, sizeof(linked), &lsz);
+        CHECK(!lok && GetLastError() == ERROR_NO_SUCH_LOGON_SESSION,
+              "svc[%d] TokenLinkedToken ok=%d gle=%lu", i, lok, GetLastError());
+    }
+
+    /* Review Finding 2: SetTokenInformation(TokenOwner, BUILTIN\Administrators) on System token
+     * respects BUILTIN\Administrators at slot 0 (allowed normally, rejected when disabled via CreateRestrictedToken) */
+    if (t_sys) {
+        BYTE ba_sid[SECURITY_MAX_SID_SIZE];
+        DWORD ba_sz = sizeof(ba_sid);
+        CHECK(CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, ba_sid, &ba_sz), "BA sid");
+        HANDLE t_sys_dup = NULL;
+        CHECK(DuplicateTokenEx(t_sys, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, &t_sys_dup) && t_sys_dup,
+              "DuplicateTokenEx System");
+        if (t_sys_dup) {
+            TOKEN_OWNER to = { ba_sid };
+            CHECK(SetTokenInformation(t_sys_dup, TokenOwner, &to, sizeof(to)),
+                  "SetTokenInformation(System, TokenOwner=BA) succeeds when BA enabled");
+            CloseHandle(t_sys_dup);
+        }
+        SID_AND_ATTRIBUTES dis = { ba_sid, 0 };
+        HANDLE t_sys_res = NULL;
+        CHECK(CreateRestrictedToken(t_sys, 0, 1, &dis, 0, NULL, 0, NULL, &t_sys_res) && t_sys_res,
+              "CreateRestrictedToken(System, disable BA)");
+        if (t_sys_res) {
+            TOKEN_OWNER to = { ba_sid };
+            SetLastError(0);
+            BOOL sok = SetTokenInformation(t_sys_res, TokenOwner, &to, sizeof(to));
+            CHECK(!sok && GetLastError() == ERROR_INVALID_OWNER,
+                  "SetTokenInformation(restricted System, TokenOwner=BA) ok=%d gle=%lu", sok, GetLastError());
+            CloseHandle(t_sys_res);
+        }
+    }
+
+    /* Review Finding 3: AuditComputeEffectivePolicyByToken on service-account token */
+    if (t_sys) {
+        typedef BOOLEAN (WINAPI *pAuditComputeByTok)(HANDLE, const GUID *, ULONG, void **);
+        typedef VOID (WINAPI *pAuditFree)(void *);
+        HMODULE adv = GetModuleHandleA("advapi32.dll");
+        pAuditComputeByTok fn_acbt = adv ? (pAuditComputeByTok)GetProcAddress(adv, "AuditComputeEffectivePolicyByToken") : NULL;
+        pAuditFree fn_afree = adv ? (pAuditFree)GetProcAddress(adv, "AuditFree") : NULL;
+        CHECK(fn_acbt != NULL && fn_afree != NULL, "resolve AuditComputeEffectivePolicyByToken/AuditFree");
+        if (fn_acbt && fn_afree) {
+            static const GUID sub_logon = { 0x0CCE9215u, 0x69AEu, 0x11D9u, { 0xBD, 0xA3, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30 } };
+            void *pol = NULL;
+            CHECK(fn_acbt(t_sys, &sub_logon, 1, &pol) && pol != NULL, "AuditComputeEffectivePolicyByToken(System)");
+            if (pol) fn_afree(pol);
+        }
+    }
+
     /* LogonUserW + NtCompareTokens */
     HANDLE t_sys_w = NULL;
     SetLastError(0xdeadbeef);

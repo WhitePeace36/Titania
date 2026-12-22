@@ -589,7 +589,7 @@ static WINAPI BOOLEAN tt_AuditComputeEffectivePolicyByToken(HANDLE hToken,
     sid_buf usid = {};
     {
         tt::ScopedLock lk(tk->lock);
-        usid = (tk->kind & IMP_ANONYMOUS) ? make_sid(5, { 7 }) : user_sid();
+        usid = token_user_sid(tk.t);
     }
     typedef BOOLEAN (WINAPI *acebs_t)(const void *, const GUID_S_ *, ULONG, AUDIT_POLICY_INFO_S_ **);
     auto fn = lookup_api<acebs_t>("sechost", "AuditComputeEffectivePolicyBySid");
