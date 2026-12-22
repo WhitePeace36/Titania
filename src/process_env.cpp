@@ -984,6 +984,8 @@ char *tt_win_to_unix(const char *win)
         while (*rest == '/') rest++;
         if (!map_drive(drive, rest)) { free_tmp(); return NULL; }
     } else {
+        /* Unmapped \\?\, \\.\, \??\, or GLOBALROOT\ device paths must never fall through to CWD. */
+        if (s != tmp) { free_tmp(); return NULL; }
         /* If guest directly edited PEB->ProcessParameters->CurrentDirectory.DosPath away from what we
          * published, resolve relative paths against that single fault-safe snapshot instead of Linux's host cwd. */
         static __thread int peb_rel_depth = 0;

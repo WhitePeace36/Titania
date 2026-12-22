@@ -8409,3 +8409,10 @@ src/kernel32_p3_ext.cpp        ^(test_p2_conhost_tty_heap_1440|console|p3_kernel
 src/spawn.cpp                  ^(test_p2_conhost_tty_heap_1440|process|console)\b
 src/kernel32_heap.cpp          ^(test_p2_conhost_tty_heap_1440|heapexec|realgame_bdo_heap_464|rtlheap_growable_aoe3)\b
 tests/test_p2_conhost_tty_heap_1440.c ^test_p2_conhost_tty_heap_1440\b
+src/util/driver_diag.h         ^(test_p3_ring0_boundary_1440|services)\b
+src/services.cpp               ^(test_p3_ring0_boundary_1440|services)\b
+src/ntdll_syscalls_ext.cpp     ^(test_p3_ring0_boundary_1440|ntdll_ext_433)\b
+src/misc.cpp                   ^(test_p3_ring0_boundary_1440|files)\b
+src/file.cpp                   ^(test_p3_ring0_boundary_1440|files)\b
+src/process_env.cpp            ^(test_p3_ring0_boundary_1440|files)\b
+tests/test_p3_ring0_boundary_1440.c ^test_p3_ring0_boundary_1440\b

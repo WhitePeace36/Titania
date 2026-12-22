@@ -42,6 +42,7 @@
 #include <string>
 #include <vector>
 #include "util/fnv1a.h"
+#include "util/driver_diag.h"
 
 #define ERROR_INSUFFICIENT_BUFFER_ 122
 #define ERROR_INVALID_NAME_ 123
@@ -411,6 +412,10 @@ const char *builtin_account(const std_svc &b)
     return "LocalSystem";
 }
 int find_builtin(const std::string &n) { for (int i = 0; i < NBUILTIN; i++) if (!strcasecmp(builtins[i].name, n.c_str())) return i; return -1; }
+
+pthread_mutex_t g_drv_diag_lock = PTHREAD_MUTEX_INITIALIZER;
+std::set<std::string> g_drv_diag_logged;
+constexpr size_t MAX_DRV_DIAG_LOGGED = 256;
 
 /* ---- installed services ---- */
 struct config { std::string name, display, binary, group, deps, account, description, sd /* hex, self-relative */, privileges /* ';'-separated */;
@@ -1806,7 +1811,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
             TT_TRACE("StartService(%s): driver image %s invalid PE (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
         } else {
             err = 1275 /* ERROR_DRIVER_BLOCKED */;
-            TT_FIXME("StartService(%s): kernel/filesystem driver %s cannot be loaded in user space\n", v.name.c_str(), v.binary.c_str());
+            tt_log_unsupported_driver(v.binary, v.name);
         }
         status st; st.type = v.type; st.state = SVC_STOPPED; st.exit = err;
         write_status(v.name, st);
@@ -2842,6 +2847,34 @@ static WINAPI BOOL tt_NotifyBootConfigStatus(BOOL ok)
     }
     tt_set_last_error(0);
     return TRUE;
+}
+
+DWORD tt_validate_driver_image(const std::string &image_path)
+{
+    std::string unix_path;
+    DWORD err = 0;
+    if (!resolve_driver_unix_path(image_path, unix_path, err)) return err;
+    return validate_driver_pe(unix_path);
+}
+
+bool tt_is_builtin_running_driver(const std::string &service_name)
+{
+    int b = find_builtin(service_name);
+    if (b < 0 || !is_driver_type(builtins[b].type)) return false;
+    return builtins[b].running || __atomic_load_n(&builtin_started[b], __ATOMIC_ACQUIRE);
+}
+
+void tt_log_unsupported_driver(const std::string &image_path, const std::string &service_name)
+{
+    std::string base = tt_driver_basename(image_path, service_name);
+    std::string key = lower(base);
+    bool should_log = false;
+    {
+        tt::ScopedLock lk(g_drv_diag_lock);
+        if (g_drv_diag_logged.size() < MAX_DRV_DIAG_LOGGED && g_drv_diag_logged.insert(key).second)
+            should_log = true;
+    }
+    if (should_log) tt_log("unsupported kernel driver requested: %s\n", base.c_str());
 }
 
 TT_EXPORTS("advapi32", services,

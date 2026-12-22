@@ -30,6 +30,8 @@
 #include "util/filetime.h"
 #include "util/guid.h"
 #include "util/secureboot.h"
+#include "util/driver_diag.h"
+#include "util/str_conv.h"
 #include "nt_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
@@ -2270,13 +2272,96 @@ static WINAPI NTSTATUS tt_NtInitiatePowerAction(ULONG action, ULONG state, ULONG
     return ST_PRIVILEGE_NOT_HELD;
 }
 
+static bool parse_driver_reg_path(const std::u16string &s, std::u16string &subkey, std::string &svc_name, NTSTATUS *st_out)
+{
+    if (s.find(u'\0') != std::u16string::npos) { *st_out = ST_OBJECT_NAME_INVALID; return false; }
+    if (s[0] != u'\\') { *st_out = (NTSTATUS)0xC000003Bu /* STATUS_OBJECT_PATH_SYNTAX_BAD */; return false; }
+    if (s.size() >= 2 && s[1] == u'\\') { *st_out = ST_OBJECT_NAME_INVALID; return false; }
+    std::u16string low = fold_ci(s);
+    while (low.size() > 1 && low.back() == u'\\') low.pop_back();
+    std::u16string orig = s.substr(0, low.size());
+    if (low.rfind(u"\\device\\", 0) == 0 || low.rfind(u"\\??\\", 0) == 0 || low.rfind(u"\\dosdevices\\", 0) == 0) {
+        *st_out = ST_OBJECT_TYPE_MISMATCH;
+        return false;
+    }
+    static const std::u16string kPrefix = u"\\registry\\machine\\";
+    if (low.size() <= kPrefix.size() || low.compare(0, kPrefix.size(), kPrefix) != 0) {
+        *st_out = ST_OBJECT_NAME_NOT_FOUND;
+        return false;
+    }
+    subkey = orig.substr(kPrefix.size());
+    while (!subkey.empty() && subkey.front() == u'\\') subkey.erase(subkey.begin());
+    while (!subkey.empty() && subkey.back() == u'\\') subkey.pop_back();
+    if (subkey.empty()) { *st_out = ST_OBJECT_NAME_NOT_FOUND; return false; }
+    size_t sl = subkey.find_last_of(u'\\');
+    std::u16string leaf = (sl == std::u16string::npos) ? subkey : subkey.substr(sl + 1);
+    svc_name = tt_u16_to_utf8(leaf.c_str(), leaf.size());
+    return true;
+}
+
+static NTSTATUS open_driver_reg_key(const std::u16string &subkey, HANDLE *hk_out)
+{
+    typedef LONG (WINAPI *ropen_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    auto ropen = (ropen_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    if (!ropen) return ST_OBJECT_NAME_NOT_FOUND;
+    tt_reg_system reg_sys_;
+    HANDLE hk = nullptr;
+    LONG rc = ropen((HANDLE)(ULONG_PTR)0x80000002u /* HKEY_LOCAL_MACHINE */,
+                    (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */ | 0x0100u /* KEY_WOW64_64KEY */, &hk);
+    if (rc != 0) return rc == 5 ? ST_ACCESS_DENIED : ST_OBJECT_NAME_NOT_FOUND;
+    *hk_out = hk;
+    return ST_OK;
+}
+
 static WINAPI NTSTATUS tt_NtLoadDriver(const UNICODE_STRING *name)
 {
     NTSTATUS st = 0;
     std::u16string s;
     if (!read_us(name, s, &st)) return st;
     if (s.empty()) return ST_OBJECT_NAME_INVALID;
-    return ST_PRIVILEGE_NOT_HELD;
+    if (!tt_privilege_enabled(10 /* SeLoadDriverPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+    std::u16string subkey;
+    std::string svc_name;
+    if (!parse_driver_reg_path(s, subkey, svc_name, &st)) return st;
+    DWORD saved_err = tt_get_last_error();
+    HANDLE hk = nullptr;
+    st = open_driver_reg_key(subkey, &hk);
+    if (st != ST_OK) { tt_set_last_error(saved_err); return st; }
+    typedef LONG (WINAPI *rquery_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    auto rquery = (rquery_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    std::string img_path;
+    if (rquery) {
+        tt_reg_system reg_sys_;
+        DWORD ty = 0, cb = 0;
+        if (rquery(hk, (const WCHAR *)u"ImagePath", nullptr, &ty, nullptr, &cb) == 0 &&
+            (ty == 1 /* REG_SZ */ || ty == 2 /* REG_EXPAND_SZ */) && cb >= 2 && cb <= 65536u) {
+            std::vector<WCHAR> buf(cb / 2 + 1, 0);
+            DWORD cb2 = cb;
+            if (rquery(hk, (const WCHAR *)u"ImagePath", nullptr, &ty, (BYTE *)buf.data(), &cb2) == 0) {
+                size_t wlen = 0;
+                while (wlen < cb2 / 2 && buf[wlen]) wlen++;
+                img_path = tt_u16_to_utf8((const char16_t *)buf.data(), wlen);
+            }
+        }
+    }
+    if (rclose) { tt_reg_system reg_sys_; rclose(hk); }
+    if (tt_is_builtin_running_driver(svc_name)) {
+        tt_set_last_error(saved_err);
+        return (NTSTATUS)0xC000010Eu; /* STATUS_IMAGE_ALREADY_LOADED */
+    }
+    if (img_path.empty() && !svc_name.empty())
+        img_path = "\\SystemRoot\\System32\\drivers\\" + svc_name + ".sys";
+    DWORD verr = tt_validate_driver_image(img_path);
+    tt_set_last_error(saved_err);
+    if (verr == ERROR_PATH_NOT_FOUND) return (NTSTATUS)0xC000003Au; /* STATUS_OBJECT_PATH_NOT_FOUND */
+    if (verr == ERROR_FILE_NOT_FOUND) return ST_OBJECT_NAME_NOT_FOUND;
+    if (verr == ERROR_ACCESS_DENIED) return ST_ACCESS_DENIED;
+    if (verr == 193 /* ERROR_BAD_EXE_FORMAT */) return (NTSTATUS)0xC000007Bu; /* STATUS_INVALID_IMAGE_FORMAT */
+    if (verr != 0) return ST_NOT_SUPPORTED;
+    tt_log_unsupported_driver(img_path, svc_name);
+    return (NTSTATUS)0xC000036Cu; /* STATUS_DRIVER_BLOCKED */
 }
 
 static WINAPI NTSTATUS tt_NtUnloadDriver(const UNICODE_STRING *name)
@@ -2285,7 +2370,23 @@ static WINAPI NTSTATUS tt_NtUnloadDriver(const UNICODE_STRING *name)
     std::u16string s;
     if (!read_us(name, s, &st)) return st;
     if (s.empty()) return ST_OBJECT_NAME_INVALID;
-    return ST_PRIVILEGE_NOT_HELD;
+    if (!tt_privilege_enabled(10 /* SeLoadDriverPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+    std::u16string subkey;
+    std::string svc_name;
+    if (!parse_driver_reg_path(s, subkey, svc_name, &st)) return st;
+    DWORD saved_err = tt_get_last_error();
+    HANDLE hk = nullptr;
+    st = open_driver_reg_key(subkey, &hk);
+    if (st != ST_OK) { tt_set_last_error(saved_err); return st; }
+    typedef LONG (WINAPI *rclose_t)(HANDLE);
+    if (auto rclose = (rclose_t)tt_builtin_lookup("advapi32", "RegCloseKey")) {
+        tt_reg_system reg_sys_;
+        rclose(hk);
+    }
+    tt_set_last_error(saved_err);
+    if (tt_is_builtin_running_driver(svc_name))
+        return (NTSTATUS)0xC0000010u; /* STATUS_INVALID_DEVICE_REQUEST */
+    return ST_OBJECT_NAME_NOT_FOUND;
 }
 
 static WINAPI NTSTATUS tt_NtEnumerateSystemEnvironmentValuesEx(ULONG info_class, void *buf, ULONG *len)

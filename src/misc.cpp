@@ -2309,6 +2309,7 @@ static __attribute__((noinline)) WINAPI BOOL fsctl_via_nt(void *fn, HANDLE h, DW
     struct iosb_t { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; };
     struct ov_t { ULONG_PTR Internal, InternalHigh; DWORD Off, OffHi; HANDLE hEvent; };
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov && !tt_mem_writable(ov, sizeof(ov_t))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     tt::GuestScratch<iosb_t> sc;
     if (!sc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     ov_t *ovp = (ov_t *)ov;
@@ -2341,12 +2342,11 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     }
     if (tt_is_pseudo_handle(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::Ref f = tt::handle(h, 0);
-    if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!f || (f->type != TT_OBJ_FILE && f->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (r && !tt_mem_writable(r, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (ov) {
-        if (!tt_mem_writable(ov, sizeof(ULONG_PTR) * 2 + 8 + sizeof(HANDLE))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        tt_overlapped_start(ov);
-    }
+    if (ov && !tt_mem_writable(ov, sizeof(ULONG_PTR) * 2 + 8 + sizeof(HANDLE))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if ((i && in && !tt_mem_readable(i, in)) || (o && on && !tt_mem_writable(o, on))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     DWORD h_acc = tt_handle_access(h);
     DWORD eff_acc = h_acc ? h_acc : (f->type == TT_OBJ_FILE ? f->u.file.access : 0);

@@ -553,8 +553,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         }
         return dk;
     }   /* \\.\PhysicalDriveN, \\.\C: (diskdev.cpp) */
-    if (!strcasecmp(wpath, "\\\\.\\Nsi") || !strcasecmp(wpath, "\\\\.\\KsecDD")) {
-        bool is_nsi = !strcasecmp(wpath, "\\\\.\\Nsi");
+    if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) &&
+        (!strcasecmp(wpath + 4, "Nsi") || !strcasecmp(wpath + 4, "KsecDD"))) {
+        bool is_nsi = !strcasecmp(wpath + 4, "Nsi");
         tt_object *o = file_obj(-1, NULL);
         if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         o->u.file.access = tt_file_access(acc);
@@ -587,7 +588,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             return console_open(0);
         }
     }
-    if (!strncmp(wpath, "\\\\.\\", 4)) {   /* devices (PhysicalDrive, ...) — let filesystem local-device paths route normally */
+    if (!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) {   /* devices (PhysicalDrive, ...) — let filesystem local-device paths route normally */
         const char *dn = wpath + 4;
         bool fs_dev = (isalpha((unsigned char)dn[0]) && dn[1] == ':' && (dn[2] == '\\' || dn[2] == '/')) ||
                       (!strncasecmp(dn, "Volume{", 7) && strlen(dn) >= 45 && dn[43] == '}' && (dn[44] == '\\' || dn[44] == '/')) ||
