@@ -91,6 +91,31 @@ int usbfs_ioctl(int fd, unsigned long req, void *arg)
     return r;
 }
 
+void parse_pipes_for_alt(const std::vector<uint8_t> &config_desc, UCHAR iface_number, UCHAR alt_setting,
+                         std::vector<WINUSB_PIPE_INFORMATION> &pipes_out)
+{
+    pipes_out.clear();
+    const uint8_t *p = config_desc.data(), *end = p + config_desc.size();
+    bool in_alt = false;
+    while ((size_t)(end - p) >= 2 && p[0] >= 2 && (size_t)(end - p) >= p[0]) {
+        if (p[1] == 4 && p[0] >= sizeof(USB_INTERFACE_DESCRIPTOR)) {
+            USB_INTERFACE_DESCRIPTOR id{};
+            memcpy(&id, p, sizeof id);
+            in_alt = (id.bInterfaceNumber == iface_number && id.bAlternateSetting == alt_setting);
+        } else if (p[1] == 5 && p[0] >= 7 && in_alt) {
+            WINUSB_PIPE_INFORMATION pi{};
+            pi.PipeType = (uint32_t)(p[3] & 3u);
+            pi.PipeId = p[2];
+            uint16_t mps = 0;
+            memcpy(&mps, p + 4, 2);
+            pi.MaximumPacketSize = (USHORT)(mps & 0x07FFu);
+            pi.Interval = p[6];
+            pipes_out.push_back(pi);
+        }
+        p += p[0];
+    }
+}
+
 void parse_usb_descriptors(WinUsbInterface &ui, const std::vector<uint8_t> &raw)
 {
     if (raw.size() >= 18 && raw[0] >= 18 && raw[1] == 1) {
@@ -107,27 +132,16 @@ void parse_usb_descriptors(WinUsbInterface &ui, const std::vector<uint8_t> &raw)
         }
     }
     const uint8_t *p = ui.config_desc.data(), *end = p + ui.config_desc.size();
-    bool in_cur_alt = false;
     while ((size_t)(end - p) >= 2 && p[0] >= 2 && (size_t)(end - p) >= p[0]) {
         if (p[1] == 4 && p[0] >= sizeof(USB_INTERFACE_DESCRIPTOR)) {
             USB_INTERFACE_DESCRIPTOR id{};
             memcpy(&id, p, sizeof id);
-            if (id.bInterfaceNumber == ui.iface_number) {
+            if (id.bInterfaceNumber == ui.iface_number)
                 ui.alt_settings.push_back(id);
-                in_cur_alt = (id.bAlternateSetting == ui.alt_setting);
-            } else in_cur_alt = false;
-        } else if (p[1] == 5 && p[0] >= 7 && in_cur_alt) {
-            WINUSB_PIPE_INFORMATION pi{};
-            pi.PipeType = (uint32_t)(p[3] & 3u);
-            pi.PipeId = p[2];
-            uint16_t mps = 0;
-            memcpy(&mps, p + 4, 2);
-            pi.MaximumPacketSize = (USHORT)(mps & 0x07FFu);
-            pi.Interval = p[6];
-            ui.pipes.push_back(pi);
         }
         p += p[0];
     }
+    parse_pipes_for_alt(ui.config_desc, ui.iface_number, ui.alt_setting, ui.pipes);
 }
 
 void read_sysfs_descriptors(const std::string &syspath, std::vector<uint8_t> &out)
@@ -438,22 +452,35 @@ static WINAPI BOOL tt_WinUsb_SetCurrentAlternateSetting(void *iface, UCHAR setti
         tt::ScopedLock lk(g_winusb_lock);
         WinUsbInterface *obj = find_iface_locked(iface);
         if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (!obj->alt_settings.empty() && setting >= obj->alt_settings.size()) {
+        bool valid_alt = obj->alt_settings.empty() ? (setting == 0) : false;
+        for (const auto &d : obj->alt_settings) {
+            if (d.bAlternateSetting == setting) { valid_alt = true; break; }
+        }
+        if (!valid_alt) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
-        obj->alt_setting = setting;
         if (obj->fd >= 0 && obj->claimed && obj->dev_obj && tt_object_try_ref(obj->dev_obj)) {
             fd = obj->fd;
             ifnum = obj->iface_number;
             pin = obj->dev_obj;
+        } else {
+            obj->alt_setting = setting;
+            parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, obj->pipes);
+            return TRUE;
         }
     }
-    if (fd >= 0) {
-        struct usbdevfs_setinterface si = { ifnum, setting };
-        int r = usbfs_ioctl(fd, USBDEVFS_SETINTERFACE, &si);
-        tt_object_release(pin);
-        if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    struct usbdevfs_setinterface si = { ifnum, setting };
+    int r = usbfs_ioctl(fd, USBDEVFS_SETINTERFACE, &si);
+    int e = errno;
+    tt_object_release(pin);
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
+    {
+        tt::ScopedLock lk(g_winusb_lock);
+        WinUsbInterface *obj = find_iface_locked(iface);
+        if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        obj->alt_setting = setting;
+        parse_pipes_for_alt(obj->config_desc, obj->iface_number, setting, obj->pipes);
     }
     return TRUE;
 }
@@ -480,11 +507,21 @@ static WINAPI BOOL tt_WinUsb_QueryPipe(void *iface, UCHAR alt_setting, UCHAR pip
     tt::ScopedLock lk(g_winusb_lock);
     WinUsbInterface *obj = find_iface_locked(iface);
     if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (alt_setting != obj->alt_setting || pipe_index >= obj->pipes.size()) {
+    if (alt_setting == obj->alt_setting) {
+        if (pipe_index >= obj->pipes.size()) {
+            tt_set_last_error(ERR_NO_MORE_ITEMS);
+            return FALSE;
+        }
+        memcpy(pipe_info_out, &obj->pipes[pipe_index], sizeof(WINUSB_PIPE_INFORMATION));
+        return TRUE;
+    }
+    std::vector<WINUSB_PIPE_INFORMATION> alt_pipes;
+    parse_pipes_for_alt(obj->config_desc, obj->iface_number, alt_setting, alt_pipes);
+    if (pipe_index >= alt_pipes.size()) {
         tt_set_last_error(ERR_NO_MORE_ITEMS);
         return FALSE;
     }
-    memcpy(pipe_info_out, &obj->pipes[pipe_index], sizeof(WINUSB_PIPE_INFORMATION));
+    memcpy(pipe_info_out, &alt_pipes[pipe_index], sizeof(WINUSB_PIPE_INFORMATION));
     return TRUE;
 }
 
@@ -573,14 +610,17 @@ static WINAPI BOOL tt_WinUsb_ReadPipe(void *iface, UCHAR pipe_id, UCHAR *buf, UL
         }
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_bulktransfer bt{};
     bt.ep = pipe_id | 0x80u;
     bt.len = buf_len;
     bt.timeout = 5000;
     bt.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_BULK, &bt);
+    int e = errno;
+    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
     return TRUE;
 }
@@ -615,14 +655,17 @@ static WINAPI BOOL tt_WinUsb_WritePipe(void *iface, UCHAR pipe_id, UCHAR *buf, U
         }
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_bulktransfer bt{};
     bt.ep = (unsigned int)(pipe_id & 0x7Fu);
     bt.len = buf_len;
     bt.timeout = 5000;
     bt.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_BULK, &bt);
+    int e = errno;
+    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
     return TRUE;
 }
@@ -661,6 +704,7 @@ static WINAPI BOOL tt_WinUsb_ControlTransfer(void *iface, WINUSB_SETUP_PACKET pk
     }
     if (fd < 0) { tt_set_last_error(ERR_GEN_FAILURE); return FALSE; }
     if (buf_len > 0xFFFFu) { tt_object_release(pin); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ov) tt_overlapped_start(ov);
     struct usbdevfs_ctrltransfer ct{};
     ct.bRequestType = pkt.RequestType;
     ct.bRequest = pkt.Request;
@@ -670,8 +714,10 @@ static WINAPI BOOL tt_WinUsb_ControlTransfer(void *iface, WINUSB_SETUP_PACKET pk
     ct.timeout = 5000;
     ct.data = buf;
     int r = usbfs_ioctl(fd, USBDEVFS_CONTROL, &ct);
+    int e = errno;
+    if (r >= 0 && ov) tt_overlapped_complete(pin, ov, 0, (DWORD)r, true);
     tt_object_release(pin);
-    if (r < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r < 0) { tt_set_last_error(tt_errno_to_win(e)); return FALSE; }
     if (len_out) *len_out = (ULONG)r;
     return TRUE;
 }

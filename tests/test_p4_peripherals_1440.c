@@ -54,19 +54,31 @@ static const BYTE kDescKeyboard[] = {
     0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x25, 0x65, 0x19, 0x00, 0x29, 0x65, 0x81, 0x00,
     0xC0
 };
+/* Vendor-defined HID collection (Usage Page 0xFF00, Usage 0x01: non-gamepad interface on DualSense) */
+static const BYTE kDescVendor[] = {
+    0x06, 0x00, 0xFF, 0x09, 0x01, 0xA1, 0x01,
+    0x09, 0x02, 0x15, 0x00, 0x26, 0xFF, 0x00, 0x75, 0x08, 0x95, 0x04, 0x81, 0x02,
+    0xC0
+};
 
-/* Minimal valid USB device (18B) + configuration (9B) + interface 0 (9B) + 2 bulk endpoints (7B each) = 50B */
+/* Valid USB device (18B) + configuration (wTotalLength=48B):
+ *   iface 0, alt 0: 2 endpoints (0x81 Bulk IN MPS=512, 0x02 Bulk OUT MPS=512)
+ *   iface 0, alt 2 (non-contiguous bAlternateSetting=2): 1 endpoint (0x83 Bulk IN MPS=256) */
 static const BYTE kUsbDescriptors[] = {
     /* Device Descriptor (18 bytes) */
     18, 1, 0x00, 0x02, 0xFF, 0x00, 0x00, 64, 0x34, 0x12, 0x78, 0x56, 0x00, 0x01, 1, 2, 3, 1,
-    /* Configuration Descriptor (9 bytes, wTotalLength = 32) */
-    9, 2, 32, 0, 1, 1, 0, 0x80, 50,
+    /* Configuration Descriptor (9 bytes, wTotalLength = 48) */
+    9, 2, 48, 0, 1, 1, 0, 0x80, 50,
     /* Interface Descriptor (9 bytes, iface 0, alt 0, 2 endpoints, vendor class) */
     9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 0,
     /* Endpoint 0x81 Bulk IN, MPS=512 */
     7, 5, 0x81, 0x02, 0x00, 0x02, 0,
     /* Endpoint 0x02 Bulk OUT, MPS=512 */
-    7, 5, 0x02, 0x02, 0x00, 0x02, 0
+    7, 5, 0x02, 0x02, 0x00, 0x02, 0,
+    /* Interface Descriptor (9 bytes, iface 0, alt 2, 1 endpoint, vendor class) */
+    9, 4, 0, 2, 1, 0xFF, 0x00, 0x00, 0,
+    /* Endpoint 0x83 Bulk IN, MPS=256 */
+    7, 5, 0x83, 0x02, 0x00, 0x01, 0
 };
 
 static BOOL write_file_bytes(const char *path, const void *data, DWORD len)
@@ -332,15 +344,15 @@ static void test_hid_probing(const char *hid_path)
 }
 
 /* 3. Steam Input coexistence filter on HID + SetupAPI */
-static void test_steam_input_hid_filter(const char *tmp_win, const char *ds_path)
+static void test_steam_input_hid_filter(const char *tmp_win, const char *hid_unix, const char *ds_path)
 {
-    /* Baseline: all 3 synthetic HID devices visible (DualSense 054C:0CE6, Steam VG 28DE:11FF, Kbd/DAC 045E:0B13) */
+    /* Baseline: DualSense has 2 HID collections (gamepad + vendor 0xFF00), plus Steam VG & unmanaged keyboard */
     clear_steam_env();
-    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 1);
 
-    /* SDL_GAMECONTROLLER_IGNORE_DEVICES: 0xVVVV/0xPPPP */
+    /* SDL_GAMECONTROLLER_IGNORE_DEVICES: 0xVVVV/0xPPPP hides BOTH gamepad & vendor collections */
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054C/0x0CE6");
     CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
@@ -349,6 +361,27 @@ static void test_steam_input_hid_filter(const char *tmp_win, const char *ds_path
     SetLastError(0);
     HANDLE h_hid = CreateFileA(ds_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(h_hid == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+    /* Child inheriting host-environ SDL_GAMECONTROLLER_IGNORE_DEVICES=0x054C/0x0CE6:
+     * clearing via SetEnvironmentVariableA(..., NULL) must NOT resurrect from host getenv(). */
+    {
+        char exe[MAX_PATH], cmd[MAX_PATH * 2];
+        GetModuleFileNameA(NULL, exe, sizeof(exe));
+        snprintf(cmd, sizeof(cmd), "\"%s\" --cleared-env-check \"%s\"", exe, hid_unix);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+        if (pi.hProcess) {
+            CHECK(WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0);
+            DWORD rc = 99;
+            CHECK(GetExitCodeProcess(pi.hProcess, &rc) && rc == 0);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
 
     /* VID:PID lowercase without 0x */
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "054c:0ce6");
@@ -361,15 +394,17 @@ static void test_steam_input_hid_filter(const char *tmp_win, const char *ds_path
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054C/0x0000");
     CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
 
-    /* SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT overrides IGNORE_DEVICES, hides non-matching gamepads,
-     * and leaves non-gamepad peripherals (keyboard/DAC 045E:0B13) untouched */
-    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x28DE/0x11FF");
+    /* SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT overrides IGNORE_DEVICES for matched VID/PID,
+     * hides non-matching gamepads, AND still honors IGNORE_DEVICES for vendor-defined HID collections
+     * while leaving unmanaged non-gamepad peripherals (keyboard 045E:0B13) untouched */
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x28DE/0x11FF,0x054C/0x0CE6");
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x28DE/0x11FF");
     CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 1);
 
-    /* SteamVirtualGamepadInfo VDF file: hides translated physical 054C:0CE6, keeps Steam VG 28DE:11FF & unmanaged 045E:0B13 */
+    /* SteamVirtualGamepadInfo VDF file: hides translated physical 054C:0CE6 (both gamepad & vendor
+     * collections, with or without EXCEPT set), keeps Steam VG 28DE:11FF & unmanaged 045E:0B13 */
     clear_steam_env();
     char vdf_win[MAX_PATH], vdf_unix[MAX_PATH];
     snprintf(vdf_win, sizeof(vdf_win), "%s\\steam_vg_info.vdf", tmp_win);
@@ -388,11 +423,16 @@ static void test_steam_input_hid_filter(const char *tmp_win, const char *ds_path
     CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 1);
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x28DE/0x11FF");
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
+    CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 1);
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", NULL);
 
     /* Explicit hidraw allowlist overrides Steam Input & PROTON_DISABLE_HIDRAW (e.g. DualSense adaptive triggers opt-in) */
     SetEnvironmentVariableA("PROTON_DISABLE_HIDRAW", "1");
     SetEnvironmentVariableA("TITANIA_HIDRAW_ALLOW", "0x054C/0x0CE6");
-    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 0);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 0);
 
@@ -406,14 +446,14 @@ static void test_steam_input_hid_filter(const char *tmp_win, const char *ds_path
     CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 0);
     SetEnvironmentVariableA("PROTON_ENABLE_HIDRAW", "0x054C/0x0CE6");
-    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 0);
 
     /* Malformed env vars must not crash or block valid devices */
     clear_steam_env();
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "garbage,0xZZZZ/0x1111,0x12345/0x0001,0/0,,,:,/");
     SetEnvironmentVariableA("SteamVirtualGamepadInfo", "/nonexistent/does_not_exist_1440.vdf");
-    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
     CHECK(count_ifaces(&kGuidHid, "vid_28de&pid_11ff", NULL, 0) == 1);
     CHECK(count_ifaces(&kGuidHid, "vid_045e&pid_0b13", NULL, 0) == 1);
 
@@ -435,6 +475,11 @@ typedef struct {
 } MY_USB_IFACE_DESC;
 #pragma pack(pop)
 
+typedef struct {
+    UCHAR RequestType, Request;
+    USHORT Value, Index, Length;
+} MY_WINUSB_SETUP_PACKET;
+
 static void test_winusb(const char *tmp_win)
 {
     HMODULE mod = LoadLibraryA("winusb.dll");
@@ -445,7 +490,11 @@ static void test_winusb(const char *tmp_win)
     BOOL (WINAPI *pFree)(void *) = (void *)GetProcAddress(mod, "WinUsb_Free");
     BOOL (WINAPI *pGetDesc)(void *, UCHAR, UCHAR, USHORT, UCHAR *, ULONG, ULONG *) = (void *)GetProcAddress(mod, "WinUsb_GetDescriptor");
     BOOL (WINAPI *pQueryIface)(void *, UCHAR, MY_USB_IFACE_DESC *) = (void *)GetProcAddress(mod, "WinUsb_QueryInterfaceSettings");
+    BOOL (WINAPI *pSetAlt)(void *, UCHAR) = (void *)GetProcAddress(mod, "WinUsb_SetCurrentAlternateSetting");
+    BOOL (WINAPI *pGetAlt)(void *, UCHAR *) = (void *)GetProcAddress(mod, "WinUsb_GetCurrentAlternateSetting");
     BOOL (WINAPI *pQueryPipe)(void *, UCHAR, UCHAR, MY_WINUSB_PIPE_INFO *) = (void *)GetProcAddress(mod, "WinUsb_QueryPipe");
+    BOOL (WINAPI *pResetPipe)(void *, UCHAR) = (void *)GetProcAddress(mod, "WinUsb_ResetPipe");
+    BOOL (WINAPI *pCtrlXfer)(void *, MY_WINUSB_SETUP_PACKET, UCHAR *, ULONG, ULONG *, OVERLAPPED *) = (void *)GetProcAddress(mod, "WinUsb_ControlTransfer");
     BOOL (WINAPI *pQueryDev)(void *, ULONG, ULONG *, void *) = (void *)GetProcAddress(mod, "WinUsb_QueryDeviceInformation");
     BOOL (WINAPI *pSetPipePol)(void *, UCHAR, ULONG, ULONG, void *) = (void *)GetProcAddress(mod, "WinUsb_SetPipePolicy");
     BOOL (WINAPI *pGetPipePol)(void *, UCHAR, ULONG, ULONG *, void *) = (void *)GetProcAddress(mod, "WinUsb_GetPipePolicy");
@@ -453,7 +502,8 @@ static void test_winusb(const char *tmp_win)
     void *(WINAPI *pParseDesc)(void *, ULONG, void *, LONG) = (void *)GetProcAddress(mod, "WinUsb_ParseDescriptors");
     void *(WINAPI *pParseCfg)(void *, void *, LONG, LONG, LONG, LONG, LONG) = (void *)GetProcAddress(mod, "WinUsb_ParseConfigurationDescriptor");
 
-    CHECK(pInit && pFree && pGetDesc && pQueryIface && pQueryPipe && pQueryDev && pSetPipePol && pGetPipePol && pGetPowPol && pParseDesc && pParseCfg);
+    CHECK(pInit && pFree && pGetDesc && pQueryIface && pSetAlt && pGetAlt && pQueryPipe && pResetPipe && pCtrlXfer &&
+          pQueryDev && pSetPipePol && pGetPipePol && pGetPowPol && pParseDesc && pParseCfg);
     if (!pInit || !pFree) return;
 
     /* Invalid / non-USB handles */
@@ -475,10 +525,14 @@ static void test_winusb(const char *tmp_win)
     }
 
     /* Synthetic USB sysfs root with unmanaged USB utility (1234:5678) + DualSense (054C:0CE6) */
-    char usb_win[MAX_PATH], usb_unix[MAX_PATH];
+    char usb_win[MAX_PATH], usb_unix[MAX_PATH], usb_devdir[MAX_PATH], usb_devnode[MAX_PATH];
     snprintf(usb_win, sizeof(usb_win), "%s\\usbroot", tmp_win);
     create_fake_usb_dev(usb_win, "1-1", 0x1234, 0x5678, 1, 2, "Titania USB DAC\n", "DAC0001\n", kUsbDescriptors, sizeof(kUsbDescriptors));
     create_fake_usb_dev(usb_win, "1-2", 0x054C, 0x0CE6, 1, 3, "DualSense\n", "DS0001\n", kUsbDescriptors, sizeof(kUsbDescriptors));
+    snprintf(usb_devdir, sizeof(usb_devdir), "%s\\dev\\bus\\usb\\001", usb_win);
+    mkdir_p(usb_devdir);
+    snprintf(usb_devnode, sizeof(usb_devnode), "%s\\002", usb_devdir);
+    CHECK(write_file_bytes(usb_devnode, "", 0));
     win_to_unix_zpath(usb_win, usb_unix, sizeof(usb_unix));
 
     clear_steam_env();
@@ -489,13 +543,27 @@ static void test_winusb(const char *tmp_win)
     CHECK(count_ifaces(&kGuidUsbDev, "vid_054c&pid_0ce6", ds_usb_path, sizeof(ds_usb_path)) == 1);
     CHECK(dac_path[0] != 0 && ds_usb_path[0] != 0);
 
-    /* Steam Input filter hides 054C:0CE6 on WinUSB / SetupAPI USB too, while unmanaged 1234:5678 stays */
+    /* Steam Input filter hides 054C:0CE6 on WinUSB / SetupAPI USB too (including when EXCEPT is ALSO set!),
+     * while unmanaged 1234:5678 stays visible. */
     SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x054C/0x0CE6");
+    CHECK(count_ifaces(&kGuidUsbDev, "vid_1234&pid_5678", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidUsbDev, "vid_054c&pid_0ce6", NULL, 0) == 0);
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", "0x28DE/0x11FF");
     CHECK(count_ifaces(&kGuidUsbDev, "vid_1234&pid_5678", NULL, 0) == 1);
     CHECK(count_ifaces(&kGuidUsbDev, "vid_054c&pid_0ce6", NULL, 0) == 0);
     SetLastError(0);
     HANDLE h_blocked = CreateFileA(ds_usb_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(h_blocked == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    /* EXCEPT + SteamVirtualGamepadInfo VDF also hides 054C:0CE6 on WinUSB while keeping 1234:5678 */
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", NULL);
+    char vdf_win[MAX_PATH], vdf_unix[MAX_PATH];
+    snprintf(vdf_win, sizeof(vdf_win), "%s\\steam_vg_info.vdf", tmp_win);
+    win_to_unix_zpath(vdf_win, vdf_unix, sizeof(vdf_unix));
+    SetEnvironmentVariableA("SteamVirtualGamepadInfo", vdf_unix);
+    CHECK(count_ifaces(&kGuidUsbDev, "vid_1234&pid_5678", NULL, 0) == 1);
+    CHECK(count_ifaces(&kGuidUsbDev, "vid_054c&pid_0ce6", NULL, 0) == 0);
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT", NULL);
+    SetEnvironmentVariableA("SteamVirtualGamepadInfo", NULL);
 
     /* Opt-in open of unmanaged 1234:5678 (access=0 inspects descriptors without touching /dev/bus/usb) */
     HANDLE h_dac = CreateFileA(dac_path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
@@ -507,18 +575,33 @@ static void test_winusb(const char *tmp_win)
             BYTE dbuf[64];
             ULONG dlen = 0;
             CHECK(pGetDesc(iface, 1, 0, 0, dbuf, sizeof(dbuf), &dlen) && dlen == 18 && dbuf[1] == 1);
-            CHECK(pGetDesc(iface, 2, 0, 0, dbuf, sizeof(dbuf), &dlen) && dlen == 32 && dbuf[1] == 2);
+            CHECK(pGetDesc(iface, 2, 0, 0, dbuf, sizeof(dbuf), &dlen) && dlen == 48 && dbuf[1] == 2);
 
             MY_USB_IFACE_DESC idesc;
             memset(&idesc, 0, sizeof(idesc));
-            CHECK(pQueryIface(iface, 0, &idesc) && idesc.bInterfaceNumber == 0 && idesc.bNumEndpoints == 2);
-            CHECK(!pQueryIface(iface, 1, &idesc) && GetLastError() == ERROR_NO_MORE_ITEMS);
+            CHECK(pQueryIface(iface, 0, &idesc) && idesc.bInterfaceNumber == 0 && idesc.bAlternateSetting == 0 && idesc.bNumEndpoints == 2);
+            CHECK(pQueryIface(iface, 1, &idesc) && idesc.bInterfaceNumber == 0 && idesc.bAlternateSetting == 2 && idesc.bNumEndpoints == 1);
+            CHECK(!pQueryIface(iface, 2, &idesc) && GetLastError() == ERROR_NO_MORE_ITEMS);
 
             MY_WINUSB_PIPE_INFO pi;
             memset(&pi, 0, sizeof(pi));
             CHECK(pQueryPipe(iface, 0, 0, &pi) && pi.PipeId == 0x81 && pi.MaximumPacketSize == 512);
             CHECK(pQueryPipe(iface, 0, 1, &pi) && pi.PipeId == 0x02 && pi.MaximumPacketSize == 512);
             CHECK(!pQueryPipe(iface, 0, 2, &pi) && GetLastError() == ERROR_NO_MORE_ITEMS);
+            /* Querying non-active non-contiguous alt setting 2 directly before switching */
+            CHECK(pQueryPipe(iface, 2, 0, &pi) && pi.PipeId == 0x83 && pi.MaximumPacketSize == 256);
+            CHECK(!pQueryPipe(iface, 1, 0, &pi) && GetLastError() == ERROR_NO_MORE_ITEMS);
+
+            /* Non-existent alt setting 1 must fail ERROR_INVALID_PARAMETER without changing alt_setting */
+            UCHAR cur_alt = 0xFF;
+            CHECK(!pSetAlt(iface, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(pGetAlt(iface, &cur_alt) && cur_alt == 0);
+            /* Valid non-contiguous alt setting 2 succeeds and refreshes active pipes */
+            CHECK(pSetAlt(iface, 2));
+            CHECK(pGetAlt(iface, &cur_alt) && cur_alt == 2);
+            CHECK(pQueryPipe(iface, 2, 0, &pi) && pi.PipeId == 0x83 && pi.MaximumPacketSize == 256);
+            CHECK(pResetPipe(iface, 0x83));
+            CHECK(!pResetPipe(iface, 0x81) && GetLastError() == ERROR_INVALID_PARAMETER);
 
             /* Device speed & policy probing */
             UCHAR speed = 0;
@@ -534,9 +617,9 @@ static void test_winusb(const char *tmp_win)
             CHECK(!pGetPowPol(iface, 0x81, (ULONG *)(uintptr_t)0x1000, &speed) && GetLastError() == ERROR_INVALID_PARAMETER);
 
             /* Descriptor parser bounds checks */
-            CHECK(pParseDesc((void *)(kUsbDescriptors + 18), 32, (void *)(kUsbDescriptors + 18), 4) != NULL);
-            CHECK(pParseDesc(NULL, 32, (void *)kUsbDescriptors, 4) == NULL);
-            CHECK(pParseCfg((void *)(kUsbDescriptors + 18), (void *)(kUsbDescriptors + 18), 0, 0, 0xFF, -1, -1) != NULL);
+            CHECK(pParseDesc((void *)(kUsbDescriptors + 18), 48, (void *)(kUsbDescriptors + 18), 4) != NULL);
+            CHECK(pParseDesc(NULL, 48, (void *)kUsbDescriptors, 4) == NULL);
+            CHECK(pParseCfg((void *)(kUsbDescriptors + 18), (void *)(kUsbDescriptors + 18), 0, 2, 0xFF, -1, -1) != NULL);
             CHECK(pParseCfg((void *)(uintptr_t)0x1000, (void *)(uintptr_t)0x1000, -1, -1, -1, -1, -1) == NULL);
 
             CHECK(pFree(iface));
@@ -544,6 +627,30 @@ static void test_winusb(const char *tmp_win)
         }
         CloseHandle(h_dac);
     }
+
+    /* Overlapped ControlTransfer path resets ov.hEvent via tt_overlapped_start before ioctl */
+    HANDLE h_ov = CreateFileA(dac_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(h_ov != INVALID_HANDLE_VALUE);
+    if (h_ov != INVALID_HANDLE_VALUE) {
+        iface = NULL;
+        CHECK(pInit(h_ov, &iface) && iface != NULL);
+        if (iface) {
+            HANDLE ev = CreateEventA(NULL, TRUE, TRUE, NULL);
+            CHECK(ev != NULL && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0);
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            ov.hEvent = ev;
+            MY_WINUSB_SETUP_PACKET pkt = { 0x80, 0x06, 0x0100, 0, 4 };
+            UCHAR cbuf[4] = { 0 };
+            CHECK(!pCtrlXfer(iface, pkt, cbuf, sizeof(cbuf), NULL, &ov));
+            CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
+            CloseHandle(ev);
+            CHECK(pFree(iface));
+        }
+        CloseHandle(h_ov);
+    }
+
     SetEnvironmentVariableA("TITANIA_USB_ROOT", NULL);
     clear_steam_env();
 }
@@ -600,6 +707,30 @@ static void test_comm_probing(const char *tmp_win)
     CHECK(!GetDefaultCommConfigW(L"COM254", &cc, (DWORD *)(uintptr_t)0x1000) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(!SetDefaultCommConfigA((const char *)(uintptr_t)0x1000, &cc, sizeof(cc)) && GetLastError() == ERROR_FILE_NOT_FOUND);
     CHECK(!SetDefaultCommConfigW(L"COM254", (LPCOMMCONFIG)(uintptr_t)0x1000, sizeof(cc)) && GetLastError() == ERROR_NOACCESS);
+
+    /* Guard-page unterminated strings must fail cleanly without faulting */
+    SYSTEM_INFO sysi;
+    GetSystemInfo(&sysi);
+    DWORD ps = sysi.dwPageSize ? sysi.dwPageSize : 4096;
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, ps * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(guard != NULL);
+    if (guard) {
+        DWORD oldp = 0;
+        CHECK(VirtualProtect(guard + ps, ps, PAGE_NOACCESS, &oldp));
+        char *ua = (char *)(guard + ps - 9);
+        memcpy(ua, "baud=9600", 9); /* no NUL before PAGE_NOACCESS */
+        CHECK(!BuildCommDCBAndTimeoutsA(ua, &dcb, &to) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!GetDefaultCommConfigA(ua, &cc, &ccsz) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!SetDefaultCommConfigA(ua, &cc, sizeof(cc)) && GetLastError() == ERROR_FILE_NOT_FOUND);
+
+        WCHAR *uw = (WCHAR *)(guard + ps - 18);
+        const WCHAR srcw[9] = { 'b','a','u','d','=','9','6','0','0' };
+        memcpy(uw, srcw, sizeof(srcw)); /* no NUL before PAGE_NOACCESS */
+        CHECK(!BuildCommDCBAndTimeoutsW(uw, &dcb, &to) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!GetDefaultCommConfigW(uw, &cc, &ccsz) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!SetDefaultCommConfigW(uw, &cc, sizeof(cc)) && GetLastError() == ERROR_FILE_NOT_FOUND);
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
 }
 
 /* 6. Evdev / XInput / DirectInput / winmm_joy coexistence mode (--evdev-check <baseline|ignore|except|vdf>) */
@@ -684,6 +815,8 @@ static int run_evdev_check(const char *mode)
 
     if (!strcmp(mode, "baseline")) {
         CHECK(xi_ds == 1 && xi_vg == 1);
+        /* Steam Virtual Gamepad (event2) still wins XInput slot 0 over lower-numbered HOTAS (event0) & DualSense (event1) */
+        CHECK(slot0_vid == 0x28DE && slot0_pid == 0x11FF);
         CHECK(di.has_ds == 1 && di.has_vg == 1 && di.has_hotas == 1);
         CHECK(mm_ds == 1 && mm_vg == 1 && mm_hotas == 1);
     } else if (!strcmp(mode, "ignore") || !strcmp(mode, "vdf")) {
@@ -707,32 +840,80 @@ static int run_evdev_check(const char *mode)
     return g_fails ? 1 : 0;
 }
 
+static int run_cleared_env_check(const char *hid_unix)
+{
+    SetEnvironmentVariableA("TITANIA_HID_ROOT", hid_unix);
+    /* Inherited SDL_GAMECONTROLLER_IGNORE_DEVICES=0x054C/0x0CE6 hides DualSense initially */
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 0);
+    /* Clearing it in Windows env must NOT resurrect from host getenv() */
+    SetEnvironmentVariableA("SDL_GAMECONTROLLER_IGNORE_DEVICES", NULL);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
+    return g_fails ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && !strcmp(argv[1], "--evdev-check"))
         return run_evdev_check(argv[2]);
+    if (argc >= 3 && !strcmp(argv[1], "--cleared-env-check"))
+        return run_cleared_env_check(argv[2]);
 
     char tmp_dir[MAX_PATH], hid_win[MAX_PATH], hid_unix[MAX_PATH];
     snprintf(tmp_dir, sizeof(tmp_dir), "Z:\\tmp\\tt_p4_periph_%lu", (unsigned long)GetCurrentProcessId());
     mkdir_p(tmp_dir);
 
-    /* Build synthetic TITANIA_HID_ROOT with DualSense, Steam Virtual Gamepad, and Keyboard/DAC */
+    /* Build synthetic TITANIA_HID_ROOT with DualSense (gamepad + vendor 0xFF00), Steam VG, and Keyboard */
     snprintf(hid_win, sizeof(hid_win), "%s\\hidroot", tmp_dir);
     create_fake_hid_dev(hid_win, 0, 3, 0x054C, 0x0CE6, "DualSense Wireless Controller", kDescGamepad, sizeof(kDescGamepad));
     create_fake_hid_dev(hid_win, 1, 6, 0x28DE, 0x11FF, "Steam Virtual Gamepad", kDescGamepad, sizeof(kDescGamepad));
     create_fake_hid_dev(hid_win, 2, 3, 0x045E, 0x0B13, "Unmanaged USB Keyboard", kDescKeyboard, sizeof(kDescKeyboard));
+    create_fake_hid_dev(hid_win, 3, 3, 0x054C, 0x0CE6, "DualSense Wireless Controller", kDescVendor, sizeof(kDescVendor));
     win_to_unix_zpath(hid_win, hid_unix, sizeof(hid_unix));
 
     clear_steam_env();
     SetEnvironmentVariableA("TITANIA_HID_ROOT", hid_unix);
 
     char ds_path[512] = "";
-    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", ds_path, sizeof(ds_path)) == 1);
+    CHECK(count_ifaces(&kGuidHid, "vid_054c&pid_0ce6", NULL, 0) == 2);
+    /* Pick the gamepad HID collection (UsagePage=1, Usage=5) regardless of readdir() order */
+    {
+        HDEVINFO set = SetupDiGetClassDevsA(&kGuidHid, NULL, NULL, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (set != INVALID_HANDLE_VALUE) {
+            for (DWORD i = 0; !ds_path[0]; i++) {
+                SP_DEVICE_INTERFACE_DATA ifd;
+                memset(&ifd, 0, sizeof(ifd));
+                ifd.cbSize = sizeof(ifd);
+                if (!SetupDiEnumDeviceInterfaces(set, NULL, &kGuidHid, i, &ifd)) break;
+                DWORD need = 0;
+                SetupDiGetDeviceInterfaceDetailA(set, &ifd, NULL, 0, &need, NULL);
+                if (!need || need > 4096) continue;
+                BYTE buf[4096];
+                SP_DEVICE_INTERFACE_DETAIL_DATA_A *det = (SP_DEVICE_INTERFACE_DETAIL_DATA_A *)buf;
+                det->cbSize = sizeof(*det);
+                if (!SetupDiGetDeviceInterfaceDetailA(set, &ifd, det, need, &need, NULL)) continue;
+                HANDLE h = CreateFileA(det->DevicePath, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+                if (h != INVALID_HANDLE_VALUE) {
+                    HIDD_ATTRIBUTES a;
+                    a.Size = sizeof(a);
+                    PHIDP_PREPARSED_DATA pd = NULL;
+                    HIDP_CAPS c;
+                    if (HidD_GetAttributes(h, &a) && a.VendorID == 0x054C && a.ProductID == 0x0CE6 &&
+                        HidD_GetPreparsedData(h, &pd) && pd) {
+                        if (HidP_GetCaps(pd, &c) == HIDP_STATUS_SUCCESS && c.UsagePage == 1 && c.Usage == 5)
+                            snprintf(ds_path, sizeof(ds_path), "%s", det->DevicePath);
+                        HidD_FreePreparsedData(pd);
+                    }
+                    CloseHandle(h);
+                }
+            }
+            SetupDiDestroyDeviceInfoList(set);
+        }
+    }
     CHECK(ds_path[0] != 0);
 
     test_setupapi_abi_and_probing(ds_path);
     test_hid_probing(ds_path);
-    test_steam_input_hid_filter(tmp_dir, ds_path);
+    test_steam_input_hid_filter(tmp_dir, hid_unix, ds_path);
     test_winusb(tmp_dir);
     test_comm_probing(tmp_dir);
 

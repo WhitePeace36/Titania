@@ -294,8 +294,19 @@ static inline bool tt_si_getenv(const char *name, std::string &out)
         free(v);
         return !out.empty();
     }
-    if (const char *g = getenv(name)) {
-        if (*g) { out = g; return true; }
+    /* Once Windows env (tt_peb) is initialized, trust tt_env_get() alone for non-TITANIA_*
+     * vars so SetEnvironmentVariable(..., NULL) or custom child env blocks are not resurrected
+     * from host environ. TITANIA_* vars are intentionally omitted from PEB unless TITANIA_TEST_ENV=1
+     * (src/process_env.cpp), so fall back to host getenv() only for those when !test_env. */
+    bool allow_host = !tt_peb;
+    if (!allow_host && !strncmp(name, "TITANIA_", 8)) {
+        const char *te = getenv("TITANIA_TEST_ENV");
+        allow_host = !(te && !strcmp(te, "1"));
+    }
+    if (allow_host) {
+        if (const char *g = getenv(name)) {
+            if (*g) { out = g; return true; }
+        }
     }
     return false;
 }
@@ -349,7 +360,6 @@ static inline bool tt_si_device_hidden(const tt_si_policy &pol, tt_si_backend ba
         if (pol.steam_vg_active && is_vg) return false;
         if (backend == TT_SI_EVDEV) return true;
         if (backend == TT_SI_HIDRAW && is_game_controller) return true;
-        return false;
     }
 
     if (tt_si_list_matches(pol.ignore_list, vid, pid)) {

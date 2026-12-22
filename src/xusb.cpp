@@ -43,7 +43,6 @@
 #include "hid.h"
 #include "nt_io.h"
 #include "joystick.h"
-#include "util/steam_input_filter.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -474,7 +473,7 @@ HANDLE tt_xusb_open(const char *path, DWORD access, DWORD flags)
     uint32_t joy;
     if (!tt_xusb_path_lookup(path, &joy)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     tt_joy_info ji;
-    if (!tt_joy_info_of(joy, &ji) || tt_si_device_hidden(TT_SI_EVDEV, ji.vendor, ji.product, ji.name, true)) {
+    if (!tt_joy_info_of(joy, &ji)) {
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }

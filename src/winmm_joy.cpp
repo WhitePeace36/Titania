@@ -10,7 +10,6 @@
  */
 #include "com.h"
 #include "joystick.h"
-#include "util/steam_input_filter.h"
 
 namespace {
 
@@ -53,15 +52,8 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void refresh()
 {
     tt_joy_info list[MAX_JOY * 2];
-    int raw_n = tt_joy_list(list, MAX_JOY * 2);
-    if (raw_n > (int)(MAX_JOY * 2)) raw_n = MAX_JOY * 2;
-    tt_si_policy pol;
-    tt_si_load_policy(pol);
-    int n = 0;
-    for (int i = 0; i < raw_n; i++) {
-        if (!tt_si_device_hidden(pol, TT_SI_EVDEV, list[i].vendor, list[i].product, list[i].name, true))
-            list[n++] = list[i];
-    }
+    int n = tt_joy_list(list, MAX_JOY * 2);
+    if (n > (int)(MAX_JOY * 2)) n = MAX_JOY * 2;
     for (Slot &s : slots) {
         if (!s.id || s.unplugged) continue;
         bool there = false;

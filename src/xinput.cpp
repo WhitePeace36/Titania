@@ -108,6 +108,7 @@ struct Pad {
     bool ff_pend = false, ff_busy = false; /* ff_ps/ff_pw wait for the input thread (RUMBLE_MIN_MS or in-flight ioctl) */
     WORD ff_ps = 0, ff_pw = 0;
     int slot = -1;
+    int slot_prio = 0;               /* 2: Steam Virtual Gamepad, 1: BTN_GAMEPAD pad, 0: non-gamepad stick/wheel */
     /* staged by events, published at SYN_REPORT */
     XINPUT_GAMEPAD pend = {};
     WORD pend_btn = 0;
@@ -516,13 +517,17 @@ void open_device(const std::string &path)
         delete p;
         return;
     }
-    if (tt_si_device_hidden(TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) {
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    if (tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) {
         TT_TRACE("xinput: hidden by Steam Input filter: %s \"%s\" (%04x:%04x)\n", path.c_str(), p->name.c_str(), p->vendor, p->product);
         if (p->fflog) fclose(p->fflog);
         close(p->fd);
         delete p;
         return;
     }
+    p->slot_prio = tt_si_is_steam_virtual_gamepad(p->vendor, p->product, p->name.c_str(), &pol.steam_vg_virt) ? 2
+                 : p->keys.test(BTN_GAMEPAD) ? 1 : 0;
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
     p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
@@ -530,7 +535,25 @@ void open_device(const std::string &path)
     if (!p->synthetic) sync_evdev(*p);
     if (!p->synthetic || getenv("TITANIA_SYSFS")) p->bat_resolve_at = 1;   /* the input thread looks for its battery */
     pthread_mutex_lock(&xi.lock);
-    for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
+    if (xi.slot[0] && p->slot_prio > xi.slot[0]->slot_prio) {
+        /* Prioritize Steam Virtual Gamepad (and BTN_GAMEPAD pads) over non-gamepad HOTAS/wheels for slot 0. */
+        int free_s = -1;
+        for (int i = 1; i < 4; i++) if (!xi.slot[i]) { free_s = i; break; }
+        Pad *prev = xi.slot[0];
+        if (free_s >= 0) {
+            xi.slot[free_s] = prev;
+            prev->slot = free_s;
+            xi.keyq[free_s].clear();
+            publish(free_s);
+        } else {
+            prev->slot = -1;
+        }
+        xi.slot[0] = p;
+        p->slot = 0;
+        xi.keyq[0].clear();
+    } else {
+        for (int i = 0; i < 4; i++) if (!xi.slot[i]) { xi.slot[i] = p; p->slot = i; xi.keyq[i].clear(); break; }
+    }
     p->id = ++xi.next_id;
     commit(*p, false);
     publish(p->slot);   /* commit publishes only a change */
@@ -1165,18 +1188,27 @@ static WINAPI DWORD tt_xinput14_ord109_stub(void) { return 50; /* ERROR_NOT_SUPP
 int tt_joy_list(tt_joy_info *out, int max)
 {
     pthread_once(&xi.once, start);
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
     pthread_mutex_lock(&xi.lock);
     int n = 0;
-    for (Pad *p : xi.pads) { if (n < max && out) fill_info(*p, &out[n]); n++; }
+    for (Pad *p : xi.pads) {
+        if (tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) continue;
+        if (n < max && out) fill_info(*p, &out[n]);
+        n++;
+    }
     pthread_mutex_unlock(&xi.lock);
     return n;
 }
 bool tt_joy_info_of(uint32_t id, tt_joy_info *out)
 {
     pthread_once(&xi.once, start);
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
     pthread_mutex_lock(&xi.lock);
     Pad *p = by_id_locked(id);
-    if (p) fill_info(*p, out);
+    if (p && tt_si_device_hidden(pol, TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) p = nullptr;
+    if (p && out) fill_info(*p, out);
     pthread_mutex_unlock(&xi.lock);
     return p != nullptr;
 }
