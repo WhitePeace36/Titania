@@ -8051,3 +8051,5 @@ src/qedit.cpp                  ^(wave_bc_com_outer_1439|dshow)\b
 src/quartz.cpp                 ^(wave_bc_com_outer_1439|dshow)\b
 src/rpcproxy.cpp               ^(wave_bc_com_outer_1439|marshal)\b
 tests/test_wave_bc_com_outer_1439.c ^wave_bc_com_outer_1439\b
+src/cmd_exe.cpp                ^wave_bb_cmd_1439\b
+tests/test_wave_bb_cmd_1439.c  ^wave_bb_cmd_1439\b
