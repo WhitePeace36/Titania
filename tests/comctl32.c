@@ -3465,11 +3465,34 @@ int main(void)
     test_topic_402_reentrant_destroy();
     test_audit14_reentrancy();
 
-    /* ordinal-only imports resolve */
+    /* ordinal-only imports resolve (v5 #410/#413; v6 #345 TaskDialogIndirect under v6 ActCtx) */
     HMODULE cc = GetModuleHandleW(L"comctl32.dll");
     if (!cc) cc = LoadLibraryW(L"comctl32.dll");
     CHECK(GetProcAddress(cc, (LPCSTR)410) && GetProcAddress(cc, (LPCSTR)410) == GetProcAddress(cc, "SetWindowSubclass") && GetProcAddress(cc, (LPCSTR)413) != NULL);
-    CHECK(GetProcAddress(cc, (LPCSTR)345) != NULL);   /* TaskDialogIndirect */
+    CHECK(GetProcAddress(cc, (LPCSTR)345) == NULL);   /* TaskDialogIndirect is v6-only */
+    {
+        static const char xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"Titania.CC6.Test\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH + 32];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof mp, "%scc6_ord_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof xml - 1), &wr, NULL); CloseHandle(hf); }
+        ACTCTXA act = { sizeof act }; act.lpSource = mp;
+        HANDLE hctx = CreateActCtxA(&act);
+        ULONG_PTR cookie = 0;
+        CHECK(hctx != INVALID_HANDLE_VALUE && ActivateActCtx(hctx, &cookie));
+        HMODULE cc6 = LoadLibraryW(L"comctl32.dll");
+        CHECK(cc6 != NULL && cc6 != cc && GetProcAddress(cc6, (LPCSTR)345) != NULL);   /* TaskDialogIndirect */
+        if (cc6) FreeLibrary(cc6);
+        if (hctx != INVALID_HANDLE_VALUE) { DeactivateActCtx(0, cookie); ReleaseActCtx(hctx); }
+        DeleteFileA(mp);
+    }
 
     if (!fails) printf("COMCTL32 OK\n");
     return fails;

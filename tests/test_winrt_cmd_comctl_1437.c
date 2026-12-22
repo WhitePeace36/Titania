@@ -298,8 +298,32 @@ typedef struct {
 
 static void test_comctl32_forged_iml(void)
 {
-    HMODULE cc = LoadLibraryA("comctl32.dll");
-    CHECK(cc != NULL, "LoadLibrary(comctl32.dll)");
+    /* HIMAGELIST_QueryInterface is v6-only on Win11: load comctl32 v6 under a v6 ActCtx */
+    HMODULE cc = NULL;
+    {
+        static const char xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"Titania.W1437.CC6\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH + 32];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof mp, "%sw1437_cc6_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof xml - 1), &wr, NULL); CloseHandle(hf); }
+        ACTCTXA act = { sizeof act }; act.lpSource = mp;
+        HANDLE hctx = CreateActCtxA(&act);
+        ULONG_PTR cookie = 0;
+        if (hctx != INVALID_HANDLE_VALUE && ActivateActCtx(hctx, &cookie)) {
+            cc = LoadLibraryA("comctl32.dll");
+            DeactivateActCtx(0, cookie);
+        }
+        if (hctx != INVALID_HANDLE_VALUE) ReleaseActCtx(hctx);
+        DeleteFileA(mp);
+    }
+    CHECK(cc != NULL, "LoadLibrary(comctl32.dll v6)");
     if (!cc) return;
     typedef HRESULT (WINAPI *pHimlQI_t)(HIMAGELIST, REFIID, void **);
     pHimlQI_t pHimlQI = (pHimlQI_t)GetProcAddress(cc, "HIMAGELIST_QueryInterface");

@@ -421,7 +421,32 @@ static void test_comctl32(HWND parent)
     ilm_t pMerge = (ilm_t)GetProcAddress(cc, "ImageList_Merge");
     ilw_t pWrite = (ilw_t)GetProcAddress(cc, "ImageList_Write");
     ilr_t pRead = (ilr_t)GetProcAddress(cc, "ImageList_Read");
-    ilqi_t pQI = (ilqi_t)GetProcAddress(cc, "HIMAGELIST_QueryInterface");
+    /* HIMAGELIST_QueryInterface is v6-only on Win11: load comctl32 v6 under a v6 ActCtx */
+    HMODULE cc6 = NULL;
+    {
+        static const char xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"Titania.P3UI.CC6\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH + 32];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof mp, "%sp3ui_cc6_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof xml - 1), &wr, NULL); CloseHandle(hf); }
+        ACTCTXA act = { sizeof act }; act.lpSource = mp;
+        HANDLE hctx = CreateActCtxA(&act);
+        ULONG_PTR cookie = 0;
+        if (hctx != INVALID_HANDLE_VALUE && ActivateActCtx(hctx, &cookie)) {
+            cc6 = LoadLibraryA("comctl32.dll");
+            DeactivateActCtx(0, cookie);
+        }
+        if (hctx != INVALID_HANDLE_VALUE) ReleaseActCtx(hctx);
+        DeleteFileA(mp);
+    }
+    ilqi_t pQI = (ilqi_t)(cc6 ? GetProcAddress(cc6, "HIMAGELIST_QueryInterface") : NULL);
     ilsf_t pFilter = (ilsf_t)GetProcAddress(cc, "ImageList_SetFilter");
     rcn_t pRcn = (rcn_t)GetProcAddress(cc, "RegisterClassNameW");
 

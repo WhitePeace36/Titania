@@ -2876,7 +2876,6 @@ static void test_builtin_eat_ordinals(void)
         { "oleaut32.dll", 150, "SysAllocStringByteLen" },
         { "comctl32.dll", 5,   "DrawStatusTextA" },
         { "comctl32.dll", 17,  "InitCommonControls" },
-        { "comctl32.dll", 345, "TaskDialogIndirect" },
         { "comctl32.dll", 410, "SetWindowSubclass" },
         { "shell32.dll",  165, "SHCreateDirectory" },
         { "shell32.dll",  680, "IsUserAnAdmin" },
@@ -2900,6 +2899,34 @@ static void test_builtin_eat_ordinals(void)
         if (!eat || (int)(is_fwd != 0) != expect_fwd || (!expect_fwd && eat != byo) || byo != byn)
             printf("EAT ord %s #%u (%s): eat=%p fwd=%lu byo=%p byn=%p\n",
                    cases[i].dll, cases[i].ord, cases[i].name, eat, (unsigned long)is_fwd, byo, byn);
+    }
+    /* comctl32 v6 #345 TaskDialogIndirect: exported on v6 under ActCtx, absent on v5 (Win11 26100) */
+    {
+        static const char xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"Titania.Rtl.CC6\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH + 32];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof mp, "%srtl_cc6_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof xml - 1), &wr, NULL); CloseHandle(hf); }
+        ACTCTXA act = { sizeof act }; act.lpSource = mp;
+        HANDLE hctx = CreateActCtxA(&act);
+        ULONG_PTR cookie = 0;
+        CHECK(hctx != INVALID_HANDLE_VALUE && ActivateActCtx(hctx, &cookie));
+        HMODULE h6 = LoadLibraryA("comctl32.dll");
+        DWORD is_fwd = 0;
+        void *eat = h6 ? eat_by_ordinal(h6, 345, &is_fwd) : NULL;
+        void *byo = h6 ? (void *)GetProcAddress(h6, MAKEINTRESOURCEA(345)) : NULL;
+        void *byn = h6 ? (void *)GetProcAddress(h6, "TaskDialogIndirect") : NULL;
+        CHECK(eat != NULL && !is_fwd && eat == byo && eat == byn);
+        if (h6) FreeLibrary(h6);
+        if (hctx != INVALID_HANDLE_VALUE) { DeactivateActCtx(0, cookie); ReleaseActCtx(hctx); }
+        DeleteFileA(mp);
     }
     /* Verify sparse 0-RVA holes in PE EATs match Windows (never overwritten by unpinned exports) */
     static const struct { const char *dll; WORD hole; } holes[] = {

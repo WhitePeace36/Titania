@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "fingerprint.h"
 #include "nls.h"
 #include "builtin_image.h"
 #include "util/fd_io.h"
@@ -322,13 +323,72 @@ static void ldr_addr_remove(LDR_DATA_TABLE_ENTRY *e)
     n->ParentValue = 0;
 }
 
-static void module_link(tt_module *m)
+static tt_module *comctl32_v5_mod, *comctl32_v6_mod;
+static bool is_comctl32_v6_lname(const char *lname) { return !strcmp(lname, "comctl32_v6"); }
+static const char *eat_dll_stem(const char *lname) { return is_comctl32_v6_lname(lname) ? "comctl32" : lname; }
+static bool comctl32_v6_active(void)
 {
-    m->next = NULL;
-    tt_module **pp = &tt_modules;
-    while (*pp) pp = &(*pp)->next;
-    __atomic_store_n(pp, m, __ATOMIC_RELEASE);   /* readers walk without the loader lock */
-    modtab_update(m, true);
+    typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
+    static facss_t pFind;
+    if (!pFind) pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW");
+    if (!pFind) return false;
+    struct { ULONG cbSize; DWORD pad[31]; } kd = {};
+    kd.cbSize = sizeof kd;
+    DWORD saved = tt_get_last_error();
+    bool v6 = pFind(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd) != 0;
+    tt_set_last_error(saved);
+    return v6;
+}
+/* Exports present in Win11 26100 comctl32 v6 (WinSxS) only, absent by name in v5 (system32\comctl32.dll).
+ * Note: GetWindowSubclass remains exported by ordinal #411 in v5 (comctl32:subclass). */
+static bool comctl32_v6_only_name(const char *n)
+{
+    static const char *const exact[] = {
+        "DPA_GetSize", "DSA_Clone", "DSA_GetSize", "DllInstall", "DrawShadowText",
+        "GetWindowSubclass", "HIMAGELIST_QueryInterface", "ImageList_CoCreateInstance",
+        "ImageList_ReadEx", "ImageList_WriteEx", "LoadIconMetric", "LoadIconWithScaleDown",
+        "TaskDialog", "TaskDialogIndirect",
+    };
+    for (const char *e : exact) if (!strcmp(n, e)) return true;
+    return false;
+}
+static bool not_comctl32_v6_only(const char *n) { return !comctl32_v6_only_name(n); }
+static bool comctl32_v6_only_ord(WORD ord) { return ord == 344 || ord == 345 || ord == 380 || ord == 381; }
+static LONG comctl32_dll_get_version(void *pdvi, bool v6)
+{
+    struct DLLVERSIONINFO_ { DWORD cbSize, dwMajorVersion, dwMinorVersion, dwBuildNumber, dwPlatformID; };
+    struct DLLVERSIONINFO2_ { DLLVERSIONINFO_ info1; DWORD dwFlags; alignas(8) uint64_t ullVersion; };
+    if (!pdvi || !tt_mem_readable(pdvi, sizeof(DWORD))) return (LONG)0x80070057u /* E_INVALIDARG */;
+    DWORD cb = 0;
+    memcpy(&cb, pdvi, sizeof cb);
+    if (cb != sizeof(DLLVERSIONINFO_) && cb != sizeof(DLLVERSIONINFO2_)) return (LONG)0x80070057u;
+    if (!tt_mem_writable(pdvi, cb)) return (LONG)0x80070057u;
+    DLLVERSIONINFO2_ out = {};
+    out.info1.cbSize = cb;
+    out.info1.dwMajorVersion = v6 ? 6 : 5;
+    out.info1.dwMinorVersion = v6 ? 10 : 82;
+    out.info1.dwBuildNumber = TT_WIN_BUILD;
+    out.info1.dwPlatformID = 2 /* DLLVER_PLATFORM_NT */;
+    out.dwFlags = 0;
+    out.ullVersion = ((uint64_t)out.info1.dwMajorVersion << 48) | ((uint64_t)out.info1.dwMinorVersion << 32)
+                   | ((uint64_t)out.info1.dwBuildNumber << 16) | 1ULL;
+    memcpy(pdvi, &out, cb);
+    return 0 /* S_OK */;
+}
+static WINAPI LONG tt_comctl32_v5_DllGetVersion(void *pdvi) { return comctl32_dll_get_version(pdvi, false); }
+static WINAPI LONG tt_comctl32_v6_DllGetVersion(void *pdvi) { return comctl32_dll_get_version(pdvi, true); }
+static void comctl32_v6_win_path(char *out, size_t outsz)
+{
+    const char *arch = TT_64 ? "amd64" : "x86";
+    char key[160];
+    snprintf(key, sizeof key, "%s_microsoft.windows.common-controls_6595b64144ccf1df_6.0.%d.%d_none_",
+             arch, TT_WIN_BUILD, TT_WIN_UBR);
+    uint64_t h = tt_fnv1a_64(key, strlen(key));
+    snprintf(out, outsz, "C:\\windows\\WinSxS\\%s%016llx\\comctl32.dll", key, (unsigned long long)h);
+}
+
+static void module_link(tt_module *m, bool redirected = false)
+{
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)tt_heap_alloc(sizeof *e, true);
     if (!e) e = (LDR_DATA_TABLE_ENTRY *)calloc(1, sizeof *e);
@@ -354,6 +414,7 @@ static void module_link(tt_module *m)
         flags |= LDRP_IMAGE_DLL | (is_ntdll ? 0u : (LDRP_LOAD_NOTIFICATIONS_SENT | LDRP_PROCESS_ATTACH_CALLED));
     else if (loading_exe_imports)
         flags |= LDRP_PROCESS_STATIC_IMPORT;
+    if (redirected) flags |= LDRP_REDIRECTED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
     e->OriginalBase = m->original_base ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
@@ -375,6 +436,11 @@ static void module_link(tt_module *m)
     ldr_addr_insert(e);
     m->ldr = e;
     tt_module_sync_loadcount(m);
+    m->next = NULL;
+    tt_module **pp = &tt_modules;
+    while (*pp) pp = &(*pp)->next;
+    __atomic_store_n(pp, m, __ATOMIC_RELEASE);   /* readers walk without the loader lock */
+    modtab_update(m, true);
 }
 
 void tt_ldr_rehash_module(tt_module *m)
@@ -437,6 +503,13 @@ bool tt_pe_code_addr(uintptr_t addr)
  * FreeLibrary once the section ends). */
 void *tt_loader::module_base_by_name(const char *name, bool *redirected)
 {
+    if ((!strcasecmp(name, "comctl32") || !strcasecmp(name, "comctl32.dll")) && comctl32_v6_active()) {
+        tt::ModListRead rd;
+        tt_module *m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
+        if (m && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) > 0 && !module_dying(m))
+            return m->base;
+        return NULL;
+    }
     size_t wl = strlen(name);
     uint32_t h = tt::module_lname_hash(name, wl);
     tt::ModListRead rd;
@@ -487,6 +560,8 @@ tt_module *tt_loader::module_by_file(const char *real)
 }
 static tt_module *builtin_by_lname_locked(const char *lname)
 {
+    if (!strcmp(lname, "comctl32")) return __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE);
+    if (is_comctl32_v6_lname(lname)) return __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
     char have[64];
     TT_FOR_EACH_MODULE(m) {
         if (!m->builtin) continue;
@@ -1046,7 +1121,13 @@ static bool sechost_advapi_name(const char *n)
 template <class F>
 static void visit_nonbase_sources(const char *lname, F &&fn)
 {
-    fn(lname, !strcmp(lname, "advapi32") ? not_advapi32_lacks : (bool (*)(const char *))nullptr);
+    if (is_comctl32_v6_lname(lname)) {
+        fn("comctl32", nullptr);
+        fn("shlwapi", comctl32_shlwapi_name);
+        return;
+    }
+    fn(lname, !strcmp(lname, "advapi32") ? not_advapi32_lacks :
+              !strcmp(lname, "comctl32") ? not_comctl32_v6_only : (bool (*)(const char *))nullptr);
     const char *grp = builtin_group(lname, false);
     if (grp && !strcmp(grp, "msvcrt") && strcmp(lname, "msvcrt") != 0) {
         if (!strcmp(lname, "msvcrtd")) fn("msvcrt", nullptr);
@@ -1118,7 +1199,7 @@ static bool is_non_eat_data_export(const char *lname, const char *name)
 }
 static void scan_table_only(const char *lname, const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
-    bool foreign = strcmp(table_dll, lname) != 0;
+    bool foreign = strcmp(table_dll, eat_dll_stem(lname)) != 0;
     for (tt_export_table *t = export_tables; t; t = t->next) {
         if (strcmp(t->dll, table_dll)) continue;
         for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
@@ -1964,7 +2045,8 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     bool base = is_base_dll(lname);
     if (!base && is_apiset_name(lname)) return false;
     bool is_ntdll = !strcmp(lname, "ntdll");
-    const char *ord_table = lname;
+    const char *ord_table = eat_dll_stem(lname);
+    const bool is_cc5 = !strcmp(lname, "comctl32");
     size_t cap = 0, zw_cap = 0, zw_bytes = 0, ord_cap = 0;
     auto count_source = [&](const char *table_dll, bool (*keep)(const char *)) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
@@ -2054,6 +2136,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
             const tt_export *e = &t->exports[i];
             WORD ord = 0;
             if (!e->name || !parse_ordinal_name(e->name, &ord) || !e->fn) continue;
+            if (is_cc5 && comctl32_v6_only_ord(ord)) continue;
             if (export_ord_forwarder(lname, ord)) continue;
             bool dup = false;
             for (size_t k = 0; k < no; k++) if (ord_ex[k].ordinal == ord) { dup = true; break; }
@@ -2084,7 +2167,8 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     };
     uint32_t max_pinned = 0;
     for (const auto &o : eat_ordinals) {
-        if (strcmp(o.dll, lname) != 0) continue;
+        if (strcmp(o.dll, ord_table) != 0) continue;
+        if (is_cc5 && comctl32_v6_only_ord(o.ordinal)) continue;
         if (o.ordinal > max_pinned) max_pinned = o.ordinal;
         int32_t idx = find_named(o.name);
         if (idx >= 0 && slot[idx] == UINT32_MAX) slot[idx] = (uint32_t)(o.ordinal - 1);
@@ -2102,7 +2186,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         }
         if (match < 0) {
             for (const auto &o : eat_ordinals) {
-                if (o.ordinal == ord && !strcmp(o.dll, lname)) {
+                if (o.ordinal == ord && !strcmp(o.dll, ord_table)) {
                     int32_t idx = find_named(o.name);
                     if (idx >= 0 && sc.ex[idx]->fn == ord_ex[k].fn) match = idx;
                     break;
@@ -2149,9 +2233,10 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
 template <class F>
 static size_t image_procs_visit(const char *lname, F &&f)
 {
+    const char *dll = eat_dll_stem(lname);
     size_t k = 0;
     for (tt_image_proc_table *t = image_proc_tables; t; t = t->next) {
-        if (strcmp(t->dll, lname)) continue;
+        if (strcmp(t->dll, dll)) continue;
         for (size_t i = 0; i < t->count; i++) f(k++, t->fn[i]);
     }
     return k;
@@ -2167,7 +2252,8 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     size_t n = plan.n_names, n_procs = image_proc_count(lname);
     size_t n_thunks = n + plan.n_ord_unique + n_procs;
     uint32_t num_funcs = plan.num_funcs;
-    size_t strings = strlen(lname) + (lname_has_ext(lname) ? 1u : 5u);
+    const char *dll_stem = eat_dll_stem(lname);
+    size_t strings = strlen(dll_stem) + (lname_has_ext(dll_stem) ? 1u : 5u);
     size_t non_fwd = n_procs;
     for (size_t k = 0; k < plan.n_ord_ex; k++)
         if (plan.ord_ex[k].alias_of < 0 && is_code(plan.ord_ex[k].fn)) non_fwd++;
@@ -2307,8 +2393,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     const uint32_t num_funcs = plan.num_funcs;
     const bool is_base = is_base_dll(lname);
     const bool is_ntdll = !strcmp(lname, "ntdll");
+    const char *dll_stem = eat_dll_stem(lname);
     char label[104];   /* the relay's "kernel32.dll!Name" */
-    if (!join_str(label, sizeof label, lname, lname_has_ext(lname) ? "" : ".dll")) label[0] = 0;
+    if (!join_str(label, sizeof label, dll_stem, lname_has_ext(dll_stem) ? "" : ".dll")) label[0] = 0;
     const uint32_t at = L.dir_rva;
     const uint32_t dir_limit = rdata_export_end(L);
     const size_t span = dir_limit - at;
@@ -2319,8 +2406,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     (void)use_stubs; (void)pdata;
 #endif
     const uint32_t ntb_rva = L.nt_body ? L.nt_body_rva : 0;
-    const bool has_ext = lname_has_ext(lname);
-    size_t strings = strlen(lname) + (has_ext ? 1u : 5u);
+    const bool has_ext = lname_has_ext(dll_stem);
+    size_t strings = strlen(dll_stem) + (has_ext ? 1u : 5u);
     char fbuf[160];
     for (size_t i = 0; i < n; i++) {
         strings += strlen(ex[i]->name) + 1;
@@ -2353,7 +2440,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     if (ok && !funcs_arr) ok = false;
     uint32_t sum = 0;
     if (ok) {
-        size_t so = str - at, l = strlen(lname);
+        size_t so = str - at, l = strlen(dll_stem);
         IMAGE_EXPORT_DIRECTORY ed_val = {};
         ed_val.Name = str; ed_val.Base = 1; ed_val.NumberOfFunctions = (DWORD)num_funcs; ed_val.NumberOfNames = (DWORD)n;
         ed_val.AddressOfFunctions = funcs; ed_val.AddressOfNames = names; ed_val.AddressOfNameOrdinals = ords;
@@ -2362,7 +2449,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         char dll_str[104];
         size_t dll_len = l + (has_ext ? 1u : 5u);
         if (dll_len <= sizeof dll_str) {
-            memcpy(dll_str, lname, l);
+            memcpy(dll_str, dll_stem, l);
             if (has_ext) dll_str[l] = 0; else memcpy(dll_str + l, ".dll", 5);
             if (dir) memcpy(dir + so, dll_str, dll_len);
             if (disk_sum) pe_sum_at(sum, at + so, dll_str, dll_len);
@@ -2533,6 +2620,10 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             uint32_t s = plan.slot[i];
             uint16_t ord = (uint16_t)s;
             void *fn = ex[i]->fn;
+            if (!strcmp(en, "DllGetVersion")) {
+                if (!strcmp(lname, "comctl32")) fn = (void *)tt_comctl32_v5_DllGetVersion;
+                else if (is_comctl32_v6_lname(lname)) fn = (void *)tt_comctl32_v6_DllGetVersion;
+            }
             const char *fwd = export_forwarder(lname, en, fbuf, sizeof fbuf);
             if (fwd) {
                 emit_pad(i);
@@ -2643,7 +2734,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
         /* Secondary ordinals.inc aliases for the same named export (e.g. shell32!ReadCabinetState at #651 and #654). */
         for (const auto &o : eat_ordinals) {
-            if (strcmp(o.dll, lname) != 0) continue;
+            if (strcmp(o.dll, dll_stem) != 0) continue;
             size_t lo = 0, hi = n;
             while (lo < hi) {
                 size_t mid = (lo + hi) / 2;
@@ -3027,7 +3118,8 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         items.push_back({ nullptr, 6 /* RT_STRING */, 1, user32_core_strings() });
         items.push_back({ nullptr, 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
     }
-    if (!strcmp(lname, "comctl32")) {
+    const char *dll_stem = eat_dll_stem(lname);
+    if (!strcmp(dll_stem, "comctl32")) {
         /* IDD_PROPSHEET (1006) RT_DIALOG resource (propsheet.c:87, 92; <= 512 bytes so 2*size <= HeapSize(1024)) */
         static const uint16_t idd_propsheet[] = {
             0x00C8, 0x80C8, /* style: WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_SETFONT|DS_3DLOOK */
@@ -3039,7 +3131,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         const uint8_t *p = (const uint8_t *)idd_propsheet;
         items.push_back({ nullptr, 5 /* RT_DIALOG */, 1006, std::vector<uint8_t>(p, p + sizeof idd_propsheet) });
     }
-    std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
+    std::vector<uint8_t> mt = tt_builtin_messagetable(dll_stem);
     if (!mt.empty()) items.push_back({ nullptr, 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
     if (!strcmp(lname, "user32")) {
         std::vector<uint8_t> grp(6 + 14, 0);
@@ -3051,7 +3143,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         memcpy(&grp[14], &sz, 4); memcpy(&grp[18], &one, 2);
         items.push_back({ nullptr, 14 /* RT_GROUP_ICON */, 100, std::move(grp) });
     }
-    std::string dll = std::string(lname) + (lname_has_ext(lname) ? "" : ".dll");
+    std::string dll = std::string(dll_stem) + (lname_has_ext(dll_stem) ? "" : ".dll");
     std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
     if (!ver.empty()) items.push_back({ nullptr, 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
@@ -3590,7 +3682,7 @@ extern "C" const void *tt_image_proc(const void *fn)
         int nd = __atomic_load_n(&lazy_dir_count, __ATOMIC_ACQUIRE);
         for (int j = 0; j < nd; j++) {
             const lazy_dir &d = lazy_dirs[j];
-            if (k && k <= d.layout.n_procs && !strcmp(d.lname, t->dll))
+            if (k && k <= d.layout.n_procs && !strcmp(eat_dll_stem(d.lname), t->dll))
                 return d.base + d.layout.thunk_end - (TT_64 ? 2u * LAZY_THUNK : LAZY_THUNK) - (d.layout.n_procs - (k - 1)) * LAZY_THUNK;
         }
         /* that DLL is not loaded: a later table may name a loaded one (the apartment window: ole32 and combase) */
@@ -4368,10 +4460,12 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
+    const bool cc6 = is_comctl32_v6_lname(lname_noext);
+    const char *mod_stem = eat_dll_stem(lname_noext);
     tt_module *m = ((tt_module*)calloc(1, sizeof *m));
-    snprintf(m->name, sizeof m->name, "%s%s", lname_noext, lname_has_ext(lname_noext) ? "" : ".dll");
+    snprintf(m->name, sizeof m->name, "%s%s", mod_stem, lname_has_ext(mod_stem) ? "" : ".dll");
     m->builtin = true;
-    m->builtin_group = builtin_group(lname_noext);
+    m->builtin_group = builtin_group(mod_stem);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
     std::vector<uint8_t> rsrc;
     builtin_layout L = layout_with_rsrc(lname_noext, dir_slot, rsrc);
@@ -4672,15 +4766,18 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
      * process (bug: system32 there, while GetSystemWow64Directory and the files on disk say SysWOW64) */
     extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
     /* kernel32's name is upper case on Windows (KERNEL32.DLL: GetModuleBaseName, the PEB's loader list) */
-    snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s%s" : "C:\\windows\\SysWOW64\\%s%s",
-             tt_builtin_in_wbem(lname_noext) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
+    if (cc6) comctl32_v6_win_path(wp, sizeof wp);
+    else snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s%s" : "C:\\windows\\SysWOW64\\%s%s",
+                  tt_builtin_in_wbem(mod_stem) ? "wbem\\" : "", strcmp(m->name, "kernel32.dll") ? m->name : "KERNEL32.DLL");
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_ldr_dup_win_path(sf ? sf : wp);
     free(sf);
     m->tls_index = -1;
     m->refcount = 1;
     m->initialized = true;
-    module_link(m);
+    module_link(m, cc6);
+    if (cc6) __atomic_store_n(&comctl32_v6_mod, m, __ATOMIC_RELEASE);
+    else if (!strcmp(lname_noext, "comctl32")) __atomic_store_n(&comctl32_v5_mod, m, __ATOMIC_RELEASE);
     /* initialised as it is loaded: on the initialisation order list now, KERNELBASE before kernel32 as on Windows
      * (ntdll, KERNELBASE, KERNEL32, ...; walkers of the list index it). Bug: builtins were never on it. */
     LIST_ENTRY *at = &ldr_data->InInitializationOrderModuleList;
@@ -5360,8 +5457,12 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
 
     char sxs_path[4096] = "";
     bool sxs_redirect = !by_path && !only_builtin && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    bool comctl32_v6 = !strcmp(lname, "comctl32") &&
+                       ((!by_path && comctl32_v6_active()) || (by_path && strcasestr(name, "winsxs") != nullptr));
     tt_module *m = NULL;
-    if (sxs_redirect) {
+    if (comctl32_v6) {
+        m = __atomic_load_n(&comctl32_v6_mod, __ATOMIC_ACQUIRE);
+    } else if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
     } else if (!by_path) {
         m = find_live_module_by_name_locked(name);
@@ -5621,9 +5722,10 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             if (!no_resolve) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if (((builtin_group(lname) && ovr != 'n') && (by_path || allow_sys_builtin)) || only_builtin) {
-        if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
+        const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
+        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
-            m = builtin_module(lname, ags_file);
+            m = builtin_module(blname, ags_file);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
@@ -5631,7 +5733,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
     }
-    bool sys_file = new_builtin && m && !ags_file;   /* its FullDllName a system32 file, not the game's it replaces */
+    bool sys_file = new_builtin && m && !ags_file && !comctl32_v6;   /* its FullDllName a system32 file, not the game's it replaces */
     free(ags_file);
     /* Ensure pure builtin forwarder targets referenced in synthetic PE EAT forwarder strings are loaded
      * so manual EAT forwarder resolvers calling GetModuleHandle("SHCORE"/"DBGHELP"/"IPHLPAPI"/"USER32")
@@ -7271,7 +7373,7 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
         const char *mlname = ld ? ld->lname : nullptr;
         if (!mlname) { base_name_lower(m->name, mlname_buf, sizeof mlname_buf, true); mlname = mlname_buf; }
         const char *lookup = name;
-        if (!lookup) lookup = ordinal_name(mlname, ord);
+        if (!lookup) lookup = ordinal_name(eat_dll_stem(mlname), ord);
 #ifdef __x86_64__
         if (lookup && ld && ld->layout.stubs && is_stub_base(m->base + ld->layout.stubs_rva)) {
             int set = m->base + ld->layout.stubs_rva == __atomic_load_n(&win32u_stubs, __ATOMIC_ACQUIRE) ? TT_STUBS_WIN32U : TT_STUBS_NTDLL;
@@ -7370,7 +7472,14 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
-        if (lookup && own_export_blocked(mlname, lookup)) return NULL;
+        if (lookup && own_export_blocked(eat_dll_stem(mlname), lookup)) return NULL;
+        /* MinGW import libraries (libcomctl32.a) bind v6-only names (DSA_Clone, GetWindowSubclass, etc.)
+         * statically to COMCTL32.dll even in binaries without a v6 manifest: tt_get_proc_address rejects
+         * them on v5 before calling find_export, while PE import resolution calls find_export directly. */
+        if (!strcmp(mlname, "comctl32") && lookup && comctl32_v6_only_name(lookup)) {
+            if (void *fn = tt_builtin_lookup("comctl32", lookup))
+                return name ? relay_wrap(fn, m->name, name, 0) : relay_wrap(fn, m->name, NULL, ordinal);
+        }
         if (depth < 8 && lookup && !strncmp(lookup, "_o_", 3) && lookup[3] && !strcmp(mlname, "ucrtbase")) {
             if (own_export_blocked(mlname, lookup + 3)) return NULL;
             if (void *r = find_export(m, lookup + 3, 0, depth + 1)) return r;
@@ -7379,11 +7488,12 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
          * sechost -> advapi32): route through the owning DLL's in-image thunk for pointer-identity parity.
          * Never redirect across "msvcrt" group siblings (crtdll/msvcrtd/msvcr70/msvcr71/msvcrt40/msvcrt20/ucrtbase inherit only from msvcrt). */
         if (lookup && m->builtin_group && strcmp(m->builtin_group, "msvcrt") && !is_base_dll(mlname) && !is_apiset_name(mlname)) {
-            const char *owner = find_export_owner(m->builtin_group, mlname, lookup);
+            const char *mstem = eat_dll_stem(mlname);
+            const char *owner = find_export_owner(m->builtin_group, mstem, lookup);
             if (owner) {
                 if (!strcmp(owner, "kernel32") && is_kernelbase_only(lookup)) owner = "kernelbase";
                 else if (!strcmp(owner, "kernel32") && is_ntdll_only(lookup)) owner = "ntdll";
-                if (strcmp(owner, mlname) != 0)
+                if (strcmp(owner, mstem) != 0)
                     if (void *r = resolve_forwarder_target(m, owner, lookup, 0, depth)) return r;
             }
         }
@@ -7482,6 +7592,10 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
     tt_fwd_loop_err = false;
     if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && (is_kernelbase_only(name) || is_ntdll_only(name))) return NULL;
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
+    if (m->builtin && m == __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE)) {
+        if (name && comctl32_v6_only_name(name)) return NULL;
+        if (!name && comctl32_v6_only_ord(ordinal)) return NULL;
+    }
     FwdAttachGuard fwd_guard;
     void *p = find_export(m, name, ordinal, 0);
     if (!fwd_guard.attach()) return NULL;   /* a forwarder loaded its target: DllMain failed */

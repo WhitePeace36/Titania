@@ -167,8 +167,32 @@ static LRESULT CALLBACK parent_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static void test_misc(HWND parent)
 {
-    HMODULE hcc = LoadLibraryA("comctl32.dll");
-    CHECK(hcc != NULL, "LoadLibraryA(comctl32) failed");
+    /* Ordinals #380/#381 and DllInstall are v6-only on Win11: load comctl32 v6 under a v6 ActCtx, then deactivate for v5 checks */
+    HMODULE hcc = NULL;
+    {
+        static const char xml[] =
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+            "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+            "<assemblyIdentity type=\"win32\" name=\"Titania.W1309.CC6\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+            "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+            "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+            "</dependentAssembly></dependency></assembly>\n";
+        char td[MAX_PATH], mp[MAX_PATH + 32];
+        GetTempPathA(MAX_PATH, td);
+        snprintf(mp, sizeof mp, "%sw1309_cc6_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+        HANDLE hf = CreateFileA(mp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof xml - 1), &wr, NULL); CloseHandle(hf); }
+        ACTCTXA act = { sizeof act }; act.lpSource = mp;
+        HANDLE hctx = CreateActCtxA(&act);
+        ULONG_PTR cookie = 0;
+        if (hctx != INVALID_HANDLE_VALUE && ActivateActCtx(hctx, &cookie)) {
+            hcc = LoadLibraryA("comctl32.dll");
+            DeactivateActCtx(0, cookie);
+        }
+        if (hctx != INVALID_HANDLE_VALUE) ReleaseActCtx(hctx);
+        DeleteFileA(mp);
+    }
+    CHECK(hcc != NULL, "LoadLibraryA(comctl32 v6) failed");
     if (!hcc) return;
 
     /* Ordinals #380/#381 and DllInstall */

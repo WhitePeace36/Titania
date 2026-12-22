@@ -228,8 +228,13 @@ static void test_dll_get_version_and_actctx(HMODULE hcc)
     CHECK(hCtx != INVALID_HANDLE_VALUE, "CreateActCtxA v6");
     ULONG_PTR cookie = 0;
     if (hCtx != INVALID_HANDLE_VALUE && ActivateActCtx(hCtx, &cookie)) {
+        HMODULE hcc6 = LoadLibraryA("comctl32.dll");
+        f_dgv pDgv6 = hcc6 ? (f_dgv)(void *)GetProcAddress(hcc6, "DllGetVersion") : NULL;
         dvi.cbSize = sizeof(dvi);
-        CHECK(pDgv(&dvi) == S_OK && dvi.dwMajorVersion == 6, "DllGetVersion v6 major==6");
+        CHECK(pDgv(&dvi) == S_OK && dvi.dwMajorVersion == 5, "DllGetVersion v5 stays major==5 under v6 actctx");
+        dvi.cbSize = sizeof(dvi);
+        CHECK(pDgv6 != NULL && pDgv6(&dvi) == S_OK && dvi.dwMajorVersion == 6, "DllGetVersion v6 major==6");
+        if (hcc6) FreeLibrary(hcc6);
 
         memset(&kd, 0, sizeof(kd));
         kd.cbSize = sizeof(kd);

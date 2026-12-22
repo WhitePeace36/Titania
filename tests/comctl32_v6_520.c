@@ -864,9 +864,33 @@ static void test_r1_regressions(HMODULE cc)
     DeleteObject(mk);
 }
 
+static HANDLE activate_cc6_ctx(char *mpath, size_t msz, ULONG_PTR *cookie)
+{
+    static const char xml[] =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">\n"
+        "<assemblyIdentity type=\"win32\" name=\"Titania.CC6.520\" version=\"1.0.0.0\" processorArchitecture=\"*\"/>\n"
+        "<dependency><dependentAssembly><assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" "
+        "version=\"6.0.0.0\" processorArchitecture=\"*\" publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/>"
+        "</dependentAssembly></dependency></assembly>\n";
+    char td[MAX_PATH];
+    GetTempPathA(MAX_PATH, td);
+    snprintf(mpath, msz, "%scc6_520_%lu.manifest", td, (unsigned long)GetCurrentProcessId());
+    HANDLE hf = CreateFileA(mpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(hf, xml, (DWORD)(sizeof(xml) - 1), &wr, NULL); CloseHandle(hf); }
+    ACTCTXA act = { sizeof(act) }; act.lpSource = mpath;
+    HANDLE h = CreateActCtxA(&act);
+    if (h != INVALID_HANDLE_VALUE && !ActivateActCtx(h, cookie)) { ReleaseActCtx(h); h = INVALID_HANDLE_VALUE; }
+    return h;
+}
+
 int main(void)
 {
     InitCommonControls();
+    char mpath[MAX_PATH + 32];
+    ULONG_PTR cookie = 0;
+    HANDLE hctx = activate_cc6_ctx(mpath, sizeof(mpath), &cookie);
+    CHECK(hctx != INVALID_HANDLE_VALUE, "Activate comctl32 v6 ActCtx");
     HMODULE cc = LoadLibraryW(L"comctl32.dll");
     CHECK(cc != NULL, "LoadLibraryW(comctl32.dll)");
     if (!cc) return 1;
@@ -875,6 +899,10 @@ int main(void)
     test_imagelist_cocreateinstance(cc);
     test_imagelist_writeex_readex(cc);
     test_r1_regressions(cc);
+
+    FreeLibrary(cc);
+    if (hctx != INVALID_HANDLE_VALUE) { DeactivateActCtx(0, cookie); ReleaseActCtx(hctx); }
+    DeleteFileA(mpath);
 
     if (!fails) printf("COMCTL32_V6_520 OK\n");
     return fails;
