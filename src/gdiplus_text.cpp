@@ -9,10 +9,14 @@
  */
 #include "gdiplus_draw.h"
 #include "util/endian.h"
+#include <algorithm>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <new>
 
+void tt_gdi_family_names(std::vector<std::u16string> &out);   /* gdi_text.cpp */
 using namespace gp;
 
 namespace {
@@ -39,7 +43,6 @@ struct Gdi {
     BOOL (WINAPI *GetTextExtentExPointW)(HDC, const WCHAR *, int, int, int *, int *, SIZE_ *);
     BOOL (WINAPI *GetTextExtentExPointI)(HDC, const WORD *, int, int, int *, int *, SIZE_ *);
     DWORD (WINAPI *GetGlyphOutlineW)(HDC, UINT, UINT, GLYPHMETRICS_ *, DWORD, void *, const MAT2_ *);
-    int (WINAPI *EnumFontFamiliesExW)(HDC, LOGFONTW_ *, void *, LPARAM, DWORD);
     int (WINAPI *AddFontResourceExW)(const WCHAR *, DWORD, void *);
     BOOL (WINAPI *RemoveFontResourceExW)(const WCHAR *, DWORD, void *);
     HANDLE (WINAPI *AddFontMemResourceEx)(void *, DWORD, void *, DWORD *);
@@ -58,7 +61,7 @@ Gdi load_gdi()
 #define L(dll, n) G.n = (decltype(G.n))gp_api(dll, #n)
     L("gdi32", CreateCompatibleDC); L("gdi32", DeleteDC); L("gdi32", CreateFontIndirectW); L("gdi32", SelectObject);
     L("gdi32", DeleteObject); L("gdi32", GetTextMetricsW); L("gdi32", GetOutlineTextMetricsW); L("gdi32", GetTextExtentExPointW);
-    L("gdi32", GetTextExtentExPointI); L("gdi32", GetGlyphOutlineW); L("gdi32", EnumFontFamiliesExW); L("gdi32", AddFontResourceExW);
+    L("gdi32", GetTextExtentExPointI); L("gdi32", GetGlyphOutlineW); L("gdi32", AddFontResourceExW);
     L("gdi32", RemoveFontResourceExW); L("gdi32", AddFontMemResourceEx); L("gdi32", RemoveFontMemResourceEx);
     L("gdi32", GetDeviceCaps); L("kernel32", WideCharToMultiByte); L("kernel32", CreateFileW); L("kernel32", ReadFile);
     L("kernel32", GetFileSizeEx); L("kernel32", CloseHandle);
@@ -107,10 +110,11 @@ struct FontDC {
 /* ================================================================== font collections */
 struct GpFontCollection {
     bool installed = false;
-    std::vector<std::u16string> families;   /* display names, sorted case-insensitively */
+    std::map<std::u16string, std::u16string> families;   /* lowercase name -> display name (mu) */
+    std::vector<GpFontFamily> listed;       /* the installed collection's families, sorted by lowercase name: never changes */
     std::vector<HANDLE> mem;                /* AddFontMemResourceEx handles */
     std::vector<std::u16string> files;      /* AddFontResourceExW(FR_PRIVATE) files */
-    std::vector<GpFontFamily *> objs;       /* the family objects handed out, one per name, freed with the collection */
+    std::unordered_map<std::u16string, GpFontFamily *> objs;   /* by lowercase name: the other family objects handed out, freed with the collection */
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     ~GpFontCollection() { pthread_mutex_destroy(&mu); }
 };
@@ -119,16 +123,7 @@ namespace {
 void add_family(GpFontCollection *c, const std::u16string &name)
 {
     if (name.empty() || name[0] == u'@') return;
-    std::u16string l = lower((const WCHAR *)name.c_str());
-    for (auto &f : c->families) if (lower((const WCHAR *)f.c_str()) == l) return;
-    auto it = c->families.begin();
-    while (it != c->families.end() && lower((const WCHAR *)it->c_str()) < l) ++it;
-    c->families.insert(it, name);
-}
-int WINAPI enum_proc(const LOGFONTW_ *lf, const void *, DWORD type, LPARAM p)
-{
-    if (type & 4 /* TRUETYPE_FONTTYPE */) add_family((GpFontCollection *)p, std::u16string((const char16_t *)lf->lfFaceName));
-    return 1;
+    c->families.try_emplace(lower((const WCHAR *)name.c_str()), name);
 }
 inline uint16_t be16(const BYTE *p) { return tt_rd16_be(p); }
 inline uint32_t be32(const BYTE *p) { return tt_rd32_be(p); }
@@ -176,29 +171,25 @@ bool font_families(const BYTE *p, size_t n, std::vector<std::u16string> &out)
     }
     return any;
 }
+const GpFontFamily *listed_begin, *listed_end;   /* the installed collection's array, for gp_family_* */
 /* the installed families, listed once (Windows: the installed collection is one shared object) */
 GpFontCollection *make_installed()
 {
     GpFontCollection *n = new GpFontCollection();
     n->installed = true;
-    const Gdi &g = gdi();
-    HDC dc = g.CreateCompatibleDC(nullptr);
-    LOGFONTW_ lf = {};
-    lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
-    if (dc) {
-        g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0);
-        static const char16_t *const core[] = {
-            u"Arial", u"Courier New", u"Times New Roman", u"Tahoma", u"Microsoft Sans Serif",
-            u"Segoe UI", u"Verdana", u"Georgia", u"Trebuchet MS", u"Comic Sans MS",
-            u"Impact", u"Lucida Console", u"Palatino Linotype", u"Symbol", u"Marlett", u"Wingdings",
-        };
-        for (const char16_t *name : core) {
-            memset(lf.lfFaceName, 0, sizeof lf.lfFaceName);
-            for (int i = 0; i < 31 && name[i]; i++) lf.lfFaceName[i] = (WCHAR)name[i];
-            g.EnumFontFamiliesExW(dc, &lf, (void *)enum_proc, (LPARAM)n, 0);
-        }
-        g.DeleteDC(dc);
+    std::vector<std::u16string> names;
+    tt_gdi_family_names(names);
+    for (auto &f : names) add_family(n, f);
+    n->listed.resize(n->families.size());
+    size_t k = 0;
+    for (auto &e : n->families) {
+        GpFontFamily &f = n->listed[k++];
+        for (size_t i = 0; i < 31 && i < e.second.size(); i++) f.name[i] = e.second[i];
+        f.owner = n;
+        gp_obj_reg(&f, GP_KIND_FAMILY);
     }
+    listed_end = n->listed.data() + k;
+    __atomic_store_n(&listed_begin, n->listed.data(), __ATOMIC_RELEASE);
     return n;
 }
 GpFontCollection *installed()
@@ -206,24 +197,37 @@ GpFontCollection *installed()
     static GpFontCollection *const c = make_installed();
     return c;
 }
+/* the installed collection's own object for a name; no lock, the array never changes */
+GpFontFamily *listed_family(GpFontCollection *inst, const WCHAR *name)
+{
+    auto low = [](WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; };
+    auto cmp = [&](const WCHAR *a, const WCHAR *b) { while (*a && low(*a) == low(*b)) { a++; b++; } return (int)low(*a) - (int)low(*b); };
+    auto it = std::lower_bound(inst->listed.begin(), inst->listed.end(), name, [&](const GpFontFamily &f, const WCHAR *n) { return cmp(f.name, n) < 0; });
+    return it != inst->listed.end() && !cmp(it->name, name) ? &*it : nullptr;
+}
+bool is_listed(const GpFontFamily *f)
+{
+    const GpFontFamily *b = __atomic_load_n(&listed_begin, __ATOMIC_ACQUIRE);
+    return b && f >= b && f < listed_end;
+}
 }
 
 /* the collection holds the family (case-insensitive); the installed collection asks GDI */
 bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32])
 {
     std::u16string l = lower(name);
-    for (auto &f : c->families)
-        if (lower((const WCHAR *)f.c_str()) == l) {
-            if (canon) { size_t i = 0; for (; i < 31 && i < f.size(); i++) canon[i] = f[i]; canon[i] = 0; }
-            return true;
-        }
-    return false;
+    tt::ScopedLock lk(const_cast<GpFontCollection *>(c)->mu);
+    auto it = c->families.find(l);
+    if (it == c->families.end()) return false;
+    const std::u16string &f = it->second;
+    if (canon) { size_t i = 0; for (; i < 31 && i < f.size(); i++) canon[i] = f[i]; canon[i] = 0; }
+    return true;
 }
 bool gp_collection_private(const GpFontCollection *c) { return c && !c->installed; }
 /* Family objects are shared per collection and name: Windows hands out the same GpFontFamily from
  * GdipCreateFontFamilyFromName, GdipCloneFontFamily, GdipGetFamily and the family list. Each hand-out counts; one of a
  * deleted private collection lives on until its last GdipDeleteFontFamily (Wine gdiplus:font), the installed
- * collection's stay. family_mu guards refs, owner, every collection's objs and live_private (a leaf lock). */
+ * collection's stay (its listed ones are not even counted: no lock). family_mu guards refs, owner, every collection's objs and live_private (a leaf lock). */
 static pthread_mutex_t family_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<const GpFontCollection *> &live_private()
 {
@@ -233,35 +237,39 @@ static std::vector<const GpFontCollection *> &live_private()
 /* null or a deleted private collection (a font's copy can outlive it): the installed one */
 GpFontFamily *gp_collection_family(const GpFontCollection *cc, const WCHAR *name)
 {
-    std::u16string l = lower(name);
+    if (!cc)
+        if (GpFontFamily *f = listed_family(installed(), name)) return f;
+    std::u16string l = lower(name, 31);
     tt::ScopedLock lk(family_mu);
     const auto &live = live_private();
     GpFontCollection *c = cc && std::find(live.begin(), live.end(), cc) != live.end() ? const_cast<GpFontCollection *>(cc) : installed();
-    for (GpFontFamily *f : c->objs)
-        if (lower(f->name) == l) { f->refs++; return f; }
+    if (cc && c->installed)
+        if (GpFontFamily *f = listed_family(c, name)) return f;
+    if (auto it = c->objs.find(l); it != c->objs.end()) { it->second->refs++; return it->second; }
     GpFontFamily *f = new (std::nothrow) GpFontFamily();
     if (!f) return nullptr;
     for (size_t i = 0; i < 31 && name[i]; i++) f->name[i] = name[i];
     f->coll = c->installed ? nullptr : c;
     f->owner = c;
     f->refs = 1;
-    c->objs.push_back(f);
+    c->objs.emplace(std::move(l), f);
     gp_obj_reg(f, GP_KIND_FAMILY);
     return f;
 }
 void gp_family_addref(GpFontFamily *f)
 {
-    if (!f) return;
+    if (!f || is_listed(f)) return;
     tt::ScopedLock lk(family_mu);
     if (!gp_obj_valid(f, GP_KIND_FAMILY)) return;
     f->refs++;
 }
-void gp_family_release(GpFontFamily *f)
+bool gp_family_release(GpFontFamily *f)   /* false: not a family object */
 {
-    if (!f) return;
+    if (is_listed(f)) return true;
     tt::ScopedLock lk(family_mu);
-    if (!gp_obj_valid(f, GP_KIND_FAMILY)) return;
+    if (!gp_obj_valid(f, GP_KIND_FAMILY)) return false;
     if (f->refs > 0 && !--f->refs && !f->owner) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }   /* an extra delete of a listed family changes nothing */
+    return true;
 }
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
@@ -296,7 +304,7 @@ static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
             tt::ScopedLock lk(family_mu);
             auto &live = live_private();
             live.erase(std::remove(live.begin(), live.end(), *c), live.end());
-            for (GpFontFamily *f : (*c)->objs) {   /* families still handed out outlive their collection */
+            for (auto &[name, f] : (*c)->objs) {   /* families still handed out outlive their collection */
                 if (!f->refs) { gp_obj_unreg(f, GP_KIND_FAMILY); delete f; }
                 else { f->owner = nullptr; f->coll = nullptr; }
             }
@@ -360,10 +368,16 @@ static WINAPI GpStatus tt_GdipGetFontCollectionFamilyCount(GpFontCollection *c, 
 static WINAPI GpStatus tt_GdipGetFontCollectionFamilyList(GpFontCollection *c, INT want, GpFontFamily **list, INT *found)
 {
     if (!c || !list || !found || want < 0) return InvalidParameter;
+    if (c->installed) {
+        INT n = std::min(want, (INT)c->listed.size());
+        for (INT i = 0; i < n; i++) list[i] = &c->listed[(size_t)i];
+        *found = n;
+        return Ok;
+    }
     std::vector<std::u16string> names;
     {
         tt::ScopedLock lk(c->mu);
-        names.assign(c->families.begin(), c->families.begin() + std::min(want, (INT)c->families.size()));
+        for (auto &e : c->families) { if ((INT)names.size() >= want) break; names.push_back(e.second); }
     }
     INT n = (INT)names.size();
     for (INT i = 0; i < n; i++) {

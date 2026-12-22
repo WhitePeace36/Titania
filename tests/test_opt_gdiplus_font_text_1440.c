@@ -1,0 +1,492 @@
+/* Wave 1440: the GDI+ installed font list (names from fontconfig, one immutable lock-free array) and GDI text next to
+ * other threads (shared GDI lock). The fast paths must answer exactly what EnumFontFamiliesEx and the exclusive text
+ * path do, while fonts are deleted, added and removed around them. */
+#define WIN32_LEAN_AND_MEAN
+#define UNICODE
+#define _UNICODE
+#include <windows.h>
+#include <objbase.h>
+#include <gdiplus.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+static volatile LONG fails;
+#define CHECK(c) do { if (!(c)) { if (InterlockedIncrement(&fails) <= 40) printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
+#define THREADS 8
+#define W 320
+#define H 64
+
+/* ------------------------------------------------------------------ helpers */
+typedef struct { HDC dc; HBITMAP bmp; HGDIOBJ old; DWORD *px; } Dib;
+static Dib dib_new(int bpp, BOOL top_down)
+{
+    Dib d = { 0 };
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), W, top_down ? -H : H, 1, (WORD)bpp, BI_RGB } };
+    d.dc = CreateCompatibleDC(NULL);
+    d.bmp = CreateDIBSection(d.dc, &bi, DIB_RGB_COLORS, (void **)&d.px, NULL, 0);
+    d.old = SelectObject(d.dc, d.bmp);
+    SetTextColor(d.dc, RGB(255, 200, 90)); SetBkColor(d.dc, RGB(10, 60, 120));
+    return d;
+}
+static void dib_free(Dib *d) { SelectObject(d->dc, d->old); CHECK(DeleteObject(d->bmp)); CHECK(DeleteDC(d->dc)); }
+static HFONT new_font(int height, const WCHAR *face)
+{
+    return CreateFontW(height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, face);
+}
+static WORD be16(const BYTE *p) { return (WORD)(p[0] << 8 | p[1]); }
+static DWORD be32(const BYTE *p) { return (DWORD)be16(p) << 16 | be16(p + 2); }
+/* Arial's file with its family and full names replaced by a name no installed font has */
+static BYTE *renamed_arial(DWORD *size, WCHAR family[32])
+{
+    static const char pat[] = "Zqgpf";
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = new_font(-12, L"Arial"), old = SelectObject(dc, f);
+    DWORD len = GetFontData(dc, 0, 0, NULL, 0);
+    BYTE *b = len != GDI_ERROR ? malloc(len) : NULL, *name = NULL;
+    if (b && GetFontData(dc, 0, 0, b, len) != len) { free(b); b = NULL; }
+    SelectObject(dc, old); DeleteObject(f); DeleteDC(dc);
+    if (!b || !memcmp(b, "ttcf", 4)) { free(b); return NULL; }
+    for (int i = 0; i < be16(b + 4); i++) if (!memcmp(b + 12 + 16 * i, "name", 4)) name = b + be32(b + 12 + 16 * i + 8);
+    int n = 0;
+    for (int j = 0; name && j < be16(name + 2); j++) {
+        BYTE *r = name + 6 + 12 * j, *s = name + be16(name + 4) + be16(r + 10);
+        int plat = be16(r), id = be16(r + 6), l = be16(r + 8);
+        if (id != 1 && id != 4 && id != 16) continue;
+        if (plat == 1) for (int k = 0; k < l; k++) s[k] = pat[k % 5];
+        else for (int k = 0; k < l / 2; k++) { s[2 * k] = 0; s[2 * k + 1] = pat[k % 5]; }
+        if (plat == 3 && id == 1) n = l / 2;
+    }
+    if (!n || n > 31) { free(b); return NULL; }
+    for (int k = 0; k < n; k++) family[k] = pat[k % 5];
+    family[n] = 0;
+    *size = len;
+    return b;
+}
+static void run_threads(LPTHREAD_START_ROUTINE fn)
+{
+    HANDLE th[THREADS];
+    for (int i = 0; i < THREADS; i++) CHECK((th[i] = CreateThread(NULL, 0, fn, (void *)(INT_PTR)i, 0, NULL)) != NULL);
+    CHECK(WaitForMultipleObjects(THREADS, th, TRUE, 60000) == WAIT_OBJECT_0);
+    for (int i = 0; i < THREADS; i++) CloseHandle(th[i]);
+}
+
+/* ------------------------------------------------------------------ GDI+ */
+static WCHAR font_path[MAX_PATH], uniq[32];     /* the renamed Arial, "" when there is none */
+static WCHAR (*oracle)[32];                     /* what GDI enumerates, sorted */
+static int n_oracle;
+static GpFontCollection *inst;
+static GpFontFamily **ref_list;
+static INT n_ref;
+
+static int ascii_cmp(const WCHAR *a, const WCHAR *b)
+{
+#define LOW(c) ((c) >= 'A' && (c) <= 'Z' ? (c) + 32 : (c))
+    while (*a && LOW(*a) == LOW(*b)) { a++; b++; }
+    return (int)LOW(*a) - (int)LOW(*b);
+}
+static int cmp_name(const void *a, const void *b) { return ascii_cmp(a, b); }
+static int CALLBACK oracle_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l)
+{
+    (void)tm; (void)l;
+    if (!(type & TRUETYPE_FONTTYPE) || lf->lfFaceName[0] == '@' || !lf->lfFaceName[0]) return 1;
+    for (int i = 0; i < n_oracle; i++) if (!ascii_cmp(oracle[i], lf->lfFaceName)) return 1;
+    if (n_oracle < 8192) lstrcpynW(oracle[n_oracle++], lf->lfFaceName, 32);
+    return 1;
+}
+static void test_installed(void)
+{
+    INT found = -1;
+    CHECK(GdipNewInstalledFontCollection(&inst) == Ok && inst);
+    CHECK(GdipGetFontCollectionFamilyCount(inst, &n_ref) == Ok && n_ref > 0);
+    ref_list = calloc((size_t)n_ref + 8, sizeof *ref_list);
+    CHECK(GdipGetFontCollectionFamilyList(inst, n_ref + 8, ref_list, &found) == Ok && found == n_ref && !ref_list[n_ref]);
+
+    /* the same names as GDI's own enumeration, which opens every family's file */
+    static const WCHAR *const core[] = {
+        L"Arial", L"Courier New", L"Times New Roman", L"Tahoma", L"Microsoft Sans Serif", L"Segoe UI", L"Verdana", L"Georgia",
+        L"Trebuchet MS", L"Comic Sans MS", L"Impact", L"Lucida Console", L"Palatino Linotype", L"Symbol", L"Marlett", L"Wingdings" };
+    oracle = calloc(8192, sizeof *oracle);
+    HDC dc = CreateCompatibleDC(NULL);
+    for (int i = -1; i < (int)(sizeof core / sizeof *core); i++) {
+        LOGFONTW lf = { 0 };
+        lf.lfCharSet = DEFAULT_CHARSET;
+        if (i >= 0) lstrcpyW(lf.lfFaceName, core[i]);
+        EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)oracle_cb, 0, 0);
+    }
+    DeleteDC(dc);
+    qsort(oracle, (size_t)n_oracle, sizeof *oracle, cmp_name);
+    CHECK(n_oracle == n_ref);
+    for (int i = 0; i < n_ref && i < n_oracle; i++) {
+        WCHAR name[32] = { 0 };
+        CHECK(GdipGetFamilyName(ref_list[i], name, 0) == Ok && !lstrcmpW(name, oracle[i]));
+    }
+    /* partial lists; more deletes than hand-outs change nothing */
+    GpFontFamily *few[3] = { 0 };
+    CHECK(GdipGetFontCollectionFamilyList(inst, 2, few, &found) == Ok && found == 2 && few[0] == ref_list[0] && few[1] == ref_list[1] && !few[2]);
+    CHECK(GdipGetFontCollectionFamilyList(inst, 0, few, &found) == Ok && found == 0);
+    CHECK(GdipGetFontCollectionFamilyList(inst, -1, few, &found) == InvalidParameter);
+    for (int i = 0; i < 5; i++) CHECK(GdipDeleteFontFamily(ref_list[0]) == Ok);
+    WCHAR name[32] = { 0 };
+    CHECK(GdipGetFamilyName(ref_list[0], name, 0) == Ok && !lstrcmpW(name, oracle[0]));
+    CHECK(GdipDeleteFontFamily(NULL) == InvalidParameter);
+    CHECK(GdipDeleteFontFamily((GpFontFamily *)name) == InvalidParameter);
+    CHECK(GdipDeleteFontFamily((GpFontFamily *)(ref_list[0] + 0x1000000)) == InvalidParameter);
+
+    /* by name, whatever the case: the listed object with its own spelling */
+    static const WCHAR *const spelled[] = { L"Arial", L"ARIAL", L"aRiAl" };
+    GpFontFamily *arial = NULL, *f;
+    for (int i = 0; i < n_ref; i++) if (!lstrcmpW(oracle[i], L"Arial")) arial = ref_list[i];
+    CHECK(arial != NULL);
+    for (int i = 0; i < 3; i++) {
+        f = NULL;
+        CHECK(GdipCreateFontFamilyFromName(spelled[i], NULL, &f) == Ok && f == arial);
+        CHECK(GdipGetFamilyName(f, name, 0) == Ok && !lstrcmpW(name, L"Arial"));
+        CHECK(GdipDeleteFontFamily(f) == Ok);
+        f = NULL;
+        CHECK(GdipCreateFontFamilyFromName(spelled[i], inst, &f) == Ok && f == arial);
+        CHECK(GdipDeleteFontFamily(f) == Ok);
+    }
+    f = (GpFontFamily *)1;
+    CHECK(GdipCreateFontFamilyFromName(L"No Such Family 1440", NULL, &f) == FontFamilyNotFound && !f);
+}
+/* one private collection's whole life */
+static void private_life(void)
+{
+    GpFontCollection *priv = NULL;
+    GpFontFamily *f = NULL, *g = NULL;
+    INT n = -1;
+    WCHAR name[32] = { 0 }, upper[32];
+    CHECK(GdipNewPrivateFontCollection(&priv) == Ok && priv);
+    CHECK(GdipGetFontCollectionFamilyCount(priv, &n) == Ok && n == 0);
+    CHECK(GdipPrivateAddFontFile(priv, font_path) == Ok);
+    CHECK(GdipPrivateAddFontFile(priv, font_path) == Ok);   /* the same family again: still one */
+    CHECK(GdipGetFontCollectionFamilyCount(priv, &n) == Ok && n == 1);
+    CHECK(GdipGetFontCollectionFamilyList(priv, 4, &f, &n) == Ok && n == 1 && f);
+    CHECK(GdipGetFamilyName(f, name, 0) == Ok && !lstrcmpW(name, uniq));
+    lstrcpyW(upper, uniq); CharUpperW(upper);
+    CHECK(GdipCreateFontFamilyFromName(upper, priv, &g) == Ok && g == f);
+    CHECK(GdipDeleteFontFamily(g) == Ok);
+    CHECK(GdipCreateFontFamilyFromName(L"Arial", priv, &g) == FontFamilyNotFound && !g);
+    CHECK(GdipDeletePrivateFontCollection(&priv) == Ok && !priv);
+    name[0] = 0;
+    CHECK(GdipGetFamilyName(f, name, 0) == Ok && !lstrcmpW(name, uniq));   /* the last reference outlives the collection */
+    CHECK(GdipDeleteFontFamily(f) == Ok);
+}
+static DWORD WINAPI gdiplus_thread(void *p)
+{
+    int tid = (int)(INT_PTR)p;
+    if (tid == 0) { for (int i = 0; i < 12 && uniq[0]; i++) private_life(); return 0; }
+    GpFontFamily **l = calloc((size_t)n_ref, sizeof *l);
+    for (int it = 0; it < 60; it++) {
+        GpFontCollection *c = NULL;
+        INT n = 0, found = 0;
+        CHECK(GdipNewInstalledFontCollection(&c) == Ok && c == inst);
+        CHECK(GdipGetFontCollectionFamilyCount(c, &n) == Ok && n == n_ref);
+        CHECK(GdipGetFontCollectionFamilyList(c, n, l, &found) == Ok && found == n && !memcmp(l, ref_list, (size_t)n * sizeof *l));
+        int bad = 0;
+        for (int i = 0; i < found; i++) {
+            WCHAR name[32];
+            bad += GdipGetFamilyName(l[i], name, 0) != Ok || lstrcmpW(name, oracle[i]) || GdipDeleteFontFamily(l[i]) != Ok;
+        }
+        CHECK(!bad);
+    }
+    free(l);
+    return 0;
+}
+
+/* ------------------------------------------------------------------ GDI text */
+static const WCHAR *const texts[] = {
+    L"Loading shaders 42%", L"AVAWATA Tofu fi \x00C4\x00D6\x00DF jgpq", L"\x65E5\x672C \x0416\x0436 \xD83D\xDE00!", L"x" };
+#define N_TEXT 4
+
+static void test_extents(void)
+{
+    static const int heights[] = { -11, -18, 28, -48 };
+    HDC dc = CreateCompatibleDC(NULL);
+    for (int h = 0; h < 4; h++) {
+        HFONT f = new_font(heights[h], L"Arial"), old = SelectObject(dc, f);
+        TEXTMETRICW tm, tm2;
+        CHECK(GetTextMetricsW(dc, &tm) && GetTextMetricsW(dc, &tm2) && !memcmp(&tm, &tm2, sizeof tm));
+        CHECK(heights[h] > 0 ? tm.tmHeight == heights[h] : tm.tmHeight - tm.tmInternalLeading == -heights[h]);
+        for (int t = 0; t < N_TEXT; t++) {
+            int n = lstrlenW(texts[t]), sum = 0, dx[64], fit = -1;
+            SIZE a, b, c;
+            CHECK(GetTextExtentPoint32W(dc, texts[t], n, &a) && GetTextExtentPoint32W(dc, texts[t], n, &b) && a.cx == b.cx && a.cy == b.cy);
+            CHECK(a.cx > 0 && a.cy == tm.tmHeight);
+            CHECK(GetTextExtentExPointW(dc, texts[t], n, a.cx, &fit, dx, &c) && fit == n && dx[n - 1] == a.cx && c.cx == a.cx);
+            CHECK(GetTextExtentExPointW(dc, texts[t], n, a.cx - 1, &fit, NULL, &c) && fit < n && c.cx == a.cx);
+            if (t == 2) continue;   /* GetCharWidth32 has no surrogates */
+            for (int i = 0; i < n; i++) { INT w = 0; CHECK(GetCharWidth32W(dc, texts[t][i], texts[t][i], &w)); sum += w; CHECK(dx[i] == sum); }
+            CHECK(SetTextCharacterExtra(dc, 3) == 0 && GetTextExtentPoint32W(dc, texts[t], n, &b) && b.cx == a.cx + 3 * n && SetTextCharacterExtra(dc, 0) == 3);
+        }
+        /* a string too long for the shared path measures as its parts do */
+        WCHAR longs[600];
+        for (int i = 0; i < 600; i++) longs[i] = (WCHAR)(L"The quick brown fox "[i % 20]);
+        SIZE whole, part;
+        CHECK(GetTextExtentPoint32W(dc, longs, 600, &whole) && GetTextExtentPoint32W(dc, longs, 200, &part) && whole.cx == 3 * part.cx && whole.cy == part.cy);
+        CHECK(GetTextExtentPoint32W(dc, longs, 256, &whole) && GetTextExtentPoint32W(dc, longs + 240, 17, &part));
+        SIZE w257; CHECK(GetTextExtentPoint32W(dc, longs, 257, &w257) && GetTextExtentPoint32W(dc, longs, 240, &whole) && w257.cx == whole.cx + part.cx);
+        /* justification: 7 units over the two spaces of a string */
+        SIZE j; CHECK(SetTextJustification(dc, 7, 2) && GetTextExtentPoint32W(dc, L"a b c", 5, &j) && SetTextJustification(dc, 0, 0));
+        CHECK(GetTextExtentPoint32W(dc, L"a b c", 5, &whole) && j.cx == whole.cx + 7);
+        CHECK(GetTextExtentPoint32W(dc, L"", 0, &whole) && whole.cx == 0);
+        SelectObject(dc, old); CHECK(DeleteObject(f));
+    }
+    SIZE s = { 5, 5 };
+    CHECK(!GetTextExtentPoint32W((HDC)(ULONG_PTR)0x12345678, (const WCHAR *)(ULONG_PTR)8, 3, &s));   /* a bad DC: the string is not read */
+    CHECK(DeleteDC(dc));
+}
+
+/* One draw. TA_UPDATECP takes the position from the DC and the exclusive path: the reference for the shared one. */
+typedef struct { UINT opts, align; int bk; BOOL dx; int text; } Case;
+static const Case cases[] = {
+    { 0, 0, OPAQUE, 0, 0 }, { 0, 0, TRANSPARENT, 0, 1 }, { ETO_OPAQUE, 0, TRANSPARENT, 0, 2 }, { ETO_CLIPPED, 0, OPAQUE, 0, 1 },
+    { ETO_OPAQUE | ETO_CLIPPED, TA_BASELINE, TRANSPARENT, 0, 1 }, { 0, TA_BOTTOM, TRANSPARENT, 1, 0 },
+    { ETO_PDY, 0, TRANSPARENT, 1, 1 }, { ETO_GLYPH_INDEX, 0, TRANSPARENT, 0, 1 }, { ETO_GLYPH_INDEX | ETO_PDY, 0, OPAQUE, 1, 0 },
+    { ETO_OPAQUE, 0, OPAQUE, 0, 3 },
+};
+#define N_CASE ((int)(sizeof cases / sizeof *cases))
+static void draw_case(HDC dc, const Case *c, BOOL exclusive)
+{
+    const WCHAR *s = texts[c->text];
+    int n = lstrlenW(s), dx[128];
+    WORD gi[64];
+    RECT rc = { 20, 8, 110, 30 };
+    for (int i = 0; i < n; i++) {
+        if (c->opts & ETO_PDY) { dx[2 * i] = 9 + i % 3; dx[2 * i + 1] = (i % 5) - 2; }
+        else dx[i] = 8 + i % 4;
+    }
+    if (c->opts & ETO_GLYPH_INDEX) { CHECK(GetGlyphIndicesW(dc, s, n, gi, 0) == (DWORD)n); s = (const WCHAR *)gi; }
+    CHECK(PatBlt(dc, 0, 0, W, H, BLACKNESS));
+    SetBkMode(dc, c->bk);
+    SetTextAlign(dc, c->align | (exclusive ? TA_UPDATECP : 0));
+    MoveToEx(dc, 12, 26, NULL);
+    CHECK(ExtTextOutW(dc, exclusive ? 0 : 12, exclusive ? 0 : 26, c->opts, &rc, s, (UINT)n, c->dx ? dx : NULL));
+    SetTextAlign(dc, 0);
+    CHECK(GdiFlush());
+}
+static int lit(const DWORD *px) { int n = 0; for (int i = 0; i < W * H; i++) n += (px[i] & 0xFFFFFF) != 0; return n; }
+static void test_pixels(void)
+{
+    static DWORD want[W * H];
+    for (int form = 0; form < 2; form++) {
+        Dib d = dib_new(32, form == 0);
+        HFONT f = new_font(-18, L"Arial"), old = SelectObject(d.dc, f);
+        for (int i = 0; i < N_CASE; i++) {
+            draw_case(d.dc, &cases[i], TRUE);
+            memcpy(want, d.px, sizeof want);
+            CHECK(lit(want) > 0);
+            for (int k = 0; k < 2; k++) { draw_case(d.dc, &cases[i], FALSE); CHECK(!memcmp(want, d.px, sizeof want)); }
+        }
+        /* DrawText is an ExtTextOut at the place it computes */
+        RECT r = { 0, 0, 300, H }, calc = { 0, 0, 0, 0 };
+        SIZE sz;
+        SetBkMode(d.dc, TRANSPARENT);
+        CHECK(GetTextExtentPoint32W(d.dc, texts[0], 19, &sz));
+        CHECK(DrawTextW(d.dc, texts[0], -1, &calc, DT_CALCRECT | DT_SINGLELINE) == sz.cy && calc.right == sz.cx && calc.bottom == sz.cy);
+        CHECK(PatBlt(d.dc, 0, 0, W, H, BLACKNESS) && ExtTextOutW(d.dc, (300 - sz.cx) / 2, (H - sz.cy) / 2, 0, NULL, texts[0], 19, NULL) && GdiFlush());
+        memcpy(want, d.px, sizeof want);
+        CHECK(lit(want) > 0);
+        CHECK(PatBlt(d.dc, 0, 0, W, H, BLACKNESS) && DrawTextW(d.dc, texts[0], 19, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE) > 0 && GdiFlush());
+        CHECK(!memcmp(want, d.px, sizeof want));
+        /* a clip region bounds the shared path too */
+        HRGN rgn = CreateRectRgn(100, 20, 140, 30);
+        CHECK(PatBlt(d.dc, 0, 0, W, H, BLACKNESS));
+        SelectClipRgn(d.dc, rgn);
+        CHECK(DrawTextW(d.dc, texts[0], 19, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE) > 0 && GdiFlush());
+        SelectClipRgn(d.dc, NULL); DeleteObject(rgn);
+        for (int y = 0, bad = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int at = (form == 0 ? y : H - 1 - y) * W + x;
+            if ((d.px[at] & 0xFFFFFF) != (x >= 100 && x < 140 && y >= 20 && y < 30 ? want[at] & 0xFFFFFF : 0) && !bad++) CHECK(!"clip region");
+        }
+        /* bounds accumulate */
+        RECT b = { 0 };
+        SetBoundsRect(d.dc, NULL, DCB_ENABLE | DCB_RESET);
+        CHECK(ExtTextOutW(d.dc, 50, 10, ETO_OPAQUE, &(RECT){ 40, 5, 200, 50 }, texts[3], 1, NULL));
+        CHECK(GetBoundsRect(d.dc, &b, 0) == DCB_SET && b.left == 40 && b.top == 5 && b.right == 200 && b.bottom == 50);
+        SelectObject(d.dc, old); CHECK(DeleteObject(f));
+        dib_free(&d);
+    }
+}
+
+/* Pixels the program protected (bug: a fault under the GDI lock ended the process): nothing is drawn, GDI goes on */
+static void test_protected(void)
+{
+    static const DWORD prots[] = { PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE | PAGE_GUARD };
+    static DWORD want[W * H];
+    for (int form = 0; form < 3; form++) {   /* 32 bpp shared and exclusive, 24 bpp */
+        Dib d = dib_new(form == 2 ? 24 : 32, form == 0);
+        size_t bytes = (size_t)W * H * (form == 2 ? 3 : 4);
+        HFONT f = new_font(-18, L"Arial"), old = SelectObject(d.dc, f);
+        draw_case(d.dc, &cases[1], FALSE);
+        memcpy(want, d.px, bytes);
+        for (int i = 0; i < 3; i++) {
+            DWORD o;
+            SetTextAlign(d.dc, form == 1 ? TA_UPDATECP : 0);
+            CHECK(VirtualProtect(d.px, bytes, prots[i], &o));
+            ExtTextOutW(d.dc, 40, 30, 0, NULL, texts[0], 19, NULL);
+            CHECK(VirtualProtect(d.px, bytes, PAGE_READWRITE, &o));
+            if (!(prots[i] & PAGE_GUARD)) CHECK(!memcmp(want, d.px, bytes));
+            draw_case(d.dc, &cases[1], FALSE);
+            CHECK(!memcmp(want, d.px, bytes));
+        }
+        SelectObject(d.dc, old); CHECK(DeleteObject(f));
+        dib_free(&d);
+    }
+}
+
+/* Pointers the program may not touch (bug: a fault under the GDI lock ended the process): the call fails, for a string the
+ * shared path takes and for a longer one, and GDI goes on */
+static void test_bad_pointers(void)
+{
+    static WCHAR s[600];
+    static int dx[600];
+    void *bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = new_font(-18, L"Arial"), old = SelectObject(dc, f);
+    SIZE sz, want;
+    int fit;
+    for (int i = 0; i < 600; i++) s[i] = L'a';
+#define FAILS(c) do { SetLastError(0); CHECK(!(c) && GetLastError() == ERROR_NOACCESS); } while (0)
+    for (int n = 3; n <= 600; n += 597) {
+        CHECK(GetTextExtentPoint32W(dc, s, n, &want) && want.cx > 0);
+        for (int k = 0; k < 2; k++) {
+            FAILS(GetTextExtentPoint32W(dc, bad, n, &sz));
+            FAILS(GetTextExtentPoint32W(dc, s, n, bad));
+            FAILS(GetTextExtentPointI(dc, bad, n, &sz));
+            FAILS(GetTextExtentExPointW(dc, s, n, 1000, &fit, bad, &sz));
+            FAILS(GetTextExtentExPointW(dc, s, n, 1000, bad, dx, &sz));
+        }
+        CHECK(GetTextExtentPoint32W(dc, s, n, &sz) && sz.cx == want.cx && sz.cy == want.cy);
+    }
+    FAILS(GetFontUnicodeRanges(dc, bad));
+    if (GetKerningPairsW(dc, 0, NULL)) FAILS(GetKerningPairsW(dc, 4, bad));
+    SelectObject(dc, old); CHECK(DeleteObject(f)); CHECK(DeleteDC(dc));
+    CHECK(VirtualFree(bad, 0, MEM_RELEASE));
+}
+
+/* ------------------------------------------------------------------ text next to font deletion and resources */
+static HANDLE shared_font;      /* swapped and deleted under the drawing threads */
+static volatile LONG stop, drawn;
+static DWORD WINAPI text_thread(void *p)
+{
+    int tid = (int)(INT_PTR)p;
+    static DWORD wants[THREADS][N_CASE][W * H];
+    Dib d = dib_new(32, tid & 1);
+    HFONT own = new_font(-18, L"Arial");
+    HGDIOBJ old = SelectObject(d.dc, own);
+    SIZE want_sz[N_TEXT], sz;
+    for (int i = 0; i < N_CASE; i++) { draw_case(d.dc, &cases[i], TRUE); memcpy(wants[tid][i], d.px, W * H * 4); }
+    for (int t = 0; t < N_TEXT; t++) CHECK(GetTextExtentPoint32W(d.dc, texts[t], lstrlenW(texts[t]), &want_sz[t]));
+    for (int it = 0; it < 250; it++) {
+        const Case *c = &cases[(it + tid) % N_CASE];
+        HGDIOBJ prev = NULL;
+        HFONT mine = NULL;
+        if (it % 3 == 0) prev = SelectObject(d.dc, InterlockedCompareExchangePointer(&shared_font, NULL, NULL));   /* NULL: already deleted */
+        else if (it % 3 == 1) {   /* a font realized and gone within one iteration, at sizes that miss the caches */
+            mine = new_font(-12 - it % 29, L"Arial");
+            prev = SelectObject(d.dc, mine);
+            CHECK(prev && GetTextExtentPoint32W(d.dc, texts[1], lstrlenW(texts[1]), &sz) && sz.cx > 0);
+            CHECK(SelectObject(d.dc, prev) == mine && DeleteObject(mine));
+            prev = NULL;
+        }
+        draw_case(d.dc, c, FALSE);
+        CHECK(!memcmp(wants[tid][(it + tid) % N_CASE], d.px, W * H * 4));
+        CHECK(GetTextExtentPoint32W(d.dc, texts[c->text], lstrlenW(texts[c->text]), &sz) && sz.cx == want_sz[c->text].cx && sz.cy == want_sz[c->text].cy);
+        if (prev) SelectObject(d.dc, prev);
+        InterlockedIncrement(&drawn);
+    }
+    SelectObject(d.dc, old); CHECK(DeleteObject(own));
+    dib_free(&d);
+    return 0;
+}
+static int CALLBACK count_cb(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM l) { (void)lf; (void)tm; (void)type; ++*(int *)l; return 1; }
+static int enum_count(const WCHAR *face)
+{
+    HDC dc = CreateCompatibleDC(NULL);
+    LOGFONTW lf = { 0 };
+    int n = 0;
+    lf.lfCharSet = DEFAULT_CHARSET; lstrcpynW(lf.lfFaceName, face, 32);
+    EnumFontFamiliesExW(dc, &lf, (FONTENUMPROCW)count_cb, (LPARAM)&n, 0);
+    DeleteDC(dc);
+    return n;
+}
+/* added: enumerated, realized, known to GDI+ by name but not in its installed list (made once); removed: gone */
+static void resource_life(void)
+{
+    WCHAR face[32] = { 0 };
+    SIZE a, u;
+    GpFontFamily *f = NULL, *g = NULL;
+    INT n = 0;
+    CHECK(enum_count(uniq) == 0);
+    CHECK(AddFontResourceExW(font_path, FR_PRIVATE, 0) == 1);
+    CHECK(enum_count(uniq) > 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT fa = new_font(-18, L"Arial"), fu = new_font(-18, uniq), old = SelectObject(dc, fa);
+    CHECK(GetTextExtentPoint32W(dc, texts[0], 19, &a) && SelectObject(dc, fu) == fa && GetTextExtentPoint32W(dc, texts[0], 19, &u) && a.cx == u.cx);
+    CHECK(GetTextFaceW(dc, 32, face) > 0 && !lstrcmpW(face, uniq));
+    CHECK(GdipCreateFontFamilyFromName(uniq, NULL, &f) == Ok && GdipCreateFontFamilyFromName(uniq, inst, &g) == Ok && f && f == g);
+    CHECK(GdipGetFamilyName(f, face, 0) == Ok && !lstrcmpW(face, uniq));
+    CHECK(GdipDeleteFontFamily(f) == Ok && GdipDeleteFontFamily(g) == Ok);
+    CHECK(GdipGetFontCollectionFamilyCount(inst, &n) == Ok && n == n_ref);
+    CHECK(RemoveFontResourceExW(font_path, FR_PRIVATE, 0));
+    CHECK(enum_count(uniq) == 0);
+    CHECK(GetTextExtentPoint32W(dc, texts[0], 19, &u) && a.cx == u.cx);   /* a realized font keeps its face */
+    SelectObject(dc, old); CHECK(DeleteObject(fa)); CHECK(DeleteObject(fu)); CHECK(DeleteDC(dc));
+}
+static DWORD WINAPI churn_thread(void *p)
+{
+    (void)p;
+    for (int i = 0; !stop; i++) {
+        HGDIOBJ old = InterlockedExchangePointer(&shared_font, new_font(-18, L"Arial"));
+        CHECK(DeleteObject(old));   /* also while selected in a drawing DC */
+        if (uniq[0] && i % 16 == 0) resource_life();
+        Sleep(1);
+    }
+    return 0;
+}
+
+int main(void)
+{
+    setvbuf(stdout, NULL, _IONBF, 0);
+    GdiplusStartupInput in = { 1, NULL, FALSE, FALSE };
+    ULONG_PTR tok = 0;
+    CHECK(GdiplusStartup(&tok, &in, NULL) == Ok);
+    test_installed();   /* first: the list is made by the process's first enumeration */
+
+    WCHAR dir[MAX_PATH];
+    DWORD size = 0, got = 0;
+    BYTE *data = renamed_arial(&size, uniq);
+    if (data) {
+        GetTempPathW(MAX_PATH, dir);
+        swprintf(font_path, MAX_PATH, L"%lszqgpf_%lu.ttf", dir, (unsigned long)GetCurrentProcessId());
+        HANDLE h = CreateFileW(font_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data, size, &got, NULL) && got == size);
+        CloseHandle(h);
+        free(data);
+        private_life();
+        resource_life();
+    } else { uniq[0] = 0; printf("SKIP private fonts: Arial's file cannot be renamed\n"); }
+    run_threads(gdiplus_thread);
+
+    test_extents();
+    test_pixels();
+    test_protected();
+    test_bad_pointers();
+    shared_font = new_font(-18, L"Arial");
+    HANDLE churn = CreateThread(NULL, 0, churn_thread, NULL, 0, NULL);
+    run_threads(text_thread);
+    stop = 1;
+    CHECK(WaitForSingleObject(churn, 60000) == WAIT_OBJECT_0);
+    CloseHandle(churn);
+    CHECK(DeleteObject(shared_font) && drawn == THREADS * 250);
+
+    if (font_path[0]) DeleteFileW(font_path);
+    GdiplusShutdown(tok);
+    printf("families=%d renamed=%d\n", n_ref, uniq[0] != 0);
+    if (fails) printf("TEST_OPT_GDIPLUS_FONT_TEXT_1440 FAILED (%ld)\n", (long)fails);
+    else printf("TEST_OPT_GDIPLUS_FONT_TEXT_1440 OK\n");
+    return fails != 0;
+}

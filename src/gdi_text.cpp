@@ -12,7 +12,7 @@
  *
  * DrawText and the tabbed-text functions are user32's but live here: they are text layout.
  */
-#include "gdi.h"
+#include "gdi_internal.h"
 #include "util/endian.h"
 #include "util/filetime.h"
 #include <fcntl.h>
@@ -379,6 +379,13 @@ struct GenCache {
         if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
         return &hot.insert(std::move(node)).position->second;
     }
+    const V *peek(const K &k) const   /* find() for readers: nothing moves between the generations */
+    {
+        auto it = hot.find(k);
+        if (it != hot.end()) return &it->second;
+        auto wit = warm.find(k);
+        return wit != warm.end() ? &wit->second : nullptr;
+    }
     V &emplace(const K &k, V &&v)
     {
         if (hot.size() >= HalfCap) { warm.clear(); hot.swap(warm); }
@@ -456,14 +463,22 @@ struct face_key {
     }
 };
 }
+struct char_hit { gdi_face_impl *who; FT_UInt gi; };
 struct gdi_face {
     gdi_face_impl main;
+    GenCache<uint32_t, char_hit> chars;             /* char_face's answers: main or one of fallback, which live as long */
     std::map<uint32_t, gdi_face_impl *> fallback;   /* by codepoint block (owned; nullptr: none) */
     face_key key;
     int refs = 0;
 };
 namespace {
-struct font_cache { double sy, sx; bool mono; gdi_face *face; };
+typedef struct {
+    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY;
+    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
+} TEXTMETRICW_;
+static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
+struct font_cache { double sy, sx; bool mono; gdi_face *face; bool have_tm = false; TEXTMETRICW_ tm = {}; };
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
@@ -1277,17 +1292,24 @@ gdi_face *resolve(const LOGFONTW_ &lf, double sy, double sx)
     while (lru.size() > max_requests) { requests.erase(lru.back().key); release_face(lru.back().face); lru.pop_back(); }
     return f;
 }
+bool forces_mono(const gdi_dc *dc) { return dc && !dc->mf && dc->surface && dc->surface->bpp <= 8; }
+/* the font as already realized at the DC's scale, else NULL (reads only: also under the shared GDI lock) */
+font_cache *realized_at(gdi_font *font, const gdi_dc *dc)
+{
+    auto it = sized.find(font);
+    if (it == sized.end()) return nullptr;
+    double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
+    bool force_mono = forces_mono(dc);
+    for (font_cache &c : it->second) if (c.sy == sy && c.sx == sx && c.mono == force_mono) return &c;
+    return nullptr;
+}
 /* the face for a font at the DC's scale */
 gdi_face *face_for(gdi_font *font, gdi_dc *dc)
 {
     pthread_once(&ft_once, ft_init);
+    if (font_cache *c = realized_at(font, dc)) return c->face;
     double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
-    bool force_mono = dc && !dc->mf && dc->surface && dc->surface->bpp <= 8;
-    {
-        auto it = sized.find(font);
-        if (it != sized.end())
-            for (const font_cache &c : it->second) if (c.sy == sy && c.sx == sx && c.mono == force_mono) return c.face;
-    }
+    bool force_mono = forces_mono(dc);
     HGDIOBJ font_h = font->handle;
     LOGFONTW_ lf = font->lf;
     if (force_mono) lf.lfQuality = 3 /* NONANTIALIASED_QUALITY */;
@@ -1390,15 +1412,16 @@ const glyph &render(gdi_face_impl &f, FT_UInt gi, gdi_face *unlock_owner = nullp
 /* a character: the face that has it and the glyph index */
 gdi_face_impl *char_face(gdi_face *f, uint32_t ch, FT_UInt *gi)
 {
+    if (const char_hit *hit = f->chars.find(ch)) { *gi = hit->gi; return hit->who; }
+    gdi_face_impl *who = &f->main;   /* without a fallback: .notdef */
     { tt::ScopedLock fl(f->main.file->mu); *gi = FT_Get_Char_Index(f->main.face, ch); }
-    if (*gi || ch < 0x20) return &f->main;
-    gdi_face_impl *fb = fallback_for(f, ch);
-    if (fb) {
-        FT_UInt g = 0;
-        { tt::ScopedLock fl(fb->file->mu); g = FT_Get_Char_Index(fb->face, ch); }
-        if (g) { *gi = g; return fb; }
-    }
-    return &f->main;   /* .notdef */
+    if (!*gi && ch >= 0x20)
+        if (gdi_face_impl *fb = fallback_for(f, ch)) {
+            tt::ScopedLock fl(fb->file->mu);
+            if (FT_UInt g = FT_Get_Char_Index(fb->face, ch)) { *gi = g; who = fb; }
+        }
+    f->chars.emplace(ch, char_hit{ who, *gi });
+    return who;
 }
 uint32_t next_char(const WCHAR *s, int n, int *i)
 {
@@ -1412,37 +1435,52 @@ uint32_t next_char(const WCHAR *s, int n, int *i)
 static UINT font_cp_from_charset(BYTE cs);
 static UINT cp_char_to_u16(UINT cp, UINT c);
 namespace {
-void advances(double sx, int charextra, int break_count, int break_extra, gdi_face *f, const WCHAR *s, int n, bool glyph_indices, int *out, bool is_raster = false, BYTE charset = 1, gdi_face *unlock_owner = nullptr, bool *unlocked = nullptr)
+/* A text call runs under the exclusive GDI lock, which fills the caches (dropping the lock to rasterize when unlocked is
+ * given), or 'shared' (text_shared below): next to other threads' calls, only reading them. */
+struct text_mode { bool shared = false; bool *unlocked = nullptr; };
+/* the glyph drawn for the character or glyph index at s[*i] (rcp: a raster font's glyph indexes are characters of that
+ * code page); NULL: not cached, in shared mode only */
+const glyph *next_glyph(gdi_face *f, const WCHAR *s, int n, int *i, bool glyph_indices, UINT rcp, const text_mode &mode)
+{
+    gdi_face_impl *fi = &f->main; FT_UInt gi;
+    if (glyph_indices && !rcp) gi = s[(*i)++];
+    else {
+        uint32_t c = glyph_indices ? cp_char_to_u16(rcp, s[(*i)++]) : next_char(s, n, i);
+        if (mode.shared) {
+            const char_hit *hit = f->chars.peek(c);
+            if (!hit) return nullptr;
+            fi = hit->who; gi = hit->gi;
+        } else fi = char_face(f, c, &gi);
+    }
+    return mode.shared ? fi->glyphs.peek(gi) : &render(*fi, gi, mode.unlocked ? f : nullptr, mode.unlocked);
+}
+/* false: a glyph is not cached, in shared mode only */
+bool advances(double sx, int charextra, int break_count, int break_extra, gdi_face *f, const WCHAR *s, int n, bool glyph_indices, int *out, UINT rcp, const text_mode &mode = {})
 {
     for (int i = 0; i < n; i++) out[i] = 0;
     double extra_acc = 0.0;
     int prev_extra = 0;
-    UINT rcp = (glyph_indices && is_raster) ? font_cp_from_charset(charset) : 0;
     for (int i = 0; i < n; ) {
         int at = i;
-        FT_UInt gi; gdi_face_impl *fi;
-        if (glyph_indices) {
-            if (is_raster) { uint32_t c = cp_char_to_u16(rcp, s[i++]); fi = char_face(f, c, &gi); }
-            else { gi = s[i++]; fi = &f->main; }
-        } else {
-            uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &gi);
-        }
+        const glyph *gl = next_glyph(f, s, n, &i, glyph_indices, rcp, mode);
+        if (!gl) return false;
         extra_acc += charextra * sx;
         int cur_extra = (int)lround(extra_acc);
-        out[at] = render(*fi, gi, unlock_owner, unlocked).adv + (cur_extra - prev_extra);
+        out[at] = gl->adv + (cur_extra - prev_extra);
         prev_extra = cur_extra;
     }
     if (break_count > 0 && break_extra) {   /* SetTextJustification */
         FT_UInt sp_gi = 0;
-        if (glyph_indices && !is_raster) { tt::ScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
+        if (glyph_indices && !rcp) { tt::ScopedLock fl(f->main.file->mu); sp_gi = FT_Get_Char_Index(f->main.face, ' '); }
         auto is_brk = [&](WCHAR ch) -> bool {
-            return (glyph_indices && !is_raster) ? (sp_gi && ch == sp_gi) : (ch == ' ');
+            return (glyph_indices && !rcp) ? (sp_gi && ch == sp_gi) : (ch == ' ');
         };
         int breaks = 0;
         for (int i = 0; i < n; i++) if (is_brk(s[i])) breaks++;
         int left = (int)lround(break_extra * sx);
         for (int i = 0, k = 0; i < n && k < breaks; i++) if (is_brk(s[i])) { int add = left / (breaks - k); out[i] += add; left -= add; k++; }
     }
+    return true;
 }
 int dev_to_log_x(gdi_dc *dc, double v) { double s = gdi_scale_x(dc); return (int)lround(s ? v / s : v); }
 int dev_to_log_y(gdi_dc *dc, double v) { double s = gdi_scale_y(dc); return (int)lround(s ? v / s : v); }
@@ -1579,12 +1617,6 @@ static WINAPI HGDIOBJ tt_CreateFontA(int h, int w, int esc, int orient, int weig
 
 /* ------------------------------------------------------------------ metrics */
 
-typedef struct {
-    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight, tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY;
-    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
-    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
-} TEXTMETRICW_;
-static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
 static bool virtual_symbol_font(gdi_face *f, const LOGFONTW_ &lf);
 static bool virtual_oem_font(const LOGFONTW_ &lf);
 static BYTE realized_charset(gdi_face *f, const LOGFONTW_ &lf);
@@ -1694,12 +1726,44 @@ static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool s
     *font = nullptr; *face = nullptr;
     return false;
 }
-static BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm)
+/* Text calls on a DC whose font is realized run in parallel: the reader side of the GDI lock (fonts, faces and caches
+ * stay as they are) and the DC's own lock. dc is NULL when the exclusive lock is needed: a writer is active, the DC is in
+ * use, the font is not realized yet or is a raster font. The scope must not touch program memory that can fault (the
+ * DC's lock is not given back by an unwind) nor call anything that takes the exclusive lock (gdi_get). */
+struct text_shared {
+    gdi_shared_guard sg;
+    gdi_dc *dc = nullptr; gdi_font *font = nullptr; const font_cache *fc = nullptr;
+    __attribute__((always_inline)) explicit text_shared(HDC h)
+    {
+        gdi_dc *d = sg ? static_cast<gdi_dc *>(gdi_get_shared(h, G_DC)) : nullptr;
+        if (!d || !gdi_obj_fast_trylock(d)) return;
+        if (gdi_get_shared(h, G_DC) == d) {   /* not deleted before its lock was taken */
+            font = static_cast<gdi_font *>(gdi_get_shared(d->s.font, G_FONT));
+            if (font && !raster_font(font)) fc = realized_at(font, d);
+        }
+        if (fc) dc = d; else gdi_obj_fast_unlock(d);
+    }
+    __attribute__((always_inline)) ~text_shared() { if (dc) gdi_obj_fast_unlock(dc); }
+    text_shared(const text_shared &) = delete;
+    text_shared &operator=(const text_shared &) = delete;
+};
+constexpr int max_shared_text = 256;   /* characters: the shared calls copy their input to the stack */
+static int logical_y_dir(const gdi_dc *dc) { return (dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0) ? -1 : 1; }
+static BOOL get_text_metrics_w(HDC h, TEXTMETRICW_ *tm, int *y_dir = nullptr)
 {
     if (!tm || !tt_mem_writable(tm, sizeof *tm)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    TEXTMETRICW_ got; bool have = false;
+    {
+        text_shared t(h);
+        if (t.dc && t.fc->have_tm) { got = t.fc->tm; have = true; if (y_dir) *y_dir = logical_y_dir(t.dc); }
+    }
+    if (have) { *tm = got; return TRUE; }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f, false)) return FALSE;
-    fill_metrics(dc, font, f, tm);
+    fill_metrics(dc, font, f, &got);
+    if (font_cache *c = realized_at(font, dc)) { c->tm = got; c->have_tm = true; }
+    if (y_dir) *y_dir = logical_y_dir(dc);
+    *tm = got;
     return TRUE;
 }
 static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm) { return get_text_metrics_w(h, tm); }
@@ -1772,11 +1836,9 @@ static bool gdi_has_dc(HDC h, bool set_inv_handle)
     if (set_inv_handle) tt_set_last_error(ERROR_INVALID_HANDLE);
     return false;
 }
-static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz)
+/* false: a glyph is not cached, in shared mode only */
+static bool measure(gdi_dc *dc, gdi_font *font, gdi_face *f, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz, const text_mode &mode)
 {
-    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f) || n < 0 || (n && !s) || n > 16 * 1024 * 1024) return FALSE;
     double sx = gdi_scale_x(dc), sy = gdi_scale_y(dc);
     auto d2lx = [&](double v) { return (int)lround(sx ? v / sx : v); };
     auto d2ly = [&](double v) { return (int)lround(sy ? v / sy : v); };
@@ -1790,7 +1852,7 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
         if (const raster_strike *rs = find_raster_strike(font->lf.lfFaceName, font->lf.lfHeight, font->lf.lfWidth, sy, sx, nullptr, &rsy))
             cell_h = rs->height * rsy;
     }
-    face_pin pin(f);
+    face_pin pin(mode.shared ? nullptr : f);
     /* SetTextCharacterExtra and SetTextJustification are in logical units; single pass with zero heap allocations */
     bool has_justify = break_count > 0 && break_extra != 0;
     FT_UInt sp_gi = 0;
@@ -1805,14 +1867,9 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
     int total_dev = 0, total_log_extra = 0, fitted = 0;
     for (int i = 0; i < n; ) {
         int at = i;
-        FT_UInt gid; gdi_face_impl *fi;
-        if (gi) {
-            if (is_raster) { uint32_t c = cp_char_to_u16(rcp, s[i++]); fi = char_face(f, c, &gid); }
-            else { gid = s[i++]; fi = &f->main; }
-        } else {
-            uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &gid);
-        }
-        int adv = render(*fi, gid, f).adv;
+        const glyph *gl = next_glyph(f, s, n, &i, gi, rcp, mode);
+        if (!gl) return false;
+        int adv = gl->adv;
         for (int k = at; k < i; k++) {
             if (k == at) total_dev += adv;
             int ex = charextra;
@@ -1826,7 +1883,35 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
     if (fit) *fit = fitted;
     sz->cx = d2lx(total_dev) + total_log_extra;
     sz->cy = n ? d2ly(cell_h) : 0;
-    return TRUE;
+    return true;
+}
+static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!gdi_get_shared(h, G_DC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (n < 0 || (n && !s) || n > 16 * 1024 * 1024) return FALSE;
+    /* a fault under the GDI lock ends the process */
+    if (!tt_mem_readable(s, (size_t)n * sizeof *s) || (dx && !tt_mem_writable(dx, (size_t)n * sizeof *dx)) ||
+        (fit && !tt_mem_writable(fit, sizeof *fit)) || !tt_mem_writable(sz, sizeof *sz)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n && n <= max_shared_text) {
+        WCHAR str[max_shared_text]; int ldx[max_shared_text], lfit = 0; SIZE lsz;
+        memcpy(str, s, (size_t)n * sizeof *str);
+        bool done = false;
+        {
+            text_shared t(h);
+            if (t.dc && !(gi && t.dc->s.break_extra)) done = measure(t.dc, t.font, t.fc->face, str, n, gi, max_extent, &lfit, dx ? ldx : nullptr, &lsz, { true, nullptr });
+        }
+        if (done) {
+            if (dx) memcpy(dx, ldx, (size_t)n * sizeof *dx);
+            if (fit) *fit = lfit;
+            *sz = lsz;
+            return TRUE;
+        }
+    }
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return FALSE;
+    bool unlocked = false;
+    return measure(dc, font, f, s, n, gi, max_extent, fit, dx, sz, { false, &unlocked });
 }
 static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz) { return sz && extent(h, s, n, false, -1, nullptr, nullptr, sz); }
 static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
@@ -2409,6 +2494,7 @@ static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs)
     kerning_pairs(f->main, all);
     if (!pairs) return (DWORD)all.size();
     DWORD c = std::min<DWORD>(n, (DWORD)all.size());
+    if (!tt_mem_writable(pairs, (size_t)c * 8)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     for (DWORD i = 0; i < c; i++) { all[i].iKernAmount = dev_to_log_x(dc, all[i].iKernAmount); memcpy((uint8_t *)pairs + i * 8, &all[i], 8); }
     return c;
 }
@@ -2470,6 +2556,7 @@ static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
     }
     DWORD size = (DWORD)(16 + ranges.size() * 4);
     if (!gs) return size;
+    if (!tt_mem_writable(gs, size)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     uint8_t *o = (uint8_t *)gs;
     DWORD v[4] = { size, 0, total, (DWORD)ranges.size() }; memcpy(o, v, 16);
     for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o + 16 + i * 4, r, 4); }
@@ -2908,6 +2995,42 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
     touched.right = std::max<LONG>(touched.right, gx + gl.w); touched.bottom = std::max<LONG>(touched.bottom, gy + gl.h);
 }
 }
+/* The device advances of a run (dx: the caller's; ETO_PDY's vertical ones to advy), with its glyphs cached for text_draw.
+ * false: one is not cached, in shared mode only */
+static bool text_advances(const gdi_dc *dc, gdi_face *f, const WCHAR *s, int n, bool gi, UINT rcp, const int *dx, bool pdy, int *adv, int *advy, const text_mode &mode)
+{
+    double sx = gdi_scale_x(dc), sy = gdi_scale_y(dc);
+    if (!dx) {
+        return advances(sx, dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, adv, rcp, mode);
+    }
+    for (int i = 0; i < n; i++) adv[i] = (int)lround(dx[pdy ? i * 2 : i] * sx);
+    /* the second value of each pair moves the next character up (Windows: positive is up) */
+    if (pdy) for (int i = 0; i < n; i++) advy[i] = -(int)lround(dx[i * 2 + 1] * sy);
+    if (dc->path.open) return true;
+    for (int i = 0; i < n; ) if (!next_glyph(f, s, n, &i, gi, rcp, mode)) return false;
+    return true;
+}
+static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode);
+/* text_out next to other threads' text calls, for cached glyphs on a memory DC with a 32 bpp bitmap; -1: it needs the
+ * exclusive lock, else the result */
+static int text_out_shared(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
+{
+    bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
+    WCHAR str[max_shared_text]; int ldx[2 * max_shared_text], adv[max_shared_text], advy[max_shared_text];
+    RECT lrc = {};
+    if (n) memcpy(str, s, (size_t)n * sizeof *str);
+    if (n && dx) memcpy(ldx, dx, (size_t)n * (pdy ? 2 : 1) * sizeof *dx);
+    if (rc) lrc = *rc;
+    text_shared t(h);
+    gdi_dc *dc = t.dc;
+    if (!dc || dc->kind != 0 || dc->type != G_MEMDC || dc->mf || dc->path.open || (gi && dc->s.break_extra)) return -1;
+    const gdi_bitmap *b = dc->surface;
+    if (!mem_bitmap_pinnable(b) || !b->top || !b->argb() || (dc->s.textalign & 1 /* TA_UPDATECP */) ||
+        ((dc->s.text | dc->s.bk) >> 24) /* a palette index */ || t.font->lf.lfUnderline || t.font->lf.lfStrikeOut) return -1;
+    const text_mode shared = { true, nullptr };
+    if (!text_advances(dc, t.fc->face, str, n, gi, 0, dx ? ldx : nullptr, pdy, adv, advy, shared)) return -1;
+    return text_draw(dc, t.font, t.fc->face, x, y, opts, rc ? &lrc : nullptr, str, n, 0, adv, pdy ? advy : nullptr, shared);
+}
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     if (n < 0 || n > 16 * 1024 * 1024) return FALSE;
@@ -2922,14 +3045,17 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
             if (!tt::checked_mul((size_t)n, pdy ? 2u * sizeof *dx : sizeof *dx, &dxb) || !tt_mem_readable(dx, dxb)) return FALSE;
         }
     }
+    if (n <= max_shared_text)
+        if (int r = text_out_shared(h, x, y, opts, rc, s, n, dx); r >= 0) return r;
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return FALSE;
+    UINT rcp = gi && raster_font(font) ? font_cp_from_charset(realized_charset(f, font->lf)) : 0;
     if (dc->mf) {
         std::vector<int> syn_dx;
         const int *edx = dx;
         if (dc->kind == 4 /* EMF */ && n > 0 && !dx) {
             syn_dx.resize((size_t)n);
-            advances(gdi_scale_x(dc), dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, syn_dx.data());
+            advances(gdi_scale_x(dc), dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, syn_dx.data(), rcp);
             for (int &a : syn_dx) a = dev_to_log_x(dc, a);
             edx = syn_dx.data();
         }
@@ -2975,41 +3101,23 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     int adv_s[128], advy_s[128];
     std::vector<int> adv_heap, advy_heap;
     int *adv = n <= 128 ? adv_s : (adv_heap.resize((size_t)n), adv_heap.data());
-    int *advy = nullptr;
-    bool is_raster = raster_font(font);
-    BYTE rcs = realized_charset(f, font->lf);
-    UINT rcp = (gi && is_raster) ? font_cp_from_charset(rcs) : 0;
-    double sx_snap = gdi_scale_x(dc), sy_snap = gdi_scale_y(dc);
+    int *advy = !pdy ? nullptr : n <= 128 ? advy_s : (advy_heap.resize((size_t)n), advy_heap.data());
     bool did_unlock = false;
     face_pin pin(f);
-    if (dx) {
-        for (int i = 0; i < n; i++) adv[i] = (int)lround(dx[pdy ? i * 2 : i] * sx_snap);
-        if (pdy) {
-            /* the second value of each pair moves the next character up (Windows: positive is up) */
-            advy = n <= 128 ? advy_s : (advy_heap.resize((size_t)n), advy_heap.data());
-            for (int i = 0; i < n; i++) advy[i] = -(int)lround(dx[i * 2 + 1] * sy_snap);
-        }
-        if (!dc->path.open) {
-            for (int i = 0; i < n; ) {
-                FT_UInt g2; gdi_face_impl *fi;
-                if (gi) {
-                    if (is_raster) { uint32_t c = cp_char_to_u16(rcp, s[i++]); fi = char_face(f, c, &g2); }
-                    else { g2 = s[i++]; fi = &f->main; }
-                } else {
-                    uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &g2);
-                }
-                render(*fi, g2, f, &did_unlock);
-            }
-        }
-    } else {
-        advances(sx_snap, dc->s.charextra, dc->s.break_count, dc->s.break_extra, f, s, n, gi, adv, is_raster, rcs, f, &did_unlock);
-    }
+    text_advances(dc, f, s, n, gi, rcp, dx, pdy, adv, advy, { false, &did_unlock });
     if (did_unlock) {
         dc = gdi_get_dc(h);
         if (!dc) return FALSE;
         font = static_cast<gdi_font *>(gdi_get(dc->s.font, G_FONT));
         if (!font) return FALSE;
     }
+    return text_draw(dc, font, f, x, y, opts, rc, s, n, rcp, adv, advy, {});
+}
+/* draws a run whose advances are known: into the open path, else on the surface. FALSE: nothing was drawn, the
+ * program protected its DIB's pixels */
+static BOOL text_draw(gdi_dc *dc, gdi_font *font, gdi_face *f, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, UINT rcp, const int *adv, const int *advy, const text_mode &mode)
+{
+    bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */;
     UINT align = dc->s.textalign;
     if (align & 1 /* TA_UPDATECP */) { x = (int)lround(dc->s.cur_x); y = (int)lround(dc->s.cur_y); }
     int width = 0;
@@ -3101,6 +3209,21 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         need.left = std::min<LONG>(need.left, drc.left + sx0); need.top = std::min<LONG>(need.top, drc.top + sy0);
         need.right = std::max<LONG>(need.right, drc.right + sx0); need.bottom = std::max<LONG>(need.bottom, drc.bottom + sy0);
     }
+    int64_t gx = px + sx0, gy = baseline + sy0;
+    for (int i = 0; i < n; ) {   /* and glyphs reaching further */
+        int at = i;
+        const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);
+        if (gl.w && gl.h) {
+            need.left = std::min(need.left, c30(gx + gl.left)); need.top = std::min(need.top, c30(gy - gl.top));
+            need.right = std::max(need.right, c30(gx + gl.left + gl.w)); need.bottom = std::max(need.bottom, c30(gy - gl.top + gl.h));
+        }
+        for (int k = at; k < i; k++) { gx += adv[k]; if (advy) gy += advy[k]; }
+    }
+    if (const gdi_bitmap *b = dc->surface; b && b->dib && b->top) {   /* a fault under the GDI lock ends the process */
+        long y0 = std::max<long>(need.top, 0), y1 = std::min<long>(need.bottom, b->h), pitch = b->pitch;
+        NTSTATUS st = 0;
+        if (y0 < y1 && !tt_probe_write_range(b->top + (pitch >= 0 ? y0 : y1 - 1) * pitch, (size_t)(y1 - y0 - 1) * (size_t)labs(pitch) + (size_t)b->stride, &st)) return FALSE;
+    }
     gdi_view v;
     if (!gdi_begin(dc, &v, &need)) return TRUE;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
@@ -3125,14 +3248,7 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     int pen_x = px, pen_y = 0;
     for (int i = 0; i < n; ) {
         int at = i;
-        FT_UInt g2; gdi_face_impl *fi;
-        if (gi) {
-            if (is_raster) { uint32_t c = cp_char_to_u16(rcp, s[i++]); fi = char_face(f, c, &g2); }
-            else { g2 = s[i++]; fi = &m; }
-        } else {
-            uint32_t c = next_char(s, n, &i); fi = char_face(f, c, &g2);
-        }
-        const glyph &gl = render(*fi, g2);
+        const glyph &gl = *next_glyph(f, s, n, &i, gi, rcp, mode);   /* cached by text_advances in shared mode */
         blend_glyph(v, clip, gl, pen_x + sx0, baseline + pen_y + sy0, color, touched);
         for (int k = at; k < i; k++) { pen_x += adv[k]; if (advy) pen_y += advy[k]; }
     }
@@ -3865,6 +3981,37 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     }
     return r;
 }
+/* GDI+'s installed families: the names EnumFontFamiliesEx lists for DEFAULT_CHARSET and the Windows core names it answers
+ * with a substitute, without opening a font file per family for metrics nobody asked for (the splash stall):
+ * fontconfig listed only faces it had parsed */
+void tt_gdi_family_names(std::vector<std::u16string> &out)
+{
+    static const char *const core[] = {
+        "Arial", "Courier New", "Times New Roman", "Tahoma", "Microsoft Sans Serif", "Segoe UI", "Verdana", "Georgia",
+        "Trebuchet MS", "Comic Sans MS", "Impact", "Lucida Console", "Palatino Linotype", "Symbol", "Marlett", "Wingdings",
+    };
+    pthread_once(&ft_once, ft_init);
+    gdi_guard g;
+    build_enum_list(true);
+    auto add = [&](const char *family) {
+        WCHAR name[32] = {};
+        tt_utf8_to_utf16(family, -1, name, 32); name[31] = 0;
+        out.emplace_back((const char16_t *)name);
+    };
+    for (const enum_family &fam : enum_families) add(fam.name.c_str());
+    if (enum_families.empty()) return;
+    for (const char *name : core) {
+        std::string l = lower(name), lsub;
+        bool found = false, sub_found = false;
+        if (!metric_family(l)) lsub = lower(substitute(name, 1 /* DEFAULT_CHARSET */, nullptr));
+        for (const enum_family &fam : enum_families) {
+            found |= fam.lname == l;
+            sub_found |= fam.lname == lsub;
+            for (const enum_face &e : fam.faces) found |= e.lfull == l || e.lfull31 == l || e.lsec_family == l;
+        }
+        if (!found && (metric_family(l) || metric_family(lsub) || sub_found)) add(name);
+    }
+}
 static WINAPI int tt_EnumFontFamiliesExW(HDC h, const LOGFONTW_ *lf, font_enum_w fn, LPARAM l, DWORD flags)
 {
     (void)flags;
@@ -4257,7 +4404,8 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     if (!str) return 0;
     TEXTMETRICW_ tm;
     DWORD le = tt_get_last_error();
-    if (!get_text_metrics_w(h, &tm)) { tt_set_last_error(le); return 0; }
+    int y_dir = 1;
+    if (!get_text_metrics_w(h, &tm, &y_dir)) { tt_set_last_error(le); return 0; }
     int lh = tm.tmHeight + ((fmt & 0x0200 /* DT_EXTERNALLEADING */) ? tm.tmExternalLeading : 0);
     if (!rc || !tt_mem_readable(rc, sizeof *rc)) return 0;
     if ((fmt & DT_CALCRECT) && !tt_mem_writable(rc, sizeof *rc)) return 0;
@@ -4273,13 +4421,6 @@ static int draw_text_ex_w(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXT
     } else if (n > 0) {
         if (!tt_mem_readable(str, (size_t)n * sizeof(WCHAR))) return 0;
         slen = (size_t)n;
-    }
-    int y_dir = 1;
-    {
-        gdi_guard g;
-        if (gdi_dc *dc = gdi_get_dc(h)) {
-            if ((dc->s.vp_ext.cy < 0) != (dc->s.wnd_ext.cy < 0)) y_dir = -1;
-        }
     }
     std::u16string text((const char16_t *)str, slen);
     if (text.empty()) {

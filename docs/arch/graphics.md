@@ -323,6 +323,9 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   overflow); GetDIBits/SetDIBits map scan lines as Windows does (top-down DIBs count from the bottom).
 - The scanline rasteriser uses the pixel-centre rule.
 - pixman provides regions and HALFTONE filtering. Text uses FreeType and fontconfig.
+- Measuring and drawing text with a realized font and cached glyphs (memory DCs with a 32 bpp bitmap) runs in parallel
+  on the reader side of the GDI lock (`text_shared` in `gdi_text.cpp`); everything else fills the caches under the writer side.
+- GDI+'s installed font list is made once from fontconfig's names, without opening the font files, and never changes.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a
   Weston screenshot, `tests/repaint.c` every committed frame through the TitaniaWlTestFrames hook.

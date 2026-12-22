@@ -3669,6 +3669,7 @@ run "test_ww_layered_noredir_1440 diag (exit codes of children ended by a signal
     [ "$(grep -c "CreateProcess failed: error" $o)" = 3 ] || { echo "not 3 CreateProcess failures"; ok=0; }
     for w in "2 (.*ww1440_missing.exe" "3 (.*ww1440_nodir" "193 (.*ww1440_empty.bin"; do grep -q "CreateProcess failed: error $w" $o || { echo "not logged: $w"; ok=0; }; done
     [ $ok = 1 ] && echo WW1440 LOG OK || grep "FAIL\|SIGNALME\|ended:\|CreateProcess failed" $o; rm -f $o'
+run "test_opt_gdiplus_font_text_1440 (Wave 1440 opt: GDI+ installed font list vs EnumFontFamiliesEx, private collections, 8T enumeration; GDI text extents and pixels on the shared lock vs the exclusive path, protected DIBs and bad pointers, font deletion and AddFontResource under concurrent drawing)" "TEST_OPT_GDIPLUS_FONT_TEXT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_gdiplus_font_text_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -2719,7 +2719,7 @@ bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon
 bool gp_collection_private(const GpFontCollection *c);
 GpFontFamily *gp_collection_family(const GpFontCollection *c, const WCHAR *name);
 void gp_family_addref(GpFontFamily *f);
-void gp_family_release(GpFontFamily *f);
+bool gp_family_release(GpFontFamily *f);
 static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const GpFontCollection *collection, GpFontFamily **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
@@ -2765,7 +2765,7 @@ static WINAPI GpStatus tt_GdipCloneFontFamily(GpFontFamily *f, GpFontFamily **ou
     gp_family_addref(f);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { if (!gp_obj_valid(f, GP_KIND_FAMILY)) return InvalidParameter; gp_family_release(f); return Ok; }
+static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { return gp_family_release(f) ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipGetFamilyName(const GpFontFamily *f, WCHAR *name, WORD lang)
 {
     (void)lang;
