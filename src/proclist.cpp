@@ -259,10 +259,10 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
 {
     std::string f = entry_file((DWORD)pid);
     if (f.empty()) return;   /* (ended already, or no directory) */
-    /* a session-0 service host: from spawn_service_host (tid 0) the parent it names (services.exe, System; 0: none),
-     * from a user session none (spawn.cpp tt_parent_pid) */
+    /* a service/shell host from spawn_service_host (tid 0) keeps the parent it names (services.exe, System, or 0 for none);
+     * a session-0 child spawned from a user session has parent 0 (spawn.cpp tt_parent_pid) */
     bool host = session0 && (!tt_session0 || !tid);
-    DWORD ppid = host ? (tid ? 0u : parent) : parent ? parent : (DWORD)getpid();
+    DWORD ppid = !tid ? parent : (host ? 0u : (parent ? parent : (DWORD)getpid()));
     tt_procinfo p{ (DWORD)pid, ppid, image_path(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;

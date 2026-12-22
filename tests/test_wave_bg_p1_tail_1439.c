@@ -19,6 +19,7 @@
 #define INITGUID
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
+#include <tlhelp32.h>
 #include <wbemidl.h>
 #include <dinput.h>
 #include <wmsdk.h>
@@ -38,6 +39,28 @@ static int fails;
 } while (0)
 
 /* ---- 1. WMI Win32_Process explorer.exe + LIKE parity ---- */
+static void test_explorer_early_ppid(void)
+{
+    /* Run at start of main() before CoInitializeEx on a fresh prefix while explorer.exe may still be on its .ptmp entry. */
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    CHECK(snap != INVALID_HANDLE_VALUE, "CreateToolhelp32Snapshot err=%lu", GetLastError());
+    if (snap == INVALID_HANDLE_VALUE) return;
+    PROCESSENTRY32W pe;
+    pe.dwSize = sizeof pe;
+    int found = 0;
+    DWORD me = GetCurrentProcessId();
+    for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
+        if (!_wcsicmp(pe.szExeFile, L"explorer.exe")) {
+            found++;
+            CHECK(pe.th32ParentProcessID == 0 && pe.th32ParentProcessID != me,
+                  "early Toolhelp explorer.exe ppid=%lu (me=%lu) want 0",
+                  (unsigned long)pe.th32ParentProcessID, (unsigned long)me);
+        }
+    }
+    CloseHandle(snap);
+    CHECK(found >= 1, "early Toolhelp did not list explorer.exe");
+}
+
 static void test_wmi_explorer(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -66,7 +89,7 @@ static void test_wmi_explorer(void)
     DWORD explorer_pid = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         WCHAR qbuf[256];
-        _snwprintf(qbuf, 256, L"SELECT Caption, ProcessId, SessionId FROM Win32_Process WHERE Caption LIKE '%ls'", cases[i].pat);
+        _snwprintf(qbuf, 256, L"SELECT Caption, ProcessId, ParentProcessId, SessionId FROM Win32_Process WHERE Caption LIKE '%ls'", cases[i].pat);
         BSTR q = SysAllocString(qbuf);
         IEnumWbemClassObject *en = NULL;
         hr = IWbemServices_ExecQuery(svc, wql, q, WBEM_FLAG_RETURN_IMMEDIATELY | WBEM_FLAG_FORWARD_ONLY, NULL, &en);
@@ -92,6 +115,11 @@ static void test_wmi_explorer(void)
                 hr = IWbemClassObject_Get(obj, L"ProcessId", 0, &v, NULL, NULL);
                 if (hr == S_OK && (V_VT(&v) == VT_I4 || V_VT(&v) == VT_UI4))
                     explorer_pid = (DWORD)V_UI4(&v);
+                VariantClear(&v);
+                hr = IWbemClassObject_Get(obj, L"ParentProcessId", 0, &v, NULL, NULL);
+                CHECK(hr == S_OK && (V_VT(&v) == VT_I4 || V_VT(&v) == VT_UI4) &&
+                      V_UI4(&v) == 0 && V_UI4(&v) != GetCurrentProcessId(),
+                      "Win32_Process explorer.exe ParentProcessId=%lu want 0", (unsigned long)V_UI4(&v));
                 VariantClear(&v);
                 IWbemClassObject_Release(obj);
             }
@@ -446,6 +474,7 @@ static void test_wmvcore_asf_bitrate_fallback(void)
 
 int main(void)
 {
+    test_explorer_early_ppid();
     test_wmi_explorer();
     test_nls_collation();
     test_dinput_crc();

@@ -1275,7 +1275,7 @@ void prepare(DWORD flags, bool native_ws, const WCHAR *s, int n, prepared &p)
     for (int i = 0; i < n; i++) {
         WCHAR orig = s[i];
         if (is_unsortable(orig)) continue;
-        WCHAR c = fold_char((fold ? flags : 0) | (flags & NORM_IGNORENONSPACE), orig);
+        WCHAR c = fold_char(fold ? flags : 0, orig);
         if (strip && is_special(c)) continue;
         if (fold) {
             if (const char16_t *lig = width_ligature(flags, orig)) {
