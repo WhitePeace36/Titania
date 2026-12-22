@@ -477,7 +477,8 @@ bool key_path(Key *k, int *hive, u16 *path)
 }
 std::string op_text(const Op &op);
 void append_now(int hive, const std::string &rec);
-struct Mount;
+struct Mount { Key *root; std::string file; bool dirty; bool app = false; };
+std::vector<Mount> mounts;
 Mount *mount_of(Key *k);
 void mark_dirty(Key *k);
 void save_mounts(bool wait_inflight = false);
@@ -4100,7 +4101,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!*sub && !create) {
             if (LONG e = grant(p, false, &g)) { *out = nullptr; return e; }
             uint32_t kb = key_births;
-            if (!p->mounted && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
+            if (mounts.empty()) l.unlock();
             *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb) : new_handle(p, view, g);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
@@ -4119,7 +4120,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
             uint32_t kb = key_births;
-            if ((!u || !u->mounted) && (!m || !m->mounted) && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
+            if (mounts.empty()) l.unlock();
             *out = new_cr_handle(u, m, view, g, kb);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
@@ -4155,7 +4156,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             }
         }
     }
-    if (!k->mounted && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
+    if (mounts.empty()) l.unlock();
     *out = new_handle(k, view, g);
     return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
@@ -5124,8 +5125,6 @@ LONG load_tree(const std::string &path, Key *root, bool *saw_sd = nullptr, bool 
 /* ---- loaded hives (RegLoadKey, RegLoadAppKey): a subtree backed by its own file, written back
  * after every change (and at unload). RegLoadKey's keys are part of the registry for every process
  * (volatile there: the file, not the prefix's hive, keeps them); RegLoadAppKey's are private. ---- */
-struct Mount { Key *root; std::string file; bool dirty; bool app = false; };
-std::vector<Mount> mounts;
 Mount *mount_of(Key *k)
 {
     for (Key *a = k; a; a = a->parent) for (auto &m : mounts) if (m.root == a) return &m;

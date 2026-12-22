@@ -407,11 +407,126 @@ static void test_ro_scaling(void)
     RegDeleteKeyW(HKEY_CURRENT_USER, BASE_KEY);
 }
 
+/* ---- 4. Regression: RegOpenKeyExW on volatile subkey inside RegLoadKey hive vs RegUnLoadKeyW ---- */
+#define MOUNT_NAME L"OptRegRwlock1440Mount"
+#define MOUNT_VOL  L"OptRegRwlock1440Mount\\VolSub"
+
+typedef struct {
+    volatile LONG stop;
+    volatile LONG opens_ok;
+    volatile LONG race_bugs;
+} mount_race_ctx_t;
+
+static DWORD WINAPI mount_vol_opener(LPVOID arg)
+{
+    mount_race_ctx_t *ctx = (mount_race_ctx_t *)arg;
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        HKEY hk = NULL;
+        LONG r = RegOpenKeyExW(HKEY_LOCAL_MACHINE, MOUNT_VOL, 0, KEY_READ, &hk);
+        if (r == ERROR_SUCCESS && hk) {
+            /* While hk is live, RegUnLoadKeyW MUST NOT unload the hive underneath it. */
+            DWORD ty = 0, v = 0, cb = sizeof(v);
+            LONG q = RegQueryValueExW(hk, L"V", NULL, &ty, (BYTE *)&v, &cb);
+            if (q != ERROR_SUCCESS || ty != REG_DWORD || v != 0x1440u)
+                InterlockedIncrement(&ctx->race_bugs);
+            RegCloseKey(hk);
+            InterlockedIncrement(&ctx->opens_ok);
+        } else if (r != ERROR_FILE_NOT_FOUND && r != ERROR_KEY_DELETED) {
+            InterlockedIncrement(&ctx->race_bugs);
+        }
+    }
+    return 0;
+}
+
+static void test_loadkey_volatile_unload_race(void)
+{
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    if (nt) {
+        typedef LONG (WINAPI *fn_priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *);
+        fn_priv pPriv = (fn_priv)(void *)GetProcAddress(nt, "RtlAdjustPrivilege");
+        if (pPriv) {
+            BOOLEAN was = FALSE;
+            pPriv(17, TRUE, FALSE, &was); /* SeBackupPrivilege */
+            pPriv(18, TRUE, FALSE, &was); /* SeRestorePrivilege */
+        }
+    }
+
+    WCHAR tmp[MAX_PATH], hive_file[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    swprintf(hive_file, MAX_PATH, L"%lsopt_reg_rwlock_1440.hiv", tmp);
+    DeleteFileW(hive_file);
+
+    HKEY hsrc = NULL;
+    LONG r = RegCreateKeyExW(HKEY_CURRENT_USER, BASE_KEY L"\\HiveSrc", 0, NULL, 0,
+                             KEY_ALL_ACCESS, NULL, &hsrc, NULL);
+    CHECK(r == ERROR_SUCCESS && hsrc != NULL, "create HiveSrc r=%ld", r);
+    DWORD seed = 1;
+    CHECK(RegSetValueExW(hsrc, L"Init", 0, REG_DWORD, (const BYTE *)&seed, sizeof(seed)) == ERROR_SUCCESS,
+          "set HiveSrc Init");
+    r = RegSaveKeyW(hsrc, hive_file, NULL);
+    RegCloseKey(hsrc);
+    RegDeleteKeyW(HKEY_CURRENT_USER, BASE_KEY L"\\HiveSrc");
+    RegDeleteKeyW(HKEY_CURRENT_USER, BASE_KEY);
+    CHECK(r == ERROR_SUCCESS, "RegSaveKeyW r=%ld", r);
+    if (r != ERROR_SUCCESS) return;
+
+    LONG total_opens = 0, total_bugs = 0, unloads_ok = 0;
+    for (int round = 0; round < 50; round++) {
+        RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MOUNT_NAME);
+        r = RegLoadKeyW(HKEY_LOCAL_MACHINE, MOUNT_NAME, hive_file);
+        CHECK(r == ERROR_SUCCESS, "RegLoadKeyW round=%d r=%ld", round, r);
+        if (r != ERROR_SUCCESS) break;
+
+        HKEY hvol = NULL;
+        r = RegCreateKeyExW(HKEY_LOCAL_MACHINE, MOUNT_VOL, 0, NULL, REG_OPTION_VOLATILE,
+                            KEY_ALL_ACCESS, NULL, &hvol, NULL);
+        CHECK(r == ERROR_SUCCESS && hvol != NULL, "create VolSub round=%d r=%ld", round, r);
+        if (hvol) {
+            DWORD val = 0x1440u;
+            CHECK(RegSetValueExW(hvol, L"V", 0, REG_DWORD, (const BYTE *)&val, sizeof(val)) == ERROR_SUCCESS,
+                  "set VolSub V");
+            RegCloseKey(hvol);
+        }
+
+        mount_race_ctx_t ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        HANDLE th[4];
+        for (int i = 0; i < 4; i++)
+            th[i] = CreateThread(NULL, 0, mount_vol_opener, &ctx, 0, NULL);
+
+        /* Hammer RegUnLoadKeyW concurrently while openers open/query/close VolSub */
+        LONG ur = ERROR_ACCESS_DENIED;
+        for (int tries = 0; tries < 200; tries++) {
+            ur = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MOUNT_NAME);
+            if (ur == ERROR_SUCCESS) { unloads_ok++; break; }
+            SwitchToThread();
+        }
+        InterlockedExchange(&ctx.stop, 1);
+        WaitForMultipleObjects(4, th, TRUE, 10000);
+        for (int i = 0; i < 4; i++) CloseHandle(th[i]);
+
+        if (ur != ERROR_SUCCESS) {
+            ur = RegUnLoadKeyW(HKEY_LOCAL_MACHINE, MOUNT_NAME);
+            CHECK(ur == ERROR_SUCCESS, "final RegUnLoadKeyW round=%d r=%ld", round, ur);
+            if (ur == ERROR_SUCCESS) unloads_ok++;
+        }
+        total_opens += ctx.opens_ok;
+        total_bugs += ctx.race_bugs;
+    }
+
+    DeleteFileW(hive_file);
+    CHECK(total_bugs == 0, "loadkey volatile unload race bugs=%ld (opens=%ld unloads=%ld)",
+          (long)total_bugs, (long)total_opens, (long)unloads_ok);
+    CHECK(unloads_ok == 50, "expected 50 unloads, got %ld", (long)unloads_ok);
+    printf("MOUNT_RACE opens=%ld unloads=%ld bugs=%ld\n", (long)total_opens, (long)unloads_ok, (long)total_bugs);
+}
+
 int main(void)
 {
     test_locate_links_and_paths();
     test_concurrent_rw_delete_notify();
     test_ro_scaling();
+    test_loadkey_volatile_unload_race();
     if (g_fails) {
         fprintf(stderr, "TEST_OPT_REG_RWLOCK_1440 FAILED (%d)\n", g_fails);
         return 1;
