@@ -1322,7 +1322,10 @@ static void seed_builtin_filters_locked()
     const GUID &N = GUID_NULL_;
     add(CLSID_AsyncReader,          L, u"File Source (Async.)",   0x400000, false, N, N, false, true,  MEDIATYPE_Stream, N);
     add(CLSID_VideoRenderer,        L, u"Video Renderer",         0x800000, true,  MEDIATYPE_Video, N, true,  false, N, N);
+    add(CLSID_VideoRendererDefault, L, u"Video Renderer",         0x800000, true,  MEDIATYPE_Video, N, true,  false, N, N);
+    add(CLSID_VideoMixingRenderer,  L, u"Video Mixing Renderer",  0x400000, true,  MEDIATYPE_Video, N, true,  false, N, N);
     add(CLSID_VideoMixingRenderer9, L, u"Video Mixing Renderer 9",0x200000, true,  MEDIATYPE_Video, N, true,  false, N, N);
+    add(CLSID_EnhancedVideoRenderer,L, u"Enhanced Video Renderer",0x200000, true,  MEDIATYPE_Video, N, true,  false, N, N);
     add(CLSID_DSoundRender,         L, u"DirectSound Audio Renderer", 0x800000, true, MEDIATYPE_Audio, MEDIASUBTYPE_PCM, true, false, N, N);
     add(CLSID_AudioRender,          L, u"Audio Renderer (WaveOut)",   0x400000, true, MEDIATYPE_Audio, MEDIASUBTYPE_PCM, true, false, N, N);
     add(CLSID_NullRenderer,         L, u"Null Renderer",          0x200000, true,  N, N, true,  false, N, N);
@@ -1331,6 +1334,7 @@ static void seed_builtin_filters_locked()
     add(CLSID_MPEG1Splitter,        L, u"MPEG-I Stream Splitter", 0x600000, true,  MEDIATYPE_Stream, MEDIASUBTYPE_MPEG1System, false, true, MEDIATYPE_Video, N);
     add(CLSID_WAVEParser,           L, u"Wave Parser",            0x400000, true,  MEDIATYPE_Stream, MEDIASUBTYPE_WAVE, false, true, MEDIATYPE_Audio, MEDIASUBTYPE_PCM);
     add(CLSID_AVIDec,               L, u"AVI Decompressor",       0x600000, true,  MEDIATYPE_Video, N, false, true, MEDIATYPE_Video, MEDIASUBTYPE_RGB32);
+    add(CLSID_AVICo,                L, u"AVI Compressor",         0x200000, true,  MEDIATYPE_Video, N, false, true, MEDIATYPE_Video, N);
     add(CLSID_Colour,               L, u"Color Space Converter",  0x400001, true,  MEDIATYPE_Video, N, false, true, MEDIATYPE_Video, MEDIASUBTYPE_RGB32);
     add(CLSID_ACMWrapper,           L, u"ACM Wrapper",            0x600000, true,  MEDIATYPE_Audio, N, false, true, MEDIATYPE_Audio, MEDIASUBTYPE_PCM);
     add(CLSID_CMpegAudioCodec,      L, u"MPEG Audio Decoder",     0x03680001, true, MEDIATYPE_Audio, N, false, true, MEDIATYPE_Audio, MEDIASUBTYPE_PCM);
@@ -1342,6 +1346,7 @@ static void seed_builtin_filters_locked()
     add(CLSID_WMAsfReader,          L, u"WM ASF Reader",          0x400000, false, N, N, false, true, MEDIATYPE_Video, N);
     add(CLSID_DMOWrapperFilter,     L, u"DMO Wrapper Filter",     0x600000, true,  N, N, false, true, N, N);
     add(CLSID_DVDNavigator,         L, u"DVD Navigator",          0x600000, false, N, N, false, true, MEDIATYPE_Video, N);
+    add(CLSID_MediaStreamFilter,    L, u"Media Stream Filter",    0x200000, true,  N, N, true,  false, N, N);
 }
 
 /* ================================================================== DirectShow binary FilterData encoder & parser */
@@ -7491,11 +7496,12 @@ public:
         }
         pthread_mutex_unlock(&g_reg_lock);
 
-        std::sort(matched.begin(), matched.end(), [](const FilterRegEntry &a, const FilterRegEntry &b) {
-            return a.merit > b.merit;
-        });
-        std::vector<DeviceMonikerImpl *> monikers;
-        monikers.reserve(matched.size());
+        struct RankedMoniker {
+            DWORD merit;
+            DeviceMonikerImpl *moniker;
+        };
+        std::vector<RankedMoniker> ranked;
+        ranked.reserve(matched.size() + 8);
         for (const auto &e : matched) {
             std::vector<PropEntry> extra;
             std::vector<BYTE> fdata = make_filter_data_for_entry(e);
@@ -7504,21 +7510,78 @@ public:
             }
             std::u16string friendly = e.name.empty() ? guid_to_u16(e.clsid) : e.name;
             if (auto *m = make_filter_moniker(e.category, e.clsid, friendly, std::move(extra), e.legacy))
-                monikers.push_back(m);
+                ranked.push_back({ e.merit, m });
         }
-        if (!bRender && dwMerit <= 0x600001u) {
+        /* Windows FilterMapper2 enumerates DMOs at MERIT_NORMAL + 0x800 (0x600800) sorted by merit. */
+        static constexpr DWORD kDmoMerit = 0x600800u;
+        if (!bRender && dwMerit <= kDmoMerit) {
+            static const GUID kDmoCats[7] = {
+                { 0x57f2db8b, 0xe6bb, 0x4513, { 0x9d, 0x43, 0xdc, 0xd2, 0xa6, 0x59, 0x31, 0x25 } }, /* AUDIO_DECODER */
+                { 0x33d9a761, 0x90c8, 0x11d0, { 0xbd, 0x43, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86 } }, /* AUDIO_ENCODER */
+                { 0x4a69b442, 0x28be, 0x4991, { 0x96, 0x9c, 0xb5, 0x00, 0xad, 0xf5, 0xd8, 0xa8 } }, /* VIDEO_DECODER */
+                { 0x33d9a760, 0x90c8, 0x11d0, { 0xbd, 0x43, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86 } }, /* VIDEO_ENCODER */
+                { 0xf3602b3f, 0x0592, 0x48df, { 0xa4, 0xcd, 0x67, 0x47, 0x21, 0xe7, 0xeb, 0xeb } }, /* AUDIO_EFFECT */
+                { 0xd990ee14, 0x776c, 0x4723, { 0xbe, 0x46, 0x3d, 0xa2, 0xf5, 0x6f, 0x10, 0xb9 } }, /* VIDEO_EFFECT */
+                { 0xf665aaba, 0x3e09, 0x4920, { 0xaa, 0x5f, 0x21, 0x98, 0x11, 0x14, 0x8f, 0x09 } }, /* AUDIO_CAPTURE_EFFECT */
+            };
+            std::vector<std::pair<GUID, GUID>> seen_dmos;
+            auto append_dmo = [&](const GUID &cat, const GUID &dclsid, const std::u16string &nm) {
+                for (const auto &p : seen_dmos)
+                    if (p.first == dclsid && p.second == cat) return;
+                seen_dmos.push_back({ dclsid, cat });
+                std::u16string cls_s = guid_to_u16(dclsid);
+                std::u16string cat_s = guid_to_u16(cat);
+                std::u16string disp = u"@device:dmo:" + cls_s + cat_s;
+                std::vector<PropEntry> props;
+                props.push_back({ u"FriendlyName", VT_BSTR, nm.empty() ? cls_s : nm, 0 });
+                props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
+                if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, dclsid, std::move(disp), std::move(props), true))
+                    ranked.push_back({ kDmoMerit, m });
+            };
+            /* Built-in DMOs implemented by Titania (mftransform.cpp / dshow_classes.cpp). */
+            struct BuiltinDmo {
+                GUID clsid;
+                size_t cat_idx;
+                const char16_t *name;
+                GUID in_maj, in_sub, out_maj, out_sub;
+            };
+            static const BuiltinDmo kBuiltinDmos[] = {
+                { { 0x82d353df, 0x90bd, 0x4382, { 0x8b, 0xc2, 0x3f, 0x61, 0x92, 0xb7, 0x6e, 0x34 } }, 2, u"WMVideo Decoder DMO",  MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
+                { { 0x2eeb4adf, 0x4578, 0x4d10, { 0xbc, 0xa7, 0xbb, 0x95, 0x5f, 0x56, 0x32, 0x0a } }, 0, u"WMAudio Decoder DMO",  MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, MEDIASUBTYPE_PCM },
+                { { 0xbbeea841, 0x0a63, 0x4f52, { 0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a } }, 0, u"MP3 Decoder DMO",      MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, MEDIASUBTYPE_PCM },
+                { { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } }, 5, u"Color Converter DMO",  MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
+                { { 0xf447b69e, 0x1884, 0x4a7e, { 0x80, 0x55, 0x34, 0x6f, 0x74, 0xd6, 0xed, 0xb3 } }, 4, u"Resampler DMO",        MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, GUID_NULL_ },
+                { { 0x1ea1ea14, 0x48f4, 0x4054, { 0xad, 0x1a, 0xe8, 0xae, 0xe1, 0x0a, 0xc8, 0x05 } }, 5, u"Video Resizer DMO",    MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
+                { { 0x745057c7, 0xf353, 0x4f2d, { 0xa7, 0xee, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0e } }, 6, u"Voice Capture DSP",    MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, GUID_NULL_ },
+            };
+            for (const auto &d : kBuiltinDmos) {
+                if (cInputTypes > 0) {
+                    bool ok = false;
+                    for (DWORD i = 0; i < cInputTypes; ++i) {
+                        if (guid_matches(d.in_maj, pInputTypes[i * 2], bExactMatch != 0) &&
+                            guid_matches(d.in_sub, pInputTypes[i * 2 + 1], bExactMatch != 0)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) continue;
+                }
+                if (cOutputTypes > 0) {
+                    bool ok = false;
+                    for (DWORD i = 0; i < cOutputTypes; ++i) {
+                        if (guid_matches(d.out_maj, pOutputTypes[i * 2], bExactMatch != 0) &&
+                            guid_matches(d.out_sub, pOutputTypes[i * 2 + 1], bExactMatch != 0)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) continue;
+                }
+                append_dmo(kDmoCats[d.cat_idx], d.clsid, d.name);
+            }
             typedef HRESULT (WINAPI *dmo_enum_t)(const GUID *, DWORD, DWORD, const void *, DWORD, const void *, IEnumDMO_ds **);
             auto fn_dmo_enum = (dmo_enum_t)tt_builtin_lookup("msdmo", "DMOEnum");
             if (fn_dmo_enum) {
-                static const GUID kDmoCats[7] = {
-                    { 0x57f2db8b, 0xe6bb, 0x4513, { 0x9d, 0x43, 0xdc, 0xd2, 0xa6, 0x59, 0x31, 0x25 } }, /* AUDIO_DECODER */
-                    { 0x33d9a761, 0x90c8, 0x11d0, { 0xbd, 0x43, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86 } }, /* AUDIO_ENCODER */
-                    { 0x4a69b442, 0x28be, 0x4991, { 0x96, 0x9c, 0xb5, 0x00, 0xad, 0xf5, 0xd8, 0xa8 } }, /* VIDEO_DECODER */
-                    { 0x33d9a760, 0x90c8, 0x11d0, { 0xbd, 0x43, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86 } }, /* VIDEO_ENCODER */
-                    { 0xf3602b3f, 0x0592, 0x48df, { 0xa4, 0xcd, 0x67, 0x47, 0x21, 0xe7, 0xeb, 0xeb } }, /* AUDIO_EFFECT */
-                    { 0xd990ee14, 0x776c, 0x4723, { 0xbe, 0x46, 0x3d, 0xa2, 0xf5, 0x6f, 0x10, 0xb9 } }, /* VIDEO_EFFECT */
-                    { 0xf665aaba, 0x3e09, 0x4920, { 0xaa, 0x5f, 0x21, 0x98, 0x11, 0x14, 0x8f, 0x09 } }, /* AUDIO_CAPTURE_EFFECT */
-                };
                 for (const GUID &cat : kDmoCats) {
                     IEnumDMO_ds *ed = nullptr;
                     if (fn_dmo_enum(&cat, 0, cInputTypes, pInputTypes, cOutputTypes, pOutputTypes, &ed) >= 0 && ed) {
@@ -7532,20 +7595,19 @@ public:
                                 tt_CoTaskMemFree(dname);
                                 dname = nullptr;
                             }
-                            std::u16string cls_s = guid_to_u16(dclsid);
-                            std::u16string cat_s = guid_to_u16(cat);
-                            std::u16string disp = u"@device:dmo:" + cls_s + cat_s;
-                            std::vector<PropEntry> props;
-                            props.push_back({ u"FriendlyName", VT_BSTR, nm.empty() ? cls_s : nm, 0 });
-                            props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
-                            if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, dclsid, std::move(disp), std::move(props)))
-                                monikers.push_back(m);
+                            append_dmo(cat, dclsid, nm);
                         }
                         ed->Release();
                     }
                 }
             }
         }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const RankedMoniker &a, const RankedMoniker &b) {
+            return a.merit > b.merit;
+        });
+        std::vector<DeviceMonikerImpl *> monikers;
+        monikers.reserve(ranked.size());
+        for (const auto &r : ranked) monikers.push_back(r.moniker);
         auto *en = new (std::nothrow) DeviceEnumMoniker(std::move(monikers));
         if (!en) {
             for (auto *m : monikers) if (m) m->Release();
@@ -14071,6 +14133,7 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                                    std::vector<std::shared_ptr<AM_MEDIA_TYPE>> &aud_mts)
 {
     static const GUID kAsfHeader     = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
+    static const GUID kAsfFileProps  = { 0x8cabdca1, 0xa947, 0x11cf, { 0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
     static const GUID kAsfStreamProp = { 0xb7dc0791, 0xa9b7, 0x11cf, { 0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
     static const GUID kAsfBitrateProp= { 0x7bf875ce, 0x468d, 0x11d1, { 0x8d, 0x82, 0x00, 0x60, 0x97, 0xc9, 0xa2, 0xb2 } };
     static const GUID kAsfHdrExt     = { 0x5fbf03b5, 0xa92e, 0x11cf, { 0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
@@ -14087,14 +14150,22 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
     size_t hdr_end = (hdr_sz < buf.size()) ? (size_t)hdr_sz : buf.size();
 
     DWORD bitrates[128] = {};
-    /* Pass 1: collect per-stream bitrates from Stream Bitrate Properties and Extended Stream Properties. */
+    DWORD file_max_br = 0, file_min_pkt = 0, file_max_pkt = 0;
+    struct AudioRateInfo { WORD snum; DWORD avg_bps; WORD block_align; };
+    std::vector<AudioRateInfo> aud_info;
+    std::vector<WORD> vid_snums;
+    /* Pass 1: collect File Properties, per-stream bitrates, and stream rate descriptors. */
     for (size_t pos = 30; pos + 24 <= hdr_end; ) {
         GUID g{};
         uint64_t osz = 0;
         memcpy(&g, buf.data() + pos, 16);
         memcpy(&osz, buf.data() + pos + 16, 8);
         if (osz < 24 || osz > hdr_end - pos) break;
-        if (g == kAsfBitrateProp && osz >= 26) {
+        if (g == kAsfFileProps && osz >= 104) {
+            memcpy(&file_min_pkt, buf.data() + pos + 92, 4);
+            memcpy(&file_max_pkt, buf.data() + pos + 96, 4);
+            memcpy(&file_max_br, buf.data() + pos + 100, 4);
+        } else if (g == kAsfBitrateProp && osz >= 26) {
             WORD cnt = 0;
             memcpy(&cnt, buf.data() + pos + 24, 2);
             size_t rec_off = pos + 26;
@@ -14122,8 +14193,63 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                 }
                 ep += (size_t)eosz;
             }
+        } else if (g == kAsfStreamProp && osz >= 78) {
+            GUID stype{};
+            DWORD tlen = 0;
+            WORD flags = 0;
+            memcpy(&stype, buf.data() + pos + 24, 16);
+            memcpy(&tlen, buf.data() + pos + 64, 4);
+            memcpy(&flags, buf.data() + pos + 72, 2);
+            size_t tdata = pos + 78;
+            if (tlen <= (pos + (size_t)osz) - tdata) {
+                WORD sn = (WORD)(flags & 0x7Fu);
+                if (stype == kAsfAudioMedia && tlen >= 16 && tlen <= 4096) {
+                    WAVEFORMATEX_DS wf{};
+                    memcpy(&wf, buf.data() + tdata, tlen < sizeof(wf) ? tlen : sizeof(wf));
+                    aud_info.push_back({ sn, wf.nAvgBytesPerSec, wf.nBlockAlign });
+                } else if (stype == kAsfVideoMedia && tlen >= 11 + sizeof(BITMAPINFOHEADER_) && tlen <= 4096) {
+                    vid_snums.push_back(sn);
+                }
+            }
         }
         pos += (size_t)osz;
+    }
+    /* When Stream Bitrate Properties is absent (e.g. FFmpeg-muxed ASF), derive missing video stream
+     * bitrates from File Properties MaxBitrate minus audio/known stream wire rates and 12B packet headers. */
+    if (file_max_br && !vid_snums.empty()) {
+        static constexpr DWORD kAsfPktHdrBytes = 12u;
+        DWORD pkt_sz = file_max_pkt ? file_max_pkt : file_min_pkt;
+        uint64_t known_wire_Bps = 0;
+        size_t missing = 0;
+        for (const auto &ai : aud_info) {
+            uint64_t avg_Bps = ai.avg_bps ? ai.avg_bps : (bitrates[ai.snum] / 8u);
+            if (!avg_Bps) continue;
+            if (pkt_sz > kAsfPktHdrBytes && ai.block_align > 0) {
+                uint64_t blocks_per_pkt = (pkt_sz - kAsfPktHdrBytes) / ai.block_align;
+                if (blocks_per_pkt > 0)
+                    known_wire_Bps += (avg_Bps * pkt_sz) / (blocks_per_pkt * ai.block_align);
+                else
+                    known_wire_Bps += avg_Bps;
+            } else {
+                known_wire_Bps += avg_Bps;
+            }
+        }
+        for (WORD sn : vid_snums) {
+            if (bitrates[sn]) {
+                uint64_t v_Bps = bitrates[sn] / 8u;
+                known_wire_Bps += (pkt_sz > kAsfPktHdrBytes) ? (v_Bps * pkt_sz) / (pkt_sz - kAsfPktHdrBytes) : v_Bps;
+            } else {
+                missing++;
+            }
+        }
+        uint64_t total_wire_Bps = file_max_br / 8u;
+        if (missing && total_wire_Bps > known_wire_Bps) {
+            uint64_t rem_wire_Bps = (total_wire_Bps - known_wire_Bps) / missing;
+            uint64_t net_Bps = (pkt_sz > kAsfPktHdrBytes) ? (rem_wire_Bps * (pkt_sz - kAsfPktHdrBytes)) / pkt_sz : rem_wire_Bps;
+            DWORD est = (net_Bps <= UINT32_MAX / 8u) ? (DWORD)(net_Bps * 8u) : UINT32_MAX;
+            for (WORD sn : vid_snums)
+                if (!bitrates[sn]) bitrates[sn] = est;
+        }
     }
     /* Pass 2: build media types from Stream Properties objects. */
     for (size_t pos = 30; pos + 24 <= hdr_end; ) {
