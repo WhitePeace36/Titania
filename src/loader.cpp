@@ -329,8 +329,7 @@ static const char *eat_dll_stem(const char *lname) { return is_comctl32_v6_lname
 static bool comctl32_v6_active(void)
 {
     typedef BOOL (WINAPI *facss_t)(DWORD, const void *, ULONG, LPCWSTR, void *);
-    static facss_t pFind;
-    if (!pFind) pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW");
+    static facss_t const pFind = (facss_t)tt_builtin_lookup("kernel32", "FindActCtxSectionStringW");
     if (!pFind) return false;
     struct { ULONG cbSize; DWORD pad[31]; } kd = {};
     kd.cbSize = sizeof kd;
@@ -7592,7 +7591,7 @@ void *tt_get_proc_address(tt_module *m, const char *name, WORD ordinal)
     tt_fwd_loop_err = false;
     if (name && m->builtin && !strcmp(m->name, "kernel32.dll") && (is_kernelbase_only(name) || is_ntdll_only(name))) return NULL;
     if (name && m->builtin && !strcmp(m->name, "advapi32.dll") && advapi32_lacks(name)) return NULL;
-    if (m->builtin && m == __atomic_load_n(&comctl32_v5_mod, __ATOMIC_ACQUIRE)) {
+    if (m->builtin && !strcmp(m->name, "comctl32.dll") && !(tt_module_ldr_flags(m) & LDRP_REDIRECTED)) {
         if (name && comctl32_v6_only_name(name)) return NULL;
         if (!name && comctl32_v6_only_ord(ordinal)) return NULL;
     }

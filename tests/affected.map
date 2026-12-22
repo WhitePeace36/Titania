@@ -7971,4 +7971,5 @@ src/xmllite.cpp                ^(xmllite|marshal_sxs_wmi_sibs_1436|wave_ao_sec_x
 tests/msgqueue.c               ^(msgqueue|wave_ao_sec_xml_sync_1439)\b
 tests/test_wave_ao_sec_xml_sync_1439.c ^wave_ao_sec_xml_sync_1439\b
 src/loader.cpp                   ^wave_aq_loader_tray_1439\b
+src/loader_api.cpp               ^wave_aq_loader_tray_1439\b
 tests/test_wave_aq_loader_tray_1439.c ^wave_aq_loader_tray_1439\b

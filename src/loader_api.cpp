@@ -757,7 +757,16 @@ static void *module_base_by_path(const char *name)
         }
         if (!b && sys) {
             TT_FOR_EACH_MODULE(m) {
-                if (!m->builtin || __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+                if (!m->builtin || (tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
+                    __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+                base_name_lower(m->name, have, sizeof have, true);
+                if (!strcmp(have, lname)) { b = m->base; break; }
+            }
+        }
+        if (!b && !sys && !strcmp(lname, "comctl32") && strcasestr(name, "winsxs") != nullptr) {
+            TT_FOR_EACH_MODULE(m) {
+                if (!m->builtin || !(tt_module_ldr_flags(m) & LDRP_REDIRECTED) ||
+                    __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0 || module_dying(m)) continue;
                 base_name_lower(m->name, have, sizeof have, true);
                 if (!strcmp(have, lname)) { b = m->base; break; }
             }
