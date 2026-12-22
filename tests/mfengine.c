@@ -1784,12 +1784,12 @@ static void test_evr_and_video_format(void)
             CHECK(u1 == u2 && u2 == u3);
             IUnknown_Release(u1); IUnknown_Release(u2); IUnknown_Release(u3);
             LONGLONG t = 0, d = 0;
-            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_INITIALIZED);
+            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_AVAILABLE);
             IMFDesiredSample_SetDesiredSampleTimeAndDuration(des, 12345, 6789);
             CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), S_OK);
             CHECK(t == 12345 && d == 6789);
             IMFDesiredSample_Clear(des);
-            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_INITIALIZED);
+            CHECKHR(IMFDesiredSample_GetDesiredSampleTimeAndDuration(des, &t, &d), MF_E_NOT_AVAILABLE);
         }
         if (des) IMFDesiredSample_Release(des);
         if (trk) IMFTrackedSample_Release(trk);
@@ -1892,8 +1892,23 @@ static void test_evr_and_video_format(void)
         CHECK(fabsf(xin - 0.5f) < 0.001f && fabsf(yin - 0.5f) < 0.001f);
         IMFVideoPositionMapper_Release(pm);
 
-        CHECKHR(IMFTransform_DeleteInputStream(mixer, 0), E_INVALIDARG);
+        CHECKHR(IMFTransform_DeleteInputStream(mixer, 0), MF_E_INVALIDSTREAMNUMBER);
         CHECKHR(IMFTransform_DeleteInputStream(mixer, 1), S_OK);
+
+        /* Set D3D9 device manager (required by Win11 EVR mixer before SetInputType) */
+        IMFGetService *pres_gs = NULL;
+        IUnknown *pres_dm = NULL;
+        CHECKHR(IMFVideoPresenter_QueryInterface(pres, &IID_IMFGetService, (void **)&pres_gs), S_OK);
+        if (pres_gs) {
+            static const GUID kMR_VIDEO_ACCELERATION_SERVICE = {0xefef5175,0x5c7d,0x4ce2,{0xbb,0xbd,0x34,0xff,0x8b,0xca,0x65,0x54}};
+            static const GUID kIID_IDirect3DDeviceManager9 = {0xa0cade0f,0x06d5,0x4cf4,{0xa1,0xc7,0xf3,0xcd,0xd7,0x25,0xaa,0x75}};
+            CHECKHR(IMFGetService_GetService(pres_gs, &kMR_VIDEO_ACCELERATION_SERVICE, &kIID_IDirect3DDeviceManager9, (void **)&pres_dm), S_OK);
+            IMFGetService_Release(pres_gs);
+        }
+        if (pres_dm) {
+            CHECKHR(IMFTransform_ProcessMessage(mixer, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)pres_dm), S_OK);
+            IUnknown_Release(pres_dm);
+        }
 
         /* Set mixer input type, connect presenter via IMFTopologyServiceLookupClient, negotiate output type */
         IMFMediaType *mt = NULL;
@@ -1901,6 +1916,7 @@ static void test_evr_and_video_format(void)
         CHECKHR(IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video), S_OK);
         CHECKHR(IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32), S_OK);
         CHECKHR(IMFMediaType_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)320 << 32) | 240), S_OK);
+        CHECKHR(IMFMediaType_SetUINT32(mt, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE), S_OK);
         CHECKHR(IMFTransform_SetInputType(mixer, 0, mt, 0), S_OK);
         IMFMediaType_Release(mt);
 
@@ -1923,7 +1939,7 @@ static void test_evr_and_video_format(void)
         SIZE nat = { 0 }, ar = { 0 };
         CHECKHR(IMFVideoDisplayControl_GetNativeVideoSize(dc, &nat, &ar), S_OK);
         CHECK(nat.cx == 320 && nat.cy == 240);
-        CHECK(ar.cx == 320 && ar.cy == 240);
+        CHECK(ar.cx == 4 && ar.cy == 3);
         CHECKHR(IMFVideoDisplayControl_SetBorderColor(dc, 0x00112233), S_OK);
         COLORREF c = 0;
         CHECKHR(IMFVideoDisplayControl_GetBorderColor(dc, &c), S_OK); CHECK(c == 0x00112233);

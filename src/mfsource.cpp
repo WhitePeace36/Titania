@@ -21,13 +21,19 @@
 #include <unordered_set>
 #include "istream.h"
 #include <fcntl.h>
+#include <netdb.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "util/poll_eintr.h"
 
 using namespace tt_mfattr;
 
 constexpr HRESULT MF_E_END_OF_STREAM = (HRESULT)0xC00D3E84, MF_E_OPERATION_CANCELLED = (HRESULT)0xC00D36ED;
+constexpr HRESULT NS_E_FILE_NOT_FOUND_ = (HRESULT)0xC00D001Au, NS_E_SERVER_NOT_FOUND_ = (HRESULT)0xC00D0035u;
+TT_GUID(MF_BYTESTREAM_EFFECTIVE_URL_,      0x9afa0209, 0x89d1, 0x42af, 0x84, 0x56, 0x1d, 0xe6, 0xb5, 0x62, 0xd6, 0x91);
+TT_GUID(MF_BYTESTREAM_LAST_MODIFIED_TIME_, 0xfc35828b, 0x3cb6, 0x460c, 0xa4, 0x24, 0xb6, 0x68, 0x12, 0x60, 0x37, 0x5a);
 enum : DWORD { RES_MEDIASOURCE = 1, RES_BYTESTREAM = 2 };
 enum : DWORD { OBJ_MEDIASOURCE = 0, OBJ_BYTESTREAM = 1, OBJ_INVALID = 2 };
 /* private: identifies Titania's own objects behind an interface pointer */
@@ -2657,7 +2663,132 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
         static const char *const schemes[] = { "http", "https", "rtsp", "rtmp", "mms", nullptr };
         bool ok = false;
         for (int i = 0; schemes[i]; i++) if ((size_t)(scheme_end - u) == strlen(schemes[i]) && !strncasecmp(u, schemes[i], strlen(schemes[i]))) ok = true;
-        if (!ok || (flags & RES_BYTESTREAM)) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
+        if (!ok) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
+        if (flags & RES_BYTESTREAM) {
+            if (strncasecmp(u, "http://", 7) != 0) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
+            /* Parse http://host[:port][/path] */
+            const char *hp = u + 7;
+            const char *slash = strchr(hp, '/');
+            std::string hostport = slash ? std::string(hp, (size_t)(slash - hp)) : std::string(hp);
+            std::string path = slash ? std::string(slash) : std::string("/");
+            std::string host = hostport;
+            std::string port = "80";
+            if (!hostport.empty() && hostport[0] == '[') {
+                size_t rb = hostport.find(']');
+                if (rb == std::string::npos) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+                host = hostport.substr(1, rb - 1);
+                if (rb + 1 < hostport.size() && hostport[rb + 1] == ':') port = hostport.substr(rb + 2);
+            } else {
+                size_t colon = hostport.rfind(':');
+                if (colon != std::string::npos) {
+                    host = hostport.substr(0, colon);
+                    port = hostport.substr(colon + 1);
+                }
+            }
+            if (host.empty() || port.empty()) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            struct addrinfo hints = {}, *ai = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            int gr = getaddrinfo(host.c_str(), port.c_str(), &hints, &ai);
+            if (gr != 0 || !ai) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            int sock = -1;
+            for (struct addrinfo *p = ai; p; p = p->ai_next) {
+                int s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, p->ai_protocol);
+                if (s < 0) continue;
+                int cr = connect(s, p->ai_addr, p->ai_addrlen);
+                if (cr == 0) { sock = s; break; }
+                if (errno == EINPROGRESS) {
+                    if (tt_poll_fd_eintr(s, POLLOUT, 5000) > 0) {
+                        int err = 0; socklen_t el = sizeof(err);
+                        if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) { sock = s; break; }
+                    }
+                }
+                close(s);
+            }
+            freeaddrinfo(ai);
+            if (sock < 0) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nConnection: close\r\n\r\n";
+            size_t sent = 0;
+            while (sent < req.size()) {
+                if (tt_poll_fd_eintr(sock, POLLOUT, 5000) <= 0) break;
+                ssize_t n = send(sock, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
+                if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+                sent += (size_t)n;
+            }
+            if (sent < req.size()) { close(sock); free(u); return NS_E_SERVER_NOT_FOUND_; }
+            std::string resp;
+            char buf[4096];
+            for (;;) {
+                if (tt_poll_fd_eintr(sock, POLLIN, 5000) <= 0) break;
+                ssize_t n = recv(sock, buf, sizeof(buf), 0);
+                if (n < 0) { if (errno == EINTR) continue; break; }
+                if (n == 0) break;
+                if (resp.size() + (size_t)n > 32u * 1024u * 1024u) { close(sock); free(u); return E_OUTOFMEMORY; }
+                resp.append(buf, (size_t)n);
+            }
+            close(sock);
+            size_t hdr_end = resp.find("\r\n\r\n");
+            if (hdr_end == std::string::npos) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            std::string hdrs = resp.substr(0, hdr_end);
+            int status_code = 0;
+            size_t sp = hdrs.find(' ');
+            if (sp != std::string::npos) status_code = atoi(hdrs.c_str() + sp + 1);
+            if (status_code == 404) { free(u); return NS_E_FILE_NOT_FOUND_; }
+            if (status_code < 200 || status_code >= 300) { free(u); return E_FAIL; }
+            int mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
+            if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
+            const char *body = resp.data() + hdr_end + 4;
+            size_t body_len = resp.size() - (hdr_end + 4);
+            if (body_len && !tt_write_all_fd(mfd, body, body_len)) { close(mfd); free(u); return E_FAIL; }
+            lseek(mfd, 0, SEEK_SET);
+            FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
+            if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }
+            IMFAttributes_ *attrs = nullptr;
+            if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
+                std::string eff = "http://" + host + ":" + port + path;
+                std::vector<WCHAR> wurl(eff.size() + 1);
+                for (size_t i = 0; i < eff.size(); i++) wurl[i] = (WCHAR)(unsigned char)eff[i];
+                wurl[eff.size()] = 0;
+                attrs->SetString(MF_BYTESTREAM_EFFECTIVE_URL_, wurl.data());
+                /* Extract Content-Type and Last-Modified headers if present */
+                const char *p = hdrs.c_str();
+                while (*p) {
+                    const char *eol = strstr(p, "\r\n");
+                    size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                    if (len > 13 && !strncasecmp(p, "Content-Type:", 13)) {
+                        const char *v = p + 13;
+                        const char *end = p + len;
+                        while (v < end && (*v == ' ' || *v == '\t')) v++;
+                        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+                        std::vector<WCHAR> wct((size_t)(end - v) + 1);
+                        for (size_t i = 0; i < (size_t)(end - v); i++) wct[i] = (WCHAR)(unsigned char)v[i];
+                        wct[(size_t)(end - v)] = 0;
+                        attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE, wct.data());
+                    } else if (len > 14 && !strncasecmp(p, "Last-Modified:", 14)) {
+                        const char *v = p + 14;
+                        const char *end = p + len;
+                        while (v < end && (*v == ' ' || *v == '\t')) v++;
+                        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
+                        std::string lm(v, (size_t)(end - v));
+                        struct tm tmv = {};
+                        if (strptime(lm.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &tmv)) {
+                            time_t epoch = timegm(&tmv);
+                            if (epoch >= 0) {
+                                uint64_t ft = ((uint64_t)epoch + 11644473600ULL) * 10000000ULL;
+                                attrs->SetBlob(MF_BYTESTREAM_LAST_MODIFIED_TIME_, (const BYTE *)&ft, sizeof ft);
+                            }
+                        }
+                    }
+                    if (!eol) break;
+                    p = eol + 2;
+                }
+                attrs->Release();
+            }
+            free(u);
+            *type = OBJ_BYTESTREAM;
+            *out = fs;
+            return S_OK;
+        }
     }
     HRESULT hr;
     if (flags & RES_BYTESTREAM) {

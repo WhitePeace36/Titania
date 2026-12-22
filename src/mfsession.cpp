@@ -2196,7 +2196,7 @@ public:
             if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE;
             if (stopped_) return MF_E_CLOCK_STATE_ALREADY_SET;
             stopped_ = true;
-            if (state_ != MFCLOCK_STATE_INVALID) state_ = MFCLOCK_STATE_STOPPED;
+            state_ = MFCLOCK_STATE_STOPPED;
         }
         stop_poll();
         stop_timers(true);
@@ -2811,8 +2811,6 @@ public:
     std::vector<Branch> branches_;
     std::vector<ComRef<IMFMediaSource_>> sources_;
     std::vector<ComRef<IMFMediaSink_>> sinks_;
-    std::vector<ComRef<IMFActivate_>> cur_acts_;
-    std::vector<ComRef<IMFMediaSink_>> cur_act_sinks_;
     std::vector<ComRef<IMFMediaSink_>> all_sinks_;
     std::vector<ComRef<IMFActivate_>> all_acts_;
     std::vector<ComRef<IMFShutdown_>> all_transforms_;
@@ -2821,7 +2819,7 @@ public:
     IMFAttributes_ *attrs_ = nullptr;
     IMFTopoLoader_ *custom_loader_ = nullptr;
     /* the command waiting for its sources */
-    enum Pending { P_NONE, P_RATE_BEFORE_START, P_SEEK_STOP, P_START, P_PREROLL, P_SINK_START, P_PAUSE, P_STOP } pending_ = P_NONE;
+    enum Pending { P_NONE, P_RATE_BEFORE_START, P_SEEK_STOP, P_START, P_PREROLL, P_SINK_START, P_PAUSE, P_STOP, P_CLOSE } pending_ = P_NONE;
     int pending_count_ = 0;
     int pending_stream_stops_ = 0;
     int preroll_count_ = 0;
@@ -3039,8 +3037,6 @@ public:
             }
         }
         old_sinks.clear();
-        cur_acts_.clear();
-        cur_act_sinks_.clear();
         if (old_topo) old_topo->Release();
     }
     void remember_sink(IMFMediaSink_ *s)
@@ -3165,16 +3161,8 @@ public:
                     } else if (qhr >= 0 && tt_probe_com_iface(tr, 3, true)) { tt::AppCall app; tr->Release(); }
                 } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
                     IMFActivate_ *act = nullptr;
-                    bool from_activate = false;
                     if (cur->GetUnknown(TT_TOPONODE_ACTIVATE, IID_IMFActivate, (void **)&act) >= 0 && act) {
-                        from_activate = true;
                         remember_activate(act);
-                        bool have_act = false;
-                        for (const auto &k : cur_acts_) if (k.get() == act) { have_act = true; break; }
-                        if (!have_act) {
-                            ComRef<IMFActivate_> ar;
-                            if (ComRef<IMFActivate_>::retain(act, ar)) cur_acts_.push_back(std::move(ar));
-                        }
                         { tt::AppCall app; act->Release(); }
                     }
                     HRESULT qhr;
@@ -3203,13 +3191,6 @@ public:
                         if (b.media_sink && !tt_probe_com_iface(b.media_sink, 12, true)) {
                             if (tt_probe_com_iface(b.media_sink, 3, true)) { tt::AppCall app; b.media_sink->Release(); }
                             b.media_sink = nullptr;
-                        } else if (b.media_sink && from_activate) {
-                            bool have_as = false;
-                            for (const auto &k : cur_act_sinks_) if (k.get() == b.media_sink) { have_as = true; break; }
-                            if (!have_as) {
-                                ComRef<IMFMediaSink_> asr;
-                                if (ComRef<IMFMediaSink_>::retain(b.media_sink, asr)) cur_act_sinks_.push_back(std::move(asr));
-                            }
                         }
                     }
                 }
@@ -3582,7 +3563,7 @@ public:
             if (l->kind == 0 && pending_ == P_PAUSE && --pending_count_ <= 0) complete_pending(status);
             break;
         case MESourceStopped:
-            if (l->kind == 0 && pending_ == P_STOP && --pending_count_ <= 0) complete_pending(status);
+            if (l->kind == 0 && (pending_ == P_STOP || pending_ == P_CLOSE) && --pending_count_ <= 0) complete_pending(status);
             else if (l->kind == 0 && pending_ == P_SEEK_STOP) {
                 if (pending_count_ > 0) pending_count_--;
                 if (status < 0) {
@@ -3935,6 +3916,10 @@ public:
                 }
                 if (pending_count_ <= 0 && pending_stream_stops_ <= 0) complete_pending(S_OK);
             }
+        } else if (pending_ == P_CLOSE && l->kind == 0) {
+            pending_ = P_NONE;
+            pending_count_ = 0;
+            finish_close(MF_E_SHUTDOWN);
         } else if (pending_ == P_START && l->kind == 0) {
             pending_ = P_NONE;
             pending_count_ = 0;
@@ -4088,7 +4073,17 @@ public:
             source_eop_ = false;
             first_start_ = true;
             session_event(MESessionStopped, status);
+        } else if (p == P_CLOSE) {
+            finish_close(status);
         }
+    }
+    void finish_close(HRESULT close_hr)
+    {
+        /* Win11 IMFMediaSession::Close tears down the active topology without shutting down
+         * sinks/activates (sinks stay alive until IMFMediaSession::Shutdown). */
+        teardown();
+        set_exec_state(CLOSED);
+        session_event(MESessionClosed, close_hr);
     }
     void execute(const Command &c)
     {
@@ -4301,26 +4296,25 @@ public:
         }
         case C_CLOSE: {
             HRESULT close_hr = S_OK;
-            if (exec_state_ == STARTED || exec_state_ == PAUSED) {
+            if ((exec_state_ == STARTED || exec_state_ == PAUSED) && !sources_.empty()) {
                 clock_->Stop();
+                pending_ = P_CLOSE;
+                pending_count_ = (int)sources_.size();
                 for (const auto &s : sources_) {
                     HRESULT shr;
                     { tt::AppCall app; shr = s.get()->Stop(); }
-                    if (shr == MF_E_SHUTDOWN && close_hr >= 0) close_hr = shr;
+                    if (shr < 0) {
+                        pending_count_--;
+                        if (shr == MF_E_SHUTDOWN && close_hr >= 0) close_hr = shr;
+                    }
                 }
+                if (pending_count_ <= 0) {
+                    pending_ = P_NONE;
+                    finish_close(close_hr);
+                }
+                break;
             }
-            std::vector<ComRef<IMFActivate_>> close_acts;
-            std::vector<ComRef<IMFMediaSink_>> close_sinks;
-            close_acts.swap(cur_acts_);
-            close_sinks.swap(cur_act_sinks_);
-            teardown();
-            for (auto &a : close_acts) {
-                tt::AppCall app;
-                if (probe_com_slot(a.get(), 34)) a.get()->ShutdownObject();
-            }
-            for (auto &k : close_sinks) { tt::AppCall app; k.get()->Shutdown(); }
-            set_exec_state(CLOSED);
-            session_event(MESessionClosed, close_hr);
+            finish_close(close_hr);
             break;
         }
         case C_CLEAR:
@@ -4770,6 +4764,17 @@ HRESULT WINAPI SessionServices::GetService(const GUID &service, const GUID &iid,
     }
     if (hr < 0) {
         hr = tt_mf_ifaces::session_ext_get_service(s->ext_, this, service, iid, out);
+        if (hr == MF_E_UNSUPPORTED_SERVICE) {
+            /* Known sink/renderer services return MF_E_UNSUPPORTED_SERVICE when no sink provides them;
+             * unknown service GUIDs return E_NOINTERFACE (matching Windows 11 IMFMediaSession::GetService). */
+            static constexpr GUID kMrVideoMixer   = { 0x073cd2fc, 0x6cf4, 0x40b7, { 0x88, 0x59, 0xe8, 0x95, 0x52, 0xc8, 0x41, 0xf8 } };
+            static constexpr GUID kMrPolicyVol    = { 0x1abaa2ac, 0x9d3b, 0x47c6, { 0xab, 0x48, 0xc5, 0x95, 0x06, 0xde, 0x78, 0x4d } };
+            static constexpr GUID kMrStreamVol    = { 0xf8b5fa2f, 0x32ef, 0x46f5, { 0xb1, 0x72, 0x13, 0x21, 0x21, 0x2f, 0xb2, 0xc4 } };
+            static constexpr GUID kMrVideoAccel   = { 0xefef5175, 0x5c7d, 0x4ce2, { 0xbb, 0xbd, 0x34, 0xff, 0x8b, 0xca, 0x65, 0x54 } };
+            if (!(svc_g == MR_VIDEO_RENDER_SERVICE || svc_g == kMrVideoMixer ||
+                  svc_g == kMrPolicyVol || svc_g == kMrStreamVol || svc_g == kMrVideoAccel))
+                hr = E_NOINTERFACE;
+        }
     }
     return hr;
 }

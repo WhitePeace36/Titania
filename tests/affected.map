@@ -8453,3 +8453,11 @@ src/wayland.cpp                ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdi
 src/wayland_popup.cpp          ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdiwl)\b
 src/wayland_surface.cpp        ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdiwl)\b
 tests/test_p5b1_wayland_desktop_1440.c ^test_p5b1_wayland_desktop_1440\b
+src/mfbuffer.cpp               ^(p2_mf_evr_edge_1440|mfplat)\b
+src/mfformat.cpp               ^(p2_mf_evr_edge_1440|mfengine|p2_com_mf_wmv_1440)\b
+src/mfplat.cpp                 ^(p2_mf_evr_edge_1440|mfplat|mfengine)\b
+src/mfsession.cpp              ^(p2_mf_evr_edge_1440|mfsession)\b
+src/mfsinks.cpp                ^(p2_mf_evr_edge_1440|mfsession|mfwriter)\b
+src/mfsource.cpp               ^(p2_mf_evr_edge_1440|mfsession)\b
+src/vulkan.cpp                 ^(p2_mf_evr_edge_1440|vkinfo)\b
+tests/test_p2_mf_evr_edge_1440.c ^p2_mf_evr_edge_1440\b

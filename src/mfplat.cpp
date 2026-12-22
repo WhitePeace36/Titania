@@ -331,6 +331,7 @@ public:
      * the state when that is the sample), the allocator's callback runs with it on a work queue */
     bool tracked_ = false;
     bool desired_ = false;
+    bool surface_sample_ = false;
     bool has_desired_ = false;
     LONGLONG desired_time_ = 0, desired_duration_ = 0;
     TrackedIface tracked_iface_{ this };
@@ -354,7 +355,7 @@ public:
     {
         if (!time || !duration || !tt_mem_writable(time, sizeof(*time)) || !tt_mem_writable(duration, sizeof(*duration))) return E_POINTER;
         tt::ScopedLock l(lock_);
-        if (!has_desired_) return MF_E_NOT_INITIALIZED;
+        if (!has_desired_) return (HRESULT)0xC00D36D6u /* MF_E_NOT_AVAILABLE */;
         *time = desired_time_;
         *duration = desired_duration_;
         return S_OK;
@@ -368,10 +369,16 @@ public:
     }
     void clear_desired()
     {
+        DeleteAllItems();
         tt::ScopedLock l(lock_);
         desired_time_ = 0;
         desired_duration_ = 0;
         has_desired_ = false;
+        time_ = 0;
+        duration_ = 0;
+        has_time_ = false;
+        has_duration_ = false;
+        flags_ = 0;
     }
     HRESULT WINAPI GetSampleFlags(DWORD *flags) override { if (!flags) return E_POINTER; *flags = flags_; return S_OK; }
     HRESULT WINAPI SetSampleFlags(DWORD flags) override { flags_ = flags; return S_OK; }
@@ -401,6 +408,7 @@ public:
     HRESULT WINAPI ConvertToContiguousBuffer(IMFMediaBuffer_ **out) override
     {
         if (out) *out = nullptr;
+        if (surface_sample_) return E_NOTIMPL;
         for (;;) {
             std::vector<tt_mfattr::UnkBox *> snap;
             uint64_t gen = 0;
@@ -551,6 +559,7 @@ public:
     }
     HRESULT WINAPI CopyToBuffer(IMFMediaBuffer_ *dst) override
     {
+        if (surface_sample_) return E_NOTIMPL;
         if (!dst) return E_INVALIDARG;
         std::vector<tt_mfattr::UnkBox *> snap;
         {
@@ -659,6 +668,7 @@ static WINAPI HRESULT tt_MFCreateTrackedSample(IMFTrackedSample_ **out)
 }
 HRESULT tt_mf_create_tracked_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; *out = s; return S_OK; }
 HRESULT tt_mf_create_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; *out = s; return S_OK; }
+HRESULT tt_mf_create_surface_video_sample(IMFSample_ **out) { if (!out) return E_POINTER; Sample *s = new Sample; s->tracked_ = true; s->desired_ = true; s->surface_sample_ = true; *out = s; return S_OK; }
 static WINAPI HRESULT tt_MFCreateAlignedMemoryBuffer(DWORD max, DWORD align, IMFMediaBuffer_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;

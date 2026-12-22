@@ -1063,7 +1063,7 @@ HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
 HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
+    if (!sink->r_->is_grabber()) *out = nullptr;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
@@ -2709,6 +2709,7 @@ public:
     DWORD id_;
     GUID major_;
     bool video_;
+    bool removed_ = false;
     ComRef<IMFMediaType_> current_;
     ComRef<IMFMediaEventQueue_> qref_;
     ArchiveTypeHandler type_handler_{ this };
@@ -2791,6 +2792,7 @@ public:
     ArchiveSinkEventGen event_gen_{ this };
     ArchiveSinkGetService get_service_{ this };
     std::vector<ArchiveStreamSink *> streams_;
+    std::vector<ArchiveStreamSink *> removed_streams_;
     State state_ = STOPPED;
     bool shutdown_ = false;
     bool finalized_ = false;
@@ -2829,6 +2831,7 @@ public:
         ComRef<IMFPresentationClock_> clock;
         ComRef<IMFByteStream_> bs;
         std::vector<ArchiveStreamSink *> streams;
+        std::vector<ArchiveStreamSink *> removed;
 #ifdef TT_HAVE_FFMPEG
         AVFormatContext *fmt = nullptr;
         AVIOContext *io = nullptr;
@@ -2844,8 +2847,10 @@ public:
             clock.swap(clock_);
             bs.swap(bs_);
             streams.swap(streams_);
+            removed.swap(removed_streams_);
         }
         for (auto *s : streams) delete s;
+        for (auto *s : removed) delete s;
         if (clock) {
             /* Guard against custom clocks invoking AddRef/Release inside RemoveClockStateSink at refs_ == 0 */
             clock.get()->RemoveClockStateSink(&clock_sink_);
@@ -3261,24 +3266,68 @@ public:
     }
     HRESULT WINAPI GetCharacteristics(DWORD *caps) override
     {
-        if (!caps) return E_POINTER;
+        if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
         }
-        *caps = MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS;
+        *caps = (kind_ == ARCHIVE_MPEG4) ? MEDIASINK_RATELESS : (MEDIASINK_FIXED_STREAMS | MEDIASINK_RATELESS);
         return S_OK;
     }
-    HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
+    HRESULT WINAPI AddStreamSink(DWORD id, IMFMediaType_ *mt, IMFStreamSink_ **out) override
     {
+        if (out && !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         if (out) *out = nullptr;
-        tt::ScopedLock l(lock_);
-        return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+        if (kind_ != ARCHIVE_MPEG4) {
+            tt::ScopedLock l(lock_);
+            return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+        }
+        if (mt && !tt_probe_com_iface(mt, 33, true)) return E_POINTER;
+        GUID major = MFMediaType_Video;
+        if (mt) {
+            HRESULT ghr;
+            { tt::AppCall app; ghr = mt->GetGUID(MF_MT_MAJOR_TYPE, &major); }
+            if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
+            if (!archive_type_supported(kind_, major, mt)) return MF_E_INVALIDMEDIATYPE;
+        }
+        ArchiveStreamSink *s = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            for (auto *cur : streams_) if (cur->id_ == id) return (HRESULT)0xC00D4A3Cu /* MF_E_STREAMSINK_EXISTS */;
+            size_t idx = streams_.size();
+            s = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, mt);
+            if (!s) return E_OUTOFMEMORY;
+            streams_.push_back(s);
+            if (out) AddRef();
+        }
+        if (out) *out = s;
+        return S_OK;
     }
-    HRESULT WINAPI RemoveStreamSink(DWORD) override
+    HRESULT WINAPI RemoveStreamSink(DWORD id) override
     {
-        tt::ScopedLock l(lock_);
-        return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+        if (kind_ != ARCHIVE_MPEG4) {
+            tt::ScopedLock l(lock_);
+            return shutdown_ ? MF_E_SHUTDOWN : MF_E_STREAMSINKS_FIXED;
+        }
+        ComRef<IMFMediaEventQueue_> q;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+            size_t pos = streams_.size();
+            for (size_t i = 0; i < streams_.size(); i++) {
+                if (streams_[i]->id_ == id) { pos = i; break; }
+            }
+            if (pos == streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+            ArchiveStreamSink *s = streams_[pos];
+            s->removed_ = true;
+            q = s->qref_;
+            streams_.erase(streams_.begin() + (ptrdiff_t)pos);
+            for (size_t i = pos; i < streams_.size(); i++) streams_[i]->idx_ = i;
+            removed_streams_.push_back(s);
+        }
+        if (q) q.get()->Shutdown();
+        return S_OK;
     }
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override
     {
@@ -3294,8 +3343,8 @@ public:
     }
     HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (kind_ != ARCHIVE_MPEG4) *out = nullptr;
         ArchiveStreamSink *s = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3309,8 +3358,8 @@ public:
     }
     HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override
     {
-        if (!out) return E_POINTER;
-        *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (kind_ != ARCHIVE_MPEG4) *out = nullptr;
         ArchiveStreamSink *found = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3645,7 +3694,7 @@ HRESULT WINAPI ArchiveStreamSink::GetMediaSink(IMFMediaSink_ **out)
     *out = nullptr;
     {
         tt::ScopedLock l(sink_->lock_);
-        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         sink_->grab_ref();
     }
     *out = sink_;
@@ -3657,7 +3706,7 @@ HRESULT WINAPI ArchiveStreamSink::GetIdentifier(DWORD *id)
     DWORD v;
     {
         tt::ScopedLock l(sink_->lock_);
-        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         v = id_;
     }
     *id = v;
@@ -3669,7 +3718,7 @@ HRESULT WINAPI ArchiveStreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out
     *out = nullptr;
     {
         tt::ScopedLock l(sink_->lock_);
-        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         AddRef();
     }
     *out = static_cast<IMFMediaTypeHandler_ *>(&type_handler_);
@@ -3680,7 +3729,7 @@ HRESULT WINAPI ArchiveStreamSink::ProcessSample(IMFSample_ *sample)
     if (!sample) return E_POINTER;
     {
         tt::ScopedLock l(sink_->lock_);
-        if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
         if (sink_->finalized_ || sink_->state_ == ArchiveMediaSink::STOPPED) return MF_E_INVALIDREQUEST;
         if (!current_) return MF_E_INVALIDMEDIATYPE;
     }
@@ -3741,7 +3790,7 @@ HRESULT WINAPI ArchiveStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *val
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(sink_->lock_);
-        if (sink_->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
+        if (sink_->shutdown_ || removed_) hr = MF_E_STREAMSINK_REMOVED;
         else if (qref_) q = qref_;
     }
     if (q) {
@@ -3754,7 +3803,7 @@ HRESULT WINAPI ArchiveStreamSink::PlaceMarker(DWORD type, const PROPVARIANT *val
 HRESULT WINAPI ArchiveStreamSink::Flush()
 {
     tt::ScopedLock l(sink_->lock_);
-    if (sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+    if (sink_->shutdown_ || removed_) return MF_E_STREAMSINK_REMOVED;
     return S_OK;
 }
 
@@ -3846,9 +3895,9 @@ static bool mf_com_ready()
 HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    if (!bs) return E_POINTER;
     *out = nullptr;
-    if (!bs) return E_INVALIDARG;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
     ArchiveMediaSink *sink = new ArchiveMediaSink(kind, bs);

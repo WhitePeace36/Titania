@@ -673,12 +673,32 @@ static void test_mfformat_and_evr(void)
         CHECK(IMFVideoProcessor_GetProcAmpRange(vp, DXVA2_ProcAmp_Brightness, &vr) == MF_E_TRANSFORM_TYPE_NOT_SET, "VP GetProcAmpRange unset");
         CHECK(IMFVideoProcessor_GetFilteringRange(vp, DXVA2_DetailFilterChromaLevel, &vr) == MF_E_TRANSFORM_TYPE_NOT_SET, "VP GetFilterRange unset");
 
+        /* Attach presenter's D3D9 device manager (required by Win11 EVR mixer before SetInputType) */
+        typedef HRESULT (WINAPI *pMFCreateVideoPresenter_t)(IUnknown *, REFIID, REFIID, void **);
+        pMFCreateVideoPresenter_t fn_pres = (pMFCreateVideoPresenter_t)GetProcAddress(hevr, "MFCreateVideoPresenter");
+        IUnknown *pres_unk = NULL;
+        if (fn_pres && SUCCEEDED(fn_pres(NULL, &IID_IDirect3DDevice9, &IID_IUnknown, (void **)&pres_unk)) && pres_unk) {
+            IMFGetService *pgs = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(pres_unk, &IID_IMFGetService, (void **)&pgs)) && pgs) {
+                static const GUID kMR_VIDEO_ACCEL = {0xefef5175,0x5c7d,0x4ce2,{0xbb,0xbd,0x34,0xff,0x8b,0xca,0x65,0x54}};
+                static const GUID kIID_ID3DDevMgr9 = {0xa0cade0f,0x06d5,0x4cf4,{0xa1,0xc7,0xf3,0xcd,0xd7,0x25,0xaa,0x75}};
+                IUnknown *dm9 = NULL;
+                if (SUCCEEDED(IMFGetService_GetService(pgs, &kMR_VIDEO_ACCEL, &kIID_ID3DDevMgr9, (void **)&dm9)) && dm9) {
+                    IMFTransform_ProcessMessage(mixer, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)dm9);
+                    IUnknown_Release(dm9);
+                }
+                IMFGetService_Release(pgs);
+            }
+            IUnknown_Release(pres_unk);
+        }
+
         /* Configure RGB32 input + output types */
         IMFMediaType *vt = NULL;
         MFCreateMediaType(&vt);
         IMFMediaType_SetGUID(vt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
         IMFMediaType_SetGUID(vt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
         IMFMediaType_SetUINT64(vt, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 64);
+        IMFMediaType_SetUINT32(vt, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
         CHECK(IMFTransform_SetInputType(mixer, 0, vt, 0) == S_OK, "VideoMixer SetInputType");
         CHECK(IMFTransform_SetOutputType(mixer, 0, vt, 0) == S_OK, "VideoMixer SetOutputType");
         IMFMediaType_Release(vt);
