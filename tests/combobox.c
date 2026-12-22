@@ -361,20 +361,23 @@ static void test_popup_list(void)
     for (int i = 0; i < 20; i++) { while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); Sleep(10); }
     reset_notes();
     CHECK(SendMessageW(c, CB_SHOWDROPDOWN, TRUE, 0) && SendMessageW(c, CB_GETDROPPEDSTATE, 0, 0) && IsWindowVisible(ci.hwndList));
+    int item_h = (int)SendMessageW(ci.hwndList, LB_GETITEMHEIGHT, 0, 0);
+    int exp_h = 3 * item_h + 2;   /* Win11 26100: 3 integral items + 2px WS_BORDER (no CBS_NOINTEGRALHEIGHT) */
     RECT cr, lr;
     GetWindowRect(c, &cr); GetWindowRect(ci.hwndList, &lr);
     /* on a compositor the places follow its configures (the toplevel's, the popup's), which a
      * loaded compositor sends late: pumped for up to 2 s until the list sits under the combo; a
      * misplaced list fails after that */
-    for (int i = 0; wayland && i < 200 && !(lr.left == cr.left && lr.top == cr.bottom && lr.bottom - lr.top == 150 - closed); i++) {
+    for (int i = 0; wayland && i < 200 && !(lr.left == cr.left && lr.top == cr.bottom && lr.bottom - lr.top == exp_h); i++) {
         while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
         Sleep(10);
         GetWindowRect(c, &cr); GetWindowRect(ci.hwndList, &lr);
     }
     CHECK(GetParent(ci.hwndList) == c && lr.left == cr.left && lr.right - lr.left == 120);
     if (wayland) {
-        CHECK(!(GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && (GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_POPUP));
-        CHECK(height(c) == closed && lr.top == cr.bottom && lr.bottom - lr.top == 150 - closed);
+        /* Win11 26100: ComboLBox always reports WS_CHILD (never WS_POPUP) and gains WS_EX_TOPMOST while dropped */
+        CHECK((GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_CHILD) && !(GetWindowLongW(ci.hwndList, GWL_STYLE) & WS_POPUP) && (GetWindowLongW(ci.hwndList, GWL_EXSTYLE) & WS_EX_TOPMOST));
+        CHECK(height(c) == closed && lr.top == cr.bottom && lr.bottom - lr.top == exp_h);
         /* a click outside ends the compositor's grab: WM_CANCELMODE closes the list with CBN_SELENDCANCEL */
         reset_notes();
         SendMessageW(ci.hwndList, WM_CANCELMODE, 0, 0);

@@ -1152,8 +1152,16 @@ HWND edit_label(treeview *t, node *n)
     if (t->dead || !item_of(t, n)) return nullptr;
     RECT c; client_rect(t->hwnd, &c);
     if (r.right < r.left + 80) r.right = std::min((int)c.right, (int)r.left + 80);   /* room to type */
-    HWND ed = label_edit_create(t->hwnd, s, r, t->font, false);
+    UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+    UI("comctl32", SetWindowSubclass, BOOL (WINAPI *)(HWND, void *, UINT_PTR, DWORD_PTR));
+    UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
+    int lh = font_height(t->hwnd, t->font) + 4;
+    if (r.bottom - r.top < lh) r.bottom = r.top + lh;
+    DWORD est = 0x40000000 /* WS_CHILD */ | 0x00800000 /* WS_BORDER */ | 0x80 /* ES_AUTOHSCROLL */;
+    HWND ed = CreateWindowExW_(0, (const WCHAR *)u"Edit", (const WCHAR *)s.c_str(), est, r.left, r.top, r.right - r.left, r.bottom - r.top, t->hwnd, nullptr, nullptr, nullptr);
     if (t->dead || !ed) return nullptr;
+    send(ed, 0x0030 /* WM_SETFONT */, (WPARAM)(t->font ? t->font : default_font()), FALSE);
+    SetWindowSubclass_(ed, (void *)label_edit_subclass, 1, (DWORD_PTR)t->hwnd);
     send(ed, 0x00C5 /* EM_SETLIMITTEXT */, 259 /* MAX_PATH - 1 */, 0);
     t->edit = ed;
     t->edit_item = item_of(t, n) ? n : nullptr;
@@ -1171,7 +1179,11 @@ HWND edit_label(treeview *t, node *n)
         if (!t->dead && t->edit == ed) { t->edit = nullptr; t->edit_item = nullptr; label_edit_finish(ed); }
         return nullptr;
     }
-    return t->edit;
+    send(ed, 0x00B1 /* EM_SETSEL */, 0, -1);
+    /* Focus before showing so WM_KILLFOCUS/UpdateWindow and Edit WM_SETFOCUS emit EN_SETFOCUS before WM_CTLCOLOREDIT (Win11). */
+    set_focus(ed);
+    if (!t->dead && t->edit == ed) ShowWindow_(ed, 5 /* SW_SHOW */);
+    return t->dead ? nullptr : t->edit;
 }
 
 /* ------------------------------------------------------------------ input */
@@ -1344,11 +1356,14 @@ LRESULT WINAPI treeview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0007: { t->focused = true; redraw(t); NMHDR_ nm = {}; tv_notify(t, &nm, NM_SETFOCUS); return 0; }
     case 0x0008: {
         t->focused = false;
-        redraw(t);
-        if (t->redraw && t->sel) {
-            UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
-            UI("user32", UpdateWindow, BOOL (WINAPI *)(HWND));
-            if (IsWindowVisible_(t->hwnd)) UpdateWindow_(t->hwnd);
+        if (t->redraw) {
+            UI("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL));
+            if (InvalidateRect_) InvalidateRect_(t->hwnd, nullptr, FALSE);
+            if (t->sel) {
+                UI("user32", IsWindowVisible, BOOL (WINAPI *)(HWND));
+                UI("user32", UpdateWindow, BOOL (WINAPI *)(HWND));
+                if (IsWindowVisible_(t->hwnd)) UpdateWindow_(t->hwnd);
+            }
         }
         NMHDR_ nm = {};
         if (!t->dead) tv_notify(t, &nm, NM_KILLFOCUS);

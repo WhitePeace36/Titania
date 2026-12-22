@@ -412,6 +412,11 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return DLGC_BUTTON;
     case WM_NCHITTEST_: return t == BS_GROUPBOX ? HTTRANSPARENT : HTCLIENT;
     case WM_ERASEBKGND_:
+        if (b->v6 && t == BS_OWNERDRAW && wp) {
+            RECT r; client(h, &r);
+            HANDLE br = ctl_brush(h, (HDC)wp, WM_CTLCOLORBTN_, COLOR_BTNFACE);
+            if (!b->dead) gdi((HDC)wp).fill(r, br);
+        }
         return 1;
     case WM_PAINT_: button_paint(h, b, false, (HDC)wp); return 0;
     case 0x0318 /* WM_PRINTCLIENT */: if (wp) button_paint(h, b, false, (HDC)wp); return 0;
