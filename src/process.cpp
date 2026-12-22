@@ -341,7 +341,19 @@ uint8_t *tt_peb64_shadow = nullptr;
 #endif
 static void peb_init(void)
 {
+#if !TT_64
+    /* Win11 WoW64 layout: PEB64 immediately precedes PEB32 (peb32 == peb64 + 0x1000). */
+    uint8_t *peb_pair = (uint8_t *)tt_vm_mmap_user(2 * PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (peb_pair && peb_pair != MAP_FAILED) {
+        tt_peb64_shadow = peb_pair;
+        tt_peb = peb_pair + PEB_SIZE;
+    } else {
+        tt_peb64_shadow = nullptr;
+        tt_peb = (uint8_t *)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    }
+#else
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+#endif
     *(HANDLE *)(tt_peb + PEB_Mutant) = (HANDLE)(LONG_PTR)-1;
     *(uint8_t *)(tt_peb + PEB_BitField) = 0x80u;   /* IsLongPathAwareProcess */
     *(uint32_t *)(tt_peb + PEB_CrossProcessFlags) = PEB_CPF_INITIALIZING;
@@ -396,18 +408,22 @@ static void peb_init(void)
     tt_apiset_map_init();
     tt_nls_codepage_sync();
 #if !TT_64
-    /* WoW64 PEB64 shadow + embedded WOW64INFO at PEB32+0x480 (Win11 26100 layout). */
-    tt_peb64_shadow = (uint8_t *)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (tt_peb64_shadow && tt_peb64_shadow != MAP_FAILED) {
+    /* WoW64 PEB64 shadow (at tt_peb - 0x1000) + embedded WOW64INFO at PEB32+0x480 (Win11 26100 layout). */
+    if (tt_peb64_shadow) {
+        *(uint8_t *)(tt_peb64_shadow + 0x003) = 0x80u; /* IsLongPathAwareProcess */
+        *(uint64_t *)(tt_peb64_shadow + 0x008) = (uint64_t)(int64_t)-1; /* Mutant */
+        *(uint32_t *)(tt_peb64_shadow + 0x050) = PEB_CPF_INITIALIZING;  /* CrossProcessFlags */
+        *(uint64_t *)(tt_peb64_shadow + 0x0A0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_AnsiCodePageData);
+        *(uint64_t *)(tt_peb64_shadow + 0x0A8) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_OemCodePageData);
+        *(uint64_t *)(tt_peb64_shadow + 0x0B0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_UnicodeCaseTableData);
+        *(ULONG *)(tt_peb64_shadow + 0x0B8) = (ULONG)ncpu;
         *(ULONG *)(tt_peb64_shadow + 0x118) = TT_WIN_MAJOR;
         *(ULONG *)(tt_peb64_shadow + 0x11C) = TT_WIN_MINOR;
         *(USHORT *)(tt_peb64_shadow + 0x120) = TT_WIN_BUILD;
         *(ULONG *)(tt_peb64_shadow + 0x124) = 2;
-        *(uint64_t *)(tt_peb64_shadow + 0x0A0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_AnsiCodePageData);
-        *(uint64_t *)(tt_peb64_shadow + 0x0A8) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_OemCodePageData);
-        *(uint64_t *)(tt_peb64_shadow + 0x0B0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_UnicodeCaseTableData);
-    } else {
-        tt_peb64_shadow = nullptr;
+        *(ULONG *)(tt_peb64_shadow + 0x2C0) = *(ULONG *)(tt_peb + PEB_SessionId);
+        *(USHORT *)(tt_peb64_shadow + 0x34C) = *(USHORT *)(tt_peb + PEB_ActiveCodePage);
+        *(USHORT *)(tt_peb64_shadow + 0x34E) = *(USHORT *)(tt_peb + PEB_OemCodePage);
     }
     struct {
         ULONG NativeSystemPageSize, CpuFlags, Wow64ExecuteFlags, unknown;
@@ -557,6 +573,119 @@ bool tt_registry_environment(bool path_only)
     return env_path_merge(sys_path + ";" + user_path);
 }
 
+#if !TT_64
+struct UNICODE_STRING64_ {
+    USHORT Length, MaximumLength;
+    ULONG pad;
+    alignas(8) uint64_t Buffer;
+};
+struct RTL_DRIVE_LETTER_CURDIR64_ {
+    USHORT Flags;
+    USHORT Length;
+    ULONG TimeStamp;
+    UNICODE_STRING64_ DosPath;
+};
+struct RTL_USER_PROCESS_PARAMETERS64_ {
+    ULONG MaximumLength, Length, Flags, DebugFlags;
+    alignas(8) uint64_t ConsoleHandle;
+    ULONG ConsoleFlags, pad0;
+    alignas(8) uint64_t StdInput, StdOutput, StdError;
+    UNICODE_STRING64_ CurrentDirectoryPath;
+    alignas(8) uint64_t CurrentDirectoryHandle;
+    UNICODE_STRING64_ DllPath, ImagePathName, CommandLine;
+    alignas(8) uint64_t Environment;
+    ULONG StartingX, StartingY, CountX, CountY;
+    ULONG CountCharsX, CountCharsY, FillAttribute, WindowFlags, ShowWindowFlags;
+    ULONG pad1;
+    UNICODE_STRING64_ WindowTitle, DesktopInfo, ShellInfo, RuntimeData;
+    RTL_DRIVE_LETTER_CURDIR64_ CurrentDirectores[32];
+    alignas(8) uint64_t EnvironmentSize;
+    alignas(8) uint64_t EnvironmentVersion;
+    alignas(8) uint64_t PackageDependencyData;
+    ULONG ProcessGroupId;
+    ULONG LoaderThreads;
+};
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ImagePathName) == 0x60, "RUPP64.ImagePathName");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, CommandLine) == 0x70, "RUPP64.CommandLine");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, Environment) == 0x80, "RUPP64.Environment");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, WindowTitle) == 0xB0, "RUPP64.WindowTitle");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, DesktopInfo) == 0xC0, "RUPP64.DesktopInfo");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ShellInfo) == 0xD0, "RUPP64.ShellInfo");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, RuntimeData) == 0xE0, "RUPP64.RuntimeData");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, EnvironmentSize) == 0x3F0, "RUPP64.EnvironmentSize");
+static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS64_) == 0x410, "RUPP64.size");
+
+static void peb64_params_sync(bool rebuild)
+{
+    if (!tt_peb64_shadow || !tt_peb) return;
+    const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
+    if (!pp) return;
+    if (!rebuild) {
+        uint64_t p64_addr = *(const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */);
+        RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
+        if (!p64) return;
+        p64->CurrentDirectoryPath.Length = pp->CurrentDirectoryPath.Length;
+        p64->CurrentDirectoryPath.MaximumLength = pp->CurrentDirectoryPath.MaximumLength;
+        p64->CurrentDirectoryPath.Buffer = (uint64_t)(uintptr_t)pp->CurrentDirectoryPath.Buffer;
+        p64->CurrentDirectoryHandle = (uint64_t)(uintptr_t)pp->CurrentDirectoryHandle;
+        p64->Environment = (uint64_t)(uintptr_t)pp->Environment;
+        p64->EnvironmentSize = (uint64_t)pp->EnvironmentSize;
+        p64->EnvironmentVersion = (uint64_t)pp->EnvironmentVersion;
+        return;
+    }
+    const UNICODE_STRING *const src_fields[] = {
+        &pp->ImagePathName, &pp->CommandLine, &pp->WindowTitle,
+        &pp->DesktopInfo, &pp->ShellInfo, &pp->RuntimeData
+    };
+    size_t total_sz = sizeof(RTL_USER_PROCESS_PARAMETERS64_);
+    for (const UNICODE_STRING *u : src_fields)
+        if (u->MaximumLength && u->Buffer) total_sz += u->MaximumLength;
+    RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)tt_heap_alloc(total_sz, true);
+    if (!p64) return;
+    p64->MaximumLength = p64->Length = (ULONG)total_sz;
+    p64->Flags = pp->Flags;
+    p64->DebugFlags = pp->DebugFlags;
+    p64->ConsoleHandle = (uint64_t)(uintptr_t)pp->ConsoleHandle;
+    p64->ConsoleFlags = pp->ConsoleFlags;
+    p64->StdInput = (uint64_t)(uintptr_t)pp->StdInput;
+    p64->StdOutput = (uint64_t)(uintptr_t)pp->StdOutput;
+    p64->StdError = (uint64_t)(uintptr_t)pp->StdError;
+    p64->CurrentDirectoryPath.Length = pp->CurrentDirectoryPath.Length;
+    p64->CurrentDirectoryPath.MaximumLength = pp->CurrentDirectoryPath.MaximumLength;
+    p64->CurrentDirectoryPath.Buffer = (uint64_t)(uintptr_t)pp->CurrentDirectoryPath.Buffer;
+    p64->CurrentDirectoryHandle = (uint64_t)(uintptr_t)pp->CurrentDirectoryHandle;
+    p64->Environment = (uint64_t)(uintptr_t)pp->Environment;
+    p64->StartingX = pp->StartingX; p64->StartingY = pp->StartingY;
+    p64->CountX = pp->CountX; p64->CountY = pp->CountY;
+    p64->CountCharsX = pp->CountCharsX; p64->CountCharsY = pp->CountCharsY;
+    p64->FillAttribute = pp->FillAttribute;
+    p64->WindowFlags = pp->WindowFlags;
+    p64->ShowWindowFlags = pp->ShowWindowFlags;
+    p64->EnvironmentSize = (uint64_t)pp->EnvironmentSize;
+    p64->EnvironmentVersion = (uint64_t)pp->EnvironmentVersion;
+    p64->PackageDependencyData = (uint64_t)(uintptr_t)pp->PackageDependencyData;
+    p64->ProcessGroupId = pp->ProcessGroupId;
+    p64->LoaderThreads = pp->LoaderThreads;
+    UNICODE_STRING64_ *const dst_fields[] = {
+        &p64->ImagePathName, &p64->CommandLine, &p64->WindowTitle,
+        &p64->DesktopInfo, &p64->ShellInfo, &p64->RuntimeData
+    };
+    uint8_t *cur = (uint8_t *)p64 + sizeof(RTL_USER_PROCESS_PARAMETERS64_);
+    for (size_t i = 0; i < 6; i++) {
+        const UNICODE_STRING *s = src_fields[i];
+        UNICODE_STRING64_ *d = dst_fields[i];
+        if (s->MaximumLength && s->Buffer) {
+            memcpy(cur, s->Buffer, s->MaximumLength);
+            d->Length = s->Length;
+            d->MaximumLength = s->MaximumLength;
+            d->Buffer = (uint64_t)(uintptr_t)cur;
+            cur += s->MaximumLength;
+        }
+    }
+    *(uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */) = (uint64_t)(uintptr_t)p64;
+}
+#endif
+
 static void process_params_fill(void)
 {
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
@@ -614,8 +743,13 @@ static void process_params_fill(void)
         &pp->DesktopInfo, &pp->ShellInfo, &pp->RuntimeData
     };
     size_t total_sz = sizeof(RTL_USER_PROCESS_PARAMETERS);
-    for (const UNICODE_STRING *u : src_fields)
+    for (size_t i = 0; i < 6; i++) {
+        const UNICODE_STRING *u = src_fields[i];
+        /* Win11 RtlCreateProcessParametersEx always places a 2-byte NUL inside the block for
+         * ImagePathName..ShellInfo (even when empty), while empty RuntimeData stays NULL. */
         if (u->MaximumLength && u->Buffer) total_sz += u->MaximumLength;
+        else if (i < 5) total_sz += 2;
+    }
     if (RTL_USER_PROCESS_PARAMETERS *packed = (RTL_USER_PROCESS_PARAMETERS *)tt_heap_alloc(total_sz, true)) {
         *packed = *pp;
         packed->MaximumLength = packed->Length = (ULONG)total_sz;
@@ -631,6 +765,10 @@ static void process_params_fill(void)
                 if (s->Length + 2 <= s->MaximumLength) memset(cur + s->Length, 0, s->MaximumLength - s->Length);
                 d->Buffer = (WCHAR *)cur;
                 cur += s->MaximumLength;
+            } else if (i < 5) {
+                cur[0] = 0; cur[1] = 0;
+                d->Buffer = (WCHAR *)cur; d->Length = 0; d->MaximumLength = 2;
+                cur += 2;
             } else {
                 d->Buffer = NULL; d->Length = 0; d->MaximumLength = 0;
             }
@@ -651,6 +789,9 @@ static void process_params_fill(void)
     }
     tt_cwd_publish();
     peb_env_sync();
+#if !TT_64
+    peb64_params_sync(true);
+#endif
 }
 
 struct dead_tid_entry { DWORD tid, code; };
@@ -2456,6 +2597,9 @@ static void *win_main_thread(void *p)
         tt_env_set("COMPUTERNAME", cn.c_str());
         tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
         tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
+#if !TT_64
+        peb64_params_sync(false);
+#endif
     }
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
@@ -2527,6 +2671,7 @@ static void *win_main_thread(void *p)
         extern bool tt_spawn_main_is_suspended(void);
         if (tt_spawn_main_is_suspended()) suspended_peb_hide(t->teb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
+        if (ctx_set && (start_ctx.Dr7 & 0x55u)) { extern void tt_dr_set(tt_thread *t, const CONTEXT *c); tt_dr_set(t, &start_ctx); }
     }
     tt_suspended_peb_restore();
     /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,

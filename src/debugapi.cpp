@@ -115,9 +115,13 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process
 #define STATUS_DEBUGGER_INACTIVE_  0xC0000354u
 
 int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);   /* builtin_programs.cpp */
+#if !TT_64
+extern uint8_t *tt_peb64_shadow;
+#endif
+extern DWORD tt_thread_op_by_id(DWORD tid, int op, DWORD arg, CONTEXT *c, DWORD *out, tt_rthread_info *info);
 namespace {
 /* the port's records, the same in both runtimes */
-enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE };
+enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE, DBGM_ATTACH_RESUME };
 struct dbg_msg {
     uint32_t op, tid, code, flags;      /* EVENT: code the event, flags 1: first chance; CONTINUE: code the status */
     uint64_t a[8];                      /* per event (fill_* below) */
@@ -232,10 +236,41 @@ void ev_unlock(void)
 /* the event in flight (event lock): what its thread waits for */
 struct ev_wait { uint32_t done, status; bool frozen, exc, locked; };   /* locked: its thread holds the event lock (send_event) */
 ev_wait *ev_current;
+std::vector<DWORD> dbg_attach_susp;   /* tids suspended by attach_events() until DBGM_ATTACH_RESUME or detach() */
+
+void resume_attach_susp_list(const std::vector<DWORD> &tids)
+{
+    for (DWORD tid : tids) {
+        DWORD dummy = 0;
+        ::tt_thread_op_by_id(tid, TT_MT_RESUME, 0, NULL, &dummy, NULL);
+    }
+}
+void resume_attach_susp(DWORD tid)
+{
+    std::vector<DWORD> to_res;
+    pthread_mutex_lock(&state_lock);
+    if (tid == 0) {
+        to_res.swap(dbg_attach_susp);
+    } else {
+        for (size_t i = 0; i < dbg_attach_susp.size(); i++) {
+            if (dbg_attach_susp[i] == tid) {
+                dbg_attach_susp.erase(dbg_attach_susp.begin() + (long)i);
+                to_res.push_back(tid);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&state_lock);
+    resume_attach_susp_list(to_res);
+}
 
 void set_being_debugged(bool on)
 {
-    if (tt_peb) *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) = on ? 1 : 0;
+    uint8_t v = on ? 1 : 0;
+    if (tt_peb) *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) = v;
+#if !TT_64
+    if (::tt_peb64_shadow) *(volatile uint8_t *)(::tt_peb64_shadow + PEB_BeingDebugged) = v;
+#endif
     __atomic_store_n(&tt_dbg_on, on ? 1 : 0, __ATOMIC_RELEASE);
 }
 /* the event in flight is over: the others go on, the lock is free, its thread wakes (it may be gone: terminated). Only
@@ -255,16 +290,20 @@ bool complete(ev_wait *w, uint32_t status)
 /* the debugger is gone or let us go: no more events; one in flight goes on as if it had not been sent */
 void detach(void)
 {
+    std::vector<DWORD> to_res;
     pthread_mutex_lock(&state_lock);
     int fd = port_fd;
     __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE);
+    to_res.swap(dbg_attach_susp);
     set_being_debugged(false);
     pthread_mutex_unlock(&state_lock);
+    resume_attach_susp_list(to_res);
     tt_futex_wake(&ev_exc_waiting, INT32_MAX);
-    if (fd >= 0) close(fd);
     if (ev_wait *w = __atomic_load_n(&ev_current, __ATOMIC_ACQUIRE)) complete(w, w->exc ? DBG_EXCEPTION_NOT_HANDLED_ : DBG_CONTINUE_);
+    /* Close port_fd LAST so the debugger's POLLHUP wait in DebugActiveProcessStop sees BeingDebugged=0 and all resumes done. */
+    if (fd >= 0) close(fd);
 }
 void hangup(void)
 {
@@ -291,6 +330,7 @@ bool control(const dbg_msg &m)
     case DBGM_DETACH: detach(); return false;
     case DBGM_KILL_ON_EXIT: kill_on_exit = m.code != 0; return true;
     case DBGM_BREAK: breakin(); return true;
+    case DBGM_ATTACH_RESUME: resume_attach_susp(m.tid); return true;
     default: return true;
     }
 }
@@ -392,6 +432,21 @@ void attach_events(void)
     pthread_mutex_unlock(&tt_threads_lock);
     std::vector<mod_info> mods = modules_now(true, true);
     pthread_mutex_unlock(&tt_loader_lock);
+    /* Win11 DbgkpPostFakeThreadMessages suspends every existing thread during NtDebugActiveProcess
+     * (so ResumeThread before WaitForDebugEvent sees +1, ContinueDebugEvent on the fake CREATE event
+     * resumes it via DBGM_ATTACH_RESUME, and detach/hangup resumes any un-continued threads). */
+    {
+        std::vector<DWORD> susps;
+        for (const th &e : threads) {
+            DWORD dummy = 0;
+            if (!::tt_thread_op_by_id(e.tid, TT_MT_SUSPEND, 0, NULL, &dummy, NULL)) susps.push_back(e.tid);
+        }
+        if (!susps.empty()) {
+            pthread_mutex_lock(&state_lock);
+            dbg_attach_susp.insert(dbg_attach_susp.end(), susps.begin(), susps.end());
+            pthread_mutex_unlock(&state_lock);
+        }
+    }
     auto send_snap = [](const dbg_msg &msg, int img_fd) -> bool {
         bool sent = send_rec(port_fd, msg, img_fd);
         if (img_fd >= 0) close(img_fd);
@@ -434,6 +489,7 @@ void attach_events(void)
         m.op = DBGM_ATTACH_DONE;
         ok = send_snap(m, -1);
     }
+    bool got_detach = false;
     if (ok && sent_any) {
         for (;;) {
             dbg_msg r; int fd;
@@ -441,6 +497,13 @@ void attach_events(void)
             if (fd >= 0) close(fd);
             if (k <= 0) { ok = false; break; }
             if (r.op == DBGM_CONTINUE) break;
+            if (r.op == DBGM_ATTACH_RESUME) {
+                resume_attach_susp(r.tid);
+                dbg_msg ack = {}; ack.op = DBGM_ATTACH_RESUME; ack.tid = r.tid;
+                send_rec(port_fd, ack, -1);
+                continue;
+            }
+            if (r.op == DBGM_DETACH) { got_detach = true; ok = false; break; }
             if (r.op == DBGM_BREAK) {
                 pthread_mutex_lock(&state_lock);
                 pending_breakin = 1;
@@ -453,6 +516,7 @@ void attach_events(void)
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);   /* the program's own events from now on */
     tt_unfreeze();
     ev_unlock();
+    if (got_detach) { detach(); return; }
     bool do_break = false;
     pthread_mutex_lock(&state_lock);
     attach_pending = 0;
@@ -585,8 +649,9 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     if (port_fd >= 0) { pthread_mutex_unlock(&state_lock); close(fd); return ERROR_INVALID_PARAMETER; }   /* STATUS_PORT_ALREADY_SET */
     int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
     bool prev_ni = __atomic_load_n(&no_inherit, __ATOMIC_RELAXED);
+    bool ni = !created || only_this;
     kill_on_exit = true;
-    __atomic_store_n(&no_inherit, !created || only_this, __ATOMIC_RELEASE);
+    __atomic_store_n(&no_inherit, ni, __ATOMIC_RELEASE);
     __atomic_store_n(&port_fd, fd, __ATOMIC_RELEASE);
     __atomic_store_n(&start_sent, 0, __ATOMIC_RELEASE);   /* (set once CREATE_PROCESS went out: process_start, attach_events) */
     __atomic_store_n(&attach_pending, created ? 0u : 1u, __ATOMIC_RELEASE);
@@ -598,6 +663,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     int r = pthread_create(&th, &a, port_main, created ? NULL : (void *)1);
     pthread_attr_destroy(&a);
     if (r) { __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE); __atomic_store_n(&no_inherit, prev_ni, __ATOMIC_RELEASE); __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
+    if (ni && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, 0x2000u /* TT_SPAWN_NO_DEBUG_INHERIT_LIVE */, __ATOMIC_RELEASE);
     port_thread = th; port_thread_set = true;
     pthread_mutex_unlock(&state_lock);
     __atomic_add_fetch(&port_gen, 1, __ATOMIC_ACQ_REL);
@@ -820,9 +886,17 @@ bool tt_dbg_query(HANDLE h, bool *debugged, bool *only_this)
     DWORD pid = h == (HANDLE)(LONG_PTR)-1 ? (DWORD)getpid() : tt_spawn_pid(h);
     if (!pid) return false;
     if (pid == (DWORD)getpid()) { *debugged = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0; *only_this = __atomic_load_n(&no_inherit, __ATOMIC_ACQUIRE); return true; }
-    if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) return true;   /* exited: never query a reused PID */
+    extern bool tt_spawn_no_debug_inherit(HANDLE h);
+    if (h != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(h)) {
+        *only_this = tt_spawn_no_debug_inherit(h);
+        return true;   /* exited: never query a reused PID; preserve EPROCESS.NoDebugInherit */
+    }
     uint32_t out = 0;
-    if (!tt_hbroker_debug((pid_t)pid, HD_QUERY, 0, -1, &out)) { *debugged = out & 1; *only_this = (out & 2) != 0; }
+    if (!tt_hbroker_debug((pid_t)pid, HD_QUERY, 0, -1, &out)) {
+        *debugged = out & 1; *only_this = (out & 2) != 0;
+    } else if (h != (HANDLE)(LONG_PTR)-1) {
+        *only_this = tt_spawn_no_debug_inherit(h);
+    }
     return true;
 }
 /* CreateProcess: whether the child is debugged along with us (we are, by DEBUG_PROCESS, and it is not a debugger's own) */
@@ -891,7 +965,7 @@ struct target {
     std::vector<target_thread> threads;   /* the thread handles of its events (ours to close) */
     std::vector<queued_ev> attach_q;                 /* initial attach events buffered synchronously on attach */
     size_t attach_pos = 0;
-    HANDLE attach_susp = NULL;                       /* thread suspended while its attach CREATE_PROCESS/THREAD is pending */
+    std::vector<DWORD> attach_susp_tids;             /* threads suspended at NtDebugActiveProcess until their fake CREATE is continued */
 };
 struct debug_object {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -969,20 +1043,28 @@ void close_handle_if(HANDLE h, tt_object *expect)
     }
     if (expect) tt_object_release(expect);
 }
-void dbg_suspend_resume_thread(HANDLE h, bool suspend)
+void wait_detach_eof(int dfd)
 {
-    if (!h) return;
-    DWORD saved = tt_get_last_error();
-    static void *s_susp, *s_res;
-    auto fn = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(
-        suspend ? &s_susp : &s_res, "kernel32", suspend ? "SuspendThread" : "ResumeThread");
-    if (fn) fn(h);
-    tt_set_last_error(saved);
+    if (dfd < 0) return;
+    uint64_t end = tt_monotonic_100ns() + 5000000ULL; /* 500 ms */
+    for (;;) {
+        uint64_t now = tt_monotonic_100ns();
+        if (now >= end) break;
+        int ms = (int)((end - now + 9999ULL) / 10000ULL);
+        int pr = tt_poll_fd_eintr(dfd, POLLIN | POLLHUP, ms);
+        if (pr <= 0) break;
+        dbg_msg junk; int jfd = -1;
+        int k = recv_rec(dfd, &junk, &jfd, MSG_DONTWAIT);
+        if (jfd >= 0) close(jfd);
+        if (k == -2) continue;
+        if (k <= 0) break; /* EOF: debuggee's detach() closed its end */
+    }
+    close(dfd);
 }
 void drop_from_obj_locked(debug_object *d, target *t)
 {
     for (size_t i = 0; i < d->t.size(); i++) if (d->t[i] == t) { d->t.erase(d->t.begin() + (long)i); break; }
-    if (t->attach_susp) { dbg_suspend_resume_thread(t->attach_susp, false); t->attach_susp = NULL; }
+    t->attach_susp_tids.clear();
     for (size_t i = t->attach_pos; i < t->attach_q.size(); i++)
         if (t->attach_q[i].fd >= 0) close(t->attach_q[i].fd);
     t->attach_q.clear();
@@ -1354,11 +1436,6 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
                 if (win_ev) convert_win(t, q.m, win_ev, ex, q.fd);
                 else convert_nt(t, q.m, nt_ev, q.fd);
-                if (q.m.code == 2 || q.m.code == 3) {
-                    HANDLE sh = win_ev ? (q.m.code == 3 ? win_ev->u.CreateProcessInfo.hThread : win_ev->u.CreateThread.hThread)
-                                       : (q.m.code == 3 ? nt_ev->StateInfo.CreateProcessInfo.HandleToThread : nt_ev->StateInfo.CreateThread.HandleToThread);
-                    if (sh) { t->attach_susp = sh; dbg_suspend_resume_thread(sh, true); }
-                }
                 pthread_mutex_unlock(&d->mu);
                 return DBG_ST_SUCCESS;
             }
@@ -1738,6 +1815,9 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
     if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_PROCESS_ASSIGN, dr, &d)) return st;
     if (!pid || pid == (DWORD)getpid()) return DBG_ST_ACC_DENIED;
     if (!TT_64 && tt_process_is_32bit(process) == 0) return DBG_ST_NOT_SUPP;
+    /* Wait for a just-spawned child's image load before attaching so attach_events() never freezes
+     * win_main_thread mid-load (which would deadlock WaitForDebugEvent -> tt_rthread_open -> tt_spawn_wait_setup). */
+    if (process != (HANDLE)(LONG_PTR)-1) tt_spawn_wait_setup(process);
 
     DWORD saved_err = tt_get_last_error();
     HANDLE hp = tt_spawn_open(pid);
@@ -1778,10 +1858,18 @@ static WINAPI NTSTATUS tt_NtDebugActiveProcess(HANDLE process, HANDLE dbg_handle
         else if (fd >= 0) close(fd);
     }
 
+    /* Record attach-time CREATE_PROCESS/CREATE_THREAD tids (already suspended by debuggee's attach_events())
+     * so ContinueDebugEvent sends DBGM_ATTACH_RESUME for each fake create event. */
+    std::vector<DWORD> attach_susp_tids;
+    for (const queued_ev &q : init_q) {
+        if ((q.m.code == 2 || q.m.code == 3) && q.m.tid) attach_susp_tids.push_back(q.m.tid);
+    }
+
     pthread_mutex_lock(&d->mu);
     target *t = add_target_locked(d, pid, sv[0], hp, true);
     t->attach_q = std::move(init_q);
     t->attach_pos = 0;
+    t->attach_susp_tids = std::move(attach_susp_tids);
     pthread_mutex_unlock(&d->mu);
     return DBG_ST_SUCCESS;
 }
@@ -1803,13 +1891,15 @@ static WINAPI NTSTATUS tt_NtRemoveProcessDebug(HANDLE process, HANDLE dbg_handle
     debug_object *d = nullptr;
     if (NTSTATUS st = dbg_obj_ref(dbg_handle, DBG_PROCESS_ASSIGN, dr, &d)) return st;
 
+    int dfd = -1;
     pthread_mutex_lock(&d->mu);
     target *hit = find_target_locked(d, pid);
     if (!hit) { pthread_mutex_unlock(&d->mu); return DBG_ST_PORT_NOT_SET; }
     dbg_msg m = {}; m.op = DBGM_DETACH;
-    if (!hit->hung) send_rec(hit->fd, m, -1, true);
+    if (!hit->hung && send_rec(hit->fd, m, -1, true)) { dfd = hit->fd; hit->fd = -1; }
     drop_from_obj_locked(d, hit);
     pthread_mutex_unlock(&d->mu);
+    wait_detach_eof(dfd);
     return DBG_ST_SUCCESS;
 }
 
@@ -1900,11 +1990,37 @@ static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, N
     if (NTSTATUS r = dbg_obj_ref(dbg_handle, DBG_READ_EVENT, dr, &d)) return r;
 
     DWORD pid = (DWORD)(ULONG_PTR)c.UniqueProcess, tid = (DWORD)(ULONG_PTR)c.UniqueThread;
+    int afd = -1;
     pthread_mutex_lock(&d->mu);
     target *t = find_target_locked(d, pid);
     if (!t || !t->pending || t->ptid != tid) { pthread_mutex_unlock(&d->mu); return DBG_ST_BAD_PARAM; }
+    if (!t->synth && !t->hung && (t->pcode == 2 || t->pcode == 3)) {
+        for (size_t i = 0; i < t->attach_susp_tids.size(); i++) {
+            if (t->attach_susp_tids[i] == tid) {
+                t->attach_susp_tids.erase(t->attach_susp_tids.begin() + (long)i);
+                if (t->fd >= 0) afd = fcntl(t->fd, F_DUPFD_CLOEXEC, 3);
+                break;
+            }
+        }
+    }
+    if (afd >= 0) {
+        /* Synchronously release this thread's attach-time suspension in debuggee's attach_events() off-lock
+         * (t->pending stays true so no waiter polls t->fd concurrently). */
+        pthread_mutex_unlock(&d->mu);
+        dbg_msg rm = {}; rm.op = DBGM_ATTACH_RESUME; rm.tid = tid;
+        if (send_rec(afd, rm, -1, true)) {
+            if (tt_poll_fd_eintr(afd, POLLIN, 1000) > 0) {
+                dbg_msg ack; int ack_fd = -1;
+                recv_rec(afd, &ack, &ack_fd, MSG_DONTWAIT);
+                if (ack_fd >= 0) close(ack_fd);
+            }
+        }
+        close(afd);
+        pthread_mutex_lock(&d->mu);
+        t = find_target_locked(d, pid);
+        if (!t || !t->pending || t->ptid != tid) { pthread_mutex_unlock(&d->mu); return DBG_ST_SUCCESS; }
+    }
     t->pending = false;
-    if (t->attach_susp) { dbg_suspend_resume_thread(t->attach_susp, false); t->attach_susp = NULL; }
     if (!t->synth) {
         if (t->attach_pos < t->attach_q.size()) {
             dbg_wake(d);
@@ -2124,13 +2240,15 @@ static WINAPI BOOL tt_DebugActiveProcessStop(DWORD pid)
         tt_set_last_nt_error(st);
         return FALSE;
     }
+    int dfd = -1;
     pthread_mutex_lock(&d->mu);
     target *t = find_target_locked(d, pid);
     if (!t) { pthread_mutex_unlock(&d->mu); tt_set_last_nt_error(DBG_ST_ACC_DENIED); return FALSE; }
     dbg_msg m = {}; m.op = DBGM_DETACH;
-    if (!t->hung) send_rec(t->fd, m, -1, true);
+    if (!t->hung && send_rec(t->fd, m, -1, true)) { dfd = t->fd; t->fd = -1; }
     drop_from_obj_locked(d, t);
     pthread_mutex_unlock(&d->mu);
+    wait_detach_eof(dfd);
     return TRUE;
 }
 static WINAPI BOOL tt_DebugSetProcessKillOnExit(BOOL kill)

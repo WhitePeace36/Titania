@@ -2829,6 +2829,16 @@ static void x86_context_copy(uint8_t *d, const uint8_t *s, DWORD flags)
     if (!(flags & 0x00010000u)) return;   /* CONTEXT_i386 */
     for (const auto &p : parts) if (flags & p.bit) memcpy(d + p.off, s + p.off, p.len);
 }
+static void sanitize_x86_dr(uint8_t *ctx_buf)
+{
+    DWORD dr[6];
+    memcpy(dr, ctx_buf + 0x04, sizeof dr);
+    for (int i = 0; i < 4; i++) if (dr[i] > 0x7FFEFFFFu) dr[i] = 0;
+    dr[5] &= ~0xFC00u;
+    dr[4] &= 0xF00Fu;
+    if (!(dr[5] & 0x55u)) { dr[4] = 0; dr[5] = 0; }
+    memcpy(ctx_buf + 0x04, dr, sizeof dr);
+}
 BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t machine, bool set)
 {
     /* (a child's primary thread too, by its id: it runs; the process answers ERROR_NOT_SUPPORTED for the wrong kind) */
@@ -2845,6 +2855,7 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
         memcpy(&f, c, sizeof f);
         if (!set) { x86_context_copy((uint8_t *)c, sh->ctx, f); return TRUE; }
         x86_context_copy(sh->ctx, (const uint8_t *)c, f);   /* SetThreadContext for the start, as the native path */
+        if ((f & 0x00010010u) == 0x00010010u) sanitize_x86_dr(sh->ctx);
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         return TRUE;
@@ -2892,7 +2903,8 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         if (resume) return 0;   /* (as for a thread of ours that has ended) */
         tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1;
     }
-    if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE)) {   /* only the start suspension: no call into the child */
+    if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE) &&
+        !(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & 0x1000u /* TT_SPAWN_EXT_SUSPENDED */)) {   /* only the start suspension: no call into the child */
         if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
             if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
             return 1;
@@ -2909,7 +2921,8 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
             return 1;
         }
     }
-    if (rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
+    if (!(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & 0x1000u /* TT_SPAWN_EXT_SUSPENDED */) &&
+        rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     DWORD local = 0;
     DWORD err = tt_hbroker_thread_op(p->u.process.pid, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &local);
     if (err) {
@@ -3033,6 +3046,48 @@ static void widen_wow64_to_amd64(CONTEXT *dst, const WOW64_CONTEXT_ &src)
     }
     dst->ContextFlags = f;
 }
+static DWORD wow64_set_flags_from_amd64(DWORD f)
+{
+    DWORD wf = 0x00010000u;   /* CONTEXT_i386 */
+    DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
+    if (parts & 0x01u) wf |= 0x01u;
+    if (parts & 0x02u) wf |= 0x03u;   /* i386 Ebp lives in CONTEXT_CONTROL (0x01) */
+    if (parts & 0x04u) wf |= 0x04u;
+    if (parts & 0x08u) wf |= 0x20u;   /* EXTENDED_REGISTERS (512B FXSAVE) matches AMD64 FltSave */
+    if (parts & 0x10u) wf |= 0x10u;   /* CONTEXT_DEBUG_REGISTERS */
+    return wf;
+}
+static void narrow_amd64_to_wow64(WOW64_CONTEXT_ *dst, const CONTEXT &src)
+{
+    DWORD f = src.ContextFlags;
+    DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
+    dst->ContextFlags = wow64_set_flags_from_amd64(f);
+    if (parts & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
+        dst->Dr0 = (DWORD)src.Dr0; dst->Dr1 = (DWORD)src.Dr1;
+        dst->Dr2 = (DWORD)src.Dr2; dst->Dr3 = (DWORD)src.Dr3;
+        dst->Dr6 = (DWORD)src.Dr6; dst->Dr7 = (DWORD)src.Dr7;
+    }
+    if (parts & 0x01u) {   /* CONTEXT_CONTROL */
+        dst->SegCs = 0x23u;
+        dst->SegSs = 0x2Bu;
+        dst->EFlags = src.EFlags;
+        dst->Eip = (DWORD)src.Rip;
+        dst->Esp = (DWORD)src.Rsp;
+    }
+    if (parts & 0x02u) {   /* CONTEXT_INTEGER */
+        dst->Eax = (DWORD)src.Rax; dst->Ebx = (DWORD)src.Rbx; dst->Ecx = (DWORD)src.Rcx;
+        dst->Edx = (DWORD)src.Rdx; dst->Ebp = (DWORD)src.Rbp; dst->Esi = (DWORD)src.Rsi;
+        dst->Edi = (DWORD)src.Rdi;
+    }
+    if (parts & 0x04u) {   /* CONTEXT_SEGMENTS */
+        dst->SegDs = src.SegDs; dst->SegEs = src.SegEs;
+        dst->SegFs = src.SegFs; dst->SegGs = src.SegGs;
+    }
+    if (parts & 0x08u) {   /* CONTEXT_FLOATING_POINT */
+        memcpy(dst->ExtendedRegisters, &src.FltSave, sizeof src.FltSave);
+        memcpy(dst->ExtendedRegisters + 24, &src.MxCsr, sizeof src.MxCsr);
+    }
+}
 } // namespace
 #endif
 
@@ -3040,13 +3095,25 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
 {
     if (t->u.thread.byid) {
 #ifdef __x86_64__
-        if (!set && t->u.thread.machine == 0x14Cu) {
-            /* 64-bit caller inspecting a 32-bit WOW64 remote thread: fetch 32-bit context and widen to 64-bit */
+        if (t->u.thread.machine == 0x14Cu) {
+            /* 64-bit caller inspecting/updating a 32-bit WOW64 remote thread */
             WOW64_CONTEXT_ w32 = {};
-            w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-            DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
+            if (!set) {
+                w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
+                DWORD out = 0, err = byid_call(t, TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
+                if (err) { tt_set_last_error(err); return FALSE; }
+                widen_wow64_to_amd64(c, w32);
+                return TRUE;
+            }
+            DWORD parts = (c->ContextFlags & 0x00100000u) ? (c->ContextFlags & 0x3Fu) : 0;
+            if ((parts & 0x03u) != 0 && (parts & 0x03u) != 0x03u) {
+                w32.ContextFlags = 0x00010001u; /* preserve Ebp or Eip/Esp across shared CONTROL group */
+                DWORD gout = 0, gerr = byid_call(t, TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &gout);
+                if (gerr) { tt_set_last_error(gerr); return FALSE; }
+            }
+            narrow_amd64_to_wow64(&w32, *c);
+            DWORD out = 0, err = byid_call(t, TT_MT_SETCTX, 0, &w32, sizeof w32, 0x14Cu, &out);
             if (err) { tt_set_last_error(err); return FALSE; }
-            widen_wow64_to_amd64(c, w32);
             return TRUE;
         }
 #endif
@@ -3064,10 +3131,18 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
     if (st == TT_MAIN_READY) {   /* not started: its initial context, which SetThreadContext changes for the start */
 #ifdef __x86_64__
-        if (!set && sh->ctx_machine == 0x14Cu) {
+        if (sh->ctx_machine == 0x14Cu) {
             WOW64_CONTEXT_ w32 = {};
             memcpy(&w32, sh->ctx, sizeof w32);
-            widen_wow64_to_amd64(c, w32);
+            if (!set) {
+                widen_wow64_to_amd64(c, w32);
+                return TRUE;
+            }
+            narrow_amd64_to_wow64(&w32, *c);
+            x86_context_copy(sh->ctx, (const uint8_t *)&w32, w32.ContextFlags);
+            if (w32.ContextFlags & 0x10u) sanitize_x86_dr(sh->ctx);
+            __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
+            if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             return TRUE;
         }
 #endif
@@ -3092,12 +3167,24 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
     }
     if (st != TT_MAIN_RUNNING) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
 #ifdef __x86_64__
-    if (!set && sh->ctx_machine == 0x14Cu) {
+    if (sh->ctx_machine == 0x14Cu) {
         WOW64_CONTEXT_ w32 = {};
-        w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
-        DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+        if (!set) {
+            w32.ContextFlags = wow64_flags_from_amd64(c->ContextFlags);
+            DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
+            if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
+            widen_wow64_to_amd64(c, w32);
+            return TRUE;
+        }
+        DWORD parts = (c->ContextFlags & 0x00100000u) ? (c->ContextFlags & 0x3Fu) : 0;
+        if ((parts & 0x03u) != 0 && (parts & 0x03u) != 0x03u) {
+            w32.ContextFlags = 0x00010001u;
+            DWORD gout = 0, gerr = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_GETCTX, 0, &w32, sizeof w32, 0x14Cu, &gout, NULL, NULL, NULL);
+            if (gerr) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : gerr); return FALSE; }
+        }
+        narrow_amd64_to_wow64(&w32, *c);
+        DWORD out = 0, err = tt_hbroker_tthread(p->u.process.pid, tt_rthread_tid(t), TT_MT_SETCTX, 0, &w32, sizeof w32, 0x14Cu, &out, NULL, NULL, NULL);
         if (err) { tt_set_last_error(rthread_gone(t) ? ERROR_ACCESS_DENIED : err); return FALSE; }
-        widen_wow64_to_amd64(c, w32);
         return TRUE;
     }
 #endif
@@ -3262,6 +3349,14 @@ DWORD tt_spawn_pid(HANDLE h)
  * setup (e740654: 3-6 ms less to wait); the PEB comes once its image is mapped, so the first query waits for it (on
  * Windows it is there when CreateProcess returns, suspended or not). An ended child has none (review 102 F2, tested in
  * process.exe). A child that never publishes it (an older runtime) costs one wait of 5 s at most per process object. */
+bool tt_spawn_no_debug_inherit(HANDLE h)
+{
+    tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
+    if (!o) return false;
+    tt_spawn_shared *sh = o->u.process.shared;
+    if (!sh || sh->magic != SPAWN_MAGIC) return false;
+    return (__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & (TT_SPAWN_DEBUG_ONLY_THIS | 0x2000u /* TT_SPAWN_NO_DEBUG_INHERIT_LIVE */)) != 0;
+}
 uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
