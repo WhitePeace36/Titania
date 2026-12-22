@@ -937,8 +937,6 @@ static void test_review_fixes_1_to_10(void)
                     /* Pump WM_MSHTML_DOC_READY: must use host_release_inner(), NEVER outer_->Release() */
                     MSG msg;
                     while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-                    /* Note: inner QI does not AddRef outer; Release on delegated iface releases outer */
-                    IUnknown_AddRef(&outer);
                     IPersistStreamInit_Release(psi);
                 }
                 hr = IUnknown_QueryInterface(inner, &IID_IHTMLDocument2, (void **)&doc);
@@ -947,14 +945,29 @@ static void test_review_fixes_1_to_10(void)
                     if (IHTMLDocument2_get_parentWindow(doc, &win) == S_OK && win) {
                         IHTMLLocation *loc = NULL;
                         if (IHTMLWindow2_get_location(win, &loc) == S_OK && loc) IHTMLLocation_Release(loc);
+                        IServiceProvider *wsp = NULL;
+                        if (IHTMLWindow2_QueryInterface(win, &IID_IServiceProvider, (void **)&wsp) == S_OK && wsp) {
+                            IHTMLDocument2 *wsdoc = NULL;
+                            if (IServiceProvider_QueryService(wsp, &IID_IHTMLDocument2, &IID_IHTMLDocument2, (void **)&wsdoc) == S_OK && wsdoc)
+                                IHTMLDocument2_Release(wsdoc);
+                            IServiceProvider_Release(wsp);
+                        }
                         IHTMLWindow2_Release(win);
                     }
-                    IUnknown_AddRef(&outer);
                     IHTMLDocument2_Release(doc);
                 }
-                CHECK(g_agg_outer_releases <= g_agg_outer_addrefs,
-                      "R1: outer releases (%ld) must never exceed outer addrefs (%ld)",
-                      g_agg_outer_releases, g_agg_outer_addrefs);
+                IHTMLDocument4 *agg_doc4 = NULL;
+                hr = IUnknown_QueryInterface(inner, &IID_IHTMLDocument4, (void **)&agg_doc4);
+                CHECK(hr == S_OK && agg_doc4 != NULL, "R1: aggregated inner->QI(IHTMLDocument4)");
+                if (agg_doc4) {
+                    UINT tic = 99;
+                    hr = IHTMLDocument4_GetTypeInfoCount(agg_doc4, &tic);
+                    CHECK(hr == S_OK && tic == 1, "R1: aggregated IHTMLDocument4::GetTypeInfoCount");
+                    IHTMLDocument4_Release(agg_doc4);
+                }
+                CHECK(g_agg_outer_addrefs >= 4 && g_agg_outer_releases == g_agg_outer_addrefs,
+                      "R1: exact outer refcount parity (addrefs=%ld releases=%ld)",
+                      g_agg_outer_addrefs, g_agg_outer_releases);
                 g_agg_inner_for_outer = NULL;
                 ULONG rem = IUnknown_Release(inner);
                 CHECK(rem == 0, "R1: aggregated inner Release==0 (got %lu)", (unsigned long)rem);

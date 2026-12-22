@@ -2105,12 +2105,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (gsvc == IID_IActiveScriptSite_l) return E_NOINTERFACE;
             auto *h = o_->lock_host();
             if (!h) return E_NOINTERFACE;
-            IServiceProvider_loc *sp = nullptr;
-            HRESULT hr = E_NOINTERFACE;
-            if (h->host_qi_inner(IID_IServiceProvider_loc, reinterpret_cast<void **>(&sp)) >= 0 && sp) {
-                hr = sp->QueryService(gsvc, giid, ppv);
-                h->host_release_inner();
-            }
+            HRESULT hr = h->host_query_service(gsvc, giid, ppv);
             h->host_release_inner();
             return hr;
         }

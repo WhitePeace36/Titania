@@ -2485,7 +2485,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
         }
         HRESULT host_qi_doc(const GUID &iid, void **ppv) override { return o_->QueryInterface(iid, ppv); }
-        HRESULT host_qi_inner(const GUID &iid, void **ppv) override { return o_->inner_qi(iid, ppv); }
+        ::IDispatch *host_raw_dispatch() override { return static_cast<::IDispatch *>(o_); }
+        HRESULT host_query_service(const GUID &svc, const GUID &iid, void **ppv) override
+        {
+            return o_->doc_ext_ ? o_->doc_ext_->query_service(svc, iid, ppv) : E_NOINTERFACE;
+        }
         void host_fire_readystate_notify() override
         {
             pthread_mutex_lock(&o_->mu_);
@@ -2934,6 +2938,7 @@ public:
             if (outer_) { inner_addref(); *ppv = static_cast<tt::IUnknown *>(&inner_unk_); return S_OK; }
             AddRef(); *ppv = static_cast<IHTMLDocument2_m *>(this); return S_OK;
         }
+        if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
         if (giid == IID_IDispatch_m ||
             giid == IID_IHTMLDocument_m || giid == IID_IHTMLDocument2_m) {
             AddRef(); *ppv = static_cast<IHTMLDocument2_m *>(this); return S_OK;

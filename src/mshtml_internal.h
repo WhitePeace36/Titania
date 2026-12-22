@@ -23,7 +23,8 @@ struct IMshtmlDocumentHost {
     virtual std::u16string host_get_url() = 0;
     virtual void host_set_url(const std::u16string &url) = 0;
     virtual HRESULT host_qi_doc(const GUID &iid, void **ppv) = 0;
-    virtual HRESULT host_qi_inner(const GUID &iid, void **ppv) = 0;
+    virtual ::IDispatch *host_raw_dispatch() = 0;
+    virtual HRESULT host_query_service(const GUID &svc, const GUID &iid, void **ppv) = 0;
     virtual void host_fire_readystate_notify() = 0;
     virtual const GUID &host_clsid() = 0;
     virtual std::u16string host_get_charset() = 0;
@@ -51,6 +52,7 @@ struct DomTree;
 struct IDocExtensions {
     virtual ~IDocExtensions() = default;
     virtual HRESULT qi(const GUID &iid, void **ppv) = 0;
+    virtual HRESULT query_service(const GUID &svc, const GUID &iid, void **ppv) = 0;
     virtual HRESULT get_ui_handler(void **ppv) = 0;
     virtual HRESULT activate_me() = 0;
     virtual void post_set_title() = 0;
