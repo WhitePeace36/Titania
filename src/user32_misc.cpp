@@ -1647,7 +1647,15 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
         const LONG ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
         wr = { ox - w->client.left, oy - w->client.top, ox - w->client.left + ww, oy - w->client.top + wh };
         cr = { ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top };
-        style = w->style; exstyle = w->exstyle; status = active_hwnd == h; atom = w->cls ? w->cls->atom : 0;
+        style = w->style; exstyle = w->exstyle;
+        bool is_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h;
+        if (!is_act && w->thread) {
+            struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
+            if (tq && tq != &dead_queue && __atomic_load_n(&tq->active_hwnd, __ATOMIC_ACQUIRE) == h)
+                is_act = true;
+        }
+        status = is_act ? 1u : 0u;
+        atom = w->cls ? w->cls->atom : 0;
     } else if (is_desk) {
         wr = cr = monitor_rect(0);
         style = 0x96000000u /* WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN */;
@@ -1750,7 +1758,7 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest)
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
         if (!c->visible || c->minimized || !on_window(c, pt)) return false;
         if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
-        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0) return false;
+        if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0)) return false;
         if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
             if (!me || c->thread != me) return false;
         }
@@ -1817,7 +1825,21 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest)
             next = c;
             break;
         }
-        if (!next || !next->enabled) break;
+        if (!next) {
+            /* Cross-process children embedded under our local parent (win.c:10852,10862):
+             * Win11 WindowFromPoint does not send WM_NCHITTEST across processes. */
+            std::vector<HWND> xs;
+            xchildren_of(cur_hwnd, xs);
+            for (HWND xh : xs) {
+                tt_xwin_info xi;
+                if (!foreign(xh, &xi) || !xi.visible || !pt_in(xi.window, pt)) continue;
+                if (!xi.enabled) break;
+                cur_hwnd = xh;
+                break;
+            }
+            break;
+        }
+        if (!next->enabled) break;
         cur_hwnd = next->hwnd;
     }
     return cur_hwnd;
@@ -2032,7 +2054,18 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
         return;
     }
     tt_window *t = tt_window_get(capture_hwnd);
-    if (!t) t = deepest_child(e, pt);
+    if (!t) {
+        /* Multiple local siblings can be embedded under the same foreign parent: deliver to the
+         * topmost visible sibling covering pt so hit_test_input can walk HTTRANSPARENT siblings (win.c:10785). */
+        tt_window *top_sib = e;
+        if (e->parent && !tt_window_get(e->parent)) {
+            LONG pox = ox - e->rect.left, poy = oy - e->rect.top;
+            POINT pcp = { pt.x - pox, pt.y - poy };
+            if (tt_window *best = topmost_child(e->parent, [&](tt_window *c) { return c->visible && on_window(c, pcp); }))
+                top_sib = best;
+        }
+        t = deepest_child(top_sib, pt);
+    }
     LONG cx, cy; client_origin(t, &cx, &cy);
     queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)((((pt.y - cy) & 0xFFFF) << 16) | ((pt.x - cx) & 0xFFFF)), true);
     if (msg == WM_MOUSEMOVE) track_motion();
@@ -2209,7 +2242,34 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
         if (ht == -1 /* HTTRANSPARENT */) {
             if (tt_is_child(w)) {
+                /* Check lower visible siblings under the same parent before falling back to parent (win.c:10785). */
+                LONG pox = 0, poy = 0;
+                bool have_po = false;
                 tt_window *p = tt_window_get(w->parent);
+                if (p) { client_origin(p, &pox, &poy); have_po = true; }
+                else if (w->parent) {
+                    LONG wox, woy; client_origin(w, &wox, &woy);
+                    pox = wox - w->client.left - w->rect.left;
+                    poy = woy - w->client.top - w->rect.top;
+                    have_po = true;
+                }
+                if (have_po && w->parent) {
+                    POINT pcp = { m->pt.x - pox, m->pt.y - poy };
+                    tt_window *sib = topmost_child(w->parent, [&](tt_window *c) {
+                        return c != w && c->visible && z_above(w, c) && on_window(c, pcp);
+                    });
+                    if (sib) {
+                        tt_window *tgt = deepest_child(sib, m->pt);
+                        if (tgt->thread && w->thread && tgt->thread != w->thread) {
+                            retarget(m, tgt);
+                            queue_input(tgt->thread, tgt->hwnd, m->message, m->wParam, m->lParam, true, 0, input_src);
+                            return false;
+                        }
+                        w = tgt;
+                        retarget(m, w);
+                        continue;
+                    }
+                }
                 if (!p) return false;
                 w = p;
                 continue;
@@ -2217,7 +2277,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             /* Top-level HTTRANSPARENT passes through to a visible window behind it on the same or attached input queue. */
             tt_window *next = topmost_child(NULL, [&](tt_window *c) {
                 if (c == w || !c->visible || c->minimized || !z_above(w, c) || !on_window(c, m->pt)) return false;
-                if ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (c->lw_state == 1 && (c->lw_flags & 2) && c->lw_alpha == 0))) return false;
+                if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (c->lw_state == 1 && (c->lw_flags & 2) && c->lw_alpha == 0)))) return false;
                 return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
             });
             if (!next) return false;
@@ -2613,6 +2673,11 @@ static bool thread_has_queue(DWORD tid)
     return found;
 }
 extern "C" void tt_user32_on_attach_input(DWORD from, DWORD to, bool attach);
+static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach);
+BOOL tt_user32::attach_thread_input_internal(DWORD from, DWORD to, BOOL attach)
+{
+    return tt_AttachThreadInput(from, to, attach);
+}
 static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
 {
     if (!from || !to || from == to) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

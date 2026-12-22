@@ -596,6 +596,12 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     while (live > peak && !__atomic_compare_exchange_n(&win_peak_count, &peak, live, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
     pthread_mutex_unlock(&win_lock);
 
+    /* Win11: creating a child of another thread's window attaches their input queues (win.c:847,879). */
+    if (tt_is_child_style(style) && parent) {
+        if (tt_window *pw = tt_window_get(parent); pw && pw->thread && pw->thread != me)
+            attach_thread_input_internal((DWORD)me->tid, (DWORD)pw->thread->tid, TRUE);
+    }
+
     if (!tt_is_child_style(style) && menu) tt_menu_window_attach(w->hwnd, menu);
     w->in_create = true;
     { extern void tt_scroll_forget(HWND); tt_scroll_forget(w->hwnd); }   /* clear stale state; DefWindowProc(WM_NCCREATE) initializes WS_*SCROLL */
@@ -908,17 +914,32 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
         pixman_region32_init_rect(&c, vis.left, vis.top, (unsigned)(vis.right - vis.left), (unsigned)(vis.bottom - vis.top));
     else
         pixman_region32_init(&c);
+    auto clip_erase_region = [&](pixman_region32_t *reg) {
+        if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */)) return;
+        for (tt_window *k : visible_children(w)) {
+            int kw = k->rect.right - k->rect.left, kh = k->rect.bottom - k->rect.top;
+            if (kw <= 0 || kh <= 0) continue;
+            pixman_region32_t kr;
+            pixman_region32_init_rect(&kr, k->rect.left, k->rect.top, (unsigned)kw, (unsigned)kh);
+            pixman_region32_subtract(reg, reg, &kr);
+            pixman_region32_fini(&kr);
+        }
+    };
     if (r) {
         if (tt_is_child(w)) {
             pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
             if (pixman_region32_not_empty(&c)) {
                 pixman_region32_union(w->update, w->update, &c);
-                if (erase) w->erase_pending = true;
+                if (erase) {
+                    clip_erase_region(&c);
+                    if (pixman_region32_not_empty(&c)) w->erase_pending = true;
+                }
             }
         } else {
             pixman_region32_union(w->update, w->update, (pixman_region32_t *)r);
             if (erase && pixman_region32_not_empty(&c)) {
                 pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
+                clip_erase_region(&c);
                 if (pixman_region32_not_empty(&c)) w->erase_pending = true;
             }
         }
@@ -926,7 +947,10 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
         w->update_full = true;
         if (pixman_region32_not_empty(&c)) {
             pixman_region32_union(w->update, w->update, &c);
-            if (erase) w->erase_pending = true;
+            if (erase) {
+                clip_erase_region(&c);
+                if (pixman_region32_not_empty(&c)) w->erase_pending = true;
+            }
         }
     }
     pixman_region32_fini(&c);
@@ -1855,6 +1879,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
     if ((want_min && was && was_min) || (want_max && was && was_max))
         return 0x18;
+    if (want_min && !was_min && !tt_is_child(w) && focus_within(h)) {
+        tt_SetFocus(NULL);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    }
 
     bool new_min = false, new_max = false;
     if (want_min) {
@@ -2212,7 +2240,12 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         tt_set_last_error(5023 /* ERROR_INVALID_STATE */); return NULL;
     }
     bool was_vis = w->visible;
-    if (was_vis) {
+    bool top_to_child_vis = was_vis && !w->parent && new_parent && !to_msg;
+    if (top_to_child_vis) {
+        show_window(h, SW_HIDE, false, nullptr, false);
+        w = tt_window_get(h);
+        if (!w || w->destroyed) return NULL;
+    } else if (was_vis) {
         if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
         else send_message(h, WM_SHOWWINDOW, FALSE, 0);
         w = tt_window_get(h);
@@ -2276,7 +2309,9 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
         }
     }
     set_window_pos_internal(h, (HWND)0 /* HWND_TOP */, (int)rx, (int)ry, 0, 0, SWP_NOSIZE, changed);
-    if (was_vis && (w = tt_window_get(h)) && !w->destroyed) {
+    if (top_to_child_vis && (w = tt_window_get(h)) && !w->destroyed) {
+        show_window(h, 5 /* SW_SHOW */, false, nullptr, false);
+    } else if (was_vis && (w = tt_window_get(h)) && !w->destroyed) {
         if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_SHOWWINDOW, TRUE, 0);
         else send_message(h, WM_SHOWWINDOW, TRUE, 0);
     }

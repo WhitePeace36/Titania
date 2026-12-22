@@ -653,6 +653,7 @@ static LRESULT lbtext_run(tt_sent *s)
 /* the answer to another process's SEND / CALL, on the thread that ran it. It never waits for a sender that
  * does not read (M3: a full socket blocked the window's thread for good): the reply then goes to the
  * connection's thread, which sends it */
+enum { XC_SCROLL_SET = 100, XC_SCROLL_SHOW = 101, XC_SCROLL_ENABLE = 102, XC_PRINTWINDOW = 103 };
 static LRESULT xc_run(tt_sent *s);
 void tt_user32::xm_answer(tt_sent *s)
 {
@@ -661,6 +662,7 @@ void tt_user32::xm_answer(tt_sent *s)
     r.result = (uint64_t)(int64_t)s->result;
     std::vector<uint8_t> out;
     if (s->run != xc_run) xm_reply_data(s, s->xkind, s->xcap, &out, &r.flags);
+    else if (s->msg == XC_PRINTWINDOW && s->xbuf && s->arg[0]) put(out, s->xbuf, (size_t)s->arg[0]);
     free(s->xbuf); s->xbuf = NULL;
     if (tt_xm_send(s->xsock - 1, &r, out.data(), out.size(), true) >= 0) return;   /* sent, or a sender that is gone: nothing to tell */
     uint8_t *p = (uint8_t *)malloc(sizeof r + out.size());
@@ -693,7 +695,45 @@ static bool xm_run_wait(tt_window *w, tt_sent *s, int sock)
 extern "C" bool tt_scrollbar_xquery(HWND h, uint32_t kind, uint32_t bar_or_obj, uint32_t fmask, void *out_buf, size_t *out_len, DWORD *err);
 extern "C" LRESULT tt_scrollbar_xcall(HWND h, uint32_t op, uint32_t wp, uint32_t lp, uint64_t a0, uint64_t a1);
 extern "C" const char *tt_lookup_real_class(HWND h);
-enum { XC_SCROLL_SET = 100, XC_SCROLL_SHOW = 101, XC_SCROLL_ENABLE = 102 };
+struct xm_print_hdr { int32_t w, h; };
+static_assert(sizeof(xm_print_hdr) == 8, "xm_print_hdr layout");
+
+bool tt_user32::xproc_print_window(HWND h, HDC dc, UINT flags)
+{
+    tt_xm_hdr req = {}, rep = {};
+    req.op = XM_CALL; req.msg = XC_PRINTWINDOW; req.wp = flags;
+    std::vector<uint8_t> buf;
+    if (!xm_call(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
+    if (!rep.result) return false;
+    if (buf.size() >= sizeof(xm_print_hdr)) {
+        xm_print_hdr hdr = {};
+        memcpy(&hdr, buf.data(), sizeof hdr);
+        if (hdr.w > 0 && hdr.h > 0) {
+            uint64_t bytes = (uint64_t)(uint32_t)hdr.w * (uint32_t)hdr.h * 4u;
+            if (bytes <= buf.size() - sizeof hdr) {
+                struct { DWORD sz; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xppm, yppm; DWORD used, imp; } bmi = {
+                    40u, hdr.w, -hdr.h, 1, 32, 0, (DWORD)bytes, 0, 0, 0, 0
+                };
+                typedef int (WINAPI *sditd_t)(HDC, int, int, DWORD, DWORD, int, int, UINT, UINT, const void *, const void *, UINT);
+                if (auto pSditd = (sditd_t)tt_builtin_lookup("gdi32", "SetDIBitsToDevice"))
+                    pSditd(dc, 0, 0, (DWORD)hdr.w, (DWORD)hdr.h, 0, 0, 0, (UINT)hdr.h, buf.data() + sizeof hdr, &bmi, 0 /* DIB_RGB_COLORS */);
+            }
+        }
+    }
+    return true;
+}
+
+bool tt_user32::xproc_get_placement(HWND h, xm_placement *out)
+{
+    if (!out) return false;
+    tt_xm_hdr req = {}, rep = {};
+    req.op = XM_QUERY; req.msg = 4;
+    std::vector<uint8_t> buf;
+    if (!xm_call(h, &req, NULL, 0, &rep, &buf, 0, XM_NO_TIMEOUT)) return false;
+    if (buf.size() < sizeof *out) return false;
+    memcpy(out, buf.data(), sizeof *out);
+    return true;
+}
 
 extern "C" bool tt_xproc_real_class(HWND h, char *out, size_t cap)
 {
@@ -741,6 +781,57 @@ static LRESULT xc_run(tt_sent *s)
     case XC_SETFOCUS: return (LRESULT)tt_SetFocus(s->hwnd);
     case XC_SCROLL_SET: case XC_SCROLL_SHOW: case XC_SCROLL_ENABLE:
         return tt_scrollbar_xcall(s->hwnd, (uint32_t)(s->msg - XC_SCROLL_SET + 1), (uint32_t)s->w, (uint32_t)s->l, s->arg[0], s->arg[1]);
+    case XC_PRINTWINDOW: {
+        tt_window *w = tt_window_get(s->hwnd);
+        if (!w || w->destroyed) return FALSE;
+        UINT flags = (UINT)s->w;
+        bool client_only = (flags & 1u /* PW_CLIENTONLY */) != 0;
+        int rw = client_only ? (w->client.right - w->client.left) : (w->rect.right - w->rect.left);
+        int rh = client_only ? (w->client.bottom - w->client.top) : (w->rect.bottom - w->rect.top);
+        if (rw < 0) rw = 0;
+        if (rh < 0) rh = 0;
+        uint64_t pix_bytes = (uint64_t)(uint32_t)rw * (uint32_t)rh * 4u;
+        if (pix_bytes > (48u << 20)) return FALSE;
+        typedef HDC (WINAPI *ccdc_t)(HDC);
+        typedef BOOL (WINAPI *ddc_t)(HDC);
+        typedef HANDLE (WINAPI *cdibs_t)(HDC, const void *, UINT, void **, HANDLE, DWORD);
+        typedef HANDLE (WINAPI *so_t)(HDC, HANDLE);
+        typedef BOOL (WINAPI *do_t)(HANDLE);
+        typedef BOOL (WINAPI *pw_t)(HWND, HDC, UINT);
+        auto pCcdc = (ccdc_t)tt_builtin_lookup("gdi32", "CreateCompatibleDC");
+        auto pDdc = (ddc_t)tt_builtin_lookup("gdi32", "DeleteDC");
+        auto pCdibs = (cdibs_t)tt_builtin_lookup("gdi32", "CreateDIBSection");
+        auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
+        auto pDo = (do_t)tt_builtin_lookup("gdi32", "DeleteObject");
+        auto pPw = (pw_t)tt_builtin_lookup("user32", "PrintWindow");
+        if (!pCcdc || !pDdc || !pCdibs || !pSo || !pDo || !pPw) return FALSE;
+        HDC mdc = pCcdc(NULL);
+        if (!mdc) return FALSE;
+        int bw = rw > 0 ? rw : 1, bh = rh > 0 ? rh : 1;
+        struct { DWORD sz; LONG w, h; WORD planes, bpp; DWORD comp, img; LONG xppm, yppm; DWORD used, imp; } bmi = {
+            40u, bw, -bh, 1, 32, 0, (DWORD)((uint64_t)bw * (uint64_t)bh * 4u), 0, 0, 0, 0
+        };
+        void *bits = nullptr;
+        HANDLE bmp = pCdibs(mdc, &bmi, 0 /* DIB_RGB_COLORS */, &bits, NULL, 0);
+        if (!bmp || !bits) { if (bmp) pDo(bmp); pDdc(mdc); return FALSE; }
+        HANDLE old = pSo(mdc, bmp);
+        BOOL ok = pPw(s->hwnd, mdc, flags);
+        if (ok && rw > 0 && rh > 0) {
+            size_t total = sizeof(xm_print_hdr) + (size_t)pix_bytes;
+            uint8_t *buf = (uint8_t *)malloc(total);
+            if (buf) {
+                xm_print_hdr hdr = { rw, rh };
+                memcpy(buf, &hdr, sizeof hdr);
+                memcpy(buf + sizeof hdr, bits, (size_t)pix_bytes);
+                s->xbuf = buf;
+                s->arg[0] = total;
+            }
+        }
+        pSo(mdc, old);
+        pDo(bmp);
+        pDdc(mdc);
+        return ok;
+    }
     }
     return 0;
 }
@@ -784,6 +875,12 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
         }
         if (q->msg == 3) {
             if (const char *rc = tt_lookup_real_class(h)) put(*out, rc, strlen(rc));
+            return;
+        }
+        if (q->msg == 4) {
+            xm_placement xp = {};
+            if (!placement_local_query(h, &xp)) { r->status = ERROR_INVALID_WINDOW_HANDLE; return; }
+            put(*out, &xp, sizeof xp);
             return;
         }
         pthread_mutex_lock(&win_lock);
@@ -871,7 +968,7 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             if (n) break;
             if (q->msg == XC_CHILD_ADD || q->msg == XC_CHILD_REMOVE) { xchild_note(h, (HWND)(uintptr_t)q->wp, q->msg == XC_CHILD_ADD); return; }
             if ((q->msg < XC_SETPARENT || q->msg > XC_SETLONG) && q->msg != XC_SETFOCUS &&
-                (q->msg < XC_SCROLL_SET || q->msg > XC_SCROLL_ENABLE)) break;
+                (q->msg < XC_SCROLL_SET || q->msg > XC_PRINTWINDOW)) break;
             /* SetFocus on our window only from the process it is embedded in (their input is shared) */
             if (q->msg == XC_SETFOCUS) {
                 HWND root = embed_root(w);

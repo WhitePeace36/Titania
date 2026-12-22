@@ -1719,7 +1719,8 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
     UINT msg = m->message;
     WPARAM wp = m->wParam;
     LPARAM lp = m->lParam;
-    if (__builtin_expect((msg == WM_TIMER || msg == 0x0118 /* WM_SYSTIMER */) && lp, 0)) return dispatch_timer_slow(m);
+    if (__builtin_expect((msg == WM_TIMER || (msg == 0x0118 /* WM_SYSTIMER */ && lp == (LPARAM)(uintptr_t)tme_hover_timer_proc)) && lp, 0))
+        return dispatch_timer_slow(m);
     HWND hwnd = m->hwnd;
     tt_window *w = tt_window_get(hwnd);
     if (!w) { if (hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }

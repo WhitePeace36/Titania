@@ -203,6 +203,8 @@ struct tt_msgq {
     struct tt_paint_dirty *paint_dirty;
     int timer_count;
     HWND active_hwnd;          /* per-thread active window (GetActiveWindow / SetActiveWindow, distinct from global foreground) */
+    uint32_t fg_gen;           /* monotonic generation for async cross-thread activate/deactivate cancellation */
+    uint32_t fg_deact_pending; /* 1 when an async cross-thread deactivation is queued on this thread */
     tt_sent *sent, *sent_tail;  /* in the order sent (the tail: appending does not walk the list) */
     int wev_n;                 /* SENT_WINEVENTs among them (capped: wev_queue) */
     tt_sent *wev_loc;          /* the last LOCATIONCHANGE queued, while it waits (coalescing) */
@@ -643,6 +645,18 @@ void frame_insets(const tt_window *w, RECT *ins);
 enum pe_defproc_id { PE_DEFWND_A, PE_DEFWND_W, PE_DEFDLG_A, PE_DEFDLG_W };
 WNDPROC pe_defproc(int id, WNDPROC fallback);
 WNDPROC host_proc_out(WNDPROC p);
+struct xm_placement {
+    uint32_t length, flags, showCmd;
+    int32_t min_x, min_y, max_x, max_y;
+    int32_t norm_l, norm_t, norm_r, norm_b;
+};
+static_assert(sizeof(xm_placement) == 44, "one layout for 32- and 64-bit processes");
+bool placement_local_query(HWND h, xm_placement *out);
+bool xproc_get_placement(HWND h, xm_placement *out);
+BOOL attach_thread_input_internal(DWORD from, DWORD to, BOOL attach);
+HANDLE load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT flags);
+void WINAPI tme_hover_timer_proc(HWND h, UINT, UINT_PTR, DWORD);
+bool xproc_print_window(HWND h, HDC dc, UINT flags);
 } // namespace tt_user32
 using namespace tt_user32;
 void tt_user_on_focus_keys(tt_window *w, const uint32_t *evdev, size_t n);   /* keys held at wl_keyboard.enter (user32_events.cpp) */

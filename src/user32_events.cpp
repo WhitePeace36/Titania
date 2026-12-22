@@ -554,7 +554,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_WINDOWPOSCHANGING: {
         if (w && lp && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
             WINDOWPOS *pos = (WINDOWPOS *)lp;
-            if (!(pos->flags & SWP_NOSIZE) && !w->minimized && !w->message_only &&
+            if (!(pos->flags & SWP_NOSIZE) && !w->message_only &&
                 ((w->style & WS_THICKFRAME) || !(w->style & (WS_POPUP | WS_CHILD)))) {
                 LONG min_x = 0, min_y = 0;
                 if (w->style & (WS_DLGFRAME | WS_BORDER)) {
@@ -580,7 +580,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
                 MINMAXINFO mmi = { { 0, 0 }, { maxr.right - maxr.left, maxr.bottom - maxr.top }, { maxr.left, maxr.top }, { min_x, min_y },
                                    { tt_GetSystemMetrics(59 /* SM_CXMAXTRACK */), tt_GetSystemMetrics(60 /* SM_CYMAXTRACK */) } };
                 send_message(h, WM_GETMINMAXINFO, 0, (LPARAM)&mmi);
-                if (tt_window_get(h) && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
+                if (tt_window *w2 = tt_window_get(h); w2 && !w2->minimized && tt_mem_writable((void *)lp, sizeof(WINDOWPOS))) {
                     if (pos->cx > mmi.ptMaxTrackSize.x) pos->cx = mmi.ptMaxTrackSize.x;
                     if (pos->cy > mmi.ptMaxTrackSize.y) pos->cy = mmi.ptMaxTrackSize.y;
                     if (pos->cx < mmi.ptMinTrackSize.x) pos->cx = mmi.ptMinTrackSize.x;

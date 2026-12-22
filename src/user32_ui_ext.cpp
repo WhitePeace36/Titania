@@ -1628,11 +1628,7 @@ static WINAPI BOOL tt_KillSystemTimer(HWND hWnd, UINT_PTR nIDEvent)
 
 static WINAPI HANDLE tt_LoadKeyboardLayoutEx(HANDLE hkl, LPCWSTR pwszKLID, UINT Flags)
 {
-    (void)hkl;
-    typedef HANDLE (WINAPI *lkl_t)(LPCWSTR, UINT);
-    static void *slot_;
-    auto fn = u_fn<lkl_t>(&slot_, "user32", "LoadKeyboardLayoutW");
-    return fn ? fn(pwszKLID, Flags) : nullptr;
+    return tt_user32::load_keyboard_layout_ex_impl(hkl, pwszKLID, Flags);
 }
 
 static WINAPI void tt_LoadLocalFonts(void) {}

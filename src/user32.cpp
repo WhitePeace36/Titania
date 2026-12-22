@@ -1618,10 +1618,12 @@ bool tt_user32::sync_backend(tt_window *w)
     if (fs != w->fullscreen || (fs && mon != w->fs_monitor)) {
         RECT old_client = w->client;
         w->fullscreen = fs; w->fs_monitor = mon;
-        update_client(w, true, true, &w->rect, &old_client, nullptr);
-        if (memcmp(&old_client, &w->client, sizeof old_client) != 0) {
-            w->frame_dirty = true;
-            client_changed = true;
+        if (w->style & (WS_CAPTION | WS_THICKFRAME | WS_BORDER | WS_DLGFRAME)) {
+            update_client(w, true, true, &w->rect, &old_client, nullptr);
+            if (memcmp(&old_client, &w->client, sizeof old_client) != 0) {
+                w->frame_dirty = true;
+                client_changed = true;
+            }
         }
         w->fs_pending = true;
         w->fs_req = tt_wl_set_fullscreen(w->wl, fs, mon);

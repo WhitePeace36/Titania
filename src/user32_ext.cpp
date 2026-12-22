@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+namespace tt_user32 { bool xproc_print_window(HWND h, HDC dc, UINT flags); }
+
 #ifndef IS_INTRESOURCE
 #define IS_INTRESOURCE(p) (((ULONG_PTR)(p) >> 16) == 0)
 #endif
@@ -276,7 +278,14 @@ void tt_layered_compose(tt_window *w)
 void tt_layered_exstyle(tt_window *w, DWORD old_ex)
 {
     if (!((old_ex ^ w->exstyle) & WS_EX_LAYERED_)) return;
-    if (!(w->exstyle & WS_EX_LAYERED_)) { w->lw_state = 0; w->lw_alpha = 0; w->lw_flags = 0; w->lw_key = 0; }   /* the attributes start over */
+    if (!(w->exstyle & WS_EX_LAYERED_)) {
+        /* Win11: removing WS_EX_LAYERED resets attributes (GetLayeredWindowAttributes fails),
+         * while alpha==0 click-through persists until SetWindowPos/SWP_FRAMECHANGED (input.c:4579). */
+        bool zero_alpha = w->lw_state == 1 && (w->lw_flags & LWA_ALPHA_) && w->lw_alpha == 0;
+        w->lw_state = 0; w->lw_alpha = 0; w->lw_flags = zero_alpha ? 0x80u : 0u; w->lw_key = 0;
+    } else {
+        w->lw_flags &= (LWA_ALPHA_ | LWA_COLORKEY_);
+    }
     tt_layered_compose(w);
 }
 static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, DWORD flags)
@@ -305,7 +314,7 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
     if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (key) *key = w->lw_key;
     if (alpha) *alpha = w->lw_alpha;
-    if (flags) *flags = w->lw_flags;
+    if (flags) *flags = w->lw_flags & (LWA_ALPHA_ | LWA_COLORKEY_);
     return TRUE;
 }
 /* UpdateLayeredWindow(Indirect): move/resize as asked, then the source bitmap becomes the window's content
@@ -492,9 +501,8 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
     if ((flags & 2u /* PW_RENDERFULLCONTENT */) && (dctype == 4 /* OBJ_METADC */ || dctype == 12 /* OBJ_ENHMETADC */))
         return FALSE;
     if (!w) {
-        /* Cross-process window: send WM_PAINT to refresh, return TRUE */
-        u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
-        return TRUE;
+        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        return tt_user32::xproc_print_window(h, dc, flags) ? TRUE : FALSE;
     }
     bool client_only = (flags & 1u /* PW_CLIENTONLY */) != 0;
     bool vis = u32<isvis_t>("IsWindowVisible")(h) != 0;

@@ -405,6 +405,7 @@ HWND next_group(HWND dlg, HWND ctl, bool prev)
 }
 UINT dlgcode(HWND h, const MSG *m) { return (UINT)send(h, WM_GETDLGCODE_, m ? m->wParam : 0, (LPARAM)m); }
 UINT find_default(HWND dlg);
+void show_dialog(HWND h);
 /* focus a control the way the dialog manager does: edits get their text selected, pushbuttons get BS_DEFPUSHBUTTON */
 void focus_control(HWND dlg, HWND ctl)
 {
@@ -415,9 +416,12 @@ void focus_control(HWND dlg, HWND ctl)
     set_focus(ctl);
     if (!is_window(dlg) || !is_window(ctl)) return;
     tcode = dlgcode(ctl, nullptr);
-    if (old_focus && old_focus != ctl && is_child(dlg, old_focus) && (style_of(old_focus) & 0xF) == 1 /* BS_DEFPUSHBUTTON */ &&
-        (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
-        send(old_focus, 0x00F4 /* BM_SETSTYLE */, 0 /* BS_PUSHBUTTON */, TRUE);
+    if (old_focus && is_child(dlg, old_focus)) {
+        if (old_focus != ctl && (style_of(old_focus) & 0xF) == 1 /* BS_DEFPUSHBUTTON */ &&
+            (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
+            send(old_focus, 0x00F4 /* BM_SETSTYLE */, 0 /* BS_PUSHBUTTON */, TRUE);
+        dlgcode(dlg, nullptr);
+    }
     DWORD def = (DWORD)send(dlg, DM_GETDEFID, 0, 0);
     UINT def_id = (HIWORD_(def) == DC_HASDEFID) ? LOWORD_(def) : 0;
     if (!def_id) {
@@ -515,6 +519,8 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         if (f) {
             if (dlgcode(f, nullptr) & DLGC_HASSETSEL) send(f, 0x00B1 /* EM_SETSEL */, 0, 0x7fffffff);
             set_focus(f);
+        } else {
+            dlgcode(h, nullptr);
         }
         return 0;
     }
@@ -754,11 +760,29 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         return bail();
     }
     if (show && !modal && !d->ended) {
-        show_window(h, 5 /* SW_SHOW */);
+        show_dialog(h);
         if (!d->dead && is_window(h)) tt_ux_dialog_erase(h);
     }
     if (d->dead || !is_window(h)) return bail();
     return h;
+}
+
+void show_dialog(HWND h)
+{
+    if (style_of(h) & WS_CHILD_) { show_window(h, 5 /* SW_SHOW */); return; }
+    send(h, WM_SHOWWINDOW_, TRUE, 0);
+    if (!is_window(h)) return;
+    FN("user32", HWND (WINAPI *)(HWND), SetActiveWindow);
+    FN("user32", BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT), SetWindowPos);
+    FN("user32", LONG_PTR (WINAPI *)(HWND, int), GetWindowLongPtrW);
+    DWORD ex = GetWindowLongPtrW_ ? (DWORD)GetWindowLongPtrW_(h, -20 /* GWL_EXSTYLE */) : 0;
+    if (SetActiveWindow_ && !(style_of(h) & WS_DISABLED_) && !(ex & 0x08000000u /* WS_EX_NOACTIVATE */))
+        SetActiveWindow_(h);
+    if (!is_window(h)) return;
+    if (SetWindowPos_)
+        SetWindowPos_(h, nullptr, 0, 0, 0, 0, 0x0040 /* SWP_SHOWWINDOW */ | 0x0010 /* SWP_NOACTIVATE */ | 0x0001 /* SWP_NOSIZE */ | 0x0002 /* SWP_NOMOVE */);
+    else
+        show_window(h, 5 /* SW_SHOW */);
 }
 
 INT_PTR modal_loop(HWND h, HWND owner)
@@ -790,7 +814,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     while (!d->dead && is_window(h) && !d->ended) {
         MSG m;
         if (!PeekMessageW_(&m, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
-            if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); continue; }
+            if (!shown && !d->ended && is_window(h)) { shown = true; show_dialog(h); continue; }
             if (!idle_sent && idle_owner && !(style_of(h) & DS_NOIDLEMSG)) { idle_sent = true; send(idle_owner, WM_ENTERIDLE_, 0 /* MSGF_DIALOGBOX */, (LPARAM)h); }
             if (d->dead || !is_window(h) || d->ended) break;
             WaitMessage_();
@@ -805,7 +829,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
         if (!shown && (m.message == 0x000Fu /* WM_PAINT */ || m.message == 0x0113u /* WM_TIMER */) &&
             !d->dead && !d->ended && is_window(h)) {
             shown = true;
-            show_window(h, 5 /* SW_SHOW */);
+            show_dialog(h);
         }
         if (!IsDialogMessageW_(h, &m)) { TranslateMessage_(&m); DispatchMessageW_(&m); }
     }

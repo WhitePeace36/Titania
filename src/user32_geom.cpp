@@ -703,7 +703,7 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
         /* a top-level window this call showed gets its frame and background drawn now, before WM_WINDOWPOSCHANGED (Windows; a
          * child paints later); SWP_FRAMECHANGED on a visible window also erases before WM_WINDOWPOSCHANGED */
         if (w->visible && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | SWP_NOREDRAW))) {
-            if (!was_visible && !tt_is_child(w) && !(orig_flags & 0x1800)) {
+            if (!was_visible && !tt_is_child(w) && !(orig_flags & 0x1800) && shown_on_screen(w)) {
                 erase_now(h);
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             } else if ((flags & SWP_FRAMECHANGED) && !resized && was_visible && shown_on_screen(w)) {
@@ -800,6 +800,7 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
     } else if (moved && !resized && w->visible) {
         clip_update_tree(w);
     }
+    if (frame_changed || (flags & SWP_SHOWWINDOW)) w->lw_flags &= (uint8_t)~0x80u;
     if (resized || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
         w->needs_ncpaint = true;
         if (!(flags & SWP_NOREDRAW) && !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2))
@@ -889,12 +890,122 @@ static inline void set_thread_active(tt_window *w, HWND val)
 }
 static HWND bg_focus_swap_queue(DWORD tid, HWND nh);
 static void embed_capture_note(HWND o);
+extern bool tt_post_thread_call(tt_thread *t, void (*fn)(void *), void *arg);
+static HWND pending_fg_hwnd;   /* cross-thread SetForegroundWindow target waiting for its thread to pump */
+
+struct async_fg_ctx {
+    HWND hwnd;
+    uint32_t gen;
+    DWORD other_tid;
+    bool activate;
+    bool send_app;
+};
+
+static void async_fg_run(void *arg)
+{
+    async_fg_ctx *ctx = (async_fg_ctx *)arg;
+    if (!ctx) return;
+    HWND h = ctx->hwnd;
+    uint32_t gen = ctx->gen;
+    DWORD other_tid = ctx->other_tid;
+    bool act = ctx->activate;
+    bool send_app = ctx->send_app;
+    free(ctx);
+
+    tt_thread *me = tt_ensure_thread();
+    struct tt_msgq *mq = my_queue();
+    if (!mq || mq == &dead_queue) return;
+    if (gen && __atomic_load_n(&mq->fg_gen, __ATOMIC_ACQUIRE) != gen) return;
+
+    tt_window *w = tt_window_get(h);
+    if (!act) {
+        __atomic_store_n(&mq->fg_deact_pending, 0u, __ATOMIC_RELEASE);
+        HWND cur_a = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
+        if (cur_a == h) set_thread_active(w, NULL);
+        HWND old_f = bg_focus_swap_queue((DWORD)me->tid, NULL);
+        if (w && !w->destroyed) {
+            w->flash_state = 0;
+            send_notify(h, WM_NCACTIVATE, FALSE, 0);
+            w = tt_window_get(h);
+            if (w && !w->destroyed)
+                send_notify(h, WM_ACTIVATE, w->minimized ? 0x10000 : 0 /* WA_INACTIVE */, 0);
+            w = tt_window_get(h);
+            if (w && !w->destroyed)
+                send_notify(h, WM_ACTIVATEAPP, FALSE, (LPARAM)other_tid);
+        }
+        if (old_f) {
+            if (tt_window *fw = tt_window_get(old_f); fw && !fw->destroyed)
+                send_notify(old_f, WM_KILLFOCUS, 0, 0);
+            tt_imm_focus_changed(old_f, NULL);
+        }
+        return;
+    }
+
+    /* Async cross-thread activation */
+    HWND exp_pfg = h;
+    __atomic_compare_exchange_n(&pending_fg_hwnd, &exp_pfg, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (!w || w->destroyed || w->thread != me) return;
+
+    HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    if (!cur_fg || cur_fg == h || (tt_window_get(cur_fg) && tt_window_get(cur_fg)->thread == me)) {
+        /* Target thread takes (or already holds) foreground: run normal activate_change. */
+        if (send_app && !cur_fg) {
+            activate_change(w);
+        } else if (cur_fg != h) {
+            activate_change(w);
+        } else {
+            /* Already fg, ensure local active/focus consistent. */
+            set_thread_active(w, h);
+        }
+    } else {
+        /* Foreground was stolen again before we pumped (SET_1 | STEAL_2): still deliver
+         * our activation sequence locally so the queued deactivation right behind it pairs up. */
+        set_thread_active(w, h);
+        if (send_app) send_notify(h, WM_ACTIVATEAPP, TRUE, (LPARAM)other_tid);
+        w = tt_window_get(h);
+        if (!w || w->destroyed) return;
+        send_notify(h, WM_NCACTIVATE, TRUE, 0);
+        w = tt_window_get(h);
+        if (!w || w->destroyed) return;
+        send_notify(h, WM_ACTIVATE, (w->minimized ? 0x10000u : 0u) | 1u, 0);
+        w = tt_window_get(h);
+        if (w && !w->destroyed && !w->minimized && !w->message_only) {
+            bg_focus_swap_queue((DWORD)me->tid, h);
+            send_notify(h, WM_SETFOCUS, 0, 0);
+        }
+    }
+}
+
+static void queue_async_fg(tt_window *target, bool activate, bool send_app, DWORD other_tid, bool bump_gen)
+{
+    if (!target || target->destroyed || !target->thread) return;
+    queue_ref qr(target->thread);
+    if (qr.q == &dead_queue) return;
+    uint32_t gen = 0;
+    if (bump_gen) {
+        gen = __atomic_add_fetch(&qr.q->fg_gen, 1u, __ATOMIC_ACQ_REL);
+        if (gen == 0) gen = __atomic_add_fetch(&qr.q->fg_gen, 1u, __ATOMIC_ACQ_REL);
+    } else {
+        gen = __atomic_load_n(&qr.q->fg_gen, __ATOMIC_ACQUIRE);
+    }
+    if (!activate) __atomic_store_n(&qr.q->fg_deact_pending, 1u, __ATOMIC_RELEASE);
+    async_fg_ctx *ctx = (async_fg_ctx *)malloc(sizeof *ctx);
+    if (!ctx) return;
+    *ctx = { target->hwnd, bump_gen ? gen : 0u, other_tid, activate, send_app };
+    if (!tt_post_thread_call(target->thread, async_fg_run, ctx)) free(ctx);
+}
+
 /* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
 void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
     HWND nh = nw ? nw->hwnd : NULL;
-    if (nw && nw->thread == tt_ensure_thread()) {
-        if (struct tt_msgq *mq = my_queue()) process_sent(mq);
+    tt_thread *me = tt_ensure_thread();
+    if (nw && nw->thread == me) {
+        if (struct tt_msgq *mq = my_queue()) {
+            __atomic_add_fetch(&mq->fg_gen, 1u, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&mq->fg_deact_pending, 0u, __ATOMIC_RELEASE);
+            process_sent(mq);
+        }
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed) return;
     }
@@ -928,10 +1039,12 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
     pw = prev ? tt_window_get(prev) : nullptr;
     if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != prev) return;
 
-    /* Win11 sends WM_NCACTIVATE(FALSE) + WM_ACTIVATE(WA_INACTIVE) while GetForegroundWindow()
-     * is still prev, then updates foreground to nw before WM_ACTIVATEAPP(FALSE) + WM_KILLFOCUS. */
+    /* Cross-thread foreground steal (win.c:4160,11506-11635): defer previous thread's deactivation
+     * so its queue keeps GetActiveWindow()/GetFocus() until it pumps messages, and deliver
+     * WM_NCACTIVATE/WM_ACTIVATE/WM_ACTIVATEAPP(0)/WM_KILLFOCUS asynchronously on that thread. */
     bool had_prev = (pw && !pw->destroyed);
-    if (had_prev) {
+    bool async_deact_prev = had_prev && nw && !same_q && pw->thread && pw->thread != me && !pw->destroying;
+    if (had_prev && !async_deact_prev) {
         pw->flash_state = 0;
         set_thread_active(pw, NULL);
         if (!pw->destroying || pw->thread != tt_current()) {
@@ -948,60 +1061,103 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
     }
+    HWND stolen_pending_fg = NULL;
+    if (nw) {
+        HWND pfg = __atomic_exchange_n(&pending_fg_hwnd, (HWND)NULL, __ATOMIC_ACQ_REL);
+        if (pfg && pfg != nh) {
+            if (tt_window *pfw = tt_window_get(pfg); pfw && !pfw->destroyed && pfw->thread && pfw->thread != nw->thread)
+                stolen_pending_fg = pfg;
+        }
+    }
+    /* When stealing foreground across threads, preserve prev's focus in bg_focus_map until its
+     * async deactivation runs so prev's thread still observes GetFocus() == old_focus. */
+    if (async_deact_prev) {
+        HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (fh && focus_within(prev)) {
+            if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                bg_focus_swap_queue(prev_tid, fh);
+        }
+    }
+    HWND nw_prev_local_act = NULL;
+    if (nw && nw->thread == me) {
+        if (struct tt_msgq *mq = my_queue(); mq && mq != &dead_queue)
+            nw_prev_local_act = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
+    }
+    HWND nw_prev_bg_foc = (nw && nw->thread == me) ? bg_focus_swap_queue((DWORD)me->tid, NULL) : NULL;
     set_active(nw);
     if (nw) {
         set_thread_active(nw, nh);
-        if (nw->thread) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
+        if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);
     }
     if (!same_thread && nw) clip_cursor_reset();
 
-    pw = prev ? tt_window_get(prev) : nullptr;
-    if (pw && !pw->destroyed && !same_thread) {
-        if (!nw) {
-            send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)new_tid);
-        }
-        HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-        if (fh && (!nh || focus_within(prev))) {
-            if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                if (tt_window *fw = tt_window_get(fh); fw && !fw->destroyed) send_notify(fh, WM_KILLFOCUS, 0, 0);
-                tt_imm_focus_changed(fh, NULL);
+    if (async_deact_prev) {
+        if (tt_window *pw2 = tt_window_get(prev); pw2 && !pw2->destroyed)
+            queue_async_fg(pw2, false, true, new_tid, true);
+    } else {
+        pw = prev ? tt_window_get(prev) : nullptr;
+        if (pw && !pw->destroyed && !same_thread) {
+            if (!nw) {
+                send_notify(prev, WM_ACTIVATEAPP, FALSE, (LPARAM)new_tid);
+            }
+            HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+            if (fh && (!nh || focus_within(prev))) {
+                if (__atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    if (!__atomic_load_n(&desktop_fg, __ATOMIC_ACQUIRE) && !pw->destroying && !pw->minimized && !pw->visible)
+                        client_event(EVENT_OBJECT_FOCUS_, nullptr);
+                    if (tt_window *fw = tt_window_get(fh); fw && !fw->destroyed) send_notify(fh, WM_KILLFOCUS, 0, 0);
+                    tt_imm_focus_changed(fh, NULL);
+                }
             }
         }
+    }
+    if (stolen_pending_fg) {
+        if (tt_window *pfw = tt_window_get(stolen_pending_fg); pfw && !pfw->destroyed)
+            queue_async_fg(pfw, false, true, new_tid, false);
     }
 
     if (!nw) {
         HWND fh = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
         if (fh && __atomic_compare_exchange_n(&focus_hwnd, &fh, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            if (!__atomic_load_n(&desktop_fg, __ATOMIC_ACQUIRE) && pw && !pw->destroying && !pw->minimized && !pw->visible)
+                client_event(EVENT_OBJECT_FOCUS_, nullptr);
             if (tt_window *fw = tt_window_get(fh); fw && !fw->destroyed) send_notify(fh, WM_KILLFOCUS, 0, 0);
             tt_imm_focus_changed(fh, NULL);
         }
         return;
     }
+    /* Reclaiming foreground for our own already-active window (before async deactivation ran):
+     * restore focus_hwnd without re-sending WM_ACTIVATEAPP/WM_ACTIVATE (win.c:4162,11637). */
+    if (nw_prev_local_act == nh) {
+        if (nw_prev_bg_foc && tt_window_get(nw_prev_bg_foc))
+            __atomic_store_n(&focus_hwnd, nw_prev_bg_foc, __ATOMIC_RELEASE);
+        else if (!focus_within(nh) && !nw->minimized && !nw->message_only)
+            __atomic_store_n(&focus_hwnd, nh, __ATOMIC_RELEASE);
+        return;
+    }
     nw = tt_window_get(nh);
     if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
-    if (!nw->parent && !tt_is_child(nw) && !nw->message_only && nw->owner) {
-        if (tt_window *ow = tt_window_get(nw->owner); ow && !ow->destroyed && ow != nw && ow->visible) {
-            WINDOWPOS nwp = { nw->hwnd, NULL, nw->rect.left, nw->rect.top,
-                              nw->rect.right - nw->rect.left, nw->rect.bottom - nw->rect.top,
-                              SWP_NOMOVE | SWP_NOSIZE };
-            if (!nw->thread || nw->thread == tt_ensure_thread()) call_wndproc(nw, WM_WINDOWPOSCHANGING, 0, (LPARAM)&nwp);
-            else send_message(nw->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&nwp);
-            nw = tt_window_get(nh);
-            if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
-            ow = nw->owner ? tt_window_get(nw->owner) : nullptr;
-            if (!ow || ow->destroyed || ow == nw || !ow->visible) goto after_owner_wpc;
-            WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
-                              ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
-                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
-            if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-            else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
-            nw = tt_window_get(nh);
-            if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+    if (!nw->parent && !tt_is_child(nw) && !nw->message_only && !nw->minimized && (!nw->thread || nw->thread == me)) {
+        WINDOWPOS nwp = { nw->hwnd, NULL, nw->rect.left, nw->rect.top,
+                          nw->rect.right - nw->rect.left, nw->rect.bottom - nw->rect.top,
+                          SWP_NOMOVE | SWP_NOSIZE };
+        call_wndproc(nw, WM_WINDOWPOSCHANGING, 0, (LPARAM)&nwp);
+        nw = tt_window_get(nh);
+        if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+        if (nw->owner) {
+            tt_window *ow = tt_window_get(nw->owner);
+            if (ow && !ow->destroyed && ow != nw && ow->visible && (!ow->thread || ow->thread == me)) {
+                WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
+                                  ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
+                call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                nw = tt_window_get(nh);
+                if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
+            }
         }
     }
-after_owner_wpc:
 
-    if (!had_prev) {
+    if (!had_prev && !nw_prev_local_act) {
         send_notify(nh, WM_ACTIVATEAPP, TRUE, (LPARAM)prev_tid);
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != nh) return;
@@ -1013,9 +1169,13 @@ after_owner_wpc:
     send_notify(nh, WM_ACTIVATE, (nw->minimized ? 0x10000u : 0u) | (click_active ? 2u : 1u), same_thread ? (LPARAM)prev : 0);
     nw = tt_window_get(nh);
     if (nw && !nw->destroyed && !nw->minimized && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == nh && !focus_within(nh)) {
-        if (own_input_queue(nw)) {
-            tt_SetFocus(nw->message_only ? NULL : nh);
-        } else {
+        /* DefWindowProc(WM_ACTIVATE) already called SetFocus (with HCBT_SETFOCUS). If the window
+         * handled WM_ACTIVATE without calling DefWindowProc (e.g. DefDlgProc), Win11 only moves
+         * focus directly (without HCBT_SETFOCUS) when an old window still holds focus or the app
+         * just became foreground (!had_prev); modal dialogs whose owner was already disabled leave
+         * focus untouched (msg.c:6043,6073,6099,16538). */
+        HWND cur_f = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if ((nw->thread && nw->thread != me) || cur_f != NULL || !had_prev) {
             HWND nf = nw->message_only ? NULL : nh;
             HWND of = __atomic_exchange_n(&focus_hwnd, nf, __ATOMIC_ACQ_REL);
             if (of != nf) {
@@ -1024,8 +1184,10 @@ after_owner_wpc:
                         send_notify(of, WM_KILLFOCUS, (WPARAM)nf, 0);
                 }
                 if (nf) {
-                    if (tt_window *nfw = tt_window_get(nf); nfw && !nfw->destroyed)
+                    if (tt_window *nfw = tt_window_get(nf); nfw && !nfw->destroyed) {
+                        client_event(EVENT_OBJECT_FOCUS_, nfw);
                         send_notify(nf, WM_SETFOCUS, (WPARAM)of, 0);
+                    }
                 }
                 tt_imm_focus_changed(of, nf);
             }
@@ -1059,6 +1221,40 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
     if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (desktop_window_obj(h) != get_input_desktop_obj()) return FALSE;
     if (tt_is_child(w) || !w->enabled || (w->style & WS_DISABLED) || w->message_only) return FALSE;
+    if (!own_input_queue(w) && w->thread) {
+        /* Cross-thread SetForegroundWindow (win.c:11528-11628): deactivate calling thread synchronously,
+         * then cancel any pending deactivation on target's queue or queue async activation to target's thread. */
+        if (tt_wl_available() && !(w->wl ? tt_wl_activate(w->wl) : tt_wl_may_activate())) {
+            if (w->wl) tt_wl_demand_attention(w->wl);
+            return FALSE;
+        }
+        HWND cur_fg = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+        tt_window *cur_w = cur_fg ? tt_window_get(cur_fg) : nullptr;
+        DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
+        if (cur_w && !cur_w->destroyed && own_input_queue(cur_w)) {
+            activate_change(nullptr);
+        }
+        w = tt_window_get(h);
+        if (!w || w->destroyed || !w->thread) return FALSE;
+        queue_ref qr(w->thread);
+        if (qr.q != &dead_queue && __atomic_load_n(&qr.q->fg_deact_pending, __ATOMIC_ACQUIRE)) {
+            HWND w_act = __atomic_load_n(&qr.q->active_hwnd, __ATOMIC_ACQUIRE);
+            if (tt_window *aw = w_act ? tt_window_get(w_act) : nullptr; aw && !aw->destroyed && aw->thread == w->thread) {
+                __atomic_add_fetch(&qr.q->fg_gen, 1u, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&qr.q->fg_deact_pending, 0u, __ATOMIC_RELEASE);
+                set_active(aw);
+                HWND rf = bg_focus_swap_queue((DWORD)w->thread->tid, NULL);
+                if (rf && tt_window_get(rf)) __atomic_store_n(&focus_hwnd, rf, __ATOMIC_RELEASE);
+                if (w_act != h) queue_async_fg(w, true, false, my_tid, false);
+                tt_wnf_foreground(true);
+                return TRUE;
+            }
+        }
+        __atomic_store_n(&pending_fg_hwnd, h, __ATOMIC_RELEASE);
+        queue_async_fg(w, true, true, my_tid, false);
+        tt_wnf_foreground(true);
+        return TRUE;
+    }
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets
@@ -1387,7 +1583,7 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
          * window without stealing global foreground. When activating a window owned by a different
          * attached thread (msg.c:20225), notify deactivation/activation and move queue focus into `h`. */
         set_thread_active(w, h);
-        if (h != prev && w->thread && w->thread != tt_ensure_thread()) {
+        if (h != prev && w->thread) {
             if (prev) {
                 if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
                     send_notify(prev, WM_NCACTIVATE, FALSE, (LPARAM)h);
@@ -1533,6 +1729,15 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
                 if (!top || top->destroyed) return NULL;
                 if (can_fg) set_active(top);
                 set_thread_active(top, top_h);
+                if (can_fg && !top->parent && !tt_is_child(top) && !top->message_only && !top->minimized) {
+                    WINDOWPOS twp = { top_h, NULL, top->rect.left, top->rect.top,
+                                      top->rect.right - top->rect.left, top->rect.bottom - top->rect.top,
+                                      SWP_NOMOVE | SWP_NOSIZE };
+                    if (!top->thread || top->thread == tt_ensure_thread()) call_wndproc(top, WM_WINDOWPOSCHANGING, 0, (LPARAM)&twp);
+                    else send_message(top_h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&twp);
+                    top = tt_window_get(top_h);
+                    if (!top || top->destroyed) return NULL;
+                }
                 if (can_fg && !prev_act) {
                     send_notify(top_h, WM_ACTIVATEAPP, TRUE, 0);
                     top = tt_window_get(top_h);
@@ -1954,6 +2159,30 @@ void tt_user32::placement_on_show(tt_window *w, bool was_min, bool was_max, int 
     }
     pthread_mutex_unlock(&placement_lock);
 }
+bool tt_user32::placement_local_query(HWND h, xm_placement *out)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || w->destroyed || !out) return false;
+    out->length = sizeof(WINDOWPLACEMENT_);
+    out->flags = 0;
+    out->showCmd = w->minimized ? 2u /* SW_SHOWMINIMIZED */ : w->maximized ? 3u /* SW_SHOWMAXIMIZED */ : 1u /* SW_SHOWNORMAL */;
+    out->min_x = -1; out->min_y = -1;
+    out->max_x = -1; out->max_y = -1;
+    RECT nr = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+    out->norm_l = (int32_t)nr.left; out->norm_t = (int32_t)nr.top;
+    out->norm_r = (int32_t)nr.right; out->norm_b = (int32_t)nr.bottom;
+    pthread_mutex_lock(&placement_lock);
+    auto it = placement_map.find(h);
+    if (it != placement_map.end()) {
+        out->flags = it->second.flags;
+        if (it->second.has_min_pos) { out->min_x = (int32_t)it->second.min_pos.x; out->min_y = (int32_t)it->second.min_pos.y; }
+        if (((w->maximized && !w->minimized) || tt_is_child(w)) && it->second.has_max_pos) {
+            out->max_x = (int32_t)it->second.max_pos.x; out->max_y = (int32_t)it->second.max_pos.y;
+        }
+    }
+    pthread_mutex_unlock(&placement_lock);
+    return true;
+}
 static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
 {
     tt_window *w = tt_window_get(h);
@@ -1974,9 +2203,18 @@ static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
         }
         pthread_mutex_unlock(&placement_lock);
     } else {
-        p->showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
-        if (xi.zoomed) p->flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
-        p->rcNormalPosition = xi.window;
+        xm_placement xp = {};
+        if (xproc_get_placement(h, &xp)) {
+            p->flags = xp.flags;
+            p->showCmd = xp.showCmd;
+            p->ptMinPosition = (POINT){ (LONG)xp.min_x, (LONG)xp.min_y };
+            p->ptMaxPosition = (POINT){ (LONG)xp.max_x, (LONG)xp.max_y };
+            p->rcNormalPosition = (RECT){ (LONG)xp.norm_l, (LONG)xp.norm_t, (LONG)xp.norm_r, (LONG)xp.norm_b };
+        } else {
+            p->showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+            if (xi.zoomed) p->flags |= 2u /* WPF_RESTORETOMAXIMIZED */;
+            p->rcNormalPosition = xi.window;
+        }
     }
     return TRUE;
 }

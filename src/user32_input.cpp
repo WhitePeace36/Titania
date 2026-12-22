@@ -472,9 +472,34 @@ static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
     if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayout", t, r, -1);
     return r;
 }
+static std::vector<std::pair<HANDLE, HANDLE>> kbd_replaced;   /* LoadKeyboardLayoutEx in-place slot replacements (under thread_hkl_lock) */
+static int kbd_list_effective(int n, HANDLE *out)
+{
+    HANDLE raw[32];
+    int raw_n = tt_kbd_list(32, raw);
+    if (raw_n > 32) raw_n = 32;
+    HANDLE eff[32];
+    int eff_n = 0;
+    {
+        tt::ScopedLock g(thread_hkl_lock);
+        for (int i = 0; i < raw_n; i++) {
+            HANDLE h = raw[i];
+            for (const auto &p : kbd_replaced) {
+                if (p.first == h) { h = p.second; break; }
+            }
+            bool dup = false;
+            for (int j = 0; j < eff_n; j++) if (eff[j] == h) { dup = true; break; }
+            if (!dup && eff_n < 32) eff[eff_n++] = h;
+        }
+    }
+    if (n <= 0 || !out) return eff_n;
+    int copy_n = std::min(n, eff_n);
+    if (copy_n > 0) memcpy(out, eff, (size_t)copy_n * sizeof(HANDLE));
+    return copy_n;
+}
 static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l)
 {
-    int r = tt_kbd_list(n, l);
+    int r = kbd_list_effective(n, l);
     if (__builtin_expect(tt_debug >= 1, 0)) log_get_kbd_layout("GetKeyboardLayoutList", (DWORD)n, (r > 0 && n > 0 && l) ? l[0] : NULL, r);
     return r;
 }
@@ -519,6 +544,36 @@ static WINAPI HANDLE tt_LoadKeyboardLayoutW(LPCWSTR n, UINT f)
         if (h != prev) layout_changed(h);
     }
     return h;
+}
+HANDLE tt_user32::load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT flags)
+{
+    if (!hkl) return NULL;   /* Win11: NULL hkl to replace fails immediately (input.c:6556) */
+    HANDLE cur_list[32];
+    int cur_n = kbd_list_effective(32, cur_list);
+    int slot = -1;
+    for (int i = 0; i < cur_n; i++) if (cur_list[i] == hkl) { slot = i; break; }
+    if (slot < 0) return NULL;
+    HANDLE nh = tt_LoadKeyboardLayoutW(klid, flags);
+    if (!nh) return NULL;
+    if (nh != hkl) {
+        tt::ScopedLock g(thread_hkl_lock);
+        bool updated = false;
+        for (auto it = kbd_replaced.begin(); it != kbd_replaced.end(); ++it) {
+            if (it->second == hkl) {
+                if (it->first == nh) kbd_replaced.erase(it);
+                else it->second = nh;
+                updated = true;
+                break;
+            }
+        }
+        if (!updated) kbd_replaced.push_back({ hkl, nh });
+        for (auto &e : thread_hkls) if (e.second == hkl) e.second = nh;
+    }
+    if (nh != hkl) {
+        tt_imm_unload_hkl(hkl);
+        tt_kbd_unload(hkl);
+    }
+    return nh;
 }
 static WINAPI HANDLE tt_LoadKeyboardLayoutA(LPCSTR n, UINT f)
 {

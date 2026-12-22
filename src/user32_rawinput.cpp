@@ -679,7 +679,7 @@ static bool cursor_inside(tt_window *w, bool nonclient)
     RECT cr = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     return pt_in(cr, cp) != nonclient;
 }
-static void WINAPI tme_hover_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
+void WINAPI tt_user32::tme_hover_timer_proc(HWND h, UINT, UINT_PTR, DWORD)
 {
     track_hover_timer(h);
 }
