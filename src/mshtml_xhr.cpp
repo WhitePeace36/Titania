@@ -238,6 +238,7 @@ struct MshtmlPostedMsg {
 struct MshtmlPostedTask {
     void (*fn)(void *) = nullptr;
     void *ctx = nullptr;
+    void (*cancel)(void *) = nullptr;
 };
 
 static pthread_mutex_t g_mshtml_timer_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -336,8 +337,11 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     release_xdr_obj(reinterpret_cast<HtmlXdrObj *>(m.lParam));
                 else if (m.message == WM_MSHTML_POST_MSG)
                     delete reinterpret_cast<MshtmlPostedMsg *>(m.lParam);
-                else if (m.message == WM_MSHTML_TASK)
-                    delete reinterpret_cast<MshtmlPostedTask *>(m.lParam);
+                else if (m.message == WM_MSHTML_TASK) {
+                    auto *t = reinterpret_cast<MshtmlPostedTask *>(m.lParam);
+                    if (t->cancel) t->cancel(t->ctx);
+                    delete t;
+                }
             }
         }
         return 0;
@@ -610,14 +614,17 @@ void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &da
     if (!tt_post_native(w, WM_MSHTML_POST_MSG, 0, (LPARAM)m)) delete m;
 }
 
-void tt_mshtml_post_task(void (*fn)(void *), void *ctx)
+void tt_mshtml_post_task(void (*fn)(void *), void *ctx, void (*cancel)(void *))
 {
-    if (!fn) return;
+    if (!fn) { if (cancel) cancel(ctx); return; }
     HWND w = mshtml_thread_window();
-    if (!w) return;
-    auto *t = new (std::nothrow) MshtmlPostedTask{ fn, ctx };
-    if (!t) return;
-    if (!tt_post_native(w, WM_MSHTML_TASK, 0, (LPARAM)t)) delete t;
+    if (!w) { if (cancel) cancel(ctx); return; }
+    auto *t = new (std::nothrow) MshtmlPostedTask{ fn, ctx, cancel };
+    if (!t) { if (cancel) cancel(ctx); return; }
+    if (!tt_post_native(w, WM_MSHTML_TASK, 0, (LPARAM)t)) {
+        if (cancel) cancel(ctx);
+        delete t;
+    }
 }
 
 void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
@@ -654,13 +661,14 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
             h->host_release_inner();
         }
         delete s;
-    }, j);
+    }, j, [](void *p) { delete static_cast<StorageJob *>(p); });
 }
 
 struct AsyncFetchJob {
     HWND hwnd = nullptr;
     std::string url_utf8;
     void (*cb)(bool ok, std::string body, void *ctx) = nullptr;
+    void (*cancel)(void *ctx) = nullptr;
     void *ctx = nullptr;
     bool ok = false;
     std::string body;
@@ -676,6 +684,16 @@ static void async_fetch_deliver(void *p)
     void *ctx = j->ctx;
     delete j;
     if (cb) cb(ok, std::move(body), ctx);
+}
+
+static void async_fetch_cancel(void *p)
+{
+    auto *j = static_cast<AsyncFetchJob *>(p);
+    if (!j) return;
+    auto cancel = j->cancel;
+    void *ctx = j->ctx;
+    delete j;
+    if (cancel) cancel(ctx);
 }
 
 static HRESULT read_http_body_all(tt_http_req *r, std::string &out);
@@ -700,18 +718,19 @@ static void *async_fetch_worker(void *arg)
             j->body = std::move(data);
         }
     }
-    auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j };
+    auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j, async_fetch_cancel };
     if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
         delete t;
-        delete j;
+        async_fetch_cancel(j);
     }
     return nullptr;
 }
 
 void tt_mshtml_fetch_url_async(const std::u16string &url,
-                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx)
+                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx,
+                               void (*cancel)(void *))
 {
-    if (!cb) return;
+    if (!cb) { if (cancel) cancel(ctx); return; }
     HWND w = mshtml_thread_window();
     if (!w) { cb(false, {}, ctx); return; }
     auto *j = new (std::nothrow) AsyncFetchJob();
@@ -719,6 +738,7 @@ void tt_mshtml_fetch_url_async(const std::u16string &url,
     j->hwnd = w;
     j->url_utf8 = tt_u16_to_utf8(url);
     j->cb = cb;
+    j->cancel = cancel;
     j->ctx = ctx;
     pthread_t th{};
     if (pthread_create(&th, nullptr, async_fetch_worker, j) == 0) {

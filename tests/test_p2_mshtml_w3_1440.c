@@ -858,6 +858,391 @@ static void test_location_and_xhr(void)
     IHTMLDocument2_Release(doc);
 }
 
+/* ================================================================== 5. Review #576 Regression Tests (Fixes 1-9) */
+
+/* Fix #3 helper: IDispatch whose Release() re-enters IHTMLStyle::getAttribute */
+typedef struct {
+    IDispatch iface;
+    LONG refs;
+    IHTMLStyle *reenter_style;
+    int release_reentered;
+} StyleReenterDisp;
+
+static HRESULT WINAPI srd_qi(IDispatch *i, REFIID r, void **p)
+{
+    if (IsEqualGUID(r, &IID_IUnknown) || IsEqualGUID(r, &IID_IDispatch)) { *p = i; IDispatch_AddRef(i); return S_OK; }
+    *p = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI srd_addref(IDispatch *i) { return (ULONG)InterlockedIncrement(&((StyleReenterDisp *)i)->refs); }
+static ULONG WINAPI srd_release(IDispatch *i)
+{
+    StyleReenterDisp *o = (StyleReenterDisp *)i;
+    LONG r = InterlockedDecrement(&o->refs);
+    if (o->reenter_style && r == 1) {
+        BSTR k = SysAllocString(L"xCustomObj");
+        VARIANT v; VariantInit(&v);
+        HRESULT hr = IHTMLStyle_getAttribute(o->reenter_style, k, 0, &v);
+        if (hr == S_OK) o->release_reentered++;
+        VariantClear(&v);
+        SysFreeString(k);
+    }
+    return (ULONG)r;
+}
+static IDispatchVtbl g_srd_vtbl = { srd_qi, srd_addref, srd_release, evh_gtic, evh_gti, evh_gids, evh_invoke };
+
+/* Fix #5 helper: hostile catch-all COM mock returning S_OK + this for EVERY IID */
+typedef struct {
+    IUnknown iface;
+    LONG refs;
+    int qi_calls;
+} CatchAllMock;
+
+static HRESULT WINAPI cam_qi(IUnknown *i, REFIID r, void **p)
+{
+    CatchAllMock *m = (CatchAllMock *)i;
+    (void)r;
+    m->qi_calls++;
+    InterlockedIncrement(&m->refs);
+    *p = i;
+    return S_OK;
+}
+static ULONG WINAPI cam_addref(IUnknown *i) { return (ULONG)InterlockedIncrement(&((CatchAllMock *)i)->refs); }
+static ULONG WINAPI cam_release(IUnknown *i) { return (ULONG)InterlockedDecrement(&((CatchAllMock *)i)->refs); }
+static IUnknownVtbl g_cam_vtbl = { cam_qi, cam_addref, cam_release };
+
+/* Fix #4 helpers: re-dispatch in-flight event, nested recursion cap, remove sibling, stopImmediatePropagation */
+typedef struct {
+    IDispatch iface;
+    LONG refs;
+    IEventTarget *target;
+    IDocumentEvent *de_fac;
+    IDOMEvent *inflight_ev;
+    IDispatch *sibling_to_remove;
+    int mode; /* 1=redispatch inflight, 2=nested fresh cap, 3=remove sibling, 4=stopImm */
+    int calls;
+    HRESULT last_hr;
+} ReentEvHandler;
+
+static HRESULT WINAPI reh_invoke(IDispatch *i, DISPID id, REFIID r, LCID l, WORD f,
+                                 DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ei, UINT *ae)
+{
+    ReentEvHandler *o = (ReentEvHandler *)i;
+    (void)id; (void)r; (void)l; (void)f; (void)ei; (void)ae;
+    o->calls++;
+    if (o->mode == 1 && o->target && o->inflight_ev) {
+        VARIANT_BOOL dummy = VARIANT_FALSE;
+        o->last_hr = IEventTarget_dispatchEvent(o->target, o->inflight_ev, &dummy);
+    } else if (o->mode == 2 && o->target && o->de_fac && o->calls < 100) {
+        BSTR bt = SysAllocString(L"Event");
+        BSTR bn = SysAllocString(L"click");
+        IDOMEvent *ne = NULL;
+        if (IDocumentEvent_createEvent(o->de_fac, bt, &ne) == S_OK && ne) {
+            IDOMEvent_initEvent(ne, bn, VARIANT_FALSE, VARIANT_FALSE);
+            VARIANT_BOOL dummy = VARIANT_FALSE;
+            IEventTarget_dispatchEvent(o->target, ne, &dummy);
+            IDOMEvent_Release(ne);
+        }
+        SysFreeString(bn);
+        SysFreeString(bt);
+    } else if (o->mode == 3 && o->target && o->sibling_to_remove) {
+        BSTR bn = SysAllocString(L"click");
+        IEventTarget_removeEventListener(o->target, bn, o->sibling_to_remove, VARIANT_FALSE);
+        SysFreeString(bn);
+    } else if (o->mode == 4 && dp && dp->cArgs >= 1) {
+        for (UINT k = 0; k < dp->cArgs; k++) {
+            if (dp->rgvarg[k].vt == VT_DISPATCH && dp->rgvarg[k].pdispVal) {
+                IDOMEvent *de = NULL;
+                if (IDispatch_QueryInterface(dp->rgvarg[k].pdispVal, &IID_IDOMEvent, (void **)&de) == S_OK && de) {
+                    IDOMEvent_stopImmediatePropagation(de);
+                    IDOMEvent_Release(de);
+                    break;
+                }
+            }
+        }
+    }
+    if (res) VariantInit(res);
+    return S_OK;
+}
+static IDispatchVtbl g_reh_vtbl = { evh_qi, evh_addref, evh_release, evh_gtic, evh_gti, evh_gids, reh_invoke };
+
+static DWORD WINAPI task_teardown_thread(void *arg)
+{
+    (void)arg;
+    CoInitialize(NULL);
+    IHTMLDocument2 *d = load_doc_html("<html><body><img id='im'></body></html>");
+    if (d) {
+        IHTMLElement *im = get_elem_by_id(d, L"im");
+        if (im) {
+            IHTMLImgElement *img = NULL;
+            if (IHTMLElement_QueryInterface(im, &IID_IHTMLImgElement, (void **)&img) == S_OK && img) {
+                /* Enqueue WM_MSHTML_TASK EvTask without pumping, then tear down thread */
+                BSTR s = SysAllocString(L"about:blank");
+                IHTMLImgElement_put_src(img, s);
+                SysFreeString(s);
+                IHTMLImgElement_Release(img);
+            }
+            IHTMLElement_Release(im);
+        }
+        IHTMLDocument2_Release(d);
+    }
+    CoUninitialize();
+    return 0;
+}
+
+static void test_review_576_regressions(void)
+{
+    /* Fix #1: Detached HtmlLocationObj setters & reload return E_UNEXPECTED without NULL deref */
+    {
+        IHTMLDocument2 *d = load_doc_html("<html><body></body></html>");
+        IHTMLWindow2 *w = NULL;
+        CHECK(d && IHTMLDocument2_get_parentWindow(d, &w) == S_OK && w != NULL, "R576-1: got window");
+        if (d) IHTMLDocument2_Release(d); /* detaches owned_window_ host */
+        if (w) {
+            IHTMLLocation *loc = NULL;
+            CHECK(IHTMLWindow2_get_location(w, &loc) == S_OK && loc != NULL, "R576-1: detached location created");
+            if (loc) {
+                BSTR b = SysAllocString(L"http:");
+                CHECK(IHTMLLocation_put_protocol(loc, b) == E_UNEXPECTED, "R576-1: detached put_protocol E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_host(loc, b) == E_UNEXPECTED, "R576-1: detached put_host E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_hostname(loc, b) == E_UNEXPECTED, "R576-1: detached put_hostname E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_port(loc, b) == E_UNEXPECTED, "R576-1: detached put_port E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_pathname(loc, b) == E_UNEXPECTED, "R576-1: detached put_pathname E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_search(loc, b) == E_UNEXPECTED, "R576-1: detached put_search E_UNEXPECTED");
+                CHECK(IHTMLLocation_put_hash(loc, b) == E_UNEXPECTED, "R576-1: detached put_hash E_UNEXPECTED");
+                CHECK(IHTMLLocation_reload(loc, VARIANT_FALSE) == E_UNEXPECTED, "R576-1: detached reload E_UNEXPECTED");
+                SysFreeString(b);
+                IHTMLLocation_Release(loc);
+            }
+            IHTMLWindow2_Release(w);
+        }
+    }
+
+    /* Fix #2: invoke_post_message 32-bit cArgs overflow rejected safely */
+    {
+        IHTMLDocument2 *d = load_doc_html("<!DOCTYPE html><html><body></body></html>");
+        IHTMLWindow2 *w = NULL;
+        IDispatchEx *dex = NULL;
+        if (d && IHTMLDocument2_get_parentWindow(d, &w) == S_OK && w) {
+            if (IHTMLWindow2_QueryInterface(w, &IID_IDispatchEx, (void **)&dex) == S_OK && dex) {
+                VARIANT v; VariantInit(&v);
+                DISPPARAMS dp = { &v, NULL, 0x10000001u, 0 };
+                HRESULT hr = IDispatchEx_InvokeEx(dex, 1170, 0, DISPATCH_METHOD, &dp, NULL, NULL, NULL);
+                CHECK(hr == E_INVALIDARG, "R576-2: postMessage huge cArgs -> E_INVALIDARG (got 0x%08lx)", hr);
+                IDispatchEx_Release(dex);
+            }
+            IHTMLWindow2_Release(w);
+        }
+        if (d) IHTMLDocument2_Release(d);
+    }
+
+    /* Fix #3 & #8: Style expando replacement off-lock + CSS nan/inf/hex/overflow/DoS cap */
+    {
+        IHTMLDocument2 *d = load_doc_html("<!DOCTYPE html><html><body><div id='s'></div></body></html>");
+        IHTMLElement *el = d ? get_elem_by_id(d, L"s") : NULL;
+        IHTMLStyle *st = NULL;
+        if (el && IHTMLElement_get_style(el, &st) == S_OK && st) {
+            /* Fix #3: replacing VT_DISPATCH expando calls Release() off-lock without deadlock */
+            StyleReenterDisp d1 = { { &g_srd_vtbl }, 1, st, 0 };
+            StyleReenterDisp d2 = { { &g_srd_vtbl }, 1, NULL, 0 };
+            BSTR k = SysAllocString(L"xCustomObj");
+            VARIANT v1, v2;
+            VariantInit(&v1); v1.vt = VT_DISPATCH; v1.pdispVal = (IDispatch *)&d1;
+            VariantInit(&v2); v2.vt = VT_DISPATCH; v2.pdispVal = (IDispatch *)&d2;
+            CHECK(IHTMLStyle_setAttribute(st, k, v1, 0) == S_OK, "R576-3: setAttribute d1");
+            CHECK(IHTMLStyle_setAttribute(st, k, v2, 0) == S_OK, "R576-3: replace d1 with d2 off-lock");
+            CHECK(d1.release_reentered == 1 && d1.refs == 1, "R576-3: d1 Release ran off-lock & reentered getAttribute");
+            VARIANT_BOOL rem = VARIANT_FALSE;
+            IHTMLStyle_removeAttribute(st, k, 0, &rem);
+            SysFreeString(k);
+
+            /* Fix #8a: reject nan / inf / 0x1p0 on opacity (IE9+: S_OK no-op, stays unset; quirks: E_INVALIDARG) */
+            IHTMLCSSStyleDeclaration *cssd = NULL;
+            if (IHTMLStyle_QueryInterface(st, &IID_IHTMLCSSStyleDeclaration, (void **)&cssd) == S_OK && cssd) {
+                BSTR b_op = SysAllocString(L"opacity");
+                const WCHAR *bad_nums[4] = { L"nan", L"inf", L"-inf", L"0x1p0" };
+                for (int bi = 0; bi < 4; bi++) {
+                    VARIANT vo; VariantInit(&vo); vo.vt = VT_BSTR; vo.bstrVal = SysAllocString(bad_nums[bi]);
+                    HRESULT hr = IHTMLStyle_setAttribute(st, b_op, vo, 0);
+                    CHECK(hr == S_OK, "R576-8: IE9 opacity=%ls ignored with S_OK (hr=0x%08lx)", bad_nums[bi], hr);
+                    VariantClear(&vo);
+                    BSTR gv = NULL;
+                    CHECK(IHTMLCSSStyleDeclaration_getPropertyValue(cssd, b_op, &gv) == S_OK && gv && wcscmp(gv, L"") == 0,
+                          "R576-8: opacity=%ls not stored", bad_nums[bi]);
+                    if (gv) SysFreeString(gv);
+                }
+                SysFreeString(b_op);
+                IHTMLCSSStyleDeclaration_Release(cssd);
+            }
+            /* Also verify quirks mode rejects nan with E_INVALIDARG */
+            {
+                IHTMLDocument2 *qd = load_doc_html("<html><body><div id='q'></div></body></html>");
+                IHTMLElement *qel = qd ? get_elem_by_id(qd, L"q") : NULL;
+                IHTMLStyle *qst = NULL;
+                if (qel && IHTMLElement_get_style(qel, &qst) == S_OK && qst) {
+                    BSTR b_op = SysAllocString(L"opacity");
+                    VARIANT vo; VariantInit(&vo); vo.vt = VT_BSTR; vo.bstrVal = SysAllocString(L"nan");
+                    CHECK(IHTMLStyle_setAttribute(qst, b_op, vo, 0) == E_INVALIDARG, "R576-8: quirks opacity=nan -> E_INVALIDARG");
+                    VariantClear(&vo);
+                    SysFreeString(b_op);
+                    IHTMLStyle_Release(qst);
+                }
+                if (qel) IHTMLElement_Release(qel);
+                if (qd) IHTMLDocument2_Release(qd);
+            }
+            VARIANT vz; VariantInit(&vz); vz.vt = VT_BSTR; vz.bstrVal = SysAllocString(L"1e300");
+            CHECK(IHTMLStyle_put_zIndex(st, vz) == S_OK, "R576-8: huge z-index clamped without UB");
+            VariantClear(&vz);
+            VariantInit(&vz);
+            CHECK(IHTMLStyle_get_zIndex(st, &vz) == S_OK && vz.vt == VT_I4 && vz.lVal == 2147483647,
+                  "R576-8: clamped z-index == INT32_MAX (got %ld)", vz.lVal);
+            VariantClear(&vz);
+
+            /* Fix #8b: large CSS with 5000 unique properties finishes fast and caps decls */
+            size_t cap = 5000 * 16 + 32;
+            WCHAR *big = (WCHAR *)malloc(cap * sizeof(WCHAR));
+            if (big) {
+                size_t pos = 0;
+                for (int k2 = 0; k2 < 5000; k2++)
+                    pos += (size_t)swprintf(big + pos, cap - pos, L"p%d:1px;", k2);
+                BSTR bbig = SysAllocStringLen(big, (UINT)pos);
+                CHECK(IHTMLStyle_put_cssText(st, bbig) == S_OK, "R576-8: 5000-prop cssText capped cleanly");
+                SysFreeString(bbig);
+                free(big);
+            }
+            IHTMLStyle_Release(st);
+        }
+        if (el) IHTMLElement_Release(el);
+        if (d) IHTMLDocument2_Release(d);
+    }
+
+    /* Fix #4 & #5: Event dispatch reentrancy, depth cap, removed sibling, stopImm vs CP, sequential re-dispatch, catch-all mock */
+    {
+        IHTMLDocument2 *d = load_doc_html("<!DOCTYPE html><html><body><div id='e'></div></body></html>");
+        IHTMLElement *el = d ? get_elem_by_id(d, L"e") : NULL;
+        IEventTarget *et = NULL, *det = NULL;
+        IDocumentEvent *de_fac = NULL;
+        if (d && el &&
+            IHTMLElement_QueryInterface(el, &kIID_IEventTarget_t, (void **)&et) == S_OK && et &&
+            IHTMLDocument2_QueryInterface(d, &kIID_IEventTarget_t, (void **)&det) == S_OK && det &&
+            IHTMLDocument2_QueryInterface(d, &kIID_IDocumentEvent_t, (void **)&de_fac) == S_OK && de_fac) {
+
+            /* Fix #5: hostile catch-all mock rejected cleanly with exact refcount parity */
+            CatchAllMock mock = { { &g_cam_vtbl }, 1, 0 };
+            VARIANT_BOOL res_b = VARIANT_TRUE;
+            HRESULT hr = IEventTarget_dispatchEvent(et, (IDOMEvent *)&mock, &res_b);
+            CHECK(hr == E_INVALIDARG && mock.qi_calls >= 1 && mock.refs == 1,
+                  "R576-5: catch-all mock rejected (hr=0x%08lx refs=%ld)", hr, mock.refs);
+
+            BSTR bt = SysAllocString(L"Event");
+            BSTR bclick = SysAllocString(L"click");
+
+            /* Fix #4a: re-dispatching in-flight event returns 0x8070000B */
+            IDOMEvent *ev = NULL;
+            if (IDocumentEvent_createEvent(de_fac, bt, &ev) == S_OK && ev) {
+                IDOMEvent_initEvent(ev, bclick, VARIANT_TRUE, VARIANT_TRUE);
+                ReentEvHandler h_re = { { &g_reh_vtbl }, 1, et, de_fac, ev, NULL, 1, 0, S_OK };
+                IEventTarget_addEventListener(et, bclick, (IDispatch *)&h_re, VARIANT_FALSE);
+                CHECK(IEventTarget_dispatchEvent(et, ev, &res_b) == S_OK, "R576-4a: outer dispatch S_OK");
+                CHECK(h_re.calls == 1 && h_re.last_hr == (HRESULT)0x8070000Bu,
+                      "R576-4a: re-dispatching inflight ev rejected (calls=%d hr=0x%08lx)", h_re.calls, h_re.last_hr);
+                IEventTarget_removeEventListener(et, bclick, (IDispatch *)&h_re, VARIANT_FALSE);
+
+                /* Fix #4b: nested fresh dispatch capped at <= 64 */
+                ReentEvHandler h_nest = { { &g_reh_vtbl }, 1, et, de_fac, NULL, NULL, 2, 0, S_OK };
+                IEventTarget_addEventListener(et, bclick, (IDispatch *)&h_nest, VARIANT_FALSE);
+                IEventTarget_dispatchEvent(et, ev, &res_b);
+                CHECK(h_nest.calls == 64, "R576-4b: nested dispatch depth capped at 64 (got %d)", h_nest.calls);
+                IEventTarget_removeEventListener(et, bclick, (IDispatch *)&h_nest, VARIANT_FALSE);
+
+                /* Fix #4c: removed sibling listener must NOT fire */
+                EvHandlerObj h_sib = { { &g_evh_vtbl }, 1, "sib", 0, 0 };
+                ReentEvHandler h_rem = { { &g_reh_vtbl }, 1, et, NULL, NULL, (IDispatch *)&h_sib, 3, 0, S_OK };
+                IEventTarget_addEventListener(et, bclick, (IDispatch *)&h_rem, VARIANT_FALSE);
+                IEventTarget_addEventListener(et, bclick, (IDispatch *)&h_sib, VARIANT_FALSE);
+                g_ev_log[0] = 0;
+                IEventTarget_dispatchEvent(et, ev, &res_b);
+                CHECK(h_rem.calls == 1 && g_ev_log[0] == 0, "R576-4c: removed sibling did not fire (log='%s')", g_ev_log);
+                IEventTarget_removeEventListener(et, bclick, (IDispatch *)&h_rem, VARIANT_FALSE);
+
+                /* Fix #4d: stopImmediatePropagation blocks doc CP sink + sequential re-dispatch resets flags */
+                IConnectionPointContainer *cpc = NULL;
+                IConnectionPoint *cp = NULL;
+                DWORD cookie = 0;
+                EvHandlerObj cp_sink = { { &g_cp_vtbl }, 1, "cp", 0, 0 };
+                if (IHTMLDocument2_QueryInterface(d, &IID_IConnectionPointContainer, (void **)&cpc) == S_OK && cpc) {
+                    if (IConnectionPointContainer_FindConnectionPoint(cpc, &kDIID_HTMLDocEvents2_t, &cp) == S_OK && cp)
+                        IConnectionPoint_Advise(cp, (IUnknown *)&cp_sink, &cookie);
+                    IConnectionPointContainer_Release(cpc);
+                }
+                ReentEvHandler h_imm = { { &g_reh_vtbl }, 1, det, NULL, NULL, NULL, 4, 0, S_OK };
+                IEventTarget_addEventListener(det, bclick, (IDispatch *)&h_imm, VARIANT_FALSE);
+                g_cp_clicks = 0;
+                IEventTarget_dispatchEvent(det, ev, &res_b);
+                CHECK(g_cp_clicks == 0, "R576-4d: stopImmediatePropagation blocked doc CP sink (clicks=%d)", g_cp_clicks);
+                IEventTarget_removeEventListener(det, bclick, (IDispatch *)&h_imm, VARIANT_FALSE);
+
+                /* Sequential re-dispatch of SAME ev after stopImmediatePropagation must work again */
+                EvHandlerObj h_after = { { &g_evh_vtbl }, 1, "after", 0, 0 };
+                IEventTarget_addEventListener(det, bclick, (IDispatch *)&h_after, VARIANT_FALSE);
+                g_ev_log[0] = 0;
+                g_cp_clicks = 0;
+                CHECK(IEventTarget_dispatchEvent(et, ev, &res_b) == S_OK && res_b == VARIANT_TRUE,
+                      "R576-4d: sequential re-dispatch succeeded & reset defaultPrevented");
+                CHECK(strcmp(g_ev_log, "after") == 0 && g_cp_clicks == 1,
+                      "R576-4d: sequential re-dispatch bubbled to doc & CP (log='%s' cp=%d)", g_ev_log, g_cp_clicks);
+                IEventTarget_removeEventListener(det, bclick, (IDispatch *)&h_after, VARIANT_FALSE);
+                if (cp) { IConnectionPoint_Unadvise(cp, cookie); IConnectionPoint_Release(cp); }
+
+                IDOMEvent_Release(ev);
+            }
+            SysFreeString(bclick);
+            SysFreeString(bt);
+        }
+        if (de_fac) IDocumentEvent_Release(de_fac);
+        if (det) IEventTarget_Release(det);
+        if (et) IEventTarget_Release(et);
+        if (el) IHTMLElement_Release(el);
+        if (d) IHTMLDocument2_Release(d);
+    }
+
+    /* Fix #7: FrameNavHook teardown safety when parent iframe is destroyed before put_URL on contentDocument */
+    {
+        IHTMLDocument2 *d = load_doc_html("<html><body><iframe id='if1'></iframe></body></html>");
+        IHTMLElement *ife = d ? get_elem_by_id(d, L"if1") : NULL;
+        IHTMLDocument2 *subdoc = NULL;
+        if (ife) {
+            IHTMLIFrameElement3 *if3 = NULL;
+            if (IHTMLElement_QueryInterface(ife, &IID_IHTMLIFrameElement3, (void **)&if3) == S_OK && if3) {
+                IDispatch *cd = NULL;
+                if (IHTMLIFrameElement3_get_contentDocument(if3, &cd) == S_OK && cd) {
+                    IDispatch_QueryInterface(cd, &IID_IHTMLDocument2, (void **)&subdoc);
+                    IDispatch_Release(cd);
+                }
+                IHTMLIFrameElement3_Release(if3);
+            }
+            IHTMLElement_Release(ife);
+        }
+        if (d) IHTMLDocument2_Release(d); /* destroys parent doc & DomNode iframe */
+        CHECK(subdoc != NULL, "R576-7: acquired iframe contentDocument");
+        if (subdoc) {
+            BSTR u = SysAllocString(L"about:blank");
+            CHECK(IHTMLDocument2_put_URL(subdoc, u) == S_OK, "R576-7: put_URL after parent iframe destroy safe (no UAF)");
+            SysFreeString(u);
+            IHTMLDocument2_Release(subdoc);
+        }
+    }
+
+    /* Fix #9: Pending WM_MSHTML_TASK cleanup on thread teardown without pumping */
+    {
+        HANDLE th = CreateThread(NULL, 0, task_teardown_thread, NULL, 0, NULL);
+        CHECK(th != NULL, "R576-9: teardown thread spawned");
+        if (th) {
+            CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "R576-9: teardown thread exited cleanly");
+            CloseHandle(th);
+        }
+    }
+}
+
 int main(void)
 {
     CoInitialize(NULL);
@@ -865,6 +1250,7 @@ int main(void)
     test_dom_events();
     test_dom_frames_doc_and_advise();
     test_location_and_xhr();
+    test_review_576_regressions();
     CoUninitialize();
 
     if (g_fails == 0) {

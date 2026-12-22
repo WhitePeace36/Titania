@@ -1951,7 +1951,10 @@ public:
             if (extra_host) extra_host->host_release_inner();
             return true;
         }
-        bool attached = (parent_ != nullptr);
+        bool attached = false;
+        pthread_mutex_lock(&tree_->mu_);
+        attached = (parent_ != nullptr);
+        pthread_mutex_unlock(&tree_->mu_);
         tt::IUnknown *src = (ev_name == u"load" && name_ == u"IMG" && !attached) ? nullptr : static_cast<IDispatch *>(&elem_);
         tt_mshtml_event_set_src_and_target(ev, src, static_cast<IDispatch *>(&elem_));
         bool ok = tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
@@ -1959,9 +1962,10 @@ public:
         return ok;
     }
 
+    struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
+
     static void async_fire_ev_cb(void *ctx)
     {
-        struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
         auto *t = static_cast<EvTask *>(ctx);
         if (!t) return;
         if (t->mark_complete) {
@@ -1975,13 +1979,20 @@ public:
         delete t;
     }
 
+    static void async_fire_ev_cancel(void *ctx)
+    {
+        auto *t = static_cast<EvTask *>(ctx);
+        if (!t) return;
+        if (t->n) t->n->Release();
+        delete t;
+    }
+
     void post_simple_event(const std::u16string &ev_name, bool mark_complete = false, const std::u16string &cache_url = {})
     {
-        struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
         add_ref();
         auto *t = new (std::nothrow) EvTask{ this, ev_name, mark_complete, cache_url };
         if (!t) { Release(); return; }
-        tt_mshtml_post_task(async_fire_ev_cb, t);
+        tt_mshtml_post_task(async_fire_ev_cb, t, async_fire_ev_cancel);
     }
 
     void trigger_img_load(const std::u16string &src)
@@ -2037,7 +2048,12 @@ public:
             }
             c->n->Release();
             delete c;
-        }, fctx);
+        }, fctx, [](void *p) {
+            auto *c = static_cast<ImgFetchCtx *>(p);
+            if (!c) return;
+            if (c->n) c->n->Release();
+            delete c;
+        });
     }
 
     void trigger_link_load(const std::u16string &href)
@@ -2058,7 +2074,12 @@ public:
             c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);
             c->n->Release();
             delete c;
-        }, fctx);
+        }, fctx, [](void *p) {
+            auto *c = static_cast<LinkFetchCtx *>(p);
+            if (!c) return;
+            if (c->n) c->n->Release();
+            delete c;
+        });
     }
 
     void trigger_iframe_load()
@@ -2109,7 +2130,12 @@ public:
             n->dispatch_simple_event(u"load", EventKind::Event, false, false);
             n->Release();
             delete s;
-        }, st);
+        }, st, [](void *p) {
+            auto *s = static_cast<FrameStep *>(p);
+            if (!s) return;
+            if (s->n) s->n->Release();
+            delete s;
+        });
     }
 
     /* Sub-objects sharing DomNode's canonical COM identity */
@@ -9056,10 +9082,7 @@ struct HtmlFrameSub final : ITypedElemSub {
     static void frame_nav_on_load(void *nd)
     {
         auto *el = static_cast<DomNode *>(nd);
-        if (el && el->try_addref()) {
-            el->post_simple_event(u"load");
-            el->Release();
-        }
+        if (el) el->post_simple_event(u"load");
     }
     static void *frame_lock_node(void *nd)
     {
@@ -11011,27 +11034,29 @@ HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *
         if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
         memcpy(&v, v.pvarVal, sizeof(v));
     }
+    bool by_name = false;
+    std::u16string nm;
+    LONG want_idx = -1;
+    if (v.vt == VT_BSTR && v.bstrVal) {
+        if (read_bstr_d(v.bstrVal, nm)) by_name = true;
+    } else {
+        variant_to_long(v, want_idx);
+    }
     DomNode *found = nullptr;
     pthread_mutex_lock(&tree->mu_);
     std::vector<DomNode *> frames;
     collect_frames_locked(tree->root_, frames);
-    if (v.vt == VT_BSTR && v.bstrVal) {
-        std::u16string nm;
-        if (read_bstr_d(v.bstrVal, nm)) {
-            for (DomNode *f : frames) {
-                std::u16string a;
-                if ((f->get_attr_locked(u"name", a) && a == nm) ||
-                    (f->get_attr_locked(u"id", a) && a == nm)) {
-                    found = f;
-                    break;
-                }
+    if (by_name) {
+        for (DomNode *f : frames) {
+            std::u16string a;
+            if ((f->get_attr_locked(u"name", a) && a == nm) ||
+                (f->get_attr_locked(u"id", a) && a == nm)) {
+                found = f;
+                break;
             }
         }
-    } else {
-        LONG i = -1;
-        if (variant_to_long(v, i) && i >= 0 && (size_t)i < frames.size()) {
-            found = frames[(size_t)i];
-        }
+    } else if (want_idx >= 0 && (size_t)want_idx < frames.size()) {
+        found = frames[(size_t)want_idx];
     }
     if (found) found->add_ref();
     pthread_mutex_unlock(&tree->mu_);

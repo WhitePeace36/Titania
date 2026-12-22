@@ -174,8 +174,25 @@ static std::u16string ascii_camel_to_css(const char *nm)
 }
 
 /* ---- CSS Token & Value Validation Helpers ---- */
+static LONG clamp_double_to_long(double v)
+{
+    if (!std::isfinite(v)) return 0;
+    if (v >= 2147483647.0) return 2147483647;
+    if (v <= -2147483648.0) return (-2147483647 - 1);
+    return (LONG)v;
+}
+
+static LONG clamp_llround_to_long(double v)
+{
+    if (!std::isfinite(v)) return 0;
+    if (v >= 2147483647.0) return 2147483647;
+    if (v <= -2147483648.0) return (-2147483647 - 1);
+    return (LONG)std::llround(v);
+}
+
 static bool parse_number_prefix(const std::u16string &s, double &val, size_t &end_pos)
 {
+    if (s.empty() || is_ws_u16(s[0])) return false;
     std::string a;
     a.reserve(s.size());
     for (char16_t c : s) {
@@ -183,9 +200,17 @@ static bool parse_number_prefix(const std::u16string &s, double &val, size_t &en
         else break;
     }
     if (a.empty()) return false;
+    size_t p = 0;
+    if (a[p] == '+' || a[p] == '-') p++;
+    if (p >= a.size()) return false;
+    /* Reject nan/inf and hex floats (0x/0X) */
+    if (!((a[p] >= '0' && a[p] <= '9') || (a[p] == '.' && p + 1 < a.size() && a[p + 1] >= '0' && a[p + 1] <= '9')))
+        return false;
+    if (a[p] == '0' && p + 1 < a.size() && (a[p + 1] == 'x' || a[p + 1] == 'X'))
+        return false;
     char *ep = nullptr;
     double v = std::strtod(a.c_str(), &ep);
-    if (!ep || ep == a.c_str()) return false;
+    if (!ep || ep == a.c_str() || !std::isfinite(v)) return false;
     val = v;
     end_pos = (size_t)(ep - a.c_str());
     return true;
@@ -381,7 +406,7 @@ static NormRes normalize_single_prop(const std::u16string &css_name, const std::
         if (low == u"auto" || low == u"inherit") { out = low; return NormRes::Ok; }
         double v = 0; size_t ep = 0;
         if (parse_number_prefix(low, v, ep) && ep == low.size()) {
-            out = format_double_u16((double)(long long)std::llround(v));
+            out = format_double_u16((double)clamp_llround_to_long(v));
             return NormRes::Ok;
         }
         return NormRes::Invalid;
@@ -684,6 +709,8 @@ struct CssStyleStore {
         return false;
     }
 
+    static constexpr size_t kMaxCssDecls = 4096;
+
     void set_raw_locked(const std::u16string &prop, const std::u16string &val, bool imp = false)
     {
         for (auto &d : decls_) {
@@ -693,6 +720,7 @@ struct CssStyleStore {
                 return;
             }
         }
+        if (decls_.size() >= kMaxCssDecls) return;
         decls_.push_back(CssDecl{ prop, val, imp });
     }
 
@@ -1058,8 +1086,8 @@ struct CssStyleStore {
     void parse_css_text_locked(const std::u16string &css, bool ie9, bool clear_first)
     {
         if (clear_first) decls_.clear();
-        size_t i = 0, n = css.size();
-        while (i < n) {
+        size_t i = 0, n = css.size(), parsed = 0;
+        while (i < n && parsed < 16384 && decls_.size() < kMaxCssDecls) {
             /* Skip whitespace and comments */
             while (i < n) {
                 if (is_ws_u16(css[i]) || css[i] == u';') { i++; continue; }
@@ -1105,6 +1133,7 @@ struct CssStyleStore {
             }
             if (!pname.empty() && !val.empty()) {
                 set_prop_locked(pname, val, false, ie9, imp);
+                parsed++;
             }
         }
     }
@@ -1798,7 +1827,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             double dv = 0; size_t ep = 0;
             if (parse_number_prefix(val, dv, ep) && ep == val.size()) {
                 p->vt = VT_I4;
-                p->lVal = (LONG)std::llround(dv);
+                p->lVal = clamp_llround_to_long(dv);
                 return S_OK;
             }
         }
@@ -1881,7 +1910,7 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             else if (u == u"cm") d = d * 96.0 / 2.54;
             else if (u == u"mm") d = d * 96.0 / 25.4;
             else if (u == u"pc") d = d * 16.0;
-            *p = (LONG)d;
+            *p = clamp_double_to_long(d);
         }
         return S_OK;
     }
@@ -1932,8 +1961,11 @@ class HtmlStyleObj final : public IHTMLStyle_s {
         }
         auto box = VariantBox::copy_from(val);
         if (!box) return E_OUTOFMEMORY;
+        std::shared_ptr<VariantBox> old;
         pthread_mutex_lock(&store_->mu_);
-        store_->expandos_[tt_u16_ascii_lower(nm)] = std::move(box);
+        auto &slot = store_->expandos_[tt_u16_ascii_lower(nm)];
+        old = std::move(slot);
+        slot = std::move(box);
         pthread_mutex_unlock(&store_->mu_);
         return S_OK;
     }
@@ -2252,8 +2284,9 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             if (o_->read_only_ && o_->bridge_) {
                 found = resolve_cascaded_prop(o_->bridge_, css, val);
             } else {
+                bool ie9 = o_->is_ie9();
                 pthread_mutex_lock(&o_->store_->mu_);
-                found = o_->store_->get_prop_locked(css, o_->is_ie9(), val);
+                found = o_->store_->get_prop_locked(css, ie9, val);
                 pthread_mutex_unlock(&o_->store_->mu_);
             }
             return mshtml_alloc_bstr(found ? val : u"", out);
@@ -2281,9 +2314,10 @@ class HtmlStyleObj final : public IHTMLStyle_s {
             std::u16string nm;
             if (!read_bstr_s(name, nm) || nm.empty()) return out ? mshtml_alloc_bstr(u"", out) : S_OK;
             std::u16string css = camel_to_css_name(nm), prev;
+            bool ie9 = o_->is_ie9();
             pthread_mutex_lock(&o_->store_->mu_);
-            bool found = o_->store_->get_prop_locked(css, o_->is_ie9(), prev);
-            o_->store_->set_prop_locked(css, u"", false, o_->is_ie9());
+            bool found = o_->store_->get_prop_locked(css, ie9, prev);
+            o_->store_->set_prop_locked(css, u"", false, ie9);
             pthread_mutex_unlock(&o_->store_->mu_);
             o_->sync_back_attr();
             return out ? mshtml_alloc_bstr(found ? prev : u"", out) : S_OK;
@@ -2548,7 +2582,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
                 std::u16string l = tt_u16_ascii_lower(val);
                 if (l == u"bold") w = 700;
                 else if (l == u"normal") w = 400;
-                else { double d = 400; size_t ep = 0; if (parse_number_prefix(l, d, ep)) w = (LONG)d; }
+                else { double d = 400; size_t ep = 0; if (parse_number_prefix(l, d, ep)) w = clamp_double_to_long(d); }
             }
             p->vt = VT_I4; p->lVal = w; return S_OK;
         }
@@ -2556,7 +2590,7 @@ class HtmlCurrentStyleObj final : public IHTMLCurrentStyle_s {
             if (!found || tt_u16_ieq(val, u"auto")) { p->vt = VT_I4; p->lVal = 0; return S_OK; }
             double d = 0; size_t ep = 0;
             if (parse_number_prefix(val, d, ep) && ep == val.size()) {
-                p->vt = VT_I4; p->lVal = (LONG)std::llround(d); return S_OK;
+                p->vt = VT_I4; p->lVal = clamp_llround_to_long(d); return S_OK;
             }
         }
         p->vt = VT_BSTR;

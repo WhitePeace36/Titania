@@ -791,6 +791,8 @@ struct MonProtSink final : IInternetProtocolSink_m {
     bool has_switch_ = false;
     PROTOCOLDATA_m switch_pd_{};
     bool done_ = false;
+    bool detaching_ = false;
+    int active_readers_ = 0;
 
     struct BiSub final : IInternetBindInfo_m {
         MonProtSink *o_;
@@ -861,7 +863,28 @@ struct MonProtSink final : IInternetProtocolSink_m {
         }
     } neg_{ this };
 
-    explicit MonProtSink(IInternetProtocolEx_m *p) : proto_(p) {}
+    explicit MonProtSink(IInternetProtocolEx_m *p) : proto_(p)
+    {
+        if (proto_ && probe_com_obj(proto_, 14)) { tt::AppCall app; proto_->AddRef(); }
+        else proto_ = nullptr;
+    }
+    ~MonProtSink()
+    {
+        detach_proto();
+        pthread_cond_destroy(&cv_);
+        pthread_mutex_destroy(&mu_);
+    }
+    void detach_proto()
+    {
+        IInternetProtocolEx_m *old = nullptr;
+        pthread_mutex_lock(&mu_);
+        detaching_ = true;
+        while (active_readers_ > 0) pthread_cond_wait(&cv_, &mu_);
+        old = proto_;
+        proto_ = nullptr;
+        pthread_mutex_unlock(&mu_);
+        if (old && probe_com_obj(old, 3)) { tt::AppCall app; old->Release(); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -887,15 +910,37 @@ struct MonProtSink final : IInternetProtocolSink_m {
     HRESULT WINAPI ReportProgress(ULONG, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI ReportData(DWORD, ULONG, ULONG) override
     {
-        if (!proto_) return S_OK;
-        char buf[4096];
-        for (int i = 0; i < 256; i++) {
-            ULONG got = 0;
-            HRESULT rhr;
-            { tt::AppCall app; rhr = proto_->Read(buf, sizeof(buf), &got); }
-            if (got > 0) body_.append(buf, got);
-            if (rhr != S_OK || got == 0) break;
+        static constexpr size_t kMaxMonBody = 16u * 1024u * 1024u;
+        IInternetProtocolEx_m *p = nullptr;
+        pthread_mutex_lock(&mu_);
+        if (proto_ && !detaching_) {
+            p = proto_;
+            active_readers_++;
         }
+        pthread_mutex_unlock(&mu_);
+        if (!p) return S_OK;
+        if (probe_com_obj(p, 14)) {
+            char buf[4096];
+            for (int i = 0; i < 256; i++) {
+                ULONG got = 0;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = p->Read(buf, sizeof(buf), &got); }
+                if (got > sizeof(buf)) got = sizeof(buf);
+                if (got > 0) {
+                    pthread_mutex_lock(&mu_);
+                    if (body_.size() < kMaxMonBody) {
+                        size_t take = std::min<size_t>(got, kMaxMonBody - body_.size());
+                        body_.append(buf, take);
+                    }
+                    pthread_mutex_unlock(&mu_);
+                }
+                if (rhr != S_OK || got == 0) break;
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        active_readers_--;
+        if (active_readers_ == 0 && detaching_) pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI ReportResult(HRESULT, DWORD, const WCHAR *) override
@@ -1908,14 +1953,16 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                 { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
                                 if (shr == (HRESULT)0x8000000Au /* E_PENDING */) {
                                     struct timespec dl{};
-                                    clock_gettime(CLOCK_REALTIME, &dl);
+                                    clock_gettime(CLOCK_MONOTONIC, &dl);
                                     dl.tv_sec += 2;
                                     for (int spins = 0; spins < 8; spins++) {
                                         bool do_sw = false, is_done = false;
                                         PROTOCOLDATA_m pd{};
                                         pthread_mutex_lock(&sink->mu_);
                                         while (!sink->has_switch_ && !sink->done_) {
-                                            if (pthread_cond_timedwait(&sink->cv_, &sink->mu_, &dl) != 0) break;
+                                            int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
+                                            if (wr == EINTR) continue;
+                                            if (wr != 0) break;
                                         }
                                         if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
                                         is_done = sink->done_;
@@ -1928,11 +1975,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                                     }
                                 }
                                 { tt::AppCall app; pex->Terminate(0); }
+                                sink->detach_proto();
+                                pthread_mutex_lock(&sink->mu_);
                                 if (!sink->body_.empty()) {
                                     rendered_utf8 = std::move(sink->body_);
                                     loaded_xmlview = true;
                                 }
-                                sink->proto_ = nullptr;
+                                pthread_mutex_unlock(&sink->mu_);
                                 sink->Release();
                             }
                             { tt::AppCall app; pex->Release(); }
@@ -3382,7 +3431,7 @@ public:
         static const GUID kGuidNull = {};
         bool cancelled = false;
         for (const auto &s : snap) {
-            if (!s.sink) continue;
+            if (!s.sink || !tt_probe_com_iface(s.sink.get(), 7)) continue;
             VARIANT arg{};
             DISPPARAMS dp = {};
             if (s.takes_ev && ev_obj) {
@@ -3822,12 +3871,19 @@ public:
         pthread_mutex_unlock(&mu_);
         if (hook) {
             void (*cb)(void *) = nullptr;
-            void *nd = nullptr;
+            void (*unlock_fn)(void *) = nullptr;
+            void *ref = nullptr;
             pthread_mutex_lock(&hook->mu);
-            cb = hook->on_nav;
-            nd = hook->node;
+            if (hook->node && hook->on_nav && hook->lock_node && hook->unlock_node) {
+                ref = hook->lock_node(hook->node);
+                cb = hook->on_nav;
+                unlock_fn = hook->unlock_node;
+            }
             pthread_mutex_unlock(&hook->mu);
-            if (cb && nd) cb(nd);
+            if (ref) {
+                cb(ref);
+                unlock_fn(ref);
+            }
         }
         return S_OK;
     }

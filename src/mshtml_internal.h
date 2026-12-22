@@ -168,9 +168,10 @@ void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
                                    bool has_old, const std::u16string &old_val,
                                    bool has_new, const std::u16string &new_val,
                                    const std::u16string &url, IDispatch *storage_area);
-void tt_mshtml_post_task(void (*fn)(void *), void *ctx);
+void tt_mshtml_post_task(void (*fn)(void *), void *ctx, void (*cancel)(void *) = nullptr);
 void tt_mshtml_fetch_url_async(const std::u16string &url,
-                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx);
+                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx,
+                               void (*cancel)(void *) = nullptr);
 void tt_mshtml_doc_set_readystate(tt::IUnknown *doc, const std::u16string &rs, bool fire_event);
 void tt_mshtml_doc_set_frame_hook(tt::IUnknown *doc, const std::shared_ptr<FrameNavHook> &hook);
 

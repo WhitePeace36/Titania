@@ -552,6 +552,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_protocol(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         if (s.empty()) return E_INVALIDARG;
@@ -569,6 +570,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_host(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
@@ -595,6 +597,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_hostname(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
@@ -610,6 +613,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_port(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         if (!s.empty() && !is_valid_port_str(s)) return E_INVALIDARG;
@@ -627,6 +631,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_pathname(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
@@ -641,6 +646,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_search(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
@@ -661,6 +667,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI put_hash(BSTR v) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         std::u16string s;
         if (!read_bstr_safe(v, s)) return E_INVALIDARG;
         MshtmlParsedUrl u = current();
@@ -681,6 +688,7 @@ static bool url_has_external_ext(const std::u16string &s)
     }
     HRESULT WINAPI reload(VARIANT_BOOL) override
     {
+        if (!host_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
         host_->host_fire_readystate_notify();
         return S_OK;
     }
@@ -2049,18 +2057,26 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     HRESULT invoke_post_message(DISPPARAMS *pdp, void *pspCaller)
     {
         if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_INVALIDARG;
-        if (pdp->cArgs < 1 || !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, pdp->cArgs * sizeof(VARIANT)))
+        DISPPARAMS dp{};
+        memcpy(&dp, pdp, sizeof(DISPPARAMS));
+        if (dp.cArgs < 1 || dp.cArgs > 64 || !dp.rgvarg ||
+            !tt_mem_readable(dp.rgvarg, (size_t)dp.cArgs * sizeof(VARIANT)))
             return E_INVALIDARG;
         bool ie9 = is_ie9_mode();
         if (!ie9 && !pspCaller) return (HRESULT)0x80004004u /* E_ABORT */;
         /* DISPPARAMS args are in reverse order: rgvarg[cArgs-1] = msg, rgvarg[0] = targetOrigin */
-        const VARIANT &vmsg = pdp->rgvarg[pdp->cArgs - 1];
+        VARIANT vmsg{};
+        memcpy(&vmsg, &dp.rgvarg[dp.cArgs - 1], sizeof(VARIANT));
         std::u16string data, target_orig;
         if (vmsg.vt == VT_BSTR) {
             if (!read_bstr_safe(vmsg.bstrVal, data)) return E_INVALIDARG;
         }
-        if (pdp->cArgs >= 2 && pdp->rgvarg[0].vt == VT_BSTR && pdp->rgvarg[0].bstrVal) {
-            if (!read_bstr_safe(pdp->rgvarg[0].bstrVal, target_orig)) return E_INVALIDARG;
+        if (dp.cArgs >= 2) {
+            VARIANT vorig{};
+            memcpy(&vorig, &dp.rgvarg[0], sizeof(VARIANT));
+            if (vorig.vt == VT_BSTR && vorig.bstrVal) {
+                if (!read_bstr_safe(vorig.bstrVal, target_orig)) return E_INVALIDARG;
+            }
         }
         auto *h = lock_host();
         if (!h) return E_FAIL;
