@@ -112,6 +112,7 @@ static pthread_mutex_t g_ctl3d_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_set<uintptr_t> g_ctl3d_instances;
 static std::unordered_set<uintptr_t> g_ctl3d_autosub;
 static std::unordered_set<uintptr_t> g_ctl3d_controls;
+static std::unordered_map<uintptr_t, WORD> g_ctl3d_styles;
 static bool g_ctl3d_auto_global = false;
 
 static LRESULT ctl3d_def_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -3561,6 +3562,9 @@ static CHECKSUM_FUNCTION_ g_csum_hmac1 = { 15, 12, 1, (void *)krb_hmac_init,  (v
 static CHECKSUM_FUNCTION_ g_csum_hmac2 = { 16, 12, 1, (void *)krb_hmac_init,  (void *)krb_hmac_sum,  (void *)krb_hmac_final,  (void *)krb_hmac_finish,  nullptr, (void *)krb_hmac_init_ex2 };
 
 static RANDOM_NUMBER_GENERATOR_ g_krb_rng = { 0, 0, (void *)krb_gen_random };
+static std::unordered_map<ULONG, CRYPTO_SYSTEM_> g_krb_reg_csys;
+static std::unordered_map<ULONG, CHECKSUM_FUNCTION_> g_krb_reg_csum;
+static std::unordered_map<ULONG, RANDOM_NUMBER_GENERATOR_> g_krb_reg_rng;
 
 /* ==================================================================
  * 6. TWAIN 1.8 Data Source Manager (twaindsm & twain_32)
@@ -3609,8 +3613,35 @@ extern "C" void tt_p4_satellites_window_destroyed(HWND h)
     g_ime_state_count.store(g_ime_state.size(), std::memory_order_release);
     pthread_mutex_unlock(&g_misc_mu);
 }
+struct TraceClient_ {
+    std::string name;
+    DWORD flags;
+};
+struct IMEPROA_ {
+    HWND hWnd;
+    WORD year, month, day, hour, min, sec;
+    UINT wVersion;
+    BYTE szDescription[50];
+    BYTE szName[80];
+    BYTE szOptions[30];
+};
+struct IMESTRUCT_ {
+    UINT fnc;
+    WPARAM wParam;
+    UINT wCount;
+    UINT dchSource;
+    UINT dchDest;
+    LPARAM lParam1;
+    LPARAM lParam2;
+    LPARAM lParam3;
+};
 static DWORD g_next_trace_id = 1;
-static std::unordered_map<DWORD, std::string> g_trace_clients;
+static std::unordered_map<DWORD, TraceClient_> g_trace_clients;
+static std::unordered_map<uintptr_t, UINT> g_ime_hotkeys;
+static std::unordered_map<uintptr_t, DWORD> g_ime_conv_modes;
+static IMEPROA_ g_ime_profile = {};
+static bool g_ime_profile_set = false;
+static uintptr_t g_aspi_wow_hwnd = 0;
 static std::unordered_set<DWORD> g_capi_apps;
 static DWORD g_next_capi_app = 1;
 static bool g_cards_inited = false;
@@ -3833,6 +3864,18 @@ static WINAPI LRESULT tt_EditWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp
 static WINAPI LRESULT tt_ListWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
 static WINAPI LRESULT tt_ComboWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
 static WINAPI LRESULT tt_StaticWndProc3d(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) { return ctl3d_def_proc(hwnd, msg, wp, lp); }
+
+static WINAPI WORD tt_Ctl3dSetStyle(HANDLE hinst, LPSTR lpszName, WORD grbit)
+{
+    if (lpszName && ((uintptr_t)lpszName > 0xFFFFu)) {
+        size_t n = 0;
+        if (!tt_safe_cstrnlen(lpszName, 256, &n)) return 0;
+    }
+    tt::ScopedLock lk(g_ctl3d_mu);
+    WORD prev = g_ctl3d_styles.count((uintptr_t)hinst) ? g_ctl3d_styles[(uintptr_t)hinst] : 0;
+    g_ctl3d_styles[(uintptr_t)hinst] = grbit;
+    return prev ? prev : grbit;
+}
 
 /* ==================================================================
  * EXPORTED FUNCTIONS: 3. WMINET_UTILS (21 exports)
@@ -4488,6 +4531,13 @@ static CDECL BOOL tt_FreeASPI32Buffer(ASPI32BUFF_ *pab)
     return TRUE;
 }
 
+static CDECL DWORD tt_RegisterWOWPost(HANDLE hWnd)
+{
+    tt::ScopedLock lk(g_misc_mu);
+    g_aspi_wow_hwnd = (uintptr_t)hWnd;
+    return hWnd ? 0x01u /* SS_COMP */ : 0xE0u /* SS_INVALID_SRB */;
+}
+
 /* ==================================================================
  * EXPORTED FUNCTIONS: 8. Control Panel Applets (.cpl: inetcpl, joy, desk, appwiz)
  * ================================================================== */
@@ -4525,6 +4575,13 @@ static LONG_PTR cpl_applet_common(HWND hwnd, UINT msg, LPARAM lp1, LPARAM lp2, i
 
 static WINAPI LONG tt_inetcpl_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2) { return (LONG)cpl_applet_common(h, m, l1, l2, 100, 101, 102); }
 static WINAPI LONG tt_joy_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)     { return (LONG)cpl_applet_common(h, m, l1, l2, 200, 201, 202); }
+static WINAPI void tt_ShowJoyCPL(HWND hWnd)
+{
+    if (tt_joy_CPlApplet(hWnd, 1 /* CPL_INIT */, 0, 0)) {
+        tt_joy_CPlApplet(hWnd, 5 /* CPL_DBLCLK */, 0, 0);
+        tt_joy_CPlApplet(hWnd, 7 /* CPL_EXIT */, 0, 0);
+    }
+}
 static WINAPI LONG tt_desk_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)    { return (LONG)cpl_applet_common(h, m, l1, l2, 300, 301, 302); }
 static WINAPI LONG tt_appwiz_CPlApplet(HWND h, UINT m, LPARAM l1, LPARAM l2)  { return (LONG)cpl_applet_common(h, m, l1, l2, 400, 401, 402); }
 
@@ -4795,34 +4852,195 @@ static WINAPI void tt_cryptdll_MD5Final(void *ctx)
     if (fn) fn(ctx);
 }
 
+static CRYPTO_SYSTEM_ *krb_find_csys_locked(ULONG type)
+{
+    auto it = g_krb_reg_csys.find(type);
+    if (it != g_krb_reg_csys.end()) return &it->second;
+    if (type == 17) return &g_csys_aes128;
+    if (type == 18) return &g_csys_aes256;
+    if (type == 23) return &g_csys_rc4;
+    return nullptr;
+}
+
+static CHECKSUM_FUNCTION_ *krb_find_csum_locked(ULONG type)
+{
+    auto it = g_krb_reg_csum.find(type);
+    if (it != g_krb_reg_csum.end()) return &it->second;
+    if (type == 1)  return &g_csum_crc32;
+    if (type == 7)  return &g_csum_md5;
+    if (type == 15) return &g_csum_hmac1;
+    if (type == 16) return &g_csum_hmac2;
+    return nullptr;
+}
+
 static WINAPI NTSTATUS tt_CDLocateCSystem(ULONG type, CRYPTO_SYSTEM_ **ppCSys)
 {
     if (!ppCSys || !tt_mem_writable(ppCSys, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    *ppCSys = nullptr;
-    if (type == 17) { *ppCSys = &g_csys_aes128; return STATUS_SUCCESS; }
-    if (type == 18) { *ppCSys = &g_csys_aes256; return STATUS_SUCCESS; }
-    if (type == 23) { *ppCSys = &g_csys_rc4;    return STATUS_SUCCESS; }
-    return (NTSTATUS)0x80090331; /* SEC_E_ALGORITHM_MISMATCH */
+    CRYPTO_SYSTEM_ *found = nullptr;
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        found = krb_find_csys_locked(type);
+    }
+    *ppCSys = found;
+    return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;
 }
 
 static WINAPI NTSTATUS tt_CDLocateCheckSum(ULONG type, CHECKSUM_FUNCTION_ **ppCSum)
 {
     if (!ppCSum || !tt_mem_writable(ppCSum, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    *ppCSum = nullptr;
-    if (type == 1)  { *ppCSum = &g_csum_crc32; return STATUS_SUCCESS; }
-    if (type == 7)  { *ppCSum = &g_csum_md5;   return STATUS_SUCCESS; }
-    if (type == 15) { *ppCSum = &g_csum_hmac1; return STATUS_SUCCESS; }
-    if (type == 16) { *ppCSum = &g_csum_hmac2; return STATUS_SUCCESS; }
-    return (NTSTATUS)0x80090331;
+    CHECKSUM_FUNCTION_ *found = nullptr;
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        found = krb_find_csum_locked(type);
+    }
+    *ppCSum = found;
+    return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331;
 }
 
 static WINAPI NTSTATUS tt_CDLocateRng(ULONG type, RANDOM_NUMBER_GENERATOR_ **ppRng)
 {
     if (!ppRng || !tt_mem_writable(ppRng, sizeof(void *))) return STATUS_INVALID_PARAMETER;
-    *ppRng = nullptr;
-    if (type != 0) return (NTSTATUS)0x80090331;
-    *ppRng = &g_krb_rng;
+    RANDOM_NUMBER_GENERATOR_ *found = nullptr;
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        auto it = g_krb_reg_rng.find(type);
+        if (it != g_krb_reg_rng.end()) found = &it->second;
+        else if (type == 0) found = &g_krb_rng;
+    }
+    *ppRng = found;
+    return found ? STATUS_SUCCESS : (NTSTATUS)0x80090331;
+}
+
+static WINAPI NTSTATUS tt_CDRegisterCSystem(const CRYPTO_SYSTEM_ *pCSys)
+{
+    if (!pCSys || !tt_mem_readable(pCSys, sizeof(CRYPTO_SYSTEM_))) return STATUS_INVALID_PARAMETER;
+    CRYPTO_SYSTEM_ copy;
+    memcpy(&copy, pCSys, sizeof(copy));
+    tt::ScopedLock l(g_krb_ctx_lock);
+    g_krb_reg_csys[copy.EncryptionType] = copy;
     return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_CDRegisterCheckSum(const CHECKSUM_FUNCTION_ *pCSum)
+{
+    if (!pCSum || !tt_mem_readable(pCSum, sizeof(CHECKSUM_FUNCTION_))) return STATUS_INVALID_PARAMETER;
+    CHECKSUM_FUNCTION_ copy;
+    memcpy(&copy, pCSum, sizeof(copy));
+    tt::ScopedLock l(g_krb_ctx_lock);
+    g_krb_reg_csum[copy.CheckSumType] = copy;
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_CDRegisterRng(const RANDOM_NUMBER_GENERATOR_ *pRng)
+{
+    if (!pRng || !tt_mem_readable(pRng, sizeof(RANDOM_NUMBER_GENERATOR_))) return STATUS_INVALID_PARAMETER;
+    RANDOM_NUMBER_GENERATOR_ copy;
+    memcpy(&copy, pRng, sizeof(copy));
+    tt::ScopedLock l(g_krb_ctx_lock);
+    g_krb_reg_rng[copy.Type] = copy;
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_CDBuildVect(ULONG *pCount, ULONG *pEtypes)
+{
+    if (!pCount || !tt_mem_writable(pCount, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    ULONG cap = *pCount;
+    std::vector<ULONG> types = { 18u, 17u, 23u };
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        for (const auto &kv : g_krb_reg_csys) {
+            if (kv.first != 18u && kv.first != 17u && kv.first != 23u)
+                types.push_back(kv.first);
+        }
+    }
+    ULONG needed = (ULONG)types.size();
+    *pCount = needed;
+    if (!pEtypes) return STATUS_SUCCESS;
+    if (cap < needed) return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_mem_writable(pEtypes, bytes))
+        return STATUS_INVALID_PARAMETER;
+    memcpy(pEtypes, types.data(), bytes);
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_CDBuildIntegrityVect(ULONG *pCount, ULONG *pCheckSums)
+{
+    if (!pCount || !tt_mem_writable(pCount, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    ULONG cap = *pCount;
+    std::vector<ULONG> types = { 16u, 15u, 7u, 1u };
+    {
+        tt::ScopedLock l(g_krb_ctx_lock);
+        for (const auto &kv : g_krb_reg_csum) {
+            if (kv.first != 16u && kv.first != 15u && kv.first != 7u && kv.first != 1u)
+                types.push_back(kv.first);
+        }
+    }
+    ULONG needed = (ULONG)types.size();
+    *pCount = needed;
+    if (!pCheckSums) return STATUS_SUCCESS;
+    if (cap < needed) return (NTSTATUS)0xC0000023u /* STATUS_BUFFER_TOO_SMALL */;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)needed, sizeof(ULONG), &bytes) || !tt_mem_writable(pCheckSums, bytes))
+        return STATUS_INVALID_PARAMETER;
+    memcpy(pCheckSums, types.data(), bytes);
+    return STATUS_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_CDFindCommonCSystem(ULONG ClientCount, const ULONG *ClientEtypes, ULONG *SelectedEtype)
+{
+    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    *SelectedEtype = 0;
+    if (ClientCount == 0 || ClientCount > 4096u || !ClientEtypes) return STATUS_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)ClientCount, sizeof(ULONG), &bytes) || !tt_mem_readable(ClientEtypes, bytes))
+        return STATUS_INVALID_PARAMETER;
+    std::vector<ULONG> c(ClientCount);
+    memcpy(c.data(), ClientEtypes, bytes);
+    tt::ScopedLock l(g_krb_ctx_lock);
+    for (ULONG et : c) {
+        if (krb_find_csys_locked(et)) {
+            *SelectedEtype = et;
+            return STATUS_SUCCESS;
+        }
+    }
+    return (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;
+}
+
+static WINAPI NTSTATUS tt_CDFindCommonCSystemWithKey(ULONG ClientCount, const ULONG *ClientEtypes,
+                                                    ULONG KeyCount, const ULONG *KeyEtypes, ULONG *SelectedEtype)
+{
+    if (!SelectedEtype || !tt_mem_writable(SelectedEtype, sizeof(ULONG))) return STATUS_INVALID_PARAMETER;
+    *SelectedEtype = 0;
+    if (ClientCount == 0 || ClientCount > 4096u || !ClientEtypes ||
+        KeyCount == 0 || KeyCount > 4096u || !KeyEtypes)
+        return STATUS_INVALID_PARAMETER;
+    size_t cbytes = 0, kbytes = 0;
+    if (!tt::checked_mul((size_t)ClientCount, sizeof(ULONG), &cbytes) || !tt_mem_readable(ClientEtypes, cbytes) ||
+        !tt::checked_mul((size_t)KeyCount, sizeof(ULONG), &kbytes) || !tt_mem_readable(KeyEtypes, kbytes))
+        return STATUS_INVALID_PARAMETER;
+    std::vector<ULONG> c(ClientCount), k(KeyCount);
+    memcpy(c.data(), ClientEtypes, cbytes);
+    memcpy(k.data(), KeyEtypes, kbytes);
+    tt::ScopedLock l(g_krb_ctx_lock);
+    for (ULONG et : c) {
+        if (!krb_find_csys_locked(et)) continue;
+        for (ULONG ket : k) {
+            if (ket == et) {
+                *SelectedEtype = et;
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+    return (NTSTATUS)0x80090331 /* SEC_E_ALGORITHM_MISMATCH */;
+}
+
+static WINAPI NTSTATUS tt_CDGenerateRandomBits(BYTE *pbBuffer, ULONG cbBuffer)
+{
+    if (cbBuffer == 0) return STATUS_SUCCESS;
+    if (!pbBuffer || cbBuffer > (ULONG)INT32_MAX || !tt_mem_writable(pbBuffer, cbBuffer))
+        return STATUS_INVALID_PARAMETER;
+    return krb_gen_random(pbBuffer, cbBuffer) ? STATUS_SUCCESS : (NTSTATUS)0xC0000001u;
 }
 
 /* ==================================================================
@@ -4846,15 +5064,146 @@ static WINAPI BOOL tt_WINNLS32GetEnableStatus(HWND hWnd)
     return cur;
 }
 
+static WINAPI UINT tt_WINNLS32GetIMEHotKey(HWND hWnd)
+{
+    tt::ScopedLock lk(g_misc_mu);
+    auto it = g_ime_hotkeys.find((uintptr_t)hWnd);
+    return it != g_ime_hotkeys.end() ? it->second : 0u;
+}
+
+static void winnls32_fill_default_profile(HWND hWnd, IMEPROA_ *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->hWnd = hWnd;
+    out->year = 2026; out->month = 1; out->day = 1;
+    out->wVersion = 0x000A0000u;
+    memcpy(out->szDescription, "Microsoft IME", 14);
+    memcpy(out->szName, "IMJP", 5);
+}
+
+static WINAPI BOOL tt_IMP32GetIME(HWND hWnd, IMEPROA_ *lpImePro)
+{
+    if (!lpImePro || !tt_mem_writable(lpImePro, sizeof(IMEPROA_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    IMEPROA_ tmp;
+    {
+        tt::ScopedLock lk(g_misc_mu);
+        if (g_ime_profile_set) tmp = g_ime_profile;
+        else winnls32_fill_default_profile(hWnd, &tmp);
+    }
+    tmp.hWnd = hWnd;
+    memcpy(lpImePro, &tmp, sizeof(tmp));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_IMP32QueryIME(IMEPROA_ *lpImePro)
+{
+    if (!lpImePro || !tt_mem_writable(lpImePro, sizeof(IMEPROA_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    IMEPROA_ tmp;
+    {
+        tt::ScopedLock lk(g_misc_mu);
+        if (g_ime_profile_set) tmp = g_ime_profile;
+        else winnls32_fill_default_profile(nullptr, &tmp);
+    }
+    memcpy(lpImePro, &tmp, sizeof(tmp));
+    return TRUE;
+}
+
+static WINAPI BOOL tt_IMP32SetIME(HWND hWnd, const IMEPROA_ *lpImePro)
+{
+    if (!lpImePro || !tt_mem_readable(lpImePro, sizeof(IMEPROA_))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    IMEPROA_ copy;
+    memcpy(&copy, lpImePro, sizeof(copy));
+    copy.hWnd = hWnd;
+    tt::ScopedLock lk(g_misc_mu);
+    g_ime_profile = copy;
+    g_ime_profile_set = true;
+    return TRUE;
+}
+
+static WINAPI LRESULT tt_IME32SendIMEMessageEx(HWND hWnd, LPARAM lParam)
+{
+    if (!lParam) return 0;
+    void *hMem = (void *)lParam;
+    IMESTRUCT_ st = {};
+    bool from_global = false;
+    SIZE_T gsz = tt_GlobalSize(hMem);
+    if (gsz >= sizeof(IMESTRUCT_)) {
+        void *p = tt_GlobalLock(hMem);
+        if (!p) return 0;
+        memcpy(&st, p, sizeof(st));
+        from_global = true;
+        tt_GlobalUnlock(hMem);
+    } else if (tt_mem_readable((void *)lParam, sizeof(IMESTRUCT_))) {
+        memcpy(&st, (void *)lParam, sizeof(st));
+    } else {
+        return 0;
+    }
+    LRESULT ret = 0;
+    switch (st.fnc) {
+    case 0x0004u: /* IME_SETOPEN */
+        tt_WINNLS32EnableIME(hWnd, st.wParam != 0);
+        ret = 1;
+        break;
+    case 0x0005u: /* IME_GETOPEN */
+        ret = tt_WINNLS32GetEnableStatus(hWnd) ? 1 : 0;
+        break;
+    case 0x0007u: /* IME_GETVERSION */
+        ret = 0x000A0000;
+        break;
+    case 0x0010u: /* IME_SETCONVERSIONMODE */ {
+        tt::ScopedLock lk(g_misc_mu);
+        DWORD prev = g_ime_conv_modes.count((uintptr_t)hWnd) ? g_ime_conv_modes[(uintptr_t)hWnd] : 0u;
+        g_ime_conv_modes[(uintptr_t)hWnd] = (DWORD)st.wParam;
+        ret = (LRESULT)prev;
+        break;
+    }
+    case 0x0011u: /* IME_GETCONVERSIONMODE */ {
+        tt::ScopedLock lk(g_misc_mu);
+        ret = (LRESULT)(g_ime_conv_modes.count((uintptr_t)hWnd) ? g_ime_conv_modes[(uintptr_t)hWnd] : 0u);
+        break;
+    }
+    default:
+        ret = 0;
+        break;
+    }
+    if (from_global) {
+        if (tt_GlobalSize(hMem) >= sizeof(IMESTRUCT_)) {
+            void *p = tt_GlobalLock(hMem);
+            if (p) {
+                ((IMESTRUCT_ *)p)->wParam = (WPARAM)ret;
+                tt_GlobalUnlock(hMem);
+            }
+        }
+    }
+    return ret;
+}
+
+extern "C" bool tt_rtutils_trace_query(DWORD dwTraceID, DWORD *outFlags)
+{
+    tt::ScopedLock lk(g_misc_mu);
+    auto it = g_trace_clients.find(dwTraceID);
+    if (it == g_trace_clients.end()) return false;
+    if (outFlags) *outFlags = it->second.flags;
+    return true;
+}
+
 static WINAPI DWORD tt_TraceRegisterExW(LPCWSTR lpszCallerName, DWORD dwFlags)
 {
-    (void)dwFlags;
     if (!lpszCallerName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
     std::string nm = w2a(lpszCallerName);
     if (nm.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFFu; }
     pthread_mutex_lock(&g_misc_mu);
     DWORD id = g_next_trace_id++;
-    g_trace_clients[id] = nm;
+    g_trace_clients[id] = { nm, dwFlags };
     pthread_mutex_unlock(&g_misc_mu);
     return id;
 }
@@ -5008,6 +5357,17 @@ MSCAT_FWD5(void *, CryptCATPutCatAttrInfo,              HANDLE, LPWSTR, DWORD, D
 MSCAT_FWD7(void *, CryptCATPutMemberInfo,               HANDLE, LPWSTR, LPWSTR, GUID *, DWORD, DWORD, BYTE *)
 MSCAT_FWD1(void *, CryptCATStoreFromHandle,             HANDLE)
 MSCAT_FWD2(BOOL,   IsCatalogFile,                       HANDLE, LPWSTR)
+MSCAT_FWD4(BOOL,   CatalogCompactHashDatabase,          LPCWSTR, LPCWSTR, LPCWSTR, DWORD)
+MSCAT_FWD4(void *, CryptCATCDFEnumAttributes,           void *, void *, void *, void *)
+MSCAT_FWD3(void *, CryptCATCDFEnumMembers,              void *, void *, void *)
+MSCAT_FWD3(BOOL,   CryptCATVerifyMember,                HANDLE, void *, void *)
+MSCAT_FWD3(BOOL,   MsCatConstructHashTag,               DWORD, BYTE *, LPWSTR *)
+static WINAPI void tt_mscat_MsCatFreeHashTag(LPWSTR pwszHashTag)
+{
+    typedef void (WINAPI *fn_t)(LPWSTR);
+    auto f = sat_api<fn_t>("wintrust", "MsCatFreeHashTag");
+    if (f) f(pwszHashTag);
+}
 
 /* ==================================================================
  * EXPORTED FUNCTIONS: 17-30 Remaining Satellites
@@ -5409,7 +5769,7 @@ TT_EXPORTS("ctl3d32", ctl3d32,
     TT_X(Ctl3dUnregister), TT_X(Ctl3dAutoSubclass), TT_X(Ctl3dDlgProc), TT_X(Ctl3dCtlColorEx),
     TT_X(Ctl3dDlgFramePaint), TT_X(Ctl3dSubclassDlgEx), TT_X(Ctl3dWinIniChange),
     TT_X(Ctl3dIsAutoSubclass), TT_X(Ctl3dUnAutoSubclass), TT_X(Ctl3dSubclassCtlEx),
-    TT_X(Ctl3dUnsubclassCtl), TT_X(Ctl3dAutoSubclassEx))
+    TT_X(Ctl3dUnsubclassCtl), TT_X(Ctl3dAutoSubclassEx), TT_X(Ctl3dSetStyle))
 
 TT_EXPORTS("wminet_utils", wminet_utils,
     { "BeginEnumeration", (void *)tt_wminet_BeginEnumeration },
@@ -5457,7 +5817,8 @@ TT_EXPORTS("serialui", serialui,
 
 TT_EXPORTS("wnaspi32", wnaspi32,
     TT_X(GetASPI32SupportInfo), TT_X(SendASPI32Command), TT_X(GetASPI32DLLVersion),
-    TT_X(TranslateASPI32Address), TT_X(GetASPI32Buffer), TT_X(FreeASPI32Buffer))
+    TT_X(TranslateASPI32Address), TT_X(GetASPI32Buffer), TT_X(FreeASPI32Buffer),
+    TT_X(RegisterWOWPost))
 
 TT_EXPORTS("inetcpl.cpl", inetcpl_cpl,
     { "CPlApplet", (void *)tt_inetcpl_CPlApplet },
@@ -5489,10 +5850,16 @@ TT_EXPORTS("cryptdll", cryptdll,
     { "MD5Final", (void *)tt_cryptdll_MD5Final },
     { "MD5Init", (void *)tt_cryptdll_MD5Init },
     { "MD5Update", (void *)tt_cryptdll_MD5Update },
-    TT_X(CDLocateCSystem), TT_X(CDLocateCheckSum), TT_X(CDLocateRng))
+    TT_X(CDLocateCSystem), TT_X(CDLocateCheckSum), TT_X(CDLocateRng),
+    TT_X(CDRegisterCSystem), TT_X(CDRegisterCheckSum), TT_X(CDRegisterRng),
+    TT_X(CDBuildVect), TT_X(CDBuildIntegrityVect),
+    TT_X(CDFindCommonCSystem), TT_X(CDFindCommonCSystemWithKey),
+    TT_X(CDGenerateRandomBits))
 
 TT_EXPORTS("winnls32", winnls32,
-    TT_X(WINNLS32EnableIME), TT_X(WINNLS32GetEnableStatus))
+    TT_X(WINNLS32EnableIME), TT_X(WINNLS32GetEnableStatus),
+    TT_X(WINNLS32GetIMEHotKey), TT_X(IMP32GetIME), TT_X(IMP32QueryIME),
+    TT_X(IMP32SetIME), TT_X(IME32SendIMEMessageEx))
 
 TT_EXPORTS("rtutils", rtutils,
     TT_X(TraceRegisterExA), TT_X(TraceRegisterExW),
@@ -5531,7 +5898,13 @@ TT_EXPORTS("mscat32", mscat32,
     { "CryptCATStoreFromHandle", (void *)tt_mscat_CryptCATStoreFromHandle },
     { "DllRegisterServer", (void *)tt_inetcomm_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_inetcomm_DllUnregisterServer },
-    { "IsCatalogFile", (void *)tt_mscat_IsCatalogFile })
+    { "IsCatalogFile", (void *)tt_mscat_IsCatalogFile },
+    { "CatalogCompactHashDatabase", (void *)tt_mscat_CatalogCompactHashDatabase },
+    { "CryptCATCDFEnumAttributes", (void *)tt_mscat_CryptCATCDFEnumAttributes },
+    { "CryptCATCDFEnumMembers", (void *)tt_mscat_CryptCATCDFEnumMembers },
+    { "CryptCATVerifyMember", (void *)tt_mscat_CryptCATVerifyMember },
+    { "MsCatConstructHashTag", (void *)tt_mscat_MsCatConstructHashTag },
+    { "MsCatFreeHashTag", (void *)tt_mscat_MsCatFreeHashTag })
 
 TT_EXPORTS("pidgen", pidgen,
     TT_X(PIDGenSimpA), TT_X(PIDGenSimpW))
@@ -5566,7 +5939,8 @@ TT_EXPORTS("pstorec", pstorec,
     TT_X(PStoreEnumProviders))
 
 TT_EXPORTS("joy.cpl", joy_cpl,
-    { "CPlApplet", (void *)tt_joy_CPlApplet })
+    { "CPlApplet", (void *)tt_joy_CPlApplet },
+    TT_X(ShowJoyCPL))
 
 TT_EXPORTS("desk.cpl", desk_cpl,
     { "CPlApplet", (void *)tt_desk_CPlApplet })

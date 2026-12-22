@@ -3421,6 +3421,24 @@ static WINAPI HRESULT tt_UnInitLocalMsCtfMonitor(void)
     return S_OK;
 }
 
+static WINAPI BOOL tt_DoMsCtfMonitor(DWORD dwFlags, HANDLE hEventForServiceStop)
+{
+    if (dwFlags & 0xFFFF0000u) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (hEventForServiceStop) {
+        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+        auto wfso = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
+        if (wfso && wfso(hEventForServiceStop, 0) == 0xFFFFFFFFu /* WAIT_FAILED */) {
+            return FALSE;
+        }
+    }
+    tt::ScopedLock g(g_ctfmon_lock);
+    g_ctfmon_flags = dwFlags;
+    return TRUE;
+}
+
 static WINAPI HRESULT tt_msctfmonitor_DllCanUnloadNow(void)
 {
     tt::ScopedLock g(g_ctfmon_lock);
@@ -3569,6 +3587,7 @@ TT_EXPORTS("rasdlg", rasdlg_api,
     TT_X(RouterEntryDlgW))
 
 TT_EXPORTS("msctfmonitor", msctfmonitor_api,
+    TT_X(DoMsCtfMonitor),
     TT_X(InitLocalMsCtfMonitor),
     TT_X(UnInitLocalMsCtfMonitor),
     { "DllCanUnloadNow",     (void *)tt_msctfmonitor_DllCanUnloadNow },

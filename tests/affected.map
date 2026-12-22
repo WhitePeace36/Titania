@@ -8295,3 +8295,7 @@ src/version.cpp                ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleto
 src/msi_package.cpp            ^(test_p2_i386_winmm_msi_1440|msi|msi_patch)\b
 src/builtin_programs.cpp       ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleton)\b
 tests/test_p2_i386_winmm_msi_1440.c ^test_p2_i386_winmm_msi_1440\b
+src/p4_tail_w1.cpp             ^(p2_p4_tail_w1_1440|p4_other_460|p4_db_459|p4_com_classes_490)\b
+src/p4_satellites.cpp          ^p2_p4_tail_w1_1440\b
+src/p4_doc_satellites.cpp      ^p2_p4_tail_w1_1440\b
+tests/test_p2_p4_tail_w1_1440.c ^p2_p4_tail_w1_1440\b

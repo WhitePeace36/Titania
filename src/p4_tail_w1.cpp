@@ -1,0 +1,1545 @@
+/*
+ * Phase 2 Wave 2I — P4 Tail Burn-Down Wave 1:
+ *   - rtutils (46 exports): Tracing printf/vprintf/dump/console, RouterLog*, LogError/LogEvent,
+ *     RouterAssert, MprSetupProtocolEnum/Free, QueueWorkItem, SetIoCompletionProc,
+ *     WaitEvent/WaitEventBinding/WaitTimer/WTFree/DebugPrintWaitWorkerThreads.
+ *   - winbrand (14 exports): BrandingFormatStringForEdition, BrandingLoad*, GetHinstanceByNamespace,
+ *     GetInstalledEULAPath, GetEULAInCurrentUILanguage, GetEULAFile/Ex, InstallEULA.
+ *   - pidgen (5 exports): PIDGenA/W, SetupPIDGenA/W, VerifyPIDSequenceW.
+ *   - odbc32 (4 exports): ODBSetTryWaitValue, ODBCSharedPerfMon, ODBCSharedTraceFlag, ODBCSharedVSFlag.
+ *   - winsqlite3 (2 exports): sqlite3_win32_is_nt, sqlite3_unsupported_selecttrace.
+ *   - mmcndmgr (2 exports): CreateExecutivePlatform, GetAllocCounters (_GetAllocCounters@0).
+ *   - gameux (1 export): GameUxShimW.
+ *   - mprapi (1 export): RasAdminGetErrorString.
+ *   - odbccu32 (1 export): ReleaseCLStmtResources.
+ */
+#include "titania.h"
+#include "com.h"
+#include "util/ascii.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
+#include "util/k32_alloc.h"
+#include "util/str_conv.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+extern "C" bool tt_rtutils_trace_query(DWORD dwTraceID, DWORD *outFlags);
+
+namespace tt_p4_tail_w1 {
+
+template <typename Fn>
+static inline Fn p4_api(const char *dll, const char *name)
+{
+    return (Fn)tt_builtin_lookup(dll, name);
+}
+
+static bool read_guest_wstr(LPCWSTR src, std::u16string &out, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!src) return false;
+    size_t len = 0;
+    if (!tt_safe_cwcsnlen(src, max_chars, &len)) return false;
+    out.assign((const char16_t *)src, len);
+    return true;
+}
+
+static bool read_guest_astr(LPCSTR src, std::string &out, size_t max_chars = 32768)
+{
+    out.clear();
+    if (!src) return false;
+    size_t len = 0;
+    if (!tt_safe_cstrnlen(src, max_chars, &len)) return false;
+    out.assign(src, len);
+    return true;
+}
+
+static LPWSTR alloc_local_wstr(const std::u16string &s)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) return nullptr;
+    LPWSTR p = (LPWSTR)tt_LocalAlloc(0x0040u /* LPTR */, bytes);
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+static LPWSTR alloc_global_wstr(const std::u16string &s)
+{
+    size_t bytes = 0;
+    if (!tt::checked_mul(s.size() + 1u, sizeof(WCHAR), &bytes)) return nullptr;
+    LPWSTR p = (LPWSTR)tt_GlobalAlloc(0x0040u /* GPTR */, bytes);
+    if (!p) return nullptr;
+    if (!s.empty()) memcpy(p, s.data(), s.size() * sizeof(WCHAR));
+    p[s.size()] = 0;
+    return p;
+}
+
+/* ==========================================================================
+ * 1. RTUTILS (46 exports)
+ * ========================================================================== */
+
+static constexpr DWORD RT_TRACE_USE_CONSOLE = 0x00000002u;
+static constexpr DWORD RT_TIMER_INACTIVE    = 3u;
+static constexpr DWORD RT_TIMER_ACTIVE      = 4u;
+
+struct RT_LIST_ENTRY_ {
+    RT_LIST_ENTRY_ *Flink;
+    RT_LIST_ENTRY_ *Blink;
+};
+
+static inline void rt_init_list_head(RT_LIST_ENTRY_ *head)
+{
+    head->Flink = head;
+    head->Blink = head;
+}
+
+typedef void (WINAPI *RT_WORKERFUNCTION_)(PVOID);
+typedef void (WINAPI *RT_IO_COMPLETION_)(DWORD, DWORD, void *);
+
+struct WT_EVENT_ENTRY_;
+struct WAIT_THREAD_ENTRY_;
+
+struct WT_TIMER_ENTRY_ {
+    alignas(8) int64_t te_Timeout;
+    RT_WORKERFUNCTION_ te_Function;
+    PVOID te_Context;
+    DWORD te_ContextSz;
+    BOOL te_RunInServer;
+    DWORD te_Status;
+    DWORD te_ServerId;
+    WAIT_THREAD_ENTRY_ *teP_wte;
+    RT_LIST_ENTRY_ te_ServerLinks;
+    RT_LIST_ENTRY_ te_Links;
+    BOOL te_Flag;
+    DWORD te_TimerId;
+};
+static_assert(offsetof(WT_TIMER_ENTRY_, te_Timeout) == 0, "WT_TIMER_ENTRY_::te_Timeout alignment");
+
+struct WT_WORK_ITEM_ {
+    RT_WORKERFUNCTION_ wi_Function;
+    PVOID wi_Context;
+    DWORD wi_ContextSz;
+    BOOL wi_RunInServer;
+    WT_EVENT_ENTRY_ *wiP_ee;
+    RT_LIST_ENTRY_ wi_ServerLinks;
+    RT_LIST_ENTRY_ wi_Links;
+};
+
+struct WT_EVENT_ENTRY_ {
+    HANDLE ee_Event;
+    BOOL ee_bManualReset;
+    BOOL ee_bInitialState;
+    BOOL ee_bDeleteEvent;
+    DWORD ee_Status;
+    BOOL ee_bHighPriority;
+    RT_LIST_ENTRY_ eeL_wi;
+    BOOL ee_bSignalSingle;
+    BOOL ee_bOwnerSelf;
+    INT ee_ArrayIndex;
+    DWORD ee_ServerId;
+    WAIT_THREAD_ENTRY_ *eeP_wte;
+    RT_LIST_ENTRY_ ee_ServerLinks;
+    RT_LIST_ENTRY_ ee_Links;
+    DWORD ee_RefCount;
+    BOOL ee_bFlag;
+    DWORD ee_EventId;
+};
+
+struct MPR_PROTOCOL_0_ {
+    DWORD dwProtocolId;
+    WCHAR wszProtocol[41];
+    WCHAR wszDLLName[49];
+};
+static_assert(sizeof(MPR_PROTOCOL_0_) == 184, "MPR_PROTOCOL_0_ size mismatch");
+
+struct RouterLogClient_ {
+    std::string source;
+    uint64_t event_count;
+};
+
+static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t g_next_rlog_id = 0x524C0001u;
+static std::unordered_map<uintptr_t, RouterLogClient_> g_rlog_clients;
+static std::unordered_set<void *> g_mpr_proto_allocs;
+static std::unordered_set<WT_EVENT_ENTRY_ *> g_wt_events;
+static std::unordered_set<WT_TIMER_ENTRY_ *> g_wt_timers;
+static std::unordered_set<WT_WORK_ITEM_ *> g_wt_bindings;
+static std::unordered_set<WT_EVENT_ENTRY_ *> g_wt_reg_events;
+static std::unordered_set<WT_TIMER_ENTRY_ *> g_wt_reg_timers;
+static std::unordered_set<WT_WORK_ITEM_ *> g_wt_reg_bindings;
+static DWORD g_next_wt_id = 1;
+
+static bool probe_substr_array_a(DWORD count, LPSTR *arr)
+{
+    if (count == 0) return true;
+    if (count > 256u || !arr) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(LPSTR), &bytes) || !tt_mem_readable(arr, bytes))
+        return false;
+    for (DWORD i = 0; i < count; i++) {
+        LPSTR s = arr[i];
+        if (s && !tt_safe_cstrnlen(s, 65536, nullptr)) return false;
+    }
+    return true;
+}
+
+static bool probe_substr_array_w(DWORD count, LPWSTR *arr)
+{
+    if (count == 0) return true;
+    if (count > 256u || !arr) return false;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)count, sizeof(LPWSTR), &bytes) || !tt_mem_readable(arr, bytes))
+        return false;
+    for (DWORD i = 0; i < count; i++) {
+        LPWSTR s = arr[i];
+        if (s && !tt_safe_cwcsnlen(s, 65536, nullptr)) return false;
+    }
+    return true;
+}
+
+static void rt_format_vprintf_a(LPCSTR fmt, tt_va_list ap)
+{
+    if (!__builtin_expect(tt_debug, 0)) return;
+    typedef int (CDECL *vsn_a_t)(char *, size_t, const char *, tt_va_list);
+    auto fn = p4_api<vsn_a_t>("msvcrt", "_vsnprintf");
+    if (!fn) return;
+    char buf[512];
+    int n = fn(buf, sizeof(buf) - 1, fmt, ap);
+    if (n >= 0) {
+        buf[(size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1] = 0;
+        TT_TRACE("rtutils: %s\n", buf);
+    }
+}
+
+static void rt_format_vprintf_w(LPCWSTR fmt, tt_va_list ap)
+{
+    if (!__builtin_expect(tt_debug, 0)) return;
+    typedef int (CDECL *vsn_w_t)(WCHAR *, size_t, const WCHAR *, tt_va_list);
+    auto fn = p4_api<vsn_w_t>("msvcrt", "_vsnwprintf");
+    if (!fn) return;
+    WCHAR wbuf[512];
+    int n = fn(wbuf, 511, fmt, ap);
+    if (n >= 0) {
+        size_t len = (size_t)n < 512u ? (size_t)n : 511u;
+        wbuf[len] = 0;
+        std::string u8 = tt_u16_to_utf8(std::u16string((const char16_t *)wbuf, len));
+        TT_TRACE("rtutils: %s\n", u8.c_str());
+    }
+}
+
+static DWORD rt_trace_get_console_impl(DWORD dwTraceID, HANDLE *lphConsole)
+{
+    if (!lphConsole || !tt_mem_writable(lphConsole, sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    *lphConsole = nullptr;
+    DWORD flags = 0;
+    if (!tt_rtutils_trace_query(dwTraceID, &flags)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (flags & RT_TRACE_USE_CONSOLE) {
+        typedef HANDLE (WINAPI *get_std_t)(DWORD);
+        auto fn = p4_api<get_std_t>("kernel32", "GetStdHandle");
+        if (fn) {
+            HANDLE h = fn((DWORD)-11 /* STD_OUTPUT_HANDLE */);
+            if (h && h != INVALID_HANDLE_VALUE) *lphConsole = h;
+        }
+    }
+    return 0u;
+}
+
+/* ==========================================================================
+ * 2. WINBRAND (14 exports)
+ * ========================================================================== */
+
+static std::u16string winbrand_edition_display(const std::u16string &ed)
+{
+    if (ed.empty()) return u"Pro";
+    std::string a = tt_u16_to_utf8(ed);
+    if (tt_ascii_strcasecmp(a.c_str(), "Professional") == 0 || tt_ascii_strcasecmp(a.c_str(), "Pro") == 0) return u"Pro";
+    if (tt_ascii_strcasecmp(a.c_str(), "Core") == 0 || tt_ascii_strcasecmp(a.c_str(), "Home") == 0) return u"Home";
+    if (tt_ascii_strcasecmp(a.c_str(), "Enterprise") == 0) return u"Enterprise";
+    if (tt_ascii_strcasecmp(a.c_str(), "Education") == 0) return u"Education";
+    return ed;
+}
+
+static std::u16string winbrand_format_impl(const std::u16string &fmt, const std::u16string &edition)
+{
+    std::u16string ed = winbrand_edition_display(edition);
+    std::u16string long_name = u"Microsoft Windows 11 " + ed;
+    std::u16string s = fmt;
+    auto rep = [&](const std::u16string &tok, const std::u16string &val) {
+        size_t pos = 0;
+        while ((pos = s.find(tok, pos)) != std::u16string::npos) {
+            s.replace(pos, tok.size(), val);
+            pos += val.size();
+        }
+    };
+    rep(u"%WINDOWS_LONG%",      long_name);
+    rep(u"%WINDOWS_SHORT%",     u"Windows 11");
+    rep(u"%WINDOWS_PRODUCT%",   u"Windows 11");
+    rep(u"%WINDOWS_GENERIC%",   u"Windows");
+    rep(u"%WINDOWS_COPYRIGHT%", u"Copyright Microsoft Corporation. All rights reserved.");
+    return s;
+}
+
+static std::u16string winbrand_string_for_id(UINT uID, const std::u16string &edition)
+{
+    std::u16string ed = winbrand_edition_display(edition);
+    switch (uID) {
+    case 10: return u"Windows 11";
+    case 11: return u"Microsoft Windows 11 " + ed;
+    case 12: return u"Windows 11 " + ed;
+    case 13: return u"Microsoft Corporation";
+    case 14: return u"Copyright Microsoft Corporation. All rights reserved.";
+    default: return u"Microsoft Windows 11 " + ed;
+    }
+}
+
+static int winbrand_copy_out(const std::u16string &s, LPWSTR lpBuffer, int cchBufferMax)
+{
+    if (!lpBuffer || cchBufferMax <= 0) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)cchBufferMax, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpBuffer, bytes)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    size_t copy_n = s.size();
+    if (copy_n >= (size_t)cchBufferMax) copy_n = (size_t)cchBufferMax - 1u;
+    if (copy_n > 0) memcpy(lpBuffer, s.data(), copy_n * sizeof(WCHAR));
+    lpBuffer[copy_n] = 0;
+    return (int)copy_n;
+}
+
+/* ==========================================================================
+ * 3. PIDGEN (5 exports)
+ * ========================================================================== */
+
+static bool pidgen_is_valid_key(const std::string &key)
+{
+    size_t alnum = 0;
+    for (char c : key) {
+        if (c == '-') continue;
+        unsigned char uc = (unsigned char)c;
+        if ((uc >= '0' && uc <= '9') || (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z')) {
+            alnum++;
+        } else {
+            return false;
+        }
+    }
+    return alnum == 25u;
+}
+
+static void pidgen_fill_outputs(const std::string &key, const std::string &mpc,
+                                bool is_oem, char pid2_out[24], BYTE *lpbPid3, BOOL *pfCCP)
+{
+    std::string m = mpc.size() >= 5 ? mpc.substr(0, 5) : std::string("55274");
+    uint32_t h = 2166136261u;
+    for (char c : key) {
+        unsigned char uc = (unsigned char)c;
+        if (uc >= 'a' && uc <= 'z') uc = (unsigned char)(uc - 'a' + 'A');
+        h = (h ^ uc) * 16777619u;
+    }
+    uint32_t mid = (h % 9000000u) + 1000000u;
+    uint32_t tail = ((h >> 12) % 90000u) + 10000u;
+    snprintf(pid2_out, 24, "%.5s-%s-%07u-%05u", m.c_str(), is_oem ? "OEM" : "640",
+             (unsigned)mid, (unsigned)tail);
+    if (lpbPid3 && tt_mem_writable(lpbPid3, sizeof(DWORD))) {
+        DWORD cb = 0;
+        memcpy(&cb, lpbPid3, sizeof(DWORD));
+        if (cb >= 164u && tt_mem_writable(lpbPid3, 164u)) {
+            memset(lpbPid3, 0, 164u);
+            DWORD out_cb = 164u;
+            DWORD ver = 3u;
+            memcpy(lpbPid3 + 0, &out_cb, sizeof(DWORD));
+            memcpy(lpbPid3 + 4, &ver, sizeof(DWORD));
+            memcpy(lpbPid3 + 8, pid2_out, 24);
+        }
+    }
+    if (pfCCP && tt_mem_writable(pfCCP, sizeof(BOOL))) *pfCCP = FALSE;
+}
+
+/* ==========================================================================
+ * 4. MMCNDMGR (2 exports) — Named-namespace COM ExecutivePlatform + AllocCounters
+ * ========================================================================== */
+
+struct MmcAllocCounters_ {
+    uint32_t struct_size;
+    uint32_t alloc_count;
+    uint32_t free_count;
+    uint32_t live_objects;
+};
+
+static MmcAllocCounters_ g_mmc_alloc_counters = { sizeof(MmcAllocCounters_), 0, 0, 0 };
+
+class MmcExecutivePlatform final : public tt::IUnknown {
+    std::atomic<ULONG> ref_{1};
+public:
+    MmcExecutivePlatform()
+    {
+        __atomic_fetch_add(&g_mmc_alloc_counters.alloc_count, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&g_mmc_alloc_counters.live_objects, 1u, __ATOMIC_RELAXED);
+    }
+    ~MmcExecutivePlatform()
+    {
+        __atomic_fetch_add(&g_mmc_alloc_counters.free_count, 1u, __ATOMIC_RELAXED);
+        __atomic_fetch_sub(&g_mmc_alloc_counters.live_objects, 1u, __ATOMIC_RELAXED);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        static const GUID kIID_IUnknown = { 0x00000000, 0x0000, 0x0000, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *g = tt_refiid_ptr(riid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        if (tt_guid_eq(*g, kIID_IUnknown)) {
+            *ppv = static_cast<tt::IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG WINAPI Release() override
+    {
+        ULONG r = ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (r == 0) delete this;
+        return r;
+    }
+};
+
+/* ==========================================================================
+ * 5. Shared data globals for odbc32 & winsqlite3
+ * ========================================================================== */
+static DWORD g_odbc_shared_perf_mon   = 0;
+static DWORD g_odbc_shared_trace_flag = 0;
+static DWORD g_odbc_shared_vs_flag    = 0;
+static int   g_sqlite3_unsupported_selecttrace = 0;
+
+} // namespace tt_p4_tail_w1
+
+using namespace tt_p4_tail_w1;
+
+extern "C" {
+
+/* ---- rtutils: Tracing ---- */
+
+static WINAPI DWORD tt_TraceGetConsoleA(DWORD dwTraceID, HANDLE *lphConsole)
+{
+    return rt_trace_get_console_impl(dwTraceID, lphConsole);
+}
+
+static WINAPI DWORD tt_TraceGetConsoleW(DWORD dwTraceID, HANDLE *lphConsole)
+{
+    return rt_trace_get_console_impl(dwTraceID, lphConsole);
+}
+
+static WINAPI DWORD tt_TraceVprintfExA(DWORD dwTraceID, DWORD dwFlags, LPCSTR lpszFormat, tt_va_list arglist)
+{
+    (void)dwFlags;
+    if (!lpszFormat || !tt_safe_cstrnlen(lpszFormat, 65536, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
+    rt_format_vprintf_a(lpszFormat, arglist);
+    return 0u;
+}
+
+static WINAPI DWORD tt_TraceVprintfExW(DWORD dwTraceID, DWORD dwFlags, LPCWSTR lpszFormat, tt_va_list arglist)
+{
+    (void)dwFlags;
+    if (!lpszFormat || !tt_safe_cwcsnlen(lpszFormat, 65536, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
+    rt_format_vprintf_w(lpszFormat, arglist);
+    return 0u;
+}
+
+static CDECL DWORD tt_TracePrintfA(DWORD dwTraceID, LPCSTR lpszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, lpszFormat);
+    DWORD r = tt_TraceVprintfExA(dwTraceID, 0, lpszFormat, ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL DWORD tt_TracePrintfW(DWORD dwTraceID, LPCWSTR lpszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, lpszFormat);
+    DWORD r = tt_TraceVprintfExW(dwTraceID, 0, lpszFormat, ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL DWORD tt_TracePrintfExA(DWORD dwTraceID, DWORD dwFlags, LPCSTR lpszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, lpszFormat);
+    DWORD r = tt_TraceVprintfExA(dwTraceID, dwFlags, lpszFormat, ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL DWORD tt_TracePrintfExW(DWORD dwTraceID, DWORD dwFlags, LPCWSTR lpszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, lpszFormat);
+    DWORD r = tt_TraceVprintfExW(dwTraceID, dwFlags, lpszFormat, ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static WINAPI DWORD tt_TraceDumpExA(DWORD dwTraceID, DWORD dwFlags, BYTE *lpbBytes, DWORD dwByteCount,
+                                    DWORD dwGroupSize, BOOL bAddressPrefix, LPCSTR lpszPrefix)
+{
+    (void)dwFlags; (void)bAddressPrefix;
+    if (lpszPrefix && !tt_safe_cstrnlen(lpszPrefix, 4096, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (dwByteCount > 0 && (!lpbBytes || !tt_mem_readable(lpbBytes, dwByteCount)))
+        return ERROR_INVALID_PARAMETER;
+    if (dwGroupSize != 0 && dwGroupSize != 1 && dwGroupSize != 2 && dwGroupSize != 4)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
+    return 0u;
+}
+
+static WINAPI DWORD tt_TraceDumpExW(DWORD dwTraceID, DWORD dwFlags, BYTE *lpbBytes, DWORD dwByteCount,
+                                    DWORD dwGroupSize, BOOL bAddressPrefix, LPCWSTR lpszPrefix)
+{
+    (void)dwFlags; (void)bAddressPrefix;
+    if (lpszPrefix && !tt_safe_cwcsnlen(lpszPrefix, 4096, nullptr)) return ERROR_INVALID_PARAMETER;
+    if (dwByteCount > 0 && (!lpbBytes || !tt_mem_readable(lpbBytes, dwByteCount)))
+        return ERROR_INVALID_PARAMETER;
+    if (dwGroupSize != 0 && dwGroupSize != 1 && dwGroupSize != 2 && dwGroupSize != 4)
+        return ERROR_INVALID_PARAMETER;
+    if (!tt_rtutils_trace_query(dwTraceID, nullptr)) return ERROR_INVALID_PARAMETER;
+    return 0u;
+}
+
+/* ---- rtutils: RouterLog & Legacy Log API ---- */
+
+static WINAPI HANDLE tt_RouterLogRegisterA(LPCSTR lpszSource)
+{
+    std::string src;
+    if (!read_guest_astr(lpszSource, src, 4096) || src.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    tt::ScopedLock lk(g_rt_mu);
+    uintptr_t h = g_next_rlog_id++;
+    g_rlog_clients[h] = { src, 0 };
+    return (HANDLE)h;
+}
+
+static WINAPI HANDLE tt_RouterLogRegisterW(LPCWSTR lpszSource)
+{
+    std::u16string w;
+    if (!read_guest_wstr(lpszSource, w, 4096) || w.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    std::string src = tt_u16_to_utf8(w);
+    tt::ScopedLock lk(g_rt_mu);
+    uintptr_t h = g_next_rlog_id++;
+    g_rlog_clients[h] = { src, 0 };
+    return (HANDLE)h;
+}
+
+static WINAPI void tt_RouterLogDeregisterA(HANDLE hLogHandle)
+{
+    if (!hLogHandle) return;
+    tt::ScopedLock lk(g_rt_mu);
+    g_rlog_clients.erase((uintptr_t)hLogHandle);
+}
+
+static WINAPI void tt_RouterLogDeregisterW(HANDLE hLogHandle)
+{
+    tt_RouterLogDeregisterA(hLogHandle);
+}
+
+static void rlog_bump_event(HANDLE hLogHandle)
+{
+    if (!hLogHandle) return;
+    tt::ScopedLock lk(g_rt_mu);
+    auto it = g_rlog_clients.find((uintptr_t)hLogHandle);
+    if (it != g_rlog_clients.end()) it->second.event_count++;
+}
+
+static WINAPI void tt_RouterLogEventA(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                      DWORD dwSubStringCount, LPSTR *plpszSubStringArray, DWORD dwErrorCode)
+{
+    (void)dwEventType; (void)dwMessageId; (void)dwErrorCode;
+    if (!hLogHandle || !probe_substr_array_a(dwSubStringCount, plpszSubStringArray)) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventW(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                      DWORD dwSubStringCount, LPWSTR *plpszSubStringArray, DWORD dwErrorCode)
+{
+    (void)dwEventType; (void)dwMessageId; (void)dwErrorCode;
+    if (!hLogHandle || !probe_substr_array_w(dwSubStringCount, plpszSubStringArray)) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventDataA(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                          DWORD dwSubStringCount, LPSTR *plpszSubStringArray,
+                                          DWORD dwDataBytes, BYTE *lpDataBytes)
+{
+    (void)dwEventType; (void)dwMessageId;
+    if (!hLogHandle || !probe_substr_array_a(dwSubStringCount, plpszSubStringArray)) return;
+    if (dwDataBytes > 0 && (!lpDataBytes || !tt_mem_readable(lpDataBytes, dwDataBytes))) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventDataW(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                          DWORD dwSubStringCount, LPWSTR *plpszSubStringArray,
+                                          DWORD dwDataBytes, BYTE *lpDataBytes)
+{
+    (void)dwEventType; (void)dwMessageId;
+    if (!hLogHandle || !probe_substr_array_w(dwSubStringCount, plpszSubStringArray)) return;
+    if (dwDataBytes > 0 && (!lpDataBytes || !tt_mem_readable(lpDataBytes, dwDataBytes))) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventStringA(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                            DWORD dwSubStringCount, LPSTR *plpszSubStringArray,
+                                            DWORD dwErrorCode, DWORD dwErrorIndex)
+{
+    (void)dwEventType; (void)dwMessageId; (void)dwErrorCode; (void)dwErrorIndex;
+    if (!hLogHandle || !probe_substr_array_a(dwSubStringCount, plpszSubStringArray)) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventStringW(HANDLE hLogHandle, DWORD dwEventType, DWORD dwMessageId,
+                                            DWORD dwSubStringCount, LPWSTR *plpszSubStringArray,
+                                            DWORD dwErrorCode, DWORD dwErrorIndex)
+{
+    (void)dwEventType; (void)dwMessageId; (void)dwErrorCode; (void)dwErrorIndex;
+    if (!hLogHandle || !probe_substr_array_w(dwSubStringCount, plpszSubStringArray)) return;
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventValistExA(HANDLE hLogHandle, DWORD dwEventType, DWORD dwErrorCode,
+                                              DWORD dwMessageId, LPCSTR ptszFormat, tt_va_list arglist)
+{
+    (void)dwEventType; (void)dwErrorCode; (void)dwMessageId;
+    if (!hLogHandle) return;
+    if (ptszFormat && !tt_safe_cstrnlen(ptszFormat, 65536, nullptr)) return;
+    if (ptszFormat) rt_format_vprintf_a(ptszFormat, arglist);
+    rlog_bump_event(hLogHandle);
+}
+
+static WINAPI void tt_RouterLogEventValistExW(HANDLE hLogHandle, DWORD dwEventType, DWORD dwErrorCode,
+                                              DWORD dwMessageId, LPCWSTR ptszFormat, tt_va_list arglist)
+{
+    (void)dwEventType; (void)dwErrorCode; (void)dwMessageId;
+    if (!hLogHandle) return;
+    if (ptszFormat && !tt_safe_cwcsnlen(ptszFormat, 65536, nullptr)) return;
+    if (ptszFormat) rt_format_vprintf_w(ptszFormat, arglist);
+    rlog_bump_event(hLogHandle);
+}
+
+static CDECL void tt_RouterLogEventExA(HANDLE hLogHandle, DWORD dwEventType, DWORD dwErrorCode,
+                                       DWORD dwMessageId, LPCSTR ptszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, ptszFormat);
+    tt_RouterLogEventValistExA(hLogHandle, dwEventType, dwErrorCode, dwMessageId, ptszFormat, ap);
+    tt_va_end(ap);
+}
+
+static CDECL void tt_RouterLogEventExW(HANDLE hLogHandle, DWORD dwEventType, DWORD dwErrorCode,
+                                       DWORD dwMessageId, LPCWSTR ptszFormat, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, ptszFormat);
+    tt_RouterLogEventValistExW(hLogHandle, dwEventType, dwErrorCode, dwMessageId, ptszFormat, ap);
+    tt_va_end(ap);
+}
+
+static WINAPI void tt_LogErrorA(DWORD dwMessageId, DWORD cNumberOfSubStrings, LPSTR *plpwsSubStrings, DWORD dwErrorCode)
+{
+    (void)dwMessageId; (void)dwErrorCode;
+    if (!probe_substr_array_a(cNumberOfSubStrings, plpwsSubStrings)) return;
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!LogErrorA(msg=%u, count=%u, err=%u)\n", (unsigned)dwMessageId, (unsigned)cNumberOfSubStrings, (unsigned)dwErrorCode);
+}
+
+static WINAPI void tt_LogErrorW(DWORD dwMessageId, DWORD cNumberOfSubStrings, LPWSTR *plpwsSubStrings, DWORD dwErrorCode)
+{
+    (void)dwMessageId; (void)dwErrorCode;
+    if (!probe_substr_array_w(cNumberOfSubStrings, plpwsSubStrings)) return;
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!LogErrorW(msg=%u, count=%u, err=%u)\n", (unsigned)dwMessageId, (unsigned)cNumberOfSubStrings, (unsigned)dwErrorCode);
+}
+
+static WINAPI void tt_LogEventA(DWORD wEventType, DWORD dwMessageId, DWORD cNumberOfSubStrings, LPSTR *plpwsSubStrings)
+{
+    (void)wEventType; (void)dwMessageId;
+    if (!probe_substr_array_a(cNumberOfSubStrings, plpwsSubStrings)) return;
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!LogEventA(type=%u, msg=%u, count=%u)\n", (unsigned)wEventType, (unsigned)dwMessageId, (unsigned)cNumberOfSubStrings);
+}
+
+static WINAPI void tt_LogEventW(DWORD wEventType, DWORD dwMessageId, DWORD cNumberOfSubStrings, LPWSTR *plpwsSubStrings)
+{
+    (void)wEventType; (void)dwMessageId;
+    if (!probe_substr_array_w(cNumberOfSubStrings, plpwsSubStrings)) return;
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!LogEventW(type=%u, msg=%u, count=%u)\n", (unsigned)wEventType, (unsigned)dwMessageId, (unsigned)cNumberOfSubStrings);
+}
+
+static WINAPI void tt_RouterAssert(LPSTR pszFailedAssertion, LPSTR pszFileName, DWORD dwLineNumber, LPSTR pszMessage)
+{
+    std::string a, f, m;
+    if (pszFailedAssertion) read_guest_astr(pszFailedAssertion, a, 1024);
+    if (pszFileName) read_guest_astr(pszFileName, f, 1024);
+    if (pszMessage) read_guest_astr(pszMessage, m, 1024);
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!RouterAssert(%s @ %s:%u): %s\n", a.c_str(), f.c_str(), (unsigned)dwLineNumber, m.c_str());
+}
+
+/* ---- rtutils: MprSetupProtocolEnum / Free ---- */
+
+static WINAPI DWORD tt_MprSetupProtocolEnum(DWORD dwTransportId, BYTE **lplpBuffer, DWORD *lpdwEntriesRead)
+{
+    if (!lplpBuffer || !tt_mem_writable(lplpBuffer, sizeof(BYTE *)) ||
+        !lpdwEntriesRead || !tt_mem_writable(lpdwEntriesRead, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    *lplpBuffer = nullptr;
+    *lpdwEntriesRead = 0;
+    if (dwTransportId != 0x21u /* PID_IP */) return 0u;
+    MPR_PROTOCOL_0_ *arr = (MPR_PROTOCOL_0_ *)tt_LocalAlloc(0x0040u /* LPTR */, 2u * sizeof(MPR_PROTOCOL_0_));
+    if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
+    arr[0].dwProtocolId = 8u; /* PROTO_IP_RIP */
+    const char16_t *p0 = u"IPRIP2";
+    const char16_t *d0 = u"iprip2.dll";
+    memcpy(arr[0].wszProtocol, p0, 7u * sizeof(WCHAR));
+    memcpy(arr[0].wszDLLName, d0, 11u * sizeof(WCHAR));
+    arr[1].dwProtocolId = 9999u; /* PROTO_IP_BOOTP */
+    const char16_t *p1 = u"IPBOOTP";
+    const char16_t *d1 = u"ipbootp.dll";
+    memcpy(arr[1].wszProtocol, p1, 8u * sizeof(WCHAR));
+    memcpy(arr[1].wszDLLName, d1, 12u * sizeof(WCHAR));
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        g_mpr_proto_allocs.insert(arr);
+    }
+    *lplpBuffer = (BYTE *)arr;
+    *lpdwEntriesRead = 2u;
+    return 0u;
+}
+
+static WINAPI DWORD tt_MprSetupProtocolFree(LPVOID lpBuffer)
+{
+    if (!lpBuffer) return ERROR_INVALID_PARAMETER;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        owned = g_mpr_proto_allocs.erase(lpBuffer) > 0;
+    }
+    if (!owned) return ERROR_INVALID_PARAMETER;
+    tt_LocalFree(lpBuffer);
+    return 0u;
+}
+
+/* ---- rtutils: QueueWorkItem / SetIoCompletionProc ---- */
+
+struct RtWorkThunk_ {
+    RT_WORKERFUNCTION_ fn;
+    PVOID ctx;
+};
+
+static WINAPI DWORD rt_work_trampoline(PVOID param)
+{
+    RtWorkThunk_ *t = (RtWorkThunk_ *)param;
+    RT_WORKERFUNCTION_ fn = t->fn;
+    PVOID ctx = t->ctx;
+    delete t;
+    fn(ctx);
+    return 0;
+}
+
+static WINAPI DWORD tt_QueueWorkItem(RT_WORKERFUNCTION_ functionptr, PVOID context, BOOL serviceinalertablethread)
+{
+    if (!functionptr) return ERROR_INVALID_PARAMETER;
+    typedef BOOL (WINAPI *quwi_t)(DWORD (WINAPI *)(PVOID), PVOID, ULONG);
+    auto fn = p4_api<quwi_t>("kernel32", "QueueUserWorkItem");
+    if (!fn) return ERROR_NOT_ENOUGH_MEMORY;
+    RtWorkThunk_ *t = new (std::nothrow) RtWorkThunk_{ functionptr, context };
+    if (!t) return ERROR_NOT_ENOUGH_MEMORY;
+    ULONG flags = serviceinalertablethread ? 0x00000001u /* WT_EXECUTEINIOTHREAD */ : 0u;
+    if (!fn(rt_work_trampoline, t, flags)) {
+        delete t;
+        DWORD err = tt_get_last_error();
+        return err ? err : 31u /* ERROR_GEN_FAILURE */;
+    }
+    return 0u;
+}
+
+static WINAPI DWORD tt_SetIoCompletionProc(HANDLE FileHandle, RT_IO_COMPLETION_ CompletionProc)
+{
+    if (!FileHandle || FileHandle == INVALID_HANDLE_VALUE || !CompletionProc)
+        return ERROR_INVALID_PARAMETER;
+    typedef BOOL (WINAPI *bind_io_t)(HANDLE, RT_IO_COMPLETION_, ULONG);
+    auto fn = p4_api<bind_io_t>("kernel32", "BindIoCompletionCallback");
+    if (!fn) return ERROR_CALL_NOT_IMPLEMENTED;
+    if (!fn(FileHandle, CompletionProc, 0)) {
+        DWORD err = tt_get_last_error();
+        return err ? err : ERROR_INVALID_HANDLE;
+    }
+    return 0u;
+}
+
+/* ---- rtutils: Wait Worker Thread / Event / Timer API (14 exports) ---- */
+
+static WINAPI WT_EVENT_ENTRY_ *tt_CreateWaitEvent(HANDLE pEvent, void *lpEventAttributes,
+                                                  BOOL bManualReset, BOOL bInitialState,
+                                                  LPCWSTR lpName, BOOL bHighPriority,
+                                                  RT_WORKERFUNCTION_ pFunction, PVOID pContext,
+                                                  DWORD dwContextSz, BOOL bRunInServerContext)
+{
+    if (pEvent == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return nullptr;
+    }
+    if (dwContextSz > 0 && (!pContext || !tt_mem_readable(pContext, dwContextSz))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    HANDLE hEv = pEvent;
+    BOOL own_ev = FALSE;
+    if (!hEv) {
+        typedef HANDLE (WINAPI *cev_w_t)(void *, BOOL, BOOL, LPCWSTR);
+        auto cev = p4_api<cev_w_t>("kernel32", "CreateEventW");
+        if (!cev) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        hEv = cev(lpEventAttributes, bManualReset, bInitialState, lpName);
+        if (!hEv) return nullptr;
+        own_ev = TRUE;
+    }
+    WT_EVENT_ENTRY_ *pee = (WT_EVENT_ENTRY_ *)tt_LocalAlloc(0x0040u /* LPTR */, sizeof(WT_EVENT_ENTRY_));
+    if (!pee) {
+        if (own_ev) {
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(hEv);
+        }
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return nullptr;
+    }
+    pee->ee_Event = hEv;
+    pee->ee_bManualReset = bManualReset;
+    pee->ee_bInitialState = bInitialState;
+    pee->ee_bDeleteEvent = own_ev;
+    pee->ee_bHighPriority = bHighPriority;
+    rt_init_list_head(&pee->eeL_wi);
+    rt_init_list_head(&pee->ee_ServerLinks);
+    rt_init_list_head(&pee->ee_Links);
+    pee->ee_RefCount = 1;
+    if (pFunction) {
+        WT_WORK_ITEM_ *wi = (WT_WORK_ITEM_ *)tt_LocalAlloc(0x0040u, sizeof(WT_WORK_ITEM_));
+        if (wi) {
+            wi->wi_Function = pFunction;
+            wi->wi_ContextSz = dwContextSz;
+            wi->wi_RunInServer = bRunInServerContext;
+            wi->wiP_ee = pee;
+            if (dwContextSz > 0) {
+                wi->wi_Context = tt_LocalAlloc(0x0040u, dwContextSz);
+                if (!wi->wi_Context) {
+                    tt_LocalFree(wi);
+                    wi = nullptr;
+                } else {
+                    memcpy(wi->wi_Context, pContext, dwContextSz);
+                }
+            } else {
+                wi->wi_Context = pContext;
+            }
+            if (wi) {
+                rt_init_list_head(&wi->wi_ServerLinks);
+                wi->wi_Links.Flink = &pee->eeL_wi;
+                wi->wi_Links.Blink = pee->eeL_wi.Blink;
+                pee->eeL_wi.Blink->Flink = &wi->wi_Links;
+                pee->eeL_wi.Blink = &wi->wi_Links;
+                tt::ScopedLock lk(g_rt_mu);
+                g_wt_bindings.insert(wi);
+            }
+        }
+    }
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        pee->ee_EventId = g_next_wt_id++;
+        g_wt_events.insert(pee);
+    }
+    return pee;
+}
+
+static WINAPI WT_WORK_ITEM_ *tt_CreateWaitEventBinding(WT_EVENT_ENTRY_ *pee, RT_WORKERFUNCTION_ pFunction,
+                                                       PVOID pContext, DWORD dwContextSz, BOOL bRunInServerContext)
+{
+    if (!pee || !pFunction) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (dwContextSz > 0 && (!pContext || !tt_mem_readable(pContext, dwContextSz))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        if (!g_wt_events.count(pee)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+    }
+    WT_WORK_ITEM_ *wi = (WT_WORK_ITEM_ *)tt_LocalAlloc(0x0040u, sizeof(WT_WORK_ITEM_));
+    if (!wi) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    wi->wi_Function = pFunction;
+    wi->wi_ContextSz = dwContextSz;
+    wi->wi_RunInServer = bRunInServerContext;
+    wi->wiP_ee = pee;
+    if (dwContextSz > 0) {
+        wi->wi_Context = tt_LocalAlloc(0x0040u, dwContextSz);
+        if (!wi->wi_Context) {
+            tt_LocalFree(wi);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        memcpy(wi->wi_Context, pContext, dwContextSz);
+    } else {
+        wi->wi_Context = pContext;
+    }
+    rt_init_list_head(&wi->wi_ServerLinks);
+    rt_init_list_head(&wi->wi_Links);
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        g_wt_bindings.insert(wi);
+    }
+    return wi;
+}
+
+static WINAPI WT_TIMER_ENTRY_ *tt_CreateWaitTimer(RT_WORKERFUNCTION_ pFunction, PVOID pContext,
+                                                  DWORD dwContextSz, BOOL bRunInServerContext)
+{
+    if (!pFunction) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (dwContextSz > 0 && (!pContext || !tt_mem_readable(pContext, dwContextSz))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    WT_TIMER_ENTRY_ *pte = (WT_TIMER_ENTRY_ *)tt_LocalAlloc(0x0040u, sizeof(WT_TIMER_ENTRY_));
+    if (!pte) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    pte->te_Function = pFunction;
+    pte->te_ContextSz = dwContextSz;
+    pte->te_RunInServer = bRunInServerContext;
+    pte->te_Status = RT_TIMER_INACTIVE;
+    if (dwContextSz > 0) {
+        pte->te_Context = tt_LocalAlloc(0x0040u, dwContextSz);
+        if (!pte->te_Context) {
+            tt_LocalFree(pte);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        memcpy(pte->te_Context, pContext, dwContextSz);
+    } else {
+        pte->te_Context = pContext;
+    }
+    rt_init_list_head(&pte->te_ServerLinks);
+    rt_init_list_head(&pte->te_Links);
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        pte->te_TimerId = g_next_wt_id++;
+        g_wt_timers.insert(pte);
+    }
+    return pte;
+}
+
+static WINAPI DWORD tt_RegisterWaitEventBinding(WT_WORK_ITEM_ *pwiWorkItem)
+{
+    if (!pwiWorkItem) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_rt_mu);
+    if (!g_wt_bindings.count(pwiWorkItem) || !g_wt_events.count(pwiWorkItem->wiP_ee))
+        return ERROR_INVALID_PARAMETER;
+    g_wt_reg_bindings.insert(pwiWorkItem);
+    return 0u;
+}
+
+static WINAPI DWORD tt_DeRegisterWaitEventBinding(WT_WORK_ITEM_ *pwiWorkItem)
+{
+    if (!pwiWorkItem) return ERROR_INVALID_PARAMETER;
+    bool owned = false;
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        g_wt_reg_bindings.erase(pwiWorkItem);
+        owned = g_wt_bindings.erase(pwiWorkItem) > 0;
+        if (owned && pwiWorkItem->wi_Links.Flink && pwiWorkItem->wi_Links.Blink &&
+            pwiWorkItem->wi_Links.Flink != &pwiWorkItem->wi_Links) {
+            pwiWorkItem->wi_Links.Blink->Flink = pwiWorkItem->wi_Links.Flink;
+            pwiWorkItem->wi_Links.Flink->Blink = pwiWorkItem->wi_Links.Blink;
+            rt_init_list_head(&pwiWorkItem->wi_Links);
+        }
+    }
+    if (!owned) return ERROR_INVALID_PARAMETER;
+    if (pwiWorkItem->wi_ContextSz > 0 && pwiWorkItem->wi_Context)
+        tt_LocalFree(pwiWorkItem->wi_Context);
+    tt_LocalFree(pwiWorkItem);
+    return 0u;
+}
+
+static WINAPI DWORD tt_DeRegisterWaitEventBindingSelf(WT_WORK_ITEM_ *pwiWorkItem)
+{
+    return tt_DeRegisterWaitEventBinding(pwiWorkItem);
+}
+
+static WINAPI DWORD tt_RegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEventsToAdd, RT_LIST_ENTRY_ *pLTimersToAdd)
+{
+    if (!pLEventsToAdd && !pLTimersToAdd) return ERROR_INVALID_PARAMETER;
+    std::vector<WT_EVENT_ENTRY_ *> evs;
+    std::vector<WT_TIMER_ENTRY_ *> tms;
+    if (pLEventsToAdd) {
+        if (!tt_mem_readable(pLEventsToAdd, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+        RT_LIST_ENTRY_ *cur = pLEventsToAdd->Flink;
+        for (int limit = 0; cur && cur != pLEventsToAdd && limit < 4096; limit++) {
+            if (!tt_mem_readable(cur, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+            auto *ee = (WT_EVENT_ENTRY_ *)((char *)cur - offsetof(WT_EVENT_ENTRY_, ee_Links));
+            evs.push_back(ee);
+            cur = cur->Flink;
+        }
+    }
+    if (pLTimersToAdd) {
+        if (!tt_mem_readable(pLTimersToAdd, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+        RT_LIST_ENTRY_ *cur = pLTimersToAdd->Flink;
+        for (int limit = 0; cur && cur != pLTimersToAdd && limit < 4096; limit++) {
+            if (!tt_mem_readable(cur, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+            auto *te = (WT_TIMER_ENTRY_ *)((char *)cur - offsetof(WT_TIMER_ENTRY_, te_Links));
+            tms.push_back(te);
+            cur = cur->Flink;
+        }
+    }
+    tt::ScopedLock lk(g_rt_mu);
+    for (auto *ee : evs) if (g_wt_events.count(ee)) g_wt_reg_events.insert(ee);
+    for (auto *te : tms) if (g_wt_timers.count(te)) g_wt_reg_timers.insert(te);
+    return 0u;
+}
+
+static WINAPI DWORD tt_DeRegisterWaitEventsTimers(RT_LIST_ENTRY_ *pLEvents, RT_LIST_ENTRY_ *pLTimers)
+{
+    if (!pLEvents && !pLTimers) return ERROR_INVALID_PARAMETER;
+    std::vector<WT_EVENT_ENTRY_ *> evs;
+    std::vector<WT_TIMER_ENTRY_ *> tms;
+    if (pLEvents) {
+        if (!tt_mem_readable(pLEvents, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+        RT_LIST_ENTRY_ *cur = pLEvents->Flink;
+        for (int limit = 0; cur && cur != pLEvents && limit < 4096; limit++) {
+            if (!tt_mem_readable(cur, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+            evs.push_back((WT_EVENT_ENTRY_ *)((char *)cur - offsetof(WT_EVENT_ENTRY_, ee_Links)));
+            cur = cur->Flink;
+        }
+    }
+    if (pLTimers) {
+        if (!tt_mem_readable(pLTimers, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+        RT_LIST_ENTRY_ *cur = pLTimers->Flink;
+        for (int limit = 0; cur && cur != pLTimers && limit < 4096; limit++) {
+            if (!tt_mem_readable(cur, sizeof(RT_LIST_ENTRY_))) return ERROR_INVALID_PARAMETER;
+            tms.push_back((WT_TIMER_ENTRY_ *)((char *)cur - offsetof(WT_TIMER_ENTRY_, te_Links)));
+            cur = cur->Flink;
+        }
+    }
+    tt::ScopedLock lk(g_rt_mu);
+    for (auto *ee : evs) g_wt_reg_events.erase(ee);
+    for (auto *te : tms) {
+        g_wt_reg_timers.erase(te);
+        if (g_wt_timers.count(te)) te->te_Status = RT_TIMER_INACTIVE;
+    }
+    return 0u;
+}
+
+static WINAPI DWORD tt_DeRegisterWaitEventsTimersSelf(RT_LIST_ENTRY_ *pLEvents, RT_LIST_ENTRY_ *pLTimers)
+{
+    return tt_DeRegisterWaitEventsTimers(pLEvents, pLTimers);
+}
+
+static WINAPI DWORD tt_UpdateWaitTimer(WT_TIMER_ENTRY_ *pte, int64_t *time)
+{
+    if (!pte || !time || !tt_mem_readable(time, sizeof(int64_t))) return ERROR_INVALID_PARAMETER;
+    int64_t tval = 0;
+    memcpy(&tval, time, sizeof(int64_t));
+    tt::ScopedLock lk(g_rt_mu);
+    if (!g_wt_timers.count(pte)) return ERROR_INVALID_PARAMETER;
+    pte->te_Timeout = tval;
+    pte->te_Status = RT_TIMER_ACTIVE;
+    return 0u;
+}
+
+static WINAPI void tt_WTFreeEvent(WT_EVENT_ENTRY_ *peeEvent)
+{
+    if (!peeEvent) return;
+    std::vector<WT_WORK_ITEM_ *> to_free;
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        g_wt_reg_events.erase(peeEvent);
+        if (!g_wt_events.erase(peeEvent)) return;
+        for (auto it = g_wt_bindings.begin(); it != g_wt_bindings.end(); ) {
+            if ((*it)->wiP_ee == peeEvent) {
+                g_wt_reg_bindings.erase(*it);
+                to_free.push_back(*it);
+                it = g_wt_bindings.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (auto *wi : to_free) {
+        if (wi->wi_ContextSz > 0 && wi->wi_Context) tt_LocalFree(wi->wi_Context);
+        tt_LocalFree(wi);
+    }
+    if (peeEvent->ee_bDeleteEvent && peeEvent->ee_Event) {
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        if (auto ch = p4_api<ch_t>("kernel32", "CloseHandle")) ch(peeEvent->ee_Event);
+    }
+    tt_LocalFree(peeEvent);
+}
+
+static WINAPI void tt_WTFreeTimer(WT_TIMER_ENTRY_ *pteTimer)
+{
+    if (!pteTimer) return;
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        g_wt_reg_timers.erase(pteTimer);
+        if (!g_wt_timers.erase(pteTimer)) return;
+    }
+    if (pteTimer->te_ContextSz > 0 && pteTimer->te_Context)
+        tt_LocalFree(pteTimer->te_Context);
+    tt_LocalFree(pteTimer);
+}
+
+static WINAPI void tt_DebugPrintWaitWorkerThreads(DWORD dwDebugLevel)
+{
+    size_t nev = 0, ntm = 0, nbd = 0;
+    {
+        tt::ScopedLock lk(g_rt_mu);
+        nev = g_wt_events.size();
+        ntm = g_wt_timers.size();
+        nbd = g_wt_bindings.size();
+    }
+    if (__builtin_expect(tt_debug, 0))
+        TT_TRACE("rtutils!DebugPrintWaitWorkerThreads(lvl=%u): events=%zu timers=%zu bindings=%zu\n",
+                 (unsigned)dwDebugLevel, nev, ntm, nbd);
+}
+
+/* ---- winbrand (14 exports) ---- */
+
+static WINAPI LPWSTR tt_BrandingFormatStringForEdition(LPCWSTR pszFormat, LPCWSTR pszEdition, DWORD dwFlags)
+{
+    (void)dwFlags;
+    std::u16string fmt, ed;
+    if (!read_guest_wstr(pszFormat, fmt)) return nullptr;
+    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return nullptr;
+    std::u16string out = winbrand_format_impl(fmt, ed);
+    return alloc_global_wstr(out);
+}
+
+static WINAPI int tt_BrandingLoadString(LPCWSTR pszBrand, UINT uID, LPWSTR lpBuffer, int cchBufferMax)
+{
+    std::u16string brand;
+    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return winbrand_copy_out(winbrand_string_for_id(uID, u""), lpBuffer, cchBufferMax);
+}
+
+static WINAPI int tt_BrandingLoadStringForEdition(LPCWSTR pszBrand, UINT uID, LPCWSTR pszEdition,
+                                                  LPWSTR lpBuffer, int cchBufferMax, DWORD dwFlags)
+{
+    (void)dwFlags;
+    std::u16string brand, ed;
+    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return winbrand_copy_out(winbrand_string_for_id(uID, ed), lpBuffer, cchBufferMax);
+}
+
+static WINAPI int tt_BrandingLoadNeutralStringForEdition(LPCWSTR pszBrand, UINT uID, LPCWSTR pszEdition,
+                                                         LPWSTR lpBuffer, int cchBufferMax)
+{
+    return tt_BrandingLoadStringForEdition(pszBrand, uID, pszEdition, lpBuffer, cchBufferMax, 0);
+}
+
+static WINAPI HANDLE tt_BrandingLoadImage(LPCWSTR pszBrand, UINT uID, UINT type, int cx, int cy, UINT fuLoad)
+{
+    (void)uID; (void)fuLoad;
+    std::u16string brand;
+    if (!read_guest_wstr(pszBrand, brand, 256) || brand.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (type == 0u /* IMAGE_BITMAP */) {
+        int w = cx > 0 ? cx : 32;
+        int h = cy > 0 ? cy : 32;
+        if (w > 4096) w = 4096;
+        if (h > 4096) h = 4096;
+        typedef HANDLE (WINAPI *cbmp_t)(int, int, UINT, UINT, const void *);
+        auto fn = p4_api<cbmp_t>("gdi32", "CreateBitmap");
+        return fn ? fn(w, h, 1, 32, nullptr) : nullptr;
+    }
+    if (type == 1u /* IMAGE_ICON */) {
+        typedef HICON (WINAPI *licon_t)(HINSTANCE, LPCWSTR);
+        auto fn = p4_api<licon_t>("user32", "LoadIconW");
+        return fn ? (HANDLE)fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDI_APPLICATION */) : nullptr;
+    }
+    if (type == 2u /* IMAGE_CURSOR */) {
+        typedef HCURSOR (WINAPI *lcur_t)(HINSTANCE, LPCWSTR);
+        auto fn = p4_api<lcur_t>("user32", "LoadCursorW");
+        return fn ? (HANDLE)fn(nullptr, (LPCWSTR)(uintptr_t)32512u /* IDC_ARROW */) : nullptr;
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return nullptr;
+}
+
+static WINAPI HANDLE tt_BrandingLoadBitmap(LPCWSTR pszBrand, UINT uID)
+{
+    return tt_BrandingLoadImage(pszBrand, uID, 0u, 0, 0, 0);
+}
+
+static WINAPI HICON tt_BrandingLoadIcon(LPCWSTR pszBrand, UINT uID)
+{
+    return (HICON)tt_BrandingLoadImage(pszBrand, uID, 1u, 0, 0, 0);
+}
+
+static WINAPI HCURSOR tt_BrandingLoadCursor(LPCWSTR pszBrand, UINT uID)
+{
+    return (HCURSOR)tt_BrandingLoadImage(pszBrand, uID, 2u, 0, 0, 0);
+}
+
+static WINAPI HINSTANCE tt_GetHinstanceByNamespace(LPCWSTR pszNamespace)
+{
+    std::u16string ns;
+    if (!read_guest_wstr(pszNamespace, ns, 256) || ns.empty()) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    typedef HMODULE (WINAPI *gmhw_t)(LPCWSTR);
+    auto fn = p4_api<gmhw_t>("kernel32", "GetModuleHandleW");
+    return fn ? (HINSTANCE)fn((LPCWSTR)u"winbrand.dll") : nullptr;
+}
+
+static HRESULT winbrand_build_eula_path(const std::u16string &root, const std::u16string &ed,
+                                        const std::u16string &chan, const std::u16string &lang,
+                                        LPWSTR *ppszPath)
+{
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(LPWSTR))) return E_INVALIDARG;
+    *ppszPath = nullptr;
+    std::u16string base = root.empty() ? std::u16string(u"C:\\Windows\\System32") : root;
+    std::u16string l    = lang.empty() ? std::u16string(u"en-US") : lang;
+    std::u16string ch   = chan.empty() ? std::u16string(u"Retail") : chan;
+    std::u16string e    = ed.empty()   ? std::u16string(u"Professional") : ed;
+    std::u16string full = base + u"\\" + l + u"\\Licenses\\" + ch + u"\\" + e + u"\\license.rtf";
+    LPWSTR out = alloc_local_wstr(full);
+    if (!out) return E_OUTOFMEMORY;
+    *ppszPath = out;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_GetInstalledEULAPath(LPWSTR *ppszPath)
+{
+    return winbrand_build_eula_path(u"", u"", u"", u"", ppszPath);
+}
+
+static WINAPI HRESULT tt_GetEULAInCurrentUILanguage(LPWSTR *ppszPath)
+{
+    return winbrand_build_eula_path(u"", u"", u"", u"en-US", ppszPath);
+}
+
+static WINAPI HRESULT tt_GetEULAFile(LPCWSTR pszEdition, LPCWSTR pszChannel, LPCWSTR pszLang,
+                                     DWORD dwFlags, LPWSTR *ppszPath)
+{
+    (void)dwFlags;
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(LPWSTR))) return E_INVALIDARG;
+    *ppszPath = nullptr;
+    std::u16string ed, ch, lg;
+    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
+    if (pszChannel && !read_guest_wstr(pszChannel, ch, 256)) return E_INVALIDARG;
+    if (pszLang && !read_guest_wstr(pszLang, lg, 64)) return E_INVALIDARG;
+    return winbrand_build_eula_path(u"", ed, ch, lg, ppszPath);
+}
+
+static WINAPI HRESULT tt_GetEULAFileEx(LPCWSTR pszRoot, LPCWSTR pszEdition, LPCWSTR pszChannel,
+                                       LPCWSTR pszLang, DWORD dwFlags, LPWSTR *ppszPath)
+{
+    (void)dwFlags;
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(LPWSTR))) return E_INVALIDARG;
+    *ppszPath = nullptr;
+    std::u16string root, ed, ch, lg;
+    if (pszRoot && !read_guest_wstr(pszRoot, root, 1024)) return E_INVALIDARG;
+    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
+    if (pszChannel && !read_guest_wstr(pszChannel, ch, 256)) return E_INVALIDARG;
+    if (pszLang && !read_guest_wstr(pszLang, lg, 64)) return E_INVALIDARG;
+    return winbrand_build_eula_path(root, ed, ch, lg, ppszPath);
+}
+
+static WINAPI HRESULT tt_InstallEULA(LPCWSTR pszSource, LPCWSTR pszDest, LPCWSTR pszEdition, DWORD dwFlags)
+{
+    (void)dwFlags;
+    std::u16string src, dst, ed;
+    if (!read_guest_wstr(pszSource, src, 4096) || src.empty()) return E_INVALIDARG;
+    if (pszDest && !read_guest_wstr(pszDest, dst, 4096)) return E_INVALIDARG;
+    if (pszEdition && !read_guest_wstr(pszEdition, ed, 256)) return E_INVALIDARG;
+    return S_OK;
+}
+
+/* ---- pidgen (5 exports) ---- */
+
+static WINAPI BOOL tt_PIDGenA(LPSTR lpstrSecureCdKey, LPCSTR lpstrMpc, LPCSTR lpstrSku, LPCSTR lpstrOemId,
+                              LPSTR lpstrLocal24, LPSTR lpstrPid2, BYTE *lpbPid3, BOOL *pfCCP)
+{
+    (void)lpstrLocal24;
+    std::string key, mpc, sku, oem;
+    if (!read_guest_astr(lpstrSecureCdKey, key, 64) || !pidgen_is_valid_key(key)) return FALSE;
+    if (lpstrMpc && !read_guest_astr(lpstrMpc, mpc, 32)) return FALSE;
+    if (lpstrSku && !read_guest_astr(lpstrSku, sku, 64)) return FALSE;
+    if (lpstrOemId && !read_guest_astr(lpstrOemId, oem, 32)) return FALSE;
+    if (lpstrPid2 && !tt_mem_writable(lpstrPid2, 24u)) return FALSE;
+    char pid2[24] = {};
+    pidgen_fill_outputs(key, mpc, !oem.empty(), pid2, lpbPid3, pfCCP);
+    if (lpstrPid2) memcpy(lpstrPid2, pid2, 24u);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_PIDGenW(LPWSTR lpstrSecureCdKey, LPCWSTR lpstrMpc, LPCWSTR lpstrSku, LPCWSTR lpstrOemId,
+                              LPWSTR lpstrLocal24, LPWSTR lpstrPid2, BYTE *lpbPid3, BOOL *pfCCP)
+{
+    (void)lpstrLocal24;
+    std::u16string wkey, wmpc, wsku, woem;
+    if (!read_guest_wstr(lpstrSecureCdKey, wkey, 64)) return FALSE;
+    std::string key = tt_u16_to_utf8(wkey);
+    if (!pidgen_is_valid_key(key)) return FALSE;
+    if (lpstrMpc && !read_guest_wstr(lpstrMpc, wmpc, 32)) return FALSE;
+    if (lpstrSku && !read_guest_wstr(lpstrSku, wsku, 64)) return FALSE;
+    if (lpstrOemId && !read_guest_wstr(lpstrOemId, woem, 32)) return FALSE;
+    if (lpstrPid2 && !tt_mem_writable(lpstrPid2, 24u * sizeof(WCHAR))) return FALSE;
+    char pid2[24] = {};
+    pidgen_fill_outputs(key, tt_u16_to_utf8(wmpc), !woem.empty(), pid2, lpbPid3, pfCCP);
+    if (lpstrPid2) {
+        for (size_t i = 0; i < 24u; i++) lpstrPid2[i] = (WCHAR)(unsigned char)pid2[i];
+    }
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetupPIDGenA(LPSTR lpstrSecureCdKey, LPCSTR lpstrRpc, LPCSTR lpstrSku, BOOL fOem,
+                                   LPSTR lpstrPid2, BYTE *lpbPid3, BOOL *pfCCP)
+{
+    return tt_PIDGenA(lpstrSecureCdKey, lpstrRpc, lpstrSku, fOem ? "OEM" : nullptr, nullptr, lpstrPid2, lpbPid3, pfCCP);
+}
+
+static WINAPI BOOL tt_SetupPIDGenW(LPWSTR lpstrSecureCdKey, LPCWSTR lpstrRpc, LPCWSTR lpstrSku, BOOL fOem,
+                                   LPWSTR lpstrPid2, BYTE *lpbPid3, BOOL *pfCCP)
+{
+    return tt_PIDGenW(lpstrSecureCdKey, lpstrRpc, lpstrSku, fOem ? (LPCWSTR)u"OEM" : nullptr, nullptr, lpstrPid2, lpbPid3, pfCCP);
+}
+
+static WINAPI DWORD tt_VerifyPIDSequenceW(BOOL fOem, DWORD dwSeq, LPCWSTR pszSKU)
+{
+    (void)fOem;
+    std::u16string sku;
+    if (!read_guest_wstr(pszSKU, sku, 64) || sku.empty() || dwSeq == 0)
+        return ERROR_INVALID_PARAMETER;
+    return 0u;
+}
+
+/* ---- odbc32 (4 exports) & odbccu32 (1 export) ---- */
+
+static WINAPI BOOL tt_ODBSetTryWaitValue(DWORD val)
+{
+    typedef BOOL (WINAPI *set_tw_t)(DWORD);
+    auto fn = p4_api<set_tw_t>("odbc32", "ODBCSetTryWaitValue");
+    return fn ? fn(val) : FALSE;
+}
+
+static WINAPI short tt_ReleaseCLStmtResources(void *hstmt)
+{
+    if (!hstmt) return -2 /* SQL_INVALID_HANDLE */;
+    typedef short (WINAPI *free_stmt_t)(void *, unsigned short);
+    auto fn = p4_api<free_stmt_t>("odbccu32", "SQLFreeStmt");
+    return fn ? fn(hstmt, 0 /* SQL_CLOSE */) : 0 /* SQL_SUCCESS */;
+}
+
+/* ---- winsqlite3 (2 exports) ---- */
+
+static WINAPI int tt_sqlite3_win32_is_nt(void)
+{
+    return 1;
+}
+
+/* ---- mmcndmgr (2 exports) ---- */
+
+static WINAPI HRESULT tt_CreateExecutivePlatform(void **ppOut)
+{
+    if (!ppOut || !tt_mem_writable(ppOut, sizeof(void *))) return E_POINTER;
+    *ppOut = nullptr;
+    auto *obj = new (std::nothrow) MmcExecutivePlatform();
+    if (!obj) return E_OUTOFMEMORY;
+    *ppOut = static_cast<tt::IUnknown *>(obj);
+    return S_OK;
+}
+
+static WINAPI void *tt_GetAllocCounters(void)
+{
+    return &g_mmc_alloc_counters;
+}
+
+/* ---- gameux (1 export) ---- */
+
+static WINAPI void tt_GameUxShimW(HWND hwnd, HINSTANCE hinst, LPWSTR lpszCmdLine, int nCmdShow)
+{
+    (void)hwnd; (void)hinst; (void)nCmdShow;
+    if (!lpszCmdLine) return;
+    std::u16string cmd;
+    if (!read_guest_wstr(lpszCmdLine, cmd, 4096)) return;
+    if (__builtin_expect(tt_debug, 0)) {
+        std::string u8 = tt_u16_to_utf8(cmd);
+        TT_TRACE("gameux!GameUxShimW(%s)\n", u8.c_str());
+    }
+}
+
+/* ---- mprapi (1 export) ---- */
+
+static WINAPI DWORD tt_RasAdminGetErrorString(UINT ResourceId, WCHAR *lpszString, DWORD InBufSize)
+{
+    if (!lpszString || InBufSize == 0) return ERROR_INVALID_PARAMETER;
+    size_t bytes = 0;
+    if (!tt::checked_mul((size_t)InBufSize, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpszString, bytes))
+        return ERROR_INVALID_PARAMETER;
+    typedef DWORD (WINAPI *mpr_err_t)(DWORD, WCHAR **);
+    auto fn = p4_api<mpr_err_t>("mprapi", "MprAdminGetErrorString");
+    if (!fn) return 317u /* ERROR_MR_MID_NOT_FOUND */;
+    WCHAR *tmp = nullptr;
+    DWORD err = fn((DWORD)ResourceId, &tmp);
+    if (err != 0 || !tmp) {
+        if (tmp) tt_LocalFree(tmp);
+        return err ? err : 317u;
+    }
+    size_t len = tt_wcslen(tmp);
+    if (len + 1u > (size_t)InBufSize) {
+        if (InBufSize > 1u) memcpy(lpszString, tmp, (InBufSize - 1u) * sizeof(WCHAR));
+        lpszString[InBufSize - 1u] = 0;
+        tt_LocalFree(tmp);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    memcpy(lpszString, tmp, (len + 1u) * sizeof(WCHAR));
+    tt_LocalFree(tmp);
+    return 0u;
+}
+
+} // extern "C"
+
+TT_EXPORTS("rtutils", rtutils_tail_w1,
+    TT_X(CreateWaitEvent),
+    TT_X(CreateWaitEventBinding),
+    TT_X(CreateWaitTimer),
+    TT_X(DeRegisterWaitEventBinding),
+    TT_X(DeRegisterWaitEventBindingSelf),
+    TT_X(DeRegisterWaitEventsTimers),
+    TT_X(DeRegisterWaitEventsTimersSelf),
+    TT_X(DebugPrintWaitWorkerThreads),
+    TT_X(LogErrorA),
+    TT_X(LogErrorW),
+    TT_X(LogEventA),
+    TT_X(LogEventW),
+    TT_X(MprSetupProtocolEnum),
+    TT_X(MprSetupProtocolFree),
+    TT_X(QueueWorkItem),
+    TT_X(RegisterWaitEventBinding),
+    TT_X(RegisterWaitEventsTimers),
+    TT_X(RouterAssert),
+    TT_X(RouterLogDeregisterA),
+    TT_X(RouterLogDeregisterW),
+    TT_X(RouterLogEventA),
+    TT_X(RouterLogEventDataA),
+    TT_X(RouterLogEventDataW),
+    TT_X(RouterLogEventExA),
+    TT_X(RouterLogEventExW),
+    TT_X(RouterLogEventStringA),
+    TT_X(RouterLogEventStringW),
+    TT_X(RouterLogEventValistExA),
+    TT_X(RouterLogEventValistExW),
+    TT_X(RouterLogEventW),
+    TT_X(RouterLogRegisterA),
+    TT_X(RouterLogRegisterW),
+    TT_X(SetIoCompletionProc),
+    TT_X(TraceDumpExA),
+    TT_X(TraceDumpExW),
+    TT_X(TraceGetConsoleA),
+    TT_X(TraceGetConsoleW),
+    TT_X(TracePrintfA),
+    TT_X(TracePrintfExA),
+    TT_X(TracePrintfExW),
+    TT_X(TracePrintfW),
+    TT_X(TraceVprintfExA),
+    TT_X(TraceVprintfExW),
+    TT_X(UpdateWaitTimer),
+    TT_X(WTFreeEvent),
+    TT_X(WTFreeTimer))
+
+TT_EXPORTS("winbrand", winbrand_tail_w1,
+    TT_X(BrandingFormatStringForEdition),
+    TT_X(BrandingLoadBitmap),
+    TT_X(BrandingLoadCursor),
+    TT_X(BrandingLoadIcon),
+    TT_X(BrandingLoadImage),
+    TT_X(BrandingLoadNeutralStringForEdition),
+    TT_X(BrandingLoadString),
+    TT_X(BrandingLoadStringForEdition),
+    TT_X(GetEULAFile),
+    TT_X(GetEULAFileEx),
+    TT_X(GetEULAInCurrentUILanguage),
+    TT_X(GetHinstanceByNamespace),
+    TT_X(GetInstalledEULAPath),
+    TT_X(InstallEULA))
+
+TT_EXPORTS("pidgen", pidgen_tail_w1,
+    TT_X(PIDGenA),
+    TT_X(PIDGenW),
+    TT_X(SetupPIDGenA),
+    TT_X(SetupPIDGenW),
+    TT_X(VerifyPIDSequenceW))
+
+TT_EXPORTS("odbc32", odbc32_tail_w1,
+    TT_X(ODBSetTryWaitValue),
+    { "ODBCSharedPerfMon",   (void *)&g_odbc_shared_perf_mon },
+    { "ODBCSharedTraceFlag", (void *)&g_odbc_shared_trace_flag },
+    { "ODBCSharedVSFlag",    (void *)&g_odbc_shared_vs_flag })
+
+TT_EXPORTS("odbccu32", odbccu32_tail_w1,
+    TT_X(ReleaseCLStmtResources))
+
+TT_EXPORTS("winsqlite3", winsqlite3_tail_w1,
+    TT_X(sqlite3_win32_is_nt),
+    { "sqlite3_unsupported_selecttrace", (void *)&g_sqlite3_unsupported_selecttrace })
+
+TT_EXPORTS("mmcndmgr", mmcndmgr_tail_w1,
+    TT_X(CreateExecutivePlatform),
+    TT_X(GetAllocCounters),
+    { "_GetAllocCounters@0", (void *)tt_GetAllocCounters })
+
+TT_EXPORTS("gameux", gameux_tail_w1,
+    TT_X(GameUxShimW))
+
+TT_EXPORTS("mprapi", mprapi_tail_w1,
+    TT_X(RasAdminGetErrorString))
