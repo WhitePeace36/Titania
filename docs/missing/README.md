@@ -1,6 +1,6 @@
 # What Titania still lacks for Windows parity
 
-Generated on Titania 201f5729d against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
+Generated on Titania b7f890691 against Windows' export lists (Wine's spec files, commented entries included), the COM/WinRT classes Wine registers, and the COM interfaces of Microsoft's headers for the APIs in the P1/P2 files. A function counts as implemented when the loader finds it and its body does real work; stubs that ignore their arguments and return a fixed value are listed as work.
 
 ## Priorities
 
@@ -41,8 +41,8 @@ Generated on Titania 201f5729d against Windows' export lists (Wine's spec files,
 | [P3 Core Windows: shell and path functions](p3-4-shell.md) | 0 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: security, registry and crypto (advapi32, crypt32, bcrypt)](p3-5-security.md) | 0 | 0 | 0 | 0 | 0 |
 | [P3 Core Windows: C runtime of the OS (ucrtbase, msvcrt)](p3-6-crt.md) | 0 | 0 | 0 | 0 | 0 |
-| [P4 Everything else](p4-other.md) | 1876 | 0 | 0 | 0 | 0 |
-| **Total** | 1877 | 0 | 0 | 0 | 31 |
+| [P4 Everything else](p4-other.md) | 1055 | 0 | 0 | 0 | 0 |
+| **Total** | 1056 | 0 | 0 | 0 | 31 |
 
 ## Reading an item
 
