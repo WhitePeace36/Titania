@@ -290,8 +290,9 @@ static DWORD WINAPI churn_worker(LPVOID arg)
 {
     (void)arg;
     WaitForSingleObject(g_start_ev, 10000);
+    ULONG n = 0;
     while (!InterlockedCompareExchange(&g_churn_stop, 0, 0)) {
-        PVOID h = AddVectoredExceptionHandler(0, noop_veh);
+        PVOID h = AddVectoredExceptionHandler(n++ & 1u, noop_veh);
         if (h) RemoveVectoredExceptionHandler(h);
     }
     return 0;
@@ -384,13 +385,14 @@ int main(void)
         CHECK((peb_cpf() & CPF_USING_VEH) == 0, "USING_VEH leaked after peer-remove");
     }
 
-    /* 7. Concurrent 8-thread INT3 storm + Add/Remove VEH churn */
+    /* 7. Concurrent 8-thread INT3 storm + Add/Remove VEH churn (exercises i >= 1 veh_snap_gen path) */
     {
         g_storm_hits = 0;
         g_churn_stop = 0;
         g_start_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-        PVOID vh = AddVectoredExceptionHandler(1, storm_int3_veh);
-        CHECK(vh != NULL && g_start_ev != NULL, "storm setup");
+        PVOID vh_head = AddVectoredExceptionHandler(1, noop_veh);
+        PVOID vh = AddVectoredExceptionHandler(0, storm_int3_veh);
+        CHECK(vh_head != NULL && vh != NULL && g_start_ev != NULL, "storm setup");
         HANDLE workers[NTHREADS], churn;
         for (int i = 0; i < NTHREADS; i++)
             workers[i] = CreateThread(NULL, 0, storm_worker, (LPVOID)(intptr_t)STORM_ITERS, 0, NULL);
@@ -401,6 +403,7 @@ int main(void)
         if (churn) { WaitForSingleObject(churn, 10000); CloseHandle(churn); }
         for (int i = 0; i < NTHREADS; i++) if (workers[i]) CloseHandle(workers[i]);
         CloseHandle(g_start_ev);
+        CHECK(RemoveVectoredExceptionHandler(vh_head) != 0, "RemoveVEH storm head");
         CHECK(RemoveVectoredExceptionHandler(vh) != 0, "RemoveVEH storm");
         CHECK((peb_cpf() & CPF_USING_VEH) == 0, "USING_VEH leaked after storm (0x%x)", peb_cpf());
         CHECK(g_storm_hits == NTHREADS * STORM_ITERS, "storm hits=%ld want %d",

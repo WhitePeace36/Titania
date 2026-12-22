@@ -372,11 +372,15 @@ static inline bool is_known_code_signal(DWORD64 pc, bool allow_cache_update)
 {
     uintptr_t p = (uintptr_t)pc;
     unsigned cur_seq = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
-    if (__builtin_expect(!(cur_seq & 1u) && cur_seq == known_mod_hit.seq &&
-                         known_mod_hit.hi > known_mod_hit.lo &&
-                         p >= known_mod_hit.lo && p < known_mod_hit.hi &&
-                         __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL, 1))
-        return true;
+    unsigned cached_seq = __atomic_load_n(&known_mod_hit.seq, __ATOMIC_RELAXED);
+    if (__builtin_expect(!(cur_seq & 1u) && cur_seq == cached_seq &&
+                         __atomic_load_n(&tt_modtab_cur, __ATOMIC_RELAXED) != NULL, 1)) {
+        __atomic_signal_fence(__ATOMIC_ACQUIRE);
+        uintptr_t lo = __atomic_load_n(&known_mod_hit.lo, __ATOMIC_RELAXED);
+        uintptr_t hi = __atomic_load_n(&known_mod_hit.hi, __ATOMIC_RELAXED);
+        if (__builtin_expect(hi > lo && p >= lo && p < hi, 1))
+            return true;
+    }
 
     bool mod_known = false;
     uintptr_t mod_lo = 0, mod_hi = 0;
@@ -397,12 +401,12 @@ static inline bool is_known_code_signal(DWORD64 pc, bool allow_cache_update)
     }
     if (mod_known) {
         if (allow_cache_update && !(cache_seq & 1u)) {
-            known_mod_hit.seq = 1u;
+            __atomic_store_n(&known_mod_hit.seq, 1u, __ATOMIC_RELAXED);
             __atomic_signal_fence(__ATOMIC_RELEASE);
-            known_mod_hit.lo = mod_lo;
-            known_mod_hit.hi = mod_hi;
+            __atomic_store_n(&known_mod_hit.lo, mod_lo, __ATOMIC_RELAXED);
+            __atomic_store_n(&known_mod_hit.hi, mod_hi, __ATOMIC_RELAXED);
             __atomic_signal_fence(__ATOMIC_RELEASE);
-            known_mod_hit.seq = cache_seq;
+            __atomic_store_n(&known_mod_hit.seq, cache_seq, __ATOMIC_RELAXED);
         }
         return true;
     }
@@ -1559,8 +1563,8 @@ static veh_reclaim_batch veh_publish_snap_locked(veh *head, veh_snap *ns)
     int idx = veh_list_idx(head);
     uint64_t gen = veh_snap_gen[idx] + 1u;
     if (ns) ns->gen = gen;
+    __atomic_store_n(&veh_snap_gen[idx], gen, __ATOMIC_SEQ_CST);
     veh_snap *old = __atomic_exchange_n(&veh_snap_cur[idx], ns, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&veh_snap_gen[idx], gen, __ATOMIC_RELEASE);
     if (old) { old->retire_next = veh_retired; veh_retired = old; }
     return veh_reclaim_detach_locked();
 }
@@ -1991,10 +1995,6 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
-/* Snapshot live handler pointers+ids under shared rdlock and pre-refcount the first handler in the same
- * pass so concurrent VEH threads never serialize. veh_drop_ref validates (v == target && v->id == id)
- * under rdlock before CASing refs > 1, escalating to wrlock only when refs drops to 0 to unlink/free
- * (matching Win11 RtlpRemoveVectoredHandler refcount semantics safely even under double-remove). */
 static __attribute__((noinline, cold)) void trace_veh_pre(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *fn)
 {
     DWORD code = rec ? rec->ExceptionCode : 0;
@@ -2067,7 +2067,7 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
     {
         unsigned stripe = veh_stripe_idx();
         __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-        veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_ACQUIRE);
+        veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
         if (s && s->count) {
             snap_gen = s->gen;
             k = s->count;
@@ -2117,10 +2117,10 @@ static __attribute__((noinline)) LONG call_veh(veh *head, EXCEPTION_RECORD *rec,
             bool pinned = false;
             unsigned stripe = veh_stripe_idx();
             __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&veh_snap_gen[idx], __ATOMIC_ACQUIRE) == snap_gen, 1)) {
+            if (__builtin_expect(__atomic_load_n(&veh_snap_gen[idx], __ATOMIC_SEQ_CST) == snap_gen, 1)) {
                 pinned = veh_try_addref(cur);
             } else {
-                veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_ACQUIRE);
+                veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
                 if (s) {
                     for (size_t j = 0; j < s->count; j++) {
                         if (s->items[j].v == cur && s->items[j].id == id) {

@@ -145,8 +145,8 @@ static veh_reclaim_batch veh_publish_snap_locked(veh *head, veh_snap *ns)
     int idx = veh_list_idx(head);
     uint64_t gen = veh_snap_gen[idx] + 1u;
     if (ns) ns->gen = gen;
+    __atomic_store_n(&veh_snap_gen[idx], gen, __ATOMIC_SEQ_CST);
     veh_snap *old = __atomic_exchange_n(&veh_snap_cur[idx], ns, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&veh_snap_gen[idx], gen, __ATOMIC_RELEASE);
     if (old) { old->retire_next = veh_retired; veh_retired = old; }
     return veh_reclaim_detach_locked();
 }
@@ -350,7 +350,7 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
     {
         unsigned stripe = veh_stripe_idx();
         __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-        veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_ACQUIRE);
+        veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
         if (s && s->count) {
             snap_gen = s->gen;
             k = s->count;
@@ -389,10 +389,10 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
             bool pinned = false;
             unsigned stripe = veh_stripe_idx();
             __atomic_fetch_add(&veh_reader_stripes[stripe].n, 1u, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&veh_snap_gen[idx], __ATOMIC_ACQUIRE) == snap_gen, 1)) {
+            if (__builtin_expect(__atomic_load_n(&veh_snap_gen[idx], __ATOMIC_SEQ_CST) == snap_gen, 1)) {
                 pinned = veh_try_addref(cur);
             } else {
-                veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_ACQUIRE);
+                veh_snap *s = __atomic_load_n(&veh_snap_cur[idx], __ATOMIC_SEQ_CST);
                 if (s) {
                     for (size_t j = 0; j < s->count; j++) {
                         if (s->items[j].v == cur && s->items[j].id == id) {
