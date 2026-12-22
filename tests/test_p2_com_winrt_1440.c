@@ -158,6 +158,7 @@ typedef struct {
     const void *lpVtbl;
     LONG refs;
     IDef_t *def;
+    IShutdownArgs_t *saved_args;
     HANDLE ev_started;
     HANDLE ev_completed;
     LONG completed_count;
@@ -175,6 +176,8 @@ static HRESULT WINAPI on_starting_inv(void *self, IUnknown *sender, IUnknown *ar
     (void)sender;
     ShutdownTestCtx *c = (ShutdownTestCtx *)self;
     IShutdownArgs_t *sa = (IShutdownArgs_t *)args;
+    sa->lpVtbl->AddRef(sa);
+    c->saved_args = sa;
     c->null_hr = sa->lpVtbl->GetDeferral(sa, NULL);
     IUnknown *u = NULL;
     if (SUCCEEDED(sa->lpVtbl->GetDeferral(sa, &u)) && u) {
@@ -239,8 +242,8 @@ static void test_coremessaging_deferral(void)
     CHECK(SUCCEEDED(hr) && dq != NULL, "get_DispatcherQueue hr=0x%lx", (unsigned long)hr);
     if (!dq) { ctrl->lpVtbl->Release(ctrl); return; }
 
-    ShutdownTestCtx start_ctx = { &g_starting_vtbl, 1, NULL, CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0, S_OK, 0, 0 };
-    ShutdownTestCtx comp_ctx  = { &g_completed_vtbl, 1, NULL, NULL, CreateEventW(NULL, TRUE, FALSE, NULL), 0, S_OK, 0, 0 };
+    ShutdownTestCtx start_ctx = { &g_starting_vtbl, 1, NULL, NULL, CreateEventW(NULL, TRUE, FALSE, NULL), NULL, 0, S_OK, 0, 0 };
+    ShutdownTestCtx comp_ctx  = { &g_completed_vtbl, 1, NULL, NULL, NULL, CreateEventW(NULL, TRUE, FALSE, NULL), 0, S_OK, 0, 0 };
     EventRegistrationToken_ t1 = { 0 }, t2 = { 0 };
     CHECK(SUCCEEDED(dq->lpVtbl->add_ShutdownStarting(dq, (IUnknown *)&start_ctx, &t1)), "add_ShutdownStarting");
     CHECK(SUCCEEDED(dq->lpVtbl->add_ShutdownCompleted(dq, (IUnknown *)&comp_ctx, &t2)), "add_ShutdownCompleted");
@@ -257,6 +260,16 @@ static void test_coremessaging_deferral(void)
     /* ShutdownCompleted must NOT have fired yet while deferral is held */
     CHECK(WaitForSingleObject(comp_ctx.ev_completed, 100) == WAIT_TIMEOUT, "Shutdown held while deferral active");
     CHECK(comp_ctx.completed_count == 0, "completed_count == 0 during deferral");
+
+    /* Late GetDeferral() after ShutdownStarting handler returned must fail with E_ILLEGAL_METHOD_CALL */
+    if (start_ctx.saved_args) {
+        IUnknown *late_def = NULL;
+        HRESULT lhr = start_ctx.saved_args->lpVtbl->GetDeferral(start_ctx.saved_args, &late_def);
+        CHECK(lhr == (HRESULT)0x8000000E && late_def == NULL, "Late GetDeferral rejected hr=0x%lx", (unsigned long)lhr);
+        if (late_def) IUnknown_Release(late_def);
+        start_ctx.saved_args->lpVtbl->Release(start_ctx.saved_args);
+        start_ctx.saved_args = NULL;
+    }
 
     /* Work can still be enqueued while ShutdownStarting deferral is active */
     SimpleWorkCb wcb = { &g_work_vtbl, 0 };
@@ -291,6 +304,7 @@ static const GUID IID_IContentType_t   = { 0x97d098a5, 0x3b99, 0x4de9, { 0x88,0x
 static const GUID IID_IStorageItem_t   = { 0x4207a996, 0xca2f, 0x42f7, { 0xbd,0xe8,0x8b,0x10,0x45,0x7a,0x7f,0x30 } };
 static const GUID IID_IStorageFile_t   = { 0xfa3f6186, 0x4214, 0x428c, { 0xa6,0x4c,0x14,0xc9,0xac,0x73,0x15,0xea } };
 static const GUID IID_IStorageFolder_t = { 0x72d1cb78, 0xb3ef, 0x4f75, { 0xa8,0x0b,0x6f,0xd9,0xda,0xe2,0x94,0x4b } };
+static const GUID IID_IStorageStreamTx_t = { 0xf67cf363, 0xa53d, 0x4d94, { 0xae,0x2c,0x67,0x23,0x2d,0x93,0xac,0xdd } };
 static const GUID IID_IBasicProps_t    = { 0xd05d55db, 0x785e, 0x4a66, { 0xbe,0x02,0x9b,0xee,0xc5,0x8a,0xea,0x81 } };
 static const GUID IID_IAccessList_t    = { 0x2caff6ad, 0xde90, 0x47f5, { 0xb2,0xc3,0xdd,0x36,0xc9,0xfd,0xd4,0x53 } };
 static const GUID IID_IVecView_ALE_t   = { 0x42b49b8a, 0x3014, 0x5d27, { 0x8f,0x2c,0x1e,0xf5,0xee,0x89,0xec,0x00 } };
@@ -358,6 +372,40 @@ typedef struct {
     HRESULT (WINAPI *IsOfType)(IStorageItem_t *, INT32, BYTE *);
 } IStorageItemVtbl_t;
 struct IStorageItem_t { const IStorageItemVtbl_t *lpVtbl; };
+
+typedef struct IStorageFile_t IStorageFile_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IStorageFile_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IStorageFile_t *);
+    ULONG   (WINAPI *Release)(IStorageFile_t *);
+    void *pad[3];
+    HRESULT (WINAPI *get_FileType)(IStorageFile_t *, HSTRING_ *);
+    HRESULT (WINAPI *get_ContentType)(IStorageFile_t *, HSTRING_ *);
+    HRESULT (WINAPI *OpenAsync)(IStorageFile_t *, INT32, IAsyncOpPtr_t **);
+    HRESULT (WINAPI *OpenTransactedWriteAsync)(IStorageFile_t *, IAsyncOpPtr_t **);
+} IStorageFileVtbl_t;
+struct IStorageFile_t { const IStorageFileVtbl_t *lpVtbl; };
+
+typedef struct IStorageStreamTx_t IStorageStreamTx_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IStorageStreamTx_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IStorageStreamTx_t *);
+    ULONG   (WINAPI *Release)(IStorageStreamTx_t *);
+    void *pad[3];
+    HRESULT (WINAPI *get_Stream)(IStorageStreamTx_t *, IUnknown **);
+    HRESULT (WINAPI *CommitAsync)(IStorageStreamTx_t *, IAsyncAct_t **);
+} IStorageStreamTxVtbl_t;
+struct IStorageStreamTx_t { const IStorageStreamTxVtbl_t *lpVtbl; };
+
+typedef struct IClosable_t IClosable_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IClosable_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IClosable_t *);
+    ULONG   (WINAPI *Release)(IClosable_t *);
+    void *pad[3];
+    HRESULT (WINAPI *Close)(IClosable_t *);
+} IClosableVtbl_t;
+struct IClosable_t { const IClosableVtbl_t *lpVtbl; };
 
 typedef struct IBasicProps_t IBasicProps_t;
 typedef struct {
@@ -605,14 +653,61 @@ static void test_windows_storage(void)
                 hr = al->lpVtbl->GetFileAsync(al, tok, &gop);
                 CHECK(SUCCEEDED(hr) && gop != NULL, "AccessList::GetFileAsync hr=0x%lx", (unsigned long)hr);
                 if (gop) {
-                    IStorageItem_t *got = NULL;
-                    hr = gop->lpVtbl->GetResults(gop, (void **)&got);
-                    CHECK(SUCCEEDED(hr) && got != NULL, "AccessList::GetFileAsync GetResults");
-                    if (got) {
+                    IStorageFile_t *gotf = NULL;
+                    hr = gop->lpVtbl->GetResults(gop, (void **)&gotf);
+                    CHECK(SUCCEEDED(hr) && gotf != NULL, "AccessList::GetFileAsync GetResults");
+                    if (gotf) {
+                        /* Verify real IStorageFile vtable directly! */
+                        HSTRING_ ft = NULL;
+                        CHECK(SUCCEEDED(gotf->lpVtbl->get_FileType(gotf, &ft)) && hstr_eq(ft, L".txt"), "GetFileAsync IStorageFile::get_FileType");
+                        if (ft) pWindowsDeleteString(ft);
+                        /* Verify OpenTransactedWriteAsync returns IStorageStreamTransaction */
+                        IAsyncOpPtr_t *txop = NULL;
+                        CHECK(SUCCEEDED(gotf->lpVtbl->OpenTransactedWriteAsync(gotf, &txop)) && txop, "ws IStorageFile::OpenTransactedWriteAsync");
+                        if (txop) {
+                            IStorageStreamTx_t *tx = NULL;
+                            CHECK(SUCCEEDED(txop->lpVtbl->GetResults(txop, (void **)&tx)) && tx, "ws OpenTransactedWriteAsync GetResults");
+                            if (tx) {
+                                IUnknown *st = NULL;
+                                CHECK(SUCCEEDED(tx->lpVtbl->get_Stream(tx, &st)) && st, "ws Tx::get_Stream");
+                                if (st) IUnknown_Release(st);
+                                IAsyncAct_t *cact = NULL;
+                                CHECK(SUCCEEDED(tx->lpVtbl->CommitAsync(tx, &cact)) && cact && SUCCEEDED(cact->lpVtbl->GetResults(cact)), "ws Tx::CommitAsync");
+                                if (cact) cact->lpVtbl->Release(cact);
+                                IClosable_t *cl = NULL;
+                                if (SUCCEEDED(tx->lpVtbl->QueryInterface(tx, &IID_IClosable_t, (void **)&cl)) && cl) {
+                                    CHECK(SUCCEEDED(cl->lpVtbl->Close(cl)), "ws Tx::Close");
+                                    cl->lpVtbl->Release(cl);
+                                    st = NULL;
+                                    CHECK(tx->lpVtbl->get_Stream(tx, &st) == (HRESULT)0x80000013 && st == NULL, "ws Tx::get_Stream after Close == RO_E_CLOSED");
+                                }
+                                tx->lpVtbl->Release(tx);
+                            }
+                            txop->lpVtbl->Release(txop);
+                        }
+                        /* Also QI IStorageItem from IStorageFile */
+                        IStorageItem_t *gotsi = NULL;
+                        CHECK(SUCCEEDED(gotf->lpVtbl->QueryInterface(gotf, &IID_IStorageItem_t, (void **)&gotsi)) && gotsi, "GetFileAsync QI IStorageItem");
+                        if (gotsi) {
+                            HSTRING_ gn = NULL;
+                            CHECK(SUCCEEDED(gotsi->lpVtbl->get_Name(gotsi, &gn)) && hstr_eq(gn, L"sample.txt"), "GetFileAsync IStorageItem::get_Name");
+                            if (gn) pWindowsDeleteString(gn);
+                            gotsi->lpVtbl->Release(gotsi);
+                        }
+                        gotf->lpVtbl->Release(gotf);
+                    }
+                    gop->lpVtbl->Release(gop);
+                }
+                /* Verify GetItemAsync returns real IStorageItem directly */
+                hr = al->lpVtbl->GetItemAsync(al, tok, &gop);
+                CHECK(SUCCEEDED(hr) && gop != NULL, "AccessList::GetItemAsync");
+                if (gop) {
+                    IStorageItem_t *goti = NULL;
+                    if (SUCCEEDED(gop->lpVtbl->GetResults(gop, (void **)&goti)) && goti) {
                         HSTRING_ gn = NULL;
-                        CHECK(SUCCEEDED(got->lpVtbl->get_Name(got, &gn)) && hstr_eq(gn, L"sample.txt"), "GetFileAsync name");
+                        CHECK(SUCCEEDED(goti->lpVtbl->get_Name(goti, &gn)) && hstr_eq(gn, L"sample.txt"), "AccessList::GetItemAsync IStorageItem::get_Name");
                         if (gn) pWindowsDeleteString(gn);
-                        got->lpVtbl->Release(got);
+                        goti->lpVtbl->Release(goti);
                     }
                     gop->lpVtbl->Release(gop);
                 }
@@ -626,6 +721,33 @@ static void test_windows_storage(void)
                     fop->lpVtbl->Release(fop);
                 }
                 pWindowsDeleteString(tok);
+            }
+            /* Verify trailing-slash directory StorageItemObj + AccessList::GetFolderAsync returns real IStorageFolder */
+            WCHAR dir_slash[MAX_PATH + 4];
+            _snwprintf(dir_slash, MAX_PATH + 4, L"%s\\", dir);
+            IStorageItem_t *dir_si = NULL;
+            if (SUCCEEDED(pCreateFromPath(dir_slash, 0, &IID_IStorageItem_t, (void **)&dir_si)) && dir_si) {
+                HSTRING_ dn = NULL;
+                CHECK(SUCCEEDED(dir_si->lpVtbl->get_Name(dir_si, &dn)) && dn != NULL && !hstr_eq(dn, L""), "StorageItemObj trailing slash name non-empty");
+                if (dn) pWindowsDeleteString(dn);
+                HSTRING_ dtok = NULL;
+                if (SUCCEEDED(al->lpVtbl->AddDefault(al, dir_si, &dtok)) && dtok) {
+                    IAsyncOpPtr_t *dfop = NULL;
+                    if (SUCCEEDED(al->lpVtbl->GetFolderAsync(al, dtok, &dfop)) && dfop) {
+                        IUnknown *dfol = NULL;
+                        CHECK(SUCCEEDED(dfop->lpVtbl->GetResults(dfop, (void **)&dfol)) && dfol, "AccessList::GetFolderAsync(dir) GetResults");
+                        if (dfol) {
+                            typedef struct { void *u[6]; void *m[9]; HRESULT (WINAPI *GetItemsAsync)(void *, IAsyncOpPtr_t **); } WsFolderV;
+                            IAsyncOpPtr_t *iop = NULL;
+                            CHECK(SUCCEEDED(((const WsFolderV *)(*(void **)dfol))->GetItemsAsync(dfol, &iop)) && iop, "AccessList GetFolderAsync real IStorageFolder::GetItemsAsync");
+                            if (iop) iop->lpVtbl->Release(iop);
+                            IUnknown_Release(dfol);
+                        }
+                        dfop->lpVtbl->Release(dfop);
+                    }
+                    pWindowsDeleteString(dtok);
+                }
+                dir_si->lpVtbl->Release(dir_si);
             }
             pWindowsDeleteString(hmeta);
             al->lpVtbl->Release(al);
@@ -1250,6 +1372,11 @@ static void test_media_speech_appcap(void)
                     if (mv) {
                         UINT32 sz = 0;
                         CHECK(SUCCEEDED(VT(mv, MVV)->get_Size(mv, &sz)) && sz >= 1, "AppCap MapView size=%u", sz);
+                        HSTRING_ hmiss = mk_hstr(L"__no_such_cap__");
+                        INT32 outv = 777;
+                        HRESULT lhr = VT(mv, MVV)->Lookup(mv, hmiss, &outv);
+                        CHECK(lhr == (HRESULT)0x8000000B && outv == 0, "AppCap MapView Lookup miss zeroes *v hr=0x%lx v=%d", (unsigned long)lhr, (int)outv);
+                        pWindowsDeleteString(hmiss);
                         IUnknown_Release((IUnknown *)mv);
                     }
                     IUnknown_Release((IUnknown *)res);
@@ -1451,7 +1578,59 @@ static void test_pkgmgr_and_storage_folder(void)
 
                     CHECK(SUCCEEDED(VT(sf, SFV)->GetItemAsync(sf, f1, &op)) && op && SUCCEEDED(op->lpVtbl->GetResults(op, &goti)) && goti, "StorageFolder::GetItemAsync");
                     if (op) op->lpVtbl->Release(op);
-                    if (goti) IUnknown_Release((IUnknown *)goti);
+                    if (goti) {
+                        /* Verify GetItemAsync directly returns IStorageItem vtable! */
+                        IStorageItem_t *isi = (IStorageItem_t *)goti;
+                        HSTRING_ iname = NULL;
+                        CHECK(SUCCEEDED(isi->lpVtbl->get_Name(isi, &iname)) && hstr_eq(iname, L"alpha.txt"), "StorageFolder::GetItemAsync direct IStorageItem::get_Name");
+                        if (iname) pWindowsDeleteString(iname);
+                        IUnknown_Release((IUnknown *)goti);
+                    }
+
+                    /* CreateFolderAsync(OpenIfExists) on existing file must fail; path traversal rejected */
+                    {
+                        IAsyncOpPtr_t *badop = NULL;
+                        void *badres = NULL;
+                        CHECK(SUCCEEDED(VT(sf, SFV)->CreateFolder(sf, f1, 3 /* OpenIfExists */, &badop)) && badop && FAILED(badop->lpVtbl->GetResults(badop, &badres)), "CreateFolderAsync(OpenIfExists) fails on existing file");
+                        if (badop) badop->lpVtbl->Release(badop);
+
+                        HSTRING_ htrav = mk_hstr(L"..\\escape.txt"), hrootp = mk_hstr(L"C:\\Windows");
+                        badop = NULL;
+                        CHECK(VT(sf, SFV)->GetFileAsync(sf, htrav, &badop) == E_INVALIDARG && badop == NULL, "GetFileAsync rejects '..' traversal");
+                        CHECK(VT(sf, SFV)->GetItemAsync(sf, hrootp, &badop) == E_INVALIDARG && badop == NULL, "GetItemAsync rejects rooted path");
+                        pWindowsDeleteString(htrav); pWindowsDeleteString(hrootp);
+                    }
+
+                    /* StorageFileItemImpl::OpenTransactedWriteAsync returns IStorageStreamTransaction */
+                    if (sf_file) {
+                        IStorageFile_t *sfi = (IStorageFile_t *)sf_file;
+                        IAsyncOpPtr_t *txop = NULL;
+                        CHECK(SUCCEEDED(sfi->lpVtbl->OpenTransactedWriteAsync(sfi, &txop)) && txop, "pm IStorageFile::OpenTransactedWriteAsync");
+                        if (txop) {
+                            IStorageStreamTx_t *tx = NULL;
+                            CHECK(SUCCEEDED(txop->lpVtbl->GetResults(txop, (void **)&tx)) && tx, "pm OpenTransactedWriteAsync GetResults");
+                            if (tx) {
+                                IUnknown *tx_q = NULL;
+                                CHECK(SUCCEEDED(tx->lpVtbl->QueryInterface(tx, &IID_IStorageStreamTx_t, (void **)&tx_q)) && tx_q, "pm Tx QI IStorageStreamTransaction");
+                                if (tx_q) IUnknown_Release(tx_q);
+                                IUnknown *st = NULL;
+                                CHECK(SUCCEEDED(tx->lpVtbl->get_Stream(tx, &st)) && st, "pm Tx::get_Stream");
+                                if (st) IUnknown_Release(st);
+                                IAsyncAct_t *cact = NULL;
+                                CHECK(SUCCEEDED(tx->lpVtbl->CommitAsync(tx, &cact)) && cact && SUCCEEDED(cact->lpVtbl->GetResults(cact)), "pm Tx::CommitAsync");
+                                if (cact) cact->lpVtbl->Release(cact);
+                                IClosable_t *cl = NULL;
+                                if (SUCCEEDED(tx->lpVtbl->QueryInterface(tx, &IID_IClosable_t, (void **)&cl)) && cl) {
+                                    CHECK(SUCCEEDED(cl->lpVtbl->Close(cl)), "pm Tx::Close");
+                                    cl->lpVtbl->Release(cl);
+                                    st = NULL;
+                                    CHECK(tx->lpVtbl->get_Stream(tx, &st) == (HRESULT)0x80000013 && st == NULL, "pm Tx::get_Stream after Close == RO_E_CLOSED");
+                                }
+                                tx->lpVtbl->Release(tx);
+                            }
+                            txop->lpVtbl->Release(txop);
+                        }
+                    }
 
                     void *vfiles = NULL, *vfolders = NULL, *vitems = NULL;
                     UINT32 nf = 0, nd = 0, ni = 0;
@@ -1465,7 +1644,16 @@ static void test_pkgmgr_and_storage_folder(void)
 
                     CHECK(SUCCEEDED(VT(sf, SFV)->GetItemsAsync(sf, &op)) && op && SUCCEEDED(op->lpVtbl->GetResults(op, &vitems)) && vitems && SUCCEEDED(VT(vitems, VVV)->get_Size(vitems, &ni)) && ni == 3, "GetItemsAsync count=%u", ni);
                     if (op) op->lpVtbl->Release(op);
-                    if (vitems) IUnknown_Release((IUnknown *)vitems);
+                    if (vitems) {
+                        void *it0 = NULL;
+                        if (SUCCEEDED(VT(vitems, VVV)->GetAt(vitems, 0, &it0)) && it0) {
+                            HSTRING_ in0 = NULL;
+                            CHECK(SUCCEEDED(((IStorageItem_t *)it0)->lpVtbl->get_Name((IStorageItem_t *)it0, &in0)) && in0 != NULL, "GetItemsAsync[0] direct IStorageItem::get_Name");
+                            if (in0) pWindowsDeleteString(in0);
+                            IUnknown_Release((IUnknown *)it0);
+                        }
+                        IUnknown_Release((IUnknown *)vitems);
+                    }
 
                     /* StorageFolder::GetBasicPropertiesAsync + RenameAsync + DeleteAsync on subfolder */
                     IStorageItem_t *sub_si = NULL;
@@ -1776,6 +1964,40 @@ static void test_xml_dom_and_toast(void)
         CHECK(SUCCEEDED(VT(tn, XTextV)->SplitText(tn, 5, &tn2)) && tn2, "XmlText::SplitText(5)");
         if (tn2) IUnknown_Release((IUnknown *)tn2);
 
+        /* SplitText on CDATA preserves DataSectionNode (4) and #cdata-section */
+        if (cd) {
+            void *cd_txt = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)cd, &IID_IXmlText_t, &cd_txt)) && cd_txt) {
+                void *cd2 = NULL;
+                CHECK(SUCCEEDED(VT(cd_txt, XTextV)->SplitText(cd_txt, 3, &cd2)) && cd2, "CData::SplitText(3)");
+                if (cd2) {
+                    void *cd2_n = NULL;
+                    if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)cd2, &IID_IXmlNode_t, &cd2_n)) && cd2_n) {
+                        INT32 nt = 0; HSTRING_ nn = NULL;
+                        CHECK(SUCCEEDED(VT(cd2_n, XNodeV)->get_NodeType(cd2_n, &nt)) && nt == 4, "CData SplitText preserves NodeType==4 got %d", (int)nt);
+                        CHECK(SUCCEEDED(VT(cd2_n, XNodeV)->get_NodeName(cd2_n, &nn)) && hstr_eq(nn, L"#cdata-section"), "CData SplitText preserves NodeName");
+                        if (nn) pWindowsDeleteString(nn);
+                        IUnknown_Release((IUnknown *)cd2_n);
+                    }
+                    IUnknown_Release((IUnknown *)cd2);
+                }
+                IUnknown_Release((IUnknown *)cd_txt);
+            }
+        }
+
+        /* InsertBefore(x, x) is a no-op and does not detach/move x */
+        {
+            void *same = NULL;
+            CHECK(SUCCEEDED(VT(rnode, XNodeV)->InsertBefore(rnode, e1node, e1node, &same)) && same, "InsertBefore(e1, e1) no-op");
+            if (same) IUnknown_Release((IUnknown *)same);
+        }
+
+        /* DocNode::InsertBefore validates non-null refChild */
+        {
+            void *bad_ins = NULL;
+            CHECK(VT(dnode, XNodeV)->InsertBefore(dnode, e2node, e1node, &bad_ins) == E_INVALIDARG && bad_ins == NULL, "Doc::InsertBefore rejects non-root refChild");
+        }
+
         /* Siblings + get_ChildNodes + get_Attributes (NamedNodeMap) */
         void *nxt = NULL, *prv = NULL, *cn = NULL, *amap = NULL;
         CHECK(SUCCEEDED(VT(e2node, XNodeV)->get_NextSibling(e2node, &nxt)) && nxt != NULL, "get_NextSibling");
@@ -1809,6 +2031,50 @@ static void test_xml_dom_and_toast(void)
 
         CHECK(SUCCEEDED(VT(rnode, XNodeV)->RemoveChild(rnode, e2node, &rem)) && rem != NULL, "RemoveChild");
         if (rem) IUnknown_Release((IUnknown *)rem);
+
+        /* Doc::AppendChild detaches element from prior parent; depth cap rejects > 64 nesting */
+        {
+            void *promoted = NULL, *par = NULL;
+            CHECK(SUCCEEDED(VT(dnode, XNodeV)->AppendChild(dnode, e1node, &promoted)) && promoted, "Doc::AppendChild(e1) promotes child");
+            if (promoted) IUnknown_Release((IUnknown *)promoted);
+            CHECK(SUCCEEDED(VT(e1node, XNodeV)->get_ParentNode(e1node, &par)) && par == NULL, "Doc::AppendChild detached e1 from prior parent");
+            if (par) IUnknown_Release((IUnknown *)par);
+            UINT32 rlen = 99; void *rcn = NULL;
+            CHECK(SUCCEEDED(VT(rnode, XNodeV)->get_ChildNodes(rnode, &rcn)) && rcn && SUCCEEDED(VT(rcn, XListV)->get_Length(rcn, &rlen)) && rlen == 0, "Prior parent child count==0 after Doc::AppendChild");
+            if (rcn) IUnknown_Release((IUnknown *)rcn);
+
+            /* Depth cap test: build chain of 64 nested children, 65th must be rejected */
+            void *cur = NULL, *top = NULL;
+            if (SUCCEEDED(VT(doc, XDocV)->CreateElement(doc, hitem, &top)) && top) {
+                IUnknown_QueryInterface((IUnknown *)top, &IID_IXmlNode_t, &cur);
+                int ok_depth = 1;
+                for (int d = 0; d < 64 && cur; ++d) {
+                    void *ch = NULL, *chn = NULL, *outn = NULL;
+                    if (FAILED(VT(doc, XDocV)->CreateElement(doc, hitem, &ch)) || !ch) { ok_depth = 0; break; }
+                    IUnknown_QueryInterface((IUnknown *)ch, &IID_IXmlNode_t, &chn);
+                    IUnknown_Release((IUnknown *)ch);
+                    HRESULT ahr = VT(cur, XNodeV)->AppendChild(cur, chn, &outn);
+                    if (outn) IUnknown_Release((IUnknown *)outn);
+                    IUnknown_Release((IUnknown *)cur);
+                    cur = chn;
+                    if (FAILED(ahr)) { ok_depth = 0; break; }
+                }
+                CHECK(ok_depth == 1, "XML DOM allows nesting up to depth 64");
+                if (cur) {
+                    void *extra = NULL, *extran = NULL, *outn = NULL;
+                    if (SUCCEEDED(VT(doc, XDocV)->CreateElement(doc, hitem, &extra)) && extra) {
+                        IUnknown_QueryInterface((IUnknown *)extra, &IID_IXmlNode_t, &extran);
+                        IUnknown_Release((IUnknown *)extra);
+                        HRESULT ohr = VT(cur, XNodeV)->AppendChild(cur, extran, &outn);
+                        CHECK(ohr == E_INVALIDARG && outn == NULL, "XML DOM rejects depth > 64 hr=0x%lx", (unsigned long)ohr);
+                        if (outn) IUnknown_Release((IUnknown *)outn);
+                        if (extran) IUnknown_Release((IUnknown *)extran);
+                    }
+                    IUnknown_Release((IUnknown *)cur);
+                }
+                IUnknown_Release((IUnknown *)top);
+            }
+        }
     }
 
     if (dnode) IUnknown_Release((IUnknown *)dnode);

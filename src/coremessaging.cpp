@@ -758,6 +758,8 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     bool shutdown_msg_ref_ = false;
     uint32_t pending_deferrals_ = 0;
     bool awaiting_deferrals_ = false;
+    bool starting_dispatching_ = false;
+    bool defer_finish_msg_ref_ = false;
     std::deque<IDispatcherQueueHandler_ *> q_high_;
     std::deque<IDispatcherQueueHandler_ *> q_normal_;
     std::deque<IDispatcherQueueHandler_ *> q_low_;
@@ -953,10 +955,16 @@ public:
         if (!starting.empty()) {
             ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
             if (args) {
+                pthread_mutex_lock(&lock_);
+                starting_dispatching_ = true;
+                pthread_mutex_unlock(&lock_);
                 for (auto *n : starting) {
                     n->handler->Invoke(this, args);
                     n->release();
                 }
+                pthread_mutex_lock(&lock_);
+                starting_dispatching_ = false;
+                pthread_mutex_unlock(&lock_);
                 args->Release();
             } else {
                 for (auto *n : starting) n->release();
@@ -984,7 +992,7 @@ public:
     bool add_shutdown_deferral()
     {
         pthread_mutex_lock(&lock_);
-        if (state_ != QState::ShutdownStarting) {
+        if (state_ != QState::ShutdownStarting || !starting_dispatching_) {
             pthread_mutex_unlock(&lock_);
             return false;
         }
@@ -993,9 +1001,22 @@ public:
         return true;
     }
 
+    void consume_defer_finish_msg_ref()
+    {
+        bool drop = false;
+        pthread_mutex_lock(&lock_);
+        if (defer_finish_msg_ref_) {
+            defer_finish_msg_ref_ = false;
+            drop = true;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (drop) Release();
+    }
+
     void complete_shutdown_deferral()
     {
         bool finish_now = false;
+        bool post_pinned = false;
         HWND h = nullptr;
         DWORD tid = 0;
         pthread_mutex_lock(&lock_);
@@ -1005,15 +1026,17 @@ public:
             finish_now = true;
             h = msg_hwnd_;
             tid = owner_tid_;
+            if (h && (!tid || cm_current_tid() != tid) && !defer_finish_msg_ref_) {
+                defer_finish_msg_ref_ = true;
+                AddRef();
+                post_pinned = true;
+            }
         }
         pthread_mutex_unlock(&lock_);
         if (!finish_now) return;
-        if (tid && cm_current_tid() == tid) {
-            finish_shutdown_on_thread();
-        } else if (h) {
-            AddRef();
+        if (post_pinned) {
             if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 2)) {
-                Release();
+                consume_defer_finish_msg_ref();
                 finish_shutdown_on_thread();
             }
         } else {
@@ -1092,6 +1115,7 @@ public:
         }
         if (is_dedicated) cm_post_quit(0);
         consume_shutdown_msg_ref();
+        consume_defer_finish_msg_ref();
         Release();
     }
 
@@ -1462,7 +1486,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             else if (msg == WM_DQ_SHUTDOWN_) {
                 if (lp == 2) {
                     q->finish_shutdown_on_thread();
-                    q->Release(); /* balances AddRef in complete_shutdown_deferral */
+                    q->consume_defer_finish_msg_ref();
                 } else {
                     q->perform_shutdown_on_thread();
                     q->consume_shutdown_msg_ref();
@@ -1492,6 +1516,7 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         pthread_mutex_unlock(&g_dq_table_lock);
         if (q_nc) {
             q_nc->consume_shutdown_msg_ref();
+            q_nc->consume_defer_finish_msg_ref();
             q_nc->Release();
         }
     }

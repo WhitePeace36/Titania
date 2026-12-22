@@ -9027,6 +9027,8 @@ struct IPackage_pm_ : tt::IInspectable {
 
 TT_GUID(IID_IBasicProperties_pm_,         0xd05d55db, 0x785e, 0x4a66, 0xbe,0x02, 0x9b,0xee,0xc5,0x8a,0xea,0x81);
 TT_GUID(IID_IStorageFile_pm_,             0xfa3f6186, 0x4214, 0x428c, 0xa6,0x4c, 0x14,0xc9,0xac,0x73,0x15,0xea);
+TT_GUID(IID_IStorageStreamTransaction_pm_,0xf67cf363, 0xa53d, 0x4d94, 0xae,0x2c, 0x67,0x23,0x2d,0x93,0xac,0xdd);
+TT_GUID(IID_IAsyncOp_StorageStreamTx_pm_, 0x0d81405a, 0x9bd3, 0x5e87, 0x82,0xf4, 0x9b,0x41, 0x28,0xa8,0x87,0xeb);
 TT_GUID(IID_IAsyncOp_BasicProperties_pm_, 0x5186131a, 0x4467, 0x504b, 0x97,0x7a, 0x07,0x85,0xa8,0x23,0x04,0x85);
 TT_GUID(IID_IAsyncOp_StorageFile_pm_,     0x5e52f8ce, 0xaced, 0x5a42, 0x95,0xb4, 0xf6,0x74,0xdd,0x84,0x88,0x5e);
 TT_GUID(IID_IAsyncOp_StorageFolder_pm_,   0x6be9e7d7, 0xe83a, 0x5cbc, 0x80,0x2c, 0x17,0x68,0x96,0x0b,0x52,0xc3);
@@ -9048,6 +9050,11 @@ struct IBasicProperties_pm_ : tt::IInspectable {
     virtual HRESULT WINAPI get_Size(uint64_t *v) = 0;
     virtual HRESULT WINAPI get_DateModified(int64_t *v) = 0;
     virtual HRESULT WINAPI get_ItemDate(int64_t *v) = 0;
+};
+
+struct IStorageStreamTransaction_pm_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Stream(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI CommitAsync(tt::IInspectable **op) = 0;
 };
 
 struct IStorageFile_pm_ : tt::IInspectable {
@@ -9096,10 +9103,12 @@ class InspectableVectorIteratorImpl final : public IIterator_<tt::IInspectable *
     LONG refs_ = 1;
     GUID iid_;
     std::vector<tt::IInspectable *> items_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     size_t idx_ = 0;
     ~InspectableVectorIteratorImpl()
     {
         for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
+        pthread_mutex_destroy(&mu_);
     }
 public:
     InspectableVectorIteratorImpl(const GUID &iid, const std::vector<tt::IInspectable *> &src) : iid_(iid), items_(src)
@@ -9123,7 +9132,8 @@ public:
     HRESULT WINAPI get_Current(tt::IInspectable **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        size_t i = __atomic_load_n(&idx_, __ATOMIC_ACQUIRE);
+        size_t i = 0;
+        { tt::ScopedLock l(mu_); i = idx_; }
         if (i >= items_.size()) return E_BOUNDS;
         if (items_[i]) { tt::AppCall app; items_[i]->AddRef(); }
         *v = items_[i];
@@ -9132,15 +9142,16 @@ public:
     HRESULT WINAPI get_HasCurrent(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        *v = (__atomic_load_n(&idx_, __ATOMIC_ACQUIRE) < items_.size()) ? 1 : 0;
+        tt::ScopedLock l(mu_);
+        *v = (idx_ < items_.size()) ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI MoveNext(uint8_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
-        size_t cur = __atomic_load_n(&idx_, __ATOMIC_ACQUIRE);
-        if (cur < items_.size()) { cur++; __atomic_store_n(&idx_, cur, __ATOMIC_RELEASE); }
-        *v = (cur < items_.size()) ? 1 : 0;
+        tt::ScopedLock l(mu_);
+        if (idx_ < items_.size()) idx_++;
+        *v = (idx_ < items_.size()) ? 1 : 0;
         return S_OK;
     }
     HRESULT WINAPI GetMany(uint32_t cap, tt::IInspectable **out, uint32_t *actual) override
@@ -9150,14 +9161,18 @@ public:
         if (!cap) return S_OK;
         size_t bytes = 0;
         if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes)) return E_POINTER;
-        size_t cur = __atomic_load_n(&idx_, __ATOMIC_ACQUIRE);
-        uint32_t n = 0;
-        while (n < cap && cur < items_.size()) {
-            if (items_[cur]) { tt::AppCall app; items_[cur]->AddRef(); }
-            out[n++] = items_[cur++];
+        size_t start = 0, take = 0;
+        {
+            tt::ScopedLock l(mu_);
+            start = idx_;
+            take = std::min((size_t)cap, items_.size() - start);
+            idx_ = start + take;
         }
-        __atomic_store_n(&idx_, cur, __ATOMIC_RELEASE);
-        *actual = n;
+        for (size_t k = 0; k < take; ++k) {
+            if (items_[start + k]) { tt::AppCall app; items_[start + k]->AddRef(); }
+            out[k] = items_[start + k];
+        }
+        *actual = (uint32_t)take;
         return S_OK;
     }
 };
@@ -9318,8 +9333,12 @@ static bool pm_delete_dir_recursive(const std::u16string &dir_path, int depth = 
                 std::u16string ch((const char16_t *)fd.fileName);
                 if (ch == u"." || ch == u"..") continue;
                 std::u16string full = pm_join_path(dir_path, ch);
-                if (fd.attrs & 0x10u) pm_delete_dir_recursive(full, depth + 1);
-                else df((const WCHAR *)full.c_str());
+                if (fd.attrs & 0x10u) {
+                    if (fd.attrs & 0x400u /* FILE_ATTRIBUTE_REPARSE_POINT */) rd((const WCHAR *)full.c_str());
+                    else pm_delete_dir_recursive(full, depth + 1);
+                } else {
+                    df((const WCHAR *)full.c_str());
+                }
             } while (fn(h, &fd));
             fc(h);
         }
@@ -9380,6 +9399,140 @@ static HRESULT pm_basic_props_async(const std::u16string &path, tt::IInspectable
     bp->Release();
     return *op ? S_OK : E_OUTOFMEMORY;
 }
+
+static bool pm_is_safe_rel_path(const std::u16string &rel)
+{
+    if (rel.empty() || rel[0] == u'\\' || rel[0] == u'/') return false;
+    if (rel.find(u':') != std::u16string::npos) return false;
+    size_t pos = 0;
+    while (pos < rel.size()) {
+        size_t sep = rel.find_first_of(u"\\/", pos);
+        size_t end = (sep == std::u16string::npos) ? rel.size() : sep;
+        if (!tt_is_safe_win_child_name(rel.data() + pos, end - pos)) return false;
+        if (sep == std::u16string::npos) break;
+        pos = sep + 1;
+        if (pos == rel.size()) return false;
+    }
+    return true;
+}
+
+class StorageStreamTransactionImpl final : public IStorageStreamTransaction_pm_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::IInspectable *stream_ = nullptr;
+    tt::IInspectable *retired_stream_ = nullptr;
+    uint32_t borrows_ = 0;
+    bool closed_ = false;
+    static void close_and_release(tt::IInspectable *s)
+    {
+        if (!s) return;
+        IClosable_ *cl = nullptr;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = s->QueryInterface(IID_IClosable_, (void **)&cl); }
+        if (hr >= 0 && cl) {
+            if (tt_probe_com_iface(cl, 7, true)) { tt::AppCall app; cl->Close(); }
+            if (tt_probe_com_iface(cl, 3, true)) { tt::AppCall app; cl->Release(); }
+        }
+        { tt::AppCall app; s->Release(); }
+    }
+    struct ClosableTearOff final : IClosable_ {
+        StorageStreamTransactionImpl *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &i, void **p) override { return outer->QueryInterface(i, p); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            tt::IInspectable *to_close = nullptr;
+            {
+                tt::ScopedLock l(outer->mu_);
+                outer->closed_ = true;
+                if (outer->stream_) {
+                    if (outer->borrows_ == 0) to_close = outer->stream_;
+                    else outer->retired_stream_ = outer->stream_;
+                    outer->stream_ = nullptr;
+                }
+            }
+            close_and_release(to_close);
+            return S_OK;
+        }
+    } closable_;
+    tt::IInspectable *borrow_stream()
+    {
+        tt::IInspectable *s = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (!closed_ && stream_) { s = stream_; ++borrows_; }
+        }
+        if (!s) return nullptr;
+        { tt::AppCall app; s->AddRef(); }
+        tt::IInspectable *to_close = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (--borrows_ == 0 && retired_stream_) {
+                to_close = retired_stream_;
+                retired_stream_ = nullptr;
+            }
+        }
+        close_and_release(to_close);
+        return s;
+    }
+    ~StorageStreamTransactionImpl()
+    {
+        if (stream_) { tt::AppCall app; stream_->Release(); }
+        close_and_release(retired_stream_);
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    explicit StorageStreamTransactionImpl(tt::IInspectable *s) : stream_(s)
+    {
+        closable_.outer = this;
+        if (stream_) { tt::AppCall app; stream_->AddRef(); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IStorageStreamTransaction_pm_) {
+            AddRef(); *ppv = static_cast<IStorageStreamTransaction_pm_ *>(this); return S_OK;
+        }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&closable_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IStorageStreamTransaction_pm_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Storage.StorageStreamTransaction", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Stream(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        tt::IInspectable *s = borrow_stream();
+        if (!s) return RO_E_CLOSED_;
+        *v = s;
+        return S_OK;
+    }
+    HRESULT WINAPI CommitAsync(tt::IInspectable **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        tt::IInspectable *s = borrow_stream();
+        if (!s) return RO_E_CLOSED_;
+        IOutputStream_wr_ *os = nullptr;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = s->QueryInterface(IID_IOutputStream_wr_, (void **)&os); }
+        if (hr >= 0 && os) {
+            tt::IInspectable *flush_op = nullptr;
+            if (tt_probe_com_iface(os, 8, true)) { tt::AppCall app; os->FlushAsync(&flush_op); }
+            if (flush_op && tt_probe_com_iface(flush_op, 3, true)) { tt::AppCall app; flush_op->Release(); }
+            if (tt_probe_com_iface(os, 3, true)) { tt::AppCall app; os->Release(); }
+        }
+        { tt::AppCall app; s->Release(); }
+        *op = new (std::nothrow) CompletedAsyncAction(S_OK);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+};
 
 class StorageFileItemImpl final : public IStorageFile_pm_ {
     LONG refs_ = 1;
@@ -9446,9 +9599,13 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
         { tt::AppCall app; qhr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&dst_item); }
         if (qhr < 0 || !dst_item) return E_INVALIDARG;
         HSTRING dp = nullptr;
-        if (tt_probe_com_iface(dst_item, 13, true)) { tt::AppCall app; qhr = dst_item->get_Path(&dp); }
-        else qhr = E_INVALIDARG;
-        { tt::AppCall app; dst_item->Release(); }
+        if (tt_probe_com_iface(dst_item, 13, true)) {
+            { tt::AppCall app; qhr = dst_item->get_Path(&dp); }
+            { tt::AppCall app; dst_item->Release(); }
+        } else {
+            if (tt_probe_com_iface(dst_item, 3, true)) { tt::AppCall app; dst_item->Release(); }
+            qhr = E_INVALIDARG;
+        }
         std::u16string dst_dir;
         if (qhr < 0 || !dp || !read_hstring_u16(dp, dst_dir) || dst_dir.empty()) {
             if (dp) tt_hstring_delete(dp);
@@ -9494,6 +9651,7 @@ class StorageFileItemImpl final : public IStorageFile_pm_ {
     }
 public:
     StorageFileItemImpl(std::u16string path, std::u16string name) : path_(std::move(path)), name_(std::move(name)) { item_.outer = this; }
+    IStorageItem_pm_ *as_item() { return &item_; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -9530,7 +9688,21 @@ public:
         if (ras) { tt::AppCall app; ras->Release(); }
         return *op ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override { return OpenAsync(1, op); }
+    HRESULT WINAPI OpenTransactedWriteAsync(tt::IInspectable **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        std::u16string p; { tt::ScopedLock l(mu_); p = path_; }
+        static constexpr GUID kRasIid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c,0x49,0x00,0x1e,0x4f,0xc6,0x86,0xda } };
+        auto open_fn = lookup_api<HRESULT (WINAPI *)(const WCHAR *, DWORD, const GUID *, void **)>("shcore", "CreateRandomAccessStreamOnFile");
+        tt::IInspectable *ras = nullptr;
+        HRESULT hr = open_fn ? open_fn((const WCHAR *)p.c_str(), 1u /* ReadWrite */, &kRasIid, (void **)&ras) : E_FAIL;
+        StorageStreamTransactionImpl *tx = (hr >= 0 && ras) ? new (std::nothrow) StorageStreamTransactionImpl(ras) : nullptr;
+        if (ras) { tt::AppCall app; ras->Release(); }
+        if (hr >= 0 && !tx) return E_OUTOFMEMORY;
+        *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageStreamTx_pm_, tx, hr >= 0 ? S_OK : hr, true);
+        if (tx) tx->Release();
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI CopyOverloadDefaultNameAndOptions(IStorageFolder_pm_ *dst, tt::IInspectable **op) override { return copy_or_move(dst, nullptr, 2, false, op); }
     HRESULT WINAPI CopyOverloadDefaultOptions(IStorageFolder_pm_ *dst, HSTRING n, tt::IInspectable **op) override { return copy_or_move(dst, n, 2, false, op); }
     HRESULT WINAPI CopyOverload(IStorageFolder_pm_ *dst, HSTRING n, int32_t opt, tt::IInspectable **op) override { return copy_or_move(dst, n, opt, false, op); }
@@ -9543,8 +9715,13 @@ public:
         { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
-        if (tt_probe_com_iface(di, 13, true)) { tt::AppCall app; hr = di->get_Path(&dp); }
-        { tt::AppCall app; di->Release(); }
+        if (tt_probe_com_iface(di, 13, true)) {
+            { tt::AppCall app; hr = di->get_Path(&dp); }
+            { tt::AppCall app; di->Release(); }
+        } else {
+            if (tt_probe_com_iface(di, 3, true)) { tt::AppCall app; di->Release(); }
+            hr = E_INVALIDARG;
+        }
         std::u16string dst_path, src_path;
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
@@ -9566,8 +9743,13 @@ public:
         { tt::AppCall app; hr = dst->QueryInterface(IID_IStorageItem_pm_, (void **)&di); }
         if (hr < 0 || !di) return E_INVALIDARG;
         HSTRING dp = nullptr;
-        if (tt_probe_com_iface(di, 13, true)) { tt::AppCall app; hr = di->get_Path(&dp); }
-        { tt::AppCall app; di->Release(); }
+        if (tt_probe_com_iface(di, 13, true)) {
+            { tt::AppCall app; hr = di->get_Path(&dp); }
+            { tt::AppCall app; di->Release(); }
+        } else {
+            if (tt_probe_com_iface(di, 3, true)) { tt::AppCall app; di->Release(); }
+            hr = E_INVALIDARG;
+        }
         std::u16string dst_path, src_path;
         if (hr < 0 || !dp || !read_hstring_u16(dp, dst_path) || dst_path.empty()) { if (dp) tt_hstring_delete(dp); return E_INVALIDARG; }
         tt_hstring_delete(dp);
@@ -9659,9 +9841,14 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
                     if (kind == 1 && is_dir) continue;
                     if (kind == 2 && !is_dir) continue;
                     std::u16string full = pm_join_path(dir, ch);
-                    tt::IInspectable *obj = is_dir
-                        ? static_cast<tt::IInspectable *>(new (std::nothrow) StorageFolderItemImpl(std::move(full), std::move(ch)))
-                        : static_cast<tt::IInspectable *>(new (std::nothrow) StorageFileItemImpl(std::move(full), std::move(ch)));
+                    tt::IInspectable *obj = nullptr;
+                    if (is_dir) {
+                        auto *fd_obj = new (std::nothrow) StorageFolderItemImpl(std::move(full), std::move(ch));
+                        if (fd_obj) obj = (kind == 3) ? static_cast<tt::IInspectable *>(fd_obj->as_item()) : static_cast<tt::IInspectable *>(fd_obj);
+                    } else {
+                        auto *fl_obj = new (std::nothrow) StorageFileItemImpl(std::move(full), std::move(ch));
+                        if (fl_obj) obj = (kind == 3) ? static_cast<tt::IInspectable *>(fl_obj->as_item()) : static_cast<tt::IInspectable *>(fl_obj);
+                    }
                     if (obj) found.push_back(obj);
                     if (found.size() >= kMaxCollectionItems) break;
                 } while (fn(h, &fd));
@@ -9683,7 +9870,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
         std::u16string child;
-        if (!name || !read_hstring_u16(name, child) || child.empty()) return E_INVALIDARG;
+        if (!name || !read_hstring_u16(name, child) || !pm_is_safe_rel_path(child)) return E_INVALIDARG;
         std::u16string dir;
         { tt::ScopedLock l(mu_); dir = path_; }
         std::u16string full = pm_join_path(dir, child);
@@ -9701,9 +9888,14 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
         }
         size_t sep = full.find_last_of(u"\\/");
         std::u16string leaf = (sep == std::u16string::npos) ? full : full.substr(sep + 1);
-        tt::IInspectable *obj = is_dir
-            ? static_cast<tt::IInspectable *>(new (std::nothrow) StorageFolderItemImpl(std::move(full), std::move(leaf)))
-            : static_cast<tt::IInspectable *>(new (std::nothrow) StorageFileItemImpl(std::move(full), std::move(leaf)));
+        tt::IInspectable *obj = nullptr;
+        if (is_dir) {
+            auto *fd_obj = new (std::nothrow) StorageFolderItemImpl(std::move(full), std::move(leaf));
+            if (fd_obj) obj = (want_kind == 0) ? static_cast<tt::IInspectable *>(fd_obj->as_item()) : static_cast<tt::IInspectable *>(fd_obj);
+        } else {
+            auto *fl_obj = new (std::nothrow) StorageFileItemImpl(std::move(full), std::move(leaf));
+            if (fl_obj) obj = (want_kind == 0) ? static_cast<tt::IInspectable *>(fl_obj->as_item()) : static_cast<tt::IInspectable *>(fl_obj);
+        }
         if (!obj) return E_OUTOFMEMORY;
         *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(op_iid, obj, S_OK, true);
         obj->Release();
@@ -9711,6 +9903,7 @@ class StorageFolderItemImpl final : public IStorageFolder_pm_ {
     }
 public:
     StorageFolderItemImpl(std::u16string path, std::u16string name) : path_(std::move(path)), name_(std::move(name)) { item_.outer = this; }
+    IStorageItem_pm_ *as_item() { return &item_; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         if (!tt_probe_out_ptr(ppv)) return E_POINTER;
@@ -9772,7 +9965,12 @@ public:
         auto cd = lookup_api<BOOL (WINAPI *)(const WCHAR *, void *)>("kernel32", "CreateDirectoryW");
         BOOL ok = cd ? cd((const WCHAR *)full.c_str(), nullptr) : FALSE;
         DWORD err = ok ? 0 : tt_get_last_error();
-        if (!ok && !(opt == 3 /* OpenIfExists */ && err == 183 /* ERROR_ALREADY_EXISTS */)) {
+        bool open_existing_dir = false;
+        if (!ok && opt == 3 /* OpenIfExists */ && err == 183 /* ERROR_ALREADY_EXISTS */) {
+            PmFileAttrData_ fad = {};
+            open_existing_dir = pm_stat_path(full, &fad) && (fad.attrs & 0x10u) != 0;
+        }
+        if (!ok && !open_existing_dir) {
             *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_StorageFolder_pm_, nullptr, pm_hr_from_win32(err ? err : 183), true);
             return *op ? S_OK : E_OUTOFMEMORY;
         }
@@ -10618,9 +10816,6 @@ public:
     HRESULT WINAPI remove_AccessChanged(EventRegistrationToken) override { return S_OK; }
 };
 
-TT_GUID(IID_IKVP_Hstr_AppCapAccess_,             0xc0538d02, 0x01f7, 0x51a1, 0x99,0xbd, 0x3d,0x14,0x8d,0x05,0x5f,0xa1);
-TT_GUID(IID_IIterable_KVP_Hstr_AppCapAccess_,    0x62e88ad9, 0xd63e, 0x5173, 0xba,0xa2, 0xbb,0x45,0x21,0xc7,0xe8,0x2a);
-TT_GUID(IID_IIterator_KVP_Hstr_AppCapAccess_,    0x4e97286e, 0x7954, 0x5b79, 0xbe,0xa1, 0x83,0xaf,0x14,0x2e,0x4f,0xb2);
 TT_GUID(IID_IMapView_Hstr_AppCapAccess_,         0x20366438, 0x9fab, 0x5c12, 0x87,0xeb, 0xda,0x86,0x7e,0x38,0x3f,0xe7);
 TT_GUID(IID_IAsyncOp_MapView_AppCapAccess_,      0xa66001f3, 0xe332, 0x531a, 0xbf,0x49, 0x4e,0xdd,0x3a,0xf8,0x8d,0xe7);
 
@@ -10654,6 +10849,7 @@ public:
     HRESULT WINAPI Lookup(HSTRING key, int32_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
+        *v = 0;
         std::u16string k;
         if (!read_hstring_u16(key, k)) return E_INVALIDARG;
         auto it = map_.find(k);
@@ -10710,29 +10906,34 @@ class AppCapabilityFactory final : public tt::IActivationFactory {
             if (qhr >= 0 && iterable) {
                 IIterator_<HSTRING> *it = nullptr;
                 if (tt_probe_com_iface(iterable, 7, true)) {
-                    tt::AppCall app;
-                    if (iterable->First(&it) < 0) it = nullptr;
+                    { tt::AppCall app; if (iterable->First(&it) < 0) it = nullptr; }
+                    { tt::AppCall app; iterable->Release(); }
+                } else if (tt_probe_com_iface(iterable, 3, true)) {
+                    { tt::AppCall app; iterable->Release(); }
                 }
-                { tt::AppCall app; iterable->Release(); }
-                if (it && tt_probe_com_iface(it, 10, true)) {
-                    for (size_t n = 0; n < kMaxCollectionItems; ++n) {
-                        uint8_t has = 0;
-                        HRESULT hr;
-                        { tt::AppCall app; hr = it->get_HasCurrent(&has); }
-                        if (hr < 0 || !has) break;
-                        HSTRING cur = nullptr;
-                        { tt::AppCall app; hr = it->get_Current(&cur); }
-                        if (hr >= 0) {
-                            std::u16string s;
-                            if (read_hstring_u16(cur, s) && !s.empty()) result[std::move(s)] = 4 /* Allowed */;
-                            if (cur) tt_hstring_delete(cur);
+                if (it) {
+                    if (tt_probe_com_iface(it, 10, true)) {
+                        for (size_t n = 0; n < kMaxCollectionItems; ++n) {
+                            uint8_t has = 0;
+                            HRESULT hr;
+                            { tt::AppCall app; hr = it->get_HasCurrent(&has); }
+                            if (hr < 0 || !has) break;
+                            HSTRING cur = nullptr;
+                            { tt::AppCall app; hr = it->get_Current(&cur); }
+                            if (hr >= 0) {
+                                std::u16string s;
+                                if (read_hstring_u16(cur, s) && !s.empty()) result[std::move(s)] = 4 /* Allowed */;
+                                if (cur) tt_hstring_delete(cur);
+                            }
+                            uint8_t next = 0;
+                            { tt::AppCall app; hr = it->MoveNext(&next); }
+                            if (hr < 0 || !next) break;
                         }
-                        uint8_t next = 0;
-                        { tt::AppCall app; hr = it->MoveNext(&next); }
-                        if (hr < 0 || !next) break;
+                        { tt::AppCall app; it->Release(); }
+                    } else if (tt_probe_com_iface(it, 3, true)) {
+                        { tt::AppCall app; it->Release(); }
                     }
                 }
-                if (it) { tt::AppCall app; it->Release(); }
             }
             auto *mv = new (std::nothrow) AppCapMapViewImpl(std::move(result));
             if (!mv) return E_OUTOFMEMORY;
@@ -14854,17 +15055,27 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
     { tt::AppCall app; hr = input->QueryInterface(IID_IMemoryBuffer_, (void **)&mb); }
     if (hr < 0 || !mb) return E_INVALIDARG;
     IMemoryBufferReference_ *ref = nullptr;
-    if (tt_probe_com_iface(mb, 7, true)) { tt::AppCall app; hr = mb->CreateReference(&ref); }
-    else hr = E_INVALIDARG;
-    { tt::AppCall app; mb->Release(); }
+    if (tt_probe_com_iface(mb, 7, true)) {
+        { tt::AppCall app; hr = mb->CreateReference(&ref); }
+        { tt::AppCall app; mb->Release(); }
+    } else {
+        if (tt_probe_com_iface(mb, 3, true)) { tt::AppCall app; mb->Release(); }
+        hr = E_INVALIDARG;
+    }
     if (hr < 0 || !ref) return hr < 0 ? hr : E_FAIL;
+    if (!tt_probe_com_iface(ref, 3, true)) return E_INVALIDARG;
     IMemoryBufferByteAccess_ *ba = nullptr;
     { tt::AppCall app; hr = ref->QueryInterface(IID_IMemoryBufferByteAccess_, (void **)&ba); }
     if (hr < 0 || !ba) { { tt::AppCall app; ref->Release(); } return hr < 0 ? hr : E_NOINTERFACE; }
     uint8_t *ptr = nullptr;
     uint32_t cap = 0;
-    if (tt_probe_com_iface(ba, 4, true)) { tt::AppCall app; hr = ba->GetBuffer(&ptr, &cap); }
-    else hr = E_INVALIDARG;
+    if (tt_probe_com_iface(ba, 4, true)) {
+        { tt::AppCall app; hr = ba->GetBuffer(&ptr, &cap); }
+        { tt::AppCall app; ba->Release(); }
+    } else {
+        if (tt_probe_com_iface(ba, 3, true)) { tt::AppCall app; ba->Release(); }
+        hr = E_INVALIDARG;
+    }
     BufferImpl *out = nullptr;
     if (hr >= 0) {
         if (cap > kMaxWinRtBytes) hr = E_OUTOFMEMORY;
@@ -14874,7 +15085,6 @@ static HRESULT create_buffer_copy_from_memory_buffer(tt::IInspectable *input, IB
             if (!out) hr = E_OUTOFMEMORY;
         }
     }
-    { tt::AppCall app; ba->Release(); }
     { tt::AppCall app; ref->Release(); }
     if (hr < 0) return hr;
     *value = out;
@@ -14891,15 +15101,21 @@ static HRESULT create_memory_buffer_over_ibuffer(IBuffer_ *input, tt::IInspectab
     if (hr < 0) return hr;
     { tt::AppCall app; hr = input->get_Length(&len); }
     if (hr < 0) return hr;
+    if (len > cap) return E_INVALIDARG;
+    uint32_t span = len > 0 ? len : cap;
+    if (span > kMaxWinRtBytes) return E_OUTOFMEMORY;
     IBufferByteAccess_ *ba = nullptr;
     { tt::AppCall app; hr = input->QueryInterface(IID_IBufferByteAccess_, (void **)&ba); }
     if (hr < 0 || !ba) return hr < 0 ? hr : E_NOINTERFACE;
     uint8_t *ptr = nullptr;
-    if (tt_probe_com_iface(ba, 4, true)) { tt::AppCall app; hr = ba->Buffer(&ptr); }
-    else hr = E_INVALIDARG;
-    { tt::AppCall app; ba->Release(); }
+    if (tt_probe_com_iface(ba, 4, true)) {
+        { tt::AppCall app; hr = ba->Buffer(&ptr); }
+        { tt::AppCall app; ba->Release(); }
+    } else {
+        if (tt_probe_com_iface(ba, 3, true)) { tt::AppCall app; ba->Release(); }
+        hr = E_INVALIDARG;
+    }
     if (hr < 0) return hr;
-    uint32_t span = len > 0 ? len : cap;
     if (span > 0 && (!ptr || !tt_mem_readable(ptr, span))) return E_POINTER;
     auto *sh = new (std::nothrow) MemoryBufferShared(input, ptr, span);
     if (!sh) return E_OUTOFMEMORY;
@@ -16500,9 +16716,13 @@ static bool xml_unbox_opt_string(tt::IInspectable *v, std::u16string &out)
     { tt::AppCall app; hr = v->QueryInterface(IID_IPropertyValue_, (void **)&pv); }
     if (hr < 0 || !pv) return false;
     HSTRING h = nullptr;
-    if (tt_probe_com_iface(pv, 21, true)) { tt::AppCall app; hr = pv->GetString(&h); }
-    else hr = E_INVALIDARG;
-    { tt::AppCall app; pv->Release(); }
+    if (tt_probe_com_iface(pv, 21, true)) {
+        { tt::AppCall app; hr = pv->GetString(&h); }
+        { tt::AppCall app; pv->Release(); }
+    } else {
+        if (tt_probe_com_iface(pv, 3, true)) { tt::AppCall app; pv->Release(); }
+        hr = E_INVALIDARG;
+    }
     if (hr < 0) return false;
     bool ok = read_hstring_u16(h, out);
     if (h) tt_hstring_delete(h);
@@ -16525,6 +16745,7 @@ static std::u16string xml_escape_text(const std::u16string &s, bool attr = false
 
 class XmlDomNodeImpl;
 static pthread_mutex_t g_xml_live_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_xml_dom_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<const void *, XmlDomNodeImpl *> &xml_live_map()
 {
     static auto *m = new std::unordered_map<const void *, XmlDomNodeImpl *>();
@@ -16695,7 +16916,9 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (outer->type_ == XMLNT_Element || outer->type_ == XMLNT_Document ||
                 outer->type_ == XMLNT_DocumentFragment || outer->type_ == XMLNT_EntityReference)
                 return S_OK;
-            return xml_box_string(outer->value_, v) ? S_OK : E_OUTOFMEMORY;
+            std::u16string val;
+            { tt::ScopedLock l(g_xml_dom_mu); val = outer->value_; }
+            return xml_box_string(val, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI put_NodeValue(tt::IInspectable *v) override
         {
@@ -16704,23 +16927,32 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 return E_FAIL;
             std::u16string s;
             if (!xml_unbox_opt_string(v, s)) return E_INVALIDARG;
-            outer->value_ = std::move(s);
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
             return S_OK;
         }
         HRESULT WINAPI get_NodeType(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = outer->type_; return S_OK; }
-        HRESULT WINAPI get_NodeName(HSTRING *v) override { return make_hstring_u16_out(outer->name_, v); }
+        HRESULT WINAPI get_NodeName(HSTRING *v) override
+        {
+            std::u16string n;
+            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            return make_hstring_u16_out(n, v);
+        }
         HRESULT WINAPI get_ParentNode(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (outer->parent_) { outer->parent_->AddRef(); *v = &outer->parent_->node_; }
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (outer->parent_) { outer->parent_->retain(); *v = &outer->parent_->node_; }
             return S_OK;
         }
         HRESULT WINAPI get_ChildNodes(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::vector<IXmlNode_dom_ *> snap;
-            snap.reserve(outer->children_.size());
-            for (auto *c : outer->children_) { c->AddRef(); snap.push_back(&c->node_); }
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                snap.reserve(outer->children_.size());
+                for (auto *c : outer->children_) { c->retain(); snap.push_back(&c->node_); }
+            }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
             *v = list;
@@ -16729,22 +16961,25 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (!outer->children_.empty()) { outer->children_.front()->AddRef(); *v = &outer->children_.front()->node_; }
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (!outer->children_.empty()) { outer->children_.front()->retain(); *v = &outer->children_.front()->node_; }
             return S_OK;
         }
         HRESULT WINAPI get_LastChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (!outer->children_.empty()) { outer->children_.back()->AddRef(); *v = &outer->children_.back()->node_; }
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (!outer->children_.empty()) { outer->children_.back()->retain(); *v = &outer->children_.back()->node_; }
             return S_OK;
         }
         HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+            tt::ScopedLock l(g_xml_dom_mu);
             if (outer->parent_) {
                 const auto &sibs = outer->parent_->children_;
                 for (size_t i = 1; i < sibs.size(); ++i) {
-                    if (sibs[i] == outer) { sibs[i - 1]->AddRef(); *v = &sibs[i - 1]->node_; break; }
+                    if (sibs[i] == outer) { sibs[i - 1]->retain(); *v = &sibs[i - 1]->node_; break; }
                 }
             }
             return S_OK;
@@ -16752,10 +16987,11 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+            tt::ScopedLock l(g_xml_dom_mu);
             if (outer->parent_) {
                 const auto &sibs = outer->parent_->children_;
                 for (size_t i = 0; i + 1 < sibs.size(); ++i) {
-                    if (sibs[i] == outer) { sibs[i + 1]->AddRef(); *v = &sibs[i + 1]->node_; break; }
+                    if (sibs[i] == outer) { sibs[i + 1]->retain(); *v = &sibs[i + 1]->node_; break; }
                 }
             }
             return S_OK;
@@ -16764,6 +17000,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI HasChildNodes(uint8_t *v) override
         {
             if (!tt_probe_write_obj(v)) return E_POINTER;
+            tt::ScopedLock l(g_xml_dom_mu);
             *v = (!outer->children_.empty()) ? 1 : 0;
             return S_OK;
         }
@@ -16779,7 +17016,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
                 rc = XmlDomNodeImpl::acquire_iface(refChild);
                 if (!rc) { nc->Release(); return E_INVALIDARG; }
             }
-            HRESULT hr = outer->insert_before_impl(nc, rc, o);
+            std::vector<XmlDomNodeImpl *> to_rel;
+            HRESULT hr = E_FAIL;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                hr = outer->insert_before_locked(nc, rc, o, to_rel);
+            }
+            for (auto *p : to_rel) p->Release();
             if (rc) rc->Release();
             nc->Release();
             return hr;
@@ -16791,7 +17034,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             XmlDomNodeImpl *nc = XmlDomNodeImpl::acquire_iface(newChild);
             XmlDomNodeImpl *oc = XmlDomNodeImpl::acquire_iface(oldChild);
             if (!nc || !oc) { if (nc) nc->Release(); if (oc) oc->Release(); return E_INVALIDARG; }
-            HRESULT hr = outer->replace_child_impl(nc, oc, o);
+            std::vector<XmlDomNodeImpl *> to_rel;
+            HRESULT hr = E_FAIL;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                hr = outer->replace_child_locked(nc, oc, o, to_rel);
+            }
+            for (auto *p : to_rel) p->Release();
             oc->Release();
             nc->Release();
             return hr;
@@ -16802,7 +17051,11 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (!oldChild) return E_INVALIDARG;
             XmlDomNodeImpl *oc = XmlDomNodeImpl::acquire_iface(oldChild);
             if (!oc) return E_INVALIDARG;
-            HRESULT hr = outer->remove_child_impl(oc, o);
+            HRESULT hr = E_FAIL;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                hr = outer->remove_child_locked(oc, o);
+            }
             oc->Release();
             return hr;
         }
@@ -16813,7 +17066,13 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI CloneNode(uint8_t deep, IXmlNode_dom_ **o) override
         {
             if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
-            XmlDomNodeImpl *cl = outer->clone_impl(deep != 0);
+            std::vector<XmlDomNodeImpl *> to_rel;
+            XmlDomNodeImpl *cl = nullptr;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                cl = outer->clone_impl_locked(deep != 0, 0, to_rel);
+            }
+            for (auto *p : to_rel) p->Release();
             if (!cl) return E_OUTOFMEMORY;
             *o = &cl->node_;
             return S_OK;
@@ -16821,22 +17080,26 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI get_NamespaceUri(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (outer->ns_uri_.empty()) return S_OK;
-            return xml_box_string(outer->ns_uri_, v) ? S_OK : E_OUTOFMEMORY;
+            std::u16string ns;
+            { tt::ScopedLock l(g_xml_dom_mu); ns = outer->ns_uri_; }
+            if (ns.empty()) return S_OK;
+            return xml_box_string(ns, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI get_LocalName(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             if (outer->type_ != XMLNT_Element && outer->type_ != XMLNT_Attribute) return S_OK;
             std::u16string pfx, loc;
-            split_qname(outer->name_, pfx, loc);
+            { tt::ScopedLock l(g_xml_dom_mu); split_qname(outer->name_, pfx, loc); }
             return xml_box_string(loc, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI get_Prefix(tt::IInspectable **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (outer->prefix_.empty()) return S_OK;
-            return xml_box_string(outer->prefix_, v) ? S_OK : E_OUTOFMEMORY;
+            std::u16string pfx;
+            { tt::ScopedLock l(g_xml_dom_mu); pfx = outer->prefix_; }
+            if (pfx.empty()) return S_OK;
+            return xml_box_string(pfx, v) ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI Normalize() override { return S_OK; }
         HRESULT WINAPI put_Prefix(tt::IInspectable *v) override
@@ -16844,6 +17107,7 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             if (outer->type_ != XMLNT_Element && outer->type_ != XMLNT_Attribute) return E_FAIL;
             std::u16string pfx, old_p, loc;
             if (!xml_unbox_opt_string(v, pfx)) return E_INVALIDARG;
+            tt::ScopedLock l(g_xml_dom_mu);
             split_qname(outer->name_, old_p, loc);
             outer->prefix_ = pfx;
             outer->name_ = pfx.empty() ? loc : (pfx + u":" + loc);
@@ -16859,23 +17123,39 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI GetXml(HSTRING *outer_xml) override { return make_hstring_u16_out(outer->serialize_xml(), outer_xml); }
-        HRESULT WINAPI get_InnerText(HSTRING *value) override { return make_hstring_u16_out(outer->collect_inner_text(), value); }
+        HRESULT WINAPI GetXml(HSTRING *outer_xml) override
+        {
+            std::u16string xml;
+            { tt::ScopedLock l(g_xml_dom_mu); xml = outer->serialize_xml_locked(); }
+            return make_hstring_u16_out(xml, outer_xml);
+        }
+        HRESULT WINAPI get_InnerText(HSTRING *value) override
+        {
+            std::u16string txt;
+            { tt::ScopedLock l(g_xml_dom_mu); txt = outer->collect_inner_text_locked(); }
+            return make_hstring_u16_out(txt, value);
+        }
         HRESULT WINAPI put_InnerText(HSTRING value) override
         {
             std::u16string s;
             if (!read_hstring_u16(value, s)) return E_INVALIDARG;
             if (outer->type_ == XMLNT_Element || outer->type_ == XMLNT_DocumentFragment) {
-                for (auto *c : outer->children_) { c->parent_ = nullptr; c->Release(); }
-                outer->children_.clear();
+                XmlDomNodeImpl *tn = nullptr;
                 if (!s.empty()) {
-                    auto *tn = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s));
+                    tn = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(s));
                     if (!tn) return E_OUTOFMEMORY;
-                    outer->add_child(tn);
                 }
+                std::vector<XmlDomNodeImpl *> to_rel;
+                {
+                    tt::ScopedLock l(g_xml_dom_mu);
+                    to_rel.swap(outer->children_);
+                    for (auto *c : to_rel) c->parent_ = nullptr;
+                    if (tn) outer->add_child_locked(tn);
+                }
+                for (auto *c : to_rel) c->Release();
                 return S_OK;
             }
-            outer->value_ = std::move(s);
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
             return S_OK;
         }
     } ser_;
@@ -16888,14 +17168,24 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI get_Name(HSTRING *v) override { return make_hstring_u16_out(outer->name_, v); }
+        HRESULT WINAPI get_Name(HSTRING *v) override
+        {
+            std::u16string n;
+            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            return make_hstring_u16_out(n, v);
+        }
         HRESULT WINAPI get_Specified(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
-        HRESULT WINAPI get_Value(HSTRING *v) override { return make_hstring_u16_out(outer->value_, v); }
+        HRESULT WINAPI get_Value(HSTRING *v) override
+        {
+            std::u16string s;
+            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            return make_hstring_u16_out(s, v);
+        }
         HRESULT WINAPI put_Value(HSTRING v) override
         {
             std::u16string s;
             if (!read_hstring_u16(v, s)) return E_INVALIDARG;
-            outer->value_ = std::move(s);
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
             return S_OK;
         }
     } attr_;
@@ -16908,30 +17198,68 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI get_Data(HSTRING *v) override { return make_hstring_u16_out(outer->value_, v); }
-        HRESULT WINAPI put_Data(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; outer->value_ = std::move(s); return S_OK; }
-        HRESULT WINAPI get_Length(uint32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = (uint32_t)outer->value_.size(); return S_OK; }
+        HRESULT WINAPI get_Data(HSTRING *v) override
+        {
+            std::u16string s;
+            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            return make_hstring_u16_out(s, v);
+        }
+        HRESULT WINAPI put_Data(HSTRING v) override
+        {
+            std::u16string s;
+            if (!read_hstring_u16(v, s)) return E_INVALIDARG;
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            return S_OK;
+        }
+        HRESULT WINAPI get_Length(uint32_t *v) override
+        {
+            if (!tt_probe_write_obj(v)) return E_POINTER;
+            tt::ScopedLock l(g_xml_dom_mu);
+            *v = (uint32_t)outer->value_.size();
+            return S_OK;
+        }
         HRESULT WINAPI SubstringData(uint32_t off, uint32_t cnt, HSTRING *v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            if (off > outer->value_.size()) return E_INVALIDARG;
-            return make_hstring_u16_out(outer->value_.substr(off, cnt), v);
+            std::u16string sub;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (off > outer->value_.size()) return E_INVALIDARG;
+                sub = outer->value_.substr(off, cnt);
+            }
+            return make_hstring_u16_out(sub, v);
         }
-        HRESULT WINAPI AppendData(HSTRING d) override { std::u16string s; if (!read_hstring_u16(d, s)) return E_INVALIDARG; outer->value_ += s; return S_OK; }
+        HRESULT WINAPI AppendData(HSTRING d) override
+        {
+            std::u16string s;
+            if (!read_hstring_u16(d, s)) return E_INVALIDARG;
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ += s; }
+            return S_OK;
+        }
         HRESULT WINAPI InsertData(uint32_t off, HSTRING d) override
         {
-            std::u16string s; if (!read_hstring_u16(d, s) || off > outer->value_.size()) return E_INVALIDARG;
-            outer->value_.insert(off, s); return S_OK;
+            std::u16string s;
+            if (!read_hstring_u16(d, s)) return E_INVALIDARG;
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (off > outer->value_.size()) return E_INVALIDARG;
+            outer->value_.insert(off, s);
+            return S_OK;
         }
         HRESULT WINAPI DeleteData(uint32_t off, uint32_t cnt) override
         {
+            tt::ScopedLock l(g_xml_dom_mu);
             if (off > outer->value_.size()) return E_INVALIDARG;
-            outer->value_.erase(off, cnt); return S_OK;
+            outer->value_.erase(off, cnt);
+            return S_OK;
         }
         HRESULT WINAPI ReplaceData(uint32_t off, uint32_t cnt, HSTRING d) override
         {
-            std::u16string s; if (!read_hstring_u16(d, s) || off > outer->value_.size()) return E_INVALIDARG;
-            outer->value_.replace(off, cnt, s); return S_OK;
+            std::u16string s;
+            if (!read_hstring_u16(d, s)) return E_INVALIDARG;
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (off > outer->value_.size()) return E_INVALIDARG;
+            outer->value_.replace(off, cnt, s);
+            return S_OK;
         }
     } cdata_;
 
@@ -16946,15 +17274,19 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI SplitText(uint32_t off, IXmlText_dom_ **second) override
         {
             if (!tt_probe_out_ptr((void **)second)) return E_POINTER;
-            if (off > outer->value_.size()) return E_INVALIDARG;
-            std::u16string tail = outer->value_.substr(off);
-            outer->value_.resize(off);
-            auto *nt = XmlDomNodeImpl::make(XMLNT_Text, u"#text", std::move(tail));
-            if (!nt) return E_OUTOFMEMORY;
-            if (outer->parent_) {
-                auto &sibs = outer->parent_->children_;
-                for (auto it = sibs.begin(); it != sibs.end(); ++it) {
-                    if (*it == outer) { nt->parent_ = outer->parent_; nt->AddRef(); sibs.insert(it + 1, nt); break; }
+            XmlDomNodeImpl *nt = nullptr;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (off > outer->value_.size()) return E_INVALIDARG;
+                std::u16string tail = outer->value_.substr(off);
+                nt = XmlDomNodeImpl::make(outer->type_, outer->name_, std::move(tail));
+                if (!nt) return E_OUTOFMEMORY;
+                outer->value_.resize(off);
+                if (outer->parent_) {
+                    auto &sibs = outer->parent_->children_;
+                    for (auto it = sibs.begin(); it != sibs.end(); ++it) {
+                        if (*it == outer) { nt->parent_ = outer->parent_; nt->retain(); sibs.insert(it + 1, nt); break; }
+                    }
                 }
             }
             *second = &nt->text_;
@@ -16970,9 +17302,25 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI get_Target(HSTRING *v) override { return make_hstring_u16_out(outer->name_, v); }
-        HRESULT WINAPI get_Data(HSTRING *v) override { return make_hstring_u16_out(outer->value_, v); }
-        HRESULT WINAPI put_Data(HSTRING v) override { std::u16string s; if (!read_hstring_u16(v, s)) return E_INVALIDARG; outer->value_ = std::move(s); return S_OK; }
+        HRESULT WINAPI get_Target(HSTRING *v) override
+        {
+            std::u16string n;
+            { tt::ScopedLock l(g_xml_dom_mu); n = outer->name_; }
+            return make_hstring_u16_out(n, v);
+        }
+        HRESULT WINAPI get_Data(HSTRING *v) override
+        {
+            std::u16string s;
+            { tt::ScopedLock l(g_xml_dom_mu); s = outer->value_; }
+            return make_hstring_u16_out(s, v);
+        }
+        HRESULT WINAPI put_Data(HSTRING v) override
+        {
+            std::u16string s;
+            if (!read_hstring_u16(v, s)) return E_INVALIDARG;
+            { tt::ScopedLock l(g_xml_dom_mu); outer->value_ = std::move(s); }
+            return S_OK;
+        }
     } pi_;
 
     struct MarkerTearOff final : tt::IInspectable {
@@ -17026,8 +17374,29 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
     ~XmlDomNodeImpl()
     {
         unregister_live();
-        for (auto *a : attrs_) { a->parent_ = nullptr; a->Release(); }
-        for (auto *c : children_) { c->parent_ = nullptr; c->Release(); }
+        std::vector<XmlDomNodeImpl *> stack;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : attrs_) { a->parent_ = nullptr; stack.push_back(a); }
+            attrs_.clear();
+            for (auto *c : children_) { c->parent_ = nullptr; stack.push_back(c); }
+            children_.clear();
+        }
+        while (!stack.empty()) {
+            XmlDomNodeImpl *cur = stack.back();
+            stack.pop_back();
+            if (__atomic_sub_fetch(&cur->refs_, 1, __ATOMIC_ACQ_REL) == 0) {
+                cur->unregister_live();
+                {
+                    tt::ScopedLock l(g_xml_dom_mu);
+                    for (auto *a : cur->attrs_) { a->parent_ = nullptr; stack.push_back(a); }
+                    cur->attrs_.clear();
+                    for (auto *c : cur->children_) { c->parent_ = nullptr; stack.push_back(c); }
+                    cur->children_.clear();
+                }
+                delete cur;
+            }
+        }
     }
     XmlDomNodeImpl(int32_t t, std::u16string name, std::u16string value, std::u16string ns)
         : type_(t), name_(std::move(name)), value_(std::move(value)), ns_uri_(std::move(ns))
@@ -17039,58 +17408,87 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
         node_.outer = this; ser_.outer = this; attr_.outer = this;
         cdata_.outer = this; text_.outer = this; pi_.outer = this; marker_.outer = this;
     }
-    bool is_ancestor_or_self(const XmlDomNodeImpl *cand) const
+    bool is_ancestor_or_self_locked(const XmlDomNodeImpl *cand) const
     {
         for (const XmlDomNodeImpl *p = this; p; p = p->parent_) if (p == cand) return true;
         return false;
     }
-    void detach_from_parent()
+    int ancestor_depth_locked() const
     {
-        if (!parent_) return;
-        auto &v = parent_->children_;
-        for (auto it = v.begin(); it != v.end(); ++it) {
-            if (*it == this) { v.erase(it); parent_ = nullptr; Release(); return; }
-        }
-        parent_ = nullptr;
+        int d = 0;
+        for (const XmlDomNodeImpl *p = parent_; p && d <= kMaxJsonDepth + 1; p = p->parent_) ++d;
+        return d;
     }
-    HRESULT insert_before_impl(XmlDomNodeImpl *nc, XmlDomNodeImpl *rc, IXmlNode_dom_ **o)
+    int subtree_height_locked(int limit) const
+    {
+        int max_h = 0;
+        std::vector<std::pair<const XmlDomNodeImpl *, int>> st;
+        st.push_back({ this, 0 });
+        while (!st.empty()) {
+            auto cur = st.back();
+            st.pop_back();
+            if (cur.second > max_h) max_h = cur.second;
+            if (max_h > limit) return max_h;
+            for (const auto *c : cur.first->children_) st.push_back({ c, cur.second + 1 });
+        }
+        return max_h;
+    }
+    HRESULT insert_before_locked(XmlDomNodeImpl *nc, XmlDomNodeImpl *rc, IXmlNode_dom_ **o,
+                                 std::vector<XmlDomNodeImpl *> &to_rel)
     {
         if (type_ != XMLNT_Element && type_ != XMLNT_DocumentFragment) return E_FAIL;
-        if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self(nc)) return E_INVALIDARG;
+        if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self_locked(nc))
+            return E_INVALIDARG;
         auto pos = children_.end();
         if (rc) {
             pos = std::find(children_.begin(), children_.end(), rc);
             if (pos == children_.end()) return E_INVALIDARG;
+            if (nc == rc) { nc->retain(); *o = &nc->node_; return S_OK; }
         }
+        int base_d = ancestor_depth_locked();
         if (nc->type_ == XMLNT_DocumentFragment) {
+            for (auto *c : nc->children_) {
+                if (base_d + 1 + c->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
+            }
             std::vector<XmlDomNodeImpl *> moved;
             moved.swap(nc->children_);
             for (auto *c : moved) {
                 c->parent_ = this;
                 pos = children_.insert(pos, c) + 1;
             }
-            nc->AddRef();
+            nc->retain();
             *o = &nc->node_;
             return S_OK;
         }
-        nc->detach_from_parent();
+        if (base_d + 1 + nc->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
+        if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         if (rc) pos = std::find(children_.begin(), children_.end(), rc);
         else pos = children_.end();
-        nc->AddRef();
+        nc->retain();
         nc->parent_ = this;
         children_.insert(pos, nc);
-        nc->AddRef();
+        nc->retain();
         *o = &nc->node_;
         return S_OK;
     }
-    HRESULT replace_child_impl(XmlDomNodeImpl *nc, XmlDomNodeImpl *oc, IXmlNode_dom_ **o)
+    HRESULT replace_child_locked(XmlDomNodeImpl *nc, XmlDomNodeImpl *oc, IXmlNode_dom_ **o,
+                                 std::vector<XmlDomNodeImpl *> &to_rel)
     {
         if (type_ != XMLNT_Element && type_ != XMLNT_DocumentFragment) return E_FAIL;
-        if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self(nc)) return E_INVALIDARG;
+        if (nc->type_ == XMLNT_Attribute || nc->type_ == XMLNT_Document || is_ancestor_or_self_locked(nc))
+            return E_INVALIDARG;
         auto pos = std::find(children_.begin(), children_.end(), oc);
         if (pos == children_.end()) return E_INVALIDARG;
-        if (nc == oc) { oc->AddRef(); *o = &oc->node_; return S_OK; }
-        nc->detach_from_parent();
+        if (nc == oc) { oc->retain(); *o = &oc->node_; return S_OK; }
+        int base_d = ancestor_depth_locked();
+        if (nc->type_ == XMLNT_DocumentFragment) {
+            for (auto *c : nc->children_) {
+                if (base_d + 1 + c->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
+            }
+        } else {
+            if (base_d + 1 + nc->subtree_height_locked(kMaxJsonDepth) > kMaxJsonDepth) return E_INVALIDARG;
+        }
+        if (auto *dropped = nc->detach_from_parent_locked()) to_rel.push_back(dropped);
         pos = std::find(children_.begin(), children_.end(), oc);
         oc->parent_ = nullptr; /* transfer container ref to *o */
         if (nc->type_ == XMLNT_DocumentFragment) {
@@ -17099,14 +17497,14 @@ class XmlDomNodeImpl final : public IXmlElement_dom_ {
             moved.swap(nc->children_);
             for (auto *c : moved) { c->parent_ = this; pos = children_.insert(pos, c) + 1; }
         } else {
-            nc->AddRef();
+            nc->retain();
             nc->parent_ = this;
             *pos = nc;
         }
         *o = &oc->node_;
         return S_OK;
     }
-    HRESULT remove_child_impl(XmlDomNodeImpl *oc, IXmlNode_dom_ **o)
+    HRESULT remove_child_locked(XmlDomNodeImpl *oc, IXmlNode_dom_ **o)
     {
         auto pos = std::find(children_.begin(), children_.end(), oc);
         if (pos == children_.end()) return E_INVALIDARG;
@@ -17131,22 +17529,32 @@ public:
         if (it == m.end() || !it->second->try_addref()) return nullptr;
         return it->second;
     }
-    XmlDomNodeImpl *clone_impl(bool deep, int depth = 0) const
+    XmlDomNodeImpl *detach_from_parent_locked()
+    {
+        if (!parent_) return nullptr;
+        auto &v = parent_->children_;
+        for (auto it = v.begin(); it != v.end(); ++it) {
+            if (*it == this) { v.erase(it); parent_ = nullptr; return this; }
+        }
+        parent_ = nullptr;
+        return nullptr;
+    }
+    XmlDomNodeImpl *clone_impl_locked(bool deep, int depth, std::vector<XmlDomNodeImpl *> &to_rel) const
     {
         if (depth > kMaxJsonDepth) return nullptr;
         auto *c = make(type_, name_, value_, ns_uri_);
         if (!c) return nullptr;
         c->prefix_ = prefix_;
         for (auto *a : attrs_) {
-            auto *ac = a->clone_impl(true, depth + 1);
-            if (!ac) { c->Release(); return nullptr; }
+            auto *ac = a->clone_impl_locked(true, depth + 1, to_rel);
+            if (!ac) { to_rel.push_back(c); return nullptr; }
             c->attrs_.push_back(ac);
         }
         if (deep) {
             for (auto *ch : children_) {
-                auto *cc = ch->clone_impl(true, depth + 1);
-                if (!cc) { c->Release(); return nullptr; }
-                c->add_child(cc);
+                auto *cc = ch->clone_impl_locked(true, depth + 1, to_rel);
+                if (!cc) { to_rel.push_back(c); return nullptr; }
+                c->add_child_locked(cc);
             }
         }
         return c;
@@ -17161,17 +17569,17 @@ public:
     IXmlProcessingInstruction_dom_ *as_pi() { return &pi_; }
     tt::IInspectable *as_marker() { return &marker_; }
     void retain() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    void append_text(const std::u16string &t)
+    void append_text_locked(const std::u16string &t)
     {
         if (t.empty()) return;
         if (!children_.empty() && children_.back()->type_ == XMLNT_Text) {
             children_.back()->value_ += t;
         } else {
             auto *tn = make(XMLNT_Text, u"#text", t);
-            if (tn) add_child(tn);
+            if (tn) add_child_locked(tn);
         }
     }
-    void set_attr(std::u16string k, std::u16string v, std::u16string ns = {})
+    void set_attr_locked(std::u16string k, std::u16string v, std::u16string ns = {})
     {
         for (auto *a : attrs_) {
             if (ns.empty() ? (a->name_ == k) : (a->ns_uri_ == ns && a->local_name() == [&]{ std::u16string p, l; split_qname(k, p, l); return l; }())) {
@@ -17183,41 +17591,45 @@ public:
         auto *a = make(XMLNT_Attribute, std::move(k), std::move(v), std::move(ns));
         if (a) attrs_.push_back(a);
     }
-    void add_child(XmlDomNodeImpl *c) { c->parent_ = this; children_.push_back(c); }
-    void collect_by_tag(const std::u16string &tag, std::vector<IXmlNode_dom_ *> &out, bool include_self) const
+    void add_child_locked(XmlDomNodeImpl *c) { c->parent_ = this; children_.push_back(c); }
+    void collect_by_tag_locked(const std::u16string &tag, std::vector<IXmlNode_dom_ *> &out, bool include_self, int depth = 0) const
     {
+        if (depth > kMaxJsonDepth) return;
         if (include_self && type_ == XMLNT_Element && (tag == u"*" || name_ == tag)) {
             auto *m = const_cast<XmlDomNodeImpl *>(this);
-            m->AddRef();
+            m->retain();
             out.push_back(&m->node_);
         }
-        for (auto *c : children_) c->collect_by_tag(tag, out, true);
+        for (auto *c : children_) c->collect_by_tag_locked(tag, out, true, depth + 1);
     }
-    XmlDomNodeImpl *find_by_id(const std::u16string &id) const
+    XmlDomNodeImpl *find_by_id_locked(const std::u16string &id, int depth = 0) const
     {
+        if (depth > kMaxJsonDepth) return nullptr;
         if (type_ == XMLNT_Element) {
             for (auto *a : attrs_) {
                 if (a->name_ == u"id" && a->value_ == id) return const_cast<XmlDomNodeImpl *>(this);
             }
         }
         for (auto *c : children_) {
-            if (auto *hit = c->find_by_id(id)) return hit;
+            if (auto *hit = c->find_by_id_locked(id, depth + 1)) return hit;
         }
         return nullptr;
     }
-    std::u16string collect_inner_text() const
+    std::u16string collect_inner_text_locked(int depth = 0) const
     {
+        if (depth > kMaxJsonDepth) return {};
         if (type_ == XMLNT_Text || type_ == XMLNT_DataSection || type_ == XMLNT_Comment ||
             type_ == XMLNT_ProcessingInstruction || type_ == XMLNT_Attribute) return value_;
         std::u16string r;
         for (auto *c : children_) {
             if (c->type_ == XMLNT_Text || c->type_ == XMLNT_DataSection || c->type_ == XMLNT_Element || c->type_ == XMLNT_DocumentFragment)
-                r += c->collect_inner_text();
+                r += c->collect_inner_text_locked(depth + 1);
         }
         return r;
     }
-    std::u16string serialize_xml() const
+    std::u16string serialize_xml_locked(int depth = 0) const
     {
+        if (depth > kMaxJsonDepth) return {};
         switch (type_) {
         case XMLNT_Text: return xml_escape_text(value_);
         case XMLNT_DataSection: return u"<![CDATA[" + value_ + u"]]>";
@@ -17227,7 +17639,7 @@ public:
         case XMLNT_Attribute: return name_ + u"=\"" + xml_escape_text(value_, true) + u"\"";
         case XMLNT_DocumentFragment: {
             std::u16string r;
-            for (auto *c : children_) r += c->serialize_xml();
+            for (auto *c : children_) r += c->serialize_xml_locked(depth + 1);
             return r;
         }
         default: {
@@ -17235,7 +17647,7 @@ public:
             for (auto *a : attrs_) s += u" " + a->name_ + u"=\"" + xml_escape_text(a->value_, true) + u"\"";
             if (children_.empty()) { s += u" />"; return s; }
             s += u">";
-            for (auto *c : children_) s += c->serialize_xml();
+            for (auto *c : children_) s += c->serialize_xml_locked(depth + 1);
             s += u"</" + name_ + u">";
             return s;
         }
@@ -17243,7 +17655,7 @@ public:
     }
     const std::vector<XmlDomNodeImpl *> &attr_vec() const { return attrs_; }
     std::vector<XmlDomNodeImpl *> &attr_vec() { return attrs_; }
-    HRESULT set_attr_node_impl(XmlDomNodeImpl *na, bool by_ns, XmlDomNodeImpl **prev_out)
+    HRESULT set_attr_node_locked(XmlDomNodeImpl *na, bool by_ns, XmlDomNodeImpl **prev_out)
     {
         *prev_out = nullptr;
         if (!na || na->type_ != XMLNT_Attribute) return E_INVALIDARG;
@@ -17252,18 +17664,18 @@ public:
             bool match = by_ns ? (attrs_[i]->ns_uri_ == na->ns_uri_ && attrs_[i]->local_name() == loc)
                                : (attrs_[i]->name_ == na->name_);
             if (match) {
-                if (attrs_[i] == na) { na->AddRef(); *prev_out = na; return S_OK; }
+                if (attrs_[i] == na) { na->retain(); *prev_out = na; return S_OK; }
                 *prev_out = attrs_[i]; /* transfer container ref */
-                na->AddRef();
+                na->retain();
                 attrs_[i] = na;
                 return S_OK;
             }
         }
-        na->AddRef();
+        na->retain();
         attrs_.push_back(na);
         return S_OK;
     }
-    HRESULT remove_attr_by_name(const std::u16string &name, bool by_ns, const std::u16string &ns, XmlDomNodeImpl **prev_out)
+    HRESULT remove_attr_by_name_locked(const std::u16string &name, bool by_ns, const std::u16string &ns, XmlDomNodeImpl **prev_out)
     {
         *prev_out = nullptr;
         for (auto it = attrs_.begin(); it != attrs_.end(); ++it) {
@@ -17339,20 +17751,28 @@ public:
         }
     }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI get_TagName(HSTRING *v) override { return make_hstring_u16_out(name_, v); }
+    HRESULT WINAPI get_TagName(HSTRING *v) override
+    {
+        std::u16string n;
+        { tt::ScopedLock l(g_xml_dom_mu); n = name_; }
+        return make_hstring_u16_out(n, v);
+    }
     HRESULT WINAPI GetAttribute(HSTRING name, HSTRING *v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-        std::u16string k;
+        std::u16string k, val;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
-        for (auto *a : attrs_) if (a->name_ == k) return make_hstring_u16_out(a->value_, v);
-        return make_hstring_out(u"", v);
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : attrs_) if (a->name_ == k) { val = a->value_; break; }
+        }
+        return make_hstring_u16_out(val, v);
     }
     HRESULT WINAPI SetAttribute(HSTRING name, HSTRING val) override
     {
         std::u16string k, v;
         if (!name || !read_hstring_u16(name, k) || k.empty() || !read_hstring_u16(val, v)) return E_INVALIDARG;
-        set_attr(std::move(k), std::move(v));
+        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v)); }
         return S_OK;
     }
     HRESULT WINAPI RemoveAttribute(HSTRING name) override
@@ -17360,7 +17780,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *rem = nullptr;
-        remove_attr_by_name(k, false, {}, &rem);
+        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, false, {}, &rem); }
         if (rem) rem->Release();
         return S_OK;
     }
@@ -17369,8 +17789,9 @@ public:
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        tt::ScopedLock l(g_xml_dom_mu);
         for (auto *a : attrs_) {
-            if (a->name_ == k) { a->AddRef(); *o = a->as_attr(); return S_OK; }
+            if (a->name_ == k) { a->retain(); *o = a->as_attr(); return S_OK; }
         }
         return S_OK;
     }
@@ -17381,7 +17802,8 @@ public:
         XmlDomNodeImpl *na = acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *prev = nullptr;
-        HRESULT hr = set_attr_node_impl(na, false, &prev);
+        HRESULT hr = E_FAIL;
+        { tt::ScopedLock l(g_xml_dom_mu); hr = set_attr_node_locked(na, false, &prev); }
         na->Release();
         if (hr >= 0 && prev) *o = prev->as_attr();
         return hr;
@@ -17392,17 +17814,17 @@ public:
         if (!node) return E_INVALIDARG;
         XmlDomNodeImpl *na = acquire_iface(node);
         if (!na) return E_INVALIDARG;
-        HRESULT hr = E_INVALIDARG;
-        for (auto it = attrs_.begin(); it != attrs_.end(); ++it) {
-            if (*it == na) {
-                attrs_.erase(it);
-                na->Release(); /* drop container ref */
-                *o = na->as_attr(); /* transfer acquire_iface ref */
-                return S_OK;
+        bool found = false;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto it = attrs_.begin(); it != attrs_.end(); ++it) {
+                if (*it == na) { attrs_.erase(it); found = true; break; }
             }
         }
-        na->Release();
-        return hr;
+        na->Release(); /* drops container ref if found, or acquire_iface ref if not found */
+        if (!found) return E_INVALIDARG;
+        *o = na->as_attr(); /* transfers remaining ref */
+        return S_OK;
     }
     HRESULT WINAPI GetElementsByTagName(HSTRING tag, tt::IInspectable **o) override
     {
@@ -17410,7 +17832,7 @@ public:
         std::u16string t;
         if (!tag || !read_hstring_u16(tag, t) || t.empty()) return E_INVALIDARG;
         std::vector<IXmlNode_dom_ *> found;
-        collect_by_tag(t, found, false);
+        { tt::ScopedLock l(g_xml_dom_mu); collect_by_tag_locked(t, found, false); }
         auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(found));
         if (!list) { for (auto *n : found) n->Release(); return E_OUTOFMEMORY; }
         *o = list;
@@ -17421,25 +17843,28 @@ public:
         std::u16string ns_s, k, v;
         if (!xml_unbox_opt_string(ns, ns_s) || !qname || !read_hstring_u16(qname, k) || k.empty() || !read_hstring_u16(val, v))
             return E_INVALIDARG;
-        set_attr(std::move(k), std::move(v), std::move(ns_s));
+        { tt::ScopedLock l(g_xml_dom_mu); set_attr_locked(std::move(k), std::move(v), std::move(ns_s)); }
         return S_OK;
     }
     HRESULT WINAPI GetAttributeNS(tt::IInspectable *ns, HSTRING loc, HSTRING *o) override
     {
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
-        std::u16string ns_s, k;
+        std::u16string ns_s, k, val;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
-        for (auto *a : attrs_) {
-            if (a->ns_uri_ == ns_s && a->local_name() == k) return make_hstring_u16_out(a->value_, o);
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            for (auto *a : attrs_) {
+                if (a->ns_uri_ == ns_s && a->local_name() == k) { val = a->value_; break; }
+            }
         }
-        return make_hstring_out(u"", o);
+        return make_hstring_u16_out(val, o);
     }
     HRESULT WINAPI RemoveAttributeNS(tt::IInspectable *ns, HSTRING loc) override
     {
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
         XmlDomNodeImpl *rem = nullptr;
-        remove_attr_by_name(k, true, ns_s, &rem);
+        { tt::ScopedLock l(g_xml_dom_mu); remove_attr_by_name_locked(k, true, ns_s, &rem); }
         if (rem) rem->Release();
         return S_OK;
     }
@@ -17450,7 +17875,8 @@ public:
         XmlDomNodeImpl *na = acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *prev = nullptr;
-        HRESULT hr = set_attr_node_impl(na, true, &prev);
+        HRESULT hr = E_FAIL;
+        { tt::ScopedLock l(g_xml_dom_mu); hr = set_attr_node_locked(na, true, &prev); }
         na->Release();
         if (hr >= 0 && prev) *o = prev->as_attr();
         return hr;
@@ -17460,8 +17886,9 @@ public:
         if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(loc, k)) return E_INVALIDARG;
+        tt::ScopedLock l(g_xml_dom_mu);
         for (auto *a : attrs_) {
-            if (a->ns_uri_ == ns_s && a->local_name() == k) { a->AddRef(); *o = a->as_attr(); return S_OK; }
+            if (a->ns_uri_ == ns_s && a->local_name() == k) { a->retain(); *o = a->as_attr(); return S_OK; }
         }
         return S_OK;
     }
@@ -17490,15 +17917,17 @@ public:
     HRESULT WINAPI get_Length(uint32_t *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
+        tt::ScopedLock l(g_xml_dom_mu);
         *v = (uint32_t)owner_->attr_vec().size();
         return S_OK;
     }
     HRESULT WINAPI Item(uint32_t idx, IXmlNode_dom_ **v) override
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        tt::ScopedLock l(g_xml_dom_mu);
         const auto &av = owner_->attr_vec();
         if (idx >= av.size()) return S_OK;
-        av[idx]->AddRef();
+        av[idx]->retain();
         *v = av[idx]->as_node();
         return S_OK;
     }
@@ -17507,8 +17936,9 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
+        tt::ScopedLock l(g_xml_dom_mu);
         for (auto *a : owner_->attr_vec()) {
-            if (a->node_name() == k) { a->AddRef(); *v = a->as_node(); return S_OK; }
+            if (a->node_name() == k) { a->retain(); *v = a->as_node(); return S_OK; }
         }
         return S_OK;
     }
@@ -17519,7 +17949,8 @@ public:
         XmlDomNodeImpl *na = XmlDomNodeImpl::acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        HRESULT hr = owner_->set_attr_node_impl(na, false, &p);
+        HRESULT hr = E_FAIL;
+        { tt::ScopedLock l(g_xml_dom_mu); hr = owner_->set_attr_node_locked(na, false, &p); }
         na->Release();
         if (hr >= 0 && p) *prev = p->as_node();
         return hr;
@@ -17530,7 +17961,7 @@ public:
         std::u16string k;
         if (!read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        owner_->remove_attr_by_name(k, false, {}, &p);
+        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, false, {}, &p); }
         if (p) *prev = p->as_node();
         return S_OK;
     }
@@ -17539,8 +17970,9 @@ public:
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(name, k)) return E_INVALIDARG;
+        tt::ScopedLock l(g_xml_dom_mu);
         for (auto *a : owner_->attr_vec()) {
-            if (a->node_ns() == ns_s && a->local_name() == k) { a->AddRef(); *v = a->as_node(); return S_OK; }
+            if (a->node_ns() == ns_s && a->local_name() == k) { a->retain(); *v = a->as_node(); return S_OK; }
         }
         return S_OK;
     }
@@ -17550,7 +17982,7 @@ public:
         std::u16string ns_s, k;
         if (!xml_unbox_opt_string(ns, ns_s) || !read_hstring_u16(name, k)) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        owner_->remove_attr_by_name(k, true, ns_s, &p);
+        { tt::ScopedLock l(g_xml_dom_mu); owner_->remove_attr_by_name_locked(k, true, ns_s, &p); }
         if (p) *prev = p->as_node();
         return S_OK;
     }
@@ -17561,7 +17993,8 @@ public:
         XmlDomNodeImpl *na = XmlDomNodeImpl::acquire_iface(node);
         if (!na) return E_INVALIDARG;
         XmlDomNodeImpl *p = nullptr;
-        HRESULT hr = owner_->set_attr_node_impl(na, true, &p);
+        HRESULT hr = E_FAIL;
+        { tt::ScopedLock l(g_xml_dom_mu); hr = owner_->set_attr_node_locked(na, true, &p); }
         na->Release();
         if (hr >= 0 && p) *prev = p->as_node();
         return hr;
@@ -17578,7 +18011,6 @@ inline HRESULT WINAPI XmlDomNodeImpl::NodeTearOff::get_Attributes(tt::IInspectab
 
 class XmlDocumentImpl final : public IXmlDocument_dom_ {
     LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     XmlDomNodeImpl *root_ = nullptr;
     std::vector<XmlDomNodeImpl *> template_nodes_;
 
@@ -17632,7 +18064,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             size_t vs = p;
             while (p < s.size() && s[p] != q) p++;
             if (p >= s.size()) { el->Release(); return nullptr; }
-            el->set_attr(std::move(ak), unescape_xml(s.substr(vs, p - vs)));
+            el->set_attr_locked(std::move(ak), unescape_xml(s.substr(vs, p - vs)));
             p++;
         }
         while (p < s.size()) {
@@ -17657,17 +18089,17 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
                     size_t ce = s.find(u"]]>", p + 9);
                     if (ce == std::u16string::npos) { el->Release(); return nullptr; }
                     auto *cd = XmlDomNodeImpl::make(XMLNT_DataSection, u"#cdata-section", s.substr(p + 9, ce - (p + 9)));
-                    if (cd) el->add_child(cd);
+                    if (cd) el->add_child_locked(cd);
                     p = ce + 3;
                     continue;
                 }
                 XmlDomNodeImpl *ch = parse_element(s, p, depth + 1);
                 if (!ch) { el->Release(); return nullptr; }
-                el->add_child(ch);
+                el->add_child_locked(ch);
             } else {
                 size_t ts = p;
                 while (p < s.size() && s[p] != u'<') p++;
-                el->append_text(unescape_xml(s.substr(ts, p - ts)));
+                el->append_text_locked(unescape_xml(s.substr(ts, p - ts)));
             }
         }
         el->Release();
@@ -17698,9 +18130,13 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             { tt::AppCall app; hr = file->QueryInterface(IID_IStorageItem_pm_, (void **)&si); }
             if (hr < 0 || !si) return E_INVALIDARG;
             HSTRING hp = nullptr;
-            if (tt_probe_com_iface(si, 13, true)) { tt::AppCall app; hr = si->get_Path(&hp); }
-            else hr = E_INVALIDARG;
-            { tt::AppCall app; si->Release(); }
+            if (tt_probe_com_iface(si, 13, true)) {
+                { tt::AppCall app; hr = si->get_Path(&hp); }
+                { tt::AppCall app; si->Release(); }
+            } else {
+                if (tt_probe_com_iface(si, 3, true)) { tt::AppCall app; si->Release(); }
+                hr = E_INVALIDARG;
+            }
             std::u16string path;
             if (hr < 0 || !hp || !read_hstring_u16(hp, path) || path.empty()) {
                 if (hp) tt_hstring_delete(hp);
@@ -17708,7 +18144,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             }
             tt_hstring_delete(hp);
             std::u16string xml;
-            { tt::ScopedLock l(outer->mu_); if (outer->root_) xml = outer->root_->serialize_xml(); }
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
             std::string utf8 = tt_u16_to_utf8(xml);
             auto cf = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
             auto wf = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
@@ -17717,8 +18153,17 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             if (cf && wf && ch) {
                 HANDLE h = cf((const WCHAR *)path.c_str(), 0x40000000u /* GENERIC_WRITE */, 1u, nullptr, 2u /* CREATE_ALWAYS */, 0x80u, nullptr);
                 if (h && h != (HANDLE)(intptr_t)-1) {
-                    DWORD written = 0;
-                    BOOL ok = utf8.empty() ? TRUE : wf(h, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+                    BOOL ok = TRUE;
+                    size_t off = 0;
+                    while (off < utf8.size()) {
+                        DWORD chunk = (DWORD)std::min<size_t>(utf8.size() - off, 0x40000000u);
+                        DWORD written = 0;
+                        if (!wf(h, utf8.data() + off, chunk, &written, nullptr) || written == 0) {
+                            ok = FALSE;
+                            break;
+                        }
+                        off += written;
+                    }
                     DWORD err = ok ? 0 : tt_get_last_error();
                     ch(h);
                     res_hr = ok ? S_OK : pm_hr_from_win32(err ? err : 5);
@@ -17742,13 +18187,13 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI GetXml(HSTRING *outer_xml) override
         {
             std::u16string xml;
-            { tt::ScopedLock l(outer->mu_); if (outer->root_) xml = outer->root_->serialize_xml(); }
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) xml = outer->root_->serialize_xml_locked(); }
             return make_hstring_u16_out(xml, outer_xml);
         }
         HRESULT WINAPI get_InnerText(HSTRING *v) override
         {
             std::u16string txt;
-            { tt::ScopedLock l(outer->mu_); if (outer->root_) txt = outer->root_->collect_inner_text(); }
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) txt = outer->root_->collect_inner_text_locked(); }
             return make_hstring_u16_out(txt, v);
         }
         HRESULT WINAPI put_InnerText(HSTRING) override { return E_FAIL; }
@@ -17770,7 +18215,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
             std::vector<IXmlNode_dom_ *> snap;
-            { tt::ScopedLock l(outer->mu_); if (outer->root_) { outer->root_->retain(); snap.push_back(outer->root_->as_node()); } }
+            { tt::ScopedLock l(g_xml_dom_mu); if (outer->root_) { outer->root_->retain(); snap.push_back(outer->root_->as_node()); } }
             auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(snap));
             if (!list) { for (auto *n : snap) n->Release(); return E_OUTOFMEMORY; }
             *v = list;
@@ -17779,7 +18224,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI get_FirstChild(IXmlNode_dom_ **v) override
         {
             if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
-            tt::ScopedLock l(outer->mu_);
+            tt::ScopedLock l(g_xml_dom_mu);
             if (outer->root_) { outer->root_->retain(); *v = outer->root_->as_node(); }
             return S_OK;
         }
@@ -17787,9 +18232,37 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
         HRESULT WINAPI get_PreviousSibling(IXmlNode_dom_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI get_NextSibling(IXmlNode_dom_ **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
         HRESULT WINAPI get_Attributes(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
-        HRESULT WINAPI HasChildNodes(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(outer->mu_); *v = outer->root_ ? 1 : 0; return S_OK; }
+        HRESULT WINAPI HasChildNodes(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt::ScopedLock l(g_xml_dom_mu); *v = outer->root_ ? 1 : 0; return S_OK; }
         HRESULT WINAPI get_OwnerDocument(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
-        HRESULT WINAPI InsertBefore(IXmlNode_dom_ *nc, IXmlNode_dom_ *, IXmlNode_dom_ **o) override { return AppendChild(nc, o); }
+        HRESULT WINAPI InsertBefore(IXmlNode_dom_ *nc, IXmlNode_dom_ *rc_in, IXmlNode_dom_ **o) override
+        {
+            if (!rc_in) return AppendChild(nc, o);
+            if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
+            XmlDomNodeImpl *n = XmlDomNodeImpl::acquire_iface(nc);
+            XmlDomNodeImpl *rc = XmlDomNodeImpl::acquire_iface(rc_in);
+            if (!n || !rc || n->node_type() != XMLNT_Element) { if (n) n->Release(); if (rc) rc->Release(); return E_INVALIDARG; }
+            XmlDomNodeImpl *old = nullptr;
+            XmlDomNodeImpl *detached = nullptr;
+            bool ok = false;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (outer->root_ == rc) {
+                    ok = true;
+                    if (n != rc) {
+                        detached = n->detach_from_parent_locked();
+                        old = outer->root_;
+                        n->retain();
+                        outer->root_ = n;
+                    }
+                }
+            }
+            if (detached) detached->Release();
+            if (old) old->Release();
+            rc->Release();
+            if (!ok) { n->Release(); return E_INVALIDARG; }
+            *o = n->as_node();
+            return S_OK;
+        }
         HRESULT WINAPI ReplaceChild(IXmlNode_dom_ *nc, IXmlNode_dom_ *oc, IXmlNode_dom_ **o) override
         {
             if (!tt_probe_out_ptr((void **)o)) return E_POINTER;
@@ -17797,16 +18270,24 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             XmlDomNodeImpl *old = XmlDomNodeImpl::acquire_iface(oc);
             if (!n || !old || n->node_type() != XMLNT_Element) { if (n) n->Release(); if (old) old->Release(); return E_INVALIDARG; }
             XmlDomNodeImpl *prev = nullptr;
+            XmlDomNodeImpl *detached = nullptr;
             bool ok = false;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::ScopedLock l(g_xml_dom_mu);
                 if (outer->root_ == old) {
-                    prev = outer->root_;
-                    n->retain();
-                    outer->root_ = n;
                     ok = true;
+                    if (n == old) {
+                        old->retain();
+                        prev = old;
+                    } else {
+                        detached = n->detach_from_parent_locked();
+                        prev = outer->root_;
+                        n->retain();
+                        outer->root_ = n;
+                    }
                 }
             }
+            if (detached) detached->Release();
             n->Release();
             old->Release();
             if (!ok) return E_INVALIDARG;
@@ -17821,7 +18302,7 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             XmlDomNodeImpl *prev = nullptr;
             bool ok = false;
             {
-                tt::ScopedLock l(outer->mu_);
+                tt::ScopedLock l(g_xml_dom_mu);
                 if (outer->root_ == old) {
                     prev = outer->root_;
                     outer->root_ = nullptr;
@@ -17839,7 +18320,17 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             XmlDomNodeImpl *n = XmlDomNodeImpl::acquire_iface(nc);
             if (!n || n->node_type() != XMLNT_Element) { if (n) n->Release(); return E_INVALIDARG; }
             XmlDomNodeImpl *old = nullptr;
-            { tt::ScopedLock l(outer->mu_); old = outer->root_; n->retain(); outer->root_ = n; }
+            XmlDomNodeImpl *detached = nullptr;
+            {
+                tt::ScopedLock l(g_xml_dom_mu);
+                if (outer->root_ != n) {
+                    detached = n->detach_from_parent_locked();
+                    old = outer->root_;
+                    n->retain();
+                    outer->root_ = n;
+                }
+            }
+            if (detached) detached->Release();
             if (old) old->Release();
             *o = n->as_node();
             return S_OK;
@@ -17850,8 +18341,12 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
             auto *doc = new (std::nothrow) XmlDocumentImpl();
             if (!doc) return E_OUTOFMEMORY;
             if (deep) {
-                tt::ScopedLock l(outer->mu_);
-                if (outer->root_) doc->root_ = outer->root_->clone_impl(true);
+                std::vector<XmlDomNodeImpl *> to_rel;
+                {
+                    tt::ScopedLock l(g_xml_dom_mu);
+                    if (outer->root_) doc->root_ = outer->root_->clone_impl_locked(true, 0, to_rel);
+                }
+                for (auto *p : to_rel) p->Release();
             }
             *o = &doc->doc_node_;
             return S_OK;
@@ -17866,14 +18361,13 @@ class XmlDocumentImpl final : public IXmlDocument_dom_ {
     {
         if (root_) root_->Release();
         for (auto *n : template_nodes_) if (n) n->Release();
-        pthread_mutex_destroy(&mu_);
     }
 public:
     XmlDocumentImpl() { io_.outer = this; ser_.outer = this; doc_node_.outer = this; }
     void add_template_element(const std::u16string &tag)
     {
         auto *el = XmlDomNodeImpl::make(XMLNT_Element, tag);
-        if (el) { tt::ScopedLock l(mu_); template_nodes_.push_back(el); }
+        if (el) { tt::ScopedLock l(g_xml_dom_mu); template_nodes_.push_back(el); }
     }
     HRESULT load_xml_u16(const std::u16string &s)
     {
@@ -17898,7 +18392,7 @@ public:
         if (!root) return E_FAIL;
         XmlDomNodeImpl *old = nullptr;
         {
-            tt::ScopedLock l(mu_);
+            tt::ScopedLock l(g_xml_dom_mu);
             old = root_;
             root_ = root;
         }
@@ -17934,7 +18428,7 @@ public:
     {
         if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
         XmlDomNodeImpl *el = nullptr;
-        { tt::ScopedLock l(mu_); if (root_) { root_->retain(); el = root_; } }
+        { tt::ScopedLock l(g_xml_dom_mu); if (root_) { root_->retain(); el = root_; } }
         *v = el;
         return S_OK;
     }
@@ -18013,11 +18507,11 @@ public:
         if (!tag || !read_hstring_u16(tag, t) || t.empty()) return E_INVALIDARG;
         std::vector<IXmlNode_dom_ *> found;
         {
-            tt::ScopedLock l(mu_);
+            tt::ScopedLock l(g_xml_dom_mu);
             if (root_) {
-                root_->collect_by_tag(t, found, true);
+                root_->collect_by_tag_locked(t, found, true);
             } else {
-                for (auto *n : template_nodes_) n->collect_by_tag(t, found, true);
+                for (auto *n : template_nodes_) n->collect_by_tag_locked(t, found, true);
             }
         }
         auto *list = new (std::nothrow) XmlDomNodeListImpl(std::move(found));
@@ -18064,8 +18558,8 @@ public:
         if (s.empty()) return S_OK;
         XmlDomNodeImpl *hit = nullptr;
         {
-            tt::ScopedLock l(mu_);
-            if (root_) { hit = root_->find_by_id(s); if (hit) hit->retain(); }
+            tt::ScopedLock l(g_xml_dom_mu);
+            if (root_) { hit = root_->find_by_id_locked(s); if (hit) hit->retain(); }
         }
         *v = hit;
         return S_OK;
@@ -18076,7 +18570,13 @@ public:
         if (!node) return E_INVALIDARG;
         XmlDomNodeImpl *src = XmlDomNodeImpl::acquire_iface(node);
         if (!src) return E_INVALIDARG;
-        XmlDomNodeImpl *cl = src->clone_impl(deep != 0);
+        std::vector<XmlDomNodeImpl *> to_rel;
+        XmlDomNodeImpl *cl = nullptr;
+        {
+            tt::ScopedLock l(g_xml_dom_mu);
+            cl = src->clone_impl_locked(deep != 0, 0, to_rel);
+        }
+        for (auto *p : to_rel) p->Release();
         src->Release();
         if (!cl) return E_OUTOFMEMORY;
         *v = cl->as_node();
