@@ -8312,6 +8312,9 @@ src/shdocvw.cpp                ^(p2_ieframe_w1_1440|p2_ui_435|p2_web_436)\b
 src/p2_web_ext.cpp             ^(p2_ieframe_w1_1440|p2_web_436)\b
 src/ieframe_webbrowser.cpp     ^(p2_ieframe_w1_1440|p2_web_436|p2_ui_435)\b
 tests/test_p2_ieframe_w1_1440.c ^p2_ieframe_w1_1440\b
+src/ieframe_webbrowser.cpp     ^test_ieframe_paint_1440\b
+src/eat_grouped_sat.cpp        ^test_ieframe_paint_1440\b
+tests/test_ieframe_paint_1440.c ^test_ieframe_paint_1440\b
 src/snmp_net_ext.cpp           ^(test_p2_i386_pack_sibs_1440|wave_1314_track3_pass2_audit)\b
 src/samlib.cpp                 ^(test_p2_i386_pack_sibs_1440|wave_1314_track3_pass2_audit)\b
 src/setupapi_inf.cpp           ^(test_p2_i386_pack_sibs_1440|setupapi)\b

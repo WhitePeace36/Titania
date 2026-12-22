@@ -4033,6 +4033,7 @@ static WINAPI BOOL tt_DllRegisterWindowClasses(const void *init)
             WndClassW_ wc{};
             wc.style = 0x4008u /* CS_GLOBALCLASS | CS_DBLCLKS */;
             wc.lpfnWndProc = (void *)def_wp;
+            wc.hbrBackground = (HANDLE)(ULONG_PTR)6 /* COLOR_WINDOW + 1 */;
             wc.lpszClassName = cls;
             reg_cl(&wc);
         }

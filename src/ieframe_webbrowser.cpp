@@ -1254,6 +1254,7 @@ static void register_wb_window_classes_once()
     WNDCLASSEXW_ie wc{};
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = wb_wndproc;
+    wc.hbrBackground = (HANDLE)(ULONG_PTR)6 /* COLOR_WINDOW + 1 */;   /* else newly exposed parts stay black */
     wc.lpszClassName = kShellEmb;
     reg(&wc);
     wc.lpszClassName = kIEFrame;
