@@ -5074,6 +5074,7 @@ class SampleCopierMFT final : public tt::Com<SampleCopierMFT, IMFTransform_> {
     ComRef<IMFMediaType_> in_type_, out_type_;
     DWORD in_size_ = 0, out_size_ = 0;
     IMFSample_ *sample_ = nullptr;
+    LONGLONG out_lower_ = 0, out_upper_ = 0;
 
     static HRESULT compute_size(IMFMediaType_ *t, UINT *size)
     {
@@ -5381,7 +5382,13 @@ public:
         *flags = sample_ ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         return S_OK;
     }
-    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
+    {
+        tt::ScopedLock l(lock_);
+        out_lower_ = lower;
+        out_upper_ = upper;
+        return S_OK;
+    }
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
     {

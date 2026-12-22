@@ -254,8 +254,11 @@ public:
 };
 
 struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFMediaType_ *in_ = nullptr, *out_ = nullptr;
     IMFAttributes_ *attrs_ = nullptr;
+    IMFSample_ *pending_ = nullptr;
+    LONGLONG out_lower_ = 0, out_upper_ = 0;
     SinkEncoderMft(IMFMediaType_ *in, IMFMediaType_ *out) : in_(in), out_(out)
     {
         if (in_) in_->AddRef();
@@ -264,34 +267,213 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     }
     ~SinkEncoderMft()
     {
+        if (pending_) pending_->Release();
         if (in_) in_->Release();
         if (out_) out_->Release();
         if (attrs_) attrs_->Release();
+        pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFTransform }); }
     HRESULT WINAPI GetStreamLimits(DWORD *a, DWORD *b, DWORD *c, DWORD *d) override { if (!a || !b || !c || !d) return E_POINTER; *a = *b = *c = *d = 1; return S_OK; }
     HRESULT WINAPI GetStreamCount(DWORD *a, DWORD *b) override { if (!a || !b) return E_POINTER; *a = *b = 1; return S_OK; }
     HRESULT WINAPI GetStreamIDs(DWORD, DWORD *, DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override { if (!info) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
-    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override { if (!info) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
-    HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override { if (!out) return E_POINTER; *out = attrs_; if (attrs_) attrs_->AddRef(); return attrs_ ? S_OK : E_NOTIMPL; }
+    HRESULT WINAPI GetInputStreamInfo(DWORD id, MFT_INPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); return S_OK; }
+    HRESULT WINAPI GetOutputStreamInfo(DWORD id, MFT_OUTPUT_STREAM_INFO_ *info) override { if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; memset(info, 0, sizeof(*info)); info->dwFlags = 0x200u /* MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES */; return S_OK; }
+    HRESULT WINAPI GetAttributes(IMFAttributes_ **out) override { if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER; *out = attrs_; if (attrs_) attrs_->AddRef(); return attrs_ ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI GetInputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
     HRESULT WINAPI GetOutputStreamAttributes(DWORD, IMFAttributes_ **) override { return E_NOTIMPL; }
     HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI AddInputStreams(DWORD, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (idx || !in_) return MF_E_NO_MORE_TYPES; tt_mf_create_media_type(type); if (*type) in_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (idx || !out_) return MF_E_NO_MORE_TYPES; tt_mf_create_media_type(type); if (*type) out_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *, DWORD) override { return id ? MF_E_INVALIDSTREAMNUMBER : S_OK; }
-    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *, DWORD) override { return id ? MF_E_INVALIDSTREAMNUMBER : S_OK; }
-    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET; tt_mf_create_media_type(type); if (*type) in_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override { if (!type) return E_POINTER; *type = nullptr; if (id) return MF_E_INVALIDSTREAMNUMBER; if (!out_) return MF_E_TRANSFORM_TYPE_NOT_SET; tt_mf_create_media_type(type); if (*type) out_->CopyAllItems(*type); return *type ? S_OK : E_OUTOFMEMORY; }
-    HRESULT WINAPI GetInputStatus(DWORD id, DWORD *f) override { if (!f) return E_POINTER; if (id) return MF_E_INVALIDSTREAMNUMBER; *f = 1; return S_OK; }
-    HRESULT WINAPI GetOutputStatus(DWORD *f) override { if (!f) return E_POINTER; *f = 0; return S_OK; }
-    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetInputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        *type = nullptr;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (idx) return MF_E_NO_MORE_TYPES;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_) hr = MF_E_NO_MORE_TYPES;
+            else hr = in_->CopyAllItems(copy);
+        }
+        if (hr < 0) { copy->Release(); return hr; }
+        *type = copy;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD idx, IMFMediaType_ **type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        *type = nullptr;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (idx) return MF_E_NO_MORE_TYPES;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!out_) hr = MF_E_NO_MORE_TYPES;
+            else hr = out_->CopyAllItems(copy);
+        }
+        if (hr < 0) { copy->Release(); return hr; }
+        *type = copy;
+        return S_OK;
+    }
+    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *t, DWORD flags) override
+    {
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (flags & ~1u) return E_INVALIDARG;
+        IMFMediaType_ *clone = nullptr;
+        if (t) {
+            if (!tt_mem_readable(t, sizeof(void *))) return E_INVALIDARG;
+            if (flags & 1u) return S_OK;
+            HRESULT hr = tt_mf_create_media_type(&clone);
+            if (hr < 0 || !clone) return hr < 0 ? hr : E_OUTOFMEMORY;
+            hr = t->CopyAllItems(clone);
+            if (hr < 0) { clone->Release(); return hr; }
+        } else if (flags & 1u) {
+            return S_OK;
+        }
+        IMFMediaType_ *old = nullptr;
+        { tt::ScopedLock l(lock_); old = in_; in_ = clone; }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *t, DWORD flags) override
+    {
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (flags & ~1u) return E_INVALIDARG;
+        IMFMediaType_ *clone = nullptr;
+        if (t) {
+            if (!tt_mem_readable(t, sizeof(void *))) return E_INVALIDARG;
+            if (flags & 1u) return S_OK;
+            HRESULT hr = tt_mf_create_media_type(&clone);
+            if (hr < 0 || !clone) return hr < 0 ? hr : E_OUTOFMEMORY;
+            hr = t->CopyAllItems(clone);
+            if (hr < 0) { clone->Release(); return hr; }
+        } else if (flags & 1u) {
+            return S_OK;
+        }
+        IMFMediaType_ *old = nullptr;
+        { tt::ScopedLock l(lock_); old = out_; out_ = clone; }
+        if (old) old->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        *type = nullptr;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
+            else hr = in_->CopyAllItems(copy);
+        }
+        if (hr < 0) { copy->Release(); return hr; }
+        *type = copy;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputCurrentType(DWORD id, IMFMediaType_ **type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        *type = nullptr;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        IMFMediaType_ *copy = nullptr;
+        HRESULT hr = tt_mf_create_media_type(&copy);
+        if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
+        {
+            tt::ScopedLock l(lock_);
+            if (!out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
+            else hr = out_->CopyAllItems(copy);
+        }
+        if (hr < 0) { copy->Release(); return hr; }
+        *type = copy;
+        return S_OK;
+    }
+    HRESULT WINAPI GetInputStatus(DWORD id, DWORD *f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
+        if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        *f = pending_ ? 0u : 1u;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOutputStatus(DWORD *f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        *f = pending_ ? 1u : 0u;
+        return S_OK;
+    }
+    HRESULT WINAPI SetOutputBounds(LONGLONG lo, LONGLONG hi) override { tt::ScopedLock l(lock_); out_lower_ = lo; out_upper_ = hi; return S_OK; }
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ProcessMessage(DWORD, ULONG_PTR) override { return S_OK; }
-    HRESULT WINAPI ProcessInput(DWORD, IMFSample_ *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER_ *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
+    {
+        if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */) {
+            IMFSample_ *drop = nullptr;
+            { tt::ScopedLock l(lock_); drop = pending_; pending_ = nullptr; }
+            if (drop) drop->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD flags) override
+    {
+        if (id) return MF_E_INVALIDSTREAMNUMBER;
+        if (!sample || !tt_mem_readable(sample, sizeof(void *))) return E_POINTER;
+        if (flags) return E_INVALIDARG;
+        sample->AddRef();
+        HRESULT hr = S_OK;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_ || !out_) hr = MF_E_TRANSFORM_TYPE_NOT_SET;
+            else if (pending_) hr = MF_E_NOTACCEPTING;
+            else pending_ = sample;
+        }
+        if (hr < 0) sample->Release();
+        return hr;
+    }
+    HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
+    {
+        if (!bufs || !status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
+        *status = 0;
+        if (flags || n < 1) return E_INVALIDARG;
+        if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
+        if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
+        IMFSample_ *src = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            if (!pending_) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+            src = pending_;
+            pending_ = nullptr;
+        }
+        bufs[0].dwStatus = 0;
+        bufs[0].pEvents = nullptr;
+        if (bufs[0].pSample) {
+            LONGLONG ts = 0, dur = 0; DWORD sf = 0;
+            if (src->GetSampleTime(&ts) >= 0) bufs[0].pSample->SetSampleTime(ts);
+            if (src->GetSampleDuration(&dur) >= 0) bufs[0].pSample->SetSampleDuration(dur);
+            if (src->GetSampleFlags(&sf) >= 0) bufs[0].pSample->SetSampleFlags(sf);
+            DWORD cnt = 0;
+            if (bufs[0].pSample->GetBufferCount(&cnt) >= 0 && cnt > 0) {
+                IMFMediaBuffer_ *dst = nullptr;
+                if (bufs[0].pSample->GetBufferByIndex(0, &dst) >= 0 && dst) {
+                    src->CopyToBuffer(dst);
+                    dst->Release();
+                }
+            }
+            src->Release();
+        } else {
+            bufs[0].pSample = src;
+        }
+        return S_OK;
+    }
 };
 
 struct MftBox {
@@ -384,8 +566,8 @@ public:
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI RemoveStreamSink(DWORD) override { return MF_E_STREAMSINKS_FIXED; }
     HRESULT WINAPI GetStreamSinkCount(DWORD *n) override;
-    HRESULT WINAPI GetStreamSinkByIndex(DWORD, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetStreamSinkById(DWORD, IMFStreamSink_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_INVALIDSTREAMNUMBER; }
+    HRESULT WINAPI GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out) override;
+    HRESULT WINAPI GetStreamSinkById(DWORD id, IMFStreamSink_ **out) override;
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *) override { return S_OK; }
     HRESULT WINAPI GetPresentationClock(IMFPresentationClock_ **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return MF_E_NO_CLOCK; }
     HRESULT WINAPI Shutdown() override { return S_OK; }
@@ -1734,6 +1916,158 @@ HRESULT WINAPI FileMediaSink::GetStreamSinkCount(DWORD *n)
     DWORD cnt = 0;
     { tt::ScopedLock l(w->lock_); cnt = (DWORD)w->streams_.size(); }
     *n = cnt;
+    return S_OK;
+}
+namespace {
+class FileStreamSink final : public tt::Com<FileStreamSink, IMFStreamSink_> {
+    class TypeHandler final : public IMFMediaTypeHandler_ {
+        FileStreamSink *s_;
+    public:
+        explicit TypeHandler(FileStreamSink *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return s_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *t, IMFMediaType_ **closest) override
+        {
+            if (closest && tt_mem_writable(closest, sizeof(*closest))) *closest = nullptr;
+            if (!t || !tt_mem_readable(t, sizeof(void *))) return E_POINTER;
+            IMFMediaType_ *cur = nullptr;
+            HRESULT hr = GetCurrentMediaType(&cur);
+            if (hr < 0 || !cur) return MF_E_INVALIDMEDIATYPE;
+            GUID m1{}, m2{};
+            bool ok = cur->GetMajorType(&m1) >= 0 && t->GetMajorType(&m2) >= 0 && tt_guid_eq(m1, m2);
+            cur->Release();
+            return ok ? S_OK : MF_E_INVALIDMEDIATYPE;
+        }
+        HRESULT WINAPI GetMediaTypeCount(DWORD *n) override
+        {
+            if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
+            IMFMediaType_ *cur = nullptr;
+            bool has = GetCurrentMediaType(&cur) >= 0 && cur;
+            if (cur) cur->Release();
+            *n = has ? 1u : 0u;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMediaTypeByIndex(DWORD i, IMFMediaType_ **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            if (i != 0) return MF_E_NO_MORE_TYPES;
+            HRESULT hr = GetCurrentMediaType(out);
+            return hr >= 0 ? S_OK : MF_E_NO_MORE_TYPES;
+        }
+        HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *t) override
+        {
+            if (!t || !tt_mem_readable(t, sizeof(void *))) return E_POINTER;
+            return s_->w_->set_target(s_->index_, t, nullptr);
+        }
+        HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+            *out = nullptr;
+            IMFMediaType_ *copy = nullptr;
+            HRESULT hr = tt_mf_create_media_type(&copy);
+            if (hr < 0 || !copy) return hr < 0 ? hr : E_OUTOFMEMORY;
+            {
+                tt::ScopedLock l(s_->w_->lock_);
+                if (s_->index_ >= s_->w_->streams_.size()) {
+                    hr = MF_E_INVALIDSTREAMNUMBER;
+                } else {
+                    Stream *st = s_->w_->streams_[s_->index_];
+                    IMFMediaType_ *src = st->target ? st->target : st->input;
+                    if (!src) hr = MF_E_NOT_INITIALIZED;
+                    else hr = src->CopyAllItems(copy);
+                }
+            }
+            if (hr < 0) { copy->Release(); return hr; }
+            *out = copy;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMajorType(GUID *major) override
+        {
+            if (!major || !tt_mem_writable(major, sizeof(*major))) return E_POINTER;
+            IMFMediaType_ *cur = nullptr;
+            HRESULT hr = GetCurrentMediaType(&cur);
+            if (hr < 0 || !cur) return hr < 0 ? hr : MF_E_NOT_INITIALIZED;
+            hr = cur->GetMajorType(major);
+            cur->Release();
+            return hr;
+        }
+    } handler_{ this };
+public:
+    Writer *w_;
+    DWORD index_;
+    IMFMediaEventQueue_ *eq_ = nullptr;
+    FileStreamSink(Writer *w, DWORD idx) : w_(w), index_(idx)
+    {
+        w_->AddRef();
+        tt_mf_create_event_queue(&eq_);
+    }
+    ~FileStreamSink()
+    {
+        if (eq_) { eq_->Shutdown(); eq_->Release(); }
+        w_->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        if (tt_guid_eq(*p, IID_IMFMediaTypeHandler)) { AddRef(); *out = static_cast<IMFMediaTypeHandler_ *>(&handler_); return S_OK; }
+        return qi(*p, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
+    }
+    HRESULT WINAPI GetEvent(DWORD f, IMFMediaEvent_ **ev) override { return eq_ ? eq_->GetEvent(f, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return eq_ ? eq_->BeginGetEvent(cb, st) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *r, IMFMediaEvent_ **ev) override { return eq_ ? eq_->EndGetEvent(r, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI QueueEvent(MediaEventType t, const GUID &ext, HRESULT hr, const PROPVARIANT *v) override { return eq_ ? eq_->QueueEventParamVar(t, ext, hr, v) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI GetMediaSink(IMFMediaSink_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        return w_->file_sink_.QueryInterface(IID_IMFMediaSink, (void **)out);
+    }
+    HRESULT WINAPI GetIdentifier(DWORD *id) override
+    {
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+        *id = index_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMediaTypeHandler(IMFMediaTypeHandler_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        AddRef();
+        *out = static_cast<IMFMediaTypeHandler_ *>(&handler_);
+        return S_OK;
+    }
+    HRESULT WINAPI ProcessSample(IMFSample_ *s) override { return w_->WriteSample(index_, s); }
+    HRESULT WINAPI PlaceMarker(DWORD, const PROPVARIANT *, const PROPVARIANT *ctx) override { return w_->PlaceMarker(index_, (void *)ctx); }
+    HRESULT WINAPI Flush() override { return w_->Flush(index_); }
+};
+}
+HRESULT WINAPI FileMediaSink::GetStreamSinkByIndex(DWORD i, IMFStreamSink_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    {
+        tt::ScopedLock l(w->lock_);
+        if (i >= w->streams_.size()) return MF_E_INVALIDINDEX;
+    }
+    auto *ss = new (std::nothrow) FileStreamSink(w, i);
+    if (!ss) return E_OUTOFMEMORY;
+    *out = ss;
+    return S_OK;
+}
+HRESULT WINAPI FileMediaSink::GetStreamSinkById(DWORD id, IMFStreamSink_ **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    {
+        tt::ScopedLock l(w->lock_);
+        if (id >= w->streams_.size()) return MF_E_INVALIDSTREAMNUMBER;
+    }
+    auto *ss = new (std::nothrow) FileStreamSink(w, id);
+    if (!ss) return E_OUTOFMEMORY;
+    *out = ss;
     return S_OK;
 }
 }   /* namespace */

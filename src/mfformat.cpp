@@ -1295,7 +1295,13 @@ static WINAPI HRESULT tt_MFInitAMMediaTypeFromMFMediaType(IMFMediaType_ *t, GUID
     } else if (am->majortype == MFMediaType_Video) {
         hr = init_am_video(am, t);
     } else {
-        hr = E_NOTIMPL;
+        static const GUID null_guid = {};
+        if (format == null_guid || format == FORMAT_None_) {
+            am->formattype = format;
+            hr = S_OK;
+        } else {
+            hr = E_INVALIDARG;
+        }
     }
     if (hr < 0) {
         am_co_free(am->format);
@@ -1870,9 +1876,25 @@ public:
     IMFAttributes_ *out_attrs_ = nullptr;
     IMFMediaType_ *out_type_ = nullptr;
     tt::IUnknown *d3d_manager_ = nullptr;
+    struct DXVA2_Fixed32_ { uint16_t frac; int16_t val; };
+    struct DXVA2_ValueRange_ { DXVA2_Fixed32_ min_val, max_val, def_val, step; };
+    struct DXVA2_ProcAmpValues_ { DXVA2_Fixed32_ brightness, contrast, hue, saturation; };
+    struct DXVA2_VideoProcessorCaps_ {
+        UINT dev_caps, in_pool, fwd_refs, bwd_refs, reserved;
+        UINT deint_tech, procamp_caps, vp_ops, noise_tech, detail_tech;
+    };
+    static constexpr GUID DXVA2_VideoProcSoftwareDevice_ = {
+        0x4553d47f, 0xee7e, 0x4e3f, { 0x94, 0x75, 0xdb, 0xf1, 0x37, 0x6c, 0x48, 0x10 }
+    };
+
     DWORD mix_prefs_ = 0;
     DWORD bg_color_ = 0;
     DWORD surface_type_ = 1 /* DXVA2_SurfaceType_ProcessorRenderTarget */;
+    LONGLONG out_lower_ = 0, out_upper_ = 0;
+    GUID vp_mode_ = {};
+    bool vp_mode_set_ = false;
+    DXVA2_ProcAmpValues_ procamp_ = { { 0, 0 }, { 0, 1 }, { 0, 0 }, { 0, 1 } };
+    DXVA2_Fixed32_ filters_[12] = {};
     std::vector<InputStream> inputs_;
 
     EvrVideoMixer()
@@ -2237,7 +2259,13 @@ public:
         *flags = fl;
         return S_OK;
     }
-    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
+    {
+        tt::ScopedLock l(lock_);
+        out_lower_ = lower;
+        out_upper_ = upper;
+        return S_OK;
+    }
     HRESULT WINAPI ProcessEvent(DWORD id, IMFMediaEvent_ *ev) override
     {
         if (!ev) return E_POINTER;
@@ -2472,65 +2500,153 @@ ULONG WINAPI MixerVideoProc::AddRef() { return m_->AddRef(); }
 ULONG WINAPI MixerVideoProc::Release() { return m_->Release(); }
 HRESULT WINAPI MixerVideoProc::GetAvailableVideoProcessorModes(UINT *count, GUID **modes)
 {
-    if (!count || !modes) return E_POINTER;
+    if (!count || !modes || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(modes, sizeof(*modes)))
+        return E_POINTER;
     *count = 0; *modes = nullptr;
-    tt::ScopedLock l(m_->lock_);
-    if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-    return MF_E_NOT_INITIALIZED;
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    }
+    GUID *arr = (GUID *)am_co_alloc(sizeof(GUID));
+    if (!arr) return E_OUTOFMEMORY;
+    *arr = EvrVideoMixer::DXVA2_VideoProcSoftwareDevice_;
+    *count = 1;
+    *modes = arr;
+    return S_OK;
 }
 HRESULT WINAPI MixerVideoProc::GetVideoProcessorCaps(GUID *mode, void *caps)
 {
-    if (!mode || !caps) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!mode || !caps || !tt_mem_readable(mode, sizeof(GUID)) ||
+        !tt_mem_writable(caps, sizeof(EvrVideoMixer::DXVA2_VideoProcessorCaps_)))
+        return E_POINTER;
+    GUID loc = {};
+    memcpy(&loc, mode, sizeof loc);
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        if (!guid_eq(loc, EvrVideoMixer::DXVA2_VideoProcSoftwareDevice_) &&
+            (!m_->vp_mode_set_ || !guid_eq(loc, m_->vp_mode_)))
+            return E_INVALIDARG;
+    }
+    EvrVideoMixer::DXVA2_VideoProcessorCaps_ c = {};
+    c.dev_caps = 2u;       /* DXVA2_VPDev_SoftwareDevice */
+    c.in_pool = 2u;        /* D3DPOOL_SYSTEMMEM */
+    c.procamp_caps = 0xFu; /* Brightness | Contrast | Hue | Saturation */
+    c.vp_ops = 0x1Fu;      /* YUV2RGB | StretchX | StretchY | SubRects | PlanarAlpha */
+    memcpy(caps, &c, sizeof c);
+    return S_OK;
 }
 HRESULT WINAPI MixerVideoProc::GetVideoProcessorMode(GUID *mode)
 {
-    if (!mode) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!mode || !tt_mem_writable(mode, sizeof(GUID))) return E_POINTER;
+    GUID loc = {};
+    bool is_set = false;
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        is_set = m_->vp_mode_set_;
+        if (is_set) loc = m_->vp_mode_;
+    }
+    memcpy(mode, &loc, sizeof loc);
+    return is_set ? S_OK : S_FALSE;
 }
 HRESULT WINAPI MixerVideoProc::SetVideoProcessorMode(GUID *mode)
 {
-    if (!mode) return E_POINTER;
+    if (!mode || !tt_mem_readable(mode, sizeof(GUID))) return E_POINTER;
+    GUID loc = {};
+    memcpy(&loc, mode, sizeof loc);
     tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? S_OK : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    m_->vp_mode_ = loc;
+    m_->vp_mode_set_ = true;
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetProcAmpRange(DWORD, void *range)
+HRESULT WINAPI MixerVideoProc::GetProcAmpRange(DWORD prop, void *range)
 {
-    if (!range) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!range || !tt_mem_writable(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    }
+    EvrVideoMixer::DXVA2_ValueRange_ r = {};
+    switch (prop) {
+    case 1u: /* DXVA2_ProcAmp_Brightness */ r = { { 0, -100 }, { 0, 100 }, { 0, 0 }, { 6554, 0 } }; break;
+    case 2u: /* DXVA2_ProcAmp_Contrast */   r = { { 0, 0 },    { 0, 10 },  { 0, 1 }, { 655, 0 } };  break;
+    case 4u: /* DXVA2_ProcAmp_Hue */        r = { { 0, -180 }, { 0, 180 }, { 0, 0 }, { 6554, 0 } }; break;
+    case 8u: /* DXVA2_ProcAmp_Saturation */ r = { { 0, 0 },    { 0, 10 },  { 0, 1 }, { 655, 0 } };  break;
+    default: return E_INVALIDARG;
+    }
+    memcpy(range, &r, sizeof r);
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetProcAmpValues(DWORD, void *values)
+HRESULT WINAPI MixerVideoProc::GetProcAmpValues(DWORD flags, void *values)
 {
-    if (!values) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!values || !tt_mem_writable(values, sizeof(EvrVideoMixer::DXVA2_ProcAmpValues_))) return E_POINTER;
+    if (flags & ~0xFu) return E_INVALIDARG;
+    EvrVideoMixer::DXVA2_ProcAmpValues_ cur = {};
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        cur = m_->procamp_;
+    }
+    EvrVideoMixer::DXVA2_ProcAmpValues_ out = {};
+    memcpy(&out, values, sizeof out);
+    if (flags & 1u) out.brightness = cur.brightness;
+    if (flags & 2u) out.contrast = cur.contrast;
+    if (flags & 4u) out.hue = cur.hue;
+    if (flags & 8u) out.saturation = cur.saturation;
+    memcpy(values, &out, sizeof out);
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::SetProcAmpValues(DWORD, void *values)
+HRESULT WINAPI MixerVideoProc::SetProcAmpValues(DWORD flags, void *values)
 {
-    if (!values) return E_POINTER;
+    if (!values || !tt_mem_readable(values, sizeof(EvrVideoMixer::DXVA2_ProcAmpValues_))) return E_POINTER;
+    if (flags & ~0xFu) return E_INVALIDARG;
+    EvrVideoMixer::DXVA2_ProcAmpValues_ in = {};
+    memcpy(&in, values, sizeof in);
     tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? S_OK : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (flags & 1u) m_->procamp_.brightness = in.brightness;
+    if (flags & 2u) m_->procamp_.contrast = in.contrast;
+    if (flags & 4u) m_->procamp_.hue = in.hue;
+    if (flags & 8u) m_->procamp_.saturation = in.saturation;
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetFilteringRange(DWORD, void *range)
+HRESULT WINAPI MixerVideoProc::GetFilteringRange(DWORD prop, void *range)
 {
-    if (!range) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!range || !tt_mem_writable(range, sizeof(EvrVideoMixer::DXVA2_ValueRange_))) return E_POINTER;
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    }
+    if (prop < 1u || prop > 12u) return E_INVALIDARG;
+    EvrVideoMixer::DXVA2_ValueRange_ r = { { 0, 0 }, { 0, 100 }, { 0, 0 }, { 0, 1 } };
+    memcpy(range, &r, sizeof r);
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::GetFilteringValue(DWORD, void *value)
+HRESULT WINAPI MixerVideoProc::GetFilteringValue(DWORD prop, void *value)
 {
-    if (!value) return E_POINTER;
-    tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? E_NOTIMPL : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!value || !tt_mem_writable(value, sizeof(EvrVideoMixer::DXVA2_Fixed32_))) return E_POINTER;
+    EvrVideoMixer::DXVA2_Fixed32_ v = {};
+    {
+        tt::ScopedLock l(m_->lock_);
+        if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+        if (prop < 1u || prop > 12u) return E_INVALIDARG;
+        v = m_->filters_[prop - 1u];
+    }
+    memcpy(value, &v, sizeof v);
+    return S_OK;
 }
-HRESULT WINAPI MixerVideoProc::SetFilteringValue(DWORD, void *value)
+HRESULT WINAPI MixerVideoProc::SetFilteringValue(DWORD prop, void *value)
 {
-    if (!value) return E_POINTER;
+    if (!value || !tt_mem_readable(value, sizeof(EvrVideoMixer::DXVA2_Fixed32_))) return E_POINTER;
+    EvrVideoMixer::DXVA2_Fixed32_ v = {};
+    memcpy(&v, value, sizeof v);
     tt::ScopedLock l(m_->lock_);
-    return m_->out_type_ ? S_OK : MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (!m_->out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+    if (prop < 1u || prop > 12u) return E_INVALIDARG;
+    m_->filters_[prop - 1u] = v;
+    return S_OK;
 }
 HRESULT WINAPI MixerVideoProc::GetBackgroundColor(DWORD *color)
 {

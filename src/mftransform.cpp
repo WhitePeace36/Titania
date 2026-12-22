@@ -531,6 +531,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     uint64_t resampler_in_frames_ = 0, resampler_out_frames_ = 0;
     int resampler_in_rate_ = 0;
     bool resampler_flushed_sample_ = false;
+    LONGLONG out_lower_ = 0, out_upper_ = 0;
 
     size_t fifo_size() const { return fifo_.size() - fifo_head_; }
     AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
@@ -2417,7 +2418,13 @@ public:
         *flags = output_ready() ? 1 /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         return S_OK;
     }
-    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
+    {
+        tt::ScopedLock l(lock_);
+        out_lower_ = lower;
+        out_upper_ = upper;
+        return S_OK;
+    }
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
     {
@@ -3057,6 +3064,7 @@ class Transform::DmoTearOff final : public IMediaObject_mft {
     std::vector<std::vector<BYTE>> mp3_frames_;
     size_t mp3_frame_idx_ = 0;
     LONGLONG mp3_pts_ = 0;
+    LONGLONG max_latency_ = 0;
     static uintptr_t self_tid()
     {
         uintptr_t id = (uintptr_t)pthread_self();
@@ -3571,8 +3579,21 @@ public:
         *align = info.cbAlignment ? info.cbAlignment : 1;
         return S_OK;
     }
-    HRESULT WINAPI GetInputMaxLatency(DWORD idx, LONGLONG *max_lat) override { (void)idx; (void)max_lat; return E_NOTIMPL; }
-    HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override { (void)idx; (void)max_lat; return E_NOTIMPL; }
+    HRESULT WINAPI GetInputMaxLatency(DWORD idx, LONGLONG *max_lat) override
+    {
+        if (idx) return (HRESULT)0x80040201;
+        if (!max_lat || !tt_mem_writable(max_lat, sizeof(*max_lat))) return E_POINTER;
+        tt::ScopedLock l(t_->lock_);
+        *max_lat = max_latency_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetInputMaxLatency(DWORD idx, LONGLONG max_lat) override
+    {
+        if (idx) return (HRESULT)0x80040201;
+        tt::ScopedLock l(t_->lock_);
+        max_latency_ = max_lat;
+        return S_OK;
+    }
     HRESULT WINAPI Flush() override
     {
         if (t_->is_mp3dec()) {
@@ -3834,16 +3855,81 @@ public:
 
 class Transform::PropStoreTearOff final : public IPropertyStore_mft {
     Transform *t_;
+    IPropertyStore_mft *store_ = nullptr;
+    IPropertyStore_mft *ensure_store()
+    {
+        IPropertyStore_mft *cur = __atomic_load_n(&store_, __ATOMIC_ACQUIRE);
+        if (cur) { cur->AddRef(); return cur; }
+        static constexpr GUID IID_PS = { 0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
+        typedef HRESULT (WINAPI *ps_t)(const GUID *, void **);
+        static const ps_t fn = (ps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
+        if (!fn) return nullptr;
+        IPropertyStore_mft *made = nullptr;
+        if (fn(&IID_PS, (void **)&made) < 0 || !made) return nullptr;
+        IPropertyStore_mft *expected = nullptr;
+        if (!__atomic_compare_exchange_n(&store_, &expected, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            made->Release();
+            cur = expected;
+        } else {
+            cur = made;
+        }
+        cur->AddRef();
+        return cur;
+    }
 public:
     explicit PropStoreTearOff(Transform *t) : t_(t) {}
+    ~PropStoreTearOff() { if (store_) store_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return t_->QueryInterface(iid, out); }
     ULONG WINAPI AddRef() override { return t_->AddRef(); }
     ULONG WINAPI Release() override { return t_->Release(); }
-    HRESULT WINAPI GetCount(DWORD *cProps) override { if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER; *cProps = 0; return S_OK; }
-    HRESULT WINAPI GetAt(DWORD, void *) override { return E_INVALIDARG; }
-    HRESULT WINAPI GetValue(const void *key, void *pv) override { if (!key || !pv) return E_POINTER; return E_NOTIMPL; }
-    HRESULT WINAPI SetValue(const void *key, const void *pv) override { if (!key || !pv) return E_POINTER; return S_OK; }
-    HRESULT WINAPI Commit() override { return S_OK; }
+    HRESULT WINAPI GetCount(DWORD *cProps) override
+    {
+        if (!cProps || !tt_mem_writable(cProps, sizeof(*cProps))) return E_POINTER;
+        IPropertyStore_mft *ps = ensure_store();
+        if (!ps) { *cProps = 0; return S_OK; }
+        HRESULT hr = ps->GetCount(cProps);
+        ps->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetAt(DWORD iProp, void *pkey) override
+    {
+        if (!pkey || !tt_mem_writable(pkey, sizeof(GUID) + sizeof(DWORD))) return E_POINTER;
+        IPropertyStore_mft *ps = ensure_store();
+        if (!ps) return E_INVALIDARG;
+        HRESULT hr = ps->GetAt(iProp, pkey);
+        ps->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetValue(const void *key, void *pv) override
+    {
+        if (!key || !pv || !tt_mem_readable(key, sizeof(GUID) + sizeof(DWORD)) ||
+            !tt_mem_writable(pv, TT_64 ? 24 : 16))
+            return E_POINTER;
+        IPropertyStore_mft *ps = ensure_store();
+        if (!ps) return E_OUTOFMEMORY;
+        HRESULT hr = ps->GetValue(key, pv);
+        ps->Release();
+        return hr;
+    }
+    HRESULT WINAPI SetValue(const void *key, const void *pv) override
+    {
+        if (!key || !pv || !tt_mem_readable(key, sizeof(GUID) + sizeof(DWORD)) ||
+            !tt_mem_readable(pv, TT_64 ? 24 : 16))
+            return E_POINTER;
+        IPropertyStore_mft *ps = ensure_store();
+        if (!ps) return E_OUTOFMEMORY;
+        HRESULT hr = ps->SetValue(key, pv);
+        ps->Release();
+        return hr;
+    }
+    HRESULT WINAPI Commit() override
+    {
+        IPropertyStore_mft *ps = ensure_store();
+        if (!ps) return S_OK;
+        HRESULT hr = ps->Commit();
+        ps->Release();
+        return hr;
+    }
 };
 
 class Transform::ResizerPropsTearOff final : public IWMResizerProps_mft {

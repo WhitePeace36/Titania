@@ -655,6 +655,8 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFAttributes_ *attrs_ = nullptr;
+    IMFAttributes_ *out_stream_attrs_ = nullptr;
+    LONGLONG out_lower_ = 0, out_upper_ = 0;
     struct MtBox {
         LONG refs = 1;
         IMFMediaType_ *p;
@@ -695,12 +697,14 @@ public:
     H264EncoderMFT()
     {
         tt_mf_create_attributes(&attrs_);
+        tt_mf_create_attributes(&out_stream_attrs_);
     }
     ~H264EncoderMFT()
     {
         if (pending_sample_) pending_sample_->Release();
         if (in_type_) in_type_->unpin();
         if (out_type_) out_type_->unpin();
+        if (out_stream_attrs_) out_stream_attrs_->Release();
         if (attrs_) attrs_->Release();
         pthread_mutex_destroy(&lock_);
     }
@@ -769,7 +773,11 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        return id == 0 ? E_NOTIMPL : MF_E_INVALIDSTREAMNUMBER;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        if (!out_stream_attrs_) return E_OUTOFMEMORY;
+        out_stream_attrs_->AddRef();
+        *out = out_stream_attrs_;
+        return S_OK;
     }
 
     HRESULT WINAPI DeleteInputStream(DWORD) override { return E_NOTIMPL; }
@@ -931,7 +939,13 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI SetOutputBounds(LONGLONG, LONGLONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetOutputBounds(LONGLONG lower, LONGLONG upper) override
+    {
+        tt::ScopedLock l(lock_);
+        out_lower_ = lower;
+        out_upper_ = upper;
+        return S_OK;
+    }
     HRESULT WINAPI ProcessEvent(DWORD id, IMFMediaEvent_ *ev) override
     {
         if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
