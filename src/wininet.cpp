@@ -1164,8 +1164,11 @@ void ftp_parse_list_line(const std::string &raw, std::vector<FtpFindItem> &out)
 }
 } // namespace
 
+static std::atomic<bool> g_inet_inited{ false };
+
 static void *open_session(const std::string &agent, DWORD access, const std::string &proxy, const std::string &bypass, DWORD flags)
 {
+    g_inet_inited.store(true, std::memory_order_release);
     if ((access != 0 && access != 1 && access != 3 && access != 4) ||
         (access == 3 /* INTERNET_OPEN_TYPE_PROXY */ && proxy.empty())) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1198,6 +1201,7 @@ static WINAPI HANDLE tt_InternetOpenA(const char *a, DWORD t, const char *p, con
 
 static void *inet_connect(void *s, const std::string &host, WORD port, const std::string &user, const std::string &pass, DWORD service, DWORD flags, DWORD_PTR ctx)
 {
+    g_inet_inited.store(true, std::memory_order_release);   /* Win11 26100: GlobalDataInitialize() runs before handle lookup */
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
     if (service != 1 /* FTP */ && service != 2 /* GOPHER */ && service != 3 /* HTTP */) {
@@ -1903,6 +1907,10 @@ template <class C> static BOOL put_string(const std::string &s, void *buf, DWORD
 }
 template <class C> static BOOL query_info(void *r, DWORD level, void *buf, DWORD *len, DWORD *index)
 {
+    if (!g_inet_inited.load(std::memory_order_acquire)) {
+        tt_set_last_error(ERR(172) /* ERROR_INTERNET_NOT_INITIALIZED */);
+        return FALSE;
+    }
     href h = get(r, K_REQUEST);
     if (!h) return FALSE;
     bool reqh = level & 0x80000000u;
@@ -2817,6 +2825,7 @@ static DWORD url_scheme_error(const std::string &url)
 }
 static void *open_url(void *s, const std::string &url, const std::string &hdrs, DWORD flags, DWORD_PTR ctx, const char *verb = "GET")
 {
+    g_inet_inited.store(true, std::memory_order_release);
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
     tt_url_parts p;

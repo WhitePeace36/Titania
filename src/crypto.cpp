@@ -2958,7 +2958,7 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
     cng_alg *a = alg_get(alg);
     if (!a) return ST_INVALID_HANDLE;
     ref<cng_alg> ag(a);
-    if (a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
+    if (a->d->cls != CLS_HASH) return ST_NOT_SUPPORTED;
     if (nHashes == 0 || nHashes > 65536u || (dwFlags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */)) return ST_INVALID_PARAMETER;
     if (cbHashObject && (!pbHashObject || !tt_mem_writable(pbHashObject, cbHashObject))) return ST_INVALID_PARAMETER;
     if (cbSecret && (!pbSecret || !tt_mem_readable(pbSecret, cbSecret))) return ST_INVALID_PARAMETER;

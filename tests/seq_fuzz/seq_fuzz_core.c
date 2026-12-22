@@ -712,7 +712,11 @@ static volatile LONG   g_veh_hits = 0;
 static volatile void  *g_veh_expected_addr = NULL;
 static volatile DWORD  g_veh_last_code = 0;
 static volatile LONG   g_ntc_state = 0;     /* 0=idle, 1=armed, 2=recovered */
-static CONTEXT         g_ntc_ctx;
+#if defined(_MSC_VER)
+__declspec(align(16)) static CONTEXT g_ntc_ctx;
+#else
+static CONTEXT         g_ntc_ctx __attribute__((aligned(16)));
+#endif
 
 static LONG CALLBACK sf_veh_handler(PEXCEPTION_POINTERS ep) {
     LONG mode = InterlockedCompareExchange(&g_veh_mode, 0, 0);
@@ -743,15 +747,22 @@ static LONG CALLBACK sf_veh_handler(PEXCEPTION_POINTERS ep) {
         g_pNtContinue != NULL) {
         g_veh_last_code = code;
         InterlockedIncrement(&g_veh_hits);
+        g_ntc_ctx.ContextFlags &= (CONTEXT_FULL | CONTEXT_FLOATING_POINT | CONTEXT_SEGMENTS);
         g_pNtContinue(&g_ntc_ctx, FALSE);
     }
     if (mode == 4 && code == STATUS_ACCESS_VIOLATION &&
         faddr >= exp && faddr < exp + 4096 &&
         g_pNtContinue != NULL) {
-        /* Resume faulting instruction directly via NtContinue on copied ContextRecord */
+        /* Resume faulting instruction directly via NtContinue on copied ContextRecord.
+         * Strip CONTEXT_XSTATE/extended bits not backed by a plain CONTEXT on Win11. */
         DWORD oldp = 0;
         VirtualProtect((LPVOID)exp, 4096, PAGE_READWRITE, &oldp);
-        CONTEXT copy = *ep->ContextRecord;
+#if defined(_MSC_VER)
+        __declspec(align(16)) CONTEXT copy = *ep->ContextRecord;
+#else
+        CONTEXT copy __attribute__((aligned(16))) = *ep->ContextRecord;
+#endif
+        copy.ContextFlags &= (CONTEXT_FULL | CONTEXT_FLOATING_POINT | CONTEXT_SEGMENTS);
         g_veh_last_code = code;
         InterlockedIncrement(&g_veh_hits);
         g_pNtContinue(&copy, FALSE);

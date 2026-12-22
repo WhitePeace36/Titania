@@ -2422,7 +2422,9 @@ static bool register_one_class(size_t i, bool v6)
     wc.style = 0x4000 /* CS_GLOBALCLASS */ | st; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
     for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
     if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
+    DWORD saved_gle = tt_get_last_error();
     rc(&wc);
+    tt_set_last_error(saved_gle);
     free(w);
     return true;
 }
@@ -2445,8 +2447,10 @@ bool tt_comctl32_register(const WCHAR *name)
             /* Ensure comctl32.dll is loaded before RegisterClassW (outside pthread_once to avoid
              * AB-BA deadlock with tt_loader_lock / DllMain) so TT_IMAGE_PROCS thunks resolve into comctl32. */
             if (!__atomic_load_n(&comctl32_mod_loaded, __ATOMIC_ACQUIRE)) {
+                DWORD saved_gle = tt_get_last_error();
                 if (tt_load_library("comctl32.dll", nullptr))
                     __atomic_store_n(&comctl32_mod_loaded, true, __ATOMIC_RELEASE);
+                tt_set_last_error(saved_gle);
             }
             register_one_class(idx, v6);
             return true;

@@ -177,6 +177,7 @@ static void diff_emit(const char *pool, uint64_t seed, int step, const char *op,
     if (!g_diff_log) return;
     printf("DIFF seed=%lu pool=%s step=%d op=%s ret=%ld gle=%lu state=%08lx\n",
            (unsigned long)seed, pool, step, op, ret, gle, state);
+    fflush(stdout);
 }
 
 static void diff_emit_hr(const char *pool, uint64_t seed, int step, const char *op,
@@ -772,6 +773,7 @@ static void run_pool_winhttp(uint64_t seed, HttpSrv *srv)
             int r = PICK_LIVE(wh_req, WH_REQ_MAX, &rng);
             DWORD val = 0, len = sizeof(val);
             BOOL ok = WinHttpQueryOption(wh_req[r], WINHTTP_OPTION_CONNECT_TIMEOUT, &val, &len);
+            g_wh_opened_once = 1; /* Win11 26100: WinHttpQueryOption runs GlobalDataInitialize() */
             if (rng_u32(&rng, 2) == 0 && wh_req[r]) {
                 DWORD pol = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
                 WinHttpSetOption(wh_req[r], WINHTTP_OPTION_REDIRECT_POLICY, &pol, sizeof(pol));
@@ -2157,6 +2159,7 @@ typedef struct FuzzMFCallback {
     IMFAsyncCallback iface;
     LONG refs;
     LONG hits;
+    IMFSourceResolver *resolver;
 } FuzzMFCallback;
 
 static HRESULT WINAPI mfcb_qi(IMFAsyncCallback *self, REFIID riid, void **out)
@@ -2171,9 +2174,29 @@ static HRESULT WINAPI mfcb_qi(IMFAsyncCallback *self, REFIID riid, void **out)
     return E_NOINTERFACE;
 }
 static ULONG WINAPI mfcb_addref(IMFAsyncCallback *self) { return (ULONG)InterlockedIncrement(&((FuzzMFCallback *)self)->refs); }
-static ULONG WINAPI mfcb_release(IMFAsyncCallback *self) { return (ULONG)InterlockedDecrement(&((FuzzMFCallback *)self)->refs); }
+static ULONG WINAPI mfcb_release(IMFAsyncCallback *self)
+{
+    FuzzMFCallback *cb = (FuzzMFCallback *)self;
+    LONG r = InterlockedDecrement(&cb->refs);
+    if (r == 0) {
+        if (cb->resolver) IMFSourceResolver_Release(cb->resolver);
+        HeapFree(GetProcessHeap(), 0, cb);
+    }
+    return (ULONG)r;
+}
 static HRESULT WINAPI mfcb_params(IMFAsyncCallback *s, DWORD *fl, DWORD *q) { (void)s; if (fl) *fl = 0; if (q) *q = MFASYNC_CALLBACK_QUEUE_MULTITHREADED; return S_OK; }
-static HRESULT WINAPI mfcb_invoke(IMFAsyncCallback *s, IMFAsyncResult *r) { (void)r; InterlockedIncrement(&((FuzzMFCallback *)s)->hits); return S_OK; }
+static HRESULT WINAPI mfcb_invoke(IMFAsyncCallback *s, IMFAsyncResult *r)
+{
+    FuzzMFCallback *cb = (FuzzMFCallback *)s;
+    InterlockedIncrement(&cb->hits);
+    if (cb->resolver && r) {
+        MF_OBJECT_TYPE oty = MF_OBJECT_INVALID;
+        IUnknown *unk = NULL;
+        if (SUCCEEDED(IMFSourceResolver_EndCreateObjectFromURL(cb->resolver, r, &oty, &unk)) && unk)
+            IUnknown_Release(unk);
+    }
+    return S_OK;
+}
 static IMFAsyncCallbackVtbl g_mfcb_vtbl = { mfcb_qi, mfcb_addref, mfcb_release, mfcb_params, mfcb_invoke };
 
 static BOOL CALLBACK di_enum_cb(LPCDIDEVICEINSTANCEW inst, LPVOID ctx)
@@ -2257,11 +2280,6 @@ static void run_pool_media(uint64_t seed)
         notifs[i].refs = 1;
         notifs[i].events = 0;
     }
-
-    FuzzMFCallback mfcb;
-    mfcb.iface.lpVtbl = &g_mfcb_vtbl;
-    mfcb.refs = 1;
-    mfcb.hits = 0;
 
     for (int step = 0; step < steps; step++) {
         uint32_t op = rng_u32(&rng, 26);
@@ -2411,13 +2429,23 @@ static void run_pool_media(uint64_t seed)
                     NULL, &oty, &unk);
                 if (unk) IUnknown_Release(unk);
             } else {
-                IUnknown *cancel_cookie = NULL;
-                hr = IMFSourceResolver_BeginCreateObjectFromURL(resolvers[i],
-                    L"C:\\titania_nonexistent_1440.mp4", MF_RESOLUTION_MEDIASOURCE,
-                    NULL, &cancel_cookie, &mfcb.iface, NULL);
-                if (SUCCEEDED(hr) && cancel_cookie) {
-                    IMFSourceResolver_CancelObjectCreation(resolvers[i], cancel_cookie);
-                    IUnknown_Release(cancel_cookie);
+                FuzzMFCallback *cb = (FuzzMFCallback *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(FuzzMFCallback));
+                if (cb) {
+                    cb->iface.lpVtbl = &g_mfcb_vtbl;
+                    cb->refs = 1;
+                    cb->resolver = resolvers[i];
+                    IMFSourceResolver_AddRef(cb->resolver);
+                    IUnknown *cancel_cookie = NULL;
+                    hr = IMFSourceResolver_BeginCreateObjectFromURL(resolvers[i],
+                        L"C:\\titania_nonexistent_1440.mp4", MF_RESOLUTION_MEDIASOURCE,
+                        NULL, &cancel_cookie, &cb->iface, NULL);
+                    if (SUCCEEDED(hr) && cancel_cookie) {
+                        IMFSourceResolver_CancelObjectCreation(resolvers[i], cancel_cookie);
+                        IUnknown_Release(cancel_cookie);
+                    }
+                    IMFAsyncCallback_Release(&cb->iface);
+                } else {
+                    hr = E_OUTOFMEMORY;
                 }
             }
             diff_emit_hr("media", seed, step, "MFResolvr", hr, st);
@@ -2758,7 +2786,7 @@ static void run_pool_media(uint64_t seed)
         }
         IMMDeviceEnumerator_Release(mmenum);
     }
-    for (int i = 0; i < 2; i++) if (mctrls[i]) IMediaControl_Release(mctrls[i]);
+    for (int i = 0; i < 2; i++) if (mctrls[i]) { IMediaControl_Stop(mctrls[i]); IMediaControl_Release(mctrls[i]); }
     for (int i = 0; i < 3; i++) if (filters[i]) IBaseFilter_Release(filters[i]);
     for (int i = 0; i < 2; i++) if (graphs[i]) IGraphBuilder_Release(graphs[i]);
     for (int i = 0; i < 2; i++) if (resolvers[i]) IMFSourceResolver_Release(resolvers[i]);
@@ -2915,11 +2943,15 @@ int main(int argc, char **argv)
         }
     }
     if (g_pool_filter == -1 || g_pool_filter == 3) {
+        /* Hold one outer MFStartup across seeds so per-seed MFStartup/MFShutdown tests nested
+         * refcounting without triggering Win11 mfplat 1->0->1 work-queue teardown deadlocks. */
+        HRESULT mf_outer = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
         for (int i = 0; i < g_seeds_per_pool; i++) {
             uint64_t sd = g_base_seed + (uint64_t)i;
             if (g_verbose) printf("[pool 3 media] seed=%lu\n", (unsigned long)sd);
             run_pool_media(sd);
         }
+        if (SUCCEEDED(mf_outer)) MFShutdown();
     }
 
     if (srv_ok) http_srv_stop(&srv);

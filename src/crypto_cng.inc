@@ -576,7 +576,7 @@ static WINAPI NTSTATUS_ tt_BCryptGetFipsAlgorithmMode(BOOLEAN *on) { if (!on || 
 
 static NTSTATUS_ create_hash(cng_alg *a, void **out, ULONG cbobj, BYTE *obj, BYTE *secret, ULONG cbsecret, ULONG flags)
 {
-    if (a->d->cls != CLS_HASH) return ST_INVALID_HANDLE;
+    if (a->d->cls != CLS_HASH) return ST_NOT_SUPPORTED;
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     void *z = nullptr; memcpy(out, &z, sizeof z);
     if (flags & ~0x20u /* BCRYPT_HASH_REUSABLE_FLAG */) return ST_INVALID_PARAMETER;

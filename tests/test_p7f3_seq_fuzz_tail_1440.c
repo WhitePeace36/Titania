@@ -85,6 +85,7 @@ static void diff_emit(const char *pool, uint64_t seed, int step, const char *op,
     if (g_diff_log) {
         printf("DIFF pool=%s seed=%llu step=%d op=%s ret=0x%08x gle=%u state=%s\n",
                pool, (unsigned long long)seed, step, op, ret, gle, state ? state : "-");
+        fflush(stdout);
     }
 }
 
@@ -1304,7 +1305,7 @@ static void run_pool_xml_seed(uint64_t seed, int fixed_steps)
                         IAsyncInfoC *ai = NULL;
                         if (SUCCEEDED(op->v->base.QueryInterface(op, &kIID_IAsyncInfo, (void **)&ai)) && ai) {
                             int32_t status = 0;
-                            for (int w = 0; w < 50; w++) {
+                            for (int w = 0; w < 500; w++) {
                                 ai->v->get_Status(ai, &status);
                                 if (status != 0) break;
                                 Sleep(1);
@@ -2664,6 +2665,22 @@ static void run_pool_cli_seed(uint64_t seed, int fixed_steps)
 
 /* ================================================================== Deterministic Regressions */
 
+/* Poll IAsyncInfo::get_Status until completion (status != 0 / Started) on real Win11 async ops. */
+static int32_t wait_async_op(IAsyncOpPtrC *op, DWORD max_ms)
+{
+    int32_t status = 1;
+    IAsyncInfoC *ai = NULL;
+    if (op && SUCCEEDED(op->v->base.QueryInterface(op, &kIID_IAsyncInfo, (void **)&ai)) && ai) {
+        status = 0;
+        for (DWORD w = 0; w < max_ms; w++) {
+            if (FAILED(ai->v->get_Status(ai, &status)) || status != 0) break;
+            Sleep(1);
+        }
+        ai->v->base.Release(ai);
+    }
+    return status;
+}
+
 static void run_regressions(void)
 {
     /* Regression 1: WinRT Windows.Storage.StorageFolder activation via RoGetActivationFactory
@@ -2684,10 +2701,11 @@ static void run_regressions(void)
             CHECK(hr == S_OK && op_raw != NULL, "reg1 GetFolderFromPathAsync valid hr=0x%08lx", (unsigned long)hr);
             if (op_raw) {
                 IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_raw;
+                wait_async_op(op, 2000);
                 void *res = NULL;
                 hr = op->v->GetResults(op, &res);
                 CHECK(hr == S_OK && res != NULL, "reg1 GetFolderFromPathAsync GetResults hr=0x%08lx", (unsigned long)hr);
-                if (res) {
+                if (SUCCEEDED(hr) && res) {
                     IStorageItemC *si = NULL;
                     IInspC *ri = (IInspC *)res;
                     CHECK(ri->v->QueryInterface(ri, &kIID_IStorageItem, (void **)&si) == S_OK && si != NULL, "reg1 QI IStorageItem");
@@ -2710,6 +2728,7 @@ static void run_regressions(void)
             CHECK(FAILED(hr) || op_bad != NULL, "reg1 missing path returned S_OK with NULL op");
             if (SUCCEEDED(hr) && op_bad) {
                 IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_bad;
+                wait_async_op(op, 2000);
                 void *res = (void *)(ULONG_PTR)0x1;
                 HRESULT gr = op->v->GetResults(op, &res);
                 CHECK(FAILED(gr), "reg1 missing path GetResults must fail (got 0x%08lx)", (unsigned long)gr);
@@ -2726,6 +2745,7 @@ static void run_regressions(void)
             CHECK(FAILED(hr) || op_wrong != NULL, "reg1 file-to-folder returned S_OK with NULL op");
             if (SUCCEEDED(hr) && op_wrong) {
                 IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_wrong;
+                wait_async_op(op, 2000);
                 void *res = NULL;
                 CHECK(FAILED(op->v->GetResults(op, &res)), "reg1 file path to GetFolderFromPathAsync must fail");
                 op->v->base.Release(op);
@@ -2795,9 +2815,11 @@ static void run_regressions(void)
                 CHECK(hr == S_OK && op_f != NULL, "reg1 GetFileFromPathAsync hr=0x%08lx", (unsigned long)hr);
                 if (op_f) {
                     IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_f;
+                    wait_async_op(op, 2000);
                     void *res = NULL;
-                    CHECK(op->v->GetResults(op, &res) == S_OK && res != NULL, "reg1 StorageFile GetResults");
-                    if (res) { IInspC *ri = (IInspC *)res; ri->v->Release(ri); }
+                    HRESULT fgr = op->v->GetResults(op, &res);
+                    CHECK(fgr == S_OK && res != NULL, "reg1 StorageFile GetResults hr=0x%08lx", (unsigned long)fgr);
+                    if (SUCCEEDED(fgr) && res) { IInspC *ri = (IInspC *)res; ri->v->Release(ri); }
                     op->v->base.Release(op);
                 }
                 /* Passing a folder path to GetFileFromPathAsync must fail */
@@ -2809,6 +2831,7 @@ static void run_regressions(void)
                 CHECK(FAILED(hr) || op_d != NULL, "reg1 dir-to-file returned S_OK with NULL op");
                 if (SUCCEEDED(hr) && op_d) {
                     IAsyncOpPtrC *op = (IAsyncOpPtrC *)op_d;
+                    wait_async_op(op, 2000);
                     void *res = NULL;
                     CHECK(FAILED(op->v->GetResults(op, &res)), "reg1 dir path to GetFileFromPathAsync must fail");
                     op->v->base.Release(op);
@@ -2899,8 +2922,8 @@ int main(int argc, char **argv)
     CreateDirectoryW(g_tmp_root, NULL);
     WideCharToMultiByte(CP_ACP, 0, g_tmp_root, -1, g_tmp_root_a, sizeof(g_tmp_root_a), NULL, NULL);
 
-    /* Always run deterministic regressions */
-    run_regressions();
+    /* Run deterministic regressions (skipped in --diff-log mode unless --regress-only, matching Part 2) */
+    if (!g_diff_log || regress_only) run_regressions();
 
     if (!regress_only) {
         /* Pool 0: XML / Web / WinRT */

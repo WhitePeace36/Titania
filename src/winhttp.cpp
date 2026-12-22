@@ -131,7 +131,15 @@ struct whandle {
 };
 pthread_rwlock_t hmap_mu = PTHREAD_RWLOCK_INITIALIZER;
 std::unordered_map<uintptr_t, whandle *> *hmap;
+std::atomic<bool> hmap_inited{ false };
 uintptr_t hnext = 0x10000;
+void ensure_inited()
+{
+    if (__builtin_expect(hmap_inited.load(std::memory_order_acquire), 1)) return;
+    tt::ScopedWrLock l(hmap_mu);
+    if (!hmap) hmap = new std::unordered_map<uintptr_t, whandle *>();
+    hmap_inited.store(true, std::memory_order_release);
+}
 
 whandle *ref(whandle *h) { if (h) h->refs.fetch_add(1, std::memory_order_relaxed); return h; }
 void unref(whandle *h) { if (h && h->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) { tt::kill_magic(h->magic); delete h; } }
@@ -224,6 +232,7 @@ void *publish(whandle *h)
 {
     tt::ScopedWrLock l(hmap_mu);
     if (!hmap) hmap = new std::unordered_map<uintptr_t, whandle *>();
+    hmap_inited.store(true, std::memory_order_release);
     uintptr_t id = ++hnext;
     h->self = (void *)id;
     (*hmap)[id] = h;
@@ -1045,6 +1054,10 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
     if (flags & ~0x008003CCu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     href ch = get(c, K_CONNECT);
     if (!ch) return nullptr;
+    if (ch->parent && __atomic_load_n(&ch->parent->closed, __ATOMIC_ACQUIRE)) {
+        tt_set_last_error(ERROR_WINHTTP(17) /* ERROR_WINHTTP_OPERATION_CANCELLED */);
+        return nullptr;
+    }
     href h = create(K_REQUEST, ch.get());
     h->verb = verb && *verb ? u8(verb) : "GET";
     h->secure = flags & 0x00800000;   /* WINHTTP_FLAG_SECURE */
@@ -1964,6 +1977,7 @@ static BOOL query_proxy_opt(whandle *h, void *buf, DWORD *len)
 
 static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *len)
 {
+    ensure_inited();   /* Win11 26100: GlobalDataInitialize() runs before NULL/handle checks */
     if (!len || !tt_mem_writable(len, sizeof *len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     auto put_bytes = [&](const void *src, DWORD n) -> BOOL {
         if (!buf || *len < n) { *len = n; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -2113,6 +2127,7 @@ static bool safe_opt_wstr(const void *buf, DWORD len, std::string &out)
 
 static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len)
 {
+    ensure_inited();   /* Win11 26100: GlobalDataInitialize() runs at entry */
     if (opt == 85 /* WINHTTP_OPTION_ENABLETRACING */) {
         if (hh || !buf || len != sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD))) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);

@@ -8569,3 +8569,9 @@ src/dbghelp.cpp                ^test_p2_conf_reg_1440\b
 src/debugapi.cpp               ^test_p2_conf_reg_1440\b
 src/p2_launcher_ui_classes.cpp ^test_p2_conf_reg_1440\b
 tests/test_p2_conf_reg_1440.c  ^test_p2_conf_reg_1440\b
+src/winhttp.cpp                ^test_p7_win11_fuzz_parity_1440\b
+src/wininet.cpp                ^test_p7_win11_fuzz_parity_1440\b
+src/comctl32.cpp               ^test_p7_win11_fuzz_parity_1440\b
+src/crypto.cpp                 ^test_p7_win11_fuzz_parity_1440\b
+src/crypto_cng.inc             ^test_p7_win11_fuzz_parity_1440\b
+tests/test_p7_win11_fuzz_parity_1440.c ^test_p7_win11_fuzz_parity_1440\b

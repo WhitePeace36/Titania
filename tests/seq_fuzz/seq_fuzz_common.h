@@ -182,6 +182,7 @@ static inline void sf_log_step(sf_config_t *cfg, const char *pool, uint64_t seed
                pool, (unsigned long long)seed, (unsigned)step, op,
                (long long)ret, (unsigned long)gle, extra);
     }
+    fflush(stdout);
 }
 
 /* ---- Failure Reporting ---- */
