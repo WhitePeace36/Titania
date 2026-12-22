@@ -3416,6 +3416,7 @@ run "test_p7b_hybrid_nvapi_gamescope_1440 (Phase 7.1B: Hybrid GPU PRIME/DXCore/D
 run "test_p7f3_seq_fuzz_tail_1440 (Phase 7.2 Part 3: differential multi-stage stateful sequence fuzzer — tail subsystems)" "TEST_P7F3_SEQ_FUZZ_TAIL_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f3_seq_fuzz_tail_1440.exe
 run "test_p7_win11_fuzz_parity_1440 (Win11 10.0.26100.34034 CI parity regressions: winhttp, wininet, comctl32 GLE, bcrypt)" "TEST_P7_WIN11_FUZZ_PARITY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7_win11_fuzz_parity_1440.exe
 run "test_p7f6_seq_fuzz_kern_data_1440 (Phase 7.2 Part 6: differential multi-stage stateful sequence fuzzer — kernel/runtime & data/net/telemetry/crypto-tail)" "TEST_P7F6_SEQ_FUZZ_KERN_DATA_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f6_seq_fuzz_kern_data_1440.exe
+run "test_p7f5_seq_fuzz_ui_img_1440 (Phase 7.2 Part 5: stateful sequence fuzzer — img2d, desk, vidleg)" "TEST_P7F5_SEQ_FUZZ_UI_IMG_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f5_seq_fuzz_ui_img_1440.exe
 run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --kill-prefix isolation, --reset-prefix safety, --no-z-drive & Landlock containment)" "TEST_P7P_PACKAGING_PREFIX_1440 OK" sh -c '
   set -e
   D=$(mktemp -d /tmp/tt-p7p-XXXXXX)
