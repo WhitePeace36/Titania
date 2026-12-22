@@ -26,6 +26,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "util/filetime.h"
 #include "util/poll_eintr.h"
 
 using namespace tt_mfattr;
@@ -2650,6 +2651,63 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_TtResolverResult }); }
 };
 
+static bool parse_rfc1123_http_date_ft100(const char *s, size_t n, uint64_t *ft_out)
+{
+    /* Locale-independent RFC 1123 parser: "Tue, 15 Nov 1994 12:45:26 GMT" */
+    const char *comma = (const char *)memchr(s, ',', n);
+    if (!comma) return false;
+    const char *p = comma + 1;
+    const char *end = s + n;
+    while (p < end && *p == ' ') p++;
+    auto read_uint = [&](int digits_min, int digits_max, int *out) -> bool {
+        int v = 0, d = 0;
+        while (p < end && *p >= '0' && *p <= '9' && d < digits_max) { v = v * 10 + (*p++ - '0'); d++; }
+        if (d < digits_min) return false;
+        *out = v;
+        return true;
+    };
+    int day = 0, year = 0, hour = 0, min = 0, sec = 0;
+    if (!read_uint(1, 2, &day) || day < 1 || day > 31) return false;
+    if (p >= end || *p != ' ') return false;
+    while (p < end && *p == ' ') p++;
+    if (end - p < 3) return false;
+    static const char *const kMon[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+    int mon = -1;
+    for (int i = 0; i < 12; i++) if (!strncasecmp(p, kMon[i], 3)) { mon = i; break; }
+    if (mon < 0) return false;
+    p += 3;
+    if (p >= end || *p != ' ') return false;
+    while (p < end && *p == ' ') p++;
+    if (!read_uint(4, 4, &year) || year < 1970) return false;
+    if (p >= end || *p != ' ') return false;
+    while (p < end && *p == ' ') p++;
+    if (!read_uint(2, 2, &hour) || hour > 23 || p >= end || *p++ != ':') return false;
+    if (!read_uint(2, 2, &min) || min > 59 || p >= end || *p++ != ':') return false;
+    if (!read_uint(2, 2, &sec) || sec > 60) return false;
+    struct tm tmv = {};
+    tmv.tm_mday = day;
+    tmv.tm_mon = mon;
+    tmv.tm_year = year - 1900;
+    tmv.tm_hour = hour;
+    tmv.tm_min = min;
+    tmv.tm_sec = sec;
+    time_t epoch = timegm(&tmv);
+    if (epoch < 0) return false;
+    *ft_out = tt_unix_sec_to_ft100((int64_t)epoch);
+    return true;
+}
+
+static int http_remaining_ms(const struct timespec &deadline)
+{
+    struct timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    int64_t diff_ns = ((int64_t)deadline.tv_sec - (int64_t)now.tv_sec) * 1000000000LL +
+                      ((int64_t)deadline.tv_nsec - (int64_t)now.tv_nsec);
+    if (diff_ns <= 0) return 0;
+    int64_t ms = (diff_ns + 999999LL) / 1000000LL;
+    return ms > INT_MAX ? INT_MAX : (int)ms;
+}
+
 HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *type, tt::IUnknown **out)
 {
     if ((flags & RES_MEDIASOURCE) && (flags & RES_BYTESTREAM)) return MF_E_SOURCERESOLVER_MUTUALLY_EXCLUSIVE_FLAGS;
@@ -2666,18 +2724,38 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
         if (!ok) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
         if (flags & RES_BYTESTREAM) {
             if (strncasecmp(u, "http://", 7) != 0) { free(u); return MF_E_UNSUPPORTED_SCHEME; }
-            /* Parse http://host[:port][/path] */
+            /* Parse http://host[:port][/path][?query][#fragment], rejecting header-injection chars */
             const char *hp = u + 7;
-            const char *slash = strchr(hp, '/');
-            std::string hostport = slash ? std::string(hp, (size_t)(slash - hp)) : std::string(hp);
-            std::string path = slash ? std::string(slash) : std::string("/");
+            for (const char *q = hp; *q; q++) {
+                unsigned char ch = (unsigned char)*q;
+                if (ch <= 0x20 || ch == 0x7f) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            }
+            const char *frag = strchr(hp, '#');
+            size_t url_len = frag ? (size_t)(frag - hp) : strlen(hp);
+            size_t split = url_len;
+            for (size_t i = 0; i < url_len; i++) {
+                if (hp[i] == '/' || hp[i] == '?') { split = i; break; }
+            }
+            std::string hostport(hp, split);
+            std::string path;
+            if (split < url_len) {
+                path = (hp[split] == '?') ? (std::string("/") + std::string(hp + split, url_len - split))
+                                          : std::string(hp + split, url_len - split);
+            } else {
+                path = "/";
+            }
             std::string host = hostport;
             std::string port = "80";
+            bool is_ipv6 = false;
             if (!hostport.empty() && hostport[0] == '[') {
                 size_t rb = hostport.find(']');
-                if (rb == std::string::npos) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+                if (rb == std::string::npos || rb == 1) { free(u); return NS_E_SERVER_NOT_FOUND_; }
                 host = hostport.substr(1, rb - 1);
-                if (rb + 1 < hostport.size() && hostport[rb + 1] == ':') port = hostport.substr(rb + 2);
+                is_ipv6 = true;
+                if (rb + 1 < hostport.size()) {
+                    if (hostport[rb + 1] != ':') { free(u); return NS_E_SERVER_NOT_FOUND_; }
+                    port = hostport.substr(rb + 2);
+                }
             } else {
                 size_t colon = hostport.rfind(':');
                 if (colon != std::string::npos) {
@@ -2685,20 +2763,31 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                     port = hostport.substr(colon + 1);
                 }
             }
-            if (host.empty() || port.empty()) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            if (host.empty() || port.empty() || port.size() > 5) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            unsigned port_num = 0;
+            for (char c : port) {
+                if (c < '0' || c > '9') { free(u); return NS_E_SERVER_NOT_FOUND_; }
+                port_num = port_num * 10u + (unsigned)(c - '0');
+            }
+            if (port_num == 0 || port_num > 65535u) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            struct timespec deadline{};
+            clock_gettime(CLOCK_MONOTONIC, &deadline);
+            deadline.tv_sec += 5;
             struct addrinfo hints = {}, *ai = nullptr;
-            hints.ai_family = AF_UNSPEC;
+            hints.ai_family = is_ipv6 ? AF_INET6 : AF_UNSPEC;
             hints.ai_socktype = SOCK_STREAM;
             int gr = getaddrinfo(host.c_str(), port.c_str(), &hints, &ai);
             if (gr != 0 || !ai) { free(u); return NS_E_SERVER_NOT_FOUND_; }
             int sock = -1;
             for (struct addrinfo *p = ai; p; p = p->ai_next) {
+                int rem = http_remaining_ms(deadline);
+                if (rem <= 0) break;
                 int s = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, p->ai_protocol);
                 if (s < 0) continue;
                 int cr = connect(s, p->ai_addr, p->ai_addrlen);
                 if (cr == 0) { sock = s; break; }
                 if (errno == EINPROGRESS) {
-                    if (tt_poll_fd_eintr(s, POLLOUT, 5000) > 0) {
+                    if (tt_poll_fd_eintr(s, POLLOUT, rem) > 0) {
                         int err = 0; socklen_t el = sizeof(err);
                         if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0) { sock = s; break; }
                     }
@@ -2707,45 +2796,85 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
             }
             freeaddrinfo(ai);
             if (sock < 0) { free(u); return NS_E_SERVER_NOT_FOUND_; }
-            std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostport + "\r\nConnection: close\r\n\r\n";
+            std::string host_hdr = is_ipv6 ? ("[" + host + "]:" + port) : (host + ":" + port);
+            std::string req = "GET " + path + " HTTP/1.1\r\nHost: " + host_hdr + "\r\nConnection: close\r\n\r\n";
             size_t sent = 0;
             while (sent < req.size()) {
-                if (tt_poll_fd_eintr(sock, POLLOUT, 5000) <= 0) break;
+                int rem = http_remaining_ms(deadline);
+                if (rem <= 0 || tt_poll_fd_eintr(sock, POLLOUT, rem) <= 0) break;
                 ssize_t n = send(sock, req.data() + sent, req.size() - sent, MSG_NOSIGNAL);
-                if (n <= 0) { if (n < 0 && errno == EINTR) continue; break; }
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    break;
+                }
+                if (n == 0) break;
                 sent += (size_t)n;
             }
             if (sent < req.size()) { close(sock); free(u); return NS_E_SERVER_NOT_FOUND_; }
             std::string resp;
             char buf[4096];
+            bool clean_eof = false;
+            bool oom = false;
             for (;;) {
-                if (tt_poll_fd_eintr(sock, POLLIN, 5000) <= 0) break;
+                int rem = http_remaining_ms(deadline);
+                if (rem <= 0 || tt_poll_fd_eintr(sock, POLLIN, rem) <= 0) break;
                 ssize_t n = recv(sock, buf, sizeof(buf), 0);
-                if (n < 0) { if (errno == EINTR) continue; break; }
-                if (n == 0) break;
-                if (resp.size() + (size_t)n > 32u * 1024u * 1024u) { close(sock); free(u); return E_OUTOFMEMORY; }
+                if (n < 0) {
+                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                    break;
+                }
+                if (n == 0) { clean_eof = true; break; }
+                if (resp.size() + (size_t)n > 32u * 1024u * 1024u) { oom = true; break; }
                 resp.append(buf, (size_t)n);
             }
             close(sock);
+            if (oom) { free(u); return E_OUTOFMEMORY; }
+            if (!clean_eof) { free(u); return NS_E_SERVER_NOT_FOUND_; }
             size_t hdr_end = resp.find("\r\n\r\n");
-            if (hdr_end == std::string::npos) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+            if (hdr_end == std::string::npos || hdr_end < 12 || strncasecmp(resp.c_str(), "HTTP/", 5) != 0) {
+                free(u);
+                return NS_E_SERVER_NOT_FOUND_;
+            }
             std::string hdrs = resp.substr(0, hdr_end);
             int status_code = 0;
             size_t sp = hdrs.find(' ');
             if (sp != std::string::npos) status_code = atoi(hdrs.c_str() + sp + 1);
             if (status_code == 404) { free(u); return NS_E_FILE_NOT_FOUND_; }
             if (status_code < 200 || status_code >= 300) { free(u); return E_FAIL; }
-            int mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
-            if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
             const char *body = resp.data() + hdr_end + 4;
             size_t body_len = resp.size() - (hdr_end + 4);
+            /* If Content-Length is specified, reject truncated bodies */
+            {
+                const char *p = hdrs.c_str();
+                while (*p) {
+                    const char *eol = strstr(p, "\r\n");
+                    size_t len = eol ? (size_t)(eol - p) : strlen(p);
+                    if (len > 15 && !strncasecmp(p, "Content-Length:", 15)) {
+                        const char *v = p + 15;
+                        const char *end = p + len;
+                        while (v < end && (*v == ' ' || *v == '\t')) v++;
+                        uint64_t expected_len = 0;
+                        bool valid_cl = (v < end);
+                        while (v < end && *v != ' ' && *v != '\t') {
+                            if (*v < '0' || *v > '9' || expected_len > 32ULL * 1024ULL * 1024ULL) { valid_cl = false; break; }
+                            expected_len = expected_len * 10ULL + (uint64_t)(*v++ - '0');
+                        }
+                        if (!valid_cl || body_len < expected_len) { free(u); return NS_E_SERVER_NOT_FOUND_; }
+                        break;
+                    }
+                    if (!eol) break;
+                    p = eol + 2;
+                }
+            }
+            int mfd = memfd_create("tt_mf_http", MFD_CLOEXEC);
+            if (mfd < 0) { free(u); return E_OUTOFMEMORY; }
             if (body_len && !tt_write_all_fd(mfd, body, body_len)) { close(mfd); free(u); return E_FAIL; }
             lseek(mfd, 0, SEEK_SET);
             FileStream *fs = new (std::nothrow) FileStream(mfd, 1 /* READ */);
             if (!fs) { close(mfd); free(u); return E_OUTOFMEMORY; }
             IMFAttributes_ *attrs = nullptr;
             if (fs->QueryInterface(IID_IMFAttributes, (void **)&attrs) >= 0 && attrs) {
-                std::string eff = "http://" + host + ":" + port + path;
+                std::string eff = "http://" + host_hdr + path;
                 std::vector<WCHAR> wurl(eff.size() + 1);
                 for (size_t i = 0; i < eff.size(); i++) wurl[i] = (WCHAR)(unsigned char)eff[i];
                 wurl[eff.size()] = 0;
@@ -2769,15 +2898,9 @@ HRESULT resolve_url(const WCHAR *url, DWORD flags, tt::IUnknown *props, DWORD *t
                         const char *end = p + len;
                         while (v < end && (*v == ' ' || *v == '\t')) v++;
                         while (end > v && (end[-1] == ' ' || end[-1] == '\t')) end--;
-                        std::string lm(v, (size_t)(end - v));
-                        struct tm tmv = {};
-                        if (strptime(lm.c_str(), "%a, %d %b %Y %H:%M:%S GMT", &tmv)) {
-                            time_t epoch = timegm(&tmv);
-                            if (epoch >= 0) {
-                                uint64_t ft = ((uint64_t)epoch + 11644473600ULL) * 10000000ULL;
-                                attrs->SetBlob(MF_BYTESTREAM_LAST_MODIFIED_TIME_, (const BYTE *)&ft, sizeof ft);
-                            }
-                        }
+                        uint64_t ft = 0;
+                        if (parse_rfc1123_http_date_ft100(v, (size_t)(end - v), &ft))
+                            attrs->SetBlob(MF_BYTESTREAM_LAST_MODIFIED_TIME_, (const BYTE *)&ft, sizeof ft);
                     }
                     if (!eol) break;
                     p = eol + 2;

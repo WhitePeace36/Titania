@@ -91,6 +91,124 @@ static const GUID kMF_BYTESTREAM_EFFECTIVE_URL     = {0x9afa0209,0x89d1,0x42af,{
 static const GUID kMF_BYTESTREAM_CONTENT_TYPE      = {0xfc358289,0x3cb6,0x460c,{0xa4,0x24,0xb6,0x68,0x12,0x60,0x37,0x5a}};
 static const GUID kMF_BYTESTREAM_LAST_MODIFIED_TIME = {0xfc35828b,0x3cb6,0x460c,{0xa4,0x24,0xb6,0x68,0x12,0x60,0x37,0x5a}};
 
+static HRESULT WINAPI dummy_notimpl(void) { return E_NOTIMPL; }
+
+/* ---- Minimal Fake IDirect3DSurface9 for ProcessOutput pitch / pBits probe tests ---- */
+typedef struct FakeSurface9 {
+    IDirect3DSurface9 iface;
+    LONG refs;
+    D3DSURFACE_DESC desc;
+    void *bits;
+    INT pitch;
+} FakeSurface9;
+
+static HRESULT WINAPI fs9_qi(IDirect3DSurface9 *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &kIID_IDirect3DSurface9)) {
+        *out = self;
+        IDirect3DSurface9_AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fs9_addref(IDirect3DSurface9 *self) { return InterlockedIncrement(&((FakeSurface9 *)self)->refs); }
+static ULONG WINAPI fs9_release(IDirect3DSurface9 *self) { return InterlockedDecrement(&((FakeSurface9 *)self)->refs); }
+static HRESULT WINAPI fs9_getdesc(IDirect3DSurface9 *self, D3DSURFACE_DESC *d)
+{
+    if (!d) return E_POINTER;
+    *d = ((FakeSurface9 *)self)->desc;
+    return S_OK;
+}
+static HRESULT WINAPI fs9_lock(IDirect3DSurface9 *self, D3DLOCKED_RECT *lr, const RECT *r, DWORD f)
+{
+    (void)r; (void)f;
+    if (!lr) return E_POINTER;
+    FakeSurface9 *s = (FakeSurface9 *)self;
+    lr->pBits = s->bits;
+    lr->Pitch = s->pitch;
+    return S_OK;
+}
+static HRESULT WINAPI fs9_unlock(IDirect3DSurface9 *self) { (void)self; return S_OK; }
+
+static IDirect3DSurface9Vtbl g_fs9_vtbl;
+static void init_fs9_vtbl(void)
+{
+    void **slots = (void **)&g_fs9_vtbl;
+    for (size_t i = 0; i < sizeof(g_fs9_vtbl) / sizeof(void *); i++) slots[i] = (void *)dummy_notimpl;
+    g_fs9_vtbl.QueryInterface = fs9_qi;
+    g_fs9_vtbl.AddRef = fs9_addref;
+    g_fs9_vtbl.Release = fs9_release;
+    g_fs9_vtbl.GetDesc = fs9_getdesc;
+    g_fs9_vtbl.LockRect = fs9_lock;
+    g_fs9_vtbl.UnlockRect = fs9_unlock;
+}
+
+/* ---- Minimal Re-entrant IMFMediaType for MPEG4MediaSink::AddStreamSink off-lock test ---- */
+typedef struct ReentrantMT {
+    IMFMediaType iface;
+    LONG refs;
+    IMFMediaType *inner;
+    IMFMediaSink *sink;
+    LONG reentered;
+} ReentrantMT;
+
+static HRESULT WINAPI rmt_qi(IMFMediaType *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IMFAttributes) || IsEqualGUID(riid, &IID_IMFMediaType)) {
+        *out = self;
+        IMFMediaType_AddRef(self);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI rmt_addref(IMFMediaType *self) { return InterlockedIncrement(&((ReentrantMT *)self)->refs); }
+static ULONG WINAPI rmt_release(IMFMediaType *self) { return InterlockedDecrement(&((ReentrantMT *)self)->refs); }
+static HRESULT WINAPI rmt_get_guid(IMFMediaType *self, REFGUID k, GUID *v)
+{
+    return IMFMediaType_GetGUID(((ReentrantMT *)self)->inner, k, v);
+}
+static HRESULT WINAPI rmt_get_u32(IMFMediaType *self, REFGUID k, UINT32 *v)
+{
+    return IMFMediaType_GetUINT32(((ReentrantMT *)self)->inner, k, v);
+}
+static HRESULT WINAPI rmt_get_u64(IMFMediaType *self, REFGUID k, UINT64 *v)
+{
+    return IMFMediaType_GetUINT64(((ReentrantMT *)self)->inner, k, v);
+}
+static HRESULT WINAPI rmt_get_major(IMFMediaType *self, GUID *v)
+{
+    return IMFMediaType_GetMajorType(((ReentrantMT *)self)->inner, v);
+}
+static HRESULT WINAPI rmt_copy_all(IMFMediaType *self, IMFAttributes *dst)
+{
+    ReentrantMT *r = (ReentrantMT *)self;
+    /* Re-enter the same ArchiveMediaSink while AddStreamSink is cloning our media type!
+     * Would deadlock if ArchiveMediaSink::lock_ were held across CopyAllItems. */
+    DWORD cnt = 0;
+    if (r->sink && SUCCEEDED(IMFMediaSink_GetStreamSinkCount(r->sink, &cnt)))
+        InterlockedExchange(&r->reentered, 1);
+    return IMFMediaType_CopyAllItems(r->inner, dst);
+}
+
+static IMFMediaTypeVtbl g_rmt_vtbl;
+static void init_rmt_vtbl(void)
+{
+    void **slots = (void **)&g_rmt_vtbl;
+    for (size_t i = 0; i < sizeof(g_rmt_vtbl) / sizeof(void *); i++) slots[i] = (void *)dummy_notimpl;
+    g_rmt_vtbl.QueryInterface = rmt_qi;
+    g_rmt_vtbl.AddRef = rmt_addref;
+    g_rmt_vtbl.Release = rmt_release;
+    g_rmt_vtbl.GetGUID = rmt_get_guid;
+    g_rmt_vtbl.GetUINT32 = rmt_get_u32;
+    g_rmt_vtbl.GetUINT64 = rmt_get_u64;
+    g_rmt_vtbl.CopyAllItems = rmt_copy_all;
+    g_rmt_vtbl.GetMajorType = rmt_get_major;
+}
+
 /* ---- Minimal IMFTopologyServiceLookup host connecting mixer & presenter ---- */
 typedef struct TestLookup {
     IMFTopologyServiceLookup iface;
@@ -341,6 +459,90 @@ static void test_evr_nv12_and_edges(void)
                 IDirect3DDeviceManager9_CloseDeviceHandle(dm9, hdev);
             }
 
+            /* Fix 4 regression: EvrVideoMixer::ProcessOutput odd-width NV12 tight pitch + unmapped pBits probe */
+            {
+                init_fs9_vtbl();
+                /* (a) Odd-width 95x96 NV12 with tight Pitch=95 (< aligned 96) -> safely skipped, no OOB read */
+                BYTE *tight_nv12 = (BYTE *)calloc(1, 95 * 144);
+                CHECK(tight_nv12 != NULL, "Alloc tight 95x96 NV12");
+                if (tight_nv12) {
+                    FakeSurface9 odd_surf;
+                    memset(&odd_surf, 0, sizeof(odd_surf));
+                    odd_surf.iface.lpVtbl = &g_fs9_vtbl;
+                    odd_surf.refs = 1;
+                    odd_surf.desc.Format = MAKEFOURCC('N','V','1','2');
+                    odd_surf.desc.Width = 95;
+                    odd_surf.desc.Height = 96;
+                    odd_surf.bits = tight_nv12;
+                    odd_surf.pitch = 95;
+
+                    IMFSample *in_s = NULL, *out_s = NULL;
+                    IMFMediaBuffer *out_mb = NULL;
+                    CHECK(pSampleSurf((IUnknown *)&odd_surf.iface, &in_s) == S_OK && in_s, "Odd NV12 FakeSurface sample");
+                    CHECK(MFCreateSample(&out_s) == S_OK && MFCreateMemoryBuffer(96 * 96 * 4, &out_mb) == S_OK, "Create output RGB32 sample");
+                    if (in_s && out_s && out_mb) {
+                        IMFSample_AddBuffer(out_s, out_mb);
+                        IMFMediaBuffer_SetCurrentLength(out_mb, 0);
+                        MFT_OUTPUT_DATA_BUFFER odb = { 0, out_s, 0, NULL };
+                        DWORD st = 0;
+                        CHECK(IMFTransform_ProcessInput(mixer, 0, in_s, 0) == S_OK, "Mixer ProcessInput odd NV12");
+                        CHECK(IMFTransform_ProcessOutput(mixer, 0, 1, &odb, &st) == S_OK, "Mixer ProcessOutput odd NV12 safe");
+                        DWORD cur_len = 999;
+                        CHECK(IMFMediaBuffer_GetCurrentLength(out_mb, &cur_len) == S_OK && cur_len == 0,
+                              "Odd NV12 tight pitch skipped cleanly (len=%lu)", (unsigned long)cur_len);
+
+                        /* (b) Unmapped input pBits (0x1000) -> probed safely via tt_mem_readable, no crash */
+                        FakeSurface9 bad_in;
+                        memset(&bad_in, 0, sizeof(bad_in));
+                        bad_in.iface.lpVtbl = &g_fs9_vtbl;
+                        bad_in.refs = 1;
+                        bad_in.desc.Format = MAKEFOURCC('N','V','1','2');
+                        bad_in.desc.Width = 96;
+                        bad_in.desc.Height = 96;
+                        bad_in.bits = (void *)(uintptr_t)0x1000;
+                        bad_in.pitch = 96;
+                        IMFSample *bad_in_s = NULL;
+                        if (SUCCEEDED(pSampleSurf((IUnknown *)&bad_in.iface, &bad_in_s)) && bad_in_s) {
+                            IMFMediaBuffer_SetCurrentLength(out_mb, 0);
+                            CHECK(IMFTransform_ProcessInput(mixer, 0, bad_in_s, 0) == S_OK, "Mixer ProcessInput bad pBits");
+                            CHECK(IMFTransform_ProcessOutput(mixer, 0, 1, &odb, &st) == S_OK, "Mixer ProcessOutput bad pBits no crash");
+                            cur_len = 999;
+                            CHECK(IMFMediaBuffer_GetCurrentLength(out_mb, &cur_len) == S_OK && cur_len == 0,
+                                  "Bad pBits input skipped cleanly (len=%lu)", (unsigned long)cur_len);
+                            IMFSample_Release(bad_in_s);
+                        }
+
+                        /* (c) Unmapped output pBits (0x1000) on black-fill desired sample path -> probed safely via tt_mem_writable */
+                        FakeSurface9 bad_out;
+                        memset(&bad_out, 0, sizeof(bad_out));
+                        bad_out.iface.lpVtbl = &g_fs9_vtbl;
+                        bad_out.refs = 1;
+                        bad_out.desc.Format = D3DFMT_X8R8G8B8;
+                        bad_out.desc.Width = 96;
+                        bad_out.desc.Height = 96;
+                        bad_out.bits = (void *)(uintptr_t)0x1000;
+                        bad_out.pitch = 96 * 4;
+                        IMFSample *bad_out_s = NULL;
+                        if (SUCCEEDED(pSampleSurf((IUnknown *)&bad_out.iface, &bad_out_s)) && bad_out_s) {
+                            IMFDesiredSample *des = NULL;
+                            if (SUCCEEDED(IMFSample_QueryInterface(bad_out_s, &kIID_IMFDesiredSample, (void **)&des)) && des) {
+                                IMFDesiredSample_SetDesiredSampleTimeAndDuration(des, 0, 1000);
+                                IMFDesiredSample_Release(des);
+                            }
+                            MFT_OUTPUT_DATA_BUFFER odb2 = { 0, bad_out_s, 0, NULL };
+                            DWORD st2 = 0;
+                            CHECK(IMFTransform_ProcessOutput(mixer, 0, 1, &odb2, &st2) == S_OK,
+                                  "Mixer black-fill ProcessOutput bad output pBits no crash");
+                            IMFSample_Release(bad_out_s);
+                        }
+                    }
+                    if (out_mb) IMFMediaBuffer_Release(out_mb);
+                    if (out_s) IMFSample_Release(out_s);
+                    if (in_s) IMFSample_Release(in_s);
+                    free(tight_nv12);
+                }
+            }
+
             /* EVR D3D9 VideoSampleAllocator */
             IMFVideoSampleAllocator *alloc = NULL;
             IMFVideoSampleAllocator *alloc_ex = NULL;
@@ -398,13 +600,79 @@ static void test_evr_nv12_and_edges(void)
         IDirect3DDeviceManager9_Release(dm9);
     }
 
+    /* Fix 3 regression: second concurrent EVR presenter/D3D9 device stays functional across first device teardown */
+    IMFTransform *mixer2 = NULL;
+    IMFVideoPresenter *pres2 = NULL;
+    CHECK(pCreateMixer(NULL, &kIID_IDirect3DDevice9, &IID_IMFTransform, (void **)&mixer2) == S_OK && mixer2, "CreateMixer2");
+    CHECK(pCreatePres(NULL, &kIID_IDirect3DDevice9, &IID_IMFVideoPresenter, (void **)&pres2) == S_OK && pres2, "CreatePres2");
+    TestLookup lookup2 = { { &g_tl_vtbl }, 1, mixer2 };
+    IMFTopologyServiceLookupClient *tlc2 = NULL;
+    IMFGetService *pgs2 = NULL;
+    IDirect3DDeviceManager9 *dm9_2 = NULL;
+    if (pres2 && mixer2) {
+        if (SUCCEEDED(IMFVideoPresenter_QueryInterface(pres2, &kIID_IMFTopoSvcLookupClient, (void **)&tlc2)) && tlc2)
+            CHECK(IMFTopologyServiceLookupClient_InitServicePointers(tlc2, &lookup2.iface) == S_OK, "InitServicePointers2");
+        if (SUCCEEDED(IMFVideoPresenter_QueryInterface(pres2, &IID_IMFGetService, (void **)&pgs2)) && pgs2)
+            CHECK(IMFGetService_GetService(pgs2, &kMR_VIDEO_ACCEL_SERVICE, &kIID_IDirect3DDeviceMgr9, (void **)&dm9_2) == S_OK && dm9_2, "Pres2 DM9");
+    }
+
     if (pgs) IMFGetService_Release(pgs);
     if (tlc) IMFTopologyServiceLookupClient_Release(tlc);
-    IMFMediaType_Release(nv12_mt);
-    /* Releasing presenter destroys D3D9 device & triggers ~D3D9FormatHelper vkDestroyPipeline on lavapipe */
+    /* Releasing presenter 1 destroys D3D9 device 1 & triggers multiplanar_device_destroyed + vkDestroyPipeline drain */
     IMFTransform_Release(mixer);
     IMFVideoPresenter_Release(pres);
-    CHECK(1, "EVR NV12 teardown completed without lavapipe crash");
+    CHECK(1, "EVR NV12 device 1 teardown completed without lavapipe crash");
+
+    /* Now exercise NV12 upload/readback and teardown on device 2 after device 1 is gone */
+    if (mixer2 && pres2 && dm9_2) {
+        IMFTransform_ProcessMessage(mixer2, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)dm9_2);
+        IMFTransform_SetInputType(mixer2, 0, nv12_mt, 0);
+        IMFMediaType *rgb2 = NULL;
+        if (SUCCEEDED(MFCreateMediaType(&rgb2)) && rgb2) {
+            IMFMediaType_SetGUID(rgb2, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+            IMFMediaType_SetGUID(rgb2, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+            IMFMediaType_SetUINT64(rgb2, &MF_MT_FRAME_SIZE, ((UINT64)96 << 32) | 96);
+            IMFMediaType_SetUINT32(rgb2, &MF_MT_ALL_SAMPLES_INDEPENDENT, TRUE);
+            IMFTransform_SetOutputType(mixer2, 0, rgb2, 0);
+            IMFMediaType_Release(rgb2);
+        }
+        IMFVideoPresenter_ProcessMessage(pres2, MFVP_MESSAGE_INVALIDATEMEDIATYPE, 0);
+        IMFVideoPresenter_ProcessMessage(pres2, MFVP_MESSAGE_BEGINSTREAMING, 0);
+        HANDLE hdev2 = NULL;
+        IDirect3DDevice9 *dev9_2 = NULL;
+        if (SUCCEEDED(IDirect3DDeviceManager9_OpenDeviceHandle(dm9_2, &hdev2)) && hdev2) {
+            if (SUCCEEDED(IDirect3DDeviceManager9_LockDevice(dm9_2, hdev2, &dev9_2, TRUE)) && dev9_2) {
+                IDirect3DSurface9 *s2 = NULL;
+                if (SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev9_2, 96, 96, MAKEFOURCC('N','V','1','2'), D3DPOOL_DEFAULT, &s2, NULL)) && s2) {
+                    D3DLOCKED_RECT lr2 = {0};
+                    if (SUCCEEDED(IDirect3DSurface9_LockRect(s2, &lr2, NULL, 0)) && lr2.pBits && lr2.Pitch >= 96) {
+                        for (int y = 0; y < 96; y++) memset((BYTE *)lr2.pBits + y * lr2.Pitch, 235, 96);
+                        for (int y = 0; y < 48; y++) memset((BYTE *)lr2.pBits + (96 + y) * lr2.Pitch, 128, 96);
+                        IDirect3DSurface9_UnlockRect(s2);
+                    }
+                    IMFSample *samp2 = NULL;
+                    if (SUCCEEDED(pSampleSurf((IUnknown *)s2, &samp2)) && samp2) {
+                        CHECK(IMFTransform_ProcessInput(mixer2, 0, samp2, 0) == S_OK, "Device2 ProcessInput NV12");
+                        CHECK(IMFVideoPresenter_ProcessMessage(pres2, MFVP_MESSAGE_PROCESSINPUTNOTIFY, 0) == S_OK, "Device2 PROCESSINPUTNOTIFY NV12");
+                        IMFSample_Release(samp2);
+                    }
+                    IDirect3DSurface9_Release(s2);
+                }
+                IDirect3DDevice9_Release(dev9_2);
+                IDirect3DDeviceManager9_UnlockDevice(dm9_2, hdev2, FALSE);
+            }
+            IDirect3DDeviceManager9_CloseDeviceHandle(dm9_2, hdev2);
+        }
+        IMFVideoPresenter_ProcessMessage(pres2, MFVP_MESSAGE_ENDSTREAMING, 0);
+        if (tlc2) IMFTopologyServiceLookupClient_ReleaseServicePointers(tlc2);
+    }
+    if (dm9_2) IDirect3DDeviceManager9_Release(dm9_2);
+    if (pgs2) IMFGetService_Release(pgs2);
+    if (tlc2) IMFTopologyServiceLookupClient_Release(tlc2);
+    if (mixer2) IMFTransform_Release(mixer2);
+    if (pres2) IMFVideoPresenter_Release(pres2);
+    IMFMediaType_Release(nv12_mt);
+    CHECK(1, "EVR NV12 device 2 render & teardown completed cleanly after device 1 destroy");
 }
 
 /* ---- Test 5, 6, 7: PresentationClock, MediaSession Close vs Shutdown, SampleGrabberSink, MPEG4MediaSink ---- */
@@ -478,6 +746,125 @@ static void test_mf_clock_session_sinks(void)
         IMFMediaSession_Release(sess);
     }
 
+    /* MediaSession::Close vs Shutdown with real topology + sample grabber sink:
+     * Close() must NOT call sink Shutdown(); Shutdown() MUST call sink Shutdown(). */
+    {
+        WCHAR tmp_dir[MAX_PATH] = {0}, wav_path[MAX_PATH] = {0};
+        DWORD dlen = GetTempPathW(MAX_PATH, tmp_dir);
+        CHECK(dlen > 0 && dlen < MAX_PATH - 32, "GetTempPathW");
+        if (dlen > 0 && dlen < MAX_PATH - 32) {
+            swprintf(wav_path, MAX_PATH, L"%ls\\titania_p2_close_test_%lu.wav", tmp_dir, (unsigned long)GetCurrentProcessId());
+            HANDLE hf = CreateFileW(wav_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hf != INVALID_HANDLE_VALUE, "Create temp WAV");
+            if (hf != INVALID_HANDLE_VALUE) {
+                /* 44-byte RIFF/WAVE PCM 1ch 8000Hz 16-bit + 1600 bytes silence (0.1s) */
+                const uint32_t data_sz = 1600, riff_sz = 36 + data_sz;
+                BYTE hdr[44] = {
+                    'R','I','F','F', 0,0,0,0, 'W','A','V','E',
+                    'f','m','t',' ', 16,0,0,0, 1,0, 1,0,
+                    0x40,0x1f,0,0, 0x80,0x3e,0,0, 2,0, 16,0,
+                    'd','a','t','a', 0,0,0,0
+                };
+                memcpy(hdr + 4, &riff_sz, 4);
+                memcpy(hdr + 40, &data_sz, 4);
+                BYTE pcm[1600];
+                memset(pcm, 0, sizeof(pcm));
+                DWORD wr = 0;
+                WriteFile(hf, hdr, sizeof(hdr), &wr, NULL);
+                WriteFile(hf, pcm, sizeof(pcm), &wr, NULL);
+                CloseHandle(hf);
+
+                IMFSourceResolver *sres = NULL;
+                IMFMediaSource *src = NULL;
+                MF_OBJECT_TYPE ot = MF_OBJECT_INVALID;
+                if (SUCCEEDED(MFCreateSourceResolver(&sres)) && sres) {
+                    IUnknown *u = NULL;
+                    HRESULT rhr = IMFSourceResolver_CreateObjectFromURL(sres, wav_path, MF_RESOLUTION_MEDIASOURCE, NULL, &ot, &u);
+                    CHECK(rhr == S_OK && ot == MF_OBJECT_MEDIASOURCE && u != NULL, "Resolve temp WAV source (hr=0x%08lx)", (unsigned long)rhr);
+                    if (u) {
+                        IUnknown_QueryInterface(u, &IID_IMFMediaSource, (void **)&src);
+                        IUnknown_Release(u);
+                    }
+                    IMFSourceResolver_Release(sres);
+                }
+
+                if (src) {
+                    IMFPresentationDescriptor *pd = NULL;
+                    IMFStreamDescriptor *sd = NULL;
+                    BOOL sel = FALSE;
+                    IMFMediaSession *tsess = NULL;
+                    IMFTopology *topo = NULL;
+                    IMFTopologyNode *src_node = NULL, *out_node = NULL;
+                    IMFMediaType *amt_g = NULL;
+                    IMFActivate *gact2 = NULL;
+                    GrabberCB cb2 = { { &g_gcb_vtbl }, 1, 0 };
+
+                    if (SUCCEEDED(MFCreateMediaSession(NULL, &tsess)) &&
+                        SUCCEEDED(IMFMediaSource_CreatePresentationDescriptor(src, &pd)) &&
+                        SUCCEEDED(IMFPresentationDescriptor_GetStreamDescriptorByIndex(pd, 0, &sel, &sd)) &&
+                        SUCCEEDED(MFCreateTopology(&topo)) &&
+                        SUCCEEDED(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &src_node)) &&
+                        SUCCEEDED(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &out_node)) &&
+                        SUCCEEDED(MFCreateMediaType(&amt_g))) {
+                        IMFMediaType_SetGUID(amt_g, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+                        IMFMediaType_SetGUID(amt_g, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+                        if (SUCCEEDED(MFCreateSampleGrabberSinkActivate(amt_g, &cb2.iface, &gact2)) && gact2) {
+                            IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_SOURCE, (IUnknown *)src);
+                            IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)pd);
+                            IMFTopologyNode_SetUnknown(src_node, &MF_TOPONODE_STREAM_DESCRIPTOR, (IUnknown *)sd);
+                            IMFTopologyNode_SetObject(out_node, (IUnknown *)gact2);
+                            IMFTopology_AddNode(topo, src_node);
+                            IMFTopology_AddNode(topo, out_node);
+                            IMFTopologyNode_ConnectOutput(src_node, 0, out_node, 0);
+
+                            CHECK(IMFMediaSession_SetTopology(tsess, 0, topo) == S_OK, "Topo SetTopology");
+                            BOOL got_ready = FALSE, got_closed = FALSE;
+                            for (int i = 0; i < 16 && !got_ready; i++) {
+                                IMFMediaEvent *ev = NULL;
+                                if (FAILED(IMFMediaSession_GetEvent(tsess, 0, &ev)) || !ev) break;
+                                MediaEventType met = 0;
+                                IMFMediaEvent_GetType(ev, &met);
+                                if (met == MESessionTopologyStatus) {
+                                    UINT32 st = 0;
+                                    if (SUCCEEDED(IMFMediaEvent_GetUINT32(ev, &MF_EVENT_TOPOLOGY_STATUS, &st)) && st == MF_TOPOSTATUS_READY)
+                                        got_ready = TRUE;
+                                }
+                                IMFMediaEvent_Release(ev);
+                            }
+                            CHECK(got_ready, "Topo reached MF_TOPOSTATUS_READY");
+
+                            CHECK(IMFMediaSession_Close(tsess) == S_OK, "Topo Session Close");
+                            for (int i = 0; i < 16 && !got_closed; i++) {
+                                IMFMediaEvent *ev = NULL;
+                                if (FAILED(IMFMediaSession_GetEvent(tsess, 0, &ev)) || !ev) break;
+                                MediaEventType met = 0;
+                                IMFMediaEvent_GetType(ev, &met);
+                                if (met == MESessionClosed) got_closed = TRUE;
+                                IMFMediaEvent_Release(ev);
+                            }
+                            CHECK(got_closed, "Topo Session emitted MESessionClosed");
+                            CHECK(cb2.shutdown_called == 0, "Session Close() did NOT call sink Shutdown()");
+
+                            CHECK(IMFMediaSession_Shutdown(tsess) == S_OK, "Topo Session Shutdown");
+                            CHECK(cb2.shutdown_called == 1, "Session Shutdown() called sink Shutdown()");
+                            IMFActivate_Release(gact2);
+                        }
+                    }
+                    if (amt_g) IMFMediaType_Release(amt_g);
+                    if (out_node) IMFTopologyNode_Release(out_node);
+                    if (src_node) IMFTopologyNode_Release(src_node);
+                    if (topo) IMFTopology_Release(topo);
+                    if (sd) IMFStreamDescriptor_Release(sd);
+                    if (pd) IMFPresentationDescriptor_Release(pd);
+                    if (tsess) IMFMediaSession_Release(tsess);
+                    IMFMediaSource_Shutdown(src);
+                    IMFMediaSource_Release(src);
+                }
+                DeleteFileW(wav_path);
+            }
+        }
+    }
+
     /* SampleGrabberSink: GetMediaTypeHandler preserves out-param on MF_E_STREAMSINK_REMOVED */
     GrabberCB cb = { { &g_gcb_vtbl }, 1, 0 };
     IMFMediaType *gmt = NULL;
@@ -543,19 +930,52 @@ static void test_mf_clock_session_sinks(void)
             CHECK(IMFMediaSink_GetStreamSinkById(mp4, 99, &ss) == MF_E_INVALIDSTREAMNUMBER &&
                   ss == (IMFStreamSink *)(uintptr_t)0xdeadbeef, "MP4 GetStreamSinkById bad id preserves out-param");
 
-            /* Dynamic AddStreamSink / RemoveStreamSink */
+            /* Dynamic AddStreamSink / RemoveStreamSink + Fix 1 (off-lock CopyAllItems) + Fix 2 (TypeHandler post-remove) */
             IMFStreamSink *added = NULL;
+            IMFMediaTypeHandler *added_mth = NULL;
             CHECK(IMFMediaSink_AddStreamSink(mp4, 123, vmt, &added) == S_OK && added, "MP4 AddStreamSink(123)");
             if (added) {
                 DWORD sid = 0;
                 CHECK(IMFStreamSink_GetIdentifier(added, &sid) == S_OK && sid == 123, "Added stream id == 123");
+                CHECK(IMFStreamSink_GetMediaTypeHandler(added, &added_mth) == S_OK && added_mth, "Added stream GetMediaTypeHandler");
             }
+            /* Fix 1: re-entrant custom IMFMediaType calling GetStreamSinkCount inside CopyAllItems must not deadlock */
+            init_rmt_vtbl();
+            ReentrantMT rmt = { { &g_rmt_vtbl }, 1, vmt, mp4, 0 };
+            IMFStreamSink *added_re = NULL;
+            CHECK(IMFMediaSink_AddStreamSink(mp4, 124, &rmt.iface, &added_re) == S_OK && added_re && rmt.reentered == 1,
+                  "MP4 AddStreamSink re-entrant CopyAllItems off-lock (reentered=%ld)", (long)rmt.reentered);
+            if (added_re) {
+                IMFMediaSink_RemoveStreamSink(mp4, 124);
+                IMFStreamSink_Release(added_re);
+            }
+
             IMFStreamSink *dup = (IMFStreamSink *)(uintptr_t)0xdeadbeef;
             CHECK(IMFMediaSink_AddStreamSink(mp4, 1, amt, &dup) == MF_E_STREAMSINK_EXISTS && dup == NULL,
                   "MP4 AddStreamSink duplicate == MF_E_STREAMSINK_EXISTS and zeroes out-param");
 
             CHECK(IMFMediaSink_RemoveStreamSink(mp4, 123) == S_OK, "MP4 RemoveStreamSink(123)");
             CHECK(IMFMediaSink_RemoveStreamSink(mp4, 123) == MF_E_INVALIDSTREAMNUMBER, "MP4 double RemoveStreamSink(123)");
+            if (added_mth) {
+                /* Fix 2: all 6 IMFMediaTypeHandler methods must return MF_E_STREAMSINK_REMOVED */
+                DWORD mcnt = 99;
+                IMFMediaType *mt_out = (IMFMediaType *)(uintptr_t)0xdeadbeef;
+                GUID maj = {0};
+                CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(added_mth, vmt, NULL) == MF_E_STREAMSINK_REMOVED,
+                      "Removed MTH IsMediaTypeSupported == MF_E_STREAMSINK_REMOVED");
+                CHECK(IMFMediaTypeHandler_GetMediaTypeCount(added_mth, &mcnt) == MF_E_STREAMSINK_REMOVED,
+                      "Removed MTH GetMediaTypeCount == MF_E_STREAMSINK_REMOVED");
+                CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(added_mth, 0, &mt_out) == MF_E_STREAMSINK_REMOVED && mt_out == NULL,
+                      "Removed MTH GetMediaTypeByIndex == MF_E_STREAMSINK_REMOVED");
+                CHECK(IMFMediaTypeHandler_SetCurrentMediaType(added_mth, vmt) == MF_E_STREAMSINK_REMOVED,
+                      "Removed MTH SetCurrentMediaType == MF_E_STREAMSINK_REMOVED");
+                mt_out = (IMFMediaType *)(uintptr_t)0xdeadbeef;
+                CHECK(IMFMediaTypeHandler_GetCurrentMediaType(added_mth, &mt_out) == MF_E_STREAMSINK_REMOVED && mt_out == NULL,
+                      "Removed MTH GetCurrentMediaType == MF_E_STREAMSINK_REMOVED");
+                CHECK(IMFMediaTypeHandler_GetMajorType(added_mth, &maj) == MF_E_STREAMSINK_REMOVED,
+                      "Removed MTH GetMajorType == MF_E_STREAMSINK_REMOVED");
+                IMFMediaTypeHandler_Release(added_mth);
+            }
             if (added) {
                 DWORD sid = 0;
                 CHECK(IMFStreamSink_GetIdentifier(added, &sid) == MF_E_STREAMSINK_REMOVED, "Removed stream GetIdentifier == MF_E_STREAMSINK_REMOVED");
@@ -574,13 +994,14 @@ static void test_mf_clock_session_sinks(void)
 typedef struct HttpSrvCtx {
     SOCKET lsock;
     HANDLE ready_ev;
+    int max_reqs;
 } HttpSrvCtx;
 
 static DWORD WINAPI http_server_thread(LPVOID arg)
 {
     HttpSrvCtx *ctx = (HttpSrvCtx *)arg;
     SetEvent(ctx->ready_ev);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < ctx->max_reqs; i++) {
         SOCKET c = accept(ctx->lsock, NULL, NULL);
         if (c == INVALID_SOCKET) break;
         char req[1024] = {0};
@@ -589,7 +1010,16 @@ static DWORD WINAPI http_server_thread(LPVOID arg)
             if (strstr(req, "GET /missing.mp3 ")) {
                 const char *r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 send(c, r404, (int)strlen(r404), 0);
-            } else {
+            } else if (strstr(req, "GET /frag.mp3 ")) {
+                const char *rfrag = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nFRAG";
+                send(c, rfrag, (int)strlen(rfrag), 0);
+            } else if (strstr(req, "GET /?q=1 ")) {
+                const char *rq = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nQUERY";
+                send(c, rq, (int)strlen(rq), 0);
+            } else if (strstr(req, "GET /trunc.mp3 ")) {
+                const char *rtr = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nSHORT";
+                send(c, rtr, (int)strlen(rtr), 0);
+            } else if (strstr(req, "GET /test.mp3 ")) {
                 const char *r200 =
                     "HTTP/1.1 200 OK\r\n"
                     "Content-Type: audio/mpeg\r\n"
@@ -598,6 +1028,9 @@ static DWORD WINAPI http_server_thread(LPVOID arg)
                     "Connection: close\r\n\r\n"
                     "TITANIA_MP3!";
                 send(c, r200, (int)strlen(r200), 0);
+            } else {
+                const char *r400 = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                send(c, r400, (int)strlen(r400), 0);
             }
         }
         closesocket(c);
@@ -614,13 +1047,21 @@ static void test_http_source_resolver(void)
     CHECK(MFCreateSourceResolver(&res) == S_OK && res, "MFCreateSourceResolver");
     if (!res) { WSACleanup(); return; }
 
-    /* Non-existent server -> NS_E_SERVER_NOT_FOUND */
-    MF_OBJECT_TYPE otype = MF_OBJECT_MEDIASOURCE;
-    IUnknown *obj = NULL;
-    HRESULT hr = IMFSourceResolver_CreateObjectFromURL(res, L"http://nonexistent.invalid/test.mp3",
-                                                       MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
-    CHECK(hr == NS_E_SERVER_NOT_FOUND && otype == MF_OBJECT_INVALID && obj == NULL,
-          "HTTP nonexistent -> NS_E_SERVER_NOT_FOUND (hr=0x%08lx type=%d)", (unsigned long)hr, (int)otype);
+    /* Non-existent server & Fix 5 malformed/CRLF-injection URLs -> NS_E_SERVER_NOT_FOUND */
+    static const WCHAR *bad_urls[] = {
+        L"http://nonexistent.invalid/test.mp3",
+        L"http://127.0.0.1:80/a\r\nX-Injected: 1",
+        L"http://[::1]junk/x",
+        L"http://127.0.0.1:99999/x",
+        L"http://127.0.0.1:0/x",
+    };
+    for (size_t i = 0; i < sizeof(bad_urls) / sizeof(bad_urls[0]); i++) {
+        MF_OBJECT_TYPE otype = MF_OBJECT_MEDIASOURCE;
+        IUnknown *obj = NULL;
+        HRESULT hr = IMFSourceResolver_CreateObjectFromURL(res, bad_urls[i], MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        CHECK(hr == NS_E_SERVER_NOT_FOUND && otype == MF_OBJECT_INVALID && obj == NULL,
+              "HTTP bad URL[%zu] -> NS_E_SERVER_NOT_FOUND (hr=0x%08lx type=%d)", i, (unsigned long)hr, (int)otype);
+    }
 
     /* Real loopback HTTP server on 127.0.0.1 */
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -629,23 +1070,26 @@ static void test_http_source_resolver(void)
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     sa.sin_port = 0;
-    if (ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(ls, 4) == 0) {
+    if (ls != INVALID_SOCKET && bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(ls, 8) == 0) {
         int slen = sizeof(sa);
         getsockname(ls, (struct sockaddr *)&sa, &slen);
         unsigned short port = ntohs(sa.sin_port);
 
-        HttpSrvCtx ctx = { ls, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        HttpSrvCtx ctx = { ls, CreateEventW(NULL, TRUE, FALSE, NULL), 5 };
         HANDLE th = CreateThread(NULL, 0, http_server_thread, &ctx, 0, NULL);
         WaitForSingleObject(ctx.ready_ev, 2000);
 
-        WCHAR url404[128], url200[128], expect_eff[128];
+        WCHAR url404[128], url200[128], expect_eff[128], url_frag[128], url_q[128], url_trunc[128];
         swprintf(url404, 128, L"http://127.0.0.1:%u/missing.mp3", port);
         swprintf(url200, 128, L"http://127.0.0.1:%u/test.mp3", port);
         swprintf(expect_eff, 128, L"http://127.0.0.1:%u/test.mp3", port);
+        swprintf(url_frag, 128, L"http://127.0.0.1:%u/frag.mp3#ignored", port);
+        swprintf(url_q, 128, L"http://127.0.0.1:%u?q=1", port);
+        swprintf(url_trunc, 128, L"http://127.0.0.1:%u/trunc.mp3", port);
 
-        otype = MF_OBJECT_MEDIASOURCE;
-        obj = NULL;
-        hr = IMFSourceResolver_CreateObjectFromURL(res, url404, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        MF_OBJECT_TYPE otype = MF_OBJECT_MEDIASOURCE;
+        IUnknown *obj = NULL;
+        HRESULT hr = IMFSourceResolver_CreateObjectFromURL(res, url404, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
         CHECK(hr == NS_E_FILE_NOT_FOUND && otype == MF_OBJECT_INVALID && obj == NULL,
               "HTTP 404 -> NS_E_FILE_NOT_FOUND (hr=0x%08lx)", (unsigned long)hr);
 
@@ -666,9 +1110,11 @@ static void test_http_source_resolver(void)
                 CHECK(IMFAttributes_GetString(attrs, &kMF_BYTESTREAM_CONTENT_TYPE, val, 128, &len) == S_OK &&
                       wcscmp(val, L"audio/mpeg") == 0, "Content-Type == audio/mpeg");
                 uint64_t ft = 0;
+                const uint64_t expect_ft = (784903526ULL + 11644473600ULL) * 10000000ULL;
                 UINT32 blen = 0;
                 CHECK(IMFAttributes_GetBlob(attrs, &kMF_BYTESTREAM_LAST_MODIFIED_TIME, (UINT8 *)&ft, sizeof(ft), &blen) == S_OK &&
-                      blen == 8 && ft != 0, "Last-Modified FILETIME blob parsed (blen=%u)", blen);
+                      blen == 8 && ft == expect_ft, "Last-Modified FILETIME exact UTC match (got=%llu exp=%llu)",
+                      (unsigned long long)ft, (unsigned long long)expect_ft);
                 IMFAttributes_Release(attrs);
             }
             IMFByteStream *bs = NULL;
@@ -683,6 +1129,40 @@ static void test_http_source_resolver(void)
             IUnknown_Release(obj);
         }
 
+        /* Fix 5: #fragment stripped before wire request */
+        otype = MF_OBJECT_INVALID; obj = NULL;
+        hr = IMFSourceResolver_CreateObjectFromURL(res, url_frag, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        CHECK(hr == S_OK && otype == MF_OBJECT_BYTESTREAM && obj != NULL, "HTTP #fragment stripped -> S_OK (hr=0x%08lx)", (unsigned long)hr);
+        if (obj) {
+            IMFByteStream *bs = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(obj, &IID_IMFByteStream, (void **)&bs)) && bs) {
+                BYTE b[8] = {0}; ULONG got = 0;
+                CHECK(IMFByteStream_Read(bs, b, 4, &got) == S_OK && got == 4 && memcmp(b, "FRAG", 4) == 0, "HTTP #fragment body == FRAG");
+                IMFByteStream_Release(bs);
+            }
+            IUnknown_Release(obj);
+        }
+
+        /* Fix 5: ?query without leading / normalized to /?q=1 */
+        otype = MF_OBJECT_INVALID; obj = NULL;
+        hr = IMFSourceResolver_CreateObjectFromURL(res, url_q, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        CHECK(hr == S_OK && otype == MF_OBJECT_BYTESTREAM && obj != NULL, "HTTP ?query without / -> S_OK (hr=0x%08lx)", (unsigned long)hr);
+        if (obj) {
+            IMFByteStream *bs = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(obj, &IID_IMFByteStream, (void **)&bs)) && bs) {
+                BYTE b[8] = {0}; ULONG got = 0;
+                CHECK(IMFByteStream_Read(bs, b, 5, &got) == S_OK && got == 5 && memcmp(b, "QUERY", 5) == 0, "HTTP ?query body == QUERY");
+                IMFByteStream_Release(bs);
+            }
+            IUnknown_Release(obj);
+        }
+
+        /* Fix 5: Truncated body (Content-Length: 100, server closes after 5 bytes) -> NS_E_SERVER_NOT_FOUND */
+        otype = MF_OBJECT_MEDIASOURCE; obj = NULL;
+        hr = IMFSourceResolver_CreateObjectFromURL(res, url_trunc, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        CHECK(hr == NS_E_SERVER_NOT_FOUND && otype == MF_OBJECT_INVALID && obj == NULL,
+              "HTTP truncated body rejected -> NS_E_SERVER_NOT_FOUND (hr=0x%08lx)", (unsigned long)hr);
+
         WaitForSingleObject(th, 3000);
         CloseHandle(th);
         CloseHandle(ctx.ready_ev);
@@ -690,6 +1170,44 @@ static void test_http_source_resolver(void)
         CHECK(0, "Loopback HTTP test socket setup failed");
     }
     if (ls != INVALID_SOCKET) closesocket(ls);
+
+    /* Fix 5: IPv6 loopback [::1] retains brackets in Host header & Effective URL */
+    SOCKET ls6 = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in6 sa6;
+    memset(&sa6, 0, sizeof(sa6));
+    sa6.sin6_family = AF_INET6;
+    sa6.sin6_addr = in6addr_loopback;
+    sa6.sin6_port = 0;
+    if (ls6 != INVALID_SOCKET && bind(ls6, (struct sockaddr *)&sa6, sizeof(sa6)) == 0 && listen(ls6, 4) == 0) {
+        int slen6 = sizeof(sa6);
+        getsockname(ls6, (struct sockaddr *)&sa6, &slen6);
+        unsigned short port6 = ntohs(sa6.sin6_port);
+        HttpSrvCtx ctx6 = { ls6, CreateEventW(NULL, TRUE, FALSE, NULL), 1 };
+        HANDLE th6 = CreateThread(NULL, 0, http_server_thread, &ctx6, 0, NULL);
+        WaitForSingleObject(ctx6.ready_ev, 2000);
+
+        WCHAR url6[128];
+        swprintf(url6, 128, L"http://[::1]:%u/test.mp3", port6);
+        MF_OBJECT_TYPE otype = MF_OBJECT_INVALID;
+        IUnknown *obj = NULL;
+        HRESULT hr = IMFSourceResolver_CreateObjectFromURL(res, url6, MF_RESOLUTION_BYTESTREAM, NULL, &otype, &obj);
+        CHECK(hr == S_OK && otype == MF_OBJECT_BYTESTREAM && obj != NULL, "HTTP IPv6 [::1] -> S_OK (hr=0x%08lx)", (unsigned long)hr);
+        if (obj) {
+            IMFAttributes *attrs = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(obj, &IID_IMFAttributes, (void **)&attrs)) && attrs) {
+                WCHAR val[128] = {0}; UINT32 len = 0;
+                CHECK(IMFAttributes_GetString(attrs, &kMF_BYTESTREAM_EFFECTIVE_URL, val, 128, &len) == S_OK &&
+                      wcscmp(val, url6) == 0, "HTTP IPv6 Effective URL keeps brackets");
+                IMFAttributes_Release(attrs);
+            }
+            IUnknown_Release(obj);
+        }
+        WaitForSingleObject(th6, 3000);
+        CloseHandle(th6);
+        CloseHandle(ctx6.ready_ev);
+    }
+    if (ls6 != INVALID_SOCKET) closesocket(ls6);
+
     IMFSourceResolver_Release(res);
     WSACleanup();
 }

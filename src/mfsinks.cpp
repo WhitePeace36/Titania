@@ -2717,17 +2717,23 @@ public:
     AVStream *av_st_ = nullptr;
     int64_t last_dts_ = AV_NOPTS_VALUE;
 #endif
-    ArchiveStreamSink(ArchiveMediaSink *s, size_t idx, DWORD id, const GUID &major, IMFMediaType_ *initial)
-        : sink_(s), idx_(idx), id_(id), major_(major), video_(guid_eq(major, MFMediaType_Video))
+    static ComRef<IMFMediaType_> clone_mt_unlocked(IMFMediaType_ *initial)
+    {
+        ComRef<IMFMediaType_> out;
+        if (!initial || !tt_probe_com_iface(initial, 33, true)) return out;
+        IMFMediaType_ *mt = nullptr;
+        if (tt_mf_create_media_type(&mt) >= 0 && mt) {
+            HRESULT chr;
+            { tt::AppCall app; chr = initial->CopyAllItems(mt); }
+            if (chr >= 0) ComRef<IMFMediaType_>::adopt(mt, out);
+            else mt->Release();
+        }
+        return out;
+    }
+    ArchiveStreamSink(ArchiveMediaSink *s, size_t idx, DWORD id, const GUID &major, ComRef<IMFMediaType_> &&initial_clone)
+        : sink_(s), idx_(idx), id_(id), major_(major), video_(guid_eq(major, MFMediaType_Video)), current_(std::move(initial_clone))
     {
         ComRef<IMFMediaEventQueue_>::retain(queue_, qref_);
-        if (initial) {
-            IMFMediaType_ *mt = nullptr;
-            if (tt_mf_create_media_type(&mt) >= 0 && mt) {
-                initial->CopyAllItems(mt);
-                ComRef<IMFMediaType_>::adopt(mt, current_);
-            }
-        }
     }
     ~ArchiveStreamSink() = default;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
@@ -2866,8 +2872,9 @@ public:
 
     void add_fixed_stream(const GUID &major, IMFMediaType_ *initial, DWORD id)
     {
+        ComRef<IMFMediaType_> cloned = ArchiveStreamSink::clone_mt_unlocked(initial);
         size_t idx = streams_.size();
-        streams_.push_back(new ArchiveStreamSink(this, idx, id, major, initial));
+        streams_.push_back(new ArchiveStreamSink(this, idx, id, major, std::move(cloned)));
     }
 
 #ifdef TT_HAVE_FFMPEG
@@ -3290,13 +3297,14 @@ public:
             if (ghr < 0) return MF_E_INVALIDMEDIATYPE;
             if (!archive_type_supported(kind_, major, mt)) return MF_E_INVALIDMEDIATYPE;
         }
+        ComRef<IMFMediaType_> cloned = ArchiveStreamSink::clone_mt_unlocked(mt);
         ArchiveStreamSink *s = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             for (auto *cur : streams_) if (cur->id_ == id) return (HRESULT)0xC00D4A3Cu /* MF_E_STREAMSINK_EXISTS */;
             size_t idx = streams_.size();
-            s = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, mt);
+            s = new (std::nothrow) ArchiveStreamSink(this, idx, id, major, std::move(cloned));
             if (!s) return E_OUTOFMEMORY;
             streams_.push_back(s);
             if (out) AddRef();
@@ -3539,6 +3547,7 @@ HRESULT WINAPI ArchiveTypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMF
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
     }
     return archive_type_supported(stream_->sink_->kind_, stream_->major_, type) ? S_OK : MF_E_INVALIDMEDIATYPE;
 }
@@ -3548,6 +3557,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeCount(DWORD *n)
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
     }
     *n = 1;
     return S_OK;
@@ -3560,6 +3570,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
         if (i > 0) return MF_E_NO_MORE_TYPES;
         cur = stream_->current_;
     }
@@ -3581,17 +3592,15 @@ HRESULT WINAPI ArchiveTypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **
 }
 HRESULT WINAPI ArchiveTypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
-    if (!type) return E_POINTER;
+    if (!type || !tt_probe_com_iface(type, 33, true)) return E_POINTER;
     if (!archive_type_supported(stream_->sink_->kind_, stream_->major_, type)) return MF_E_INVALIDMEDIATYPE;
-    IMFMediaType_ *copy = nullptr;
-    HRESULT hr = tt_mf_create_media_type(&copy);
-    if (hr < 0) return hr;
-    type->CopyAllItems(copy);
-    ComRef<IMFMediaType_> next, old;
-    if (!ComRef<IMFMediaType_>::adopt(copy, next)) return E_OUTOFMEMORY;
+    ComRef<IMFMediaType_> next = ArchiveStreamSink::clone_mt_unlocked(type), old;
+    if (!next) return E_OUTOFMEMORY;
+    HRESULT hr = S_OK;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) { hr = MF_E_SHUTDOWN; }
+        else if (stream_->removed_) { hr = MF_E_STREAMSINK_REMOVED; }
         else if (stream_->sink_->finalized_ || stream_->sink_->mux_active_) { hr = MF_E_INVALIDREQUEST; }
         else {
             old.swap(stream_->current_);
@@ -3608,6 +3617,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
     {
         tt::ScopedLock l(stream_->sink_->lock_);
         if (stream_->sink_->shutdown_) return MF_E_SHUTDOWN;
+        if (stream_->removed_) return MF_E_STREAMSINK_REMOVED;
         if (!stream_->current_) return MF_E_NOT_INITIALIZED;
         cur = stream_->current_;
     }
@@ -3620,7 +3630,7 @@ HRESULT WINAPI ArchiveTypeHandler::GetMajorType(GUID *major)
     GUID g;
     {
         tt::ScopedLock l(stream_->sink_->lock_);
-        if (stream_->sink_->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        if (stream_->sink_->shutdown_ || stream_->removed_) return MF_E_STREAMSINK_REMOVED;
         g = stream_->major_;
     }
     *major = g;

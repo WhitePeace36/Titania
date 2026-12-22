@@ -114,18 +114,35 @@ static int idx_vkCmdCopyImageToBuffer = -1;
 static int idx_vkCmdCopyImageToBuffer2 = -1;
 static int idx_vkCmdCopyImageToBuffer2KHR = -1;
 
-/* Track multi-planar VkImages so out-of-range PLANE_1/PLANE_2 copy regions (e.g. DXVK reading back
- * a single-plane format-converted D3D9 NV12 surface) cannot dereference NULL planes[1].bo in Mesa lavapipe. */
+/* Track multi-planar VkImages per device dispatch key so out-of-range PLANE_1/PLANE_2 copy regions
+ * (e.g. DXVK reading back a single-plane format-converted D3D9 NV12 surface) cannot dereference
+ * NULL planes[1].bo in Mesa lavapipe. Purged on vkDestroyImage and vkDestroyDevice. */
+struct multiplanar_image_key {
+    void *dev_key;
+    uint64_t img;
+    bool operator==(const multiplanar_image_key &o) const { return dev_key == o.dev_key && img == o.img; }
+};
+struct multiplanar_image_key_hash {
+    size_t operator()(const multiplanar_image_key &k) const
+    {
+        uint64_t h = k.img ^ ((uint64_t)(uintptr_t)k.dev_key * 0x9e3779b97f4a7c15ULL);
+        return (size_t)(h ^ (h >> 32));
+    }
+};
 static uint32_t multiplanar_image_count;
-static std::unordered_map<uint64_t, uint8_t> *multiplanar_images(void)
+static std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash> *multiplanar_images(void)
 {
-    static auto *m = new std::unordered_map<uint64_t, uint8_t>();
+    static auto *m = new std::unordered_map<multiplanar_image_key, uint8_t, multiplanar_image_key_hash>();
     return m;
 }
 static inline uint64_t vk_image_key(VkImage img)
 {
     if constexpr (std::is_pointer_v<VkImage>) return (uint64_t)(uintptr_t)img;
     else return (uint64_t)img;
+}
+static inline void *vk_disp_key(void *dispatchable)
+{
+    return dispatchable ? *(void **)dispatchable : NULL;
 }
 static inline uint8_t vk_format_plane_count(VkFormat fmt)
 {
@@ -160,27 +177,42 @@ static inline uint8_t vk_format_plane_count(VkFormat fmt)
         return 1;
     }
 }
-[[gnu::noinline, gnu::cold]] static void multiplanar_image_add(VkImage img, uint8_t planes)
+[[gnu::noinline, gnu::cold]] static void multiplanar_image_add(VkDevice dev, VkImage img, uint8_t planes)
 {
+    if (!dev) return;
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
-    auto r = m->emplace(vk_image_key(img), planes);
+    auto r = m->emplace(multiplanar_image_key{ vk_disp_key(dev), vk_image_key(img) }, planes);
     if (r.second) __atomic_add_fetch(&multiplanar_image_count, 1, __ATOMIC_RELEASE);
     else r.first->second = planes;
 }
-[[gnu::noinline, gnu::cold]] static void multiplanar_image_erase(VkImage img)
+[[gnu::noinline, gnu::cold]] static void multiplanar_image_erase(VkDevice dev, VkImage img)
 {
+    if (!dev) return;
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
-    if (m->erase(vk_image_key(img)))
+    if (m->erase(multiplanar_image_key{ vk_disp_key(dev), vk_image_key(img) }))
         __atomic_sub_fetch(&multiplanar_image_count, 1, __ATOMIC_RELEASE);
 }
-[[gnu::noinline, gnu::cold]] static uint8_t multiplanar_image_planes(VkImage img)
+[[gnu::noinline, gnu::cold]] static void multiplanar_device_destroyed(VkDevice dev)
 {
-    if (__atomic_load_n(&multiplanar_image_count, __ATOMIC_ACQUIRE) == 0) return 1;
+    if (!dev || __atomic_load_n(&multiplanar_image_count, __ATOMIC_RELAXED) == 0) return;
+    void *dk = vk_disp_key(dev);
     tt::ScopedLock l(vk_lock);
     auto *m = multiplanar_images();
-    auto it = m->find(vk_image_key(img));
+    uint32_t removed = 0;
+    for (auto it = m->begin(); it != m->end(); ) {
+        if (it->first.dev_key == dk) { it = m->erase(it); removed++; }
+        else ++it;
+    }
+    if (removed) __atomic_sub_fetch(&multiplanar_image_count, removed, __ATOMIC_RELEASE);
+}
+[[gnu::noinline, gnu::cold]] static uint8_t multiplanar_image_planes(VkCommandBuffer cb, VkImage img)
+{
+    if (!cb || __atomic_load_n(&multiplanar_image_count, __ATOMIC_ACQUIRE) == 0) return 1;
+    tt::ScopedLock l(vk_lock);
+    auto *m = multiplanar_images();
+    auto it = m->find(multiplanar_image_key{ vk_disp_key(cb), vk_image_key(img) });
     return it != m->end() ? it->second : 1;
 }
 static inline uint8_t aspect_plane_index(VkImageAspectFlags aspect)
@@ -192,7 +224,7 @@ static inline uint8_t aspect_plane_index(VkImageAspectFlags aspect)
 static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocationCallbacks *a)
 {
     if (__builtin_expect(img != VK_NULL_HANDLE && __atomic_load_n(&multiplanar_image_count, __ATOMIC_RELAXED) > 0, 0))
-        multiplanar_image_erase(img);
+        multiplanar_image_erase(dev, img);
     PFN_vkDestroyImage fn = __atomic_load_n(&host_vkDestroyImage, __ATOMIC_ACQUIRE);
     if (fn) fn(dev, img, a);
 }
@@ -200,7 +232,7 @@ static void tt_wrap_vkDestroyImage(VkDevice dev, VkImage img, const VkAllocation
     PFN_vkCmdCopyImageToBuffer fn, VkCommandBuffer cb, VkImage src, VkImageLayout layout,
     VkBuffer dst, uint32_t count, const VkBufferImageCopy *regions)
 {
-    uint8_t planes = multiplanar_image_planes(src);
+    uint8_t planes = multiplanar_image_planes(cb, src);
     std::vector<VkBufferImageCopy> valid;
     valid.reserve(count);
     for (uint32_t i = 0; i < count; i++) {
@@ -226,7 +258,7 @@ static void tt_wrap_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkIm
 [[gnu::noinline, gnu::cold]] static void copy_img_to_buf2_filtered(
     PFN_vkCmdCopyImageToBuffer2 fn, VkCommandBuffer cb, const VkCopyImageToBufferInfo2 *info)
 {
-    uint8_t planes = multiplanar_image_planes(info->srcImage);
+    uint8_t planes = multiplanar_image_planes(cb, info->srcImage);
     std::vector<VkBufferImageCopy2> valid;
     valid.reserve(info->regionCount);
     for (uint32_t i = 0; i < info->regionCount; i++) {
@@ -2650,7 +2682,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         VkResult r = real_fn(dev, ci, NULL, out);
         if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
         else if (__builtin_expect(r == VK_SUCCESS && out && *out && ci && vk_format_plane_count(ci->format) > 1, 0))
-            multiplanar_image_add(*out, vk_format_plane_count(ci->format));
+            multiplanar_image_add(dev, *out, vk_format_plane_count(ci->format));
         return r;
     }
     int last_mod = -1, idx = 0;
@@ -2665,7 +2697,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
         VkResult r = real_fn(dev, ci, NULL, out);
         if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
         else if (__builtin_expect(r == VK_SUCCESS && out && *out && vk_format_plane_count(ci->format) > 1, 0))
-            multiplanar_image_add(*out, vk_format_plane_count(ci->format));
+            multiplanar_image_add(dev, *out, vk_format_plane_count(ci->format));
         return r;
     }
     VkImageCreateInfo c = *ci;
@@ -2700,7 +2732,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateImage(VkDevice dev, const VkIma
     VkResult r = real_fn(dev, &c, NULL, out);
     if (__builtin_expect(r != VK_SUCCESS, 0) && out) *out = VK_NULL_HANDLE;
     else if (__builtin_expect(r == VK_SUCCESS && out && *out && vk_format_plane_count(ci->format) > 1, 0))
-        multiplanar_image_add(*out, vk_format_plane_count(ci->format));
+        multiplanar_image_add(dev, *out, vk_format_plane_count(ci->format));
     return r;
 }
 
@@ -6487,6 +6519,7 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
 {
     (void)a;
     if (!dev) return;
+    multiplanar_device_destroyed(dev);
     cpu_icd_device_destroyed(dev);
     dev_dispatch_forget(dev);
     ext_win32_device_destroyed(dev);

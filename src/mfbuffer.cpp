@@ -80,7 +80,6 @@ static_assert(sizeof(D3DLOCKED_RECT_) == (TT_64 ? 16 : 8));
 extern HRESULT tt_mf_create_video_sample(IMFSample_ **out);
 static WINAPI HRESULT tt_MFCreateDXSurfaceBuffer(const GUID *riid, tt::IUnknown *surface, BOOL bottom_up, IMFMediaBuffer_ **out);
 TT_GUID(IID_IDirect3DDeviceManager9_buf, 0xa0cade0f, 0x06d5, 0x4cf4, 0xa1, 0xc7, 0xf3, 0xcd, 0xd7, 0x25, 0xaa, 0x75);
-TT_GUID(IID_IDirectXVideoProcessorService_buf, 0xfc51a552, 0xd5e7, 0x11d9, 0xaf, 0x55, 0x00, 0x05, 0x4e, 0x43, 0xff, 0x02);
 struct IDirect3DDeviceManager9_buf : tt::IUnknown {
     virtual HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT token) = 0;
     virtual HRESULT WINAPI OpenDeviceHandle(HANDLE *handle) = 0;
@@ -89,9 +88,6 @@ struct IDirect3DDeviceManager9_buf : tt::IUnknown {
     virtual HRESULT WINAPI LockDevice(HANDLE handle, void **device, BOOL block) = 0;
     virtual HRESULT WINAPI UnlockDevice(HANDLE handle, BOOL save_state) = 0;
     virtual HRESULT WINAPI GetVideoService(HANDLE handle, const GUID &riid, void **service) = 0;
-};
-struct IDirectXVideoAccelerationService_buf : tt::IUnknown {
-    virtual HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT backbuffers, UINT fmt, UINT pool, DWORD usage, DWORD type, void **surfaces, HANDLE *shared) = 0;
 };
 struct IDirect3DSurface9_ : tt::IUnknown {
     virtual HRESULT WINAPI GetDevice(void **dev) = 0;
