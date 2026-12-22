@@ -360,7 +360,7 @@ bool write_file_raw(const char *path, const std::vector<BYTE> &data)
     return ok;
 }
 
-void ensure_color_dir_exists(std::string &out_dir)
+void ensure_color_dir_exists(std::string &out_dir, bool create = true)
 {
     char *c_root = tt_win_to_unix("C:\\");
     if (!c_root) return;
@@ -384,7 +384,7 @@ void ensure_color_dir_exists(std::string &out_dir)
                 } else close(dup_fd);
             }
             nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (nxt < 0 && errno == ENOENT) {
+            if (nxt < 0 && errno == ENOENT && create) {
                 if (mkdirat(cur, name.c_str(), 0755) == 0 || errno == EEXIST)
                     nxt = openat(cur, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             }
@@ -519,10 +519,10 @@ std::vector<BYTE> build_srgb_icc_profile(const double *xyz = nullptr, const doub
     return icc;
 }
 
-char *srgb_path(void)
+char *srgb_path(bool create_dirs = true)
 {
     std::string dir;
-    ensure_color_dir_exists(dir);
+    ensure_color_dir_exists(dir, create_dirs);
     if (dir.empty()) return nullptr;
     std::string p = dir + "/" SRGB_NAME;
     struct stat st;
@@ -3523,5 +3523,6 @@ TT_EXPORTS("mscms", mscms,
     { "DllCanUnloadNow", (void *)tt_mscms_DllCanUnloadNow })
 
 /* prefix_init (src/process_env.cpp): ensure C:\windows\system32\spool\drivers\color\sRGB Color Space Profile.icm
- * exists before any game opens it directly (AION 2); single stat() no-op once staged. */
-void tt_mscms_ensure_srgb_profile(void) { free(srgb_path()); }
+ * exists before any game opens it directly (AION 2); single stat() no-op once staged. Never recreates
+ * spool\drivers\color itself — tt_skeleton_prefix_init owns directory creation on fresh/upgraded prefixes. */
+void tt_mscms_ensure_srgb_profile(void) { free(srgb_path(false)); }

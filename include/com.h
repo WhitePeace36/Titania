@@ -92,6 +92,15 @@ struct IUnknown {
 template <class Derived, class I> class Com : public I {
     LONG refs_ = 1;
 public:
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
@@ -116,6 +125,18 @@ protected:
     }
 };
 
+/* Validate a possibly guest-provided controlling IUnknown and its vtable slot before calling under tt::AppCall. */
+inline bool com_outer_slot_ok(const tt::IUnknown *u, size_t slot)
+{
+    if (!u || !tt_mem_readable(u, sizeof(void *))) return false;
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, u, sizeof(void *));
+    if (!vtbl || !tt_mem_readable(vtbl, (slot + 1) * sizeof(void *))) return false;
+    const void *fn = nullptr;
+    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + slot * sizeof(void *), sizeof(void *));
+    return fn && tt_mem_readable(fn, 1);
+}
+
 /* Aggregatable COM base (CRTP — zero extra vtable slots, identical COM vtable layout to Com<Derived, I>).
  * Derived defines `HRESULT inner_qi(const GUID &iid, void **out)`. When aggregated (`outer_ != nullptr`),
  * the primary interface and any tear-offs delegating to it forward QI/AddRef/Release to `outer_`, while
@@ -127,12 +148,14 @@ template <class Derived, class I> class AggCom : public I {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
             if (!out) return E_POINTER;
-            if (iid == IID_IUnknown) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid) { *out = nullptr; return E_POINTER; }
+            if (*piid == IID_IUnknown) {
                 self_->inner_addref();
                 *out = static_cast<tt::IUnknown *>(this);
                 return S_OK;
             }
-            return static_cast<Derived *>(self_)->inner_qi(iid, out);
+            return static_cast<Derived *>(self_)->inner_qi(*piid, out);
         }
         ULONG WINAPI AddRef() override { return self_->inner_addref(); }
         ULONG WINAPI Release() override { return self_->inner_release(); }
@@ -154,18 +177,45 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (outer_) return outer_->QueryInterface(iid, out);
+        if (tt::IUnknown *o = outer_) {
+            if (!com_outer_slot_ok(o, 0)) {
+                if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+                return E_FAIL;
+            }
+            tt::AppCall app;
+            return o->QueryInterface(iid, out);
+        }
         return static_cast<Derived *>(this)->inner_qi(iid, out);
     }
-    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
-    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
+    ULONG WINAPI AddRef() override
+    {
+        if (tt::IUnknown *o = outer_) {
+            if (!com_outer_slot_ok(o, 1)) return 0;
+            tt::AppCall app;
+            return o->AddRef();
+        }
+        return inner_addref();
+    }
+    ULONG WINAPI Release() override
+    {
+        if (tt::IUnknown *o = outer_) {
+            if (!com_outer_slot_ok(o, 2)) return 0;
+            tt::AppCall app;
+            return o->Release();
+        }
+        return inner_release();
+    }
 protected:
     HRESULT qi(const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
     {
         if (!out) return E_POINTER;
-        bool match = (!outer_ && iid == IID_IUnknown);
-        for (const GUID *g : iids) match = match || iid == *g;
-        if (!match) { *out = nullptr; return E_NOINTERFACE; }
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_POINTER;
+        bool match = (!outer_ && *piid == IID_IUnknown);
+        for (const GUID *g : iids) match = match || *piid == *g;
+        if (!match) return E_NOINTERFACE;
+        if (outer_ && !com_outer_slot_ok(outer_, 1)) return E_FAIL;
         AddRef();
         *out = static_cast<I *>(this);
         return S_OK;
@@ -178,9 +228,11 @@ inline HRESULT finish_agg(T *obj, tt::IUnknown *outer, const GUID &iid, void **o
 {
     if (!out) { if (obj) obj->inner_release(); return E_POINTER; }
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { if (obj) obj->inner_release(); return E_POINTER; }
     if (!obj) return E_OUTOFMEMORY;
     if (outer) {
-        if (!(iid == IID_IUnknown)) {
+        if (!(*piid == IID_IUnknown)) {
             obj->inner_release();
             return E_NOINTERFACE;
         }
@@ -188,7 +240,7 @@ inline HRESULT finish_agg(T *obj, tt::IUnknown *outer, const GUID &iid, void **o
         *out = obj->inner_unknown();
         return S_OK;
     }
-    HRESULT hr = obj->QueryInterface(iid, out);
+    HRESULT hr = obj->QueryInterface(*piid, out);
     obj->Release();
     return hr;
 }
@@ -200,8 +252,20 @@ public:
     ComPtr() = default;
     explicit ComPtr(T *p) : p_(p) {}            /* adopts the reference */
     ComPtr(const ComPtr &o) : p_(o.p_) { if (p_) p_->AddRef(); }
-    ComPtr &operator=(const ComPtr &o) { if (o.p_) o.p_->AddRef(); if (p_) p_->Release(); p_ = o.p_; return *this; }
-    ~ComPtr() { if (p_) p_->Release(); }
+    ComPtr &operator=(const ComPtr &o)
+    {
+        if (o.p_) o.p_->AddRef();
+        T *old = p_;
+        p_ = o.p_;
+        if (old) old->Release();
+        return *this;
+    }
+    ~ComPtr()
+    {
+        T *old = p_;
+        p_ = nullptr;
+        if (old) old->Release();
+    }
     T *operator->() const { return p_; }
     T *get() const { return p_; }
     explicit operator bool() const { return p_ != nullptr; }

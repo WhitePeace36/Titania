@@ -8009,3 +8009,11 @@ src/ws2_32_sock.cpp            ^wave_az_ws2_1439\b
 src/ws2_32_ext.cpp             ^wave_az_ws2_1439\b
 src/ws2_32_ws1.cpp             ^wave_az_ws2_1439\b
 tests/test_wave_az_ws2_1439.c  ^wave_az_ws2_1439\b
+include/com.h                  ^(wave_ax_com_skel_1439|com_conformance_586|marshal)\b
+src/mscms.cpp                  ^(wave_ax_com_skel_1439|skeleton|wave_1125_bo4_uring_shlwapi_parity|gdi)\b
+src/process_env.cpp            ^(wave_ax_com_skel_1439|skeleton|services)\b
+src/services.cpp               ^(wave_ax_com_skel_1439|skeleton|services)\b
+src/util/service_profile.h     ^(wave_ax_com_skel_1439|test_wave_as_svc_prof_1439)\b
+src/kernel32_ext.cpp           ^wave_ax_com_skel_1439\b
+src/misc.cpp                   ^wave_ax_com_skel_1439\b
+tests/test_wave_ax_com_skel_1439.c ^wave_ax_com_skel_1439\b

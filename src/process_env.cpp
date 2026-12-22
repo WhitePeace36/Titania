@@ -1731,6 +1731,9 @@ static void prefix_init(void)
         char *rp = realpath(p, NULL);
         tt_prefix = rp ? rp : strdup(p);
     }
+    /* Internal service hosts (services.exe, svchost.exe) are spawned by a process that already ran
+     * prefix_init() on this prefix; skip redundant 7x parallel prefix population and cross-arch stub writes. */
+    if (getenv("TITANIA_SERVICE_LOCKFD")) return;
     bool fresh = true;   /* a new prefix: no registry and no VC++ runtime state yet (src/redist.cpp) */
     for (const char *f : { "system.reg", "user.reg", "registry.gen", "vcredist.state" }) {
         snprintf(buf, sizeof buf, "%s/%s", tt_prefix, f);

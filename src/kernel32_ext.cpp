@@ -12,6 +12,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/com_alloc.h"
+#include "util/service_profile.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -5008,40 +5009,6 @@ static bool userenv_token_ok(HANDLE token)
         tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return false;
 }
-/* Service-account profile root (S-1-5-18/19/20) from the token's TokenUser SID; false for interactive users. */
-static bool userenv_service_profile_root(HANDLE token, std::u16string *out)
-{
-    if (!token) return false;
-    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
-    static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
-    if (!gti) return false;
-    alignas(8) uint8_t buf[128] = {};
-    DWORD n = 0, saved = tt_get_last_error();
-    BOOL ok = gti(token, 1 /* TokenUser */, buf, sizeof buf, &n);
-    tt_set_last_error(saved);
-    if (!ok || n < sizeof(void *) + sizeof(DWORD)) return false;
-    struct TU_ { void *sid; DWORD attrs; };
-    struct SID_ { BYTE rev, sub_cnt, auth[6]; DWORD sub[1]; };
-    const TU_ *tu = (const TU_ *)buf;
-    uintptr_t base = (uintptr_t)buf, sp = (uintptr_t)tu->sid;
-    if (sp < base || sp - base > n || n - (sp - base) < 12u) return false;
-    const SID_ *sid = (const SID_ *)tu->sid;
-    static const BYTE nt_auth[6] = { 0, 0, 0, 0, 0, 5 };
-    if (sid->rev != 1 || sid->sub_cnt != 1 || memcmp(sid->auth, nt_auth, 6) != 0) return false;
-    const char16_t *tail = sid->sub[0] == 18u ? u"\\system32\\config\\systemprofile"
-                         : sid->sub[0] == 19u ? u"\\ServiceProfiles\\LocalService"
-                         : sid->sub[0] == 20u ? u"\\ServiceProfiles\\NetworkService"
-                         : nullptr;
-    if (!tail) return false;
-    typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
-    static void *gswd_slot_; gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
-    WCHAR windir[MAX_PATH] = {};
-    UINT wn = gswd ? gswd(windir, MAX_PATH) : 0;
-    std::u16string root = (wn && wn < MAX_PATH) ? std::u16string((const char16_t *)windir, wn) : std::u16string(u"C:\\windows");
-    while (root.size() > 3 && (root.back() == u'\\' || root.back() == u'/')) root.pop_back();
-    *out = root + tail;
-    return true;
-}
 /* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
@@ -5102,7 +5069,7 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     UINT wn = gswd ? gswd(windir, MAX_PATH) : 0;
     if (wn && wn < MAX_PATH) vars[u"SYSTEMROOT"] = { u"SystemRoot", std::u16string((const char16_t *)windir, wn) };
     std::u16string svc_prof;
-    if (userenv_service_profile_root(token, &svc_prof)) {
+    if (tt_service_profile_root_u16(token, &svc_prof)) {
         vars[u"USERPROFILE"]  = { u"USERPROFILE",  svc_prof };
         vars[u"APPDATA"]      = { u"APPDATA",      svc_prof + u"\\AppData\\Roaming" };
         vars[u"LOCALAPPDATA"] = { u"LOCALAPPDATA", svc_prof + u"\\AppData\\Local" };
@@ -5191,7 +5158,7 @@ static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size, HANDLE token
     WCHAR tmp[MAX_PATH];
     const WCHAR *src = tmp;
     DWORD n = 0;
-    if (userenv_service_profile_root(token, &svc_prof)) {
+    if (tt_service_profile_root_u16(token, &svc_prof)) {
         src = (const WCHAR *)svc_prof.c_str();
         n = (DWORD)svc_prof.size();
     } else {

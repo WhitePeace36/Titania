@@ -19,6 +19,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/random.h"
+#include "util/service_profile.h"
 #include <initializer_list>
 #include <algorithm>
 #include <unistd.h>
@@ -175,46 +176,12 @@ static bool shell_token_profile_root(HANDLE tok, char *out, size_t n)
         snprintf(out, n, "C:\\Users\\Default");
         return true;
     }
-    HANDLE qtok = tok ? tok : (HANDLE)(LONG_PTR)-6;
-    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
-    static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
-    if (!gti) return false;
-    alignas(8) uint8_t buf[128] = {};
-    DWORD ret_len = 0, saved = tt_get_last_error();
-    BOOL ok = gti(qtok, 1 /* TokenUser */, buf, sizeof buf, &ret_len);
-    tt_set_last_error(saved);
-    if (!ok || ret_len < sizeof(void *) + sizeof(DWORD)) return false;
-    struct TU_ { void *sid; DWORD attrs; };
-    struct SID_ { BYTE rev, sub_cnt, auth[6]; DWORD sub[1]; };
-    const TU_ *tu = (const TU_ *)buf;
-    uintptr_t base = (uintptr_t)buf, sp = (uintptr_t)tu->sid;
-    if (sp < base || sp - base > ret_len || ret_len - (sp - base) < 12u) return false;
-    const SID_ *sid = (const SID_ *)tu->sid;
-    static const BYTE nt_auth[6] = { 0, 0, 0, 0, 0, 5 };
-    if (sid->rev != 1 || sid->sub_cnt != 1 || memcmp(sid->auth, nt_auth, 6) != 0) return false;
-    const char *tail = sid->sub[0] == 18u ? "\\system32\\config\\systemprofile"
-                     : sid->sub[0] == 19u ? "\\ServiceProfiles\\LocalService"
-                     : sid->sub[0] == 20u ? "\\ServiceProfiles\\NetworkService"
-                     : nullptr;
-    if (!tail) return false;
-    typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
-    static void *gswd_slot_; gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
-    WCHAR wdir[MAX_PATH] = {};
-    UINT wn = gswd ? gswd(wdir, MAX_PATH) : 0;
-    char win_u8[MAX_PATH * 4] = "C:\\windows";
-    if (wn && wn < MAX_PATH) {
-        int un = tt_utf16_to_utf8(wdir, (int)wn, win_u8, sizeof win_u8);
-        if (un > 0 && (size_t)un < sizeof win_u8) win_u8[un] = 0;
-        else snprintf(win_u8, sizeof win_u8, "C:\\windows");
-    }
-    size_t wl = strlen(win_u8);
-    while (wl > 3 && (win_u8[wl - 1] == '\\' || win_u8[wl - 1] == '/')) win_u8[--wl] = 0;
-    snprintf(out, n, "%s%s", win_u8, tail);
-    return true;
+    return tt_service_profile_root_u8(tok ? tok : (HANDLE)(LONG_PTR)-6, out, n);
 }
 /* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
 /* def: the default location (SHGFP_TYPE_DEFAULT), not a redirection in User Shell Folders */
-static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *out_redirected = nullptr, HANDLE tok = nullptr)
+static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *out_redirected = nullptr,
+                        HANDLE tok = nullptr, const char *tok_prof_in = nullptr)
 {
     if (out_redirected) *out_redirected = false;
     /* a 32-bit program on 64-bit Windows (WOW64) gets the (x86) folders for the plain CSIDLs */
@@ -264,8 +231,10 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *
         { 0x38, "C:\\windows", "\\Resources" },                                     /* CSIDL_RESOURCES */
         { 0x3B, "LOCALAPPDATA", "\\Microsoft\\Windows\\Burn\\Burn" },                  /* CSIDL_CDBURN_AREA */
     };
-    char tok_prof[MAX_PATH * 4] = {};
-    bool has_tok_prof = shell_token_profile_root(tok, tok_prof, sizeof tok_prof);
+    char tok_prof_buf[MAX_PATH * 4] = {};
+    const char *tok_prof = tok_prof_in;
+    bool has_tok_prof = tok_prof ? (*tok_prof != 0) : shell_token_profile_root(tok, tok_prof_buf, sizeof tok_prof_buf);
+    if (!tok_prof && has_tok_prof) tok_prof = tok_prof_buf;
     for (const auto &e : map) {
         if (e.id != (csidl & 0xFF)) continue;
         bool common = false;
@@ -550,7 +519,7 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
          * programs on 64-bit Windows: return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
         if (sizeof(void *) == 4 && k.x64_only) return (LONG)0x80070002u;
         if (k.reg && !has_tok_prof && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
-        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p, false, nullptr, tok);
+        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p, false, nullptr, tok, has_tok_prof ? tok_prof : "");
         else if (!strncmp(k.path, "USERPROFILE", 11)) {
             if (has_tok_prof) { snprintf(p, sizeof p, "%s%s", tok_prof, k.path + 11); found = true; }
             else { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }
@@ -1304,8 +1273,10 @@ public:
         if (cls_->create_agg) {
             if (!out) return E_POINTER;
             *out = nullptr;
-            if (outer && !(iid == IID_IUnknown)) return E_NOINTERFACE;
-            return cls_->create_agg(outer, iid, out);
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid) return E_POINTER;
+            if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+            return cls_->create_agg(outer, *piid, out);
         }
         if (out) *out = nullptr;
         if (outer) return CLASS_E_NOAGGREGATION;
