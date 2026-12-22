@@ -183,7 +183,7 @@ bool cups_server_reachable(const cups_api *c)
     if (fd < 0) return false;
     int rc = connect(fd, (struct sockaddr *)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1));
     bool ok = (rc == 0);
-    if (rc < 0 && (errno == EINPROGRESS || errno == EAGAIN)) {
+    if (rc < 0 && (errno == EINPROGRESS || errno == EAGAIN || errno == EINTR)) {
         if (tt_poll_fd_eintr(fd, POLLOUT, 150) > 0) {
             int err = 0; socklen_t el = sizeof(err);
             ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
@@ -756,19 +756,24 @@ static bool cups_submit(tt_print_job *j)
             void *dinfo = http ? c->CopyDestInfo(http, dest) : nullptr;
             int job_id = 0;
             bool ok = false;
-            if (http && dinfo &&
-                c->CreateDestJob(http, dest, dinfo, &job_id, title.c_str(), (int)opts.size(), opts.data()) <= 0x00ff) {
-                const char *fmt = is_pdf ? "application/pdf" : "application/vnd.cups-raw";
-                if (c->StartDestDocument(http, dest, dinfo, job_id, title.c_str(), fmt, (int)opts.size(), opts.data(), 1) == 100 /* HTTP_STATUS_CONTINUE */) {
-                    ok = (lseek(j->spool_fd, 0, SEEK_SET) == 0);
-                    char buf[16384];
-                    while (ok) {
-                        ssize_t r = read(j->spool_fd, buf, sizeof(buf));
-                        if (r < 0 && errno == EINTR) continue;
-                        if (r <= 0) { if (r < 0) ok = false; break; }
-                        if (c->WriteRequestData(http, buf, (size_t)r) != 100 /* HTTP_STATUS_CONTINUE */) ok = false;
+            if (http && dinfo) {
+                int cst = c->CreateDestJob(http, dest, dinfo, &job_id, title.c_str(), (int)opts.size(), opts.data());
+                if ((unsigned)cst <= 0x00ffu && job_id > 0) {
+                    const char *fmt = is_pdf ? "application/pdf" : "application/vnd.cups-raw";
+                    if (c->StartDestDocument(http, dest, dinfo, job_id, title.c_str(), fmt, (int)opts.size(), opts.data(), 1) == 100 /* HTTP_STATUS_CONTINUE */) {
+                        ok = (lseek(j->spool_fd, 0, SEEK_SET) == 0);
+                        char buf[16384];
+                        while (ok) {
+                            ssize_t r = read(j->spool_fd, buf, sizeof(buf));
+                            if (r < 0 && errno == EINTR) continue;
+                            if (r <= 0) { if (r < 0) ok = false; break; }
+                            if (c->WriteRequestData(http, buf, (size_t)r) != 100 /* HTTP_STATUS_CONTINUE */) ok = false;
+                        }
+                        if (ok) {
+                            int fst = c->FinishDestDocument(http, dest, dinfo);
+                            if ((unsigned)fst > 0x00ffu) ok = false;
+                        }
                     }
-                    if (ok && c->FinishDestDocument(http, dest, dinfo) > 0x00ff) ok = false;
                 }
             }
             if (dinfo) c->FreeDestInfo(dinfo);
@@ -905,7 +910,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
         dp = &def_copy;
         if (dp->pDatatype) {
             size_t dlen = 0;
-            bool ok = wide ? tt_safe_wcsnlen((const WCHAR *)dp->pDatatype, 32768, &dlen)
+            bool ok = wide ? tt_safe_cwcsnlen((const WCHAR *)dp->pDatatype, 32768, &dlen)
                            : tt_safe_cstrnlen((const char *)dp->pDatatype, 32768, &dlen);
             if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         }
@@ -944,7 +949,7 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
 static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return open_printer(name, h, (const printer_defaults_ *)def, true);
 }
 static WINAPI BOOL tt_OpenPrinterA(LPSTR name, HANDLE *h, void *def)
@@ -1092,7 +1097,7 @@ static BOOL enum_printers(DWORD flags, const WCHAR *name, DWORD level, void *buf
 static WINAPI BOOL tt_EnumPrintersW(DWORD flags, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_printers(flags, name, level, buf, cb, needed, returned, true);
 }
 static WINAPI BOOL tt_EnumPrintersA(DWORD flags, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed, DWORD *returned)
@@ -1284,7 +1289,7 @@ static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *b
 static WINAPI BOOL tt_GetPrinterDriverW(HANDLE h, LPWSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
 {
     size_t nlen = 0;
-    if (env && !tt_safe_wcsnlen(env, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return FALSE; }
+    if (env && !tt_safe_cwcsnlen(env, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return FALSE; }
     return get_printer_driver(h, env, level, buf, cb, needed, true);
 }
 static WINAPI BOOL tt_GetPrinterDriverA(HANDLE h, LPSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
@@ -1326,7 +1331,7 @@ static WINAPI BOOL tt_GetDefaultPrinterA(LPSTR buf, DWORD *size)
 static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_printer_desc p;
     if (!name || !*name) {
         auto ps = tt_printers();
@@ -1392,7 +1397,7 @@ static LONG document_properties(HWND owner, HANDLE hp, const WCHAR *device, void
 static WINAPI LONG tt_DocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in, DWORD mode)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     return document_properties(w, h, name, out, in, mode, true);
 }
 static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *out, void *in, DWORD mode)
@@ -1405,7 +1410,7 @@ static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *ou
 static WINAPI LONG tt_AdvancedDocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return document_properties(w, h, name, out, in, DM_IN_PROMPT | DM_OUT_BUFFER | (in ? DM_IN_BUFFER : 0), true) == 1 ? 1 : 0;
 }
 /* Windows: dmSize covers dmFields and every field dmFields flags, dmSize + dmDriverExtra fits in 'size' */
@@ -1504,8 +1509,8 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
 static WINAPI int tt_DeviceCapabilitiesW(LPCWSTR device, LPCWSTR port, WORD cap, LPWSTR out, const void *dm)
 {
     size_t nlen = 0;
-    if (device && !tt_safe_wcsnlen(device, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-    if (port && !tt_safe_wcsnlen(port, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (device && !tt_safe_cwcsnlen(device, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (port && !tt_safe_cwcsnlen(port, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     return device_caps(device, cap, out, dm, true);
 }
 static WINAPI int tt_DeviceCapabilitiesA(LPCSTR device, LPCSTR port, WORD cap, LPSTR out, const void *dm)
@@ -1581,7 +1586,7 @@ static BOOL get_form(HANDLE hp, const WCHAR *name, DWORD level, void *buf, DWORD
 static WINAPI BOOL tt_GetFormW(HANDLE h, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
 {
     size_t nlen = 0;
-    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (name && !tt_safe_cwcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return get_form(h, name, level, buf, cb, needed, true);
 }
 static WINAPI BOOL tt_GetFormA(HANDLE h, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
@@ -1609,7 +1614,7 @@ static DWORD start_doc_printer(HANDLE hp, DWORD level, const doc_info_1 *di, boo
         if (!p) { out.clear(); return true; }
         size_t n = 0;
         if (wide) {
-            if (!tt_safe_wcsnlen((const WCHAR *)p, 32768, &n)) return false;
+            if (!tt_safe_cwcsnlen((const WCHAR *)p, 32768, &n)) return false;
             out.assign((const WCHAR *)p, n);
         } else {
             if (!tt_safe_cstrnlen((const char *)p, 32768, &n)) return false;

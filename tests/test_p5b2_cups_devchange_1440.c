@@ -220,6 +220,47 @@ static void test_winspool_and_pdf(void)
     CHECK(!EnumJobsW(h, 0, 10, 1, (LPBYTE)noacc, 256, &need, &ret), "EnumJobsW bad buf");
     CHECK(!GetJobW(h, 1, 1, (LPBYTE)noacc, 256, &need), "GetJobW bad buf");
 
+    /* 4b. Unterminated 32768-WCHAR string before guard page (must reject cleanly, never over-read) */
+    BYTE *guard_buf = (BYTE *)VirtualAlloc(NULL, 65536 + 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(guard_buf != NULL, "VirtualAlloc unterminated guard buffer");
+    if (guard_buf) {
+        DWORD oldp = 0;
+        WCHAR *unterm = (WCHAR *)guard_buf;
+        for (int i = 0; i < 32768; i++) unterm[i] = L'A';
+        CHECK(VirtualProtect(guard_buf + 65536, 4096, PAGE_NOACCESS, &oldp), "protect guard page");
+        CHECK(!OpenPrinterW(unterm, &bad_h, NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "OpenPrinterW unterminated 32768W");
+        CHECK(!EnumPrintersW(PRINTER_ENUM_LOCAL, unterm, 2, NULL, 0, &need, &ret) && GetLastError() == ERROR_INVALID_PARAMETER, "EnumPrintersW unterminated 32768W");
+        CHECK(!GetPrinterDriverW(h, unterm, 2, NULL, 0, &need) && GetLastError() == ERROR_INVALID_ENVIRONMENT, "GetPrinterDriverW unterminated 32768W");
+        CHECK(!SetDefaultPrinterW(unterm) && GetLastError() == ERROR_INVALID_PARAMETER, "SetDefaultPrinterW unterminated 32768W");
+        CHECK(DocumentPropertiesW(NULL, NULL, unterm, NULL, NULL, 0) < 0 && GetLastError() == ERROR_INVALID_PARAMETER, "DocumentPropertiesW unterminated 32768W");
+        CHECK(DeviceCapabilitiesW(unterm, NULL, DC_PAPERS, NULL, NULL) == -1 && GetLastError() == ERROR_INVALID_PARAMETER, "DeviceCapabilitiesW unterminated 32768W");
+        CHECK(!GetFormW(h, unterm, 1, NULL, 0, &need) && GetLastError() == ERROR_INVALID_PARAMETER, "GetFormW unterminated 32768W");
+        VirtualFree(guard_buf, 0, MEM_RELEASE);
+    }
+
+    /* 4c. SeekPrinter with bad new_ptr must fail without mutating file offset */
+    typedef BOOL (WINAPI *seek_printer_fn)(HANDLE, LARGE_INTEGER, PLARGE_INTEGER, DWORD, BOOL);
+    HMODULE hws = GetModuleHandleW(L"winspool.drv");
+    if (!hws) hws = LoadLibraryW(L"winspool.drv");
+    seek_printer_fn pSeek = hws ? (seek_printer_fn)GetProcAddress(hws, "SeekPrinter") : NULL;
+    if (pSeek) {
+        WCHAR seek_path[MAX_PATH] = { 0 };
+        wsprintfW(seek_path, L"%lsp5b2_seek_1440.bin", tmp);
+        DeleteFileW(seek_path);
+        DOC_INFO_1W sdi = { (LPWSTR)L"seek test", seek_path, (LPWSTR)L"RAW" };
+        CHECK(StartDocPrinterW(h, 1, (LPBYTE)&sdi) > 0, "StartDocPrinterW seek test");
+        CHECK(WritePrinter(h, (LPVOID)"0123456789", 10, &written) && written == 10, "WritePrinter seek test");
+        LARGE_INTEGER d2 = { { 2, 0 } }, d7 = { { 7, 0 } }, d0 = { { 0, 0 } }, pos = { { 0, 0 } };
+        CHECK(pSeek(h, d2, &pos, FILE_BEGIN, FALSE) && pos.QuadPart == 2, "SeekPrinter to 2");
+        CHECK(!pSeek(h, d7, (PLARGE_INTEGER)noacc, FILE_BEGIN, FALSE) && GetLastError() == ERROR_INVALID_USER_BUFFER,
+              "SeekPrinter bad new_ptr fails");
+        pos.QuadPart = -1;
+        CHECK(pSeek(h, d0, &pos, FILE_CURRENT, FALSE) && pos.QuadPart == 2,
+              "SeekPrinter bad new_ptr preserved file offset (got %lld)", (long long)pos.QuadPart);
+        CHECK(AbortPrinter(h), "AbortPrinter seek test");
+        DeleteFileW(seek_path);
+    }
+
     CHECK(ClosePrinter(h), "ClosePrinter");
     VirtualFree(noacc, 0, MEM_RELEASE);
 }
@@ -373,13 +414,23 @@ static void test_devnotify_and_hotplug(void)
     CHECK(!UnregisterDeviceNotification((HDEVNOTIFY)(ULONG_PTR)0xdeadbeef) &&
           GetLastError() == ERROR_SERVICE_SPECIFIC_ERROR, "unregister faulting ptr");
 
-    /* Window destruction automatically cleans up forgotten notifications */
+    /* Window destruction automatically cleans up forgotten notifications + no handle ABA */
     HWND hwnd_tmp = CreateWindowExW(0, wc.lpszClassName, L"TempDestroy", 0,
                                     0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
     HDEVNOTIFY h_tmp = RegisterDeviceNotificationW(hwnd_tmp, &dbv, DEVICE_NOTIFY_WINDOW_HANDLE);
     CHECK(hwnd_tmp && h_tmp, "temp window + registration");
     CHECK(DestroyWindow(hwnd_tmp), "DestroyWindow temp");
-    CHECK(!UnregisterDeviceNotification(h_tmp), "notification auto-cleaned on DestroyWindow");
+    HDEVNOTIFY fresh[16] = { 0 };
+    for (int i = 0; i < 16; i++) {
+        fresh[i] = RegisterDeviceNotificationW(hwnd_top, &dbv, DEVICE_NOTIFY_WINDOW_HANDLE);
+        CHECK(fresh[i] != NULL && fresh[i] != h_tmp, "fresh handle %d distinct from destroyed handle (no ABA)", i);
+    }
+    SetLastError(0);
+    CHECK(!UnregisterDeviceNotification(h_tmp) && GetLastError() == ERROR_INVALID_HANDLE,
+          "stale destroyed-window handle fails with ERROR_INVALID_HANDLE without touching live handles");
+    for (int i = 0; i < 16; i++) {
+        CHECK(UnregisterDeviceNotification(fresh[i]), "live handle %d unaffected by stale unregister", i);
+    }
 
     /* 2. End-to-end mountinfo diff -> WM_DEVICECHANGE (DBT_DEVICEARRIVAL / DBT_DEVICEREMOVECOMPLETE + DBT_DEVNODES_CHANGED) */
     typedef BOOL (WINAPI *test_mount_fn)(const char *);
@@ -423,17 +474,47 @@ static void test_devnotify_and_hotplug(void)
         CHECK(top_log.arrivals == 2 && (top_log.last_arrival_flags & DBTF_MEDIA) != 0,
               "optical DBT_DEVICEARRIVAL has DBTF_MEDIA (cnt=%d flags=0x%x)",
               top_log.arrivals, top_log.last_arrival_flags);
+        DWORD cd_mask = top_log.last_arrival_mask & ~usb_mask;
+        CHECK(cd_mask != 0, "optical got distinct drive bitmask (0x%lx)", cd_mask);
 
-        /* Unmount USB + optical -> DBT_DEVICEREMOVECOMPLETE */
+        /* Multi-registration merge on one HWND + per-flag class isolation on simultaneous unmount */
+        struct DevChangeLog usb_only_log = { 0 }, multi_reg_log = { 0 };
+        HWND hwnd_usb_only = CreateWindowExW(0, wc.lpszClassName, L"UsbOnly", 0,
+                                             0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+        HWND hwnd_multi = CreateWindowExW(0, wc.lpszClassName, L"MultiReg", 0,
+                                          0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+        SetWindowLongPtrW(hwnd_usb_only, GWLP_USERDATA, (LONG_PTR)&usb_only_log);
+        SetWindowLongPtrW(hwnd_multi, GWLP_USERDATA, (LONG_PTR)&multi_reg_log);
+        DEV_BROADCAST_VOLUME dbv_usb = { sizeof(dbv_usb), DBT_DEVTYP_VOLUME, 0, usb_mask, 0 };
+        DEV_BROADCAST_VOLUME dbv_cd = { sizeof(dbv_cd), DBT_DEVTYP_VOLUME, 0, cd_mask, 0 };
+        DEV_BROADCAST_VOLUME dbv_dummy = { sizeof(dbv_dummy), DBT_DEVTYP_VOLUME, 0, (1u << 24), 0 };
+        HDEVNOTIFY h_uonly = RegisterDeviceNotificationW(hwnd_usb_only, &dbv_usb, DEVICE_NOTIFY_WINDOW_HANDLE);
+        HDEVNOTIFY h_m1 = RegisterDeviceNotificationW(hwnd_multi, &dbv_dummy, DEVICE_NOTIFY_WINDOW_HANDLE);
+        HDEVNOTIFY h_m2 = RegisterDeviceNotificationW(hwnd_multi, &dbv_cd, DEVICE_NOTIFY_WINDOW_HANDLE);
+        CHECK(h_uonly && h_m1 && h_m2, "multi-reg & usb-only volume registrations");
+
+        /* Unmount USB (flags=0) + optical (flags=DBTF_MEDIA) simultaneously */
         CHECK(write_text_file(mi_w, "20 1 8:1 / / rw,relatime - ext4 /dev/nvme0n1p1 rw\n"), "write removal mountinfo");
         CHECK(pTestMount(mi_unix), "trigger removal");
         pump_messages();
-        CHECK(top_log.removals == 1 && (top_log.last_removal_mask & usb_mask) == usb_mask,
-              "top-level received DBT_DEVICEREMOVECOMPLETE (cnt=%d mask=0x%lx expected_bit=0x%lx)",
-              top_log.removals, top_log.last_removal_mask, usb_mask);
-        CHECK(msg_all_log.removals == 1 && (msg_all_log.last_removal_mask & usb_mask) == usb_mask,
-              "HWND_MESSAGE volume listener received removal");
+        CHECK(top_log.removals == 2 && (top_log.last_removal_mask & (usb_mask | cd_mask)) == (usb_mask | cd_mask),
+              "top-level received separate DBT_DEVICEREMOVECOMPLETE per flag class (cnt=%d mask=0x%lx)",
+              top_log.removals, top_log.last_removal_mask);
+        CHECK(msg_all_log.removals == 2 && (msg_all_log.last_removal_mask & usb_mask) == usb_mask,
+              "HWND_MESSAGE volume listener received both removals");
+        CHECK(usb_only_log.removals == 1 && usb_only_log.last_removal_mask == usb_mask && usb_only_log.last_removal_flags == 0,
+              "USB-only listener got flags=0 without DBTF_MEDIA bleed (cnt=%d mask=0x%lx flags=0x%x)",
+              usb_only_log.removals, usb_only_log.last_removal_mask, usb_only_log.last_removal_flags);
+        CHECK(multi_reg_log.removals == 1 && multi_reg_log.last_removal_mask == cd_mask &&
+              (multi_reg_log.last_removal_flags & DBTF_MEDIA) != 0,
+              "2nd DBT_DEVTYP_VOLUME registration on same HWND received optical removal (cnt=%d mask=0x%lx flags=0x%x)",
+              multi_reg_log.removals, multi_reg_log.last_removal_mask, multi_reg_log.last_removal_flags);
         CHECK(msg_mismatch_log.removals == 0, "non-matching unitmask listener got 0 removals");
+
+        CHECK(UnregisterDeviceNotification(h_uonly) && UnregisterDeviceNotification(h_m1) && UnregisterDeviceNotification(h_m2),
+              "unregister usb-only & multi-reg");
+        DestroyWindow(hwnd_multi);
+        DestroyWindow(hwnd_usb_only);
 
         pTestMount(NULL);
         DeleteFileW(mi_w);

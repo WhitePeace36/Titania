@@ -1875,15 +1875,15 @@ static WINAPI BOOL tt_ReadPrinter(HANDLE hp, void *buf, DWORD cb, DWORD *read_ou
 static WINAPI BOOL tt_SeekPrinter(HANDLE hp, int64_t dist, int64_t *new_ptr, DWORD method, BOOL bWrite)
 {
     (void)bWrite;
-    int64_t pos = 0;
-    if (!tt_ws_seek_handle(hp, dist, &pos, method)) return FALSE;
     if (new_ptr) {
         NTSTATUS st = 0;
         if (!tt_probe_write_range(new_ptr, sizeof(int64_t), &st)) {
             tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
         }
-        *new_ptr = pos;
     }
+    int64_t pos = 0;
+    if (!tt_ws_seek_handle(hp, dist, &pos, method)) return FALSE;
+    if (new_ptr) *new_ptr = pos;
     return TRUE;
 }
 
