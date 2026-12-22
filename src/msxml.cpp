@@ -1113,7 +1113,7 @@ template <class I> struct NodeImpl : I {
     __attribute__((always_inline)) NodeDocLock msx_acquire_lock() { return NodeDocLock(unk, doc_self_); }
     virtual bool supports(const GUID &iid) = 0;
     virtual bool qi_extra(const GUID &, void **) { return false; }
-    virtual void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **drop_doc, std::vector<IUnknown *> *drop_extra);
+    virtual void destroy(std::vector<SiteBox *> *drop_boxes, IUnknown **drop_schemas, IUnknown **drop_doc, std::vector<IUnknown *> *drop_extra);
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1180,20 +1180,20 @@ template <class I> struct NodeImpl : I {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
         ULONG ret = (ULONG)(r + (typed ? 1 : 0));
         if (!r) {
-            SiteBox *drop_site = nullptr;
+            std::vector<SiteBox *> drop_boxes;
             IUnknown *drop_schemas = nullptr;
             IUnknown *drop_doc = nullptr;
             std::vector<IUnknown *> drop_extra;
             if (unk) {
                 NodeDocLock lock_(unk, nullptr);
                 if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
-                    destroy(&drop_site, &drop_schemas, &drop_doc, &drop_extra);
+                    destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
             } else {
                 PolicyScope policy_(&no_loads);
                 if (__atomic_load_n(&refs, __ATOMIC_ACQUIRE) == 0)
-                    destroy(&drop_site, &drop_schemas, &drop_doc, &drop_extra);
+                    destroy(&drop_boxes, &drop_schemas, &drop_doc, &drop_extra);
             }
-            if (drop_site) drop_site->unpin();
+            for (SiteBox *b : drop_boxes) if (b) b->unpin();
             if (drop_schemas) drop_schemas->Release();
             if (drop_doc) drop_doc->Release();
             for (IUnknown *u : drop_extra) if (u) { tt::AppCall app; u->Release(); }
@@ -1617,11 +1617,11 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     IUnknown *onready_cb = nullptr;
     IUnknown *ondata_cb = nullptr;
     IUnknown *ontransform_cb = nullptr;
-    IUnknown *cur_moniker = nullptr;
+    SiteBox *cur_moniker = nullptr;
     SiteBox *site = nullptr;      /* IObjectWithSite site (pinned atomically, never released under msx_lock) */
     DWORD safety_opts = 0;
     DWORD cp_next_cookie = 1;
-    struct CpSink { GUID iid; DWORD cookie; IUnknown *unk; };
+    struct CpSink { GUID iid; DWORD cookie; SiteBox *box; };
     std::vector<CpSink> cp_sinks;
     std::vector<std::pair<bool, std::string>> dtd_order; /* true=notation, false=entity */
 
@@ -1663,42 +1663,43 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             HRESULT qhr;
             { tt::AppCall app; qhr = pUnkSink->QueryInterface(iid, (void **)&sink); }
             if (qhr < 0 || !sink || !probe_com_slots3(sink)) return (HRESULT)0x80040202 /* CONNECT_E_CANNOTCONNECT */;
+            SiteBox *box = new (std::nothrow) SiteBox(sink);
+            if (!box) { { tt::AppCall app; sink->Release(); } return E_OUTOFMEMORY; }
             DWORD ck = 0;
             {
                 LOCK;
                 ck = owner->cp_next_cookie++;
-                owner->cp_sinks.push_back({ iid, ck, sink });
+                owner->cp_sinks.push_back({ iid, ck, box });
             }
             *pdwCookie = ck;
             return S_OK;
         }
         HRESULT WINAPI Unadvise(DWORD dwCookie) override
         {
-            IUnknown *drop = nullptr;
+            SiteBox *drop = nullptr;
             {
                 LOCK;
                 for (auto it = owner->cp_sinks.begin(); it != owner->cp_sinks.end(); ++it) {
                     if (it->cookie == dwCookie && same(it->iid, iid)) {
-                        drop = it->unk;
+                        drop = it->box;
                         owner->cp_sinks.erase(it);
                         break;
                     }
                 }
             }
             if (!drop) return (HRESULT)0x80040200 /* CONNECT_E_NOCONNECTION */;
-            { tt::AppCall app; drop->Release(); }
+            drop->unpin();
             return S_OK;
         }
         struct EnumConnImpl final : IEnumConnections_ {
+            struct Entry { SiteBox *box; DWORD cookie; };
             LONG refs = 1;
-            std::vector<CONNECTDATA_> items;
+            std::vector<Entry> items;
             size_t pos = 0;
-            explicit EnumConnImpl(std::vector<CONNECTDATA_> v, size_t p = 0) : items(std::move(v)), pos(p) {}
+            explicit EnumConnImpl(std::vector<Entry> v, size_t p = 0) : items(std::move(v)), pos(p) {}
             ~EnumConnImpl()
             {
-                for (auto &cd : items) {
-                    if (cd.pUnk && probe_com_slots3(cd.pUnk)) { tt::AppCall app; cd.pUnk->Release(); }
-                }
+                for (auto &e : items) if (e.box) e.box->unpin();
             }
             HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override
             {
@@ -1717,9 +1718,10 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 if (celt && (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_)))) return E_POINTER;
                 ULONG n = 0;
                 while (n < celt && pos < items.size()) {
-                    CONNECTDATA_ cd = items[pos++];
-                    if (cd.pUnk && probe_com_slots3(cd.pUnk)) { tt::AppCall app; cd.pUnk->AddRef(); }
-                    rgcd[n++] = cd;
+                    const Entry &en = items[pos++];
+                    IUnknown *u = en.box ? en.box->p : nullptr;
+                    if (u && probe_com_slots3(u)) { tt::AppCall app; u->AddRef(); }
+                    rgcd[n++] = { u, en.cookie };
                 }
                 if (fetched) *fetched = n;
                 return n == celt ? S_OK : S_FALSE;
@@ -1734,12 +1736,14 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             HRESULT WINAPI Clone(IEnumConnections_ **pp) override
             {
                 if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-                std::vector<CONNECTDATA_> cp = items;
-                for (auto &cd : cp) {
-                    if (cd.pUnk && probe_com_slots3(cd.pUnk)) { tt::AppCall app; cd.pUnk->AddRef(); }
-                }
+                *pp = nullptr;
+                std::vector<Entry> cp = items;
+                for (auto &en : cp) if (en.box) en.box->pin();
                 auto *e = new (std::nothrow) EnumConnImpl(std::move(cp), pos);
-                if (!e) { *pp = nullptr; return E_OUTOFMEMORY; }
+                if (!e) {
+                    for (auto &en : cp) if (en.box) en.box->unpin();
+                    return E_OUTOFMEMORY;
+                }
                 *pp = e;
                 return S_OK;
             }
@@ -1748,18 +1752,21 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             *ppEnum = nullptr;
-            std::vector<CONNECTDATA_> snap;
+            std::vector<EnumConnImpl::Entry> snap;
             {
                 LOCK;
                 for (const auto &s : owner->cp_sinks) {
-                    if (same(s.iid, iid)) snap.push_back({ s.unk, s.cookie });
+                    if (same(s.iid, iid) && s.box) {
+                        s.box->pin();
+                        snap.push_back({ s.box, s.cookie });
+                    }
                 }
             }
-            for (auto &cd : snap) {
-                if (cd.pUnk && probe_com_slots3(cd.pUnk)) { tt::AppCall app; cd.pUnk->AddRef(); }
-            }
             auto *e = new (std::nothrow) EnumConnImpl(std::move(snap));
-            if (!e) return E_OUTOFMEMORY;
+            if (!e) {
+                for (auto &en : snap) if (en.box) en.box->unpin();
+                return E_OUTOFMEMORY;
+            }
             *ppEnum = static_cast<IEnumConnections_ *>(e);
             return S_OK;
         }
@@ -2089,24 +2096,45 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         {
             if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return E_POINTER;
             if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return E_POINTER;
+            if (pcbRead) *pcbRead = 0;
+            if (pcbWritten) *pcbWritten = 0;
             if (!pstm || !tt_probe_com_iface(pstm, 5, true)) return (HRESULT)0x80030009L; /* STG_E_INVALIDPOINTER */
-            std::string chunk;
-            {
-                LOCK;
-                if (writing) return E_FAIL;
-                ensure_snap_locked();
-                size_t avail = pos < buf.size() ? buf.size() - pos : 0;
-                size_t take = cb < (uint64_t)avail ? (size_t)cb : avail;
-                if (take) { chunk.assign(buf.data() + pos, take); pos += take; }
-            }
-            ULONG wr = 0;
+            AddRef();
+            tt::ComPtr<DocStream> pin(this);
+            constexpr size_t CHUNK = 65536;
+            std::vector<char> tmp(CHUNK);
+            uint64_t total_rd = 0, total_wr = 0;
             HRESULT hr = S_OK;
-            if (!chunk.empty()) {
-                tt::AppCall app;
-                hr = pstm->Write(chunk.data(), (ULONG)chunk.size(), &wr);
+            while (total_rd < cb) {
+                size_t take = 0;
+                {
+                    LOCK;
+                    if (writing) { hr = E_FAIL; break; }
+                    ensure_snap_locked();
+                    size_t avail = pos < buf.size() ? buf.size() - pos : 0;
+                    uint64_t want = cb - total_rd;
+                    take = want < (uint64_t)avail ? (size_t)want : avail;
+                    if (take > CHUNK) take = CHUNK;
+                    if (take) { memcpy(tmp.data(), buf.data() + pos, take); pos += take; }
+                }
+                if (!take) break;
+                total_rd += take;
+                size_t off = 0;
+                while (off < take) {
+                    ULONG wr = 0;
+                    {
+                        tt::AppCall app;
+                        hr = pstm->Write(tmp.data() + off, (ULONG)(take - off), &wr);
+                    }
+                    if (wr > (ULONG)(take - off)) wr = (ULONG)(take - off);
+                    total_wr += wr;
+                    off += wr;
+                    if (hr < 0 || wr == 0) break;
+                }
+                if (hr < 0 || off < take) break;
             }
-            if (pcbRead) *pcbRead = (uint64_t)chunk.size();
-            if (pcbWritten) *pcbWritten = (uint64_t)wr;
+            if (pcbRead) *pcbRead = total_rd;
+            if (pcbWritten) *pcbWritten = total_wr;
             return hr;
         }
         HRESULT WINAPI Commit(DWORD) override { return S_OK; }
@@ -2150,9 +2178,23 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         ULONG WINAPI Release() override { return owner->Release(); }
         HRESULT WINAPI GetClassID(GUID *cid) override { return owner->persist_to.GetClassID(cid); }
         HRESULT WINAPI IsDirty() override { return owner->persist_to.IsDirty(); }
+        void set_moniker(IUnknown *pimk)
+        {
+            SiteBox *nb = nullptr;
+            if (pimk && probe_com_slots3(pimk)) {
+                { tt::AppCall app; pimk->AddRef(); }
+                nb = new (std::nothrow) SiteBox(pimk);
+                if (!nb) { tt::AppCall app; pimk->Release(); }
+            }
+            SiteBox *old = nullptr;
+            { LOCK; old = owner->cur_moniker; owner->cur_moniker = nb; }
+            if (old) old->unpin();
+        }
         HRESULT WINAPI Load(BOOL, IUnknown *pimk, IUnknown *pibc, DWORD) override
         {
             if (!pimk || !tt_probe_com_iface(pimk, 10, true)) return E_INVALIDARG;
+            owner->AddRef();
+            tt::ComPtr<Document> pin(owner);
             IUnknown *stm = nullptr;
             HRESULT hr;
             {
@@ -2162,27 +2204,24 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             if (hr < 0 || !stm) return hr < 0 ? hr : E_FAIL;
             hr = owner->persist_to.Load(stm);
             if (probe_com_slots3(stm)) { tt::AppCall app; stm->Release(); }
-            if (hr >= 0) {
-                { tt::AppCall app; pimk->AddRef(); }
-                IUnknown *old = nullptr;
-                { LOCK; old = owner->cur_moniker; owner->cur_moniker = pimk; }
-                if (old && probe_com_slots3(old)) { tt::AppCall app; old->Release(); }
-            }
+            if (hr >= 0) set_moniker(pimk);
             return hr;
         }
         HRESULT WINAPI Save(IUnknown *pimk, IUnknown *pibc, BOOL fRemember) override
         {
+            owner->AddRef();
+            tt::ComPtr<Document> pin(owner);
+            SiteBox *held = nullptr;
             IUnknown *mk = pimk;
-            bool addrefed = false;
             if (!mk) {
                 LOCK;
-                mk = owner->cur_moniker;
-                if (mk && probe_com_slots3(mk)) addrefed = true;
+                held = owner->cur_moniker;
+                if (held) held->pin();
             }
+            if (held) mk = held->p;
             if (!mk) return E_INVALIDARG;
-            if (addrefed) { tt::AppCall app; mk->AddRef(); }
             if (!tt_probe_com_iface(mk, 10, true)) {
-                if (addrefed) { tt::AppCall app; mk->Release(); }
+                if (held) held->unpin();
                 return E_INVALIDARG;
             }
             IUnknown *stm = nullptr;
@@ -2191,37 +2230,30 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
                 tt::AppCall app;
                 hr = ((IMoniker_msx_ *)mk)->BindToStorage(pibc, nullptr, IID_IStream_, (void **)&stm);
             }
-            if (hr >= 0 && stm) {
+            if (hr >= 0 && !stm) hr = E_FAIL;
+            if (hr >= 0) {
                 hr = owner->persist_to.Save(stm, fRemember);
                 if (probe_com_slots3(stm)) { tt::AppCall app; stm->Release(); }
             }
-            if (hr >= 0 && fRemember && pimk) {
-                { tt::AppCall app; pimk->AddRef(); }
-                IUnknown *old = nullptr;
-                { LOCK; old = owner->cur_moniker; owner->cur_moniker = pimk; }
-                if (old && probe_com_slots3(old)) { tt::AppCall app; old->Release(); }
-            }
-            if (addrefed) { tt::AppCall app; mk->Release(); }
+            if (hr >= 0 && fRemember && pimk) set_moniker(pimk);
+            if (held) held->unpin();
             return hr;
         }
         HRESULT WINAPI SaveCompleted(IUnknown *pimk, IUnknown *) override
         {
-            if (pimk && probe_com_slots3(pimk)) {
-                { tt::AppCall app; pimk->AddRef(); }
-                IUnknown *old = nullptr;
-                { LOCK; old = owner->cur_moniker; owner->cur_moniker = pimk; }
-                if (old && probe_com_slots3(old)) { tt::AppCall app; old->Release(); }
-            }
+            if (pimk && probe_com_slots3(pimk)) set_moniker(pimk);
             return S_OK;
         }
         HRESULT WINAPI GetCurMoniker(IUnknown **pp) override
         {
             if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
             *pp = nullptr;
-            IUnknown *mk = nullptr;
-            { LOCK; mk = owner->cur_moniker; }
-            if (!mk) return E_FAIL;
+            SiteBox *held = nullptr;
+            { LOCK; held = owner->cur_moniker; if (held) held->pin(); }
+            if (!held || !held->p) { if (held) held->unpin(); return E_FAIL; }
+            IUnknown *mk = held->p;
             if (probe_com_slots3(mk)) { tt::AppCall app; mk->AddRef(); }
+            held->unpin();
             *pp = mk;
             return S_OK;
         }
@@ -2354,7 +2386,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         return false;
     }
     bool supports(const GUID &iid) override { return same(iid, IID_Document) || same(iid, IID_Document2) || (ver >= 6 && same(iid, IID_Document3)); }
-    void destroy(SiteBox **drop_site, IUnknown **drop_schemas, IUnknown **, std::vector<IUnknown *> *drop_extra) override
+    void destroy(std::vector<SiteBox *> *drop_boxes, IUnknown **drop_schemas, IUnknown **, std::vector<IUnknown *> *drop_extra) override
     {
         /* every wrapper is gone (they hold references to the document): free root detached subtrees */
         pi_attrs.clear();
@@ -2381,12 +2413,12 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         for (xmlNsPtr ns : detached_ns) xmlFreeNs(ns);
         detached_ns.clear();
         *drop_schemas = schemas; schemas = NULL;
-        *drop_site = site; site = nullptr;
+        if (site) { drop_boxes->push_back(site); site = nullptr; }
         if (onready_cb) { drop_extra->push_back(onready_cb); onready_cb = nullptr; }
         if (ondata_cb) { drop_extra->push_back(ondata_cb); ondata_cb = nullptr; }
         if (ontransform_cb) { drop_extra->push_back(ontransform_cb); ontransform_cb = nullptr; }
-        if (cur_moniker) { drop_extra->push_back(cur_moniker); cur_moniker = nullptr; }
-        for (auto &cs : cp_sinks) if (cs.unk) drop_extra->push_back(cs.unk);
+        if (cur_moniker) { drop_boxes->push_back(cur_moniker); cur_moniker = nullptr; }
+        for (auto &cs : cp_sinks) if (cs.box) drop_boxes->push_back(cs.box);
         cp_sinks.clear();
         wrapper_remove(&doc_unk);
         wrapper_remove(this);
@@ -2857,7 +2889,7 @@ template <class I> NodeImpl<I>::NodeImpl(NodeUnk *u, IUnknown *parent, bool type
     if (parent_to) parent_to->AddRef();
     wrapper_add(this, u, u ? u->doc : NULL);
 }
-template <class I> void NodeImpl<I>::destroy(SiteBox **, IUnknown **, IUnknown **drop_doc, std::vector<IUnknown *> *)
+template <class I> void NodeImpl<I>::destroy(std::vector<SiteBox *> *, IUnknown **, IUnknown **drop_doc, std::vector<IUnknown *> *)
 {
     wrapper_remove(this);
     *drop_doc = parent_to ? parent_to : static_cast<IUnknown *>(unk);
@@ -7068,7 +7100,7 @@ HRESULT WINAPI NodeList::putref_context(IXMLDOMNode *node)
     LOCK;
     Document *d = cur_doc();
     xmlNodePtr xn = unwrap_locked(np.ptr);
-    if (!xn) return E_INVALIDARG;
+    if (!xn || unwrap_doc_locked(np.ptr) != d) return E_INVALIDARG;
     if (sel_ctx_unk) { sel_ctx_unk->Release(); sel_ctx_unk = nullptr; }
     has_sel_ctx = true;
     if (xn->type != XML_DOCUMENT_NODE) sel_ctx_unk = get_or_create_node_unk(xn, d);

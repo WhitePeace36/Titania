@@ -3617,6 +3617,8 @@ class XmlDocumentObj final : public IXMLDocument_ {
         {
             if (!pimkName || !tt_probe_com_iface(pimkName, 3, true)) return E_INVALIDARG;
             if (pibc && !tt_probe_com_iface(pibc, 3, true)) return E_INVALIDARG;
+            o_->AddRef();
+            tt::ComPtr<XmlDocumentObj> pin(o_);
             IMonikerBind_p123_ *mk = nullptr;
             HRESULT hr = E_NOINTERFACE;
             { tt::AppCall app; hr = pimkName->QueryInterface(IID_IMoniker_, reinterpret_cast<void **>(&mk)); }
@@ -3637,6 +3639,8 @@ class XmlDocumentObj final : public IXMLDocument_ {
         HRESULT WINAPI Save(IUnknown *pimkName, IUnknown *pbc, BOOL fRemember) override
         {
             if (pbc && !tt_probe_com_iface(pbc, 3, true)) return E_INVALIDARG;
+            o_->AddRef();
+            tt::ComPtr<XmlDocumentObj> pin(o_);
             GuestRef<IUnknown> *held = nullptr;
             IUnknown *target = pimkName;
             if (target) {
@@ -7361,7 +7365,8 @@ public:
     HRESULT WINAPI SetExtent(DWORD, void *psizel) override
     {
         if (!psizel || !tt_mem_readable(psizel, sizeof(SIZEL_p123_))) return E_INVALIDARG;
-        SIZEL_p123_ sz = *static_cast<const SIZEL_p123_ *>(psizel);
+        SIZEL_p123_ sz{};
+        memcpy(&sz, psizel, sizeof(SIZEL_p123_));
         tt::ScopedLock lk(mu_);
         extent_ = sz;
         has_extent_ = true;
@@ -7374,7 +7379,7 @@ public:
         bool has = false;
         { tt::ScopedLock lk(mu_); has = has_extent_; sz = extent_; }
         if (!has) return OLE_E_BLANK_;
-        *static_cast<SIZEL_p123_ *>(psizel) = sz;
+        memcpy(psizel, &sz, sizeof(SIZEL_p123_));
         return S_OK;
     }
     HRESULT WINAPI Advise(IUnknown *pAdvSink, DWORD *pdwConnection) override
@@ -7384,7 +7389,8 @@ public:
         if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->ptr_->Advise(pAdvSink, pdwConnection);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->Advise(pAdvSink, pdwConnection); }
         h->drop();
         return hr;
     }
@@ -7392,7 +7398,8 @@ public:
     {
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(false);
         if (!h) return (HRESULT)0x80040004 /* OLE_E_NOCONNECTION */;
-        HRESULT hr = h->ptr_->Unadvise(dwConnection);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->Unadvise(dwConnection); }
         h->drop();
         return hr;
     }
@@ -7402,7 +7409,8 @@ public:
         *pp = nullptr;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->ptr_->EnumAdvise(pp);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->EnumAdvise(pp); }
         h->drop();
         return hr;
     }
@@ -8991,7 +8999,8 @@ public:
     HRESULT WINAPI SetExtent(DWORD, void *psizel) override
     {
         if (!psizel || !tt_mem_readable(psizel, sizeof(SIZEL_p123_))) return E_INVALIDARG;
-        SIZEL_p123_ sz = *static_cast<const SIZEL_p123_ *>(psizel);
+        SIZEL_p123_ sz{};
+        memcpy(&sz, psizel, sizeof(SIZEL_p123_));
         tt::ScopedLock lk(mu_);
         extent_ = sz;
         has_extent_ = true;
@@ -9004,7 +9013,7 @@ public:
         bool has = false;
         { tt::ScopedLock lk(mu_); has = has_extent_; sz = extent_; }
         if (!has) return OLE_E_BLANK_;
-        *static_cast<SIZEL_p123_ *>(psizel) = sz;
+        memcpy(psizel, &sz, sizeof(SIZEL_p123_));
         return S_OK;
     }
     HRESULT WINAPI Advise(IUnknown *pAdvSink, DWORD *pdwConnection) override
@@ -9014,7 +9023,8 @@ public:
         if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->ptr_->Advise(pAdvSink, pdwConnection);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->Advise(pAdvSink, pdwConnection); }
         h->drop();
         return hr;
     }
@@ -9022,7 +9032,8 @@ public:
     {
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(false);
         if (!h) return (HRESULT)0x80040004 /* OLE_E_NOCONNECTION */;
-        HRESULT hr = h->ptr_->Unadvise(dwConnection);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->Unadvise(dwConnection); }
         h->drop();
         return hr;
     }
@@ -9032,7 +9043,8 @@ public:
         *pp = nullptr;
         GuestRef<IOleAdviseHolder_p123_> *h = get_adv_holder(true);
         if (!h) return E_OUTOFMEMORY;
-        HRESULT hr = h->ptr_->EnumAdvise(pp);
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = h->ptr_->EnumAdvise(pp); }
         h->drop();
         return hr;
     }

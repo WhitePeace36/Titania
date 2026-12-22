@@ -131,6 +131,21 @@ static void test_dbgeng(void)
         CHECK(hr == E_FAIL, "SearchVirtual miss hr=0x%08lx", (unsigned long)hr);
         CHECK(((fn_SearchVirtual)dv[5])(ds, 0, 16, (void *)"AA", 2, 0, &found) == E_INVALIDARG, "SearchVirtual gran=0");
 
+        /* Review fix #1: SearchVirtual across mapped page followed by unmapped page (length > 64 KiB) */
+        BYTE *rsv = (BYTE *)VirtualAlloc(NULL, 0x20000, MEM_RESERVE, PAGE_NOACCESS);
+        if (rsv) {
+            BYTE *pg = (BYTE *)VirtualAlloc(rsv, 4096, MEM_COMMIT, PAGE_READWRITE);
+            if (pg) {
+                memset(pg, 'B', 4096);
+                memcpy(pg + 4080, "EDGE!!", 6);
+                ULONGLONG edge_found = 0;
+                hr = ((fn_SearchVirtual)dv[5])(ds, (ULONGLONG)(uintptr_t)pg, 0x20000, (void *)"EDGE!!", 6, 1, &edge_found);
+                CHECK(hr == S_OK && edge_found == (ULONGLONG)(uintptr_t)(pg + 4080),
+                      "SearchVirtual across unmapped boundary hr=0x%08lx", (unsigned long)hr);
+            }
+            VirtualFree(rsv, 0, MEM_RELEASE);
+        }
+
         void *ptr_buf[2] = { NULL, NULL };
         ULONGLONG ptr_in[2] = { 0x11223344ULL, 0x55667788ULL };
         hr = ((fn_WritePtrs)dv[9])(ds, 2, (ULONGLONG)(uintptr_t)ptr_buf, ptr_in);
@@ -329,10 +344,19 @@ static void test_msctf(void)
                 MockCompSink sink = { g_mcs_vtbl, 1, 0 };
                 typedef HRESULT (WINAPI *fn_StartComp)(void *, DWORD, void *, void *, void **);
                 typedef HRESULT (WINAPI *fn_EnumComp)(void *, void **);
+                typedef HRESULT (WINAPI *fn_FindComp)(void *, DWORD, void *, void **);
                 typedef HRESULT (WINAPI *fn_TermComp)(void *, void *);
                 void *comp = NULL;
                 hr = ((fn_StartComp)ccv[3])(cc, ec, rng, &sink, &comp);
                 CHECK(hr == S_OK && comp != NULL, "StartComposition hr=0x%08lx", (unsigned long)hr);
+                /* Review fix #9b: FindComposition must reject invalid ecRead with TF_E_NOLOCK */
+                void *bad_en = NULL;
+                hr = ((fn_FindComp)ccv[5])(cc, 0xDEADBEEFu, rng, &bad_en);
+                CHECK(hr == (HRESULT)0x80040201L && bad_en == NULL, "FindComposition bad ecRead hr=0x%08lx", (unsigned long)hr);
+                void *good_en = NULL;
+                hr = ((fn_FindComp)ccv[5])(cc, ec, rng, &good_en);
+                CHECK(hr == S_OK && good_en != NULL, "FindComposition valid ecRead hr=0x%08lx", (unsigned long)hr);
+                if (good_en) ((fn_RelFn)(*(void ***)good_en)[2])(good_en);
                 void *en = NULL;
                 hr = ((fn_EnumComp)ccv[4])(cc, &en);
                 CHECK(hr == S_OK && en != NULL, "EnumCompositions hr=0x%08lx", (unsigned long)hr);
@@ -372,6 +396,26 @@ static void test_msctf(void)
                 CHECK(hr == S_OK, "ITfProperty::SetValue hr=0x%08lx", (unsigned long)hr);
                 hr = ((fn_GetVal)pv[5])(prop, ec, rng, &vget);
                 CHECK(hr == S_OK && vget.vt == VT_I4 && vget.lVal == 42, "ITfProperty::GetValue vt=%d val=%ld", vget.vt, vget.lVal);
+                /* Review fix #9a: empty-span [3, 3] overwrite and Clear */
+                if (cos) {
+                    void **osv = *(void ***)cos;
+                    typedef HRESULT (WINAPI *fn_CreateRange)(void *, LONG, LONG, void **);
+                    typedef HRESULT (WINAPI *fn_Clear)(void *, DWORD, void *);
+                    void *erng = NULL;
+                    if (((fn_CreateRange)osv[9])(cos, 3, 3, &erng) == S_OK && erng) {
+                        vset.vt = VT_I4; vset.lVal = 11;
+                        CHECK(((fn_SetVal)pv[9])(prop, ec, erng, &vset) == S_OK, "Empty-span SetValue(11)");
+                        vset.lVal = 22;
+                        CHECK(((fn_SetVal)pv[9])(prop, ec, erng, &vset) == S_OK, "Empty-span overwrite SetValue(22)");
+                        VariantInit(&vget);
+                        CHECK(((fn_GetVal)pv[5])(prop, ec, erng, &vget) == S_OK && vget.lVal == 22,
+                              "Empty-span GetValue==22 got=%ld", vget.lVal);
+                        CHECK(((fn_Clear)pv[10])(prop, ec, erng) == S_OK, "Empty-span Clear");
+                        VariantInit(&vget);
+                        CHECK(((fn_GetVal)pv[5])(prop, ec, erng, &vget) == S_FALSE, "Empty-span GetValue after Clear");
+                        ((fn_RelFn)(*(void ***)erng)[2])(erng);
+                    }
+                }
                 ((fn_RelFn)pv[2])(prop);
             }
             void *ep = NULL;
@@ -449,8 +493,11 @@ static HRESULT WINAPI mws_GetTI(IDispatch *iface, UINT i, LCID l, ITypeInfo **t)
 static HRESULT WINAPI mws_GetIDs(IDispatch *iface, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *id) { (void)iface; (void)r; (void)n; (void)c; (void)l; (void)id; return DISP_E_UNKNOWNNAME; }
 static HRESULT WINAPI mws_Invoke(IDispatch *iface, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *ex, UINT *ae)
 {
+    static const GUID kNullGuid = { 0 };
     MockWbemSink *s = (MockWbemSink *)iface;
-    (void)r; (void)l; (void)f; (void)dp; (void)res; (void)ex; (void)ae;
+    (void)l; (void)f; (void)dp; (void)res; (void)ex; (void)ae;
+    /* Review fix #3: COM requires riid == IID_NULL */
+    if (!IsEqualGUID(r, &kNullGuid)) return DISP_E_UNKNOWNINTERFACE;
     if (id == 1) s->obj_ready++;
     else if (id == 2) s->completed++;
     return S_OK;
@@ -576,6 +623,14 @@ static void test_wbemdisp(void)
             check_dispatch_typeinfo((IDispatch *)esrc, "SWbemEventSource");
             ((fn_RelFn)(*(void ***)esrc)[2])(esrc);
         }
+        /* Review fix #5: bad guest BSTR pointer must return WBEM_E_INVALID_PARAMETER, not crash */
+        BSTR bad_bstr = (BSTR)(uintptr_t)0x1234;
+        void *bad_set = NULL;
+        typedef HRESULT (WINAPI *fn_ExecQuery)(void *, BSTR, BSTR, LONG, IDispatch *, void **);
+        CHECK(((fn_ExecQuery)sv[15])(svc, bad_bstr, NULL, 0, NULL, &bad_set) == (HRESULT)0x80041008L,
+              "ExecQuery bad guest BSTR");
+        CHECK(((fn_ExecNotif)sv[21])(svc, bad_bstr, NULL, 0, NULL, &bad_set) == (HRESULT)0x80041008L,
+              "ExecNotificationQuery bad guest BSTR");
         ((fn_RelFn)sv[2])(svc);
     }
 
@@ -622,6 +677,60 @@ static void *g_msm_vtbl[23] = {
     (void *)msm_QI, (void *)msm_AddRef, (void *)msm_Release,
     (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
     (void *)msm_NotImpl, (void *)msm_BindToStorage,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl
+};
+
+/* Partial-write IStream (writes at most 5 bytes per Write() call) for Review fix #13 */
+typedef struct PartialWriteStream {
+    void **vtbl;
+    LONG refs;
+    ULONG total_written;
+    int write_calls;
+} PartialWriteStream;
+
+static HRESULT WINAPI pws_QI(PartialWriteStream *s, const GUID *iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &kIID_IUnknown) || IsEqualGUID(iid, &kIID_IStream)) {
+        InterlockedIncrement(&s->refs); *out = s; return S_OK;
+    }
+    *out = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI pws_AddRef(PartialWriteStream *s) { return (ULONG)InterlockedIncrement(&s->refs); }
+static ULONG WINAPI pws_Release(PartialWriteStream *s) { return (ULONG)InterlockedDecrement(&s->refs); }
+static HRESULT WINAPI pws_Read(PartialWriteStream *s, void *pv, ULONG cb, ULONG *rd)
+{
+    (void)s; (void)pv; (void)cb; if (rd) *rd = 0; return S_FALSE;
+}
+static HRESULT WINAPI pws_Write(PartialWriteStream *s, const void *pv, ULONG cb, ULONG *wr)
+{
+    (void)pv;
+    ULONG take = cb > 5 ? 5 : cb;
+    s->total_written += take;
+    s->write_calls++;
+    if (wr) *wr = take;
+    return S_OK;
+}
+static void *g_pws_vtbl[14] = {
+    (void *)pws_QI, (void *)pws_AddRef, (void *)pws_Release,
+    (void *)pws_Read, (void *)pws_Write,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl
+};
+
+/* Mock moniker returning S_OK with *out = NULL for Review fix #10d */
+static HRESULT WINAPI msm_BindNullOk(MockStreamMoniker *m, void *pbc, void *left, const GUID *iid, void **out)
+{
+    (void)m; (void)pbc; (void)left; (void)iid;
+    if (out) *out = NULL;
+    return S_OK;
+}
+static void *g_msm_nullok_vtbl[23] = {
+    (void *)msm_QI, (void *)msm_AddRef, (void *)msm_Release,
+    (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
+    (void *)msm_NotImpl, (void *)msm_BindNullOk,
     (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
     (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl,
     (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl, (void *)msm_NotImpl
@@ -713,6 +822,9 @@ static void test_msxml(void)
         CHECK(((fn_PMSaveDone)pv[7])(pm, &mk, NULL) == S_OK, "MSXML IPersistMoniker::SaveCompleted");
         hr = ((fn_PMSave)pv[6])(pm, &mk_out, NULL, FALSE);
         CHECK(hr == S_OK, "MSXML IPersistMoniker::Save hr=0x%08lx", (unsigned long)hr);
+        /* Review fix #10d: Save with S_OK+NULL stream must return E_FAIL */
+        MockStreamMoniker mk_nullok = { g_msm_nullok_vtbl, 1, NULL };
+        CHECK(((fn_PMSave)pv[6])(pm, &mk_nullok, NULL, TRUE) == E_FAIL, "MSXML Save NULL stream returns E_FAIL");
         ((fn_RelFn)pv[2])(pm);
     }
 
@@ -721,13 +833,14 @@ static void test_msxml(void)
     hr = ((fn_QIFn)dv[0])(doc, &kIID_IStream, (void **)&doc_stm);
     CHECK(hr == S_OK && doc_stm != NULL, "QI IStream on DOMDocument");
     if (doc_stm) {
-        IStream *dst = make_mem_stream("");
+        PartialWriteStream pws = { g_pws_vtbl, 1, 0, 0 };
         ULARGE_INTEGER cb, rd, wr;
         cb.QuadPart = 4096; rd.QuadPart = 0; wr.QuadPart = 0;
-        hr = IStream_CopyTo(doc_stm, dst, cb, &rd, &wr);
-        CHECK(hr == S_OK && wr.QuadPart > 10, "DocStream::CopyTo hr=0x%08lx wr=%llu",
-              (unsigned long)hr, (unsigned long long)wr.QuadPart);
-        IStream_Release(dst);
+        /* Review fix #13: DocStream::CopyTo loops cleanly over partial Write() calls */
+        hr = IStream_CopyTo(doc_stm, (IStream *)&pws, cb, &rd, &wr);
+        CHECK(hr == S_OK && rd.QuadPart > 10 && wr.QuadPart == rd.QuadPart && pws.write_calls > 2,
+              "DocStream::CopyTo partial write hr=0x%08lx rd=%llu wr=%llu calls=%d",
+              (unsigned long)hr, (unsigned long long)rd.QuadPart, (unsigned long long)wr.QuadPart, pws.write_calls);
         IStream_Release(doc_stm);
     }
 
@@ -796,6 +909,13 @@ static void test_msxml(void)
             CHECK(hr == S_OK, "Selection::put_expr");
             LONG rem_len = -1;
             CHECK(((fn_GetLen)sv[8])(sel, &rem_len) == S_OK && rem_len == 0, "Selection after removeAll len=%ld", rem_len);
+            /* Review fix #11: putref_context must reject a node from a foreign Document */
+            void *doc2 = NULL;
+            if (CoCreateInstance(&kCLSID_DOMDocument60, NULL, CLSCTX_INPROC_SERVER, &kIID_IXMLDOMDocument2, &doc2) == S_OK && doc2) {
+                typedef HRESULT (WINAPI *fn_PutCtx)(void *, void *);
+                CHECK(((fn_PutCtx)sv[15])(sel, doc2) == E_INVALIDARG, "Selection::putref_context foreign doc E_INVALIDARG");
+                ((fn_RelFn)(*(void ***)doc2)[2])(doc2);
+            }
             ((fn_RelFn)sv[2])(sel);
         }
         ((fn_RelFn)(*(void ***)nl)[2])(nl);
@@ -932,6 +1052,17 @@ static void test_ole_object_common(const GUID *clsid, const char *label)
     CHECK(((fn_Extent)v[18])(obj, 1, &sz_get) == OLE_E_BLANK, "%s GetExtent before SetExtent", label);
     CHECK(((fn_Extent)v[17])(obj, 1, &sz_set) == S_OK, "%s SetExtent", label);
     CHECK(((fn_Extent)v[18])(obj, 1, &sz_get) == S_OK && sz_get.cx == 1234 && sz_get.cy == 5678, "%s GetExtent round-trip", label);
+    /* Review fix #14: unaligned guest SIZEL pointer via memcpy */
+    unsigned char raw_sz[sizeof(SIZEL) + 2];
+    memset(raw_sz, 0, sizeof(raw_sz));
+    SIZEL sz_u = { 777, 888 };
+    memcpy(raw_sz + 1, &sz_u, sizeof(SIZEL));
+    CHECK(((fn_Extent)v[17])(obj, 1, (SIZEL *)(raw_sz + 1)) == S_OK, "%s SetExtent unaligned", label);
+    memset(raw_sz, 0, sizeof(raw_sz));
+    CHECK(((fn_Extent)v[18])(obj, 1, (SIZEL *)(raw_sz + 1)) == S_OK, "%s GetExtent unaligned", label);
+    SIZEL sz_out = { 0, 0 };
+    memcpy(&sz_out, raw_sz + 1, sizeof(SIZEL));
+    CHECK(sz_out.cx == 777 && sz_out.cy == 888, "%s GetExtent unaligned round-trip", label);
 
     MockAdvSink as = { g_mas_vtbl, 1 };
     DWORD cookie = 0;

@@ -835,20 +835,73 @@ static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length
     tt::ScopedLock l(o->lock);
     if (!o->attached) return E_UNEXPECTED_;
     if (length < pat_sz) return E_FAIL;
+    typedef SIZE_T (WINAPI *vqe_t)(HANDLE, const void *, void *, SIZE_T);
+    auto pvqe = (vqe_t)tt_builtin_lookup("kernel32", "VirtualQueryEx");
+    HANDLE h = o->self_target ? (HANDLE)(LONG_PTR)-1 : o->proc_handle;
+    struct MbiLocal {
+        void *BaseAddress;
+        void *AllocationBase;
+        DWORD AllocationProtect;
+#if defined(__x86_64__)
+        WORD PartitionId;
+        WORD Pad;
+#endif
+        SIZE_T RegionSize;
+        DWORD State;
+        DWORD Protect;
+        DWORD Type;
+    };
+    auto align_up = [&](uint64_t step) -> uint64_t {
+        if (step < gran) step = gran;
+        uint64_t rem = step % gran;
+        if (rem) {
+            uint64_t add = gran - rem;
+            if (!tt::checked_add(step, add, &step)) return 0;
+        }
+        return step;
+    };
     constexpr size_t CHUNK = 65536;
     std::vector<BYTE> buf(CHUNK + pat_sz);
     uint64_t pos = 0;
     while (pos <= length - pat_sz) {
-        size_t to_read = (size_t)std::min<uint64_t>(CHUNK + pat_sz - 1, length - pos);
         uint64_t addr = 0;
-        size_t got = 0;
         if (!tt::checked_add(offset, pos, &addr)) break;
-        if (!read_target_mem(o, addr, buf.data(), to_read, &got) || got < pat_sz) {
-            uint64_t step = 4096 - (addr & 4095);
-            if (step < gran) step = gran;
-            uint64_t rem = step % gran;
-            if (rem) step += gran - rem;
-            if (!tt::checked_add(pos, step, &pos)) break;
+        if (addr > (uint64_t)(uintptr_t)-1) break;
+        uint64_t avail_len = length - pos;
+        if (pvqe && h) {
+            MbiLocal mbi{};
+            if (pvqe(h, (const void *)(uintptr_t)addr, &mbi, sizeof mbi) >= sizeof mbi && mbi.RegionSize) {
+                uint64_t reg_base = (uint64_t)(uintptr_t)mbi.BaseAddress;
+                uint64_t reg_end = 0;
+                if (tt::checked_add(reg_base, (uint64_t)mbi.RegionSize, &reg_end) && reg_end > addr) {
+                    uint64_t reg_rem = reg_end - addr;
+                    DWORD p = mbi.Protect & 0xFF;
+                    bool readable = (mbi.State == 0x1000 /* MEM_COMMIT */) &&
+                                    !(mbi.Protect & 0x100 /* PAGE_GUARD */) &&
+                                    p != 0 && p != 0x01 /* PAGE_NOACCESS */;
+                    if (!readable) {
+                        uint64_t step = align_up(reg_rem);
+                        if (!step || !tt::checked_add(pos, step, &pos)) break;
+                        continue;
+                    }
+                    if (avail_len > reg_rem) avail_len = reg_rem;
+                }
+            }
+        }
+        size_t to_read = (size_t)std::min<uint64_t>(CHUNK + pat_sz - 1, avail_len);
+        size_t got = 0;
+        bool ok = read_target_mem(o, addr, buf.data(), to_read, &got);
+        if (!ok || got < pat_sz) {
+            /* If a multi-page read crossed into an unmapped/guard page, retry capped to the current page */
+            size_t page_rem = (size_t)(4096 - (addr & 4095));
+            if (to_read > page_rem && page_rem >= pat_sz) {
+                got = 0;
+                ok = read_target_mem(o, addr, buf.data(), page_rem, &got);
+            }
+        }
+        if (!ok || got < pat_sz) {
+            uint64_t step = align_up(4096 - (addr & 4095));
+            if (!step || !tt::checked_add(pos, step, &pos)) break;
             continue;
         }
         size_t limit = got - pat_sz;
@@ -1298,6 +1351,7 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
 {
     size_t ilen = 0;
     if (!tt_safe_cwcsnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
+    std::u16string item_local((const char16_t *)item, ilen);
     if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
     if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
     std::string path;
@@ -1327,10 +1381,20 @@ static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, 
     free(wpath);
     void *val = nullptr;
     UINT vlen = 0;
-    if (!pvqv(data.data(), item, &val, &vlen)) return E_NOINTERFACE;
+    if (!pvqv(data.data(), (const WCHAR *)item_local.c_str(), &val, &vlen)) return E_NOINTERFACE;
     ULONG byte_len = vlen;
-    if (item[0] == '\\' && item[1] == 0) byte_len = vlen; /* VS_FIXEDFILEINFO bytes */
-    else if (ilen >= 12 && item[1] == 'S') byte_len = vlen * sizeof(WCHAR); /* StringFileInfo wide chars */
+    if (item_local.size() == 1 && item_local[0] == u'\\') {
+        byte_len = vlen; /* VS_FIXEDFILEINFO bytes */
+    } else if (item_local.size() >= 15 && item_local[0] == u'\\') {
+        static const char kSfi[] = "stringfileinfo";
+        bool is_sfi = true;
+        for (size_t i = 0; i < 14; i++) {
+            char16_t ch = item_local[1 + i];
+            if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch - u'A' + u'a');
+            if (ch != (char16_t)kSfi[i]) { is_sfi = false; break; }
+        }
+        if (is_sfi) byte_len = vlen * sizeof(WCHAR); /* StringFileInfo wide chars */
+    }
     if (ver_sz) *ver_sz = byte_len;
     if (!buf) return S_OK;
     if (buf_sz < byte_len) return S_FALSE;
