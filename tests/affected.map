@@ -8122,3 +8122,8 @@ src/util/asf_bitrate.h         ^(wave_bo_wmvcore_tail_1439|wave_bl_media_1439|wa
 src/wic_codecs.cpp             ^(wave_bo_wmvcore_tail_1439|wic)\b
 src/wic.h                      ^(wave_bo_wmvcore_tail_1439|wic)\b
 tests/test_wave_bo_wmvcore_tail_1439.c ^wave_bo_wmvcore_tail_1439\b
+src/p123_com_classes.cpp       ^wave_bp_http_com_1439\b
+src/http.cpp                   ^wave_bp_http_com_1439\b
+include/http.h                 ^wave_bp_http_com_1439\b
+src/p2_web_mshtml_classes.cpp  ^wave_bp_http_com_1439\b
+tests/test_wave_bp_http_com_1439.c ^wave_bp_http_com_1439\b

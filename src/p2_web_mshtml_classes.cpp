@@ -32,12 +32,14 @@
 
 #include <cstring>
 #include <memory>
+#include <netdb.h>
 #include <new>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -60,6 +62,8 @@ constexpr HRESULT INET_E_INVALID_URL_m       = (HRESULT)0x800C0002;
 constexpr HRESULT INET_E_CANNOT_CONNECT_m    = (HRESULT)0x800C0004;
 constexpr HRESULT INET_E_RESOURCE_NOT_FOUND_m = (HRESULT)0x800C0005;
 constexpr HRESULT INET_E_DOWNLOAD_FAILURE_m  = (HRESULT)0x800C0008;
+constexpr HRESULT INET_E_REDIRECT_FAILED_m   = (HRESULT)0x800C0014;
+constexpr HRESULT INET_E_RESULT_DISPATCHED_m = (HRESULT)0x800C0200;
 constexpr HRESULT INET_E_USE_DEFAULT_PROTOCOLHANDLER_m = (HRESULT)0x800C0011;
 constexpr HRESULT OLECMDERR_E_NOTSUPPORTED_m = (HRESULT)0x80040100;
 constexpr HRESULT OLE_E_NOTRUNNING_m         = (HRESULT)0x80040005;
@@ -75,10 +79,25 @@ constexpr DWORD URLZONE_INVALID_m       = 0xFFFFFFFFu;
 constexpr DWORD Uri_CREATE_ALLOW_RELATIVE_m = 0x00000001u;
 constexpr DWORD Uri_CREATE_CANONICALIZE_m   = 0x00000100u;
 
-constexpr ULONG BINDSTATUS_MIMETYPEAVAILABLE_m = 13;
-constexpr DWORD BSCF_FIRSTDATANOTIFICATION_m   = 0x01;
-constexpr DWORD BSCF_LASTDATANOTIFICATION_m    = 0x04;
-constexpr DWORD BSCF_DATAFULLYAVAILABLE_m      = 0x08;
+constexpr ULONG BINDSTATUS_FINDINGRESOURCE_m        = 1;
+constexpr ULONG BINDSTATUS_CONNECTING_m             = 2;
+constexpr ULONG BINDSTATUS_REDIRECTING_m            = 3;
+constexpr ULONG BINDSTATUS_SENDINGREQUEST_m         = 11;
+constexpr ULONG BINDSTATUS_MIMETYPEAVAILABLE_m      = 13;
+constexpr ULONG BINDSTATUS_CACHEFILENAMEAVAILABLE_m = 14;
+constexpr ULONG BINDSTATUS_DIRECTBIND_m             = 30;
+constexpr ULONG BINDSTATUS_RAWMIMETYPE_m            = 31;
+constexpr ULONG BINDSTATUS_ACCEPTRANGES_m           = 33;
+constexpr ULONG BINDSTRING_ACCEPT_MIMES_m           = 2;
+constexpr ULONG BINDSTRING_USER_AGENT_m             = 10;
+constexpr ULONG BINDSTRING_POST_COOKIE_m            = 12;
+constexpr DWORD BINDF_NEEDFILE_m                    = 0x00000040u;
+constexpr DWORD BINDF_FROMURLMON_m                  = 0x00100000u;
+constexpr DWORD BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_m = 0x40000000u;
+constexpr DWORD BSCF_FIRSTDATANOTIFICATION_m        = 0x01;
+constexpr DWORD BSCF_INTERMEDIATEDATANOTIFICATION_m = 0x02;
+constexpr DWORD BSCF_LASTDATANOTIFICATION_m         = 0x04;
+constexpr DWORD BSCF_DATAFULLYAVAILABLE_m           = 0x08;
 
 constexpr ULONG IMGCHG_SIZE_m       = 0x0001u;
 constexpr ULONG IMGCHG_VIEW_m       = 0x0002u;
@@ -146,6 +165,46 @@ struct PROTOCOLDATA_m {
 };
 static_assert(sizeof(PROTOCOLDATA_m) == (TT_64 ? 24 : 16));
 
+struct STGMEDIUM_m {
+    DWORD tymed;
+    union {
+        void *hGlobal;
+        WCHAR *lpszFileName;
+        void *pstm;
+    };
+    tt::IUnknown *pUnkForRelease;
+};
+static_assert(sizeof(STGMEDIUM_m) == (TT_64 ? 24 : 12));
+
+struct SECURITY_ATTRIBUTES_m {
+    DWORD nLength;
+    void *lpSecurityDescriptor;
+    BOOL bInheritHandle;
+};
+static_assert(sizeof(SECURITY_ATTRIBUTES_m) == (TT_64 ? 24 : 12));
+
+struct BINDINFO_m {
+    ULONG cbSize;
+    WCHAR *szExtraInfo;
+    STGMEDIUM_m stgmedData;
+    DWORD grfBindInfoF;
+    DWORD dwBindVerb;
+    WCHAR *szCustomVerb;
+    DWORD cbstgmedData;
+    DWORD dwOptions;
+    DWORD dwOptionsFlags;
+    DWORD dwCodePage;
+    SECURITY_ATTRIBUTES_m securityAttributes;
+    GUID iid;
+    tt::IUnknown *pUnk;
+    DWORD dwReserved;
+};
+static_assert(sizeof(BINDINFO_m) == (TT_64 ? 128 : 84));
+static_assert(offsetof(BINDINFO_m, stgmedData) == (TT_64 ? 16 : 8));
+static_assert(offsetof(BINDINFO_m, dwBindVerb) == (TT_64 ? 44 : 24));
+static_assert(offsetof(BINDINFO_m, cbstgmedData) == (TT_64 ? 56 : 32));
+static_assert(offsetof(BINDINFO_m, dwOptions) == (TT_64 ? 60 : 36));
+
 typedef void *HPALETTE_m;
 typedef void *HGLOBAL_m;
 typedef void (WINAPI *PFNIMGCTXCALLBACK_m)(void *, void *);
@@ -172,6 +231,11 @@ TT_GUID(IID_IPropertyPage_m,        0xB196B28D, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,
 TT_GUID(IID_IOptionArray_m,         0x22B6D492, 0x0F88, 0x11D1, 0xBA,0x19, 0x00,0xC0,0x4F,0xD9,0x12,0xD0);
 TT_GUID(IID_IHtmlLoadOptions_m,     0xA71A0808, 0x0F88, 0x11D1, 0xBA,0x19, 0x00,0xC0,0x4F,0xD9,0x12,0xD0);
 TT_GUID(IID_IZoneIdentifier_m,      0xCD45F185, 0x1B21, 0x48E2, 0x96,0x7B, 0xEA,0xD7,0x43,0xA8,0x91,0x4E);
+TT_GUID(IID_IServiceProvider_m,     0x6D5140C1, 0x7436, 0x11CE, 0x80,0x34, 0x00,0xAA,0x00,0x60,0x09,0xFA);
+TT_GUID(IID_IHttpNegotiate_m,       0x79EAC9D2, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
+TT_GUID(IID_IHttpNegotiate2_m,      0x4F9F9FCB, 0xE0F4, 0x48EB, 0xB7,0xAB, 0xFA,0x2E,0xA9,0x36,0x5C,0xB4);
+TT_GUID(IID_IWinInetInfo_m,         0x79EAC9D6, 0xBAFA, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
+TT_GUID(IID_IWinInetHttpInfo_m,     0x79EAC9D8, 0xBAFA, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(IID_IInternetBindInfo_m,    0x79EAC9E1, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(IID_IInternetProtocolRoot_m,0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(IID_IInternetProtocol_m,    0x79EAC9E4, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
@@ -566,6 +630,30 @@ struct IMarshal_m : tt::IUnknown {
     virtual HRESULT WINAPI UnmarshalInterface(IStream_m *pStm, const GUID &riid, void **ppv) = 0;
     virtual HRESULT WINAPI ReleaseMarshalData(IStream_m *pStm) = 0;
     virtual HRESULT WINAPI DisconnectObject(DWORD dwReserved) = 0;
+};
+
+struct IServiceProvider_m : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+
+struct IHttpNegotiate_m : tt::IUnknown {
+    virtual HRESULT WINAPI BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders,
+                                                DWORD dwReserved, WCHAR **pszAdditionalHeaders) = 0;
+    virtual HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders,
+                                      const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) = 0;
+};
+
+struct IHttpNegotiate2_m : IHttpNegotiate_m {
+    virtual HRESULT WINAPI GetRootSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, ULONG_PTR dwReserved) = 0;
+};
+
+struct IWinInetInfo_m : tt::IUnknown {
+    virtual HRESULT WINAPI QueryOption(DWORD dwOption, void *pBuffer, DWORD *pcbBuf) = 0;
+};
+
+struct IWinInetHttpInfo_m : IWinInetInfo_m {
+    virtual HRESULT WINAPI QueryInfo(DWORD dwOption, void *pBuffer, DWORD *pcbBuf,
+                                     DWORD *pdwFlags, DWORD *pdwReserved) = 0;
 };
 
 struct IInternetProtocolSink_m : tt::IUnknown {
@@ -3657,8 +3745,14 @@ static const char16_t *proto_scheme_name(ProtoKind k)
     return u"";
 }
 
+static pthread_mutex_t g_http_proto_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_http_ua_fetched = false;
+static std::u16string g_http_ua;
+static std::unordered_set<std::string> g_http_seen_hosts;
+
 class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     ProtoKind kind_;
     LONG priority_ = 0;
     std::vector<uint8_t> data_;
@@ -3669,6 +3763,78 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     bool file_started_ = false;
     std::u16string last_url_;
     std::shared_ptr<IInternetProtocolSink_m> filter_sink_;
+
+    /* Async HTTP/HTTPS protocol state */
+    struct HttpHandles {
+        LONG refs_ = 1;
+        pthread_mutex_t hmu_ = PTHREAD_MUTEX_INITIALIZER;
+        HANDLE hInet = nullptr;
+        HANDLE hConn = nullptr;
+        HANDLE hReq = nullptr;
+        HttpHandles(HANDLE i, HANDLE c, HANDLE r) : hInet(i), hConn(c), hReq(r) {}
+        ~HttpHandles() { close_now(); pthread_mutex_destroy(&hmu_); }
+        void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        void drop()
+        {
+            if (__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL) == 0) delete this;
+        }
+        HANDLE req()
+        {
+            pthread_mutex_lock(&hmu_);
+            HANDLE r = hReq;
+            pthread_mutex_unlock(&hmu_);
+            return r;
+        }
+        void close_now()
+        {
+            HANDLE i = nullptr, c = nullptr, r = nullptr;
+            pthread_mutex_lock(&hmu_);
+            r = hReq; hReq = nullptr;
+            c = hConn; hConn = nullptr;
+            i = hInet; hInet = nullptr;
+            pthread_mutex_unlock(&hmu_);
+            if (auto iclose = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle")) {
+                if (r) iclose(r);
+                if (c) iclose(c);
+                if (i) iclose(i);
+            }
+        }
+    };
+    enum : DWORD {
+        HSTATE_SEND_STREAM = 1,
+        HSTATE_HEADERS     = 2,
+        HSTATE_MORE_DATA   = 3,
+        HSTATE_ERROR       = 4,
+    };
+    HttpHandles *http_handles_ = nullptr;
+    HANDLE worker_thread_ = nullptr;
+    DWORD worker_tid_ = 0;
+    std::shared_ptr<IInternetProtocolSink_m> http_sink_;
+    std::shared_ptr<IHttpNegotiate_m> http_neg_;
+    std::shared_ptr<IStream_m> post_stream_;
+    std::vector<uint8_t> post_body_;
+    std::u16string http_addl_headers_;
+    std::u16string http_redirect_url_;
+    std::u16string http_cache_path_;
+    std::u16string http_raw_headers_;
+    std::u16string http_mime_;
+    std::u16string http_ua_;
+    DWORD http_bindf_ = 0;
+    DWORD http_bindinfo_opts_ = 0;
+    DWORD http_bind_verb_ = 0;
+    DWORD http_status_ = 200;
+    ULONG http_content_len_ = 0;
+    bool http_has_accept_ranges_ = false;
+    bool http_active_ = false;
+    bool http_eof_ = false;
+    bool http_result_reported_ = false;
+    bool http_headers_delivered_ = false;
+    bool http_need_more_ = false;
+    bool http_more_pending_ = false;
+    bool http_error_ = false;
+    bool http_is_empty_ = false;
+    HRESULT http_err_hr_ = S_OK;
+    DWORD http_err_win32_ = 0;
 
     struct InfoSub final : public IInternetProtocolInfo_m {
         ProtocolObj *o_;
@@ -3889,9 +4055,757 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
         }
     };
 
+    struct HttpInfoSub final : public IWinInetHttpInfo_m {
+        ProtocolObj *o_;
+        explicit HttpInfoSub(ProtocolObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+
+        HRESULT WINAPI QueryOption(DWORD dwOption, void *pBuffer, DWORD *pcbBuf) override
+        {
+            if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
+            HttpHandles *hh = nullptr;
+            pthread_mutex_lock(&o_->mu_);
+            if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
+            pthread_mutex_unlock(&o_->mu_);
+            if (!hh) return S_FALSE;
+            HANDLE hrq = hh->req();
+            auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *)>("wininet", "InternetQueryOptionA");
+            BOOL ok = (hrq && fn) ? fn(hrq, dwOption, pBuffer, pcbBuf) : FALSE;
+            hh->drop();
+            return ok ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI QueryInfo(DWORD dwOption, void *pBuffer, DWORD *pcbBuf,
+                                 DWORD *pdwFlags, DWORD *pdwReserved) override
+        {
+            (void)pdwReserved;
+            if (!pcbBuf || !tt_mem_writable(pcbBuf, sizeof(DWORD))) return E_POINTER;
+            HttpHandles *hh = nullptr;
+            pthread_mutex_lock(&o_->mu_);
+            if (o_->http_handles_) { hh = o_->http_handles_; hh->grab(); }
+            pthread_mutex_unlock(&o_->mu_);
+            if (!hh) return S_FALSE;
+            HANDLE hrq = hh->req();
+            auto fn = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoA");
+            DWORD idx = 0;
+            DWORD *pidx = pdwFlags;
+            if (pidx && !tt_mem_writable(pidx, sizeof(DWORD))) { hh->drop(); return E_POINTER; }
+            if (!pidx) pidx = &idx;
+            BOOL ok = (hrq && fn) ? fn(hrq, dwOption, pBuffer, pcbBuf, pidx) : FALSE;
+            hh->drop();
+            return ok ? S_OK : S_FALSE;
+        }
+    };
+
     InfoSub     info_;
     PrioritySub prio_;
     SinkSub     sink_;
+    HttpInfoSub http_info_;
+
+    static bool parse_http_url(const std::u16string &u, bool *is_https,
+                               std::u16string *host, WORD *port, std::u16string *path)
+    {
+        size_t pos = 0;
+        if (starts_with_ci(u, u"https://")) { *is_https = true; pos = 8; *port = 443; }
+        else if (starts_with_ci(u, u"http://")) { *is_https = false; pos = 7; *port = 80; }
+        else return false;
+        size_t slash = u.find(u'/', pos);
+        size_t qmark = u.find(u'?', pos);
+        size_t end_auth = std::min(slash, qmark);
+        std::u16string auth = (end_auth == std::u16string::npos) ? u.substr(pos) : u.substr(pos, end_auth - pos);
+        size_t at = auth.rfind(u'@');
+        if (at != std::u16string::npos) auth = auth.substr(at + 1);
+        size_t colon = auth.rfind(u':');
+        if (colon != std::u16string::npos) {
+            *host = auth.substr(0, colon);
+            std::string ps = u16_to_utf8(auth.substr(colon + 1));
+            unsigned long pv = strtoul(ps.c_str(), nullptr, 10);
+            if (pv > 0 && pv <= 65535) *port = (WORD)pv;
+        } else {
+            *host = auth;
+        }
+        if (host->empty()) return false;
+        if (end_auth == std::u16string::npos) *path = u"/";
+        else if (u[end_auth] == u'?') *path = u"/" + u.substr(end_auth);
+        else *path = u.substr(end_auth);
+        return true;
+    }
+
+    static DWORD WINAPI http_worker_entry(void *param)
+    {
+        static_cast<ProtocolObj *>(param)->http_worker_main();
+        return 0;
+    }
+
+    void http_cleanup_cache_file()
+    {
+        std::u16string cp;
+        pthread_mutex_lock(&mu_);
+        cp = std::move(http_cache_path_);
+        pthread_mutex_unlock(&mu_);
+        if (!cp.empty()) {
+            if (auto df = lookup_api<BOOL (WINAPI *)(const WCHAR *)>("kernel32", "DeleteFileW"))
+                df((const WCHAR *)cp.c_str());
+        }
+    }
+
+    void http_stop_worker()
+    {
+        HANDLE hTh = nullptr;
+        DWORD wtid = 0;
+        HttpHandles *old_h = nullptr;
+        std::shared_ptr<IInternetProtocolSink_m> old_sink;
+        std::shared_ptr<IHttpNegotiate_m> old_neg;
+        std::shared_ptr<IStream_m> old_stm;
+        pthread_mutex_lock(&mu_);
+        aborted_ = true;
+        http_active_ = false;
+        http_result_reported_ = false;
+        hTh = worker_thread_; worker_thread_ = nullptr;
+        wtid = worker_tid_; worker_tid_ = 0;
+        old_h = http_handles_; http_handles_ = nullptr;
+        old_sink = std::move(http_sink_);
+        old_neg = std::move(http_neg_);
+        old_stm = std::move(post_stream_);
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(&mu_);
+        if (old_h) { old_h->close_now(); old_h->drop(); }
+        if (hTh) {
+            auto gctid = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentThreadId");
+            auto wfso  = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+            auto ch    = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+            if (wfso && (!gctid || gctid() != wtid)) wfso(hTh, 5000);
+            if (ch) ch(hTh);
+        }
+        old_sink.reset();
+        old_neg.reset();
+        old_stm.reset();
+        http_cleanup_cache_file();
+    }
+
+    void http_worker_main()
+    {
+        auto iopen   = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
+        auto iconn   = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, WORD, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetConnectW");
+        auto hopen   = lookup_api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR **, DWORD, DWORD_PTR)>("wininet", "HttpOpenRequestW");
+        auto haddh   = lookup_api<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD)>("wininet", "HttpAddRequestHeadersW");
+        auto hsend   = lookup_api<BOOL (WINAPI *)(HANDLE, const WCHAR *, DWORD, void *, DWORD)>("wininet", "HttpSendRequestW");
+        auto hqinfo  = lookup_api<BOOL (WINAPI *)(HANDLE, DWORD, void *, DWORD *, DWORD *)>("wininet", "HttpQueryInfoW");
+        auto iread   = lookup_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *)>("wininet", "InternetReadFile");
+        auto iclose  = lookup_api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+        auto gle     = lookup_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+
+        std::u16string url, ua, addl_hdrs;
+        DWORD bindf = 0, bopts = 0, verb_id = 0;
+        std::shared_ptr<IInternetProtocolSink_m> sink;
+        bool has_post_stream = false;
+        pthread_mutex_lock(&mu_);
+        url = last_url_;
+        ua = http_ua_;
+        addl_hdrs = http_addl_headers_;
+        bindf = http_bindf_;
+        bopts = http_bindinfo_opts_;
+        verb_id = http_bind_verb_;
+        sink = http_sink_;
+        has_post_stream = (post_stream_ != nullptr);
+        pthread_mutex_unlock(&mu_);
+
+        auto is_aborted = [&]() -> bool {
+            pthread_mutex_lock(&mu_);
+            bool a = aborted_;
+            pthread_mutex_unlock(&mu_);
+            return a;
+        };
+
+        auto emit_error = [&](HRESULT hr, DWORD w32, const std::u16string &redir) {
+            pthread_mutex_lock(&mu_);
+            http_error_ = true;
+            http_err_hr_ = hr;
+            http_err_win32_ = w32;
+            http_redirect_url_ = redir;
+            http_eof_ = true;
+            bool ab = aborted_;
+            bool rep = http_result_reported_;
+            if (!ab && !rep && !(bindf & BINDF_FROMURLMON_m)) http_result_reported_ = true;
+            pthread_cond_broadcast(&cv_);
+            pthread_mutex_unlock(&mu_);
+            if (ab || !sink) return;
+            if (bindf & BINDF_FROMURLMON_m) {
+                PROTOCOLDATA_m pd{};
+                pd.dwState = HSTATE_ERROR;
+                sink->Switch(&pd);
+            } else if (!rep) {
+                sink->ReportResult(hr, w32, redir.empty() ? nullptr : (const WCHAR *)redir.c_str());
+            }
+        };
+
+        if (!iopen || !iconn || !hopen || !hsend || !hqinfo || !iread || !iclose) {
+            emit_error(INET_E_CANNOT_CONNECT_m, 12029, u"");
+            return;
+        }
+
+        bool is_https = false;
+        std::u16string host, path;
+        WORD port = 80;
+        if (!parse_http_url(url, &is_https, &host, &port, &path)) {
+            emit_error(INET_E_INVALID_URL_m, 12005, u"");
+            return;
+        }
+
+        /* First-time host progress notifications */
+        bool first_host = false;
+        {
+            std::string hl = u16_to_utf8(host);
+            for (char &ch : hl) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            pthread_mutex_lock(&g_http_proto_mu);
+            if (g_http_seen_hosts.find(hl) == g_http_seen_hosts.end()) {
+                g_http_seen_hosts.insert(hl);
+                first_host = true;
+            }
+            pthread_mutex_unlock(&g_http_proto_mu);
+        }
+        static const WCHAR kEmptyW[] = { 0 };
+        if (sink && !is_aborted()) {
+            if (first_host) {
+                sink->ReportProgress(BINDSTATUS_FINDINGRESOURCE_m, (const WCHAR *)host.c_str());
+                sink->ReportProgress(BINDSTATUS_CONNECTING_m, (const WCHAR *)host.c_str());
+            }
+            sink->ReportProgress(BINDSTATUS_SENDINGREQUEST_m, kEmptyW);
+        }
+
+        /* If POST with TYMED_ISTREAM, drive Stream::Read via Switch/Continue on worker thread */
+        if (has_post_stream && !is_aborted()) {
+            if (sink && (bindf & BINDF_FROMURLMON_m)) {
+                PROTOCOLDATA_m pd{};
+                pd.dwState = HSTATE_SEND_STREAM;
+                sink->Switch(&pd);
+            } else {
+                PROTOCOLDATA_m pd{};
+                pd.dwState = HSTATE_SEND_STREAM;
+                http_continue(&pd);
+            }
+        }
+        if (is_aborted()) return;
+
+        std::vector<uint8_t> body_to_send;
+        pthread_mutex_lock(&mu_);
+        body_to_send = post_body_;
+        pthread_mutex_unlock(&mu_);
+
+        std::u16string cur_url = url;
+        std::u16string cur_verb = (verb_id == 1) ? u"POST" : (verb_id == 2 ? u"PUT" : u"GET");
+        HttpHandles *active_hh = nullptr;
+
+        for (int hops = 0; hops <= 10; hops++) {
+            if (is_aborted()) { if (active_hh) active_hh->drop(); return; }
+            if (!parse_http_url(cur_url, &is_https, &host, &port, &path)) {
+                if (active_hh) active_hh->drop();
+                emit_error(INET_E_INVALID_URL_m, 12005, u"");
+                return;
+            }
+            if (ua.empty()) ua = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
+            HANDLE hInet = iopen((const WCHAR *)ua.c_str(), 0, nullptr, nullptr, 0);
+            if (!hInet) {
+                if (active_hh) active_hh->drop();
+                emit_error(INET_E_CANNOT_CONNECT_m, gle ? gle() : 12029, u"");
+                return;
+            }
+            HANDLE hConn = iconn(hInet, (const WCHAR *)host.c_str(), port, nullptr, nullptr, 3 /* HTTP */, 0, 0);
+            if (!hConn) {
+                DWORD e = gle ? gle() : 12029;
+                iclose(hInet);
+                if (active_hh) active_hh->drop();
+                emit_error(INET_E_CANNOT_CONNECT_m, e, u"");
+                return;
+            }
+            DWORD rflags = 0x80000000u /* RELOAD */ | 0x00200000u /* NO_AUTO_REDIRECT */ | 0x04000000u /* NO_CACHE_WRITE */;
+            if (is_https) rflags |= 0x00800000u /* SECURE */;
+            HANDLE hReq = hopen(hConn, (const WCHAR *)cur_verb.c_str(), (const WCHAR *)path.c_str(),
+                                nullptr, nullptr, nullptr, rflags, 0);
+            if (!hReq) {
+                DWORD e = gle ? gle() : 12029;
+                iclose(hConn); iclose(hInet);
+                if (active_hh) active_hh->drop();
+                emit_error(INET_E_CANNOT_CONNECT_m, e, u"");
+                return;
+            }
+            if (hops == 0 && !addl_hdrs.empty() && haddh)
+                haddh(hReq, (const WCHAR *)addl_hdrs.c_str(), (DWORD)addl_hdrs.size(), 0x20000000u | 0x80000000u);
+
+            HttpHandles *hh = new (std::nothrow) HttpHandles(hInet, hConn, hReq);
+            if (!hh) {
+                iclose(hReq); iclose(hConn); iclose(hInet);
+                if (active_hh) active_hh->drop();
+                emit_error(E_OUTOFMEMORY, 0, u"");
+                return;
+            }
+            HttpHandles *prev = nullptr;
+            bool ab = false;
+            pthread_mutex_lock(&mu_);
+            if (aborted_) {
+                ab = true;
+            } else {
+                prev = http_handles_;
+                hh->grab(); /* object ref */
+                http_handles_ = hh;
+            }
+            pthread_mutex_unlock(&mu_);
+            if (prev) { prev->close_now(); prev->drop(); }
+            if (active_hh) { active_hh->drop(); active_hh = nullptr; }
+            if (ab) { hh->close_now(); hh->drop(); return; }
+            active_hh = hh;
+
+            BOOL sent = hsend(hReq, nullptr, 0,
+                              (hops == 0 && !body_to_send.empty()) ? body_to_send.data() : nullptr,
+                              (hops == 0) ? (DWORD)body_to_send.size() : 0);
+            if (!sent) {
+                DWORD e = gle ? gle() : 12029;
+                if (active_hh) { active_hh->drop(); active_hh = nullptr; }
+                emit_error(INET_E_CANNOT_CONNECT_m, e, u"");
+                return;
+            }
+            if (is_aborted()) { active_hh->drop(); return; }
+
+            DWORD status = 200, ssz = sizeof(status), idx = 0;
+            hqinfo(hReq, 19 /* STATUS_CODE */ | 0x20000000u /* NUMBER */, &status, &ssz, &idx);
+
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                WCHAR loc_buf[2048] = {};
+                DWORD lsz = sizeof(loc_buf);
+                idx = 0;
+                if (hqinfo(hReq, 33 /* LOCATION */, loc_buf, &lsz, &idx) && loc_buf[0]) {
+                    std::u16string loc((const char16_t *)loc_buf);
+                    if (!starts_with_ci(loc, u"http://") && !starts_with_ci(loc, u"https://")) {
+                        std::u16string base = (is_https ? u"https://" : u"http://") + host;
+                        if ((is_https && port != 443) || (!is_https && port != 80)) {
+                            std::string ps = std::to_string(port);
+                            base += u":" + utf8_to_u16(reinterpret_cast<const uint8_t *>(ps.data()), ps.size());
+                        }
+                        if (!loc.empty() && loc[0] == u'/') loc = base + loc;
+                        else loc = base + u"/" + loc;
+                    }
+                    if (bopts & BINDINFO_OPTIONS_DISABLEAUTOREDIRECTS_m) {
+                        active_hh->drop();
+                        emit_error(INET_E_REDIRECT_FAILED_m, 0, loc);
+                        return;
+                    }
+                    if (sink && !is_aborted())
+                        sink->ReportProgress(BINDSTATUS_REDIRECTING_m, (const WCHAR *)loc.c_str());
+                    cur_url = loc;
+                    if (status == 301 || status == 302 || status == 303) {
+                        cur_verb = u"GET";
+                        body_to_send.clear();
+                    }
+                    continue;
+                }
+            }
+
+            /* Final response headers */
+            std::u16string raw_hdrs, mime;
+            DWORD rh_sz = 0; idx = 0;
+            hqinfo(hReq, 22 /* RAW_HEADERS_CRLF */, nullptr, &rh_sz, &idx);
+            if (rh_sz > 0 && rh_sz <= (1u << 20)) {
+                std::vector<WCHAR> rb(rh_sz / sizeof(WCHAR) + 2, 0);
+                idx = 0;
+                if (hqinfo(hReq, 22, rb.data(), &rh_sz, &idx))
+                    raw_hdrs.assign((const char16_t *)rb.data());
+            }
+            WCHAR ct_buf[256] = {}; DWORD ct_sz = sizeof(ct_buf); idx = 0;
+            if (hqinfo(hReq, 1 /* CONTENT_TYPE */, ct_buf, &ct_sz, &idx) && ct_buf[0]) {
+                mime.assign((const char16_t *)ct_buf);
+                size_t sc = mime.find(u';');
+                if (sc != std::u16string::npos) mime.resize(sc);
+                while (!mime.empty() && (mime.back() == u' ' || mime.back() == u'\t')) mime.pop_back();
+            }
+            if (mime.empty()) mime = u"text/html";
+
+            DWORD clen = 0, cl_sz = sizeof(clen); idx = 0;
+            if (!hqinfo(hReq, 5 /* CONTENT_LENGTH */ | 0x20000000u, &clen, &cl_sz, &idx)) clen = 0;
+
+            WCHAR ar_buf[64] = {}; DWORD ar_sz = sizeof(ar_buf); idx = 0;
+            bool has_ar = hqinfo(hReq, 42 /* ACCEPT_RANGES */, ar_buf, &ar_sz, &idx) != FALSE;
+
+            /* Read first chunk (up to 2048 bytes so large bodies stream across Read calls) */
+            std::vector<uint8_t> first_chunk;
+            bool eof_now = false;
+            while (first_chunk.size() < 2048 && !is_aborted()) {
+                uint8_t tmp[2048];
+                DWORD want = (DWORD)(2048 - first_chunk.size());
+                DWORD got = 0;
+                if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
+                if (got == 0) { eof_now = true; break; }
+                first_chunk.insert(first_chunk.end(), tmp, tmp + got);
+                if (clen > 0 && first_chunk.size() >= clen) { eof_now = true; break; }
+            }
+            if (is_aborted()) { active_hh->drop(); return; }
+
+            /* Create temp cache file when BINDF_NEEDFILE is requested */
+            std::u16string cache_path;
+            if (bindf & BINDF_NEEDFILE_m) {
+                auto gtp = lookup_api<DWORD (WINAPI *)(DWORD, WCHAR *)>("kernel32", "GetTempPathW");
+                auto gtf = lookup_api<UINT (WINAPI *)(const WCHAR *, const WCHAR *, UINT, WCHAR *)>("kernel32", "GetTempFileNameW");
+                auto cf  = lookup_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+                auto wf  = lookup_api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+                auto ch  = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+                if (gtp && gtf && cf && wf && ch) {
+                    WCHAR tdir[260] = {}, tfile[260] = {};
+                    static const WCHAR kPfx[] = { 'u','r','l',0 };
+                    if (gtp(260, tdir) && gtf(tdir, kPfx, 0, tfile)) {
+                        HANDLE hf = cf(tfile, 0x40000000u, 1, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+                        if (hf != INVALID_HANDLE_VALUE) {
+                            DWORD wr = 0;
+                            if (!first_chunk.empty()) wf(hf, first_chunk.data(), (DWORD)first_chunk.size(), &wr, nullptr);
+                            ch(hf);
+                            cache_path.assign((const char16_t *)tfile);
+                        }
+                    }
+                }
+            }
+
+            bool empty_now = first_chunk.empty() && eof_now;
+            pthread_mutex_lock(&mu_);
+            http_status_ = status;
+            http_raw_headers_ = std::move(raw_hdrs);
+            http_mime_ = std::move(mime);
+            http_content_len_ = clen ? (ULONG)clen : (ULONG)first_chunk.size();
+            http_has_accept_ranges_ = has_ar;
+            http_cache_path_ = cache_path;
+            data_ = std::move(first_chunk);
+            pos_ = 0;
+            http_eof_ = eof_now;
+            http_is_empty_ = empty_now;
+            pthread_cond_broadcast(&cv_);
+            pthread_mutex_unlock(&mu_);
+
+            /* Deliver header + first data notification */
+            if (sink && !is_aborted()) {
+                PROTOCOLDATA_m pd{};
+                pd.dwState = HSTATE_HEADERS;
+                if (bindf & BINDF_FROMURLMON_m) sink->Switch(&pd);
+                else http_continue(&pd);
+            } else {
+                pthread_mutex_lock(&mu_);
+                http_headers_delivered_ = true;
+                pthread_mutex_unlock(&mu_);
+            }
+
+            /* Stream remaining chunks on demand when Read() hits E_PENDING */
+            while (!eof_now && !is_aborted()) {
+                pthread_mutex_lock(&mu_);
+                while (!http_need_more_ && !aborted_) pthread_cond_wait(&cv_, &mu_);
+                bool ab_now = aborted_;
+                http_need_more_ = false;
+                pthread_mutex_unlock(&mu_);
+                if (ab_now) break;
+
+                std::vector<uint8_t> more;
+                while (more.size() < 16384 && !is_aborted()) {
+                    uint8_t tmp[4096];
+                    DWORD want = (DWORD)std::min<size_t>(sizeof(tmp), 16384 - more.size());
+                    DWORD got = 0;
+                    if (!iread(hReq, tmp, want, &got)) { eof_now = true; break; }
+                    if (got == 0) { eof_now = true; break; }
+                    more.insert(more.end(), tmp, tmp + got);
+                }
+                if (is_aborted()) break;
+                pthread_mutex_lock(&mu_);
+                if (data_.size() + more.size() <= 64u * 1024u * 1024u)
+                    data_.insert(data_.end(), more.begin(), more.end());
+                else
+                    eof_now = true;
+                if (clen > 0 && data_.size() >= clen) eof_now = true;
+                if (eof_now) http_eof_ = true;
+                http_more_pending_ = false;
+                pthread_cond_broadcast(&cv_);
+                pthread_mutex_unlock(&mu_);
+
+                if (sink && !is_aborted()) {
+                    PROTOCOLDATA_m pd{};
+                    pd.dwState = HSTATE_MORE_DATA;
+                    if (bindf & BINDF_FROMURLMON_m) sink->Switch(&pd);
+                    else http_continue(&pd);
+                }
+            }
+
+            active_hh->drop();
+            return;
+        }
+        if (active_hh) active_hh->drop();
+        emit_error(INET_E_REDIRECT_FAILED_m, 0, u"");
+    }
+
+    HRESULT http_continue(PROTOCOLDATA_m *pd)
+    {
+        if (!pd) return S_OK;
+        std::shared_ptr<IInternetProtocolSink_m> sink;
+        std::shared_ptr<IHttpNegotiate_m> neg;
+        std::shared_ptr<IStream_m> pstm;
+        std::u16string raw_hdrs, mime, cache_path, redir;
+        DWORD bindf = 0, status = 200, err_w32 = 0;
+        ULONG prog = 0, maxp = 0;
+        bool has_ar = false, is_empty = false, ab = false;
+        HRESULT saved_err_hr = S_OK;
+
+        pthread_mutex_lock(&mu_);
+        ab = aborted_;
+        sink = http_sink_;
+        neg = http_neg_;
+        pstm = post_stream_;
+        bindf = http_bindf_;
+        status = http_status_;
+        raw_hdrs = http_raw_headers_;
+        mime = http_mime_;
+        cache_path = http_cache_path_;
+        has_ar = http_has_accept_ranges_;
+        is_empty = http_is_empty_;
+        prog = (ULONG)data_.size();
+        maxp = http_content_len_ ? http_content_len_ : prog;
+        saved_err_hr = http_err_hr_;
+        err_w32 = http_err_win32_;
+        redir = http_redirect_url_;
+        pthread_mutex_unlock(&mu_);
+
+        if (ab || !sink) return S_OK;
+
+        if (pd->dwState == HSTATE_SEND_STREAM) {
+            if (pstm) {
+                std::vector<uint8_t> buf(0x20000);
+                std::vector<uint8_t> body;
+                for (;;) {
+                    ULONG got = 0;
+                    HRESULT rhr = pstm->Read(buf.data(), 0x20000, &got);
+                    if (err_hr(rhr) || got == 0) break;
+                    if (got > 0x20000 || body.size() + got > 64u * 1024u * 1024u) break;
+                    body.insert(body.end(), buf.data(), buf.data() + got);
+                    if (rhr == S_FALSE) break;
+                }
+                pthread_mutex_lock(&mu_);
+                post_body_ = std::move(body);
+                pthread_mutex_unlock(&mu_);
+            }
+            static const WCHAR kEmptyW[] = { 0 };
+            sink->ReportProgress(BINDSTATUS_SENDINGREQUEST_m, kEmptyW);
+            return S_OK;
+        }
+
+        if (pd->dwState == HSTATE_HEADERS) {
+            if (neg) {
+                neg->OnResponse(status, (const WCHAR *)raw_hdrs.c_str(), nullptr, nullptr);
+            }
+            if (bindf & BINDF_FROMURLMON_m) {
+                if (has_ar) sink->ReportProgress(BINDSTATUS_ACCEPTRANGES_m, nullptr);
+                sink->ReportProgress(BINDSTATUS_MIMETYPEAVAILABLE_m, (const WCHAR *)mime.c_str());
+                if ((bindf & BINDF_NEEDFILE_m) && !cache_path.empty())
+                    sink->ReportProgress(BINDSTATUS_CACHEFILENAMEAVAILABLE_m, (const WCHAR *)cache_path.c_str());
+            } else {
+                sink->ReportProgress(BINDSTATUS_RAWMIMETYPE_m, (const WCHAR *)mime.c_str());
+            }
+            pthread_mutex_lock(&mu_);
+            http_headers_delivered_ = true;
+            pthread_mutex_unlock(&mu_);
+            if (is_empty) {
+                sink->ReportData(BSCF_FIRSTDATANOTIFICATION_m | BSCF_LASTDATANOTIFICATION_m, 0, 0);
+            } else {
+                sink->ReportData(BSCF_FIRSTDATANOTIFICATION_m, prog, maxp);
+            }
+            return S_OK;
+        }
+
+        if (pd->dwState == HSTATE_MORE_DATA) {
+            sink->ReportData(BSCF_INTERMEDIATEDATANOTIFICATION_m, prog, maxp);
+            return S_OK;
+        }
+
+        if (pd->dwState == HSTATE_ERROR) {
+            bool emit = false;
+            pthread_mutex_lock(&mu_);
+            if (!http_result_reported_) { http_result_reported_ = true; emit = true; }
+            pthread_mutex_unlock(&mu_);
+            if (emit) sink->ReportResult(saved_err_hr, err_w32, redir.empty() ? nullptr : (const WCHAR *)redir.c_str());
+            return S_OK;
+        }
+        return S_OK;
+    }
+
+    HRESULT http_start(const std::u16string &url, IInternetProtocolSink_m *pOIProtSink,
+                       IInternetBindInfo_m *pOIBindInfo)
+    {
+        std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
+        if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
+
+        bool is_https = false;
+        std::u16string host, path;
+        WORD port = 80;
+        if (!parse_http_url(url, &is_https, &host, &port, &path)) return INET_E_INVALID_URL_m;
+
+        http_stop_worker();
+
+        /* Query bind info (extract verb, options, POST payload) */
+        DWORD bindf = 0, bopts = 0, verb_id = 0;
+        std::vector<uint8_t> post_body;
+        std::shared_ptr<IStream_m> post_stm;
+        if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+            BINDINFO_m bi{};
+            bi.cbSize = sizeof(BINDINFO_m);
+            if (pOIBindInfo->GetBindInfo(&bindf, &bi) >= 0) {
+                bopts = bi.dwOptions;
+                verb_id = bi.dwBindVerb;
+                if (verb_id == 1 /* BINDVERB_POST */) {
+                    if (bi.stgmedData.tymed == 1 /* TYMED_HGLOBAL */ && bi.stgmedData.hGlobal) {
+                        size_t gsz = 0;
+                        if (tt_global_size(bi.stgmedData.hGlobal, &gsz)) {
+                            size_t want = bi.cbstgmedData;
+                            if (want > gsz) want = gsz;
+                            if (want > 64u * 1024u * 1024u) want = 64u * 1024u * 1024u;
+                            void *ptr = tt_global_lock(bi.stgmedData.hGlobal);
+                            if (ptr && want > 0 && tt_mem_readable(ptr, want))
+                                post_body.assign((const uint8_t *)ptr, (const uint8_t *)ptr + want);
+                            if (ptr) tt_global_unlock(bi.stgmedData.hGlobal);
+                        }
+                    } else if (bi.stgmedData.tymed == 4 /* TYMED_ISTREAM */ && bi.stgmedData.pstm) {
+                        auto *s = static_cast<IStream_m *>(bi.stgmedData.pstm);
+                        if (probe_com_obj(s)) post_stm = make_com_ref(s, true);
+                    }
+                }
+                if (auto rel = lookup_api<void (WINAPI *)(void *)>("urlmon", "ReleaseBindInfo"))
+                    rel(&bi);
+            }
+        }
+
+        /* Fast offline DNS reachability check so offline bwrap --unshare-net never hangs waiting on unresolvable hosts */
+        {
+            std::string h8 = u16_to_utf8(host);
+            struct addrinfo hints{}, *res = nullptr;
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_STREAM;
+            int rc = getaddrinfo(h8.c_str(), nullptr, &hints, &res);
+            if (res) freeaddrinfo(res);
+            if (rc != 0) return INET_E_CANNOT_CONNECT_m;
+        }
+
+        if (pOIProtSink && !(bindf & BINDF_FROMURLMON_m))
+            pOIProtSink->ReportProgress(BINDSTATUS_DIRECTBIND_m, nullptr);
+
+        /* Fetch User-Agent once per process (matches Windows urlmon caching) */
+        std::u16string ua;
+        {
+            bool need_ua = false;
+            pthread_mutex_lock(&g_http_proto_mu);
+            need_ua = !g_http_ua_fetched;
+            ua = g_http_ua;
+            pthread_mutex_unlock(&g_http_proto_mu);
+            if (need_ua && pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+                WCHAR *ua_ptr = nullptr;
+                ULONG fetched = 0;
+                if (pOIBindInfo->GetBindString(BINDSTRING_USER_AGENT_m, &ua_ptr, 1, &fetched) >= 0 && ua_ptr) {
+                    read_wstr(ua_ptr, ua);
+                    tt_CoTaskMemFree(ua_ptr);
+                }
+                pthread_mutex_lock(&g_http_proto_mu);
+                g_http_ua_fetched = true;
+                g_http_ua = ua;
+                pthread_mutex_unlock(&g_http_proto_mu);
+            }
+        }
+
+        /* Query Accept-MIMEs */
+        if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+            WCHAR *mimes[256] = {};
+            ULONG fetched = 256;
+            if (pOIBindInfo->GetBindString(BINDSTRING_ACCEPT_MIMES_m, mimes, 256, &fetched) >= 0) {
+                ULONG n = fetched < 256 ? fetched : 256;
+                for (ULONG i = 0; i < n; i++) if (mimes[i]) tt_CoTaskMemFree(mimes[i]);
+            }
+        }
+
+        /* Query IHttpNegotiate / IHttpNegotiate2 via sink's IServiceProvider */
+        std::shared_ptr<IHttpNegotiate_m> neg;
+        std::u16string addl_hdrs;
+        if (pOIProtSink) {
+            IServiceProvider_m *sp = nullptr;
+            if (pOIProtSink->QueryInterface(IID_IServiceProvider_m, (void **)&sp) == S_OK && sp && probe_com_obj(sp)) {
+                IHttpNegotiate_m *hn = nullptr;
+                if (sp->QueryService(IID_IHttpNegotiate_m, IID_IHttpNegotiate_m, (void **)&hn) == S_OK && hn && probe_com_obj(hn)) {
+                    neg = make_com_ref(hn, false);
+                    WCHAR *extra = nullptr;
+                    static const WCHAR kEmptyW[] = { 0 };
+                    if (hn->BeginningTransaction((const WCHAR *)url.c_str(), kEmptyW, 0, &extra) >= 0 && extra) {
+                        read_wstr(extra, addl_hdrs);
+                        tt_CoTaskMemFree(extra);
+                    }
+                }
+                IHttpNegotiate2_m *hn2 = nullptr;
+                if (sp->QueryService(IID_IHttpNegotiate2_m, IID_IHttpNegotiate2_m, (void **)&hn2) == S_OK && hn2 && probe_com_obj(hn2)) {
+                    BYTE sid[512] = {};
+                    DWORD cbsid = sizeof(sid);
+                    hn2->GetRootSecurityId(sid, &cbsid, 0);
+                    hn2->Release();
+                }
+                sp->Release();
+            }
+        }
+
+        if (verb_id == 1 /* BINDVERB_POST */) {
+            if (pOIBindInfo && probe_com_obj(pOIBindInfo)) {
+                WCHAR *pc = nullptr;
+                ULONG fetched = 0;
+                if (pOIBindInfo->GetBindString(BINDSTRING_POST_COOKIE_m, &pc, 1, &fetched) >= 0 && pc)
+                    tt_CoTaskMemFree(pc);
+            }
+            if (post_stm) post_stm->Seek(0, 0 /* STREAM_SEEK_SET */, nullptr);
+        }
+
+        auto sink_ref = make_com_ref(pOIProtSink, true);
+        pthread_mutex_lock(&mu_);
+        data_.clear();
+        pos_ = 0;
+        aborted_ = false;
+        terminated_ = false;
+        http_active_ = true;
+        http_eof_ = false;
+        http_result_reported_ = false;
+        http_headers_delivered_ = false;
+        http_need_more_ = false;
+        http_more_pending_ = false;
+        http_error_ = false;
+        http_is_empty_ = false;
+        http_err_hr_ = S_OK;
+        http_err_win32_ = 0;
+        http_status_ = 200;
+        http_content_len_ = 0;
+        http_has_accept_ranges_ = false;
+        http_bindf_ = bindf;
+        http_bindinfo_opts_ = bopts;
+        http_bind_verb_ = verb_id;
+        http_ua_ = std::move(ua);
+        http_addl_headers_ = std::move(addl_hdrs);
+        http_redirect_url_.clear();
+        http_raw_headers_.clear();
+        http_mime_.clear();
+        http_sink_ = std::move(sink_ref);
+        http_neg_ = std::move(neg);
+        post_stream_ = std::move(post_stm);
+        post_body_ = std::move(post_body);
+        pthread_mutex_unlock(&mu_);
+
+        auto cth = lookup_api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
+        if (!cth) {
+            http_stop_worker();
+            return E_UNEXPECTED_m;
+        }
+        DWORD tid = 0;
+        HANDLE hTh = cth(nullptr, 0, http_worker_entry, this, 0, &tid);
+        if (!hTh) {
+            http_stop_worker();
+            return E_OUTOFMEMORY;
+        }
+        pthread_mutex_lock(&mu_);
+        worker_thread_ = hTh;
+        worker_tid_ = tid;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
 
     bool load_res_url(const std::u16string &url, std::vector<uint8_t> &out)
     {
@@ -3899,13 +4813,15 @@ class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> 
     }
 
 public:
-    explicit ProtocolObj(ProtoKind k) : kind_(k), info_(this), prio_(this), sink_(this)
+    explicit ProtocolObj(ProtoKind k) : kind_(k), info_(this), prio_(this), sink_(this), http_info_(this)
     {
         if (kind_ != ProtoKind::About) ::tt_urlmon_obj_addref();
     }
     ~ProtocolObj()
     {
+        http_stop_worker();
         filter_sink_.reset();
+        pthread_cond_destroy(&cv_);
         pthread_mutex_destroy(&mu_);
         if (kind_ != ProtoKind::About) ::tt_urlmon_obj_release();
     }
@@ -3927,6 +4843,10 @@ public:
         }
         if (kind_ == ProtoKind::DeCompFilter && giid == IID_IInternetProtocolSink_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolSink_m *>(&sink_); return S_OK;
+        }
+        if ((kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) &&
+            (giid == IID_IWinInetInfo_m || giid == IID_IWinInetHttpInfo_m)) {
+            AddRef(); *ppv = static_cast<IWinInetHttpInfo_m *>(&http_info_); return S_OK;
         }
         {
             pthread_mutex_lock(&mu_);
@@ -4195,7 +5115,11 @@ public:
             return S_OK;
         }
 
-        /* Network protocols (http/https/ftp/gopher): query bind info, then connect via wininet so unreachable hosts fail instead of faking S_OK */
+        if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
+            return http_start(url, pOIProtSink, pOIBindInfo);
+        }
+
+        /* Remaining network protocols (ftp/gopher): query bind info, then connect via wininet so unreachable hosts fail instead of faking S_OK */
         std::u16string expected = std::u16string(proto_scheme_name(kind_)) + u":";
         if (!starts_with_ci(url, expected.c_str())) return INET_E_INVALID_URL_m;
         query_bind_info(pOIBindInfo);
@@ -4245,14 +5169,52 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI Continue(PROTOCOLDATA_m *) override { return S_OK; }
-    HRESULT WINAPI Abort(HRESULT, DWORD) override
+    HRESULT WINAPI Continue(PROTOCOLDATA_m *pd) override
     {
+        if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https)
+            return http_continue(pd);
+        return S_OK;
+    }
+    HRESULT WINAPI Abort(HRESULT hrReason, DWORD) override
+    {
+        if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
+            std::shared_ptr<IInternetProtocolSink_m> sink;
+            HttpHandles *hh = nullptr;
+            bool emit = false;
+            pthread_mutex_lock(&mu_);
+            if (!http_active_) {
+                aborted_ = true;
+                pthread_mutex_unlock(&mu_);
+                return S_OK;
+            }
+            if (http_result_reported_) {
+                pthread_mutex_unlock(&mu_);
+                return INET_E_RESULT_DISPATCHED_m;
+            }
+            aborted_ = true;
+            http_eof_ = true;
+            http_result_reported_ = true;
+            emit = true;
+            sink = http_sink_;
+            if (http_handles_) { hh = http_handles_; hh->grab(); }
+            pthread_cond_broadcast(&cv_);
+            pthread_mutex_unlock(&mu_);
+            if (hh) { hh->close_now(); hh->drop(); }
+            if (emit && sink) sink->ReportResult(hrReason, 0, nullptr);
+            return S_OK;
+        }
         pthread_mutex_lock(&mu_); aborted_ = true; pthread_mutex_unlock(&mu_);
         return S_OK;
     }
     HRESULT WINAPI Terminate(DWORD) override
     {
+        if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
+            http_stop_worker();
+            pthread_mutex_lock(&mu_);
+            terminated_ = true;
+            pthread_mutex_unlock(&mu_);
+            return S_OK;
+        }
         std::shared_ptr<IInternetProtocolSink_m> old;
         pthread_mutex_lock(&mu_);
         terminated_ = true;
@@ -4276,6 +5238,60 @@ public:
             *pcbRead = 0;
         }
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return E_POINTER;
+
+        if (kind_ == ProtoKind::Http || kind_ == ProtoKind::Https) {
+            std::vector<uint8_t> snap;
+            std::shared_ptr<IInternetProtocolSink_m> sink;
+            ULONG total = 0;
+            bool need_wait = false, emit_eof = false, is_empty = false, has_err = false;
+            HRESULT err_hr = S_OK;
+            DWORD err_w32 = 0;
+            std::u16string redir;
+
+            pthread_mutex_lock(&mu_);
+            size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;
+            size_t n = (cb < avail) ? (size_t)cb : avail;
+            if (n > 0) {
+                snap.assign(data_.data() + pos_, data_.data() + pos_ + n);
+                pos_ += n;
+            } else if (http_active_ && !http_eof_ && !aborted_) {
+                need_wait = true;
+                if (http_headers_delivered_ && !http_more_pending_) {
+                    http_more_pending_ = true;
+                    http_need_more_ = true;
+                    pthread_cond_broadcast(&cv_);
+                }
+            } else if (http_active_ && !http_result_reported_ && !aborted_) {
+                http_result_reported_ = true;
+                emit_eof = true;
+                sink = http_sink_;
+                total = (ULONG)data_.size();
+                is_empty = http_is_empty_;
+                has_err = http_error_;
+                err_hr = http_err_hr_;
+                err_w32 = http_err_win32_;
+                redir = http_redirect_url_;
+            }
+            pthread_mutex_unlock(&mu_);
+
+            if (n > 0) {
+                memcpy(pv, snap.data(), n);
+                if (pcbRead) *pcbRead = (ULONG)n;
+                return S_OK;
+            }
+            if (need_wait) return (HRESULT)0x8000000A; /* E_PENDING */
+            if (emit_eof && sink) {
+                if (!has_err) {
+                    if (!is_empty)
+                        sink->ReportData(BSCF_LASTDATANOTIFICATION_m | BSCF_INTERMEDIATEDATANOTIFICATION_m, total, total);
+                    sink->ReportResult(S_OK, 0, nullptr);
+                } else {
+                    sink->ReportResult(err_hr, err_w32, redir.empty() ? nullptr : (const WCHAR *)redir.c_str());
+                }
+            }
+            return S_FALSE;
+        }
+
         std::vector<uint8_t> snap;
         pthread_mutex_lock(&mu_);
         size_t avail = (pos_ < data_.size()) ? (data_.size() - pos_) : 0;

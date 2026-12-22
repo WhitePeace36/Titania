@@ -59,6 +59,8 @@ static constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_  = (HRESULT)0x80040111;
 static constexpr HRESULT E_UNEXPECTED_               = (HRESULT)0x8000FFFF;
 static constexpr HRESULT E_ACCESSDENIED_             = (HRESULT)0x80070005;
 static constexpr HRESULT E_PENDING_                  = (HRESULT)0x8000000A;
+static constexpr HRESULT DISP_E_UNKNOWNINTERFACE_    = (HRESULT)0x80020001;
+static constexpr HRESULT DISP_E_PARAMNOTFOUND_       = (HRESULT)0x80020004;
 static constexpr HRESULT DISP_E_BADPARAMCOUNT_       = (HRESULT)0x8002000E;
 static constexpr HRESULT DISP_E_EXCEPTION_           = (HRESULT)0x80020009;
 static constexpr HRESULT MK_E_SYNTAX_                = (HRESULT)0x800401E4;
@@ -82,7 +84,10 @@ static constexpr HRESULT DPNERR_UNINITIALIZED_       = (HRESULT)0x80158640;
 static constexpr HRESULT DPNERR_INVALIDFLAGS_        = (HRESULT)0x80158340;
 static constexpr HRESULT DPNERR_INVALIDPARAM_        = (HRESULT)0x80070057;
 static constexpr HRESULT DPNERR_INVALIDPOINTER_      = (HRESULT)0x80004003;
-static constexpr HRESULT WINHTTP_E_INVALID_STATE_    = (HRESULT)0x8000000A;
+static constexpr HRESULT WINHTTP_E_INVALID_STATE_           = (HRESULT)0x8000000A;
+static constexpr HRESULT WINHTTP_E_CANNOT_CALL_BEFORE_OPEN_ = (HRESULT)0x80072F44;
+static constexpr HRESULT WINHTTP_E_CANNOT_CALL_BEFORE_SEND_ = (HRESULT)0x80072F45;
+static constexpr HRESULT WINHTTP_E_CANNOT_CALL_AFTER_SEND_  = (HRESULT)0x80072F46;
 
 static constexpr WORD DISPATCH_METHOD_         = 0x1;
 static constexpr WORD DISPATCH_PROPERTYGET_    = 0x2;
@@ -1101,9 +1106,44 @@ public:
         };
         return dispatch_get_ids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p,
+    static bool is_wh_optional_missing(const VARIANT &v)
+    {
+        return v.vt == VT_EMPTY || v.vt == VT_ERROR;
+    }
+
+    static HRESULT parse_url_codepage(const VARIANT &v, LONG *out)
+    {
+        VARIANT val;
+        HRESULT hr = unwrap_variant_value(v, &val);
+        if (hr < 0) return hr;
+        if (val.vt == VT_BSTR) {
+            std::u16string u;
+            if (!safe_read_wstr(val.bstrVal, &u)) return E_INVALIDARG;
+            std::string s = ascii_lower(tt_u16_to_utf8(u));
+            static const struct { const char *name; LONG cp; } kCharsets[] = {
+                { "utf-8", 65001 }, { "utf8", 65001 }, { "utf-7", 65000 },
+                { "utf-16", 1200 }, { "unicode", 1200 },
+                { "us-ascii", 20127 }, { "ascii", 20127 },
+                { "iso-8859-1", 28591 }, { "latin1", 28591 },
+                { "windows-1252", 1252 }, { "windows-1251", 1251 }, { "windows-1250", 1250 },
+                { "shift_jis", 932 }, { "shift-jis", 932 },
+                { "gb2312", 936 }, { "gbk", 936 }, { "big5", 950 },
+                { "euc-kr", 51949 }, { "euc-jp", 51932 }, { "koi8-r", 20866 },
+            };
+            for (const auto &c : kCharsets) {
+                if (s == c.name) { *out = c.cp; return S_OK; }
+            }
+        }
+        return variant_to_long(v, out);
+    }
+
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p,
                           VARIANT *res, EXCEPINFO *, UINT *) override
     {
+        const GUID *rg = tt_refiid_ptr(riid);
+        if (!rg || !tt_mem_readable(rg, sizeof(GUID))) return E_INVALIDARG;
+        static constexpr GUID kIidNull{};
+        if (memcmp(rg, &kIidNull, sizeof(GUID)) != 0) return DISP_E_UNKNOWNINTERFACE_;
         if (!probe_dispparams(p)) return E_INVALIDARG;
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         if (res) tt_VariantInit(res);
@@ -1185,20 +1225,23 @@ public:
             return hr;
         }
         case DISPID_WH_OPTION: {
-            if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
-                if (p->cArgs != 2) return DISP_E_BADPARAMCOUNT_;
-                /* For indexed propertyput: rgvarg[0] is the new value, rgvarg[1] is the index */
+            if (flags & (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_)) {
+                if (p->cArgs < 1) return DISP_E_PARAMNOTFOUND_;
                 LONG opt = 0;
-                if (variant_to_long(p->rgvarg[1], &opt) < 0) return DISP_E_TYPEMISMATCH;
+                if (variant_to_long(p->rgvarg[p->cArgs - 1], &opt) < 0) return DISP_E_TYPEMISMATCH;
+                VARIANT v; tt_VariantInit(&v);
+                HRESULT hr = get_Option(opt, &v);
+                if (hr >= 0 && res) *res = v; else tt_VariantClear(&v);
+                return hr;
+            }
+            if (flags & (DISPATCH_PROPERTYPUT_ | DISPATCH_PROPERTYPUTREF_)) {
+                if (p->cArgs < 1) return DISP_E_PARAMNOTFOUND_;
+                LONG opt = 0;
+                if (variant_to_long(p->rgvarg[p->cArgs - 1], &opt) < 0) return DISP_E_TYPEMISMATCH;
+                if (p->cArgs < 2) return DISP_E_PARAMNOTFOUND_;
                 return put_Option(opt, p->rgvarg[0]);
             }
-            if (p->cArgs != 1) return DISP_E_BADPARAMCOUNT_;
-            LONG opt = 0;
-            if (variant_to_long(arg_at(0), &opt) < 0) return DISP_E_TYPEMISMATCH;
-            VARIANT v; tt_VariantInit(&v);
-            HRESULT hr = get_Option(opt, &v);
-            if (hr >= 0 && res) *res = v; else tt_VariantClear(&v);
-            return hr;
+            return S_OK;
         }
         case DISPID_WH_ABORT:
             return Abort();
@@ -1257,8 +1300,8 @@ public:
     {
         if (proxy_setting < 0 || proxy_setting > 2) return E_INVALIDARG;
         std::u16string ps, bl;
-        if (!is_optional_missing(proxy_server) && variant_to_bstr(proxy_server, &ps) < 0) return E_INVALIDARG;
-        if (!is_optional_missing(bypass_list) && variant_to_bstr(bypass_list, &bl) < 0) return E_INVALIDARG;
+        if (!is_wh_optional_missing(proxy_server) && variant_to_bstr(proxy_server, &ps) < 0) return E_INVALIDARG;
+        if (!is_wh_optional_missing(bypass_list) && variant_to_bstr(bypass_list, &bl) < 0) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         proxy_setting_ = proxy_setting;
         proxy_server_ = std::move(ps);
@@ -1268,7 +1311,11 @@ public:
 
     HRESULT WINAPI SetCredentials(BSTR username, BSTR password, LONG flags) override
     {
-        if (flags != 0 && flags != 1) return E_INVALIDARG;
+        {
+            tt::ScopedLock lk(mu_);
+            if (state_ == ST_INIT) return WINHTTP_E_CANNOT_CALL_BEFORE_OPEN_;
+        }
+        if (!username || (flags != 0 && flags != 1)) return E_INVALIDARG;
         std::u16string u, p;
         if (!safe_read_wstr(username, &u) || !safe_read_wstr(password, &p)) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
@@ -1286,7 +1333,7 @@ public:
         if (!safe_read_wstr(method, &m) || !safe_read_wstr(url, &u)) return E_INVALIDARG;
         if (m.empty() || u.empty()) return E_INVALIDARG;
         bool is_async = false;
-        if (!is_optional_missing(async)) {
+        if (!is_wh_optional_missing(async)) {
             if (variant_to_bool(async, &is_async) < 0) return E_INVALIDARG;
         }
         HttpHandleSet *old_hs = nullptr;
@@ -1317,7 +1364,8 @@ public:
         if (!safe_read_wstr(header, &k) || !safe_read_wstr(value, &v)) return E_INVALIDARG;
         if (k.empty()) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
-        if (state_ != ST_OPENED) return WINHTTP_E_INVALID_STATE_;
+        if (state_ == ST_INIT) return WINHTTP_E_CANNOT_CALL_BEFORE_OPEN_;
+        if (state_ != ST_OPENED) return WINHTTP_E_CANNOT_CALL_AFTER_SEND_;
         std::string kl = ascii_lower(tt_u16_to_utf8(k));
         for (auto &kv : req_headers_) {
             if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
@@ -1331,9 +1379,13 @@ public:
 
     HRESULT WINAPI GetResponseHeader(BSTR header, BSTR *value) override
     {
-        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
+        {
+            tt::ScopedLock lk(mu_);
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
+        }
+        if (!header || !value) return E_INVALIDARG;
+        if (!tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
         *value = nullptr;
-        if (!header) return E_INVALIDARG;
         std::u16string k;
         if (!safe_read_wstr(header, &k) || k.empty()) return E_INVALIDARG;
         std::string kl = ascii_lower(tt_u16_to_utf8(k));
@@ -1341,7 +1393,7 @@ public:
         bool found = false;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             for (const auto &kv : resp_headers_) {
                 if (ascii_lower(tt_u16_to_utf8(kv.first)) == kl) {
                     if (found) joined += u", ";
@@ -1357,12 +1409,13 @@ public:
 
     HRESULT WINAPI GetAllResponseHeaders(BSTR *headers) override
     {
-        if (!headers || !tt_mem_writable(headers, sizeof(BSTR))) return E_POINTER;
+        if (!headers) return E_INVALIDARG;
+        if (!tt_mem_writable(headers, sizeof(BSTR))) return E_POINTER;
         *headers = nullptr;
         std::u16string out;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             out = raw_headers_;
         }
         *headers = alloc_bstr_u16(out);
@@ -1377,7 +1430,7 @@ public:
             VARIANT bval;
             HRESULT hr = unwrap_variant_value(body, &bval);
             if (hr < 0) return hr;
-            if (!is_optional_missing(bval) && bval.vt != VT_NULL) {
+            if (!is_wh_optional_missing(bval) && bval.vt != VT_NULL) {
                 if (bval.vt == VT_BSTR) {
                     std::string s;
                     if (!safe_read_bstr_utf8(bval.bstrVal, &s)) return E_INVALIDARG;
@@ -1426,15 +1479,18 @@ public:
             }
         }
 
-        /* Snapshot request parameters under lock and transition ST_OPENED -> ST_SENT */
+        /* Snapshot request parameters under lock and transition ST_OPENED/ST_DONE -> ST_SENT */
         std::u16string method, url, ua, proxy_srv, bypass, c_user, c_pass;
         std::vector<std::pair<std::u16string, std::u16string>> hdrs;
         LONG p_set = 0, r_to = 0, c_to = 0, s_to = 0, rv_to = 0, c_flags = 0, ssl_ign = 0;
         bool has_c = false, redir = true;
         uint32_t my_gen = 0;
+        State prev_state = ST_OPENED;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_OPENED) return WINHTTP_E_INVALID_STATE_;
+            if (state_ == ST_INIT) return WINHTTP_E_CANNOT_CALL_BEFORE_OPEN_;
+            if (state_ == ST_SENT) return WINHTTP_E_INVALID_STATE_;
+            prev_state = state_;
             state_ = ST_SENT;
             my_gen = gen_;
             method = method_;
@@ -1450,10 +1506,11 @@ public:
             redir = enable_redirects_;
         }
 
-        /* Scope guard: restore state_ = ST_OPENED on any error return so state_ never wedges at ST_SENT */
+        /* Scope guard: restore prev_state on any error return so state_ never wedges at ST_SENT */
         struct SendGuard {
             WinHttpRequestObj *self;
             uint32_t gen;
+            State restore_state;
             HttpHandleSet *local_ref = nullptr;
             bool committed = false;
             ~SendGuard()
@@ -1462,7 +1519,7 @@ public:
                 if (!committed) {
                     tt::ScopedLock lk(self->mu_);
                     if (self->gen_ == gen) {
-                        if (self->state_ == ST_SENT) self->state_ = ST_OPENED;
+                        if (self->state_ == ST_SENT) self->state_ = restore_state;
                         if (self->active_handles_ == local_ref) {
                             obj_ref = self->active_handles_;
                             self->active_handles_ = nullptr;
@@ -1472,7 +1529,7 @@ public:
                 if (obj_ref) obj_ref->drop();
                 if (local_ref) local_ref->drop();
             }
-        } guard{ this, my_gen, nullptr, false };
+        } guard{ this, my_gen, prev_state, nullptr, false };
 
         /* Crack URL using WinHttpCrackUrl */
         auto wh_crack = api_fn<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, WinHttpUrlComponentsW_ *)>("winhttp", "WinHttpCrackUrl");
@@ -1674,19 +1731,20 @@ public:
             done = (state_ == ST_DONE);
             st = status_;
         }
-        if (!done) { *status = 0; return WINHTTP_E_INVALID_STATE_; }
+        if (!done) { *status = 0; return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_; }
         *status = st;
         return S_OK;
     }
 
     HRESULT WINAPI get_StatusText(BSTR *status) override
     {
-        if (!status || !tt_mem_writable(status, sizeof(BSTR))) return E_POINTER;
+        if (!status) return E_INVALIDARG;
+        if (!tt_mem_writable(status, sizeof(BSTR))) return E_POINTER;
         *status = nullptr;
         std::u16string s;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             s = status_text_;
         }
         *status = alloc_bstr_u16(s);
@@ -1695,12 +1753,13 @@ public:
 
     HRESULT WINAPI get_ResponseText(BSTR *body) override
     {
-        if (!body || !tt_mem_writable(body, sizeof(BSTR))) return E_POINTER;
+        if (!body) return E_INVALIDARG;
+        if (!tt_mem_writable(body, sizeof(BSTR))) return E_POINTER;
         *body = nullptr;
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             bytes = resp_body_;
         }
         std::u16string u16 = tt_utf8_to_u16((const char *)bytes.data(), bytes.size());
@@ -1710,12 +1769,13 @@ public:
 
     HRESULT WINAPI get_ResponseBody(VARIANT *body) override
     {
-        if (!body || !tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
+        if (!body) return E_INVALIDARG;
+        if (!tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(body);
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             bytes = resp_body_;
         }
         return bytes_to_safearray_variant(bytes, body);
@@ -1723,12 +1783,13 @@ public:
 
     HRESULT WINAPI get_ResponseStream(VARIANT *body) override
     {
-        if (!body || !tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
+        if (!body) return E_INVALIDARG;
+        if (!tt_mem_writable(body, sizeof(VARIANT))) return E_POINTER;
         tt_VariantInit(body);
         std::vector<uint8_t> bytes;
         {
             tt::ScopedLock lk(mu_);
-            if (state_ != ST_DONE) return WINHTTP_E_INVALID_STATE_;
+            if (state_ != ST_DONE) return WINHTTP_E_CANNOT_CALL_BEFORE_SEND_;
             bytes = resp_body_;
         }
         auto mk_stm  = api_fn<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateStreamOnHGlobal");
@@ -1818,7 +1879,12 @@ public:
             if (variant_to_bstr(value, &s) < 0) return E_INVALIDARG;
             break;
         case WH_REQOPT_URLCodePage:
+            if (parse_url_codepage(value, &lv) < 0) return E_INVALIDARG;
+            break;
         case WH_REQOPT_SslErrorIgnoreFlags:
+            if (variant_to_long(value, &lv) < 0) return E_INVALIDARG;
+            if ((lv & ~0x3300) != 0) return E_INVALIDARG;
+            break;
         case WH_REQOPT_SecureProtocols:
         case WH_REQOPT_MaxAutomaticRedirects:
         case WH_REQOPT_MaxResponseHeaderSize:

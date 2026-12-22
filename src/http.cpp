@@ -746,10 +746,74 @@ static void ws_curl_cleanup(CURL *h)
         shutdown(s, SHUT_RDWR);
     cu.easy_cleanup(h);
 }
+namespace {
+struct ChunkTrack {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct State {
+        bool chunked = false;
+        std::deque<uint64_t> ends;
+    };
+    std::unordered_map<const tt_http_req *, State> map;
+
+    void reset(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        map.erase(r);
+        pthread_mutex_unlock(&mu);
+    }
+    void set_chunked(const tt_http_req *r)
+    {
+        pthread_mutex_lock(&mu);
+        auto &s = map[r];
+        s.chunked = true;
+        s.ends.clear();
+        pthread_mutex_unlock(&mu);
+    }
+    void record(const tt_http_req *r, uint64_t end_off)
+    {
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        if (it != map.end() && it->second.chunked) {
+            auto &e = it->second.ends;
+            if (e.empty() || end_off > e.back()) {
+                if (e.size() >= 4096) e.back() = end_off;
+                else e.push_back(end_off);
+            }
+        }
+        pthread_mutex_unlock(&mu);
+    }
+    size_t clamp_avail(const tt_http_req *r, uint64_t read_off, size_t avail, bool *has_boundary = nullptr)
+    {
+        if (has_boundary) *has_boundary = false;
+        if (!avail) return 0;
+        pthread_mutex_lock(&mu);
+        auto it = map.find(r);
+        if (it == map.end() || !it->second.chunked) {
+            pthread_mutex_unlock(&mu);
+            return avail;
+        }
+        auto &e = it->second.ends;
+        while (!e.empty() && e.front() <= read_off) e.pop_front();
+        size_t res = avail;
+        if (!e.empty()) {
+            uint64_t rem = e.front() - read_off;
+            if (rem <= res) {
+                res = (size_t)rem;
+                if (has_boundary) *has_boundary = true;
+            }
+        }
+        pthread_mutex_unlock(&mu);
+        return res;
+    }
+};
+ChunkTrack &chunk_track() { static ChunkTrack *p = new ChunkTrack; return *p; }
+} // namespace
+
 tt_http_req::tt_http_req() { pthread_mutex_init(&start_mu, nullptr); pthread_mutex_init(&mu, nullptr); pthread_cond_init(&cv, nullptr); }
 tt_http_req::~tt_http_req()
 {
     tt_http_stop(this);
+    chunk_track().reset(this);
     if (ws_curl) { ws_curl_cleanup((CURL *)ws_curl); cu.slist_free_all((curl_slist *)ws_hdrs); }   /* an upgrade nobody completed */
     box_unref(ws_box); ws_box = nullptr;
     share_unref(ws_share); ws_share = nullptr;
@@ -787,6 +851,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
     }
     std::string line(p, len);
     if (is_status) {   /* a new response (interim, redirect or final) */
+        chunk_track().reset(r);
         r->raw = line; r->resp.clear(); r->auth_wait = false;
         size_t a = line.find(' ');
         r->version = trim(line.substr(0, a));
@@ -825,6 +890,7 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         bool auth_wait = (r->status == 401 && (!r->user.empty() || !r->pass.empty())) ||
                          (r->status == 407 && (!r->proxy_user.empty() || !r->proxy_pass.empty()));
         if (redirect) {
+            r->redirected = true;
             xfer *x = (xfer *)u;
             size_t col = loc.find(':'), sep = loc.find_first_of("/?#");
             if (col != std::string::npos && (sep == std::string::npos || col < sep) &&
@@ -847,6 +913,14 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
             if (r->status == 303)
                 cu.easy_setopt(x->h, CURLOPT_CUSTOMREQUEST, nullptr);
         } else if (!interim) {
+            bool is_chunked = false, is_encoded = false;
+            for (const auto &h : r->resp) {
+                if (ieq(h.first, "Transfer-Encoding") && strcasestr(h.second.c_str(), "chunked"))
+                    is_chunked = true;
+                if (ieq(h.first, "Content-Encoding") && !h.second.empty() && !ieq(h.second, "identity"))
+                    is_encoded = true;
+            }
+            if (is_chunked && !(r->decompress && is_encoded)) chunk_track().set_chunked(r);
             char *eff = nullptr;
             cu.easy_getinfo(((xfer *)u)->h, CURLINFO_EFFECTIVE_URL, &eff);
             if (eff) r->effective_url = eff;   /* after redirects: the URL this response came from */
@@ -893,6 +967,7 @@ size_t on_body(char *p, size_t sz, size_t n, void *u)
     if (r->body_pos > (1u << 20) && r->body_pos * 2 > r->body.size()) { r->body.erase(0, r->body_pos); r->body_pos = 0; }
     r->body.append(p, len);
     r->received += len;
+    if (len) chunk_track().record(r, r->received);
     r->last_data_ms = now_ms();
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -1634,9 +1709,10 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->redirected = r->upload_eof = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
+    chunk_track().reset(r);
     r->effective_url = r->url; r->tls = tt_http_tls(); r->conn_info = tt_http_conn_info();
     if (!ready) { r->err = TT_HTTP_NOLIB; r->errtext = "libcurl not available"; r->done = r->headers_done = true; pthread_mutex_unlock(&r->mu); return false; }
     if (!r->share) r->share = tt_http_share_global();
@@ -1737,7 +1813,9 @@ size_t tt_http_avail(tt_http_req *r, bool wait)
 {
     pthread_mutex_lock(&r->mu);
     while (wait && r->body.size() == r->body_pos && !r->done) pthread_cond_wait(&r->cv, &r->mu);
-    size_t n = r->body.size() - r->body_pos;
+    size_t avail = r->body.size() - r->body_pos;
+    uint64_t read_off = r->received - avail;
+    size_t n = chunk_track().clamp_avail(r, read_off, avail);
     pthread_mutex_unlock(&r->mu);
     return n;
 }
@@ -1748,7 +1826,9 @@ bool tt_http_try_avail(tt_http_req *r, size_t *out, tt_http_err *err)
         pthread_mutex_unlock(&r->mu);
         return false;
     }
-    size_t n = r->body.size() - r->body_pos;
+    size_t avail = r->body.size() - r->body_pos;
+    uint64_t read_off = r->received - avail;
+    size_t n = chunk_track().clamp_avail(r, read_off, avail);
     tt_http_err e = !n ? r->err : TT_HTTP_OK;
     pthread_mutex_unlock(&r->mu);
     if (out) *out = n;
@@ -1771,14 +1851,23 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
             return -2;
         }
         while (r->body.size() == r->body_pos && !r->done && (fill || !got)) pthread_cond_wait(&r->cv, &r->mu);
-        k = r->body.size() - r->body_pos;
-        if (!k) {
+        if (r->cancel || r->err == TT_HTTP_CANCELLED) {
+            pthread_mutex_unlock(&r->mu);
+            return -1;
+        }
+        size_t avail = r->body.size() - r->body_pos;
+        if (!avail) {
             failed = !got && r->done && r->err != TT_HTTP_OK;
             pthread_mutex_unlock(&r->mu);
             break;
         }
+        uint64_t read_off = r->received - avail;
+        bool has_boundary = false;
+        size_t limit = fill ? avail : chunk_track().clamp_avail(r, read_off, avail, &has_boundary);
+        k = limit;
         if (k > n - got) k = n - got;
         if (k > 16384) k = 16384;
+        bool hit_boundary = has_boundary && (k == limit);
         char *dst = small;
         if (k > sizeof(small)) {
             if (!heap_chunk) {
@@ -1797,7 +1886,7 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
         if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
             cu.multi_wakeup((CURLM *)r->multi);
         pthread_cond_broadcast(&r->cv);
-        bool more = r->body.size() > r->body_pos;
+        bool more = !hit_boundary && (r->body.size() > r->body_pos);
         pthread_mutex_unlock(&r->mu);
         if (!tt_mem_writable((char *)p + got, k)) return -1;
         memcpy((char *)p + got, dst, k);
