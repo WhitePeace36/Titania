@@ -3365,6 +3365,10 @@ run "test_p6d_mods_locale_1440 (Phase 6 Wave 6D: native-before-builtin DLL proxy
   E="WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1"
   env $E ../titania test_p6d_mods_locale_1440.exe | grep -q "TEST_P6D_MODS_LOCALE_1440 OK" &&
   env $E WINEDLLOVERRIDES="version=n,b" ../titania "$D/with/app.exe" --proxy-chain &&
+  env $E WINEDLLOVERRIDES="*version=n,b" ../titania "$D/with/app.exe" --proxy-chain &&
+  env $E WINEDLLOVERRIDES="*version=b" ../titania "$D/with/app.exe" --proxy-builtin &&
+  env $E WINEDLLOVERRIDES="version=n,b;*=b" ../titania "$D/with/app.exe" --proxy-chain &&
+  env $E WINEDLLOVERRIDES="version=n,b;version=bogus" ../titania "$D/with/app.exe" --proxy-chain &&
   env $E WINEDLLOVERRIDES="version=b" ../titania "$D/with/app.exe" --proxy-builtin &&
   env $E WINEDLLOVERRIDES="version=b,n" ../titania "$D/with/app.exe" --proxy-builtin &&
   env $E WINEDLLOVERRIDES="version=d" ../titania "$D/with/app.exe" --proxy-fail &&
@@ -3377,6 +3381,8 @@ run "test_p6d_mods_locale_1440 (Phase 6 Wave 6D: native-before-builtin DLL proxy
   env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP -u TITANIA_CODEPAGE $E TITANIA_LOCALE=ru-RU ../titania test_p6d_mods_locale_1440.exe --locale ru &&
   env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=ja-JP TITANIA_CODEPAGE=65001 ../titania test_p6d_mods_locale_1440.exe --locale cp65001 &&
   env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=en-US TITANIA_CODEPAGE=932 ../titania test_p6d_mods_locale_1440.exe --locale cp932 &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=en-US TITANIA_CODEPAGE=4294968228 ../titania test_p6d_mods_locale_1440.exe --locale cpbad 2>/dev/null &&
+  env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=en-US TITANIA_CODEPAGE=-4294966364 ../titania test_p6d_mods_locale_1440.exe --locale cpbad 2>/dev/null &&
   echo "TEST_P6D_MODS_LOCALE_1440 OK"
 '
 par_flush

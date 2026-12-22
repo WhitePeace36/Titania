@@ -707,14 +707,18 @@ static void code_pages(bool utf8_manifest, bool log, unsigned *acp_out, unsigned
     const char *v = getenv(vname);
     if (!v || !*v) { vname = "TITANIA_ACP"; v = getenv(vname); }
     if (v && *v) {
-        char *end;
-        unsigned long c = strtoul(v, &end, 10);
         if (!tt_ascii_strcasecmp(v, "utf8") || !tt_ascii_strcasecmp(v, "utf-8")) acp = oem = 65001;
-        else if (!*end && (c == 65001 || tt_cp_find((unsigned)c))) {
-            acp = (unsigned)c;
-            if (ansi_of_oem(oem) != acp) oem = acp == 65001 ? 65001 : oem_of_ansi(acp);
+        else {
+            errno = 0;
+            char *end = nullptr;
+            bool digit = v[0] >= '0' && v[0] <= '9';
+            unsigned long c = digit ? strtoul(v, &end, 10) : 0;
+            if (digit && errno == 0 && end && !*end && c <= 0xFFFFul && (c == 65001 || tt_cp_find((unsigned)c))) {
+                acp = (unsigned)c;
+                if (ansi_of_oem(oem) != acp) oem = acp == 65001 ? 65001 : oem_of_ansi(acp);
+            }
+            else if (log) tt_log("%s=%s: not a code page Titania knows, ignored\n", vname, v);
         }
-        else if (log) tt_log("%s=%s: not a code page Titania knows, ignored\n", vname, v);
     }
     *acp_out = acp; *oem_out = oem;
 }

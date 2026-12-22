@@ -5274,7 +5274,7 @@ enum DllOverride : uint8_t {
     OVR_BUILTIN_NATIVE,  /* b,n / builtin,native */
     OVR_DISABLED,        /* d / disabled / empty */
 };
-static void parse_dll_override_env(const char *env, const char *lname, DllOverride &mode)
+static void parse_dll_override_env(const char *env, const char *lname, DllOverride &mode, uint8_t &best_spec)
 {
     if (!env || !*env) return;
     size_t llen = strlen(lname);
@@ -5286,32 +5286,55 @@ static void parse_dll_override_env(const char *env, const char *lname, DllOverri
             while (vs < ve && (*vs == ' ' || *vs == '\t')) vs++;
             while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t')) ve--;
             DllOverride parsed = OVR_NONE;
+            auto ovr_tok = [](const char *s, const char *e) -> char {
+                while (s < e && (*s == ' ' || *s == '\t')) s++;
+                while (e > s && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                size_t n = (size_t)(e - s);
+                if (n == 1) {
+                    char c = (char)tolower((unsigned char)s[0]);
+                    return (c == 'n' || c == 'b' || c == 'd') ? c : 0;
+                }
+                if (n == 6 && !strncasecmp(s, "native", 6)) return 'n';
+                if (n == 7 && !strncasecmp(s, "builtin", 7)) return 'b';
+                if (n == 8 && !strncasecmp(s, "disabled", 8)) return 'd';
+                return 0;
+            };
             if (vs == ve) {
                 parsed = OVR_DISABLED;
             } else {
                 const char *comma = (const char *)memchr(vs, ',', (size_t)(ve - vs));
-                char c1 = (char)tolower((unsigned char)*vs);
-                char c2 = 0;
-                if (comma) {
-                    const char *v2 = comma + 1;
-                    while (v2 < ve && (*v2 == ' ' || *v2 == '\t')) v2++;
-                    if (v2 < ve) c2 = (char)tolower((unsigned char)*v2);
+                char c1 = ovr_tok(vs, comma ? comma : ve);
+                if (!comma) {
+                    if (c1 == 'd') parsed = OVR_DISABLED;
+                    else if (c1 == 'n') parsed = OVR_NATIVE_ONLY;
+                    else if (c1 == 'b') parsed = OVR_BUILTIN_ONLY;
+                } else if (!memchr(comma + 1, ',', (size_t)(ve - (comma + 1)))) {
+                    char c2 = ovr_tok(comma + 1, ve);
+                    if (c1 == 'n' && c2 == 'b') parsed = OVR_NATIVE_BUILTIN;
+                    else if (c1 == 'b' && c2 == 'n') parsed = OVR_BUILTIN_NATIVE;
                 }
-                if (c1 == 'd') parsed = OVR_DISABLED;
-                else if (c1 == 'n') parsed = (c2 == 'b') ? OVR_NATIVE_BUILTIN : OVR_NATIVE_ONLY;
-                else if (c1 == 'b') parsed = (c2 == 'n') ? OVR_BUILTIN_NATIVE : OVR_BUILTIN_ONLY;
             }
-            for (const char *n = g; n < eq;) {
-                const char *ne = (const char *)memchr(n, ',', (size_t)(eq - n)); if (!ne) ne = eq;
-                const char *ns = n, *ne_trim = ne;
-                while (ns < ne_trim && (*ns == ' ' || *ns == '\t')) ns++;
-                while (ne_trim > ns && (ne_trim[-1] == ' ' || ne_trim[-1] == '\t')) ne_trim--;
-                size_t l = (size_t)(ne_trim - ns);
-                if (l > 4 && !strncasecmp(ne_trim - 4, ".dll", 4)) l -= 4;
-                bool star = l && ns[l - 1] == '*';
-                if (star ? !strncasecmp(lname, ns, l - 1) : (llen == l && !strncasecmp(lname, ns, l)))
-                    mode = parsed;
-                n = ne + 1;
+            if (parsed != OVR_NONE) {
+                for (const char *n = g; n < eq;) {
+                    const char *ne = (const char *)memchr(n, ',', (size_t)(eq - n)); if (!ne) ne = eq;
+                    const char *ns = n, *ne_trim = ne;
+                    while (ns < ne_trim && (*ns == ' ' || *ns == '\t')) ns++;
+                    while (ne_trim > ns && (ne_trim[-1] == ' ' || ne_trim[-1] == '\t')) ne_trim--;
+                    size_t l = (size_t)(ne_trim - ns);
+                    /* Wine/Proton canonical leading '*' (e.g. "*version=n,b"); standalone "*" is catch-all. */
+                    if (l > 1 && ns[0] == '*') { ns++; l--; }
+                    if (l > 4 && !strncasecmp(ns + l - 4, ".dll", 4)) l -= 4;
+                    bool star = l && ns[l - 1] == '*';
+                    uint8_t spec = 0;
+                    if (star) {
+                        if (l == 1) spec = 1;
+                        else if (!strncasecmp(lname, ns, l - 1)) spec = 2;
+                    } else if (llen == l && !strncasecmp(lname, ns, l)) {
+                        spec = 3;
+                    }
+                    if (spec && spec >= best_spec) { mode = parsed; best_spec = spec; }
+                    n = ne + 1;
+                }
             }
         }
         g = *ge ? ge + 1 : ge;
@@ -5319,12 +5342,22 @@ static void parse_dll_override_env(const char *env, const char *lname, DllOverri
 }
 static DllOverride dll_override_mode(const char *lname)
 {
-    static const char *wine_env = (const char *)-1, *tt_env = (const char *)-1;
-    if (wine_env == (const char *)-1) wine_env = getenv("WINEDLLOVERRIDES");
-    if (tt_env == (const char *)-1) tt_env = getenv("TITANIA_DLLOVERRIDES");
     DllOverride mode = OVR_NONE;
-    parse_dll_override_env(wine_env, lname, mode);
-    parse_dll_override_env(tt_env, lname, mode);
+    uint8_t best_spec = 0;
+    parse_dll_override_env(getenv("WINEDLLOVERRIDES"), lname, mode, best_spec);
+    if (tt_peb) {
+        if (char *peb_w = tt_env_get("WINEDLLOVERRIDES")) {
+            parse_dll_override_env(peb_w, lname, mode, best_spec);
+            free(peb_w);
+        }
+    }
+    parse_dll_override_env(getenv("TITANIA_DLLOVERRIDES"), lname, mode, best_spec);
+    if (tt_peb) {
+        if (char *peb_t = tt_env_get("TITANIA_DLLOVERRIDES")) {
+            parse_dll_override_env(peb_t, lname, mode, best_spec);
+            free(peb_t);
+        }
+    }
     return mode;
 }
 /* Mod-loader proxy-eligible builtins: native copy placed next to the game (outside system32) wins by default;

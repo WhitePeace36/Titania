@@ -939,8 +939,17 @@ void set_size(gdi_face_impl &f, int em, double xscale)
     f.em = em; f.xscale = xscale;
     tt::ScopedLock fl(f.file->mu);
     activate(f);
-    if (!FT_IS_SCALABLE(f.face) && f.face->num_fixed_sizes > 0) FT_Select_Size(f.face, 0);
-    else FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
+    if (!FT_IS_SCALABLE(f.face) && f.face->num_fixed_sizes > 0) {
+        int best = 0;
+        if (f.face->available_sizes) {
+            int best_d = abs(f.face->available_sizes[0].height - em);
+            for (int i = 1; i < f.face->num_fixed_sizes; i++) {
+                int d = abs(f.face->available_sizes[i].height - em);
+                if (d < best_d) { best_d = d; best = i; }
+            }
+        }
+        FT_Select_Size(f.face, best);
+    } else FT_Set_Pixel_Sizes(f.face, (FT_UInt)std::max(1L, lround(em * xscale)), (FT_UInt)std::max(1, em));
     FT_Size_Metrics &sm = f.face->size->metrics;
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f.face, FT_SFNT_OS2);
     double scale = (double)em / std::max<int>(1, f.face->units_per_EM);

@@ -304,6 +304,24 @@ static int child_proxy_expect_fail(void)
     return g_fails ? 1 : 0;
 }
 
+static int child_proxy_setenv(void)
+{
+    /* Set WINEDLLOVERRIDES=version=d in-process before loading version.dll -> must fail 126 */
+    CHECK(SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"version=d"), "SetEnvironmentVariableW(d) failed");
+    SetLastError(0);
+    HMODULE h = LoadLibraryW(L"version.dll");
+    CHECK(h == NULL && GetLastError() == ERROR_MOD_NOT_FOUND, "setenv version=d expected fail 126, got h=%p err=%lu",
+          (void *)h, GetLastError());
+    if (h) FreeLibrary(h);
+
+    /* Switch live to *version=b -> must load builtin (not proxy) */
+    CHECK(SetEnvironmentVariableW(L"WINEDLLOVERRIDES", L"*version=b"), "SetEnvironmentVariableW(*version=b) failed");
+    h = LoadLibraryW(L"version.dll");
+    CHECK(h != NULL && GetProcAddress(h, "P6dProxyCallCount") == NULL, "setenv *version=b did not load builtin");
+    if (h) FreeLibrary(h);
+    return g_fails ? 1 : 0;
+}
+
 static void test_proxy_overrides(const WCHAR *self_exe)
 {
     WCHAR self_dir[MAX_PATH], proxy_src[MAX_PATH], tmp_base[MAX_PATH];
@@ -329,6 +347,15 @@ static void test_proxy_overrides(const WCHAR *self_exe)
 
     /* Automatic app-dir native-before-builtin proxy chain (no override env) */
     CHECK(run_child(exe_with, L"--proxy-chain", NULL) == 0, "auto proxy chain failed");
+    /* Review fix #4: CreateProcessW lpEnvironment (PEB env) propagates WINEDLLOVERRIDES */
+    { const WCHAR *e[] = { L"WINEDLLOVERRIDES=*version=b", NULL };
+      CHECK(run_child(exe_with, L"--proxy-builtin", e) == 0, "CreateProcessW lpEnvironment *version=b failed"); }
+    { const WCHAR *e[] = { L"WINEDLLOVERRIDES=version=n,b;*=b", NULL };
+      CHECK(run_child(exe_with, L"--proxy-chain", e) == 0, "CreateProcessW lpEnvironment specificity failed"); }
+    { const WCHAR *e[] = { L"WINEDLLOVERRIDES=version=n,b;version=bogus", NULL };
+      CHECK(run_child(exe_with, L"--proxy-chain", e) == 0, "CreateProcessW lpEnvironment bogus value failed"); }
+    /* Review fix #4: in-process SetEnvironmentVariableW("WINEDLLOVERRIDES") takes effect live */
+    CHECK(run_child(exe_with, L"--proxy-setenv", NULL) == 0, "SetEnvironmentVariableW WINEDLLOVERRIDES failed");
 
     DeleteFileW(proxy_dst); DeleteFileW(exe_with); RemoveDirectoryW(dir_with);
     DeleteFileW(exe_without); RemoveDirectoryW(dir_without);
@@ -583,6 +610,10 @@ static int child_locale_check(const char *mode)
     } else if (strcmp(mode, "cp932") == 0) {
         CHECK(acp == 932 && oem == 932 && ulcid == 0x0409,
               "en-US+CP932: acp=%u oem=%u lcid=0x%lx", acp, oem, ulcid);
+    } else if (strcmp(mode, "cpbad") == 0) {
+        /* Invalid/overflow/negative TITANIA_CODEPAGE must be ignored -> falls back to en-US (1252/437) */
+        CHECK(acp == 1252 && oem == 437 && ulcid == 0x0409,
+              "en-US+badCP: acp=%u oem=%u lcid=0x%lx", acp, oem, ulcid);
     }
     return g_fails ? 1 : 0;
 }
@@ -727,6 +758,7 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--proxy-chain") == 0) return child_proxy_expect_chain();
     if (argc >= 2 && strcmp(argv[1], "--proxy-builtin") == 0) return child_proxy_expect_builtin();
     if (argc >= 2 && strcmp(argv[1], "--proxy-fail") == 0) return child_proxy_expect_fail();
+    if (argc >= 2 && strcmp(argv[1], "--proxy-setenv") == 0) return child_proxy_setenv();
     if (argc >= 3 && strcmp(argv[1], "--locale") == 0) return child_locale_check(argv[2]);
 
     WCHAR self_exe[MAX_PATH];

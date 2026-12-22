@@ -420,14 +420,19 @@ void build_system(void)
         FamilyEntry alias{ W(wf), {} };
         int fam_idx = (int)c->families.size();
         bool reg_bold_only = !strcmp(wf, "Tahoma") || alias_lang != nullptr;
-        for (int fi : std::vector<int>(c->families[target].fonts)) {
-            FontEntry e = c->fonts[fi];
-            if (reg_bold_only && (e.style != 0 || (e.weight != 400 && e.weight != 700))) continue;
-            e.family = W(wf); e.family_idx = fam_idx;
-            e.full_name = (e.weight == 400 && e.style == 0 && e.stretch == 5) ? e.family : (e.family + u" " + e.face_name);
-            alias.fonts.push_back((int)c->fonts.size());
-            c->fonts.push_back(e);
-        }
+        auto add_alias_faces = [&](bool filter_weights) {
+            for (int fi : std::vector<int>(c->families[target].fonts)) {
+                FontEntry e = c->fonts[fi];
+                if (filter_weights && (e.style != 0 || (e.weight != 400 && e.weight != 700))) continue;
+                e.family = W(wf); e.family_idx = fam_idx;
+                e.full_name = (e.weight == 400 && e.style == 0 && e.stretch == 5) ? e.family : (e.family + u" " + e.face_name);
+                alias.fonts.push_back((int)c->fonts.size());
+                c->fonts.push_back(e);
+            }
+        };
+        add_alias_faces(reg_bold_only);
+        if (alias.fonts.empty() && reg_bold_only) add_alias_faces(false);
+        if (alias.fonts.empty()) continue;
         c->family_map.emplace(lower_ascii_ws(alias.name), fam_idx);
         c->families.push_back(alias);
     }
