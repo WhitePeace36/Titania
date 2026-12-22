@@ -1143,7 +1143,7 @@ struct edit : ctl_base {
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
     bool modified = false, can_undo = false, focused = false, mouse = false;
-    bool created = false, in_dialog = false, no_redraw = false, in_combo = false;
+    bool created = false, in_dialog = false, no_redraw = false;
     UINT ime_status = 0;
     WCHAR password = 0;
     HANDLE font = nullptr;
@@ -1576,7 +1576,7 @@ void set_sel(HWND h, edit *e, int a, int c, bool paint_ctlcolor = false)
     int n = (int)e->text.size();
     int na = a < 0 ? 0 : a > n ? n : a;
     int nc = c < 0 ? 0 : c > n ? n : c;
-    bool sel_changed = (na != e->anchor || nc != e->caret);
+    bool sel_changed = (na != e->anchor || nc != e->caret) && (e->anchor != e->caret || na != nc);
     e->anchor = na;
     e->caret = nc;
     scroll_to_caret(h, e);
@@ -1584,7 +1584,8 @@ void set_sel(HWND h, edit *e, int a, int c, bool paint_ctlcolor = false)
     invalidate(h);
     if (paint_ctlcolor && sel_changed && !multiline(h) && !e->no_redraw && is_visible(h)) {
         measure mm(h, e);
-        ctl_brush(h, mm.dc, WM_CTLCOLOREDIT_, COLOR_WINDOW);
+        bool st_clr = !enabled(h) || (style_of(h) & ES_READONLY);
+        ctl_brush(h, mm.dc, st_clr ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, st_clr ? COLOR_BTNFACE : COLOR_WINDOW);
     }
 }
 void edit_key(HWND h, edit *e, WPARAM vk)
@@ -1716,7 +1717,6 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             tt_window *w = tt_window_get(h);
             e->v6 = comctl_v6_active();
             e->hloc_unicode = (w && w->unicode) || e->v6;
-            e->in_combo = tt_is_combobox(parent_of(h));
             if (style_of(h) & ES_PASSWORD) e->password = '*';
         }
         return r;
@@ -1817,8 +1817,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         FN("user32", BOOL (WINAPI *)(HWND, HANDLE, int, int), CreateCaret);
         FN("user32", BOOL (WINAPI *)(HWND), ShowCaret);
         measure mm(h, e);
-        if (!multiline(h) && !e->in_combo && is_visible(h)) {
-            ctl_brush(h, mm.dc, WM_CTLCOLOREDIT_, COLOR_WINDOW);
+        if (!multiline(h) && !tt_is_combobox(parent_of(h)) && is_visible(h)) {
+            bool st_clr = !enabled(h) || (style_of(h) & ES_READONLY);
+            ctl_brush(h, mm.dc, st_clr ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, st_clr ? COLOR_BTNFACE : COLOR_WINDOW);
             if (e->dead) return 0;
         }
         CreateCaret_(h, nullptr, 1, mm.g.line_height());
@@ -1834,11 +1835,9 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         DestroyCaret_();
         FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
         if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
-        if (e->in_combo) {
-            if (HWND p = parent_of(h)) send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
-        } else {
-            notify(h, EN_KILLFOCUS);
-        }
+        HWND p = parent_of(h);
+        if (tt_is_combobox(p)) send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
+        else notify(h, EN_KILLFOCUS);
         return 0;
     }
     case WM_KEYDOWN_: edit_key(h, e, wp); return 1;   /* Win11 26100: TRUE */

@@ -33,6 +33,7 @@
 
 void tt_combo_forget(HWND h);
 extern "C" void tt_set_real_class(HWND, const char *);
+WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);
 namespace {
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
@@ -103,6 +104,13 @@ tt::CtlRef<Combo> find_combo(HWND h)
     tt::ScopedLock l(combos_lock);
     Combo *c = combos;
     while (c && c->hwnd != h) c = c->next;
+    return tt::CtlRef<Combo>(c);
+}
+tt::CtlRef<Combo> find_combo_by_edit(HWND eh)
+{
+    tt::ScopedLock l(combos_lock);
+    Combo *c = combos;
+    while (c && c->edit != eh) c = c->next;
     return tt::CtlRef<Combo>(c);
 }
 void invalidate(HWND h) { FN("user32", InvalidateRect, BOOL (WINAPI *)(HWND, const RECT *, BOOL)); InvalidateRect_(h, nullptr, TRUE); }
@@ -456,9 +464,19 @@ LRESULT WINAPI list_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 LRESULT WINAPI edit_sub(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     FN("user32", GetParent, HWND (WINAPI *)(HWND));
-    tt::CtlRef<Combo> pin = tt::ctl_pin<Combo>(GetParent_(h));
+    tt::CtlRef<Combo> pin = find_combo(GetParent_(h));
     Combo *c = pin.get();
-    if (!c || !c->edit_old) {
+    if (!c || c->edit != h) {
+        /* Reparented out of its ComboBox (or parent destroyed): forward to original Edit proc without Combo interception. */
+        tt::CtlRef<Combo> orig = find_combo_by_edit(h);
+        if (orig && orig->edit_old) return tt_call_proc_raw((WNDPROC)orig->edit_old, h, m, wp, lp);
+        int ex = 0; UINT st = 0;
+        if (WNDPROC ep = tt_stdctrl_class_proc((const WCHAR *)u"Edit", &ex, &st))
+            return tt_call_proc_raw(ep, h, m, wp, lp);
+        FN("user32", DefWindowProcW, wndproc_t);
+        return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
+    }
+    if (!c->edit_old) {
         FN("user32", DefWindowProcW, wndproc_t);
         return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
     }

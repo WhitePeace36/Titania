@@ -73,7 +73,8 @@ static int count_entries(int who, UINT msg, int check_wp, WPARAM wp)
 
 static LRESULT CALLBACK parent_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_KILLFOCUS || m == WM_COMMAND || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORBTN)
+    if (m == WM_KILLFOCUS || m == WM_COMMAND || m == WM_CTLCOLOREDIT || m == WM_CTLCOLORSTATIC ||
+        m == WM_CTLCOLORBTN || m == 0x0167)
         record(WHO_PARENT, m, wp, lp, 0);
     return DefWindowProcA(h, m, wp, lp);
 }
@@ -251,6 +252,9 @@ static void test_combo_edit_focus_and_redraw(void)
     CHECK(count_entries(WHO_COMBO, WM_COMMAND, 1, MAKEWPARAM(1001, EN_UPDATE)) == 0 &&
           count_entries(WHO_COMBO, WM_COMMAND, 1, MAKEWPARAM(1001, EN_CHANGE)) == 0,
           "8286 zero EN_UPDATE/EN_CHANGE under WM_SETREDRAW(FALSE)");
+    char cbuf[64] = {0};
+    GetWindowTextA(edit, cbuf, sizeof(cbuf));
+    CHECK(strcmp(cbuf, "alpha") == 0, "8286 ComboBox edit text updated under WM_SETREDRAW(FALSE) (got '%s')", cbuf);
     SendMessageA(combo, WM_SETREDRAW, TRUE, 0);
 
     /* 7. Standalone single-line Edit preserves Win11 sl_edit_setfocus / sl_edit_killfocus
@@ -267,6 +271,25 @@ static void test_combo_edit_focus_and_redraw(void)
     int s_ef = find_entry(0, WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(ID_SEDIT, EN_SETFOCUS));
     CHECK(s_cc >= 0 && s_ef > s_cc, "standalone Edit WM_CTLCOLOREDIT(%d) < EN_SETFOCUS(%d)", s_cc, s_ef);
 
+    /* 7b. Caret-only empty-to-empty EM_SETSEL(2,2) from (0,0) must NOT emit WM_CTLCOLOREDIT;
+     *     non-empty selection EM_SETSEL(0,3) DOES emit WM_CTLCOLOREDIT. */
+    SendMessageA(sedit, EM_SETSEL, 0, 0);
+    reset_log();
+    g_recording = 1;
+    SendMessageA(sedit, EM_SETSEL, 2, 2);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_CTLCOLOREDIT, 0, 0) == 0 &&
+          count_entries(WHO_PARENT, WM_CTLCOLORSTATIC, 0, 0) == 0,
+          "caret-only EM_SETSEL(2,2) emits 0 WM_CTLCOLOR*");
+
+    reset_log();
+    g_recording = 1;
+    SendMessageA(sedit, EM_SETSEL, 0, 3);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_CTLCOLOREDIT, 0, 0) == 1 &&
+          count_entries(WHO_PARENT, WM_CTLCOLORSTATIC, 0, 0) == 0,
+          "non-empty EM_SETSEL(0,3) on normal Edit emits WM_CTLCOLOREDIT");
+
     reset_log();
     g_recording = 1;
     SetFocus(btn);
@@ -282,6 +305,9 @@ static void test_combo_edit_focus_and_redraw(void)
     CHECK(count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(ID_SEDIT, EN_UPDATE)) == 0 &&
           count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(ID_SEDIT, EN_CHANGE)) == 0,
           "standalone Edit WM_SETREDRAW(FALSE) suppresses WM_SETTEXT EN_UPDATE/EN_CHANGE");
+    char sbuf[64] = {0};
+    GetWindowTextA(sedit, sbuf, sizeof(sbuf));
+    CHECK(strcmp(sbuf, "muted") == 0, "standalone Edit text updated under WM_SETREDRAW(FALSE) (got '%s')", sbuf);
 
     SendMessageA(sedit, WM_SETREDRAW, TRUE, 0);
     reset_log();
@@ -292,6 +318,70 @@ static void test_combo_edit_focus_and_redraw(void)
           count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(ID_SEDIT, EN_CHANGE)) == 1,
           "standalone Edit WM_SETREDRAW(TRUE) restores WM_SETTEXT EN_UPDATE/EN_CHANGE");
 
+    /* 8. ES_READONLY single-line Edit EM_SETSEL emits WM_CTLCOLORSTATIC (not WM_CTLCOLOREDIT),
+     *    and caret-only empty-to-empty EM_SETSEL emits neither. */
+    HWND ro_edit = CreateWindowExA(0, "Edit", "readonly", WS_CHILD | WS_VISIBLE | ES_READONLY,
+                                   5, 150, 120, 24, par, (HMENU)43, hi, NULL);
+    CHECK(ro_edit != NULL, "create readonly edit");
+    SendMessageA(ro_edit, EM_SETSEL, 0, 0);
+    reset_log();
+    g_recording = 1;
+    SendMessageA(ro_edit, EM_SETSEL, 3, 3);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_CTLCOLORSTATIC, 0, 0) == 0 &&
+          count_entries(WHO_PARENT, WM_CTLCOLOREDIT, 0, 0) == 0,
+          "ES_READONLY caret-only EM_SETSEL(3,3) emits 0 WM_CTLCOLOR*");
+
+    reset_log();
+    g_recording = 1;
+    SendMessageA(ro_edit, EM_SETSEL, 0, 4);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_CTLCOLORSTATIC, 0, 0) == 1 &&
+          count_entries(WHO_PARENT, WM_CTLCOLOREDIT, 0, 0) == 0,
+          "ES_READONLY EM_SETSEL(0,4) emits WM_CTLCOLORSTATIC only");
+
+    /* 9. Reparenting a ComboBox child Edit out to a normal parent via SetParent must switch
+     *    WM_SETFOCUS/WM_KILLFOCUS to standalone Edit behavior (WM_CTLCOLOREDIT + EN_KILLFOCUS, no 0x0167). */
+    HWND combo2 = CreateWindowExA(0, "ComboBox", "repar", WS_CHILD | WS_VISIBLE | CBS_DROPDOWN,
+                                  5, 180, 120, 80, par, (HMENU)44, hi, NULL);
+    CHECK(combo2 != NULL, "create combo2 for reparent test");
+    COMBOBOXINFO ci2 = { sizeof(ci2) };
+    CHECK(GetComboBoxInfo(combo2, &ci2) && ci2.hwndItem != NULL, "GetComboBoxInfo combo2");
+    HWND rep_edit = ci2.hwndItem;
+    SetParent(rep_edit, par);
+    SetFocus(par);
+    reset_log();
+    g_recording = 1;
+    SetFocus(rep_edit);
+    g_recording = 0;
+    int r_cc = find_entry(0, WHO_PARENT, WM_CTLCOLOREDIT, 0, 0);
+    int r_ef = find_entry(0, WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(1001, EN_SETFOCUS));
+    CHECK(r_cc >= 0 && r_ef > r_cc, "reparented Edit WM_CTLCOLOREDIT(%d) < EN_SETFOCUS(%d)", r_cc, r_ef);
+
+    reset_log();
+    g_recording = 1;
+    SetFocus(btn);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(1001, EN_KILLFOCUS)) == 1,
+          "reparented Edit sends EN_KILLFOCUS to new parent");
+    CHECK(count_entries(WHO_PARENT, 0x0167, 0, 0) == 0,
+          "reparented Edit sends 0 bogus 0x0167 to new parent");
+
+    /* Even after the original ComboBox is destroyed, the reparented Edit keeps working as standalone Edit. */
+    DestroyWindow(combo2);
+    SetFocus(par);
+    reset_log();
+    g_recording = 1;
+    SetFocus(rep_edit);
+    SetFocus(btn);
+    g_recording = 0;
+    CHECK(count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(1001, EN_SETFOCUS)) == 1 &&
+          count_entries(WHO_PARENT, WM_COMMAND, 1, MAKEWPARAM(1001, EN_KILLFOCUS)) == 1 &&
+          count_entries(WHO_PARENT, 0x0167, 0, 0) == 0,
+          "reparented Edit keeps EN_SETFOCUS/EN_KILLFOCUS after original ComboBox destroyed");
+
+    DestroyWindow(rep_edit);
+    DestroyWindow(ro_edit);
     DestroyWindow(sedit);
     DestroyWindow(btn);
     DestroyWindow(combo);
