@@ -98,11 +98,15 @@ bool is_fatal_core_error(int res)
 void pw_loop_lock()
 {
     tt_nosuspend_enter();
+    /* Nest nosuspend (>= 2) around pw_thread_loop_lock so SuspendThread cannot park inside
+     * libpipewire after acquiring the loop mutex (e.g. during post-lock pw_log syscalls). */
+    tt_nosuspend_enter();
     tt_ns_blocked++;
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     pw.p_pw_thread_loop_lock(loop);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_ns_blocked--;
+    tt_nosuspend_leave();
 }
 void pw_loop_unlock()
 {

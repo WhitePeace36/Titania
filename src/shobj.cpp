@@ -20,6 +20,7 @@
  * same directory and rules ("named sections" below).
  */
 #include "titania.h"
+#include "util/flock_ns.h"
 #include "util/random.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -343,10 +344,8 @@ int ns_open(const std::string &path, bool create, bool *fresh, DWORD *err, bool 
             if (!create) { *err = ERROR_FILE_NOT_FOUND; return -1; }
             continue;
         }
-        tt_ns_blocked++;      /* waits for a creator to finish, holding nothing: it may be stopped meanwhile (titania.h, no-suspend regions) */
-        int r;
-        while ((r = flock(fd, LOCK_SH)) && errno == EINTR) {}   /* a handler without SA_RESTART (ws2_32's sockwake): no hold yet */
-        tt_ns_blocked--;
+        /* Nest nosuspend (>= 2) via tt_flock_eintr_blocked so post-syscall rax == 0 cannot park holding LOCK_SH. */
+        int r = tt_flock_eintr_blocked(fd, LOCK_SH);
         if (r) { close(fd); *err = ERROR_ACCESS_DENIED; return -1; }
         /* the holder we waited for was the last one and removed the name: the object is gone, start again (bug: we
          * opened that orphan, which no later creator or opener of the name meets) */

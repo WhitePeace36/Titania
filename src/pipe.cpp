@@ -391,9 +391,12 @@ bool lk(int fd, int cmd, short type, int byte)
     f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
     int r;
     if (cmd == F_OFD_SETLKW) {
+        /* Nest nosuspend (>= 2) so post-syscall rax == 0 cannot park holding the OFD lock. */
+        tt_nosuspend_enter();
         tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
     } else {
         do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
     }

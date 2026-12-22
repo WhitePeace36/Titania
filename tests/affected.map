@@ -8222,3 +8222,8 @@ src/user32_geom.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|w
 src/user32_misc.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|msgqueue)\b
 src/user32_window.cpp          ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|wave_br_mdi_scroll_1439|winhier)\b
 tests/test_wave_cd_dwp_kbdus_1439.c ^wave_cd_dwp_kbdus_1439\b
+src/audio_pw.cpp               ^(wave_ch_ns_blocked_sibs_1439|audio)\b
+src/pipe.cpp                   ^(wave_ch_ns_blocked_sibs_1439|pipe)\b
+src/shobj.cpp                  ^(wave_ch_ns_blocked_sibs_1439|shared|sync)\b
+src/iocp.cpp                   ^(wave_ch_ns_blocked_sibs_1439|iocp)\b
+tests/test_wave_ch_ns_blocked_sibs_1439.c ^wave_ch_ns_blocked_sibs_1439\b

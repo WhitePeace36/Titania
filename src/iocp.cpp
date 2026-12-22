@@ -247,9 +247,13 @@ WINAPI __attribute__((noinline, cold)) void port_lock_slow(port *p)
         uint32_t z = 0;
         if (__atomic_load_n(&p->lock, __ATOMIC_RELAXED) == 0 && __atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
     }
-    tt_ns_blocked++;   /* waiting for it, holding nothing */
-    while (__atomic_exchange_n(&p->lock, 2, __ATOMIC_ACQUIRE)) tt_futex_wait(&p->lock, 2, NULL);
-    tt_ns_blocked--;
+    while (__atomic_exchange_n(&p->lock, 2, __ATOMIC_ACQUIRE)) {
+        tt_ns_blocked++;   /* waiting for it, holding nothing */
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_futex_wait(&p->lock, 2, NULL);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+    }
 }
 /* (a no-suspend region, titania.h: a thread stopped or terminated with the port's lock blocked the port) */
 TT_AI void port_lock(port *p) { tt_nosuspend_enter(); uint32_t z = 0; if (__builtin_expect(!__atomic_compare_exchange_n(&p->lock, &z, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0)) port_lock_slow(p); }
