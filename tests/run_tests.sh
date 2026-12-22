@@ -3312,7 +3312,11 @@ run "test_p6b_pfr_rm_fs_1440 (Phase 6 Wave 6B: PendingFileRenameOperations cold 
   D=$(mktemp -d /tmp/tt-p6b-XXXXXX)
   trap "rm -rf \"$D\"" EXIT
   TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" ../titania test_p6b_pfr_rm_fs_1440.exe --pfr-stage &&
+  i=0; while [ ! -f "$D/pfx/drive_c/p6b_pfr_dir/handover_ok.txt" ] && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done &&
+  HPID=$(cat "$D/pfx/drive_c/p6b_pfr_dir/handover_pid.txt" 2>/dev/null) &&
+  i=0; while [ -n "$HPID" ] && kill -0 "$HPID" 2>/dev/null && [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done &&
   TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" ../titania test_p6b_pfr_rm_fs_1440.exe --pfr-verify &&
+  (trap "" TERM; TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe --rm-sigterm-ign) &&
   TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe
 '
 par_flush

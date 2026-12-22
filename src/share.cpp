@@ -40,7 +40,7 @@
 ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);
 void tt_link_mark_drop(const char *path, const struct stat *ls);
 void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, bool move);
-extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
+extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 
 namespace {
 enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, B_IMAGE = 8, NB = 9 };
@@ -383,7 +383,7 @@ int remove_name(const char *path, dev_t dev, ino_t ino)
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
-    tt_ci_cache_invalidate_dir(path, false);
+    tt_ci_cache_invalidate_dir(path);
     tt_link_mark_drop(path, &st);
     tt_shortcuts_changed_unix(path);
     return 0;
@@ -432,7 +432,7 @@ static int remove_link(tt_object *o)
     struct stat ls;
     if (lstat(n.c_str(), &ls)) return errno;
     if (unlink(n.c_str())) return errno;
-    tt_ci_cache_invalidate_dir(n.c_str(), false);
+    tt_ci_cache_invalidate_dir(n.c_str());
     tt_link_mark_drop(n.c_str(), &ls);
     tt_shortcuts_changed_unix(n.c_str());
     return 0;
@@ -565,7 +565,7 @@ void tt_share_close(tt_object *o)
         tt::Malloc<char> p(tt_file_path_dup(o));
         if (p) {
             if (o->u.file.is_dir) rmdir(p); else unlink(p);
-            tt_ci_cache_invalidate_dir(p, false);
+            tt_ci_cache_invalidate_dir(p);
             tt_shortcuts_changed_unix(p);
         }
     }
@@ -769,7 +769,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
             };
             if (!renameat2(AT_FDCWD, src, AT_FDCWD, dst, RENAME_EXCHANGE)) {
                 unlink(src);
-                tt_ci_cache_invalidate_dir(src, false); tt_ci_cache_invalidate_dir(dst, false);
+                tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
                 tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
                 tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
             } else if (errno == ENOSYS || errno == EOPNOTSUPP) {
@@ -788,7 +788,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                     st = map_err(e);
                 } else {
                     unlink(tmp.c_str());
-                    tt_ci_cache_invalidate_dir(src, false); tt_ci_cache_invalidate_dir(dst, false);
+                    tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
                     tt_link_mark_drop(dst, &ds);   /* keyed by dst's directory and the old link's inode */
                     tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
                 }
@@ -811,7 +811,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
                    : errno == ENOTEMPTY || errno == EEXIST ? ST_ACCESS_DENIED
                    : errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
             } else {
-                tt_ci_cache_invalidate_dir(src, false); tt_ci_cache_invalidate_dir(dst, false);
+                tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
                 if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
                 if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */
                 tt_shortcuts_changed_unix(src); tt_shortcuts_changed_unix(dst);
@@ -867,7 +867,7 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *c
         else if (target && rename(to, dst)) { st = map_err(errno); unlink(to); }
         else {
             if (target && strcmp(dst, final_dst) != 0) (void)rename(dst, final_dst);
-            tt_ci_cache_invalidate_dir(final_dst, false);
+            tt_ci_cache_invalidate_dir(final_dst);
             if (target) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             tt_shortcuts_changed_unix(final_dst);
         }

@@ -188,6 +188,21 @@ static int run_pfr_warm_check(void)
     return (a != INVALID_FILE_ATTRIBUTES && a4 != INVALID_FILE_ATTRIBUTES) ? 0 : 30;
 }
 
+static int run_pfr_handover_child(void)
+{
+    /* Record our Linux/Windows PID so test harness can deterministically wait for our exit */
+    char pidbuf[32];
+    snprintf(pidbuf, sizeof(pidbuf), "%lu", (unsigned long)GetCurrentProcessId());
+    write_text_file(L"C:\\p6b_pfr_dir\\handover_pid.txt", pidbuf);
+    /* Wait briefly so staging parent (which exited immediately after CreateProcess) is definitely gone */
+    Sleep(150);
+    DWORD a1 = GetFileAttributesW(L"C:\\p6b_pfr_dir\\src1.txt");
+    DWORD a4 = GetFileAttributesW(L"C:\\p6b_pfr_dir\\src4_del.txt");
+    write_text_file(L"C:\\p6b_pfr_dir\\handover_ok.txt",
+                    (a1 != INVALID_FILE_ATTRIBUTES && a4 != INVALID_FILE_ATTRIBUTES) ? "OK" : "PREMATURE");
+    return (a1 != INVALID_FILE_ATTRIBUTES && a4 != INVALID_FILE_ATTRIBUTES) ? 0 : 31;
+}
+
 /* ---- 1. PendingFileRenameOperations cold-boot stage & verify ---- */
 static int run_pfr_stage(const WCHAR *self_exe)
 {
@@ -199,6 +214,7 @@ static int run_pfr_stage(const WCHAR *self_exe)
     CHECK(write_text_file(L"C:\\p6b_pfr_dir\\dst3.txt", "KEEP3"), "create dst3");
     CHECK(write_text_file(L"C:\\p6b_pfr_dir\\src4_del.txt", "DEL4"), "create src4");
     CHECK(write_text_file(L"C:\\p6b_pfr_dir\\src5_after_del.txt", "AFTER5"), "create src5");
+    CHECK(write_text_file(L"C:\\p6b_pfr_dir\\odd_keep.txt", "ODDKEEP"), "create odd_keep");
 
     /* Invalid flag combo: COPY_ALLOWED | DELAY_UNTIL_REBOOT */
     SetLastError(0);
@@ -261,6 +277,20 @@ static int run_pfr_stage(const WCHAR *self_exe)
         RegCloseKey(hk);
     }
 
+    /* Write a truncated odd-count REG_MULTI_SZ (single string + single NUL, no dst) into
+     * PendingFileRenameOperations2: cold boot must ignore it and NOT delete odd_keep.txt. */
+    {
+        HKEY hk2 = NULL;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
+                          0, KEY_WRITE | KEY_WOW64_64KEY, &hk2) == ERROR_SUCCESS && hk2) {
+            const WCHAR odd_val[] = L"\\??\\C:\\p6b_pfr_dir\\odd_keep.txt";
+            CHECK(RegSetValueExW(hk2, L"PendingFileRenameOperations2", 0, REG_MULTI_SZ,
+                                 (const BYTE *)odd_val, (DWORD)sizeof(odd_val)) == ERROR_SUCCESS,
+                  "write odd-count PFR2");
+            RegCloseKey(hk2);
+        }
+    }
+
     /* Warm child spawned while we are still alive must NOT trigger PFR execution */
     WCHAR cmd[MAX_PATH * 2];
     _snwprintf(cmd, MAX_PATH * 2, L"\"%ls\" --pfr-warm-check", self_exe);
@@ -277,13 +307,33 @@ static int run_pfr_stage(const WCHAR *self_exe)
         CloseHandle(pi.hProcess);
     }
 
-    if (g_fails == 0) printf("PFR STAGE OK\n");
-    return g_fails ? 1 : 0;
+    /* Handover race regression: spawn child and exit IMMEDIATELY after CreateProcess returns.
+     * Child must already hold prefix-live.lock LOCK_SH before CreateProcess returned, so it
+     * must NOT prematurely execute PFR even after parent exits immediately. */
+    if (g_fails == 0) {
+        printf("PFR STAGE OK\n");
+        fflush(stdout);
+        _snwprintf(cmd, MAX_PATH * 2, L"\"%ls\" --pfr-handover-child", self_exe);
+        memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+            fprintf(stderr, "FAIL: spawn handover child\n");
+            return 1;
+        }
+        ExitProcess(0);
+    }
+    return 1;
 }
 
 static int run_pfr_verify(void)
 {
     char buf[64] = { 0 };
+    /* 0. Handover child did NOT prematurely execute PFR */
+    CHECK(read_text_file(L"C:\\p6b_pfr_dir\\handover_ok.txt", buf, sizeof(buf)) && strcmp(buf, "OK") == 0,
+          "handover_ok='%s'", buf);
+    /* 0b. Truncated odd-count PFR2 entry did NOT delete odd_keep.txt */
+    CHECK(read_text_file(L"C:\\p6b_pfr_dir\\odd_keep.txt", buf, sizeof(buf)) && strcmp(buf, "ODDKEEP") == 0,
+          "odd_keep preserved='%s'", buf);
     /* 1. src1 -> dst1 */
     CHECK(GetFileAttributesW(L"C:\\p6b_pfr_dir\\src1.txt") == INVALID_FILE_ATTRIBUTES, "src1 moved away");
     CHECK(read_text_file(L"C:\\p6b_pfr_dir\\dst1.txt", buf, sizeof(buf)) && strcmp(buf, "REN1") == 0,
@@ -302,13 +352,15 @@ static int run_pfr_verify(void)
     CHECK(GetFileAttributesW(L"C:\\p6b_pfr_dir\\src5_after_del.txt") == INVALID_FILE_ATTRIBUTES, "src5 moved");
     CHECK(read_text_file(L"C:\\p6b_pfr_dir\\dst5_after_del.txt", buf, sizeof(buf)) && strcmp(buf, "AFTER5") == 0,
           "dst5 content='%s'", buf);
-    /* PendingFileRenameOperations cleared */
+    /* PendingFileRenameOperations & PendingFileRenameOperations2 cleared */
     HKEY hk = NULL;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager",
                       0, KEY_READ | KEY_WOW64_64KEY, &hk) == ERROR_SUCCESS && hk) {
         DWORD typ = 0, cb = 0;
         LONG r = RegQueryValueExW(hk, L"PendingFileRenameOperations", NULL, &typ, NULL, &cb);
         CHECK(r == ERROR_FILE_NOT_FOUND, "PFR value cleared (r=%ld)", (long)r);
+        r = RegQueryValueExW(hk, L"PendingFileRenameOperations2", NULL, &typ, NULL, &cb);
+        CHECK(r == ERROR_FILE_NOT_FOUND, "PFR2 value cleared (r=%ld)", (long)r);
         RegCloseKey(hk);
     }
     if (g_fails == 0) printf("PFR VERIFY OK\n");
@@ -416,12 +468,13 @@ static void test_restart_manager(const WCHAR *self_exe, const WCHAR *work_dir)
         }
         CHECK(saw_child, "RmGetList found rm-holder child PID=%lu", (unsigned long)pi.dwProcessId);
 
-        /* Add RmNoRestart filter -> RmGetFilterList -> RmShutdownOnlyRegistered must fail with 350 */
+        /* Add RmNoRestart process filter + service string filter -> RmGetFilterList unaligned buf */
         CHECK(fn_addf(h1, NULL, &child_up, NULL, RM_FILTER_NO_RESTART_) == ERROR_SUCCESS, "RmAddFilter NoRestart");
+        CHECK(fn_addf(h1, NULL, NULL, L"P6bUnalignedSvc", RM_FILTER_NO_SHUTDOWN_) == ERROR_SUCCESS, "RmAddFilter Svc");
         DWORD fneed = 0;
-        CHECK(fn_getf(h1, NULL, 0, &fneed) == ERROR_MORE_DATA && fneed >= sizeof(RM_FILTER_INFO_),
+        CHECK(fn_getf(h1, NULL, 0, &fneed) == ERROR_MORE_DATA && fneed >= 2 * sizeof(RM_FILTER_INFO_),
               "RmGetFilterList size=%lu", (unsigned long)fneed);
-        /* Test unaligned buffer write safety (+1 byte offset) */
+        /* Test unaligned buffer write safety (+1 byte offset) for BOTH process and string filters */
         BYTE *fraw = (BYTE *)calloc(1, fneed + 16);
         BYTE *funaligned = fraw + 1;
         DWORD fgot = fneed;
@@ -429,12 +482,21 @@ static void test_restart_manager(const WCHAR *self_exe, const WCHAR *work_dir)
         RM_FILTER_INFO_ fi = { 0 };
         memcpy(&fi, funaligned, sizeof(fi));
         CHECK(fi.FilterTrigger == RM_FILTER_TRIGGER_PROCESS_ && fi.FilterAction == RM_FILTER_NO_RESTART_ &&
-              fi.Process.dwProcessId == pi.dwProcessId, "RmGetFilterList entry matches");
+              fi.Process.dwProcessId == pi.dwProcessId && fi.cbNextOffset > 0, "RmGetFilterList proc entry matches");
+        if (fi.cbNextOffset > 0 && fi.cbNextOffset + sizeof(RM_FILTER_INFO_) <= fneed) {
+            RM_FILTER_INFO_ fi2 = { 0 };
+            memcpy(&fi2, funaligned + fi.cbNextOffset, sizeof(fi2));
+            WCHAR svc_copy[32] = { 0 };
+            if (fi2.strServiceShortName) memcpy(svc_copy, fi2.strServiceShortName, sizeof(L"P6bUnalignedSvc"));
+            CHECK(fi2.FilterTrigger == RM_FILTER_TRIGGER_SERVICE_ && fi2.FilterAction == RM_FILTER_NO_SHUTDOWN_ &&
+                  wcscmp(svc_copy, L"P6bUnalignedSvc") == 0, "RmGetFilterList unaligned service string matches");
+        }
         free(fraw);
 
         CHECK(fn_shut(h1, RM_SHUTDOWN_ONLY_REG_, NULL) == RM_ERR_FAIL_NOACTION_,
               "RmShutdownOnlyRegistered refuses non-restartable child");
-        CHECK(fn_remf(h1, NULL, &child_up, NULL) == ERROR_SUCCESS, "RmRemoveFilter");
+        CHECK(fn_remf(h1, NULL, &child_up, NULL) == ERROR_SUCCESS, "RmRemoveFilter proc");
+        CHECK(fn_remf(h1, NULL, NULL, L"P6bUnalignedSvc") == ERROR_SUCCESS, "RmRemoveFilter svc");
 
         /* Graceful RmShutdown with callback (off-lock AppCall) */
         g_rm_cb_calls = 0;
@@ -463,6 +525,73 @@ static void test_restart_manager(const WCHAR *self_exe, const WCHAR *work_dir)
     DeleteFileW(lock_f);
     DeleteFileW(ready_f);
     FreeLibrary(hrm);
+}
+
+/* ---- 2b. RmShutdown must NOT mark a still-running child (ignoring SIGTERM) as stopped ---- */
+static int run_rm_sigterm_ign(const WCHAR *self_exe)
+{
+    HMODULE hrm = LoadLibraryW(L"rstrtmgr.dll");
+    CHECK(hrm != NULL, "LoadLibrary rstrtmgr.dll");
+    if (!hrm) return 1;
+    pRmStartSession      fn_start = (pRmStartSession)GetProcAddress(hrm, "RmStartSession");
+    pRmEndSession        fn_end   = (pRmEndSession)GetProcAddress(hrm, "RmEndSession");
+    pRmRegisterResources fn_reg   = (pRmRegisterResources)GetProcAddress(hrm, "RmRegisterResources");
+    pRmGetList           fn_list  = (pRmGetList)GetProcAddress(hrm, "RmGetList");
+    pRmShutdown          fn_shut  = (pRmShutdown)GetProcAddress(hrm, "RmShutdown");
+
+    WCHAR tmp_base[MAX_PATH], lock_f[MAX_PATH], ready_f[MAX_PATH], cmd[MAX_PATH * 3];
+    GetTempPathW(MAX_PATH, tmp_base);
+    _snwprintf(lock_f, MAX_PATH, L"%ls\\rm_ign_lock_%lu.dat", tmp_base, (unsigned long)GetCurrentProcessId());
+    _snwprintf(ready_f, MAX_PATH, L"%ls\\rm_ign_ready_%lu.dat", tmp_base, (unsigned long)GetCurrentProcessId());
+    DeleteFileW(lock_f); DeleteFileW(ready_f);
+    _snwprintf(cmd, MAX_PATH * 3, L"\"%ls\" --rm-holder \"%ls\" \"%ls\"", self_exe, lock_f, ready_f);
+    STARTUPINFOW si = { 0 };
+    PROCESS_INFORMATION pi = { 0 };
+    si.cb = sizeof(si);
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "spawn sigterm-ign child");
+    if (pi.hProcess) {
+        CHECK(wait_for_file(ready_f, 5000), "sigterm-ign child ready");
+        DWORD hs = 0;
+        WCHAR sk[CCH_RM_SESSION_KEY_ + 1] = { 0 };
+        CHECK(fn_start(&hs, 0, sk) == ERROR_SUCCESS, "RmStartSession sigterm-ign");
+        const WCHAR *farr[1] = { lock_f };
+        CHECK(fn_reg(hs, 1, farr, 0, NULL, 0, NULL) == ERROR_SUCCESS, "RmRegisterResources sigterm-ign");
+
+        /* Graceful RmShutdown sends SIGTERM, which child ignores -> child stays alive! */
+        CHECK(fn_shut(hs, 0, NULL) == ERROR_SUCCESS, "RmShutdown graceful on SIGTERM-ignoring child");
+        CHECK(WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT, "SIGTERM-ignoring child still alive");
+        RM_PROCESS_INFO_ apps[8];
+        UINT need = 0, cnt = 8;
+        DWORD reasons = 0;
+        CHECK(fn_list(hs, &need, &cnt, apps, &reasons) == ERROR_SUCCESS, "RmGetList after ignored SIGTERM");
+        BOOL still_running = FALSE;
+        for (UINT i = 0; i < cnt; i++) {
+            if (apps[i].Process.dwProcessId == pi.dwProcessId &&
+                (apps[i].AppStatus & RM_STATUS_RUNNING_) && !(apps[i].AppStatus & RM_STATUS_STOPPED_))
+                still_running = TRUE;
+        }
+        CHECK(still_running, "still-running child NOT falsely marked RmStatusStopped");
+
+        /* Now force-shutdown (SIGKILL) -> terminates child and marks RmStatusStopped */
+        CHECK(fn_shut(hs, RM_FORCE_SHUTDOWN_, NULL) == ERROR_SUCCESS, "RmShutdown force");
+        CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "child killed by RmForceShutdown");
+        need = 0; cnt = 8; reasons = 0;
+        CHECK(fn_list(hs, &need, &cnt, apps, &reasons) == ERROR_SUCCESS, "RmGetList after force shutdown");
+        BOOL now_stopped = FALSE;
+        for (UINT i = 0; i < cnt; i++) {
+            if (apps[i].Process.dwProcessId == pi.dwProcessId &&
+                (apps[i].AppStatus & RM_STATUS_STOPPED_) && !(apps[i].AppStatus & RM_STATUS_RUNNING_))
+                now_stopped = TRUE;
+        }
+        CHECK(now_stopped, "child reported RmStatusStopped after RmForceShutdown");
+        fn_end(hs);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    DeleteFileW(lock_f); DeleteFileW(ready_f);
+    FreeLibrary(hrm);
+    if (g_fails == 0) printf("RM SIGTERM IGN OK\n");
+    return g_fails ? 1 : 0;
 }
 
 /* ---- 3. Large-directory (2,000 files) CI lookup cache + invalidation ---- */
@@ -750,10 +879,14 @@ int wmain(int argc, WCHAR **argv)
             return run_share_holder(argv[2], argv[3], argv[4]);
         if (wcscmp(argv[1], L"--pfr-warm-check") == 0)
             return run_pfr_warm_check();
+        if (wcscmp(argv[1], L"--pfr-handover-child") == 0)
+            return run_pfr_handover_child();
         if (wcscmp(argv[1], L"--pfr-stage") == 0)
             return run_pfr_stage(self_exe);
         if (wcscmp(argv[1], L"--pfr-verify") == 0)
             return run_pfr_verify();
+        if (wcscmp(argv[1], L"--rm-sigterm-ign") == 0)
+            return run_rm_sigterm_ign(self_exe);
     }
 
     WCHAR work_dir[MAX_PATH];

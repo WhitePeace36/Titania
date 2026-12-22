@@ -2724,8 +2724,11 @@ static void *win_main_thread(void *p)
     __atomic_store_n(&main_registered, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_registered, INT32_MAX);
     process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */
-    tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     tt_seh_init();
+    /* Acquire prefix-live.lock (and run cold-boot PFR if first user-session process) BEFORE waking
+     * the parent's CreateProcess so a parent exiting right after CreateProcess cannot drop the prefix cold. */
+    { extern void tt_prefix_boot_pending_renames(void); tt_prefix_boot_pending_renames(); }
+    tt_spawn_main_started(t->tid, t->teb);   /* CreateProcess in the parent waits for the id */
     sigterm_debug_init();
     /* about 2 ms in a small prefix, 4-6 ms with a 2 MB system.reg, nearly all of it the registry's load, which a
      * program that touches the registry pays anyway (review 77-78 F7: hello.exe +2.0 / +5.7 ms, a registry
@@ -2739,7 +2742,6 @@ static void *win_main_thread(void *p)
         tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
         tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
     }
-    { extern void tt_prefix_boot_pending_renames(void); tt_prefix_boot_pending_renames(); }
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
         extern DWORD tt_exe_load_status;
@@ -3368,6 +3370,22 @@ int main(int argc, char **argv)
     pthread_attr_destroy(&a);
     pid_t early;
     while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
+    /* Finalize tt_prefix early and hold prefix-live.lock LOCK_SH for CreateProcess children BEFORE
+     * tt_spawn_publish_tid_early() wakes the parent, so a parent exiting right after CreateProcess
+     * cannot leave a zero-holder window that triggers premature cold-boot PendingFileRenameOperations. */
+    {
+        char pbuf[PATH_MAX];
+        const char *p = prefix_path(pbuf, sizeof pbuf);
+        mkdirs(p);
+        char *old = tt_prefix;
+        char *rp = realpath(p, NULL);
+        tt_prefix = rp ? rp : strdup(p);
+        free(old);
+    }
+    if (getenv("TITANIA_SPAWN_FD") && !getenv("TITANIA_SERVICE_LOCKFD") && !getenv("TITANIA_SERVICE")) {
+        extern void tt_prefix_live_hold_shared(void);
+        tt_prefix_live_hold_shared();
+    }
     tt_spawn_publish_tid_early((DWORD)early);
     signal(SIGPIPE, SIG_IGN);   /* a write to a closed pipe or socket fails with an error, as on Windows */
     /* TITANIA_ABORT_AFTER=<seconds>: after that long, log every Windows thread's stack
@@ -3393,16 +3411,6 @@ int main(int argc, char **argv)
     prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
     tt_suspend_init();
     peb_init();
-    /* Finalize tt_prefix before tt_spawn_child_init/tt_hbroker_start so shobj ns_dir() never races or sees NULL */
-    {
-        char pbuf[PATH_MAX];
-        const char *p = prefix_path(pbuf, sizeof pbuf);
-        mkdirs(p);
-        char *old = tt_prefix;
-        char *rp = realpath(p, NULL);
-        tt_prefix = rp ? rp : strdup(p);
-        free(old);
-    }
     tt_spawn_child_init();
     { extern void tt_hbroker_start(void); tt_hbroker_start(); }   /* after the inherited handles took their values */
     if (steam_launcher) {

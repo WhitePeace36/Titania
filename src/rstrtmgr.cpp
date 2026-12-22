@@ -195,7 +195,8 @@ static void copy_u16_to_wbuf(const std::u16string &s, WCHAR *dst, size_t cap)
     if (cap == 0) return;
     size_t copy = std::min<size_t>(s.size(), cap - 1);
     if (copy > 0) memcpy(dst, s.data(), copy * sizeof(WCHAR));
-    dst[copy] = 0;
+    WCHAR nul = 0;
+    memcpy(dst + copy, &nul, sizeof(nul));
 }
 
 static std::string basename_any(const std::string &path)
@@ -928,14 +929,19 @@ static bool rm_post_graceful_close(DWORD target_pid)
     return !ctx.hwnds.empty();
 }
 
-static void rm_wait_pid_exit(pid_t pid, uint64_t max_ms)
+static bool proc_still_same(pid_t pid, RM_FILETIME_ expected_start)
+{
+    ProcStatInfo psi;
+    return read_proc_stat(pid, psi) && start_time_matches(expected_start, ticks_to_filetime(psi.start_ticks));
+}
+
+static void rm_wait_pid_exit(pid_t pid, RM_FILETIME_ expected_start, uint64_t max_ms)
 {
     struct timespec start_ts = {}, now_ts = {};
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
     uint64_t deadline_ns = (uint64_t)start_ts.tv_sec * 1000000000ull + (uint64_t)start_ts.tv_nsec + max_ms * 1000000ull;
     for (;;) {
-        ProcStatInfo psi;
-        if (!read_proc_stat(pid, psi)) return;
+        if (!proc_still_same(pid, expected_start)) return;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
         uint64_t now_ns = (uint64_t)now_ts.tv_sec * 1000000000ull + (uint64_t)now_ts.tv_nsec;
         if (now_ns >= deadline_ns) return;
@@ -1003,17 +1009,16 @@ static WINAPI DWORD tt_RmShutdown(DWORD dwSessionHandle, ULONG lActionFlags, RM_
             bool stopped = false;
             if (!(lActionFlags & RM_FORCE_SHUTDOWN)) {
                 if (rm_post_graceful_close(pid)) {
-                    rm_wait_pid_exit((pid_t)pid, 150);
-                    ProcStatInfo check_psi;
-                    if (!read_proc_stat((pid_t)pid, check_psi)) stopped = true;
+                    rm_wait_pid_exit((pid_t)pid, da.info.Process.ProcessStartTime, 150);
+                    stopped = !proc_still_same((pid_t)pid, da.info.Process.ProcessStartTime);
                 }
             }
             if (!stopped) {
                 /* Safety: only our own CreateProcess children, through their pidfds (bug: kill(pid), another process's by then) */
                 int sig = (lActionFlags & RM_FORCE_SHUTDOWN) ? SIGKILL : SIGTERM;
                 if (tt_spawn_signal_child(pid, sig)) {
-                    rm_wait_pid_exit((pid_t)pid, 300);
-                    stopped = true;
+                    rm_wait_pid_exit((pid_t)pid, da.info.Process.ProcessStartTime, 300);
+                    stopped = !proc_still_same((pid_t)pid, da.info.Process.ProcessStartTime);
                 }
             }
             if (stopped) newly_stopped.push_back({ da.info.Process, da.app_name, da.exe_unix });

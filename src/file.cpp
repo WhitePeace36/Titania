@@ -770,9 +770,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                     std::string tgt = rt[0] == '/' ? std::string(rt) : std::string(up).substr(0, std::string(up).rfind('/') + 1) + rt;
                     if (!mkdir(tgt.c_str(), 0755) && !stat(tgt.c_str(), &st)) {
                         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
-                        extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
+                        extern void tt_ci_cache_invalidate_dir(const char *unix_path);
                         tt_reparse_raw_del(st.st_dev, st.st_ino);
-                        tt_ci_cache_invalidate_dir(tgt.c_str(), false);
+                        tt_ci_cache_invalidate_dir(tgt.c_str());
                         free(up);
                         up = strdup(tgt.c_str());
                         existed = true;
@@ -843,8 +843,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         (flags & (FILE_FLAG_BACKUP_SEMANTICS | 0x01000000u /* FILE_FLAG_POSIX_SEMANTICS */ | FILE_ATTRIBUTE_DIRECTORY)) ==
             (FILE_FLAG_BACKUP_SEMANTICS | 0x01000000u | FILE_ATTRIBUTE_DIRECTORY)) {
         if (!mkdir(up, 0755) && !stat(up, &st)) {
-            extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
-            tt_ci_cache_invalidate_dir(up, false);
+            extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+            tt_ci_cache_invalidate_dir(up);
             existed = true;
             created_dir = true;
         }
@@ -952,10 +952,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (is_ads) fsetxattr(fd, "user.titania.ads", "1", 1, 0);   /* ours: DeleteFile of the base takes it (tt_ads_sidecar_ours) */
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
-        extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
+        extern void tt_ci_cache_invalidate_dir(const char *unix_path);
         struct stat nst{};
         if (!fstat(fd, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
-        tt_ci_cache_invalidate_dir(up, false);
+        tt_ci_cache_invalidate_dir(up);
     }
     std::string resolved;
     if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path(up);

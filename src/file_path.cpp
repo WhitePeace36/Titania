@@ -279,7 +279,7 @@ bool tt_dir_is_empty(const char *path)
     closedir(d);
     return empty;
 }
-extern void tt_ci_cache_invalidate_dir(const char *unix_path, bool is_dir_itself);
+extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 extern bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8);
 /* DeleteFile and RemoveDirectory (share.cpp): a read-only file or a directory cannot be deleted
  * (ERROR_ACCESS_DENIED where unlink would succeed: it only needs a writable directory), an open
@@ -497,7 +497,7 @@ static BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     else {
         struct stat nst{};
         if (!lstat(u, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
-        tt_ci_cache_invalidate_dir(u, false);
+        tt_ci_cache_invalidate_dir(u);
         tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
         if (sd_denies_dir_write(sa)) chmod(u, 0555);
         tt_dirwatch_flush();
@@ -692,7 +692,7 @@ static NTSTATUS case_rename(const char *ua, const char *ub, ULONG flags)
     t += leaf;
     NTSTATUS r = tt_share_rename(ua, NULL, t.c_str(), 0);   /* the share checks of the source */
     if (r) return r;
-    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_ci_cache_invalidate_dir(ub, false); tt_shortcuts_changed_unix(ub); return 0; }
+    if (!renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ub, RENAME_NOREPLACE)) { tt_ci_cache_invalidate_dir(ub); tt_shortcuts_changed_unix(ub); return 0; }
     int e = errno;
     if (renameat2(AT_FDCWD, t.c_str(), AT_FDCWD, ua, RENAME_NOREPLACE)) tt_log("MoveFile: %s left as %s (%s)\n", ua, t.c_str(), strerror(errno));
     return e == EEXIST ? (NTSTATUS)0xC0000035 /* OBJECT_NAME_COLLISION */ : (NTSTATUS)0xC0000022 /* ACCESS_DENIED */;
@@ -796,8 +796,8 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else if (rename(us, ud) != 0) tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else { tt_ci_cache_invalidate_dir(us, false); tt_ci_cache_invalidate_dir(ud, false); if (ub) tt_ci_cache_invalidate_dir(ub, false); ok = TRUE; }
+    else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
+    else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
     free(ud); free(us); free(ub);
