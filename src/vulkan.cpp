@@ -6219,6 +6219,36 @@ static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSw
     if (!wi) return VK_SUCCESS;
     return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi->presentId, wi->timeout));
 }
+static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t count, const VkSwapchainKHR *scs, const VkHdrMetadataEXT *md)
+{
+    static_assert(sizeof(VkHdrMetadataEXT) == (TT_64 ? 64 : 56), "VkHdrMetadataEXT ABI");
+    PFN_vkSetHdrMetadataEXT real_fn = __atomic_load_n(&tt_real_vkSetHdrMetadataEXT, __ATOMIC_ACQUIRE);
+    if (!real_fn || !count || count > 64u || !scs || !md) return;
+    NTSTATUS pst = 0;
+    VkSwapchainKHR sc_in[64];
+    VkHdrMetadataEXT md_in[64];
+    if (!tt_probe_read_range(scs, count * sizeof *scs, &pst) || !tt_probe_read_range(md, count * sizeof *md, &pst)) return;
+    memcpy(sc_in, scs, count * sizeof *scs);
+    memcpy(md_in, md, count * sizeof *md);
+    VkSwapchainKHR sc_out[64];
+    VkHdrMetadataEXT md_out[64];
+    uint32_t out_n = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        rswap_ref r = rswap_of(sc_in[i], dev);
+        if (!r) {
+            sc_out[out_n] = sc_in[i];
+            md_out[out_n] = md_in[i];
+            md_out[out_n].pNext = NULL;
+            out_n++;
+        } else if (r->shadow) {
+            sc_out[out_n] = r->shadow;
+            md_out[out_n] = md_in[i];
+            md_out[out_n].pNext = NULL;
+            out_n++;
+        }
+    }
+    if (out_n) real_fn(dev, out_n, sc_out, md_out);
+}
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1, dev)) return VK_ERROR_SURFACE_LOST_KHR;

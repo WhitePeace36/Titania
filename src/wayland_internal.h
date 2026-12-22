@@ -47,6 +47,7 @@
 #include "xdg-toplevel-icon-v1-client-protocol.h"
 #include "xdg-dialog-v1-client-protocol.h"
 #include "alpha-modifier-v1-client-protocol.h"
+#include "color-management-v1-client-protocol.h"
 #include <algorithm>
 #include <deque>
 #include "linux-dmabuf-unstable-v1-client-protocol.h"
@@ -95,6 +96,8 @@ struct tt_wl_window {
     struct wl_subsurface *vk_sub;
     struct wp_viewport *vk_viewport;
     struct wp_tearing_control_v1 *tearing;
+    struct wp_color_management_surface_v1 *cm_surface;   /* only on Titania-owned vk_surface (!wsi_surfaces) */
+    struct wp_image_description_v1 *cm_img_desc;
     struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
     int wsi_surfaces = 0;       /* Vulkan surfaces on vk_surface: their WSI (Mesa) owns its fifo, commit timer and tearing objects */
@@ -115,6 +118,7 @@ struct tt_wl_window {
     int vk_x, vk_y, vk_w, vk_h;   /* placement of the scaled client area (letterboxing) */
     int content_x, content_y;     /* the client area's offset in the surface (menu bar, left scroll bar) */
     double scale;
+    uint32_t scale120;      /* exact 120ths preferred_scale from wp_fractional_scale_v1 (0: unset) */
     bool configured, shown, want_show, fullscreen, maximized, cfg_fullscreen, cfg_maximized, cfg_tiled, activated, resizable, decorated;
     int fixed_w, fixed_h;   /* xdg_toplevel min = max size last sent (0: cleared) */
     bool remote_content;    /* another process has presented a frame on vk_surface */
@@ -256,6 +260,10 @@ struct tt_wl_state {
     std::vector<struct tt_wl_window *> toplevels;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
+    struct wp_color_manager_v1 *color_mgr;
+    uint32_t color_mgr_features;
+    uint32_t color_mgr_tfs;
+    uint32_t color_mgr_primaries;
     struct wp_alpha_modifier_v1 *alpha_mgr;   /* layered windows' constant alpha without touching the pixels */
     bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
@@ -307,6 +315,7 @@ struct tt_wl_state {
     uint32_t repeat_key;
     tt_monitor *monitors[16];
     struct zxdg_output_v1 *xdg_outputs[16];
+    struct cm_out_state *cm_outputs[16];
     uint32_t output_names[16];
     int nmonitors;
     pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -422,6 +431,7 @@ extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);
+void own_color_mgmt(struct tt_wl_window *ww, bool mine);
 void pace_attach(struct tt_wl_window *ww);
 bool pace_commit(struct tt_wl_window *ww);
 void pace_detach(struct tt_wl_window *ww);

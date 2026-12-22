@@ -402,6 +402,7 @@ int monitor_index(HMONITOR h);
 uint32_t current_dpi_ctx_pub(void);
 UINT monitor_dpi_pub(int i);
 UINT system_dpi_pub(void);
+void check_window_dpi_changed(tt_window *w, UINT new_dpi_override = 0);
 RECT monitor_phys_rect(int i);
 RECT monitor_rect(int i);
 RECT virtual_desktop_rect(void);

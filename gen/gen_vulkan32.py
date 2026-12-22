@@ -34,7 +34,7 @@ SPECIAL = {
     # swapchains on this process's windows (vulkan.cpp, bugs 266, 282) and WSI diagnostics
     "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
     "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainStatusKHR",
-    "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT",
+    "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT", "vkSetHdrMetadataEXT",
     "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
     "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
     "vkCreateDebugReportCallbackEXT", "vkDestroyDebugReportCallbackEXT", "vkCreateDevice", "vkDestroyDevice",

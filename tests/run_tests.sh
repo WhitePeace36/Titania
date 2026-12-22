@@ -3344,6 +3344,13 @@ run "test_p6a_oauth_cred_webauthn_1440 (Phase 6 Wave 6A: OAuth custom URI scheme
   XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --remove-uri-handlers "$PFX" &&
   [ ! -e "$DESKTOP" ] && ! grep -q "testoauth1440" "$XCFG/mimeapps.list" && grep -q "x-scheme-handler/unrelated=keep.desktop;" "$XCFG/mimeapps.list" &&
   echo "TEST_P6A_OAUTH_CRED_WEBAUTHN_1440 ALL OK"
+run "test_p5a_wayland_hdr_vrr_dpi_1440 (Phase 5 Wave 5A: Pure-Wayland HDR/color-mgmt, EDID CTA-861, DisplayConfig HDR/VRR, DXGI tearing/HDR, mixed-DPI fractional scaling & WM_DPICHANGED)" "TEST_P5A_WAYLAND_HDR_VRR_DPI_1440 ALL OK" sh -c '
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --setup-drm "Z:$D" dummy &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D" TITANIA_TEST_MONITORS="1920x1080@144:100,1920x1080@60:100" ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --mode hdr-edid &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D" TITANIA_HDR=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --mode hdr-env &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_MONITORS="1920x1080@60:100,2560x1440@144:125,3840x2160@120:150,2560x1440@60:175,3840x2160@60:200" ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --mode mixed-dpi &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe &&
+  echo "TEST_P5A_WAYLAND_HDR_VRR_DPI_1440 ALL OK"
 '
 par_flush
 par_flush_serial

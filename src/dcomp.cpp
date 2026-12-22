@@ -35,6 +35,7 @@
 #include "titania.h"
 #include "module_lookup.h"
 #include "com.h"
+#include "display.h"
 #include "user.h"
 #include "xwindow.h"
 #include "dcomp_math.h"
@@ -648,6 +649,9 @@ struct SwapChain final : IDXGISwapChain4_ {
     void *back = NULL, *front = NULL;                    /* ID3D11Texture2D: buffer 0, what was presented last */
     SwapDesc1 desc = {};
     UINT presents = 0, latency = 1, src_w = 0, src_h = 0, rotation = 1 /* IDENTITY */, colorspace = 0;
+    UINT hdr_type = 0;
+    uint8_t hdr_meta[72] = {};
+    UINT hdr_meta_size = 0;
     M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
@@ -962,17 +966,43 @@ struct SwapChain final : IDXGISwapChain4_ {
     }
     HRESULT WINAPI CheckColorSpaceSupport(UINT cs, UINT *support) override
     {
-        if (!support) return E_INVALIDARG;
-        *support = cs == 0 /* RGB_FULL_G22_NONE_P709 */ || (cs == 1 /* RGB_FULL_G10_NONE_P709 */ && desc.format == 10) ? 1u : 0u;
+        if (!support || !tt_mem_writable(support, sizeof *support)) return E_INVALIDARG;
+        UINT flags = 0;
+        if (cs == 0 /* RGB_FULL_G22_NONE_P709 */) {
+            flags = 1u /* DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT */;
+        } else if (cs == 1 /* RGB_FULL_G10_NONE_P709 (scRGB) */ && desc.format == 10 /* R16G16B16A16_FLOAT */) {
+            tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
+            flags = 1u | (hi.hdr_enabled ? 2u /* OVERLAY_PRESENT */ : 0u);
+        } else if (cs == 12 /* RGB_FULL_G2084_NONE_P2020 (HDR10) */ &&
+                   (desc.format == 24 /* R10G10B10A2_UNORM */ || desc.format == 10 /* R16G16B16A16_FLOAT */)) {
+            tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
+            flags = 1u | (hi.hdr_enabled ? 2u : 0u);
+        }
+        *support = flags;
         return S_OK;
     }
-    HRESULT WINAPI SetColorSpace1(UINT cs) override { UINT s = 0; CheckColorSpaceSupport(cs, &s); if (!s) return E_INVALIDARG; colorspace = cs; return S_OK; }
+    HRESULT WINAPI SetColorSpace1(UINT cs) override
+    {
+        UINT s = 0;
+        CheckColorSpaceSupport(cs, &s);
+        if (!s) return E_INVALIDARG;
+        { Lock l; colorspace = cs; }
+        return S_OK;
+    }
     HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *, tt::IUnknown *const *) override { return ResizeBuffers(count, w, h, fmt, flags); }
     HRESULT WINAPI SetHDRMetaData(UINT type, UINT size, void *data) override
     {
-        if (type > 1 || (type == 1 && (!data || size < 26))) return E_INVALIDARG;
-        (void)size; (void)data;
-        return S_OK;   /* not used: composed as SDR */
+        if (type == 0 /* DXGI_HDR_METADATA_TYPE_NONE */) {
+            if (size != 0 || data != NULL) return E_INVALIDARG;
+            Lock l; hdr_type = 0; hdr_meta_size = 0;
+            return S_OK;
+        }
+        UINT need = (type == 1 /* HDR10 */) ? 28u : (type == 2 /* HDR10PLUS */) ? 72u : 0u;
+        if (!need || !data || size < need || !tt_mem_readable(data, need)) return E_INVALIDARG;
+        uint8_t tmp[72] = {};
+        memcpy(tmp, data, need);
+        { Lock l; hdr_type = type; hdr_meta_size = need; memcpy(hdr_meta, tmp, need); }
+        return S_OK;
     }
 };
 SwapChain *as_swapchain_ref(tt::IUnknown *p) { return dcomp_live_ref<SwapChain>(p, DCompKind::SwapChain); }
@@ -986,7 +1016,8 @@ TT_GUID(IID_ID3D12Fence, 0x0a753dcf, 0xc4d8, 0x4b91, 0xad, 0xf6, 0xbe, 0x5a, 0x6
 /* vtable slots (d3d12.h, checked against mingw's headers) */
 enum { Q_GetDevice = 7, Q_ExecuteCommandLists = 10, Q_Signal = 14, D12_CreateCommandAllocator = 9, D12_CreateCommandList = 12,
        D12_CreateCommittedResource = 27, D12_CreateFence = 36, CL_Close = 9, CL_Reset = 10, CL_CopyTextureRegion = 16,
-       CL_ResourceBarrier = 26, CA_Reset = 8, FN_GetCompletedValue = 8, FN_SetEventOnCompletion = 9, SC3_GetCurrentBackBufferIndex = 36 };
+       CL_ResourceBarrier = 26, CA_Reset = 8, FN_GetCompletedValue = 8, FN_SetEventOnCompletion = 9,
+       SC3_GetCurrentBackBufferIndex = 36, SC3_SetColorSpace1 = 38, SC4_SetHDRMetaData = 40 };
 struct HeapProps { UINT type, cpu_page, pool, creation_mask, visible_mask; };
 struct ResDesc { UINT dim; alignas(8) uint64_t align; alignas(8) uint64_t width; UINT height; uint16_t depth, mips; UINT format, count, quality, layout, flags; };
 struct Barrier { UINT type, flags; void *res; UINT sub, before, after; };
@@ -2651,6 +2682,8 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
         } else {
+            UINT cs_want = 0, ht_want = 0, hs_want = 0;
+            uint8_t hm_want[72] = {};
             void *old_win = NULL;
             {
                 Lock l;
@@ -2658,6 +2691,24 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
                 d->win = nw; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format;
                 win = nw; ref(win);
                 ww = cw; wh = ch;
+                cs_want = sc->colorspace;
+                ht_want = sc->hdr_type;
+                hs_want = sc->hdr_meta_size;
+                if (hs_want) memcpy(hm_want, sc->hdr_meta, hs_want);
+            }
+            if (cs_want) {
+                void *sc3 = NULL;
+                if (qi(win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
+                    vf<HRESULT (WINAPI *)(void *, UINT)>(sc3, SC3_SetColorSpace1)(sc3, cs_want);
+                    rel(sc3);
+                }
+            }
+            if (ht_want && hs_want) {
+                void *sc4 = NULL;
+                if (qi(win, IID_IDXGISwapChain4, &sc4) >= 0 && sc4) {
+                    vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *)>(sc4, SC4_SetHDRMetaData)(sc4, ht_want, hs_want, hm_want);
+                    rel(sc4);
+                }
             }
             rel(old_win);
             __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);

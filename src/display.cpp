@@ -15,7 +15,9 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <drm/drm.h>
+#include <drm/drm_mode.h>
 #include <drm/amdgpu_drm.h>
+#include <math.h>
 #include <vector>
 #include <algorithm>
 
@@ -230,8 +232,109 @@ static void parse_edid(tt_display_mon *m)
             for (; n < 13 && d[5 + n] && d[5 + n] != '\n'; n++) m->name[n] = (char)d[5 + n];
             while (n && m->name[n - 1] == ' ') n--;
             m->name[n] = 0;
+        } else if (d[2] == 0 && d[3] == 0xfd) {   /* Display Range Limits (VRR min/max vertical Hz) */
+            int vmin = d[5] + ((d[4] & 1) ? 255 : 0);
+            int vmax = d[6] + ((d[4] & 2) ? 255 : 0);
+            if (vmin > 0 && vmax >= vmin) {
+                m->vrr_min_hz = (float)vmin;
+                m->vrr_max_hz = (float)vmax;
+            }
         }
     }
+    /* Base EDID byte 20: digital video input bit depth (bits 6..4: 1=6, 2=8, 3=10, 4=12, 5=14, 6=16) */
+    if (e[20] & 0x80) {
+        static const uint8_t bpc_tab[8] = { 0, 6, 8, 10, 12, 14, 16, 0 };
+        m->edid_bpc = bpc_tab[(e[20] >> 4) & 7];
+    }
+    /* Base EDID bytes 25..34: CIE 1931 xy chromaticity coordinates (10-bit fixed point / 1024) */
+    {
+        auto ch = [](uint8_t hi, uint8_t lo2) -> float { return (float)(((unsigned)hi << 2) | (lo2 & 3u)) / 1024.0f; };
+        float rx = ch(e[27], e[25] >> 6), ry = ch(e[28], e[25] >> 4);
+        float gx = ch(e[29], e[25] >> 2), gy = ch(e[30], e[25]);
+        float bx = ch(e[31], e[26] >> 6), by = ch(e[32], e[26] >> 4);
+        float wx = ch(e[33], e[26] >> 2), wy = ch(e[34], e[26]);
+        if (rx > 0.1f && ry > 0.1f && gy > 0.1f && wx > 0.1f && wy > 0.1f) {
+            m->edid_primaries_ok = true;
+            m->edid_red[0] = rx; m->edid_red[1] = ry;
+            m->edid_green[0] = gx; m->edid_green[1] = gy;
+            m->edid_blue[0] = bx; m->edid_blue[1] = by;
+            m->edid_white[0] = wx; m->edid_white[1] = wy;
+        }
+    }
+    /* CTA-861 extension blocks (128 bytes each): HDR Static Metadata (ext tag 0x06) & Colorimetry (ext tag 0x05) */
+    int nblocks = std::min((int)e[126], (m->edid_len - 128) / 128);
+    for (int bi = 0; bi < nblocks; bi++) {
+        const uint8_t *blk = e + 128 * (bi + 1);
+        uint8_t bsum = 0;
+        for (int k = 0; k < 128; k++) bsum = (uint8_t)(bsum + blk[k]);
+        if (bsum || blk[0] != 0x02 /* CTA-861 */) continue;
+        int dtd = blk[2];
+        if (dtd < 4 || dtd > 127) continue;
+        for (int off = 4; off < dtd; ) {
+            uint8_t hdr = blk[off];
+            int tag = (hdr >> 5) & 7, len = hdr & 0x1f;
+            if (off + 1 + len > dtd) break;
+            if (tag == 7 /* extended tag */ && len >= 2) {
+                uint8_t etag = blk[off + 1];
+                if (etag == 0x05 /* Colorimetry Data Block */ && len >= 2) {
+                    if (blk[off + 2] & 0xC0u /* BT2020RGB | BT2020YCC */) m->edid_wcg_supported = true;
+                } else if (etag == 0x06 /* HDR Static Metadata Data Block */ && len >= 3) {
+                    uint8_t eotf = blk[off + 2];
+                    if (eotf & 0x0Cu /* SMPTE ST 2084 PQ (bit 2) or HLG (bit 3) */) {
+                        m->edid_hdr_supported = true;
+                        m->edid_wcg_supported = true;
+                        if (len >= 4 && blk[off + 4] > 0)
+                            m->edid_max_lum = 50.0f * exp2f((float)blk[off + 4] / 32.0f);
+                        if (len >= 5 && blk[off + 5] > 0)
+                            m->edid_max_fall = 50.0f * exp2f((float)blk[off + 5] / 32.0f);
+                        if (len >= 6 && blk[off + 6] > 0 && m->edid_max_lum > 0.0f) {
+                            float ratio = (float)blk[off + 6] / 255.0f;
+                            m->edid_min_lum = m->edid_max_lum * ratio * ratio / 100.0f;
+                        }
+                    }
+                }
+            }
+            off += 1 + len;
+        }
+    }
+}
+
+/* Query DRM connector vrr_capable property (or synthetic <drm_root>/<conn>/vrr_capable file in tests) */
+static bool drm_connector_vrr(const std::string &conn)
+{
+    if (conn.empty()) return false;
+    const char *root = drm_root();
+    char b[32] = { 0 };
+    if (read_file(std::string(root) + "/" + conn + "/vrr_capable", b, sizeof b - 1))
+        return atoi(b) > 0;
+    const char *override_root = getenv("TITANIA_DRM_ROOT");
+    if (override_root && *override_root) return false;
+    const char *dash = strchr(conn.c_str(), '-');
+    if (!dash || dash - conn.c_str() > 16) return false;
+    if (!read_file(std::string(root) + "/" + conn + "/connector_id", b, sizeof b - 1)) return false;
+    unsigned cid = (unsigned)strtoul(b, NULL, 10);
+    if (!cid) return false;
+    char devnode[64];
+    snprintf(devnode, sizeof devnode, "/dev/dri/%.*s", (int)(dash - conn.c_str()), conn.c_str());
+    int fd = open(devnode, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    bool capable = false;
+    uint32_t ids[64]; uint64_t vals[64];
+    drm_mode_obj_get_properties q = {};
+    q.obj_id = cid; q.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+    q.props_ptr = (uint64_t)(uintptr_t)ids; q.prop_values_ptr = (uint64_t)(uintptr_t)vals; q.count_props = 64;
+    if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &q)) {
+        for (uint32_t k = 0; k < q.count_props && k < 64; k++) {
+            drm_mode_get_property gp = {};
+            gp.prop_id = ids[k];
+            if (!tt_drm_ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) && !strncmp(gp.name, "vrr_capable", sizeof gp.name)) {
+                capable = vals[k] != 0;
+                break;
+            }
+        }
+    }
+    close(fd);
+    return capable;
 }
 
 void tt_display_monitor(int i, tt_display_mon *m)
@@ -243,6 +346,7 @@ void tt_display_monitor(int i, tt_display_mon *m)
     if (!conn.empty()) {
         m->edid_len = (int)read_file(std::string(drm_root()) + "/" + conn + "/edid", m->edid, sizeof m->edid);
         parse_edid(m);
+        m->vrr_capable = drm_connector_vrr(conn);
         const char *type = strchr(conn.c_str(), '-') + 1;
         std::string t = type;
         size_t dash = t.rfind('-');
@@ -252,6 +356,125 @@ void tt_display_monitor(int i, tt_display_mon *m)
     if (!m->edid_ok) { m->edid_len = 0; snprintf(m->hwid, sizeof m->hwid, "Default_Monitor"); }
     std::string mkey = conn.empty() ? std::string("output:") + (wm ? wm->name : "") : conn;
     m->hash = tt_display_sysfs_hash(mkey.c_str());
+}
+
+/* Per-monitor HDR/WCG override set via DisplayConfigSetDeviceInfo (-1 = auto, 0 = SDR, 1 = WCG, 2 = HDR) */
+static int hdr_mode_override[16] = { -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1 };
+void tt_display_set_hdr_override(int i, int mode)
+{
+    if (i < 0 || i >= 16) return;
+    __atomic_store_n(&hdr_mode_override[i], mode, __ATOMIC_RELEASE);
+}
+
+void tt_display_monitor_hdr(int i, tt_display_hdr_info *out)
+{
+    memset(out, 0, sizeof *out);
+    /* sRGB / SDR baseline defaults */
+    out->bpc = 8;
+    out->sdr_white_nits = 80;
+    out->red[0] = 0.64f; out->red[1] = 0.33f;
+    out->green[0] = 0.30f; out->green[1] = 0.60f;
+    out->blue[0] = 0.15f; out->blue[1] = 0.06f;
+    out->white[0] = 0.3127f; out->white[1] = 0.3290f;
+    out->min_lum = 0.0f;
+    out->max_lum = 80.0f;
+    out->max_full_frame_lum = 80.0f;
+
+    tt_monitor *wm = tt_wl_monitor(i);
+    tt_display_mon dm;
+    tt_display_monitor(i, &dm);
+
+    /* 1. EDID primaries, bit depth, and CTA-861 HDR Static Metadata fallback */
+    if (dm.edid_primaries_ok) {
+        out->red[0] = dm.edid_red[0]; out->red[1] = dm.edid_red[1];
+        out->green[0] = dm.edid_green[0]; out->green[1] = dm.edid_green[1];
+        out->blue[0] = dm.edid_blue[0]; out->blue[1] = dm.edid_blue[1];
+        out->white[0] = dm.edid_white[0]; out->white[1] = dm.edid_white[1];
+    }
+    if (dm.edid_hdr_supported) {
+        out->hdr_supported = true;
+        out->wcg_supported = true;
+        if (dm.edid_max_lum > 0.0f) out->max_lum = dm.edid_max_lum;
+        if (dm.edid_max_fall > 0.0f) out->max_full_frame_lum = dm.edid_max_fall;
+        else if (dm.edid_max_lum > 0.0f) out->max_full_frame_lum = dm.edid_max_lum;
+        if (dm.edid_min_lum > 0.0f) out->min_lum = dm.edid_min_lum;
+    } else if (dm.edid_wcg_supported) {
+        out->wcg_supported = true;
+    }
+
+    /* 2. Wayland wp_color_management_output_v1 overrides when active */
+    if (wm && __atomic_load_n(&wm->cm_valid, __ATOMIC_ACQUIRE)) {
+        if (wm->cm_hdr_supported) out->hdr_supported = true;
+        if (wm->cm_hdr_enabled) out->hdr_enabled = true;
+        if (wm->cm_wcg_supported) out->wcg_supported = true;
+        if (wm->cm_wcg_enabled) out->wcg_enabled = true;
+        if (wm->cm_bpc >= 8) out->bpc = wm->cm_bpc;
+        if (wm->cm_sdr_white_nits > 0) out->sdr_white_nits = wm->cm_sdr_white_nits;
+        if (wm->cm_red[0] > 0.0f && wm->cm_white[0] > 0.0f) {
+            out->red[0] = wm->cm_red[0]; out->red[1] = wm->cm_red[1];
+            out->green[0] = wm->cm_green[0]; out->green[1] = wm->cm_green[1];
+            out->blue[0] = wm->cm_blue[0]; out->blue[1] = wm->cm_blue[1];
+            out->white[0] = wm->cm_white[0]; out->white[1] = wm->cm_white[1];
+        }
+        if (wm->cm_max_lum > 0.0f) {
+            out->min_lum = wm->cm_min_lum;
+            out->max_lum = wm->cm_max_lum;
+            out->max_full_frame_lum = wm->cm_max_fall > 0.0f ? wm->cm_max_fall : wm->cm_max_lum;
+        }
+    }
+
+    /* 3. TITANIA_HDR environment override (1 = enable HDR10, 0 = force SDR) */
+    const char *env = getenv("TITANIA_HDR");
+    if (env && *env) {
+        if (!strcmp(env, "0")) {
+            out->hdr_supported = false;
+            out->hdr_enabled = false;
+            out->wcg_enabled = false;
+            out->bpc = 8;
+        } else if (!strcmp(env, "1")) {
+            out->hdr_supported = true;
+            out->hdr_enabled = true;
+            out->wcg_supported = true;
+            out->wcg_enabled = true;
+            if (out->bpc < 10) out->bpc = dm.edid_bpc >= 10 ? dm.edid_bpc : 10;
+            if (!dm.edid_primaries_ok && !(wm && wm->cm_valid && wm->cm_red[0] > 0.0f)) {
+                /* BT.2020 HDR10 primaries when neither Wayland nor EDID supplied panel primaries */
+                out->red[0] = 0.708f; out->red[1] = 0.292f;
+                out->green[0] = 0.170f; out->green[1] = 0.797f;
+                out->blue[0] = 0.131f; out->blue[1] = 0.046f;
+                out->white[0] = 0.3127f; out->white[1] = 0.3290f;
+            }
+            if (out->max_lum <= 80.0f) {
+                out->min_lum = 0.005f;
+                out->max_lum = 1000.0f;
+                out->max_full_frame_lum = 400.0f;
+            }
+        }
+    }
+
+    /* 4. Per-monitor user override via DisplayConfigSetDeviceInfo */
+    int ov = (i >= 0 && i < 16) ? __atomic_load_n(&hdr_mode_override[i], __ATOMIC_ACQUIRE) : -1;
+    if (ov == 0) {
+        out->hdr_enabled = false;
+        out->wcg_enabled = false;
+    } else if (ov == 1 && (out->wcg_supported || out->hdr_supported)) {
+        out->hdr_enabled = false;
+        out->wcg_enabled = true;
+    } else if (ov == 2 && out->hdr_supported) {
+        out->hdr_enabled = true;
+        out->wcg_enabled = true;
+    }
+
+    if (out->hdr_enabled) {
+        if (out->bpc < 10) out->bpc = dm.edid_bpc >= 10 ? dm.edid_bpc : 10;
+        if (out->max_lum <= 80.0f) {
+            out->min_lum = 0.005f;
+            out->max_lum = 1000.0f;
+            out->max_full_frame_lum = 400.0f;
+        }
+    } else if (!out->wcg_enabled) {
+        out->bpc = 8;
+    }
 }
 
 /* ---- the adapters ---- */

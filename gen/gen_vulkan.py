@@ -29,7 +29,7 @@ SPECIAL = {
     # swapchains on another process's window (vulkan.cpp, 64-bit only) and WSI diagnostics
     "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR", "vkAcquireNextImage2KHR",
     "vkQueuePresentKHR", "vkWaitForPresentKHR", "vkWaitForPresent2KHR", "vkGetSwapchainStatusKHR", "vkDestroyDevice",
-    "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT",
+    "vkReleaseSwapchainImagesKHR", "vkReleaseSwapchainImagesEXT", "vkSetHdrMetadataEXT",
     "vkSetSwapchainPresentTimingQueueSizeEXT", "vkGetSwapchainTimingPropertiesEXT",
     "vkGetSwapchainTimeDomainPropertiesEXT", "vkGetPastPresentationTimingEXT",
     # VK_KHR_external_{memory,semaphore,fence}_win32, VK_{KHR,NV}_win32_keyed_mutex, VK_NV_external_memory_win32

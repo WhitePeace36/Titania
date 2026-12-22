@@ -1878,35 +1878,47 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     if (!scale120) return;
     bool need_flush = false;
+    tt_window *notify_win = NULL;
+    uint32_t notify_dpi = 0;
     tt_wl_lock();
     if (f == ww->fscale) {
         double s = scale120 / 120.0;
-        if (ww->scale != s) {
+        bool had_scale = ww->scale120 != 0 || ww->scale > 0.0;
+        if (ww->scale120 != scale120 || ww->scale != s) {
+            ww->scale120 = scale120;
             ww->scale = s;
             if (wl.pointer_focus == ww) cursor_scale_changed();
-            if (!ww->is_popup && !ww->is_layer && !ww->cfg_fullscreen && !ww->cfg_maximized && tt_user32::proc_dpi_aware()) {
+            if (!ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
                 double ds = dpi_scale_locked(ww);
-                int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
-                int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
-                if (nw != ww->surf_w || nh != ww->surf_h) {
-                    ww->surf_w = nw; ww->surf_h = nh;
-                    size_limits(ww);
-                    if (ww->configured && ww->shown && ww->surface) {
-                        prepare_background_locked(ww);
+                if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
+                    int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
+                    int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
+                    if (nw != ww->surf_w || nh != ww->surf_h) {
+                        ww->surf_w = nw; ww->surf_h = nh;
+                        size_limits(ww);
                         if (ww->configured && ww->shown && ww->surface) {
-                            update_vk_viewport(ww);
-                            attach_background(ww);
-                            update_constraint(ww);
-                            wl_surface_commit(ww->surface);
-                            need_flush = true;
+                            prepare_background_locked(ww);
+                            if (ww->configured && ww->shown && ww->surface) {
+                                update_vk_viewport(ww);
+                                attach_background(ww);
+                                update_constraint(ww);
+                                wl_surface_commit(ww->surface);
+                                need_flush = true;
+                            }
                         }
                     }
+                }
+                if (had_scale && ww->win && ww->shown) {
+                    notify_dpi = (scale120 * 4u + 2u) / 5u;
+                    if (!notify_dpi) notify_dpi = 96;
+                    notify_win = ww->win;
                 }
             }
         }
     }
     tt_wl_unlock();
     if (need_flush) wl_mark_flush();
+    if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 

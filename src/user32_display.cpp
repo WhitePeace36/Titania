@@ -716,7 +716,7 @@ static WINAPI LONG tt_QueryDisplayConfig(UINT f, UINT *np, DC_PATH *pi, UINT *nm
         p->tgt.scanLineOrdering = 1;
         p->tgt.targetAvailable = TRUE;
         p->tgt.statusFlags = 1;   /* DISPLAYCONFIG_TARGET_IN_USE */
-        p->flags = 1 | (virt ? 8 : 0);   /* DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE */
+        p->flags = 1 | (virt ? 8 : 0) | ((f & 0x40u /* QDC_VIRTUAL_REFRESH_RATE_AWARE */) && dm.vrr_capable ? 0x10u /* DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE */ : 0u);
         DC_MODE *s = &mi[2 * i], *t = &mi[2 * i + 1];
         memset(s, 0, sizeof *s); memset(t, 0, sizeof *t);
         s->infoType = 1; s->id = i; s->adapterId = dc_luid;
@@ -936,7 +936,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     if (h->size < sizeof *h) return 31;
     static const struct { UINT type, size; } sizes[] = {
         { (UINT)-3, 32 }, /* GET_SOURCE_DPI_SCALE */
-        { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 }
+        { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 }, { 15, 36 }
     };
     bool known = false;
     for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
@@ -999,15 +999,40 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         memcpy(body, &v, sizeof v);
         return 0;
     }
-    case 9:   /* GET_ADVANCED_COLOR_INFO: SDR, RGB, 8 bits */
-        ((UINT *)body)[0] = 0; ((UINT *)body)[1] = 0; ((UINT *)body)[2] = 8;
+    case 9: {   /* GET_ADVANCED_COLOR_INFO */
+        tt_display_hdr_info hi;
+        tt_display_monitor_hdr((int)h->id, &hi);
+        UINT32 flags = (hi.hdr_supported || hi.wcg_supported ? 1u /* advancedColorSupported */ : 0u) |
+                       (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorEnabled */ : 0u) |
+                       (hi.wcg_enabled && !hi.hdr_enabled ? 4u /* wideColorEnforced */ : 0u);
+        UINT32 vals[3] = { flags, 0u /* DISPLAYCONFIG_COLOR_ENCODING_RGB */, hi.bpc ? hi.bpc : 8u };
+        memcpy(body, vals, sizeof vals);
         return 0;
-    case 11:   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
-        *(ULONG *)body = 1000;
+    }
+    case 11: {   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
+        tt_display_hdr_info hi;
+        tt_display_monitor_hdr((int)h->id, &hi);
+        ULONG level = hi.sdr_white_nits ? (ULONG)((uint64_t)hi.sdr_white_nits * 1000u / 80u) : 1000u;
+        memcpy(body, &level, sizeof level);
         return 0;
+    }
     case 12: {   /* GET_MONITOR_SPECIALIZATION: none */
         UINT32 v = 0;
         memcpy(body, &v, sizeof v);
+        return 0;
+    }
+    case 15: {   /* GET_ADVANCED_COLOR_INFO_2 (Win11 24H2) */
+        tt_display_hdr_info hi;
+        tt_display_monitor_hdr((int)h->id, &hi);
+        UINT32 flags = (hi.hdr_supported || hi.wcg_supported ? 1u /* advancedColorSupported */ : 0u) |
+                       (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorActive */ : 0u) |
+                       (hi.hdr_supported ? 0x10u /* highDynamicRangeSupported */ : 0u) |
+                       (hi.hdr_enabled ? 0x20u /* highDynamicRangeUserEnabled */ : 0u) |
+                       (hi.wcg_supported ? 0x40u /* wideColorSupported */ : 0u) |
+                       (hi.wcg_enabled ? 0x80u /* wideColorUserEnabled */ : 0u);
+        UINT32 mode = hi.hdr_enabled ? 2u /* HDR */ : (hi.wcg_enabled ? 1u /* WCG */ : 0u /* SDR */);
+        UINT32 vals[4] = { flags, 0u /* RGB */, hi.bpc ? hi.bpc : 8u, mode };
+        memcpy(body, vals, sizeof vals);
         return 0;
     }
     }
@@ -1062,9 +1087,19 @@ static WINAPI LONG tt_DisplayConfigSetDeviceInfo(const void *h)
         return ERROR_SUCCESS;
     case 10:  /* SET_ADVANCED_COLOR_STATE */
     case 16:  /* SET_HDR_STATE */
-    case 17:  /* SET_WCG_STATE */
+    case 17: { /* SET_WCG_STATE */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
-        return (val & 1u) ? ERROR_NOT_SUPPORTED : ERROR_SUCCESS;   /* SDR-only target */
+        tt_display_hdr_info hi;
+        tt_display_monitor_hdr((int)hdr.id, &hi);
+        if (val & 1u) {
+            bool ok = (hdr.type == 17) ? (hi.wcg_supported || hi.hdr_supported) : hi.hdr_supported;
+            if (!ok) return ERROR_NOT_SUPPORTED;
+            tt_display_set_hdr_override((int)hdr.id, hdr.type == 17 ? 1 : 2);
+        } else {
+            tt_display_set_hdr_override((int)hdr.id, 0);
+        }
+        return ERROR_SUCCESS;
+    }
     case 13:  /* SET_MONITOR_SPECIALIZATION */
         if (val & ~1u) return ERROR_INVALID_PARAMETER;
         return ERROR_NOT_SUPPORTED;
@@ -1119,7 +1154,17 @@ static WINAPI BOOL tt_SetDisplayAutoRotationPreferences(UINT32 orientation)
 #define DPI_CTX_PMV2 0x22u
 static pthread_once_t proc_dpi_once = PTHREAD_ONCE_INIT;
 static bool proc_dpi_api;                     /* the program made the process aware by API (not the manifest, not unaware) */
-static UINT real_system_dpi(void) { UINT d = (UINT)lround(96 * tt_wl_monitor(0)->scale); return d ? d : 96; }
+static UINT dpi_from_monitor(const tt_monitor *m)
+{
+    if (!m) return 96;
+    if (m->scale120 >= 120u) {
+        UINT d = (m->scale120 * 4u + 2u) / 5u;
+        return d ? d : 96;
+    }
+    UINT d = (UINT)lround(96.0 * m->scale);
+    return d ? d : 96;
+}
+static UINT real_system_dpi(void) { return dpi_from_monitor(tt_wl_monitor(0)); }
 /* the system DPI the process sees: the output's only once it is aware by API (see above) */
 static UINT system_dpi(void) { return __atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE) ? real_system_dpi() : 96; }
 static uint32_t ctx_system_at(UINT dpi) { return 0x11u | (dpi << 8); }
@@ -1241,11 +1286,73 @@ static UINT monitor_dpi(int i)
         }
     }
     if (!__atomic_load_n(&proc_dpi_api, __ATOMIC_ACQUIRE)) return 96;   /* logical units: see above */
-    tt_monitor *m = tt_wl_monitor(idx); UINT d = (UINT)lround(96 * m->scale); return d ? d : 96;
+    return dpi_from_monitor(tt_wl_monitor(idx));
 }
 uint32_t tt_user32::current_dpi_ctx_pub(void) { return current_dpi_ctx(); }
 UINT tt_user32::monitor_dpi_pub(int i) { return monitor_dpi(i); }
 UINT tt_user32::system_dpi_pub(void) { return system_dpi(); }
+
+/* Notify a per-monitor-aware top-level window (and PMv2 children) via WM_DPICHANGED when its
+ * effective DPI changes across monitors or Wayland fractional-scale updates. */
+static void notify_children_dpi_msg(tt_window *parent, UINT msg)
+{
+    std::vector<HWND> kids;
+    {
+        tt::ScopedLock l(win_lock);
+        for (tt_window *c = parent->first_child; c; c = c->next_sib)
+            if (!c->destroyed) kids.push_back(c->hwnd);
+    }
+    for (HWND ch : kids) {
+        tt_window *cw = tt_window_get(ch);
+        if (!cw || cw->destroyed) continue;
+        if (!cw->thread || cw->thread == tt_ensure_thread()) call_wndproc(cw, msg, 0, 0);
+        else send_message(ch, msg, 0, 0);
+        if ((cw = tt_window_get(ch)) && !cw->destroyed) notify_children_dpi_msg(cw, msg);
+    }
+}
+void tt_user32::check_window_dpi_changed(tt_window *w, UINT new_dpi_override)
+{
+    if (!w || w->destroyed || w->parent || tt_is_child(w) || w->message_only) return;
+    if ((w->dpi_ctx & 0xfu) != 2u || w->in_dpi_change) return;
+    UINT new_dpi = new_dpi_override ? new_dpi_override : monitor_dpi(window_monitor(w));
+    if (!new_dpi) return;
+    if (!w->last_dpi) { w->last_dpi = (uint16_t)new_dpi; return; }
+    if (new_dpi == w->last_dpi) return;
+    UINT old_dpi = w->last_dpi;
+    w->last_dpi = (uint16_t)new_dpi;
+    RECT suggested = w->rect;
+    int old_w = w->rect.right - w->rect.left, old_h = w->rect.bottom - w->rect.top;
+    if (old_w > 0) suggested.right = suggested.left + std::max(1, MulDiv_(old_w, (int)new_dpi, (int)old_dpi));
+    if (old_h > 0) suggested.bottom = suggested.top + std::max(1, MulDiv_(old_h, (int)new_dpi, (int)old_dpi));
+    HWND h = w->hwnd;
+    bool pmv2 = ((w->dpi_ctx >> 4) & 0xfu) == 2u;
+    w->in_dpi_change = true;
+    if (pmv2) notify_children_dpi_msg(w, 0x02E2 /* WM_DPICHANGED_BEFOREPARENT */);
+    if ((w = tt_window_get(h)) && !w->destroyed) {
+        WPARAM wp = (WPARAM)((new_dpi & 0xFFFFu) | ((new_dpi & 0xFFFFu) << 16));
+        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)&suggested);
+        else send_message(h, 0x02E0 /* WM_DPICHANGED */, wp, (LPARAM)&suggested);
+    }
+    if ((w = tt_window_get(h)) && !w->destroyed) {
+        if (pmv2) notify_children_dpi_msg(w, 0x02E3 /* WM_DPICHANGED_AFTERPARENT */);
+        if ((w = tt_window_get(h))) w->in_dpi_change = false;
+    }
+}
+struct dpi_change_call { HWND hwnd; uint32_t dpi; };
+static void apply_dpi_change_call(void *arg)
+{
+    dpi_change_call *c = (dpi_change_call *)arg;
+    HWND h = c->hwnd; uint32_t dpi = c->dpi;
+    delete c;
+    if (tt_window *w = tt_window_get(h); w && !w->destroyed)
+        tt_user32::check_window_dpi_changed(w, dpi);
+}
+void tt_user_on_dpi_changed(tt_window *w, uint32_t new_dpi)
+{
+    if (!w || !w->thread || !new_dpi) return;
+    dpi_change_call *c = new dpi_change_call{ w->hwnd, new_dpi };
+    if (!tt_post_thread_call(w->thread, apply_dpi_change_call, c)) delete c;
+}
 void tt_user32::window_dpi_scale_rect(const tt_window *w, RECT *rc, bool screen_coords)
 {
     uint32_t wctx = w->dpi_ctx, cctx = current_dpi_ctx();
@@ -1352,7 +1459,9 @@ static bool own_process(HANDLE p, bool *valid)
 }
 static WINAPI BOOL tt_GetProcessDpiAwarenessInternal(HANDLE p, int *awareness)
 {
+    NTSTATUS pst = 0;
     if (!awareness) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_probe_write_range(awareness, sizeof *awareness, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     bool valid;
     bool own = own_process(p, &valid);
     if (!valid) { *awareness = -1; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1484,8 +1593,12 @@ static WINAPI UINT tt_GetDpiForSystem(void)
 /* MDT_EFFECTIVE_DPI / MDT_ANGULAR_DPI / MDT_RAW_DPI, as the calling thread's context sees them */
 static WINAPI BOOL tt_GetDpiForMonitorInternal(HMONITOR h, UINT type, UINT *x, UINT *y)
 {
+    NTSTATUS pst = 0;
     if (type > 2) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
-    if (!x || !y) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
+    if (!x || !y || !tt_probe_write_range(x, sizeof *x, &pst) || !tt_probe_write_range(y, sizeof *y, &pst)) {
+        tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);
+        return FALSE;
+    }
     int i = monitor_index(h);
     if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     uint32_t c = current_dpi_ctx();
@@ -1534,7 +1647,14 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     tt_window *w = tt_window_get(h);
     tt_xwin_info xi = {};
     bool xw = !w && foreign(h, &xi);
-    if ((!w && !xw) || !pt) { tt_set_last_error((w || xw) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (!w && !xw) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    NTSTATUS pst = 0;
+    if (!pt || !tt_probe_write_range(pt, sizeof *pt, &pst)) {
+        tt_set_last_error(pt ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    POINT in_pt;
+    memcpy(&in_pt, pt, sizeof in_pt);
     RECT r = w ? w->rect : xi.window;
     if (w) {
         if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y); }
@@ -1546,26 +1666,58 @@ static bool phys_map(HWND h, POINT *pt, bool to_phys)
     UINT waware = wctx & 0xfu;
     UINT mdpi = monitor_dpi(mi);
     UINT wdpi = waware == 2u ? mdpi : waware == 1u ? (ctx_dpi(wctx) ? ctx_dpi(wctx) : system_dpi()) : 96u;
-    double s = (waware == 2u) ? 1.0 : (wdpi && mdpi && mdpi != wdpi) ? ((double)mdpi / (double)wdpi) : (m->scale > 0.0 && !proc_dpi_aware() ? m->scale : 1.0);
+    /* Scale factor from window logical coords -> physical monitor pixels (exact integer ratio when known) */
+    int num = 1, den = 1;
+    double sf = 1.0;
+    if (waware != 2u) {
+        if (wdpi && mdpi && mdpi != wdpi) { num = (int)mdpi; den = (int)wdpi; }
+        else if (!proc_dpi_aware() && m->scale120 > 120u) { num = (int)m->scale120; den = 120; }
+        else if (!proc_dpi_aware() && m->scale > 1.0) { sf = m->scale; }
+    }
     RECT pr_mon = monitor_phys_rect(mi);
     RECT lr_mon = monitor_rect(mi);
     long lx = proc_dpi_aware() ? pr_mon.left : lr_mon.left;
     long ly = proc_dpi_aware() ? pr_mon.top : lr_mon.top;
     long px = pr_mon.left, py = pr_mon.top;
     auto fwd = [&](LONG x, LONG y, LONG *ox, LONG *oy) {
-        *ox = (s == 1.0) ? (LONG)(px + (x - lx)) : (LONG)(px + lround((x - lx) * s));
-        *oy = (s == 1.0) ? (LONG)(py + (y - ly)) : (LONG)(py + lround((y - ly) * s));
+        if (num != den) {
+            *ox = (LONG)(px + MulDiv_((int)(x - lx), num, den));
+            *oy = (LONG)(py + MulDiv_((int)(y - ly), num, den));
+        } else if (sf != 1.0) {
+            *ox = (LONG)(px + lround((x - lx) * sf));
+            *oy = (LONG)(py + lround((y - ly) * sf));
+        } else {
+            *ox = (LONG)(px + (x - lx));
+            *oy = (LONG)(py + (y - ly));
+        }
+    };
+    auto inv = [&](LONG x, LONG y, LONG *ox, LONG *oy) {
+        if (num != den) {
+            *ox = (LONG)(lx + MulDiv_((int)(x - px), den, num));
+            *oy = (LONG)(ly + MulDiv_((int)(y - py), den, num));
+        } else if (sf != 1.0) {
+            *ox = (LONG)(lx + lround((x - px) / sf));
+            *oy = (LONG)(ly + lround((y - py) / sf));
+        } else {
+            *ox = (LONG)(lx + (x - px));
+            *oy = (LONG)(ly + (y - py));
+        }
     };
     if (to_phys) {
         RECT tr = r;
         if (w) window_dpi_scale_rect(w, &tr, true);
-        if (pt->x < tr.left || pt->y < tr.top || pt->x > tr.right || pt->y > tr.bottom) return false;
-        fwd(pt->x, pt->y, &pt->x, &pt->y);
+        if (in_pt.x < tr.left || in_pt.y < tr.top || in_pt.x > tr.right || in_pt.y > tr.bottom) return false;
+        POINT out_pt;
+        fwd(in_pt.x, in_pt.y, &out_pt.x, &out_pt.y);
+        memcpy(pt, &out_pt, sizeof out_pt);
     } else {
-        RECT pr; fwd(r.left, r.top, &pr.left, &pr.top); fwd(r.right, r.bottom, &pr.right, &pr.bottom);
-        if (pt->x < pr.left || pt->y < pr.top || pt->x > pr.right || pt->y > pr.bottom) return false;
-        pt->x = (s == 1.0) ? (LONG)(lx + (pt->x - px)) : (LONG)(lx + lround((pt->x - px) / s));
-        pt->y = (s == 1.0) ? (LONG)(ly + (pt->y - py)) : (LONG)(ly + lround((pt->y - py) / s));
+        RECT pr;
+        fwd(r.left, r.top, &pr.left, &pr.top);
+        fwd(r.right, r.bottom, &pr.right, &pr.bottom);
+        if (in_pt.x < pr.left || in_pt.y < pr.top || in_pt.x > pr.right || in_pt.y > pr.bottom) return false;
+        POINT out_pt;
+        inv(in_pt.x, in_pt.y, &out_pt.x, &out_pt.y);
+        memcpy(pt, &out_pt, sizeof out_pt);
     }
     return true;
 }
@@ -1583,7 +1735,7 @@ static WINAPI LONG tt_GetScaleFactorForMonitor(HMONITOR h, int *scale)
     LONG hr = tt_GetDpiForMonitor(h, 0, &x, &y);
     if (hr != 0) return hr;
     static const int steps[] = { 100, 120, 125, 140, 150, 160, 175, 180, 200, 225, 250, 300, 350, 400, 450, 500 };
-    int want = (int)(x * 100 / 96), best = 100;
+    int want = MulDiv_((int)x, 100, 96), best = 100;
     for (int v : steps) if (abs(v - want) < abs(best - want)) best = v;
     *scale = best;
     return 0;

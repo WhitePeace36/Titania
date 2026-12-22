@@ -767,6 +767,10 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         if (!client_resized && !show_size && !client_pending) wp_flags |= 0x0800 /* SWP_NOCLIENTSIZE */;
         tt_user32_send_windowposchanged(w, wp_flags);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
+        if (moved && !w->parent && !tt_is_child(w) && !w->message_only && (w->dpi_ctx & 0xfu) == 2u) {
+            check_window_dpi_changed(w);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     for (HWND oh : promoted_changed) {
         if (tt_window *ow = tt_window_get(oh); ow && !ow->destroyed)

@@ -774,6 +774,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         w->rect = (RECT){ rx, ry, rr, rb };
         w->normal_rect = w->rect;
         update_client(w);
+        if (!w->parent && !tt_is_child(w) && !w->message_only && (w->dpi_ctx & 0xfu) == 2u)
+            w->last_dpi = (uint16_t)monitor_dpi_pub(window_monitor(w));
     }
     /* A refused creation destroys the window as Windows does (review F2: before, the handle was only freed;
      * children created in WM_CREATE, hot keys, properties and scroll state outlived it, and a reused handle

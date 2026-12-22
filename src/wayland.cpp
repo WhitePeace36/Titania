@@ -75,8 +75,13 @@ static void update_monitor_geom(wl_monitor *m)
             m->logical_h = (nh + s - 1) / s;
         }
     }
-    if (m->has_xdg_size && m->native_w > 0 && m->logical_w > 0)
+    if (m->has_xdg_size && m->native_w > 0 && m->logical_w > 0) {
         m->scale = (double)m->native_w / (double)m->logical_w;
+        /* snap to exact 120ths when close (e.g. 125% = 150/120, 150% = 180/120, 175% = 210/120) */
+        uint32_t s120 = (uint32_t)lround(m->scale * 120.0);
+        if (s120 >= 120 && fabs(m->scale - (double)s120 / 120.0) < 0.005) m->scale120 = s120;
+        else m->scale120 = 0;
+    }
 }
 static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int32_t pw, int32_t ph, int32_t sub, const char *make, const char *model, int32_t tr)
 {
@@ -149,6 +154,213 @@ static void xo_name(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static void xo_desc(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_size, xo_done, xo_name, xo_desc };
 
+/* ---- wp-color-management-v1 per-output HDR / colorimetry ---- */
+struct cm_out_state {
+    tt_monitor *mon;
+    struct wp_color_management_output_v1 *cm_out;
+    struct wp_image_description_v1 *img_desc;
+    struct wp_image_description_info_v1 *info;
+    bool alive;
+    /* staged fields filled across info events until done */
+    bool has_primaries, has_target_primaries, has_lum, has_target_lum;
+    uint32_t primaries_named, tf_named;
+    uint32_t ref_lum, max_lum, max_fall;
+    float min_lum_f, max_lum_f, max_fall_f;
+    float red[2], green[2], blue[2], white[2];
+    float tred[2], tgreen[2], tblue[2], twhite[2];
+};
+
+static void cm_info_done(void *d, struct wp_image_description_info_v1 *info)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    bool notify = false;
+    tt_wl_lock();
+    if (st->info == info) st->info = NULL;
+    wp_image_description_info_v1_destroy(info);
+    if (st->img_desc) { wp_image_description_v1_destroy(st->img_desc); st->img_desc = NULL; }
+    if (st->alive && st->mon) {
+        tt_monitor *m = st->mon;
+        bool is_hdr_tf = (st->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ ||
+                          st->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR ||
+                          st->tf_named == WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG);
+        bool is_wcg_prim = (st->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 ||
+                            st->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3 ||
+                            st->primaries_named == WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3);
+        uint32_t ref = st->ref_lum ? st->ref_lum : 80u;
+        float maxl = st->max_lum_f > 0.0f ? st->max_lum_f : (float)st->max_lum;
+        bool is_hdr_lum = (maxl > (float)ref * 1.25f && maxl > 120.0f);
+        bool hdr = is_hdr_tf || is_hdr_lum;
+        {
+            tt::ScopedWrLock lk(mon_lock);
+            m->cm_hdr_supported = hdr;
+            m->cm_hdr_enabled = hdr;
+            m->cm_wcg_supported = hdr || is_wcg_prim;
+            m->cm_wcg_enabled = hdr || is_wcg_prim;
+            m->cm_bpc = hdr ? 10u : 8u;
+            m->cm_sdr_white_nits = ref;
+            if (st->has_target_primaries) {
+                memcpy(m->cm_red, st->tred, sizeof m->cm_red);
+                memcpy(m->cm_green, st->tgreen, sizeof m->cm_green);
+                memcpy(m->cm_blue, st->tblue, sizeof m->cm_blue);
+                memcpy(m->cm_white, st->twhite, sizeof m->cm_white);
+            } else if (st->has_primaries) {
+                memcpy(m->cm_red, st->red, sizeof m->cm_red);
+                memcpy(m->cm_green, st->green, sizeof m->cm_green);
+                memcpy(m->cm_blue, st->blue, sizeof m->cm_blue);
+                memcpy(m->cm_white, st->white, sizeof m->cm_white);
+            }
+            if (maxl > 0.0f) {
+                m->cm_min_lum = st->min_lum_f;
+                m->cm_max_lum = maxl;
+                m->cm_max_fall = st->max_fall_f > 0.0f ? st->max_fall_f : maxl;
+            }
+            __atomic_store_n(&m->cm_valid, true, __ATOMIC_RELEASE);
+        }
+        notify = wl.ok;
+    } else if (!st->alive && !st->cm_out && !st->img_desc && !st->info) {
+        delete st;
+    }
+    tt_wl_unlock();
+    if (notify) tt_user_on_monitors_changed();
+}
+static void cm_info_icc(void *, struct wp_image_description_info_v1 *, int32_t fd, uint32_t) { if (fd >= 0) close(fd); }
+static void cm_info_primaries(void *d, struct wp_image_description_info_v1 *, int32_t rx, int32_t ry, int32_t gx, int32_t gy, int32_t bx, int32_t by, int32_t wx, int32_t wy)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    st->has_primaries = true;
+    st->red[0] = rx * 1e-6f; st->red[1] = ry * 1e-6f;
+    st->green[0] = gx * 1e-6f; st->green[1] = gy * 1e-6f;
+    st->blue[0] = bx * 1e-6f; st->blue[1] = by * 1e-6f;
+    st->white[0] = wx * 1e-6f; st->white[1] = wy * 1e-6f;
+}
+static void cm_info_primaries_named(void *d, struct wp_image_description_info_v1 *, uint32_t p) { ((cm_out_state *)d)->primaries_named = p; }
+static void cm_info_tf_power(void *, struct wp_image_description_info_v1 *, uint32_t) {}
+static void cm_info_tf_named(void *d, struct wp_image_description_info_v1 *, uint32_t tf) { ((cm_out_state *)d)->tf_named = tf; }
+static void cm_info_luminances(void *d, struct wp_image_description_info_v1 *, uint32_t min_l, uint32_t max_l, uint32_t ref_l)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    st->has_lum = true;
+    st->ref_lum = ref_l;
+    st->max_lum = max_l;
+    if (!st->has_target_lum) {
+        st->min_lum_f = (float)min_l / 10000.0f;
+        st->max_lum_f = (float)max_l;
+    }
+}
+static void cm_info_target_primaries(void *d, struct wp_image_description_info_v1 *, int32_t rx, int32_t ry, int32_t gx, int32_t gy, int32_t bx, int32_t by, int32_t wx, int32_t wy)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    st->has_target_primaries = true;
+    st->tred[0] = rx * 1e-6f; st->tred[1] = ry * 1e-6f;
+    st->tgreen[0] = gx * 1e-6f; st->tgreen[1] = gy * 1e-6f;
+    st->tblue[0] = bx * 1e-6f; st->tblue[1] = by * 1e-6f;
+    st->twhite[0] = wx * 1e-6f; st->twhite[1] = wy * 1e-6f;
+}
+static void cm_info_target_lum(void *d, struct wp_image_description_info_v1 *, uint32_t min_l, uint32_t max_l)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    st->has_target_lum = true;
+    st->min_lum_f = (float)min_l / 10000.0f;
+    st->max_lum_f = (float)max_l;
+}
+static void cm_info_target_cll(void *d, struct wp_image_description_info_v1 *, uint32_t cll)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    if (cll > 0 && st->max_lum_f <= 0.0f) st->max_lum_f = (float)cll;
+}
+static void cm_info_target_fall(void *d, struct wp_image_description_info_v1 *, uint32_t fall)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    st->max_fall = fall;
+    st->max_fall_f = (float)fall;
+}
+static const struct wp_image_description_info_v1_listener cm_info_listener = {
+    cm_info_done, cm_info_icc, cm_info_primaries, cm_info_primaries_named, cm_info_tf_power,
+    cm_info_tf_named, cm_info_luminances, cm_info_target_primaries, cm_info_target_lum,
+    cm_info_target_cll, cm_info_target_fall
+};
+
+static void cm_desc_failed(void *d, struct wp_image_description_v1 *desc, uint32_t, const char *)
+{
+    cm_out_state *st = (cm_out_state *)d;
+    tt_wl_lock();
+    if (st->img_desc == desc) st->img_desc = NULL;
+    wp_image_description_v1_destroy(desc);
+    if (!st->alive && !st->cm_out && !st->img_desc && !st->info) delete st;
+    tt_wl_unlock();
+}
+static void cm_desc_ready_common(cm_out_state *st, struct wp_image_description_v1 *desc)
+{
+    tt_wl_lock();
+    if (!st->alive || st->img_desc != desc) {
+        if (st->img_desc == desc) st->img_desc = NULL;
+        wp_image_description_v1_destroy(desc);
+        if (!st->alive && !st->cm_out && !st->img_desc && !st->info) delete st;
+        tt_wl_unlock();
+        return;
+    }
+    if (st->info) { wp_image_description_info_v1_destroy(st->info); st->info = NULL; }
+    st->has_primaries = st->has_target_primaries = st->has_lum = st->has_target_lum = false;
+    st->primaries_named = st->tf_named = st->ref_lum = st->max_lum = st->max_fall = 0;
+    st->min_lum_f = st->max_lum_f = st->max_fall_f = 0.0f;
+    st->info = wp_image_description_v1_get_information(desc);
+    wp_image_description_info_v1_add_listener(st->info, &cm_info_listener, st);
+    tt_wl_unlock();
+    wl_mark_flush();
+}
+static void cm_desc_ready(void *d, struct wp_image_description_v1 *desc, uint32_t) { cm_desc_ready_common((cm_out_state *)d, desc); }
+static void cm_desc_ready2(void *d, struct wp_image_description_v1 *desc, uint32_t, uint32_t) { cm_desc_ready_common((cm_out_state *)d, desc); }
+static const struct wp_image_description_v1_listener cm_desc_listener = { cm_desc_failed, cm_desc_ready, cm_desc_ready2 };
+
+static void cm_output_query_locked(cm_out_state *st)
+{
+    if (!st || !st->alive || !st->cm_out) return;
+    if (st->info) { wp_image_description_info_v1_destroy(st->info); st->info = NULL; }
+    if (st->img_desc) { wp_image_description_v1_destroy(st->img_desc); st->img_desc = NULL; }
+    st->img_desc = wp_color_management_output_v1_get_image_description(st->cm_out);
+    if (st->img_desc) wp_image_description_v1_add_listener(st->img_desc, &cm_desc_listener, st);
+}
+static void cm_output_changed(void *d, struct wp_color_management_output_v1 *)
+{
+    tt_wl_lock();
+    cm_output_query_locked((cm_out_state *)d);
+    tt_wl_unlock();
+    wl_mark_flush();
+}
+static const struct wp_color_management_output_v1_listener cm_output_listener = { cm_output_changed };
+
+static cm_out_state *cm_output_attach_locked(tt_monitor *m, struct wl_output *o)
+{
+    if (!wl.color_mgr || !m || !o) return NULL;
+    cm_out_state *st = new cm_out_state{};
+    st->mon = m;
+    st->alive = true;
+    st->cm_out = wp_color_manager_v1_get_output(wl.color_mgr, o);
+    if (!st->cm_out) { delete st; return NULL; }
+    wp_color_management_output_v1_add_listener(st->cm_out, &cm_output_listener, st);
+    cm_output_query_locked(st);
+    return st;
+}
+static void cm_output_destroy_locked(cm_out_state *st)
+{
+    if (!st) return;
+    st->alive = false;
+    st->mon = NULL;
+    if (st->info) { wp_image_description_info_v1_destroy(st->info); st->info = NULL; }
+    if (st->img_desc) { wp_image_description_v1_destroy(st->img_desc); st->img_desc = NULL; }
+    if (st->cm_out) { wp_color_management_output_v1_destroy(st->cm_out); st->cm_out = NULL; }
+    delete st;
+}
+
+static void cm_mgr_intent(void *, struct wp_color_manager_v1 *, uint32_t) {}
+static void cm_mgr_feature(void *, struct wp_color_manager_v1 *, uint32_t f) { if (f < 32) wl.color_mgr_features |= (1u << f); }
+static void cm_mgr_tf(void *, struct wp_color_manager_v1 *, uint32_t tf) { if (tf < 32) wl.color_mgr_tfs |= (1u << tf); }
+static void cm_mgr_primaries(void *, struct wp_color_manager_v1 *, uint32_t p) { if (p < 32) wl.color_mgr_primaries |= (1u << p); }
+static void cm_mgr_done(void *, struct wp_color_manager_v1 *) {}
+static const struct wp_color_manager_v1_listener cm_mgr_listener = {
+    cm_mgr_intent, cm_mgr_feature, cm_mgr_tf, cm_mgr_primaries, cm_mgr_done
+};
+
 static uint32_t next_monitor_id;   /* (wl_display thread) tt_monitor.id: not reused while its monitor is there */
 static void output_release(struct wl_output *o)
 {
@@ -194,6 +406,7 @@ static void add_output(struct wl_output *o, uint32_t name)
         wl.xdg_outputs[idx] = zxdg_output_manager_v1_get_xdg_output(wl.xdg_output_mgr, o);
         zxdg_output_v1_add_listener(wl.xdg_outputs[idx], &xdg_output_listener, m);
     }
+    if (wl.color_mgr) wl.cm_outputs[idx] = cm_output_attach_locked(m, o);
     {
         tt::ScopedWrLock lk(mon_lock);
         wl.monitors[idx] = m;
@@ -531,14 +744,49 @@ int tt_wl_test_pace(struct tt_wl_window *ww, int op, int64_t *out, int max)
 static void surf_enter(void *d, struct wl_surface *s, struct wl_output *o)
 {
     struct tt_wl_window *ww = (tt_wl_window *)d;
+    bool need_flush = false;
+    tt_window *notify_win = NULL;
+    uint32_t notify_dpi = 0;
     tt_wl_lock();
-    if (ww && s == ww->surface && output_index(o) >= 0) {
+    int oi = output_index(o);
+    if (ww && s == ww->surface && oi >= 0) {
         bool seen = false;
         for (int k = 0; k < ww->nouts; k++) if (ww->outs[k] == o) { seen = true; break; }
         if (!seen && ww->nouts < 16) ww->outs[ww->nouts++] = o;
+        struct wl_output *prev_out = ww->out_last;
         ww->out_last = o;
+        if (prev_out && prev_out != o && !ww->is_popup && !ww->is_layer && tt_user32::proc_dpi_aware()) {
+            double ds = dpi_scale_locked(ww);
+            if (!ww->cfg_fullscreen && !ww->cfg_maximized) {
+                int nw = ds > 1.0 ? std::max(1, (int)lround(ww->app_w / ds)) : ww->app_w;
+                int nh = ds > 1.0 ? std::max(1, (int)lround(ww->app_h / ds)) : ww->app_h;
+                if (nw != ww->surf_w || nh != ww->surf_h) {
+                    ww->surf_w = nw; ww->surf_h = nh;
+                    size_limits(ww);
+                    if (ww->configured && ww->shown && ww->surface) {
+                        prepare_background_locked(ww);
+                        if (ww->configured && ww->shown && ww->surface) {
+                            update_vk_viewport(ww);
+                            attach_background(ww);
+                            update_constraint(ww);
+                            wl_surface_commit(ww->surface);
+                            need_flush = true;
+                        }
+                    }
+                }
+            }
+            if (ww->win) {
+                tt_monitor *m = wl.monitors[oi];
+                uint32_t s120 = ww->scale120 ? ww->scale120 : (m ? m->scale120 : 0);
+                notify_dpi = s120 ? ((s120 * 4u + 2u) / 5u) : (uint32_t)lround(96.0 * ds);
+                if (!notify_dpi) notify_dpi = 96;
+                notify_win = ww->win;
+            }
+        }
     }
     tt_wl_unlock();
+    if (need_flush) wl_mark_flush();
+    if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
 static void surf_leave(void *d, struct wl_surface *s, struct wl_output *o)
 {
@@ -693,6 +941,7 @@ static bool apply_primary(void)
         if (pi > 0) {
             std::swap(wl.monitors[0], wl.monitors[pi]);
             std::swap(wl.xdg_outputs[0], wl.xdg_outputs[pi]);
+            std::swap(wl.cm_outputs[0], wl.cm_outputs[pi]);
             std::swap(wl.output_names[0], wl.output_names[pi]);
         }
         for (int i = 0; i < wl.nmonitors; i++) wl.monitors[i]->primary = (i == 0);
@@ -763,6 +1012,13 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
         }
     }
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
+    else if (!strcmp(iface, wp_color_manager_v1_interface.name)) {
+        wl.color_mgr = BIND(wp_color_manager_v1_interface, 2);
+        wp_color_manager_v1_add_listener(wl.color_mgr, &cm_mgr_listener, NULL);
+        for (int i = 0; i < wl.nmonitors; i++)
+            if (!wl.cm_outputs[i] && wl.monitors[i] && wl.monitors[i]->output)
+                wl.cm_outputs[i] = cm_output_attach_locked(wl.monitors[i], (struct wl_output *)wl.monitors[i]->output);
+    }
     else if (!strcmp(iface, wp_alpha_modifier_v1_interface.name)) {
         const char *h = getenv("TITANIA_TEST_HOOKS"), *n = getenv("TITANIA_TEST_NO_ALPHA_MODIFIER");   /* tests: a compositor without it */
         if (!(h && h[0] == '1' && n && n[0] == '1')) wl.alpha_mgr = BIND(wp_alpha_modifier_v1_interface, 1);
@@ -811,6 +1067,7 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
         if (wl.output_names[i] != name) continue;
         tt_monitor *m = wl.monitors[i];
         if (wl.xdg_outputs[i]) { zxdg_output_v1_destroy(wl.xdg_outputs[i]); wl.xdg_outputs[i] = NULL; }
+        if (wl.cm_outputs[i]) { cm_output_destroy_locked(wl.cm_outputs[i]); wl.cm_outputs[i] = NULL; }
         struct wl_output *o = NULL;
         bool was_primary = m && m->primary;
         if (m && m->name[0] && !strcmp(m->name, wl.order_first)) wl.order_first[0] = 0;
@@ -823,11 +1080,13 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
             for (int k = i; k + 1 < wl.nmonitors; k++) {
                 wl.monitors[k] = wl.monitors[k + 1];
                 wl.xdg_outputs[k] = wl.xdg_outputs[k + 1];
+                wl.cm_outputs[k] = wl.cm_outputs[k + 1];
                 wl.output_names[k] = wl.output_names[k + 1];
             }
             wl.nmonitors--;
             wl.monitors[wl.nmonitors] = NULL;
             wl.xdg_outputs[wl.nmonitors] = NULL;
+            wl.cm_outputs[wl.nmonitors] = NULL;
             wl.output_names[wl.nmonitors] = 0;
             if (was_primary && wl.nmonitors > 0) wl.monitors[0]->primary = true;
         }
@@ -991,11 +1250,59 @@ static void *event_thread(void *p)
     tt_exit_process(1);
 }
 
+/* Headless synthetic multi-monitor topology for tests (TITANIA_TEST_MONITORS=WxH@Hz:scalePct,...):
+ * populates wl.monitors[] with mixed-DPI outputs laid out horizontally so every user32/display path
+ * runs unmodified inside headless bwrap sandboxes. */
+static void init_headless_test_monitors(void)
+{
+    const char *spec = getenv("TITANIA_TEST_MONITORS");
+    if (!spec || !*spec) return;
+    int cur_x = 0, idx = 0;
+    const char *p = spec;
+    while (*p && idx < 16) {
+        int w = 0, h = 0, hz = 60, pct = 100;
+        int n = 0;
+        if (sscanf(p, "%dx%d@%d:%d%n", &w, &h, &hz, &pct, &n) < 2 || w <= 0 || h <= 0) break;
+        if (hz <= 0) hz = 60;
+        if (pct < 100) pct = 100;
+        wl_monitor *m = &mon_pool[idx];
+        *m = wl_monitor{};
+        mon_pool_used[idx] = true;
+        snprintf(m->name, sizeof m->name, "HEADLESS-%d", idx + 1);
+        char dev[32];
+        snprintf(dev, sizeof dev, "\\\\.\\DISPLAY%d", idx + 1);
+        for (int c = 0; c < 32; c++) m->device[c] = (WCHAR)dev[c];
+        m->mode_w = m->native_w = w;
+        m->mode_h = m->native_h = h;
+        m->refresh_mhz = hz * 1000;
+        m->scale = (double)pct / 100.0;
+        m->scale120 = (uint32_t)((pct * 120 + 50) / 100);
+        m->logical_w = std::max(1, (int)lround((double)w * 100.0 / (double)pct));
+        m->logical_h = std::max(1, (int)lround((double)h * 100.0 / (double)pct));
+        m->has_xdg_size = true;
+        m->x = cur_x;
+        m->y = 0;
+        cur_x += m->logical_w;
+        m->primary = (idx == 0);
+        m->id = (uint32_t)idx;
+        wl.monitors[idx] = m;
+        idx++;
+        p = strchr(p, ',');
+        if (!p) break;
+        p++;
+    }
+    if (idx > 0) wl.nmonitors = idx;
+}
+
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static void wl_init(void)
 {
     wl.display = wl_display_connect(NULL);
-    if (!wl.display) { tt_log("no Wayland compositor (WAYLAND_DISPLAY unset?) - windows will be headless\n"); return; }
+    if (!wl.display) {
+        init_headless_test_monitors();
+        tt_log("no Wayland compositor (WAYLAND_DISPLAY unset?) - windows will be headless\n");
+        return;
+    }
     wl.xkb = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
     /* TITANIA_COMMIT_PACING: fifo (fifo-v1 barriers), time (commit-timing-v1 timestamps), both, track
      * (neither, only the bookkeeping: the baseline for measurements). Unset or anything else: off,
@@ -1033,12 +1340,13 @@ static void wl_init(void)
     for (int i = 1; i < wl.nmonitors; i++) if (wl.monitors[i]->primary) {
         std::swap(wl.monitors[0], wl.monitors[i]);
         std::swap(wl.xdg_outputs[0], wl.xdg_outputs[i]);
+        std::swap(wl.cm_outputs[0], wl.cm_outputs[i]);
         std::swap(wl.output_names[0], wl.output_names[i]);
         break;
     }
-    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d layer-shell=%d\n",
+    TT_TRACE("wayland: %d outputs (primary %s%s), deco=%d viewporter=%d fscale=%d relptr=%d constraints=%d cursor-shape=%d tearing=%d color-mgmt=%d pointer-warp=%d content-type=%d shortcuts-inhibit=%d toplevel-icon=%d (sizes:%zu) dialog=%d layer-shell=%d\n",
              wl.nmonitors, wl.nmonitors ? wl.monitors[0]->name : "(none)", wl.kde_order ? " via kde_output_order_v1" : "", !!wl.deco_mgr, !!wl.viewporter, !!wl.fscale_mgr,
-             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr, !!wl.layer_shell);
+             !!wl.relptr_mgr, !!wl.constraints, !!wl.cursor_mgr, !!wl.tearing_mgr, !!wl.color_mgr, !!pw.mgr, !!ct.mgr, !!ks.mgr, !!ti_icon.mgr, ti_icon.sizes.size(), !!dlg.mgr, !!wl.layer_shell);
     /* no event thread: nothing would dispatch a configure, every window would wait for one for good */
     if (int e = pthread_create(&wl.thread, NULL, event_thread, NULL)) { tt_log("wayland: no event thread (%s): windows stay off the compositor\n", strerror(e)); wl.ok = false; }
 }

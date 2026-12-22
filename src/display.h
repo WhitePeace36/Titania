@@ -30,6 +30,27 @@ struct tt_display_mon {
     uint32_t conn_instance;      /* connector number within its type ("DP-2" -> 2) */
     char connector[64];          /* DRM connector ("card0-DP-1"), "" when none matched */
     uint32_t hash;               /* of adapter + connector (or output name): instance IDs */
+    /* EDID colorimetry, CTA-861 HDR Static Metadata & Display Range Limits (VRR) */
+    bool edid_primaries_ok;
+    float edid_red[2], edid_green[2], edid_blue[2], edid_white[2];
+    uint32_t edid_bpc;           /* digital color depth from EDID byte 20 (0 = unknown) */
+    bool edid_hdr_supported;     /* CTA-861 HDR Static Metadata (ST 2084 PQ / HLG) */
+    bool edid_wcg_supported;     /* CTA-861 Colorimetry BT.2020 / wide gamut */
+    float edid_min_lum, edid_max_lum, edid_max_fall;
+    bool vrr_capable;            /* DRM connector vrr_capable (or synthetic sysfs file) */
+    float vrr_min_hz, vrr_max_hz;
+};
+
+/* Effective HDR / Advanced Color state for a monitor (Wayland wp-color-management-v1 > EDID CTA-861 / TITANIA_HDR + user toggle) */
+struct tt_display_hdr_info {
+    bool hdr_supported;
+    bool hdr_enabled;
+    bool wcg_supported;
+    bool wcg_enabled;
+    uint32_t bpc;                /* bits per color channel (8 SDR, 10+ HDR) */
+    uint32_t sdr_white_nits;     /* SDR reference white in nits (default 80; DisplayConfig white level = nits * 1000 / 80) */
+    float red[2], green[2], blue[2], white[2];
+    float min_lum, max_lum, max_full_frame_lum;
 };
 
 struct tt_display_adapter {
@@ -51,6 +72,9 @@ struct tt_display_adapter {
 };
 
 void tt_display_monitor(int i, tt_display_mon *out);   /* i: Wayland monitor index */
+void tt_display_monitor_hdr(int i, tt_display_hdr_info *out);
+/* mode: -1 = auto/default, 0 = force SDR, 1 = enable WCG, 2 = enable HDR */
+void tt_display_set_hdr_override(int i, int mode);
 void tt_display_adapter_info(tt_display_adapter *out);
 void tt_display_adapters(std::vector<tt_display_adapter> &out);
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a);

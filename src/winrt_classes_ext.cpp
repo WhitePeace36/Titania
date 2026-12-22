@@ -10,6 +10,7 @@
  * are never held across guest COM callbacks.
  */
 #include "winrt.h"
+#include "display.h"
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/com_alloc.h"
@@ -3996,17 +3997,35 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Display.AdvancedColorInfo", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
 
-    HRESULT WINAPI get_CurrentAdvancedColorKind(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0 /* StandardDynamicRange */; return S_OK; }
-    HRESULT WINAPI get_RedPrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = { 0.64f, 0.33f }; return S_OK; }
-    HRESULT WINAPI get_GreenPrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = { 0.30f, 0.60f }; return S_OK; }
-    HRESULT WINAPI get_BluePrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = { 0.15f, 0.06f }; return S_OK; }
-    HRESULT WINAPI get_WhitePoint(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = { 0.3127f, 0.3290f }; return S_OK; }
-    HRESULT WINAPI get_MaxLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 80.0f; return S_OK; }
-    HRESULT WINAPI get_MinLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0.0f; return S_OK; }
-    HRESULT WINAPI get_MaxAverageFullFrameLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 80.0f; return S_OK; }
-    HRESULT WINAPI get_SdrWhiteLevelInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 80.0f; return S_OK; }
-    HRESULT WINAPI IsHdrMetadataFormatCurrentlySupported(int32_t, uint8_t *r) override { if (!tt_probe_write_obj(r)) return E_POINTER; *r = 0; return S_OK; }
-    HRESULT WINAPI IsAdvancedColorKindAvailable(int32_t kind, uint8_t *r) override { if (!tt_probe_write_obj(r)) return E_POINTER; *r = (kind == 0) ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_CurrentAdvancedColorKind(int32_t *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
+        *v = hi.hdr_enabled ? 2 /* HighDynamicRange */ : (hi.wcg_enabled ? 1 /* WideColorGamut */ : 0 /* StandardDynamicRange */);
+        return S_OK;
+    }
+    HRESULT WINAPI get_RedPrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = { hi.red[0], hi.red[1] }; return S_OK; }
+    HRESULT WINAPI get_GreenPrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = { hi.green[0], hi.green[1] }; return S_OK; }
+    HRESULT WINAPI get_BluePrimary(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = { hi.blue[0], hi.blue[1] }; return S_OK; }
+    HRESULT WINAPI get_WhitePoint(WinRtPoint *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = { hi.white[0], hi.white[1] }; return S_OK; }
+    HRESULT WINAPI get_MaxLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = hi.max_lum; return S_OK; }
+    HRESULT WINAPI get_MinLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = hi.min_lum; return S_OK; }
+    HRESULT WINAPI get_MaxAverageFullFrameLuminanceInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = hi.max_full_frame_lum; return S_OK; }
+    HRESULT WINAPI get_SdrWhiteLevelInNits(float *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi); *v = (float)(hi.sdr_white_nits ? hi.sdr_white_nits : 80u); return S_OK; }
+    HRESULT WINAPI IsHdrMetadataFormatCurrentlySupported(int32_t fmt, uint8_t *r) override
+    {
+        if (!tt_probe_write_obj(r)) return E_POINTER;
+        tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
+        *r = (hi.hdr_enabled && (fmt == 0 /* Hdr10 */ || fmt == 1 /* Hdr10Plus */)) ? 1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI IsAdvancedColorKindAvailable(int32_t kind, uint8_t *r) override
+    {
+        if (!tt_probe_write_obj(r)) return E_POINTER;
+        tt_display_hdr_info hi; tt_display_monitor_hdr(0, &hi);
+        *r = (kind == 0 || (kind == 1 && (hi.wcg_supported || hi.hdr_supported)) || (kind == 2 && hi.hdr_supported)) ? 1 : 0;
+        return S_OK;
+    }
 };
 
 class AdvancedColorInfoFactory final : public tt::IActivationFactory {

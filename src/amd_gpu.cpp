@@ -437,13 +437,19 @@ int tt_gpu_displays(tt_gpu_display *out, int max, bool with_dxgi)
         d.hz = d.max_hz = m->refresh_mhz / 1000.0f;
         d.mfg = mon.mfg_raw; d.product = mon.product;
         if (mon.edid_ok && mon.edid_len >= 16) d.serial = (uint32_t)mon.edid[12] | mon.edid[13] << 8 | mon.edid[14] << 16 | (uint32_t)mon.edid[15] << 24;
-        /* SDR defaults: sRGB primaries */
-        d.red[0] = 0.64; d.red[1] = 0.33; d.green[0] = 0.30; d.green[1] = 0.60; d.blue[0] = 0.15; d.blue[1] = 0.06;
-        d.white[0] = 0.3127; d.white[1] = 0.3290;
-        d.max_lum = d.max_full_frame_lum = 80; d.min_lum = 0;   /* SDR reference white */
-        /* variable refresh: the kernel knows (vrr_capable); a monitor it cannot ask about is not reported as capable */
-        d.vrr = drm_vrr_capable(mon.connector) > 0;
-        if (!edid_vrange(mon, &d.vrr_min_hz, &d.vrr_max_hz)) d.vrr_min_hz = d.vrr_max_hz = d.max_hz;
+        /* Wayland wp-color-management-v1 / EDID CTA-861 / TITANIA_HDR baseline (overridden by DXGI below when active) */
+        tt_display_hdr_info hi;
+        tt_display_monitor_hdr(i, &hi);
+        d.hdr10 = hi.hdr_enabled;
+        d.red[0] = hi.red[0]; d.red[1] = hi.red[1];
+        d.green[0] = hi.green[0]; d.green[1] = hi.green[1];
+        d.blue[0] = hi.blue[0]; d.blue[1] = hi.blue[1];
+        d.white[0] = hi.white[0]; d.white[1] = hi.white[1];
+        d.min_lum = hi.min_lum; d.max_lum = hi.max_lum; d.max_full_frame_lum = hi.max_full_frame_lum;
+        /* variable refresh: DRM connector vrr_capable (display.cpp respects TITANIA_DRM_ROOT too) + EDID range */
+        d.vrr = mon.vrr_capable || (drm_vrr_capable(mon.connector) > 0);
+        if (mon.vrr_max_hz > 0.0f) { d.vrr_min_hz = mon.vrr_min_hz; d.vrr_max_hz = mon.vrr_max_hz; }
+        else if (!edid_vrange(mon, &d.vrr_min_hz, &d.vrr_max_hz)) d.vrr_min_hz = d.vrr_max_hz = d.max_hz;
     }
     if (!with_dxgi || !n) return n;
     auto cf = (create_factory1_t)tt_amd_native_proc("dxgi.dll", "CreateDXGIFactory1");

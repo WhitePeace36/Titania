@@ -86,6 +86,8 @@ typedef struct tt_window {
     bool dwm_cloaked;          /* DwmSetWindowAttribute(DWMWA_CLOAK): DWMWA_CLOAKED reports DWM_CLOAKED_APP */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
+    uint16_t last_dpi;         /* last effective DPI observed on a per-monitor-aware top-level window (WM_DPICHANGED) */
+    bool in_dpi_change;        /* guards against re-entrant WM_DPICHANGED loops during SetWindowPos */
     int inherited_mon1;        /* InheritWindowMonitor: monitor index + 1 (0: none; cleared on move) */
     uint8_t dlg_dpi_behavior;      /* SetDialogDpiChangeBehavior flags (DDC_*) */
     uint8_t dlg_ctl_dpi_behavior;  /* SetDialogControlDpiChangeBehavior flags (DCDC_*) */
@@ -159,11 +161,19 @@ typedef struct {
     int native_w, native_h;    /* physical mode */
     int refresh_mhz;
     double scale;              /* fractional scale */
+    uint32_t scale120;         /* exact 120ths scale when known (wp_fractional_scale_v1 / test monitors), else 0 */
     int emu_w, emu_h;          /* emulated mode requested by ChangeDisplaySettings (0 = native) */
     int emu_bpp;               /* its colour depth (DirectDraw's 8/16-bit modes; 0 = 32): this process only */
     bool primary;
     void *output;              /* struct wl_output* */
     uint32_t id;               /* stable for the output's life (its HMONITOR): positions shift on hotplug and primary swaps */
+    /* Wayland wp_color_management_output_v1 reported state (cm_valid == true when populated by compositor) */
+    bool cm_valid;
+    bool cm_hdr_supported, cm_hdr_enabled, cm_wcg_supported, cm_wcg_enabled;
+    uint32_t cm_bpc;           /* 8 / 10 / 12 (0 = unknown) */
+    uint32_t cm_sdr_white_nits;/* reference white luminance in nits (0 = default 80) */
+    float cm_red[2], cm_green[2], cm_blue[2], cm_white[2];
+    float cm_min_lum, cm_max_lum, cm_max_fall;
 } tt_monitor;
 
 /* vertical blank timing per monitor (src/vblank.cpp): wp_presentation feedback, else a grid of
@@ -356,6 +366,12 @@ void tt_user_on_pen_frame(const tt_wl_pen_event *ev);
 void tt_user_on_grab_end(tt_window *w);           /* the compositor's move/resize of w ended */
 void tt_user_on_pointer_buttons_lost(void);       /* the pointer left with buttons held: their releases go elsewhere */
 void tt_user_on_monitors_changed(void);
+void tt_user_on_dpi_changed(tt_window *w, uint32_t new_dpi);
+bool tt_wl_has_color_management(void);
+/* Set HDR image description on a Titania-owned content surface (no-op when Vulkan WSI owns the surface).
+ * colorspace: 0=sRGB/unset, 1=scRGB (G10 P709), 12=HDR10 (G2084 P2020). primaries8: optional R/G/B/W xy. */
+void tt_wl_set_hdr_metadata(struct tt_wl_window *ww, int colorspace, const float *primaries8,
+                            float min_lum, float max_lum, uint32_t max_cll, uint32_t max_fall);
 uint32_t tt_user_monitor_topology(void);   /* bumped by every monitor change: caches of the display topology key on it */
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */

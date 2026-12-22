@@ -358,7 +358,7 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (lost & 2) { wl.keyboard_focus = NULL; stop_repeat(); if (ngrab == 0) clear_grab_focus_loss_locked(); ksi_focus_lost(ww); }
     wl_surface_set_user_data(old, NULL);
     old_surface *o = new old_surface{ old, ww->fifo, ww->timer, ww->viewport, ww->fscale };
-    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0;
+    ww->surface = NULL; ww->attached_buf = NULL; ww->fifo = NULL; ww->timer = NULL; ww->viewport = NULL; ww->fscale = NULL; ww->scale = 0.0; ww->scale120 = 0;
     ww->surf_role = 0;
     ww->geom_w = ww->geom_h = 0;
     ww->nouts = 0; ww->out_last = NULL;     /* the new surface reports its own outputs */
@@ -872,6 +872,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     }
     free(ww->pend); ww->pend = NULL; ww->pend_composed = false;
     if (ww->tearing) wp_tearing_control_v1_destroy(ww->tearing);
+    own_color_mgmt(ww, false);
     if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
     if (ww->ctype) { wp_content_type_v1_destroy(ww->ctype); ww->ctype = NULL; }
     pres_defer_remove(ww);
@@ -1238,6 +1239,97 @@ void tt_wl::own_tearing(struct tt_wl_window *ww, bool mine)
         ww->tearing = NULL;
     }
 }
+/* wp_color_management_surface_v1 ownership: strictly only on Titania-owned vk_surface (!ww->wsi_surfaces).
+ * Mesa's Vulkan WSI creates its own wp_color_management_surface_v1 on WSI surfaces for HDR/scRGB;
+ * a second object on the same wl_surface raises fatal wp_color_manager_v1::surface_exists. Under the lock. */
+static void surf_img_desc_failed(void *d, struct wp_image_description_v1 *desc, uint32_t, const char *)
+{
+    struct tt_wl_window *ww = (struct tt_wl_window *)d;
+    tt_wl_lock();
+    if (ww && ww->cm_img_desc == desc) ww->cm_img_desc = NULL;
+    wp_image_description_v1_destroy(desc);
+    tt_wl_unlock();
+}
+static void surf_img_desc_apply(struct tt_wl_window *ww, struct wp_image_description_v1 *desc)
+{
+    tt_wl_lock();
+    if (ww && ww->cm_img_desc == desc && ww->cm_surface && !ww->wsi_surfaces) {
+        wp_color_management_surface_v1_set_image_description(ww->cm_surface, desc, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+        ww->cm_img_desc = NULL;
+        wp_image_description_v1_destroy(desc);
+        wl_mark_flush();
+    } else {
+        if (ww && ww->cm_img_desc == desc) ww->cm_img_desc = NULL;
+        wp_image_description_v1_destroy(desc);
+    }
+    tt_wl_unlock();
+}
+static void surf_img_desc_ready(void *d, struct wp_image_description_v1 *desc, uint32_t) { surf_img_desc_apply((struct tt_wl_window *)d, desc); }
+static void surf_img_desc_ready2(void *d, struct wp_image_description_v1 *desc, uint32_t, uint32_t) { surf_img_desc_apply((struct tt_wl_window *)d, desc); }
+static const struct wp_image_description_v1_listener surf_img_desc_listener = { surf_img_desc_failed, surf_img_desc_ready, surf_img_desc_ready2 };
+
+void tt_wl::own_color_mgmt(struct tt_wl_window *ww, bool mine)
+{
+    if (!mine) {
+        if (ww->cm_img_desc) { wp_image_description_v1_destroy(ww->cm_img_desc); ww->cm_img_desc = NULL; }
+        if (ww->cm_surface) { wp_color_management_surface_v1_destroy(ww->cm_surface); ww->cm_surface = NULL; }
+    }
+}
+bool tt_wl_has_color_management(void) { return tt_wl_available() && wl.color_mgr != NULL; }
+void tt_wl_set_hdr_metadata(struct tt_wl_window *ww, int colorspace, const float *primaries8,
+                            float min_lum, float max_lum, uint32_t max_cll, uint32_t max_fall)
+{
+    if (!ww || !wl.ok || !wl.color_mgr) return;
+    bool sent = false;
+    tt_wl_lock();
+    if (!ww->vk_surface || ww->wsi_surfaces > 0) { tt_wl_unlock(); return; }
+    if (colorspace == 0) {
+        if (ww->cm_img_desc) { wp_image_description_v1_destroy(ww->cm_img_desc); ww->cm_img_desc = NULL; }
+        if (ww->cm_surface) { wp_color_management_surface_v1_unset_image_description(ww->cm_surface); sent = true; }
+        tt_wl_unlock();
+        if (sent) flush();
+        return;
+    }
+    if (!ww->cm_surface) ww->cm_surface = wp_color_manager_v1_get_surface(wl.color_mgr, ww->vk_surface);
+    if (!ww->cm_surface) { tt_wl_unlock(); return; }
+    if (ww->cm_img_desc) { wp_image_description_v1_destroy(ww->cm_img_desc); ww->cm_img_desc = NULL; }
+    struct wp_image_description_v1 *desc = NULL;
+    if (colorspace == 1 /* scRGB */ && (wl.color_mgr_features & (1u << WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB))) {
+        desc = wp_color_manager_v1_create_windows_scrgb(wl_cb_wrap(wl.color_mgr));
+    } else if (wl.color_mgr_features & (1u << WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)) {
+        uint32_t tf = (colorspace == 12) ? WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ : WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR;
+        uint32_t prim = (colorspace == 12) ? WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 : WP_COLOR_MANAGER_V1_PRIMARIES_SRGB;
+        if ((wl.color_mgr_tfs & (1u << tf)) && (wl.color_mgr_primaries & (1u << prim))) {
+            struct wp_image_description_creator_params_v1 *cr = wp_color_manager_v1_create_parametric_creator(wl_cb_wrap(wl.color_mgr));
+            if (cr) {
+                wp_image_description_creator_params_v1_set_tf_named(cr, tf);
+                wp_image_description_creator_params_v1_set_primaries_named(cr, prim);
+                if (primaries8 && (wl.color_mgr_features & (1u << WP_COLOR_MANAGER_V1_FEATURE_SET_MASTERING_DISPLAY_PRIMARIES))) {
+                    wp_image_description_creator_params_v1_set_mastering_display_primaries(
+                        cr,
+                        (int32_t)lround(primaries8[0] * 1e6), (int32_t)lround(primaries8[1] * 1e6),
+                        (int32_t)lround(primaries8[2] * 1e6), (int32_t)lround(primaries8[3] * 1e6),
+                        (int32_t)lround(primaries8[4] * 1e6), (int32_t)lround(primaries8[5] * 1e6),
+                        (int32_t)lround(primaries8[6] * 1e6), (int32_t)lround(primaries8[7] * 1e6));
+                }
+                if (max_lum > 0.0f && max_lum > min_lum && (wl.color_mgr_features & (1u << WP_COLOR_MANAGER_V1_FEATURE_SET_LUMINANCES))) {
+                    wp_image_description_creator_params_v1_set_mastering_luminance(
+                        cr, (uint32_t)lround(std::max(0.0f, min_lum) * 10000.0f), (uint32_t)lround(max_lum));
+                }
+                if (max_cll > 0) wp_image_description_creator_params_v1_set_max_cll(cr, max_cll);
+                if (max_fall > 0) wp_image_description_creator_params_v1_set_max_fall(cr, max_fall);
+                desc = wp_image_description_creator_params_v1_create(cr);
+            }
+        }
+    }
+    if (desc) {
+        ww->cm_img_desc = desc;
+        wp_image_description_v1_add_listener(desc, &surf_img_desc_listener, ww);
+        sent = true;
+    }
+    tt_wl_unlock();
+    if (sent) flush();
+}
 /* ------------------------------------------------------------------ content-type-v1
  *
  * A window that presents through a swapchain (a Vulkan surface: DXVK, VKD3D-Proton, native Vulkan;
@@ -1397,7 +1489,10 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
     }
     ensure_vk_surface(ww);
     if (!ww->vk_surface) { tt_wl_unlock(); return NULL; }
-    if (wsi) ww->wsi_surfaces++;   /* before own_tearing: the WSI owns fifo, commit timer and tearing control on it now */
+    if (wsi) {
+        ww->wsi_surfaces++;   /* before own_tearing/own_color_mgmt: the WSI owns fifo, commit timer, tearing and color-mgmt on it now */
+        own_color_mgmt(ww, false);
+    }
     own_tearing(ww, !wsi);
     content_type_swapchain(ww);
     /* a presenter of our own on the content surface: the surface's one syncobj object is its to
@@ -1556,6 +1651,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
         had_sub = ww->vk_sub != NULL;
         dmabuf_fb_end(ww->content_fb);   /* its feedback names this surface (the struct stays: a new surface gets a new one) */
         if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; }
+        own_color_mgmt(ww, false);
         if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
         if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
         if (!ww->vk_extras) {
