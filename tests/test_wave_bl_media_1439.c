@@ -26,6 +26,10 @@ static const GUID kIID_IFileSourceFilter = { 0x56a868a6, 0x0ad4, 0x11ce, { 0xb0,
 static const GUID kIID_IFilterGraph = { 0x56a8689f, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
 static const GUID kIID_IPropertyBag = { 0x55272a00, 0x42cb, 0x11ce, { 0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51 } };
 static const GUID kMEDIATYPE_Audio = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID kMEDIATYPE_Video = { 0x73646976, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID kMEDIASUBTYPE_PCM = { 0x00000001, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID kMEDIASUBTYPE_MP3 = { 0x00000055, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+static const GUID kMEDIASUBTYPE_WMV1 = { 0x31564d57, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
 static const GUID kFORMAT_VideoInfo = { 0x05589f80, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
 static const GUID kFORMAT_VideoInfo2 = { 0xf72a76a0, 0xeb0a, 0x11d0, { 0xac, 0xe4, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba } };
 
@@ -227,6 +231,18 @@ static void test_asf_reader_bitrate(void)
     CHECK(write_synthetic_asf(path, 328000, 8, 16000, 743, 0), "write asf3");
     check_asf_video_bitrate(path, 200000, "asf_small_pkt_fallback");
     DeleteFileW(path);
+
+    /* Case 4: block_align == 0 falls back to avg_Bps without division by zero */
+    swprintf(path, MAX_PATH, L"%ls\\wave_bl_asf4.wmv", tmp_dir);
+    CHECK(write_synthetic_asf(path, 328000, 3200, 16000, 0, 0), "write asf4");
+    check_asf_video_bitrate(path, 199248, "asf_zero_block_align");
+    DeleteFileW(path);
+
+    /* Case 5: known audio wire rate >= total wire rate -> no unsigned underflow (dwBitRate == 0) */
+    swprintf(path, MAX_PATH, L"%ls\\wave_bl_asf5.wmv", tmp_dir);
+    CHECK(write_synthetic_asf(path, 100000, 3200, 16000, 743, 0), "write asf5");
+    check_asf_video_bitrate(path, 0, "asf_known_exceeds_max_no_underflow");
+    DeleteFileW(path);
 }
 
 static void test_filter_mapper_builtins_and_dmos(void)
@@ -385,6 +401,102 @@ static void test_filter_mapper_builtins_and_dmos(void)
             }
             IEnumMoniker_Release(en);
             CHECK(has_mp3 && !has_wmv, "audio filter type mismatch: mp3=%d wmv=%d", has_mp3, has_wmv);
+        }
+    }
+
+    /* 5. Exact subtype match (bExactMatch=TRUE, MEDIATYPE_Audio/MEDIASUBTYPE_MP3):
+     *    returns MP3 Decoder DMO, excludes WMAudio Decoder DMO and Resampler DMO. */
+    {
+        GUID in_types[2] = { kMEDIATYPE_Audio, kMEDIASUBTYPE_MP3 };
+        en = NULL;
+        hr = IFilterMapper3_EnumMatchingFilters(mapper, &en, 0, TRUE, 0x400000, TRUE,
+                                                1, in_types, NULL, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
+        CHECK(hr == S_OK && en, "EnumMatchingFilters(exact MP3) hr=%#lx", (unsigned long)hr);
+        if (en) {
+            IMoniker *m = NULL;
+            int has_mp3 = 0, has_wma = 0, has_resamp = 0;
+            while (IEnumMoniker_Next(en, 1, &m, NULL) == S_OK && m) {
+                IPropertyBag *bag = NULL;
+                VARIANT var;
+                VariantInit(&var);
+                if (IMoniker_BindToStorage(m, NULL, NULL, &kIID_IPropertyBag, (void **)&bag) == S_OK && bag) {
+                    if (IPropertyBag_Read(bag, L"FriendlyName", &var, NULL) == S_OK && var.vt == VT_BSTR && var.bstrVal) {
+                        if (!wcscmp(var.bstrVal, L"MP3 Decoder DMO")) has_mp3 = 1;
+                        if (!wcscmp(var.bstrVal, L"WMAudio Decoder DMO")) has_wma = 1;
+                        if (!wcscmp(var.bstrVal, L"Resampler DMO")) has_resamp = 1;
+                    }
+                    IPropertyBag_Release(bag);
+                }
+                VariantClear(&var);
+                IMoniker_Release(m);
+            }
+            IEnumMoniker_Release(en);
+            CHECK(has_mp3 && !has_wma && !has_resamp,
+                  "exact MP3 DMO mismatch: mp3=%d wma=%d resamp=%d", has_mp3, has_wma, has_resamp);
+        }
+    }
+
+    /* 6. Non-exact concrete subtype (bExactMatch=FALSE, MEDIATYPE_Audio/MEDIASUBTYPE_PCM):
+     *    includes Resampler DMO, excludes MP3 Decoder DMO and WMAudio Decoder DMO. */
+    {
+        GUID in_types[2] = { kMEDIATYPE_Audio, kMEDIASUBTYPE_PCM };
+        en = NULL;
+        hr = IFilterMapper3_EnumMatchingFilters(mapper, &en, 0, FALSE, 0x400000, TRUE,
+                                                1, in_types, NULL, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
+        CHECK(hr == S_OK && en, "EnumMatchingFilters(PCM) hr=%#lx", (unsigned long)hr);
+        if (en) {
+            IMoniker *m = NULL;
+            int has_mp3 = 0, has_wma = 0, has_resamp = 0;
+            while (IEnumMoniker_Next(en, 1, &m, NULL) == S_OK && m) {
+                IPropertyBag *bag = NULL;
+                VARIANT var;
+                VariantInit(&var);
+                if (IMoniker_BindToStorage(m, NULL, NULL, &kIID_IPropertyBag, (void **)&bag) == S_OK && bag) {
+                    if (IPropertyBag_Read(bag, L"FriendlyName", &var, NULL) == S_OK && var.vt == VT_BSTR && var.bstrVal) {
+                        if (!wcscmp(var.bstrVal, L"MP3 Decoder DMO")) has_mp3 = 1;
+                        if (!wcscmp(var.bstrVal, L"WMAudio Decoder DMO")) has_wma = 1;
+                        if (!wcscmp(var.bstrVal, L"Resampler DMO")) has_resamp = 1;
+                    }
+                    IPropertyBag_Release(bag);
+                }
+                VariantClear(&var);
+                IMoniker_Release(m);
+            }
+            IEnumMoniker_Release(en);
+            CHECK(has_resamp && !has_mp3 && !has_wma,
+                  "non-exact PCM DMO mismatch: resamp=%d mp3=%d wma=%d", has_resamp, has_mp3, has_wma);
+        }
+    }
+
+    /* 7. Exact video subtype match (bExactMatch=TRUE, MEDIATYPE_Video/MEDIASUBTYPE_WMV1):
+     *    returns WMVideo Decoder DMO, excludes Color Converter DMO and Resizer DMO. */
+    {
+        GUID in_types[2] = { kMEDIATYPE_Video, kMEDIASUBTYPE_WMV1 };
+        en = NULL;
+        hr = IFilterMapper3_EnumMatchingFilters(mapper, &en, 0, TRUE, 0x400000, TRUE,
+                                                1, in_types, NULL, NULL, FALSE, FALSE, 0, NULL, NULL, NULL);
+        CHECK(hr == S_OK && en, "EnumMatchingFilters(exact WMV1) hr=%#lx", (unsigned long)hr);
+        if (en) {
+            IMoniker *m = NULL;
+            int has_wmv = 0, has_cc = 0, has_resizer = 0;
+            while (IEnumMoniker_Next(en, 1, &m, NULL) == S_OK && m) {
+                IPropertyBag *bag = NULL;
+                VARIANT var;
+                VariantInit(&var);
+                if (IMoniker_BindToStorage(m, NULL, NULL, &kIID_IPropertyBag, (void **)&bag) == S_OK && bag) {
+                    if (IPropertyBag_Read(bag, L"FriendlyName", &var, NULL) == S_OK && var.vt == VT_BSTR && var.bstrVal) {
+                        if (!wcscmp(var.bstrVal, L"WMVideo Decoder DMO")) has_wmv = 1;
+                        if (!wcscmp(var.bstrVal, L"Color Converter DMO")) has_cc = 1;
+                        if (!wcscmp(var.bstrVal, L"Resizer DMO")) has_resizer = 1;
+                    }
+                    IPropertyBag_Release(bag);
+                }
+                VariantClear(&var);
+                IMoniker_Release(m);
+            }
+            IEnumMoniker_Release(en);
+            CHECK(has_wmv && !has_cc && !has_resizer,
+                  "exact WMV1 DMO mismatch: wmv=%d cc=%d resizer=%d", has_wmv, has_cc, has_resizer);
         }
     }
 

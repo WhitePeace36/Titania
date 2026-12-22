@@ -7449,17 +7449,22 @@ public:
         (void)dwFlags; (void)pMedIn; (void)pPinCategoryIn; (void)pMedOut; (void)pPinCategoryOut;
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
         *ppEnum = nullptr;
+        std::vector<GUID> in_types, out_types;
         if (cInputTypes > 0) {
             size_t cnt = 0, bytes = 0;
             if (!pInputTypes || !tt::checked_mul((size_t)cInputTypes, 2u, &cnt) ||
                 !tt::checked_mul(cnt, sizeof(GUID), &bytes) || !tt_mem_readable(pInputTypes, bytes))
                 return E_POINTER;
+            in_types.resize(cnt);
+            memcpy(in_types.data(), pInputTypes, bytes);
         }
         if (cOutputTypes > 0) {
             size_t cnt = 0, bytes = 0;
             if (!pOutputTypes || !tt::checked_mul((size_t)cOutputTypes, 2u, &cnt) ||
                 !tt::checked_mul(cnt, sizeof(GUID), &bytes) || !tt_mem_readable(pOutputTypes, bytes))
                 return E_POINTER;
+            out_types.resize(cnt);
+            memcpy(out_types.data(), pOutputTypes, bytes);
         }
 
         std::vector<FilterRegEntry> matched;
@@ -7473,8 +7478,8 @@ public:
             if (cInputTypes > 0) {
                 bool ok = false;
                 for (DWORD i = 0; i < cInputTypes; ++i) {
-                    if (guid_matches(e.in_major, pInputTypes[i * 2], bExactMatch != 0) &&
-                        guid_matches(e.in_sub, pInputTypes[i * 2 + 1], bExactMatch != 0)) {
+                    if (guid_matches(e.in_major, in_types[i * 2], bExactMatch != 0) &&
+                        guid_matches(e.in_sub, in_types[i * 2 + 1], bExactMatch != 0)) {
                         ok = true;
                         break;
                     }
@@ -7484,8 +7489,8 @@ public:
             if (cOutputTypes > 0) {
                 bool ok = false;
                 for (DWORD i = 0; i < cOutputTypes; ++i) {
-                    if (guid_matches(e.out_major, pOutputTypes[i * 2], bExactMatch != 0) &&
-                        guid_matches(e.out_sub, pOutputTypes[i * 2 + 1], bExactMatch != 0)) {
+                    if (guid_matches(e.out_major, out_types[i * 2], bExactMatch != 0) &&
+                        guid_matches(e.out_sub, out_types[i * 2 + 1], bExactMatch != 0)) {
                         ok = true;
                         break;
                     }
@@ -7525,77 +7530,65 @@ public:
                 { 0xf665aaba, 0x3e09, 0x4920, { 0xaa, 0x5f, 0x21, 0x98, 0x11, 0x14, 0x8f, 0x09 } }, /* AUDIO_CAPTURE_EFFECT */
             };
             std::vector<std::pair<GUID, GUID>> seen_dmos;
-            auto append_dmo = [&](const GUID &cat, const GUID &dclsid, const std::u16string &nm) {
+            auto append_dmo = [&](const GUID &cat, const GUID &dclsid) {
                 for (const auto &p : seen_dmos)
                     if (p.first == dclsid && p.second == cat) return;
                 seen_dmos.push_back({ dclsid, cat });
-                std::u16string cls_s = guid_to_u16(dclsid);
-                std::u16string cat_s = guid_to_u16(cat);
-                std::u16string disp = u"@device:dmo:" + cls_s + cat_s;
-                std::vector<PropEntry> props;
-                props.push_back({ u"FriendlyName", VT_BSTR, nm.empty() ? cls_s : nm, 0 });
-                props.push_back({ u"CLSID", VT_BSTR, cls_s, 0 });
-                if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, dclsid, std::move(disp), std::move(props), true))
+                std::u16string disp = u"@device:dmo:" + guid_to_u16(dclsid) + guid_to_u16(cat);
+                if (auto *m = new (std::nothrow) DeviceMonikerImpl(cat, dclsid, std::move(disp), {}, true))
                     ranked.push_back({ kDmoMerit, m });
             };
-            /* Built-in DMOs implemented by Titania (mftransform.cpp / dshow_classes.cpp). */
-            struct BuiltinDmo {
-                GUID clsid;
-                size_t cat_idx;
-                const char16_t *name;
-                GUID in_maj, in_sub, out_maj, out_sub;
-            };
+            /* Built-in DMOs implemented by Titania (types & names queried via msdmo!DMOGetTypes/DMOGetName). */
+            struct BuiltinDmo { GUID clsid; size_t cat_idx; };
             static const BuiltinDmo kBuiltinDmos[] = {
-                { { 0x82d353df, 0x90bd, 0x4382, { 0x8b, 0xc2, 0x3f, 0x61, 0x92, 0xb7, 0x6e, 0x34 } }, 2, u"WMVideo Decoder DMO",  MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
-                { { 0x2eeb4adf, 0x4578, 0x4d10, { 0xbc, 0xa7, 0xbb, 0x95, 0x5f, 0x56, 0x32, 0x0a } }, 0, u"WMAudio Decoder DMO",  MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, MEDIASUBTYPE_PCM },
-                { { 0xbbeea841, 0x0a63, 0x4f52, { 0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a } }, 0, u"MP3 Decoder DMO",      MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, MEDIASUBTYPE_PCM },
-                { { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } }, 5, u"Color Converter DMO",  MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
-                { { 0xf447b69e, 0x1884, 0x4a7e, { 0x80, 0x55, 0x34, 0x6f, 0x74, 0xd6, 0xed, 0xb3 } }, 4, u"Resampler DMO",        MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, GUID_NULL_ },
-                { { 0x1ea1ea14, 0x48f4, 0x4054, { 0xad, 0x1a, 0xe8, 0xae, 0xe1, 0x0a, 0xc8, 0x05 } }, 5, u"Video Resizer DMO",    MEDIATYPE_Video, GUID_NULL_, MEDIATYPE_Video, GUID_NULL_ },
-                { { 0x745057c7, 0xf353, 0x4f2d, { 0xa7, 0xee, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0e } }, 6, u"Voice Capture DSP",    MEDIATYPE_Audio, GUID_NULL_, MEDIATYPE_Audio, GUID_NULL_ },
+                { { 0x82d353df, 0x90bd, 0x4382, { 0x8b, 0xc2, 0x3f, 0x61, 0x92, 0xb7, 0x6e, 0x34 } }, 2 },
+                { { 0x2eeb4adf, 0x4578, 0x4d10, { 0xbc, 0xa7, 0xbb, 0x95, 0x5f, 0x56, 0x32, 0x0a } }, 0 },
+                { { 0xbbeea841, 0x0a63, 0x4f52, { 0xa7, 0xab, 0xa9, 0xb3, 0xa8, 0x4e, 0xd3, 0x8a } }, 0 },
+                { { 0x98230571, 0x0087, 0x4204, { 0xb0, 0x20, 0x32, 0x82, 0x53, 0x8e, 0x57, 0xd3 } }, 5 },
+                { { 0xf447b69e, 0x1884, 0x4a7e, { 0x80, 0x55, 0x34, 0x6f, 0x74, 0xd6, 0xed, 0xb3 } }, 4 },
+                { { 0x1ea1ea14, 0x48f4, 0x4054, { 0xad, 0x1a, 0xe8, 0xae, 0xe1, 0x0a, 0xc8, 0x05 } }, 5 },
+                { { 0x745057c7, 0xf353, 0x4f2d, { 0xa7, 0xee, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0e } }, 6 },
+            };
+            struct DmoPartialMt { GUID type, subtype; };
+            typedef HRESULT (WINAPI *dmo_get_types_t)(const GUID *, ULONG, ULONG *, DmoPartialMt *, ULONG, ULONG *, DmoPartialMt *);
+            auto fn_dmo_types = (cInputTypes || cOutputTypes) ? (dmo_get_types_t)tt_builtin_lookup("msdmo", "DMOGetTypes") : nullptr;
+            auto dmo_types_match = [&](const DmoPartialMt *mts, ULONG n_mts, const std::vector<GUID> &want) {
+                for (size_t i = 0; i + 1 < want.size(); i += 2) {
+                    for (ULONG j = 0; j < n_mts; ++j) {
+                        if (guid_matches(mts[j].type, want[i], bExactMatch != 0) &&
+                            guid_matches(mts[j].subtype, want[i + 1], bExactMatch != 0))
+                            return true;
+                    }
+                }
+                return false;
             };
             for (const auto &d : kBuiltinDmos) {
-                if (cInputTypes > 0) {
-                    bool ok = false;
-                    for (DWORD i = 0; i < cInputTypes; ++i) {
-                        if (guid_matches(d.in_maj, pInputTypes[i * 2], bExactMatch != 0) &&
-                            guid_matches(d.in_sub, pInputTypes[i * 2 + 1], bExactMatch != 0)) {
-                            ok = true;
-                            break;
-                        }
-                    }
-                    if (!ok) continue;
+                if (cInputTypes || cOutputTypes) {
+                    if (!fn_dmo_types) continue;
+                    DmoPartialMt in_mt[32], out_mt[32];
+                    ULONG n_in = 0, n_out = 0;
+                    if (fn_dmo_types(&d.clsid, cInputTypes ? 32u : 0u, cInputTypes ? &n_in : nullptr, cInputTypes ? in_mt : nullptr,
+                                     cOutputTypes ? 32u : 0u, cOutputTypes ? &n_out : nullptr, cOutputTypes ? out_mt : nullptr) < 0)
+                        continue;
+                    if (cInputTypes && !dmo_types_match(in_mt, n_in, in_types)) continue;
+                    if (cOutputTypes && !dmo_types_match(out_mt, n_out, out_types)) continue;
                 }
-                if (cOutputTypes > 0) {
-                    bool ok = false;
-                    for (DWORD i = 0; i < cOutputTypes; ++i) {
-                        if (guid_matches(d.out_maj, pOutputTypes[i * 2], bExactMatch != 0) &&
-                            guid_matches(d.out_sub, pOutputTypes[i * 2 + 1], bExactMatch != 0)) {
-                            ok = true;
-                            break;
-                        }
-                    }
-                    if (!ok) continue;
-                }
-                append_dmo(kDmoCats[d.cat_idx], d.clsid, d.name);
+                append_dmo(kDmoCats[d.cat_idx], d.clsid);
             }
             typedef HRESULT (WINAPI *dmo_enum_t)(const GUID *, DWORD, DWORD, const void *, DWORD, const void *, IEnumDMO_ds **);
             auto fn_dmo_enum = (dmo_enum_t)tt_builtin_lookup("msdmo", "DMOEnum");
             if (fn_dmo_enum) {
+                const void *pin = in_types.empty() ? nullptr : in_types.data();
+                const void *pout = out_types.empty() ? nullptr : out_types.data();
                 for (const GUID &cat : kDmoCats) {
                     IEnumDMO_ds *ed = nullptr;
-                    if (fn_dmo_enum(&cat, 0, cInputTypes, pInputTypes, cOutputTypes, pOutputTypes, &ed) >= 0 && ed) {
+                    if (fn_dmo_enum(&cat, 0, cInputTypes, pin, cOutputTypes, pout, &ed) >= 0 && ed) {
                         GUID dclsid{};
                         WCHAR *dname = nullptr;
                         DWORD fetched = 0;
                         while (ed->Next(1, &dclsid, &dname, &fetched) == S_OK && fetched == 1) {
-                            std::u16string nm;
-                            if (dname) {
-                                safe_read_wstr(dname, 256, &nm);
-                                tt_CoTaskMemFree(dname);
-                                dname = nullptr;
-                            }
-                            append_dmo(cat, dclsid, nm);
+                            if (dname) { tt_CoTaskMemFree(dname); dname = nullptr; }
+                            append_dmo(cat, dclsid);
                         }
                         ed->Release();
                     }
