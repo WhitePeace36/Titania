@@ -29,6 +29,7 @@
 #include "titania.h"
 #include "joystick.h"
 #include "util/poll_eintr.h"
+#include "util/steam_input_filter.h"
 #include <linux/input.h>
 #include <sys/inotify.h>
 #include <sys/eventfd.h>
@@ -515,6 +516,13 @@ void open_device(const std::string &path)
         delete p;
         return;
     }
+    if (tt_si_device_hidden(TT_SI_EVDEV, p->vendor, p->product, p->name.c_str(), true)) {
+        TT_TRACE("xinput: hidden by Steam Input filter: %s \"%s\" (%04x:%04x)\n", path.c_str(), p->name.c_str(), p->vendor, p->product);
+        if (p->fflog) fclose(p->fflog);
+        close(p->fd);
+        delete p;
+        return;
+    }
     /* Sony and Nintendo drivers follow the kernel gamepad spec (0x133 = top button) */
     p->spec_layout = p->vendor == 0x054C || p->vendor == 0x057E;
     p->analog_lt = p->abs[ABS_Z].present || p->abs[ABS_HAT2Y].present;
@@ -567,6 +575,7 @@ void scan_dir()
     std::vector<std::string> names;
     while (struct dirent *e = readdir(d)) if (!strncmp(e->d_name, "event", 5) && !strchr(e->d_name, '.')) names.push_back(e->d_name);
     closedir(d);
+    std::sort(names.begin(), names.end(), [](const std::string &a, const std::string &b) { return atoi(a.c_str() + 5) < atoi(b.c_str() + 5); });
     for (auto &n : names) open_device(xi.dir + "/" + n);
 }
 

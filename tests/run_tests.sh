@@ -3292,6 +3292,19 @@ run "test_p3_drm_integrity_1440 (Phase 3.2 Wave 3B: User-Mode DRM, Packer & Inte
 run "test_p5d_pipewire_audio_1440 (Phase 5D: PipeWire audio hot-plug, ISpatialAudioClient/2, IAudioClient3 low-latency & virtual MIDI)" "TEST_P5D_PIPEWIRE_AUDIO_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_TEST_HOOKS=1 TITANIA_STRICT=1 ../titania test_p5d_pipewire_audio_1440.exe
 run "test_p5b1_wayland_desktop_1440 (Phase 5B1: Wayland CJK IME text-input-v3, DnD/rich clipboard pipe & MIME, WM_POINTER touch/tablet & probing, GlobalHotKey portal, SetThreadExecutionState idle/sleep inhibit)" "TEST_P5B1_WAYLAND_DESKTOP_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5b1_wayland_desktop_1440.exe
 run "p2_mf_evr_edge_1440 (Phase 2 Wave 2W: EVR/lavapipe NV12+vkDestroyPipeline crash fixes, EVR/MF Win11 edge parity, MPEG4 dynamic streams, HTTP source resolver)" "TEST_P2_MF_EVR_EDGE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_mf_evr_edge_1440.exe
+run "test_p4_peripherals_1440 (Phase 4: Steam Input coexistence filter, HID/SetupAPI/WinUSB/COM passthrough & dual-arch ABI/probing)" "TEST_P4_PERIPHERALS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p4_peripherals_1440.exe
+run "test_p4_peripherals_1440 evdev (Phase 4: XInput/DirectInput/winmm_joy Steam Input coexistence with DualSense, Steam Virtual Gamepad & HOTAS)" "TEST_P4_PERIPHERALS_1440 EVDEV ALL OK" sh -c '
+  D=$(mktemp -d); VDF="$D/vg.vdf"
+  printf "\"controller_map\"\n{\n  \"0\" { \"VID\" \"0x054c\" \"PID\" \"0x0ce6\" }\n}\n" >"$VDF"
+  python3 -I ../../tests/fake_steam_pads.py "$D" 30 >"$D/srv.log" 2>&1 &
+  SP=$!; trap "kill $SP 2>/dev/null; wait $SP 2>/dev/null || true; rm -rf \"$D\"" EXIT
+  i=0; while ! grep -q "FAKE STEAM PADS READY" "$D/srv.log" 2>/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" ../titania test_p4_peripherals_1440.exe --evdev-check baseline &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" SDL_GAMECONTROLLER_IGNORE_DEVICES=0x054C/0x0CE6 ../titania test_p4_peripherals_1440.exe --evdev-check ignore &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" SDL_GAMECONTROLLER_IGNORE_DEVICES=0x28DE/0x11FF SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT=0x28DE/0x11FF ../titania test_p4_peripherals_1440.exe --evdev-check except &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_INPUT_DIR="$D" SteamVirtualGamepadInfo="$VDF" ../titania test_p4_peripherals_1440.exe --evdev-check vdf &&
+  echo "TEST_P4_PERIPHERALS_1440 EVDEV ALL OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

@@ -10,6 +10,7 @@
  */
 #include "com.h"
 #include "joystick.h"
+#include "util/steam_input_filter.h"
 
 namespace {
 
@@ -52,8 +53,15 @@ pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 void refresh()
 {
     tt_joy_info list[MAX_JOY * 2];
-    int n = tt_joy_list(list, MAX_JOY * 2);
-    if (n > (int)(MAX_JOY * 2)) n = MAX_JOY * 2;
+    int raw_n = tt_joy_list(list, MAX_JOY * 2);
+    if (raw_n > (int)(MAX_JOY * 2)) raw_n = MAX_JOY * 2;
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    int n = 0;
+    for (int i = 0; i < raw_n; i++) {
+        if (!tt_si_device_hidden(pol, TT_SI_EVDEV, list[i].vendor, list[i].product, list[i].name, true))
+            list[n++] = list[i];
+    }
     for (Slot &s : slots) {
         if (!s.id || s.unplugged) continue;
         bool there = false;
@@ -80,6 +88,7 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
 {
     if (!c) return MMSYSERR_INVALPARAM;
     if (size != sizeof(JOYCAPSW) && size != sizeof(JOYCAPS2W)) return JOYERR_PARMS;
+    if (!tt_mem_writable(c, size)) return MMSYSERR_INVALPARAM;
     memset(c, 0, size);
     static const char16_t key[] = u"DINPUT.DLL";
     memcpy(c->szRegKey, key, sizeof key);
@@ -115,7 +124,7 @@ UINT caps_w(UINT_PTR id, JOYCAPSW *c, UINT size)
 
 UINT pos_ex(UINT id, JOYINFOEX *info)
 {
-    if (!info || id >= MAX_JOY || info->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
+    if (!info || id >= MAX_JOY || !tt_mem_writable(info, sizeof(JOYINFOEX)) || info->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
     uint32_t joy;
     UINT threshold;
     {
@@ -168,7 +177,7 @@ UINT pos_ex(UINT id, JOYINFOEX *info)
 
 UINT pos(UINT id, JOYINFO *info)
 {
-    if (!info) return MMSYSERR_INVALPARAM;
+    if (!info || !tt_mem_writable(info, sizeof(JOYINFO))) return MMSYSERR_INVALPARAM;
     JOYINFOEX ex = {};
     ex.dwSize = sizeof ex;
     ex.dwFlags = JOY_RETURNX | JOY_RETURNY | JOY_RETURNZ | JOY_RETURNBUTTONS;
@@ -224,6 +233,7 @@ static WINAPI UINT tt_joyGetDevCapsA(UINT_PTR id, JOYCAPSA *c, UINT size)
 {
     if (!c) return MMSYSERR_INVALPARAM;
     if (size != sizeof(JOYCAPSA) && size != sizeof(JOYCAPS2A)) return JOYERR_PARMS;
+    if (!tt_mem_writable(c, size)) return MMSYSERR_INVALPARAM;
     JOYCAPS2W w;
     UINT r = caps_w(id, &w.c, size == sizeof(JOYCAPSA) ? sizeof(JOYCAPSW) : sizeof(JOYCAPS2W));
     if (r) return r;

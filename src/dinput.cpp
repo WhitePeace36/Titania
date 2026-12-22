@@ -24,6 +24,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "joystick.h"
+#include "util/steam_input_filter.h"
 #include "util/crc32.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
@@ -425,7 +426,12 @@ std::vector<dev_desc> all_devices()
     std::vector<dev_desc> v = { desc_mouse(), desc_keyboard() };
     tt_joy_info js[16];
     int n = tt_joy_list(js, 16);
-    for (int i = 0; i < n && i < 16; i++) v.push_back(desc_joy(js[i]));
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    for (int i = 0; i < n && i < 16; i++) {
+        if (tt_si_device_hidden(pol, TT_SI_EVDEV, js[i].vendor, js[i].product, js[i].name, true)) continue;
+        v.push_back(desc_joy(js[i]));
+    }
     return v;
 }
 
@@ -3002,8 +3008,11 @@ bool joy_of_type(const WCHAR *type, tt_joy_info *out)
 {
     tt_joy_info js[16];
     int n = tt_joy_list(js, 16);
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
     WCHAR t[256];
     for (int i = 0; i < n && i < 16; i++) {
+        if (tt_si_device_hidden(pol, TT_SI_EVDEV, js[i].vendor, js[i].product, js[i].name, true)) continue;
         joy_type_name(js[i], t);
         if (wcs_ieq(t, type)) { *out = js[i]; return true; }
     }

@@ -34,6 +34,7 @@
 #include "joystick.h"
 #include "util/guid.h"
 #include "util/poll_eintr.h"
+#include "util/steam_input_filter.h"
 #include "com.h"
 #include "user.h"
 #include <sys/eventfd.h>
@@ -108,6 +109,9 @@ static const GUID GUID_DISKDRIVE = { 0x4d36e967, 0xe325, 0x11ce, { 0xbf, 0xc1, 0
 static const GUID GUID_NETCLASS = { 0x4d36e972, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_DEVINTERFACE_DISK = { 0x53f56307, 0xb6bf, 0x11d0, { 0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b } };
 static const GUID GUID_DEVINTERFACE_NET = { 0xcac88484, 0x7515, 0x4c03, { 0x82, 0xe6, 0x71, 0xa8, 0x7a, 0xba, 0xc3, 0x61 } };
+static const GUID GUID_DEVINTERFACE_USB_DEVICE = { 0xA5DCBF10, 0x6530, 0x11D2, { 0x90, 0x1F, 0x00, 0xC0, 0x4F, 0xB9, 0x51, 0xED } };
+static const GUID GUID_DEVINTERFACE_COMPORT = { 0x86E0D1E0, 0x8089, 0x11D0, { 0x9C, 0xE4, 0x08, 0x00, 0x3E, 0x30, 0x1F, 0x73 } };
+static const GUID GUID_PORTS = { 0x4D36E978, 0xE325, 0x11CE, { 0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18 } };
 static const GUID GUID_BUS_PCI = { 0xc8ebdfb0, 0xb510, 0x11d0, { 0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3 } };
 static const GUID DEVPKEY_MONITOR = { 0xca085853, 0x16ce, 0x48aa, { 0xb1, 0x14, 0xde, 0x9c, 0x72, 0x33, 0x42, 0x23 } };     /* 1 GPU LUID, 2 output ID */
 static const GUID GUID_BUS_USB = { 0x9d7debbc, 0xc85d, 0x11d1, { 0x9e, 0xb4, 0x00, 0x60, 0x08, 0xc3, 0xa1, 0x9a } };
@@ -129,6 +133,7 @@ static const GUID DEVPKEY_DRIVER     = { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x9
 static const GUID *const builtin_iface_classes[] = {
     &GUID_DEVINTERFACE_HID, &GUID_DEVINTERFACE_XUSB, &GUID_DEVINTERFACE_MONITOR, &GUID_DEVINTERFACE_DISPLAY_ADAPTER,
     &GUID_DISPLAY_DEVICE_ARRIVAL, &GUID_DEVINTERFACE_DISK, &GUID_DEVINTERFACE_NET,
+    &GUID_DEVINTERFACE_USB_DEVICE, &GUID_DEVINTERFACE_COMPORT,
 };
 
 static GUID load_guid(const GUID *p) { GUID g; memcpy(&g, p, sizeof g); return g; }
@@ -155,12 +160,20 @@ static const struct { const char *name; GUID guid; const char *desc; } classes[]
     { "XnaComposite", GUID_XNACOMPOSITE, "Xbox 360 Peripherals" },
     { "Net", GUID_NETCLASS, "Network adapters" },
     { "DiskDrive", GUID_DISKDRIVE, "Disk drives" },
+    { "Ports", GUID_PORTS, "Ports (COM & LPT)" },
 };
 
 /* ================================================================== device nodes */
 
+extern void tt_comm_enumerate_ports(std::vector<std::pair<int, std::string>> &out);
+
 namespace {
-enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_DISK, K_NET, K_CUSTOM };
+enum Kind { K_ROOT, K_USBDEV, K_USBIF, K_BT, K_BUS, K_HID, K_ADAPTER, K_MONITOR, K_XUSB, K_DISK, K_NET, K_PORT, K_CUSTOM };
+struct UsbDevInfo {
+    uint16_t vid = 0, pid = 0, ver = 0;
+    int bus = 0, devnum = 0;
+    std::string syspath, product, mfg, serial;
+};
 /* K_DISK, K_NET: what the device is, as of the last scan */
 struct HwInfo { std::string desc, mfg, service, friendly; GUID cls{}, bus{}; std::vector<std::string> hwids, compat; bool has_pci = false; ULONG pci_bus = 0, pci_addr = 0; };
 static const char *adapter_service(uint16_t ven)
@@ -180,6 +193,7 @@ struct Node {
     bool seeded_reg = false;      /* true once built-in Enum/Class registry keys are seeded */
     int live_set_refs = 0;        /* number of live HDEVINFO sets currently referencing this node */
     std::shared_ptr<const HwInfo> hw;   /* K_DISK, K_NET */
+    std::shared_ptr<const UsbDevInfo> usb; /* K_USBDEV discovered via sysfs USB enumeration */
     DWORD devinst = 0;            /* lazy monotonic DEVINST handle (root = 1, located/created >= 2) */
 };
 struct CustomIface {
@@ -190,11 +204,15 @@ struct CustomIface {
     bool removed = false;
 };
 constexpr ULONG_PTR CUSTOM_IFACE_TAG = 0x40000000u;
+bool usbdev_on, comport_on;
 /* the device interface class a node exposes, or NULL */
-const GUID *iface_class(Kind k)
+const GUID *iface_class(const Node &n)
 {
+    Kind k = n.kind;
     return k == K_HID ? &GUID_DEVINTERFACE_HID : k == K_MONITOR ? &GUID_DEVINTERFACE_MONITOR : k == K_ADAPTER ? &GUID_DEVINTERFACE_DISPLAY_ADAPTER :
-           k == K_XUSB ? &GUID_DEVINTERFACE_XUSB : k == K_DISK ? &GUID_DEVINTERFACE_DISK : k == K_NET ? &GUID_DEVINTERFACE_NET : nullptr;
+           k == K_XUSB ? &GUID_DEVINTERFACE_XUSB : k == K_DISK ? &GUID_DEVINTERFACE_DISK : k == K_NET ? &GUID_DEVINTERFACE_NET :
+           k == K_PORT ? &GUID_DEVINTERFACE_COMPORT :
+           (k == K_USBDEV && n.usb && __atomic_load_n(&usbdev_on, __ATOMIC_ACQUIRE)) ? &GUID_DEVINTERFACE_USB_DEVICE : nullptr;
 }
 /* XInput pads are listed (K_XUSB) once a program asked for the XUSB interface class: listing them starts
  * XInput's input thread, which programs that only want HID devices or monitors do not need */
@@ -220,6 +238,92 @@ void want_xusb(const GUID *g)
         tt_joy_listen(xusb_listener, nullptr);
         __atomic_store_n(&xusb_on, true, __ATOMIC_RELEASE);
         __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+    });
+}
+void want_usbdev(const GUID *g)
+{
+    if (!g || (memcmp(g, &GUID_DEVINTERFACE_USB_DEVICE, sizeof *g) && memcmp(g, &GUID_USBCLASS, sizeof *g)) ||
+        __atomic_load_n(&usbdev_on, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&usbdev_on, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+}
+void want_comport(const GUID *g)
+{
+    if (!g || (memcmp(g, &GUID_DEVINTERFACE_COMPORT, sizeof *g) && memcmp(g, &GUID_PORTS, sizeof *g)) ||
+        __atomic_load_n(&comport_on, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&comport_on, true, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+}
+uint32_t si_filter_hash()
+{
+    static const char *const keys[] = {
+        "SDL_GAMECONTROLLER_IGNORE_DEVICES", "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT",
+        "SteamVirtualGamepadInfo", "TITANIA_HIDRAW_ALLOW", "TITANIA_HIDRAW_BLOCK",
+        "PROTON_ENABLE_HIDRAW", "PROTON_DISABLE_HIDRAW", "TITANIA_USB_ROOT",
+    };
+    uint32_t h = 2166136261u;
+    std::string v;
+    for (const char *k : keys) {
+        h = (h ^ 0xFFu) * 16777619u;
+        if (tt_si_getenv(k, v))
+            for (char c : v) h = (h ^ (uint8_t)c) * 16777619u;
+    }
+    return h ? h : 1u;
+}
+uint32_t sync_filter_hash = 0;
+
+bool usb_read_text(const std::string &path, std::string &out)
+{
+    out.clear();
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[256];
+    ssize_t r;
+    do { r = read(fd, buf, sizeof buf - 1); } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r <= 0) return false;
+    buf[r] = 0;
+    while (r > 0 && (buf[r - 1] == '\n' || buf[r - 1] == '\r' || buf[r - 1] == ' ')) buf[--r] = 0;
+    out.assign(buf, (size_t)r);
+    return true;
+}
+void scan_usb_devices(std::vector<UsbDevInfo> &out)
+{
+    out.clear();
+    std::string root;
+    tt_si_getenv("TITANIA_USB_ROOT", root);
+    std::string base = root + "/sys/bus/usb/devices";
+    DIR *dir = opendir(base.c_str());
+    if (!dir) return;
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        if (e->d_name[0] == '.' || strchr(e->d_name, ':')) continue;
+        std::string dpath = base + "/" + e->d_name;
+        std::string s_vid, s_pid, s_bus, s_dev, s_ver, s_cls;
+        if (!usb_read_text(dpath + "/idVendor", s_vid) || !usb_read_text(dpath + "/idProduct", s_pid)) continue;
+        if (!usb_read_text(dpath + "/busnum", s_bus) || !usb_read_text(dpath + "/devnum", s_dev)) continue;
+        unsigned vid = (unsigned)strtoul(s_vid.c_str(), nullptr, 16);
+        unsigned pid = (unsigned)strtoul(s_pid.c_str(), nullptr, 16);
+        int bus = atoi(s_bus.c_str()), devnum = atoi(s_dev.c_str());
+        if (!vid || vid > 0xFFFF || pid > 0xFFFF || bus <= 0 || devnum <= 0) continue;
+        if (usb_read_text(dpath + "/bDeviceClass", s_cls) && strtoul(s_cls.c_str(), nullptr, 16) == 9 && vid == 0x1d6b)
+            continue; /* skip Linux virtual root hubs */
+        UsbDevInfo u;
+        u.vid = (uint16_t)vid; u.pid = (uint16_t)pid; u.bus = bus; u.devnum = devnum;
+        if (usb_read_text(dpath + "/bcdDevice", s_ver)) u.ver = (uint16_t)strtoul(s_ver.c_str(), nullptr, 16);
+        usb_read_text(dpath + "/product", u.product);
+        usb_read_text(dpath + "/manufacturer", u.mfg);
+        usb_read_text(dpath + "/serial", u.serial);
+        char real[PATH_MAX];
+        u.syspath = realpath(dpath.c_str(), real) ? real : dpath;
+        if (tt_si_device_hidden(pol, TT_SI_WINUSB, u.vid, u.pid, u.product.c_str(), false)) continue;
+        out.push_back(std::move(u));
+    }
+    closedir(dir);
+    std::sort(out.begin(), out.end(), [](const UsbDevInfo &a, const UsbDevInfo &b) {
+        return a.bus != b.bus ? a.bus < b.bus : a.devnum < b.devnum;
     });
 }
 
@@ -359,6 +463,8 @@ HwInfo nic_hw(const tt_devenum_nic_info &n, const char *ifname = nullptr)
 void sync_nodes(bool force = false)
 {
     constexpr uint64_t SYNC_TTL_MS = 50;
+    uint32_t fhash = si_filter_hash();
+    if (__atomic_load_n(&sync_filter_hash, __ATOMIC_ACQUIRE) != fhash) force = true;
     if (!force) {
         uint32_t d = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
         if (__atomic_load_n(&sync_clean_gen, __ATOMIC_ACQUIRE) == d) {
@@ -406,6 +512,10 @@ void sync_nodes(bool force = false)
     }
     std::vector<tt_display_adapter> ads;
     tt_display_adapters(ads);
+    std::vector<UsbDevInfo> usb_devs;
+    if (__atomic_load_n(&usbdev_on, __ATOMIC_ACQUIRE)) scan_usb_devices(usb_devs);
+    std::vector<std::pair<int, std::string>> com_ports;
+    if (__atomic_load_n(&comport_on, __ATOMIC_ACQUIRE)) tt_comm_enumerate_ports(com_ports);
     std::vector<char> ig((size_t)(n > 0 ? n : 0));   /* the HID device is an XInput pad's */
     for (auto &j : pads) {
         int di = hid_of_input(j.syspath, n);
@@ -415,7 +525,7 @@ void sync_nodes(bool force = false)
     {
     tt::ScopedLock l(nodes_lock);
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
-    for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) nodes[i].present = false;
+    for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) { nodes[i].present = false; if (nodes[i].kind == K_USBDEV) nodes[i].usb.reset(); }
     for (int di = 0; di < n; di++) {
         tt_hid_dev *d = tt_hid_get(di);
         if (!tt_hid_present(d)) continue;
@@ -438,8 +548,8 @@ void sync_nodes(bool force = false)
     /* Ensure virtual HID, mouse, and keyboard nodes exist when headless/sandboxed or when hidraw
      * nodes for mouse/keyboard are root-only (unless TITANIA_HID_ROOT explicitly supplies a synthetic
      * HID tree); drop each fallback's registered flag if real devices arrive. */
-    const char *hid_root = getenv("TITANIA_HID_ROOT");
-    bool synthetic_hid_root = hid_root && *hid_root;
+    std::string hid_root_s;
+    bool synthetic_hid_root = tt_si_getenv("TITANIA_HID_ROOT", hid_root_s);
     bool has_hid = false, has_mouse = false, has_kbd = false;
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].kind != K_HID || !nodes[i].present || nodes[i].dev < 0) continue;
@@ -517,6 +627,28 @@ void sync_nodes(bool force = false)
             int hn = add_node_locked(h.first, 0, k ? K_NET : K_DISK, -1, -1);
             nodes[hn].hw = std::make_shared<const HwInfo>(std::move(h.second));
         }
+    for (const UsbDevInfo &u : usb_devs) {
+        int existing = -1;
+        size_t ulen = u.syspath.size();
+        for (size_t i = 1; i < nodes.size(); i++) {
+            if (!nodes[i].present || nodes[i].kind != K_USBDEV || nodes[i].dev < 0) continue;
+            if (tt_hid_dev *hd = tt_hid_get(nodes[i].dev)) {
+                if (ulen && !strncmp(hd->syspath, u.syspath.c_str(), ulen) && (hd->syspath[ulen] == '/' || hd->syspath[ulen] == 0)) {
+                    existing = (int)i;
+                    break;
+                }
+            }
+        }
+        int un = existing;
+        if (un < 0) {
+            std::string inst = serial_ok(u.serial.c_str()) ? u.serial : fmt("6&%08X&0&1", fnv(u.syspath.c_str()));
+            un = add_node_locked(fmt("USB\\VID_%04X&PID_%04X\\%s", u.vid, u.pid, inst.c_str()), 0, K_USBDEV, -1, -1);
+        }
+        nodes[un].usb = std::make_shared<const UsbDevInfo>(u);
+    }
+    for (const auto &cp : com_ports) {
+        add_node_locked(fmt("ACPI\\PNP0501\\COM%d", cp.first), 0, K_PORT, cp.first, -1);
+    }
     for (size_t i = 1; i < nodes.size(); i++) {
         if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
             need_seed = true;
@@ -528,6 +660,7 @@ void sync_nodes(bool force = false)
     uint64_t now = sync_now_ms();
     {
         tt::ScopedLock sl(sync_lock);
+        __atomic_store_n(&sync_filter_hash, fhash, __ATOMIC_RELEASE);
         __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
         __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
         sync_in_progress = false;
@@ -581,7 +714,7 @@ std::string iface_path_for(const Node &n, const GUID &cls, const std::string &re
 }
 std::string iface_path(const Node &n)
 {
-    const GUID *g = iface_class(n.kind);
+    const GUID *g = iface_class(n);
     return iface_path_for(n, g ? *g : GUID_DEVINTERFACE_HID);
 }
 struct IfaceRef {
@@ -606,7 +739,7 @@ bool resolve_iface_token(ULONG_PTR token, IfaceRef &out)
     }
     size_t ni = (size_t)token - 1;
     if (ni >= nodes.size()) return false;
-    const GUID *ic = iface_class(nodes[ni].kind);
+    const GUID *ic = iface_class(nodes[ni]);
     if (!ic) return false;
     out = { (int)ni, *ic, "", nodes[ni].present, token, false };
     return true;
@@ -619,7 +752,7 @@ bool find_iface_ex(const char *path, bool sync, IfaceRef &out)
     tt::ScopedLock l(nodes_lock);
     for (size_t i = 0; i < nodes.size(); i++) {
         if (!nodes[i].registered) continue;
-        const GUID *ic = iface_class(nodes[i].kind);
+        const GUID *ic = iface_class(nodes[i]);
         if (ic && !strcasecmp(iface_path_for(nodes[i], *ic).c_str() + 4, path)) {
             out = { (int)i, *ic, "", nodes[i].present, (ULONG_PTR)i + 1 };
             return true;
@@ -644,7 +777,7 @@ bool find_iface_alias(const IfaceRef &src, const GUID &alias_cls, IfaceRef &out)
 {
     tt::ScopedLock l(nodes_lock);
     if (src.ni < 0 || (size_t)src.ni >= nodes.size()) return false;
-    const GUID *ic = iface_class(nodes[src.ni].kind);
+    const GUID *ic = iface_class(nodes[src.ni]);
     if (ic && tt_guid_eq(*ic, alias_cls) && src.ref.empty()) {
         out = { src.ni, *ic, "", nodes[src.ni].present, (ULONG_PTR)src.ni + 1 };
         return true;
@@ -937,6 +1070,21 @@ void node_info(const Node &n, Info &i)
         }
         return;
     }
+    if (n.kind == K_PORT) {
+        i.cls = GUID_PORTS; i.cls_name = "Ports"; i.service = "Serial"; i.mfg = "(Standard port types)";
+        i.desc = "Communications Port"; i.bus_desc = fmt("Communications Port (COM%d)", n.dev);
+        i.hwids = { "ACPI\\VEN_PNP&DEV_0501", "ACPI\\PNP0501", "*PNP0501" };
+        return;
+    }
+    if (n.kind == K_USBDEV && n.usb) {
+        const UsbDevInfo &u = *n.usb;
+        i.bus = GUID_BUS_USB; i.cls = GUID_USBCLASS; i.cls_name = "USB"; i.service = "WINUSB";
+        i.desc = u.product.empty() ? "USB Device" : u.product;
+        i.mfg = u.mfg.empty() ? "(Standard USB devices)" : u.mfg;
+        i.bus_desc = u.product;
+        i.hwids = { fmt("USB\\VID_%04X&PID_%04X&REV_%04X", u.vid, u.pid, u.ver), fmt("USB\\VID_%04X&PID_%04X", u.vid, u.pid) };
+        return;
+    }
     tt_hid_dev *d = tt_hid_get(n.dev);
     if (!d) {
         if (n.kind == K_HID) {
@@ -1067,6 +1215,8 @@ void seed_builtin_nodes()
         HANDLE tmp = NULL;
         if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, ep + "\\Device Parameters", 0x20006, false, &tmp))
             ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(tmp);
+        if (nd.kind == K_PORT && nd.dev > 0)
+            write_sz(ep + "\\Device Parameters", "PortName", fmt("COM%d", nd.dev));
         write_sz(ep, "Driver", drv);
         if (!inf.cls_name.empty()) write_sz(ep, "Class", inf.cls_name);
         write_sz(ep, "ClassGUID", cls_s);
@@ -2140,6 +2290,23 @@ bool tt_devenum_ensure_pnp_registry()
 }
 
 /* the joystick id of a present XUSB interface path ("\\?\usb#vid_..#..#{ec87f1e3-...}"), or false */
+bool tt_winusb_path_lookup(const char *path, uint16_t *vid, uint16_t *pid, int *bus, int *dev,
+                           std::string *syspath, std::string *product)
+{
+    want_usbdev(&GUID_DEVINTERFACE_USB_DEVICE);
+    IfaceRef ir;
+    if (!find_iface_ex(path, true, ir)) return false;
+    Node n = node_copy(ir.ni);
+    if (n.kind != K_USBDEV || !n.present || !n.usb) return false;
+    if (vid) *vid = n.usb->vid;
+    if (pid) *pid = n.usb->pid;
+    if (bus) *bus = n.usb->bus;
+    if (dev) *dev = n.usb->devnum;
+    if (syspath) *syspath = n.usb->syspath;
+    if (product) *product = n.usb->product;
+    return true;
+}
+
 bool tt_xusb_path_lookup(const char *path, uint32_t *joy)
 {
     int ni = find_iface(path, false);
@@ -2684,7 +2851,11 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         ref = SetRef::create(g && !(flags & (DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE)) ? &gg : NULL);
     }
     if (flags & DIGCF_DEVICEINTERFACE) ref->has_ifaces = true;
-    if (!(flags & DIGCF_ALLCLASSES)) want_xusb(g ? &gg : nullptr);
+    if (!(flags & DIGCF_ALLCLASSES)) {
+        want_xusb(g ? &gg : nullptr);
+        want_usbdev(g ? &gg : nullptr);
+        want_comport(g ? &gg : nullptr);
+    }
     sync_nodes();
     prune_deleted_custom_nodes();
     int n = node_count();
@@ -2698,7 +2869,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         if (has_enum && !enum_match(nd, enumerator)) continue;
         if (flags & DIGCF_DEVICEINTERFACE) {
             bool match = false;
-            const GUID *ic = iface_class(nd.kind);
+            const GUID *ic = iface_class(nd);
             if (ic && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, *ic))) match = true;
             if (!match) {
                 tt::ScopedLock l(nodes_lock);
@@ -2723,7 +2894,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enu
         add_to_set(ref.get(), i);
         if (flags & DIGCF_DEVICEINTERFACE) {
             Node nd = node_copy(i);
-            const GUID *ic = iface_class(nd.kind);
+            const GUID *ic = iface_class(nd);
             if (ic && ((flags & DIGCF_ALLCLASSES) || tt_guid_eq(gg, *ic))) {
                 ULONG_PTR tok = (ULONG_PTR)i + 1;
                 if (std::find(ref->set_ifaces.begin(), ref->set_ifaces.end(), tok) == ref->set_ifaces.end())
@@ -3080,7 +3251,7 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInfo(HANDLE h, DWORD index, SP_DEVINFO_DA
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    if (!d) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!d || !tt_mem_writable(d, sizeof *d)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (index >= ref->nodes.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     DWORD cb = 0; memcpy(&cb, d, 4);
     if (cb != sizeof *d) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
@@ -3091,10 +3262,12 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    if (!g) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!g || !tt_mem_readable(g, sizeof *g)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     GUID gg = load_guid(g);
-    DWORD cb = 0; if (out) memcpy(&cb, out, 4);
-    if (!out || cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    DWORD cb = 0;
+    if (!out || !tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    memcpy(&cb, out, 4);
+    if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     int only = -1;
     if (dev && (only = devinfo_node(ref.get(), dev)) < 0) return FALSE;
     if (!dev && !ref->has_ifaces) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
@@ -3125,7 +3298,7 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
     for (int ni : ref->nodes) {
         if (only >= 0 && ni != only) continue;
         Node nd = node_copy(ni);
-        const GUID *ic = iface_class(nd.kind);
+        const GUID *ic = iface_class(nd);
         if (ic && tt_guid_eq(*ic, gg) && !is_del((ULONG_PTR)ni + 1)) {
             if (k++ == index) {
                 SP_DEVICE_INTERFACE_DATA res{ sizeof res, gg, nd.present ? 1u /* SPINT_ACTIVE */ : 0u, (ULONG_PTR)ni + 1 };
@@ -3173,7 +3346,7 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
     bool active = false;
     {
         tt::ScopedLock l(nodes_lock);
-        const GUID *ic = iface_class(nodes[ni].kind);
+        const GUID *ic = iface_class(nodes[ni]);
         if (ic && tt_guid_eq(*ic, c) && ref_str.empty()) {
             tok = (ULONG_PTR)ni + 1;
             active = nodes[ni].present;
@@ -3273,7 +3446,12 @@ static BOOL iface_detail(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, void *detail, 
     }
     IfaceRef ir;
     if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
-    if (dev) { DWORD cb = 0; memcpy(&cb, dev, 4); if (cb != sizeof *dev) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
+    if (dev) {
+        if (!tt_mem_writable(dev, sizeof *dev)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        DWORD cb = 0; memcpy(&cb, dev, 4);
+        if (cb != sizeof *dev) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    }
+    if (req && !tt_mem_writable(req, sizeof *req)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     std::string path = iface_path_for(node_copy(ir.ni), ir.cls, ir.ref);
     for (char &ch : path) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
     DWORD need = wide ? 4 + put_w(path, NULL, 0) * 2 : 4 + put_a(path, NULL, 0);
@@ -3281,6 +3459,7 @@ static BOOL iface_detail(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, void *detail, 
     if (req) *req = need;
     if (dev) fill_devinfo(dev, ir.ni);
     if (size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(detail, need)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (wide) {
         DWORD wc = put_w(path, NULL, 0);
         std::vector<WCHAR> tmp(wc);
@@ -6603,7 +6782,7 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
     for (size_t i = 0; i < nodes.size(); i++) {
         const auto &n = nodes[i];
         if (!n.registered) continue;
-        const GUID *ic = iface_class(n.kind);
+        const GUID *ic = iface_class(n);
         if (ic && tt_guid_eq(*ic, gg)) {
             if (((flags & 1 /* ALL_DEVICES */) || n.present) && (dev.empty() || !strcasecmp(n.id.c_str(), dev.c_str())))
                 out.push_back(iface_path_for(n, *ic));
@@ -7082,7 +7261,7 @@ int kick_fd = -1;             /* atomic: written by tt_devenum_kick, read by the
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
 void deliver(const Node &n, bool arrival)
 {
-    const GUID *ic = iface_class(n.kind);
+    const GUID *ic = iface_class(n);
     std::string path = ic ? iface_path(n) : "";
     std::vector<Notif *> list;
     { tt::ScopedLock l(notif_lock); for (Notif *r : notifs) if (!r->dead) { r->refs++; list.push_back(r); } }

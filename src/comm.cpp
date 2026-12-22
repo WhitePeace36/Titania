@@ -373,10 +373,25 @@ tt_comm *comm_of(HANDLE h, tt::Ref &ref)
 
 bool get_tio(tt_comm *c, k_termios2 *t) { return comm_ioctl(c->fd, TCGETS2_, t) == 0; }
 
-/* the communications device a name stands for: "COMn", "COMn:", "\\.\COMn", "\\?\COMn" (n 1..256) */
+/* the communications device a name stands for: "COMn", "COMn:", "\\.\COMn", "\\?\COMn", or
+ * a GUID_DEVINTERFACE_COMPORT path "\\?\...#com<n>#{86e0d1e0-8089-11d0-9ce4-08003e301f73}" (n 1..256) */
 int com_number(const char *p)
 {
     if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') && (p[2] == '.' || p[2] == '?') && (p[3] == '\\' || p[3] == '/')) p += 4;
+    static const char COMPORT_SUFFIX[] = "#{86e0d1e0-8089-11d0-9ce4-08003e301f73}";
+    size_t plen = strlen(p), slen = sizeof(COMPORT_SUFFIX) - 1;
+    if (plen > slen && !strcasecmp(p + plen - slen, COMPORT_SUFFIX)) {
+        const char *end = p + plen - slen;
+        const char *hash = end;
+        while (hash > p && hash[-1] != '#') hash--;
+        if ((size_t)(end - hash) >= 4 && !strncasecmp(hash, "COM", 3) && hash[3] >= '1' && hash[3] <= '9') {
+            int n = 0;
+            const char *q = hash + 3;
+            while (q < end && *q >= '0' && *q <= '9' && n <= 256) n = n * 10 + (*q++ - '0');
+            if (q == end && n >= 1 && n <= 256) return n;
+        }
+        return 0;
+    }
     if (strncasecmp(p, "COM", 3) || p[3] < '1' || p[3] > '9') return 0;
     int n = 0; p += 3;
     while (*p >= '0' && *p <= '9' && n <= 256) n = n * 10 + (*p++ - '0');
@@ -389,7 +404,20 @@ std::string com_device(int n)
     std::string link = std::string(tt_prefix) + "/dosdevices/com" + std::to_string(n);
     struct stat st;
     if (!lstat(link.c_str(), &st)) return link;
-    char dev[32]; snprintf(dev, sizeof dev, "/dev/ttyS%d", n - 1);
+    char dev[32];
+    if (n >= 1 && n <= 32) {
+        snprintf(dev, sizeof dev, "/dev/ttyS%d", n - 1);
+        return dev;
+    }
+    if (n >= 33 && n <= 64) {
+        snprintf(dev, sizeof dev, "/dev/ttyUSB%d", n - 33);
+        if (!stat(dev, &st)) return dev;
+    }
+    if (n >= 65 && n <= 96) {
+        snprintf(dev, sizeof dev, "/dev/ttyACM%d", n - 65);
+        if (!stat(dev, &st)) return dev;
+    }
+    snprintf(dev, sizeof dev, "/dev/ttyS%d", n - 1);
     return dev;
 }
 
@@ -676,9 +704,19 @@ static BOOL transfer(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, b
 {
     tt_comm *c = o->u.file.comm;
     OVL *ov = (OVL *)ovp;
-    if (done) *done = 0;
+    if (done) {
+        if (!tt_mem_writable(done, sizeof *done)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        *done = 0;
+    }
     if (o->u.file.overlapped && !ov) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ov && !tt_is_nt_req(ov) && !tt_mem_writable(ov, sizeof(OVL))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (n) {
+        NTSTATUS pst = 0;
+        if (!buf || (write ? !tt_probe_read_range(buf, n, &pst) : !tt_probe_write_range(buf, n, &pst))) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return FALSE;
+        }
+    }
     if (!n) {   /* serial.sys: a zero-byte transfer needs a byte offset (>= 0; -1 FILE_WRITE_TO_END_OF_FILE for writes) */
         int64_t off = ov ? (int64_t)((uint64_t)ov->OffsetHigh << 32 | ov->Offset) : -3;
         if (off < 0 && !(write && off == -1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* OVERLAPPED untouched */
@@ -742,11 +780,12 @@ static WINAPI BOOL tt_GetCommState(HANDLE h, DCB_ *d)
 {
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!d) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!d || !tt_mem_writable(d, sizeof *d)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     k_termios2 t;
     if (!get_tio(c, &t)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
-    tt::ScopedLock l(c->m);
-    fill_dcb(c, t, d);
+    DCB_ out{};
+    { tt::ScopedLock l(c->m); fill_dcb(c, t, &out); }
+    *d = out;
     return TRUE;
 }
 
@@ -1011,6 +1050,7 @@ static WINAPI BOOL tt_SetCommConfig(HANDLE h, const COMMCONFIG_ *cc, DWORD size)
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     if (!cc || size < sizeof *cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return tt_SetCommState(h, &cc->dcb);
 }
 
@@ -1045,10 +1085,24 @@ int port_name(const WCHAR *name, WCHAR *val)
 }
 static WINAPI BOOL tt_GetDefaultCommConfigW(const WCHAR *name, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!name || !*name || !size || !cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!name || !size || !cc || !tt_mem_readable(name, sizeof(WCHAR)) || !tt_mem_writable(size, sizeof *size)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    WCHAR nbuf[32];
+    size_t nlen = 0;
+    while (nlen < 31) {
+        WCHAR ch = 0;
+        if (!tt_peek_u16(name + nlen, &ch)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        nbuf[nlen++] = ch;
+        if (!ch) break;
+    }
+    nbuf[31] = 0;
+    if (!nbuf[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR val[8];
-    if (!port_name(name, val)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    if (*size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!port_name(nbuf, val)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    DWORD sz = *size;
+    if (sz < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_mem_writable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memset(cc, 0, sizeof *cc);
     cc->dwSize = sizeof *cc; cc->wVersion = 1; cc->dwProviderSubType = 1;
     DCB_ &d = cc->dcb;
@@ -1067,7 +1121,18 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
 {
     WCHAR val[8];
     if (!cc || size < sizeof *cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!port_name(name, val)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!tt_mem_readable(cc, sizeof *cc)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    WCHAR nbuf[32];
+    size_t nlen = 0;
+    while (nlen < 31) {
+        WCHAR ch = 0;
+        if (!tt_peek_u16(name + nlen, &ch)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        nbuf[nlen++] = ch;
+        if (!ch) break;
+    }
+    nbuf[31] = 0;
+    if (!port_name(nbuf, val)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     const DCB_ &d = cc->dcb;
     if (!d.BaudRate || d.ByteSize < 5 || d.ByteSize > 8 || d.Parity > 4 || d.StopBits > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     HANDLE k;
@@ -1078,7 +1143,7 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
 }
 static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!name || !tt_mem_readable(name, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = tt_acp2w(name, -1);
     BOOL ok = tt_GetDefaultCommConfigW(w, cc, size);
     free(w);
@@ -1086,7 +1151,7 @@ static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, D
 }
 static WINAPI BOOL tt_SetDefaultCommConfigA(const char *name, const COMMCONFIG_ *cc, DWORD size)
 {
-    if (!name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!name || !tt_mem_readable(name, 1)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     WCHAR *w = tt_acp2w(name, -1);
     BOOL ok = tt_SetDefaultCommConfigW(w, cc, size);
     free(w);
@@ -1234,15 +1299,46 @@ bool build_dcb(const char *str, DCB_ *out, COMMTIMEOUTS_ *tout)
 }
 }
 
+void tt_comm_enumerate_ports(std::vector<std::pair<int, std::string>> &out)
+{
+    out.clear();
+    struct stat st;
+    for (int n = 1; n <= 256; n++) {
+        std::string link = std::string(tt_prefix) + "/dosdevices/com" + std::to_string(n);
+        if (!stat(link.c_str(), &st)) {
+            out.push_back({ n, link });
+            continue;
+        }
+        char dev[64], sys[96];
+        if (n <= 32) {
+            snprintf(dev, sizeof dev, "/dev/ttyS%d", n - 1);
+            snprintf(sys, sizeof sys, "/sys/class/tty/ttyS%d/device", n - 1);
+            if (!stat(dev, &st) && !stat(sys, &st)) out.push_back({ n, dev });
+        } else if (n <= 64) {
+            snprintf(dev, sizeof dev, "/dev/ttyUSB%d", n - 33);
+            if (!stat(dev, &st)) out.push_back({ n, dev });
+        } else if (n <= 96) {
+            snprintf(dev, sizeof dev, "/dev/ttyACM%d", n - 65);
+            if (!stat(dev, &st)) out.push_back({ n, dev });
+        }
+    }
+}
+
 static WINAPI BOOL tt_BuildCommDCBAndTimeoutsA(const char *str, DCB_ *d, COMMTIMEOUTS_ *to)
 {
-    if (!str || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!str || !d || !tt_mem_readable(str, 1) || !tt_mem_writable(d, sizeof *d) ||
+        (to && !tt_mem_writable(to, sizeof *to))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     if (!build_dcb(str, d, to)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_BuildCommDCBAndTimeoutsW(const WCHAR *str, DCB_ *d, COMMTIMEOUTS_ *to)
 {
-    if (!str) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!str || !d || !tt_mem_readable(str, sizeof(WCHAR)) || !tt_mem_writable(d, sizeof *d) ||
+        (to && !tt_mem_writable(to, sizeof *to))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
     char *a = tt_w2u(str, -1);
     BOOL ok = tt_BuildCommDCBAndTimeoutsA(a, d, to);
     free(a);

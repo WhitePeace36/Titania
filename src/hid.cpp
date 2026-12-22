@@ -19,6 +19,7 @@
 #include "hid.h"
 #include "com.h"
 #include "nt_io.h"
+#include "util/steam_input_filter.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -582,7 +583,7 @@ template <typename F> void each_pressed(const ValueCaps *c, const ValueCaps *end
 static WINAPI NTSTATUS tt_HidP_GetCaps(void *pd, HIDP_CAPS *caps)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!caps) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    if (!caps || !tt_mem_writable(caps, sizeof *caps)) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     Preparsed *p = (Preparsed *)pd;
     memset(caps, 0, sizeof *caps);
     caps->Usage = p->usage; caps->UsagePage = p->usage_page;
@@ -615,9 +616,11 @@ static void fill_range(CapsRange *r, const ValueCaps *c)
 static WINAPI NTSTATUS tt_HidP_GetSpecificButtonCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_BUTTON_CAPS *caps, USHORT *count, void *pd)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!count || (*count && !caps)) return (NTSTATUS)0xC000000D;
+    if (!count || !tt_mem_writable(count, sizeof *count)) return (NTSTATUS)0xC000000D;
+    USHORT cap = *count;
+    if (cap && (!caps || !tt_mem_writable(caps, (size_t)cap * sizeof *caps))) return (NTSTATUS)0xC000000D;
     Filter f; f.buttons = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.usage = usage ? usage : USAGE_ANY;
-    return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
+    NTSTATUS st = enum_caps(pd, type, 0, f, &cap, [&](const ValueCaps *c) {
         HIDP_BUTTON_CAPS *d = caps++;
         memset(d, 0, sizeof *d);
         d->UsagePage = c->usage_page; d->ReportID = c->report_id; d->BitField = (USHORT)c->bit_field;
@@ -627,15 +630,19 @@ static WINAPI NTSTATUS tt_HidP_GetSpecificButtonCaps(int type, USAGE page, USHOR
         fill_range(&d->Range, c);
         return HIDP_SUCCESS;
     });
+    *count = cap;
+    return st;
 }
 static WINAPI NTSTATUS tt_HidP_GetButtonCaps(int type, HIDP_BUTTON_CAPS *caps, USHORT *count, void *pd)
 { return tt_HidP_GetSpecificButtonCaps(type, 0, 0, 0, caps, count, pd); }
 static WINAPI NTSTATUS tt_HidP_GetSpecificValueCaps(int type, USAGE page, USHORT coll, USAGE usage, HIDP_VALUE_CAPS *caps, USHORT *count, void *pd)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!count || (*count && !caps)) return (NTSTATUS)0xC000000D;
+    if (!count || !tt_mem_writable(count, sizeof *count)) return (NTSTATUS)0xC000000D;
+    USHORT cap = *count;
+    if (cap && (!caps || !tt_mem_writable(caps, (size_t)cap * sizeof *caps))) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.usage_page = page ? page : USAGE_ANY; f.collection = coll; f.usage = usage ? usage : USAGE_ANY;
-    return enum_caps(pd, type, 0, f, count, [&](const ValueCaps *c) {
+    NTSTATUS st = enum_caps(pd, type, 0, f, &cap, [&](const ValueCaps *c) {
         HIDP_VALUE_CAPS *d = caps++;
         memset(d, 0, sizeof *d);
         d->UsagePage = c->usage_page; d->ReportID = c->report_id; d->BitField = (USHORT)c->bit_field;
@@ -651,6 +658,8 @@ static WINAPI NTSTATUS tt_HidP_GetSpecificValueCaps(int type, USAGE page, USHORT
         fill_range(&d->Range, c);
         return HIDP_SUCCESS;
     });
+    *count = cap;
+    return st;
 }
 static WINAPI NTSTATUS tt_HidP_GetValueCaps(int type, HIDP_VALUE_CAPS *caps, USHORT *count, void *pd)
 { return tt_HidP_GetSpecificValueCaps(type, 0, 0, 0, caps, count, pd); }
@@ -658,9 +667,13 @@ static WINAPI NTSTATUS tt_HidP_GetValueCaps(int type, HIDP_VALUE_CAPS *caps, USH
 static WINAPI NTSTATUS tt_HidP_GetLinkCollectionNodes(HIDP_LINK_COLLECTION_NODE *nodes, ULONG *len, void *pd)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || (*len && !nodes)) return (NTSTATUS)0xC000000D;
+    if (!len || !tt_mem_writable(len, sizeof *len)) return (NTSTATUS)0xC000000D;
+    ULONG cap = *len;
     Preparsed *p = (Preparsed *)pd;
-    ULONG cap = *len, n = *len = p->number_link_collection_nodes;
+    ULONG n = p->number_link_collection_nodes;
+    if (cap && (!nodes || (uint64_t)cap * sizeof *nodes > SIZE_MAX || !tt_mem_writable(nodes, (size_t)cap * sizeof *nodes)))
+        return (NTSTATUS)0xC000000D;
+    *len = n;
     if (cap < n) return HIDP_BUFFER_TOO_SMALL;
     CollNode *src = pp_nodes(p);
     for (ULONG i = 0; i < n; i++) {
@@ -684,8 +697,8 @@ static NTSTATUS read_value(const ValueCaps *c, USAGE usage, const uint8_t *repor
 static WINAPI NTSTATUS tt_HidP_GetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG *value, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!value) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!value || !tt_mem_writable(value, sizeof *value)) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { uint32_t v = 0; NTSTATUS s = read_value(c, usage, (uint8_t *)report, len, &v); *value = v; return s; });
@@ -693,9 +706,9 @@ static WINAPI NTSTATUS tt_HidP_GetUsageValue(int type, USAGE page, USHORT coll, 
 static WINAPI NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG *value, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!value) return (NTSTATUS)0xC000000D;
+    if (!value || !tt_mem_writable(value, sizeof *value)) return (NTSTATUS)0xC000000D;
     *value = 0;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -713,8 +726,8 @@ static WINAPI NTSTATUS tt_HidP_GetScaledUsageValue(int type, USAGE page, USHORT 
 static WINAPI NTSTATUS tt_HidP_GetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (buf_len && !buf) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (buf_len && (!buf || !tt_mem_writable(buf, buf_len))) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -734,7 +747,7 @@ static NTSTATUS write_value(const ValueCaps *c, USAGE usage, uint8_t *report, UL
 static WINAPI NTSTATUS tt_HidP_SetUsageValue(int type, USAGE page, USHORT coll, USAGE usage, ULONG value, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) { return write_value(c, usage, (uint8_t *)report, len, value); });
@@ -742,7 +755,7 @@ static WINAPI NTSTATUS tt_HidP_SetUsageValue(int type, USAGE page, USHORT coll, 
 static WINAPI NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page, USHORT coll, USAGE usage, LONG value, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
     Filter f; f.values = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -759,8 +772,8 @@ static WINAPI NTSTATUS tt_HidP_SetScaledUsageValue(int type, USAGE page, USHORT 
 static WINAPI NTSTATUS tt_HidP_SetUsageValueArray(int type, USAGE page, USHORT coll, USAGE usage, char *buf, USHORT buf_len, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (buf_len && !buf) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (buf_len && (!buf || !tt_mem_readable(buf, buf_len))) return (NTSTATUS)0xC000000D;
     Filter f; f.values = true; f.array = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT count = 1;
     return enum_caps(pd, type, len, f, &count, [&](const ValueCaps *c) {
@@ -774,11 +787,13 @@ static WINAPI NTSTATUS tt_HidP_SetUsageValueArray(int type, USAGE page, USHORT c
 static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG cap = *n, got = 0;
+    if (cap && (!usages || (uint64_t)cap * sizeof(USAGE) > SIZE_MAX || !tt_mem_writable(usages, (size_t)cap * sizeof(USAGE))))
+        return (NTSTATUS)0xC000000D;
     Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
-    ULONG cap = *n, got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
         each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) usages[got] = u; got++; });
         return HIDP_SUCCESS;
@@ -790,11 +805,13 @@ static WINAPI NTSTATUS tt_HidP_GetUsages(int type, USAGE page, USHORT coll, USAG
 static WINAPI NTSTATUS tt_HidP_GetUsagesEx(int type, USHORT coll, USAGE_AND_PAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG cap = *n, got = 0;
+    if (cap && (!usages || (uint64_t)cap * sizeof(USAGE_AND_PAGE) > SIZE_MAX || !tt_mem_writable(usages, (size_t)cap * sizeof(USAGE_AND_PAGE))))
+        return (NTSTATUS)0xC000000D;
     Filter f; f.buttons = true; f.collection = coll; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
-    ULONG cap = *n, got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
         each_pressed(c, caps_end(pd, type), (uint8_t *)report, len, [&](USAGE u, USHORT) { if (got < cap) { usages[got].Usage = u; usages[got].UsagePage = c->usage_page; } got++; });
         return HIDP_SUCCESS;
@@ -833,10 +850,13 @@ static NTSTATUS set_button(const ValueCaps *c, const ValueCaps *end, USAGE usage
 static WINAPI NTSTATUS tt_HidP_SetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG count = *n;
+    if (count && (!usages || (uint64_t)count * sizeof(USAGE) > SIZE_MAX || !tt_mem_readable(usages, (size_t)count * sizeof(USAGE))))
+        return (NTSTATUS)0xC000000D;
     bool found = false;
-    for (ULONG i = 0; i < *n; i++) {
+    for (ULONG i = 0; i < count; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
         USHORT limit = 1;
         NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, caps_end(pd, type), usages[i], (uint8_t *)report, len, true, &found); });
@@ -918,10 +938,13 @@ static WINAPI NTSTATUS tt_HidP_GetVersionInternal(ULONG *version)
 static WINAPI NTSTATUS tt_HidP_UnsetUsages(int type, USAGE page, USHORT coll, USAGE *usages, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !usages)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG count = *n;
+    if (count && (!usages || (uint64_t)count * sizeof(USAGE) > SIZE_MAX || !tt_mem_readable(usages, (size_t)count * sizeof(USAGE))))
+        return (NTSTATUS)0xC000000D;
     bool found = false;
-    for (ULONG i = 0; i < *n; i++) {
+    for (ULONG i = 0; i < count; i++) {
         Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usages[i]; f.report_id = (UCHAR)report[0];
         USHORT limit = 1;
         NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) { return set_button(c, caps_end(pd, type), usages[i], (uint8_t *)report, len, false, &found); });
@@ -951,7 +974,7 @@ static WINAPI ULONG tt_HidP_MaxDataListLength(int type, void *pd)
 static WINAPI NTSTATUS tt_HidP_InitializeReportForID(int type, UCHAR id, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
     ValueCaps *c, *e;
     NTSTATUS st = caps_range(pd, type, len, &c, &e);
     if (st != HIDP_SUCCESS) return st;
@@ -964,11 +987,13 @@ static WINAPI NTSTATUS tt_HidP_InitializeReportForID(int type, UCHAR id, void *p
 static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !data)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_readable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG cap = *n, got = 0;
+    if (cap && (!data || (uint64_t)cap * sizeof(HIDP_DATA) > SIZE_MAX || !tt_mem_writable(data, (size_t)cap * sizeof(HIDP_DATA))))
+        return (NTSTATUS)0xC000000D;
     Filter f; f.report_id = (UCHAR)report[0];
     USHORT limit = 0xffff;
-    ULONG cap = *n, got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
         if (!c->bit_size) return HIDP_SUCCESS;
         if (c->flags & CAPS_BUTTON) {
@@ -997,11 +1022,14 @@ static WINAPI NTSTATUS tt_HidP_GetData(int type, HIDP_DATA *data, ULONG *n, void
 static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void *pd, char *report, ULONG len)
 {
     if (!pp_valid(pd)) return HIDP_INVALID_PREPARSED_DATA;
-    if (!len || !report) return HIDP_INVALID_REPORT_LENGTH;
-    if (!n || (*n && !data)) return (NTSTATUS)0xC000000D;
+    if (!len || !report || !tt_mem_writable(report, len)) return HIDP_INVALID_REPORT_LENGTH;
+    if (!n || !tt_mem_writable(n, sizeof *n)) return (NTSTATUS)0xC000000D;
+    ULONG count = *n;
+    if (count && (!data || (uint64_t)count * sizeof(HIDP_DATA) > SIZE_MAX || !tt_mem_readable(data, (size_t)count * sizeof(HIDP_DATA))))
+        return (NTSTATUS)0xC000000D;
     ULONG i;
     NTSTATUS st = HIDP_SUCCESS;
-    for (i = 0; i < *n; i++) {
+    for (i = 0; i < count; i++) {
         bool found = false;
         Filter f; f.report_id = (UCHAR)report[0];
         USHORT limit = 0xffff;
@@ -1030,7 +1058,15 @@ static WINAPI NTSTATUS tt_HidP_SetData(int type, HIDP_DATA *data, ULONG *n, void
 }
 static WINAPI NTSTATUS tt_HidP_UsageListDifference(USAGE *prev, USAGE *cur, USAGE *brk, USAGE *make, ULONG len)
 {
-    if (len && (!prev || !cur || !brk || !make)) return (NTSTATUS)0xC000000D;
+    if (len) {
+        if ((uint64_t)len * sizeof(USAGE) > SIZE_MAX ||
+            !prev || !cur || !brk || !make ||
+            !tt_mem_readable(prev, (size_t)len * sizeof(USAGE)) ||
+            !tt_mem_readable(cur, (size_t)len * sizeof(USAGE)) ||
+            !tt_mem_writable(brk, (size_t)len * sizeof(USAGE)) ||
+            !tt_mem_writable(make, (size_t)len * sizeof(USAGE)))
+            return (NTSTATUS)0xC000000D;
+    }
     auto has = [len](const USAGE *l, USAGE u) { for (ULONG i = 0; i < len && l[i]; i++) if (l[i] == u) return true; return false; };
     ULONG nb = 0, nm = 0;
     for (ULONG i = 0; i < len && prev[i]; i++) if (!has(cur, prev[i])) brk[nb++] = prev[i];
@@ -1057,10 +1093,12 @@ static WINAPI NTSTATUS tt_HidP_GetExtendedAttributes(int type, USHORT index, voi
         if (caps_used(c) && index >= c->data_index_min && index <= c->data_index_max) break;
     if (c == e) return HIDP_DATA_INDEX_NOT_FOUND;
     const ULONG head = offsetof(HIDP_EXTENDED_ATTRIBUTES, Data);
-    if (!len || *len < head || !a) return HIDP_BUFFER_TOO_SMALL;
+    if (!len || !tt_mem_writable(len, sizeof *len)) return (NTSTATUS)0xC000000D;
+    ULONG cap = *len;
+    if (cap < head || !a || !tt_mem_writable(a, cap)) return HIDP_BUFFER_TOO_SMALL;
     unsigned n = 0;
     while (n < 4 && c->unknown_tokens[n * 2]) n++;
-    unsigned fit = std::min<unsigned>(n, (*len - head) / sizeof(HIDP_UNKNOWN_TOKEN));
+    unsigned fit = std::min<unsigned>(n, (cap - head) / sizeof(HIDP_UNKNOWN_TOKEN));
     memset(a, 0, head);
     a->NumGlobalUnknowns = (UCHAR)n;
     HIDP_UNKNOWN_TOKEN *tokens = (HIDP_UNKNOWN_TOKEN *)((char *)a + head);
@@ -1221,11 +1259,17 @@ static NTSTATUS translate_list(ULONG len, int action, ULONG *mods, InsertScanCod
 static WINAPI NTSTATUS tt_HidP_TranslateUsagesToI8042ScanCodes(USAGE *list, ULONG len, int action, ULONG *mods,
                                                                InsertScanCodes fn, void *ctx)
 {
+    if (len && (!list || !mods || !fn || (uint64_t)len * sizeof(USAGE) > SIZE_MAX ||
+                !tt_mem_readable(list, (size_t)len * sizeof(USAGE)) || !tt_mem_writable(mods, sizeof *mods)))
+        return (NTSTATUS)0xC000000D;
     return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = 0x07; *u = list[i]; });
 }
 static WINAPI NTSTATUS tt_HidP_TranslateUsageAndPagesToI8042ScanCodes(USAGE_AND_PAGE *list, ULONG len, int action,
                                                                       ULONG *mods, InsertScanCodes fn, void *ctx)
 {
+    if (len && (!list || !mods || !fn || (uint64_t)len * sizeof(USAGE_AND_PAGE) > SIZE_MAX ||
+                !tt_mem_readable(list, (size_t)len * sizeof(USAGE_AND_PAGE)) || !tt_mem_writable(mods, sizeof *mods)))
+        return (NTSTATUS)0xC000000D;
     return translate_list(len, action, mods, fn, ctx, [list](ULONG i, USAGE *page, USAGE *u) { *page = list[i].UsagePage; *u = list[i].Usage; });
 }
 
@@ -1237,9 +1281,10 @@ static char root_sys[512], root_dev[512];
 static pthread_once_t root_once = PTHREAD_ONCE_INIT;
 static void root_init(void)
 {
-    const char *r = getenv("TITANIA_HID_ROOT");
-    snprintf(root_sys, sizeof root_sys, "%s/sys/class/hidraw", r && *r ? r : "");
-    snprintf(root_dev, sizeof root_dev, "%s/dev", r && *r ? r : "");
+    std::string r;
+    tt_si_getenv("TITANIA_HID_ROOT", r);
+    snprintf(root_sys, sizeof root_sys, "%s/sys/class/hidraw", r.c_str());
+    snprintf(root_dev, sizeof root_dev, "%s/dev", r.c_str());
 }
 const char *tt_hid_dev_dir(void) { pthread_once(&root_once, root_init); return root_dev; }
 
@@ -1264,7 +1309,17 @@ static long read_hex(const std::string &path, long def)
 static bool exists(const std::string &p) { return access(p.c_str(), F_OK) == 0; }
 static uint32_t fnv(const char *s) { uint32_t h = 2166136261u; for (; *s; s++) h = (h ^ (uint8_t)*s) * 16777619u; return h; }
 
-static tt_hid_dev *scan_one(const char *sysname)
+static bool hid_is_game_controller(const tt_hid_dev *d)
+{
+    if (!d) return false;
+    for (int i = 0; i < d->ncoll; i++)
+        if (d->coll[i].usage_page == 1 && (d->coll[i].usage == 4 || d->coll[i].usage == 5 || d->coll[i].usage == 8))
+            return true;
+    return false;
+}
+static void free_dev(tt_hid_dev *d);
+
+static tt_hid_dev *scan_one(const char *sysname, const tt_si_policy &pol)
 {
     if (!exists(std::string(root_dev) + "/" + sysname)) return nullptr;
     std::string cls = std::string(root_sys) + "/" + sysname;
@@ -1330,9 +1385,11 @@ static tt_hid_dev *scan_one(const char *sysname)
     std::vector<uint8_t> desc;
     int fd = open((dev + "/report_descriptor").c_str(), O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
+        constexpr size_t MAX_REPORT_DESC = 65536;
         uint8_t buf[4096]; ssize_t r;
-        for (;;) {
-            r = read(fd, buf, sizeof buf);
+        while (desc.size() < MAX_REPORT_DESC) {
+            size_t want = std::min<size_t>(sizeof buf, MAX_REPORT_DESC - desc.size());
+            r = read(fd, buf, want);
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) break;
             desc.insert(desc.end(), buf, buf + r);
@@ -1345,6 +1402,11 @@ static tt_hid_dev *scan_one(const char *sysname)
     for (int i = 0; i < n; i++)
         if (hid_parse_collection(desc.data(), desc.size(), ntop ? i : -1, &d->coll[d->ncoll])) d->ncoll++;
     if (!d->ncoll) { free(d->coll); free(d); return nullptr; }
+    if (tt_si_device_hidden(pol, TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d))) {
+        TT_TRACE("hid: hidden by Steam Input filter: %s \"%s\" (%04x:%04x)\n", sysname, d->name, d->vid, d->pid);
+        free_dev(d);
+        return nullptr;
+    }
     d->present = true;
     return d;
 }
@@ -1381,6 +1443,8 @@ int tt_hid_refresh(void)
             realpath((std::string(root_sys) + "/" + n + "/device").c_str(), real))
             probes.push_back({ n, real });
     }
+    tt_si_policy pol;
+    tt_si_load_policy(pol);
     std::vector<bool> seen;
     std::vector<std::string> to_scan;
     {
@@ -1391,7 +1455,8 @@ int tt_hid_refresh(void)
             for (size_t i = 0; i < devs.size(); i++) {
                 if (!seen[i] && __atomic_load_n(&devs[i]->present, __ATOMIC_RELAXED) &&
                     !strcmp(devs[i]->sysname, pr.name.c_str()) && !strcmp(devs[i]->syspath, pr.syspath.c_str())) {
-                    seen[i] = true;
+                    if (!tt_si_device_hidden(pol, TT_SI_HIDRAW, devs[i]->vid, devs[i]->pid, devs[i]->name, hid_is_game_controller(devs[i])))
+                        seen[i] = true;
                     hit = true;
                     break;
                 }
@@ -1400,7 +1465,7 @@ int tt_hid_refresh(void)
         }
     }
     std::vector<tt_hid_dev *> found;
-    for (auto &n : to_scan) if (tt_hid_dev *d = scan_one(n.c_str())) found.push_back(d);
+    for (auto &n : to_scan) if (tt_hid_dev *d = scan_one(n.c_str(), pol)) found.push_back(d);
     tt::ScopedLock l(devs_lock);
     for (tt_hid_dev *f : found) {
         size_t match = devs.size();
@@ -1580,7 +1645,12 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     tt_hid_dev *d = tt_hid_get(di);
     char node[512];
     bool present = false;
-    if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present || ::access(node, F_OK)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!d || !tt_hid_copy_node(di, node, sizeof node, &present) || !present ||
+        tt_si_device_hidden(TT_SI_HIDRAW, d->vid, d->pid, d->name, hid_is_game_controller(d)) ||
+        ::access(node, F_OK)) {
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     int fd = -1;
     if (rd || wr) {
         fd = open_node(node, rd && wr ? O_RDWR : wr ? O_WRONLY : O_RDONLY);
@@ -1965,7 +2035,7 @@ static BOOL hid_ioctl(tt_hidh *h, DWORD code, void *in, DWORD in_len, void *out,
         NTSTATUS pst = 0;
         if (!tt_probe_read_range(b, 1, &pst)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         uint32_t L = h->len[type];
-        if (!L || !has_id(h->ids[type], b[0]) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!L || L > 0x3FFFu || !has_id(h->ids[type], b[0]) || n < L) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (get ? !tt_probe_write_range(b, L, &pst) : !tt_probe_read_range(b, L, &pst)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
         }

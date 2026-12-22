@@ -123,6 +123,7 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.hid) tt_hid_release(o);   /* stops the reader before the fd closes */   /* completes a pending ReadDirectoryChangesW */
         if (o->u.file.xusb) tt_xusb_release(o);   /* unlists the handle, ends its waits */
         if (o->u.file.comm) { extern void tt_comm_release(tt_object *o); tt_comm_release(o); }   /* stops the engine before the fd closes */
+        { extern uint32_t tt_winusb_dev_count; extern void tt_winusb_release(tt_object *o); if (__builtin_expect(__atomic_load_n(&tt_winusb_dev_count, __ATOMIC_ACQUIRE), 0)) tt_winusb_release(o); }
         if (o->u.file.pipe) { pipe_noslash_del(o); tt_pipe_release(o); }
         if (o->u.file.sock) tt_sock_destroy(o);   /* closes the fd */
         extern void tt_share_close(tt_object *o);
@@ -546,6 +547,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* "\\?\...#{ec87f1e3-...}" (xusb.cpp) first: the XUSB side of a HID pad is "\\?\hid#...&ig_00#...#{ec87f1e3-...}" */
     if (HANDLE xusb = tt_xusb_open(wpath, acc, flags)) return xusb;
     if (HANDLE hid = tt_hid_open(wpath, acc, flags)) return hid;   /* "\\?\hid#..." (hid.cpp) */
+    { extern HANDLE tt_winusb_open(const char *, DWORD, DWORD); if (HANDLE wusb = tt_winusb_open(wpath, acc, flags)) return wusb; }   /* "\\?\usb#...#{a5dcbf10-...}" (winusb.cpp) */
     { if (HANDLE com = tt_comm_open(wpath, acc, flags)) return com; }   /* "COMn" (comm.cpp) */
     if (HANDLE dk = tt_disk_open(wpath, acc)) {
         if (dk != INVALID_HANDLE_VALUE && (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */)) {
