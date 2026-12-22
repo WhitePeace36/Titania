@@ -8287,3 +8287,6 @@ src/mshtml_location.cpp        ^(p2_mshtml_w1_1440|p2_2_web_mshtml_487)\b
 src/mshtml_xhr.cpp             ^(p2_mshtml_w1_1440|p2_2_web_mshtml_487)\b
 src/p2_web_mshtml_classes.cpp  ^(p2_mshtml_w1_1440|p2_2_web_mshtml_487|p2_2_web_ifaces_495|p2_web_436)\b
 tests/test_p2_mshtml_w1_1440.c ^p2_mshtml_w1_1440\b
+src/winhttp.cpp                      ^(test_p2_i386_net_sec_1440|winhttp|wave_1353_heap_web_mailslot_siblings)\b
+src/msxml_http.cpp                   ^(test_p2_i386_net_sec_1440|msxml)\b
+tests/test_p2_i386_net_sec_1440.c    ^test_p2_i386_net_sec_1440\b

@@ -1775,17 +1775,26 @@ struct SEC_PKG_BINDINGS_ {
 };
 static_assert(sizeof(SEC_PKG_BINDINGS_) == (TT_64 ? 16 : 8), "SecPkgContext_Bindings ABI");
 
-struct alignas(8) WIN_SOCKADDR_STORAGE_ {
+#if !TT_64
+#pragma pack(push, 4)
+#endif
+struct alignas(TT_64 ? 8 : 4) WIN_SOCKADDR_STORAGE_ {
     uint16_t ss_family;
     uint8_t pad[126];
 };
-static_assert(sizeof(WIN_SOCKADDR_STORAGE_) == 128 && alignof(WIN_SOCKADDR_STORAGE_) == 8, "SOCKADDR_STORAGE ABI");
-struct alignas(8) WINHTTP_CONNECTION_INFO_ {
+static_assert(sizeof(WIN_SOCKADDR_STORAGE_) == 128 && alignof(WIN_SOCKADDR_STORAGE_) == (TT_64 ? 8 : 4), "SOCKADDR_STORAGE ABI");
+struct alignas(TT_64 ? 8 : 4) WINHTTP_CONNECTION_INFO_ {
     DWORD cbSize;
     WIN_SOCKADDR_STORAGE_ LocalAddress;
     WIN_SOCKADDR_STORAGE_ RemoteAddress;
 };
-static_assert(sizeof(WINHTTP_CONNECTION_INFO_) == 264 && offsetof(WINHTTP_CONNECTION_INFO_, LocalAddress) == 8, "WINHTTP_CONNECTION_INFO ABI");
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(WINHTTP_CONNECTION_INFO_) == (TT_64 ? 264 : 260) &&
+              offsetof(WINHTTP_CONNECTION_INFO_, LocalAddress) == (TT_64 ? 8 : 4) &&
+              offsetof(WINHTTP_CONNECTION_INFO_, RemoteAddress) == (TT_64 ? 136 : 132),
+              "WINHTTP_CONNECTION_INFO ABI");
 
 static void fill_win_sockaddr(WIN_SOCKADDR_STORAGE_ &dst, const std::string &ip, int port)
 {
@@ -3474,9 +3483,12 @@ struct WinHttpConnName_ { WCHAR wszName[65]; };
 struct WinHttpConnNameList_ { DWORD count; WinHttpConnName_ *names; };
 struct WinHttpConnProxyElement_ { DWORD type; WinHttpConnProxyInfo_ info; };
 struct WinHttpConnProxyList_ { DWORD count; WinHttpConnProxyElement_ *proxies; };
-struct alignas(8) WinHttpProxySettingsEx_ {
-    alignas(8) uint64_t generation_id;
-    alignas(8) uint64_t flags;
+#if !TT_64
+#pragma pack(push, 4)
+#endif
+struct alignas(TT_64 ? 8 : 4) WinHttpProxySettingsEx_ {
+    uint64_t generation_id;
+    uint64_t flags;
     WCHAR *pac_url;
     WCHAR *proxy;
     WCHAR *secure_proxy;
@@ -3485,7 +3497,10 @@ struct alignas(8) WinHttpProxySettingsEx_ {
     DWORD if_index;
     WCHAR *conn_name;
 };
-static_assert(sizeof(WinHttpProxySettingsEx_) == (TT_64 ? 72 : 48), "WINHTTP_PROXY_SETTINGS_EX size");
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(WinHttpProxySettingsEx_) == (TT_64 ? 72 : 44), "WINHTTP_PROXY_SETTINGS_EX size");
 struct WinHttpQueryConnGroupResult_ { DWORD count; void *groups; };
 
 struct ConnProxyStore {

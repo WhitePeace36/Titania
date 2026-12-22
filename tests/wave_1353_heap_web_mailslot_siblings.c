@@ -465,11 +465,17 @@ static void test_sib4b6_keyed_event_alertable(void)
 
 /* ================================================================== 4. SIB5D-10: WinINet & WinHTTP */
 
+#if !defined(_WIN64)
+#pragma pack(push, 4)
+#endif
 typedef struct {
     DWORD cbSize;
     SOCKADDR_STORAGE LocalAddress;
     SOCKADDR_STORAGE RemoteAddress;
 } WINHTTP_CONNECTION_INFO_;
+#if !defined(_WIN64)
+#pragma pack(pop)
+#endif
 
 typedef LPVOID (WINAPI *WinHttpOpen_t)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef LPVOID (WINAPI *WinHttpConnect_t)(LPVOID, LPCWSTR, WORD, DWORD);

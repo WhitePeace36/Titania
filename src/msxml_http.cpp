@@ -499,9 +499,15 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         pthread_cond_broadcast(&sink_cv);
     }
+    struct SelfPin {
+        HttpRequest *p;
+        explicit SelfPin(HttpRequest *x) : p(x) { p->AddRef(); }
+        ~SelfPin() { p->Release(); }
+    };
     /* a new readyState; the sink is AddRef'd and called without the lock (it may call back into us) */
     void set_state(LONG s)
     {
+        SelfPin pin(this);
         IDispatch *d = NULL;
         pthread_t self = pthread_self();
         {
@@ -716,19 +722,40 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             r->upload_total = data.size();
             if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
         }
-        if (!tt_http_start(r)) { HRESULT hr = send_error(r->err); delete r; return hr; }
+        if (!tt_http_start(r)) { HRESULT hr = send_error(tt_http_get_err(r)); delete r; return hr; }
         if (!data.empty()) tt_http_write(r, data.data(), data.size());
         *out = r;
         return S_OK;
     }
-    /* status and headers of a transfer whose headers are in; mu held */
-    void take_headers_locked(tt_http_req *r)
+    struct HeaderSnap {
+        long status = 0;
+        std::string status_text, raw_headers;
+        std::vector<std::pair<std::string, std::string>> resp;
+    };
+    /* snapshot status and headers under r->mu (never nested with mu) */
+    static HeaderSnap snapshot_headers(tt_http_req *r)
     {
-        status = r->status; status_text = r->status_text; resp = r->resp;
+        HeaderSnap h;
+        std::string raw;
+        {
+            tt::ScopedLock rl(r->mu);
+            h.status = r->status;
+            h.status_text = r->status_text;
+            h.resp = r->resp;
+            raw = r->raw;
+        }
         /* getAllResponseHeaders: the header lines without the status line, each ending in CRLF */
-        size_t eol = r->raw.find("\r\n");
-        raw_headers = eol == std::string::npos ? std::string() : r->raw.substr(eol + 2);
-        while (raw_headers.size() >= 4 && !raw_headers.compare(raw_headers.size() - 4, 4, "\r\n\r\n")) raw_headers.resize(raw_headers.size() - 2);
+        size_t eol = raw.find("\r\n");
+        h.raw_headers = eol == std::string::npos ? std::string() : raw.substr(eol + 2);
+        while (h.raw_headers.size() >= 4 && !h.raw_headers.compare(h.raw_headers.size() - 4, 4, "\r\n\r\n")) h.raw_headers.resize(h.raw_headers.size() - 2);
+        return h;
+    }
+    void apply_headers_locked(HeaderSnap &h)
+    {
+        status = h.status;
+        status_text.swap(h.status_text);
+        resp.swap(h.resp);
+        raw_headers.swap(h.raw_headers);
     }
     /* the body to the end; S_OK or the transfer's error */
     HRESULT read_body(tt_http_req *r, std::string &data)
@@ -736,13 +763,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::vector<char> buf(65536);
         for (;;) {
             long n = tt_http_read(r, buf.data(), buf.size(), true);
-            if (n < 0) return send_error(r->err);
+            if (n < 0) return send_error(tt_http_get_err(r));
             if (!n) return S_OK;
             data.append(buf.data(), (size_t)n);
         }
     }
     HRESULT WINAPI send(VARIANT b) override
     {
+        SelfPin pin(this);
         bool as = false;
         {
             tt::ScopedLock l(mu);
@@ -798,10 +826,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
          * `cur` and bumps the generation; nothing of this request is stored after that */
         auto live = [&] { return gen == g; };   /* mu held */
         HRESULT hr = S_OK;
-        if (!tt_http_wait_headers(r)) hr = send_error(r->err);
+        if (!tt_http_wait_headers(r)) hr = send_error(tt_http_get_err(r));
         else {
+            HeaderSnap hs = snapshot_headers(r);
             bool go;
-            { tt::ScopedLock l(mu); go = live(); if (go) take_headers_locked(r); }
+            { tt::ScopedLock l(mu); go = live(); if (go) apply_headers_locked(hs); }
             if (go) set_state(LOADED);
             { tt::ScopedLock l(mu); go = live(); }
             if (go) set_state(INTERACTIVE);
@@ -827,56 +856,62 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     /* ---- asynchronous requests ---- */
     struct Job { HttpRequest *self; tt_http_req *r; unsigned gen; HWND wnd; };
-    /* queue readyState changes of generation g and post them to the sending thread; false: the request
-     * was abandoned (abort, a new open) */
-    bool post_locked(const Job *j, std::initializer_list<LONG> states)
-    {
-        if (j->gen != gen) return false;
-        for (LONG s : states) pending.push_back(s);
-        AddRef();   /* released by the window procedure on the sending thread */
-        if (!tt_post_native(j->wnd, WM_XHR_STATE, 0, (LPARAM)this)) __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        return true;
-    }
     /* the worker: a native thread, it touches no Windows state and calls no application code */
     static void *worker(void *arg)
     {
         Job *j = (Job *)arg;
         HttpRequest *x = j->self;
         tt_http_req *r = j->r;
+        HWND wnd = j->wnd;
         HRESULT hr = S_OK;
-        if (!tt_http_wait_headers(r)) hr = transfer_error(r->err);
+        if (!tt_http_wait_headers(r)) hr = transfer_error(tt_http_get_err(r));
         else {
-            pthread_mutex_lock(&x->mu);
-            bool live = j->gen == x->gen;
-            if (live) x->take_headers_locked(r);
-            live = live && x->post_locked(j, { LOADED, INTERACTIVE });
-            pthread_mutex_unlock(&x->mu);
+            HeaderSnap hs = snapshot_headers(r);
+            bool live = false;
+            {
+                tt::ScopedLock l(x->mu);
+                live = j->gen == x->gen;
+                if (live) {
+                    x->apply_headers_locked(hs);
+                    x->pending.push_back(LOADED);
+                    x->pending.push_back(INTERACTIVE);
+                }
+            }
+            if (live) {
+                x->AddRef();   /* released by the window procedure on the sending thread */
+                if (!tt_post_native(wnd, WM_XHR_STATE, 0, (LPARAM)x))
+                    __atomic_sub_fetch(&x->refs, 1, __ATOMIC_ACQ_REL);
+            }
             std::string data;
-            if (live && x->read_body(r, data) < 0) hr = transfer_error(r->err);
-            pthread_mutex_lock(&x->mu);
-            if (j->gen == x->gen && hr >= 0) x->body.swap(data);
-            pthread_mutex_unlock(&x->mu);
+            if (live && x->read_body(r, data) < 0) hr = transfer_error(tt_http_get_err(r));
+            if (live) {
+                tt::ScopedLock l(x->mu);
+                if (j->gen == x->gen && hr >= 0) x->body.swap(data);
+            }
         }
-        pthread_mutex_lock(&x->mu);
-        if (j->gen == x->gen) {
-            /* a failed transfer completes too: status is the WinINet/WinHTTP error number (12029, 12007, ...) */
-            if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body.clear(); }
-            x->post_locked(j, { COMPLETE });
-            x->cur = NULL; x->xfer_done = true; x->completed = true;
-            pthread_cond_broadcast(&x->done_cv);
+        {
+            tt::ScopedLock l(x->mu);
+            if (j->gen == x->gen) {
+                /* a failed transfer completes too: status is the WinINet/WinHTTP error number (12029, 12007, ...) */
+                if (hr < 0) { x->status = hr & 0xffff; x->status_text.clear(); x->resp.clear(); x->raw_headers.clear(); x->body.clear(); }
+                x->pending.push_back(COMPLETE);
+                x->cur = NULL; x->xfer_done = true; x->completed = true;
+                pthread_cond_broadcast(&x->done_cv);
+            }
         }
-        /* the worker's own reference goes back to the sending thread (a final Release may call the
-         * application's sink); when the window is gone it is leaked rather than released here */
-        tt_post_native(j->wnd, WM_XHR_STATE, 1, (LPARAM)x);
-        pthread_mutex_unlock(&x->mu);
         tt_http_stop(r);
         delete r;
         delete j;
+        /* the worker's own reference goes back to the sending thread strictly after unlocking x->mu
+         * (a final Release may destroy x and call the application's sink); when the window is gone it
+         * is leaked rather than released on this native thread */
+        tt_post_native(wnd, WM_XHR_STATE, 1, (LPARAM)x);
         return NULL;
     }
     /* the queued changes, in order, each with its callback; on the sending thread */
     void deliver()
     {
+        SelfPin pin(this);
         for (;;) {
             IDispatch *d = NULL;
             pthread_t self = pthread_self();
@@ -1049,6 +1084,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     HRESULT WINAPI get_readyState(LONG *s) override
     {
         if (!s || !tt_mem_writable(s, sizeof(LONG))) return E_POINTER;
+        SelfPin pin(this);
         deliver_if_polled();
         LONG st = 0;
         {
@@ -1102,6 +1138,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (!tt_mem_writable(ok, sizeof *ok)) return E_POINTER;
             *ok = VARIANT_FALSE;
         }
+        SelfPin pin(this);
         LONG secs = -1;
         VARIANT c; tt_VariantInit(&c);
         if (timeout.vt != VT_ERROR && timeout.vt != VT_EMPTY && timeout.vt != VT_NULL) {
@@ -1206,6 +1243,21 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
 
 LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    if (msg == 0x0002 /* WM_DESTROY */) {
+        struct MSG_ { HWND hwnd; UINT message; WPARAM wParam; LPARAM lParam; DWORD time; LONG pt_x, pt_y; };
+        static_assert(sizeof(MSG_) == (TT_64 ? 48 : 28), "MSG ABI");
+        typedef BOOL (WINAPI *peek_fn)(MSG_ *, HWND, UINT, UINT, UINT);
+        static void *peek_slot_;
+        peek_fn const peek = (peek_fn)tt_cached_builtin(&peek_slot_, "user32", "PeekMessageW");
+        if (peek) {
+            MSG_ m{};
+            while (peek(&m, h, WM_XHR_STATE, WM_XHR_STATE, 1 /* PM_REMOVE */)) {
+                HttpRequest *x = (HttpRequest *)m.lParam;
+                if (x) x->Release();
+            }
+        }
+        return def_window_proc(h, msg, wp, lp);
+    }
     if (msg != WM_XHR_STATE) return def_window_proc(h, msg, wp, lp);
     HttpRequest *x = (HttpRequest *)lp;
     x->deliver();
