@@ -8,6 +8,7 @@
  * and undocumented shell/desktop/hook/compat helpers.
  */
 #include "user32_internal.h"
+#include "proclist.h"
 #include <list>
 #include <map>
 #include <pthread.h>
@@ -58,6 +59,8 @@ std::list<DWORD> g_sys_thread_flags_lru;
 std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> g_sys_thread_flags;
 std::list<DWORD> g_msg_queue_size_lru;
 std::unordered_map<DWORD, std::pair<int, std::list<DWORD>::iterator>> g_msg_queue_size;
+std::list<DWORD> g_launch_fg_policy_lru;
+std::unordered_map<DWORD, std::pair<DWORD, std::list<DWORD>::iterator>> g_launch_fg_policy;
 std::map<ULONG_PTR, std::vector<DWORD>> g_saved_sys_colors;
 ULONG_PTR g_next_syscolor_handle = 1;
 DWORD g_app_compat_flags = 0;
@@ -1747,9 +1750,37 @@ static WINAPI BOOL tt_SetMessageQueue(int cMessagesMax)
 
 static WINAPI BOOL tt_SetProcessLaunchForegroundPolicy(DWORD pid, DWORD policy)
 {
-    (void)pid; (void)policy;
-    tt_set_last_error(5 /* ERROR_ACCESS_DENIED */);
-    return FALSE;
+    if (!pid || !tt_process_scope(pid)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    /* Win11 26100 (user32:win): policy values above 2 (e.g. 4) or callers without foreground
+     * activation permission fail with ERROR_ACCESS_DENIED. */
+    if (policy > 2u || !tt_wl_may_activate()) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    tt::ScopedLock l(uext_lock);
+    auto it = g_launch_fg_policy.find(pid);
+    if (policy == 0u) {
+        if (it != g_launch_fg_policy.end()) {
+            g_launch_fg_policy_lru.erase(it->second.second);
+            g_launch_fg_policy.erase(it);
+        }
+        return TRUE;
+    }
+    if (it != g_launch_fg_policy.end()) {
+        it->second.first = policy;
+        g_launch_fg_policy_lru.splice(g_launch_fg_policy_lru.end(), g_launch_fg_policy_lru, it->second.second);
+    } else {
+        if (g_launch_fg_policy.size() >= 4096 && !g_launch_fg_policy_lru.empty()) {
+            g_launch_fg_policy.erase(g_launch_fg_policy_lru.front());
+            g_launch_fg_policy_lru.pop_front();
+        }
+        g_launch_fg_policy_lru.push_back(pid);
+        g_launch_fg_policy.emplace(pid, std::make_pair(policy, std::prev(g_launch_fg_policy_lru.end())));
+    }
+    return TRUE;
 }
 
 static WINAPI ULONG_PTR tt_SetSysColorsTemp(const DWORD *pPens, const HBRUSH *pBrushes, ULONG_PTR n)

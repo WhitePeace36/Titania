@@ -139,6 +139,71 @@ extern void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD 
 extern void tt_memory_unregister_unmap(void *base, size_t size);
 extern void tt_image_view_meta_record_fd(int fd, void *base, size_t size);
 extern void tt_image_view_meta_forget(const void *base);
+#ifndef __x86_64__
+extern __thread DWORD tt_wow64_fsredir_off;
+/* 32-bit WoW64 process with FS redirection disabled loading C:\windows\system32\<builtin>.dll as a
+ * datafile/image-resource when no 64-bit runtime has populated system32/ yet: synthesize a minimal
+ * PE32+ (AMD64) header so RtlImageNtHeader sees IMAGE_FILE_MACHINE_AMD64 as on Win11 WoW64. */
+static HMODULE load_wow64_system32_datafile(const char *path, DWORD flags)
+{
+    if (!tt_wow64_fsredir_off || !tt_prefix || !*tt_prefix || !path) return NULL;
+    size_t pl = strlen(tt_prefix);
+    while (pl > 0 && tt_prefix[pl - 1] == '/') pl--;
+    if (strncmp(path, tt_prefix, pl) != 0 || strncasecmp(path + pl, "/drive_c/windows/system32/", 26) != 0)
+        return NULL;
+    const char *fn = path + pl + 26;
+    if (!*fn || strchr(fn, '/')) return NULL;
+    size_t fl = strlen(fn);
+    if (fl <= 4 || fl >= 128 || strcasecmp(fn + fl - 4, ".dll") != 0) return NULL;
+    char stem[128];
+    for (size_t i = 0; i < fl - 4; i++) stem[i] = (char)tolower((unsigned char)fn[i]);
+    stem[fl - 4] = '\0';
+    if (!builtin_group(stem)) return NULL;
+
+    constexpr size_t map_size = 0x2000u;
+    uint8_t *img = (uint8_t *)tt_vm_mmap_user(map_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (img == MAP_FAILED) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    memset(img, 0, map_size);
+    img[0] = 'M'; img[1] = 'Z';
+    uint32_t pe = 0x80u; memcpy(img + 0x3C, &pe, 4);
+    memcpy(img + pe, "PE\0\0", 4);
+    uint16_t u16; uint32_t u32; uint64_t u64;
+    u16 = 0x8664u; memcpy(img + pe + 4 + 0, &u16, 2);   /* IMAGE_FILE_MACHINE_AMD64 */
+    u16 = 1u;      memcpy(img + pe + 4 + 2, &u16, 2);   /* NumberOfSections */
+    u16 = 0x00F0u; memcpy(img + pe + 4 + 16, &u16, 2);  /* SizeOfOptionalHeader */
+    u16 = 0x2022u; memcpy(img + pe + 4 + 18, &u16, 2);  /* EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL */
+    uint8_t *opt = img + pe + 24;
+    u16 = 0x020Bu; memcpy(opt + 0, &u16, 2);            /* PE32+ magic */
+    u64 = 0x0000000180000000ULL; memcpy(opt + 24, &u64, 8);
+    u32 = 0x1000u; memcpy(opt + 32, &u32, 4);           /* SectionAlignment */
+    u32 = 0x0200u; memcpy(opt + 36, &u32, 4);           /* FileAlignment */
+    u16 = 10u;     memcpy(opt + 40, &u16, 2);           /* MajorOperatingSystemVersion */
+    u16 = 10u;     memcpy(opt + 48, &u16, 2);           /* MajorSubsystemVersion */
+    u32 = 0x2000u; memcpy(opt + 56, &u32, 4);           /* SizeOfImage */
+    u32 = 0x1000u; memcpy(opt + 60, &u32, 4);           /* SizeOfHeaders */
+    u16 = 3u;      memcpy(opt + 68, &u16, 2);           /* Subsystem */
+    u16 = 0x0160u; memcpy(opt + 70, &u16, 2);           /* DllCharacteristics */
+    u32 = 16u;     memcpy(opt + 108, &u32, 4);          /* NumberOfRvaAndSizes */
+    uint8_t *sec = opt + 0xF0u;
+    memcpy(sec, ".text", 5);
+    u32 = 0x1000u; memcpy(sec + 8, &u32, 4);            /* VirtualSize */
+    u32 = 0x1000u; memcpy(sec + 12, &u32, 4);           /* VirtualAddress */
+    u32 = 0x1000u; memcpy(sec + 16, &u32, 4);           /* SizeOfRawData */
+    u32 = 0x1000u; memcpy(sec + 20, &u32, 4);           /* PointerToRawData */
+    u32 = 0x60000020u; memcpy(sec + 36, &u32, 4);       /* Characteristics */
+
+    bool imgres = (flags & 0x20u) != 0;
+    datafile *d = new (std::nothrow) datafile{ img, map_size, map_size, imgres, false, nullptr };
+    if (!d) { tt_vm_unmap(img, map_size); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    mprotect(img, map_size, PROT_READ);
+    tt_memory_register_flags(img, map_size, 0x02 /* PAGE_READONLY */,
+                             imgres ? 0x1000000 /* MEM_IMAGE */ : 0x40000 /* MEM_MAPPED */,
+                             img, imgres ? 8 : 32);
+    pthread_mutex_lock(&datafile_lock); d->next = datafiles; datafiles = d; pthread_mutex_unlock(&datafile_lock);
+    tt_set_last_error(0);
+    return (HMODULE)((uintptr_t)img | (imgres ? 2u : 1u));
+}
+#endif
 static HMODULE load_datafile(LPCSTR name, DWORD flags)
 {
     bool bare = !strchr(name, '\\') && !strchr(name, '/');
@@ -182,8 +247,18 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
         if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+#ifndef __x86_64__
+        HMODULE w64 = load_wow64_system32_datafile(path, flags);
+        free(path);
+        if (w64) return w64;
+#else
+        free(path);
+#endif
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return NULL;
+    }
     free(path);
-    if (fd < 0) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return NULL; }
     struct stat st;
     bool stat_ok = !fstat(fd, &st), empty = stat_ok && !st.st_size;
     uint8_t *file = (!stat_ok || st.st_size < 0x40) ? (uint8_t *)MAP_FAILED : (uint8_t *)tt_vm_mmap_user((size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);

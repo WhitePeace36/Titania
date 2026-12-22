@@ -8266,3 +8266,8 @@ src/coremessaging.cpp          ^(p2_com_winrt_1440|comrt)\b
 src/windows_storage.cpp        ^(p2_com_winrt_1440|wave_cb_p1_tail_1439)\b
 src/winrt_classes_ext.cpp      ^(p2_com_winrt_1440|winrt_classes_closure_488)\b
 tests/test_p2_com_winrt_1440.c ^p2_com_winrt_1440\b
+src/process_thread.cpp         ^(test_p2_i386_loader_aslr_1440|wave_1237_conf_core_reg|process)\b
+src/loader_api.cpp             ^(test_p2_i386_loader_aslr_1440|wave_1237_conf_core_reg|loader_reentrant)\b
+src/user32_ui_ext.cpp          ^(test_p2_i386_loader_aslr_1440|user32ext)\b
+src/snmp_net_ext.cpp           ^(test_p2_i386_loader_aslr_1440|wave_1211_w22_s103_snmp_net)\b
+tests/test_p2_i386_loader_aslr_1440.c ^test_p2_i386_loader_aslr_1440\b

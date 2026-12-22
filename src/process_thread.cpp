@@ -1024,6 +1024,7 @@ extern "C" void tt_fast_peb_lock_acquire(void);
 static volatile int process_terminating;
 static volatile int shutdown_threads_dead;
 bool tt_process_is_shutting_down(void) { return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0; }
+bool tt_process_in_exit_process(void) { return __atomic_load_n(&shutdown_tid, __ATOMIC_ACQUIRE) != 0; }
 bool tt_process_is_terminating(void)
 {
     return __atomic_load_n(&shutdown_in_progress, __ATOMIC_ACQUIRE) != 0 ||

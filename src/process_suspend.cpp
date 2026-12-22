@@ -2554,11 +2554,11 @@ extern void tt_loader_unlock_for_thread_exit(void);
 extern "C" void tt_wait_cancel(tt_thread *t);   /* src/sync.cpp */
 extern "C" struct tt_fiber_park *tt_fiber_thread_exiting_off_stack(tt_thread *t, uintptr_t cur_sp);
 extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t, DWORD code, struct tt_fiber_park *park, void *exit_jmp);
-extern bool tt_process_is_shutting_down(void);
+extern bool tt_process_in_exit_process(void);
 extern void __attribute__((noreturn)) tt_process_shutdown(UINT code);
 WINAPI void __attribute__((noreturn)) tt_process::tt_ExitThread(DWORD code)
 {
-    if (tt_process_is_shutting_down()) tt_process_shutdown((UINT)code);
+    if (tt_process_in_exit_process()) tt_process_shutdown((UINT)code);
     tt_thread *t = tt_current();
     t->exit_code = code;
     tt_nosuspend = tt_ns_blocked = 0;   /* called from the program: also from a callback made inside a no-suspend region, which ends here */

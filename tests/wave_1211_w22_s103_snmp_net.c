@@ -307,11 +307,21 @@ static void test_snmp_wsnmp_inetmib(void)
         CHECK(pQuery(0xA0, &vbl, &es, &ei) == TRUE && es == 0 && ei == 0 && vb.value.asnType == 0x02,
               "inetmib1 GET 1.3.6.1.2.1.2.1.0 -> es=0");
 
-        /* GETNEXT past 1.3.6.1.2.1.2.1.0 -> NOSUCHNAME(2) */
+        /* GETNEXT from 1.3.6.1.2.1.2.1.0 advances into ifTable (1.3.6.1.2.1.2.2.1.1.<ifIndex>) */
+        es = -1; ei = -1;
+        CHECK(pQuery(0xA1, &vbl, &es, &ei) == TRUE && es == 0 && ei == 0 &&
+              vb.name.idLength == 11 && vb.name.ids[6] == 2 && vb.name.ids[7] == 2 &&
+              vb.name.ids[8] == 1 && vb.name.ids[9] == 1 && vb.value.asnType == 0x02,
+              "inetmib1 GETNEXT 1.3.6.1.2.1.2.1.0 -> 1.3.6.1.2.1.2.2.1.1.<ifIndex>");
+        pOidFree(&vb.name);
+
+        /* GETNEXT past end of MIB-II (1.3.6.1.2.2.0) -> NOSUCHNAME(2) */
+        UINT past_mib2[] = { 1, 3, 6, 1, 2, 2, 0 };
+        memset(&vb, 0, sizeof(vb));
+        vb.name.idLength = 7; vb.name.ids = past_mib2;
         es = -1; ei = -1;
         CHECK(pQuery(0xA1, &vbl, &es, &ei) == TRUE && es == 2 && ei == 1,
               "inetmib1 GETNEXT past end -> es=2, ei=1");
-        pOidFree(&vb.name);
     }
 }
 
