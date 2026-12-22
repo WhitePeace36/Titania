@@ -857,7 +857,9 @@ static void test_launcher_ui(void)
     CHECK(hr == S_OK && sf2 != NULL, "CoCreate Printers IShellFolder2");
     if (sf2) {
         ULONG sort_c = 99, disp_c = 99;
-        CHECK(IShellFolder2_GetDefaultColumn(sf2, 0, &sort_c, &disp_c) == S_OK && sort_c == 0 && disp_c == 0, "Printers GetDefaultColumn");
+        CHECK(IShellFolder2_GetDefaultColumn(sf2, 0, &sort_c, &disp_c) == E_NOTIMPL && sort_c == 99 && disp_c == 99, "Printers GetDefaultColumn E_NOTIMPL");
+        GUID sguid = kCLSID_Printers;
+        CHECK(IShellFolder2_GetDefaultSearchGUID(sf2, &sguid) == E_NOTIMPL && memcmp(&sguid, &kCLSID_Printers, sizeof(GUID)) == 0, "Printers GetDefaultSearchGUID E_NOTIMPL");
         SHCOLUMNID scid = { 0 };
         CHECK(IShellFolder2_MapColumnToSCID(sf2, 0, &scid) == S_OK && scid.pid == 10, "Printers MapColumnToSCID(0)");
         VARIANT v; VariantInit(&v);

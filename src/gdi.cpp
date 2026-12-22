@@ -231,7 +231,7 @@ void tt_gdi::destroy(gdi_obj *o)
     if (o->type == G_BITMAP) {
         tt_gdi_opm_obj_erase(o->handle);
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
-        if (b->map) munmap(b->map, b->map_len);
+        if (b->map) tt_virtual_free(b->map, 0, 0x8000 /* MEM_RELEASE */);
         else if (b->view) {
             typedef BOOL (WINAPI *uv_t)(const void *);
             static void *uv_slot; ((uv_t)tt_cached_builtin(&uv_slot, "kernel32", "UnmapViewOfFile"))(b->view);
@@ -874,8 +874,9 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
         b->type = G_BITMAP; b->dib = true;
         b->w = w; b->h = h; b->bpp = src->bpp; b->stride = (int)st;
         size_t n = (size_t)n64;
-        uint8_t *mem = (uint8_t *)tt_vm_mmap_user(n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) { delete b; return nullptr; }
+        DWORD vm_err = 0;
+        uint8_t *mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
+        if (!mem) { delete b; return nullptr; }
         b->map = mem; b->map_len = n ? n : 1; b->mem = mem;
         if (src->pitch > 0) { b->top = mem; b->pitch = b->stride; }
         else { b->top = mem + (size_t)b->stride * (size_t)(h - 1); b->pitch = -b->stride; }
@@ -1103,8 +1104,9 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
         b->view = view;
         mem = view + delta;
     } else {
-        mem = (uint8_t *)tt_vm_mmap_user(n ? n : 1, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (mem == MAP_FAILED) { delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+        DWORD vm_err = 0;
+        mem = (uint8_t *)tt_virtual_alloc(nullptr, n ? n : 1, 0x3000 /* MEM_COMMIT | MEM_RESERVE */, 0x04 /* PAGE_READWRITE */, &vm_err);
+        if (!mem) { delete b; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         b->map = mem; b->map_len = n ? n : 1;
     }
     b->mem = mem;

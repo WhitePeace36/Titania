@@ -14263,24 +14263,15 @@ public:
         if (!pidl || !name) return E_INVALIDARG;
         return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
     }
-    HRESULT WINAPI GetDefaultSearchGUID(GUID *pguid) override
-    {
-        if (!tt_probe_write_obj(pguid)) return E_POINTER;
-        memset(pguid, 0, sizeof(*pguid));
-        return E_NOTIMPL;
-    }
+    /* Win11 26100 standard shell folders return E_NOTIMPL without modifying output parameters (shell32:shlfolder). */
+    HRESULT WINAPI GetDefaultSearchGUID(GUID *) override { return E_NOTIMPL; }
     HRESULT WINAPI EnumSearches(void **pp) override
     {
         if (!tt_probe_out_ptr(pp)) return E_POINTER;
         *pp = new (std::nothrow) EnumExtraSearchImpl();
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *pSort, ULONG *pDisplay) override
-    {
-        if (pSort) { if (!tt_probe_write_obj(pSort)) return E_POINTER; *pSort = 0; }
-        if (pDisplay) { if (!tt_probe_write_obj(pDisplay)) return E_POINTER; *pDisplay = 0; }
-        return S_OK;
-    }
+    HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetDefaultColumnState(UINT iColumn, DWORD *pcsFlags) override
     {
         if (!tt_probe_write_obj(pcsFlags)) return E_POINTER;

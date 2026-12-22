@@ -406,7 +406,26 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
         for (auto &hm : host_mods) combined.push_back(std::move(hm));
         if (eff_opts & 0x00002000u) {
             if (for_enum) combined.push_back(out[0]);
-            for (size_t i = 1; i < out.size(); i++) combined.push_back(std::move(out[i]));
+            static const char16_t k_sys[] = u"\\windows\\system32\\";
+            static const char16_t k_wow[] = u"\\windows\\syswow64\\";
+            for (size_t i = 1; i < out.size(); i++) {
+                /* Win11 x64 dbghelp (+32bit) reports 32-bit WoW64 system DLLs under SysWOW64 (matching TH32CS_SNAPMODULE32). */
+                auto &wp = out[i].wpath;
+                if ((!out[i].machine || out[i].machine == 0x14Cu) && wp.size() > 20 && wp[1] == (WCHAR)':') {
+                    bool match = true;
+                    for (size_t j = 0; j < 18 && match; j++) {
+                        WCHAR c = wp[2 + j];
+                        if (c >= (WCHAR)'A' && c <= (WCHAR)'Z') c = (WCHAR)(c + 32);
+                        if (c != (WCHAR)k_sys[j]) match = false;
+                    }
+                    if (match) {
+                        for (size_t j = 0; j < 18; j++) wp[2 + j] = (WCHAR)k_wow[j];
+                        char *u = tt_w2u(wp.c_str(), (int)wp.size());
+                        if (u) { out[i].path = u; free(u); }
+                    }
+                }
+                combined.push_back(std::move(out[i]));
+            }
         } else {
             for (size_t i = 1; i < out.size(); i++)
                 if (out[i].machine != 0x14Cu) combined.push_back(std::move(out[i]));

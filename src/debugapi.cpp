@@ -58,6 +58,7 @@ namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }
 #include <unistd.h>
 #include <linux/perf_event.h>
 #include <linux/hw_breakpoint.h>
+#include <unordered_map>
 #include <vector>
 #include <time.h>
 
@@ -340,6 +341,59 @@ bool control(const dbg_msg &m)
     default: return true;
     }
 }
+#if !TT_64
+/* Win11 WoW64 LOAD_DLL_DEBUG_EVENT reports 32-bit system DLLs under SysWOW64 (the real mapped section path),
+ * while PEB32->Ldr (m->win_path / GetModuleFileNameW) holds C:\windows\system32\. Cache a guest-readable
+ * WCHAR* slot per distinct system32 DLL path so lpImageName points to a valid 32-bit pointer in the debuggee. */
+pthread_mutex_t wow_dbg_name_mu = PTHREAD_MUTEX_INITIALIZER;
+struct wow_dbg_name_entry { WCHAR *ptr; WCHAR text[1]; };
+std::unordered_map<std::u16string, WCHAR **> &wow_dbg_names()
+{
+    static std::unordered_map<std::u16string, WCHAR **> m;
+    return m;
+}
+WCHAR **wow_dbg_syswow64_slot(const WCHAR *wp, std::string *utf8_out)
+{
+    if (!wp) return nullptr;
+    size_t len = tt_wcslen(wp);
+    if (len <= 20 || wp[1] != (WCHAR)':') return nullptr;
+    static const char k_sys[] = "\\windows\\system32\\";
+    for (size_t i = 0; i < 18; i++) {
+        WCHAR c = wp[2 + i];
+        if (c >= (WCHAR)'A' && c <= (WCHAR)'Z') c = (WCHAR)(c + 32);
+        if (c != (WCHAR)k_sys[i]) return nullptr;
+    }
+    std::u16string rew((const char16_t *)wp, len);
+    static const char16_t k_wow[] = u"\\windows\\SysWOW64\\";
+    for (size_t i = 0; i < 18; i++) rew[2 + i] = k_wow[i];
+    if (utf8_out) {
+        char *u = tt_w2u((const WCHAR *)rew.c_str(), (int)rew.size());
+        if (u) { *utf8_out = u; free(u); }
+    }
+    pthread_mutex_lock(&wow_dbg_name_mu);
+    auto &tab = wow_dbg_names();
+    auto it = tab.find(rew);
+    if (it != tab.end()) {
+        WCHAR **slot = it->second;
+        pthread_mutex_unlock(&wow_dbg_name_mu);
+        return slot;
+    }
+    pthread_mutex_unlock(&wow_dbg_name_mu);
+    size_t bytes = offsetof(wow_dbg_name_entry, text) + (len + 1) * sizeof(WCHAR);
+    auto *e = (wow_dbg_name_entry *)tt_heap_alloc(bytes, false);
+    if (!e) return nullptr;
+    memcpy(e->text, rew.c_str(), len * sizeof(WCHAR));
+    e->text[len] = 0;
+    e->ptr = e->text;
+    WCHAR **slot = &e->ptr;
+    pthread_mutex_lock(&wow_dbg_name_mu);
+    auto res = tab.emplace(std::move(rew), slot);
+    if (!res.second) slot = res.first->second;
+    pthread_mutex_unlock(&wow_dbg_name_mu);
+    if (!res.second) tt_heap_free(e);
+    return slot;
+}
+#endif
 struct mod_info { uint64_t base, name_ptr, dbg_off, dbg_size; std::string path, unix_path; };
 void module_info(const tt_module *m, mod_info *o)
 {
@@ -353,7 +407,13 @@ void module_info(const tt_module *m, mod_info *o)
         memcpy(&off, b + lfanew + 12, 4); memcpy(&n, b + lfanew + 16, 4);
         o->dbg_off = off; o->dbg_size = n;
     }
-    if (m->win_path) { char *u = tt_w2u(m->win_path, -1); o->path = u ? u : ""; free(u); }
+#if !TT_64
+    if (m != tt_main_module && m->win_path) {
+        if (WCHAR **slot = wow_dbg_syswow64_slot(m->win_path, &o->path))
+            o->name_ptr = (uint64_t)(uintptr_t)slot;
+    }
+#endif
+    if (o->path.empty() && m->win_path) { char *u = tt_w2u(m->win_path, -1); o->path = u ? u : ""; free(u); }
     o->unix_path = m->unix_path ? m->unix_path : "";
 }
 /* the image file for the debugger's hFile: ours to open, the debugger gets the descriptor (it never opens a path we
