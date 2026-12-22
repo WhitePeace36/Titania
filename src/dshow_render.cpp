@@ -642,7 +642,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI SetImageCompositor(tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetImageCompositor(tt::IUnknown *c) override;
     HRESULT WINAPI SetNumberOfStreams(DWORD n) override;
     HRESULT WINAPI GetNumberOfStreams(DWORD *n) override;
     HRESULT WINAPI SetRenderingPrefs(DWORD p) override;
@@ -898,16 +898,49 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
-    HRESULT WINAPI GetPalette(DWORD *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetPalette(DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDefaultColorKey(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetColorKey(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetColorKey(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetPalette(DWORD *n, void **pal) override;
+    HRESULT WINAPI SetPalette(DWORD n, void *pal) override;
+    HRESULT WINAPI GetDefaultColorKey(void *ck) override;
+    HRESULT WINAPI GetColorKey(void *ck) override;
+    HRESULT WINAPI SetColorKey(void *ck) override;
     HRESULT WINAPI GetWindowHandle(HWND *pHwnd) override;
-    HRESULT WINAPI GetClipList(RECT *, RECT *, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetVideoPosition(RECT *, RECT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Advise(tt::IUnknown *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI Unadvise() override { return E_NOTIMPL; }
+    HRESULT WINAPI GetClipList(RECT *src, RECT *dst, void **rgn) override;
+    HRESULT WINAPI GetVideoPosition(RECT *src, RECT *dst) override;
+    HRESULT WINAPI Advise(tt::IUnknown *notify, DWORD interests) override;
+    HRESULT WINAPI Unadvise() override;
+};
+
+struct COLORKEY_r_ { DWORD KeyType, PaletteIndex, LowColorValue, HighColorValue; };
+static_assert(sizeof(COLORKEY_r_) == 16);
+struct RGNDATA_1RECT_r_ { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound, rc; };
+static_assert(sizeof(RGNDATA_1RECT_r_) == 48);
+struct VMR9ProcAmpControl_r_ { DWORD dwSize, dwFlags; float Brightness, Contrast, Hue, Saturation; };
+struct VMR9ProcAmpControlRange_r_ { DWORD dwSize, dwProperty; float MinValue, MaxValue, DefaultValue, StepSize; };
+static_assert(sizeof(VMR9ProcAmpControl_r_) == 24 && sizeof(VMR9ProcAmpControlRange_r_) == 24);
+struct VMRDeinterlaceCaps_r_ { DWORD dwSize, dwNumPreviousOutputFrames, dwNumForwardRefSamples, dwNumBackwardRefSamples, DeinterlaceTechnology; };
+static_assert(sizeof(VMRDeinterlaceCaps_r_) == 20);
+struct VMRAlphaBitmap_r_ { DWORD dwFlags; HDC hdc; void *pDDS; RECT rSrc; VMR9NormalizedRect_ rDest; float fAlpha; COLORREF_ clrSrcKey; };
+struct VMR9AlphaBitmap_r_ : VMRAlphaBitmap_r_ { DWORD dwFilterMode; };
+struct VMRGUID_r_ { GUID *pGUID; GUID GUID_; };
+struct VMRMONITORINFO_r_ {
+    VMRGUID_r_ guid;
+    RECT rcMonitor;
+    HMONITOR hMon;
+    DWORD dwFlags;
+    WCHAR szDevice[32];
+    WCHAR szDescription[256];
+    alignas(8) int64_t liDriverVersion;
+    DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
+};
+struct VMR9MonitorInfo_r_ {
+    UINT uDevID;
+    RECT rcMonitor;
+    HMONITOR hMon;
+    DWORD dwFlags;
+    WCHAR szDevice[32];
+    WCHAR szDescription[512];
+    alignas(8) int64_t liDriverVersion;
+    DWORD dwVendorId, dwDeviceId, dwSubSysId, dwRevision;
 };
 
 class MixerControl9 final : public IVMRMixerControl9_ {
@@ -927,9 +960,9 @@ public:
     HRESULT WINAPI GetBackgroundClr(DWORD *clr) override;
     HRESULT WINAPI SetMixingPrefs(DWORD prefs) override;
     HRESULT WINAPI GetMixingPrefs(DWORD *prefs) override;
-    HRESULT WINAPI SetProcAmpControl(DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetProcAmpControl(DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetProcAmpControlRange(DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetProcAmpControl(DWORD id, void *ctrl) override;
+    HRESULT WINAPI GetProcAmpControl(DWORD id, void *ctrl) override;
+    HRESULT WINAPI GetProcAmpControlRange(DWORD id, void *rng) override;
 };
 
 class VideoRenderer final : public Renderer {
@@ -1059,50 +1092,71 @@ public:
     };
     PersistStreamTearOff ps_{ this };
     struct DDrawVideoStub final : IDirectDrawVideo_r_ {
-        tt::IUnknown *o_; explicit DDrawVideoStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI GetSwitches(DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetSwitches(DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetCaps(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetEmulatedCaps(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetSurfaceDesc(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetFourCCCodes(DWORD *, DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDirectDraw(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDirectDraw(void **) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetSurfaceType(DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDefault() override { return E_NOTIMPL; }
-        HRESULT WINAPI UseScanLine(LONG) override { return E_NOTIMPL; }
-        HRESULT WINAPI CanUseScanLine(LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI UseOverlayStretch(LONG) override { return E_NOTIMPL; }
-        HRESULT WINAPI CanUseOverlayStretch(LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI UseWhenFullScreen(LONG) override { return E_NOTIMPL; }
-        HRESULT WINAPI WillUseFullScreen(LONG *) override { return E_NOTIMPL; }
-    } ddv_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit DDrawVideoStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI GetSwitches(DWORD *sw) override;
+        HRESULT WINAPI SetSwitches(DWORD sw) override;
+        HRESULT WINAPI GetCaps(void *caps) override;
+        HRESULT WINAPI GetEmulatedCaps(void *caps) override;
+        HRESULT WINAPI GetSurfaceDesc(void *sd) override;
+        HRESULT WINAPI GetFourCCCodes(DWORD *cnt, DWORD *codes) override;
+        HRESULT WINAPI SetDirectDraw(void *dd) override;
+        HRESULT WINAPI GetDirectDraw(void **dd) override;
+        HRESULT WINAPI GetSurfaceType(DWORD *st) override;
+        HRESULT WINAPI SetDefault() override;
+        HRESULT WINAPI UseScanLine(LONG v) override;
+        HRESULT WINAPI CanUseScanLine(LONG *v) override;
+        HRESULT WINAPI UseOverlayStretch(LONG v) override;
+        HRESULT WINAPI CanUseOverlayStretch(LONG *v) override;
+        HRESULT WINAPI UseWhenFullScreen(LONG v) override;
+        HRESULT WINAPI WillUseFullScreen(LONG *v) override;
+    } ddv_{ this };
     struct QualPropStub final : IQualProp_r_ {
-        tt::IUnknown *o_; explicit QualPropStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI get_FramesDroppedInRenderer(int *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_FramesDrawn(int *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_AvgFrameRate(int *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_Jitter(int *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_AvgSyncOffset(int *) override { return E_NOTIMPL; }
-        HRESULT WINAPI get_DevSyncOffset(int *) override { return E_NOTIMPL; }
-    } qp_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit QualPropStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI get_FramesDroppedInRenderer(int *v) override;
+        HRESULT WINAPI get_FramesDrawn(int *v) override;
+        HRESULT WINAPI get_AvgFrameRate(int *v) override;
+        HRESULT WINAPI get_Jitter(int *v) override;
+        HRESULT WINAPI get_AvgSyncOffset(int *v) override;
+        HRESULT WINAPI get_DevSyncOffset(int *v) override;
+    } qp_{ this };
     struct KsPropStub final : IKsPropertySet_r_ {
         tt::IUnknown *o_; explicit KsPropStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI Set(const GUID &, DWORD, void *, DWORD, void *, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI Get(const GUID &, DWORD, void *, DWORD, void *, DWORD, DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI QuerySupported(const GUID &, DWORD, DWORD *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Set(const GUID &set, DWORD, void *, DWORD, void *, DWORD) override
+        {
+            if (!tt_mem_readable(&set, sizeof(GUID))) return E_POINTER;
+            return (HRESULT)0x80070492u /* E_PROP_SET_UNSUPPORTED */;
+        }
+        HRESULT WINAPI Get(const GUID &set, DWORD, void *, DWORD, void *, DWORD, DWORD *ret) override
+        {
+            if (!tt_mem_readable(&set, sizeof(GUID))) return E_POINTER;
+            if (ret) { if (!tt_mem_writable(ret, sizeof(*ret))) return E_POINTER; *ret = 0; }
+            return (HRESULT)0x80070492u;
+        }
+        HRESULT WINAPI QuerySupported(const GUID &set, DWORD, DWORD *sup) override
+        {
+            if (!tt_mem_readable(&set, sizeof(GUID))) return E_POINTER;
+            if (!sup || !tt_mem_writable(sup, sizeof(*sup))) return E_POINTER;
+            *sup = 0;
+            return (HRESULT)0x80070492u;
+        }
     } ks_{ static_cast<IBaseFilter_ *>(this) };
     struct PinConnStub final : IPinConnection_r_ {
-        tt::IUnknown *o_; explicit PinConnStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI DynamicQueryAccept(const AM_MEDIA_TYPE *) override { return E_NOTIMPL; }
-        HRESULT WINAPI NotifyEndOfStream(HANDLE) override { return E_NOTIMPL; }
-        HRESULT WINAPI IsEndPin() override { return E_NOTIMPL; }
-        HRESULT WINAPI DynamicDisconnect() override { return E_NOTIMPL; }
-    } pin_conn_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit PinConnStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->in_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI DynamicQueryAccept(const AM_MEDIA_TYPE *mt) override;
+        HRESULT WINAPI NotifyEndOfStream(HANDLE ev) override;
+        HRESULT WINAPI IsEndPin() override { return S_OK; }
+        HRESULT WINAPI DynamicDisconnect() override;
+    } pin_conn_{ this };
     struct CoppStub final : IAMCertifiedOutputProtection_r_ {
         tt::IUnknown *o_; explicit CoppStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
@@ -1112,41 +1166,49 @@ public:
         HRESULT WINAPI ProtectionStatus(const void *, void *) override { return E_NOTIMPL; }
     } copp_{ static_cast<IBaseFilter_ *>(this) };
     struct VmrDeintStub final : IVMRDeinterlaceControl_r_ {
-        tt::IUnknown *o_; explicit VmrDeintStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI GetNumberOfDeinterlaceModes(void *, DWORD *, GUID *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDeinterlaceModeCaps(GUID *, void *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDeinterlaceMode(DWORD, GUID *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDeinterlaceMode(DWORD, GUID *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDeinterlacePrefs(DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDeinterlacePrefs(DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetActualDeinterlaceMode(DWORD, GUID *) override { return E_NOTIMPL; }
-    } deint_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit VmrDeintStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI GetNumberOfDeinterlaceModes(void *desc, DWORD *num, GUID *modes) override;
+        HRESULT WINAPI GetDeinterlaceModeCaps(GUID *mode, void *desc, void *caps) override;
+        HRESULT WINAPI GetDeinterlaceMode(DWORD stream, GUID *mode) override;
+        HRESULT WINAPI SetDeinterlaceMode(DWORD stream, GUID *mode) override;
+        HRESULT WINAPI GetDeinterlacePrefs(DWORD *prefs) override;
+        HRESULT WINAPI SetDeinterlacePrefs(DWORD prefs) override;
+        HRESULT WINAPI GetActualDeinterlaceMode(DWORD stream, GUID *mode) override;
+    } deint_{ this };
     struct VmrBmpStub final : IVMRMixerBitmap_r_ {
-        tt::IUnknown *o_; explicit VmrBmpStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI SetAlphaBitmap(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI UpdateAlphaBitmapParameters(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetAlphaBitmapParameters(void *) override { return E_NOTIMPL; }
-    } bmp_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit VmrBmpStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI SetAlphaBitmap(const void *bmp) override;
+        HRESULT WINAPI UpdateAlphaBitmapParameters(const void *bmp) override;
+        HRESULT WINAPI GetAlphaBitmapParameters(void *bmp) override;
+    } bmp_{ this };
     struct VmrMon7Stub final : IVMRMonitorConfig7_r_ {
-        tt::IUnknown *o_; explicit VmrMon7Stub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI SetMonitor(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMonitor(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDefaultMonitor(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDefaultMonitor(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetAvailableMonitors(void *, DWORD, DWORD *) override { return E_NOTIMPL; }
-    } mon7_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit VmrMon7Stub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI SetMonitor(const void *g) override;
+        HRESULT WINAPI GetMonitor(void *g) override;
+        HRESULT WINAPI SetDefaultMonitor(const void *g) override;
+        HRESULT WINAPI GetDefaultMonitor(void *g) override;
+        HRESULT WINAPI GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n) override;
+    } mon7_{ this };
     struct VmrMon9Stub final : IVMRMonitorConfig9_r_ {
-        tt::IUnknown *o_; explicit VmrMon9Stub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI SetMonitor(UINT) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMonitor(UINT *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetDefaultMonitor(UINT) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetDefaultMonitor(UINT *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetAvailableMonitors(void *, DWORD, DWORD *) override { return E_NOTIMPL; }
-    } mon9_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit VmrMon9Stub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI SetMonitor(UINT dev) override;
+        HRESULT WINAPI GetMonitor(UINT *dev) override;
+        HRESULT WINAPI SetDefaultMonitor(UINT dev) override;
+        HRESULT WINAPI GetDefaultMonitor(UINT *dev) override;
+        HRESULT WINAPI GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n) override;
+    } mon9_{ this };
     struct VidAccelStub final : IAMVideoAccelerator_r_ {
         tt::IUnknown *o_; explicit VidAccelStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
@@ -1163,6 +1225,27 @@ public:
         HRESULT WINAPI QueryRenderStatus(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
         HRESULT WINAPI DisplayFrame(DWORD, IMediaSample_ *) override { return E_NOTIMPL; }
     } va_{ static_cast<IBaseFilter_ *>(this) };
+    /* COM state for VMR/Overlay/DDrawVideo/QualProp/PinConnection */
+    ApBox *img_compositor_ = nullptr;
+    ApBox *overlay_notify_ = nullptr;
+    DWORD overlay_interests_ = 0;
+    COLORKEY_r_ overlay_ck_{ 2 /* CK_RGB */, 0, 0x00FF00FFu, 0x00FF00FFu };
+    bool overlay_ck_set_ = false;
+    std::vector<DWORD> overlay_pal_;
+    VMR9ProcAmpControl_r_ procamp_[16]{};
+    DWORD ddv_switches_ = 0xFFu;
+    LONG ddv_scanline_ = -1, ddv_stretch_ = -1, ddv_fs_ = 0;
+    ApBox *ddv_ddraw_ = nullptr;
+    HANDLE eos_notify_event_ = nullptr;
+    int frames_drawn_ = 0, frames_dropped_ = 0;
+    REFERENCE_TIME first_frame_ts_ = 0, last_frame_ts_ = 0;
+    DWORD deint_prefs_ = 1u /* DeinterlacePref_NextBest */;
+    GUID deint_mode_[16]{};
+    VMR9AlphaBitmap_r_ alpha_bmp_{};
+    bool alpha_bmp_set_ = false;
+    UINT mon9_dev_ = 0, mon9_def_ = 0;
+    GUID mon7_guid_ = GUID_NULL_, mon7_def_guid_ = GUID_NULL_;
+    bool mon7_has_guid_ = false, mon7_has_def_ = false;
     bool warned_mt_ = false;
     /* the user closed the window (WM_CLOSE, EC_USERABORT): Receive fails with E_UNEXPECTED until the next start
      * (Win11). Atomic: set on the window's thread, which must not wait for lock_ (a Pause holding it shows the window) */
@@ -1174,6 +1257,9 @@ public:
           kind_(k), mode_(VMRMode_Windowed)
     {
         pthread_mutex_init(&present_lock_, nullptr);
+        for (int i = 0; i < 16; ++i) {
+            procamp_[i] = { sizeof(VMR9ProcAmpControl_r_), 0xFu, 0.0f, 1.0f, 0.0f, 1.0f };
+        }
         notify9_state_ = std::make_shared<Notify9State>();
         notify9_state_->r = this;
         if (kind_ == KIND_VR || kind_ == KIND_VMR7 || kind_ == KIND_VMR9) create_window();
@@ -1230,6 +1316,16 @@ public:
         if (old_p7) old_p7->unpin();
         if (old_a7) old_a7->unpin();
         if (old_dd7) old_dd7->Release();
+        ApBox *old_comp = nullptr, *old_ov = nullptr, *old_ddv = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            old_comp = img_compositor_; img_compositor_ = nullptr;
+            old_ov = overlay_notify_; overlay_notify_ = nullptr;
+            old_ddv = ddv_ddraw_; ddv_ddraw_ = nullptr;
+        }
+        if (old_comp) old_comp->unpin();
+        if (old_ov) old_ov->unpin();
+        if (old_ddv) old_ddv->unpin();
     }
     ~VideoRenderer()
     {
@@ -1243,6 +1339,9 @@ public:
         if (pres7_box_) pres7_box_->unpin();
         if (alloc7_box_) alloc7_box_->unpin();
         if (ddraw7_) ddraw7_->Release();
+        if (img_compositor_) img_compositor_->unpin();
+        if (overlay_notify_) overlay_notify_->unpin();
+        if (ddv_ddraw_) ddv_ddraw_->unpin();
         pthread_mutex_destroy(&present_lock_);
         pthread_mutex_destroy(&frame_lock_);
         pthread_mutex_destroy(&wlock_);
@@ -1624,7 +1723,40 @@ public:
     }
     bool next_time_valid_ = false, frame_time_valid_ = false;
     void show_preroll(IMediaSample_ *) override { output(false); }
-    void render(IMediaSample_ *) override { output(false); }
+    void render(IMediaSample_ *) override
+    {
+        {
+            tt::ScopedLock l(frame_lock_);
+            ++frames_drawn_;
+            REFERENCE_TIME ts = now_100ns();
+            if (!first_frame_ts_) first_frame_ts_ = ts;
+            last_frame_ts_ = ts;
+        }
+        output(false);
+    }
+    HRESULT on_stop() override
+    {
+        {
+            tt::ScopedLock l(frame_lock_);
+            frames_drawn_ = 0;
+            frames_dropped_ = 0;
+            first_frame_ts_ = 0;
+            last_frame_ts_ = 0;
+        }
+        return Renderer::on_stop();
+    }
+    HRESULT end_of_stream(InputPin *pin) override
+    {
+        HRESULT hr = Renderer::end_of_stream(pin);
+        HANDLE ev = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            ev = eos_notify_event_;
+            eos_notify_event_ = nullptr;
+        }
+        if (ev && w32.SetEvent) w32.SetEvent(ev);
+        return hr;
+    }
     bool drop_late() override { return true; }
     void output(bool is_repaint = true)
     {
@@ -2931,6 +3063,26 @@ HRESULT BasicVideoImpl::GetPreferredAspectRatio(LONG *x, LONG *y)
 }
 
 /* ---- IVMRFilterConfig(9) ---- */
+HRESULT FilterConfig::SetImageCompositor(tt::IUnknown *c)
+{
+    if (!c || !tt_probe_com_iface(c)) return E_POINTER;
+    c->AddRef();
+    VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(c);
+    if (!nb) return E_OUTOFMEMORY;
+    VideoRenderer::ApBox *old = nullptr;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (r->connected_()) {
+            old = nb;
+            nb = nullptr;
+        } else {
+            old = r->img_compositor_;
+            r->img_compositor_ = nb;
+        }
+    }
+    if (old) old->unpin();
+    return nb ? S_OK : VFW_E_WRONG_STATE;
+}
 HRESULT FilterConfig::SetNumberOfStreams(DWORD n)
 {
     tt::ScopedLock l(r->lock_);
@@ -3424,6 +3576,121 @@ HRESULT OverlayImpl::GetWindowHandle(HWND *pHwnd)
     *pHwnd = r->hwnd_;
     return r->hwnd_ ? S_OK : E_FAIL;
 }
+HRESULT OverlayImpl::GetPalette(DWORD *n, void **pal)
+{
+    if (!n || !tt_mem_writable(n, sizeof(*n)) || !pal || !tt_mem_writable(pal, sizeof(*pal))) return E_POINTER;
+    *n = 0; *pal = nullptr;
+    std::vector<DWORD> copy;
+    { tt::ScopedLock l(r->frame_lock_); copy = r->overlay_pal_; }
+    if (copy.empty()) return (HRESULT)0x8004023Du /* VFW_E_NO_PALETTE_SET */;
+    void *buf = co_alloc(copy.size() * sizeof(DWORD));
+    if (!buf) return E_OUTOFMEMORY;
+    memcpy(buf, copy.data(), copy.size() * sizeof(DWORD));
+    *n = (DWORD)copy.size();
+    *pal = buf;
+    return S_OK;
+}
+HRESULT OverlayImpl::SetPalette(DWORD n, void *pal)
+{
+    if (n > 256) return E_INVALIDARG;
+    if (n > 0 && (!pal || !tt_mem_readable(pal, (size_t)n * sizeof(DWORD)))) return E_POINTER;
+    std::vector<DWORD> next;
+    if (n > 0) {
+        next.resize(n);
+        memcpy(next.data(), pal, (size_t)n * sizeof(DWORD));
+    }
+    tt::ScopedLock l(r->frame_lock_);
+    r->overlay_pal_.swap(next);
+    return S_OK;
+}
+HRESULT OverlayImpl::GetDefaultColorKey(void *ck)
+{
+    if (!ck || !tt_mem_writable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
+    COLORKEY_r_ def{ 2u /* CK_RGB */, 0, 0x00FF00FFu, 0x00FF00FFu };
+    memcpy(ck, &def, sizeof(def));
+    return S_OK;
+}
+HRESULT OverlayImpl::GetColorKey(void *ck)
+{
+    if (!ck || !tt_mem_writable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
+    tt::ScopedLock l(r->frame_lock_);
+    if (!r->overlay_ck_set_) return (HRESULT)0x8004023Bu /* VFW_E_NO_COLOR_KEY_SET */;
+    memcpy(ck, &r->overlay_ck_, sizeof(COLORKEY_r_));
+    return S_OK;
+}
+HRESULT OverlayImpl::SetColorKey(void *ck)
+{
+    if (!ck || !tt_mem_readable(ck, sizeof(COLORKEY_r_))) return E_POINTER;
+    COLORKEY_r_ in{};
+    memcpy(&in, ck, sizeof(in));
+    if (in.KeyType & ~3u) return E_INVALIDARG;
+    tt::ScopedLock l(r->frame_lock_);
+    r->overlay_ck_ = in;
+    r->overlay_ck_set_ = (in.KeyType != 0);
+    return S_OK;
+}
+HRESULT OverlayImpl::GetClipList(RECT *src, RECT *dst, void **rgn)
+{
+    if (!src || !tt_mem_writable(src, sizeof(RECT)) ||
+        !dst || !tt_mem_writable(dst, sizeof(RECT)) ||
+        !rgn || !tt_mem_writable(rgn, sizeof(*rgn)))
+        return E_POINTER;
+    *rgn = nullptr;
+    RECT s{}, d{};
+    {
+        tt::ScopedLock l(r->frame_lock_);
+        s = r->src_;
+        d = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_;
+    }
+    auto *rd = (RGNDATA_1RECT_r_ *)co_alloc(sizeof(RGNDATA_1RECT_r_));
+    if (!rd) return E_OUTOFMEMORY;
+    rd->dwSize = 32;
+    rd->iType = 1 /* RDH_RECTANGLES */;
+    rd->nCount = 1;
+    rd->nRgnSize = sizeof(RECT);
+    rd->rcBound = d;
+    rd->rc = d;
+    *src = s;
+    *dst = d;
+    *rgn = rd;
+    return S_OK;
+}
+HRESULT OverlayImpl::GetVideoPosition(RECT *src, RECT *dst)
+{
+    if (!src || !tt_mem_writable(src, sizeof(RECT)) || !dst || !tt_mem_writable(dst, sizeof(RECT))) return E_POINTER;
+    tt::ScopedLock l(r->frame_lock_);
+    *src = r->src_;
+    *dst = r->hwnd_ ? r->dest(r->hwnd_) : r->dst_;
+    return S_OK;
+}
+HRESULT OverlayImpl::Advise(tt::IUnknown *notify, DWORD interests)
+{
+    if (!notify || !tt_probe_com_iface(notify)) return E_POINTER;
+    notify->AddRef();
+    VideoRenderer::ApBox *nb = VideoRenderer::ApBox::adopt(notify);
+    if (!nb) return E_OUTOFMEMORY;
+    bool already = false;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (r->overlay_notify_) already = true;
+        else { r->overlay_notify_ = nb; r->overlay_interests_ = interests; }
+    }
+    if (already) { nb->unpin(); return (HRESULT)0x80040201u /* VFW_E_ADVISE_ALREADY_SET */; }
+    return S_OK;
+}
+HRESULT OverlayImpl::Unadvise()
+{
+    VideoRenderer::ApBox *old = nullptr;
+    {
+        tt::ScopedLock l(r->lock_);
+        old = r->overlay_notify_;
+        r->overlay_notify_ = nullptr;
+        r->overlay_interests_ = 0;
+    }
+    if (!old) return VFW_E_NO_ADVISE_SET;
+    old->unpin();
+    return S_OK;
+}
 HRESULT MixerControl9::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
 ULONG MixerControl9::AddRef() { return r->AddRef(); }
 ULONG MixerControl9::Release() { return r->Release(); }
@@ -3490,6 +3757,436 @@ HRESULT MixerControl9::GetMixingPrefs(DWORD *prefs)
     *prefs = r->mix_prefs_;
     return S_OK;
 }
+HRESULT MixerControl9::SetProcAmpControl(DWORD id, void *ctrl)
+{
+    if (!ctrl || !tt_mem_readable(ctrl, sizeof(VMR9ProcAmpControl_r_))) return E_POINTER;
+    VMR9ProcAmpControl_r_ in{};
+    memcpy(&in, ctrl, sizeof(in));
+    if (in.dwSize != sizeof(in)) return E_INVALIDARG;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    if (in.dwFlags & 1u) { if (!(in.Brightness >= -100.0f && in.Brightness <= 100.0f)) return E_INVALIDARG; r->procamp_[id].Brightness = in.Brightness; }
+    if (in.dwFlags & 2u) { if (!(in.Contrast >= 0.0f && in.Contrast <= 2.0f)) return E_INVALIDARG; r->procamp_[id].Contrast = in.Contrast; }
+    if (in.dwFlags & 4u) { if (!(in.Hue >= -180.0f && in.Hue <= 180.0f)) return E_INVALIDARG; r->procamp_[id].Hue = in.Hue; }
+    if (in.dwFlags & 8u) { if (!(in.Saturation >= 0.0f && in.Saturation <= 2.0f)) return E_INVALIDARG; r->procamp_[id].Saturation = in.Saturation; }
+    r->procamp_[id].dwFlags |= (in.dwFlags & 0xFu);
+    return S_OK;
+}
+HRESULT MixerControl9::GetProcAmpControl(DWORD id, void *ctrl)
+{
+    if (!ctrl || !tt_mem_writable(ctrl, sizeof(VMR9ProcAmpControl_r_))) return E_POINTER;
+    DWORD sz = 0;
+    memcpy(&sz, ctrl, sizeof(sz));
+    if (sz != sizeof(VMR9ProcAmpControl_r_)) return E_INVALIDARG;
+    tt::ScopedLock l(r->lock_);
+    if (id >= r->streams_) return E_INVALIDARG;
+    memcpy(ctrl, &r->procamp_[id], sizeof(VMR9ProcAmpControl_r_));
+    return S_OK;
+}
+HRESULT MixerControl9::GetProcAmpControlRange(DWORD id, void *rng)
+{
+    if (!rng || !tt_mem_writable(rng, sizeof(VMR9ProcAmpControlRange_r_))) return E_POINTER;
+    VMR9ProcAmpControlRange_r_ in{};
+    memcpy(&in, rng, sizeof(in));
+    if (in.dwSize != sizeof(in)) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(r->lock_);
+        if (id >= r->streams_) return E_INVALIDARG;
+    }
+    switch (in.dwProperty) {
+    case 1u: in.MinValue = -100.0f; in.MaxValue = 100.0f; in.DefaultValue = 0.0f; in.StepSize = 1.0f; break;
+    case 2u: in.MinValue = 0.0f;    in.MaxValue = 2.0f;   in.DefaultValue = 1.0f; in.StepSize = 0.01f; break;
+    case 4u: in.MinValue = -180.0f; in.MaxValue = 180.0f; in.DefaultValue = 0.0f; in.StepSize = 1.0f; break;
+    case 8u: in.MinValue = 0.0f;    in.MaxValue = 2.0f;   in.DefaultValue = 1.0f; in.StepSize = 0.01f; break;
+    default: return E_INVALIDARG;
+    }
+    memcpy(rng, &in, sizeof(in));
+    return S_OK;
+}
+
+/* ---- IDirectDrawVideo / IQualProp / IPinConnection / VMR Deint, Bitmap, MonitorConfig ---- */
+HRESULT VideoRenderer::DDrawVideoStub::GetSwitches(DWORD *sw)
+{
+    if (!sw || !tt_mem_writable(sw, sizeof(*sw))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *sw = r_->ddv_switches_;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::SetSwitches(DWORD sw)
+{
+    if (sw & ~0xFFu) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->ddv_switches_ = sw;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::GetCaps(void *caps)
+{
+    if (!caps || !tt_mem_readable(caps, sizeof(DWORD))) return E_POINTER;
+    DWORD sz = 0;
+    memcpy(&sz, caps, sizeof(sz));
+    if (sz < 16 || sz > 1024 || !tt_mem_writable(caps, sz)) return E_INVALIDARG;
+    memset(caps, 0, sz);
+    memcpy(caps, &sz, sizeof(sz));
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::GetEmulatedCaps(void *caps) { return GetCaps(caps); }
+HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceDesc(void *sd)
+{
+    if (!sd || !tt_mem_readable(sd, sizeof(DWORD))) return E_POINTER;
+    DWORD sz = 0;
+    memcpy(&sz, sd, sizeof(sz));
+    if (sz < 108 || sz > 256 || !tt_mem_writable(sd, sz)) return E_INVALIDARG;
+    LONG w = 0, h = 0;
+    { tt::ScopedLock l(r_->frame_lock_); w = r_->w_; h = r_->h_; }
+    if (!r_->connected_() || w <= 0 || h <= 0) return VFW_E_NOT_CONNECTED;
+    memset(sd, 0, sz);
+    DWORD hdr[4] = { sz, 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */, (DWORD)h, (DWORD)w };
+    memcpy(sd, hdr, sizeof(hdr));
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::GetFourCCCodes(DWORD *cnt, DWORD *codes)
+{
+    if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
+    static const DWORD kFourCC[] = { 0x32595559u /* YUY2 */, 0x32315659u /* YV12 */ };
+    if (!codes) { *cnt = 2; return S_OK; }
+    DWORD n = *cnt < 2 ? *cnt : 2;
+    if (n > 0 && !tt_mem_writable(codes, (size_t)n * sizeof(DWORD))) return E_POINTER;
+    for (DWORD i = 0; i < n; ++i) codes[i] = kFourCC[i];
+    *cnt = n;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::SetDirectDraw(void *dd)
+{
+    auto *u = static_cast<tt::IUnknown *>(dd);
+    if (u && !tt_probe_com_iface(u)) return E_POINTER;
+    VideoRenderer::ApBox *nb = nullptr;
+    if (u) {
+        u->AddRef();
+        nb = VideoRenderer::ApBox::adopt(u);
+        if (!nb) return E_OUTOFMEMORY;
+    }
+    VideoRenderer::ApBox *old = nullptr;
+    { tt::ScopedLock l(r_->lock_); old = r_->ddv_ddraw_; r_->ddv_ddraw_ = nb; }
+    if (old) old->unpin();
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::GetDirectDraw(void **dd)
+{
+    if (!dd || !tt_mem_writable(dd, sizeof(*dd))) return E_POINTER;
+    *dd = nullptr;
+    VideoRenderer::ApBox *b = nullptr;
+    { tt::ScopedLock l(r_->lock_); b = r_->ddv_ddraw_; if (b) b->pin(); }
+    if (!b) return S_FALSE;
+    b->p->AddRef();
+    *dd = b->p;
+    b->unpin();
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::GetSurfaceType(DWORD *st)
+{
+    if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+    *st = r_->connected_() ? 0x04u /* AMDDS_RGBOFF */ : 0u;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::SetDefault()
+{
+    tt::ScopedLock l(r_->lock_);
+    r_->ddv_switches_ = 0xFFu;
+    r_->ddv_scanline_ = -1;
+    r_->ddv_stretch_ = -1;
+    r_->ddv_fs_ = 0;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::UseScanLine(LONG v)
+{
+    if (v != 0 && v != -1) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->ddv_scanline_ = v;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::CanUseScanLine(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *v = r_->ddv_scanline_;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::UseOverlayStretch(LONG v)
+{
+    if (v != 0 && v != -1) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->ddv_stretch_ = v;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::CanUseOverlayStretch(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *v = r_->ddv_stretch_;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::UseWhenFullScreen(LONG v)
+{
+    if (v != 0 && v != -1) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->ddv_fs_ = v;
+    return S_OK;
+}
+HRESULT VideoRenderer::DDrawVideoStub::WillUseFullScreen(LONG *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *v = r_->ddv_fs_;
+    return S_OK;
+}
+
+HRESULT VideoRenderer::QualPropStub::get_FramesDroppedInRenderer(int *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->frame_lock_);
+    *v = r_->frames_dropped_;
+    return S_OK;
+}
+HRESULT VideoRenderer::QualPropStub::get_FramesDrawn(int *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->frame_lock_);
+    *v = r_->frames_drawn_;
+    return S_OK;
+}
+HRESULT VideoRenderer::QualPropStub::get_AvgFrameRate(int *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
+    tt::ScopedLock l(r_->frame_lock_);
+    REFERENCE_TIME dt = r_->last_frame_ts_ - r_->first_frame_ts_;
+    if (r_->frames_drawn_ > 1 && dt > 0)
+        *v = (int)(((int64_t)(r_->frames_drawn_ - 1) * 1000000000LL) / dt); /* 100x fps */
+    else
+        *v = 0;
+    return S_OK;
+}
+HRESULT VideoRenderer::QualPropStub::get_Jitter(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
+HRESULT VideoRenderer::QualPropStub::get_AvgSyncOffset(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
+HRESULT VideoRenderer::QualPropStub::get_DevSyncOffset(int *v) { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0; return S_OK; }
+
+HRESULT VideoRenderer::PinConnStub::DynamicQueryAccept(const AM_MEDIA_TYPE *mt)
+{
+    if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+    return r_->accept(mt) == S_OK ? S_OK : VFW_E_TYPE_NOT_ACCEPTED;
+}
+HRESULT VideoRenderer::PinConnStub::NotifyEndOfStream(HANDLE ev)
+{
+    tt::ScopedLock l(r_->lock_);
+    r_->eos_notify_event_ = ev;
+    return S_OK;
+}
+HRESULT VideoRenderer::PinConnStub::DynamicDisconnect()
+{
+    return r_->in_ ? r_->in_->Disconnect() : E_FAIL;
+}
+
+HRESULT VideoRenderer::VmrDeintStub::GetNumberOfDeinterlaceModes(void *desc, DWORD *num, GUID *modes)
+{
+    if (!desc || !tt_mem_readable(desc, sizeof(DWORD)) || !num || !tt_mem_writable(num, sizeof(*num))) return E_POINTER;
+    (void)modes;
+    *num = 0;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceModeCaps(GUID *mode, void *desc, void *caps)
+{
+    if (!mode || !tt_mem_readable(mode, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(DWORD)) ||
+        !caps || !tt_mem_writable(caps, sizeof(VMRDeinterlaceCaps_r_)))
+        return E_POINTER;
+    DWORD sz = 0;
+    memcpy(&sz, caps, sizeof(sz));
+    if (sz != sizeof(VMRDeinterlaceCaps_r_)) return E_INVALIDARG;
+    VMRDeinterlaceCaps_r_ out{ sizeof(VMRDeinterlaceCaps_r_), 0, 0, 0, 1u /* BOBLineReplicate */ };
+    memcpy(caps, &out, sizeof(out));
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::GetDeinterlaceMode(DWORD stream, GUID *mode)
+{
+    if (!mode || !tt_mem_writable(mode, sizeof(GUID))) return E_POINTER;
+    if (stream >= 16) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    *mode = r_->deint_mode_[stream];
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::SetDeinterlaceMode(DWORD stream, GUID *mode)
+{
+    if (mode && !tt_mem_readable(mode, sizeof(GUID))) return E_POINTER;
+    if (stream != 0xFFFFFFFFu && stream >= 16) return E_INVALIDARG;
+    GUID g = mode ? *mode : GUID_NULL_;
+    tt::ScopedLock l(r_->lock_);
+    if (stream == 0xFFFFFFFFu) {
+        for (int i = 0; i < 16; ++i) r_->deint_mode_[i] = g;
+    } else {
+        r_->deint_mode_[stream] = g;
+    }
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::GetDeinterlacePrefs(DWORD *prefs)
+{
+    if (!prefs || !tt_mem_writable(prefs, sizeof(*prefs))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *prefs = r_->deint_prefs_;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::SetDeinterlacePrefs(DWORD prefs)
+{
+    if (prefs == 0 || (prefs & ~0xFu)) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->deint_prefs_ = prefs;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrDeintStub::GetActualDeinterlaceMode(DWORD stream, GUID *mode)
+{
+    return GetDeinterlaceMode(stream, mode);
+}
+
+HRESULT VideoRenderer::VmrBmpStub::SetAlphaBitmap(const void *bmp)
+{
+    size_t sz = (r_->kind_ == KIND_VMR9) ? sizeof(VMR9AlphaBitmap_r_) : sizeof(VMRAlphaBitmap_r_);
+    if (!bmp || !tt_mem_readable(bmp, sz)) return E_POINTER;
+    VMR9AlphaBitmap_r_ in{};
+    memcpy(&in, bmp, sz);
+    if (!(in.fAlpha >= 0.0f && in.fAlpha <= 1.0f)) return E_INVALIDARG;
+    tt::ScopedLock l(r_->frame_lock_);
+    r_->alpha_bmp_ = in;
+    r_->alpha_bmp_set_ = ((in.dwFlags & 1u /* VMRBitmap_Disable */) == 0);
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrBmpStub::UpdateAlphaBitmapParameters(const void *bmp)
+{
+    return SetAlphaBitmap(bmp);
+}
+HRESULT VideoRenderer::VmrBmpStub::GetAlphaBitmapParameters(void *bmp)
+{
+    size_t sz = (r_->kind_ == KIND_VMR9) ? sizeof(VMR9AlphaBitmap_r_) : sizeof(VMRAlphaBitmap_r_);
+    if (!bmp || !tt_mem_writable(bmp, sz)) return E_POINTER;
+    tt::ScopedLock l(r_->frame_lock_);
+    memcpy(bmp, &r_->alpha_bmp_, sz);
+    return S_OK;
+}
+
+HRESULT VideoRenderer::VmrMon7Stub::SetMonitor(const void *g)
+{
+    if (!g || !tt_mem_readable(g, sizeof(VMRGUID_r_))) return E_POINTER;
+    VMRGUID_r_ in{};
+    memcpy(&in, g, sizeof(in));
+    GUID val = GUID_NULL_;
+    bool has = false;
+    if (in.pGUID) {
+        if (!tt_mem_readable(in.pGUID, sizeof(GUID))) return E_POINTER;
+        memcpy(&val, in.pGUID, sizeof(GUID));
+        has = true;
+    }
+    tt::ScopedLock l(r_->lock_);
+    r_->mon7_guid_ = val;
+    r_->mon7_has_guid_ = has;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon7Stub::GetMonitor(void *g)
+{
+    if (!g || !tt_mem_writable(g, sizeof(VMRGUID_r_))) return E_POINTER;
+    VMRGUID_r_ out{};
+    {
+        tt::ScopedLock l(r_->lock_);
+        out.GUID_ = r_->mon7_guid_;
+        out.pGUID = r_->mon7_has_guid_ ? &static_cast<VMRGUID_r_ *>(g)->GUID_ : nullptr;
+    }
+    memcpy(g, &out, sizeof(out));
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon7Stub::SetDefaultMonitor(const void *g)
+{
+    if (!g || !tt_mem_readable(g, sizeof(VMRGUID_r_))) return E_POINTER;
+    VMRGUID_r_ in{};
+    memcpy(&in, g, sizeof(in));
+    GUID val = GUID_NULL_;
+    bool has = false;
+    if (in.pGUID) {
+        if (!tt_mem_readable(in.pGUID, sizeof(GUID))) return E_POINTER;
+        memcpy(&val, in.pGUID, sizeof(GUID));
+        has = true;
+    }
+    tt::ScopedLock l(r_->lock_);
+    r_->mon7_def_guid_ = val;
+    r_->mon7_has_def_ = has;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon7Stub::GetDefaultMonitor(void *g)
+{
+    if (!g || !tt_mem_writable(g, sizeof(VMRGUID_r_))) return E_POINTER;
+    VMRGUID_r_ out{};
+    {
+        tt::ScopedLock l(r_->lock_);
+        out.GUID_ = r_->mon7_def_guid_;
+        out.pGUID = r_->mon7_has_def_ ? &static_cast<VMRGUID_r_ *>(g)->GUID_ : nullptr;
+    }
+    memcpy(g, &out, sizeof(out));
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon7Stub::GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n)
+{
+    if (!out_n || !tt_mem_writable(out_n, sizeof(*out_n))) return E_POINTER;
+    if (!info) { *out_n = 1; return S_OK; }
+    if (max_n == 0) { *out_n = 0; return E_INVALIDARG; }
+    if (!tt_mem_writable(info, sizeof(VMRMONITORINFO_r_))) return E_POINTER;
+    VMRMONITORINFO_r_ mi{};
+    mi.rcMonitor = { 0, 0, 1920, 1080 };
+    mi.dwFlags = 1 /* MONITORINFOF_PRIMARY */;
+    wcopy(mi.szDevice, 32, DSW("\\\\.\\DISPLAY1"));
+    wcopy(mi.szDescription, 256, DSW("Primary Display Driver"));
+    memcpy(info, &mi, sizeof(mi));
+    *out_n = 1;
+    return S_OK;
+}
+
+HRESULT VideoRenderer::VmrMon9Stub::SetMonitor(UINT dev)
+{
+    if (dev != 0) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->mon9_dev_ = dev;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon9Stub::GetMonitor(UINT *dev)
+{
+    if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *dev = r_->mon9_dev_;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon9Stub::SetDefaultMonitor(UINT dev)
+{
+    if (dev != 0) return E_INVALIDARG;
+    tt::ScopedLock l(r_->lock_);
+    r_->mon9_def_ = dev;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon9Stub::GetDefaultMonitor(UINT *dev)
+{
+    if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
+    tt::ScopedLock l(r_->lock_);
+    *dev = r_->mon9_def_;
+    return S_OK;
+}
+HRESULT VideoRenderer::VmrMon9Stub::GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n)
+{
+    if (!out_n || !tt_mem_writable(out_n, sizeof(*out_n))) return E_POINTER;
+    if (!info) { *out_n = 1; return S_OK; }
+    if (max_n == 0) { *out_n = 0; return E_INVALIDARG; }
+    if (!tt_mem_writable(info, sizeof(VMR9MonitorInfo_r_))) return E_POINTER;
+    VMR9MonitorInfo_r_ mi{};
+    mi.uDevID = 0;
+    mi.rcMonitor = { 0, 0, 1920, 1080 };
+    mi.dwFlags = 1 /* MONITORINFOF_PRIMARY */;
+    wcopy(mi.szDevice, 32, DSW("\\\\.\\DISPLAY1"));
+    wcopy(mi.szDescription, 512, DSW("Primary Display Driver"));
+    memcpy(info, &mi, sizeof(mi));
+    *out_n = 1;
+    return S_OK;
+}
 
 /* ================================================================== audio renderers */
 
@@ -3536,51 +4233,307 @@ public:
         HRESULT WINAPI Load(void *, void *) override { return S_OK; }
         HRESULT WINAPI Save(void *, BOOL, BOOL) override { return S_OK; }
     };
+    struct D3DVECTOR_r_ { float x, y, z; };
+    struct DS3DBUFFER_r_ {
+        DWORD dwSize;
+        D3DVECTOR_r_ vPosition;
+        D3DVECTOR_r_ vVelocity;
+        DWORD dwInsideConeAngle;
+        DWORD dwOutsideConeAngle;
+        D3DVECTOR_r_ vConeOrientation;
+        LONG lConeOutsideVolume;
+        float flMinDistance;
+        float flMaxDistance;
+        DWORD dwMode;
+    };
+    static_assert(sizeof(DS3DBUFFER_r_) == 64);
+
     struct AudioRefClockTearOff final : IReferenceClock_ {
         AudioRenderer *r_;
         explicit AudioRefClockTearOff(AudioRenderer *r) : r_(r) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return r_->AddRef(); }
         ULONG WINAPI Release() override { return r_->Release(); }
-        HRESULT WINAPI GetTime(REFERENCE_TIME *t) override { if (!t) return E_POINTER; *t = now_100ns(); return S_OK; }
-        HRESULT WINAPI AdviseTime(REFERENCE_TIME, REFERENCE_TIME, HANDLE, DWORD_PTR *c) override { if (c) *c = 0; return E_NOTIMPL; }
-        HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME, REFERENCE_TIME, HANDLE, DWORD_PTR *c) override { if (c) *c = 0; return E_NOTIMPL; }
-        HRESULT WINAPI Unadvise(DWORD_PTR) override { return S_OK; }
+        IReferenceClock_ *ensure_sys_clock()
+        {
+            IReferenceClock_ *sc = __atomic_load_n(&r_->sys_clk_, __ATOMIC_ACQUIRE);
+            if (!sc) {
+                IReferenceClock_ *created = nullptr;
+                if (create_system_clock(IID_IReferenceClock, (void **)&created) < 0 || !created) return nullptr;
+                IReferenceClock_ *exp = nullptr;
+                if (!__atomic_compare_exchange_n(&r_->sys_clk_, &exp, created, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    created->Release();
+                    sc = exp;
+                } else {
+                    sc = created;
+                }
+            }
+            if (sc) sc->AddRef();
+            return sc;
+        }
+        HRESULT WINAPI GetTime(REFERENCE_TIME *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = now_100ns(); return S_OK; }
+        HRESULT WINAPI AdviseTime(REFERENCE_TIME base, REFERENCE_TIME off, HANDLE ev, DWORD_PTR *c) override
+        {
+            if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+            *c = 0;
+            IReferenceClock_ *sc = ensure_sys_clock();
+            if (!sc) return E_OUTOFMEMORY;
+            HRESULT hr = sc->AdviseTime(base, off, ev, c);
+            sc->Release();
+            return hr;
+        }
+        HRESULT WINAPI AdvisePeriodic(REFERENCE_TIME start, REFERENCE_TIME period, HANDLE sem, DWORD_PTR *c) override
+        {
+            if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+            *c = 0;
+            IReferenceClock_ *sc = ensure_sys_clock();
+            if (!sc) return E_OUTOFMEMORY;
+            HRESULT hr = sc->AdvisePeriodic(start, period, sem, c);
+            sc->Release();
+            return hr;
+        }
+        HRESULT WINAPI Unadvise(DWORD_PTR cookie) override
+        {
+            IReferenceClock_ *sc = __atomic_load_n(&r_->sys_clk_, __ATOMIC_ACQUIRE);
+            if (!sc) return S_FALSE;
+            sc->AddRef();
+            HRESULT hr = sc->Unadvise(cookie);
+            sc->Release();
+            return hr;
+        }
     };
     struct AmDSoundStub final : IAMDirectSound_r_ {
         AudioRenderer *r_; explicit AmDSoundStub(AudioRenderer *r) : r_(r) {}
         DS_DELEGATE_UNKNOWN(r_)
-        HRESULT WINAPI GetDirectSoundInterface(void **) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetPrimaryBufferInterface(void **) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetSecondaryBufferInterface(void **) override { return E_NOTIMPL; }
-        HRESULT WINAPI ReleaseDirectSoundInterface(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI ReleasePrimaryBufferInterface(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI ReleaseSecondaryBufferInterface(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetFocusWindow(HWND, BOOL) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetFocusWindow(HWND *, BOOL *) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetDirectSoundInterface(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+            *pp = nullptr;
+            IDirectSound_ *ds = nullptr;
+            {
+                tt::ScopedLock l(r_->dev_lock_);
+                ds = r_->ds_;
+                if (ds) __atomic_add_fetch(&r_->ds_inflight_, 1, __ATOMIC_ACQ_REL);
+            }
+            if (!ds) return VFW_E_NOT_CONNECTED;
+            ds->AddRef();
+            __atomic_sub_fetch(&r_->ds_inflight_, 1, __ATOMIC_RELEASE);
+            *pp = ds;
+            return S_OK;
+        }
+        HRESULT WINAPI GetPrimaryBufferInterface(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+            *pp = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetSecondaryBufferInterface(void **pp) override
+        {
+            if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+            *pp = nullptr;
+            IDirectSoundBuffer_ *buf = nullptr;
+            {
+                tt::ScopedLock l(r_->dev_lock_);
+                buf = r_->buf_;
+                if (buf) __atomic_add_fetch(&r_->ds_inflight_, 1, __ATOMIC_ACQ_REL);
+            }
+            if (!buf) return VFW_E_NOT_CONNECTED;
+            buf->AddRef();
+            __atomic_sub_fetch(&r_->ds_inflight_, 1, __ATOMIC_RELEASE);
+            *pp = buf;
+            return S_OK;
+        }
+        HRESULT WINAPI ReleaseDirectSoundInterface(void *p) override
+        {
+            if (!p || !tt_probe_com_iface(p)) return E_POINTER;
+            static_cast<tt::IUnknown *>(p)->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI ReleasePrimaryBufferInterface(void *p) override
+        {
+            if (!p || !tt_probe_com_iface(p)) return E_POINTER;
+            static_cast<tt::IUnknown *>(p)->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI ReleaseSecondaryBufferInterface(void *p) override
+        {
+            if (!p || !tt_probe_com_iface(p)) return E_POINTER;
+            static_cast<tt::IUnknown *>(p)->Release();
+            return S_OK;
+        }
+        HRESULT WINAPI SetFocusWindow(HWND hwnd, BOOL global) override
+        {
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->focus_hwnd_ = hwnd;
+            r_->focus_global_ = global ? TRUE : FALSE;
+            return S_OK;
+        }
+        HRESULT WINAPI GetFocusWindow(HWND *hwnd, BOOL *global) override
+        {
+            if (hwnd && !tt_mem_writable(hwnd, sizeof(*hwnd))) return E_POINTER;
+            if (global && !tt_mem_writable(global, sizeof(*global))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            if (hwnd) *hwnd = r_->focus_hwnd_;
+            if (global) *global = r_->focus_global_;
+            return S_OK;
+        }
     };
     struct DS3DBufStub final : IDirectSound3DBuffer_r_ {
         AudioRenderer *r_; explicit DS3DBufStub(AudioRenderer *r) : r_(r) {}
         DS_DELEGATE_UNKNOWN(r_)
-        HRESULT WINAPI GetAllParameters(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetConeAngles(DWORD *, DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetConeOrientation(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetConeOutsideVolume(LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMaxDistance(float *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMinDistance(float *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetMode(DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetPosition(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetVelocity(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetAllParameters(const void *, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetConeAngles(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetConeOrientation(float, float, float, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetConeOutsideVolume(LONG, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetMaxDistance(float, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetMinDistance(float, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetMode(DWORD, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetPosition(float, float, float, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI SetVelocity(float, float, float, DWORD) override { return E_NOTIMPL; }
+        static bool valid_vec(float x, float y, float z) { return x == x && y == y && z == z; }
+        HRESULT WINAPI GetAllParameters(void *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(DS3DBUFFER_r_))) return E_POINTER;
+            DWORD sz = 0;
+            memcpy(&sz, p, sizeof(sz));
+            if (sz != sizeof(DS3DBUFFER_r_)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            memcpy(p, &r_->ds3d_params_, sizeof(DS3DBUFFER_r_));
+            return S_OK;
+        }
+        HRESULT WINAPI GetConeAngles(DWORD *in_a, DWORD *out_a) override
+        {
+            if ((in_a && !tt_mem_writable(in_a, sizeof(*in_a))) || (out_a && !tt_mem_writable(out_a, sizeof(*out_a)))) return E_POINTER;
+            if (!in_a && !out_a) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            if (in_a) *in_a = r_->ds3d_params_.dwInsideConeAngle;
+            if (out_a) *out_a = r_->ds3d_params_.dwOutsideConeAngle;
+            return S_OK;
+        }
+        HRESULT WINAPI GetConeOrientation(void *v) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            memcpy(v, &r_->ds3d_params_.vConeOrientation, sizeof(D3DVECTOR_r_));
+            return S_OK;
+        }
+        HRESULT WINAPI GetConeOutsideVolume(LONG *vol) override
+        {
+            if (!vol || !tt_mem_writable(vol, sizeof(*vol))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            *vol = r_->ds3d_params_.lConeOutsideVolume;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMaxDistance(float *d) override
+        {
+            if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            *d = r_->ds3d_params_.flMaxDistance;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMinDistance(float *d) override
+        {
+            if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            *d = r_->ds3d_params_.flMinDistance;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMode(DWORD *m) override
+        {
+            if (!m || !tt_mem_writable(m, sizeof(*m))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            *m = r_->ds3d_params_.dwMode;
+            return S_OK;
+        }
+        HRESULT WINAPI GetPosition(void *v) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            memcpy(v, &r_->ds3d_params_.vPosition, sizeof(D3DVECTOR_r_));
+            return S_OK;
+        }
+        HRESULT WINAPI GetVelocity(void *v) override
+        {
+            if (!v || !tt_mem_writable(v, sizeof(D3DVECTOR_r_))) return E_POINTER;
+            tt::ScopedLock l(r_->dev_lock_);
+            memcpy(v, &r_->ds3d_params_.vVelocity, sizeof(D3DVECTOR_r_));
+            return S_OK;
+        }
+        HRESULT WINAPI SetAllParameters(const void *p, DWORD apply) override
+        {
+            if (!p || !tt_mem_readable(p, sizeof(DS3DBUFFER_r_))) return E_POINTER;
+            if (apply > 1u) return E_INVALIDARG;
+            DS3DBUFFER_r_ in{};
+            memcpy(&in, p, sizeof(in));
+            if (in.dwSize != sizeof(in) || in.dwMode > 2u ||
+                in.dwInsideConeAngle > 360u || in.dwOutsideConeAngle > 360u || in.dwInsideConeAngle > in.dwOutsideConeAngle ||
+                in.lConeOutsideVolume < -10000 || in.lConeOutsideVolume > 0 ||
+                !(in.flMinDistance > 0.0f) || !(in.flMaxDistance > 0.0f) || in.flMinDistance > in.flMaxDistance ||
+                !valid_vec(in.vPosition.x, in.vPosition.y, in.vPosition.z) ||
+                !valid_vec(in.vVelocity.x, in.vVelocity.y, in.vVelocity.z) ||
+                !valid_vec(in.vConeOrientation.x, in.vConeOrientation.y, in.vConeOrientation.z) ||
+                (in.vConeOrientation.x == 0.0f && in.vConeOrientation.y == 0.0f && in.vConeOrientation.z == 0.0f))
+                return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_ = in;
+            return S_OK;
+        }
+        HRESULT WINAPI SetConeAngles(DWORD in_a, DWORD out_a, DWORD apply) override
+        {
+            if (apply > 1u || in_a > 360u || out_a > 360u || in_a > out_a) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.dwInsideConeAngle = in_a;
+            r_->ds3d_params_.dwOutsideConeAngle = out_a;
+            return S_OK;
+        }
+        HRESULT WINAPI SetConeOrientation(float x, float y, float z, DWORD apply) override
+        {
+            if (apply > 1u || !valid_vec(x, y, z) || (x == 0.0f && y == 0.0f && z == 0.0f)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.vConeOrientation = { x, y, z };
+            return S_OK;
+        }
+        HRESULT WINAPI SetConeOutsideVolume(LONG vol, DWORD apply) override
+        {
+            if (apply > 1u || vol < -10000 || vol > 0) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.lConeOutsideVolume = vol;
+            return S_OK;
+        }
+        HRESULT WINAPI SetMaxDistance(float d, DWORD apply) override
+        {
+            if (apply > 1u || !(d > 0.0f)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            if (d < r_->ds3d_params_.flMinDistance) return E_INVALIDARG;
+            r_->ds3d_params_.flMaxDistance = d;
+            return S_OK;
+        }
+        HRESULT WINAPI SetMinDistance(float d, DWORD apply) override
+        {
+            if (apply > 1u || !(d > 0.0f)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            if (d > r_->ds3d_params_.flMaxDistance) return E_INVALIDARG;
+            r_->ds3d_params_.flMinDistance = d;
+            return S_OK;
+        }
+        HRESULT WINAPI SetMode(DWORD m, DWORD apply) override
+        {
+            if (apply > 1u || m > 2u) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.dwMode = m;
+            return S_OK;
+        }
+        HRESULT WINAPI SetPosition(float x, float y, float z, DWORD apply) override
+        {
+            if (apply > 1u || !valid_vec(x, y, z)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.vPosition = { x, y, z };
+            return S_OK;
+        }
+        HRESULT WINAPI SetVelocity(float x, float y, float z, DWORD apply) override
+        {
+            if (apply > 1u || !valid_vec(x, y, z)) return E_INVALIDARG;
+            tt::ScopedLock l(r_->dev_lock_);
+            r_->ds3d_params_.vVelocity = { x, y, z };
+            return S_OK;
+        }
     };
+    IReferenceClock_ *sys_clk_ = nullptr;
+    uint32_t ds_inflight_ = 0;
+    HWND focus_hwnd_ = nullptr;
+    BOOL focus_global_ = TRUE;
+    DS3DBUFFER_r_ ds3d_params_{ sizeof(DS3DBUFFER_r_), {0,0,0}, {0,0,0}, 360, 360, {0,0,1.0f}, 0, 1.0f, 1e9f, 0 };
     bool dsound_;
     BasicAudioImpl ba_{ this };
     PersistPropBagTearOff ppb_{ this };
@@ -3607,7 +4560,7 @@ public:
     std::deque<WAVEHDR_ *> hdrs_;
     LONGLONG queued_ = 0;
     AudioRenderer(const GUID &clsid, bool ds) : Renderer(clsid, DSW("Audio Input pin (rendered)")), dsound_(ds) {}
-    ~AudioRenderer() { close(); pthread_mutex_destroy(&dev_lock_); }
+    ~AudioRenderer() { close(); if (sys_clk_) { sys_clk_->Release(); sys_clk_ = nullptr; } pthread_mutex_destroy(&dev_lock_); }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IBasicAudio) { AddRef(); *out = static_cast<IBasicAudio_ *>(&ba_); return S_OK; }
@@ -3689,6 +4642,9 @@ public:
             if (buf_) { buf_->Stop(); old_buf = buf_; buf_ = nullptr; }
             old_ds = ds_; ds_ = nullptr;
             if (wo_) { mm_.waveOutReset(wo_); reclaim(true); mm_.waveOutClose(wo_); wo_ = nullptr; }
+        }
+        if (old_buf || old_ds) {
+            while (__atomic_load_n(&ds_inflight_, __ATOMIC_ACQUIRE) > 0) sched_yield();
         }
         if (old_buf) old_buf->Release();
         if (old_ds) old_ds->Release();

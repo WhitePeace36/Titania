@@ -599,20 +599,66 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(*pc))) *pc = 0; return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *pb) override { if (pb && tt_mem_writable(pb, sizeof(*pb))) *pb = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; *p = 0; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT cNames, MEMBERID *ids) override
+    {
+        if (!names || !ids) return E_POINTER;
+        if (cNames == 0) return E_INVALIDARG;
+        if (cNames > SIZE_MAX / sizeof(*ids) || !tt_mem_writable(ids, (size_t)cNames * sizeof(*ids))) return E_POINTER;
+        for (UINT i = 0; i < cNames; ++i) ids[i] = -1 /* DISPID_UNKNOWN */;
+        return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */;
+    }
+    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */; }
+    HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *name, BSTR *doc, DWORD *help_ctx, BSTR *help_file) override
+    {
+        if (name && !tt_mem_writable(name, sizeof(*name))) return E_POINTER;
+        if (doc && !tt_mem_writable(doc, sizeof(*doc))) return E_POINTER;
+        if (help_ctx && !tt_mem_writable(help_ctx, sizeof(*help_ctx))) return E_POINTER;
+        if (help_file && !tt_mem_writable(help_file, sizeof(*help_file))) return E_POINTER;
+        if (name) *name = nullptr;
+        if (doc) *doc = nullptr;
+        if (help_ctx) *help_ctx = 0;
+        if (help_file) *help_file = nullptr;
+        if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
+        if (name) {
+            const WCHAR *nm = DSW("IDispatch");
+            if (iid_ == IID_IMediaControl) nm = DSW("IMediaControl");
+            else if (iid_ == IID_IMediaEvent || iid_ == IID_IMediaEventEx) nm = DSW("IMediaEvent");
+            else if (iid_ == IID_IMediaPosition) nm = DSW("IMediaPosition");
+            else if (iid_ == IID_IBasicAudio) nm = DSW("IBasicAudio");
+            else if (iid_ == IID_IBasicVideo || iid_ == IID_IBasicVideo2) nm = DSW("IBasicVideo");
+            else if (iid_ == IID_IVideoWindow) nm = DSW("IVideoWindow");
+            *name = tt_SysAllocString(nm);
+            if (!*name) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *dll, BSTR *nm, WORD *ord) override
+    {
+        if (dll && tt_mem_writable(dll, sizeof(*dll))) *dll = nullptr;
+        if (nm && tt_mem_writable(nm, sizeof(*nm))) *nm = nullptr;
+        if (ord && tt_mem_writable(ord, sizeof(*ord))) *ord = 0;
+        return (HRESULT)0x800288BDu /* TYPE_E_BADMODULEKIND */;
+    }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x800288BDu; }
+    HRESULT WINAPI GetMops(MEMBERID memid, BSTR *pb) override
+    {
+        if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
+        *pb = nullptr;
+        return memid == -1 ? E_NOTIMPL : (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *idx) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        if (idx && tt_mem_writable(idx, sizeof(*idx))) *idx = 0;
+        return E_NOTIMPL;
+    }
     void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
     void WINAPI ReleaseVarDesc(VARDESC *) override {}

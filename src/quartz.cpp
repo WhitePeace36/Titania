@@ -20,6 +20,8 @@
  */
 #include "dshow.h"
 #include "com_server.h"
+#include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/unwind_lock.h"
 #include <optional>
@@ -33,6 +35,11 @@ TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa
 TT_GUID(IID_IGraphVersion_,   0x56a868ab, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IVideoFrameStep_, 0xe46a9787, 0x2b71, 0x444d, 0xa4, 0xb5, 0x1f, 0xab, 0x7b, 0x70, 0x8d, 0x6a);
 TT_GUID(IID_IGraphConfig_,    0x03a1eb8e, 0x32bf, 0x4245, 0x85, 0x02, 0x11, 0x4d, 0x08, 0xa9, 0xcb, 0x88);
+TT_GUID(IID_IGraphConfigCallback_, 0xade0fd60, 0xd19d, 0x11d2, 0xab, 0xf6, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75);
+TT_GUID(IID_IPinConnection_q, 0x4a9a62d3, 0x27d4, 0x403d, 0x91, 0xe9, 0x89, 0xf5, 0x40, 0xe5, 0x55, 0x34);
+TT_GUID(IID_IMoniker_q,       0x0000000f, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IAMCollection_q,  0x56a868b9, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
+TT_GUID(IID_IFilterInfo_q,    0x56a868ba, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(CLSID_FilterMapper2_, 0xcda42200, 0xbd88, 0x11d0, 0xbd, 0x4e, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
 TT_GUID(IID_IFilterMapper_,   0x56a868a3, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IFilterMapper2_,  0xb79bb0b0, 0x33c1, 0x11d1, 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75);
@@ -62,6 +69,30 @@ struct IGraphConfig_ : tt::IUnknown {
     virtual HRESULT WINAPI SetFilterFlags(IBaseFilter_ *, DWORD) = 0;
     virtual HRESULT WINAPI GetFilterFlags(IBaseFilter_ *, DWORD *) = 0;
     virtual HRESULT WINAPI RemoveFilterEx(IBaseFilter_ *, DWORD) = 0;
+};
+struct IGraphConfigCallback_ : tt::IUnknown {
+    virtual HRESULT WINAPI Reconfigure(void *pvContext, DWORD dwFlags) = 0;
+};
+struct IPinConnection_q : tt::IUnknown {
+    virtual HRESULT WINAPI DynamicQueryAccept(const AM_MEDIA_TYPE *pmt) = 0;
+    virtual HRESULT WINAPI NotifyEndOfStream(HANDLE hNotifyEvent) = 0;
+    virtual HRESULT WINAPI IsEndPin() = 0;
+    virtual HRESULT WINAPI DynamicDisconnect() = 0;
+};
+struct IAMCollection_q : IDispatch {
+    virtual HRESULT WINAPI get_Count(LONG *plCount) = 0;
+    virtual HRESULT WINAPI Item(LONG lItem, tt::IUnknown **ppUnk) = 0;
+    virtual HRESULT WINAPI get__NewEnum(tt::IUnknown **ppUnk) = 0;
+};
+struct IFilterInfo_q : IDispatch {
+    virtual HRESULT WINAPI FindPin(BSTR strPinID, IDispatch **ppUnk) = 0;
+    virtual HRESULT WINAPI get_Name(BSTR *strName) = 0;
+    virtual HRESULT WINAPI get_VendorInfo(BSTR *strVendorInfo) = 0;
+    virtual HRESULT WINAPI get_Filter(tt::IUnknown **ppUnk) = 0;
+    virtual HRESULT WINAPI get_Pins(IDispatch **ppUnk) = 0;
+    virtual HRESULT WINAPI get_IsFileSource(LONG *pbIsSource) = 0;
+    virtual HRESULT WINAPI get_Filename(BSTR *pstrFilename) = 0;
+    virtual HRESULT WINAPI put_Filename(BSTR strFilename) = 0;
 };
 struct IMoniker_q : tt::IUnknown {
     virtual HRESULT WINAPI GetClassID(GUID *) = 0;
@@ -119,9 +150,9 @@ public:
     HRESULT WINAPI Stop() override;
     HRESULT WINAPI GetState(LONG ms, OAFilterState *state) override;
     HRESULT WINAPI RenderFile(BSTR file) override;
-    HRESULT WINAPI AddSourceFilter(BSTR file, IDispatch **out) override { (void)file; if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_FilterCollection(IDispatch **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_RegFilterCollection(IDispatch **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddSourceFilter(BSTR file, IDispatch **out) override;
+    HRESULT WINAPI get_FilterCollection(IDispatch **out) override;
+    HRESULT WINAPI get_RegFilterCollection(IDispatch **out) override;
     HRESULT WINAPI StopWhenReady() override;
 };
 class MediaEvent final : public IMediaEventEx_ {
@@ -230,16 +261,16 @@ public:
     Graph *g; tt::IUnknown *u;
     GraphConfigImpl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
     DS_GRAPH_UNKNOWN
-    HRESULT WINAPI Reconnect(IPin_ *, IPin_ *, const AM_MEDIA_TYPE *, IBaseFilter_ *, HANDLE, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI Reconfigure(void *, void *, DWORD, HANDLE) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddFilterToCache(IBaseFilter_ *) override { return E_NOTIMPL; }
-    HRESULT WINAPI EnumCacheFilter(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI RemoveFilterFromCache(IBaseFilter_ *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetStartTime(REFERENCE_TIME *) override { return E_NOTIMPL; }
-    HRESULT WINAPI PushThroughData(IPin_ *, void *, HANDLE) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetFilterFlags(IBaseFilter_ *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetFilterFlags(IBaseFilter_ *, DWORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI RemoveFilterEx(IBaseFilter_ *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE *pmt, IBaseFilter_ *pUsing, HANDLE hAbort, DWORD flags) override;
+    HRESULT WINAPI Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE hAbort) override;
+    HRESULT WINAPI AddFilterToCache(IBaseFilter_ *pFilter) override;
+    HRESULT WINAPI EnumCacheFilter(void **ppEnum) override;
+    HRESULT WINAPI RemoveFilterFromCache(IBaseFilter_ *pFilter) override;
+    HRESULT WINAPI GetStartTime(REFERENCE_TIME *prtStart) override;
+    HRESULT WINAPI PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort) override;
+    HRESULT WINAPI SetFilterFlags(IBaseFilter_ *pFilter, DWORD dwFlags) override;
+    HRESULT WINAPI GetFilterFlags(IBaseFilter_ *pFilter, DWORD *pdwFlags) override;
+    HRESULT WINAPI RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags) override;
 };
 
 /* forwarders to the first filter with the interface */
@@ -328,7 +359,7 @@ struct ComBoxQ {
         }
     }
 };
-struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; ComBoxQ *seek = nullptr; /* cached on first use, kept until removal (Windows) */ };
+struct Entry { IBaseFilter_ *f; FilterBox *box; WCHAR name[128]; ComBoxQ *seek = nullptr; DWORD flags = 0; /* cached on first use, kept until removal (Windows) */ };
 struct Event { LONG code; LONG_PTR p1, p2; };
 struct RenderResult { int ok = 0, failed = 0, failed_audio = 0, failed_video = 0; bool unsupported = false; };
 
@@ -435,6 +466,7 @@ public:
     LONG version_ = 0;
     std::optional<tt_com_mta_hold> mta_;   /* CLSID_FilterGraph's worker thread keeps the MTA: filters make objects on their streaming threads */
     std::vector<Entry> filters_;     /* in order of addition */
+    std::vector<FilterBox *> cached_filters_; /* IGraphConfig filter cache */
     ComBoxQ *clock_ = nullptr;
     bool clock_chosen_ = false;      /* the application set a clock (or none) */
     FILTER_STATE state_ = State_Stopped;   /* written under lock_ (set_state), read without it by notify() */
@@ -511,6 +543,8 @@ public:
             if (e.seek) e.seek->unpin();
             if (e.box) e.box->unpin();
         }
+        for (auto *cb : cached_filters_) if (cb) cb->unpin();
+        cached_filters_.clear();
         if (mapper_unk_) mapper_unk_->Release();
         if (site_) site_->unpin();
         if (clock_) clock_->unpin();
@@ -1579,7 +1613,28 @@ public:
     HRESULT WINAPI SetLogFile(DWORD_PTR) override { return S_OK; }
     HRESULT WINAPI Abort() override { return S_OK; }
     HRESULT WINAPI ShouldOperationContinue() override { return S_OK; }
-    HRESULT WINAPI AddSourceFilterForMoniker(tt::IUnknown *, tt::IUnknown *, const WCHAR *, IBaseFilter_ **f) override { if (f) *f = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddSourceFilterForMoniker(tt::IUnknown *moniker, tt::IUnknown *ctx, const WCHAR *name, IBaseFilter_ **f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
+        *f = nullptr;
+        if (!moniker || !tt_probe_com_iface(moniker)) return E_POINTER;
+        if (ctx && !tt_probe_com_iface(ctx)) return E_POINTER;
+        IMoniker_q *mk = nullptr;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall ac; hr = moniker->QueryInterface(IID_IMoniker_q, (void **)&mk); }
+        if (hr < 0 || !mk) return hr < 0 ? hr : E_NOINTERFACE;
+        IBaseFilter_ *flt = nullptr;
+        { tt::AppCall ac; hr = mk->BindToObject(ctx, nullptr, IID_IBaseFilter, (void **)&flt); }
+        mk->Release();
+        if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
+        hr = AddFilter(flt, name);
+        if (hr < 0) {
+            flt->Release();
+            return hr;
+        }
+        *f = flt;
+        return S_OK;
+    }
 
     /* ---- state ---- */
     /* downstream filters first */
@@ -2533,7 +2588,7 @@ HRESULT Seeking::ConvertTimeFormat(LONGLONG *target, const GUID *tf, LONGLONG sr
     const GUID &t = tf ? *tf : TIME_FORMAT_MEDIA_TIME;
     const GUID &s = sf ? *sf : TIME_FORMAT_MEDIA_TIME;
     if (t == s) { *target = src; return S_OK; }
-    return E_NOTIMPL;
+    return E_NOTIMPL; /* Win11 quartz: FilterGraph never forwards ConvertTimeFormat to filter seekers */
 }
 /* a guest LONGLONG SetPositions reads (positioning bits) or writes back (AM_SEEKING_ReturnTime) */
 static bool seek_ptr_bad(LONGLONG *p, DWORD f)
@@ -2974,6 +3029,435 @@ HRESULT GraphVideoFrameStep::CanStep(LONG bMultiple, tt::IUnknown *pStepObject)
     return S_OK;
 }
 HRESULT GraphVideoFrameStep::CancelStep() { return S_OK; }
+
+namespace {
+
+class FilterInfoImpl final : public tt::Com<FilterInfoImpl, IFilterInfo_q> {
+    IBaseFilter_ *f_;
+public:
+    explicit FilterInfoImpl(IBaseFilter_ *f) : f_(f) { if (f_) f_->AddRef(); }
+    ~FilterInfoImpl() { if (f_) f_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IFilterInfo_q, &IID_IDispatch_ }); }
+    DS_GRAPH_DISPATCH(IID_IFilterInfo_q)
+    HRESULT WINAPI FindPin(BSTR id, IDispatch **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!id) return E_POINTER;
+        IPin_ *p = nullptr;
+        HRESULT hr = f_ ? f_->FindPin(id, &p) : E_FAIL;
+        if (hr < 0 || !p) return hr < 0 ? hr : VFW_E_NOT_FOUND;
+        p->Release();
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI get_Name(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        FILTER_INFO fi{};
+        HRESULT hr = f_ ? f_->QueryFilterInfo(&fi) : E_FAIL;
+        if (hr < 0) return hr;
+        if (fi.pGraph) fi.pGraph->Release();
+        *out = tt_SysAllocString(fi.achName);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_VendorInfo(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        WCHAR *v = nullptr;
+        HRESULT hr = f_ ? f_->QueryVendorInfo(&v) : E_FAIL;
+        if (hr < 0) return hr;
+        *out = v ? tt_SysAllocString(v) : tt_SysAllocString(DSW(""));
+        if (v) tt_CoTaskMemFree(v);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_Filter(tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = f_;
+        if (f_) f_->AddRef();
+        return f_ ? S_OK : E_FAIL;
+    }
+    HRESULT WINAPI get_Pins(IDispatch **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI get_IsFileSource(LONG *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        IFileSourceFilter_ *fs = nullptr;
+        bool is_src = f_ && f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) >= 0 && fs;
+        if (fs) fs->Release();
+        *out = is_src ? -1 : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Filename(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        IFileSourceFilter_ *fs = nullptr;
+        if (!f_ || f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) < 0 || !fs) return E_NOINTERFACE;
+        WCHAR *fn = nullptr;
+        HRESULT hr = fs->GetCurFile(&fn, nullptr);
+        fs->Release();
+        if (hr < 0) return hr;
+        *out = fn ? tt_SysAllocString(fn) : tt_SysAllocString(DSW(""));
+        if (fn) tt_CoTaskMemFree(fn);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI put_Filename(BSTR file) override
+    {
+        if (!file) return E_POINTER;
+        IFileSourceFilter_ *fs = nullptr;
+        if (!f_ || f_->QueryInterface(IID_IFileSourceFilter, (void **)&fs) < 0 || !fs) return E_NOINTERFACE;
+        HRESULT hr = fs->Load(file, nullptr);
+        fs->Release();
+        return hr;
+    }
+};
+
+class AMCollectionImpl final : public tt::Com<AMCollectionImpl, IAMCollection_q> {
+    std::vector<tt::IUnknown *> items_;
+public:
+    explicit AMCollectionImpl(std::vector<tt::IUnknown *> items) : items_(std::move(items)) {}
+    ~AMCollectionImpl() { for (auto *u : items_) if (u) u->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAMCollection_q, &IID_IDispatch_ }); }
+    DS_GRAPH_DISPATCH(IID_IAMCollection_q)
+    HRESULT WINAPI get_Count(LONG *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+        *c = (LONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI Item(LONG idx, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (idx < 0 || (size_t)idx >= items_.size()) return E_INVALIDARG;
+        *out = items_[(size_t)idx];
+        if (*out) (*out)->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI get__NewEnum(tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+};
+
+class CacheEnumFilters final : public tt::Com<CacheEnumFilters, IEnumFilters_> {
+    std::vector<FilterBox *> f_;
+    size_t pos_;
+public:
+    CacheEnumFilters(std::vector<FilterBox *> boxes, size_t pos) : f_(std::move(boxes)), pos_(pos) {}
+    ~CacheEnumFilters() { for (auto *b : f_) if (b) b->unpin(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumFilters }); }
+    HRESULT WINAPI Next(ULONG n, IBaseFilter_ **out, ULONG *got) override
+    {
+        if (got && !tt_mem_writable(got, sizeof(*got))) return E_POINTER;
+        if (got) *got = 0;
+        if (!out) return E_POINTER;
+        if (n > 1 && !got) return E_POINTER;
+        if (n > 0 && (n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_POINTER;
+        ULONG k = 0;
+        while (k < n && pos_ < f_.size()) {
+            FilterBox *b = f_[pos_++];
+            if (b && b->f) { b->f->AddRef(); out[k++] = b->f; }
+        }
+        if (got) *got = k;
+        return k == n ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG n) override
+    {
+        if (pos_ + n > f_.size() || pos_ + n < pos_) { pos_ = f_.size(); return S_FALSE; }
+        pos_ += n;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumFilters_ **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        std::vector<FilterBox *> copy;
+        copy.reserve(f_.size());
+        for (auto *b : f_) { if (b) b->pin(); copy.push_back(b); }
+        auto *e = new (std::nothrow) CacheEnumFilters(std::move(copy), pos_);
+        if (!e) { for (auto *b : copy) if (b) b->unpin(); return E_OUTOFMEMORY; }
+        *out = e;
+        return S_OK;
+    }
+};
+
+} // namespace
+
+HRESULT MediaControl::AddSourceFilter(BSTR file, IDispatch **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!file) return E_POINTER;
+    IBaseFilter_ *flt = nullptr;
+    HRESULT hr = g->AddSourceFilter(file, file, &flt);
+    if (hr < 0 || !flt) return hr < 0 ? hr : E_FAIL;
+    auto *fi = new (std::nothrow) FilterInfoImpl(flt);
+    flt->Release();
+    if (!fi) return E_OUTOFMEMORY;
+    *out = static_cast<IDispatch *>(fi);
+    return S_OK;
+}
+HRESULT MediaControl::get_FilterCollection(IDispatch **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    std::vector<FilterBox *> boxes;
+    LONG ver = 0;
+    g->snapshot_filter_boxes(boxes, &ver);
+    std::vector<tt::IUnknown *> items;
+    items.reserve(boxes.size());
+    for (auto *b : boxes) {
+        if (b && b->f) {
+            if (auto *fi = new (std::nothrow) FilterInfoImpl(b->f))
+                items.push_back(static_cast<IFilterInfo_q *>(fi));
+        }
+        if (b) b->unpin();
+    }
+    auto *col = new (std::nothrow) AMCollectionImpl(std::move(items));
+    if (!col) return E_OUTOFMEMORY;
+    *out = static_cast<IDispatch *>(col);
+    return S_OK;
+}
+HRESULT MediaControl::get_RegFilterCollection(IDispatch **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    auto *col = new (std::nothrow) AMCollectionImpl({});
+    if (!col) return E_OUTOFMEMORY;
+    *out = static_cast<IDispatch *>(col);
+    return S_OK;
+}
+
+HRESULT GraphConfigImpl::Reconnect(IPin_ *pOut, IPin_ *pIn, const AM_MEDIA_TYPE *pmt, IBaseFilter_ *pUsing, HANDLE hAbort, DWORD flags)
+{
+    if (!pOut && !pIn) return E_INVALIDARG;
+    if (pOut && !tt_probe_com_iface(pOut)) return E_POINTER;
+    if (pIn && !tt_probe_com_iface(pIn)) return E_POINTER;
+    if (pUsing && !tt_probe_com_iface(pUsing)) return E_POINTER;
+    if (pmt && !tt_mem_readable(pmt, sizeof(*pmt))) return E_POINTER;
+    if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
+    IPin_ *out = nullptr, *in = nullptr;
+    if (pOut) { out = pOut; out->AddRef(); }
+    else {
+        if (pIn->ConnectedTo(&out) < 0 || !out) return VFW_E_NOT_CONNECTED;
+    }
+    if (pIn) { in = pIn; in->AddRef(); }
+    else {
+        if (out->ConnectedTo(&in) < 0 || !in) { out->Release(); return VFW_E_NOT_CONNECTED; }
+    }
+    auto disc_pin = [](IPin_ *p) {
+        IPin_ *peer = nullptr;
+        if (p->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
+        p->Disconnect();
+    };
+    disc_pin(out);
+    disc_pin(in);
+    HRESULT hr = VFW_E_CANNOT_CONNECT;
+    bool direct = (flags & 1u /* AM_GRAPH_CONFIG_RECONNECT_DIRECTCONNECT */) != 0;
+    if (pUsing) {
+        RemoveFilterFromCache(pUsing);
+        if (!g->has_filter_locked(pUsing)) {
+            hr = g->AddFilter(pUsing, nullptr);
+            if (hr < 0) { out->Release(); in->Release(); return hr; }
+        }
+        std::vector<IPin_ *> ins = filter_pins(pUsing, PINDIR_INPUT);
+        std::vector<IPin_ *> outs = filter_pins(pUsing, PINDIR_OUTPUT);
+        hr = VFW_E_CANNOT_CONNECT;
+        for (auto *ip : ins) {
+            if (is_connected(ip)) continue;
+            HRESULT h1 = (direct || pmt) ? g->ConnectDirect(out, ip, pmt) : g->Connect(out, ip);
+            if (h1 < 0) continue;
+            bool ok2 = false;
+            for (auto *op : outs) {
+                if (is_connected(op)) continue;
+                HRESULT h2 = direct ? g->ConnectDirect(op, in, nullptr) : g->Connect(op, in);
+                if (h2 >= 0) { hr = h2; ok2 = true; break; }
+            }
+            if (ok2) break;
+            disc_pin(out);
+        }
+        release_all(ins);
+        release_all(outs);
+    } else if (direct || pmt) {
+        hr = g->ConnectDirect(out, in, pmt);
+    } else {
+        hr = g->Connect(out, in);
+    }
+    out->Release();
+    in->Release();
+    return hr;
+}
+HRESULT GraphConfigImpl::Reconfigure(void *pCb, void *pvCtx, DWORD flags, HANDLE hAbort)
+{
+    if (!pCb || !tt_probe_com_iface(pCb)) return E_POINTER;
+    void *vt = nullptr;
+    memcpy(&vt, pCb, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 4 * sizeof(void *))) return E_POINTER;
+    if (hAbort && w32.WaitForSingleObject && w32.WaitForSingleObject(hAbort, 0) == 0) return E_ABORT;
+    auto *cb = static_cast<IGraphConfigCallback_ *>(pCb);
+    HRESULT hr = E_FAIL;
+    { tt::AppCall ac; hr = cb->Reconfigure(pvCtx, flags); }
+    return hr;
+}
+HRESULT GraphConfigImpl::AddFilterToCache(IBaseFilter_ *pFilter)
+{
+    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    std::vector<IPin_ *> pins = filter_pins(pFilter, -1);
+    bool any_conn = false;
+    for (auto *p : pins) if (is_connected(p)) { any_conn = true; break; }
+    release_all(pins);
+    if (any_conn) return VFW_E_ALREADY_CONNECTED;
+    if (g->has_filter_locked(pFilter)) {
+        HRESULT hr = g->RemoveFilter(pFilter);
+        if (hr < 0) return hr;
+    }
+    auto *box = new (std::nothrow) FilterBox(pFilter);
+    if (!box) return E_OUTOFMEMORY;
+    pFilter->AddRef();
+    bool dup = false;
+    {
+        tt::ScopedLock l(g->lock_);
+        for (auto *b : g->cached_filters_) {
+            if (b && b->f == pFilter) { dup = true; break; }
+        }
+        if (!dup) g->cached_filters_.push_back(box);
+    }
+    if (dup) box->unpin();
+    return S_OK;
+}
+HRESULT GraphConfigImpl::EnumCacheFilter(void **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
+    *ppEnum = nullptr;
+    std::vector<FilterBox *> snap;
+    {
+        tt::ScopedLock l(g->lock_);
+        snap.reserve(g->cached_filters_.size());
+        for (auto *b : g->cached_filters_) {
+            if (b) { b->pin(); snap.push_back(b); }
+        }
+    }
+    auto *e = new (std::nothrow) CacheEnumFilters(std::move(snap), 0);
+    if (!e) { for (auto *b : snap) if (b) b->unpin(); return E_OUTOFMEMORY; }
+    *ppEnum = static_cast<IEnumFilters_ *>(e);
+    return S_OK;
+}
+HRESULT GraphConfigImpl::RemoveFilterFromCache(IBaseFilter_ *pFilter)
+{
+    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    FilterBox *drop = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        for (size_t i = 0; i < g->cached_filters_.size(); ++i) {
+            if (g->cached_filters_[i] && g->cached_filters_[i]->f == pFilter) {
+                drop = g->cached_filters_[i];
+                g->cached_filters_.erase(g->cached_filters_.begin() + (ptrdiff_t)i);
+                break;
+            }
+        }
+    }
+    if (!drop) return S_FALSE;
+    drop->unpin();
+    return S_OK;
+}
+HRESULT GraphConfigImpl::GetStartTime(REFERENCE_TIME *prtStart)
+{
+    if (!prtStart || !tt_mem_writable(prtStart, sizeof(*prtStart))) return E_POINTER;
+    tt::ScopedLock l(g->lock_);
+    if (g->state_ != State_Running) return VFW_E_WRONG_STATE;
+    *prtStart = g->start_;
+    return S_OK;
+}
+HRESULT GraphConfigImpl::PushThroughData(IPin_ *pOut, void *pConn, HANDLE hAbort)
+{
+    if (!pOut || !tt_probe_com_iface(pOut)) return E_POINTER;
+    if (pConn && !tt_probe_com_iface(pConn)) return E_POINTER;
+    PIN_DIRECTION dir = PINDIR_INPUT;
+    if (pOut->QueryDirection(&dir) < 0 || dir != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
+    IPin_ *peer = nullptr;
+    if (pOut->ConnectedTo(&peer) < 0 || !peer) return VFW_E_NOT_CONNECTED;
+    IPinConnection_q *pc = nullptr;
+    bool owned_pc = false;
+    if (pConn) {
+        void *vt = nullptr;
+        memcpy(&vt, pConn, sizeof(vt));
+        if (vt && tt_mem_readable(vt, 5 * sizeof(void *))) pc = static_cast<IPinConnection_q *>(pConn);
+    } else if (peer->QueryInterface(IID_IPinConnection_q, (void **)&pc) >= 0 && pc) {
+        owned_pc = true;
+    }
+    if (pc) {
+        tt::AppCall ac;
+        pc->NotifyEndOfStream(hAbort);
+    }
+    if (owned_pc && pc) pc->Release();
+    { tt::AppCall ac; peer->EndOfStream(); }
+    peer->Release();
+    return S_OK;
+}
+HRESULT GraphConfigImpl::SetFilterFlags(IBaseFilter_ *pFilter, DWORD dwFlags)
+{
+    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    if (dwFlags & ~1u /* AM_FILTER_FLAGS_REMOVABLE */) return E_INVALIDARG;
+    tt::ScopedLock l(g->lock_);
+    Entry *e = g->find(pFilter);
+    if (!e) return VFW_E_NOT_IN_GRAPH;
+    e->flags = dwFlags;
+    return S_OK;
+}
+HRESULT GraphConfigImpl::GetFilterFlags(IBaseFilter_ *pFilter, DWORD *pdwFlags)
+{
+    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(*pdwFlags))) return E_POINTER;
+    *pdwFlags = 0;
+    tt::ScopedLock l(g->lock_);
+    Entry *e = g->find(pFilter);
+    if (!e) return VFW_E_NOT_IN_GRAPH;
+    *pdwFlags = e->flags;
+    return S_OK;
+}
+HRESULT GraphConfigImpl::RemoveFilterEx(IBaseFilter_ *pFilter, DWORD flags)
+{
+    if (!pFilter || !tt_probe_com_iface(pFilter)) return E_POINTER;
+    if (flags & ~1u /* REMFILTERF_LEAVECONNECTED */) return E_INVALIDARG;
+    if (!(flags & 1u)) return g->RemoveFilter(pFilter);
+    FilterBox *pin_box = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        Entry *e = g->find(pFilter);
+        if (!e) return S_OK;
+        pin_box = e->box;
+        if (pin_box) pin_box->pin();
+    }
+    pFilter->JoinFilterGraph(nullptr, nullptr);
+    FilterBox *drop = nullptr;
+    ComBoxQ *seek = nullptr;
+    {
+        tt::ScopedLock l(g->lock_);
+        Entry *e = g->find(pFilter);
+        if (e) {
+            drop = e->box;
+            seek = e->seek;
+            g->filters_.erase(g->filters_.begin() + (e - g->filters_.data()));
+            g->cached_stop_ = 0;
+            __atomic_add_fetch(&g->version_, 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (pin_box) pin_box->unpin();
+    if (seek) seek->unpin();
+    if (drop) drop->unpin();
+    return S_OK;
+}
 
 static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {

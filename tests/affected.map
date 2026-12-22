@@ -8257,3 +8257,8 @@ src/mfwriter.cpp               ^(p2_com_mf_wmv_1440|mfwriter)\b
 src/mftransform.cpp            ^(p2_com_mf_wmv_1440|mfplat|mfsession)\b
 src/wmvcore.cpp                ^(p2_com_mf_wmv_1440|wmvcore)\b
 tests/test_p2_com_mf_wmv_1440.c ^p2_com_mf_wmv_1440\b
+src/quartz.cpp                 ^(p2_com_dshow_1440|dshow|dshow_conf_600)\b
+src/dshow_base.cpp             ^(p2_com_dshow_1440|dshow|dshow_conf_600)\b
+src/dshow_render.cpp           ^(p2_com_dshow_1440|dshow|dshow_conf_600)\b
+src/dshow_classes.cpp          ^(p2_com_dshow_1440|dshow|dshow_conf_600|p1_4_video_dshow_483)\b
+tests/test_p2_com_dshow_1440.c ^p2_com_dshow_1440\b
