@@ -40,6 +40,112 @@ static void WINAPI routine(DWORD err, DWORD bytes, OVERLAPPED *ov)
 static DWORD WINAPI make_later(void *p) { Sleep(100); touch((const WCHAR *)p, "x"); return 0; }
 
 static DWORD WINAPI cancel_io_thread(void *d) { return !CancelIo((HANDLE)d); }
+
+/* name changes in the whole tree, record by record */
+static struct { HANDLE d; OVERLAPPED ov; BOOL armed; const BYTE *next; BYTE buf[32768] __attribute__((aligned(8))); } rd;
+static void arm(void)
+{
+    if (rd.armed) return;
+    rd.armed = ReadDirectoryChangesW(rd.d, rd.buf, sizeof rd.buf, TRUE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME, NULL, &rd.ov, NULL);
+    CHECK(rd.armed);
+}
+static DWORD next_record(WCHAR *name)   /* the action; 0: none within 5 s, or records were lost */
+{
+    name[0] = 0;
+    if (!rd.next) {
+        DWORD n = 0;
+        arm();
+        if (WaitForSingleObject(rd.ov.hEvent, 5000) != WAIT_OBJECT_0) CancelIoEx(rd.d, &rd.ov);
+        BOOL ok = GetOverlappedResult(rd.d, &rd.ov, &n, TRUE);
+        rd.armed = FALSE;
+        if (!ok || !n) return 0;
+        rd.next = rd.buf;
+    }
+    const FILE_NOTIFY_INFORMATION *r = (const void *)rd.next;
+    memcpy(name, r->FileName, r->FileNameLength);
+    name[r->FileNameLength / 2] = 0;
+    rd.next = r->NextEntryOffset ? rd.next + r->NextEntryOffset : NULL;
+    return r->Action;
+}
+static int expect(DWORD act, const WCHAR *name)
+{
+    WCHAR got[MAX_PATH];
+    DWORD a = next_record(got);
+    if (a == act && !wcscmp(got, name)) return 1;
+    printf("got action %lu \"%ls\", want %lu \"%ls\"\n", a, got, act, name);
+    return 0;
+}
+
+#define RENAMES 300
+static DWORD WINAPI churn(void *unused)
+{
+    WCHAR p[MAX_PATH]; path(p, L"sub\\churn");
+    (void)unused;
+    for (int i = 0; i < RENAMES; i++) { touch(L"sub\\churn", NULL); DeleteFileW(p); }
+    return 0;
+}
+static void test_renames(const WCHAR *out)   /* out: a directory outside the watched tree, same volume */
+{
+    WCHAR a[MAX_PATH], b[MAX_PATH], o[MAX_PATH], got[MAX_PATH];
+    /* inotify queues a rename as two events: 32 and 48 bytes for these names, so that no power-of-two read
+     * buffer full of pairs ends between two of them. Bug: a pair was only seen inside one read(), any other
+     * rename was REMOVED + ADDED. The other thread's events may even lie between the two. */
+    static const WCHAR *const nm[2] = { L"s", L"twenty-characters-ab" };
+    rd.d = open_dir(TRUE);
+    rd.ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    arm();
+    touch(nm[0], NULL);
+    CHECK(expect(FILE_ACTION_ADDED, nm[0]));
+    path(a, nm[0]); path(b, nm[1]);
+    HANDLE t = CreateThread(NULL, 0, churn, NULL, 0, NULL);
+    int moved = 0;
+    for (int i = 0; i < RENAMES; i++) moved += MoveFileW(i & 1 ? b : a, i & 1 ? a : b);
+    CHECK(moved == RENAMES);
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    int churned = 0, renamed = 0, good = 1;
+    while (good && (churned < 2 * RENAMES || renamed < RENAMES)) {
+        DWORD act = next_record(got);
+        if (!wcscmp(got, L"sub\\churn")) good = act == (churned++ & 1 ? FILE_ACTION_REMOVED : FILE_ACTION_ADDED);
+        else {
+            good = act == FILE_ACTION_RENAMED_OLD_NAME && !wcscmp(got, nm[renamed & 1]) && expect(FILE_ACTION_RENAMED_NEW_NAME, nm[~renamed & 1]);
+            renamed++;
+        }
+        if (!good) printf("after %d renames, %d other changes: action %lu \"%ls\"\n", renamed, churned, act, got);
+    }
+    CHECK(good);
+    if (!good) return;   /* unread records left: the checks below would only repeat the failure */
+
+    /* out of the tree: REMOVED at once and in order, also when no request is pending; back in: ADDED */
+    arm();
+    CHECK(CancelIoEx(rd.d, &rd.ov));
+    DWORD n;
+    CHECK(!GetOverlappedResult(rd.d, &rd.ov, &n, TRUE) && GetLastError() == ERROR_OPERATION_ABORTED);
+    rd.armed = FALSE;
+    swprintf(o, MAX_PATH, L"%ls\\s", out);
+    CHECK(MoveFileW(a, o));
+    touch(L"z", NULL);
+    CHECK(MoveFileW(o, a));
+    CHECK(expect(FILE_ACTION_REMOVED, L"s") && expect(FILE_ACTION_ADDED, L"z") && expect(FILE_ACTION_ADDED, L"s"));
+    CHECK(DeleteFileW(a) && expect(FILE_ACTION_REMOVED, L"s"));
+
+    /* a renamed directory: its files are reported under the new name; moved out: not at all (bug: under the old one) */
+    path(a, L"d1"); path(b, L"d2");
+    CHECK(CreateDirectoryW(a, NULL));
+    touch(L"d1\\x", NULL);
+    CHECK(MoveFileW(a, b));
+    touch(L"d2\\y", NULL);
+    CHECK(expect(FILE_ACTION_ADDED, L"d1") && expect(FILE_ACTION_ADDED, L"d1\\x") && expect(FILE_ACTION_RENAMED_OLD_NAME, L"d1")
+          && expect(FILE_ACTION_RENAMED_NEW_NAME, L"d2") && expect(FILE_ACTION_ADDED, L"d2\\y"));
+    swprintf(o, MAX_PATH, L"%ls\\d3", out);
+    CHECK(MoveFileW(b, o));
+    swprintf(a, MAX_PATH, L"%ls\\y", o); CHECK(DeleteFileW(a));
+    swprintf(a, MAX_PATH, L"%ls\\x", o); CHECK(DeleteFileW(a));
+    path(a, L"z"); CHECK(DeleteFileW(a));
+    CHECK(expect(FILE_ACTION_REMOVED, L"d2") && expect(FILE_ACTION_REMOVED, L"z"));
+    CHECK(RemoveDirectoryW(o));
+    CloseHandle(rd.d);
+    CloseHandle(rd.ov.hEvent);
+}
 int main(void)
 {
     WCHAR tmp[MAX_PATH], p[MAX_PATH], q[MAX_PATH];
@@ -165,6 +271,10 @@ int main(void)
     CHECK(FindFirstChangeNotificationW(p, FALSE, FILE_NOTIFY_CHANGE_FILE_NAME) == INVALID_HANDLE_VALUE);
 
     path(p, L"c.txt"); DeleteFileW(p);
+    swprintf(q, MAX_PATH, L"%lsttdwout%lu", tmp, GetCurrentProcessId());
+    CHECK(CreateDirectoryW(q, NULL));
+    test_renames(q);
+    CHECK(RemoveDirectoryW(q));
     path(p, L"sub"); RemoveDirectoryW(p);
     RemoveDirectoryW(root);
     if (!fails) printf("DIRWATCH OK\n");
