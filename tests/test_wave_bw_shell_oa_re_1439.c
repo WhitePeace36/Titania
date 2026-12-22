@@ -97,13 +97,22 @@ static void test_reg_sacl_and_wmiguid_secinfo(void)
                           NULL, NULL, NULL, empty_acl);
     CHECK(err == ERROR_SUCCESS);
 
-    /* Non-SACL queries still enforce READ_CONTROL on the handle */
+    /* Combined DACL | SACL with SeSecurityPrivilege still enforces WRITE_DAC / READ_CONTROL */
+    err = SetSecurityInfo(h_ro, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                          NULL, NULL, empty_acl, empty_acl);
+    CHECK(err == ERROR_ACCESS_DENIED);
+
+    /* Non-SACL and combined DACL | SACL queries still enforce READ_CONTROL on the handle */
     HKEY h_wo = NULL;
     lr = RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_path, 0, KEY_SET_VALUE, &h_wo);
     CHECK(lr == ERROR_SUCCESS && h_wo != NULL);
     sd = NULL;
     err = GetSecurityInfo(h_wo, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION,
                           NULL, NULL, NULL, NULL, &sd);
+    CHECK(err == ERROR_ACCESS_DENIED);
+    sd = NULL;
+    err = GetSecurityInfo(h_wo, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | SACL_SECURITY_INFORMATION,
+                          NULL, NULL, NULL, &sacl, &sd);
     CHECK(err == ERROR_ACCESS_DENIED);
     if (h_wo) RegCloseKey(h_wo);
     if (h_ro) RegCloseKey(h_ro);
@@ -162,6 +171,14 @@ static void test_well_known_sids(void)
                              rt_sid, &rt_len, dom, &dlen, &use));
     CHECK(EqualSid(buf, rt_sid));
     CHECK(use == SidTypeWellKnownGroup);
+
+    /* Empty domain prefix before backslash must fail with ERROR_NONE_MAPPED like all NT AUTHORITY SIDs */
+    rt_len = sizeof(rt_sid);
+    dlen = sizeof(dom);
+    SetLastError(0xdeadbeef);
+    CHECK(!LookupAccountNameA(NULL, "\\This Organization Certificate",
+                              rt_sid, &rt_len, dom, &dlen, &use) &&
+          GetLastError() == ERROR_NONE_MAPPED);
 
     /* Domain-relative well-known SIDs 72 (571), 73 (572), 77 (498) */
     SID_IDENTIFIER_AUTHORITY nt_auth = { SECURITY_NT_AUTHORITY };

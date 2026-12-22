@@ -55,6 +55,7 @@ const wk known[] = {
     { 51, NULL, 5, { 64, 10 }, 2, "NTLM Authentication", "NT AUTHORITY", 5 },
     { 52, NULL, 5, { 64, 21 }, 2, "Digest Authentication", "NT AUTHORITY", 5 },
     { 53, NULL, 5, { 64, 14 }, 2, "SChannel Authentication", "NT AUTHORITY", 5 },
+    { 82, NULL, 5, { 65, 1 }, 2, "This Organization Certificate", "NT AUTHORITY", 5 },
     { 55, NULL, 5, { 1000 }, 1, "Other Organization", "NT AUTHORITY", 5 },
     { 22, "SY", 5, { 18 }, 1, "SYSTEM", "NT AUTHORITY", 5 },
     { 23, "LS", 5, { 19 }, 1, "LOCAL SERVICE", "NT AUTHORITY", 5 },

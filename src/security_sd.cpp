@@ -292,7 +292,6 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
     if (sid_eq(sid, us.b)) { n = user; d = host; t = 1; }
     else if (sid_eq(sid, mdom.b)) { n = host; d = host; t = 3 /* SidTypeDomain */; }
     else if (sid_eq(sid, ng.b)) { n = "None"; d = host; t = 2; }
-    else if (sid_buf toc = make_sid(5, { 65, 1 }); sid_eq(sid, toc.b)) { n = "This Organization Certificate"; d = "NT AUTHORITY"; t = 5; }
     else for (const wk &w : known) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { n = w.name; d = w.domain; t = w.use; break; } }
     if (!n) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
     DWORD ln = (DWORD)strlen(n), ld = (DWORD)strlen(d);
@@ -346,11 +345,7 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
             const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
                               : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
                               : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
-            if (!strcasecmp(canon, "This Organization Certificate") && dom_ok("NT AUTHORITY")) {
-                s = make_sid(5, { 65, 1 }); d = "NT AUTHORITY"; t = 5; ok = true;
-            }
             for (const wk &w : known) {
-                if (ok) break;
                 if (!strcasecmp(canon, w.name)) {
                     if (!bs || (!w.domain[0] ? dom_pref.empty() : !strcasecmp(dom_pref.c_str(), w.domain))) {
                         s = wk_sid(w); d = w.domain; t = w.use; ok = true;
