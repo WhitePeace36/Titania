@@ -1,0 +1,2 @@
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32
+ui_img_x64 rc=0 elapsed=2s lines=3436 err_lines=0

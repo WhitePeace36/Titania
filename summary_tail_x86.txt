@@ -1,0 +1,2 @@
+winver=Microsoft Windows [Version 10.0.26100.34034] seeds=32
+tail_x86 rc=0 elapsed=8s lines=3116 err_lines=0
