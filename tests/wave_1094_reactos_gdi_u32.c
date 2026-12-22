@@ -394,7 +394,9 @@ static void send_key(WORD vk, BOOL up)
 static void test_keystate_in_hook(void)
 {
     MSG m;
-    HWND w = CreateWindowExW(0, L"Static", L"keys", WS_OVERLAPPEDWINDOW, 20, 20, 200, 100, NULL, NULL, NULL, NULL);
+    /* Win11: dispatching a lone Alt release on a WS_SYSMENU window enters DefWindowProc's
+     * SC_KEYMENU modal system-menu loop (Wine msg.c:10881); omit WS_SYSMENU as in input.c:582. */
+    HWND w = CreateWindowExW(0, L"Static", L"keys", WS_OVERLAPPEDWINDOW & ~WS_SYSMENU, 20, 20, 200, 100, NULL, NULL, NULL, NULL);
     ShowWindow(w, SW_SHOW); SetForegroundWindow(w); SetFocus(w);
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     kb_hook = SetWindowsHookExW(WH_KEYBOARD, kb_proc, NULL, GetCurrentThreadId());

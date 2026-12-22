@@ -236,6 +236,8 @@ static void test_xproc_and_httransparent(const char *argv0)
     CHECK(WindowFromPoint(hpt) == sib_low, "WindowFromPoint falls through HTTRANSPARENT sibling to sib_low (got %p, want %p)",
           (void *)WindowFromPoint(hpt), (void *)sib_low);
     /* Also verify hit_test_input delivers click through HTTRANSPARENT sibling to sib_low */
+    POINT orig_cur = { 0, 0 };
+    GetCursorPos(&orig_cur);
     SetCursorPos(hpt.x, hpt.y);
     pump_all();
     mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
@@ -260,6 +262,7 @@ static void test_xproc_and_httransparent(const char *argv0)
     }
     CHECK(got_click == par, "HTTRANSPARENT over disabled sibling routes click to parent (got %p, want %p)",
           (void *)got_click, (void *)par);
+    SetCursorPos(orig_cur.x, orig_cur.y);
     DestroyWindow(sib_hi);
     DestroyWindow(sib_low);
 
@@ -787,13 +790,40 @@ static void test_dialog_sequences(void)
     DestroyWindow(par);
 }
 
-/* ---- 8. Same-thread SetActiveWindow under !fg_mine ---- */
+/* ---- 8. Same-thread SetActiveWindow under !fg_mine vs unattached bg-thread SetActiveWindow+SetFocus ---- */
 static int g_bg_ncact = 0, g_bg_act = 0;
 static LRESULT CALLBACK bg_act_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     if (m == WM_NCACTIVATE && wp) g_bg_ncact++;
     if (m == WM_ACTIVATE && LOWORD(wp)) g_bg_act++;
     return DefWindowProcW(h, m, wp, lp);
+}
+
+typedef struct {
+    HANDLE ready, go;
+    HWND bg_hwnd, set_focus_ret;
+    int ncact_seen, act_seen;
+} BgActIsoCtx;
+
+static LRESULT CALLBACK bg_iso_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    BgActIsoCtx *c = (BgActIsoCtx *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (c && m == WM_NCACTIVATE && wp) c->ncact_seen++;
+    if (c && m == WM_ACTIVATE && LOWORD(wp)) c->act_seen++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static DWORD WINAPI bg_iso_thread(LPVOID arg)
+{
+    BgActIsoCtx *c = (BgActIsoCtx *)arg;
+    c->bg_hwnd = CreateWindowExW(0, L"WaveBMBgIso", L"bgiso", WS_POPUP, 0, 0, 40, 40, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    SetWindowLongPtrW(c->bg_hwnd, GWLP_USERDATA, (LONG_PTR)c);
+    SetEvent(c->ready);
+    WaitForSingleObject(c->go, 5000);
+    SetActiveWindow(c->bg_hwnd);
+    c->set_focus_ret = SetFocus(c->bg_hwnd);
+    DestroyWindow(c->bg_hwnd);
+    return 0;
 }
 
 static void test_setactive_when_not_fg_mine(void)
@@ -804,13 +834,38 @@ static void test_setactive_when_not_fg_mine(void)
     wc.lpszClassName = L"WaveBMBgAct";
     RegisterClassW(&wc);
 
+    WNDCLASSW wc2 = { 0 };
+    wc2.lpfnWndProc = bg_iso_proc;
+    wc2.hInstance = wc.hInstance;
+    wc2.lpszClassName = L"WaveBMBgIso";
+    RegisterClassW(&wc2);
+
     HWND p = CreateWindowExW(0, L"WaveBMBgAct", L"bg", WS_POPUP, 0, 0, 60, 60, NULL, NULL, wc.hInstance, NULL);
     SetForegroundWindow(GetDesktopWindow());
     g_bg_ncact = 0; g_bg_act = 0;
     SetActiveWindow(p);
     CHECK(g_bg_ncact >= 1 && g_bg_act >= 1,
-          "same-thread SetActiveWindow under !fg_mine sends WM_NCACTIVATE(%d) + WM_ACTIVATE(%d)", g_bg_ncact, g_bg_act);
+          "same-thread SetActiveWindow under desktop_fg (!fg_allowed, owns_fg) sends WM_NCACTIVATE(%d) + WM_ACTIVATE(%d)", g_bg_ncact, g_bg_act);
     DestroyWindow(p);
+
+    /* Unattached background thread SetActiveWindow+SetFocus while main thread holds fg (!owns_fg):
+     * must not send WM_NCACTIVATE/WM_ACTIVATE or pre-populate bg focus, so SetFocus returns NULL. */
+    HWND fg = CreateWindowExW(0, L"STATIC", L"fgiso", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 10, 10, 100, 100, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(fg);
+    SetFocus(fg);
+    BgActIsoCtx iso = { CreateEventA(NULL, FALSE, FALSE, NULL), CreateEventA(NULL, FALSE, FALSE, NULL), NULL, (HWND)(LONG_PTR)1, 0, 0 };
+    HANDLE th = CreateThread(NULL, 0, bg_iso_thread, &iso, 0, NULL);
+    WaitForSingleObject(iso.ready, 5000);
+    SetEvent(iso.go);
+    WaitForSingleObject(th, 5000);
+    CHECK(iso.set_focus_ret == NULL && iso.ncact_seen == 0 && iso.act_seen == 0,
+          "bg thread (!owns_fg) SetActiveWindow+SetFocus returned %p (want NULL), ncact=%d act=%d",
+          (void *)iso.set_focus_ret, iso.ncact_seen, iso.act_seen);
+    CHECK(GetFocus() == fg, "fg focus preserved after bg SetActiveWindow+SetFocus");
+    CloseHandle(th);
+    CloseHandle(iso.ready);
+    CloseHandle(iso.go);
+    DestroyWindow(fg);
 }
 
 /* ---- 9. WS_CLIPCHILDREN RedrawWindow(RDW_ERASE) fully covered by child skips parent WM_ERASEBKGND ---- */
@@ -954,6 +1009,86 @@ static void test_setparent_visible_popup(void)
     DestroyWindow(cyc_par);
 }
 
+/* ---- 12. SC_KEYMENU on WS_SYSMENU vs ~WS_SYSMENU + SendInput(MOUSEEVENTF_MOVE) -> QS_MOUSEMOVE ---- */
+static int g_km_enter = 0, g_km_exit = 0;
+static LRESULT CALLBACK km_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_ENTERMENULOOP) g_km_enter++;
+    if (m == WM_EXITMENULOOP) g_km_exit++;
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void send_vk(WORD vk, BOOL up)
+{
+    INPUT in;
+    memset(&in, 0, sizeof(in));
+    in.type = INPUT_KEYBOARD;
+    in.ki.wVk = vk;
+    in.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    SendInput(1, &in, sizeof(in));
+}
+
+static void test_sc_keymenu_and_mousemove_qs(void)
+{
+    WNDCLASSW wc = { 0 };
+    wc.lpfnWndProc = km_proc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"WaveBMKeyMenu";
+    RegisterClassW(&wc);
+
+    /* Menu-less WS_OVERLAPPEDWINDOW (has WS_SYSMENU): lone VK_LMENU release enters SC_KEYMENU
+     * modal loop and VK_ESCAPE exits it cleanly. */
+    HWND ws = CreateWindowExW(0, L"WaveBMKeyMenu", L"km_sys", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              20, 20, 160, 120, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(ws);
+    SetFocus(ws);
+    pump_all();
+    g_km_enter = g_km_exit = 0;
+    send_vk(VK_LMENU, FALSE);
+    pump_all();
+    send_vk(VK_LMENU, TRUE);
+    send_vk(VK_ESCAPE, FALSE);
+    send_vk(VK_ESCAPE, TRUE);
+    pump_all();
+    CHECK(g_km_enter == 1 && g_km_exit == 1,
+          "WS_SYSMENU lone VK_LMENU enters/exits SC_KEYMENU cleanly (enter=%d exit=%d)", g_km_enter, g_km_exit);
+    DestroyWindow(ws);
+
+    /* Same window without WS_SYSMENU: lone VK_LMENU release does NOT enter menu mode. */
+    HWND wns = CreateWindowExW(0, L"WaveBMKeyMenu", L"km_nosys", (WS_OVERLAPPEDWINDOW & ~WS_SYSMENU) | WS_VISIBLE,
+                               20, 20, 160, 120, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(wns);
+    SetFocus(wns);
+    pump_all();
+    g_km_enter = g_km_exit = 0;
+    send_vk(VK_LMENU, FALSE);
+    pump_all();
+    send_vk(VK_LMENU, TRUE);
+    pump_all();
+    CHECK(g_km_enter == 0 && g_km_exit == 0,
+          "~WS_SYSMENU lone VK_LMENU does not enter menu loop (enter=%d exit=%d)", g_km_enter, g_km_exit);
+    DestroyWindow(wns);
+
+    /* After test_xproc_and_httransparent restored cursor, SendInput(MOUSEEVENTF_MOVE) over (0,0)-(200,200)
+     * must queue QS_MOUSEMOVE (regression check for msgqueue.c:497). */
+    HWND mw = CreateWindowExW(0, L"STATIC", L"mv", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              0, 0, 200, 200, NULL, NULL, wc.hInstance, NULL);
+    SetForegroundWindow(mw);
+    SetFocus(mw);
+    pump_all();
+    GetQueueStatus(QS_ALLINPUT);
+    INPUT mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.type = INPUT_MOUSE;
+    mi.mi.dx = 3;
+    mi.mi.dy = 3;
+    mi.mi.dwFlags = MOUSEEVENTF_MOVE;
+    CHECK(SendInput(1, &mi, sizeof(mi)) == 1, "SendInput(MOUSEEVENTF_MOVE) succeeded");
+    CHECK((HIWORD(GetQueueStatus(QS_MOUSEMOVE)) & QS_MOUSEMOVE) != 0,
+          "SendInput(MOUSEEVENTF_MOVE) sets QS_MOUSEMOVE");
+    DestroyWindow(mw);
+}
+
 int main(int argc, char **argv)
 {
     if (argc == 5 && strcmp(argv[1], "--xproc-child") == 0) {
@@ -972,6 +1107,7 @@ int main(int argc, char **argv)
     test_clipchildren_covered_no_erase();
     test_minimize_order();
     test_setparent_visible_popup();
+    test_sc_keymenu_and_mousemove_qs();
 
     if (g_fails) {
         fprintf(stderr, "TEST_WAVE_BM_U32_BURN2_1439 FAILED (%d)\n", g_fails);

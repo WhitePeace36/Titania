@@ -1587,7 +1587,8 @@ static inline bool fg_owned_by_me(HWND cur_act)
 static WINAPI HWND tt_SetActiveWindow(HWND h)
 {
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-    bool fg_mine = fg_owned_by_me(o) && fg_allowed();
+    bool owns_fg = fg_owned_by_me(o);
+    bool fg_mine = owns_fg && fg_allowed();
     HWND prev = tt_GetActiveWindow();
     if (!h) {
         if (!prev) return NULL;
@@ -1619,11 +1620,13 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     if (!own_input_queue(w)) return NULL;
     if (hooked(WH_CBT_) && h != prev && cbt_refuses_activation(h, false)) return NULL;
     if (!fg_mine) {
-        /* DD3: SetActiveWindow from a background thread updates the attached input queue's active
-         * window without stealing global foreground. When activating a window owned by a different
-         * attached thread (msg.c:20225), notify deactivation/activation and move queue focus into `h`. */
+        /* DD3: SetActiveWindow from a background thread (!owns_fg) with no prior active window
+         * (!prev) updates only the queue's active window without stealing global foreground or
+         * pre-populating bg focus (unless activating another attached thread's window, msg.c:20225).
+         * When switching from an existing active window (prev != NULL, msg.c:16941) or when no
+         * other thread holds foreground (owns_fg && !fg_allowed()), deliver local activation. */
         set_thread_active(w, h);
-        if (h != prev && w->thread) {
+        if (h != prev && w->thread && (owns_fg || prev || w->thread != tt_ensure_thread())) {
             if (prev) {
                 if (tt_window *pw = tt_window_get(prev); pw && !pw->destroyed) {
                     send_notify(prev, WM_NCACTIVATE, FALSE, (LPARAM)h);
