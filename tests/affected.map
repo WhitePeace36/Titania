@@ -8947,3 +8947,16 @@ src/menu.cpp                 ^test_user32_controls_1440\b
 tests/test_user32_controls_1440.c ^test_user32_controls_1440\b
 src/clipboard.cpp            ^(user32_585|test_user32_controls_1440)\b
 tests/cc6_ctx.h              ^(wave_958|wave_1044_sweep83_84|wave_1384_p4_gfx_ole_ui2)\b
+src/ws2_32_sock.cpp            ^test_perf_storm_net_fs_ldr_1440\b
+src/ws2_32_dns.cpp             ^test_perf_storm_net_fs_ldr_1440\b
+src/iocp.cpp                   ^test_perf_storm_net_fs_ldr_1440\b
+src/file.cpp                   ^test_perf_storm_net_fs_ldr_1440\b
+src/file_path.cpp              ^test_perf_storm_net_fs_ldr_1440\b
+src/file_lock.cpp              ^test_perf_storm_net_fs_ldr_1440\b
+src/dirwatch.cpp               ^test_perf_storm_net_fs_ldr_1440\b
+src/loader_api.cpp             ^test_perf_storm_net_fs_ldr_1440\b
+src/actctx.cpp                 ^test_perf_storm_net_fs_ldr_1440\b
+src/crypt_msg.cpp              ^test_perf_storm_net_fs_ldr_1440\b
+src/crypt32.cpp                ^test_perf_storm_net_fs_ldr_1440\b
+src/crypt_cert.cpp             ^test_perf_storm_net_fs_ldr_1440\b
+tests/test_perf_storm_net_fs_ldr_1440.c ^test_perf_storm_net_fs_ldr_1440\b
