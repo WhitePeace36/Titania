@@ -488,6 +488,74 @@ typedef struct {
 } IWMReaderAdv4_v;
 struct IWMReaderAdv4_t { const IWMReaderAdv4_v *v; };
 
+typedef struct IWMReader_t IWMReader_t;
+typedef struct {
+    HRESULT (WINAPI *QueryInterface)(IWMReader_t *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(IWMReader_t *);
+    ULONG   (WINAPI *Release)(IWMReader_t *);
+    HRESULT (WINAPI *Open)(IWMReader_t *, const WCHAR *, IUnknown *, void *);
+    HRESULT (WINAPI *Close)(IWMReader_t *);
+} IWMReader_v;
+struct IWMReader_t { const IWMReader_v *v; };
+
+typedef struct {
+    const void *lpVtbl;
+    LONG refs;
+    HANDLE opened_ev;
+    HANDLE closed_ev;
+} MockReaderCb;
+static HRESULT WINAPI mrc_qi(IUnknown *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &kIID_IWMStatusCallback)) {
+        InterlockedIncrement(&((MockReaderCb *)s)->refs);
+        *out = s;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI mrc_ar(IUnknown *s) { return (ULONG)InterlockedIncrement(&((MockReaderCb *)s)->refs); }
+static ULONG WINAPI mrc_rl(IUnknown *s) { return (ULONG)InterlockedDecrement(&((MockReaderCb *)s)->refs); }
+static HRESULT WINAPI mrc_onstatus(IUnknown *s, int st, HRESULT hr, int type, BYTE *val, void *ctx)
+{
+    MockReaderCb *m = (MockReaderCb *)s;
+    (void)hr; (void)type; (void)val; (void)ctx;
+    if (st == 1 && m->opened_ev) SetEvent(m->opened_ev);
+    if (st == 13 && m->closed_ev) SetEvent(m->closed_ev);
+    return S_OK;
+}
+static HRESULT WINAPI mrc_onsample(IUnknown *s, DWORD o, ULONGLONG t, ULONGLONG d, DWORD f, void *b, void *c)
+{
+    (void)s; (void)o; (void)t; (void)d; (void)f; (void)b; (void)c;
+    return S_OK;
+}
+static const void *const mrc_vtbl[] = { (void *)mrc_qi, (void *)mrc_ar, (void *)mrc_rl, (void *)mrc_onstatus, (void *)mrc_onsample };
+
+static DWORD write_tiny_wav(const WCHAR *path)
+{
+    BYTE wav[44 + 64];
+    memset(wav, 0, sizeof wav);
+    memcpy(wav + 0, "RIFF", 4);
+    *(DWORD *)(wav + 4) = 36 + 64;
+    memcpy(wav + 8, "WAVEfmt ", 8);
+    *(DWORD *)(wav + 16) = 16;
+    *(WORD  *)(wav + 20) = 1;
+    *(WORD  *)(wav + 22) = 1;
+    *(DWORD *)(wav + 24) = 8000;
+    *(DWORD *)(wav + 28) = 16000;
+    *(WORD  *)(wav + 32) = 2;
+    *(WORD  *)(wav + 34) = 16;
+    memcpy(wav + 36, "data", 4);
+    *(DWORD *)(wav + 40) = 64;
+    HANDLE hf = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    DWORD wr = 0;
+    WriteFile(hf, wav, sizeof wav, &wr, NULL);
+    CloseHandle(hf);
+    return wr;
+}
+
 /* Mock IWMStatusCallback for Indexer::StartIndexing */
 typedef struct {
     const void *lpVtbl;
@@ -739,6 +807,25 @@ static void test_mfwriter_sink_and_mft(void)
                 if (cur) IMFMediaType_Release(cur);
                 IMFMediaTypeHandler_Release(mth);
             }
+            /* Finding 6: PlaceMarker queues MEStreamSinkMarker(306) with copied PROPVARIANT */
+            PROPVARIANT mctx;
+            PropVariantInit(&mctx);
+            mctx.vt = VT_UI4;
+            mctx.ulVal = 0x13579BDFu;
+            CHECK(IMFStreamSink_PlaceMarker(ss, MFSTREAMSINK_MARKER_DEFAULT, NULL, &mctx) == S_OK, "FileStreamSink PlaceMarker");
+            IMFMediaEvent *mev = NULL;
+            hr = IMFStreamSink_GetEvent(ss, MF_EVENT_FLAG_NO_WAIT, &mev);
+            CHECK(hr == S_OK && mev != NULL, "FileStreamSink GetEvent(marker) hr=0x%08lx", (unsigned long)hr);
+            if (mev) {
+                MediaEventType et = 0;
+                PROPVARIANT evv; PropVariantInit(&evv);
+                IMFMediaEvent_GetType(mev, &et);
+                IMFMediaEvent_GetValue(mev, &evv);
+                CHECK(et == 306 /* MEStreamSinkMarker */ && evv.vt == VT_UI4 && evv.ulVal == 0x13579BDFu,
+                      "FileStreamSink marker event type=%lu val=0x%lx", (unsigned long)et, (unsigned long)evv.ulVal);
+                PropVariantClear(&evv);
+                IMFMediaEvent_Release(mev);
+            }
             IMFStreamSink_Release(ss);
         }
         CHECK(IMFMediaSink_GetStreamSinkById(ms, 0, &ss) == S_OK && ss, "FileMediaSink GetStreamSinkById(0)");
@@ -750,6 +837,100 @@ static void test_mfwriter_sink_and_mft(void)
     IMFSinkWriter_Finalize(sw);
     IMFSinkWriter_Release(sw);
     DeleteFileW(wav_path);
+
+    /* Finding 7: SinkEncoderMft ProcessInput / ProcessOutput / undersized buffer preservation */
+    WCHAR mp4_path[MAX_PATH];
+    swprintf(mp4_path, MAX_PATH, L"%sp2_mfwriter_%lu.mp4", tmp_dir, (unsigned long)GetCurrentProcessId());
+    IMFSinkWriter *sw2 = NULL;
+    if (MFCreateSinkWriterFromURL(mp4_path, NULL, NULL, &sw2) == S_OK && sw2) {
+        IMFMediaType *aac = NULL, *pcm = NULL;
+        MFCreateMediaType(&aac);
+        IMFMediaType_SetGUID(aac, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        IMFMediaType_SetGUID(aac, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
+        IMFMediaType_SetUINT32(aac, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+        IMFMediaType_SetUINT32(aac, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+        IMFMediaType_SetUINT32(aac, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        IMFMediaType_SetUINT32(aac, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+        MFCreateMediaType(&pcm);
+        IMFMediaType_SetGUID(pcm, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+        IMFMediaType_SetGUID(pcm, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+        IMFMediaType_SetUINT32(pcm, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 176400);
+
+        DWORD sidx2 = 99;
+        if (IMFSinkWriter_AddStream(sw2, aac, &sidx2) == S_OK &&
+            IMFSinkWriter_SetInputMediaType(sw2, 0, pcm, NULL) == S_OK) {
+            IMFSinkWriterEx *swex = NULL;
+            if (IMFSinkWriter_QueryInterface(sw2, &IID_IMFSinkWriterEx, (void **)&swex) == S_OK && swex) {
+                GUID cat = {0}; IMFTransform *enc = NULL;
+                hr = IMFSinkWriterEx_GetTransformForStream(swex, 0, 0, &cat, &enc);
+                CHECK(hr == S_OK && enc != NULL, "SinkWriterEx GetTransformForStream(0,0) hr=0x%08lx", (unsigned long)hr);
+                if (enc) {
+                    IMFAttributes *ea = NULL;
+                    CHECK(IMFTransform_GetAttributes(enc, &ea) == S_OK && ea, "SinkEncoderMft GetAttributes");
+                    if (ea) IMFAttributes_Release(ea);
+                    CHECK(IMFTransform_SetOutputBounds(enc, 0, 5000) == S_OK, "SinkEncoderMft SetOutputBounds");
+
+                    /* Bad guest COM sample pointer -> E_INVALIDARG (no crash) */
+                    void *bad_vtbl = (void *)(ULONG_PTR)0x1;
+                    CHECK(IMFTransform_ProcessInput(enc, 0, (IMFSample *)&bad_vtbl, 0) == E_INVALIDARG, "SinkEncoderMft ProcessInput bad COM");
+
+                    /* Real 64-byte sample round-trip + undersized output preservation */
+                    IMFSample *in_s = NULL, *small_s = NULL, *ok_s = NULL;
+                    IMFMediaBuffer *in_b = NULL, *small_b = NULL, *ok_b = NULL;
+                    MFCreateSample(&in_s); MFCreateMemoryBuffer(64, &in_b);
+                    BYTE *p = NULL;
+                    IMFMediaBuffer_Lock(in_b, &p, NULL, NULL);
+                    memset(p, 0x5A, 64);
+                    IMFMediaBuffer_Unlock(in_b);
+                    IMFMediaBuffer_SetCurrentLength(in_b, 64);
+                    IMFSample_AddBuffer(in_s, in_b);
+                    IMFSample_SetSampleTime(in_s, 123456);
+                    IMFMediaBuffer_Release(in_b);
+
+                    CHECK(IMFTransform_ProcessInput(enc, 0, in_s, 0) == S_OK, "SinkEncoderMft ProcessInput");
+                    DWORD ost = 0;
+                    CHECK(IMFTransform_GetOutputStatus(enc, &ost) == S_OK && ost == 1, "SinkEncoderMft GetOutputStatus==1");
+
+                    /* Undersized 4-byte output buffer must fail AND preserve pending sample */
+                    MFCreateSample(&small_s); MFCreateMemoryBuffer(4, &small_b);
+                    IMFSample_AddBuffer(small_s, small_b); IMFMediaBuffer_Release(small_b);
+                    MFT_OUTPUT_DATA_BUFFER odb = { 0, small_s, 0, NULL };
+                    DWORD pstat = 0;
+                    hr = IMFTransform_ProcessOutput(enc, 0, 1, &odb, &pstat);
+                    CHECK(FAILED(hr), "SinkEncoderMft ProcessOutput undersized fails (hr=0x%08lx)", (unsigned long)hr);
+                    CHECK(IMFTransform_GetOutputStatus(enc, &ost) == S_OK && ost == 1, "SinkEncoderMft sample preserved after failed copy");
+                    IMFSample_Release(small_s);
+
+                    /* Properly sized 64-byte output buffer succeeds with exact bytes & timestamp */
+                    MFCreateSample(&ok_s); MFCreateMemoryBuffer(64, &ok_b);
+                    IMFSample_AddBuffer(ok_s, ok_b);
+                    odb.pSample = ok_s; odb.dwStatus = 0; odb.pEvents = NULL;
+                    CHECK(IMFTransform_ProcessOutput(enc, 0, 1, &odb, &pstat) == S_OK, "SinkEncoderMft ProcessOutput retry S_OK");
+                    DWORD got_len = 0; LONGLONG got_ts = 0;
+                    IMFMediaBuffer_GetCurrentLength(ok_b, &got_len);
+                    IMFSample_GetSampleTime(ok_s, &got_ts);
+                    CHECK(got_len == 64 && got_ts == 123456, "SinkEncoderMft copied len=%lu ts=%lld", (unsigned long)got_len, (long long)got_ts);
+                    IMFMediaBuffer_Release(ok_b);
+                    IMFSample_Release(ok_s);
+
+                    /* Now empty -> MF_E_TRANSFORM_NEED_MORE_INPUT */
+                    odb.pSample = NULL;
+                    CHECK(IMFTransform_ProcessOutput(enc, 0, 1, &odb, &pstat) == MF_E_TRANSFORM_NEED_MORE_INPUT, "SinkEncoderMft NEED_MORE_INPUT");
+                    IMFSample_Release(in_s);
+                    IMFTransform_Release(enc);
+                }
+                IMFSinkWriterEx_Release(swex);
+            }
+        }
+        IMFMediaType_Release(aac);
+        IMFMediaType_Release(pcm);
+        IMFSinkWriter_Release(sw2);
+        DeleteFileW(mp4_path);
+    }
 }
 
 /* ---- 5. mftransform.cpp (SetOutputBounds, DMO Get/SetInputMaxLatency, IPropertyStore) ---- */
@@ -835,6 +1016,12 @@ static void test_wmvcore_all(void)
         WCHAR buf[256]; DWORD len = 256;
         CHECK(prof->v->SetName(prof, L"TestProfile") == S_OK, "Profile SetName");
         CHECK(prof->v->GetName(prof, buf, &len) == S_OK && !wcscmp(buf, L"TestProfile"), "Profile GetName");
+        /* Finding 1: bad output string buffer returns E_POINTER instead of faulting */
+        len = 64;
+        CHECK(prof->v->GetName(prof, (WCHAR *)(ULONG_PTR)0x1, &len) == E_POINTER, "copy_wstr bad buf -> E_POINTER");
+        /* Finding 2: hostile COM pointer with bad vtable returns E_INVALIDARG (no crash) */
+        void *hostile_com = (void *)(ULONG_PTR)0x1;
+        CHECK(prof->v->AddStream(prof, (IWMStreamConfig_t *)&hostile_com) == E_INVALIDARG, "Profile AddStream hostile COM");
         CHECK(prof->v->SetDescription(prof, L"TestDesc") == S_OK, "Profile SetDescription");
         len = 256;
         CHECK(prof->v->GetDescription(prof, buf, &len) == S_OK && !wcscmp(buf, L"TestDesc"), "Profile GetDescription");
@@ -865,6 +1052,9 @@ static void test_wmvcore_all(void)
         ULONGLONG pkts = 99;
         CHECK(prof->v->GetExpectedPacketCount(prof, 0, &pkts) == S_OK && pkts == 0, "GetExpectedPacketCount(0)==0");
         CHECK(prof->v->GetExpectedPacketCount(prof, 10000, &pkts) == S_OK && pkts > 0, "GetExpectedPacketCount(10s)>0 (%llu)", (unsigned long long)pkts);
+        /* Finding 9: huge duration doesn't wrap to small number */
+        CHECK(prof->v->GetExpectedPacketCount(prof, 0xFFFFFFFFFFFFFFFFULL, &pkts) == S_OK && pkts > 1000000000ULL,
+              "GetExpectedPacketCount(MAX) no wrap (%llu)", (unsigned long long)pkts);
 
         /* MutualExclusion */
         IUnknown *me_u = NULL;
@@ -1120,6 +1310,15 @@ static void test_wmvcore_all(void)
             CHECK(WaitForSingleObject(sem, 2000) == WAIT_OBJECT_0, "RefClock AdvisePeriodic fired");
             CHECK(IReferenceClock_Unadvise(rc, c2) == S_OK, "RefClock Unadvise");
             CHECK(IReferenceClock_Unadvise(rc, c2) == S_FALSE, "RefClock double Unadvise");
+            /* Finding 3: signed 64-bit overflow and far-future (>32-bit time_t) deadlines don't spin or fire early */
+            HANDLE ev_far = CreateEventW(NULL, TRUE, FALSE, NULL);
+            DWORD_PTR c_ovf = 0, c_far = 0;
+            CHECK(IReferenceClock_AdviseTime(rc, 0x7FFFFFFFFFFFF000LL, 0x100000LL, (HEVENT)(ULONG_PTR)ev_far, &c_ovf) == S_OK && c_ovf != 0, "RefClock AdviseTime overflow sat");
+            CHECK(IReferenceClock_AdviseTime(rc, t1, 0x7000000000000000LL, (HEVENT)(ULONG_PTR)ev_far, &c_far) == S_OK && c_far != 0, "RefClock AdviseTime far future");
+            CHECK(WaitForSingleObject(ev_far, 30) == WAIT_TIMEOUT, "RefClock far-future did not fire early");
+            CHECK(IReferenceClock_Unadvise(rc, c_ovf) == S_OK, "RefClock Unadvise overflow");
+            CHECK(IReferenceClock_Unadvise(rc, c_far) == S_OK, "RefClock Unadvise far-future");
+            CloseHandle(ev_far);
             CloseHandle(sem);
             IReferenceClock_Release(rc);
         }
@@ -1138,7 +1337,9 @@ static void test_wmvcore_all(void)
         IWMTypeNeg_t *tn = NULL;
         CHECK(IUnknown_QueryInterface(ar_unk, &kIID_IWMReaderTypeNegotiation, (void **)&tn) == S_OK && tn, "QI TypeNegotiation");
         if (tn) {
+            void *hostile_com2 = (void *)(ULONG_PTR)0x1;
             CHECK(tn->v->TryOutputProps(tn, 0, NULL) == E_INVALIDARG, "TryOutputProps NULL");
+            CHECK(tn->v->TryOutputProps(tn, 0, (IUnknown *)&hostile_com2) == E_INVALIDARG, "TryOutputProps hostile COM");
             tn->v->Release(tn);
         }
 
@@ -1151,6 +1352,9 @@ static void test_wmvcore_all(void)
             CHECK(nc->v->SetUDPPortRanges(nc, &badr, 1) == E_INVALIDARG, "NetCfg bad UDP range");
             CHECK(nc->v->SetUDPPortRanges(nc, r, 2) == S_OK, "NetCfg SetUDPPortRanges");
             CHECK(nc->v->GetUDPPortRanges(nc, ro, &rcnt) == S_OK && rcnt == 2 && ro[0].wPortBegin == 7000 && ro[1].wPortEnd == 8005, "NetCfg GetUDPPortRanges");
+            /* Finding 4: huge cap (0x40000001 wraps 32-bit size_t*4 to 4 on i386) must fail probe with E_POINTER */
+            DWORD ovf_cap = 0x40000001u;
+            CHECK(nc->v->GetUDPPortRanges(nc, ro, &ovf_cap) == E_POINTER, "NetCfg GetUDPPortRanges overflow cap -> E_POINTER");
 
             int ps = -1; DWORD port = 0, blen = 64; WCHAR sbuf[64]; BOOL byp = FALSE, rerun = FALSE;
             CHECK(nc->v->SetProxySettings(nc, L"HTTP", 2) == S_OK, "NetCfg SetProxySettings");
@@ -1182,6 +1386,35 @@ static void test_wmvcore_all(void)
             CHECK(a4->v->StopNetStreaming(a4) == kNS_E_INVALID_REQUEST, "Adv4 StopNetStreaming closed");
             CHECK(a4->v->StartAtPosition(a4, 1, &z, &z, 99, 1.0f, NULL) == E_INVALIDARG, "Adv4 StartAtPosition bad fmt");
             CHECK(a4->v->SaveFileAs(a4, L"C:\\out.wmv") == kNS_E_INVALID_REQUEST, "Adv4 SaveFileAs closed");
+
+            /* Finding 5: unprobed Open URL -> E_POINTER; SaveFileAs onto same file preserves contents */
+            IWMReader_t *rdr = (IWMReader_t *)ar_unk;
+            MockReaderCb rcb = { mrc_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+            CHECK(rdr->v->Open(rdr, (const WCHAR *)(ULONG_PTR)0x1, (IUnknown *)&rcb, NULL) == E_POINTER, "AsyncReader Open bad URL -> E_POINTER");
+
+            WCHAR tmp_dir[MAX_PATH], wav_in[MAX_PATH], wav_out[MAX_PATH];
+            GetTempPathW(MAX_PATH, tmp_dir);
+            swprintf(wav_in, MAX_PATH, L"%sp2_saveas_in_%lu.wav", tmp_dir, (unsigned long)GetCurrentProcessId());
+            swprintf(wav_out, MAX_PATH, L"%sp2_saveas_out_%lu.wav", tmp_dir, (unsigned long)GetCurrentProcessId());
+            DWORD orig_sz = write_tiny_wav(wav_in);
+            if (orig_sz > 0 && rdr->v->Open(rdr, wav_in, (IUnknown *)&rcb, NULL) == S_OK) {
+                CHECK(WaitForSingleObject(rcb.opened_ev, 5000) == WAIT_OBJECT_0, "AsyncReader WMT_OPENED");
+                WCHAR got_url[MAX_PATH]; DWORD gl = MAX_PATH;
+                CHECK(a4->v->GetURL(a4, got_url, &gl) == S_OK && !wcscmp(got_url, wav_in), "Adv4 GetURL open");
+                CHECK(a4->v->SaveFileAs(a4, wav_in) == S_OK, "Adv4 SaveFileAs same path");
+                WIN32_FILE_ATTRIBUTE_DATA fad;
+                CHECK(GetFileAttributesExW(wav_in, GetFileExInfoStandard, &fad) && fad.nFileSizeLow == orig_sz,
+                      "SaveFileAs same-file preserved size (%lu vs %lu)", (unsigned long)fad.nFileSizeLow, (unsigned long)orig_sz);
+                CHECK(a4->v->SaveFileAs(a4, wav_out) == S_OK, "Adv4 SaveFileAs copy path");
+                CHECK(GetFileAttributesExW(wav_out, GetFileExInfoStandard, &fad) && fad.nFileSizeLow == orig_sz,
+                      "SaveFileAs copy size (%lu vs %lu)", (unsigned long)fad.nFileSizeLow, (unsigned long)orig_sz);
+                rdr->v->Close(rdr);
+                WaitForSingleObject(rcb.closed_ev, 5000);
+            }
+            CloseHandle(rcb.opened_ev);
+            CloseHandle(rcb.closed_ev);
+            DeleteFileW(wav_in);
+            DeleteFileW(wav_out);
             a4->v->Release(a4);
         }
         CHECK(IUnknown_Release(ar_unk) == 0, "AsyncReader refcount 0");
@@ -1212,6 +1445,7 @@ static void test_wmvcore_all(void)
         DWORD port = 0, ulen = 64; WCHAR ubuf[64];
         CHECK(ns->v->Open(ns, NULL) == E_POINTER, "NetSink Open NULL");
         CHECK(ns->v->Open(ns, &port) == S_OK && port == 8080, "NetSink Open(0)->8080");
+        CHECK(ns->v->GetHostURL(ns, ubuf, (DWORD *)(ULONG_PTR)0x1) == E_POINTER, "NetSink GetHostURL bad len -> E_POINTER");
         CHECK(ns->v->GetHostURL(ns, ubuf, &ulen) == S_OK && !wcscmp(ubuf, L"http://localhost:8080/"), "NetSink GetHostURL");
         CHECK(ns->v->Close(ns) == S_OK, "NetSink Close");
         ns->v->Release(ns);

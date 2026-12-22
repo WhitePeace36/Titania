@@ -20,6 +20,7 @@
  */
 #include "mf_ffmpeg.h"
 #include "mf_d3d.h"
+#include "util/com_box.h"
 #include "util/guid.h"
 #include <pthread.h>
 #include <dlfcn.h>
@@ -267,7 +268,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
     }
     ~SinkEncoderMft()
     {
-        if (pending_) pending_->Release();
+        if (pending_) tt::com_release_safe(pending_);
         if (in_) in_->Release();
         if (out_) out_->Release();
         if (attrs_) attrs_->Release();
@@ -326,11 +327,11 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (flags & ~1u) return E_INVALIDARG;
         IMFMediaType_ *clone = nullptr;
         if (t) {
-            if (!tt_mem_readable(t, sizeof(void *))) return E_INVALIDARG;
+            if (!tt_probe_com_iface(t, 33, true)) return E_INVALIDARG;
             if (flags & 1u) return S_OK;
             HRESULT hr = tt_mf_create_media_type(&clone);
             if (hr < 0 || !clone) return hr < 0 ? hr : E_OUTOFMEMORY;
-            hr = t->CopyAllItems(clone);
+            { tt::AppCall app; hr = t->CopyAllItems(clone); }
             if (hr < 0) { clone->Release(); return hr; }
         } else if (flags & 1u) {
             return S_OK;
@@ -346,11 +347,11 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (flags & ~1u) return E_INVALIDARG;
         IMFMediaType_ *clone = nullptr;
         if (t) {
-            if (!tt_mem_readable(t, sizeof(void *))) return E_INVALIDARG;
+            if (!tt_probe_com_iface(t, 33, true)) return E_INVALIDARG;
             if (flags & 1u) return S_OK;
             HRESULT hr = tt_mf_create_media_type(&clone);
             if (hr < 0 || !clone) return hr < 0 ? hr : E_OUTOFMEMORY;
-            hr = t->CopyAllItems(clone);
+            { tt::AppCall app; hr = t->CopyAllItems(clone); }
             if (hr < 0) { clone->Release(); return hr; }
         } else if (flags & 1u) {
             return S_OK;
@@ -418,16 +419,17 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */) {
             IMFSample_ *drop = nullptr;
             { tt::ScopedLock l(lock_); drop = pending_; pending_ = nullptr; }
-            if (drop) drop->Release();
+            if (drop) tt::com_release_safe(drop);
         }
         return S_OK;
     }
     HRESULT WINAPI ProcessInput(DWORD id, IMFSample_ *sample, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        if (!sample || !tt_mem_readable(sample, sizeof(void *))) return E_POINTER;
+        if (!sample) return E_POINTER;
+        if (!tt_probe_com_iface(sample, 45, true)) return E_INVALIDARG;
         if (flags) return E_INVALIDARG;
-        sample->AddRef();
+        if (!tt::com_addref_safe(sample)) return E_INVALIDARG;
         HRESULT hr = S_OK;
         {
             tt::ScopedLock l(lock_);
@@ -435,7 +437,7 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
             else if (pending_) hr = MF_E_NOTACCEPTING;
             else pending_ = sample;
         }
-        if (hr < 0) sample->Release();
+        if (hr < 0) tt::com_release_safe(sample);
         return hr;
     }
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
@@ -445,6 +447,8 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         if (flags || n < 1) return E_INVALIDARG;
         if (!tt_mem_writable(bufs, sizeof(*bufs))) return E_POINTER;
         if (bufs[0].dwStreamID != 0) return MF_E_INVALIDSTREAMNUMBER;
+        IMFSample_ *out_sample = bufs[0].pSample;
+        if (out_sample && !tt_probe_com_iface(out_sample, 45, true)) return E_INVALIDARG;
         IMFSample_ *src = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -455,20 +459,46 @@ struct SinkEncoderMft final : tt::Com<SinkEncoderMft, IMFTransform_> {
         }
         bufs[0].dwStatus = 0;
         bufs[0].pEvents = nullptr;
-        if (bufs[0].pSample) {
-            LONGLONG ts = 0, dur = 0; DWORD sf = 0;
-            if (src->GetSampleTime(&ts) >= 0) bufs[0].pSample->SetSampleTime(ts);
-            if (src->GetSampleDuration(&dur) >= 0) bufs[0].pSample->SetSampleDuration(dur);
-            if (src->GetSampleFlags(&sf) >= 0) bufs[0].pSample->SetSampleFlags(sf);
-            DWORD cnt = 0;
-            if (bufs[0].pSample->GetBufferCount(&cnt) >= 0 && cnt > 0) {
-                IMFMediaBuffer_ *dst = nullptr;
-                if (bufs[0].pSample->GetBufferByIndex(0, &dst) >= 0 && dst) {
-                    src->CopyToBuffer(dst);
-                    dst->Release();
+        if (out_sample) {
+            auto restore_src = [&]() {
+                bool kept = false;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (!pending_) { pending_ = src; kept = true; }
                 }
+                if (!kept) tt::com_release_safe(src);
+            };
+            DWORD cnt = 0;
+            HRESULT hr = E_FAIL;
+            { tt::AppCall app; hr = out_sample->GetBufferCount(&cnt); }
+            if (hr < 0 || cnt == 0) {
+                restore_src();
+                return hr < 0 ? hr : MF_E_BUFFERTOOSMALL;
             }
-            src->Release();
+            IMFMediaBuffer_ *dst = nullptr;
+            { tt::AppCall app; hr = out_sample->GetBufferByIndex(0, &dst); }
+            if (hr < 0 || !dst) {
+                restore_src();
+                return hr < 0 ? hr : MF_E_BUFFERTOOSMALL;
+            }
+            if (!tt_probe_com_iface(dst, 8, true)) {
+                restore_src();
+                return E_INVALIDARG;
+            }
+            { tt::AppCall app; hr = src->CopyToBuffer(dst); }
+            tt::com_release_safe(dst);
+            if (hr < 0) {
+                restore_src();
+                return hr;
+            }
+            LONGLONG ts = 0, dur = 0; DWORD sf = 0;
+            {
+                tt::AppCall app;
+                if (src->GetSampleTime(&ts) >= 0) out_sample->SetSampleTime(ts);
+                if (src->GetSampleDuration(&dur) >= 0) out_sample->SetSampleDuration(dur);
+                if (src->GetSampleFlags(&sf) >= 0) out_sample->SetSampleFlags(sf);
+            }
+            tt::com_release_safe(src);
         } else {
             bufs[0].pSample = src;
         }
@@ -1930,12 +1960,15 @@ class FileStreamSink final : public tt::Com<FileStreamSink, IMFStreamSink_> {
         HRESULT WINAPI IsMediaTypeSupported(IMFMediaType_ *t, IMFMediaType_ **closest) override
         {
             if (closest && tt_mem_writable(closest, sizeof(*closest))) *closest = nullptr;
-            if (!t || !tt_mem_readable(t, sizeof(void *))) return E_POINTER;
+            if (!t) return E_POINTER;
+            if (!tt_probe_com_iface(t, 34, true)) return E_INVALIDARG;
             IMFMediaType_ *cur = nullptr;
             HRESULT hr = GetCurrentMediaType(&cur);
             if (hr < 0 || !cur) return MF_E_INVALIDMEDIATYPE;
             GUID m1{}, m2{};
-            bool ok = cur->GetMajorType(&m1) >= 0 && t->GetMajorType(&m2) >= 0 && tt_guid_eq(m1, m2);
+            HRESULT hr2 = E_FAIL;
+            if (cur->GetMajorType(&m1) >= 0) { tt::AppCall app; hr2 = t->GetMajorType(&m2); }
+            bool ok = hr2 >= 0 && tt_guid_eq(m1, m2);
             cur->Release();
             return ok ? S_OK : MF_E_INVALIDMEDIATYPE;
         }
@@ -1958,7 +1991,8 @@ class FileStreamSink final : public tt::Com<FileStreamSink, IMFStreamSink_> {
         }
         HRESULT WINAPI SetCurrentMediaType(IMFMediaType_ *t) override
         {
-            if (!t || !tt_mem_readable(t, sizeof(void *))) return E_POINTER;
+            if (!t) return E_POINTER;
+            if (!tt_probe_com_iface(t, 34, true)) return E_INVALIDARG;
             return s_->w_->set_target(s_->index_, t, nullptr);
         }
         HRESULT WINAPI GetCurrentMediaType(IMFMediaType_ **out) override
@@ -2040,7 +2074,11 @@ public:
         return S_OK;
     }
     HRESULT WINAPI ProcessSample(IMFSample_ *s) override { return w_->WriteSample(index_, s); }
-    HRESULT WINAPI PlaceMarker(DWORD, const PROPVARIANT *, const PROPVARIANT *ctx) override { return w_->PlaceMarker(index_, (void *)ctx); }
+    HRESULT WINAPI PlaceMarker(DWORD, const PROPVARIANT *, const PROPVARIANT *ctx) override
+    {
+        if (ctx && !tt_mem_readable(ctx, sizeof(PROPVARIANT))) return E_POINTER;
+        return eq_ ? eq_->QueueEventParamVar(306 /* MEStreamSinkMarker */, GUID_NULL_, S_OK, ctx) : MF_E_SHUTDOWN;
+    }
     HRESULT WINAPI Flush() override { return w_->Flush(index_); }
 };
 }
