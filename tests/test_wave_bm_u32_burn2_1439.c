@@ -37,6 +37,73 @@ static void pump_all(void)
     }
 }
 
+/* ---- 0. SHM u32input2 dead-session reset + live-peer sharing (must run first before parent touches cursor/clip) ---- */
+static int run_shm_dirty_child(void)
+{
+    RECT cr = { 10, 10, 50, 50 };
+    if (!ClipCursor(&cr)) return 10;
+    if (!SetCursorPos(40, 35)) return 11;
+    /* Intentionally exit without resetting cursor or ClipCursor: next standalone session must clear both. */
+    return 0;
+}
+
+static int run_shm_live_child(void)
+{
+    POINT pt = { -1, -1 };
+    RECT cr = { 0 };
+    if (!GetCursorPos(&pt)) return 20;
+    if (!GetClipCursor(&cr)) return 21;
+    if (pt.x != 77 || pt.y != 88) return 22;
+    if (cr.left != 20 || cr.top != 20 || cr.right != 120 || cr.bottom != 120) return 23;
+    return 0;
+}
+
+static DWORD spawn_and_wait_self(const char *argv0, const char *flag, BOOL *spawned_out)
+{
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "\"%s\" %s", argv0, flag);
+    STARTUPINFOA si = { 0 };
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = { 0 };
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    *spawned_out = ok;
+    if (!ok) return 999;
+    DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+    DWORD ec = 998;
+    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return ec;
+}
+
+static void test_shm_session_reset_and_live_sharing(const char *argv0)
+{
+    /* (a) Dead session reset: parent has not initialized u32input2 yet; child dirties cursor+ClipCursor and exits. */
+    BOOL sp1 = FALSE;
+    DWORD ec1 = spawn_and_wait_self(argv0, "--shm-dirty-child", &sp1);
+    CHECK(sp1 && ec1 == 0, "shm-dirty-child exited 0 (spawned=%d ec=%lu)", sp1, (unsigned long)ec1);
+
+    POINT pt = { -1, -1 };
+    RECT clip = { 0 };
+    CHECK(GetCursorPos(&pt) && pt.x == 0 && pt.y == 0,
+          "dead-session SHM cursor reset to (0,0) (got %ld,%ld)", pt.x, pt.y);
+    CHECK(GetClipCursor(&clip) && clip.left == 0 && clip.top == 0 && clip.right > 50 && clip.bottom > 50,
+          "dead-session SHM ClipCursor reset to full desktop (got %ld,%ld,%ld,%ld)",
+          clip.left, clip.top, clip.right, clip.bottom);
+
+    /* (b) Live session sharing: parent now holds persistent F_RDLCK; child must see live cursor+ClipCursor. */
+    RECT live_cr = { 20, 20, 120, 120 };
+    CHECK(ClipCursor(&live_cr), "parent ClipCursor(20,20,120,120)");
+    CHECK(SetCursorPos(77, 88), "parent SetCursorPos(77,88)");
+    BOOL sp2 = FALSE;
+    DWORD ec2 = spawn_and_wait_self(argv0, "--shm-live-child", &sp2);
+    CHECK(sp2 && ec2 == 0, "live peer observed parent cursor+ClipCursor via SHM (spawned=%d ec=%lu)",
+          sp2, (unsigned long)ec2);
+
+    ClipCursor(NULL);
+    SetCursorPos(0, 0);
+}
+
 /* ---- 1. LoadKeyboardLayoutEx ---- */
 typedef HKL (WINAPI *LoadKeyboardLayoutEx_t)(HKL, LPCWSTR, UINT);
 
@@ -1091,10 +1158,15 @@ static void test_sc_keymenu_and_mousemove_qs(void)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && strcmp(argv[1], "--shm-dirty-child") == 0)
+        return run_shm_dirty_child();
+    if (argc == 2 && strcmp(argv[1], "--shm-live-child") == 0)
+        return run_shm_live_child();
     if (argc == 5 && strcmp(argv[1], "--xproc-child") == 0) {
         HWND fp = (HWND)(uintptr_t)_strtoui64(argv[2], NULL, 10);
         return run_xproc_child(fp, argv[3], argv[4]);
     }
+    test_shm_session_reset_and_live_sharing(argv[0]);
     test_load_kbd_layout_ex();
     test_layered_sticky_clickthrough();
     test_xproc_and_httransparent(argv[0]);
