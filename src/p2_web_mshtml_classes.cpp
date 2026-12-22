@@ -1577,6 +1577,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Load(IStream_m *pStm) override
         {
             if (!probe_com_obj(pStm, 4)) return E_INVALIDARG;
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             std::vector<uint8_t> raw;
             uint8_t chunk[4096];
             while (raw.size() < MAX_DOC_BYTES) {
@@ -1602,6 +1603,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Save(IStream_m *pStm, BOOL fClearDirty) override
         {
             if (!probe_com_obj(pStm, 5)) return E_INVALIDARG;
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             std::u16string full = o_->serialize_html();
             std::string utf8 = u16_to_utf8(full);
             ULONG written = 0;
@@ -1656,7 +1658,8 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI Load(BOOL, ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc, DWORD) override
         {
             if (!probe_com_obj(pimkName, 21)) return E_INVALIDARG;
-            if (pibc && !probe_com_obj(pibc)) return E_INVALIDARG;
+            if (pibc && !probe_com_obj(pibc, 11)) return E_INVALIDARG;
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             if (pibc) {
                 pthread_mutex_lock(&o_->mu_);
                 bool need_cs = !o_->client_site_;
@@ -1889,9 +1892,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             static constexpr HRESULT OLECMDERR_E_UNKNOWNGROUP_l = (HRESULT)0x80040104u;
             if (has_cg && !(cg == CGID_MSHTML_l)) return OLECMDERR_E_UNKNOWNGROUP_l;
             bool design = false;
+            DWORD justify = 0;
             {
                 pthread_mutex_lock(&o_->mu_);
                 design = tt_u16_ascii_ieq(o_->design_mode_, "On");
+                justify = o_->edit_justify_;
                 pthread_mutex_unlock(&o_->mu_);
             }
             static const DWORD kStdCmds[] = {
@@ -1906,7 +1911,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     if (id < sizeof(kStdCmds) / sizeof(kStdCmds[0])) f = kStdCmds[id];
                 } else {
                     if (id == 31 /* IDM_SELECTALL */) f = 3u;
-                    else if (design && (id == 57 || id == 59 || id == 60) && id == o_->edit_justify_) f = 7u;
+                    else if (design && (id == 57 || id == 59 || id == 60) && id == justify) f = 7u;
                     else f = design ? 3u : 1u;
                 }
                 prgCmds[i].cmdf = f;
@@ -2028,9 +2033,11 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT WINAPI IsScopedElement(IHTMLElement_m *, BOOL *pf) override { if (!pf || !tt_mem_writable(pf, sizeof(BOOL))) return E_POINTER; *pf = TRUE; return S_OK; }
         HRESULT WINAPI GetElementTagId(IHTMLElement_m *pElem, DWORD *ptagId) override
         {
-            if (!probe_com_obj(pElem) || !ptagId || !tt_mem_writable(ptagId, sizeof(DWORD))) return E_INVALIDARG;
+            if (!tt_probe_com_iface(pElem, 15, true) || !ptagId || !tt_mem_writable(ptagId, sizeof(DWORD))) return E_INVALIDARG;
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             BSTR tag = nullptr;
-            HRESULT hr = pElem->get_tagName(&tag);
+            HRESULT hr;
+            { tt::AppCall app; hr = pElem->get_tagName(&tag); }
             if (err_hr(hr)) return hr;
             hr = GetTagIDForName(tag, ptagId);
             if (tag) tt_SysFreeString(tag);
@@ -2131,6 +2138,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI LoadHistory(IStream_m *pStream, ttcom::IBindCtx *) override
         {
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             if (pStream && tt_probe_com_iface(pStream, 5)) {
                 uint32_t len = 0;
                 ULONG cb = 0;
@@ -2154,6 +2162,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         HRESULT WINAPI SaveHistory(IStream_m *pStream) override
         {
+            tt_mshtml::HostInnerPin pin(&o_->host_bridge_);
             if (pStream && tt_probe_com_iface(pStream, 5)) {
                 pthread_mutex_lock(&o_->mu_); std::u16string u = o_->url_; pthread_mutex_unlock(&o_->mu_);
                 uint32_t len = (uint32_t)std::min<size_t>(u.size(), 16384);
@@ -2211,7 +2220,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         {
             if (pcFetched) { if (!tt_mem_writable(pcFetched, sizeof(ULONG))) return E_POINTER; *pcFetched = 0; }
             if (celt == 0) return S_OK;
-            if (!rgcd || !tt_mem_writable(rgcd, (size_t)celt * sizeof(CONNECTDATA_m))) return E_POINTER;
+            if (!rgcd || !tt_probe_write_array(rgcd, celt, sizeof(CONNECTDATA_m))) return E_POINTER;
             ULONG n = 0;
             while (n < celt && pos_ < items_.size()) {
                 auto &it = items_[pos_++];
@@ -2448,9 +2457,15 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     struct DocHostBridge final : public tt_mshtml::IMshtmlDocumentHost {
         HtmlDocumentObj *o_;
         explicit DocHostBridge(HtmlDocumentObj *o) : o_(o) {}
-        void host_addref() override { o_->AddRef(); }
-        void host_release() override { o_->Release(); }
+        static void safe_guest_release(tt::IUnknown *u)
+        {
+            if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+        }
+        ULONG host_addref() override { return o_->AddRef(); }
+        ULONG host_release() override { return o_->Release(); }
         bool host_try_addref() override { return o_->try_addref(); }
+        void host_addref_inner() override { o_->inner_addref(); }
+        void host_release_inner() override { o_->inner_release(); }
         std::u16string host_get_url() override
         {
             pthread_mutex_lock(&o_->mu_);
@@ -2470,6 +2485,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
         }
         HRESULT host_qi_doc(const GUID &iid, void **ppv) override { return o_->QueryInterface(iid, ppv); }
+        HRESULT host_qi_inner(const GUID &iid, void **ppv) override { return o_->inner_qi(iid, ppv); }
         void host_fire_readystate_notify() override
         {
             pthread_mutex_lock(&o_->mu_);
@@ -2489,17 +2505,19 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (ok_hr(host_get_client_site(IID_IServiceProvider_m, reinterpret_cast<void **>(&sp))) && sp) {
                     static constexpr GUID IID_IWebBrowser2_l = { 0xD30C1661, 0xCDAF, 0x11D0, { 0x8A,0x3E,0x00,0xC0,0x4F,0xC9,0xE2,0x6E } };
                     tt::IUnknown *wb2 = nullptr;
-                    HRESULT qhr;
-                    { tt::AppCall app; qhr = sp->QueryService(IID_IWebBrowserApp_m, IID_IWebBrowser2_l, reinterpret_cast<void **>(&wb2)); }
-                    { tt::AppCall app; sp->Release(); }
-                    IWebBrowserPriv_m *wbp = nullptr;
-                    if (ok_hr(qhr) && wb2 && tt_probe_com_iface(wb2)) {
-                        { tt::AppCall app; qhr = wb2->QueryInterface(IID_IWebBrowserPriv_m, reinterpret_cast<void **>(&wbp)); }
-                        { tt::AppCall app; wb2->Release(); }
-                    } else if (wb2) {
-                        { tt::AppCall app; wb2->Release(); }
+                    HRESULT qhr = E_FAIL;
+                    if (tt_probe_com_iface(sp, 4, true)) {
+                        tt::AppCall app; qhr = sp->QueryService(IID_IWebBrowserApp_m, IID_IWebBrowser2_l, reinterpret_cast<void **>(&wb2));
                     }
-                    if (ok_hr(qhr) && wbp && tt_probe_com_iface(wbp, 5)) {
+                    safe_guest_release(sp);
+                    IWebBrowserPriv_m *wbp = nullptr;
+                    if (ok_hr(qhr) && wb2 && tt_probe_com_iface(wb2, 3, true)) {
+                        { tt::AppCall app; qhr = wb2->QueryInterface(IID_IWebBrowserPriv_m, reinterpret_cast<void **>(&wbp)); }
+                        safe_guest_release(wb2);
+                    } else {
+                        safe_guest_release(wb2);
+                    }
+                    if (ok_hr(qhr) && wbp && tt_probe_com_iface(wbp, 5, true)) {
                         VARIANT vuri{}, vflags{};
                         tt_VariantInit(&vuri);
                         vuri.vt = VT_BSTR;
@@ -2514,62 +2532,66 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         { tt::AppCall app; wbp->NavigateWithBindCtx(&vuri, &vflags, nullptr, nullptr, nullptr, bc, nullptr); }
                         if (bc) { tt::AppCall app; bc->Release(); }
                         tt_VariantClear(&vuri);
-                        { tt::AppCall app; wbp->Release(); }
+                        safe_guest_release(wbp);
                         return;
                     }
-                    if (wbp) { tt::AppCall app; wbp->Release(); }
+                    safe_guest_release(wbp);
                 }
             }
             o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
             IOleCommandTarget_m *ct = nullptr;
             if (ok_hr(host_get_client_site(IID_IOleCommandTarget_m, reinterpret_cast<void **>(&ct))) && ct) {
-                VARIANT v1{}, v0{};
-                tt_VariantInit(&v1); v1.vt = VT_I4; v1.lVal = 1;
-                tt_VariantInit(&v0); v0.vt = VT_I4; v0.lVal = 0;
-                { tt::AppCall app; ct->Exec(nullptr, 29 /* OLECMDID_SETDOWNLOADSTATE */, 0, &v1, nullptr); }
-                { tt::AppCall app; ct->Exec(nullptr, 29 /* OLECMDID_SETDOWNLOADSTATE */, 0, &v0, nullptr); }
-                if (!is_js) {
-                    size_t iframe_cnt = tt_mshtml::tt_mshtml_dom_count_tag(o_->dom_tree_, u"IFRAME");
-                    if (iframe_cnt > 16) iframe_cnt = 16;
-                    for (size_t ic = 0; ic <= iframe_cnt; ic++) {
-                        tt::AppCall app; ct->Exec(nullptr, 35 /* OLECMDID_HTTPEQUIV_DONE */, 0, nullptr, nullptr);
-                    }
-                    if (hist_upd) {
-                        static constexpr GUID CGID_Explorer_l = { 0x000214D0, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
-                        VARIANT vh{}; tt_VariantInit(&vh); vh.vt = VT_I4; vh.lVal = 0;
-                        { tt::AppCall app; ct->Exec(&CGID_Explorer_l, 38, 0, &vh, nullptr); }
-                    }
-                    if (!edit && !is_ref) {
-                        IServiceProvider_m *sp = nullptr;
-                        if (ok_hr(host_get_client_site(IID_IServiceProvider_m, reinterpret_cast<void **>(&sp))) && sp) {
-                            static constexpr GUID IID_IShellBrowser_l   = { 0x000214E2, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
-                            static constexpr GUID IID_IBrowserService_l = { 0x02BA3B52, 0x0547, 0x11D1, { 0xB8,0x33,0x00,0xC0,0x4F,0xC9,0xB3,0x1F } };
-                            tt::IUnknown *bs = nullptr;
-                            HRESULT qhr;
-                            { tt::AppCall app; qhr = sp->QueryService(IID_IShellBrowser_l, IID_IBrowserService_l, reinterpret_cast<void **>(&bs)); }
-                            { tt::AppCall app; sp->Release(); }
-                            IDocObjectService_m *dos = nullptr;
-                            if (ok_hr(qhr) && bs && tt_probe_com_iface(bs)) {
-                                { tt::AppCall app; qhr = bs->QueryInterface(IID_IDocObjectService_m, reinterpret_cast<void **>(&dos)); }
-                                { tt::AppCall app; bs->Release(); }
-                            } else if (bs) {
-                                { tt::AppCall app; bs->Release(); }
-                            }
-                            if (ok_hr(qhr) && dos && tt_probe_com_iface(dos, 8)) {
-                                void *win = nullptr;
-                                if (ok_hr(o_->get_parentWindow(&win)) && win) {
-                                    for (size_t ic = 0; ic <= iframe_cnt; ic++) {
-                                        { tt::AppCall app; dos->FireNavigateComplete2(win, 0); }
-                                        { tt::AppCall app; dos->FireDocumentComplete(win, 0); }
-                                    }
-                                    static_cast<tt::IUnknown *>(win)->Release();
+                if (tt_probe_com_iface(ct, 5, true)) {
+                    VARIANT v1{}, v0{};
+                    tt_VariantInit(&v1); v1.vt = VT_I4; v1.lVal = 1;
+                    tt_VariantInit(&v0); v0.vt = VT_I4; v0.lVal = 0;
+                    { tt::AppCall app; ct->Exec(nullptr, 29 /* OLECMDID_SETDOWNLOADSTATE */, 0, &v1, nullptr); }
+                    { tt::AppCall app; ct->Exec(nullptr, 29 /* OLECMDID_SETDOWNLOADSTATE */, 0, &v0, nullptr); }
+                    if (!is_js) {
+                        size_t iframe_cnt = tt_mshtml::tt_mshtml_dom_count_tag(o_->dom_tree_, u"IFRAME");
+                        if (iframe_cnt > 16) iframe_cnt = 16;
+                        for (size_t ic = 0; ic <= iframe_cnt; ic++) {
+                            tt::AppCall app; ct->Exec(nullptr, 35 /* OLECMDID_HTTPEQUIV_DONE */, 0, nullptr, nullptr);
+                        }
+                        if (hist_upd) {
+                            static constexpr GUID CGID_Explorer_l = { 0x000214D0, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+                            VARIANT vh{}; tt_VariantInit(&vh); vh.vt = VT_I4; vh.lVal = 0;
+                            { tt::AppCall app; ct->Exec(&CGID_Explorer_l, 38, 0, &vh, nullptr); }
+                        }
+                        if (!edit && !is_ref) {
+                            IServiceProvider_m *sp = nullptr;
+                            if (ok_hr(host_get_client_site(IID_IServiceProvider_m, reinterpret_cast<void **>(&sp))) && sp) {
+                                static constexpr GUID IID_IShellBrowser_l   = { 0x000214E2, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+                                static constexpr GUID IID_IBrowserService_l = { 0x02BA3B52, 0x0547, 0x11D1, { 0xB8,0x33,0x00,0xC0,0x4F,0xC9,0xB3,0x1F } };
+                                tt::IUnknown *bs = nullptr;
+                                HRESULT qhr = E_FAIL;
+                                if (tt_probe_com_iface(sp, 4, true)) {
+                                    tt::AppCall app; qhr = sp->QueryService(IID_IShellBrowser_l, IID_IBrowserService_l, reinterpret_cast<void **>(&bs));
                                 }
+                                safe_guest_release(sp);
+                                IDocObjectService_m *dos = nullptr;
+                                if (ok_hr(qhr) && bs && tt_probe_com_iface(bs, 3, true)) {
+                                    { tt::AppCall app; qhr = bs->QueryInterface(IID_IDocObjectService_m, reinterpret_cast<void **>(&dos)); }
+                                    safe_guest_release(bs);
+                                } else {
+                                    safe_guest_release(bs);
+                                }
+                                if (ok_hr(qhr) && dos && tt_probe_com_iface(dos, 8, true)) {
+                                    void *win = nullptr;
+                                    if (ok_hr(o_->get_parentWindow(&win)) && win) {
+                                        for (size_t ic = 0; ic <= iframe_cnt; ic++) {
+                                            { tt::AppCall app; dos->FireNavigateComplete2(win, 0); }
+                                            { tt::AppCall app; dos->FireDocumentComplete(win, 0); }
+                                        }
+                                        static_cast<tt::IUnknown *>(win)->Release();
+                                    }
+                                }
+                                safe_guest_release(dos);
                             }
-                            if (dos) { tt::AppCall app; dos->Release(); }
                         }
                     }
                 }
-                { tt::AppCall app; ct->Release(); }
+                safe_guest_release(ct);
             }
             if (edit && o_->doc_ext_) o_->doc_ext_->post_update_ui();
         }
@@ -2668,16 +2690,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 if (!o_->doc_ext_ || !ok_hr(o_->doc_ext_->get_ui_handler(reinterpret_cast<void **>(&uih))) || !uih) {
                     host_get_client_site(IID_IDocHostUIHandler_l, reinterpret_cast<void **>(&uih));
                 }
-                if (uih && tt_probe_com_iface(uih, 8)) {
+                if (uih && tt_probe_com_iface(uih, 8, true)) {
                     { tt::AppCall app; uih->UpdateUI(); }
-                    { tt::AppCall app; uih->Release(); }
-                } else if (uih) {
-                    { tt::AppCall app; uih->Release(); }
                 }
+                safe_guest_release(uih);
             }
             IOleCommandTarget_m *ct = nullptr;
             if (ok_hr(host_get_client_site(IID_IOleCommandTarget_m, reinterpret_cast<void **>(&ct))) && ct) {
-                if (tt_probe_com_iface(ct, 5)) {
+                if (tt_probe_com_iface(ct, 5, true)) {
                     if (kind == 0) {
                         tt::AppCall app;
                         ct->Exec(nullptr, 21 /* OLECMDID_UPDATECOMMANDS */, 2 /* OLECMDEXECOPT_DONTPROMPTUSER */, nullptr, nullptr);
@@ -2690,7 +2710,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                         tt_VariantClear(&tv);
                     }
                 }
-                { tt::AppCall app; ct->Release(); }
+                safe_guest_release(ct);
             }
         }
     };
@@ -2976,6 +2996,7 @@ public:
             *ppv = nullptr;
             const GUID *piid = tt_refiid_ptr(riid);
             if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+            if (!tt::com_outer_slot_ok(outer_, 0)) return E_FAIL;
             GUID giid{}; memcpy(&giid, piid, sizeof(GUID));
             HRESULT hr;
             { tt::AppCall app; hr = outer_->QueryInterface(giid, ppv); }
@@ -2985,12 +3006,18 @@ public:
     }
     ULONG WINAPI AddRef() override
     {
-        if (outer_) { ULONG r; { tt::AppCall app; r = outer_->AddRef(); } return r; }
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
+            ULONG r; { tt::AppCall app; r = outer_->AddRef(); } return r;
+        }
         return inner_addref();
     }
     ULONG WINAPI Release() override
     {
-        if (outer_) { ULONG r; { tt::AppCall app; r = outer_->Release(); } return r; }
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 2)) return 0;
+            ULONG r; { tt::AppCall app; r = outer_->Release(); } return r;
+        }
         return inner_release();
     }
 

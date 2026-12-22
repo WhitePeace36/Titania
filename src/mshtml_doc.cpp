@@ -68,7 +68,7 @@ DOC_GUID(IID_IEnumUnknown_dc,              0x00000100, 0x0000, 0x0000, 0xC0,0x00
 DOC_GUID(IID_IHTMLNamespaceCollection_dc,  0x3050F6B8, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(DIID_DispHTMLNamespaceColl_dc,    0x3050F550, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(DIID_DispHTMLDocument_dc,         0x3050F55F, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOC_GUID(DIID_HTMLDocumentEvents_dc,       0x3050F613, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+DOC_GUID(DIID_HTMLDocumentEvents2_dc,      0x3050F613, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(IID_TitaniaDomNode_priv_dc,       0x7410D001, 0x5449, 0x4E41, 0x80,0x01, 0xDE,0xAD,0xBE,0xEF,0x00,0x01);
 DOC_GUID(SID_SWebBrowserApp_dc,            0x0002DF05, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
 
@@ -532,7 +532,7 @@ public:
     HRESULT WINAPI Next(ULONG celt, tt::IUnknown **rgelt, ULONG *fetched) override
     {
         if (fetched) { if (!tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER; *fetched = 0; }
-        if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, (size_t)celt * sizeof(void *)))) return E_POINTER;
+        if (celt > 0 && (!rgelt || !tt_probe_write_array(rgelt, celt, sizeof(void *)))) return E_POINTER;
         return (celt == 0) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG celt) override { return (celt == 0) ? S_OK : S_FALSE; }
@@ -560,12 +560,17 @@ static inline HRESULT var_null_dc(VARIANT *p)
     return S_OK;
 }
 
+static inline void safe_guest_release_dc(tt::IUnknown *u)
+{
+    if (u && tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+}
+
 static std::shared_ptr<tt::IUnknown> wrap_guest_unk(tt::IUnknown *u)
 {
     if (!u || !tt_probe_com_iface(u)) return {};
     { tt::AppCall app; u->AddRef(); }
     return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) {
-        if (p) { tt::AppCall app; p->Release(); }
+        safe_guest_release_dc(p);
     });
 }
 
@@ -594,33 +599,33 @@ public:
     bool in_place_active_ = false;
     std::vector<std::u16string> named_dispids_;
 
-    HRESULT doc_qi_disp(IDispatch **out)
+    HRESULT doc_qi_disp_inner(IDispatch **out)
     {
-        return host_->host_qi_doc(IID_IDispatch_dc, reinterpret_cast<void **>(out));
+        return host_->host_qi_inner(IID_IDispatch_dc, reinterpret_cast<void **>(out));
     }
 
     #define DOC_IUNK_DELEGATE \
         HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return e_->host_->host_qi_doc(r, p); } \
-        ULONG WINAPI AddRef() override { e_->host_->host_addref(); return 2; } \
-        ULONG WINAPI Release() override { e_->host_->host_release(); return 1; }
+        ULONG WINAPI AddRef() override { return e_->host_->host_addref(); } \
+        ULONG WINAPI Release() override { return e_->host_->host_release(); }
 
     #define DOC_IDISP_DELEGATE \
         DOC_IUNK_DELEGATE \
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { \
-            IDispatch *d = nullptr; if (e_->doc_qi_disp(&d) < 0 || !d) return E_FAIL; \
-            HRESULT hr = d->GetTypeInfoCount(n); d->Release(); return hr; \
+            IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; \
+            HRESULT hr = d->GetTypeInfoCount(n); e_->host_->host_release_inner(); return hr; \
         } \
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { \
-            IDispatch *d = nullptr; if (e_->doc_qi_disp(&d) < 0 || !d) return E_FAIL; \
-            HRESULT hr = d->GetTypeInfo(i, l, t); d->Release(); return hr; \
+            IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; \
+            HRESULT hr = d->GetTypeInfo(i, l, t); e_->host_->host_release_inner(); return hr; \
         } \
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *ids) override { \
-            IDispatch *d = nullptr; if (e_->doc_qi_disp(&d) < 0 || !d) return E_FAIL; \
-            HRESULT hr = d->GetIDsOfNames(r, nm, c, l, ids); d->Release(); return hr; \
+            IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; \
+            HRESULT hr = d->GetIDsOfNames(r, nm, c, l, ids); e_->host_->host_release_inner(); return hr; \
         } \
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { \
-            IDispatch *d = nullptr; if (e_->doc_qi_disp(&d) < 0 || !d) return E_FAIL; \
-            HRESULT hr = d->Invoke(id, r, l, f, dp, vr, ei, ae); d->Release(); return hr; \
+            IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; \
+            HRESULT hr = d->Invoke(id, r, l, f, dp, vr, ei, ae); e_->host_->host_release_inner(); return hr; \
         }
 
     struct Doc4Sub final : IHTMLDocument4_dc {
@@ -775,16 +780,22 @@ public:
             if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = nullptr;
             if (!src || !tt_probe_com_iface(src)) return E_INVALIDARG;
+            HostInnerPin pin(e_->host_);
             IHTMLDOMNode_dc *dn = nullptr;
             HRESULT hr;
             { tt::AppCall app; hr = static_cast<tt::IUnknown *>(src)->QueryInterface(IID_IHTMLDOMNode_dc, reinterpret_cast<void **>(&dn)); }
             if (hr < 0 || !dn) return E_INVALIDARG;
             void *cloned = nullptr;
-            { tt::AppCall app; hr = dn->cloneNode(fDeep, &cloned); }
-            { tt::AppCall app; dn->Release(); }
-            if (hr < 0 || !cloned) return hr;
-            hr = static_cast<tt::IUnknown *>(cloned)->QueryInterface(IID_IHTMLDOMNode3_dc, out);
-            static_cast<tt::IUnknown *>(cloned)->Release();
+            if (tt_probe_com_iface(dn, 16, true)) {
+                tt::AppCall app; hr = dn->cloneNode(fDeep, &cloned);
+            } else {
+                hr = E_INVALIDARG;
+            }
+            safe_guest_release_dc(dn);
+            if (hr < 0 || !cloned) return hr < 0 ? hr : E_FAIL;
+            if (!tt_probe_com_iface(cloned, 3, true)) return E_FAIL;
+            { tt::AppCall app; hr = static_cast<tt::IUnknown *>(cloned)->QueryInterface(IID_IHTMLDOMNode3_dc, out); }
+            safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
             return hr;
         }
         HRESULT WINAPI get_parentWindow(void **p) override { return e_->host_->host_get_parent_window(p); }
@@ -844,14 +855,14 @@ public:
     struct DocDispExSub final : IDispatchEx_dc {
         DocExtensionsImpl *e_; explicit DocDispExSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
-        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { IDispatch *d = nullptr; if (e_->host_->host_qi_doc(IID_IDispatch_dc, reinterpret_cast<void **>(&d)) < 0 || !d) return E_FAIL; HRESULT hr = d->GetTypeInfoCount(n); d->Release(); return hr; }
-        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { IDispatch *d = nullptr; if (e_->host_->host_qi_doc(IID_IDispatch_dc, reinterpret_cast<void **>(&d)) < 0 || !d) return E_FAIL; HRESULT hr = d->GetTypeInfo(i, l, t); d->Release(); return hr; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; HRESULT hr = d->GetTypeInfoCount(n); e_->host_->host_release_inner(); return hr; }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { IDispatch *d = nullptr; if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL; HRESULT hr = d->GetTypeInfo(i, l, t); e_->host_->host_release_inner(); return hr; }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *ids) override
         {
             IDispatch *d = nullptr;
-            if (e_->host_->host_qi_doc(IID_IDispatch_dc, reinterpret_cast<void **>(&d)) < 0 || !d) return E_FAIL;
+            if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL;
             HRESULT hr = d->GetIDsOfNames(r, nm, c, l, ids);
-            d->Release();
+            e_->host_->host_release_inner();
             return hr;
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override
@@ -896,9 +907,9 @@ public:
                 }
             }
             IDispatch *d = nullptr;
-            if (e_->host_->host_qi_doc(IID_IDispatch_dc, reinterpret_cast<void **>(&d)) < 0 || !d) return E_FAIL;
+            if (e_->doc_qi_disp_inner(&d) < 0 || !d) return E_FAIL;
             HRESULT hr = d->Invoke(id, r, l, f, dp, vr, ei, ae);
-            d->Release();
+            e_->host_->host_release_inner();
             return hr;
         }
         HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
@@ -1050,14 +1061,17 @@ public:
         }
         HRESULT WINAPI Navigate(DWORD, const WCHAR *loc) override
         {
+            HostInnerPin pin(e_->host_);
             if (loc) {
                 std::u16string u;
                 if (tt_read_guest_wstr(loc, u, 65536) && !u.empty()) e_->host_->host_set_url(u);
             }
             IOleDocumentSite_dc *doc_site = nullptr;
             if (e_->host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {
-                { tt::AppCall app; doc_site->ActivateMe(&e_->doc_view_); }
-                { tt::AppCall app; doc_site->Release(); }
+                if (tt_probe_com_iface(doc_site, 4, true)) {
+                    tt::AppCall app; doc_site->ActivateMe(&e_->doc_view_);
+                }
+                safe_guest_release_dc(doc_site);
             }
             e_->host_->host_set_ready_state(u"complete");
             e_->host_->host_post_doc_ready();
@@ -1343,11 +1357,14 @@ public:
             if (gsvc == IID_IHTMLDocument2_dc || gsvc == IID_IHTMLDocument3_dc || gsvc == IID_IOleCommandTarget_dc)
                 return e_->host_->host_qi_doc(giid, ppv);
             /* Forward unknown services to client site's IServiceProvider if set */
+            HostInnerPin pin(e_->host_);
             IServiceProvider_dc *csp = nullptr;
             if (e_->host_->host_get_client_site(IID_IServiceProvider_dc, reinterpret_cast<void **>(&csp)) >= 0 && csp) {
-                HRESULT hr;
-                { tt::AppCall app; hr = csp->QueryService(gsvc, giid, ppv); }
-                { tt::AppCall app; csp->Release(); }
+                HRESULT hr = E_NOINTERFACE;
+                if (tt_probe_com_iface(csp, 4, true)) {
+                    tt::AppCall app; hr = csp->QueryService(gsvc, giid, ppv);
+                }
+                safe_guest_release_dc(csp);
                 return hr;
             }
             return E_NOINTERFACE;
@@ -1381,7 +1398,7 @@ public:
         {
             if (!pGUID || !tt_mem_writable(pGUID, sizeof(GUID))) return E_POINTER;
             if (kind == 1 /* GUIDKIND_DEFAULT_SOURCE_DISP_IID */) {
-                *pGUID = DIID_HTMLDocumentEvents_dc;
+                *pGUID = DIID_HTMLDocumentEvents2_dc;
                 return S_OK;
             }
             memset(pGUID, 0, sizeof(GUID));
@@ -1400,12 +1417,13 @@ public:
             if (iti != 0) return E_INVALIDARG;
             if (pptiCoClass) {
                 if (!tt_mem_writable(pptiCoClass, sizeof(void *))) return E_POINTER;
-                tt_mshtml_create_disp_typeinfo(CLSID_HTMLDocument_dc, pptiCoClass, true);
+                HRESULT hr = tt_mshtml_create_disp_typeinfo(CLSID_HTMLDocument_dc, pptiCoClass, true);
+                if (hr < 0) return hr;
             }
             if (pdwTIFlags && tt_mem_writable(pdwTIFlags, sizeof(DWORD))) *pdwTIFlags = 0;
             if (pcdispidReserved && tt_mem_writable(pcdispidReserved, sizeof(ULONG))) *pcdispidReserved = 0;
             if (piidPrimary && tt_mem_writable(piidPrimary, sizeof(GUID))) *piidPrimary = DIID_DispHTMLDocument_dc;
-            if (piidSource && tt_mem_writable(piidSource, sizeof(GUID))) *piidSource = DIID_HTMLDocumentEvents_dc;
+            if (piidSource && tt_mem_writable(piidSource, sizeof(GUID))) *piidSource = DIID_HTMLDocumentEvents2_dc;
             return S_OK;
         }
     };
@@ -1432,7 +1450,7 @@ public:
             std::u16string u = e_->host_->host_get_url();
             if (u.empty()) u = u"about:blank";
             size_t bytes = (u.size() + 1) * sizeof(WCHAR);
-            WCHAR *buf = (WCHAR *)tt_heap_alloc(bytes, false);
+            WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc(bytes);
             if (!buf) return E_OUTOFMEMORY;
             memcpy(buf, u.c_str(), bytes);
             *ppszFrameSrc = buf;
@@ -1603,11 +1621,14 @@ public:
 
     HRESULT activate_me() override
     {
+        HostInnerPin pin(host_);
         IOleDocumentSite_dc *doc_site = nullptr;
         if (host_->host_get_client_site(IID_IOleDocumentSite_dc, reinterpret_cast<void **>(&doc_site)) >= 0 && doc_site) {
-            HRESULT hr;
-            { tt::AppCall app; hr = doc_site->ActivateMe(&doc_view_); }
-            { tt::AppCall app; doc_site->Release(); }
+            HRESULT hr = E_FAIL;
+            if (tt_probe_com_iface(doc_site, 4, true)) {
+                tt::AppCall app; hr = doc_site->ActivateMe(&doc_view_);
+            }
+            safe_guest_release_dc(doc_site);
             return hr;
         }
         return S_OK;
@@ -1615,50 +1636,50 @@ public:
 
     HRESULT qi(const GUID &giid, void **ppv) override
     {
-        if (giid == IID_IHTMLDocument4_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument4_dc *>(&doc4_); return S_OK; }
-        if (giid == IID_IHTMLDocument5_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument5_dc *>(&doc5_); return S_OK; }
-        if (giid == IID_IHTMLDocument7_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument7_dc *>(&doc7_); return S_OK; }
-        if (giid == IID_IHTMLDocument8_dc) { host_->host_addref(); *ppv = static_cast<IHTMLDocument8_dc *>(&doc8_); return S_OK; }
-        if (giid == IID_IDocumentRange_dc) { host_->host_addref(); *ppv = static_cast<IDocumentRange_dc *>(&doc_range_); return S_OK; }
-        if (giid == IID_IDocumentSelector_dc) { host_->host_addref(); *ppv = static_cast<IDocumentSelector_dc *>(&doc_sel_); return S_OK; }
+        if (giid == IID_IHTMLDocument4_dc) { host_->host_addref_inner(); *ppv = static_cast<IHTMLDocument4_dc *>(&doc4_); return S_OK; }
+        if (giid == IID_IHTMLDocument5_dc) { host_->host_addref_inner(); *ppv = static_cast<IHTMLDocument5_dc *>(&doc5_); return S_OK; }
+        if (giid == IID_IHTMLDocument7_dc) { host_->host_addref_inner(); *ppv = static_cast<IHTMLDocument7_dc *>(&doc7_); return S_OK; }
+        if (giid == IID_IHTMLDocument8_dc) { host_->host_addref_inner(); *ppv = static_cast<IHTMLDocument8_dc *>(&doc8_); return S_OK; }
+        if (giid == IID_IDocumentRange_dc) { host_->host_addref_inner(); *ppv = static_cast<IDocumentRange_dc *>(&doc_range_); return S_OK; }
+        if (giid == IID_IDocumentSelector_dc) { host_->host_addref_inner(); *ppv = static_cast<IDocumentSelector_dc *>(&doc_sel_); return S_OK; }
         if (giid == IID_IEventTarget_dc) {
             if (tt_mshtml_dom_get_document_mode(tree_) >= 9.0f) {
-                host_->host_addref(); *ppv = static_cast<IEventTarget_dc *>(&event_target_); return S_OK;
+                host_->host_addref_inner(); *ppv = static_cast<IEventTarget_dc *>(&event_target_); return S_OK;
             }
             return E_NOINTERFACE;
         }
-        if (giid == IID_IDispatchEx_dc)    { host_->host_addref(); *ppv = static_cast<IDispatchEx_dc *>(&dispex_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode_dc)   { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode_dc *>(&node_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode2_dc)  { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode2_dc *>(&node2_); return S_OK; }
-        if (giid == IID_IHTMLDOMNode3_dc)  { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode3_dc *>(&node3_); return S_OK; }
+        if (giid == IID_IDispatchEx_dc)    { host_->host_addref_inner(); *ppv = static_cast<IDispatchEx_dc *>(&dispex_); return S_OK; }
+        if (giid == IID_IHTMLDOMNode_dc)   { host_->host_addref_inner(); *ppv = static_cast<IHTMLDOMNode_dc *>(&node_); return S_OK; }
+        if (giid == IID_IHTMLDOMNode2_dc)  { host_->host_addref_inner(); *ppv = static_cast<IHTMLDOMNode2_dc *>(&node2_); return S_OK; }
+        if (giid == IID_IHTMLDOMNode3_dc)  { host_->host_addref_inner(); *ppv = static_cast<IHTMLDOMNode3_dc *>(&node3_); return S_OK; }
         if (giid == IID_TitaniaDomNode_priv_dc) { return tt_mshtml_dom_get_doc_node(tree_, giid, ppv); }
-        if (giid == IID_IHlinkTarget_dc)   { host_->host_addref(); *ppv = static_cast<IHlinkTarget_dc *>(&hlink_); return S_OK; }
-        if (giid == IID_IOleDocument_dc)   { host_->host_addref(); *ppv = static_cast<IOleDocument_dc *>(&ole_doc_); return S_OK; }
-        if (giid == IID_IOleDocumentView_dc) { host_->host_addref(); *ppv = static_cast<IOleDocumentView_dc *>(&doc_view_); return S_OK; }
-        if (giid == IID_IOleContainer_dc)  { host_->host_addref(); *ppv = static_cast<IOleContainer_dc *>(&ole_cont_); return S_OK; }
-        if (giid == IID_IOleControl_dc)    { host_->host_addref(); *ppv = static_cast<IOleControl_dc *>(&ole_ctrl_); return S_OK; }
+        if (giid == IID_IHlinkTarget_dc)   { host_->host_addref_inner(); *ppv = static_cast<IHlinkTarget_dc *>(&hlink_); return S_OK; }
+        if (giid == IID_IOleDocument_dc)   { host_->host_addref_inner(); *ppv = static_cast<IOleDocument_dc *>(&ole_doc_); return S_OK; }
+        if (giid == IID_IOleDocumentView_dc) { host_->host_addref_inner(); *ppv = static_cast<IOleDocumentView_dc *>(&doc_view_); return S_OK; }
+        if (giid == IID_IOleContainer_dc)  { host_->host_addref_inner(); *ppv = static_cast<IOleContainer_dc *>(&ole_cont_); return S_OK; }
+        if (giid == IID_IOleControl_dc)    { host_->host_addref_inner(); *ppv = static_cast<IOleControl_dc *>(&ole_ctrl_); return S_OK; }
         if (giid == IID_IOleWindow_dc || giid == IID_IOleInPlaceObject_dc || giid == IID_IOleInPlaceObjectWindowless_dc) {
-            host_->host_addref(); *ppv = static_cast<IOleInPlaceObjectWindowless_dc *>(&inplace_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<IOleInPlaceObjectWindowless_dc *>(&inplace_); return S_OK;
         }
-        if (giid == IID_IOleInPlaceActiveObject_dc) { host_->host_addref(); *ppv = static_cast<IOleInPlaceActiveObject_dc *>(&inplace_active_); return S_OK; }
+        if (giid == IID_IOleInPlaceActiveObject_dc) { host_->host_addref_inner(); *ppv = static_cast<IOleInPlaceActiveObject_dc *>(&inplace_active_); return S_OK; }
         if (giid == IID_IViewObject_dc || giid == IID_IViewObject2_dc || giid == IID_IViewObjectEx_dc) {
-            host_->host_addref(); *ppv = static_cast<IViewObjectEx_dc *>(&view_obj_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<IViewObjectEx_dc *>(&view_obj_); return S_OK;
         }
-        if (giid == IID_ICustomDoc_dc)     { host_->host_addref(); *ppv = static_cast<ICustomDoc_dc *>(&custom_doc_); return S_OK; }
-        if (giid == IID_IObjectSafety_dc)  { host_->host_addref(); *ppv = static_cast<IObjectSafety_dc *>(&safety_); return S_OK; }
-        if (giid == IID_IServiceProvider_dc) { host_->host_addref(); *ppv = static_cast<IServiceProvider_dc *>(&service_prov_); return S_OK; }
-        if (giid == IID_ISupportErrorInfo_dc) { host_->host_addref(); *ppv = static_cast<ISupportErrorInfo_dc *>(&support_err_); return S_OK; }
+        if (giid == IID_ICustomDoc_dc)     { host_->host_addref_inner(); *ppv = static_cast<ICustomDoc_dc *>(&custom_doc_); return S_OK; }
+        if (giid == IID_IObjectSafety_dc)  { host_->host_addref_inner(); *ppv = static_cast<IObjectSafety_dc *>(&safety_); return S_OK; }
+        if (giid == IID_IServiceProvider_dc) { host_->host_addref_inner(); *ppv = static_cast<IServiceProvider_dc *>(&service_prov_); return S_OK; }
+        if (giid == IID_ISupportErrorInfo_dc) { host_->host_addref_inner(); *ppv = static_cast<ISupportErrorInfo_dc *>(&support_err_); return S_OK; }
         if (giid == IID_IProvideClassInfo_dc || giid == IID_IProvideClassInfo2_dc || giid == IID_IProvideMultipleClassInfo_dc) {
-            host_->host_addref(); *ppv = static_cast<IProvideMultipleClassInfo_dc *>(&provide_cls_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<IProvideMultipleClassInfo_dc *>(&provide_cls_); return S_OK;
         }
         if (giid == IID_IMarkupContainer_dc || giid == IID_IMarkupContainer2_dc) {
-            host_->host_addref(); *ppv = static_cast<IMarkupContainer2_dc *>(&markup_cont_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<IMarkupContainer2_dc *>(&markup_cont_); return S_OK;
         }
         if (giid == IID_ITargetContainer_dc) {
-            host_->host_addref(); *ppv = static_cast<ITargetContainer_dc *>(&target_cont_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<ITargetContainer_dc *>(&target_cont_); return S_OK;
         }
         if (giid == IID_IActiveScriptSite_dc) {
-            host_->host_addref(); *ppv = static_cast<IActiveScriptSite_dc *>(&script_site_); return S_OK;
+            host_->host_addref_inner(); *ppv = static_cast<IActiveScriptSite_dc *>(&script_site_); return S_OK;
         }
         return E_NOINTERFACE;
     }

@@ -302,14 +302,14 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     if (msg == WM_MSHTML_DOC_READY && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
             host->host_fire_readystate_notify();
-            host->host_release();
+            host->host_release_inner();
         }
         return 0;
     }
     if (msg == WM_MSHTML_UPDATE_UI && lp) {
         if (auto *host = acquire_live_doc_host((uintptr_t)lp)) {
             host->host_fire_update_ui(wp);
-            host->host_release();
+            host->host_release_inner();
         }
         return 0;
     }

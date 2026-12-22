@@ -15,12 +15,15 @@ namespace tt_mshtml {
 /* Internal C++ host bridge implemented by HtmlDocumentObj (never exposed to guest code). */
 struct IMshtmlDocumentHost {
     virtual ~IMshtmlDocumentHost() = default;
-    virtual void host_addref() = 0;
-    virtual void host_release() = 0;
+    virtual ULONG host_addref() = 0;
+    virtual ULONG host_release() = 0;
     virtual bool host_try_addref() = 0;
+    virtual void host_addref_inner() = 0;
+    virtual void host_release_inner() = 0;
     virtual std::u16string host_get_url() = 0;
     virtual void host_set_url(const std::u16string &url) = 0;
     virtual HRESULT host_qi_doc(const GUID &iid, void **ppv) = 0;
+    virtual HRESULT host_qi_inner(const GUID &iid, void **ppv) = 0;
     virtual void host_fire_readystate_notify() = 0;
     virtual const GUID &host_clsid() = 0;
     virtual std::u16string host_get_charset() = 0;
@@ -201,6 +204,15 @@ struct VariantBox {
         if (hr < 0) return nullptr;
         return b;
     }
+};
+
+/* RAII inner-ref pin for IMshtmlDocumentHost across guest COM callbacks (immune to outer aggregation). */
+struct HostInnerPin {
+    IMshtmlDocumentHost *h_ = nullptr;
+    explicit HostInnerPin(IMshtmlDocumentHost *h) : h_(h) { if (h_) h_->host_addref_inner(); }
+    ~HostInnerPin() { if (h_) h_->host_release_inner(); }
+    HostInnerPin(const HostInnerPin &) = delete;
+    HostInnerPin &operator=(const HostInnerPin &) = delete;
 };
 
 } // namespace tt_mshtml

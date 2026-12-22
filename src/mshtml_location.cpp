@@ -985,28 +985,9 @@ class HtmlNavigatorObj;
 
 class HtmlPluginsColObj final : public IHTMLPluginsCollection_m {
     LONG refs_ = 1;
-    pthread_mutex_t *owner_mu_ = nullptr;
-    HtmlPluginsColObj **owner_slot_ = nullptr;
     LocDispExSub<HtmlPluginsColObj> dispex_{ this };
-    ~HtmlPluginsColObj()
-    {
-        if (owner_mu_ && owner_slot_) {
-            tt::ScopedLock l(*owner_mu_);
-            if (*owner_slot_ == this) *owner_slot_ = nullptr;
-        }
-    }
 public:
-    HtmlPluginsColObj(pthread_mutex_t *mu, HtmlPluginsColObj **slot) : owner_mu_(mu), owner_slot_(slot) {}
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-    void detach_owner() { owner_mu_ = nullptr; owner_slot_ = nullptr; }
+    void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -1034,28 +1015,9 @@ public:
 
 class HtmlMimeTypesColObj final : public IHTMLMimeTypesCol_m {
     LONG refs_ = 1;
-    pthread_mutex_t *owner_mu_ = nullptr;
-    HtmlMimeTypesColObj **owner_slot_ = nullptr;
     LocDispExSub<HtmlMimeTypesColObj> dispex_{ this };
-    ~HtmlMimeTypesColObj()
-    {
-        if (owner_mu_ && owner_slot_) {
-            tt::ScopedLock l(*owner_mu_);
-            if (*owner_slot_ == this) *owner_slot_ = nullptr;
-        }
-    }
 public:
-    HtmlMimeTypesColObj(pthread_mutex_t *mu, HtmlMimeTypesColObj **slot) : owner_mu_(mu), owner_slot_(slot) {}
-    bool try_addref()
-    {
-        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return true;
-        }
-        return false;
-    }
-    void detach_owner() { owner_mu_ = nullptr; owner_slot_ = nullptr; }
+    void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -1088,11 +1050,8 @@ class HtmlNavigatorObj final : public IOmNavigator_m {
     LocDispExSub<HtmlNavigatorObj> dispex_{ this };
     ~HtmlNavigatorObj()
     {
-        {
-            tt::ScopedLock l(mu_);
-            if (plugins_) { plugins_->detach_owner(); plugins_ = nullptr; }
-            if (mimetypes_) { mimetypes_->detach_owner(); mimetypes_ = nullptr; }
-        }
+        if (plugins_) plugins_->Release();
+        if (mimetypes_) mimetypes_->Release();
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -1142,11 +1101,10 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         tt::ScopedLock l(mu_);
-        if (mimetypes_ && mimetypes_->try_addref()) { *p = mimetypes_; return S_OK; }
-        auto *m = new (std::nothrow) HtmlMimeTypesColObj(&mu_, &mimetypes_);
-        if (!m) return E_OUTOFMEMORY;
-        mimetypes_ = m;
-        *p = m;
+        if (!mimetypes_) mimetypes_ = new (std::nothrow) HtmlMimeTypesColObj();
+        if (!mimetypes_) return E_OUTOFMEMORY;
+        mimetypes_->add_ref();
+        *p = mimetypes_;
         return S_OK;
     }
     HRESULT WINAPI get_plugins(void **p) override
@@ -1154,11 +1112,10 @@ public:
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
         tt::ScopedLock l(mu_);
-        if (plugins_ && plugins_->try_addref()) { *p = plugins_; return S_OK; }
-        auto *pl = new (std::nothrow) HtmlPluginsColObj(&mu_, &plugins_);
-        if (!pl) return E_OUTOFMEMORY;
-        plugins_ = pl;
-        *p = pl;
+        if (!plugins_) plugins_ = new (std::nothrow) HtmlPluginsColObj();
+        if (!plugins_) return E_OUTOFMEMORY;
+        plugins_->add_ref();
+        *p = plugins_;
         return S_OK;
     }
     HRESULT WINAPI get_cookieEnabled(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
@@ -1940,6 +1897,17 @@ struct IHTMLWindow4_m : IDispatch {
     virtual HRESULT WINAPI get_frameElement(void **p) = 0;
 };
 
+#define TT_WIN7_EVENTS(EV) \
+    EV(onabort) EV(oncanplay) EV(oncanplaythrough) EV(onchange) EV(onclick) EV(oncontextmenu) \
+    EV(ondblclick) EV(ondrag) EV(ondragend) EV(ondragenter) EV(ondragleave) EV(ondragover) \
+    EV(ondragstart) EV(ondrop) EV(ondurationchange) EV(onfocusin) EV(onfocusout) EV(oninput) \
+    EV(onemptied) EV(onended) EV(onkeydown) EV(onkeypress) EV(onkeyup) EV(onloadeddata) \
+    EV(onloadedmetadata) EV(onloadstart) EV(onmousedown) EV(onmouseenter) EV(onmouseleave) EV(onmousemove) \
+    EV(onmouseout) EV(onmouseover) EV(onmouseup) EV(onmousewheel) EV(onoffline) EV(ononline) \
+    EV(onprogress) EV(onratechange) EV(onreadystatechange) EV(onreset) EV(onseeked) EV(onseeking) \
+    EV(onselect) EV(onstalled) EV(onstorage) EV(onsubmit) EV(onsuspend) EV(ontimeupdate) \
+    EV(onpause) EV(onplay) EV(onplaying) EV(onvolumechange) EV(onwaiting)
+
 struct IHTMLWindow7_m : IDispatch {
     virtual HRESULT WINAPI getSelection(void **p) = 0;
     virtual HRESULT WINAPI getComputedStyle(void *elt, BSTR pseudoElt, void **p) = 0;
@@ -1954,6 +1922,9 @@ struct IHTMLWindow7_m : IDispatch {
     virtual HRESULT WINAPI get_screenY(LONG *p) = 0;
     virtual HRESULT WINAPI get_outerWidth(LONG *p) = 0;
     virtual HRESULT WINAPI get_outerHeight(LONG *p) = 0;
+    #define W7_DECL(nm) virtual HRESULT WINAPI put_##nm(VARIANT v) = 0; virtual HRESULT WINAPI get_##nm(VARIANT *p) = 0;
+    TT_WIN7_EVENTS(W7_DECL)
+    #undef W7_DECL
 };
 
 struct IEventTarget_loc : IDispatch {
@@ -1969,31 +1940,56 @@ struct IServiceProvider_loc : tt::IUnknown {
 static constexpr GUID IID_IHTMLCSSStyleDeclaration_loc = { 0x30510740, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
 static constexpr GUID DIID_DispHTMLW3CComputedStyle_loc = { 0x30590070, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
 
-#define CS_PAD_1(n) virtual HRESULT WINAPI pad_##n(void *) = 0;
-#define CS_PAD_10(b) CS_PAD_1(b##0) CS_PAD_1(b##1) CS_PAD_1(b##2) CS_PAD_1(b##3) CS_PAD_1(b##4) \
-                     CS_PAD_1(b##5) CS_PAD_1(b##6) CS_PAD_1(b##7) CS_PAD_1(b##8) CS_PAD_1(b##9)
+/* Exact 367 property slots (indices 7..373; 374 total IHTMLCSSStyleDeclaration methods) from Windows SDK mshtml.idl */
+#define TT_CSS_DECL_PROPS(CSS_B, CSS_V, CSS_GV) \
+    CSS_B(fontFamily) CSS_B(fontStyle) CSS_B(fontVariant) CSS_B(fontWeight) CSS_V(fontSize) CSS_B(font) \
+    CSS_V(color) CSS_B(background) CSS_V(backgroundColor) CSS_B(backgroundImage) CSS_B(backgroundRepeat) CSS_B(backgroundAttachment) \
+    CSS_B(backgroundPosition) CSS_V(backgroundPositionX) CSS_V(backgroundPositionY) CSS_V(wordSpacing) CSS_V(letterSpacing) CSS_B(textDecoration) \
+    CSS_V(verticalAlign) CSS_B(textTransform) CSS_B(textAlign) CSS_V(textIndent) CSS_V(lineHeight) CSS_V(marginTop) \
+    CSS_V(marginRight) CSS_V(marginBottom) CSS_V(marginLeft) CSS_B(margin) CSS_V(paddingTop) CSS_V(paddingRight) \
+    CSS_V(paddingBottom) CSS_V(paddingLeft) CSS_B(padding) CSS_B(border) CSS_B(borderTop) CSS_B(borderRight) \
+    CSS_B(borderBottom) CSS_B(borderLeft) CSS_B(borderColor) CSS_V(borderTopColor) CSS_V(borderRightColor) CSS_V(borderBottomColor) \
+    CSS_V(borderLeftColor) CSS_B(borderWidth) CSS_V(borderTopWidth) CSS_V(borderRightWidth) CSS_V(borderBottomWidth) CSS_V(borderLeftWidth) \
+    CSS_B(borderStyle) CSS_B(borderTopStyle) CSS_B(borderRightStyle) CSS_B(borderBottomStyle) CSS_B(borderLeftStyle) CSS_V(width) \
+    CSS_V(height) CSS_B(styleFloat) CSS_B(clear) CSS_B(display) CSS_B(visibility) CSS_B(listStyleType) \
+    CSS_B(listStylePosition) CSS_B(listStyleImage) CSS_B(listStyle) CSS_B(whiteSpace) CSS_V(top) CSS_V(left) \
+    CSS_V(zIndex) CSS_B(overflow) CSS_B(pageBreakBefore) CSS_B(pageBreakAfter) CSS_B(cssText) CSS_B(cursor) \
+    CSS_B(clip) CSS_B(filter) CSS_B(tableLayout) CSS_B(borderCollapse) CSS_B(direction) CSS_B(behavior) \
+    CSS_B(position) CSS_B(unicodeBidi) CSS_V(bottom) CSS_V(right) CSS_B(imeMode) CSS_B(rubyAlign) \
+    CSS_B(rubyPosition) CSS_B(rubyOverhang) CSS_V(layoutGridChar) CSS_V(layoutGridLine) CSS_B(layoutGridMode) CSS_B(layoutGridType) \
+    CSS_B(layoutGrid) CSS_B(textAutospace) CSS_B(wordBreak) CSS_B(lineBreak) CSS_B(textJustify) CSS_B(textJustifyTrim) \
+    CSS_V(textKashida) CSS_B(overflowX) CSS_B(overflowY) CSS_B(accelerator) CSS_B(layoutFlow) CSS_V(zoom) \
+    CSS_B(wordWrap) CSS_B(textUnderlinePosition) CSS_V(scrollbarBaseColor) CSS_V(scrollbarFaceColor) CSS_V(scrollbar3dLightColor) CSS_V(scrollbarShadowColor) \
+    CSS_V(scrollbarHighlightColor) CSS_V(scrollbarDarkShadowColor) CSS_V(scrollbarArrowColor) CSS_V(scrollbarTrackColor) CSS_B(writingMode) CSS_B(textAlignLast) \
+    CSS_V(textKashidaSpace) CSS_B(textOverflow) CSS_V(minHeight) CSS_B(msInterpolationMode) CSS_V(maxHeight) CSS_V(minWidth) \
+    CSS_V(maxWidth) CSS_B(content) CSS_B(captionSide) CSS_B(counterIncrement) CSS_B(counterReset) CSS_B(outline) \
+    CSS_V(outlineWidth) CSS_B(outlineStyle) CSS_V(outlineColor) CSS_B(boxSizing) CSS_B(borderSpacing) CSS_V(orphans) \
+    CSS_V(widows) CSS_B(pageBreakInside) CSS_B(emptyCells) CSS_B(msBlockProgression) CSS_B(quotes) CSS_B(alignmentBaseline) \
+    CSS_V(baselineShift) CSS_B(dominantBaseline) CSS_V(fontSizeAdjust) CSS_B(fontStretch) CSS_V(opacity) CSS_B(clipPath) \
+    CSS_B(clipRule) CSS_B(fill) CSS_V(fillOpacity) CSS_B(fillRule) CSS_V(kerning) CSS_B(marker) \
+    CSS_B(markerEnd) CSS_B(markerMid) CSS_B(markerStart) CSS_B(mask) CSS_B(pointerEvents) CSS_V(stopColor) \
+    CSS_V(stopOpacity) CSS_B(stroke) CSS_B(strokeDasharray) CSS_V(strokeDashoffset) CSS_B(strokeLinecap) CSS_B(strokeLinejoin) \
+    CSS_V(strokeMiterlimit) CSS_V(strokeOpacity) CSS_V(strokeWidth) CSS_B(textAnchor) CSS_V(glyphOrientationHorizontal) CSS_V(glyphOrientationVertical) \
+    CSS_B(borderRadius) CSS_B(borderTopLeftRadius) CSS_B(borderTopRightRadius) CSS_B(borderBottomRightRadius) CSS_B(borderBottomLeftRadius) CSS_V(clipTop) \
+    CSS_V(clipRight) CSS_GV(clipBottom) CSS_V(clipLeft) CSS_B(cssFloat) CSS_B(backgroundClip) CSS_B(backgroundOrigin) \
+    CSS_B(backgroundSize) CSS_B(boxShadow) CSS_B(msTransform) CSS_B(msTransformOrigin)
 
 struct IHTMLCSSStyleDeclaration_ro : IDispatch {
-    virtual HRESULT WINAPI get_length(LONG *p) = 0;                       /* 0 */
-    virtual HRESULT WINAPI get_parentRule(VARIANT *p) = 0;                /* 1 */
-    virtual HRESULT WINAPI getPropertyValue(BSTR name, BSTR *out) = 0;    /* 2 */
-    virtual HRESULT WINAPI getPropertyPriority(BSTR name, BSTR *out) = 0; /* 3 */
-    virtual HRESULT WINAPI removeProperty(BSTR name, BSTR *out) = 0;      /* 4 */
-    virtual HRESULT WINAPI setProperty(BSTR name, VARIANT *val, BSTR prio) = 0; /* 5 */
-    virtual HRESULT WINAPI item(LONG idx, BSTR *out) = 0;                 /* 6 */
-    /* 114 slots (indices 7..120) preceding put_display (121) & get_display (122) */
-    CS_PAD_10(a) CS_PAD_10(b) CS_PAD_10(c) CS_PAD_10(d) CS_PAD_10(e)
-    CS_PAD_10(f) CS_PAD_10(g) CS_PAD_10(h) CS_PAD_10(i) CS_PAD_10(j)
-    CS_PAD_10(k) CS_PAD_1(l0) CS_PAD_1(l1) CS_PAD_1(l2) CS_PAD_1(l3)
-    virtual HRESULT WINAPI put_display(BSTR v) = 0;                       /* 121 */
-    virtual HRESULT WINAPI get_display(BSTR *p) = 0;                      /* 122 */
+    virtual HRESULT WINAPI get_length(LONG *p) = 0;                          /* 0 */
+    virtual HRESULT WINAPI get_parentRule(VARIANT *p) = 0;                   /* 1 */
+    virtual HRESULT WINAPI getPropertyValue(BSTR name, BSTR *out) = 0;       /* 2 */
+    virtual HRESULT WINAPI getPropertyPriority(BSTR name, BSTR *out) = 0;    /* 3 */
+    virtual HRESULT WINAPI removeProperty(BSTR name, BSTR *out) = 0;         /* 4 */
+    virtual HRESULT WINAPI setProperty(BSTR name, VARIANT *val, VARIANT *prio) = 0; /* 5 */
+    virtual HRESULT WINAPI item(LONG idx, BSTR *out) = 0;                    /* 6 */
+    #define CSS_DECL_B(nm)  virtual HRESULT WINAPI put_##nm(BSTR v) = 0; virtual HRESULT WINAPI get_##nm(BSTR *p) = 0;
+    #define CSS_DECL_V(nm)  virtual HRESULT WINAPI put_##nm(VARIANT v) = 0; virtual HRESULT WINAPI get_##nm(VARIANT *p) = 0;
+    #define CSS_DECL_GV(nm) virtual HRESULT WINAPI get_##nm(VARIANT *p) = 0;
+    TT_CSS_DECL_PROPS(CSS_DECL_B, CSS_DECL_V, CSS_DECL_GV)
+    #undef CSS_DECL_B
+    #undef CSS_DECL_V
+    #undef CSS_DECL_GV
 };
-#undef CS_PAD_1
-#undef CS_PAD_10
-
-#define CS_IMP_1(n) HRESULT WINAPI pad_##n(void *) override { return (HRESULT)0x80700007u; }
-#define CS_IMP_10(b) CS_IMP_1(b##0) CS_IMP_1(b##1) CS_IMP_1(b##2) CS_IMP_1(b##3) CS_IMP_1(b##4) \
-                     CS_IMP_1(b##5) CS_IMP_1(b##6) CS_IMP_1(b##7) CS_IMP_1(b##8) CS_IMP_1(b##9)
 
 class HtmlComputedStyleObj final : public IHTMLCSSStyleDeclaration_ro {
     LONG refs_ = 1;
@@ -2041,16 +2037,22 @@ public:
     HRESULT WINAPI getPropertyValue(BSTR, BSTR *out) override { return mshtml_alloc_bstr(u"", out); }
     HRESULT WINAPI getPropertyPriority(BSTR, BSTR *out) override { return mshtml_alloc_bstr(u"", out); }
     HRESULT WINAPI removeProperty(BSTR, BSTR *out) override { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = nullptr; return kReadOnlyErr; }
-    HRESULT WINAPI setProperty(BSTR, VARIANT *, BSTR) override { return kReadOnlyErr; }
+    HRESULT WINAPI setProperty(BSTR, VARIANT *, VARIANT *) override { return kReadOnlyErr; }
     HRESULT WINAPI item(LONG, BSTR *out) override { return mshtml_alloc_bstr(u"", out); }
-    CS_IMP_10(a) CS_IMP_10(b) CS_IMP_10(c) CS_IMP_10(d) CS_IMP_10(e)
-    CS_IMP_10(f) CS_IMP_10(g) CS_IMP_10(h) CS_IMP_10(i) CS_IMP_10(j)
-    CS_IMP_10(k) CS_IMP_1(l0) CS_IMP_1(l1) CS_IMP_1(l2) CS_IMP_1(l3)
-    HRESULT WINAPI put_display(BSTR) override { return kReadOnlyErr; }
-    HRESULT WINAPI get_display(BSTR *p) override { return mshtml_alloc_bstr(u"block", p); }
+    #define CSS_IMP_B(nm) \
+        HRESULT WINAPI put_##nm(BSTR) override { return kReadOnlyErr; } \
+        HRESULT WINAPI get_##nm(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
+    #define CSS_IMP_V(nm) \
+        HRESULT WINAPI put_##nm(VARIANT) override { return kReadOnlyErr; } \
+        HRESULT WINAPI get_##nm(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
+    #define CSS_IMP_GV(nm) \
+        HRESULT WINAPI get_##nm(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
+    TT_CSS_DECL_PROPS(CSS_IMP_B, CSS_IMP_V, CSS_IMP_GV)
+    #undef CSS_IMP_B
+    #undef CSS_IMP_V
+    #undef CSS_IMP_GV
 };
-#undef CS_IMP_1
-#undef CS_IMP_10
+#undef TT_CSS_DECL_PROPS
 
 struct IHTMLPrivateWindow_m : tt::IUnknown {
     virtual HRESULT WINAPI SuperNavigate(BSTR url, BSTR arg2, BSTR arg3, BSTR arg4, VARIANT *post_data, VARIANT *headers, ULONG flags) = 0;
@@ -2081,12 +2083,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     IMshtmlDocumentHost *lock_host()
     {
         tt::ScopedLock l(mu_);
-        if (!host_) return nullptr;
-        if (weak_host_) {
-            if (!host_->host_try_addref()) return nullptr;
-            return host_;
-        }
-        host_->host_addref();
+        if (!host_ || !host_->host_try_addref()) return nullptr;
         return host_;
     }
 
@@ -2110,11 +2107,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!h) return E_NOINTERFACE;
             IServiceProvider_loc *sp = nullptr;
             HRESULT hr = E_NOINTERFACE;
-            if (h->host_qi_doc(IID_IServiceProvider_loc, reinterpret_cast<void **>(&sp)) >= 0 && sp) {
+            if (h->host_qi_inner(IID_IServiceProvider_loc, reinterpret_cast<void **>(&sp)) >= 0 && sp) {
                 hr = sp->QueryService(gsvc, giid, ppv);
-                sp->Release();
+                h->host_release_inner();
             }
-            h->host_release();
+            h->host_release_inner();
             return hr;
         }
     };
@@ -2152,7 +2149,8 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (iti != 0) return E_INVALIDARG;
             if (pptiCoClass) {
                 if (!tt_mem_writable(pptiCoClass, sizeof(void *))) return E_POINTER;
-                tt_mshtml_create_disp_typeinfo(CLSID_HTMLWindow2_m, pptiCoClass, true);
+                HRESULT hr = tt_mshtml_create_disp_typeinfo(CLSID_HTMLWindow2_m, pptiCoClass, true);
+                if (hr < 0) return hr;
             }
             if (pdwTIFlags && tt_mem_writable(pdwTIFlags, sizeof(DWORD))) *pdwTIFlags = 0;
             if (pcdispidReserved && tt_mem_writable(pcdispidReserved, sizeof(ULONG))) *pcdispidReserved = 0;
@@ -2268,7 +2266,13 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI get_screenY(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_outerWidth(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_outerHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
+        #define W7_IMP(nm) \
+            HRESULT WINAPI put_##nm(VARIANT) override { return S_OK; } \
+            HRESULT WINAPI get_##nm(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); p->vt = VT_NULL; return S_OK; }
+        TT_WIN7_EVENTS(W7_IMP)
+        #undef W7_IMP
     };
+    #undef TT_WIN7_EVENTS
 
     struct EventTargetSub final : public IEventTarget_loc {
         HtmlWindowObj *o_;
@@ -2304,7 +2308,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!h) return E_FAIL;
             void *disp = nullptr;
             HRESULT hr = tt_mshtml_create_xhr_factory(h, &disp);
-            h->host_release();
+            h->host_release_inner();
             if (hr < 0) return hr;
             p->vt = VT_DISPATCH;
             p->pdispVal = static_cast<IDispatch *>(disp);
@@ -2331,7 +2335,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             if (!h) return E_FAIL;
             void *disp = nullptr;
             HRESULT hr = tt_mshtml_create_xdr_factory(h, &disp);
-            h->host_release();
+            h->host_release_inner();
             if (hr < 0) return hr;
             p->vt = VT_DISPATCH;
             p->pdispVal = static_cast<IDispatch *>(disp);
@@ -2344,7 +2348,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             std::u16string orig = tt_mshtml_storage_origin_key(h->host_get_url());
-            h->host_release();
+            h->host_release_inner();
             auto *st = new (std::nothrow) HtmlStorageObj(std::move(orig), false);
             if (!st) return E_OUTOFMEMORY;
             *p = st;
@@ -2357,7 +2361,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             std::u16string orig = tt_mshtml_storage_origin_key(h->host_get_url());
-            h->host_release();
+            h->host_release_inner();
             auto *st = new (std::nothrow) HtmlStorageObj(std::move(orig), true);
             if (!st) return E_OUTOFMEMORY;
             *p = st;
@@ -2396,7 +2400,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             bool is_js = (u.size() >= 11 && tt_u16_ascii_ieq(u.substr(0, 11), "javascript:"));
             if (!u.empty() && !is_js) h->host_set_url(u);
             h->host_post_nav_ready(is_js);
-            h->host_release();
+            h->host_release_inner();
             return S_OK;
         }
         HRESULT WINAPI GetPendingUrl(BSTR *url) override
@@ -2406,7 +2410,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             std::u16string u = h->host_get_url();
-            h->host_release();
+            h->host_release_inner();
             return mshtml_alloc_bstr(u, url);
         }
         HRESULT WINAPI SetPICSTarget(void *) override { return E_NOTIMPL; }
@@ -2435,7 +2439,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             std::u16string u = h->host_get_url();
-            h->host_release();
+            h->host_release_inner();
             return mshtml_alloc_bstr(u, url);
         }
     };
@@ -2473,7 +2477,7 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         auto *h = lock_host();
         if (!h) return nullptr;
         auto *p = new (std::nothrow) HtmlPerformanceObj(h);
-        h->host_release();
+        h->host_release_inner();
         return p;
     }
 
@@ -2534,7 +2538,7 @@ public:
         if (giid == IID_IEventTarget_loc) {
             auto *h = lock_host();
             bool ie9 = h && h->host_get_document_mode() >= 9.0f;
-            if (h) h->host_release();
+            if (h) h->host_release_inner();
             if (ie9) { AddRef(); *ppv = static_cast<IEventTarget_loc *>(&event_target_); return S_OK; }
         }
         return E_NOINTERFACE;
@@ -2670,7 +2674,7 @@ public:
         auto *h = lock_host();
         if (!h) return E_FAIL;
         *p = new (std::nothrow) HtmlImageFactoryObj(h);
-        h->host_release();
+        h->host_release_inner();
         return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_location(void **p) override
@@ -2678,7 +2682,7 @@ public:
         auto *h = lock_host();
         if (!h) { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_FAIL; }
         HRESULT hr = tt_mshtml_create_location(h, IID_IHTMLLocation_m, p);
-        h->host_release();
+        h->host_release_inner();
         return hr;
     }
     HRESULT WINAPI get_history(void **p) override
@@ -2720,7 +2724,7 @@ public:
         std::u16string s; if (!read_bstr_safe(url, s)) return E_INVALIDARG;
         if (!s.empty()) {
             auto *h = lock_host();
-            if (h) { h->host_set_url(tt_mshtml_parse_url(s).href); h->host_release(); }
+            if (h) { h->host_set_url(tt_mshtml_parse_url(s).href); h->host_release_inner(); }
         }
         return S_OK;
     }
@@ -2747,7 +2751,7 @@ public:
         auto *h = lock_host();
         if (!h) { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_FAIL; }
         HRESULT hr = h->host_qi_doc(IID_IHTMLDocument2_loc, p);
-        h->host_release();
+        h->host_release_inner();
         return hr;
     }
     HRESULT WINAPI get_event(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
@@ -2771,7 +2775,7 @@ public:
         auto *h = lock_host();
         if (!h) return E_FAIL;
         *p = new (std::nothrow) HtmlOptionFactoryObj(h);
-        h->host_release();
+        h->host_release_inner();
         return *p ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI focus() override { return S_OK; }
@@ -2799,11 +2803,13 @@ public:
         if (!h) return S_OK;
         IDocHostUIHandler_loc *uih = nullptr;
         HRESULT got = h->host_get_client_site(IID_IDocHostUIHandler_loc, reinterpret_cast<void **>(&uih));
-        h->host_release();
+        h->host_release_inner();
         if (got < 0 || !uih) return S_OK;
-        HRESULT hr;
-        { tt::AppCall app; hr = uih->GetExternal(p); }
-        { tt::AppCall app; uih->Release(); }
+        HRESULT hr = E_FAIL;
+        if (tt_probe_com_iface(uih, 16, true)) {
+            tt::AppCall app; hr = uih->GetExternal(p);
+        }
+        if (tt_probe_com_iface(uih, 3, true)) { tt::AppCall app; uih->Release(); }
         if (hr == E_NOINTERFACE) { *p = nullptr; return S_OK; }
         return hr;
     }
