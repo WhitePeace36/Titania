@@ -18,18 +18,22 @@
  */
 #include "print_internal.h"
 #include "util/str_conv.h"
+#include "util/poll_eintr.h"
 #include "fingerprint.h"
 #include "nls.h"
 #include "ui.h"
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <atomic>
 #include <set>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <wctype.h>
@@ -110,8 +114,23 @@ struct cups_api {
     const char *(*GetOption)(const char *, int, cups_option_ *);
     int (*PrintFile)(const char *, const char *, const char *, int, cups_option_ *);
     const char *(*LastErrorString)(void);
+    const char *(*Server)(void);
+    cups_dest_ *(*GetNamedDest)(void *, const char *, const char *);
+    void *(*ConnectDest)(cups_dest_ *, unsigned, int, int *, char *, size_t, int (*)(void *, unsigned, cups_dest_ *), void *);
+    void *(*CopyDestInfo)(void *, cups_dest_ *);
+    void (*FreeDestInfo)(void *);
+    int (*CreateDestJob)(void *, cups_dest_ *, void *, int *, const char *, int, cups_option_ *);
+    int (*StartDestDocument)(void *, cups_dest_ *, void *, int, const char *, const char *, int, cups_option_ *, int);
+    int (*WriteRequestData)(void *, const char *, size_t);
+    int (*FinishDestDocument)(void *, cups_dest_ *, void *);
+    void (*HttpClose)(void *);
 };
-struct cups_queue { tt_printer_desc d; std::string queue; bool color = true, duplex = false; int paper = 0; };
+struct cups_queue {
+    tt_printer_desc d;
+    std::string queue, instance;
+    bool color = true, duplex = false;
+    int paper = 0, orientation = 1, duplex_def = 1, copies_def = 1;
+};
 
 pthread_mutex_t cups_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_once_t cups_once = PTHREAD_ONCE_INIT;
@@ -121,7 +140,8 @@ void cups_init(void)
 {
     const char *e = getenv("TITANIA_PRINT_CUPS");
     if (e && *e == '0') return;
-    void *h = dlopen("libcups.so.2", RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen("libcups.so.2", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcups.so", RTLD_LAZY | RTLD_LOCAL);
     if (!h) return;
     g_cups_api.GetDests = (int (*)(cups_dest_ **))dlsym(h, "cupsGetDests");
     g_cups_api.FreeDests = (void (*)(int, cups_dest_ *))dlsym(h, "cupsFreeDests");
@@ -129,6 +149,16 @@ void cups_init(void)
     g_cups_api.GetOption = (const char *(*)(const char *, int, cups_option_ *))dlsym(h, "cupsGetOption");
     g_cups_api.PrintFile = (int (*)(const char *, const char *, const char *, int, cups_option_ *))dlsym(h, "cupsPrintFile");
     g_cups_api.LastErrorString = (const char *(*)(void))dlsym(h, "cupsLastErrorString");
+    g_cups_api.Server = (const char *(*)(void))dlsym(h, "cupsServer");
+    g_cups_api.GetNamedDest = (cups_dest_ *(*)(void *, const char *, const char *))dlsym(h, "cupsGetNamedDest");
+    g_cups_api.ConnectDest = (void *(*)(cups_dest_ *, unsigned, int, int *, char *, size_t, int (*)(void *, unsigned, cups_dest_ *), void *))dlsym(h, "cupsConnectDest");
+    g_cups_api.CopyDestInfo = (void *(*)(void *, cups_dest_ *))dlsym(h, "cupsCopyDestInfo");
+    g_cups_api.FreeDestInfo = (void (*)(void *))dlsym(h, "cupsFreeDestInfo");
+    g_cups_api.CreateDestJob = (int (*)(void *, cups_dest_ *, void *, int *, const char *, int, cups_option_ *))dlsym(h, "cupsCreateDestJob");
+    g_cups_api.StartDestDocument = (int (*)(void *, cups_dest_ *, void *, int, const char *, const char *, int, cups_option_ *, int))dlsym(h, "cupsStartDestDocument");
+    g_cups_api.WriteRequestData = (int (*)(void *, const char *, size_t))dlsym(h, "cupsWriteRequestData");
+    g_cups_api.FinishDestDocument = (int (*)(void *, cups_dest_ *, void *))dlsym(h, "cupsFinishDestDocument");
+    g_cups_api.HttpClose = (void (*)(void *))dlsym(h, "httpClose");
     if (!g_cups_api.GetDests || !g_cups_api.FreeDests || !g_cups_api.GetOption || !g_cups_api.PrintFile) { dlclose(h); return; }
     g_cups_ready = true;
 }
@@ -137,29 +167,74 @@ const cups_api *cups()
     pthread_once(&cups_once, cups_init);
     return g_cups_ready ? &g_cups_api : nullptr;
 }
+/* Non-blocking liveness probe for local CUPS UNIX sockets so an unreachable/sandboxed daemon never blocks. */
+bool cups_server_reachable(const cups_api *c)
+{
+    const char *srv = getenv("CUPS_SERVER");
+    if ((!srv || !*srv) && c->Server) srv = c->Server();
+    if (!srv || !*srv) srv = "/run/cups/cups.sock";
+    if (srv[0] != '/') return true;
+    size_t len = strlen(srv);
+    struct sockaddr_un sa = {};
+    if (len >= sizeof(sa.sun_path)) return false;
+    sa.sun_family = AF_UNIX;
+    memcpy(sa.sun_path, srv, len + 1);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    int rc = connect(fd, (struct sockaddr *)&sa, (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1));
+    bool ok = (rc == 0);
+    if (rc < 0 && (errno == EINPROGRESS || errno == EAGAIN)) {
+        if (tt_poll_fd_eintr(fd, POLLOUT, 150) > 0) {
+            int err = 0; socklen_t el = sizeof(err);
+            ok = getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) == 0 && err == 0;
+        }
+    }
+    close(fd);
+    return ok;
+}
 void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_queue> &cache)
 {
     cups_queue q;
     q.queue = dest.name ? dest.name : "";
     if (q.queue.empty()) return;
+    if (dest.instance && *dest.instance) q.instance = dest.instance;
     std::string shown = q.queue;
-    if (dest.instance) { shown += "/"; shown += dest.instance; }
+    if (!q.instance.empty()) { shown += "/"; shown += q.instance; }
     q.d.name = from_u8(shown.c_str());
     auto opt = [&](const char *k) { const char *v = c->GetOption(k, dest.num_options, dest.options); return v ? v : ""; };
     q.d.comment = from_u8(opt("printer-info"));
     q.d.location = from_u8(opt("printer-location"));
     q.d.driver = from_u8(*opt("printer-make-and-model") ? opt("printer-make-and-model") : "CUPS");
-    q.d.port = from_u8(("cups:" + q.queue).c_str());
+    q.d.port = from_u8(("cups:" + shown).c_str());
     int st = atoi(opt("printer-state"));
-    q.d.status = st == 5 ? 0x1 /* PRINTER_STATUS_PAUSED */ : st == 4 ? 0x400 /* PRINTER_STATUS_PRINTING */ : 0;
+    DWORD status = st == 5 ? 0x1 /* PRINTER_STATUS_PAUSED */ : st == 4 ? 0x400 /* PRINTER_STATUS_PRINTING */ : 0;
+    if (!strcasecmp(opt("printer-is-accepting-jobs"), "false")) status |= 0x80 /* PRINTER_STATUS_OFFLINE */;
+    const char *reasons = opt("printer-state-reasons");
+    if (*reasons && strcmp(reasons, "none")) {
+        if (strstr(reasons, "offline")) status |= 0x80 /* PRINTER_STATUS_OFFLINE */;
+        if (strstr(reasons, "media-empty")) status |= 0x10 /* PRINTER_STATUS_PAPER_OUT */;
+        if (strstr(reasons, "media-jam")) status |= 0x8 /* PRINTER_STATUS_PAPER_JAM */;
+        if (strstr(reasons, "toner-empty") || strstr(reasons, "marker-supply-empty")) status |= 0x40000 /* PRINTER_STATUS_NO_TONER */;
+        if (strstr(reasons, "door-open") || strstr(reasons, "cover-open")) status |= 0x400000 /* PRINTER_STATUS_DOOR_OPEN */;
+    }
+    q.d.status = status;
     q.d.is_default = dest.is_default != 0;
     unsigned long type = strtoul(opt("printer-type"), nullptr, 0);
     if (*opt("printer-type")) { q.color = type & 0x4 /* CUPS_PRINTER_COLOR */; q.duplex = type & 0x8 /* CUPS_PRINTER_DUPLEX */; }
     const char *media = opt("media");
+    if (!*media) media = opt("media-default");
+    if (!*media) media = opt("PageSize");
     for (size_t f = 0; *media && f < sizeof(forms) / sizeof(forms[0]); f++) {
         std::string short_name = tt_u16_to_utf8(reinterpret_cast<const WCHAR *>(forms[f].name));
-        if (!strcasecmp(media, pwg_media[f]) || (!short_name.empty() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
+        if (!strcasecmp(media, pwg_media[f]) || (!short_name.empty() && !strcasecmp(media, short_name.c_str()))) { q.paper = forms[f].id; break; }
     }
+    int orient = atoi(opt("orientation-requested"));
+    if (orient == 4 || orient == 5) q.orientation = 2 /* DMORIENT_LANDSCAPE */;
+    const char *sides = opt("sides");
+    if (!strcasecmp(sides, "two-sided-long-edge")) q.duplex_def = 2;
+    else if (!strcasecmp(sides, "two-sided-short-edge")) q.duplex_def = 3;
+    int cp = atoi(opt("copies"));
+    if (cp >= 1 && cp <= 999) q.copies_def = cp;
     cache.push_back(q);
 }
 /* the queues, asked again at most every 3 s (network/CUPS IPC runs outside cups_mu) */
@@ -175,18 +250,20 @@ std::vector<cups_queue> cups_queues()
         if (cache_p && now >= when && now - when < 30000000ULL) return *cache_p;
     }
     std::vector<cups_queue> fresh;
-    if (c->EnumDests) {
-        /* Skip 1 s mDNS/Avahi browse by masking out CUPS_PRINTER_DISCOVERED (0x1000000); local/configured queues return in <1 ms. */
-        struct EnumCtx { const cups_api *c; std::vector<cups_queue> *cache; } ctx{ c, &fresh };
-        c->EnumDests(0, 500, nullptr, 0, 0x1000000u, [](void *ud, unsigned, cups_dest_ *dest) -> int {
-            if (dest) { auto *ctx_ = (EnumCtx *)ud; push_cups_dest(ctx_->c, *dest, *ctx_->cache); }
-            return 1;
-        }, &ctx);
-    } else {
-        cups_dest_ *d = nullptr;
-        int n = c->GetDests(&d);
-        for (int i = 0; i < n; i++) push_cups_dest(c, d[i], fresh);
-        if (d) c->FreeDests(n, d);
+    if (cups_server_reachable(c)) {
+        if (c->EnumDests) {
+            /* Skip 1 s mDNS/Avahi browse by masking out CUPS_PRINTER_DISCOVERED (0x1000000); local/configured queues return in <1 ms. */
+            struct EnumCtx { const cups_api *c; std::vector<cups_queue> *cache; } ctx{ c, &fresh };
+            c->EnumDests(0, 250, nullptr, 0, 0x1000000u, [](void *ud, unsigned, cups_dest_ *dest) -> int {
+                if (dest) { auto *ctx_ = (EnumCtx *)ud; push_cups_dest(ctx_->c, *dest, *ctx_->cache); }
+                return 1;
+            }, &ctx);
+        } else {
+            cups_dest_ *d = nullptr;
+            int n = c->GetDests(&d);
+            for (int i = 0; i < n; i++) push_cups_dest(c, d[i], fresh);
+            if (d) c->FreeDests(n, d);
+        }
     }
     {
         tt::ScopedLock g(cups_mu);
@@ -321,6 +398,31 @@ void tt_devmode_a_to_w(const tt_devmodea *a, tt_devmodew *w)
     w->dmDriverExtra = 0;
 }
 
+static bool safe_read_devmode(const void *in, bool wide, tt_devmodew *w)
+{
+    memset(w, 0, sizeof(*w));
+    if (!in) return true;
+    NTSTATUS pst = 0;
+    size_t min_hdr = wide ? (offsetof(tt_devmodew, dmSize) + sizeof(WORD)) : (offsetof(tt_devmodea, dmSize) + sizeof(WORD));
+    if (!tt_probe_read_range(in, min_hdr, &pst)) return false;
+    WORD raw_sz = 0;
+    memcpy(&raw_sz, (const uint8_t *)in + (wide ? offsetof(tt_devmodew, dmSize) : offsetof(tt_devmodea, dmSize)), sizeof(raw_sz));
+    size_t max_sz = wide ? sizeof(tt_devmodew) : sizeof(tt_devmodea);
+    size_t n = raw_sz < max_sz ? (size_t)raw_sz : max_sz;
+    if (n && !tt_probe_read_range(in, n, &pst)) return false;
+    if (wide) {
+        memcpy(w, in, n);
+        w->dmSize = (WORD)n;
+        w->dmDriverExtra = 0;
+    } else {
+        tt_devmodea a = {};
+        memcpy(&a, in, n);
+        a.dmSize = (WORD)n;
+        tt_devmode_a_to_w(&a, w);
+    }
+    return true;
+}
+
 static void default_devmode(const tt_printer_desc &p, tt_devmodew *dm)
 {
     memset(dm, 0, sizeof(*dm));
@@ -331,11 +433,14 @@ static void default_devmode(const tt_printer_desc &p, tt_devmodew *dm)
     dm->dmFields = DM_ORIENTATION | DM_PAPERSIZE | DM_SCALE | DM_COPIES | DM_DEFAULTSOURCE | DM_PRINTQUALITY | DM_COLOR |
                    DM_DUPLEX | DM_YRESOLUTION | DM_TTOPTION | DM_COLLATE | DM_FORMNAME;
     int paper = is_cups && q.paper ? q.paper : locale_paper();
-    dm->dmOrientation = 1; dm->dmPaperSize = (short)paper; dm->dmScale = 100; dm->dmCopies = 1;
+    dm->dmOrientation = (short)(is_cups ? q.orientation : 1);
+    dm->dmPaperSize = (short)paper; dm->dmScale = 100;
+    dm->dmCopies = (short)(is_cups ? q.copies_def : 1);
     dm->dmDefaultSource = 15 /* DMBIN_FORMSOURCE */;
     dm->dmPrintQuality = dm->dmYResolution = p.pdf ? 600 : 300;
     dm->dmColor = !is_cups || q.color ? 2 /* DMCOLOR_COLOR */ : 1;
-    dm->dmDuplex = 1; dm->dmTTOption = 1 /* DMTT_BITMAP */; dm->dmCollate = 1;
+    dm->dmDuplex = (short)(is_cups && q.duplex ? q.duplex_def : 1);
+    dm->dmTTOption = 1 /* DMTT_BITMAP */; dm->dmCollate = 1;
     copy_w(dm->dmFormName, wstr_of(tt_form_by_id(paper)->name), 32);
 }
 /* the fields 'in' sets (within its dmSize), checked */
@@ -388,8 +493,7 @@ bool tt_printer_devmode(const WCHAR *name, const void *in, bool wide, tt_devmode
     if (!tt_ext_default_devmode(p.name, out)) default_devmode(p, out);
     if (in) {
         tt_devmodew w;
-        if (wide) { size_t n = ((const tt_devmodew *)in)->dmSize; memset(&w, 0, sizeof(w)); memcpy(&w, in, n < sizeof(w) ? n : sizeof(w)); w.dmSize = (WORD)(n < sizeof(w) ? n : sizeof(w)); }
-        else tt_devmode_a_to_w((const tt_devmodea *)in, &w);
+        if (!safe_read_devmode(in, wide, &w)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         merge_devmode(out, &w);
     }
     return true;
@@ -508,11 +612,11 @@ struct pdf_writer {
 struct tt_print_job {
     int id = 0;
     bool raw = false, pdf_started = false, to_cups = false;
-    std::string path, queue;   /* the output or spool file; the CUPS queue */
+    std::string path, queue, instance;   /* the output or spool file; the CUPS queue[/instance] */
     tt_wstr title;
     tt_devmodew dm;
     FILE *f = nullptr;
-    int spool_fd = -1;   /* CUPS: the unlinked spool file, handed over as /proc/self/fd/N */
+    int spool_fd = -1;   /* CUPS: the unlinked spool file, streamed via Dest API or /proc/self/fd/N */
     pdf_writer pdf;
 };
 static int next_job_id(void) { static int n; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
@@ -578,7 +682,7 @@ tt_print_job *tt_print_job_start(const WCHAR *printer, const tt_devmodew *dm, co
         j->f = wfd >= 0 ? fdopen(wfd, "wb") : nullptr;
         if (!j->f) { if (wfd >= 0) close(wfd); close(fd); delete j; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
         j->spool_fd = fd;
-        j->path = "/proc/self/fd/" + std::to_string(fd); j->queue = q.queue; j->to_cups = true;
+        j->path = "/proc/self/fd/" + std::to_string(fd); j->queue = q.queue; j->instance = q.instance; j->to_cups = true;
     } else {
         std::string u = to_u8(out);
         char *up = !u.empty() ? tt_win_to_unix(u.c_str()) : nullptr;
@@ -621,12 +725,17 @@ void tt_print_job_abort(tt_print_job *j) { job_free(j, true); }
 static bool cups_submit(tt_print_job *j)
 {
     const cups_api *c = cups();
-    if (!c) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return false; }
+    if (!c || !cups_server_reachable(c)) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return false; }
     std::vector<std::pair<std::string, std::string>> kv;
     char n[16];
     snprintf(n, sizeof(n), "%d", j->dm.dmCopies > 1 ? j->dm.dmCopies : 1);
     kv.push_back({ "copies", n });
-    if (j->raw) kv.push_back({ "raw", "true" });
+    bool is_pdf = !j->raw;
+    if (j->raw && j->spool_fd >= 0) {
+        char magic[5] = {};
+        if (pread(j->spool_fd, magic, 5, 0) == 5 && !memcmp(magic, "%PDF-", 5)) is_pdf = true;
+    }
+    if (!is_pdf) kv.push_back({ "raw", "true" });
     else {
         for (size_t f = 0; f < sizeof(forms) / sizeof(forms[0]); f++) if (forms[f].id == j->dm.dmPaperSize) kv.push_back({ "media", pwg_media[f] });
         kv.push_back({ "sides", j->dm.dmDuplex == 2 ? (j->dm.dmOrientation == 2 ? "two-sided-short-edge" : "two-sided-long-edge")
@@ -637,6 +746,40 @@ static bool cups_submit(tt_print_job *j)
     std::vector<cups_option_> opts;
     for (auto &p : kv) opts.push_back({ &p.first[0], &p.second[0] });
     std::string title = to_u8(j->title.empty() ? wstr_of(u"Untitled") : j->title);
+    /* Prefer CUPS 2.x streaming destination API (explicit connect timeout, no /proc/self/fd dependency). */
+    if (j->spool_fd >= 0 && c->GetNamedDest && c->ConnectDest && c->CopyDestInfo && c->FreeDestInfo &&
+        c->CreateDestJob && c->StartDestDocument && c->WriteRequestData && c->FinishDestDocument && c->HttpClose) {
+        cups_dest_ *dest = c->GetNamedDest(nullptr, j->queue.c_str(), j->instance.empty() ? nullptr : j->instance.c_str());
+        if (dest) {
+            char resource[256] = {};
+            void *http = c->ConnectDest(dest, 0, 1500, nullptr, resource, sizeof(resource), nullptr, nullptr);
+            void *dinfo = http ? c->CopyDestInfo(http, dest) : nullptr;
+            int job_id = 0;
+            bool ok = false;
+            if (http && dinfo &&
+                c->CreateDestJob(http, dest, dinfo, &job_id, title.c_str(), (int)opts.size(), opts.data()) <= 0x00ff) {
+                const char *fmt = is_pdf ? "application/pdf" : "application/vnd.cups-raw";
+                if (c->StartDestDocument(http, dest, dinfo, job_id, title.c_str(), fmt, (int)opts.size(), opts.data(), 1) == 100 /* HTTP_STATUS_CONTINUE */) {
+                    ok = (lseek(j->spool_fd, 0, SEEK_SET) == 0);
+                    char buf[16384];
+                    while (ok) {
+                        ssize_t r = read(j->spool_fd, buf, sizeof(buf));
+                        if (r < 0 && errno == EINTR) continue;
+                        if (r <= 0) { if (r < 0) ok = false; break; }
+                        if (c->WriteRequestData(http, buf, (size_t)r) != 100 /* HTTP_STATUS_CONTINUE */) ok = false;
+                    }
+                    if (ok && c->FinishDestDocument(http, dest, dinfo) > 0x00ff) ok = false;
+                }
+            }
+            if (dinfo) c->FreeDestInfo(dinfo);
+            if (http) c->HttpClose(http);
+            c->FreeDests(1, dest);
+            if (ok) return true;
+            tt_log("winspool: CUPS dest submit failed for %s: %s\n", j->queue.c_str(), c->LastErrorString ? c->LastErrorString() : "?");
+            tt_set_last_error(ERROR_PRINT_CANCELLED_);
+            return false;
+        }
+    }
     int id = c->PrintFile(j->queue.c_str(), j->path.c_str(), title.c_str(), (int)opts.size(), opts.data());
     if (id <= 0) {
         tt_log("winspool: CUPS refused the job for %s: %s\n", j->queue.c_str(), c->LastErrorString ? c->LastErrorString() : "?");
@@ -744,25 +887,30 @@ static bool is_xcv_name(const WCHAR *name)
     return false;
 }
 
-static void copy_raw_devmode(const void *in, bool wide, tt_devmodew *out)
+static bool copy_raw_devmode(const void *in, bool wide, tt_devmodew *out)
 {
-    memset(out, 0, sizeof(*out));
-    if (!in) return;
-    if (wide) {
-        size_t n = ((const tt_devmodew *)in)->dmSize;
-        if (n > sizeof(*out)) n = sizeof(*out);
-        memcpy(out, in, n);
-        out->dmSize = (WORD)n;
-    } else {
-        tt_devmode_a_to_w((const tt_devmodea *)in, out);
-    }
+    return safe_read_devmode(in, wide, out);
 }
 
 static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_ *def, bool wide)
 {
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!out || !tt_probe_write_range(out, sizeof(HANDLE), &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *out = nullptr;
-    if (def && (def->DesiredAccess & ~0xF21F003Fu)) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    printer_defaults_ def_copy = {};
+    const printer_defaults_ *dp = nullptr;
+    if (def) {
+        if (!tt_probe_read_range(def, sizeof(printer_defaults_), &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&def_copy, def, sizeof(def_copy));
+        dp = &def_copy;
+        if (dp->pDatatype) {
+            size_t dlen = 0;
+            bool ok = wide ? tt_safe_wcsnlen((const WCHAR *)dp->pDatatype, 32768, &dlen)
+                           : tt_safe_cstrnlen((const char *)dp->pDatatype, 32768, &dlen);
+            if (!ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
+        if (dp->DesiredAccess & ~0xF21F003Fu) { tt_set_last_error(ERROR_ACCESS_DENIED_); return FALSE; }
+    }
     if (name && name[0] == '\\' && name[1] == '\\') {   /* "\\<this computer>": the local server; "\\<this computer>\<printer>" */
         UI("kernel32", GetComputerNameW, BOOL (WINAPI *)(WCHAR *, DWORD *));
         WCHAR cn[64]; DWORD n = 64;
@@ -774,19 +922,35 @@ static BOOL open_printer(const WCHAR *name, HANDLE *out, const printer_defaults_
     prn_handle *h = new prn_handle();
     if (!name || is_xcv_name(name)) h->server = true;   /* the local print server or XcvMonitor/XcvPort */
     else {
-        if (!*name || !tt_printer_devmode(name, def ? def->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) { delete h; tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return FALSE; }
-        if (def && def->pDevMode) {
+        tt_devmodew raw_dm = {};
+        if (dp && dp->pDevMode && !copy_raw_devmode(dp->pDevMode, wide, &raw_dm)) {
+            delete h; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        }
+        if (!*name || !tt_printer_devmode(name, dp ? dp->pDevMode : nullptr, wide, &h->dm) || !tt_printer_find(name, &h->p)) {
+            DWORD err = tt_get_last_error();
+            delete h;
+            tt_set_last_error(err == ERROR_INVALID_PARAMETER ? ERROR_INVALID_PARAMETER : ERROR_INVALID_PRINTER_NAME_);
+            return FALSE;
+        }
+        if (dp && dp->pDevMode) {
             h->has_def_dm = true;
-            copy_raw_devmode(def->pDevMode, wide, &h->def_dm);
+            h->def_dm = raw_dm;
         }
     }
     { tt::ScopedLock g(handles_mu); handles.insert(h); }
     *out = (HANDLE)h;
     return TRUE;
 }
-static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def) { return open_printer(name, h, (const printer_defaults_ *)def, true); }
+static WINAPI BOOL tt_OpenPrinterW(LPWSTR name, HANDLE *h, void *def)
+{
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return open_printer(name, h, (const printer_defaults_ *)def, true);
+}
 static WINAPI BOOL tt_OpenPrinterA(LPSTR name, HANDLE *h, void *def)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_wstr w = from_acp(name);
     return open_printer(name ? w.c_str() : nullptr, h, (const printer_defaults_ *)def, false);
 }
@@ -943,11 +1107,13 @@ static BOOL get_printer(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *need
 {
     handle_use h(hp);
     if (!h) return FALSE;
+    NTSTATUS pst = 0;
     if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t sz = info_size(level);
     if (!sz) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &pst))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     tt_printer_desc p;
     if (!tt_printer_find(h->p.name.c_str(), &p)) p = h->p;   /* gone from CUPS since: what it was */
     tt_devmodew prn_dm;
@@ -1091,10 +1257,12 @@ void pack_driver(packer &pk, uint8_t *at, DWORD level, const tt_printer_desc &p,
 
 static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
 {
-    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    NTSTATUS pst = 0;
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &pst))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     handle_use h(hp);
     if (!h) return FALSE;
     if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     size_t sz = driver_info_size(level);
     if (!sz) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
@@ -1115,10 +1283,14 @@ static BOOL get_printer_driver(HANDLE hp, const WCHAR *env, DWORD level, void *b
 }
 static WINAPI BOOL tt_GetPrinterDriverW(HANDLE h, LPWSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
 {
+    size_t nlen = 0;
+    if (env && !tt_safe_wcsnlen(env, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return FALSE; }
     return get_printer_driver(h, env, level, buf, cb, needed, true);
 }
 static WINAPI BOOL tt_GetPrinterDriverA(HANDLE h, LPSTR env, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
 {
+    size_t nlen = 0;
+    if (env && !tt_safe_cstrnlen(env, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_ENVIRONMENT_); return FALSE; }
     tt_wstr w = from_acp(env);
     return get_printer_driver(h, env ? w.c_str() : nullptr, level, buf, cb, needed, false);
 }
@@ -1153,6 +1325,8 @@ static WINAPI BOOL tt_GetDefaultPrinterA(LPSTR buf, DWORD *size)
 /* NULL or "": the first printer */
 static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_printer_desc p;
     if (!name || !*name) {
         auto ps = tt_printers();
@@ -1172,7 +1346,13 @@ static WINAPI BOOL tt_SetDefaultPrinterW(LPCWSTR name)
     winini_device_seeded.store(true, std::memory_order_release);
     return TRUE;
 }
-static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name) { tt_wstr w = from_acp(name); return tt_SetDefaultPrinterW(name ? w.c_str() : nullptr); }
+static WINAPI BOOL tt_SetDefaultPrinterA(LPCSTR name)
+{
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_wstr w = from_acp(name);
+    return tt_SetDefaultPrinterW(name ? w.c_str() : nullptr);
+}
 
 /* ---- DocumentProperties */
 enum { DM_OUT_BUFFER = 2, DM_IN_PROMPT = 4, DM_IN_BUFFER = 8 };
@@ -1191,29 +1371,41 @@ static LONG document_properties(HWND owner, HANDLE hp, const WCHAR *device, void
     }
     LONG size = wide ? (LONG)sizeof(tt_devmodew) : (LONG)sizeof(tt_devmodea);
     if (!mode || ((mode & DM_OUT_BUFFER) && !out)) return size;
+    NTSTATUS pst = 0;
+    if ((mode & DM_OUT_BUFFER) && !tt_probe_write_range(out, (size_t)size, &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return -1;
+    }
     tt_devmodew dm = base;
-    if (mode & DM_IN_BUFFER && in) {
+    if ((mode & DM_IN_BUFFER) && in) {
         tt_devmodew w;
-        if (wide) { size_t n = ((const tt_devmodew *)in)->dmSize; if (n > sizeof(w)) n = sizeof(w); memset(&w, 0, sizeof(w)); memcpy(&w, in, n); w.dmSize = (WORD)n; }
-        else tt_devmode_a_to_w((const tt_devmodea *)in, &w);
+        if (!safe_read_devmode(in, wide, &w)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
         merge_devmode(&dm, &w);
     }
     LONG r = 1 /* IDOK */;
     if (mode & DM_IN_PROMPT) r = tt_printer_properties_dialog(owner, &dm);
-    if (mode & DM_OUT_BUFFER && r == 1) {
+    if ((mode & DM_OUT_BUFFER) && r == 1) {
         if (wide) memcpy(out, &dm, sizeof(dm));
         else { tt_devmodea a; tt_devmode_w_to_a(&dm, &a); memcpy(out, &a, sizeof(a)); }
     }
     return r;
 }
-static WINAPI LONG tt_DocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in, DWORD mode) { return document_properties(w, h, name, out, in, mode, true); }
+static WINAPI LONG tt_DocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in, DWORD mode)
+{
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    return document_properties(w, h, name, out, in, mode, true);
+}
 static WINAPI LONG tt_DocumentPropertiesA(HWND w, HANDLE h, LPSTR name, void *out, void *in, DWORD mode)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     tt_wstr n = from_acp(name);
     return document_properties(w, h, name ? n.c_str() : nullptr, out, in, mode, false);
 }
 static WINAPI LONG tt_AdvancedDocumentPropertiesW(HWND w, HANDLE h, LPWSTR name, void *out, void *in)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return document_properties(w, h, name, out, in, DM_IN_PROMPT | DM_OUT_BUFFER | (in ? DM_IN_BUFFER : 0), true) == 1 ? 1 : 0;
 }
 /* Windows: dmSize covers dmFields and every field dmFields flags, dmSize + dmDriverExtra fits in 'size' */
@@ -1233,6 +1425,8 @@ template <class D> static BOOL valid_devmode(const void *p, size_t size)
         { 0x20000000 /* DISPLAYFIXEDOUTPUT */, END(dmPrintQuality) },
     };
     if (!p || size < END(dmFields)) return FALSE;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(p, END(dmFields), &pst)) return FALSE;
 #undef END
     D d{};
     memcpy(&d, p, offsetof(D, dmFields) + sizeof(DWORD));   /* the header only: the caller's block may be shorter */
@@ -1248,25 +1442,37 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
 {
     tt_printer_desc p;
     tt_devmodew dm;
-    if (!device || !tt_printer_find(device, &p) || !tt_printer_devmode(device, devmode, wide, &dm)) { tt_set_last_error(ERROR_INVALID_PRINTER_NAME_); return -1; }
+    if (!device || !tt_printer_find(device, &p) || !tt_printer_devmode(device, devmode, wide, &dm)) {
+        if (tt_get_last_error() != ERROR_INVALID_PARAMETER) tt_set_last_error(ERROR_INVALID_PRINTER_NAME_);
+        return -1;
+    }
     cups_queue q;
     bool is_cups = !p.pdf && cups_queue_of(p.name.c_str(), &q);
     int nf; const tt_form *fl = tt_forms(&nf);
-    auto names = [&](int count, int width, auto get) {
-        if (out) for (int i = 0; i < count; i++) {
-            tt_wstr s = get(i);
-            if (wide) { WCHAR *d = (WCHAR *)out + i * width; memset(d, 0, width * 2); memcpy(d, s.c_str(), (s.size() < (size_t)width ? s.size() : width - 1) * 2); }
-            else { char *d = (char *)out + i * width; std::string a = to_acp(s); memset(d, 0, width); memcpy(d, a.c_str(), a.size() < (size_t)width ? a.size() : width - 1); }
+    NTSTATUS pst = 0;
+    auto probe_out = [&](size_t bytes) -> bool {
+        if (!out || !bytes) return true;
+        if (!tt_probe_write_range(out, bytes, &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        return true;
+    };
+    auto names = [&](int count, int width, auto get) -> int {
+        if (out) {
+            if (!probe_out((size_t)count * (size_t)width * (wide ? 2u : 1u))) return -1;
+            for (int i = 0; i < count; i++) {
+                tt_wstr s = get(i);
+                if (wide) { WCHAR *d = (WCHAR *)out + i * width; memset(d, 0, width * 2); memcpy(d, s.c_str(), (s.size() < (size_t)width ? s.size() : width - 1) * 2); }
+                else { char *d = (char *)out + i * width; std::string a = to_acp(s); memset(d, 0, width); memcpy(d, a.c_str(), a.size() < (size_t)width ? a.size() : width - 1); }
+            }
         }
         return count;
     };
     switch (cap) {
     case 1: return (int)(DM_SUPPORTED & ~(DM_PAPERLENGTH | DM_PAPERWIDTH)); /* DC_FIELDS */
-    case 2: if (out) for (int i = 0; i < nf; i++) ((WORD *)out)[i] = (WORD)fl[i].id; return nf;   /* DC_PAPERS */
-    case 3: if (out) for (int i = 0; i < nf; i++) ((POINT *)out)[i] = { fl[i].w / 100, fl[i].h / 100 }; return nf;   /* DC_PAPERSIZE (0.1 mm) */
+    case 2: if (!probe_out((size_t)nf * sizeof(WORD))) return -1; if (out) for (int i = 0; i < nf; i++) ((WORD *)out)[i] = (WORD)fl[i].id; return nf;   /* DC_PAPERS */
+    case 3: if (!probe_out((size_t)nf * sizeof(POINT))) return -1; if (out) for (int i = 0; i < nf; i++) ((POINT *)out)[i] = { fl[i].w / 100, fl[i].h / 100 }; return nf;   /* DC_PAPERSIZE (0.1 mm) */
     case 4: return (int)((DWORD)MIN_EXTENT << 16 | MIN_EXTENT);         /* DC_MINEXTENT: 10 x 10 mm */
     case 5: return (int)((DWORD)MAX_EXTENT << 16 | MAX_EXTENT);         /* DC_MAXEXTENT: tabloid's longer side both ways */
-    case 6: if (out) ((WORD *)out)[0] = 15 /* DMBIN_FORMSOURCE */; return 1;   /* DC_BINS */
+    case 6: if (!probe_out(sizeof(WORD))) return -1; if (out) ((WORD *)out)[0] = 15 /* DMBIN_FORMSOURCE */; return 1;   /* DC_BINS */
     case 7: return is_cups && q.duplex ? 1 : 0;                         /* DC_DUPLEX */
     case 8: return wide ? (int)sizeof(tt_devmodew) : (int)sizeof(tt_devmodea);   /* DC_SIZE */
     case 9: return 0;                                                    /* DC_EXTRA */
@@ -1276,7 +1482,8 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
     case 13: {                                                           /* DC_ENUMRESOLUTIONS: LONG pairs */
         static const LONG pdf_res[] = { 600, 600 }, cups_res[] = { 300, 300, 600, 600 };
         const LONG *r = p.pdf ? pdf_res : cups_res; int n = p.pdf ? 1 : 2;
-        if (out) memcpy(out, r, n * 2 * sizeof(LONG));
+        if (!probe_out((size_t)n * 2 * sizeof(LONG))) return -1;
+        if (out) memcpy(out, r, (size_t)n * 2 * sizeof(LONG));
         return n;
     }
     case 14: return 0;                                                   /* DC_FILEDEPENDENCIES */
@@ -1288,16 +1495,24 @@ static int device_caps(const WCHAR *device, WORD cap, void *out, const void *dev
     case 22: return p.pdf ? 0 : 1;                                       /* DC_COLLATE */
     case 26: case 27: case 28: case 30: case 31: return 0;               /* DC_PRINTRATE(UNIT), DC_PRINTERMEM, DC_STAPLE, DC_PRINTRATEPPM */
     case 32: return dm.dmColor != 1 || p.pdf ? 1 : (is_cups && q.color ? 1 : 0);   /* DC_COLORDEVICE */
-    case 33: if (out) ((DWORD *)out)[0] = 1; return 1;                  /* DC_NUP */
+    case 33: if (!probe_out(sizeof(DWORD))) return -1; if (out) ((DWORD *)out)[0] = 1; return 1; /* DC_NUP */
     case 34: case 35: return 0;                                          /* DC_MEDIATYPENAMES, DC_MEDIATYPES */
     }
     tt_set_last_error(ERROR_NOT_SUPPORTED_);
     return -1;
 }
-static WINAPI int tt_DeviceCapabilitiesW(LPCWSTR device, LPCWSTR port, WORD cap, LPWSTR out, const void *dm) { (void)port; return device_caps(device, cap, out, dm, true); }
+static WINAPI int tt_DeviceCapabilitiesW(LPCWSTR device, LPCWSTR port, WORD cap, LPWSTR out, const void *dm)
+{
+    size_t nlen = 0;
+    if (device && !tt_safe_wcsnlen(device, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (port && !tt_safe_wcsnlen(port, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    return device_caps(device, cap, out, dm, true);
+}
 static WINAPI int tt_DeviceCapabilitiesA(LPCSTR device, LPCSTR port, WORD cap, LPSTR out, const void *dm)
 {
-    (void)port;
+    size_t nlen = 0;
+    if (device && !tt_safe_cstrnlen(device, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (port && !tt_safe_cstrnlen(port, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     tt_wstr d = from_acp(device);
     return device_caps(device ? d.c_str() : nullptr, cap, out, dm, false);
 }
@@ -1347,8 +1562,11 @@ static WINAPI BOOL tt_EnumFormsA(HANDLE h, DWORD level, BYTE *buf, DWORD cb, DWO
 static BOOL get_form(HANDLE hp, const WCHAR *name, DWORD level, void *buf, DWORD cb, DWORD *needed, bool wide)
 {
     if (!handle_use(hp)) return FALSE;
+    NTSTATUS pst = 0;
     if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &pst))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     const tt_form *f = name ? form_by_name(name) : nullptr;
     tt_custom_form cf;
     bool has_custom = !f && name && tt_ext_find_custom_form(name, &cf);
@@ -1360,9 +1578,16 @@ static BOOL get_form(HANDLE hp, const WCHAR *name, DWORD level, void *buf, DWORD
     if (!pk.fits()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }
-static WINAPI BOOL tt_GetFormW(HANDLE h, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed) { return get_form(h, name, level, buf, cb, needed, true); }
+static WINAPI BOOL tt_GetFormW(HANDLE h, LPWSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
+{
+    size_t nlen = 0;
+    if (name && !tt_safe_wcsnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return get_form(h, name, level, buf, cb, needed, true);
+}
 static WINAPI BOOL tt_GetFormA(HANDLE h, LPSTR name, DWORD level, BYTE *buf, DWORD cb, DWORD *needed)
 {
+    size_t nlen = 0;
+    if (name && !tt_safe_cstrnlen(name, 32768, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt_wstr n = from_acp(name);
     return get_form(h, name ? n.c_str() : nullptr, level, buf, cb, needed, false);
 }
@@ -1375,10 +1600,28 @@ static DWORD start_doc_printer(HANDLE hp, DWORD level, const doc_info_1 *di, boo
     if (!h) return 0;
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (level != 1 && level != 2 && level != 3) { tt_set_last_error(ERROR_INVALID_LEVEL_); return 0; }
-    if (!di) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    NTSTATUS pst = 0;
+    if (!di || !tt_probe_read_range(di, sizeof(doc_info_1), &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (h->job) { tt_set_last_error(ERROR_INVALID_PRINTER_STATE_); return 0; }
-    auto s = [&](void *p) { return !p ? tt_wstr() : wide ? tt_wstr((const WCHAR *)p) : from_acp((const char *)p); };
-    tt_wstr name = s(di->pDocName), output = s(di->pOutputFile), type = s(di->pDatatype);
+    doc_info_1 di_copy = {};
+    memcpy(&di_copy, di, sizeof(di_copy));
+    auto safe_s = [&](void *p, tt_wstr &out) -> bool {
+        if (!p) { out.clear(); return true; }
+        size_t n = 0;
+        if (wide) {
+            if (!tt_safe_wcsnlen((const WCHAR *)p, 32768, &n)) return false;
+            out.assign((const WCHAR *)p, n);
+        } else {
+            if (!tt_safe_cstrnlen((const char *)p, 32768, &n)) return false;
+            std::string tmp((const char *)p, n);
+            out = from_acp(tmp.c_str());
+        }
+        return true;
+    };
+    tt_wstr name, output, type;
+    if (!safe_s(di_copy.pDocName, name) || !safe_s(di_copy.pOutputFile, output) || !safe_s(di_copy.pDatatype, type)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+    }
     if (!type.empty() && !same_name(wstr_of(u"RAW"), type.c_str())) { tt_set_last_error(ERROR_INVALID_DATATYPE_); return 0; }
     tt_print_job *j = tt_print_job_start(h->p.name.c_str(), &h->dm, name.c_str(), output.empty() ? nullptr : output.c_str(), true);
     if (!j) return 0;
@@ -1498,9 +1741,11 @@ static BOOL add_job(HANDLE hp, DWORD level, void *buf, DWORD cb, DWORD *needed, 
     handle_use h(hp);
     if (!h) return FALSE;
     if (h->server) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    NTSTATUS pst = 0;
     if (!needed) { tt_set_last_error(RPC_X_NULL_REF_POINTER_); return FALSE; }
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     if (level != 1) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &pst))) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return FALSE; }
     struct addjob_info_1 { void *Path; DWORD JobId; };
     /* the spool file lies in the spooler's directory, as on Windows (%SystemRoot%\System32\spool\PRINTERS\NNNNN.SPL;
      * exempt from WOW64 redirection), never in the host's $TMPDIR: that path named host directories to the program */
@@ -1665,6 +1910,8 @@ bool tt_ws_seek_handle(HANDLE hp, int64_t dist, int64_t *new_pos, DWORD method)
     handle_use h(hp);
     if (!h) return false;
     if (!h->job || !h->job->f) { tt_set_last_error(ERROR_SPL_NO_STARTDOC_); return false; }
+    NTSTATUS pst = 0;
+    if (new_pos && !tt_probe_write_range(new_pos, sizeof(int64_t), &pst)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER_); return false; }
     int whence = method == 0 ? SEEK_SET : method == 1 ? SEEK_CUR : method == 2 ? SEEK_END : -1;
     if (whence < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     fflush(h->job->f);

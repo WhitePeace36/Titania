@@ -64,6 +64,8 @@ std::string tt_display_adapter_hwid(const tt_display_adapter &a);   /* the first
 std::string tt_devenum_iface_path(const std::string &instance_id);
 int tt_devenum_driver_index(const std::string &instance_id);
 void tt_devenum_kick(void);
+void tt_devnotify_window_destroyed(HWND hwnd);
+void tt_devnotify_ensure_watcher(void);
 /* devenum.cpp: the driver an adapter's driver key (Control\Class\{4d36e968-...}\NNNN) and Win32_VideoController name */
 struct tt_display_driver {
     std::string provider, mfg, inf, version;  /* ProviderName, Mfg (AdapterCompatibility), InfPath (InfFilename), DriverVersion */

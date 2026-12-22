@@ -8472,3 +8472,8 @@ src/winmm_joy.cpp              ^(test_p4_peripherals_1440|dinput|winmm)\b
 src/xusb.cpp                   ^(test_p4_peripherals_1440|xusb)\b
 tests/test_p4_peripherals_1440.c ^test_p4_peripherals_1440\b
 tests/fake_steam_pads.py       ^test_p4_peripherals_1440\b
+src/winspool.cpp               ^(test_p5b2_cups_devchange_1440|printing|p3_ui_print_449|wave_1429_conf_ldap_print_acc_ddraw)\b
+src/winspool_ext.cpp           ^(test_p5b2_cups_devchange_1440|printing|p3_ui_print_449|wave_1429_conf_ldap_print_acc_ddraw)\b
+src/devenum.cpp                ^(test_p5b2_cups_devchange_1440|hid|test_wave_cc_u32_aux_marshal_1439)\b
+src/user32_window.cpp          ^test_p5b2_cups_devchange_1440\b
+tests/test_p5b2_cups_devchange_1440.c ^test_p5b2_cups_devchange_1440\b

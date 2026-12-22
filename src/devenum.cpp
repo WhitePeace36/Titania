@@ -40,17 +40,22 @@
 #include <sys/eventfd.h>
 #include <pthread.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/inotify.h>
+#include <linux/netlink.h>
 #include <unistd.h>
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_set>
 #include <memory>
 #include <algorithm>
 #include <limits>
@@ -7237,7 +7242,7 @@ typedef DWORD (WINAPI *cm_cb)(HANDLE, void *, DWORD, void *, DWORD);
 constexpr DWORD NOTIFY_MAGIC = 0x434d4e54;
 struct Notif {
     DWORD magic;
-    int type;                 /* 0 interface, 1 handle, 2 instance; 3: a window (RegisterDeviceNotification) */
+    int type;                 /* 0 interface, 1 handle, 2 instance; 3: window iface, 4: service/handle, 5: window volume */
     bool all;
     GUID guid;
     std::string inst;
@@ -7249,6 +7254,8 @@ struct Notif {
     bool dead;
     int busy;                 /* active CM callback invocations */
     int refs;                 /* pins keeping Notif alive across deliver() and remove_notif() waits */
+    bool wide = true;         /* RegisterDeviceNotificationW (true) vs A (false) */
+    DWORD unitmask = 0;       /* DBT_DEVTYP_VOLUME filter (0 = all drives) */
 };
 pthread_mutex_t notif_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t notif_cond = PTHREAD_COND_INITIALIZER;
@@ -7257,6 +7264,287 @@ DWORD watcher_tid;            /* atomic */
 bool watcher_started;
 pthread_once_t baseline_once = PTHREAD_ONCE_INIT;
 int kick_fd = -1;             /* atomic: written by tt_devenum_kick, read by the watcher */
+
+struct DEV_BROADCAST_VOLUME_ {
+    DWORD dbcv_size;
+    DWORD dbcv_devicetype;
+    DWORD dbcv_reserved;
+    DWORD dbcv_unitmask;
+    WORD dbcv_flags;
+    WORD dbcv_pad;
+};
+static_assert(sizeof(DEV_BROADCAST_VOLUME_) == 20, "DEV_BROADCAST_VOLUME layout");
+
+struct MountVol {
+    std::string target;
+    int letter = -1;          /* 0..25 (A..Z) */
+    WORD flags = 0;           /* 0 or DBTF_MEDIA (1) */
+    bool auto_link = false;   /* true if we created dosdevices/<letter>: */
+};
+pthread_mutex_t mount_lock = PTHREAD_MUTEX_INITIALIZER;
+std::map<std::string, MountVol> known_mounts;
+bool mounts_initialized = false;
+
+std::string unescape_mountinfo(const std::string &s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\\' && i + 3 < s.size() &&
+            s[i + 1] >= '0' && s[i + 1] <= '3' &&
+            s[i + 2] >= '0' && s[i + 2] <= '7' &&
+            s[i + 3] >= '0' && s[i + 3] <= '7') {
+            char c = (char)(((s[i + 1] - '0') << 6) | ((s[i + 2] - '0') << 3) | (s[i + 3] - '0'));
+            out.push_back(c);
+            i += 3;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+bool is_removable_mount(unsigned maj, unsigned min, const std::string &target,
+                        const std::string &fstype, const std::string &source,
+                        WORD *flags_out, bool synthetic)
+{
+    *flags_out = 0;
+    if (target.empty() || target == "/") return false;
+    auto has_prefix = [&](const char *p) { size_t n = strlen(p); return target.size() >= n && !target.compare(0, n, p) && (target.size() == n || target[n] == '/'); };
+    if (has_prefix("/proc") || has_prefix("/sys") || has_prefix("/dev")) return false;
+    if (has_prefix("/run") && !has_prefix("/run/media")) return false;
+    if (fstype == "iso9660" || fstype == "udf") { *flags_out = 1 /* DBTF_MEDIA */; return true; }
+    if (synthetic) {
+        if (!source.compare(0, 7, "/dev/sr")) { *flags_out = 1 /* DBTF_MEDIA */; return true; }
+        if (fstype == "vfat" || fstype == "exfat" || fstype == "ntfs" || fstype == "ntfs3" ||
+            !source.compare(0, 7, "/dev/sd") || !source.compare(0, 11, "/dev/mmcblk"))
+            return true;
+        return false;
+    }
+    if (maj == 0) return false;
+    char sys[96], val[8] = "";
+    for (int up = 0; up < 2; up++) {
+        snprintf(sys, sizeof(sys), "/sys/dev/block/%u:%u/%sremovable", maj, min, up ? "../" : "");
+        int fd = open(sys, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        ssize_t n;
+        do { n = read(fd, val, sizeof(val) - 1); } while (n < 0 && errno == EINTR);
+        close(fd);
+        if (n > 0 && val[0] == '1') return true;
+        if (n > 0) break;
+    }
+    return false;
+}
+
+int find_or_assign_drive_letter(const std::string &target, bool allow_create, bool *auto_created,
+                                const std::map<std::string, MountVol> &existing)
+{
+    *auto_created = false;
+    char dosdir[PATH_MAX];
+    bool has_prefix = tt_prefix[0] != 0;
+    if (has_prefix) snprintf(dosdir, sizeof(dosdir), "%s/dosdevices", tt_prefix);
+    bool used[26] = {};
+    used[2] = true;  /* C: */
+    used[25] = true; /* Z: */
+    for (const auto &kv : existing) {
+        if (kv.second.letter >= 0 && kv.second.letter < 26) used[kv.second.letter] = true;
+    }
+    if (has_prefix) {
+        char link[PATH_MAX], rbuf[PATH_MAX];
+        for (int i = 0; i < 26; i++) {
+            if (i == 2 || i == 25) continue;
+            snprintf(link, sizeof(link), "%s/%c:", dosdir, 'a' + i);
+            ssize_t n = readlink(link, rbuf, sizeof(rbuf) - 1);
+            if (n > 0) {
+                rbuf[n] = 0;
+                used[i] = true;
+                if (target == rbuf) return i;
+            } else {
+                struct stat st;
+                if (lstat(link, &st) == 0) used[i] = true;
+            }
+        }
+    }
+    if (!allow_create) return -1;
+    for (int i = 3; i < 25; i++) {
+        if (used[i]) continue;
+        if (has_prefix) {
+            char link[PATH_MAX];
+            snprintf(link, sizeof(link), "%s/%c:", dosdir, 'a' + i);
+            if (symlink(target.c_str(), link) == 0) *auto_created = true;
+        }
+        return i;
+    }
+    return -1;
+}
+
+std::string read_fd_all(int fd)
+{
+    std::string out;
+    if (lseek(fd, 0, SEEK_SET) < 0) return out;
+    char buf[4096];
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        out.append(buf, (size_t)n);
+        if (out.size() > 4u * 1024u * 1024u) break;
+    }
+    return out;
+}
+
+void deliver_volume_change(DWORD arrived_mask, WORD arrived_flags, DWORD removed_mask, WORD removed_flags)
+{
+    if (!arrived_mask && !removed_mask) return;
+    std::vector<Notif *> reg_list;
+    {
+        tt::ScopedLock l(notif_lock);
+        for (Notif *r : notifs) {
+            if (!r->dead && r->type == 5) { r->refs++; reg_list.push_back(r); }
+        }
+    }
+    typedef BOOL (WINAPI *ew_t)(BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
+    typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
+    typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
+    static ew_t ew;
+    static smto_t smto;
+    static snm_t snm;
+    if (!ew) ew = (ew_t)tt_builtin_lookup("user32", "EnumWindows");
+    if (!smto) smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
+    if (!snm) snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
+
+    std::vector<std::pair<HWND, DWORD>> targets;
+    std::unordered_set<uintptr_t> seen;
+    if (ew) {
+        ew([](HWND h, LPARAM lp) WINAPI -> BOOL {
+            auto *vec = (std::vector<std::pair<HWND, DWORD>> *)lp;
+            vec->push_back({ h, 0u });
+            return TRUE;
+        }, (LPARAM)&targets);
+        for (const auto &t : targets) seen.insert((uintptr_t)t.first);
+    }
+    for (Notif *r : reg_list) {
+        HWND hwnd = nullptr;
+        DWORD mask = 0;
+        {
+            tt::ScopedLock l(notif_lock);
+            if (!r->dead) { hwnd = r->hwnd; mask = r->unitmask; }
+        }
+        if (hwnd && seen.insert((uintptr_t)hwnd).second)
+            targets.push_back({ hwnd, mask });
+    }
+    if (smto) {
+        for (const auto &t : targets) {
+            DWORD_PTR res = 0;
+            if (arrived_mask && (!t.second || (t.second & arrived_mask))) {
+                DEV_BROADCAST_VOLUME_ vol = { sizeof(vol), 2 /* DBT_DEVTYP_VOLUME */, 0,
+                                              t.second ? (arrived_mask & t.second) : arrived_mask, arrived_flags, 0 };
+                smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8000 /* DBT_DEVICEARRIVAL */,
+                     (LPARAM)&vol, 2 /* SMTO_ABORTIFHUNG */, 2000, &res);
+            }
+            if (removed_mask && (!t.second || (t.second & removed_mask))) {
+                DEV_BROADCAST_VOLUME_ vol = { sizeof(vol), 2 /* DBT_DEVTYP_VOLUME */, 0,
+                                              t.second ? (removed_mask & t.second) : removed_mask, removed_flags, 0 };
+                smto(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
+                     (LPARAM)&vol, 2 /* SMTO_ABORTIFHUNG */, 2000, &res);
+            }
+        }
+    }
+    if (snm) {
+        for (const auto &t : targets)
+            snm(t.first, 0x0219 /* WM_DEVICECHANGE */, 0x0007 /* DBT_DEVNODES_CHANGED */, 0);
+    }
+    tt::ScopedLock l(notif_lock);
+    for (Notif *r : reg_list) {
+        r->refs--;
+        if (r->dead && !r->refs && !r->busy) {
+            auto it = std::find(notifs.begin(), notifs.end(), r);
+            if (it != notifs.end()) notifs.erase(it);
+            tt::kill_magic(r->magic);
+            delete r;
+        }
+    }
+}
+
+void rescan_mounts_text(const std::string &text, bool notify, bool synthetic)
+{
+    std::map<std::string, WORD> current;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string::npos) eol = text.size();
+        std::string line = text.substr(pos, eol - pos);
+        pos = eol + 1;
+        /* mountinfo: id parent major:minor root mount_point opts ... - fstype source super_opts */
+        size_t sep = line.find(" - ");
+        if (sep == std::string::npos) continue;
+        unsigned id = 0, parent = 0, maj = 0, min = 0;
+        char root_buf[256] = {}, mnt_buf[1024] = {};
+        if (sscanf(line.c_str(), "%u %u %u:%u %255s %1023s", &id, &parent, &maj, &min, root_buf, mnt_buf) != 6)
+            continue;
+        char fs_buf[128] = {}, src_buf[512] = {};
+        if (sscanf(line.c_str() + sep + 3, "%127s %511s", fs_buf, src_buf) < 1)
+            continue;
+        std::string target = unescape_mountinfo(mnt_buf);
+        WORD fl = 0;
+        if (is_removable_mount(maj, min, target, fs_buf, src_buf, &fl, synthetic))
+            current[target] = fl;
+    }
+
+    DWORD arrived_mask = 0, removed_mask = 0;
+    WORD arrived_flags = 0, removed_flags = 0;
+    bool should_notify = false;
+    {
+        tt::ScopedLock l(mount_lock);
+        bool was_init = mounts_initialized;
+        mounts_initialized = true;
+        should_notify = notify && was_init;
+
+        for (auto it = known_mounts.begin(); it != known_mounts.end(); ) {
+            if (current.find(it->first) == current.end()) {
+                if (it->second.letter >= 0 && it->second.letter < 26) {
+                    removed_mask |= (1u << it->second.letter);
+                    removed_flags |= it->second.flags;
+                }
+                if (it->second.auto_link && it->second.letter >= 0 && tt_prefix[0]) {
+                    char link[PATH_MAX];
+                    snprintf(link, sizeof(link), "%s/dosdevices/%c:", tt_prefix, 'a' + it->second.letter);
+                    unlink(link);
+                }
+                it = known_mounts.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (const auto &kv : current) {
+            if (known_mounts.find(kv.first) == known_mounts.end()) {
+                bool auto_created = false;
+                int letter = find_or_assign_drive_letter(kv.first, was_init, &auto_created, known_mounts);
+                MountVol mv;
+                mv.target = kv.first;
+                mv.letter = letter;
+                mv.flags = kv.second;
+                mv.auto_link = auto_created;
+                known_mounts[kv.first] = mv;
+                if (letter >= 0 && letter < 26) {
+                    arrived_mask |= (1u << letter);
+                    arrived_flags |= kv.second;
+                }
+            }
+        }
+    }
+    if (should_notify && (arrived_mask || removed_mask))
+        deliver_volume_change(arrived_mask, arrived_flags, removed_mask, removed_flags);
+}
+
+void rescan_mounts_file(const char *path, bool notify, bool synthetic)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    std::string text = read_fd_all(fd);
+    close(fd);
+    rescan_mounts_text(text, notify, synthetic);
+}
 
 /* deliver one event to the registrations that want it; runs on the watcher (a Windows thread) */
 void deliver(const Node &n, bool arrival)
@@ -7277,23 +7565,32 @@ void deliver(const Node &n, bool arrival)
         if (r->type == 3) {
             bool match = ic && (r->all || tt_guid_eq(r->guid, *ic));
             HWND hwnd = r->hwnd;
+            bool is_wide = r->wide;
             pthread_mutex_unlock(&notif_lock);
             if (match) {
-                /* Do not hold r->busy across SendMessageTimeoutW: the UI thread's WM_DEVICECHANGE
+                /* Do not hold r->busy across SendMessageTimeout: the UI thread's WM_DEVICECHANGE
                  * handler may call UnregisterDeviceNotification, which would otherwise deadlock 5s. */
-                with_string(28, path);
+                if (is_wide) {
+                    with_string(28, path);
+                } else {
+                    data.assign(28 + path.size() + 1, 0);
+                    memcpy(data.data() + 28, path.c_str(), path.size() + 1);
+                }
                 DWORD hdr[3] = { (DWORD)data.size(), 5, 0 };
                 memcpy(data.data(), hdr, 12);
                 memcpy(data.data() + 12, ic, 16);
                 typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
-                static smto_t smto;
-                if (!smto) smto = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
+                static smto_t smto_w, smto_a;
+                if (!smto_w) smto_w = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutW");
+                if (!smto_a) smto_a = (smto_t)tt_builtin_lookup("user32", "SendMessageTimeoutA");
+                smto_t fn = is_wide ? smto_w : smto_a;
                 DWORD_PTR res;
-                if (smto) smto(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
-                               (LPARAM)data.data(), 2 /* SMTO_ABORTIFHUNG */, 5000, &res);
+                if (fn) fn(hwnd, 0x0219 /* WM_DEVICECHANGE */, arrival ? 0x8000 /* DBT_DEVICEARRIVAL */ : 0x8004 /* DBT_DEVICEREMOVECOMPLETE */,
+                           (LPARAM)data.data(), 2 /* SMTO_ABORTIFHUNG */, 5000, &res);
             }
             continue;
         }
+        if (r->type == 4 || r->type == 5) { pthread_mutex_unlock(&notif_lock); continue; }
         r->busy++;
         pthread_mutex_unlock(&notif_lock);
         if (r->type == 0 && ic && (r->all || tt_guid_eq(r->guid, *ic))) {
@@ -7348,8 +7645,11 @@ void rescan_and_notify()
 void baseline()
 {
     sync_nodes(true);
-    tt::ScopedLock l(nodes_lock);
-    for (auto &n : nodes) n.notified = n.present;
+    {
+        tt::ScopedLock l(nodes_lock);
+        for (auto &n : nodes) n.notified = n.present;
+    }
+    rescan_mounts_file("/proc/self/mountinfo", false, false);
 }
 
 WINAPI DWORD watcher(void *)
@@ -7363,17 +7663,62 @@ WINAPI DWORD watcher(void *)
         __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&watcher_active, 1, __ATOMIC_RELEASE);
     }
+    int mount_fd = open("/proc/self/mountinfo", O_RDONLY | O_CLOEXEC);
+    if (mount_fd >= 0) {
+        /* Initial drain clears Linux's mountinfo POLLPRI edge before the first poll(). */
+        std::string init_mounts = read_fd_all(mount_fd);
+        rescan_mounts_text(init_mounts, true, false);
+    }
+    int nl_fd = socket(AF_NETLINK, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_KOBJECT_UEVENT);
+    if (nl_fd >= 0) {
+        struct sockaddr_nl nl = {};
+        nl.nl_family = AF_NETLINK;
+        nl.nl_groups = 1;
+        if (bind(nl_fd, (struct sockaddr *)&nl, sizeof(nl)) < 0) {
+            close(nl_fd);
+            nl_fd = -1;
+        }
+    }
     rescan_and_notify();   /* anything that changed between the registration and the watch */
     char buf[4096] __attribute__((aligned(8)));
     int kfd = __atomic_load_n(&kick_fd, __ATOMIC_ACQUIRE);
     for (;;) {
-        struct pollfd w[2] = { { in, POLLIN, 0 }, { kfd, POLLIN, 0 } };
-        if (poll(w, kfd >= 0 ? 2 : 1, -1) < 0) { if (errno == EINTR) continue; break; }
-        if (kfd >= 0 && (w[1].revents & POLLIN)) {   /* monitors changed (tt_devenum_kick) */
+        struct pollfd w[4];
+        int nw = 0;
+        int idx_in = nw++; w[idx_in] = { in, POLLIN, 0 };
+        int idx_kfd = -1, idx_mnt = -1, idx_nl = -1;
+        if (kfd >= 0) { idx_kfd = nw++; w[idx_kfd] = { kfd, POLLIN, 0 }; }
+        if (mount_fd >= 0) { idx_mnt = nw++; w[idx_mnt] = { mount_fd, (short)(POLLPRI | POLLERR), 0 }; }
+        if (nl_fd >= 0) { idx_nl = nw++; w[idx_nl] = { nl_fd, POLLIN, 0 }; }
+        if (poll(w, (nfds_t)nw, -1) < 0) { if (errno == EINTR) continue; break; }
+        if (idx_kfd >= 0 && (w[idx_kfd].revents & POLLIN)) {   /* monitors changed (tt_devenum_kick) */
             uint64_t v; if (read(kfd, &v, 8) != 8) {}
             rescan_and_notify();
-            if (!(w[0].revents & POLLIN)) continue;
         }
+        if (idx_mnt >= 0 && (w[idx_mnt].revents & (POLLPRI | POLLERR))) {
+            std::string cur = read_fd_all(mount_fd);
+            rescan_mounts_text(cur, true, false);
+        }
+        if (idx_nl >= 0 && (w[idx_nl].revents & POLLIN)) {
+            bool block_or_usb = false;
+            char ubuf[4096];
+            for (;;) {
+                ssize_t nr = recv(nl_fd, ubuf, sizeof(ubuf) - 1, MSG_DONTWAIT);
+                if (nr <= 0) break;
+                ubuf[nr] = 0;
+                for (ssize_t off = 0; off < nr; ) {
+                    const char *kv = ubuf + off;
+                    size_t kl = strlen(kv);
+                    if (!strcmp(kv, "SUBSYSTEM=block") || !strcmp(kv, "SUBSYSTEM=usb")) block_or_usb = true;
+                    off += (ssize_t)kl + 1;
+                }
+            }
+            if (block_or_usb && mount_fd >= 0) {
+                std::string cur = read_fd_all(mount_fd);
+                rescan_mounts_text(cur, true, false);
+            }
+        }
+        if (!(w[idx_in].revents & POLLIN)) continue;
         ssize_t r = read(in, buf, sizeof buf);
         if (r <= 0) { if (r < 0 && errno == EINTR) continue; break; }
         bool hid = false;
@@ -7392,8 +7737,24 @@ WINAPI DWORD watcher(void *)
     /* no more change events: back to sync_nodes' TTL, and rescan on the next call */
     __atomic_store_n(&watcher_active, 0, __ATOMIC_RELEASE);
     __atomic_add_fetch(&sync_dirty_gen, 1, __ATOMIC_RELEASE);
+    if (nl_fd >= 0) close(nl_fd);
+    if (mount_fd >= 0) close(mount_fd);
     close(in);
     return 0;
+}
+void ensure_watcher_locked()
+{
+    if (!watcher_started) {
+        watcher_started = true;
+        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        __atomic_store_n(&kick_fd, fd, __ATOMIC_RELEASE);
+        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        auto pCt = (ct_t)tt_builtin_lookup("kernel32", "CreateThread");
+        auto pCh = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        HANDLE t = pCt ? pCt(NULL, 0, watcher, NULL, 0, NULL) : NULL;
+        if (t && pCh) pCh(t);
+    }
 }
 Notif *add_notif(Notif *n)
 {
@@ -7402,15 +7763,7 @@ Notif *add_notif(Notif *n)
     pthread_once(&baseline_once, [] { baseline(); });
     tt::ScopedLock l(notif_lock);
     notifs.push_back(n);
-    if (!watcher_started) {
-        watcher_started = true;
-        int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-        __atomic_store_n(&kick_fd, fd, __ATOMIC_RELEASE);
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        typedef BOOL (WINAPI *ch_t)(HANDLE);
-        HANDLE t = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(NULL, 0, watcher, NULL, 0, NULL);
-        if (t) ((ch_t)tt_builtin_lookup("kernel32", "CloseHandle"))(t);
-    }
+    ensure_watcher_locked();
     return n;
 }
 bool remove_notif(Notif *n)
@@ -7477,27 +7830,62 @@ static WINAPI CONFIGRET tt_CM_Unregister_Notification(HANDLE h)
     return remove_notif((Notif *)h) ? CR_SUCCESS : CR_INVALID_DATA;
 }
 
-/* user32: WM_DEVICECHANGE broadcasts of device interfaces to a window */
+/* user32: WM_DEVICECHANGE broadcasts of device interfaces & volumes to a window */
 struct DEV_BROADCAST_DEVICEINTERFACE_ { DWORD dbcc_size, dbcc_devicetype, dbcc_reserved; GUID dbcc_classguid; };
-static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filter, DWORD flags)
+static HANDLE register_device_notification(HANDLE recipient, void *filter, DWORD flags, bool wide)
 {
+    if (flags & ~0x5u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    bool is_service = (flags & 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */) != 0;
+    if (is_service) {
+        if (!recipient || recipient == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    } else {
+        typedef BOOL (WINAPI *iw_t)(HWND);
+        static iw_t is_win;
+        if (!is_win) is_win = (iw_t)tt_builtin_lookup("user32", "IsWindow");
+        if (!recipient || (is_win && !is_win((HWND)recipient))) {
+            tt_set_last_error(ERROR_INVALID_HANDLE);
+            return NULL;
+        }
+    }
     NTSTATUS pst = 0;
     if (!filter || !tt_probe_read_range(filter, 12, &pst)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD hdr[3]; memcpy(hdr, filter, sizeof hdr);
-    if (hdr[0] < 12) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, (HWND)recipient, false, 0, 0 };
+    DWORD sz = hdr[0], devtype = hdr[1];
+    if (sz < 12 || sz > 65536u || !tt_probe_read_range(filter, sz, &pst)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+    }
+    Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, 3, false, {}, "", -1, -1, NULL, NULL, is_service ? NULL : (HWND)recipient, false, 0, 0, wide, 0 };
     if (!n) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    if (hdr[1] == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
-        if (hdr[0] < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
-        if (!tt_probe_read_range(filter, sizeof(DEV_BROADCAST_DEVICEINTERFACE_), &pst)) { delete n; tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-        n->all = flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */;
+    if (devtype == 5 /* DBT_DEVTYP_DEVICEINTERFACE */) {
+        if (sz < sizeof(DEV_BROADCAST_DEVICEINTERFACE_)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
+        n->all = (flags & 4 /* DEVICE_NOTIFY_ALL_INTERFACE_CLASSES */) != 0;
         DEV_BROADCAST_DEVICEINTERFACE_ dbi; memcpy(&dbi, filter, sizeof dbi);
         n->guid = dbi.dbcc_classguid;
         if (!n->all) want_xusb(&n->guid);
-    } else if (hdr[1] != 6 /* DBT_DEVTYP_HANDLE */) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
-    else n->type = 4;   /* handle notifications: accepted, nothing Titania reports */
-    if (flags & 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */) n->type = 4;   /* services get no window messages */
+    } else if (devtype == 2 /* DBT_DEVTYP_VOLUME */) {
+        if (sz < 18 /* offsetof(DEV_BROADCAST_VOLUME, dbcv_flags) + sizeof(WORD) */) {
+            delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL;
+        }
+        DWORD unitmask = 0;
+        memcpy(&unitmask, (const uint8_t *)filter + 12, sizeof(unitmask));
+        n->type = 5;
+        n->unitmask = unitmask;
+    } else if (devtype == 6 /* DBT_DEVTYP_HANDLE */) {
+        if (sz < (TT_64 ? 32u : 20u)) { delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL; }
+        n->type = 4;   /* handle notifications: accepted */
+    } else {
+        delete n; tt_set_last_error(ERROR_INVALID_DATA); return NULL;
+    }
+    if (is_service) n->type = 4;   /* services get no window messages */
     return (HANDLE)add_notif(n);
+}
+static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filter, DWORD flags)
+{
+    return register_device_notification(recipient, filter, flags, true);
+}
+static WINAPI HANDLE tt_RegisterDeviceNotificationA(HANDLE recipient, void *filter, DWORD flags)
+{
+    return register_device_notification(recipient, filter, flags, false);
 }
 static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h)
 {
@@ -7505,6 +7893,30 @@ static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h)
     if (remove_notif((Notif *)h)) return TRUE;
     tt_set_last_error(tt_mem_readable(h, sizeof(DWORD)) ? ERROR_INVALID_HANDLE : 1066 /* ERROR_SERVICE_SPECIFIC_ERROR */);
     return FALSE;
+}
+/* Test-only hook (TITANIA_TEST_HOOKS=1): feed a synthetic mountinfo file through the real parser +
+ * diff + WM_DEVICECHANGE volume dispatcher (NULL resets mount baseline). Hidden without TITANIA_TEST_HOOKS=1. */
+static WINAPI BOOL tt_TitaniaDevNotifyTestMount(const char *mountinfo_path)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!mountinfo_path) {
+        tt::ScopedLock l(mount_lock);
+        for (const auto &kv : known_mounts) {
+            if (kv.second.auto_link && kv.second.letter >= 0 && tt_prefix[0]) {
+                char link[PATH_MAX];
+                snprintf(link, sizeof(link), "%s/dosdevices/%c:", tt_prefix, 'a' + kv.second.letter);
+                unlink(link);
+            }
+        }
+        known_mounts.clear();
+        mounts_initialized = false;
+        return TRUE;
+    }
+    size_t nlen = 0;
+    if (!tt_safe_cstrnlen(mountinfo_path, PATH_MAX, &nlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    rescan_mounts_file(mountinfo_path, true, true);
+    return TRUE;
 }
 
 #define CM_EXPORTS \
@@ -7620,7 +8032,31 @@ TT_EXPORTS("setupapi", setupapi,
     TT_X(ExtensionPropSheetPageProc), TT_X(ShouldDeviceBeExcluded),
     CM_EXPORTS)
 TT_EXPORTS("user32", devnotify,
-    TT_X(RegisterDeviceNotificationW), { "RegisterDeviceNotificationA", (void *)tt_RegisterDeviceNotificationW }, TT_X(UnregisterDeviceNotification))
+    TT_X(RegisterDeviceNotificationW), TT_X(RegisterDeviceNotificationA), TT_X(UnregisterDeviceNotification),
+    TT_X(TitaniaDevNotifyTestMount))
+
+void tt_devnotify_window_destroyed(HWND hwnd)
+{
+    if (!hwnd) return;
+    tt::ScopedLock l(notif_lock);
+    for (auto it = notifs.begin(); it != notifs.end(); ) {
+        Notif *r = *it;
+        if ((r->type == 3 || r->type == 4 || r->type == 5) && r->hwnd == hwnd) {
+            r->dead = true;
+            it = notifs.erase(it);
+            if (!r->busy && !r->refs) { tt::kill_magic(r->magic); delete r; }
+        } else {
+            ++it;
+        }
+    }
+}
+
+void tt_devnotify_ensure_watcher(void)
+{
+    pthread_once(&baseline_once, [] { baseline(); });
+    tt::ScopedLock l(notif_lock);
+    ensure_watcher_locked();
+}
 
 /* monitors changed: let the watcher rescan and notify (callable from native threads) */
 void tt_devenum_kick(void)

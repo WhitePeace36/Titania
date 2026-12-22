@@ -1743,9 +1743,13 @@ static BOOL enum_jobs_impl(HANDLE hp, DWORD first, DWORD count, DWORD level, voi
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (!needed || !returned) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st) || !tt_probe_write_range(returned, sizeof(DWORD), &st)) {
+        tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE;
+    }
     size_t sz = job_info_sz(level);
     if (!sz) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     *returned = 0;
     std::vector<tt_job_record> list;
     {
@@ -1782,9 +1786,11 @@ static BOOL get_job_impl(HANDLE hp, DWORD job_id, DWORD level, void *buf, DWORD 
     if (!tt_ws_is_valid_handle(hp, &is_srv, &d, nullptr)) return FALSE;
     if (is_srv) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     if (!needed) { tt_set_last_error(ERR_RPC_NULL_PTR_); return FALSE; }
+    NTSTATUS st = 0;
+    if (!tt_probe_write_range(needed, sizeof(DWORD), &st)) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     size_t sz = job_info_sz(level);
     if (!sz) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
-    if (!buf && cb) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
+    if ((!buf && cb) || (buf && cb && !tt_probe_write_range(buf, cb, &st))) { tt_set_last_error(ERR_INVALID_USER_BUF_); return FALSE; }
     tt_job_record rec;
     bool found = false;
     {

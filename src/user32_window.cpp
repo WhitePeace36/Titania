@@ -811,8 +811,11 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             w->overlay = o->visible;
         }
     }
-    if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup)
-        __atomic_store_n(&w->wl, tt_wl_available() ? tt_wl_create_toplevel(w) : NULL, __ATOMIC_RELEASE);
+    if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) {
+        struct tt_wl_window *wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+        __atomic_store_n(&w->wl, wl, __ATOMIC_RELEASE);
+        if (wl) tt_devnotify_ensure_watcher();
+    }
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
     else w->need_size = true;
@@ -1738,6 +1741,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     hotkeys_window_destroyed(h);
     pointer_window_destroyed(h);
     rawinput_window_destroyed(h);
+    tt_devnotify_window_destroyed(h);
     ::tt_timers_window_destroyed(w->thread, h);
     desktop_window_destroyed(h);
     if (w->parent && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL))   /* a child of another process's window: it forgets it */
@@ -1965,7 +1969,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 __atomic_store_n(&w->wl, tt_wl_create_popup(w, owl, is_menu), __ATOMIC_RELEASE);
             } else if (!w->owner) {
                 w->wl_popup = false;
-                __atomic_store_n(&w->wl, tt_wl_create_toplevel(w), __ATOMIC_RELEASE);
+                struct tt_wl_window *wl = tt_wl_create_toplevel(w);
+                __atomic_store_n(&w->wl, wl, __ATOMIC_RELEASE);
+                if (wl) tt_devnotify_ensure_watcher();
             }
         }
         if (w->wl && !w->wl_parked) {
