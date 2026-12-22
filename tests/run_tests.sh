@@ -3276,6 +3276,7 @@ run "test_p2_i386_urlmon_shell_1440 (Phase 2 Wave 2N: prntvpt i386 cross-thread 
 run "test_p2_i386_peb64_sibs_1440 (Phase 2 WOW64 PEB64/RUPP64/PEB_LDR_DATA64/TEB64 shadow-mirror parity & non-clobber invariants)" "TEST_P2_I386_PEB64_SIBS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_peb64_sibs_1440.exe
 run "test_p2_i386_peb64_sibs_1440 (PROTON_CPU_TOPOLOGY=2:0,1 + TITANIA_ACP=65001 PEB64 resync)" "TEST_P2_I386_PEB64_SIBS_1440 ENV OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server PROTON_CPU_TOPOLOGY=2:0,1 TITANIA_ACP=65001 TITANIA_STRICT=1 ../titania test_p2_i386_peb64_sibs_1440.exe --check-env
 run "p2_com_notimpl_w2_1440 (Phase 2 Wave 2O: deep COM E_NOTIMPL burn-down across p123_com_classes, msxml, wbemdisp, msctf, dbgeng)" "TEST_P2_COM_NOTIMPL_W2_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_com_notimpl_w2_1440.exe
+run "test_p2_com_notimpl_w3_1440 (Phase 2 Wave 2P: deep COM E_NOTIMPL burn-down across vssapi, inetcomm, d3drm, wuapi/msado15/oledb32/dhtmled/rtscom/msident/sapi/dx8vb + WIC parity)" "TEST_P2_COM_NOTIMPL_W3_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_com_notimpl_w3_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

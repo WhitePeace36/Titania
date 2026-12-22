@@ -15,6 +15,7 @@
 #include "titania.h"
 #include "util/base64.h"
 #include "util/crc32.h"
+#include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -155,6 +156,10 @@ TT_GUID(IID_IMimeAllocator_,       0xc5588351, 0x7f86, 0x11d0, 0x82, 0x52, 0x00,
 TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeEnumProperties_,  0xfd853cee, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeAddressTable_,    0xc558834a, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeEnumAddressTypes_,0xc5588354, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeMessageParts_,    0xc558834f, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IPOP3Transport_,       0x20eec340, 0x430f, 0x11d1, 0xaa, 0x68, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IIMAPTransport_,       0x74fe62f4, 0x814f, 0x11d1, 0x8a, 0x7e, 0x00, 0xc0, 0x4f, 0xb9, 0x51, 0xf3);
@@ -863,7 +868,31 @@ struct MimeSubStreamImpl final : IStream_sat {
         return S_OK;
     }
     HRESULT WINAPI SetSize(ULONGLONG) override { return (HRESULT)0x80030005; }
-    HRESULT WINAPI CopyTo(IStream_sat *, ULONGLONG, ULONGLONG *, ULONGLONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CopyTo(IStream_sat *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override {
+        if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONGLONG))) return E_POINTER;
+        if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONGLONG))) return E_POINTER;
+        if (pcbRead) *pcbRead = 0;
+        if (pcbWritten) *pcbWritten = 0;
+        if (!sat_stream_vtable_ok(pstm, 4)) return E_INVALIDARG;
+        ULONGLONG total_r = 0, total_w = 0;
+        uint8_t buf[4096];
+        while (total_r < cb) {
+            ULONG chunk = (ULONG)std::min<ULONGLONG>(sizeof(buf), cb - total_r);
+            ULONG got = 0;
+            HRESULT hr = Read(buf, chunk, &got);
+            if (FAILED(hr)) { if (pcbRead) *pcbRead = total_r; if (pcbWritten) *pcbWritten = total_w; return hr; }
+            if (got == 0) break;
+            total_r += got;
+            ULONG wr = 0;
+            { tt::AppCall app; hr = pstm->Write(buf, got, &wr); }
+            total_w += wr;
+            if (FAILED(hr)) { if (pcbRead) *pcbRead = total_r; if (pcbWritten) *pcbWritten = total_w; return hr; }
+            if (wr < got) break;
+        }
+        if (pcbRead) *pcbRead = total_r;
+        if (pcbWritten) *pcbWritten = total_w;
+        return S_OK;
+    }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI Revert() override { return S_OK; }
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return (HRESULT)0x80030001; }
@@ -883,6 +912,76 @@ struct MimeSubStreamImpl final : IStream_sat {
         return S_OK;
     }
 };
+
+struct CODEPAGEINFO_ {
+    DWORD dwMask;
+    UINT cpiCodePage;
+    BOOL fIsValidCodePage;
+    ULONG ulMaxCharSize;
+    BOOL fInternetCP;
+    UINT cpiFamily;
+    char szName[64];
+    char szBodyCset[128];
+    char szHeaderCset[128];
+    char szWebCset[128];
+    char szFixedFont[32];
+    char szProportionalFont[32];
+    DWORD dwGDICharset;
+};
+
+struct RFC1522INFO_ {
+    BOOL fRfc1522Allowed;
+    BOOL fRfc1522Used;
+    BOOL fAllow8bit;
+    HANDLE hRfc1522Cset;
+};
+
+static bool mime_is_ascii_printable(const std::string &s)
+{
+    for (unsigned char c : s) {
+        if (c < 0x20 || c > 0x7E) return false;
+    }
+    return true;
+}
+
+static bool mime_rfc1522_decode_str(const std::string &in, std::string &decoded, std::string &charset_out)
+{
+    decoded.clear();
+    charset_out.clear();
+    bool any = false;
+    size_t i = 0, n = in.size();
+    while (i < n) {
+        if (i + 2 < n && in[i] == '=' && in[i + 1] == '?') {
+            size_t q1 = in.find('?', i + 2);
+            size_t q2 = (q1 != std::string::npos) ? in.find('?', q1 + 1) : std::string::npos;
+            size_t end = (q2 != std::string::npos) ? in.find("?=", q2 + 1) : std::string::npos;
+            if (q1 != std::string::npos && q2 == q1 + 2 && end != std::string::npos) {
+                std::string cs = in.substr(i + 2, q1 - (i + 2));
+                char enc = in[q1 + 1];
+                std::string payload = in.substr(q2 + 1, end - (q2 + 1));
+                std::vector<uint8_t> bytes;
+                bool ok = false;
+                if (enc == 'B' || enc == 'b') {
+                    bytes = mime_decode_base64((const uint8_t *)payload.data(), payload.size());
+                    ok = true;
+                } else if (enc == 'Q' || enc == 'q') {
+                    for (char &ch : payload) if (ch == '_') ch = ' ';
+                    bytes = mime_decode_qp((const uint8_t *)payload.data(), payload.size());
+                    ok = true;
+                }
+                if (ok) {
+                    if (charset_out.empty()) charset_out = cs;
+                    decoded.append((const char *)bytes.data(), bytes.size());
+                    any = true;
+                    i = end + 2;
+                    continue;
+                }
+            }
+        }
+        decoded.push_back(in[i++]);
+    }
+    return any;
+}
 
 struct IMimeInternational_sat : tt::IUnknown {
     virtual HRESULT WINAPI SetDefaultCharset(HANDLE hCharset) = 0;
@@ -955,10 +1054,107 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         pCsetInfo->cpiInternet = c->cpiInet;
         return S_OK;
     }
-    HRESULT WINAPI GetCodePageInfo(UINT, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetCodePageInfo(UINT cpiCodePage, void *pCodePageInfo) override {
+        if (!pCodePageInfo || !tt_mem_writable(pCodePageInfo, sizeof(CODEPAGEINFO_))) return E_INVALIDARG;
+        const CharsetEntry *c = find_charset_by_cp(cpiCodePage);
+        if (!c) return MIME_E_NOT_FOUND_;
+        CODEPAGEINFO_ info{};
+        info.dwMask = 0xFFFFFFFFu;
+        info.cpiCodePage = cpiCodePage;
+        info.fIsValidCodePage = TRUE;
+        info.ulMaxCharSize = (cpiCodePage == 65001) ? 4 :
+                             ((cpiCodePage == 932 || cpiCodePage == 936 || cpiCodePage == 949 ||
+                               cpiCodePage == 950 || cpiCodePage == 1200) ? 2 : 1);
+        info.fInternetCP = TRUE;
+        info.cpiFamily = c->cpiWin;
+        snprintf(info.szName, sizeof(info.szName), "%s", c->name);
+        snprintf(info.szBodyCset, sizeof(info.szBodyCset), "%s", c->name);
+        snprintf(info.szHeaderCset, sizeof(info.szHeaderCset), "%s", c->name);
+        snprintf(info.szWebCset, sizeof(info.szWebCset), "%s", c->name);
+        memcpy(pCodePageInfo, &info, sizeof(info));
+        return S_OK;
+    }
     HRESULT WINAPI CanConvertCodePages(UINT, UINT) override { return S_OK; }
-    HRESULT WINAPI DecodeHeader(HANDLE, LPCSTR, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI EncodeHeader(HANDLE, void *, LPSTR *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DecodeHeader(HANDLE hCharset, LPCSTR pszData, void *pDecoded, void *pRfc1522Info) override {
+        if (!pszData || !pDecoded || !tt_mem_writable(pDecoded, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+        if (pRfc1522Info && !tt_mem_writable(pRfc1522Info, sizeof(RFC1522INFO_))) return E_INVALIDARG;
+        size_t slen = 0;
+        if (!tt_safe_strnlen(pszData, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
+        std::string src(pszData, slen), dec, cs_name;
+        bool used = mime_rfc1522_decode_str(src, dec, cs_name);
+        const CharsetEntry *cs = !cs_name.empty() ? find_charset_by_name(cs_name.c_str()) : find_charset_by_handle(hCharset);
+        UINT src_cp = cs ? cs->cpiInet : 65001u;
+        MIME_PROPVARIANT_ req{};
+        memcpy(&req, pDecoded, sizeof(req));
+        MIME_PROPVARIANT_ out{};
+        if (req.vt == 31 /* VT_LPWSTR */) {
+            std::vector<BYTE> wb;
+            if (!mime_convert_bytes(src_cp, 1200, (const BYTE *)dec.data(), dec.size() + 1, wb)) return E_FAIL;
+            WCHAR *wp = (WCHAR *)tt_CoTaskMemAlloc(wb.size() + 2);
+            if (!wp) return E_OUTOFMEMORY;
+            memset(wp, 0, wb.size() + 2);
+            if (!wb.empty()) memcpy(wp, wb.data(), wb.size());
+            out.vt = 31; out.pwszVal = wp;
+        } else {
+            char *ap = mime_dup_str(dec);
+            if (!ap) return E_OUTOFMEMORY;
+            out.vt = 30; out.pszVal = ap;
+        }
+        memcpy(pDecoded, &out, sizeof(out));
+        if (pRfc1522Info) {
+            RFC1522INFO_ ri{};
+            memcpy(&ri, pRfc1522Info, sizeof(ri));
+            ri.fRfc1522Used = used ? TRUE : FALSE;
+            if (cs) ri.hRfc1522Cset = (HANDLE)(uintptr_t)cs->handle;
+            memcpy(pRfc1522Info, &ri, sizeof(ri));
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI EncodeHeader(HANDLE hCharset, void *pData, LPSTR *ppszEncoded, void *pRfc1522Info) override {
+        if (!pData || !ppszEncoded || !tt_mem_readable(pData, sizeof(MIME_PROPVARIANT_)) ||
+            !tt_mem_writable(ppszEncoded, sizeof(LPSTR))) return E_INVALIDARG;
+        if (pRfc1522Info && !tt_mem_writable(pRfc1522Info, sizeof(RFC1522INFO_))) return E_INVALIDARG;
+        *ppszEncoded = nullptr;
+        MIME_PROPVARIANT_ pv{};
+        memcpy(&pv, pData, sizeof(pv));
+        const CharsetEntry *cs = find_charset_by_handle(hCharset);
+        if (!cs) cs = find_charset_by_handle((HANDLE)(uintptr_t)g_default_charset_handle.load());
+        UINT dst_cp = cs ? cs->cpiInet : 65001u;
+        const char *cs_name = cs ? cs->name : "utf-8";
+        std::string raw;
+        if (pv.vt == 30 && pv.pszVal) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pv.pszVal, 1, 1u << 20, &len) || len >= (1u << 20)) return E_INVALIDARG;
+            raw.assign(pv.pszVal, len);
+        } else if (pv.vt == 31 && pv.pwszVal) {
+            size_t wlen = 0;
+            if (!tt_safe_wcsnlen(pv.pwszVal, 1u << 20, &wlen) || wlen >= (1u << 20)) return E_INVALIDARG;
+            std::vector<BYTE> mb;
+            if (!mime_convert_bytes(1200, dst_cp, (const BYTE *)pv.pwszVal, wlen * 2, mb)) return E_FAIL;
+            raw.assign((const char *)mb.data(), mb.size());
+        } else {
+            return E_INVALIDARG;
+        }
+        bool used = false;
+        std::string enc;
+        if (mime_is_ascii_printable(raw)) {
+            enc = raw;
+        } else {
+            enc = std::string("=?") + cs_name + "?B?" + tt_base64_encode((const uint8_t *)raw.data(), raw.size()) + "?=";
+            used = true;
+        }
+        char *dup = mime_dup_str(enc);
+        if (!dup) return E_OUTOFMEMORY;
+        *ppszEncoded = dup;
+        if (pRfc1522Info) {
+            RFC1522INFO_ ri{};
+            memcpy(&ri, pRfc1522Info, sizeof(ri));
+            ri.fRfc1522Used = used ? TRUE : FALSE;
+            if (cs) ri.hRfc1522Cset = (HANDLE)(uintptr_t)cs->handle;
+            memcpy(pRfc1522Info, &ri, sizeof(ri));
+        }
+        return S_OK;
+    }
     HRESULT WINAPI ConvertBuffer(UINT cpiSource, UINT cpiDest, void *pIn, void *pOut, ULONG *pcbRead) override {
         if (!pIn || !pOut || !pcbRead) return E_INVALIDARG;
         if (!tt_mem_readable(pIn, sizeof(MIME_BLOB_)) || !tt_mem_writable(pOut, sizeof(MIME_BLOB_)) ||
@@ -1016,9 +1212,66 @@ struct MimeInternationalImpl final : IMimeInternational_sat {
         return S_OK;
     }
     HRESULT WINAPI MLANG_ConvertInetReset() override { return S_OK; }
-    HRESULT WINAPI MLANG_ConvertInetString(UINT, UINT, LPCSTR, int *, LPSTR, int *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Rfc1522Decode(LPCSTR, LPSTR, ULONG, LPSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Rfc1522Encode(LPCSTR, HANDLE, LPSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI MLANG_ConvertInetString(UINT cpiSource, UINT cpiDest, LPCSTR pSource, int *pnSizeOfSource,
+                                           LPSTR pDestination, int *pnDstSize) override {
+        if (!pSource || !pnDstSize || !tt_mem_writable(pnDstSize, sizeof(int))) return E_INVALIDARG;
+        if (pnSizeOfSource && !tt_mem_writable(pnSizeOfSource, sizeof(int))) return E_INVALIDARG;
+        int slen_in = pnSizeOfSource ? *pnSizeOfSource : -1;
+        size_t slen = 0;
+        if (slen_in < 0) {
+            if (!tt_safe_strnlen(pSource, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
+        } else {
+            slen = (size_t)slen_in;
+            if (slen > (1u << 20) || (slen > 0 && !tt_mem_readable(pSource, slen))) return E_INVALIDARG;
+        }
+        std::vector<BYTE> out;
+        if (!mime_convert_bytes(cpiSource, cpiDest, (const BYTE *)pSource, slen, out)) return E_FAIL;
+        int cap = *pnDstSize;
+        if (!pDestination || cap <= 0) {
+            *pnDstSize = (int)out.size();
+            if (pnSizeOfSource) *pnSizeOfSource = (int)slen;
+            return S_OK;
+        }
+        if (!tt_mem_writable(pDestination, (size_t)cap)) return E_INVALIDARG;
+        size_t copy = std::min<size_t>(out.size(), (size_t)cap);
+        if (copy > 0) memcpy(pDestination, out.data(), copy);
+        *pnDstSize = (int)copy;
+        if (pnSizeOfSource) *pnSizeOfSource = (int)slen;
+        return copy < out.size() ? S_FALSE : S_OK;
+    }
+    HRESULT WINAPI Rfc1522Decode(LPCSTR pszValue, LPSTR pszCharset, ULONG cchmax, LPSTR *ppszDecoded) override {
+        if (!pszValue || !ppszDecoded || !tt_mem_writable(ppszDecoded, sizeof(LPSTR))) return E_INVALIDARG;
+        *ppszDecoded = nullptr;
+        size_t slen = 0;
+        if (!tt_safe_strnlen(pszValue, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
+        std::string dec, cs;
+        if (!mime_rfc1522_decode_str(std::string(pszValue, slen), dec, cs)) return S_FALSE;
+        if (pszCharset && cchmax > 0) {
+            if (!tt_mem_writable(pszCharset, cchmax)) return E_INVALIDARG;
+            snprintf(pszCharset, cchmax, "%s", cs.c_str());
+        }
+        char *dup = mime_dup_str(dec);
+        if (!dup) return E_OUTOFMEMORY;
+        *ppszDecoded = dup;
+        return S_OK;
+    }
+    HRESULT WINAPI Rfc1522Encode(LPCSTR pszValue, HANDLE hCharset, LPSTR *ppszEncoded) override {
+        if (!pszValue || !ppszEncoded || !tt_mem_writable(ppszEncoded, sizeof(LPSTR))) return E_INVALIDARG;
+        *ppszEncoded = nullptr;
+        size_t slen = 0;
+        if (!tt_safe_strnlen(pszValue, 1, 1u << 20, &slen) || slen >= (1u << 20)) return E_INVALIDARG;
+        std::string raw(pszValue, slen);
+        if (mime_is_ascii_printable(raw)) return S_FALSE;
+        const CharsetEntry *cs = find_charset_by_handle(hCharset);
+        if (!cs) cs = find_charset_by_handle((HANDLE)(uintptr_t)g_default_charset_handle.load());
+        const char *cs_name = cs ? cs->name : "utf-8";
+        std::string enc = std::string("=?") + cs_name + "?B?" +
+                          tt_base64_encode((const uint8_t *)raw.data(), raw.size()) + "?=";
+        char *dup = mime_dup_str(enc);
+        if (!dup) return E_OUTOFMEMORY;
+        *ppszEncoded = dup;
+        return S_OK;
+    }
 };
 
 struct IMimePropertySchema_sat : tt::IUnknown {
@@ -1077,14 +1330,144 @@ struct MimeSecurityImpl final : IMimeSecurity_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI InitNew() override { return S_OK; }
     HRESULT WINAPI CheckInit() override { return S_OK; }
-    HRESULT WINAPI EncodeMessage(void *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI EncodeBody(void *, HANDLE, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI DecodeMessage(void *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI DecodeBody(void *, HANDLE, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI EnumCertificates(void *, DWORD, void *, void **p) override { if (p) *p = nullptr; return S_FALSE; }
-    HRESULT WINAPI GetCertificateName(const void *, DWORD, LPSTR *p) override { if (p) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetMessageType(HWND, void *, DWORD *p) override { if (p) *p = 0; return S_OK; }
-    HRESULT WINAPI GetCertData(const void *, DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EncodeMessage(void *pTree, DWORD) override {
+        if (!pTree) return E_INVALIDARG;
+        return (HRESULT)0x800C0159u; /* MIME_E_SECURITY_NOOP */
+    }
+    HRESULT WINAPI EncodeBody(void *pTree, HANDLE, DWORD) override {
+        if (!pTree) return E_INVALIDARG;
+        return (HRESULT)0x800C0159u; /* MIME_E_SECURITY_NOOP */
+    }
+    HRESULT WINAPI DecodeMessage(void *pTree, DWORD) override {
+        if (!pTree) return E_INVALIDARG;
+        return (HRESULT)0x800C0159u; /* MIME_E_SECURITY_NOOP */
+    }
+    HRESULT WINAPI DecodeBody(void *pTree, HANDLE, DWORD) override {
+        if (!pTree) return E_INVALIDARG;
+        return (HRESULT)0x800C0159u; /* MIME_E_SECURITY_NOOP */
+    }
+    HRESULT WINAPI EnumCertificates(void *, DWORD, void *, void **p) override {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetCertificateName(const void *pCert, DWORD dwFlags, LPSTR *p) override {
+        if (!p || !tt_mem_writable(p, sizeof(LPSTR))) return E_INVALIDARG;
+        *p = nullptr;
+        if (!pCert || !tt_mem_readable(pCert, sizeof(void *) * 3)) return E_INVALIDARG;
+        using fn_t = DWORD (WINAPI *)(const void *, DWORD, DWORD, void *, LPSTR, DWORD);
+        static void *slot = nullptr;
+        auto fn = (fn_t)tt_cached_builtin(&slot, "crypt32", "CertGetNameStringA");
+        if (!fn) return (HRESULT)0x800C0164u; /* MIME_E_SECURITY_CERTNOTFOUND */
+        DWORD type = (dwFlags == 1 /* CERTNAME_EMAIL */) ? 1u : 4u /* CERT_NAME_SIMPLE_DISPLAY_TYPE */;
+        char buf[512] = {};
+        DWORD n = fn(pCert, type, 0, nullptr, buf, sizeof(buf));
+        if (n <= 1) return (HRESULT)0x800C0164u;
+        char *dup = mime_dup_str(buf);
+        if (!dup) return E_OUTOFMEMORY;
+        *p = dup;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMessageType(HWND, void *, DWORD *p) override {
+        if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCertData(const void *pCert, DWORD dataid, void *pValue) override {
+        if (!pCert || !tt_mem_readable(pCert, sizeof(void *) * 3)) return E_INVALIDARG;
+        if (!pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
+        LPSTR name = nullptr;
+        HRESULT hr = GetCertificateName(pCert, dataid == 2 ? 1u : 0u, &name);
+        if (FAILED(hr)) return hr;
+        MIME_PROPVARIANT_ pv{};
+        pv.vt = 30; /* VT_LPSTR */
+        pv.pszVal = name;
+        memcpy(pValue, &pv, sizeof(pv));
+        return S_OK;
+    }
+};
+
+struct ENUMPROPERTY_ {
+    LPSTR pszName;
+    HANDLE hRow;
+    DWORD dwPropId;
+};
+
+struct IMimeEnumProperties_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG cFetch, ENUMPROPERTY_ *prgProp, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG cItems) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IMimeEnumProperties_sat **ppEnum) = 0;
+    virtual HRESULT WINAPI Count(ULONG *pcItems) = 0;
+};
+
+struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::pair<std::string, DWORD>> items_;
+    size_t idx_ = 0;
+    explicit MimeEnumPropertiesImpl(std::vector<std::pair<std::string, DWORD>> items) : items_(std::move(items)) {}
+    ~MimeEnumPropertiesImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumProperties_) {
+            AddRef(); *ppv = static_cast<IMimeEnumProperties_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG cFetch, ENUMPROPERTY_ *prgProp, ULONG *pcFetched) override {
+        if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
+        if (cFetch > 0 && (!prgProp || !tt_mem_writable(prgProp, (size_t)cFetch * sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
+        std::vector<std::pair<std::string, DWORD>> batch;
+        size_t start = 0;
+        pthread_mutex_lock(&mu_);
+        start = idx_;
+        while (batch.size() < cFetch && idx_ < items_.size()) batch.push_back(items_[idx_++]);
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < batch.size(); i++) {
+            ENUMPROPERTY_ ep{};
+            ep.pszName = mime_dup_str(batch[i].first);
+            ep.hRow = (HANDLE)(uintptr_t)(start + i + 1);
+            ep.dwPropId = batch[i].second;
+            memcpy(&prgProp[i], &ep, sizeof(ep));
+        }
+        if (pcFetched) *pcFetched = (ULONG)batch.size();
+        return batch.size() == cFetch ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG cItems) override {
+        pthread_mutex_lock(&mu_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        HRESULT hr = (cItems <= rem) ? S_OK : S_FALSE;
+        idx_ += std::min<size_t>(cItems, rem);
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
+    HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Clone(IMimeEnumProperties_sat **ppEnum) override {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        pthread_mutex_lock(&mu_);
+        auto items = items_;
+        size_t cur = idx_;
+        pthread_mutex_unlock(&mu_);
+        auto *c = new (std::nothrow) MimeEnumPropertiesImpl(std::move(items));
+        if (!c) return E_OUTOFMEMORY;
+        c->idx_ = cur;
+        *ppEnum = c;
+        return S_OK;
+    }
+    HRESULT WINAPI Count(ULONG *pcItems) override {
+        if (!pcItems || !tt_mem_writable(pcItems, sizeof(ULONG))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); *pcItems = (ULONG)items_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+struct MIMETRANSMITINFO_ {
+    HANDLE hCharset;
+    DWORD ietCurrent;
 };
 
 struct IMimePropertySet_sat : tt::IUnknown {
@@ -1350,7 +1733,27 @@ struct MimeBodyImpl final : IMimeBody_sat {
         memcpy(pInfo, &info, sizeof(info));
         return S_OK;
     }
-    HRESULT WINAPI SetPropInfo(LPCSTR, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetPropInfo(LPCSTR pszName, const void *pInfo) override {
+        if (!pszName || !pInfo || !tt_mem_readable(pInfo, sizeof(MIMEPROPINFO_))) return E_INVALIDARG;
+        std::string req;
+        DWORD pid = 0;
+        HRESULT err = E_INVALIDARG;
+        if (!mime_resolve_prop_name(pszName, req, &pid, &err)) return err;
+        MIMEPROPINFO_ info{};
+        memcpy(&info, pInfo, sizeof(info));
+        pthread_mutex_lock(&mu_);
+        bool found = false;
+        for (const auto &kv : headers_) {
+            if (!strcasecmp(kv.first.c_str(), req.c_str())) { found = true; break; }
+        }
+        if (found) {
+            if (info.dwMask & 0x01 /* PIM_CHARSET */) charset_ = info.hCharset;
+            if (info.dwMask & 0x02 /* PIM_ENCODINGTYPE */) encoding_ = info.ietEncoding;
+            dirty_ = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        return found ? S_OK : MIME_E_NOT_FOUND_;
+    }
     HRESULT WINAPI GetProp(LPCSTR pszName, DWORD, void *pValue) override {
         if (!pszName || !pValue || !tt_mem_writable(pValue, sizeof(MIME_PROPVARIANT_))) return E_INVALIDARG;
         std::string req;
@@ -1544,14 +1947,48 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return (!pri.empty() || !sub.empty()) ? S_OK : S_FALSE;
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **ppv) override { return QueryInterface(riid, ppv); }
-    HRESULT WINAPI Clone(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Clone(void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        auto *c = new (std::nothrow) MimeBodyImpl();
+        if (!c) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_);
+        c->data_ = data_;
+        c->headers_ = headers_;
+        c->src_stream_ = src_stream_;
+        c->pri_type_ = pri_type_;
+        c->sub_type_ = sub_type_;
+        c->cte_str_ = cte_str_;
+        c->encoding_ = encoding_;
+        c->charset_ = charset_;
+        c->offsets_ = offsets_;
+        c->has_offsets_ = has_offsets_;
+        c->dirty_ = dirty_;
+        c->has_data_ = has_data_;
+        c->is_attachment_ = is_attachment_;
+        c->options_ = options_;
+        pthread_mutex_unlock(&mu_);
+        *pp = static_cast<IMimePropertySet_sat *>(c);
+        return S_OK;
+    }
     HRESULT WINAPI SetOption(DWORD oid, const void *pValue) override {
         return mime_set_option(mu_, options_, oid, pValue);
     }
     HRESULT WINAPI GetOption(DWORD oid, void *pValue) override {
         return mime_get_option(mu_, options_, oid, pValue);
     }
-    HRESULT WINAPI EnumProps(DWORD, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumProps(DWORD, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        std::vector<std::pair<std::string, DWORD>> snap;
+        pthread_mutex_lock(&mu_);
+        for (const auto &kv : headers_) snap.emplace_back(kv.first, mime_name_to_pid(kv.first.c_str()));
+        pthread_mutex_unlock(&mu_);
+        auto *en = new (std::nothrow) MimeEnumPropertiesImpl(std::move(snap));
+        if (!en) return E_OUTOFMEMORY;
+        *pp = static_cast<IMimeEnumProperties_sat *>(en);
+        return S_OK;
+    }
     /* IMimeBody */
     HRESULT WINAPI IsType(DWORD bodytype) override {
         pthread_mutex_lock(&mu_);
@@ -1691,8 +2128,40 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return S_OK;
     }
     HRESULT WINAPI CopyTo(void *) override { return S_OK; }
-    HRESULT WINAPI GetTransmitInfo(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveToFile(DWORD, LPCSTR) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetTransmitInfo(void *pTransmitInfo) override {
+        if (!pTransmitInfo || !tt_mem_writable(pTransmitInfo, sizeof(MIMETRANSMITINFO_))) return E_INVALIDARG;
+        MIMETRANSMITINFO_ ti{};
+        pthread_mutex_lock(&mu_);
+        ti.hCharset = charset_ ? charset_ : (HANDLE)(uintptr_t)g_default_charset_handle.load();
+        ti.ietCurrent = encoding_;
+        pthread_mutex_unlock(&mu_);
+        memcpy(pTransmitInfo, &ti, sizeof(ti));
+        return S_OK;
+    }
+    HRESULT WINAPI SaveToFile(DWORD ietEncoding, LPCSTR pszFilePath) override {
+        if (!pszFilePath) return E_INVALIDARG;
+        size_t len = 0;
+        if (!tt_safe_strnlen(pszFilePath, 1, 4096, &len) || len == 0) return E_INVALIDARG;
+        std::string wpath(pszFilePath, len);
+        IStream_sat *stm = nullptr;
+        HRESULT hr = GetData(ietEncoding, &stm);
+        if (FAILED(hr)) return hr;
+        std::vector<uint8_t> bytes;
+        uint8_t buf[4096];
+        for (;;) {
+            ULONG got = 0;
+            HRESULT rhr = stm->Read(buf, sizeof(buf), &got);
+            if (got > sizeof(buf)) got = sizeof(buf);
+            if (got > 0) bytes.insert(bytes.end(), buf, buf + got);
+            if (FAILED(rhr) || got == 0) break;
+        }
+        stm->Release();
+        char *upath = tt_win_to_unix(wpath.c_str());
+        if (!upath) return E_FAIL;
+        bool ok = tt_write_regular_file(upath, bytes.data(), bytes.size());
+        free(upath);
+        return ok ? S_OK : (HRESULT)0x80070005u;
+    }
     HRESULT WINAPI GetHandle(HANDLE *phBody) override {
         if (!phBody || !tt_mem_writable(phBody, sizeof(HANDLE))) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -1702,6 +2171,329 @@ struct MimeBodyImpl final : IMimeBody_sat {
         return h ? S_OK : MIME_E_NO_DATA_;
     }
 };
+
+struct MimeAddressEntry {
+    HANDLE handle = nullptr;
+    DWORD addrtype = 0;
+    DWORD encoding = 4;
+    std::string friendly;
+    std::string email;
+};
+
+struct IMimeEnumAddressTypes_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG cFetch, void *prgAdr, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG cItems) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IMimeEnumAddressTypes_sat **ppEnum) = 0;
+    virtual HRESULT WINAPI Count(ULONG *pcItems) = 0;
+};
+
+struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<MimeAddressEntry> items_;
+    size_t idx_ = 0;
+    explicit MimeEnumAddressTypesImpl(std::vector<MimeAddressEntry> items) : items_(std::move(items)) {}
+    ~MimeEnumAddressTypesImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumAddressTypes_) {
+            AddRef(); *ppv = static_cast<IMimeEnumAddressTypes_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG cFetch, void *, ULONG *pcFetched) override {
+        if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
+        ULONG n = 0;
+        pthread_mutex_lock(&mu_);
+        while (n < cFetch && idx_ < items_.size()) { idx_++; n++; }
+        pthread_mutex_unlock(&mu_);
+        if (pcFetched) *pcFetched = n;
+        return n == cFetch ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG cItems) override {
+        pthread_mutex_lock(&mu_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        HRESULT hr = cItems <= rem ? S_OK : S_FALSE;
+        idx_ += std::min<size_t>(cItems, rem);
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
+    HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Clone(IMimeEnumAddressTypes_sat **ppEnum) override {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        pthread_mutex_lock(&mu_);
+        auto copy = items_; size_t cur = idx_;
+        pthread_mutex_unlock(&mu_);
+        auto *c = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(copy));
+        if (!c) return E_OUTOFMEMORY;
+        c->idx_ = cur;
+        *ppEnum = c;
+        return S_OK;
+    }
+    HRESULT WINAPI Count(ULONG *pcItems) override {
+        if (!pcItems || !tt_mem_writable(pcItems, sizeof(ULONG))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); *pcItems = (ULONG)items_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+};
+
+struct IMimeAddressTable_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Append(DWORD addrtype, DWORD encoding, LPCSTR friendly, LPCSTR email, HANDLE *address) = 0;
+    virtual HRESULT WINAPI Insert(void *addressprop, HANDLE *address) = 0;
+    virtual HRESULT WINAPI SetProps(HANDLE address, void *addressprop) = 0;
+    virtual HRESULT WINAPI GetProps(HANDLE address, void *addressprop) = 0;
+    virtual HRESULT WINAPI GetSender(void *addressprop) = 0;
+    virtual HRESULT WINAPI CountTypes(DWORD addrtype, ULONG *count) = 0;
+    virtual HRESULT WINAPI GetTypes(DWORD addrtype, DWORD dwProps, void *list) = 0;
+    virtual HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD props, void **types) = 0;
+    virtual HRESULT WINAPI Delete(HANDLE hAddress) = 0;
+    virtual HRESULT WINAPI DeleteTypes(DWORD addrtype) = 0;
+    virtual HRESULT WINAPI GetFormat(DWORD addrtype, DWORD addrformat, LPSTR *format) = 0;
+    virtual HRESULT WINAPI AppendRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr) = 0;
+    virtual HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, void *list) = 0;
+    virtual HRESULT WINAPI Clone(void **table) = 0;
+    virtual HRESULT WINAPI BindToObject(const GUID &riid, void **obj) = 0;
+};
+
+struct MimeAddressTableImpl final : IMimeAddressTable_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<MimeAddressEntry> entries_;
+    uintptr_t next_h_ = 1;
+    ~MimeAddressTableImpl() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeAddressTable_) {
+            AddRef(); *ppv = static_cast<IMimeAddressTable_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Append(DWORD addrtype, DWORD encoding, LPCSTR friendly, LPCSTR email, HANDLE *address) override {
+        if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
+        std::string sf, se;
+        if (friendly) { size_t l = 0; if (!tt_safe_strnlen(friendly, 1, 1024, &l)) return E_INVALIDARG; sf.assign(friendly, l); }
+        if (email) { size_t l = 0; if (!tt_safe_strnlen(email, 1, 1024, &l)) return E_INVALIDARG; se.assign(email, l); }
+        if (sf.empty() && se.empty()) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        HANDLE h = (HANDLE)(next_h_++);
+        entries_.push_back({ h, addrtype, encoding, std::move(sf), std::move(se) });
+        pthread_mutex_unlock(&mu_);
+        if (address) *address = h;
+        return S_OK;
+    }
+    HRESULT WINAPI Insert(void *p, HANDLE *address) override {
+        if (!p) return E_INVALIDARG;
+        if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        HANDLE h = (HANDLE)(next_h_++);
+        entries_.push_back({ h, 1, 4, {}, {} });
+        pthread_mutex_unlock(&mu_);
+        if (address) *address = h;
+        return S_OK;
+    }
+    HRESULT WINAPI SetProps(HANDLE h, void *p) override {
+        if (!p) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool ok = false;
+        for (const auto &e : entries_) if (e.handle == h) { ok = true; break; }
+        pthread_mutex_unlock(&mu_);
+        return ok ? S_OK : MIME_E_NOT_FOUND_;
+    }
+    HRESULT WINAPI GetProps(HANDLE h, void *p) override { return SetProps(h, p); }
+    HRESULT WINAPI GetSender(void *p) override {
+        if (!p) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        bool ok = false;
+        for (const auto &e : entries_) if (e.addrtype & 3u) { ok = true; break; }
+        pthread_mutex_unlock(&mu_);
+        return ok ? S_OK : MIME_E_NOT_FOUND_;
+    }
+    HRESULT WINAPI CountTypes(DWORD addrtype, ULONG *count) override {
+        if (!count || !tt_mem_writable(count, sizeof(ULONG))) return E_INVALIDARG;
+        ULONG n = 0;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) n++;
+        pthread_mutex_unlock(&mu_);
+        *count = n;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypes(DWORD, DWORD, void *list) override {
+        if (!list) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD, void **types) override {
+        if (!types || !tt_mem_writable(types, sizeof(void *))) return E_INVALIDARG;
+        *types = nullptr;
+        std::vector<MimeAddressEntry> matched;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) matched.push_back(e);
+        pthread_mutex_unlock(&mu_);
+        auto *en = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(matched));
+        if (!en) return E_OUTOFMEMORY;
+        *types = static_cast<IMimeEnumAddressTypes_sat *>(en);
+        return S_OK;
+    }
+    HRESULT WINAPI Delete(HANDLE h) override {
+        pthread_mutex_lock(&mu_);
+        size_t before = entries_.size();
+        entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+            [h](const MimeAddressEntry &e) { return e.handle == h; }), entries_.end());
+        bool removed = entries_.size() < before;
+        pthread_mutex_unlock(&mu_);
+        return removed ? S_OK : MIME_E_NOT_FOUND_;
+    }
+    HRESULT WINAPI DeleteTypes(DWORD addrtype) override {
+        pthread_mutex_lock(&mu_);
+        entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+            [addrtype](const MimeAddressEntry &e) { return addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype) != 0; }),
+            entries_.end());
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetFormat(DWORD addrtype, DWORD, LPSTR *format) override {
+        if (!format || !tt_mem_writable(format, sizeof(LPSTR))) return E_INVALIDARG;
+        *format = nullptr;
+        std::string out;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) {
+            if (addrtype != 0xFFFFFFFFu && !(e.addrtype & addrtype)) continue;
+            if (!out.empty()) out += ", ";
+            if (!e.friendly.empty() && !e.email.empty()) out += "\"" + e.friendly + "\" <" + e.email + ">";
+            else out += !e.email.empty() ? e.email : e.friendly;
+        }
+        pthread_mutex_unlock(&mu_);
+        if (out.empty()) return MIME_E_NO_DATA_;
+        char *dup = mime_dup_str(out);
+        if (!dup) return E_OUTOFMEMORY;
+        *format = dup;
+        return S_OK;
+    }
+    HRESULT WINAPI AppendRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr) override {
+        if (!rfcaddr) return E_INVALIDARG;
+        size_t l = 0;
+        if (!tt_safe_strnlen(rfcaddr, 1, 4096, &l) || l == 0) return E_INVALIDARG;
+        std::string s(rfcaddr, l);
+        size_t lt = s.find('<'), gt = s.find('>');
+        std::string friendly, email;
+        if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+            friendly = MimeBodyImpl::trim_ws(s.substr(0, lt));
+            if (friendly.size() >= 2 && friendly.front() == '"' && friendly.back() == '"')
+                friendly = friendly.substr(1, friendly.size() - 2);
+            email = MimeBodyImpl::trim_ws(s.substr(lt + 1, gt - lt - 1));
+        } else {
+            email = MimeBodyImpl::trim_ws(s);
+        }
+        return Append(addrtype, encoding, friendly.empty() ? nullptr : friendly.c_str(), email.c_str(), nullptr);
+    }
+    HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, void *list) override {
+        if (!list) return E_INVALIDARG;
+        return AppendRfc822(addrtype, encoding, rfcaddr);
+    }
+    HRESULT WINAPI Clone(void **table) override {
+        if (!table || !tt_mem_writable(table, sizeof(void *))) return E_INVALIDARG;
+        *table = nullptr;
+        auto *c = new (std::nothrow) MimeAddressTableImpl();
+        if (!c) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_);
+        c->entries_ = entries_;
+        c->next_h_ = next_h_;
+        pthread_mutex_unlock(&mu_);
+        *table = static_cast<IMimeAddressTable_sat *>(c);
+        return S_OK;
+    }
+    HRESULT WINAPI BindToObject(const GUID &riid, void **obj) override { return QueryInterface(riid, obj); }
+};
+
+struct IMimeMessageParts_sat : tt::IUnknown {
+    virtual HRESULT WINAPI CombineParts(void **ppMessage) = 0;
+    virtual HRESULT WINAPI AddPart(void *pPart) = 0;
+    virtual HRESULT WINAPI SetMaxParts(ULONG cParts) = 0;
+    virtual HRESULT WINAPI CountParts(ULONG *pcParts) = 0;
+    virtual HRESULT WINAPI EnumParts(void **ppEnum) = 0;
+};
+
+struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::IUnknown *> parts_;
+    ULONG max_parts_ = 0;
+    ~MimeMessagePartsImpl() {
+        for (auto *p : parts_) if (p) { tt::AppCall app; p->Release(); }
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeMessageParts_) {
+            AddRef(); *ppv = static_cast<IMimeMessageParts_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI CombineParts(void **ppMessage) override {
+        if (!ppMessage || !tt_mem_writable(ppMessage, sizeof(void *))) return E_INVALIDARG;
+        *ppMessage = nullptr;
+        tt::IUnknown *first = nullptr;
+        pthread_mutex_lock(&mu_);
+        if (!parts_.empty()) { first = parts_[0]; }
+        pthread_mutex_unlock(&mu_);
+        if (!first) return MIME_E_NO_DATA_;
+        { tt::AppCall app; first->AddRef(); }
+        *ppMessage = first;
+        return S_OK;
+    }
+    HRESULT WINAPI AddPart(void *pPart) override {
+        if (!pPart) return E_INVALIDARG;
+        auto *u = static_cast<tt::IUnknown *>(pPart);
+        if (!sat_unk_vtable_ok(u)) return E_INVALIDARG;
+        { tt::AppCall app; u->AddRef(); }
+        pthread_mutex_lock(&mu_);
+        parts_.push_back(u);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetMaxParts(ULONG cParts) override {
+        pthread_mutex_lock(&mu_); max_parts_ = cParts; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI CountParts(ULONG *pcParts) override {
+        if (!pcParts || !tt_mem_writable(pcParts, sizeof(ULONG))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); *pcParts = (ULONG)parts_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI EnumParts(void **ppEnum) override {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        auto *en = new (std::nothrow) MimeEnumAddressTypesImpl({});
+        if (!en) return E_OUTOFMEMORY;
+        *ppEnum = static_cast<tt::IUnknown *>(en);
+        return S_OK;
+    }
+};
+
+static HRESULT mime_create_root_moniker(void **ppMoniker)
+{
+    if (!ppMoniker || !tt_mem_writable(ppMoniker, sizeof(void *))) return E_INVALIDARG;
+    *ppMoniker = nullptr;
+    using cum_t = HRESULT (WINAPI *)(void *, const WCHAR *, void **);
+    static void *slot = nullptr;
+    auto fn = (cum_t)tt_cached_builtin(&slot, "urlmon", "CreateURLMoniker");
+    if (!fn) return E_FAIL;
+    static const char16_t kUrl[] = u"mhtml:mid://00000001/";
+    return fn(nullptr, reinterpret_cast<const WCHAR *>(kUrl), ppMoniker);
+}
 
 struct IMimeMessageTree_sat : tt::IUnknown {
     /* IPersist */
@@ -1777,6 +2569,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     std::vector<BodyHold> bodies_;
     std::unordered_map<DWORD, MimeOptionVal> options_;
+    uintptr_t next_body_h_ = 2;
     bool dirty_ = false;
     MimeMessageImpl() { InitNew(); }
     ~MimeMessageImpl() {
@@ -1928,8 +2721,46 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         pthread_mutex_lock(&mu_); *p = (ULONG)raw_.size(); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI LoadOffsetTable(IStream_sat *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveOffsetTable(IStream_sat *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadOffsetTable(IStream_sat *pStm) override {
+        if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
+        DWORD count = 0;
+        ULONG got = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = pStm->Read(&count, sizeof(count), &got); }
+        if (FAILED(hr) || got < sizeof(count)) return E_FAIL;
+        if (count > 4096) return E_INVALIDARG;
+        std::vector<BODYOFFSETS_> offs(count);
+        for (DWORD i = 0; i < count; i++) {
+            got = 0;
+            { tt::AppCall app; hr = pStm->Read(&offs[i], sizeof(BODYOFFSETS_), &got); }
+            if (FAILED(hr) || got < sizeof(BODYOFFSETS_)) return E_FAIL;
+        }
+        pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < offs.size() && i < bodies_.size(); i++) {
+            bodies_[i]->offsets_ = offs[i];
+            bodies_[i]->has_offsets_ = true;
+        }
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SaveOffsetTable(IStream_sat *pStm, DWORD) override {
+        if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
+        std::vector<BODYOFFSETS_> offs;
+        pthread_mutex_lock(&mu_);
+        for (const auto &b : bodies_) offs.push_back(b->offsets_);
+        pthread_mutex_unlock(&mu_);
+        DWORD count = (DWORD)offs.size();
+        ULONG wr = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = pStm->Write(&count, sizeof(count), &wr); }
+        if (FAILED(hr)) return hr;
+        for (const auto &o : offs) {
+            wr = 0;
+            { tt::AppCall app; hr = pStm->Write(&o, sizeof(BODYOFFSETS_), &wr); }
+            if (FAILED(hr)) return hr;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI GetFlags(DWORD *p) override { if (p) *p = 0; return S_OK; }
     HRESULT WINAPI Commit(DWORD) override { return S_OK; }
     HRESULT WINAPI HandsOffStorage() override { return S_OK; }
@@ -1949,8 +2780,66 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (!b) return MIME_E_NOT_FOUND_;
         return b->QueryInterface(*piid, ppv);
     }
-    HRESULT WINAPI SaveBody(HANDLE, DWORD, IStream_sat *) override { return E_NOTIMPL; }
-    HRESULT WINAPI InsertBody(DWORD, HANDLE, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI SaveBody(HANDLE hBody, DWORD, IStream_sat *pStm) override {
+        if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
+        BodyHold b;
+        pthread_mutex_lock(&mu_);
+        b = find_body_locked(hBody);
+        pthread_mutex_unlock(&mu_);
+        if (!b) return MIME_E_NOT_FOUND_;
+        std::string hdrs;
+        pthread_mutex_lock(&b->mu_);
+        for (const auto &kv : b->headers_) { hdrs += kv.first + ": " + kv.second + "\r\n"; }
+        hdrs += "\r\n";
+        pthread_mutex_unlock(&b->mu_);
+        ULONG wr = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = pStm->Write(hdrs.data(), (ULONG)hdrs.size(), &wr); }
+        if (FAILED(hr)) return hr;
+        IStream_sat *ds = nullptr;
+        if (SUCCEEDED(b->GetData(10 /* IET_CURRENT */, &ds)) && ds) {
+            uint8_t buf[4096];
+            for (;;) {
+                ULONG got = 0;
+                HRESULT rhr = ds->Read(buf, sizeof(buf), &got);
+                if (got > sizeof(buf)) got = sizeof(buf);
+                if (got > 0) {
+                    wr = 0;
+                    { tt::AppCall app; hr = pStm->Write(buf, got, &wr); }
+                    if (FAILED(hr)) { ds->Release(); return hr; }
+                }
+                if (FAILED(rhr) || got == 0) break;
+            }
+            ds->Release();
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI InsertBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {
+        if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        *ph = nullptr;
+        auto *nb = new (std::nothrow) MimeBodyImpl();
+        if (!nb) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&mu_);
+        HANDLE h = (HANDLE)(next_body_h_++);
+        nb->handle_ = h;
+        size_t pos = bodies_.size();
+        if (location == 0 /* IBL_ROOT */ && bodies_.empty()) pos = 0;
+        else if (location == 2 /* IBL_FIRST */) pos = bodies_.empty() ? 0 : 1;
+        else if (location == 4 /* IBL_NEXT */ || location == 5 /* IBL_PREVIOUS */) {
+            for (size_t i = 0; i < bodies_.size(); i++) {
+                if (bodies_[i]->handle_ == hPivot) {
+                    pos = (location == 4) ? (i + 1) : i;
+                    break;
+                }
+            }
+        }
+        if (pos > bodies_.size()) pos = bodies_.size();
+        bodies_.insert(bodies_.begin() + (ptrdiff_t)pos, adopt_body(nb));
+        dirty_ = true;
+        pthread_mutex_unlock(&mu_);
+        *ph = h;
+        return S_OK;
+    }
     HRESULT WINAPI GetBody(DWORD location, HANDLE hPivot, HANDLE *ph) override {
         if (!ph || !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
         *ph = nullptr;
@@ -1973,8 +2862,40 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         pthread_mutex_unlock(&mu_);
         return hr;
     }
-    HRESULT WINAPI DeleteBody(HANDLE, DWORD) override { return MIME_E_NOT_FOUND_; }
-    HRESULT WINAPI MoveBody(HANDLE, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI DeleteBody(HANDLE hBody, DWORD) override {
+        pthread_mutex_lock(&mu_);
+        for (size_t i = 0; i < bodies_.size(); i++) {
+            if (bodies_[i]->handle_ == hBody) {
+                BodyHold old = std::move(bodies_[i]);
+                bodies_.erase(bodies_.begin() + (ptrdiff_t)i);
+                dirty_ = true;
+                pthread_mutex_unlock(&mu_);
+                old.reset();
+                return S_OK;
+            }
+        }
+        pthread_mutex_unlock(&mu_);
+        return MIME_E_NOT_FOUND_;
+    }
+    HRESULT WINAPI MoveBody(HANDLE hBody, DWORD location) override {
+        pthread_mutex_lock(&mu_);
+        size_t idx = (size_t)-1;
+        for (size_t i = 0; i < bodies_.size(); i++) {
+            if (bodies_[i]->handle_ == hBody) { idx = i; break; }
+        }
+        if (idx == (size_t)-1) { pthread_mutex_unlock(&mu_); return MIME_E_NOT_FOUND_; }
+        BodyHold item = std::move(bodies_[idx]);
+        bodies_.erase(bodies_.begin() + (ptrdiff_t)idx);
+        size_t dst = bodies_.size();
+        if (location == 0 /* IBL_ROOT */) dst = 0;
+        else if (location == 2 /* IBL_FIRST */) dst = bodies_.empty() ? 0 : 1;
+        else if (location == 3 /* IBL_LAST */) dst = bodies_.size();
+        if (dst > bodies_.size()) dst = bodies_.size();
+        bodies_.insert(bodies_.begin() + (ptrdiff_t)dst, std::move(item));
+        dirty_ = true;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI CountBodies(HANDLE hBody, BYTE, ULONG *pc) override {
         if (!pc || !tt_mem_writable(pc, sizeof(ULONG))) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
@@ -2015,7 +2936,29 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return hr;
     }
     HRESULT WINAPI ResolveURL(HANDLE, LPCSTR, LPCSTR, DWORD, HANDLE *ph) override { if (ph) *ph = nullptr; return MIME_E_NOT_FOUND_; }
-    HRESULT WINAPI ToMultipart(HANDLE, LPCSTR, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ToMultipart(HANDLE hBody, LPCSTR pszSubType, HANDLE *ph) override {
+        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        if (ph) *ph = nullptr;
+        std::string sub = "mixed";
+        if (pszSubType) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszSubType, 1, 128, &len)) return E_INVALIDARG;
+            if (len > 0) sub.assign(pszSubType, len);
+        }
+        BodyHold b;
+        pthread_mutex_lock(&mu_);
+        b = find_body_locked(hBody);
+        pthread_mutex_unlock(&mu_);
+        if (!b) return MIME_E_NOT_FOUND_;
+        pthread_mutex_lock(&b->mu_);
+        b->pri_type_ = "multipart";
+        b->sub_type_ = sub;
+        b->dirty_ = true;
+        HANDLE rh = b->handle_;
+        pthread_mutex_unlock(&b->mu_);
+        if (ph) *ph = rh;
+        return S_OK;
+    }
     HRESULT WINAPI GetBodyOffsets(HANDLE hBody, BODYOFFSETS_ *p) override {
         if (!p || !tt_mem_writable(p, sizeof(BODYOFFSETS_))) return E_INVALIDARG;
         BodyHold b;
@@ -2072,16 +3015,144 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         return mime_get_option(mu_, options_, oid, pValue);
     }
     /* IMimeMessage */
-    HRESULT WINAPI CreateWebPage(IStream_sat *, void *, void *, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateWebPage(IStream_sat *, void *, void *, void **pp) override {
+        return mime_create_root_moniker(pp);
+    }
     HRESULT WINAPI GetProp(LPCSTR pszName, DWORD dwFlags, void *pValue) override { return GetBodyProp((HANDLE)(intptr_t)-1, pszName, dwFlags, pValue); }
     HRESULT WINAPI SetProp(LPCSTR pszName, DWORD dwFlags, const void *pValue) override { return SetBodyProp((HANDLE)(intptr_t)-1, pszName, dwFlags, pValue); }
     HRESULT WINAPI DeleteProp(LPCSTR pszName) override { return DeleteBodyProp((HANDLE)(intptr_t)-1, pszName); }
     HRESULT WINAPI QueryProp(LPCSTR, LPCSTR, BYTE, BYTE) override { return S_FALSE; }
-    HRESULT WINAPI GetTextBody(DWORD, DWORD, IStream_sat **ps, HANDLE *ph) override { if (ps) *ps = nullptr; if (ph) *ph = nullptr; return MIME_E_NO_DATA_; }
-    HRESULT WINAPI SetTextBody(DWORD, DWORD, HANDLE, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AttachObject(const GUID &, void *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AttachFile(LPCSTR, IStream_sat *, HANDLE *ph) override { if (ph) *ph = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AttachURL(LPCSTR, LPCSTR, DWORD, IStream_sat *, LPSTR *pc, HANDLE *ph) override { if (pc) *pc = nullptr; if (ph) *ph = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTextBody(DWORD dwTxtType, DWORD ietEncoding, IStream_sat **ps, HANDLE *ph) override {
+        if (ps) {
+            if (!tt_mem_writable(ps, sizeof(void *))) return E_INVALIDARG;
+            *ps = nullptr;
+        }
+        if (ph) {
+            if (!tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+            *ph = nullptr;
+        }
+        const char *want_sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
+        BodyHold found;
+        pthread_mutex_lock(&mu_);
+        for (const auto &b : bodies_) {
+            if (b && b->IsContentType("text", want_sub) == S_OK) { found = b; break; }
+        }
+        pthread_mutex_unlock(&mu_);
+        if (!found) return MIME_E_NO_DATA_;
+        if (ph) *ph = found->handle_;
+        if (ps) return found->GetData(ietEncoding, ps);
+        return S_OK;
+    }
+    HRESULT WINAPI SetTextBody(DWORD dwTxtType, DWORD ietEncoding, HANDLE, IStream_sat *pStream, HANDLE *ph) override {
+        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        if (ph) *ph = nullptr;
+        if (!sat_stream_vtable_ok(pStream, 4)) return E_INVALIDARG;
+        const char *sub = (dwTxtType == 1 /* TXT_HTML */) ? "html" : "plain";
+        HANDLE bh = nullptr;
+        HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
+        if (FAILED(hr)) return hr;
+        BodyHold b;
+        pthread_mutex_lock(&mu_);
+        b = find_body_locked(bh);
+        pthread_mutex_unlock(&mu_);
+        if (!b) return E_FAIL;
+        hr = b->SetData(ietEncoding, "text", sub, IID_IStream_, pStream);
+        if (FAILED(hr)) return hr;
+        if (ph) *ph = bh;
+        return S_OK;
+    }
+    HRESULT WINAPI AttachObject(const GUID &riid, void *pvObject, HANDLE *ph) override {
+        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        if (ph) *ph = nullptr;
+        if (!pvObject) return E_INVALIDARG;
+        HANDLE bh = nullptr;
+        HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
+        if (FAILED(hr)) return hr;
+        BodyHold b;
+        pthread_mutex_lock(&mu_);
+        b = find_body_locked(bh);
+        pthread_mutex_unlock(&mu_);
+        if (!b) return E_FAIL;
+        hr = b->SetData(0 /* IET_BINARY */, "application", "octet-stream", riid, pvObject);
+        if (FAILED(hr)) return hr;
+        pthread_mutex_lock(&b->mu_); b->is_attachment_ = true; pthread_mutex_unlock(&b->mu_);
+        if (ph) *ph = bh;
+        return S_OK;
+    }
+    HRESULT WINAPI AttachFile(LPCSTR pszFilePath, IStream_sat *pstmFile, HANDLE *ph) override {
+        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        if (ph) *ph = nullptr;
+        std::string fpath;
+        if (pszFilePath) {
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszFilePath, 1, 4096, &len)) return E_INVALIDARG;
+            fpath.assign(pszFilePath, len);
+        }
+        IStream_sat *use_stm = pstmFile;
+        VirtualStreamImpl *owned = nullptr;
+        if (!use_stm) {
+            if (fpath.empty()) return E_INVALIDARG;
+            char *upath = tt_win_to_unix(fpath.c_str());
+            if (!upath) return E_FAIL;
+            std::vector<uint8_t> bytes;
+            bool ok = tt_read_regular_file(upath, bytes, MAX_SAT_STREAM_BYTES);
+            free(upath);
+            if (!ok) return (HRESULT)0x80070002u; /* ERROR_FILE_NOT_FOUND */
+            owned = new (std::nothrow) VirtualStreamImpl();
+            if (!owned) return E_OUTOFMEMORY;
+            owned->buf_ = std::move(bytes);
+            use_stm = owned;
+        }
+        HANDLE bh = nullptr;
+        HRESULT hr = AttachObject(IID_IStream_, use_stm, &bh);
+        if (owned) owned->Release();
+        if (FAILED(hr)) return hr;
+        if (!fpath.empty()) {
+            BodyHold b;
+            pthread_mutex_lock(&mu_); b = find_body_locked(bh); pthread_mutex_unlock(&mu_);
+            if (b) {
+                pthread_mutex_lock(&b->mu_);
+                b->headers_.emplace_back("Content-Disposition", "attachment; filename=\"" + fpath + "\"");
+                pthread_mutex_unlock(&b->mu_);
+            }
+        }
+        if (ph) *ph = bh;
+        return S_OK;
+    }
+    HRESULT WINAPI AttachURL(LPCSTR, LPCSTR pszURL, DWORD, IStream_sat *pstmURL, LPSTR *pc, HANDLE *ph) override {
+        if (pc && !tt_mem_writable(pc, sizeof(LPSTR))) return E_INVALIDARG;
+        if (ph && !tt_mem_writable(ph, sizeof(HANDLE))) return E_INVALIDARG;
+        if (pc) *pc = nullptr;
+        if (ph) *ph = nullptr;
+        if (!pszURL) return E_INVALIDARG;
+        size_t len = 0;
+        if (!tt_safe_strnlen(pszURL, 1, 4096, &len) || len == 0) return E_INVALIDARG;
+        std::string url(pszURL, len);
+        HANDLE bh = nullptr;
+        HRESULT hr = InsertBody(3 /* IBL_LAST */, (HANDLE)(intptr_t)-1, &bh);
+        if (FAILED(hr)) return hr;
+        BodyHold b;
+        pthread_mutex_lock(&mu_); b = find_body_locked(bh); pthread_mutex_unlock(&mu_);
+        if (!b) return E_FAIL;
+        if (pstmURL) {
+            hr = b->SetData(0, "application", "octet-stream", IID_IStream_, pstmURL);
+            if (FAILED(hr)) return hr;
+        }
+        char cid[64];
+        snprintf(cid, sizeof(cid), "cid:part-%llu@titania.local", (unsigned long long)(uintptr_t)bh);
+        pthread_mutex_lock(&b->mu_);
+        b->headers_.emplace_back("Content-Location", url);
+        b->headers_.emplace_back("Content-ID", std::string("<") + (cid + 4) + ">");
+        b->is_attachment_ = true;
+        pthread_mutex_unlock(&b->mu_);
+        if (pc) {
+            char *dup = mime_dup_str(cid);
+            if (!dup) return E_OUTOFMEMORY;
+            *pc = dup;
+        }
+        if (ph) *ph = bh;
+        return S_OK;
+    }
     HRESULT WINAPI GetAttachments(ULONG *pc, HANDLE **pp) override {
         if (pc && !tt_mem_writable(pc, sizeof(ULONG))) return E_INVALIDARG;
         if (pp && !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
@@ -2100,13 +3171,56 @@ struct MimeMessageImpl final : IMimeMessage_sat {
         if (pp) *pp = arr;
         return S_OK;
     }
-    HRESULT WINAPI GetAddressTable(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetAddressTable(void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        auto *tbl = new (std::nothrow) MimeAddressTableImpl();
+        if (!tbl) return E_OUTOFMEMORY;
+        std::vector<std::pair<std::string, std::string>> hdrs;
+        pthread_mutex_lock(&mu_);
+        if (!bodies_.empty() && bodies_[0]) {
+            pthread_mutex_lock(&bodies_[0]->mu_);
+            hdrs = bodies_[0]->headers_;
+            pthread_mutex_unlock(&bodies_[0]->mu_);
+        }
+        pthread_mutex_unlock(&mu_);
+        for (const auto &kv : hdrs) {
+            DWORD at = 0;
+            if (!strcasecmp(kv.first.c_str(), "From")) at = 0x01;
+            else if (!strcasecmp(kv.first.c_str(), "Sender")) at = 0x02;
+            else if (!strcasecmp(kv.first.c_str(), "To")) at = 0x04;
+            else if (!strcasecmp(kv.first.c_str(), "Cc")) at = 0x08;
+            else if (!strcasecmp(kv.first.c_str(), "Bcc")) at = 0x10;
+            if (at && !kv.second.empty()) tbl->AppendRfc822(at, 4, kv.second.c_str());
+        }
+        *pp = static_cast<IMimeAddressTable_sat *>(tbl);
+        return S_OK;
+    }
     HRESULT WINAPI GetSender(void *) override { return MIME_E_NOT_FOUND_; }
     HRESULT WINAPI GetAddressTypes(DWORD, DWORD, void *) override { return S_OK; }
     HRESULT WINAPI GetAddressFormat(DWORD, DWORD, LPSTR *p) override { if (p) *p = nullptr; return MIME_E_NO_DATA_; }
-    HRESULT WINAPI EnumAddressTypes(DWORD, DWORD, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SplitMessage(ULONG, void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetRootMoniker(void **pp) override { if (pp) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumAddressTypes(DWORD dwAdrTypes, DWORD dwProps, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        void *tbl_v = nullptr;
+        HRESULT hr = GetAddressTable(&tbl_v);
+        if (FAILED(hr)) return hr;
+        auto *tbl = static_cast<IMimeAddressTable_sat *>(tbl_v);
+        hr = tbl->EnumTypes(dwAdrTypes, dwProps, pp);
+        tbl->Release();
+        return hr;
+    }
+    HRESULT WINAPI SplitMessage(ULONG cbMaxPart, void **pp) override {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+        *pp = nullptr;
+        if (cbMaxPart == 0) return E_INVALIDARG;
+        auto *parts = new (std::nothrow) MimeMessagePartsImpl();
+        if (!parts) return E_OUTOFMEMORY;
+        parts->AddPart(static_cast<tt::IUnknown *>(this));
+        *pp = static_cast<IMimeMessageParts_sat *>(parts);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRootMoniker(void **pp) override { return mime_create_root_moniker(pp); }
 };
 
 struct InetCommObject final : tt::IUnknown {
@@ -2427,7 +3541,7 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
     HRESULT WINAPI Continue(void *) override { return S_OK; }
     HRESULT WINAPI Abort(HRESULT, DWORD) override { return S_OK; }
     HRESULT WINAPI Terminate(DWORD) override { return S_OK; }
-    HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
+    HRESULT WINAPI Suspend() override { return E_NOTIMPL; } /* Win11 URLMON pluggable protocol: Suspend/Resume always E_NOTIMPL */
     HRESULT WINAPI Resume() override { return E_NOTIMPL; }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return E_POINTER;
@@ -2444,9 +3558,20 @@ struct MimeHtmlProtocolImpl final : tt::AggCom<MimeHtmlProtocolImpl, IInternetPr
         if (pcbRead) *pcbRead = (ULONG)n;
         return n > 0 ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *plibNewPosition) override {
-        if (plibNewPosition && tt_mem_writable(plibNewPosition, sizeof(uint64_t))) *plibNewPosition = 0;
-        return E_NOTIMPL;
+    HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override {
+        if (plibNewPosition && !tt_mem_writable(plibNewPosition, sizeof(uint64_t))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        int64_t base = dwOrigin == 0 ? 0 : (dwOrigin == 1 ? (int64_t)read_pos_ : (int64_t)read_buf_.size());
+        int64_t next = 0;
+        if (dwOrigin > 2 || __builtin_add_overflow(base, dlibMove, &next) || next < 0) {
+            pthread_mutex_unlock(&mu_);
+            return (HRESULT)0x80030019u;
+        }
+        read_pos_ = std::min<size_t>((size_t)next, read_buf_.size());
+        uint64_t pos = read_pos_;
+        pthread_mutex_unlock(&mu_);
+        if (plibNewPosition) *plibNewPosition = pos;
+        return S_OK;
     }
     HRESULT WINAPI LockRequest(DWORD) override { return S_OK; }
     HRESULT WINAPI UnlockRequest() override { return S_OK; }

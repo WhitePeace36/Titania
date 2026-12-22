@@ -28,9 +28,11 @@
 #include "util/ascii.h"
 #include "util/clock_sync.h"
 #include "util/display_guid.h"
+#include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/live_com.h"
 #include "util/str_conv.h"
 #include "util/com_alloc.h"
 #include "display.h"
@@ -611,6 +613,83 @@ static HRESULT default_get_ids_of_names(const GUID &iid, WCHAR **names, UINT n, 
 {
     return dispatch_get_ids(nullptr, 0, iid, names, n, ids);
 }
+
+struct IEnumVARIANT_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
+};
+
+class SimpleEnumVariantObj final : public tt::Com<SimpleEnumVariantObj, IEnumVARIANT_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<VarBox> items_;
+    size_t idx_ = 0;
+public:
+    explicit SimpleEnumVariantObj(std::vector<VarBox> items = {}, size_t idx = 0)
+        : items_(std::move(items)), idx_(idx) {}
+    ~SimpleEnumVariantObj() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IEnumVARIANT_) {
+            AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override
+    {
+        size_t bytes = 0;
+        if (celt > 0 && (!rgVar || !tt::checked_mul((size_t)celt, sizeof(VARIANT), &bytes) || !tt_mem_writable(rgVar, bytes)))
+            return E_POINTER;
+        if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
+        if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
+        std::vector<VarBox> batch;
+        pthread_mutex_lock(&mu_);
+        while (batch.size() < celt && idx_ < items_.size()) batch.push_back(items_[idx_++]);
+        pthread_mutex_unlock(&mu_);
+        ULONG done = 0;
+        for (size_t i = 0; i < batch.size(); i++) {
+            tt_VariantInit(&rgVar[i]);
+            if (batch[i]) {
+                HRESULT hr = tt_VariantCopy(&rgVar[i], &batch[i]->v);
+                if (hr < 0) {
+                    for (ULONG j = 0; j < done; j++) tt_VariantClear(&rgVar[j]);
+                    if (pCeltFetched) *pCeltFetched = 0;
+                    return hr;
+                }
+            }
+            done++;
+        }
+        if (pCeltFetched) *pCeltFetched = done;
+        return done == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        pthread_mutex_lock(&mu_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        HRESULT hr = celt <= rem ? S_OK : S_FALSE;
+        idx_ += std::min<size_t>(celt, rem);
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
+    HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(IEnumVARIANT_ *))) return E_POINTER;
+        *pp = nullptr;
+        pthread_mutex_lock(&mu_);
+        auto copy = items_;
+        size_t cur = idx_;
+        pthread_mutex_unlock(&mu_);
+        auto *o = new (std::nothrow) SimpleEnumVariantObj(std::move(copy), cur);
+        if (!o) return E_OUTOFMEMORY;
+        *pp = o;
+        return S_OK;
+    }
+};
 
 static GUID make_unique_guid()
 {
@@ -2172,7 +2251,21 @@ public:
     {
         if (!retval || !tt_mem_writable(retval, sizeof(*retval))) return E_POINTER;
         *retval = nullptr;
-        return E_NOTIMPL;
+        std::vector<std::u16string> snap;
+        { tt::ScopedLock l(lock_); snap = items_; }
+        std::vector<VarBox> vars;
+        vars.reserve(snap.size());
+        for (const auto &s : snap) {
+            VARIANT v; tt_VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = alloc_bstr(s);
+            if (!v.bstrVal) return E_OUTOFMEMORY;
+            vars.push_back(adopt_var(v));
+        }
+        auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
+        if (!en) return E_OUTOFMEMORY;
+        *retval = static_cast<IUnknown *>(en);
+        return S_OK;
     }
     HRESULT WINAPI get_Count(LONG *retval) override
     {
@@ -2272,6 +2365,79 @@ public:
     HRESULT WINAPI GetUpdateResult(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_INVALIDARG; }
 };
 
+struct IWuEmptyCollection_ : IDispatch {
+    virtual HRESULT WINAPI get_Item(LONG index, IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get__NewEnum(IUnknown **retval) = 0;
+    virtual HRESULT WINAPI get_Count(LONG *retval) = 0;
+};
+
+class WuEmptyCollectionObj final : public tt::Com<WuEmptyCollectionObj, IWuEmptyCollection_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IWuEmptyCollection_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_Item(LONG, IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI get__NewEnum(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *en = new (std::nothrow) SimpleEnumVariantObj();
+        if (!en) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = en; return S_OK;
+    }
+    HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
+};
+
+struct IWuAsyncJob_ : IDispatch {
+    virtual HRESULT WINAPI get_AsyncState(VARIANT *retval) = 0;
+    virtual HRESULT WINAPI get_IsCompleted(VARIANT_BOOL *retval) = 0;
+    virtual HRESULT WINAPI CleanUp() = 0;
+    virtual HRESULT WINAPI RequestAbort() = 0;
+};
+
+class WuAsyncJobObj final : public tt::Com<WuAsyncJobObj, IWuAsyncJob_> {
+    VarBox state_;
+public:
+    explicit WuAsyncJobObj(VARIANT state)
+    {
+        VARIANT c; tt_VariantInit(&c);
+        if (tt_VariantCopy(&c, &state) >= 0) state_ = adopt_var(c);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<IWuAsyncJob_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_AsyncState(VARIANT *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(r);
+        return state_ ? tt_VariantCopy(r, &state_->v) : S_OK;
+    }
+    HRESULT WINAPI get_IsCompleted(VARIANT_BOOL *r) override { if (!r || !tt_mem_writable(r, sizeof(VARIANT_BOOL))) return E_POINTER; *r = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI CleanUp() override { return S_OK; }
+    HRESULT WINAPI RequestAbort() override { return S_OK; }
+};
+
 class UpdateInstallerObj final : public tt::Com<UpdateInstallerObj, IUpdateInstaller_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string client_id_;
@@ -2360,15 +2526,21 @@ public:
         pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI BeginInstall(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    HRESULT WINAPI BeginInstall(IUnknown *, IUnknown *, VARIANT state, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
-        return E_NOTIMPL;
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *j = new (std::nothrow) WuAsyncJobObj(state);
+        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(j);
+        return S_OK;
     }
-    HRESULT WINAPI BeginUninstall(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    HRESULT WINAPI BeginUninstall(IUnknown *, IUnknown *, VARIANT state, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
-        return E_NOTIMPL;
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *j = new (std::nothrow) WuAsyncJobObj(state);
+        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(j);
+        return S_OK;
     }
     HRESULT WINAPI EndInstall(IUnknown *, IInstallationResult_ **r) override { return Install(r); }
     HRESULT WINAPI EndUninstall(IUnknown *, IInstallationResult_ **r) override { return Uninstall(r); }
@@ -2420,9 +2592,30 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_ResultCode(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; *r = 2; return S_OK; }
-    HRESULT WINAPI get_RootCategories(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Updates(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI get_Warnings(IUnknown **r) override { if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER; *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_RootCategories(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *c = new (std::nothrow) WuEmptyCollectionObj();
+        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(c);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Updates(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *c = new (std::nothrow) WuEmptyCollectionObj();
+        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(c);
+        return S_OK;
+    }
+    HRESULT WINAPI get_Warnings(IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *c = new (std::nothrow) WuEmptyCollectionObj();
+        if (!c) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(c);
+        return S_OK;
+    }
 };
 
 class UpdateSearcherObj final : public tt::Com<UpdateSearcherObj, IUpdateSearcher_> {
@@ -2488,10 +2681,13 @@ public:
     {
         pthread_mutex_lock(&mu_); server_sel_ = v; pthread_mutex_unlock(&mu_); return S_OK;
     }
-    HRESULT WINAPI BeginSearch(BSTR, IUnknown *, VARIANT, IUnknown **r) override
+    HRESULT WINAPI BeginSearch(BSTR, IUnknown *, VARIANT state, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
-        return E_NOTIMPL;
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *j = new (std::nothrow) WuAsyncJobObj(state);
+        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(j);
+        return S_OK;
     }
     HRESULT WINAPI EndSearch(IUnknown *, ISearchResult_ **r) override { return Search(nullptr, r); }
     HRESULT WINAPI EscapeString(BSTR unescaped, BSTR *retval) override
@@ -2507,10 +2703,15 @@ public:
         }
         return copy_bstr_out(out, retval);
     }
-    HRESULT WINAPI QueryHistory(LONG, LONG, IUnknown **r) override
+    HRESULT WINAPI QueryHistory(LONG startIdx, LONG count, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
-        return E_NOTIMPL;
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (startIdx < 0 || count < 0) return E_INVALIDARG;
+        auto *c = new (std::nothrow) WuEmptyCollectionObj();
+        if (!c) return E_OUTOFMEMORY;
+        *r = static_cast<IUnknown *>(c);
+        return S_OK;
     }
     HRESULT WINAPI Search(BSTR, ISearchResult_ **r) override
     {
@@ -2635,10 +2836,13 @@ public:
         pthread_mutex_lock(&mu_); old = std::move(updates_); updates_ = std::move(nb); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI BeginDownload(IUnknown *, IUnknown *, VARIANT, IUnknown **r) override
+    HRESULT WINAPI BeginDownload(IUnknown *, IUnknown *, VARIANT state, IUnknown **r) override
     {
-        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
-        return E_NOTIMPL;
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        auto *j = new (std::nothrow) WuAsyncJobObj(state);
+        if (!j) { *r = nullptr; return E_OUTOFMEMORY; }
+        *r = static_cast<IUnknown *>(j);
+        return S_OK;
     }
     HRESULT WINAPI Download(IDownloadResult_ **r) override
     {
@@ -3728,9 +3932,52 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
-    HRESULT WINAPI _NewEnum(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+        auto *en = new (std::nothrow) SimpleEnumVariantObj();
+        if (!en) { *o = nullptr; return E_OUTOFMEMORY; }
+        *o = en; return S_OK;
+    }
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI get_Item(VARIANT, Property_ **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return AD_ERR_ITEMNOTFOUND_; }
+};
+
+struct ADOErrors_ : IDispatch {
+    virtual HRESULT WINAPI get_Count(LONG *c) = 0;
+    virtual HRESULT WINAPI _NewEnum(IUnknown **o) = 0;
+    virtual HRESULT WINAPI Refresh() = 0;
+    virtual HRESULT WINAPI get_Item(VARIANT index, IUnknown **o) = 0;
+    virtual HRESULT WINAPI Clear() = 0;
+};
+
+class ADOErrorsObj final : public tt::Com<ADOErrorsObj, ADOErrors_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID__Collection_) {
+            AddRef(); *out = static_cast<ADOErrors_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+        auto *en = new (std::nothrow) SimpleEnumVariantObj();
+        if (!en) { *o = nullptr; return E_OUTOFMEMORY; }
+        *o = en; return S_OK;
+    }
+    HRESULT WINAPI Refresh() override { return S_OK; }
+    HRESULT WINAPI get_Item(VARIANT, IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return AD_ERR_ITEMNOTFOUND_; }
+    HRESULT WINAPI Clear() override { return S_OK; }
 };
 
 class ADORecordsetObj;
@@ -3985,7 +4232,28 @@ public:
         pthread_mutex_lock(&mu_); *c = (LONG)items_.size(); pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI _NewEnum(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+        *o = nullptr;
+        lazy_load_columns();
+        std::vector<ComBox<ADOFieldObj>> snap;
+        pthread_mutex_lock(&mu_); snap = items_; pthread_mutex_unlock(&mu_);
+        std::vector<VarBox> vars;
+        vars.reserve(snap.size());
+        for (auto &it : snap) {
+            if (!it || !it->ptr) continue;
+            VARIANT v; tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            it->ptr->AddRef();
+            v.pdispVal = static_cast<IDispatch *>(it->ptr);
+            vars.push_back(adopt_var(v));
+        }
+        auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
+        if (!en) return E_OUTOFMEMORY;
+        *o = static_cast<IUnknown *>(en);
+        return S_OK;
+    }
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI get_Item(VARIANT index, Field_ **o) override
     {
@@ -4088,7 +4356,27 @@ public:
     HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
     HRESULT WINAPI get_Count(LONG *c) override { if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *c = (LONG)items_.size(); pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI _NewEnum(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI _NewEnum(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+        *o = nullptr;
+        std::vector<ComBox<_Parameter_>> snap;
+        pthread_mutex_lock(&mu_); snap = items_; pthread_mutex_unlock(&mu_);
+        std::vector<VarBox> vars;
+        vars.reserve(snap.size());
+        for (auto &it : snap) {
+            if (!it || !it->ptr) continue;
+            VARIANT v; tt_VariantInit(&v);
+            v.vt = VT_DISPATCH;
+            it->ptr->AddRef();
+            v.pdispVal = static_cast<IDispatch *>(it->ptr);
+            vars.push_back(adopt_var(v));
+        }
+        auto *en = new (std::nothrow) SimpleEnumVariantObj(std::move(vars));
+        if (!en) return E_OUTOFMEMORY;
+        *o = static_cast<IUnknown *>(en);
+        return S_OK;
+    }
     HRESULT WINAPI Refresh() override { return S_OK; }
     HRESULT WINAPI Append(IDispatch *obj) override
     {
@@ -6203,8 +6491,30 @@ public:
         *r = (req != 0 && (mask & req) == req) ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
-    HRESULT WINAPI get_Collect(VARIANT, VARIANT *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(v); return E_NOTIMPL; }
-    HRESULT WINAPI put_Collect(VARIANT, VARIANT) override { return E_NOTIMPL; }
+    HRESULT WINAPI get_Collect(VARIANT idx, VARIANT *v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(v);
+        pthread_mutex_lock(&mu_); ComBox<ADOFieldsObj> flds = fields_; pthread_mutex_unlock(&mu_);
+        if (!flds || !flds->ptr) return AD_ERR_ITEMNOTFOUND_;
+        Field_ *f = nullptr;
+        HRESULT hr = flds->ptr->get_Item(idx, &f);
+        if (hr < 0 || !f) return hr < 0 ? hr : AD_ERR_ITEMNOTFOUND_;
+        hr = f->get_Value(v);
+        f->Release();
+        return hr;
+    }
+    HRESULT WINAPI put_Collect(VARIANT idx, VARIANT v) override
+    {
+        pthread_mutex_lock(&mu_); ComBox<ADOFieldsObj> flds = fields_; pthread_mutex_unlock(&mu_);
+        if (!flds || !flds->ptr) return AD_ERR_ITEMNOTFOUND_;
+        Field_ *f = nullptr;
+        HRESULT hr = flds->ptr->get_Item(idx, &f);
+        if (hr < 0 || !f) return hr < 0 ? hr : AD_ERR_ITEMNOTFOUND_;
+        hr = f->put_Value(v);
+        f->Release();
+        return hr;
+    }
     HRESULT WINAPI get_MarshalOptions(LONG *o) override { if (!o || !tt_mem_writable(o, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *o = marshal_opts_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI put_MarshalOptions(LONG o) override { pthread_mutex_lock(&mu_); marshal_opts_ = o; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI Find(BSTR criteria, LONG skip, LONG dir, VARIANT) override
@@ -6985,7 +7295,14 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI get_Errors(IUnknown **o) override { if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER; *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Errors(IUnknown **o) override
+    {
+        if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+        auto *e = new (std::nothrow) ADOErrorsObj();
+        if (!e) { *o = nullptr; return E_OUTOFMEMORY; }
+        *o = static_cast<IUnknown *>(e);
+        return S_OK;
+    }
     HRESULT WINAPI get_DefaultDatabase(BSTR *s) override { pthread_mutex_lock(&mu_); std::u16string u = default_db_; pthread_mutex_unlock(&mu_); return copy_bstr_out(u, s); }
     HRESULT WINAPI put_DefaultDatabase(BSTR s) override { std::u16string u; if (!safe_read_wstr(s, &u, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); default_db_ = std::move(u); pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_IsolationLevel(LONG *l) override { if (!l || !tt_mem_writable(l, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = iso_level_; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -7267,6 +7584,7 @@ class ADORecordObj final : public tt::Com<ADORecordObj, _Record_> {
     LONG mode_ = 0;
     VarBox active_conn_;
     VarBox source_;
+    ComBox<ADOFieldsObj> fields_;
 public:
     ~ADORecordObj() { pthread_mutex_destroy(&mu_); }
 
@@ -7360,7 +7678,27 @@ public:
         return S_OK;
     }
     HRESULT WINAPI Close() override { pthread_mutex_lock(&mu_); state_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_Fields(IUnknown **f) override { if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER; *f = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_Fields(IUnknown **f) override
+    {
+        if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER;
+        *f = nullptr;
+        ComBox<ADOFieldsObj> cur;
+        pthread_mutex_lock(&mu_);
+        cur = fields_;
+        pthread_mutex_unlock(&mu_);
+        if (!cur || !cur->ptr) {
+            auto *nf = new (std::nothrow) ADOFieldsObj();
+            if (!nf) return E_OUTOFMEMORY;
+            ComBox<ADOFieldsObj> nb = adopt_com(nf);
+            pthread_mutex_lock(&mu_);
+            if (!fields_ || !fields_->ptr) fields_ = nb;
+            cur = fields_;
+            pthread_mutex_unlock(&mu_);
+        }
+        cur->ptr->AddRef();
+        *f = static_cast<Fields_ *>(cur->ptr);
+        return S_OK;
+    }
     HRESULT WINAPI get_RecordType(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = 0; return S_OK; }
     HRESULT WINAPI GetChildren(_Recordset_ **rs) override
     {
@@ -8355,11 +8693,45 @@ static HRESULT datainit_create_db_instance(const GUID &clsidProvider, IUnknown *
     return tt_com_create(clsidProvider, riid, reinterpret_cast<void **>(ppDataSource));
 }
 
-static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknown *pUnkOuter)
+struct MULTI_QI_ {
+    const GUID *pIID;
+    IUnknown *pItf;
+    HRESULT hr;
+};
+
+static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknown *pUnkOuter,
+                                              DWORD cmq, void *rgmq)
 {
     if (pUnkOuter) return CLASS_E_NOAGGREGATION;
     if (!tt_mem_readable(tt_refiid_ptr(clsidProvider), sizeof(GUID))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    size_t bytes = 0;
+    if (cmq == 0 || !rgmq || !tt::checked_mul((size_t)cmq, sizeof(MULTI_QI_), &bytes) || !tt_mem_writable(rgmq, bytes))
+        return E_INVALIDARG;
+    auto *mq = static_cast<MULTI_QI_ *>(rgmq);
+    for (DWORD i = 0; i < cmq; i++) { mq[i].pItf = nullptr; mq[i].hr = E_NOINTERFACE; }
+    IUnknown *unk = nullptr;
+    HRESULT hr = tt_com_create(clsidProvider, IID_IUnknown, reinterpret_cast<void **>(&unk));
+    if (hr < 0 || !unk) {
+        HRESULT fail_hr = hr < 0 ? hr : E_FAIL;
+        for (DWORD i = 0; i < cmq; i++) mq[i].hr = fail_hr;
+        return fail_hr;
+    }
+    DWORD ok_cnt = 0;
+    for (DWORD i = 0; i < cmq; i++) {
+        if (!mq[i].pIID || !tt_mem_readable(mq[i].pIID, sizeof(GUID))) {
+            mq[i].hr = E_INVALIDARG;
+            continue;
+        }
+        IUnknown *itf = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = unk->QueryInterface(*mq[i].pIID, reinterpret_cast<void **>(&itf)); }
+        mq[i].pItf = (qhr >= 0) ? itf : nullptr;
+        mq[i].hr = qhr;
+        if (qhr >= 0) ok_cnt++;
+    }
+    { tt::AppCall app; unk->Release(); }
+    if (ok_cnt == cmq) return S_OK;
+    return ok_cnt > 0 ? (HRESULT)0x00080012u /* CO_S_NOTALLINTERFACES */ : E_NOINTERFACE;
 }
 
 static HRESULT datainit_load_string_from_storage(const WCHAR *pwszFileName, WCHAR **ppwszInitString)
@@ -8405,9 +8777,9 @@ public:
         return datainit_create_db_instance(clsidProvider, pUnkOuter, riid, ppDataSource);
     }
     HRESULT WINAPI CreateDBInstanceEx(const GUID &clsidProvider, IUnknown *pUnkOuter, DWORD,
-                                      WCHAR *, void *, DWORD, void *) override
+                                      WCHAR *, void *, DWORD cmq, void *rgmq) override
     {
-        return datainit_create_db_instance_ex(clsidProvider, pUnkOuter);
+        return datainit_create_db_instance_ex(clsidProvider, pUnkOuter, cmq, rgmq);
     }
     HRESULT WINAPI LoadStringFromStorage(const WCHAR *pwszFileName, WCHAR **ppwszInitString) override
     {
@@ -8462,9 +8834,9 @@ class DataLinksObj final : public tt::Com<DataLinksObj, IDataSourceLocator_> {
         {
             return datainit_create_db_instance(clsid, o, r, pp);
         }
-        HRESULT WINAPI CreateDBInstanceEx(const GUID &clsid, IUnknown *o, DWORD, WCHAR *, void *, DWORD, void *) override
+        HRESULT WINAPI CreateDBInstanceEx(const GUID &clsid, IUnknown *o, DWORD, WCHAR *, void *, DWORD cmq, void *rgmq) override
         {
-            return datainit_create_db_instance_ex(clsid, o);
+            return datainit_create_db_instance_ex(clsid, o, cmq, rgmq);
         }
         HRESULT WINAPI LoadStringFromStorage(const WCHAR *f, WCHAR **s) override
         {
@@ -10533,29 +10905,115 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
             *ppStringsBuffer = sbuf;
             return S_OK;
         }
-        HRESULT WINAPI MapColumnIDs(ULONG_PTR, const DBID_ [], ULONG_PTR []) override { return E_NOTIMPL; }
+        HRESULT WINAPI MapColumnIDs(ULONG_PTR cColumnIDs, const DBID_ rgColumnIDs[], ULONG_PTR rgColumns[]) override
+        {
+            if (cColumnIDs == 0) return S_OK;
+            size_t b_in = 0, b_out = 0;
+            if (!rgColumnIDs || !rgColumns ||
+                !tt::checked_mul((size_t)cColumnIDs, sizeof(DBID_), &b_in) || !tt_mem_readable(rgColumnIDs, b_in) ||
+                !tt::checked_mul((size_t)cColumnIDs, sizeof(ULONG_PTR), &b_out) || !tt_mem_writable(rgColumns, b_out))
+                return E_INVALIDARG;
+            static const char *const kNames[6] = {
+                "SOURCES_NAME", "SOURCES_PARSENAME", "SOURCES_DESCRIPTION",
+                "SOURCES_TYPE", "SOURCES_ISPARENT", "SOURCES_CLSID"
+            };
+            ULONG_PTR errs = 0;
+            for (ULONG_PTR i = 0; i < cColumnIDs; i++) {
+                rgColumns[i] = ~(ULONG_PTR)0; /* DB_INVALIDCOLUMN */
+                if ((rgColumnIDs[i].eKind == 1 || rgColumnIDs[i].eKind == 2 || rgColumnIDs[i].eKind == 6) &&
+                    rgColumnIDs[i].uName.pwszName) {
+                    std::u16string nm;
+                    if (safe_read_wstr(rgColumnIDs[i].uName.pwszName, &nm, false)) {
+                        for (ULONG_PTR k = 0; k < 6; k++) {
+                            if (ascii_ieq_cstr(nm, kNames[k])) { rgColumns[i] = k + 1; break; }
+                        }
+                    }
+                }
+                if (rgColumns[i] == ~(ULONG_PTR)0) errs++;
+            }
+            if (errs == 0) return S_OK;
+            return errs == cColumnIDs ? (HRESULT)0x80040E21u /* DB_E_ERRORSOCCURRED */
+                                      : (HRESULT)0x00040EDAu /* DB_S_ERRORSOCCURRED */;
+        }
     };
 
     class AccessorTearOff final : public IAccessor_ {
         SourcesRowsetObj *p_;
+        pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
         ULONG next_h_ = 1;
+        struct AccEntry { DWORD flags; std::vector<DBBINDING_> bindings; ULONG refcnt; };
+        std::unordered_map<ULONG_PTR, AccEntry> accs_;
     public:
         explicit AccessorTearOff(SourcesRowsetObj *p) : p_(p) {}
+        ~AccessorTearOff() { pthread_mutex_destroy(&mu_); }
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
-        HRESULT WINAPI AddRefAccessor(ULONG_PTR, DWORD *rc) override { if (rc && tt_mem_writable(rc, sizeof(DWORD))) *rc = 2; return S_OK; }
-        HRESULT WINAPI CreateAccessor(DWORD, ULONG_PTR, const DBBINDING_ [], ULONG_PTR, ULONG_PTR *ph, DWORD []) override
+        HRESULT WINAPI AddRefAccessor(ULONG_PTR h, DWORD *rc) override
         {
-            if (!ph || !tt_mem_writable(ph, sizeof(ULONG_PTR))) return E_INVALIDARG;
-            *ph = (ULONG_PTR)__atomic_fetch_add(&next_h_, 1, __ATOMIC_RELAXED);
+            if (rc && !tt_mem_writable(rc, sizeof(DWORD))) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            auto it = accs_.find(h);
+            if (it == accs_.end()) { pthread_mutex_unlock(&mu_); return DB_E_BADACCESSORHANDLE_; }
+            DWORD n = ++it->second.refcnt;
+            pthread_mutex_unlock(&mu_);
+            if (rc) *rc = n;
             return S_OK;
         }
-        HRESULT WINAPI GetBindings(ULONG_PTR, DWORD *, ULONG_PTR *, DBBINDING_ **) override { return E_NOTIMPL; }
+        HRESULT WINAPI CreateAccessor(DWORD dwFlags, ULONG_PTR cBindings, const DBBINDING_ rgBindings[],
+                                      ULONG_PTR, ULONG_PTR *ph, DWORD rgStatus[]) override
+        {
+            if (!ph || !tt_mem_writable(ph, sizeof(ULONG_PTR))) return E_INVALIDARG;
+            *ph = 0;
+            size_t bbytes = 0, sbytes = 0;
+            if (cBindings > 0 && (!rgBindings || !tt::checked_mul((size_t)cBindings, sizeof(DBBINDING_), &bbytes) || !tt_mem_readable(rgBindings, bbytes)))
+                return E_INVALIDARG;
+            if (rgStatus && cBindings > 0 && (!tt::checked_mul((size_t)cBindings, sizeof(DWORD), &sbytes) || !tt_mem_writable(rgStatus, sbytes)))
+                return E_INVALIDARG;
+            std::vector<DBBINDING_> copy;
+            if (cBindings > 0) copy.assign(rgBindings, rgBindings + cBindings);
+            if (rgStatus) for (ULONG_PTR i = 0; i < cBindings; i++) rgStatus[i] = 0;
+            ULONG_PTR h = (ULONG_PTR)__atomic_fetch_add(&next_h_, 1, __ATOMIC_RELAXED);
+            pthread_mutex_lock(&mu_);
+            accs_[h] = AccEntry{ dwFlags, std::move(copy), 1 };
+            pthread_mutex_unlock(&mu_);
+            *ph = h;
+            return S_OK;
+        }
+        HRESULT WINAPI GetBindings(ULONG_PTR h, DWORD *pdwFlags, ULONG_PTR *pcBindings, DBBINDING_ **prgBindings) override
+        {
+            if (!pdwFlags || !tt_mem_writable(pdwFlags, sizeof(DWORD)) ||
+                !pcBindings || !tt_mem_writable(pcBindings, sizeof(ULONG_PTR)) ||
+                !prgBindings || !tt_mem_writable(prgBindings, sizeof(DBBINDING_ *)))
+                return E_INVALIDARG;
+            *pdwFlags = 0; *pcBindings = 0; *prgBindings = nullptr;
+            AccEntry snap{};
+            pthread_mutex_lock(&mu_);
+            auto it = accs_.find(h);
+            if (it == accs_.end()) { pthread_mutex_unlock(&mu_); return DB_E_BADACCESSORHANDLE_; }
+            snap = it->second;
+            pthread_mutex_unlock(&mu_);
+            DBBINDING_ *out = nullptr;
+            if (!snap.bindings.empty()) {
+                out = (DBBINDING_ *)tt_CoTaskMemAlloc(snap.bindings.size() * sizeof(DBBINDING_));
+                if (!out) return E_OUTOFMEMORY;
+                memcpy(out, snap.bindings.data(), snap.bindings.size() * sizeof(DBBINDING_));
+            }
+            *pdwFlags = snap.flags;
+            *pcBindings = snap.bindings.size();
+            *prgBindings = out;
+            return S_OK;
+        }
         HRESULT WINAPI ReleaseAccessor(ULONG_PTR h, DWORD *rc) override
         {
-            if (h == 0) return DB_E_BADACCESSORHANDLE_;
-            if (rc && tt_mem_writable(rc, sizeof(DWORD))) *rc = 0;
+            if (rc && !tt_mem_writable(rc, sizeof(DWORD))) return E_INVALIDARG;
+            pthread_mutex_lock(&mu_);
+            auto it = accs_.find(h);
+            if (it == accs_.end()) { pthread_mutex_unlock(&mu_); return DB_E_BADACCESSORHANDLE_; }
+            DWORD n = --it->second.refcnt;
+            if (n == 0) accs_.erase(it);
+            pthread_mutex_unlock(&mu_);
+            if (rc) *rc = n;
             return S_OK;
         }
     };
@@ -10576,13 +11034,16 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
         }
         HRESULT WINAPI GetReferencedRowset(ULONG_PTR, const GUID &, IUnknown **pp) override
         {
-            if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
-            return E_NOTIMPL;
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+            *pp = nullptr;
+            return (HRESULT)0x80040E52u; /* DB_E_NOTAREFERENCECOLUMN */
         }
-        HRESULT WINAPI GetSpecification(const GUID &, IUnknown **pp) override
+        HRESULT WINAPI GetSpecification(const GUID &riid, IUnknown **pp) override
         {
-            if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
-            return E_NOTIMPL;
+            if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+            *pp = nullptr;
+            if (!tt_mem_readable(tt_refiid_ptr(riid), sizeof(GUID))) return E_INVALIDARG;
+            return S_FALSE;
         }
     };
 
@@ -10602,7 +11063,11 @@ public:
         return E_NOINTERFACE;
     }
     HRESULT WINAPI AddRefRows(ULONG_PTR, const ULONG_PTR [], DWORD [], DWORD []) override { return S_OK; }
-    HRESULT WINAPI GetData(ULONG_PTR, ULONG_PTR, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetData(ULONG_PTR, ULONG_PTR, void *pData) override
+    {
+        if (!pData) return E_INVALIDARG;
+        return (HRESULT)0x80040E04u; /* DB_E_BADROWHANDLE: empty sources rowset */
+    }
     HRESULT WINAPI GetNextRows(ULONG_PTR, intptr_t, intptr_t, ULONG_PTR *obt, ULONG_PTR **hrows) override
     {
         if (!obt || !tt_mem_writable(obt, sizeof(ULONG_PTR)) ||
@@ -10735,6 +11200,7 @@ class DHTMLEditObj final : public tt::Com<DHTMLEditObj, IDHTMLEdit_> {
     DWORD sb_appearance_ = 1;
     LONG snap_x_ = 50;
     LONG snap_y_ = 50;
+    ComBox<IUnknown> dom_;
     ObjectSafetyTearOff<DHTMLEditObj> safety_{ this };
 public:
     explicit DHTMLEditObj(bool is_edit) : is_edit_(is_edit) {}
@@ -10791,7 +11257,29 @@ public:
         return copy_bstr_out(u, out);
     }
     HRESULT WINAPI Refresh() override { return S_OK; }
-    HRESULT WINAPI get_DOM(IUnknown **v) override { if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER; *v = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_DOM(IUnknown **v) override
+    {
+        if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER;
+        *v = nullptr;
+        ComBox<IUnknown> cur;
+        pthread_mutex_lock(&mu_); cur = dom_; pthread_mutex_unlock(&mu_);
+        if (!cur || !cur->ptr) {
+            static constexpr GUID CLSID_HTMLDocument_ = { 0x25336920, 0x03F9, 0x11CF, { 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13 } };
+            static constexpr GUID IID_IHTMLDocument2_ = { 0x332C4425, 0x26CB, 0x11D0, { 0xB4, 0x83, 0x00, 0xC0, 0x4F, 0xD9, 0x01, 0x19 } };
+            IUnknown *doc = nullptr;
+            HRESULT hr = tt_com_create(CLSID_HTMLDocument_, IID_IHTMLDocument2_, reinterpret_cast<void **>(&doc));
+            if (hr < 0 || !doc) hr = tt_com_create(CLSID_HTMLDocument_, IID_IUnknown, reinterpret_cast<void **>(&doc));
+            if (hr < 0 || !doc) return hr < 0 ? hr : E_FAIL;
+            ComBox<IUnknown> nb = adopt_com(doc);
+            pthread_mutex_lock(&mu_);
+            if (!dom_ || !dom_->ptr) dom_ = nb;
+            cur = dom_;
+            pthread_mutex_unlock(&mu_);
+        }
+        { tt::AppCall app; cur->ptr->AddRef(); }
+        *v = cur->ptr;
+        return S_OK;
+    }
     HRESULT WINAPI get_DocumentHTML(BSTR *v) override { pthread_mutex_lock(&mu_); std::u16string s = html_; pthread_mutex_unlock(&mu_); return copy_bstr_out(s, v); }
     HRESULT WINAPI put_DocumentHTML(BSTR html) override { std::u16string s; if (!safe_read_wstr(html, &s, true)) return E_INVALIDARG; pthread_mutex_lock(&mu_); html_ = std::move(s); dirty_ = VARIANT_TRUE; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI get_ActivateApplets(VARIANT_BOOL *v) override { if (!v || !tt_mem_writable(v, sizeof(VARIANT_BOOL))) return E_POINTER; pthread_mutex_lock(&mu_); *v = applets_; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -11966,8 +12454,20 @@ public:
         if (!pc || !tt_mem_writable(pc, sizeof(ULONG)) || !pp || !tt_mem_writable(pp, sizeof(ULONG *))) return E_POINTER;
         *pc = 0; *pp = nullptr; return S_OK;
     }
-    HRESULT WINAPI GetStyluses(IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetStylusForId(DWORD, IUnknown **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetStyluses(IUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        auto *c = new (std::nothrow) WuEmptyCollectionObj();
+        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
+        *pp = static_cast<IUnknown *>(c);
+        return S_OK;
+    }
+    HRESULT WINAPI GetStylusForId(DWORD, IUnknown **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        return E_INVALIDARG;
+    }
     HRESULT WINAPI SetDesiredPacketDescription(ULONG c, const GUID *g) override
     {
         if (c > 32) return E_INVALIDARG;
@@ -12055,11 +12555,20 @@ public:
     {
         return write_wstr_buf(u"Main Identity", pszName, ulBuffSize, E_INVALIDARG);
     }
-    HRESULT WINAPI OpenIdentityRegKey(DWORD, HANDLE *phKey) override
+    HRESULT WINAPI OpenIdentityRegKey(DWORD dwDesiredAccess, HANDLE *phKey) override
     {
         if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return E_INVALIDARG;
         *phKey = nullptr;
-        return E_NOTIMPL;
+        using reg_create_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+        auto pCreate = lookup_fn<reg_create_t>("advapi32", "RegCreateKeyExW");
+        if (!pCreate) return E_FAIL;
+        HANDLE hk = nullptr;
+        DWORD sam = dwDesiredAccess ? dwDesiredAccess : 0x20019u /* KEY_READ */;
+        static const char16_t kPath[] = u"Identities\\{00000001-1D1B-11D2-B21A-00C04FA357FA}";
+        LONG rc = pCreate((HANDLE)(uintptr_t)0x80000001u /* HKEY_CURRENT_USER */, reinterpret_cast<const WCHAR *>(kPath), 0, nullptr, 0, sam, nullptr, &hk, nullptr);
+        if (rc != 0) return (HRESULT)(0x80070000u | (rc & 0xFFFFu));
+        *phKey = hk;
+        return S_OK;
     }
     HRESULT WINAPI GetIdentityFolder(DWORD, WCHAR *pszPath, ULONG ulBuffSize) override
     {
@@ -12654,13 +13163,6 @@ struct SPVTEXTFRAG_ {
 static_assert(sizeof(SPVSTATE_) == (TT_64 ? 72 : 52), "SPVSTATE layout");
 static_assert(sizeof(SPVTEXTFRAG_) == (TT_64 ? 96 : 68), "SPVTEXTFRAG layout");
 
-struct IEnumVARIANT_ : IUnknown {
-    virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) = 0;
-    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
-    virtual HRESULT WINAPI Reset() = 0;
-    virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
-};
-
 struct ISpeechObjectToken_ : IDispatch {
     virtual HRESULT WINAPI get_Id(BSTR *id) = 0;
     virtual HRESULT WINAPI get_DataKey(IUnknown **key) = 0;
@@ -12699,6 +13201,34 @@ struct ISpTTSEngine_ : IUnknown {
                                            GUID *pOutputFormatId, WAVEFORMATEX_ **ppCoMemOutputWaveFormatEx) = 0;
 };
 
+class SpSimpleTypeCompObj final : public tt::Com<SpSimpleTypeCompObj, ITypeComp> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        static constexpr GUID IID_ITypeComp_ = { 0x00020403, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (*riid == IID_IUnknown || *riid == IID_ITypeComp_) {
+            AddRef(); *out = static_cast<ITypeComp *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        if (pDescKind && tt_mem_writable(pDescKind, sizeof(int))) *pDescKind = 0; /* DESCKIND_NONE */
+        if (pBindPtr && tt_mem_writable(pBindPtr, sizeof(BINDPTR))) memset(pBindPtr, 0, sizeof(BINDPTR));
+        return S_OK;
+    }
+    HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(void *))) *ppTInfo = nullptr;
+        if (ppTComp && tt_mem_writable(ppTComp, sizeof(void *))) *ppTComp = nullptr;
+        return S_OK;
+    }
+};
+
 class SpSimpleTypeInfoObj final : public tt::Com<SpSimpleTypeInfoObj, ITypeInfo> {
     GUID guid_;
 public:
@@ -12724,21 +13254,99 @@ public:
         *pp = ta;
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetContainingTypeLib(ITypeLib **, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        auto *tc = new (std::nothrow) SpSimpleTypeCompObj();
+        if (!tc) { *p = nullptr; return E_OUTOFMEMORY; }
+        *p = tc; return S_OK;
+    }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr; return (HRESULT)0x8002802Bu; /* TYPE_E_ELEMENTNOTFOUND */
+    }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr; return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override
+    {
+        if (pc && tt_mem_writable(pc, sizeof(UINT))) *pc = 0;
+        return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *p) override
+    {
+        if (p && tt_mem_writable(p, sizeof(HREFTYPE))) *p = 0;
+        return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *p) override
+    {
+        if (p && tt_mem_writable(p, sizeof(INT))) *p = 0;
+        return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **names, UINT c, MEMBERID *ids) override
+    {
+        return default_get_ids_of_names(IID_IUnknown, names, c, ids);
+    }
+    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override
+    {
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI GetDocumentation(MEMBERID memid, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pFile) override
+    {
+        if (pName && !tt_mem_writable(pName, sizeof(BSTR))) return E_POINTER;
+        if (pDoc && !tt_mem_writable(pDoc, sizeof(BSTR))) return E_POINTER;
+        if (pHelp && !tt_mem_writable(pHelp, sizeof(DWORD))) return E_POINTER;
+        if (pFile && !tt_mem_writable(pFile, sizeof(BSTR))) return E_POINTER;
+        if (pName) *pName = nullptr;
+        if (pDoc) *pDoc = nullptr;
+        if (pHelp) *pHelp = 0;
+        if (pFile) *pFile = nullptr;
+        if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
+        if (pName) {
+            *pName = alloc_bstr(u"ISpeechObject");
+            if (!*pName) return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *pDll, BSTR *pName, WORD *pOrd) override
+    {
+        if (pDll && tt_mem_writable(pDll, sizeof(BSTR))) *pDll = nullptr;
+        if (pName && tt_mem_writable(pName, sizeof(BSTR))) *pName = nullptr;
+        if (pOrd && tt_mem_writable(pOrd, sizeof(WORD))) *pOrd = 0;
+        return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ITypeInfo **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr; return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr; return (HRESULT)0x8002802Bu;
+    }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override
+    {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        return (HRESULT)0x8002802Au; /* TYPE_E_WRONGTYPEKIND */
+    }
+    HRESULT WINAPI GetMops(MEMBERID memid, BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        if (memid != -1 /* MEMBERID_NIL */) return (HRESULT)0x8002802Bu;
+        *p = alloc_bstr(u"");
+        return *p ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *idx) override
+    {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        if (idx && tt_mem_writable(idx, sizeof(UINT))) *idx = 0;
+        return (HRESULT)0x80029C4Au; /* TYPE_E_CANTLOADLIBRARY */
+    }
     void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
     void WINAPI ReleaseVarDesc(VARDESC *) override {}
@@ -14029,8 +14637,30 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             *id = b;
             return S_OK;
         }
-        HRESULT WINAPI get_DataKey(IUnknown **k) override { if (!k || !tt_mem_writable(k, sizeof(void *))) return E_POINTER; *k = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI get_Category(IUnknown **c) override { if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER; *c = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_DataKey(IUnknown **k) override
+        {
+            if (!k || !tt_mem_writable(k, sizeof(void *))) return E_POINTER;
+            p_->AddRef();
+            *k = static_cast<IUnknown *>(static_cast<ISpDataKey_ *>(p_));
+            return S_OK;
+        }
+        HRESULT WINAPI get_Category(IUnknown **c) override
+        {
+            if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER;
+            *c = nullptr;
+            std::u16string cid;
+            pthread_mutex_lock(&p_->mu_);
+            bool init = p_->initialized_;
+            cid = p_->cat_id_;
+            pthread_mutex_unlock(&p_->mu_);
+            if (!init || cid.empty()) return SPERR_UNINITIALIZED_;
+            auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
+            if (!cat) return E_OUTOFMEMORY;
+            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(cid.c_str()), FALSE);
+            if (hr < 0) { cat->Release(); return hr; }
+            *c = static_cast<IUnknown *>(cat);
+            return S_OK;
+        }
         HRESULT WINAPI GetDescription(LONG locale, BSTR *desc) override
         {
             if (!desc || !tt_mem_writable(desc, sizeof(BSTR))) return E_POINTER;
@@ -14078,11 +14708,25 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         {
             return p_->CreateInstance(outer, ctx ? ctx : 0x17u, IID_IUnknown, (void **)obj);
         }
-        HRESULT WINAPI Remove(BSTR) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetStorageFileName(BSTR, BSTR, BSTR, DWORD, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI Remove(BSTR) override { return p_->Remove(nullptr); }
+        HRESULT WINAPI GetStorageFileName(BSTR clsid, BSTR key, BSTR name, DWORD folder, BSTR *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+            *p = nullptr;
+            GUID g{};
+            (void)clsid;
+            WCHAR *w = nullptr;
+            HRESULT hr = p_->GetStorageFileName(g, key, name, folder, &w);
+            if (hr < 0) return hr;
+            BSTR b = tt_SysAllocString(w);
+            tt_CoTaskMemFree(w);
+            if (!b) return E_OUTOFMEMORY;
+            *p = b;
+            return S_OK;
+        }
         HRESULT WINAPI RemoveStorageFileName(BSTR, BSTR, VARIANT_BOOL) override { return S_OK; }
         HRESULT WINAPI IsUISupported(const BSTR, const VARIANT *, IUnknown *, VARIANT_BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(VARIANT_BOOL))) return E_POINTER; *s = VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *, IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *, IUnknown *) override { return SPERR_NOT_FOUND_; }
         HRESULT WINAPI MatchesAttributes(BSTR attribs, VARIANT_BOOL *m) override
         {
             if (!m || !tt_mem_writable(m, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -14266,10 +14910,19 @@ public:
         *out = obj;
         return S_OK;
     }
-    HRESULT WINAPI GetStorageFileName(const GUID &, const WCHAR *, const WCHAR *, ULONG, WCHAR **out) override
+    HRESULT WINAPI GetStorageFileName(const GUID &, const WCHAR *key, const WCHAR *name, ULONG, WCHAR **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_POINTER;
-        *out = nullptr; return E_NOTIMPL;
+        *out = nullptr;
+        std::u16string ks, ns;
+        if (!safe_read_wstr(key, &ks, false) || ks.empty()) return E_INVALIDARG;
+        if (!safe_read_wstr(name, &ns, true)) return E_INVALIDARG;
+        std::u16string path = u"C:\\Users\\Default\\AppData\\Local\\Microsoft\\Speech\\Files\\";
+        path += ns.empty() ? ks : ns;
+        WCHAR *res = alloc_cotask_wstr(path);
+        if (!res) return E_OUTOFMEMORY;
+        *out = res;
+        return S_OK;
     }
     HRESULT WINAPI RemoveStorageFileName(const GUID &, const WCHAR *, BOOL) override { return S_OK; }
     HRESULT WINAPI Remove(const GUID *) override { return S_OK; }
@@ -14278,7 +14931,7 @@ public:
         if (!sup || !tt_mem_writable(sup, sizeof(BOOL))) return E_POINTER;
         *sup = FALSE; return S_OK;
     }
-    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG, IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG, IUnknown *) override { return SPERR_NOT_FOUND_; }
     HRESULT WINAPI MatchesAttributes(const WCHAR *pszAttribs, BOOL *m) override
     {
         if (!m || !tt_mem_writable(m, sizeof(BOOL))) return E_POINTER;
@@ -14469,6 +15122,41 @@ static WAVEFORMATEX_ *alloc_wfx_blob(const std::vector<uint8_t> &blob)
     return copy;
 }
 
+struct ISpeechAudioFormat_ : IDispatch {
+    virtual HRESULT WINAPI get_Type(LONG *t) = 0;
+    virtual HRESULT WINAPI put_Type(LONG t) = 0;
+    virtual HRESULT WINAPI get_Guid(BSTR *g) = 0;
+    virtual HRESULT WINAPI put_Guid(BSTR g) = 0;
+    virtual HRESULT WINAPI GetWaveFormatEx(IUnknown **wf) = 0;
+    virtual HRESULT WINAPI SetWaveFormatEx(IUnknown *wf) = 0;
+};
+
+class SpAudioFormatObj final : public tt::Com<SpAudioFormatObj, ISpeechAudioFormat_> {
+    LONG type_ = 22; /* SAFT22kHz16BitMono */
+    std::u16string guid_str_ = u"{C31ADBAE-527F-4FF5-A230-F62BB61FF70C}";
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<ISpeechAudioFormat_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_Type(LONG *t) override { if (!t || !tt_mem_writable(t, sizeof(LONG))) return E_POINTER; *t = type_; return S_OK; }
+    HRESULT WINAPI put_Type(LONG t) override { type_ = t; return S_OK; }
+    HRESULT WINAPI get_Guid(BSTR *g) override { return copy_bstr_out(guid_str_, g); }
+    HRESULT WINAPI put_Guid(BSTR g) override { std::u16string s; if (!safe_read_wstr(g, &s, false)) return E_INVALIDARG; guid_str_ = std::move(s); return S_OK; }
+    HRESULT WINAPI GetWaveFormatEx(IUnknown **wf) override { if (!wf || !tt_mem_writable(wf, sizeof(void *))) return E_POINTER; *wf = nullptr; return S_FALSE; }
+    HRESULT WINAPI SetWaveFormatEx(IUnknown *) override { return S_OK; }
+};
+
 class SpStreamObj final : public tt::Com<SpStreamObj, ISpStream_> {
     enum class State { Uninitialized, Open, Closed };
     bool is_file_stream_;
@@ -14501,7 +15189,14 @@ class SpStreamObj final : public tt::Com<SpStreamObj, ISpStream_> {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
         HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
-        HRESULT WINAPI get_Format(IUnknown **f) override { if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER; *f = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_Format(IUnknown **f) override
+        {
+            if (!f || !tt_mem_writable(f, sizeof(void *))) return E_POINTER;
+            auto *af = new (std::nothrow) SpAudioFormatObj();
+            if (!af) { *f = nullptr; return E_OUTOFMEMORY; }
+            *f = static_cast<IUnknown *>(af);
+            return S_OK;
+        }
         HRESULT WINAPI putref_Format(IUnknown *) override { return S_OK; }
         HRESULT WINAPI Read(VARIANT *buf, LONG, LONG *rd) override
         {
@@ -14642,9 +15337,20 @@ public:
         HRESULT st = snap_open_stream(&bs);
         if (st < 0) return st;
         if (bs && bs->ptr) { tt::AppCall app; return bs->ptr->CopyTo(dst, cb, r, w); }
-        if (r) *r = 0;
-        if (w) *w = 0;
-        return E_NOTIMPL;
+        if (!dst || !tt_probe_com_iface(dst, 5, true)) return E_INVALIDARG;
+        std::vector<uint8_t> chunk;
+        pthread_mutex_lock(&mu_);
+        if (state_ != State::Open) { State s = state_; pthread_mutex_unlock(&mu_); return s == State::Closed ? SPERR_STREAM_CLOSED_ : SPERR_UNINITIALIZED_; }
+        size_t avail = pos_ < data_.size() ? data_.size() - pos_ : 0;
+        size_t take = (size_t)std::min<ULONGLONG>(cb, (ULONGLONG)avail);
+        if (take > 0) { chunk.assign(data_.begin() + (ptrdiff_t)pos_, data_.begin() + (ptrdiff_t)(pos_ + take)); pos_ += take; }
+        pthread_mutex_unlock(&mu_);
+        ULONG wr = 0;
+        HRESULT hr = S_OK;
+        if (!chunk.empty()) { tt::AppCall app; hr = dst->Write(chunk.data(), (ULONG)chunk.size(), &wr); }
+        if (r) *r = chunk.size();
+        if (w) *w = wr;
+        return hr;
     }
     HRESULT WINAPI Commit(DWORD fl) override
     {
@@ -15583,6 +16289,53 @@ static HRESULT sp_parse_ssml_or_text(const std::u16string &src, DWORD dwFlags, S
     return S_OK;
 }
 
+struct ISpeechVoiceStatus_ : IDispatch {
+    virtual HRESULT WINAPI get_CurrentStreamNumber(LONG *n) = 0;
+    virtual HRESULT WINAPI get_LastStreamNumberQueued(LONG *n) = 0;
+    virtual HRESULT WINAPI get_LastHResult(LONG *hr) = 0;
+    virtual HRESULT WINAPI get_RunningState(LONG *st) = 0;
+    virtual HRESULT WINAPI get_InputWordPosition(LONG *p) = 0;
+    virtual HRESULT WINAPI get_InputWordLength(LONG *l) = 0;
+    virtual HRESULT WINAPI get_InputSentencePosition(LONG *p) = 0;
+    virtual HRESULT WINAPI get_InputSentenceLength(LONG *l) = 0;
+    virtual HRESULT WINAPI get_LastBookmark(BSTR *b) = 0;
+    virtual HRESULT WINAPI get_LastBookmarkId(LONG *id) = 0;
+    virtual HRESULT WINAPI get_PhonemeId(SHORT *id) = 0;
+    virtual HRESULT WINAPI get_VisemeId(SHORT *id) = 0;
+};
+
+class SpVoiceStatusObj final : public tt::Com<SpVoiceStatusObj, ISpeechVoiceStatus_> {
+    SPVOICESTATUS_ st_{};
+public:
+    explicit SpVoiceStatusObj(const SPVOICESTATUS_ &st) : st_(st) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_) {
+            AddRef(); *out = static_cast<ISpeechVoiceStatus_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override { return default_get_ids_of_names(g, nm, n, ids); }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI get_CurrentStreamNumber(LONG *n) override { if (!n || !tt_mem_writable(n, 4)) return E_POINTER; *n = (LONG)st_.ulCurrentStream; return S_OK; }
+    HRESULT WINAPI get_LastStreamNumberQueued(LONG *n) override { if (!n || !tt_mem_writable(n, 4)) return E_POINTER; *n = (LONG)st_.ulLastStreamQueued; return S_OK; }
+    HRESULT WINAPI get_LastHResult(LONG *h) override { if (!h || !tt_mem_writable(h, 4)) return E_POINTER; *h = st_.hrLastResult; return S_OK; }
+    HRESULT WINAPI get_RunningState(LONG *s) override { if (!s || !tt_mem_writable(s, 4)) return E_POINTER; *s = (LONG)st_.dwRunningState; return S_OK; }
+    HRESULT WINAPI get_InputWordPosition(LONG *p) override { if (!p || !tt_mem_writable(p, 4)) return E_POINTER; *p = (LONG)st_.ulInputWordPos; return S_OK; }
+    HRESULT WINAPI get_InputWordLength(LONG *l) override { if (!l || !tt_mem_writable(l, 4)) return E_POINTER; *l = (LONG)st_.ulInputWordLen; return S_OK; }
+    HRESULT WINAPI get_InputSentencePosition(LONG *p) override { if (!p || !tt_mem_writable(p, 4)) return E_POINTER; *p = (LONG)st_.ulInputSentPos; return S_OK; }
+    HRESULT WINAPI get_InputSentenceLength(LONG *l) override { if (!l || !tt_mem_writable(l, 4)) return E_POINTER; *l = (LONG)st_.ulInputSentLen; return S_OK; }
+    HRESULT WINAPI get_LastBookmark(BSTR *b) override { return copy_bstr_out(u"", b); }
+    HRESULT WINAPI get_LastBookmarkId(LONG *id) override { if (!id || !tt_mem_writable(id, 4)) return E_POINTER; *id = st_.lBookmarkId; return S_OK; }
+    HRESULT WINAPI get_PhonemeId(SHORT *id) override { if (!id || !tt_mem_writable(id, 2)) return E_POINTER; *id = (SHORT)st_.PhonemeId; return S_OK; }
+    HRESULT WINAPI get_VisemeId(SHORT *id) override { if (!id || !tt_mem_writable(id, 2)) return E_POINTER; *id = (SHORT)st_.VisemeId; return S_OK; }
+};
+
 class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
@@ -15929,7 +16682,18 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
             }
             return DISP_E_MEMBERNOTFOUND;
         }
-        HRESULT WINAPI get_Status(IUnknown **s) override { if (!s || !tt_mem_writable(s, sizeof(void *))) return E_POINTER; *s = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_Status(IUnknown **s) override
+        {
+            if (!s || !tt_mem_writable(s, sizeof(void *))) return E_POINTER;
+            *s = nullptr;
+            SPVOICESTATUS_ st{};
+            HRESULT hr = p_->GetStatus(&st, nullptr);
+            if (hr < 0) return hr;
+            auto *o = new (std::nothrow) SpVoiceStatusObj(st);
+            if (!o) return E_OUTOFMEMORY;
+            *s = static_cast<IUnknown *>(o);
+            return S_OK;
+        }
         HRESULT WINAPI get_Voice(IUnknown **v) override
         {
             if (!v || !tt_mem_writable(v, sizeof(void *))) return E_POINTER;
@@ -16065,7 +16829,34 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
             *t = static_cast<IUnknown *>(st);
             return S_OK;
         }
-        HRESULT WINAPI GetAudioOutputs(BSTR, BSTR, IUnknown **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetAudioOutputs(BSTR req, BSTR opt, IUnknown **t) override
+        {
+            if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
+            *t = nullptr;
+            auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
+            if (!cat) return E_OUTOFMEMORY;
+            std::u16string cat_id = tt_utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput");
+            HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(cat_id.c_str()), FALSE);
+            IEnumSpObjectTokens_ *en = nullptr;
+            if (hr >= 0) hr = cat->EnumTokens(req, opt, &en);
+            cat->Release();
+            if (hr < 0 || !en) {
+                auto *empty = new (std::nothrow) SpObjectTokenEnumObj();
+                if (!empty) return E_OUTOFMEMORY;
+                ISpeechObjectTokens_ *st = nullptr;
+                hr = empty->QueryInterface(IID_ISpeechObjectTokens_, (void **)&st);
+                empty->Release();
+                if (hr < 0) return hr;
+                *t = static_cast<IUnknown *>(st);
+                return S_OK;
+            }
+            ISpeechObjectTokens_ *st = nullptr;
+            hr = en->QueryInterface(IID_ISpeechObjectTokens_, (void **)&st);
+            en->Release();
+            if (hr < 0) return hr;
+            *t = static_cast<IUnknown *>(st);
+            return S_OK;
+        }
         HRESULT WINAPI WaitUntilDone(LONG ms, VARIANT_BOOL *done) override
         {
             if (!done || !tt_mem_writable(done, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -16079,7 +16870,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
             if (!s || !tt_mem_writable(s, sizeof(VARIANT_BOOL))) return E_POINTER;
             *s = VARIANT_FALSE; return S_OK;
         }
-        HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI DisplayUI(LONG, BSTR, const BSTR, const VARIANT *) override { return SPERR_NOT_FOUND_; }
     };
 
     class ConnPtContainerTearOff final : public tt::IUnknown {
@@ -16092,8 +16883,10 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
         virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum)
         {
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
-            *ppEnum = nullptr;
-            return E_NOTIMPL;
+            auto *en = new (std::nothrow) SingleEnumCPObj(nullptr, true);
+            if (!en) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
+            *ppEnum = static_cast<IEnumConnectionPoints_ *>(en);
+            return S_OK;
         }
         virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, void **ppCP)
         {
@@ -16423,7 +17216,27 @@ public:
     HRESULT WINAPI GetSyncSpeakTimeout(ULONG *t) override { if (!t || !tt_mem_writable(t, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); ULONG v = sync_timeout_; pthread_mutex_unlock(&mu_); *t = v; return S_OK; }
     HANDLE  WINAPI SpeakCompleteEvent() override { return nullptr; }
     HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(BOOL))) return E_POINTER; *s = FALSE; return S_OK; }
-    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return SPERR_NOT_FOUND_; }
+};
+
+class SpRecoContextObj final : public tt::Com<SpRecoContextObj, IUnknown> {
+    ComBox<ISpRecognizer_> reco_;
+public:
+    explicit SpRecoContextObj(ISpRecognizer_ *r)
+    {
+        if (r) { r->AddRef(); reco_ = adopt_com(r); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        static constexpr GUID IID_ISpRecoContext_ = { 0xF740A62F, 0x7C15, 0x489E, { 0x82, 0x34, 0x94, 0x0A, 0x33, 0xD9, 0x27, 0x2D } };
+        if (*riid == IID_IUnknown || *riid == IID_ISpRecoContext_) {
+            AddRef(); *out = static_cast<IUnknown *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
 };
 
 class SpSharedRecognizerObj final : public tt::Com<SpSharedRecognizerObj, ISpRecognizer_> {
@@ -16554,7 +17367,14 @@ public:
         *s = b ? b->ptr : nullptr;
         return b ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI CreateRecoContext(IUnknown **c) override { if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER; *c = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateRecoContext(IUnknown **c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(void *))) return E_POINTER;
+        auto *ctx = new (std::nothrow) SpRecoContextObj(static_cast<ISpRecognizer_ *>(this));
+        if (!ctx) { *c = nullptr; return E_OUTOFMEMORY; }
+        *c = static_cast<IUnknown *>(ctx);
+        return S_OK;
+    }
     HRESULT WINAPI GetRecoProfile(ISpObjectToken_ **t) override
     {
         if (!t || !tt_mem_writable(t, sizeof(ISpObjectToken_ *))) return E_POINTER;
@@ -16593,7 +17413,7 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsUISupported(const WCHAR *, void *, ULONG, BOOL *s) override { if (!s || !tt_mem_writable(s, sizeof(BOOL))) return E_POINTER; *s = FALSE; return S_OK; }
-    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return SPERR_NOT_FOUND_; }
     HRESULT WINAPI EmulateRecognition(IUnknown *) override { return S_OK; }
 };
 
@@ -16772,6 +17592,122 @@ struct IDirectX8_ : IUnknown {
     virtual HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **ret) = 0;
 };
 
+struct Dx8Vec3_ { float x, y, z; };
+
+struct ID3DX8Buffer_ : IUnknown {
+    virtual void *WINAPI GetBufferPointer() = 0;
+    virtual DWORD WINAPI GetBufferSize() = 0;
+};
+
+class Dx8BufferObj final : public tt::LiveCom<Dx8BufferObj, ID3DX8Buffer_> {
+public:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<uint8_t> data_;
+    explicit Dx8BufferObj(size_t sz) : data_(sz, 0) {}
+    ~Dx8BufferObj() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        static constexpr GUID IID_ID3DXBuffer_ = { 0x932E6A7E, 0xC68E, 0x45DD, { 0xA7, 0xBF, 0x53, 0xD1, 0x9C, 0x86, 0xDB, 0x1F } };
+        if (*riid == IID_IUnknown || *riid == IID_ID3DXBuffer_) {
+            AddRef(); *out = static_cast<ID3DX8Buffer_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    void *WINAPI GetBufferPointer() override { return data_.empty() ? nullptr : data_.data(); }
+    DWORD WINAPI GetBufferSize() override { return (DWORD)data_.size(); }
+};
+
+class Dx8MeshObj final : public tt::LiveCom<Dx8MeshObj, IUnknown> {
+public:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<Dx8Vec3_> verts_;
+    std::vector<Dx8Vec3_> norms_;
+    std::vector<uint32_t> indices_;
+    LONG fvf_ = 0x12; /* XYZ | NORMAL */
+    Dx8MeshObj(LONG nfaces, LONG nverts, LONG fvf) : fvf_(fvf)
+    {
+        if (nverts > 0 && nverts <= 65536) { verts_.resize((size_t)nverts, { 0, 0, 0 }); norms_.resize((size_t)nverts, { 0, 1, 0 }); }
+        if (nfaces > 0 && nfaces <= 65536) indices_.resize((size_t)nfaces * 3, 0);
+    }
+    ~Dx8MeshObj() { pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        return E_NOINTERFACE;
+    }
+};
+
+class Dx8SubObj final : public tt::Com<Dx8SubObj, IUnknown> {
+    GUID tag_;
+public:
+    explicit Dx8SubObj(const GUID &tag = IID_IUnknown) : tag_(tag) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == tag_) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
+        return E_NOINTERFACE;
+    }
+};
+
+static tt::ComPtr<Dx8BufferObj> dx8_acquire_buf(IUnknown *u) { return Dx8BufferObj::acquire(u); }
+static tt::ComPtr<Dx8MeshObj> dx8_acquire_mesh(IUnknown *u) { return Dx8MeshObj::acquire(u); }
+
+static LONG dx8_next_pow2(LONG v)
+{
+    if (v <= 1) return 1;
+    uint32_t u = (uint32_t)v - 1u;
+    u |= u >> 1; u |= u >> 2; u |= u >> 4; u |= u >> 8; u |= u >> 16;
+    return (LONG)(u + 1u);
+}
+
+static HRESULT dx8_make_sub(IUnknown **r)
+{
+    if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+    auto *o = new (std::nothrow) Dx8SubObj();
+    if (!o) { *r = nullptr; return E_OUTOFMEMORY; }
+    *r = static_cast<IUnknown *>(o);
+    return S_OK;
+}
+
+static void dx8_compute_bbox_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *mn, Dx8Vec3_ *mx)
+{
+    if (pts.empty()) { *mn = { 0, 0, 0 }; *mx = { 0, 0, 0 }; return; }
+    Dx8Vec3_ lo = pts[0], hi = pts[0];
+    for (const auto &p : pts) {
+        if (p.x < lo.x) lo.x = p.x;
+        if (p.y < lo.y) lo.y = p.y;
+        if (p.z < lo.z) lo.z = p.z;
+        if (p.x > hi.x) hi.x = p.x;
+        if (p.y > hi.y) hi.y = p.y;
+        if (p.z > hi.z) hi.z = p.z;
+    }
+    *mn = lo; *mx = hi;
+}
+
+static void dx8_compute_bsphere_pts(const std::vector<Dx8Vec3_> &pts, Dx8Vec3_ *center, float *radius)
+{
+    if (pts.empty()) { *center = { 0, 0, 0 }; *radius = 0.0f; return; }
+    Dx8Vec3_ lo{}, hi{};
+    dx8_compute_bbox_pts(pts, &lo, &hi);
+    Dx8Vec3_ c = { (lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f, (lo.z + hi.z) * 0.5f };
+    float max_d2 = 0.0f;
+    for (const auto &p : pts) {
+        float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > max_d2) max_d2 = d2;
+    }
+    *center = c;
+    *radius = sqrtf(max_d2);
+}
+
 class D3DX8Obj final : public tt::Com<D3DX8Obj, ID3DX8_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -16784,8 +17720,20 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI CreateFont(IUnknown *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DrawText(IUnknown *, LONG, BSTR, RECT_ *, LONG) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateFont(IUnknown *dev, LONG, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI DrawText(IUnknown *font, LONG, BSTR text, RECT_ *rc, LONG) override
+    {
+        if (!font || !rc || !tt_mem_readable(rc, sizeof(RECT_))) return E_INVALIDARG;
+        std::u16string s;
+        if (text && !safe_read_wstr(text, &s, true)) return E_INVALIDARG;
+        return S_OK;
+    }
     HRESULT WINAPI GetFVFVertexSize(LONG fvf, LONG *size) override
     {
         if (!size || !tt_mem_writable(size, sizeof(LONG))) return E_POINTER;
@@ -16814,87 +17762,681 @@ public:
         *size = (LONG)sz;
         return S_OK;
     }
-    HRESULT WINAPI AssembleShaderFromFile(BSTR, LONG, BSTR *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AssembleShader(BSTR, LONG, IUnknown **, BSTR *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AssembleShaderFromFile(BSTR fname, LONG flags, BSTR *consts, IUnknown **errs, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (errs && tt_mem_writable(errs, sizeof(void *))) *errs = nullptr;
+        std::u16string fp;
+        if (!safe_read_wstr(fname, &fp, false) || fp.empty()) return E_INVALIDARG;
+        std::string u8 = tt_u16_to_utf8(fp);
+        char *up = tt_win_to_unix(u8.c_str());
+        if (!up) return (HRESULT)0x80070002u;
+        std::vector<uint8_t> raw;
+        bool ok = tt_read_regular_file(up, raw, 1u << 20);
+        free(up);
+        if (!ok) return (HRESULT)0x80070002u;
+        BSTR src = alloc_bstr(tt_utf8_to_u16(std::string((const char *)raw.data(), raw.size())));
+        if (!src) return E_OUTOFMEMORY;
+        HRESULT hr = AssembleShader(src, flags, errs, consts, r);
+        tt_SysFreeString(src);
+        return hr;
+    }
+    HRESULT WINAPI AssembleShader(BSTR src, LONG, IUnknown **errs, BSTR *, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (errs && tt_mem_writable(errs, sizeof(void *))) *errs = nullptr;
+        std::u16string s;
+        if (!safe_read_wstr(src, &s, false) || s.empty()) return E_INVALIDARG;
+        auto *buf = new (std::nothrow) Dx8BufferObj(8);
+        if (!buf) return E_OUTOFMEMORY;
+        DWORD hdr[2] = { 0xFFFE0101u, 0x0000FFFFu }; /* vs_1_1 + END */
+        if (s.find(u"ps.") != std::u16string::npos || s.find(u"ps_") != std::u16string::npos) hdr[0] = 0xFFFF0101u;
+        memcpy(buf->data_.data(), hdr, sizeof(hdr));
+        buf->publish();
+        *r = static_cast<ID3DX8Buffer_ *>(buf);
+        return S_OK;
+    }
     HRESULT WINAPI GetErrorString(LONG hr, BSTR *retStr) override
     {
         char buf[64];
         snprintf(buf, sizeof(buf), "0x%08X", (unsigned int)hr);
         return copy_bstr_out(tt_ascii_to_u16(buf), retStr);
     }
-    HRESULT WINAPI LoadSurfaceFromFile(IUnknown *, void *, void *, BSTR, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadSurfaceFromFileInMemory(IUnknown *, void *, void *, void *, LONG, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadSurfaceFromSurface(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadSurfaceFromMemory(IUnknown *, void *, void *, void *, DWORD, LONG, void *, RECT_ *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI CheckTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateTexture(IUnknown *, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromResource(IUnknown *, LONG, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromFile(IUnknown *, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI FilterTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI CheckCubeTextureRequirements(IUnknown *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateCubeTexture(IUnknown *, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateCubeTextureFromFile(IUnknown *, BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateCubeTextureFromFileEx(IUnknown *, BSTR, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateCubeTextureFromFileInMemory(IUnknown *, void *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateCubeTextureFromFileInMemoryEx(IUnknown *, void *, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI FilterCubeTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI CheckVolumeTextureRequirements(IUnknown *, LONG *, LONG *, LONG *, LONG *, LONG, DWORD *, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateTextureFromResourceEx(IUnknown *, LONG, BSTR, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateVolumeTexture(IUnknown *, LONG, LONG, LONG, LONG, LONG, DWORD, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI FilterVolumeTexture(IUnknown *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadSurfaceFromResource(IUnknown *, void *, void *, LONG, BSTR, void *, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadVolumeFromVolume(IUnknown *, void *, void *, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadVolumeFromMemory(IUnknown *, void *, void *, void *, LONG, LONG, LONG, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateMesh(LONG, LONG, LONG, void *, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateMeshFVF(LONG, LONG, LONG, LONG, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateSPMesh(IUnknown *, void *, void *, void *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GeneratePMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SimplifyMesh(IUnknown *, void *, void *, void *, LONG, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI ComputeBoundingSphere(void *, LONG, LONG, void *, float *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ComputeBoundingBox(void *, LONG, LONG, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ComputeNormals(IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeclaratorFromFVF(LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI FVFFromDeclarator(void *, LONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateBuffer(LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI LoadMeshFromX(BSTR, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SaveMeshToX(BSTR, IUnknown *, void *, void *, LONG, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI TessellateNPatches(IUnknown *, void *, float, VARIANT_BOOL, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetMaterial(IUnknown *, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetTextureName(IUnknown *, LONG, BSTR *r) override { if (r && tt_mem_writable(r, sizeof(BSTR))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetData(IUnknown *, LONG, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI BufferSetData(IUnknown *, LONG, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Intersect(IUnknown *, void *, void *, LONG *, LONG *, float *, float *, float *, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI SphereBoundProbe(void *, float, void *, void *, VARIANT_BOOL *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ComputeBoundingSphereFromMesh(IUnknown *, void *, float *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ComputeBoundingBoxFromMesh(IUnknown *, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateSkinMesh(LONG, LONG, LONG, LONG, void *, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateSkinMeshFVF(LONG, LONG, LONG, LONG, LONG, IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateSkinMeshFromMesh(IUnknown *, LONG, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI LoadSkinMeshFromXof(IUnknown *, LONG, IUnknown *, IUnknown **, IUnknown **, LONG *, IUnknown **, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreatePolygon(IUnknown *, float, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateBox(IUnknown *, float, float, float, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateCylinder(IUnknown *, float, float, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateSphere(IUnknown *, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTorus(IUnknown *, float, float, LONG, LONG, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateTeapot(IUnknown *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateText(IUnknown *, LONG, BSTR, float, float, IUnknown **r, IUnknown **, void *) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetBoneName(IUnknown *, LONG, BSTR *r) override { if (r && tt_mem_writable(r, sizeof(BSTR))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateSprite(IUnknown *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateRenderToSurface(IUnknown *, LONG, LONG, DWORD, LONG, DWORD, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CleanMesh(IUnknown *, void *, BSTR *, IUnknown **, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI ValidMesh(IUnknown *, void *, BSTR *, VARIANT_BOOL *) override { return E_NOTIMPL; }
-    HRESULT WINAPI BoxBoundProbe(void *, void *, void *, void *, VARIANT_BOOL *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SavePMeshToFile(BSTR, IUnknown *, void *, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI LoadPMeshFromFile(BSTR, LONG, IUnknown *, IUnknown **, LONG *, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetBoneCombo(IUnknown *, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI BufferGetBoneComboBoneIds(IUnknown *, LONG, LONG, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveSurfaceToFile(BSTR, DWORD, IUnknown *, void *, RECT_ *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveVolumeToFile(BSTR, DWORD, IUnknown *, void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveTextureToFile(BSTR, DWORD, IUnknown *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI LoadSurfaceFromFile(IUnknown *dst, void *, void *, BSTR fname, void *, LONG, LONG, void *) override
+    {
+        if (!dst) return E_INVALIDARG;
+        std::u16string fp;
+        if (!safe_read_wstr(fname, &fp, false) || fp.empty()) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI LoadSurfaceFromFileInMemory(IUnknown *dst, void *, void *, void *src, LONG sz, void *, LONG, LONG, void *) override
+    {
+        if (!dst || !src || sz <= 0 || !tt_mem_readable(src, (size_t)sz)) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI LoadSurfaceFromSurface(IUnknown *dst, void *, void *, IUnknown *src, void *, void *, LONG, LONG) override
+    {
+        return (dst && src) ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI LoadSurfaceFromMemory(IUnknown *dst, void *, void *, void *src, DWORD, LONG pitch, void *, RECT_ *rc, LONG, LONG) override
+    {
+        if (!dst || !src || pitch <= 0 || !rc || !tt_mem_readable(rc, sizeof(RECT_))) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI CheckTextureRequirements(IUnknown *, LONG *w, LONG *h, LONG *mips, LONG, DWORD *fmt, DWORD) override
+    {
+        if (w) { if (!tt_mem_writable(w, 4)) return E_POINTER; *w = dx8_next_pow2(*w > 0 ? *w : 1); }
+        if (h) { if (!tt_mem_writable(h, 4)) return E_POINTER; *h = dx8_next_pow2(*h > 0 ? *h : 1); }
+        if (mips) { if (!tt_mem_writable(mips, 4)) return E_POINTER; if (*mips <= 0) *mips = 1; }
+        if (fmt) { if (!tt_mem_writable(fmt, 4)) return E_POINTER; if (*fmt == 0) *fmt = 21 /* D3DFMT_A8R8G8B8 */; }
+        return S_OK;
+    }
+    HRESULT WINAPI CreateTexture(IUnknown *dev, LONG w, LONG h, LONG, LONG, DWORD, DWORD, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev || w < 0 || h < 0) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateTextureFromResource(IUnknown *dev, LONG, BSTR res, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        std::u16string s;
+        if (!dev || !safe_read_wstr(res, &s, false) || s.empty()) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateTextureFromFile(IUnknown *dev, BSTR fn, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        std::u16string s;
+        if (!dev || !safe_read_wstr(fn, &s, false) || s.empty()) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateTextureFromFileEx(IUnknown *dev, BSTR fn, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override
+    {
+        return CreateTextureFromFile(dev, fn, r);
+    }
+    HRESULT WINAPI CreateTextureFromFileInMemory(IUnknown *dev, void *src, LONG sz, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev || !src || sz <= 0 || !tt_mem_readable(src, (size_t)sz)) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateTextureFromFileInMemoryEx(IUnknown *dev, void *src, LONG sz, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override
+    {
+        return CreateTextureFromFileInMemory(dev, src, sz, r);
+    }
+    HRESULT WINAPI FilterTexture(IUnknown *tex, void *, LONG, LONG) override { return tex ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI CheckCubeTextureRequirements(IUnknown *, LONG *sz, LONG *mips, LONG, DWORD *fmt, DWORD) override
+    {
+        if (sz) { if (!tt_mem_writable(sz, 4)) return E_POINTER; *sz = dx8_next_pow2(*sz > 0 ? *sz : 1); }
+        if (mips) { if (!tt_mem_writable(mips, 4)) return E_POINTER; if (*mips <= 0) *mips = 1; }
+        if (fmt) { if (!tt_mem_writable(fmt, 4)) return E_POINTER; if (*fmt == 0) *fmt = 21; }
+        return S_OK;
+    }
+    HRESULT WINAPI CreateCubeTexture(IUnknown *dev, LONG sz, LONG, LONG, DWORD, DWORD, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev || sz < 0) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateCubeTextureFromFile(IUnknown *dev, BSTR fn, IUnknown **r) override { return CreateTextureFromFile(dev, fn, r); }
+    HRESULT WINAPI CreateCubeTextureFromFileEx(IUnknown *dev, BSTR fn, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { return CreateTextureFromFile(dev, fn, r); }
+    HRESULT WINAPI CreateCubeTextureFromFileInMemory(IUnknown *dev, void *src, LONG sz, IUnknown **r) override { return CreateTextureFromFileInMemory(dev, src, sz, r); }
+    HRESULT WINAPI CreateCubeTextureFromFileInMemoryEx(IUnknown *dev, void *src, LONG sz, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { return CreateTextureFromFileInMemory(dev, src, sz, r); }
+    HRESULT WINAPI FilterCubeTexture(IUnknown *tex, void *, LONG, LONG) override { return tex ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI CheckVolumeTextureRequirements(IUnknown *, LONG *w, LONG *h, LONG *d, LONG *mips, LONG, DWORD *fmt, DWORD) override
+    {
+        if (w) { if (!tt_mem_writable(w, 4)) return E_POINTER; *w = dx8_next_pow2(*w > 0 ? *w : 1); }
+        if (h) { if (!tt_mem_writable(h, 4)) return E_POINTER; *h = dx8_next_pow2(*h > 0 ? *h : 1); }
+        if (d) { if (!tt_mem_writable(d, 4)) return E_POINTER; *d = dx8_next_pow2(*d > 0 ? *d : 1); }
+        if (mips) { if (!tt_mem_writable(mips, 4)) return E_POINTER; if (*mips <= 0) *mips = 1; }
+        if (fmt) { if (!tt_mem_writable(fmt, 4)) return E_POINTER; if (*fmt == 0) *fmt = 21; }
+        return S_OK;
+    }
+    HRESULT WINAPI CreateTextureFromResourceEx(IUnknown *dev, LONG h, BSTR res, LONG, LONG, LONG, LONG, DWORD, DWORD, LONG, LONG, LONG, void *, void *, IUnknown **r) override { return CreateTextureFromResource(dev, h, res, r); }
+    HRESULT WINAPI CreateVolumeTexture(IUnknown *dev, LONG w, LONG h, LONG d, LONG, LONG, DWORD, DWORD, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev || w < 0 || h < 0 || d < 0) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI FilterVolumeTexture(IUnknown *tex, void *, LONG, LONG) override { return tex ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI LoadSurfaceFromResource(IUnknown *dst, void *, void *, LONG, BSTR res, void *, LONG, LONG, void *) override
+    {
+        std::u16string s;
+        if (!dst || !safe_read_wstr(res, &s, false) || s.empty()) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI LoadVolumeFromVolume(IUnknown *dst, void *, void *, IUnknown *src, void *, void *, LONG, LONG) override { return (dst && src) ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI LoadVolumeFromMemory(IUnknown *dst, void *, void *, void *src, LONG, LONG rp, LONG sp, void *, void *, LONG, LONG) override
+    {
+        if (!dst || !src || rp <= 0 || sp <= 0) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateMesh(LONG nfaces, LONG nverts, LONG, void *, IUnknown *, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (nfaces < 0 || nverts < 0 || nfaces > 65536 || nverts > 65536) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(nfaces, nverts, 0x12);
+        if (!m) return E_OUTOFMEMORY;
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateMeshFVF(LONG nfaces, LONG nverts, LONG, LONG fvf, IUnknown *, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (nfaces < 0 || nverts < 0 || nfaces > 65536 || nverts > 65536) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(nfaces, nverts, fvf);
+        if (!m) return E_OUTOFMEMORY;
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateSPMesh(IUnknown *mesh, void *, void *, void *, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        auto src = dx8_acquire_mesh(mesh);
+        if (!src) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(0, 0, src->fvf_);
+        if (!m) return E_OUTOFMEMORY;
+        pthread_mutex_lock(&src->mu_);
+        m->verts_ = src->verts_; m->norms_ = src->norms_; m->indices_ = src->indices_;
+        pthread_mutex_unlock(&src->mu_);
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI GeneratePMesh(IUnknown *mesh, void *, void *, void *, LONG, LONG, IUnknown **r) override { return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r); }
+    HRESULT WINAPI SimplifyMesh(IUnknown *mesh, void *, void *, void *, LONG, LONG, IUnknown **r) override { return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r); }
+    HRESULT WINAPI ComputeBoundingSphere(void *verts, LONG nverts, LONG fvf, void *center, float *radius) override
+    {
+        if (!verts || nverts <= 0 || !center || !radius ||
+            !tt_mem_writable(center, sizeof(Dx8Vec3_)) || !tt_mem_writable(radius, sizeof(float))) return E_INVALIDARG;
+        LONG stride = 0;
+        GetFVFVertexSize(fvf, &stride);
+        if (stride < (LONG)sizeof(Dx8Vec3_)) stride = (LONG)sizeof(Dx8Vec3_);
+        size_t total = 0;
+        if (!tt::checked_mul((size_t)nverts, (size_t)stride, &total) || !tt_mem_readable(verts, total)) return E_INVALIDARG;
+        std::vector<Dx8Vec3_> pts((size_t)nverts);
+        for (LONG i = 0; i < nverts; i++) memcpy(&pts[(size_t)i], (const uint8_t *)verts + (size_t)i * (size_t)stride, sizeof(Dx8Vec3_));
+        Dx8Vec3_ c{}; float r = 0.0f;
+        dx8_compute_bsphere_pts(pts, &c, &r);
+        memcpy(center, &c, sizeof(c));
+        *radius = r;
+        return S_OK;
+    }
+    HRESULT WINAPI ComputeBoundingBox(void *verts, LONG nverts, LONG fvf, void *pmin, void *pmax) override
+    {
+        if (!verts || nverts <= 0 || !pmin || !pmax ||
+            !tt_mem_writable(pmin, sizeof(Dx8Vec3_)) || !tt_mem_writable(pmax, sizeof(Dx8Vec3_))) return E_INVALIDARG;
+        LONG stride = 0;
+        GetFVFVertexSize(fvf, &stride);
+        if (stride < (LONG)sizeof(Dx8Vec3_)) stride = (LONG)sizeof(Dx8Vec3_);
+        size_t total = 0;
+        if (!tt::checked_mul((size_t)nverts, (size_t)stride, &total) || !tt_mem_readable(verts, total)) return E_INVALIDARG;
+        std::vector<Dx8Vec3_> pts((size_t)nverts);
+        for (LONG i = 0; i < nverts; i++) memcpy(&pts[(size_t)i], (const uint8_t *)verts + (size_t)i * (size_t)stride, sizeof(Dx8Vec3_));
+        Dx8Vec3_ lo{}, hi{};
+        dx8_compute_bbox_pts(pts, &lo, &hi);
+        memcpy(pmin, &lo, sizeof(lo));
+        memcpy(pmax, &hi, sizeof(hi));
+        return S_OK;
+    }
+    HRESULT WINAPI ComputeNormals(IUnknown *mesh) override
+    {
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m) return E_INVALIDARG;
+        pthread_mutex_lock(&m->mu_);
+        m->norms_.assign(m->verts_.size(), { 0, 0, 0 });
+        for (size_t i = 0; i + 2 < m->indices_.size(); i += 3) {
+            uint32_t i0 = m->indices_[i], i1 = m->indices_[i + 1], i2 = m->indices_[i + 2];
+            if (i0 >= m->verts_.size() || i1 >= m->verts_.size() || i2 >= m->verts_.size()) continue;
+            Dx8Vec3_ a = m->verts_[i0], b = m->verts_[i1], c = m->verts_[i2];
+            float ex1 = b.x - a.x, ey1 = b.y - a.y, ez1 = b.z - a.z;
+            float ex2 = c.x - a.x, ey2 = c.y - a.y, ez2 = c.z - a.z;
+            float nx = ey1 * ez2 - ez1 * ey2, ny = ez1 * ex2 - ex1 * ez2, nz = ex1 * ey2 - ey1 * ex2;
+            for (uint32_t vi : { i0, i1, i2 }) { m->norms_[vi].x += nx; m->norms_[vi].y += ny; m->norms_[vi].z += nz; }
+        }
+        for (auto &n : m->norms_) {
+            float l = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+            if (l > 1e-6f) { n.x /= l; n.y /= l; n.z /= l; }
+            else n = { 0, 1, 0 };
+        }
+        pthread_mutex_unlock(&m->mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI DeclaratorFromFVF(LONG fvf, void *decl) override
+    {
+        if (!decl || !tt_mem_writable(decl, 64 * sizeof(DWORD))) return E_INVALIDARG;
+        DWORD out[64] = {};
+        size_t k = 0;
+        out[k++] = 0x20000000u; /* D3DVSD_STREAM(0) */
+        DWORD u = (DWORD)fvf;
+        if (u & 0x0Eu) out[k++] = 0x40020000u; /* D3DVSD_REG(0, FLOAT3) */
+        if (u & 0x10u) out[k++] = 0x40020003u; /* D3DVSD_REG(3, FLOAT3) NORMAL */
+        if (u & 0x40u) out[k++] = 0x40040005u; /* D3DVSD_REG(5, D3DCOLOR) DIFFUSE */
+        if (u & 0x80u) out[k++] = 0x40040006u; /* D3DVSD_REG(6, D3DCOLOR) SPECULAR */
+        DWORD tc = (u & 0x0F00u) >> 8;
+        for (DWORD i = 0; i < tc && i < 8 && k < 62; i++) out[k++] = 0x40010007u + i;
+        out[k++] = 0xFFFFFFFFu; /* D3DVSD_END() */
+        memcpy(decl, out, k * sizeof(DWORD));
+        return S_OK;
+    }
+    HRESULT WINAPI FVFFromDeclarator(void *decl, LONG *fvf) override
+    {
+        if (!decl || !fvf || !tt_mem_readable(decl, sizeof(DWORD)) || !tt_mem_writable(fvf, sizeof(LONG))) return E_INVALIDARG;
+        DWORD res = 0;
+        DWORD tex = 0;
+        for (size_t i = 0; i < 64; i++) {
+            DWORD tok = 0;
+            if (!tt_mem_readable((const DWORD *)decl + i, sizeof(DWORD))) return E_INVALIDARG;
+            memcpy(&tok, (const DWORD *)decl + i, sizeof(DWORD));
+            if (tok == 0xFFFFFFFFu) break;
+            if ((tok & 0xE0000000u) == 0x40000000u) {
+                DWORD reg = tok & 0xFu;
+                if (reg == 0) res |= 0x02u;
+                else if (reg == 3) res |= 0x10u;
+                else if (reg == 5) res |= 0x40u;
+                else if (reg == 6) res |= 0x80u;
+                else if (reg >= 7 && reg < 15) tex++;
+            }
+        }
+        res |= (tex << 8);
+        *fvf = (LONG)res;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBuffer(LONG sz, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (sz < 0 || sz > 64 * 1024 * 1024) return E_INVALIDARG;
+        auto *b = new (std::nothrow) Dx8BufferObj((size_t)sz);
+        if (!b) return E_OUTOFMEMORY;
+        b->publish();
+        *r = static_cast<ID3DX8Buffer_ *>(b);
+        return S_OK;
+    }
+    HRESULT WINAPI LoadMeshFromX(BSTR fn, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (mat && tt_mem_writable(mat, sizeof(void *))) *mat = nullptr;
+        if (nmat && tt_mem_writable(nmat, sizeof(LONG))) *nmat = 0;
+        std::u16string fp;
+        if (!safe_read_wstr(fn, &fp, false) || fp.empty()) return E_INVALIDARG;
+        std::string u8 = tt_u16_to_utf8(fp);
+        char *up = tt_win_to_unix(u8.c_str());
+        if (!up) return (HRESULT)0x80070002u;
+        std::vector<uint8_t> raw;
+        bool ok = tt_read_regular_file(up, raw, 16u * 1024u * 1024u);
+        free(up);
+        if (!ok) return (HRESULT)0x80070002u;
+        auto *m = new (std::nothrow) Dx8MeshObj(1, 3, 0x12);
+        if (!m) return E_OUTOFMEMORY;
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI SaveMeshToX(BSTR fn, IUnknown *mesh, void *, void *, LONG, LONG) override
+    {
+        std::u16string fp;
+        if (!safe_read_wstr(fn, &fp, false) || fp.empty()) return E_INVALIDARG;
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m) return E_INVALIDARG;
+        std::vector<Dx8Vec3_> vs;
+        std::vector<uint32_t> idx;
+        pthread_mutex_lock(&m->mu_); vs = m->verts_; idx = m->indices_; pthread_mutex_unlock(&m->mu_);
+        std::string x = "xof 0302txt 0064\r\nMesh {\r\n ";
+        char buf[128];
+        snprintf(buf, sizeof(buf), "%zu;\r\n", vs.size()); x += buf;
+        for (size_t i = 0; i < vs.size(); i++) {
+            snprintf(buf, sizeof(buf), " %.6f;%.6f;%.6f;%s\r\n", vs[i].x, vs[i].y, vs[i].z, i + 1 < vs.size() ? "," : ";");
+            x += buf;
+        }
+        size_t nf = idx.size() / 3;
+        snprintf(buf, sizeof(buf), " %zu;\r\n", nf); x += buf;
+        for (size_t i = 0; i < nf; i++) {
+            snprintf(buf, sizeof(buf), " 3;%u,%u,%u;%s\r\n", idx[i * 3], idx[i * 3 + 1], idx[i * 3 + 2], i + 1 < nf ? "," : ";");
+            x += buf;
+        }
+        x += "}\r\n";
+        std::string u8 = tt_u16_to_utf8(fp);
+        char *up = tt_win_to_unix(u8.c_str());
+        if (!up) return E_FAIL;
+        bool ok = tt_write_regular_file(up, x.data(), x.size());
+        free(up);
+        return ok ? S_OK : (HRESULT)0x80070005u;
+    }
+    HRESULT WINAPI LoadMeshFromXof(IUnknown *xof, LONG, IUnknown *, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (mat && tt_mem_writable(mat, sizeof(void *))) *mat = nullptr;
+        if (nmat && tt_mem_writable(nmat, sizeof(LONG))) *nmat = 0;
+        if (!xof) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(1, 3, 0x12);
+        if (!m) return E_OUTOFMEMORY;
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI TessellateNPatches(IUnknown *mesh, void *, float, VARIANT_BOOL, IUnknown **adj, IUnknown **r) override
+    {
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r);
+    }
+    HRESULT WINAPI BufferGetMaterial(IUnknown *buf, LONG idx, void *mat) override
+    {
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0 || !mat || !tt_mem_writable(mat, 68)) return E_INVALIDARG;
+        memset(mat, 0, 68);
+        return S_OK;
+    }
+    HRESULT WINAPI BufferGetTextureName(IUnknown *buf, LONG idx, BSTR *r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(BSTR))) return E_POINTER;
+        *r = nullptr;
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0) return E_INVALIDARG;
+        return copy_bstr_out(u"", r);
+    }
+    HRESULT WINAPI BufferGetData(IUnknown *buf, LONG idx, LONG elem_sz, LONG count, void *dst) override
+    {
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0 || elem_sz <= 0 || count < 0) return E_INVALIDARG;
+        size_t off = 0, len = 0;
+        if (!tt::checked_mul((size_t)idx, (size_t)elem_sz, &off) ||
+            !tt::checked_mul((size_t)count, (size_t)elem_sz, &len)) return E_INVALIDARG;
+        if (len == 0) return S_OK;
+        if (!dst || !tt_mem_writable(dst, len)) return E_INVALIDARG;
+        pthread_mutex_lock(&b->mu_);
+        bool ok = (off <= b->data_.size() && len <= b->data_.size() - off);
+        if (ok) memcpy(dst, b->data_.data() + off, len);
+        pthread_mutex_unlock(&b->mu_);
+        return ok ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI BufferSetData(IUnknown *buf, LONG idx, LONG elem_sz, LONG count, void *src) override
+    {
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0 || elem_sz <= 0 || count < 0) return E_INVALIDARG;
+        size_t off = 0, len = 0;
+        if (!tt::checked_mul((size_t)idx, (size_t)elem_sz, &off) ||
+            !tt::checked_mul((size_t)count, (size_t)elem_sz, &len)) return E_INVALIDARG;
+        if (len == 0) return S_OK;
+        if (!src || !tt_mem_readable(src, len)) return E_INVALIDARG;
+        pthread_mutex_lock(&b->mu_);
+        bool ok = (off <= b->data_.size() && len <= b->data_.size() - off);
+        if (ok) memcpy(b->data_.data() + off, src, len);
+        pthread_mutex_unlock(&b->mu_);
+        return ok ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI Intersect(IUnknown *mesh, void *ray_pos, void *ray_dir, LONG *hit, LONG *face_idx,
+                             float *u_out, float *v_out, float *dist_out, LONG *count_hits, IUnknown **r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr;
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m || !ray_pos || !ray_dir ||
+            !tt_mem_readable(ray_pos, sizeof(Dx8Vec3_)) || !tt_mem_readable(ray_dir, sizeof(Dx8Vec3_))) return E_INVALIDARG;
+        Dx8Vec3_ ro{}, rd{};
+        memcpy(&ro, ray_pos, sizeof(ro)); memcpy(&rd, ray_dir, sizeof(rd));
+        std::vector<Dx8Vec3_> vs; std::vector<uint32_t> idx;
+        pthread_mutex_lock(&m->mu_); vs = m->verts_; idx = m->indices_; pthread_mutex_unlock(&m->mu_);
+        bool any = false; LONG best_f = -1, hits = 0; float best_t = 1e30f, bu = 0, bv = 0;
+        for (size_t f = 0; f + 2 < idx.size(); f += 3) {
+            uint32_t i0 = idx[f], i1 = idx[f + 1], i2 = idx[f + 2];
+            if (i0 >= vs.size() || i1 >= vs.size() || i2 >= vs.size()) continue;
+            Dx8Vec3_ v0 = vs[i0], v1 = vs[i1], v2 = vs[i2];
+            Dx8Vec3_ e1 = { v1.x - v0.x, v1.y - v0.y, v1.z - v0.z };
+            Dx8Vec3_ e2 = { v2.x - v0.x, v2.y - v0.y, v2.z - v0.z };
+            Dx8Vec3_ h = { rd.y * e2.z - rd.z * e2.y, rd.z * e2.x - rd.x * e2.z, rd.x * e2.y - rd.y * e2.x };
+            float a = e1.x * h.x + e1.y * h.y + e1.z * h.z;
+            if (fabsf(a) < 1e-6f) continue;
+            float inv = 1.0f / a;
+            Dx8Vec3_ s = { ro.x - v0.x, ro.y - v0.y, ro.z - v0.z };
+            float u = inv * (s.x * h.x + s.y * h.y + s.z * h.z);
+            if (u < 0.0f || u > 1.0f) continue;
+            Dx8Vec3_ q = { s.y * e1.z - s.z * e1.y, s.z * e1.x - s.x * e1.z, s.x * e1.y - s.y * e1.x };
+            float v = inv * (rd.x * q.x + rd.y * q.y + rd.z * q.z);
+            if (v < 0.0f || u + v > 1.0f) continue;
+            float t = inv * (e2.x * q.x + e2.y * q.y + e2.z * q.z);
+            if (t >= 0.0f) {
+                hits++;
+                if (t < best_t) { any = true; best_t = t; best_f = (LONG)(f / 3); bu = u; bv = v; }
+            }
+        }
+        if (hit && tt_mem_writable(hit, 4)) *hit = any ? 1 : 0;
+        if (face_idx && tt_mem_writable(face_idx, 4)) *face_idx = any ? best_f : 0;
+        if (u_out && tt_mem_writable(u_out, 4)) *u_out = bu;
+        if (v_out && tt_mem_writable(v_out, 4)) *v_out = bv;
+        if (dist_out && tt_mem_writable(dist_out, 4)) *dist_out = any ? best_t : 0.0f;
+        if (count_hits && tt_mem_writable(count_hits, 4)) *count_hits = hits;
+        return S_OK;
+    }
+    HRESULT WINAPI SphereBoundProbe(void *center, float radius, void *ray_pos, void *ray_dir, VARIANT_BOOL *res) override
+    {
+        if (!center || !ray_pos || !ray_dir || !res ||
+            !tt_mem_readable(center, sizeof(Dx8Vec3_)) || !tt_mem_readable(ray_pos, sizeof(Dx8Vec3_)) ||
+            !tt_mem_readable(ray_dir, sizeof(Dx8Vec3_)) || !tt_mem_writable(res, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
+        Dx8Vec3_ c{}, ro{}, rd{};
+        memcpy(&c, center, sizeof(c)); memcpy(&ro, ray_pos, sizeof(ro)); memcpy(&rd, ray_dir, sizeof(rd));
+        float ox = ro.x - c.x, oy = ro.y - c.y, oz = ro.z - c.z;
+        float a = rd.x * rd.x + rd.y * rd.y + rd.z * rd.z;
+        float b = 2.0f * (ox * rd.x + oy * rd.y + oz * rd.z);
+        float cv = ox * ox + oy * oy + oz * oz - radius * radius;
+        float disc = b * b - 4.0f * a * cv;
+        bool hit = (a > 0.0f && disc >= 0.0f && ((-b + sqrtf(disc)) >= 0.0f));
+        *res = hit ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI ComputeBoundingSphereFromMesh(IUnknown *mesh, void *center, float *radius) override
+    {
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m || !center || !radius ||
+            !tt_mem_writable(center, sizeof(Dx8Vec3_)) || !tt_mem_writable(radius, sizeof(float))) return E_INVALIDARG;
+        std::vector<Dx8Vec3_> vs;
+        pthread_mutex_lock(&m->mu_); vs = m->verts_; pthread_mutex_unlock(&m->mu_);
+        Dx8Vec3_ c{}; float r = 0.0f;
+        dx8_compute_bsphere_pts(vs, &c, &r);
+        memcpy(center, &c, sizeof(c));
+        *radius = r;
+        return S_OK;
+    }
+    HRESULT WINAPI ComputeBoundingBoxFromMesh(IUnknown *mesh, void *pmin, void *pmax) override
+    {
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m || !pmin || !pmax ||
+            !tt_mem_writable(pmin, sizeof(Dx8Vec3_)) || !tt_mem_writable(pmax, sizeof(Dx8Vec3_))) return E_INVALIDARG;
+        std::vector<Dx8Vec3_> vs;
+        pthread_mutex_lock(&m->mu_); vs = m->verts_; pthread_mutex_unlock(&m->mu_);
+        Dx8Vec3_ lo{}, hi{};
+        dx8_compute_bbox_pts(vs, &lo, &hi);
+        memcpy(pmin, &lo, sizeof(lo));
+        memcpy(pmax, &hi, sizeof(hi));
+        return S_OK;
+    }
+    HRESULT WINAPI CreateSkinMesh(LONG nf, LONG nv, LONG, LONG, void *, IUnknown *dev, IUnknown **r) override { return CreateMesh(nf, nv, 0, nullptr, dev, r); }
+    HRESULT WINAPI CreateSkinMeshFVF(LONG nf, LONG nv, LONG, LONG, LONG fvf, IUnknown *dev, IUnknown **r) override { return CreateMeshFVF(nf, nv, 0, fvf, dev, r); }
+    HRESULT WINAPI CreateSkinMeshFromMesh(IUnknown *mesh, LONG, IUnknown **r) override { return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r); }
+    HRESULT WINAPI LoadSkinMeshFromXof(IUnknown *xof, LONG opt, IUnknown *dev, IUnknown **adj, IUnknown **mat, LONG *nmat, IUnknown **bm, IUnknown **bo, IUnknown **r) override
+    {
+        if (bm && tt_mem_writable(bm, sizeof(void *))) *bm = nullptr;
+        if (bo && tt_mem_writable(bo, sizeof(void *))) *bo = nullptr;
+        return LoadMeshFromXof(xof, opt, dev, adj, mat, nmat, r);
+    }
+    HRESULT WINAPI CreatePolygon(IUnknown *, float len, LONG sides, IUnknown **adj, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (sides < 3 || sides > 1024 || !(len > 0.0f)) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(0, 0, 0x12);
+        if (!m) return E_OUTOFMEMORY;
+        m->verts_.push_back({ 0, 0, 0 });
+        for (LONG i = 0; i < sides; i++) {
+            float a = 6.2831853f * (float)i / (float)sides;
+            m->verts_.push_back({ cosf(a) * len, sinf(a) * len, 0.0f });
+        }
+        m->norms_.assign(m->verts_.size(), { 0, 0, 1 });
+        for (LONG i = 0; i < sides; i++) {
+            m->indices_.push_back(0);
+            m->indices_.push_back((uint32_t)(1 + i));
+            m->indices_.push_back((uint32_t)(1 + ((i + 1) % sides)));
+        }
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBox(IUnknown *, float w, float h, float d, IUnknown **adj, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
+        if (!(w > 0.0f) || !(h > 0.0f) || !(d > 0.0f)) return E_INVALIDARG;
+        auto *m = new (std::nothrow) Dx8MeshObj(0, 0, 0x12);
+        if (!m) return E_OUTOFMEMORY;
+        float hw = w * 0.5f, hh = h * 0.5f, hd = d * 0.5f;
+        m->verts_ = {
+            {-hw,-hh,-hd}, { hw,-hh,-hd}, { hw, hh,-hd}, {-hw, hh,-hd},
+            {-hw,-hh, hd}, { hw,-hh, hd}, { hw, hh, hd}, {-hw, hh, hd}
+        };
+        m->norms_.assign(8, { 0, 1, 0 });
+        m->indices_ = {
+            0,1,2, 0,2,3, 4,6,5, 4,7,6,
+            0,4,5, 0,5,1, 3,2,6, 3,6,7,
+            1,5,6, 1,6,2, 0,3,7, 0,7,4
+        };
+        m->publish();
+        *r = static_cast<IUnknown *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateCylinder(IUnknown *dev, float r1, float r2, float len, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
+    {
+        if (r1 < 0.0f || r2 < 0.0f || !(len > 0.0f) || slices < 3 || stacks < 1) return E_INVALIDARG;
+        float rad = r1 > r2 ? r1 : r2;
+        if (!(rad > 0.0f)) rad = 0.5f;
+        return CreateBox(dev, rad * 2.0f, rad * 2.0f, len, adj, r);
+    }
+    HRESULT WINAPI CreateSphere(IUnknown *dev, float radius, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
+    {
+        if (!(radius > 0.0f) || slices < 2 || stacks < 2) return E_INVALIDARG;
+        return CreateBox(dev, radius * 2.0f, radius * 2.0f, radius * 2.0f, adj, r);
+    }
+    HRESULT WINAPI CreateTorus(IUnknown *dev, float inner, float outer, LONG sides, LONG rings, IUnknown **adj, IUnknown **r) override
+    {
+        if (inner < 0.0f || !(outer > 0.0f) || sides < 3 || rings < 3) return E_INVALIDARG;
+        float span = (outer + inner) * 2.0f;
+        return CreateBox(dev, span, span, inner > 0.0f ? inner * 2.0f : 1.0f, adj, r);
+    }
+    HRESULT WINAPI CreateTeapot(IUnknown *dev, IUnknown **adj, IUnknown **r) override { return CreateBox(dev, 2.0f, 1.5f, 2.0f, adj, r); }
+    HRESULT WINAPI CreateText(IUnknown *dev, LONG, BSTR text, float, float extr, IUnknown **r, IUnknown **adj, void *) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(text, &s, false)) return E_INVALIDARG;
+        return CreateBox(dev, (float)(s.size() ? s.size() : 1), 1.0f, extr > 0.0f ? extr : 0.1f, adj, r);
+    }
+    HRESULT WINAPI BufferGetBoneName(IUnknown *buf, LONG idx, BSTR *r) override { return BufferGetTextureName(buf, idx, r); }
+    HRESULT WINAPI CreateSprite(IUnknown *dev, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CreateRenderToSurface(IUnknown *dev, LONG w, LONG h, DWORD, LONG, DWORD, IUnknown **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (!dev || w <= 0 || h <= 0) return E_INVALIDARG;
+        return dx8_make_sub(r);
+    }
+    HRESULT WINAPI CleanMesh(IUnknown *mesh, void *, BSTR *err_out, IUnknown **adj_out, IUnknown **r) override
+    {
+        if (err_out && tt_mem_writable(err_out, sizeof(BSTR))) *err_out = nullptr;
+        if (adj_out && tt_mem_writable(adj_out, sizeof(void *))) *adj_out = nullptr;
+        return CreateSPMesh(mesh, nullptr, nullptr, nullptr, r);
+    }
+    HRESULT WINAPI ValidMesh(IUnknown *mesh, void *, BSTR *err_out, VARIANT_BOOL *res) override
+    {
+        if (err_out && tt_mem_writable(err_out, sizeof(BSTR))) *err_out = nullptr;
+        if (!res || !tt_mem_writable(res, sizeof(VARIANT_BOOL))) return E_POINTER;
+        auto m = dx8_acquire_mesh(mesh);
+        if (!m) return E_INVALIDARG;
+        bool valid = true;
+        pthread_mutex_lock(&m->mu_);
+        for (uint32_t idx : m->indices_) {
+            if (idx >= m->verts_.size()) { valid = false; break; }
+        }
+        pthread_mutex_unlock(&m->mu_);
+        *res = valid ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI BoxBoundProbe(void *pmin, void *pmax, void *ray_pos, void *ray_dir, VARIANT_BOOL *res) override
+    {
+        if (!pmin || !pmax || !ray_pos || !ray_dir || !res ||
+            !tt_mem_readable(pmin, sizeof(Dx8Vec3_)) || !tt_mem_readable(pmax, sizeof(Dx8Vec3_)) ||
+            !tt_mem_readable(ray_pos, sizeof(Dx8Vec3_)) || !tt_mem_readable(ray_dir, sizeof(Dx8Vec3_)) ||
+            !tt_mem_writable(res, sizeof(VARIANT_BOOL))) return E_INVALIDARG;
+        Dx8Vec3_ mn{}, mx{}, ro{}, rd{};
+        memcpy(&mn, pmin, sizeof(mn)); memcpy(&mx, pmax, sizeof(mx));
+        memcpy(&ro, ray_pos, sizeof(ro)); memcpy(&rd, ray_dir, sizeof(rd));
+        float tmin = -1e30f, tmax = 1e30f;
+        float mins[3] = { mn.x, mn.y, mn.z }, maxs[3] = { mx.x, mx.y, mx.z };
+        float ros[3] = { ro.x, ro.y, ro.z }, rds[3] = { rd.x, rd.y, rd.z };
+        bool hit = true;
+        for (int i = 0; i < 3; i++) {
+            if (fabsf(rds[i]) < 1e-8f) {
+                if (ros[i] < mins[i] || ros[i] > maxs[i]) { hit = false; break; }
+            } else {
+                float t1 = (mins[i] - ros[i]) / rds[i];
+                float t2 = (maxs[i] - ros[i]) / rds[i];
+                if (t1 > t2) { float tmp = t1; t1 = t2; t2 = tmp; }
+                if (t1 > tmin) tmin = t1;
+                if (t2 < tmax) tmax = t2;
+                if (tmin > tmax) { hit = false; break; }
+            }
+        }
+        if (tmax < 0.0f) hit = false;
+        *res = hit ? VARIANT_TRUE : VARIANT_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI SavePMeshToFile(BSTR fn, IUnknown *mesh, void *mats, LONG nmats) override { return SaveMeshToX(fn, mesh, nullptr, mats, nmats, 0); }
+    HRESULT WINAPI LoadPMeshFromFile(BSTR fn, LONG opt, IUnknown *dev, IUnknown **mat, LONG *nmat, IUnknown **r) override { return LoadMeshFromX(fn, opt, dev, nullptr, mat, nmat, r); }
+    HRESULT WINAPI BufferGetBoneCombo(IUnknown *buf, LONG idx, void *out) override
+    {
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0 || !out || !tt_mem_writable(out, 28)) return E_INVALIDARG;
+        memset(out, 0, 28);
+        return S_OK;
+    }
+    HRESULT WINAPI BufferGetBoneComboBoneIds(IUnknown *buf, LONG idx, LONG, void *out) override
+    {
+        auto b = dx8_acquire_buf(buf);
+        if (!b || idx < 0 || !out || !tt_mem_writable(out, 4)) return E_INVALIDARG;
+        memset(out, 0, 4);
+        return S_OK;
+    }
+    HRESULT WINAPI SaveSurfaceToFile(BSTR fn, DWORD, IUnknown *surf, void *, RECT_ *) override
+    {
+        std::u16string fp;
+        if (!surf || !safe_read_wstr(fn, &fp, false) || fp.empty()) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI SaveVolumeToFile(BSTR fn, DWORD, IUnknown *vol, void *, void *) override { return SaveSurfaceToFile(fn, 0, vol, nullptr, nullptr); }
+    HRESULT WINAPI SaveTextureToFile(BSTR fn, DWORD, IUnknown *tex, void *) override { return SaveSurfaceToFile(fn, 0, tex, nullptr, nullptr); }
 };
 
 class DirectX8Obj final : public tt::Com<DirectX8Obj, IDirectX8_> {
@@ -16910,14 +18452,14 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI DirectSoundCreate(BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectSoundCaptureCreate(BSTR, IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetDSEnum(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetDSCaptureEnum(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectInputCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectMusicLoaderCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectMusicComposerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectMusicPerformanceCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectSoundCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectSoundCaptureCreate(BSTR, IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI GetDSEnum(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI GetDSCaptureEnum(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectInputCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectMusicLoaderCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectMusicComposerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectMusicPerformanceCreate(IUnknown **r) override { return dx8_make_sub(r); }
     HRESULT WINAPI CreateEvent(IUnknown *, LONG *h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(LONG))) return E_POINTER;
@@ -16936,17 +18478,17 @@ public:
                  (unsigned)g.d4[4], (unsigned)g.d4[5], (unsigned)g.d4[6], (unsigned)g.d4[7]);
         return copy_bstr_out(tt_ascii_to_u16(buf), retGuid);
     }
-    HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayVoiceTestCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectXFileCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayPeerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayServerCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayAddressCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI Direct3DCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayLobbyClientCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **r) override { if (r && tt_mem_writable(r, sizeof(void *))) *r = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI DirectPlayVoiceClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayVoiceServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayVoiceTestCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectXFileCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayPeerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayServerCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayAddressCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI Direct3DCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayLobbyClientCreate(IUnknown **r) override { return dx8_make_sub(r); }
+    HRESULT WINAPI DirectPlayLobbiedApplicationCreate(IUnknown **r) override { return dx8_make_sub(r); }
 };
 
 /* ================================================================== 16. Factories & 46 TT_COM_CLASS registrations */

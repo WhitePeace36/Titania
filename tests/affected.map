@@ -8358,3 +8358,9 @@ src/wbemdisp.cpp               ^(p2_com_notimpl_w2_1440|wmi)\b
 src/msctf.cpp                  ^(p2_com_notimpl_w2_1440|msctf_scard)\b
 src/dbgeng.cpp                 ^p2_com_notimpl_w2_1440\b
 tests/test_p2_com_notimpl_w2_1440.c ^p2_com_notimpl_w2_1440\b
+src/p3_kernel_sat.cpp          ^test_p2_com_notimpl_w3_1440\b
+src/p4_satellites.cpp          ^test_p2_com_notimpl_w3_1440\b
+src/d3drm.cpp                  ^test_p2_com_notimpl_w3_1440\b
+src/p4_com_classes.cpp         ^test_p2_com_notimpl_w3_1440\b
+src/wic.cpp                    ^test_p2_com_notimpl_w3_1440\b
+tests/test_p2_com_notimpl_w3_1440.c ^test_p2_com_notimpl_w3_1440\b

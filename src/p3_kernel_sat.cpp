@@ -15,6 +15,11 @@
 #include "util/tpm.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/oleaut_decl.h"
+#include "util/guest_probe.h"
+#include "util/guid.h"
+#include "util/filetime.h"
+#include "util/random.h"
 #include "util/k32_alloc.h"
 #include "proclist.h"
 #include <fcntl.h>
@@ -1434,10 +1439,92 @@ namespace {
 #endif
 
 TT_GUID(IID_IVssBackupComponents_, 0x665C1D5F, 0xC218, 0x414D, 0xA0, 0x5D, 0x7F, 0xEF, 0x5F, 0x9D, 0x5C, 0x86);
+TT_GUID(IID_IVssAsync_,            0x507C37B4, 0xCF5B, 0x4E95, 0xB0, 0xAF, 0x14, 0xEB, 0x97, 0x67, 0x46, 0x7E);
+TT_GUID(IID_IVssEnumObject_,       0xAE1C7110, 0x2F60, 0x11D3, 0x8A, 0x39, 0x00, 0xC0, 0x4F, 0x72, 0xD8, 0xE3);
+TT_GUID(IID_IVssExamineWriterMetadata_, 0x902FCF7F, 0xB7FD, 0x42F8, 0x81, 0xF1, 0xB2, 0xE4, 0x00, 0xB1, 0xE5, 0xBD);
+TT_GUID(IID_IVssExpressWriter_,    0xE33AFFDC, 0x59C7, 0x47B1, 0x97, 0xD5, 0x42, 0x66, 0x59, 0x8F, 0x62, 0x35);
+TT_GUID(IID_IVssSnapshotSetDescription_, 0xA9C13A66, 0x4369, 0x4485, 0x9E, 0x86, 0xAA, 0x62, 0xCE, 0xB0, 0xFA, 0xB4);
+
+constexpr HRESULT VSS_S_ASYNC_FINISHED_  = (HRESULT)0x0004230Au;
+constexpr HRESULT VSS_S_ASYNC_CANCELLED_ = (HRESULT)0x0004230Bu;
+constexpr HRESULT VSS_E_BAD_STATE_       = (HRESULT)0x80042301u;
+constexpr HRESULT VSS_E_OBJECT_NOT_FOUND_ = (HRESULT)0x80042308u;
 
 } // namespace
 
 namespace tt_p3_kernel_sat_com {
+
+struct alignas(8) VSS_SNAPSHOT_PROP_ {
+    GUID m_SnapshotId;
+    GUID m_SnapshotSetId;
+    LONG m_lSnapshotsCount;
+    WCHAR *m_pwszSnapshotDeviceObject;
+    WCHAR *m_pwszOriginalVolumeName;
+    WCHAR *m_pwszOriginatingMachine;
+    WCHAR *m_pwszServiceMachine;
+    WCHAR *m_pwszExposedName;
+    WCHAR *m_pwszExposedPath;
+    GUID m_ProviderId;
+    LONG m_lSnapshotAttributes;
+    alignas(8) LONGLONG m_tsCreationTimestamp;
+    LONG m_eStatus;
+};
+static_assert(sizeof(VSS_SNAPSHOT_PROP_) == (TT_64 ? 128 : 96));
+
+struct alignas(8) VSS_OBJECT_PROP_ {
+    LONG Type;
+    alignas(8) VSS_SNAPSHOT_PROP_ Snap;
+};
+static_assert(sizeof(VSS_OBJECT_PROP_) == (TT_64 ? 136 : 104));
+
+struct IVssAsync_ : tt::IUnknown {
+    virtual HRESULT WINAPI Cancel() = 0;
+    virtual HRESULT WINAPI Wait(DWORD dwMilliseconds) = 0;
+    virtual HRESULT WINAPI QueryStatus(HRESULT *pHrResult, INT *pReserved) = 0;
+};
+
+struct IVssEnumObject_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, VSS_OBJECT_PROP_ *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IVssEnumObject_ **ppenum) = 0;
+};
+
+struct IVssExamineWriterMetadata_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetIdentity(GUID *pidInstance, GUID *pidWriter, WCHAR **pbstrWriterName, int *pUsage, int *pSource) = 0;
+    virtual HRESULT WINAPI GetFileCounts(UINT *pcIncludeFiles, UINT *pcExcludeFiles, UINT *pcComponents) = 0;
+    virtual HRESULT WINAPI GetIncludeFile(UINT iFile, void **ppFiledesc) = 0;
+    virtual HRESULT WINAPI GetExcludeFile(UINT iFile, void **ppFile) = 0;
+    virtual HRESULT WINAPI GetComponent(UINT iComponent, void **ppComponent) = 0;
+    virtual HRESULT WINAPI GetRestoreMethod(int *pMethod, WCHAR **pbstrService, WCHAR **pbstrUserProcedure, int *pwriterRestore, BOOLEAN *pbRebootRequired, UINT *pcMappings) = 0;
+    virtual HRESULT WINAPI GetAlternateLocationMapping(UINT iMapping, void **ppFiledesc) = 0;
+    virtual HRESULT WINAPI GetBackupSchema(DWORD *pdwSchemaMask) = 0;
+    virtual HRESULT WINAPI GetDocument(void **pDoc) = 0;
+    virtual HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) = 0;
+    virtual HRESULT WINAPI LoadFromXML(WCHAR *bstrXML) = 0;
+};
+
+struct IVssExpressWriter_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateMetadata(GUID writerId, const WCHAR *writerName, int usageType, DWORD versionMajor, DWORD versionMinor, DWORD reserved, void **ppMetadata) = 0;
+    virtual HRESULT WINAPI LoadMetadata(const WCHAR *metadata, DWORD reserved) = 0;
+    virtual HRESULT WINAPI Register() = 0;
+    virtual HRESULT WINAPI Unregister(GUID writerId) = 0;
+};
+
+struct IVssSnapshotSetDescription_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetSnapshotSetId(GUID *pidSnapshotSet) = 0;
+    virtual HRESULT WINAPI GetDescription(const WCHAR **pwszDescription) = 0;
+    virtual HRESULT WINAPI GetContext(LONG *plContext) = 0;
+    virtual HRESULT WINAPI GetSnapshotCount(UINT *pcSnapshots) = 0;
+    virtual HRESULT WINAPI GetSnapshotDescription(UINT iSnapshot, void **ppSnapshot) = 0;
+    virtual HRESULT WINAPI AddSnapshotDescription(GUID idSnapshot, GUID idProvider) = 0;
+    virtual HRESULT WINAPI DeleteSnapshotDescription(GUID idSnapshot) = 0;
+    virtual HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) = 0;
+    virtual HRESULT WINAPI GetOriginalSnapshotCount(LONG *pcSnapshots) = 0;
+    virtual HRESULT WINAPI SetOriginalSnapshotCount(LONG cSnapshots) = 0;
+    virtual HRESULT WINAPI GetAttributes(LONG *plAttributes) = 0;
+    virtual HRESULT WINAPI SetAttributes(LONG lAttributes) = 0;
+};
 
 /* Full Windows IVssBackupComponents vtable (slots 0..44 matching vsbackup.h) */
 struct IVssBackupComponents_ : tt::IUnknown {
@@ -1495,59 +1582,937 @@ struct IVssBackupComponents_ : tt::IUnknown {
 
 namespace {
 using tt_p3_kernel_sat_com::IVssBackupComponents_;
+using tt_p3_kernel_sat_com::IVssAsync_;
+using tt_p3_kernel_sat_com::IVssEnumObject_;
+using tt_p3_kernel_sat_com::IVssExamineWriterMetadata_;
+using tt_p3_kernel_sat_com::IVssExpressWriter_;
+using tt_p3_kernel_sat_com::IVssSnapshotSetDescription_;
+using tt_p3_kernel_sat_com::VSS_SNAPSHOT_PROP_;
+using tt_p3_kernel_sat_com::VSS_OBJECT_PROP_;
+
+static GUID vss_new_guid()
+{
+    GUID g{};
+    if (!tt_getrandom_full(&g, sizeof(g))) {
+        static std::atomic<uint64_t> seq{1};
+        uint64_t v = seq.fetch_add(1);
+        g.d1 = (DWORD)(v ^ 0x56535301u);
+        g.d2 = (WORD)(v >> 32);
+        g.d3 = 0x4000u;
+    }
+    g.d3 = (WORD)((g.d3 & 0x0FFFu) | 0x4000u);
+    g.d4[0] = (BYTE)((g.d4[0] & 0x3Fu) | 0x80u);
+    return g;
+}
+
+static bool vss_guid_is_null(const GUID &g)
+{
+    static const GUID z{};
+    return tt_guid_eq(g, z);
+}
+
+static WCHAR *vss_alloc_bstr(const std::u16string &s)
+{
+    return tt_SysAllocString(reinterpret_cast<const WCHAR *>(s.c_str()));
+}
+
+class VssAsyncImpl final : public tt::Com<VssAsyncImpl, IVssAsync_> {
+public:
+    explicit VssAsyncImpl(HRESULT hr = VSS_S_ASYNC_FINISHED_) : status_(hr) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IVssAsync_ }); }
+    HRESULT WINAPI Cancel() override
+    {
+        status_.store(VSS_S_ASYNC_CANCELLED_);
+        return S_OK;
+    }
+    HRESULT WINAPI Wait(DWORD) override { return S_OK; }
+    HRESULT WINAPI QueryStatus(HRESULT *pHrResult, INT *pReserved) override
+    {
+        if (!pHrResult || !tt_mem_writable(pHrResult, sizeof(HRESULT))) return E_INVALIDARG;
+        *pHrResult = status_.load();
+        if (pReserved) {
+            if (!tt_mem_writable(pReserved, sizeof(INT))) return E_INVALIDARG;
+            *pReserved = 0;
+        }
+        return S_OK;
+    }
+private:
+    std::atomic<HRESULT> status_;
+};
+
+static HRESULT vss_make_async(void **ppAsync, HRESULT status = VSS_S_ASYNC_FINISHED_)
+{
+    if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+    *ppAsync = nullptr;
+    auto *a = new (std::nothrow) VssAsyncImpl(status);
+    if (!a) return E_OUTOFMEMORY;
+    *ppAsync = static_cast<IVssAsync_ *>(a);
+    return S_OK;
+}
+
+struct VssSnapEntry {
+    GUID id{};
+    GUID set_id{};
+    GUID provider_id{};
+    std::u16string volume;
+    std::u16string device_obj;
+    std::u16string exposed_name;
+    std::u16string exposed_path;
+    LONG attrs = 0;
+    LONGLONG created = 0;
+    LONG status = 12; /* VSS_SS_CREATED */
+};
+
+static HRESULT vss_fill_snap_prop(const VssSnapEntry &e, LONG set_count, VSS_SNAPSHOT_PROP_ *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->m_SnapshotId = e.id;
+    out->m_SnapshotSetId = e.set_id;
+    out->m_lSnapshotsCount = set_count;
+    out->m_ProviderId = e.provider_id;
+    out->m_lSnapshotAttributes = e.attrs;
+    out->m_tsCreationTimestamp = e.created;
+    out->m_eStatus = e.status;
+    auto dup = [](const std::u16string &s) -> WCHAR * {
+        if (s.empty()) return nullptr;
+        return tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(s.c_str()));
+    };
+    out->m_pwszSnapshotDeviceObject = dup(e.device_obj);
+    out->m_pwszOriginalVolumeName = dup(e.volume);
+    out->m_pwszOriginatingMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"));
+    out->m_pwszServiceMachine = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(u"LOCALHOST"));
+    out->m_pwszExposedName = dup(e.exposed_name);
+    out->m_pwszExposedPath = dup(e.exposed_path);
+    return S_OK;
+}
+
+class VssEnumObjectImpl final : public tt::Com<VssEnumObjectImpl, IVssEnumObject_> {
+public:
+    explicit VssEnumObjectImpl(std::vector<VssSnapEntry> items) : items_(std::move(items)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IVssEnumObject_ }); }
+    HRESULT WINAPI Next(ULONG celt, VSS_OBJECT_PROP_ *rgelt, ULONG *pceltFetched) override
+    {
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_INVALIDARG;
+        if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, (size_t)celt * sizeof(VSS_OBJECT_PROP_))))
+            return E_INVALIDARG;
+        std::vector<VssSnapEntry> batch;
+        {
+            tt::ScopedLock lk(mu_);
+            while (batch.size() < celt && idx_ < items_.size())
+                batch.push_back(items_[idx_++]);
+        }
+        for (size_t i = 0; i < batch.size(); i++) {
+            VSS_OBJECT_PROP_ prop{};
+            prop.Type = 3; /* VSS_OBJECT_SNAPSHOT */
+            vss_fill_snap_prop(batch[i], 1, &prop.Snap);
+            memcpy(&rgelt[i], &prop, sizeof(prop));
+        }
+        if (pceltFetched) *pceltFetched = (ULONG)batch.size();
+        return batch.size() == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        tt::ScopedLock lk(mu_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        if (celt <= rem) { idx_ += celt; return S_OK; }
+        idx_ = items_.size();
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        tt::ScopedLock lk(mu_);
+        idx_ = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Clone(IVssEnumObject_ **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_INVALIDARG;
+        *ppenum = nullptr;
+        std::vector<VssSnapEntry> copy;
+        size_t cur;
+        {
+            tt::ScopedLock lk(mu_);
+            copy = items_;
+            cur = idx_;
+        }
+        auto *c = new (std::nothrow) VssEnumObjectImpl(std::move(copy));
+        if (!c) return E_OUTOFMEMORY;
+        c->idx_ = cur;
+        *ppenum = static_cast<IVssEnumObject_ *>(c);
+        return S_OK;
+    }
+private:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<VssSnapEntry> items_;
+    size_t idx_ = 0;
+};
 
 class VssBackupComponentsImpl final : public tt::Com<VssBackupComponentsImpl, IVssBackupComponents_> {
+    struct CompEntry {
+        GUID instance_id{};
+        GUID writer_id{};
+        int ct = 0;
+        std::u16string logical_path;
+        std::u16string name;
+        std::u16string backup_opts;
+        std::u16string restore_opts;
+        std::u16string prev_stamp;
+        bool backup_ok = false;
+        bool selected_restore = false;
+        bool addl_restores = false;
+        int restore_status = 0;
+        std::vector<std::u16string> alt_mappings;
+        std::vector<std::u16string> subcomponents;
+        std::vector<std::u16string> new_targets;
+        std::vector<std::u16string> ranges;
+    };
+
+    CompEntry &find_or_add_comp_locked(GUID writerId, int ct, const std::u16string &lp, const std::u16string &name)
+    {
+        for (auto &c : components_) {
+            if (tt_guid_eq(c.writer_id, writerId) && c.ct == ct && c.logical_path == lp && c.name == name)
+                return c;
+        }
+        CompEntry nc{};
+        nc.writer_id = writerId;
+        nc.ct = ct;
+        nc.logical_path = lp;
+        nc.name = name;
+        components_.push_back(std::move(nc));
+        return components_.back();
+    }
+
+    static bool copy_opt_wstr(const WCHAR *p, std::u16string &out)
+    {
+        out.clear();
+        if (!p) return true;
+        return tt_probe_copy_wstr(p, out, 4096);
+    }
+
+    static bool copy_req_wstr(const WCHAR *p, std::u16string &out)
+    {
+        out.clear();
+        if (!p) return false;
+        return tt_probe_copy_wstr(p, out, 4096) && !out.empty();
+    }
+
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_IVssBackupComponents_ }); }
-    HRESULT WINAPI GetWriterComponentsCount(UINT *pc) override { if (!pc) return E_POINTER; *pc = 0; return S_OK; }
-    HRESULT WINAPI GetWriterComponents(UINT, void **) override { return E_INVALIDARG; }
-    HRESULT WINAPI InitializeForBackup(WCHAR *) override { return S_OK; }
-    HRESULT WINAPI SetBackupState(BOOLEAN, BOOLEAN, int, BOOLEAN) override { return S_OK; }
-    HRESULT WINAPI InitializeForRestore(WCHAR *) override { return S_OK; }
-    HRESULT WINAPI SetRestoreState(int) override { return S_OK; }
-    HRESULT WINAPI GatherWriterMetadata(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetWriterMetadataCount(UINT *pc) override { if (!pc) return E_POINTER; *pc = 0; return S_OK; }
-    HRESULT WINAPI GetWriterMetadata(UINT, GUID *, void **) override { return E_INVALIDARG; }
+    HRESULT WINAPI GetWriterComponentsCount(UINT *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
+        *pc = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetWriterComponents(UINT, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI InitializeForBackup(WCHAR *bstrXML) override
+    {
+        std::u16string xml;
+        if (bstrXML && !tt_probe_copy_wstr(bstrXML, xml, 65536)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        backup_init_ = true;
+        loaded_xml_ = std::move(xml);
+        return S_OK;
+    }
+    HRESULT WINAPI SetBackupState(BOOLEAN sel, BOOLEAN boot, int bt, BOOLEAN part) override
+    {
+        tt::ScopedLock lk(mu_);
+        select_components_ = sel != 0;
+        bootable_ = boot != 0;
+        backup_type_ = bt;
+        partial_ = part != 0;
+        return S_OK;
+    }
+    HRESULT WINAPI InitializeForRestore(WCHAR *bstrXML) override
+    {
+        std::u16string xml;
+        if (bstrXML && !tt_probe_copy_wstr(bstrXML, xml, 65536)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        restore_init_ = true;
+        loaded_xml_ = std::move(xml);
+        return S_OK;
+    }
+    HRESULT WINAPI SetRestoreState(int rt) override
+    {
+        tt::ScopedLock lk(mu_);
+        restore_type_ = rt;
+        return S_OK;
+    }
+    HRESULT WINAPI GatherWriterMetadata(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!backup_init_) return VSS_E_BAD_STATE_;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI GetWriterMetadataCount(UINT *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
+        *pc = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetWriterMetadata(UINT, GUID *, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
+        return E_INVALIDARG;
+    }
     HRESULT WINAPI FreeWriterMetadata() override { return S_OK; }
-    HRESULT WINAPI AddComponent(GUID, GUID, int, const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI PrepareForBackup(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI AbortBackup() override { return S_OK; }
-    HRESULT WINAPI GatherWriterStatus(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetWriterStatusCount(UINT *pc) override { if (!pc) return E_POINTER; *pc = 0; return S_OK; }
+    HRESULT WINAPI AddComponent(GUID instanceId, GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName) override
+    {
+        std::u16string lp, name;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        if (!backup_init_) return VSS_E_BAD_STATE_;
+        CompEntry &c = find_or_add_comp_locked(writerId, ct, lp, name);
+        c.instance_id = instanceId;
+        return S_OK;
+    }
+    HRESULT WINAPI PrepareForBackup(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!backup_init_) return VSS_E_BAD_STATE_;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI AbortBackup() override
+    {
+        tt::ScopedLock lk(mu_);
+        has_snap_set_ = false;
+        return S_OK;
+    }
+    HRESULT WINAPI GatherWriterStatus(void **ppAsync) override { return vss_make_async(ppAsync); }
+    HRESULT WINAPI GetWriterStatusCount(UINT *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
+        *pc = 0;
+        return S_OK;
+    }
     HRESULT WINAPI FreeWriterStatus() override { return S_OK; }
     HRESULT WINAPI GetWriterStatus(UINT, GUID *, GUID *, WCHAR **, int *, HRESULT *) override { return E_INVALIDARG; }
-    HRESULT WINAPI SetBackupSucceeded(GUID, GUID, int, const WCHAR *, const WCHAR *, BOOLEAN) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetBackupOptions(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetSelectedForRestore(GUID, int, const WCHAR *, const WCHAR *, BOOLEAN) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetRestoreOptions(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetAdditionalRestores(GUID, int, const WCHAR *, const WCHAR *, BOOLEAN) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetPreviousBackupStamp(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SaveAsXML(WCHAR **) override { return E_NOTIMPL; }
-    HRESULT WINAPI BackupComplete(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddAlternativeLocationMapping(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, BOOLEAN, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddRestoreSubcomponent(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, BOOLEAN) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetFileRestoreStatus(GUID, int, const WCHAR *, const WCHAR *, int) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddNewTarget(GUID, int, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, BOOLEAN, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetRangesFilePath(GUID, int, const WCHAR *, const WCHAR *, UINT, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI PreRestore(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI PostRestore(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetContext(LONG) override { return S_OK; }
-    HRESULT WINAPI StartSnapshotSet(GUID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI AddToSnapshotSet(WCHAR *, GUID, GUID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI DoSnapshotSet(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI DeleteSnapshots(GUID, int, BOOL, LONG *, GUID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI ImportSnapshots(void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI BreakSnapshotSet(GUID) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetSnapshotProperties(GUID, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Query(GUID, int, int, void **) override { return E_NOTIMPL; }
-    HRESULT WINAPI IsVolumeSupported(GUID, WCHAR *, BOOL *pb) override { if (pb) *pb = FALSE; return S_OK; }
+    HRESULT WINAPI SetBackupSucceeded(GUID instanceId, GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, BOOLEAN bSucceded) override
+    {
+        std::u16string lp, name;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        CompEntry &c = find_or_add_comp_locked(writerId, ct, lp, name);
+        c.instance_id = instanceId;
+        c.backup_ok = bSucceded != 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetBackupOptions(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszBackupOptions) override
+    {
+        std::u16string lp, name, opts;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszBackupOptions, opts))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).backup_opts = std::move(opts);
+        return S_OK;
+    }
+    HRESULT WINAPI SetSelectedForRestore(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, BOOLEAN bSelectedForRestore) override
+    {
+        std::u16string lp, name;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).selected_restore = bSelectedForRestore != 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetRestoreOptions(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszRestoreOptions) override
+    {
+        std::u16string lp, name, opts;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRestoreOptions, opts))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).restore_opts = std::move(opts);
+        return S_OK;
+    }
+    HRESULT WINAPI SetAdditionalRestores(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, BOOLEAN bAdditionalRestores) override
+    {
+        std::u16string lp, name;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).addl_restores = bAdditionalRestores != 0;
+        return S_OK;
+    }
+    HRESULT WINAPI SetPreviousBackupStamp(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, const WCHAR *wszPreviousBackupStamp) override
+    {
+        std::u16string lp, name, stamp;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszPreviousBackupStamp, stamp))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).prev_stamp = std::move(stamp);
+        return S_OK;
+    }
+    HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
+    {
+        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
+        *pbstrXML = nullptr;
+        std::u16string xml;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!backup_init_ && !restore_init_) return VSS_E_BAD_STATE_;
+            xml = u"<BACKUP_COMPONENTS xmlns=\"x-schema:#VssComponentMetadata\" version=\"1.1\"";
+            if (!vss_guid_is_null(cur_snap_set_id_)) {
+                xml += u" snapshotSetId=\"";
+                xml += tt_guid_format_w(cur_snap_set_id_, false, true);
+                xml += u"\"";
+            }
+            xml += u">";
+            for (const auto &c : components_) {
+                xml += u"<WRITER_COMPONENTS writerId=\"";
+                xml += tt_guid_format_w(c.writer_id, false, true);
+                xml += u"\"><COMPONENT componentName=\"";
+                xml += c.name;
+                xml += u"\"/></WRITER_COMPONENTS>";
+            }
+            xml += u"</BACKUP_COMPONENTS>";
+        }
+        WCHAR *bstr = vss_alloc_bstr(xml);
+        if (!bstr) return E_OUTOFMEMORY;
+        *pbstrXML = bstr;
+        return S_OK;
+    }
+    HRESULT WINAPI BackupComplete(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!backup_init_) return VSS_E_BAD_STATE_;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI AddAlternativeLocationMapping(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
+                                                 const WCHAR *wszPath, const WCHAR *wszFilespec, BOOLEAN, const WCHAR *wszDestination) override
+    {
+        std::u16string lp, name, path, spec, dst;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
+            !copy_req_wstr(wszPath, path) || !copy_req_wstr(wszFilespec, spec) || !copy_req_wstr(wszDestination, dst))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).alt_mappings.push_back(path + u"|" + spec + u"->" + dst);
+        return S_OK;
+    }
+    HRESULT WINAPI AddRestoreSubcomponent(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
+                                          const WCHAR *wszSubLP, const WCHAR *wszSubName, BOOLEAN) override
+    {
+        std::u16string lp, name, slp, sname;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
+            !copy_opt_wstr(wszSubLP, slp) || !copy_req_wstr(wszSubName, sname))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).subcomponents.push_back(slp + u"\\" + sname);
+        return S_OK;
+    }
+    HRESULT WINAPI SetFileRestoreStatus(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName, int status) override
+    {
+        std::u16string lp, name;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).restore_status = status;
+        return S_OK;
+    }
+    HRESULT WINAPI AddNewTarget(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
+                                const WCHAR *wszPath, const WCHAR *wszFileName, BOOLEAN, const WCHAR *wszAlternatePath) override
+    {
+        std::u16string lp, name, path, fname, alt;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) ||
+            !copy_req_wstr(wszPath, path) || !copy_req_wstr(wszFileName, fname) || !copy_req_wstr(wszAlternatePath, alt))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).new_targets.push_back(path + u"\\" + fname + u"->" + alt);
+        return S_OK;
+    }
+    HRESULT WINAPI SetRangesFilePath(GUID writerId, int ct, const WCHAR *wszLogicalPath, const WCHAR *wszComponentName,
+                                     UINT, const WCHAR *wszRangesFile) override
+    {
+        std::u16string lp, name, rf;
+        if (!copy_opt_wstr(wszLogicalPath, lp) || !copy_req_wstr(wszComponentName, name) || !copy_req_wstr(wszRangesFile, rf))
+            return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        find_or_add_comp_locked(writerId, ct, lp, name).ranges.push_back(std::move(rf));
+        return S_OK;
+    }
+    HRESULT WINAPI PreRestore(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!restore_init_) return VSS_E_BAD_STATE_;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI PostRestore(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!restore_init_) return VSS_E_BAD_STATE_;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI SetContext(LONG lContext) override
+    {
+        tt::ScopedLock lk(mu_);
+        context_ = lContext;
+        return S_OK;
+    }
+    HRESULT WINAPI StartSnapshotSet(GUID *pSnapshotSetId) override
+    {
+        if (!pSnapshotSetId || !tt_mem_writable(pSnapshotSetId, sizeof(GUID))) return E_INVALIDARG;
+        GUID id = vss_new_guid();
+        {
+            tt::ScopedLock lk(mu_);
+            cur_snap_set_id_ = id;
+            has_snap_set_ = true;
+        }
+        *pSnapshotSetId = id;
+        return S_OK;
+    }
+    HRESULT WINAPI AddToSnapshotSet(WCHAR *pwszVolumeName, GUID ProviderId, GUID *pidSnapshot) override
+    {
+        std::u16string vol;
+        if (!copy_req_wstr(pwszVolumeName, vol)) return E_INVALIDARG;
+        if (!pidSnapshot || !tt_mem_writable(pidSnapshot, sizeof(GUID))) return E_INVALIDARG;
+        GUID sid = vss_new_guid();
+        {
+            tt::ScopedLock lk(mu_);
+            if (!has_snap_set_) return VSS_E_BAD_STATE_;
+            VssSnapEntry e{};
+            e.id = sid;
+            e.set_id = cur_snap_set_id_;
+            e.provider_id = ProviderId;
+            e.volume = std::move(vol);
+            char dev[96];
+            snprintf(dev, sizeof(dev), "\\\\?\\GLOBALROOT\\Device\\HarddiskVolumeShadowCopy%u", ++snap_seq_);
+            for (const char *p = dev; *p; ++p) e.device_obj.push_back((char16_t)(unsigned char)*p);
+            e.attrs = context_;
+            e.created = (LONGLONG)tt_now_ft100();
+            e.status = 1; /* VSS_SS_PREPARING */
+            snapshots_.push_back(std::move(e));
+        }
+        *pidSnapshot = sid;
+        return S_OK;
+    }
+    HRESULT WINAPI DoSnapshotSet(void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!has_snap_set_) return VSS_E_BAD_STATE_;
+            for (auto &s : snapshots_) {
+                if (tt_guid_eq(s.set_id, cur_snap_set_id_)) s.status = 12; /* VSS_SS_CREATED */
+            }
+            has_snap_set_ = false;
+        }
+        return vss_make_async(ppAsync);
+    }
+    HRESULT WINAPI DeleteSnapshots(GUID SourceObjectId, int eSourceObjectType, BOOL, LONG *plDeletedSnapshots, GUID *pNondeletedSnapshotID) override
+    {
+        if (!plDeletedSnapshots || !tt_mem_writable(plDeletedSnapshots, sizeof(LONG))) return E_INVALIDARG;
+        if (!pNondeletedSnapshotID || !tt_mem_writable(pNondeletedSnapshotID, sizeof(GUID))) return E_INVALIDARG;
+        *plDeletedSnapshots = 0;
+        memset(pNondeletedSnapshotID, 0, sizeof(GUID));
+        LONG deleted = 0;
+        {
+            tt::ScopedLock lk(mu_);
+            auto it = snapshots_.begin();
+            while (it != snapshots_.end()) {
+                bool match = (eSourceObjectType == 3 /* VSS_OBJECT_SNAPSHOT */ && tt_guid_eq(it->id, SourceObjectId)) ||
+                             (eSourceObjectType == 2 /* VSS_OBJECT_SNAPSHOT_SET */ && tt_guid_eq(it->set_id, SourceObjectId));
+                if (match) { it = snapshots_.erase(it); ++deleted; }
+                else ++it;
+            }
+        }
+        *plDeletedSnapshots = deleted;
+        return deleted > 0 ? S_OK : VSS_E_OBJECT_NOT_FOUND_;
+    }
+    HRESULT WINAPI ImportSnapshots(void **ppAsync) override { return vss_make_async(ppAsync); }
+    HRESULT WINAPI BreakSnapshotSet(GUID SnapshotSetId) override
+    {
+        tt::ScopedLock lk(mu_);
+        size_t before = snapshots_.size();
+        snapshots_.erase(std::remove_if(snapshots_.begin(), snapshots_.end(),
+            [&](const VssSnapEntry &e) { return tt_guid_eq(e.set_id, SnapshotSetId); }), snapshots_.end());
+        return snapshots_.size() < before ? S_OK : VSS_E_OBJECT_NOT_FOUND_;
+    }
+    HRESULT WINAPI GetSnapshotProperties(GUID SnapshotId, void *pProp) override
+    {
+        if (!pProp || !tt_mem_writable(pProp, sizeof(VSS_SNAPSHOT_PROP_))) return E_INVALIDARG;
+        VssSnapEntry found{};
+        LONG set_cnt = 0;
+        bool ok = false;
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &s : snapshots_) {
+                if (tt_guid_eq(s.id, SnapshotId)) { found = s; ok = true; break; }
+            }
+            if (ok) {
+                for (const auto &s : snapshots_) {
+                    if (tt_guid_eq(s.set_id, found.set_id)) ++set_cnt;
+                }
+            }
+        }
+        if (!ok) return VSS_E_OBJECT_NOT_FOUND_;
+        VSS_SNAPSHOT_PROP_ prop{};
+        vss_fill_snap_prop(found, set_cnt, &prop);
+        memcpy(pProp, &prop, sizeof(prop));
+        return S_OK;
+    }
+    HRESULT WINAPI Query(GUID QueriedObjectId, int eQueriedObjectType, int eReturnedObjectsType, void **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        if (eReturnedObjectsType != 3 /* VSS_OBJECT_SNAPSHOT */) return S_FALSE;
+        std::vector<VssSnapEntry> matched;
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &s : snapshots_) {
+                if (eQueriedObjectType == 1 /* VSS_OBJECT_NONE */ && vss_guid_is_null(QueriedObjectId))
+                    matched.push_back(s);
+                else if (eQueriedObjectType == 2 && tt_guid_eq(s.set_id, QueriedObjectId))
+                    matched.push_back(s);
+                else if (eQueriedObjectType == 3 && tt_guid_eq(s.id, QueriedObjectId))
+                    matched.push_back(s);
+            }
+        }
+        if (matched.empty()) return S_FALSE;
+        auto *en = new (std::nothrow) VssEnumObjectImpl(std::move(matched));
+        if (!en) return E_OUTOFMEMORY;
+        *ppEnum = static_cast<IVssEnumObject_ *>(en);
+        return S_OK;
+    }
+    HRESULT WINAPI IsVolumeSupported(GUID, WCHAR *vol, BOOL *pb) override
+    {
+        if (!pb || !tt_mem_writable(pb, sizeof(BOOL))) return E_INVALIDARG;
+        std::u16string s;
+        if (!copy_req_wstr(vol, s)) { *pb = FALSE; return E_INVALIDARG; }
+        *pb = FALSE;
+        return S_OK;
+    }
     HRESULT WINAPI DisableWriterClasses(const GUID *, UINT) override { return S_OK; }
     HRESULT WINAPI EnableWriterClasses(const GUID *, UINT) override { return S_OK; }
     HRESULT WINAPI DisableWriterInstances(const GUID *, UINT) override { return S_OK; }
-    HRESULT WINAPI ExposeSnapshot(GUID, WCHAR *, LONG, WCHAR *, WCHAR **) override { return E_NOTIMPL; }
-    HRESULT WINAPI RevertToSnapshot(GUID, BOOL) override { return E_NOTIMPL; }
-    HRESULT WINAPI QueryRevertStatus(WCHAR *, void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI ExposeSnapshot(GUID SnapshotId, WCHAR *wszPathFromRoot, LONG lAttributes, WCHAR *wszExpose, WCHAR **pwszExposed) override
+    {
+        if (!pwszExposed || !tt_mem_writable(pwszExposed, sizeof(*pwszExposed))) return E_INVALIDARG;
+        *pwszExposed = nullptr;
+        std::u16string path_root, exp_name;
+        if (!copy_opt_wstr(wszPathFromRoot, path_root) || !copy_opt_wstr(wszExpose, exp_name)) return E_INVALIDARG;
+        if (exp_name.empty()) exp_name = u"Z:\\";
+        {
+            tt::ScopedLock lk(mu_);
+            bool found = false;
+            for (auto &s : snapshots_) {
+                if (tt_guid_eq(s.id, SnapshotId)) {
+                    s.exposed_name = exp_name;
+                    s.exposed_path = path_root;
+                    s.attrs |= lAttributes;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return VSS_E_OBJECT_NOT_FOUND_;
+        }
+        WCHAR *dup = tt_co_wcsdup_alloc(reinterpret_cast<const WCHAR *>(exp_name.c_str()));
+        if (!dup) return E_OUTOFMEMORY;
+        *pwszExposed = dup;
+        return S_OK;
+    }
+    HRESULT WINAPI RevertToSnapshot(GUID SnapshotId, BOOL) override
+    {
+        tt::ScopedLock lk(mu_);
+        for (const auto &s : snapshots_) {
+            if (tt_guid_eq(s.id, SnapshotId)) return S_OK;
+        }
+        return VSS_E_OBJECT_NOT_FOUND_;
+    }
+    HRESULT WINAPI QueryRevertStatus(WCHAR *pwszVolume, void **ppAsync) override
+    {
+        if (!ppAsync || !tt_mem_writable(ppAsync, sizeof(*ppAsync))) return E_INVALIDARG;
+        *ppAsync = nullptr;
+        std::u16string vol;
+        if (!copy_req_wstr(pwszVolume, vol)) return E_INVALIDARG;
+        return vss_make_async(ppAsync);
+    }
+
+private:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    bool backup_init_ = false;
+    bool restore_init_ = false;
+    bool select_components_ = false;
+    bool bootable_ = false;
+    bool partial_ = false;
+    int backup_type_ = 0;
+    int restore_type_ = 0;
+    LONG context_ = 0;
+    std::u16string loaded_xml_;
+    std::vector<CompEntry> components_;
+    GUID cur_snap_set_id_{};
+    bool has_snap_set_ = false;
+    unsigned snap_seq_ = 0;
+    std::vector<VssSnapEntry> snapshots_;
+};
+
+class VssSnapshotSetDescImpl final : public tt::Com<VssSnapshotSetDescImpl, IVssSnapshotSetDescription_> {
+public:
+    VssSnapshotSetDescImpl(GUID id, LONG ctx, std::u16string xml) : id_(id), ctx_(ctx), xml_(std::move(xml)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IVssSnapshotSetDescription_ }); }
+    HRESULT WINAPI GetSnapshotSetId(GUID *pid) override
+    {
+        if (!pid || !tt_mem_writable(pid, sizeof(GUID))) return E_INVALIDARG;
+        *pid = id_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDescription(const WCHAR **pwsz) override
+    {
+        if (!pwsz || !tt_mem_writable(pwsz, sizeof(*pwsz))) return E_INVALIDARG;
+        static const WCHAR kEmpty[1] = { 0 };
+        *pwsz = kEmpty;
+        return S_OK;
+    }
+    HRESULT WINAPI GetContext(LONG *pl) override
+    {
+        if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
+        *pl = ctx_;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSnapshotCount(UINT *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        *pc = (UINT)snaps_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI GetSnapshotDescription(UINT i, void **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_INVALIDARG;
+        *pp = nullptr;
+        tt::ScopedLock lk(mu_);
+        if (i >= snaps_.size()) return E_INVALIDARG;
+        return VSS_E_OBJECT_NOT_FOUND_;
+    }
+    HRESULT WINAPI AddSnapshotDescription(GUID idSnap, GUID idProv) override
+    {
+        tt::ScopedLock lk(mu_);
+        snaps_.push_back({ idSnap, idProv });
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteSnapshotDescription(GUID idSnap) override
+    {
+        tt::ScopedLock lk(mu_);
+        size_t before = snaps_.size();
+        snaps_.erase(std::remove_if(snaps_.begin(), snaps_.end(),
+            [&](const std::pair<GUID, GUID> &p) { return tt_guid_eq(p.first, idSnap); }), snaps_.end());
+        return snaps_.size() < before ? S_OK : VSS_E_OBJECT_NOT_FOUND_;
+    }
+    HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
+    {
+        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
+        *pbstrXML = nullptr;
+        std::u16string out;
+        {
+            tt::ScopedLock lk(mu_);
+            if (!xml_.empty()) out = xml_;
+            else out = u"<SNAPSHOT_SET snapshotSetId=\"" + tt_guid_format_w(id_, false, true) + u"\"/>";
+        }
+        WCHAR *b = vss_alloc_bstr(out);
+        if (!b) return E_OUTOFMEMORY;
+        *pbstrXML = b;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOriginalSnapshotCount(LONG *pc) override
+    {
+        if (!pc || !tt_mem_writable(pc, sizeof(LONG))) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        *pc = orig_count_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetOriginalSnapshotCount(LONG c) override
+    {
+        tt::ScopedLock lk(mu_);
+        orig_count_ = c;
+        return S_OK;
+    }
+    HRESULT WINAPI GetAttributes(LONG *pl) override
+    {
+        if (!pl || !tt_mem_writable(pl, sizeof(LONG))) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        *pl = attrs_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetAttributes(LONG a) override
+    {
+        tt::ScopedLock lk(mu_);
+        attrs_ = a;
+        return S_OK;
+    }
+private:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID id_{};
+    LONG ctx_ = 0;
+    LONG orig_count_ = 0;
+    LONG attrs_ = 0;
+    std::u16string xml_;
+    std::vector<std::pair<GUID, GUID>> snaps_;
+};
+
+class VssExamineWriterMetadataImpl final : public tt::Com<VssExamineWriterMetadataImpl, IVssExamineWriterMetadata_> {
+public:
+    explicit VssExamineWriterMetadataImpl(std::u16string xml) : xml_(std::move(xml)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IVssExamineWriterMetadata_ }); }
+    HRESULT WINAPI GetIdentity(GUID *pidInstance, GUID *pidWriter, WCHAR **pbstrWriterName, int *pUsage, int *pSource) override
+    {
+        if (pbstrWriterName && tt_mem_writable(pbstrWriterName, sizeof(*pbstrWriterName))) *pbstrWriterName = nullptr;
+        if (!pidInstance || !tt_mem_writable(pidInstance, sizeof(GUID))) return E_INVALIDARG;
+        if (!pidWriter || !tt_mem_writable(pidWriter, sizeof(GUID))) return E_INVALIDARG;
+        if (!pbstrWriterName || !tt_mem_writable(pbstrWriterName, sizeof(*pbstrWriterName))) return E_INVALIDARG;
+        if (!pUsage || !tt_mem_writable(pUsage, sizeof(int))) return E_INVALIDARG;
+        if (!pSource || !tt_mem_writable(pSource, sizeof(int))) return E_INVALIDARG;
+        *pidInstance = inst_id_;
+        *pidWriter = writer_id_;
+        *pUsage = usage_;
+        *pSource = source_;
+        WCHAR *b = vss_alloc_bstr(name_);
+        if (!b) return E_OUTOFMEMORY;
+        *pbstrWriterName = b;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFileCounts(UINT *pcInc, UINT *pcExc, UINT *pcComp) override
+    {
+        if (!pcInc || !tt_mem_writable(pcInc, sizeof(UINT))) return E_INVALIDARG;
+        if (!pcExc || !tt_mem_writable(pcExc, sizeof(UINT))) return E_INVALIDARG;
+        if (!pcComp || !tt_mem_writable(pcComp, sizeof(UINT))) return E_INVALIDARG;
+        *pcInc = 0; *pcExc = 0; *pcComp = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetIncludeFile(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetExcludeFile(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetComponent(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetRestoreMethod(int *pMethod, WCHAR **pbstrSvc, WCHAR **pbstrProc, int *pWr, BOOLEAN *pbReb, UINT *pcMap) override
+    {
+        if (pbstrSvc && tt_mem_writable(pbstrSvc, sizeof(*pbstrSvc))) *pbstrSvc = nullptr;
+        if (pbstrProc && tt_mem_writable(pbstrProc, sizeof(*pbstrProc))) *pbstrProc = nullptr;
+        if (!pMethod || !tt_mem_writable(pMethod, sizeof(int))) return E_INVALIDARG;
+        if (!pbstrSvc || !tt_mem_writable(pbstrSvc, sizeof(*pbstrSvc))) return E_INVALIDARG;
+        if (!pbstrProc || !tt_mem_writable(pbstrProc, sizeof(*pbstrProc))) return E_INVALIDARG;
+        if (!pWr || !tt_mem_writable(pWr, sizeof(int))) return E_INVALIDARG;
+        if (!pbReb || !tt_mem_writable(pbReb, sizeof(BOOLEAN))) return E_INVALIDARG;
+        if (!pcMap || !tt_mem_writable(pcMap, sizeof(UINT))) return E_INVALIDARG;
+        *pMethod = 1; /* VSS_RME_RESTORE_IF_NOT_THERE */
+        *pWr = 1; /* VSS_WRE_NEVER */
+        *pbReb = FALSE;
+        *pcMap = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetAlternateLocationMapping(UINT, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_INVALIDARG; }
+    HRESULT WINAPI GetBackupSchema(DWORD *pdw) override
+    {
+        if (!pdw || !tt_mem_writable(pdw, sizeof(DWORD))) return E_INVALIDARG;
+        *pdw = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetDocument(void **pDoc) override
+    {
+        if (!pDoc || !tt_mem_writable(pDoc, sizeof(*pDoc))) return E_INVALIDARG;
+        *pDoc = nullptr;
+        return S_FALSE;
+    }
+    HRESULT WINAPI SaveAsXML(WCHAR **pbstrXML) override
+    {
+        if (!pbstrXML || !tt_mem_writable(pbstrXML, sizeof(*pbstrXML))) return E_INVALIDARG;
+        *pbstrXML = nullptr;
+        std::u16string copy;
+        { tt::ScopedLock lk(mu_); copy = xml_; }
+        WCHAR *b = vss_alloc_bstr(copy);
+        if (!b) return E_OUTOFMEMORY;
+        *pbstrXML = b;
+        return S_OK;
+    }
+    HRESULT WINAPI LoadFromXML(WCHAR *bstrXML) override
+    {
+        std::u16string s;
+        if (!bstrXML || !tt_probe_copy_wstr(bstrXML, s, 65536)) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        xml_ = std::move(s);
+        return S_OK;
+    }
+private:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID inst_id_{};
+    GUID writer_id_{};
+    std::u16string name_;
+    int usage_ = 0;
+    int source_ = 0;
+    std::u16string xml_;
+};
+
+class VssExpressWriterImpl final : public tt::Com<VssExpressWriterImpl, IVssExpressWriter_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, { &IID_IVssExpressWriter_ }); }
+    HRESULT WINAPI CreateMetadata(GUID writerId, const WCHAR *writerName, int, DWORD, DWORD, DWORD, void **ppMetadata) override
+    {
+        if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_INVALIDARG;
+        *ppMetadata = nullptr;
+        std::u16string name;
+        if (!writerName || !tt_probe_copy_wstr(writerName, name, 4096) || name.empty()) return E_INVALIDARG;
+        std::u16string xml = u"<WRITER_METADATA writerId=\"" + tt_guid_format_w(writerId, false, true) + u"\" name=\"" + name + u"\"/>";
+        auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
+        if (!m) return E_OUTOFMEMORY;
+        { tt::ScopedLock lk(mu_); writer_id_ = writerId; }
+        *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
+        return S_OK;
+    }
+    HRESULT WINAPI LoadMetadata(const WCHAR *metadata, DWORD) override
+    {
+        std::u16string s;
+        if (!metadata || !tt_probe_copy_wstr(metadata, s, 65536) || s.empty()) return E_INVALIDARG;
+        tt::ScopedLock lk(mu_);
+        meta_xml_ = std::move(s);
+        return S_OK;
+    }
+    HRESULT WINAPI Register() override
+    {
+        tt::ScopedLock lk(mu_);
+        registered_ = true;
+        return S_OK;
+    }
+    HRESULT WINAPI Unregister(GUID writerId) override
+    {
+        tt::ScopedLock lk(mu_);
+        if (registered_ && tt_guid_eq(writer_id_, writerId)) registered_ = false;
+        return S_OK;
+    }
+private:
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID writer_id_{};
+    std::u16string meta_xml_;
+    bool registered_ = false;
+};
+
+class VssInternalWriterImpl final : public tt::Com<VssInternalWriterImpl, tt::IUnknown> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    { return qi(iid, out, {}); }
 };
 
 struct VssWriterState {
@@ -1572,23 +2537,6 @@ struct VssWriterState {
     bool initialized = false;
     bool subscribed = false;
 };
-
-struct alignas(8) VSS_SNAPSHOT_PROP_ {
-    GUID m_SnapshotId;
-    GUID m_SnapshotSetId;
-    LONG m_lSnapshotsCount;
-    WCHAR *m_pwszSnapshotDeviceObject;
-    WCHAR *m_pwszOriginalVolumeName;
-    WCHAR *m_pwszOriginatingMachine;
-    WCHAR *m_pwszServiceMachine;
-    WCHAR *m_pwszExposedName;
-    WCHAR *m_pwszExposedPath;
-    GUID m_ProviderId;
-    LONG m_lSnapshotAttributes;
-    alignas(8) LONGLONG m_tsCreationTimestamp;
-    LONG m_eStatus;
-};
-static_assert(sizeof(VSS_SNAPSHOT_PROP_) == (TT_64 ? 128 : 96));
 
 pthread_mutex_t g_vss_lock = PTHREAD_MUTEX_INITIALIZER;
 std::map<void *, VssWriterState> g_vss_writers;
@@ -1890,18 +2838,24 @@ static WINAPI HRESULT vss_writer_set_failure(void *self, HRESULT hr)
 
 static WINAPI HRESULT vss_create_snapshot_set_desc(GUID id, LONG ctx, void **ppDesc)
 {
-    (void)id; (void)ctx;
     if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
     *ppDesc = nullptr;
-    return E_NOTIMPL;
+    auto *d = new (std::nothrow) VssSnapshotSetDescImpl(id, ctx, {});
+    if (!d) return E_OUTOFMEMORY;
+    *ppDesc = static_cast<IVssSnapshotSetDescription_ *>(d);
+    return S_OK;
 }
 
 static WINAPI HRESULT vss_load_snapshot_set_desc(const WCHAR *wszXML, void **ppDesc, GUID id)
 {
-    (void)wszXML; (void)id;
     if (!ppDesc || !tt_mem_writable(ppDesc, sizeof(*ppDesc))) return E_POINTER;
     *ppDesc = nullptr;
-    return E_NOTIMPL;
+    std::u16string xml;
+    if (!wszXML || !tt_probe_copy_wstr(wszXML, xml, 65536) || xml.empty()) return E_INVALIDARG;
+    auto *d = new (std::nothrow) VssSnapshotSetDescImpl(id, 0, std::move(xml));
+    if (!d) return E_OUTOFMEMORY;
+    *ppDesc = static_cast<IVssSnapshotSetDescription_ *>(d);
+    return S_OK;
 }
 
 } /* anonymous namespace */
@@ -1918,17 +2872,24 @@ static WINAPI HRESULT tt_CreateVssBackupComponentsInternal(void **ppBackup)
 
 static WINAPI HRESULT tt_CreateVssExamineWriterMetadataInternal(WCHAR *bstrXML, void **ppMetadata)
 {
-    (void)bstrXML;
     if (!ppMetadata || !tt_mem_writable(ppMetadata, sizeof(*ppMetadata))) return E_POINTER;
     *ppMetadata = nullptr;
-    return E_NOTIMPL;
+    std::u16string xml;
+    if (!bstrXML || !tt_probe_copy_wstr(bstrXML, xml, 65536) || xml.empty()) return E_INVALIDARG;
+    auto *m = new (std::nothrow) VssExamineWriterMetadataImpl(std::move(xml));
+    if (!m) return E_OUTOFMEMORY;
+    *ppMetadata = static_cast<IVssExamineWriterMetadata_ *>(m);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateVssExpressWriterInternal(void **ppWriter)
 {
     if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
     *ppWriter = nullptr;
-    return E_NOTIMPL;
+    auto *w = new (std::nothrow) VssExpressWriterImpl();
+    if (!w) return E_OUTOFMEMORY;
+    *ppWriter = static_cast<IVssExpressWriter_ *>(w);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateWriter(void *a1, void **ppWriter)
@@ -1936,7 +2897,10 @@ static WINAPI HRESULT tt_CreateWriter(void *a1, void **ppWriter)
     (void)a1;
     if (!ppWriter || !tt_mem_writable(ppWriter, sizeof(*ppWriter))) return E_POINTER;
     *ppWriter = nullptr;
-    return E_NOTIMPL;
+    auto *w = new (std::nothrow) VssInternalWriterImpl();
+    if (!w) return E_OUTOFMEMORY;
+    *ppWriter = static_cast<tt::IUnknown *>(w);
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_CreateWriterEx(void *a1, void **ppWriter)
