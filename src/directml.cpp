@@ -614,6 +614,8 @@ struct TensorInfo {
     std::vector<UINT32>  strides;
     UINT64               total_bytes = 0;
     UINT64               elem_count = 0;
+    UINT64               required_elems = 0;
+    UINT64               required_bytes = 0;
 };
 
 static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
@@ -654,8 +656,23 @@ static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
         }
     }
 
-    UINT64 min_bytes = count * (UINT64)eb;
-    out->total_bytes = bd.TotalTensorSizeInBytes >= min_bytes ? bd.TotalTensorSizeInBytes : min_bytes;
+    UINT64 max_off = 0;
+    for (size_t i = 0; i < out->sizes.size(); ++i) {
+        UINT64 span = 0;
+        if (__builtin_mul_overflow((UINT64)(out->sizes[i] - 1u), (UINT64)out->strides[i], &span)) return false;
+        if (__builtin_add_overflow(max_off, span, &max_off)) return false;
+    }
+    UINT64 req_elems = 0;
+    if (__builtin_add_overflow(max_off, 1ULL, &req_elems)) return false;
+    if (req_elems > (64ULL * 1024ULL * 1024ULL)) return false;
+    UINT64 req_bytes = 0;
+    if (__builtin_mul_overflow(req_elems, (UINT64)eb, &req_bytes)) return false;
+    if (req_bytes > (UINT64)SIZE_MAX) return false;
+    if (bd.TotalTensorSizeInBytes != 0 && bd.TotalTensorSizeInBytes < req_bytes) return false;
+
+    out->required_elems = req_elems;
+    out->required_bytes = req_bytes;
+    out->total_bytes = bd.TotalTensorSizeInBytes >= req_bytes ? bd.TotalTensorSizeInBytes : req_bytes;
     out->elem_count = count;
     return true;
 }
@@ -796,25 +813,56 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
         TensorInfo a, b, ct, out;
         if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
             !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        size_t nd = out.sizes.size();
+        if (nd < 2 || a.sizes.size() != nd || b.sizes.size() != nd) return false;
+        UINT32 M_a = c.TransA ? a.sizes[nd - 1] : a.sizes[nd - 2];
+        UINT32 K_a = c.TransA ? a.sizes[nd - 2] : a.sizes[nd - 1];
+        UINT32 K_b = c.TransB ? b.sizes[nd - 1] : b.sizes[nd - 2];
+        UINT32 N_b = c.TransB ? b.sizes[nd - 2] : b.sizes[nd - 1];
+        if (M_a != out.sizes[nd - 2] || K_a != K_b || N_b != out.sizes[nd - 1]) return false;
+        for (size_t i = 0; i + 2 < nd; ++i) {
+            if ((a.sizes[i] != out.sizes[i] && a.sizes[i] != 1) ||
+                (b.sizes[i] != out.sizes[i] && b.sizes[i] != 1)) return false;
+        }
         if (c.CTensor) {
             if (!parse_tensor_desc(c.CTensor, &ct)) return false;
+            if (ct.sizes.size() != nd) return false;
+            for (size_t i = 0; i < nd; ++i) {
+                if (ct.sizes[i] != out.sizes[i] && ct.sizes[i] != 1) return false;
+            }
         }
         if (c.FusedActivation) {
             if (!tt_probe_read_obj(c.FusedActivation)) return false;
             DML_OPERATOR_DESC fa = {};
             memcpy(&fa, c.FusedActivation, sizeof(fa));
             spec->fused_act_type = fa.Type;
-            if (fa.Type == DML_OP_ACTIVATION_LINEAR && fa.Desc &&
-                tt_probe_read_obj(static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(fa.Desc))) {
+            switch (fa.Type) {
+            case DML_OP_ACTIVATION_RELU:
+            case DML_OP_ACTIVATION_SIGMOID:
+            case DML_OP_ACTIVATION_TANH:
+            case DML_OP_ACTIVATION_IDENTITY:
+                if (fa.Desc && !tt_probe_read_obj(static_cast<const DML_ACTIVATION_SIMPLE_OPERATOR_DESC *>(fa.Desc)))
+                    return false;
+                break;
+            case DML_OP_ACTIVATION_LINEAR: {
+                if (!fa.Desc || !tt_probe_read_obj(static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(fa.Desc)))
+                    return false;
                 DML_ACTIVATION_LINEAR_OPERATOR_DESC la = {};
                 memcpy(&la, fa.Desc, sizeof(la));
                 spec->fused_alpha = la.Alpha;
                 spec->fused_beta = la.Beta;
-            } else if (fa.Type == DML_OP_ACTIVATION_LEAKY_RELU && fa.Desc &&
-                       tt_probe_read_obj(static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(fa.Desc))) {
+                break;
+            }
+            case DML_OP_ACTIVATION_LEAKY_RELU: {
+                if (!fa.Desc || !tt_probe_read_obj(static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(fa.Desc)))
+                    return false;
                 DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC lr = {};
                 memcpy(&lr, fa.Desc, sizeof(lr));
                 spec->fused_alpha = lr.Alpha;
+                break;
+            }
+            default:
+                return false;
             }
         }
         spec->trans_a = c.TransA;
@@ -836,11 +884,18 @@ static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spe
             !tt_probe_read_array(c.Axes, c.AxisCount, sizeof(UINT32))) return false;
         TensorInfo in, out;
         if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (out.sizes.size() != in.sizes.size()) return false;
         spec->reduce_fn = c.Function;
         spec->reduce_axes.resize(c.AxisCount);
         memcpy(spec->reduce_axes.data(), c.Axes, c.AxisCount * sizeof(UINT32));
+        std::vector<bool> reduced(in.sizes.size(), false);
         for (UINT32 ax : spec->reduce_axes) {
             if (ax >= in.sizes.size()) return false;
+            reduced[ax] = true;
+        }
+        for (size_t i = 0; i < in.sizes.size(); ++i) {
+            UINT32 expected = reduced[i] ? 1u : in.sizes[i];
+            if (out.sizes[i] != expected) return false;
         }
         spec->inputs.push_back(std::move(in));
         spec->outputs.push_back(std::move(out));
@@ -919,8 +974,9 @@ static uint16_t f32_to_f16(float f)
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
 }
 
-static double read_elem(const uint8_t *base, UINT64 idx, UINT32 dtype)
+static double read_elem(const uint8_t *base, UINT64 idx, UINT64 max_elems, UINT32 dtype)
 {
+    if (idx >= max_elems) return 0.0;
     size_t off = (size_t)idx * dtype_bytes(dtype);
     switch (dtype) {
     case DML_TENSOR_DATA_TYPE_FLOAT32: { float v; memcpy(&v, base + off, 4); return (double)v; }
@@ -938,8 +994,9 @@ static double read_elem(const uint8_t *base, UINT64 idx, UINT32 dtype)
     }
 }
 
-static void write_elem(uint8_t *base, UINT64 idx, UINT32 dtype, double val)
+static void write_elem(uint8_t *base, UINT64 idx, UINT64 max_elems, UINT32 dtype, double val)
 {
+    if (idx >= max_elems) return;
     size_t off = (size_t)idx * dtype_bytes(dtype);
     switch (dtype) {
     case DML_TENSOR_DATA_TYPE_FLOAT32: { float v = (float)val; memcpy(base + off, &v, 4); break; }
@@ -995,6 +1052,7 @@ struct MappedBinding {
     tt::ComBox<tt::IUnknown> res;
     void                    *base_ptr = nullptr;
     uint8_t                 *data = nullptr;
+    UINT64                   offset = 0;
     UINT64                   size = 0;
     bool                     mapped = false;
 };
@@ -1003,17 +1061,23 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
                         bool for_write, MappedBinding *out)
 {
     if (!res) return false;
+    if (size == 0 || offset > (UINT64)SIZE_MAX || size > (UINT64)SIZE_MAX) return false;
+    UINT64 end = 0;
+    if (__builtin_add_overflow(offset, size, &end) || end > (UINT64)SIZE_MAX) return false;
+
     tt::IUnknown *r = res.get();
     if (!tt_probe_com_iface(r, 10, true)) return false;
     auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(r, 8);
-    D3D12_RANGE range = { 0, for_write ? 0 : (SIZE_T)(offset + size) };
+    D3D12_RANGE range = { for_write ? 0 : (SIZE_T)offset, for_write ? 0 : (SIZE_T)end };
     void *ptr = nullptr;
     HRESULT hr = E_FAIL;
     { tt::AppCall app; hr = fn_map(r, 0, &range, &ptr); }
     if (hr < 0 || !ptr) return false;
 
-    uint8_t *p = static_cast<uint8_t *>(ptr) + offset;
-    bool ok = for_write ? tt_mem_writable(p, (size_t)size) : tt_mem_readable(p, (size_t)size);
+    uintptr_t p_addr = 0;
+    bool ok = !__builtin_add_overflow((uintptr_t)ptr, (uintptr_t)offset, &p_addr);
+    uint8_t *p = ok ? reinterpret_cast<uint8_t *>(p_addr) : nullptr;
+    if (ok) ok = for_write ? tt_mem_writable(p, (size_t)size) : tt_mem_readable(p, (size_t)size);
     if (!ok) {
         auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
         D3D12_RANGE empty = { 0, 0 };
@@ -1023,6 +1087,7 @@ static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT
     out->res = res;
     out->base_ptr = ptr;
     out->data = p;
+    out->offset = offset;
     out->size = size;
     out->mapped = true;
     return true;
@@ -1034,7 +1099,7 @@ static void unmap_binding(MappedBinding &mb, bool wrote)
     tt::IUnknown *r = mb.res.get();
     if (tt_probe_com_iface(r, 10, true)) {
         auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
-        D3D12_RANGE range = { 0, wrote ? (SIZE_T)mb.size : 0 };
+        D3D12_RANGE range = { wrote ? (SIZE_T)mb.offset : 0, wrote ? (SIZE_T)(mb.offset + mb.size) : 0 };
         { tt::AppCall app; fn_unmap(r, 0, &range); }
     }
     mb.mapped = false;
@@ -1048,12 +1113,18 @@ static void execute_operator_cpu(const OperatorSpec &spec,
     if (outs.empty() || !outs[0].mapped || spec.outputs.empty()) return;
     const TensorInfo &ot = spec.outputs[0];
     uint8_t *od = outs[0].data;
-    if (outs[0].size < ot.elem_count * dtype_bytes(ot.dtype)) return;
+    size_t o_eb = dtype_bytes(ot.dtype);
+    if (o_eb == 0 || outs[0].size < ot.required_bytes) return;
+    UINT64 o_max = outs[0].size / (UINT64)o_eb;
 
     auto in_ok = [&](size_t idx) -> bool {
         if (idx >= ins.size() || idx >= spec.inputs.size()) return false;
         if (!spec.inputs[idx].present || !ins[idx].mapped) return false;
-        return ins[idx].size >= spec.inputs[idx].elem_count * dtype_bytes(spec.inputs[idx].dtype);
+        return ins[idx].size >= spec.inputs[idx].required_bytes;
+    };
+    auto in_max = [&](size_t idx) -> UINT64 {
+        size_t eb = dtype_bytes(spec.inputs[idx].dtype);
+        return eb ? (ins[idx].size / (UINT64)eb) : 0;
     };
 
     switch (spec.op_type) {
@@ -1070,13 +1141,14 @@ static void execute_operator_cpu(const OperatorSpec &spec,
         if (!in_ok(0)) return;
         const TensorInfo &it = spec.inputs[0];
         const uint8_t *id = ins[0].data;
+        UINT64 imax = in_max(0);
         std::vector<UINT32> coords;
         for (UINT64 i = 0; i < ot.elem_count; ++i) {
             index_to_coords(i, ot.sizes, coords);
             UINT64 ioff = tensor_linear_offset(it, coords);
             UINT64 ooff = tensor_linear_offset(ot, coords);
-            if (ioff >= it.elem_count || ooff >= ot.elem_count) continue;
-            double v = read_elem(id, ioff, it.dtype);
+            if (ioff >= imax || ooff >= o_max) continue;
+            double v = read_elem(id, ioff, imax, it.dtype);
             if (spec.has_scale_bias) v = v * (double)spec.scale + (double)spec.bias;
             switch (spec.op_type) {
             case DML_OP_ELEMENT_WISE_ABS:      v = std::fabs(v); break;
@@ -1088,7 +1160,7 @@ static void execute_operator_cpu(const OperatorSpec &spec,
             case DML_OP_ACTIVATION_LEAKY_RELU: v = apply_activation(spec.op_type, v, spec.alpha, spec.beta); break;
             default: break;
             }
-            write_elem(od, ooff, ot.dtype, v);
+            write_elem(od, ooff, o_max, ot.dtype, v);
         }
         return;
     }
@@ -1101,15 +1173,16 @@ static void execute_operator_cpu(const OperatorSpec &spec,
         if (!in_ok(0) || !in_ok(1)) return;
         const TensorInfo &at = spec.inputs[0];
         const TensorInfo &bt = spec.inputs[1];
+        UINT64 amax = in_max(0), bmax = in_max(1);
         std::vector<UINT32> coords;
         for (UINT64 i = 0; i < ot.elem_count; ++i) {
             index_to_coords(i, ot.sizes, coords);
             UINT64 aoff = tensor_linear_offset(at, coords);
             UINT64 boff = tensor_linear_offset(bt, coords);
             UINT64 ooff = tensor_linear_offset(ot, coords);
-            if (aoff >= at.elem_count || boff >= bt.elem_count || ooff >= ot.elem_count) continue;
-            double av = read_elem(ins[0].data, aoff, at.dtype);
-            double bv = read_elem(ins[1].data, boff, bt.dtype);
+            if (aoff >= amax || boff >= bmax || ooff >= o_max) continue;
+            double av = read_elem(ins[0].data, aoff, amax, at.dtype);
+            double bv = read_elem(ins[1].data, boff, bmax, bt.dtype);
             double rv = 0.0;
             switch (spec.op_type) {
             case DML_OP_ELEMENT_WISE_ADD:      rv = av + bv; break;
@@ -1120,23 +1193,24 @@ static void execute_operator_cpu(const OperatorSpec &spec,
             case DML_OP_ELEMENT_WISE_MIN:      rv = av < bv ? av : bv; break;
             default: break;
             }
-            write_elem(od, ooff, ot.dtype, rv);
+            write_elem(od, ooff, o_max, ot.dtype, rv);
         }
         return;
     }
     case DML_OP_VALUE_SCALE_2D: {
         if (!in_ok(0)) return;
         const TensorInfo &it = spec.inputs[0];
+        UINT64 imax = in_max(0);
         std::vector<UINT32> coords;
         for (UINT64 i = 0; i < ot.elem_count; ++i) {
             index_to_coords(i, ot.sizes, coords);
             UINT64 ioff = tensor_linear_offset(it, coords);
             UINT64 ooff = tensor_linear_offset(ot, coords);
-            if (ioff >= it.elem_count || ooff >= ot.elem_count) continue;
+            if (ioff >= imax || ooff >= o_max) continue;
             UINT32 ch = coords.size() >= 2 ? coords[1] : 0;
             double b = ch < spec.channel_bias.size() ? (double)spec.channel_bias[ch] : 0.0;
-            double v = read_elem(ins[0].data, ioff, it.dtype) * (double)spec.scale + b;
-            write_elem(od, ooff, ot.dtype, v);
+            double v = read_elem(ins[0].data, ioff, imax, it.dtype) * (double)spec.scale + b;
+            write_elem(od, ooff, o_max, ot.dtype, v);
         }
         return;
     }
@@ -1146,54 +1220,49 @@ static void execute_operator_cpu(const OperatorSpec &spec,
         const TensorInfo &bt = spec.inputs[1];
         bool has_c = spec.inputs.size() >= 3 && in_ok(2);
         const TensorInfo *ct = has_c ? &spec.inputs[2] : nullptr;
+        UINT64 amax = in_max(0), bmax = in_max(1), cmax = has_c ? in_max(2) : 0;
 
-        /* Extract (batch, M, K, N) from trailing 2D matrix dims */
         size_t nd = ot.sizes.size();
-        if (nd < 2 || at.sizes.size() < 2 || bt.sizes.size() < 2) return;
-        UINT32 M = ot.sizes[nd - 2];
-        UINT32 N = ot.sizes[nd - 1];
-        UINT32 K = spec.trans_a ? at.sizes[at.sizes.size() - 2] : at.sizes[at.sizes.size() - 1];
-        UINT64 batches = ot.elem_count / ((UINT64)M * (UINT64)N);
-        UINT64 a_mat = (UINT64)at.sizes[at.sizes.size() - 2] * at.sizes[at.sizes.size() - 1];
-        UINT64 b_mat = (UINT64)bt.sizes[bt.sizes.size() - 2] * bt.sizes[bt.sizes.size() - 1];
-        UINT64 a_batches = at.elem_count / a_mat;
-        UINT64 b_batches = bt.elem_count / b_mat;
-        UINT32 a_cols = at.sizes[at.sizes.size() - 1];
-        UINT32 b_cols = bt.sizes[bt.sizes.size() - 1];
+        if (nd < 2 || at.sizes.size() != nd || bt.sizes.size() != nd) return;
+        UINT32 K = spec.trans_a ? at.sizes[nd - 2] : at.sizes[nd - 1];
 
-        for (UINT64 batch = 0; batch < batches; ++batch) {
-            UINT64 ab = (batch < a_batches ? batch : 0) * a_mat;
-            UINT64 bb = (batch < b_batches ? batch : 0) * b_mat;
-            UINT64 ob = batch * (UINT64)M * (UINT64)N;
-            for (UINT32 m = 0; m < M; ++m) {
-                for (UINT32 n = 0; n < N; ++n) {
-                    double acc = 0.0;
-                    for (UINT32 k = 0; k < K; ++k) {
-                        UINT64 aidx = ab + (spec.trans_a ? ((UINT64)k * a_cols + m) : ((UINT64)m * a_cols + k));
-                        UINT64 bidx = bb + (spec.trans_b ? ((UINT64)n * b_cols + k) : ((UINT64)k * b_cols + n));
-                        if (aidx < at.elem_count && bidx < bt.elem_count)
-                            acc += read_elem(ins[0].data, aidx, at.dtype) * read_elem(ins[1].data, bidx, bt.dtype);
-                    }
-                    double val = (double)spec.alpha * acc;
-                    if (has_c && ct) {
-                        UINT64 cidx = ob + (UINT64)m * N + n;
-                        if (ct->elem_count == 1) cidx = 0;
-                        else if (ct->elem_count == N) cidx = n;
-                        else if (ct->elem_count == M) cidx = m;
-                        else if (cidx >= ct->elem_count) cidx %= ct->elem_count;
-                        val += (double)spec.beta * read_elem(ins[2].data, cidx, ct->dtype);
-                    }
-                    if (spec.fused_act_type != 0)
-                        val = apply_activation(spec.fused_act_type, val, spec.fused_alpha, spec.fused_beta);
-                    write_elem(od, ob + (UINT64)m * N + n, ot.dtype, val);
-                }
+        std::vector<UINT32> ocoords(nd, 0), acoords(nd, 0), bcoords(nd, 0);
+        for (UINT64 oi = 0; oi < ot.elem_count; ++oi) {
+            index_to_coords(oi, ot.sizes, ocoords);
+            UINT32 m = ocoords[nd - 2];
+            UINT32 n = ocoords[nd - 1];
+            for (size_t d = 0; d + 2 < nd; ++d) {
+                acoords[d] = ocoords[d];
+                bcoords[d] = ocoords[d];
             }
+            double acc = 0.0;
+            for (UINT32 k = 0; k < K; ++k) {
+                acoords[nd - 2] = spec.trans_a ? k : m;
+                acoords[nd - 1] = spec.trans_a ? m : k;
+                bcoords[nd - 2] = spec.trans_b ? n : k;
+                bcoords[nd - 1] = spec.trans_b ? k : n;
+                UINT64 aoff = tensor_linear_offset(at, acoords);
+                UINT64 boff = tensor_linear_offset(bt, bcoords);
+                if (aoff < amax && boff < bmax)
+                    acc += read_elem(ins[0].data, aoff, amax, at.dtype) *
+                           read_elem(ins[1].data, boff, bmax, bt.dtype);
+            }
+            double val = (double)spec.alpha * acc;
+            if (has_c && ct) {
+                UINT64 coff = tensor_linear_offset(*ct, ocoords);
+                if (coff < cmax)
+                    val += (double)spec.beta * read_elem(ins[2].data, coff, cmax, ct->dtype);
+            }
+            if (spec.fused_act_type != 0)
+                val = apply_activation(spec.fused_act_type, val, spec.fused_alpha, spec.fused_beta);
+            write_elem(od, tensor_linear_offset(ot, ocoords), o_max, ot.dtype, val);
         }
         return;
     }
     case DML_OP_REDUCE: {
         if (!in_ok(0)) return;
         const TensorInfo &it = spec.inputs[0];
+        UINT64 imax = in_max(0);
         size_t nd = it.sizes.size();
         if (ot.sizes.size() != nd) return;
         std::vector<bool> is_reduced(nd, false);
@@ -1204,7 +1273,6 @@ static void execute_operator_cpu(const OperatorSpec &spec,
         std::vector<UINT32> icoords(nd, 0);
         for (UINT64 oi = 0; oi < ot.elem_count; ++oi) {
             index_to_coords(oi, ot.sizes, ocoords);
-            /* Enumerate all input elements mapping to ocoords along reduced axes */
             UINT64 red_total = 1;
             for (size_t d = 0; d < nd; ++d) {
                 if (is_reduced[d]) red_total *= it.sizes[d];
@@ -1228,8 +1296,8 @@ static void execute_operator_cpu(const OperatorSpec &spec,
                     }
                 }
                 UINT64 ioff = tensor_linear_offset(it, icoords);
-                if (ioff >= it.elem_count) continue;
-                double v = read_elem(ins[0].data, ioff, it.dtype);
+                if (ioff >= imax) continue;
+                double v = read_elem(ins[0].data, ioff, imax, it.dtype);
                 switch (spec.reduce_fn) {
                 case DML_REDUCE_SUM:
                 case DML_REDUCE_AVERAGE:    acc += v; break;
@@ -1249,13 +1317,29 @@ static void execute_operator_cpu(const OperatorSpec &spec,
             else if (spec.reduce_fn == DML_REDUCE_L2) out_val = std::sqrt(acc);
             else if (spec.reduce_fn == DML_REDUCE_ARGMAX || spec.reduce_fn == DML_REDUCE_ARGMIN)
                 out_val = (double)best_idx;
-            write_elem(od, tensor_linear_offset(ot, ocoords), ot.dtype, out_val);
+            write_elem(od, tensor_linear_offset(ot, ocoords), o_max, ot.dtype, out_val);
         }
         return;
     }
     default:
         return;
     }
+}
+
+/* ---- Probed QueryInterface helper for DirectML child COM objects ---- */
+
+template <class I>
+static HRESULT dml_child_qi(I *self, const GUID &iid, void **out, std::initializer_list<const GUID *> iids)
+{
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g = {};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+    bool match = (g == IID_IUnknown);
+    for (const GUID *c : iids) match = match || (g == *c);
+    if (!match) return E_NOINTERFACE;
+    self->AddRef();
+    *out = self;
+    return S_OK;
 }
 
 /* ---- Concrete DirectML COM Objects ---- */
@@ -1288,7 +1372,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLOperator });
+        return dml_child_qi<IDMLOperator>(this, iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLOperator });
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
@@ -1311,7 +1395,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
+        return dml_child_qi<IDMLCompiledOperator>(this, iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
                               &IID_IDMLDispatchable, &IID_IDMLCompiledOperator });
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
@@ -1344,7 +1428,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
+        return dml_child_qi<IDMLOperatorInitializer>(this, iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
                               &IID_IDMLDispatchable, &IID_IDMLOperatorInitializer });
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
@@ -1466,7 +1550,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLBindingTable });
+        return dml_child_qi<IDMLBindingTable>(this, iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLBindingTable });
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
@@ -1528,10 +1612,14 @@ public:
             DML_BINDING_TABLE_DESC d = {};
             memcpy(&d, desc, sizeof(d));
             if (d.Dispatchable) {
-                if (!DmlCompiledOperator::acquire(d.Dispatchable) &&
-                    !DmlOperatorInitializer::acquire(d.Dispatchable))
-                    return E_INVALIDARG;
-                next_disp = tt::ComBox<tt::IUnknown>::retain(d.Dispatchable);
+                auto co = DmlCompiledOperator::acquire(d.Dispatchable);
+                if (co) {
+                    next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLCompiledOperator *>(co.get()));
+                } else {
+                    auto init = DmlOperatorInitializer::acquire(d.Dispatchable);
+                    if (!init) return E_INVALIDARG;
+                    next_disp = tt::ComBox<tt::IUnknown>::retain(static_cast<IDMLOperatorInitializer *>(init.get()));
+                }
             }
         }
         tt::ComBox<tt::IUnknown> old_disp;
@@ -1559,7 +1647,7 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLCommandRecorder });
+        return dml_child_qi<IDMLCommandRecorder>(this, iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLCommandRecorder });
     }
     HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
     HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
@@ -1847,7 +1935,7 @@ HRESULT WINAPI DmlDebugTearoff::QueryInterface(const GUID &iid, void **out)
     if (!tt_probe_out_ptr(out)) return E_POINTER;
     GUID g = {};
     if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
-    if (g == IID_IUnknown || g == IID_IDMLDebugDevice) {
+    if (g == IID_IDMLDebugDevice) {
         AddRef();
         *out = static_cast<IDMLDebugDevice *>(this);
         return S_OK;

@@ -179,7 +179,6 @@ static const CuErrorInfo *lookup_cu_error(CUresult err)
 
 pthread_once_t g_cu_init_once = PTHREAD_ONCE_INIT;
 void *g_cu_lib = nullptr;
-std::atomic<bool> g_cu_initialized{false};
 
 #define CU_HOST_SYM(name, args) typedef CUresult (*pfn_##name) args; pfn_##name host_##name = nullptr;
 
@@ -362,9 +361,7 @@ static WINAPI CUresult tt_cuInit(unsigned int Flags)
     if (Flags != 0) return CUDA_ERROR_INVALID_VALUE;
     cu_ensure_host();
     if (!host_cuInit) return CUDA_ERROR_NO_DEVICE;
-    CUresult r = host_cuInit(Flags);
-    if (r == CUDA_SUCCESS) g_cu_initialized.store(true, std::memory_order_release);
-    return r;
+    return host_cuInit(Flags);
 }
 
 static WINAPI CUresult tt_cuDriverGetVersion(int *driverVersion)
@@ -1000,17 +997,41 @@ static WINAPI CUresult tt_cuLaunchKernel(CUfunction f,
     if (gridDimX == 0 || gridDimY == 0 || gridDimZ == 0 ||
         blockDimX == 0 || blockDimY == 0 || blockDimZ == 0)
         return CUDA_ERROR_INVALID_VALUE;
+    if (kernelParams && extra) return CUDA_ERROR_INVALID_VALUE;
     if (kernelParams && !tt_mem_readable(kernelParams, sizeof(void *)))
         return CUDA_ERROR_INVALID_VALUE;
     if (extra) {
         bool found_end = false;
-        for (size_t i = 0; i < 64; i++) {
+        const void *buf_ptr = nullptr;
+        size_t buf_size = 0;
+        bool has_buf_size = false;
+        for (size_t i = 0; i < 64; ) {
             if (!tt_mem_readable(extra + i, sizeof(void *))) return CUDA_ERROR_INVALID_VALUE;
-            void *tok = nullptr;
-            memcpy(&tok, extra + i, sizeof(tok));
-            if (tok == nullptr) { found_end = true; break; }
+            void *key_p = nullptr;
+            memcpy(&key_p, extra + i, sizeof(key_p));
+            uintptr_t key = (uintptr_t)key_p;
+            if (key == 0 /* CU_LAUNCH_PARAM_END */) { found_end = true; break; }
+            if (i + 1 >= 64 || !tt_mem_readable(extra + i + 1, sizeof(void *)))
+                return CUDA_ERROR_INVALID_VALUE;
+            void *val = nullptr;
+            memcpy(&val, extra + i + 1, sizeof(val));
+            if (key == 1 /* CU_LAUNCH_PARAM_BUFFER_POINTER */) {
+                buf_ptr = val;
+            } else if (key == 2 /* CU_LAUNCH_PARAM_BUFFER_SIZE */) {
+                if (!val || !tt_probe_read_obj(static_cast<const size_t *>(val)))
+                    return CUDA_ERROR_INVALID_VALUE;
+                memcpy(&buf_size, val, sizeof(buf_size));
+                has_buf_size = true;
+            } else {
+                return CUDA_ERROR_INVALID_VALUE;
+            }
+            i += 2;
         }
         if (!found_end) return CUDA_ERROR_INVALID_VALUE;
+        if (has_buf_size && buf_size > 0) {
+            if (!buf_ptr || !tt_mem_readable(buf_ptr, buf_size))
+                return CUDA_ERROR_INVALID_VALUE;
+        }
     }
     cu_ensure_host();
     if (!host_cuLaunchKernel) return cu_no_host_err();
@@ -1267,14 +1288,14 @@ static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, in
             int32_t st = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
             memcpy(symbolStatus, &st, sizeof(st));
         }
-        return CUDA_ERROR_NOT_FOUND;
+        return CUDA_SUCCESS;
     }
     if (cudaVersion < e->min_version) {
         if (symbolStatus) {
             int32_t st = CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT;
             memcpy(symbolStatus, &st, sizeof(st));
         }
-        return CUDA_ERROR_NOT_FOUND;
+        return CUDA_SUCCESS;
     }
     void *fn = (e->v2_min_version > 0 && cudaVersion >= e->v2_min_version && e->win_fn_v2)
                    ? e->win_fn_v2
@@ -1289,7 +1310,10 @@ static WINAPI CUresult tt_cuGetProcAddress_v2(const char *symbol, void **pfn, in
 
 static WINAPI CUresult tt_cuGetProcAddress(const char *symbol, void **pfn, int cudaVersion, cuuint64_t flags)
 {
-    return tt_cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, nullptr);
+    int32_t st = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    CUresult r = tt_cuGetProcAddress_v2(symbol, pfn, cudaVersion, flags, &st);
+    if (r != CUDA_SUCCESS) return r;
+    return st == CU_GET_PROC_ADDRESS_SUCCESS ? CUDA_SUCCESS : CUDA_ERROR_NOT_FOUND;
 }
 
 /* ==================================================================

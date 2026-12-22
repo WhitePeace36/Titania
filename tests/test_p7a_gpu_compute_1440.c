@@ -249,15 +249,20 @@ static void test_nvcuda(void *bad)
     CHECK(pCuGetProcAddress("cuInit", &fn, 12000, 0x100ULL) == CUDA_ERROR_INVALID_VALUE_);
     CHECK(pCuGetProcAddress_v2("cuInit", &fn, 12000, 0, (int32_t *)bad) == CUDA_ERROR_INVALID_VALUE_);
 
+    /* cuGetProcAddress (v1 returns CUDA_ERROR_NOT_FOUND) vs cuGetProcAddress_v2 (CUDA 12 returns CUDA_SUCCESS + symbolStatus) */
+    fn = (void *)(uintptr_t)0xdead;
+    CHECK(pCuGetProcAddress("cuNoSuchSymbol1440", &fn, 12000, 0) == CUDA_ERROR_NOT_FOUND_ && fn == NULL);
+
     fn = (void *)(uintptr_t)0xdead;
     sym_status = -1;
-    CHECK(pCuGetProcAddress_v2("cuNoSuchSymbol1440", &fn, 12000, 0, &sym_status) == CUDA_ERROR_NOT_FOUND_);
+    CHECK(pCuGetProcAddress_v2("cuNoSuchSymbol1440", &fn, 12000, 0, &sym_status) == CUDA_SUCCESS_);
     CHECK(fn == NULL && sym_status == 1 /* CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND */);
 
     fn = (void *)(uintptr_t)0xdead;
     sym_status = -1;
-    CHECK(pCuGetProcAddress_v2("cuGetProcAddress_v2", &fn, 10000, 0, &sym_status) == CUDA_ERROR_NOT_FOUND_);
+    CHECK(pCuGetProcAddress_v2("cuGetProcAddress_v2", &fn, 10000, 0, &sym_status) == CUDA_SUCCESS_);
     CHECK(fn == NULL && sym_status == 2 /* CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT */);
+    CHECK(pCuGetProcAddress("cuGetProcAddress_v2", &fn, 10000, 0) == CUDA_ERROR_NOT_FOUND_ && fn == NULL);
 
     fn = NULL;
     sym_status = -1;
@@ -286,6 +291,24 @@ static void test_nvcuda(void *bad)
     void *dummy_mod = NULL;
     CHECK(pCuModuleLoad(&dummy_mod, (const char *)bad) == CUDA_ERROR_INVALID_VALUE_);
     CHECK(pCuLaunchKernel(NULL, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, NULL) == CUDA_ERROR_INVALID_HANDLE_);
+    /* cuLaunchKernel: reject mutually exclusive kernelParams+extra & bad extra payload/size ptrs */
+    {
+        void *kp[1] = { NULL };
+        void *ex_empty[1] = { NULL };
+        CHECK(pCuLaunchKernel((void *)(uintptr_t)0x1, 1, 1, 1, 1, 1, 1, 0, NULL, kp, ex_empty) == CUDA_ERROR_INVALID_VALUE_);
+        size_t good_sz = 16;
+        /* NULL value for BUFFER_POINTER followed by bad BUFFER_SIZE must NOT stop early */
+        void *ex_null_then_bad_sz[5] = { (void *)(uintptr_t)1, NULL, (void *)(uintptr_t)2, bad, NULL };
+        CHECK(pCuLaunchKernel((void *)(uintptr_t)0x1, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, ex_null_then_bad_sz) == CUDA_ERROR_INVALID_VALUE_);
+        /* Valid size pointer > 0 with bad buffer pointer must fail probing */
+        void *ex_bad_buf[5] = { (void *)(uintptr_t)1, bad, (void *)(uintptr_t)2, &good_sz, NULL };
+        CHECK(pCuLaunchKernel((void *)(uintptr_t)0x1, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, ex_bad_buf) == CUDA_ERROR_INVALID_VALUE_);
+        /* Valid extra buffer+size reaches host check (CUDA_ERROR_NO_DEVICE when headless) */
+        uint8_t kbuf[16] = { 0 };
+        void *ex_ok[5] = { (void *)(uintptr_t)1, kbuf, (void *)(uintptr_t)2, &good_sz, NULL };
+        if (init_r == CUDA_ERROR_NO_DEVICE_)
+            CHECK(pCuLaunchKernel((void *)(uintptr_t)0x1, 1, 1, 1, 1, 1, 1, 0, NULL, NULL, ex_ok) == CUDA_ERROR_NO_DEVICE_);
+    }
     CHECK(pCuStreamCreate((void **)bad, 0) == CUDA_ERROR_INVALID_VALUE_);
     CHECK(pCuEventCreate((void **)bad, 0) == CUDA_ERROR_INVALID_VALUE_);
     CHECK(pCuEventElapsedTime((float *)bad, NULL, NULL) == CUDA_ERROR_INVALID_VALUE_);
@@ -523,7 +546,11 @@ typedef struct MockD3D12Res {
     void *buf;
     int map_count;
     int unmap_count;
+    SIZE_T last_unmap_begin;
+    SIZE_T last_unmap_end;
 } MockD3D12Res;
+
+typedef struct { SIZE_T Begin; SIZE_T End; } MOCK_D3D12_RANGE;
 
 static HRESULT WINAPI mock_res_qi(void *self, const GUID *iid, void **out)
 {
@@ -545,8 +572,14 @@ static HRESULT WINAPI mock_res_map(void *self, uint32_t sub, const void *range, 
 }
 static void WINAPI mock_res_unmap(void *self, uint32_t sub, const void *range)
 {
-    (void)sub; (void)range;
-    ((MockD3D12Res *)self)->unmap_count++;
+    (void)sub;
+    MockD3D12Res *r = (MockD3D12Res *)self;
+    r->unmap_count++;
+    if (range) {
+        const MOCK_D3D12_RANGE *rg = (const MOCK_D3D12_RANGE *)range;
+        r->last_unmap_begin = rg->Begin;
+        r->last_unmap_end = rg->End;
+    }
 }
 static const void *g_mock_res_vtbl[] = {
     (void *)mock_res_qi, (void *)mock_res_addref, (void *)mock_res_release,
@@ -685,6 +718,12 @@ static void test_directml(void *bad)
         IDMLDevice1_C *dev_back = NULL;
         CHECK(dbg->v->QI(dbg, &IID_IDMLDevice1_, (void **)&dev_back) == S_OK && dev_back == dev);
         if (dev_back) dev_back->v->Release(dev_back);
+        /* COM identity rule: QI(IID_IUnknown) on IDMLDebugDevice must match IDMLDevice's IUnknown */
+        void *unk_dev = NULL, *unk_dbg = NULL;
+        CHECK(dev->v->QI(dev, &IID_IUnknown_, &unk_dev) == S_OK && unk_dev != NULL);
+        CHECK(dbg->v->QI(dbg, &IID_IUnknown_, &unk_dbg) == S_OK && unk_dbg == unk_dev);
+        if (unk_dbg) ((IDMLDevice1_C *)unk_dbg)->v->Release(unk_dbg);
+        if (unk_dev) ((IDMLDevice1_C *)unk_dev)->v->Release(unk_dev);
         dbg->v->Release(dbg);
     }
 
@@ -858,11 +897,129 @@ static void test_directml(void *bad)
             CHECK(out_buf[0] == 1 && out_buf[1] == -7 && out_buf[2] == 42 && out_buf[3] == 0);
         }
 
-        /* Bad-pointer probing on operator/binding creation */
+        /* Bad-pointer probing on operator/binding creation and child COM QueryInterface */
         void *tmp_out = (void *)(uintptr_t)0xdead;
         CHECK(dev->v->CreateOperator(dev, (const DML_OP_DESC_ *)bad, &IID_IDMLOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
         CHECK(dev->v->CompileOperator(dev, NULL, 0, &IID_IDMLCompiledOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
         CHECK(dev->v->CreateBindingTable(dev, (const DML_BT_DESC *)bad, &IID_IDMLBindingTable_, &tmp_out) == E_POINTER && tmp_out == NULL);
+        CHECK(rec->v->QI(rec, (const GUID *)bad, &tmp_out) == E_POINTER && tmp_out == NULL);
+        CHECK(rec->v->QI(rec, &IID_IDMLCommandRecorder_, (void **)bad) == E_POINTER);
+
+        /* Review regression checks:
+         * (a) Stride-0 broadcast tensor (4-byte scalar broadcast to 4 floats) + suballocated output offset Unmap range
+         * (b) GEMM [1,1,2,2] with [1,1,2,1] column-broadcast C (M == N == 2!) + invalid GEMM/REDUCE shape rejection
+         * (c) Huge/overflowing stride & binding size rejection (no OOB write / no i386 size_t truncation) */
+        {
+            /* (a) Stride-0 broadcast Add + output at byte offset 16 */
+            float a_vec[4] = { 10, 20, 30, 40 };
+            float b_scalar[1] = { 5.0f };
+            float out_arena[8] = { -1, -1, -1, -1, 0, 0, 0, 0 };
+            MockD3D12Res ra = { g_mock_res_vtbl, 1, a_vec, 0, 0, 0, 0 };
+            MockD3D12Res rb = { g_mock_res_vtbl, 1, b_scalar, 0, 0, 0, 0 };
+            MockD3D12Res ro = { g_mock_res_vtbl, 1, out_arena, 0, 0, 0, 0 };
+            const uint32_t dims[4] = { 1, 1, 1, 4 };
+            const uint32_t zero_strides[4] = { 0, 0, 0, 0 };
+            DML_BUF_TENSOR_DESC bda, bdb, bdo; DML_TENSOR_DESC_ tda, tdb, tdo;
+            make_tensor(&bda, &tda, 1, 4, dims, sizeof(a_vec));
+            make_tensor(&bdb, &tdb, 1, 4, dims, sizeof(b_scalar));
+            bdb.Strides = zero_strides;
+            make_tensor(&bdo, &tdo, 1, 4, dims, 4 * sizeof(float));
+            DML_BIN_DESC bind = { &tda, &tdb, &tdo };
+            DML_OP_DESC_ opd = { 4 /* ADD */, &bind };
+            IDMLOperator_C *op = NULL; IDMLCompiledOp_C *co = NULL; IDMLBindTable_C *bt = NULL;
+            CHECK(dev->v->CreateOperator(dev, &opd, &IID_IDMLOperator_, (void **)&op) == S_OK && op);
+            if (op) {
+                CHECK(op->v->QI(op, (const GUID *)bad, &tmp_out) == E_POINTER && tmp_out == NULL);
+                CHECK(dev->v->CompileOperator(dev, op, 0, &IID_IDMLCompiledOperator_, (void **)&co) == S_OK && co);
+                op->v->Release(op);
+            }
+            if (co) {
+                DML_BT_DESC btd = { co, 0, 0, 4 };
+                CHECK(dev->v->CreateBindingTable(dev, &btd, &IID_IDMLBindingTable_, (void **)&bt) == S_OK && bt);
+                if (bt) {
+                    DML_BUF_BIND in_bb[2] = { { &ra, 0, sizeof(a_vec) }, { &rb, 0, sizeof(b_scalar) } };
+                    DML_BIND_DESC in_bd[2] = { { 1, &in_bb[0] }, { 1, &in_bb[1] } };
+                    DML_BUF_BIND out_bb = { &ro, 16, 16 };
+                    DML_BIND_DESC out_bd = { 1, &out_bb };
+                    bt->v->BindInputs(bt, 2, in_bd);
+                    bt->v->BindOutputs(bt, 1, &out_bd);
+                    rec->v->RecordDispatch(rec, &mock_cl, co, bt);
+                    /* Sentinel prefix untouched, offset 16..32 written and flushed */
+                    CHECK_NEAR(out_arena[0], -1.0f); CHECK_NEAR(out_arena[3], -1.0f);
+                    CHECK_NEAR(out_arena[4], 15.0f); CHECK_NEAR(out_arena[5], 25.0f);
+                    CHECK_NEAR(out_arena[6], 35.0f); CHECK_NEAR(out_arena[7], 45.0f);
+                    CHECK(ro.last_unmap_begin == 16 && ro.last_unmap_end == 32);
+
+                    /* Huge 4 GiB size on bad buffer must be rejected safely without faulting (no i386 size_t truncation) */
+                    MockD3D12Res rbad = { g_mock_res_vtbl, 1, bad, 0, 0, 0, 0 };
+                    DML_BUF_BIND huge_bb = { &rbad, 0, 0x100000000ULL };
+                    DML_BIND_DESC huge_bd = { 1, &huge_bb };
+                    bt->v->BindOutputs(bt, 1, &huge_bd);
+                    rec->v->RecordDispatch(rec, &mock_cl, co, bt);
+                    CHECK(rbad.map_count == rbad.unmap_count);
+                    if (sizeof(void *) == 4) CHECK(rbad.map_count == 0);
+                    /* Overflowing offset + size rejected before Map on both arches */
+                    MockD3D12Res rovf = { g_mock_res_vtbl, 1, out_arena, 0, 0, 0, 0 };
+                    DML_BUF_BIND ovf_bb = { &rovf, 0xFFFFFFFFFFFFFFF0ULL, 32 };
+                    DML_BIND_DESC ovf_bd = { 1, &ovf_bb };
+                    bt->v->BindOutputs(bt, 1, &ovf_bd);
+                    rec->v->RecordDispatch(rec, &mock_cl, co, bt);
+                    CHECK(rovf.map_count == 0);
+                    bt->v->Release(bt);
+                }
+                co->v->Release(co);
+            }
+        }
+
+        /* (b) GEMM with [1,1,2,1] column-broadcast C when M == N == 2 */
+        {
+            float A[4] = { 1, 0, 0, 1 }, B[4] = { 2, 3, 4, 5 }, C_col[2] = { 10, 100 }, O[4] = { 0 };
+            /* Row 0 adds 10 -> [12, 13]; Row 1 adds 100 -> [104, 105] */
+            MockD3D12Res ra = { g_mock_res_vtbl, 1, A, 0, 0, 0, 0 };
+            MockD3D12Res rb = { g_mock_res_vtbl, 1, B, 0, 0, 0, 0 };
+            MockD3D12Res rc = { g_mock_res_vtbl, 1, C_col, 0, 0, 0, 0 };
+            MockD3D12Res ro = { g_mock_res_vtbl, 1, O, 0, 0, 0, 0 };
+            const uint32_t d22[4] = { 1, 1, 2, 2 }, d21[4] = { 1, 1, 2, 1 };
+            DML_BUF_TENSOR_DESC bda, bdb, bdc, bdo; DML_TENSOR_DESC_ tda, tdb, tdc, tdo;
+            make_tensor(&bda, &tda, 1, 4, d22, sizeof(A));
+            make_tensor(&bdb, &tdb, 1, 4, d22, sizeof(B));
+            make_tensor(&bdc, &tdc, 1, 4, d21, sizeof(C_col));
+            make_tensor(&bdo, &tdo, 1, 4, d22, sizeof(O));
+            DML_GEMM_DESC gd = { &tda, &tdb, &tdc, &tdo, 0, 0, 1.0f, 1.0f, NULL };
+            DML_OP_DESC_ opd = { 54 /* GEMM */, &gd };
+            MockD3D12Res *ins[3] = { &ra, &rb, &rc };
+            uint64_t ib[3] = { sizeof(A), sizeof(B), sizeof(C_col) };
+            run_dml_op(dev, rec, &mock_cl, &opd, 3, ins, ib, &ro, sizeof(O));
+            CHECK_NEAR(O[0], 12.0f);  CHECK_NEAR(O[1], 13.0f);
+            CHECK_NEAR(O[2], 104.0f); CHECK_NEAR(O[3], 105.0f);
+
+            /* Invalid GEMM shape (K mismatch) & bad FusedActivation->Desc rejected */
+            const uint32_t d23[4] = { 1, 1, 2, 3 };
+            DML_BUF_TENSOR_DESC bd_bad; DML_TENSOR_DESC_ td_bad;
+            make_tensor(&bd_bad, &td_bad, 1, 4, d23, 24);
+            DML_GEMM_DESC gd_k = { &tda, &td_bad, NULL, &tdo, 0, 0, 1.0f, 0.0f, NULL };
+            DML_OP_DESC_ op_k = { 54, &gd_k };
+            CHECK(dev->v->CreateOperator(dev, &op_k, &IID_IDMLOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
+
+            DML_OP_DESC_ bad_fa = { 40 /* LINEAR */, bad };
+            DML_GEMM_DESC gd_fa = { &tda, &tdb, NULL, &tdo, 0, 0, 1.0f, 0.0f, &bad_fa };
+            DML_OP_DESC_ op_fa = { 54, &gd_fa };
+            CHECK(dev->v->CreateOperator(dev, &op_fa, &IID_IDMLOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
+
+            /* Invalid REDUCE output shape & overflowing custom output stride rejected */
+            const uint32_t ax3[1] = { 3 };
+            DML_REDUCE_DESC r_bad_shape = { 10, &tda, &tdo /* dim3 != 1 */, 1, ax3 };
+            DML_OP_DESC_ op_rs = { 55, &r_bad_shape };
+            CHECK(dev->v->CreateOperator(dev, &op_rs, &IID_IDMLOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
+
+            const uint32_t huge_strides[4] = { 0x40000000u, 0x40000000u, 0x40000000u, 1 };
+            DML_BUF_TENSOR_DESC bd_ovf; DML_TENSOR_DESC_ td_ovf;
+            make_tensor(&bd_ovf, &td_ovf, 1, 4, d21, 8);
+            bd_ovf.Strides = huge_strides;
+            DML_REDUCE_DESC r_ovf = { 10, &tda, &td_ovf, 1, ax3 };
+            DML_OP_DESC_ op_ro = { 55, &r_ovf };
+            CHECK(dev->v->CreateOperator(dev, &op_ro, &IID_IDMLOperator_, &tmp_out) == E_INVALIDARG && tmp_out == NULL);
+        }
 
         rec->v->Release(rec);
     }
