@@ -1,5 +1,6 @@
 /* user32_events.cpp: DefWindowProc, moving and sizing toplevels, backend events (Wayland thread), hot keys (split from user32.cpp) */
 #include "user32_internal.h"
+#include "portal.h"
 
 /* ------------------------------------------------------------------ DefWindowProc */
 
@@ -1444,10 +1445,11 @@ void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
  * only while one of its windows has the keyboard focus (Wayland gives no global keyboard), so hot keys
  * fire then; system-wide shortcuts would need the desktop portal's GlobalShortcuts. */
 enum { MOD_ALT_ = 1, MOD_CONTROL_ = 2, MOD_SHIFT_ = 4, MOD_WIN_ = 8, MOD_NOREPEAT_ = 0x4000 };
-struct tt_hotkey { HWND hwnd; tt_thread *thread; int id; UINT mods, vk; };
+struct tt_hotkey { HWND hwnd; tt_thread *thread; int id; UINT mods, vk; uint64_t token; };
 static std::vector<tt_hotkey> hotkeys;
 static pthread_mutex_t hotkey_lock = PTHREAD_MUTEX_INITIALIZER;
 static int hotkey_count;   /* read without the lock: no registrations, no lookup per key */
+static uint64_t hotkey_next_token = 1;
 static UINT current_mods(void)
 {
     UINT m = 0;
@@ -1461,11 +1463,37 @@ static UINT current_mods(void)
  * registered, the combination taken for everyone, its key eaten and WM_HOTKEY piling up in the dead thread's
  * queue). Thread structs are never freed, so `finished` is safe to read; pruned under hotkey_lock wherever the
  * table is looked at (a thread that ends by TerminateThread or ExitThread runs none of user32's code). */
-static void hotkeys_prune_locked(void)
+static bool hotkeys_prune_locked(void)
 {
+    bool pruned = false;
     for (size_t i = hotkeys.size(); i-- > 0;)
-        if (__atomic_load_n(&hotkeys[i].thread->finished, __ATOMIC_ACQUIRE)) hotkeys.erase(hotkeys.begin() + (long)i);
+        if (__atomic_load_n(&hotkeys[i].thread->finished, __ATOMIC_ACQUIRE)) { hotkeys.erase(hotkeys.begin() + (long)i); pruned = true; }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    return pruned;
+}
+static std::vector<tt_portal_shortcut> hotkeys_portal_snapshot_locked(void)
+{
+    std::vector<tt_portal_shortcut> snap;
+    snap.reserve(hotkeys.size());
+    for (const tt_hotkey &k : hotkeys) snap.push_back({ k.token, k.mods & 0xFu, k.vk });
+    return snap;
+}
+static void hotkey_portal_activated(uint64_t token)
+{
+    tt_hotkey hit = {};
+    bool found = false;
+    bool pruned = false;
+    std::vector<tt_portal_shortcut> snap;
+    pthread_mutex_lock(&hotkey_lock);
+    pruned = hotkeys_prune_locked();
+    for (const tt_hotkey &k : hotkeys) {
+        if (k.token == token) { hit = k; found = true; break; }
+    }
+    if (pruned) snap = hotkeys_portal_snapshot_locked();
+    pthread_mutex_unlock(&hotkey_lock);
+    if (pruned) tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
+    if (found)
+        queue_post(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)), false, QS_POSTED_ | QS_HOTKEY_);
 }
 /* a key-down: a registered combination posts WM_HOTKEY and eats the key */
 bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
@@ -1488,10 +1516,15 @@ bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
 void tt_user32::hotkeys_window_destroyed(HWND h)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return;
+    bool removed = false;
+    std::vector<tt_portal_shortcut> snap;
     pthread_mutex_lock(&hotkey_lock);
-    for (size_t i = hotkeys.size(); i-- > 0;) if (hotkeys[i].hwnd == h) hotkeys.erase(hotkeys.begin() + (long)i);
+    for (size_t i = hotkeys.size(); i-- > 0;)
+        if (hotkeys[i].hwnd == h) { hotkeys.erase(hotkeys.begin() + (long)i); removed = true; }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    if (removed) snap = hotkeys_portal_snapshot_locked();
     pthread_mutex_unlock(&hotkey_lock);
+    if (removed) tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
 }
 /* the window's owner check: NULL is the thread, else a window of this thread */
 static bool hotkey_owner(HWND h)
@@ -1507,6 +1540,7 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
     if (!hotkey_owner(h)) return FALSE;
     if (vk > 0xFF || (mods & ~(UINT)(0xF | MOD_NOREPEAT_))) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
     tt_thread *me = tt_ensure_thread();
+    std::vector<tt_portal_shortcut> snap;
     pthread_mutex_lock(&hotkey_lock);
     hotkeys_prune_locked();
     tt_hotkey *same = nullptr;
@@ -1517,22 +1551,27 @@ static WINAPI BOOL tt_RegisterHotKey(HWND h, int id, UINT mods, UINT vk)
             tt_set_last_error(1409 /* ERROR_HOTKEY_ALREADY_REGISTERED */);
             return FALSE;
         }
-    if (same) { same->mods = mods; same->vk = vk; }   /* the same window and id: a new combination */
-    else { tt_thread_pin(me); hotkeys.push_back({ h, me, id, mods, vk }); }
+    if (same) { same->mods = mods; same->vk = vk; same->token = hotkey_next_token++; }   /* the same window and id: a new combination */
+    else { tt_thread_pin(me); hotkeys.push_back({ h, me, id, mods, vk, hotkey_next_token++ }); }
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+    snap = hotkeys_portal_snapshot_locked();
     pthread_mutex_unlock(&hotkey_lock);
+    tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
     return TRUE;
 }
 static WINAPI BOOL tt_UnregisterHotKey(HWND h, int id)
 {
     if (!hotkey_owner(h)) return FALSE;
     tt_thread *me = tt_ensure_thread();
+    std::vector<tt_portal_shortcut> snap;
     pthread_mutex_lock(&hotkey_lock);
     for (size_t i = 0; i < hotkeys.size(); i++)
         if (hotkeys[i].hwnd == h && hotkeys[i].id == id && (h || hotkeys[i].thread == me)) {
             hotkeys.erase(hotkeys.begin() + (long)i);
             __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
+            snap = hotkeys_portal_snapshot_locked();
             pthread_mutex_unlock(&hotkey_lock);
+            tt_portal_shortcuts_sync(snap, hotkey_portal_activated);
             return TRUE;
         }
     pthread_mutex_unlock(&hotkey_lock);

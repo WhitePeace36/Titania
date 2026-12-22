@@ -20,6 +20,7 @@
 #include <math.h>
 #include "xdg-shell-client-protocol.h"
 #include "text-input-unstable-v3-client-protocol.h"
+#include "tablet-unstable-v2-client-protocol.h"
 #include <string>
 #include <vector>
 #include "viewporter-client-protocol.h"
@@ -231,6 +232,9 @@ struct tt_wl_state {
     struct wl_seat *seat;
     struct wl_pointer *pointer;
     struct wl_keyboard *keyboard;
+    struct wl_touch *touch;
+    struct zwp_tablet_manager_v2 *tablet_mgr;
+    struct zwp_tablet_seat_v2 *tablet_seat;
     struct xdg_wm_base *wm_base;
     struct zxdg_decoration_manager_v1 *deco_mgr;
     struct wp_viewporter *viewporter;
@@ -248,6 +252,8 @@ struct tt_wl_state {
     struct zwp_idle_inhibit_manager_v1 *idle_mgr;
     struct zwp_idle_inhibitor_v1 *idle_inhibitor;
     struct wl_surface *inhibit_surface;
+    bool want_idle_inhibit;
+    std::vector<struct tt_wl_window *> toplevels;
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
     struct wp_alpha_modifier_v1 *alpha_mgr;   /* layered windows' constant alpha without touching the pixels */
@@ -388,6 +394,14 @@ void drop_dialog(struct tt_wl_window *ww);
 void drop_lock(bool unlock);
 void embeds_detach(struct wl_surface *s);
 void ensure_text_input(void);
+void text_input_forget(struct tt_wl_window *ww);
+void dnd_forget_window(struct tt_wl_window *ww);
+void ensure_tablet_seat(void);
+void release_tablet_seat(void);
+void touch_tablet_forget(struct tt_wl_window *ww);
+void reset_touch_state(void);
+void sync_idle_inhibit_locked(void);
+extern const struct wl_touch_listener touch_listener;
 void ensure_vk_surface(struct tt_wl_window *ww);
 uint32_t fs_settled(struct tt_wl_window *ww);
 bool max_settled(struct tt_wl_window *ww);

@@ -8439,3 +8439,17 @@ src/wasapi_com.h               ^(test_p5d_pipewire_audio_1440|audio|mmdevapi|mid
 src/winmm_midi.cpp             ^(test_p5d_pipewire_audio_1440|midi|winmm)\b
 src/winmm_wave.cpp             ^(test_p5d_pipewire_audio_1440|winmm|midi)\b
 tests/test_p5d_pipewire_audio_1440.c ^test_p5d_pipewire_audio_1440\b
+src/imm.cpp                    ^(test_p5b1_wayland_desktop_1440|ime|wave_1319_imm32_wayland)\b
+src/clipboard.cpp              ^(test_p5b1_wayland_desktop_1440|clipboard|oledrag|test_user32_clip_msg_p2_1438)\b
+src/wayland_clipboard.cpp      ^(test_p5b1_wayland_desktop_1440|clipboard|oledrag)\b
+src/wayland_input.cpp          ^(test_p5b1_wayland_desktop_1440|ime|keyboard|wlhints|wave_1319_imm32_wayland)\b
+src/user32_pointer.cpp         ^(test_p5b1_wayland_desktop_1440|user32ext)\b
+src/user32_events.cpp          ^(test_p5b1_wayland_desktop_1440|user32ext|test_user32_clip_msg_p2_1438)\b
+src/portal.cpp                 ^(test_p5b1_wayland_desktop_1440|filedlg|compat)\b
+src/ntdll_syscalls_ext.cpp     ^(test_p5b1_wayland_desktop_1440|compat|ntdll_ext_433|pace)\b
+src/kernel32_ext.cpp           ^(test_p5b1_wayland_desktop_1440|compat|kernelext)\b
+src/kernel32.cpp               ^(test_p5b1_wayland_desktop_1440|compat)\b
+src/wayland.cpp                ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdiwl)\b
+src/wayland_popup.cpp          ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdiwl)\b
+src/wayland_surface.cpp        ^(test_p5b1_wayland_desktop_1440|pace|wlhints|gdiwl)\b
+tests/test_p5b1_wayland_desktop_1440.c ^test_p5b1_wayland_desktop_1440\b

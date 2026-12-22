@@ -581,6 +581,7 @@ int tt_wl_focus_monitor(void)
 static void ensure_data_device(void)
 {
     ensure_text_input();
+    ensure_tablet_seat();
     if (wl.data_device || !wl.seat || !wl.data_device_mgr) return;
     snprintf(clip_marker, sizeof clip_marker, "application/x-titania-source;pid=%d", (int)getpid());
     drag_marker = clip_marker;
@@ -646,6 +647,17 @@ static void seat_caps(void *d, struct wl_seat *s, uint32_t caps)
         else wl_keyboard_destroy(wl.keyboard);
         wl.keyboard = NULL;
         kbd_lost = true;
+        need_flush = true;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !wl.touch) {
+        wl.touch = wl_seat_get_touch(s);
+        wl_touch_add_listener(wl.touch, &touch_listener, NULL);
+        need_flush = true;
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && wl.touch) {
+        reset_touch_state();
+        if (wl_touch_get_version(wl.touch) >= WL_TOUCH_RELEASE_SINCE_VERSION) wl_touch_release(wl.touch);
+        else wl_touch_destroy(wl.touch);
+        wl.touch = NULL;
         need_flush = true;
     }
     tt_wl_unlock();
@@ -731,6 +743,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wl_subcompositor_interface.name)) wl.subcompositor = BIND(wl_subcompositor_interface, 1);
     else if (!strcmp(iface, wl_shm_interface.name)) wl.shm = BIND(wl_shm_interface, 1);
     else if (!strcmp(iface, zwp_text_input_manager_v3_interface.name)) { wl.ti_mgr = BIND(zwp_text_input_manager_v3_interface, 1); ensure_text_input(); }
+    else if (!strcmp(iface, zwp_tablet_manager_v2_interface.name)) { wl.tablet_mgr = BIND(zwp_tablet_manager_v2_interface, 1); ensure_tablet_seat(); }
     else if (!strcmp(iface, wl_data_device_manager_interface.name)) { wl.data_device_mgr = BIND(wl_data_device_manager_interface, 3); ensure_data_device(); }
     else if (!strcmp(iface, wl_seat_interface.name) && !wl.seat) { wl.seat = BIND(wl_seat_interface, 9); wl_seat_add_listener(wl.seat, &seat_listener, NULL); ensure_idle_note(); }
     else if (!strcmp(iface, ext_idle_notifier_v1_interface.name)) { wl.idle_notifier = BIND(ext_idle_notifier_v1_interface, 2); ensure_idle_note(); }
@@ -741,7 +754,7 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, zwp_relative_pointer_manager_v1_interface.name)) wl.relptr_mgr = BIND(zwp_relative_pointer_manager_v1_interface, 1);
     else if (!strcmp(iface, zwp_pointer_constraints_v1_interface.name)) wl.constraints = BIND(zwp_pointer_constraints_v1_interface, 1);
     else if (!strcmp(iface, wp_cursor_shape_manager_v1_interface.name)) wl.cursor_mgr = BIND(wp_cursor_shape_manager_v1_interface, 1);
-    else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1);
+    else if (!strcmp(iface, zwp_idle_inhibit_manager_v1_interface.name)) { wl.idle_mgr = BIND(zwp_idle_inhibit_manager_v1_interface, 1); sync_idle_inhibit_locked(); }
     else if (!strcmp(iface, zxdg_output_manager_v1_interface.name)) {
         wl.xdg_output_mgr = BIND(zxdg_output_manager_v1_interface, 3);
         for (int i = 0; i < wl.nmonitors; i++) if (!wl.xdg_outputs[i] && wl.monitors[i] && wl.monitors[i]->output) {
@@ -1031,13 +1044,44 @@ static void wl_init(void)
 }
 bool tt_wl_available(void) { pthread_once(&init_once, wl_init); return wl.ok; }
 
+void tt_wl::sync_idle_inhibit_locked(void)
+{
+    if (!wl.idle_mgr) return;
+    if (!wl.want_idle_inhibit) {
+        if (wl.idle_inhibitor) {
+            zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor);
+            wl.idle_inhibitor = NULL;
+            wl.inhibit_surface = NULL;
+            wl_mark_flush();
+        }
+        return;
+    }
+    struct wl_surface *target = (wl.keyboard_focus && wl.keyboard_focus->surface) ? wl.keyboard_focus->surface : NULL;
+    if (!target) {
+        for (struct tt_wl_window *w : wl.toplevels) {
+            if (w && w->shown && w->surface) { target = w->surface; break; }
+        }
+    }
+    if (wl.idle_inhibitor && wl.inhibit_surface == target) return;
+    if (wl.idle_inhibitor) {
+        zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor);
+        wl.idle_inhibitor = NULL;
+        wl.inhibit_surface = NULL;
+        wl_mark_flush();
+    }
+    if (target) {
+        wl.inhibit_surface = target;
+        wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, target);
+        wl_mark_flush();
+    }
+}
+
 void tt_wl_idle_inhibit(bool on)
 {
-    if (!tt_wl_available() || !wl.idle_mgr) return;
+    if (!tt_wl_available()) return;
     tt_wl_lock();
-    struct tt_wl_window *f = wl.keyboard_focus;
-    if (on && !wl.idle_inhibitor && f && f->surface) { wl.inhibit_surface = f->surface; wl.idle_inhibitor = zwp_idle_inhibit_manager_v1_create_inhibitor(wl.idle_mgr, f->surface); }
-    else if (!on && wl.idle_inhibitor) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; }
+    wl.want_idle_inhibit = on;
+    sync_idle_inhibit_locked();
     tt_wl_unlock();
     flush();
 }

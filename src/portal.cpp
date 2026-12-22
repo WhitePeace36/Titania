@@ -11,11 +11,15 @@
 #include "portal.h"
 #include "dbus_dl.h"
 #include "util/file_url.h"
+#include "util/poll_eintr.h"
 #include <ctype.h>
 #include <dlfcn.h>
+#include <sys/eventfd.h>
 #include <type_traits>
 #include <pthread.h>
 #include <unistd.h>
+
+extern bool tt_wl_available(void);
 
 namespace {
 
@@ -322,4 +326,431 @@ bool tt_dbus_load()
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, dbus_load_once);
     return tt_dbus.ok;
+}
+
+/* ------------------------------------------------------------------ GlobalShortcuts & Inhibit (non-blocking) */
+namespace {
+
+bool dbus_desktop_ready()
+{
+    const char *bus = getenv("DBUS_SESSION_BUS_ADDRESS");
+    return bus && *bus && tt_wl_available();
+}
+
+bool dbus_has_owner(DBusConnection *c, const char *name)
+{
+    DBusMessage *m = dbus.new_method_call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameHasOwner");
+    if (!m) return false;
+    DBusMessageIter_ it;
+    dbus.iter_init_append(m, &it);
+    tt_dbus_append_str(&it, name);
+    DBusError_ err;
+    dbus.error_init(&err);
+    DBusMessage *r = dbus.send_with_reply_and_block(c, m, 1000, &err);
+    dbus.message_unref(m);
+    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    unsigned has = 0;
+    if (r) {
+        DBusMessageIter_ ri;
+        if (dbus.iter_init(r, &ri) && dbus.iter_get_arg_type(&ri) == T_BOOLEAN)
+            dbus.iter_get_basic(&ri, &has);
+        dbus.message_unref(r);
+    }
+    return has != 0;
+}
+
+std::string xdg_trigger_of(UINT mods, UINT vk)
+{
+    std::string t;
+    if (mods & 2u) t += "CTRL+";
+    if (mods & 1u) t += "ALT+";
+    if (mods & 4u) t += "SHIFT+";
+    if (mods & 8u) t += "LOGO+";
+    if (vk >= 'A' && vk <= 'Z') { t += (char)(vk + ('a' - 'A')); return t; }
+    if (vk >= '0' && vk <= '9') { t += (char)vk; return t; }
+    if (vk >= 0x70 && vk <= 0x87) { t += "F" + std::to_string(vk - 0x70 + 1); return t; }
+    switch (vk) {
+    case 0x08: t += "BackSpace"; break;
+    case 0x09: t += "Tab"; break;
+    case 0x0D: t += "Return"; break;
+    case 0x1B: t += "Escape"; break;
+    case 0x20: t += "space"; break;
+    case 0x21: t += "Prior"; break;
+    case 0x22: t += "Next"; break;
+    case 0x23: t += "End"; break;
+    case 0x24: t += "Home"; break;
+    case 0x25: t += "Left"; break;
+    case 0x26: t += "Up"; break;
+    case 0x27: t += "Right"; break;
+    case 0x28: t += "Down"; break;
+    case 0x2C: t += "Print"; break;
+    case 0x2D: t += "Insert"; break;
+    case 0x2E: t += "Delete"; break;
+    default: return std::string();
+    }
+    return t;
+}
+
+/* ---- GlobalShortcuts worker ---- */
+pthread_mutex_t gs_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<tt_portal_shortcut> gs_desired;
+tt_portal_shortcut_cb gs_cb = nullptr;
+bool gs_dirty = false;
+bool gs_started = false;
+int gs_wake_fd = -1;
+int gs_unavailable = 0;
+
+void gs_close_session(DBusConnection *c, std::string &session_path)
+{
+    if (session_path.empty()) return;
+    if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", session_path.c_str(), "org.freedesktop.portal.Session", "Close")) {
+        dbus.send(c, m, nullptr);
+        dbus.message_unref(m);
+        dbus.flush(c);
+    }
+    session_path.clear();
+}
+
+void *gs_worker(void *)
+{
+    if (!tt_dbus_load() || !dbus.get_unix_fd) { __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
+    DBusError_ err;
+    dbus.error_init(&err);
+    DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
+    if (!c) { dbus.error_free(&err); __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
+    dbus.set_exit_on_disconnect(c, 0);
+    if (!dbus_has_owner(c, "org.freedesktop.portal.Desktop")) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE);
+        return nullptr;
+    }
+    const char *unique = dbus.bus_get_unique_name(c);
+    int dbus_fd = -1;
+    if (!unique || !unique[0] || !dbus.get_unix_fd(c, &dbus_fd) || dbus_fd < 0) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE);
+        return nullptr;
+    }
+    std::string sender = unique[0] == ':' ? unique + 1 : unique;
+    for (char &ch : sender) if (ch == '.') ch = '_';
+    dbus.bus_add_match(c, "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.GlobalShortcuts',member='Activated'", &err);
+    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+
+    std::string session_path, pending_req_path;
+    uint32_t create_serial = 0;
+    bool creating = false, need_bind = false;
+    std::vector<tt_portal_shortcut> cur_list;
+
+    for (;;) {
+        if (!dbus.connection_get_is_connected(c)) break;
+        bool dirty = false;
+        pthread_mutex_lock(&gs_lock);
+        if (gs_dirty) { cur_list = gs_desired; gs_dirty = false; dirty = true; }
+        pthread_mutex_unlock(&gs_lock);
+
+        if (dirty) {
+            if (cur_list.empty()) {
+                gs_close_session(c, session_path);
+                creating = false; need_bind = false; pending_req_path.clear(); create_serial = 0;
+            } else if (session_path.empty()) {
+                if (!creating) {
+                    char tok[64], stok[64];
+                    unsigned n = __atomic_add_fetch(&token_counter, 1, __ATOMIC_RELAXED);
+                    snprintf(tok, sizeof tok, "ttgs%d_%u", (int)getpid(), n);
+                    snprintf(stok, sizeof stok, "ttgss%d_%u", (int)getpid(), n);
+                    pending_req_path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + tok;
+                    std::string match = "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response',path='" + pending_req_path + "'";
+                    dbus.bus_add_match(c, match.c_str(), &err);
+                    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+                    if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "CreateSession")) {
+                        DBusMessageIter_ it, arr;
+                        dbus.iter_init_append(m, &it);
+                        dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+                        Dict d{ &arr, {}, {} };
+                        d.str("handle_token", tok);
+                        d.str("session_handle_token", stok);
+                        dbus.iter_close_container(&it, &arr);
+                        if (dbus.send(c, m, &create_serial)) { creating = true; dbus.flush(c); }
+                        dbus.message_unref(m);
+                    }
+                }
+            } else {
+                need_bind = true;
+            }
+        }
+
+        if (need_bind && !session_path.empty() && !cur_list.empty()) {
+            need_bind = false;
+            if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.GlobalShortcuts", "BindShortcuts")) {
+                char tok[64];
+                snprintf(tok, sizeof tok, "ttgb%d_%u", (int)getpid(), __atomic_add_fetch(&token_counter, 1, __ATOMIC_RELAXED));
+                DBusMessageIter_ it, sarr, opts;
+                dbus.iter_init_append(m, &it);
+                const char *sp = session_path.c_str();
+                dbus.iter_append_basic(&it, 'o', &sp);
+                dbus.iter_open_container(&it, T_ARRAY, "(sa{sv})", &sarr);
+                for (const tt_portal_shortcut &sc : cur_list) {
+                    std::string trig = xdg_trigger_of(sc.mods, sc.vk);
+                    char idb[32];
+                    snprintf(idb, sizeof idb, "tt_%llu", (unsigned long long)sc.key);
+                    DBusMessageIter_ st, darr;
+                    dbus.iter_open_container(&sarr, T_STRUCT, nullptr, &st);
+                    tt_dbus_append_str(&st, idb);
+                    dbus.iter_open_container(&st, T_ARRAY, "{sv}", &darr);
+                    Dict sd{ &darr, {}, {} };
+                    sd.str("description", trig.empty() ? std::string("Application Hotkey") : ("Hotkey " + trig));
+                    if (!trig.empty()) sd.str("preferred_trigger", trig);
+                    dbus.iter_close_container(&st, &darr);
+                    dbus.iter_close_container(&sarr, &st);
+                }
+                dbus.iter_close_container(&it, &sarr);
+                tt_dbus_append_str(&it, "");   /* parent_window */
+                dbus.iter_open_container(&it, T_ARRAY, "{sv}", &opts);
+                Dict od{ &opts, {}, {} };
+                od.str("handle_token", tok);
+                dbus.iter_close_container(&it, &opts);
+                dbus.send(c, m, nullptr);
+                dbus.message_unref(m);
+                dbus.flush(c);
+            }
+        }
+
+        if (!dbus.read_write(c, 0)) break;
+        bool fatal = false;
+        while (DBusMessage *msg = dbus.pop_message(c)) {
+            if (creating && create_serial && dbus.get_reply_serial(msg) == create_serial) {
+                create_serial = 0;
+                if (dbus.get_type(msg) != 2 /* METHOD_RETURN */) {
+                    fatal = true;
+                } else {
+                    DBusMessageIter_ ri;
+                    const char *arg = nullptr;
+                    if (dbus.iter_init(msg, &ri) && dbus.iter_get_arg_type(&ri) == 'o') {
+                        dbus.iter_get_basic(&ri, &arg);
+                        if (arg && pending_req_path != arg) {
+                            pending_req_path = arg;
+                            std::string match = "type='signal',sender='org.freedesktop.portal.Desktop',interface='org.freedesktop.portal.Request',member='Response',path='" + pending_req_path + "'";
+                            dbus.bus_add_match(c, match.c_str(), &err);
+                            if (dbus.error_is_set(&err)) dbus.error_free(&err);
+                        }
+                    }
+                }
+            } else if (creating && dbus.is_signal(msg, "org.freedesktop.portal.Request", "Response") &&
+                       dbus.get_path(msg) && pending_req_path == dbus.get_path(msg)) {
+                creating = false;
+                DBusMessageIter_ si;
+                unsigned code = 2;
+                if (dbus.iter_init(msg, &si) && dbus.iter_get_arg_type(&si) == T_UINT32) {
+                    dbus.iter_get_basic(&si, &code);
+                    if (code == 0 && dbus.iter_next(&si) && dbus.iter_get_arg_type(&si) == T_ARRAY) {
+                        DBusMessageIter_ dict;
+                        dbus.iter_recurse(&si, &dict);
+                        for (; dbus.iter_get_arg_type(&dict) == T_DICT; dbus.iter_next(&dict)) {
+                            DBusMessageIter_ e, v;
+                            const char *key = nullptr;
+                            dbus.iter_recurse(&dict, &e);
+                            if (dbus.iter_get_arg_type(&e) != T_STRING) continue;
+                            dbus.iter_get_basic(&e, &key);
+                            if (!key || strcmp(key, "session_handle") != 0 || !dbus.iter_next(&e) || dbus.iter_get_arg_type(&e) != T_VARIANT) continue;
+                            dbus.iter_recurse(&e, &v);
+                            int vt = dbus.iter_get_arg_type(&v);
+                            if (vt == T_STRING || vt == 'o') {
+                                const char *sh = nullptr;
+                                dbus.iter_get_basic(&v, &sh);
+                                if (sh && *sh) { session_path = sh; need_bind = !cur_list.empty(); }
+                            }
+                        }
+                    }
+                }
+                if (code != 0 || session_path.empty()) fatal = true;
+            } else if (dbus.is_signal(msg, "org.freedesktop.portal.GlobalShortcuts", "Activated")) {
+                DBusMessageIter_ si;
+                if (dbus.iter_init(msg, &si) && (dbus.iter_get_arg_type(&si) == 'o' || dbus.iter_get_arg_type(&si) == T_STRING)) {
+                    const char *sh = nullptr, *sid = nullptr;
+                    dbus.iter_get_basic(&si, &sh);
+                    if (sh && session_path == sh && dbus.iter_next(&si) && dbus.iter_get_arg_type(&si) == T_STRING) {
+                        dbus.iter_get_basic(&si, &sid);
+                        if (sid && !strncmp(sid, "tt_", 3)) {
+                            uint64_t key = strtoull(sid + 3, nullptr, 10);
+                            pthread_mutex_lock(&gs_lock);
+                            tt_portal_shortcut_cb cb = gs_cb;
+                            pthread_mutex_unlock(&gs_lock);
+                            if (cb && key) cb(key);
+                        }
+                    }
+                }
+            }
+            dbus.message_unref(msg);
+        }
+        if (fatal) { __atomic_store_n(&gs_unavailable, 1, __ATOMIC_RELEASE); break; }
+
+        struct pollfd pfds[2] = { { dbus_fd, POLLIN, 0 }, { gs_wake_fd, POLLIN, 0 } };
+        if (tt_poll_eintr(pfds, 2, -1) < 0) break;
+        if (pfds[1].revents & POLLIN) { uint64_t v; (void)read(gs_wake_fd, &v, sizeof v); }
+    }
+    gs_close_session(c, session_path);
+    dbus.connection_close(c);
+    dbus.connection_unref(c);
+    return nullptr;
+}
+
+/* ---- Idle / Sleep Inhibit worker ---- */
+pthread_mutex_t inh_lock = PTHREAD_MUTEX_INITIALIZER;
+bool inh_want_disp = false, inh_want_sys = false, inh_started = false;
+int inh_wake_fd = -1;
+int inh_unavailable = 0;
+
+void *inh_worker(void *)
+{
+    if (!tt_dbus_load()) { __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
+    DBusError_ err;
+    dbus.error_init(&err);
+    DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
+    if (!c) { dbus.error_free(&err); __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); return nullptr; }
+    dbus.set_exit_on_disconnect(c, 0);
+    bool use_portal = dbus_has_owner(c, "org.freedesktop.portal.Desktop");
+    bool use_ss = !use_portal && dbus_has_owner(c, "org.freedesktop.ScreenSaver");
+    if (!use_portal && !use_ss) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE);
+        return nullptr;
+    }
+
+    unsigned cur_flags = 0;
+    std::string req_path;
+    uint32_t ss_cookie = 0;
+
+    auto release_hold = [&]() {
+        if (!req_path.empty()) {
+            if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", req_path.c_str(), "org.freedesktop.portal.Request", "Close")) {
+                dbus.send(c, m, nullptr);
+                dbus.message_unref(m);
+                dbus.flush(c);
+            }
+            req_path.clear();
+        }
+        if (ss_cookie) {
+            if (DBusMessage *m = dbus.new_method_call("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "UnInhibit")) {
+                DBusMessageIter_ it;
+                dbus.iter_init_append(m, &it);
+                dbus.iter_append_basic(&it, T_UINT32, &ss_cookie);
+                dbus.send(c, m, nullptr);
+                dbus.message_unref(m);
+                dbus.flush(c);
+            }
+            ss_cookie = 0;
+        }
+    };
+
+    for (;;) {
+        if (!dbus.connection_get_is_connected(c)) break;
+        pthread_mutex_lock(&inh_lock);
+        bool wd = inh_want_disp, ws = inh_want_sys;
+        pthread_mutex_unlock(&inh_lock);
+        unsigned flags = (ws ? 4u /* Suspend */ : 0u) | (wd ? 8u /* Idle */ : 0u);
+        if (flags != cur_flags) {
+            release_hold();
+            if (flags && use_portal) {
+                if (DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Inhibit", "Inhibit")) {
+                    DBusMessageIter_ it, arr;
+                    dbus.iter_init_append(m, &it);
+                    tt_dbus_append_str(&it, "");
+                    dbus.iter_append_basic(&it, T_UINT32, &flags);
+                    dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+                    Dict d{ &arr, {}, {} };
+                    d.str("reason", "Windows application active");
+                    dbus.iter_close_container(&it, &arr);
+                    DBusMessage *r = dbus.send_with_reply_and_block(c, m, 1000, &err);
+                    dbus.message_unref(m);
+                    if (dbus.error_is_set(&err)) {
+                        dbus.error_free(&err);
+                        use_portal = false;
+                        use_ss = dbus_has_owner(c, "org.freedesktop.ScreenSaver");
+                    }
+                    if (r) {
+                        DBusMessageIter_ ri;
+                        const char *p = nullptr;
+                        if (dbus.iter_init(r, &ri) && dbus.iter_get_arg_type(&ri) == 'o') {
+                            dbus.iter_get_basic(&ri, &p);
+                            if (p && *p) req_path = p;
+                        }
+                        dbus.message_unref(r);
+                    }
+                }
+            }
+            if (wd && !use_portal && use_ss && req_path.empty()) {
+                if (DBusMessage *m = dbus.new_method_call("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver", "Inhibit")) {
+                    DBusMessageIter_ it;
+                    dbus.iter_init_append(m, &it);
+                    tt_dbus_append_str(&it, "Titania");
+                    tt_dbus_append_str(&it, "Windows application active");
+                    DBusMessage *r = dbus.send_with_reply_and_block(c, m, 1000, &err);
+                    dbus.message_unref(m);
+                    if (dbus.error_is_set(&err)) { dbus.error_free(&err); use_ss = false; }
+                    if (r) {
+                        DBusMessageIter_ ri;
+                        if (dbus.iter_init(r, &ri) && dbus.iter_get_arg_type(&ri) == T_UINT32)
+                            dbus.iter_get_basic(&ri, &ss_cookie);
+                        dbus.message_unref(r);
+                    }
+                }
+            }
+            cur_flags = flags;
+            if (!use_portal && !use_ss) { __atomic_store_n(&inh_unavailable, 1, __ATOMIC_RELEASE); break; }
+        }
+        struct pollfd pfd = { inh_wake_fd, POLLIN, 0 };
+        if (tt_poll_eintr(&pfd, 1, -1) < 0) break;
+        if (pfd.revents & POLLIN) { uint64_t v; (void)read(inh_wake_fd, &v, sizeof v); }
+    }
+    release_hold();
+    dbus.connection_close(c);
+    dbus.connection_unref(c);
+    return nullptr;
+}
+
+}   /* namespace */
+
+void tt_portal_shortcuts_sync(const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb)
+{
+    if (__atomic_load_n(&gs_unavailable, __ATOMIC_ACQUIRE) || !dbus_desktop_ready()) return;
+    pthread_mutex_lock(&gs_lock);
+    gs_desired = list;
+    gs_cb = cb;
+    gs_dirty = true;
+    if (!gs_started) {
+        if (list.empty()) { pthread_mutex_unlock(&gs_lock); return; }
+        gs_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (gs_wake_fd >= 0) {
+            pthread_t t; pthread_attr_t a;
+            pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&t, &a, gs_worker, nullptr) == 0) gs_started = true;
+            else { close(gs_wake_fd); gs_wake_fd = -1; }
+            pthread_attr_destroy(&a);
+        }
+    }
+    int fd = gs_wake_fd;
+    pthread_mutex_unlock(&gs_lock);
+    if (fd >= 0) { uint64_t one = 1; (void)write(fd, &one, sizeof one); }
+}
+
+void tt_portal_idle_inhibit(bool display, bool system)
+{
+    if (__atomic_load_n(&inh_unavailable, __ATOMIC_ACQUIRE) || !dbus_desktop_ready()) return;
+    pthread_mutex_lock(&inh_lock);
+    inh_want_disp = display;
+    inh_want_sys = system;
+    if (!inh_started) {
+        if (!display && !system) { pthread_mutex_unlock(&inh_lock); return; }
+        inh_wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        if (inh_wake_fd >= 0) {
+            pthread_t t; pthread_attr_t a;
+            pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&t, &a, inh_worker, nullptr) == 0) inh_started = true;
+            else { close(inh_wake_fd); inh_wake_fd = -1; }
+            pthread_attr_destroy(&a);
+        }
+    }
+    int fd = inh_wake_fd;
+    pthread_mutex_unlock(&inh_lock);
+    if (fd >= 0) { uint64_t one = 1; (void)write(fd, &one, sizeof one); }
 }

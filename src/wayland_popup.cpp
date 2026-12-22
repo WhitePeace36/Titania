@@ -755,6 +755,7 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
                 ww->shown = true;
                 ww->configured = false;
                 wl_surface_commit(ww->surface);    /* initial commit without buffer -> configure */
+                sync_idle_inhibit_locked();
             }
         }
     } else if (!show && ww->shown) {
@@ -824,6 +825,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     if (ww->attn) { ww->attn->ww = NULL; ww->attn = NULL; }   /* its token comes for nobody */
     if (ww->act) { ww->act->ww = NULL; ww->act = NULL; }
     warp_forget(ww);
+    text_input_forget(ww);
+    dnd_forget_window(ww);
+    touch_tablet_forget(ww);
+    wl.toplevels.erase(std::remove(wl.toplevels.begin(), wl.toplevels.end(), ww), wl.toplevels.end());
     if (wl.confine_ww == ww) wl.confine_ww = NULL;   /* ClipCursor's window: its confinement ends with it */
     /* a compositor move/resize of this window ends with it: later pointer events must not take the dead
      * window for the grab's owner, and user32 learns that the drag is over (its hand drag state) */
@@ -847,6 +852,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
         if (mine(wl.inhibit_surface)) wl.inhibit_surface = NULL;
         if (mine(wl.locked_surface)) wl.locked_surface = NULL;
     }
+    if (wl.want_idle_inhibit && !wl.idle_inhibitor) sync_idle_inhibit_locked();
     ww->win = NULL;
     if (ww->surface) embeds_detach(ww->surface);
     ww->gdi_last = -1;

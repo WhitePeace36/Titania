@@ -375,19 +375,45 @@ void report_cursor(HWND h)
 {
     if (!h) return;
     imc_ref c = window_ctx(h);
-    POINT p = { 0, 0 }; int height = 16;
+    POINT p = { 0, 0 }; int width = 1, height = 16;
     bool have_pos = false;
     if (c) {
         tt::ScopedLock l(imm_lock);
-        if (c->ic.cfCandForm[0].dwIndex != (DWORD)-1 && (c->ic.cfCandForm[0].dwStyle & 0x40 /* CFS_CANDIDATEPOS */)) { p = c->ic.cfCandForm[0].ptCurrentPos; have_pos = true; }
-        else if ((c->ic.fdwInit & INIT_COMPFORM_) && (c->ic.cfCompForm.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */))) { p = c->ic.cfCompForm.ptCurrentPos; have_pos = true; }
+        if (c->ic.cfCandForm[0].dwIndex != (DWORD)-1 &&
+            (c->ic.cfCandForm[0].dwStyle & (0x40 /* CFS_CANDIDATEPOS */ | 0x80 /* CFS_EXCLUDE */))) {
+            p = c->ic.cfCandForm[0].ptCurrentPos;
+            if (c->ic.cfCandForm[0].dwStyle & 0x80 /* CFS_EXCLUDE */) {
+                int rw = c->ic.cfCandForm[0].rcArea.right - c->ic.cfCandForm[0].rcArea.left;
+                int rh = c->ic.cfCandForm[0].rcArea.bottom - c->ic.cfCandForm[0].rcArea.top;
+                if (rw > 0) width = rw;
+                if (rh > 0) height = rh;
+            }
+            have_pos = true;
+        } else if ((c->ic.fdwInit & INIT_COMPFORM_) &&
+                   (c->ic.cfCompForm.dwStyle & (2 /* CFS_POINT */ | 1 /* CFS_RECT */ | 0x20 /* CFS_FORCE_POSITION */))) {
+            p = c->ic.cfCompForm.ptCurrentPos;
+            if (c->ic.cfCompForm.dwStyle & 1 /* CFS_RECT */) {
+                int rh = c->ic.cfCompForm.rcArea.bottom - c->ic.cfCompForm.rcArea.top;
+                if (rh > 0) height = rh;
+            }
+            have_pos = true;
+        }
     }
-    if (!have_pos) api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(&p);
+    if (!have_pos) {
+        HWND ch = nullptr; RECT cr = {}; bool vis = false;
+        if (tt_caret_info(&ch, &cr, &vis) && ch == h) {
+            p.x = cr.left; p.y = cr.top;
+            if (cr.right > cr.left) width = cr.right - cr.left;
+            if (cr.bottom > cr.top) height = cr.bottom - cr.top;
+        } else {
+            api<BOOL (WINAPI *)(POINT *)>("user32", "GetCaretPos")(&p);
+        }
+    }
     api<BOOL (WINAPI *)(HWND, POINT *)>("user32", "ClientToScreen")(h, &p);
     tt_window *top = tt_window_get(api<HWND (WINAPI *)(HWND, UINT)>("user32", "GetAncestor")(h, 2 /* GA_ROOT */));
     if (!top) return;
     RECT sr; tt_window_surface_rect(top, &sr);
-    tt_wl_text_input_cursor(top->wl, p.x - sr.left, p.y - sr.top, 1, height);
+    tt_wl_text_input_cursor(top->wl, p.x - sr.left, p.y - sr.top, width > 0 ? width : 1, height > 0 ? height : 1);
 }
 
 /* builtin text-input controls (EDIT, RichEdit*, Msftedit) accept text without an explicit Imm* opt-in */
@@ -488,10 +514,11 @@ void apply(void *p)
             {
                 tt::ScopedLock l(imm_lock);
                 if (had_result) c->result = e->commit;
-                size_t old = c->comp.size();
+                std::u16string old_comp = std::move(c->comp);
                 c->comp = e->preedit;
                 c->app_comp = false;
-                size_t common = 0; while (common < old && common < c->comp.size()) common++;
+                size_t common = 0;
+                while (common < old_comp.size() && common < c->comp.size() && old_comp[common] == c->comp[common]) common++;
                 c->delta = (int)common;
                 c->cursor = e->cbegin >= 0 ? e->cbegin : (int)c->comp.size();
                 c->target_begin = e->cbegin; c->target_end = e->cend;

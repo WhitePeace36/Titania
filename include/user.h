@@ -333,6 +333,26 @@ void tt_user_input_batch_end(void);
 void tt_user_on_pointer_button(tt_window *w, uint32_t button, bool down);
 void tt_user_on_pointer_axis(tt_window *w, bool horizontal, int value120);
 void tt_user_on_pointer_enter(tt_window *w, bool entered);
+struct tt_wl_touch_contact {
+    tt_window *win;
+    int32_t id;          /* Wayland touch slot id */
+    double sx, sy;       /* surface-mapped application units */
+    double major, minor; /* contact ellipse (surface units, 0 if unknown) */
+    int32_t orientation; /* degrees 0..359 */
+    uint8_t state;       /* 0 = update, 1 = down, 2 = up, 3 = cancel */
+};
+void tt_user_on_touch_frame(const tt_wl_touch_contact *contacts, size_t count);
+struct tt_wl_pen_event {
+    tt_window *win;
+    uint32_t tool_id;    /* stable per-tool pointer id */
+    double sx, sy;       /* surface-mapped application units */
+    uint32_t pressure;   /* 0..65535 (Wayland normalized) */
+    int32_t tilt_x;      /* degrees (-90..90) */
+    int32_t tilt_y;      /* degrees (-90..90) */
+    uint32_t rotation;   /* degrees (0..359) */
+    uint8_t flags;       /* bit0: in_range, bit1: in_contact, bit2: barrel, bit3: inverted/eraser, bit4: enter, bit5: leave, bit6: down, bit7: up */
+};
+void tt_user_on_pen_frame(const tt_wl_pen_event *ev);
 void tt_user_on_grab_end(tt_window *w);           /* the compositor's move/resize of w ended */
 void tt_user_on_pointer_buttons_lost(void);       /* the pointer left with buttons held: their releases go elsewhere */
 void tt_user_on_monitors_changed(void);

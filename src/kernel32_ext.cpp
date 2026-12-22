@@ -277,11 +277,13 @@ static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
  * Closing the last handle ends the request's holds. */
 constexpr int POWER_REQ_KIND = 0x50575251;   /* "PWRQ" */
 struct power_req { LONG count[4]; };
-extern void tt_power_hold(int delta);
+extern void tt_power_hold(int display_delta, int system_delta);
 static void power_destroy(void *p)
 {
     power_req *r = (power_req *)p;
-    for (int i = 0; i < 2; i++) if (r->count[i] > 0) tt_power_hold(-1);
+    int dd = r->count[0] > 0 ? -1 : 0;
+    int sd = r->count[1] > 0 ? -1 : 0;
+    if (dd || sd) tt_power_hold(dd, sd);
     delete r;
 }
 static WINAPI HANDLE tt_PowerCreateRequest(void *ctx)
@@ -317,7 +319,8 @@ static WINAPI BOOL tt_PowerSetRequest(HANDLE h, int type)
     tt::Ref r;
     LONG *c = power_count(h, type, r);
     if (!c) return FALSE;
-    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1 && type < 2) tt_power_hold(1);
+    if (__atomic_add_fetch(c, 1, __ATOMIC_ACQ_REL) == 1 && type < 2)
+        tt_power_hold(type == 0 ? 1 : 0, type == 1 ? 1 : 0);
     return TRUE;
 }
 static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
@@ -328,7 +331,8 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
     LONG n = __atomic_load_n(c, __ATOMIC_ACQUIRE);
     do if (n <= 0) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* not set */
     while (!__atomic_compare_exchange_n(c, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    if (n == 1 && type < 2) tt_power_hold(-1);
+    if (n == 1 && type < 2)
+        tt_power_hold(type == 0 ? -1 : 0, type == 1 ? -1 : 0);
     return TRUE;
 }
 

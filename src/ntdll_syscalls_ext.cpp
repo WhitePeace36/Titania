@@ -62,6 +62,7 @@
 #include <new>
 
 extern void tt_wl_idle_inhibit(bool on);
+extern void tt_portal_idle_inhibit(bool display, bool system);
 extern bool tt_privilege_enabled(DWORD luid);
 struct SD_;
 namespace tt_sec { bool probe_sd_read(const SD_ *sd, NTSTATUS *status); }   /* security.cpp: a descriptor, its SIDs and ACLs */
@@ -2711,22 +2712,34 @@ static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_
     return ST_PRIVILEGE_NOT_HELD;
 }
 
-/* Execution state: each thread's own (SetThreadExecutionState); the screen stays awake while any thread asks for the
- * system or display continuously or a power request (PowerSetRequest) holds it. A thread's request ends with it. */
+/* Execution state: each thread's own (SetThreadExecutionState); display holds drive Wayland
+ * zwp_idle_inhibit_manager_v1 and both display/system holds drive optional non-blocking D-Bus
+ * inhibition (shared with PowerSetRequest). A thread's request ends automatically on thread exit. */
 static __thread ULONG tls_exec_state = 0x80000000u; /* ES_CONTINUOUS */
 static pthread_mutex_t power_hold_lock = PTHREAD_MUTEX_INITIALIZER;
-static int power_holds;
+static int power_display_holds, power_system_holds;
 static pthread_key_t exec_key;
 static pthread_once_t exec_key_once = PTHREAD_ONCE_INIT;
-/* delta: +1 a new holder, -1 one gone, 0 none changed (asks again: the inhibitor needs a focused surface) */
-void tt_power_hold(int delta)
+void tt_power_hold(int display_delta, int system_delta)
 {
     pthread_mutex_lock(&power_hold_lock);
-    power_holds += delta;
-    if (delta || power_holds > 0) tt_wl_idle_inhibit(power_holds > 0);   /* (nothing held, nothing changed: no Wayland) */
+    bool was_disp = power_display_holds > 0, was_sys = power_system_holds > 0;
+    power_display_holds += display_delta;
+    if (power_display_holds < 0) power_display_holds = 0;
+    power_system_holds += system_delta;
+    if (power_system_holds < 0) power_system_holds = 0;
+    bool now_disp = power_display_holds > 0, now_sys = power_system_holds > 0;
+    if (display_delta != 0 || now_disp) tt_wl_idle_inhibit(now_disp);
+    if (was_disp != now_disp || was_sys != now_sys) tt_portal_idle_inhibit(now_disp, now_sys);
     pthread_mutex_unlock(&power_hold_lock);
 }
-static void exec_thread_end(void *) { tt_power_hold(-1); }
+static void exec_thread_end(void *val)
+{
+    uintptr_t bits = (uintptr_t)val;
+    int dd = (bits & 2u) ? -1 : 0;
+    int sd = (bits & 1u) ? -1 : 0;
+    if (dd || sd) tt_power_hold(dd, sd);
+}
 static void exec_key_init(void) { pthread_key_create(&exec_key, exec_thread_end); }
 
 static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_state)
@@ -2740,9 +2753,14 @@ static WINAPI NTSTATUS tt_NtSetThreadExecutionState(ULONG new_state, ULONG *old_
     memcpy(old_state, &prev, sizeof prev);
     if (new_state & 0x80000000u) {   /* a one-shot request (no ES_CONTINUOUS) leaves the state alone */
         tls_exec_state = new_state;
-        bool was = prev & 0x3u, now = new_state & 0x3u;
-        if (was != now) { pthread_once(&exec_key_once, exec_key_init); pthread_setspecific(exec_key, now ? &tls_exec_state : nullptr); }
-        tt_power_hold(was == now ? 0 : now ? 1 : -1);
+        bool was_sys = (prev & 1u) != 0, now_sys = (new_state & 1u) != 0;
+        bool was_disp = (prev & 2u) != 0, now_disp = (new_state & 2u) != 0;
+        if (was_sys != now_sys || was_disp != now_disp) {
+            pthread_once(&exec_key_once, exec_key_init);
+            uintptr_t bits = (uintptr_t)(new_state & 3u);
+            pthread_setspecific(exec_key, bits ? (void *)bits : nullptr);
+        }
+        tt_power_hold((int)now_disp - (int)was_disp, (int)now_sys - (int)was_sys);
     }
     return ST_OK;
 }

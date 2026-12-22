@@ -151,7 +151,11 @@ static void dnd_forget(pending_ole &po)
     if (dnd.ole) { po.send_leave = true; po.leave_id = dnd.id; po.leave_hwnd = dnd.ole; po.leave_pt = {}; dnd.ole = NULL; }
     clip_offer *c = find_offer(dnd.offer);
     if (c) offer_free(c); else { wl_data_offer_destroy(dnd.offer); wl_mark_flush(); }
-    dnd.offer = NULL; dnd.target = nullptr;
+    dnd.offer = NULL; dnd.target = nullptr; dnd.ww = NULL;
+}
+void tt_wl::dnd_forget_window(struct tt_wl_window *ww)
+{
+    if (dnd.ww == ww) { dnd.ww = NULL; dnd.target = nullptr; }
 }
 static void dd_enter(void *d, struct wl_data_device *dev, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y, struct wl_data_offer *o)
 {
@@ -191,21 +195,45 @@ static void dd_motion(void *d, struct wl_data_device *dev, uint32_t t, wl_fixed_
     flush();
     dispatch_ole(po);
 }
+/* the whole answer of a peer within timeout_ms and a size cap: a peer that never stops writing fails the read
+ * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
+static void set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0)
+{
+    const size_t step = (size_t)16 << 20;
+    if (!cap) cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20;
+    const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
+    std::vector<char> buf(65536);
+    out.clear();
+    for (;;) {
+        int64_t left_ns = end - mono_ns();
+        if (left_ns <= 0) break;
+        int64_t left = (left_ns + 999999) / 1000000;
+        int poll_ms = left > INT_MAX ? INT_MAX : (int)left;
+        int r = tt_poll_fd_eintr(fd, POLLIN, poll_ms);
+        if (r <= 0) break;   /* the owner does not answer in time */
+        ssize_t n = read(fd, buf.data(), buf.size());
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (n == 0) { close(fd); return true; }
+        if (n < 0 || out.size() + (size_t)n > cap) break;
+        /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
+        if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
+        out.append(buf.data(), (size_t)n);
+    }
+    close(fd);
+    out.clear();
+    return false;
+}
 struct drop_job { struct wl_data_offer *offer; int fd; HWND target; POINT pt; clip_offer *rec; };
 static void *drop_reader(void *p)
 {
     drop_job *j = (drop_job *)p;
-    std::string data; char buf[16384];
-    for (;;) {
-        struct pollfd pf = { j->fd, POLLIN, 0 };
-        if (tt_poll_eintr(&pf, 1, 5000) <= 0) break;
-        ssize_t n = read(j->fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        if (data.size() + (size_t)n > (16u << 20)) { data.clear(); break; }   /* a file list past 16 MiB: a broken or hostile source, no drop */
-        data.append(buf, (size_t)n);
-    }
-    close(j->fd);
+    std::string data;
+    (void)read_answer(j->fd, data, 5000, 16u << 20);
     tt_wl_lock();
     if (!data.empty() && wl_data_offer_get_version(j->offer) >= 3 && j->rec && j->rec->action)
         wl_data_offer_finish(j->offer);
@@ -242,6 +270,7 @@ static void dd_drop(void *d, struct wl_data_device *dev)
         dispatch_ole(po);
         return;
     }
+    set_nonblock(p[0]);
     RECT sr; tt_window_surface_rect(dnd.ww->win, &sr);
     drop_job *j = new drop_job{ dnd.offer, p[0], dnd.target, { sr.left + (LONG)dnd.x, sr.top + (LONG)dnd.y }, find_offer(dnd.offer) };
     if (j->rec) for (size_t i = 0; i < clip_offers.size(); i++) if (clip_offers[i] == j->rec) { clip_offers.erase(clip_offers.begin() + (long)i); clip_offers.push_back(j->rec); break; }
@@ -274,32 +303,6 @@ void tt_wl_dnd_feedback(uint64_t id, uint32_t actions, const char *mime)
     tt_wl_unlock();
     flush();
 }
-/* the whole answer of a peer within timeout_ms and a size cap: a peer that never stops writing fails the read
- * (GetClipboardData returns NULL) instead of hanging the caller and growing without limit */
-static bool read_answer(int fd, std::string &out, int timeout_ms, size_t cap = 0)
-{
-    const size_t step = (size_t)16 << 20;
-    if (!cap) cap = sizeof(void *) == 8 ? (size_t)512 << 20 : (size_t)128 << 20;
-    const int64_t end = mono_ns() + (int64_t)timeout_ms * 1000000;
-    std::vector<char> buf(65536);
-    out.clear();
-    for (;;) {
-        int64_t left = (end - mono_ns()) / 1000000;
-        int poll_ms = left > INT_MAX ? INT_MAX : (int)left;
-        int r = left > 0 ? tt_poll_fd_eintr(fd, POLLIN, poll_ms) : 0;
-        if (r <= 0) break;   /* the owner does not answer in time */
-        ssize_t n = read(fd, buf.data(), buf.size());
-        if (n < 0 && errno == EINTR) continue;
-        if (n == 0) { close(fd); return true; }
-        if (n < 0 || out.size() + (size_t)n > cap) break;
-        /* past 16 MiB grow in steps, not by doubling: no allocation far past the cap (bad_alloc aborts, 32-bit) */
-        if (out.size() + (size_t)n > out.capacity() && out.size() >= step) out.reserve(out.size() + step);
-        out.append(buf.data(), (size_t)n);
-    }
-    close(fd);
-    out.clear();
-    return false;
-}
 bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout_ms)
 {
     int p[2];
@@ -307,6 +310,7 @@ bool tt_wl_dnd_read(uint64_t id, const char *mime, std::string &out, int timeout
     struct wl_data_offer *o = dnd.offer && dnd.id == id ? dnd.offer : NULL;
     for (dropped_offer &d : dnd_dropped) if (d.id == id) o = d.offer;
     if (!o || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    set_nonblock(p[0]);
     wl_data_offer_receive(o, mime, p[1]);
     close(p[1]);
     tt_wl_unlock();
@@ -713,10 +717,11 @@ bool tt_wl_clip_read(const char *mime, std::string &out, int timeout_ms, size_t 
     int p[2];
     tt_wl_lock();
     if (!clip_sel || is_ours(clip_sel) || pipe2(p, O_CLOEXEC) < 0) { tt_wl_unlock(); return false; }
+    set_nonblock(p[0]);
     wl_data_offer_receive(clip_sel->offer, mime, p[1]);
+    close(p[1]);
     tt_wl_unlock();
     flush();
-    close(p[1]);
     return read_answer(p[0], out, timeout_ms, cap);
 }
 

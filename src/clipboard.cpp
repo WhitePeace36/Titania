@@ -33,6 +33,7 @@
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
+#include "util/poll_eintr.h"
 #include "util/url_pct.h"
 #include <fcntl.h>
 #include <png.h>
@@ -229,6 +230,7 @@ bool better_text(const std::string &cur, const std::string &m)
     return is_text_mime(m) && (cur.empty() || m == MIME_UTF8 || (m == "UTF8_STRING" && cur != MIME_UTF8));
 }
 bool is_rtf_mime(const std::string &m) { return m == "text/rtf" || m == "application/rtf" || m == "text/richtext"; }
+bool is_html_mime(const std::string &m) { return m == "text/html" || (!m.compare(0, 10, "text/html;")); }
 /* the MIME types offered for the formats on the clipboard */
 std::vector<std::string> mimes_for(const std::vector<clip_entry> &c)
 {
@@ -257,7 +259,7 @@ UINT format_of_mime(const std::string &m)
     if (is_text_mime(m)) return CF_UNICODETEXT;
     if (m == "image/png" || m == "image/bmp") return CF_DIB;
     if (m == "text/uri-list" || m == MIME_GNOME_FILES) return CF_HDROP;
-    if (m == "text/html") return cf_html();
+    if (is_html_mime(m)) return cf_html();
     if (is_rtf_mime(m)) return cf_rtf();
     if (m == MIME_KDE_CUT) return cf_pde();
     if (!m.compare(0, strlen(CF_PREFIX), CF_PREFIX)) {
@@ -527,7 +529,7 @@ std::vector<std::pair<UINT, std::string>> foreign_formats(const std::vector<std:
         }
         else if (m == MIME_GNOME_FILES) { if (pde.empty() || pde == MIME_KDE_CUT) pde = m; }
         else if (m == MIME_KDE_CUT) { if (pde.empty()) pde = m; }
-        else if (m == "text/html") html = m;
+        else if (is_html_mime(m)) { if (html.empty() || m == "text/html") html = m; }
         else if (is_rtf_mime(m)) { if (rtf.empty() || m == "text/rtf") rtf = m; }
         else if ((f = format_of_mime(m)) == pde_f) pde = m;   /* a Titania process's own DWORD */
         else if (f) other.push_back({ f, m });
@@ -1670,7 +1672,7 @@ std::string convert_out(const export_item &x)
     if (x.mime == "text/uri-list") return urilist_from_hdrop(x.raw);
     if (x.mime == MIME_GNOME_FILES) return gnome_files(x.raw, pde_cut(x.pde));
     if (x.mime == MIME_KDE_CUT) return pde_cut(x.raw) ? "1" : "0";
-    if (x.mime == "text/html") return html_export(x.raw);
+    if (is_html_mime(x.mime)) return html_export(x.raw);
     if (is_rtf_mime(x.mime)) return std::string(x.raw.c_str());
     return x.raw;
 }
@@ -1711,11 +1713,37 @@ void prepare_exports()
     }
 }
 struct writer_job { int fd; std::string bytes; export_item item; bool convert; };
+/* non-blocking bounded write to a Wayland selection pipe: a stalled reader cannot pin a writer thread forever */
+static void write_pipe_timeout(int fd, const void *buf, size_t n, int timeout_ms)
+{
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t end_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)timeout_ms * 1000000ull;
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < n) {
+        ssize_t w = write(fd, p + done, n - done);
+        if (w > 0) { done += (size_t)w; continue; }
+        if (w < 0 && errno == EINTR) continue;
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+            if (now_ns >= end_ns) break;
+            uint64_t left = (end_ns - now_ns + 999999ull) / 1000000ull;
+            int poll_ms = left > (uint64_t)INT_MAX ? INT_MAX : (int)left;
+            if (tt_poll_fd_eintr(fd, POLLOUT, poll_ms) <= 0) break;
+            continue;
+        }
+        break;
+    }
+}
 void *writer(void *p)
 {
     writer_job *j = (writer_job *)p;
     std::string b = j->convert ? convert_out(j->item) : j->bytes;
-    (void)tt_write_all_fd(j->fd, b.data(), b.size());
+    write_pipe_timeout(j->fd, b.data(), b.size(), 5000);
     close(j->fd);
     delete j;
     return nullptr;

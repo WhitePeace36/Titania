@@ -1834,8 +1834,9 @@ TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(Res
     TT_X(IsNativeVhdBoot), TT_X(SetProcessDEPPolicy), TT_X(GetProcessDEPPolicy), TT_X(GetSystemDEPPolicy),
     TT_X(SystemFunction036), TT_X(ProcessPrng))
 
-/* overridden by the Wayland driver when it is linked in */
+/* overridden by the Wayland / portal drivers when linked in */
 __attribute__((weak)) void tt_wl_idle_inhibit(bool on) { (void)on; }
+__attribute__((weak)) void tt_portal_idle_inhibit(bool display, bool system) { (void)display; (void)system; }
 
 /* user32 exports these on Windows (they live here with the other NLS code) */
 TT_EXPORTS("user32", k32_char_user32, TT_X(CharUpperW), TT_X(CharLowerW), TT_X(CharUpperA), TT_X(CharLowerA))

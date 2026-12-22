@@ -935,6 +935,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_
     if (dismiss_layer && !pending_layer_leaves.empty())
         pending_layer_leaves.erase(std::remove(pending_layer_leaves.begin(), pending_layer_leaves.end(), lost_prev), pending_layer_leaves.end());
     if (lost_prev) ksi_focus_lost(lost_prev);
+    sync_idle_inhibit_locked();
     tt_window *win = (!back && ww) ? ww->win : NULL;
     tt_wl_unlock();
     clip_set_pending(serial);   /* a selection set without the focus */
@@ -1139,9 +1140,11 @@ static int u16_index(const char *s, int byte)
 /* under the lock: the caret rectangle (application units) in ww->surface's coordinates (scaled, letterboxed) */
 static void ti_send_rect(struct tt_wl_window *ww)
 {
-    double x0 = ti.cx, y0 = ti.cy, x1 = ti.cx + ti.cw, y1 = ti.cy + ti.ch;
+    double x0 = ti.cx, y0 = ti.cy, x1 = ti.cx + std::max(1, ti.cw), y1 = ti.cy + std::max(1, ti.ch);
     if (ww) { app_to_surface(ww, x0, y0, false, &x0, &y0); app_to_surface(ww, x1, y1, false, &x1, &y1); }
-    zwp_text_input_v3_set_cursor_rectangle(wl.text_input, (int)lround(x0), (int)lround(y0), (int)lround(x1 - x0), (int)lround(y1 - y0));
+    int rx = std::max(0, (int)lround(x0)), ry = std::max(0, (int)lround(y0));
+    int rw = std::max(1, (int)lround(x1 - x0)), rh = std::max(1, (int)lround(y1 - y0));
+    zwp_text_input_v3_set_cursor_rectangle(wl.text_input, rx, ry, rw, rh);
 }
 static void ti_apply_state(void)
 {
@@ -1168,7 +1171,15 @@ static void ti_apply_state(void)
     }
 }
 static void ti_enter(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = surface_window(s); ti_apply_state(); tt_wl_unlock(); flush(); }
-static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s) { tt_wl_lock(); ti.entered = NULL; ti_apply_state(); tt_wl_unlock(); flush(); }
+static void ti_leave(void *d, struct zwp_text_input_v3 *t, struct wl_surface *s)
+{
+    ti.preedit.clear(); ti.commit.clear(); ti.cbegin = ti.cend = -1; ti.before = ti.after = 0; ti.pending = false;
+    tt_wl_lock();
+    ti.entered = NULL;
+    ti_apply_state();
+    tt_wl_unlock();
+    flush();
+}
 static void ti_preedit(void *d, struct zwp_text_input_v3 *t, const char *text, int32_t b, int32_t e)
 {
     ti.preedit = u16_of(text); ti.cbegin = b < 0 ? -1 : u16_index(text, b); ti.cend = e < 0 ? -1 : u16_index(text, e); ti.pending = true;
@@ -1206,11 +1217,21 @@ void tt_wl_text_input_enable(struct tt_wl_window *ww, bool on)
     tt_wl_unlock();
     if (changed) flush();
 }
+void tt_wl::text_input_forget(struct tt_wl_window *ww)
+{
+    bool changed = false;
+    if (ti.entered == ww) { ti.entered = NULL; changed = true; }
+    if (ti.want == ww) { ti.want = NULL; changed = true; }
+    if (changed) { ti_apply_state(); wl_mark_flush(); }
+}
 void tt_wl_text_input_cursor(struct tt_wl_window *ww, int x, int y, int w, int h)
 {
     if (!tt_wl_text_input_available()) return;
+    if (w < 1) w = 1;
+    if (h < 1) h = 1;
     bool send = false;
     tt_wl_lock();
+    if (ti.want && ww && ti.want != ww) { tt_wl_unlock(); return; }
     bool changed = (ti.cx != x || ti.cy != y || ti.cw != w || ti.ch != h);
     ti.cx = x; ti.cy = y; ti.cw = w; ti.ch = h;
     if (changed && ti.enabled && ti.want == ww) {
@@ -1229,5 +1250,343 @@ int tt_wl_test_text_input(struct tt_wl_window *ww)
     int r = (ti.want && (!ww || ti.want == ww)) ? (ti.enabled ? 2 : 1) : 0;
     tt_wl_unlock();
     return r;
+}
+
+/* ------------------------------------------------------------------ touch (wl_touch) & pen (zwp_tablet_v2) */
+
+struct wl_touch_slot {
+    int32_t id;
+    struct tt_wl_window *ww;
+    bool vk;
+    double sx, sy, major, minor;
+    int32_t orientation;
+    uint8_t state;   /* 0 update, 1 down, 2 up */
+    bool dirty;
+};
+static std::vector<wl_touch_slot> touch_slots;
+
+static wl_touch_slot *touch_find_locked(int32_t id)
+{
+    for (wl_touch_slot &s : touch_slots) if (s.id == id) return &s;
+    return NULL;
+}
+void tt_wl::reset_touch_state(void) { touch_slots.clear(); }
+
+static void touch_down(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *surf, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)d; (void)t; (void)time;
+    tt_wl_lock();
+    wl.last_serial = serial;
+    struct tt_wl_window *ww = surface_window(surf);
+    if (!ww || !ww->win) { tt_wl_unlock(); return; }
+    bool vk = surf == ww->vk_surface;
+    double ax = wl_fixed_to_double(x), ay = wl_fixed_to_double(y);
+    tt_wl_map_surface_point(ww, vk, ax, ay, &ax, &ay);
+    if (wl_touch_slot *s = touch_find_locked(id)) {
+        s->ww = ww; s->vk = vk; s->sx = ax; s->sy = ay; s->state = 1; s->dirty = true;
+    } else if (touch_slots.size() < 32) {
+        touch_slots.push_back({ id, ww, vk, ax, ay, 0.0, 0.0, 0, 1, true });
+    }
+    tt_wl_unlock();
+}
+static void touch_up(void *d, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id)
+{
+    (void)d; (void)t; (void)time;
+    tt_wl_lock();
+    wl.last_serial = serial;
+    if (wl_touch_slot *s = touch_find_locked(id)) { s->state = 2; s->dirty = true; }
+    tt_wl_unlock();
+}
+static void touch_motion(void *d, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)d; (void)t; (void)time;
+    tt_wl_lock();
+    if (wl_touch_slot *s = touch_find_locked(id)) {
+        if (s->ww && s->ww->win) {
+            double ax = wl_fixed_to_double(x), ay = wl_fixed_to_double(y);
+            tt_wl_map_surface_point(s->ww, s->vk, ax, ay, &ax, &ay);
+            s->sx = ax; s->sy = ay;
+            if (s->state == 0) s->dirty = true;
+        }
+    }
+    tt_wl_unlock();
+}
+static void touch_frame(void *d, struct wl_touch *t)
+{
+    (void)d; (void)t;
+    std::vector<tt_wl_touch_contact> batch;
+    tt_wl_lock();
+    for (size_t i = 0; i < touch_slots.size(); ) {
+        wl_touch_slot &s = touch_slots[i];
+        if (s.ww && s.ww->win) {
+            batch.push_back({ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, s.state });
+        }
+        if (s.state == 2) {
+            touch_slots.erase(touch_slots.begin() + (ptrdiff_t)i);
+        } else {
+            s.state = 0;
+            s.dirty = false;
+            i++;
+        }
+    }
+    tt_wl_unlock();
+    if (!batch.empty()) tt_user_on_touch_frame(batch.data(), batch.size());
+}
+static void touch_cancel(void *d, struct wl_touch *t)
+{
+    (void)d; (void)t;
+    std::vector<tt_wl_touch_contact> batch;
+    tt_wl_lock();
+    for (const wl_touch_slot &s : touch_slots) {
+        if (s.ww && s.ww->win)
+            batch.push_back({ s.ww->win, s.id, s.sx, s.sy, s.major, s.minor, s.orientation, 3 });
+    }
+    touch_slots.clear();
+    tt_wl_unlock();
+    if (!batch.empty()) tt_user_on_touch_frame(batch.data(), batch.size());
+}
+static void touch_shape(void *d, struct wl_touch *t, int32_t id, wl_fixed_t major, wl_fixed_t minor)
+{
+    (void)d; (void)t;
+    tt_wl_lock();
+    if (wl_touch_slot *s = touch_find_locked(id)) {
+        s->major = wl_fixed_to_double(major);
+        s->minor = wl_fixed_to_double(minor);
+    }
+    tt_wl_unlock();
+}
+static void touch_orientation(void *d, struct wl_touch *t, int32_t id, wl_fixed_t orient)
+{
+    (void)d; (void)t;
+    tt_wl_lock();
+    if (wl_touch_slot *s = touch_find_locked(id)) {
+        int deg = (int)lround(wl_fixed_to_double(orient)) % 360;
+        if (deg < 0) deg += 360;
+        s->orientation = deg;
+    }
+    tt_wl_unlock();
+}
+const struct wl_touch_listener tt_wl::touch_listener = {
+    touch_down, touch_up, touch_motion, touch_frame, touch_cancel, touch_shape, touch_orientation
+};
+
+struct wl_tablet_tool_state {
+    struct zwp_tablet_tool_v2 *tool;
+    uint32_t id;
+    uint32_t type;
+    struct tt_wl_window *ww;
+    bool vk;
+    double sx, sy;
+    uint32_t pressure;
+    int32_t tilt_x, tilt_y;
+    uint32_t rotation;
+    bool in_range, in_contact, barrel;
+    bool ev_enter, ev_leave, ev_down, ev_up, dirty;
+};
+static std::vector<wl_tablet_tool_state *> tablet_tools;
+static uint32_t next_tablet_tool_id = 1;
+
+static void tool_type(void *d, struct zwp_tablet_tool_v2 *t, uint32_t ty) { (void)t; ((wl_tablet_tool_state *)d)->type = ty; }
+static void tool_hw_serial(void *d, struct zwp_tablet_tool_v2 *t, uint32_t hi, uint32_t lo) { (void)d; (void)t; (void)hi; (void)lo; }
+static void tool_hw_id(void *d, struct zwp_tablet_tool_v2 *t, uint32_t hi, uint32_t lo) { (void)d; (void)t; (void)hi; (void)lo; }
+static void tool_cap(void *d, struct zwp_tablet_tool_v2 *t, uint32_t c) { (void)d; (void)t; (void)c; }
+static void tool_done(void *d, struct zwp_tablet_tool_v2 *t) { (void)d; (void)t; }
+static void tool_removed(void *d, struct zwp_tablet_tool_v2 *t)
+{
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    tablet_tools.erase(std::remove(tablet_tools.begin(), tablet_tools.end(), st), tablet_tools.end());
+    zwp_tablet_tool_v2_destroy(t);
+    wl_mark_flush();
+    tt_wl_unlock();
+    delete st;
+}
+static void tool_prox_in(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial, struct zwp_tablet_v2 *tab, struct wl_surface *surf)
+{
+    (void)t; (void)tab;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    wl.last_serial = serial;
+    st->ww = surface_window(surf);
+    st->vk = st->ww && surf == st->ww->vk_surface;
+    st->in_range = st->ww != NULL;
+    st->ev_enter = st->in_range;
+    st->dirty = st->in_range;
+    tt_wl_unlock();
+}
+static void tool_prox_out(void *d, struct zwp_tablet_tool_v2 *t)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    if (st->in_range) {
+        st->in_range = false;
+        st->in_contact = false;
+        st->barrel = false;
+        st->pressure = 0;
+        st->ev_leave = true;
+        st->dirty = true;
+    }
+    tt_wl_unlock();
+}
+static void tool_down(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    wl.last_serial = serial;
+    st->in_contact = true;
+    st->ev_down = true;
+    st->dirty = true;
+    tt_wl_unlock();
+}
+static void tool_up(void *d, struct zwp_tablet_tool_v2 *t)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    st->in_contact = false;
+    st->pressure = 0;
+    st->ev_up = true;
+    st->dirty = true;
+    tt_wl_unlock();
+}
+static void tool_motion(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t x, wl_fixed_t y)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    if (st->ww && st->ww->win) {
+        double ax = wl_fixed_to_double(x), ay = wl_fixed_to_double(y);
+        tt_wl_map_surface_point(st->ww, st->vk, ax, ay, &ax, &ay);
+        st->sx = ax; st->sy = ay;
+        st->dirty = true;
+    }
+    tt_wl_unlock();
+}
+static void tool_pressure(void *d, struct zwp_tablet_tool_v2 *t, uint32_t p)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    st->pressure = p > 65535u ? 65535u : p;
+    st->dirty = true;
+}
+static void tool_distance(void *d, struct zwp_tablet_tool_v2 *t, uint32_t dist) { (void)d; (void)t; (void)dist; }
+static void tool_tilt(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t tx, wl_fixed_t ty)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    int ix = (int)lround(wl_fixed_to_double(tx)), iy = (int)lround(wl_fixed_to_double(ty));
+    st->tilt_x = std::max(-90, std::min(90, ix));
+    st->tilt_y = std::max(-90, std::min(90, iy));
+    st->dirty = true;
+}
+static void tool_rotation(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t deg)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    int r = (int)lround(wl_fixed_to_double(deg)) % 360;
+    if (r < 0) r += 360;
+    st->rotation = (uint32_t)r;
+    st->dirty = true;
+}
+static void tool_slider(void *d, struct zwp_tablet_tool_v2 *t, int32_t pos) { (void)d; (void)t; (void)pos; }
+static void tool_wheel(void *d, struct zwp_tablet_tool_v2 *t, wl_fixed_t deg, int32_t clicks) { (void)d; (void)t; (void)deg; (void)clicks; }
+static void tool_button(void *d, struct zwp_tablet_tool_v2 *t, uint32_t serial, uint32_t btn, uint32_t state)
+{
+    (void)t;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_lock();
+    wl.last_serial = serial;
+    if (btn == 0x14B /* BTN_STYLUS */ || btn == 0x14C /* BTN_STYLUS2 */) {
+        st->barrel = (state == ZWP_TABLET_TOOL_V2_BUTTON_STATE_PRESSED);
+        st->dirty = true;
+    }
+    tt_wl_unlock();
+}
+static void tool_frame(void *d, struct zwp_tablet_tool_v2 *t, uint32_t time)
+{
+    (void)t; (void)time;
+    wl_tablet_tool_state *st = (wl_tablet_tool_state *)d;
+    tt_wl_pen_event ev = {};
+    bool send = false;
+    tt_wl_lock();
+    if (st->dirty && st->ww && st->ww->win) {
+        ev.win = st->ww->win;
+        ev.tool_id = st->id;
+        ev.sx = st->sx;
+        ev.sy = st->sy;
+        ev.pressure = st->pressure;
+        ev.tilt_x = st->tilt_x;
+        ev.tilt_y = st->tilt_y;
+        ev.rotation = st->rotation;
+        uint8_t f = 0;
+        if (st->in_range) f |= 0x01u;
+        if (st->in_contact) f |= 0x02u;
+        if (st->barrel) f |= 0x04u;
+        if (st->type == ZWP_TABLET_TOOL_V2_TYPE_ERASER) f |= 0x08u;
+        if (st->ev_enter) f |= 0x10u;
+        if (st->ev_leave) f |= 0x20u;
+        if (st->ev_down) f |= 0x40u;
+        if (st->ev_up) f |= 0x80u;
+        ev.flags = f;
+        send = true;
+    }
+    if (st->ev_leave) st->ww = NULL;
+    st->ev_enter = st->ev_leave = st->ev_down = st->ev_up = st->dirty = false;
+    tt_wl_unlock();
+    if (send) tt_user_on_pen_frame(&ev);
+}
+static const struct zwp_tablet_tool_v2_listener tablet_tool_listener = {
+    tool_type, tool_hw_serial, tool_hw_id, tool_cap, tool_done, tool_removed,
+    tool_prox_in, tool_prox_out, tool_down, tool_up, tool_motion, tool_pressure,
+    tool_distance, tool_tilt, tool_rotation, tool_slider, tool_wheel, tool_button, tool_frame
+};
+static void tab_seat_tablet_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_v2 *tab)
+{
+    (void)d; (void)s;
+    if (tab) zwp_tablet_v2_destroy(tab);
+}
+static void tab_seat_tool_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_tool_v2 *tool)
+{
+    (void)d; (void)s;
+    if (!tool) return;
+    wl_tablet_tool_state *st = new wl_tablet_tool_state{};
+    st->tool = tool;
+    tt_wl_lock();
+    st->id = next_tablet_tool_id++;
+    tablet_tools.push_back(st);
+    zwp_tablet_tool_v2_add_listener(tool, &tablet_tool_listener, st);
+    tt_wl_unlock();
+}
+static void tab_seat_pad_added(void *d, struct zwp_tablet_seat_v2 *s, struct zwp_tablet_pad_v2 *pad)
+{
+    (void)d; (void)s;
+    if (pad) zwp_tablet_pad_v2_destroy(pad);
+}
+static const struct zwp_tablet_seat_v2_listener tablet_seat_listener = {
+    tab_seat_tablet_added, tab_seat_tool_added, tab_seat_pad_added
+};
+
+void tt_wl::ensure_tablet_seat(void)
+{
+    if (wl.tablet_seat || !wl.tablet_mgr || !wl.seat) return;
+    wl.tablet_seat = zwp_tablet_manager_v2_get_tablet_seat(wl.tablet_mgr, wl.seat);
+    if (wl.tablet_seat) zwp_tablet_seat_v2_add_listener(wl.tablet_seat, &tablet_seat_listener, NULL);
+    wl_mark_flush();
+}
+void tt_wl::release_tablet_seat(void)
+{
+    for (wl_tablet_tool_state *st : tablet_tools) {
+        if (st->tool) zwp_tablet_tool_v2_destroy(st->tool);
+        delete st;
+    }
+    tablet_tools.clear();
+    if (wl.tablet_seat) { zwp_tablet_seat_v2_destroy(wl.tablet_seat); wl.tablet_seat = NULL; }
+}
+void tt_wl::touch_tablet_forget(struct tt_wl_window *ww)
+{
+    for (wl_touch_slot &s : touch_slots) if (s.ww == ww) s.ww = NULL;
+    for (wl_tablet_tool_state *st : tablet_tools) if (st->ww == ww) { st->ww = NULL; st->in_range = false; st->in_contact = false; }
 }
 

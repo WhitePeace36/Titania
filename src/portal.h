@@ -23,3 +23,15 @@ struct tt_portal_request {
 enum { TT_PORTAL_OK, TT_PORTAL_CANCELLED, TT_PORTAL_UNAVAILABLE };
 /* blocks (pumping the thread's messages) until the user answers; paths are Unix paths */
 int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *paths, int *chosen_filter);
+
+/* non-blocking xdg-desktop-portal GlobalShortcuts bridge (skipped with zero delay when headless/unavailable) */
+struct tt_portal_shortcut {
+    uint64_t key;   /* unique token matching Activated callback */
+    UINT mods;      /* MOD_ALT(1) | MOD_CONTROL(2) | MOD_SHIFT(4) | MOD_WIN(8) */
+    UINT vk;        /* Win32 virtual key */
+};
+using tt_portal_shortcut_cb = void (*)(uint64_t key);
+void tt_portal_shortcuts_sync(const std::vector<tt_portal_shortcut> &list, tt_portal_shortcut_cb cb);
+
+/* non-blocking D-Bus idle/sleep inhibition (org.freedesktop.portal.Inhibit / org.freedesktop.ScreenSaver) */
+void tt_portal_idle_inhibit(bool display, bool system);

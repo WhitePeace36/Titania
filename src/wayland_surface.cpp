@@ -1986,6 +1986,9 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     if (ww->app_h <= 0) ww->app_h = ww->surf_h = 1;
     ww->decorated = tt_window_wants_ssd(w);
     ww->resizable = (w->style & 0x00040000) != 0;            /* WS_THICKFRAME */
+    tt_wl_lock();
+    wl.toplevels.push_back(ww);
+    tt_wl_unlock();
     return ww;
 }
 
