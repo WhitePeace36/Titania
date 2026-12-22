@@ -1388,7 +1388,7 @@ static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, in
     for (char **e = environ; *e; e++) if (keep_env(*e)) { if (!strncmp(*e, "TITANIA32=", 10)) has_tt32 = true; ev.push_back(*e); }
     if (!TT_64 && use_64 && !has_tt32 && !strstr(self_exe, "-preloader")) ev.push_back(std::string("TITANIA32=") + self_exe);
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
-    ev.push_back(std::string("TITANIA_SERVICE=") + svc);
+    if (svc && *svc) ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
@@ -1491,6 +1491,40 @@ static const host_groups &shared_hosts()
     return g;
 }
 static const char SERVICES_EXE[] = "C:\\windows\\system32\\services.exe";
+static const char EXPLORER_EXE[] = "C:\\windows\\explorer.exe";
+DWORD tt_services_explorer_pid(void)
+{
+    if (!tt_prefix || !*tt_prefix) return 0;
+    std::string t = read_text(dir() + "/explorer.pid");
+    unsigned long pid = 0; unsigned long long start = 0;
+    if (sscanf(t.c_str(), "%lu %llu", &pid, &start) < 2) return 0;
+    return pid && start && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+}
+static void start_explorer_host(void)
+{
+    if (!tt_prefix || !*tt_prefix) return;
+    int fd = open_lock("explorer.lock");
+    if (fd < 0) return;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) {
+        int all = open_lock("svchost.lock");
+        if (all >= 0) {
+            flock(all, LOCK_SH | LOCK_NB);
+            pid_t child; char *exe = nullptr;
+            int r = spawn_service_host(EXPLORER_EXE, nullptr, fd, all, &child, &exe);
+            close(all);
+            if (!r) {
+                char e[64];
+                snprintf(e, sizeof e, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+                write_atomic(dir() + "/explorer.pid", e);
+                tt::U16 cmd(EXPLORER_EXE);
+                tt_proclist_register_child(child, 0, exe, cmd.c_str(), false, 0);
+                free(exe);
+                reap_later(child);
+            }
+        }
+    }
+    close(fd);
+}
 /* services.exe's parent: System, while the list has it (not when a sandbox's own pid 4 is a program) */
 static DWORD services_parent(void) { return tt_system_process(4) ? 4u : 0u; }
 static const char *host_cmd(int g) { return g < 0 ? SERVICES_EXE : shared_hosts().cmd[g]; }
@@ -1718,7 +1752,8 @@ int tt_services_main(void)
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
     auto session_alive = []() -> bool {
-        for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.session) return true;
+        DWORD ex = tt_services_explorer_pid();
+        for (const tt_procinfo &p : tt_proclist()) if (p.pid != (DWORD)getpid() && p.pid != ex && p.session) return true;
         return false;
     };
     for (;;) {
@@ -1735,10 +1770,11 @@ int tt_services_main(void)
  * a flock and a pid file read. */
 void tt_services_process_start(void)
 {
-    if (tt_service_name || tt_session0) return;
+    if (tt_service_name || tt_session0 || getenv("TITANIA_SERVICE_LOCKFD")) return;
     host_pid(-1, false);
     const host_groups &hg = shared_hosts();
     for (int g = 0; g < hg.n; g++) if (hg.autostart[g]) host_pid(g, false);   /* (no wait for pids it does not need) */
+    start_explorer_host();
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }

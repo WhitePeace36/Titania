@@ -800,7 +800,7 @@ public:
     std::vector<Attr> attrs;         /* file attributes (stream 0) */
     std::vector<Marker> markers;
     LONGLONG duration = 0, asf_duration = 0, range_start = 0, range_end = -1;
-    DWORD asf_bitrates[128] = {};
+    DWORD asf_bitrates[128] = {}, asf_max_bitrate = 0;
     bool seekable = false, async = false;
     bool moved = false;              /* the source left its start since open (read or seeked): a seek to 0 is needed */
     bool alloc_locked = false;       /* sync reader: allocator cannot be changed once samples have been read */
@@ -822,9 +822,10 @@ public:
         mf = nullptr;
         duration = asf_duration = range_start = 0; range_end = -1; seekable = false; moved = false; alloc_locked = false;
         memset(asf_bitrates, 0, sizeof(asf_bitrates));
+        asf_max_bitrate = 0;
     }
 
-    static void parse_asf_header(const std::vector<BYTE> &buf, LONGLONG *out_dur, DWORD out_bitrates[128])
+    static void parse_asf_header(const std::vector<BYTE> &buf, LONGLONG *out_dur, DWORD out_bitrates[128], DWORD *out_max_br)
     {
         static const GUID kAsfHeader    = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
         static const GUID kAsfFileProps = { 0x8cabdca1, 0xa947, 0x11cf, { 0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
@@ -847,11 +848,14 @@ public:
             if (osz < 24 || osz > hdr_end - pos) break;
             if (g == kAsfFileProps && osz >= 104) {
                 uint64_t play_dur = 0, preroll_ms = 0;
+                DWORD max_br = 0;
                 memcpy(&play_dur, buf.data() + pos + 64, 8);
                 memcpy(&preroll_ms, buf.data() + pos + 80, 8);
+                memcpy(&max_br, buf.data() + pos + 100, 4);
                 uint64_t pre_100ns = preroll_ms <= UINT64_MAX / 10000 ? preroll_ms * 10000 : UINT64_MAX;
                 if (play_dur > pre_100ns && play_dur - pre_100ns <= (uint64_t)INT64_MAX)
                     *out_dur = (LONGLONG)(play_dur - pre_100ns);
+                if (out_max_br && max_br) *out_max_br = max_br;
             } else if (g == kAsfBitrate && osz >= 26) {
                 WORD cnt = 0;
                 memcpy(&cnt, buf.data() + pos + 24, 2);
@@ -889,6 +893,7 @@ public:
     {
         asf_duration = 0;
         memset(asf_bitrates, 0, sizeof(asf_bitrates));
+        asf_max_bitrate = 0;
         if (path && *path) {
             int fd = ::open(path, O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
@@ -896,13 +901,13 @@ public:
                 ssize_t r;
                 do { r = ::read(fd, buf.data(), buf.size()); } while (r < 0 && errno == EINTR);
                 ::close(fd);
-                if (r > 0) { buf.resize((size_t)r); parse_asf_header(buf, &asf_duration, asf_bitrates); }
+                if (r > 0) { buf.resize((size_t)r); parse_asf_header(buf, &asf_duration, asf_bitrates, &asf_max_bitrate); }
             }
         }
         StreamBytes *sb = stm ? new StreamBytes(stm) : nullptr;
         HRESULT hr = tt_mf_create_reader(path, sb, &mf);
         if (sb) {
-            if (hr >= 0 && !asf_duration && !sb->head.empty()) parse_asf_header(sb->head, &asf_duration, asf_bitrates);
+            if (hr >= 0 && !asf_duration && !sb->head.empty()) parse_asf_header(sb->head, &asf_duration, asf_bitrates, &asf_max_bitrate);
             sb->Release();
         }
         if (hr < 0) { mf = nullptr; return hr == (HRESULT)0x80070002 ? hr : NS_E_UNRECOGNIZED_STREAM_TYPE; }
@@ -1360,6 +1365,28 @@ private:
         }
         if (!ok) for (size_t i = 0; i < streams.size(); i++) streams[i].number = (WORD)(i + 1);
         std::stable_sort(streams.begin(), streams.end(), [](const WmStream &a, const WmStream &b) { return a.number < b.number; });
+        /* When ASF lacks a Stream Bitrate Properties object, derive missing stream bitrates from File Properties max_bitrate. */
+        if (asf_max_bitrate) {
+            uint64_t known = 0;
+            size_t missing = 0;
+            for (const auto &s : streams) {
+                if (s.bitrate) known += s.bitrate;
+                else missing++;
+            }
+            if (missing && asf_max_bitrate > known) {
+                DWORD est = (DWORD)((asf_max_bitrate - known) / missing);
+                for (auto &s : streams) {
+                    if (s.bitrate) continue;
+                    s.bitrate = est;
+                    if (s.video && s.native.fmt.size() >= sizeof(VIDEOINFOHEADER_)) {
+                        VIDEOINFOHEADER_ v{};
+                        memcpy(&v, s.native.fmt.data(), sizeof v);
+                        v.dwBitRate = est;
+                        memcpy(s.native.fmt.data(), &v, sizeof v);
+                    }
+                }
+            }
+        }
 
         duration = asf_duration > 0 ? asf_duration : (fc->duration != AV_NOPTS_VALUE ? fc->duration * 10 : 0);
         seekable = fc->pb && (fc->pb->seekable & AVIO_SEEKABLE_NORMAL) && duration > 0;

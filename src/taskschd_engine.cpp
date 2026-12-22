@@ -40,6 +40,7 @@ bool tt_hb_peer_ok(int sock);                 /* hbroker.cpp */
 const char *tt_rt_dir(void);
 void tt_token_elevate_process(void);          /* security.cpp */
 void tt_services_autostart(bool delayed);     /* services.cpp */
+DWORD tt_services_explorer_pid(void);         /* services.cpp */
 
 using namespace ts;
 
@@ -551,8 +552,8 @@ void serve(int c)
 /* a program of the user's session runs (the service hosts, session 0, do not keep each other alive) */
 bool session_alive(void)
 {
-    DWORD me = (DWORD)getpid();
-    for (auto &p : tt_proclist()) if (p.pid != me && p.session) return true;
+    DWORD me = (DWORD)getpid(), ex = tt_services_explorer_pid();
+    for (auto &p : tt_proclist()) if (p.pid != me && p.pid != ex && p.session) return true;
     return false;
 }
 

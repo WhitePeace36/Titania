@@ -17,7 +17,12 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "proclist.h"
+#include <fcntl.h>
 #include <pthread.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <string>
 #include <vector>
 #include <new>
 
@@ -794,6 +799,22 @@ public:
 
 int tt_explorer_main(void)
 {
+    const char *lfd = getenv("TITANIA_SERVICE_LOCKFD");
+    if (lfd && atoi(lfd) == 3 && tt_prefix && *tt_prefix) {
+        struct stat a, l;
+        std::string lk = std::string(tt_prefix) + "/services/explorer.lock";
+        if (!fstat(3, &a) && !stat(lk.c_str(), &l) && a.st_dev == l.st_dev && a.st_ino == l.st_ino) {
+            unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
+            fcntl(3, F_SETFD, FD_CLOEXEC); fcntl(4, F_SETFD, FD_CLOEXEC);
+            DWORD me = (DWORD)getpid();
+            auto session_alive = [me]() -> bool {
+                for (const tt_procinfo &p : tt_proclist()) if (p.pid != me && p.session) return true;
+                return false;
+            };
+            for (int idle = 0; idle < 3; idle = session_alive() ? 0 : idle + 1) sleep(1);
+            return 0;
+        }
+    }
     const WCHAR *cl = fn<const WCHAR *(WINAPI *)(void)>("kernel32", "GetCommandLineW")();
     int argc = 0;
     WCHAR **argv = fn<WCHAR **(WINAPI *)(const WCHAR *, int *)>("shell32", "CommandLineToArgvW")(cl, &argc);

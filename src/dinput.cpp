@@ -24,6 +24,7 @@
 #include "com.h"
 #include "com_server.h"
 #include "joystick.h"
+#include "util/crc32.h"
 #include "util/guest_probe.h"
 #include <pthread.h>
 #include <math.h>
@@ -1823,8 +1824,32 @@ public:
             memcpy(&a, (const uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a), sizeof(a));
             if (!a.dwSemantic) return DIERR_INVALIDPARAM;
         }
+        if (!tt_probe_write_range((uint8_t *)m + offsetof(DIACTIONFORMAT_T<C>, dwCRC), sizeof(DWORD), &pst))
+            return E_POINTER_;
         Device *dv = v_;
         bool mapped = false;
+        uint32_t crc = 0;
+        crc = tt_crc32_update(crc, &af_snap.guidActionMap, sizeof af_snap.guidActionMap);
+        crc = tt_crc32_update(crc, &af_snap.dwGenre, sizeof af_snap.dwGenre);
+        crc = tt_crc32_update(crc, &af_snap.dwNumActions, sizeof af_snap.dwNumActions);
+        crc = tt_crc32_update(crc, &af_snap.dwBufferSize, sizeof af_snap.dwBufferSize);
+        crc = tt_crc32_update(crc, &af_snap.lAxisMin, sizeof af_snap.lAxisMin);
+        crc = tt_crc32_update(crc, &af_snap.lAxisMax, sizeof af_snap.lAxisMax);
+        {
+            std::string map_name;
+            if constexpr (sizeof(C) == 1) {
+                size_t ml = strnlen(af_snap.tszActionMap, 260);
+                map_name.assign(af_snap.tszActionMap, ml);
+            } else {
+                size_t ml = 0;
+                while (ml < 260 && af_snap.tszActionMap[ml]) ml++;
+                if (ml) {
+                    char *u8 = tt_w2u(af_snap.tszActionMap, (int)ml);
+                    if (u8) { map_name.assign(u8); free(u8); }
+                }
+            }
+            if (!map_name.empty()) crc = tt_crc32_update(crc, map_name.data(), map_name.size());
+        }
         for (DWORD i = 0; i < af_snap.dwNumActions; i++) {
             DIACTION_T<C> a;
             uint8_t *slot = (uint8_t *)af_snap.rgoAction + (size_t)i * sizeof(a);
@@ -1865,8 +1890,14 @@ public:
                     }
                 }
             }
+            uint32_t app32 = (uint32_t)a.uAppData;
+            crc = tt_crc32_update(crc, &app32, sizeof app32);
+            crc = tt_crc32_update(crc, &a.dwSemantic, sizeof a.dwSemantic);
+            crc = tt_crc32_update(crc, &a.dwFlags, sizeof a.dwFlags);
             if (dirty) memcpy(slot, &a, sizeof(a));
         }
+        DWORD out_crc = crc ? crc : 1u;
+        memcpy((uint8_t *)m + offsetof(DIACTIONFORMAT_T<C>, dwCRC), &out_crc, sizeof out_crc);
         return mapped ? DI_OK : DI_NOEFFECT;
     }
     HRESULT WINAPI SetActionMap(void *m, const C *u, DWORD f) override

@@ -8086,3 +8086,10 @@ src/hbroker.cpp                ^wave_bf_shell_vk_1439\b
 tests/test_wave_bf_shell_vk_1439.c ^wave_bf_shell_vk_1439\b
 src/oleaut32_typelib.cpp       ^wave_bi_p1_tail2_1439\b
 tests/test_wave_bi_p1_tail2_1439.c ^wave_bi_p1_tail2_1439\b
+src/services.cpp               ^(wave_bg_p1_tail_1439|wmi|wave_1075_aion2_services_wmi)\b
+src/explorer.cpp               ^wave_bg_p1_tail_1439\b
+src/taskschd_engine.cpp        ^wave_bg_p1_tail_1439\b
+src/nls.cpp                    ^(wave_bg_p1_tail_1439|wave_1085_wine_conf_nls_locale|test_conf_nls_comctl_gl_1437)\b
+src/dinput.cpp                 ^(wave_bg_p1_tail_1439|dinput)\b
+src/wmvcore.cpp                ^(wave_bg_p1_tail_1439|wmvcore)\b
+tests/test_wave_bg_p1_tail_1439.c ^wave_bg_p1_tail_1439\b
