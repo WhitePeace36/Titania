@@ -1565,14 +1565,19 @@ bool source_current(Key *tk, const char16_t *name, const std::string &src)
     std::string have;
     return get_sz(tk, name, &have) && have == src;
 }
+static bool is_service_host()
+{
+    return getenv("TITANIA_SERVICE_LOCKFD") || tt_service_name || tt_session0;
+}
 /* Nls\CodePage, Language, Locale: the system's code pages and languages (no user edits to keep) */
 void seed_nls(Key *m, Key *tk)
 {
+    Key *cp = walk(m, u"System\\ControlSet001\\Control\\Nls\\CodePage", true);
+    if (is_service_host() && has(cp, u"ACP")) return;
     unsigned acp, oem;
     tt_system_code_pages(&acp, &oem);
     std::string src = env_source({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG", "TITANIA_UI_LANGUAGE", "LC_MESSAGES" });
     src += '|' + std::to_string(acp) + '|' + std::to_string(oem);
-    Key *cp = walk(m, u"System\\ControlSet001\\Control\\Nls\\CodePage", true);
     if (source_current(tk, u"LocaleSourceNls", src) && has(cp, u"ACP")) return;
     char b[16];
     put_sz(cp, u"ACP", std::to_string(acp)); put_sz(cp, u"OEMCP", std::to_string(oem)); put_sz(cp, u"MACCP", std::to_string(mac_cp(acp)));
@@ -1588,8 +1593,9 @@ void seed_nls(Key *m, Key *tk)
  * types); only the format locale's sources count */
 void seed_international(Key *tk)
 {
-    std::string src = env_source({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" });
     Key *intl = walk(reg.current_user, u"Control Panel\\International", true);
+    if (is_service_host() && has(intl, u"Locale")) return;
+    std::string src = env_source({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG" });
     if (source_current(tk, u"LocaleSourceIntl", src) && has(intl, u"Locale")) return;
     const tt_nls_locale *user = tt_nls_user();
     char b[16];
@@ -1644,6 +1650,8 @@ static void put_dynamic_dst(Key *k, const uint8_t (*rows)[44], int first, int la
  * the year, current DST flag (so ActiveTimeBias stays truthful across transitions), and the table hash. */
 void seed_zone(Key *m, Key *tk)
 {
+    Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
+    if (is_service_host() && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     std::string src = env_source({ "TZ" });
     char zone[512]; ssize_t zl = readlink("/etc/localtime", zone, sizeof zone - 1);
     zone[zl > 0 ? zl : 0] = 0;
@@ -1654,7 +1662,6 @@ void seed_zone(Key *m, Key *tk)
     src += '|'; src += zone;
     src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900)
          + '|' + (tm.tm_isdst > 0 ? "1" : "0") + '|' + std::to_string((unsigned long long)hash);
-    Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
     if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName") && has(tzk, u"ActiveTimeBias")) return;
     uint8_t tzi[44], years[TT_TZ_LAST - TT_TZ_FIRST + 1][44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
     bool windows_id = tt_tz_host_registry(tzi, years, key, sn, dn);

@@ -3049,7 +3049,7 @@ static NTSTATUS read_mem64(HANDLE h, ULONG64 addr, void *buf, ULONG64 n, ULONG64
     }
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(h, 0x10 /* PROCESS_VM_READ */, &pid)) return st;
-    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull) return ST_ACCESS_VIOLATION;   /* past user space / any 32-bit buffer */
+    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull || n > 0x800000000000ull - addr) return ST_ACCESS_VIOLATION;   /* past user space / any 32-bit buffer */
     NTSTATUS st = 0;
     if (!n) return ST_OK;
     if (!probe_wr(buf, (size_t)n, &st)) return st;
@@ -3091,7 +3091,7 @@ static NTSTATUS write_mem64(HANDLE h, ULONG64 addr, const void *buf, ULONG64 n, 
     }
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(h, 0x20 /* PROCESS_VM_WRITE */, &pid)) return st;
-    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull) return ST_ACCESS_VIOLATION;
+    if (addr >= 0x800000000000ull || n > 0xFFFFFFFFull || n > 0x800000000000ull - addr) return ST_ACCESS_VIOLATION;
     NTSTATUS st = 0;
     if (!n) return ST_OK;
     if (!probe_rd(buf, (size_t)n, &st)) return st;

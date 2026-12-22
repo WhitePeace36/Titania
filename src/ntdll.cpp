@@ -6752,6 +6752,12 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
     return st;
 }
 ULONG tt_vm_region_type(const void *addr, DWORD type);   /* kernel32_ext.cpp */
+#ifdef __x86_64__
+bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
+                              uintptr_t *base_out, SIZE_T *size_out,
+                              WCHAR *wpath_out, size_t wpath_cap,
+                              void *mbi_out);            /* kernel32_ext.cpp */
+#endif
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
  * MemoryRegionInformation (3), MemoryWorkingSetInformation (1) and MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
@@ -6834,6 +6840,16 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     if (pid) {   /* another process */
         switch (cls) {
         case 0: case 8: {
+#ifdef __x86_64__
+            if ((uintptr_t)base >= UINT64_C(0x100000000)) {
+                MBI_ m;
+                if (tt_k32_wow64_host_mod_at(p, pid, base, nullptr, nullptr, nullptr, 0, &m)) {
+                    memcpy(buf, &m, sizeof m);
+                    if (ret) { SIZE_T r = sizeof(MBI_); memcpy(ret, &r, sizeof r); }
+                    return ST_SUCCESS;
+                }
+            }
+#endif
             tt_vm_mbi v;
             if (NTSTATUS_ st = tt_vm_status(tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)base, 0, 0, 0, 0, NULL, &v), TT_VM_QUERY)) return st;
             MBI_ m;
@@ -6854,6 +6870,27 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             return ST_SUCCESS;
         }
         case 2: {
+#ifdef __x86_64__
+            if ((uintptr_t)base >= UINT64_C(0x100000000)) {
+                WCHAR wpath[260];
+                if (tt_k32_wow64_host_mod_at(p, pid, base, nullptr, nullptr, wpath, 260, nullptr)) {
+                    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)wpath));
+                    if (nt.empty()) return INVALID_ADDRESS;
+                    SIZE_T n = nt.size();
+                    SIZE_T need = sizeof(UNICODE_STRING) + (n + 1) * sizeof(WCHAR);
+                    if ((n + 1) * sizeof(WCHAR) > 0xFFFFu) return ST_INVALID_PARAMETER;
+                    if (ret) memcpy(ret, &need, sizeof need);
+                    if (len < sizeof(UNICODE_STRING)) return LENGTH_MISMATCH;
+                    if (len < need) return (NTSTATUS_)0x80000005;   /* STATUS_BUFFER_OVERFLOW */
+                    UNICODE_STRING us = {};
+                    us.Length = (USHORT)(n * sizeof(WCHAR)); us.MaximumLength = (USHORT)((n + 1) * sizeof(WCHAR));
+                    us.Buffer = (WCHAR *)((char *)buf + sizeof(UNICODE_STRING));
+                    memcpy(buf, &us, sizeof us);
+                    memcpy((char *)buf + sizeof(UNICODE_STRING), nt.c_str(), (n + 1) * sizeof(WCHAR));
+                    return ST_SUCCESS;
+                }
+            }
+#endif
             std::string u8;
             if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_mapped_name(pid, (uint64_t)(uintptr_t)base, &u8)) {
                 if (!TT_64) wow_rl((SIZE_T)0xFFFFFFF8u);
@@ -6877,6 +6914,20 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             return ST_SUCCESS;
         }
         case 3: case 7: {
+#ifdef __x86_64__
+            if ((uintptr_t)base >= UINT64_C(0x100000000)) {
+                uintptr_t mbase = 0; SIZE_T msize = 0;
+                if (tt_k32_wow64_host_mod_at(p, pid, base, &mbase, &msize, nullptr, 0, nullptr)) {
+                    MRI o = {};
+                    o.AllocationBase = (void *)mbase;
+                    o.AllocationProtect = 0x80 /* PAGE_EXECUTE_WRITECOPY */;
+                    o.RegionType = tt_vm_region_type(base, 0x1000000 /* MEM_IMAGE */);
+                    o.RegionSize = msize;
+                    o.CommitSize = msize;
+                    return put_mri(o);
+                }
+            }
+#endif
             tt_vm_region reg = {};
             if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg)) {
                 if (!TT_64) wow_rl(sizeof(MRI));
@@ -6919,6 +6970,17 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             return ST_SUCCESS;
         }
         case 5: {   /* MemorySharedCommitInformation on remote process (x64) */
+#ifdef __x86_64__
+            if ((uintptr_t)base >= UINT64_C(0x100000000)) {
+                SIZE_T msize = 0;
+                if (tt_k32_wow64_host_mod_at(p, pid, base, nullptr, &msize, nullptr, 0, nullptr)) {
+                    SIZE_T pages = msize >> 12;
+                    memcpy(buf, &pages, sizeof pages);
+                    if (ret) { SIZE_T r = sizeof pages; memcpy(ret, &r, sizeof r); }
+                    return ST_SUCCESS;
+                }
+            }
+#endif
             tt_vm_region reg = {};
             SIZE_T pages = 0;
             NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg);
@@ -6929,6 +6991,19 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             return ST_SUCCESS;
         }
         case 6: {   /* MemoryImageInformation on remote process */
+#ifdef __x86_64__
+            if ((uintptr_t)base >= UINT64_C(0x100000000)) {
+                uintptr_t mbase = 0; SIZE_T msize = 0;
+                if (tt_k32_wow64_host_mod_at(p, pid, base, &mbase, &msize, nullptr, 0, nullptr)) {
+                    MII o = {};
+                    o.ImageBase = (void *)mbase;
+                    o.SizeOfImage = msize;
+                    memcpy(buf, &o, sizeof o);
+                    if (ret) { SIZE_T r = sizeof o; memcpy(ret, &r, sizeof r); }
+                    return ST_SUCCESS;
+                }
+            }
+#endif
             tt_vm_region reg = {};
             if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg)) {
                 if (!TT_64) wow_rl(sizeof(MII));

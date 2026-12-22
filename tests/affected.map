@@ -8053,3 +8053,11 @@ src/rpcproxy.cpp               ^(wave_bc_com_outer_1439|marshal)\b
 tests/test_wave_bc_com_outer_1439.c ^wave_bc_com_outer_1439\b
 src/cmd_exe.cpp                ^wave_bb_cmd_1439\b
 tests/test_wave_bb_cmd_1439.c  ^wave_bb_cmd_1439\b
+src/kernel32_ext.cpp           ^wave_bd_rpm_vq_1439\b
+src/kernel32_vm.cpp            ^wave_bd_rpm_vq_1439\b
+src/ntdll.cpp                  ^wave_bd_rpm_vq_1439\b
+src/ntdll_syscalls_ext.cpp     ^wave_bd_rpm_vq_1439\b
+src/dbgeng.cpp                 ^wave_bd_rpm_vq_1439\b
+src/dbghelp.cpp                ^wave_bd_rpm_vq_1439\b
+src/registry.cpp               ^(wave_bd_rpm_vq_1439|skeleton)\b
+tests/test_wave_bd_rpm_vq_1439.c ^wave_bd_rpm_vq_1439\b

@@ -2151,6 +2151,59 @@ extern "C" void tt_k32_enum_wow64_host_modules(DWORD pid, void (*cb)(void *ctx, 
     for (const auto &rm : w64)
         cb(ctx, (DWORD64)(uintptr_t)rm.me.modBaseAddr, rm.me.modBaseSize, rm.me.szExePath);
 }
+static bool still_there(int pidfd);
+bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
+                              uintptr_t *base_out, SIZE_T *size_out,
+                              WCHAR *wpath_out, size_t wpath_cap,
+                              void *mbi_out)
+{
+    extern int tt_process_is_32bit(HANDLE h);
+    uintptr_t a = (uintptr_t)addr;
+    if (a < UINT64_C(0x100000000) || tt_process_is_32bit(p) <= 0) return false;
+    if (p != (HANDLE)(LONG_PTR)-1) {
+        tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+        if (!o || !still_there(o->u.process.pidfd)) return false;
+    }
+    std::vector<remote_mod> w64;
+    bool ntdll_live = false;
+    psapi_wow64_host_mods((DWORD)pid, w64, &ntdll_live);
+    for (size_t i = 0; i < w64.size(); i++) {
+        uintptr_t base = (uintptr_t)w64[i].me.modBaseAddr;
+        SIZE_T msz = (SIZE_T)w64[i].me.modBaseSize;
+        if (a < base || a - base >= msz) continue;
+        if (base_out) *base_out = base;
+        if (size_out) *size_out = msz;
+        if (wpath_out && wpath_cap) {
+            size_t len = tt_wcslen(w64[i].me.szExePath);
+            if (len >= wpath_cap) len = wpath_cap - 1;
+            memcpy(wpath_out, w64[i].me.szExePath, len * sizeof(WCHAR));
+            wpath_out[len] = 0;
+        }
+        if (mbi_out) {
+            struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+            DWORD vq_err = 0;
+            if (!(i == 0 && ntdll_live && tt_virtual_query(addr, mbi_out, sizeof(MBI_), &vq_err))) {
+                MBI_ m = {};
+                uintptr_t pg = a & ~(uintptr_t)0xFFF;
+                m.BaseAddress = (void *)pg;
+                m.AllocationBase = (void *)base;
+                m.AllocationProtect = 0x80 /* PAGE_EXECUTE_WRITECOPY */;
+                m.State = 0x1000 /* MEM_COMMIT */;
+                m.Type = 0x1000000 /* MEM_IMAGE */;
+                if (pg < base + 0x1000u) {
+                    m.RegionSize = msz < 0x1000u ? msz : 0x1000u;
+                    m.Protect = 0x02 /* PAGE_READONLY */;
+                } else {
+                    m.RegionSize = (base + msz) - pg;
+                    m.Protect = 0x20 /* PAGE_EXECUTE_READ */;
+                }
+                memcpy(mbi_out, &m, sizeof m);
+            }
+        }
+        return true;
+    }
+    return false;
+}
 static void wow64_build_pe64_hdr(uint8_t hdr[0x1000], uint64_t image_base, uint32_t image_size)
 {
     memset(hdr, 0, 0x1000);
@@ -2991,7 +3044,11 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     if (pid && p != (HANDLE)(LONG_PTR)-1) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) pidfd = o->u.process.pidfd; }
     if (!n) { if (done) *done = 0; return TRUE; }
-    if (!buf) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    if (!buf || n > ~(uintptr_t)0 - (uintptr_t)buf) {
+        if (done) *done = 0;
+        tt_set_last_nt_error((NTSTATUS)0xC0000005);
+        return FALSE;
+    }
     if (n > ~(uintptr_t)0 - (uintptr_t)addr) {
         if (done) *done = 0;
         tt_set_last_nt_error((NTSTATUS)0x8000000D);
@@ -3154,12 +3211,15 @@ static DWORD set_protect(pid_t pid, uintptr_t a, size_t n, DWORD prot, DWORD *ol
  * source before it writes: Wine's kernel32 virtual tests; bug, review 179 L1: the bytes before the fault were reported) */
 static bool buf_readable(const void *buf, size_t w, size_t n)
 {
+    if (w > n || n > ~(uintptr_t)0 - (uintptr_t)buf) return false;
     extern bool tt_vm_ws_materialize(const void *addr, size_t len);   /* kernel32_vm.cpp */
-    for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; p = (p | 0xFFF) + 1) {
+    for (uintptr_t p = (uintptr_t)buf + w, end = (uintptr_t)buf + n; p < end && p >= (uintptr_t)buf; ) {
         char one; struct iovec l = { &one, 1 }, r = { (void *)p, 1 };
         if (process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) {
             if (!tt_vm_ws_materialize((void *)p, 1) || process_vm_readv(getpid(), &l, 1, &r, 1, 0) != 1) return false;
         }
+        if (p > ~(uintptr_t)0 - 0xFFF) break;
+        p = (p | 0xFFF) + 1;
     }
     return true;
 }
@@ -3190,7 +3250,7 @@ static DWORD vm_write(void *addr, const void *buf, SIZE_T n, SIZE_T *done)
         }
     }
     if (done) *done = (SIZE_T)w;
-    return w == (ssize_t)n ? 0 : ERROR_PARTIAL_COPY;
+    return w >= 0 && (SIZE_T)w == n ? 0 : ERROR_PARTIAL_COPY;
 }
 /* ok bytes of [a, a + n) written through /proc/<pid>/mem (which writes through any protection: ok is what may be written) */
 static DWORD mem_write(int memfd, uintptr_t a, const void *buf, size_t ok, size_t n, SIZE_T *done)
@@ -3356,6 +3416,11 @@ static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, S
         return tt_ntstatus_to_dos_error(st);
     }
     uintptr_t a = (uintptr_t)addr;
+    if (n && (n > ~(uintptr_t)0 - a || n > ~(uintptr_t)0 - (uintptr_t)buf)) {
+        if (done) *done = 0;
+        if (nt_out) *nt_out = (NTSTATUS)0xC0000005;
+        return ERROR_NOACCESS;
+    }
     if (pid && p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
         if (o) pidfd = o->u.process.pidfd;
@@ -4770,46 +4835,13 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
         us = (const UNICODE_STRING *)dyn.data();
     }
     if (st) {
-#ifdef __x86_64__
-        if ((st == (NTSTATUS)0xC0000141 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC0000098) &&
-            (uintptr_t)addr >= UINT64_C(0x100000000) && p != (HANDLE)(LONG_PTR)-1) {
-            tt::Ref pr = tt::handle(p, TT_OBJ_PROCESS);
-            extern int tt_process_is_32bit(HANDLE h);
-            if (pr && pr->u.process.pid != (pid_t)getpid() &&
-                tt_process_access_ok(p, 0x0400 /* PROCESS_QUERY_INFORMATION */) &&
-                tt_process_is_32bit(p) > 0) {
-                std::vector<remote_mod> w64;
-                psapi_wow64_host_mods((DWORD)pr->u.process.pid, w64);
-                uintptr_t a = (uintptr_t)addr;
-                for (const auto &rm : w64) {
-                    uintptr_t base = (uintptr_t)rm.me.modBaseAddr;
-                    size_t msz = (size_t)rm.me.modBaseSize;
-                    if (a < base || a - base >= msz) continue;
-                    std::u16string nt = tt_fp::nt_path(std::u16string((const char16_t *)rm.me.szExePath));
-                    if (nt.empty()) break;
-                    if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
-                    DWORD len = (DWORD)nt.size();
-                    DWORD write_chars = len >= size ? size : (len + 1);
-                    if (!tt_mem_writable(buf, (size_t)write_chars * sizeof(WCHAR)))
-                        return set_error_ret(ERROR_NOACCESS, 0);
-                    if (len >= size) {
-                        memcpy(buf, nt.data(), (size - 1) * sizeof(WCHAR));
-                        buf[size - 1] = 0;
-                        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
-                        return size;
-                    }
-                    memcpy(buf, nt.data(), len * sizeof(WCHAR));
-                    buf[len] = 0;
-                    tt_set_last_error(0);
-                    return len;
-                }
-            }
-        }
-#endif
         tt_set_last_nt_error(st); return 0;
     }
     DWORD len = (DWORD)(us->Length / sizeof(WCHAR));
     if (!buf) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    DWORD write_chars = len >= size ? size : (len + 1);
+    if (!tt_mem_writable(buf, (size_t)write_chars * sizeof(WCHAR)))
+        return set_error_ret(ERROR_NOACCESS, 0);
     if (len >= size) {
         memcpy(buf, us->Buffer, (size - 1) * sizeof(WCHAR)); buf[size - 1] = 0;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);

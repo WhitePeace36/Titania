@@ -204,21 +204,13 @@ static bool read_target_mem(const DebugClientObj *o, uint64_t addr, void *buf, s
 {
     if (got_out) *got_out = 0;
     if (!o->attached || !len) return !len;
-    if (o->self_target) {
-#ifndef __x86_64__
-        if (addr > 0xFFFFFFFFull) return false;
-#endif
-        const void *src = (const void *)(uintptr_t)addr;
-        if (!tt_mem_readable(src, len)) return false;
-        memcpy(buf, src, len);
-        if (got_out) *got_out = len;
-        return true;
-    }
+    if (addr > (uint64_t)(uintptr_t)-1) return false;
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     auto fn = (rpm_t)tt_builtin_lookup("kernel32", "ReadProcessMemory");
-    if (!fn || !o->proc_handle) return false;
+    HANDLE h = o->self_target ? (HANDLE)(LONG_PTR)-1 : o->proc_handle;
+    if (!fn || !h) return false;
     SIZE_T rd = 0;
-    if (!fn(o->proc_handle, (const void *)(uintptr_t)addr, buf, (SIZE_T)len, &rd)) return false;
+    if (!fn(h, (const void *)(uintptr_t)addr, buf, (SIZE_T)len, &rd)) return false;
     if (got_out) *got_out = (size_t)rd;
     return true;
 }
@@ -723,21 +715,14 @@ static WINAPI HRESULT ds_WriteVirtual(void *s, uint64_t offset, void *buf, ULONG
     DebugClientObj *o = from_dataspaces(s);
     tt::ScopedLock l(o->lock);
     if (!o->attached) return E_UNEXPECTED_;
-    if (o->self_target) {
-#ifndef __x86_64__
-        if (offset > 0xFFFFFFFFull) return hr_from_win32(ERROR_PARTIAL_COPY_);
-#endif
-        void *dst = (void *)(uintptr_t)offset;
-        if (!tt_mem_writable(dst, buf_sz)) return hr_from_win32(ERROR_PARTIAL_COPY_);
-        if (buf_sz) memcpy(dst, buf, buf_sz);
-        if (bytes_written) *bytes_written = buf_sz;
-        return S_OK;
-    }
+    if (offset > (uint64_t)(uintptr_t)-1) return hr_from_win32(ERROR_PARTIAL_COPY_);
+    if (!buf_sz) { if (bytes_written) *bytes_written = 0; return S_OK; }
     typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
     auto fn = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
-    if (!fn || !o->proc_handle) return E_FAIL;
+    HANDLE h = o->self_target ? (HANDLE)(LONG_PTR)-1 : o->proc_handle;
+    if (!fn || !h) return E_FAIL;
     SIZE_T wr = 0;
-    if (!fn(o->proc_handle, (void *)(uintptr_t)offset, buf, buf_sz, &wr)) return hr_from_win32(tt_get_last_error());
+    if (!fn(h, (void *)(uintptr_t)offset, buf, buf_sz, &wr)) return hr_from_win32(tt_get_last_error());
     if (bytes_written) *bytes_written = (ULONG)wr;
     return S_OK;
 }

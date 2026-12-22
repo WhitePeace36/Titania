@@ -5855,6 +5855,12 @@ bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
     m->RegionSize = (SIZE_T)(v.size - 1 <= top - v.base ? v.size : top - v.base + 1);
     return true;
 }
+#ifdef __x86_64__
+bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
+                              uintptr_t *base_out, SIZE_T *size_out,
+                              WCHAR *wpath_out, size_t wpath_cap,
+                              void *mbi_out);   /* kernel32_ext.cpp */
+#endif
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
 {
     LONG_PTR pv = (LONG_PTR)p;
@@ -5873,6 +5879,14 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
             tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
         return r;
     }
+#ifdef __x86_64__
+    if ((uintptr_t)a >= UINT64_C(0x100000000) &&
+        tt_k32_wow64_host_mod_at(p, pid, a, nullptr, nullptr, nullptr, 0, m)) {
+        if (__builtin_expect(tt_debug >= 2, 0))
+            tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
+        return sizeof *m;
+    }
+#endif
     tt_vm_mbi v;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }

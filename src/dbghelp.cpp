@@ -5222,13 +5222,13 @@ typedef BOOL (WINAPI *read_mem_t)(HANDLE, DWORD64, void *, DWORD, DWORD *);
 bool read_mem(HANDLE process, read_mem_t rd, DWORD64 addr, void *buf, DWORD n)
 {
     if (rd) { DWORD got = 0; return rd(process, addr, buf, n, &got) && got == n; }
-    if (!is_self(process)) {
-        SIZE_T got = 0;
-        return api<BOOL (WINAPI *)(HANDLE, const void *, void *, SIZE_T, SIZE_T *)>("kernel32", "ReadProcessMemory")(process, (void *)addr, buf, n, &got) && got == n;
-    }
-    if (!tt_mem_readable((void *)addr, n)) return false;
-    memcpy(buf, (void *)addr, n);
-    return true;
+    if (addr > (DWORD64)(uintptr_t)-1) return false;
+    HANDLE h = is_self(process) ? (HANDLE)(LONG_PTR)-1 : process;
+    DWORD saved_err = tt_get_last_error();
+    SIZE_T got = 0;
+    BOOL ok = api<BOOL (WINAPI *)(HANDLE, const void *, void *, SIZE_T, SIZE_T *)>("kernel32", "ReadProcessMemory")(h, (const void *)(uintptr_t)addr, buf, n, &got);
+    tt_set_last_error(saved_err);
+    return ok && got == n;
 }
 }
 /* one frame per call: the first call reports the frame the context describes, later calls unwind */
@@ -5283,7 +5283,9 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
             typedef RUNTIME_FUNCTION *(WINAPI *lookup_t)(DWORD64, DWORD64 *, void *);
             typedef void *(WINAPI *unwind_t)(DWORD, DWORD64, DWORD64, RUNTIME_FUNCTION *, CONTEXT *, void **, DWORD64 *, void *);
             RUNTIME_FUNCTION *fe = api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(pc, &base, nullptr);
-            if (fe) api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, pc, fe, ctx, &data, &frame, nullptr);
+            DWORD64 probe = 0;
+            if (fe && read_mem(process, rd, ctx->Rsp, &probe, 8))
+                api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, pc, fe, ctx, &data, &frame, nullptr);
             else { DWORD64 ret; if (!read_mem(process, rd, ctx->Rsp, &ret, 8)) { f->AddrReturn.Offset = 0; return FALSE; } ctx->Rip = ret; ctx->Rsp += 8; }   /* leaf */
         }
         if (!ctx->Rip || ctx->Rsp <= f->AddrStack.Offset || !in_pe(ctx->Rip)) { f->AddrReturn.Offset = 0; return FALSE; }   /* no progress or left PE modules */
@@ -5300,7 +5302,9 @@ static BOOL walk(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME64_ *f,
     bool have_next = false;
     if (in_pe(next.Rip)) {
         if (fe) {
-            if (api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr)) {
+            DWORD64 probe = 0;
+            if (read_mem(process, rd, next.Rsp, &probe, 8) &&
+                api<lookup_t>("kernel32", "RtlLookupFunctionEntry")(next.Rip, &base, nullptr)) {
                 api<unwind_t>("kernel32", "RtlVirtualUnwind")(0, base, next.Rip, fe, &next, &data, &frame, nullptr);
                 have_next = true;
             }
@@ -5668,8 +5672,9 @@ struct module_dump { ULONG64 base; ULONG32 size, checksum, stamp; std::string na
 typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
 bool rread(HANDLE p, ULONG64 a, void *buf, size_t n)
 {
+    if (!a || a > (ULONG64)(uintptr_t)-1) return false;
     SIZE_T got = 0;
-    return a && api<rpm_t>("kernel32", "ReadProcessMemory")(p, (const void *)(uintptr_t)a, buf, n, &got) && got == n;
+    return api<rpm_t>("kernel32", "ReadProcessMemory")(p, (const void *)(uintptr_t)a, buf, n, &got) && got == n;
 }
 /* its stack from sp up to the TEB's StackBase, at most 1 MiB; a partly unreadable range: what reads from sp on */
 void read_stack_remote(HANDLE p, thread_dump &t, ULONG64 sp, ULONG64 base)
