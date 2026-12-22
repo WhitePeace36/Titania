@@ -8664,6 +8664,17 @@ src/com_runtime.cpp            ^test_perf_storm_ui_com_1440\b
 src/ole32_git.cpp              ^test_perf_storm_ui_com_1440\b
 src/ole32_storage.cpp          ^test_perf_storm_ui_com_1440\b
 tests/test_perf_storm_ui_com_1440.c ^test_perf_storm_ui_com_1440\b
+src/threadpool.cpp             ^test_perf_storm_runtime_1440\b
+src/process_thread.cpp         ^test_perf_storm_runtime_1440\b
+src/winmm_timer.cpp            ^test_perf_storm_runtime_1440\b
+src/xinput.cpp                 ^test_perf_storm_runtime_1440\b
+src/user32_input.cpp           ^test_perf_storm_runtime_1440\b
+src/kernel32_ext.cpp           ^test_perf_storm_runtime_1440\b
+src/crypto.cpp                 ^test_perf_storm_runtime_1440\b
+src/codepage.cpp               ^test_perf_storm_runtime_1440\b
+src/nls.cpp                    ^test_perf_storm_runtime_1440\b
+src/process_env.cpp            ^test_perf_storm_runtime_1440\b
+tests/test_perf_storm_runtime_1440.c ^test_perf_storm_runtime_1440\b
 src/kernel32_heap.cpp          ^(test_heap_4k_tcache_1440|test_perf_storm_loader_io_1440)\b
 tests/test_heap_4k_tcache_1440.c ^test_heap_4k_tcache_1440\b
 src/registry.cpp               ^test_opt_reg_rwlock_1440\b
