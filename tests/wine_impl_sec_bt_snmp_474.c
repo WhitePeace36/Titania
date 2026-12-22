@@ -408,7 +408,12 @@ static void test_snmp_net_dlls(void)
     if (hIm) {
         typedef BOOL (WINAPI *pfn_ExtInit)(DWORD, HANDLE *, AsnObjectIdentifier *);
         HANDLE ev = (HANDLE)0x1; AsnObjectIdentifier reg = {0};
-        CHECK(((pfn_ExtInit)GetProcAddress(hIm, "SnmpExtensionInit"))(0, &ev, &reg) == TRUE && reg.idLength == 6, "inetmib1 SnmpExtensionInit");
+        /* Win11 26100 (inetmib1:main): SnmpExtensionInit registers MIB-II system 1.3.6.1.2.1.1 (len 7) */
+        CHECK(((pfn_ExtInit)GetProcAddress(hIm, "SnmpExtensionInit"))(0, &ev, &reg) == TRUE &&
+              reg.idLength == 7 && reg.ids != NULL &&
+              reg.ids[0] == 1 && reg.ids[1] == 3 && reg.ids[2] == 6 && reg.ids[3] == 1 &&
+              reg.ids[4] == 2 && reg.ids[5] == 1 && reg.ids[6] == 1,
+              "inetmib1 SnmpExtensionInit");
     }
     const char *mg_s[] = { "SnmpMgrOpen", "SnmpMgrClose", "SnmpMgrRequest", "SnmpMgrStrToOid", "SnmpMgrOidToStr", "SnmpMgrTrapListen" };
     HMODULE hMg = check_dll_exports("mgmtapi.dll", 9, mg_s, 6);

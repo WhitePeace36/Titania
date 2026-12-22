@@ -8376,3 +8376,7 @@ src/winrt_classes_ext.cpp      ^(p2_com_notimpl_w5_1440|p2_com_winrt_1440)\b
 src/p2_launcher_ui_classes.cpp ^(p2_com_notimpl_w5_1440|p2_ui_435)\b
 src/p2_web_script_classes.cpp  ^(p2_com_notimpl_w5_1440|p2_2_web_xml_script_486)\b
 tests/test_p2_com_notimpl_w5_1440.c ^p2_com_notimpl_w5_1440\b
+src/mscms.cpp                  ^(test_p2_unit_triage_1440|p3_kernel_sat_445)\b
+src/snmp_net_ext.cpp           ^(test_p2_unit_triage_1440|wine_impl_sec_bt_snmp_474)\b
+src/shell_fileop.cpp           ^(test_p2_unit_triage_1440|shfileop)\b
+tests/test_p2_unit_triage_1440.c ^test_p2_unit_triage_1440\b

@@ -345,9 +345,11 @@ static void test_mscms(void)
     BYTE gamut[2] = { 99, 99 };
     CHECK(((pCheckColors)GetProcAddress(m, "CheckColors"))(hx, cin, 2, 2, gamut) && gamut[0] == 0 && gamut[1] == 0, "CheckColors in-gamut");
 
-    BYTE src_px[6] = { 10, 128, 250, 200, 50, 20 }, dst_px[8] = {0};
+    BYTE src_px[6] = { 10, 128, 250, 200, 50, 20 }, dst_px[8];
+    memset(dst_px, 0xAA, sizeof(dst_px));
     CHECK(((pTransBits)GetProcAddress(m, "TranslateBitmapBits"))(hx, src_px, 2 /* BM_RGBTRIPLETS */, 2, 1, 6, dst_px, 8 /* BM_xRGBQUADS */, 8, NULL, 0), "TranslateBitmapBits");
-    CHECK(dst_px[2] > 230 && dst_px[3] == 255, "TranslateBitmapBits output pixel");
+    /* Win11 26100 (mscms:profile): BM_xRGBQUADS zeros the unused 4th padding byte (x=0, not alpha=255) */
+    CHECK(dst_px[2] > 230 && dst_px[3] == 0 && dst_px[7] == 0, "TranslateBitmapBits output pixel");
     CHECK(((pDelXform)GetProcAddress(m, "DeleteColorTransform"))(hx), "DeleteColorTransform");
 
     HANDLE profs[2] = { hp, hp }; DWORD intents[1] = { 0 };
