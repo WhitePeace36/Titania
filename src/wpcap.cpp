@@ -11,13 +11,16 @@
  *   - Real BPF bytecode VM + expression compiler (ip/ip6/arp/tcp/udp/icmp/port/host/ether proto/not/and/or)
  */
 #include "titania.h"
+#include "util/ascii.h"
 #include "util/file_url.h"
 #include <arpa/inet.h>
+#include <atomic>
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
+#include <limits.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <pthread.h>
@@ -28,6 +31,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include <algorithm>
 #include <string>
@@ -138,6 +142,27 @@ struct win_pcap_if {
     uint32_t flags;
 };
 
+struct win_pcap_samp {
+    int method;
+    int value;
+};
+
+struct win_pcap_send_queue {
+    uint32_t maxlen;
+    uint32_t len;
+    char *buffer;
+};
+
+struct win_pcap_etherent {
+    uint8_t addr[6];
+    char name[122];
+};
+
+struct win_eproto {
+    const char *s;
+    uint16_t p;
+};
+
 typedef void (CDECL *win_pcap_handler)(uint8_t *user, const win_pcap_pkthdr *h, const uint8_t *bytes);
 
 /* Host libpcap ABI structs (Linux x86_64 uses 64-bit timeval, i386 uses 32-bit timeval) */
@@ -191,6 +216,8 @@ struct HostPcapApi {
     int (*loop)(void *, int, host_pcap_handler, uint8_t *) = nullptr;
     int (*sendpacket)(void *, const uint8_t *, int) = nullptr;
     int (*stats)(void *, host_pcap_stat *) = nullptr;
+    int (*setdirection)(void *, int) = nullptr;
+    int (*fileno_fn)(void *) = nullptr;
     char *(*geterr)(void *) = nullptr;
     const char *(*lib_version)(void) = nullptr;
 };
@@ -237,6 +264,8 @@ static void init_host_pcap(void)
     LOAD(loop, "pcap_loop");
     LOAD(sendpacket, "pcap_sendpacket");
     LOAD(stats, "pcap_stats");
+    LOAD(setdirection, "pcap_setdirection");
+    LOAD(fileno_fn, "pcap_fileno");
     LOAD(geterr, "pcap_geterr");
     LOAD(lib_version, "pcap_lib_version");
 #undef LOAD
@@ -557,30 +586,43 @@ struct PcapHandle {
     bool break_loop = false;
     bool swapped = false;
     bool nano = false;
+    bool live_dump_active = false;
     int linktype = DLT_EN10MB;
     int snaplen = 65535;
     int promisc = 0;
     int rfmon = 0;
     int timeout_ms = 0;
     int bufsize = 2 * 1024 * 1024;
+    int user_bufsize = 1000000;
     int immediate = 0;
     int tstamp_type = PCAP_TSTAMP_HOST;
     int tstamp_prec = PCAP_TSTAMP_PRECISION_MICRO;
     int nonblock = 0;
+    int direction = 0;
+    int mintocopy = 16000;
+    int capture_mode = 0;
     int major_ver = 2;
     int minor_ver = 4;
+    uint32_t packet_filter_oid = 0;
     std::string device;
     char errbuf[PCAP_ERRBUF_SZ] = {};
     FILE *fp = nullptr;
+    void *win_fp = nullptr;
+    HANDLE owned_osfd = nullptr;
+    HANDLE event_handle = nullptr;
     std::vector<win_bpf_insn> filter;
     std::vector<uint8_t> pkt_buf;
     win_pcap_pkthdr last_hdr{};
+    win_pcap_samp samp{ 0, 0 };
+    win_pcap_stat last_stat{};
     uint32_t stat_recv = 0;
     uint32_t stat_drop = 0;
 };
 
 struct PcapDumper {
     FILE *fp = nullptr;
+    void *win_fp = nullptr;
+    HANDLE owned_osfd = nullptr;
 };
 
 static void set_err(char *errbuf, const char *msg)
@@ -663,7 +705,10 @@ static int read_offline_packet(PcapHandle *p, win_pcap_pkthdr **hdr_out, const u
             if (keep < caplen) caplen = keep;
         }
         p->last_hdr.ts.tv_sec = (int32_t)ts_sec;
-        p->last_hdr.ts.tv_usec = (int32_t)(p->nano && p->tstamp_prec == PCAP_TSTAMP_PRECISION_MICRO ? ts_sub / 1000u : ts_sub);
+        uint32_t sub = ts_sub;
+        if (p->nano && p->tstamp_prec == PCAP_TSTAMP_PRECISION_MICRO) sub = ts_sub / 1000u;
+        else if (!p->nano && p->tstamp_prec == PCAP_TSTAMP_PRECISION_NANO) sub = (ts_sub <= 999999u) ? ts_sub * 1000u : 999999999u;
+        p->last_hdr.ts.tv_usec = (int32_t)sub;
         p->last_hdr.caplen = caplen;
         p->last_hdr.len = origlen;
         if (hdr_out) *hdr_out = &p->last_hdr;
@@ -700,6 +745,156 @@ static std::unordered_set<win_pcap_if *> g_pcap_if_nodes;
 static std::unordered_set<void *> g_pcap_datalinks;
 static std::unordered_set<void *> g_pcap_tstamptypes;
 static std::unordered_set<void *> g_pcap_bpf_insns;
+static std::unordered_set<win_pcap_send_queue *> g_pcap_sendqueues;
+static std::vector<std::string> g_remoteact_hosts;
+static std::atomic<uint32_t> g_fmt_ring_idx{0};
+static char g_bpf_img_ring[8][256];
+static char g_dlt_desc_ring[8][64];
+static win_pcap_etherent g_etherent_ring[4];
+static std::atomic<uint32_t> g_etherent_idx{0};
+
+static bool is_live_pcap(PcapHandle *p)
+{
+    if (!p) return false;
+    tt::ScopedLock l(g_pcap_lock);
+    return g_pcap_handles.count(p) != 0;
+}
+
+static bool is_live_dumper(PcapDumper *d)
+{
+    if (!d) return false;
+    tt::ScopedLock l(g_pcap_lock);
+    return g_pcap_dumpers.count(d) != 0;
+}
+
+static void *create_guest_fp_from_host_fd(int host_fd, const char *mode, bool write_mode)
+{
+    if (host_fd < 0) return nullptr;
+    int dupfd = ::fcntl(host_fd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return nullptr;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { ::close(dupfd); return nullptr; }
+    o->u.file.fd = dupfd;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return nullptr; }
+    static void *s_open_osf = nullptr, *s_fdopen = nullptr, *s_close = nullptr;
+    auto fn_osf = (int (CDECL *)(intptr_t, int))tt_cached_builtin(&s_open_osf, "msvcrt", "_open_osfhandle");
+    auto fn_fdo = (void *(CDECL *)(int, const char *))tt_cached_builtin(&s_fdopen, "msvcrt", "_fdopen");
+    auto fn_cls = (int (CDECL *)(int))tt_cached_builtin(&s_close, "msvcrt", "_close");
+    if (!fn_osf || !fn_fdo) { tt_handle_close(h); return nullptr; }
+    int crt_fd = fn_osf((intptr_t)h, (write_mode ? 1 : 0) | 0x8000 /* O_BINARY */);
+    if (crt_fd < 0) { tt_handle_close(h); return nullptr; }
+    void *gfp = fn_fdo(crt_fd, mode);
+    if (!gfp) { if (fn_cls) fn_cls(crt_fd); return nullptr; }
+    return gfp;
+}
+
+static void close_guest_fp(void *gfp)
+{
+    if (!gfp) return;
+    static void *s_fclose = nullptr;
+    auto fn_fclose = (int (CDECL *)(void *))tt_cached_builtin(&s_fclose, "msvcrt", "fclose");
+    if (fn_fclose) fn_fclose(gfp);
+}
+
+static void *guest_malloc_bytes(size_t n)
+{
+    static void *s_malloc = nullptr;
+    auto fn_m = (void *(CDECL *)(size_t))tt_cached_builtin(&s_malloc, "msvcrt", "malloc");
+    return fn_m ? fn_m(n) : malloc(n);
+}
+
+static PcapHandle *open_offline_from_fp(FILE *fp, uint32_t precision, HANDLE owned_osfd, char *errbuf)
+{
+    uint32_t hdr[6];
+    if (fread(hdr, 4, 6, fp) != 6) {
+        fclose(fp);
+        set_err(errbuf, "truncated pcap global header");
+        return nullptr;
+    }
+    bool sw = false, nano = false;
+    if (hdr[0] == 0xA1B2C3D4u) { sw = false; nano = false; }
+    else if (hdr[0] == 0xD4C3B2A1u) { sw = true; nano = false; }
+    else if (hdr[0] == 0xA1B23C4Du) { sw = false; nano = true; }
+    else if (hdr[0] == 0x4D3CB2A1u) { sw = true; nano = true; }
+    else {
+        fclose(fp);
+        set_err(errbuf, "bad pcap file magic");
+        return nullptr;
+    }
+    uint16_t raw_maj = (uint16_t)(hdr[1] & 0xFFFFu);
+    uint16_t raw_min = (uint16_t)((hdr[1] >> 16) & 0xFFFFu);
+    uint16_t maj = sw ? __builtin_bswap16(raw_maj) : raw_maj;
+    uint16_t min = sw ? __builtin_bswap16(raw_min) : raw_min;
+    uint32_t snap = maybe_swap32(hdr[4], sw);
+    uint32_t link = maybe_swap32(hdr[5], sw);
+    PcapHandle *p = new (std::nothrow) PcapHandle();
+    if (!p) { fclose(fp); set_err(errbuf, "out of memory"); return nullptr; }
+    p->is_offline = true;
+    p->activated = true;
+    p->swapped = sw;
+    p->nano = nano;
+    p->tstamp_prec = (int)precision;
+    p->major_ver = (int)maj;
+    p->minor_ver = (int)min;
+    p->snaplen = (int)snap;
+    p->linktype = (int)link;
+    p->fp = fp;
+    p->owned_osfd = owned_osfd;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+    return p;
+}
+
+static bool parse_mac_str(const char *s, uint8_t out[6])
+{
+    if (!s) return false;
+    const char *p = s;
+    for (int i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)*p)) return false;
+        unsigned val = 0;
+        int digits = 0;
+        while (digits < 2 && isxdigit((unsigned char)*p)) {
+            char c = *p++;
+            unsigned d = (c >= '0' && c <= '9') ? (unsigned)(c - '0')
+                       : (c >= 'a' && c <= 'f') ? (unsigned)(c - 'a' + 10)
+                       : (unsigned)(c - 'A' + 10);
+            val = (val << 4) | d;
+            digits++;
+        }
+        out[i] = (uint8_t)val;
+        if (i < 5) {
+            if (*p != ':' && *p != '-') return false;
+            p++;
+        }
+    }
+    return *p == '\0' || isspace((unsigned char)*p);
+}
+
+static const win_eproto tt_eproto_db[] = {
+    { "pup",      0x0200 },
+    { "xns",      0x0600 },
+    { "ip",       0x0800 },
+    { "arp",      0x0806 },
+    { "rarp",     0x8035 },
+    { "sprite",   0x0500 },
+    { "atalk",    0x809b },
+    { "aarp",     0x80f3 },
+    { "vlan",     0x8100 },
+    { "ipx",      0x8137 },
+    { "ip6",      0x86dd },
+    { "mpls",     0x8847 },
+    { "pppoed",   0x8863 },
+    { "pppoes",   0x8864 },
+    { "loopback", 0x9000 },
+    { "decnet",   0x6003 },
+    { "lat",      0x6004 },
+    { "sca",      0x6007 },
+    { "mopdl",    0x6001 },
+    { "moprc",    0x6002 },
+    { nullptr,    0 }
+};
+
+static const char tt_pcap_version[] = "Npcap version 1.79, based on libpcap version 1.10.4";
 
 static void free_win_if_list(win_pcap_if *head)
 {
@@ -896,8 +1091,12 @@ static CDECL PcapHandle *tt_pcap_open_dead(int linktype, int snaplen)
     return p;
 }
 
-static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
+static CDECL PcapHandle *tt_pcap_open_offline_with_tstamp_precision(const char *fname, uint32_t precision, char *errbuf)
 {
+    if (precision != (uint32_t)PCAP_TSTAMP_PRECISION_MICRO && precision != (uint32_t)PCAP_TSTAMP_PRECISION_NANO) {
+        set_err(errbuf, "unsupported timestamp precision");
+        return nullptr;
+    }
     size_t flen = 0;
     if (!fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) { set_err(errbuf, "invalid filename"); return nullptr; }
     std::string fcopy(fname, flen);
@@ -917,40 +1116,47 @@ static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
     if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
     FILE *fp = fdopen(fd, "rb");
     if (!fp) { e = errno; ::close(fd); set_err(errbuf, strerror(e)); return nullptr; }
-    uint32_t hdr[6];
-    if (fread(hdr, 4, 6, fp) != 6) {
-        fclose(fp);
-        set_err(errbuf, "truncated pcap global header");
+    return open_offline_from_fp(fp, precision, nullptr, errbuf);
+}
+
+static CDECL PcapHandle *tt_pcap_open_offline(const char *fname, char *errbuf)
+{
+    return tt_pcap_open_offline_with_tstamp_precision(fname, PCAP_TSTAMP_PRECISION_MICRO, errbuf);
+}
+
+static CDECL PcapHandle *tt_pcap_hopen_offline_with_tstamp_precision(intptr_t osfd, uint32_t precision, char *errbuf)
+{
+    if (precision != (uint32_t)PCAP_TSTAMP_PRECISION_MICRO && precision != (uint32_t)PCAP_TSTAMP_PRECISION_NANO) {
+        set_err(errbuf, "unsupported timestamp precision");
         return nullptr;
     }
-    bool sw = false, nano = false;
-    if (hdr[0] == 0xA1B2C3D4u) { sw = false; nano = false; }
-    else if (hdr[0] == 0xD4C3B2A1u) { sw = true; nano = false; }
-    else if (hdr[0] == 0xA1B23C4Du) { sw = false; nano = true; }
-    else if (hdr[0] == 0x4D3CB2A1u) { sw = true; nano = true; }
-    else {
-        fclose(fp);
-        set_err(errbuf, "bad pcap file magic");
+    HANDLE h = (HANDLE)osfd;
+    if (!h || h == INVALID_HANDLE_VALUE) { set_err(errbuf, "invalid file handle"); return nullptr; }
+    tt_object *obj = tt_handle_get(h, TT_OBJ_FILE);
+    if (!obj) { set_err(errbuf, "invalid file handle"); return nullptr; }
+    int host_fd = obj->u.file.fd;
+    int dupfd = (host_fd >= 0) ? ::fcntl(host_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    int e = dupfd < 0 ? errno : 0;
+    tt_object_release(obj);
+    if (dupfd < 0) { set_err(errbuf, e ? strerror(e) : "invalid file descriptor"); return nullptr; }
+    FILE *fp = fdopen(dupfd, "rb");
+    if (!fp) { e = errno; ::close(dupfd); set_err(errbuf, strerror(e)); return nullptr; }
+    return open_offline_from_fp(fp, precision, h, errbuf);
+}
+
+static CDECL PcapHandle *tt_pcap_hopen_offline(intptr_t osfd, char *errbuf)
+{
+    return tt_pcap_hopen_offline_with_tstamp_precision(osfd, PCAP_TSTAMP_PRECISION_MICRO, errbuf);
+}
+
+static CDECL PcapHandle *tt_pcap_open_dead_with_tstamp_precision(int linktype, int snaplen, uint32_t precision)
+{
+    if (precision != (uint32_t)PCAP_TSTAMP_PRECISION_MICRO && precision != (uint32_t)PCAP_TSTAMP_PRECISION_NANO)
         return nullptr;
-    }
-    uint16_t raw_maj = (uint16_t)(hdr[1] & 0xFFFFu);
-    uint16_t raw_min = (uint16_t)((hdr[1] >> 16) & 0xFFFFu);
-    uint16_t maj = sw ? __builtin_bswap16(raw_maj) : raw_maj;
-    uint16_t min = sw ? __builtin_bswap16(raw_min) : raw_min;
-    uint32_t snap = maybe_swap32(hdr[4], sw);
-    uint32_t link = maybe_swap32(hdr[5], sw);
-    PcapHandle *p = new (std::nothrow) PcapHandle();
-    if (!p) { fclose(fp); set_err(errbuf, "out of memory"); return nullptr; }
-    p->is_offline = true;
-    p->activated = true;
-    p->swapped = sw;
-    p->nano = nano;
-    p->major_ver = (int)maj;
-    p->minor_ver = (int)min;
-    p->snaplen = (int)snap;
-    p->linktype = (int)link;
-    p->fp = fp;
-    { tt::ScopedLock l(g_pcap_lock); g_pcap_handles.insert(p); }
+    PcapHandle *p = tt_pcap_open_dead(linktype, snaplen);
+    if (!p) return nullptr;
+    p->tstamp_prec = (int)precision;
+    p->nano = (precision == (uint32_t)PCAP_TSTAMP_PRECISION_NANO);
     return p;
 }
 
@@ -1049,7 +1255,10 @@ static CDECL void tt_pcap_close(PcapHandle *p)
     { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_handles.erase(p)) return; }
     HostPcapApi &h = host_pcap();
     if (p->host && h.close_fn) h.close_fn(p->host);
+    if (p->win_fp) close_guest_fp(p->win_fp);
     if (p->fp) fclose(p->fp);
+    if (p->owned_osfd) tt_handle_close(p->owned_osfd);
+    if (p->event_handle) tt_handle_close(p->event_handle);
     delete p;
 }
 
@@ -1578,7 +1787,9 @@ static CDECL void tt_pcap_dump_close(PcapDumper *d)
 {
     if (!d) return;
     { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_dumpers.erase(d)) return; }
+    if (d->win_fp) close_guest_fp(d->win_fp);
     if (d->fp && d->fp != stdout) fclose(d->fp);
+    if (d->owned_osfd) tt_handle_close(d->owned_osfd);
     delete d;
 }
 
@@ -1662,21 +1873,826 @@ static CDECL void *tt_pcap_get_airpcap_handle(PcapHandle *p)
     return nullptr;
 }
 
+/* ==================================================================
+ * Remaining 48 WPCAP / BPF / WinPcap / Npcap Exports (ALL CDECL)
+ * ================================================================== */
+
+static CDECL uint32_t tt_bpf_filter(const win_bpf_insn *pc, const uint8_t *p, uint32_t wirelen, uint32_t buflen)
+{
+    if (!pc) return 0xFFFFFFFFu;
+    if (buflen > 0 && (!p || !tt_mem_readable(p, buflen))) return 0;
+    /* Probe & copy instructions forward until we hit BPF_RET (or MAX_BPF_INSNS) so bpf_exec cannot fault */
+    std::vector<win_bpf_insn> insns;
+    insns.reserve(32);
+    uint32_t max_target = 0;
+    for (uint32_t i = 0; i < MAX_BPF_INSNS; i++) {
+        if (!tt_mem_readable(pc + i, sizeof(win_bpf_insn))) break;
+        win_bpf_insn ins{};
+        memcpy(&ins, pc + i, sizeof(ins));
+        insns.push_back(ins);
+        uint16_t cls = ins.code & 0x07;
+        if (cls == BPF_JMP) {
+            uint16_t op = ins.code & 0xf0;
+            if (op == BPF_JA) {
+                uint64_t tgt = (uint64_t)i + 1u + ins.k;
+                if (tgt < MAX_BPF_INSNS && tgt > max_target) max_target = (uint32_t)tgt;
+            } else {
+                uint64_t t1 = (uint64_t)i + 1u + ins.jt;
+                uint64_t t2 = (uint64_t)i + 1u + ins.jf;
+                if (t1 < MAX_BPF_INSNS && t1 > max_target) max_target = (uint32_t)t1;
+                if (t2 < MAX_BPF_INSNS && t2 > max_target) max_target = (uint32_t)t2;
+            }
+        } else if (cls == BPF_RET && i >= max_target) {
+            break;
+        }
+    }
+    if (insns.empty()) return 0;
+    return bpf_exec(insns.data(), (uint32_t)insns.size(), p, wirelen, buflen);
+}
+
+static CDECL int tt_bpf_validate(const win_bpf_insn *f, int len)
+{
+    if (!f || len < 1 || len > (int)MAX_BPF_INSNS) return 0;
+    size_t bytes = (size_t)len * sizeof(win_bpf_insn);
+    if (!tt_mem_readable(f, bytes)) return 0;
+    std::vector<win_bpf_insn> prog((size_t)len);
+    memcpy(prog.data(), f, bytes);
+    for (int i = 0; i < len; i++) {
+        const win_bpf_insn &p = prog[(size_t)i];
+        uint16_t cls = p.code & 0x07;
+        switch (cls) {
+        case BPF_LD:
+        case BPF_LDX: {
+            uint16_t mode = p.code & 0xe0;
+            uint16_t sz = p.code & 0x18;
+            if (cls == BPF_LD) {
+                if (mode == BPF_IMM || mode == BPF_LEN) {
+                    if (sz != BPF_W) return 0;
+                } else if (mode == BPF_MEM) {
+                    if (sz != BPF_W || p.k >= 16) return 0;
+                } else if (mode == BPF_ABS || mode == BPF_IND) {
+                    if (sz != BPF_W && sz != BPF_H && sz != BPF_B) return 0;
+                } else return 0;
+            } else {
+                if (mode == BPF_IMM || mode == BPF_LEN) {
+                    if (sz != BPF_W) return 0;
+                } else if (mode == BPF_MEM) {
+                    if (sz != BPF_W || p.k >= 16) return 0;
+                } else if (mode == BPF_MSH) {
+                    if (sz != BPF_B) return 0;
+                } else return 0;
+            }
+            break;
+        }
+        case BPF_ST:
+        case BPF_STX:
+            if ((p.code & 0xf8) != 0 || p.k >= 16) return 0;
+            break;
+        case BPF_ALU: {
+            uint16_t op = p.code & 0xf0;
+            if (op == BPF_NEG) {
+                if ((p.code & 0x08) != 0) return 0;
+            } else if (op == BPF_ADD || op == BPF_SUB || op == BPF_MUL || op == BPF_DIV ||
+                       op == BPF_OR || op == BPF_AND || op == BPF_LSH || op == BPF_RSH) {
+                if (op == BPF_DIV && (p.code & BPF_X) == 0 && p.k == 0) return 0;
+            } else return 0;
+            break;
+        }
+        case BPF_JMP: {
+            uint16_t op = p.code & 0xf0;
+            int rem = len - i - 1;
+            if (op == BPF_JA) {
+                if ((p.code & 0x08) != 0 || p.k >= (uint32_t)rem) return 0;
+            } else if (op == BPF_JEQ || op == BPF_JGT || op == BPF_JGE || op == BPF_JSET) {
+                if (p.jt >= rem || p.jf >= rem) return 0;
+            } else return 0;
+            break;
+        }
+        case BPF_RET: {
+            uint16_t rval = p.code & 0x18;
+            if ((p.code & 0xe0) != 0) return 0;
+            if (rval != BPF_K && rval != BPF_A) return 0;
+            break;
+        }
+        case BPF_MISC:
+            if (p.code != (BPF_MISC | 0x00) && p.code != (BPF_MISC | 0x80)) return 0;
+            break;
+        default:
+            return 0;
+        }
+    }
+    return ((prog[(size_t)(len - 1)].code & 0x07) == BPF_RET) ? 1 : 0;
+}
+
+static CDECL char *tt_bpf_image(const win_bpf_insn *p, int n)
+{
+    if (!p || !tt_mem_readable(p, sizeof(win_bpf_insn))) return nullptr;
+    win_bpf_insn ins{};
+    memcpy(&ins, p, sizeof(ins));
+    uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
+    char *buf = g_bpf_img_ring[slot];
+    const char *op = "unimp";
+    char operand[128] = {};
+    uint16_t cls = ins.code & 0x07;
+    switch (cls) {
+    case BPF_RET:
+        op = "ret";
+        if ((ins.code & 0x18) == BPF_A) operand[0] = '\0';
+        else snprintf(operand, sizeof(operand), "#%u", ins.k);
+        break;
+    case BPF_LD: {
+        uint16_t mode = ins.code & 0xe0;
+        uint16_t sz = ins.code & 0x18;
+        op = (sz == BPF_H) ? "ldh" : (sz == BPF_B) ? "ldb" : "ld";
+        if (mode == BPF_IMM) snprintf(operand, sizeof(operand), "#0x%x", ins.k);
+        else if (mode == BPF_LEN) snprintf(operand, sizeof(operand), "#pktlen");
+        else if (mode == BPF_MEM) snprintf(operand, sizeof(operand), "M[%u]", ins.k & 15u);
+        else if (mode == BPF_ABS) snprintf(operand, sizeof(operand), "[%u]", ins.k);
+        else if (mode == BPF_IND) snprintf(operand, sizeof(operand), "[x + %u]", ins.k);
+        break;
+    }
+    case BPF_LDX: {
+        uint16_t mode = ins.code & 0xe0;
+        op = (mode == BPF_MSH) ? "ldxb" : "ldx";
+        if (mode == BPF_IMM) snprintf(operand, sizeof(operand), "#0x%x", ins.k);
+        else if (mode == BPF_LEN) snprintf(operand, sizeof(operand), "#pktlen");
+        else if (mode == BPF_MEM) snprintf(operand, sizeof(operand), "M[%u]", ins.k & 15u);
+        else if (mode == BPF_MSH) snprintf(operand, sizeof(operand), "4*([%u]&0xf)", ins.k);
+        break;
+    }
+    case BPF_ST:  op = "st";  snprintf(operand, sizeof(operand), "M[%u]", ins.k & 15u); break;
+    case BPF_STX: op = "stx"; snprintf(operand, sizeof(operand), "M[%u]", ins.k & 15u); break;
+    case BPF_ALU: {
+        switch (ins.code & 0xf0) {
+        case BPF_ADD: op = "add"; break; case BPF_SUB: op = "sub"; break;
+        case BPF_MUL: op = "mul"; break; case BPF_DIV: op = "div"; break;
+        case BPF_AND: op = "and"; break; case BPF_OR:  op = "or";  break;
+        case BPF_LSH: op = "lsh"; break; case BPF_RSH: op = "rsh"; break;
+        case BPF_NEG: op = "neg"; break;
+        }
+        if ((ins.code & 0xf0) != BPF_NEG) {
+            if (ins.code & BPF_X) snprintf(operand, sizeof(operand), "x");
+            else snprintf(operand, sizeof(operand), "#%u", ins.k);
+        }
+        break;
+    }
+    case BPF_JMP: {
+        uint16_t jop = ins.code & 0xf0;
+        if (jop == BPF_JA) {
+            op = "ja";
+            snprintf(operand, sizeof(operand), "%u", (unsigned)(n + 1 + (int)ins.k));
+        } else {
+            op = (jop == BPF_JEQ) ? "jeq" : (jop == BPF_JGT) ? "jgt" : (jop == BPF_JGE) ? "jge" : "jset";
+            char rhs[32];
+            if (ins.code & BPF_X) snprintf(rhs, sizeof(rhs), "x");
+            else snprintf(rhs, sizeof(rhs), "#0x%x", ins.k);
+            snprintf(operand, sizeof(operand), "%-16s jt %d\tjf %d", rhs, n + 1 + ins.jt, n + 1 + ins.jf);
+        }
+        break;
+    }
+    case BPF_MISC:
+        op = (ins.code == (BPF_MISC | 0x80)) ? "txa" : "tax";
+        break;
+    }
+    snprintf(buf, 256, "(%03d) %-8s %s", n, op, operand);
+    return buf;
+}
+
+static CDECL void tt_bpf_dump(const win_bpf_program *p, int option)
+{
+    if (!p || !tt_mem_readable(p, sizeof(win_bpf_program))) return;
+    win_bpf_program snap{};
+    memcpy(&snap, p, sizeof(snap));
+    if (snap.bf_len == 0 || snap.bf_len > MAX_BPF_INSNS || !snap.bf_insns) return;
+    size_t bytes = (size_t)snap.bf_len * sizeof(win_bpf_insn);
+    if (!tt_mem_readable(snap.bf_insns, bytes)) return;
+    std::vector<win_bpf_insn> prog(snap.bf_len);
+    memcpy(prog.data(), snap.bf_insns, bytes);
+    if (option > 1) {
+        if (option == 2) fprintf(stdout, "%u\n", snap.bf_len);
+        for (uint32_t i = 0; i < snap.bf_len; i++) {
+            const auto &ins = prog[i];
+            if (option > 2)
+                fprintf(stdout, "{ 0x%x, %u, %u, 0x%08x },\n", ins.code, ins.jt, ins.jf, ins.k);
+            else
+                fprintf(stdout, "%u %u %u %u\n", ins.code, ins.jt, ins.jf, ins.k);
+        }
+    } else {
+        for (uint32_t i = 0; i < snap.bf_len; i++) {
+            const char *line = tt_bpf_image(&prog[i], (int)i);
+            if (line) fprintf(stdout, "%s\n", line);
+        }
+    }
+    fflush(stdout);
+}
+
+static CDECL int tt_pcap_compile_nopcap(int snaplen_arg, int linktype_arg, win_bpf_program *program, const char *buf, int optimize, uint32_t mask)
+{
+    PcapHandle *p = tt_pcap_open_dead(linktype_arg, snaplen_arg);
+    if (!p) return PCAP_ERROR;
+    int r = tt_pcap_compile(p, program, buf, optimize, mask);
+    tt_pcap_close(p);
+    return r;
+}
+
+static CDECL int tt_pcap_createsrcstr(char *source, int type, const char *host, const char *port, const char *name, char *errbuf)
+{
+    if (!source) { set_err(errbuf, "invalid source buffer"); return PCAP_ERROR; }
+    std::string shost, sport, sname;
+    auto read_opt = [&](const char *s, std::string &dst) -> bool {
+        if (!s) return true;
+        size_t n = 0;
+        if (!tt_safe_strnlen(s, 1, 1024, &n)) return false;
+        dst.assign(s, n);
+        return true;
+    };
+    if (!read_opt(host, shost) || !read_opt(port, sport) || !read_opt(name, sname)) {
+        set_err(errbuf, "invalid string argument");
+        return PCAP_ERROR;
+    }
+    std::string out;
+    if (type == 1 /* PCAP_SRC_FILE */) {
+        if (sname.empty()) { set_err(errbuf, "file source requires name"); return PCAP_ERROR; }
+        out = "file://" + sname;
+    } else if (type == 2 /* PCAP_SRC_IFLOCAL */) {
+        out = "rpcap://" + sname;
+    } else if (type == 3 /* PCAP_SRC_IFREMOTE */) {
+        if (shost.empty()) { set_err(errbuf, "remote source requires host"); return PCAP_ERROR; }
+        out = "rpcap://" + shost;
+        if (!sport.empty()) out += ":" + sport;
+        out += "/";
+        out += sname;
+    } else {
+        set_err(errbuf, "unsupported source type");
+        return PCAP_ERROR;
+    }
+    if (!tt_mem_writable(source, out.size() + 1)) {
+        set_err(errbuf, "source buffer not writable");
+        return PCAP_ERROR;
+    }
+    memcpy(source, out.c_str(), out.size() + 1);
+    return 0;
+}
+
+static CDECL int tt_pcap_datalink_ext(PcapHandle *p)
+{
+    if (!is_live_pcap(p)) return PCAP_ERROR;
+    return tt_pcap_datalink(p);
+}
+
+static CDECL const char *tt_pcap_datalink_val_to_description_or_dlt(int dlt)
+{
+    const char *desc = tt_pcap_datalink_val_to_description(dlt);
+    if (desc) return desc;
+    uint32_t slot = g_fmt_ring_idx.fetch_add(1, std::memory_order_relaxed) & 7u;
+    snprintf(g_dlt_desc_ring[slot], sizeof(g_dlt_desc_ring[slot]), "DLT %d", dlt);
+    return g_dlt_desc_ring[slot];
+}
+
+static CDECL void *tt_pcap_dump_file(PcapDumper *p)
+{
+    if (!is_live_dumper(p) || !p->fp) return nullptr;
+    if (!p->win_fp) {
+        fflush(p->fp);
+        p->win_fp = create_guest_fp_from_host_fd(fileno(p->fp), "wb", true);
+    }
+    return p->win_fp;
+}
+
+static CDECL int tt_pcap_dump_flush(PcapDumper *p)
+{
+    if (!is_live_dumper(p) || !p->fp) return PCAP_ERROR;
+    return fflush(p->fp) == 0 ? 0 : PCAP_ERROR;
+}
+
+static CDECL int32_t tt_pcap_dump_ftell(PcapDumper *p)
+{
+    if (!is_live_dumper(p) || !p->fp) return -1;
+    off_t pos = ftello(p->fp);
+    if (pos < 0 || pos > INT32_MAX) return -1;
+    return (int32_t)pos;
+}
+
+static CDECL int64_t tt_pcap_dump_ftell64(PcapDumper *p)
+{
+    if (!is_live_dumper(p) || !p->fp) return -1;
+    off_t pos = ftello(p->fp);
+    return pos < 0 ? -1 : (int64_t)pos;
+}
+
+static CDECL PcapDumper *tt_pcap_dump_hopen(PcapHandle *p, intptr_t osfd)
+{
+    if (!is_live_pcap(p)) return nullptr;
+    HANDLE h = (HANDLE)osfd;
+    if (!h || h == INVALID_HANDLE_VALUE) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid file handle"); return nullptr; }
+    tt_object *obj = tt_handle_get(h, TT_OBJ_FILE);
+    if (!obj) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid file handle"); return nullptr; }
+    int host_fd = obj->u.file.fd;
+    int dupfd = (host_fd >= 0) ? ::fcntl(host_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    int e = dupfd < 0 ? errno : 0;
+    tt_object_release(obj);
+    if (dupfd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", e ? strerror(e) : "invalid fd"); return nullptr; }
+    FILE *fp = fdopen(dupfd, "wb");
+    if (!fp) { e = errno; ::close(dupfd); snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
+    uint32_t magic = (p->tstamp_prec == PCAP_TSTAMP_PRECISION_NANO) ? 0xA1B23C4Du : 0xA1B2C3D4u;
+    uint32_t hdr[6] = {
+        magic,
+        (2u) | (4u << 16),
+        0u,
+        0u,
+        (uint32_t)(p->snaplen > 0 ? p->snaplen : 65535),
+        (uint32_t)p->linktype
+    };
+    if (fwrite(hdr, 4, 6, fp) != 6 || fflush(fp) != 0) {
+        fclose(fp);
+        snprintf(p->errbuf, sizeof(p->errbuf), "failed to write pcap header");
+        return nullptr;
+    }
+    PcapDumper *d = new (std::nothrow) PcapDumper();
+    if (!d) { fclose(fp); return nullptr; }
+    d->fp = fp;
+    d->owned_osfd = h;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
+    return d;
+}
+
+static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fname)
+{
+    size_t flen = 0;
+    if (!is_live_pcap(p) || !fname || !tt_safe_strnlen(fname, 1, 4096, &flen)) return nullptr;
+    std::string fcopy(fname, flen);
+    if (fcopy == "-") return tt_pcap_dump_open(p, fname);
+    char *upath = tt_win_to_unix(fcopy.c_str());
+    if (!upath) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid path"); return nullptr; }
+    int fd = ::open(upath, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+    int e = fd < 0 ? errno : 0;
+    free(upath);
+    if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
+        return nullptr;
+    }
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) ::fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    FILE *fp = fdopen(fd, "r+b");
+    if (!fp) { e = errno; ::close(fd); snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
+    if (st.st_size == 0) {
+        uint32_t magic = (p->tstamp_prec == PCAP_TSTAMP_PRECISION_NANO) ? 0xA1B23C4Du : 0xA1B2C3D4u;
+        uint32_t hdr[6] = {
+            magic, (2u) | (4u << 16), 0u, 0u,
+            (uint32_t)(p->snaplen > 0 ? p->snaplen : 65535),
+            (uint32_t)p->linktype
+        };
+        if (fwrite(hdr, 4, 6, fp) != 6 || fflush(fp) != 0) {
+            fclose(fp);
+            snprintf(p->errbuf, sizeof(p->errbuf), "failed to write pcap header");
+            return nullptr;
+        }
+    } else {
+        uint32_t hdr[6];
+        if (fread(hdr, 4, 6, fp) != 6 || (hdr[0] != 0xA1B2C3D4u && hdr[0] != 0xA1B23C4Du)) {
+            fclose(fp);
+            snprintf(p->errbuf, sizeof(p->errbuf), "existing file is not a compatible pcap savefile");
+            return nullptr;
+        }
+        if ((int)hdr[5] != p->linktype) {
+            fclose(fp);
+            snprintf(p->errbuf, sizeof(p->errbuf), "linktype mismatch in existing pcap savefile");
+            return nullptr;
+        }
+        if (fseeko(fp, 0, SEEK_END) != 0) {
+            fclose(fp);
+            snprintf(p->errbuf, sizeof(p->errbuf), "seek failed");
+            return nullptr;
+        }
+    }
+    PcapDumper *d = new (std::nothrow) PcapDumper();
+    if (!d) { fclose(fp); return nullptr; }
+    d->fp = fp;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_dumpers.insert(d); }
+    return d;
+}
+
+static CDECL uint8_t *tt_pcap_ether_aton(const char *s)
+{
+    size_t len = 0;
+    if (!s || !tt_safe_strnlen(s, 1, 64, &len)) return nullptr;
+    std::string copy(s, len);
+    uint8_t mac[6];
+    if (!parse_mac_str(copy.c_str(), mac)) return nullptr;
+    auto *out = (uint8_t *)guest_malloc_bytes(6);
+    if (!out) return nullptr;
+    memcpy(out, mac, 6);
+    return out;
+}
+
+static CDECL win_pcap_etherent *tt_pcap_next_etherent(void *fp)
+{
+    if (!fp || !tt_mem_readable(fp, 16)) return nullptr;
+    static void *s_fgets = nullptr;
+    auto fn_fgets = (char *(CDECL *)(char *, int, void *))tt_cached_builtin(&s_fgets, "msvcrt", "fgets");
+    if (!fn_fgets) return nullptr;
+    char line[512];
+    while (fn_fgets(line, (int)sizeof(line), fp) != nullptr) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0' || *p == '#') continue;
+        uint8_t mac[6];
+        if (!parse_mac_str(p, mac)) continue;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0' || *p == '#') continue;
+        char *end = p;
+        while (*end && !isspace((unsigned char)*end) && *end != '#') end++;
+        size_t nlen = (size_t)(end - p);
+        if (nlen == 0) continue;
+        uint32_t slot = g_etherent_idx.fetch_add(1, std::memory_order_relaxed) & 3u;
+        win_pcap_etherent *e = &g_etherent_ring[slot];
+        memcpy(e->addr, mac, 6);
+        if (nlen >= sizeof(e->name)) nlen = sizeof(e->name) - 1;
+        memcpy(e->name, p, nlen);
+        e->name[nlen] = '\0';
+        return e;
+    }
+    return nullptr;
+}
+
+static CDECL uint8_t *tt_pcap_ether_hostton(const char *name)
+{
+    size_t nlen = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 256, &nlen)) return nullptr;
+    std::string target(name, nlen);
+    FILE *fp = fopen("/etc/ethers", "r");
+    if (!fp) return nullptr;
+    char line[512];
+    uint8_t found_mac[6];
+    bool found = false;
+    while (fgets(line, (int)sizeof(line), fp)) {
+        char *p = line;
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (*p == '\0' || *p == '#') continue;
+        uint8_t mac[6];
+        if (!parse_mac_str(p, mac)) continue;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        while (*p && isspace((unsigned char)*p)) p++;
+        char *end = p;
+        while (*end && !isspace((unsigned char)*end) && *end != '#') end++;
+        std::string host(p, (size_t)(end - p));
+        if (tt_ascii_ieq(host.c_str(), target.c_str())) {
+            memcpy(found_mac, mac, 6);
+            found = true;
+            break;
+        }
+    }
+    fclose(fp);
+    if (!found) return nullptr;
+    auto *out = (uint8_t *)guest_malloc_bytes(6);
+    if (!out) return nullptr;
+    memcpy(out, found_mac, 6);
+    return out;
+}
+
+static CDECL void *tt_pcap_file(PcapHandle *p)
+{
+    if (!is_live_pcap(p) || !p->is_offline || !p->fp) return nullptr;
+    if (!p->win_fp) {
+        p->win_fp = create_guest_fp_from_host_fd(fileno(p->fp), "rb", false);
+    }
+    return p->win_fp;
+}
+
+static CDECL int tt_pcap_fileno(PcapHandle *p)
+{
+    if (!is_live_pcap(p)) return PCAP_ERROR;
+    HostPcapApi &h = host_pcap();
+    if (p->host && h.fileno_fn) return h.fileno_fn(p->host);
+    if (p->is_offline && p->fp) return fileno(p->fp);
+    return PCAP_ERROR;
+}
+
+static CDECL HANDLE tt_pcap_getevent(PcapHandle *p)
+{
+    if (!is_live_pcap(p) || p->is_dead) return nullptr;
+    if (!p->event_handle) {
+        static void *s_ce = nullptr;
+        auto fn_ce = (HANDLE (WINAPI *)(void *, BOOL, BOOL, LPCWSTR))tt_cached_builtin(&s_ce, "kernel32", "CreateEventW");
+        if (!fn_ce) return nullptr;
+        /* Offline captures are immediately readable until EOF */
+        p->event_handle = fn_ce(nullptr, TRUE, p->is_offline ? TRUE : FALSE, nullptr);
+    }
+    return p->event_handle;
+}
+
+static CDECL int tt_pcap_inject(PcapHandle *p, const void *buf, size_t size)
+{
+    if (!is_live_pcap(p) || size > (size_t)INT_MAX) return PCAP_ERROR;
+    int r = tt_pcap_sendpacket(p, (const uint8_t *)buf, (int)size);
+    return r == 0 ? (int)size : PCAP_ERROR;
+}
+
+static CDECL int tt_pcap_is_swapped(PcapHandle *p)
+{
+    if (!is_live_pcap(p)) return PCAP_ERROR;
+    if (!p->is_offline && !p->activated) return PCAP_ERROR_NOT_ACTIVATED;
+    return p->swapped ? 1 : 0;
+}
+
+static CDECL int tt_pcap_live_dump(PcapHandle *p, char *filename, int maxsize, int maxpacks)
+{
+    (void)maxsize; (void)maxpacks;
+    size_t flen = 0;
+    if (!is_live_pcap(p) || !filename || !tt_safe_strnlen(filename, 1, 4096, &flen)) return PCAP_ERROR;
+    p->live_dump_active = false;
+    snprintf(p->errbuf, sizeof(p->errbuf), "live kernel dump is not supported");
+    return PCAP_ERROR;
+}
+
+static CDECL int tt_pcap_live_dump_ended(PcapHandle *p, int sync)
+{
+    (void)sync;
+    if (!is_live_pcap(p)) return PCAP_ERROR;
+    return p->live_dump_active ? 0 : 1;
+}
+
+static CDECL int tt_pcap_oid_get_request(PcapHandle *p, uint32_t oid, void *data, size_t *lenp)
+{
+    if (!is_live_pcap(p) || !lenp || !tt_mem_writable(lenp, sizeof(size_t))) return PCAP_ERROR;
+    size_t cap = *lenp;
+    if (cap > 0 && (!data || !tt_mem_writable(data, cap))) return PCAP_ERROR;
+    auto write_u32 = [&](uint32_t v) -> int {
+        if (cap < 4) { *lenp = 4; snprintf(p->errbuf, sizeof(p->errbuf), "OID buffer too small"); return PCAP_ERROR; }
+        memcpy(data, &v, 4);
+        *lenp = 4;
+        return 0;
+    };
+    switch (oid) {
+    case 0x00010106u: /* OID_GEN_MAXIMUM_FRAME_SIZE */ return write_u32(1500u);
+    case 0x00010111u: /* OID_GEN_MAXIMUM_TOTAL_SIZE */ return write_u32(1514u);
+    case 0x00010107u: /* OID_GEN_LINK_SPEED */         return write_u32(10000000u);
+    case 0x00010114u: /* OID_GEN_MEDIA_CONNECT_STATUS */ return write_u32(0u);
+    case 0x0001010Eu: /* OID_GEN_CURRENT_PACKET_FILTER */ return write_u32(p->packet_filter_oid);
+    case 0x01010101u: /* OID_802_3_PERMANENT_ADDRESS */
+    case 0x01010102u: /* OID_802_3_CURRENT_ADDRESS */ {
+        if (cap < 6) { *lenp = 6; snprintf(p->errbuf, sizeof(p->errbuf), "OID buffer too small"); return PCAP_ERROR; }
+        uint8_t mac[6] = { 0x02, 0x54, 0x49, 0x54, 0x41, 0x01 };
+        if (!p->device.empty() && p->device.find('/') == std::string::npos) {
+            std::string sysp = "/sys/class/net/" + p->device + "/address";
+            FILE *fp = fopen(sysp.c_str(), "r");
+            if (fp) {
+                char buf[64] = {};
+                if (fgets(buf, (int)sizeof(buf), fp)) (void)parse_mac_str(buf, mac);
+                fclose(fp);
+            }
+        }
+        memcpy(data, mac, 6);
+        *lenp = 6;
+        return 0;
+    }
+    default:
+        snprintf(p->errbuf, sizeof(p->errbuf), "OID 0x%08x not supported", oid);
+        return PCAP_ERROR;
+    }
+}
+
+static CDECL int tt_pcap_oid_set_request(PcapHandle *p, uint32_t oid, const void *data, size_t *lenp)
+{
+    if (!is_live_pcap(p) || !lenp || !tt_mem_writable(lenp, sizeof(size_t))) return PCAP_ERROR;
+    size_t len = *lenp;
+    if (len > 0 && (!data || !tt_mem_readable(data, len))) return PCAP_ERROR;
+    if (oid == 0x0001010Eu /* OID_GEN_CURRENT_PACKET_FILTER */ && len >= 4) {
+        uint32_t val = 0;
+        memcpy(&val, data, 4);
+        p->packet_filter_oid = val;
+        *lenp = 4;
+        return 0;
+    }
+    snprintf(p->errbuf, sizeof(p->errbuf), "OID set 0x%08x not supported", oid);
+    return PCAP_ERROR;
+}
+
+static CDECL void tt_pcap_perror(PcapHandle *p, const char *prefix)
+{
+    const char *err = tt_pcap_geterr(p);
+    std::string pre;
+    if (prefix) {
+        size_t n = 0;
+        if (tt_safe_strnlen(prefix, 1, 1024, &n)) pre.assign(prefix, n);
+    }
+    if (!pre.empty()) fprintf(stderr, "%s: %s\n", pre.c_str(), err ? err : "");
+    else fprintf(stderr, "%s\n", err ? err : "");
+    fflush(stderr);
+}
+
+static CDECL uintptr_t tt_pcap_remoteact_accept_ex(const char *address, const char *port, const char *hostlist, char *connectinghost, void *auth, int uses_ssl, char *errbuf)
+{
+    (void)auth; (void)uses_ssl;
+    size_t n = 0;
+    if (address && !tt_safe_strnlen(address, 1, 512, &n)) { set_err(errbuf, "invalid address"); return (uintptr_t)-1; }
+    if (port && !tt_safe_strnlen(port, 1, 64, &n)) { set_err(errbuf, "invalid port"); return (uintptr_t)-1; }
+    if (hostlist && !tt_safe_strnlen(hostlist, 1, 2048, &n)) { set_err(errbuf, "invalid hostlist"); return (uintptr_t)-1; }
+    if (connectinghost && tt_mem_writable(connectinghost, 1)) connectinghost[0] = '\0';
+    set_err(errbuf, "RPCAP active mode remote capture not supported");
+    return (uintptr_t)-1;
+}
+
+static CDECL uintptr_t tt_pcap_remoteact_accept(const char *address, const char *port, const char *hostlist, char *connectinghost, void *auth, char *errbuf)
+{
+    return tt_pcap_remoteact_accept_ex(address, port, hostlist, connectinghost, auth, 0, errbuf);
+}
+
+static CDECL int tt_pcap_remoteact_list(char *hostlist, char sep, int size, char *errbuf)
+{
+    if (!hostlist || size <= 0 || !tt_mem_writable(hostlist, (size_t)size)) {
+        set_err(errbuf, "invalid hostlist buffer");
+        return PCAP_ERROR;
+    }
+    std::string joined;
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        for (size_t i = 0; i < g_remoteact_hosts.size(); i++) {
+            if (i > 0) joined.push_back(sep ? sep : ',');
+            joined += g_remoteact_hosts[i];
+        }
+    }
+    if (joined.size() + 1 > (size_t)size) {
+        set_err(errbuf, "hostlist buffer too small");
+        return PCAP_ERROR;
+    }
+    memcpy(hostlist, joined.c_str(), joined.size() + 1);
+    return 0;
+}
+
+static CDECL int tt_pcap_remoteact_close(const char *host, char *errbuf)
+{
+    size_t n = 0;
+    if (!host || !tt_safe_strnlen(host, 1, 512, &n)) {
+        set_err(errbuf, "invalid host");
+        return PCAP_ERROR;
+    }
+    std::string target(host, n);
+    {
+        tt::ScopedLock l(g_pcap_lock);
+        auto it = std::find(g_remoteact_hosts.begin(), g_remoteact_hosts.end(), target);
+        if (it != g_remoteact_hosts.end()) {
+            g_remoteact_hosts.erase(it);
+            return 0;
+        }
+    }
+    set_err(errbuf, "The host you want to close the active connection is not in the list");
+    return PCAP_ERROR;
+}
+
+static CDECL void tt_pcap_remoteact_cleanup(void)
+{
+    tt::ScopedLock l(g_pcap_lock);
+    g_remoteact_hosts.clear();
+}
+
+static CDECL win_pcap_send_queue *tt_pcap_sendqueue_alloc(uint32_t memsize)
+{
+    if (memsize == 0 || memsize > 64u * 1024u * 1024u) return nullptr;
+    auto *q = (win_pcap_send_queue *)calloc(1, sizeof(win_pcap_send_queue));
+    if (!q) return nullptr;
+    q->buffer = (char *)malloc(memsize);
+    if (!q->buffer) { free(q); return nullptr; }
+    q->maxlen = memsize;
+    q->len = 0;
+    { tt::ScopedLock l(g_pcap_lock); g_pcap_sendqueues.insert(q); }
+    return q;
+}
+
+static CDECL void tt_pcap_sendqueue_destroy(win_pcap_send_queue *queue)
+{
+    if (!queue) return;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_sendqueues.erase(queue)) return; }
+    free(queue->buffer);
+    free(queue);
+}
+
+static CDECL int tt_pcap_sendqueue_queue(win_pcap_send_queue *queue, const win_pcap_pkthdr *pkt_header, const uint8_t *pkt_data)
+{
+    if (!queue || !pkt_header || !tt_mem_readable(pkt_header, sizeof(win_pcap_pkthdr))) return PCAP_ERROR;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_sendqueues.count(queue)) return PCAP_ERROR; }
+    win_pcap_pkthdr hdr{};
+    memcpy(&hdr, pkt_header, sizeof(hdr));
+    uint32_t cap = queue->maxlen;
+    uint32_t cur_len = queue->len;
+    if (cur_len > cap || hdr.caplen > cap) return PCAP_ERROR;
+    if (hdr.caplen > 0 && (!pkt_data || !tt_mem_readable(pkt_data, hdr.caplen))) return PCAP_ERROR;
+    uint64_t need = (uint64_t)cur_len + sizeof(win_pcap_pkthdr) + hdr.caplen;
+    if (need > cap) return PCAP_ERROR;
+    memcpy(queue->buffer + cur_len, &hdr, sizeof(win_pcap_pkthdr));
+    cur_len += (uint32_t)sizeof(win_pcap_pkthdr);
+    if (hdr.caplen > 0) {
+        memcpy(queue->buffer + cur_len, pkt_data, hdr.caplen);
+        cur_len += hdr.caplen;
+    }
+    queue->len = cur_len;
+    return 0;
+}
+
+static CDECL uint32_t tt_pcap_sendqueue_transmit(PcapHandle *p, win_pcap_send_queue *queue, int sync)
+{
+    (void)sync;
+    if (!is_live_pcap(p) || !queue) return 0;
+    { tt::ScopedLock l(g_pcap_lock); if (!g_pcap_sendqueues.count(queue)) return 0; }
+    uint32_t qlen = std::min(queue->len, queue->maxlen);
+    uint32_t pos = 0, sent_total = 0;
+    while (pos + sizeof(win_pcap_pkthdr) <= qlen) {
+        win_pcap_pkthdr hdr{};
+        memcpy(&hdr, queue->buffer + pos, sizeof(win_pcap_pkthdr));
+        if (hdr.caplen > qlen - pos - sizeof(win_pcap_pkthdr)) break;
+        const uint8_t *payload = (const uint8_t *)(queue->buffer + pos + sizeof(win_pcap_pkthdr));
+        if (tt_pcap_sendpacket(p, payload, (int)hdr.caplen) != 0) break;
+        uint32_t rec_sz = (uint32_t)sizeof(win_pcap_pkthdr) + hdr.caplen;
+        pos += rec_sz;
+        sent_total += rec_sz;
+    }
+    return sent_total;
+}
+
+static CDECL int tt_pcap_setdirection(PcapHandle *p, int d)
+{
+    if (!is_live_pcap(p)) return PCAP_ERROR;
+    if (d < 0 || d > 2) { snprintf(p->errbuf, sizeof(p->errbuf), "invalid direction"); return PCAP_ERROR; }
+    if (p->is_offline) { snprintf(p->errbuf, sizeof(p->errbuf), "setting direction is not implemented on savefiles"); return PCAP_ERROR; }
+    p->direction = d;
+    HostPcapApi &h = host_pcap();
+    if (p->host && h.setdirection) return h.setdirection(p->host, d);
+    return 0;
+}
+
+static CDECL int tt_pcap_setmintocopy(PcapHandle *p, int size)
+{
+    if (!is_live_pcap(p) || size < 0) return PCAP_ERROR;
+    p->mintocopy = size;
+    return 0;
+}
+
+static CDECL int tt_pcap_setmode(PcapHandle *p, int mode)
+{
+    if (!is_live_pcap(p) || mode < 0 || mode > 2) return PCAP_ERROR;
+    p->capture_mode = mode;
+    return 0;
+}
+
+static CDECL win_pcap_samp *tt_pcap_setsampling(PcapHandle *p)
+{
+    if (!is_live_pcap(p)) return nullptr;
+    return &p->samp;
+}
+
+static CDECL int tt_pcap_setuserbuffer(PcapHandle *p, int size)
+{
+    if (!is_live_pcap(p) || size <= 0) return PCAP_ERROR;
+    p->user_bufsize = size;
+    return 0;
+}
+
+static CDECL win_pcap_stat *tt_pcap_stats_ex(PcapHandle *p, int *pcap_stat_size)
+{
+    if (!pcap_stat_size || !tt_mem_writable(pcap_stat_size, sizeof(int))) return nullptr;
+    *pcap_stat_size = 0;
+    if (!is_live_pcap(p)) return nullptr;
+    if (tt_pcap_stats(p, &p->last_stat) != 0) return nullptr;
+    *pcap_stat_size = (int)sizeof(win_pcap_stat);
+    return &p->last_stat;
+}
+
 TT_EXPORTS("wpcap", wpcap,
+    TT_X(bpf_dump), TT_X(bpf_filter), TT_X(bpf_image), TT_X(bpf_validate),
+    { "eproto_db", (void *)tt_eproto_db },
     TT_X(pcap_activate), TT_X(pcap_breakloop), TT_X(pcap_bufsize), TT_X(pcap_can_set_rfmon),
-    TT_X(pcap_close), TT_X(pcap_compile), TT_X(pcap_create), TT_X(pcap_datalink),
-    TT_X(pcap_datalink_name_to_val), TT_X(pcap_datalink_val_to_description), TT_X(pcap_datalink_val_to_name),
-    TT_X(pcap_dispatch), TT_X(pcap_dump), TT_X(pcap_dump_close), TT_X(pcap_dump_open),
-    TT_X(pcap_findalldevs), TT_X(pcap_findalldevs_ex), TT_X(pcap_free_datalinks), TT_X(pcap_free_tstamp_types),
-    TT_X(pcap_freealldevs), TT_X(pcap_freecode), TT_X(pcap_get_airpcap_handle), TT_X(pcap_get_tstamp_precision),
-    TT_X(pcap_geterr), TT_X(pcap_getnonblock), TT_X(pcap_init), TT_X(pcap_lib_version),
-    TT_X(pcap_list_datalinks), TT_X(pcap_list_tstamp_types), TT_X(pcap_lookupdev), TT_X(pcap_lookupnet),
-    TT_X(pcap_loop), TT_X(pcap_major_version), TT_X(pcap_minor_version), TT_X(pcap_next),
-    TT_X(pcap_next_ex), TT_X(pcap_offline_filter), TT_X(pcap_open), TT_X(pcap_open_dead),
-    TT_X(pcap_open_live), TT_X(pcap_open_offline), TT_X(pcap_parsesrcstr), TT_X(pcap_sendpacket),
-    TT_X(pcap_set_buffer_size), TT_X(pcap_set_datalink), TT_X(pcap_set_immediate_mode), TT_X(pcap_set_promisc),
-    TT_X(pcap_set_rfmon), TT_X(pcap_set_snaplen), TT_X(pcap_set_timeout), TT_X(pcap_set_tstamp_precision),
-    TT_X(pcap_set_tstamp_type), TT_X(pcap_setbuff), TT_X(pcap_setfilter), TT_X(pcap_setnonblock),
-    TT_X(pcap_snapshot), TT_X(pcap_stats), TT_X(pcap_statustostr), TT_X(pcap_strerror),
-    TT_X(pcap_tstamp_type_name_to_val), TT_X(pcap_tstamp_type_val_to_description), TT_X(pcap_tstamp_type_val_to_name),
+    TT_X(pcap_close), TT_X(pcap_compile), TT_X(pcap_compile_nopcap), TT_X(pcap_create),
+    TT_X(pcap_createsrcstr), TT_X(pcap_datalink), TT_X(pcap_datalink_ext),
+    TT_X(pcap_datalink_name_to_val), TT_X(pcap_datalink_val_to_description),
+    TT_X(pcap_datalink_val_to_description_or_dlt), TT_X(pcap_datalink_val_to_name),
+    TT_X(pcap_dispatch), TT_X(pcap_dump), TT_X(pcap_dump_close), TT_X(pcap_dump_file),
+    TT_X(pcap_dump_flush), TT_X(pcap_dump_ftell), TT_X(pcap_dump_ftell64), TT_X(pcap_dump_hopen),
+    TT_X(pcap_dump_open), TT_X(pcap_dump_open_append), TT_X(pcap_ether_aton), TT_X(pcap_ether_hostton),
+    TT_X(pcap_file), TT_X(pcap_fileno), TT_X(pcap_findalldevs), TT_X(pcap_findalldevs_ex),
+    TT_X(pcap_free_datalinks), TT_X(pcap_free_tstamp_types), TT_X(pcap_freealldevs), TT_X(pcap_freecode),
+    TT_X(pcap_get_airpcap_handle), TT_X(pcap_get_tstamp_precision), TT_X(pcap_geterr), TT_X(pcap_getevent),
+    TT_X(pcap_getnonblock), TT_X(pcap_hopen_offline), TT_X(pcap_hopen_offline_with_tstamp_precision),
+    TT_X(pcap_init), TT_X(pcap_inject), TT_X(pcap_is_swapped), TT_X(pcap_lib_version),
+    TT_X(pcap_list_datalinks), TT_X(pcap_list_tstamp_types), TT_X(pcap_live_dump), TT_X(pcap_live_dump_ended),
+    TT_X(pcap_lookupdev), TT_X(pcap_lookupnet), TT_X(pcap_loop), TT_X(pcap_major_version),
+    TT_X(pcap_minor_version), TT_X(pcap_next), TT_X(pcap_next_etherent), TT_X(pcap_next_ex),
+    TT_X(pcap_offline_filter), TT_X(pcap_oid_get_request), TT_X(pcap_oid_set_request), TT_X(pcap_open),
+    TT_X(pcap_open_dead), TT_X(pcap_open_dead_with_tstamp_precision), TT_X(pcap_open_live),
+    TT_X(pcap_open_offline), TT_X(pcap_open_offline_with_tstamp_precision), TT_X(pcap_parsesrcstr),
+    TT_X(pcap_perror), TT_X(pcap_remoteact_accept), TT_X(pcap_remoteact_accept_ex),
+    TT_X(pcap_remoteact_cleanup), TT_X(pcap_remoteact_close), TT_X(pcap_remoteact_list),
+    TT_X(pcap_sendpacket), TT_X(pcap_sendqueue_alloc), TT_X(pcap_sendqueue_destroy),
+    TT_X(pcap_sendqueue_queue), TT_X(pcap_sendqueue_transmit), TT_X(pcap_set_buffer_size),
+    TT_X(pcap_set_datalink), TT_X(pcap_set_immediate_mode), TT_X(pcap_set_promisc), TT_X(pcap_set_rfmon),
+    TT_X(pcap_set_snaplen), TT_X(pcap_set_timeout), TT_X(pcap_set_tstamp_precision),
+    TT_X(pcap_set_tstamp_type), TT_X(pcap_setbuff), TT_X(pcap_setdirection), TT_X(pcap_setfilter),
+    TT_X(pcap_setmintocopy), TT_X(pcap_setmode), TT_X(pcap_setnonblock), TT_X(pcap_setsampling),
+    TT_X(pcap_setuserbuffer), TT_X(pcap_snapshot), TT_X(pcap_stats), TT_X(pcap_stats_ex),
+    TT_X(pcap_statustostr), TT_X(pcap_strerror), TT_X(pcap_tstamp_type_name_to_val),
+    TT_X(pcap_tstamp_type_val_to_description), TT_X(pcap_tstamp_type_val_to_name),
+    { "pcap_version", (void *)tt_pcap_version },
     TT_X(pcap_wsockinit))
