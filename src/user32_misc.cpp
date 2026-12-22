@@ -564,6 +564,48 @@ int tt_user32::desktop_window_obj(HWND h)
     auto it = window_desktops.find(h);
     return it != window_desktops.end() ? it->second : 1;
 }
+static uint32_t desktop_obj_hash_locked(int obj)
+{
+    if (obj < 0 || obj >= 128 || !user_objects[obj].used || !user_objects[obj].desktop) obj = 1;
+    int ws = user_objects[obj].winsta_id;
+    if (ws < 0 || ws >= 128 || !user_objects[ws].used || user_objects[ws].desktop) ws = 0;
+    uint32_t h = 2166136261u;
+    auto mix = [&](unsigned char c) {
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        h ^= c;
+        h *= 16777619u;
+    };
+    for (const char *p = user_objects[ws].name; *p; ++p) mix((unsigned char)*p);
+    mix('\\');
+    for (const char *p = user_objects[obj].name; *p; ++p) mix((unsigned char)*p);
+    return h ? h : 1u;
+}
+void tt_user32::desktop_init_for_rawinput(void)
+{
+    ensure_user_objects_init();
+}
+uint32_t tt_user32::get_thread_desktop_hash(tt_thread *t)
+{
+    ensure_user_objects_init();
+    tt::ScopedRdLock l(user_objects_lock);
+    int obj = 1;
+    if (t && __atomic_load_n(&has_custom_desktop, __ATOMIC_ACQUIRE)) {
+        HANDLE dh = thread_desktop_locked(t->serial);
+        if (user_handle *uh = user_handle_locked(dh)) obj = uh->obj;
+    }
+    return desktop_obj_hash_locked(obj);
+}
+uint32_t tt_user32::desktop_window_hash(HWND h)
+{
+    /* Called on TEB-less tt-xmsg thread: must NOT call ensure_user_objects_init(). */
+    tt::ScopedRdLock l(user_objects_lock);
+    int obj = 1;
+    if (h && __atomic_load_n(&has_extra_window_desktops, __ATOMIC_ACQUIRE)) {
+        auto it = window_desktops.find(h);
+        if (it != window_desktops.end()) obj = it->second;
+    }
+    return desktop_obj_hash_locked(obj);
+}
 static WINAPI BOOL tt_SetThreadDesktop(HANDLE h)
 {
     ensure_user_objects_init();

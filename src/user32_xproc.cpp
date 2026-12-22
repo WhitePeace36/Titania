@@ -1,6 +1,7 @@
 /* user32_xproc.cpp: messages to other processes' windows, the watcher of other processes, their windows in the window tree (split from user32.cpp) */
 #include "user32_internal.h"
 #include "util/k32_alloc.h"
+#include "util/poll_eintr.h"
 #include <limits.h>
 
 /* ------------------------------------------------------------------ messages to other processes' windows
@@ -847,79 +848,98 @@ static bool xc_setlong_denied(tt_window *w, int idx, int size)
 /* another process's request about our windows (xwindow.cpp, on the connection's native thread); peer: its
  * pid (SO_PEERCRED) */
 static void xm_list(HWND parent, uint32_t qflags, std::vector<uint8_t> *out);
-enum { XM_U32_FG = 8, XM_U32_RAWMOUSE = 9 };
-pid_t tt_user32::xproc_fg_pid = 0;
-HWND tt_user32::xproc_fg_hwnd = NULL;
+alignas(8) uint64_t tt_user32::xproc_fg = 0;
 
-bool tt_user32::xproc_other_fg_active(HWND *out_hwnd)
+void tt_user32::xproc_fg_clear(void)
 {
-    pid_t p = __atomic_load_n(&xproc_fg_pid, __ATOMIC_ACQUIRE);
-    if (!p) return false;
-    HWND h = __atomic_load_n(&xproc_fg_hwnd, __ATOMIC_ACQUIRE);
-    if (!h || tt_xwin_owner(h, NULL) != p) {
-        __atomic_store_n(&xproc_fg_pid, (pid_t)0, __ATOMIC_RELEASE);
-        __atomic_store_n(&xproc_fg_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&xproc_fg, 0ull, __ATOMIC_RELEASE);
+}
+
+static inline uint64_t pack_xproc_fg(pid_t p, HWND h)
+{
+    return ((uint64_t)(uint32_t)p << 32) | (uint32_t)(uintptr_t)h;
+}
+
+bool tt_user32::xproc_other_fg_active(HWND *out_hwnd, pid_t *out_pid)
+{
+    uint64_t v = __atomic_load_n(&xproc_fg, __ATOMIC_ACQUIRE);
+    pid_t p = (pid_t)(uint32_t)(v >> 32);
+    HWND h = (HWND)(uintptr_t)(uint32_t)v;
+    if (p <= 0 || !h) return false;
+    if (tt_xwin_owner(h, NULL) != p) {
+        __atomic_compare_exchange_n(&xproc_fg, &v, 0ull, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
         return false;
     }
     if (out_hwnd) *out_hwnd = h;
+    if (out_pid) *out_pid = p;
     return true;
 }
 
-static bool xm_send_peers_noreply_err(const tt_xm_hdr &req)
+static bool xm_send_one_peer(pid_t pid, const tt_xm_hdr &req, uint64_t *rep_wp)
 {
-    std::vector<pid_t> pids;
-    tt_xwin_pids(&pids);
-    if (pids.empty()) return false;
-    bool any_wp = false;
-    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
-    for (pid_t pid : pids) {
-        int err = 0;
-        int fd = tt_xm_acquire(pid, true, &err);
-        if (fd < 0) continue;
-        bool ok = tt_xm_write(fd, &req, NULL, 0);
-        if (ok) {
-            tt_xm_hdr rep = {};
-            std::vector<uint8_t> dummy;
-            uint64_t t0 = tt_tick_ms();
-            ok = false;
-            for (;;) {
-                uint64_t el = tt_tick_ms() - t0;
-                if (el >= 200) break;
-                pollfd p = { fd, POLLIN, 0 };
-                int k = poll(&p, 1, (int)(200 - el));
-                if (k < 0 && errno == EINTR) continue;
-                if (k <= 0) break;
-                ok = tt_xm_read(fd, &rep, &dummy);
-                if (ok && rep.wp) any_wp = true;
-                break;
-            }
-        }
-        tt_xm_release(fd, ok);
+    int err = 0;
+    int fd = tt_xm_acquire(pid, true, &err);
+    if (fd < 0) return false;
+    bool ok = tt_xm_write(fd, &req, NULL, 0);
+    tt_xm_hdr rep = {};
+    if (ok) {
+        std::vector<uint8_t> dummy;
+        pollfd p = { fd, POLLIN, 0 };
+        ok = tt_poll_eintr(&p, 1, 200) > 0 && tt_xm_read(fd, &rep, &dummy) && rep.op == req.op;
     }
-    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
-    return any_wp;
+    tt_xm_release(fd, ok);
+    if (!ok) tt_xm_unreachable(pid);
+    if (ok && rep_wp) *rep_wp = rep.wp;
+    return ok;
 }
 
 void tt_user32::xproc_notify_foreground(HWND h)
 {
-    __atomic_store_n(&xproc_fg_pid, (pid_t)0, __ATOMIC_RELEASE);
-    __atomic_store_n(&xproc_fg_hwnd, (HWND)NULL, __ATOMIC_RELEASE);
+    xproc_fg_clear();
     if (!h) return;
+    std::vector<pid_t> pids;
+    tt_xwin_pids(&pids);
+    if (pids.empty()) return;
     tt_xm_hdr req = {};
     req.op = XM_U32_FG;
     req.hwnd = (uint32_t)(uintptr_t)h;
-    xm_send_peers_noreply_err(req);
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    for (pid_t pid : pids) xm_send_one_peer(pid, req, nullptr);
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
 }
 
-bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, int sender_desk)
+bool tt_user32::xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
+    std::vector<pid_t> pids;
+    tt_xwin_pids(&pids);
+    if (pids.empty()) return false;
     tt_xm_hdr req = {};
     req.op = XM_U32_RAWMOUSE;
     req.wp = (uint64_t)(uint32_t)dx | ((uint64_t)(uint32_t)dy << 32);
     req.lp = (uint64_t)(uint16_t)usFlags | (injected ? (1ull << 16) : 0ull) | (fg_consumed ? (1ull << 17) : 0ull)
-           | ((uint64_t)(uint32_t)sender_desk << 32);
+           | ((uint64_t)sender_desk_hash << 32);
     req.arg[0] = (uint64_t)extra;
-    return xm_send_peers_noreply_err(req);
+    DWORD saved_err = tt_thread_has_teb() ? tt_get_last_error() : 0;
+    pid_t fg_pid = 0;
+    bool remote_fg = false;
+    /* Query the current foreign foreground peer first so fg_consumed propagates to other peers' RIDEV_EXINPUTSINK. */
+    if (!fg_consumed && xproc_other_fg_active(nullptr, &fg_pid) && fg_pid > 0) {
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(fg_pid, req, &wp_rep) && wp_rep) {
+            remote_fg = true;
+            req.lp |= (1ull << 17);
+        }
+    }
+    for (pid_t pid : pids) {
+        if (pid == fg_pid) continue;
+        uint64_t wp_rep = 0;
+        if (xm_send_one_peer(pid, req, &wp_rep) && wp_rep) {
+            remote_fg = true;
+            req.lp |= (1ull << 17);
+        }
+    }
+    if (tt_thread_has_teb()) tt_set_last_error(saved_err);
+    return remote_fg;
 }
 
 static uint64_t prefix_key(void);
@@ -927,10 +947,8 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
 {
     HWND h = (HWND)(uintptr_t)q->hwnd;
     if (q->op == XM_U32_FG) {
-        if (!n && peer > 0 && h) {
-            __atomic_store_n(&xproc_fg_hwnd, h, __ATOMIC_RELEASE);
-            __atomic_store_n(&xproc_fg_pid, peer, __ATOMIC_RELEASE);
-        }
+        if (!n && peer > 0 && h)
+            __atomic_store_n(&xproc_fg, pack_xproc_fg(peer, h), __ATOMIC_RELEASE);
         return;
     }
     if (q->op == XM_U32_RAWMOUSE) {
@@ -940,8 +958,8 @@ void tt_user_xm_serve(const tt_xm_hdr *q, const uint8_t *d, size_t n, tt_xm_hdr 
             USHORT usFlags = (USHORT)(q->lp & 0xFFFFu);
             bool injected = (q->lp & (1ull << 16)) != 0;
             bool fg_consumed = (q->lp & (1ull << 17)) != 0;
-            int sender_desk = (int)(int32_t)(uint32_t)(q->lp >> 32);
-            if (post_raw_remote_mouse(dx, dy, usFlags, injected, (ULONG)q->arg[0], fg_consumed, sender_desk))
+            uint32_t sender_desk_hash = (uint32_t)(q->lp >> 32);
+            if (post_raw_remote_mouse(dx, dy, usFlags, injected, (ULONG)q->arg[0], fg_consumed, sender_desk_hash))
                 r->wp = 1;
         }
         return;

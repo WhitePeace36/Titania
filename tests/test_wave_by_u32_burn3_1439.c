@@ -109,7 +109,7 @@ static LRESULT CALLBACK raw_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, m, wp, lp);
 }
 
-static int run_xproc_raw_child(const char *tag, int reg_fg_raw)
+static int run_xproc_raw_child(const char *tag, int mode)
 {
     char ev_ready_name[96], ev_done_name[96];
     snprintf(ev_ready_name, sizeof(ev_ready_name), "WaveBYRawReady_%s", tag);
@@ -125,10 +125,11 @@ static int run_xproc_raw_child(const char *tag, int reg_fg_raw)
                              WS_POPUP | WS_VISIBLE, 120, 120, 200, 200,
                              NULL, NULL, wc.hInstance, NULL);
     if (!h) return 2;
-    SetForegroundWindow(h);
+    /* mode 0: fg, no raw; mode 1: fg + INPUTSINK; mode 2: isolated desktop background INPUTSINK (no SetForegroundWindow). */
+    if (mode != 2) SetForegroundWindow(h);
     pump_all();
 
-    if (reg_fg_raw) {
+    if (mode == 1 || mode == 2) {
         RAWINPUTDEVICE rid = { 1, 2, RIDEV_INPUTSINK, h };
         if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) return 3;
     }
@@ -148,7 +149,8 @@ static int run_xproc_raw_child(const char *tag, int reg_fg_raw)
     CloseHandle(ev_ready);
     CloseHandle(ev_done);
     DestroyWindow(h);
-    if (reg_fg_raw) return (g_raw_fg >= 1) ? 0 : 10 + g_raw_fg;
+    if (mode == 1) return (g_raw_fg >= 1) ? 0 : 10 + g_raw_fg;
+    if (mode == 2) return (g_raw_bg == 0 && g_raw_fg == 0) ? 0 : 20 + g_raw_bg + g_raw_fg;
     return 0;
 }
 
@@ -256,6 +258,85 @@ static void test_xproc_raw_mouse_and_topmost_occlusion(void)
             CloseHandle(hr);
             CloseHandle(hd);
         }
+    }
+
+    /* Case C (review #2): local activation (ShowWindow on a new window) clears stale foreign fg
+     * while the peer window is still alive, so non-INPUTSINK foreground RIM_INPUT resumes locally. */
+    {
+        char tag[48], ev_r[96], ev_d[96], cmd[MAX_PATH + 128];
+        snprintf(tag, sizeof(tag), "%lu_c", (unsigned long)GetCurrentProcessId());
+        snprintf(ev_r, sizeof(ev_r), "WaveBYRawReady_%s", tag);
+        snprintf(ev_d, sizeof(ev_d), "WaveBYRawDone_%s", tag);
+        HANDLE hr = CreateEventA(NULL, TRUE, FALSE, ev_r);
+        HANDLE hd = CreateEventA(NULL, TRUE, FALSE, ev_d);
+
+        RAWINPUTDEVICE rid = { 1, 2, 0 /* fg-only, NO INPUTSINK */, h };
+        CHECK(RegisterRawInputDevices(&rid, 1, sizeof(rid)), "parent RegisterRawInputDevices fg-only");
+
+        STARTUPINFOA si = { 0 };
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi = { 0 };
+        snprintf(cmd, sizeof(cmd), "\"%s\" --xproc-raw-child %s 0", exe, tag);
+        BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "spawn xproc raw child C");
+        if (ok) {
+            CHECK(WaitForSingleObject(hr, 5000) == WAIT_OBJECT_0, "child C ready");
+            pump_all();
+            /* Local activation via ShowWindow(SW_SHOWNORMAL) without calling SetForegroundWindow. */
+            HWND h2 = CreateWindowExW(0, L"WaveBYRawParent", L"rp2", WS_POPUP,
+                                      20, 20, 60, 60, NULL, NULL, wc.hInstance, NULL);
+            ShowWindow(h2, SW_SHOWNORMAL);
+            pump_all();
+            g_raw_fg = 0; g_raw_bg = 0;
+            mouse_event(MOUSEEVENTF_MOVE, 4, 4, 0, 0);
+            for (int i = 0; i < 15 && g_raw_fg == 0; i++) { pump_all(); Sleep(10); }
+            CHECK(g_raw_fg >= 1, "local ShowWindow activation cleared stale xproc_fg so fg RIM_INPUT resumed (%d)", g_raw_fg);
+            DestroyWindow(h2);
+            SetEvent(hd);
+            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "child C exit wait");
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(hr);
+        CloseHandle(hd);
+    }
+
+    /* Case D (review #4): child spawned on isolated desktop (lpDesktop = "WinSta0\\WaveBYOtherDesk")
+     * with RIDEV_INPUTSINK must NOT receive cross-desktop RIM_INPUTSINK from parent on WinSta0\\Default. */
+    {
+        char tag[48], ev_r[96], ev_d[96], cmd[MAX_PATH + 128];
+        char desk_name[] = "WinSta0\\WaveBYOtherDesk";
+        snprintf(tag, sizeof(tag), "%lu_d", (unsigned long)GetCurrentProcessId());
+        snprintf(ev_r, sizeof(ev_r), "WaveBYRawReady_%s", tag);
+        snprintf(ev_d, sizeof(ev_d), "WaveBYRawDone_%s", tag);
+        HANDLE hr = CreateEventA(NULL, TRUE, FALSE, ev_r);
+        HANDLE hd = CreateEventA(NULL, TRUE, FALSE, ev_d);
+
+        SetForegroundWindow(h);
+        pump_all();
+        STARTUPINFOA si = { 0 };
+        si.cb = sizeof(si);
+        si.lpDesktop = desk_name;
+        PROCESS_INFORMATION pi = { 0 };
+        snprintf(cmd, sizeof(cmd), "\"%s\" --xproc-raw-child %s 2", exe, tag);
+        BOOL ok = CreateProcessA(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "spawn xproc raw child D on isolated desktop");
+        if (ok) {
+            CHECK(WaitForSingleObject(hr, 5000) == WAIT_OBJECT_0, "child D ready");
+            SetForegroundWindow(h);
+            pump_all();
+            mouse_event(MOUSEEVENTF_MOVE, 7, 3, 0, 0);
+            Sleep(80);
+            SetEvent(hd);
+            CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "child D exit wait");
+            DWORD ec = 99;
+            GetExitCodeProcess(pi.hProcess, &ec);
+            CHECK(ec == 0, "isolated lpDesktop child did not leak cross-desktop RIM_INPUTSINK (exit=%lu)", (unsigned long)ec);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        CloseHandle(hr);
+        CloseHandle(hd);
     }
 
     RAWINPUTDEVICE rm = { 1, 2, RIDEV_REMOVE, NULL };

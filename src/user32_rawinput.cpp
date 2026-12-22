@@ -137,6 +137,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     std::vector<RAWINPUTDEVICE> in(d, d + n);
     for (const RAWINPUTDEVICE &e : in)
         if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
+    desktop_init_for_rawinput();
     std::vector<RAWINPUTDEVICE> notify;
     bool joy_notify = false;
     bool drop_coalesced_mm = false;
@@ -1056,7 +1057,7 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             bool local_fg_consumed = raw_foreground_active() && raw_on(raw_mouse_rt);
             bool remote_fg_consumed = xproc_broadcast_raw_mouse((f & 0x8000) ? m.dx : ddx, (f & 0x8000) ? m.dy : ddy,
                                                                 (f & 0x8000) ? 1 : 0, in_send_input, (ULONG)injected_extra,
-                                                                local_fg_consumed, get_thread_desktop_obj(tt_ensure_thread()));
+                                                                local_fg_consumed, get_thread_desktop_hash(tt_ensure_thread()));
             if (raw_on(raw_mouse_rt)) {
                 RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
                 ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;

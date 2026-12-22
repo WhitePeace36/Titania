@@ -1227,6 +1227,7 @@ static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     if (h == tt_GetDesktopWindow()) {
         __atomic_store_n(&desktop_fg, true, __ATOMIC_RELEASE);
+        xproc_fg_clear();
         activate_change(nullptr);
         return TRUE;
     }
@@ -1773,7 +1774,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
             bool refused = hooked(WH_CBT_) && cbt_refuses_activation(top_h, false);
             top = tt_window_get(top_h);
             if (!refused && top && !top->destroyed) {
-                bool steal_local_fg = !can_fg && !prev_act && fg_allowed() && cur_act &&
+                bool steal_local_fg = !can_fg && !prev_act && fg_allowed() && !xproc_other_fg_active() && cur_act &&
                     top->thread == tt_ensure_thread() && tt_window_get(cur_act) != nullptr;
                 if (steal_local_fg) {
                     can_fg = true;

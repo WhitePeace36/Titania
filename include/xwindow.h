@@ -312,6 +312,9 @@ enum {
     XM_CALL = 6,     /* msg = XC_*: an operation on hwnd run on the window's thread (SetParent, SetWindowPos, ...) */
     XM_WINEVENT = 7, /* an event of the sender's for our WinEvent hooks: msg = event, hwnd, wp = idObject, lp = idChild,
                         arg[0] = the sender's thread, arg[1] = the time (GetTickCount); replied at once */
+    XM_U32_FG = 8,   /* peer took foreground on hwnd; replied at once */
+    XM_U32_RAWMOUSE = 9, /* cross-process raw mouse delivery: wp = (dx|dy<<32), lp = (flags|inj<<16|fg_consumed<<17|desk_hash<<32),
+                            arg[0] = extra; reply wp = 1 if foreground consumed */
 };
 enum { XC_SETPARENT = 1, XC_SETWINDOWPOS = 2, XC_SHOWWINDOW = 3, XC_DESTROY = 4, XC_ENABLE = 5, XC_SETLONG = 6,
        XC_CHILD_ADD = 7, XC_CHILD_REMOVE = 8,

@@ -326,7 +326,10 @@ void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w ? w->hwnd
 void tt_user32::set_active(tt_window *w)
 {
     HWND h = w ? w->hwnd : NULL;
-    if (w) __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+    if (w) {
+        __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+        xproc_fg_clear();
+    }
     if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) {
         if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
         window_event(EVENT_SYSTEM_FOREGROUND_, w);

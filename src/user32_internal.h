@@ -659,13 +659,16 @@ BOOL attach_thread_input_internal(DWORD from, DWORD to, BOOL attach);
 HANDLE load_keyboard_layout_ex_impl(HANDLE hkl, LPCWSTR klid, UINT flags);
 void WINAPI tme_hover_timer_proc(HWND h, UINT, UINT_PTR, DWORD);
 void track_nc_leave_if_idle(HWND h);
-extern pid_t xproc_fg_pid;
-extern HWND xproc_fg_hwnd;
+extern uint64_t xproc_fg;   /* alignas(8) packed (pid << 32) | (uint32_t)hwnd of peer owning foreground */
+void xproc_fg_clear(void);
 void xproc_notify_foreground(HWND h);
-bool xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, int sender_desk);
-bool xproc_other_fg_active(HWND *out_hwnd = nullptr);
+bool xproc_broadcast_raw_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
+bool xproc_other_fg_active(HWND *out_hwnd = nullptr, pid_t *out_pid = nullptr);
+void desktop_init_for_rawinput(void);
+uint32_t get_thread_desktop_hash(tt_thread *t);
+uint32_t desktop_window_hash(HWND h);
 bool raw_foreground_active(void);
-bool post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, int sender_desk);
+bool post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash);
 bool xproc_print_window(HWND h, HDC dc, UINT flags);
 } // namespace tt_user32
 using namespace tt_user32;

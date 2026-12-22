@@ -1061,7 +1061,10 @@ static void focus_event(tt_window *w, bool focused)
 static void raw_focus(tt_window *w, bool focused)
 {
     HWND h = w->hwnd;
-    if (focused) __atomic_store_n(&wl_focus_hwnd, h, __ATOMIC_SEQ_CST);
+    if (focused) {
+        xproc_fg_clear();
+        __atomic_store_n(&wl_focus_hwnd, h, __ATOMIC_SEQ_CST);
+    }
     if (!focused || !alive(w))   /* destroyed: destroy_window may have looked before it was set */
         __atomic_compare_exchange_n(&wl_focus_hwnd, &h, (HWND)NULL, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
     __atomic_store_n(&wl_focus_seen, true, __ATOMIC_RELEASE);
@@ -1293,7 +1296,7 @@ void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
     }
     queue_raw(t->thread, t->hwnd, ri);
 }
-bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, int sender_desk)
+bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, uint32_t sender_desk_hash)
 {
     raw_route rt = raw_route_get(raw_mouse_rt);
     if (!rt.on) return false;
@@ -1307,7 +1310,7 @@ bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool inj
     if (!t && fg) t = tt_window_get(active_hwnd);
     if (!t && fg) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));
     if (!t || t->destroyed) return false;
-    if (!fg && desktop_window_obj(t->hwnd) != sender_desk) return false;
+    if (!fg && desktop_window_hash(t->hwnd) != sender_desk_hash) return false;
     RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)(uintptr_t)0x10001u, fg ? 0u : 1u, { 0 } };
     ri.d.mouse.usFlags = usFlags;
     ri.d.mouse.lLastX = dx;

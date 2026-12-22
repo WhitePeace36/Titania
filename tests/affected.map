@@ -8196,6 +8196,7 @@ src/activeds.cpp               ^(wave_cb_p1_tail_1439|activeds)\b
 src/windows_storage.cpp        ^(wave_cb_p1_tail_1439|storage)\b
 src/winrt_net.cpp              ^wave_cb_p1_tail_1439\b
 tests/test_wave_cb_p1_tail_1439.c ^wave_cb_p1_tail_1439\b
+include/xwindow.h              ^(wave_by_u32_burn3_1439|xwindow|rawinput)\b
 src/user32_internal.h          ^(wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|msgqueue|winhier)\b
 src/user32_window.cpp          ^(wave_by_u32_burn3_1439|wave_br_mdi_scroll_1439|winhier)\b
 src/user32_geom.cpp            ^(wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|winhier)\b
