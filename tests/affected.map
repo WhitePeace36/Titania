@@ -8108,3 +8108,7 @@ src/actctx.cpp                 ^(wave_bj_wow64_sxs_1439|sxs)\b
 tests/test_wave_bj_wow64_sxs_1439.c ^wave_bj_wow64_sxs_1439\b
 src/dshow_classes.cpp          ^(wave_bl_media_1439|dshow)\b
 tests/test_wave_bl_media_1439.c ^wave_bl_media_1439\b
+src/loader.cpp                 ^wave_bn_nt_k32_1439\b
+src/process.cpp                ^wave_bn_nt_k32_1439\b
+src/debugapi.cpp               ^(wave_bn_nt_k32_1439|debugapi)\b
+tests/test_wave_bn_nt_k32_1439.c ^wave_bn_nt_k32_1439\b

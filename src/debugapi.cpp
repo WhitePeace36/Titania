@@ -825,17 +825,19 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
 extern "C" void tt_heap_apply_debug_flags(void);
 void tt_dbg_process_start(tt_module *main)
 {
-    /* the creator hands the port over right after CreateProcess; a creator that ends first was our debugger */
-    for (int i = 0; __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0; i++) {
+    /* the creator hands the port over right after CreateProcess; wait on port_gen==0 (not port_fd<0) so a
+     * kill_on_exit=false debugger that already detached before process_start does not stall us for 30s */
+    for (int i = 0; __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE) == 0; i++) {
         if (i >= 300 || !tt_pid_alive((pid_t)tt_spawn_info->parent_pid)) {
             tt_log("created for a debugger that never attached: ending\n");
             tt_exit_process((int)STATUS_DEBUGGER_INACTIVE_);
         }
         uint32_t g = __atomic_load_n(&port_gen, __ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) >= 0) break;
+        if (g != 0) break;
         struct timespec ts = { 0, 100 * 1000000 };
         tt_futex_wait(&port_gen, g, &ts);
     }
+    if (__atomic_load_n(&port_fd, __ATOMIC_ACQUIRE) < 0) return;
     /* a process created by a debugger has the debug heap flags (FLG_HEAP_ENABLE_TAIL_CHECK | FREE_CHECK |
      * VALIDATE_PARAMETERS), as on Windows, unless _NO_DEBUG_HEAP=1 */
     char *nd = tt_env_get("_NO_DEBUG_HEAP");

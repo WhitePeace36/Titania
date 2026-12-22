@@ -125,11 +125,86 @@ char *tt_dll_path;   /* TITANIA_DLL_PATH */
  * (Chromium's chrome_elf reads LoaderLock->OwningThread directly) see what they would on Windows. */
 struct rtl_cs { void *DebugInfo; LONG LockCount, RecursionCount; HANDLE OwningThread, LockSemaphore; ULONG_PTR SpinCount; };
 static_assert(sizeof(rtl_cs) == (TT_64 ? 40 : 24), "RTL_CRITICAL_SECTION");
+#if !TT_64
+struct list_entry64 { alignas(8) uint64_t Flink, Blink; };
+struct ustr64 { USHORT Length, MaximumLength; ULONG _pad; alignas(8) uint64_t Buffer; };
+struct peb_ldr_data64 {
+    ULONG Length;
+    BOOLEAN Initialized;
+    uint8_t _pad0[3];
+    alignas(8) uint64_t SsHandle;
+    list_entry64 InLoadOrderModuleList;
+    list_entry64 InMemoryOrderModuleList;
+    list_entry64 InInitializationOrderModuleList;
+    alignas(8) uint64_t EntryInProgress;
+    BOOLEAN ShutdownInProgress;
+    uint8_t _pad1[7];
+    alignas(8) uint64_t ShutdownThreadId;
+};
+struct ldr_entry64 {
+    list_entry64 InLoadOrderLinks, InMemoryOrderLinks, InInitializationOrderLinks;
+    alignas(8) uint64_t DllBase, EntryPoint;
+    ULONG SizeOfImage, _pad0;
+    ustr64 FullDllName, BaseDllName;
+    ULONG Flags; USHORT LoadCount, TlsIndex;
+    list_entry64 HashLinks;
+    ULONG TimeDateStamp, _pad1;
+    alignas(8) uint64_t EntryPointActivationContext, Lock, DdagNode;
+    list_entry64 NodeModuleLink;
+    alignas(8) uint64_t LoadContext, ParentDllBase, SwitchBackContext;
+    alignas(8) uint64_t BaseAddressIndexNode[3], MappingInfoIndexNode[3];
+    alignas(8) uint64_t OriginalBase;
+    alignas(8) int64_t LoadTime;
+    ULONG BaseNameHashValue, LoadReason, ImplicitPathOptions, ReferenceCount, DependentLoadFlags;
+    BYTE SigningLevel, _pad2[3];
+};
+static_assert(sizeof(peb_ldr_data64) == 0x58, "peb_ldr_data64.size");
+static_assert(offsetof(peb_ldr_data64, InLoadOrderModuleList) == 0x10, "peb_ldr_data64.InLoadOrderModuleList");
+static_assert(offsetof(peb_ldr_data64, InMemoryOrderModuleList) == 0x20, "peb_ldr_data64.InMemoryOrderModuleList");
+static_assert(offsetof(peb_ldr_data64, InInitializationOrderModuleList) == 0x30, "peb_ldr_data64.InInitializationOrderModuleList");
+static_assert(sizeof(ldr_entry64) == 0x120, "ldr_entry64.size");
+static_assert(offsetof(ldr_entry64, DllBase) == 0x30, "ldr_entry64.DllBase");
+static_assert(offsetof(ldr_entry64, FullDllName) == 0x48, "ldr_entry64.FullDllName");
+static_assert(offsetof(ldr_entry64, BaseDllName) == 0x58, "ldr_entry64.BaseDllName");
+static_assert(offsetof(ldr_entry64, Flags) == 0x68, "ldr_entry64.Flags");
+static_assert(offsetof(ldr_entry64, TimeDateStamp) == 0x80, "ldr_entry64.TimeDateStamp");
+static_assert(offsetof(ldr_entry64, OriginalBase) == 0xF8, "ldr_entry64.OriginalBase");
+#endif
 struct ldr_global_mem {
     PEB_LDR_DATA ldr;
     LIST_ENTRY hash_table[32];
     rtl_cs loader_lock;
+#if !TT_64
+    peb_ldr_data64 ldr64;
+    ldr_entry64 main_ent64;
+#endif
 };
+#if !TT_64
+static void ldr64_sync_links(ldr_global_mem *g)
+{
+    uint64_t l_load = (uint64_t)(uintptr_t)&g->ldr64.InLoadOrderModuleList;
+    uint64_t l_mem  = (uint64_t)(uintptr_t)&g->ldr64.InMemoryOrderModuleList;
+    uint64_t l_init = (uint64_t)(uintptr_t)&g->ldr64.InInitializationOrderModuleList;
+    g->ldr64.InInitializationOrderModuleList = { l_init, l_init };
+    if (g->main_ent64.DllBase) {
+        uint64_t e_load = (uint64_t)(uintptr_t)&g->main_ent64.InLoadOrderLinks;
+        uint64_t e_mem  = (uint64_t)(uintptr_t)&g->main_ent64.InMemoryOrderLinks;
+        uint64_t e_init = (uint64_t)(uintptr_t)&g->main_ent64.InInitializationOrderLinks;
+        uint64_t e_hash = (uint64_t)(uintptr_t)&g->main_ent64.HashLinks;
+        uint64_t e_node = (uint64_t)(uintptr_t)&g->main_ent64.NodeModuleLink;
+        g->ldr64.InLoadOrderModuleList = { e_load, e_load };
+        g->main_ent64.InLoadOrderLinks = { l_load, l_load };
+        g->ldr64.InMemoryOrderModuleList = { e_mem, e_mem };
+        g->main_ent64.InMemoryOrderLinks = { l_mem, l_mem };
+        g->main_ent64.InInitializationOrderLinks = { e_init, e_init };
+        g->main_ent64.HashLinks = { e_hash, e_hash };
+        g->main_ent64.NodeModuleLink = { e_node, e_node };
+    } else {
+        g->ldr64.InLoadOrderModuleList = { l_load, l_load };
+        g->ldr64.InMemoryOrderModuleList = { l_mem, l_mem };
+    }
+}
+#endif
 static_assert(sizeof(ldr_global_mem) <= 0x1000, "ldr_global_mem fits one page");
 static ldr_global_mem *g_ldr_globals;
 static ldr_global_mem g_ldr_globals_fallback;
@@ -177,6 +252,11 @@ static void relocate_ldr_globals_to_ntdll(ldr_global_mem *dst)
         move_list(&old->ldr.InInitializationOrderModuleList, &dst->ldr.InInitializationOrderModuleList);
         for (int i = 0; i < 32; i++) move_list(&old->hash_table[i], &dst->hash_table[i]);
         dst->loader_lock = old->loader_lock;
+#if !TT_64
+        dst->ldr64 = old->ldr64;
+        dst->main_ent64 = old->main_ent64;
+        ldr64_sync_links(dst);
+#endif
     } else {
         dst->loader_lock = { NULL, -1, 0, NULL, NULL, 0 };
     }
@@ -189,6 +269,11 @@ static void relocate_ldr_globals_to_ntdll(ldr_global_mem *dst)
         if (ldr_data) *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr) = &dst->ldr;
         *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &dst->loader_lock;
     }
+#if !TT_64
+    extern uint8_t *tt_peb64_shadow;
+    if (ldr_data && tt_peb64_shadow)
+        __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x18), (uint64_t)(uintptr_t)&dst->ldr64, __ATOMIC_RELEASE);
+#endif
     if (old && old != &g_ldr_globals_fallback) munmap(old, 0x1000);
 }
 
@@ -237,6 +322,16 @@ static void ldr_init(void)
     for (int i = 0; i < 3; i++) l[i]->Flink = l[i]->Blink = l[i];
     for (int i = 0; i < 32; i++) ldr_hash_table[i].Flink = ldr_hash_table[i].Blink = &ldr_hash_table[i];
     *(PEB_LDR_DATA **)(tt_peb + PEB_Ldr) = ldr_data;
+#if !TT_64
+    g->ldr64 = {};
+    g->ldr64.Length = sizeof g->ldr64;
+    g->ldr64.Initialized = 1;
+    g->main_ent64 = {};
+    ldr64_sync_links(g);
+    extern uint8_t *tt_peb64_shadow;
+    if (tt_peb64_shadow)
+        __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x18), (uint64_t)(uintptr_t)&g->ldr64, __ATOMIC_RELEASE);
+#endif
 }
 
 static ULONG ldr_hash_base_name(const UNICODE_STRING &u)
@@ -432,6 +527,25 @@ static void module_link(tt_module *m, bool redirected = false)
     list_append(&ldr_hash_table[e->BaseNameHashValue & 31u], &e->HashLinks);
     list_append(&ldr_data->InLoadOrderModuleList, &e->InLoadOrderLinks);
     list_append(&ldr_data->InMemoryOrderModuleList, &e->InMemoryOrderLinks);
+#if !TT_64
+    if (m == tt_main_module) {
+        ldr_global_mem *g = ldr_globals();
+        g->main_ent64 = {};
+        g->main_ent64.DllBase = (uint64_t)(uintptr_t)e->DllBase;
+        g->main_ent64.EntryPoint = (uint64_t)(uintptr_t)e->EntryPoint;
+        g->main_ent64.SizeOfImage = e->SizeOfImage;
+        g->main_ent64.FullDllName = { e->FullDllName.Length, e->FullDllName.MaximumLength, 0, (uint64_t)(uintptr_t)e->FullDllName.Buffer };
+        g->main_ent64.BaseDllName = { e->BaseDllName.Length, e->BaseDllName.MaximumLength, 0, (uint64_t)(uintptr_t)e->BaseDllName.Buffer };
+        g->main_ent64.Flags = e->Flags;
+        g->main_ent64.LoadCount = 0xFFFF;
+        g->main_ent64.TimeDateStamp = e->TimeDateStamp;
+        g->main_ent64.OriginalBase = (uint64_t)e->OriginalBase;
+        g->main_ent64.LoadTime = e->LoadTime;
+        g->main_ent64.BaseNameHashValue = e->BaseNameHashValue;
+        g->main_ent64.LoadReason = e->LoadReason;
+        ldr64_sync_links(g);
+    }
+#endif
     ldr_addr_insert(e);
     m->ldr = e;
     tt_module_sync_loadcount(m);

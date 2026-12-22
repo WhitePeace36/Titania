@@ -2160,8 +2160,15 @@ struct suspended_peb_saved {
     void *ldr, *fast_peb_lock, *tls_bm, *tls_exp_bm, *loader_lock, *proc_heap;
     ULONG lcid;
     void *tls_exp_slots, *fls_slots;
+#if !TT_64
+    uint64_t ldr64;
+#endif
 };
-static suspended_peb_saved susp_peb = { PTHREAD_MUTEX_INITIALIZER, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr };
+static suspended_peb_saved susp_peb = { PTHREAD_MUTEX_INITIALIZER, 0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, nullptr
+#if !TT_64
+    , 0
+#endif
+};
 static constexpr size_t TEB_CurrentLocale_off_ = TT_64 ? 0x108 : 0xC4;
 static constexpr size_t TEB_FlsSlots_off_ = TT_64 ? 0x17C8 : 0xFB4;
 
@@ -2186,6 +2193,12 @@ static void suspended_peb_hide(uint8_t *teb)
     *(void **)(tt_peb + PEB_TlsExpansionBitmap) = nullptr;
     *(void **)(tt_peb + PEB_LoaderLock) = nullptr;
     *(void **)(tt_peb + PEB_ProcessHeap) = nullptr;
+#if !TT_64
+    if (tt_peb64_shadow) {
+        susp_peb.ldr64 = __atomic_load_n((uint64_t *)(tt_peb64_shadow + 0x18), __ATOMIC_ACQUIRE);
+        __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x18), (uint64_t)0, __ATOMIC_RELEASE);
+    }
+#endif
     if (teb) {
         susp_peb.lcid = *(ULONG *)(teb + TEB_CurrentLocale_off_);
         susp_peb.tls_exp_slots = *(void **)(teb + TEB_TlsExpansionSlots);
@@ -2209,6 +2222,10 @@ void tt_suspended_peb_restore(void)
         if (!*(void **)(tt_peb + PEB_TlsExpansionBitmap)) *(void **)(tt_peb + PEB_TlsExpansionBitmap) = susp_peb.tls_exp_bm;
         if (!*(void **)(tt_peb + PEB_LoaderLock)) *(void **)(tt_peb + PEB_LoaderLock) = susp_peb.loader_lock;
         if (!*(void **)(tt_peb + PEB_ProcessHeap)) *(void **)(tt_peb + PEB_ProcessHeap) = susp_peb.proc_heap;
+#if !TT_64
+        if (tt_peb64_shadow && !__atomic_load_n((uint64_t *)(tt_peb64_shadow + 0x18), __ATOMIC_ACQUIRE))
+            __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x18), susp_peb.ldr64, __ATOMIC_RELEASE);
+#endif
         if (susp_peb.teb) {
             if (!*(ULONG *)(susp_peb.teb + TEB_CurrentLocale_off_)) *(ULONG *)(susp_peb.teb + TEB_CurrentLocale_off_) = susp_peb.lcid;
             if (!*(void **)(susp_peb.teb + TEB_TlsExpansionSlots)) *(void **)(susp_peb.teb + TEB_TlsExpansionSlots) = susp_peb.tls_exp_slots;
