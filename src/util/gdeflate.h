@@ -873,9 +873,12 @@ static inline bool compress_tile(const uint8_t *src, size_t n, int32_t level, st
 static inline size_t compress_bound(size_t uncompressed_size)
 {
     if (uncompressed_size == 0) return 8u;
-    size_t num_tiles = (uncompressed_size + kDefaultTileSize - 1u) / kDefaultTileSize;
+    size_t num_tiles = (uncompressed_size - 1u) / kDefaultTileSize + 1u;
+    if (num_tiles > 65535u) return 0u;
     /* Worst-case stored tile: header + 32-stream initial words + raw bytes + padding */
-    return 8u + num_tiles * 4u + uncompressed_size + num_tiles * 384u;
+    size_t overhead = 8u + num_tiles * (4u + 384u);
+    if (uncompressed_size > SIZE_MAX - overhead) return 0u;
+    return uncompressed_size + overhead;
 }
 
 static inline bool parse_header(const uint8_t *src, size_t src_size,
@@ -921,7 +924,7 @@ static inline bool compress(const uint8_t *src, size_t src_size, int32_t level,
         return true;
     }
     if (!src || !dst) return false;
-    size_t ntiles = (src_size + kDefaultTileSize - 1u) / kDefaultTileSize;
+    size_t ntiles = (src_size - 1u) / kDefaultTileSize + 1u;
     if (ntiles > 65535u) return false;
 
     size_t data_base = 8u + ntiles * 4u;

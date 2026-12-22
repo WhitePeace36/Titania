@@ -109,7 +109,7 @@ TT_GUID(IID_IDStorageStatusArray,
 TT_GUID(IID_IDStorageCompressionCodec,
         0x84ef5121, 0x9b43, 0x4d03, 0xb5, 0xc1, 0xcc, 0x34, 0x60, 0x6b, 0x26, 0x2d);
 TT_GUID(IID_IDStorageCustomDecompressionQueue,
-        0x97179b2f, 0x2c21, 0x49ca, 0x82, 0x91, 0x4e, 0x16, 0x6c, 0x1a, 0x22, 0x2e);
+        0x97179b2f, 0x2c21, 0x49ca, 0x82, 0x91, 0x4e, 0x1b, 0xf4, 0xa1, 0x60, 0xdf);
 TT_GUID(IID_IDStorageCustomDecompressionQueue1,
         0x0d47c6c9, 0xe61a, 0x4706, 0x93, 0xb4, 0x68, 0xbf, 0xe3, 0xf4, 0xaa, 0x4a);
 
@@ -503,6 +503,34 @@ static inline uint32_t cpu_decomp_threads()
     return 4u;
 }
 
+/* Fallible RAII byte buffer (never aborts on OOM under -fno-exceptions) */
+struct DsBuf {
+    uint8_t *ptr = nullptr;
+    size_t   len = 0;
+
+    DsBuf() = default;
+    ~DsBuf() { reset(); }
+    DsBuf(const DsBuf &) = delete;
+    DsBuf &operator=(const DsBuf &) = delete;
+    DsBuf(DsBuf &&o) noexcept : ptr(o.ptr), len(o.len) { o.ptr = nullptr; o.len = 0; }
+    DsBuf &operator=(DsBuf &&o) noexcept
+    {
+        if (this != &o) { reset(); ptr = o.ptr; len = o.len; o.ptr = nullptr; o.len = 0; }
+        return *this;
+    }
+    void reset() { if (ptr) { free(ptr); ptr = nullptr; } len = 0; }
+    bool alloc(size_t n)
+    {
+        reset();
+        if (n == 0) return true;
+        uint8_t *p = static_cast<uint8_t *>(malloc(n));
+        if (!p) return false;
+        ptr = p;
+        len = n;
+        return true;
+    }
+};
+
 /* ---- Real Linux io_uring Batched File Read Engine (with automatic pread fallback) ---- */
 
 struct DsReadJob {
@@ -596,9 +624,12 @@ public:
 
     static void pread_job(DsReadJob &j)
     {
+        if (j.off > (uint64_t)INT64_MAX || j.len > (uint64_t)INT64_MAX - j.off) {
+            j.hr = E_DS_END_OF_FILE;
+            return;
+        }
         while (j.done < j.len) {
             uint64_t pos = j.off + j.done;
-            if (pos > (uint64_t)INT64_MAX) { j.hr = E_DS_END_OF_FILE; return; }
             ssize_t r;
             do { r = pread(j.fd, j.dst + j.done, j.len - j.done, (off_t)pos); }
             while (r < 0 && errno == EINTR);
@@ -621,6 +652,10 @@ public:
         std::vector<size_t> active;
         active.reserve(count);
         for (size_t i = 0; i < count; i++) {
+            if (jobs[i].off > (uint64_t)INT64_MAX || jobs[i].len > (uint64_t)INT64_MAX - jobs[i].off) {
+                jobs[i].hr = E_DS_END_OF_FILE;
+                continue;
+            }
             if (jobs[i].done < jobs[i].len) active.push_back(i);
             else jobs[i].hr = S_OK;
         }
@@ -645,25 +680,11 @@ public:
             }
             __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
 
-            size_t to_submit = batch;
             size_t completed = 0;
             bool ring_broken = false;
             std::vector<size_t> retry;
 
-            while (completed < batch) {
-                unsigned need = (unsigned)(batch - completed);
-                int r = (int)syscall(SYS_io_uring_enter, fd_, (unsigned)to_submit, need,
-                                     IORING_ENTER_GETEVENTS, nullptr, 0);
-                if (r < 0) {
-                    int e = errno;
-                    if (e == EINTR) { to_submit = 0; continue; }
-                    if (e == EAGAIN || e == EBUSY) { continue; }
-                    ring_broken = true;
-                    break;
-                }
-                if ((size_t)r <= to_submit) to_submit -= (size_t)r;
-                else to_submit = 0;
-
+            auto drain_cqes = [&]() {
                 unsigned head = *cq_head_;
                 unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
                 while (head != ctail) {
@@ -688,6 +709,20 @@ public:
                     }
                 }
                 __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+            };
+
+            while (completed < batch) {
+                unsigned unsubmitted = tail - __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+                unsigned need = (unsigned)(batch - completed);
+                int r = (int)syscall(SYS_io_uring_enter, fd_, unsubmitted, need,
+                                     IORING_ENTER_GETEVENTS, nullptr, 0);
+                drain_cqes();
+                if (r < 0) {
+                    int e = errno;
+                    if (e == EINTR || e == EAGAIN || e == EBUSY) continue;
+                    ring_broken = true;
+                    break;
+                }
             }
 
             if (ring_broken) {
@@ -959,11 +994,14 @@ public:
 class DsCustomDecompQueue final : public IDStorageCustomDecompressionQueue1 {
     struct Job {
         DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST req = {};
+        DsBuf owned_src;
+        DsBuf owned_dst;
         pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
         pthread_cond_t cv;
+        bool dequeued = false;
         bool done = false;
         HRESULT hr = E_DS_PENDING;
-        uint32_t refs = 2; /* 1 for queue waiter, 1 for map while pending */
+        uint32_t refs = 2; /* 1 for queue waiter, 1 for map while pending/in-flight */
 
         Job()
         {
@@ -1043,7 +1081,7 @@ public:
         bool want_builtin = (flags == 0) || ((flags & DS_GET_REQ_SELECT_BUILTIN) != 0);
         if (!want_custom && !want_builtin) return E_INVALIDARG;
 
-        UINT32 count = 0;
+        std::vector<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> matched;
         {
             tt::ScopedLock l(lock_);
             std::deque<Job *> keep;
@@ -1052,8 +1090,9 @@ public:
                 pending_.pop_front();
                 bool is_custom = j->req.CompressionFormat >= DS_COMP_CUSTOM_0;
                 bool match = is_custom ? want_custom : want_builtin;
-                if (match && count < maxRequests) {
-                    requests[count++] = j->req;
+                if (match && matched.size() < maxRequests) {
+                    j->dequeued = true;
+                    matched.push_back(j->req);
                 } else {
                     keep.push_back(j);
                 }
@@ -1061,7 +1100,9 @@ public:
             pending_.swap(keep);
             if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
         }
-        *numRequests = count;
+        /* Write to guest buffers strictly off-lock to avoid host-fault-fatal on concurrent unmap */
+        if (!matched.empty()) memcpy(requests, matched.data(), matched.size() * sizeof(*requests));
+        *numRequests = (UINT32)matched.size();
         return S_OK;
     }
 
@@ -1097,11 +1138,16 @@ public:
         return S_OK;
     }
 
-    HRESULT submit_and_wait(UINT8 fmt, const void *src, uint64_t src_sz,
-                            void *dst, uint64_t dst_sz, const bool *abort_flag)
+    /* Ownership of host-allocated src/dst scratch buffers transfers into the refcounted Job so
+     * aborting on DsQueue::Close() never frees buffers still exposed to a guest decompression thread. */
+    HRESULT submit_and_wait(UINT8 fmt, DsBuf &&src_owner, const void *src_ptr, uint64_t src_sz,
+                            DsBuf *dst_inout, void *dst_ptr, uint64_t dst_sz, const bool *abort_flag)
     {
         Job *j = new (std::nothrow) Job();
         if (!j) return E_OUTOFMEMORY;
+        j->owned_src = std::move(src_owner);
+        if (dst_inout) j->owned_dst = std::move(*dst_inout);
+
         uint64_t id = 0;
         {
             tt::ScopedLock l(lock_);
@@ -1112,15 +1158,16 @@ public:
             j->req.CompressionFormat = fmt;
             j->req.Flags = 0;
             j->req.SrcSize = src_sz;
-            j->req.SrcBuffer = src;
+            j->req.SrcBuffer = src_ptr;
             j->req.DstSize = dst_sz;
-            j->req.DstBuffer = dst;
+            j->req.DstBuffer = dst_ptr;
             inflight_[id] = j;
             pending_.push_back(j);
             if (ev_obj_) tt_event_set(ev_obj_);
         }
 
         HRESULT hr = E_DS_PENDING;
+        bool completed = false;
         {
             tt::ScopedLock jl(j->mu);
             while (!j->done) {
@@ -1134,23 +1181,27 @@ public:
                 if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
                 pthread_cond_clockwait(&j->cv, &j->mu, CLOCK_MONOTONIC, &ts);
             }
-            if (j->done) hr = j->hr;
+            if (j->done) { hr = j->hr; completed = true; }
         }
 
-        /* Clean up from pending_/inflight_ if aborted before application responded */
-        if (hr != S_OK && abort_flag && __atomic_load_n(abort_flag, __ATOMIC_ACQUIRE)) {
+        if (completed && dst_inout) {
+            *dst_inout = std::move(j->owned_dst);
+        } else if (!completed) {
+            /* Only reclaim from inflight_ if never dequeued by guest; otherwise SetRequestResults drops the ref */
             Job *erased = nullptr;
             {
                 tt::ScopedLock l(lock_);
-                auto it = inflight_.find(id);
-                if (it != inflight_.end()) {
-                    erased = it->second;
-                    inflight_.erase(it);
+                if (!j->dequeued) {
+                    auto it = inflight_.find(id);
+                    if (it != inflight_.end()) {
+                        erased = it->second;
+                        inflight_.erase(it);
+                    }
+                    for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
+                        if (*pit == j) { pending_.erase(pit); break; }
+                    }
+                    if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
                 }
-                for (auto pit = pending_.begin(); pit != pending_.end(); ++pit) {
-                    if (*pit == j) { pending_.erase(pit); break; }
-                }
-                if (pending_.empty() && ev_obj_) tt_event_reset(ev_obj_);
             }
             if (erased) erased->release();
         }
@@ -1347,7 +1398,8 @@ public:
         auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
                                        DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, UINT64 *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &rdesc, 0, 1, 0, &fp, &num_rows, &row_bytes, &total_bytes); }
-        if (total_bytes == 0 || row_bytes == 0) return E_INVALIDARG;
+        if (total_bytes == 0 || total_bytes == UINT64_MAX || row_bytes == 0 || row_bytes > SIZE_MAX) return E_INVALIDARG;
+        if (fp.Offset > total_bytes) return E_INVALIDARG;
 
         tt::IUnknown *stg = ensure_staging(total_bytes);
         if (!stg) return E_OUTOFMEMORY;
@@ -1356,17 +1408,23 @@ public:
 
         uint32_t depth = fp.Footprint.Depth ? fp.Footprint.Depth : 1u;
         size_t src_off = 0;
-        uint8_t *dst_base = static_cast<uint8_t *>(mapped) + fp.Offset;
-        for (uint32_t z = 0; z < depth; z++) {
+        HRESULT copy_hr = S_OK;
+        for (uint32_t z = 0; z < depth && copy_hr == S_OK; z++) {
             for (uint32_t y = 0; y < num_rows; y++) {
-                size_t dst_off = ((size_t)z * num_rows + y) * fp.Footprint.RowPitch;
+                uint64_t row_idx = (uint64_t)z * num_rows + y;
+                uint64_t dst_off = 0;
+                if (!tt::checked_mul(row_idx, (uint64_t)fp.Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
                 size_t copy_n = (size_t)row_bytes;
                 if (src_off + copy_n > size) copy_n = (src_off < size) ? (size - src_off) : 0;
-                if (copy_n) memcpy(dst_base + dst_off, data + src_off, copy_n);
+                uint64_t abs_off = 0;
+                if (!tt::checked_add(fp.Offset, dst_off, &abs_off) || abs_off > staging_cap_ ||
+                    copy_n > staging_cap_ - abs_off) { copy_hr = E_INVALIDARG; break; }
+                if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
                 src_off += (size_t)row_bytes;
             }
         }
         unmap_staging(stg);
+        if (copy_hr < 0) return copy_hr;
 
         if (!reset_cmd()) return E_FAIL;
         if (!tt_probe_com_iface(cl_, 17, true)) return E_FAIL;
@@ -1391,9 +1449,11 @@ public:
 
         uint32_t mips = desc.MipLevels ? desc.MipLevels : 1u;
         uint32_t arr  = (desc.Dimension == 4 /* TEXTURE3D */) ? 1u : (desc.DepthOrArraySize ? desc.DepthOrArraySize : 1u);
-        uint32_t total_subs = mips * arr;
+        uint64_t total_subs = (uint64_t)mips * arr;
         if (first_sub >= total_subs) return E_INVALIDARG;
-        uint32_t count = total_subs - first_sub;
+        uint64_t count64 = total_subs - first_sub;
+        if (count64 == 0 || count64 > 65536u) return E_INVALIDARG;
+        uint32_t count = (uint32_t)count64;
 
         std::vector<DS_D3D12_PLACED_FOOTPRINT> fps(count);
         std::vector<UINT32> rows(count, 0);
@@ -1402,7 +1462,7 @@ public:
         auto get_fp = (void (WINAPI *)(tt::IUnknown *, const DS_D3D12_RESOURCE_DESC *, UINT32, UINT32, UINT64,
                                        DS_D3D12_PLACED_FOOTPRINT *, UINT32 *, uint64_t *, UINT64 *))com_vslot(dev_, 38);
         { tt::AppCall app; get_fp(dev_, &desc, first_sub, count, 0, fps.data(), rows.data(), rbytes.data(), &total_bytes); }
-        if (total_bytes == 0) return E_INVALIDARG;
+        if (total_bytes == 0 || total_bytes == UINT64_MAX) return E_INVALIDARG;
 
         tt::IUnknown *stg = ensure_staging(total_bytes);
         if (!stg) return E_OUTOFMEMORY;
@@ -1410,20 +1470,27 @@ public:
         if (!map_staging(stg, &mapped)) return E_FAIL;
 
         size_t src_off = 0;
-        for (uint32_t i = 0; i < count; i++) {
+        HRESULT copy_hr = S_OK;
+        for (uint32_t i = 0; i < count && copy_hr == S_OK; i++) {
+            if (rbytes[i] > SIZE_MAX) { copy_hr = E_INVALIDARG; break; }
             uint32_t depth = fps[i].Footprint.Depth ? fps[i].Footprint.Depth : 1u;
-            uint8_t *dst_base = static_cast<uint8_t *>(mapped) + fps[i].Offset;
-            for (uint32_t z = 0; z < depth; z++) {
+            for (uint32_t z = 0; z < depth && copy_hr == S_OK; z++) {
                 for (uint32_t y = 0; y < rows[i]; y++) {
-                    size_t dst_off = ((size_t)z * rows[i] + y) * fps[i].Footprint.RowPitch;
+                    uint64_t row_idx = (uint64_t)z * rows[i] + y;
+                    uint64_t dst_off = 0;
+                    if (!tt::checked_mul(row_idx, (uint64_t)fps[i].Footprint.RowPitch, &dst_off)) { copy_hr = E_INVALIDARG; break; }
                     size_t copy_n = (size_t)rbytes[i];
                     if (src_off + copy_n > size) copy_n = (src_off < size) ? (size - src_off) : 0;
-                    if (copy_n) memcpy(dst_base + dst_off, data + src_off, copy_n);
+                    uint64_t abs_off = 0;
+                    if (!tt::checked_add(fps[i].Offset, dst_off, &abs_off) || abs_off > staging_cap_ ||
+                        copy_n > staging_cap_ - abs_off) { copy_hr = E_INVALIDARG; break; }
+                    if (copy_n) memcpy(static_cast<uint8_t *>(mapped) + (size_t)abs_off, data + src_off, copy_n);
                     src_off += (size_t)rbytes[i];
                 }
             }
         }
         unmap_staging(stg);
+        if (copy_hr < 0) return copy_hr;
 
         if (!reset_cmd()) return E_FAIL;
         if (!tt_probe_com_iface(cl_, 17, true)) return E_FAIL;
@@ -1499,6 +1566,8 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
     bool closed_ = false;
     bool abort_flag_ = false;
     bool counted_ = false;
+    bool worker_started_ = false;
+    bool worker_done_ = false;
 
     pthread_mutex_t err_lock_ = PTHREAD_MUTEX_INITIALIZER;
     DSTORAGE_ERROR_RECORD err_rec_ = {};
@@ -1567,7 +1636,7 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
         return E_DS_INVALID_DESTINATION_TYPE;
     }
 
-    HRESULT execute_single_request(Cmd &c, const uint8_t *pre_read, uint32_t pre_read_len, HRESULT pre_hr)
+    HRESULT execute_single_request(Cmd &c, DsBuf *pre_buf, bool direct_mem_done, uint32_t pre_read_len, HRESULT pre_hr)
     {
         if (c.cancelled) return hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
         if (pre_hr < 0) return pre_hr;
@@ -1584,19 +1653,20 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
             return E_DS_INVALID_DESTINATION_SIZE;
 
         /* Uncompressed FILE -> MEMORY already zero-copy read directly into guest memory! */
-        if (pre_read == nullptr && src_type == DS_SOURCE_FILE && dst_type == DS_DST_MEMORY && fmt == DS_COMP_NONE)
+        if (direct_mem_done && src_type == DS_SOURCE_FILE && dst_type == DS_DST_MEMORY && fmt == DS_COMP_NONE)
             return S_OK;
 
-        const uint8_t *src_ptr = pre_read;
+        DsBuf src_owner;
+        if (pre_buf) src_owner = std::move(*pre_buf);
+        const uint8_t *src_ptr = src_owner.ptr;
         uint32_t src_sz = pre_read_len;
-        std::vector<uint8_t> mem_snap;
         if (src_type == DS_SOURCE_MEMORY) {
             src_sz = c.req.Source.Memory.Size;
             if (src_sz > 0) {
                 if (!tt_probe_read(c.req.Source.Memory.Source, src_sz)) return E_DS_ACCESS_VIOLATION;
-                mem_snap.resize(src_sz);
-                memcpy(mem_snap.data(), c.req.Source.Memory.Source, src_sz);
-                src_ptr = mem_snap.data();
+                if (!src_owner.alloc(src_sz)) return E_OUTOFMEMORY;
+                memcpy(src_owner.ptr, c.req.Source.Memory.Source, src_sz);
+                src_ptr = src_owner.ptr;
             } else {
                 src_ptr = nullptr;
             }
@@ -1608,6 +1678,9 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
         }
 
         if (fmt == DS_COMP_GDEFLATE) {
+            uint16_t nt = 0; uint32_t ts = 0, lts = 0; size_t parsed_u = 0;
+            if (!tt_gdeflate::parse_header(src_ptr, src_sz, nt, ts, lts, parsed_u) || parsed_u != usize)
+                return E_DS_DECOMPRESSION_ERROR;
             if (dst_type == DS_DST_MEMORY) {
                 if (usize > 0 && !tt_probe_write(c.req.Destination.Memory.Buffer, usize))
                     return E_DS_ACCESS_VIOLATION;
@@ -1618,24 +1691,28 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
                     return E_DS_DECOMPRESSION_ERROR;
                 return S_OK;
             }
-            std::vector<uint8_t> decomp(usize);
+            DsBuf decomp;
+            if (!decomp.alloc(usize)) return E_OUTOFMEMORY;
             size_t got = 0;
-            if (!tt_gdeflate::decompress(src_ptr, src_sz, decomp.data(), usize, &got, cpu_decomp_threads()) || got != usize)
+            if (!tt_gdeflate::decompress(src_ptr, src_sz, decomp.ptr, usize, &got, cpu_decomp_threads()) || got != usize)
                 return E_DS_DECOMPRESSION_ERROR;
-            return deliver_payload(c, decomp.data(), usize);
+            return deliver_payload(c, decomp.ptr, usize);
         }
 
         if (fmt >= DS_COMP_CUSTOM_0 && custom_q_) {
             if (dst_type == DS_DST_MEMORY) {
                 if (usize > 0 && !tt_probe_write(c.req.Destination.Memory.Buffer, usize))
                     return E_DS_ACCESS_VIOLATION;
-                return custom_q_->submit_and_wait(fmt, src_ptr, src_sz,
-                                                  c.req.Destination.Memory.Buffer, usize, &abort_flag_);
+                return custom_q_->submit_and_wait(fmt, std::move(src_owner), src_ptr, src_sz,
+                                                  nullptr, c.req.Destination.Memory.Buffer, usize, &abort_flag_);
             }
-            std::vector<uint8_t> decomp(usize);
-            HRESULT chr = custom_q_->submit_and_wait(fmt, src_ptr, src_sz, decomp.data(), usize, &abort_flag_);
+            DsBuf decomp;
+            if (!decomp.alloc(usize)) return E_OUTOFMEMORY;
+            void *dst_p = decomp.ptr;
+            HRESULT chr = custom_q_->submit_and_wait(fmt, std::move(src_owner), src_ptr, src_sz,
+                                                     &decomp, dst_p, usize, &abort_flag_);
             if (chr < 0) return chr;
-            return deliver_payload(c, decomp.data(), usize);
+            return deliver_payload(c, decomp.ptr, usize);
         }
 
         return E_INVALIDARG;
@@ -1663,8 +1740,9 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
 
             size_t i = 0;
             while (i < work.size()) {
-                /* Collect consecutive eligible FILE requests for batched io_uring read */
-                if (work[i].type == DS_CMD_REQUEST && !work[i].cancelled &&
+                /* Collect consecutive eligible FILE requests only on FILE-source queues */
+                if (desc_.SourceType == DS_SOURCE_FILE &&
+                    work[i].type == DS_CMD_REQUEST && !work[i].cancelled &&
                     (work[i].req.Options.Types & 1u) == DS_SOURCE_FILE) {
                     size_t run_end = i;
                     size_t max_batch = ring.capacity();
@@ -1676,7 +1754,7 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
 
                     size_t n = run_end - i;
                     std::vector<DsReadJob> jobs(n);
-                    std::vector<std::vector<uint8_t>> bufs(n);
+                    std::vector<DsBuf> bufs(n);
                     std::vector<bool> direct_mem(n, false);
                     std::vector<bool> acquired_fd(n, false);
                     std::vector<HRESULT> prep_hr(n, S_OK);
@@ -1713,8 +1791,11 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
                             direct_mem[k] = true;
                             target = static_cast<uint8_t *>(c.req.Destination.Memory.Buffer);
                         } else {
-                            bufs[k].resize(rsize);
-                            target = bufs[k].data();
+                            if (!bufs[k].alloc(rsize)) {
+                                prep_hr[k] = E_OUTOFMEMORY;
+                                continue;
+                            }
+                            target = bufs[k].ptr;
                         }
                         jobs[k] = { fd, c.req.Source.File.Offset, target, rsize, 0, E_DS_PENDING };
                         valid_jobs.push_back(k);
@@ -1732,8 +1813,8 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
                         Cmd &c = work[i + k];
                         if (acquired_fd[k]) c.file->release_fd();
                         HRESULT rhr = prep_hr[k] < 0 ? prep_hr[k] : jobs[k].hr;
-                        const uint8_t *ptr = direct_mem[k] ? nullptr : bufs[k].data();
-                        HRESULT hr = execute_single_request(c, ptr, c.req.Source.File.Size, rhr);
+                        HRESULT hr = execute_single_request(c, direct_mem[k] ? nullptr : &bufs[k],
+                                                            direct_mem[k], c.req.Source.File.Size, rhr);
                         if (hr < 0) {
                             if (batch_first_err == S_OK) batch_first_err = hr;
                             if (!c.cancelled) record_error(hr, c);
@@ -1751,7 +1832,7 @@ class DsQueue final : public tt::Com<DsQueue, IDStorageQueue2> {
 
                 Cmd &c = work[i++];
                 if (c.type == DS_CMD_REQUEST) {
-                    HRESULT hr = execute_single_request(c, nullptr, 0, S_OK);
+                    HRESULT hr = execute_single_request(c, nullptr, false, 0, S_OK);
                     if (hr < 0) {
                         if (batch_first_err == S_OK) batch_first_err = hr;
                         if (!c.cancelled) record_error(hr, c);
@@ -1813,8 +1894,12 @@ public:
     bool start_worker()
     {
         if (!k32().CreateThread) return false;
-        worker_thread_ = k32().CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
-        return worker_thread_ != nullptr;
+        HANDLE th = k32().CreateThread(nullptr, 0, worker_entry, this, 0, nullptr);
+        if (!th) return false;
+        tt::ScopedLock l(lock_);
+        worker_thread_ = th;
+        worker_started_ = true;
+        return true;
     }
 
     ~DsQueue()
@@ -1984,6 +2069,7 @@ public:
         std::deque<Cmd> leftover;
         HANDLE th = nullptr;
         bool dec_global = false;
+        bool cleanup_here = false;
         {
             tt::ScopedLock l(lock_);
             if (!closed_) {
@@ -1996,13 +2082,23 @@ public:
             }
             th = worker_thread_;
             worker_thread_ = nullptr;
+            if (!th) {
+                if (worker_started_) {
+                    while (!worker_done_) pthread_cond_wait(&cv_, &lock_);
+                } else if (dec_global) {
+                    cleanup_here = true;
+                }
+            }
         }
         for (auto &c : leftover) release_cmd_refs(c);
         if (th) {
             if (k32().WaitForSingleObject) k32().WaitForSingleObject(th, INFINITE);
             if (k32().CloseHandle) k32().CloseHandle(th);
+            tt::ScopedLock l(lock_);
+            worker_done_ = true;
+            pthread_cond_broadcast(&cv_);
         }
-        uploader_.cleanup();
+        if (cleanup_here) uploader_.cleanup();
         if (dec_global) {
             tt::ScopedLock gl(gstate().lock);
             if (gstate().active_queues > 0) gstate().active_queues--;
@@ -2011,7 +2107,12 @@ public:
 
     HANDLE WINAPI GetErrorEvent() override
     {
-        return err_ev_handle_;
+        if (!err_ev_handle_) return nullptr;
+        HANDLE dup = nullptr;
+        if (tt_duplicate_handle_internal((HANDLE)(INT_PTR)-1, err_ev_handle_, (HANDLE)(INT_PTR)-1,
+                                         &dup, 0, FALSE, 2u /* DUPLICATE_SAME_ACCESS */))
+            return dup;
+        return nullptr;
     }
 
     void WINAPI RetrieveErrorRecord(DSTORAGE_ERROR_RECORD *record) override

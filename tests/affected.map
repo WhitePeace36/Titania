@@ -8480,3 +8480,6 @@ tests/test_p5b2_cups_devchange_1440.c ^test_p5b2_cups_devchange_1440\b
 src/dstorage.cpp               ^(test_p6c_dstorage_1440|redist dstorage)\b
 src/util/gdeflate.h            ^test_p6c_dstorage_1440\b
 tests/test_p6c_dstorage_1440.c ^test_p6c_dstorage_1440\b
+src/dstorage.cpp               ^(test_p6c_dstorage_1440(_pread)?|redist dstorage)\b
+src/util/gdeflate.h            ^test_p6c_dstorage_1440(_pread)?\b
+tests/test_p6c_dstorage_1440.c ^test_p6c_dstorage_1440(_pread)?\b

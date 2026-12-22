@@ -18,6 +18,7 @@
 #define DS_SOURCE_MEMORY 1ULL
 #define DS_DST_MEMORY    0
 #define DS_DST_BUFFER    1
+#define DS_DST_TEXTURE   2
 #define DS_COMP_NONE     0
 #define DS_COMP_GDEFLATE 1
 #define DS_COMP_CUSTOM_0 0x80
@@ -190,7 +191,7 @@ DEFINE_GUID(IID_IDStorageQueue1, 0xdd2f482c, 0x5eff, 0x41e8, 0x9c, 0x9e, 0xd2, 0
 DEFINE_GUID(IID_IDStorageQueue2, 0xb1c9d643, 0x3a49, 0x44a2, 0xb4, 0x6f, 0x65, 0x36, 0x49, 0x47, 0x0d, 0x18);
 DEFINE_GUID(IID_IDStorageStatusArray, 0x82397587, 0x7cd5, 0x453b, 0xa0, 0x2e, 0x31, 0x37, 0x9b, 0xd6, 0x46, 0x56);
 DEFINE_GUID(IID_IDStorageCompressionCodec, 0x84ef5121, 0x9b43, 0x4d03, 0xb5, 0xc1, 0xcc, 0x34, 0x60, 0x6b, 0x26, 0x2d);
-DEFINE_GUID(IID_IDStorageCustomDecompressionQueue, 0x97179b2f, 0x2c21, 0x49ca, 0x82, 0x91, 0x4e, 0x16, 0x6c, 0x1a, 0x22, 0x2e);
+DEFINE_GUID(IID_IDStorageCustomDecompressionQueue, 0x97179b2f, 0x2c21, 0x49ca, 0x82, 0x91, 0x4e, 0x1b, 0xf4, 0xa1, 0x60, 0xdf);
 DEFINE_GUID(IID_IDStorageCustomDecompressionQueue1, 0x0d47c6c9, 0xe61a, 0x4706, 0x93, 0xb4, 0x68, 0xbf, 0xe3, 0xf4, 0xaa, 0x4a);
 DEFINE_GUID(IID_BOGUS, 0x11111111, 0x2222, 0x3333, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb);
 
@@ -331,6 +332,14 @@ static HRESULT WINAPI md_create_res(MockDev *t, const void *hp, INT32 hf, const 
     return S_OK;
 }
 static HRESULT WINAPI md_create_fence(MockDev *t, UINT64 v, INT32 f, REFIID r, void **p) { (void)t; (void)v; (void)f; (void)r; mf_addref(&g_dev_fence); *p = &g_dev_fence; return S_OK; }
+static void    WINAPI md_get_fp_invalid(MockDev *t, const void *rd, UINT32 first, UINT32 num, UINT64 base,
+                                        void *fp, UINT32 *rows, UINT64 *rbytes, UINT64 *total)
+{
+    (void)t; (void)rd; (void)first; (void)num; (void)base; (void)fp;
+    if (rows) *rows = 1;
+    if (rbytes) *rbytes = 64;
+    if (total) *total = UINT64_MAX;
+}
 static const void *const mock_dev_vtbl[40] = {
     (void *)ms_qi, (void *)ms_addref, (void *)ms_release,
     (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok,
@@ -338,8 +347,15 @@ static const void *const mock_dev_vtbl[40] = {
     (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok,
     (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok,
     (void *)md_create_res, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok,
-    (void *)ms_ok, (void *)ms_ok, (void *)md_create_fence, (void *)ms_ok, (void *)ms_ok, (void *)ms_ok
+    (void *)ms_ok, (void *)ms_ok, (void *)md_create_fence, (void *)ms_ok, (void *)md_get_fp_invalid, (void *)ms_ok
 };
+
+static DWORD WINAPI close_queue_thread(void *arg)
+{
+    IDStorageQueue2 *q = (IDStorageQueue2 *)arg;
+    q->lpVtbl->Close(q);
+    return 0;
+}
 
 /* ---- Custom Decompression Worker Thread ---- */
 
@@ -531,6 +547,14 @@ int main(void)
         ok(codec->lpVtbl->DecompressBuffer(codec, bad_ptr, 64, dec, 64, &out_n) == E_POINTER, "DecompressBuffer bad src");
         ok(codec->lpVtbl->DecompressBuffer(codec, comp, c64, bad_ptr, 64, &out_n) == E_POINTER, "DecompressBuffer bad dst");
 
+        /* Review #7: CompressBufferBound overflow / >65535 tiles guard (x64 & i386) */
+        if (sizeof(size_t) == 4) {
+            ok(codec->lpVtbl->CompressBufferBound(codec, (size_t)0xFFFF8000u) == 0, "i386 wrap bound 0xFFFF8000");
+            ok(codec->lpVtbl->CompressBufferBound(codec, (size_t)0xFFFFFFFFu) == 0, "i386 wrap bound 0xFFFFFFFF");
+        } else {
+            ok(codec->lpVtbl->CompressBufferBound(codec, (size_t)65536u * 65536u) == 0, "x64 >65535 tiles bound");
+        }
+
         free(raw); free(dec); free(comp);
         codec->lpVtbl->Release(codec);
     }
@@ -710,16 +734,77 @@ int main(void)
         q->lpVtbl->Submit(q);
         ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "eof batch timeout");
         ok(st->lpVtbl->GetHResult(st, 3) == E_DS_END_OF_FILE, "eof status=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 3));
-        ok(WaitForSingleObject(q->lpVtbl->GetErrorEvent(q), 5000) == WAIT_OBJECT_0, "error event not signaled");
+        /* Review #6: GetErrorEvent returns a caller-closable duplicate handle */
+        HANDLE eev1 = q->lpVtbl->GetErrorEvent(q);
+        ok(eev1 != NULL && WaitForSingleObject(eev1, 5000) == WAIT_OBJECT_0, "error event 1 not signaled");
+        CloseHandle(eev1);
+        HANDLE eev2 = q->lpVtbl->GetErrorEvent(q);
+        ok(eev2 != NULL && WaitForSingleObject(eev2, 5000) == WAIT_OBJECT_0, "error event 2 broken after CloseHandle(eev1)");
         memset(&er, 0, sizeof er);
         q->lpVtbl->RetrieveErrorRecord(q, &er);
         ok(er.FailureCount == 1 && er.FirstFailure.HResult == E_DS_END_OF_FILE && er.FirstFailure.CommandType == DS_CMD_REQUEST,
            "error record count=%u hr=%#lx cmd=%d", er.FailureCount, (unsigned long)er.FirstFailure.HResult, er.FirstFailure.CommandType);
         ok(!strcmp(er.FirstFailure.Request.RequestName, "eof_req") && wcsstr(er.FirstFailure.Request.Filename, L"p6c_ds_data.bin") != NULL
            && er.FirstFailure.Request.Request.Source.File.Offset == FSIZE - 64, "error record metadata mismatch");
-        ok(WaitForSingleObject(q->lpVtbl->GetErrorEvent(q), 0) == WAIT_TIMEOUT, "error event not reset after RetrieveErrorRecord");
+        ok(WaitForSingleObject(eev2, 0) == WAIT_TIMEOUT, "error event not reset after RetrieveErrorRecord");
+        CloseHandle(eev2);
         q->lpVtbl->RetrieveErrorRecord(q, &er);
         ok(er.FailureCount == 0, "second RetrieveErrorRecord not zeroed");
+    }
+
+    /* Review #2c: Offset == -1ULL and > INT64_MAX must fail with E_DS_END_OF_FILE without reading byte 0 */
+    {
+        uint8_t zbuf[64];
+        memset(zbuf, 0, sizeof zbuf);
+        DS_REQUEST r;
+        memset(&r, 0, sizeof r);
+        r.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_MEMORY);
+        r.Source.File.Source = file;
+        r.Source.File.Offset = ~0ULL;
+        r.Source.File.Size = sizeof zbuf;
+        r.Destination.Memory.Buffer = zbuf;
+        r.Destination.Memory.Size = sizeof zbuf;
+        r.UncompressedSize = sizeof zbuf;
+        q->lpVtbl->EnqueueRequest(q, &r);
+        q->lpVtbl->EnqueueStatus(q, st, 7);
+        ResetEvent(ev);
+        q->lpVtbl->EnqueueSetEvent(q, ev);
+        q->lpVtbl->Submit(q);
+        ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "off=-1 timeout");
+        ok(st->lpVtbl->GetHResult(st, 7) == E_DS_END_OF_FILE, "off=-1 hr=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 7));
+        int untouched = 1;
+        for (size_t k = 0; k < sizeof zbuf; k++) if (zbuf[k] != 0) untouched = 0;
+        ok(untouched, "off=-1ULL read into destination!");
+        q->lpVtbl->RetrieveErrorRecord(q, &er);
+    }
+
+    /* Review #8: FILE request on MEMORY-source queue must fail with E_DS_INVALID_SOURCE_TYPE without touching dst */
+    {
+        DS_QUEUE_DESC mqd = { DS_SOURCE_MEMORY, 128, DS_PRIO_NORMAL, "memq", NULL };
+        IDStorageQueue2 *mq = NULL;
+        ok(factory->lpVtbl->CreateQueue(factory, &mqd, &IID_IDStorageQueue2, (void **)&mq) == S_OK && mq != NULL, "CreateQueue(MEMORY)");
+        uint8_t mbuf[64];
+        memset(mbuf, 0, sizeof mbuf);
+        DS_REQUEST r;
+        memset(&r, 0, sizeof r);
+        r.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_MEMORY);
+        r.Source.File.Source = file;
+        r.Source.File.Offset = 0;
+        r.Source.File.Size = sizeof mbuf;
+        r.Destination.Memory.Buffer = mbuf;
+        r.Destination.Memory.Size = sizeof mbuf;
+        r.UncompressedSize = sizeof mbuf;
+        mq->lpVtbl->EnqueueRequest(mq, &r);
+        mq->lpVtbl->EnqueueStatus(mq, st, 7);
+        ResetEvent(ev);
+        mq->lpVtbl->EnqueueSetEvent(mq, ev);
+        mq->lpVtbl->Submit(mq);
+        ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "memq wrong src timeout");
+        ok(st->lpVtbl->GetHResult(st, 7) == E_DS_INVALID_SOURCE_TYPE, "memq FILE req hr=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 7));
+        int untouched = 1;
+        for (size_t k = 0; k < sizeof mbuf; k++) if (mbuf[k] != 0) untouched = 0;
+        ok(untouched, "memq FILE req overwrote guest memory!");
+        mq->lpVtbl->Close(mq); mq->lpVtbl->Release(mq);
     }
 
     /* Bad guest memory destination pointer fails cleanly without crashing */
@@ -743,8 +828,11 @@ int main(void)
         q->lpVtbl->RetrieveErrorRecord(q, &er);
     }
 
-    /* 10. IDStorageCustomDecompressionQueue1 round-trip (custom XOR format 0x80) */
-    IDStorageCustomDecompressionQueue1 *cq1 = NULL;
+    /* 10. IDStorageCustomDecompressionQueue (v0 IID!) & IDStorageCustomDecompressionQueue1 round-trip */
+    IDStorageCustomDecompressionQueue1 *cq0 = NULL, *cq1 = NULL;
+    ok(factory->lpVtbl->QueryInterface(factory, &IID_IDStorageCustomDecompressionQueue, (void **)&cq0) == S_OK && cq0 != NULL,
+       "QI IDStorageCustomDecompressionQueue (v0 IID)");
+    if (cq0) cq0->lpVtbl->Release(cq0);
     ok(factory->lpVtbl->QueryInterface(factory, &IID_IDStorageCustomDecompressionQueue1, (void **)&cq1) == S_OK && cq1 != NULL,
        "QI IDStorageCustomDecompressionQueue1");
     if (cq1) {
@@ -817,7 +905,80 @@ int main(void)
         ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "mock D3D12 buffer upload timeout");
         ok(st->lpVtbl->GetHResult(st, 6) == S_OK && !memcmp(target->buf, fdata + 4096, 4096),
            "mock D3D12 buffer upload hr=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 6));
-        gq->lpVtbl->Close(gq); gq->lpVtbl->Release(gq);
+
+        /* Review #9a: huge UncompressedSize with invalid GDeflate payload fails cleanly before allocating */
+        memset(&r, 0, sizeof r);
+        r.Options.CompressionFormat = DS_COMP_GDEFLATE;
+        r.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_BUFFER);
+        r.Source.File.Source = file;
+        r.Source.File.Offset = 0;
+        r.Source.File.Size = 32;
+        r.Destination.Buffer.Resource = target;
+        r.Destination.Buffer.Size = 0x7FFFFFFFu;
+        r.UncompressedSize = 0x7FFFFFFFu;
+        gq->lpVtbl->EnqueueRequest(gq, &r);
+        gq->lpVtbl->EnqueueStatus(gq, st, 7);
+        ResetEvent(ev);
+        gq->lpVtbl->EnqueueSetEvent(gq, ev);
+        gq->lpVtbl->Submit(gq);
+        ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "huge gdeflate reject timeout");
+        ok(st->lpVtbl->GetHResult(st, 7) == E_DS_DECOMPRESSION_ERROR, "huge gdeflate hr=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 7));
+
+        /* Review #9b: TEXTURE_REGION where GetCopyableFootprints returns UINT64_MAX fails cleanly */
+        memset(&r, 0, sizeof r);
+        r.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_TEXTURE);
+        r.Source.File.Source = file;
+        r.Source.File.Offset = 0;
+        r.Source.File.Size = 64;
+        r.Destination.Texture.Resource = target;
+        r.Destination.Texture.SubresourceIndex = 0;
+        r.Destination.Texture.Region.right = 4;
+        r.Destination.Texture.Region.bottom = 4;
+        r.Destination.Texture.Region.back = 1;
+        r.UncompressedSize = 64;
+        gq->lpVtbl->EnqueueRequest(gq, &r);
+        gq->lpVtbl->EnqueueStatus(gq, st, 7);
+        ResetEvent(ev);
+        gq->lpVtbl->EnqueueSetEvent(gq, ev);
+        gq->lpVtbl->Submit(gq);
+        ok(WaitForSingleObject(ev, 10000) == WAIT_OBJECT_0, "UINT64_MAX footprint timeout");
+        ok(st->lpVtbl->GetHResult(st, 7) == E_INVALIDARG, "UINT64_MAX footprint hr=%#lx", (unsigned long)st->lpVtbl->GetHResult(st, 7));
+
+        /* Review #4: Close() while guest thread holds dequeued custom-decompression SrcBuffer/DstBuffer (no UAF) */
+        IDStorageCustomDecompressionQueue1 *cq_abort = NULL;
+        ok(factory->lpVtbl->QueryInterface(factory, &IID_IDStorageCustomDecompressionQueue1, (void **)&cq_abort) == S_OK, "QI cq_abort");
+        HANDLE cev = cq_abort->lpVtbl->GetEvent(cq_abort);
+        memset(&r, 0, sizeof r);
+        r.Options.CompressionFormat = DS_COMP_CUSTOM_0;
+        r.Options.Types = DS_TYPES(DS_SOURCE_FILE, DS_DST_BUFFER);
+        r.Source.File.Source = file;
+        r.Source.File.Offset = 0;
+        r.Source.File.Size = 4096;
+        r.Destination.Buffer.Resource = target;
+        r.Destination.Buffer.Size = 4096;
+        r.UncompressedSize = 4096;
+        gq->lpVtbl->EnqueueRequest(gq, &r);
+        gq->lpVtbl->Submit(gq);
+        ok(WaitForSingleObject(cev, 5000) == WAIT_OBJECT_0, "abort custom event not signaled");
+        DS_CUSTOM_REQ areq; UINT32 an = 0;
+        ok(cq_abort->lpVtbl->GetRequests1(cq_abort, DS_GET_REQ_SELECT_CUSTOM, 1, &areq, &an) == S_OK && an == 1, "dequeue abort custom req");
+        /* Review #5: concurrent Close() from two threads while custom decompression is still held by guest */
+        HANDLE cth2 = CreateThread(NULL, 0, close_queue_thread, gq, 0, NULL);
+        gq->lpVtbl->Close(gq);
+        WaitForSingleObject(cth2, 5000);
+        CloseHandle(cth2);
+        /* Access SrcBuffer and DstBuffer AFTER Close() returned, then report completion */
+        uint32_t sum = 0;
+        const uint8_t *sp = (const uint8_t *)areq.SrcBuffer;
+        uint8_t *dp = (uint8_t *)areq.DstBuffer;
+        for (UINT64 k = 0; k < areq.SrcSize; k++) { sum += sp[k]; dp[k] = sp[k]; }
+        ok(sum > 0, "custom abort SrcBuffer unexpectedly zero");
+        DS_CUSTOM_RES ares = { areq.Id, S_OK };
+        ok(cq_abort->lpVtbl->SetRequestResults(cq_abort, 1, &ares) == S_OK, "SetRequestResults after Close");
+        CloseHandle(cev);
+        cq_abort->lpVtbl->Release(cq_abort);
+
+        gq->lpVtbl->Release(gq);
         ok(mdev.refs == 1, "MockDev ref leak: %ld", mdev.refs);
         ok(target->refs == 1, "MockRes ref leak: %ld", target->refs);
         mr_release(target);
