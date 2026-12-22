@@ -6383,14 +6383,50 @@ static WINAPI HRESULT tt_AssocElemCreateForKey(const GUID *clsid, const WCHAR *p
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!clsid || !pszKey || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!clsid || !pszKey || !riid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(pszKey, 32768, &n) || n >= 32768) return E_INVALIDARG;
+    return tt_assoc_create_inited(0, pszKey, nullptr, *riid, ppv);
+}
+namespace shell_ext_com {
+struct ISF2_se : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(HWND, void *, WCHAR *, ULONG *, void **, ULONG *) = 0;
+    virtual HRESULT WINAPI EnumObjects(HWND, DWORD, void **) = 0;
+    virtual HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CompareIDs(LPARAM, const void *, const void *) = 0;
+    virtual HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI GetAttributesOf(UINT, const void **, ULONG *) = 0;
+    virtual HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void **, const GUID &, UINT *, void **) = 0;
+    virtual HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) = 0;
+    virtual HRESULT WINAPI SetNameOf(HWND, const void *, const WCHAR *, DWORD, void **) = 0;
+    virtual HRESULT WINAPI GetDefaultSearchGUID(GUID *) = 0;
+    virtual HRESULT WINAPI EnumSearches(void **) = 0;
+    virtual HRESULT WINAPI GetDefaultColumn(DWORD, ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetDefaultColumnState(UINT, DWORD *) = 0;
+    virtual HRESULT WINAPI GetDetailsEx(const void *, const void *, void *) = 0;
+};
 }
 static WINAPI HRESULT tt_AssocGetDetailsOfPropKey(void *psf, const void *pidl, const void *pkey, void *pv, BOOL *pfFoundPropKey)
 {
-    if (pfFoundPropKey && tt_mem_writable(pfFoundPropKey, sizeof(BOOL))) *pfFoundPropKey = FALSE;
-    if (!psf || !pidl || !pkey || !pv) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (pfFoundPropKey) {
+        if (!tt_mem_writable(pfFoundPropKey, sizeof(BOOL))) return E_POINTER;
+        *pfFoundPropKey = FALSE;
+    }
+    if (!psf || !pidl || !pkey || !pv || !tt_probe_com_iface(psf, 3, true)) return E_INVALIDARG;
+    if (!tt_mem_readable(pkey, 20) || !tt_mem_writable(pv, TT_64 ? 24 : 16)) return E_INVALIDARG;
+    static constexpr GUID kIID_IShellFolder2 = { 0x93f2f68c, 0x1d1b, 0x11d3, { 0xa3, 0x0e, 0x00, 0xc0, 0x4f, 0x79, 0xab, 0xd1 } };
+    shell_ext_com::ISF2_se *sf2 = nullptr;
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = ((tt::IUnknown *)psf)->QueryInterface(kIID_IShellFolder2, (void **)&sf2); }
+    if (hr < 0 || !sf2) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(sf2, 18, true)) {
+        if (tt_probe_com_iface(sf2, 3, true)) { tt::AppCall app; sf2->Release(); }
+        return E_INVALIDARG;
+    }
+    { tt::AppCall app; hr = sf2->GetDetailsEx(pidl, pkey, pv); sf2->Release(); }
+    if (hr >= 0 && pfFoundPropKey) *pfFoundPropKey = TRUE;
+    return hr;
 }
 static WINAPI void tt_SHChangeNotifyRegisterThread(DWORD status) { (void)status; }
 static WINAPI BOOL tt_SHChangeNotifySuspendResume(BOOL bSuspend, const void *pidl, BOOL bRecursive, DWORD dwReserved)
@@ -6414,12 +6450,82 @@ static WINAPI HRESULT tt_SHEnableServiceObject(const GUID *clsid, BOOL fEnable)
     (void)fEnable;
     return (clsid && tt_mem_readable(clsid, sizeof(GUID))) ? S_OK : E_INVALIDARG;
 }
+namespace shell_ext_com {
+struct EmptyShellEnum final : tt::IUnknown {
+    LONG refs = 1;
+    GUID iid_;
+    explicit EmptyShellEnum(const GUID &g) : iid_(g) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *g = tt_refiid_ptr(riid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        static constexpr GUID kIUnk = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        if (*g == kIUnk || *g == iid_) { AddRef(); *ppv = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    virtual HRESULT WINAPI Next(ULONG celt, void **rgelt, ULONG *fetched)
+    {
+        if (celt > 1 && !fetched) return E_INVALIDARG;
+        if (fetched) { if (!tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER; *fetched = 0; }
+        if (celt && (!rgelt || !tt_mem_writable(rgelt, sizeof(void *) * celt))) return E_POINTER;
+        return celt == 0 ? S_OK : S_FALSE;
+    }
+    virtual HRESULT WINAPI Skip(ULONG celt) { return celt == 0 ? S_OK : S_FALSE; }
+    virtual HRESULT WINAPI Reset() { return S_OK; }
+    virtual HRESULT WINAPI Clone(void **pp)
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
+        *pp = new (std::nothrow) EmptyShellEnum(iid_);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
+};
+struct ThreadUndoManager final : tt::IUnknown {
+    LONG refs = 1;
+    BOOL enabled = TRUE;
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *g = tt_refiid_ptr(riid);
+        if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
+        static constexpr GUID kIUnk = { 0, 0, 0, { 0xc0, 0, 0, 0, 0, 0, 0, 0x46 } };
+        static constexpr GUID kIOleUndoMgr = { 0xd001f200, 0xef97, 0x11ce, { 0x9b, 0xc9, 0x00, 0xaa, 0x00, 0x60, 0x8e, 0x01 } };
+        if (*g == kIUnk || *g == kIOleUndoMgr) { AddRef(); *ppv = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    virtual HRESULT WINAPI Open(void *) { return S_OK; }
+    virtual HRESULT WINAPI Close(void *, BOOL) { return S_OK; }
+    virtual HRESULT WINAPI Add(void *) { return S_OK; }
+    virtual HRESULT WINAPI GetOpenParentState(DWORD *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = 0; return S_FALSE; }
+    virtual HRESULT WINAPI DiscardFrom(void *) { return S_OK; }
+    virtual HRESULT WINAPI UndoTo(void *) { return S_OK; }
+    virtual HRESULT WINAPI RedoTo(void *) { return S_OK; }
+    virtual HRESULT WINAPI EnumUndoable(void **pp) {
+        if (!pp || !tt_mem_writable(pp, sizeof *pp)) return E_POINTER;
+        static constexpr GUID kIID_Enum = { 0xb3e7c340, 0xef97, 0x11ce, { 0x9b, 0xc9, 0x00, 0xaa, 0x00, 0x60, 0x8e, 0x01 } };
+        *pp = new (std::nothrow) EmptyShellEnum(kIID_Enum);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
+    virtual HRESULT WINAPI EnumRedoable(void **pp) { return EnumUndoable(pp); }
+    virtual HRESULT WINAPI GetLastUndoDescription(WCHAR **p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = nullptr; return E_FAIL; }
+    virtual HRESULT WINAPI GetLastRedoDescription(WCHAR **p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = nullptr; return E_FAIL; }
+    virtual HRESULT WINAPI Enable(BOOL e) { enabled = e ? TRUE : FALSE; return S_OK; }
+};
+}
 static WINAPI HRESULT tt_SHCreateCategoryEnum(const void *, DWORD, const GUID *riid, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    GUID g{}; memcpy(&g, riid, sizeof g);
+    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(g);
+    return *ppv ? S_OK : E_OUTOFMEMORY;
 }
 
 /* ---- PifMgr_* (opaque monotonic handle table, zero raw-pointer UAF) ---- */
@@ -6656,9 +6762,38 @@ static WINAPI BOOL tt_SHELL32_CMountPoint_WantAutorunUIGetReady(const WCHAR *) {
 /* ---- CPL (3) ---- */
 static WINAPI HRESULT tt_SHELL32_CPL_CategoryIdArrayFromVariant(const void *pvar, int *pArr, UINT cMax, UINT *pcOut)
 {
-    (void)pvar; (void)pArr; (void)cMax;
-    if (pcOut && tt_mem_writable(pcOut, sizeof(UINT))) *pcOut = 0;
-    return E_NOTIMPL;
+    if (pcOut && !tt_mem_writable(pcOut, sizeof(UINT))) return E_POINTER;
+    if (pcOut) *pcOut = 0;
+    if (!pvar || !tt_mem_readable(pvar, TT_64 ? 24 : 16)) return E_INVALIDARG;
+    if (cMax && (!pArr || !tt_mem_writable(pArr, sizeof(int) * cMax))) return E_INVALIDARG;
+    USHORT vt = 0;
+    memcpy(&vt, pvar, sizeof vt);
+    UINT count = 0;
+    if (vt == 3 /* VT_I4 */ || vt == 19 /* VT_UI4 */ || vt == 22 /* VT_INT */ || vt == 2 /* VT_I2 */) {
+        int val = 0;
+        if (vt == 2) { int16_t s = 0; memcpy(&s, (const char *)pvar + 8, sizeof s); val = s; }
+        else memcpy(&val, (const char *)pvar + 8, sizeof val);
+        if (cMax > 0) pArr[count++] = val;
+    } else if (vt == 8 /* VT_BSTR */) {
+        const WCHAR *s = nullptr;
+        memcpy(&s, (const char *)pvar + 8, sizeof s);
+        if (s && tt_mem_readable(s, sizeof(WCHAR))) {
+            size_t i = 0;
+            while (count < cMax && i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i]) {
+                while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && (s[i] == ' ' || s[i] == ',' || s[i] == ';')) i++;
+                if (i >= 1024 || !tt_mem_readable(s + i, sizeof(WCHAR)) || !s[i]) break;
+                int sign = 1, v = 0; bool any = false;
+                if (s[i] == '-') { sign = -1; i++; }
+                while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] >= '0' && s[i] <= '9') {
+                    v = v * 10 + (s[i] - '0'); any = true; i++;
+                }
+                if (any) pArr[count++] = sign * v;
+                else { while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] && s[i] != ',' && s[i] != ';') i++; }
+            }
+        }
+    }
+    if (pcOut) *pcOut = count;
+    return S_OK;
 }
 static WINAPI BOOL tt_SHELL32_CPL_IsLegacyCanonicalNameListedUnderKey(const WCHAR *, const WCHAR *) { return FALSE; }
 static WINAPI HRESULT tt_SHELL32_CPL_ModifyWowDisplayName(WCHAR *pszName, UINT cch)
@@ -6738,12 +6873,16 @@ static WINAPI HRESULT tt_SHELL32_CreateSharePointView(void *, const GUID *riid, 
 static WINAPI HRESULT tt_SHELL32_Create_IEnumUICommand(tt::IUnknown *, const void *, UINT, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr; return E_NOTIMPL;
+    static constexpr GUID kIID_EnumUICmd = { 0x869447da, 0x9f84, 0x4e2a, { 0xb9, 0x2d, 0x00, 0x64, 0x2d, 0xc8, 0xa9, 0x11 } };
+    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUICmd);
+    return *ppv ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_SHELL32_EnumCommonTasks(tt::IUnknown *, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr; return E_NOTIMPL;
+    static constexpr GUID kIID_EnumUIElem = { 0x869447da, 0x9f84, 0x4e2a, { 0xb9, 0x2d, 0x00, 0x64, 0x2d, 0xc8, 0xa9, 0x11 } };
+    *ppv = new (std::nothrow) shell_ext_com::EmptyShellEnum(kIID_EnumUIElem);
+    return *ppv ? S_OK : E_OUTOFMEMORY;
 }
 static WINAPI HRESULT tt_SHELL32_GetCommandProviderForFolderType(const GUID *ftid, const GUID *riid, void **ppv)
 {
@@ -6756,13 +6895,11 @@ static WINAPI BOOL tt_SHELL32_IsGetKeyboardLayoutPresent(void) { return TRUE; }
 static WINAPI BOOL tt_SHELL32_IsSystemUpgradeInProgress(void) { return FALSE; }
 static WINAPI HRESULT tt_SHELL32_LegacyEnumSpecialTasksByType(DWORD, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr; return E_NOTIMPL;
+    return tt_SHELL32_EnumCommonTasks(nullptr, ppv);
 }
 static WINAPI HRESULT tt_SHELL32_LegacyEnumTasks(tt::IUnknown *, const GUID *, void **ppv)
 {
-    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr; return E_NOTIMPL;
+    return tt_SHELL32_EnumCommonTasks(nullptr, ppv);
 }
 static WINAPI HRESULT tt_SHELL32_Printers_CreateBindInfo(const WCHAR *, DWORD, void **ppv)
 {
@@ -6773,19 +6910,27 @@ static WINAPI HRESULT tt_SHELL32_SHCreateByValueOperationInterrupt(const void *,
 {
     return tt_SHELL32_CreateConfirmationInterrupt(nullptr, riid, ppv);
 }
-static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD flags, const GUID *riid, void **ppv)
+static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD, const GUID *riid, void **ppv)
 {
-    (void)flags;
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (!clsid || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!clsid || !riid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    auto cci = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
+    return cci ? cci(clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, riid, ppv) : E_FAIL;
 }
 static WINAPI HRESULT tt_SHELL32_SHGetThreadUndoManager(void **ppv, BOOL fCreate)
 {
-    (void)fCreate;
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
-    *ppv = nullptr; return E_NOTIMPL;
+    *ppv = nullptr;
+    static __thread shell_ext_com::ThreadUndoManager *tls_undo = nullptr;
+    if (!tls_undo) {
+        if (!fCreate) return E_FAIL;
+        tls_undo = new (std::nothrow) shell_ext_com::ThreadUndoManager();
+        if (!tls_undo) return E_OUTOFMEMORY;
+    }
+    tls_undo->AddRef();
+    *ppv = tls_undo;
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_SHUICommandFromGUID(const GUID *guid, const GUID *riid, void **ppv)
 {
@@ -6891,8 +7036,8 @@ static WINAPI HRESULT tt_oleacc_DllRegisterServer() { return S_OK; }
 static WINAPI HRESULT tt_oleacc_DllUnregisterServer() { return S_OK; }
 static WINAPI HRESULT tt_AccessibleObjectFromWindowTimeout(HWND hwnd, DWORD dwId, const GUID *riid, void **ppv, DWORD timeout, DWORD flags)
 {
-    (void)hwnd; (void)dwId; (void)riid; (void)ppv; (void)timeout; (void)flags;
-    return E_NOTIMPL;
+    (void)timeout; (void)flags;
+    return tt_AccessibleObjectFromWindow(hwnd, dwId, riid, ppv);
 }
 static WINAPI HRESULT tt_PropMgrClient_LookupProp(void *a1, void *a2, DWORD a3, void *a4, void *a5, void *a6, void *a7)
 {

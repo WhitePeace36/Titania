@@ -5877,6 +5877,7 @@ public:
 class InternetSession final : public IInternetSession_ {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<NsEntry> ns_, mime_;
+    std::unordered_map<DWORD, std::vector<uint8_t>> opts_;
 public:
     bool find_namespace(const std::string &scheme_lo, tt::IUnknown **cf_out, GUID *clsid_out)
     {
@@ -6019,8 +6020,49 @@ public:
         *ppOInetProt = static_cast<IInternetProtocol_um *>(bp);
         return S_OK;
     }
-    HRESULT WINAPI SetSessionOption(DWORD, void *, DWORD, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetSessionOption(DWORD, void *, DWORD *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetSessionOption(DWORD dwOption, void *pBuffer, DWORD dwBufferLength, DWORD dwReserved) override
+    {
+        if (dwReserved != 0) return E_INVALIDARG_;
+        if (dwOption == URLMON_OPTION_USERAGENT_ || dwOption == URLMON_OPTION_USERAGENT_REFRESH_ ||
+            dwOption == URLMON_OPTION_URL_ENCODING_) {
+            auto fn = (HRESULT (WINAPI *)(DWORD, void *, DWORD, DWORD))tt_builtin_lookup("urlmon", "UrlMkSetSessionOption");
+            return fn ? fn(dwOption, pBuffer, dwBufferLength, dwReserved) : E_FAIL_;
+        }
+        if (dwBufferLength > 65536u) return E_INVALIDARG_;
+        if (dwBufferLength > 0 && (!pBuffer || !tt_mem_readable(pBuffer, dwBufferLength))) return E_INVALIDARG_;
+        std::vector<uint8_t> bytes(dwBufferLength);
+        if (dwBufferLength > 0) memcpy(bytes.data(), pBuffer, dwBufferLength);
+        pthread_mutex_lock(&lock_);
+        opts_[dwOption] = std::move(bytes);
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetSessionOption(DWORD dwOption, void *pBuffer, DWORD *pdwBufferLength, DWORD dwReserved) override
+    {
+        if (dwReserved != 0 || !pdwBufferLength) return E_INVALIDARG_;
+        if (!tt_mem_writable(pdwBufferLength, sizeof(DWORD))) return E_POINTER;
+        DWORD cap = 0;
+        memcpy(&cap, pdwBufferLength, sizeof cap);
+        if (dwOption == URLMON_OPTION_USERAGENT_ || dwOption == URLMON_OPTION_URL_ENCODING_) {
+            auto fn = (HRESULT (WINAPI *)(DWORD, void *, DWORD, DWORD *, DWORD))tt_builtin_lookup("urlmon", "UrlMkGetSessionOption");
+            return fn ? fn(dwOption, pBuffer, cap, pdwBufferLength, dwReserved) : E_FAIL_;
+        }
+        std::vector<uint8_t> bytes;
+        bool found = false;
+        pthread_mutex_lock(&lock_);
+        auto it = opts_.find(dwOption);
+        if (it != opts_.end()) { bytes = it->second; found = true; }
+        pthread_mutex_unlock(&lock_);
+        if (!found) return E_INVALIDARG_;
+        DWORD need = (DWORD)bytes.size();
+        memcpy(pdwBufferLength, &need, sizeof need);
+        if (!pBuffer || cap < need) return E_OUTOFMEMORY_;
+        if (need > 0) {
+            if (!tt_mem_writable(pBuffer, need)) return E_POINTER;
+            memcpy(pBuffer, bytes.data(), need);
+        }
+        return S_OK;
+    }
 };
 
 static bool session_find_namespace(InternetSession &sess, const std::string &scheme_lo,
@@ -11641,16 +11683,30 @@ static WINAPI HRESULT tt_HlinkNavigateMoniker(tt::IUnknown *pUnk, ttcom::IMonike
     return tt_HlinkSimpleNavigateToMoniker(pmkTarget, nullptr, nullptr, pUnk, nullptr, nullptr, 0, 0);
 }
 
+static HRESULT hlink_nav_dir(tt::IUnknown *pUnk, DWORD hlnf)
+{
+    if (!pUnk || !tt_probe_com_iface(pUnk, 3, true)) return E_INVALIDARG_;
+    IHlinkFrame_ *frame = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall app; qhr = pUnk->QueryInterface(IID_IHlinkFrame_, (void **)&frame); }
+    if (FAILED(qhr) || !frame) return FAILED(qhr) ? qhr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(frame, 6, true)) {
+        if (tt_probe_com_iface(frame, 3, true)) { tt::AppCall app; frame->Release(); }
+        return E_INVALIDARG_;
+    }
+    HRESULT hr = E_FAIL_;
+    { tt::AppCall app; hr = frame->Navigate(hlnf, nullptr, nullptr, nullptr); frame->Release(); }
+    return hr;
+}
+
 static WINAPI HRESULT tt_HlinkGoBack(tt::IUnknown *pUnk)
 {
-    if (!pUnk) return E_INVALIDARG_;
-    return E_NOTIMPL;
+    return hlink_nav_dir(pUnk, 0x00000010u /* HLNF_NAVIGATINGBACK */);
 }
 
 static WINAPI HRESULT tt_HlinkGoForward(tt::IUnknown *pUnk)
 {
-    if (!pUnk) return E_INVALIDARG_;
-    return E_NOTIMPL;
+    return hlink_nav_dir(pUnk, 0x00000020u /* HLNF_NAVIGATINGFORWARD */);
 }
 
 static WINAPI HRESULT tt_CoGetClassObjectFromURL(const GUID *rCLASSID, const WCHAR *szCODE, DWORD dwFileVersionMS,

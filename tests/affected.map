@@ -8271,3 +8271,12 @@ src/loader_api.cpp             ^(test_p2_i386_loader_aslr_1440|wave_1237_conf_co
 src/user32_ui_ext.cpp          ^(test_p2_i386_loader_aslr_1440|user32ext)\b
 src/snmp_net_ext.cpp           ^(test_p2_i386_loader_aslr_1440|wave_1211_w22_s103_snmp_net)\b
 tests/test_p2_i386_loader_aslr_1440.c ^test_p2_i386_loader_aslr_1440\b
+src/p2_launcher_ui_classes.cpp ^(p2_com_shell_script_1440|p2_1_launcher_ui_classes_484|shelllink)\b
+src/p2_web_script_classes.cpp  ^(p2_com_shell_script_1440|p2_2_web_xml_script_486)\b
+src/explorer.cpp               ^(p2_com_shell_script_1440|p2_1_launcher_ui_classes_484)\b
+src/comdlg.cpp                 ^(p2_com_shell_script_1440|filedlg)\b
+src/shell_ext.cpp              ^(p2_com_shell_script_1440|shelllink|p2_1_launcher_ui_classes_484)\b
+src/richedit.cpp               ^(p2_com_shell_script_1440|richedit)\b
+src/ole32_ext.cpp              ^(p2_com_shell_script_1440|oledrag|marshal)\b
+src/urlmon.cpp                 ^(p2_com_shell_script_1440|urlmon)\b
+tests/test_p2_com_shell_script_1440.c ^p2_com_shell_script_1440\b

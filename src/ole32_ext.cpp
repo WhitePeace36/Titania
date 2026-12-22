@@ -2183,7 +2183,42 @@ public:
         found->release();
         return ok ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetDataHere(FORMATETC_ *, STGMEDIUM_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDataHere(FORMATETC_ *fmt, STGMEDIUM_ *med) override
+    {
+        if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_readable(med, sizeof *med)) return E_INVALIDARG;
+        if (med->tymed != 1 /* TYMED_HGLOBAL */) return DV_E_TYMED_;
+        if (!med->u.hGlobal) return E_INVALIDARG;
+        STGMEDIUM_ tmp = {};
+        HRESULT hr = GetData(fmt, &tmp);
+        if (hr < 0) return hr;
+        if (tmp.tymed != 1 /* TYMED_HGLOBAL */ || !tmp.u.hGlobal) {
+            release_med_full(tmp);
+            return DV_E_TYMED_;
+        }
+        SIZE_T src_sz = tt_GlobalSize(tmp.u.hGlobal);
+        void *src_p = tt_GlobalLock(tmp.u.hGlobal);
+        if (!src_p) { release_med_full(tmp); return E_OUTOFMEMORY; }
+        SIZE_T dst_sz = tt_GlobalSize(med->u.hGlobal);
+        if (dst_sz < src_sz) {
+            auto grealloc = api<HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT)>("kernel32", "GlobalReAlloc");
+            HANDLE nh = grealloc ? grealloc(med->u.hGlobal, src_sz, 0x0002 /* GMEM_MOVEABLE */) : nullptr;
+            if (!nh) { tt_GlobalUnlock(tmp.u.hGlobal); release_med_full(tmp); return (HRESULT)0x80030070 /* STG_E_MEDIUMFULL */; }
+            med->u.hGlobal = nh;
+            dst_sz = tt_GlobalSize(med->u.hGlobal);
+        }
+        void *dst_p = tt_GlobalLock(med->u.hGlobal);
+        if (!dst_p || dst_sz < src_sz) {
+            if (dst_p) tt_GlobalUnlock(med->u.hGlobal);
+            tt_GlobalUnlock(tmp.u.hGlobal);
+            release_med_full(tmp);
+            return (HRESULT)0x80030070;
+        }
+        if (src_sz) memcpy(dst_p, src_p, src_sz);
+        tt_GlobalUnlock(med->u.hGlobal);
+        tt_GlobalUnlock(tmp.u.hGlobal);
+        release_med_full(tmp);
+        return S_OK;
+    }
     HRESULT WINAPI QueryGetData(FORMATETC_ *fmt) override
     {
         if (!fmt) return E_INVALIDARG;
@@ -3049,9 +3084,10 @@ public:
     }
     HRESULT WINAPI GetClipboardData(DWORD, IDataObject_ **out) override
     {
-        if (out) *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         if (!IsRunning()) return OLE_E_NOTRUNNING_;
-        return E_NOTIMPL;
+        return cache_->QueryInterface(IID_IDataObject_e, (void **)out);
     }
     HRESULT WINAPI DoVerb(LONG, void *, tt::IUnknown *, LONG, HWND, const RECT_ *) override { return S_OK; }
     HRESULT WINAPI EnumVerbs(void **out) override
