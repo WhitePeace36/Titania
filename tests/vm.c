@@ -511,7 +511,8 @@ static LONG CALLBACK overflow_veh(EXCEPTION_POINTERS *ep)
     ULONG_PTR *tib = (ULONG_PTR *)NtCurrentTeb();
     /* the fault lies inside the stack's reservation, at or below StackLimit */
     ULONG_PTR addr = ep->ExceptionRecord->NumberParameters >= 2 ? ep->ExceptionRecord->ExceptionInformation[1] : 0;
-    if (!(addr < tib[1] && addr >= tib[1] - (64 << 20))) { printf("FAIL: overflow address %#Ix outside the stack (base %#Ix)\n", addr, tib[1]); ExitProcess(3); }
+    ULONG_PTR lo = *(ULONG_PTR *)((BYTE *)tib + (sizeof(void *) == 8 ? 0x1478 : 0xE0C));   /* TEB DeallocationStack */
+    if (!(addr < tib[1] && addr >= lo)) { printf("FAIL: overflow address %#Ix outside the stack (%#Ix-%#Ix)\n", addr, lo, tib[1]); ExitProcess(3); }
     /* back to the top of the thread's stack */
 #ifdef _WIN64
     ep->ContextRecord->Rsp = recover_ctx.Rsp; ep->ContextRecord->Rip = (ULONG_PTR)overflow_phase;

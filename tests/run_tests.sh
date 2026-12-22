@@ -661,11 +661,9 @@ hp=$PWD/$B/tests/hostpath-$(printf '%0150d' 0)/$(printf '%0150d' 0)
 if mkdir -p "$hp" && ln -f "$RT" "$hp/titania" 2>/dev/null; then
     run "vm host queries with the runtime under a path of over 300 bytes (PROCMAP_QUERY, no parse)" "VM OK" env TITANIA_STRICT=1 "$hp/titania" vm.exe hostquery
 fi
-if [ -f vm_lowva.exe ]; then
+if [ "$B" = build ]; then
     run "vm without /HIGHENTROPYVA (allocations start below 4 GiB)" "VM OK" env TITANIA_STRICT=1 ../titania vm_lowva.exe
     run "vm with TITANIA_ASLR=0 (no random start)" "VM OK" env TITANIA_STRICT=1 TITANIA_ASLR=0 ../titania vm_lowva.exe
-fi
-if [ "$B" = build ]; then
     # the kernel's bottom-up mmap layout (ADDR_COMPAT_LAYOUT): the window left to the host is out of the kernel's reach
     if command -v setarch >/dev/null 2>&1 && setarch -L true 2>/dev/null; then
         run "vm under setarch -L (bottom-up kernel layout: starts, in the legacy layout)" "VM COMPAT OK legacy" env TITANIA_STRICT=1 setarch -L ../titania vm.exe compat
