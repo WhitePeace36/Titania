@@ -498,7 +498,7 @@ template <typename T> static ComBox<T> retain_com(T *p)
 /* ------------------------------------------------------------------ Completed IAsyncOperation<Obj*> */
 
 class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> {
-    IInspectable *result_; /* referenced, may be nullptr */
+    ComBox<IInspectable> result_; /* referenced, may be nullptr */
     const GUID *iid_;
     const char16_t *name_;
     UINT32 id_;
@@ -509,23 +509,36 @@ class CompletedAsyncObj final : public tt::Com<CompletedAsyncObj, IAsyncOp_Obj> 
     struct Info final : Part<IAsyncInfo, CompletedAsyncObj> {
         using Part::Part;
         HRESULT WINAPI get_Id(UINT32 *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = o_->id_; return S_OK; }
-        HRESULT WINAPI get_Status(int32_t *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = 1 /* Completed */; return S_OK; }
+        HRESULT WINAPI get_Status(int32_t *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) { *v = 4; return E_ILLEGAL_METHOD_CALL_; } *v = 1 /* Completed */; return S_OK; }
         HRESULT WINAPI get_ErrorCode(HRESULT *v) override { if (!out_ok(v)) return E_POINTER; if (o_->closed()) return E_ILLEGAL_METHOD_CALL_; *v = S_OK; return S_OK; }
         HRESULT WINAPI Cancel() override { return o_->closed() ? E_ILLEGAL_METHOD_CALL_ : S_OK; }
-        HRESULT WINAPI Close() override { __atomic_store_n(&o_->closed_, true, __ATOMIC_RELEASE); return S_OK; }
+        HRESULT WINAPI Close() override { o_->close(); return S_OK; }
     } info_{ this };
     bool closed() const { return __atomic_load_n(&closed_, __ATOMIC_ACQUIRE); }
-public:
-    CompletedAsyncObj(IInspectable *res, const GUID *iid, const char16_t *name) : result_(res), iid_(iid), name_(name)
+    void close()
     {
-        if (result_) result_->AddRef();
+        ComBox<IAsyncOpHandler> drop_h;
+        ComBox<IInspectable> drop_r;
+        {
+            tt::ScopedLock l(lock_);
+            __atomic_store_n(&closed_, true, __ATOMIC_RELEASE);
+            drop_h.swap(handler_);
+            drop_r.swap(result_);
+        }
+        drop_h.reset();
+        drop_r.reset();
+    }
+public:
+    CompletedAsyncObj(IInspectable *res, const GUID *iid, const char16_t *name)
+        : result_(retain_com(res)), iid_(iid), name_(name)
+    {
         static UINT32 next_id;
         id_ = __atomic_add_fetch(&next_id, 1, __ATOMIC_RELAXED);
     }
     ~CompletedAsyncObj()
     {
         handler_.reset();
-        if (result_) result_->Release();
+        result_.reset();
         pthread_mutex_destroy(&lock_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -579,8 +592,16 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (closed()) return E_ILLEGAL_METHOD_CALL_;
-        if ((*out = result_)) result_->AddRef();
+        ComBox<IInspectable> res;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed()) return E_ILLEGAL_METHOD_CALL_;
+            res = result_;
+        }
+        if (res) {
+            { tt::AppCall app; res->ptr->AddRef(); }
+            *out = res->ptr;
+        }
         return S_OK;
     }
 };
@@ -1664,7 +1685,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (!out_ok(out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 } hostname_factory;
 
 class EndpointPairObj final : public tt::Com<EndpointPairObj, IEndpointPair> {
@@ -1699,6 +1720,7 @@ public:
     }
     HRESULT WINAPI put_LocalHostName(IHostName *v) override
     {
+        if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
         ComBox<IHostName> next = retain_com(v), old;
         if (v && !next) return E_OUTOFMEMORY;
         { tt::ScopedLock l(lock_); old = std::move(local_host_); local_host_ = std::move(next); }
@@ -1717,6 +1739,7 @@ public:
     }
     HRESULT WINAPI put_RemoteHostName(IHostName *v) override
     {
+        if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
         ComBox<IHostName> next = retain_com(v), old;
         if (v && !next) return E_OUTOFMEMORY;
         { tt::ScopedLock l(lock_); old = std::move(remote_host_); remote_host_ = std::move(next); }
@@ -1733,6 +1756,7 @@ class EndpointPairFactory final : public tt::IActivationFactory {
         {
             if (!out_ok(out)) return E_POINTER;
             *out = nullptr;
+            if ((lh && !tt_probe_com_iface(lh, 3, true)) || (rh && !tt_probe_com_iface(rh, 3, true))) return E_INVALIDARG;
             ComBox<IHostName> lbox = retain_com(lh), rbox = retain_com(rh);
             if ((lh && !lbox) || (rh && !rbox)) return E_OUTOFMEMORY;
             *out = new (std::nothrow) EndpointPairObj(std::move(lbox), ls, std::move(rbox), rs);
@@ -1756,7 +1780,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IEndpointPairFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (!out_ok(out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 } endpoint_pair_factory;
 
 /* ------------------------------------------------------------------ NetworkInformation events & statics */
@@ -1957,7 +1981,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         {
             if (!out_ok(value)) return E_POINTER;
             *value = nullptr;
-            if (!uri) return E_INVALIDARG;
+            if (!uri || !tt_probe_com_iface(uri, 3, true)) return E_INVALIDARG;
             ProxyConfigObj *cfg = new (std::nothrow) ProxyConfigObj();
             if (!cfg) return E_OUTOFMEMORY;
             *value = new (std::nothrow) CompletedAsyncObj(cfg, &IID_AsyncOp_ProxyCfg,
@@ -2067,7 +2091,7 @@ public:
     }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }
-    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(IInspectable **out) override { if (!out_ok(out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
 } netinfo_factory;
 
 HRESULT get_hostname_factory(const GUID &iid, void **out) { return hostname_factory.QueryInterface(iid, out); }
@@ -2346,10 +2370,12 @@ static WINAPI HRESULT tt_conn_DllGetActivationFactory(HSTRING classid, tt::IActi
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 
-static WINAPI HRESULT tt_winrt_net_DllGetClassObject(const GUID *, const GUID *, void **out)
+static WINAPI HRESULT tt_winrt_net_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_;
 }
 

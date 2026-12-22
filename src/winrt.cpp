@@ -5,6 +5,7 @@
  */
 #include "winrt.h"
 #include "util/com_alloc.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include <atomic>
 #include <string>
@@ -26,21 +27,48 @@ namespace {
 
 void tt_winrt_register(tt_winrt_class *c) { c->next = classes; classes = c; }
 
+struct tt_hstr_hdr_ {
+    uint32_t flags;
+    uint32_t len;
+    uint32_t reserved[2];
+    const WCHAR *buf;
+};
+static_assert(offsetof(tt_hstr_hdr_, buf) == 16 && sizeof(tt_hstr_hdr_) == (TT_64 ? 24 : 20), "HSTRING header layout");
+
 HRESULT tt_hstring_create(const char16_t *s, HSTRING *out)
 {
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
     size_t n = 0;
     while (s[n]) n++;
     return api<HRESULT (WINAPI *)(const WCHAR *, uint32_t, HSTRING *)>("combase", "WindowsCreateString")((const WCHAR *)s, (uint32_t)n, out);
 }
 const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
 {
+    if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
+    if (h) {
+        tt_hstr_hdr_ hdr{};
+        if (!tt_mem_readable(h, sizeof hdr)) {
+            if (len) *len = 0;
+            return nullptr;
+        }
+        memcpy(&hdr, h, sizeof hdr);
+        if (hdr.len > 0x7FFFFFF0u / sizeof(WCHAR) ||
+            (hdr.len && (!hdr.buf || !tt_mem_readable(hdr.buf, (size_t)hdr.len * sizeof(WCHAR))))) {
+            if (len) *len = 0;
+            return nullptr;
+        }
+    }
     return api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, len);
 }
 void tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h); }
 
 HRESULT tt_winrt_iids(ULONG *count, GUID **out, std::initializer_list<const GUID *> iids)
 {
-    if (!count || !out) return E_POINTER;
+    if (!count || !out || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(out, sizeof *out))
+        return E_POINTER;
+    *count = 0;
+    *out = nullptr;
     GUID *g = (GUID *)tt_CoTaskMemAlloc(sizeof(GUID) * (iids.size() ? iids.size() : 1));
     if (!g) return E_OUTOFMEMORY;
     ULONG n = 0;
@@ -58,13 +86,6 @@ static tt_winrt_class *find_class_u16(const char16_t *s, uint32_t len)
         if (i == len && !c->name[i]) return c;
     }
     return nullptr;
-}
-
-static tt_winrt_class *find_class(HSTRING cls)
-{
-    uint32_t len = 0;
-    const WCHAR *s = tt_hstring_buffer(cls, &len);
-    return find_class_u16((const char16_t *)s, len);
 }
 
 HRESULT tt_winrt_get_class_factory(const char16_t *name, const GUID &iid, void **out)
@@ -85,51 +106,55 @@ struct reg_factory { std::u16string name; get_factory_t get; void *cookie; long 
 static pthread_mutex_t reg_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<reg_factory> *registered;
 static std::atomic<size_t> reg_count{0};
-static std::u16string hstring_u16(HSTRING h)
-{
-    uint32_t len = 0;
-    const WCHAR *s = tt_hstring_buffer(h, &len);
-    return s ? std::u16string((const char16_t *)s, len) : std::u16string();   /* never throw (no exceptions here) */
-}
 long tt_com_apartment(void);   /* src/misc.cpp: STA thread id, 0 for the MTA, -1 outside COM */
 extern "C" bool tt_com_ro_ensure_mta(void);
 
 static HRESULT ro_get_activation_factory(HSTRING cls, const GUID *iid, void **out, const void *caller)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!cls || !iid) return E_INVALIDARG;
+    if (!cls || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    GUID giid{};
+    memcpy(&giid, iid, sizeof giid);
+    uint32_t cls_len = 0;
+    const WCHAR *cls_buf = tt_hstring_buffer(cls, &cls_len);
+    if (!cls_buf || !cls_len) return E_INVALIDARG;
     if (!tt_com_ro_ensure_mta()) return (HRESULT)0x800401F0; /* CO_E_NOTINITIALIZED */
     get_factory_t own = nullptr;
     if (reg_count.load(std::memory_order_acquire) != 0) {
-        std::u16string n = hstring_u16(cls);
+        std::u16string n((const char16_t *)cls_buf, cls_len);
         tt::ScopedLock l(reg_lock);
         if (registered) for (auto &r : *registered) if (r.name == n) { own = r.get; break; }
     }
     HRESULT hr = S_OK;
     if (own) {
         tt::IActivationFactory *f = nullptr;
-        hr = own(cls, &f);
+        { tt::AppCall app; hr = own(cls, &f); }
         if (!FAILED_(hr)) {
             if (!f) hr = E_NOINTERFACE;
-            else { hr = f->QueryInterface(*iid, out); f->Release(); }
+            else if (!tt_probe_com_iface(f, 3, true)) hr = E_NOINTERFACE;
+            else {
+                tt::AppCall app;
+                hr = f->QueryInterface(giid, out);
+                f->Release();
+            }
         }
     } else {
-        tt_winrt_class *c = find_class(cls);
+        tt_winrt_class *c = find_class_u16((const char16_t *)cls_buf, cls_len);
         if (!c) {
             if (tt_debug) {
                 static unsigned winrt_unreg_n;
-                tt::U8 n(tt_hstring_buffer(cls, nullptr));
+                tt::U8 n(cls_buf);
                 if (tt_trace_budget(&winrt_unreg_n, "RoGetActivationFactory"))
                     tt_log("RoGetActivationFactory(%s): not a builtin runtime class\n", n.c_str());
                 tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)REGDB_E_CLASSNOTREG_, caller);
             }
             return REGDB_E_CLASSNOTREG_;
         }
-        hr = c->get(*iid, out);
+        hr = c->get(giid, out);
     }
     if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {
-        tt::U8 n(tt_hstring_buffer(cls, nullptr));
+        tt::U8 n(cls_buf);
         tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)hr, caller);
     }
     return hr;
@@ -142,14 +167,21 @@ static WINAPI HRESULT tt_RoGetActivationFactory(HSTRING cls, const GUID *iid, vo
 
 static WINAPI HRESULT tt_RoActivateInstance(HSTRING cls, tt::IInspectable **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     const void *caller = __builtin_return_address(0);
     tt::IActivationFactory *f = nullptr;
     HRESULT hr = ro_get_activation_factory(cls, &IID_IActivationFactory, (void **)&f, caller);
     if (hr != S_OK) return hr;
-    hr = f->ActivateInstance(out);
-    f->Release();
+    if (!f || !tt_probe_com_iface(f, 7, true)) {
+        if (f && tt_probe_com_iface(f, 3, true)) { tt::AppCall app; f->Release(); }
+        return E_NOINTERFACE;
+    }
+    {
+        tt::AppCall app;
+        hr = f->ActivateInstance(out);
+        f->Release();
+    }
     if (__builtin_expect(tt_debug && FAILED_(hr), 0)) {
         tt::U8 n(tt_hstring_buffer(cls, nullptr));
         tt_diag_note_fail_slow("winrt", n.c_str(), (uint32_t)hr, caller);
@@ -175,8 +207,13 @@ static WINAPI HRESULT tt_RoRegisterActivationFactories(HSTRING *ids, get_factory
     std::vector<get_factory_t> fn_copy(n);
     names.reserve(n);
     for (uint32_t i = 0; i < n; i++) {
-        if (!ids[i] || !fns[i]) return E_INVALIDARG;
-        names.push_back(hstring_u16(ids[i]));
+        if (!ids[i] || !fns[i] || !tt_mem_readable((const void *)fns[i], 1)) return E_INVALIDARG;
+        uint32_t slen = 0;
+        const WCHAR *sbuf = tt_hstring_buffer(ids[i], &slen);
+        if (!sbuf || !slen) return E_INVALIDARG;
+        std::u16string nm((const char16_t *)sbuf, slen);
+        for (const auto &prev : names) if (prev == nm) return (HRESULT)0x800401FC; /* CO_E_OBJISREG */
+        names.push_back(std::move(nm));
         fn_copy[i] = fns[i];
     }
     long apt = tt_com_apartment();
@@ -267,53 +304,68 @@ struct RestrictedError final : IErrorInfo_ {
     RestrictedError() { tear.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IErrorInfo_ || *piid == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
-        if (*piid == IID_IRestrictedErrorInfo_) {
-            if (app) { app->AddRef(); *out = app; return S_OK; }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{};
+        memcpy(&g, piid, sizeof g);
+        if (g == IID_IUnknown || g == IID_IErrorInfo_ || g == IID_IAgileObject) { AddRef(); *out = static_cast<IErrorInfo_ *>(this); return S_OK; }
+        if (g == IID_IRestrictedErrorInfo_) {
+            if (app) { { tt::AppCall call; app->AddRef(); } *out = app; return S_OK; }
             AddRef(); *out = &tear; return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!r) { if (language) language->Release(); if (app) app->Release(); delete this; }
+        if (!r) {
+            if (language) tt_com_safe_release(language);
+            if (app) tt_com_safe_release(app);
+            delete this;
+        }
         return (ULONG)r;
     }
-    HRESULT WINAPI GetGUID(GUID *g) override { if (!g) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
-    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s) return E_INVALIDARG; *s = source.empty() ? nullptr : bstr(source); return S_OK; }
+    HRESULT WINAPI GetGUID(GUID *g) override { if (!g || !tt_mem_writable(g, sizeof *g)) return E_INVALIDARG; memset(g, 0, sizeof *g); return S_OK; }
+    HRESULT WINAPI GetSource(BSTR_ *s) override { if (!s || !tt_mem_writable(s, sizeof *s)) return E_INVALIDARG; *s = source.empty() ? nullptr : bstr(source); return S_OK; }
     HRESULT WINAPI GetDescription(BSTR_ *d) override
     {
-        if (!d) return E_INVALIDARG;
+        if (!d || !tt_mem_writable(d, sizeof *d)) return E_INVALIDARG;
         if (app) {   /* the program's restricted error: its own description */
             BSTR_ x = nullptr, r = nullptr, sid = nullptr; HRESULT e = 0;
-            HRESULT h = app->GetErrorDetails(&x, &e, &r, &sid);
+            HRESULT h;
+            { tt::AppCall call; h = app->GetErrorDetails(&x, &e, &r, &sid); }
             if (h != S_OK) { *d = nullptr; return h; }
-            if (r && *(const WCHAR *)r) { tt_SysFreeString(x); *d = r; } else { tt_SysFreeString(r); *d = x; }
+            if (r && tt_mem_readable(r, sizeof(WCHAR)) && *(const WCHAR *)r) { tt_SysFreeString(x); *d = r; } else { tt_SysFreeString(r); *d = x; }
             tt_SysFreeString(sid);
             return S_OK;
         }
         *d = bstr(restricted.empty() ? desc : restricted);
         return S_OK;
     }
-    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f) return E_INVALIDARG; *f = help_file.empty() ? nullptr : bstr(help_file); return S_OK; }
-    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c) return E_INVALIDARG; *c = 0; return S_OK; }
+    HRESULT WINAPI GetHelpFile(BSTR_ *f) override { if (!f || !tt_mem_writable(f, sizeof *f)) return E_INVALIDARG; *f = help_file.empty() ? nullptr : bstr(help_file); return S_OK; }
+    HRESULT WINAPI GetHelpContext(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof *c)) return E_INVALIDARG; *c = 0; return S_OK; }
 };
 HRESULT WINAPI RestrictedTearOff::QueryInterface(const GUID &iid, void **out) { return outer->QueryInterface(iid, out); }
 ULONG WINAPI RestrictedTearOff::AddRef() { return outer->AddRef(); }
 ULONG WINAPI RestrictedTearOff::Release() { return outer->Release(); }
 HRESULT WINAPI RestrictedTearOff::GetErrorDetails(BSTR_ *d, HRESULT *e, BSTR_ *r, BSTR_ *sid)
 {
-    if (!d || !e || !r || !sid) return E_POINTER;
+    if (!d || !e || !r || !sid ||
+        !tt_mem_writable(d, sizeof *d) || !tt_mem_writable(e, sizeof *e) ||
+        !tt_mem_writable(r, sizeof *r) || !tt_mem_writable(sid, sizeof *sid))
+        return E_POINTER;
     *d = bstr(outer->desc); *e = outer->hr; *r = bstr(outer->restricted); *sid = nullptr;
     return S_OK;
 }
-HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref) { if (!ref) return E_POINTER; *ref = outer->ref_token.empty() ? nullptr : bstr(outer->ref_token); return S_OK; }
+HRESULT WINAPI RestrictedTearOff::GetReference(BSTR_ *ref)
+{
+    if (!ref || !tt_mem_writable(ref, sizeof *ref)) return E_POINTER;
+    *ref = outer->ref_token.empty() ? nullptr : bstr(outer->ref_token);
+    return S_OK;
+}
 
 void set_error_slot(tt::IUnknown *u) { api<HRESULT (WINAPI *)(ULONG, tt::IUnknown *)>("ole32", "SetErrorInfo")(0, u); }
 /* the message is cut at 512 characters (Windows' limit) */
@@ -330,7 +382,7 @@ BOOL originate(HRESULT hr, const WCHAR *msg, uint32_t len, tt::IUnknown *languag
     e->desc = system_text(hr);
     if (msg && len) e->restricted.assign((const char16_t *)msg, len > 512 ? 512 : len);
     else e->restricted = e->desc;
-    if (language) { language->AddRef(); e->language = language; }
+    if (language && tt_probe_com_iface(language, 3, true)) { { tt::AppCall call; language->AddRef(); } e->language = language; }
     /* logged before the reference is dropped (bug: it read the object after its Release) */
     if (tt_debug) {
         static unsigned winrt_orig_n;
@@ -353,9 +405,13 @@ static WINAPI BOOL tt_RoOriginateError(HRESULT hr, HSTRING msg)
 /* RoOriginateErrorW: cch 0 means the message is NUL-terminated */
 static WINAPI BOOL tt_RoOriginateErrorW(HRESULT hr, uint32_t cch, const WCHAR *msg)
 {
-    uint32_t len = 0;
-    if (msg) { while ((!cch || len < cch) && msg[len]) len++; }
-    return originate(hr, msg, len);
+    if (SUCCEEDED_(hr)) return FALSE;
+    size_t len = 0;
+    if (msg) {
+        size_t lim = (cch && cch < 512u) ? (size_t)cch : 512u;
+        if (!tt_safe_wcsnlen(msg, lim, &len)) return FALSE;
+    }
+    return originate(hr, msg, (uint32_t)len);
 }
 /* RoTransformError: a new error replaces the old one; nothing happens when they are the same or both
  * succeed */
@@ -376,15 +432,19 @@ static WINAPI BOOL tt_RoTransformErrorW(HRESULT old_err, HRESULT new_err, uint32
 static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
 {
     if (!e) { set_error_slot(nullptr); return S_OK; }
+    if (!tt_probe_com_iface(e, 5, true)) return E_INVALIDARG;
     void *ei = nullptr;
-    if (e->QueryInterface(IID_IErrorInfo_, &ei) == S_OK && ei) {
+    HRESULT qh;
+    { tt::AppCall call; qh = e->QueryInterface(IID_IErrorInfo_, &ei); }
+    if (qh == S_OK && ei) {
         set_error_slot((tt::IUnknown *)ei);
-        ((tt::IUnknown *)ei)->Release();
+        tt_com_safe_release(ei);
         return S_OK;
     }
     RestrictedError *w = new (std::nothrow) RestrictedError();
     if (!w) return E_OUTOFMEMORY;
-    e->AddRef(); w->app = e;
+    { tt::AppCall call; e->AddRef(); }
+    w->app = e;
     set_error_slot(static_cast<IErrorInfo_ *>(w));
     w->Release();
     return S_OK;
@@ -393,13 +453,14 @@ static WINAPI HRESULT tt_SetRestrictedErrorInfo(IRestrictedErrorInfo_ *e)
  * IErrorInfo (no IRestrictedErrorInfo) stays in the slot for GetErrorInfo (bug: it was taken and dropped). */
 static WINAPI HRESULT tt_GetRestrictedErrorInfo(IRestrictedErrorInfo_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     tt::IUnknown *u = nullptr;
     if (api<HRESULT (WINAPI *)(ULONG, tt::IUnknown **)>("ole32", "GetErrorInfo")(0, &u) != S_OK || !u) return S_FALSE;
-    HRESULT hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out);
-    if (hr != S_OK || !*out) { *out = nullptr; set_error_slot(u); u->Release(); return S_FALSE; }
-    u->Release();
+    HRESULT hr;
+    { tt::AppCall call; hr = u->QueryInterface(IID_IRestrictedErrorInfo_, (void **)out); }
+    if (hr != S_OK || !*out) { *out = nullptr; set_error_slot(u); tt_com_safe_release(u); return S_FALSE; }
+    tt_com_safe_release(u);
     return S_OK;
 }
 /* RoOriginateLanguageException: originates the error as RoOriginateError does and keeps the language
@@ -414,10 +475,11 @@ static WINAPI BOOL tt_RoOriginateLanguageException(HRESULT hr, HSTRING msg, tt::
 /* WindowsStringHasEmbeddedNull: a NUL before the end of the string */
 static WINAPI HRESULT tt_WindowsStringHasEmbeddedNull(HSTRING h, BOOL *out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+    *out = FALSE;
     uint32_t len = 0;
     const WCHAR *s = tt_hstring_buffer(h, &len);
-    *out = FALSE;
+    if (h && !s) return E_INVALIDARG;
     for (uint32_t i = 0; i < len; i++) if (!s[i]) { *out = TRUE; break; }
     return S_OK;
 }
@@ -430,7 +492,7 @@ static std::vector<shutdown_reg> *shutdowns;
 static uint64_t apartment_id(long apt) { return apt == 0 ? 0x100000000ull : (uint64_t)apt; }   /* the MTA, or the STA's thread */
 static WINAPI HRESULT tt_RoGetApartmentIdentifier(uint64_t *id)
 {
-    if (!id) return E_POINTER;
+    if (!id || !tt_mem_writable(id, sizeof *id)) return E_POINTER;
     long apt = tt_com_apartment();
     if (apt < 0) { *id = 0; return (HRESULT)0x800401F0; }   /* CO_E_NOTINITIALIZED */
     *id = apartment_id(apt);
@@ -440,10 +502,13 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
 {
     if (!cb || !id || !cookie) return E_INVALIDARG;
     if (!tt_mem_writable(id, sizeof *id) || !tt_mem_writable(cookie, sizeof *cookie)) return E_POINTER;
+    *id = 0;
+    *cookie = nullptr;
+    if (!tt_probe_com_iface(cb, 4, true)) return E_INVALIDARG;
     long apt = tt_com_apartment();
     if (apt < 0) return (HRESULT)0x800401F0;
     void *c = new_cookie();
-    cb->AddRef();
+    { tt::AppCall call; cb->AddRef(); }
     bool ok = false;
     {
         tt::ScopedLock l(reg_lock);
@@ -454,7 +519,7 @@ static WINAPI HRESULT tt_RoRegisterForApartmentShutdown(IApartmentShutdown_ *cb,
         }
     }
     if (!ok) {
-        cb->Release();
+        tt_com_safe_release(cb);
         return E_OUTOFMEMORY;
     }
     *id = apartment_id(apt);
@@ -472,7 +537,7 @@ static WINAPI HRESULT tt_RoUnregisterForApartmentShutdown(void *cookie)
                 if ((*shutdowns)[i].cookie == cookie) { cb = (*shutdowns)[i].cb; shutdowns->erase(shutdowns->begin() + (long)i); break; }
     }
     if (!cb) return E_INVALIDARG;
-    cb->Release();
+    tt_com_safe_release(cb);
     return S_OK;
 }
 /* src/com_runtime.cpp: the apartment ends (its last CoUninitialize): its shutdown callbacks run, its
@@ -491,7 +556,10 @@ void tt_winrt_apartment_ended(long apt)
             reg_count.store(registered->size(), std::memory_order_release);
         }
     }
-    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); tt_com_safe_release(r.cb); }
+    for (auto &r : run) {
+        if (tt_probe_com_iface(r.cb, 4, true)) { tt::AppCall call; r.cb->OnUninitialize(apartment_id(apt)); }
+        tt_com_safe_release(r.cb);
+    }
 }
 
 /* ---- RoGetParameterizedTypeInstanceIID: the IID of an instance of a parameterized interface or delegate
@@ -548,16 +616,22 @@ WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g
 WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; return S_OK; }
 WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
 {
+    (void)dname;
     RB(self);
-    if (!name || !diid) return E_INVALIDARG;
-    b->sig = "ig(" + u8(name) + ";" + guid_sig(*diid) + ")";
+    std::u16string nm;
+    GUID g{};
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
+    b->sig = "ig(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
     return S_OK;
 }
 WINAPI HRESULT rb_rc_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
 {
+    (void)dname;
     RB(self);
-    if (!name || !diid) return E_INVALIDARG;
-    b->sig = "rc(" + u8(name) + ";" + guid_sig(*diid) + ")";
+    std::u16string nm;
+    GUID g{};
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
+    b->sig = "rc(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
     return S_OK;
 }
 /* the parameterized defaults need the locator again: their names are kept and resolved afterwards */
@@ -566,9 +640,16 @@ thread_local PendingDefault *pending;
 WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name, UINT32 n, const WCHAR **el)
 {
     RB(self);
-    if (!name || !n || !el || !pending) return E_INVALIDARG;
-    pending->kind = kind; pending->name = u8(name);
-    for (UINT32 i = 0; i < n; i++) { if (!el[i]) return E_INVALIDARG; pending->el.emplace_back((const char16_t *)el[i]); }
+    std::u16string nm;
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !n || n > 1024u || !el || !pending ||
+        !tt_probe_read_array(el, n, sizeof(const WCHAR *)))
+        return E_INVALIDARG;
+    pending->kind = kind; pending->name = u8((const WCHAR *)nm.c_str());
+    for (UINT32 i = 0; i < n; i++) {
+        std::u16string elem;
+        if (!tt_read_guest_wstr(el[i], elem, 1024) || elem.empty()) return E_INVALIDARG;
+        pending->el.push_back(std::move(elem));
+    }
     b->sig = "\x01";   /* resolved by the caller */
     return S_OK;
 }
@@ -577,18 +658,25 @@ WINAPI HRESULT rb_rc_param(RoBuilder *self, const WCHAR *name, UINT32 n, const W
 WINAPI HRESULT rb_struct(RoBuilder *self, const WCHAR *name, UINT32 n, const WCHAR **fields)
 {
     RB(self);
-    if (!name || (n && !fields)) return E_INVALIDARG;
-    b->sig = "struct(" + u8(name);   /* the fields' types are resolved by the caller */
-    for (UINT32 i = 0; i < n; i++) { if (!fields[i]) return E_INVALIDARG; b->fields.emplace_back((const char16_t *)fields[i]); }
+    std::u16string nm;
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || n > 1024u || (n && !tt_probe_read_array(fields, n, sizeof(const WCHAR *))))
+        return E_INVALIDARG;
+    b->sig = "struct(" + u8((const WCHAR *)nm.c_str());   /* the fields' types are resolved by the caller */
+    for (UINT32 i = 0; i < n; i++) {
+        std::u16string fld;
+        if (!tt_read_guest_wstr(fields[i], fld, 1024) || fld.empty()) return E_INVALIDARG;
+        b->fields.push_back(std::move(fld));
+    }
     return S_OK;
 }
 WINAPI HRESULT rb_enum(RoBuilder *self, const WCHAR *name, const WCHAR *base)
 {
     RB(self);
-    if (!name || !base) return E_INVALIDARG;
-    std::string bt = u8(base);
+    std::u16string nm, bstr_u16;
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_read_guest_wstr(base, bstr_u16, 64)) return E_INVALIDARG;
+    std::string bt = u8((const WCHAR *)bstr_u16.c_str());
     if (bt != "Int32" && bt != "UInt32") return E_INVALIDARG;
-    b->sig = "enum(" + u8(name) + ";" + (bt == "Int32" ? "i4" : "u4") + ")";
+    b->sig = "enum(" + u8((const WCHAR *)nm.c_str()) + ";" + (bt == "Int32" ? "i4" : "u4") + ")";
     return S_OK;
 }
 WINAPI HRESULT rb_piface(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; return S_OK; }
@@ -603,13 +691,20 @@ const struct { const char *name, *sig; } fundamentals[] = {
 HRESULT type_sig(SigCtx &c, std::string &out)
 {
     if (c.at >= c.n || !c.el[c.at] || ++c.depth > 64) return E_INVALIDARG;
-    std::string name = u8(c.el[c.at++]);
+    std::u16string wname;
+    if (!tt_read_guest_wstr(c.el[c.at], wname, 1024) || wname.empty()) return E_INVALIDARG;
+    const WCHAR *raw_el = c.el[c.at++];
+    std::string name = u8((const WCHAR *)wname.c_str());
     for (auto &f : fundamentals) if (name == f.name) { out = f.sig; return S_OK; }
-    if (!c.loc || !c.loc->vt) return E_INVALIDARG;
+    if (!c.loc || !tt_mem_readable(c.loc, sizeof(*c.loc)) || !c.loc->vt ||
+        !tt_mem_readable(c.loc->vt, sizeof(*c.loc->vt)) || !c.loc->vt->Locate ||
+        !tt_mem_readable((const void *)c.loc->vt->Locate, 1))
+        return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
     PendingDefault pd, *saved = pending;
     pending = &pd;
-    HRESULT hr = c.loc->vt->Locate(c.loc, c.el[c.at - 1], &b);
+    HRESULT hr;
+    { tt::AppCall call; hr = c.loc->vt->Locate(c.loc, raw_el, &b); }
     pending = saved;
     if (FAILED_(hr)) return hr;
     if (!b.set) return E_UNEXPECTED;   /* the locator found nothing for it */
@@ -650,8 +745,12 @@ static WINAPI HRESULT tt_RoGetParameterizedTypeInstanceIID(UINT32 n, const WCHAR
 {
     if (!iid) return E_INVALIDARG;
     if (!tt_mem_writable(iid, sizeof *iid)) return E_POINTER;
-    if (extra && !tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
-    if (!n || !el || !loc) return E_INVALIDARG;
+    memset(iid, 0, sizeof *iid);
+    if (extra) {
+        if (!tt_mem_writable(extra, sizeof *extra)) return E_POINTER;
+        *extra = nullptr;
+    }
+    if (!n || n > 1024u || !el || !loc || !tt_probe_read_array(el, n, sizeof(const WCHAR *))) return E_INVALIDARG;
     std::string sig;
     HRESULT hr = elements_sig(loc, n, el, 0, sig);
     if (FAILED_(hr)) return hr;

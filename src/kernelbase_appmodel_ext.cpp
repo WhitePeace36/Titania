@@ -3105,15 +3105,88 @@ static std::u16string am_ascii_to_u16(const std::string &s)
 
 static LONG am_write_astr(const std::string &s, UINT32 *pLen, char *buf)
 {
-    if (!pLen || !tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
-    UINT32 need = (UINT32)(s.size() + 1);
+    if (!pLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 cap = *pLen;
+    if (!buf && cap > 0) return ERROR_INVALID_PARAMETER;
+    UINT32 need = (UINT32)(s.size() + 1);
     *pLen = need;
     if (!buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
     memcpy(buf, s.data(), s.size());
     buf[s.size()] = 0;
     return ERROR_SUCCESS;
+}
+
+static std::string am_u16_to_ascii(const std::u16string &w)
+{
+    std::string r;
+    r.reserve(w.size());
+    for (char16_t c : w) r.push_back((char)(c & 0x7Fu));
+    return r;
+}
+
+#pragma pack(push, 4)
+struct PACKAGE_ID_A_KB2 {
+    UINT32 reserved;
+    UINT32 processorArchitecture;
+    PACKAGE_VERSION_KB2 version;
+    char *name;
+    char *publisher;
+    char *resourceId;
+    char *publisherId;
+};
+#pragma pack(pop)
+static_assert(sizeof(PACKAGE_ID_A_KB2) == (TT_64 ? 48 : 32), "PACKAGE_ID_A ABI size");
+
+static bool am_parse_pkg_id_a(const void *pkgId, PACKAGE_ID_A_KB2 &out_id,
+                              std::u16string &name_u16, std::u16string &rid_u16, std::u16string &pid_u16,
+                              bool check_arch_and_consistency, LONG *err_out)
+{
+    if (!pkgId) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    if (!tt_mem_readable(pkgId, sizeof(PACKAGE_ID_A_KB2))) { *err_out = ERROR_NOACCESS; return false; }
+    memcpy(&out_id, pkgId, sizeof(out_id));
+    if (check_arch_and_consistency && !arch_to_name(out_id.processorArchitecture)) {
+        *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::string name_a, rid_a, pub_a, pid_a;
+    if (!out_id.name || !am_read_astr(out_id.name, name_a, PKG_NAME_MAX_KB2 + 1)) {
+        *err_out = out_id.name ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    name_u16 = am_ascii_to_u16(name_a);
+    if (!validate_pkg_name(name_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    if (out_id.resourceId) {
+        if (!am_read_astr(out_id.resourceId, rid_a, PKG_RESID_MAX_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        rid_u16 = am_ascii_to_u16(rid_a);
+        if (!validate_resource_id(rid_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    }
+    bool has_pub = false, has_pid = false;
+    std::u16string derived_pid;
+    if (out_id.publisher) {
+        if (!am_read_astr(out_id.publisher, pub_a, PKG_PUB_MAX_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        std::u16string pub_u16 = am_ascii_to_u16(pub_a);
+        if (pub_u16.size() < PKG_PUB_MIN_KB2 || pub_u16.size() > PKG_PUB_MAX_KB2) {
+            *err_out = ERROR_INVALID_PARAMETER;
+            return false;
+        }
+        if (!compute_publisher_id(pub_u16, derived_pid)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+        has_pub = true;
+    }
+    if (out_id.publisherId) {
+        if (!am_read_astr(out_id.publisherId, pid_a, PKG_PUBID_LEN_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        pid_u16 = am_ascii_to_u16(pid_a);
+        if (!validate_publisher_id(pid_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+        has_pid = true;
+    }
+    if (!has_pub && !has_pid) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    if (has_pub && has_pid && check_arch_and_consistency && !eq_ascii_ci(derived_pid, pid_u16)) {
+        *err_out = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    if (!has_pid) pid_u16 = std::move(derived_pid);
+    return true;
 }
 
 static WCHAR *am_heap_dup_wstr(const std::u16string &s)
@@ -3386,139 +3459,215 @@ static WINAPI LONG tt_VerifyPackagePublisherA(const char *pub)
 static WINAPI LONG tt_VerifyPackageFamilyNameA(const char *pfn)
 {
     std::string s;
-    if (!am_read_astr(pfn, s, 128)) return ERROR_INVALID_PARAMETER;
-    size_t u = s.rfind('_');
-    if (u == std::string::npos || u < 3 || s.size() - u - 1 != 13) return ERROR_INVALID_PARAMETER;
-    return am_valid_pkg_name_str(s.substr(0, u)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    if (!am_read_astr(pfn, s, PKG_FAM_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    std::u16string n, p;
+    return parse_family_name(am_ascii_to_u16(s), n, p) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI LONG tt_VerifyPackageFullNameA(const char *pfn)
 {
     std::string s;
-    if (!am_read_astr(pfn, s, 256)) return ERROR_INVALID_PARAMETER;
-    int underscores = 0;
-    for (char c : s) if (c == '_') underscores++;
-    return (underscores == 4 && s.size() >= 20) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+    if (!am_read_astr(pfn, s, PKG_FULL_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    ParsedFullName parsed;
+    return parse_full_name(am_ascii_to_u16(s), parsed) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI LONG tt_VerifyPackageRelativeApplicationIdA(const char *praid)
 {
     std::string s;
-    if (!am_read_astr(praid, s, 128) || s.empty() || s.size() > 64) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
+    if (!am_read_astr(praid, s, PKG_PRAID_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    return validate_praid(am_ascii_to_u16(s)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI LONG tt_VerifyApplicationUserModelIdA(const char *aumid)
 {
     std::string s;
-    if (!am_read_astr(aumid, s, 256)) return ERROR_INVALID_PARAMETER;
-    size_t bang = s.find('!');
-    if (bang == std::string::npos || bang == 0 || bang + 1 >= s.size()) return ERROR_INVALID_PARAMETER;
-    return tt_VerifyPackageFamilyNameA(s.substr(0, bang).c_str());
+    if (!am_read_astr(aumid, s, PKG_AUMID_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    std::u16string pfn, praid;
+    return parse_aumid(am_ascii_to_u16(s), pfn, praid) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
 }
 
 static WINAPI LONG tt_FormatApplicationUserModelIdA(const char *pfn, const char *praid, UINT32 *pLen, char *out)
 {
+    if (!pLen) return ERROR_INVALID_PARAMETER;
     std::string f, a;
-    if (!am_read_astr(pfn, f, 128) || !am_read_astr(praid, a, 128) || f.empty() || a.empty())
+    if (!am_read_astr(pfn, f, PKG_FAM_MAX_KB2 + 1) || !am_read_astr(praid, a, PKG_PRAID_MAX_KB2 + 1))
+        return ERROR_INVALID_PARAMETER;
+    std::u16string n, p;
+    if (!parse_family_name(am_ascii_to_u16(f), n, p) || !validate_praid(am_ascii_to_u16(a)))
         return ERROR_INVALID_PARAMETER;
     return am_write_astr(f + "!" + a, pLen, out);
 }
 
 static WINAPI LONG tt_ParseApplicationUserModelIdA(const char *aumid, UINT32 *pfnLen, char *pfnOut, UINT32 *praidLen, char *praidOut)
 {
+    if (!pfnLen || !praidLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pfnLen, sizeof(UINT32)) || !tt_mem_writable(praidLen, sizeof(UINT32)))
+        return ERROR_NOACCESS;
+    UINT32 have_pfn = *pfnLen, have_praid = *praidLen;
+    if ((!pfnOut && have_pfn > 0) || (!praidOut && have_praid > 0)) return ERROR_INVALID_PARAMETER;
     std::string s;
-    if (!am_read_astr(aumid, s, 256)) return ERROR_INVALID_PARAMETER;
-    size_t bang = s.find('!');
-    if (bang == std::string::npos || bang == 0 || bang + 1 >= s.size()) return ERROR_INVALID_PARAMETER;
-    LONG r1 = am_write_astr(s.substr(0, bang), pfnLen, pfnOut);
-    LONG r2 = am_write_astr(s.substr(bang + 1), praidLen, praidOut);
-    if (r1 != ERROR_SUCCESS) return r1;
-    return r2;
+    if (!am_read_astr(aumid, s, PKG_AUMID_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    std::u16string pfn_u16, praid_u16;
+    if (!parse_aumid(am_ascii_to_u16(s), pfn_u16, praid_u16)) return ERROR_INVALID_PARAMETER;
+    std::string pfn = am_u16_to_ascii(pfn_u16), praid = am_u16_to_ascii(praid_u16);
+    UINT32 need_pfn = (UINT32)pfn.size() + 1, need_praid = (UINT32)praid.size() + 1;
+    *pfnLen = need_pfn;
+    *praidLen = need_praid;
+    if (!pfnOut || have_pfn < need_pfn || !praidOut || have_praid < need_praid)
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(pfnOut, need_pfn) || !tt_mem_writable(praidOut, need_praid))
+        return ERROR_NOACCESS;
+    memcpy(pfnOut, pfn.c_str(), need_pfn);
+    memcpy(praidOut, praid.c_str(), need_praid);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI LONG tt_PackageFamilyNameFromFullNameA(const char *fullName, UINT32 *pLen, char *out)
 {
+    if (!pLen) return ERROR_INVALID_PARAMETER;
     std::string s;
-    if (!am_read_astr(fullName, s, 256)) return ERROR_INVALID_PARAMETER;
-    size_t u1 = s.find('_'), ulast = s.rfind('_');
-    if (u1 == std::string::npos || ulast == u1 || s.size() - ulast - 1 != 13) return ERROR_INVALID_PARAMETER;
-    return am_write_astr(s.substr(0, u1) + s.substr(ulast), pLen, out);
+    if (!am_read_astr(fullName, s, PKG_FULL_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    ParsedFullName parsed;
+    if (!parse_full_name(am_ascii_to_u16(s), parsed)) return ERROR_INVALID_PARAMETER;
+    return am_write_astr(am_u16_to_ascii(parsed.family_name()), pLen, out);
 }
 
 static WINAPI LONG tt_PackageNameAndPublisherIdFromFamilyNameA(const char *pfn, UINT32 *nameLen, char *nameOut,
                                                               UINT32 *pubLen, char *pubOut)
 {
+    if (!nameLen || !pubLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(nameLen, sizeof(UINT32)) || !tt_mem_writable(pubLen, sizeof(UINT32)))
+        return ERROR_NOACCESS;
+    UINT32 have_name = *nameLen, have_pub = *pubLen;
+    if ((!nameOut && have_name > 0) || (!pubOut && have_pub > 0)) return ERROR_INVALID_PARAMETER;
     std::string s;
-    if (!am_read_astr(pfn, s, 128)) return ERROR_INVALID_PARAMETER;
-    size_t u = s.rfind('_');
-    if (u == std::string::npos || u == 0 || s.size() - u - 1 != 13) return ERROR_INVALID_PARAMETER;
-    LONG r1 = am_write_astr(s.substr(0, u), nameLen, nameOut);
-    LONG r2 = am_write_astr(s.substr(u + 1), pubLen, pubOut);
-    return (r1 != ERROR_SUCCESS) ? r1 : r2;
+    if (!am_read_astr(pfn, s, PKG_FAM_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    std::u16string name_u16, pid_u16;
+    if (!parse_family_name(am_ascii_to_u16(s), name_u16, pid_u16)) return ERROR_INVALID_PARAMETER;
+    std::string name = am_u16_to_ascii(name_u16), pid = am_u16_to_ascii(pid_u16);
+    UINT32 need_name = (UINT32)name.size() + 1, need_pub = (UINT32)pid.size() + 1;
+    *nameLen = need_name;
+    *pubLen = need_pub;
+    if (!nameOut || have_name < need_name || !pubOut || have_pub < need_pub)
+        return ERROR_INSUFFICIENT_BUFFER;
+    if (!tt_mem_writable(nameOut, need_name) || !tt_mem_writable(pubOut, need_pub))
+        return ERROR_NOACCESS;
+    memcpy(nameOut, name.c_str(), need_name);
+    memcpy(pubOut, pid.c_str(), need_pub);
+    return ERROR_SUCCESS;
 }
 
 static WINAPI LONG tt_VerifyPackageIdA(const void *pkgId)
 {
-    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
+    PACKAGE_ID_A_KB2 id{};
+    std::u16string name_u16, rid_u16, pid_u16;
+    LONG err = ERROR_SUCCESS;
+    return am_parse_pkg_id_a(pkgId, id, name_u16, rid_u16, pid_u16, true, &err) ? ERROR_SUCCESS : err;
 }
 
 static WINAPI LONG tt_PackageIdFromFullNameA(const char *fullName, UINT32 flags, UINT32 *bufLen, BYTE *buf)
 {
     (void)flags;
-    if (!bufLen || !tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
-    std::string s;
-    if (!am_read_astr(fullName, s, 256)) return ERROR_INVALID_PARAMETER;
-    if (tt_VerifyPackageFullNameA(fullName) != ERROR_SUCCESS) return ERROR_INVALID_PARAMETER;
-    UINT32 need = 64u + (UINT32)s.size() + 1u;
+    if (!bufLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_NOACCESS;
     UINT32 cap = *bufLen;
+    if (!buf && cap > 0) return ERROR_INVALID_PARAMETER;
+    std::string s;
+    if (!am_read_astr(fullName, s, PKG_FULL_MAX_KB2 + 1)) return ERROR_INVALID_PARAMETER;
+    ParsedFullName parsed;
+    if (!parse_full_name(am_ascii_to_u16(s), parsed)) return ERROR_INVALID_PARAMETER;
+    std::string nm = am_u16_to_ascii(parsed.name);
+    std::string rid = am_u16_to_ascii(parsed.resource_id);
+    std::string pid = am_u16_to_ascii(parsed.publisher_id);
+    UINT32 need = (UINT32)(sizeof(PACKAGE_ID_A_KB2) + nm.size() + 1 + rid.size() + 1 + pid.size() + 1);
     *bufLen = need;
     if (!buf || cap < need) return ERROR_INSUFFICIENT_BUFFER;
     if (!tt_mem_writable(buf, need)) return ERROR_NOACCESS;
-    memset(buf, 0, need);
+    PACKAGE_ID_A_KB2 id{};
+    id.processorArchitecture = parsed.arch;
+    id.version.Major = parsed.major;
+    id.version.Minor = parsed.minor;
+    id.version.Build = parsed.build;
+    id.version.Revision = parsed.revision;
+    char *dst = (char *)(buf + sizeof(PACKAGE_ID_A_KB2));
+    id.name = dst;
+    memcpy(dst, nm.c_str(), nm.size() + 1);
+    dst += nm.size() + 1;
+    id.resourceId = dst;
+    memcpy(dst, rid.c_str(), rid.size() + 1);
+    dst += rid.size() + 1;
+    id.publisherId = dst;
+    memcpy(dst, pid.c_str(), pid.size() + 1);
+    memcpy(buf, &id, sizeof(id));
     return ERROR_SUCCESS;
 }
 
 static WINAPI LONG tt_PackageFamilyNameFromIdA(const void *pkgId, UINT32 *pLen, char *out)
 {
-    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
-    return am_write_astr("Unknown_0000000000000", pLen, out);
+    if (!pLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!out && *pLen > 0) return ERROR_INVALID_PARAMETER;
+    PACKAGE_ID_A_KB2 id{};
+    std::u16string name_u16, rid_u16, pid_u16;
+    LONG err = ERROR_SUCCESS;
+    if (!am_parse_pkg_id_a(pkgId, id, name_u16, rid_u16, pid_u16, false, &err)) return err;
+    std::string fam = am_u16_to_ascii(name_u16) + "_" + am_u16_to_ascii(pid_u16);
+    return am_write_astr(fam, pLen, out);
 }
 
 static WINAPI LONG tt_PackageFullNameFromIdA(const void *pkgId, UINT32 *pLen, char *out)
 {
-    if (!pkgId || !tt_mem_readable(pkgId, 32)) return ERROR_INVALID_PARAMETER;
-    return am_write_astr("Unknown_1.0.0.0_neutral__0000000000000", pLen, out);
+    if (!pLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!out && *pLen > 0) return ERROR_INVALID_PARAMETER;
+    PACKAGE_ID_A_KB2 id{};
+    std::u16string name_u16, rid_u16, pid_u16;
+    LONG err = ERROR_SUCCESS;
+    if (!am_parse_pkg_id_a(pkgId, id, name_u16, rid_u16, pid_u16, true, &err)) return err;
+    const char16_t *arch_w = arch_to_name(id.processorArchitecture);
+    if (!arch_w) return ERROR_INVALID_PARAMETER;
+    char ver[32];
+    snprintf(ver, sizeof ver, "%u.%u.%u.%u",
+             id.version.Major, id.version.Minor, id.version.Build, id.version.Revision);
+    std::string full = am_u16_to_ascii(name_u16) + "_" + ver + "_" +
+                       am_u16_to_ascii(arch_w) + "_" + am_u16_to_ascii(rid_u16) + "_" +
+                       am_u16_to_ascii(pid_u16);
+    return am_write_astr(full, pLen, out);
 }
 
 /* ---- 3. Package Info2/3, StatusForUserSid, Globalization, MSIX, Extension, Protocol, PSM (46) ---- */
 static WINAPI LONG tt_GetCurrentPackagePath2(DWORD pathType, UINT32 *pLen, WCHAR *path)
 {
-    (void)pathType;
-    if (pLen && tt_mem_writable(pLen, sizeof(UINT32))) *pLen = 0;
-    (void)path;
+    if (!pLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(pLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if ((!path && *pLen > 0) || pathType > 4u) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
 static WINAPI LONG tt_GetCurrentPackageInfo2(UINT32 flags, DWORD pathType, UINT32 *bufLen, BYTE *buf, UINT32 *count)
 {
-    (void)flags; (void)pathType; (void)buf;
-    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
-    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    (void)flags;
+    if (!bufLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (count && !tt_mem_writable(count, sizeof(UINT32))) return ERROR_NOACCESS;
+    if ((!buf && *bufLen > 0) || pathType > 4u) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
 static WINAPI LONG tt_GetCurrentPackageInfo3(UINT32 flags, DWORD infoType, UINT32 *bufLen, void *buf, UINT32 *count)
 {
-    (void)flags; (void)infoType; (void)buf;
-    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
-    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    (void)flags; (void)infoType;
+    if (!bufLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (count && !tt_mem_writable(count, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buf && *bufLen > 0) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
 static WINAPI LONG tt_GetCurrentPackageInfo_PackageNameAliases(UINT32 *bufLen, BYTE *buf, UINT32 *count)
 {
-    (void)buf;
-    if (bufLen && tt_mem_writable(bufLen, sizeof(UINT32))) *bufLen = 0;
-    if (count && tt_mem_writable(count, sizeof(UINT32))) *count = 0;
+    if (!bufLen) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(bufLen, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (count && !tt_mem_writable(count, sizeof(UINT32))) return ERROR_NOACCESS;
+    if (!buf && *bufLen > 0) return ERROR_INVALID_PARAMETER;
     return ERR_APPMODEL_NO_PKG;
 }
 static WINAPI LONG tt_GetPackageInfo2(HANDLE pkgRef, UINT32 flags, DWORD pathType, UINT32 *bufLen, BYTE *buf, UINT32 *count)
@@ -3562,23 +3711,15 @@ static WINAPI LONG tt_GetPackageNameAliasesByPackageFullName(const WCHAR *fullNa
 }
 static WINAPI LONG tt_GetPackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 *status)
 {
-    (void)sid;
-    if (!status || !tt_mem_writable(status, sizeof(UINT32))) return ERROR_INVALID_PARAMETER;
-    *status = 0;
-    std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
+    return tt_GetPackageStatusForUser((void *)sid, fullName, status);
 }
 static WINAPI LONG tt_GetEffectivePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 *status)
 {
-    return tt_GetPackageStatusForUserSid(sid, fullName, status);
+    return tt_GetEffectivePackageStatusForUser((void *)sid, fullName, status);
 }
 static WINAPI LONG tt_UpdatePackageStatusForUserSid(const void *sid, const WCHAR *fullName, UINT32 status)
 {
-    (void)sid; (void)status;
-    std::u16string s;
-    if (!am_read_wstr(fullName, s, 256) || s.empty()) return ERROR_INVALID_PARAMETER;
-    return ERROR_SUCCESS;
+    return tt_UpdatePackageStatusForUser((void *)sid, fullName, status);
 }
 static WINAPI LONG tt_GetCurrentPackageGlobalizationContext(DWORD idx, DWORD flags, void **ctxOut)
 {

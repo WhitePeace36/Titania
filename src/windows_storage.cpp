@@ -13,6 +13,7 @@
 #include "util/ascii.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
+#include "util/com_box.h"
 #include "util/win_path.h"
 #include "com.h"
 #include "winrt.h"
@@ -265,15 +266,15 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return p->GetIids(c, i); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return p->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
-        HRESULT WINAPI get_Size(uint64_t *v) override { return p->inner ? p->inner->get_Size(v) : E_FAIL; }
-        HRESULT WINAPI put_Size(uint64_t v) override { return p->inner ? p->inner->put_Size(v) : E_FAIL; }
-        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { return p->inner ? p->inner->GetInputStreamAt(pos, s) : E_FAIL; }
-        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { return p->inner ? p->inner->GetOutputStreamAt(pos, s) : E_FAIL; }
-        HRESULT WINAPI get_Position(uint64_t *v) override { return p->inner ? p->inner->get_Position(v) : E_FAIL; }
-        HRESULT WINAPI Seek(uint64_t pos) override { return p->inner ? p->inner->Seek(pos) : E_FAIL; }
-        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { return p->inner ? p->inner->CloneStream(s) : E_FAIL; }
-        HRESULT WINAPI get_CanRead(uint8_t *v) override { return p->inner ? p->inner->get_CanRead(v) : E_FAIL; }
-        HRESULT WINAPI get_CanWrite(uint8_t *v) override { return p->inner ? p->inner->get_CanWrite(v) : E_FAIL; }
+        HRESULT WINAPI get_Size(uint64_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_Size(v); }
+        HRESULT WINAPI put_Size(uint64_t v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->put_Size(v); }
+        HRESULT WINAPI GetInputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->GetInputStreamAt(pos, s); }
+        HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->GetOutputStreamAt(pos, s); }
+        HRESULT WINAPI get_Position(uint64_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_Position(v); }
+        HRESULT WINAPI Seek(uint64_t pos) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->Seek(pos); }
+        HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->CloneStream(s); }
+        HRESULT WINAPI get_CanRead(uint8_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_CanRead(v); }
+        HRESULT WINAPI get_CanWrite(uint8_t *v) override { if (!p->inner) return E_FAIL; tt::AppCall app; return p->inner->get_CanWrite(v); }
     };
     struct InputTearOff final : IInputStream_ {
         RasWithContentTypeObj *p;
@@ -286,7 +287,9 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI ReadAsync(tt::IInspectable *buf, uint32_t count, uint32_t opts, tt::IInspectable **op) override
         {
-            return p->inner_in ? p->inner_in->ReadAsync(buf, count, opts, op) : E_NOINTERFACE;
+            if (!p->inner_in) return E_NOINTERFACE;
+            tt::AppCall app;
+            return p->inner_in->ReadAsync(buf, count, opts, op);
         }
     };
     struct OutputTearOff final : IOutputStream_ {
@@ -300,11 +303,15 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI WriteAsync(tt::IInspectable *buf, tt::IInspectable **op) override
         {
-            return p->inner_out ? p->inner_out->WriteAsync(buf, op) : E_NOINTERFACE;
+            if (!p->inner_out) return E_NOINTERFACE;
+            tt::AppCall app;
+            return p->inner_out->WriteAsync(buf, op);
         }
         HRESULT WINAPI FlushAsync(tt::IInspectable **op) override
         {
-            return p->inner_out ? p->inner_out->FlushAsync(op) : E_NOINTERFACE;
+            if (!p->inner_out) return E_NOINTERFACE;
+            tt::AppCall app;
+            return p->inner_out->FlushAsync(op);
         }
     };
     struct ClosableTearOff final : IClosable_ {
@@ -318,7 +325,9 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            return p->inner_close ? p->inner_close->Close() : S_OK;
+            if (!p->inner_close) return S_OK;
+            tt::AppCall app;
+            return p->inner_close->Close();
         }
     };
 
@@ -339,6 +348,7 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
           ct_iface(this), ras_iface(this), in_iface(this), out_iface(this), close_iface(this)
     {
         if (inner) {
+            tt::AppCall app;
             inner->AddRef();
             void *p = nullptr;
             if (SUCCEEDED(inner->QueryInterface(IID_IInputStream, &p))) inner_in = static_cast<IInputStream_ *>(p);
@@ -350,10 +360,10 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     }
     ~RasWithContentTypeObj()
     {
-        if (inner_in) inner_in->Release();
-        if (inner_out) inner_out->Release();
-        if (inner_close) inner_close->Release();
-        if (inner) inner->Release();
+        tt::com_release_safe(inner_in);
+        tt::com_release_safe(inner_out);
+        tt::com_release_safe(inner_close);
+        tt::com_release_safe(inner);
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -362,33 +372,35 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject ||
-            *piid == IID_IRandomAccessStreamWithContentType) {
+        GUID g{};
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject ||
+            g == IID_IRandomAccessStreamWithContentType) {
             AddRef();
             *out = static_cast<IRandomAccessStreamWithContentType_ *>(this);
             return S_OK;
         }
-        if (*piid == IID_IContentTypeProvider) {
+        if (g == IID_IContentTypeProvider) {
             AddRef();
             *out = static_cast<IContentTypeProvider_ *>(&ct_iface);
             return S_OK;
         }
-        if (inner && iid == IID_IRandomAccessStream) {
+        if (inner && g == IID_IRandomAccessStream) {
             AddRef();
             *out = static_cast<IRandomAccessStream_ *>(&ras_iface);
             return S_OK;
         }
-        if (inner_in && iid == IID_IInputStream) {
+        if (inner_in && g == IID_IInputStream) {
             AddRef();
             *out = static_cast<IInputStream_ *>(&in_iface);
             return S_OK;
         }
-        if (inner_out && iid == IID_IOutputStream) {
+        if (inner_out && g == IID_IOutputStream) {
             AddRef();
             *out = static_cast<IOutputStream_ *>(&out_iface);
             return S_OK;
         }
-        if (inner_close && iid == IID_IClosable) {
+        if (inner_close && g == IID_IClosable) {
             AddRef();
             *out = static_cast<IClosable_ *>(&close_iface);
             return S_OK;
@@ -583,6 +595,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
 
 /* Completed IAsyncOperation<IRandomAccessStreamWithContentType *> */
 struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
+    static constexpr HRESULT E_ILLEGAL_METHOD_CALL_WS = (HRESULT)0x8000000Eu;
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedOpenReadOp *p;
         explicit AsyncInfoTearOff(CompletedOpenReadOp *o) : p(o) {}
@@ -595,23 +608,26 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
             if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             *id = p->id;
             return S_OK;
         }
         HRESULT WINAPI get_Status(int *status) override
         {
             if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) { *status = 4; return E_ILLEGAL_METHOD_CALL_WS; }
             *status = FAILED(p->err_hr) ? 3 : 1; /* AsyncStatus::Error / Completed */
             return S_OK;
         }
         HRESULT WINAPI get_ErrorCode(HRESULT *err) override
         {
             if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             *err = p->err_hr;
             return S_OK;
         }
-        HRESULT WINAPI Cancel() override { return S_OK; }
-        HRESULT WINAPI Close() override { return S_OK; }
+        HRESULT WINAPI Cancel() override { return p->closed.load(std::memory_order_acquire) ? E_ILLEGAL_METHOD_CALL_WS : S_OK; }
+        HRESULT WINAPI Close() override { p->close(); return S_OK; }
     };
 
     std::atomic<ULONG> ref{1};
@@ -620,23 +636,36 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT err_hr;
     const char16_t *cls_name;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    IAsyncOpCompletedHandler_ *handler = nullptr;
+    tt::ComBox<IAsyncOpCompletedHandler_> handler;
     bool handler_assigned = false;
-    tt::IInspectable *result;
+    std::atomic<bool> closed{false};
+    tt::ComBox<tt::IInspectable> result;
     AsyncInfoTearOff info_iface;
 
     explicit CompletedOpenReadOp(tt::IInspectable *res, HRESULT hr = S_OK,
                                  const GUID &iid = IID_IAsyncOp_RasWithCT,
                                  const char16_t *name = u"Windows.Foundation.IAsyncOperation`1<Windows.Storage.Streams.IRandomAccessStreamWithContentType>")
-        : id(g_async_id.fetch_add(1)), op_iid(iid), err_hr(hr), cls_name(name), result(res), info_iface(this)
-    {
-        if (result) result->AddRef();
-    }
+        : id(g_async_id.fetch_add(1)), op_iid(iid), err_hr(hr), cls_name(name),
+          result(res ? tt::ComBox<tt::IInspectable>::retain(res) : tt::ComBox<tt::IInspectable>{}), info_iface(this)
+    {}
     ~CompletedOpenReadOp()
     {
-        if (handler) { tt::AppCall app; handler->Release(); }
-        if (result) result->Release();
+        handler.reset();
+        result.reset();
         pthread_mutex_destroy(&lock);
+    }
+    void close()
+    {
+        tt::ComBox<IAsyncOpCompletedHandler_> drop_h;
+        tt::ComBox<tt::IInspectable> drop_r;
+        {
+            tt::ScopedLock lk(lock);
+            closed.store(true, std::memory_order_release);
+            drop_h.swap(handler);
+            drop_r.swap(result);
+        }
+        drop_h.reset();
+        drop_r.reset();
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -682,23 +711,20 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
-        if (h) { tt::AppCall app; h->AddRef(); }
-        bool already = false;
+        tt::ComBox<IAsyncOpCompletedHandler_> box = h ? tt::ComBox<IAsyncOpCompletedHandler_>::retain(h) : tt::ComBox<IAsyncOpCompletedHandler_>{};
+        if (h && !box) return E_OUTOFMEMORY;
+        HRESULT err = S_OK;
         {
             tt::ScopedLock lk(lock);
-            if (handler_assigned) already = true;
-            else { handler_assigned = true; handler = h; }
+            if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
+            else if (handler_assigned) err = (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
+            else { handler_assigned = true; handler = box; }
         }
-        if (already) {
-            if (h) { tt::AppCall app; h->Release(); }
-            return (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
-        }
-        if (h) {
+        if (FAILED(err)) return err;
+        if (box) {
             int st = FAILED(err_hr) ? 3 : 1;
             AddRef();
-            { tt::AppCall app; h->AddRef(); }
-            { tt::AppCall app; h->Invoke(this, st); }
-            { tt::AppCall app; h->Release(); }
+            { tt::AppCall app; box->Invoke(this, st); }
             Release();
         }
         return S_OK;
@@ -707,27 +733,39 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
-        IAsyncOpCompletedHandler_ *cur = nullptr;
+        tt::ComBox<IAsyncOpCompletedHandler_> cur;
         {
             tt::ScopedLock lk(lock);
+            if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             cur = handler;
         }
-        if (cur) { tt::AppCall app; cur->AddRef(); }
-        *h = cur;
+        if (cur) {
+            { tt::AppCall app; cur->AddRef(); }
+            *h = cur.get();
+        }
         return S_OK;
     }
     HRESULT WINAPI GetResults(tt::IInspectable **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (FAILED(err_hr)) return err_hr;
-        *out = result;
-        if (result) result->AddRef();
+        tt::ComBox<tt::IInspectable> res;
+        {
+            tt::ScopedLock lk(lock);
+            if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
+            if (FAILED(err_hr)) return err_hr;
+            res = result;
+        }
+        if (res) {
+            { tt::AppCall app; res->AddRef(); }
+            *out = res.get();
+        }
         return S_OK;
     }
 };
 
 struct CompletedWsAsyncAction final : IAsyncAction_ws {
+    static constexpr HRESULT E_ILLEGAL_METHOD_CALL_WS = (HRESULT)0x8000000Eu;
     struct AsyncInfoTearOff final : IAsyncInfo_ {
         CompletedWsAsyncAction *p;
         explicit AsyncInfoTearOff(CompletedWsAsyncAction *o) : p(o) {}
@@ -740,39 +778,53 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
         HRESULT WINAPI get_Id(uint32_t *id) override
         {
             if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             *id = p->id;
             return S_OK;
         }
         HRESULT WINAPI get_Status(int *status) override
         {
             if (!status || !tt_mem_writable(status, sizeof(*status))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) { *status = 4; return E_ILLEGAL_METHOD_CALL_WS; }
             *status = FAILED(p->err_hr) ? 3 : 1;
             return S_OK;
         }
         HRESULT WINAPI get_ErrorCode(HRESULT *err) override
         {
             if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
+            if (p->closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
             *err = p->err_hr;
             return S_OK;
         }
-        HRESULT WINAPI Cancel() override { return S_OK; }
-        HRESULT WINAPI Close() override { return S_OK; }
+        HRESULT WINAPI Cancel() override { return p->closed.load(std::memory_order_acquire) ? E_ILLEGAL_METHOD_CALL_WS : S_OK; }
+        HRESULT WINAPI Close() override { p->close(); return S_OK; }
     };
 
     std::atomic<ULONG> ref{1};
     uint32_t id;
     HRESULT err_hr;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    IAsyncOpCompletedHandler_ *handler = nullptr;
+    tt::ComBox<IAsyncOpCompletedHandler_> handler;
     bool handler_assigned = false;
+    std::atomic<bool> closed{false};
     AsyncInfoTearOff info_iface;
 
     explicit CompletedWsAsyncAction(HRESULT hr)
         : id(g_async_id.fetch_add(1)), err_hr(hr), info_iface(this) {}
     ~CompletedWsAsyncAction()
     {
-        if (handler) { tt::AppCall app; handler->Release(); }
+        handler.reset();
         pthread_mutex_destroy(&lock);
+    }
+    void close()
+    {
+        tt::ComBox<IAsyncOpCompletedHandler_> drop_h;
+        {
+            tt::ScopedLock lk(lock);
+            closed.store(true, std::memory_order_release);
+            drop_h.swap(handler);
+        }
+        drop_h.reset();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -797,23 +849,20 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
         if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
-        if (h) { tt::AppCall app; h->AddRef(); }
-        bool already = false;
+        tt::ComBox<IAsyncOpCompletedHandler_> box = h ? tt::ComBox<IAsyncOpCompletedHandler_>::retain(h) : tt::ComBox<IAsyncOpCompletedHandler_>{};
+        if (h && !box) return E_OUTOFMEMORY;
+        HRESULT err = S_OK;
         {
             tt::ScopedLock lk(lock);
-            if (handler_assigned) already = true;
-            else { handler_assigned = true; handler = h; }
+            if (closed.load(std::memory_order_acquire)) err = E_ILLEGAL_METHOD_CALL_WS;
+            else if (handler_assigned) err = (HRESULT)0x80000018u;
+            else { handler_assigned = true; handler = box; }
         }
-        if (already) {
-            if (h) { tt::AppCall app; h->Release(); }
-            return (HRESULT)0x80000018u;
-        }
-        if (h) {
+        if (FAILED(err)) return err;
+        if (box) {
             int st = FAILED(err_hr) ? 3 : 1;
             AddRef();
-            { tt::AppCall app; h->AddRef(); }
-            { tt::AppCall app; h->Invoke(this, st); }
-            { tt::AppCall app; h->Release(); }
+            { tt::AppCall app; box->Invoke(this, st); }
             Release();
         }
         return S_OK;
@@ -822,13 +871,23 @@ struct CompletedWsAsyncAction final : IAsyncAction_ws {
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
         *h = nullptr;
-        IAsyncOpCompletedHandler_ *cur = nullptr;
-        { tt::ScopedLock lk(lock); cur = handler; }
-        if (cur) { tt::AppCall app; cur->AddRef(); }
-        *h = cur;
+        tt::ComBox<IAsyncOpCompletedHandler_> cur;
+        {
+            tt::ScopedLock lk(lock);
+            if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
+            cur = handler;
+        }
+        if (cur) {
+            { tt::AppCall app; cur->AddRef(); }
+            *h = cur.get();
+        }
         return S_OK;
     }
-    HRESULT WINAPI GetResults(void) override { return err_hr; }
+    HRESULT WINAPI GetResults(void) override
+    {
+        if (closed.load(std::memory_order_acquire)) return E_ILLEGAL_METHOD_CALL_WS;
+        return err_hr;
+    }
 };
 
 struct BasicPropertiesObj final : IBasicProperties_ws {
@@ -974,7 +1033,7 @@ struct InMemoryRasFactory final : tt::IActivationFactory {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IActivationFactory) {
+        if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             return S_OK;
         }
@@ -1096,7 +1155,8 @@ struct RasRefFactory final : tt::IActivationFactory {
         {
             if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
             *out = nullptr;
-            if (!stream || !tt_mem_readable(stream, sizeof(void *))) return E_POINTER;
+            if (!stream) return E_POINTER;
+            if (!tt_probe_com_iface(stream, 15, true)) return E_INVALIDARG;
             *out = new (std::nothrow) RandomAccessStreamRefObj(stream, u"application/octet-stream");
             return *out ? S_OK : E_OUTOFMEMORY;
         }
@@ -1821,10 +1881,14 @@ struct WsInspectableVecViewObj final : IVectorView_Inspectable_ws {
     {
         if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
         *actual = 0;
-        if (!cap || start >= items.size()) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
-            return E_POINTER;
+        if (cap) {
+            size_t bytes = 0;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(void *), &bytes) || !tt_mem_writable(out, bytes))
+                return E_POINTER;
+            memset(out, 0, bytes);
+        }
+        if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
+        if (!cap || start == items.size()) return S_OK;
         uint32_t n = 0;
         for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {
             if (items[i]) { tt::AppCall app; items[i]->AddRef(); }
@@ -2519,10 +2583,14 @@ struct AccessListEntryViewObj final : IVectorView_AccessListEntry_ws {
     {
         if (!actual || !tt_mem_writable(actual, sizeof(*actual))) return E_POINTER;
         *actual = 0;
-        if (!cap || start >= items.size()) return S_OK;
-        size_t bytes = 0;
-        if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
-            return E_POINTER;
+        if (cap) {
+            size_t bytes = 0;
+            if (!out || !tt::checked_mul((size_t)cap, sizeof(AccessListEntry_ws), &bytes) || !tt_mem_writable(out, bytes))
+                return E_POINTER;
+            memset(out, 0, bytes);
+        }
+        if (start > items.size()) return (HRESULT)0x8000000Bu /* E_BOUNDS */;
+        if (!cap || start == items.size()) return S_OK;
         auto del = (HRESULT (WINAPI *)(HSTRING))tt_builtin_lookup("combase", "WindowsDeleteString");
         uint32_t n = 0;
         for (size_t i = start; i < items.size() && n < cap; ++i, ++n) {

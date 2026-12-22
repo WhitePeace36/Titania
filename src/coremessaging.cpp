@@ -412,15 +412,21 @@ public:
     {
         return tt_hstring_create(u"Windows.Foundation.IAsyncAction", name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
 
     HRESULT WINAPI put_Completed(IAsyncActionCompletedHandler_CM *handler) override
     {
+        if (handler && !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         AsyncHandlerNode *node = nullptr;
         if (handler) {
             node = new (std::nothrow) AsyncHandlerNode{ 1, handler };
             if (!node) return E_OUTOFMEMORY;
-            handler->AddRef();
+            { tt::AppCall app; handler->AddRef(); }
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
@@ -435,16 +441,18 @@ public:
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         handler_assigned_ = true;
+        handler_node_ = node;
         if (status_ == ASYNC_COMPLETED_ && !handler_invoked_) {
             handler_invoked_ = true;
-            to_invoke = node;
-        } else {
-            handler_node_ = node;
+            if (node) {
+                node->addref();
+                to_invoke = node;
+            }
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
             AddRef();
-            to_invoke->handler->Invoke(this, ASYNC_COMPLETED_);
+            { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
             to_invoke->release();
             Release();
         }
@@ -464,7 +472,7 @@ public:
         if (node) node->addref();
         pthread_mutex_unlock(&lock_);
         IAsyncActionCompletedHandler_CM *h = node ? node->handler : nullptr;
-        if (h) h->AddRef();
+        if (h) { tt::AppCall app; h->AddRef(); }
         if (node) node->release();
         *handler = h;
         return S_OK;
@@ -541,13 +549,13 @@ public:
         status_ = ASYNC_COMPLETED_;
         if (handler_node_ && !handler_invoked_) {
             handler_invoked_ = true;
+            handler_node_->addref();
             to_invoke = handler_node_;
-            handler_node_ = nullptr;
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
             AddRef();
-            to_invoke->handler->Invoke(this, ASYNC_COMPLETED_);
+            { tt::AppCall app; to_invoke->handler->Invoke(this, ASYNC_COMPLETED_); }
             to_invoke->release();
             Release();
         }
@@ -662,15 +670,20 @@ public:
     {
         return tt_hstring_create(u"Windows.System.DispatcherQueueTimer", name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
 
     HRESULT WINAPI get_Interval(TimeSpan_ *value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         pthread_mutex_lock(&lock_);
         int64_t dur = interval_100ns_;
         pthread_mutex_unlock(&lock_);
-        value->Duration = dur;
+        memcpy(&value->Duration, &dur, sizeof(dur));
         return S_OK;
     }
     HRESULT WINAPI put_Interval(TimeSpan_ value) override
@@ -686,7 +699,7 @@ public:
     }
     HRESULT WINAPI get_IsRunning(BYTE *value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         pthread_mutex_lock(&lock_);
         BYTE r = running_ ? 1 : 0;
         pthread_mutex_unlock(&lock_);
@@ -695,7 +708,7 @@ public:
     }
     HRESULT WINAPI get_IsRepeating(BYTE *value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         pthread_mutex_lock(&lock_);
         BYTE rep = repeating_ ? 1 : 0;
         pthread_mutex_unlock(&lock_);
@@ -713,18 +726,20 @@ public:
     HRESULT WINAPI Stop() override;
     HRESULT WINAPI add_Tick(ITypedEventHandler_CM_ *handler, EventRegistrationToken *token) override
     {
-        if (!token) return E_POINTER;
-        token->value = 0;
-        if (!handler) return E_INVALIDARG;
+        if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
+        EventRegistrationToken zero = { 0 };
+        memcpy(token, &zero, sizeof(zero));
+        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
         if (!node) return E_OUTOFMEMORY;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
         ticks_.push_back(node);
         pthread_mutex_unlock(&lock_);
-        token->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        memcpy(token, &out_tok, sizeof(out_tok));
         return S_OK;
     }
     HRESULT WINAPI remove_Tick(EventRegistrationToken token) override
@@ -789,9 +804,9 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
             else cm_post_message(msg_hwnd_, WM_DQ_DESTROY_, 0, 0);
             msg_hwnd_ = nullptr;
         }
-        for (auto *h : q_high_) if (h) h->Release();
-        for (auto *h : q_normal_) if (h) h->Release();
-        for (auto *h : q_low_) if (h) h->Release();
+        for (auto *h : q_high_) tt::com_release_safe(h);
+        for (auto *h : q_normal_) tt::com_release_safe(h);
+        for (auto *h : q_low_) tt::com_release_safe(h);
         for (auto *n : on_starting_) if (n) n->release();
         for (auto *n : on_completed_) if (n) n->release();
         for (auto *a : shutdown_actions_) if (a) a->Release();
@@ -915,8 +930,8 @@ public:
             IDispatcherQueueHandler_ *cb = pop_next_locked();
             pthread_mutex_unlock(&lock_);
             if (!cb) break;
-            cb->Invoke();
-            cb->Release();
+            if (tt_probe_com_iface(cb, 4, true)) { tt::AppCall app; cb->Invoke(); }
+            tt::com_release_safe(cb);
             done++;
         }
 
@@ -959,7 +974,7 @@ public:
                 starting_dispatching_ = true;
                 pthread_mutex_unlock(&lock_);
                 for (auto *n : starting) {
-                    n->handler->Invoke(this, args);
+                    if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, args); }
                     n->release();
                 }
                 pthread_mutex_lock(&lock_);
@@ -1097,7 +1112,7 @@ public:
 
         /* 4. Fire ShutdownCompleted handlers & complete all pending ShutdownQueueAsync actions (unlocked). */
         for (auto *n : completed) {
-            n->handler->Invoke(this, nullptr);
+            if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, nullptr); }
             n->release();
         }
 
@@ -1229,12 +1244,17 @@ public:
     {
         return tt_hstring_create(u"Windows.System.DispatcherQueue", name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
 
     /* IDispatcherQueue */
     HRESULT WINAPI CreateTimer(IDispatcherQueueTimer_CM **result) override
     {
-        if (!result) return E_POINTER;
+        if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
         *result = nullptr;
         pthread_mutex_lock(&lock_);
         UINT_PTR tid = next_timer_id_++;
@@ -1255,11 +1275,11 @@ public:
 
     HRESULT WINAPI TryEnqueueWithPriority(int32_t priority, IDispatcherQueueHandler_ *callback, BYTE *result) override
     {
-        if (!result) return E_POINTER;
+        if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
         *result = 0;
-        if (!callback) return E_INVALIDARG;
+        if (!callback || !tt_probe_com_iface(callback, 4, true)) return E_INVALIDARG;
 
-        callback->AddRef();
+        { tt::AppCall app; callback->AddRef(); }
         HWND h = nullptr;
         bool ok = false;
         pthread_mutex_lock(&lock_);
@@ -1273,7 +1293,7 @@ public:
         pthread_mutex_unlock(&lock_);
 
         if (!ok) {
-            callback->Release();
+            tt::com_release_safe(callback);
             return S_OK;
         }
         cm_post_message(h, WM_DQ_WAKE_, 0, 0);
@@ -1283,18 +1303,20 @@ public:
 
     HRESULT WINAPI add_ShutdownStarting(ITypedEventHandler_CM_ *handler, EventRegistrationToken *token) override
     {
-        if (!token) return E_POINTER;
-        token->value = 0;
-        if (!handler) return E_INVALIDARG;
+        if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
+        EventRegistrationToken zero = { 0 };
+        memcpy(token, &zero, sizeof(zero));
+        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
         if (!node) return E_OUTOFMEMORY;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
         on_starting_.push_back(node);
         pthread_mutex_unlock(&lock_);
-        token->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        memcpy(token, &out_tok, sizeof(out_tok));
         return S_OK;
     }
     HRESULT WINAPI remove_ShutdownStarting(EventRegistrationToken token) override
@@ -1310,18 +1332,20 @@ public:
     }
     HRESULT WINAPI add_ShutdownCompleted(ITypedEventHandler_CM_ *handler, EventRegistrationToken *token) override
     {
-        if (!token) return E_POINTER;
-        token->value = 0;
-        if (!handler) return E_INVALIDARG;
+        if (!token || !tt_mem_writable(token, sizeof(*token))) return E_POINTER;
+        EventRegistrationToken zero = { 0 };
+        memcpy(token, &zero, sizeof(zero));
+        if (!handler || !tt_probe_com_iface(handler, 4, true)) return E_INVALIDARG;
         HandlerNode *node = new (std::nothrow) HandlerNode{ 0, handler, 1 };
         if (!node) return E_OUTOFMEMORY;
-        handler->AddRef();
+        { tt::AppCall app; handler->AddRef(); }
         pthread_mutex_lock(&lock_);
         int64_t tok = next_tok_++;
         node->token = tok;
         on_completed_.push_back(node);
         pthread_mutex_unlock(&lock_);
-        token->value = tok;
+        EventRegistrationToken out_tok = { tok };
+        memcpy(token, &out_tok, sizeof(out_tok));
         return S_OK;
     }
     HRESULT WINAPI remove_ShutdownCompleted(EventRegistrationToken token) override
@@ -1345,7 +1369,7 @@ HRESULT WINAPI DispatcherQueue2TearOff::GetRuntimeClassName(HSTRING *name) { ret
 HRESULT WINAPI DispatcherQueue2TearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
 HRESULT WINAPI DispatcherQueue2TearOff::get_HasThreadAccess(BYTE *value)
 {
-    if (!value) return E_POINTER;
+    if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
     DWORD tid = owner->owner_tid();
     *value = (tid != 0 && cm_current_tid() == tid) ? 1 : 0;
     return S_OK;
@@ -1396,11 +1420,13 @@ void DispatcherQueueTimerImpl::stop_on_shutdown()
 
 void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
 {
+    AddRef();
     std::vector<HandlerNode *> handlers;
     bool one_shot = false;
     pthread_mutex_lock(&lock_);
     if (!running_) {
         pthread_mutex_unlock(&lock_);
+        Release();
         return;
     }
     if (!repeating_) {
@@ -1417,9 +1443,10 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
         if (h) cm_kill_timer(h, timer_id_);
     }
     for (auto *n : handlers) {
-        n->handler->Invoke(this, nullptr);
+        if (tt_probe_com_iface(n->handler, 4, true)) { tt::AppCall app; n->handler->Invoke(this, nullptr); }
         n->release();
     }
+    Release();
 }
 
 /* ---- ShutdownDeferralObj & ShutdownStartingArgs deferred bodies */
@@ -1679,11 +1706,16 @@ public:
     {
         return tt_hstring_create(u"Windows.System.DispatcherQueueController", name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
 
     HRESULT WINAPI get_DispatcherQueue(IDispatcherQueue_CM **value) override
     {
-        if (!value) return E_POINTER;
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
         *value = nullptr;
         if (!queue_) return E_FAIL;
         queue_->AddRef();
@@ -1693,7 +1725,7 @@ public:
 
     HRESULT WINAPI ShutdownQueueAsync(IAsyncAction_CM **operation) override
     {
-        if (!operation) return E_POINTER;
+        if (!operation || !tt_mem_writable(operation, sizeof(*operation))) return E_POINTER;
         *operation = nullptr;
         if (!queue_) return E_FAIL;
         return queue_->request_shutdown(operation);
@@ -1825,10 +1857,16 @@ public:
     {
         return tt_winrt_factory_class_name(name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
     {
-        if (out) *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         return E_NOTIMPL;
     }
 };
@@ -1841,7 +1879,7 @@ HRESULT WINAPI DqStaticsTearOff::GetRuntimeClassName(HSTRING *name) { return own
 HRESULT WINAPI DqStaticsTearOff::GetTrustLevel(int *level) { return owner->GetTrustLevel(level); }
 HRESULT WINAPI DqStaticsTearOff::GetForCurrentThread(IDispatcherQueue_CM **result)
 {
-    if (!result) return E_POINTER;
+    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
     *result = nullptr;
     DWORD tid = cm_current_tid();
     DispatcherQueueImpl *q = nullptr;
@@ -1900,10 +1938,16 @@ public:
     {
         return tt_winrt_factory_class_name(name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
     HRESULT WINAPI ActivateInstance(IInspectable **out) override
     {
-        if (out) *out = nullptr;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
         return E_NOTIMPL;
     }
 };
@@ -1922,7 +1966,8 @@ HRESULT WINAPI DqcStaticsTearOff::CreateOnDedicatedThread(IDispatcherQueueContro
 
 HRESULT dq_factory(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     static DispatcherQueueFactory *cached = nullptr;
     DispatcherQueueFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {
@@ -1937,7 +1982,8 @@ HRESULT dq_factory(const GUID &iid, void **out)
 
 HRESULT dqc_factory(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     static DispatcherQueueControllerFactory *cached = nullptr;
     DispatcherQueueControllerFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {
@@ -2288,8 +2334,9 @@ static WINAPI HRESULT tt_cm_DllCanUnloadNow() { return S_FALSE; }
 
 static WINAPI HRESULT tt_cm_DllGetActivationFactory(HSTRING activatableClassId, tt::IActivationFactory **factory)
 {
-    if (!factory) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
     *factory = nullptr;
+    if (!activatableClassId) return E_INVALIDARG;
     uint32_t len = 0;
     const WCHAR *buf = tt_hstring_buffer(activatableClassId, &len);
     if (!buf || !len) return E_INVALIDARG;
@@ -2337,9 +2384,10 @@ static WINAPI HRESULT tt_ta_DllGetActivationFactory(HSTRING activatableClassId, 
 
 static WINAPI HRESULT tt_ta_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
-    if (!ppv) return E_POINTER;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    if (!rclsid || !riid) return E_INVALIDARG;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
     return CLASS_E_CLASSNOTAVAILABLE_CM_;
 }
 

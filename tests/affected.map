@@ -8385,3 +8385,12 @@ src/dshow_render.cpp           ^(test_p2_com_notimpl_w6_1440|test_p2_com_dshow_1
 src/shdocvw.cpp                ^(test_p2_com_notimpl_w6_1440|test_p2_ieframe_w1_1440)\b
 src/urlmon.cpp                 ^(test_p2_com_notimpl_w6_1440|urlmon)\b
 tests/test_p2_com_notimpl_w6_1440.c ^test_p2_com_notimpl_w6_1440\b
+src/coremessaging.cpp          ^(test_p2_winrt_uwp_edge_1440|p2_com_winrt_1440)\b
+src/winrt_net.cpp              ^test_p2_winrt_uwp_edge_1440\b
+src/winrt_gamebar.cpp          ^test_p2_winrt_uwp_edge_1440\b
+src/winrt.cpp                  ^test_p2_winrt_uwp_edge_1440\b
+src/combase_winrt_co_ext.cpp   ^(test_p2_winrt_uwp_edge_1440|combase_winrt_co_557)\b
+src/windows_storage.cpp        ^(test_p2_winrt_uwp_edge_1440|p2_com_winrt_1440|storage)\b
+src/appmodel.cpp               ^(test_p2_winrt_uwp_edge_1440|appmodel)\b
+src/kernelbase_appmodel_ext.cpp ^(test_p2_winrt_uwp_edge_1440|kernelbase_appmodel_547)\b
+tests/test_p2_winrt_uwp_edge_1440.c ^test_p2_winrt_uwp_edge_1440\b

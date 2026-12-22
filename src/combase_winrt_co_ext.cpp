@@ -1497,7 +1497,7 @@ static WINAPI HRESULT tt_RoGetActivatableClassRegistration(HSTRING activatableCl
         void *fac = nullptr;
         HRESULT hr = get_fac(activatableClassId, &IID_IActivationFactory, &fac);
         if (hr >= 0 && fac) {
-            ((tt::IUnknown *)fac)->Release();
+            tt_com_safe_release(fac);
             found = true;
         }
     }
@@ -1564,17 +1564,22 @@ static WINAPI HRESULT tt_RoGetMatchingRestrictedErrorInfo(HRESULT hrIn, void **p
     if (get_rei) {
         IRestrictedErrorInfo_ *cur = nullptr;
         if (get_rei(&cur) == S_OK && cur) {
-            BSTR d = nullptr, r = nullptr, sid = nullptr;
-            HRESULT cur_hr = S_OK;
-            HRESULT qh = cur->GetErrorDetails(&d, &cur_hr, &r, &sid);
-            tt_SysFreeString(d); tt_SysFreeString(r); tt_SysFreeString(sid);
-            if (qh >= 0 && cur_hr == hrIn) {
-                /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
-                if (set_rei) set_rei(cur);
-                *ppRestrictedErrorInfo = cur;
-                return S_OK;
+            if (!tt_probe_com_iface(cur, 5, true)) {
+                tt_com_safe_release(cur);
+            } else {
+                BSTR d = nullptr, r = nullptr, sid = nullptr;
+                HRESULT cur_hr = S_OK;
+                HRESULT qh;
+                { tt::AppCall app; qh = cur->GetErrorDetails(&d, &cur_hr, &r, &sid); }
+                tt_SysFreeString(d); tt_SysFreeString(r); tt_SysFreeString(sid);
+                if (qh >= 0 && cur_hr == hrIn) {
+                    /* Preserve the matching error info in the thread slot (SetRestrictedErrorInfo AddRefs) */
+                    if (set_rei) set_rei(cur);
+                    *ppRestrictedErrorInfo = cur;
+                    return S_OK;
+                }
+                tt_com_safe_release(cur);
             }
-            cur->Release();
         }
     }
 
@@ -1612,7 +1617,8 @@ static WINAPI HRESULT tt_RoInspectCapturedStackBackTrace(UINT_PTR targetErrorInf
 
     CapturedErrorHeader *hdr = (CapturedErrorHeader *)tt_heap_alloc(sizeof(CapturedErrorHeader), true);
     if (!hdr) return E_OUTOFMEMORY;
-    HRESULT hr = readMemoryCallback(context, targetErrorInfoAddress, (UINT32)sizeof(*hdr), (BYTE *)hdr);
+    HRESULT hr;
+    { tt::AppCall app; hr = readMemoryCallback(context, targetErrorInfoAddress, (UINT32)sizeof(*hdr), (BYTE *)hdr); }
     CapturedErrorHeader local_hdr = *hdr;
     tt_heap_free(hdr);
     if (hr < 0) return hr;
@@ -1645,7 +1651,8 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
 
     BYTE *scratch = (BYTE *)tt_heap_alloc(16, true);
     if (!scratch) return E_OUTOFMEMORY;
-    HRESULT hr = readMemoryCallback(context, targetTebAddress + ole_off, ptr_sz, scratch);
+    HRESULT hr;
+    { tt::AppCall app; hr = readMemoryCallback(context, targetTebAddress + ole_off, ptr_sz, scratch); }
     if (hr < 0) { tt_heap_free(scratch); return hr; }
 
     uint64_t target_serial = serial_for_teb((uintptr_t)targetTebAddress);
@@ -1657,7 +1664,7 @@ static WINAPI HRESULT tt_RoInspectThreadErrorInfo(UINT_PTR targetTebAddress, USH
     }
     if (!blk) { tt_heap_free(scratch); return E_FAIL; }
 
-    hr = readMemoryCallback(context, (UINT_PTR)blk, sizeof(uint32_t), scratch);
+    { tt::AppCall app; hr = readMemoryCallback(context, (UINT_PTR)blk, sizeof(uint32_t), scratch); }
     uint32_t magic = 0;
     if (hr >= 0) memcpy(&magic, scratch, sizeof(magic));
     tt_heap_free(scratch);
@@ -1769,7 +1776,8 @@ static WINAPI HRESULT tt_WindowsInspectString(UINT_PTR targetHString, USHORT mac
     const UINT32 hdr_sz = is64 ? 24u : 20u;
     BYTE *raw = (BYTE *)tt_heap_alloc(24, true);
     if (!raw) return E_OUTOFMEMORY;
-    HRESULT hr = callback(context, targetHString, hdr_sz, raw);
+    HRESULT hr;
+    { tt::AppCall app; hr = callback(context, targetHString, hdr_sz, raw); }
     BYTE local_raw[24];
     memcpy(local_raw, raw, 24);
     tt_heap_free(raw);
@@ -2666,14 +2674,15 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     if (!pppFuncDescs || !tt_probe_write_range(pppFuncDescs, sizeof(FUNCDESC **), &st))
         return E_POINTER;
     *pppFuncDescs = nullptr;
-    if (!probe_com_obj(pTypeInfo)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pTypeInfo, 21, true)) return E_INVALIDARG;
 
     TYPEATTR *ta = nullptr;
-    HRESULT hr = pTypeInfo->GetTypeAttr(&ta);
+    HRESULT hr;
+    { tt::AppCall app; hr = pTypeInfo->GetTypeAttr(&ta); }
     if (hr < 0 || !ta) return hr < 0 ? hr : E_FAIL;
     if (!safe_read_range(ta, sizeof(TYPEATTR))) return E_INVALIDARG;
     ULONG nfuncs = ta->cFuncs;
-    pTypeInfo->ReleaseTypeAttr(ta);
+    { tt::AppCall app; pTypeInfo->ReleaseTypeAttr(ta); }
 
     if (nfuncs == 0) return S_OK;
     if ((size_t)nfuncs > SIZE_MAX / sizeof(FUNCDESC *)) return E_OUTOFMEMORY;
@@ -2683,10 +2692,10 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
     memset(arr, 0, (size_t)nfuncs * sizeof(FUNCDESC *));
 
     for (ULONG i = 0; i < nfuncs; i++) {
-        hr = pTypeInfo->GetFuncDesc((UINT)i, &arr[i]);
+        { tt::AppCall app; hr = pTypeInfo->GetFuncDesc((UINT)i, &arr[i]); }
         if (hr < 0) {
             for (ULONG j = 0; j < i; j++) {
-                if (arr[j]) pTypeInfo->ReleaseFuncDesc(arr[j]);
+                if (arr[j]) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(arr[j]); }
             }
             tt_CoTaskMemFree(arr);
             return hr;
@@ -2704,7 +2713,7 @@ static WINAPI HRESULT tt_GetFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC ***pppFuncD
 static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFuncDescs)
 {
     if (!ppFuncDescs) return S_OK;
-    if (!probe_com_obj(pTypeInfo)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pTypeInfo, 21, true)) return E_INVALIDARG;
     NTSTATUS st = 0;
     if (!tt_probe_read_range(ppFuncDescs, sizeof(FUNCDESC *), &st)) return E_INVALIDARG;
 
@@ -2723,10 +2732,12 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
     }
     if (!found) {
         TYPEATTR *ta = nullptr;
-        if (pTypeInfo->GetTypeAttr(&ta) >= 0 && ta) {
+        HRESULT thr;
+        { tt::AppCall app; thr = pTypeInfo->GetTypeAttr(&ta); }
+        if (thr >= 0 && ta) {
             if (!safe_read_range(ta, sizeof(TYPEATTR))) return E_INVALIDARG;
             count = ta->cFuncs;
-            pTypeInfo->ReleaseTypeAttr(ta);
+            { tt::AppCall app; pTypeInfo->ReleaseTypeAttr(ta); }
         }
     }
     if (count > 0) {
@@ -2734,7 +2745,7 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
         if (!tt_probe_read_range(ppFuncDescs, (size_t)count * sizeof(FUNCDESC *), &st))
             return E_INVALIDARG;
         for (ULONG i = 0; i < count; i++) {
-            if (ppFuncDescs[i]) pTypeInfo->ReleaseFuncDesc(ppFuncDescs[i]);
+            if (ppFuncDescs[i]) { tt::AppCall app; pTypeInfo->ReleaseFuncDesc(ppFuncDescs[i]); }
         }
     }
     /* Only CoTaskMemFree arrays tracked from GetFuncDescs (never free untrusted guest pointers) */
@@ -2807,19 +2818,28 @@ static WINAPI HRESULT tt_CoCreateInstanceFromPackage(const GUID *rclsid, tt::IUn
     NTSTATUS st = 0;
     if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
     *ppv = nullptr;
-    if (!rclsid || !riid) return E_INVALIDARG;
-    (void)packageFullName;
+    if (!rclsid || !riid || !tt_probe_read_range(rclsid, sizeof(GUID), &st) || !tt_probe_read_range(riid, sizeof(GUID), &st))
+        return E_INVALIDARG;
+    if (packageFullName) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+    }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
-    return fn ? fn(rclsid, pUnkOuter, dwClsContext, riid, ppv) : E_NOTIMPL;
+    return fn ? fn(rclsid, pUnkOuter, dwClsContext, riid, ppv) : E_FAIL;
 }
 
 static WINAPI HRESULT tt_CoCreateInstanceExFromPackage(const GUID *rclsid, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
                                                        void *pServerInfo, const WCHAR *packageFullName,
                                                        DWORD dwCount, void *pResults)
 {
-    (void)packageFullName;
+    NTSTATUS st = 0;
+    if (!rclsid || !tt_probe_read_range(rclsid, sizeof(GUID), &st)) return E_INVALIDARG;
+    if (packageFullName) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+    }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, void *)>("ole32", "CoCreateInstanceEx");
-    return fn ? fn(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults) : E_NOTIMPL;
+    return fn ? fn(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults) : E_FAIL;
 }
 
 static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD dwClsContext, void *pServerInfo,
@@ -2828,10 +2848,14 @@ static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD d
     NTSTATUS st = 0;
     if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
     *ppv = nullptr;
-    if (!rclsid || !riid) return E_INVALIDARG;
-    (void)packageFullName;
+    if (!rclsid || !riid || !tt_probe_read_range(rclsid, sizeof(GUID), &st) || !tt_probe_read_range(riid, sizeof(GUID), &st))
+        return E_INVALIDARG;
+    if (packageFullName) {
+        size_t plen = 0;
+        if (!tt_safe_cwcsnlen(packageFullName, 256, &plen)) return E_INVALIDARG;
+    }
     auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
-    return fn ? fn(rclsid, dwClsContext, pServerInfo, riid, ppv) : E_NOTIMPL;
+    return fn ? fn(rclsid, dwClsContext, pServerInfo, riid, ppv) : E_FAIL;
 }
 
 static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *pArch)
@@ -2968,7 +2992,8 @@ static WINAPI HRESULT tt_WindowsInspectString2(uint64_t targetHString, USHORT ma
     const UINT32 hdr_sz = is64 ? 24u : 20u;
     BYTE *raw = (BYTE *)tt_heap_alloc(24, true);
     if (!raw) return E_OUTOFMEMORY;
-    HRESULT hr = callback(context, targetHString, hdr_sz, raw);
+    HRESULT hr;
+    { tt::AppCall app; hr = callback(context, targetHString, hdr_sz, raw); }
     BYTE local_raw[24];
     memcpy(local_raw, raw, 24);
     tt_heap_free(raw);
