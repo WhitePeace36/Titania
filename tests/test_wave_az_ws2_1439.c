@@ -131,6 +131,13 @@ static void test_raw_socket_parity(void)
                 CHECK(rc == 0 && WSAGetLastError() == 0, "v6 raw setsockopt(%d) rc=%d err=%d", v6_raw_opts[i], rc, WSAGetLastError());
             }
         }
+        /* Default AF_INET6 SOCK_RAW has emulated IPV6_V6ONLY==1 -> IPPROTO_IP/IP_TTL get==128 and set==WSAEINVAL */
+        DWORD ttl = 0; int tlen = sizeof(ttl);
+        CHECK(!getsockopt(raw6, IPPROTO_IP, IP_TTL, (char *)&ttl, &tlen) && ttl == 128,
+              "v6 raw default IP_TTL get=%lu err=%d", (unsigned long)ttl, WSAGetLastError());
+        ttl = 64;
+        CHECK(setsockopt(raw6, IPPROTO_IP, IP_TTL, (char *)&ttl, sizeof(ttl)) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
+              "v6 raw default IP_TTL set err=%d", WSAGetLastError());
         /* IPV6_V6ONLY toggles while unbound, fails with WSAEINVAL once bound */
         BYTE b = 0; int bl = sizeof(b);
         CHECK(!setsockopt(raw6, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&b, 1), "v6 raw V6ONLY=0 err=%d", WSAGetLastError());
@@ -153,6 +160,21 @@ static void test_raw_socket_parity(void)
         CHECK(getsockopt(raw6, IPPROTO_IPV6, 75, (char *)&v, &len) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
               "v6 raw IPV6_RECVERR err=%d", WSAGetLastError());
         closesocket(raw6);
+    }
+
+    /* AF_INET6 SOCK_RAW after connect() without bind(): setsockopt(IPV6_V6ONLY) must return WSAEINVAL */
+    SOCKET raw6c = socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6);
+    CHECK(raw6c != INVALID_SOCKET, "raw6c socket err=%d", WSAGetLastError());
+    if (raw6c != INVALID_SOCKET) {
+        struct sockaddr_in6 dst6;
+        memset(&dst6, 0, sizeof(dst6));
+        dst6.sin6_family = AF_INET6;
+        dst6.sin6_addr.s6_addr[15] = 1;
+        CHECK(!connect(raw6c, (struct sockaddr *)&dst6, sizeof(dst6)), "raw6c connect err=%d", WSAGetLastError());
+        BYTE b = 0;
+        CHECK(setsockopt(raw6c, IPPROTO_IPV6, IPV6_V6ONLY, (char *)&b, 1) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
+              "raw6c connected V6ONLY err=%d", WSAGetLastError());
+        closesocket(raw6c);
     }
 
     /* TCP still rejects DGRAM/RAW-only options with WSAEINVAL */
@@ -288,7 +310,53 @@ static void test_connect_by_name_loopback_and_bounds(void)
     if (acc != INVALID_SOCKET) closesocket(acc);
     closesocket(c);
 
-    /* 2. Oversized length (50) with exact 16-byte buffer right before PAGE_NOACCESS guard page */
+    /* 2. High-bit DWORD lengths (0x80000000u) at unaligned offsets succeed and populate addresses + lengths */
+    {
+        uint8_t raw_lens[16];
+        DWORD big = 0x80000000u;
+        memcpy(raw_lens + 1, &big, sizeof(big));
+        memcpy(raw_lens + 7, &big, sizeof(big));
+        memset(&lout, 0xcc, sizeof(lout));
+        memset(&rout, 0xcc, sizeof(rout));
+        c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok = WSAConnectByNameA(c, "127.0.0.1", port_a, (DWORD *)(raw_lens + 1), (struct sockaddr *)&lout,
+                               (DWORD *)(raw_lens + 7), (struct sockaddr *)&rout, NULL, NULL);
+        DWORD out_l = 0, out_r = 0;
+        memcpy(&out_l, raw_lens + 1, sizeof(out_l));
+        memcpy(&out_r, raw_lens + 7, sizeof(out_r));
+        CHECK(ok, "WSAConnectByNameA high-bit unaligned err=%d", WSAGetLastError());
+        CHECK(out_l == sizeof(lout) && out_r == sizeof(rout), "high-bit unaligned A lens=%#lx/%#lx",
+              (unsigned long)out_l, (unsigned long)out_r);
+        CHECK(lout.sin_family == AF_INET && lout.sin_port == 0 && lout.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+              "high-bit unaligned A lout fam=%u port=%u", lout.sin_family, lout.sin_port);
+        CHECK(rout.sin_family == AF_INET && rout.sin_port == la.sin_port && rout.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+              "high-bit unaligned A rout fam=%u port=%u", rout.sin_family, rout.sin_port);
+        acc = accept(ls, NULL, NULL);
+        if (acc != INVALID_SOCKET) closesocket(acc);
+        closesocket(c);
+
+        memcpy(raw_lens + 1, &big, sizeof(big));
+        memcpy(raw_lens + 7, &big, sizeof(big));
+        memset(&lout, 0xcc, sizeof(lout));
+        memset(&rout, 0xcc, sizeof(rout));
+        c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        ok = WSAConnectByNameW(c, L"127.0.0.1", port_w, (DWORD *)(raw_lens + 1), (struct sockaddr *)&lout,
+                               (DWORD *)(raw_lens + 7), (struct sockaddr *)&rout, NULL, NULL);
+        memcpy(&out_l, raw_lens + 1, sizeof(out_l));
+        memcpy(&out_r, raw_lens + 7, sizeof(out_r));
+        CHECK(ok, "WSAConnectByNameW high-bit unaligned err=%d", WSAGetLastError());
+        CHECK(out_l == sizeof(lout) && out_r == sizeof(rout), "high-bit unaligned W lens=%#lx/%#lx",
+              (unsigned long)out_l, (unsigned long)out_r);
+        CHECK(lout.sin_family == AF_INET && lout.sin_port == 0 && lout.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+              "high-bit unaligned W lout fam=%u port=%u", lout.sin_family, lout.sin_port);
+        CHECK(rout.sin_family == AF_INET && rout.sin_port == la.sin_port && rout.sin_addr.s_addr == htonl(INADDR_LOOPBACK),
+              "high-bit unaligned W rout fam=%u port=%u", rout.sin_family, rout.sin_port);
+        acc = accept(ls, NULL, NULL);
+        if (acc != INVALID_SOCKET) closesocket(acc);
+        closesocket(c);
+    }
+
+    /* 3. Oversized length (50) with exact 16-byte buffer right before PAGE_NOACCESS guard page */
     char *mem = (char *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     CHECK(mem != NULL, "VirtualAlloc");
     if (mem) {

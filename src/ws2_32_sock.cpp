@@ -1020,7 +1020,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (!rc) {
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
-        else { if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true); dup_unbound_clear(h); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
+        else { if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true); mark_bound(r.s, r.fd); dup_unbound_clear(h); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
         return wsa_ok(0);
     }
     if (errno != EINPROGRESS) {
@@ -1427,9 +1427,10 @@ static bool sockopt_type_mismatch(const sockopt_desc *d, int type)
 }
 static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
 /* an IPv6 socket without dual-stack (Windows' default): it has no IPv4 TTL */
-static bool v6_only(const tt_sock *s, int fd)
+static bool v6_only(tt_sock *s, int fd)
 {
     if (s->family != AF_INET6) return false;
+    if (s->type == SOCK_RAW) { int ev = emu_get(s, 41, 27); return ev ? (ev == 2) : true; }
     int on = 1; socklen_t n = sizeof on;
     return getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &on, &n) || on;
 }

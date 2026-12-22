@@ -2760,7 +2760,11 @@ tt_sock *tt_ws2::adopt(tt_object *o)
     int family = got_local ? ss.ss_family : AF_INET;
     bool is_bound = false;
     if (got_local) {
-        if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_port != 0 || ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
+        if (type == SOCK_RAW) {
+            /* Linux sets sin_port/sin6_port = htons(proto) on unbound SOCK_RAW sockets. */
+            if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
+            else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = !IN6_IS_ADDR_UNSPECIFIED(&((const sockaddr_in6 *)&ss)->sin6_addr);
+        } else if (family == AF_INET && sl >= sizeof(sockaddr_in)) is_bound = ((const sockaddr_in *)&ss)->sin_port != 0 || ((const sockaddr_in *)&ss)->sin_addr.s_addr != 0;
         else if (family == AF_INET6 && sl >= sizeof(sockaddr_in6)) is_bound = ((const sockaddr_in6 *)&ss)->sin6_port != 0;
         else if (family == AF_UNIX && sl > sizeof(sa_family_t)) is_bound = true;
     }

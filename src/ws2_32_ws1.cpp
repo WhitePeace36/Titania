@@ -168,11 +168,8 @@ static WINAPI int tt_WSARecvDisconnect(SOCKET h, WSABUF *data)
 }
 
 /* WSAConnectByName: resolve, then try each address until one connects within the timeout */
-static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
+static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv)
 {
-    if (not_started()) return FALSE;
-    if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
-    if (!tt_safe_cstrnlen(node, 4096, nullptr) || !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
     sref r; if (!r.get(h)) return FALSE;
     WS_TIMEVAL tv_snap = {};
     if (tv) {
@@ -184,8 +181,8 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     DWORD min_al = r.s->family == AF_INET6 ? (DWORD)sizeof(sockaddr_in6) : (DWORD)sizeof(sockaddr_in);
     DWORD lcap = 0, rcap = 0;
-    if (llen) { if (!user_writable(llen, sizeof *llen)) { set_wsa(WSAEFAULT); return FALSE; } lcap = *llen; }
-    if (rlen) { if (!user_writable(rlen, sizeof *rlen)) { set_wsa(WSAEFAULT); return FALSE; } rcap = *rlen; }
+    if (llen) { if (!user_writable(llen, sizeof *llen) || !tt_poke_copy(&lcap, llen, sizeof lcap)) { set_wsa(WSAEFAULT); return FALSE; } }
+    if (rlen) { if (!user_writable(rlen, sizeof *rlen) || !tt_poke_copy(&rcap, rlen, sizeof rcap)) { set_wsa(WSAEFAULT); return FALSE; } }
     if ((laddr && llen && (lcap < min_al || !user_writable(laddr, min_al))) ||
         (raddr && rlen && (rcap < min_al || !user_writable(raddr, min_al)))) { set_wsa(WSAEFAULT); return FALSE; }
     addrinfo hints = {}, *res = nullptr;
@@ -226,29 +223,43 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
         }
         if (rc) { err = errno_to_wsa(errno); continue; }
         ok = true;
-        if (raddr && rlen) { sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen); int n = (int)rcap; addr_out(&ss, a->ai_addrlen, raddr, &n); *rlen = (DWORD)n; }
+        if (raddr && rlen) {
+            sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen);
+            int n = (int)(rcap > (DWORD)sizeof(sockaddr_storage) ? (DWORD)sizeof(sockaddr_storage) : rcap);
+            addr_out(&ss, a->ai_addrlen, raddr, &n);
+            DWORD out_n = (DWORD)n; tt_poke_copy(rlen, &out_n, sizeof out_n);
+        }
     }
     freeaddrinfo(res);
     if (!ok) { set_wsa(err); return FALSE; }
     set_connected(r.s);
     if (laddr && llen) {
-        sockaddr_storage ss = {}; socklen_t sl = sizeof ss; getsockname(r.fd, (sockaddr *)&ss, &sl);
-        /* Windows reports only the local address: its port is 0 (Wine sock.c test_WSAConnectByName) */
-        if (ss.ss_family == AF_INET) ((sockaddr_in *)&ss)->sin_port = 0;
-        else if (ss.ss_family == AF_INET6) ((sockaddr_in6 *)&ss)->sin6_port = 0;
-        int n = (int)lcap; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n;
+        sockaddr_storage ss = {}; socklen_t sl = sizeof ss;
+        if (!getsockname(r.fd, (sockaddr *)&ss, &sl)) {
+            /* Windows reports only the local address: its port is 0 (Wine sock.c test_WSAConnectByName) */
+            if (ss.ss_family == AF_INET) ((sockaddr_in *)&ss)->sin_port = 0;
+            else if (ss.ss_family == AF_INET6) ((sockaddr_in6 *)&ss)->sin6_port = 0;
+            int n = (int)(lcap > (DWORD)sizeof(sockaddr_storage) ? (DWORD)sizeof(sockaddr_storage) : lcap);
+            addr_out(&ss, sl, laddr, &n);
+            DWORD out_n = (DWORD)n; tt_poke_copy(llen, &out_n, sizeof out_n);
+        }
     }
     return TRUE;
 }
 static WINAPI BOOL tt_WSAConnectByNameA(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
-{ return connect_by_name(h, node, service, llen, laddr, rlen, raddr, tv, reserved); }
+{
+    if (not_started()) return FALSE;
+    if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!tt_safe_cstrnlen(node, 4096, nullptr) || !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
+    return connect_by_name(h, node, service, llen, laddr, rlen, raddr, tv);
+}
 static WINAPI BOOL tt_WSAConnectByNameW(SOCKET h, const WCHAR *node, const WCHAR *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
 {
     if (not_started()) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
     if (!tt_safe_cwcsnlen(node, 4096, nullptr) || !tt_safe_cwcsnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
     tt::U8 n(node), s(service);
-    return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv, reserved);
+    return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv);
 }
 
 /* ---- wsock32 (Winsock 1.1): its own option numbers, BSD extras and the NT4 name-service API */

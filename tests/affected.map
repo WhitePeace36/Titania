@@ -8004,6 +8004,7 @@ src/shell_ext.cpp              ^wave_av_shell_trust_1439\b
 src/wintrust_cat.cpp           ^wave_av_shell_trust_1439\b
 src/builtin_programs.cpp       ^wave_av_shell_trust_1439\b
 tests/test_wave_av_shell_trust_1439.c ^wave_av_shell_trust_1439\b
+src/ws2_32.cpp                 ^wave_az_ws2_1439\b
 src/ws2_32_sock.cpp            ^wave_az_ws2_1439\b
 src/ws2_32_ext.cpp             ^wave_az_ws2_1439\b
 src/ws2_32_ws1.cpp             ^wave_az_ws2_1439\b
