@@ -28,7 +28,6 @@
 #include "util/display_guid.h"
 #include "util/filetime.h"
 #include "util/regf.h"
-#include "util/rwlock.h"
 #include "util/secureboot.h"
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
@@ -94,6 +93,7 @@ int tt_thread_impersonation_level(void); /* security.cpp */
 __thread int tt_reg_depth;
 __thread int tt_reg_sys;
 __thread bool tt_reg_app;
+static __thread uint8_t tt_reg_stripe;
 bool tt_reg_checks;
 /* security_objects.cpp: a key's access check from its descriptor chain (tt_key_sd_chain) */
 DWORD tt_key_access(const std::vector<std::vector<BYTE>> &chain, const std::vector<char> &dyn, int kind, DWORD desired, DWORD *granted);
@@ -227,8 +227,132 @@ struct Key {
     uint16_t depth = 0;                  /* levels below its tree's root (REG_MAX_DEPTH) */
 };
 
+/* 32-stripe cache-line-aligned writer-preferring suspend-safe rwlock:
+ * - Readers acquire only their thread's stripe (zero cross-core cache-line bouncing on 8+ cores).
+ * - Writers serialize on wr_mu and acquire all stripes in strict ascending order 0..31.
+ * - Writer preference: WRITER_BIT blocks new readers immediately before draining active readers
+ *   via futex wait with nested tt_nosuspend_enter() + tt_ns_blocked++. */
+static uint32_t reg_stripe_seq = 0;
+static inline uint32_t reg_stripe_idx()
+{
+    uint8_t s = tt_reg_stripe;
+    if (__builtin_expect(s == 0, 0)) {
+        s = (uint8_t)((__atomic_fetch_add(&reg_stripe_seq, 1, __ATOMIC_RELAXED) & 31u) + 1u);
+        tt_reg_stripe = s;
+    }
+    return (uint32_t)(s - 1u);
+}
+struct RegRwLock {
+    static constexpr uint32_t N_STRIPES = 32;
+    static constexpr uint32_t READER_MASK = 0x3FFFFFFFu;
+    static constexpr uint32_t WAITER_BIT  = 0x40000000u;
+    static constexpr uint32_t WRITER_BIT  = 0x80000000u;
+    struct alignas(64) Stripe {
+        uint32_t state = 0;
+    };
+    pthread_mutex_t wr_mu = PTHREAD_MUTEX_INITIALIZER;
+    Stripe stripes[N_STRIPES];
+
+    [[gnu::noinline]] static void futex_wait_ns(uint32_t *st, uint32_t expected)
+    {
+        tt_nosuspend_enter();
+        tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        syscall(SYS_futex, st, FUTEX_WAIT_PRIVATE, expected, nullptr, nullptr, 0);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--;
+        tt_nosuspend_leave();
+    }
+    [[gnu::noinline]] static void futex_wake_all(uint32_t *st)
+    {
+        syscall(SYS_futex, st, FUTEX_WAKE_PRIVATE, 0x7fffffff, nullptr, nullptr, 0);
+    }
+    [[gnu::noinline]] void rdlock_slow(uint32_t *st)
+    {
+        for (;;) {
+            uint32_t v = __atomic_load_n(st, __ATOMIC_RELAXED);
+            if ((v & WRITER_BIT) == 0) {
+                if (__atomic_compare_exchange_n(st, &v, v + 1, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                    return;
+                continue;
+            }
+            if (!(v & WAITER_BIT)) {
+                if (!__atomic_compare_exchange_n(st, &v, v | WAITER_BIT, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+                    continue;
+                v |= WAITER_BIT;
+            }
+            futex_wait_ns(st, v);
+        }
+    }
+    inline uint32_t rdlock()
+    {
+        uint32_t s = reg_stripe_idx();
+        uint32_t *st = &stripes[s].state;
+        tt_nosuspend_enter();
+        uint32_t v = __atomic_load_n(st, __ATOMIC_RELAXED);
+        if (__builtin_expect((v & WRITER_BIT) == 0 &&
+            __atomic_compare_exchange_n(st, &v, v + 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 1))
+            return s;
+        rdlock_slow(st);
+        return s;
+    }
+    inline void rdunlock(uint32_t s)
+    {
+        uint32_t *st = &stripes[s].state;
+        uint32_t prev = __atomic_fetch_sub(st, 1, __ATOMIC_RELEASE);
+        if (__builtin_expect((prev & WAITER_BIT) != 0 && (prev & READER_MASK) == 1, 0))
+            futex_wake_all(st);
+        tt_nosuspend_leave();
+    }
+    [[gnu::noinline]] void wrlock()
+    {
+        pthread_mutex_lock(&wr_mu);
+        for (uint32_t i = 0; i < N_STRIPES; i++) {
+            uint32_t *st = &stripes[i].state;
+            uint32_t old = __atomic_fetch_or(st, WRITER_BIT, __ATOMIC_ACQUIRE);
+            if (__builtin_expect((old & READER_MASK) == 0, 1)) continue;
+            for (;;) {
+                uint32_t v = __atomic_load_n(st, __ATOMIC_ACQUIRE);
+                if ((v & READER_MASK) == 0) break;
+                if (!(v & WAITER_BIT)) {
+                    if (!__atomic_compare_exchange_n(st, &v, v | WAITER_BIT, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                        continue;
+                    v |= WAITER_BIT;
+                }
+                futex_wait_ns(st, v);
+            }
+        }
+    }
+    [[gnu::noinline]] bool trywrlock()
+    {
+        if (pthread_mutex_trylock(&wr_mu) != 0) return false;
+        for (uint32_t i = 0; i < N_STRIPES; i++) {
+            uint32_t *st = &stripes[i].state;
+            uint32_t expect = 0;
+            if (!__atomic_compare_exchange_n(st, &expect, WRITER_BIT, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                for (uint32_t j = i; j-- > 0;) {
+                    uint32_t *sj = &stripes[j].state;
+                    uint32_t prev = __atomic_exchange_n(sj, 0, __ATOMIC_RELEASE);
+                    if (prev & WAITER_BIT) futex_wake_all(sj);
+                }
+                pthread_mutex_unlock(&wr_mu);
+                return false;
+            }
+        }
+        return true;
+    }
+    [[gnu::noinline]] void wrunlock()
+    {
+        for (uint32_t i = N_STRIPES; i-- > 0;) {
+            uint32_t *st = &stripes[i].state;
+            uint32_t prev = __atomic_exchange_n(st, 0, __ATOMIC_RELEASE);
+            if (__builtin_expect((prev & WAITER_BIT) != 0, 0))
+                futex_wake_all(st);
+        }
+        pthread_mutex_unlock(&wr_mu);
+    }
+};
+
 struct Registry {
-    pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
+    RegRwLock lock;
     Key machine, users;
     Key *current_user = nullptr;
     Key *default_user = nullptr;
@@ -268,36 +392,42 @@ struct Registry {
 } reg;
 uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
-/* Suspend-safe rwlock guards for reg.lock (via util/rwlock.h): readers take rdlock concurrently
+/* Suspend-safe striped rwlock guards for reg.lock: readers take only their thread's stripe
  * when hive gen[] is current and upgrade to wrlock only on writes or cross-process log catch-up. */
-static inline void reg_wrlock() { tt::tt_rwlock_wrlock_ns(&reg.lock); }
-static inline void reg_unlock() { tt::tt_rwlock_unlock_ns(&reg.lock); }
+static inline void reg_wrlock() { reg.lock.wrlock(); }
+static inline void reg_unlock() { reg.lock.wrunlock(); }
 void drain_app_unloads(bool try_only);
 uint32_t pending_app_n = 0;
 struct RegLock {
-    tt::ScopedWrLock wl_;
-    RegLock() : wl_(reg.lock) {}
-    void unlock() { wl_.unlock(); }
-    ~RegLock() { wl_.unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
+    bool locked = true;
+    RegLock() { reg.lock.wrlock(); }
+    void unlock() { if (locked) { locked = false; reg.lock.wrunlock(); } }
+    ~RegLock() { unlock(); if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true); }
     RegLock(const RegLock &) = delete;
     RegLock &operator=(const RegLock &) = delete;
 };
 struct RegRdLock {
-    tt::ScopedRdLock rl_;
-    std::optional<tt::ScopedWrLock> wl_;
+    uint32_t stripe;
     bool wr = false;
-    RegRdLock() : rl_(reg.lock) {}
+    bool locked = true;
+    RegRdLock() : stripe(reg.lock.rdlock()) {}
+    void unlock()
+    {
+        if (!locked) return;
+        locked = false;
+        if (wr) reg.lock.wrunlock();
+        else reg.lock.rdunlock(stripe);
+    }
     ~RegRdLock()
     {
-        wl_.reset();
-        rl_.unlock();
+        unlock();
         if (__builtin_expect(__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE), 0)) drain_app_unloads(true);
     }
     void upgrade()
     {
         if (wr) return;
-        rl_.unlock();
-        wl_.emplace(reg.lock);
+        reg.lock.rdunlock(stripe);
+        reg.lock.wrlock();
         wr = true;
     }
     RegRdLock(const RegRdLock &) = delete;
@@ -3129,7 +3259,7 @@ HANDLE new_handle(Key *k, int view = NATIVE_VIEW, DWORD access = 0)
 }
 /* a key opened through HKEY_CLASSES_ROOT: its value has bit 1 set ((h & 3) == 2, Windows; Wine's
  * test_classesroot_mask), the tag bits every handle lookup ignores */
-HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0)
+HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0, uint32_t kb = key_births)
 {
     tt_object *o = tt_object_new(TT_OBJ_KEY);
     if (!o) return nullptr;   /* (as new_handle) */
@@ -3138,7 +3268,7 @@ HANDLE new_cr_handle(Key *user, Key *mach, int view, DWORD access = 0)
     o->u.key.view = view;
     o->u.key.cr = true;
     o->u.key.cr_user = user != nullptr;   /* the half it is opened on: the user's when it has one */
-    o->u.key.cr_gen = key_births;
+    o->u.key.cr_gen = kb;
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) tt_object_release(o);
     return h ? (HANDLE)((uintptr_t)h | 2) : h;
@@ -3282,6 +3412,7 @@ bool view64(int hive, const Comp *c, size_t nt, size_t *m, Comp *out, size_t *ou
  * 64-bit view's only rewrite, checked without walking far */
 bool maybe_wow_classes(Key *p, const char16_t *sub)
 {
+    if (p->hive != 0) return false;
     static const char *const want[3] = { "Software", "Wow6432Node", "Classes" };
     Key *chain[3];
     size_t d = 0;
@@ -3308,6 +3439,19 @@ void resolve(Key *p, const char16_t *sub, int view, Key **start, const char16_t 
     *start = p; *rest = sub;
     if (!sub || !*sub) return;
     if (view != 32 && !maybe_wow_classes(p, sub)) return;
+    /* HKCU 32-bit view redirects only Software\Classes\... — fast-exit ordinary HKCU opens. */
+    if (view == 32 && p == reg.current_user) {
+        const char16_t *s = sub;
+        while (*s == u'\\') s++;
+        const char16_t *e = s;
+        while (*e && *e != u'\\') e++;
+        if (!comp_is({ s, (size_t)(e - s) }, "Software", 8)) return;
+        s = e;
+        while (*s == u'\\') s++;
+        e = s;
+        while (*e && *e != u'\\') e++;
+        if (!comp_is({ s, (size_t)(e - s) }, "Classes", 7)) return;
+    }
     size_t d = 0;
     Key *a = p;
     for (; a && a != &reg.machine && a != reg.current_user; a = a->parent) d++;
@@ -3614,6 +3758,7 @@ bool closed_name(const Comp &n) { return comp_is(n, "SECURITY") || comp_is(n, "S
 void destroy(Key *k);
 bool in_security(Key *p, const char16_t *sub)
 {
+    if (p && p->hive != 0) return false;
     Key *top = p;
     while (top && top->parent && top->parent != &reg.machine) top = top->parent;
     if (!top) return false;
@@ -3715,7 +3860,8 @@ LONG need_privilege(DWORD luid)
 /* Where the program's path sub below p leads in a view: through "\REGISTRY" and HKEY_USERS\<the user's SID>, the 32-bit
  * view and links (not one the path ends with, with open_link). p and sub change; bufs holds a rewritten sub.
  * ERROR_SUCCESS (whether the key is there is for the caller to find out) or why it leads nowhere. */
-struct PathBufs { u16 view, link, cls; };
+struct PathBufs { u16 view, link; };
+static Key *const FOUND_UNSET = (Key *)(uintptr_t)1;
 void make_top()
 {
     top_key.name = u"REGISTRY";
@@ -3723,7 +3869,7 @@ void make_top()
     top_key.children.set(u"user", &reg.users);
 }
 const char16_t LINK_VALUE[] = u"symboliclinkvalue";
-LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &bufs)
+LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &bufs, Key **found_out = nullptr)
 {
     if (closed(*p, *sub)) return ERROR_ACCESS_DENIED;
     bool moved = false;   /* another path than the one checked above */
@@ -3758,12 +3904,18 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
         Key *k = *p;
         const char16_t *s = *sub ? *sub : u"";
         if (!k->link) {
-            if (!*s) return ERROR_SUCCESS;
-            do { auto c = next(s); k = c.empty() ? nullptr : child(k, c, false); } while (k && !k->link);
+            if (!*s) { if (found_out) *found_out = k; return ERROR_SUCCESS; }
+            for (;;) {
+                auto c = next(s);
+                if (c.empty()) { if (found_out) *found_out = k; return ERROR_SUCCESS; }
+                k = child(k, c, false);
+                if (!k) { if (found_out) *found_out = nullptr; return ERROR_SUCCESS; }
+                if (k->link) break;
+            }
         }
         const char16_t *rest = s;
         while (*rest == u'\\') rest++;
-        if (!k || (open_link && !*rest)) return ERROR_SUCCESS;
+        if (open_link && !*rest) { if (found_out) *found_out = k; return ERROR_SUCCESS; }
         if (hops == 32) return ERROR_INVALID_PARAMETER;   /* they lead in a circle */
         auto v = k->values.find(LINK_VALUE);
         if (v == k->values.end() || v->second.type != 6 /* REG_LINK */ || (v->second.data.size() & 1u)) return ERROR_FILE_NOT_FOUND;
@@ -3789,9 +3941,11 @@ LONG find_key(Key *p, const char16_t *sub, int view, bool create, DWORD opt, Key
     Key *p0 = p;
     const bool vol = opt & REG_OPTION_VOLATILE, link = opt & REG_OPTION_CREATE_LINK;
     PathBufs bufs;
-    if (LONG e = locate(&p, &sub, view, opt & (REG_OPTION_OPEN_LINK | REG_OPTION_CREATE_LINK), bufs)) return e;
-    if (create && link && walk(p, sub, false)) return ERROR_ALREADY_EXISTS;
-    if ((*out = walk(p, sub, false)) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+    Key *found = FOUND_UNSET;
+    if (LONG e = locate(&p, &sub, view, opt & (REG_OPTION_OPEN_LINK | REG_OPTION_CREATE_LINK), bufs, &found)) return e;
+    Key *existing = (found != FOUND_UNSET) ? found : walk(p, sub, false);
+    if (create && link && existing) return ERROR_ALREADY_EXISTS;
+    if ((*out = existing) || !create) return *out ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
     if (p == &top_key) return ERROR_ACCESS_DENIED;
     Txn t(p->hive);
     if (p->deleted) return ERROR_KEY_DELETED;
@@ -3906,10 +4060,13 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     int view = open_view(sam, pview);
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
     if (tt_reg_depth > 0 && tt_reg_app) {
-        int imp = tt_thread_impersonation_level();
-        if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
-            *out = nullptr;
-            return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+        tt_thread *cur_t = tt_current();
+        if (__builtin_expect(cur_t && __atomic_load_n(&cur_t->imp_token, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+            int imp = tt_thread_impersonation_level();
+            if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
+                *out = nullptr;
+                return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+            }
         }
         if (want & 0x0CE0FC00u) {
             *out = nullptr;
@@ -3942,7 +4099,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         while (*sub == u'\\') sub++;
         if (!*sub && !create) {
             if (LONG e = grant(p, false, &g)) { *out = nullptr; return e; }
-            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g) : new_handle(p, view, g);
+            uint32_t kb = key_births;
+            if (!p->mounted && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
+            *out = cr.on ? new_cr_handle(cr.user, cr.mach, view, g, kb) : new_handle(p, view, g);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
     }
@@ -3959,7 +4118,9 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             if (create && (opt & REG_OPTION_CREATE_LINK)) { *out = nullptr; return ERROR_ALREADY_EXISTS; }
             if (LONG e = grant(u ? u : m, false, &g)) { *out = nullptr; return e; }
             if (disp) *disp = 2 /* REG_OPENED_EXISTING_KEY */;
-            *out = new_cr_handle(u, m, view, g);
+            uint32_t kb = key_births;
+            if ((!u || !u->mounted) && (!m || !m->mounted) && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
+            *out = new_cr_handle(u, m, view, g, kb);
             return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
         }
         if (!create) { *out = nullptr; return ERROR_FILE_NOT_FOUND; }
@@ -3976,25 +4137,25 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-    if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0) {
-        u16 ln = lower(k->name);
-        if (ln == u"009" || ln == u"currentlanguage") {
-            int hive = 0; u16 path;
-            if (key_path(k, &hive, &path) && hive == 0) {
-                u16 lp = lower(path);
-                if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
-                    lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
-                    *out = (HANDLE)(LONG_PTR)(LONG)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
-                    return ERROR_SUCCESS;
-                }
-                if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
-                    lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage") {
-                    *out = (HANDLE)(LONG_PTR)(LONG)0x80000060u /* HKEY_PERFORMANCE_NLSTEXT */;
-                    return ERROR_SUCCESS;
-                }
+    if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0 &&
+        ((k->name.size() == 3 && comp_is({ k->name.data(), 3 }, "009", 3)) ||
+         (k->name.size() == 15 && comp_is({ k->name.data(), 15 }, "currentlanguage", 15)))) {
+        int hive = 0; u16 path;
+        if (key_path(k, &hive, &path) && hive == 0) {
+            u16 lp = lower(path);
+            if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
+                *out = (HANDLE)(LONG_PTR)(LONG)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
+                return ERROR_SUCCESS;
+            }
+            if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
+                lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage") {
+                *out = (HANDLE)(LONG_PTR)(LONG)0x80000060u /* HKEY_PERFORMANCE_NLSTEXT */;
+                return ERROR_SUCCESS;
             }
         }
     }
+    if (!k->mounted && !__atomic_load_n(&app_refs_n, __ATOMIC_ACQUIRE)) l.unlock();
     *out = new_handle(k, view, g);
     return *out ? ERROR_SUCCESS : ERROR_NO_SYSTEM_RESOURCES;
 }
@@ -4004,10 +4165,15 @@ LONG performance_key(HANDLE h, LONG text);
  * is filled first, as Windows' Audio Endpoint Builder has it at boot, so a fresh prefix's Render/Capture keys are not
  * empty for a program that reads them before (or without) an IMMDeviceEnumerator. Its writes are the system's, not
  * this call's program's: a call of their own (tt_reg_depth 0). Once done: a flag check. */
-static void mmdevices_open(const char16_t *sub)
+static bool may_be_hklm(HANDLE parent)
+{
+    HANDLE p = predefined(parent);
+    return p != HKEY_CURRENT_USER && p != HKEY_USERS && p != HKEY_CLASSES_ROOT;
+}
+static void mmdevices_open(HANDLE parent, const char16_t *sub)
 {
     static bool done;
-    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub) return;
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) || !sub || !may_be_hklm(parent)) return;
     static const char16_t k[] = u"mmdevices";
     for (const char16_t *s = sub; *s; s++) {
         size_t i = 0;
@@ -4034,11 +4200,6 @@ static bool path_has_comp(const char16_t *sub, const char16_t *comp)
         s = e;
     }
     return false;
-}
-static bool may_be_hklm(HANDLE parent)
-{
-    HANDLE p = predefined(parent);
-    return p != HKEY_CURRENT_USER && p != HKEY_USERS && p != HKEY_CLASSES_ROOT;
 }
 /* On-demand PnP HKLM\SYSTEM\CurrentControlSet\Enum\* seeding (same outside-reg.lock pattern as mmdevices_open) */
 static void pnp_enum_open(HANDLE parent, const char16_t *sub)
@@ -4103,7 +4264,7 @@ LONG open_key(HANDLE parent, const char16_t *sub, bool create, HANDLE *out, DWOR
 {
     if (!out) return ERROR_INVALID_PARAMETER;
     if (is_performance(parent) && (create || sub)) return performance_key(parent, ERROR_INVALID_HANDLE);
-    mmdevices_open(sub);
+    mmdevices_open(parent, sub);
     pnp_enum_open(parent, sub);
     fonts_open(parent, sub);
     HANDLE h = nullptr;   /* the program's variables are written without the lock */
@@ -4183,8 +4344,9 @@ void migrate_wow64()
 Key *sub_key(Key *p, int view, const char16_t *sub)
 {
     PathBufs bufs;
-    if (locate(&p, &sub, view, false, bufs)) return nullptr;
-    Key *k = walk(p, sub, false);
+    Key *found = FOUND_UNSET;
+    if (locate(&p, &sub, view, false, bufs, &found)) return nullptr;
+    Key *k = (found != FOUND_UNSET) ? found : walk(p, sub, false);
     return k == &top_key ? nullptr : k;
 }
 /* ... below an opened key, through HKCR's halves (the user's first) */
@@ -4346,7 +4508,7 @@ LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD 
     auto none = [&](LONG e) { if (!ansi) put_u32(type, 0); if (!data) put_u32(len, 0); return e; };
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return h ? none(no_key()) : no_key();
-    if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = find_value(k, cr, name);
     if (!found) return none(ERROR_FILE_NOT_FOUND);
     const Value &v = *found;
@@ -4450,7 +4612,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     } else {
         bool has_sub = sub && *sub;
         if (has_sub) {
-            mmdevices_open(sub);
+            mmdevices_open(h, sub);
             pnp_enum_open(h, sub);
             fonts_open(h, sub);
         }
@@ -4468,10 +4630,13 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
                 Cr target_cr = cr;
                 if (has_sub) {
                     if (tt_reg_depth > 0 && tt_reg_app) {
-                        int imp = tt_thread_impersonation_level();
-                        if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
-                            r = imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
-                            sub_failed = true;
+                        tt_thread *cur_t = tt_current();
+                        if (__builtin_expect(cur_t && __atomic_load_n(&cur_t->imp_token, __ATOMIC_ACQUIRE) != nullptr, 0)) {
+                            int imp = tt_thread_impersonation_level();
+                            if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
+                                r = imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+                                sub_failed = true;
+                            }
                         }
                     }
                     const char16_t *s = sub;
@@ -4493,18 +4658,17 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
                             if (r) {
                                 sub_failed = true;
                                 sub_not_found = (r == ERROR_FILE_NOT_FOUND);
-                            } else if (target->hive == 0) {
-                                LowerBuf lnm(target->name);
-                                if (lnm.sv == u"009" || lnm.sv == u"currentlanguage") {
-                                    int hv = 0; u16 kp;
-                                    if (key_path(target, &hv, &kp) && hv == 0) {
-                                        u16 lp = lower(kp);
-                                        if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
-                                            lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
-                                            lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
-                                            lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage")
-                                            perf_fallback = true;
-                                    }
+                            } else if (target->hive == 0 &&
+                                ((target->name.size() == 3 && comp_is({ target->name.data(), 3 }, "009", 3)) ||
+                                 (target->name.size() == 15 && comp_is({ target->name.data(), 15 }, "currentlanguage", 15)))) {
+                                int hv = 0; u16 kp;
+                                if (key_path(target, &hv, &kp) && hv == 0) {
+                                    u16 lp = lower(kp);
+                                    if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                                        lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                                        lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
+                                        lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage")
+                                        perf_fallback = true;
                                 }
                             }
                         }
@@ -4653,7 +4817,7 @@ LONG enum_key(HANDLE h, DWORD idx, char16_t *name, DWORD *nlen, uint64_t *ft, bo
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, true, KEY_ENUM);
     if (!k) return no_key();
-    if (LONG e = need(h, k, KEY_ENUM)) return e;
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_ENUM)) return e;
     const Key *const *c = merged_at(k->children, cr.on && cr.mach ? &cr.mach->children : nullptr, idx);
     if (!c) return ERROR_NO_MORE_ITEMS;
     const u16 &n = (*c)->name, &cls = (*c)->cls;
@@ -4697,7 +4861,7 @@ LONG enum_value(HANDLE h, DWORD idx, char16_t *name, char *aname, DWORD *nlen, D
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
-    if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
     const Value *found = merged_at(k->values, cr.on && cr.mach ? &cr.mach->values : nullptr, idx);
     if (!found) {
         if (!ansi) put_u32(type, 0);
@@ -5128,14 +5292,13 @@ void drain_app_unloads(bool try_only)
     if (!__atomic_load_n(&pending_app_n, __ATOMIC_ACQUIRE)) return;
     std::vector<PendingMountSave> saves;
     if (try_only) {
-        tt_nosuspend_enter();
-        if (pthread_rwlock_trywrlock(&reg.lock) != 0) { tt_nosuspend_leave(); return; }
+        if (!reg.lock.trywrlock()) return;
         drain_app_unloads_locked(saves);
-        pthread_rwlock_unlock(&reg.lock);
-        tt_nosuspend_leave();
+        reg.lock.wrunlock();
     } else {
-        tt::ScopedWrLock wl(reg.lock);
+        reg.lock.wrlock();
         drain_app_unloads_locked(saves);
+        reg.lock.wrunlock();
     }
     if (!saves.empty()) flush_mount_saves(saves);
 }
@@ -5736,7 +5899,7 @@ LONG tt_reg_nt_query_value(HANDLE h, const u16 &name, DWORD *type, std::vector<u
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
-    if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
     u16 path = path_of(name);
     const Value *v = find_value(k, cr, path.c_str());
     if (!v) return ERROR_FILE_NOT_FOUND;
@@ -5753,7 +5916,7 @@ LONG tt_reg_query_values(HANDLE h, const std::vector<u16> &names, std::vector<DW
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);
     if (!k) return no_key();
-    if (LONG e = need(h, k, KEY_QUERY)) return e;
+    if (is_predefined(h)) if (LONG e = need(h, k, KEY_QUERY)) return e;
     for (auto &n : names) {
         const Value *v = find_value(k, cr, n.c_str());
         if (!v) return ERROR_FILE_NOT_FOUND;
