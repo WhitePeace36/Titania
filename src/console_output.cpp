@@ -265,8 +265,8 @@ static void pcon_write(const std::string &out)
             short rev = 0;
             int pr = tt_poll_fd_eintr(fd, POLLOUT, 500, &rev);
             if (pr > 0 && (rev & POLLOUT) && !(rev & (POLLERR | POLLHUP | POLLNVAL))) continue;
-            pcon_vt.broken = true;
-            break;
+            if (pr < 0 || (rev & (POLLERR | POLLHUP | POLLNVAL))) pcon_vt.broken = true;
+            break;   /* transient backpressure (pr == 0): bail on this flush without permanently silencing output */
         }
         if (r <= 0) { pcon_vt.broken = true; break; }
         off += (size_t)r;
@@ -325,8 +325,8 @@ static void pcon_draw_span(Buffer *b, int cx0, int cy0, DWORD wrote)
     if (b != active || pcon_out_fd() < 0 || !wrote) return;
     int last_idx = cy0 * b->w + cx0 + (int)wrote - 1;
     int y0 = cy0, y1 = last_idx / b->w, x1 = last_idx % b->w;
-    if (y0 < b->window.Top) y0 = b->window.Top;
-    if (y1 > b->window.Bottom) y1 = b->window.Bottom;
+    if (y0 < b->window.Top) { y0 = b->window.Top; cx0 = 0; }
+    if (y1 > b->window.Bottom) { y1 = b->window.Bottom; x1 = b->w - 1; }
     if (y0 > y1) return;
     std::string out;
     pcon_ensure_init(out);
@@ -699,6 +699,12 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
         int sx = tx;
         for (size_t i = 0; i < n; i++) {
             WCHAR c = s[i];
+            if (processed && c == 0x1B && vt_mode && i + 1 < n) {
+                if (s[i + 1] == '[') { i += 2; while (i < n && !(s[i] >= 0x40 && s[i] <= 0x7E)) i++; continue; }
+                if (s[i + 1] == ']') { i += 2; while (i < n && s[i] != 7 && !(s[i] == 0x1B && i + 1 < n && s[i + 1] == '\\')) i++; if (i < n && s[i] == 0x1B) i++; continue; }
+                i++;
+                continue;
+            }
             if (processed && c == '\r') { tx = 0; tdel = false; sx = 0; nowrap_pending = false; if (wrote_before_cr) saw_cr = true; continue; }
             if (processed && c == '\n') { tx = 0; tdel = false; sx = 0; nowrap_pending = false; if (ty + 1 < b->h) ty++; wrote_before_cr = false; saw_cr = false; continue; }
             if (processed && c == '\b') { tdel = false; nowrap_pending = false; if (tx > 0) tx--; continue; }
@@ -745,9 +751,11 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
         } else if (has_midscreen_wrap && b->cy > orig_cy) {
             out += "\r";
             pcon_vt.cx = 0;
-            pcon_emit_cells(out, b, orig_cy, 0, b->w - 1);
-            out += "\r\n";
-            pcon_vt.cx = 0; pcon_vt.cy = b->cy - b->window.Top;
+            for (int y = orig_cy; y < b->cy; y++) {
+                pcon_emit_cells(out, b, y, 0, b->w - 1);
+                out += "\r\n";
+                pcon_vt.cx = 0; pcon_vt.cy = y + 1 - b->window.Top;
+            }
             if (b->cx > 0) pcon_emit_cells(out, b, b->cy, 0, b->cx - 1);
             if (b->cx < b->w) out += "\033[K";
             pcon_vt.cx = b->cx;
@@ -781,6 +789,28 @@ static void pcon_write_console(Buffer *b, const WCHAR *s, size_t n)
                     out += mv;
                 }
                 pcon_vt.cx = b->cx;
+                out += "\033[?25h";
+            }
+        } else {
+            /* Fallback (e.g. combined CR-overwrite + newline across rows): redraw dirty rows y0..y1 cleanly */
+            int fy0 = (y0 >= 0 && y0 < b->h) ? y0 : orig_cy;
+            int fy1 = (y1 >= fy0 && y1 < b->h) ? y1 : b->cy;
+            if (fy0 < b->window.Top) fy0 = b->window.Top;
+            if (fy1 > b->window.Bottom) fy1 = b->window.Bottom;
+            if (fy0 <= fy1) {
+                out += "\033[?25l";
+                pcon_move_abs(out, b, 0, fy0);
+                for (int y = fy0; y <= fy1; y++) {
+                    int end_x = -1;
+                    for (int x = b->w - 1; x >= 0; x--) {
+                        Cell &c = b->at(x, y);
+                        if (c.ch != ' ' || (c.attr & 0xFFu) != 0x07u) { end_x = x; break; }
+                    }
+                    if (end_x >= 0) pcon_emit_cells(out, b, y, 0, end_x);
+                    if (end_x < b->w - 1) out += "\033[K";
+                    if (y < fy1) { out += "\r\n"; pcon_vt.cx = 0; pcon_vt.cy = y + 1 - b->window.Top; }
+                }
+                pcon_move_abs(out, b, b->cx, b->cy);
                 out += "\033[?25h";
             }
         }

@@ -263,6 +263,87 @@ static int run_pcon_child(HANDLE ctl)
               ir[0].Event.KeyEvent.wVirtualKeyCode == 0, "UTF-8 down mismatch");
         CHECK(ReadConsoleInputW(in, &ir[1], 1, &got) && got == 1 &&
               !ir[1].Event.KeyEvent.bKeyDown && ir[1].Event.KeyEvent.uChar.UnicodeChar == 0x4E00, "UTF-8 up mismatch");
+
+        /* Review fix #4: split escape after preceding char ("a\x1b[" then "1;5A") -> 'a' + Ctrl+Up */
+        sync_send(ctl, "T8A");
+        CHECK(ReadConsoleInputW(in, &ir[0], 1, &got) && got == 1 && ir[0].Event.KeyEvent.bKeyDown &&
+              ir[0].Event.KeyEvent.uChar.UnicodeChar == 'a', "split esc 'a' down mismatch");
+        CHECK(ReadConsoleInputW(in, &ir[1], 1, &got) && got == 1 && !ir[1].Event.KeyEvent.bKeyDown &&
+              ir[1].Event.KeyEvent.uChar.UnicodeChar == 'a', "split esc 'a' up mismatch");
+        for (int i = 0; i < 4; i++) {
+            CHECK(ReadConsoleInputW(in, &ir[i], 1, &got) && got == 1 && ir[i].EventType == KEY_EVENT,
+                  "split esc Ctrl+Up[%d] failed", i);
+        }
+        CHECK(ir[1].Event.KeyEvent.wVirtualKeyCode == VK_UP && ir[1].Event.KeyEvent.bKeyDown &&
+              ir[1].Event.KeyEvent.dwControlKeyState == LEFT_CTRL_PRESSED, "split esc Up down mismatch");
+
+        /* Review fix #5: oversized CSI params ("\x1b[999999999999;999999999999;1;2;3;4A" + "q") no UB */
+        sync_send(ctl, "T8B");
+        CHECK(ReadConsoleInputW(in, &ir[0], 1, &got) && got == 1 && ir[0].Event.KeyEvent.bKeyDown &&
+              ir[0].Event.KeyEvent.wVirtualKeyCode == VK_UP && ir[0].Event.KeyEvent.dwControlKeyState == 0,
+              "oversized CSI Up down mismatch");
+        CHECK(ReadConsoleInputW(in, &ir[1], 1, &got) && got == 1 && !ir[1].Event.KeyEvent.bKeyDown &&
+              ir[1].Event.KeyEvent.wVirtualKeyCode == VK_UP, "oversized CSI Up up mismatch");
+        CHECK(ReadConsoleInputW(in, &ir[2], 1, &got) && got == 1 && ir[2].Event.KeyEvent.bKeyDown &&
+              ir[2].Event.KeyEvent.uChar.UnicodeChar == 'q', "oversized CSI 'q' down mismatch");
+        CHECK(ReadConsoleInputW(in, &ir[3], 1, &got) && got == 1 && !ir[3].Event.KeyEvent.bKeyDown &&
+              ir[3].Event.KeyEvent.uChar.UnicodeChar == 'q', "oversized CSI 'q' up mismatch");
+    }
+
+    /* Review fix #1: ReadConsoleW with CONSOLE_READCONSOLE_CONTROL on PAGE_NOACCESS buffer returns ERROR_NOACCESS safely */
+    {
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        CHECK(noacc != NULL, "VirtualAlloc PAGE_NOACCESS failed");
+        if (noacc) {
+            CONSOLE_READCONSOLE_CONTROL crc = { sizeof(crc), 2, 1u << 1, 0 };
+            DWORD rd = 99;
+            SetLastError(0);
+            CHECK(!ReadConsoleW(in, noacc, 4, &rd, &crc) && GetLastError() == ERROR_NOACCESS,
+                  "ReadConsoleW on PAGE_NOACCESS expected ERROR_NOACCESS got %lu", GetLastError());
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
+    }
+
+    /* Review fix #2: (a) CR-overwrite + newline, (b) 3-row wrap, (c) VT escape near EOL */
+    {
+        CHECK(SetConsoleMode(out, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING),
+              "SetMode VT T9 failed");
+        c.X = 0; c.Y = 14;
+        CHECK(SetConsoleCursorPosition(out, c), "SetCursor 14 failed");
+        CHECK(WriteConsoleW(out, L"abc\rdef\nghi", 11, &cnt, NULL) && cnt == 11, "CR+NL write failed");
+
+        c.X = 28; c.Y = 16;
+        CHECK(SetConsoleCursorPosition(out, c), "SetCursor 16 failed");
+        /* 2 chars on row 16 + 30 chars on row 17 + 2 chars on row 18 */
+        CHECK(WriteConsoleW(out, L"AA012345678901234567890123456789BB", 34, &cnt, NULL) && cnt == 34, "3-row wrap failed");
+
+        c.X = 28; c.Y = 13;
+        CHECK(SetConsoleCursorPosition(out, c), "SetCursor 13 failed");
+        CHECK(WriteConsoleW(out, L"\x1b[32mXY", 7, &cnt, NULL) && cnt == 7, "VT escape near EOL failed");
+        sync_send(ctl, "T9");
+        sync_wait(ctl, "OK");
+    }
+
+    /* Review fix #3: WriteConsoleOutputCharacterW crossing top edge of scrolled viewport */
+    {
+        HANDLE sb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE,
+                                              FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                              NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+        CHECK(sb != INVALID_HANDLE_VALUE, "CreateConsoleScreenBuffer failed");
+        if (sb != INVALID_HANDLE_VALUE) {
+            COORD bsz = { 30, 40 };
+            COORD cur5 = { 0, 5 };
+            SMALL_RECT win = { 0, 5, 29, 24 };
+            CHECK(SetConsoleScreenBufferSize(sb, bsz), "SetSBSize failed");
+            CHECK(SetConsoleWindowInfo(sb, TRUE, &win), "SetWinInfo failed");
+            CHECK(SetConsoleCursorPosition(sb, cur5), "SetCursor sb failed");
+            CHECK(SetConsoleActiveScreenBuffer(sb), "SetActiveSB failed");
+            c.X = 28; c.Y = 4;
+            CHECK(WriteConsoleOutputCharacterW(sb, L"ABXYZ", 5, c, &cnt) && cnt == 5, "WCO top-clip failed");
+            sync_send(ctl, "T10");
+            sync_wait(ctl, "OK");
+            CloseHandle(sb);
+        }
     }
     sync_send(ctl, "DONE");
     CloseHandle(in);
@@ -371,6 +452,40 @@ static void test_conpty(const char *exe)
     /* T7: VT100 input + UTF-8 */
     sync_wait(ctl_srv, "T7");
     write_pipe(pcon_srv, "\x1b[1;5A\xe4\xb8\x80", 9);
+
+    /* T8A: split escape after preceding char */
+    sync_wait(ctl_srv, "T8A");
+    write_pipe(pcon_srv, "a\x1b[", 3);
+    Sleep(5);
+    write_pipe(pcon_srv, "1;5A", 4);
+
+    /* T8B: oversized CSI parameters */
+    sync_wait(ctl_srv, "T8B");
+    write_pipe(pcon_srv, "\x1b[999999999999;999999999999;1;2;3;4Aq", 37);
+
+    /* T9: CR-overwrite+NL, 3-row wrap, VT escape near EOL */
+    sync_wait(ctl_srv, "T9");
+    expect_seq(pcon_srv, "\x1b[?25l\x1b[15;1H\x1b[?25h");
+    expect_seq(pcon_srv, "\x1b[?25l\x1b[15;1Hdef\x1b[K\r\nghi\x1b[K\x1b[16;4H\x1b[?25h");
+    expect_seq(pcon_srv, "\x1b[?25l\x1b[17;29H\x1b[?25h");
+    expect_seq(pcon_srv, "\r                            AA\r\n012345678901234567890123456789\r\nBB\x1b[K");
+    expect_seq(pcon_srv, "\x1b[?25l\x1b[14;29H\x1b[?25h");
+    expect_seq(pcon_srv, "\x1b[32mXY");
+    drain_empty(pcon_srv);
+    sync_send(ctl_srv, "OK");
+
+    /* T10: WCO crossing viewport top edge */
+    sync_wait(ctl_srv, "T10");
+    /* Drain SetConsoleActiveScreenBuffer screen redraw, then verify clamped top-row output contains "XYZ" */
+    while (fetch_out(pcon_srv)) {
+        if (strstr(g_out, "XYZ")) break;
+    }
+    g_out[g_out_n < sizeof(g_out) ? g_out_n : sizeof(g_out) - 1] = 0;
+    CHECK(strstr(g_out, "\x1b[?25l\x1b[HXYZ") != NULL || strstr(g_out, "XYZ\x1b[") != NULL,
+          "viewport-clamped WCO missing visible 'XYZ' tail");
+    g_out_n = 0;
+    sync_send(ctl_srv, "OK");
+
     sync_wait(ctl_srv, "DONE");
 
     DWORD ec = 99;

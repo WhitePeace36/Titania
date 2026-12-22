@@ -148,7 +148,8 @@ int parse_escape(const std::string &s, size_t i)
     size_t j = i + 2;
     int p[4] = { 0, 0, 0, 0 }, np = 0;
     while (j < s.size() && ((s[j] >= '0' && s[j] <= '9') || s[j] == ';')) {
-        if (s[j] == ';') { if (np < 3) np++; } else p[np] = p[np] * 10 + (s[j] - '0');
+        if (s[j] == ';') { if (np < 3) np++; }
+        else if (p[np] < 100000) p[np] = p[np] * 10 + (s[j] - '0');
         j++;
     }
     if (j >= s.size()) return 0;
@@ -257,8 +258,8 @@ static void parse_pending_pcon(bool flush_escape)
                 size_t j = i + 2;
                 int p[4] = { 0, 0, 0, 0 }, np = 0;
                 while (j < pending.size() && ((pending[j] >= '0' && pending[j] <= '9') || pending[j] == ';')) {
-                    if (pending[j] == ';') np++;
-                    else if (np < 4) p[np] = p[np] * 10 + (pending[j] - '0');
+                    if (pending[j] == ';') { if (np < 4) np++; }
+                    else if (np < 4 && p[np] < 100000) p[np] = p[np] * 10 + (pending[j] - '0');
                     j++;
                 }
                 if (j >= pending.size()) {
@@ -486,6 +487,7 @@ bool pump_locked(int timeout_ms, bool *skip_fd0 = nullptr)
 
     pthread_mutex_lock(&qlock);
     if (!chunk.empty()) pending.append(chunk);
+    if (pcon) parse_pending(false);
     bool need_esc_wait = pcon ? pcon_has_incomplete_esc(pending) : (pending.size() == 1 && pending[0] == 0x1B);
     if (need_esc_wait && poll_fd0) {                                       /* ESC/CSI: flush unless more bytes follow within 30 ms */
         pthread_mutex_unlock(&qlock);
@@ -683,6 +685,7 @@ bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask = 
     bool pcon = is_pcon();
     bool echo = pcon && (tt_console_input_mode() & ENABLE_ECHO_INPUT);
     std::vector<WCHAR> out;
+    if (line && init_chars) out.assign(buf, buf + init_chars);
     DWORD wakeup_state = 0;
     bool ok = true;
     {
@@ -691,57 +694,54 @@ bool read_queue(WCHAR *buf, DWORD n, bool line, DWORD *got, DWORD wakeup_mask = 
             size_t take = (size_t)n < line_rem.size() ? (size_t)n : line_rem.size();
             out.assign(line_rem.begin(), line_rem.begin() + take);
             line_rem.erase(line_rem.begin(), line_rem.begin() + take);
-            if (wakeup_state_out) *wakeup_state_out = 0;
-            if (!out.empty()) memcpy(buf, out.data(), out.size() * sizeof(WCHAR));
-            *got = (DWORD)out.size();
-            return true;
-        }
-        if (line && init_chars) out.assign(buf, buf + init_chars);
-        bool done = false, skip_fd0 = !pcon;
-        std::vector<WCHAR> echo_buf;
-        for (;;) {
-            while (!done && !queue.empty() && (line || out.size() < n)) {
-                INPUT_RECORD_ r = queue.front();
-                queue.pop_front();
-                if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
-                WCHAR c = r.Event.Key.uChar.UnicodeChar;
-                if (line && c < 32 && (wakeup_mask & (1u << c))) {
+            wakeup_state = 0;
+        } else {
+            bool done = false, skip_fd0 = !pcon;
+            std::vector<WCHAR> echo_buf;
+            for (;;) {
+                while (!done && !queue.empty() && (line || out.size() < n)) {
+                    INPUT_RECORD_ r = queue.front();
+                    queue.pop_front();
+                    if (r.EventType != KEY_EVENT || !r.Event.Key.bKeyDown || !r.Event.Key.uChar.UnicodeChar) continue;
+                    WCHAR c = r.Event.Key.uChar.UnicodeChar;
+                    if (line && c < 32 && (wakeup_mask & (1u << c))) {
+                        out.push_back(c);
+                        wakeup_state = r.Event.Key.dwControlKeyState;
+                        done = true;
+                        break;
+                    }
+                    if (line && c == '\r') {
+                        out.push_back('\r');
+                        out.push_back('\n');
+                        if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
+                        wakeup_state = 0;
+                        done = true;
+                        break;
+                    }
                     out.push_back(c);
-                    wakeup_state = r.Event.Key.dwControlKeyState;
-                    done = true;
-                    break;
+                    if (echo) {
+                        if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
+                        else echo_buf.push_back(c);
+                    }
+                    if (!line && !pcon) done = true;
                 }
-                if (line && c == '\r') {
-                    out.push_back('\r');
-                    out.push_back('\n');
-                    if (echo) { echo_buf.push_back('\r'); echo_buf.push_back('\n'); }
-                    wakeup_state = 0;
-                    done = true;
-                    break;
+                publish_locked();
+                if (!echo_buf.empty()) {
+                    std::vector<WCHAR> to_echo;
+                    to_echo.swap(echo_buf);
+                    pthread_mutex_unlock(&qlock);
+                    tt_console_pcon_echo(to_echo.data(), to_echo.size());
+                    pthread_mutex_lock(&qlock);
                 }
-                out.push_back(c);
-                if (echo) {
-                    if (c < 32) { echo_buf.push_back('^'); echo_buf.push_back((WCHAR)('@' + c)); }
-                    else echo_buf.push_back(c);
-                }
-                if (!line && !pcon) done = true;
+                if (!line && pcon && !out.empty()) break;
+                if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
+                if (skip_fd0 && !headless()) break;
+                if (!pump_locked(-1, &skip_fd0)) { ok = false; break; }
             }
-            publish_locked();
-            if (!echo_buf.empty()) {
-                std::vector<WCHAR> to_echo;
-                to_echo.swap(echo_buf);
-                pthread_mutex_unlock(&qlock);
-                tt_console_pcon_echo(to_echo.data(), to_echo.size());
-                pthread_mutex_lock(&qlock);
+            if (line && out.size() > n) {
+                line_rem.assign(out.begin() + n, out.end());
+                out.resize(n);
             }
-            if (!line && pcon && !out.empty()) break;
-            if ((!headless() && !pcon) || done || (!line && out.size() == n) || get_wake_fd() < 0) break;
-            if (skip_fd0 && !headless()) break;
-            if (!pump_locked(-1, &skip_fd0)) { ok = false; break; }
-        }
-        if (line && out.size() > n) {
-            line_rem.assign(out.begin() + n, out.end());
-            out.resize(n);
         }
     }
     if (wakeup_state_out) *wakeup_state_out = wakeup_state;
