@@ -113,6 +113,7 @@ static_assert(sizeof(DRMBOUNDLICENSEPARAMS_) == (TT_64 ? 88u : 48u), "DRMBOUNDLI
 static HRESULT drm_write_wstr(const std::u16string &src, UINT *pcch, WCHAR *buf)
 {
     if (!pcch || !tt_mem_writable(pcch, sizeof(UINT))) return E_INVALIDARG;
+    if (src.size() >= (size_t)UINT32_MAX) return E_INVALIDARG;
     const UINT need = (UINT)(src.size() + 1u);
     UINT cap = 0;
     memcpy(&cap, pcch, sizeof(cap));
@@ -137,6 +138,7 @@ static HRESULT drm_write_wstr(const std::u16string &src, UINT *pcch, WCHAR *buf)
 static HRESULT drm_write_bytes(const void *src, size_t len, UINT *pcb, BYTE *buf)
 {
     if (!pcb || !tt_mem_writable(pcb, sizeof(UINT))) return E_INVALIDARG;
+    if (len > (size_t)UINT32_MAX) return E_INVALIDARG;
     const UINT need = (UINT)len;
     UINT cap = 0;
     memcpy(&cap, pcb, sizeof(cap));
@@ -181,6 +183,37 @@ static bool drm_read_opt_systime(const SYSTEMTIME_ *p, SYSTEMTIME_ *out, bool *h
     if (!drm_valid_systime(*out)) return false;
     *has_val = true;
     return true;
+}
+
+static bool drm_read_opt_duration(const SYSTEMTIME_ *p, SYSTEMTIME_ *out, bool *has_val)
+{
+    *has_val = false;
+    memset(out, 0, sizeof(*out));
+    if (!p) return true;
+    if (!tt_mem_readable(p, sizeof(SYSTEMTIME_))) return false;
+    memcpy(out, p, sizeof(SYSTEMTIME_));
+    if (out->wMonth > 12 || out->wDay > 31 || out->wHour > 23 ||
+        out->wMinute > 59 || out->wSecond > 59 || out->wMilliseconds > 999)
+        return false;
+    *has_val = true;
+    return true;
+}
+
+static std::u16string drm_xml_unescape(const std::u16string &s)
+{
+    std::u16string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == u'&') {
+            if (s.compare(i, 5, u"&amp;") == 0) { out.push_back(u'&'); i += 4; continue; }
+            if (s.compare(i, 4, u"&lt;") == 0)  { out.push_back(u'<'); i += 3; continue; }
+            if (s.compare(i, 4, u"&gt;") == 0)  { out.push_back(u'>'); i += 3; continue; }
+            if (s.compare(i, 6, u"&quot;") == 0){ out.push_back(u'"'); i += 5; continue; }
+            if (s.compare(i, 6, u"&apos;") == 0){ out.push_back(u'\''); i += 5; continue; }
+        }
+        out.push_back(s[i]);
+    }
+    return out;
 }
 
 static void drm_invoke_callback(DRMCALLBACK_ cb, UINT msg, HRESULT hr, void *param, void *ctx)
@@ -229,11 +262,11 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
     while (pos < n) {
         size_t lt = xml.find(u'<', pos);
         if (lt == std::u16string::npos) {
-            if (!stack.empty()) stack.back()->text.append(xml, pos, n - pos);
+            if (!stack.empty()) stack.back()->text += drm_xml_unescape(xml.substr(pos, n - pos));
             break;
         }
         if (lt > pos && !stack.empty())
-            stack.back()->text.append(xml, pos, lt - pos);
+            stack.back()->text += drm_xml_unescape(xml.substr(pos, lt - pos));
         pos = lt + 1;
         if (pos >= n) return nullptr;
         /* Processing instruction or XML declaration <?...?> */
@@ -287,8 +320,10 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
                 break;
             }
             size_t a_start = pos;
-            while (pos < n && xml[pos] != u'=' && xml[pos] != u' ' && xml[pos] != u'>' && xml[pos] != u'/')
+            while (pos < n && xml[pos] != u'=' && xml[pos] != u' ' && xml[pos] != u'\t' &&
+                   xml[pos] != u'\r' && xml[pos] != u'\n' && xml[pos] != u'>' && xml[pos] != u'/')
                 ++pos;
+            if (pos == a_start) return nullptr;
             std::u16string aname = xml.substr(a_start, pos - a_start);
             skip_ws();
             std::u16string aval;
@@ -300,8 +335,10 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
                     size_t v_start = pos;
                     while (pos < n && xml[pos] != q) ++pos;
                     if (pos >= n) return nullptr;
-                    aval = xml.substr(v_start, pos - v_start);
+                    aval = drm_xml_unescape(xml.substr(v_start, pos - v_start));
                     ++pos;
+                } else {
+                    return nullptr;
                 }
             }
             if (!aname.empty()) node->attrs.emplace_back(std::move(aname), std::move(aval));
@@ -311,13 +348,17 @@ static std::shared_ptr<DrmXmlNode> drm_parse_xml(const std::u16string &xml)
         } else {
             stack.back()->children.push_back(node);
         }
-        if (!self_close) stack.push_back(node);
+        if (!self_close) {
+            if (stack.size() >= 128u) return nullptr;
+            stack.push_back(node);
+        }
     }
     if (!stack.empty()) return nullptr;
     return root;
 }
 
 struct DrmEnvObj {
+    uint32_t handle_refs = 1u;
     UINT sec_provider_type = 0;
     UINT spec_type = 0;
     std::u16string sec_provider;
@@ -839,7 +880,7 @@ static WINAPI HRESULT tt_DRMCloseEnvironmentHandle(DRMENVHANDLE_ hEnv)
         return E_DRM_INVALID_HANDLE_;
     auto env = it->second.env;
     g_msdrm_handles.erase(it);
-    if (env.use_count() == 1) {
+    if (env->handle_refs > 0 && --env->handle_refs == 0u) {
         for (uintptr_t w : env->protected_hwnds) {
             auto pit = g_msdrm_protected_hwnds.find(w);
             if (pit != g_msdrm_protected_hwnds.end()) {
@@ -860,6 +901,7 @@ static WINAPI HRESULT tt_DRMDuplicateEnvironmentHandle(DRMENVHANDLE_ hToCopy, DR
         auto it = g_msdrm_handles.find(hToCopy);
         if (it == g_msdrm_handles.end() || it->second.kind != DrmHandleKind::Env)
             return E_DRM_INVALID_HANDLE_;
+        it->second.env->handle_refs++;
         out = drm_alloc_handle_locked(it->second);
     }
     memcpy(phCopy, &out, sizeof(out));
@@ -1378,6 +1420,7 @@ static HRESULT drm_run_crypto(DRMHANDLE_ hCryptoProvider, UINT iPosition, UINT c
                               BYTE *pbInData, UINT *pcNumOutBytes, BYTE *pbOutData, bool expect_enc)
 {
     if (!pcNumOutBytes || !tt_mem_writable(pcNumOutBytes, sizeof(UINT))) return E_INVALIDARG;
+    if (cNumInBytes > 16u * 1024u * 1024u) return E_INVALIDARG;
     if (cNumInBytes > 0 && (!pbInData || !tt_mem_readable(pbInData, cNumInBytes))) return E_INVALIDARG;
     std::shared_ptr<DrmCryptoObj> cr;
     {
@@ -1687,7 +1730,7 @@ static WINAPI HRESULT tt_DRMEnumerateLicense(DRMHSESSION_ hSession, UINT uFlags,
         auto it = g_msdrm_handles.find(hSession);
         if (it == g_msdrm_handles.end() || !drm_is_session_handle(it->second.kind))
             return E_DRM_INVALID_HANDLE_;
-        const auto &src = (uFlags == 1u /* DRM_EL_MACHINE */ && !g_msdrm_machine_certs.empty())
+        const auto &src = (uFlags & 1u /* DRM_EL_MACHINE */)
                               ? g_msdrm_machine_certs
                               : it->second.session->licenses;
         if (uIndex >= src.size()) return E_DRM_NO_MORE_DATA_;
@@ -2217,7 +2260,7 @@ static WINAPI HRESULT tt_DRMSetRevocationPoint(DRMPUBHANDLE_ hIssuanceLicense, B
             !tt_read_guest_wstr(wszName, name, kMaxDrmStr, true) ||
             !tt_read_guest_wstr(wszPublicKey, pk, kMaxDrmStr, false) || pk.empty())
             return E_INVALIDARG;
-        if (!drm_read_opt_systime(pstFrequency, &freq, &has_freq)) return E_DRM_INVALID_TIMEINFO_;
+        if (!drm_read_opt_duration(pstFrequency, &freq, &has_freq)) return E_DRM_INVALID_TIMEINFO_;
     }
     tt::ScopedLock g(g_msdrm_lock);
     auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2377,10 +2420,15 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
                                                     DRMPUBHANDLE_ *phOwner, BOOL *pfOfficial)
 {
     if (uFlags > 2u) return E_INVALIDARG;
+    if (pstTimeFrom && !tt_mem_writable(pstTimeFrom, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
+    if (pstTimeUntil && !tt_mem_writable(pstTimeUntil, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
+    if (phOwner && !tt_mem_writable(phOwner, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
+    if (pfOfficial && !tt_mem_writable(pfOfficial, sizeof(BOOL))) return E_INVALIDARG;
+
     SYSTEMTIME_ from{}, until{};
     std::u16string dname, durl;
     BOOL official = FALSE;
-    DRMPUBHANDLE_ owner_h = 0;
+    std::shared_ptr<DrmUserObj> owner;
     {
         tt::ScopedLock g(g_msdrm_lock);
         auto it = g_msdrm_handles.find(hIssuanceLicense);
@@ -2390,32 +2438,28 @@ static WINAPI HRESULT tt_DRMGetIssuanceLicenseInfo(DRMPUBHANDLE_ hIssuanceLicens
         from = il.from; until = il.until;
         dname = il.referral_name; durl = il.referral_url;
         official = il.official ? TRUE : FALSE;
-        if (phOwner && il.owner) {
-            DrmHandleRec orec{};
-            orec.kind = DrmHandleKind::User;
-            orec.user = il.owner;
-            owner_h = drm_alloc_handle_locked(std::move(orec));
-        }
-    }
-    if (pstTimeFrom) {
-        if (!tt_mem_writable(pstTimeFrom, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
-        memcpy(pstTimeFrom, &from, sizeof(from));
-    }
-    if (pstTimeUntil) {
-        if (!tt_mem_writable(pstTimeUntil, sizeof(SYSTEMTIME_))) return E_INVALIDARG;
-        memcpy(pstTimeUntil, &until, sizeof(until));
-    }
-    if (phOwner) {
-        if (!tt_mem_writable(phOwner, sizeof(DRMPUBHANDLE_))) return E_INVALIDARG;
-        memcpy(phOwner, &owner_h, sizeof(owner_h));
-    }
-    if (pfOfficial) {
-        if (!tt_mem_writable(pfOfficial, sizeof(BOOL))) return E_INVALIDARG;
-        memcpy(pfOfficial, &official, sizeof(official));
+        owner = il.owner;
     }
     HRESULT hr1 = drm_write_opt_wstr(dname, puDistributionPointNameLength, wszDistributionPointName);
     HRESULT hr2 = drm_write_opt_wstr(durl, puDistributionPointURLLength, wszDistributionPointURL);
-    return (hr1 < 0) ? hr1 : hr2;
+    if (hr1 < 0) return hr1;
+    if (hr2 < 0) return hr2;
+
+    if (pstTimeFrom) memcpy(pstTimeFrom, &from, sizeof(from));
+    if (pstTimeUntil) memcpy(pstTimeUntil, &until, sizeof(until));
+    if (pfOfficial) memcpy(pfOfficial, &official, sizeof(official));
+    if (phOwner) {
+        DRMPUBHANDLE_ owner_h = 0;
+        if (owner) {
+            tt::ScopedLock g(g_msdrm_lock);
+            DrmHandleRec orec{};
+            orec.kind = DrmHandleKind::User;
+            orec.user = std::move(owner);
+            owner_h = drm_alloc_handle_locked(std::move(orec));
+        }
+        memcpy(phOwner, &owner_h, sizeof(owner_h));
+    }
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_DRMGetIssuanceLicenseTemplate(DRMPUBHANDLE_ hIssuanceLicense,
@@ -2710,6 +2754,7 @@ static WINAPI HRESULT tt_DRMEncode(WCHAR *wszAlgID, UINT uDataLen, BYTE *pbDecod
     if (!tt_read_guest_wstr(wszAlgID, alg, 128, false) || alg.empty() || !puEncodedStringLen)
         return E_INVALIDARG;
     if (!tt_u16_ieq(alg, u"base64")) return E_DRM_INVALID_ALGORITHM_TYPE_;
+    if (uDataLen > 16u * 1024u * 1024u) return E_INVALIDARG;
     if (uDataLen > 0 && (!pbDecodedData || !tt_mem_readable(pbDecodedData, uDataLen)))
         return E_INVALIDARG;
     std::vector<uint8_t> in_buf(uDataLen);

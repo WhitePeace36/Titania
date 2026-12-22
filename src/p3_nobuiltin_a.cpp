@@ -2132,7 +2132,8 @@ static WINAPI BOOL tt_RegDenyTSConnectionsPolicy(void)
             DWORD type = 0, val = 1, cb = sizeof(val);
             LONG rc = rqv(hk, reinterpret_cast<const WCHAR *>(kVal), nullptr, &type, reinterpret_cast<BYTE *>(&val), &cb);
             rck(hk);
-            if (rc == 0) return val != 0 ? TRUE : FALSE;
+            if (rc == 0 && type == 4u /* REG_DWORD */ && cb == sizeof(DWORD))
+                return val != 0 ? TRUE : FALSE;
         }
     }
     return FALSE;
@@ -2187,7 +2188,8 @@ static WINAPI BOOL tt_RegIsMachineInHelpMode(void)
             DWORD type = 0, val = 0, cb = sizeof(val);
             LONG rc = rqv(hk, reinterpret_cast<const WCHAR *>(kVal), nullptr, &type, reinterpret_cast<BYTE *>(&val), &cb);
             rck(hk);
-            if (rc == 0) return val != 0 ? TRUE : FALSE;
+            if (rc == 0 && type == 4u /* REG_DWORD */ && cb == sizeof(DWORD))
+                return val != 0 ? TRUE : FALSE;
         }
     }
     return FALSE;
@@ -2213,7 +2215,10 @@ static WINAPI DWORD tt_RegIsMachinePolicyAllowHelp(DWORD *pdwAllow)
             LONG rc = rqv(hk, reinterpret_cast<const WCHAR *>(kVal), nullptr, &type, reinterpret_cast<BYTE *>(&val), &cb);
             rck(hk);
             if (rc == 0 && type == 4u /* REG_DWORD */ && cb == sizeof(DWORD)) {
-                if (pdwAllow) *pdwAllow = (val != 0) ? 1u : 0u;
+                if (pdwAllow) {
+                    DWORD out = (val != 0) ? 1u : 0u;
+                    memcpy(pdwAllow, &out, sizeof(out));
+                }
                 return TRUE;
             }
         }

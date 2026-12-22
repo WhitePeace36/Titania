@@ -138,6 +138,8 @@ static void test_msdrm(void)
     CHECK(p_DRMEncode((PWSTR)L"base64", sizeof(raw), raw, &elen, NULL) == S_OK && elen == 9, "DRMEncode size");
     CHECK(p_DRMEncode((PWSTR)L"base64", sizeof(raw), raw, &elen, enc) == S_OK && wcscmp(enc, L"SGVsbG8h") == 0, "DRMEncode val");
     CHECK(p_DRMEncode((PWSTR)L"bogus", sizeof(raw), raw, &elen, enc) == (HRESULT)0x8004CF09u, "DRMEncode bad alg");
+    /* Review #4: huge uDataLen (> 16 MiB) must fail cleanly with E_INVALIDARG (no OOM abort or UINT wrap) */
+    CHECK(p_DRMEncode((PWSTR)L"base64", 0x02000000u, raw, &elen, NULL) == E_INVALIDARG, "DRMEncode huge uDataLen -> E_INVALIDARG");
 
     BYTE dec[32] = {0};
     UINT dlen = 0;
@@ -193,12 +195,15 @@ static void test_msdrm(void)
 
     WCHAR att[512] = {0};
     UINT alen = 512;
-    CHECK(p_DRMAttest(hPrinc, (PWSTR)L"HelloAttest", DRMATTESTTYPE_HASHONLY, &alen, att) == S_OK, "DRMAttest");
+    /* Review #1c: XML entities (&, <, >, ") must round-trip cleanly through DRMAttest -> DRMVerify */
+    CHECK(p_DRMAttest(hPrinc, (PWSTR)L"A&B <C> \"Q\"", DRMATTESTTYPE_HASHONLY, &alen, att) == S_OK, "DRMAttest");
     WCHAR vdata[128] = {0}, vprinc[128] = {0}, vman[128] = {0};
     UINT vdl = 128, vpl = 128, vml = 128;
     DRMATTESTTYPE vtype = DRMATTESTTYPE_FULLENVIRONMENT;
     CHECK(p_DRMVerify(att, &vdl, vdata, &vtype, &vpl, vprinc, &vml, vman) == S_OK &&
-          vtype == DRMATTESTTYPE_HASHONLY && wcscmp(vdata, L"HelloAttest") == 0, "DRMVerify round-trip");
+          vtype == DRMATTESTTYPE_HASHONLY &&
+          wcscmp(vdata, L"A&B <C> \"Q\"") == 0 &&
+          wcscmp(vprinc, L"<CREDS/>") == 0, "DRMVerify entity round-trip");
 
     /* 4. Publishing (User, Right, Issuance License, Metadata, AppData, NameDesc, RevPoint, Policy, Sign) */
     DRMPUBHANDLE hUser = 0, hRight = 0, hIL = 0, hILDup = 0;
@@ -245,12 +250,19 @@ static void test_msdrm(void)
     WCHAR ndn[32] = {0}, ndd[32] = {0};
     CHECK(p_DRMGetNameAndDescription(hIL, 0, &lcid, &ndnl, ndn, &nddl, ndd) == S_OK && lcid == 1033 && wcscmp(ndd, L"Desc1") == 0, "GetNameDesc");
 
+    /* Review #5: relative SYSTEMTIME duration (wYear==0, wMonth==0, wDay==7) must succeed */
+    SYSTEMTIME revFreq;
+    memset(&revFreq, 0, sizeof(revFreq));
+    revFreq.wDay = 7;
     CHECK(p_DRMSetRevocationPoint(hIL, FALSE, (PWSTR)L"R1", (PWSTR)L"GUID", (PWSTR)L"https://rms.local/rev",
-                                  NULL, (PWSTR)L"RevPt", (PWSTR)L"PK1") == S_OK, "SetRevocationPoint");
+                                  &revFreq, (PWSTR)L"RevPt", (PWSTR)L"PK1") == S_OK, "SetRevocationPoint relative freq");
     WCHAR rurl[64] = {0};
     UINT rurll = 64;
-    CHECK(p_DRMGetRevocationPoint(hIL, NULL, NULL, NULL, NULL, &rurll, rurl, NULL, NULL, NULL, NULL, NULL) == S_OK &&
-          wcscmp(rurl, L"https://rms.local/rev") == 0, "GetRevocationPoint");
+    SYSTEMTIME gotFreq;
+    memset(&gotFreq, 0xFF, sizeof(gotFreq));
+    CHECK(p_DRMGetRevocationPoint(hIL, NULL, NULL, NULL, NULL, &rurll, rurl, &gotFreq, NULL, NULL, NULL, NULL) == S_OK &&
+          wcscmp(rurl, L"https://rms.local/rev") == 0 && gotFreq.wYear == 0 && gotFreq.wDay == 7,
+          "GetRevocationPoint relative freq");
 
     BYTE dig[4] = { 1, 2, 3, 4 };
     CHECK(p_DRMSetUsagePolicy(hIL, DRM_USAGEPOLICY_TYPE_BYNAME, FALSE, FALSE, (PWSTR)L"Word",
@@ -272,6 +284,11 @@ static void test_msdrm(void)
     WCHAR dpurl[64] = {0};
     UINT dpurll = 64;
     BOOL official = TRUE;
+    /* Review #2: small-buffer failure with phOwner != NULL must NOT leak an owner handle */
+    UINT tinyUrl = 2;
+    DRMPUBHANDLE leakedOwner = 0xDEADBEEFu;
+    CHECK(p_DRMGetIssuanceLicenseInfo(hIL, NULL, NULL, 0, NULL, NULL, &tinyUrl, dpurl, &leakedOwner, &official) ==
+          (HRESULT)0x8007007Au && leakedOwner == 0xDEADBEEFu, "GetIssuanceLicenseInfo small buf no owner leak");
     CHECK(p_DRMGetIssuanceLicenseInfo(hIL, NULL, NULL, 0, NULL, NULL, &dpurll, dpurl, NULL, &official) == S_OK &&
           !official && wcscmp(dpurl, L"https://rms.local/lic") == 0, "GetIssuanceLicenseInfo");
 
@@ -290,8 +307,19 @@ static void test_msdrm(void)
     UINT oll = 2048;
     CHECK(p_DRMGetOwnerLicense(hIL, &oll, owner_lic) == S_OK && wcsstr(owner_lic, L"<XrML") != NULL, "GetOwnerLicense");
 
-    /* 5. Unbound License XML Query */
-    DRMQUERYHANDLE hQ = 0, hBody = 0;
+    /* 5. Unbound License XML Query + malformed/deep-nesting hardening (Review #1a/b) */
+    DRMQUERYHANDLE hQ = 0, hBody = 0, hBadQ = 0;
+    CHECK(p_DRMParseUnboundLicense((PWSTR)L"<a /x>", &hBadQ) == (HRESULT)0x8004CF00u, "XML stray slash no hang");
+    CHECK(p_DRMParseUnboundLicense((PWSTR)L"<a / >", &hBadQ) == (HRESULT)0x8004CF00u, "XML stray slash space no hang");
+    {
+        /* 160 nested <a>...</a> exceeds 128 depth cap cleanly without host stack overflow */
+        static WCHAR deepXml[160 * 7 + 1];
+        size_t p = 0;
+        for (int i = 0; i < 160; ++i) { deepXml[p++] = L'<'; deepXml[p++] = L'a'; deepXml[p++] = L'>'; }
+        for (int i = 0; i < 160; ++i) { deepXml[p++] = L'<'; deepXml[p++] = L'/'; deepXml[p++] = L'a'; deepXml[p++] = L'>'; }
+        deepXml[p] = 0;
+        CHECK(p_DRMParseUnboundLicense(deepXml, &hBadQ) == (HRESULT)0x8004CF00u, "XML deep nesting rejected");
+    }
     CHECK(p_DRMParseUnboundLicense(g_drm_signed_xml, &hQ) == S_OK && hQ != 0, "DRMParseUnboundLicense");
     UINT bcnt = 0;
     CHECK(p_DRMGetUnboundLicenseObjectCount(hQ, (PWSTR)L"BODY", &bcnt) == S_OK && bcnt == 1, "UnboundObjCount(BODY)==1");
@@ -360,11 +388,18 @@ static void test_msdrm(void)
     WCHAR enumLic[64] = {0};
     UINT enumLen = 64;
     BOOL sharedFlag = TRUE;
+    /* Review #6: DRM_EL_MACHINE (1) must return E_DRM_NO_MORE_DATA when machine cert store is empty (not user licenses) */
+    CHECK(p_DRMEnumerateLicense(hStor, 1u, 0, &sharedFlag, &enumLen, enumLic) == (HRESULT)0x8004CF33u,
+          "DRMEnumerateLicense(DRM_EL_MACHINE) empty -> NO_MORE_DATA");
+    enumLen = 64;
     CHECK(p_DRMEnumerateLicense(hStor, 0, 0, &sharedFlag, &enumLen, enumLic) == S_OK &&
           wcscmp(enumLic, L"<LIC>One</LIC>") == 0 && !sharedFlag, "DRMEnumerateLicense[0]");
     CHECK(p_DRMDeleteLicense(hStor, (PWSTR)L"<LIC>One</LIC>") == S_OK, "DRMDeleteLicense");
     CHECK(p_DRMEnumerateLicense(hStor, 0, 0, &sharedFlag, &enumLen, enumLic) == (HRESULT)0x8004CF33u, "DRMEnumerateLicense empty");
     CHECK(p_AddMach(hCli, (PWSTR)L"<MACHCERT/>", 0) == S_OK, "__AddMachineCertToLicenseStore");
+    enumLen = 64;
+    CHECK(p_DRMEnumerateLicense(hStor, 1u, 0, &sharedFlag, &enumLen, enumLic) == S_OK &&
+          wcscmp(enumLic, L"<MACHCERT/>") == 0, "DRMEnumerateLicense(DRM_EL_MACHINE) after add");
     CHECK(p_DRMAcquireLicense(hStor, 0, NULL, NULL, NULL, NULL, NULL) == S_OK, "DRMAcquireLicense");
     CHECK(p_DRMAcquireAdvisories(hStor, (PWSTR)L"<LIC/>", NULL, NULL) == S_OK, "DRMAcquireAdvisories");
     CHECK(p_DRMAcquireIssuanceLicenseTemplate(hCli, 0, NULL, 0, NULL, NULL, NULL) == S_OK, "DRMAcquireIssuanceLicenseTemplate");
@@ -379,8 +414,11 @@ static void test_msdrm(void)
           p_DRMCloseHandle(hBound) == S_OK && p_DRMCloseHandle(hErrLog) == S_OK &&
           p_DRMCloseHandle(hPrincDup) == S_OK && p_DRMCloseHandle(hPrinc) == S_OK &&
           p_DRMCloseHandle(hLib2) == S_OK && p_DRMCloseHandle(hDefLib) == S_OK, "CloseHandles");
-    CHECK(p_DRMCloseEnvironmentHandle(hEnvDup) == S_OK && p_DRMCloseEnvironmentHandle(hEnv) == S_OK, "CloseEnvHandles");
-    CHECK(p_DRMIsWindowProtected(fakeHwnd, &prot) == S_OK && !prot, "Window unprotected after Env close");
+    /* Review #3: closing 1st of 2 dup env handles keeps window protected; closing 2nd cleans up */
+    CHECK(p_DRMCloseEnvironmentHandle(hEnvDup) == S_OK, "CloseEnvHandle(dup)");
+    CHECK(p_DRMIsWindowProtected(fakeHwnd, &prot) == S_OK && prot, "Window still protected while 2nd env open");
+    CHECK(p_DRMCloseEnvironmentHandle(hEnv) == S_OK, "CloseEnvHandle(orig)");
+    CHECK(p_DRMIsWindowProtected(fakeHwnd, &prot) == S_OK && !prot, "Window unprotected after last Env close");
     CHECK(p_CanUnload() == S_OK, "msdrm DllCanUnloadNow == S_OK after full teardown");
 }
 
@@ -520,35 +558,55 @@ static void test_regapi(void)
     if (!h) return;
 
     DWORD (WINAPI *pAllowHelp)(DWORD *) = (DWORD (WINAPI *)(DWORD *))GPA(h, "RegIsMachinePolicyAllowHelp");
-    CHECK(pAllowHelp != NULL, "RegIsMachinePolicyAllowHelp resolved");
-    if (!pAllowHelp) return;
+    BOOL (WINAPI *pDenyTS)(void) = (BOOL (WINAPI *)(void))GPA(h, "RegDenyTSConnectionsPolicy");
+    CHECK(pAllowHelp != NULL && pDenyTS != NULL, "RegIsMachinePolicyAllowHelp & RegDenyTSConnectionsPolicy resolved");
+    if (!pAllowHelp || !pDenyTS) return;
 
-    /* Default (policy absent): returns 0 and preserves *pdwAllow */
+    /* Default (policy absent): returns 0 and preserves *pdwAllow; RegDenyTSConnectionsPolicy returns FALSE */
     DWORD allow = 99;
     CHECK(pAllowHelp(&allow) == 0 && allow == 99, "RegIsMachinePolicyAllowHelp default absent preserves 99");
+    CHECK(pDenyTS() == FALSE, "RegDenyTSConnectionsPolicy default FALSE");
 
-    /* Set HKLM policy value -> returns 1 and writes *pdwAllow */
+    /* Set HKLM policy values -> returns 1 and writes *pdwAllow (including unaligned pointer) */
     HKEY hk = NULL;
     LONG rc = RegCreateKeyExW(HKEY_LOCAL_MACHINE,
                               L"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services",
                               0, NULL, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, NULL, &hk, NULL);
+    CHECK(rc == ERROR_SUCCESS && hk != NULL, "RegCreateKeyExW Terminal Services policy key");
     if (rc == ERROR_SUCCESS && hk) {
         DWORD v = 1;
         CHECK(RegSetValueExW(hk, L"fAllowToGetHelp", 0, REG_DWORD, (const BYTE *)&v, sizeof(v)) == ERROR_SUCCESS,
               "set fAllowToGetHelp=1");
-        allow = 99;
-        CHECK(pAllowHelp(&allow) == 1 && allow == 1, "RegIsMachinePolicyAllowHelp policy=1");
+        BYTE unaligned[8];
+        memset(unaligned, 0xCC, sizeof(unaligned));
+        CHECK(pAllowHelp((DWORD *)(unaligned + 1)) == 1, "RegIsMachinePolicyAllowHelp unaligned ptr");
+        DWORD uval = 0;
+        memcpy(&uval, unaligned + 1, sizeof(uval));
+        CHECK(uval == 1, "RegIsMachinePolicyAllowHelp unaligned value == 1");
 
         v = 0;
         CHECK(RegSetValueExW(hk, L"fAllowToGetHelp", 0, REG_DWORD, (const BYTE *)&v, sizeof(v)) == ERROR_SUCCESS,
               "set fAllowToGetHelp=0");
         allow = 99;
         CHECK(pAllowHelp(&allow) == 1 && allow == 0, "RegIsMachinePolicyAllowHelp policy=0");
-
         RegDeleteValueW(hk, L"fAllowToGetHelp");
-        RegCloseKey(hk);
         allow = 77;
         CHECK(pAllowHelp(&allow) == 0 && allow == 77, "RegIsMachinePolicyAllowHelp after delete preserves 77");
+
+        /* Review #7: RegDenyTSConnectionsPolicy Group Policy round-trip + REG_DWORD type check */
+        v = 1;
+        CHECK(RegSetValueExW(hk, L"fDenyTSConnections", 0, REG_DWORD, (const BYTE *)&v, sizeof(v)) == ERROR_SUCCESS,
+              "set fDenyTSConnections=1");
+        CHECK(pDenyTS() == TRUE, "RegDenyTSConnectionsPolicy policy=1 -> TRUE");
+        v = 0;
+        CHECK(RegSetValueExW(hk, L"fDenyTSConnections", 0, REG_DWORD, (const BYTE *)&v, sizeof(v)) == ERROR_SUCCESS,
+              "set fDenyTSConnections=0");
+        CHECK(pDenyTS() == FALSE, "RegDenyTSConnectionsPolicy policy=0 -> FALSE");
+        CHECK(RegSetValueExW(hk, L"fDenyTSConnections", 0, REG_SZ, (const BYTE *)L"1", 4) == ERROR_SUCCESS,
+              "set fDenyTSConnections REG_SZ");
+        CHECK(pDenyTS() == FALSE, "RegDenyTSConnectionsPolicy rejects non-DWORD REG_SZ");
+        RegDeleteValueW(hk, L"fDenyTSConnections");
+        RegCloseKey(hk);
     }
 }
 
