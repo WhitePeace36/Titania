@@ -3986,10 +3986,13 @@ static inline bool wsi_extent_suboptimal(VkSwapchainKHR sc, VkDevice dev = VK_NU
         wsi_extent_cache_fill(sc, dev);
     if (!wsi_ext_cache.hwnd) return false;
     tt_window *win = tt_window_get(wsi_ext_cache.hwnd);
-    if (!win || __atomic_load_n(&win->minimized, __ATOMIC_RELAXED)) return false;
+    if (!win) return false;
+    if (__atomic_load_n(&win->minimized, __ATOMIC_RELAXED))
+        return wsi_ext_cache.w != 0 || wsi_ext_cache.h != 0;
     if (win->parent) {
         tt_window *top = vk_top_level(win);
-        if (top && __atomic_load_n(&top->minimized, __ATOMIC_RELAXED)) return false;
+        if (top && __atomic_load_n(&top->minimized, __ATOMIC_RELAXED))
+            return wsi_ext_cache.w != 0 || wsi_ext_cache.h != 0;
     }
     LONG rw = __atomic_load_n(&win->client.right, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.left, __ATOMIC_RELAXED);
     LONG rh = __atomic_load_n(&win->client.bottom, __ATOMIC_RELAXED) - __atomic_load_n(&win->client.top, __ATOMIC_RELAXED);

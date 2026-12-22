@@ -8080,3 +8080,7 @@ tests/test_wave_aw_u32_burn_1439.c ^test_wave_aw_u32_burn_1439\b
 src/iphlpapi.cpp               ^wave_be_iphlp_dns_1439\b
 src/dnsapi.cpp                 ^wave_be_iphlp_dns_1439\b
 tests/test_wave_be_iphlp_dns_1439.c ^wave_be_iphlp_dns_1439\b
+src/vulkan.cpp                 ^(wave_bf_shell_vk_1439|vkwsi|vkclear|vkinfo|vk_external_win32_502)\b
+src/d3dkmt.cpp                 ^(wave_bf_shell_vk_1439|vk_external_win32_502|vk_keyed_mutex_xproc_503|kmt_keyed_mutex_shm_506)\b
+src/hbroker.cpp                ^wave_bf_shell_vk_1439\b
+tests/test_wave_bf_shell_vk_1439.c ^wave_bf_shell_vk_1439\b

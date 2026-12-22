@@ -43,7 +43,11 @@ extern int tt_console_current_shm_fd(void);
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
 extern void tt_object_sd_discard(const char *s);
+extern void tt_object_sd_import(tt_object *o, const char *b64);
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
+extern DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kind, uint64_t prefix_hash,
+                                 const char *canon_name, int *out_fd, uint32_t *out_bflags, std::string *sd_path);
+extern tt_object *tt_kmt_nt_bundle_import(int bundle_fd, uint32_t flags);
 extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 extern bool tt_xwin_serve_info(uint32_t hwnd, void *out, size_t n);   /* xwindow.cpp */
 extern bool tt_xwin_serve_present(int sock, uint32_t hwnd);
@@ -70,7 +74,7 @@ int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, S
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
-enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14 };
+enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14, HB_KMT = 15 };
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
  * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
 struct hb_tt { uint32_t il, arg; };
@@ -785,11 +789,21 @@ bool serve(int c, bool need_pidfd)
         else { out_fd = cfd; r.status = 0; }
         break;
     }
+    case HB_KMT: {
+        if (fd >= 0) { close(fd); fd = -1; }
+        uint32_t bflags = 0;
+        std::string sd_path;
+        m.path[sizeof(m.path) - 1] = 0;
+        r.status = (int32_t)tt_kmt_serve_broker(m.flags, m.handle, m.access, m.e.a, m.path, &out_fd, &bflags, &sd_path);
+        r.flags = bflags;
+        if (!sd_path.empty()) snprintf(r.path, sizeof r.path, "%s", sd_path.c_str());
+        break;
+    }
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
     bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
-    if (!sent && m.op == HB_GET && r.path[0]) tt_object_sd_discard(r.path);
+    if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
     if (out_fd >= 0) close(out_fd);
     return false;
 }
@@ -1591,3 +1605,30 @@ bool tt_hbroker_embed_asked(pid_t pid, uint64_t start, uint32_t child, uint32_t 
     return !err && tt_proc_alive(pid, start);
 }
 int tt_hbroker_window_embed_via(pid_t pid, uint32_t child, uint32_t parent, uint32_t via) { return window_embed(pid, child, parent, via); }
+
+tt_object *tt_hbroker_kmt_fetch(pid_t pid, uint64_t expected_start, uint32_t is_global, uint32_t handle,
+                                uint32_t want_kind, uint64_t prefix_hash, const char *canon_name)
+{
+    if (pid <= 0 || !expected_start || tt_proc_start(pid) != expected_start) return nullptr;
+    hb_msg m = {};
+    m.op = HB_KMT;
+    m.flags = is_global ? 1u : 0u;
+    m.handle = handle;
+    m.access = want_kind;
+    m.e.a = prefix_hash;
+    if (canon_name && canon_name[0]) snprintf(m.path, sizeof m.path, "%s", canon_name);
+    hb_msg r = {};
+    int rfd = -1;
+    if (call(pid, m, -1, &r, &rfd) != 0 || rfd < 0) {
+        if (rfd >= 0) close(rfd);
+        if (r.path[0]) tt_object_sd_discard(r.path);
+        return nullptr;
+    }
+    r.path[sizeof(r.path) - 1] = 0;
+    tt_object *o = tt_kmt_nt_bundle_import(rfd, r.flags); /* takes ownership of rfd */
+    if (r.path[0]) {
+        if (o) tt_object_sd_import(o, r.path);
+        else tt_object_sd_discard(r.path);
+    }
+    return o;
+}
