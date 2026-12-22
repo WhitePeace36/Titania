@@ -2099,7 +2099,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             o_->client_site_ = std::move(next);
             pthread_mutex_unlock(&o_->mu_);
             if (!pClientSite && old) {
-                tt_mshtml::tt_mshtml_dom_close_activex(o_->dom_tree_);
+                o_->teardown_cycles();
             }
             return S_OK;
         }
@@ -2150,6 +2150,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     { tt::AppCall app; ocs->Release(); }
                 }
             }
+            o_->teardown_cycles();
             return S_OK;
         }
         HRESULT WINAPI SetMoniker(DWORD, ttcom::IMoniker *) override { return S_OK; }
@@ -2930,7 +2931,7 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     pthread_mutex_lock(&o_->mu_);
                     o_->ready_state_ = u"complete";
                     pthread_mutex_unlock(&o_->mu_);
-                    if (o_->script_host_) o_->script_host_->connect_scripts();
+                    if (auto sh = o_->snapshot_script_host(false)) sh->connect_scripts();
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                     o_->fire_readystatechange();
                     bool fire_ol = false;
@@ -2984,7 +2985,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 pthread_mutex_lock(&o_->mu_);
                 o_->ready_state_ = u"complete";
                 pthread_mutex_unlock(&o_->mu_);
-                if (!is_js && o_->script_host_) o_->script_host_->connect_scripts();
+                if (!is_js) {
+                    if (auto sh = o_->snapshot_script_host(false)) sh->connect_scripts();
+                }
                 o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                 if (!is_js) {
                     o_->fire_readystatechange();
@@ -3248,37 +3251,41 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         HRESULT host_exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag = false) override
         {
             if (o_->is_fragment_ || o_->is_detached_) return E_FAIL;
-            if (!o_->script_host_) o_->script_host_ = tt_mshtml::tt_mshtml_create_script_host(this);
-            if (!o_->script_host_) return E_OUTOFMEMORY;
-            return o_->script_host_->exec_script(code, lang, ret, is_script_tag);
+            auto sh = o_->snapshot_script_host(true);
+            if (!sh) return E_OUTOFMEMORY;
+            return sh->exec_script(code, lang, ret, is_script_tag);
         }
         HRESULT host_compile_event_handler(const std::u16string &code, const std::u16string &formal_params,
                                            const std::u16string &lang, IDispatch **out_disp) override
         {
             if (o_->is_fragment_ || o_->is_detached_) return E_FAIL;
-            if (!o_->script_host_) o_->script_host_ = tt_mshtml::tt_mshtml_create_script_host(this);
-            if (!o_->script_host_) return E_OUTOFMEMORY;
-            return o_->script_host_->compile_procedure(code, formal_params, lang, out_disp);
+            auto sh = o_->snapshot_script_host(true);
+            if (!sh) return E_OUTOFMEMORY;
+            return sh->compile_procedure(code, formal_params, lang, out_disp);
         }
         HRESULT host_script_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
         {
-            return o_->script_host_ ? o_->script_host_->get_script_dispid(name, grfdex, out_id)
-                                    : (HRESULT)0x80020006u;
+            auto sh = o_->snapshot_script_host(false);
+            return sh ? sh->get_script_dispid(name, grfdex, out_id)
+                      : (HRESULT)0x80020006u;
         }
         HRESULT host_script_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
                                    VARIANT *res, EXCEPINFO *ei, void *sp_caller) override
         {
-            return o_->script_host_ ? o_->script_host_->invoke_script_dispid(id, lcid, flags, dp, res, ei, sp_caller)
-                                    : (HRESULT)0x80020003u;
+            auto sh = o_->snapshot_script_host(false);
+            return sh ? sh->invoke_script_dispid(id, lcid, flags, dp, res, ei, sp_caller)
+                      : (HRESULT)0x80020003u;
         }
         HRESULT host_script_get_member_name(DISPID id, BSTR *out_name) override
         {
-            return o_->script_host_ ? o_->script_host_->get_script_member_name(id, out_name)
-                                    : (HRESULT)0x80020003u;
+            auto sh = o_->snapshot_script_host(false);
+            return sh ? sh->get_script_member_name(id, out_name)
+                      : (HRESULT)0x80020003u;
         }
         HRESULT host_script_collect_garbage() override
         {
-            return o_->script_host_ ? o_->script_host_->collect_garbage() : S_OK;
+            auto sh = o_->snapshot_script_host(false);
+            return sh ? sh->collect_garbage() : S_OK;
         }
         HRESULT host_get_named_element(const std::u16string &name, IDispatch **out_disp) override
         {
@@ -3560,7 +3567,49 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     DocHostBridge           host_bridge_;
     std::shared_ptr<tt_mshtml::DomTree> dom_tree_;
     std::unique_ptr<tt_mshtml::IDocExtensions> doc_ext_;
-    std::unique_ptr<tt_mshtml::IScriptHost> script_host_;
+    std::shared_ptr<tt_mshtml::IScriptHost> script_host_; /* guarded by mu_ */
+
+    std::shared_ptr<tt_mshtml::IScriptHost> snapshot_script_host(bool create)
+    {
+        pthread_mutex_lock(&mu_);
+        auto sh = script_host_;
+        pthread_mutex_unlock(&mu_);
+        if (sh || !create) return sh;
+        auto fresh = tt_mshtml::tt_mshtml_create_script_host(&host_bridge_);
+        if (!fresh) return nullptr;
+        pthread_mutex_lock(&mu_);
+        if (!script_host_) {
+            script_host_ = fresh;
+            sh = fresh;
+        } else {
+            sh = script_host_;
+        }
+        pthread_mutex_unlock(&mu_);
+        if (sh.get() != fresh.get()) fresh->close_all();
+        return sh;
+    }
+
+    void reset_script_host()
+    {
+        std::shared_ptr<tt_mshtml::IScriptHost> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(script_host_);
+        pthread_mutex_unlock(&mu_);
+        if (old) old->close_all();
+    }
+
+    void teardown_cycles()
+    {
+        tt_mshtml::tt_mshtml_window_clear_timers_for_token(doc_token_);
+        tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
+        reset_script_host();
+        if (doc_ext_) doc_ext_->clear_expandos();
+        void *win = nullptr;
+        pthread_mutex_lock(&mu_);
+        win = owned_window_;
+        pthread_mutex_unlock(&mu_);
+        if (win) tt_mshtml::tt_mshtml_window_clear_expandos(win);
+    }
     void                   *owned_window_ = nullptr;
     uintptr_t               doc_token_ = 0;
     bool                    is_xmlview_ = false;
@@ -3615,10 +3664,7 @@ public:
         tt_mshtml::tt_mshtml_window_clear_timers_for_token(doc_token_);
         tt_mshtml::tt_mshtml_unregister_doc_host(doc_token_);
         tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
-        if (script_host_) {
-            script_host_->close_all();
-            script_host_.reset();
-        }
+        reset_script_host();
         tt_mshtml::tt_mshtml_dom_detach_host(dom_tree_);
         if (owned_window_) {
             tt_mshtml::tt_mshtml_detach_owned_window(owned_window_);
@@ -3759,10 +3805,7 @@ public:
         } else {
             if (!append) {
                 tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
-                if (script_host_) {
-                    script_host_->close_all();
-                    script_host_.reset();
-                }
+                reset_script_host();
             }
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, html, append);
         }
@@ -4090,30 +4133,33 @@ public:
             }
             if (id == 12) return close();
             if (id == 13) return clear();
-            if (id == 14 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* getElementById */
+            if (id == 14) { /* getElementById */
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 1, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
                 IHTMLElement_m *el = nullptr;
                 HRESULT hr = doc3_.getElementById(b, &el);
                 if (ok_hr(hr) && res) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
                 else if (el) el->Release();
                 return hr;
             }
-            if (id == 15 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* createElement */
+            if (id == 15) { /* createElement */
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 1, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
                 IHTMLElement_m *el = nullptr;
                 HRESULT hr = createElement(b, &el);
                 if (ok_hr(hr) && res) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
                 else if (el) el->Release();
                 return hr;
             }
-            if (id == 16 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* createTextNode */
+            if (id == 16) { /* createTextNode */
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 1, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
                 void *tn = nullptr;
                 std::u16string s;
                 if (b) read_wstr((const WCHAR *)b, s);
@@ -4122,10 +4168,11 @@ public:
                 else if (tn) static_cast<tt::IUnknown *>(tn)->Release();
                 return hr;
             }
-            if ((id == 17 || id == 18 || id == 19) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
+            if (id == 17 || id == 18 || id == 19) {
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 1, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
                 std::u16string s;
                 if (b) read_wstr((const WCHAR *)b, s);
                 void *col = nullptr;
@@ -4136,10 +4183,11 @@ public:
                 else if (col) static_cast<tt::IUnknown *>(col)->Release();
                 return hr;
             }
-            if ((id == 32 || id == 33) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
+            if (id == 32 || id == 33) {
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 1, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
                 std::u16string s;
                 if (b) read_wstr((const WCHAR *)b, s);
                 void *r = nullptr;
@@ -4148,12 +4196,13 @@ public:
                 else if (r) static_cast<tt::IUnknown *>(r)->Release();
                 return hr;
             }
-            if ((id == 34 || id == 35) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 2 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, (size_t)p->cArgs * sizeof(VARIANT))) {
+            if (id == 34 || id == 35) {
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 2, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
-                IDispatch *cb = (p->rgvarg[p->cArgs - 2].vt == VT_DISPATCH) ? p->rgvarg[p->cArgs - 2].pdispVal : nullptr;
-                VARIANT_BOOL cap = (p->cArgs >= 3 && p->rgvarg[p->cArgs - 3].vt == VT_BOOL) ? p->rgvarg[p->cArgs - 3].boolVal : VARIANT_FALSE;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
+                VARIANT_BOOL cap = (sdp.cArgs >= 3 && args[sdp.cArgs - 3].vt == VT_BOOL) ? args[sdp.cArgs - 3].boolVal : VARIANT_FALSE;
                 return (id == 34) ? tt_mshtml::tt_mshtml_ev_add_listener(doc_ev_store_, b, cb, cap)
                                   : tt_mshtml::tt_mshtml_ev_remove_listener(doc_ev_store_, b, cb, cap);
             }
@@ -4164,11 +4213,12 @@ public:
                 else if (fr) static_cast<tt::IUnknown *>(fr)->Release();
                 return hr;
             }
-            if ((id == 36 || id == 37) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 2 &&
-                p->rgvarg && tt_mem_readable(p->rgvarg, (size_t)p->cArgs * sizeof(VARIANT))) {
+            if (id == 36 || id == 37) {
+                DISPPARAMS sdp{}; VARIANT args[64];
+                if (!tt_mshtml::mshtml_snapshot_dispparams(p, 2, &sdp, args)) return E_INVALIDARG;
                 BSTR b = nullptr;
-                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
-                IDispatch *cb = (p->rgvarg[p->cArgs - 2].vt == VT_DISPATCH) ? p->rgvarg[p->cArgs - 2].pdispVal : nullptr;
+                if (!extract_variant_bstr(args[sdp.cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
                 VARIANT_BOOL vb = VARIANT_FALSE;
                 HRESULT hr = (id == 36) ? doc3_.attachEvent(b, cb, &vb) : doc3_.detachEvent(b, cb);
                 if (id == 36 && ok_hr(hr) && res) { res->vt = VT_BOOL; res->boolVal = vb; }

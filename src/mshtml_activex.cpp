@@ -525,18 +525,19 @@ static ULONG WINAPI ax_wrap_release(AxWrappedIface *self)
 #define AX_WRAP_THUNK(N) \
     extern "C" void tt_ax_wrap_thunk_##N(); \
     __asm__( \
-        ".text\n" \
+        ".pushsection .text\n" \
         ".align 16\n" \
         "tt_ax_wrap_thunk_" #N ":\n" \
         "movq 8(%rcx), %rcx\n" \
         "movq (%rcx), %rax\n" \
         "jmpq *" #N "*8(%rax)\n" \
+        ".popsection\n" \
     );
 #else
 #define AX_WRAP_THUNK(N) \
     extern "C" void tt_ax_wrap_thunk_##N(); \
     __asm__( \
-        ".text\n" \
+        ".pushsection .text\n" \
         ".align 16\n" \
         "tt_ax_wrap_thunk_" #N ":\n" \
         "movl 4(%esp), %eax\n" \
@@ -544,6 +545,7 @@ static ULONG WINAPI ax_wrap_release(AxWrappedIface *self)
         "movl %eax, 4(%esp)\n" \
         "movl (%eax), %eax\n" \
         "jmpl *" #N "*4(%eax)\n" \
+        ".popsection\n" \
     );
 #endif
 
@@ -685,7 +687,7 @@ class AxPluginSite final : public IOleClientSite_ax {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IMshtmlDocumentHost *doc_host_ = nullptr; /* weak non-owning, cleared on close() */
-    ActiveXHostImpl *owner_ = nullptr;        /* weak non-owning, cleared on close() */
+    std::weak_ptr<ActiveXHostImpl> owner_;    /* safe weak_ptr, cleared on close() */
     RECT pos_rect_{ 0, 0, 300, 200 };
     bool ip_activated_ = false;
     bool ui_active_ = false;
@@ -939,17 +941,23 @@ class AxPluginSite final : public IOleClientSite_ax {
     ~AxPluginSite() { pthread_mutex_destroy(&mu_); }
 
 public:
-    AxPluginSite(IMshtmlDocumentHost *dh, ActiveXHostImpl *owner, LONG w, LONG h)
-        : doc_host_(dh), owner_(owner)
+    AxPluginSite(IMshtmlDocumentHost *dh, std::weak_ptr<ActiveXHostImpl> owner, LONG w, LONG h)
+        : doc_host_(dh), owner_(std::move(owner))
     {
         pos_rect_ = RECT{ 0, 0, w > 0 ? w : 300, h > 0 ? h : 200 };
+    }
+
+    void set_owner(std::weak_ptr<ActiveXHostImpl> owner)
+    {
+        tt::ScopedLock l(mu_);
+        owner_ = std::move(owner);
     }
 
     void detach()
     {
         tt::ScopedLock l(mu_);
         doc_host_ = nullptr;
-        owner_ = nullptr;
+        owner_.reset();
     }
 
     bool is_ui_active()
@@ -1053,9 +1061,40 @@ public:
 
 /* ================================================================== ActiveXHostImpl */
 
-class ActiveXHostImpl final : public IActiveXObjectHost {
+class ActiveXHostImpl final : public IActiveXObjectHost, public std::enable_shared_from_this<ActiveXHostImpl> {
+    /* Refcounted bundle of control COM interfaces so active callers holding a shared_ptr
+     * never race with close() releasing COM pointers off-lock. */
+    struct AxComState {
+        AxPluginSite *site = nullptr;
+        tt::IUnknown *unk = nullptr;
+        IOleObject_ax *ole_obj = nullptr;
+        IOleControl_ax *ole_ctrl = nullptr;
+        IOleInPlaceObject_ax *ip_obj = nullptr;
+        IDispatch *disp = nullptr;
+        IDispatchEx_ax *dispex = nullptr;
+
+        ~AxComState()
+        {
+            if (site) site->detach();
+            ax_safe_release(ip_obj);
+            ax_safe_release(ole_ctrl);
+            ax_safe_release(ole_obj);
+            ax_safe_release(dispex);
+            ax_safe_release(disp);
+            ax_safe_release(unk);
+            if (site) {
+                site->Release();
+                site = nullptr;
+            }
+        }
+    };
+
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     IMshtmlDocumentHost *doc_host_ = nullptr;
+    LONG init_w_ = 300;
+    LONG init_h_ = 200;
+    std::shared_ptr<AxComState> com_;
+    /* Unmanaged init-time aliases (only used inside init() before publishing com_ or under close()) */
     AxPluginSite *site_ = nullptr;
     tt::IUnknown *unk_ = nullptr;
     IOleObject_ax *ole_obj_ = nullptr;
@@ -1066,16 +1105,26 @@ class ActiveXHostImpl final : public IActiveXObjectHost {
     bool inplace_active_ = false;
     bool closed_ = false;
 
-    /* Event connection point state */
+    /* Disjoint ActiveX DISPID remapping (kAxDispidBase .. kAxDispidMax), guarded by mu_ */
+    std::vector<DISPID> disp_map_;
+
+    /* Event connection point state (guarded by mu_) */
     bool has_ev_sink_ = false;
     GUID ev_source_iid_{};
     DWORD ev_cookie_ = 0;
-    AxEventSink *ev_sink_ = nullptr;
+    std::shared_ptr<AxEventSink> ev_sink_;
     std::unordered_map<std::u16string, DISPID> ev_name_to_dispid_;
 
-    void probe_disp_prop(DISPID id, LONG *out_i4 = nullptr)
+    std::shared_ptr<AxComState> snap_com()
     {
-        if (!disp_ || !tt_probe_com_iface(disp_, 7, true)) return;
+        tt::ScopedLock l(mu_);
+        if (closed_) return nullptr;
+        return com_;
+    }
+
+    static void probe_disp_prop_on(IDispatch *d, DISPID id, LONG *out_i4 = nullptr)
+    {
+        if (!d || !tt_probe_com_iface(d, 7, true)) return;
         DISPPARAMS dp{};
         VARIANT res{};
         tt_VariantInit(&res);
@@ -1084,56 +1133,103 @@ class ActiveXHostImpl final : public IActiveXObjectHost {
         HRESULT hr = E_FAIL;
         {
             tt::AppCall app;
-            hr = disp_->Invoke(id, kNull, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, &arg_err);
+            hr = d->Invoke(id, kNull, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, &arg_err);
         }
         if (hr >= 0 && out_i4 && res.vt == VT_I4) *out_i4 = res.lVal;
         tt_VariantClear(&res);
     }
 
+    void probe_disp_prop(DISPID id, LONG *out_i4 = nullptr)
+    {
+        auto c = snap_com();
+        IDispatch *d = c ? c->disp : disp_;
+        probe_disp_prop_on(d, id, out_i4);
+    }
+
     void activate_in_place(bool send_extent = true)
     {
-        if (inplace_active_ || !ole_obj_ || !site_) return;
-        HWND hwnd = doc_host_ ? doc_host_->host_get_doc_hwnd() : nullptr;
-        RECT pos = site_->get_pos_rect();
+        std::shared_ptr<AxComState> c;
+        IOleObject_ax *ole = nullptr;
+        AxPluginSite *site = nullptr;
+        tt::IUnknown *unk = nullptr;
+        IOleInPlaceObject_ax *ip = nullptr;
+        IMshtmlDocumentHost *dh = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || inplace_active_) return;
+            c = com_;
+            ole = c ? c->ole_obj : ole_obj_;
+            site = c ? c->site : site_;
+            unk = c ? c->unk : unk_;
+            ip = c ? c->ip_obj : ip_obj_;
+            dh = doc_host_;
+            if (!ole || !site) return;
+            inplace_active_ = true;
+        }
+        HWND hwnd = dh ? dh->host_get_doc_hwnd() : nullptr;
+        RECT pos = site->get_pos_rect();
 
-        if (tt_probe_com_iface(ole_obj_, 19, true)) {
+        if (tt_probe_com_iface(ole, 19, true)) {
             if (send_extent) {
                 /* HIMETRIC extent (96 DPI: 1 px = 2540/96 himetric) */
                 SIZE sz{};
                 sz.cx = ((pos.right - pos.left) * 2540 + 48) / 96;
                 sz.cy = ((pos.bottom - pos.top) * 2540 + 48) / 96;
-                { tt::AppCall app; ole_obj_->SetExtent(1 /* DVASPECT_CONTENT */, &sz); }
+                { tt::AppCall app; ole->SetExtent(1 /* DVASPECT_CONTENT */, &sz); }
                 SIZE got{};
-                { tt::AppCall app; ole_obj_->GetExtent(1 /* DVASPECT_CONTENT */, &got); }
+                { tt::AppCall app; ole->GetExtent(1 /* DVASPECT_CONTENT */, &got); }
             }
             {
                 tt::AppCall app;
-                ole_obj_->DoVerb(-5 /* OLEIVERB_INPLACEACTIVATE */, nullptr, site_, 0, hwnd, &pos);
+                ole->DoVerb(-5 /* OLEIVERB_INPLACEACTIVATE */, nullptr, site, 0, hwnd, &pos);
             }
         }
-        inplace_active_ = true;
 
-        if (!ip_obj_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
-            tt::AppCall app;
-            if (unk_->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&ip_obj_)) < 0)
-                ip_obj_ = nullptr;
+        /* Re-read ip after DoVerb (OnInPlaceActivate -> query_inplace_window may have populated it). */
+        {
+            tt::ScopedLock l(mu_);
+            if (!closed_) ip = c ? c->ip_obj : ip_obj_;
         }
-        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 8, true)) {
+        if (!ip && unk && tt_probe_com_iface(unk, 3, true)) {
+            IOleInPlaceObject_ax *qi_ip = nullptr;
+            {
+                tt::AppCall app;
+                if (unk->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&qi_ip)) < 0)
+                    qi_ip = nullptr;
+            }
+            if (qi_ip) {
+                IOleInPlaceObject_ax *discard = nullptr;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (!closed_ && c && !c->ip_obj) { c->ip_obj = qi_ip; ip = qi_ip; }
+                    else if (!closed_ && !c && !ip_obj_) { ip_obj_ = qi_ip; ip = qi_ip; }
+                    else { ip = c ? c->ip_obj : ip_obj_; discard = qi_ip; }
+                }
+                ax_safe_release(discard);
+            }
+        }
+        if (ip && tt_probe_com_iface(ip, 8, true)) {
             HWND plug_hwnd = nullptr;
-            { tt::AppCall app; ip_obj_->GetWindow(&plug_hwnd); }
-            { tt::AppCall app; ip_obj_->SetObjectRects(&pos, &pos); }
+            { tt::AppCall app; ip->GetWindow(&plug_hwnd); }
+            { tt::AppCall app; ip->SetObjectRects(&pos, &pos); }
         }
     }
 
     bool discover_event_interface()
     {
-        if (has_ev_sink_) return true;
-        if (!unk_ || !tt_probe_com_iface(unk_, 3, true)) return false;
+        std::shared_ptr<AxComState> c;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return false;
+            if (has_ev_sink_) return true;
+            c = com_;
+        }
+        if (!c || !c->unk || !tt_probe_com_iface(c->unk, 3, true)) return false;
 
         IProvideClassInfo_ax *pci = nullptr;
         {
             tt::AppCall app;
-            if (unk_->QueryInterface(IID_IProvideClassInfo_ax, reinterpret_cast<void **>(&pci)) < 0)
+            if (c->unk->QueryInterface(IID_IProvideClassInfo_ax, reinterpret_cast<void **>(&pci)) < 0)
                 pci = nullptr;
         }
         if (!pci || !tt_probe_com_iface(pci, 4, true)) {
@@ -1153,7 +1249,7 @@ class ActiveXHostImpl final : public IActiveXObjectHost {
         ::TYPEATTR *ta = nullptr;
         { tt::AppCall app; hr = co_ti->GetTypeAttr(&ta); }
         ::ITypeInfo *src_ti = nullptr;
-        if (hr >= 0 && ta) {
+        if (hr >= 0 && ta && tt_mem_readable(ta, sizeof(::TYPEATTR))) {
             WORD n = ta->cImplTypes;
             for (WORD i = 0; i < n; i++) {
                 INT flags = 0;
@@ -1176,23 +1272,25 @@ class ActiveXHostImpl final : public IActiveXObjectHost {
             return false;
         }
 
+        GUID src_iid{};
+        std::unordered_map<std::u16string, DISPID> local_map;
         ::TYPEATTR *sta = nullptr;
         { tt::AppCall app; hr = src_ti->GetTypeAttr(&sta); }
-        if (hr >= 0 && sta) {
-            ev_source_iid_ = sta->guid;
+        if (hr >= 0 && sta && tt_mem_readable(sta, sizeof(::TYPEATTR))) {
+            src_iid = sta->guid;
             WORD nf = sta->cFuncs;
             for (WORD i = 0; i < nf; i++) {
                 ::FUNCDESC *fd = nullptr;
                 { tt::AppCall app; hr = src_ti->GetFuncDesc(i, &fd); }
-                if (hr >= 0 && fd) {
+                if (hr >= 0 && fd && tt_mem_readable(fd, sizeof(::FUNCDESC))) {
                     BSTR fnm = nullptr;
                     UINT got = 0;
                     { tt::AppCall app; src_ti->GetNames(fd->memid, &fnm, 1, &got); }
                     if (got >= 1 && fnm) {
                         std::u16string nm;
                         if (tt_read_guest_wstr(fnm, nm, 256)) {
-                            for (char16_t &c : nm) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-                            ev_name_to_dispid_[nm] = fd->memid;
+                            for (char16_t &ch : nm) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
+                            local_map[nm] = fd->memid;
                         }
                         tt_SysFreeString(fnm);
                     }
@@ -1207,43 +1305,60 @@ class ActiveXHostImpl final : public IActiveXObjectHost {
         IConnectionPointContainer_ax *cpc = nullptr;
         {
             tt::AppCall app;
-            if (unk_->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
+            if (c->unk->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
                 cpc = nullptr;
         }
         if (!cpc || !tt_probe_com_iface(cpc, 5, true)) {
             ax_safe_release(cpc);
             return false;
         }
-        if (ole_ctrl_ && tt_probe_com_iface(ole_ctrl_, 6, true)) {
+        if (c->ole_ctrl && tt_probe_com_iface(c->ole_ctrl, 6, true)) {
             tt::AppCall app;
-            ole_ctrl_->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+            c->ole_ctrl->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
         }
         IConnectionPoint_ax *cp = nullptr;
-        { tt::AppCall app; hr = cpc->FindConnectionPoint(ev_source_iid_, &cp); }
+        { tt::AppCall app; hr = cpc->FindConnectionPoint(src_iid, &cp); }
         ax_safe_release(cpc);
         if (hr < 0 || !cp || !tt_probe_com_iface(cp, 7, true)) {
             ax_safe_release(cp);
             return false;
         }
-        ev_sink_ = new (std::nothrow) AxEventSink(ev_source_iid_);
-        if (!ev_sink_) {
+        auto *raw_sink = new (std::nothrow) AxEventSink(src_iid);
+        if (!raw_sink) {
             ax_safe_release(cp);
             return false;
         }
-        { tt::AppCall app; hr = cp->Advise(ev_sink_, &ev_cookie_); }
-        ax_safe_release(cp);
+        std::shared_ptr<AxEventSink> sink(raw_sink, [](AxEventSink *p) { if (p) p->Release(); });
+        DWORD cookie = 0;
+        { tt::AppCall app; hr = cp->Advise(raw_sink, &cookie); }
         if (hr < 0) {
-            ev_sink_->Release();
-            ev_sink_ = nullptr;
+            ax_safe_release(cp);
             return false;
         }
-        has_ev_sink_ = true;
-        return true;
+        bool installed = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (!closed_ && !has_ev_sink_) {
+                ev_source_iid_ = src_iid;
+                ev_cookie_ = cookie;
+                ev_sink_ = sink;
+                ev_name_to_dispid_ = std::move(local_map);
+                has_ev_sink_ = true;
+                installed = true;
+            }
+        }
+        if (!installed) {
+            tt::AppCall app;
+            cp->Unadvise(cookie);
+        }
+        ax_safe_release(cp);
+        tt::ScopedLock l(mu_);
+        return !closed_ && has_ev_sink_;
     }
 
 public:
     ActiveXHostImpl(IMshtmlDocumentHost *dh, LONG w, LONG h)
-        : doc_host_(dh), site_(new (std::nothrow) AxPluginSite(dh, this, w, h)) {}
+        : doc_host_(dh), init_w_(w), init_h_(h) {}
 
     ~ActiveXHostImpl() override
     {
@@ -1253,27 +1368,51 @@ public:
 
     void refresh_readystate()
     {
+        auto c = snap_com();
+        IDispatch *d = c ? c->disp : disp_;
+        AxPluginSite *s = c ? c->site : site_;
         LONG rs = 4;
-        probe_disp_prop(kDispidReadyState, &rs);
-        if (site_) site_->set_ready_state(rs);
+        probe_disp_prop_on(d, kDispidReadyState, &rs);
+        if (s) s->set_ready_state(rs);
     }
 
     void query_inplace_window()
     {
-        if (!ip_obj_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
-            tt::AppCall app;
-            if (unk_->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&ip_obj_)) < 0)
-                ip_obj_ = nullptr;
+        auto c = snap_com();
+        tt::IUnknown *u = c ? c->unk : unk_;
+        IOleInPlaceObject_ax *ip = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            ip = c ? c->ip_obj : ip_obj_;
         }
-        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 5, true)) {
+        if (!ip && u && tt_probe_com_iface(u, 3, true)) {
+            IOleInPlaceObject_ax *qi_ip = nullptr;
+            {
+                tt::AppCall app;
+                if (u->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&qi_ip)) < 0)
+                    qi_ip = nullptr;
+            }
+            if (qi_ip) {
+                IOleInPlaceObject_ax *discard = nullptr;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (!closed_ && c && !c->ip_obj) { c->ip_obj = qi_ip; ip = qi_ip; }
+                    else if (!closed_ && !c && !ip_obj_) { ip_obj_ = qi_ip; ip = qi_ip; }
+                    else { ip = c ? c->ip_obj : ip_obj_; discard = qi_ip; }
+                }
+                ax_safe_release(discard);
+            }
+        }
+        if (ip && tt_probe_com_iface(ip, 5, true)) {
             HWND plug_hwnd = nullptr;
             tt::AppCall app;
-            ip_obj_->GetWindow(&plug_hwnd);
+            ip->GetWindow(&plug_hwnd);
         }
     }
 
     bool init(const GUID &clsid, const std::vector<ActiveXParam> &params, bool has_params, bool is_attached)
     {
+        site_ = new (std::nothrow) AxPluginSite(doc_host_, weak_from_this(), init_w_, init_h_);
         if (!site_) return false;
         using cci_fn = HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
         static void *cci_slot_ = nullptr;
@@ -1440,6 +1579,22 @@ public:
         refresh_readystate();
 
         if (is_attached && ole_obj_) activate_in_place();
+
+        /* Publish immutable COM state bundle for thread-safe snapshots */
+        auto c = std::make_shared<AxComState>();
+        c->site = site_;
+        c->unk = unk_;
+        c->ole_obj = ole_obj_;
+        c->ole_ctrl = ole_ctrl_;
+        c->ip_obj = ip_obj_;
+        c->disp = disp_;
+        c->dispex = dispex_;
+        {
+            tt::ScopedLock l(mu_);
+            com_ = std::move(c);
+            site_ = nullptr; unk_ = nullptr; ole_obj_ = nullptr;
+            ole_ctrl_ = nullptr; ip_obj_ = nullptr; disp_ = nullptr; dispex_ = nullptr;
+        }
         return true;
     }
 
@@ -1447,17 +1602,19 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        if (closed_ || !disp_ || !tt_probe_com_iface(disp_, 7, true)) return E_FAIL;
-        probe_disp_prop(kDispidSecurityCtx);
-        { tt::AppCall app; disp_->AddRef(); }
-        *p = disp_;
+        auto c = snap_com();
+        if (!c || !c->disp || !tt_probe_com_iface(c->disp, 7, true)) return E_FAIL;
+        probe_disp_prop_on(c->disp, kDispidSecurityCtx);
+        { tt::AppCall app; c->disp->AddRef(); }
+        *p = c->disp;
         return S_OK;
     }
 
     HRESULT get_ready_state(LONG *p) override
     {
         if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
-        *p = site_ ? site_->get_ready_state() : 4;
+        auto c = snap_com();
+        *p = (c && c->site) ? c->site->get_ready_state() : 4;
         return S_OK;
     }
 
@@ -1465,11 +1622,12 @@ public:
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
-        if (closed_ || !unk_ || !outer_elem || !tt_probe_com_iface(unk_, 3, true)) return E_NOINTERFACE;
+        auto c = snap_com();
+        if (!c || !c->unk || !outer_elem || !tt_probe_com_iface(c->unk, 3, true)) return E_NOINTERFACE;
 
         tt::IUnknown *inner = nullptr;
         HRESULT hr = E_NOINTERFACE;
-        { tt::AppCall app; hr = unk_->QueryInterface(iid, reinterpret_cast<void **>(&inner)); }
+        { tt::AppCall app; hr = c->unk->QueryInterface(iid, reinterpret_cast<void **>(&inner)); }
         if (hr < 0 || !inner || !tt_probe_com_iface(inner, 3, true)) {
             ax_safe_release(inner);
             return E_NOINTERFACE;
@@ -1495,142 +1653,212 @@ public:
     {
         if (!out_id || !tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
         *out_id = -1;
-        if (closed_ || !disp_ || name.empty()) return kDispEUnknown_ax;
+        auto c = snap_com();
+        if (!c || !c->disp || name.empty()) return kDispEUnknown_ax;
 
         BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
         if (!bnm) return E_OUTOFMEMORY;
+        DISPID inner = -1;
         HRESULT hr = kDispEUnknown_ax;
-        if (dispex_ && tt_probe_com_iface(dispex_, 15, true)) {
+        if (c->dispex && tt_probe_com_iface(c->dispex, 15, true)) {
             tt::AppCall app;
-            hr = dispex_->GetDispID(bnm, grfdex, out_id);
-        } else if (tt_probe_com_iface(disp_, 7, true)) {
+            hr = c->dispex->GetDispID(bnm, grfdex, &inner);
+        } else if (tt_probe_com_iface(c->disp, 7, true)) {
             WCHAR *w = bnm;
             static const GUID kNull{};
             tt::AppCall app;
-            hr = disp_->GetIDsOfNames(kNull, &w, 1, 0, out_id);
+            hr = c->disp->GetIDsOfNames(kNull, &w, 1, 0, &inner);
         }
         tt_SysFreeString(bnm);
-        return hr;
+        if (hr < 0) return hr;
+
+        /* Remap into disjoint kAxDispidBase..kAxDispidMax range so control DISPIDs (1..40, etc.) never collide with DOM built-ins */
+        tt::ScopedLock l(mu_);
+        if (closed_) return kDispEUnknown_ax;
+        for (size_t i = 0; i < disp_map_.size(); i++) {
+            if (disp_map_[i] == inner) {
+                *out_id = kAxDispidBase + (DISPID)i;
+                return S_OK;
+            }
+        }
+        DISPID mapped = kAxDispidBase + (DISPID)disp_map_.size();
+        if (mapped > kAxDispidMax) return E_OUTOFMEMORY;
+        disp_map_.push_back(inner);
+        *out_id = mapped;
+        return S_OK;
     }
 
     HRESULT forward_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
                            VARIANT *res, EXCEPINFO *ei, void *sp_caller) override
     {
-        if (closed_ || !disp_ || !tt_probe_com_iface(disp_, 7, true)) return kDispEMember_ax;
-        probe_disp_prop(kDispidSecurityCtx);
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (id < kAxDispidBase || id > kAxDispidMax) return kDispEMember_ax;
+        size_t idx = (size_t)(id - kAxDispidBase);
+        std::shared_ptr<AxComState> c;
+        DISPID inner = -1;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || !com_ || idx >= disp_map_.size()) return kDispEMember_ax;
+            c = com_;
+            inner = disp_map_[idx];
+        }
+        if (!c->disp || !tt_probe_com_iface(c->disp, 7, true)) return kDispEMember_ax;
+        probe_disp_prop_on(c->disp, kDispidSecurityCtx);
         EXCEPINFO local_ei{};
         EXCEPINFO *use_ei = (ei && tt_mem_writable(ei, sizeof(EXCEPINFO))) ? ei : &local_ei;
         DISPPARAMS empty{};
         DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
-        if (dispex_ && tt_probe_com_iface(dispex_, 15, true)) {
+        if (c->dispex && tt_probe_com_iface(c->dispex, 15, true)) {
             tt::AppCall app;
-            return dispex_->InvokeEx(id, lcid, flags, use_dp, res, use_ei, sp_caller);
+            return c->dispex->InvokeEx(inner, lcid, flags, use_dp, res, use_ei, sp_caller);
         }
         static const GUID kNull{};
         tt::AppCall app;
-        return disp_->Invoke(id, kNull, lcid, flags, use_dp, res, use_ei, nullptr);
+        return c->disp->Invoke(inner, kNull, lcid, flags, use_dp, res, use_ei, nullptr);
     }
 
     void on_size_changed(LONG w_px, LONG h_px) override
     {
-        if (closed_) return;
-        if (site_) site_->set_pos_size(w_px, h_px);
-        if (ole_ctrl_ && tt_probe_com_iface(ole_ctrl_, 6, true)) {
+        auto c = snap_com();
+        if (!c) return;
+        if (c->site) c->site->set_pos_size(w_px, h_px);
+        if (c->ole_ctrl && tt_probe_com_iface(c->ole_ctrl, 6, true)) {
             tt::AppCall app;
-            ole_ctrl_->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+            c->ole_ctrl->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
         }
     }
 
     void on_attached_to_doc() override
     {
-        if (closed_) return;
-        if (ole_obj_ && !inplace_active_) activate_in_place(false);
+        auto c = snap_com();
+        if (!c) return;
+        if (c->ole_obj) activate_in_place(false);
     }
 
     HRESULT bind_event(const std::u16string &event_name, IDispatch *handler) override
     {
-        if (closed_ || !handler) return E_FAIL;
-        if (!discover_event_interface() || !ev_sink_) return E_NOINTERFACE;
+        if (!handler) return E_FAIL;
+        if (!discover_event_interface()) return E_NOINTERFACE;
         std::u16string key = event_name;
-        for (char16_t &c : key) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
-        auto it = ev_name_to_dispid_.find(key);
-        if (it == ev_name_to_dispid_.end()) return kDispEUnknown_ax;
-        ev_sink_->set_handler(it->second, handler);
+        for (char16_t &ch : key) if (ch >= u'A' && ch <= u'Z') ch = (char16_t)(ch + 32);
+        std::shared_ptr<AxEventSink> sink;
+        DISPID ev_id = -1;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || !ev_sink_) return E_NOINTERFACE;
+            auto it = ev_name_to_dispid_.find(key);
+            if (it == ev_name_to_dispid_.end()) return kDispEUnknown_ax;
+            ev_id = it->second;
+            sink = ev_sink_;
+        }
+        sink->set_handler(ev_id, handler);
         return S_OK;
     }
 
     void close() override
     {
-        if (closed_) return;
-        closed_ = true;
+        std::shared_ptr<AxComState> c;
+        AxPluginSite *init_site = nullptr;
+        tt::IUnknown *init_unk = nullptr;
+        IOleObject_ax *init_ole = nullptr;
+        IOleControl_ax *init_ctrl = nullptr;
+        IOleInPlaceObject_ax *init_ip = nullptr;
+        IDispatch *init_disp = nullptr;
+        IDispatchEx_ax *init_dispex = nullptr;
+        bool had_ev = false;
+        GUID ev_iid{};
+        DWORD ev_cookie = 0;
+        std::shared_ptr<AxEventSink> ev_sink;
+        bool was_ip_active = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return;
+            closed_ = true;
+            c = std::move(com_);
+            init_site = site_; site_ = nullptr;
+            init_unk = unk_; unk_ = nullptr;
+            init_ole = ole_obj_; ole_obj_ = nullptr;
+            init_ctrl = ole_ctrl_; ole_ctrl_ = nullptr;
+            init_ip = ip_obj_; ip_obj_ = nullptr;
+            init_disp = disp_; disp_ = nullptr;
+            init_dispex = dispex_; dispex_ = nullptr;
+            had_ev = has_ev_sink_; has_ev_sink_ = false;
+            ev_iid = ev_source_iid_;
+            ev_cookie = ev_cookie_; ev_cookie_ = 0;
+            ev_sink = std::move(ev_sink_);
+            ev_name_to_dispid_.clear();
+            disp_map_.clear();
+            was_ip_active = inplace_active_; inplace_active_ = false;
+            doc_host_ = nullptr;
+        }
 
-        if (has_ev_sink_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
+        tt::IUnknown *u = c ? c->unk : init_unk;
+        IOleInPlaceObject_ax *ip = c ? c->ip_obj : init_ip;
+        IOleObject_ax *ole = c ? c->ole_obj : init_ole;
+        IDispatch *d = c ? c->disp : init_disp;
+        AxPluginSite *s = c ? c->site : init_site;
+
+        if (had_ev && u && tt_probe_com_iface(u, 3, true)) {
             IConnectionPointContainer_ax *cpc = nullptr;
             {
                 tt::AppCall app;
-                if (unk_->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
+                if (u->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
                     cpc = nullptr;
             }
             if (cpc && tt_probe_com_iface(cpc, 5, true)) {
                 IConnectionPoint_ax *cp = nullptr;
-                { tt::AppCall app; cpc->FindConnectionPoint(ev_source_iid_, &cp); }
+                { tt::AppCall app; cpc->FindConnectionPoint(ev_iid, &cp); }
                 if (cp && tt_probe_com_iface(cp, 7, true)) {
                     tt::AppCall app;
-                    cp->Unadvise(ev_cookie_);
+                    cp->Unadvise(ev_cookie);
                 }
                 ax_safe_release(cp);
             }
             ax_safe_release(cpc);
-            has_ev_sink_ = false;
         }
-        if (ev_sink_) {
-            ev_sink_->clear_handlers();
-            ev_sink_->Release();
-            ev_sink_ = nullptr;
+        if (ev_sink) {
+            ev_sink->clear_handlers();
+            ev_sink.reset();
         }
 
-        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 8, true)) {
-            if (site_ && site_->is_ui_active()) {
-                { tt::AppCall app; ip_obj_->UIDeactivate(); }
-                probe_disp_prop(kDispidValid);
+        if (ip && tt_probe_com_iface(ip, 8, true)) {
+            if (s && s->is_ui_active()) {
+                { tt::AppCall app; ip->UIDeactivate(); }
+                probe_disp_prop_on(d, kDispidValid);
             }
-            if (inplace_active_) {
+            if (was_ip_active) {
                 tt::AppCall app;
-                ip_obj_->InPlaceDeactivate();
-                inplace_active_ = false;
+                ip->InPlaceDeactivate();
             }
         }
-        if (ole_obj_ && tt_probe_com_iface(ole_obj_, 7, true)) {
-            { tt::AppCall app; ole_obj_->Close(1 /* OLECLOSE_NOSAVE */); }
-            { tt::AppCall app; ole_obj_->SetClientSite(nullptr); }
+        if (ole && tt_probe_com_iface(ole, 7, true)) {
+            { tt::AppCall app; ole->Close(1 /* OLECLOSE_NOSAVE */); }
+            { tt::AppCall app; ole->SetClientSite(nullptr); }
         }
 
-        if (site_) site_->detach();
-        ax_safe_release(ip_obj_);
-        ax_safe_release(ole_ctrl_);
-        ax_safe_release(ole_obj_);
-        ax_safe_release(dispex_);
-        ax_safe_release(disp_);
-        ax_safe_release(unk_);
-        if (site_) {
-            site_->Release();
-            site_ = nullptr;
-        }
-        doc_host_ = nullptr;
+        if (s) s->detach();
+        /* If close() ran before init() published com_, release init_* pointers here; otherwise ~AxComState() does it once all callers finish. */
+        ax_safe_release(init_ip);
+        ax_safe_release(init_ctrl);
+        ax_safe_release(init_ole);
+        ax_safe_release(init_dispex);
+        ax_safe_release(init_disp);
+        ax_safe_release(init_unk);
+        if (init_site) init_site->Release();
     }
 };
 
 void AxPluginSite::refresh_readystate_from_owner()
 {
-    ActiveXHostImpl *ow = nullptr;
-    { tt::ScopedLock l(mu_); ow = owner_; }
+    std::shared_ptr<ActiveXHostImpl> ow;
+    { tt::ScopedLock l(mu_); ow = owner_.lock(); }
     if (ow) ow->refresh_readystate();
 }
 
 void AxPluginSite::query_owner_inplace_window()
 {
-    ActiveXHostImpl *ow = nullptr;
-    { tt::ScopedLock l(mu_); ow = owner_; }
+    std::shared_ptr<ActiveXHostImpl> ow;
+    { tt::ScopedLock l(mu_); ow = owner_.lock(); }
     if (ow) ow->query_inplace_window();
 }
 

@@ -1863,6 +1863,15 @@ public:
         return h;
     }
 
+    void clear_expandos() override
+    {
+        std::vector<DocExpando> dropped;
+        pthread_mutex_lock(&mu_);
+        dropped.swap(doc_expandos_);
+        pthread_mutex_unlock(&mu_);
+        /* dropped releases VariantBox refs off-lock */
+    }
+
     void fire_view_change() override
     {
         std::shared_ptr<tt::IUnknown> sink;

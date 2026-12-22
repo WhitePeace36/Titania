@@ -5185,9 +5185,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
     if ((flags & 1 /* DISPATCH_METHOD */)) {
         if (id == 38 /* click */) return elem_.click();
         if (id == (DISPID)0x8001041Cu /* appendChild */) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
-            VARIANT v{}; memcpy(&v, &dp->rgvarg[dp->cArgs - 1], sizeof(VARIANT));
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
+            const VARIANT &v = args[sdp.cArgs - 1];
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *nc = nullptr;
@@ -5203,9 +5203,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
             return hr;
         }
         if (id == (DISPID)0x8001041Du /* removeChild */) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
-            VARIANT v{}; memcpy(&v, &dp->rgvarg[dp->cArgs - 1], sizeof(VARIANT));
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
+            const VARIANT &v = args[sdp.cArgs - 1];
             tt::IUnknown *u = (v.vt == VT_DISPATCH) ? static_cast<tt::IUnknown *>(v.pdispVal)
                             : ((v.vt == VT_UNKNOWN) ? v.punkVal : nullptr);
             IHTMLDOMNode_d *oc = nullptr;
@@ -5221,30 +5221,30 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
             return hr;
         }
         if (id == -2147417611 /* setAttribute */) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 2 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, (size_t)dp->cArgs * sizeof(VARIANT))) return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
-            if (!variant_to_u16(dp->rgvarg[dp->cArgs - 1], nm)) return E_INVALIDARG;
+            if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
-            HRESULT hr = elem_.setAttribute(bnm, dp->rgvarg[dp->cArgs - 2], 0);
+            HRESULT hr = elem_.setAttribute(bnm, args[sdp.cArgs - 2], 0);
             if (bnm) tt_SysFreeString(bnm);
             return hr;
         }
         if (id == -2147417610 /* getAttribute */) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
-            if (!variant_to_u16(dp->rgvarg[dp->cArgs - 1], nm)) return E_INVALIDARG;
+            if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
             HRESULT hr = elem_.getAttribute(bnm, 0, res);
             if (bnm) tt_SysFreeString(bnm);
             return hr;
         }
         if (id == -2147417609 /* removeAttribute */) {
-            if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-                !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string nm;
-            if (!variant_to_u16(dp->rgvarg[dp->cArgs - 1], nm)) return E_INVALIDARG;
+            if (!variant_to_u16(args[sdp.cArgs - 1], nm)) return E_INVALIDARG;
             BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
             VARIANT_BOOL ok_vb = VARIANT_FALSE;
             HRESULT hr = elem_.removeAttribute(bnm, 0, &ok_vb);
@@ -5261,9 +5261,9 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
         }
         if (id == (DISPID)0x8001041Fu /* cloneNode */) {
             VARIANT_BOOL deep = VARIANT_FALSE;
-            if (dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
-                dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
-                VARIANT v{}; memcpy(&v, &dp->rgvarg[dp->cArgs - 1], sizeof(VARIANT));
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (mshtml_snapshot_dispparams(dp, 1, &sdp, args)) {
+                const VARIANT &v = args[sdp.cArgs - 1];
                 if (v.vt == VT_BOOL) deep = v.boolVal;
                 else if (v.vt == VT_I4 && v.lVal != 0) deep = VARIANT_TRUE;
             }
@@ -5276,21 +5276,21 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
             return hr;
         }
         if (id == (DISPID)0x8001042Eu) {
-        if (!dp || !tt_mem_readable(dp, sizeof(DISPPARAMS)) || dp->cArgs < 1 ||
-            !dp->rgvarg || !tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) return E_INVALIDARG;
-        std::u16string nm;
-        if (!variant_to_u16(dp->rgvarg[0], nm)) return E_INVALIDARG;
-        BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
-        IHTMLDOMAttribute_d *a = nullptr;
-        HRESULT hr = get_attr_node(bnm, &a);
-        if (bnm) tt_SysFreeString(bnm);
-        if (hr >= 0 && res) {
-            if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
-            else res->vt = VT_NULL;
-        } else if (a) {
-            a->Release();
-        }
-        return hr;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(dp, 1, &sdp, args)) return E_INVALIDARG;
+            std::u16string nm;
+            if (!variant_to_u16(args[0], nm)) return E_INVALIDARG;
+            BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(nm.c_str()), (UINT)nm.size());
+            IHTMLDOMAttribute_d *a = nullptr;
+            HRESULT hr = get_attr_node(bnm, &a);
+            if (bnm) tt_SysFreeString(bnm);
+            if (hr >= 0 && res) {
+                if (a) { res->vt = VT_DISPATCH; res->pdispVal = a; }
+                else res->vt = VT_NULL;
+            } else if (a) {
+                a->Release();
+            }
+            return hr;
         }
     }
 
@@ -5399,8 +5399,8 @@ HRESULT WINAPI DomNode::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPA
             if (hr != kDispEMember) return hr;
         }
     }
-    /* Forward unknown DISPIDs on <object> elements to the hosted ActiveX control's IDispatch */
-    {
+    /* Forward remapped ActiveX DISPIDs (kAxDispidBase..kAxDispidMax) to the hosted ActiveX control */
+    if (id >= kAxDispidBase && id <= kAxDispidMax) {
         std::shared_ptr<IActiveXObjectHost> ax;
         pthread_mutex_lock(&tree_->mu_); ax = ax_host_; pthread_mutex_unlock(&tree_->mu_);
         if (ax) return ax->forward_invoke(id, 0, flags, dp, res, nullptr, nullptr);
@@ -5441,14 +5441,13 @@ HRESULT WINAPI DomNode::DispExSub::GetDispID(BSTR bstrName, DWORD grfdex, DISPID
 HRESULT WINAPI DomNode::DispExSub::InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                                             VARIANT *pvarRes, EXCEPINFO *pei, void *pspCaller)
 {
-    /* If <object> has a hosted ActiveX control and id is not a built-in/expando, forward with full pei/pspCaller */
-    if (n_->name_ == u"OBJECT" && !(id >= 0 && id <= 38) && id < kNodeExpandoBase &&
-        id != -2147417611 && id != -2147417610 && id != -2147417609 &&
-        id != (DISPID)0x8001042Eu && id != (DISPID)0x8001041Bu && id != (DISPID)0x8001041Cu &&
-        id != (DISPID)0x8001041Du && id != (DISPID)0x8001041Eu && id != (DISPID)0x8001041Fu) {
+    if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+    /* Forward remapped ActiveX DISPIDs with full pei/pspCaller */
+    if (id >= kAxDispidBase && id <= kAxDispidMax) {
         std::shared_ptr<IActiveXObjectHost> ax;
         pthread_mutex_lock(&n_->tree_->mu_); ax = n_->ax_host_; pthread_mutex_unlock(&n_->tree_->mu_);
         if (ax) return ax->forward_invoke(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller);
+        return kDispEMember;
     }
     static const GUID kNull = {};
     return n_->Invoke(id, kNull, lcid, wFlags, pdp, pvarRes, pei, nullptr);
@@ -11462,10 +11461,12 @@ void DomNode::ensure_object_activex(bool force_reinit)
     if (!host) return;
     auto ax = tt_mshtml_create_activex_host(host, clsid, params, has_params, attached, w_px, h_px);
     if (ax) {
+        std::shared_ptr<IActiveXObjectHost> extra_ax;
         pthread_mutex_lock(&tree_->mu_);
         if (!ax_host_) ax_host_ = ax;
-        else { ax->close(); }
+        else extra_ax = std::move(ax);
         pthread_mutex_unlock(&tree_->mu_);
+        if (extra_ax) extra_ax->close();
     }
     host->host_release_inner();
 }

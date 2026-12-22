@@ -174,6 +174,7 @@ struct IDocExtensions {
     virtual void post_update_ui() = 0;
     virtual HWND get_doc_hwnd() { return nullptr; }
     virtual void fire_view_change() {}
+    virtual void clear_expandos() {}
 };
 
 enum DomCollectionKind {
@@ -214,6 +215,7 @@ HRESULT tt_mshtml_create_location(IMshtmlDocumentHost *host, const GUID &iid, vo
 HRESULT tt_mshtml_create_window(IMshtmlDocumentHost *host, const GUID &iid, void **ppv);
 HRESULT tt_mshtml_create_owned_window(IMshtmlDocumentHost *host, void **out_win);
 void tt_mshtml_detach_owned_window(void *win);
+void tt_mshtml_window_clear_expandos(void *win);
 HRESULT tt_mshtml_create_xhr_factory(IMshtmlDocumentHost *host, void **ppv);
 HRESULT tt_mshtml_create_xdr_factory(IMshtmlDocumentHost *host, void **ppv);
 
@@ -315,9 +317,11 @@ struct IScriptHost {
     virtual HRESULT get_script_member_name(DISPID id, BSTR *out_name) = 0;
     virtual HRESULT collect_garbage() = 0;
 };
-std::unique_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host);
+std::shared_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host);
 
 /* ActiveX / <object> Hosting Engine (src/mshtml_activex.cpp) */
+static constexpr DISPID kAxDispidBase = 0x40000000;
+static constexpr DISPID kAxDispidMax  = 0x4FFFFFFF;
 struct ActiveXParam {
     std::u16string name;
     std::u16string value;
@@ -492,6 +496,23 @@ struct VariantBox {
         return b;
     }
 };
+
+/* Safe single-snapshot DISPPARAMS reader: enforces min_args <= cArgs <= 64, checked_mul, no TOCTOU. */
+static inline bool mshtml_snapshot_dispparams(const DISPPARAMS *pdp, UINT min_args,
+                                              DISPPARAMS *out_dp, VARIANT (&out_args)[64])
+{
+    if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return false;
+    memcpy(out_dp, pdp, sizeof(DISPPARAMS));
+    if (out_dp->cArgs < min_args || out_dp->cArgs > 64) return false;
+    if (out_dp->cArgs > 0) {
+        size_t bytes = 0;
+        if (!out_dp->rgvarg || !tt::checked_mul((size_t)out_dp->cArgs, sizeof(VARIANT), &bytes) ||
+            !tt_mem_readable(out_dp->rgvarg, bytes))
+            return false;
+        memcpy(out_args, out_dp->rgvarg, bytes);
+    }
+    return true;
+}
 
 /* RAII inner-ref pin for IMshtmlDocumentHost across guest COM callbacks (immune to outer aggregation). */
 struct HostInnerPin {

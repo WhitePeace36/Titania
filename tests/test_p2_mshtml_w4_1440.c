@@ -164,8 +164,23 @@ static int g_ax_secctx_calls = 0;
 static WCHAR g_ax_param_greeting[64];
 static LONG g_ax_param_count = -1;
 
-#define DISPID_AX_PING 1201
-#define DISPID_AX_VAL  1202
+#define DISPID_AX_PING     1201
+#define DISPID_AX_VAL      1202
+#define DISPID_AX_COLLIDE1 1     /* collides with DomNode innerHTML (1) if not remapped */
+#define DISPID_AX_COLLIDE6 6     /* collides with DomNode id (6) if not remapped */
+
+/* Custom interface with a 7-arg slot-3 method to exercise 64-slot COM wrapper ABI on x64 & i386 */
+static const GUID IID_ITestAxCustom = {
+    0x77771440, 0xAAAA, 0x4BBB, { 0x9C, 0xCC, 0x14, 0x40, 0xAA, 0xBB, 0xCC, 0xDD }
+};
+typedef struct ITestAxCustom ITestAxCustom;
+typedef struct ITestAxCustomVtbl {
+    HRESULT (WINAPI *QueryInterface)(ITestAxCustom *, REFIID, void **);
+    ULONG   (WINAPI *AddRef)(ITestAxCustom *);
+    ULONG   (WINAPI *Release)(ITestAxCustom *);
+    HRESULT (WINAPI *Add6)(ITestAxCustom *, int a, int b, int c, int d, int e, int f, int *out);
+} ITestAxCustomVtbl;
+struct ITestAxCustom { const ITestAxCustomVtbl *lpVtbl; };
 
 typedef struct TestAxObj {
     IOleObject          ole_iface;
@@ -174,6 +189,7 @@ typedef struct TestAxObj {
     IPersistPropertyBag bag_iface;
     IObjectSafety       safe_iface;
     IDispatch           disp_iface;
+    ITestAxCustom       custom_iface;
     IOleClientSite     *site;
 } TestAxObj;
 
@@ -183,6 +199,7 @@ static TestAxObj *ax_from_qa(IQuickActivate *p)       { return (TestAxObj *)((ch
 static TestAxObj *ax_from_bag(IPersistPropertyBag *p) { return (TestAxObj *)((char *)p - offsetof(TestAxObj, bag_iface)); }
 static TestAxObj *ax_from_safe(IObjectSafety *p)      { return (TestAxObj *)((char *)p - offsetof(TestAxObj, safe_iface)); }
 static TestAxObj *ax_from_disp(IDispatch *p)          { return (TestAxObj *)((char *)p - offsetof(TestAxObj, disp_iface)); }
+static TestAxObj *ax_from_custom(ITestAxCustom *p)    { return (TestAxObj *)((char *)p - offsetof(TestAxObj, custom_iface)); }
 
 static HRESULT ax_common_qi(TestAxObj *self, REFIID riid, void **ppv)
 {
@@ -194,6 +211,7 @@ static HRESULT ax_common_qi(TestAxObj *self, REFIID riid, void **ppv)
     else if (IsEqualIID(riid, &IID_IPersistPropertyBag))*ppv = &self->bag_iface;
     else if (IsEqualIID(riid, &IID_IObjectSafety))      *ppv = &self->safe_iface;
     else if (IsEqualIID(riid, &IID_IDispatch))          *ppv = &self->disp_iface;
+    else if (IsEqualIID(riid, &IID_ITestAxCustom))      *ppv = &self->custom_iface;
     else return E_NOINTERFACE;
     InterlockedIncrement(&g_ax_refs);
     return S_OK;
@@ -383,6 +401,8 @@ static HRESULT WINAPI ax_disp_ids(IDispatch *p, REFIID r, LPOLESTR *names, UINT 
     if (!names || !ids || c == 0) return E_INVALIDARG;
     if (_wcsicmp(names[0], L"ping") == 0) { ids[0] = DISPID_AX_PING; return S_OK; }
     if (_wcsicmp(names[0], L"magicVal") == 0) { ids[0] = DISPID_AX_VAL; return S_OK; }
+    if (_wcsicmp(names[0], L"axCollideOne") == 0) { ids[0] = DISPID_AX_COLLIDE1; return S_OK; }
+    if (_wcsicmp(names[0], L"axCollideSix") == 0) { ids[0] = DISPID_AX_COLLIDE6; return S_OK; }
     ids[0] = DISPID_UNKNOWN;
     return DISP_E_UNKNOWNNAME;
 }
@@ -407,9 +427,29 @@ static HRESULT WINAPI ax_disp_inv(IDispatch *p, DISPID id, REFIID r, LCID l, WOR
         if (vr) { V_VT(vr) = VT_I4; V_I4(vr) = 9001; }
         return S_OK;
     }
+    if (id == DISPID_AX_COLLIDE1) {
+        if (vr) { V_VT(vr) = VT_I4; V_I4(vr) = 1111; }
+        return S_OK;
+    }
+    if (id == DISPID_AX_COLLIDE6) {
+        if (vr) { V_VT(vr) = VT_I4; V_I4(vr) = 6666; }
+        return S_OK;
+    }
     return DISP_E_MEMBERNOTFOUND;
 }
 static IDispatchVtbl g_ax_disp_vtbl = { ax_disp_qi, ax_disp_ar, ax_disp_rl, ax_disp_tic, ax_disp_ti, ax_disp_ids, ax_disp_inv };
+
+static HRESULT WINAPI ax_custom_qi(ITestAxCustom *p, REFIID r, void **v) { return ax_common_qi(ax_from_custom(p), r, v); }
+static ULONG   WINAPI ax_custom_ar(ITestAxCustom *p) { return ax_common_addref(ax_from_custom(p)); }
+static ULONG   WINAPI ax_custom_rl(ITestAxCustom *p) { return ax_common_release(ax_from_custom(p)); }
+static HRESULT WINAPI ax_custom_add6(ITestAxCustom *p, int a, int b, int c, int d, int e, int f, int *out)
+{
+    (void)p;
+    if (!out) return E_POINTER;
+    *out = a + b + c + d + e + f;
+    return S_OK;
+}
+static const ITestAxCustomVtbl g_ax_custom_vtbl = { ax_custom_qi, ax_custom_ar, ax_custom_rl, ax_custom_add6 };
 
 /* ClassFactory for TestAxObj */
 static HRESULT WINAPI axcf_qi(IClassFactory *p, REFIID r, void **v)
@@ -433,6 +473,7 @@ static HRESULT WINAPI axcf_create(IClassFactory *p, IUnknown *outer, REFIID riid
     obj->bag_iface.lpVtbl  = &g_ax_bag_vtbl;
     obj->safe_iface.lpVtbl = &g_ax_safe_vtbl;
     obj->disp_iface.lpVtbl = &g_ax_disp_vtbl;
+    obj->custom_iface.lpVtbl = &g_ax_custom_vtbl;
     g_ax_created++;
     InterlockedIncrement(&g_ax_refs);
     HRESULT hr = ax_common_qi(obj, riid, ppv);
@@ -715,6 +756,56 @@ static void test_activex_object_hosting(void)
                           "get_classid matches");
                     SysFreeString(cid);
 
+                    /* 64-slot COM wrapper ABI test (slot-3 7-arg method forwarding on x64 & i386) */
+                    ITestAxCustom *cust = NULL;
+                    CHECK(IHTMLElement_QueryInterface(el, &IID_ITestAxCustom, (void **)&cust) == S_OK && cust != NULL,
+                          "QI custom ActiveX interface via 64-slot wrapper");
+                    if (cust) {
+                        int sum = 0;
+                        CHECK(cust->lpVtbl->Add6(cust, 1, 2, 3, 4, 5, 6, &sum) == S_OK && sum == 21,
+                              "64-slot wrapper forwarded 7-arg Add6 -> 21 (got %d)", sum);
+                        cust->lpVtbl->Release(cust);
+                    }
+
+                    /* Colliding ActiveX DISPIDs (1=innerHTML, 6=id) must be remapped disjointly from DOM built-ins */
+                    IDispatchEx *el_dx = NULL;
+                    CHECK(IHTMLElement_QueryInterface(el, &IID_IDispatchEx, (void **)&el_dx) == S_OK && el_dx != NULL,
+                          "QI IDispatchEx on <object>");
+                    if (el_dx) {
+                        DISPID d1 = -1, d6 = -1;
+                        BSTR n1 = SysAllocString(L"axCollideOne");
+                        BSTR n6 = SysAllocString(L"axCollideSix");
+                        CHECK(IDispatchEx_GetDispID(el_dx, n1, 0, &d1) == S_OK && d1 >= 0x40000000,
+                              "axCollideOne remapped DISPID >= 0x40000000 (got 0x%lx)", (unsigned long)d1);
+                        CHECK(IDispatchEx_GetDispID(el_dx, n6, 0, &d6) == S_OK && d6 >= 0x40000000 && d6 != d1,
+                              "axCollideSix remapped DISPID >= 0x40000000 (got 0x%lx)", (unsigned long)d6);
+                        SysFreeString(n1);
+                        SysFreeString(n6);
+
+                        DISPPARAMS dp0 = { NULL, NULL, 0, 0 };
+                        VARIANT vr;
+                        VariantInit(&vr);
+                        CHECK(IDispatchEx_InvokeEx(el_dx, d1, 0, DISPATCH_PROPERTYGET, &dp0, &vr, NULL, NULL) == S_OK &&
+                              V_VT(&vr) == VT_I4 && V_I4(&vr) == 1111,
+                              "axCollideOne (raw DISPID 1) returns 1111 (vt=%d val=%ld)", V_VT(&vr), V_I4(&vr));
+                        VariantClear(&vr);
+                        CHECK(IDispatchEx_InvokeEx(el_dx, d6, 0, DISPATCH_PROPERTYGET, &dp0, &vr, NULL, NULL) == S_OK &&
+                              V_VT(&vr) == VT_I4 && V_I4(&vr) == 6666,
+                              "axCollideSix (raw DISPID 6) returns 6666 (vt=%d val=%ld)", V_VT(&vr), V_I4(&vr));
+                        VariantClear(&vr);
+
+                        /* Verify DOM built-in 'id' still works cleanly */
+                        BSTR el_id = NULL;
+                        CHECK(IHTMLElement_get_id(el, &el_id) == S_OK && el_id && wcscmp(el_id, L"axobj") == 0,
+                              "<object> built-in id still 'axobj'");
+                        SysFreeString(el_id);
+
+                        /* Unwritable pvarRes probe on InvokeEx */
+                        CHECK(IDispatchEx_InvokeEx(el_dx, d1, 0, DISPATCH_PROPERTYGET, &dp0, (VARIANT *)0x1, NULL, NULL) == E_POINTER,
+                              "InvokeEx(0x1 pvarRes) -> E_POINTER");
+                        IDispatchEx_Release(el_dx);
+                    }
+
                     /* Bad-pointer probes on IHTMLObjectElement */
                     CHECK(IHTMLObjectElement_get_object(obj, NULL) == E_POINTER, "get_object(NULL) -> E_POINTER");
                     CHECK(IHTMLObjectElement_get_object(obj, (IDispatch **)0x1) == E_POINTER, "get_object(0x1) -> E_POINTER");
@@ -746,6 +837,171 @@ static void test_activex_object_hosting(void)
     CoRevokeClassObject(reg_cookie);
 }
 
+static void test_hardening_and_lifecycle(void)
+{
+    /* 1. Mid-script document.open/write/close (replacing script_host_ while exec_script is on stack: zero UAF) */
+    {
+        IHTMLDocument2 *doc = load_doc_html("<html><body><div id=\"old\">old</div></body></html>");
+        CHECK(doc != NULL, "hardening: load doc for mid-script replace");
+        if (doc) {
+            IHTMLWindow2 *win = NULL;
+            if (IHTMLDocument2_get_parentWindow(doc, &win) == S_OK && win) {
+                VARIANT ret;
+                VariantInit(&ret);
+                BSTR code = SysAllocString(L"document.open(); document.write('<div id=\"replaced\">fresh</div>'); document.close();");
+                BSTR lang = SysAllocString(L"JavaScript");
+                HRESULT hr = IHTMLWindow2_execScript(win, code, lang, &ret);
+                CHECK(SUCCEEDED(hr), "mid-script document.write replace succeeded without UAF (hr=0x%lx)", (unsigned long)hr);
+                SysFreeString(code);
+                SysFreeString(lang);
+                VariantClear(&ret);
+                IHTMLWindow2_Release(win);
+            }
+            IHTMLDocument3 *doc3 = NULL;
+            if (IHTMLDocument2_QueryInterface(doc, &IID_IHTMLDocument3, (void **)&doc3) == S_OK && doc3) {
+                IHTMLElement *rep = NULL;
+                BSTR bid = SysAllocString(L"replaced");
+                CHECK(IHTMLDocument3_getElementById(doc3, bid, &rep) == S_OK && rep != NULL,
+                      "mid-script document.write created #replaced");
+                if (rep) IHTMLElement_Release(rep);
+                SysFreeString(bid);
+                IHTMLDocument3_Release(doc3);
+            }
+            IHTMLDocument2_Release(doc);
+        }
+    }
+
+    /* 2. Recursion cap on execScript and onclick="this.click()" (no stack overflow) */
+    {
+        IHTMLDocument2 *doc = load_doc_html("<html><body><button id=\"rec\" onclick=\"this.click();\">R</button></body></html>");
+        CHECK(doc != NULL, "hardening: load doc for recursion cap");
+        if (doc) {
+            IHTMLDocument3 *doc3 = NULL;
+            if (IHTMLDocument2_QueryInterface(doc, &IID_IHTMLDocument3, (void **)&doc3) == S_OK && doc3) {
+                IHTMLElement *rec = NULL;
+                BSTR bid = SysAllocString(L"rec");
+                if (IHTMLDocument3_getElementById(doc3, bid, &rec) == S_OK && rec) {
+                    IHTMLElement_click(rec);
+                    CHECK(1, "recursive onclick='this.click()' returned safely");
+                    IHTMLElement_Release(rec);
+                }
+                SysFreeString(bid);
+                IHTMLDocument3_Release(doc3);
+            }
+            IHTMLWindow2 *win = NULL;
+            if (IHTMLDocument2_get_parentWindow(doc, &win) == S_OK && win) {
+                VARIANT ret;
+                VariantInit(&ret);
+                BSTR code = SysAllocString(L"function r(){ window.execScript('r()','JavaScript'); } r();");
+                BSTR lang = SysAllocString(L"JavaScript");
+                IHTMLWindow2_execScript(win, code, lang, &ret);
+                CHECK(1, "self-recursive window.execScript terminated safely without stack overflow");
+                SysFreeString(code);
+                SysFreeString(lang);
+                VariantClear(&ret);
+                IHTMLWindow2_Release(win);
+            }
+            IHTMLDocument2_Release(doc);
+        }
+    }
+
+    /* 3. Cycle teardown: var d = document; window.d = document; document.selfRef = document; -> Close + SetClientSite(NULL) -> refs == 0 */
+    {
+        IHTMLDocument2 *doc = load_doc_html(
+            "<html><body><script>var d = document; window.d = document; document.selfRef = document;</script></body></html>");
+        CHECK(doc != NULL, "hardening: load doc for cycle teardown");
+        if (doc) {
+            IOleObject *ole = NULL;
+            if (IHTMLDocument2_QueryInterface(doc, &IID_IOleObject, (void **)&ole) == S_OK && ole) {
+                CHECK(IOleObject_Close(ole, OLECLOSE_NOSAVE) == S_OK, "IOleObject::Close breaks script/expando cycles");
+                CHECK(IOleObject_SetClientSite(ole, NULL) == S_OK, "IOleObject::SetClientSite(NULL)");
+                IOleObject_Release(ole);
+            }
+            ULONG rem = IHTMLDocument2_Release(doc);
+            CHECK(rem == 0, "cycle teardown left zero leaked document refs (rem=%lu)", (unsigned long)rem);
+        }
+    }
+
+    /* 4. Malformed DISPPARAMS (overflow cArgs, >64 cArgs, and page-boundary OOB rgvarg) on doc, win, elem */
+    {
+        IHTMLDocument2 *doc = load_doc_html("<html><body><div id=\"d1\">x</div></body></html>");
+        CHECK(doc != NULL, "hardening: load doc for malformed DISPPARAMS");
+        if (doc) {
+            /* Guard page: 1 valid VARIANT right before PAGE_NOACCESS */
+            char *pages = (char *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            DWORD oldp = 0;
+            if (pages) VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            VARIANT *edge_arg = pages ? (VARIANT *)(pages + 4096 - sizeof(VARIANT)) : NULL;
+            if (edge_arg) {
+                VariantInit(edge_arg);
+                V_VT(edge_arg) = VT_BSTR;
+                V_BSTR(edge_arg) = SysAllocString(L"d1");
+            }
+
+            DISPPARAMS dp_ovf  = { edge_arg, NULL, 0x10000001u, 0 };
+            DISPPARAMS dp_big  = { edge_arg, NULL, 100u, 0 };
+            DISPPARAMS dp_oob  = { edge_arg, NULL, 2u, 0 };
+            VARIANT res;
+            VariantInit(&res);
+
+            /* Document getElementById */
+            LPOLESTR nm_gebi = L"getElementById";
+            DISPID id_gebi = -1;
+            if (IHTMLDocument2_GetIDsOfNames(doc, &IID_NULL, &nm_gebi, 1, 0, &id_gebi) == S_OK) {
+                CHECK(IHTMLDocument2_Invoke(doc, id_gebi, &IID_NULL, 0, DISPATCH_METHOD, &dp_ovf, &res, NULL, NULL) == E_INVALIDARG,
+                      "doc.getElementById(cArgs=0x10000001) -> E_INVALIDARG");
+                CHECK(IHTMLDocument2_Invoke(doc, id_gebi, &IID_NULL, 0, DISPATCH_METHOD, &dp_big, &res, NULL, NULL) == E_INVALIDARG,
+                      "doc.getElementById(cArgs=100) -> E_INVALIDARG");
+                if (edge_arg)
+                    CHECK(IHTMLDocument2_Invoke(doc, id_gebi, &IID_NULL, 0, DISPATCH_METHOD, &dp_oob, &res, NULL, NULL) == E_INVALIDARG,
+                          "doc.getElementById(cArgs=2 at guard page) -> E_INVALIDARG");
+            }
+
+            /* Window execScript */
+            IHTMLWindow2 *win = NULL;
+            if (IHTMLDocument2_get_parentWindow(doc, &win) == S_OK && win) {
+                LPOLESTR nm_es = L"execScript";
+                DISPID id_es = -1;
+                if (IHTMLWindow2_GetIDsOfNames(win, &IID_NULL, &nm_es, 1, 0, &id_es) == S_OK) {
+                    CHECK(IHTMLWindow2_Invoke(win, id_es, &IID_NULL, 0, DISPATCH_METHOD, &dp_ovf, &res, NULL, NULL) == E_INVALIDARG,
+                          "win.execScript(cArgs=0x10000001) -> E_INVALIDARG");
+                    CHECK(IHTMLWindow2_Invoke(win, id_es, &IID_NULL, 0, DISPATCH_METHOD, &dp_big, &res, NULL, NULL) == E_INVALIDARG,
+                          "win.execScript(cArgs=100) -> E_INVALIDARG");
+                    if (edge_arg)
+                        CHECK(IHTMLWindow2_Invoke(win, id_es, &IID_NULL, 0, DISPATCH_METHOD, &dp_oob, &res, NULL, NULL) == E_INVALIDARG,
+                              "win.execScript(cArgs=2 at guard page) -> E_INVALIDARG");
+                }
+                IHTMLWindow2_Release(win);
+            }
+
+            /* Element getAttribute */
+            IHTMLDocument3 *doc3 = NULL;
+            if (IHTMLDocument2_QueryInterface(doc, &IID_IHTMLDocument3, (void **)&doc3) == S_OK && doc3) {
+                IHTMLElement *el = NULL;
+                BSTR bid = SysAllocString(L"d1");
+                if (IHTMLDocument3_getElementById(doc3, bid, &el) == S_OK && el) {
+                    LPOLESTR nm_ga = L"getAttribute";
+                    DISPID id_ga = -1;
+                    if (IHTMLElement_GetIDsOfNames(el, &IID_NULL, &nm_ga, 1, 0, &id_ga) == S_OK) {
+                        CHECK(IHTMLElement_Invoke(el, id_ga, &IID_NULL, 0, DISPATCH_METHOD, &dp_ovf, &res, NULL, NULL) == E_INVALIDARG,
+                              "elem.getAttribute(cArgs=0x10000001) -> E_INVALIDARG");
+                        if (edge_arg)
+                            CHECK(IHTMLElement_Invoke(el, id_ga, &IID_NULL, 0, DISPATCH_METHOD, &dp_oob, &res, NULL, NULL) == E_INVALIDARG,
+                                  "elem.getAttribute(cArgs=2 at guard page) -> E_INVALIDARG");
+                    }
+                    IHTMLElement_Release(el);
+                }
+                SysFreeString(bid);
+                IHTMLDocument3_Release(doc3);
+            }
+
+            if (edge_arg) VariantClear(edge_arg);
+            if (pages) VirtualFree(pages, 0, MEM_RELEASE);
+            IHTMLDocument2_Release(doc);
+        }
+    }
+}
+
 int main(void)
 {
     HRESULT hr = CoInitialize(NULL);
@@ -753,6 +1009,7 @@ int main(void)
 
     test_inline_script_and_execscript();
     test_activex_object_hosting();
+    test_hardening_and_lifecycle();
 
     CoUninitialize();
     printf("Checks: %d, Failures: %d\n", g_checks, g_fails);

@@ -2374,12 +2374,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             }
         }
         if (id == 1180 && is_call) { /* execScript(code[, lang]) */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
-                return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) return E_INVALIDARG;
             std::u16string code, lang;
-            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], code)) return E_INVALIDARG;
-            if (pdp->cArgs >= 2) variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 2], lang);
+            if (!variant_to_u16_win(args[sdp.cArgs - 1], code)) return E_INVALIDARG;
+            if (sdp.cArgs >= 2) variant_to_u16_win(args[sdp.cArgs - 2], lang);
             BSTR bc = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(code.c_str()), (UINT)code.size());
             BSTR bl = lang.empty() ? nullptr : tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang.c_str()), (UINT)lang.size());
             HRESULT hr = execScript(bc, bl, res);
@@ -2388,25 +2387,23 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             return hr;
         }
         if ((id == 1181 || id == 1183) && is_call) { /* setTimeout / setInterval */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
-                return E_INVALIDARG;
-            VARIANT expr{};
-            memcpy(&expr, &pdp->rgvarg[pdp->cArgs - 1], sizeof(VARIANT));
-            LONG msec = (pdp->cArgs >= 2) ? variant_to_i4_win(pdp->rgvarg[pdp->cArgs - 2], 0) : 0;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) return E_INVALIDARG;
+            VARIANT expr = args[sdp.cArgs - 1];
+            LONG msec = (sdp.cArgs >= 2) ? variant_to_i4_win(args[sdp.cArgs - 2], 0) : 0;
             VARIANT lang_v{};
             tt_VariantInit(&lang_v);
-            if (pdp->cArgs >= 3) memcpy(&lang_v, &pdp->rgvarg[pdp->cArgs - 3], sizeof(VARIANT));
+            if (sdp.cArgs >= 3) lang_v = args[sdp.cArgs - 3];
             LONG tid = 0;
-            HRESULT hr = schedule_timer_var(&expr, msec, (id == 1183), &tid, (pdp->cArgs >= 3) ? &lang_v : nullptr);
+            HRESULT hr = schedule_timer_var(&expr, msec, (id == 1183), &tid, (sdp.cArgs >= 3) ? &lang_v : nullptr);
             if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = tid; }
             return hr;
         }
         if ((id == 1182 || id == 1184) && is_call) { /* clearTimeout / clearInterval */
             LONG tid = 0;
-            if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
-                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
-                tid = variant_to_i4_win(pdp->rgvarg[pdp->cArgs - 1], 0);
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) {
+                tid = variant_to_i4_win(args[sdp.cArgs - 1], 0);
             }
             return tt_mshtml_window_clear_timer(tid);
         }
@@ -2417,10 +2414,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         if (id == 1189 && is_call) return blur();
         if (id == 1190 && is_call) return close();
         if (id == 1191 && is_call) {
-            if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
-                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) {
                 std::u16string u;
-                if (variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], u)) {
+                if (variant_to_u16_win(args[sdp.cArgs - 1], u)) {
                     BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
                     HRESULT hr = navigate(bu);
                     if (bu) tt_SysFreeString(bu);
@@ -2435,15 +2432,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             return hr;
         }
         if ((id == 1194 || id == 1195) && is_call) { /* addEventListener / removeEventListener */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 2 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
-                return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string type;
-            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], type)) return E_INVALIDARG;
-            VARIANT vcb{}; memcpy(&vcb, &pdp->rgvarg[pdp->cArgs - 2], sizeof(VARIANT));
-            IDispatch *cb = (vcb.vt == VT_DISPATCH) ? vcb.pdispVal : nullptr;
-            VARIANT_BOOL cap = VARIANT_FALSE;
-            if (pdp->cArgs >= 3 && pdp->rgvarg[pdp->cArgs - 3].vt == VT_BOOL) cap = pdp->rgvarg[pdp->cArgs - 3].boolVal;
+            if (!variant_to_u16_win(args[sdp.cArgs - 1], type)) return E_INVALIDARG;
+            IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
+            VARIANT_BOOL cap = (sdp.cArgs >= 3 && args[sdp.cArgs - 3].vt == VT_BOOL) ? args[sdp.cArgs - 3].boolVal : VARIANT_FALSE;
             BSTR bt = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(type.c_str()), (UINT)type.size());
             HRESULT hr = (id == 1194) ? event_target_.addEventListener(bt, cb, cap)
                                       : event_target_.removeEventListener(bt, cb, cap);
@@ -2451,13 +2445,11 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             return hr;
         }
         if ((id == 1197 || id == 1198) && is_call) { /* attachEvent / detachEvent */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 2 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
-                return E_INVALIDARG;
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 2, &sdp, args)) return E_INVALIDARG;
             std::u16string ev;
-            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], ev)) return E_INVALIDARG;
-            VARIANT vcb{}; memcpy(&vcb, &pdp->rgvarg[pdp->cArgs - 2], sizeof(VARIANT));
-            IDispatch *cb = (vcb.vt == VT_DISPATCH) ? vcb.pdispVal : nullptr;
+            if (!variant_to_u16_win(args[sdp.cArgs - 1], ev)) return E_INVALIDARG;
+            IDispatch *cb = (args[sdp.cArgs - 2].vt == VT_DISPATCH) ? args[sdp.cArgs - 2].pdispVal : nullptr;
             BSTR be = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
             VARIANT_BOOL ok_vb = VARIANT_FALSE;
             HRESULT hr = (id == 1197) ? win3_.attachEvent(be, cb, &ok_vb) : win3_.detachEvent(be, cb);
@@ -2466,10 +2458,9 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             return hr;
         }
         if (id == 1193 && is_call) { /* getComputedStyle(elt[, pseudo]) */
-            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
-                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
-                return E_INVALIDARG;
-            VARIANT velt{}; memcpy(&velt, &pdp->rgvarg[pdp->cArgs - 1], sizeof(VARIANT));
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) return E_INVALIDARG;
+            const VARIANT &velt = args[sdp.cArgs - 1];
             void *elt = (velt.vt == VT_DISPATCH) ? static_cast<void *>(velt.pdispVal)
                       : ((velt.vt == VT_UNKNOWN) ? static_cast<void *>(velt.punkVal) : nullptr);
             void *st = nullptr;
@@ -2480,9 +2471,10 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         }
 
         /* Built-in window properties (PUT) */
-        if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
-            pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
-            VARIANT v{}; memcpy(&v, &pdp->rgvarg[0], sizeof(VARIANT));
+        if (is_put) {
+            DISPPARAMS sdp{}; VARIANT args[64];
+            if (!mshtml_snapshot_dispparams(pdp, 1, &sdp, args)) return E_INVALIDARG;
+            const VARIANT &v = args[0];
             if (id == 1157) { /* location = url */
                 std::u16string u;
                 if (variant_to_u16_win(v, u)) {
@@ -3259,6 +3251,7 @@ public:
 
     void detach_host()
     {
+        clear_expandos();
         tt::ScopedLock l(mu_);
         if (host_ && !weak_host_) {
             IMshtmlDocumentHost *h = host_;
@@ -3268,6 +3261,19 @@ public:
             return;
         }
         host_ = nullptr;
+    }
+
+    void clear_expandos()
+    {
+        std::vector<WinExpando> dropped;
+        std::shared_ptr<VariantBox> dropped_perf;
+        {
+            tt::ScopedLock l(mu_);
+            dropped.swap(expandos_);
+            named_elems_.clear();
+            dropped_perf = std::move(custom_perf_);
+        }
+        /* dropped & dropped_perf release VariantBox refs off-lock */
     }
 
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -3703,6 +3709,13 @@ void tt_mshtml_detach_owned_window(void *win)
     auto *obj = static_cast<HtmlWindowObj *>(static_cast<IHTMLWindow2_m *>(win));
     obj->detach_host();
     obj->Release();
+}
+
+void tt_mshtml_window_clear_expandos(void *win)
+{
+    if (!win) return;
+    auto *obj = static_cast<HtmlWindowObj *>(static_cast<IHTMLWindow2_m *>(win));
+    obj->clear_expandos();
 }
 
 } // namespace tt_mshtml
