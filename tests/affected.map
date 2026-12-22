@@ -8724,3 +8724,9 @@ src/wlhints.cpp                ^test_aion2_hotplug_clamp_1440\b
 src/user32_input.cpp           ^test_aion2_hotplug_clamp_1440\b
 src/dwrite.cpp                 ^test_aion2_hotplug_clamp_1440\b
 tests/test_aion2_hotplug_clamp_1440.c ^test_aion2_hotplug_clamp_1440\b
+src/audio.cpp                  ^test_perf_storm_present_1440\b
+src/vulkan.cpp                 ^test_perf_storm_present_1440\b
+src/vulkan32.h                 ^test_perf_storm_present_1440\b
+gen/gen_vulkan.py              ^test_perf_storm_present_1440\b
+gen/gen_vulkan32.py            ^test_perf_storm_present_1440\b
+tests/test_perf_storm_present_1440.c ^test_perf_storm_present_1440\b
