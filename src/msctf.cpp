@@ -155,6 +155,9 @@ struct ITfEditSession_ : IUnknown {
 
 struct ITfDocumentMgr_;
 struct ITfContext_;
+struct ITfRange_;
+struct IEnumTfRanges_;
+struct ITfPropertyStore_;
 struct ITfContextView_ : IUnknown {};
 struct IEnumTfContextViews_ : IUnknown {
     virtual HRESULT WINAPI Clone(IEnumTfContextViews_ **ret) = 0;
@@ -162,15 +165,48 @@ struct IEnumTfContextViews_ : IUnknown {
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Skip(ULONG count) = 0;
 };
-struct ITfProperty_ : IUnknown {};
-struct ITfReadOnlyProperty_ : IUnknown {};
+struct IEnumTfRanges_ : IUnknown {
+    virtual HRESULT WINAPI Clone(IEnumTfRanges_ **ppEnum) = 0;
+    virtual HRESULT WINAPI Next(ULONG ulCount, ITfRange_ **ppRange, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Skip(ULONG ulCount) = 0;
+};
+struct ITfReadOnlyProperty_ : IUnknown {
+    virtual HRESULT WINAPI GetType(GUID *pguid) = 0;
+    virtual HRESULT WINAPI EnumRanges(TfEditCookie ec, IEnumTfRanges_ **ppEnum, ITfRange_ *pTargetRange) = 0;
+    virtual HRESULT WINAPI GetValue(TfEditCookie ec, ITfRange_ *pRange, VARIANT *pvarValue) = 0;
+    virtual HRESULT WINAPI GetContext(ITfContext_ **ppContext) = 0;
+};
+struct ITfPropertyStore_ : IUnknown {
+    virtual HRESULT WINAPI GetType(GUID *pguid) = 0;
+    virtual HRESULT WINAPI GetDataType(DWORD *pdwReserved) = 0;
+    virtual HRESULT WINAPI GetData(VARIANT *pvarValue) = 0;
+    virtual HRESULT WINAPI OnTextUpdated(DWORD dwFlags, ITfRange_ *pRangeNew, BOOL *pfAccept) = 0;
+    virtual HRESULT WINAPI Shrink(ITfRange_ *pRangeNew, BOOL *pfFree) = 0;
+    virtual HRESULT WINAPI Divide(ITfRange_ *pRangeThis, ITfRange_ *pRangeNew, ITfPropertyStore_ **ppPropStore) = 0;
+    virtual HRESULT WINAPI Clone(ITfPropertyStore_ **ppPropStore) = 0;
+    virtual HRESULT WINAPI GetPropertyRangeCreator(GUID *pclsid) = 0;
+    virtual HRESULT WINAPI Serialize(void *pStream, ULONG *pcb) = 0;
+};
+struct ITfProperty_ : ITfReadOnlyProperty_ {
+    virtual HRESULT WINAPI FindRange(TfEditCookie ec, ITfRange_ *pRange, ITfRange_ **ppRange, int aPos) = 0;
+    virtual HRESULT WINAPI SetValueStore(TfEditCookie ec, ITfRange_ *pRange, ITfPropertyStore_ *pPropStore) = 0;
+    virtual HRESULT WINAPI SetValue(TfEditCookie ec, ITfRange_ *pRange, const VARIANT *pvarValue) = 0;
+    virtual HRESULT WINAPI Clear(TfEditCookie ec, ITfRange_ *pRange) = 0;
+};
 struct IEnumTfProperties_ : IUnknown {
     virtual HRESULT WINAPI Clone(IEnumTfProperties_ **ret) = 0;
     virtual HRESULT WINAPI Next(ULONG count, ITfProperty_ **props, ULONG *fetched) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Skip(ULONG count) = 0;
 };
-struct ITfRangeBackup_ : IUnknown {};
+struct ITfRangeBackup_ : IUnknown {
+    virtual HRESULT WINAPI Restore(TfEditCookie ec, ITfRange_ *pRange) = 0;
+};
+struct ISeqStream_ : IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
 
 struct ITfContext_ : IUnknown {
     virtual HRESULT WINAPI RequestEditSession(TfClientId tid, ITfEditSession_ *pes, DWORD dwFlags, HRESULT *phrSession) = 0;
@@ -221,13 +257,27 @@ struct ITfFunctionProvider_ : IUnknown {
 struct ITfFunction_ : IUnknown {
     virtual HRESULT WINAPI GetDisplayName(BSTR *pbstrName) = 0;
 };
-struct ITfCandidateList_;
+struct ITfCandidateString_ : IUnknown {
+    virtual HRESULT WINAPI GetString(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI GetIndex(ULONG *pnIndex) = 0;
+};
+struct IEnumTfCandidates_ : IUnknown {
+    virtual HRESULT WINAPI Clone(IEnumTfCandidates_ **ppEnum) = 0;
+    virtual HRESULT WINAPI Next(ULONG ulCount, ITfCandidateString_ **ppCand, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Skip(ULONG ulCount) = 0;
+};
+struct ITfCandidateList_ : IUnknown {
+    virtual HRESULT WINAPI EnumCandidates(IEnumTfCandidates_ **ppEnum) = 0;
+    virtual HRESULT WINAPI GetCandidate(ULONG nIndex, ITfCandidateString_ **ppCand) = 0;
+    virtual HRESULT WINAPI GetCandidateNum(ULONG *pnCnt) = 0;
+    virtual HRESULT WINAPI SetResult(ULONG nIndex, int imcr) = 0;
+};
 struct ITfFnReconversion_ : ITfFunction_ {
     virtual HRESULT WINAPI QueryRange(ITfRange_ *pRange, ITfRange_ **ppNewRange, BOOL *pfConvertable) = 0;
     virtual HRESULT WINAPI GetReconversion(ITfRange_ *pRange, ITfCandidateList_ **ppCandList) = 0;
     virtual HRESULT WINAPI Reconvert(ITfRange_ *pRange) = 0;
 };
-struct IEnumTfRanges_;
 struct ITfEditRecord_ : IUnknown {
     virtual HRESULT WINAPI GetSelectionStatus(BOOL *pfChanged) = 0;
     virtual HRESULT WINAPI GetTextAndPropertyUpdates(DWORD dwFlags, const GUID **prgProperties, ULONG cProperties, IEnumTfRanges_ **ppEnum) = 0;
@@ -524,8 +574,17 @@ struct ITfContextOwnerCompositionServices_ : ITfContextComposition_ {
     virtual HRESULT WINAPI TerminateComposition(ITfCompositionView_ *pComposition) = 0;
 };
 
-struct TF_PERSISTENT_PROPERTY_HEADER_ACP_;
-struct ITfPersistentPropertyLoaderACP_;
+struct TF_PERSISTENT_PROPERTY_HEADER_ACP_ {
+    GUID  guidType;
+    LONG  ichStart;
+    LONG  cch;
+    ULONG cb;
+    DWORD dwPrivate;
+    GUID  clsidTIP;
+};
+struct ITfPersistentPropertyLoaderACP_ : IUnknown {
+    virtual HRESULT WINAPI LoadProperty(const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void **ppStream) = 0;
+};
 struct ITfRangeACP_;
 
 struct ITfContextOwnerServices_ : IUnknown {
@@ -630,6 +689,7 @@ constexpr HRESULT TF_E_NOLAYOUT_     = (HRESULT)0x80040206UL;
 constexpr HRESULT TS_E_READONLY_     = (HRESULT)0x80040209UL;
 constexpr HRESULT REGDB_E_IIDNOTREG_ = (HRESULT)0x80040155UL;
 constexpr HRESULT E_UNEXPECTED_      = (HRESULT)0x8000FFFFUL;
+constexpr HRESULT E_ACCESSDENIED_    = (HRESULT)0x80070005UL;
 constexpr HRESULT CLASS_E_CLASSNOTAVAILABLE_ = (HRESULT)0x80040111UL;
 constexpr HRESULT CONNECT_E_NOCONNECTION_    = (HRESULT)0x80040200UL;
 constexpr HRESULT CONNECT_E_ADVISELIMIT_     = (HRESULT)0x80040201UL;
@@ -708,6 +768,15 @@ TT_GUID(IID_ITfInputProcessorProfileActivationSink_, 0x71c6e74e, 0x0f28, 0x11d8,
 TT_GUID(IID_ITfUIElementSink_,                 0xea1ea136, 0x19df, 0x11d7, 0xa6, 0xd2, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c);
 TT_GUID(IID_ITfFunctionProvider_,              0x101d6610, 0x0990, 0x11d3, 0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
 TT_GUID(IID_ITfFnReconversion_,                0x4cea93c0, 0x0a58, 0x11d3, 0x8d, 0xf0, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
+TT_GUID(IID_IEnumTfRanges_,                    0xf99d3f40, 0x8e32, 0x11d2, 0xbf, 0x46, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
+TT_GUID(IID_ITfReadOnlyProperty_,              0x17d49a3d, 0xf8b8, 0x4b2f, 0xb2, 0x54, 0x52, 0x31, 0x9d, 0xd6, 0x4c, 0x53);
+TT_GUID(IID_ITfProperty_,                      0xe2449660, 0x9542, 0x11d2, 0xbf, 0x46, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
+TT_GUID(IID_ITfRangeBackup_,                   0x463a506d, 0x6992, 0x49d2, 0x9b, 0x88, 0x93, 0xd5, 0x5e, 0x70, 0xbb, 0x16);
+TT_GUID(IID_ITfComposition_,                   0x20168d64, 0x5a8f, 0x4a5a, 0xb7, 0xbd, 0xcf, 0xa2, 0x9f, 0x4d, 0x0f, 0xd9);
+TT_GUID(IID_ITfCompositionView_,               0xd7540241, 0xf9a1, 0x4364, 0xbe, 0xfc, 0xdb, 0xcd, 0x2c, 0x43, 0x95, 0xb7);
+TT_GUID(IID_ITfCandidateList_,                 0xa3ad50fb, 0x9bdb, 0x49e3, 0xa8, 0x43, 0x6c, 0x76, 0x52, 0x0f, 0xbf, 0x5d);
+TT_GUID(IID_ITfCandidateString_,               0x581f317e, 0xfd9d, 0x443f, 0xb9, 0x72, 0xed, 0x00, 0x46, 0x7c, 0x5d, 0x40);
+TT_GUID(IID_IEnumTfCandidates_,                0xdefb1926, 0x6c80, 0x4ce8, 0x87, 0xd4, 0xd6, 0xb7, 0x2b, 0x81, 0x2b, 0xde);
 TT_GUID(GUID_SYSTEM_FUNCTIONPROVIDER_,         0x9a698bb0, 0x0f21, 0x11d3, 0x8d, 0xf1, 0x00, 0x10, 0x5a, 0x27, 0x99, 0xb5);
 TT_GUID(GUID_TFCAT_TIP_KEYBOARD_,              0x34745c63, 0xb2f0, 0x4784, 0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31);
 TT_GUID(GUID_NULL_,                            0x00000000, 0x0000, 0x0000, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00);
@@ -1398,19 +1467,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI SetText(TfEditCookie, DWORD, const WCHAR *, LONG) override { return S_OK; }
-    HRESULT WINAPI GetFormattedText(TfEditCookie, void **pp) override
-    {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI GetEmbedded(TfEditCookie, const GUID &, const GUID &, IUnknown **pp) override
-    {
-        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
-        *pp = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI InsertEmbedded(TfEditCookie, DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetFormattedText(TfEditCookie ec, void **pp) override;
+    HRESULT WINAPI GetEmbedded(TfEditCookie ec, const GUID &rguidService, const GUID &riid, IUnknown **pp) override;
+    HRESULT WINAPI InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *pDataObject) override;
     HRESULT WINAPI ShiftStart(TfEditCookie, LONG, LONG *pcch, const void *) override
     {
         if (pcch && tt_mem_writable(pcch, sizeof(LONG))) *pcch = 0;
@@ -1531,11 +1590,17 @@ public:
         *pfChanged = sel_changed_;
         return S_OK;
     }
-    HRESULT WINAPI GetTextAndPropertyUpdates(DWORD, const GUID **, ULONG, IEnumTfRanges_ **ppEnum) override
+    HRESULT WINAPI GetTextAndPropertyUpdates(DWORD dwFlags, const GUID **prgProperties, ULONG cProperties, IEnumTfRanges_ **ppEnum) override
     {
+        (void)dwFlags;
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        return E_NOTIMPL;
+        if (cProperties > 0 && (!prgProperties || !tt_probe_read_array(prgProperties, cProperties, sizeof(const GUID *))))
+            return E_INVALIDARG;
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfRanges_, ITfRange_, &IID_IEnumTfRanges_>({});
+        if (!e) return E_OUTOFMEMORY;
+        *ppEnum = e;
+        return S_OK;
     }
 };
 
@@ -1551,8 +1616,8 @@ class AcpSinkImpl final : public tt::Com<AcpSinkImpl, ITextStoreACPSink_> {
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
         ULONG WINAPI AddRef() override { return o_->AddRef(); }
         ULONG WINAPI Release() override { return o_->Release(); }
-        HRESULT WINAPI Serialize(ITfProperty_ *, ITfRange_ *, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Unserialize(ITfProperty_ *, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *, ITfPersistentPropertyLoaderACP_ *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Serialize(ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream) override;
+        HRESULT WINAPI Unserialize(ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader) override;
         HRESULT WINAPI ForceLoadProperty(ITfProperty_ *) override { return S_OK; }
         HRESULT WINAPI CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange) override;
     } services_tearoff_;
@@ -1598,6 +1663,9 @@ public:
     HRESULT WINAPI OnEndEditTransaction() override { return S_OK; }
 };
 
+class CompositionImpl;
+class PropertyImpl;
+
 class ContextImpl final : public ITfContext_ {
     LONG refs_ = 1;
     TfClientId owner_tid_;
@@ -1612,6 +1680,9 @@ class ContextImpl final : public ITfContext_ {
     ComBox<ITextStoreACP_> text_store_;       /* guarded by lock_; retained off-lock via ComBox */
     bool store_advised_ = false;              /* guarded by lock_ */
     AcpSinkImpl *acp_sink_ = nullptr;         /* guarded by lock_; detached before release */
+    std::vector<CompositionImpl *> compositions_;            /* weak non-owning registry guarded by lock_ */
+    std::map<GUID, PropertyImpl *, GuidLess> props_;         /* weak non-owning registry guarded by lock_ */
+    std::map<GUID, PropertyImpl *, GuidLess> app_props_;     /* weak non-owning registry guarded by lock_ */
     SinkTable sinks_;
     CompartmentMgrImpl *comp_mgr_ = nullptr;
     SourceTearOff<ContextImpl> source_tearoff_;
@@ -1626,40 +1697,13 @@ class ContextImpl final : public ITfContext_ {
         ULONG WINAPI Release() override { return o_->Release(); }
 
         HRESULT WINAPI StartComposition(TfEditCookie ecWrite, ITfRange_ *pCompositionRange,
-                                        ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override
-        {
-            (void)ecWrite; (void)pCompositionRange; (void)pSink;
-            if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
-            *ppComposition = nullptr;
-            return E_NOTIMPL;
-        }
-        HRESULT WINAPI EnumCompositions(IEnumITfCompositionView_ **ppEnum) override
-        {
-            if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-            auto *e = new (std::nothrow) TfObjEnum<IEnumITfCompositionView_, ITfCompositionView_, &IID_IEnumITfCompositionView_>({});
-            if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-            *ppEnum = e;
-            return S_OK;
-        }
+                                        ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override;
+        HRESULT WINAPI EnumCompositions(IEnumITfCompositionView_ **ppEnum) override;
         HRESULT WINAPI FindComposition(TfEditCookie ecRead, ITfRange_ *pTestRange,
-                                       IEnumITfCompositionView_ **ppEnum) override
-        {
-            (void)ecRead; (void)pTestRange;
-            return EnumCompositions(ppEnum);
-        }
+                                       IEnumITfCompositionView_ **ppEnum) override;
         HRESULT WINAPI TakeOwnership(TfEditCookie ecWrite, ITfCompositionView_ *pComposition,
-                                     ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override
-        {
-            (void)ecWrite; (void)pComposition; (void)pSink;
-            if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
-            *ppComposition = nullptr;
-            return E_NOTIMPL;
-        }
-        HRESULT WINAPI TerminateComposition(ITfCompositionView_ *pComposition) override
-        {
-            (void)pComposition;
-            return S_OK;
-        }
+                                     ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition) override;
+        HRESULT WINAPI TerminateComposition(ITfCompositionView_ *pComposition) override;
     } comp_svc_tearoff_;
 
     class ContextOwnerServicesTearOff final : public ITfContextOwnerServices_ {
@@ -1673,14 +1717,18 @@ class ContextImpl final : public ITfContext_ {
         HRESULT WINAPI OnLayoutChange() override { return S_OK; }
         HRESULT WINAPI OnStatusChange(DWORD) override { return S_OK; }
         HRESULT WINAPI OnAttributeChange(const GUID &) override { return S_OK; }
-        HRESULT WINAPI Serialize(ITfProperty_ *, ITfRange_ *, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI Unserialize(ITfProperty_ *, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *, void *, ITfPersistentPropertyLoaderACP_ *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Serialize(ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream) override;
+        HRESULT WINAPI Unserialize(ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader) override;
         HRESULT WINAPI ForceLoadProperty(ITfProperty_ *) override { return S_OK; }
-        HRESULT WINAPI CreateRange(LONG, LONG, ITfRangeACP_ **ppRange) override
+        HRESULT WINAPI CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange) override
         {
             if (!ppRange || !tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
             *ppRange = nullptr;
-            return E_NOTIMPL;
+            if (acpStart < 0 || acpEnd < acpStart) return E_INVALIDARG;
+            auto *r = new (std::nothrow) RangeImpl(o_, acpStart, acpEnd);
+            if (!r) return E_OUTOFMEMORY;
+            *ppRange = r;
+            return S_OK;
         }
     } owner_svc_tearoff_;
 
@@ -1728,13 +1776,30 @@ class ContextImpl final : public ITfContext_ {
             }
             return S_OK;
         }
-        HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie, DWORD, void *, ITfRange_ **ppRange) override
+        HRESULT WINAPI InsertEmbeddedAtSelection(TfEditCookie ec, DWORD dwFlags, void *pDataObject, ITfRange_ **ppRange) override
         {
             if (ppRange) {
                 if (!tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
                 *ppRange = nullptr;
             }
-            return E_NOTIMPL;
+            if (!o_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+            if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
+            ComBox<ITextStoreACP_> acp = o_->retain_text_store();
+            if (!acp || !tt_probe_com_iface(acp->ptr, 18, true)) return E_FAIL;
+            LONG acp_start = 0, acp_end = 0;
+            TS_TEXTCHANGE_ tc{};
+            HRESULT hr = E_FAIL;
+            {
+                tt::AppCall app;
+                hr = acp->ptr->InsertEmbeddedAtSelection(dwFlags, pDataObject, &acp_start, &acp_end, &tc);
+            }
+            if (hr < 0) return hr;
+            if (ppRange) {
+                auto *r = new (std::nothrow) RangeImpl(o_, acp_start, acp_end);
+                if (!r) return E_OUTOFMEMORY;
+                *ppRange = r;
+            }
+            return S_OK;
         }
     } insert_tearoff_;
 
@@ -2193,42 +2258,21 @@ public:
         pdcs->dwStaticFlags = 0;
         return S_OK;
     }
-    HRESULT WINAPI GetProperty(const GUID &guidProp, ITfProperty_ **ppProp) override
-    {
-        (void)guidProp;
-        if (!ppProp || !tt_mem_writable(ppProp, sizeof(void *))) return E_INVALIDARG;
-        *ppProp = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI GetAppProperty(const GUID &guidProp, ITfReadOnlyProperty_ **ppProp) override
-    {
-        (void)guidProp;
-        if (!ppProp || !tt_mem_writable(ppProp, sizeof(void *))) return E_INVALIDARG;
-        *ppProp = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI TrackProperties(const GUID **prgProp, ULONG cProp, const GUID **prgAppProp, ULONG cAppProp, ITfReadOnlyProperty_ **ppProperty) override
-    {
-        (void)prgProp; (void)cProp; (void)prgAppProp; (void)cAppProp;
-        if (!ppProperty || !tt_mem_writable(ppProperty, sizeof(void *))) return E_INVALIDARG;
-        *ppProperty = nullptr;
-        return E_NOTIMPL;
-    }
-    HRESULT WINAPI EnumProperties(IEnumTfProperties_ **ppEnum) override
-    {
-        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
-        auto *e = new (std::nothrow) TfObjEnum<IEnumTfProperties_, ITfProperty_, &IID_IEnumTfProperties_>({});
-        if (!e) { *ppEnum = nullptr; return E_OUTOFMEMORY; }
-        *ppEnum = e;
-        return S_OK;
-    }
+    HRESULT WINAPI GetProperty(const GUID &guidProp, ITfProperty_ **ppProp) override;
+    HRESULT WINAPI GetAppProperty(const GUID &guidProp, ITfReadOnlyProperty_ **ppProp) override;
+    HRESULT WINAPI TrackProperties(const GUID **prgProp, ULONG cProp, const GUID **prgAppProp, ULONG cAppProp, ITfReadOnlyProperty_ **ppProperty) override;
+    HRESULT WINAPI EnumProperties(IEnumTfProperties_ **ppEnum) override;
     HRESULT WINAPI GetDocumentMgr(ITfDocumentMgr_ **ppDm) override;
-    HRESULT WINAPI CreateRangeBackup(TfEditCookie ec, ITfRange_ *pRange, ITfRangeBackup_ **ppBackup) override
+    HRESULT WINAPI CreateRangeBackup(TfEditCookie ec, ITfRange_ *pRange, ITfRangeBackup_ **ppBackup) override;
+
+    void unregister_composition(CompositionImpl *c);
+    void unregister_property(PropertyImpl *p, bool app_prop, const GUID &g);
+    TfEditCookie current_active_cookie()
     {
-        (void)ec; (void)pRange;
-        if (!ppBackup || !tt_mem_writable(ppBackup, sizeof(void *))) return E_INVALIDARG;
-        *ppBackup = nullptr;
-        return E_NOTIMPL;
+        pthread_mutex_lock(&lock_);
+        TfEditCookie c = active_cookie_;
+        pthread_mutex_unlock(&lock_);
+        return c;
     }
 };
 
@@ -2406,6 +2450,82 @@ struct KeyEventSinkEntry {
     ComBox<ITfKeyEventSink_> sink;
 };
 
+class CandidateStringImpl final : public tt::Com<CandidateStringImpl, ITfCandidateString_> {
+    std::u16string text_;
+    ULONG index_;
+public:
+    CandidateStringImpl(std::u16string text, ULONG index) : text_(std::move(text)), index_(index) { obj_inc(); }
+    ~CandidateStringImpl() { obj_dec(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfCandidateString_ });
+    }
+    HRESULT WINAPI GetString(BSTR *pbstr) override
+    {
+        if (!pbstr || !tt_mem_writable(pbstr, sizeof(BSTR))) return E_INVALIDARG;
+        *pbstr = tt_SysAllocStringLen((const WCHAR *)text_.c_str(), (UINT)text_.size());
+        return *pbstr ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetIndex(ULONG *pnIndex) override
+    {
+        if (!pnIndex || !tt_mem_writable(pnIndex, sizeof(ULONG))) return E_INVALIDARG;
+        *pnIndex = index_;
+        return S_OK;
+    }
+};
+
+class CandidateListImpl final : public tt::Com<CandidateListImpl, ITfCandidateList_> {
+    std::vector<std::u16string> items_;
+public:
+    explicit CandidateListImpl(std::vector<std::u16string> items) : items_(std::move(items)) { obj_inc(); }
+    ~CandidateListImpl() { obj_dec(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfCandidateList_ });
+    }
+    HRESULT WINAPI EnumCandidates(IEnumTfCandidates_ **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        std::vector<ITfCandidateString_ *> objs;
+        for (size_t i = 0; i < items_.size(); i++) {
+            auto *cs = new (std::nothrow) CandidateStringImpl(items_[i], (ULONG)i);
+            if (!cs) {
+                for (auto *p : objs) p->Release();
+                return E_OUTOFMEMORY;
+            }
+            objs.push_back(cs);
+        }
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfCandidates_, ITfCandidateString_, &IID_IEnumTfCandidates_>(objs);
+        for (auto *p : objs) p->Release();
+        if (!e) return E_OUTOFMEMORY;
+        *ppEnum = e;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCandidate(ULONG nIndex, ITfCandidateString_ **ppCand) override
+    {
+        if (!ppCand || !tt_mem_writable(ppCand, sizeof(void *))) return E_INVALIDARG;
+        *ppCand = nullptr;
+        if (nIndex >= items_.size()) return E_INVALIDARG;
+        auto *cs = new (std::nothrow) CandidateStringImpl(items_[nIndex], nIndex);
+        if (!cs) return E_OUTOFMEMORY;
+        *ppCand = cs;
+        return S_OK;
+    }
+    HRESULT WINAPI GetCandidateNum(ULONG *pnCnt) override
+    {
+        if (!pnCnt || !tt_mem_writable(pnCnt, sizeof(ULONG))) return E_INVALIDARG;
+        *pnCnt = (ULONG)items_.size();
+        return S_OK;
+    }
+    HRESULT WINAPI SetResult(ULONG nIndex, int imcr) override
+    {
+        (void)imcr;
+        if (nIndex >= items_.size() && !items_.empty()) return E_INVALIDARG;
+        return S_OK;
+    }
+};
+
 class FnReconversionImpl final : public tt::Com<FnReconversionImpl, ITfFnReconversion_> {
 public:
     FnReconversionImpl() { obj_inc(); }
@@ -2426,12 +2546,21 @@ public:
         if (pfConvertable && tt_mem_writable(pfConvertable, sizeof(BOOL))) *pfConvertable = FALSE;
         return S_OK;
     }
-    HRESULT WINAPI GetReconversion(ITfRange_ *, ITfCandidateList_ **ppCandList) override
+    HRESULT WINAPI GetReconversion(ITfRange_ *pRange, ITfCandidateList_ **ppCandList) override
     {
-        if (ppCandList && tt_mem_writable(ppCandList, sizeof(void *))) *ppCandList = nullptr;
-        return E_NOTIMPL;
+        if (!ppCandList || !tt_mem_writable(ppCandList, sizeof(void *))) return E_INVALIDARG;
+        *ppCandList = nullptr;
+        if (!pRange || !tt_probe_com_iface(pRange, 4, true)) return E_INVALIDARG;
+        auto *cl = new (std::nothrow) CandidateListImpl({});
+        if (!cl) return E_OUTOFMEMORY;
+        *ppCandList = cl;
+        return S_OK;
     }
-    HRESULT WINAPI Reconvert(ITfRange_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Reconvert(ITfRange_ *pRange) override
+    {
+        if (!pRange || !tt_probe_com_iface(pRange, 4, true)) return E_INVALIDARG;
+        return S_OK;
+    }
 };
 
 class SystemFunctionProviderImpl final : public tt::Com<SystemFunctionProviderImpl, ITfFunctionProvider_> {
@@ -3571,13 +3700,814 @@ ContextImpl::ContextImpl(TfClientId tidOwner, DocumentMgrImpl *dm,
     }
 }
 
+/* Helper to extract ACP [start, end] from any ITfRange (fast-path or QI ITfRangeACP). */
+static bool range_get_acp_bounds(ITfRange_ *r, LONG *out_start, LONG *out_end)
+{
+    if (!r || !tt_probe_com_iface(r, 3, true)) return false;
+    void *q = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    {
+        tt::AppCall app;
+        qhr = r->QueryInterface(IID_ITfRangeACP_, &q);
+    }
+    if (qhr != S_OK || !q) return false;
+    auto *ra = (ITfRangeACP_ *)q;
+    LONG s = 0, len = 0;
+    HRESULT hr = E_FAIL;
+    if (tt_probe_com_iface(ra, 26, true)) {
+        tt::AppCall app;
+        hr = ra->GetExtent(&s, &len);
+    }
+    com_safe_release(ra);
+    if (hr < 0 || s < 0 || len < 0) return false;
+    LONG e = 0;
+    if (__builtin_add_overflow(s, len, &e)) return false;
+    *out_start = s;
+    *out_end = e;
+    return true;
+}
+
+class CompositionImpl final : public ITfComposition_ {
+    LONG refs_ = 1;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    ContextImpl *ctx_; /* weak back-ptr detached by ~ContextImpl / EndComposition */
+    LONG start_;
+    LONG end_;
+    GUID owner_clsid_;
+    ComBox<ITfCompositionSink_> sink_;
+    bool ended_ = false;
+
+    class ViewTearOff final : public ITfCompositionView_ {
+        CompositionImpl *o_;
+    public:
+        explicit ViewTearOff(CompositionImpl *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetOwnerClsid(GUID *pclsid) override
+        {
+            if (!pclsid || !tt_mem_writable(pclsid, sizeof(GUID))) return E_INVALIDARG;
+            pthread_mutex_lock(&o_->lock_);
+            GUID g = o_->owner_clsid_;
+            pthread_mutex_unlock(&o_->lock_);
+            *pclsid = g;
+            return S_OK;
+        }
+        HRESULT WINAPI GetRange(ITfRange_ **ppRange) override { return o_->GetRange(ppRange); }
+    } view_tearoff_;
+
+public:
+    CompositionImpl(ContextImpl *ctx, LONG start, LONG end, const GUID &owner_clsid, ComBox<ITfCompositionSink_> sink)
+        : ctx_(ctx), start_(start), end_(end), owner_clsid_(owner_clsid), sink_(std::move(sink)), view_tearoff_(this)
+    {
+        obj_inc();
+    }
+    ~CompositionImpl()
+    {
+        if (ctx_) ctx_->unregister_composition(this);
+        sink_.reset();
+        pthread_mutex_destroy(&lock_);
+        obj_dec();
+    }
+
+    ITfCompositionView_ *view_iface() { return &view_tearoff_; }
+
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
+    void detach_ctx()
+    {
+        ComBox<ITfCompositionSink_> drop;
+        pthread_mutex_lock(&lock_);
+        ctx_ = nullptr;
+        ended_ = true;
+        drop = std::move(sink_);
+        pthread_mutex_unlock(&lock_);
+        drop.reset();
+    }
+
+    bool overlaps(LONG s, LONG e)
+    {
+        pthread_mutex_lock(&lock_);
+        bool ok = !ended_ && !(end_ < s || e < start_);
+        pthread_mutex_unlock(&lock_);
+        return ok;
+    }
+
+    void swap_sink(TfEditCookie ec, ComBox<ITfCompositionSink_> new_sink)
+    {
+        ComBox<ITfCompositionSink_> old_sink;
+        pthread_mutex_lock(&lock_);
+        old_sink = std::move(sink_);
+        sink_ = std::move(new_sink);
+        pthread_mutex_unlock(&lock_);
+        if (old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
+            AddRef();
+            tt::ComPtr<CompositionImpl> pin(this);
+            tt::AppCall app;
+            old_sink->ptr->OnCompositionTerminated(ec, this);
+        }
+        old_sink.reset();
+    }
+
+    void terminate_now(TfEditCookie ec)
+    {
+        ContextImpl *c = nullptr;
+        ComBox<ITfCompositionSink_> old_sink;
+        bool was_ended = false;
+        pthread_mutex_lock(&lock_);
+        was_ended = ended_;
+        ended_ = true;
+        c = ctx_;
+        ctx_ = nullptr;
+        old_sink = std::move(sink_);
+        pthread_mutex_unlock(&lock_);
+        if (c) c->unregister_composition(this);
+        if (!was_ended && old_sink && tt_probe_com_iface(old_sink->ptr, 4, true)) {
+            AddRef();
+            tt::ComPtr<CompositionImpl> pin(this);
+            tt::AppCall app;
+            old_sink->ptr->OnCompositionTerminated(ec, this);
+        }
+        old_sink.reset();
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
+        if (hr < 0) return hr;
+        if (g == IID_IUnknown || g == IID_ITfComposition_) {
+            AddRef();
+            *out = static_cast<ITfComposition_ *>(this);
+            return S_OK;
+        }
+        if (g == IID_ITfCompositionView_) {
+            AddRef();
+            *out = static_cast<ITfCompositionView_ *>(&view_tearoff_);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetRange(ITfRange_ **ppRange) override
+    {
+        if (!ppRange || !tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+        *ppRange = nullptr;
+        pthread_mutex_lock(&lock_);
+        ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+        LONG s = start_, e = end_;
+        pthread_mutex_unlock(&lock_);
+        auto *r = new (std::nothrow) RangeImpl(c, s, e);
+        if (c) c->Release();
+        if (!r) return E_OUTOFMEMORY;
+        *ppRange = r;
+        return S_OK;
+    }
+    HRESULT WINAPI ShiftStart(TfEditCookie ecWrite, ITfRange_ *pNewStart) override
+    {
+        if (!pNewStart) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+        bool ended = ended_;
+        pthread_mutex_unlock(&lock_);
+        if (ended || !c) { if (c) c->Release(); return E_FAIL; }
+        bool ok = c->is_valid_cookie(ecWrite);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        LONG ns = 0, ne = 0;
+        if (!range_get_acp_bounds(pNewStart, &ns, &ne)) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        start_ = ns;
+        if (end_ < start_) end_ = start_;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI ShiftEnd(TfEditCookie ecWrite, ITfRange_ *pNewEnd) override
+    {
+        if (!pNewEnd) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+        bool ended = ended_;
+        pthread_mutex_unlock(&lock_);
+        if (ended || !c) { if (c) c->Release(); return E_FAIL; }
+        bool ok = c->is_valid_cookie(ecWrite);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        LONG ns = 0, ne = 0;
+        if (!range_get_acp_bounds(pNewEnd, &ns, &ne)) return E_INVALIDARG;
+        pthread_mutex_lock(&lock_);
+        end_ = ne;
+        if (start_ > end_) start_ = end_;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+    HRESULT WINAPI EndComposition(TfEditCookie ecWrite) override
+    {
+        pthread_mutex_lock(&lock_);
+        ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+        bool ended = ended_;
+        pthread_mutex_unlock(&lock_);
+        if (ended) { if (c) c->Release(); return S_OK; }
+        if (!c) return E_FAIL;
+        bool ok = c->is_valid_cookie(ecWrite);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        terminate_now(ecWrite);
+        return S_OK;
+    }
+};
+
+struct PropSpan {
+    LONG start = 0;
+    LONG end = 0;
+    VARIANT val{};
+    ComBox<ITfPropertyStore_> store;
+    PropSpan() { tt_VariantInit(&val); }
+    PropSpan(const PropSpan &) = delete;
+    PropSpan &operator=(const PropSpan &) = delete;
+    PropSpan(PropSpan &&o) noexcept : start(o.start), end(o.end), val(o.val), store(std::move(o.store)) { tt_VariantInit(&o.val); }
+    PropSpan &operator=(PropSpan &&o) noexcept
+    {
+        if (this != &o) {
+            tt_VariantClear(&val);
+            start = o.start; end = o.end; val = o.val; tt_VariantInit(&o.val);
+            store = std::move(o.store);
+        }
+        return *this;
+    }
+    ~PropSpan() { tt_VariantClear(&val); }
+};
+
+class PropertyImpl final : public ITfProperty_ {
+    LONG refs_ = 1;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    ContextImpl *ctx_; /* weak back-ptr detached by ~ContextImpl */
+    GUID guid_;
+    bool read_only_;
+    std::vector<PropSpan> spans_;
+
+    ContextImpl *lock_ctx()
+    {
+        pthread_mutex_lock(&lock_);
+        ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
+        pthread_mutex_unlock(&lock_);
+        return c;
+    }
+
+public:
+    PropertyImpl(ContextImpl *ctx, const GUID &g, bool read_only)
+        : ctx_(ctx), guid_(g), read_only_(read_only)
+    {
+        obj_inc();
+    }
+    ~PropertyImpl()
+    {
+        if (ctx_) ctx_->unregister_property(this, read_only_, guid_);
+        std::vector<PropSpan> drop;
+        pthread_mutex_lock(&lock_);
+        drop.swap(spans_);
+        pthread_mutex_unlock(&lock_);
+        drop.clear();
+        pthread_mutex_destroy(&lock_);
+        obj_dec();
+    }
+
+    bool try_addref()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
+
+    void detach_ctx()
+    {
+        pthread_mutex_lock(&lock_);
+        ctx_ = nullptr;
+        pthread_mutex_unlock(&lock_);
+    }
+
+    HRESULT set_span_value_internal(LONG s, LONG e, const VARIANT *v)
+    {
+        VARIANT copy; tt_VariantInit(&copy);
+        if (v) {
+            HRESULT hr = tt_VariantCopy(&copy, v);
+            if (hr < 0) return hr;
+        }
+        PropSpan sp;
+        sp.start = s; sp.end = e; sp.val = copy;
+        std::vector<PropSpan> drop;
+        pthread_mutex_lock(&lock_);
+        for (auto it = spans_.begin(); it != spans_.end(); ) {
+            if (!(it->end <= s || e <= it->start)) {
+                drop.push_back(std::move(*it));
+                it = spans_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        spans_.push_back(std::move(sp));
+        pthread_mutex_unlock(&lock_);
+        drop.clear();
+        return S_OK;
+    }
+
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
+        if (hr < 0) return hr;
+        if (g == IID_IUnknown || g == IID_ITfReadOnlyProperty_ || (!read_only_ && g == IID_ITfProperty_)) {
+            AddRef();
+            *out = static_cast<ITfProperty_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetType(GUID *pguid) override
+    {
+        if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_INVALIDARG;
+        *pguid = guid_;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumRanges(TfEditCookie ec, IEnumTfRanges_ **ppEnum, ITfRange_ *pTargetRange) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        if (!c->is_valid_cookie(ec)) { c->Release(); return TF_E_NOLOCK_; }
+        LONG ts = 0, te = 0x7FFFFFFF;
+        if (pTargetRange && !range_get_acp_bounds(pTargetRange, &ts, &te)) {
+            c->Release();
+            return E_INVALIDARG;
+        }
+        std::vector<std::pair<LONG, LONG>> bounds;
+        pthread_mutex_lock(&lock_);
+        for (const auto &sp : spans_) {
+            if (!(sp.end < ts || te < sp.start))
+                bounds.push_back({ sp.start, sp.end });
+        }
+        pthread_mutex_unlock(&lock_);
+        std::vector<ITfRange_ *> ranges;
+        for (auto &b : bounds) {
+            auto *r = new (std::nothrow) RangeImpl(c, b.first, b.second);
+            if (!r) {
+                for (auto *x : ranges) x->Release();
+                c->Release();
+                return E_OUTOFMEMORY;
+            }
+            ranges.push_back(r);
+        }
+        c->Release();
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfRanges_, ITfRange_, &IID_IEnumTfRanges_>(ranges);
+        for (auto *x : ranges) x->Release();
+        if (!e) return E_OUTOFMEMORY;
+        *ppEnum = e;
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(TfEditCookie ec, ITfRange_ *pRange, VARIANT *pvarValue) override
+    {
+        if (!pvarValue || !tt_mem_writable(pvarValue, sizeof(VARIANT))) return E_INVALIDARG;
+        tt_VariantInit(pvarValue);
+        if (!pRange) return E_INVALIDARG;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        if (!c->is_valid_cookie(ec)) { c->Release(); return TF_E_NOLOCK_; }
+        c->Release();
+        LONG s = 0, e = 0;
+        if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+        VARIANT snap; tt_VariantInit(&snap);
+        ComBox<ITfPropertyStore_> store;
+        bool found = false;
+        HRESULT copy_hr = S_OK;
+        pthread_mutex_lock(&lock_);
+        for (const auto &sp : spans_) {
+            if (s >= sp.start && e <= sp.end && (sp.end > sp.start || (s == sp.start && e == sp.end))) {
+                found = true;
+                if (sp.store) store = sp.store;
+                else copy_hr = tt_VariantCopy(&snap, &sp.val);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!found) return S_FALSE;
+        if (store) {
+            if (!tt_probe_com_iface(store->ptr, 6, true)) return E_FAIL;
+            tt::AppCall app;
+            return store->ptr->GetData(pvarValue);
+        }
+        if (copy_hr < 0) return copy_hr;
+        *pvarValue = snap;
+        return S_OK;
+    }
+    HRESULT WINAPI GetContext(ITfContext_ **ppContext) override
+    {
+        if (!ppContext || !tt_mem_writable(ppContext, sizeof(void *))) return E_INVALIDARG;
+        *ppContext = nullptr;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        *ppContext = c;
+        return S_OK;
+    }
+    HRESULT WINAPI FindRange(TfEditCookie ec, ITfRange_ *pRange, ITfRange_ **ppRange, int aPos) override
+    {
+        if (!ppRange || !tt_mem_writable(ppRange, sizeof(void *))) return E_INVALIDARG;
+        *ppRange = nullptr;
+        if (!pRange) return E_INVALIDARG;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        if (!c->is_valid_cookie(ec)) { c->Release(); return TF_E_NOLOCK_; }
+        LONG s = 0, e = 0;
+        if (!range_get_acp_bounds(pRange, &s, &e)) { c->Release(); return E_INVALIDARG; }
+        LONG pos = (aPos == 0) ? s : e;
+        bool found = false;
+        LONG fs = 0, fe = 0;
+        pthread_mutex_lock(&lock_);
+        for (const auto &sp : spans_) {
+            if (pos >= sp.start && pos <= sp.end) {
+                found = true; fs = sp.start; fe = sp.end; break;
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!found) { c->Release(); return S_FALSE; }
+        auto *r = new (std::nothrow) RangeImpl(c, fs, fe);
+        c->Release();
+        if (!r) return E_OUTOFMEMORY;
+        *ppRange = r;
+        return S_OK;
+    }
+    HRESULT WINAPI SetValueStore(TfEditCookie ec, ITfRange_ *pRange, ITfPropertyStore_ *pPropStore) override
+    {
+        if (read_only_) return E_ACCESSDENIED_;
+        if (!pRange || !pPropStore || !tt_probe_com_iface(pPropStore, 6, true)) return E_INVALIDARG;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        bool ok = c->is_valid_cookie(ec);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        LONG s = 0, e = 0;
+        if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+        ComBox<ITfPropertyStore_> box = retain_com(pPropStore, 6);
+        if (!box) return E_OUTOFMEMORY;
+        PropSpan sp;
+        sp.start = s; sp.end = e; sp.store = std::move(box);
+        std::vector<PropSpan> drop;
+        pthread_mutex_lock(&lock_);
+        for (auto it = spans_.begin(); it != spans_.end(); ) {
+            if (!(it->end <= s || e <= it->start)) {
+                drop.push_back(std::move(*it));
+                it = spans_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        spans_.push_back(std::move(sp));
+        pthread_mutex_unlock(&lock_);
+        drop.clear();
+        return S_OK;
+    }
+    HRESULT WINAPI SetValue(TfEditCookie ec, ITfRange_ *pRange, const VARIANT *pvarValue) override
+    {
+        if (read_only_) return E_ACCESSDENIED_;
+        if (!pRange || !pvarValue || !tt_mem_readable(pvarValue, sizeof(VARIANT))) return E_INVALIDARG;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        bool ok = c->is_valid_cookie(ec);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        LONG s = 0, e = 0;
+        if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+        return set_span_value_internal(s, e, pvarValue);
+    }
+    HRESULT WINAPI Clear(TfEditCookie ec, ITfRange_ *pRange) override
+    {
+        if (read_only_) return E_ACCESSDENIED_;
+        ContextImpl *c = lock_ctx();
+        if (!c) return E_FAIL;
+        bool ok = c->is_valid_cookie(ec);
+        c->Release();
+        if (!ok) return TF_E_NOLOCK_;
+        LONG s = 0, e = 0;
+        bool all = (pRange == nullptr);
+        if (!all && !range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+        std::vector<PropSpan> drop;
+        pthread_mutex_lock(&lock_);
+        if (all) {
+            drop.swap(spans_);
+        } else {
+            for (auto it = spans_.begin(); it != spans_.end(); ) {
+                if (!(it->end <= s || e <= it->start)) {
+                    drop.push_back(std::move(*it));
+                    it = spans_.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        pthread_mutex_unlock(&lock_);
+        drop.clear();
+        return S_OK;
+    }
+};
+
+class TrackPropertyImpl final : public tt::Com<TrackPropertyImpl, ITfReadOnlyProperty_> {
+    ContextImpl *ctx_;
+    std::vector<ComBox<ITfReadOnlyProperty_>> tracked_;
+public:
+    TrackPropertyImpl(ContextImpl *ctx, std::vector<ComBox<ITfReadOnlyProperty_>> tracked)
+        : ctx_(ctx), tracked_(std::move(tracked))
+    {
+        obj_inc();
+        if (ctx_) ctx_->AddRef();
+    }
+    ~TrackPropertyImpl()
+    {
+        tracked_.clear();
+        if (ctx_) ctx_->Release();
+        obj_dec();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfReadOnlyProperty_ });
+    }
+    HRESULT WINAPI GetType(GUID *pguid) override
+    {
+        if (!pguid || !tt_mem_writable(pguid, sizeof(GUID))) return E_INVALIDARG;
+        *pguid = GUID_NULL_;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumRanges(TfEditCookie ec, IEnumTfRanges_ **ppEnum, ITfRange_ *pTargetRange) override
+    {
+        (void)pTargetRange;
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        auto *e = new (std::nothrow) TfObjEnum<IEnumTfRanges_, ITfRange_, &IID_IEnumTfRanges_>({});
+        if (!e) return E_OUTOFMEMORY;
+        *ppEnum = e;
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(TfEditCookie ec, ITfRange_ *pRange, VARIANT *pvarValue) override
+    {
+        if (!pvarValue || !tt_mem_writable(pvarValue, sizeof(VARIANT))) return E_INVALIDARG;
+        tt_VariantInit(pvarValue);
+        if (!pRange) return E_INVALIDARG;
+        if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        if (tracked_.empty()) return S_FALSE;
+        typedef SAFEARRAY *(WINAPI *sacv_t)(VARTYPE, LONG, ULONG);
+        typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
+        typedef HRESULT (WINAPI *sad_t)(SAFEARRAY *);
+        auto psacv = (sacv_t)tt_builtin_lookup("oleaut32", "SafeArrayCreateVector");
+        auto psape = (sape_t)tt_builtin_lookup("oleaut32", "SafeArrayPutElement");
+        auto psad  = (sad_t)tt_builtin_lookup("oleaut32", "SafeArrayDestroy");
+        if (!psacv || !psape || !psad) return E_FAIL;
+        SAFEARRAY *sa = psacv(VT_VARIANT, 0, (ULONG)tracked_.size());
+        if (!sa) return E_OUTOFMEMORY;
+        for (ULONG i = 0; i < tracked_.size(); i++) {
+            VARIANT v; tt_VariantInit(&v);
+            if (tracked_[i] && tt_probe_com_iface(tracked_[i]->ptr, 6, true)) {
+                tt::AppCall app;
+                tracked_[i]->ptr->GetValue(ec, pRange, &v);
+            }
+            LONG idx = (LONG)i;
+            HRESULT hr = psape(sa, &idx, &v);
+            tt_VariantClear(&v);
+            if (hr < 0) { psad(sa); return hr; }
+        }
+        pvarValue->vt = (VARTYPE)(VT_ARRAY | VT_VARIANT);
+        pvarValue->parray = sa;
+        return S_OK;
+    }
+    HRESULT WINAPI GetContext(ITfContext_ **ppContext) override
+    {
+        if (!ppContext || !tt_mem_writable(ppContext, sizeof(void *))) return E_INVALIDARG;
+        *ppContext = nullptr;
+        if (!ctx_) return E_FAIL;
+        ctx_->AddRef();
+        *ppContext = ctx_;
+        return S_OK;
+    }
+};
+
+class RangeBackupImpl final : public tt::Com<RangeBackupImpl, ITfRangeBackup_> {
+    ContextImpl *ctx_;
+    ComBox<ITfRange_> orig_range_;
+    LONG start_;
+    LONG end_;
+    std::u16string text_;
+public:
+    RangeBackupImpl(ContextImpl *ctx, ComBox<ITfRange_> orig_range, LONG start, LONG end, std::u16string text)
+        : ctx_(ctx), orig_range_(std::move(orig_range)), start_(start), end_(end), text_(std::move(text))
+    {
+        obj_inc();
+        if (ctx_) ctx_->AddRef();
+    }
+    ~RangeBackupImpl()
+    {
+        orig_range_.reset();
+        if (ctx_) ctx_->Release();
+        obj_dec();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ITfRangeBackup_ });
+    }
+    HRESULT WINAPI Restore(TfEditCookie ec, ITfRange_ *pRange) override
+    {
+        if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+        ITfRange_ *target = pRange ? pRange : (orig_range_ ? orig_range_->ptr : nullptr);
+        if (!target || !tt_probe_com_iface(target, 5, true)) return E_INVALIDARG;
+        void *q = nullptr;
+        HRESULT qhr = E_NOINTERFACE;
+        {
+            tt::AppCall app;
+            qhr = target->QueryInterface(IID_ITfRangeACP_, &q);
+        }
+        if (qhr == S_OK && q) {
+            auto *ra = (ITfRangeACP_ *)q;
+            if (tt_probe_com_iface(ra, 27, true)) {
+                tt::AppCall app;
+                ra->SetExtent(start_, end_ >= start_ ? (end_ - start_) : 0);
+            }
+            com_safe_release(ra);
+        }
+        HRESULT hr = S_OK;
+        {
+            tt::AppCall app;
+            hr = target->SetText(ec, 0, (const WCHAR *)text_.c_str(), (LONG)text_.size());
+        }
+        return hr;
+    }
+};
+
+/* Shared property serialization helper (used by both ITextStoreACPServices and ITfContextOwnerServices). */
+static HRESULT context_serialize_property(ContextImpl *ctx, ITfProperty_ *pProp, ITfRange_ *pRange,
+                                          TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream)
+{
+    if (!pProp || !pRange || !pHdr || !pStream) return E_INVALIDARG;
+    if (!tt_mem_writable(pHdr, sizeof(TF_PERSISTENT_PROPERTY_HEADER_ACP_))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pProp, 6, true) || !tt_probe_com_iface(pRange, 4, true) ||
+        !tt_probe_com_iface(pStream, 5, true))
+        return E_INVALIDARG;
+    GUID gtype{};
+    {
+        tt::AppCall app;
+        HRESULT hr = pProp->GetType(&gtype);
+        if (hr < 0) return hr;
+    }
+    LONG s = 0, e = 0;
+    if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+    VARIANT val; tt_VariantInit(&val);
+    TfEditCookie ec = ctx ? ctx->current_active_cookie() : 0;
+    if (ec) {
+        tt::AppCall app;
+        pProp->GetValue(ec, pRange, &val);
+    }
+    std::vector<BYTE> wire;
+    uint16_t vt = (uint16_t)val.vt;
+    wire.push_back((BYTE)(vt & 0xFF));
+    wire.push_back((BYTE)(vt >> 8));
+    if (val.vt == VT_I4 || val.vt == VT_UI4 || val.vt == VT_ERROR) {
+        uint32_t u = (uint32_t)val.lVal;
+        for (int i = 0; i < 4; i++) wire.push_back((BYTE)((u >> (i * 8)) & 0xFF));
+    } else if (val.vt == VT_BOOL || val.vt == VT_I2 || val.vt == VT_UI2) {
+        uint16_t u = (uint16_t)val.iVal;
+        wire.push_back((BYTE)(u & 0xFF));
+        wire.push_back((BYTE)(u >> 8));
+    } else if (val.vt == VT_BSTR && val.bstrVal) {
+        UINT len = tt_SysStringLen(val.bstrVal);
+        uint32_t blen = len * 2u;
+        for (int i = 0; i < 4; i++) wire.push_back((BYTE)((blen >> (i * 8)) & 0xFF));
+        const BYTE *bp = (const BYTE *)val.bstrVal;
+        wire.insert(wire.end(), bp, bp + blen);
+    }
+    tt_VariantClear(&val);
+    ULONG written = 0;
+    HRESULT whr = S_OK;
+    {
+        tt::AppCall app;
+        whr = ((ISeqStream_ *)pStream)->Write(wire.data(), (ULONG)wire.size(), &written);
+    }
+    if (whr < 0) return whr;
+    pHdr->guidType = gtype;
+    pHdr->ichStart = s;
+    pHdr->cch = e >= s ? (e - s) : 0;
+    pHdr->cb = written;
+    pHdr->dwPrivate = 0;
+    pHdr->clsidTIP = GUID_NULL_;
+    return S_OK;
+}
+
+static HRESULT context_unserialize_property(ContextImpl *ctx, ITfProperty_ *pProp,
+                                            const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr,
+                                            void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader)
+{
+    if (!pProp || !pHdr || (!pStream && !pLoader)) return E_INVALIDARG;
+    if (!tt_mem_readable(pHdr, sizeof(TF_PERSISTENT_PROPERTY_HEADER_ACP_))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(pProp, 10, true)) return E_INVALIDARG;
+    TF_PERSISTENT_PROPERTY_HEADER_ACP_ hdr = *pHdr;
+    if (hdr.ichStart < 0 || hdr.cch < 0 || hdr.cb > (1u << 20)) return E_INVALIDARG;
+    LONG end = 0;
+    if (__builtin_add_overflow(hdr.ichStart, hdr.cch, &end)) return E_INVALIDARG;
+
+    ISeqStream_ *stm = (ISeqStream_ *)pStream;
+    bool owned_stm = false;
+    if (!stm && pLoader) {
+        if (!tt_probe_com_iface(pLoader, 4, true)) return E_INVALIDARG;
+        void *loaded = nullptr;
+        HRESULT lhr = E_FAIL;
+        {
+            tt::AppCall app;
+            lhr = pLoader->LoadProperty(&hdr, &loaded);
+        }
+        if (lhr < 0 || !loaded) return lhr < 0 ? lhr : E_FAIL;
+        stm = (ISeqStream_ *)loaded;
+        owned_stm = true;
+    }
+    if (!tt_probe_com_iface(stm, 5, true)) {
+        if (owned_stm) com_safe_release(stm);
+        return E_INVALIDARG;
+    }
+    std::vector<BYTE> wire(hdr.cb);
+    ULONG got = 0;
+    HRESULT rhr = S_OK;
+    if (hdr.cb > 0) {
+        tt::AppCall app;
+        rhr = stm->Read(wire.data(), hdr.cb, &got);
+    }
+    if (owned_stm) com_safe_release(stm);
+    if (rhr < 0) return rhr;
+    if (got < 2) return S_OK;
+
+    VARIANT val; tt_VariantInit(&val);
+    uint16_t vt = (uint16_t)wire[0] | ((uint16_t)wire[1] << 8);
+    if ((vt == VT_I4 || vt == VT_UI4 || vt == VT_ERROR) && got >= 6) {
+        val.vt = vt;
+        uint32_t u = (uint32_t)wire[2] | ((uint32_t)wire[3] << 8) | ((uint32_t)wire[4] << 16) | ((uint32_t)wire[5] << 24);
+        val.lVal = (LONG)u;
+    } else if ((vt == VT_BOOL || vt == VT_I2 || vt == VT_UI2) && got >= 4) {
+        val.vt = vt;
+        val.iVal = (SHORT)((uint16_t)wire[2] | ((uint16_t)wire[3] << 8));
+    } else if (vt == VT_BSTR && got >= 6) {
+        uint32_t blen = (uint32_t)wire[2] | ((uint32_t)wire[3] << 8) | ((uint32_t)wire[4] << 16) | ((uint32_t)wire[5] << 24);
+        if (blen <= got - 6 && (blen & 1u) == 0) {
+            val.vt = VT_BSTR;
+            val.bstrVal = tt_SysAllocStringLen((const WCHAR *)(wire.data() + 6), blen / 2u);
+        }
+    }
+    TfEditCookie ec = ctx ? ctx->current_active_cookie() : 0;
+    if (val.vt != VT_EMPTY && ctx && ec) {
+        auto *r = new (std::nothrow) RangeImpl(ctx, hdr.ichStart, end);
+        if (r) {
+            tt::AppCall app;
+            pProp->SetValue(ec, r, &val);
+            r->Release();
+        }
+    }
+    tt_VariantClear(&val);
+    return S_OK;
+}
+
 ContextImpl::~ContextImpl()
 {
     ComBox<ITfEditSession_> drop_pending;
+    std::vector<CompositionImpl *> drop_comps;
+    std::vector<PropertyImpl *> drop_props;
     pthread_mutex_lock(&lock_);
     drop_pending = std::move(pending_session_);
     pending_tid_ = 0;
+    drop_comps.swap(compositions_);
+    for (auto &kv : props_) drop_props.push_back(kv.second);
+    props_.clear();
+    for (auto &kv : app_props_) drop_props.push_back(kv.second);
+    app_props_.clear();
     pthread_mutex_unlock(&lock_);
+    for (auto *c : drop_comps) c->detach_ctx();
+    for (auto *p : drop_props) p->detach_ctx();
     drop_pending.reset();
 
     unadvise_text_store(false);
@@ -3592,6 +4522,279 @@ ContextImpl::~ContextImpl()
     obj_dec();
 }
 
+void ContextImpl::unregister_composition(CompositionImpl *c)
+{
+    pthread_mutex_lock(&lock_);
+    compositions_.erase(std::remove(compositions_.begin(), compositions_.end(), c), compositions_.end());
+    pthread_mutex_unlock(&lock_);
+}
+
+void ContextImpl::unregister_property(PropertyImpl *p, bool app_prop, const GUID &g)
+{
+    pthread_mutex_lock(&lock_);
+    auto &m = app_prop ? app_props_ : props_;
+    auto it = m.find(g);
+    if (it != m.end() && it->second == p) m.erase(it);
+    pthread_mutex_unlock(&lock_);
+}
+
+HRESULT WINAPI ContextImpl::ContextCompositionTearOff::StartComposition(
+    TfEditCookie ecWrite, ITfRange_ *pCompositionRange, ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition)
+{
+    if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
+    *ppComposition = nullptr;
+    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
+    if (!pCompositionRange) return E_INVALIDARG;
+    LONG s = 0, e = 0;
+    if (!range_get_acp_bounds(pCompositionRange, &s, &e)) return E_INVALIDARG;
+    ComBox<ITfCompositionSink_> sink_box;
+    if (pSink) {
+        sink_box = retain_com(pSink, 4);
+        if (!sink_box) return E_INVALIDARG;
+    }
+    auto *comp = new (std::nothrow) CompositionImpl(o_, s, e, GUID_NULL_, std::move(sink_box));
+    if (!comp) return E_OUTOFMEMORY;
+    pthread_mutex_lock(&o_->lock_);
+    o_->compositions_.push_back(comp);
+    pthread_mutex_unlock(&o_->lock_);
+    *ppComposition = comp;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::ContextCompositionTearOff::EnumCompositions(IEnumITfCompositionView_ **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+    *ppEnum = nullptr;
+    std::vector<CompositionImpl *> alive;
+    pthread_mutex_lock(&o_->lock_);
+    for (auto *c : o_->compositions_) {
+        if (c && c->try_addref()) alive.push_back(c);
+    }
+    pthread_mutex_unlock(&o_->lock_);
+    std::vector<ITfCompositionView_ *> views;
+    views.reserve(alive.size());
+    for (auto *c : alive) views.push_back(c->view_iface());
+    auto *e = new (std::nothrow) TfObjEnum<IEnumITfCompositionView_, ITfCompositionView_, &IID_IEnumITfCompositionView_>(views);
+    for (auto *c : alive) c->Release();
+    if (!e) return E_OUTOFMEMORY;
+    *ppEnum = e;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::ContextCompositionTearOff::FindComposition(
+    TfEditCookie ecRead, ITfRange_ *pTestRange, IEnumITfCompositionView_ **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+    *ppEnum = nullptr;
+    if (!pTestRange) return EnumCompositions(ppEnum);
+    (void)ecRead;
+    LONG s = 0, e = 0;
+    if (!range_get_acp_bounds(pTestRange, &s, &e)) return E_INVALIDARG;
+    std::vector<CompositionImpl *> alive;
+    pthread_mutex_lock(&o_->lock_);
+    for (auto *c : o_->compositions_) {
+        if (c && c->overlaps(s, e) && c->try_addref()) alive.push_back(c);
+    }
+    pthread_mutex_unlock(&o_->lock_);
+    std::vector<ITfCompositionView_ *> views;
+    views.reserve(alive.size());
+    for (auto *c : alive) views.push_back(c->view_iface());
+    auto *en = new (std::nothrow) TfObjEnum<IEnumITfCompositionView_, ITfCompositionView_, &IID_IEnumITfCompositionView_>(views);
+    for (auto *c : alive) c->Release();
+    if (!en) return E_OUTOFMEMORY;
+    *ppEnum = en;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TakeOwnership(
+    TfEditCookie ecWrite, ITfCompositionView_ *pComposition, ITfCompositionSink_ *pSink, ITfComposition_ **ppComposition)
+{
+    if (!ppComposition || !tt_mem_writable(ppComposition, sizeof(void *))) return E_INVALIDARG;
+    *ppComposition = nullptr;
+    if (!o_->is_valid_cookie(ecWrite)) return TF_E_NOLOCK_;
+    if (!pComposition || !tt_probe_com_iface(pComposition, 5, true)) return E_INVALIDARG;
+    ComBox<ITfCompositionSink_> sink_box;
+    if (pSink) {
+        sink_box = retain_com(pSink, 4);
+        if (!sink_box) return E_INVALIDARG;
+    }
+    CompositionImpl *found = nullptr;
+    pthread_mutex_lock(&o_->lock_);
+    for (auto *c : o_->compositions_) {
+        if (c && c->view_iface() == pComposition && c->try_addref()) {
+            found = c;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&o_->lock_);
+    if (!found) return E_INVALIDARG;
+    found->swap_sink(ecWrite, std::move(sink_box));
+    *ppComposition = found;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::ContextCompositionTearOff::TerminateComposition(ITfCompositionView_ *pComposition)
+{
+    std::vector<CompositionImpl *> targets;
+    TfEditCookie ec = o_->current_active_cookie();
+    pthread_mutex_lock(&o_->lock_);
+    for (auto *c : o_->compositions_) {
+        if (c && (!pComposition || c->view_iface() == pComposition) && c->try_addref())
+            targets.push_back(c);
+    }
+    pthread_mutex_unlock(&o_->lock_);
+    for (auto *c : targets) {
+        c->terminate_now(ec);
+        c->Release();
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::ContextOwnerServicesTearOff::Serialize(
+    ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream)
+{
+    return context_serialize_property(o_, pProp, pRange, pHdr, pStream);
+}
+
+HRESULT WINAPI ContextImpl::ContextOwnerServicesTearOff::Unserialize(
+    ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader)
+{
+    return context_unserialize_property(o_, pProp, pHdr, pStream, pLoader);
+}
+
+HRESULT WINAPI ContextImpl::GetProperty(const GUID &guidProp, ITfProperty_ **ppProp)
+{
+    if (!ppProp || !tt_mem_writable(ppProp, sizeof(void *))) return E_INVALIDARG;
+    *ppProp = nullptr;
+    GUID g{};
+    if (!SinkTable::read_refguid(guidProp, &g)) return E_INVALIDARG;
+    PropertyImpl *found = nullptr;
+    pthread_mutex_lock(&lock_);
+    auto it = props_.find(g);
+    if (it != props_.end() && it->second->try_addref()) found = it->second;
+    pthread_mutex_unlock(&lock_);
+    if (found) { *ppProp = found; return S_OK; }
+    auto *cand = new (std::nothrow) PropertyImpl(this, g, false);
+    if (!cand) return E_OUTOFMEMORY;
+    pthread_mutex_lock(&lock_);
+    auto it2 = props_.find(g);
+    if (it2 != props_.end() && it2->second->try_addref()) {
+        found = it2->second;
+    } else {
+        props_[g] = cand;
+        found = cand;
+    }
+    pthread_mutex_unlock(&lock_);
+    if (found != cand) {
+        cand->detach_ctx();
+        cand->Release();
+    }
+    *ppProp = found;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::GetAppProperty(const GUID &guidProp, ITfReadOnlyProperty_ **ppProp)
+{
+    if (!ppProp || !tt_mem_writable(ppProp, sizeof(void *))) return E_INVALIDARG;
+    *ppProp = nullptr;
+    GUID g{};
+    if (!SinkTable::read_refguid(guidProp, &g)) return E_INVALIDARG;
+    PropertyImpl *found = nullptr;
+    pthread_mutex_lock(&lock_);
+    auto it = app_props_.find(g);
+    if (it != app_props_.end() && it->second->try_addref()) found = it->second;
+    pthread_mutex_unlock(&lock_);
+    if (found) { *ppProp = found; return S_OK; }
+    auto *cand = new (std::nothrow) PropertyImpl(this, g, true);
+    if (!cand) return E_OUTOFMEMORY;
+    pthread_mutex_lock(&lock_);
+    auto it2 = app_props_.find(g);
+    if (it2 != app_props_.end() && it2->second->try_addref()) {
+        found = it2->second;
+    } else {
+        app_props_[g] = cand;
+        found = cand;
+    }
+    pthread_mutex_unlock(&lock_);
+    if (found != cand) {
+        cand->detach_ctx();
+        cand->Release();
+    }
+    *ppProp = found;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::TrackProperties(
+    const GUID **prgProp, ULONG cProp, const GUID **prgAppProp, ULONG cAppProp, ITfReadOnlyProperty_ **ppProperty)
+{
+    if (!ppProperty || !tt_mem_writable(ppProperty, sizeof(void *))) return E_INVALIDARG;
+    *ppProperty = nullptr;
+    if (cProp > 256 || cAppProp > 256) return E_INVALIDARG;
+    if (cProp > 0 && (!prgProp || !tt_probe_read_array(prgProp, cProp, sizeof(const GUID *)))) return E_INVALIDARG;
+    if (cAppProp > 0 && (!prgAppProp || !tt_probe_read_array(prgAppProp, cAppProp, sizeof(const GUID *)))) return E_INVALIDARG;
+    std::vector<ComBox<ITfReadOnlyProperty_>> tracked;
+    for (ULONG i = 0; i < cProp; i++) {
+        const GUID *gp = prgProp[i];
+        if (!gp || !tt_mem_readable(gp, sizeof(GUID))) return E_INVALIDARG;
+        ITfProperty_ *p = nullptr;
+        HRESULT hr = GetProperty(*gp, &p);
+        if (hr < 0) return hr;
+        tracked.push_back(adopt_com<ITfReadOnlyProperty_>(p));
+    }
+    for (ULONG i = 0; i < cAppProp; i++) {
+        const GUID *gp = prgAppProp[i];
+        if (!gp || !tt_mem_readable(gp, sizeof(GUID))) return E_INVALIDARG;
+        ITfReadOnlyProperty_ *p = nullptr;
+        HRESULT hr = GetAppProperty(*gp, &p);
+        if (hr < 0) return hr;
+        tracked.push_back(adopt_com<ITfReadOnlyProperty_>(p));
+    }
+    auto *tp = new (std::nothrow) TrackPropertyImpl(this, std::move(tracked));
+    if (!tp) return E_OUTOFMEMORY;
+    *ppProperty = tp;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::EnumProperties(IEnumTfProperties_ **ppEnum)
+{
+    if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+    *ppEnum = nullptr;
+    std::vector<ITfProperty_ *> alive;
+    pthread_mutex_lock(&lock_);
+    for (auto &kv : props_) {
+        if (kv.second && kv.second->try_addref()) alive.push_back(kv.second);
+    }
+    pthread_mutex_unlock(&lock_);
+    auto *e = new (std::nothrow) TfObjEnum<IEnumTfProperties_, ITfProperty_, &IID_IEnumTfProperties_>(alive);
+    for (auto *p : alive) p->Release();
+    if (!e) return E_OUTOFMEMORY;
+    *ppEnum = e;
+    return S_OK;
+}
+
+HRESULT WINAPI ContextImpl::CreateRangeBackup(TfEditCookie ec, ITfRange_ *pRange, ITfRangeBackup_ **ppBackup)
+{
+    if (!ppBackup || !tt_mem_writable(ppBackup, sizeof(void *))) return E_INVALIDARG;
+    *ppBackup = nullptr;
+    if (!is_valid_cookie(ec)) return TF_E_NOLOCK_;
+    if (!pRange || !tt_probe_com_iface(pRange, 5, true)) return E_INVALIDARG;
+    LONG s = 0, e = 0;
+    if (!range_get_acp_bounds(pRange, &s, &e)) return E_INVALIDARG;
+    WCHAR buf[256] = {};
+    ULONG got = 0;
+    {
+        tt::AppCall app;
+        pRange->GetText(ec, 0, buf, 255, &got);
+    }
+    if (got > 255) got = 255;
+    std::u16string txt((const char16_t *)buf, got);
+    ComBox<ITfRange_> rbox = retain_com(pRange, 5);
+    auto *bk = new (std::nothrow) RangeBackupImpl(this, std::move(rbox), s, e, std::move(txt));
+    if (!bk) return E_OUTOFMEMORY;
+    *ppBackup = bk;
+    return S_OK;
+}
+
 /* Deferred RangeImpl / AcpSinkImpl / ContextImpl / DocumentMgrImpl methods */
 RangeImpl::RangeImpl(ContextImpl *ctx, LONG start, LONG end)
     : ctx_(ctx), start_(start), end_(end)
@@ -3603,6 +4806,43 @@ RangeImpl::~RangeImpl()
 {
     if (ctx_) ctx_->Release();
     obj_dec();
+}
+HRESULT WINAPI RangeImpl::GetFormattedText(TfEditCookie ec, void **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+    *pp = nullptr;
+    if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+    ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
+    if (!acp || !tt_probe_com_iface(acp->ptr, 13, true)) return TF_E_NOOBJECT_;
+    tt::AppCall app;
+    return acp->ptr->GetFormattedText(start_, end_, pp);
+}
+HRESULT WINAPI RangeImpl::GetEmbedded(TfEditCookie ec, const GUID &rguidService, const GUID &riid, IUnknown **pp)
+{
+    if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_INVALIDARG;
+    *pp = nullptr;
+    GUID svc{}, iid{};
+    if (!SinkTable::read_refguid(rguidService, &svc) || !SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
+    if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+    ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
+    if (!acp || !tt_probe_com_iface(acp->ptr, 14, true)) return TF_E_NOOBJECT_;
+    tt::AppCall app;
+    return acp->ptr->GetEmbedded(start_, svc, iid, pp);
+}
+HRESULT WINAPI RangeImpl::InsertEmbedded(TfEditCookie ec, DWORD dwFlags, void *pDataObject)
+{
+    if (!ctx_ || !ctx_->is_valid_cookie(ec)) return TF_E_NOLOCK_;
+    if (!pDataObject || !tt_probe_com_iface(pDataObject, 3, true)) return E_INVALIDARG;
+    ComBox<ITextStoreACP_> acp = ctx_->retain_text_store();
+    if (!acp || !tt_probe_com_iface(acp->ptr, 16, true)) return E_FAIL;
+    TS_TEXTCHANGE_ tc{};
+    HRESULT hr = E_FAIL;
+    {
+        tt::AppCall app;
+        hr = acp->ptr->InsertEmbedded(dwFlags, start_, end_, pDataObject, &tc);
+    }
+    if (hr >= 0) end_ = tc.acpNewEnd;
+    return hr;
 }
 HRESULT WINAPI RangeImpl::GetContext(ITfContext_ **ppContext)
 {
@@ -3620,6 +4860,22 @@ ContextImpl *AcpSinkImpl::lock_ctx()
     ContextImpl *c = (ctx_ && ctx_->try_addref()) ? ctx_ : nullptr;
     pthread_mutex_unlock(&lock_);
     return c;
+}
+HRESULT WINAPI AcpSinkImpl::ServicesTearOff::Serialize(
+    ITfProperty_ *pProp, ITfRange_ *pRange, TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream)
+{
+    ContextImpl *c = o_->lock_ctx();
+    HRESULT hr = context_serialize_property(c, pProp, pRange, pHdr, pStream);
+    if (c) c->Release();
+    return hr;
+}
+HRESULT WINAPI AcpSinkImpl::ServicesTearOff::Unserialize(
+    ITfProperty_ *pProp, const TF_PERSISTENT_PROPERTY_HEADER_ACP_ *pHdr, void *pStream, ITfPersistentPropertyLoaderACP_ *pLoader)
+{
+    ContextImpl *c = o_->lock_ctx();
+    HRESULT hr = context_unserialize_property(c, pProp, pHdr, pStream, pLoader);
+    if (c) c->Release();
+    return hr;
 }
 HRESULT WINAPI AcpSinkImpl::ServicesTearOff::CreateRange(LONG acpStart, LONG acpEnd, ITfRangeACP_ **ppRange)
 {
@@ -5021,10 +6277,20 @@ public:
 
     HRESULT WINAPI GetThreadMarshalInterface(DWORD dwThreadId, DWORD dwType, const GUID &riid, IUnknown **ppunk) override
     {
-        (void)dwThreadId; (void)dwType; (void)riid;
+        (void)dwThreadId;
         if (!ppunk || !tt_mem_writable(ppunk, sizeof(void *))) return E_INVALIDARG;
         *ppunk = nullptr;
-        return E_NOTIMPL;
+        GUID iid{};
+        if (!SinkTable::read_refguid(riid, &iid)) return E_INVALIDARG;
+        if (dwType != 0) return E_INVALIDARG;
+        if (iid == IID_ITfThreadMgr_ || iid == IID_ITfThreadMgrEx_) {
+            return get_or_create_thread_mgr(true, iid, (void **)ppunk);
+        }
+        LangBarItemMgrImpl *m = new (std::nothrow) LangBarItemMgrImpl();
+        if (!m) return E_OUTOFMEMORY;
+        HRESULT hr = m->QueryInterface(iid, (void **)ppunk);
+        m->Release();
+        return hr;
     }
 
     HRESULT WINAPI GetThreadLangBarItemMgr(DWORD dwThreadId, ITfLangBarItemMgr_ **pplbie, DWORD *pdwThreadid) override

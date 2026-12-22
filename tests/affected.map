@@ -8352,3 +8352,9 @@ src/user32_display.cpp         ^(test_p2_i386_urlmon_shell_1440|user32sizes|disp
 tests/test_p2_i386_urlmon_shell_1440.c ^test_p2_i386_urlmon_shell_1440\b
 src/util/wow64_mirror.h        ^(test_p2_i386_peb64_sibs_1440|process|ntdll)\b
 tests/test_p2_i386_peb64_sibs_1440.c ^test_p2_i386_peb64_sibs_1440\b
+src/p123_com_classes.cpp       ^(p2_com_notimpl_w2_1440|p123_com_classes_489)\b
+src/msxml.cpp                  ^(p2_com_notimpl_w2_1440|msxml)\b
+src/wbemdisp.cpp               ^(p2_com_notimpl_w2_1440|wmi)\b
+src/msctf.cpp                  ^(p2_com_notimpl_w2_1440|msctf_scard)\b
+src/dbgeng.cpp                 ^p2_com_notimpl_w2_1440\b
+tests/test_p2_com_notimpl_w2_1440.c ^p2_com_notimpl_w2_1440\b

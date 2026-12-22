@@ -17,6 +17,7 @@
 #include "titania.h"
 #include "fingerprint.h"
 #include "com.h"
+#include "util/guest_probe.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
@@ -131,6 +132,9 @@ struct DebugClientObj {
     ULONG symbol_options = 0;
     ULONG output_mask = 0x3FF;
     ULONG output_width = 80;
+    ULONG code_level = 1; /* DEBUG_LEVEL_ASSEMBLY */
+    ULONG radix = 16;
+    std::string output_prefix;
     std::string sym_path;
     std::string img_path;
     std::string src_path;
@@ -158,14 +162,18 @@ static void com_release(IUnknown_Obj *&p)
     if (p) {
         IUnknown_Obj *t = p;
         p = nullptr;
-        if (tt_mem_readable(t, sizeof *t) && t->lpVtbl && tt_mem_readable(t->lpVtbl, sizeof *t->lpVtbl) && t->lpVtbl->Release)
+        if (tt_probe_com_iface(t, 3, true)) {
+            tt::AppCall app;
             t->lpVtbl->Release(t);
+        }
     }
 }
 static void com_addref(IUnknown_Obj *p)
 {
-    if (p && tt_mem_readable(p, sizeof *p) && p->lpVtbl && tt_mem_readable(p->lpVtbl, sizeof *p->lpVtbl) && p->lpVtbl->AddRef)
+    if (p && tt_probe_com_iface(p, 3, true)) {
+        tt::AppCall app;
         p->lpVtbl->AddRef(p);
+    }
 }
 
 /* ABI-exact E_NOTIMPL thunks for i386 (__stdcall stack cleanup) and x64 (ms_abi) */
@@ -590,6 +598,76 @@ static WINAPI HRESULT dc_SetOutputWidth(void *s, ULONG cols)
     o->output_width = cols;
     return S_OK;
 }
+static WINAPI HRESULT dc_GetOtherOutputMask(void *s, void *client, ULONG *mask)
+{
+    (void)s;
+    if (!mask || !tt_mem_writable(mask, sizeof *mask)) return E_INVALIDARG;
+    if (!client || !tt_probe_com_iface(client, 36, true)) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *get_mask_t)(void *, ULONG *);
+    auto *vtbl = *(const void *const **)client;
+    auto fn = (get_mask_t)vtbl[35];
+    tt::AppCall app;
+    return fn(client, mask);
+}
+static WINAPI HRESULT dc_SetOtherOutputMask(void *s, void *client, ULONG mask)
+{
+    (void)s;
+    if (!client || !tt_probe_com_iface(client, 37, true)) return E_INVALIDARG;
+    typedef HRESULT (WINAPI *set_mask_t)(void *, ULONG);
+    auto *vtbl = *(const void *const **)client;
+    auto fn = (set_mask_t)vtbl[36];
+    tt::AppCall app;
+    return fn(client, mask);
+}
+static WINAPI HRESULT dc_GetOutputLinePrefix(void *s, char *buf, ULONG sz, ULONG *need)
+{
+    DebugClientObj *o = from_client(s);
+    std::string p;
+    { tt::ScopedLock l(o->lock); p = o->output_prefix; }
+    return copy_ansi_out(p, buf, sz, need);
+}
+static WINAPI HRESULT dc_SetOutputLinePrefix(void *s, const char *p)
+{
+    size_t n = 0;
+    if (p && !tt_safe_strnlen(p, 1, 4096, &n)) return E_INVALIDARG;
+    DebugClientObj *o = from_client(s);
+    tt::ScopedLock l(o->lock);
+    o->output_prefix = p ? std::string(p, n) : std::string();
+    return S_OK;
+}
+static WINAPI HRESULT dc_GetOutputLinePrefixWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
+{
+    DebugClientObj *o = from_client(s);
+    std::string p;
+    { tt::ScopedLock l(o->lock); p = o->output_prefix; }
+    return copy_wide_out(p, buf, sz, need);
+}
+static WINAPI HRESULT dc_SetOutputLinePrefixWide(void *s, const WCHAR *p)
+{
+    std::string s8;
+    if (p) {
+        size_t wn = 0;
+        if (!tt_safe_wcsnlen(p, 4096, &wn)) return E_INVALIDARG;
+        char *u8 = tt_w2u(p, (int)wn);
+        if (!u8) return E_OUTOFMEMORY;
+        s8 = u8;
+        free(u8);
+    }
+    DebugClientObj *o = from_client(s);
+    tt::ScopedLock l(o->lock);
+    o->output_prefix = std::move(s8);
+    return S_OK;
+}
+static WINAPI HRESULT dc_GetIdentity(void *s, char *buf, ULONG sz, ULONG *need)
+{
+    (void)s;
+    return copy_ansi_out("Local client", buf, sz, need);
+}
+static WINAPI HRESULT dc_GetIdentityWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
+{
+    (void)s;
+    return copy_wide_out("Local client", buf, sz, need);
+}
 static WINAPI HRESULT dc_GetEventCallbacks(void *s, void **cb)
 {
     if (!cb || !tt_mem_writable(cb, sizeof *cb)) return E_POINTER;
@@ -672,8 +750,8 @@ static const void *const g_client_vtbl[97] = {
     (void *)ni_1, (void *)dc_DetachProcesses, (void *)dc_EndSession, (void *)ni_2,
     (void *)ni_2, (void *)ni_2, (void *)dc_CreateClient, (void *)dc_GetInputCallbacks,
     (void *)dc_SetInputCallbacks, (void *)dc_GetOutputCallbacks, (void *)dc_SetOutputCallbacks, (void *)dc_GetOutputMask,
-    (void *)dc_SetOutputMask, (void *)ni_3, (void *)ni_3, (void *)dc_GetOutputWidth,
-    (void *)dc_SetOutputWidth, (void *)ni_4, (void *)ni_2, (void *)ni_4,
+    (void *)dc_SetOutputMask, (void *)dc_GetOtherOutputMask, (void *)dc_SetOtherOutputMask, (void *)dc_GetOutputWidth,
+    (void *)dc_SetOutputWidth, (void *)dc_GetOutputLinePrefix, (void *)dc_SetOutputLinePrefix, (void *)dc_GetIdentity,
     (void *)ni_4, (void *)dc_GetEventCallbacks, (void *)dc_SetEventCallbacks, (void *)dc_FlushCallbacks,
     (void *)ni_5, (void *)ni_3, (void *)ni_3, (void *)ni_2,
     (void *)dc_IsKernelDebuggerEnabled, (void *)ni_1, (void *)dc_DetachProcesses, (void *)dc_DetachProcesses,
@@ -681,8 +759,8 @@ static const void *const g_client_vtbl[97] = {
     (void *)ni_4, (void *)ni_7, (void *)ni_5, (void *)ni_2,
     (void *)ni_7, (void *)ni_7, (void *)ni_3, (void *)ni_4,
     (void *)ni_2, (void *)ni_4, (void *)ni_3, (void *)ni_2,
-    (void *)ni_4, (void *)dc_GetOutputCallbacksWide, (void *)dc_SetOutputCallbacksWide, (void *)ni_4,
-    (void *)ni_2, (void *)ni_4, (void *)ni_4, (void *)dc_GetEventCallbacksWide,
+    (void *)ni_4, (void *)dc_GetOutputCallbacksWide, (void *)dc_SetOutputCallbacksWide, (void *)dc_GetOutputLinePrefixWide,
+    (void *)dc_SetOutputLinePrefixWide, (void *)dc_GetIdentityWide, (void *)ni_4, (void *)dc_GetEventCallbacksWide,
     (void *)dc_SetEventCallbacksWide, (void *)ni_8, (void *)ni_8, (void *)ni_10,
     (void *)ni_10, (void *)ni_3, (void *)ni_3, (void *)ni_3,
     (void *)ni_2, (void *)ni_2, (void *)ni_3, (void *)ni_4,
@@ -746,10 +824,73 @@ static WINAPI HRESULT ds_ReadPointersVirtual(void *s, ULONG count, uint64_t offs
     return S_OK;
 }
 
+static WINAPI HRESULT ds_SearchVirtual(void *s, uint64_t offset, uint64_t length, void *pattern, ULONG pat_sz, ULONG gran, uint64_t *match_out)
+{
+    if (!match_out || !tt_mem_writable(match_out, sizeof *match_out)) return E_INVALIDARG;
+    if (!pattern || !pat_sz || pat_sz > 65536 || !tt_mem_readable(pattern, pat_sz)) return E_INVALIDARG;
+    if (!gran) return E_INVALIDARG;
+    std::vector<BYTE> pat(pat_sz);
+    memcpy(pat.data(), pattern, pat_sz);
+    DebugClientObj *o = from_dataspaces(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    if (length < pat_sz) return E_FAIL;
+    constexpr size_t CHUNK = 65536;
+    std::vector<BYTE> buf(CHUNK + pat_sz);
+    uint64_t pos = 0;
+    while (pos <= length - pat_sz) {
+        size_t to_read = (size_t)std::min<uint64_t>(CHUNK + pat_sz - 1, length - pos);
+        uint64_t addr = 0;
+        size_t got = 0;
+        if (!tt::checked_add(offset, pos, &addr)) break;
+        if (!read_target_mem(o, addr, buf.data(), to_read, &got) || got < pat_sz) {
+            uint64_t step = 4096 - (addr & 4095);
+            if (step < gran) step = gran;
+            uint64_t rem = step % gran;
+            if (rem) step += gran - rem;
+            if (!tt::checked_add(pos, step, &pos)) break;
+            continue;
+        }
+        size_t limit = got - pat_sz;
+        for (size_t i = 0; i <= limit; i += gran) {
+            if (memcmp(buf.data() + i, pat.data(), pat_sz) == 0) {
+                *match_out = addr + i;
+                return S_OK;
+            }
+        }
+        uint64_t adv = (limit / gran + 1) * (uint64_t)gran;
+        if (!adv || !tt::checked_add(pos, adv, &pos)) break;
+    }
+    return E_FAIL;
+}
+
+static WINAPI HRESULT ds_WritePointersVirtual(void *s, ULONG count, uint64_t offset, uint64_t *ptrs)
+{
+    if (!count) return S_OK;
+    if (!ptrs || count > ((~(size_t)0) / 8) || !tt_mem_readable(ptrs, (size_t)count * 8)) return E_INVALIDARG;
+    DebugClientObj *o = from_dataspaces(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    typedef BOOL (WINAPI *wpm_t)(HANDLE, void *, const void *, SIZE_T, SIZE_T *);
+    auto fn = (wpm_t)tt_builtin_lookup("kernel32", "WriteProcessMemory");
+    HANDLE h = o->self_target ? (HANDLE)(LONG_PTR)-1 : o->proc_handle;
+    if (!fn || !h) return E_FAIL;
+    size_t psize = o->target_64bit ? 8 : 4;
+    for (ULONG i = 0; i < count; i++) {
+        uint64_t addr = 0, val = ptrs[i];
+        SIZE_T wr = 0;
+        if (!tt::checked_add(offset, (uint64_t)i * (uint64_t)psize, &addr) || addr > (uint64_t)(uintptr_t)-1)
+            return hr_from_win32(ERROR_PARTIAL_COPY_);
+        if (!fn(h, (void *)(uintptr_t)addr, &val, psize, &wr) || wr != psize)
+            return hr_from_win32(tt_get_last_error());
+    }
+    return S_OK;
+}
+
 static const void *const g_dataspaces_vtbl[23] = {
     (void *)ds_QI, (void *)ds_AddRef, (void *)ds_Release, (void *)ds_ReadVirtual,
-    (void *)ds_WriteVirtual, (void *)ni_9, (void *)ds_ReadVirtual, (void *)ds_WriteVirtual,
-    (void *)ds_ReadPointersVirtual, (void *)ni_5, (void *)ni_6, (void *)ni_6,
+    (void *)ds_WriteVirtual, (void *)ds_SearchVirtual, (void *)ds_ReadVirtual, (void *)ds_WriteVirtual,
+    (void *)ds_ReadPointersVirtual, (void *)ds_WritePointersVirtual, (void *)ni_6, (void *)ni_6,
     (void *)ni_7, (void *)ni_7, (void *)ni_9, (void *)ni_9,
     (void *)ni_3, (void *)ni_4, (void *)ni_8, (void *)ni_8,
     (void *)ni_1, (void *)ni_5, (void *)ni_6,
@@ -997,7 +1138,7 @@ static WINAPI HRESULT sym_GetModuleVersionInformation(void *s, ULONG index, uint
     auto pgvsz = (gvsz_t)tt_builtin_lookup("version", "GetFileVersionInfoSizeA");
     auto pgvi  = (gvi_t)tt_builtin_lookup("version", "GetFileVersionInfoA");
     auto pvqv  = (vqv_t)tt_builtin_lookup("version", "VerQueryValueA");
-    if (!pgvsz || !pgvi || !pvqv) return E_NOTIMPL;
+    if (!pgvsz || !pgvi || !pvqv) return E_FAIL;
     DWORD dummy = 0;
     DWORD sz = pgvsz(path.c_str(), &dummy);
     if (!sz) return hr_from_win32(tt_get_last_error());
@@ -1060,8 +1201,142 @@ static WINAPI HRESULT sym_AppendImagePath(void *s, const char *p)
 }
 static WINAPI HRESULT sym_GetSymbolPathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
 { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); return copy_wide_out(o->sym_path, buf, sz, need); }
+static WINAPI HRESULT sym_SetSymbolPathWide(void *s, const WCHAR *p)
+{
+    std::string s8;
+    if (p) {
+        size_t wn = 0;
+        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+        char *u8 = tt_w2u(p, (int)wn);
+        if (!u8) return E_OUTOFMEMORY;
+        s8 = u8; free(u8);
+    }
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->sym_path = std::move(s8); return S_OK;
+}
+static WINAPI HRESULT sym_AppendSymbolPathWide(void *s, const WCHAR *p)
+{
+    size_t wn = 0;
+    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+    char *u8 = tt_w2u(p, (int)wn);
+    if (!u8) return E_OUTOFMEMORY;
+    std::string add(u8); free(u8);
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
+    if (!o->sym_path.empty() && !add.empty()) o->sym_path.push_back(';');
+    o->sym_path.append(add);
+    return S_OK;
+}
 static WINAPI HRESULT sym_GetImagePathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
 { DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); return copy_wide_out(o->img_path, buf, sz, need); }
+static WINAPI HRESULT sym_SetImagePathWide(void *s, const WCHAR *p)
+{
+    std::string s8;
+    if (p) {
+        size_t wn = 0;
+        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+        char *u8 = tt_w2u(p, (int)wn);
+        if (!u8) return E_OUTOFMEMORY;
+        s8 = u8; free(u8);
+    }
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->img_path = std::move(s8); return S_OK;
+}
+static WINAPI HRESULT sym_AppendImagePathWide(void *s, const WCHAR *p)
+{
+    size_t wn = 0;
+    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+    char *u8 = tt_w2u(p, (int)wn);
+    if (!u8) return E_OUTOFMEMORY;
+    std::string add(u8); free(u8);
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
+    if (!o->img_path.empty() && !add.empty()) o->img_path.push_back(';');
+    o->img_path.append(add);
+    return S_OK;
+}
+static WINAPI HRESULT sym_GetSourcePath(void *s, char *buf, ULONG sz, ULONG *need)
+{ DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); return copy_ansi_out(o->src_path, buf, sz, need); }
+static WINAPI HRESULT sym_SetSourcePath(void *s, const char *p)
+{
+    size_t n = 0;
+    if (p && !tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->src_path = p ? std::string(p, n) : std::string(); return S_OK;
+}
+static WINAPI HRESULT sym_AppendSourcePath(void *s, const char *p)
+{
+    size_t n = 0;
+    if (!tt_safe_strnlen(p, 1, 32768, &n)) return E_INVALIDARG;
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
+    if (!o->src_path.empty() && n) o->src_path.push_back(';');
+    o->src_path.append(p, n);
+    return S_OK;
+}
+static WINAPI HRESULT sym_GetSourcePathWide(void *s, WCHAR *buf, ULONG sz, ULONG *need)
+{ DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); return copy_wide_out(o->src_path, buf, sz, need); }
+static WINAPI HRESULT sym_SetSourcePathWide(void *s, const WCHAR *p)
+{
+    std::string s8;
+    if (p) {
+        size_t wn = 0;
+        if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+        char *u8 = tt_w2u(p, (int)wn);
+        if (!u8) return E_OUTOFMEMORY;
+        s8 = u8; free(u8);
+    }
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock); o->src_path = std::move(s8); return S_OK;
+}
+static WINAPI HRESULT sym_AppendSourcePathWide(void *s, const WCHAR *p)
+{
+    size_t wn = 0;
+    if (!tt_safe_wcsnlen(p, 32768, &wn)) return E_INVALIDARG;
+    char *u8 = tt_w2u(p, (int)wn);
+    if (!u8) return E_OUTOFMEMORY;
+    std::string add(u8); free(u8);
+    DebugClientObj *o = from_symbols(s); tt::ScopedLock l(o->lock);
+    if (!o->src_path.empty() && !add.empty()) o->src_path.push_back(';');
+    o->src_path.append(add);
+    return S_OK;
+}
+static WINAPI HRESULT sym_GetModuleVersionInformationWide(void *s, ULONG index, uint64_t base, const WCHAR *item, void *buf, ULONG buf_sz, ULONG *ver_sz)
+{
+    size_t ilen = 0;
+    if (!tt_safe_cwcsnlen(item, 512, &ilen) || !ilen) return E_INVALIDARG;
+    if (ver_sz && !tt_mem_writable(ver_sz, sizeof *ver_sz)) return E_INVALIDARG;
+    if (buf_sz && (!buf || !tt_mem_writable(buf, buf_sz))) return E_INVALIDARG;
+    std::string path;
+    {
+        DebugClientObj *o = from_symbols(s);
+        tt::ScopedLock l(o->lock);
+        if (!o->attached) return E_UNEXPECTED_;
+        const ModuleInfo *m = find_module_locked(o, index, base);
+        if (!m) return E_INVALIDARG;
+        path = m->image_path;
+    }
+    if (path.empty()) return E_FAIL;
+    WCHAR *wpath = tt_u2w(path.c_str(), -1);
+    if (!wpath) return E_OUTOFMEMORY;
+    typedef DWORD (WINAPI *gvsz_t)(const WCHAR *, DWORD *);
+    typedef BOOL  (WINAPI *gvi_t)(const WCHAR *, DWORD, DWORD, void *);
+    typedef BOOL  (WINAPI *vqv_t)(const void *, const WCHAR *, void **, UINT *);
+    auto pgvsz = (gvsz_t)tt_builtin_lookup("version", "GetFileVersionInfoSizeW");
+    auto pgvi  = (gvi_t)tt_builtin_lookup("version", "GetFileVersionInfoW");
+    auto pvqv  = (vqv_t)tt_builtin_lookup("version", "VerQueryValueW");
+    if (!pgvsz || !pgvi || !pvqv) { free(wpath); return E_FAIL; }
+    DWORD dummy = 0;
+    DWORD sz = pgvsz(wpath, &dummy);
+    if (!sz) { free(wpath); return hr_from_win32(tt_get_last_error()); }
+    std::vector<BYTE> data(sz);
+    if (!pgvi(wpath, 0, sz, data.data())) { free(wpath); return hr_from_win32(tt_get_last_error()); }
+    free(wpath);
+    void *val = nullptr;
+    UINT vlen = 0;
+    if (!pvqv(data.data(), item, &val, &vlen)) return E_NOINTERFACE;
+    ULONG byte_len = vlen;
+    if (item[0] == '\\' && item[1] == 0) byte_len = vlen; /* VS_FIXEDFILEINFO bytes */
+    else if (ilen >= 12 && item[1] == 'S') byte_len = vlen * sizeof(WCHAR); /* StringFileInfo wide chars */
+    if (ver_sz) *ver_sz = byte_len;
+    if (!buf) return S_OK;
+    if (buf_sz < byte_len) return S_FALSE;
+    memcpy(buf, val, byte_len);
+    return S_OK;
+}
 
 static const void *const g_symbols_vtbl[126] = {
     (void *)sym_QI, (void *)sym_AddRef, (void *)sym_Release, (void *)sym_GetSymbolOptions,
@@ -1075,18 +1350,18 @@ static const void *const g_symbols_vtbl[126] = {
     (void *)ni_6, (void *)ni_1, (void *)ni_4, (void *)ni_2,
     (void *)ni_3, (void *)ni_7, (void *)ni_3, (void *)sym_Reload,
     (void *)sym_GetSymbolPath, (void *)sym_SetSymbolPath, (void *)sym_AppendSymbolPath, (void *)sym_GetImagePath,
-    (void *)sym_SetImagePath, (void *)sym_AppendImagePath, (void *)ni_4, (void *)ni_5,
-    (void *)ni_2, (void *)ni_2, (void *)ni_8, (void *)ni_5,
+    (void *)sym_SetImagePath, (void *)sym_AppendImagePath, (void *)sym_GetSourcePath, (void *)ni_5,
+    (void *)sym_SetSourcePath, (void *)sym_AppendSourcePath, (void *)ni_8, (void *)ni_5,
     (void *)sym_GetModuleVersionInformation, (void *)sym_GetModuleNameString, (void *)ni_9, (void *)ni_8,
     (void *)ni_2, (void *)ni_2, (void *)ni_2, (void *)ni_2,
     (void *)ni_7, (void *)ni_3, (void *)ni_8, (void *)ni_8,
     (void *)ni_4, (void *)sym_GetModuleByModuleNameWide, (void *)ni_3, (void *)ni_7,
     (void *)ni_5, (void *)ni_6, (void *)ni_4, (void *)ni_4,
     (void *)ni_2, (void *)ni_3, (void *)ni_7, (void *)sym_ReloadWide,
-    (void *)sym_GetSymbolPathWide, (void *)ni_2, (void *)ni_2, (void *)sym_GetImagePathWide,
-    (void *)ni_2, (void *)ni_2, (void *)ni_4, (void *)ni_5,
-    (void *)ni_2, (void *)ni_2, (void *)ni_8, (void *)ni_5,
-    (void *)ni_8, (void *)sym_GetModuleNameStringWide, (void *)ni_9, (void *)ni_8,
+    (void *)sym_GetSymbolPathWide, (void *)sym_SetSymbolPathWide, (void *)sym_AppendSymbolPathWide, (void *)sym_GetImagePathWide,
+    (void *)sym_SetImagePathWide, (void *)sym_AppendImagePathWide, (void *)sym_GetSourcePathWide, (void *)ni_5,
+    (void *)sym_SetSourcePathWide, (void *)sym_AppendSourcePathWide, (void *)ni_8, (void *)ni_5,
+    (void *)sym_GetModuleVersionInformationWide, (void *)sym_GetModuleNameStringWide, (void *)ni_9, (void *)ni_8,
     (void *)ni_4, (void *)sym_GetModuleByModuleName2, (void *)sym_GetModuleByModuleName2Wide, (void *)sym_GetModuleByOffset2,
     (void *)ni_7, (void *)ni_7, (void *)ni_3, (void *)ni_2,
     (void *)ni_2, (void *)ni_4, (void *)ni_1, (void *)ni_5,
@@ -1200,6 +1475,53 @@ static WINAPI HRESULT ctl_WaitForEvent(void *s, ULONG flags, ULONG timeout)
     refresh_modules_locked(o);
     return S_OK;
 }
+static WINAPI HRESULT ctl_GetSystemVersion(void *s, ULONG *plat, ULONG *major, ULONG *minor,
+                                           char *sp_str, ULONG sp_sz, ULONG *sp_used, ULONG *sp_num,
+                                           char *build_str, ULONG build_sz, ULONG *build_used)
+{
+    (void)s;
+    if (plat) { if (!tt_mem_writable(plat, 4)) return E_INVALIDARG; *plat = 2; }
+    if (major) { if (!tt_mem_writable(major, 4)) return E_INVALIDARG; *major = 15; }
+    if (minor) { if (!tt_mem_writable(minor, 4)) return E_INVALIDARG; *minor = TT_WIN_BUILD; }
+    if (sp_num) { if (!tt_mem_writable(sp_num, 4)) return E_INVALIDARG; *sp_num = 0; }
+    HRESULT r1 = copy_ansi_out("", sp_str, sp_sz, sp_used);
+    if (hr_failed(r1)) return r1;
+    HRESULT r2 = copy_ansi_out("Windows 11 Version " TT_WIN_BUILD_STR, build_str, build_sz, build_used);
+    if (hr_failed(r2)) return r2;
+    return (r1 == S_FALSE || r2 == S_FALSE) ? S_FALSE : S_OK;
+}
+static WINAPI HRESULT ctl_GetCodeLevel(void *s, ULONG *level)
+{
+    if (!level || !tt_mem_writable(level, sizeof *level)) return E_INVALIDARG;
+    DebugClientObj *o = from_control(s);
+    tt::ScopedLock l(o->lock);
+    *level = o->code_level;
+    return S_OK;
+}
+static WINAPI HRESULT ctl_SetCodeLevel(void *s, ULONG level)
+{
+    if (level > 1) return E_INVALIDARG;
+    DebugClientObj *o = from_control(s);
+    tt::ScopedLock l(o->lock);
+    o->code_level = level;
+    return S_OK;
+}
+static WINAPI HRESULT ctl_GetRadix(void *s, ULONG *rad)
+{
+    if (!rad || !tt_mem_writable(rad, sizeof *rad)) return E_INVALIDARG;
+    DebugClientObj *o = from_control(s);
+    tt::ScopedLock l(o->lock);
+    *rad = o->radix;
+    return S_OK;
+}
+static WINAPI HRESULT ctl_SetRadix(void *s, ULONG rad)
+{
+    if (rad != 8 && rad != 10 && rad != 16) return E_INVALIDARG;
+    DebugClientObj *o = from_control(s);
+    tt::ScopedLock l(o->lock);
+    o->radix = rad;
+    return S_OK;
+}
 static WINAPI HRESULT ctl_GetSystemVersionValues(void *s, ULONG *plat, ULONG *major, ULONG *minor, ULONG *kd_major, ULONG *kd_minor)
 {
     (void)s;
@@ -1232,12 +1554,12 @@ static const void *const g_control_vtbl[169] = {
     (void *)ni_6, (void *)ni_11, (void *)ni_5, (void *)ni_10,
     (void *)ni_2, (void *)ni_5, (void *)ctl_GetDebuggeeType, (void *)ctl_GetExecutingProcessorType,
     (void *)ctl_GetExecutingProcessorType, (void *)ni_2, (void *)ni_4, (void *)ctl_GetNumberProcessors,
-    (void *)ni_11, (void *)ctl_GetPageSize, (void *)ctl_IsPointer64Bit, (void *)ni_6,
+    (void *)ctl_GetSystemVersion, (void *)ctl_GetPageSize, (void *)ctl_IsPointer64Bit, (void *)ni_6,
     (void *)ni_2, (void *)ni_4, (void *)ni_8, (void *)ctl_GetExecutingProcessorType,
-    (void *)ni_2, (void *)ctl_GetExecutionStatus, (void *)ctl_SetExecutionStatus, (void *)ni_2,
-    (void *)ni_2, (void *)ctl_GetEngineOptions, (void *)ctl_AddEngineOptions, (void *)ctl_RemoveEngineOptions,
+    (void *)ni_2, (void *)ctl_GetExecutionStatus, (void *)ctl_SetExecutionStatus, (void *)ctl_GetCodeLevel,
+    (void *)ctl_SetCodeLevel, (void *)ctl_GetEngineOptions, (void *)ctl_AddEngineOptions, (void *)ctl_RemoveEngineOptions,
     (void *)ctl_SetEngineOptions, (void *)ni_3, (void *)ni_3, (void *)ni_5,
-    (void *)ni_3, (void *)ni_2, (void *)ni_2, (void *)ni_5,
+    (void *)ni_3, (void *)ctl_GetRadix, (void *)ctl_SetRadix, (void *)ni_5,
     (void *)ni_11, (void *)ni_5, (void *)ni_4, (void *)ni_4,
     (void *)ni_2, (void *)ni_3, (void *)ni_3, (void *)ni_5,
     (void *)ni_4, (void *)ni_2, (void *)ni_4, (void *)ni_3,
@@ -1337,6 +1659,97 @@ static WINAPI HRESULT so_GetCurrentProcessHandle(void *s, uint64_t *h)
     *h = (uint64_t)(uintptr_t)o->proc_handle;
     return S_OK;
 }
+static WINAPI HRESULT so_GetNumberThreads(void *s, ULONG *n)
+{
+    if (!n || !tt_mem_writable(n, sizeof *n)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    *n = o->attached ? 1 : 0;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetTotalNumberThreads(void *s, ULONG *total, ULONG *largest)
+{
+    if (total && !tt_mem_writable(total, sizeof *total)) return E_INVALIDARG;
+    if (largest && !tt_mem_writable(largest, sizeof *largest)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    ULONG n = o->attached ? 1 : 0;
+    if (total) *total = n;
+    if (largest) *largest = n;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetThreadIdsByIndex(void *s, ULONG start, ULONG count, ULONG *ids, ULONG *sys_ids)
+{
+    size_t bytes = 0;
+    if (ids && count && (!tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) || !tt_mem_writable(ids, bytes)))
+        return E_INVALIDARG;
+    if (sys_ids && count && (!tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) || !tt_mem_writable(sys_ids, bytes)))
+        return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    if (!count) return S_OK;
+    if (start > 0 || count > 1) return E_INVALIDARG;
+    if (ids) ids[0] = 0;
+    if (sys_ids) sys_ids[0] = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+    return S_OK;
+}
+static WINAPI HRESULT so_GetThreadIdBySystemId(void *s, ULONG sys_id, ULONG *id)
+{
+    if (!id || !tt_mem_writable(id, sizeof *id)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    DWORD cur = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
+    if (sys_id != cur) return E_NOINTERFACE;
+    *id = 0;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetCurrentThreadHandle(void *s, uint64_t *h)
+{
+    if (!h || !tt_mem_writable(h, sizeof *h)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    *h = o->self_target ? (uint64_t)(uintptr_t)(HANDLE)(LONG_PTR)-2 : 0;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetProcessIdsByIndex(void *s, ULONG start, ULONG count, ULONG *ids, ULONG *sys_ids)
+{
+    size_t bytes = 0;
+    if (ids && count && (!tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) || !tt_mem_writable(ids, bytes)))
+        return E_INVALIDARG;
+    if (sys_ids && count && (!tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) || !tt_mem_writable(sys_ids, bytes)))
+        return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    if (!count) return S_OK;
+    if (start > 0 || count > 1) return E_INVALIDARG;
+    if (ids) ids[0] = 0;
+    if (sys_ids) sys_ids[0] = o->proc_id;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetProcessIdBySystemId(void *s, ULONG sys_id, ULONG *id)
+{
+    if (!id || !tt_mem_writable(id, sizeof *id)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    if (sys_id != o->proc_id) return E_NOINTERFACE;
+    *id = 0;
+    return S_OK;
+}
+static WINAPI HRESULT so_GetProcessIdByHandle(void *s, uint64_t handle, ULONG *id)
+{
+    if (!id || !tt_mem_writable(id, sizeof *id)) return E_INVALIDARG;
+    DebugClientObj *o = from_sysobj(s);
+    tt::ScopedLock l(o->lock);
+    if (!o->attached) return E_UNEXPECTED_;
+    if (handle != (uint64_t)(uintptr_t)o->proc_handle) return E_NOINTERFACE;
+    *id = 0;
+    return S_OK;
+}
 static WINAPI HRESULT so_GetCurrentProcessExecutableName(void *s, char *buf, ULONG sz, ULONG *need)
 {
     DebugClientObj *o = from_sysobj(s);
@@ -1349,12 +1762,12 @@ static WINAPI HRESULT so_GetCurrentProcessExecutableName(void *s, char *buf, ULO
 static const void *const g_sysobj_vtbl[32] = {
     (void *)so_QI, (void *)so_AddRef, (void *)so_Release, (void *)so_GetCurrentThreadId,
     (void *)so_GetCurrentProcessId, (void *)so_GetCurrentThreadId, (void *)ni_2, (void *)so_GetCurrentProcessId,
-    (void *)ni_2, (void *)ni_2, (void *)ni_3, (void *)ni_5,
+    (void *)ni_2, (void *)so_GetNumberThreads, (void *)so_GetTotalNumberThreads, (void *)so_GetThreadIdsByIndex,
     (void *)ni_3, (void *)ni_2, (void *)ni_4, (void *)ni_2,
-    (void *)ni_4, (void *)so_GetCurrentThreadSystemId, (void *)ni_3, (void *)ni_2,
-    (void *)ni_4, (void *)so_GetNumberProcesses, (void *)ni_5, (void *)ni_2,
+    (void *)ni_4, (void *)so_GetCurrentThreadSystemId, (void *)so_GetThreadIdBySystemId, (void *)so_GetCurrentThreadHandle,
+    (void *)ni_4, (void *)so_GetNumberProcesses, (void *)so_GetProcessIdsByIndex, (void *)ni_2,
     (void *)ni_4, (void *)ni_2, (void *)ni_4, (void *)so_GetCurrentProcessSystemId,
-    (void *)ni_3, (void *)so_GetCurrentProcessHandle, (void *)ni_4, (void *)so_GetCurrentProcessExecutableName,
+    (void *)so_GetProcessIdBySystemId, (void *)so_GetCurrentProcessHandle, (void *)so_GetProcessIdByHandle, (void *)so_GetCurrentProcessExecutableName,
 };
 
 static DebugClientObj *new_debug_client()
