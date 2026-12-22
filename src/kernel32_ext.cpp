@@ -6163,7 +6163,12 @@ TT_EXPORTS("kernel32", kernel32_binarytype, TT_X(GetBinaryTypeW), TT_X(GetBinary
  * Windows beep device (the call returns after duration ms); without an audio device it only waits.
  * Frequencies outside 37..32767 Hz fail with ERROR_INVALID_PARAMETER. */
 namespace {
+#pragma pack(push, 1)
 struct WAVEFORMATEX_ { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+#pragma pack(pop)
+static_assert(sizeof(WAVEFORMATEX_) == 18, "WAVEFORMATEX size");
+static_assert(offsetof(WAVEFORMATEX_, nSamplesPerSec) == 4, "WAVEFORMATEX nSamplesPerSec offset");
+static_assert(offsetof(WAVEFORMATEX_, cbSize) == 16, "WAVEFORMATEX cbSize offset");
 struct WAVEHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR dwUser; DWORD dwFlags, dwLoops; WAVEHDR_ *lpNext; DWORD_PTR reserved; };
 }
 static WINAPI BOOL tt_Beep(DWORD freq, DWORD duration)

@@ -137,12 +137,22 @@ const HKEY HKCC_ = (HKEY)(uintptr_t)(intptr_t)(int32_t)0x80000005;
 
 struct INFCONTEXT_ { void *Inf, *CurrentInf; UINT Section, Line; };
 struct FILEPATHS_W_ { const WCHAR *Target, *Source; UINT Win32Error; DWORD Flags; };
+#if !TT_64
+#pragma pack(push, 1)
+#endif
 struct FILE_IN_CABINET_INFO_W_ {
     const WCHAR *NameInCabinet;
     DWORD FileSize, Win32Error;
     WORD DosDate, DosTime, DosAttribs;
     WCHAR FullTargetName[MAX_PATH_];
 };
+#if !TT_64
+#pragma pack(pop)
+#endif
+static_assert(sizeof(FILE_IN_CABINET_INFO_W_) == (TT_64 ? 544 : 538), "FILE_IN_CABINET_INFO_W size");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W_, FileSize) == (TT_64 ? 8 : 4), "FILE_IN_CABINET_INFO_W FileSize offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W_, DosDate) == (TT_64 ? 16 : 12), "FILE_IN_CABINET_INFO_W DosDate offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W_, FullTargetName) == (TT_64 ? 22 : 18), "FILE_IN_CABINET_INFO_W FullTargetName offset");
 typedef UINT (WINAPI *sp_file_cb_t)(void *, UINT, UINT_PTR, UINT_PTR);
 
 struct STRENTRYA_ { char *pszName; char *pszValue; };

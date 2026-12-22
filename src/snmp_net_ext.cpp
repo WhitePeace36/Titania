@@ -7703,8 +7703,11 @@ struct MPR_IFTRANSPORT_0_ {
 
 struct MPR_IPINIP_INTERFACE_0_ {
     WCHAR wszFriendlyName[257];
-    BYTE  Guid[16];
+    alignas(4) BYTE Guid[16];
 };
+static_assert(sizeof(MPR_IPINIP_INTERFACE_0_) == 532, "MPR_IPINIP_INTERFACE_0 size");
+static_assert(offsetof(MPR_IPINIP_INTERFACE_0_, wszFriendlyName) == 0, "MPR_IPINIP_INTERFACE_0 wszFriendlyName offset");
+static_assert(offsetof(MPR_IPINIP_INTERFACE_0_, Guid) == 516, "MPR_IPINIP_INTERFACE_0 Guid offset");
 
 struct MPR_CREDENTIALSEX_0_ {
     DWORD dwSize;
@@ -8837,10 +8840,12 @@ static WINAPI DWORD tt_MprAdminInterfaceUpdatePhonebookInfo(HANDLE hSrv, HANDLE 
 static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameCreate(const WCHAR *mach, const MPR_IPINIP_INTERFACE_0_ *info)
 {
     std::u16string m, fn;
-    if (!read_wstr_u16(mach, m, 512) || !info || !tt_mem_readable(info, sizeof(*info)) ||
-        !read_wstr_u16(info->wszFriendlyName, fn, 257) || fn.empty())
+    if (!read_wstr_u16(mach, m, 512) || !info || !tt_mem_readable(info, sizeof(*info)))
         return ERROR_INVALID_PARAMETER;
-    MPR_IPINIP_INTERFACE_0_ copy = *info;
+    MPR_IPINIP_INTERFACE_0_ copy{};
+    if (!tt_poke_copy(&copy, info, sizeof(copy))) return ERROR_INVALID_PARAMETER;
+    if (!read_wstr_u16(copy.wszFriendlyName, fn, 257) || fn.empty())
+        return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     for (auto &e : st.ipinip_names) {
         if (memcmp(e.Guid, copy.Guid, 16) == 0) { e = copy; return ERROR_SUCCESS; }
@@ -8852,7 +8857,8 @@ static WINAPI DWORD tt_MprSetupIpInIpInterfaceFriendlyNameDelete(const WCHAR *ma
 {
     std::u16string m;
     if (!read_wstr_u16(mach, m, 512) || !guid || !tt_mem_readable(guid, 16)) return ERROR_INVALID_PARAMETER;
-    BYTE g[16]; memcpy(g, guid, 16);
+    BYTE g[16];
+    if (!tt_poke_copy(g, guid, sizeof(g))) return ERROR_INVALID_PARAMETER;
     auto &st = mprapi_state(); tt::ScopedLock lk(st.mu);
     auto old_sz = st.ipinip_names.size();
     st.ipinip_names.erase(std::remove_if(st.ipinip_names.begin(), st.ipinip_names.end(),

@@ -204,6 +204,7 @@ struct USER_SET_PASSWORD_INFORMATION_ {
     BYTE pad_[3];
 };
 
+#pragma pack(push, 4)
 struct USER_ALL_INFORMATION_ {
     LONGLONG LastLogon;
     LONGLONG LastLogoff;
@@ -239,7 +240,14 @@ struct USER_ALL_INFORMATION_ {
     BOOLEAN PasswordExpired;
     BOOLEAN PrivateDataSensitive;
 };
-static_assert(sizeof(USER_ALL_INFORMATION_) == (TT_64 ? 320 : 200));
+#pragma pack(pop)
+static_assert(sizeof(USER_ALL_INFORMATION_) == (TT_64 ? 316 : 196), "USER_ALL_INFORMATION size");
+static_assert(offsetof(USER_ALL_INFORMATION_, UserName) == 48, "USER_ALL_INFORMATION UserName offset");
+static_assert(offsetof(USER_ALL_INFORMATION_, SecurityDescriptor) == (TT_64 ? 256 : 152), "USER_ALL_INFORMATION SecurityDescriptor offset");
+static_assert(offsetof(USER_ALL_INFORMATION_, UserId) == (TT_64 ? 272 : 160), "USER_ALL_INFORMATION UserId offset");
+static_assert(offsetof(USER_ALL_INFORMATION_, LogonHours) == (TT_64 ? 288 : 176), "USER_ALL_INFORMATION LogonHours offset");
+static_assert(offsetof(USER_ALL_INFORMATION_, BadPasswordCount) == (TT_64 ? 304 : 184), "USER_ALL_INFORMATION BadPasswordCount offset");
+static_assert(offsetof(USER_ALL_INFORMATION_, PrivateDataSensitive) == (TT_64 ? 315 : 195), "USER_ALL_INFORMATION PrivateDataSensitive offset");
 
 struct DOMAIN_DISPLAY_USER_ {
     ULONG  Index;

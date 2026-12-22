@@ -124,14 +124,6 @@ struct FILEPATHS_SIGNERINFO_A_ {
     DWORD Flags;
     const char *DigitalSigner, *Version, *CatalogFile;
 };
-#pragma pack(pop)
-#ifdef __x86_64__
-static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 48, "FILEPATHS_SIGNERINFO_W x64 size");
-static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 48, "FILEPATHS_SIGNERINFO_A x64 size");
-#else
-static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 28, "FILEPATHS_SIGNERINFO_W i386 size");
-static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 28, "FILEPATHS_SIGNERINFO_A i386 size");
-#endif
 struct SOURCE_MEDIA_W { const WCHAR *Reserved, *Tagfile, *Description, *SourcePath, *SourceFile; DWORD Flags; };
 struct SOURCE_MEDIA_A { const char *Reserved, *Tagfile, *Description, *SourcePath, *SourceFile; DWORD Flags; };
 struct CABINET_INFO_W { const WCHAR *CabinetPath, *CabinetFile, *DiskName; USHORT SetId, CabinetNumber; };
@@ -141,6 +133,25 @@ struct FILE_IN_CABINET_INFO_A { const char *NameInCabinet; DWORD FileSize, Win32
 struct SP_REGISTER_CONTROL_STATUSW { DWORD cbSize; const WCHAR *FileName; DWORD Win32Error, FailureCode; };
 struct SP_REGISTER_CONTROL_STATUSA { DWORD cbSize; const char *FileName; DWORD Win32Error, FailureCode; };
 struct SP_INF_INFORMATION { DWORD InfStyle, InfCount; BYTE VersionData[1]; };
+#pragma pack(pop)
+#ifdef __x86_64__
+static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 48, "FILEPATHS_SIGNERINFO_W x64 size");
+static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 48, "FILEPATHS_SIGNERINFO_A x64 size");
+#else
+static_assert(sizeof(FILEPATHS_SIGNERINFO_W_) == 28, "FILEPATHS_SIGNERINFO_W i386 size");
+static_assert(sizeof(FILEPATHS_SIGNERINFO_A_) == 28, "FILEPATHS_SIGNERINFO_A i386 size");
+#endif
+static_assert(sizeof(FILE_IN_CABINET_INFO_W) == (TT_64 ? 544 : 538), "FILE_IN_CABINET_INFO_W size");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W, FileSize) == (TT_64 ? 8 : 4), "FILE_IN_CABINET_INFO_W FileSize offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W, DosDate) == (TT_64 ? 16 : 12), "FILE_IN_CABINET_INFO_W DosDate offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_W, FullTargetName) == (TT_64 ? 22 : 18), "FILE_IN_CABINET_INFO_W FullTargetName offset");
+static_assert(sizeof(FILE_IN_CABINET_INFO_A) == (TT_64 ? 288 : 278), "FILE_IN_CABINET_INFO_A size");
+static_assert(offsetof(FILE_IN_CABINET_INFO_A, FileSize) == (TT_64 ? 8 : 4), "FILE_IN_CABINET_INFO_A FileSize offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_A, DosDate) == (TT_64 ? 16 : 12), "FILE_IN_CABINET_INFO_A DosDate offset");
+static_assert(offsetof(FILE_IN_CABINET_INFO_A, FullTargetName) == (TT_64 ? 22 : 18), "FILE_IN_CABINET_INFO_A FullTargetName offset");
+static_assert(sizeof(SP_INF_INFORMATION) == (TT_64 ? 12 : 9), "SP_INF_INFORMATION size");
+static_assert(offsetof(SP_INF_INFORMATION, InfCount) == 4, "SP_INF_INFORMATION InfCount offset");
+static_assert(offsetof(SP_INF_INFORMATION, VersionData) == 8, "SP_INF_INFORMATION VersionData offset");
 
 inline const WCHAR *W(const char16_t *s) { return (const WCHAR *)s; }
 void set_error(DWORD e) { tt_set_last_error(e); }
@@ -1353,7 +1364,10 @@ WINAPI BOOL tt_SetupGetInfDriverStoreLocationA(const char *file, const void *alt
 }
 bool info_rec(const SP_INF_INFORMATION *info, UINT index, const char16_t **path, const char16_t **ver)
 {
-    if (!info || !tt_mem_readable(info, 8) || index >= info->InfCount || index >= 65536u) return false;
+    if (!info || !tt_mem_readable(info, 8)) return false;
+    DWORD inf_count = 0;
+    memcpy(&inf_count, (const BYTE *)info + 4, 4);
+    if (index >= inf_count || index >= 65536u) return false;
     size_t idx_off = 0;
     if (!tt::checked_mul((size_t)index, 8u, &idx_off)) return false;
     const BYTE *b = (const BYTE *)info;
@@ -2577,8 +2591,10 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         UINT r = call_file_cb(cb, ctx, SPFILENOTIFY_FILEINCABINET, (UINT_PTR)&fi, (UINT_PTR)wc(cabw));
         if (r == FILEOP_ABORT) { aborted = true; abort_err = fi.Win32Error ? fi.Win32Error : last_error(); return false; }
         if (r != FILEOP_DOIT) return true;
-        fi.FullTargetName[MAX_PATH_ - 1] = 0;
-        target = wz(fi.FullTargetName);
+        WCHAR full_target[MAX_PATH_];
+        memcpy(full_target, fi.FullTargetName, sizeof(full_target));
+        full_target[MAX_PATH_ - 1] = 0;
+        target = wz(full_target);
         write_err = false;
         out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
         if (out == (HANDLE)-1) {
