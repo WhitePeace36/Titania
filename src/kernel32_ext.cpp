@@ -1705,7 +1705,10 @@ extern "C" bool tt_k32_enum_remote_modules(HANDLE p, void (*cb)(void *ctx, DWORD
     return true;
 }
 
-static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
+#ifdef __x86_64__
+static void psapi_wow64_host_mods(DWORD pid, std::vector<remote_mod> &out);
+#endif
+static bool collect_remote_modules(DWORD pid, DWORD flags, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
 {
     int scope = tt_process_scope(pid);
     if (scope == TT_SCOPE_NONE) { *err_out = tt_system_process(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER; return false; }   /* (System: as OpenProcess(4)) */
@@ -1717,10 +1720,28 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
     if (!pOP || !pCH) { *err_out = ERROR_ACCESS_DENIED; return false; }
     HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid);
     if (!hp) { *err_out = tt_get_last_error(); if (!*err_out) *err_out = ERROR_ACCESS_DENIED; return false; }
+    extern int tt_process_is_32bit(HANDLE h);
+    int is32 = tt_process_is_32bit(hp);
     std::vector<remote_mod> rmods;
     bool ok = collect_remote_modules_h(hp, pid, rmods, err_out);
     pCH(hp);
     if (ok) {
+#ifdef __x86_64__
+        if (is32 > 0) {
+            /* Win11 x64 toolhelp on a 32-bit WoW64 process: TH32CS_SNAPMODULE yields the 64-bit host
+             * view (main exe + wow64*.dll/ntdll.dll); TH32CS_SNAPMODULE32 appends the 32-bit module list. */
+            std::vector<remote_mod> w64;
+            psapi_wow64_host_mods(pid, w64);
+            if (!rmods.empty()) out.push_back(rmods[0].me);
+            for (const auto &rm : w64) out.push_back(rm.me);
+            if (flags & 0x10u /* TH32CS_SNAPMODULE32 */) {
+                for (const auto &rm : rmods) out.push_back(rm.me);
+            }
+            return true;
+        }
+#else
+        (void)flags; (void)is32;
+#endif
         out.reserve(out.size() + rmods.size());
         for (const auto &rm : rmods) out.push_back(rm.me);
     }
@@ -1734,7 +1755,7 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
     std::vector<MODULEENTRY32W_> rmods;
     if (remote && (flags & 0x8)) {
         DWORD err = ERROR_ACCESS_DENIED;
-        if (!collect_remote_modules(pid, rmods, &err)) { tt_set_last_error(err); return (HANDLE)(LONG_PTR)-1; }
+        if (!collect_remote_modules(pid, flags, rmods, &err)) { tt_set_last_error(err); return (HANDLE)(LONG_PTR)-1; }
     }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return (HANDLE)(LONG_PTR)-1; }
@@ -4837,7 +4858,24 @@ static BOOL wow64_context(HANDLE h, void *c, bool set)
               : tt_probe_write_aligned(c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 4, &pst)))
         return set_error_ret(ERROR_NOACCESS, FALSE);
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
-    return tt_rthread_context_machine(o.get(), c, 0x2CC /* sizeof(WOW64_CONTEXT) */, 0x14C, set);
+    uint8_t local_w32[0x2CC];
+    memcpy(local_w32, c, sizeof local_w32);
+    if (!tt_rthread_context_machine(o.get(), local_w32, sizeof local_w32, 0x14Cu, set)) return FALSE;
+    if (set) {
+        extern void tt_ntdll_sync_remote_wow64_cpu_area(tt_object *ro, void *teb32);
+        tt_ntdll_sync_remote_wow64_cpu_area(o.get(), nullptr);
+    } else {
+        DWORD wf_out = 0;
+        memcpy(&wf_out, local_w32, 4);
+        if ((wf_out & 0x00010008u) == 0x00010008u) {   /* WOW64_CONTEXT_FLOATING_POINT: 16-bit FPU control word zero-extended */
+            DWORD cw = 0;
+            memcpy(&cw, local_w32 + 0x1C, 4);
+            cw &= 0xFFFFu;
+            memcpy(local_w32 + 0x1C, &cw, 4);
+        }
+        memcpy(c, local_w32, sizeof local_w32);
+    }
+    return TRUE;
 #else
     if (!c) return set_error_ret(ERROR_NOACCESS, FALSE);
     NTSTATUS pst = 0;
@@ -4970,6 +5008,40 @@ static bool userenv_token_ok(HANDLE token)
         tt_set_last_nt_error((NTSTATUS)0xC0000008u /* STATUS_INVALID_HANDLE */);
     return false;
 }
+/* Service-account profile root (S-1-5-18/19/20) from the token's TokenUser SID; false for interactive users. */
+static bool userenv_service_profile_root(HANDLE token, std::u16string *out)
+{
+    if (!token) return false;
+    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
+    if (!gti) return false;
+    alignas(8) uint8_t buf[128] = {};
+    DWORD n = 0, saved = tt_get_last_error();
+    BOOL ok = gti(token, 1 /* TokenUser */, buf, sizeof buf, &n);
+    tt_set_last_error(saved);
+    if (!ok || n < sizeof(void *) + sizeof(DWORD)) return false;
+    struct TU_ { void *sid; DWORD attrs; };
+    struct SID_ { BYTE rev, sub_cnt, auth[6]; DWORD sub[1]; };
+    const TU_ *tu = (const TU_ *)buf;
+    uintptr_t base = (uintptr_t)buf, sp = (uintptr_t)tu->sid;
+    if (sp < base || sp - base > n || n - (sp - base) < 12u) return false;
+    const SID_ *sid = (const SID_ *)tu->sid;
+    static const BYTE nt_auth[6] = { 0, 0, 0, 0, 0, 5 };
+    if (sid->rev != 1 || sid->sub_cnt != 1 || memcmp(sid->auth, nt_auth, 6) != 0) return false;
+    const char16_t *tail = sid->sub[0] == 18u ? u"\\system32\\config\\systemprofile"
+                         : sid->sub[0] == 19u ? u"\\ServiceProfiles\\LocalService"
+                         : sid->sub[0] == 20u ? u"\\ServiceProfiles\\NetworkService"
+                         : nullptr;
+    if (!tail) return false;
+    typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
+    static void *gswd_slot_; gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
+    WCHAR windir[MAX_PATH] = {};
+    UINT wn = gswd ? gswd(windir, MAX_PATH) : 0;
+    std::u16string root = (wn && wn < MAX_PATH) ? std::u16string((const char16_t *)windir, wn) : std::u16string(u"C:\\windows");
+    while (root.size() > 3 && (root.back() == u'\\' || root.back() == u'/')) root.pop_back();
+    *out = root + tail;
+    return true;
+}
 /* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
@@ -5029,6 +5101,12 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     WCHAR windir[MAX_PATH];
     UINT wn = gswd ? gswd(windir, MAX_PATH) : 0;
     if (wn && wn < MAX_PATH) vars[u"SYSTEMROOT"] = { u"SystemRoot", std::u16string((const char16_t *)windir, wn) };
+    std::u16string svc_prof;
+    if (userenv_service_profile_root(token, &svc_prof)) {
+        vars[u"USERPROFILE"]  = { u"USERPROFILE",  svc_prof };
+        vars[u"APPDATA"]      = { u"APPDATA",      svc_prof + u"\\AppData\\Roaming" };
+        vars[u"LOCALAPPDATA"] = { u"LOCALAPPDATA", svc_prof + u"\\AppData\\Local" };
+    }
 
     size_t total_chars = 1;
     for (const auto &kv : vars) {
@@ -5106,18 +5184,26 @@ static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
     auto fn = TT_BUILTIN_FN("kernelbase", LeaveCriticalPolicySectionInternal, BOOL, HANDLE);
     return fn ? fn(h) : FALSE;
 }
-static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size)
+static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size, HANDLE token = nullptr)
 {
     if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    std::u16string svc_prof;
     WCHAR tmp[MAX_PATH];
-    typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
-    static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
-    static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
-    DWORD n = gev(up, tmp, MAX_PATH);
-    if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
+    const WCHAR *src = tmp;
+    DWORD n = 0;
+    if (userenv_service_profile_root(token, &svc_prof)) {
+        src = (const WCHAR *)svc_prof.c_str();
+        n = (DWORD)svc_prof.size();
+    } else {
+        typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
+        static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
+        static const WCHAR up[] = { 'U','S','E','R','P','R','O','F','I','L','E',0 };
+        n = gev(up, tmp, MAX_PATH);
+        if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
+    }
     if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
     if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memcpy(buf, tmp, (n + 1) * 2); *size = n + 1;
+    memcpy(buf, src, (n + 1) * sizeof(WCHAR)); *size = n + 1;
     tt_set_last_error(0);
     return TRUE;
 }
@@ -5125,7 +5211,7 @@ static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *
 {
     if (!token) return set_error_ret(6 /* ERROR_INVALID_HANDLE */, FALSE);   /* (no NULL here: a token is required) */
     if (!userenv_token_ok(token)) return FALSE;
-    return userenv_get_user_profile_dir_w(buf, size);
+    return userenv_get_user_profile_dir_w(buf, size, token);
 }
 /* S-1-15-2-h1..h7: the first 28 bytes of SHA-256 over the lower-case name (Windows' derivation);
  * the caller frees the SID with FreeSid */

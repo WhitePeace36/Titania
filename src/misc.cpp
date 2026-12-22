@@ -167,9 +167,54 @@ static const char *shell_folder_name(int csidl, bool *common)
     for (const auto &e : names) if (e.id == csidl) { *common = e.common; return e.name; }
     return nullptr;
 }
+/* Profile root override for Default User ((HANDLE)-1) or service accounts (S-1-5-18/19/20);
+ * NULL queries the thread's effective token (impersonation token if present, else process token). */
+static bool shell_token_profile_root(HANDLE tok, char *out, size_t n)
+{
+    if (tok == (HANDLE)(LONG_PTR)-1) {
+        snprintf(out, n, "C:\\Users\\Default");
+        return true;
+    }
+    HANDLE qtok = tok ? tok : (HANDLE)(LONG_PTR)-6;
+    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
+    if (!gti) return false;
+    alignas(8) uint8_t buf[128] = {};
+    DWORD ret_len = 0, saved = tt_get_last_error();
+    BOOL ok = gti(qtok, 1 /* TokenUser */, buf, sizeof buf, &ret_len);
+    tt_set_last_error(saved);
+    if (!ok || ret_len < sizeof(void *) + sizeof(DWORD)) return false;
+    struct TU_ { void *sid; DWORD attrs; };
+    struct SID_ { BYTE rev, sub_cnt, auth[6]; DWORD sub[1]; };
+    const TU_ *tu = (const TU_ *)buf;
+    uintptr_t base = (uintptr_t)buf, sp = (uintptr_t)tu->sid;
+    if (sp < base || sp - base > ret_len || ret_len - (sp - base) < 12u) return false;
+    const SID_ *sid = (const SID_ *)tu->sid;
+    static const BYTE nt_auth[6] = { 0, 0, 0, 0, 0, 5 };
+    if (sid->rev != 1 || sid->sub_cnt != 1 || memcmp(sid->auth, nt_auth, 6) != 0) return false;
+    const char *tail = sid->sub[0] == 18u ? "\\system32\\config\\systemprofile"
+                     : sid->sub[0] == 19u ? "\\ServiceProfiles\\LocalService"
+                     : sid->sub[0] == 20u ? "\\ServiceProfiles\\NetworkService"
+                     : nullptr;
+    if (!tail) return false;
+    typedef UINT (WINAPI *gswd_t)(WCHAR *, UINT);
+    static void *gswd_slot_; gswd_t const gswd = (gswd_t)tt_cached_builtin(&gswd_slot_, "kernel32", "GetSystemWindowsDirectoryW");
+    WCHAR wdir[MAX_PATH] = {};
+    UINT wn = gswd ? gswd(wdir, MAX_PATH) : 0;
+    char win_u8[MAX_PATH * 4] = "C:\\windows";
+    if (wn && wn < MAX_PATH) {
+        int un = tt_utf16_to_utf8(wdir, (int)wn, win_u8, sizeof win_u8);
+        if (un > 0 && (size_t)un < sizeof win_u8) win_u8[un] = 0;
+        else snprintf(win_u8, sizeof win_u8, "C:\\windows");
+    }
+    size_t wl = strlen(win_u8);
+    while (wl > 3 && (win_u8[wl - 1] == '\\' || win_u8[wl - 1] == '/')) win_u8[--wl] = 0;
+    snprintf(out, n, "%s%s", win_u8, tail);
+    return true;
+}
 /* CSIDL -> default Windows location; base: an environment variable (or a literal path) plus a suffix */
 /* def: the default location (SHGFP_TYPE_DEFAULT), not a redirection in User Shell Folders */
-static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *out_redirected = nullptr)
+static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *out_redirected = nullptr, HANDLE tok = nullptr)
 {
     if (out_redirected) *out_redirected = false;
     /* a 32-bit program on 64-bit Windows (WOW64) gets the (x86) folders for the plain CSIDLs */
@@ -219,20 +264,31 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false, bool *
         { 0x38, "C:\\windows", "\\Resources" },                                     /* CSIDL_RESOURCES */
         { 0x3B, "LOCALAPPDATA", "\\Microsoft\\Windows\\Burn\\Burn" },                  /* CSIDL_CDBURN_AREA */
     };
+    char tok_prof[MAX_PATH * 4] = {};
+    bool has_tok_prof = shell_token_profile_root(tok, tok_prof, sizeof tok_prof);
     for (const auto &e : map) {
         if (e.id != (csidl & 0xFF)) continue;
         bool common = false;
         const char *name = shell_folder_name(e.id, &common);
         char def_buf[MAX_PATH * 4] = {};
-        char *v = e.base[1] == ':' ? strdup(e.base) : tt_env_get(e.base);
-        if (v) { snprintf(def_buf, sizeof def_buf, "%s%s", v, e.sub); free(v); }
-        if (!name || def || !shell_folder_value(common, name, out, n)) {
+        if (e.base[1] == ':') {
+            snprintf(def_buf, sizeof def_buf, "%s%s", e.base, e.sub);
+        } else if (has_tok_prof) {
+            const char *mid = !strcmp(e.base, "APPDATA") ? "\\AppData\\Roaming"
+                            : !strcmp(e.base, "LOCALAPPDATA") ? "\\AppData\\Local"
+                            : "";
+            snprintf(def_buf, sizeof def_buf, "%s%s%s", tok_prof, mid, e.sub);
+        } else {
+            char *v = tt_env_get(e.base);
+            if (v) { snprintf(def_buf, sizeof def_buf, "%s%s", v, e.sub); free(v); }
+        }
+        if (!name || def || (has_tok_prof && !common) || !shell_folder_value(common, name, out, n)) {
             if (!def_buf[0]) return false;
             snprintf(out, n, "%s", def_buf);
         } else if (out_redirected && def_buf[0] && strcasecmp(out, def_buf) != 0) {
             *out_redirected = true;
         }
-        if (e.id == 0x00 || e.id == 0x05 || e.id == 0x10) ensure_dir(out);   /* Desktop and Documents always exist */
+        if (!has_tok_prof && (e.id == 0x00 || e.id == 0x05 || e.id == 0x10)) ensure_dir(out);   /* Desktop and Documents always exist */
         return true;
     }
     return false;
@@ -264,7 +320,7 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
     if ((csidl & 0xFF) > 0x3D) return E_INVALIDARG;   /* past CSIDL_COMPUTERSNEARME: no such CSIDL, Win11 leaves the buffer alone */
     *path = 0;
     bool redirected = false;
-    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
+    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected, tok)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
@@ -286,7 +342,7 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     if ((csidl & 0xFF) > 0x3D) return E_INVALIDARG;   /* past CSIDL_COMPUTERSNEARME: no such CSIDL, Win11 leaves the buffer alone */
     *path = 0;
     bool redirected = false;
-    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
+    if (!folder_path(csidl, p, sizeof p, f & 1, &redirected, tok)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
@@ -307,7 +363,7 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
     if (!tt_mem_writable(path, MAX_PATH * sizeof(WCHAR))) return E_INVALIDARG;
     *path = 0;
     char base[MAX_PATH * 4];
-    if (!folder_path(csidl, base, sizeof base, f & 1)) return E_INVALIDARG;
+    if (!folder_path(csidl, base, sizeof base, f & 1, nullptr, tok)) return E_INVALIDARG;
 
     WCHAR base_w[MAX_PATH + 4];
     int bn = tt_utf8_to_utf16(base, -1, base_w, MAX_PATH + 1);
@@ -485,19 +541,24 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
         { { 0xD0384E7D, 0xBAC3, 0x4797, { 0x8F, 0x14, 0xCB, 0xA2, 0x29, 0xB3, 0x92, 0xB5 } }, 0x2F, NULL, NULL, false, false },   /* CommonAdminTools */
         { { 0xB94237E7, 0x57AC, 0x4347, { 0x91, 0x51, 0xB0, 0x8C, 0x6C, 0x32, 0xD1, 0xF7 } }, 0x2D, NULL, NULL, false, false },   /* CommonTemplates */
     };
-    char p[MAX_PATH * 4];
+    char p[MAX_PATH * 4], tok_prof[MAX_PATH * 4] = {};
+    bool has_tok_prof = shell_token_profile_root(tok, tok_prof, sizeof tok_prof);
     bool found = false, create = (f & 0x8000 /* KF_FLAG_CREATE */) != 0;
     for (const auto &k : kf) {
         if (memcmp(&k.id, id, sizeof(GUID)) != 0) continue;
         /* Win11 26100 (shell32:shellpath:1990,2001): the X64 program folders are not supported for 32-bit
          * programs on 64-bit Windows: return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND). */
         if (sizeof(void *) == 4 && k.x64_only) return (LONG)0x80070002u;
-        if (k.reg && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
-        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p);
-        else if (!strncmp(k.path, "USERPROFILE", 11)) { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }
-        else if (!strncmp(k.path, "LOCALAPPDATA", 12)) { char *v = tt_env_get("LOCALAPPDATA"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 12); free(v); found = true; } }
-        else { snprintf(p, sizeof p, "%s", k.path); found = true; }
-        if (found && (k.always_create || create)) ensure_dir(p);
+        if (k.reg && !has_tok_prof && shell_folder_value(false, k.reg, p, sizeof p)) found = true;
+        else if (k.csidl >= 0) found = folder_path(k.csidl, p, sizeof p, false, nullptr, tok);
+        else if (!strncmp(k.path, "USERPROFILE", 11)) {
+            if (has_tok_prof) { snprintf(p, sizeof p, "%s%s", tok_prof, k.path + 11); found = true; }
+            else { char *v = tt_env_get("USERPROFILE"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 11); free(v); found = true; } }
+        } else if (!strncmp(k.path, "LOCALAPPDATA", 12)) {
+            if (has_tok_prof) { snprintf(p, sizeof p, "%s\\AppData\\Local%s", tok_prof, k.path + 12); found = true; }
+            else { char *v = tt_env_get("LOCALAPPDATA"); if (v) { snprintf(p, sizeof p, "%s%s", v, k.path + 12); free(v); found = true; } }
+        } else { snprintf(p, sizeof p, "%s", k.path); found = true; }
+        if (found && (create || (k.always_create && !has_tok_prof))) ensure_dir(p);
         break;
     }
     if (!found) {

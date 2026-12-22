@@ -7976,3 +7976,7 @@ tests/test_wave_aq_loader_tray_1439.c ^wave_aq_loader_tray_1439\b
 src/combobox.cpp               ^wave_am_comctl_combo_1439\b
 src/controls.cpp               ^wave_am_comctl_combo_1439\b
 tests/test_wave_am_comctl_combo_1439.c ^wave_am_comctl_combo_1439\b
+src/kernel32_ext.cpp           ^test_wave_as_svc_prof_1439\b
+src/misc.cpp                   ^test_wave_as_svc_prof_1439\b
+gen/skeleton.txt               ^test_wave_as_svc_prof_1439\b
+tests/test_wave_as_svc_prof_1439.c ^test_wave_as_svc_prof_1439\b

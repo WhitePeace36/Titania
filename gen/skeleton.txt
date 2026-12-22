@@ -165,7 +165,11 @@ dir C:\Windows\Resources\Themes
 dir C:\Windows\schemas
 dir C:\Windows\security
 dir C:\Windows\ServiceProfiles\LocalService
+dir C:\Windows\ServiceProfiles\LocalService\AppData\Local
+dir C:\Windows\ServiceProfiles\LocalService\AppData\Roaming
 dir C:\Windows\ServiceProfiles\NetworkService
+dir C:\Windows\ServiceProfiles\NetworkService\AppData\Local
+dir C:\Windows\ServiceProfiles\NetworkService\AppData\Roaming
 dir C:\Windows\ShellExperiences
 dir C:\Windows\SoftwareDistribution
 dir C:\Windows\servicing
@@ -222,6 +226,8 @@ dir C:\Windows\System32\WindowsPowerShell\v1.0
 dir C:\Windows\System32\winevt\Logs
 dir C:\Windows\SysWOW64 @seed
 dir C:\Windows\SysWOW64\config\systemprofile
+dir C:\Windows\SysWOW64\config\systemprofile\AppData\Local
+dir C:\Windows\SysWOW64\config\systemprofile\AppData\Roaming
 dir C:\Windows\SysWOW64\downlevel
 dir C:\Windows\SysWOW64\drivers
 dir C:\Windows\SysWOW64\en-US
