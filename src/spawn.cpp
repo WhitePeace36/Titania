@@ -2143,14 +2143,15 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
     extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+    extern void tt_object_sd_set_raw(tt_object *o, const BYTE *data, size_t len);
     std::vector<BYTE> proc_sd_blob, thr_sd_blob;
-    if (opt.proc_sa && tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob) && proc_sd_blob.size() > 16384)
-        proc_sd_blob.clear();
-    if (opt.thread_sa && tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob) && thr_sd_blob.size() > 16384)
-        thr_sd_blob.clear();
-    uint32_t proc_sd_size = (uint32_t)proc_sd_blob.size(), proc_sd_off = (size + 7) & ~7u;
+    if (opt.proc_sa) tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob);
+    if (opt.thread_sa) tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob);
+    uint32_t proc_sd_size = (proc_sd_blob.size() >= 20 && proc_sd_blob.size() <= 16384) ? (uint32_t)proc_sd_blob.size() : 0u;
+    uint32_t proc_sd_off = (size + 7) & ~7u;
     if (proc_sd_size) size = proc_sd_off + proc_sd_size;
-    uint32_t thr_sd_size = (uint32_t)thr_sd_blob.size(), thr_sd_off = (size + 7) & ~7u;
+    uint32_t thr_sd_size = (thr_sd_blob.size() >= 20 && thr_sd_blob.size() <= 16384) ? (uint32_t)thr_sd_blob.size() : 0u;
+    uint32_t thr_sd_off = (size + 7) & ~7u;
     if (thr_sd_size) size = thr_sd_off + thr_sd_size;
     if (size > 0x70000000u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     extern bool tt_console_attached(void);
@@ -2357,8 +2358,10 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     }
     o->u.process.pidfd = pfd; o->u.process.shared = sh;
     proc_shared_fd_put(o, mfd);
-    if (opt.proc_sa) tt_object_created(o, opt.proc_sa);
-    if (opt.thread_sa) tt_object_created(t, opt.thread_sa);
+    if (proc_sd_size) tt_object_sd_set_raw(o, proc_sd_blob.data(), proc_sd_size);
+    else if (opt.proc_sa && proc_sd_blob.size() > 16384) tt_object_created(o, opt.proc_sa);
+    if (thr_sd_size) tt_object_sd_set_raw(t, thr_sd_blob.data(), thr_sd_size);
+    else if (opt.thread_sa && thr_sd_blob.size() > 16384) tt_object_created(t, opt.thread_sa);
     o->u.process.image = tt_unix_to_win(opt.exe.c_str());
     o->u.process.status = STILL_ACTIVE_; o->u.process.ppid = opt.attr_ppid ? (pid_t)opt.attr_ppid : getpid();
     o->u.process.ctrl_group = opt.new_group ? (uint32_t)pid : tt_console_ctrl_group();
@@ -2432,6 +2435,7 @@ static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool br
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway);
 static DWORD spawn_job_error(NTSTATUS st);
 
+namespace { bool job_probe_sd_read(const void *sd, NTSTATUS *status); }
 static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pattr, void *tattr, BOOL inherit, DWORD flags,
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
@@ -2440,14 +2444,17 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     memset(pi, 0, sizeof *pi);
     struct sa_probe_ { DWORD n; void *sd; BOOL inh; };
-    if (pattr) {
-        if (!tt_mem_readable(pattr, sizeof(sa_probe_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (DWORD se = tt_sa_check(pattr)) { tt_set_last_error(se); return FALSE; }
-    }
-    if (tattr) {
-        if (!tt_mem_readable(tattr, sizeof(sa_probe_))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (DWORD se = tt_sa_check(tattr)) { tt_set_last_error(se); return FALSE; }
-    }
+    sa_probe_ pattr_snap = {}, tattr_snap = {};
+    auto probe_and_check_sa = [](const void *sa, sa_probe_ &snap) -> bool {
+        NTSTATUS pst = (NTSTATUS)0xC0000005;
+        if (!tt_probe_read_range(sa, sizeof(sa_probe_), &pst)) { tt_set_last_nt_error(pst); return false; }
+        memcpy(&snap, sa, sizeof(sa_probe_));
+        if (snap.sd && !job_probe_sd_read(snap.sd, &pst)) { tt_set_last_nt_error(pst); return false; }
+        if (DWORD se = tt_sa_check(&snap)) { tt_set_last_error(se); return false; }
+        return true;
+    };
+    if (pattr && !probe_and_check_sa(pattr, pattr_snap)) return FALSE;
+    if (tattr && !probe_and_check_sa(tattr, tattr_snap)) return FALSE;
     if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
         tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
@@ -2620,10 +2627,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             opt.reserved2_size = si->cbReserved2;
         }
     }
-    opt.proc_sa = pattr;
-    opt.thread_sa = tattr;
-    opt.proc_inherit = pattr && tt_sa_inherit(pattr);
-    opt.thread_inherit = tattr && tt_sa_inherit(tattr);
+    opt.proc_sa = pattr ? &pattr_snap : nullptr;
+    opt.thread_sa = tattr ? &tattr_snap : nullptr;
+    opt.proc_inherit = pattr && pattr_snap.inh != FALSE;
+    opt.thread_inherit = tattr && tattr_snap.inh != FALSE;
     PROCESS_INFORMATION_ local_pi = {};
     tt::Ref proc_hold, thr_hold;
     DWORD err = spawn_child(opt, &local_pi, &proc_hold, &thr_hold);

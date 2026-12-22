@@ -480,10 +480,11 @@ bool serve(int c, bool need_pidfd)
                 DWORD sacl = m.handle & 0x01000000u;
                 DWORD have = m.access & 0x001FFFFFu;
                 bool need_sacl = sacl && !(m.access & 0x01000000u);
-                DWORD cap = m.e.handle ? (m.e.handle & 0x001FFFFFu) : 0x001FFFFFu;
+                DWORD cap = (m.e.handle & 0x80000000u) ? (m.e.handle & 0x001FFFFFu) : 0x001FFFFFu;
                 DWORD eff = 0;
                 if (!se) {
-                    eff = (granted_sd ? (granted_sd & cap) : cap) | have;
+                    eff = (granted_sd & cap) | have;
+                    if (!eff && !sacl && o->type != TT_OBJ_FILE) se = ERROR_ACCESS_DENIED;
                 } else if (!(explicit_req & ~have) && (have || o->type == TT_OBJ_FILE) && !need_sacl) {
                     eff = have;
                     se = 0;
@@ -1234,7 +1235,7 @@ uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflag
     m.access = (hflags & 0x04u) ? access : (access ? access : m.e.pad);
     if (hflags & 0x04u) {
         m.handle = check_desired;
-        if (hflags & 0x08u) m.e.handle = max_imp_cap;
+        if (hflags & 0x08u) m.e.handle = (max_imp_cap & 0x001FFFFFu) | 0x80000000u;
     }
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
     hb_msg r; int rfd; bool dead = false;

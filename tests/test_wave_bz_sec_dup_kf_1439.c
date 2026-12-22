@@ -432,10 +432,302 @@ static void test_dual_token_duplicate_handle(const char *exe)
     CloseHandle(tok);
 }
 
+static BOOL enable_sec_priv(HANDLE tok)
+{
+    LUID luid;
+    if (!LookupPrivilegeValueA(NULL, SE_SECURITY_NAME, &luid)) return FALSE;
+    TOKEN_PRIVILEGES tp;
+    tp.PrivilegeCount = 1;
+    tp.Privileges[0].Luid = luid;
+    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    if (!AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), NULL, NULL)) return FALSE;
+    return GetLastError() == ERROR_SUCCESS;
+}
+
+static void test_createprocess_bad_sd_probe(const char *exe)
+{
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    char cmd[MAX_PATH + 32];
+    snprintf(cmd, sizeof(cmd), "\"%s\" --child-sd", exe);
+
+    /* 1) Unmapped lpSecurityDescriptor pointer in lpProcessAttributes -> ERROR_NOACCESS, no crash */
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    SECURITY_ATTRIBUTES bad_psa = { sizeof(bad_psa), (void *)(ULONG_PTR)0xdeadbeef, FALSE };
+    SetLastError(0xdeadbeef);
+    BOOL ok = CreateProcessA(NULL, cmd, &bad_psa, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(!ok && GetLastError() == ERROR_NOACCESS,
+          "CreateProcess(bad psa.sd) ok=%d err=%lu (want ERROR_NOACCESS)", ok, GetLastError());
+
+    /* 2) Valid SECURITY_DESCRIPTOR header with unmapped Dacl pointer in lpThreadAttributes -> ERROR_NOACCESS, no crash */
+    memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+    memset(&pi, 0, sizeof(pi));
+    SECURITY_DESCRIPTOR bad_sd;
+    CHECK(InitializeSecurityDescriptor(&bad_sd, SECURITY_DESCRIPTOR_REVISION), "InitSD bad_sd");
+    bad_sd.Control |= SE_DACL_PRESENT;
+    bad_sd.Dacl = (ACL *)(ULONG_PTR)0xdeadbeef;
+    SECURITY_ATTRIBUTES bad_tsa = { sizeof(bad_tsa), &bad_sd, FALSE };
+    SetLastError(0xdeadbeef);
+    ok = CreateProcessA(NULL, cmd, NULL, &bad_tsa, FALSE, 0, NULL, NULL, &si, &pi);
+    CHECK(!ok && GetLastError() == ERROR_NOACCESS,
+          "CreateProcess(bad tsa.sd.Dacl) ok=%d err=%lu (want ERROR_NOACCESS)", ok, GetLastError());
+}
+
+static void test_max_allowed_review_edge_cases(const char *exe)
+{
+    HANDLE tok = NULL;
+    BOOL ok = OpenProcessToken(GetCurrentProcess(),
+                               TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_PRIVILEGES,
+                               &tok);
+    CHECK(ok && tok, "OpenProcessToken err=%lu", GetLastError());
+    if (!tok) return;
+
+    BYTE loc_sid_buf[100], auth_sid_buf[100];
+    DWORD sz = sizeof(loc_sid_buf);
+    CHECK(CreateWellKnownSid(WinLocalSid, NULL, (PSID)loc_sid_buf, &sz), "WinLocalSid");
+    sz = sizeof(auth_sid_buf);
+    CHECK(CreateWellKnownSid(WinAuthenticatedUserSid, NULL, (PSID)auth_sid_buf, &sz), "WinAuthenticatedUserSid");
+
+    /* --- Case A (Finding #1): cross-process MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY with 0-DACL imp token ---
+     * Event DACL grants EVENT_ALL_ACCESS only to WinLocalSid.
+     * Caller impersonates restricted token (WinLocalSid disabled -> 0 DACL rights, SeSecurityPrivilege enabled).
+     * Target child has full primary token (has WinLocalSid + SeSecurityPrivilege enabled).
+     * Duplicating sync_h (have=SYNCHRONIZE, no SACL) with MAXIMUM_ALLOWED|ACCESS_SYSTEM_SECURITY must cap DACL
+     * rights at 0 | have = SYNCHRONIZE (must NOT escalate to EVENT_ALL_ACCESS!). */
+    BOOL have_sec_priv = enable_sec_priv(tok);
+    CHECK(have_sec_priv, "enable SeSecurityPrivilege on process token err=%lu", GetLastError());
+    if (have_sec_priv) {
+        SID_AND_ATTRIBUTES dis_loc = { (PSID)loc_sid_buf, 0 };
+        HANDLE rest_sec = NULL, imp_sec = NULL;
+        ok = CreateRestrictedToken(tok, 0, 1, &dis_loc, 0, NULL, 0, NULL, &rest_sec);
+        CHECK(ok && rest_sec, "CreateRestrictedToken(rest_sec) err=%lu", GetLastError());
+        ok = DuplicateTokenEx(rest_sec, TOKEN_IMPERSONATE | TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                              NULL, SecurityImpersonation, TokenImpersonation, &imp_sec);
+        CHECK(ok && imp_sec, "DuplicateTokenEx(imp_sec) err=%lu", GetLastError());
+        CHECK(enable_sec_priv(imp_sec), "enable SeSecurityPrivilege on imp_sec err=%lu", GetLastError());
+
+        BYTE acl_buf[256];
+        ACL *acl = (ACL *)acl_buf;
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION), "InitAcl loc_only");
+        CHECK(AddAccessAllowedAce(acl, ACL_REVISION, EVENT_ALL_ACCESS, (PSID)loc_sid_buf), "Allow ALL Local");
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION), "InitSD loc_only");
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE), "SetDacl loc_only");
+
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
+        HANDLE ev_loc = CreateEventA(&sa, TRUE, TRUE, NULL);
+        CHECK(ev_loc != NULL, "CreateEvent(ev_loc) err=%lu", GetLastError());
+        HANDLE sync_h = NULL;
+        ok = DuplicateHandle(GetCurrentProcess(), ev_loc, GetCurrentProcess(), &sync_h, SYNCHRONIZE, FALSE, 0);
+        CHECK(ok && sync_h != NULL, "Dup(ev_loc -> sync_h) err=%lu", GetLastError());
+
+        char rdy_name[64], go_name[64], map_name[64];
+        snprintf(rdy_name, sizeof(rdy_name), "wave_bz_sacl_rdy_%lu", (unsigned long)GetCurrentProcessId());
+        snprintf(go_name, sizeof(go_name), "wave_bz_sacl_go_%lu", (unsigned long)GetCurrentProcessId());
+        snprintf(map_name, sizeof(map_name), "wave_bz_sacl_map_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE rdy_ev = CreateEventA(NULL, TRUE, FALSE, rdy_name);
+        HANDLE go_ev = CreateEventA(NULL, TRUE, FALSE, go_name);
+        HANDLE hmap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 64, map_name);
+        ULONG_PTR *shared = (ULONG_PTR *)MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, 64);
+        if (shared) shared[0] = 0;
+
+        char cmd[MAX_PATH + 128];
+        snprintf(cmd, sizeof(cmd), "\"%s\" --child-sacl-cap %s %s %s", exe, rdy_name, go_name, map_name);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "CreateProcess(--child-sacl-cap) err=%lu", GetLastError());
+        if (ok) {
+            CHECK(WaitForSingleObject(rdy_ev, 10000) == WAIT_OBJECT_0, "wait rdy_ev");
+            CHECK(SetThreadToken(NULL, imp_sec), "SetThreadToken(imp_sec) err=%lu", GetLastError());
+            HANDLE h_dup = NULL;
+            BOOL dok = DuplicateHandle(GetCurrentProcess(), sync_h, pi.hProcess, &h_dup,
+                                       MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY, FALSE, 0);
+            CHECK(dok && h_dup != NULL, "Dup(sync_h -> full_child, MAX|SACL) ok=%d err=%lu", dok, GetLastError());
+            CHECK(RevertToSelf(), "RevertToSelf(imp_sec)");
+            if (shared) shared[0] = (ULONG_PTR)h_dup;
+            SetEvent(go_ev);
+            DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+            DWORD code = 99;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CHECK(w == WAIT_OBJECT_0 && code == 0, "--child-sacl-cap w=%lu exit=%lu", (unsigned long)w, (unsigned long)code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (shared) UnmapViewOfFile(shared);
+        if (hmap) CloseHandle(hmap);
+        if (go_ev) CloseHandle(go_ev);
+        if (rdy_ev) CloseHandle(rdy_ev);
+        if (sync_h) CloseHandle(sync_h);
+        if (ev_loc) CloseHandle(ev_loc);
+        if (imp_sec) CloseHandle(imp_sec);
+        if (rest_sec) CloseHandle(rest_sec);
+    }
+
+    /* --- Case B (Finding #3): 0-access source handle + MAXIMUM_ALLOWED with disjoint dual-token rights ---
+     * Event DACL grants EVENT_MODIFY_STATE to WinLocalSid, SYNCHRONIZE to WinAuthenticatedUserSid.
+     * Child primary token disables WinLocalSid (only gets SYNCHRONIZE).
+     * Impersonation token disables WinAuthenticatedUserSid (only gets EVENT_MODIFY_STATE).
+     * Both same-process (in child) and cross-process (parent impersonating -> child) MAXIMUM_ALLOWED on a
+     * 0-rights source handle MUST fail with ERROR_ACCESS_DENIED. */
+    {
+        SID_AND_ATTRIBUTES dis_loc = { (PSID)loc_sid_buf, 0 };
+        SID_AND_ATTRIBUTES dis_auth = { (PSID)auth_sid_buf, 0 };
+        HANDLE rest_no_loc = NULL, rest_no_auth = NULL, imp_no_auth = NULL;
+        ok = CreateRestrictedToken(tok, 0, 1, &dis_loc, 0, NULL, 0, NULL, &rest_no_loc);
+        CHECK(ok && rest_no_loc, "CreateRestrictedToken(no_loc) err=%lu", GetLastError());
+        ok = CreateRestrictedToken(tok, 0, 1, &dis_auth, 0, NULL, 0, NULL, &rest_no_auth);
+        CHECK(ok && rest_no_auth, "CreateRestrictedToken(no_auth) err=%lu", GetLastError());
+        ok = DuplicateTokenEx(rest_no_auth, TOKEN_IMPERSONATE, NULL, SecurityImpersonation, TokenImpersonation, &imp_no_auth);
+        CHECK(ok && imp_no_auth, "DuplicateTokenEx(imp_no_auth) err=%lu", GetLastError());
+
+        BYTE acl_buf[256], ownr_sid_buf[100];
+        DWORD ownr_sz = sizeof(ownr_sid_buf);
+        CHECK(CreateWellKnownSid(WinCreatorOwnerRightsSid, NULL, (PSID)ownr_sid_buf, &ownr_sz), "WinCreatorOwnerRightsSid");
+        ACL *acl = (ACL *)acl_buf;
+        SECURITY_DESCRIPTOR sd;
+        CHECK(InitializeAcl(acl, sizeof(acl_buf), ACL_REVISION), "InitAcl disjoint");
+        /* Restrict implicit owner READ_CONTROL|WRITE_DAC to 0 so the two tokens have strictly disjoint rights */
+        CHECK(AddAccessAllowedAce(acl, ACL_REVISION, 0, (PSID)ownr_sid_buf), "OwnerRights 0");
+        CHECK(AddAccessAllowedAce(acl, ACL_REVISION, EVENT_MODIFY_STATE, (PSID)loc_sid_buf), "Allow MODIFY Local");
+        CHECK(AddAccessAllowedAce(acl, ACL_REVISION, SYNCHRONIZE, (PSID)auth_sid_buf), "Allow SYNC AuthUsers");
+        CHECK(InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION), "InitSD disjoint");
+        CHECK(SetSecurityDescriptorDacl(&sd, TRUE, acl, FALSE), "SetDacl disjoint");
+
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), &sd, FALSE };
+        HANDLE ev_dis = CreateEventA(&sa, TRUE, TRUE, NULL);
+        CHECK(ev_dis != NULL, "CreateEvent(ev_dis) err=%lu", GetLastError());
+        HANDLE h_zero = NULL;
+        ok = DuplicateHandle(GetCurrentProcess(), ev_dis, GetCurrentProcess(), &h_zero, 0, FALSE, 0);
+        CHECK(ok && h_zero != NULL, "Dup(ev_dis -> h_zero, 0) err=%lu", GetLastError());
+
+        char go_name[64], map_name[64];
+        snprintf(go_name, sizeof(go_name), "wave_bz_dis_go_%lu", (unsigned long)GetCurrentProcessId());
+        snprintf(map_name, sizeof(map_name), "wave_bz_dis_map_%lu", (unsigned long)GetCurrentProcessId());
+        HANDLE go_ev = CreateEventA(NULL, TRUE, FALSE, go_name);
+        HANDLE hmap = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 64, map_name);
+        ULONG_PTR *shared = (ULONG_PTR *)MapViewOfFile(hmap, FILE_MAP_ALL_ACCESS, 0, 0, 64);
+        if (shared) { shared[0] = 0; shared[1] = 0; }
+
+        char cmd[MAX_PATH + 128];
+        snprintf(cmd, sizeof(cmd), "\"%s\" --child-disjoint %s %s", exe, go_name, map_name);
+        STARTUPINFOA si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        ok = CreateProcessAsUserA(rest_no_loc, NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+        CHECK(ok, "CreateProcessAsUserA(--child-disjoint) err=%lu", GetLastError());
+        if (ok) {
+            /* Cross-process disjoint MAXIMUM_ALLOWED -> MUST FAIL with ERROR_ACCESS_DENIED */
+            CHECK(SetThreadToken(NULL, imp_no_auth), "SetThreadToken(imp_no_auth) err=%lu", GetLastError());
+            HANDLE h_out = NULL;
+            SetLastError(0xdeadbeef);
+            BOOL dok = DuplicateHandle(GetCurrentProcess(), h_zero, pi.hProcess, &h_out, MAXIMUM_ALLOWED, FALSE, 0);
+            CHECK(!dok && GetLastError() == ERROR_ACCESS_DENIED,
+                  "xproc disjoint 0-have MAXIMUM_ALLOWED ok=%d err=%lu (want ERROR_ACCESS_DENIED)", dok, GetLastError());
+            CHECK(RevertToSelf(), "RevertToSelf(imp_no_auth)");
+
+            /* Push h_zero (SAME_ACCESS) and imp_no_auth into child so child tests same-process disjoint MAXIMUM_ALLOWED */
+            HANDLE h_zero_child = NULL, h_imp_child = NULL;
+            CHECK(DuplicateHandle(GetCurrentProcess(), h_zero, pi.hProcess, &h_zero_child, 0, FALSE, DUPLICATE_SAME_ACCESS), "push h_zero");
+            CHECK(DuplicateHandle(GetCurrentProcess(), imp_no_auth, pi.hProcess, &h_imp_child, 0, FALSE, DUPLICATE_SAME_ACCESS), "push imp_no_auth");
+            if (shared) { shared[0] = (ULONG_PTR)h_zero_child; shared[1] = (ULONG_PTR)h_imp_child; }
+            SetEvent(go_ev);
+            DWORD w = WaitForSingleObject(pi.hProcess, 10000);
+            DWORD code = 99;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CHECK(w == WAIT_OBJECT_0 && code == 0, "--child-disjoint w=%lu exit=%lu", (unsigned long)w, (unsigned long)code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (shared) UnmapViewOfFile(shared);
+        if (hmap) CloseHandle(hmap);
+        if (go_ev) CloseHandle(go_ev);
+        if (h_zero) CloseHandle(h_zero);
+        if (ev_dis) CloseHandle(ev_dis);
+        if (imp_no_auth) CloseHandle(imp_no_auth);
+        if (rest_no_auth) CloseHandle(rest_no_auth);
+        if (rest_no_loc) CloseHandle(rest_no_loc);
+    }
+
+    CloseHandle(tok);
+}
+
+static int run_child_sacl_cap(const char *rdy_name, const char *go_name, const char *map_name)
+{
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return 2;
+    BOOL priv_ok = enable_sec_priv(tok);
+    CloseHandle(tok);
+    if (!priv_ok) return 3;
+
+    HANDLE rdy = OpenEventA(EVENT_MODIFY_STATE, FALSE, rdy_name);
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, go_name);
+    if (!rdy || !go) return 4;
+    SetEvent(rdy);
+    CloseHandle(rdy);
+    if (WaitForSingleObject(go, 10000) != WAIT_OBJECT_0) { CloseHandle(go); return 5; }
+    CloseHandle(go);
+
+    HANDLE hm = OpenFileMappingA(FILE_MAP_READ, FALSE, map_name);
+    HANDLE h_dup = NULL;
+    if (hm) {
+        ULONG_PTR *p = (ULONG_PTR *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 64);
+        if (p) { h_dup = (HANDLE)p[0]; UnmapViewOfFile(p); }
+        CloseHandle(hm);
+    }
+    CHECK(h_dup != NULL, "child-sacl-cap missing h_dup");
+    if (h_dup) {
+        /* Must NOT have EVENT_MODIFY_STATE (cap was 0 -> only have=SYNCHRONIZE | ACCESS_SYSTEM_SECURITY) */
+        SetLastError(0xdeadbeef);
+        BOOL sok = SetEvent(h_dup);
+        CHECK(!sok && GetLastError() == ERROR_ACCESS_DENIED,
+              "child-sacl-cap SetEvent(h_dup) should fail ACCESS_DENIED, ok=%d err=%lu", sok, GetLastError());
+        CHECK(WaitForSingleObject(h_dup, 0) == WAIT_OBJECT_0, "child-sacl-cap Wait(h_dup) should succeed");
+        CloseHandle(h_dup);
+    }
+    return g_fail ? 1 : 0;
+}
+
+static int run_child_disjoint(const char *go_name, const char *map_name)
+{
+    HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, go_name);
+    if (!go || WaitForSingleObject(go, 10000) != WAIT_OBJECT_0) return 2;
+    CloseHandle(go);
+
+    HANDLE hm = OpenFileMappingA(FILE_MAP_READ, FALSE, map_name);
+    HANDLE h_zero = NULL, h_imp = NULL;
+    if (hm) {
+        ULONG_PTR *p = (ULONG_PTR *)MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 64);
+        if (p) { h_zero = (HANDLE)p[0]; h_imp = (HANDLE)p[1]; UnmapViewOfFile(p); }
+        CloseHandle(hm);
+    }
+    CHECK(h_zero != NULL && h_imp != NULL, "child-disjoint missing handles");
+    if (h_zero && h_imp) {
+        CHECK(SetThreadToken(NULL, h_imp), "child-disjoint SetThreadToken err=%lu", GetLastError());
+        HANDLE h_out = NULL;
+        SetLastError(0xdeadbeef);
+        BOOL dok = DuplicateHandle(GetCurrentProcess(), h_zero, GetCurrentProcess(), &h_out, MAXIMUM_ALLOWED, FALSE, 0);
+        CHECK(!dok && GetLastError() == ERROR_ACCESS_DENIED,
+              "child-disjoint same-proc 0-have MAXIMUM_ALLOWED ok=%d err=%lu (want ERROR_ACCESS_DENIED)", dok, GetLastError());
+        CHECK(RevertToSelf(), "child-disjoint RevertToSelf");
+        CloseHandle(h_zero);
+        CloseHandle(h_imp);
+    }
+    return g_fail ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && strcmp(argv[1], "--child-sd") == 0)
         return run_child_sd();
+    if (argc >= 5 && strcmp(argv[1], "--child-sacl-cap") == 0)
+        return run_child_sacl_cap(argv[2], argv[3], argv[4]);
+    if (argc >= 4 && strcmp(argv[1], "--child-disjoint") == 0)
+        return run_child_disjoint(argv[2], argv[3]);
     if (argc >= 7 && strcmp(argv[1], "--child-dup-sync") == 0) {
         HANDLE go = OpenEventA(SYNCHRONIZE, FALSE, argv[5]);
         if (!go || WaitForSingleObject(go, 10000) != WAIT_OBJECT_0) return 3;
@@ -456,6 +748,8 @@ int main(int argc, char **argv)
     test_public_known_folders();
     test_spawn_sd_propagation(argv[0]);
     test_dual_token_duplicate_handle(argv[0]);
+    test_createprocess_bad_sd_probe(argv[0]);
+    test_max_allowed_review_edge_cases(argv[0]);
 
     if (g_fail) {
         fprintf(stderr, "TEST_WAVE_BZ_SEC_DUP_KF_1439 FAILED (%d)\n", g_fail);

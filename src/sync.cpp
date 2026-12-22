@@ -655,8 +655,12 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             if (err_out) *err_out = pe;
             return false;
         }
-        DWORD combined = prim_g ? (prim_g & cap) : cap;
-        *out_eff = (combined | have) & valid;
+        DWORD eff = ((prim_g & cap) | have) & valid;
+        if (!eff && !sacl && o->type != TT_OBJ_FILE) {
+            if (err_out) *err_out = ERROR_ACCESS_DENIED;
+            return false;
+        }
+        *out_eff = eff;
         return true;
     };
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && o->u.process.host, 0)) {   /* Windows checks a duplicate's new rights against the process */
