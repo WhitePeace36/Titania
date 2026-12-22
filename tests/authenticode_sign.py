@@ -58,10 +58,40 @@ def content(x):
     return x[v:v + n]
 
 
+def ca_init(d):
+    cnf = os.path.join(d, "ca.cnf")
+    open(os.path.join(d, "index.txt"), "w").close()
+    open(os.path.join(d, "serial"), "w").write("01\n")
+    with open(cnf, "w") as f:
+        f.write(
+            "[ca]\ndefault_ca=c\n[c]\ndir=%s\ndatabase=%s/index.txt\nnew_certs_dir=%s\nserial=%s/serial\n"
+            "default_md=sha256\npolicy=pol\ncopy_extensions=copy\n[pol]\ncommonName=supplied\norganizationName=optional\n"
+            "[req]\ndistinguished_name=dn\n[dn]\n"
+            "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
+            "[v3_leaf]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=codeSigning\n"
+            "[v3_tsa]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,timeStamping\n"
+            % (d, d, d, d)
+        )
+    return cnf
+
+
 def signer(d, ca, subject, eku, timestamp=None, issuer_der=None):
     """(certificate, key) paths in the temporary directory d"""
     key, cert = os.path.join(d, "k.pem"), os.path.join(d, "c.pem")
     if not ca:
+        if timestamp in ("legacy-raw-expired", "legacy-raw-expired-bad"):
+            cnf = ca_init(d)
+            rkey, rcsr, rcert = os.path.join(d, "rk.pem"), os.path.join(d, "r.csr"), os.path.join(d, "rc.pem")
+            lcsr = os.path.join(d, "l.csr")
+            ossl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Expired Test Root/O=Titania",
+                 "-keyout", rkey, "-out", rcsr, "-config", cnf)
+            ossl("ca", "-batch", "-notext", "-selfsign", "-config", cnf, "-keyfile", rkey, "-in", rcsr, "-out", rcert,
+                 "-startdate", "20190101000000Z", "-enddate", "20350101000000Z", "-extensions", "v3_ca")
+            ossl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Expired Signer/O=Titania",
+                 "-keyout", key, "-out", lcsr, "-config", cnf)
+            ossl("ca", "-batch", "-notext", "-config", cnf, "-cert", rcert, "-keyfile", rkey, "-in", lcsr, "-out", cert,
+                 "-startdate", "20200101000000Z", "-enddate", "20210101000000Z", "-extensions", "v3_leaf")
+            return cert, key
         extra = ["-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,digitalSignature,keyCertSign"] if timestamp else []
         ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Signer/O=Titania",
              "-days", "2", "-keyout", key, "-out", cert, *extra)
@@ -110,12 +140,22 @@ def reissue(d, cert, key, root):
 def timestamped(sig_der, d, cert, key, kind):
     """the CMS signature with a timestamp over its signer's signature value"""
     tkey, tcsr, tcert, ext = (os.path.join(d, n) for n in ("t.key", "t.csr", "t.pem", "t.cnf"))
-    with open(ext, "w") as f:
-        f.write("[v3]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\n" +
-                ("extendedKeyUsage=codeSigning\n" if kind == "legacy-noeku" else "extendedKeyUsage=critical,timeStamping\n"))
-    ossl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Timestamper/O=Titania", "-keyout", tkey, "-out", tcsr)
-    ossl("x509", "-req", "-in", tcsr, "-CA", cert, "-CAkey", key, "-set_serial", str(int.from_bytes(os.urandom(8), "big")),
-         "-days", "2", "-extfile", ext, "-extensions", "v3", "-out", tcert)
+    expired = kind in ("legacy-raw-expired", "legacy-raw-expired-bad")
+    raw_pkcs1 = kind in ("legacy-raw", "legacy-raw-bad", "legacy-raw-expired", "legacy-raw-expired-bad")
+    if expired:
+        cnf = os.path.join(d, "ca.cnf")
+        ossl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Expired Timestamper/O=Titania",
+             "-keyout", tkey, "-out", tcsr, "-config", cnf)
+        ossl("ca", "-batch", "-notext", "-config", cnf, "-cert", os.path.join(d, "rc.pem"),
+             "-keyfile", os.path.join(d, "rk.pem"), "-in", tcsr, "-out", tcert,
+             "-startdate", "20200101000000Z", "-enddate", "20210101000000Z", "-extensions", "v3_tsa")
+    else:
+        with open(ext, "w") as f:
+            f.write("[v3]\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\n" +
+                    ("extendedKeyUsage=codeSigning\n" if kind == "legacy-noeku" else "extendedKeyUsage=critical,timeStamping\n"))
+        ossl("req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Titania Test Timestamper/O=Titania", "-keyout", tkey, "-out", tcsr)
+        ossl("x509", "-req", "-in", tcsr, "-CA", cert, "-CAkey", key, "-set_serial", str(int.from_bytes(os.urandom(8), "big")),
+             "-days", "2", "-extfile", ext, "-extensions", "v3", "-out", tcert)
     subprocess.run(["openssl", "x509", "-in", tcert, "-outform", "DER", "-out", tcert + ".der"], check=True)
     tder = open(tcert + ".der", "rb").read()
     ci = elements(sig_der)
@@ -132,20 +172,30 @@ def timestamped(sig_der, d, cert, key, kind):
         ossl("ts", "-reply", "-config", os.path.join(d, "ts.cnf"), "-queryfile", os.path.join(d, "q.tsq"), "-token_out", "-out", os.path.join(d, "tok.der"))
         attr = der(0x30, der(0x06, bytes.fromhex("2b0601040182370303 01".replace(" ", ""))) + der(0x31, open(os.path.join(d, "tok.der"), "rb").read()))
     else:
-        when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=2 if kind == "legacy-future" else 0)
+        when = datetime.datetime(2020, 6, 1, 0, 0, 0, tzinfo=datetime.timezone.utc) if expired else (
+            datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=2 if kind == "legacy-future" else 0))
+        md_digest = hashlib.sha1(sigval).digest() if raw_pkcs1 else hashlib.sha256(sigval).digest()
+        md_oid = bytes.fromhex("2b0e03021a") if raw_pkcs1 else bytes.fromhex("608648016503040201")
         attrs = [der(0x30, der(0x06, bytes.fromhex("2a864886f70d010903")) + der(0x31, der(0x06, bytes.fromhex("2a864886f70d010701")))),
                  der(0x30, der(0x06, bytes.fromhex("2a864886f70d010905")) + der(0x31, der(0x17, when.strftime("%y%m%d%H%M%SZ").encode()))),
-                 der(0x30, der(0x06, bytes.fromhex("2a864886f70d010904")) + der(0x31, der(0x04, hashlib.sha256(sigval).digest())))]
+                 der(0x30, der(0x06, bytes.fromhex("2a864886f70d010904")) + der(0x31, der(0x04, md_digest)))]
         attrs.sort()
-        open(os.path.join(d, "a.der"), "wb").write(der(0x31, b"".join(attrs)))
-        subprocess.run(["openssl", "dgst", "-sha256", "-sign", tkey, "-out", os.path.join(d, "a.sig"), os.path.join(d, "a.der")], check=True)
+        aset = der(0x31, b"".join(attrs))
+        if raw_pkcs1:
+            # Legacy VeriSign/Symantec TSA: PKCS#1 v1.5 over the raw digest (no DigestInfo wrapper).
+            open(os.path.join(d, "a.hash"), "wb").write(hashlib.sha1(aset).digest())
+            ossl("pkeyutl", "-sign", "-inkey", tkey, "-in", os.path.join(d, "a.hash"),
+                 "-out", os.path.join(d, "a.sig"), "-pkeyopt", "rsa_padding_mode:pkcs1")
+        else:
+            open(os.path.join(d, "a.der"), "wb").write(aset)
+            subprocess.run(["openssl", "dgst", "-sha256", "-sign", tkey, "-out", os.path.join(d, "a.sig"), os.path.join(d, "a.der")], check=True)
         csig = bytearray(open(os.path.join(d, "a.sig"), "rb").read())
-        if kind == "legacy-bad":
+        if kind in ("legacy-bad", "legacy-raw-bad", "legacy-raw-expired-bad"):
             csig[len(csig) // 2] ^= 1
         tt = elements(elements(tder)[0])
         if tt[0][0] != 0xA0:
             tt.insert(0, b"")
-        cs = der(0x30, der(0x02, b"\x01") + der(0x30, tt[3] + tt[1]) + der(0x30, der(0x06, bytes.fromhex("608648016503040201")) + b"\x05\x00") +
+        cs = der(0x30, der(0x02, b"\x01") + der(0x30, tt[3] + tt[1]) + der(0x30, der(0x06, md_oid) + b"\x05\x00") +
                  der(0xA0, b"".join(attrs)) + der(0x30, der(0x06, bytes.fromhex("2a864886f70d010101")) + b"\x05\x00") + der(0x04, bytes(csig)))
         attr = der(0x30, der(0x06, bytes.fromhex("2a864886f70d010906")) + der(0x31, cs))
         sd = [der(0xA0, content(x) + tder) if x[0] == 0xA0 else x for x in sd]   # the timestamper's certificate in the signature
@@ -165,8 +215,9 @@ def pkcs7(digest, ca=None, subject="/C=US/O=Microsoft Corporation/CN=Microsoft C
         ind, sig = os.path.join(d, "ind.der"), os.path.join(d, "sig.der")
         open(ind, "wb").write(indirect)
         cert, key = signer(d, ca, subject, eku, timestamp, issuer_der)
+        extra_certs = ["-certfile", os.path.join(d, "rc.pem")] if timestamp in ("legacy-raw-expired", "legacy-raw-expired-bad") else []
         ossl("cms", "-sign", "-binary", "-nodetach", "-econtent_type", "1.3.6.1.4.1.311.2.1.4", "-md", "sha256",
-             "-in", ind, "-signer", cert, "-inkey", key, "-outform", "DER", "-out", sig)
+             "-in", ind, "-signer", cert, "-inkey", key, *extra_certs, "-outform", "DER", "-out", sig)
         out = open(sig, "rb").read()
         return timestamped(out, d, cert, key, timestamp) if timestamp else out
     finally:
@@ -182,7 +233,8 @@ def main():
     ap.add_argument("--ca")
     ap.add_argument("--subject", default="/C=US/O=Microsoft Corporation/CN=Microsoft Corporation")
     ap.add_argument("--eku", default="codeSigning")
-    ap.add_argument("--timestamp", choices=("rfc3161", "legacy", "legacy-future", "legacy-bad", "legacy-noeku"))
+    ap.add_argument("--timestamp", choices=("rfc3161", "legacy", "legacy-future", "legacy-bad", "legacy-noeku",
+                                            "legacy-raw", "legacy-raw-bad", "legacy-raw-expired", "legacy-raw-expired-bad"))
     ap.add_argument("--issuer-der")
     a = ap.parse_args()
     data = bytearray(open(a.inp, "rb").read())

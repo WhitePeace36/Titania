@@ -895,7 +895,7 @@ if want authenticode; then
 if command -v openssl >/dev/null && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed.exe 2>/dev/null; then
     python3 -I -c "import sys; d=bytearray(open(sys.argv[1],'rb').read()); d[0x400]^=1; open(sys.argv[2],'wb').write(d)" $T/signed.exe $T/tampered.exe
     # timestamped copies (RFC 3161, countersignature now / in two days / broken) and one whose signer names a listed root as issuer
-    for k in ts:rfc3161 tsl:legacy tsfut:legacy-future tsbad:legacy-bad tsnoeku:legacy-noeku; do python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed_${k%%:*}.exe --timestamp ${k#*:} 2>/dev/null; done
+    for k in ts:rfc3161 tsl:legacy tsfut:legacy-future tsbad:legacy-bad tsnoeku:legacy-noeku tsraw:legacy-raw tsrawbad:legacy-raw-bad tsrawexp:legacy-raw-expired tsrawexpbad:legacy-raw-expired-bad; do python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed_${k%%:*}.exe --timestamp ${k#*:} 2>/dev/null; done
     python3 -I tests/crypt32_trust_fixtures.py fetch3_root $T/fetch3_root.der && python3 -I tests/authenticode_sign.py $T/hello.exe $T/signed_fake.exe --issuer-der $T/fetch3_root.der 2>/dev/null
     par_group authenticode
     run "Authenticode (WinVerifyTrust, CryptQueryObject, signer info)" "AUTHENTICODE OK" env TITANIA_STRICT=1 ../titania authenticode.exe signed.exe tampered.exe hello.exe

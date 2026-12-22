@@ -147,6 +147,14 @@ bool pkey_verify(EVP_PKEY *k, const EVP_MD *md, const bytes &digest, const bytes
     bool ok = c && EVP_PKEY_verify_init(c) == 1 && (!is_rsa || EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) == 1) &&
               EVP_PKEY_CTX_set_signature_md(c, md) == 1 && EVP_PKEY_verify(c, sig.data(), sig.size(), digest.data(), digest.size()) == 1;
     EVP_PKEY_CTX_free(c);
+    if (!ok && is_rsa && !digest.empty()) {
+        /* Raw PKCS#1 v1.5 without DigestInfo (legacy VeriSign/Symantec Authenticode countersignatures). */
+        EVP_PKEY_CTX *rc = EVP_PKEY_CTX_new(k, NULL);
+        ok = rc && EVP_PKEY_verify_init(rc) == 1 &&
+             EVP_PKEY_CTX_set_rsa_padding(rc, RSA_PKCS1_PADDING) == 1 &&
+             EVP_PKEY_verify(rc, sig.data(), sig.size(), digest.data(), digest.size()) == 1;
+        EVP_PKEY_CTX_free(rc);
+    }
     if (!ok && is_rsa) {
         EVP_PKEY_CTX *pc = EVP_PKEY_CTX_new(k, NULL);
         ok = pc && EVP_PKEY_verify_init(pc) == 1 &&

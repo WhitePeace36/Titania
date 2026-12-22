@@ -176,6 +176,9 @@ static void timestamps(const WCHAR *untimestamped)
         { L"signed_tsbad.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
         /* re-check R1: a timestamper without the time stamping usage makes no timestamp */
         { L"signed_tsnoeku.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
+        /* Legacy VeriSign/Symantec raw-digest PKCS#1 v1.5 countersignatures (no DigestInfo wrapper) */
+        { L"signed_tsraw.exe", 0, CERT_E_UNTRUSTEDROOT },
+        { L"signed_tsrawbad.exe", CERT_E_UNTRUSTEDROOT, CERT_E_UNTRUSTEDROOT },
     };
     for (unsigned i = 0; i < sizeof cases / sizeof cases[0] + 1; i++) {
         const WCHAR *f = i < sizeof cases / sizeof cases[0] ? cases[i].file : untimestamped;
@@ -198,6 +201,147 @@ static void timestamps(const WCHAR *untimestamped)
         CHECK(r == 0, "%ls, root enabled again: %#lx", f, r);
         CHECK(CertDeleteCertificateFromStore(root), "%ls: signer removed from the Root store", f);
     }
+    /* Expired leaf + expired TSA (2020-2021) with legacy VeriSign/Symantec raw-digest PKCS#1 v1.5
+     * countersignature timestamped 2020-06-01T00:00:00Z (0x01d637a797cf0000): must pass WinVerifyTrust,
+     * populate sftVerifyAsOf & a time-valid state-data chain (both cold and verdict-cached), reject
+     * WTD_LIFETIME_SIGNING_FLAG and tampered countersignatures with CERT_E_EXPIRED, and verify via
+     * CryptMsgVerifyCountersignatureEncoded. */
+    if (GetFileAttributesW(L"signed_tsrawexp.exe") != INVALID_FILE_ATTRIBUTES) {
+        const ULONGLONG want_ft = 0x01d637a797cf0000ULL; /* 2020-06-01 00:00:00Z */
+        HCERTSTORE st = NULL; HCRYPTMSG msg = NULL;
+        DWORD enc = 0, content = 0, format = 0;
+        PCCERT_CONTEXT root = NULL;
+        if (CryptQueryObject(CERT_QUERY_OBJECT_FILE, L"signed_tsrawexp.exe", CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                             CERT_QUERY_FORMAT_FLAG_BINARY, 0, &enc, &content, &format, &st, &msg, NULL)) {
+            HCERTSTORE rstore = CertOpenSystemStoreW(0, L"Root");
+            PCCERT_CONTEXT c = NULL;
+            while ((c = CertEnumCertificatesInStore(st, c)) != NULL) {
+                if (CertCompareCertificateName(enc, &c->pCertInfo->Issuer, &c->pCertInfo->Subject)) {
+                    if (rstore) CertAddCertificateContextToStore(rstore, c, CERT_STORE_ADD_REPLACE_EXISTING, &root);
+                    CertFreeCertificateContext(c);
+                    break;
+                }
+            }
+            if (rstore) CertCloseStore(rstore, 0);
+            /* Direct CryptMsgVerifyCountersignatureEncoded check (src/crypt_cmsg.cpp sibling) */
+            DWORD sil = 0, csi_len = 0, si_dec_len = 0;
+            CHECK(CryptMsgGetParam(msg, CMSG_ENCODED_SIGNER, 0, NULL, &sil) && sil > 0, "tsrawexp encoded signer len");
+            BYTE *si_enc = sil ? (BYTE *)malloc(sil) : NULL;
+            CHECK(si_enc && CryptMsgGetParam(msg, CMSG_ENCODED_SIGNER, 0, si_enc, &sil), "tsrawexp encoded signer");
+            CHECK(CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &si_dec_len) && si_dec_len > 0, "tsrawexp signer info len");
+            CMSG_SIGNER_INFO *si_dec = si_dec_len ? (CMSG_SIGNER_INFO *)malloc(si_dec_len) : NULL;
+            if (si_enc && si_dec && CryptMsgGetParam(msg, CMSG_SIGNER_INFO_PARAM, 0, si_dec, &si_dec_len)) {
+                BYTE *csi = NULL;
+                for (DWORD i = 0; i < si_dec->UnauthAttrs.cAttr; i++) {
+                    if (!strcmp(si_dec->UnauthAttrs.rgAttr[i].pszObjId, szOID_RSA_counterSign) &&
+                        si_dec->UnauthAttrs.rgAttr[i].cValue >= 1) {
+                        csi = si_dec->UnauthAttrs.rgAttr[i].rgValue[0].pbData;
+                        csi_len = si_dec->UnauthAttrs.rgAttr[i].rgValue[0].cbData;
+                        break;
+                    }
+                }
+                CHECK(csi && csi_len > 16, "tsrawexp countersignature attr present");
+                PCCERT_CONTEXT tsa = NULL;
+                PCCERT_CONTEXT it = NULL;
+                while ((it = CertEnumCertificatesInStore(st, it)) != NULL) {
+                    WCHAR nm[128] = L"";
+                    CertGetNameStringW(it, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, NULL, nm, 128);
+                    if (!wcscmp(nm, L"Titania Expired Timestamper")) { tsa = it; break; }
+                }
+                CHECK(tsa != NULL, "tsrawexp TSA cert found");
+                if (csi && tsa) {
+                    CHECK(CryptMsgVerifyCountersignatureEncoded(0, PKCS_7_ASN_ENCODING, si_enc, sil, csi, csi_len, tsa->pCertInfo),
+                          "CryptMsgVerifyCountersignatureEncoded raw PKCS1");
+                    BYTE *bad = (BYTE *)malloc(csi_len);
+                    if (bad) {
+                        memcpy(bad, csi, csi_len);
+                        bad[csi_len - 8] ^= 1;
+                        SetLastError(0);
+                        CHECK(!CryptMsgVerifyCountersignatureEncoded(0, PKCS_7_ASN_ENCODING, si_enc, sil, bad, csi_len, tsa->pCertInfo),
+                              "CryptMsgVerifyCountersignatureEncoded rejects tampered raw PKCS1");
+                        free(bad);
+                    }
+                    CertFreeCertificateContext(tsa);
+                }
+            }
+            free(si_enc); free(si_dec);
+            CryptMsgClose(msg);
+            CertCloseStore(st, 0);
+        }
+        CHECK(root != NULL, "tsrawexp root added to Root store");
+        if (root) {
+            for (int pass = 0; pass < 2; pass++) {
+                WINTRUST_FILE_INFO fi = { sizeof fi };
+                fi.pcwszFilePath = L"signed_tsrawexp.exe";
+                GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                WINTRUST_DATA wd = { sizeof wd };
+                wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+                wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+                wd.dwStateAction = WTD_STATEACTION_VERIFY;
+                wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL;
+                LONG r = WinVerifyTrust(NULL, &action, &wd);
+                CHECK(r == 0 && wd.hWVTStateData, "tsrawexp pass %d: %#lx", pass, r);
+                CRYPT_PROVIDER_DATA *pd = wd.hWVTStateData ? WTHelperProvDataFromStateData(wd.hWVTStateData) : NULL;
+                CRYPT_PROVIDER_SGNR *sg = pd ? WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0) : NULL;
+                CRYPT_PROVIDER_CERT *pc = sg ? WTHelperGetProvCertFromChain(sg, 0) : NULL;
+                ULONGLONG got_ft = sg ? (((ULONGLONG)sg->sftVerifyAsOf.dwHighDateTime << 32) | sg->sftVerifyAsOf.dwLowDateTime) : 0;
+                CHECK(got_ft == want_ft, "tsrawexp pass %d sftVerifyAsOf=%#llx expected %#llx", pass, (unsigned long long)got_ft, (unsigned long long)want_ft);
+                CHECK(sg && sg->pChainContext && sg->pChainContext->TrustStatus.dwErrorStatus == 0,
+                      "tsrawexp pass %d chain err=%#lx", pass, sg && sg->pChainContext ? sg->pChainContext->TrustStatus.dwErrorStatus : 0xdeadbeefUL);
+                CHECK(pc && pc->dwError == 0, "tsrawexp pass %d cert dwError=%#lx", pass, pc ? pc->dwError : 0xdeadbeefUL);
+                wd.dwStateAction = WTD_STATEACTION_CLOSE;
+                WinVerifyTrust(NULL, &action, &wd);
+            }
+            /* WTD_LIFETIME_SIGNING_FLAG must ignore the timestamp and reject the expired leaf */
+            {
+                WINTRUST_FILE_INFO fi = { sizeof fi };
+                fi.pcwszFilePath = L"signed_tsrawexp.exe";
+                GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+                WINTRUST_DATA wd = { sizeof wd };
+                wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+                wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi;
+                wd.dwStateAction = WTD_STATEACTION_VERIFY;
+                wd.dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL | WTD_LIFETIME_SIGNING_FLAG;
+                LONG r = WinVerifyTrust(NULL, &action, &wd);
+                CHECK(r == CERT_E_EXPIRED, "tsrawexp lifetime signing: %#lx", r);
+                CRYPT_PROVIDER_DATA *pd = wd.hWVTStateData ? WTHelperProvDataFromStateData(wd.hWVTStateData) : NULL;
+                CRYPT_PROVIDER_SGNR *sg = pd ? WTHelperGetProvSignerFromChain(pd, 0, FALSE, 0) : NULL;
+                ULONGLONG got_ft = sg ? (((ULONGLONG)sg->sftVerifyAsOf.dwHighDateTime << 32) | sg->sftVerifyAsOf.dwLowDateTime) : 0;
+                CHECK(got_ft != want_ft, "tsrawexp lifetime signing sftVerifyAsOf must not use timestamp");
+                CHECK(sg && sg->pChainContext && (sg->pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID),
+                      "tsrawexp lifetime signing chain err=%#lx", sg && sg->pChainContext ? sg->pChainContext->TrustStatus.dwErrorStatus : 0UL);
+                wd.dwStateAction = WTD_STATEACTION_CLOSE;
+                WinVerifyTrust(NULL, &action, &wd);
+            }
+            CHECK(CertDeleteCertificateFromStore(root), "tsrawexp root removed");
+        }
+    } else printf("skip signed_tsrawexp.exe: missing\n");
+    if (GetFileAttributesW(L"signed_tsrawexpbad.exe") != INVALID_FILE_ATTRIBUTES) {
+        HCERTSTORE st = NULL; HCRYPTMSG msg = NULL;
+        DWORD enc = 0, content = 0, format = 0;
+        PCCERT_CONTEXT root = NULL;
+        if (CryptQueryObject(CERT_QUERY_OBJECT_FILE, L"signed_tsrawexpbad.exe", CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+                             CERT_QUERY_FORMAT_FLAG_BINARY, 0, &enc, &content, &format, &st, &msg, NULL)) {
+            HCERTSTORE rstore = CertOpenSystemStoreW(0, L"Root");
+            PCCERT_CONTEXT c = NULL;
+            while ((c = CertEnumCertificatesInStore(st, c)) != NULL) {
+                if (CertCompareCertificateName(enc, &c->pCertInfo->Issuer, &c->pCertInfo->Subject)) {
+                    if (rstore) CertAddCertificateContextToStore(rstore, c, CERT_STORE_ADD_REPLACE_EXISTING, &root);
+                    CertFreeCertificateContext(c);
+                    break;
+                }
+            }
+            if (rstore) CertCloseStore(rstore, 0);
+            CryptMsgClose(msg);
+            CertCloseStore(st, 0);
+        }
+        CHECK(root != NULL, "tsrawexpbad root added");
+        if (root) {
+            LONG r = verify_flags(L"signed_tsrawexpbad.exe", WTD_CACHE_ONLY_URL_RETRIEVAL);
+            CHECK(r == CERT_E_EXPIRED, "tsrawexpbad must fail CERT_E_EXPIRED: %#lx", r);
+            CHECK(CertDeleteCertificateFromStore(root), "tsrawexpbad root removed");
+        }
+    } else printf("skip signed_tsrawexpbad.exe: missing\n");
     /* review 101 F8: WTD_CACHE_ONLY_URL_RETRIEVAL reaches the chain. The signer names a root of the Microsoft Root
      * Program (not compiled in) as issuer, which RootDirUrl has: fetched, the chain is complete and its signature
      * bad; without URL retrieval it stays partial. */

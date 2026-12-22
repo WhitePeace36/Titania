@@ -1210,6 +1210,18 @@ bool verify_signer_sig(const PKCS7_SIGNER_INFO *si, X509 *signer, const EVP_MD *
     } else {
         ok = EVP_DigestVerifyInit(c, NULL, md, NULL, pk) == 1 &&
              EVP_DigestVerify(c, sig, (size_t)siglen, abuf, (size_t)alen) == 1;
+        if (!ok && EVP_PKEY_get_base_id(pk) == EVP_PKEY_RSA) {
+            /* Legacy VeriSign/Symantec Authenticode countersignatures (and Windows CAPI
+             * CPVerifySignature) sign the raw digest with PKCS#1 v1.5 without a DigestInfo wrapper. */
+            unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+            if (EVP_Digest(abuf, (size_t)alen, h, &hl, md, NULL) == 1 && hl > 0) {
+                EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new(pk, NULL);
+                ok = pctx && EVP_PKEY_verify_init(pctx) == 1 &&
+                     EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) > 0 &&
+                     EVP_PKEY_verify(pctx, sig, (size_t)siglen, h, hl) == 1;
+                EVP_PKEY_CTX_free(pctx);
+            }
+        }
     }
     EVP_MD_CTX_free(c);
     return ok;
@@ -1510,51 +1522,54 @@ uint64_t timestamp_ft(PKCS7 *p7, DWORD flags)
         const ASN1_OBJECT *aobj = X509_ATTRIBUTE_get0_object(a);
         if (!aobj) continue;
         char o[64]; OBJ_obj2txt(o, sizeof o, aobj, 1);
-        const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, 0);
-        if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
-        const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence); long n = asn1_len(v->value.sequence);
-        if (!p || n <= 0) continue;
-        uint64_t ft = 0;
-        if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
-            std::vector<unsigned char> tst;
-            PKCS7 *t = d2i_PKCS7(NULL, &p, n);
-            bool whole = true; X509 *tsa = nullptr;
-            if (t && PKCS7_type_is_signed(t) && t->d.sign && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
-                const unsigned char *q = tst.data();
-                if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
-                    TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
-                    X509_ALGOR *malg = mi ? TS_MSG_IMPRINT_get_algo(mi) : nullptr;
-                    const EVP_MD *md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
-                    ASN1_OCTET_STRING *want = mi ? TS_MSG_IMPRINT_get_msg(mi) : nullptr;
-                    unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
-                    if (md && want && ASN1_STRING_get0_data(want) && EVP_Digest(sv, sn, h, &hl, md, NULL) &&
-                        (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
-                        ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
-                    TS_TST_INFO_free(ti);
+        int nval = X509_ATTRIBUTE_count(a);
+        for (int j = 0; j < nval; j++) {
+            const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
+            if (!v || v->type != V_ASN1_SEQUENCE || !v->value.sequence) continue;
+            const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence); long n = asn1_len(v->value.sequence);
+            if (!p || n <= 0) continue;
+            uint64_t ft = 0;
+            if (!strcmp(o, "1.3.6.1.4.1.311.3.3.1")) {
+                std::vector<unsigned char> tst;
+                PKCS7 *t = d2i_PKCS7(NULL, &p, n);
+                bool whole = true; X509 *tsa = nullptr;
+                if (t && PKCS7_type_is_signed(t) && t->d.sign && signed_content(t, tst, &whole) && whole && !verify_signer(t, tst, true, &tsa)) {
+                    const unsigned char *q = tst.data();
+                    if (TS_TST_INFO *ti = d2i_TS_TST_INFO(NULL, &q, (long)tst.size())) {
+                        TS_MSG_IMPRINT *mi = TS_TST_INFO_get_msg_imprint(ti);
+                        X509_ALGOR *malg = mi ? TS_MSG_IMPRINT_get_algo(mi) : nullptr;
+                        const EVP_MD *md = (malg && malg->algorithm) ? EVP_get_digestbyobj(malg->algorithm) : nullptr;
+                        ASN1_OCTET_STRING *want = mi ? TS_MSG_IMPRINT_get_msg(mi) : nullptr;
+                        unsigned char h[EVP_MAX_MD_SIZE]; unsigned hl = 0;
+                        if (md && want && ASN1_STRING_get0_data(want) && EVP_Digest(sv, sn, h, &hl, md, NULL) &&
+                            (unsigned)asn1_len(want) == hl && !memcmp(ASN1_STRING_get0_data(want), h, hl))
+                            ft = asn1_time_ft(TS_TST_INFO_get_time(ti));
+                        TS_TST_INFO_free(ti);
+                    }
+                    if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tsa, t->d.sign->cert, t->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
                 }
-                if (ft && (!tsa_eku_ok(tsa) || chain_verdict(tsa, t->d.sign->cert, t->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags))) ft = 0;
+                PKCS7_free(t);
+            } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
+                PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
+                X509 *x = (cs && cs->issuer_and_serial && cs->issuer_and_serial->issuer && cs->issuer_and_serial->serial)
+                    ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial)
+                    : nullptr;
+                if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
+                    const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
+                    if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
+                    if (ft && chain_verdict(x, p7->d.sign->cert, p7->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
+                }
+                PKCS7_SIGNER_INFO_free(cs);
             }
-            PKCS7_free(t);
-        } else if (!strcmp(o, "1.2.840.113549.1.9.6")) {
-            PKCS7_SIGNER_INFO *cs = d2i_PKCS7_SIGNER_INFO(NULL, &p, n);
-            X509 *x = (cs && cs->issuer_and_serial && cs->issuer_and_serial->issuer && cs->issuer_and_serial->serial)
-                ? X509_find_by_issuer_and_serial(p7->d.sign->cert, cs->issuer_and_serial->issuer, cs->issuer_and_serial->serial)
-                : nullptr;
-            if (x && tsa_eku_ok(x) && signer_attrs_ok(cs, x, sv, sn)) {
-                const ASN1_TYPE *st = PKCS7_get_signed_attribute(cs, NID_pkcs9_signingTime);
-                if (st && (st->type == V_ASN1_UTCTIME || st->type == V_ASN1_GENERALIZEDTIME)) ft = asn1_time_ft(st->value.utctime);
-                if (ft && chain_verdict(x, p7->d.sign->cert, p7->d.sign->crl, "1.3.6.1.5.5.7.3.8", ft, flags)) ft = 0;
-            }
-            PKCS7_SIGNER_INFO_free(cs);
+            if (ft) return ft;
         }
-        if (ft) return ft;
     }
     return 0;
 }
 /* verdicts of signatures this process has verified (like the chain engine's cache): SHA-256 of the
  * signature blob (signer, certificates, timestamps), the chain flags and the weak-hash and root update
  * policy values; only successes, for 30 s at most and only while no trusted store changed */
-struct verdict_entry { unsigned char key[32]; unsigned gen; uint64_t at; };
+struct verdict_entry { unsigned char key[32]; unsigned gen; uint64_t at; uint64_t ts; };
 uint64_t verdict_now_ms() { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 DWORD hklm_dword(const char16_t *key, const char16_t *name)
 {
@@ -1580,23 +1595,26 @@ void verdict_key(const std::vector<unsigned char> &sig, DWORD flags, unsigned ch
     EVP_DigestFinal_ex(c, key, &l);
     EVP_MD_CTX_free(c);
 }
-bool verdict_cached(const unsigned char key[32])
+bool verdict_cached(const unsigned char key[32], uint64_t *ts_out = nullptr)
 {
     unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
     uint64_t now = verdict_now_ms();
-    if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g && now - v.at < 30000) return true;   /* 30 s at most */
+    if (verdicts) for (auto &v : *verdicts) if (!memcmp(v.key, key, 32) && v.gen == g && now - v.at < 30000) {
+        if (ts_out) *ts_out = v.ts;
+        return true;   /* 30 s at most */
+    }
     return false;
 }
-void verdict_remember(const unsigned char key[32])
+void verdict_remember(const unsigned char key[32], uint64_t ts)
 {
     unsigned g = trust_generation();
     tt::ScopedLock l(verdict_lock);
     if (!verdicts) verdicts = new std::vector<verdict_entry>();
     uint64_t now = verdict_now_ms();
-    for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; v.at = now; return; }
+    for (auto &v : *verdicts) if (!memcmp(v.key, key, 32)) { v.gen = g; v.at = now; v.ts = ts; return; }
     if (verdicts->size() >= 256) verdicts->erase(verdicts->begin());
-    verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now;
+    verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now; v.ts = ts;
     verdicts->push_back(v);
 }
 /* Extract nested Authenticode signatures (szOID_NESTED_SIGNATURE = 1.3.6.1.4.1.311.2.4.1) from a primary PKCS#7 */
@@ -1643,8 +1661,9 @@ void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vec
 LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::string &name,
                    bool root_store = true, DWORD chain_flags = 0,
                    std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false,
-                   bool lifetime_signing = false)
+                   bool lifetime_signing = false, uint64_t *verified_ts = nullptr)
 {
+    if (verified_ts) *verified_ts = 0;
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x8009200D;   /* CRYPT_E_BAD_MSG */
     std::vector<unsigned char> content, want, have;
@@ -1671,10 +1690,15 @@ LONG verify_pe_sig(Bytes f, const std::vector<unsigned char> &sig, const std::st
     if (!r && root_store && !hash_only) {
         unsigned char key[32];
         verdict_key(sig, chain_flags | (lifetime_signing ? 0x800u : 0u), key);
-        if (!verdict_cached(key)) {
+        uint64_t ts = 0;
+        if (verdict_cached(key, &ts)) {
+            if (verified_ts) *verified_ts = ts;
+        } else {
+            ts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, chain_flags);
+            if (verified_ts) *verified_ts = ts;
             r = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
-                              timestamp_ft(m->p7, chain_flags), chain_flags, lifetime_signing);
-            if (!r) verdict_remember(key);
+                              ts, chain_flags, lifetime_signing);
+            if (!r) verdict_remember(key, ts);
         }
     }
     if (!r && signer && __builtin_expect(tt_debug, 0)) {
@@ -2094,7 +2118,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                              const std::vector<unsigned char> *primary_sig = nullptr,
                              const std::vector<std::vector<unsigned char>> *secondary_sigs = nullptr,
                              DWORD verified_idx = 0, DWORD attempt_count = 1,
-                             void *sig_settings = nullptr)
+                             void *sig_settings = nullptr, uint64_t ts = 0, DWORD cf = 0)
 {
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd);
@@ -2133,7 +2157,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
             if (sgnr) {
                 sgnr->cbStruct = sizeof *sgnr;
                 sgnr->psSigner = si;
-                sgnr->sftVerifyAsOf = s->pd.sftSystemTime;
+                sgnr->sftVerifyAsOf = ts ? ft_of(ts) : s->pd.sftSystemTime;
                 const CERT_CONTEXT *signer = nullptr;
                 if (verified_signer_der && !verified_signer_der->empty())
                     signer = cert_create(verified_signer_der->data(), verified_signer_der->size());
@@ -2145,8 +2169,10 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                 if (signer) {
                     typedef BOOL (WINAPI *chain_t)(void *, const CERT_CONTEXT *, const FT *, void *, const void *, DWORD, void *, const void **);
                     struct { DWORD cbSize; struct { DWORD dwType; USAGE Usage; } RequestedUsage; } para; memset(&para, 0, sizeof para); para.cbSize = sizeof para;
+                    FT ft = ft_of(ts);
+                    DWORD cflags = cf | (ts ? 0x200u /* CERT_CHAIN_TIMESTAMP_TIME */ : 0u);
                     const void *chain = nullptr;
-                    if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, nullptr, store, &para, 0, nullptr, &chain) && chain) {
+                    if (((chain_t)tt_builtin_lookup("crypt32", "CertGetCertificateChain"))(nullptr, signer, ts ? &ft : nullptr, store, &para, cflags, nullptr, &chain) && chain) {
                         s->chain = chain; sgnr->pChainContext = chain;
                         /* CERT_CHAIN_CONTEXT -> the first simple chain -> its elements */
                         struct TS { DWORD e, i; };
@@ -2414,11 +2440,12 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     }
     void *sig_settings = have_full_wtd ? dsnap.pSignatureSettings : nullptr;
     auto finish = [&](LONG r, Bytes sig_or_file, bool is_catalog,
-                      const std::vector<unsigned char> *verified_signer_der) -> LONG {
+                      const std::vector<unsigned char> *verified_signer_der,
+                      uint64_t verified_ts = 0, DWORD chain_flags = 0) -> LONG {
         if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = is_catalog
-                ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings)
+                ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings, verified_ts, chain_flags)
                 : wvt_make(hwnd, sig_or_file, d, action_p, verified_signer_der, sig_settings);
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
@@ -2482,6 +2509,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
 
         LONG r = 0;
         std::vector<unsigned char> verified_signer_der;
+        uint64_t chosen_cat_ts = 0;
         std::vector<unsigned char> cat_primary(cat.data(), cat.data() + cat.size());
         std::vector<std::vector<unsigned char>> cat_secondary;
         const std::vector<unsigned char> *chosen_cat_sig = &cat_primary;
@@ -2513,20 +2541,23 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
                     if (dl > 0) sder.assign(der, der + dl);
                     OPENSSL_free(der);
                 }
+                uint64_t cts = 0;
                 if (!cr) {
+                    cts = (lifetime_signing || signer_has_lifetime_eku(signer)) ? 0 : timestamp_ft(m->p7, cf);
                     cr = chain_verdict(signer, m->p7->d.sign->cert, m->p7->d.sign->crl, "1.3.6.1.5.5.7.3.3",
-                                       timestamp_ft(m->p7, cf), cf, lifetime_signing);
+                                       cts, cf, lifetime_signing);
                 }
                 PKCS7_free(m->p7); delete m;
                 if (idx == 0 || cr == 0) {
                     r = cr;
                     verified_signer_der = std::move(sder);
                     chosen_cat_sig = &cand;
+                    chosen_cat_ts = cts;
                 }
                 if (cr == 0) break;
             }
         }
-        return finish(r, *chosen_cat_sig, true, &verified_signer_der);
+        return finish(r, *chosen_cat_sig, true, &verified_signer_der, chosen_cat_ts, cf);
     }
     if (dsnap.dwUnionChoice == 5 /* WTD_CHOICE_CERT */) {
         WINTRUST_CERT_INFO_ *ci = (WINTRUST_CERT_INFO_ *)dsnap.pChoice;
@@ -2637,28 +2668,32 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         ss->cSecondarySigs = (DWORD)secondary_sigs.size();
     LONG r = (LONG)0x800B0100;
     DWORD verified_idx = 0, attempt_count = 0;
+    uint64_t verified_ts = 0;
     const std::vector<unsigned char> *chosen_sig = &kEmptyBytes;
     if (ss && (sss.dwFlags & 1u /* WSS_VERIFY_SPECIFIC */)) {
         DWORD idx = sss.dwIndex;
         verified_idx = idx;
         if (idx <= (DWORD)secondary_sigs.size()) {
             chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
-            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
+            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &verified_ts);
             attempt_count = 1;
             if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
         }
     } else {
         DWORD total = 1u + (DWORD)secondary_sigs.size();
         LONG primary_r = (LONG)0x800B0100;
+        uint64_t primary_ts = 0;
         std::vector<unsigned char> primary_signer_der;
         for (DWORD idx = 0; idx < total; idx++) {
             const std::vector<unsigned char> &cand_sig = (idx == 0) ? primary_sig : secondary_sigs[idx - 1];
             verified_signer_der.clear();
-            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing);
-            if (idx == 0) { primary_r = cr; primary_signer_der = verified_signer_der; }
+            uint64_t cand_ts = 0;
+            LONG cr = verify_pe_sig(f, cand_sig, subj_name, true, cf, dsnap.dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only, lifetime_signing, &cand_ts);
+            if (idx == 0) { primary_r = cr; primary_signer_der = verified_signer_der; primary_ts = cand_ts; }
             r = cr;
             chosen_sig = &cand_sig;
             verified_idx = idx;
+            verified_ts = cand_ts;
             attempt_count = idx + 1;
             if (cr == 0) break;
         }
@@ -2666,13 +2701,14 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (!ss && r != 0 && total > 1) {
             r = primary_r;
             verified_signer_der = std::move(primary_signer_der);
+            verified_ts = primary_ts;
             chosen_sig = &primary_sig;
             verified_idx = 0;
         }
         if (ss && tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
     }
     if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings);
+        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings, verified_ts, cf);
         s->pd.dwFinalError = (DWORD)r;
         d->hWVTStateData = s;
     }

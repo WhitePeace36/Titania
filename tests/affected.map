@@ -8606,3 +8606,5 @@ src/user32_ui_ext.cpp          ^test_arc_ulw_paint_1440\b
 src/user32_misc.cpp            ^test_arc_ulw_paint_1440\b
 src/gdi_region.cpp             ^test_arc_ulw_paint_1440\b
 tests/test_arc_ulw_paint_1440.c ^test_arc_ulw_paint_1440\b
+src/crypt_cmsg.cpp             ^(authenticode|crypt32)\b
+tests/authenticode_sign.py     ^authenticode\b
