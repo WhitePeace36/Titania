@@ -741,9 +741,10 @@ static WINAPI HRESULT tt_web_DllGetClassObject_none(const GUID *rclsid, const GU
     return CLASS_E_CLASSNOTAVAIL_;
 }
 
-/* Cross-TU DllGetClassObject hooks implemented in src/p2_web_mshtml_classes.cpp */
+/* Cross-TU DllGetClassObject hooks implemented in src/p2_web_mshtml_classes.cpp & src/ieframe_webbrowser.cpp */
 HRESULT tt_p2_mshtml_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
 HRESULT tt_p2_ieframe_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
+HRESULT tt_ieframe_dll_get_class_object_ext(const GUID *rclsid, const GUID *riid, void **ppv);
 HRESULT tt_p2_iertutil_dll_get_class_object(const GUID *rclsid, const GUID *riid, void **ppv);
 
 static WINAPI HRESULT tt_iertutil_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
@@ -753,6 +754,8 @@ static WINAPI HRESULT tt_iertutil_DllGetClassObject(const GUID *rclsid, const GU
 
 static WINAPI HRESULT tt_ieframe_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
+    HRESULT hr = tt_ieframe_dll_get_class_object_ext(rclsid, riid, ppv);
+    if (hr != CLASS_E_CLASSNOTAVAIL_) return hr;
     return tt_p2_ieframe_dll_get_class_object(rclsid, riid, ppv);
 }
 
@@ -1055,7 +1058,7 @@ static WINAPI void tt_OpenURL(HWND hWnd, HINSTANCE hInst, const char *lpcstrUrl,
     }
 }
 
-static WINAPI LONG tt_SetQueryNetSessionCount(DWORD session_op)
+LONG tt_ieframe_net_session_count(DWORD session_op)
 {
     switch (session_op) {
     case 0: /* SESSION_QUERY */
@@ -1067,6 +1070,11 @@ static WINAPI LONG tt_SetQueryNetSessionCount(DWORD session_op)
     default:
         return 0;
     }
+}
+
+static WINAPI LONG tt_SetQueryNetSessionCount(DWORD session_op)
+{
+    return tt_ieframe_net_session_count(session_op);
 }
 
 TT_EXPORTS("ieframe", ieframe,

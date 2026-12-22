@@ -8299,3 +8299,7 @@ src/p4_tail_w1.cpp             ^(p2_p4_tail_w1_1440|p4_other_460|p4_db_459|p4_co
 src/p4_satellites.cpp          ^p2_p4_tail_w1_1440\b
 src/p4_doc_satellites.cpp      ^p2_p4_tail_w1_1440\b
 tests/test_p2_p4_tail_w1_1440.c ^p2_p4_tail_w1_1440\b
+src/shdocvw.cpp                ^(p2_ieframe_w1_1440|p2_ui_435|p2_web_436)\b
+src/p2_web_ext.cpp             ^(p2_ieframe_w1_1440|p2_web_436)\b
+src/ieframe_webbrowser.cpp     ^(p2_ieframe_w1_1440|p2_web_436|p2_ui_435)\b
+tests/test_p2_ieframe_w1_1440.c ^p2_ieframe_w1_1440\b
