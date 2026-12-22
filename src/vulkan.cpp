@@ -28,6 +28,10 @@
 #include <drm/drm.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifndef __x86_64__
+#include <malloc.h>
+#include <sys/mman.h>
+#endif
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
@@ -99,6 +103,107 @@ static PFN_vkEnumeratePhysicalDeviceGroupsKHR host_vkEnumeratePhysicalDeviceGrou
 static int idx_vkEnumeratePhysicalDevices = -1;
 static int idx_vkEnumeratePhysicalDeviceGroups = -1;
 static int idx_vkEnumeratePhysicalDeviceGroupsKHR = -1;
+#ifndef __x86_64__
+static PFN_vkMapMemory host_vkMapMemory;
+static PFN_vkMapMemory2 host_vkMapMemory2;
+static PFN_vkMapMemory2KHR host_vkMapMemory2KHR;
+static PFN_vkGetPhysicalDeviceMemoryProperties host_vkGetPhysicalDeviceMemoryProperties;
+static PFN_vkGetPhysicalDeviceMemoryProperties2 host_vkGetPhysicalDeviceMemoryProperties2;
+static PFN_vkGetPhysicalDeviceMemoryProperties2KHR host_vkGetPhysicalDeviceMemoryProperties2KHR;
+static int idx_vkMapMemory = -1;
+static int idx_vkMapMemory2 = -1;
+static int idx_vkMapMemory2KHR = -1;
+static int idx_vkGetPhysicalDeviceMemoryProperties = -1;
+static int idx_vkGetPhysicalDeviceMemoryProperties2 = -1;
+static int idx_vkGetPhysicalDeviceMemoryProperties2KHR = -1;
+
+/* Mesa Lavapipe on 32-bit can return VK_SUCCESS with *ppData == MAP_FAILED ((void*)-1) when mmap fails under VA exhaustion. */
+static VkResult tt_wrap_vkMapMemory(VkDevice dev, VkDeviceMemory mem, VkDeviceSize off, VkDeviceSize sz, VkMemoryMapFlags flags, void **ppData)
+{
+    PFN_vkMapMemory fn = __atomic_load_n(&host_vkMapMemory, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = fn(dev, mem, off, sz, flags, ppData);
+    if (__builtin_expect(r == VK_SUCCESS && ppData && *ppData == MAP_FAILED, 0)) {
+        *ppData = NULL;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    return r;
+}
+static VkResult tt_wrap_vkMapMemory2(VkDevice dev, const VkMemoryMapInfo *info, void **ppData)
+{
+    PFN_vkMapMemory2 fn = __atomic_load_n(&host_vkMapMemory2, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = fn(dev, info, ppData);
+    if (__builtin_expect(r == VK_SUCCESS && ppData && *ppData == MAP_FAILED, 0)) {
+        *ppData = NULL;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    return r;
+}
+static VkResult tt_wrap_vkMapMemory2KHR(VkDevice dev, const VkMemoryMapInfoKHR *info, void **ppData)
+{
+    PFN_vkMapMemory2KHR fn = __atomic_load_n(&host_vkMapMemory2KHR, __ATOMIC_ACQUIRE);
+    if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    VkResult r = fn(dev, info, ppData);
+    if (__builtin_expect(r == VK_SUCCESS && ppData && *ppData == MAP_FAILED, 0)) {
+        *ppData = NULL;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    return r;
+}
+/* Non-LAA 32-bit processes only have 2 GiB VA space; cap HOST_VISIBLE heaps (e.g. Lavapipe's 3 GiB
+ * unified heap) so DXVK/VKD3D allocate smaller mapped chunks instead of exhausting guest VA space. */
+static void clamp_32bit_mem_props(VkPhysicalDeviceMemoryProperties *mp, void *pNext)
+{
+    if (!mp || tt_max_app_address() >= 0xFFFEFFFFu) return;
+    static constexpr VkDeviceSize CAP = 256ull << 20;
+    uint32_t host_vis_heaps = 0;
+    uint32_t nt = mp->memoryTypeCount < VK_MAX_MEMORY_TYPES ? mp->memoryTypeCount : VK_MAX_MEMORY_TYPES;
+    for (uint32_t i = 0; i < nt; i++) {
+        if ((mp->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            mp->memoryTypes[i].heapIndex < VK_MAX_MEMORY_HEAPS)
+            host_vis_heaps |= (1u << mp->memoryTypes[i].heapIndex);
+    }
+    uint32_t nh = mp->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? mp->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
+    for (uint32_t i = 0; i < nh; i++) {
+        if ((host_vis_heaps & (1u << i)) && mp->memoryHeaps[i].size > CAP)
+            mp->memoryHeaps[i].size = CAP;
+    }
+    int cnt = 0;
+    for (VkBaseOutStructure *x = (VkBaseOutStructure *)pNext; x && cnt < 1024; x = x->pNext, cnt++) {
+        if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+            auto *bp = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)x;
+            for (uint32_t i = 0; i < nh; i++) {
+                if (host_vis_heaps & (1u << i)) {
+                    if (bp->heapBudget[i] > CAP) bp->heapBudget[i] = CAP;
+                    if (bp->heapUsage[i] > bp->heapBudget[i]) bp->heapUsage[i] = bp->heapBudget[i];
+                }
+            }
+        }
+    }
+}
+static void tt_wrap_vkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties *mp)
+{
+    PFN_vkGetPhysicalDeviceMemoryProperties fn = __atomic_load_n(&host_vkGetPhysicalDeviceMemoryProperties, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    fn(pd, mp);
+    clamp_32bit_mem_props(mp, NULL);
+}
+static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2 *mp)
+{
+    PFN_vkGetPhysicalDeviceMemoryProperties2 fn = __atomic_load_n(&host_vkGetPhysicalDeviceMemoryProperties2, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    fn(pd, mp);
+    if (mp) clamp_32bit_mem_props(&mp->memoryProperties, mp->pNext);
+}
+static void tt_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(VkPhysicalDevice pd, VkPhysicalDeviceMemoryProperties2KHR *mp)
+{
+    PFN_vkGetPhysicalDeviceMemoryProperties2KHR fn = __atomic_load_n(&host_vkGetPhysicalDeviceMemoryProperties2KHR, __ATOMIC_ACQUIRE);
+    if (!fn) return;
+    fn(pd, mp);
+    if (mp) clamp_32bit_mem_props(&mp->memoryProperties, mp->pNext);
+}
+#endif
 
 static void phys_dev_record(VkInstance inst, const VkPhysicalDevice *pds, uint32_t count)
 {
@@ -209,6 +314,14 @@ static void init_dispatch_tables_locked(void)
     idx_vkEnumeratePhysicalDevices = bind_idx("vkEnumeratePhysicalDevices");
     idx_vkEnumeratePhysicalDeviceGroups = bind_idx("vkEnumeratePhysicalDeviceGroups");
     idx_vkEnumeratePhysicalDeviceGroupsKHR = bind_idx("vkEnumeratePhysicalDeviceGroupsKHR");
+#ifndef __x86_64__
+    idx_vkMapMemory = bind_idx("vkMapMemory");
+    idx_vkMapMemory2 = bind_idx("vkMapMemory2");
+    idx_vkMapMemory2KHR = bind_idx("vkMapMemory2KHR");
+    idx_vkGetPhysicalDeviceMemoryProperties = bind_idx("vkGetPhysicalDeviceMemoryProperties");
+    idx_vkGetPhysicalDeviceMemoryProperties2 = bind_idx("vkGetPhysicalDeviceMemoryProperties2");
+    idx_vkGetPhysicalDeviceMemoryProperties2KHR = bind_idx("vkGetPhysicalDeviceMemoryProperties2KHR");
+#endif
 #define REG_SPEC_DISP(name) do { \
     int _i = bind_idx(#name); \
     if (_i >= 0) { spec_idx_##name = _i; special_disp[_i] = (void *)tt_vk_spec_disp_##name; } \
@@ -266,6 +379,38 @@ static void vk_store_real_locked(int idx, void *fn)
         __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkEnumeratePhysicalDeviceGroupsKHR : NULL, __ATOMIC_RELEASE);
         return;
     }
+#ifndef __x86_64__
+    if (idx == idx_vkMapMemory) {
+        __atomic_store_n(&host_vkMapMemory, (PFN_vkMapMemory)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkMapMemory : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (idx == idx_vkMapMemory2) {
+        __atomic_store_n(&host_vkMapMemory2, (PFN_vkMapMemory2)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkMapMemory2 : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (idx == idx_vkMapMemory2KHR) {
+        __atomic_store_n(&host_vkMapMemory2KHR, (PFN_vkMapMemory2KHR)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkMapMemory2KHR : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (idx == idx_vkGetPhysicalDeviceMemoryProperties) {
+        __atomic_store_n(&host_vkGetPhysicalDeviceMemoryProperties, (PFN_vkGetPhysicalDeviceMemoryProperties)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkGetPhysicalDeviceMemoryProperties : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (idx == idx_vkGetPhysicalDeviceMemoryProperties2) {
+        __atomic_store_n(&host_vkGetPhysicalDeviceMemoryProperties2, (PFN_vkGetPhysicalDeviceMemoryProperties2)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkGetPhysicalDeviceMemoryProperties2 : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+    if (idx == idx_vkGetPhysicalDeviceMemoryProperties2KHR) {
+        __atomic_store_n(&host_vkGetPhysicalDeviceMemoryProperties2KHR, (PFN_vkGetPhysicalDeviceMemoryProperties2KHR)fn, __ATOMIC_RELEASE);
+        __atomic_store_n(tt_vk_funcs[idx].real, fn ? (void *)tt_wrap_vkGetPhysicalDeviceMemoryProperties2KHR : NULL, __ATOMIC_RELEASE);
+        return;
+    }
+#endif
     __atomic_store_n(tt_vk_funcs[idx].real, fn, __ATOMIC_RELEASE);
 }
 
@@ -6087,6 +6232,11 @@ static VKT_WINAPI void tt_vk_special_vkDestroyDevice(VkDevice dev, const VkAlloc
     vk32_deferred_forget_device(dev);
 #endif
     if (PFN_vkDestroyDevice fn = __atomic_load_n(&tt_real_vkDestroyDevice, __ATOMIC_ACQUIRE)) fn(dev, NULL);
+#ifndef __x86_64__
+    /* Release freed host driver/LLVM 1 MiB sub-heaps back to the OS on 32-bit so repeated
+     * device creation/destruction does not strand hundreds of MiB in glibc arenas. */
+    malloc_trim(0);
+#endif
 }
 /* Test hook (TITANIA_TEST_HOOKS=1, user32's TitaniaXpTest); a bit per check that held, -1 when it
  * cannot run.
@@ -6687,6 +6837,23 @@ static tt_export vk_exports[TT_VK_NFUNCS + 16];
 static tt_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
 __attribute__((constructor)) static void vk_register(void)
 {
+#ifndef __x86_64__
+    /* Shrink glibc's default pthread_create(..., NULL, ...) stack size from Linux's 8 MiB
+     * RLIMIT_STACK to 1 MiB on 32-bit so host GPU/driver thread pools (Lavapipe/Mesa) do not
+     * exhaust a 2 GiB non-LAA address space (guest threads always pass explicit stack sizes). */
+    pthread_attr_t def_attr;
+    if (pthread_getattr_default_np(&def_attr) == 0) {
+        size_t cur_ss = 0;
+        if (pthread_attr_getstacksize(&def_attr, &cur_ss) == 0 && cur_ss > (1u << 20)) {
+            if (pthread_attr_setstacksize(&def_attr, 1u << 20) == 0)
+                pthread_setattr_default_np(&def_attr);
+        }
+        pthread_attr_destroy(&def_attr);
+    }
+    /* Cap Mesa Lavapipe's software rasterizer thread pool on 32-bit (respecting user override)
+     * so multi-device 32-bit processes do not blow out 2 GiB VA space with per-thread tile buffers. */
+    setenv("LP_NUM_THREADS", "2", 0);
+#endif
     size_t n = 0;
     for (int i = 0; i < TT_VK_NFUNCS; i++) if (!hidden_func(tt_vk_funcs[i].name)) vk_exports[n++] = (tt_export){ tt_vk_funcs[i].name, tt_vk_funcs[i].thunk };
     vk_exports[n++] = (tt_export){ "vkCreateWin32SurfaceKHR", (void *)tt_vkCreateWin32SurfaceKHR };

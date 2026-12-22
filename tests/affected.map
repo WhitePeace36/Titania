@@ -8309,3 +8309,10 @@ src/setupapi_inf.cpp           ^(test_p2_i386_pack_sibs_1440|setupapi)\b
 src/advpack.cpp                ^(test_p2_i386_pack_sibs_1440|setupapi)\b
 src/kernel32_ext.cpp           ^(test_p2_i386_pack_sibs_1440|kernelext)\b
 tests/test_p2_i386_pack_sibs_1440.c ^test_p2_i386_pack_sibs_1440\b
+src/gdi.cpp                    ^(test_p2_i386_gfx_d3dkmt_1440|gdi)\b
+src/vulkan.cpp                 ^(test_p2_i386_gfx_d3dkmt_1440|vkinfo|vkwsi)\b
+src/d2d1.cpp                   ^(test_p2_i386_gfx_d3dkmt_1440|d2d1)\b
+src/d2d1_target.cpp            ^(test_p2_i386_gfx_d3dkmt_1440|d2d1)\b
+src/d2d1_ink.cpp               ^(test_p2_i386_gfx_d3dkmt_1440|d2d1)\b
+src/d2d1_effect_render.cpp     ^(test_p2_i386_gfx_d3dkmt_1440|d2d1)\b
+tests/test_p2_i386_gfx_d3dkmt_1440.c ^test_p2_i386_gfx_d3dkmt_1440\b

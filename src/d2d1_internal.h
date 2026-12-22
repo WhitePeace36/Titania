@@ -629,10 +629,11 @@ struct ID2D1Factory5 : ID2D1Factory4 { virtual HRESULT WINAPI CreateDevice4(tt::
 struct ID2D1Factory6 : ID2D1Factory5 { virtual HRESULT WINAPI CreateDevice5(tt::IUnknown *dxgi_device, ID2D1Device5 **out) = 0; };
 struct ID2D1Factory7 : ID2D1Factory6 { virtual HRESULT WINAPI CreateDevice6(tt::IUnknown *dxgi_device, ID2D1Device6 **out) = 0; };
 struct ID2D1Factory8 : ID2D1Factory7 { virtual HRESULT WINAPI CreateDevice7(tt::IUnknown *dxgi_device, ID2D1Device7 **out) = 0; };
+struct InternalD3dSlot;
 struct Factory final : tt::Com<Factory, ID2D1Factory8> {
     bool mt;
     pthread_mutex_t lock;
-    void *d3d = nullptr;   /* the D3D11 device of HWND, DC and WIC targets (created on first use) */
+    InternalD3dSlot *d3d_slot = nullptr;   /* refcounted shared internal D3D11 device of HWND/DC/WIC targets */
     struct Device *idev = nullptr;   /* Direct2D's device on it, shared by all those targets (not a reference) */
     std::vector<tt::IUnknown *> effect_props;   /* what GetEffectProperties returned */
     void *custom_effects = nullptr;  /* registered custom effects (src/d2d1_effect.cpp) */
@@ -655,7 +656,7 @@ struct Factory final : tt::Com<Factory, ID2D1Factory8> {
         pthread_mutex_init(&lock, &a);
         pthread_mutexattr_destroy(&a);
     }
-    ~Factory() { custom_effects_destroy(custom_effects); for (tt::IUnknown *p : effect_props) d3d::release(p); for (tt::IUnknown *p : dropped_faces) p->Release(); d3d::release(d3d); pthread_mutex_destroy(&lock); }
+    ~Factory();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI ReloadSystemMetrics() override { return S_OK; }
     void WINAPI GetDesktopDpi(FLOAT *x, FLOAT *y) override;
@@ -853,6 +854,16 @@ template <class K> struct BytesHash {
     }
 };
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
+void d2d_own_ctx_lock();
+void d2d_own_ctx_unlock();
+struct OwnCtxLock {
+    bool own;
+    explicit OwnCtxLock(const struct Device *d);
+    ~OwnCtxLock() { if (own) d2d_own_ctx_unlock(); }
+    OwnCtxLock(const OwnCtxLock &) = delete;
+    OwnCtxLock &operator=(const OwnCtxLock &) = delete;
+};
+
 struct Device final : tt::Com<Device, ID2D1Device7> {
     Factory *factory;
     void *dev = nullptr, *ctx = nullptr, *ctx1 = nullptr, *state = nullptr;

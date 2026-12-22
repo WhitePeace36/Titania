@@ -1018,6 +1018,7 @@ void Device::fx_charge(double fetches, size_t bytes)
 {
     if (fx_work + fetches > WORK_PER_SUBMIT || fx_bytes + bytes > MAX_PENDING) {
         submit();
+        OwnCtxLock cl(this);
         d3d::flush(ctx);   /* a submission of its own on the GPU, not one with what comes next */
     }
     fx_work += fetches;

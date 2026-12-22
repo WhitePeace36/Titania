@@ -846,7 +846,7 @@ struct RT {
             return D2DERR_WRONG_STATE;
         }
         leave();
-        d3d::flush(dev->ctx);
+        { OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
         HRESULT hr = error;
         if (t1) *t1 = FAILED(hr) ? etag1 : 0;
         if (t2) *t2 = FAILED(hr) ? etag2 : 0;
@@ -1009,12 +1009,18 @@ HRESULT RT::readback(BYTE *dst, UINT pitch)
         HRESULT hr = d3d::create_tex2d(dev->dev, &td, nullptr, &staging);
         if (FAILED(hr)) { staging = nullptr; return hr; }
     }
+    UINT h = height(), w = width();
+    if (h && w) {
+        uint64_t need = (uint64_t)(h - 1) * pitch + (uint64_t)w * 4u;
+        if (need > (uint64_t)SIZE_MAX || !tt_mem_writable(dst, (size_t)need)) return E_INVALIDARG;
+    }
     dev->submit();
+    OwnCtxLock cl(dev);
     d3d::copy_resource(dev->ctx, staging, target->tex);
     d3d::MAPPED m;
     HRESULT hr = d3d::map(dev->ctx, staging, d3d::MAP_READ, &m);
     if (FAILED(hr)) return hr;
-    for (UINT y = 0; y < height(); y++) memcpy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)width() * 4);
+    for (UINT y = 0; y < h; y++) memcpy(dst + (size_t)y * pitch, (BYTE *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
     d3d::unmap(dev->ctx, staging);
     return S_OK;
 }
@@ -1042,7 +1048,7 @@ void RT::begin_draw()
         gdi_user().BitBlt(memdc, 0, 0, dib_w, dib_h, hdc, dc_rect.left, dc_rect.top, SRCCOPY_);
         if (pf.alphaMode == D2D1_ALPHA_MODE_IGNORE)
             for (size_t i = 0; i < (size_t)dib_w * dib_h; i++) bits[i * 4 + 3] = 0xff;
-        d3d::update(dev->ctx, target->tex, nullptr, bits, dib_w * 4);
+        { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, nullptr, bits, dib_w * 4); }
     } else if (kind == RT_WIC) {
         if (wic_lock) {
             IWICBitmapLock_ *old = wic_lock;
@@ -1081,7 +1087,10 @@ void RT::begin_draw()
                 }
                 wic_lock = lk;
                 hr = wic_lock_fits(width(), height(), stride, size, data);
-                if (SUCCEEDED(hr) && target->tex) d3d::update(dev->ctx, target->tex, nullptr, data, stride);
+                if (SUCCEEDED(hr) && target->tex) {
+                    if (!tt_mem_readable(data, size)) set_error(E_INVALIDARG);
+                    else { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, nullptr, data, stride); }
+                }
                 else if (FAILED(hr)) set_error(hr);
             } else {
                 if (lk) { FUnlock u(factory); lk->Release(); }
@@ -1124,7 +1133,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             void *back = nullptr;
             HRESULT hr = d3d::sc_buffer(swapchain, IID_ID3D11Texture2D_, &back);
             if (SUCCEEDED(hr)) {
-                d3d::copy_resource(dev->ctx, back, target->tex);
+                { OwnCtxLock cl(dev); d3d::copy_resource(dev->ctx, back, target->tex); }
                 d3d::release(back);
                 void *sc = swapchain;
                 UINT sync = present & D2D1_PRESENT_OPTIONS_IMMEDIATELY ? 0 : 1;
@@ -1168,7 +1177,7 @@ HRESULT RT::end_draw(D2D1_TAG *t1, D2D1_TAG *t2)
             }
             if (FAILED(hr)) note_err(hr);
         }
-    } else d3d::flush(dev->ctx);
+    } else { OwnCtxLock cl(dev); d3d::flush(dev->ctx); }
     if (d3d::removed_reason(dev->dev) != S_OK) { frame_err = D2DERR_RECREATE_TARGET; et1 = tag1; et2 = tag2; }
     if (t1) *t1 = FAILED(frame_err) ? et1 : 0;
     if (t2) *t2 = FAILED(frame_err) ? et2 : 0;
@@ -2865,7 +2874,7 @@ HRESULT RT::release_dc(const RECT *update)
         }
         d3d::BOX box = { (UINT)r.left, (UINT)r.top, 0, (UINT)r.right, (UINT)r.bottom, 1 };
         dev->submit();   /* after the draws recorded before GetDC */
-        d3d::update(dev->ctx, target->tex, &box, gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4, (UINT)w * 4);
+        { OwnCtxLock cl(dev); d3d::update(dev->ctx, target->tex, &box, gdi_bits + ((size_t)r.top * (size_t)w + (size_t)r.left) * 4, (UINT)w * 4); }
     }
     gdi_free();
     return S_OK;

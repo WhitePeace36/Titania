@@ -605,6 +605,7 @@ static HRESULT nv12_to_bitmap(Device *d, void *tex, UINT32 space, Bitmap **out)
     if (!px) { d3d::release(staging); return E_OUTOFMEMORY; }
     {
         FLock l(d->factory);   /* the immediate context is the device's */
+        OwnCtxLock cl(d);
         d3d::copy_region(d->ctx, staging, 0, 0, tex, nullptr);   /* subresource 0: a decoder's texture array has more */
         d3d::MAPPED m;
         hr = d3d::map(d->ctx, staging, d3d::MAP_READ, &m);

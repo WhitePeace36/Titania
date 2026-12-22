@@ -121,47 +121,147 @@ static void *native_proc(const char *dll, const char *fn)
     if (!p) TT_FIXME("d2d1: %s!%s not available: put DXVK's %s next to the program or in TITANIA_DLL_PATH\n", dll, fn, dll);
     return p;
 }
+struct InternalD3dSlot {
+    void *dev;
+    uint32_t holders;
+};
+static pthread_mutex_t g_internal_d3d_mu = PTHREAD_MUTEX_INITIALIZER;
+static InternalD3dSlot *g_internal_d3d = nullptr;
+static pthread_mutex_t g_internal_ctx_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+__attribute__((constructor)) static void d2d_own_ctx_mutex_region(void)
+{
+    tt_mutex_region(&g_internal_d3d_mu);
+    tt_mutex_region(&g_internal_ctx_mu);
+}
+void d2d_own_ctx_lock() { pthread_mutex_lock(&g_internal_ctx_mu); }
+void d2d_own_ctx_unlock() { pthread_mutex_unlock(&g_internal_ctx_mu); }
+OwnCtxLock::OwnCtxLock(const Device *d) : own(d && d->own) { if (own) d2d_own_ctx_lock(); }
+
+static void internal_d3d_detach(InternalD3dSlot *slot, bool removed)
+{
+    if (!slot) return;
+    InternalD3dSlot *drop = nullptr;
+    {
+        tt::ScopedLock l(g_internal_d3d_mu);
+        if (removed && slot == g_internal_d3d) g_internal_d3d = nullptr;
+        if (--slot->holders == 0) {
+            if (slot == g_internal_d3d) g_internal_d3d = nullptr;
+            drop = slot;
+        }
+    }
+    if (drop) {
+        d3d::release(drop->dev);
+        delete drop;
+    }
+}
+
+Factory::~Factory()
+{
+    custom_effects_destroy(custom_effects);
+    for (tt::IUnknown *p : effect_props) d3d::release(p);
+    for (tt::IUnknown *p : dropped_faces) p->Release();
+    internal_d3d_detach(d3d_slot, false);
+    d3d_slot = nullptr;
+    pthread_mutex_destroy(&lock);
+}
+
 HRESULT Factory::internal_device(void **out)
 {
-    void *old_removed = nullptr;
+    InternalD3dSlot *cur = nullptr;
     {
         FLock l(this);
-        if (d3d) {
-            if (d3d::removed_reason(d3d) != S_OK) {
-                old_removed = d3d;
-                d3d = nullptr;
+        if (d3d_slot) {
+            tt::ScopedLock gl(g_internal_d3d_mu);
+            cur = d3d_slot;
+            cur->holders++;
+        }
+    }
+    if (cur) {
+        if (d3d::removed_reason(cur->dev) == S_OK) {
+            d3d::addref(cur->dev);
+            *out = cur->dev;
+            internal_d3d_detach(cur, false);
+            return S_OK;
+        }
+        InternalD3dSlot *stale = nullptr;
+        {
+            FLock l(this);
+            if (d3d_slot == cur) { stale = d3d_slot; d3d_slot = nullptr; }
+        }
+        if (stale) internal_d3d_detach(stale, true);
+        internal_d3d_detach(cur, true);
+    }
+
+    /* Share one process-wide refcounted internal D3D11 device across factories while alive so
+     * parallel DC/HWND/WIC render targets do not multiply Vulkan/DXVK instances on 32-bit. */
+    InternalD3dSlot *cand = nullptr;
+    {
+        tt::ScopedLock l(g_internal_d3d_mu);
+        if (g_internal_d3d) {
+            cand = g_internal_d3d;
+            cand->holders++;
+        }
+    }
+    if (cand && d3d::removed_reason(cand->dev) != S_OK) {
+        internal_d3d_detach(cand, true);
+        cand = nullptr;
+    }
+    if (!cand) {
+        /* Load d3d11.dll and create the D3D11 device outside FLock to avoid AB/BA with tt_loader_lock. */
+        typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
+        if (!create) return D2DERR_NO_HARDWARE_DEVICE;
+        static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
+        UINT fl = 0;
+        void *fresh = nullptr;
+        HRESULT hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &fresh, &fl, nullptr);
+        if (FAILED(hr)) return hr;
+        /* Enable D3D11 multithread protection so concurrent IDXGISwapChain::Present/ResizeBuffers
+         * across factories sharing this internal device safely synchronize with Device::ctx calls. */
+        static const GUID IID_ID3D10Multithread_ = { 0x9b7e4e00, 0x342c, 0x4106, { 0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0 } };
+        void *mt = nullptr;
+        if (SUCCEEDED(d3d::qi(fresh, IID_ID3D10Multithread_, &mt)) && mt) {
+            d3d::call<BOOL>(mt, 5, (BOOL)TRUE);
+            d3d::release(mt);
+        }
+        auto *ns = new (std::nothrow) InternalD3dSlot{ fresh, 1 };
+        if (!ns) { d3d::release(fresh); return E_OUTOFMEMORY; }
+        void *loser = nullptr;
+        {
+            tt::ScopedLock l(g_internal_d3d_mu);
+            if (g_internal_d3d) {
+                cand = g_internal_d3d;
+                cand->holders++;
+                loser = fresh;
             } else {
-                d3d::addref(d3d);
-                *out = d3d;
-                return S_OK;
+                g_internal_d3d = ns;
+                cand = ns;
+                ns = nullptr;
             }
         }
+        if (ns) delete ns;
+        if (loser) d3d::release(loser);
     }
-    if (old_removed) d3d::release(old_removed);
-    /* Load d3d11.dll and create the D3D11 device outside FLock to avoid AB/BA with tt_loader_lock. */
-    typedef HRESULT (WINAPI *create_t)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
-    auto create = (create_t)native_proc("d3d11.dll", "D3D11CreateDevice");
-    if (!create) return D2DERR_NO_HARDWARE_DEVICE;
-    static const UINT levels[] = { 0xb000, 0xa100, 0xa000 };
-    UINT fl = 0;
-    void *cand = nullptr;
-    HRESULT hr = create(nullptr, 1 /* HARDWARE */, nullptr, 0x20 /* BGRA_SUPPORT */, levels, 3, 7, &cand, &fl, nullptr);
-    if (FAILED(hr)) return hr;
-    void *loser = nullptr;
+    InternalD3dSlot *use = nullptr;
+    InternalD3dSlot *drop_cand = nullptr;
     {
         FLock l(this);
-        if (d3d && d3d::removed_reason(d3d) == S_OK) {
-            loser = cand;
-            d3d::addref(d3d);
-            *out = d3d;
+        if (d3d_slot) {
+            tt::ScopedLock gl(g_internal_d3d_mu);
+            use = d3d_slot;
+            use->holders++;
+            drop_cand = cand;
         } else {
-            loser = d3d;
-            d3d = cand;
-            d3d::addref(d3d);
-            *out = d3d;
+            d3d_slot = cand;
+            tt::ScopedLock gl(g_internal_d3d_mu);
+            use = cand;
+            use->holders++;   /* temporary pin for off-lock AddRef below */
         }
     }
-    if (loser) d3d::release(loser);
+    d3d::addref(use->dev);
+    *out = use->dev;
+    internal_d3d_detach(use, false);
+    if (drop_cand) internal_d3d_detach(drop_cand, false);
     return S_OK;
 }
 
@@ -255,6 +355,7 @@ void Device::submit()
     fx_work = 0;
     fx_bytes = 0;
     if (cmds.empty()) { bound = nullptr; return; }
+    OwnCtxLock cl(this);
     void *c = ctx;
     if (state) d3d::swap_state(ctx1, state, &prev_state);
     setup_pipeline();
@@ -461,13 +562,13 @@ HRESULT WINAPI Bitmap::CopyFromMemory(const D2D1_RECT_U *dst, const void *data, 
     FLock l(dev->factory);
     d3d::BOX box = { r.left, r.top, 0, r.right, r.bottom, 1 };
     dev->submit();   /* after the recorded draws that read the old pixels */
-    d3d::update(dev->ctx, tex, &box, data, pitch);
+    { OwnCtxLock cl(dev); d3d::update(dev->ctx, tex, &box, data, pitch); }
     return S_OK;
 }
 HRESULT Bitmap::copy_in(UINT x, UINT y, const d3d::BOX &box, void *src_tex)
 {
     if (box.right > box.left && box.bottom > box.top) dev->submit();
-    if (box.right > box.left && box.bottom > box.top) d3d::copy_region(dev->ctx, tex, x, y, src_tex, &box);
+    if (box.right > box.left && box.bottom > box.top) { OwnCtxLock cl(dev); d3d::copy_region(dev->ctx, tex, x, y, src_tex, &box); }
     return S_OK;
 }
 HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp, const D2D1_RECT_U *src)
@@ -510,7 +611,8 @@ HRESULT WINAPI Bitmap::Map(UINT32 opts, D2D1_MAPPED_RECT *m)
                      : (opts == D2D1_MAP_OPTIONS_WRITE) ? (UINT)d3d::MAP_WRITE : (UINT)d3d::MAP_READ;
         dev->submit();
         d3d::MAPPED mp;
-        HRESULT hr = d3d::map(dev->ctx, tex, d3d_map, &mp);
+        HRESULT hr;
+        { OwnCtxLock cl(dev); hr = d3d::map(dev->ctx, tex, d3d_map, &mp); }
         if (FAILED(hr)) return hr;
         out.pitch = mp.RowPitch; out.bits = (BYTE *)mp.pData;
         mapped = true;
@@ -522,7 +624,7 @@ HRESULT WINAPI Bitmap::Unmap()
 {
     FLock l(dev->factory);
     if (!mapped) return D2DERR_WRONG_STATE;
-    d3d::unmap(dev->ctx, tex);
+    { OwnCtxLock cl(dev); d3d::unmap(dev->ctx, tex); }
     mapped = false;
     return S_OK;
 }

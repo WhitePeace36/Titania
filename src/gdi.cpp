@@ -62,6 +62,12 @@ static void init_gdi_shared_table(void)
     if (p && p != MAP_FAILED) {
         gdi_shared_entries = (gdi_handle_entry_ *)p;
         __atomic_store_n(&tt_gdi_pGdiSharedHandleTable, p, __ATOMIC_RELEASE);
+#if defined(__i386__)
+        extern uint8_t *tt_peb64_shadow;
+        if (tt_peb64_shadow)
+            __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x0F8 /* PEB64_GdiSharedHandleTable */),
+                             (uint64_t)(uintptr_t)p, __ATOMIC_RELEASE);
+#endif
     }
 }
 extern "C" void *tt_gdi_shared_table_init(void)
