@@ -156,6 +156,10 @@ static int g_ctlcolor_cnt = 0;
 static int g_ctlcolor_before_focus = 0;
 static int g_got_edit_setfocus = 0;
 static WNDPROC g_old_edit_proc = NULL;
+static HWND g_nested_kf_edit = NULL;
+static int g_nested_kf_armed = 0;
+static int g_ctlcolor_after_nested_kf = 0;
+static int g_nested_kf_ran = 0;
 
 static LRESULT CALLBACK edit_watch_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -168,7 +172,17 @@ static LRESULT CALLBACK edit_watch_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 
 static LRESULT CALLBACK dlg_watch_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (m == WM_CTLCOLOREDIT) g_ctlcolor_cnt++;
+    if (m == WM_CTLCOLOREDIT) {
+        g_ctlcolor_cnt++;
+        if (g_nested_kf_ran) g_ctlcolor_after_nested_kf++;
+    } else if (m == WM_COMMAND && LOWORD(wp) == 3 && HIWORD(wp) == CBN_SELENDCANCEL && g_nested_kf_armed) {
+        g_nested_kf_armed = 0;
+        SendMessageA(g_nested_kf_edit, WM_KILLFOCUS, 0, 0);
+        /* Re-select so outer CBEC_KILLCOMBOFOCUS's EM_SETSEL(0,0) has a real selection change to clear. */
+        SendMessageA(g_nested_kf_edit, EM_SETSEL, 0, 3);
+        g_nested_kf_ran = 1;
+        g_ctlcolor_after_nested_kf = 0;
+    }
     return DefDlgProcA(h, m, wp, lp);
 }
 
@@ -238,6 +252,24 @@ static void test_edit_setsel_ctlcolor(void)
     SetFocus(hdlg);
     CHECK(g_ctlcolor_cnt >= 1, "ComboBox killfocus EM_SETSEL(0,0) still emits WM_CTLCOLOREDIT (got %d)", g_ctlcolor_cnt);
 
+    /* 2e. Nested WM_KILLFOCUS inside CBN_SELENDCANCEL must restore e->in_killfocus so outer EM_SETSEL(0,0) still emits WM_CTLCOLOREDIT */
+    COMBOBOXINFO cbi = { sizeof(cbi) };
+    CHECK(GetComboBoxInfo(hcombo, &cbi) && cbi.hwndItem != NULL, "GetComboBoxInfo hcombo");
+    if (cbi.hwndItem) {
+        SetFocus(hcombo);
+        SendMessageA(cbi.hwndItem, EM_SETSEL, 0, 3);
+        g_nested_kf_edit = cbi.hwndItem;
+        g_nested_kf_armed = 1;
+        g_nested_kf_ran = 0;
+        g_ctlcolor_after_nested_kf = 0;
+        SetFocus(hdlg);
+        g_nested_kf_ran = 0;
+        g_nested_kf_edit = NULL;
+        CHECK(g_ctlcolor_after_nested_kf >= 1,
+              "outer CBEC_KILLCOMBOFOCUS EM_SETSEL(0,0) emits WM_CTLCOLOREDIT after nested WM_KILLFOCUS (got %d)",
+              g_ctlcolor_after_nested_kf);
+    }
+
     DestroyWindow(hdlg);
 }
 
@@ -263,6 +295,44 @@ static LRESULT CALLBACK clip_viewer_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     return DefWindowProcA(h, m, wp, lp);
 }
 
+static LONG g_exit_thread_draw_seen = 0;
+static LRESULT CALLBACK clip_exit_viewer_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_DRAWCLIPBOARD) {
+        InterlockedIncrement(&g_exit_thread_draw_seen);
+        ExitThread(0);
+    }
+    return DefWindowProcA(h, m, wp, lp);
+}
+
+static DWORD WINAPI clip_exit_worker(void *arg)
+{
+    (void)arg;
+    HWND w = CreateWindowExA(0, "WaveCcClipExit", "ve", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    if (w) {
+        /* SetClipboardViewer delivers WM_DRAWCLIPBOARD synchronously on this thread, which calls ExitThread(0). */
+        SetClipboardViewer(w);
+        DestroyWindow(w);
+    }
+    return 1;
+}
+
+static DWORD WINAPI clip_reuse_worker(void *arg)
+{
+    int *got_draw = (int *)arg;
+    *got_draw = 0;
+    HWND w = CreateWindowExA(0, "WaveCcClip", "vr", WS_OVERLAPPEDWINDOW, 0, 0, 40, 40, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    if (w) {
+        g_draw_clip_cnt = 0;
+        g_recurse_on_draw = 0;
+        HWND prev = SetClipboardViewer(w);
+        *got_draw = g_draw_clip_cnt;
+        ChangeClipboardChain(w, prev);
+        DestroyWindow(w);
+    }
+    return 0;
+}
+
 static void test_clipboard_recursive_draw(void)
 {
     HINSTANCE hi = GetModuleHandleA(NULL);
@@ -271,6 +341,12 @@ static void test_clipboard_recursive_draw(void)
     wc.hInstance = hi;
     wc.lpszClassName = "WaveCcClip";
     RegisterClassA(&wc);
+
+    WNDCLASSA wc2 = {0};
+    wc2.lpfnWndProc = clip_exit_viewer_proc;
+    wc2.hInstance = hi;
+    wc2.lpszClassName = "WaveCcClipExit";
+    RegisterClassA(&wc2);
 
     HWND w1 = CreateWindowExA(0, "WaveCcClip", "v1", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, hi, NULL);
     HWND w2 = CreateWindowExA(0, "WaveCcClip", "v2", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, NULL, NULL, hi, NULL);
@@ -295,6 +371,29 @@ static void test_clipboard_recursive_draw(void)
     ChangeClipboardChain(w1, orig);
     DestroyWindow(w1);
     DestroyWindow(w2);
+
+    /* ExitThread inside WM_DRAWCLIPBOARD must not poison subsequent worker threads reusing pthread_t */
+    g_exit_thread_draw_seen = 0;
+    HANDLE et = CreateThread(NULL, 0, clip_exit_worker, NULL, 0, NULL);
+    CHECK(et != NULL, "create clip_exit_worker");
+    if (et) {
+        DWORD wr = WaitForSingleObject(et, 5000);
+        DWORD ec = 99;
+        GetExitCodeThread(et, &ec);
+        CloseHandle(et);
+        CHECK(wr == WAIT_OBJECT_0 && ec == 0 && g_exit_thread_draw_seen == 1,
+              "clip_exit_worker exited in WM_DRAWCLIPBOARD (wr=%lu ec=%lu seen=%ld)", wr, ec, g_exit_thread_draw_seen);
+    }
+    for (int i = 0; i < 4; i++) {
+        int got = 0;
+        HANDLE rt = CreateThread(NULL, 0, clip_reuse_worker, &got, 0, NULL);
+        CHECK(rt != NULL, "create clip_reuse_worker %d", i);
+        if (rt) {
+            WaitForSingleObject(rt, 5000);
+            CloseHandle(rt);
+        }
+        CHECK(got == 1, "reused worker %d still receives WM_DRAWCLIPBOARD (got=%d)", i, got);
+    }
 }
 
 /* ------------------------------------------------------------------ 4. UnregisterDeviceNotification */
@@ -350,6 +449,12 @@ static void test_keyboard_layouts_reg(void)
                       L"Layout File", RRF_RT_REG_SZ, NULL, val, &sz);
     CHECK(st == ERROR_SUCCESS && _wcsicmp(val, L"KBDGR.DLL") == 0,
           "00000407 Layout File: st=%ld val=%ls", st, val);
+
+    sz = sizeof(val);
+    st = RegGetValueW(HKEY_LOCAL_MACHINE, L"System\\CurrentControlSet\\Control\\Keyboard Layouts\\0000081a",
+                      L"Layout File", RRF_RT_REG_SZ, NULL, val, &sz);
+    CHECK(st == ERROR_SUCCESS && _wcsicmp(val, L"KBDYCL.DLL") == 0,
+          "0000081a Layout File: st=%ld val=%ls", st, val);
 }
 
 int main(void)

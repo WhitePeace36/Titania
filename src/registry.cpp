@@ -2729,6 +2729,7 @@ void seed_defaults()
             { u"0000040e", "KBDHU.DLL",  "Hungarian" },
             { u"00000424", "KBDCR.DLL",  "Slovenian" },
             { u"0000041a", "KBDCR.DLL",  "Standard" },
+            { u"0000081a", "KBDYCL.DLL", "Serbian (Latin)" },
             { u"00000418", "KBDRO.DLL",  "Romanian (Legacy)" },
             { u"00000402", "KBDBGPH.DLL","Bulgarian (Typewriter)" },
             { u"00000408", "KBDHE.DLL",  "Greek" },

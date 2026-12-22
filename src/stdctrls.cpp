@@ -1838,9 +1838,10 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
         HWND p = parent_of(h);
         if (tt_is_combobox(p)) {
+            bool prev_kf = e->in_killfocus;
             e->in_killfocus = true;
             send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
-            if (!e->dead) e->in_killfocus = false;
+            if (!e->dead) e->in_killfocus = prev_kf;
         } else notify(h, EN_KILLFOCUS);
         return 0;
     }
