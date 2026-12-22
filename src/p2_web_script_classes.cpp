@@ -1140,9 +1140,16 @@ static HRESULT normalize_dict_key(const VARIANT *k, DictKeyNorm *out)
     case VT_I4:   out->kind = DictKeyNorm::K_NUM; out->num = (double)v.lVal; return S_OK;
     case VT_UI1:  out->kind = DictKeyNorm::K_NUM; out->num = (double)v.bVal; return S_OK;
     case VT_BOOL: out->kind = DictKeyNorm::K_NUM; out->num = (double)v.boolVal; return S_OK;
+#if !defined(__x86_64__)
+    /* Win11 26100 SysWOW64 scrrun rejects NaN keys with CTL_E_ILLEGALFUNCTIONCALL, whereas x64 hashes NaN bits (0x233). */
+    case VT_R4:   if (std::isnan(v.fltVal)) return CTL_E_ILLEGALFUNCTIONCALL_; out->kind = DictKeyNorm::K_NUM; out->num = (double)v.fltVal; return S_OK;
+    case VT_R8:   if (std::isnan(v.dblVal)) return CTL_E_ILLEGALFUNCTIONCALL_; out->kind = DictKeyNorm::K_NUM; out->num = v.dblVal; return S_OK;
+    case VT_DATE: if (std::isnan(v.date))   return CTL_E_ILLEGALFUNCTIONCALL_; out->kind = DictKeyNorm::K_NUM; out->num = v.date; return S_OK;
+#else
     case VT_R4:   out->kind = DictKeyNorm::K_NUM; out->num = (double)v.fltVal; return S_OK;
     case VT_R8:   out->kind = DictKeyNorm::K_NUM; out->num = v.dblVal; return S_OK;
     case VT_DATE: out->kind = DictKeyNorm::K_NUM; out->num = v.date; return S_OK;
+#endif
     case VT_CY:
     case VT_DECIMAL: {
         VARIANT d;
@@ -18273,6 +18280,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 const char *sym = (kind == 1) ? "VarMul" : (kind == 2) ? "VarDiv" : (kind == 3) ? "VarMod" : "VarIdiv";
                 auto vfn = lookup_fn<HRESULT (WINAPI *)(VARIANT *, VARIANT *, VARIANT *)>("oleaut32", sym);
                 HRESULT vhr = vfn ? vfn(&lv, &rv, out) : E_FAIL;
+                if (kind == 2 && vhr == (HRESULT)0x8002000Au /* DISP_E_OVERFLOW */) {
+                    /* Win11 SysWOW64 oleaut32!VarDiv returns DISP_E_OVERFLOW for x/0, but VBScript
+                     * (both 32-bit and 64-bit) raises Err 11 (DISP_E_DIVBYZERO) when divisor==0 and dividend!=0. */
+                    VARIANT dlv, drv; tt_VariantInit(&dlv); tt_VariantInit(&drv);
+                    if (tt_VariantChangeType(&dlv, &lv, 0, VT_R8) >= 0 &&
+                        tt_VariantChangeType(&drv, &rv, 0, VT_R8) >= 0 &&
+                        drv.dblVal == 0.0 && dlv.dblVal != 0.0)
+                        vhr = (HRESULT)0x80020012u /* DISP_E_DIVBYZERO */;
+                    tt_VariantClear(&dlv); tt_VariantClear(&drv);
+                }
                 tt_VariantClear(&lv); tt_VariantClear(&rv);
                 if (FAILED(vhr)) return vbs_raise_var_hr(st, vhr);
                 return S_OK;

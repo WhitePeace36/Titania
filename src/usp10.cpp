@@ -1267,35 +1267,53 @@ void prepare_chars(const SCRIPT_ANALYSIS_ *psa, const WCHAR *in, int n, std::vec
  * clusters for surrogate pairs and combining marks */
 HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const WCHAR *s, int n, std::vector<sglyph> &gl)
 {
-    std::vector<WCHAR> shaped(s, s + n);
     int sc = psa->eScript;
-    if ((sc == SC_ARABIC || sc == SC_PERSIAN || sc == SC_ARABIC_NUM) && !psa->s.fCharShape) {
+    bool arabic = (sc == SC_ARABIC || sc == SC_PERSIAN || sc == SC_ARABIC_NUM) && !psa->s.fCharShape;
+    /* Visual-LTR Arabic (!fRTL): reverse into logical order for ICU shaping, then reverse glyphs back (matches HarfBuzz). */
+    bool rev_arabic = arabic && !psa->fRTL && n > 1;
+    std::vector<WCHAR> src(s, s + n);
+    if (rev_arabic) std::reverse(src.begin(), src.end());
+    std::vector<WCHAR> shaped = src;
+    if (arabic) {
         UErrorCode err = U_ZERO_ERROR;
         std::vector<UChar> tmp((size_t)n);
-        int r = u_shapeArabic((const UChar *)s, n, tmp.data(), n, U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR | U_SHAPE_TEXT_DIRECTION_LOGICAL, &err);
+        int r = u_shapeArabic((const UChar *)src.data(), n, tmp.data(), n, U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR | U_SHAPE_TEXT_DIRECTION_LOGICAL, &err);
         if (U_SUCCESS(err) && r == n) for (int i = 0; i < n; i++) shaped[i] = (WCHAR)tmp[i];
     }
     for (int i = 0; i < n; ) {
-        uint32_t ch = pair_at(s, i, n);
+        uint32_t ch = pair_at(src.data(), i, n);
         int used = ch ? 2 : 1;
         if (!ch) ch = shaped[i];
         if (psa->fRTL && !psa->s.fInhibitSymSwap) ch = (uint32_t)u_charMirror((UChar32)ch);
         /* an alef the lam-alef ligature absorbed */
-        if (shaped[i] == 0x20 && s[i] != 0x20 && !gl.empty()) { i += used; continue; }
+        if (shaped[i] == 0x20 && src[i] != 0x20 && !gl.empty()) {
+            if (rev_arabic) gl.back().cluster = (n - 1) - (i + used - 1);
+            i += used;
+            continue;
+        }
         bool mark = is_mark(ch) && !gl.empty();
         WORD g;
         if (c->sfnt) {
             g = cmap_lookup(c, ch);
-            if (!g && shaped[i] != s[i]) g = cmap_lookup(c, s[i]);   /* the font lacks the presentation form */
+            if (!g && shaped[i] != src[i]) g = cmap_lookup(c, src[i]);   /* the font lacks the presentation form */
         } else {
             HRESULT hr = gdi_glyph_lookup(hdc, c, ch, &g);
             if (hr != S_OK) return hr;
         }
-        sglyph sg = { g, i, mark, 0, 0, 0, 0 };
-        if (mark) sg.cluster = gl.back().cluster;
+        int cl = rev_arabic ? (n - 1) - (i + used - 1) : i;
+        sglyph sg = { g, cl, mark, 0, 0, 0, 0 };
+        if (mark) {
+            if (rev_arabic) {
+                int base_cl = gl.back().cluster;
+                for (size_t k = gl.size(); k > 0 && gl[k - 1].cluster == base_cl; k--) gl[k - 1].cluster = cl;
+            } else {
+                sg.cluster = gl.back().cluster;
+            }
+        }
         gl.push_back(sg);
         i += used;
     }
+    if (rev_arabic) std::reverse(gl.begin(), gl.end());
     return S_OK;
 }
 

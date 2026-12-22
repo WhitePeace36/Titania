@@ -46,7 +46,7 @@ constexpr MEMBERID MEMBERID_NIL = -1, DISPID_PROPERTYPUT = -3;
 constexpr HRESULT TYPE_E_ELEMENTNOTFOUND = (HRESULT)0x8002802B, TYPE_E_REGISTRYACCESS = (HRESULT)0x8002801C,
     TYPE_E_BADMODULEKIND = (HRESULT)0x800288BD, TYPE_E_WRONGTYPEKIND = (HRESULT)0x8002802A, TYPE_E_TYPEMISMATCH = (HRESULT)0x80028CA0,
     DISP_E_BADPARAMCOUNT = (HRESULT)0x8002000E, DISP_E_PARAMNOTOPTIONAL = (HRESULT)0x8002000F, DISP_E_PARAMNOTFOUND = (HRESULT)0x80020004,
-    DISP_E_NONAMEDARGS = (HRESULT)0x80020007, DISP_E_NOTACOLLECTION = (HRESULT)0x80020011,
+    DISP_E_NONAMEDARGS = (HRESULT)0x80020007, DISP_E_NOTACOLLECTION = (HRESULT)0x80020011, DISP_E_BADCALLEE = (HRESULT)0x80020010,
     DISP_E_EXCEPTION = (HRESULT)0x80020009, DISP_E_UNKNOWNINTERFACE = (HRESULT)0x80020001, TYPE_E_DLLFUNCTIONNOTFOUND = (HRESULT)0x8002802F;
 constexpr DWORD REGKIND_DEFAULT = 0, REGKIND_REGISTER = 1, REGKIND_NONE = 2;
 constexpr int MAX_DEPTH = 16;   /* aliases, pointers, imports */
@@ -1452,7 +1452,7 @@ HRESULT WINAPI TypeCompImpl::BindType(WCHAR *name, ULONG h, ITypeInfo **ti_out, 
 /* calls fn with the argument slots (x64: 8 bytes each, the first four also in rcx/rdx/r8/r9 and xmm0-3; i386:
  * 4-byte stack words, stdcall or cdecl); out[0] = rax (i386 edx:eax), out[1] = xmm0 (i386 st0 as a double when
  * fpret) */
-extern "C" void tt_dispcall_asm(void *fn, const void *slots, size_t n, uint64_t *out, int fpret);
+extern "C" int tt_dispcall_asm(void *fn, const void *slots, size_t n, uint64_t *out, int fpret);
 #if TT_64
 asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function\ntt_dispcall_asm:\n"
     ".cfi_startproc\n"   /* unwind information for host backtraces over this frame (review 110-2 F9) */
@@ -1466,6 +1466,7 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
     "movq %rcx, %xmm0\nmovq %rdx, %xmm1\nmovq %r8, %xmm2\nmovq %r9, %xmm3\n"
     "call *%r10\n"
     "movq %rax, (%r12)\nmovq %xmm0, 8(%r12)\n"
+    "xorl %eax, %eax\n"
     "leaq -16(%rbp), %rsp\npopq %r12\npopq %rbx\npopq %rbp\n.cfi_def_cfa %rsp, 8\nret\n"
     ".cfi_endproc\n.size tt_dispcall_asm, .-tt_dispcall_asm\n");
 #else
@@ -1473,10 +1474,13 @@ asm(".text\n.p2align 4\n.globl tt_dispcall_asm\n.type tt_dispcall_asm, @function
     ".cfi_startproc\n"
     "pushl %ebp\n.cfi_def_cfa_offset 8\n.cfi_offset %ebp, -8\nmovl %esp, %ebp\n.cfi_def_cfa_register %ebp\n"
     "pushl %esi\n.cfi_offset %esi, -12\npushl %edi\n.cfi_offset %edi, -16\npushl %ebx\n.cfi_offset %ebx, -20\n"
+    "subl $16, %esp\n"   /* guard above saved regs if a bad stdcall callee reads/writes past n slots */
     "movl 16(%ebp), %ecx\nmovl 12(%ebp), %esi\nleal (,%ecx,4), %eax\nsubl %eax, %esp\nandl $-16, %esp\n"
     "movl %esp, %edi\ncld\nrep movsl\n"
+    "movl %esp, %esi\n"   /* callee-saved pre-call %esp to verify stdcall callee-pop byte count */
     "call *8(%ebp)\n"
     "movl 20(%ebp), %ebx\nmovl %eax, (%ebx)\nmovl %edx, 4(%ebx)\n"
+    "movl %esp, %eax\nsubl %esi, %eax\nmovl 16(%ebp), %ecx\nshll $2, %ecx\nsubl %ecx, %eax\n"
     "cmpl $0, 24(%ebp)\nje 2f\nfstpl 8(%ebx)\n"
     "2:\nleal -12(%ebp), %esp\npopl %ebx\npopl %edi\npopl %esi\npopl %ebp\n.cfi_def_cfa %esp, 4\nret\n"
     ".cfi_endproc\n.size tt_dispcall_asm, .-tt_dispcall_asm\n");
@@ -1537,7 +1541,8 @@ extern "C" WINAPI HRESULT tt_DispCallFunc(void *inst, ULONG_PTR ovft, int cc, VA
     }
     if (TT_64 && rvt == VT_VARIANT) res->vt = VT_VARIANT;   /* Win64 DispCallFunc tags hidden VARIANT return before call */
     uint64_t out[2] = { 0, 0 };
-    tt_dispcall_asm(f, s.data(), s.size(), out, !TT_64 && (rvt == VT_R4 || rvt == VT_R8 || rvt == VT_DATE));
+    int esp_delta = tt_dispcall_asm(f, s.data(), s.size(), out, !TT_64 && (rvt == VT_R4 || rvt == VT_R8 || rvt == VT_DATE));
+    if (!TT_64 && cc == CC_STDCALL && esp_delta != 0) return DISP_E_BADCALLEE;
     if (!res || hidden) return S_OK;
     if (rvt == VT_EMPTY || rvt == VT_VOID) {
         res->vt = VT_EMPTY;

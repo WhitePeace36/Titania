@@ -4024,7 +4024,12 @@ static char *font_unix_path(LPCWSTR name)
         u = tt_win_to_unix(n.c_str());
         if (u && !stat(u, &st) && S_ISREG(st.st_mode)) return u;
         free(u);
+#if defined(__x86_64__)
         std::string in_sys32 = std::string("C:\\windows\\system32\\") + n.c_str();
+#else
+        /* Win11 win32k does not WoW64-redirect bare font filenames to SysWOW64. */
+        std::string in_sys32 = std::string("C:\\windows\\sysnative\\") + n.c_str();
+#endif
         u = tt_win_to_unix(in_sys32.c_str());
         if (u && !stat(u, &st) && S_ISREG(st.st_mode)) return u;
         free(u);

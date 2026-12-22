@@ -3007,7 +3007,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             if (e->version == 1) s.append(u"\r\n"); else s.push_back(u'\r');
         }
         if (!cap) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
+#if defined(__x86_64__)
+        /* Win11 26100 x64 riched32 returns 0 for cap==1, whereas SysWOW64 i386 copies 1 char. */
         if (e->version == 1 && cap == 1) { if (unicode_window(h)) *(WCHAR *)lp = 0; else *(char *)lp = 0; return 0; }
+#endif
         if (unicode_window(h)) {
             size_t k = std::min<size_t>(s.size(), (size_t)cap);
             size_t need = (k + (k < (size_t)cap ? 1u : 0u)) * 2u;
@@ -5453,9 +5456,9 @@ struct TomRange final : tt::Com<TomRange, tt_tom::ITextSelection_>, TomChild {
     HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, void *, void *, void *, UINT *) override { return E_NOTIMPL; }
     HRESULT WINAPI GetText(WCHAR **bstr) override
     {
-        if (!bstr) return E_INVALIDARG;
-        *bstr = nullptr;
+        if (bstr && tt_mem_writable(bstr, sizeof(WCHAR *))) *bstr = nullptr;
         if (!ed) return E_CO_RELEASED;
+        if (!bstr || !tt_mem_writable(bstr, sizeof(WCHAR *))) return E_INVALIDARG;
         LONG lo, hi; get_bounds(lo, hi);
         if (lo == hi) return S_OK;
         int n = len(ed);

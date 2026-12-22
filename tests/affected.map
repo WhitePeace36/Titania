@@ -8332,3 +8332,15 @@ tests/test_p2_i386_core_burn_1440.c ^test_p2_i386_core_burn_1440\b
 src/mapi32.cpp                 ^(p2_p4_tail_w3_1440|p4_other_460)\b
 src/dx8vb.cpp                  ^(p2_p4_tail_w3_1440|p4_com_classes_490)\b
 tests/test_p2_p4_tail_w3_1440.c ^p2_p4_tail_w3_1440\b
+src/dbghelp.cpp                ^(test_p2_i386_misc_burn_1440|dbghelp)\b
+src/dmusic.cpp                 ^(test_p2_i386_misc_burn_1440|p1_2_audio_dmusic_480)\b
+src/dwrite_text.cpp            ^(test_p2_i386_misc_burn_1440|dwrite)\b
+src/gdi_text.cpp               ^(test_p2_i386_misc_burn_1440|gdifont|gdi)\b
+src/usp10.cpp                  ^(test_p2_i386_misc_burn_1440|usp10)\b
+src/richedit.cpp               ^(test_p2_i386_misc_burn_1440|richedit)\b
+src/oleaut32_typelib.cpp       ^(test_p2_i386_misc_burn_1440|typelib|oleaut32)\b
+src/p2_web_script_classes.cpp  ^(test_p2_i386_misc_burn_1440|p2_2_web_xml_script_486)\b
+src/registry.cpp               ^(test_p2_i386_misc_burn_1440|registry)\b
+src/debugapi.cpp               ^(test_p2_i386_misc_burn_1440|debugapi)\b
+src/file_map.cpp               ^(test_p2_i386_misc_burn_1440|debugapi|files)\b
+tests/test_p2_i386_misc_burn_1440.c ^test_p2_i386_misc_burn_1440\b

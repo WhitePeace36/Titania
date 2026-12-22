@@ -41,6 +41,7 @@
 #include <unicode/ubrk.h>
 #include <unicode/uloc.h>
 #include <unicode/unumsys.h>
+#include <unicode/unorm2.h>
 #include <unicode/utf16.h>
 #include "harfbuzz.h"
 #include "util/fnv1a.h"
@@ -372,11 +373,25 @@ namespace {
 /* without HarfBuzz: the cmap, one glyph per code point, mirrored in RTL runs, grapheme clusters */
 HRESULT simple_shape(IDWriteFontFace *face, const ShapeArgs &a, Shaped &out)
 {
+    UErrorCode nerr = U_ZERO_ERROR;
+    const UNormalizer2 *nfc = unorm2_getNFCInstance(&nerr);
+    if (U_FAILURE(nerr)) nfc = nullptr;
     std::vector<UINT32> cps; std::vector<UINT32> at;
     for (UINT32 i = 0; i < a.len;) {
         UINT32 s = i; UChar32 c;
         U16_NEXT(a.text, i, a.len, c);
         if (a.rtl && u_isMirrored(c)) c = u_charMirror(c);
+        if (nfc && !cps.empty() && u_getCombiningClass(c) != 0) {
+            UChar32 comp = unorm2_composePair(nfc, (UChar32)cps.back(), c);
+            if (comp >= 0) {
+                UINT32 ucomp = (UINT32)comp;
+                UINT16 gid = 0;
+                if (face->GetGlyphIndices(&ucomp, 1, &gid) == S_OK && gid != 0) {
+                    cps.back() = ucomp;
+                    continue;
+                }
+            }
+        }
         cps.push_back((UINT32)c); at.push_back(s);
     }
     out.glyphs.resize(cps.size());

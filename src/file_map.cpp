@@ -93,7 +93,8 @@ DWORD win_prot_of_rwx(uint8_t m)
     if (m & 2u) return 0x08;
     return (m & 1u) ? 0x02 : 0x01;
 }
-std::map<uintptr_t, size_t> image_views;
+struct image_view_info { size_t size; bool dbg_reported; };
+std::map<uintptr_t, image_view_info> image_views;
 size_t image_views_n;
 pthread_mutex_t image_views_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, uint64_t> sec_reloc_base;
@@ -336,13 +337,19 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         }
     }
     tt::ScopedLock lk(image_views_lock);
-    image_views[(uintptr_t)base] = view_sz;
+    image_views[(uintptr_t)base] = { view_sz, false };
     __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return base;
 }
+void image_view_mark_dbg(void *base)
+{
+    tt::ScopedLock lk(image_views_lock);
+    auto it = image_views.find((uintptr_t)base);
+    if (it != image_views.end()) it->second.dbg_reported = true;
+}
 /* the base and extent of a SEC_IMAGE view containing p (or starting at p when exact_base is true),
  * removed atomically from the map */
-bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out)
+bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *size_out, bool *dbg_out = nullptr)
 {
     if (!__atomic_load_n(&image_views_n, __ATOMIC_ACQUIRE)) return false;
     tt::ScopedLock lk(image_views_lock);
@@ -352,7 +359,8 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
         auto it = image_views.find(a);
         if (it == image_views.end()) return false;
         *base_out = (void *)it->first;
-        *size_out = it->second;
+        *size_out = it->second.size;
+        if (dbg_out) *dbg_out = it->second.dbg_reported;
         image_views.erase(it);
         __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
         return true;
@@ -360,9 +368,10 @@ bool image_view_take(const void *p, bool exact_base, void **base_out, size_t *si
     auto it = image_views.upper_bound(a);
     if (it == image_views.begin()) return false;
     --it;
-    if (a - it->first >= it->second) return false;
+    if (a - it->first >= it->second.size) return false;
     *base_out = (void *)it->first;
-    *size_out = it->second;
+    *size_out = it->second.size;
+    if (dbg_out) *dbg_out = it->second.dbg_reported;
     image_views.erase(it);
     __atomic_store_n(&image_views_n, image_views.size(), __ATOMIC_RELEASE);
     return true;
@@ -865,6 +874,10 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
             extern void tt_memory_mark_no_change(void *alloc_base);
             tt_memory_mark_no_change(v);
         }
+        if (!no_exec && !off && __builtin_expect(tt_dbg_on, 0)) {
+            extern bool tt_dbg_sec_image(void *base, int fd, bool load);
+            if (tt_dbg_sec_image(v, fd, true)) image_view_mark_dbg(v);
+        }
         if (__builtin_expect(tt_debug >= 1, 0)) trace_map_view(v, n, off, wp, fd, true, caller);
         return v;
     }
@@ -952,7 +965,12 @@ bool tt_unmap_view_local(const void *p, bool exact_base)
     if (!p) return false;
     void *base = NULL;
     size_t n = 0;
-    if (image_view_take(p, exact_base, &base, &n)) {   /* a SEC_IMAGE view */
+    bool dbg_rep = false;
+    if (image_view_take(p, exact_base, &base, &n, &dbg_rep)) {   /* a SEC_IMAGE view */
+        if (dbg_rep && __builtin_expect(tt_dbg_on, 0)) {
+            extern bool tt_dbg_sec_image(void *base, int fd, bool load);
+            tt_dbg_sec_image(base, -1, false);
+        }
         extern void tt_image_view_meta_forget(const void *base);
         extern void tt_memory_unregister_unmap(void *base, size_t size);
         tt_image_view_meta_forget(base);   /* before unmap so VA reuse on another thread never races */

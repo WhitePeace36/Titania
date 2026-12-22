@@ -90,6 +90,7 @@ constexpr HRESULT DMUS_E_NOSYNTHSINK_        = dm_hr(1, FAC_DMUS, 0x112E);
 constexpr HRESULT DMUS_E_ALREADYOPEN_        = dm_hr(1, FAC_DMUS, 0x112F);
 constexpr HRESULT DMUS_E_CHUNKNOTFOUND_        = dm_hr(1, FAC_DMUS, 0x1117);
 constexpr HRESULT DMUS_E_ALREADYCLOSED_      = dm_hr(1, FAC_DMUS, 0x1130);
+constexpr HRESULT DMUS_E_UNSUPPORTED_STREAM_ = dm_hr(1, FAC_DMUS, 0x1150);
 constexpr HRESULT DMUS_E_SYNTHNOTCONFIGURED_ = dm_hr(1, FAC_DMUS, 0x1131);
 constexpr HRESULT DMUS_E_SYNTHACTIVE_        = dm_hr(1, FAC_DMUS, 0x1132);
 constexpr HRESULT DMUS_E_BUFFER_EMPTY_       = dm_hr(1, FAC_DMUS, 0x1135);
@@ -1428,6 +1429,14 @@ struct DmObjectCore {
         std::vector<uint8_t> loaded;
         HRESULT hr = read_entire_stream(pStm, loaded);
         if (hr < 0) return hr;
+        if (tt_guid_eq(clsid, CLSID_DirectMusicSegment_)) {
+            bool ok_riff = loaded.size() >= 12 && memcmp(loaded.data(), "RIFF", 4) == 0 &&
+                (memcmp(loaded.data() + 8, "DMSG", 4) == 0 ||
+                 memcmp(loaded.data() + 8, "WAVE", 4) == 0 ||
+                 memcmp(loaded.data() + 8, "RMID", 4) == 0);
+            bool ok_midi = loaded.size() >= 14 && memcmp(loaded.data(), "MThd", 4) == 0;
+            if (!ok_riff && !ok_midi) return DMUS_E_UNSUPPORTED_STREAM_;
+        }
         DMUS_OBJECTDESC_ parsed = {};
         parsed.dwSize = sizeof(parsed);
         parsed.guidClass = clsid;

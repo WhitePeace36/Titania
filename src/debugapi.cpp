@@ -801,6 +801,50 @@ void tt_dbg_dll(const tt_module *mod, bool load)
     alignas(16) CONTEXT c; capture(&c);
     send_event(&m, &c, img);
 }
+bool tt_dbg_sec_image(void *base, int fd, bool load)
+{
+    if (!tt_dbg_on || !base) return false;
+    dbg_msg m;
+    int img = -1;
+    if (load) {
+        if (fd < 0 || !tt_mem_readable(base, 0x40)) return false;
+        uint8_t dos[0x40];
+        memcpy(dos, base, 0x40);
+        if (dos[0] != 'M' || dos[1] != 'Z') return false;
+        uint32_t pe = 0; memcpy(&pe, dos + 0x3C, 4);
+        if (pe < 0x40 || pe > 0x10000 || !tt_mem_readable((const uint8_t *)base + pe, 24)) return false;
+        uint8_t nt[24];
+        memcpy(nt, (const uint8_t *)base + pe, 24);
+        if (memcmp(nt, "PE\0\0", 4) != 0) return false;
+        uint16_t machine = 0; memcpy(&machine, nt + 4, 2);
+#if !defined(__x86_64__)
+        /* Win11 WoW64: 32-bit debuggers do not receive LOAD_DLL_DEBUG_EVENT for 64-bit SEC_IMAGE views. */
+        if (machine != 0x014Cu) return false;
+#else
+        (void)machine;
+#endif
+        mod_info i = {};
+        i.base = (uint64_t)(uintptr_t)base;
+        memcpy(&i.dbg_off, nt + 12, 4);
+        memcpy(&i.dbg_size, nt + 16, 4);
+        char lnk[64], upath[4096];
+        snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(lnk, upath, sizeof upath - 1);
+        if (n > 0) {
+            upath[n] = 0;
+            i.unix_path = upath;
+            if (char *wp = tt_unix_to_win(upath)) { i.path = wp; free(wp); }
+        }
+        fill_dll(&m, i, gettid_());
+        img = image_fd(i);
+    } else {
+        memset(&m, 0, sizeof m);
+        m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 7; m.a[0] = (uint64_t)(uintptr_t)base;   /* UNLOAD_DLL_DEBUG_EVENT */
+    }
+    alignas(16) CONTEXT c; capture(&c);
+    send_event(&m, &c, img);
+    return true;
+}
 /* OutputDebugString with a debugger: the string reaches it (the ANSI one; WaitForDebugEventEx gets OutputDebugStringW's
  * as it was). True when a debugger took it. */
 bool tt_dbg_output(const char *a, const WCHAR *w)

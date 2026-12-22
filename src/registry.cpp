@@ -2671,6 +2671,7 @@ void seed_defaults()
     walk(m, u"Software\\Microsoft\\CTF\\TIP", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
+    walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\CTF\\TIP", true);
     /* standard Win11 boot/service control values (leading space on SystemStartOptions matches ntoskrnl) */
     Key *ctrl = walk(cs001, u"Control", true);

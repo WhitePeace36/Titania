@@ -415,6 +415,29 @@ bool collect_remote_modules_dbg(HANDLE process, std::vector<remote_mod_dbg> &out
     }
 #else
     (void)for_enum; (void)opts;
+    /* Win11 32-bit WoW64 PEB32->Ldr records system DLLs under C:\windows\system32\ while keeping the main
+     * .exe's launch path (e.g. C:\windows\syswow64\msinfo32.exe); rewrite syswow64 -> system32 for non-exe
+     * modules so EnumerateLoadedModules/SymInitialize match Win11 26100. */
+    auto is_wow = api<BOOL (WINAPI *)(HANDLE, BOOL *)>("kernel32", "IsWow64Process");
+    BOOL wow64 = FALSE;
+    if (is_wow && is_wow(process, &wow64) && wow64 && out.size() > 1) {
+        static const char k_wow[] = "\\windows\\syswow64\\";
+        static const WCHAR k_sys[] = { '\\','w','i','n','d','o','w','s','\\','s','y','s','t','e','m','3','2','\\' };
+        for (size_t i = 1; i < out.size(); i++) {
+            auto &wp = out[i].wpath;
+            if (wp.size() <= 20 || wp[1] != ':') continue;
+            bool match = true;
+            for (size_t j = 0; j < 18; j++) {
+                WCHAR c = wp[2 + j];
+                if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+                if (c != (WCHAR)k_wow[j]) { match = false; break; }
+            }
+            if (!match) continue;
+            for (size_t j = 0; j < 18; j++) wp[2 + j] = k_sys[j];
+            char *u = tt_w2u(wp.c_str(), (int)wp.size());
+            if (u) { out[i].path = u; free(u); }
+        }
+    }
 #endif
     return true;
 }
