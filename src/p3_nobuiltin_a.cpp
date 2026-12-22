@@ -2125,7 +2125,7 @@ static WINAPI BOOL tt_RegDenyTSConnectionsPolicy(void)
     auto rqv = (rqv_t)tt_cached_builtin(&s2, "advapi32", "RegQueryValueExW");
     auto rck = (rck_t)tt_cached_builtin(&s3, "advapi32", "RegCloseKey");
     if (rok && rqv && rck) {
-        static const char16_t kPath[] = u"SYSTEM\\CurrentControlSet\\Control\\Terminal Server";
+        static const char16_t kPath[] = u"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services";
         static const char16_t kVal[] = u"fDenyTSConnections";
         HANDLE hk = nullptr;
         if (rok((HANDLE)(ULONG_PTR)0x80000002u, reinterpret_cast<const WCHAR *>(kPath), 0, 0x20019u, &hk) == 0 && hk) {
@@ -2195,8 +2195,30 @@ static WINAPI BOOL tt_RegIsMachineInHelpMode(void)
 
 static WINAPI DWORD tt_RegIsMachinePolicyAllowHelp(DWORD *pdwAllow)
 {
-    (void)pdwAllow;
-    return 0;
+    if (pdwAllow && !tt_mem_writable(pdwAllow, sizeof(DWORD)))
+        return FALSE;
+    typedef LONG (WINAPI *rok_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rck_t)(HANDLE);
+    static void *s1, *s2, *s3;
+    auto rok = (rok_t)tt_cached_builtin(&s1, "advapi32", "RegOpenKeyExW");
+    auto rqv = (rqv_t)tt_cached_builtin(&s2, "advapi32", "RegQueryValueExW");
+    auto rck = (rck_t)tt_cached_builtin(&s3, "advapi32", "RegCloseKey");
+    if (rok && rqv && rck) {
+        static const char16_t kPath[] = u"SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services";
+        static const char16_t kVal[] = u"fAllowToGetHelp";
+        HANDLE hk = nullptr;
+        if (rok((HANDLE)(ULONG_PTR)0x80000002u, reinterpret_cast<const WCHAR *>(kPath), 0, 0x20019u, &hk) == 0 && hk) {
+            DWORD type = 0, val = 0, cb = sizeof(val);
+            LONG rc = rqv(hk, reinterpret_cast<const WCHAR *>(kVal), nullptr, &type, reinterpret_cast<BYTE *>(&val), &cb);
+            rck(hk);
+            if (rc == 0 && type == 4u /* REG_DWORD */ && cb == sizeof(DWORD)) {
+                if (pdwAllow) *pdwAllow = (val != 0) ? 1u : 0u;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 static WINAPI DWORD tt_WaitForTSConnectionsPolicyChanges(HANDLE hEvent)

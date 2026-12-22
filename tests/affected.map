@@ -8241,3 +8241,9 @@ src/sync.cpp                   ^(wave_cf_dbg_d3dkmt_1439|sync|threads)\b
 src/d3dkmt.cpp                 ^(wave_cf_dbg_d3dkmt_1439|wave_bf_shell_vk_1439)\b
 src/spawn.cpp                  ^(wave_cf_dbg_d3dkmt_1439|process)\b
 tests/test_wave_cf_dbg_d3dkmt_1439.c ^wave_cf_dbg_d3dkmt_1439\b
+
+# Phase 2 Wave 1A (w1440): msdrm/rasdlg/dsuiext/regapi documented exports & stub burn-down
+src/p4_doc_satellites.cpp    ^p2_p4_doc_stubs_1440\b
+src/p4_com_classes.cpp       ^p2_p4_doc_stubs_1440\b
+src/p3_nobuiltin_a.cpp       ^p2_p4_doc_stubs_1440\b
+tests/test_p2_p4_doc_stubs_1440.c ^p2_p4_doc_stubs_1440\b

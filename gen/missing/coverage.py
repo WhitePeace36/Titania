@@ -72,7 +72,12 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              'AddCommasW', 'ShortSizeFormatW', 'Link_AddExtraDataSection', 'Int64ToString',
              'LargeIntegerToString', 'Printers_GetPidl', 'Printers_AddPrinterPropPages',
              'RealDriveTypeFlags', 'SHChangeNotifyReceive', 'SHChangeRegistrationReceive',
-             'SHWaitOp_Operate')}
+             'SHWaitOp_Operate')} | {('query', n) for n in (
+             # Wave 1211 Win11 10.0.26100 oracle-verified removed in Win8+ (tests/wave_1211_w22_s103_snmp_net.c)
+             'CIBuildQueryNode', 'CIBuildQueryTree', 'CITextToSelectTree', 'CITextToSelectTreeEx',
+             'CITextToFullTree', 'CITextToFullTreeEx')} | {
+             # Absent on Win11 10.0.26100 (tools/win_probe/oracle_surface_table.h: 26 exports in nddeapi.dll)
+             ('nddeapi', 'NDdeSpecialCommandA'), ('nddeapi', 'NDdeSpecialCommandW')}
 # Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
 # a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
@@ -116,7 +121,12 @@ WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirec
              'NDdeShareGetInfoA', 'NDdeShareGetInfoW', 'NDdeShareSetInfoA', 'NDdeShareSetInfoW',
              'NDdeGetShareSecurityA', 'NDdeGetShareSecurityW', 'NDdeSetShareSecurityA', 'NDdeSetShareSecurityW',
              'NDdeSetTrustedShareA', 'NDdeSetTrustedShareW', 'NDdeGetTrustedShareA', 'NDdeGetTrustedShareW',
-             'NDdeTrustedShareEnumA', 'NDdeTrustedShareEnumW')}
+             'NDdeTrustedShareEnumA', 'NDdeTrustedShareEnumW',
+             # Wave 1212 / p4_other_460 Win11 10.0.26100 oracle-verified NetDDE removed in Vista (always FALSE)
+             'NDdeIsValidShareNameA', 'NDdeIsValidShareNameW',
+             'NDdeIsValidAppTopicListA', 'NDdeIsValidAppTopicListW')} | {('query', n) for n in (
+             # Wave 1211 Win11 10.0.26100 oracle-verified E_NOTIMPL stubs (tests/wave_1211_w22_s103_snmp_net.c)
+             'CIState', 'LocateCatalogs', 'LocateCatalogsA', 'LocateCatalogsW')}
 spec_re = re.compile(r'^\s*(?:\d+|@)\s+(stdcall|cdecl|varargs|thiscall|extern|stub|fastcall|pascal)\s+((?:-\S+\s+)*)([\w$@?.]+)')
 
 

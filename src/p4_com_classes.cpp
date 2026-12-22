@@ -12185,6 +12185,55 @@ struct IDsDisplaySpecifier_ : IUnknown {
     virtual DWORD   WINAPI GetAttributeADsType(const WCHAR *name) = 0;
 };
 
+static std::u16string dsuiext_friendly_class_name(const std::u16string &cls)
+{
+    static constexpr struct { const char *key; const char16_t *friendly; } kMap[] = {
+        { "user",               u"User" },
+        { "computer",           u"Computer" },
+        { "group",              u"Group" },
+        { "contact",            u"Contact" },
+        { "organizationalUnit", u"Organizational Unit" },
+        { "container",          u"Container" },
+        { "domainDNS",          u"Domain" },
+        { "domain",             u"Domain" },
+        { "printQueue",         u"Printer" },
+        { "volume",             u"Shared Folder" },
+        { "site",               u"Site" },
+        { "subnet",             u"Subnet" },
+        { "inetOrgPerson",      u"InetOrgPerson" },
+        { "builtinDomain",      u"Builtin" },
+        { "nTDSDSA",            u"NTDS Settings" },
+    };
+    for (const auto &e : kMap) {
+        if (ascii_ieq_cstr(cls, e.key)) return std::u16string(e.friendly);
+    }
+    return cls;
+}
+
+static HANDLE dsuiext_load_icon(const std::u16string &cls, DWORD flags, INT cx, INT cy)
+{
+    typedef HANDLE (WINAPI *load_img_t)(HINSTANCE, const WCHAR *, UINT, INT, INT, UINT);
+    typedef HANDLE (WINAPI *copy_img_t)(HANDLE, UINT, INT, INT, UINT);
+    static void *s_li = nullptr, *s_ci = nullptr;
+    auto li = (load_img_t)tt_cached_builtin(&s_li, "user32", "LoadImageW");
+    auto ci = (copy_img_t)tt_cached_builtin(&s_ci, "user32", "CopyImage");
+    if (!li) return nullptr;
+    const bool is_container = (flags & 0x20u /* DSGIF_DEFAULTISCONTAINER */) != 0 ||
+        ascii_ieq_cstr(cls, "container") || ascii_ieq_cstr(cls, "organizationalUnit") ||
+        ascii_ieq_cstr(cls, "domainDNS") || ascii_ieq_cstr(cls, "domain");
+    const uintptr_t oem_id = is_container ? 32516u /* OIC_INFORMATION */ : 32512u /* OIC_SAMPLE */;
+    UINT lr_flags = 0x8000u /* LR_SHARED */;
+    if (cx == 0 && cy == 0) lr_flags |= 0x0040u /* LR_DEFAULTSIZE */;
+    HANDLE shared = li(nullptr, reinterpret_cast<const WCHAR *>(oem_id), 1u /* IMAGE_ICON */, cx, cy, lr_flags);
+    if (!shared) return nullptr;
+    /* Caller owns returned HICON and frees it with DestroyIcon(). */
+    if (ci) {
+        HANDLE owned = ci(shared, 1u /* IMAGE_ICON */, cx, cy, 0u);
+        if (owned) return owned;
+    }
+    return shared;
+}
+
 class DisplaySpecifierObj final : public tt::Com<DisplaySpecifierObj, IDsDisplaySpecifier_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string server_;
@@ -12227,11 +12276,16 @@ public:
         if (id) *id = 0;
         return write_wstr_buf(u"dsuiext.dll", buf, (DWORD)size, E_INVALIDARG);
     }
-    HANDLE WINAPI GetIcon(const WCHAR *, DWORD, INT, INT) override { return nullptr; }
+    HANDLE WINAPI GetIcon(const WCHAR *obj, DWORD flags, INT cx, INT cy) override
+    {
+        std::u16string s;
+        if (!safe_read_wstr(obj, &s, false) || s.empty() || cx < 0 || cy < 0) return nullptr;
+        return dsuiext_load_icon(s, flags, cx, cy);
+    }
     HRESULT WINAPI GetFriendlyClassName(const WCHAR *obj, WCHAR *buf, INT size) override
     {
-        std::u16string s; if (!safe_read_wstr(obj, &s, false) || size <= 0) return E_INVALIDARG;
-        return write_wstr_buf(s, buf, (DWORD)size, E_INVALIDARG);
+        std::u16string s; if (!safe_read_wstr(obj, &s, false) || s.empty() || size <= 0) return E_INVALIDARG;
+        return write_wstr_buf(dsuiext_friendly_class_name(s), buf, (DWORD)size, E_INVALIDARG);
     }
     HRESULT WINAPI GetFriendlyAttributeName(const WCHAR *obj, const WCHAR *name, WCHAR *buf, UINT size) override
     {
@@ -17230,6 +17284,116 @@ static WINAPI HRESULT tt_dsuiext_DllGetClassObject(const GUID *c, const GUID *i,
     return dll_get_class_object_checked(kList, 1, c, i, o);
 }
 
+struct DSBROWSEINFOW_ {
+    DWORD        cbStruct;
+    HWND         hwndOwner;
+    const WCHAR *pszCaption;
+    const WCHAR *pszTitle;
+    const WCHAR *pszRoot;
+    WCHAR       *pszPath;
+    ULONG        cchPath;
+    DWORD        dwFlags;
+    void        *pfnCallback;
+    LPARAM       lParam;
+    DWORD        dwReturnFormat;
+    const WCHAR *pUserName;
+    const WCHAR *pPassword;
+    WCHAR       *pszObjectClass;
+    ULONG        cchObjectClass;
+};
+
+struct DSBROWSEINFOA_ {
+    DWORD        cbStruct;
+    HWND         hwndOwner;
+    const char  *pszCaption;
+    const char  *pszTitle;
+    const WCHAR *pszRoot;
+    WCHAR       *pszPath;
+    ULONG        cchPath;
+    DWORD        dwFlags;
+    void        *pfnCallback;
+    LPARAM       lParam;
+    DWORD        dwReturnFormat;
+    const WCHAR *pUserName;
+    const WCHAR *pPassword;
+    WCHAR       *pszObjectClass;
+    ULONG        cchObjectClass;
+};
+static_assert(sizeof(DSBROWSEINFOW_) == (TT_64 ? 112u : 60u), "DSBROWSEINFOW layout mismatch");
+static_assert(sizeof(DSBROWSEINFOA_) == sizeof(DSBROWSEINFOW_), "DSBROWSEINFOA layout mismatch");
+
+static WINAPI int tt_DsBrowseForContainerW(DSBROWSEINFOW_ *pInfo)
+{
+    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) return -1;
+    DWORD cb = 0;
+    memcpy(&cb, pInfo, sizeof(cb));
+    if (cb != sizeof(DSBROWSEINFOW_) || !tt_mem_readable(pInfo, sizeof(DSBROWSEINFOW_))) return -1;
+    DSBROWSEINFOW_ info = {};
+    memcpy(&info, pInfo, sizeof(info));
+    size_t path_bytes = 0;
+    if (!info.pszPath || info.cchPath == 0 ||
+        !tt::checked_mul((size_t)info.cchPath, sizeof(WCHAR), &path_bytes) ||
+        !tt_mem_writable(info.pszPath, path_bytes))
+        return -1;
+    std::u16string tmp;
+    if (!safe_read_wstr(info.pszCaption, &tmp, true) || !safe_read_wstr(info.pszTitle, &tmp, true) ||
+        !safe_read_wstr(info.pszRoot, &tmp, true) || !safe_read_wstr(info.pUserName, &tmp, true) ||
+        !safe_read_wstr(info.pPassword, &tmp, true))
+        return -1;
+    if ((info.dwFlags & 0x01000000u /* DSBI_RETURNOBJECTCLASS */) != 0 && info.cchObjectClass > 0) {
+        size_t cls_bytes = 0;
+        if (!info.pszObjectClass || !tt::checked_mul((size_t)info.cchObjectClass, sizeof(WCHAR), &cls_bytes) ||
+            !tt_mem_writable(info.pszObjectClass, cls_bytes))
+            return -1;
+    }
+    return 2 /* IDCANCEL */;
+}
+
+static WINAPI int tt_DsBrowseForContainerA(DSBROWSEINFOA_ *pInfo)
+{
+    if (!pInfo || !tt_mem_readable(pInfo, sizeof(DWORD))) return -1;
+    DWORD cb = 0;
+    memcpy(&cb, pInfo, sizeof(cb));
+    if (cb != sizeof(DSBROWSEINFOA_) || !tt_mem_readable(pInfo, sizeof(DSBROWSEINFOA_))) return -1;
+    DSBROWSEINFOA_ info = {};
+    memcpy(&info, pInfo, sizeof(info));
+    size_t path_bytes = 0;
+    if (!info.pszPath || info.cchPath == 0 ||
+        !tt::checked_mul((size_t)info.cchPath, sizeof(WCHAR), &path_bytes) ||
+        !tt_mem_writable(info.pszPath, path_bytes))
+        return -1;
+    std::string atmp;
+    std::u16string wtmp;
+    if (!tt_read_guest_astr(info.pszCaption, atmp, kMaxGuestStr, true) ||
+        !tt_read_guest_astr(info.pszTitle, atmp, kMaxGuestStr, true) ||
+        !safe_read_wstr(info.pszRoot, &wtmp, true) || !safe_read_wstr(info.pUserName, &wtmp, true) ||
+        !safe_read_wstr(info.pPassword, &wtmp, true))
+        return -1;
+    if ((info.dwFlags & 0x01000000u /* DSBI_RETURNOBJECTCLASS */) != 0 && info.cchObjectClass > 0) {
+        size_t cls_bytes = 0;
+        if (!info.pszObjectClass || !tt::checked_mul((size_t)info.cchObjectClass, sizeof(WCHAR), &cls_bytes) ||
+            !tt_mem_writable(info.pszObjectClass, cls_bytes))
+            return -1;
+    }
+    return 2 /* IDCANCEL */;
+}
+
+static WINAPI HRESULT tt_DsGetFriendlyClassName(WCHAR *pszObjectClass, WCHAR *pszBuffer, UINT cchBuffer)
+{
+    std::u16string cls;
+    if (!safe_read_wstr(pszObjectClass, &cls, false) || cls.empty() || !pszBuffer || cchBuffer == 0)
+        return E_INVALIDARG;
+    return write_wstr_buf(dsuiext_friendly_class_name(cls), pszBuffer, cchBuffer, DXDIAG_E_INSUFFICIENT_BUF_);
+}
+
+static WINAPI HANDLE tt_DsGetIcon(DWORD dwFlags, WCHAR *pszObjectClass, INT cxImage, INT cyImage)
+{
+    std::u16string cls;
+    if (!safe_read_wstr(pszObjectClass, &cls, false) || cls.empty() || cxImage < 0 || cyImage < 0)
+        return nullptr;
+    return dsuiext_load_icon(cls, dwFlags, cxImage, cyImage);
+}
+
 static WINAPI HRESULT tt_mmcndmgr_DllGetClassObject(const GUID *c, const GUID *i, void **o)
 {
     static const GUID *const kList[] = { &CLSID_MMCVersionInfo_ };
@@ -17333,10 +17497,14 @@ TT_EXPORTS("msident", msident_com490,
     { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
 
 TT_EXPORTS("dsuiext", dsuiext_com490,
-    { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
-    { "DllGetClassObject",   (void *)tt_p4_com::tt_dsuiext_DllGetClassObject },
-    { "DllRegisterServer",   (void *)tt_p4_com::tt_p4com_DllRegisterServer },
-    { "DllUnregisterServer", (void *)tt_p4_com::tt_p4com_DllUnregisterServer })
+    { "DllCanUnloadNow",        (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
+    { "DllGetClassObject",      (void *)tt_p4_com::tt_dsuiext_DllGetClassObject },
+    { "DllRegisterServer",      (void *)tt_p4_com::tt_p4com_DllRegisterServer },
+    { "DllUnregisterServer",    (void *)tt_p4_com::tt_p4com_DllUnregisterServer },
+    { "DsBrowseForContainerA",  (void *)tt_p4_com::tt_DsBrowseForContainerA },
+    { "DsBrowseForContainerW",  (void *)tt_p4_com::tt_DsBrowseForContainerW },
+    { "DsGetFriendlyClassName", (void *)tt_p4_com::tt_DsGetFriendlyClassName },
+    { "DsGetIcon",              (void *)tt_p4_com::tt_DsGetIcon })
 
 TT_EXPORTS("mmcndmgr", mmcndmgr_com490,
     { "DllCanUnloadNow",     (void *)tt_p4_com::tt_p4com_DllCanUnloadNow },
