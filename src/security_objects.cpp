@@ -279,7 +279,7 @@ extern bool tt_process_is_self(const tt_object *o);
 static uint64_t self_thread_serial(const tt_object *o, HANDLE pseudo_h)
 {
     if (pseudo_h == (HANDLE)(LONG_PTR)-2) {
-        tt_thread *cur = tt_current();
+        tt_thread *cur = tt_thread_has_teb() ? tt_current() : nullptr;
         return cur ? cur->serial : 0;
     }
     if (o && o->type == TT_OBJ_THREAD && o->u.thread.t) return o->u.thread.t->serial;
@@ -674,12 +674,39 @@ void tt_object_created(tt_object *o, const void *sa)
     }
     kobj_put(o, v);
 }
-/* access check against a raw self-relative SD buffer (used by pipe/pns/ntobj before handle allocation) */
-DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out)
+/* Adopt initial CreateProcess lpProcessAttributes / lpThreadAttributes SDs on child startup. */
+void tt_self_proc_sd_adopt(const BYTE *data, size_t len)
+{
+    if (!data || len < 20 || len > XATTR_SD_MAX_) return;
+    sd_view v;
+    if (!view_sd((const SD_ *)data, len, v)) return;
+    tt::ScopedLock l(objsd_lock);
+    self_proc_sd.assign(data, data + len);
+}
+void tt_self_thr_sd_adopt(uint64_t serial, const BYTE *data, size_t len)
+{
+    if (!serial || !data || len < 20 || len > XATTR_SD_MAX_) return;
+    sd_view v;
+    if (!view_sd((const SD_ *)data, len, v)) return;
+    tt::ScopedLock l(objsd_lock);
+    for (auto &e : self_thr_sds) if (e.serial == serial) { e.sd.assign(data, data + len); return; }
+    if (self_thr_sds.size() >= 1024) self_thr_sds.erase(self_thr_sds.begin());
+    self_thr_sds.push_back({ serial, std::vector<BYTE>(data, data + len) });
+}
+namespace tt_sec {
+extern DWORD object_access_tok(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode);
+}
+/* access check against a raw self-relative SD buffer; tok_mode: -6 effective, -5 thread imp only, -4 process primary */
+static DWORD sd_buf_access_check_tok(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, int tok_mode, DWORD *granted_out)
 {
     if (granted_out) *granted_out = 0;
-    if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
-        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    if (desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) {
+        TokRef t((HANDLE)(LONG_PTR)tok_mode);
+        if (t && !token_priv_enabled(t.t, 8 /* SeSecurityPrivilege */))
+            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+        if (!t && tok_mode != -5)
+            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    }
     const GENERIC_MAPPING_ *m = kobj_mapping_type(obj_type, custom_kind);
     DWORD valid = m->GenericAll;
     if (obj_type == TT_OBJ_MAPPING || obj_type == TT_OBJ_KEY ||
@@ -703,16 +730,26 @@ DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int cust
     sd_view v;
     if (!view_sd((const SD_ *)st.data(), st.size(), v)) return 0;
     DWORD granted = 0;
-    DWORD e = object_access((const SD_ *)st.data(), desired, m, &granted);
+    DWORD e = tt_sec::object_access_tok((const SD_ *)st.data(), desired, m, &granted, tok_mode);
     if (!e && granted_out) *granted_out = granted;
     return e;
+}
+/* access check against a raw self-relative SD buffer (used by pipe/pns/ntobj before handle allocation) */
+DWORD tt_sd_buf_access_check(const std::vector<BYTE> &st, int obj_type, int custom_kind, DWORD desired, DWORD *granted_out)
+{
+    return sd_buf_access_check_tok(st, obj_type, custom_kind, desired, -6, granted_out);
+}
+/* access check against a kernel object's stored SD using explicit token selector (-6/-5/-4) */
+DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out)
+{
+    if (!o) { if (granted_out) *granted_out = 0; return 0; }
+    return sd_buf_access_check_tok(kobj_read_sd(o), o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0, desired, tok_mode, granted_out);
 }
 /* access check against a kernel object's stored SD (0 if no custom SD or access allowed, else error) */
 DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out)
 {
     (void)thread_only;   /* SIB-SD-1: never skip o->sd on cross-process DuplicateHandle when not impersonating */
-    if (!o) { if (granted_out) *granted_out = 0; return 0; }
-    return tt_sd_buf_access_check(kobj_read_sd(o), o->type, o->type == TT_OBJ_CUSTOM ? o->u.custom.kind : 0, desired, granted_out);
+    return tt_object_access_check_tok(o, desired, -6, granted_out);
 }
 /* SIB-SD-11: enforce user.wine.sd xattr DACL (with real owner defaults & TT_SD_DYNAMIC parent inheritance) on existing file/dir opens. */
 DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, DWORD *granted_out)

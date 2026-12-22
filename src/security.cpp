@@ -385,7 +385,7 @@ token *token_of(HANDLE h, DWORD need, DWORD *err)
     *err = 0;
     if (h == (HANDLE)(LONG_PTR)-4) { token *t = process_token(); token_ref(t); return t; }
     if (h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6) {
-        token *t = thread_token(tt_current());
+        token *t = thread_token(tt_thread_has_teb() ? tt_current() : nullptr);
         if (!t && h == (HANDLE)(LONG_PTR)-6) { t = process_token(); token_ref(t); }
         if (!t) *err = ERROR_NO_TOKEN;
         return t;

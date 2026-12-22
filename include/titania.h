@@ -1833,11 +1833,15 @@ struct tt_spawn_shared {
      * assigns us (or the job holder's broker), read by our CreateProcess, which asks each holder (HB_JOB) */
     uint32_t job_n, job_owner[4], job_id[4];
     uint32_t finalizing;                      /* set right before _exit(code) so pipe-EOF -> GetExitCodeProcess waits for exit_notify */
+    /* with TT_SPAWN_HAS_SDS: initial self-relative security descriptors from lpProcessAttributes / lpThreadAttributes */
+    uint32_t proc_sd_off, proc_sd_size;
+    uint32_t thr_sd_off, thr_sd_size;
 };
 #define TT_SPAWN_APC_TAKEN 0x80000000u
 static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&
               offsetof(struct tt_spawn_shared, main_peb) == 1376 && offsetof(struct tt_spawn_shared, main_seq) == 1384 &&
-              offsetof(struct tt_spawn_shared, imp_size) == 1404 && offsetof(struct tt_spawn_shared, apc) == 1432,
+              offsetof(struct tt_spawn_shared, imp_size) == 1404 && offsetof(struct tt_spawn_shared, apc) == 1432 &&
+              offsetof(struct tt_spawn_shared, proc_sd_off) == 1728 && sizeof(struct tt_spawn_shared) == 1744,
               "tt_spawn_shared: one layout for both runtimes");
 #define TT_WL_TOKEN_MAX 512                   /* longest xdg_activation token taken from or handed to a launcher (wayland_surface.cpp) */
 void *tt_wl_child_token_begin(void);   /* CreateProcess, as it starts: ask for a focus token for the child (NULL: not asked) */
@@ -1858,6 +1862,7 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_STD_EXPLICIT 2048            /* std_inherit[] was explicitly set by STARTF_USESTDHANDLES */
 #define TT_SPAWN_EXT_SUSPENDED 4096           /* primary thread was suspended externally (OpenThread/DebugActiveProcess) */
 #define TT_SPAWN_NO_DEBUG_INHERIT_LIVE 8192   /* NoDebugInherit set at runtime (DebugActiveProcess) and preserved past exit */
+#define TT_SPAWN_HAS_SDS 16384                /* the parent's page has proc_sd_* and thr_sd_* */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);

@@ -43,6 +43,7 @@ extern int tt_console_current_shm_fd(void);
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
 extern void tt_object_sd_discard(const char *s);
+extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
 extern void tt_object_sd_import(tt_object *o, const char *b64);
 extern tt_object *tt_object_import(const tt_inherit_entry *e, int fd, const char *path);
 extern DWORD tt_kmt_serve_broker(uint32_t is_global, uint32_t handle, uint32_t want_kind, uint64_t prefix_hash,
@@ -464,10 +465,60 @@ bool serve(int c, bool need_pidfd)
     case HB_PUT: {
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
         fd = -1;
-        if (!o) { r.status = ERROR_INVALID_HANDLE; break; }
-        if (o->type == TT_OBJ_FILE && m.access) o->u.file.access = m.access & ~0x00800000u;
-        HANDLE h = tt_handle_alloc_access(o, m.access);
-        if (!h) { tt_object_release(o); r.status = ERROR_NOT_ENOUGH_MEMORY; break; }
+        if (!o) {
+            if (m.path[0]) tt_object_sd_discard(m.path);
+            r.status = ERROR_INVALID_HANDLE;
+            break;
+        }
+        DWORD put_access = m.access;
+        if (m.flags & 0x04u /* HB_PUT_CHECK_ACCESS */) {
+            DWORD granted_sd = 0;
+            /* HB_PUT runs on a TEB-less native thread: MUST use -4 (process primary token), never -6. */
+            DWORD se = ::tt_object_access_check_tok(o, m.handle, -4, &granted_sd);
+            if (m.flags & 0x08u /* HB_PUT_MAX_ALLOWED */) {
+                DWORD explicit_req = m.handle & 0x001FFFFFu;
+                DWORD sacl = m.handle & 0x01000000u;
+                DWORD have = m.access & 0x001FFFFFu;
+                bool need_sacl = sacl && !(m.access & 0x01000000u);
+                DWORD cap = m.e.handle ? (m.e.handle & 0x001FFFFFu) : 0x001FFFFFu;
+                DWORD eff = 0;
+                if (!se) {
+                    eff = (granted_sd ? (granted_sd & cap) : cap) | have;
+                } else if (!(explicit_req & ~have) && (have || o->type == TT_OBJ_FILE) && !need_sacl) {
+                    eff = have;
+                    se = 0;
+                }
+                if (se) {
+                    tt_object_release(o);
+                    if (m.path[0]) tt_object_sd_discard(m.path);
+                    r.status = (int32_t)se;
+                    break;
+                }
+                if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD) {
+                    put_access = ((eff & 0x001FFFFFu) == 0x001FFFFFu && !sacl) ? 0u : ((eff & 0x001FFFFFu) | sacl | TT_PROCESS_ACCESS_TRACKED);
+                } else if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'K') {
+                    DWORD tr = (eff & 0x001F01FFu) | sacl;
+                    put_access = tr ? tr : 0x80000000u;
+                } else if (o->type == TT_OBJ_FILE) {
+                    put_access = (eff & 0x001F01FFu) | sacl | 0x00800000u;
+                } else {
+                    put_access = (eff & 0x001FFFFFu) | sacl | 0x00800000u;
+                }
+            } else if (se) {
+                tt_object_release(o);
+                if (m.path[0]) tt_object_sd_discard(m.path);
+                r.status = (int32_t)se;
+                break;
+            }
+        }
+        if (o->type == TT_OBJ_FILE && put_access) o->u.file.access = put_access & ~0x00800000u;
+        HANDLE h = tt_handle_alloc_access(o, put_access);
+        if (!h) {
+            tt_object_release(o);
+            if (m.path[0]) tt_object_sd_discard(m.path);
+            r.status = ERROR_NOT_ENOUGH_MEMORY;
+            break;
+        }
         if (m.flags & 3) tt_handle_set_flags(h, 3, (uint8_t)(m.flags & 3));
         r.handle = (uint32_t)(uintptr_t)h;
         break;
@@ -1162,8 +1213,10 @@ void tt_hbroker_stop(void)
  * distinct from a live peer's reply such as ERROR_INVALID_HANDLE); also used by tt_NtDuplicateObject for
  * STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
 __thread bool tt_hb_peer_dead;
-/* one of our handles into another process; the new value there, or 0 with *err */
-uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD *err)
+/* one of our handles into another process; the new value there, or 0 with *err.
+ * When hflags & 0x04 (HB_PUT_CHECK_ACCESS), target validates check_desired against its primary token;
+ * with 0x08 (HB_PUT_MAX_ALLOWED), access carries source have|have_sacl and max_imp_cap carries caller imp cap. */
+uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD check_desired, DWORD max_imp_cap, DWORD *err)
 {
     tt_hb_peer_dead = false;
     hb_msg m = {}; int fd; std::string path;
@@ -1176,7 +1229,13 @@ uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags,
         }
         return 0;
     }
-    m.op = HB_PUT; m.flags = hflags & 3u; m.access = access ? access : m.e.pad;
+    m.op = HB_PUT;
+    m.flags = hflags & 0x0Fu;
+    m.access = (hflags & 0x04u) ? access : (access ? access : m.e.pad);
+    if (hflags & 0x04u) {
+        m.handle = check_desired;
+        if (hflags & 0x08u) m.e.handle = max_imp_cap;
+    }
     snprintf(m.path, sizeof m.path, "%s", path.c_str());
     hb_msg r; int rfd; bool dead = false;
     *err = (DWORD)call(pid, m, fd, &r, &rfd, NULL, &dead);
@@ -1191,6 +1250,10 @@ uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags,
         errno = saved_errno;
     }
     return *err ? 0 : r.handle;
+}
+uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD *err)
+{
+    return tt_hbroker_put_checked(pid, h, access, hflags & 3u, 0, 0, err);
 }
 uint32_t tt_hbroker_put(pid_t pid, HANDLE h, DWORD access, bool inherit, DWORD *err)
 {

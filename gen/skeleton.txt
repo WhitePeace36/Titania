@@ -36,6 +36,8 @@ dir C:\ProgramData\Microsoft\Crypto
 dir C:\ProgramData\Microsoft\Crypto\RSA
 dir C:\ProgramData\Microsoft\Crypto\RSA\MachineKeys
 dir C:\ProgramData\Microsoft\Windows
+dir C:\ProgramData\Microsoft\Windows\GameExplorer
+dir C:\ProgramData\Microsoft\Windows\Ringtones
 dir C:\ProgramData\Microsoft\Windows\Start Menu
 dir C:\ProgramData\Microsoft\Windows\Start Menu\Programs
 dir C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup

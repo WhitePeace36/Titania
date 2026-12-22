@@ -1037,6 +1037,12 @@ void tt_spawn_child_init(void)
     if ((tt_spawn_info->flags & TT_SPAWN_HAS_TOKEN) && tt_spawn_info->token_size &&
         (uint64_t)tt_spawn_info->token_off + tt_spawn_info->token_size <= tt_spawn_info->size)
         tt_token_adopt((const uint8_t *)m + tt_spawn_info->token_off, tt_spawn_info->token_size, false);
+    if ((tt_spawn_info->flags & TT_SPAWN_HAS_SDS) && spawn_info_mapped >= sizeof(tt_spawn_shared) &&
+        tt_spawn_info->proc_sd_size >= 20 &&
+        (uint64_t)tt_spawn_info->proc_sd_off + tt_spawn_info->proc_sd_size <= std::min<uint64_t>(tt_spawn_info->size, spawn_info_mapped)) {
+        extern void tt_self_proc_sd_adopt(const BYTE *data, size_t len);
+        tt_self_proc_sd_adopt((const BYTE *)m + tt_spawn_info->proc_sd_off, tt_spawn_info->proc_sd_size);
+    }
     if (tt_spawn_info->flags & TT_SPAWN_CTRL_C_OFF) tt_ctrl_c_set_ignored(true);
     if (tt_spawn_info->flags & TT_SPAWN_SESSION0) tt_session0_enter();
     need_crt_fds = tt_spawn_info->size >= sizeof(tt_spawn_shared) && tt_spawn_info->reserved2_size;
@@ -1110,6 +1116,13 @@ void tt_spawn_publish_tid_early(DWORD tid)
 }
 void tt_spawn_main_started(DWORD tid, void *teb)
 {
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_HAS_SDS) && spawn_info_mapped >= sizeof(tt_spawn_shared) &&
+        tt_spawn_info->thr_sd_size >= 20 &&
+        (uint64_t)tt_spawn_info->thr_sd_off + tt_spawn_info->thr_sd_size <= std::min<uint64_t>(tt_spawn_info->size, spawn_info_mapped) &&
+        tt_thread_has_teb() && tt_current()) {
+        extern void tt_self_thr_sd_adopt(uint64_t serial, const BYTE *data, size_t len);
+        tt_self_thr_sd_adopt(tt_current()->serial, (const BYTE *)tt_spawn_info + tt_spawn_info->thr_sd_off, tt_spawn_info->thr_sd_size);
+    }
     if (!main_shared()) return;
     tt_spawn_info->main_teb = (uint64_t)(uintptr_t)teb;
     __atomic_store_n(&tt_spawn_info->main_tid, (uint32_t)tid, __ATOMIC_RELEASE);
@@ -2129,6 +2142,16 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (tok_size) size = tok_off + tok_size;
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
+    extern bool tt_sa_build_sd_for_type(int obj_type, int custom_kind, const void *sa, std::vector<BYTE> *out);
+    std::vector<BYTE> proc_sd_blob, thr_sd_blob;
+    if (opt.proc_sa && tt_sa_build_sd_for_type(TT_OBJ_PROCESS, 0, opt.proc_sa, &proc_sd_blob) && proc_sd_blob.size() > 16384)
+        proc_sd_blob.clear();
+    if (opt.thread_sa && tt_sa_build_sd_for_type(TT_OBJ_THREAD, 0, opt.thread_sa, &thr_sd_blob) && thr_sd_blob.size() > 16384)
+        thr_sd_blob.clear();
+    uint32_t proc_sd_size = (uint32_t)proc_sd_blob.size(), proc_sd_off = (size + 7) & ~7u;
+    if (proc_sd_size) size = proc_sd_off + proc_sd_size;
+    uint32_t thr_sd_size = (uint32_t)thr_sd_blob.size(), thr_sd_off = (size + 7) & ~7u;
+    if (thr_sd_size) size = thr_sd_off + thr_sd_size;
     if (size > 0x70000000u) { abort_inh(); return ERROR_NOT_ENOUGH_MEMORY; }
     extern bool tt_console_attached(void);
     bool is_cui_child = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
@@ -2200,6 +2223,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (debugged) sh->flags |= TT_SPAWN_DEBUG | (dbg_only_this ? TT_SPAWN_DEBUG_ONLY_THIS : 0);
     if (tok_size) { memcpy((uint8_t *)sh + tok_off, tok_blob.data(), tok_size); sh->token_off = tok_off; sh->token_size = tok_size; }
     if (imp_cap) { sh->imp_off = imp_off; sh->imp_cap = imp_cap; }
+    if (proc_sd_size || thr_sd_size) {
+        sh->flags |= TT_SPAWN_HAS_SDS;
+        if (proc_sd_size) { memcpy((uint8_t *)sh + proc_sd_off, proc_sd_blob.data(), proc_sd_size); sh->proc_sd_off = proc_sd_off; sh->proc_sd_size = proc_sd_size; }
+        if (thr_sd_size) { memcpy((uint8_t *)sh + thr_sd_off, thr_sd_blob.data(), thr_sd_size); sh->thr_sd_off = thr_sd_off; sh->thr_sd_size = thr_sd_size; }
+    }
     if (write_startup_ext) {
         tt_spawn_startup_ext ext = {};
         ext.magic = SPAWN_STARTUP_MAGIC;
@@ -3415,6 +3443,19 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max)
                    ? 0u : (eff_g | (raw_req & 0x01000000u) | TT_PROCESS_ACCESS_TRACKED);
         }
     }
+    HANDLE h = tt_handle_alloc_access(o, access);
+    if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
+    return h;
+}
+/* Real handle to our own process for DuplicateHandle(GetCurrentProcess(), ...): the pseudo-handle already
+ * holds PROCESS_ALL_ACCESS, so duplicating it never checks self_proc_sd (Win11 documented privilege elevation). */
+HANDLE tt_spawn_open_self_dup(DWORD access)
+{
+    tt_object *o = tt_object_new(TT_OBJ_PROCESS);
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
+    o->u.process.pid = getpid(); o->u.process.ppid = (pid_t)tt_parent_pid();
+    o->u.process.pidfd = pidfd_open(getpid()); o->u.process.status = STILL_ACTIVE_;
+    o->u.process.wow64 = TT_64 ? 1 : 2;
     HANDLE h = tt_handle_alloc_access(o, access);
     if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;

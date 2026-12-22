@@ -552,6 +552,7 @@ DWORD tt_section_access(DWORD a)
     return r;
 }
 extern uint32_t tt_hbroker_put_flags(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD *err);
+extern uint32_t tt_hbroker_put_checked(pid_t pid, HANDLE h, DWORD access, uint8_t hflags, DWORD check_desired, DWORD max_imp_cap, DWORD *err);
 extern tt_object *tt_hbroker_get(pid_t pid, uint32_t handle, bool close_source, DWORD *access, DWORD *err, uint8_t *hflags);
 extern bool tt_hbroker_close(pid_t pid, uint32_t handle, DWORD *err);
 /* file rights: generic rights mapped (FILE_GENERIC_READ/WRITE/EXECUTE, FILE_ALL_ACCESS) */
@@ -584,9 +585,80 @@ static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x00
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
-static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL, bool thread_only = false)
+/* Win11 ObDuplicateObject dual-token widening check: caller's thread impersonation token (if impersonating)
+ * AND target process's primary token (checked locally for tpid==me, or deferred to target HB_PUT for tpid!=me). */
+struct dup_chk_out {
+    bool need_target = false;
+    bool max_allowed = false;
+    DWORD desired = 0;
+    DWORD have = 0;
+    DWORD imp_cap = 0;
+};
+static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL,
+                       bool remote_target = false, dup_chk_out *tchk = nullptr, DWORD *err_out = nullptr)
 {
+    extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
     *want = 0;
+    if (tchk) *tchk = {};
+    if (err_out) *err_out = ERROR_ACCESS_DENIED;
+    auto check_widen = [&](DWORD desired) -> bool {
+        if (DWORD e = tt_object_access_check_tok(o, desired, -5, nullptr)) {
+            if (err_out) *err_out = e;
+            return false;
+        }
+        if (remote_target) {
+            if (tchk) { tchk->need_target = true; tchk->max_allowed = false; tchk->desired = desired; }
+            return true;
+        }
+        if (DWORD e = tt_object_access_check_tok(o, desired, -4, nullptr)) {
+            if (err_out) *err_out = e;
+            return false;
+        }
+        return true;
+    };
+    auto check_max = [&](DWORD explicit_req, DWORD sacl, DWORD have, bool have_sacl, DWORD valid, DWORD default_all, DWORD *out_eff) -> bool {
+        bool need_sacl = sacl && !have_sacl;
+        DWORD des = explicit_req | 0x02000000u | sacl;
+        DWORD imp_g = 0;
+        DWORD ie = tt_object_access_check_tok(o, des, -5, &imp_g);
+        if (ie) {
+            if (!(explicit_req & ~have) && (have || o->type == TT_OBJ_FILE) && !need_sacl) {
+                *out_eff = have;
+                return true;
+            }
+            if (err_out) *err_out = ie;
+            return false;
+        }
+        DWORD cap = imp_g ? (imp_g & valid) : default_all;
+        if (remote_target) {
+            if (!(cap & ~have) && !need_sacl) {
+                *out_eff = have;
+                return true;
+            }
+            if (tchk) {
+                tchk->need_target = true;
+                tchk->max_allowed = true;
+                tchk->desired = des;
+                tchk->have = have | (have_sacl ? 0x01000000u : 0u);
+                tchk->imp_cap = cap;
+            }
+            *out_eff = have;
+            return true;
+        }
+        DWORD prim_g = 0;
+        DWORD pe = tt_object_access_check_tok(o, des, -4, &prim_g);
+        if (pe) {
+            if (!(explicit_req & ~have) && (have || o->type == TT_OBJ_FILE) && !need_sacl) {
+                *out_eff = have;
+                return true;
+            }
+            if (err_out) *err_out = pe;
+            return false;
+        }
+        DWORD combined = prim_g ? (prim_g & cap) : cap;
+        *out_eff = (combined | have) & valid;
+        return true;
+    };
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && o->u.process.host, 0)) {   /* Windows checks a duplicate's new rights against the process */
         *want = (opts & 2) || ((access & 0x02000000 /* MAXIMUM_ALLOWED */) && !(access & ~(0x02000000u | TT_HOST_PROCESS_RIGHTS))) ? granted : tt_process_rights(access);
         return *want && !(*want & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED));
@@ -602,21 +674,20 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         DWORD sacl = access & 0x01000000u;
         bool have_sacl = (granted & 0x01000000u) || (!granted && (o->u.file.access & 0x01000000u));
         bool need_sacl = sacl && !have_sacl;
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
             DWORD explicit_req = tt_file_access(access & ~0x02000000u);
-            DWORD granted_sd = 0;
-            if ((o->u.file.pipe || o->sd || need_sacl) && !tt_object_access_check(o, explicit_req | 0x02000000u | sacl, false, &granted_sd))
-                *want = ((granted_sd ? (granted_sd | have) : have) & 0x001F01FFu) | sacl | TT_ACCESS_TRACKED_;
-            else if (!(explicit_req & ~have) && !need_sacl)
-                *want = have | sacl | TT_ACCESS_TRACKED_;
-            else
-                return false;
-            return true;
+            if (o->u.file.pipe || o->sd || need_sacl) {
+                DWORD eff = 0;
+                if (!check_max(explicit_req, sacl, have, have_sacl, 0x001F01FFu, 0x001F01FFu, &eff)) return false;
+                *want = (eff & 0x001F01FFu) | sacl | TT_ACCESS_TRACKED_;
+                return true;
+            }
+            if (!(explicit_req & ~have)) { *want = have | sacl | TT_ACCESS_TRACKED_; return true; }
+            return false;
         }
         DWORD req = tt_file_access(access);
         if ((req & ~have) || need_sacl) {
-            if (((req & ~have) && !o->u.file.pipe && !o->sd) || tt_object_access_check(o, req | sacl, false, nullptr))
+            if (((req & ~have) && !o->u.file.pipe && !o->sd) || !check_widen(req | sacl))
                 return false;
         }
         *want = req | sacl | TT_ACCESS_TRACKED_;
@@ -629,21 +700,17 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         DWORD m = map_fn(access);
         DWORD have = granted ? (granted & valid) : all_mask;
         DWORD sacl = access & 0x01000000u;
-        bool need_sacl = sacl && !(granted & 0x01000000u);
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        bool have_sacl = (granted & 0x01000000u) != 0;
+        bool need_sacl = sacl && !have_sacl;
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
             DWORD explicit_req = map_fn(access & ~0x02000000u) & ~TT_ACCESS_TRACKED_;
-            DWORD granted_sd = 0;
-            if (!tt_object_access_check(o, explicit_req | 0x02000000u | sacl, false, &granted_sd))
-                *want = ((granted_sd ? (granted_sd | have) : ((m & ~TT_ACCESS_TRACKED_) | have)) & valid) | sacl | TT_ACCESS_TRACKED_;
-            else if (!(explicit_req & ~have) && have && !need_sacl)
-                *want = have | sacl | TT_ACCESS_TRACKED_;
-            else
-                return false;
+            DWORD eff = 0;
+            if (!check_max(explicit_req, sacl, have, have_sacl, valid, (m & ~TT_ACCESS_TRACKED_) & valid, &eff)) return false;
+            *want = (eff & valid) | sacl | TT_ACCESS_TRACKED_;
             return true;
         }
         DWORD req = m & ~TT_ACCESS_TRACKED_;
-        if (((req & ~have) || need_sacl) && tt_object_access_check(o, req | sacl, false, nullptr)) return false;
+        if (((req & ~have) || need_sacl) && !check_widen(req | sacl)) return false;
         *want = (req & valid) | sacl | TT_ACCESS_TRACKED_;
         return true;
     };
@@ -654,22 +721,18 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
             if (access & ~0xF31F01FFu) return false;
             DWORD have = (granted && granted != 0x80000000u) ? (granted & 0x001F01FFu) : 0x000F01FFu;
             DWORD sacl = access & 0x01000000u;
-            bool need_sacl = sacl && !(granted & 0x01000000u);
-            extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+            bool have_sacl = (granted & 0x01000000u) != 0;
+            bool need_sacl = sacl && !have_sacl;
             if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
                 DWORD explicit_req = tt_token_rights(access & ~0x02000000u);
-                DWORD granted_sd = 0;
-                if (!tt_object_access_check(o, explicit_req | 0x02000000u | sacl, false, &granted_sd))
-                    *want = ((granted_sd ? (granted_sd | have) : (0x000F01FFu | have)) & 0x001F01FFu) | sacl;
-                else if (!(explicit_req & ~have) && have && !need_sacl)
-                    *want = have | sacl;
-                else
-                    return false;
+                DWORD eff = 0;
+                if (!check_max(explicit_req, sacl, have, have_sacl, 0x001F01FFu, 0x000F01FFu, &eff)) return false;
+                *want = (eff & 0x001F01FFu) | sacl;
                 if (!*want) *want = 0x80000000u;
                 return true;
             }
             DWORD req = tt_token_rights(access);
-            if (((req & ~have) || need_sacl) && tt_object_access_check(o, req | sacl, false, nullptr)) return false;
+            if (((req & ~have) || need_sacl) && !check_widen(req | sacl)) return false;
             DWORD r = req | sacl;
             *want = r ? r : 0x80000000u;
             return true;
@@ -754,25 +817,19 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         auto pt_fn = o->type == TT_OBJ_PROCESS ? tt_process_rights : tt_thread_rights;
         DWORD have = (granted & TT_PROCESS_ACCESS_TRACKED) ? (granted & 0x001FFFFFu) : 0x001FFFFFu;
         DWORD sacl = access & 0x01000000u;
-        bool need_sacl = sacl && !(granted & 0x01000000u);
-        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        bool have_sacl = (granted & 0x01000000u) != 0;
+        bool need_sacl = sacl && !have_sacl;
         if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
             DWORD er = pt_fn(access & ~0x02000000u);
             DWORD explicit_req = er ? (er & 0x001FFFFFu) : 0x001FFFFFu;
-            DWORD granted_sd = 0;
-            if (!tt_object_access_check(o, explicit_req | 0x02000000u | sacl, false, &granted_sd)) {
-                DWORD g = granted_sd ? (granted_sd | have) : 0x001FFFFFu;
-                *want = ((g & 0x001FFFFFu) == 0x001FFFFFu && !sacl) ? 0u : ((g & 0x001FFFFFu) | sacl | TT_PROCESS_ACCESS_TRACKED);
-            } else if (!(explicit_req & ~have) && have && !need_sacl) {
-                *want = ((have & 0x001FFFFFu) == 0x001FFFFFu && !sacl) ? 0u : (have | sacl | TT_PROCESS_ACCESS_TRACKED);
-            } else {
-                return false;
-            }
+            DWORD eff = 0;
+            if (!check_max(explicit_req, sacl, have, have_sacl, 0x001FFFFFu, 0x001FFFFFu, &eff)) return false;
+            *want = ((eff & 0x001FFFFFu) == 0x001FFFFFu && !sacl) ? 0u : ((eff & 0x001FFFFFu) | sacl | TT_PROCESS_ACCESS_TRACKED);
             return true;
         }
         DWORD m = pt_fn(access);
         DWORD req = m ? (m & 0x001FFFFFu) : 0x001FFFFFu;
-        if (((req & ~have) || need_sacl) && tt_object_access_check(o, req | sacl, false, nullptr)) return false;
+        if (((req & ~have) || need_sacl) && !check_widen(req | sacl)) return false;
         *want = (m ? m : (sacl ? (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED) : 0u)) | sacl;
         return true;
     }
@@ -851,7 +908,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
     if (tpid && !(opts & 2 /* DUPLICATE_SAME_ACCESS */)) {
         extern bool tt_privilege_enabled(DWORD luid);
         if (access & 0x0CE00000u) return fail(ERROR_ACCESS_DENIED);
-        if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
+        if (tpid == me && (access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */))
             return fail(1314 /* ERROR_PRIVILEGE_NOT_HELD */);
     }
 
@@ -866,10 +923,32 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             DWORD sacl = (!(opts & 2) && (access & 0x01000000u)) ? 0x01000000u : 0u;
             DWORD want = (opts & 2) ? 0 : tt_process_rights(access);
             if (sacl) want = (want ? want : (0x001FFFFFu | TT_PROCESS_ACCESS_TRACKED)) | sacl;
-            HANDLE self = tt_spawn_open_access((DWORD)me, want);
+            extern HANDLE tt_spawn_open_self_dup(DWORD access);
+            HANDLE self = tt_spawn_open_self_dup(want);
             if (!self) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
-            if (tpid == me) { if (inherit) tt_handle_set_flags(self, 1, 1); memcpy(dst, &self, sizeof self); return true; }
+            if (tpid == me) {
+                if (sacl) {
+                    extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
+                    tt::Ref sr = tt::handle(self, TT_OBJ_PROCESS);
+                    if (DWORD se = sr ? tt_object_access_check_tok(sr.get(), sacl, -4, nullptr) : 0) {
+                        tt_handle_close_if(self, sr.get());
+                        tt_set_last_error(se);
+                        return false;
+                    }
+                }
+                if (inherit) tt_handle_set_flags(self, 1, 1);
+                memcpy(dst, &self, sizeof self);
+                return true;
+            }
             tt::Ref self_hold = tt::handle(self, TT_OBJ_PROCESS);
+            if (sacl) {
+                extern DWORD tt_object_access_check_tok(tt_object *o, DWORD desired, int tok_mode, DWORD *granted_out);
+                if (DWORD se = self_hold ? tt_object_access_check_tok(self_hold.get(), sacl, -5, nullptr) : 0) {
+                    if (self_hold) tt_handle_close_if(self, self_hold.get());
+                    tt_set_last_error(se);
+                    return false;
+                }
+            }
             if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
                 if (self_hold) tt_handle_close_if(self, self_hold.get());
                 tt_spawn_sync_exited(tp, false);
@@ -877,7 +956,9 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
                 tt_set_last_error(ERROR_ACCESS_DENIED);
                 return false;
             }
-            uint32_t v = tt_hbroker_put_flags(tpid, self, want, inherit ? 1 : 0, &err);
+            uint32_t v = sacl
+                ? tt_hbroker_put_checked(tpid, self, want, (uint8_t)((inherit ? 1u : 0u) | 0x04u), sacl, 0, &err)
+                : tt_hbroker_put_flags(tpid, self, want, inherit ? 1 : 0, &err);
             if (self_hold) tt_handle_close_if(self, self_hold.get());
             if (!v) {
                 if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
@@ -928,8 +1009,12 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         }
         close_src = false;   /* done over there */
     }
-    DWORD want;
-    if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL, false)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
+    DWORD want, dup_err = ERROR_ACCESS_DENIED;
+    dup_chk_out tchk;
+    if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL, tpid != 0 && tpid != me, &tchk, &dup_err)) {
+        tt_object_release(o);
+        return fail(dup_err);
+    }
 
     /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags (local or cross-process) */
     uint8_t flags = (opts & 4) ? src_flags : (inherit ? 1 : 0);
@@ -957,7 +1042,11 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             extern void tt_sock_mark_shared(tt_object *o);
             tt_sock_mark_shared(o);
         }
-        uint32_t v = tt_hbroker_put_flags(tpid, tmp, want, flags, &err);
+        uint32_t v = tchk.need_target
+            ? tt_hbroker_put_checked(tpid, tmp, tchk.max_allowed ? tchk.have : want,
+                                     (uint8_t)((flags & 3u) | 0x04u | (tchk.max_allowed ? 0x08u : 0u)),
+                                     tchk.desired, tchk.imp_cap, &err)
+            : tt_hbroker_put_flags(tpid, tmp, want, flags, &err);
         tt_handle_close_if(tmp, hold.get());
         if (!v) {
             if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);

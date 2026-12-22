@@ -8178,3 +8178,13 @@ tests/test_wave_bw_shell_oa_re_1439.c ^wave_bw_shell_oa_re_1439\b
 src/updown.cpp                 ^(wave_bx_comctl_combase_ws2_1439|comctl32)\b
 src/ws2_32_sock.cpp            ^(wave_bx_comctl_combase_ws2_1439|wave_1349_reg_pipe_net_dshow|wave_az_ws2_1439|sockets|sockext)\b
 tests/test_wave_bx_comctl_combase_ws2_1439.c ^wave_bx_comctl_combase_ws2_1439\b
+src/misc.cpp                   ^(wave_bz_sec_dup_kf_1439|p2_1_launcher_ui_classes_484)\b
+src/p2_launcher_ui_classes.cpp ^(wave_bz_sec_dup_kf_1439|p2_1_launcher_ui_classes_484)\b
+gen/skeleton.txt               ^(wave_bz_sec_dup_kf_1439|skeleton)\b
+src/spawn.cpp                  ^(wave_bz_sec_dup_kf_1439|process|security)\b
+src/sync.cpp                   ^(wave_bz_sec_dup_kf_1439|sync|security)\b
+src/hbroker.cpp                ^(wave_bz_sec_dup_kf_1439|process|security)\b
+src/security.cpp               ^(wave_bz_sec_dup_kf_1439|security)\b
+src/security_access.cpp        ^(wave_bz_sec_dup_kf_1439|security)\b
+src/security_objects.cpp       ^(wave_bz_sec_dup_kf_1439|security)\b
+tests/test_wave_bz_sec_dup_kf_1439.c ^wave_bz_sec_dup_kf_1439\b

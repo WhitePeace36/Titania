@@ -291,14 +291,23 @@ static NTSTATUS_S nt_access_check(const SD_ *sd, HANDLE token_h, DWORD desired, 
     memcpy(status, &r.status, sizeof r.status);
     return 0;
 }
-/* an object Titania checks itself (registry keys): the caller's effective token (the thread's, else the process's)
- * against sd; 0 with the granted rights (MAXIMUM_ALLOWED: all the descriptor grants), else ERROR_ACCESS_DENIED or
- * ERROR_PRIVILEGE_NOT_HELD (ACCESS_SYSTEM_SECURITY) */
-DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted)
+/* an object Titania checks itself (registry keys, kernel objects): tok_mode is -6 (effective: thread imp else
+ * process primary), -5 (thread imp only: no-op if not impersonating), or -4 (process primary only: TEB-free,
+ * safe on hbroker thread). Returns 0 with *granted, else ERROR_ACCESS_DENIED or ERROR_PRIVILEGE_NOT_HELD. */
+namespace tt_sec {
+DWORD object_access_tok(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted, int tok_mode)
 {
     *granted = 0;
-    TokRef t((HANDLE)(LONG_PTR)-6);
-    if (!t) return ERROR_ACCESS_DENIED;
+    TokRef t((HANDLE)(LONG_PTR)tok_mode);
+    if (!t) {
+        if (tok_mode == -5) {
+            *granted = (desired & 0x02000000u)
+                ? (map->GenericAll | (desired & 0x011FFFFFu))
+                : (map_generic(desired, map) | (desired & 0x01000000u));
+            return 0;
+        }
+        return ERROR_ACCESS_DENIED;
+    }
     DWORD want = map_generic(desired & ~0x02000000u, map) | (desired & 0x02000000u);
     ac_out r;
     access_check(sd, t.t, want, map, NULL, NULL, 0, r, true);   /* (as nt_access_check: token_priv_enabled locks) */
@@ -306,6 +315,11 @@ DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_
     if (r.status) return ERROR_ACCESS_DENIED;
     *granted = r.granted;
     return 0;
+}
+}
+DWORD tt_sec::object_access(const SD_ *sd, DWORD desired, const GENERIC_MAPPING_ *map, DWORD *granted)
+{
+    return object_access_tok(sd, desired, map, granted, -6);
 }
 DWORD tt_access_check_host(const void *sd, DWORD desired, const DWORD *map, DWORD *granted)
 {
