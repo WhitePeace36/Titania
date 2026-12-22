@@ -5830,9 +5830,10 @@ static void test_time_zone_host_key(void)
         if (RegGetValueW(z, L"Dynamic DST", name, RRF_RT_REG_BINARY, NULL, row, &sz) || !GetTimeZoneInformationForYear((USHORT)y, NULL, &t)
             || memcmp(row, &t.Bias, 4) || memcmp(row + 4, &t.StandardBias, 4) || memcmp(row + 8, &t.DaylightBias, 4)
             || memcmp(row + 12, &t.StandardDate, 16) || memcmp(row + 28, &t.DaylightDate, 16)) { printf("  year %d differs\n", y); same = 0; }
-        if (y == 2016)   /* +06 -> +07 on 29 May: the lower offset standard, "daylight" from the change, 1 January the other date */
-            CHECK(t.Bias == -360 && t.DaylightBias == -60 && t.DaylightDate.wMonth == 5 && t.DaylightDate.wDay == 5
-                  && t.StandardDate.wMonth == 1 && t.StandardDate.wDay == 1 && !t.StandardDate.wHour);
+        if (y == 2016)   /* +06 -> +07 on 29 May: Win11 26100 single-transition permanent shift (kernel32:time:1343): new offset is Bias, transition is StandardDate, DaylightDate=Jan 1 with DaylightBias=+60 */
+            CHECK(t.Bias == -420 && t.StandardBias == 0 && t.DaylightBias == 60
+                  && t.StandardDate.wMonth == 5 && t.StandardDate.wDay == 5
+                  && t.DaylightDate.wMonth == 1 && t.DaylightDate.wDay == 1 && !t.DaylightDate.wHour);
         if (y == 2002)   /* +07, +08 (31 March), +07 (1 May, now DST of +06), +06 (27 October): the longer two-offset part */
             CHECK(t.Bias == -420 && t.DaylightBias == -60 && t.DaylightDate.wMonth == 3 && t.StandardDate.wMonth == 5);
     }
@@ -7050,15 +7051,21 @@ int main(int argc, char **argv)
     CHECK(FindStringOrdinal(FIND_FROMSTART, L"abc", 3, L"abcd", 4, FALSE) == -1);
     CHECK(FindStringOrdinal(FIND_FROMSTART | FIND_FROMEND, L"abc", -1, L"a", -1, FALSE) == -1 && GetLastError() == ERROR_INVALID_FLAGS);
 
-    /* an image's data section is read/write (V8 makes its flags page read-only and checks that) */
+    /* Win11 26100 MEM_IMAGE CoW (kernel32:loader): untouched .data page is PAGE_WRITECOPY until written, then promotes to PAGE_READWRITE (V8 seals its flags page read-only after writing flags) */
     {
         static char data_page[8192] = { 1 };
         MEMORY_BASIC_INFORMATION mi; DWORD old = 0;
         char *pg = (char *)(((ULONG_PTR)data_page + 4095) & ~(ULONG_PTR)4095);
+        CHECK(VirtualQuery(pg, &mi, sizeof mi) && mi.Protect == PAGE_WRITECOPY && mi.Type == MEM_IMAGE);
+        CHECK(VirtualProtect(pg, 4096, PAGE_READONLY, &old) && old == PAGE_WRITECOPY);
+        CHECK(VirtualProtect(pg, 4096, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+        CHECK(VirtualQuery(pg, &mi, sizeof mi) && mi.Protect == PAGE_WRITECOPY && mi.Type == MEM_IMAGE);
+        pg[0] = 2;
         CHECK(VirtualQuery(pg, &mi, sizeof mi) && mi.Protect == PAGE_READWRITE && mi.Type == MEM_IMAGE);
         CHECK(VirtualProtect(pg, 4096, PAGE_READONLY, &old) && old == PAGE_READWRITE);
         CHECK(VirtualProtect(pg, 4096, PAGE_READWRITE, &old) && old == PAGE_READONLY);
-        pg[0] = 2;
+        CHECK(VirtualQuery(pg, &mi, sizeof mi) && mi.Protect == PAGE_READWRITE && mi.Type == MEM_IMAGE);
+        pg[0] = 3;
     }
     /* V8's pattern: reserve, commit overlapping pieces, then protect across them */
     {
