@@ -1790,8 +1790,7 @@ bool tt_drive_root_path(const char *u)
 {
     if (!u) return false;
     if (!strcmp(u, "/")) return !tt_no_z_drive();
-    size_t vlen = 0;
-    if (tt_no_z_exe_drive_match(u, &vlen) && u[vlen] == '\0') return true;
+    if (tt_no_z_is_exe_drive_root(u)) return true;
     const char *r = in_prefix(u);
     if (!r) return false;
     if (!strcmp(r, "/drive_c")) return true;

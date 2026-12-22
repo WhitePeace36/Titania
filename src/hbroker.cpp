@@ -23,6 +23,7 @@
  * patched through PAGE_WRITECOPY; overlays and injectors open processes they did not start).
  */
 #include "titania.h"
+#include "prefix_tools.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
@@ -705,6 +706,7 @@ bool serve(int c, bool need_pidfd)
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;
         case TT_VM_CREATE_THREAD: {
             if (q.hi != (uint64_t)(SIZE_T)q.hi) { err = ERROR_INVALID_PARAMETER; a.ntst = 0xC000000Du; break; }
+            tt_landlock_apply_hbroker_thread();
             /* Always start suspended so the thread cannot exit before the caller opens its remote handle;
              * the caller resumes it via TT_MT_RESUME once tt_rthread_open_access succeeds. */
             DWORD tid = 0, cerr = 0;

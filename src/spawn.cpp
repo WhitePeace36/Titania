@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "prefix_tools.h"
 #include "util/wow64_mirror.h"
 #include "util/ascii.h"
 #include "nt_io.h"
@@ -2375,8 +2376,11 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
         return false;
     };
     for (char **e = environ; *e; e++)
-        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
+        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "TITANIA_LANDLOCK_INHERITED=", 27) &&
+            strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());
+    static char landlock_inh[] = "TITANIA_LANDLOCK_INHERITED=1";
+    if (tt_landlock_is_active()) envp.push_back(landlock_inh);
     /* the foreground permission (Windows: a process the foreground one starts may take the foreground): an
      * xdg_activation token in its host environment, used by its first window */
     char act_tok[21 + TT_WL_TOKEN_MAX] = "XDG_ACTIVATION_TOKEN=";

@@ -1019,7 +1019,7 @@ char *tt_win_to_unix(const char *win)
         while (keep > 1 && tt_prefix[keep - 1] == '/') keep--;
         return true;
     };
-    bool win_rooted = raw_backslash_root ||
+    bool win_rooted = raw_backslash_root || (s[0] == '/' && tt_no_z_drive()) ||
         (s[0] == '/' && tt_prefix && *tt_prefix && strncmp(s, tt_prefix, strlen(tt_prefix)) && access(s, F_OK) != 0 &&
          s[1] != 0 && strncmp(s, "/tmp", 4) && strncmp(s, "/home", 5) && strncmp(s, "/usr", 4));
     if (s[0] && s[1] == ':') {
@@ -1084,6 +1084,21 @@ char *tt_win_to_unix(const char *win)
                     free(cw);
                 }
             }
+        }
+        /* Under --no-z-drive, ALWAYS resolve relative paths against the Windows CWD so map_drive clamps '..'
+         * at the Windows drive root and never falls through to an outside Linux host CWD. */
+        if (tt_no_z_drive() && !verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
+            char *cw = tt_cwd_get();
+            std::string full = (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') ? std::string(cw) : std::string("C:\\");
+            free(cw);
+            if (full.back() != '\\') full += '\\';
+            full += s;
+            for (char &c : full) if (c == '/') c = '\\';
+            free_tmp();
+            peb_rel_depth++;
+            char *r = tt_win_to_unix(full.c_str());
+            peb_rel_depth--;
+            return r;
         }
         /* relative to the current directory. A 32-bit process: one the current directory's Windows
          * string completes into C:\windows\... is resolved as that full path (redirection applies,
@@ -1247,12 +1262,7 @@ char *tt_unix_to_win(const char *up)
             return strdup(out.c_str());
         }
     }
-    size_t vlen = 0;
-    if (char vdrv = tt_no_z_exe_drive_match(abs.c_str(), &vlen)) {
-        std::string out = std::string(1, vdrv) + ":" + (abs.size() > vlen ? abs.substr(vlen) : std::string("/"));
-        for (char &c : out) if (c == '/') c = '\\';
-        return strdup(out.c_str());
-    }
+    if (char *vwin = tt_no_z_exe_drive_to_win(abs.c_str())) return vwin;
     std::string out = "Z:" + abs;
     for (char &c : out) if (c == '/') c = '\\';
     return strdup(out.c_str());

@@ -2756,6 +2756,7 @@ static void *win_main_thread(void *p)
         exit_status = (int)tt_exe_load_status;
         if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
         { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(false); }
+        tt_landlock_mark_done();
         return NULL;
     }
     if (tt_list_imports) { fflush(stdout); _exit(0); }   /* nothing from the PE side has run */
@@ -2802,6 +2803,12 @@ static void *win_main_thread(void *p)
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
     if (!steam_launcher && !uri_cli_mode) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
+    /* Apply Linux Landlock containment before CREATE_SUSPENDED resume or any guest code (DllMain/TLS/EP/remote threads). */
+    if (!tt_landlock_apply(exe_path)) {
+        exit_status = 1;
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 1);
+        return NULL;
+    }
     /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
      * where the image is mapped and the thread waits at RtlUserThreadStart with the entry point in rcx (eax) and the
      * PEB in rdx (ebx). The parent may read and change that context (launchers, injectors); a changed one is where
@@ -2829,11 +2836,6 @@ static void *win_main_thread(void *p)
      * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
     { extern void tt_vm_release_eos_page(void); tt_vm_release_eos_page(); }   /* release EOS syscall page after startup host mmaps, before guest entry */
-    if (!tt_landlock_apply(exe_path)) {
-        exit_status = 1;
-        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 1);
-        return NULL;
-    }
     extern void tt_spawn_run_start_apcs(void);   /* early-bird APCs: after the DLL initialisation, before the entry point */
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); tt_spawn_run_start_apcs(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else { tt_process_attach_all(); tt_spawn_run_start_apcs(); }
@@ -3429,6 +3431,18 @@ int main(int argc, char **argv)
     /* The program's main thread starts now and waits until the process is set up: its id is what a parent's
      * CreateProcess reports, and the parent waits for it (the setup below takes 3-6 ms, the start before it 7) */
     { extern void tt_proton_host_env_init(void); tt_proton_host_env_init(); }   /* host setenv: before the first thread */
+    /* Finalize tt_prefix + --no-z-drive exe-dir mapping (which calls setenv) BEFORE pthread_create for MT safety. */
+    {
+        char pbuf[PATH_MAX];
+        const char *p = prefix_path(pbuf, sizeof pbuf);
+        mkdirs(p);
+        char *old = tt_prefix;
+        char *rp = realpath(p, NULL);
+        tt_prefix = rp ? rp : strdup(p);
+        free(old);
+        tt_no_z_register_exe_dir(exe_path);
+        tt_no_z_ensure_safe_cwd();
+    }
     pthread_attr_t a; pthread_attr_init(&a);
     size_t main_ss = 16u << 20;
     void *main_stk = NULL;
@@ -3452,19 +3466,8 @@ int main(int argc, char **argv)
     pthread_attr_destroy(&a);
     pid_t early;
     while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
-    /* Finalize tt_prefix early and hold prefix-live.lock LOCK_SH for CreateProcess children BEFORE
-     * tt_spawn_publish_tid_early() wakes the parent, so a parent exiting right after CreateProcess
-     * cannot leave a zero-holder window that triggers premature cold-boot PendingFileRenameOperations. */
-    {
-        char pbuf[PATH_MAX];
-        const char *p = prefix_path(pbuf, sizeof pbuf);
-        mkdirs(p);
-        char *old = tt_prefix;
-        char *rp = realpath(p, NULL);
-        tt_prefix = rp ? rp : strdup(p);
-        free(old);
-        tt_no_z_register_exe_dir(exe_path);
-    }
+    /* Hold prefix-live.lock LOCK_SH for CreateProcess children BEFORE tt_spawn_publish_tid_early() wakes
+     * the parent, so a parent exiting right after CreateProcess cannot drop the prefix cold. */
     if (getenv("TITANIA_SPAWN_FD") && !getenv("TITANIA_SERVICE_LOCKFD") && !getenv("TITANIA_SERVICE")) {
         extern void tt_prefix_live_hold_shared(void);
         tt_prefix_live_hold_shared();

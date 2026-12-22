@@ -3416,18 +3416,20 @@ run "test_p7f3_seq_fuzz_tail_1440 (Phase 7.2 Part 3: differential multi-stage st
 run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --kill-prefix isolation, --reset-prefix safety, --no-z-drive & Landlock containment)" "TEST_P7P_PACKAGING_PREFIX_1440 OK" sh -c '
   set -e
   D=$(mktemp -d /tmp/tt-p7p-XXXXXX)
-  trap "../titania --kill-prefix \"$D/src\" 2>/dev/null || true; ../titania --kill-prefix \"$D/pfx_a\" 2>/dev/null || true; ../titania --kill-prefix \"$D/pfx_b\" 2>/dev/null || true; ../titania --kill-prefix \"$D/cloned\" 2>/dev/null || true; rm -rf \"$D\"" EXIT
+  trap "../titania --kill-prefix \"$D/src\" 2>/dev/null || true; ../titania --kill-prefix \"$D/pfx_a\" 2>/dev/null || true; ../titania --kill-prefix \"$D/pfx_b\" 2>/dev/null || true; ../titania --kill-prefix \"$D/cloned\" 2>/dev/null || true; rm -rf \"$D\" /tmp/tt_p7p_noz_escape.txt" EXIT
   E="WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0"
 
-  # 1. Seed source prefix + test files, symlinks, modes, and ephemeral locks/FIFOs
+  # 1. Seed source prefix + test files, symlinks, modes, guest drive_c/*.lock, and ephemeral locks/FIFOs
   mkdir -p "$D/src" "$D/outside" "$D/exedir"
   printf "OUTSIDE_SECRET\n" >"$D/outside/secret.txt"
   cp test_p7p_packaging_prefix_1440.exe "$D/exedir/app.exe"
   printf "SIBLING_DATA\n" >"$D/exedir/p7p_exe_sibling.txt"
+  ln -s "$D/exedir" "$D/sym_exedir"
   env $E TITANIA_PREFIX="$D/src" ../titania "$D/exedir/app.exe" >/dev/null
   ../titania --kill-prefix "$D/src"
   printf "ORIG_PAYLOAD\n" >"$D/src/drive_c/clone_test.txt"
   chmod 0644 "$D/src/drive_c/clone_test.txt"
+  printf "GUEST_LOCK\n" >"$D/src/drive_c/app.lock"
   printf "#!/bin/sh\necho hi\n" >"$D/src/drive_c/exec_mode.sh"
   chmod 0755 "$D/src/drive_c/exec_mode.sh"
   printf "READONLY\n" >"$D/src/drive_c/ro_mode.txt"
@@ -3438,9 +3440,10 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
   mkdir -p "$D/src/run_dir"
   printf "EPHEMERAL\n" >"$D/src/run_dir/stale.tmp"
 
-  # 2. --clone-prefix SRC DST: CoW/copy isolation, symlink preservation, mode preservation, ephemeral skip
+  # 2. --clone-prefix SRC DST: CoW/copy isolation, symlink preservation, mode preservation, drive_c/*.lock preserved, ephemeral skip
   ../titania --clone-prefix "$D/src" "$D/cloned"
   [ "$(cat "$D/cloned/drive_c/clone_test.txt")" = "ORIG_PAYLOAD" ]
+  [ "$(cat "$D/cloned/drive_c/app.lock")" = "GUEST_LOCK" ]
   printf "MODIFIED_IN_CLONE\n" >"$D/cloned/drive_c/clone_test.txt"
   [ "$(cat "$D/src/drive_c/clone_test.txt")" = "ORIG_PAYLOAD" ]
   [ -L "$D/cloned/drive_c/ext_link" ]
@@ -3472,14 +3475,20 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
   wait "$PID_B" 2>/dev/null || true
   ! kill -0 "$PID_B" 2>/dev/null
 
-  # 4. --reset-prefix safety: refuses non-prefix & Wine prefix, resets valid prefix with/without --keep-users
-  mkdir -p "$D/not_a_prefix" "$D/wine_pfx/drive_c/windows/system32"
+  # 4. --reset-prefix safety: refuses non-prefix, symlink with trailing slash, Wine system.reg & user.reg-only
+  mkdir -p "$D/not_a_prefix" "$D/wine_pfx/drive_c/windows/system32" "$D/wine_user_only/drive_c/windows/system32" "$D/wine_user_only/dosdevices"
   printf "KEEP_ME\n" >"$D/not_a_prefix/precious.txt"
   ! ../titania --reset-prefix "$D/not_a_prefix" 2>/dev/null
   [ "$(cat "$D/not_a_prefix/precious.txt")" = "KEEP_ME" ]
   printf "WINE REGISTRY Version 2\n" >"$D/wine_pfx/system.reg"
   ! ../titania --reset-prefix "$D/wine_pfx" 2>/dev/null
   [ -f "$D/wine_pfx/system.reg" ]
+  printf "WINE REGISTRY Version 2\n" >"$D/wine_user_only/user.reg"
+  ! ../titania --reset-prefix "$D/wine_user_only" 2>/dev/null
+  [ -f "$D/wine_user_only/user.reg" ]
+  ln -s "$D/cloned" "$D/sym_pfx"
+  ! ../titania --reset-prefix "$D/sym_pfx/" 2>/dev/null
+  [ -f "$D/cloned/drive_c/clone_test.txt" ]
 
   U=$(id -un)
   mkdir -p "$D/cloned/drive_c/users/$U/Saved Games"
@@ -3494,20 +3503,25 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
   [ ! -e "$D/cloned/drive_c/users/$U/Saved Games/keep.sav" ]
   [ -d "$D/cloned/drive_c/windows/system32" ] && [ -f "$D/cloned/.titania-prefix" ]
 
-  # 5. TITANIA_NO_Z_DRIVE=1 and --no-z-drive
-  env $E TITANIA_NO_Z_DRIVE=1 TITANIA_PREFIX="$D/pfx_a" ../titania "$D/exedir/app.exe" --no-z | tr -d "\r" | grep -qx "NO_Z_OK"
-  env $E TITANIA_PREFIX="$D/pfx_a" ../titania --no-z-drive "$D/exedir/app.exe" --no-z | tr -d "\r" | grep -qx "NO_Z_OK"
+  # 5. TITANIA_NO_Z_DRIVE=1 and --no-z-drive (including outside Linux CWD, symlinked exe dir, forward-slash & traversal escape checks)
+  RT_ABS=$(realpath ../titania)
+  rm -f /tmp/tt_p7p_noz_escape.txt
+  (cd "$D/outside" && env $E TITANIA_NO_Z_DRIVE=1 TITANIA_PREFIX="$D/pfx_a" "$RT_ABS" "$D/exedir/app.exe" --no-z) | tr -d "\r" | grep -qx "NO_Z_OK"
+  [ ! -e /tmp/tt_p7p_noz_escape.txt ]
+  (cd "$D/outside" && env $E TITANIA_PREFIX="$D/pfx_a" "$RT_ABS" --no-z-drive "$D/sym_exedir/app.exe" --no-z) | tr -d "\r" | grep -qx "NO_Z_OK"
+  [ ! -e /tmp/tt_p7p_noz_escape.txt ]
   ! env $E TITANIA_PREFIX="$D/pfx_a" ../titania --no-z-drive --native-path "Z:\\etc\\passwd" >/dev/null 2>&1
 
-  # 6. TITANIA_LANDLOCK=1 and --sandbox (verify C: works & reading/writing outside prefix fails with ERROR_ACCESS_DENIED when kernel supports Landlock)
+  # 6. TITANIA_LANDLOCK=1 and --sandbox (verify C: works, outside read/write blocked, and CreateRemoteThread via hbroker stays confined)
   LL_REQ=0
   if grep -qw landlock /sys/kernel/security/lsm 2>/dev/null; then LL_REQ=1; fi
   SEC_WIN="Z:$(printf "%s" "$D/outside/secret.txt" | sed "s|/|\\\\|g")"
   WR_WIN="Z:$(printf "%s" "$D/outside/blocked_write.txt" | sed "s|/|\\\\|g")"
   env $E TITANIA_LANDLOCK=1 TITANIA_PREFIX="$D/pfx_a" ../titania "$D/exedir/app.exe" --landlock "$SEC_WIN" "$WR_WIN" "$LL_REQ" | tr -d "\r" | grep -qx "LANDLOCK_OK"
   env $E TITANIA_PREFIX="$D/pfx_a" ../titania --sandbox "$D/exedir/app.exe" --landlock "$SEC_WIN" "$WR_WIN" "$LL_REQ" | tr -d "\r" | grep -qx "LANDLOCK_OK"
+  env $E TITANIA_PREFIX="$D/pfx_a" ../titania --sandbox "$D/exedir/app.exe" --landlock-remote "$SEC_WIN" "$WR_WIN" "$LL_REQ" | tr -d "\r" | grep -qx "LANDLOCK_REMOTE_OK"
   [ ! -e "$D/outside/blocked_write.txt" ]
-  env $E TITANIA_PREFIX="$D/pfx_a" ../titania --no-z-drive --sandbox "$D/exedir/app.exe" --combined | tr -d "\r" | grep -qx "NO_Z_OK"
+  env $E TITANIA_PREFIX="$D/pfx_a" ../titania --no-z-drive --sandbox "$D/sym_exedir/app.exe" --combined | tr -d "\r" | grep -qx "NO_Z_OK"
 
   echo "TEST_P7P_PACKAGING_PREFIX_1440 OK"
 '
