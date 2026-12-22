@@ -45,21 +45,35 @@ HRESULT tt_hstring_create(const char16_t *s, HSTRING *out)
 }
 const WCHAR *tt_hstring_buffer(HSTRING h, uint32_t *len)
 {
+    static const WCHAR empty_w[1] = { 0 };
     if (len && !tt_mem_writable(len, sizeof *len)) return nullptr;
-    if (h) {
-        tt_hstr_hdr_ hdr{};
-        if (!tt_mem_readable(h, sizeof hdr)) {
-            if (len) *len = 0;
-            return nullptr;
-        }
-        memcpy(&hdr, h, sizeof hdr);
-        if (hdr.len > 0x7FFFFFF0u / sizeof(WCHAR) ||
-            (hdr.len && (!hdr.buf || !tt_mem_readable(hdr.buf, (size_t)hdr.len * sizeof(WCHAR))))) {
-            if (len) *len = 0;
-            return nullptr;
-        }
+    if (!h) {
+        if (len) *len = 0;
+        return empty_w;
     }
-    return api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(h, len);
+    tt_hstr_hdr_ hdr{};
+    if (!tt_mem_readable(h, sizeof hdr)) {
+        if (len) *len = 0;
+        return nullptr;
+    }
+    memcpy(&hdr, h, sizeof hdr);
+    if (hdr.len == 0) {
+        if (len) *len = 0;
+        return empty_w;
+    }
+    if (hdr.len > 0x7FFFFFF0u / sizeof(WCHAR) || !hdr.buf ||
+        !tt_mem_readable(hdr.buf, ((size_t)hdr.len + 1) * sizeof(WCHAR))) {
+        if (len) *len = 0;
+        return nullptr;
+    }
+    WCHAR nul = 1;
+    memcpy(&nul, hdr.buf + hdr.len, sizeof(WCHAR));
+    if (nul != 0) {
+        if (len) *len = 0;
+        return nullptr;
+    }
+    if (len) *len = hdr.len;
+    return hdr.buf;
 }
 void tt_hstring_delete(HSTRING h) { if (h) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(h); }
 
@@ -610,10 +624,13 @@ HRESULT elements_sig(const RoLocator *loc, UINT32 n, const WCHAR **el, int depth
     HRESULT hr = type_sig(c, out);
     return SUCCEEDED_(hr) && c.at != n ? E_INVALIDARG : hr;
 }
-/* the builder's methods: each records the kind of type the locator found */
-#define RB(self) RoBuilder *b = self; if (b->set) return E_UNEXPECTED; b->set = true
-WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g); return S_OK; }
-WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; return S_OK; }
+/* the parameterized defaults need the locator again: their names are kept and resolved afterwards */
+struct PendingDefault { RoBuilder *builder = nullptr; std::string kind, name; std::vector<std::u16string> el; };
+thread_local PendingDefault *pending;
+/* the builder's methods: validate self + args first, commit + set only on success */
+#define RB(self) RoBuilder *b = (self); if (!pending || !b || b != pending->builder) return E_INVALIDARG; if (b->set) return E_UNEXPECTED
+WINAPI HRESULT rb_iface(RoBuilder *self, GUID g) { RB(self); b->sig = guid_sig(g); b->set = true; return S_OK; }
+WINAPI HRESULT rb_delegate(RoBuilder *self, GUID g) { RB(self); b->sig = "delegate(" + guid_sig(g) + ")"; b->set = true; return S_OK; }
 WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
 {
     (void)dname;
@@ -622,6 +639,7 @@ WINAPI HRESULT rb_ig_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dna
     GUID g{};
     if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
     b->sig = "ig(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
+    b->set = true;
     return S_OK;
 }
 WINAPI HRESULT rb_rc_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dname, const GUID *diid)
@@ -632,25 +650,28 @@ WINAPI HRESULT rb_rc_simple(RoBuilder *self, const WCHAR *name, const WCHAR *dna
     GUID g{};
     if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !tt_probe_read_guid(diid, &g)) return E_INVALIDARG;
     b->sig = "rc(" + u8((const WCHAR *)nm.c_str()) + ";" + guid_sig(g) + ")";
+    b->set = true;
     return S_OK;
 }
-/* the parameterized defaults need the locator again: their names are kept and resolved afterwards */
-struct PendingDefault { std::string kind, name; std::vector<std::u16string> el; };
-thread_local PendingDefault *pending;
 WINAPI HRESULT rb_pdefault(RoBuilder *self, const char *kind, const WCHAR *name, UINT32 n, const WCHAR **el)
 {
     RB(self);
     std::u16string nm;
-    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !n || n > 1024u || !el || !pending ||
+    if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || !n || n > 1024u || !el ||
         !tt_probe_read_array(el, n, sizeof(const WCHAR *)))
         return E_INVALIDARG;
-    pending->kind = kind; pending->name = u8((const WCHAR *)nm.c_str());
+    std::vector<std::u16string> elems;
+    elems.reserve(n);
     for (UINT32 i = 0; i < n; i++) {
         std::u16string elem;
         if (!tt_read_guest_wstr(el[i], elem, 1024) || elem.empty()) return E_INVALIDARG;
-        pending->el.push_back(std::move(elem));
+        elems.push_back(std::move(elem));
     }
+    pending->kind = kind;
+    pending->name = u8((const WCHAR *)nm.c_str());
+    pending->el = std::move(elems);
     b->sig = "\x01";   /* resolved by the caller */
+    b->set = true;
     return S_OK;
 }
 WINAPI HRESULT rb_ig_param(RoBuilder *self, const WCHAR *name, UINT32 n, const WCHAR **el) { return rb_pdefault(self, "ig", name, n, el); }
@@ -661,12 +682,16 @@ WINAPI HRESULT rb_struct(RoBuilder *self, const WCHAR *name, UINT32 n, const WCH
     std::u16string nm;
     if (!tt_read_guest_wstr(name, nm, 1024) || nm.empty() || n > 1024u || (n && !tt_probe_read_array(fields, n, sizeof(const WCHAR *))))
         return E_INVALIDARG;
-    b->sig = "struct(" + u8((const WCHAR *)nm.c_str());   /* the fields' types are resolved by the caller */
+    std::vector<std::u16string> flds;
+    flds.reserve(n);
     for (UINT32 i = 0; i < n; i++) {
         std::u16string fld;
         if (!tt_read_guest_wstr(fields[i], fld, 1024) || fld.empty()) return E_INVALIDARG;
-        b->fields.push_back(std::move(fld));
+        flds.push_back(std::move(fld));
     }
+    b->sig = "struct(" + u8((const WCHAR *)nm.c_str());   /* the fields' types are resolved by the caller */
+    b->fields = std::move(flds);
+    b->set = true;
     return S_OK;
 }
 WINAPI HRESULT rb_enum(RoBuilder *self, const WCHAR *name, const WCHAR *base)
@@ -677,10 +702,11 @@ WINAPI HRESULT rb_enum(RoBuilder *self, const WCHAR *name, const WCHAR *base)
     std::string bt = u8((const WCHAR *)bstr_u16.c_str());
     if (bt != "Int32" && bt != "UInt32") return E_INVALIDARG;
     b->sig = "enum(" + u8((const WCHAR *)nm.c_str()) + ";" + (bt == "Int32" ? "i4" : "u4") + ")";
+    b->set = true;
     return S_OK;
 }
-WINAPI HRESULT rb_piface(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; return S_OK; }
-WINAPI HRESULT rb_pdelegate(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; return S_OK; }
+WINAPI HRESULT rb_piface(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; b->set = true; return S_OK; }
+WINAPI HRESULT rb_pdelegate(RoBuilder *self, GUID g, UINT32 n) { RB(self); if (!n) return E_INVALIDARG; b->sig = "pinterface(" + guid_sig(g); b->args = n; b->set = true; return S_OK; }
 const RoBuilderVtbl rb_vtbl = { rb_iface, rb_delegate, rb_ig_simple, rb_ig_param, rb_rc_simple, rb_rc_param, rb_struct, rb_enum, rb_piface, rb_pdelegate };
 
 const struct { const char *name, *sig; } fundamentals[] = {
@@ -702,6 +728,7 @@ HRESULT type_sig(SigCtx &c, std::string &out)
         return E_INVALIDARG;
     RoBuilder b; b.vt = &rb_vtbl;
     PendingDefault pd, *saved = pending;
+    pd.builder = &b;
     pending = &pd;
     HRESULT hr;
     { tt::AppCall call; hr = c.loc->vt->Locate(c.loc, raw_el, &b); }

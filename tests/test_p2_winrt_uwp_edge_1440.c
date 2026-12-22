@@ -249,6 +249,31 @@ static HRESULT WINAPI test_locate(const RoLoc_t *loc, const WCHAR *name, RoBuild
 static const RoLocVtbl_t g_loc_vtbl = { test_locate };
 static const RoLoc_t g_loc = { &g_loc_vtbl };
 
+static HRESULT g_hostile_null_self_hr = S_OK;
+static HRESULT g_hostile_bad_struct_hr = S_OK;
+static HRESULT WINAPI hostile_locate(const RoLoc_t *loc, const WCHAR *name, RoBuilder_t *b)
+{
+    (void)loc;
+    if (wcscmp(name, L"Windows.Foundation.Collections.IVector`1") == 0)
+        return b->vt->SetParameterizedInterface(b, IID_IVector_PIID_t, 1);
+    /* Passing NULL self must fail cleanly with E_INVALIDARG (no crash) */
+    g_hostile_null_self_hr = b->vt->SetWinRtInterface(NULL, IID_IUnknown_t);
+    /* Passing bad field pointer to SetStruct must fail and leave b->set == false */
+    const WCHAR *bad_fields[1] = { (const WCHAR *)g_noaccess };
+    g_hostile_bad_struct_hr = b->vt->SetStruct(b, L"Hostile.BadStruct", 1, bad_fields);
+    /* Ignore failure and return S_OK -> caller must reject with E_UNEXPECTED */
+    return S_OK;
+}
+static const RoLocVtbl_t g_hostile_loc_vtbl = { hostile_locate };
+static const RoLoc_t g_hostile_loc = { &g_hostile_loc_vtbl };
+
+typedef struct {
+    UINT32 flags;
+    UINT32 len;
+    UINT32 reserved[2];
+    const WCHAR *buf;
+} ForgedHstr_t;
+
 /* ================================================================ 1. WinRT Core + Combase */
 static void test_winrt_core_and_combase(void)
 {
@@ -314,6 +339,33 @@ static void test_winrt_core_and_combase(void)
     CHECK(pWinHasNull(hnul, (BOOL *)g_noaccess) == E_INVALIDARG, "WinHasNull bad out");
     pWinDelStr(hnul);
 
+    /* Forged HSTRINGs: (a) len==0 with unreadable buf; (b) page-end non-NUL-terminated buffer */
+    {
+        ForgedHstr_t fzero = { 1, 0, { 0, 0 }, (const WCHAR *)g_noaccess };
+        void *af_out = (void *)(uintptr_t)1;
+        CHECK(pRoGetAF((HSTRING_)&fzero, &IID_IActivationFactory_t, &af_out) == E_INVALIDARG && af_out == NULL,
+              "Forged HSTRING len==0 bad buf RoGetAF");
+        has_nul = TRUE;
+        CHECK(pWinHasNull((HSTRING_)&fzero, &has_nul) == S_OK && has_nul == FALSE,
+              "Forged HSTRING len==0 bad buf WinHasNull");
+
+        BYTE *twopg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        CHECK(twopg != NULL, "VirtualAlloc 2 pages for forged HSTRING");
+        if (twopg) {
+            DWORD oldp = 0;
+            VirtualProtect(twopg + 4096, 4096, PAGE_NOACCESS, &oldp);
+            WCHAR *edge = (WCHAR *)(twopg + 4096 - 4 * sizeof(WCHAR));
+            edge[0] = 'A'; edge[1] = 'B'; edge[2] = 'C'; edge[3] = 'D'; /* no NUL before PAGE_NOACCESS */
+            ForgedHstr_t fedge = { 1, 4, { 0, 0 }, edge };
+            af_out = (void *)(uintptr_t)1;
+            CHECK(pRoGetAF((HSTRING_)&fedge, &IID_IActivationFactory_t, &af_out) == E_INVALIDARG && af_out == NULL,
+                  "Forged page-end non-NUL HSTRING RoGetAF");
+            CHECK(pWinHasNull((HSTRING_)&fedge, &has_nul) == E_INVALIDARG,
+                  "Forged page-end non-NUL HSTRING WinHasNull");
+            VirtualFree(twopg, 0, MEM_RELEASE);
+        }
+    }
+
     /* RoGetApartmentIdentifier / RoRegisterForApartmentShutdown */
     UINT64 aid = 0;
     CHECK(pRoGetAptId((UINT64 *)g_noaccess) == E_POINTER, "RoGetAptId bad out");
@@ -336,6 +388,19 @@ static void test_winrt_core_and_combase(void)
         CHECK(sig != NULL && strstr(sig, "pinterface({913337e9-11a1-4345-a3a2-4e7f956e222d};i4)") != NULL,
               "RoParamSig got %s", sig ? sig : "(null)");
         pRoFreeParamExtra(extra);
+    }
+
+    /* Hostile RoLocator: NULL self to builder + failed SetStruct ignored -> E_UNEXPECTED */
+    {
+        const WCHAR *hels[2] = { L"Windows.Foundation.Collections.IVector`1", L"Hostile.BadStruct" };
+        GUID hpiid = { 0 };
+        HANDLE hextra = (HANDLE)(uintptr_t)1;
+        g_hostile_null_self_hr = S_OK;
+        g_hostile_bad_struct_hr = S_OK;
+        CHECK(pRoGetParamIID(2, hels, &g_hostile_loc, &hpiid, &hextra) == E_UNEXPECTED && hextra == NULL,
+              "Hostile RoLocator returns E_UNEXPECTED");
+        CHECK(g_hostile_null_self_hr == E_INVALIDARG, "Builder NULL self hr=0x%lx", (unsigned long)g_hostile_null_self_hr);
+        CHECK(g_hostile_bad_struct_hr == E_INVALIDARG, "Builder bad SetStruct hr=0x%lx", (unsigned long)g_hostile_bad_struct_hr);
     }
 
     /* CoCreateInstanceFromPackage / CoGetClassObjectFromPackage pointer probes */
@@ -513,6 +578,8 @@ static void test_coremessaging(void)
                 CHECK(act->lpVtbl->GetResults(act) == E_ILLEGAL_METHOD_CALL_t, "ShutdownAction GetResults after Close");
                 ai->lpVtbl->base.Release((IInsp_t *)ai);
             }
+            /* Wait for worker thread to return from Invoke() -> to_invoke->release() while act is still alive */
+            for (int w = 0; w < 200 && InterlockedCompareExchange(&comp.refs, 0, 0) > 1; w++) Sleep(5);
             CHECK(comp.refs == 1, "ShutdownAction handler released on Close (refs=%ld)", (long)comp.refs);
             act->lpVtbl->base.Release((IInsp_t *)act);
         }
@@ -872,6 +939,20 @@ static void test_appmodel(void)
     {
         PKG_ID_A_t bad = *pa; bad.processorArchitecture = 99;
         CHECK(pVerIdA(&bad) == ERROR_INVALID_PARAMETER, "VerifyPackageIdA bad arch");
+        /* Over-length readable strings must return ERROR_INVALID_PARAMETER (NOT ERROR_NOACCESS) */
+        bad = *pa; bad.publisherId = (char *)"8wekyb3d8bbwee"; /* 14 chars */
+        CHECK(pVerIdA(&bad) == ERROR_INVALID_PARAMETER, "VerifyPackageIdA 14-char pubId -> INVALID_PARAMETER");
+        bad = *pa; bad.name = (char *)"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; /* 51 chars */
+        CHECK(pVerIdA(&bad) == ERROR_INVALID_PARAMETER, "VerifyPackageIdA 51-char name -> INVALID_PARAMETER");
+        bad = *pa; bad.resourceId = (char *)"RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRR"; /* 31 chars */
+        CHECK(pVerIdA(&bad) == ERROR_INVALID_PARAMETER, "VerifyPackageIdA 31-char resId -> INVALID_PARAMETER");
+        /* Unreadable non-NULL strings must return ERROR_NOACCESS */
+        bad = *pa; bad.name = (char *)g_noaccess;
+        CHECK(pVerIdA(&bad) == ERROR_NOACCESS, "VerifyPackageIdA noaccess name -> NOACCESS");
+        bad = *pa; bad.publisherId = (char *)g_noaccess;
+        CHECK(pVerIdA(&bad) == ERROR_NOACCESS, "VerifyPackageIdA noaccess pubId -> NOACCESS");
+        bad = *pa; bad.resourceId = (char *)g_noaccess;
+        CHECK(pVerIdA(&bad) == ERROR_NOACCESS, "VerifyPackageIdA noaccess resId -> NOACCESS");
     }
 
     char abuf[256]; UINT32 alen = sizeof(abuf);

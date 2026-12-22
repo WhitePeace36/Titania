@@ -3151,21 +3151,28 @@ static bool am_parse_pkg_id_a(const void *pkgId, PACKAGE_ID_A_KB2 &out_id,
         return false;
     }
     std::string name_a, rid_a, pub_a, pid_a;
-    if (!out_id.name || !am_read_astr(out_id.name, name_a, PKG_NAME_MAX_KB2 + 1)) {
-        *err_out = out_id.name ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    DWORD perr = 0;
+    if (!tt_probe_copy_astr_err(out_id.name, name_a, PKG_NAME_MAX_KB2 + 1, &perr)) {
+        *err_out = (LONG)perr;
         return false;
     }
     name_u16 = am_ascii_to_u16(name_a);
     if (!validate_pkg_name(name_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
     if (out_id.resourceId) {
-        if (!am_read_astr(out_id.resourceId, rid_a, PKG_RESID_MAX_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_copy_astr_err(out_id.resourceId, rid_a, PKG_RESID_MAX_KB2 + 1, &perr)) {
+            *err_out = (LONG)perr;
+            return false;
+        }
         rid_u16 = am_ascii_to_u16(rid_a);
         if (!validate_resource_id(rid_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
     }
     bool has_pub = false, has_pid = false;
     std::u16string derived_pid;
     if (out_id.publisher) {
-        if (!am_read_astr(out_id.publisher, pub_a, PKG_PUB_MAX_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_copy_astr_err(out_id.publisher, pub_a, PKG_PUB_MAX_KB2 + 1, &perr)) {
+            *err_out = (LONG)perr;
+            return false;
+        }
         std::u16string pub_u16 = am_ascii_to_u16(pub_a);
         if (pub_u16.size() < PKG_PUB_MIN_KB2 || pub_u16.size() > PKG_PUB_MAX_KB2) {
             *err_out = ERROR_INVALID_PARAMETER;
@@ -3175,7 +3182,10 @@ static bool am_parse_pkg_id_a(const void *pkgId, PACKAGE_ID_A_KB2 &out_id,
         has_pub = true;
     }
     if (out_id.publisherId) {
-        if (!am_read_astr(out_id.publisherId, pid_a, PKG_PUBID_LEN_KB2 + 1)) { *err_out = ERROR_NOACCESS; return false; }
+        if (!tt_probe_copy_astr_err(out_id.publisherId, pid_a, PKG_PUBID_LEN_KB2 + 1, &perr)) {
+            *err_out = (LONG)perr;
+            return false;
+        }
         pid_u16 = am_ascii_to_u16(pid_a);
         if (!validate_publisher_id(pid_u16)) { *err_out = ERROR_INVALID_PARAMETER; return false; }
         has_pid = true;
