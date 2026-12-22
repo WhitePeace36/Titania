@@ -826,7 +826,7 @@ static void test_review_fixes(HINSTANCE inst)
                               10, 10, 100, 80, NULL, NULL, inst, NULL);
     g_we_destroy_target = lw;
     HWINEVENTHOOK weh = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
-                                        NULL, loc_destroy_winevent, GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+                                        inst, loc_destroy_winevent, GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_INCONTEXT);   /* synchronous */
     SetWindowPos(lw, NULL, 25, 25, 110, 90, SWP_NOZORDER | SWP_NOACTIVATE);
     if (weh) UnhookWinEvent(weh);
     CHECK(!IsWindow(lw), "EVENT_OBJECT_LOCATIONCHANGE self-destroy did not destroy lw cleanly");

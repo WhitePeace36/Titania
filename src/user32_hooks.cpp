@@ -703,23 +703,25 @@ __attribute__((noinline)) LRESULT tt_user32::call_wndproc_hooked(tt_window *w, U
 }
 /* input about to be retrieved (m: as the program will see it): true when a WH_MOUSE / WH_KEYBOARD hook drops it, which a
  * WH_CBT hook is told */
-__attribute__((noinline)) bool tt_user32::mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra)
+__attribute__((noinline)) bool tt_user32::mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra, const MSG *orig)
 {
     UINT client = m->message < WM_MOUSEMOVE ? m->message - 0x00A0 + WM_MOUSEMOVE : m->message;   /* WM_NC... -> its client form */
     MOUSEHOOKSTRUCTEX_ s = { m->pt, m->hwnd, (UINT)ht, (ULONG_PTR)extra, client >= WM_MOUSEWHEEL ? (DWORD)m->wParam & 0xFFFF0000 : 0 };
     MOUSEHOOKSTRUCTEX_ skipped = s;   /* (the hook may write into its copy) */
     UINT msg = m->message;
     if (!call_hooks(WH_MOUSE_, remove ? 0 /* HC_ACTION */ : 3 /* HC_NOREMOVE */, msg, (LPARAM)&s)) return false;
+    drop_input(orig ? orig : m);   /* Win11: drop eaten mouse event before HCBT_CLICKSKIPPED so CBT doesn't recurse (msg.c:13035) */
     call_hooks(WH_CBT_, HCBT_CLICKSKIPPED_, msg, (LPARAM)&skipped);
     return true;
 }
 __attribute__((noinline)) bool tt_user32::input_hook_eats(const MSG *m, bool remove, LPARAM extra)
 {
-    if (m->message >= WM_MOUSEMOVE && m->message <= 0x020E) return hooked(WH_MOUSE_) && mouse_hook_eats(m, 1 /* HTCLIENT */, remove, extra);
+    if (m->message >= WM_MOUSEMOVE && m->message <= 0x020E) return hooked(WH_MOUSE_) && mouse_hook_eats(m, 1 /* HTCLIENT */, remove, extra, m);
     if (m->message != WM_KEYDOWN && m->message != WM_KEYUP && m->message != WM_SYSKEYDOWN && m->message != WM_SYSKEYUP) return false;
     WPARAM vk = m->wParam & 0xFFFF;
     LPARAM lp = m->lParam;
     if (!call_hooks(WH_KEYBOARD_, remove ? 0 : 3, vk, lp)) return false;
+    drop_input(m);   /* Win11: drop eaten key before HCBT_KEYSKIPPED so CBT doesn't recurse on PM_NOREMOVE (msg.c:13005) */
     call_hooks(WH_CBT_, HCBT_KEYSKIPPED_, vk, lp);
     return true;
 }

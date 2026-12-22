@@ -933,7 +933,9 @@ static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
 }
 static WINAPI BOOL tt_DrawMenuBar(HWND h)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (tt_is_child_style(w->style)) return TRUE;   /* Win11: child windows have no menu bar (msg.c:6093) */
     tt_window_frame_changed(h);
     return TRUE;
 }
@@ -1192,14 +1194,14 @@ HWND guarded_create_popup(int x, int y, int w, int h, HWND owner)
     }
     return a.res;
 }
-void guarded_show_window(HWND wnd, int cmd)
+void guarded_show_popup(HWND wnd, int x, int y, int w, int h)
 {
-    struct Arg { HWND wnd; int cmd; } a = { wnd, cmd };
+    struct Arg { HWND wnd; int x, y, w, h; } a = { wnd, x, y, w, h };
     DWORD code = 0;
     if (!tt_seh_guard([](void *p) {
         Arg *x = (Arg *)p;
-        UI("user32", ShowWindow, BOOL (WINAPI *)(HWND, int));
-        ShowWindow_(x->wnd, x->cmd);
+        UI("user32", SetWindowPos, BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT));
+        SetWindowPos_(x->wnd, (HWND)(intptr_t)-1 /* HWND_TOPMOST */, x->x, x->y, x->w, x->h, 0x0040 | 0x0010 | 0x0200 /* SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOOWNERZORDER */);
     }, &a, nullptr, nullptr, &code))
         menu_mark_aborted();
 }
@@ -1476,7 +1478,7 @@ struct tracker {
     MenuRef uninit_m;              /* popup currently in WM_UNINITMENUPOPUP (visible to GetMenuBarInfo) */
     HWND uninit_wnd = nullptr;
     UINT flags = 0;                /* TPM_* */
-    bool done = false, execute = false;
+    bool done = false, execute = false, notify_by_pos = false, sys_mode = false, captured = false;
     WPARAM exit_vk = 0;
     UINT cmd = 0; MenuRef cmd_menu; int cmd_pos = -1;
     RECT exclude = {};
@@ -1489,7 +1491,7 @@ void menu_mark_aborted()
     menu_aborted = true;
     if (cur) cur->done = true;
 }
-void cleanup_aborted(tracker *t, tracker *outer, DWORD prev_tid, DWORD prev_flags)
+void cleanup_aborted(tracker *t)
 {
     while (!t->pops.empty()) {
         level l = t->pops.back();
@@ -1499,11 +1501,27 @@ void cleanup_aborted(tracker *t, tracker *outer, DWORD prev_tid, DWORD prev_flag
     }
     t->uninit_m = {};
     t->uninit_wnd = nullptr;
-    if (t->owner) tt_user_menu_capture(t->owner, false);
-    cur = outer;
-    __atomic_store_n(&menu_mode_tid, outer ? prev_tid : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&menu_mode_flags, outer ? prev_flags : 0u, __ATOMIC_RELEASE);
+    if (t->owner && t->captured) { tt_user_menu_capture(t->owner, false); t->captured = false; }
 }
+struct menu_mode_guard {
+    tracker *outer;
+    DWORD prev_tid, prev_flags;
+    explicit menu_mode_guard(tracker *t) : outer(cur),
+        prev_tid(__atomic_load_n(&menu_mode_tid, __ATOMIC_RELAXED)),
+        prev_flags(__atomic_load_n(&menu_mode_flags, __ATOMIC_RELAXED))
+    {
+        DWORD my_flags = 0x4 /* GUI_INMENUMODE */ | ((!t->bar && !t->sys_mode) ? 0x10u /* GUI_POPUPMENUMODE */ : 0u);
+        cur = t;
+        __atomic_store_n(&menu_mode_flags, my_flags, __ATOMIC_RELEASE);
+        __atomic_store_n(&menu_mode_tid, (DWORD)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    }
+    ~menu_mode_guard()
+    {
+        cur = outer;
+        __atomic_store_n(&menu_mode_tid, outer ? prev_tid : 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&menu_mode_flags, outer ? prev_flags : 0u, __ATOMIC_RELEASE);
+    }
+};
 
 bool notify_ok(tracker *t) { return !(t->flags & 0x80 /* TPM_NONOTIFY */); }
 RECT bar_screen_rect(HWND h)
@@ -1626,8 +1644,9 @@ RECT bounds_of(HWND owner, POINT pt)
     if (GetDesktopWindow_ && window_rect(GetDesktopWindow_(), &r) && !rect_empty(r)) return r;
     return { 0, 0, metric(0), metric(1) };
 }
-/* open popup m at (x, y), or beside `anchor` (a submenu: right of the item, else left) */
-bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int parent_index)
+/* open popup m at (x, y), or beside `anchor` (a submenu: right of the item, else left);
+ * when pre_wnd is non-null (TrackPopupMenuEx root), reuse the already-created #32768 window */
+bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int parent_index, HWND pre_wnd = nullptr)
 {
     if (menu_aborted || !m) return false;
     if (notify_ok(t)) guarded_send(t->owner, 0x0117 /* WM_INITMENUPOPUP */, (WPARAM)menu_handle(m.get()), UI_MAKELONG(parent_index, 0));
@@ -1654,8 +1673,8 @@ bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int par
     if (y + h > b.bottom) y = b.bottom - h;
     if (x < b.left) x = b.left;
     if (y < b.top) y = b.top;
-    HWND wnd = guarded_create_popup(x, y, w, h, t->owner);
-    if (!wnd || menu_aborted) { if (wnd) guarded_destroy_window(wnd); return false; }
+    HWND wnd = pre_wnd ? pre_wnd : guarded_create_popup(0, 0, 0, 0, t->owner);
+    if (!wnd || menu_aborted) { if (wnd && !pre_wnd) guarded_destroy_window(wnd); return false; }
     {
         tt::ScopedLock l(menu_lock);
         m->wnd = wnd;
@@ -1663,7 +1682,7 @@ bool open_popup(tracker *t, MenuRef m, int x, int y, const RECT *anchor, int par
         m->laid_out = true;
     }
     t->pops.push_back({ m, wnd, -1 });
-    guarded_show_window(wnd, 4 /* SW_SHOWNOACTIVATE */);
+    guarded_show_popup(wnd, x, y, w, h);
     if (!menu_aborted && !t->pops.empty() && t->pops.back().wnd == wnd) redraw_popup(t, t->pops.back());
     return !menu_aborted;
 }
@@ -1720,8 +1739,14 @@ void execute(tracker *t, MenuRef m, int idx, bool from_mouse = false)
     item i;
     if (!copy_item(m.get(), idx, &i) || is_sep(i) || i.sub) return;
     if (grayed(i)) { if (!from_mouse) t->done = true; return; }
+    bool nbp = false;
+    {
+        tt::ScopedLock lk(menu_lock);
+        menu *root = t->bar ? t->bar.get() : (!t->pops.empty() && t->pops[0].m ? t->pops[0].m.get() : m.get());
+        if (root && (root->style & 0x08000000 /* MNS_NOTIFYBYPOS */)) nbp = true;
+    }
     t->done = true;
-    t->execute = true; t->cmd = i.id; t->cmd_menu = m; t->cmd_pos = idx;
+    t->execute = true; t->notify_by_pos = nbp; t->cmd = i.id; t->cmd_menu = m; t->cmd_pos = idx;
 }
 /* where a screen point falls: (level, item) in a popup, (-1, item) on the bar, (-2, -1) nowhere */
 void locate(tracker *t, POINT pt, int *lv, int *idx)
@@ -1898,15 +1923,7 @@ void character(tracker *t, WCHAR ch)
 /* the modal loop; true when an item was chosen */
 bool run(tracker *t)
 {
-    tracker *outer = cur;
-    DWORD prev_tid = __atomic_load_n(&menu_mode_tid, __ATOMIC_RELAXED);
-    DWORD prev_flags = __atomic_load_n(&menu_mode_flags, __ATOMIC_RELAXED);
-    DWORD my_tid = (DWORD)syscall(SYS_gettid);
-    DWORD my_flags = 0x4 /* GUI_INMENUMODE */ | (!t->bar ? 0x10u /* GUI_POPUPMENUMODE */ : 0u);
-    cur = t;
-    __atomic_store_n(&menu_mode_flags, my_flags, __ATOMIC_RELEASE);
-    __atomic_store_n(&menu_mode_tid, my_tid, __ATOMIC_RELEASE);
-    tt_user_menu_capture(t->owner, true);
+    if (!t->captured) { tt_user_menu_capture(t->owner, true); t->captured = true; }
     bool idle = false;
     while (!t->done && !menu_aborted && tt_window_get(t->owner)) {
         MSG m;
@@ -1948,36 +1965,35 @@ bool run(tracker *t)
         if ((!tt_window_get(t->owner) || get_capture() != t->owner) && !t->done) break;
     }
     if (menu_aborted) {
-        cleanup_aborted(t, outer, prev_tid, prev_flags);
+        cleanup_aborted(t);
         return false;
     }
+    if (t->captured) { tt_user_menu_capture(t->owner, false); t->captured = false; }
     close_from(t, 0);
     int was = t->bar_sel;
     t->bar_sel = -1;
     if (was >= 0) redraw_bar(t);
-    tt_user_menu_capture(t->owner, false);
     if (!menu_aborted && notify_ok(t) && tt_window_get(t->owner)) {
         guarded_send(t->owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(0, 0xFFFF), 0);
-        if (!menu_aborted) guarded_send(t->owner, 0x0212 /* WM_EXITMENULOOP */, t->bar ? FALSE : TRUE, 0);
+        if (!menu_aborted) guarded_send(t->owner, 0x0212 /* WM_EXITMENULOOP */, t->bar || t->sys_mode ? FALSE : TRUE, 0);
     }
-    cur = outer;
-    __atomic_store_n(&menu_mode_tid, outer ? prev_tid : 0u, __ATOMIC_RELEASE);
-    __atomic_store_n(&menu_mode_flags, outer ? prev_flags : 0u, __ATOMIC_RELEASE);
     return !menu_aborted && t->execute;
 }
 void begin(tracker *t, HMENU init)
 {
     if (menu_aborted || !notify_ok(t)) return;
-    guarded_send(t->owner, 0x0211 /* WM_ENTERMENULOOP */, t->bar ? FALSE : TRUE, 0);
+    guarded_send(t->owner, 0x0211 /* WM_ENTERMENULOOP */, t->bar || t->sys_mode ? FALSE : TRUE, 0);
+    if (!menu_aborted && !t->captured && tt_window_get(t->owner)) {
+        tt_user_menu_capture(t->owner, true);
+        t->captured = true;
+    }
     if (!menu_aborted) guarded_send(t->owner, 0x0116 /* WM_INITMENU */, (WPARAM)init, 0);
 }
 /* the chosen command reaches the owner (posted, after the menu closed) */
 void deliver(tracker *t)
 {
     if (!t->execute) return;
-    DWORD st = 0;
-    if (t->cmd_menu) { tt::ScopedLock l(menu_lock); st = t->cmd_menu->style; }
-    if (t->cmd_menu && (st & 0x08000000 /* MNS_NOTIFYBYPOS */)) post(t->owner, 0x0126 /* WM_MENUCOMMAND */, (WPARAM)t->cmd_pos, (LPARAM)menu_handle(t->cmd_menu.get()));
+    if (t->cmd_menu && t->notify_by_pos) post(t->owner, 0x0126 /* WM_MENUCOMMAND */, (WPARAM)t->cmd_pos, (LPARAM)menu_handle(t->cmd_menu.get()));
     else post(t->owner, 0x0111 /* WM_COMMAND */, t->cmd & 0xFFFF, 0);
 }
 /* the window that owns the menu bar for a key press in h: h or an ancestor */
@@ -2082,26 +2098,57 @@ void tt_menu_track_bar(HWND h, POINT screen)
     if (!m || cur) return;
     tracker t; t.owner = h; t.barwnd = h; t.bar = m;
     bool prev_aborted = menu_aborted; menu_aborted = false;
-    cur = &t;   /* block recursive tracking during WM_ENTERMENULOOP and draw selection from the start */
-    begin(&t, menu_handle(m.get()));
-    if (!menu_aborted) mouse(&t, 0x0201, screen);
-    cur = nullptr;
-    if (menu_aborted) {
-        cleanup_aborted(&t, nullptr, 0, 0);
-        menu_aborted = prev_aborted;
-        return;
+    bool aborted = false;
+    {
+        menu_mode_guard mg(&t);   /* GUI_INMENUMODE active during WM_ENTERMENULOOP / WM_CAPTURECHANGED / run */
+        begin(&t, menu_handle(m.get()));
+        if (!menu_aborted) mouse(&t, 0x0201, screen);
+        if (menu_aborted) {
+            cleanup_aborted(&t);
+            menu_aborted = prev_aborted;
+            return;
+        }
+        if (t.bar_sel < 0) t.done = true;
+        run(&t);
+        aborted = menu_aborted;
     }
-    if (t.bar_sel < 0) t.done = true;
-    run(&t);
-    bool aborted = menu_aborted;
     menu_aborted = prev_aborted;
     if (!aborted) deliver(&t);
 }
-/* SC_KEYMENU: Alt or F10 (ch 0) selects the first bar item, Alt+letter opens the matching menu */
+/* SC_KEYMENU: Alt or F10 (ch 0) selects the first bar item (or system menu if no bar), Alt+letter opens the matching menu */
 void tt_menu_track_key(HWND h, WCHAR ch)
 {
-    HWND mw = menu_window(h);
-    if (!mw || cur || ch == ' ') return;
+    if (cur) return;
+    HWND mw = (ch != ' ') ? menu_window(h) : nullptr;
+    if (!mw) {
+        /* No menu bar (or Alt+Space): track the top-level window's system menu when WS_SYSMENU is set (msg.c:10781, 10881, 10901, 10911). */
+        tt_window *tw = tt_window_get(h);
+        if (!tw || (tw->style & 0x40000000) || !(tw->style & 0x00080000 /* WS_SYSMENU */)) return;
+        HMENU sm = tt_GetSystemMenu(tw->hwnd, FALSE);
+        if (!sm) return;
+        tracker t; t.owner = tw->hwnd; t.sys_mode = true;
+        bool prev_aborted = menu_aborted; menu_aborted = false;
+        {
+            menu_mode_guard mg(&t);
+            begin(&t, sm);
+            if (!menu_aborted) {
+                if (ch && ch != ' ') {
+                    LRESULT r = guarded_send(t.owner, 0x0120 /* WM_MENUCHAR */, (WPARAM)(DWORD)UI_MAKELONG((WORD)ch, 0x2000 /* MF_SYSMENU */), (LPARAM)sm);
+                    if (UI_HIWORD(r) != 2 && UI_HIWORD(r) != 3) t.done = true;
+                } else {
+                    guarded_send(t.owner, 0x011F /* WM_MENUSELECT */, (WPARAM)(DWORD)UI_MAKELONG(0, 0x2000 | 0x0010 | 0x0080 /* MF_SYSMENU|MF_POPUP|MF_HILITE */), (LPARAM)sm);
+                }
+            }
+            if (menu_aborted) {
+                cleanup_aborted(&t);
+                menu_aborted = prev_aborted;
+                return;
+            }
+            run(&t);
+        }
+        menu_aborted = prev_aborted;
+        return;
+    }
     tt_window *tw = tt_window_get(mw);
     MenuRef m = tw ? win_menu_get(mw, tw->menu) : MenuRef{};
     if (!m) return;
@@ -2114,20 +2161,29 @@ void tt_menu_track_key(HWND h, WCHAR ch)
         if (found < 0) { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }
     }
     bool prev_aborted = menu_aborted; menu_aborted = false;
-    cur = &t;
-    begin(&t, menu_handle(m.get()));
-    if (!menu_aborted) {
-        if (ch) select_bar(&t, found, true, true);
-        else select_bar(&t, first_selectable(m.get(), -1, 1), false, true);
+    bool aborted = false;
+    {
+        menu_mode_guard mg(&t);
+        begin(&t, menu_handle(m.get()));
+        if (!menu_aborted) {
+            if (ch) {
+                select_bar(&t, found, true, true);
+                if (!menu_aborted) {
+                    item i;
+                    if (copy_item(m.get(), found, &i) && !i.sub && !is_sep(i)) execute(&t, m, found);
+                }
+            } else {
+                select_bar(&t, first_selectable(m.get(), -1, 1), false, true);
+            }
+        }
+        if (menu_aborted) {
+            cleanup_aborted(&t);
+            menu_aborted = prev_aborted;
+            return;
+        }
+        run(&t);
+        aborted = menu_aborted;
     }
-    cur = nullptr;
-    if (menu_aborted) {
-        cleanup_aborted(&t, nullptr, 0, 0);
-        menu_aborted = prev_aborted;
-        return;
-    }
-    run(&t);
-    bool aborted = menu_aborted;
     menu_aborted = prev_aborted;
     if (!aborted) deliver(&t);
 }
@@ -2146,24 +2202,37 @@ static WINAPI BOOL tt_TrackPopupMenuEx(HMENU h, UINT flags, int x, int y, HWND w
     if (tpm) t.exclude = tpm->rcExclude;
     DWORD saved_err = tt_get_last_error();
     bool prev_aborted = menu_aborted; menu_aborted = false;
-    cur = &t;   /* set before WM_ENTERMENULOOP so recursive TrackPopupMenu fails instead of overflowing the stack */
-    begin(&t, h);
-    bool opened = !menu_aborted && open_popup(&t, m, x, y, nullptr, 0);
-    cur = nullptr;
-    if (menu_aborted) {
-        cleanup_aborted(&t, nullptr, 0, 0);
-        menu_aborted = prev_aborted;
-        return FALSE;
+    bool chosen = false, aborted = false;
+    {
+        menu_mode_guard mg(&t);   /* GUI_INMENUMODE | GUI_POPUPMENUMODE active during WM_CAPTURECHANGED (win.c:4371, 4402) */
+        /* Win11: create #32768 popup window before WM_ENTERMENULOOP -> capture -> WM_INITMENU -> WM_INITMENUPOPUP (msg.c:20541..20613) */
+        HWND pre_wnd = guarded_create_popup(0, 0, 0, 0, w);
+        if (!pre_wnd || menu_aborted) {
+            if (pre_wnd) guarded_destroy_window(pre_wnd);
+            menu_aborted = prev_aborted;
+            return FALSE;
+        }
+        begin(&t, h);
+        bool opened = !menu_aborted && open_popup(&t, m, x, y, nullptr, 0, pre_wnd);
+        if (menu_aborted) {
+            if (!opened && pre_wnd && tt_window_get(pre_wnd)) guarded_destroy_window(pre_wnd);
+            cleanup_aborted(&t);
+            menu_aborted = prev_aborted;
+            return FALSE;
+        }
+        if (!opened) {
+            if (t.captured) { tt_user_menu_capture(w, false); t.captured = false; }
+            if (notify_ok(&t) && tt_window_get(w)) guarded_send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0);
+            if (pre_wnd && tt_window_get(pre_wnd)) guarded_destroy_window(pre_wnd);
+            if (!menu_aborted && notify_ok(&t) && tt_window_get(w)) guarded_send(w, 0x0125 /* WM_UNINITMENUPOPUP */, (WPARAM)h, 0);
+            menu_aborted = prev_aborted;
+            tt_set_last_error(saved_err);   /* Win11 26100: empty popup menu leaves LastError unchanged (menu.c:3529) */
+            return FALSE;
+        }
+        tt_set_last_error(0);
+        chosen = run(&t);
+        aborted = menu_aborted;
     }
-    if (!opened) {
-        if (notify_ok(&t)) guarded_send(w, 0x0212 /* WM_EXITMENULOOP */, TRUE, 0);
-        menu_aborted = prev_aborted;
-        tt_set_last_error(saved_err);   /* Win11 26100: empty popup menu leaves LastError unchanged (menu.c:3529) */
-        return FALSE;
-    }
-    tt_set_last_error(0);
-    bool chosen = run(&t);
-    bool aborted = menu_aborted;
     menu_aborted = prev_aborted;
     if (aborted) return FALSE;
     if (flags & 0x100 /* TPM_RETURNCMD */) return chosen ? (BOOL)t.cmd : 0;

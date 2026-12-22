@@ -1735,7 +1735,7 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
     }
     return groupbox ? groupbox : parent;
 }
-HWND tt_user32::window_from_point(POINT pt)
+static HWND window_from_point_impl(POINT pt, bool send_hittest)
 {
     tt_thread *me = tt_current();
     LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
@@ -1770,7 +1770,7 @@ HWND tt_user32::window_from_point(POINT pt)
             for (HWND ch : kids) {
                 tt_window *c = tt_window_get(ch);
                 if (!c || c->destroyed || !c->visible || !on_window(c, cp)) continue;
-                if (me && c->thread == me) {
+                if (send_hittest && me && c->thread == me) {
                     if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
                     c = tt_window_get(ch);
                     if (!c || c->destroyed || !c->visible) continue;
@@ -1801,7 +1801,7 @@ HWND tt_user32::window_from_point(POINT pt)
         for (HWND ch : cands) {
             tt_window *c = tt_window_get(ch);
             if (!c || c->destroyed || !c->visible) continue;
-            if (me && c->thread == me) {
+            if (send_hittest && me && c->thread == me) {
                 if (tt_SendMessageW(ch, 0x0084 /* WM_NCHITTEST */, 0, ht_lp) == -1 /* HTTRANSPARENT */) continue;
                 c = tt_window_get(ch);
                 if (!c || c->destroyed || !c->visible) continue;
@@ -1814,6 +1814,8 @@ HWND tt_user32::window_from_point(POINT pt)
     }
     return cur_hwnd;
 }
+HWND tt_user32::window_from_point(POINT pt) { return window_from_point_impl(pt, true); }
+HWND tt_user32::window_from_point_geom(POINT pt) { return window_from_point_impl(pt, false); }
 static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
 /* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
 tt_window *tt_user32::deepest_child(tt_window *w, POINT pt)
@@ -2133,7 +2135,7 @@ static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } 
  * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
  * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
  * WM_SETCURSOR. False: the input is dropped. */
-bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra)
+bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig)
 {
     UINT msg = m->message;
     if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
@@ -2150,11 +2152,47 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     };
     auto mouse_hook_eats_src = [&](MSG *mm, LRESULT htr) -> bool {
         src_guard sg(input_src);
-        return mouse_hook_eats(mm, htr, remove, extra);
+        return mouse_hook_eats(mm, htr, remove, extra, orig);
     };
+    bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
     if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
         retarget(m, c);
+        if (press) {
+            bool update = remove;
+            if (c->cls->style & 0x8 /* CS_DBLCLKS */) {
+                UINT dt = tt_GetDoubleClickTime();
+                int cx = tt_GetSystemMetrics(36 /* SM_CXDOUBLECLK */) / 2, cy = tt_GetSystemMetrics(37 /* SM_CYDOUBLECLK */) / 2;
+                if (last_click.msg == msg && last_click.hwnd == c->hwnd && m->time - last_click.time < dt && abs(m->pt.x - last_click.pt.x) < cx
+                    && abs(m->pt.y - last_click.pt.y) < cy && (msg != WM_XBUTTONDOWN || (last_click.x >> 16) == (m->wParam >> 16))) {
+                    m->message = msg + 2;   /* WM_xBUTTONDBLCLK */
+                    if (update) { last_click.msg = 0; update = false; }
+                }
+            }
+            if (update) { last_click.msg = msg; last_click.hwnd = c->hwnd; last_click.time = m->time; last_click.pt = m->pt; last_click.x = m->wParam; }
+        }
         return !(hooked(WH_MOUSE_) && mouse_hook_eats_src(m, 1 /* HTCLIENT */));
+    }
+    /* Re-resolve target window against current visibility/Z-order when retrieved (Windows: hiding or
+     * showing a window before PeekMessage redirects or drops queued hardware mouse input). Never bounce
+     * a still-visible window's mouse input back to a different thread's covering HTTRANSPARENT window. */
+    if (!embed_root(w)) {
+        bool w_gone = !w->visible || w->minimized || !shown_on_screen(w);
+        HWND cur_at = window_from_point_geom(m->pt);
+        if (!cur_at) return false;
+        if (cur_at != w->hwnd) {
+            tt_window *tw = tt_window_get(cur_at);
+            if (!tw || tw->destroyed) { if (w_gone) return false; }
+            else if (tw->thread == w->thread) {
+                w = tw;
+                retarget(m, w);
+            } else if (w_gone) {
+                if (remove && tw->thread) {
+                    retarget(m, tw);
+                    queue_input(tw->thread, tw->hwnd, msg, m->wParam, m->lParam, true, 0, input_src);
+                }
+                return false;
+            }
+        }
     }
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
@@ -2194,7 +2232,6 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
         return false;
     }
     UINT out = msg;   /* the message delivered: double clicks, then the client or non-client form */
-    bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
     if (press) {
         bool update = remove;
         if ((w->cls->style & 0x8 /* CS_DBLCLKS */) || ht != 1) {
@@ -2217,15 +2254,15 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     }
     if (hooked(WH_MOUSE_) && mouse_hook_eats_src(m, ht)) return false;
     if (!remove) {
-        /* Win11: once PeekMessage(PM_NOREMOVE) exposes WM_MOUSEMOVE, materialize it out of the
-         * coalescable slot so RIDEV_NOLEGACY won't drop it and MsgWaitForMultipleObjects sees it. */
+        /* Win11: once PeekMessage(PM_NOREMOVE) exposes WM_MOUSEMOVE, mark it peeked so RIDEV_NOLEGACY
+         * won't drop it while subsequent mouse moves still coalesce into it (msg.c:14724, input.c:6750). */
         if (msg == WM_MOUSEMOVE) {
             struct tt_msgq *q = my_queue();
             if (q && q != &dead_queue) {
                 msgq_lock(q);
                 if (q->coalesce_mm_idx >= 0 && q->coalesce_mm_idx < QMAX &&
                     q->ring[q->coalesce_mm_idx].message == WM_MOUSEMOVE) {
-                    q->coalesce_mm_idx = -1;
+                    q->coalesce_mm_peeked = true;
                     __atomic_or_fetch(&q->changed, (uint32_t)QS_MOUSEMOVE_, __ATOMIC_RELEASE);
                 }
                 msgq_unlock(q);

@@ -695,7 +695,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
         tt::ScopedLock l(imm_lock);
         if (imc *def = default_imc_for_locked(hwnd_tid(old_focus))) def->ti_opt_in = false;
     }
-    if (old_focus && tt_window_get(old_focus)) {
+    if (old_focus && tt_window_get(old_focus) && !thread_disabled(hwnd_tid(old_focus)) && !thread_disabled(current_tid())) {
         imc_ref oc = window_ctx(old_focus);
         if (oc) {
             tt_ImmSetActiveContext(old_focus, oc.get(), FALSE);
@@ -708,7 +708,7 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
             tt::ScopedLock l(imm_lock);
             update_ui_himc_locked(hwnd_tid(new_focus), c.get());
         }
-        if (c && !thread_disabled(current_tid())) {
+        if (c && !thread_disabled(hwnd_tid(new_focus)) && !thread_disabled(current_tid())) {
             tt_ImmSetActiveContext(new_focus, c.get(), TRUE);
             report_cursor(new_focus);
         }

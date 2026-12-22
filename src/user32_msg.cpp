@@ -638,7 +638,7 @@ static void remove_entry(struct tt_msgq *q, int i)
     /* remove entry i, keeping order and tracking coalesce_mm_idx and internal_pending */
     if (q->qs[i] & QS_INTERNAL_) __atomic_sub_fetch(&q->internal_pending, 1, __ATOMIC_RELEASE);
     if (q->coalesce_mm_idx >= 0) {
-        if (q->coalesce_mm_idx == i) q->coalesce_mm_idx = -1;
+        if (q->coalesce_mm_idx == i) { q->coalesce_mm_idx = -1; q->coalesce_mm_peeked = false; }
         else if (((q->coalesce_mm_idx - q->head + QMAX) % QMAX) < ((i - q->head + QMAX) % QMAX))
             q->coalesce_mm_idx = (q->coalesce_mm_idx + 1) % QMAX;
     }
@@ -741,7 +741,8 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
             if (extra) *extra = q->extra[i];
             if (in_src) *in_src = q->input_src[i];
             if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
-            if (remove || (c & QS_INTERNAL_)) {
+            bool defer_rm = q->hw[i] || ((c & (QS_MOUSEMOVE_ | QS_MOUSEBUTTON_)) && (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_)));
+            if ((remove && !defer_rm) || (c & QS_INTERNAL_)) {
                 if ((c & QS_POINTER_) && q->pointer_frame_id[i])
                     pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
                 remove_entry(q, i);
@@ -1238,7 +1239,7 @@ static WINAPI LPARAM tt_SetMessageExtraInfo(LPARAM lp)
 #define TT_NOSP __attribute__((no_stack_protector))
 /* input seen with PM_NOREMOVE and dropped: that entry goes, not whatever comes first now (a window procedure or hook ran
  * since and may have retrieved messages itself) */
-static void drop_input(const MSG *m)
+void tt_user32::drop_input(const MSG *m)
 {
     struct tt_msgq *q = my_queue();
     msgq_guard l(q);
@@ -1350,9 +1351,15 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
         if (!peek(m, h, a, b, flags & PM_REMOVE, &hw, qs, &extra, &src)) return FALSE;
         if (m->message == TT_WM_CONFIGURE) { handle_internal(m); continue; }
         if (m->message == TT_WM_CALL) { ((void (*)(void *))m->wParam)((void *)m->lParam); continue; }
+        bool defer_mouse = !hw && src && (m->message >= WM_MOUSEMOVE && m->message <= 0x020E) &&
+                           (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_));
         MSG seen;
-        if (!(flags & PM_REMOVE)) seen = *m;
-        if (hw && !hit_test_input(m, flags & PM_REMOVE, src, extra)) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
+        if (hw || defer_mouse || !(flags & PM_REMOVE)) seen = *m;
+        if (hw) {
+            bool keep = hit_test_input(m, flags & PM_REMOVE, src, extra, &seen);
+            if (!keep) { drop_input(&seen); continue; }   /* nowhere to go, or a WH_MOUSE hook: dropped */
+            if (flags & PM_REMOVE) drop_input(&seen);
+        }
         uint32_t hooks = __atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & (HOOK_BIT(WH_GETMESSAGE_) | HOOK_BIT(WH_KEYBOARD_) | HOOK_BIT(WH_MOUSE_));
         /* (src: input, not a message a program posted) */
         if (src) sync_keys_from_input(m, src, (flags & PM_REMOVE) != 0);
@@ -1361,8 +1368,9 @@ static WINAPI __attribute__((noinline)) BOOL peek_message_w_slow(MSG *dst, HWND 
             cur_input_src_device = src & 0xFFu; cur_input_src_origin = (src >> 8) & 0xFFu;
             bool eaten = input_hook_eats(m, flags & PM_REMOVE, extra);
             cur_input_src_device = pd; cur_input_src_origin = po;
-            if (eaten) { if (!(flags & PM_REMOVE)) drop_input(&seen); continue; }
+            if (eaten) { if (defer_mouse || !(flags & PM_REMOVE)) drop_input(&seen); continue; }
         }
+        if (defer_mouse && (flags & PM_REMOVE)) drop_input(&seen);
         if (flags & PM_REMOVE) {
             if (m->message == 0x00FF /* WM_INPUT */) {
                 static __thread HANDLE cur_raw_input;
@@ -1712,7 +1720,7 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
     UINT msg = m->message;
     WPARAM wp = m->wParam;
     LPARAM lp = m->lParam;
-    if (__builtin_expect(msg == WM_TIMER && lp, 0)) return dispatch_timer_slow(m);
+    if (__builtin_expect((msg == WM_TIMER || msg == 0x0118 /* WM_SYSTIMER */) && lp, 0)) return dispatch_timer_slow(m);
     HWND hwnd = m->hwnd;
     tt_window *w = tt_window_get(hwnd);
     if (!w) { if (hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
@@ -1802,6 +1810,7 @@ static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR 
     }
     if (dropped) {
         q->coalesce_mm_idx = new_mm;
+        if (new_mm < 0) q->coalesce_mm_peeked = false;
         __atomic_store_n(&q->tail, w, __ATOMIC_RELEASE);
         internal_left_locked(q, QS_TIMER_);
     }

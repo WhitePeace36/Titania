@@ -205,6 +205,8 @@ static void test_more_user32(void)
     CHECK(dx == 4 && GetSystemMetrics(SM_CYDRAG) == 4);   /* bug: 0 */
     SetCursorPos(scr.x, scr.y);   /* where the button went down: a move the capture change makes is inside the box */
     MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    CHECK(DragDetect(w, org) == FALSE && GetCapture() != w);   /* the button is up: FALSE at once (Win11: user32:win test_DragDetect) */
+    BYTE ks[256]; GetKeyboardState(ks); ks[VK_LBUTTON] = 0x80; SetKeyboardState(ks);   /* held from here on */
     PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + 1, org.y));                  /* inside the box */
     PostMessageW(w, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(org.x + dx + 2, org.y));     /* out */
     CHECK(DragDetect(w, org) == TRUE && GetCapture() != w);
@@ -213,6 +215,7 @@ static void test_more_user32(void)
     PostMessageW(w, WM_MOUSEMOVE, 0, MAKELPARAM(org.x + dx + 20, org.y));             /* after the release: not looked at */
     CHECK(DragDetect(w, org) == FALSE && GetCapture() != w);
     CHECK(PeekMessageW(&m, w, WM_MOUSEMOVE, WM_MOUSEMOVE, PM_REMOVE) && m.message == WM_MOUSEMOVE);   /* left in the queue */
+    ks[VK_LBUTTON] = 0; SetKeyboardState(ks);
     SetLastError(0);
     CHECK(!DragDetect((HWND)(ULONG_PTR)0xdead0, scr) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     /* SetDoubleClickTime: 0 is the default 500 ms */

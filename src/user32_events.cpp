@@ -62,7 +62,12 @@ HWND tt_user_menu_capture(HWND h, bool enter)
         return o;
     }
     HWND expected = h;
-    __atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+    if (__atomic_compare_exchange_n(&capture_hwnd, &expected, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (tt_window *hw = tt_window_get(h); hw && !hw->destroying && !hw->ncdestroying) {
+            window_event(0x0009 /* EVENT_SYSTEM_CAPTUREEND */, hw);
+            send_notify(h, 0x0215 /* WM_CAPTURECHANGED */, 0, 0);
+        }
+    }
     return h;
 }
 /* lParam of the SC_RESTORE a compositor focus posts (tt_user_on_focus): DefWindowProc acts on it only while minimized */
@@ -1682,12 +1687,11 @@ void tt_user32::post_mouse(tt_window *w, UINT msg, WPARAM extra)
     POINT p = cursor_pos_get();
     tt_window *t = tt_window_get(capture_hwnd);
     if (w && tt_xembed_route_mouse(w->hwnd, p, msg, mouse_keys() | extra, t != NULL)) return;   /* over a child of another process */
-    bool hw = !t;
     if (!t) t = w ? deepest_child(w, p) : NULL;
     if (!t) return;
     LONG ox, oy; client_origin(t, &ox, &oy);
     LPARAM lp = (LPARAM)((((p.y - oy) & 0xFFFF) << 16) | ((p.x - ox) & 0xFFFF));
-    queue_input(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, hw);
+    queue_input(t->thread, t->hwnd, msg, mouse_keys() | extra, lp, true);   /* captured too: hit_test_input routes it (CS_DBLCLKS) */
 }
 
 constexpr uint32_t LL_MOUSE = HOOK_BIT(WH_MOUSE_LL_) | HOOK_LL_BUSY;

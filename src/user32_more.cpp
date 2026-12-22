@@ -37,6 +37,7 @@ static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
     auto get_ks = u32<SHORT (WINAPI *)(int)>("GetKeyState");
     auto get_aks = u32<SHORT (WINAPI *)(int)>("GetAsyncKeyState");
     auto lbutton_down = [&]() { return ((get_ks(0x01 /* VK_LBUTTON */) | get_aks(0x01)) & 0x8000) != 0; };
+    if (!lbutton_down()) return FALSE;   /* Win11: DragDetect returns FALSE immediately if VK_LBUTTON is not down (win.c:13687) */
     u32<HWND (WINAPI *)(HWND)>("SetCapture")(h);
     BOOL result = FALSE;
     for (bool done = false; !done; ) {

@@ -369,8 +369,8 @@ static void test_capture_enable_msgonly_syskey_deskfg(void)
     SetFocus(h1);
     g_ev_target = h1;
     g_ev_cnt = 0;
-    HWINEVENTHOOK hk = SetWinEventHook(EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_STATECHANGE, NULL,
-                                       wev_cb, GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK hk = SetWinEventHook(EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_STATECHANGE, GetModuleHandleA(NULL),
+                                       wev_cb, GetCurrentProcessId(), GetCurrentThreadId(), WINEVENT_INCONTEXT);   /* synchronous */
     EnableWindow(h1, FALSE);
     pump_all();
     if (hk) UnhookWinEvent(hk);

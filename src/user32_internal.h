@@ -193,6 +193,7 @@ struct tt_msgq {
     uint16_t input_src[QMAX];  /* packed (device | (origin << 8)) per slot (GetCurrentInputMessageSource) */
     int head, tail;
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
+    bool coalesce_mm_peeked;   /* true once PeekMessage(PM_NOREMOVE) exposed coalesce_mm_idx (blocks RIDEV_NOLEGACY drop while keeping coalescing) */
     uint32_t changed;          /* QS_* bits that arrived since GetQueueStatus / PeekMessage last looked (GetQueueStatus' high word) */
     alignas(8) uint64_t timers_seen;      /* timers due before this time (ms) were reported in `changed` already */
     alignas(8) uint64_t earliest_due;     /* the soonest timer's due time (100ns ticks, ~0: none), kept under lock, read without it */
@@ -299,7 +300,7 @@ LRESULT call_wndproc_hooked(tt_window *w, UINT m, WPARAM wp, LPARAM lp, uint8_t 
 bool cbt_refuses_activation(HWND h, bool mouse);   /* HCBT_ACTIVATE; callers test hooked(WH_CBT_) */
 void hooks_thread_exit(tt_thread *t);
 bool input_hook_eats(const MSG *m, bool remove, LPARAM extra);
-bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra);
+bool mouse_hook_eats(const MSG *m, LRESULT ht, bool remove, LPARAM extra, const MSG *orig = nullptr);
 bool ll_key_eaten(uint8_t vk, DWORD scan, bool ext, bool down, bool sys, bool alt);
 bool ll_mouse_eaten(UINT msg, POINT pt, WORD data);
 /* (w may be destroyed when it runs; its struct stays) */
@@ -359,7 +360,8 @@ int toplevel_border(DWORD style, DWORD exstyle, int border, int pad);
 extern __thread MSG get_trail;
 bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
-bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0, LPARAM extra = 0);
+bool hit_test_input(MSG *m, bool remove, uint16_t input_src = 0, LPARAM extra = 0, const MSG *orig = nullptr);
+void drop_input(const MSG *m);
 void hotkeys_window_destroyed(HWND h);
 void pointer_window_destroyed(HWND h);
 void rawinput_window_destroyed(HWND h);
@@ -550,6 +552,7 @@ int title_len_w(HWND h);
 int title_text_a(HWND h, LPSTR buf, int n);
 int title_text_w(HWND h, LPWSTR buf, int n);
 void track_motion(void);
+void track_hover_timer(HWND h);
 void track_pointer_left(void);
 LRESULT WINAPI tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp);
 LRESULT WINAPI tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp);
@@ -580,6 +583,7 @@ WINAPI BOOL tt_TranslateMessage(const MSG *m);
 void update_client(tt_window *w, bool ask = false, bool use_params = false,
                    const RECT *old_rect = nullptr, const RECT *old_client = nullptr,
                    const WINDOWPOS *wp = nullptr);
+bool upd_has_client_dirty(const tt_window *w);
 void upd_changed(tt_window *w);
 extern pthread_mutex_t upd_lock;
 bool value_char_msg(UINT m);
@@ -603,6 +607,7 @@ void wev_run(tt_sent *s);
 void window_event(DWORD ev, tt_window *w);
 void client_event(DWORD ev, tt_window *w);   /* OBJID_CLIENT */
 HWND window_from_point(POINT pt);
+HWND window_from_point_geom(POINT pt);
 extern tt_window *windows[MAX_WINDOWS];
 void win_link(tt_window *w);
 extern pthread_mutex_t win_lock;

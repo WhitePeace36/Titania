@@ -21,6 +21,7 @@ struct tt_msgq *tt_user32::queue_of(tt_thread *t)
         if (!q) return &dead_queue;
         q->owner = t;
         q->coalesce_mm_idx = -1;
+        q->coalesce_mm_peeked = false;
         q->earliest_due = ~0ull;
         q->last_pump_100ns = tt_qpc_fast_100ns();
         for (int i = 0; i < 256; i++) {
@@ -163,6 +164,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
                 return true;
             }
             q->coalesce_mm_idx = -1;
+            q->coalesce_mm_peeked = false;
         }
     } else if (q->tail != q->head && (m == WM_MOUSEWHEEL || m == WM_MOUSEHWHEEL) && qs == QS_MOUSEBUTTON_) {
         int last = (q->tail + QMAX - 1) % QMAX;
@@ -194,6 +196,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
             q->extra[match] = in_send_input ? (LPARAM)injected_extra : 0;
             q->input_src[match] = input_src;
             q->coalesce_mm_idx = -1;
+            q->coalesce_mm_peeked = false;
             uint32_t bit = qs_report(qs);
             __atomic_fetch_or(&q->changed, bit, __ATOMIC_RELEASE);
             msgq_unlock(q);
@@ -226,6 +229,7 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
         }
         int new_head = (q->head + 1) % QMAX;
         q->coalesce_mm_idx = -1;
+        q->coalesce_mm_peeked = false;
         __atomic_store_n(&q->head, new_head, __ATOMIC_RELEASE);
         if (qs != QS_MOUSEMOVE_) {
             bool has_mm = false;
@@ -245,10 +249,11 @@ bool tt_user32::queue_post(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, boo
     q->input_src[slot] = input_src;
     if (m == WM_MOUSEMOVE && qs == QS_MOUSEMOVE_) {
         q->coalesce_mm_idx = slot;
+        q->coalesce_mm_peeked = false;
     } else {
         bool can_skip = (qs == QS_RAWINPUT_) || (qs == QS_INTERNAL_) ||
                         ((qs & QS_POSTED_) != 0 && !(qs & (QS_KEY_ | QS_MOUSEBUTTON_ | QS_MOUSEMOVE_ | QS_TOUCH_ | QS_POINTER_)));
-        if (!can_skip) q->coalesce_mm_idx = -1;
+        if (!can_skip) { q->coalesce_mm_idx = -1; q->coalesce_mm_peeked = false; }
     }
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);

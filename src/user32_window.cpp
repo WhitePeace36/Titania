@@ -253,7 +253,8 @@ void tt_user32::wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWO
         if ((k->idproc && k->idproc != pid) || (k->idthread && k->idthread != tid)) continue;
         if (!remote && ((k->flags & WINEVENT_SKIPOWNPROCESS_) || ((k->flags & WINEVENT_SKIPOWNTHREAD_) && k->owner_tid == tid))) continue;
         __atomic_add_fetch(&k->refs, 1, __ATOMIC_RELAXED);
-        if (!remote && me && (k->owner == me || (k->flags & WINEVENT_INCONTEXT_))) sync.push_back(k); else async.push_back(k);
+        /* out of context is queued even for the hook's own thread (Win11: msg.c test_winevents 12608/12611) */
+        if (!remote && me && (k->flags & WINEVENT_INCONTEXT_)) sync.push_back(k); else async.push_back(k);
     }
     pthread_mutex_unlock(&wehook_lock);
     for (tt_wehook *k : async) wev_queue(k, ev, h, obj, child, tid, time);
@@ -345,8 +346,9 @@ void tt_user32::wehooks_thread_exit(tt_thread *t)
 }
 static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
 {
-    if (!tt_window_get(h)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
-    win_event(ev, h, obj, child);
+    tt_window *w = tt_window_get(h);
+    if (!w) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    win_event(ev, h, obj, child, w ? w->thread : NULL);
 }
 /* is there a hook (of any process) that an event `ev` of this thread would reach */
 static WINAPI BOOL tt_IsWinEventHookInstalled(DWORD ev)
@@ -848,7 +850,7 @@ static RECT visible_client_bounds(const tt_window *w)
     }
     return vis;
 }
-static bool upd_has_client_dirty(const tt_window *w)
+bool tt_user32::upd_has_client_dirty(const tt_window *w)
 {
     if (!w->update || !pixman_region32_not_empty(w->update)) return false;
     RECT vis = visible_client_bounds(w);
@@ -966,7 +968,7 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
         }
         upd_add(w, rgn, f & RDW_ERASE_);
         if ((f & RDW_FRAME_) && !upd_has_client_dirty(w) && !w->internal_paint &&
-            client_w(w) > 0 && client_h(w) > 0 &&
+            ww > 0 && wh > 0 &&
             (!rgn || pixman_region32_not_empty(&win))) {
             w->ncpaint_dirty = true;
             upd_changed(w);
@@ -1904,7 +1906,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (no_act) sf |= SWP_NOACTIVATE;
     if (new_min && (tt_is_child(w) || no_act)) sf |= SWP_NOZORDER;
 
-    if (was_min && !new_min && !no_act && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+    bool restore_active_min = was_min && !new_min && !tt_is_child(w) &&
+        (get_active_window() == h || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h);
+    if (restore_active_min && !no_act) {
         send(WM_NCACTIVATE, TRUE, 0);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
         WINDOWPOS pre_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, SWP_NOSIZE | SWP_NOMOVE };
@@ -1918,6 +1922,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (w->minimized != was_min)
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    if (restore_active_min && !no_act) {
+        tt_SetFocus(h);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+    }
 
     if (w->minimized && !was_min) {
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {

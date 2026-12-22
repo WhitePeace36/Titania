@@ -45,7 +45,12 @@ LRESULT tt_nc_hittest(HWND h, POINT pt)
     if (!pt_in(wr, p)) return HTNOWHERE;
     if (pt_in(w->client, p)) return HTCLIENT;
     tt_nc_parts n; tt_nc_layout(w, &n);
-    if (pt_in(n.caption, p)) return HTCAPTION;
+    if (pt_in(n.caption, p)) {
+        if ((w->style & 0x00080000u /* WS_SYSMENU */) && !(w->exstyle & 0x00000080u /* WS_EX_TOOLWINDOW */) &&
+            p.x < n.caption.left + (n.caption.bottom - n.caption.top))
+            return HTSYSMENU;
+        return HTCAPTION;
+    }
     if (!pt_in(n.frame, p)) {
         if (!tt_is_child(w) && p.y < n.frame.top && p.y >= n.border && p.x >= n.border && p.x < wr.right - n.border) return HTCAPTION;
         if (w->style & WS_THICKFRAME_) {   /* sizing borders, corners a caption-height long */
@@ -155,6 +160,43 @@ void tt_nc_paint(HWND h, WPARAM wp)
 /* WM_NCLBUTTONDOWN and friends: scroll bars and the menu bar run through WM_SYSCOMMAND */
 LRESULT tt_nc_mouse(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == 0x00A4 /* WM_NCRBUTTONDOWN */ && (wp == HTCAPTION || wp == HTSYSMENU)) {
+        UI("user32", SetCapture, HWND (WINAPI *)(HWND));
+        UI("user32", GetCapture, HWND (WINAPI *)(void));
+        UI("user32", ReleaseCapture, BOOL (WINAPI *)(void));
+        UI("user32", PeekMessageW, BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT));
+        UI("user32", WaitMessage, BOOL (WINAPI *)(void));
+        UI("user32", DispatchMessageW, LRESULT (WINAPI *)(const MSG *));
+        if (SetCapture_ && GetCapture_ && ReleaseCapture_ && PeekMessageW_ && WaitMessage_ && DispatchMessageW_) {
+            SetCapture_(h);
+            bool fire_ctx = false;
+            LPARAM up_lp = lp;
+            while (tt_window_get(h) && GetCapture_() == h) {
+                MSG msg;
+                if (!PeekMessageW_(&msg, nullptr, 0, 0, 1 /* PM_REMOVE */)) {
+                    WaitMessage_();
+                    continue;
+                }
+                if (msg.message == 0x0012 /* WM_QUIT */) {
+                    UI("user32", PostQuitMessage, void (WINAPI *)(int));
+                    if (PostQuitMessage_) PostQuitMessage_((int)msg.wParam);
+                    break;
+                }
+                if (msg.message == 0x0205 /* WM_RBUTTONUP */ || msg.message == 0x00A5 /* WM_NCRBUTTONUP */) {
+                    POINT pt = msg.pt;
+                    LPARAM spt = (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF));
+                    LRESULT ht = tt_nc_hittest(h, pt);
+                    if (ht == HTCAPTION || ht == HTSYSMENU) { fire_ctx = true; up_lp = spt; }
+                    break;
+                }
+                if (msg.message == 0x001F /* WM_CANCELMODE */) break;
+                DispatchMessageW_(&msg);
+            }
+            if (GetCapture_() == h) ReleaseCapture_();
+            if (fire_ctx && tt_window_get(h)) send(h, 0x007B /* WM_CONTEXTMENU */, (WPARAM)h, up_lp);
+        }
+        return 0;
+    }
     if (m != 0x00A1 /* WM_NCLBUTTONDOWN */ && m != 0x00A3 /* WM_NCLBUTTONDBLCLK */) return 0;
     switch (wp) {
     case HTVSCROLL: send(h, 0x0112 /* WM_SYSCOMMAND */, 0xF070 /* SC_VSCROLL */ + HTVSCROLL, lp); break;

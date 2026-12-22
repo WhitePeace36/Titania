@@ -177,6 +177,7 @@ static struct xdg_positioner *popup_positioner(struct tt_wl_window *ww, int *sw_
                 xdg_positioner_set_anchor_rect(pos, ox, oy, ow_w, oh);
                 xdg_positioner_set_anchor(pos, XDG_POSITIONER_ANCHOR_BOTTOM_LEFT);
                 xdg_positioner_set_gravity(pos, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
+                if (x != ox || y != oy + oh) xdg_positioner_set_offset(pos, x - ox, y - (oy + oh));
                 xdg_positioner_set_constraint_adjustment(pos, XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_X | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_FLIP_Y | XDG_POSITIONER_CONSTRAINT_ADJUSTMENT_SLIDE_Y);
                 return pos;
             }

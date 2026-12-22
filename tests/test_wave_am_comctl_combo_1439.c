@@ -336,8 +336,8 @@ static void test_listbox_delete_reset(HINSTANCE inst)
     CHECK(parent != NULL, "lb parent create failed");
 
     HWINEVENTHOOK hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY,
-                                         NULL, lb_winevent_cb, GetCurrentProcessId(),
-                                         GetCurrentThreadId(), WINEVENT_OUTOFCONTEXT);
+                                         inst, lb_winevent_cb, GetCurrentProcessId(),
+                                         GetCurrentThreadId(), WINEVENT_INCONTEXT);   /* in-context: synchronous (out of context is queued) */
     CHECK(hook != NULL, "SetWinEventHook failed");
 
     /* Case 2a: Owner-draw listbox with 3 items -> exact order on non-last vs last delete */

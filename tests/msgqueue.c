@@ -676,9 +676,9 @@ static void test_stolen_slot(void)
 
 
 /* ------------------------------------------------------------------ WinEvent hooks (SetWinEventHook)
- * What Windows does (Wine's msg.c test_set_hook / test_winevents record it): an out-of-context hook of the
- * generating thread is called at once; one of another thread is called when that thread retrieves messages,
- * with idEventThread the generating thread; in-context hooks run on the generating thread. */
+ * What Windows does (Wine's msg.c test_winevents records it, 12608/12611): an out-of-context hook is called when
+ * its thread retrieves messages, even for that thread's own events, with idEventThread the generating thread;
+ * in-context hooks run at once on the generating thread. */
 #define WEV_MAX 64
 static struct wev_rec { HWINEVENTHOOK hook; DWORD ev; HWND hwnd; LONG obj, child; DWORD tid, time, on; } wev[WEV_MAX];
 static volatile LONG nwev;
@@ -703,7 +703,7 @@ static DWORD WINAPI wev_notifier(void *p)   /* NotifyWinEvent from another threa
         if (WaitForSingleObject(wev_go, 5000) != WAIT_OBJECT_0) return 1;
         LONG code = (LONG)(LONG_PTR)GetPropW(g_hwnd, L"wev");
         if (code < 0) { SetEvent(wev_done); return 0; }
-        NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, g_hwnd, OBJID_CLIENT, code);
+        NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, NULL, OBJID_CLIENT, code);   /* no window: this thread's event (a window's is its thread's) */
         SetEvent(wev_done);
     }
 }
@@ -769,8 +769,8 @@ static void test_winevents(void)
     CHECK(!UnhookWinEvent((HWINEVENTHOOK)(ULONG_PTR)0x4B01) && GetLastError() == ERROR_INVALID_HANDLE);   /* the old stub's fake handle */
     CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_CREATE));
 
-    /* the window's life, for a hook of this thread: every event at once, in order */
-    HWINEVENTHOOK hk = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    /* the window's life, for an in-context hook: every event at once, in order */
+    HWINEVENTHOOK hk = SetWinEventHook(EVENT_MIN, EVENT_MAX, GetModuleHandleW(NULL), wev_proc, 0, 0, WINEVENT_INCONTEXT);
     CHECK(hk != NULL);
     CHECK(IsWinEventHookInstalled(EVENT_OBJECT_CREATE) && IsWinEventHookInstalled(EVENT_SYSTEM_FOREGROUND));
     nwev = 0;
@@ -821,7 +821,7 @@ static void test_winevents(void)
     CHECK(!IsWinEventHookInstalled(EVENT_OBJECT_CREATE));
 
     /* event range, process and thread filters, WINEVENT_SKIPOWNPROCESS / SKIPOWNTHREAD */
-    HWINEVENTHOOK show_only = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT);
+    HWINEVENTHOOK show_only = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, GetModuleHandleW(NULL), wev_proc, 0, 0, WINEVENT_INCONTEXT);
     HWINEVENTHOOK other_proc = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, GetCurrentProcessId() + 4000, 0, WINEVENT_OUTOFCONTEXT);
     HWINEVENTHOOK skip_proc = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HWINEVENTHOOK skip_thread = SetWinEventHook(EVENT_MIN, EVENT_MAX, NULL, wev_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNTHREAD);

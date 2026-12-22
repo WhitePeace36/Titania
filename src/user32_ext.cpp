@@ -196,13 +196,14 @@ static WINAPI int tt_TranslateAcceleratorW(HWND h, HANDLE ha, MSG *m)
         for (const ACCEL_ &e : a->e) {
             bool virt = e.fVirt & 0x01;   /* FVIRTKEY */
             if ((virt && key && e.key == wp && (e.fVirt & 0x1C) == mods) ||
-                (!virt && chr && e.key == wp && (!(e.fVirt & 0x10) || (mods & 0x10)))) { cmd = e.cmd; break; }
+                (!virt && chr && e.key == wp && (((e.fVirt & 0x10) != 0) == (m->message == WM_SYSCHAR_)))) { cmd = e.cmd; break; }
         }
     }
     if (cmd < 0) return 0;
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = u32<sm_t>("SendMessageW");
-    sm(h, m->message == WM_SYSKEYDOWN_ || m->message == WM_SYSCHAR_ ? WM_SYSCOMMAND_ : WM_COMMAND_, (WPARAM)((DWORD)cmd | (1u << 16)), 0);
+    if ((cmd & 0xFFF0) >= 0xF000) sm(h, WM_SYSCOMMAND_, (WPARAM)(DWORD)cmd, 0);
+    else sm(h, WM_COMMAND_, (WPARAM)((DWORD)cmd | (1u << 16)), 0);
     return 1;
 }
 
