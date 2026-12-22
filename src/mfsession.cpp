@@ -2743,6 +2743,7 @@ public:
     ~EventListener();
     void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; generation++; }
     bool is_stopped_or_stale(uint64_t ev_gen) const { tt::ScopedLock lk(anchor->lock); return stopped || generation != ev_gen; }
+    bool is_stale_or_discarded(uint64_t ev_gen) const { tt::ScopedLock lk(anchor->lock); return discarded || generation != ev_gen; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
@@ -3527,7 +3528,7 @@ public:
         bool drop = false, kick = false;
         {
             tt::ScopedLock lk(lock_);
-            if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stopped_or_stale(ev_gen)) drop = true;
+            if (state_ == SHUTDOWN || shutdown_requested_ || l->is_stale_or_discarded(ev_gen)) drop = true;
             else {
                 pending_events_.push_back({ l, ev_gen, nullptr, ++ev_seq_, true, true });
                 kick = claim_drain_locked();
@@ -3822,7 +3823,7 @@ public:
             }
             if (have_ev) {
                 if (ev.shutdown_err) {
-                    handle_listener_shutdown(ev.l);
+                    if (!ev.l->is_stale_or_discarded(ev.ev_gen)) handle_listener_shutdown(ev.l);
                 } else if (ev.e) {
                     handle_event(ev.l, ev.ev_gen, ev.e);
                     ev.e->Release();
@@ -4596,7 +4597,7 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
         HRESULT rhr = S_OK;
         if (rearm && (rhr = gen->BeginGetEvent(this, nullptr)) < 0) {
             tt::ScopedLock lk(anchor->lock);
-            stopped = true; dead = true;
+            dead = true;
         }
         if (s) {
             s->publish_event(seq, e);

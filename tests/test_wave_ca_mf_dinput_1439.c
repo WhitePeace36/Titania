@@ -337,6 +337,7 @@ typedef struct MockStreamSink {
     int log_begin_ev;
     int block_begin_ev;
     int bad_begin_ev;
+    HRESULT rearm_fail_hr;
     int process_count;
     int flush_count;
     int marker_count;
@@ -357,6 +358,8 @@ struct MockSink {
     int set_rate_calls;
     int clock_start_calls;
     int fail_clock_start;
+    int delay_sink_started;
+    HANDLE clock_start_ev;
     int log_events;
     float rate;
     HANDLE set_rate_ev;
@@ -431,8 +434,10 @@ static HRESULT WINAPI mcs_start(IMFClockStateSink *i, MFTIME sys, LONGLONG off)
     (void)sys; (void)off;
     s->clock_start_calls++;
     if (s->log_events) log_push(EV_SINK_ON_CLOCK_START);
+    if (s->clock_start_ev) SetEvent(s->clock_start_ev);
     if (s->fail_clock_start) return E_FAIL;
-    IMFMediaEventQueue_QueueEventParamVar(s->ss.q, MEStreamSinkStarted, &kGUID_NULL, S_OK, NULL);
+    if (!s->delay_sink_started)
+        IMFMediaEventQueue_QueueEventParamVar(s->ss.q, MEStreamSinkStarted, &kGUID_NULL, S_OK, NULL);
     return S_OK;
 }
 static HRESULT WINAPI mcs_stop(IMFClockStateSink *i, MFTIME sys)
@@ -482,6 +487,7 @@ static HRESULT WINAPI mss_begev(IMFStreamSink *i, IMFAsyncCallback *cb, IUnknown
 {
     MockStreamSink *ss = (MockStreamSink *)i;
     if (ss->block_begin_ev) ss->bad_begin_ev++;
+    if (ss->rearm_fail_hr < 0) return ss->rearm_fail_hr;
     if (ss->log_begin_ev) log_push(EV_SINK_BEGIN_EV);
     return IMFMediaEventQueue_BeginGetEvent(ss->q, cb, st);
 }
@@ -573,6 +579,9 @@ struct MockSource {
     MockStream st;
     int is_shutdown;
     int stop_fail_event;
+    int delay_rate_ev;
+    int fail_endev_shutdown;
+    HANDLE set_rate_ev;
     int log_events;
     int log_begin_ev;
     HRESULT start_hr;
@@ -615,7 +624,12 @@ static HRESULT WINAPI msrc_begev(IMFMediaSource *i, IMFAsyncCallback *cb, IUnkno
     if (s->log_begin_ev) log_push(EV_SRC_BEGIN_EV);
     return IMFMediaEventQueue_BeginGetEvent(s->q, cb, st);
 }
-static HRESULT WINAPI msrc_endev(IMFMediaSource *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((MockSource *)i)->q, r, e); }
+static HRESULT WINAPI msrc_endev(IMFMediaSource *i, IMFAsyncResult *r, IMFMediaEvent **e)
+{
+    MockSource *s = (MockSource *)i;
+    if (s->fail_endev_shutdown) { if (e) *e = NULL; return MF_E_SHUTDOWN; }
+    return IMFMediaEventQueue_EndGetEvent(s->q, r, e);
+}
 static HRESULT WINAPI msrc_qev(IMFMediaSource *i, MediaEventType t, REFGUID ext, HRESULT hr, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((MockSource *)i)->q, t, ext, hr, v); }
 static HRESULT WINAPI msrc_chars(IMFMediaSource *i, DWORD *c) { (void)i; *c = MFMEDIASOURCE_CAN_PAUSE | MFMEDIASOURCE_CAN_SEEK; return S_OK; }
 static HRESULT WINAPI msrc_cpd(IMFMediaSource *i, IMFPresentationDescriptor **pd)
@@ -697,7 +711,9 @@ static HRESULT WINAPI mrc_set(IMFRateControl *i, BOOL thin, float rate)
     MockSource *s = src_from_rc(i);
     (void)thin; (void)rate;
     if (s->log_events) log_push(EV_SRC_SETRATE);
-    IMFMediaEventQueue_QueueEventParamVar(s->q, MESourceRateChanged, &kGUID_NULL, S_OK, NULL);
+    if (s->set_rate_ev) SetEvent(s->set_rate_ev);
+    if (!s->delay_rate_ev)
+        IMFMediaEventQueue_QueueEventParamVar(s->q, MESourceRateChanged, &kGUID_NULL, S_OK, NULL);
     return S_OK;
 }
 static HRESULT WINAPI mrc_get(IMFRateControl *i, BOOL *thin, float *rate)
@@ -1505,6 +1521,71 @@ static void test_review_ca_findings(void)
         IMFMediaSession_Release(sess);
         IMFTopology_Release(topo);
         IMFTransform_Release(&mft->iface);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    /* 7f (Review-CA #243): source EndGetEvent(MF_E_SHUTDOWN) while waiting in P_RATE_BEFORE_START unblocks cleanly */
+    {
+        MockSource *src = create_mock_source(mt);
+        src->delay_rate_ev = 1;
+        src->set_rate_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        IMFRateControl *rc = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        MFGetService((IUnknown *)sess, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateControl, (void **)&rc);
+        CHECK(IMFRateControl_SetRate(rc, FALSE, 0.0f) == S_OK, "7f pre-start SetRate(0.0)");
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(WaitForSingleObject(src->set_rate_ev, 2000) == WAIT_OBJECT_0, "7f entered P_RATE_BEFORE_START");
+        /* Force EndGetEvent -> MF_E_SHUTDOWN deterministically while waiting in P_RATE_BEFORE_START */
+        src->fail_endev_shutdown = 1;
+        IMFMediaEventQueue_QueueEventParamVar(src->q, MEError, &kGUID_NULL, E_FAIL, NULL);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK && st == MF_E_INVALIDREQUEST,
+              "7f source EndGetEvent(MF_E_SHUTDOWN) during P_RATE_BEFORE_START unblocked (hr=0x%08lx)", (unsigned long)st);
+        CloseHandle(src->set_rate_ev);
+        src->set_rate_ev = NULL;
+        IMFRateControl_Release(rc);
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    /* 7g (Review-CA #243): sink re-arm BeginGetEvent(MF_E_STREAMSINK_REMOVED) after valid final event preserves event AND unblocks P_SINK_START */
+    {
+        MockSource *src = create_mock_source(mt);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        sink->delay_sink_started = 1;
+        sink->clock_start_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(WaitForSingleObject(sink->clock_start_ev, 2000) == WAIT_OBJECT_0, "7g entered P_SINK_START");
+        Sleep(15);
+        sink->ss.rearm_fail_hr = MF_E_STREAMSINK_REMOVED;
+        ResetEvent(sink->ss.sample_ev);
+        IMFStreamSink_QueueEvent(&sink->ss.iface, MEStreamSinkRequestSample, &kGUID_NULL, S_OK, NULL);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK && st == S_OK,
+              "7g sink re-arm MF_E_STREAMSINK_REMOVED during P_SINK_START unblocked (hr=0x%08lx)", (unsigned long)st);
+        CHECK(WaitForSingleObject(sink->ss.sample_ev, 2000) == WAIT_OBJECT_0 && sink->ss.process_count == 1,
+              "7g valid final MEStreamSinkRequestSample still delivered before shutdown (count=%d)", sink->ss.process_count);
+        CloseHandle(sink->clock_start_ev);
+        sink->clock_start_ev = NULL;
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
         IMFMediaSink_Release(&sink->iface);
         IMFMediaSource_Release(&src->iface);
     }
