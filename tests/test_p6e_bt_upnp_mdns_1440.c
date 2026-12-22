@@ -831,6 +831,20 @@ static const MockFinderCbVtbl_ g_mock_cb_vtbl = {
     mock_cb_qi, mock_cb_addref, mock_cb_release, mock_cb_added, mock_cb_removed, mock_cb_complete
 };
 
+typedef struct {
+    IUPnPDeviceFinder_ *finder;
+    LONG fid;
+    HANDLE ev_go;
+} AsyncRaceCtx_;
+
+static DWORD WINAPI race_cancel_thread(void *arg)
+{
+    AsyncRaceCtx_ *c = (AsyncRaceCtx_ *)arg;
+    WaitForSingleObject(c->ev_go, 2000);
+    c->finder->lpVtbl->CancelAsyncFind(c->finder, c->fid);
+    return 0;
+}
+
 /* Hostile IUnknown whose QueryInterface returns a non-readable vtable pointer for IUPnPDeviceFinderCallback */
 typedef struct HostileCb_ HostileCb_;
 typedef struct HostileCbVtbl_ {
@@ -1234,6 +1248,24 @@ static void test_upnp_ssdp(void *ro_page)
             /* CancelAsyncFind must have drained the worker before returning, so fast_cb.refs is back to 1 */
             CHECK(fast_cb.refs == 1, "Finder fast-cancel worker drained refs=%ld #%d", (long)fast_cb.refs, iter);
             CloseHandle(fast_cb.ev_done);
+        }
+
+        /* Concurrent StartAsyncFind + CancelAsyncFind race loop (pins !keep drain path without host UAF) */
+        for (int iter = 0; iter < 8; iter++) {
+            MockFinderCb_ race_cb = { &g_mock_cb_vtbl, 1, CreateEventW(NULL, TRUE, FALSE, NULL), 0, 0 };
+            LONG fid = 0;
+            CHECK(finder->lpVtbl->CreateAsyncFind(finder, bIgdType, 0, (IUnknown *)&race_cb, &fid) == S_OK && fid > 0,
+                  "Finder race CreateAsyncFind #%d", iter);
+            HANDLE ev_go = CreateEventW(NULL, TRUE, FALSE, NULL);
+            AsyncRaceCtx_ rctx = { finder, fid, ev_go };
+            HANDLE ht = CreateThread(NULL, 0, race_cancel_thread, &rctx, 0, NULL);
+            SetEvent(ev_go);
+            finder->lpVtbl->StartAsyncFind(finder, fid);
+            WaitForSingleObject(ht, 3000);
+            CloseHandle(ht);
+            CloseHandle(ev_go);
+            CHECK(race_cb.refs == 1, "Finder race drained refs=%ld #%d", (long)race_cb.refs, iter);
+            CloseHandle(race_cb.ev_done);
         }
     }
 
