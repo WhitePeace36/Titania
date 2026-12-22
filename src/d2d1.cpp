@@ -128,14 +128,9 @@ struct InternalD3dSlot {
 static pthread_mutex_t g_internal_d3d_mu = PTHREAD_MUTEX_INITIALIZER;
 static InternalD3dSlot *g_internal_d3d = nullptr;
 static pthread_mutex_t g_internal_ctx_mu = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
-__attribute__((constructor)) static void d2d_own_ctx_mutex_region(void)
-{
-    tt_mutex_region(&g_internal_d3d_mu);
-    tt_mutex_region(&g_internal_ctx_mu);
-}
 void d2d_own_ctx_lock() { pthread_mutex_lock(&g_internal_ctx_mu); }
 void d2d_own_ctx_unlock() { pthread_mutex_unlock(&g_internal_ctx_mu); }
-OwnCtxLock::OwnCtxLock(const Device *d) : own(d && d->own) { if (own) d2d_own_ctx_lock(); }
+void d2d_own_ctx_unlock_cb(void *) { pthread_mutex_unlock(&g_internal_ctx_mu); }
 
 static void internal_d3d_detach(InternalD3dSlot *slot, bool removed)
 {

@@ -183,16 +183,21 @@ static void test_vulkan_i386_mem_props_and_devices(void)
             int non_laa_32 = (sizeof(void *) == 4) && ((uintptr_t)si.lpMaximumApplicationAddress < 0xFFFE0000u);
 
             uint32_t hv_type = UINT32_MAX;
-            uint32_t hv_heaps = 0;
+            uint32_t hv_heaps = 0, dev_only_heaps = 0;
             for (uint32_t i = 0; i < mp.memoryTypeCount && i < 32; i++) {
-                if (mp.memoryTypes[i].propertyFlags & 0x2u /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
+                uint32_t hi = mp.memoryTypes[i].heapIndex;
+                uint32_t pf = mp.memoryTypes[i].propertyFlags;
+                if (pf & 0x2u /* VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT */) {
                     if (hv_type == UINT32_MAX) hv_type = i;
-                    if (mp.memoryTypes[i].heapIndex < 16) hv_heaps |= (1u << mp.memoryTypes[i].heapIndex);
+                    if (hi < 16) hv_heaps |= (1u << hi);
+                } else if (pf & 0x1u /* VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT */) {
+                    if (hi < 16) dev_only_heaps |= (1u << hi);
                 }
             }
+            uint32_t clamp_heaps = hv_heaps & ~dev_only_heaps;
             if (non_laa_32) {
                 for (uint32_t h = 0; h < mp.memoryHeapCount && h < 16; h++) {
-                    if (hv_heaps & (1u << h)) {
+                    if (clamp_heaps & (1u << h)) {
                         CHECK(mp.memoryHeaps[h].size > 0 && mp.memoryHeaps[h].size <= (256ull << 20),
                               "non-LAA i386 HOST_VISIBLE heap %u size=%llu > 256 MiB",
                               h, (unsigned long long)mp.memoryHeaps[h].size);
@@ -211,7 +216,7 @@ static void test_vulkan_i386_mem_props_and_devices(void)
                 CHECK(mp2.memoryProperties.memoryHeapCount == mp.memoryHeapCount, "mp2 heap count mismatch");
                 if (non_laa_32) {
                     for (uint32_t h = 0; h < mp2.memoryProperties.memoryHeapCount && h < 16; h++) {
-                        if (hv_heaps & (1u << h)) {
+                        if (clamp_heaps & (1u << h)) {
                             CHECK(mp2.memoryProperties.memoryHeaps[h].size <= (256ull << 20),
                                   "mp2 non-LAA i386 heap %u size=%llu > 256 MiB",
                                   h, (unsigned long long)mp2.memoryProperties.memoryHeaps[h].size);
@@ -337,6 +342,13 @@ static HRESULT d2d_bmp_copy_from_bmp(void *dst, void *src)
     /* ID2D1Bitmap::CopyFromBitmap is vtable slot 8 */
     return ((fn_t)vt[8])(dst, NULL, src, NULL);
 }
+static HRESULT d2d_bmp_copy_from_memory(void *dst, const void *src, uint32_t pitch)
+{
+    void **vt = *(void ***)dst;
+    typedef HRESULT (WINAPI *fn_t)(void *, const void *, const void *, uint32_t);
+    /* ID2D1Bitmap::CopyFromMemory is vtable slot 10 */
+    return ((fn_t)vt[10])(dst, NULL, src, pitch);
+}
 static ULONG com_release(void *p)
 {
     if (!p) return 0;
@@ -409,6 +421,8 @@ static DWORD WINAPI d2d_concurrent_worker(void *param)
     return (DWORD)arg->err;
 }
 
+static void test_d2d1_ro_readback_no_lock_leak(pD2D1CreateFactory create_factory);
+
 static void test_d2d1_shared_internal_device(void)
 {
     HMODULE d3d11 = LoadLibraryA("d3d11.dll");
@@ -448,6 +462,13 @@ static void test_d2d1_shared_internal_device(void)
                     HRESULT chr = d2d_bmp_copy_from_bmp(b1, b2);
                     CHECK(chr == D2DERR_WRONG_FACTORY_, "cross-factory CopyFromBitmap hr=%#lx expected %#lx",
                           (unsigned long)chr, (unsigned long)D2DERR_WRONG_FACTORY_);
+                    /* Unreadable guest buffer in CopyFromMemory must fail cleanly without aborting or leaking OwnCtxLock */
+                    void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+                    if (noacc) {
+                        HRESULT bhr = d2d_bmp_copy_from_memory(b1, noacc, 32);
+                        CHECK(FAILED(bhr), "CopyFromMemory(PAGE_NOACCESS) unexpectedly succeeded");
+                        VirtualFree(noacc, 0, MEM_RELEASE);
+                    }
                     com_release(b1);
                     com_release(b2);
                 }
@@ -469,6 +490,9 @@ static void test_d2d1_shared_internal_device(void)
         if (f1) CHECK(com_release(f1) == 0, "f1 ref leak");
         if (f2) CHECK(com_release(f2) == 0, "f2 ref leak");
         IWICImagingFactory_Release(wic);
+
+        /* Verify PAGE_READONLY WIC readback fails cleanly without aborting or leaking OwnCtxLock */
+        test_d2d1_ro_readback_no_lock_leak(create_factory);
 
         /* Concurrent multi-factory stress on shared internal D3D11 device + OwnCtxLock */
         D2DWorkerArg args[4];
@@ -492,11 +516,192 @@ static void test_d2d1_shared_internal_device(void)
     FreeLibrary(d2d1);
 }
 
-int main(void)
+/* Custom IWICBitmapLock/IWICBitmap returning a PAGE_READONLY buffer so RT::readback
+ * exercises guest unwritable-buffer handling without aborting or leaking OwnCtxLock. */
+typedef struct {
+    IWICBitmapLockVtbl *lpVtbl;
+    LONG refs;
+    BYTE *buf;
+    UINT size;
+    UINT stride;
+} FakeWicLock;
+
+static HRESULT WINAPI fwlock_qi(IWICBitmapLock *self, REFIID riid, void **out)
 {
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IWICBitmapLock)) {
+        *out = self;
+        InterlockedIncrement(&((FakeWicLock *)self)->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fwlock_addref(IWICBitmapLock *self) { return (ULONG)InterlockedIncrement(&((FakeWicLock *)self)->refs); }
+static ULONG WINAPI fwlock_release(IWICBitmapLock *self)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&((FakeWicLock *)self)->refs);
+    if (!r) HeapFree(GetProcessHeap(), 0, self);
+    return r;
+}
+static HRESULT WINAPI fwlock_get_size(IWICBitmapLock *self, UINT *w, UINT *h) { (void)self; *w = 8; *h = 8; return S_OK; }
+static HRESULT WINAPI fwlock_get_stride(IWICBitmapLock *self, UINT *s) { *s = ((FakeWicLock *)self)->stride; return S_OK; }
+static HRESULT WINAPI fwlock_get_ptr(IWICBitmapLock *self, UINT *sz, BYTE **p)
+{
+    FakeWicLock *l = (FakeWicLock *)self;
+    *sz = l->size;
+    *p = l->buf;
+    return S_OK;
+}
+static HRESULT WINAPI fwlock_get_pf(IWICBitmapLock *self, WICPixelFormatGUID *pf)
+{
+    (void)self;
+    *pf = GUID_WICPixelFormat32bppPBGRA;
+    return S_OK;
+}
+static IWICBitmapLockVtbl g_fwlock_vtbl = {
+    fwlock_qi, fwlock_addref, fwlock_release,
+    fwlock_get_size, fwlock_get_stride, fwlock_get_ptr, fwlock_get_pf
+};
+
+typedef struct {
+    IWICBitmapVtbl *lpVtbl;
+    LONG refs;
+    BYTE *ro_buf;
+} FakeWicBitmap;
+
+static HRESULT WINAPI fwbmp_qi(IWICBitmap *self, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IWICBitmapSource) || IsEqualIID(riid, &IID_IWICBitmap)) {
+        *out = self;
+        InterlockedIncrement(&((FakeWicBitmap *)self)->refs);
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI fwbmp_addref(IWICBitmap *self) { return (ULONG)InterlockedIncrement(&((FakeWicBitmap *)self)->refs); }
+static ULONG WINAPI fwbmp_release(IWICBitmap *self)
+{
+    ULONG r = (ULONG)InterlockedDecrement(&((FakeWicBitmap *)self)->refs);
+    if (!r) HeapFree(GetProcessHeap(), 0, self);
+    return r;
+}
+static HRESULT WINAPI fwbmp_get_size(IWICBitmap *self, UINT *w, UINT *h) { (void)self; *w = 8; *h = 8; return S_OK; }
+static HRESULT WINAPI fwbmp_get_pf(IWICBitmap *self, WICPixelFormatGUID *pf) { (void)self; *pf = GUID_WICPixelFormat32bppPBGRA; return S_OK; }
+static HRESULT WINAPI fwbmp_get_res(IWICBitmap *self, double *dx, double *dy) { (void)self; *dx = 96.0; *dy = 96.0; return S_OK; }
+static HRESULT WINAPI fwbmp_copy_pal(IWICBitmap *self, IWICPalette *p) { (void)self; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI fwbmp_copy_px(IWICBitmap *self, const WICRect *r, UINT s, UINT sz, BYTE *b) { (void)self; (void)r; (void)s; (void)sz; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI fwbmp_lock(IWICBitmap *self, const WICRect *r, DWORD flags, IWICBitmapLock **out)
+{
+    (void)r; (void)flags;
+    FakeWicLock *l = (FakeWicLock *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*l));
+    if (!l) return E_OUTOFMEMORY;
+    l->lpVtbl = &g_fwlock_vtbl;
+    l->refs = 1;
+    l->buf = ((FakeWicBitmap *)self)->ro_buf;
+    l->stride = 32;
+    l->size = 256;
+    *out = (IWICBitmapLock *)l;
+    return S_OK;
+}
+static HRESULT WINAPI fwbmp_set_pal(IWICBitmap *self, IWICPalette *p) { (void)self; (void)p; return E_NOTIMPL; }
+static HRESULT WINAPI fwbmp_set_res(IWICBitmap *self, double dx, double dy) { (void)self; (void)dx; (void)dy; return S_OK; }
+static IWICBitmapVtbl g_fwbmp_vtbl = {
+    fwbmp_qi, fwbmp_addref, fwbmp_release,
+    fwbmp_get_size, fwbmp_get_pf, fwbmp_get_res, fwbmp_copy_pal, fwbmp_copy_px,
+    fwbmp_lock, fwbmp_set_pal, fwbmp_set_res
+};
+
+static void test_d2d1_ro_readback_no_lock_leak(pD2D1CreateFactory create_factory)
+{
+    BYTE *ro = (BYTE *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!ro) return;
+    memset(ro, 0x22, 4096);
+    DWORD oldp = 0;
+    VirtualProtect(ro, 4096, PAGE_READONLY, &oldp);
+
+    FakeWicBitmap *fwb = (FakeWicBitmap *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*fwb));
+    if (fwb) {
+        fwb->lpVtbl = &g_fwbmp_vtbl;
+        fwb->refs = 1;
+        fwb->ro_buf = ro;
+        void *fac = NULL, *rt = NULL;
+        D2D1_RT_PROPS rtp = { 0, { 87, 1 }, 96.0f, 96.0f, 0, 0 };
+        if (SUCCEEDED(create_factory(1, &IID_ID2D1Factory_, NULL, &fac)) && fac) {
+            if (SUCCEEDED(d2d_create_wic_rt(fac, (IWICBitmap *)fwb, &rtp, &rt)) && rt) {
+                D2D1_COL col = { 1.0f, 0.5f, 0.0f, 1.0f };
+                d2d_rt_begin(rt);
+                d2d_rt_clear(rt, &col);
+                /* EndDraw readback into PAGE_READONLY buffer must fail cleanly, never abort or leak OwnCtxLock */
+                HRESULT ehr = d2d_rt_end(rt);
+                CHECK(FAILED(ehr), "EndDraw into PAGE_READONLY WIC lock unexpectedly succeeded");
+                com_release(rt);
+            }
+            CHECK(com_release(fac) == 0, "ro-readback factory ref leak");
+        }
+        IWICBitmap_Release((IWICBitmap *)fwb);
+    }
+    VirtualFree(ro, 0, MEM_RELEASE);
+}
+
+/* ---- 4. LP_NUM_THREADS auto-env inheritance / cleanup check ---- */
+
+static int run_lp_env_child_check(const char *mode)
+{
+    char lp[64] = {0};
+    DWORD n_lp = GetEnvironmentVariableA("LP_NUM_THREADS", lp, sizeof(lp));
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int non_laa_32 = (sizeof(void *) == 4) && ((uintptr_t)si.lpMaximumApplicationAddress < 0xFFFE0000u);
+
+    if (!strcmp(mode, "auto-inherit")) {
+        if (non_laa_32) {
+            if (n_lp == 0 || strcmp(lp, "2") != 0) {
+                fprintf(stderr, "FAIL auto-inherit i386 non-LAA: lp='%s'\n", lp);
+                return 10;
+            }
+        } else {
+            /* x64 or 32-bit LAA must clear an auto-injected LP_NUM_THREADS=2 */
+            if (n_lp != 0) {
+                fprintf(stderr, "FAIL auto-inherit x64/LAA: lp='%s'\n", lp);
+                return 11;
+            }
+        }
+    } else if (!strcmp(mode, "user-override")) {
+        /* User-supplied LP_NUM_THREADS=7 must be preserved on BOTH arches even if TITANIA_AUTO_LP_THREADS=2 was present */
+        if (n_lp == 0 || strcmp(lp, "7") != 0) {
+            fprintf(stderr, "FAIL user-override: lp='%s'\n", lp);
+            return 12;
+        }
+    } else {
+        return 13;
+    }
+    printf("TEST_P2_I386_GFX_D3DKMT_1440 LP_ENV OK\n");
+    return 0;
+}
+
+static void test_lp_num_threads_default_state(void)
+{
+    char lp[64] = {0};
+    DWORD n_lp = GetEnvironmentVariableA("LP_NUM_THREADS", lp, sizeof(lp));
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int non_laa_32 = (sizeof(void *) == 4) && ((uintptr_t)si.lpMaximumApplicationAddress < 0xFFFE0000u);
+    if (non_laa_32) {
+        CHECK(n_lp > 0, "non-LAA i386 should have LP_NUM_THREADS set");
+    }
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 3 && !strcmp(argv[1], "--check-lp-env"))
+        return run_lp_env_child_check(argv[2]);
     test_gdi_shared_table_peb64();
     test_vulkan_i386_mem_props_and_devices();
     test_d2d1_shared_internal_device();
+    test_lp_num_threads_default_state();
     if (failures) {
         fprintf(stderr, "TEST_P2_I386_GFX_D3DKMT_1440 FAILED (%d failures)\n", failures);
         return 1;

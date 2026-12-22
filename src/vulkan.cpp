@@ -151,22 +151,28 @@ static VkResult tt_wrap_vkMapMemory2KHR(VkDevice dev, const VkMemoryMapInfoKHR *
     }
     return r;
 }
-/* Non-LAA 32-bit processes only have 2 GiB VA space; cap HOST_VISIBLE heaps (e.g. Lavapipe's 3 GiB
- * unified heap) so DXVK/VKD3D allocate smaller mapped chunks instead of exhausting guest VA space. */
+/* Non-LAA 32-bit processes only have 2 GiB VA space; cap purely HOST_VISIBLE heaps (e.g. Lavapipe's
+ * 3 GiB unified heap and system GTT) so DXVK/VKD3D allocate smaller mapped chunks, while leaving
+ * discrete ReBAR DEVICE_LOCAL VRAM heaps (which also expose a non-HOST_VISIBLE DEVICE_LOCAL type) uncapped. */
 static void clamp_32bit_mem_props(VkPhysicalDeviceMemoryProperties *mp, void *pNext)
 {
     if (!mp || tt_max_app_address() >= 0xFFFEFFFFu) return;
     static constexpr VkDeviceSize CAP = 256ull << 20;
-    uint32_t host_vis_heaps = 0;
+    uint32_t host_vis_heaps = 0, dev_only_heaps = 0;
     uint32_t nt = mp->memoryTypeCount < VK_MAX_MEMORY_TYPES ? mp->memoryTypeCount : VK_MAX_MEMORY_TYPES;
     for (uint32_t i = 0; i < nt; i++) {
-        if ((mp->memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-            mp->memoryTypes[i].heapIndex < VK_MAX_MEMORY_HEAPS)
-            host_vis_heaps |= (1u << mp->memoryTypes[i].heapIndex);
+        uint32_t hi = mp->memoryTypes[i].heapIndex;
+        if (hi >= VK_MAX_MEMORY_HEAPS) continue;
+        VkMemoryPropertyFlags pf = mp->memoryTypes[i].propertyFlags;
+        if (pf & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)
+            host_vis_heaps |= (1u << hi);
+        else if (pf & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+            dev_only_heaps |= (1u << hi);
     }
+    uint32_t clamp_heaps = host_vis_heaps & ~dev_only_heaps;
     uint32_t nh = mp->memoryHeapCount < VK_MAX_MEMORY_HEAPS ? mp->memoryHeapCount : VK_MAX_MEMORY_HEAPS;
     for (uint32_t i = 0; i < nh; i++) {
-        if ((host_vis_heaps & (1u << i)) && mp->memoryHeaps[i].size > CAP)
+        if ((clamp_heaps & (1u << i)) && mp->memoryHeaps[i].size > CAP)
             mp->memoryHeaps[i].size = CAP;
     }
     int cnt = 0;
@@ -174,7 +180,7 @@ static void clamp_32bit_mem_props(VkPhysicalDeviceMemoryProperties *mp, void *pN
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
             auto *bp = (VkPhysicalDeviceMemoryBudgetPropertiesEXT *)x;
             for (uint32_t i = 0; i < nh; i++) {
-                if (host_vis_heaps & (1u << i)) {
+                if (clamp_heaps & (1u << i)) {
                     if (bp->heapBudget[i] > CAP) bp->heapBudget[i] = CAP;
                     if (bp->heapUsage[i] > bp->heapBudget[i]) bp->heapUsage[i] = bp->heapBudget[i];
                 }
@@ -6835,6 +6841,34 @@ static VKT_WINAPI PFN_vkVoidFunction tt_vk_special_vkGetDeviceProcAddr(VkDevice 
 
 static tt_export vk_exports[TT_VK_NFUNCS + 16];
 static tt_export_table vk_table = { "vulkan-1", vk_exports, 0, NULL };
+/* Single-threaded host env setup (called from tt_proton_host_env_init right after
+ * tt_address_space_init, before any threads start): cap Mesa Lavapipe's software rasterizer
+ * thread pool only on 32-bit non-LAA processes, and clear any inherited auto-injected value on
+ * x86_64 or 32-bit LAA processes while preserving user-supplied LP_NUM_THREADS. */
+void tt_vk_host_env_init(void)
+{
+    const char *cur = getenv("LP_NUM_THREADS");
+    const char *auto_v = getenv("TITANIA_AUTO_LP_THREADS");
+    bool own = !cur || (auto_v && !strcmp(cur, auto_v));
+#ifndef __x86_64__
+    if (tt_max_app_address() < 0xFFFEFFFFu) {
+        if (own) {
+            setenv("LP_NUM_THREADS", "2", 1);
+            setenv("TITANIA_AUTO_LP_THREADS", "2", 1);
+        } else if (auto_v) {
+            unsetenv("TITANIA_AUTO_LP_THREADS");
+        }
+        return;
+    }
+#endif
+    if (cur && own) {
+        unsetenv("LP_NUM_THREADS");
+        unsetenv("TITANIA_AUTO_LP_THREADS");
+    } else if (auto_v) {
+        unsetenv("TITANIA_AUTO_LP_THREADS");
+    }
+}
+
 __attribute__((constructor)) static void vk_register(void)
 {
 #ifndef __x86_64__
@@ -6850,9 +6884,6 @@ __attribute__((constructor)) static void vk_register(void)
         }
         pthread_attr_destroy(&def_attr);
     }
-    /* Cap Mesa Lavapipe's software rasterizer thread pool on 32-bit (respecting user override)
-     * so multi-device 32-bit processes do not blow out 2 GiB VA space with per-thread tile buffers. */
-    setenv("LP_NUM_THREADS", "2", 0);
 #endif
     size_t n = 0;
     for (int i = 0; i < TT_VK_NFUNCS; i++) if (!hidden_func(tt_vk_funcs[i].name)) vk_exports[n++] = (tt_export){ tt_vk_funcs[i].name, tt_vk_funcs[i].thunk };

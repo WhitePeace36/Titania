@@ -856,13 +856,7 @@ template <class K> struct BytesHash {
 enum : size_t { MASK_CACHE_BYTES = 32u << 20, MASK_CACHE_MAX_AREA = 2048 * 2048, MASK_CACHE_ENTRIES = 4096 };
 void d2d_own_ctx_lock();
 void d2d_own_ctx_unlock();
-struct OwnCtxLock {
-    bool own;
-    explicit OwnCtxLock(const struct Device *d);
-    ~OwnCtxLock() { if (own) d2d_own_ctx_unlock(); }
-    OwnCtxLock(const OwnCtxLock &) = delete;
-    OwnCtxLock &operator=(const OwnCtxLock &) = delete;
-};
+void d2d_own_ctx_unlock_cb(void *);
 
 struct Device final : tt::Com<Device, ID2D1Device7> {
     Factory *factory;
@@ -1041,6 +1035,36 @@ struct Device final : tt::Com<Device, ID2D1Device7> {
     UINT64 color_glyph_cache = MASK_CACHE_BYTES;
     void WINAPI SetMaximumColorGlyphCacheMemory(UINT64 n) override { FLock l(factory); color_glyph_cache = n; }
     UINT64 WINAPI GetMaximumColorGlyphCacheMemory() override { FLock l(factory); return color_glyph_cache; }
+};
+/* Serializes ID3D11DeviceContext use on shared internal D2D1 devices; non-region mutex registered
+ * in tt_unwind_locks (matching FLock) so guest SEH faults/unwinds never abort or leak the lock. */
+struct OwnCtxLock {
+    bool own;
+    unsigned at;
+    __attribute__((always_inline)) explicit OwnCtxLock(const Device *d)
+        : own(d && d->own), at(0xFFFFFFFFu)
+    {
+        if (own) {
+            d2d_own_ctx_lock();
+            unsigned n = tt_unwind_locks.n;
+            at = n;
+            if (n < sizeof tt_unwind_locks.e / sizeof *tt_unwind_locks.e) {
+                tt_unwind_locks.e[n] = { (uintptr_t)__builtin_frame_address(0), nullptr, d2d_own_ctx_unlock_cb };
+                tt_unwind_locks.n = n + 1;
+            }
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        }
+    }
+    __attribute__((always_inline)) ~OwnCtxLock()
+    {
+        if (own) {
+            __atomic_signal_fence(__ATOMIC_SEQ_CST);
+            if (at < tt_unwind_locks.n) tt_unwind_locks.n = at;
+            d2d_own_ctx_unlock();
+        }
+    }
+    OwnCtxLock(const OwnCtxLock &) = delete;
+    OwnCtxLock &operator=(const OwnCtxLock &) = delete;
 };
 const int MAX_LIST_DEPTH = 64;           /* of command lists in each other: drawing and freeing recurse */
 enum : UINT32 { FMT_RGBA16F = 10, FMT_RGBA8_SRGB = 29, FMT_BGRA8_SRGB = 91 };

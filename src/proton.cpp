@@ -908,6 +908,7 @@ static void nvapi_vkreflex_layer(void)
  * glibc): the host environment that host libraries read (the Vulkan loader, the AMD layer) */
 void tt_proton_host_env_init(void)
 {
+    { extern void tt_vk_host_env_init(void); tt_vk_host_env_init(); }
     proton_init();
     if ((proton_root.empty() && bundled_nvapi.empty()) || !nvapi_enabled()) return;
     nvapi_vkreflex_layer();
