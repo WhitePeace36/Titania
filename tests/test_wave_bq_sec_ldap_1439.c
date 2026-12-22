@@ -297,15 +297,42 @@ static void test_wldap32_fixes(void) {
     CHECK(ldap_set_option(ld, LDAP_OPT_SSL, LDAP_OPT_ON) == LDAP_SUCCESS);
     CHECK(ldap_set_option(ld, LDAP_OPT_SSL, LDAP_OPT_OFF) == LDAP_SUCCESS);
 
-    /* 3. ldap_parse_resultA/W NULL res -> LDAP_NO_RESULTS_RETURNED; NULL ld -> LDAP_PARAM_ERROR */
+    /* 3. ldap_parse_resultA/W, ldap_parse_extended_resultA/W, ldap_parse_referenceA/W validation */
     LDAPControlA **sctrls_a = NULL;
     LDAPControlW **sctrls_w = NULL;
+    char *ext_oid_a = NULL;
+    WCHAR *ext_oid_w = NULL;
+    struct berval *ext_data = NULL;
+    char **refs_a = NULL;
+    WCHAR **refs_w = NULL;
+    LDAPMessage forged;
+    memset(&forged, 0, sizeof(forged));
+    forged.lm_ber = (void *)(ULONG_PTR)0xdeadbeef;
+
     CHECK(ldap_parse_resultA(NULL, NULL, NULL, NULL, NULL, NULL, &sctrls_a, 0) == LDAP_PARAM_ERROR);
     CHECK(ldap_parse_resultW(NULL, NULL, NULL, NULL, NULL, NULL, &sctrls_w, 0) == LDAP_PARAM_ERROR);
     CHECK(ldap_parse_resultA(ld, NULL, NULL, NULL, NULL, NULL, &sctrls_a, 0) == LDAP_NO_RESULTS_RETURNED);
     CHECK(LdapGetLastError() == LDAP_NO_RESULTS_RETURNED);
     CHECK(ldap_parse_resultW(ld, NULL, NULL, NULL, NULL, NULL, &sctrls_w, 0) == LDAP_NO_RESULTS_RETURNED);
     CHECK(LdapGetLastError() == LDAP_NO_RESULTS_RETURNED);
+    CHECK(ldap_parse_resultA(ld, &forged, NULL, NULL, NULL, NULL, &sctrls_a, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_resultW(ld, &forged, NULL, NULL, NULL, NULL, &sctrls_w, 0) == LDAP_PARAM_ERROR);
+
+    CHECK(ldap_parse_extended_resultA(NULL, NULL, &ext_oid_a, &ext_data, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_extended_resultW(NULL, NULL, &ext_oid_w, &ext_data, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_extended_resultA(ld, NULL, &ext_oid_a, &ext_data, 0) == LDAP_NO_RESULTS_RETURNED);
+    CHECK(LdapGetLastError() == LDAP_NO_RESULTS_RETURNED);
+    CHECK(ldap_parse_extended_resultW(ld, NULL, &ext_oid_w, &ext_data, 0) == LDAP_NO_RESULTS_RETURNED);
+    CHECK(LdapGetLastError() == LDAP_NO_RESULTS_RETURNED);
+    CHECK(ldap_parse_extended_resultA(ld, &forged, &ext_oid_a, &ext_data, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_extended_resultW(ld, &forged, &ext_oid_w, &ext_data, 0) == LDAP_PARAM_ERROR);
+
+    CHECK(ldap_parse_referenceA(NULL, &forged, &refs_a) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceW(NULL, &forged, &refs_w) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceA(ld, NULL, &refs_a) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceW(ld, NULL, &refs_w) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceA(ld, &forged, &refs_a) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceW(ld, &forged, &refs_w) == LDAP_PARAM_ERROR);
     ldap_unbind(ld);
 
     /* 4. ldap_get_next_page_s zeroes *total_count and *results on LDAP_NO_RESULTS_RETURNED */
@@ -341,12 +368,26 @@ static void test_wldap32_fixes(void) {
     CHECK(rc == LDAP_SUCCESS);
     CHECK(res != NULL);
     CHECK(count == 0);
+    /* Verify NULL ld rejected even with a real tracked LDAPMessage */
+    CHECK(ldap_parse_extended_resultA(NULL, res, &ext_oid_a, &ext_data, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_extended_resultW(NULL, res, &ext_oid_w, &ext_data, 0) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceA(NULL, res, &refs_a) == LDAP_PARAM_ERROR);
+    CHECK(ldap_parse_referenceW(NULL, res, &refs_w) == LDAP_PARAM_ERROR);
     if (res) ldap_msgfree(res);
 
-    /* Bad total_count pointer must fail with LDAP_PARAM_ERROR without clobbering *results */
+    /* Bad out-pointers in ldap_get_next_page_s must fail with LDAP_PARAM_ERROR, set LdapGetLastError, and not clobber *results */
     res = (LDAPMessage *)(ULONG_PTR)0x12345678;
     CHECK(ldap_get_next_page_s(pld, srch, NULL, 1, (ULONG *)(ULONG_PTR)1, &res) == LDAP_PARAM_ERROR);
+    CHECK(LdapGetLastError() == LDAP_PARAM_ERROR);
     CHECK(res == (LDAPMessage *)(ULONG_PTR)0x12345678);
+    CHECK(ldap_get_next_page_s(pld, srch, NULL, 1, &count, (LDAPMessage **)(ULONG_PTR)1) == LDAP_PARAM_ERROR);
+    CHECK(LdapGetLastError() == LDAP_PARAM_ERROR);
+
+    /* Async ldap_get_next_page rejects NULL / unwritable msgid with LDAP_PARAM_ERROR */
+    CHECK(ldap_get_next_page(pld, srch, 1, NULL) == LDAP_PARAM_ERROR);
+    CHECK(LdapGetLastError() == LDAP_PARAM_ERROR);
+    CHECK(ldap_get_next_page(pld, srch, 1, (ULONG *)(ULONG_PTR)1) == LDAP_PARAM_ERROR);
+    CHECK(LdapGetLastError() == LDAP_PARAM_ERROR);
 
     /* Next page after empty cookie: LDAP_NO_RESULTS_RETURNED with res == NULL and count == 0 */
     count = 0xdeadbeef;
@@ -388,31 +429,47 @@ static void test_wldap32_fixes(void) {
     closesocket(tsock);
     CHECK(tp.got_byte && tp.first_byte == 0x16);
 
-    /* 5b. Port 636 + LDAP_VERSION3 + LDAP_OPT_SSL=OFF auto-enables TLS (when bind(636) is allowed) */
-    SOCKET s636 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (s636 != INVALID_SOCKET) {
+    /* 5b. Unprivileged LDAPS GC port 3269: LDAP_VERSION3 + LDAP_OPT_SSL=OFF auto-enables TLS (0x16),
+     * whereas LDAP_VERSION2 + LDAP_OPT_SSL=OFF stays plaintext ASN.1 LDAP (0x30). */
+    SOCKET s3269 = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    CHECK(s3269 != INVALID_SOCKET);
+    if (s3269 != INVALID_SOCKET) {
         int reuse = 1;
-        setsockopt(s636, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+        setsockopt(s3269, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
         memset(&sin, 0, sizeof(sin));
         sin.sin_family = AF_INET;
         sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        sin.sin_port = htons(636);
-        if (bind(s636, (struct sockaddr *)&sin, sizeof(sin)) == 0 && listen(s636, 2) == 0) {
-            struct tls_probe_srv tp636 = { s636, 0, 0 };
-            HANDLE thr636 = CreateThread(NULL, 0, tls_probe_server, &tp636, 0, NULL);
-            CHECK(thr636 != NULL);
-            LDAP *ld636 = ldap_initA((char *)"127.0.0.1", 636);
-            CHECK(ld636 != NULL);
-            ver = LDAP_VERSION3;
-            CHECK(ldap_set_option(ld636, LDAP_OPT_PROTOCOL_VERSION, &ver) == LDAP_SUCCESS);
-            CHECK(ldap_set_option(ld636, LDAP_OPT_SSL, LDAP_OPT_OFF) == LDAP_SUCCESS);
-            (void)ldap_connect(ld636, NULL);
-            ldap_unbind(ld636);
-            WaitForSingleObject(thr636, 5000);
-            CloseHandle(thr636);
-            CHECK(tp636.got_byte && tp636.first_byte == 0x16);
-        }
-        closesocket(s636);
+        sin.sin_port = htons(3269);
+        CHECK(bind(s3269, (struct sockaddr *)&sin, sizeof(sin)) == 0);
+        CHECK(listen(s3269, 4) == 0);
+
+        struct tls_probe_srv tp3269_v3 = { s3269, 0, 0 };
+        HANDLE thr3269_v3 = CreateThread(NULL, 0, tls_probe_server, &tp3269_v3, 0, NULL);
+        CHECK(thr3269_v3 != NULL);
+        LDAP *ld_v3 = ldap_initA((char *)"127.0.0.1", 3269);
+        CHECK(ld_v3 != NULL);
+        ver = LDAP_VERSION3;
+        CHECK(ldap_set_option(ld_v3, LDAP_OPT_PROTOCOL_VERSION, &ver) == LDAP_SUCCESS);
+        CHECK(ldap_set_option(ld_v3, LDAP_OPT_SSL, LDAP_OPT_OFF) == LDAP_SUCCESS);
+        (void)ldap_connect(ld_v3, NULL);
+        ldap_unbind(ld_v3);
+        WaitForSingleObject(thr3269_v3, 5000);
+        CloseHandle(thr3269_v3);
+        CHECK(tp3269_v3.got_byte && tp3269_v3.first_byte == 0x16);
+
+        struct tls_probe_srv tp3269_v2 = { s3269, 0, 0 };
+        HANDLE thr3269_v2 = CreateThread(NULL, 0, tls_probe_server, &tp3269_v2, 0, NULL);
+        CHECK(thr3269_v2 != NULL);
+        LDAP *ld_v2 = ldap_initA((char *)"127.0.0.1", 3269);
+        CHECK(ld_v2 != NULL);
+        CHECK(ldap_set_option(ld_v2, LDAP_OPT_SSL, LDAP_OPT_OFF) == LDAP_SUCCESS);
+        (void)ldap_simple_bind_sA(ld_v2, NULL, NULL);
+        ldap_unbind(ld_v2);
+        WaitForSingleObject(thr3269_v2, 5000);
+        CloseHandle(thr3269_v2);
+        CHECK(tp3269_v2.got_byte && tp3269_v2.first_byte == 0x30);
+
+        closesocket(s3269);
     }
 }
 

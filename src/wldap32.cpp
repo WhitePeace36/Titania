@@ -4595,66 +4595,88 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
 static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(msg, sizeof(*msg)) || !msg->lm_ber || !probe_write(referrals, sizeof(*referrals))) {
+    if (!s || !msg || !track_has(g_allocs.msgs, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
+        !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     auto *md = (MsgData *)msg->lm_ber;
-    if (md->referrals.empty()) { *referrals = nullptr; return LDAP_SUCCESS; }
+    if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
     char **arr = (char **)calloc(md->referrals.size() + 1, sizeof(char *));
-    if (!arr) return LDAP_NO_MEMORY;
+    if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
     for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_acp_raw(md->referrals[i]);
     track_add(g_allocs.strvec_a, arr);
     *referrals = arr;
+    set_ldap_err(&s->pub, LDAP_SUCCESS);
     return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_parse_referenceW(LDAP_ *ld, LDAPMessage_ *msg, WCHAR ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(msg, sizeof(*msg)) || !msg->lm_ber || !probe_write(referrals, sizeof(*referrals))) {
+    if (!s || !msg || !track_has(g_allocs.msgs, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
+        !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     auto *md = (MsgData *)msg->lm_ber;
-    if (md->referrals.empty()) { *referrals = nullptr; return LDAP_SUCCESS; }
+    if (md->referrals.empty()) { *referrals = nullptr; set_ldap_err(&s->pub, LDAP_SUCCESS); return LDAP_SUCCESS; }
     WCHAR **arr = (WCHAR **)calloc(md->referrals.size() + 1, sizeof(WCHAR *));
-    if (!arr) return LDAP_NO_MEMORY;
+    if (!arr) { set_ldap_err(&s->pub, LDAP_NO_MEMORY); return LDAP_NO_MEMORY; }
     for (size_t i = 0; i < md->referrals.size(); i++) arr[i] = utf8_to_wide_raw(md->referrals[i]);
     track_add(g_allocs.strvec_w, arr);
     *referrals = arr;
+    set_ldap_err(&s->pub, LDAP_SUCCESS);
     return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_parse_extended_resultA(LDAP_ *ld, LDAPMessage_ *res, char **oid, BERVAL_ **data, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(res, sizeof(*res)) || !res->lm_ber ||
+    if (!s) {
+        set_ldap_err(nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    if (!res) {
+        set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
+        return LDAP_NO_RESULTS_RETURNED;
+    }
+    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res)) || !res->lm_ber ||
         (oid && !probe_write(oid, sizeof(*oid))) ||
         (data && !probe_write(data, sizeof(*data)))) {
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     auto *md = (MsgData *)res->lm_ber;
     if (oid) *oid = md->ext_oid.empty() ? nullptr : utf8_to_acp_tracked(md->ext_oid);
     if (data) *data = md->has_ext_val ? alloc_berval(md->ext_val.empty() ? nullptr : md->ext_val.data(), md->ext_val.size()) : nullptr;
     if (freeit) free_ldap_msg_chain_tracked(res);
+    set_ldap_err(&s->pub, LDAP_SUCCESS);
     return LDAP_SUCCESS;
 }
 
 static CDECL ULONG tt_ldap_parse_extended_resultW(LDAP_ *ld, LDAPMessage_ *res, WCHAR **oid, BERVAL_ **data, BOOLEAN freeit)
 {
     SessionRef s = session_acquire(ld);
-    if (!probe_read(res, sizeof(*res)) || !res->lm_ber ||
+    if (!s) {
+        set_ldap_err(nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
+    if (!res) {
+        set_ldap_err(&s->pub, LDAP_NO_RESULTS_RETURNED);
+        return LDAP_NO_RESULTS_RETURNED;
+    }
+    if (!track_has(g_allocs.msgs, res) || !probe_read(res, sizeof(*res)) || !res->lm_ber ||
         (oid && !probe_write(oid, sizeof(*oid))) ||
         (data && !probe_write(data, sizeof(*data)))) {
-        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        set_ldap_err(&s->pub, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
     }
     auto *md = (MsgData *)res->lm_ber;
     if (oid) *oid = md->ext_oid.empty() ? nullptr : utf8_to_wide_tracked(md->ext_oid);
     if (data) *data = md->has_ext_val ? alloc_berval(md->ext_val.empty() ? nullptr : md->ext_val.data(), md->ext_val.size()) : nullptr;
     if (freeit) free_ldap_msg_chain_tracked(res);
+    set_ldap_err(&s->pub, LDAP_SUCCESS);
     return LDAP_SUCCESS;
 }
 
@@ -5301,9 +5323,10 @@ static CDECL void *tt_ldap_search_init_pageW(LDAP_ *ld, WCHAR *base, ULONG scope
 
 static CDECL ULONG tt_ldap_get_next_page(LDAP_ *ld, void *search_block, ULONG page_size, ULONG *msgid)
 {
-    SearchRef st = search_acquire(search_block);
     SessionRef s = session_acquire(ld);
-    if (!st || !s) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    if (!s || !probe_write(msgid, sizeof(*msgid))) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+    SearchRef st = search_acquire(search_block);
+    if (!st) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::string base, filter;
     ULONG scope = 0, attrs_only = 0, tlim = 0, slim = 0;
     std::vector<std::string> attrs;
@@ -5360,12 +5383,15 @@ static CDECL ULONG tt_ldap_get_paged_count(LDAP_ *ld, void *search_block, ULONG 
 
 static CDECL ULONG tt_ldap_get_next_page_s(LDAP_ *ld, void *search_block, LDAP_TIMEVAL_ *tv, ULONG page_size, ULONG *total_count, LDAPMessage_ **results)
 {
-    if (results && !probe_write(results, sizeof(*results))) return LDAP_PARAM_ERROR;
-    if (total_count && !probe_write(total_count, sizeof(*total_count))) return LDAP_PARAM_ERROR;
+    SessionRef s = session_acquire(ld);
+    if ((results && !probe_write(results, sizeof(*results))) ||
+        (total_count && !probe_write(total_count, sizeof(*total_count)))) {
+        set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
+        return LDAP_PARAM_ERROR;
+    }
     if (results) *results = nullptr;
     if (total_count) *total_count = 0;
     SearchRef st = search_acquire(search_block);
-    SessionRef s = session_acquire(ld);
     if (!st || !s) { set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
     std::string base, filter;
     ULONG scope = 0, attrs_only = 0, slim = 0;
