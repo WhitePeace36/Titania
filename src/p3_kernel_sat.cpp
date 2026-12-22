@@ -1696,7 +1696,7 @@ public:
     {
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (pceltFetched && !tt_mem_writable(pceltFetched, sizeof(ULONG))) return E_INVALIDARG;
-        if (celt > 0 && (!rgelt || !tt_mem_writable(rgelt, (size_t)celt * sizeof(VSS_OBJECT_PROP_))))
+        if (celt > 0 && (!rgelt || !tt_probe_write_array(rgelt, celt, sizeof(VSS_OBJECT_PROP_))))
             return E_INVALIDARG;
         std::vector<VssSnapEntry> batch;
         {

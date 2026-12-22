@@ -160,6 +160,7 @@ TT_GUID(IID_IMimeEnumProperties_,  0xfd853cee, 0x7f86, 0x11d0, 0x82, 0x52, 0x00,
 TT_GUID(IID_IMimeAddressTable_,    0xc558834a, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeEnumAddressTypes_,0xc5588354, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeMessageParts_,    0xc558834f, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMimeEnumMessageParts_,0xc5588350, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IPOP3Transport_,       0x20eec340, 0x430f, 0x11d1, 0xaa, 0x68, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IIMAPTransport_,       0x74fe62f4, 0x814f, 0x11d1, 0x8a, 0x7e, 0x00, 0xc0, 0x4f, 0xb9, 0x51, 0xf3);
@@ -874,6 +875,7 @@ struct MimeSubStreamImpl final : IStream_sat {
         if (pcbRead) *pcbRead = 0;
         if (pcbWritten) *pcbWritten = 0;
         if (!sat_stream_vtable_ok(pstm, 4)) return E_INVALIDARG;
+        struct Pin { MimeSubStreamImpl *s; explicit Pin(MimeSubStreamImpl *p) : s(p) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         ULONGLONG total_r = 0, total_w = 0;
         uint8_t buf[4096];
         while (total_r < cb) {
@@ -1419,7 +1421,7 @@ struct MimeEnumPropertiesImpl final : IMimeEnumProperties_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI Next(ULONG cFetch, ENUMPROPERTY_ *prgProp, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
-        if (cFetch > 0 && (!prgProp || !tt_mem_writable(prgProp, (size_t)cFetch * sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
+        if (cFetch > 0 && (!prgProp || !tt_probe_write_array(prgProp, cFetch, sizeof(ENUMPROPERTY_)))) return E_INVALIDARG;
         std::vector<std::pair<std::string, DWORD>> batch;
         size_t start = 0;
         pthread_mutex_lock(&mu_);
@@ -2172,6 +2174,35 @@ struct MimeBodyImpl final : IMimeBody_sat {
     }
 };
 
+struct THUMBBLOB_SAT {
+    ULONG cbSize;
+    BYTE *pBlobData;
+};
+
+struct ADDRESSPROPS_SAT {
+    DWORD dwProps;
+    HANDLE hAddress;
+    DWORD ietFriendly;
+    HANDLE hCharset;
+    DWORD dwAdrType;
+    LPSTR pszFriendly;
+    LPWSTR pwszReserved;
+    LPSTR pszEmail;
+    DWORD certstate;
+    THUMBBLOB_SAT tbSigning;
+    THUMBBLOB_SAT tbEncryption;
+    DWORD dwCookie;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+};
+static_assert(sizeof(ADDRESSPROPS_SAT) == (TT_64 ? 120 : 64), "ADDRESSPROPS layout");
+
+struct ADDRESSLIST_SAT {
+    ULONG cAdrs;
+    ADDRESSPROPS_SAT *prgAdr;
+};
+static_assert(sizeof(ADDRESSLIST_SAT) == (TT_64 ? 16 : 8), "ADDRESSLIST layout");
+
 struct MimeAddressEntry {
     HANDLE handle = nullptr;
     DWORD addrtype = 0;
@@ -2180,8 +2211,50 @@ struct MimeAddressEntry {
     std::string email;
 };
 
+static void mime_free_addr_props(ADDRESSPROPS_SAT &ap)
+{
+    if (ap.pszFriendly) { tt_CoTaskMemFree(ap.pszFriendly); ap.pszFriendly = nullptr; }
+    if (ap.pszEmail) { tt_CoTaskMemFree(ap.pszEmail); ap.pszEmail = nullptr; }
+}
+
+static HRESULT mime_fill_addr_props(const MimeAddressEntry &e, DWORD want_props, ADDRESSPROPS_SAT *out)
+{
+    memset(out, 0, sizeof(*out));
+    DWORD mask = want_props ? want_props : 0xFFFFFFFFu;
+    DWORD got = 0;
+    if (mask & 0x00000002u /* IAP_HANDLE */) { out->hAddress = e.handle; got |= 0x00000002u; }
+    if (mask & 0x00000004u /* IAP_ADRTYPE */) { out->dwAdrType = e.addrtype; got |= 0x00000004u; }
+    if (mask & 0x00000800u /* IAP_ENCODING */) { out->ietFriendly = e.encoding; got |= 0x00000800u; }
+    if ((mask & 0x00000008u /* IAP_FRIENDLY */) && !e.friendly.empty()) {
+        out->pszFriendly = mime_dup_str(e.friendly);
+        if (!out->pszFriendly) return E_OUTOFMEMORY;
+        got |= 0x00000008u;
+    }
+    if ((mask & 0x00000020u /* IAP_EMAIL */) && !e.email.empty()) {
+        out->pszEmail = mime_dup_str(e.email);
+        if (!out->pszEmail) { mime_free_addr_props(*out); return E_OUTOFMEMORY; }
+        got |= 0x00000020u;
+    }
+    out->dwProps = got;
+    return S_OK;
+}
+
+static void mime_parse_rfc822_str(const std::string &s, std::string &friendly, std::string &email)
+{
+    size_t lt = s.find('<'), gt = s.find('>');
+    if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+        friendly = MimeBodyImpl::trim_ws(s.substr(0, lt));
+        if (friendly.size() >= 2 && friendly.front() == '"' && friendly.back() == '"')
+            friendly = friendly.substr(1, friendly.size() - 2);
+        email = MimeBodyImpl::trim_ws(s.substr(lt + 1, gt - lt - 1));
+    } else {
+        friendly.clear();
+        email = MimeBodyImpl::trim_ws(s);
+    }
+}
+
 struct IMimeEnumAddressTypes_sat : tt::IUnknown {
-    virtual HRESULT WINAPI Next(ULONG cFetch, void *prgAdr, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Next(ULONG cFetch, ADDRESSPROPS_SAT *prgAdr, ULONG *pcFetched) = 0;
     virtual HRESULT WINAPI Skip(ULONG cItems) = 0;
     virtual HRESULT WINAPI Reset() = 0;
     virtual HRESULT WINAPI Clone(IMimeEnumAddressTypes_sat **ppEnum) = 0;
@@ -2192,8 +2265,10 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     std::atomic<ULONG> ref_{1};
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<MimeAddressEntry> items_;
+    DWORD want_props_ = 0xFFFFFFFFu;
     size_t idx_ = 0;
-    explicit MimeEnumAddressTypesImpl(std::vector<MimeAddressEntry> items) : items_(std::move(items)) {}
+    explicit MimeEnumAddressTypesImpl(std::vector<MimeAddressEntry> items, DWORD want_props = 0xFFFFFFFFu)
+        : items_(std::move(items)), want_props_(want_props) {}
     ~MimeEnumAddressTypesImpl() { pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         HRESULT err = E_POINTER;
@@ -2206,14 +2281,26 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
     }
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI Next(ULONG cFetch, void *, ULONG *pcFetched) override {
+    HRESULT WINAPI Next(ULONG cFetch, ADDRESSPROPS_SAT *prgAdr, ULONG *pcFetched) override {
         if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
-        ULONG n = 0;
+        if (pcFetched) *pcFetched = 0;
+        if (cFetch > 0 && (!prgAdr || !tt_probe_write_array(prgAdr, cFetch, sizeof(ADDRESSPROPS_SAT))))
+            return E_INVALIDARG;
+        std::vector<MimeAddressEntry> batch;
         pthread_mutex_lock(&mu_);
-        while (n < cFetch && idx_ < items_.size()) { idx_++; n++; }
+        while (batch.size() < cFetch && idx_ < items_.size()) batch.push_back(items_[idx_++]);
         pthread_mutex_unlock(&mu_);
-        if (pcFetched) *pcFetched = n;
-        return n == cFetch ? S_OK : S_FALSE;
+        std::vector<ADDRESSPROPS_SAT> built(batch.size());
+        for (size_t i = 0; i < batch.size(); i++) {
+            HRESULT hr = mime_fill_addr_props(batch[i], want_props_, &built[i]);
+            if (FAILED(hr)) {
+                for (size_t j = 0; j < i; j++) mime_free_addr_props(built[j]);
+                return hr;
+            }
+        }
+        for (size_t i = 0; i < built.size(); i++) memcpy(&prgAdr[i], &built[i], sizeof(ADDRESSPROPS_SAT));
+        if (pcFetched) *pcFetched = (ULONG)built.size();
+        return built.size() == cFetch ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Skip(ULONG cItems) override {
         pthread_mutex_lock(&mu_);
@@ -2228,9 +2315,9 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
         pthread_mutex_lock(&mu_);
-        auto copy = items_; size_t cur = idx_;
+        auto copy = items_; size_t cur = idx_; DWORD wp = want_props_;
         pthread_mutex_unlock(&mu_);
-        auto *c = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(copy));
+        auto *c = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(copy), wp);
         if (!c) return E_OUTOFMEMORY;
         c->idx_ = cur;
         *ppEnum = c;
@@ -2245,18 +2332,18 @@ struct MimeEnumAddressTypesImpl final : IMimeEnumAddressTypes_sat {
 
 struct IMimeAddressTable_sat : tt::IUnknown {
     virtual HRESULT WINAPI Append(DWORD addrtype, DWORD encoding, LPCSTR friendly, LPCSTR email, HANDLE *address) = 0;
-    virtual HRESULT WINAPI Insert(void *addressprop, HANDLE *address) = 0;
-    virtual HRESULT WINAPI SetProps(HANDLE address, void *addressprop) = 0;
-    virtual HRESULT WINAPI GetProps(HANDLE address, void *addressprop) = 0;
-    virtual HRESULT WINAPI GetSender(void *addressprop) = 0;
+    virtual HRESULT WINAPI Insert(ADDRESSPROPS_SAT *addressprop, HANDLE *address) = 0;
+    virtual HRESULT WINAPI SetProps(HANDLE address, ADDRESSPROPS_SAT *addressprop) = 0;
+    virtual HRESULT WINAPI GetProps(HANDLE address, ADDRESSPROPS_SAT *addressprop) = 0;
+    virtual HRESULT WINAPI GetSender(ADDRESSPROPS_SAT *addressprop) = 0;
     virtual HRESULT WINAPI CountTypes(DWORD addrtype, ULONG *count) = 0;
-    virtual HRESULT WINAPI GetTypes(DWORD addrtype, DWORD dwProps, void *list) = 0;
+    virtual HRESULT WINAPI GetTypes(DWORD addrtype, DWORD dwProps, ADDRESSLIST_SAT *list) = 0;
     virtual HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD props, void **types) = 0;
     virtual HRESULT WINAPI Delete(HANDLE hAddress) = 0;
     virtual HRESULT WINAPI DeleteTypes(DWORD addrtype) = 0;
     virtual HRESULT WINAPI GetFormat(DWORD addrtype, DWORD addrformat, LPSTR *format) = 0;
     virtual HRESULT WINAPI AppendRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr) = 0;
-    virtual HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, void *list) = 0;
+    virtual HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, ADDRESSLIST_SAT *list) = 0;
     virtual HRESULT WINAPI Clone(void **table) = 0;
     virtual HRESULT WINAPI BindToObject(const GUID &riid, void **obj) = 0;
 };
@@ -2291,32 +2378,92 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (address) *address = h;
         return S_OK;
     }
-    HRESULT WINAPI Insert(void *p, HANDLE *address) override {
-        if (!p) return E_INVALIDARG;
+    HRESULT WINAPI Insert(ADDRESSPROPS_SAT *p, HANDLE *address) override {
+        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT))) return E_INVALIDARG;
         if (address && !tt_mem_writable(address, sizeof(HANDLE))) return E_INVALIDARG;
+        ADDRESSPROPS_SAT in{};
+        memcpy(&in, p, sizeof(in));
+        std::string sf, se;
+        if ((in.dwProps & 0x08u) && in.pszFriendly) {
+            size_t l = 0; if (!tt_safe_strnlen(in.pszFriendly, 1, 1024, &l)) return E_INVALIDARG;
+            sf.assign(in.pszFriendly, l);
+        }
+        if ((in.dwProps & 0x20u) && in.pszEmail) {
+            size_t l = 0; if (!tt_safe_strnlen(in.pszEmail, 1, 1024, &l)) return E_INVALIDARG;
+            se.assign(in.pszEmail, l);
+        }
+        DWORD at = (in.dwProps & 0x04u) ? in.dwAdrType : 1u;
+        DWORD enc = (in.dwProps & 0x800u) ? in.ietFriendly : 4u;
         pthread_mutex_lock(&mu_);
         HANDLE h = (HANDLE)(next_h_++);
-        entries_.push_back({ h, 1, 4, {}, {} });
+        entries_.push_back({ h, at, enc, std::move(sf), std::move(se) });
         pthread_mutex_unlock(&mu_);
         if (address) *address = h;
         return S_OK;
     }
-    HRESULT WINAPI SetProps(HANDLE h, void *p) override {
-        if (!p) return E_INVALIDARG;
+    HRESULT WINAPI SetProps(HANDLE h, ADDRESSPROPS_SAT *p) override {
+        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT))) return E_INVALIDARG;
+        ADDRESSPROPS_SAT in{};
+        memcpy(&in, p, sizeof(in));
+        std::string sf, se;
+        bool set_f = (in.dwProps & 0x08u) != 0;
+        bool set_e = (in.dwProps & 0x20u) != 0;
+        if (set_f && in.pszFriendly) {
+            size_t l = 0; if (!tt_safe_strnlen(in.pszFriendly, 1, 1024, &l)) return E_INVALIDARG;
+            sf.assign(in.pszFriendly, l);
+        }
+        if (set_e && in.pszEmail) {
+            size_t l = 0; if (!tt_safe_strnlen(in.pszEmail, 1, 1024, &l)) return E_INVALIDARG;
+            se.assign(in.pszEmail, l);
+        }
         pthread_mutex_lock(&mu_);
         bool ok = false;
-        for (const auto &e : entries_) if (e.handle == h) { ok = true; break; }
+        for (auto &e : entries_) {
+            if (e.handle == h) {
+                if (in.dwProps & 0x04u) e.addrtype = in.dwAdrType;
+                if (in.dwProps & 0x800u) e.encoding = in.ietFriendly;
+                if (set_f) e.friendly = std::move(sf);
+                if (set_e) e.email = std::move(se);
+                ok = true;
+                break;
+            }
+        }
         pthread_mutex_unlock(&mu_);
         return ok ? S_OK : MIME_E_NOT_FOUND_;
     }
-    HRESULT WINAPI GetProps(HANDLE h, void *p) override { return SetProps(h, p); }
-    HRESULT WINAPI GetSender(void *p) override {
-        if (!p) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_);
+    HRESULT WINAPI GetProps(HANDLE h, ADDRESSPROPS_SAT *p) override {
+        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT)) || !tt_mem_writable(p, sizeof(ADDRESSPROPS_SAT)))
+            return E_INVALIDARG;
+        DWORD want = 0;
+        memcpy(&want, &p->dwProps, sizeof(want));
+        MimeAddressEntry found;
         bool ok = false;
-        for (const auto &e : entries_) if (e.addrtype & 3u) { ok = true; break; }
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) if (e.handle == h) { found = e; ok = true; break; }
         pthread_mutex_unlock(&mu_);
-        return ok ? S_OK : MIME_E_NOT_FOUND_;
+        if (!ok) return MIME_E_NOT_FOUND_;
+        ADDRESSPROPS_SAT out{};
+        HRESULT hr = mime_fill_addr_props(found, want, &out);
+        if (FAILED(hr)) return hr;
+        memcpy(p, &out, sizeof(out));
+        return S_OK;
+    }
+    HRESULT WINAPI GetSender(ADDRESSPROPS_SAT *p) override {
+        if (!p || !tt_mem_readable(p, sizeof(ADDRESSPROPS_SAT)) || !tt_mem_writable(p, sizeof(ADDRESSPROPS_SAT)))
+            return E_INVALIDARG;
+        DWORD want = 0;
+        memcpy(&want, &p->dwProps, sizeof(want));
+        MimeAddressEntry found;
+        bool ok = false;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) if (e.addrtype & 3u) { found = e; ok = true; break; }
+        pthread_mutex_unlock(&mu_);
+        if (!ok) return MIME_E_NOT_FOUND_;
+        ADDRESSPROPS_SAT out{};
+        HRESULT hr = mime_fill_addr_props(found, want, &out);
+        if (FAILED(hr)) return hr;
+        memcpy(p, &out, sizeof(out));
+        return S_OK;
     }
     HRESULT WINAPI CountTypes(DWORD addrtype, ULONG *count) override {
         if (!count || !tt_mem_writable(count, sizeof(ULONG))) return E_INVALIDARG;
@@ -2327,18 +2474,40 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         *count = n;
         return S_OK;
     }
-    HRESULT WINAPI GetTypes(DWORD, DWORD, void *list) override {
-        if (!list) return E_INVALIDARG;
+    HRESULT WINAPI GetTypes(DWORD addrtype, DWORD dwProps, ADDRESSLIST_SAT *list) override {
+        if (!list || !tt_mem_writable(list, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
+        list->cAdrs = 0;
+        list->prgAdr = nullptr;
+        std::vector<MimeAddressEntry> matched;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) matched.push_back(e);
+        pthread_mutex_unlock(&mu_);
+        if (matched.empty()) return S_OK;
+        size_t bytes = 0;
+        if (!tt::checked_mul(matched.size(), sizeof(ADDRESSPROPS_SAT), &bytes)) return E_OUTOFMEMORY;
+        auto *arr = static_cast<ADDRESSPROPS_SAT *>(tt_CoTaskMemAlloc(bytes));
+        if (!arr) return E_OUTOFMEMORY;
+        memset(arr, 0, bytes);
+        for (size_t i = 0; i < matched.size(); i++) {
+            HRESULT hr = mime_fill_addr_props(matched[i], dwProps, &arr[i]);
+            if (FAILED(hr)) {
+                for (size_t j = 0; j < i; j++) mime_free_addr_props(arr[j]);
+                tt_CoTaskMemFree(arr);
+                return hr;
+            }
+        }
+        list->cAdrs = (ULONG)matched.size();
+        list->prgAdr = arr;
         return S_OK;
     }
-    HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD, void **types) override {
+    HRESULT WINAPI EnumTypes(DWORD addrtype, DWORD props, void **types) override {
         if (!types || !tt_mem_writable(types, sizeof(void *))) return E_INVALIDARG;
         *types = nullptr;
         std::vector<MimeAddressEntry> matched;
         pthread_mutex_lock(&mu_);
         for (const auto &e : entries_) if (addrtype == 0xFFFFFFFFu || (e.addrtype & addrtype)) matched.push_back(e);
         pthread_mutex_unlock(&mu_);
-        auto *en = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(matched));
+        auto *en = new (std::nothrow) MimeEnumAddressTypesImpl(std::move(matched), props);
         if (!en) return E_OUTOFMEMORY;
         *types = static_cast<IMimeEnumAddressTypes_sat *>(en);
         return S_OK;
@@ -2382,22 +2551,28 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         if (!rfcaddr) return E_INVALIDARG;
         size_t l = 0;
         if (!tt_safe_strnlen(rfcaddr, 1, 4096, &l) || l == 0) return E_INVALIDARG;
-        std::string s(rfcaddr, l);
-        size_t lt = s.find('<'), gt = s.find('>');
         std::string friendly, email;
-        if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
-            friendly = MimeBodyImpl::trim_ws(s.substr(0, lt));
-            if (friendly.size() >= 2 && friendly.front() == '"' && friendly.back() == '"')
-                friendly = friendly.substr(1, friendly.size() - 2);
-            email = MimeBodyImpl::trim_ws(s.substr(lt + 1, gt - lt - 1));
-        } else {
-            email = MimeBodyImpl::trim_ws(s);
-        }
+        mime_parse_rfc822_str(std::string(rfcaddr, l), friendly, email);
         return Append(addrtype, encoding, friendly.empty() ? nullptr : friendly.c_str(), email.c_str(), nullptr);
     }
-    HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, void *list) override {
-        if (!list) return E_INVALIDARG;
-        return AppendRfc822(addrtype, encoding, rfcaddr);
+    HRESULT WINAPI ParseRfc822(DWORD addrtype, DWORD encoding, LPCSTR rfcaddr, ADDRESSLIST_SAT *list) override {
+        if (!list || !tt_mem_writable(list, sizeof(ADDRESSLIST_SAT))) return E_INVALIDARG;
+        list->cAdrs = 0;
+        list->prgAdr = nullptr;
+        if (!rfcaddr) return E_INVALIDARG;
+        size_t l = 0;
+        if (!tt_safe_strnlen(rfcaddr, 1, 4096, &l) || l == 0) return E_INVALIDARG;
+        std::string friendly, email;
+        mime_parse_rfc822_str(std::string(rfcaddr, l), friendly, email);
+        if (friendly.empty() && email.empty()) return E_INVALIDARG;
+        MimeAddressEntry e{ nullptr, addrtype, encoding, std::move(friendly), std::move(email) };
+        auto *arr = static_cast<ADDRESSPROPS_SAT *>(tt_CoTaskMemAlloc(sizeof(ADDRESSPROPS_SAT)));
+        if (!arr) return E_OUTOFMEMORY;
+        HRESULT hr = mime_fill_addr_props(e, 0xFFFFFFFFu, arr);
+        if (FAILED(hr)) { tt_CoTaskMemFree(arr); return hr; }
+        list->cAdrs = 1;
+        list->prgAdr = arr;
+        return S_OK;
     }
     HRESULT WINAPI Clone(void **table) override {
         if (!table || !tt_mem_writable(table, sizeof(void *))) return E_INVALIDARG;
@@ -2412,6 +2587,85 @@ struct MimeAddressTableImpl final : IMimeAddressTable_sat {
         return S_OK;
     }
     HRESULT WINAPI BindToObject(const GUID &riid, void **obj) override { return QueryInterface(riid, obj); }
+};
+
+struct IMimeEnumMessageParts_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG cParts, tt::IUnknown **prgpMessage, ULONG *pcFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG cParts) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IMimeEnumMessageParts_sat **ppEnum) = 0;
+    virtual HRESULT WINAPI Count(ULONG *pcParts) = 0;
+};
+
+struct MimeEnumMessagePartsImpl final : IMimeEnumMessageParts_sat {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::IUnknown *> items_;
+    size_t idx_ = 0;
+    explicit MimeEnumMessagePartsImpl(std::vector<tt::IUnknown *> items) : items_(std::move(items)) {}
+    ~MimeEnumMessagePartsImpl() {
+        for (auto *p : items_) if (p) { tt::AppCall app; p->Release(); }
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMimeEnumMessageParts_) {
+            AddRef(); *ppv = static_cast<IMimeEnumMessageParts_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Next(ULONG cParts, tt::IUnknown **prgpMessage, ULONG *pcFetched) override {
+        if (pcFetched && !tt_mem_writable(pcFetched, sizeof(ULONG))) return E_INVALIDARG;
+        if (pcFetched) *pcFetched = 0;
+        if (cParts > 0 && (!prgpMessage || !tt_probe_write_array(prgpMessage, cParts, sizeof(tt::IUnknown *))))
+            return E_INVALIDARG;
+        std::vector<tt::IUnknown *> batch;
+        pthread_mutex_lock(&mu_);
+        while (batch.size() < cParts && idx_ < items_.size()) batch.push_back(items_[idx_++]);
+        pthread_mutex_unlock(&mu_);
+        for (size_t i = 0; i < batch.size(); i++) {
+            if (batch[i]) { tt::AppCall app; batch[i]->AddRef(); }
+            prgpMessage[i] = batch[i];
+        }
+        if (pcFetched) *pcFetched = (ULONG)batch.size();
+        return batch.size() == cParts ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG cParts) override {
+        pthread_mutex_lock(&mu_);
+        size_t rem = idx_ < items_.size() ? items_.size() - idx_ : 0;
+        HRESULT hr = cParts <= rem ? S_OK : S_FALSE;
+        idx_ += std::min<size_t>(cParts, rem);
+        pthread_mutex_unlock(&mu_);
+        return hr;
+    }
+    HRESULT WINAPI Reset() override { pthread_mutex_lock(&mu_); idx_ = 0; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI Clone(IMimeEnumMessageParts_sat **ppEnum) override {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
+        *ppEnum = nullptr;
+        std::vector<tt::IUnknown *> snap;
+        size_t cur = 0;
+        pthread_mutex_lock(&mu_);
+        snap = items_; cur = idx_;
+        pthread_mutex_unlock(&mu_);
+        for (auto *p : snap) if (p) { tt::AppCall app; p->AddRef(); }
+        auto *c = new (std::nothrow) MimeEnumMessagePartsImpl(std::move(snap));
+        if (!c) {
+            for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); }
+            return E_OUTOFMEMORY;
+        }
+        c->idx_ = cur;
+        *ppEnum = c;
+        return S_OK;
+    }
+    HRESULT WINAPI Count(ULONG *pcParts) override {
+        if (!pcParts || !tt_mem_writable(pcParts, sizeof(ULONG))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); *pcParts = (ULONG)items_.size(); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
 };
 
 struct IMimeMessageParts_sat : tt::IUnknown {
@@ -2476,9 +2730,17 @@ struct MimeMessagePartsImpl final : IMimeMessageParts_sat {
     HRESULT WINAPI EnumParts(void **ppEnum) override {
         if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_INVALIDARG;
         *ppEnum = nullptr;
-        auto *en = new (std::nothrow) MimeEnumAddressTypesImpl({});
-        if (!en) return E_OUTOFMEMORY;
-        *ppEnum = static_cast<tt::IUnknown *>(en);
+        std::vector<tt::IUnknown *> snap;
+        pthread_mutex_lock(&mu_);
+        snap = parts_;
+        pthread_mutex_unlock(&mu_);
+        for (auto *p : snap) if (p) { tt::AppCall app; p->AddRef(); }
+        auto *en = new (std::nothrow) MimeEnumMessagePartsImpl(std::move(snap));
+        if (!en) {
+            for (auto *p : snap) if (p) { tt::AppCall app; p->Release(); }
+            return E_OUTOFMEMORY;
+        }
+        *ppEnum = static_cast<IMimeEnumMessageParts_sat *>(en);
         return S_OK;
     }
 };
@@ -2723,6 +2985,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     HRESULT WINAPI LoadOffsetTable(IStream_sat *pStm) override {
         if (!sat_stream_vtable_ok(pStm, 3)) return E_INVALIDARG;
+        struct Pin { MimeMessageImpl *s; explicit Pin(MimeMessageImpl *p) : s(p) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         DWORD count = 0;
         ULONG got = 0;
         HRESULT hr;
@@ -2745,6 +3008,7 @@ struct MimeMessageImpl final : IMimeMessage_sat {
     }
     HRESULT WINAPI SaveOffsetTable(IStream_sat *pStm, DWORD) override {
         if (!sat_stream_vtable_ok(pStm, 4)) return E_INVALIDARG;
+        struct Pin { MimeMessageImpl *s; explicit Pin(MimeMessageImpl *p) : s(p) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         std::vector<BODYOFFSETS_> offs;
         pthread_mutex_lock(&mu_);
         for (const auto &b : bodies_) offs.push_back(b->offsets_);

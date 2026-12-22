@@ -212,6 +212,8 @@ static void test_vssapi(void)
         if (en) {
             T_VSS_OBJECT_PROP op;
             ULONG got = 0;
+            /* Finding 3: 32-bit multiplication wrap in VssEnumObjectImpl::Next (0x02762763 * 104 wraps to 56B on i386) */
+            CHECK(en->lpVtbl->Next(en, 0x02762763u, &op, &got) == E_INVALIDARG, "IVssEnumObject::Next overflow celt rejected");
             CHECK(en->lpVtbl->Next(en, 1, &op, &got) == S_OK && got == 1 && op.Type == 3, "IVssEnumObject::Next");
             fFree(&op.Snap);
             CHECK(en->lpVtbl->Next(en, 1, &op, &got) == S_FALSE && got == 0, "IVssEnumObject::Next EOF");
@@ -386,6 +388,107 @@ typedef struct {
 } T_IMimeMessageVtbl;
 struct T_IMimeMessage { const T_IMimeMessageVtbl *lpVtbl; };
 
+/* Custom guest IStream for Findings 5 & 10d (re-entrant Release + mid-stream Read failure) */
+typedef struct {
+    const IStreamVtbl *lpVtbl;
+    LONG ref;
+    IUnknown *release_target;
+    int mode; /* 0 = re-entrant Release on Write/Read; 1 = return 20B then E_FAIL on Read */
+    int calls;
+} T_CallbackStream;
+
+static HRESULT WINAPI cb_stm_qi(IStream *s, REFIID riid, void **ppv)
+{
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IStream)) {
+        IStream_AddRef(s); *ppv = s; return S_OK;
+    }
+    *ppv = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI cb_stm_addref(IStream *s) { return (ULONG)InterlockedIncrement(&((T_CallbackStream *)s)->ref); }
+static ULONG WINAPI cb_stm_release(IStream *s) { return (ULONG)InterlockedDecrement(&((T_CallbackStream *)s)->ref); }
+static HRESULT WINAPI cb_stm_read(IStream *s, void *pv, ULONG cb, ULONG *pcbRead)
+{
+    T_CallbackStream *cs = (T_CallbackStream *)s;
+    cs->calls++;
+    if (cs->mode == 0) {
+        if (cs->release_target) {
+            IUnknown *t = cs->release_target;
+            cs->release_target = NULL;
+            IUnknown_Release(t);
+        }
+        if (cb >= 4 && cs->calls == 1) {
+            DWORD zero = 0;
+            memcpy(pv, &zero, 4);
+            if (pcbRead) *pcbRead = 4;
+            return S_OK;
+        }
+        if (pcbRead) *pcbRead = 0;
+        return S_FALSE;
+    }
+    if (cs->calls == 1) {
+        const char hdr[20] = "xof 0302txt 0064\r\n  ";
+        ULONG n = cb < 20 ? cb : 20;
+        memcpy(pv, hdr, n);
+        if (pcbRead) *pcbRead = n;
+        return S_OK;
+    }
+    if (pcbRead) *pcbRead = 0;
+    return E_FAIL;
+}
+static HRESULT WINAPI cb_stm_write(IStream *s, const void *pv, ULONG cb, ULONG *pcbWritten)
+{
+    T_CallbackStream *cs = (T_CallbackStream *)s;
+    (void)pv;
+    cs->calls++;
+    if (cs->release_target) {
+        IUnknown *t = cs->release_target;
+        cs->release_target = NULL;
+        IUnknown_Release(t);
+    }
+    if (pcbWritten) *pcbWritten = cb;
+    return S_OK;
+}
+static HRESULT WINAPI cb_stm_seek(IStream *s, LARGE_INTEGER d, DWORD o, ULARGE_INTEGER *n) { (void)s;(void)d;(void)o;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_setsize(IStream *s, ULARGE_INTEGER n) { (void)s;(void)n; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_copyto(IStream *s, IStream *p, ULARGE_INTEGER c, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)s;(void)p;(void)c;(void)r;(void)w; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_commit(IStream *s, DWORD f) { (void)s;(void)f; return S_OK; }
+static HRESULT WINAPI cb_stm_revert(IStream *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_lock(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)s;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_unlock(IStream *s, ULARGE_INTEGER o, ULARGE_INTEGER c, DWORD t) { (void)s;(void)o;(void)c;(void)t; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_stat(IStream *s, STATSTG *st, DWORD f) { (void)s;(void)st;(void)f; return E_NOTIMPL; }
+static HRESULT WINAPI cb_stm_clone(IStream *s, IStream **pp) { (void)s;(void)pp; return E_NOTIMPL; }
+
+static const IStreamVtbl kCbStmVtbl = {
+    cb_stm_qi, cb_stm_addref, cb_stm_release,
+    cb_stm_read, cb_stm_write, cb_stm_seek, cb_stm_setsize,
+    cb_stm_copyto, cb_stm_commit, cb_stm_revert, cb_stm_lock,
+    cb_stm_unlock, cb_stm_stat, cb_stm_clone
+};
+
+typedef struct { ULONG cbSize; BYTE *pBlobData; } T_THUMBBLOB;
+typedef struct {
+    DWORD dwProps;
+    HANDLE hAddress;
+    DWORD ietFriendly;
+    HANDLE hCharset;
+    DWORD dwAdrType;
+    LPSTR pszFriendly;
+    LPWSTR pwszReserved;
+    LPSTR pszEmail;
+    DWORD certstate;
+    T_THUMBBLOB tbSigning;
+    T_THUMBBLOB tbEncryption;
+    DWORD dwCookie;
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+} T_ADDRESSPROPS;
+typedef struct { ULONG cAdrs; T_ADDRESSPROPS *prgAdr; } T_ADDRESSLIST;
+typedef struct { LPSTR pszName; HANDLE hRow; DWORD dwPropId; } T_ENUMPROPERTY;
+
+DEF_GUID(IID_IMimeBody_,             0xc558834c, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+DEF_GUID(IID_IMimeEnumMessageParts_, 0xc5588350, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+
 static void test_inetcomm(void)
 {
     HMODULE m = LoadLibraryA("inetcomm.dll");
@@ -482,6 +585,42 @@ static void test_inetcomm(void)
                 }
                 IStream_Release(got_stm);
             }
+            /* Finding 5a: re-entrant Release inside MimeSubStreamImpl::CopyTo (SelfPin) */
+            {
+                IStream *pin_stm = NULL;
+                if (msg->lpVtbl->GetTextBody(msg, 0, 10, &pin_stm, NULL) == S_OK && pin_stm) {
+                    T_CallbackStream cs = { &kCbStmVtbl, 1, (IUnknown *)pin_stm, 0, 0 };
+                    ULARGE_INTEGER cb, cr, cw;
+                    cb.QuadPart = 8;
+                    CHECK(IStream_CopyTo(pin_stm, (IStream *)&cs, cb, &cr, &cw) == S_OK && cr.QuadPart == 8 && cw.QuadPart == 8,
+                          "MimeSubStream::CopyTo SelfPin on re-entrant Release");
+                    /* pin_stm was already released by cs.Write */
+                }
+            }
+            /* Finding 4: 32-bit multiplication wrap in MimeEnumPropertiesImpl::Next (0x15555556 * 12 wraps to 8B on i386) */
+            {
+                IUnknown *body = NULL;
+                if (msg->lpVtbl->BindToObject(msg, bh, &IID_IMimeBody_, (void **)&body) == S_OK && body) {
+                    typedef struct { void *const *v; } Obj;
+                    typedef HRESULT (WINAPI *pEnumProps)(void *, DWORD, void **);
+                    typedef HRESULT (WINAPI *pNextProp)(void *, ULONG, T_ENUMPROPERTY *, ULONG *);
+                    /* IMimePropertySet: IUnknown(0..2), IPersist(3), IPersistStreamInit(4..8),
+                     * GetPropInfo(9), SetPropInfo(10), GetProp(11), SetProp(12), AppendProp(13), DeleteProp(14),
+                     * CopyProps(15), MoveProps(16), DeleteExcept(17), QueryProp(18), GetCharset(19), SetCharset(20),
+                     * GetParameters(21), IsContentType(22), BindToObject(23), Clone(24), SetOption(25), GetOption(26),
+                     * EnumProps(27) */
+                    IUnknown *ep_enum = NULL;
+                    CHECK(((pEnumProps)((Obj *)body)->v[27])(body, 0, (void **)&ep_enum) == S_OK && ep_enum != NULL, "MimeBody::EnumProps");
+                    if (ep_enum) {
+                        T_ENUMPROPERTY ep;
+                        ULONG got = 0;
+                        CHECK(((pNextProp)((Obj *)ep_enum)->v[3])(ep_enum, 0x15555556u, &ep, &got) == E_INVALIDARG,
+                              "MimeEnumProperties::Next overflow cFetch rejected");
+                        IUnknown_Release(ep_enum);
+                    }
+                    IUnknown_Release(body);
+                }
+            }
             CHECK(msg->lpVtbl->ToMultipart(msg, (HANDLE)(intptr_t)-1, "mixed", &got_h) == S_OK, "ToMultipart");
             HANDLE ib = NULL;
             CHECK(msg->lpVtbl->InsertBody(msg, 3, (HANDLE)(intptr_t)-1, &ib) == S_OK && ib != NULL, "InsertBody");
@@ -500,16 +639,103 @@ static void test_inetcomm(void)
             if (cid) CoTaskMemFree(cid);
             IUnknown *tbl = NULL, *en = NULL, *parts = NULL, *mon = NULL;
             CHECK(msg->lpVtbl->GetAddressTable(msg, (void **)&tbl) == S_OK && tbl != NULL, "GetAddressTable");
-            if (tbl) IUnknown_Release(tbl);
+            if (tbl) {
+                /* Finding 6a: MimeAddressTable GetProps/GetSender/GetTypes/ParseRfc822 + MimeEnumAddressTypes::Next populate structs */
+                typedef struct { void *const *v; } Obj;
+                typedef HRESULT (WINAPI *pAppend)(void *, DWORD, DWORD, LPCSTR, LPCSTR, HANDLE *);
+                typedef HRESULT (WINAPI *pGetProps)(void *, HANDLE, T_ADDRESSPROPS *);
+                typedef HRESULT (WINAPI *pGetSender)(void *, T_ADDRESSPROPS *);
+                typedef HRESULT (WINAPI *pGetTypes)(void *, DWORD, DWORD, T_ADDRESSLIST *);
+                typedef HRESULT (WINAPI *pEnumTypes)(void *, DWORD, DWORD, void **);
+                typedef HRESULT (WINAPI *pParseRfc)(void *, DWORD, DWORD, LPCSTR, T_ADDRESSLIST *);
+                typedef HRESULT (WINAPI *pNextAdr)(void *, ULONG, T_ADDRESSPROPS *, ULONG *);
+                Obj *to = (Obj *)tbl;
+                HANDLE ha = NULL;
+                CHECK(((pAppend)to->v[3])(tbl, 1u /* IAT_FROM */, 4u, "Alice", "alice@example.com", &ha) == S_OK && ha != NULL, "AddrTable::Append");
+                T_ADDRESSPROPS ap;
+                memset(&ap, 0, sizeof(ap)); ap.dwProps = 0xFFFFFFFFu;
+                CHECK(((pGetProps)to->v[6])(tbl, ha, &ap) == S_OK && ap.hAddress == ha &&
+                      ap.pszFriendly && strcmp(ap.pszFriendly, "Alice") == 0 &&
+                      ap.pszEmail && strcmp(ap.pszEmail, "alice@example.com") == 0, "AddrTable::GetProps populated");
+                if (ap.pszFriendly) CoTaskMemFree(ap.pszFriendly);
+                if (ap.pszEmail) CoTaskMemFree(ap.pszEmail);
+                memset(&ap, 0, sizeof(ap)); ap.dwProps = 0xFFFFFFFFu;
+                CHECK(((pGetSender)to->v[7])(tbl, &ap) == S_OK && ap.pszEmail && strcmp(ap.pszEmail, "alice@example.com") == 0,
+                      "AddrTable::GetSender populated");
+                if (ap.pszFriendly) CoTaskMemFree(ap.pszFriendly);
+                if (ap.pszEmail) CoTaskMemFree(ap.pszEmail);
+                T_ADDRESSLIST al = {0};
+                CHECK(((pGetTypes)to->v[9])(tbl, 1u, 0xFFFFFFFFu, &al) == S_OK && al.cAdrs == 1 && al.prgAdr &&
+                      al.prgAdr[0].pszEmail && strcmp(al.prgAdr[0].pszEmail, "alice@example.com") == 0, "AddrTable::GetTypes populated");
+                if (al.prgAdr) {
+                    if (al.prgAdr[0].pszFriendly) CoTaskMemFree(al.prgAdr[0].pszFriendly);
+                    if (al.prgAdr[0].pszEmail) CoTaskMemFree(al.prgAdr[0].pszEmail);
+                    CoTaskMemFree(al.prgAdr);
+                }
+                memset(&al, 0, sizeof(al));
+                CHECK(((pParseRfc)to->v[15])(tbl, 2u, 4u, "\"Bob\" <bob@example.com>", &al) == S_OK && al.cAdrs == 1 && al.prgAdr &&
+                      al.prgAdr[0].pszFriendly && strcmp(al.prgAdr[0].pszFriendly, "Bob") == 0 &&
+                      al.prgAdr[0].pszEmail && strcmp(al.prgAdr[0].pszEmail, "bob@example.com") == 0, "AddrTable::ParseRfc822 populated");
+                if (al.prgAdr) {
+                    if (al.prgAdr[0].pszFriendly) CoTaskMemFree(al.prgAdr[0].pszFriendly);
+                    if (al.prgAdr[0].pszEmail) CoTaskMemFree(al.prgAdr[0].pszEmail);
+                    CoTaskMemFree(al.prgAdr);
+                }
+                IUnknown *aen = NULL;
+                CHECK(((pEnumTypes)to->v[10])(tbl, 0xFFFFFFFFu, 0xFFFFFFFFu, (void **)&aen) == S_OK && aen != NULL, "AddrTable::EnumTypes");
+                if (aen) {
+                    ULONG got = 0;
+                    memset(&ap, 0, sizeof(ap));
+                    CHECK(((pNextAdr)((Obj *)aen)->v[3])(aen, 1, NULL, &got) == E_INVALIDARG, "EnumAddressTypes::Next(NULL) rejected");
+                    CHECK(((pNextAdr)((Obj *)aen)->v[3])(aen, 1, &ap, &got) == S_OK && got == 1 &&
+                          ap.pszEmail && strcmp(ap.pszEmail, "alice@example.com") == 0, "EnumAddressTypes::Next populated");
+                    if (ap.pszFriendly) CoTaskMemFree(ap.pszFriendly);
+                    if (ap.pszEmail) CoTaskMemFree(ap.pszEmail);
+                    IUnknown_Release(aen);
+                }
+                IUnknown_Release(tbl);
+            }
             CHECK(msg->lpVtbl->EnumAddressTypes(msg, 0xFFFFFFFFu, 0, (void **)&en) == S_OK && en != NULL, "EnumAddressTypes");
             if (en) IUnknown_Release(en);
             CHECK(msg->lpVtbl->SplitMessage(msg, 65536, (void **)&parts) == S_OK && parts != NULL, "SplitMessage");
-            if (parts) IUnknown_Release(parts);
+            if (parts) {
+                /* Finding 6b: MimeMessageParts::EnumParts returns IMimeEnumMessageParts over parts_ */
+                typedef struct { void *const *v; } Obj;
+                typedef HRESULT (WINAPI *pEnumParts)(void *, void **);
+                typedef HRESULT (WINAPI *pNextPart)(void *, ULONG, IUnknown **, ULONG *);
+                typedef HRESULT (WINAPI *pCountParts)(void *, ULONG *);
+                IUnknown *pen = NULL;
+                CHECK(((pEnumParts)((Obj *)parts)->v[7])(parts, (void **)&pen) == S_OK && pen != NULL, "MimeMessageParts::EnumParts");
+                if (pen) {
+                    IUnknown *qi_emp = NULL;
+                    CHECK(IUnknown_QueryInterface(pen, &IID_IMimeEnumMessageParts_, (void **)&qi_emp) == S_OK && qi_emp != NULL,
+                          "EnumParts QI IID_IMimeEnumMessageParts");
+                    if (qi_emp) IUnknown_Release(qi_emp);
+                    ULONG cnt = 0, got = 0;
+                    IUnknown *item = NULL;
+                    CHECK(((pCountParts)((Obj *)pen)->v[7])(pen, &cnt) == S_OK && cnt == 1, "EnumMessageParts::Count == 1");
+                    CHECK(((pNextPart)((Obj *)pen)->v[3])(pen, 1, &item, &got) == S_OK && got == 1 && item != NULL,
+                          "EnumMessageParts::Next returns part");
+                    if (item) IUnknown_Release(item);
+                    IUnknown_Release(pen);
+                }
+                IUnknown_Release(parts);
+            }
             CHECK(msg->lpVtbl->GetRootMoniker(msg, (void **)&mon) == S_OK && mon != NULL, "GetRootMoniker");
             if (mon) IUnknown_Release(mon);
             CHECK(msg->lpVtbl->CreateWebPage(msg, NULL, NULL, NULL, (void **)&mon) == S_OK && mon != NULL, "CreateWebPage");
             if (mon) IUnknown_Release(mon);
             IStream_Release(txt);
+        }
+        /* Finding 5b: re-entrant Release inside MimeMessageImpl::LoadOffsetTable (SelfPin) */
+        {
+            T_IMimeMessage *pin_msg = NULL;
+            if (fMsg(NULL, &pin_msg) == S_OK && pin_msg) {
+                T_CallbackStream cs = { &kCbStmVtbl, 1, (IUnknown *)pin_msg, 0, 0 };
+                CHECK(pin_msg->lpVtbl->LoadOffsetTable(pin_msg, (IStream *)&cs) == S_OK,
+                      "MimeMessage::LoadOffsetTable SelfPin on re-entrant Release");
+                /* pin_msg was already released by cs.Read */
+            }
         }
         msg->lpVtbl->Release(msg);
     }
@@ -563,6 +789,106 @@ static void test_d3drm(void)
         CHECK(((pCreateShadow)r->v[19])(rm3, mb, lt, 0, 0, 0, 0, 1, 0, (void **)&sh) == S_OK && sh, "D3DRM3::CreateShadow");
         CHECK(((pCreatePM)r->v[35])(rm3, (void **)&pm) == S_OK && pm, "D3DRM3::CreateProgressiveMesh");
         CHECK(((pCreateCV)r->v[38])(rm3, mb, (void **)&cv) == S_OK && cv, "D3DRM3::CreateClippedVisual");
+
+        /* Finding 1: Exact 9-method IDirect3DRMShadow2 vtable (slots 11..19) */
+        if (sh) {
+            Obj *sho = (Obj *)sh;
+            typedef HRESULT (WINAPI *pGetVis)(void *, void **);
+            typedef HRESULT (WINAPI *pSetVis)(void *, void *, DWORD);
+            typedef HRESULT (WINAPI *pGetLt)(void *, void **);
+            typedef HRESULT (WINAPI *pSetLt)(void *, void *, DWORD);
+            typedef HRESULT (WINAPI *pGetPl)(void *, float *, float *, float *, float *, float *, float *);
+            typedef HRESULT (WINAPI *pSetPl)(void *, float, float, float, float, float, float, DWORD);
+            typedef HRESULT (WINAPI *pGetOpt)(void *, DWORD *);
+            typedef HRESULT (WINAPI *pSetOpt)(void *, DWORD);
+            IUnknown *gv = NULL, *gl = NULL;
+            float px = 0, py = 0, pz = 0, nx = 0, ny = 0, nz = 0;
+            DWORD opt = 0;
+            CHECK(((pGetVis)sho->v[12])(sh, (void **)&gv) == S_OK && gv != NULL, "Shadow2::GetVisual (slot 12)");
+            if (gv) IUnknown_Release(gv);
+            CHECK(((pSetVis)sho->v[13])(sh, mb, 0) == S_OK, "Shadow2::SetVisual (slot 13)");
+            CHECK(((pGetLt)sho->v[14])(sh, (void **)&gl) == S_OK && gl != NULL, "Shadow2::GetLight (slot 14)");
+            if (gl) IUnknown_Release(gl);
+            CHECK(((pSetLt)sho->v[15])(sh, lt, 0) == S_OK, "Shadow2::SetLight (slot 15)");
+            CHECK(((pSetPl)sho->v[17])(sh, 1.0f, 2.0f, 3.0f, 0.0f, 0.0f, 1.0f, 0) == S_OK, "Shadow2::SetPlane (slot 17)");
+            CHECK(((pGetPl)sho->v[16])(sh, &px, &py, &pz, &nx, &ny, &nz) == S_OK &&
+                  px == 1.0f && py == 2.0f && pz == 3.0f && nz == 1.0f, "Shadow2::GetPlane (slot 16)");
+            CHECK(((pSetOpt)sho->v[19])(sh, 0x5Au) == S_OK, "Shadow2::SetOptions (slot 19)");
+            CHECK(((pGetOpt)sho->v[18])(sh, &opt) == S_OK && opt == 0x5Au, "Shadow2::GetOptions (slot 18)");
+        }
+
+        /* Finding 2: IDirect3DRMPicked2Array / IDirect3DRMPickedArray 4-arg GetPick */
+        if (frame && mb) {
+            Obj *fo = (Obj *)frame;
+            typedef HRESULT (WINAPI *pAddVis)(void *, void *);
+            typedef struct { float dir[3]; float pos[3]; } T_RAY;
+            typedef struct { ULONG face; LONG grp; float pos[3]; } T_PICKDESC;
+            typedef struct { ULONG face; LONG grp; float pos[3]; float tu, tv; float norm[3]; DWORD col; } T_PICKDESC2;
+            typedef HRESULT (WINAPI *pRayPick)(void *, void *, T_RAY *, DWORD, void **);
+            typedef DWORD   (WINAPI *pGetSize)(void *);
+            typedef HRESULT (WINAPI *pGetPick2)(void *, DWORD, void **, void **, T_PICKDESC2 *);
+            typedef HRESULT (WINAPI *pGetPick1)(void *, DWORD, void **, void **, T_PICKDESC *);
+            CHECK(((pAddVis)fo->v[18])(frame, mb) == S_OK, "Frame3::AddVisual");
+            T_RAY ray = { { 0, 0, 1 }, { 1.5f, 2.5f, 3.5f } };
+            IUnknown *pa2 = NULL;
+            CHECK(((pRayPick)fo->v[79])(frame, NULL, &ray, 0, (void **)&pa2) == S_OK && pa2 != NULL, "Frame3::RayPick");
+            if (pa2) {
+                Obj *po = (Obj *)pa2;
+                CHECK(((pGetSize)po->v[3])(pa2) == 1, "Picked2Array::GetSize == 1");
+                IUnknown *pv = NULL, *pfa = NULL;
+                T_PICKDESC2 pd2;
+                memset(&pd2, 0, sizeof(pd2));
+                CHECK(((pGetPick2)po->v[4])(pa2, 0, (void **)&pv, (void **)&pfa, &pd2) == S_OK &&
+                      pv != NULL && pfa != NULL && pd2.pos[0] == 1.5f && pd2.pos[2] == 3.5f,
+                      "Picked2Array::GetPick (4-arg)");
+                if (pfa) {
+                    CHECK(((pGetSize)((Obj *)pfa)->v[3])(pfa) == 1, "Picked2Array frame_array GetSize == 1");
+                    IUnknown_Release(pfa);
+                }
+                if (pv) IUnknown_Release(pv);
+                pv = (IUnknown *)(uintptr_t)0xDEAD; pfa = (IUnknown *)(uintptr_t)0xBEEF;
+                CHECK(((pGetPick2)po->v[4])(pa2, 99, (void **)&pv, (void **)&pfa, &pd2) != S_OK &&
+                      pv == NULL && pfa == NULL, "Picked2Array::GetPick OOB zeroes outs");
+                IUnknown_Release(pa2);
+            }
+            if (vp) {
+                typedef HRESULT (WINAPI *pVpPick)(void *, LONG, LONG, void **);
+                IUnknown *pa1 = NULL;
+                CHECK(((pVpPick)((Obj *)vp)->v[28])(vp, 10, 20, (void **)&pa1) == S_OK && pa1 != NULL, "Viewport::Pick");
+                if (pa1) {
+                    IUnknown *pv = (IUnknown *)(uintptr_t)0xDEAD, *pfa = (IUnknown *)(uintptr_t)0xBEEF;
+                    T_PICKDESC pd1;
+                    memset(&pd1, 0, sizeof(pd1));
+                    CHECK(((pGetPick1)((Obj *)pa1)->v[4])(pa1, 0, (void **)&pv, (void **)&pfa, &pd1) != S_OK &&
+                          pv == NULL && pfa == NULL, "PickedArray::GetPick (4-arg) empty zeroes outs");
+                    IUnknown_Release(pa1);
+                }
+            }
+            /* Finding 10d(1): Frame::Save with >600-char name does not truncate */
+            {
+                typedef HRESULT (WINAPI *pSetName)(void *, const char *);
+                typedef HRESULT (WINAPI *pSaveF)(void *, const char *, DWORD, DWORD);
+                char lname[640];
+                memset(lname, 'A', 620); lname[620] = 0;
+                CHECK(((pSetName)fo->v[8])(frame, lname) == S_OK, "Frame3::SetName(620 chars)");
+                char tmpf[MAX_PATH];
+                GetTempPathA(MAX_PATH, tmpf);
+                strcat(tmpf, "d3drm_longframe_1440.x");
+                CHECK(((pSaveF)fo->v[80])(frame, tmpf, 0, 0) == S_OK, "Frame3::Save(long name)");
+                HANDLE hf = CreateFileA(tmpf, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                DWORD fsz = (hf != INVALID_HANDLE_VALUE) ? GetFileSize(hf, NULL) : 0;
+                if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+                DeleteFileA(tmpf);
+                CHECK(fsz > 700, "Frame3::Save wrote untruncated >700B file");
+            }
+            /* Finding 10d(2): xfile_read_source FROMSTREAM propagates Read failure after >16B */
+            {
+                typedef HRESULT (WINAPI *pLoadMB)(void *, void *, void *, DWORD, void *, void *);
+                T_CallbackStream cs = { &kCbStmVtbl, 1, NULL, 1, 0 };
+                HRESULT lhr = ((pLoadMB)((Obj *)mb)->v[11])(mb, &cs, NULL, 0x00000004u /* D3DRMLOAD_FROMSTREAM */, NULL, NULL);
+                CHECK(lhr == E_FAIL, "MeshBuilder3::Load(FROMSTREAM) propagates E_FAIL after 20B");
+            }
+        }
 
         /* Device Clone (slot 3) & Viewport Clone (slot 3) */
         typedef HRESULT (WINAPI *pClone)(void *, void *, REFIID, void **);
@@ -623,6 +949,10 @@ DEF_GUID(CLSID_SpSharedRecognizer_,0x3BEE4890, 0x4FE9, 0x4A37, 0x8C, 0x1E, 0x5E,
 DEF_GUID(IID_ISpRecognizer_,       0xC2B5F241, 0xDAA0, 0x4507, 0x9E, 0x16, 0x5A, 0x1E, 0xAA, 0x2B, 0x7A, 0x5C);
 DEF_GUID(CLSID_RealTimeStylus_,    0xE26B366D, 0xF998, 0x43CE, 0x83, 0x6F, 0xCB, 0x6D, 0x90, 0x44, 0x32, 0xB0);
 DEF_GUID(IID_IRealTimeStylus_,     0xA8BB5D22, 0x3144, 0x4A7B, 0x93, 0xCD, 0xF3, 0x4A, 0x16, 0xBE, 0x51, 0x3A);
+DEF_GUID(IID_IInkCursors_,         0xA248C1AC, 0xC698, 0x4E06, 0x9E, 0x5C, 0xD5, 0x7F, 0x77, 0xC7, 0xE6, 0x47);
+DEF_GUID(IID_ISpRecoContext_,      0xF740A62F, 0x7C15, 0x489E, 0x82, 0x34, 0x94, 0x0A, 0x33, 0xD9, 0x27, 0x2D);
+DEF_GUID(IID_ISpeechDataKey_,      0xCE17C09B, 0x4EFA, 0x44D5, 0xA4, 0xC9, 0x59, 0xD9, 0x58, 0x5A, 0xB0, 0xCD);
+DEF_GUID(IID_ISpeechObjectTokenCategory_, 0xCA7EAC50, 0x2D01, 0x4145, 0x86, 0xD4, 0x5A, 0xE7, 0xD7, 0x0F, 0x44, 0x69);
 
 typedef struct { float x, y, z; } Vec3;
 
@@ -743,6 +1073,59 @@ static void test_p4_com_classes(void)
         CHECK(((pGetAud)o->v[34])(sv, NULL, NULL, &ao) == S_OK && ao != NULL, "ISpeechVoice::GetAudioOutputs");
         if (ao) IUnknown_Release(ao);
 
+        /* Finding 9: ISpeechObjectToken::get_DataKey / get_Category return IDispatch-derived ISpeech* interfaces */
+        {
+            IUnknown *vtok = NULL;
+            /* ISpeechVoice::get_Voice is slot 8 */
+            CHECK(((pGetUnk)o->v[8])(sv, &vtok) == S_OK && vtok != NULL, "ISpeechVoice::get_Voice");
+            if (vtok) {
+                Obj *to = (Obj *)vtok;
+                IUnknown *dk = NULL, *cat = NULL;
+                /* ISpeechObjectToken: IDispatch(0..6), get_Id(7), get_DataKey(8), get_Category(9) */
+                CHECK(((pGetUnk)to->v[8])(vtok, &dk) == S_OK && dk != NULL, "ISpeechObjectToken::get_DataKey");
+                if (dk) {
+                    IDispatch *disp = NULL; IUnknown *sdk = NULL;
+                    CHECK(IUnknown_QueryInterface(dk, &IID_IDispatch, (void **)&disp) == S_OK && disp != NULL, "ISpeechDataKey QI IDispatch");
+                    if (disp) IDispatch_Release(disp);
+                    CHECK(IUnknown_QueryInterface(dk, &IID_ISpeechDataKey_, (void **)&sdk) == S_OK && sdk != NULL, "ISpeechDataKey QI IID_ISpeechDataKey");
+                    if (sdk) IUnknown_Release(sdk);
+                    /* ISpeechDataKey: IDispatch(0..6), SetBinary(7), GetBinary(8), SetString(9), GetString(10), SetLong(11), GetLong(12) */
+                    typedef HRESULT (WINAPI *pSetStr)(void *, BSTR, BSTR);
+                    typedef HRESULT (WINAPI *pGetStr)(void *, BSTR, BSTR *);
+                    typedef HRESULT (WINAPI *pSetLng)(void *, BSTR, LONG);
+                    typedef HRESULT (WINAPI *pGetLng)(void *, BSTR, LONG *);
+                    BSTR kn = SysAllocString(L"TestKey1440"), kv = SysAllocString(L"TestVal1440"), outv = NULL;
+                    BSTR ln = SysAllocString(L"TestLong1440");
+                    LONG lv = 0;
+                    CHECK(((pSetStr)((Obj *)dk)->v[9])(dk, kn, kv) == S_OK, "ISpeechDataKey::SetStringValue (slot 9)");
+                    CHECK(((pGetStr)((Obj *)dk)->v[10])(dk, kn, &outv) == S_OK && outv && wcscmp(outv, L"TestVal1440") == 0,
+                          "ISpeechDataKey::GetStringValue (slot 10)");
+                    if (outv) SysFreeString(outv);
+                    CHECK(((pSetLng)((Obj *)dk)->v[11])(dk, ln, 4242) == S_OK, "ISpeechDataKey::SetLongValue (slot 11)");
+                    CHECK(((pGetLng)((Obj *)dk)->v[12])(dk, ln, &lv) == S_OK && lv == 4242, "ISpeechDataKey::GetLongValue (slot 12)");
+                    SysFreeString(kn); SysFreeString(kv); SysFreeString(ln);
+                    IUnknown_Release(dk);
+                }
+                CHECK(((pGetUnk)to->v[9])(vtok, &cat) == S_OK && cat != NULL, "ISpeechObjectToken::get_Category");
+                if (cat) {
+                    IDispatch *disp = NULL; IUnknown *scat = NULL;
+                    CHECK(IUnknown_QueryInterface(cat, &IID_IDispatch, (void **)&disp) == S_OK && disp != NULL, "ISpeechObjectTokenCategory QI IDispatch");
+                    if (disp) IDispatch_Release(disp);
+                    CHECK(IUnknown_QueryInterface(cat, &IID_ISpeechObjectTokenCategory_, (void **)&scat) == S_OK && scat != NULL,
+                          "ISpeechObjectTokenCategory QI IID_ISpeechObjectTokenCategory");
+                    if (scat) IUnknown_Release(scat);
+                    /* ISpeechObjectTokenCategory::get_Id is slot 7 */
+                    typedef HRESULT (WINAPI *pGetId)(void *, BSTR *);
+                    BSTR cid = NULL;
+                    CHECK(((pGetId)((Obj *)cat)->v[7])(cat, &cid) == S_OK && cid && wcslen(cid) > 0,
+                          "ISpeechObjectTokenCategory::get_Id (slot 7)");
+                    if (cid) SysFreeString(cid);
+                    IUnknown_Release(cat);
+                }
+                IUnknown_Release(vtok);
+            }
+        }
+
         IUnknown *cpc = NULL;
         CHECK(IUnknown_QueryInterface(sv, &IID_IConnectionPointContainer_, (void **)&cpc) == S_OK && cpc, "SpVoice QI CPC");
         if (cpc) {
@@ -764,8 +1147,77 @@ static void test_p4_com_classes(void)
         typedef HRESULT (WINAPI *pCreateRC)(void *, IUnknown **);
         IUnknown *rc = NULL;
         CHECK(((pCreateRC)o->v[12])(sr, &rc) == S_OK && rc != NULL, "SpSharedRecognizer::CreateRecoContext");
-        if (rc) IUnknown_Release(rc);
+        if (rc) {
+            /* Finding 8: SpRecoContextObj full 31-slot ISpRecoContext vtable */
+            Obj *rco = (Obj *)rc;
+            typedef HRESULT (WINAPI *pSetEv)(void *);
+            typedef HANDLE  (WINAPI *pGetEv)(void *);
+            typedef HRESULT (WINAPI *pSetInt)(void *, ULONGLONG, ULONGLONG);
+            typedef HRESULT (WINAPI *pGetEvs)(void *, ULONG, void *, ULONG *);
+            typedef struct { ULONGLONG ev, q; ULONG cnt; } T_EVINFO;
+            typedef HRESULT (WINAPI *pGetInfo)(void *, T_EVINFO *);
+            typedef HRESULT (WINAPI *pGetReco)(void *, IUnknown **);
+            typedef HRESULT (WINAPI *pGetMax)(void *, ULONG *);
+            typedef HRESULT (WINAPI *pSetMax)(void *, ULONG);
+            typedef HRESULT (WINAPI *pPause)(void *, DWORD);
+            typedef HRESULT (WINAPI *pSetPurge)(void *, ULONGLONG);
+            typedef HRESULT (WINAPI *pGetPurge)(void *, ULONGLONG *);
+            typedef HRESULT (WINAPI *pSetSt)(void *, DWORD);
+            typedef HRESULT (WINAPI *pGetSt)(void *, DWORD *);
+            IUnknown *rc_qi = NULL;
+            CHECK(IUnknown_QueryInterface(rc, &IID_ISpRecoContext_, (void **)&rc_qi) == S_OK && rc_qi != NULL, "SpRecoContext QI");
+            if (rc_qi) IUnknown_Release(rc_qi);
+            CHECK(((pSetEv)rco->v[7])(rc) == S_OK && ((pGetEv)rco->v[9])(rc) != NULL, "ISpRecoContext::SetNotifyWin32Event/GetNotifyEventHandle");
+            CHECK(((pSetInt)rco->v[10])(rc, 0x1234ULL, 0x5678ULL) == S_OK, "ISpRecoContext::SetInterest");
+            T_EVINFO ei = {0};
+            CHECK(((pGetInfo)rco->v[12])(rc, &ei) == S_OK && ei.ev == 0x1234ULL && ei.q == 0x5678ULL, "ISpRecoContext::GetInfo");
+            ULONG got_ev = 99;
+            CHECK(((pGetEvs)rco->v[11])(rc, 0, NULL, &got_ev) == S_FALSE && got_ev == 0, "ISpRecoContext::GetEvents");
+            IUnknown *got_reco = NULL;
+            CHECK(((pGetReco)rco->v[13])(rc, &got_reco) == S_OK && got_reco != NULL, "ISpRecoContext::GetRecognizer (slot 13)");
+            if (got_reco) IUnknown_Release(got_reco);
+            ULONG maxa = 0;
+            CHECK(((pSetMax)rco->v[17])(rc, 7) == S_OK && ((pGetMax)rco->v[16])(rc, &maxa) == S_OK && maxa == 7,
+                  "ISpRecoContext::Set/GetMaxAlternates");
+            CHECK(((pPause)rco->v[23])(rc, 0) == S_OK && ((pPause)rco->v[24])(rc, 0) == S_OK, "ISpRecoContext::Pause/Resume");
+            ULONGLONG pv = 0;
+            CHECK(((pSetPurge)rco->v[27])(rc, 0xAAULL) == S_OK && ((pGetPurge)rco->v[28])(rc, &pv) == S_OK && pv == 0xAAULL,
+                  "ISpRecoContext::Set/GetVoicePurgeEvent");
+            DWORD st = 99;
+            CHECK(((pSetSt)rco->v[29])(rc, 0) == S_OK && ((pGetSt)rco->v[30])(rc, &st) == S_OK && st == 0,
+                  "ISpRecoContext::Set/GetContextState (slots 29-30)");
+            IUnknown_Release(rc);
+        }
         IUnknown_Release(sr);
+    }
+
+    /* Finding 7: RealTimeStylus::GetStyluses returns IInkCursors (get_Count @ slot 7, Item @ slot 9) */
+    {
+        IUnknown *rts = NULL;
+        CHECK(CoCreateInstance(&CLSID_RealTimeStylus_, NULL, CLSCTX_INPROC_SERVER, &IID_IRealTimeStylus_, (void **)&rts) == S_OK && rts,
+              "CoCreateInstance(RealTimeStylus)");
+        if (rts) {
+            typedef HRESULT (WINAPI *pGetStyl)(void *, IUnknown **);
+            typedef HRESULT (WINAPI *pGetCnt)(void *, LONG *);
+            typedef HRESULT (WINAPI *pGetEn)(void *, IUnknown **);
+            typedef HRESULT (WINAPI *pItem)(void *, LONG, IUnknown **);
+            IUnknown *curs = NULL;
+            CHECK(((pGetStyl)((Obj *)rts)->v[29])(rts, &curs) == S_OK && curs != NULL, "RealTimeStylus::GetStyluses");
+            if (curs) {
+                IUnknown *qi_ic = NULL;
+                CHECK(IUnknown_QueryInterface(curs, &IID_IInkCursors_, (void **)&qi_ic) == S_OK && qi_ic != NULL, "GetStyluses QI IID_IInkCursors");
+                if (qi_ic) IUnknown_Release(qi_ic);
+                LONG cnt = -1;
+                CHECK(((pGetCnt)((Obj *)curs)->v[7])(curs, &cnt) == S_OK && cnt == 0, "IInkCursors::get_Count (slot 7) == 0");
+                IUnknown *en = NULL;
+                CHECK(((pGetEn)((Obj *)curs)->v[8])(curs, &en) == S_OK && en != NULL, "IInkCursors::get__NewEnum (slot 8)");
+                if (en) IUnknown_Release(en);
+                IUnknown *it = (IUnknown *)(uintptr_t)0xDEAD;
+                CHECK(((pItem)((Obj *)curs)->v[9])(curs, 0, &it) == E_INVALIDARG && it == NULL, "IInkCursors::Item (slot 9) zeroes out");
+                IUnknown_Release(curs);
+            }
+            IUnknown_Release(rts);
+        }
     }
 
     /* 4f. dx8vb: ID3DX8 math/mesh/buffer/FVF + IDirectX8 factories */
@@ -821,6 +1273,40 @@ static void test_p4_com_classes(void)
         LONG fvf_out = 0;
         CHECK(((pDeclFromFVF)o->v[43])(d3dx, 0x112, decl) == S_OK && decl[0] == 0x20000000u, "DeclaratorFromFVF");
         CHECK(((pFVFFromDecl)o->v[44])(d3dx, decl, &fvf_out) == S_OK && fvf_out == 0x112, "FVFFromDeclarator round-trip");
+
+        /* Finding 10b: DeclaratorFromFVF into exact-sized buffer right before a PAGE_NOACCESS guard page */
+        {
+            BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (pg) {
+                DWORD oldp = 0;
+                VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp);
+                /* FVF = 0x12 needs exactly 4 DWORDs (STREAM, POS, NORMAL, END) = 16 bytes */
+                DWORD *edge_decl = (DWORD *)(pg + 4096 - 4 * sizeof(DWORD));
+                CHECK(((pDeclFromFVF)o->v[43])(d3dx, 0x12, edge_decl) == S_OK && edge_decl[3] == 0xFFFFFFFFu,
+                      "DeclaratorFromFVF succeeds at exact page-edge buffer");
+                VirtualFree(pg, 0, MEM_RELEASE);
+            }
+        }
+
+        /* Finding 10a: CreateCylinder/Sphere/Torus/Text zero *r and *adj on early E_INVALIDARG */
+        {
+            typedef HRESULT (WINAPI *pCyl)(void *, IUnknown *, float, float, float, LONG, LONG, IUnknown **, IUnknown **);
+            typedef HRESULT (WINAPI *pSph)(void *, IUnknown *, float, LONG, LONG, IUnknown **, IUnknown **);
+            typedef HRESULT (WINAPI *pTor)(void *, IUnknown *, float, float, LONG, LONG, IUnknown **, IUnknown **);
+            typedef HRESULT (WINAPI *pTxt)(void *, IUnknown *, LONG, BSTR, float, float, IUnknown **, IUnknown **, void *);
+            IUnknown *r = (IUnknown *)(uintptr_t)0xDEAD, *a = (IUnknown *)(uintptr_t)0xBEEF;
+            CHECK(((pCyl)o->v[64])(d3dx, NULL, -1.0f, 1.0f, 1.0f, 8, 1, &a, &r) == E_INVALIDARG && r == NULL && a == NULL,
+                  "CreateCylinder invalid zeroes *r/*adj");
+            r = (IUnknown *)(uintptr_t)0xDEAD; a = (IUnknown *)(uintptr_t)0xBEEF;
+            CHECK(((pSph)o->v[65])(d3dx, NULL, -1.0f, 8, 8, &a, &r) == E_INVALIDARG && r == NULL && a == NULL,
+                  "CreateSphere invalid zeroes *r/*adj");
+            r = (IUnknown *)(uintptr_t)0xDEAD; a = (IUnknown *)(uintptr_t)0xBEEF;
+            CHECK(((pTor)o->v[66])(d3dx, NULL, -1.0f, 1.0f, 8, 8, &a, &r) == E_INVALIDARG && r == NULL && a == NULL,
+                  "CreateTorus invalid zeroes *r/*adj");
+            r = (IUnknown *)(uintptr_t)0xDEAD; a = (IUnknown *)(uintptr_t)0xBEEF;
+            CHECK(((pTxt)o->v[68])(d3dx, NULL, 0, NULL, 0.0f, 1.0f, &r, &a, NULL) == E_INVALIDARG && r == NULL && a == NULL,
+                  "CreateText invalid zeroes *r/*adj");
+        }
 
         IUnknown *buf = NULL;
         CHECK(((pCreateBuf)o->v[45])(d3dx, 16, &buf) == S_OK && buf != NULL, "D3DX8::CreateBuffer");

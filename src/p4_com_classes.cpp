@@ -212,11 +212,14 @@ TT_GUID(IID_ISpEventSink_,             0xBE7A9CC9, 0x5F9E, 0x11D2, 0x96, 0x0F, 0
 TT_GUID(IID_ISpVoice_,                 0x6C44DF74, 0x72B9, 0x4992, 0xA1, 0xEC, 0xEF, 0x99, 0x6E, 0x04, 0x22, 0xD4);
 TT_GUID(IID_ISpProperties_,            0x5B4FB971, 0xB115, 0x4DE1, 0xAD, 0x97, 0xE4, 0x82, 0xE3, 0xBF, 0x6E, 0xE4);
 TT_GUID(IID_ISpRecognizer_,            0xC2B5F241, 0xDAA0, 0x4507, 0x9E, 0x16, 0x5A, 0x1E, 0xAA, 0x2B, 0x7A, 0x5C);
+TT_GUID(IID_ISpRecoContext_,           0xF740A62F, 0x7C15, 0x489E, 0x82, 0x34, 0x94, 0x0A, 0x33, 0xD9, 0x27, 0x2D);
 TT_GUID(IID_ISpeechBaseStream_,        0x6450336F, 0x7D49, 0x4CED, 0x80, 0x97, 0x49, 0xD6, 0xDE, 0xE3, 0x72, 0x94);
 TT_GUID(IID_ISpeechFileStream_,        0xAF67F125, 0xAB39, 0x4E93, 0xB4, 0xA2, 0xCC, 0x2E, 0x66, 0xE1, 0x82, 0xA7);
 TT_GUID(IID_ISpeechVoice_,             0x269316D8, 0x57BD, 0x11D2, 0x9E, 0xEE, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
+TT_GUID(IID_ISpeechDataKey_,           0xCE17C09B, 0x4EFA, 0x44D5, 0xA4, 0xC9, 0x59, 0xD9, 0x58, 0x5A, 0xB0, 0xCD);
 TT_GUID(IID_ISpeechObjectToken_,       0xC74A3ADC, 0xB727, 0x4500, 0xA8, 0x4A, 0xB5, 0x26, 0x72, 0x1C, 0x8B, 0x8C);
 TT_GUID(IID_ISpeechObjectTokens_,      0x9285B776, 0x2E7B, 0x4BC0, 0xB5, 0x3E, 0x58, 0x0E, 0xB6, 0xFA, 0x96, 0x7F);
+TT_GUID(IID_ISpeechObjectTokenCategory_,0xCA7EAC50, 0x2D01, 0x4145, 0x86, 0xD4, 0x5A, 0xE7, 0xD7, 0x0F, 0x44, 0x69);
 TT_GUID(IID_IEnumVARIANT_,             0x00020404, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ITypeInfo_,                0x00020401, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISpTTSEngineSite_,         0x9880499B, 0xCCE9, 0x11D2, 0xB5, 0x03, 0x00, 0xC0, 0x4F, 0x79, 0x73, 0x96);
@@ -225,6 +228,7 @@ TT_GUID(SPDFID_WaveFormatEx_,          0xC31ADBAE, 0x527F, 0x4FF5, 0xA2, 0x30, 0
 /* objsel, rtscom, msident, dsuiext, mmcndmgr, dx8vb */
 TT_GUID(IID_IDsObjectPicker_,          0x0C87E64E, 0x3B7A, 0x11D2, 0xB9, 0xE0, 0x00, 0xC0, 0x4F, 0xD8, 0xDB, 0xF7);
 TT_GUID(IID_IRealTimeStylus_,          0xA8BB5D22, 0x3144, 0x4A7B, 0x93, 0xCD, 0xF3, 0x4A, 0x16, 0xBE, 0x51, 0x3A);
+TT_GUID(IID_IInkCursors_,              0xA248C1AC, 0xC698, 0x4E06, 0x9E, 0x5C, 0xD5, 0x7F, 0x77, 0xC7, 0xE6, 0x47);
 TT_GUID(IID_IUserIdentity_,            0xA9AE6C8E, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
 TT_GUID(IID_IEnumUserIdentity_,        0xA9AE6C8F, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
 TT_GUID(IID_IUserIdentityManager_,     0xA9AE6C90, 0x1D1B, 0x11D2, 0xB2, 0x1A, 0x00, 0xC0, 0x4F, 0xA3, 0x57, 0xFA);
@@ -8718,13 +8722,16 @@ static HRESULT datainit_create_db_instance_ex(const GUID &clsidProvider, IUnknow
     }
     DWORD ok_cnt = 0;
     for (DWORD i = 0; i < cmq; i++) {
-        if (!mq[i].pIID || !tt_mem_readable(mq[i].pIID, sizeof(GUID))) {
+        const GUID *piid = mq[i].pIID;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) {
             mq[i].hr = E_INVALIDARG;
             continue;
         }
+        GUID iid_copy{};
+        memcpy(&iid_copy, piid, sizeof(iid_copy));
         IUnknown *itf = nullptr;
         HRESULT qhr;
-        { tt::AppCall app; qhr = unk->QueryInterface(*mq[i].pIID, reinterpret_cast<void **>(&itf)); }
+        { tt::AppCall app; qhr = unk->QueryInterface(iid_copy, reinterpret_cast<void **>(&itf)); }
         mq[i].pItf = (qhr >= 0) ? itf : nullptr;
         mq[i].hr = qhr;
         if (qhr >= 0) ok_cnt++;
@@ -12274,6 +12281,70 @@ struct IRealTimeStylus_ : IUnknown {
                                                     ULONG *pcPacketProperties, void **ppPacketProperties) = 0;
 };
 
+struct IInkCursors_ : IDispatch {
+    virtual HRESULT WINAPI get_Count(LONG *count) = 0;
+    virtual HRESULT WINAPI get__NewEnum(IUnknown **ppEnum) = 0;
+    virtual HRESULT WINAPI Item(LONG idx, IUnknown **cursor) = 0;
+};
+
+class EmptyInkCursorsObj final : public tt::Com<EmptyInkCursorsObj, IInkCursors_> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_IInkCursors_) {
+            AddRef(); *out = static_cast<IInkCursors_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return default_get_type_info(i, l, t); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = { { "Count", 1 }, { "_NewEnum", -4 }, { "Item", 0 } };
+        return dispatch_get_ids(kTbl, 3, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (res) tt_VariantInit(res);
+        if (id == 1 && (flags & DISPATCH_PROPERTYGET_)) {
+            if (res) { res->vt = VT_I4; res->lVal = 0; }
+            return S_OK;
+        }
+        if (id == -4 && (flags & DISPATCH_PROPERTYGET_)) {
+            IUnknown *en = nullptr;
+            HRESULT hr = get__NewEnum(&en);
+            if (hr >= 0) { if (res) { res->vt = VT_UNKNOWN; res->punkVal = en; } else en->Release(); }
+            return hr;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI get_Count(LONG *c) override
+    {
+        if (!c || !tt_mem_writable(c, sizeof(LONG))) return E_POINTER;
+        *c = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI get__NewEnum(IUnknown **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
+        *ppEnum = nullptr;
+        auto *en = new (std::nothrow) SimpleEnumVariantObj({});
+        if (!en) return E_OUTOFMEMORY;
+        *ppEnum = static_cast<IUnknown *>(en);
+        return S_OK;
+    }
+    HRESULT WINAPI Item(LONG, IUnknown **cursor) override
+    {
+        if (!cursor || !tt_mem_writable(cursor, sizeof(void *))) return E_POINTER;
+        *cursor = nullptr;
+        return E_INVALIDARG;
+    }
+};
+
 class RealTimeStylusObj final : public tt::Com<RealTimeStylusObj, IRealTimeStylus_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     BOOL enabled_ = FALSE;
@@ -12457,9 +12528,10 @@ public:
     HRESULT WINAPI GetStyluses(IUnknown **pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
-        auto *c = new (std::nothrow) WuEmptyCollectionObj();
-        if (!c) { *pp = nullptr; return E_OUTOFMEMORY; }
-        *pp = static_cast<IUnknown *>(c);
+        *pp = nullptr;
+        auto *c = new (std::nothrow) EmptyInkCursorsObj();
+        if (!c) return E_OUTOFMEMORY;
+        *pp = static_cast<IInkCursors_ *>(c);
         return S_OK;
     }
     HRESULT WINAPI GetStylusForId(DWORD, IUnknown **pp) override
@@ -14361,6 +14433,254 @@ public:
 static ISpObjectToken_ *sp_create_token_iface(const std::u16string &cat_id, const std::u16string &tok_id,
                                               bool synthetic_voice = false);
 
+struct ISpeechDataKey_ : IDispatch {
+    virtual HRESULT WINAPI SetBinaryValue(BSTR name, VARIANT value) = 0;
+    virtual HRESULT WINAPI GetBinaryValue(BSTR name, VARIANT *value) = 0;
+    virtual HRESULT WINAPI SetStringValue(BSTR name, BSTR value) = 0;
+    virtual HRESULT WINAPI GetStringValue(BSTR name, BSTR *value) = 0;
+    virtual HRESULT WINAPI SetLongValue(BSTR name, LONG value) = 0;
+    virtual HRESULT WINAPI GetLongValue(BSTR name, LONG *value) = 0;
+    virtual HRESULT WINAPI OpenKey(BSTR name, ISpeechDataKey_ **key) = 0;
+    virtual HRESULT WINAPI CreateKey(BSTR name, ISpeechDataKey_ **key) = 0;
+    virtual HRESULT WINAPI DeleteKey(BSTR name) = 0;
+    virtual HRESULT WINAPI DeleteValue(BSTR name) = 0;
+    virtual HRESULT WINAPI EnumKeys(LONG index, BSTR *name) = 0;
+    virtual HRESULT WINAPI EnumValues(LONG index, BSTR *value) = 0;
+};
+
+struct ISpeechObjectTokenCategory_ : IDispatch {
+    virtual HRESULT WINAPI get_Id(BSTR *id) = 0;
+    virtual HRESULT WINAPI put_Default(BSTR token) = 0;
+    virtual HRESULT WINAPI get_Default(BSTR *token) = 0;
+    virtual HRESULT WINAPI SetId(BSTR id, VARIANT_BOOL created) = 0;
+    virtual HRESULT WINAPI GetDataKey(LONG location, ISpeechDataKey_ **key) = 0;
+    virtual HRESULT WINAPI EnumerateTokens(BSTR required, BSTR optional, IUnknown **tokens) = 0;
+};
+
+class SpeechDataKeyObj final : public tt::Com<SpeechDataKeyObj, ISpeechDataKey_> {
+    ComBox<ISpDataKey_> inner_;
+public:
+    explicit SpeechDataKeyObj(ISpDataKey_ *dk)
+    {
+        if (dk) { { tt::AppCall app; dk->AddRef(); } inner_ = adopt_com(dk); }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == IID_IDispatch_ || *riid == IID_ISpeechDataKey_) {
+            AddRef(); *out = static_cast<ISpeechDataKey_ *>(this); return S_OK;
+        }
+        if (*riid == IID_ISpDataKey_ && inner_ && inner_->ptr) {
+            tt::AppCall app;
+            return inner_->ptr->QueryInterface(*riid, out);
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+    {
+        static const DispEntry kTbl[] = {
+            { "SetBinaryValue", 1 }, { "GetBinaryValue", 2 }, { "SetStringValue", 3 }, { "GetStringValue", 4 },
+            { "SetLongValue", 5 }, { "GetLongValue", 6 }, { "OpenKey", 7 }, { "CreateKey", 8 },
+            { "DeleteKey", 9 }, { "DeleteValue", 10 }, { "EnumKeys", 11 }, { "EnumValues", 12 },
+        };
+        return dispatch_get_ids(kTbl, 12, g, nm, n, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (res) tt_VariantInit(res);
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI SetBinaryValue(BSTR name, VARIANT value) override
+    {
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        VARIANT v{};
+        HRESULT hr = safe_copy_variant_ind(&value, &v);
+        if (hr < 0) return hr;
+        std::vector<BYTE> bytes;
+        if (v.vt == (VT_ARRAY | VT_UI1) && v.parray) {
+            using fn_b = HRESULT (WINAPI *)(void *, UINT, LONG *);
+            using fn_a = HRESULT (WINAPI *)(void *, void **);
+            using fn_u = HRESULT (WINAPI *)(void *);
+            auto lb_fn = lookup_fn<fn_b>("oleaut32", "SafeArrayGetLBound");
+            auto ub_fn = lookup_fn<fn_b>("oleaut32", "SafeArrayGetUBound");
+            auto ac_fn = lookup_fn<fn_a>("oleaut32", "SafeArrayAccessData");
+            auto ua_fn = lookup_fn<fn_u>("oleaut32", "SafeArrayUnaccessData");
+            LONG lb = 0, ub = -1;
+            if (!lb_fn || !ub_fn || !ac_fn || !ua_fn ||
+                lb_fn(v.parray, 1, &lb) < 0 || ub_fn(v.parray, 1, &ub) < 0) {
+                tt_VariantClear(&v); return E_INVALIDARG;
+            }
+            if (ub >= lb) {
+                size_t cnt = (size_t)(ub - lb) + 1u;
+                void *raw = nullptr;
+                if (ac_fn(v.parray, &raw) >= 0 && raw) {
+                    if (tt_mem_readable(raw, cnt)) bytes.assign((const BYTE *)raw, (const BYTE *)raw + cnt);
+                    ua_fn(v.parray);
+                }
+            }
+        } else if (v.vt != VT_EMPTY) {
+            tt_VariantClear(&v);
+            return E_INVALIDARG;
+        }
+        tt_VariantClear(&v);
+        tt::AppCall app;
+        return inner_->ptr->SetData(name, (ULONG)bytes.size(), bytes.empty() ? nullptr : bytes.data());
+    }
+    HRESULT WINAPI GetBinaryValue(BSTR name, VARIANT *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(value);
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        ULONG cb = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->GetData(name, &cb, nullptr); }
+        if (hr < 0) return hr;
+        std::vector<BYTE> buf(cb);
+        if (cb > 0) {
+            { tt::AppCall app; hr = inner_->ptr->GetData(name, &cb, buf.data()); }
+            if (hr < 0) return hr;
+        }
+        using fn_cv = void *(WINAPI *)(VARTYPE, LONG, ULONG);
+        using fn_a = HRESULT (WINAPI *)(void *, void **);
+        using fn_u = HRESULT (WINAPI *)(void *);
+        using fn_d = HRESULT (WINAPI *)(void *);
+        auto cv = lookup_fn<fn_cv>("oleaut32", "SafeArrayCreateVector");
+        auto ac = lookup_fn<fn_a>("oleaut32", "SafeArrayAccessData");
+        auto ua = lookup_fn<fn_u>("oleaut32", "SafeArrayUnaccessData");
+        auto ds = lookup_fn<fn_d>("oleaut32", "SafeArrayDestroy");
+        if (!cv || !ac || !ua || !ds) return E_FAIL;
+        void *sa = cv(VT_UI1, 0, cb);
+        if (!sa) return E_OUTOFMEMORY;
+        if (cb > 0) {
+            void *raw = nullptr;
+            if (ac(sa, &raw) < 0 || !raw) { ds(sa); return E_FAIL; }
+            memcpy(raw, buf.data(), cb);
+            ua(sa);
+        }
+        value->vt = VT_ARRAY | VT_UI1;
+        value->parray = static_cast<SAFEARRAY *>(sa);
+        return S_OK;
+    }
+    HRESULT WINAPI SetStringValue(BSTR name, BSTR value) override
+    {
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner_->ptr->SetStringValue(name, value);
+    }
+    HRESULT WINAPI GetStringValue(BSTR name, BSTR *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
+        *value = nullptr;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        WCHAR *w = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->GetStringValue(name, &w); }
+        if (hr < 0) return hr;
+        BSTR b = tt_SysAllocString(w);
+        tt_CoTaskMemFree(w);
+        if (!b) return E_OUTOFMEMORY;
+        *value = b;
+        return S_OK;
+    }
+    HRESULT WINAPI SetLongValue(BSTR name, LONG value) override
+    {
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner_->ptr->SetDWORD(name, (DWORD)value);
+    }
+    HRESULT WINAPI GetLongValue(BSTR name, LONG *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(LONG))) return E_POINTER;
+        *value = 0;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        DWORD dw = 0;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->GetDWORD(name, &dw); }
+        if (hr < 0) return hr;
+        *value = (LONG)dw;
+        return S_OK;
+    }
+    HRESULT WINAPI OpenKey(BSTR name, ISpeechDataKey_ **key) override
+    {
+        if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
+        *key = nullptr;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        ISpDataKey_ *sub = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->OpenKey(name, &sub); }
+        if (hr < 0 || !sub) return hr < 0 ? hr : E_FAIL;
+        auto *w = new (std::nothrow) SpeechDataKeyObj(sub);
+        { tt::AppCall app; sub->Release(); }
+        if (!w) return E_OUTOFMEMORY;
+        *key = static_cast<ISpeechDataKey_ *>(w);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateKey(BSTR name, ISpeechDataKey_ **key) override
+    {
+        if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
+        *key = nullptr;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        ISpDataKey_ *sub = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->CreateKey(name, &sub); }
+        if (hr < 0 || !sub) return hr < 0 ? hr : E_FAIL;
+        auto *w = new (std::nothrow) SpeechDataKeyObj(sub);
+        { tt::AppCall app; sub->Release(); }
+        if (!w) return E_OUTOFMEMORY;
+        *key = static_cast<ISpeechDataKey_ *>(w);
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteKey(BSTR name) override
+    {
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner_->ptr->DeleteKey(name);
+    }
+    HRESULT WINAPI DeleteValue(BSTR name) override
+    {
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        tt::AppCall app;
+        return inner_->ptr->DeleteValue(name);
+    }
+    HRESULT WINAPI EnumKeys(LONG index, BSTR *name) override
+    {
+        if (!name || !tt_mem_writable(name, sizeof(BSTR))) return E_POINTER;
+        *name = nullptr;
+        if (index < 0) return E_INVALIDARG;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        WCHAR *w = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->EnumKeys((ULONG)index, &w); }
+        if (hr < 0) return hr;
+        BSTR b = tt_SysAllocString(w);
+        tt_CoTaskMemFree(w);
+        if (!b) return E_OUTOFMEMORY;
+        *name = b;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumValues(LONG index, BSTR *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(BSTR))) return E_POINTER;
+        *value = nullptr;
+        if (index < 0) return E_INVALIDARG;
+        if (!inner_ || !inner_->ptr) return E_UNEXPECTED_;
+        WCHAR *w = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = inner_->ptr->EnumValues((ULONG)index, &w); }
+        if (hr < 0) return hr;
+        BSTR b = tt_SysAllocString(w);
+        tt_CoTaskMemFree(w);
+        if (!b) return E_OUTOFMEMORY;
+        *value = b;
+        return S_OK;
+    }
+};
+
 class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, ISpObjectTokenCategory_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     bool initialized_ = false;
@@ -14368,7 +14688,90 @@ class SpObjectTokenCategoryObj final : public tt::Com<SpObjectTokenCategoryObj, 
     std::u16string cat_id_;
     std::u16string def_tok_id_;
     SpDataKeyObj key_{};
-    P4NullDispatchTearOff<SpObjectTokenCategoryObj> disp_{ this };
+    class SpeechCatTearOff final : public ISpeechObjectTokenCategory_ {
+        SpObjectTokenCategoryObj *p_;
+    public:
+        explicit SpeechCatTearOff(SpObjectTokenCategoryObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG   WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG   WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return default_get_type_info_count(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **ti) override { return default_get_type_info(i, l, ti); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &g, WCHAR **nm, UINT n, LCID, DISPID *ids) override
+        {
+            static const DispEntry kTbl[] = {
+                { "Id", 1 }, { "Default", 2 }, { "SetId", 3 }, { "GetDataKey", 4 }, { "EnumerateTokens", 5 },
+            };
+            return dispatch_get_ids(kTbl, 5, g, nm, n, ids);
+        }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+        {
+            if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            if (res) tt_VariantInit(res);
+            if (id == 1 && (flags & DISPATCH_PROPERTYGET_)) {
+                BSTR b = nullptr; HRESULT hr = get_Id(&b);
+                if (hr >= 0) { if (res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); }
+                return hr;
+            }
+            if (id == 2 && (flags & DISPATCH_PROPERTYGET_)) {
+                BSTR b = nullptr; HRESULT hr = get_Default(&b);
+                if (hr >= 0) { if (res) { res->vt = VT_BSTR; res->bstrVal = b; } else tt_SysFreeString(b); }
+                return hr;
+            }
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        HRESULT WINAPI get_Id(BSTR *id) override
+        {
+            if (!id || !tt_mem_writable(id, sizeof(BSTR))) return E_POINTER;
+            *id = nullptr;
+            WCHAR *w = nullptr; HRESULT hr = p_->GetId(&w);
+            if (hr < 0) return hr;
+            BSTR b = tt_SysAllocString(w);
+            tt_CoTaskMemFree(w);
+            if (!b) return E_OUTOFMEMORY;
+            *id = b;
+            return S_OK;
+        }
+        HRESULT WINAPI put_Default(BSTR token) override { return p_->SetDefaultTokenId(token); }
+        HRESULT WINAPI get_Default(BSTR *token) override
+        {
+            if (!token || !tt_mem_writable(token, sizeof(BSTR))) return E_POINTER;
+            *token = nullptr;
+            WCHAR *w = nullptr; HRESULT hr = p_->GetDefaultTokenId(&w);
+            if (hr < 0) return hr;
+            BSTR b = tt_SysAllocString(w);
+            tt_CoTaskMemFree(w);
+            if (!b) return E_OUTOFMEMORY;
+            *token = b;
+            return S_OK;
+        }
+        HRESULT WINAPI SetId(BSTR id, VARIANT_BOOL created) override { return p_->SetId(id, created ? TRUE : FALSE); }
+        HRESULT WINAPI GetDataKey(LONG location, ISpeechDataKey_ **key) override
+        {
+            if (!key || !tt_mem_writable(key, sizeof(void *))) return E_POINTER;
+            *key = nullptr;
+            ISpDataKey_ *dk = nullptr;
+            HRESULT hr = p_->GetDataKey((DWORD)location, &dk);
+            if (hr < 0 || !dk) return hr < 0 ? hr : E_FAIL;
+            auto *w = new (std::nothrow) SpeechDataKeyObj(dk);
+            dk->Release();
+            if (!w) return E_OUTOFMEMORY;
+            *key = static_cast<ISpeechDataKey_ *>(w);
+            return S_OK;
+        }
+        HRESULT WINAPI EnumerateTokens(BSTR req, BSTR opt, IUnknown **tokens) override
+        {
+            if (!tokens || !tt_mem_writable(tokens, sizeof(void *))) return E_POINTER;
+            *tokens = nullptr;
+            IEnumSpObjectTokens_ *en = nullptr;
+            HRESULT hr = p_->EnumTokens(req, opt, &en);
+            if (hr < 0 || !en) return hr < 0 ? hr : E_FAIL;
+            hr = en->QueryInterface(IID_ISpeechObjectTokens_, (void **)tokens);
+            en->Release();
+            return hr;
+        }
+    };
+    SpeechCatTearOff disp_{ this };
 public:
     ~SpObjectTokenCategoryObj() { pthread_mutex_destroy(&mu_); }
 
@@ -14380,8 +14783,8 @@ public:
         if (*riid == IID_IUnknown || *riid == IID_ISpDataKey_ || *riid == IID_ISpObjectTokenCategory_) {
             AddRef(); *out = static_cast<ISpObjectTokenCategory_ *>(this); return S_OK;
         }
-        if (*riid == IID_IDispatch_) {
-            AddRef(); *out = static_cast<IDispatch *>(&disp_); return S_OK;
+        if (*riid == IID_IDispatch_ || *riid == IID_ISpeechObjectTokenCategory_) {
+            AddRef(); *out = static_cast<ISpeechObjectTokenCategory_ *>(&disp_); return S_OK;
         }
         return tt_com_qi_ftm(static_cast<ISpObjectTokenCategory_ *>(this), *riid, out);
     }
@@ -14640,8 +15043,10 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
         HRESULT WINAPI get_DataKey(IUnknown **k) override
         {
             if (!k || !tt_mem_writable(k, sizeof(void *))) return E_POINTER;
-            p_->AddRef();
-            *k = static_cast<IUnknown *>(static_cast<ISpDataKey_ *>(p_));
+            *k = nullptr;
+            auto *dk = new (std::nothrow) SpeechDataKeyObj(static_cast<ISpDataKey_ *>(p_));
+            if (!dk) return E_OUTOFMEMORY;
+            *k = static_cast<ISpeechDataKey_ *>(dk);
             return S_OK;
         }
         HRESULT WINAPI get_Category(IUnknown **c) override
@@ -14657,9 +15062,9 @@ class SpObjectTokenObj final : public tt::Com<SpObjectTokenObj, ISpObjectToken_>
             auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
             if (!cat) return E_OUTOFMEMORY;
             HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(cid.c_str()), FALSE);
-            if (hr < 0) { cat->Release(); return hr; }
-            *c = static_cast<IUnknown *>(cat);
-            return S_OK;
+            if (hr >= 0) hr = cat->QueryInterface(IID_ISpeechObjectTokenCategory_, (void **)c);
+            cat->Release();
+            return hr;
         }
         HRESULT WINAPI GetDescription(LONG locale, BSTR *desc) override
         {
@@ -17219,23 +17624,269 @@ public:
     HRESULT WINAPI DisplayUI(HANDLE, const WCHAR *, const WCHAR *, void *, ULONG) override { return SPERR_NOT_FOUND_; }
 };
 
-class SpRecoContextObj final : public tt::Com<SpRecoContextObj, IUnknown> {
+struct SPRECOCONTEXTSTATUS_ {
+    DWORD eInterference;
+    WCHAR szRequestTypeOfUI[255];
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+};
+static_assert(sizeof(SPRECOCONTEXTSTATUS_) == 524, "SPRECOCONTEXTSTATUS ABI size");
+
+struct ISpRecoContext_ : ISpEventSource_ {
+    virtual HRESULT WINAPI GetRecognizer(ISpRecognizer_ **recognizer) = 0;
+    virtual HRESULT WINAPI CreateGrammar(ULONGLONG grammar_id, IUnknown **grammar) = 0;
+    virtual HRESULT WINAPI GetStatus(SPRECOCONTEXTSTATUS_ *status) = 0;
+    virtual HRESULT WINAPI GetMaxAlternates(ULONG *alternates) = 0;
+    virtual HRESULT WINAPI SetMaxAlternates(ULONG alternates) = 0;
+    virtual HRESULT WINAPI SetAudioOptions(DWORD options, const GUID *format, const WAVEFORMATEX_ *wave) = 0;
+    virtual HRESULT WINAPI GetAudioOptions(DWORD *options, GUID *format, WAVEFORMATEX_ **wave) = 0;
+    virtual HRESULT WINAPI DeserializeResult(const void *serialized, IUnknown **result) = 0;
+    virtual HRESULT WINAPI Bookmark(DWORD options, ULONGLONG position, LPARAM event) = 0;
+    virtual HRESULT WINAPI SetAdaptationData(const WCHAR *data, ULONG count) = 0;
+    virtual HRESULT WINAPI Pause(DWORD reserved) = 0;
+    virtual HRESULT WINAPI Resume(DWORD reserved) = 0;
+    virtual HRESULT WINAPI SetVoice(ISpVoice_ *voice, BOOL changes) = 0;
+    virtual HRESULT WINAPI GetVoice(ISpVoice_ **voice) = 0;
+    virtual HRESULT WINAPI SetVoicePurgeEvent(ULONGLONG interest) = 0;
+    virtual HRESULT WINAPI GetVoicePurgeEvent(ULONGLONG *interest) = 0;
+    virtual HRESULT WINAPI SetContextState(DWORD state) = 0;
+    virtual HRESULT WINAPI GetContextState(DWORD *state) = 0;
+};
+
+class SpRecoContextObj final : public tt::Com<SpRecoContextObj, ISpRecoContext_> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ComBox<ISpRecognizer_> reco_;
+    ComBox<ISpVoice_> voice_;
+    HANDLE notify_ev_ = nullptr;
+    ULONGLONG interest_ = 0;
+    ULONGLONG queued_interest_ = 0;
+    ULONG max_alternates_ = 1;
+    DWORD audio_opts_ = 0;
+    GUID audio_fmt_{};
+    ULONGLONG voice_purge_ = 0;
+    DWORD ctx_state_ = 1; /* SPCS_ENABLED */
+    ULONG pause_cnt_ = 0;
 public:
     explicit SpRecoContextObj(ISpRecognizer_ *r)
     {
-        if (r) { r->AddRef(); reco_ = adopt_com(r); }
+        if (r) { { tt::AppCall app; r->AddRef(); } reco_ = adopt_com(r); }
+    }
+    ~SpRecoContextObj()
+    {
+        if (notify_ev_) {
+            using fn_ch = BOOL (WINAPI *)(HANDLE);
+            if (auto fn = lookup_fn<fn_ch>("kernel32", "CloseHandle")) fn(notify_ev_);
+        }
+        pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
         const GUID *riid = tt_refiid_ptr(iid);
         if (!probe_qi_args(riid, out, &hr)) return hr;
-        static constexpr GUID IID_ISpRecoContext_ = { 0xF740A62F, 0x7C15, 0x489E, { 0x82, 0x34, 0x94, 0x0A, 0x33, 0xD9, 0x27, 0x2D } };
-        if (*riid == IID_IUnknown || *riid == IID_ISpRecoContext_) {
-            AddRef(); *out = static_cast<IUnknown *>(this); return S_OK;
+        if (*riid == IID_IUnknown || *riid == IID_ISpNotifySource_ ||
+            *riid == IID_ISpEventSource_ || *riid == IID_ISpRecoContext_) {
+            AddRef(); *out = static_cast<ISpRecoContext_ *>(this); return S_OK;
         }
         return E_NOINTERFACE;
+    }
+    /* ISpNotifySource */
+    HRESULT WINAPI SetNotifySink(IUnknown *) override { return S_OK; }
+    HRESULT WINAPI SetNotifyWindowMessage(HANDLE, UINT, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyCallbackFunction(void *, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyCallbackInterface(IUnknown *, WPARAM, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetNotifyWin32Event() override
+    {
+        pthread_mutex_lock(&mu_);
+        if (!notify_ev_) {
+            using fn_ce = HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *);
+            if (auto fn = lookup_fn<fn_ce>("kernel32", "CreateEventW"))
+                notify_ev_ = fn(nullptr, TRUE, FALSE, nullptr);
+        }
+        HANDLE ev = notify_ev_;
+        pthread_mutex_unlock(&mu_);
+        return ev ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI WaitForNotifyEvent(DWORD ms) override
+    {
+        pthread_mutex_lock(&mu_);
+        HANDLE ev = notify_ev_;
+        pthread_mutex_unlock(&mu_);
+        if (!ev) return S_FALSE;
+        using fn_w = DWORD (WINAPI *)(HANDLE, DWORD);
+        auto fn = lookup_fn<fn_w>("kernel32", "WaitForSingleObject");
+        if (!fn) return S_FALSE;
+        DWORD r = fn(ev, ms);
+        return r == 0 ? S_OK : S_FALSE;
+    }
+    HANDLE WINAPI GetNotifyEventHandle() override
+    {
+        pthread_mutex_lock(&mu_);
+        HANDLE ev = notify_ev_;
+        pthread_mutex_unlock(&mu_);
+        return ev;
+    }
+    /* ISpEventSource */
+    HRESULT WINAPI SetInterest(ULONGLONG ev, ULONGLONG q) override
+    {
+        pthread_mutex_lock(&mu_); interest_ = ev; queued_interest_ = q; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetEvents(ULONG count, void *array, ULONG *fetched) override
+    {
+        if (fetched && !tt_mem_writable(fetched, sizeof(ULONG))) return E_POINTER;
+        if (fetched) *fetched = 0;
+        if (count > 0 && (!array || !tt_probe_write_array(array, count, TT_64 ? 32u : 24u))) return E_POINTER;
+        return S_FALSE;
+    }
+    HRESULT WINAPI GetInfo(SPEVENTSOURCEINFO_ *info) override
+    {
+        if (!info || !tt_mem_writable(info, sizeof(SPEVENTSOURCEINFO_))) return E_POINTER;
+        ULONGLONG ev = 0, q = 0;
+        pthread_mutex_lock(&mu_); ev = interest_; q = queued_interest_; pthread_mutex_unlock(&mu_);
+        info->ullEventInterest = ev;
+        info->ullQueuedInterest = q;
+        info->ulCount = 0;
+        return S_OK;
+    }
+    /* ISpRecoContext */
+    HRESULT WINAPI GetRecognizer(ISpRecognizer_ **recognizer) override
+    {
+        if (!recognizer || !tt_mem_writable(recognizer, sizeof(void *))) return E_POINTER;
+        *recognizer = nullptr;
+        ComBox<ISpRecognizer_> r;
+        pthread_mutex_lock(&mu_); r = reco_; pthread_mutex_unlock(&mu_);
+        if (!r || !r->ptr) return E_FAIL;
+        { tt::AppCall app; r->ptr->AddRef(); }
+        *recognizer = r->ptr;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateGrammar(ULONGLONG, IUnknown **grammar) override
+    {
+        if (!grammar || !tt_mem_writable(grammar, sizeof(void *))) return E_POINTER;
+        *grammar = nullptr;
+        return SPERR_NOT_FOUND_;
+    }
+    HRESULT WINAPI GetStatus(SPRECOCONTEXTSTATUS_ *status) override
+    {
+        if (!status || !tt_mem_writable(status, sizeof(SPRECOCONTEXTSTATUS_))) return E_POINTER;
+        memset(status, 0, sizeof(*status));
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxAlternates(ULONG *alternates) override
+    {
+        if (!alternates || !tt_mem_writable(alternates, sizeof(ULONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ULONG v = max_alternates_; pthread_mutex_unlock(&mu_);
+        *alternates = v;
+        return S_OK;
+    }
+    HRESULT WINAPI SetMaxAlternates(ULONG alternates) override
+    {
+        pthread_mutex_lock(&mu_); max_alternates_ = alternates; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetAudioOptions(DWORD options, const GUID *format, const WAVEFORMATEX_ *wave) override
+    {
+        if (options > 1u) return E_INVALIDARG;
+        GUID g{};
+        if (format) {
+            if (!tt_mem_readable(format, sizeof(GUID))) return E_POINTER;
+            memcpy(&g, format, sizeof(GUID));
+        }
+        if (wave && !tt_mem_readable(wave, sizeof(WAVEFORMATEX_))) return E_POINTER;
+        pthread_mutex_lock(&mu_);
+        audio_opts_ = options;
+        if (format) audio_fmt_ = g;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetAudioOptions(DWORD *options, GUID *format, WAVEFORMATEX_ **wave) override
+    {
+        if (options && !tt_mem_writable(options, sizeof(DWORD))) return E_POINTER;
+        if (format && !tt_mem_writable(format, sizeof(GUID))) return E_POINTER;
+        if (wave && !tt_mem_writable(wave, sizeof(WAVEFORMATEX_ *))) return E_POINTER;
+        if (wave) *wave = nullptr;
+        DWORD o = 0; GUID g{};
+        pthread_mutex_lock(&mu_); o = audio_opts_; g = audio_fmt_; pthread_mutex_unlock(&mu_);
+        if (options) *options = o;
+        if (format) memcpy(format, &g, sizeof(GUID));
+        return S_OK;
+    }
+    HRESULT WINAPI DeserializeResult(const void *serialized, IUnknown **result) override
+    {
+        if (!result || !tt_mem_writable(result, sizeof(void *))) return E_POINTER;
+        *result = nullptr;
+        if (!serialized || !tt_mem_readable(serialized, sizeof(ULONG))) return E_INVALIDARG;
+        return E_INVALIDARG;
+    }
+    HRESULT WINAPI Bookmark(DWORD, ULONGLONG, LPARAM) override { return S_OK; }
+    HRESULT WINAPI SetAdaptationData(const WCHAR *data, ULONG count) override
+    {
+        if (count > 0 && (!data || !tt_probe_read_array(data, count, sizeof(WCHAR)))) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI Pause(DWORD reserved) override
+    {
+        if (reserved != 0) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); pause_cnt_++; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Resume(DWORD reserved) override
+    {
+        if (reserved != 0) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); if (pause_cnt_ > 0) pause_cnt_--; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI SetVoice(ISpVoice_ *voice, BOOL) override
+    {
+        if (voice && !tt_probe_com_iface(voice, 3, true)) return E_POINTER;
+        ComBox<ISpVoice_> nv, ov;
+        if (voice) { { tt::AppCall app; voice->AddRef(); } nv = adopt_com(voice); }
+        pthread_mutex_lock(&mu_); ov = std::move(voice_); voice_ = std::move(nv); pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetVoice(ISpVoice_ **voice) override
+    {
+        if (!voice || !tt_mem_writable(voice, sizeof(void *))) return E_POINTER;
+        *voice = nullptr;
+        ComBox<ISpVoice_> v;
+        pthread_mutex_lock(&mu_); v = voice_; pthread_mutex_unlock(&mu_);
+        if (v && v->ptr) { { tt::AppCall app; v->ptr->AddRef(); } *voice = v->ptr; return S_OK; }
+        auto *nv = new (std::nothrow) SpVoiceObj();
+        if (!nv) return E_OUTOFMEMORY;
+        ComBox<ISpVoice_> box = adopt_com(static_cast<ISpVoice_ *>(nv));
+        pthread_mutex_lock(&mu_);
+        if (!voice_ || !voice_->ptr) voice_ = box;
+        v = voice_;
+        pthread_mutex_unlock(&mu_);
+        { tt::AppCall app; v->ptr->AddRef(); }
+        *voice = v->ptr;
+        return S_OK;
+    }
+    HRESULT WINAPI SetVoicePurgeEvent(ULONGLONG interest) override
+    {
+        pthread_mutex_lock(&mu_); voice_purge_ = interest; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetVoicePurgeEvent(ULONGLONG *interest) override
+    {
+        if (!interest || !tt_mem_writable(interest, sizeof(ULONGLONG))) return E_POINTER;
+        pthread_mutex_lock(&mu_); ULONGLONG v = voice_purge_; pthread_mutex_unlock(&mu_);
+        *interest = v;
+        return S_OK;
+    }
+    HRESULT WINAPI SetContextState(DWORD state) override
+    {
+        if (state > 1u) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_); ctx_state_ = state; pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetContextState(DWORD *state) override
+    {
+        if (!state || !tt_mem_writable(state, sizeof(DWORD))) return E_POINTER;
+        pthread_mutex_lock(&mu_); DWORD v = ctx_state_; pthread_mutex_unlock(&mu_);
+        *state = v;
+        return S_OK;
     }
 };
 
@@ -18019,7 +18670,6 @@ public:
     }
     HRESULT WINAPI DeclaratorFromFVF(LONG fvf, void *decl) override
     {
-        if (!decl || !tt_mem_writable(decl, 64 * sizeof(DWORD))) return E_INVALIDARG;
         DWORD out[64] = {};
         size_t k = 0;
         out[k++] = 0x20000000u; /* D3DVSD_STREAM(0) */
@@ -18031,6 +18681,7 @@ public:
         DWORD tc = (u & 0x0F00u) >> 8;
         for (DWORD i = 0; i < tc && i < 8 && k < 62; i++) out[k++] = 0x40010007u + i;
         out[k++] = 0xFFFFFFFFu; /* D3DVSD_END() */
+        if (!decl || !tt_mem_writable(decl, k * sizeof(DWORD))) return E_INVALIDARG;
         memcpy(decl, out, k * sizeof(DWORD));
         return S_OK;
     }
@@ -18325,6 +18976,9 @@ public:
     }
     HRESULT WINAPI CreateCylinder(IUnknown *dev, float r1, float r2, float len, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
     {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
         if (r1 < 0.0f || r2 < 0.0f || !(len > 0.0f) || slices < 3 || stacks < 1) return E_INVALIDARG;
         float rad = r1 > r2 ? r1 : r2;
         if (!(rad > 0.0f)) rad = 0.5f;
@@ -18332,11 +18986,17 @@ public:
     }
     HRESULT WINAPI CreateSphere(IUnknown *dev, float radius, LONG slices, LONG stacks, IUnknown **adj, IUnknown **r) override
     {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
         if (!(radius > 0.0f) || slices < 2 || stacks < 2) return E_INVALIDARG;
         return CreateBox(dev, radius * 2.0f, radius * 2.0f, radius * 2.0f, adj, r);
     }
     HRESULT WINAPI CreateTorus(IUnknown *dev, float inner, float outer, LONG sides, LONG rings, IUnknown **adj, IUnknown **r) override
     {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
         if (inner < 0.0f || !(outer > 0.0f) || sides < 3 || rings < 3) return E_INVALIDARG;
         float span = (outer + inner) * 2.0f;
         return CreateBox(dev, span, span, inner > 0.0f ? inner * 2.0f : 1.0f, adj, r);
@@ -18344,6 +19004,9 @@ public:
     HRESULT WINAPI CreateTeapot(IUnknown *dev, IUnknown **adj, IUnknown **r) override { return CreateBox(dev, 2.0f, 1.5f, 2.0f, adj, r); }
     HRESULT WINAPI CreateText(IUnknown *dev, LONG, BSTR text, float, float extr, IUnknown **r, IUnknown **adj, void *) override
     {
+        if (!r || !tt_mem_writable(r, sizeof(void *))) return E_POINTER;
+        *r = nullptr;
+        if (adj && tt_mem_writable(adj, sizeof(void *))) *adj = nullptr;
         std::u16string s;
         if (!safe_read_wstr(text, &s, false)) return E_INVALIDARG;
         return CreateBox(dev, (float)(s.size() ? s.size() : 1), 1.0f, extr > 0.0f ? extr : 0.1f, adj, r);
