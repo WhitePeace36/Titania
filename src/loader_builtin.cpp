@@ -721,6 +721,8 @@ const char *tt_loader::builtin_group(const char *lname /* lowercase, no .dll */,
     if (!strcmp(lname, "hrtfapo")) return "hrtfapo";   /* src/xaudio2.cpp, src/xaudio2_hrtf.cpp */
     if (!strcmp(lname, "dstorage")) return "dstorage";
     if (!strcmp(lname, "dstoragecore")) return "dstoragecore";
+    if (!strcmp(lname, "nvcuda")) return "nvcuda";
+    if (!strcmp(lname, "directml")) return "directml";
     for (const auto &b : builtins) if (!strcmp(lname, b.name)) return b.group;
     return NULL;
 }

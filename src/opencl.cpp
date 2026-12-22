@@ -864,62 +864,56 @@ static uintptr_t alloc_cb_id_locked(void)
 
 static uintptr_t register_oneshot_cb(void *guest_fn, void *guest_user)
 {
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_oneshot_cbs.emplace(id, CallbackRecord{ guest_fn, guest_user });
-    pthread_mutex_unlock(&cl_cb_lock);
     return id;
 }
 
 static void cancel_oneshot_cb(uintptr_t id)
 {
     if (!id) return;
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     cl_oneshot_cbs.erase(id);
-    pthread_mutex_unlock(&cl_cb_lock);
 }
 
 static bool take_oneshot_cb(uintptr_t id, CallbackRecord *out)
 {
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     auto it = cl_oneshot_cbs.find(id);
-    if (it == cl_oneshot_cbs.end()) {
-        pthread_mutex_unlock(&cl_cb_lock);
-        return false;
-    }
+    if (it == cl_oneshot_cbs.end()) return false;
     *out = it->second;
     cl_oneshot_cbs.erase(it);
-    pthread_mutex_unlock(&cl_cb_lock);
     return true;
 }
 
 static uintptr_t register_ctx_notify_cb(win_cl_context_notify_fn fn, void *user)
 {
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     uintptr_t id = alloc_cb_id_locked();
     if (id) cl_ctx_notify_cbs.emplace(id, CallbackRecord{ (void *)fn, user });
-    pthread_mutex_unlock(&cl_cb_lock);
     return id;
 }
 
 static void unregister_ctx_notify_cb(uintptr_t id)
 {
     if (!id) return;
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     cl_ctx_notify_cbs.erase(id);
-    pthread_mutex_unlock(&cl_cb_lock);
 }
 
 static void host_ctx_notify_tramp(const char *errinfo, const void *private_info, size_t cb, void *user_data)
 {
     uintptr_t id = (uintptr_t)user_data;
     CallbackRecord rec = { nullptr, nullptr };
-    pthread_mutex_lock(&cl_cb_lock);
-    auto it = cl_ctx_notify_cbs.find(id);
-    if (it != cl_ctx_notify_cbs.end()) rec = it->second;
-    pthread_mutex_unlock(&cl_cb_lock);
-    if (rec.guest_fn) {
+    {
+        tt::ScopedLock lk(cl_cb_lock);
+        auto it = cl_ctx_notify_cbs.find(id);
+        if (it != cl_ctx_notify_cbs.end()) rec = it->second;
+    }
+    if (rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_context_notify_fn)rec.guest_fn)(errinfo, private_info, cb, rec.guest_user);
     }
 }
@@ -928,9 +922,8 @@ static void host_ctx_notify_cleanup_tramp(cl_context ctx, void *user_data)
 {
     (void)ctx;
     uintptr_t id = (uintptr_t)user_data;
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     cl_ctx_notify_cbs.erase(id);
-    pthread_mutex_unlock(&cl_cb_lock);
 }
 
 static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
@@ -945,19 +938,19 @@ static void attach_ctx_notify_track(cl_context ctx, uintptr_t notify_id)
      * Note: external refcount drops to 0 when the guest releases its last handle (even if
      * internal driver objects still hold refs), safely dropping any late reports without UAF.
      * Erase any stale record for a reused context address before overwriting. */
-    pthread_mutex_lock(&cl_cb_lock);
+    tt::ScopedLock lk(cl_cb_lock);
     auto old_it = cl_ctx_tracks.find(ctx);
     if (old_it != cl_ctx_tracks.end())
         cl_ctx_notify_cbs.erase(old_it->second.notify_id);
     cl_ctx_tracks[ctx] = ContextNotifyTrack{ notify_id, 1 };
-    pthread_mutex_unlock(&cl_cb_lock);
 }
 
 static void host_program_notify_tramp(cl_program program, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_program_notify_fn)rec.guest_fn)(program, rec.guest_user);
     }
 }
@@ -965,8 +958,9 @@ static void host_program_notify_tramp(cl_program program, void *user_data)
 static void host_mem_dtor_tramp(cl_mem memobj, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_mem_dtor_fn)rec.guest_fn)(memobj, rec.guest_user);
     }
 }
@@ -974,8 +968,9 @@ static void host_mem_dtor_tramp(cl_mem memobj, void *user_data)
 static void host_event_cb_tramp(cl_event event, cl_int status, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_event_cb_fn)rec.guest_fn)(event, status, rec.guest_user);
     }
 }
@@ -983,8 +978,9 @@ static void host_event_cb_tramp(cl_event event, cl_int status, void *user_data)
 static void host_ctx_dtor_tramp(cl_context ctx, void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_ctx_dtor_fn)rec.guest_fn)(ctx, rec.guest_user);
     }
 }
@@ -992,8 +988,9 @@ static void host_ctx_dtor_tramp(cl_context ctx, void *user_data)
 static void host_svm_free_tramp(cl_command_queue queue, cl_uint num_svm_pointers, void *svm_pointers[], void *user_data)
 {
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)user_data, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_svm_free_fn)rec.guest_fn)(queue, num_svm_pointers, svm_pointers, rec.guest_user);
     }
 }
@@ -1010,9 +1007,10 @@ static void host_native_kernel_tramp(void *wrapped_args)
     NativeKernelHeader hdr = {};
     memcpy(&hdr, wrapped_args, sizeof(hdr));
     CallbackRecord rec = {};
-    if (take_oneshot_cb((uintptr_t)hdr.cb_id, &rec) && rec.guest_fn) {
+    if (take_oneshot_cb((uintptr_t)hdr.cb_id, &rec) && rec.guest_fn && tt_mem_readable(rec.guest_fn, 1)) {
         void *user_args = hdr.orig_cb_args ? ((uint8_t *)wrapped_args + sizeof(NativeKernelHeader)) : nullptr;
         tt_ensure_thread();
+        tt::AppCall app;
         ((win_cl_native_kernel_fn)rec.guest_fn)(user_args);
     }
 }
@@ -1044,7 +1042,7 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     cl_uint n = 0;
     std::vector<cl_platform_id> tmp;
     if (platforms) tmp.resize(num_entries, nullptr);
-    cl_int r = host_clGetPlatformIDs(num_entries, platforms ? tmp.data() : nullptr, num_platforms ? &n : nullptr);
+    cl_int r = host_clGetPlatformIDs(num_entries, platforms ? tmp.data() : nullptr, &n);
     if (r == CL_PLATFORM_NOT_FOUND_KHR) {
         if (num_platforms) {
             cl_uint zero = 0;
@@ -1054,8 +1052,9 @@ static WINAPI cl_int tt_clGetPlatformIDs(cl_uint num_entries, cl_platform_id *pl
     }
     if (r == CL_SUCCESS) {
         if (num_platforms) memcpy(num_platforms, &n, sizeof(n));
-        if (platforms && num_entries > 0)
-            memcpy(platforms, tmp.data(), (size_t)num_entries * sizeof(cl_platform_id));
+        cl_uint copy_n = n < num_entries ? n : num_entries;
+        if (platforms && copy_n > 0)
+            memcpy(platforms, tmp.data(), (size_t)copy_n * sizeof(cl_platform_id));
     }
     return r;
 }
@@ -1120,11 +1119,12 @@ static WINAPI cl_int tt_clGetDeviceIDs(cl_platform_id platform, cl_device_type d
     std::vector<cl_device_id> tmp;
     if (devices) tmp.resize(num_entries, nullptr);
     cl_int r = host_clGetDeviceIDs(platform, device_type, num_entries,
-                                   devices ? tmp.data() : nullptr, num_devices ? &n : nullptr);
+                                   devices ? tmp.data() : nullptr, &n);
     if (r == CL_SUCCESS) {
         if (num_devices) memcpy(num_devices, &n, sizeof(n));
-        if (devices && num_entries > 0)
-            memcpy(devices, tmp.data(), (size_t)num_entries * sizeof(cl_device_id));
+        cl_uint copy_n = n < num_entries ? n : num_entries;
+        if (devices && copy_n > 0)
+            memcpy(devices, tmp.data(), (size_t)copy_n * sizeof(cl_device_id));
     }
     return r;
 }
@@ -1344,10 +1344,9 @@ static WINAPI cl_int tt_clRetainContext(cl_context context)
     if (!host_clRetainContext || !valid_cl_obj(context)) return CL_INVALID_CONTEXT;
     cl_int r = host_clRetainContext(context);
     if (r == CL_SUCCESS) {
-        pthread_mutex_lock(&cl_cb_lock);
+        tt::ScopedLock lk(cl_cb_lock);
         auto it = cl_ctx_tracks.find(context);
         if (it != cl_ctx_tracks.end()) it->second.ext_refs++;
-        pthread_mutex_unlock(&cl_cb_lock);
     }
     return r;
 }
@@ -1359,14 +1358,15 @@ static WINAPI cl_int tt_clReleaseContext(cl_context context)
     /* Snapshot tracked notify_id BEFORE releasing so a reused context pointer
      * from another thread's clCreateContext cannot trigger an ABA mismatch. */
     uintptr_t snapped_id = 0;
-    pthread_mutex_lock(&cl_cb_lock);
-    auto pre = cl_ctx_tracks.find(context);
-    if (pre != cl_ctx_tracks.end()) snapped_id = pre->second.notify_id;
-    pthread_mutex_unlock(&cl_cb_lock);
+    {
+        tt::ScopedLock lk(cl_cb_lock);
+        auto pre = cl_ctx_tracks.find(context);
+        if (pre != cl_ctx_tracks.end()) snapped_id = pre->second.notify_id;
+    }
 
     cl_int r = host_clReleaseContext(context);
     if (r == CL_SUCCESS && snapped_id) {
-        pthread_mutex_lock(&cl_cb_lock);
+        tt::ScopedLock lk(cl_cb_lock);
         auto it = cl_ctx_tracks.find(context);
         if (it != cl_ctx_tracks.end() && it->second.notify_id == snapped_id) {
             if (it->second.ext_refs > 0) it->second.ext_refs--;
@@ -1375,7 +1375,6 @@ static WINAPI cl_int tt_clReleaseContext(cl_context context)
                 cl_ctx_tracks.erase(it);
             }
         }
-        pthread_mutex_unlock(&cl_cb_lock);
     }
     return r;
 }

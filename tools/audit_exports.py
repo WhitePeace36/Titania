@@ -61,6 +61,8 @@ EXTRA_BUILTINS = {
     "hrtfapo": "hrtfapo",
     "dstorage": "dstorage",
     "dstoragecore": "dstoragecore",
+    "nvcuda": "nvcuda",
+    "directml": "directml",
 }
 
 SPEC_LINE_RE = re.compile(r"^\s*(?:\d+|@)\s+(\S+)\s+(.*)$")

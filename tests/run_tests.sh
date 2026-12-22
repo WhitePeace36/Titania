@@ -3385,6 +3385,7 @@ run "test_p6d_mods_locale_1440 (Phase 6 Wave 6D: native-before-builtin DLL proxy
   env -u TITANIA_UI_LANGUAGE -u TITANIA_ACP $E TITANIA_LOCALE=en-US TITANIA_CODEPAGE=-4294966364 ../titania test_p6d_mods_locale_1440.exe --locale cpbad 2>/dev/null &&
   echo "TEST_P6D_MODS_LOCALE_1440 OK"
 '
+run "test_p7a_gpu_compute_1440 (Phase 7.1A: OpenCL.dll callback/ABI, nvcuda.dll CUDA passthrough, DirectML.dll COM & CPU compute)" "TEST_P7A_GPU_COMPUTE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7a_gpu_compute_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

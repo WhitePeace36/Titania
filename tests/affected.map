@@ -227,7 +227,7 @@ src/licensing.cpp       ^(licensing|export_parity)\b
 src/apphelp.cpp         ^(licensing|export_parity|builtin)\b
 src/dssenh.cpp          ^(dssenh|export_parity|builtin)\b
 tests/dssenh.c          ^dssenh\b
-src/opencl.cpp          ^(licensing|export_parity|builtin)\b
+src/opencl.cpp          ^(licensing|export_parity|builtin|test_p7a_gpu_compute_1440)\b
 src/fusion.cpp          ^fusion
 src/wintrust_cat.cpp    ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|builtin|apiset_parity_447)
 src/crypt_sip.cpp       ^(Authenticode|wintrust_cryptnet|crypt32|export_parity|mssip32_lru_521)
@@ -8536,3 +8536,6 @@ src/gdi_text.cpp               ^test_p6d_mods_locale_1440\b
 src/dwrite.cpp                 ^test_p6d_mods_locale_1440\b
 tests/test_p6d_mods_locale_1440.c ^test_p6d_mods_locale_1440\b
 tests/p6d_version_proxy_dll.c  ^test_p6d_mods_locale_1440\b
+src/nvcuda.cpp                 ^test_p7a_gpu_compute_1440\b
+src/directml.cpp               ^test_p7a_gpu_compute_1440\b
+tests/test_p7a_gpu_compute_1440.c ^test_p7a_gpu_compute_1440\b

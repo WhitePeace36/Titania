@@ -1,0 +1,1969 @@
+/*
+ * DirectML fallback-builtin implementation (DirectML.dll)
+ *
+ * Implements the Win11 DirectML COM surface:
+ *   - DMLCreateDevice, DMLCreateDevice1, DMLCreateDeviceFromD3D12CommandQueue
+ *   - IDMLObject, IDMLDevice, IDMLDevice1, IDMLDebugDevice
+ *   - IDMLDeviceChild, IDMLPageable, IDMLOperator, IDMLDispatchable
+ *   - IDMLCompiledOperator, IDMLOperatorInitializer, IDMLBindingTable, IDMLCommandRecorder
+ *   - CheckFeatureSupport (TENSOR_DATA_TYPE_SUPPORT, FEATURE_LEVELS)
+ *   - CPU compute execution for core ML operators (Identity/ScaleBias,
+ *     ElementWise Add/Sub/Mul/Div/Clip, Activation Relu/Sigmoid/Tanh/Linear/LeakyRelu/Identity,
+ *     Gemm, Reduce, Cast, ValueScale2D) on CPU-mappable D3D12 buffer bindings.
+ *
+ * Native game-shipped DirectML.dll takes precedence (fallback builtin in loader_builtin.cpp).
+ * All guest COM invocations happen off-lock under tt::AppCall; all guest pointers are probed.
+ */
+#include "titania.h"
+#include "com.h"
+#include "util/com_box.h"
+#include "util/guest_probe.h"
+#include "util/live_com.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <new>
+#include <stdint.h>
+#include <string.h>
+#include <string>
+#include <vector>
+
+namespace tt_dml {
+
+using UINT32 = uint32_t;
+using INT32  = int32_t;
+using UINT16 = uint16_t;
+using INT16  = int16_t;
+using UINT8  = uint8_t;
+using INT8   = int8_t;
+using UINT64 = uint64_t;
+using INT64  = int64_t;
+
+/* ---- HRESULTs & Constants ---- */
+
+constexpr HRESULT DXGI_ERROR_NOT_FOUND_    = (HRESULT)0x887A0002u;
+constexpr HRESULT DXGI_ERROR_MORE_DATA_    = (HRESULT)0x887A0003u;
+constexpr HRESULT DXGI_ERROR_UNSUPPORTED_  = (HRESULT)0x887A0004u;
+
+constexpr UINT32 DML_CREATE_DEVICE_FLAG_DEBUG = 0x1u;
+
+constexpr UINT32 DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT = 0;
+constexpr UINT32 DML_FEATURE_FEATURE_LEVELS           = 1;
+
+constexpr UINT32 DML_FEATURE_LEVEL_1_0 = 0x1000u;
+constexpr UINT32 DML_FEATURE_LEVEL_2_0 = 0x2000u;
+constexpr UINT32 DML_FEATURE_LEVEL_2_1 = 0x2100u;
+constexpr UINT32 DML_FEATURE_LEVEL_3_0 = 0x3000u;
+constexpr UINT32 DML_FEATURE_LEVEL_3_1 = 0x3100u;
+constexpr UINT32 DML_FEATURE_LEVEL_4_0 = 0x4000u;
+constexpr UINT32 DML_FEATURE_LEVEL_4_1 = 0x4100u;
+constexpr UINT32 DML_FEATURE_LEVEL_5_0 = 0x5000u;
+constexpr UINT32 DML_FEATURE_LEVEL_5_1 = 0x5100u;
+constexpr UINT32 DML_FEATURE_LEVEL_5_2 = 0x5200u;
+constexpr UINT32 DML_FEATURE_LEVEL_6_0 = 0x6000u;
+constexpr UINT32 DML_MAX_FEATURE_LEVEL = DML_FEATURE_LEVEL_6_0;
+
+constexpr UINT32 DML_TENSOR_DATA_TYPE_UNKNOWN = 0;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_FLOAT32 = 1;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_FLOAT16 = 2;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_UINT32  = 3;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_UINT16  = 4;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_UINT8   = 5;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_INT32   = 6;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_INT16   = 7;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_INT8    = 8;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_FLOAT64 = 9;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_UINT64  = 10;
+constexpr UINT32 DML_TENSOR_DATA_TYPE_INT64   = 11;
+
+constexpr UINT32 DML_TENSOR_TYPE_BUFFER = 1;
+
+constexpr UINT32 DML_BINDING_TYPE_NONE         = 0;
+constexpr UINT32 DML_BINDING_TYPE_BUFFER       = 1;
+constexpr UINT32 DML_BINDING_TYPE_BUFFER_ARRAY = 2;
+
+constexpr UINT32 DML_EXECUTION_FLAG_ALLOW_HALF_PRECISION_COMPUTATION = 0x1u;
+constexpr UINT32 DML_EXECUTION_FLAG_DISABLE_META_COMMANDS            = 0x2u;
+constexpr UINT32 DML_EXECUTION_FLAG_DESCRIPTORS_VOLATILE             = 0x4u;
+constexpr UINT32 DML_EXECUTION_FLAG_VALID_MASK                       = 0x7u;
+
+/* DirectML 1.0+ DML_OPERATOR_TYPE enum values */
+constexpr UINT32 DML_OP_ELEMENT_WISE_IDENTITY = 1;
+constexpr UINT32 DML_OP_ELEMENT_WISE_ABS      = 2;
+constexpr UINT32 DML_OP_ELEMENT_WISE_ADD      = 4;
+constexpr UINT32 DML_OP_ELEMENT_WISE_CLIP     = 8;
+constexpr UINT32 DML_OP_ELEMENT_WISE_DIVIDE   = 10;
+constexpr UINT32 DML_OP_ELEMENT_WISE_MAX      = 21;
+constexpr UINT32 DML_OP_ELEMENT_WISE_MIN      = 23;
+constexpr UINT32 DML_OP_ELEMENT_WISE_MULTIPLY = 24;
+constexpr UINT32 DML_OP_ELEMENT_WISE_SUBTRACT = 30;
+constexpr UINT32 DML_OP_ACTIVATION_IDENTITY   = 38;
+constexpr UINT32 DML_OP_ACTIVATION_LEAKY_RELU = 39;
+constexpr UINT32 DML_OP_ACTIVATION_LINEAR     = 40;
+constexpr UINT32 DML_OP_ACTIVATION_RELU       = 44;
+constexpr UINT32 DML_OP_ACTIVATION_SIGMOID    = 47;
+constexpr UINT32 DML_OP_ACTIVATION_TANH       = 51;
+constexpr UINT32 DML_OP_GEMM                  = 54;
+constexpr UINT32 DML_OP_REDUCE                = 55;
+constexpr UINT32 DML_OP_CAST                  = 61;
+constexpr UINT32 DML_OP_VALUE_SCALE_2D        = 65;
+
+/* DML_REDUCE_FUNCTION */
+constexpr UINT32 DML_REDUCE_ARGMAX     = 0;
+constexpr UINT32 DML_REDUCE_ARGMIN     = 1;
+constexpr UINT32 DML_REDUCE_AVERAGE    = 2;
+constexpr UINT32 DML_REDUCE_L1         = 3;
+constexpr UINT32 DML_REDUCE_L2         = 4;
+constexpr UINT32 DML_REDUCE_MAX        = 7;
+constexpr UINT32 DML_REDUCE_MIN        = 8;
+constexpr UINT32 DML_REDUCE_MULTIPLY   = 9;
+constexpr UINT32 DML_REDUCE_SUM        = 10;
+constexpr UINT32 DML_REDUCE_SUM_SQUARE = 11;
+
+constexpr UINT32 DML_MATRIX_TRANSFORM_NONE      = 0;
+constexpr UINT32 DML_MATRIX_TRANSFORM_TRANSPOSE = 1;
+
+/* ---- Official Microsoft DirectML & D3D12 SDK GUIDs ---- */
+
+TT_GUID(IID_IDMLObject,
+        0xc8263aac, 0x9e0c, 0x4a2d, 0x9b, 0x8e, 0x00, 0x75, 0x21, 0xa3, 0x31, 0x7c);
+TT_GUID(IID_IDMLDevice,
+        0x6dbd6437, 0x96fd, 0x423f, 0xa9, 0x8c, 0xae, 0x5e, 0x7c, 0x2a, 0x57, 0x3f);
+TT_GUID(IID_IDMLDevice1,
+        0xa0884f9a, 0xd2be, 0x4355, 0xaa, 0x5d, 0x59, 0x01, 0x28, 0x1a, 0xd1, 0xd2);
+TT_GUID(IID_IDMLDeviceChild,
+        0x27e82bd2, 0xa1ef, 0x4a99, 0x90, 0x75, 0xc5, 0x66, 0xe2, 0x89, 0x90, 0x38);
+TT_GUID(IID_IDMLPageable,
+        0xb1ab0825, 0x4542, 0x4a4b, 0x86, 0x17, 0x6d, 0xde, 0x6e, 0x8f, 0x62, 0x01);
+TT_GUID(IID_IDMLOperator,
+        0x26caae7a, 0x3081, 0x4633, 0x95, 0x81, 0x22, 0x6f, 0xbe, 0x57, 0x69, 0x4d);
+TT_GUID(IID_IDMLDispatchable,
+        0xdcb821a8, 0x1039, 0x441e, 0x9f, 0x1c, 0xb1, 0x75, 0x9c, 0x2f, 0x3c, 0xec);
+TT_GUID(IID_IDMLCompiledOperator,
+        0x6b15e56a, 0xbf5c, 0x4902, 0x92, 0xd8, 0xda, 0x3a, 0x65, 0x0a, 0xfe, 0xa4);
+TT_GUID(IID_IDMLOperatorInitializer,
+        0x427c1113, 0x435c, 0x469c, 0x86, 0x76, 0x4d, 0x5d, 0xd0, 0x72, 0xf8, 0x13);
+TT_GUID(IID_IDMLBindingTable,
+        0x29c687dc, 0xde74, 0x4e3b, 0xab, 0x00, 0x11, 0x68, 0xf2, 0xfc, 0x3c, 0xfc);
+TT_GUID(IID_IDMLCommandRecorder,
+        0xe6857a76, 0x2e3e, 0x4fdd, 0xbf, 0xf4, 0x5d, 0x2b, 0xa1, 0x0f, 0xb4, 0x53);
+TT_GUID(IID_IDMLDebugDevice,
+        0x7d6f3ac9, 0x394a, 0x4ac3, 0x92, 0xa7, 0x39, 0x0c, 0xc5, 0x7a, 0x82, 0x17);
+
+TT_GUID(IID_ID3D12Device,
+        0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7);
+
+/* ---- ABI Structs (Windows 8-byte 64-bit alignment pinned on x64 & i386) ---- */
+
+struct DML_FEATURE_QUERY_TENSOR_DATA_TYPE_SUPPORT {
+    UINT32 DataType;
+};
+static_assert(sizeof(DML_FEATURE_QUERY_TENSOR_DATA_TYPE_SUPPORT) == 4);
+
+struct DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT {
+    BOOL IsSupported;
+};
+static_assert(sizeof(DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT) == 4);
+
+struct DML_FEATURE_QUERY_FEATURE_LEVELS {
+    UINT32        RequestedFeatureLevelCount;
+    const UINT32 *RequestedFeatureLevels;
+};
+static_assert(sizeof(DML_FEATURE_QUERY_FEATURE_LEVELS) == (TT_64 ? 16 : 8));
+
+struct DML_FEATURE_DATA_FEATURE_LEVELS {
+    UINT32 MaxSupportedFeatureLevel;
+};
+static_assert(sizeof(DML_FEATURE_DATA_FEATURE_LEVELS) == 4);
+
+struct DML_BUFFER_TENSOR_DESC {
+    UINT32        DataType;
+    UINT32        Flags;
+    UINT32        DimensionCount;
+    const UINT32 *Sizes;
+    const UINT32 *Strides;
+    alignas(8) UINT64 TotalTensorSizeInBytes;
+    UINT32        GuaranteedBaseOffsetAlignment;
+};
+static_assert(sizeof(DML_BUFFER_TENSOR_DESC) == (TT_64 ? 48 : 40));
+
+struct DML_TENSOR_DESC {
+    UINT32      Type;
+    const void *Desc;
+};
+static_assert(sizeof(DML_TENSOR_DESC) == (TT_64 ? 16 : 8));
+
+struct DML_SCALE_BIAS {
+    float Scale;
+    float Bias;
+};
+static_assert(sizeof(DML_SCALE_BIAS) == 8);
+
+struct DML_OPERATOR_DESC {
+    UINT32      Type;
+    const void *Desc;
+};
+static_assert(sizeof(DML_OPERATOR_DESC) == (TT_64 ? 16 : 8));
+
+struct DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    const DML_SCALE_BIAS  *ScaleBias;
+};
+
+struct DML_ELEMENT_WISE_BINARY_OPERATOR_DESC {
+    const DML_TENSOR_DESC *ATensor;
+    const DML_TENSOR_DESC *BTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+};
+
+struct DML_ELEMENT_WISE_CLIP_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    const DML_SCALE_BIAS  *ScaleBias;
+    float                  Min;
+    float                  Max;
+};
+
+struct DML_ACTIVATION_SIMPLE_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+};
+
+struct DML_ACTIVATION_LINEAR_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    float                  Alpha;
+    float                  Beta;
+};
+
+struct DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    float                  Alpha;
+};
+
+struct DML_GEMM_OPERATOR_DESC {
+    const DML_TENSOR_DESC   *ATensor;
+    const DML_TENSOR_DESC   *BTensor;
+    const DML_TENSOR_DESC   *CTensor;
+    const DML_TENSOR_DESC   *OutputTensor;
+    UINT32                   TransA;
+    UINT32                   TransB;
+    float                    Alpha;
+    float                    Beta;
+    const DML_OPERATOR_DESC *FusedActivation;
+};
+
+struct DML_REDUCE_OPERATOR_DESC {
+    UINT32                 Function;
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    UINT32                 AxisCount;
+    const UINT32          *Axes;
+};
+
+struct DML_CAST_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+};
+
+struct DML_VALUE_SCALE_2D_OPERATOR_DESC {
+    const DML_TENSOR_DESC *InputTensor;
+    const DML_TENSOR_DESC *OutputTensor;
+    float                  Scale;
+    UINT32                 ChannelCount;
+    const float           *Bias;
+};
+
+struct DML_BINDING_PROPERTIES {
+    UINT32            RequiredDescriptorCount;
+    alignas(8) UINT64 TemporaryResourceSize;
+    alignas(8) UINT64 PersistentResourceSize;
+};
+static_assert(sizeof(DML_BINDING_PROPERTIES) == 24);
+
+struct DML_CPU_DESCRIPTOR_HANDLE {
+    SIZE_T ptr;
+};
+struct DML_GPU_DESCRIPTOR_HANDLE {
+    alignas(8) UINT64 ptr;
+};
+
+struct DML_BINDING_TABLE_DESC {
+    tt::IUnknown             *Dispatchable;
+    DML_CPU_DESCRIPTOR_HANDLE CPUDescriptorHandle;
+    DML_GPU_DESCRIPTOR_HANDLE GPUDescriptorHandle;
+    UINT32                    SizeInDescriptors;
+};
+static_assert(sizeof(DML_BINDING_TABLE_DESC) == (TT_64 ? 32 : 24));
+
+struct DML_BUFFER_BINDING {
+    tt::IUnknown     *Buffer;
+    alignas(8) UINT64 Offset;
+    alignas(8) UINT64 SizeInBytes;
+};
+static_assert(sizeof(DML_BUFFER_BINDING) == 24);
+
+struct DML_BUFFER_ARRAY_BINDING {
+    UINT32                    BindingCount;
+    const DML_BUFFER_BINDING *Bindings;
+};
+static_assert(sizeof(DML_BUFFER_ARRAY_BINDING) == (TT_64 ? 16 : 8));
+
+struct DML_BINDING_DESC {
+    UINT32      Type;
+    const void *Desc;
+};
+static_assert(sizeof(DML_BINDING_DESC) == (TT_64 ? 16 : 8));
+
+struct DML_GRAPH_NODE_DESC {
+    UINT32      Type;
+    const void *Desc;
+};
+
+struct DML_GRAPH_EDGE_DESC {
+    UINT32      Type;
+    const void *Desc;
+};
+
+struct DML_GRAPH_DESC {
+    UINT32                     InputCount;
+    UINT32                     OutputCount;
+    UINT32                     NodeCount;
+    const DML_GRAPH_NODE_DESC *Nodes;
+    UINT32                     InputEdgeCount;
+    const DML_GRAPH_EDGE_DESC *InputEdges;
+    UINT32                     OutputEdgeCount;
+    const DML_GRAPH_EDGE_DESC *OutputEdges;
+    UINT32                     IntermediateEdgeCount;
+    const DML_GRAPH_EDGE_DESC *IntermediateEdges;
+};
+
+struct D3D12_RANGE {
+    SIZE_T Begin;
+    SIZE_T End;
+};
+
+/* ---- COM Interface Declarations (exact DirectML.h vtable order) ---- */
+
+struct IDMLObject : tt::IUnknown {
+    virtual HRESULT WINAPI GetPrivateData(const GUID &guid, UINT32 *dataSize, void *data) = 0;
+    virtual HRESULT WINAPI SetPrivateData(const GUID &guid, UINT32 dataSize, const void *data) = 0;
+    virtual HRESULT WINAPI SetPrivateDataInterface(const GUID &guid, const tt::IUnknown *data) = 0;
+    virtual HRESULT WINAPI SetName(const WCHAR *name) = 0;
+};
+
+struct IDMLDeviceChild : IDMLObject {
+    virtual HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) = 0;
+};
+
+struct IDMLPageable : IDMLDeviceChild {
+};
+
+struct IDMLOperator : IDMLDeviceChild {
+};
+
+struct IDMLDispatchable : IDMLPageable {
+    /* MSVC sret COM ABI: (this, DML_BINDING_PROPERTIES *ret) returning ret */
+    virtual DML_BINDING_PROPERTIES *WINAPI GetBindingProperties(DML_BINDING_PROPERTIES *ret) = 0;
+};
+
+struct IDMLCompiledOperator : IDMLDispatchable {
+};
+
+struct IDMLOperatorInitializer : IDMLDispatchable {
+    virtual HRESULT WINAPI Reset(UINT32 operatorCount, IDMLCompiledOperator *const *operators) = 0;
+};
+
+struct IDMLBindingTable : IDMLDeviceChild {
+    virtual void    WINAPI BindInputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) = 0;
+    virtual void    WINAPI BindOutputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) = 0;
+    virtual void    WINAPI BindTemporaryResource(const DML_BINDING_DESC *binding) = 0;
+    virtual void    WINAPI BindPersistentResource(const DML_BINDING_DESC *binding) = 0;
+    virtual HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) = 0;
+};
+
+struct IDMLCommandRecorder : IDMLDeviceChild {
+    virtual void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
+                                       IDMLBindingTable *bindings) = 0;
+};
+
+struct IDMLDebugDevice : tt::IUnknown {
+    virtual void WINAPI SetMuteDebugOutput(BOOL mute) = 0;
+};
+
+struct IDMLDevice : IDMLObject {
+    virtual HRESULT WINAPI CheckFeatureSupport(UINT32 feature, UINT32 featureQueryDataSize,
+                                               const void *featureQueryData,
+                                               UINT32 featureSupportDataSize,
+                                               void *featureSupportData) = 0;
+    virtual HRESULT WINAPI CreateOperator(const DML_OPERATOR_DESC *desc, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI CompileOperator(IDMLOperator *op, UINT32 flags, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateOperatorInitializer(UINT32 operatorCount,
+                                                     IDMLCompiledOperator *const *operators,
+                                                     const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateCommandRecorder(const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateBindingTable(const DML_BINDING_TABLE_DESC *desc,
+                                              const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI Evict(UINT32 count, IDMLPageable *const *ppObjects) = 0;
+    virtual HRESULT WINAPI MakeResident(UINT32 count, IDMLPageable *const *ppObjects) = 0;
+    virtual HRESULT WINAPI GetDeviceRemovedReason() = 0;
+    virtual HRESULT WINAPI GetParentDevice(const GUID &riid, void **ppv) = 0;
+};
+
+struct IDMLDevice1 : IDMLDevice {
+    virtual HRESULT WINAPI CompileGraph(const DML_GRAPH_DESC *desc, UINT32 flags,
+                                        const GUID &riid, void **ppv) = 0;
+};
+
+/* ---- Guest COM vtable helper ---- */
+
+static inline const void *com_vslot(const void *obj, size_t idx)
+{
+    const void *vtbl = nullptr;
+    memcpy(&vtbl, obj, sizeof(void *));
+    const void *fn = nullptr;
+    memcpy(&fn, static_cast<const uint8_t *>(vtbl) + idx * sizeof(void *), sizeof(void *));
+    return fn;
+}
+
+/* ---- Private Data Mixin (off-lock COM release) ---- */
+
+struct PrivateDataEntry {
+    GUID                    guid;
+    bool                    is_iface = false;
+    std::vector<uint8_t>    bytes;
+    tt::ComBox<tt::IUnknown> iface;
+};
+
+class PrivateDataStore {
+    pthread_mutex_t               lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<PrivateDataEntry> entries_;
+    std::u16string                name_;
+
+public:
+    ~PrivateDataStore()
+    {
+        std::vector<tt::ComBox<tt::IUnknown>> to_drop;
+        {
+            tt::ScopedLock lk(lock_);
+            for (auto &e : entries_) {
+                if (e.iface) to_drop.push_back(std::move(e.iface));
+            }
+            entries_.clear();
+        }
+        to_drop.clear();
+    }
+
+    HRESULT get(const GUID &guid_ref, UINT32 *dataSize, void *data)
+    {
+        GUID g = {};
+        if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
+        if (!tt_probe_write_obj(dataSize)) return E_POINTER;
+        UINT32 cap = 0;
+        memcpy(&cap, dataSize, sizeof(cap));
+
+        bool found = false;
+        bool is_iface = false;
+        std::vector<uint8_t> copy_bytes;
+        tt::ComBox<tt::IUnknown> copy_iface;
+        {
+            tt::ScopedLock lk(lock_);
+            for (const auto &e : entries_) {
+                if (memcmp(&e.guid, &g, sizeof(GUID)) == 0) {
+                    found = true;
+                    is_iface = e.is_iface;
+                    if (is_iface) copy_iface = e.iface;
+                    else copy_bytes = e.bytes;
+                    break;
+                }
+            }
+        }
+        if (!found) return DXGI_ERROR_NOT_FOUND_;
+
+        UINT32 need = is_iface ? (UINT32)sizeof(void *) : (UINT32)copy_bytes.size();
+        if (!data) {
+            memcpy(dataSize, &need, sizeof(need));
+            return S_OK;
+        }
+        if (cap < need) {
+            memcpy(dataSize, &need, sizeof(need));
+            return DXGI_ERROR_MORE_DATA_;
+        }
+        if (need > 0 && !tt_mem_writable(data, need)) return E_POINTER;
+        if (is_iface) {
+            tt::IUnknown *p = copy_iface.get();
+            if (p) tt::com_addref_safe(p);
+            memcpy(data, &p, sizeof(p));
+        } else if (need > 0) {
+            memcpy(data, copy_bytes.data(), need);
+        }
+        memcpy(dataSize, &need, sizeof(need));
+        return S_OK;
+    }
+
+    HRESULT set(const GUID &guid_ref, UINT32 dataSize, const void *data)
+    {
+        GUID g = {};
+        if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
+        if (dataSize > (16u * 1024u * 1024u)) return E_INVALIDARG;
+        if (dataSize > 0 && (!data || !tt_mem_readable(data, dataSize))) return E_POINTER;
+
+        tt::ComBox<tt::IUnknown> old_iface;
+        std::vector<uint8_t> buf;
+        if (data && dataSize > 0) {
+            buf.resize(dataSize);
+            memcpy(buf.data(), data, dataSize);
+        }
+        {
+            tt::ScopedLock lk(lock_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
+                    old_iface = std::move(it->iface);
+                    if (!data || dataSize == 0) {
+                        entries_.erase(it);
+                    } else {
+                        it->is_iface = false;
+                        it->bytes = std::move(buf);
+                    }
+                    return S_OK;
+                }
+            }
+            if (data && dataSize > 0) {
+                PrivateDataEntry e = {};
+                e.guid = g;
+                e.is_iface = false;
+                e.bytes = std::move(buf);
+                entries_.push_back(std::move(e));
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT set_iface(const GUID &guid_ref, const tt::IUnknown *data)
+    {
+        GUID g = {};
+        if (!tt_probe_guid_ref(guid_ref, &g)) return E_POINTER;
+        tt::ComBox<tt::IUnknown> new_iface;
+        if (data) {
+            new_iface = tt::ComBox<tt::IUnknown>::retain(const_cast<tt::IUnknown *>(data));
+            if (!new_iface) return E_INVALIDARG;
+        }
+        tt::ComBox<tt::IUnknown> old_iface;
+        {
+            tt::ScopedLock lk(lock_);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                if (memcmp(&it->guid, &g, sizeof(GUID)) == 0) {
+                    old_iface = std::move(it->iface);
+                    if (!new_iface) {
+                        entries_.erase(it);
+                    } else {
+                        it->is_iface = true;
+                        it->bytes.clear();
+                        it->iface = std::move(new_iface);
+                    }
+                    return S_OK;
+                }
+            }
+            if (new_iface) {
+                PrivateDataEntry e = {};
+                e.guid = g;
+                e.is_iface = true;
+                e.iface = std::move(new_iface);
+                entries_.push_back(std::move(e));
+            }
+        }
+        return S_OK;
+    }
+
+    HRESULT set_name(const WCHAR *name)
+    {
+        std::u16string s;
+        if (name && !tt_read_guest_wstr(name, s, 4096)) return E_INVALIDARG;
+        tt::ScopedLock lk(lock_);
+        name_ = std::move(s);
+        return S_OK;
+    }
+};
+
+/* ---- Tensor & Operator Internal Representation ---- */
+
+static inline size_t dtype_bytes(UINT32 dt)
+{
+    switch (dt) {
+    case DML_TENSOR_DATA_TYPE_FLOAT32:
+    case DML_TENSOR_DATA_TYPE_UINT32:
+    case DML_TENSOR_DATA_TYPE_INT32:   return 4;
+    case DML_TENSOR_DATA_TYPE_FLOAT16:
+    case DML_TENSOR_DATA_TYPE_UINT16:
+    case DML_TENSOR_DATA_TYPE_INT16:   return 2;
+    case DML_TENSOR_DATA_TYPE_UINT8:
+    case DML_TENSOR_DATA_TYPE_INT8:    return 1;
+    case DML_TENSOR_DATA_TYPE_FLOAT64:
+    case DML_TENSOR_DATA_TYPE_UINT64:
+    case DML_TENSOR_DATA_TYPE_INT64:   return 8;
+    default:                           return 0;
+    }
+}
+
+struct TensorInfo {
+    bool                 present = false;
+    UINT32               dtype = DML_TENSOR_DATA_TYPE_UNKNOWN;
+    std::vector<UINT32>  sizes;
+    std::vector<UINT32>  strides;
+    UINT64               total_bytes = 0;
+    UINT64               elem_count = 0;
+};
+
+static bool parse_tensor_desc(const DML_TENSOR_DESC *td, TensorInfo *out)
+{
+    if (!td || !tt_probe_read_obj(td)) return false;
+    DML_TENSOR_DESC hdr = {};
+    memcpy(&hdr, td, sizeof(hdr));
+    if (hdr.Type != DML_TENSOR_TYPE_BUFFER || !hdr.Desc) return false;
+    if (!tt_probe_read_obj(static_cast<const DML_BUFFER_TENSOR_DESC *>(hdr.Desc))) return false;
+    DML_BUFFER_TENSOR_DESC bd = {};
+    memcpy(&bd, hdr.Desc, sizeof(bd));
+
+    size_t eb = dtype_bytes(bd.DataType);
+    if (eb == 0 || bd.DimensionCount == 0 || bd.DimensionCount > 8 || !bd.Sizes) return false;
+    if (!tt_probe_read_array(bd.Sizes, bd.DimensionCount, sizeof(UINT32))) return false;
+    if (bd.Strides && !tt_probe_read_array(bd.Strides, bd.DimensionCount, sizeof(UINT32))) return false;
+
+    out->present = true;
+    out->dtype = bd.DataType;
+    out->sizes.resize(bd.DimensionCount);
+    memcpy(out->sizes.data(), bd.Sizes, bd.DimensionCount * sizeof(UINT32));
+
+    UINT64 count = 1;
+    for (UINT32 d : out->sizes) {
+        if (d == 0) return false;
+        if (__builtin_mul_overflow(count, (UINT64)d, &count)) return false;
+    }
+    if (count > (64ULL * 1024ULL * 1024ULL)) return false; /* sanity cap for CPU fallback */
+
+    out->strides.resize(bd.DimensionCount);
+    if (bd.Strides) {
+        memcpy(out->strides.data(), bd.Strides, bd.DimensionCount * sizeof(UINT32));
+    } else {
+        UINT32 stride = 1;
+        for (int i = (int)bd.DimensionCount - 1; i >= 0; --i) {
+            out->strides[i] = stride;
+            stride *= out->sizes[i];
+        }
+    }
+
+    UINT64 min_bytes = count * (UINT64)eb;
+    out->total_bytes = bd.TotalTensorSizeInBytes >= min_bytes ? bd.TotalTensorSizeInBytes : min_bytes;
+    out->elem_count = count;
+    return true;
+}
+
+struct OperatorSpec {
+    UINT32                  op_type = 0;
+    std::vector<TensorInfo> inputs;
+    std::vector<TensorInfo> outputs;
+    bool                    has_scale_bias = false;
+    float                   scale = 1.0f;
+    float                   bias = 0.0f;
+    float                   alpha = 1.0f;
+    float                   beta = 0.0f;
+    float                   clip_min = 0.0f;
+    float                   clip_max = 0.0f;
+    UINT32                  trans_a = 0;
+    UINT32                  trans_b = 0;
+    UINT32                  reduce_fn = 0;
+    std::vector<UINT32>     reduce_axes;
+    std::vector<float>      channel_bias;
+    UINT32                  fused_act_type = 0;
+    float                   fused_alpha = 1.0f;
+    float                   fused_beta = 0.0f;
+};
+
+static bool parse_scale_bias(const DML_SCALE_BIAS *sb, OperatorSpec *spec)
+{
+    if (!sb) return true;
+    if (!tt_probe_read_obj(sb)) return false;
+    DML_SCALE_BIAS v = {};
+    memcpy(&v, sb, sizeof(v));
+    spec->has_scale_bias = true;
+    spec->scale = v.Scale;
+    spec->bias = v.Bias;
+    return true;
+}
+
+static bool parse_operator_desc(const DML_OPERATOR_DESC *desc, OperatorSpec *spec)
+{
+    if (!desc || !tt_probe_read_obj(desc)) return false;
+    DML_OPERATOR_DESC hdr = {};
+    memcpy(&hdr, desc, sizeof(hdr));
+    if (!hdr.Desc) return false;
+    spec->op_type = hdr.Type;
+
+    switch (hdr.Type) {
+    case DML_OP_ELEMENT_WISE_IDENTITY:
+    case DML_OP_ELEMENT_WISE_ABS: {
+        auto *d = static_cast<const DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ELEMENT_WISE_IDENTITY_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (!parse_scale_bias(c.ScaleBias, spec)) return false;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_ELEMENT_WISE_ADD:
+    case DML_OP_ELEMENT_WISE_SUBTRACT:
+    case DML_OP_ELEMENT_WISE_MULTIPLY:
+    case DML_OP_ELEMENT_WISE_DIVIDE:
+    case DML_OP_ELEMENT_WISE_MAX:
+    case DML_OP_ELEMENT_WISE_MIN: {
+        auto *d = static_cast<const DML_ELEMENT_WISE_BINARY_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ELEMENT_WISE_BINARY_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo a, b, out;
+        if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
+            !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        spec->inputs.push_back(std::move(a));
+        spec->inputs.push_back(std::move(b));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_ELEMENT_WISE_CLIP: {
+        auto *d = static_cast<const DML_ELEMENT_WISE_CLIP_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ELEMENT_WISE_CLIP_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        if (c.Min > c.Max) return false;
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (!parse_scale_bias(c.ScaleBias, spec)) return false;
+        spec->clip_min = c.Min;
+        spec->clip_max = c.Max;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_ACTIVATION_RELU:
+    case DML_OP_ACTIVATION_SIGMOID:
+    case DML_OP_ACTIVATION_TANH:
+    case DML_OP_ACTIVATION_IDENTITY: {
+        auto *d = static_cast<const DML_ACTIVATION_SIMPLE_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ACTIVATION_SIMPLE_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_ACTIVATION_LINEAR: {
+        auto *d = static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ACTIVATION_LINEAR_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        spec->alpha = c.Alpha;
+        spec->beta = c.Beta;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_ACTIVATION_LEAKY_RELU: {
+        auto *d = static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        spec->alpha = c.Alpha;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_GEMM: {
+        auto *d = static_cast<const DML_GEMM_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_GEMM_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        if (c.TransA > DML_MATRIX_TRANSFORM_TRANSPOSE || c.TransB > DML_MATRIX_TRANSFORM_TRANSPOSE) return false;
+        TensorInfo a, b, ct, out;
+        if (!parse_tensor_desc(c.ATensor, &a) || !parse_tensor_desc(c.BTensor, &b) ||
+            !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (c.CTensor) {
+            if (!parse_tensor_desc(c.CTensor, &ct)) return false;
+        }
+        if (c.FusedActivation) {
+            if (!tt_probe_read_obj(c.FusedActivation)) return false;
+            DML_OPERATOR_DESC fa = {};
+            memcpy(&fa, c.FusedActivation, sizeof(fa));
+            spec->fused_act_type = fa.Type;
+            if (fa.Type == DML_OP_ACTIVATION_LINEAR && fa.Desc &&
+                tt_probe_read_obj(static_cast<const DML_ACTIVATION_LINEAR_OPERATOR_DESC *>(fa.Desc))) {
+                DML_ACTIVATION_LINEAR_OPERATOR_DESC la = {};
+                memcpy(&la, fa.Desc, sizeof(la));
+                spec->fused_alpha = la.Alpha;
+                spec->fused_beta = la.Beta;
+            } else if (fa.Type == DML_OP_ACTIVATION_LEAKY_RELU && fa.Desc &&
+                       tt_probe_read_obj(static_cast<const DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC *>(fa.Desc))) {
+                DML_ACTIVATION_LEAKY_RELU_OPERATOR_DESC lr = {};
+                memcpy(&lr, fa.Desc, sizeof(lr));
+                spec->fused_alpha = lr.Alpha;
+            }
+        }
+        spec->trans_a = c.TransA;
+        spec->trans_b = c.TransB;
+        spec->alpha = c.Alpha;
+        spec->beta = c.Beta;
+        spec->inputs.push_back(std::move(a));
+        spec->inputs.push_back(std::move(b));
+        spec->inputs.push_back(std::move(ct)); /* present=false if optional C is NULL */
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_REDUCE: {
+        auto *d = static_cast<const DML_REDUCE_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_REDUCE_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        if (c.AxisCount == 0 || c.AxisCount > 8 || !c.Axes ||
+            !tt_probe_read_array(c.Axes, c.AxisCount, sizeof(UINT32))) return false;
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        spec->reduce_fn = c.Function;
+        spec->reduce_axes.resize(c.AxisCount);
+        memcpy(spec->reduce_axes.data(), c.Axes, c.AxisCount * sizeof(UINT32));
+        for (UINT32 ax : spec->reduce_axes) {
+            if (ax >= in.sizes.size()) return false;
+        }
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_CAST: {
+        auto *d = static_cast<const DML_CAST_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_CAST_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (in.elem_count != out.elem_count) return false;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    case DML_OP_VALUE_SCALE_2D: {
+        auto *d = static_cast<const DML_VALUE_SCALE_2D_OPERATOR_DESC *>(hdr.Desc);
+        if (!tt_probe_read_obj(d)) return false;
+        DML_VALUE_SCALE_2D_OPERATOR_DESC c = {};
+        memcpy(&c, d, sizeof(c));
+        TensorInfo in, out;
+        if (!parse_tensor_desc(c.InputTensor, &in) || !parse_tensor_desc(c.OutputTensor, &out)) return false;
+        if (c.ChannelCount > 0 && c.Bias) {
+            if (!tt_probe_read_array(c.Bias, c.ChannelCount, sizeof(float))) return false;
+            spec->channel_bias.resize(c.ChannelCount);
+            memcpy(spec->channel_bias.data(), c.Bias, c.ChannelCount * sizeof(float));
+        }
+        spec->scale = c.Scale;
+        spec->inputs.push_back(std::move(in));
+        spec->outputs.push_back(std::move(out));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+/* ---- Float16 / Typed Tensor Element Read & Write Helpers ---- */
+
+static float f16_to_f32(uint16_t h)
+{
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+static uint16_t f32_to_f16(float f)
+{
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp <= 0) return (uint16_t)sign;
+    if (exp >= 31) return (uint16_t)(sign | 0x7C00u);
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (mant >> 13));
+}
+
+static double read_elem(const uint8_t *base, UINT64 idx, UINT32 dtype)
+{
+    size_t off = (size_t)idx * dtype_bytes(dtype);
+    switch (dtype) {
+    case DML_TENSOR_DATA_TYPE_FLOAT32: { float v; memcpy(&v, base + off, 4); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_FLOAT16: { uint16_t v; memcpy(&v, base + off, 2); return (double)f16_to_f32(v); }
+    case DML_TENSOR_DATA_TYPE_FLOAT64: { double v; memcpy(&v, base + off, 8); return v; }
+    case DML_TENSOR_DATA_TYPE_UINT32:  { uint32_t v; memcpy(&v, base + off, 4); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_UINT16:  { uint16_t v; memcpy(&v, base + off, 2); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_UINT8:   return (double)base[off];
+    case DML_TENSOR_DATA_TYPE_INT32:   { int32_t v; memcpy(&v, base + off, 4); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_INT16:   { int16_t v; memcpy(&v, base + off, 2); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_INT8:    return (double)(int8_t)base[off];
+    case DML_TENSOR_DATA_TYPE_UINT64:  { uint64_t v; memcpy(&v, base + off, 8); return (double)v; }
+    case DML_TENSOR_DATA_TYPE_INT64:   { int64_t v; memcpy(&v, base + off, 8); return (double)v; }
+    default: return 0.0;
+    }
+}
+
+static void write_elem(uint8_t *base, UINT64 idx, UINT32 dtype, double val)
+{
+    size_t off = (size_t)idx * dtype_bytes(dtype);
+    switch (dtype) {
+    case DML_TENSOR_DATA_TYPE_FLOAT32: { float v = (float)val; memcpy(base + off, &v, 4); break; }
+    case DML_TENSOR_DATA_TYPE_FLOAT16: { uint16_t v = f32_to_f16((float)val); memcpy(base + off, &v, 2); break; }
+    case DML_TENSOR_DATA_TYPE_FLOAT64: { memcpy(base + off, &val, 8); break; }
+    case DML_TENSOR_DATA_TYPE_UINT32:  { uint32_t v = (uint32_t)val; memcpy(base + off, &v, 4); break; }
+    case DML_TENSOR_DATA_TYPE_UINT16:  { uint16_t v = (uint16_t)val; memcpy(base + off, &v, 2); break; }
+    case DML_TENSOR_DATA_TYPE_UINT8:   { base[off] = (uint8_t)val; break; }
+    case DML_TENSOR_DATA_TYPE_INT32:   { int32_t v = (int32_t)val; memcpy(base + off, &v, 4); break; }
+    case DML_TENSOR_DATA_TYPE_INT16:   { int16_t v = (int16_t)val; memcpy(base + off, &v, 2); break; }
+    case DML_TENSOR_DATA_TYPE_INT8:    { base[off] = (uint8_t)(int8_t)val; break; }
+    case DML_TENSOR_DATA_TYPE_UINT64:  { uint64_t v = (uint64_t)val; memcpy(base + off, &v, 8); break; }
+    case DML_TENSOR_DATA_TYPE_INT64:   { int64_t v = (int64_t)val; memcpy(base + off, &v, 8); break; }
+    default: break;
+    }
+}
+
+static double apply_activation(UINT32 act, double x, float alpha, float beta)
+{
+    switch (act) {
+    case DML_OP_ACTIVATION_RELU:       return x > 0.0 ? x : 0.0;
+    case DML_OP_ACTIVATION_SIGMOID:    return 1.0 / (1.0 + std::exp(-x));
+    case DML_OP_ACTIVATION_TANH:       return std::tanh(x);
+    case DML_OP_ACTIVATION_LINEAR:     return (double)alpha * x + (double)beta;
+    case DML_OP_ACTIVATION_LEAKY_RELU: return x >= 0.0 ? x : (double)alpha * x;
+    default:                           return x;
+    }
+}
+
+static UINT64 tensor_linear_offset(const TensorInfo &t, const std::vector<UINT32> &coords)
+{
+    UINT64 off = 0;
+    size_t nd = t.sizes.size();
+    for (size_t i = 0; i < nd && i < coords.size(); ++i) {
+        UINT32 c = (t.sizes[i] == 1) ? 0 : coords[i];
+        off += (UINT64)c * (UINT64)t.strides[i];
+    }
+    return off;
+}
+
+static void index_to_coords(UINT64 linear, const std::vector<UINT32> &sizes, std::vector<UINT32> &coords)
+{
+    coords.resize(sizes.size());
+    for (int i = (int)sizes.size() - 1; i >= 0; --i) {
+        coords[i] = (UINT32)(linear % sizes[i]);
+        linear /= sizes[i];
+    }
+}
+
+/* ---- CPU Operator Execution Kernel ---- */
+
+struct MappedBinding {
+    tt::ComBox<tt::IUnknown> res;
+    void                    *base_ptr = nullptr;
+    uint8_t                 *data = nullptr;
+    UINT64                   size = 0;
+    bool                     mapped = false;
+};
+
+static bool map_binding(const tt::ComBox<tt::IUnknown> &res, UINT64 offset, UINT64 size,
+                        bool for_write, MappedBinding *out)
+{
+    if (!res) return false;
+    tt::IUnknown *r = res.get();
+    if (!tt_probe_com_iface(r, 10, true)) return false;
+    auto fn_map = (HRESULT (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *, void **))com_vslot(r, 8);
+    D3D12_RANGE range = { 0, for_write ? 0 : (SIZE_T)(offset + size) };
+    void *ptr = nullptr;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = fn_map(r, 0, &range, &ptr); }
+    if (hr < 0 || !ptr) return false;
+
+    uint8_t *p = static_cast<uint8_t *>(ptr) + offset;
+    bool ok = for_write ? tt_mem_writable(p, (size_t)size) : tt_mem_readable(p, (size_t)size);
+    if (!ok) {
+        auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
+        D3D12_RANGE empty = { 0, 0 };
+        { tt::AppCall app; fn_unmap(r, 0, &empty); }
+        return false;
+    }
+    out->res = res;
+    out->base_ptr = ptr;
+    out->data = p;
+    out->size = size;
+    out->mapped = true;
+    return true;
+}
+
+static void unmap_binding(MappedBinding &mb, bool wrote)
+{
+    if (!mb.mapped || !mb.res) return;
+    tt::IUnknown *r = mb.res.get();
+    if (tt_probe_com_iface(r, 10, true)) {
+        auto fn_unmap = (void (WINAPI *)(tt::IUnknown *, UINT32, const D3D12_RANGE *))com_vslot(r, 9);
+        D3D12_RANGE range = { 0, wrote ? (SIZE_T)mb.size : 0 };
+        { tt::AppCall app; fn_unmap(r, 0, &range); }
+    }
+    mb.mapped = false;
+    mb.res.reset();
+}
+
+static void execute_operator_cpu(const OperatorSpec &spec,
+                                 const std::vector<MappedBinding> &ins,
+                                 std::vector<MappedBinding> &outs)
+{
+    if (outs.empty() || !outs[0].mapped || spec.outputs.empty()) return;
+    const TensorInfo &ot = spec.outputs[0];
+    uint8_t *od = outs[0].data;
+    if (outs[0].size < ot.elem_count * dtype_bytes(ot.dtype)) return;
+
+    auto in_ok = [&](size_t idx) -> bool {
+        if (idx >= ins.size() || idx >= spec.inputs.size()) return false;
+        if (!spec.inputs[idx].present || !ins[idx].mapped) return false;
+        return ins[idx].size >= spec.inputs[idx].elem_count * dtype_bytes(spec.inputs[idx].dtype);
+    };
+
+    switch (spec.op_type) {
+    case DML_OP_ELEMENT_WISE_IDENTITY:
+    case DML_OP_ELEMENT_WISE_ABS:
+    case DML_OP_ELEMENT_WISE_CLIP:
+    case DML_OP_ACTIVATION_RELU:
+    case DML_OP_ACTIVATION_SIGMOID:
+    case DML_OP_ACTIVATION_TANH:
+    case DML_OP_ACTIVATION_IDENTITY:
+    case DML_OP_ACTIVATION_LINEAR:
+    case DML_OP_ACTIVATION_LEAKY_RELU:
+    case DML_OP_CAST: {
+        if (!in_ok(0)) return;
+        const TensorInfo &it = spec.inputs[0];
+        const uint8_t *id = ins[0].data;
+        std::vector<UINT32> coords;
+        for (UINT64 i = 0; i < ot.elem_count; ++i) {
+            index_to_coords(i, ot.sizes, coords);
+            UINT64 ioff = tensor_linear_offset(it, coords);
+            UINT64 ooff = tensor_linear_offset(ot, coords);
+            if (ioff >= it.elem_count || ooff >= ot.elem_count) continue;
+            double v = read_elem(id, ioff, it.dtype);
+            if (spec.has_scale_bias) v = v * (double)spec.scale + (double)spec.bias;
+            switch (spec.op_type) {
+            case DML_OP_ELEMENT_WISE_ABS:      v = std::fabs(v); break;
+            case DML_OP_ELEMENT_WISE_CLIP:     v = std::min((double)spec.clip_max, std::max((double)spec.clip_min, v)); break;
+            case DML_OP_ACTIVATION_RELU:
+            case DML_OP_ACTIVATION_SIGMOID:
+            case DML_OP_ACTIVATION_TANH:
+            case DML_OP_ACTIVATION_LINEAR:
+            case DML_OP_ACTIVATION_LEAKY_RELU: v = apply_activation(spec.op_type, v, spec.alpha, spec.beta); break;
+            default: break;
+            }
+            write_elem(od, ooff, ot.dtype, v);
+        }
+        return;
+    }
+    case DML_OP_ELEMENT_WISE_ADD:
+    case DML_OP_ELEMENT_WISE_SUBTRACT:
+    case DML_OP_ELEMENT_WISE_MULTIPLY:
+    case DML_OP_ELEMENT_WISE_DIVIDE:
+    case DML_OP_ELEMENT_WISE_MAX:
+    case DML_OP_ELEMENT_WISE_MIN: {
+        if (!in_ok(0) || !in_ok(1)) return;
+        const TensorInfo &at = spec.inputs[0];
+        const TensorInfo &bt = spec.inputs[1];
+        std::vector<UINT32> coords;
+        for (UINT64 i = 0; i < ot.elem_count; ++i) {
+            index_to_coords(i, ot.sizes, coords);
+            UINT64 aoff = tensor_linear_offset(at, coords);
+            UINT64 boff = tensor_linear_offset(bt, coords);
+            UINT64 ooff = tensor_linear_offset(ot, coords);
+            if (aoff >= at.elem_count || boff >= bt.elem_count || ooff >= ot.elem_count) continue;
+            double av = read_elem(ins[0].data, aoff, at.dtype);
+            double bv = read_elem(ins[1].data, boff, bt.dtype);
+            double rv = 0.0;
+            switch (spec.op_type) {
+            case DML_OP_ELEMENT_WISE_ADD:      rv = av + bv; break;
+            case DML_OP_ELEMENT_WISE_SUBTRACT: rv = av - bv; break;
+            case DML_OP_ELEMENT_WISE_MULTIPLY: rv = av * bv; break;
+            case DML_OP_ELEMENT_WISE_DIVIDE:   rv = bv != 0.0 ? av / bv : 0.0; break;
+            case DML_OP_ELEMENT_WISE_MAX:      rv = av > bv ? av : bv; break;
+            case DML_OP_ELEMENT_WISE_MIN:      rv = av < bv ? av : bv; break;
+            default: break;
+            }
+            write_elem(od, ooff, ot.dtype, rv);
+        }
+        return;
+    }
+    case DML_OP_VALUE_SCALE_2D: {
+        if (!in_ok(0)) return;
+        const TensorInfo &it = spec.inputs[0];
+        std::vector<UINT32> coords;
+        for (UINT64 i = 0; i < ot.elem_count; ++i) {
+            index_to_coords(i, ot.sizes, coords);
+            UINT64 ioff = tensor_linear_offset(it, coords);
+            UINT64 ooff = tensor_linear_offset(ot, coords);
+            if (ioff >= it.elem_count || ooff >= ot.elem_count) continue;
+            UINT32 ch = coords.size() >= 2 ? coords[1] : 0;
+            double b = ch < spec.channel_bias.size() ? (double)spec.channel_bias[ch] : 0.0;
+            double v = read_elem(ins[0].data, ioff, it.dtype) * (double)spec.scale + b;
+            write_elem(od, ooff, ot.dtype, v);
+        }
+        return;
+    }
+    case DML_OP_GEMM: {
+        if (!in_ok(0) || !in_ok(1)) return;
+        const TensorInfo &at = spec.inputs[0];
+        const TensorInfo &bt = spec.inputs[1];
+        bool has_c = spec.inputs.size() >= 3 && in_ok(2);
+        const TensorInfo *ct = has_c ? &spec.inputs[2] : nullptr;
+
+        /* Extract (batch, M, K, N) from trailing 2D matrix dims */
+        size_t nd = ot.sizes.size();
+        if (nd < 2 || at.sizes.size() < 2 || bt.sizes.size() < 2) return;
+        UINT32 M = ot.sizes[nd - 2];
+        UINT32 N = ot.sizes[nd - 1];
+        UINT32 K = spec.trans_a ? at.sizes[at.sizes.size() - 2] : at.sizes[at.sizes.size() - 1];
+        UINT64 batches = ot.elem_count / ((UINT64)M * (UINT64)N);
+        UINT64 a_mat = (UINT64)at.sizes[at.sizes.size() - 2] * at.sizes[at.sizes.size() - 1];
+        UINT64 b_mat = (UINT64)bt.sizes[bt.sizes.size() - 2] * bt.sizes[bt.sizes.size() - 1];
+        UINT64 a_batches = at.elem_count / a_mat;
+        UINT64 b_batches = bt.elem_count / b_mat;
+        UINT32 a_cols = at.sizes[at.sizes.size() - 1];
+        UINT32 b_cols = bt.sizes[bt.sizes.size() - 1];
+
+        for (UINT64 batch = 0; batch < batches; ++batch) {
+            UINT64 ab = (batch < a_batches ? batch : 0) * a_mat;
+            UINT64 bb = (batch < b_batches ? batch : 0) * b_mat;
+            UINT64 ob = batch * (UINT64)M * (UINT64)N;
+            for (UINT32 m = 0; m < M; ++m) {
+                for (UINT32 n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (UINT32 k = 0; k < K; ++k) {
+                        UINT64 aidx = ab + (spec.trans_a ? ((UINT64)k * a_cols + m) : ((UINT64)m * a_cols + k));
+                        UINT64 bidx = bb + (spec.trans_b ? ((UINT64)n * b_cols + k) : ((UINT64)k * b_cols + n));
+                        if (aidx < at.elem_count && bidx < bt.elem_count)
+                            acc += read_elem(ins[0].data, aidx, at.dtype) * read_elem(ins[1].data, bidx, bt.dtype);
+                    }
+                    double val = (double)spec.alpha * acc;
+                    if (has_c && ct) {
+                        UINT64 cidx = ob + (UINT64)m * N + n;
+                        if (ct->elem_count == 1) cidx = 0;
+                        else if (ct->elem_count == N) cidx = n;
+                        else if (ct->elem_count == M) cidx = m;
+                        else if (cidx >= ct->elem_count) cidx %= ct->elem_count;
+                        val += (double)spec.beta * read_elem(ins[2].data, cidx, ct->dtype);
+                    }
+                    if (spec.fused_act_type != 0)
+                        val = apply_activation(spec.fused_act_type, val, spec.fused_alpha, spec.fused_beta);
+                    write_elem(od, ob + (UINT64)m * N + n, ot.dtype, val);
+                }
+            }
+        }
+        return;
+    }
+    case DML_OP_REDUCE: {
+        if (!in_ok(0)) return;
+        const TensorInfo &it = spec.inputs[0];
+        size_t nd = it.sizes.size();
+        if (ot.sizes.size() != nd) return;
+        std::vector<bool> is_reduced(nd, false);
+        for (UINT32 ax : spec.reduce_axes) {
+            if (ax < nd) is_reduced[ax] = true;
+        }
+        std::vector<UINT32> ocoords(nd, 0);
+        std::vector<UINT32> icoords(nd, 0);
+        for (UINT64 oi = 0; oi < ot.elem_count; ++oi) {
+            index_to_coords(oi, ot.sizes, ocoords);
+            /* Enumerate all input elements mapping to ocoords along reduced axes */
+            UINT64 red_total = 1;
+            for (size_t d = 0; d < nd; ++d) {
+                if (is_reduced[d]) red_total *= it.sizes[d];
+            }
+            double acc = 0.0;
+            if (spec.reduce_fn == DML_REDUCE_MULTIPLY) acc = 1.0;
+            else if (spec.reduce_fn == DML_REDUCE_MAX || spec.reduce_fn == DML_REDUCE_ARGMAX)
+                acc = -std::numeric_limits<double>::infinity();
+            else if (spec.reduce_fn == DML_REDUCE_MIN || spec.reduce_fn == DML_REDUCE_ARGMIN)
+                acc = std::numeric_limits<double>::infinity();
+            UINT64 best_idx = 0;
+
+            for (UINT64 ri = 0; ri < red_total; ++ri) {
+                UINT64 rem = ri;
+                for (int d = (int)nd - 1; d >= 0; --d) {
+                    if (is_reduced[d]) {
+                        icoords[d] = (UINT32)(rem % it.sizes[d]);
+                        rem /= it.sizes[d];
+                    } else {
+                        icoords[d] = ocoords[d];
+                    }
+                }
+                UINT64 ioff = tensor_linear_offset(it, icoords);
+                if (ioff >= it.elem_count) continue;
+                double v = read_elem(ins[0].data, ioff, it.dtype);
+                switch (spec.reduce_fn) {
+                case DML_REDUCE_SUM:
+                case DML_REDUCE_AVERAGE:    acc += v; break;
+                case DML_REDUCE_L1:         acc += std::fabs(v); break;
+                case DML_REDUCE_L2:
+                case DML_REDUCE_SUM_SQUARE: acc += v * v; break;
+                case DML_REDUCE_MULTIPLY:   acc *= v; break;
+                case DML_REDUCE_MAX:        if (v > acc) acc = v; break;
+                case DML_REDUCE_MIN:        if (v < acc) acc = v; break;
+                case DML_REDUCE_ARGMAX:     if (v > acc) { acc = v; best_idx = ri; } break;
+                case DML_REDUCE_ARGMIN:     if (v < acc) { acc = v; best_idx = ri; } break;
+                default: break;
+                }
+            }
+            double out_val = acc;
+            if (spec.reduce_fn == DML_REDUCE_AVERAGE && red_total > 0) out_val = acc / (double)red_total;
+            else if (spec.reduce_fn == DML_REDUCE_L2) out_val = std::sqrt(acc);
+            else if (spec.reduce_fn == DML_REDUCE_ARGMAX || spec.reduce_fn == DML_REDUCE_ARGMIN)
+                out_val = (double)best_idx;
+            write_elem(od, tensor_linear_offset(ot, ocoords), ot.dtype, out_val);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/* ---- Concrete DirectML COM Objects ---- */
+
+class DmlDevice;
+
+class DmlDebugTearoff final : public IDMLDebugDevice {
+    DmlDevice *parent_;
+    LONG       refs_ = 1;
+public:
+    explicit DmlDebugTearoff(DmlDevice *dev);
+    ~DmlDebugTearoff();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG   WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG   WINAPI Release() override;
+    void    WINAPI SetMuteDebugOutput(BOOL mute) override;
+};
+
+class DmlOperator final : public tt::LiveCom<DmlOperator, IDMLOperator> {
+    DmlDevice       *dev_;
+    PrivateDataStore pdata_;
+    OperatorSpec     spec_;
+public:
+    DmlOperator(DmlDevice *dev, OperatorSpec spec);
+    ~DmlOperator();
+
+    const OperatorSpec &spec() const { return spec_; }
+    DmlDevice          *device() const { return dev_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLOperator });
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+    HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
+};
+
+class DmlCompiledOperator final : public tt::LiveCom<DmlCompiledOperator, IDMLCompiledOperator> {
+    DmlDevice       *dev_;
+    PrivateDataStore pdata_;
+    OperatorSpec     spec_;
+    UINT32           exec_flags_;
+public:
+    DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags);
+    ~DmlCompiledOperator();
+
+    const OperatorSpec &spec() const { return spec_; }
+    DmlDevice          *device() const { return dev_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
+                              &IID_IDMLDispatchable, &IID_IDMLCompiledOperator });
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+    HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
+
+    DML_BINDING_PROPERTIES *WINAPI GetBindingProperties(DML_BINDING_PROPERTIES *ret) override
+    {
+        if (tt_probe_write_obj(ret)) {
+            DML_BINDING_PROPERTIES props = {};
+            props.RequiredDescriptorCount = (UINT32)(spec_.inputs.size() + spec_.outputs.size() + 1);
+            props.TemporaryResourceSize   = 0;
+            props.PersistentResourceSize  = 0;
+            memcpy(ret, &props, sizeof(props));
+        }
+        return ret;
+    }
+};
+
+class DmlOperatorInitializer final : public tt::LiveCom<DmlOperatorInitializer, IDMLOperatorInitializer> {
+    DmlDevice                             *dev_;
+    PrivateDataStore                       pdata_;
+    pthread_mutex_t                        lock_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt::ComPtr<DmlCompiledOperator>> ops_;
+public:
+    explicit DmlOperatorInitializer(DmlDevice *dev);
+    ~DmlOperatorInitializer();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLPageable,
+                              &IID_IDMLDispatchable, &IID_IDMLOperatorInitializer });
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+    HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
+
+    DML_BINDING_PROPERTIES *WINAPI GetBindingProperties(DML_BINDING_PROPERTIES *ret) override
+    {
+        UINT32 count = 0;
+        {
+            tt::ScopedLock lk(lock_);
+            count = (UINT32)ops_.size();
+        }
+        if (tt_probe_write_obj(ret)) {
+            DML_BINDING_PROPERTIES props = {};
+            props.RequiredDescriptorCount = count + 1;
+            props.TemporaryResourceSize   = 0;
+            props.PersistentResourceSize  = 0;
+            memcpy(ret, &props, sizeof(props));
+        }
+        return ret;
+    }
+
+    HRESULT WINAPI Reset(UINT32 operatorCount, IDMLCompiledOperator *const *operators) override
+    {
+        if (operatorCount > 0 && (!operators || !tt_probe_read_array(operators, operatorCount, sizeof(void *))))
+            return E_INVALIDARG;
+        std::vector<tt::ComPtr<DmlCompiledOperator>> next;
+        next.reserve(operatorCount);
+        for (UINT32 i = 0; i < operatorCount; ++i) {
+            IDMLCompiledOperator *raw = nullptr;
+            memcpy(&raw, operators + i, sizeof(raw));
+            auto co = DmlCompiledOperator::acquire(raw);
+            if (!co || co->device() != dev_) return E_INVALIDARG;
+            next.push_back(std::move(co));
+        }
+        std::vector<tt::ComPtr<DmlCompiledOperator>> old;
+        {
+            tt::ScopedLock lk(lock_);
+            old.swap(ops_);
+            ops_.swap(next);
+        }
+        old.clear();
+        return S_OK;
+    }
+};
+
+struct BoundSlot {
+    tt::ComBox<tt::IUnknown> res;
+    UINT64                   offset = 0;
+    UINT64                   size = 0;
+};
+
+class DmlBindingTable final : public tt::LiveCom<DmlBindingTable, IDMLBindingTable> {
+    DmlDevice               *dev_;
+    PrivateDataStore         pdata_;
+    pthread_mutex_t          lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::ComBox<tt::IUnknown> dispatchable_;
+    std::vector<BoundSlot>   inputs_;
+    std::vector<BoundSlot>   outputs_;
+    BoundSlot                temp_;
+    BoundSlot                persistent_;
+
+    static void parse_bindings(UINT32 count, const DML_BINDING_DESC *descs, std::vector<BoundSlot> &out)
+    {
+        out.clear();
+        if (count == 0 || !descs || !tt_probe_read_array(descs, count, sizeof(DML_BINDING_DESC)))
+            return;
+        out.reserve(count);
+        for (UINT32 i = 0; i < count; ++i) {
+            DML_BINDING_DESC d = {};
+            memcpy(&d, descs + i, sizeof(d));
+            BoundSlot slot = {};
+            if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
+                tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
+                DML_BUFFER_BINDING bb = {};
+                memcpy(&bb, d.Desc, sizeof(bb));
+                if (bb.Buffer) {
+                    slot.res = tt::ComBox<tt::IUnknown>::retain(bb.Buffer);
+                    slot.offset = bb.Offset;
+                    slot.size = bb.SizeInBytes;
+                }
+            }
+            out.push_back(std::move(slot));
+        }
+    }
+
+    static BoundSlot parse_single(const DML_BINDING_DESC *desc)
+    {
+        BoundSlot slot = {};
+        if (!desc || !tt_probe_read_obj(desc)) return slot;
+        DML_BINDING_DESC d = {};
+        memcpy(&d, desc, sizeof(d));
+        if (d.Type == DML_BINDING_TYPE_BUFFER && d.Desc &&
+            tt_probe_read_obj(static_cast<const DML_BUFFER_BINDING *>(d.Desc))) {
+            DML_BUFFER_BINDING bb = {};
+            memcpy(&bb, d.Desc, sizeof(bb));
+            if (bb.Buffer) {
+                slot.res = tt::ComBox<tt::IUnknown>::retain(bb.Buffer);
+                slot.offset = bb.Offset;
+                slot.size = bb.SizeInBytes;
+            }
+        }
+        return slot;
+    }
+
+public:
+    explicit DmlBindingTable(DmlDevice *dev);
+    ~DmlBindingTable();
+
+    void snapshot(std::vector<BoundSlot> &ins, std::vector<BoundSlot> &outs)
+    {
+        tt::ScopedLock lk(lock_);
+        ins = inputs_;
+        outs = outputs_;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLBindingTable });
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+    HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
+
+    void WINAPI BindInputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
+    {
+        std::vector<BoundSlot> next, old;
+        parse_bindings(bindingCount, bindings, next);
+        {
+            tt::ScopedLock lk(lock_);
+            old.swap(inputs_);
+            inputs_.swap(next);
+        }
+        old.clear();
+    }
+
+    void WINAPI BindOutputs(UINT32 bindingCount, const DML_BINDING_DESC *bindings) override
+    {
+        std::vector<BoundSlot> next, old;
+        parse_bindings(bindingCount, bindings, next);
+        {
+            tt::ScopedLock lk(lock_);
+            old.swap(outputs_);
+            outputs_.swap(next);
+        }
+        old.clear();
+    }
+
+    void WINAPI BindTemporaryResource(const DML_BINDING_DESC *binding) override
+    {
+        BoundSlot next = parse_single(binding);
+        BoundSlot old;
+        {
+            tt::ScopedLock lk(lock_);
+            old = std::move(temp_);
+            temp_ = std::move(next);
+        }
+    }
+
+    void WINAPI BindPersistentResource(const DML_BINDING_DESC *binding) override
+    {
+        BoundSlot next = parse_single(binding);
+        BoundSlot old;
+        {
+            tt::ScopedLock lk(lock_);
+            old = std::move(persistent_);
+            persistent_ = std::move(next);
+        }
+    }
+
+    HRESULT WINAPI Reset(const DML_BINDING_TABLE_DESC *desc) override
+    {
+        tt::ComBox<tt::IUnknown> next_disp;
+        if (desc) {
+            if (!tt_probe_read_obj(desc)) return E_POINTER;
+            DML_BINDING_TABLE_DESC d = {};
+            memcpy(&d, desc, sizeof(d));
+            if (d.Dispatchable) {
+                if (!DmlCompiledOperator::acquire(d.Dispatchable) &&
+                    !DmlOperatorInitializer::acquire(d.Dispatchable))
+                    return E_INVALIDARG;
+                next_disp = tt::ComBox<tt::IUnknown>::retain(d.Dispatchable);
+            }
+        }
+        tt::ComBox<tt::IUnknown> old_disp;
+        std::vector<BoundSlot> old_in, old_out;
+        BoundSlot old_tmp, old_pers;
+        {
+            tt::ScopedLock lk(lock_);
+            old_disp = std::move(dispatchable_);
+            dispatchable_ = std::move(next_disp);
+            old_in.swap(inputs_);
+            old_out.swap(outputs_);
+            old_tmp = std::move(temp_);
+            old_pers = std::move(persistent_);
+        }
+        return S_OK;
+    }
+};
+
+class DmlCommandRecorder final : public tt::LiveCom<DmlCommandRecorder, IDMLCommandRecorder> {
+    DmlDevice       *dev_;
+    PrivateDataStore pdata_;
+public:
+    explicit DmlCommandRecorder(DmlDevice *dev);
+    ~DmlCommandRecorder();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IDMLObject, &IID_IDMLDeviceChild, &IID_IDMLCommandRecorder });
+    }
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+    HRESULT WINAPI GetDevice(const GUID &riid, void **ppv) override;
+
+    void WINAPI RecordDispatch(tt::IUnknown *commandList, IDMLDispatchable *dispatchable,
+                               IDMLBindingTable *bindings) override
+    {
+        if (!commandList || !tt_probe_com_iface(commandList, 3, true)) return;
+        if (!dispatchable || !bindings) return;
+        auto bt = DmlBindingTable::acquire(bindings);
+        if (!bt) return;
+
+        /* OperatorInitializer requires no persistent state setup for our CPU kernels */
+        if (DmlOperatorInitializer::acquire(dispatchable)) return;
+
+        auto co = DmlCompiledOperator::acquire(dispatchable);
+        if (!co) return;
+
+        std::vector<BoundSlot> ins, outs;
+        bt->snapshot(ins, outs);
+
+        std::vector<MappedBinding> m_ins(ins.size());
+        std::vector<MappedBinding> m_outs(outs.size());
+        for (size_t i = 0; i < ins.size(); ++i) {
+            if (ins[i].res && ins[i].size > 0)
+                map_binding(ins[i].res, ins[i].offset, ins[i].size, false, &m_ins[i]);
+        }
+        for (size_t i = 0; i < outs.size(); ++i) {
+            if (outs[i].res && outs[i].size > 0)
+                map_binding(outs[i].res, outs[i].offset, outs[i].size, true, &m_outs[i]);
+        }
+
+        execute_operator_cpu(co->spec(), m_ins, m_outs);
+
+        for (auto &mb : m_outs) unmap_binding(mb, true);
+        for (auto &mb : m_ins)  unmap_binding(mb, false);
+    }
+};
+
+class DmlDevice final : public tt::LiveCom<DmlDevice, IDMLDevice1> {
+    tt::ComBox<tt::IUnknown> d3d12_dev_;
+    UINT32                   create_flags_ = 0;
+    UINT32                   min_fl_ = DML_FEATURE_LEVEL_1_0;
+    BOOL                     mute_debug_ = FALSE;
+    PrivateDataStore         pdata_;
+
+public:
+    DmlDevice(tt::ComBox<tt::IUnknown> d3d12_dev, UINT32 flags, UINT32 min_fl)
+        : d3d12_dev_(std::move(d3d12_dev)), create_flags_(flags), min_fl_(min_fl) {}
+
+    ~DmlDevice() { d3d12_dev_.reset(); }
+
+    void set_mute_debug(BOOL m) { __atomic_store_n(&mute_debug_, m ? TRUE : FALSE, __ATOMIC_RELEASE); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g = {};
+        if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+        if (g == IID_IUnknown || g == IID_IDMLObject || g == IID_IDMLDevice || g == IID_IDMLDevice1) {
+            AddRef();
+            *out = static_cast<IDMLDevice1 *>(this);
+            return S_OK;
+        }
+        if (g == IID_IDMLDebugDevice) {
+            if (!(create_flags_ & DML_CREATE_DEVICE_FLAG_DEBUG)) return E_NOINTERFACE;
+            auto *dbg = new (std::nothrow) DmlDebugTearoff(this);
+            if (!dbg) return E_OUTOFMEMORY;
+            *out = static_cast<IDMLDebugDevice *>(dbg);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+
+    HRESULT WINAPI GetPrivateData(const GUID &g, UINT32 *sz, void *d) override { return pdata_.get(g, sz, d); }
+    HRESULT WINAPI SetPrivateData(const GUID &g, UINT32 sz, const void *d) override { return pdata_.set(g, sz, d); }
+    HRESULT WINAPI SetPrivateDataInterface(const GUID &g, const tt::IUnknown *d) override { return pdata_.set_iface(g, d); }
+    HRESULT WINAPI SetName(const WCHAR *name) override { return pdata_.set_name(name); }
+
+    HRESULT WINAPI CheckFeatureSupport(UINT32 feature, UINT32 featureQueryDataSize,
+                                       const void *featureQueryData,
+                                       UINT32 featureSupportDataSize,
+                                       void *featureSupportData) override
+    {
+        if (!featureSupportData || featureSupportDataSize == 0 ||
+            !tt_mem_writable(featureSupportData, featureSupportDataSize))
+            return E_INVALIDARG;
+
+        if (feature == DML_FEATURE_TENSOR_DATA_TYPE_SUPPORT) {
+            if (featureQueryDataSize != sizeof(DML_FEATURE_QUERY_TENSOR_DATA_TYPE_SUPPORT) ||
+                !featureQueryData || !tt_mem_readable(featureQueryData, featureQueryDataSize) ||
+                featureSupportDataSize != sizeof(DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT))
+                return E_INVALIDARG;
+            DML_FEATURE_QUERY_TENSOR_DATA_TYPE_SUPPORT q = {};
+            memcpy(&q, featureQueryData, sizeof(q));
+            DML_FEATURE_DATA_TENSOR_DATA_TYPE_SUPPORT out = {};
+            out.IsSupported = dtype_bytes(q.DataType) != 0 ? TRUE : FALSE;
+            memcpy(featureSupportData, &out, sizeof(out));
+            return S_OK;
+        }
+
+        if (feature == DML_FEATURE_FEATURE_LEVELS) {
+            if (featureQueryDataSize != sizeof(DML_FEATURE_QUERY_FEATURE_LEVELS) ||
+                !featureQueryData || !tt_mem_readable(featureQueryData, featureQueryDataSize) ||
+                featureSupportDataSize != sizeof(DML_FEATURE_DATA_FEATURE_LEVELS))
+                return E_INVALIDARG;
+            DML_FEATURE_QUERY_FEATURE_LEVELS q = {};
+            memcpy(&q, featureQueryData, sizeof(q));
+            if (q.RequestedFeatureLevelCount == 0 || !q.RequestedFeatureLevels ||
+                !tt_probe_read_array(q.RequestedFeatureLevels, q.RequestedFeatureLevelCount, sizeof(UINT32)))
+                return E_INVALIDARG;
+            UINT32 best = 0;
+            for (UINT32 i = 0; i < q.RequestedFeatureLevelCount; ++i) {
+                UINT32 fl = 0;
+                memcpy(&fl, q.RequestedFeatureLevels + i, sizeof(fl));
+                if (fl >= DML_FEATURE_LEVEL_1_0 && fl <= DML_MAX_FEATURE_LEVEL && fl > best)
+                    best = fl;
+            }
+            if (best == 0) return DXGI_ERROR_UNSUPPORTED_;
+            DML_FEATURE_DATA_FEATURE_LEVELS out = { best };
+            memcpy(featureSupportData, &out, sizeof(out));
+            return S_OK;
+        }
+
+        return E_INVALIDARG;
+    }
+
+    HRESULT WINAPI CreateOperator(const DML_OPERATOR_DESC *desc, const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        OperatorSpec spec;
+        if (!parse_operator_desc(desc, &spec)) return E_INVALIDARG;
+        auto *op = new (std::nothrow) DmlOperator(this, std::move(spec));
+        if (!op) return E_OUTOFMEMORY;
+        op->publish();
+        HRESULT hr = op->QueryInterface(iid, ppv);
+        op->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI CompileOperator(IDMLOperator *op, UINT32 flags, const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        if (flags & ~DML_EXECUTION_FLAG_VALID_MASK) return E_INVALIDARG;
+        auto live_op = DmlOperator::acquire(op);
+        if (!live_op || live_op->device() != this) return E_INVALIDARG;
+        auto *co = new (std::nothrow) DmlCompiledOperator(this, live_op->spec(), flags);
+        if (!co) return E_OUTOFMEMORY;
+        co->publish();
+        HRESULT hr = co->QueryInterface(iid, ppv);
+        co->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI CreateOperatorInitializer(UINT32 operatorCount,
+                                             IDMLCompiledOperator *const *operators,
+                                             const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        auto *init = new (std::nothrow) DmlOperatorInitializer(this);
+        if (!init) return E_OUTOFMEMORY;
+        HRESULT hr = init->Reset(operatorCount, operators);
+        if (hr < 0) {
+            init->Release();
+            return hr;
+        }
+        init->publish();
+        hr = init->QueryInterface(iid, ppv);
+        init->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI CreateCommandRecorder(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        auto *rec = new (std::nothrow) DmlCommandRecorder(this);
+        if (!rec) return E_OUTOFMEMORY;
+        rec->publish();
+        HRESULT hr = rec->QueryInterface(iid, ppv);
+        rec->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI CreateBindingTable(const DML_BINDING_TABLE_DESC *desc,
+                                      const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        auto *bt = new (std::nothrow) DmlBindingTable(this);
+        if (!bt) return E_OUTOFMEMORY;
+        if (desc) {
+            HRESULT hr = bt->Reset(desc);
+            if (hr < 0) {
+                bt->Release();
+                return hr;
+            }
+        }
+        bt->publish();
+        HRESULT hr = bt->QueryInterface(iid, ppv);
+        bt->Release();
+        return hr;
+    }
+
+    HRESULT WINAPI Evict(UINT32 count, IDMLPageable *const *ppObjects) override
+    {
+        if (count > 0 && (!ppObjects || !tt_probe_read_array(ppObjects, count, sizeof(void *))))
+            return E_INVALIDARG;
+        for (UINT32 i = 0; i < count; ++i) {
+            IDMLPageable *p = nullptr;
+            memcpy(&p, ppObjects + i, sizeof(p));
+            if (!p || (!DmlCompiledOperator::acquire(p) && !DmlOperatorInitializer::acquire(p)))
+                return E_INVALIDARG;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI MakeResident(UINT32 count, IDMLPageable *const *ppObjects) override
+    {
+        return Evict(count, ppObjects);
+    }
+
+    HRESULT WINAPI GetDeviceRemovedReason() override
+    {
+        return S_OK;
+    }
+
+    HRESULT WINAPI GetParentDevice(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        tt::IUnknown *d = d3d12_dev_.get();
+        if (!d || !tt_probe_com_iface(d, 3, true)) return E_FAIL;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = d->QueryInterface(iid, ppv); }
+        return hr;
+    }
+
+    HRESULT WINAPI CompileGraph(const DML_GRAPH_DESC *desc, UINT32 flags,
+                                const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID iid = {};
+        if (!tt_probe_guid_ref(riid, &iid)) return E_POINTER;
+        if (flags & ~DML_EXECUTION_FLAG_VALID_MASK) return E_INVALIDARG;
+        if (!desc || !tt_probe_read_obj(desc)) return E_INVALIDARG;
+        DML_GRAPH_DESC gd = {};
+        memcpy(&gd, desc, sizeof(gd));
+        if (gd.NodeCount == 0 || !gd.Nodes || !tt_probe_read_array(gd.Nodes, gd.NodeCount, sizeof(DML_GRAPH_NODE_DESC)))
+            return E_INVALIDARG;
+        /* Single-node operator graph fast path */
+        if (gd.NodeCount == 1) {
+            DML_GRAPH_NODE_DESC nd = {};
+            memcpy(&nd, gd.Nodes, sizeof(nd));
+            if (nd.Type == 1 /* DML_GRAPH_NODE_TYPE_OPERATOR */ && nd.Desc &&
+                tt_probe_read_obj(static_cast<IDMLOperator *const *>(nd.Desc))) {
+                IDMLOperator *op = nullptr;
+                memcpy(&op, nd.Desc, sizeof(op));
+                return CompileOperator(op, flags, iid, ppv);
+            }
+        }
+        return E_NOTIMPL;
+    }
+};
+
+/* ---- Out-of-line DmlDevice-dependent methods ---- */
+
+DmlDebugTearoff::DmlDebugTearoff(DmlDevice *dev) : parent_(dev) { parent_->AddRef(); }
+DmlDebugTearoff::~DmlDebugTearoff() { if (parent_) parent_->Release(); }
+
+HRESULT WINAPI DmlDebugTearoff::QueryInterface(const GUID &iid, void **out)
+{
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    GUID g = {};
+    if (!tt_probe_guid_ref(iid, &g)) return E_POINTER;
+    if (g == IID_IUnknown || g == IID_IDMLDebugDevice) {
+        AddRef();
+        *out = static_cast<IDMLDebugDevice *>(this);
+        return S_OK;
+    }
+    return parent_->QueryInterface(g, out);
+}
+
+ULONG WINAPI DmlDebugTearoff::Release()
+{
+    LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+    if (!r) delete this;
+    return (ULONG)r;
+}
+
+void WINAPI DmlDebugTearoff::SetMuteDebugOutput(BOOL mute) { parent_->set_mute_debug(mute); }
+
+DmlOperator::DmlOperator(DmlDevice *dev, OperatorSpec spec) : dev_(dev), spec_(std::move(spec)) { dev_->AddRef(); }
+DmlOperator::~DmlOperator() { if (dev_) dev_->Release(); }
+HRESULT WINAPI DmlOperator::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+DmlCompiledOperator::DmlCompiledOperator(DmlDevice *dev, OperatorSpec spec, UINT32 flags)
+    : dev_(dev), spec_(std::move(spec)), exec_flags_(flags) { dev_->AddRef(); }
+DmlCompiledOperator::~DmlCompiledOperator() { if (dev_) dev_->Release(); }
+HRESULT WINAPI DmlCompiledOperator::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+DmlOperatorInitializer::DmlOperatorInitializer(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
+DmlOperatorInitializer::~DmlOperatorInitializer()
+{
+    ops_.clear();
+    if (dev_) dev_->Release();
+}
+HRESULT WINAPI DmlOperatorInitializer::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+DmlBindingTable::DmlBindingTable(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
+DmlBindingTable::~DmlBindingTable()
+{
+    inputs_.clear();
+    outputs_.clear();
+    temp_.res.reset();
+    persistent_.res.reset();
+    dispatchable_.reset();
+    if (dev_) dev_->Release();
+}
+HRESULT WINAPI DmlBindingTable::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+DmlCommandRecorder::DmlCommandRecorder(DmlDevice *dev) : dev_(dev) { dev_->AddRef(); }
+DmlCommandRecorder::~DmlCommandRecorder() { if (dev_) dev_->Release(); }
+HRESULT WINAPI DmlCommandRecorder::GetDevice(const GUID &riid, void **ppv) { return dev_->QueryInterface(riid, ppv); }
+
+static HRESULT create_dml_device_impl(tt::IUnknown *d3d12Device, UINT32 flags, UINT32 minFeatureLevel,
+                                      const GUID *riid, void **ppv)
+{
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID iid = {};
+    if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;
+    if (flags & ~DML_CREATE_DEVICE_FLAG_DEBUG) return E_INVALIDARG;
+    if (minFeatureLevel < DML_FEATURE_LEVEL_1_0) return E_INVALIDARG;
+    if (minFeatureLevel > DML_MAX_FEATURE_LEVEL) return DXGI_ERROR_UNSUPPORTED_;
+    if (!d3d12Device || !tt_probe_com_iface(d3d12Device, 3, true)) return E_INVALIDARG;
+
+    tt::IUnknown *d3d12 = nullptr;
+    HRESULT hr = E_NOINTERFACE;
+    { tt::AppCall app; hr = d3d12Device->QueryInterface(IID_ID3D12Device, (void **)&d3d12); }
+    if (hr < 0 || !d3d12) return E_INVALIDARG;
+
+    auto box = tt::ComBox<tt::IUnknown>::adopt(d3d12);
+    if (!box) return E_OUTOFMEMORY;
+
+    auto *dev = new (std::nothrow) DmlDevice(std::move(box), flags, minFeatureLevel);
+    if (!dev) return E_OUTOFMEMORY;
+    dev->publish();
+    hr = dev->QueryInterface(iid, ppv);
+    dev->Release();
+    return hr;
+}
+
+} /* namespace tt_dml */
+
+/* ==================================================================
+ *  Exported C Entry Points (DirectML.dll — fallback builtin)
+ * ================================================================== */
+
+static WINAPI HRESULT tt_DMLCreateDevice(tt::IUnknown *d3d12Device, uint32_t flags,
+                                         const GUID *riid, void **ppv)
+{
+    return tt_dml::create_dml_device_impl(d3d12Device, flags, tt_dml::DML_FEATURE_LEVEL_1_0, riid, ppv);
+}
+
+static WINAPI HRESULT tt_DMLCreateDevice1(tt::IUnknown *d3d12Device, uint32_t flags,
+                                          uint32_t minimumFeatureLevel,
+                                          const GUID *riid, void **ppv)
+{
+    return tt_dml::create_dml_device_impl(d3d12Device, flags, minimumFeatureLevel, riid, ppv);
+}
+
+static WINAPI HRESULT tt_DMLCreateDeviceFromD3D12CommandQueue(tt::IUnknown *d3d12CommandQueue,
+                                                              uint32_t flags,
+                                                              const GUID *riid, void **ppv)
+{
+    if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+    GUID iid = {};
+    if (!tt_probe_read_guid(riid, &iid)) return E_POINTER;
+    if (!d3d12CommandQueue || !tt_probe_com_iface(d3d12CommandQueue, 8, true)) return E_INVALIDARG;
+
+    auto get_dev = (HRESULT (WINAPI *)(tt::IUnknown *, const GUID &, void **))tt_dml::com_vslot(d3d12CommandQueue, 7);
+    tt::IUnknown *d3d12 = nullptr;
+    HRESULT hr = E_FAIL;
+    { tt::AppCall app; hr = get_dev(d3d12CommandQueue, tt_dml::IID_ID3D12Device, (void **)&d3d12); }
+    if (hr < 0 || !d3d12) return E_INVALIDARG;
+
+    hr = tt_dml::create_dml_device_impl(d3d12, flags, tt_dml::DML_FEATURE_LEVEL_1_0, &iid, ppv);
+    tt::com_release_safe(d3d12);
+    return hr;
+}
+
+TT_EXPORTS("directml", directml_exports,
+    TT_X(DMLCreateDevice),
+    TT_X(DMLCreateDevice1),
+    TT_X(DMLCreateDeviceFromD3D12CommandQueue))
