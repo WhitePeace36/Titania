@@ -203,7 +203,10 @@ static WINAPI BOOL tt_AnimateWindow(HWND hwnd, DWORD dwTime, DWORD dwFlags)
         pSw(hwnd, SW_HIDE);
     } else {
         pSw(hwnd, (dwFlags & 0x00020000u /* AW_ACTIVATE */) ? SW_SHOWNORMAL : 4 /* SW_SHOWNOACTIVATE */);
-        if (pIr) pIr(hwnd, nullptr, TRUE);
+        if (pIr) {
+            tt_window *aw = tt_window_get(hwnd);
+            if (aw && !tt_window_is_unredirected_layered(aw)) pIr(hwnd, nullptr, TRUE);
+        }
     }
     return TRUE;
 }

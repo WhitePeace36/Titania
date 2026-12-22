@@ -777,10 +777,12 @@ void tt_user32::handle_internal(MSG *m)
         if (w->visible && w->wl) sync_backend(w);
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-        pthread_mutex_lock(&upd_lock);
-        __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&upd_lock);
-        mark_needs_paint(w);
+        if (!tt_window_is_unredirected_layered(w)) {
+            pthread_mutex_lock(&upd_lock);
+            __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&upd_lock);
+            mark_needs_paint(w);
+        }
         return;
     }
     RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
@@ -816,10 +818,12 @@ void tt_user32::handle_internal(MSG *m)
         }
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-        pthread_mutex_lock(&upd_lock);
-        __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&upd_lock);
-        mark_needs_paint(w);
+        if (!tt_window_is_unredirected_layered(w)) {
+            pthread_mutex_lock(&upd_lock);
+            __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&upd_lock);
+            mark_needs_paint(w);
+        }
     } else if (max_changed && !w->minimized) {
         send_size_move(w);
     }

@@ -1103,6 +1103,7 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
     bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
     if (children && (f & (RDW_INVALIDATE_ | RDW_VALIDATE_))) {
         for (tt_window *c : visible_children(w)) {
+            if ((f & RDW_INVALIDATE_) && tt_window_is_unredirected_layered(c)) continue;
             /* the part of rgn over the child, in the child's client coordinates; the parent paints over
              * the child's frame too, so a child whose frame it touches draws its frame again */
             bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
@@ -1119,8 +1120,10 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
             pixman_region32_fini(&k);
         }
     } else if (children && (f & (RDW_INTERNALPAINT_ | RDW_NOINTERNALPAINT_))) {
-        for (tt_window *c : visible_children(w))
+        for (tt_window *c : visible_children(w)) {
+            if ((f & RDW_INTERNALPAINT_) && tt_window_is_unredirected_layered(c)) continue;
             redraw_rgn(c, nullptr, f, depth + 1);
+        }
     }
     pixman_region32_fini(&win); pixman_region32_fini(&cl);
 }
@@ -1144,7 +1147,7 @@ void tt_user32::redraw_tree(tt_window *root)
 void tt_user32::redraw_parent_area(tt_window *child, RECT r)
 {
     tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
-    if (!p || r.right <= r.left || r.bottom <= r.top) return;
+    if (!p || tt_window_is_unredirected_layered(p) || r.right <= r.left || r.bottom <= r.top) return;
     pixman_region32_t g; pixman_region32_init_rect(&g, r.left, r.top, (unsigned)(r.right - r.left), (unsigned)(r.bottom - r.top));
     redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
     pixman_region32_fini(&g);
@@ -1152,7 +1155,7 @@ void tt_user32::redraw_parent_area(tt_window *child, RECT r)
 void tt_user32::redraw_parent_on_child_resize(tt_window *child, const RECT &old_r)
 {
     tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
-    if (!p) return;
+    if (!p || tt_window_is_unredirected_layered(p)) return;
     pixman_region32_t old_g, new_g, unc;
     if (old_r.right > old_r.left && old_r.bottom > old_r.top)
         pixman_region32_init_rect(&old_g, old_r.left, old_r.top, (unsigned)(old_r.right - old_r.left), (unsigned)(old_r.bottom - old_r.top));
@@ -1223,17 +1226,17 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
             pixman_region32_init(&nw);
         if (is_composited) {
             pixman_region32_union(&unc, &unc, &nw);
-            if (pixman_region32_not_empty(&unc)) upd_add(p, &unc, true);
+            if (pixman_region32_not_empty(&unc) && !tt_window_is_unredirected_layered(p)) upd_add(p, &unc, true);
         } else {
             pixman_region32_subtract(&unc, &unc, &nw);
-            if (pixman_region32_not_empty(&unc))
+            if (pixman_region32_not_empty(&unc) && !tt_window_is_unredirected_layered(p))
                 redraw_rgn(p, &unc, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_NOCHILDREN_);
         }
         pixman_region32_fini(&unc); pixman_region32_fini(&nw);
     }
     /* 2. Child update region: WS_EX_COMPOSITED invalidates child client clipped to parent client (msg.c:9603). */
     RECT wc = tt_rect_load(&w->client);
-    if (is_composited) {
+    if (is_composited && !tt_window_is_unredirected_layered(w)) {
         LONG cw = wc.right - wc.left, ch = wc.bottom - wc.top;
         LONG ox = wr.left + wc.left, oy = wr.top + wc.top;
         RECT cc = { std::max<LONG>(0, pc.left - ox), std::max<LONG>(0, pc.top - oy),
@@ -1248,7 +1251,7 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
     /* 3. Clip w's existing update region to new visible bounds and map it to parent & children. */
     clip_update_locked(w);
     if (w->update && pixman_region32_not_empty(w->update)) {
-        if (!is_composited) {
+        if (!is_composited && !tt_window_is_unredirected_layered(p)) {
             pixman_region32_t pu;
             pixman_region32_init(&pu);
             pixman_region32_copy(&pu, w->update);
@@ -1257,6 +1260,7 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, 
             pixman_region32_fini(&pu);
         }
         for (tt_window *c : visible_children(w)) {
+            if (tt_window_is_unredirected_layered(c)) continue;
             RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
             pixman_region32_t cu;
             pixman_region32_init(&cu);
@@ -2019,7 +2023,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
             }
             tt_wl_show(w->wl, show);
         }
-        if (show && !was) redraw_tree(w);
+        if (show && !was && !tt_window_is_unredirected_layered(w)) redraw_tree(w);
         if (!show && was && tt_is_child(w)) redraw_parent_area(w, tt_rect_load(&w->rect));
         if (show != was) {
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);

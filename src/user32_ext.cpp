@@ -262,10 +262,11 @@ void tt_layered_compose(tt_window *w)
     if (!w || !w->wl) return;
     int a = 255; uint32_t key = ~0u; bool pa = false;
     if (w->exstyle & WS_EX_LAYERED_) {
-        if (w->lw_state == 1) {
+        uint8_t lws = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
+        if (lws == 1) {
             if (w->lw_flags & LWA_ALPHA_) a = w->lw_alpha;
             if (w->lw_flags & LWA_COLORKEY_) key = w->lw_key & 0xFFFFFF;
-        } else if (w->lw_state == 2) {
+        } else if (lws == 2) {
             if (w->ulw_flags & ULW_ALPHA_) { a = w->ulw_alpha; pa = w->ulw_pixel_alpha; }
             if (w->ulw_flags & ULW_COLORKEY_) key = w->ulw_key & 0xFFFFFF;
         }
@@ -281,8 +282,9 @@ void tt_layered_exstyle(tt_window *w, DWORD old_ex)
     if (!(w->exstyle & WS_EX_LAYERED_)) {
         /* Win11: removing WS_EX_LAYERED resets attributes (GetLayeredWindowAttributes fails),
          * while alpha==0 click-through persists until SetWindowPos/SWP_FRAMECHANGED (input.c:4579). */
-        bool zero_alpha = w->lw_state == 1 && (w->lw_flags & LWA_ALPHA_) && w->lw_alpha == 0;
-        w->lw_state = 0; w->lw_alpha = 0; w->lw_flags = zero_alpha ? 0x80u : 0u; w->lw_key = 0;
+        bool zero_alpha = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 && (w->lw_flags & LWA_ALPHA_) && w->lw_alpha == 0;
+        __atomic_store_n(&w->lw_state, 0, __ATOMIC_RELEASE);
+        w->lw_alpha = 0; w->lw_flags = zero_alpha ? 0x80u : 0u; w->lw_key = 0;
     } else {
         w->lw_flags &= (LWA_ALPHA_ | LWA_COLORKEY_);
     }
@@ -295,12 +297,12 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
     if (!(w->exstyle & WS_EX_LAYERED_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* only the constant alpha changes (a fade): the compositor applies it, nothing is repainted (review 99
      * L3: every call repainted the whole window, a fade animation each frame) */
-    bool alpha_only = w->lw_state == 1 && (flags & (LWA_ALPHA_ | LWA_COLORKEY_)) == w->lw_flags && (!(flags & LWA_COLORKEY_) || key == w->lw_key);
+    bool alpha_only = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 && (flags & (LWA_ALPHA_ | LWA_COLORKEY_)) == w->lw_flags && (!(flags & LWA_COLORKEY_) || key == w->lw_key);
     /* only what the flags name changes; both start at 0 (Windows since Vista) */
     if (flags & LWA_ALPHA_) w->lw_alpha = alpha;
     if (flags & LWA_COLORKEY_) w->lw_key = key;
     w->lw_flags = (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_));
-    w->lw_state = 1;
+    __atomic_store_n(&w->lw_state, 1, __ATOMIC_RELEASE);
     tt_layered_compose(w);
     if (alpha_only && w->wl && tt_wl_commit_alpha(w->wl)) return TRUE;
     redraw_all(h);
@@ -311,7 +313,7 @@ static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     /* not layered, not set up, or set up by UpdateLayeredWindow: nothing to tell */
-    if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!(w->exstyle & WS_EX_LAYERED_) || __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (key) *key = w->lw_key;
     if (alpha) *alpha = w->lw_alpha;
     if (flags) *flags = w->lw_flags & (LWA_ALPHA_ | LWA_COLORKEY_);
@@ -325,7 +327,7 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
+    if (!(w->exstyle & WS_EX_LAYERED_) || __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 || (flags & ~(DWORD)(ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_ | ULW_EX_NORESIZE_)) ||
         ((flags & ULW_EX_NORESIZE_) && !indirect)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if ((flags & ULW_ALPHA_) && !bf) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
     RECT wr = tt_rect_load(&w->rect);
@@ -352,11 +354,11 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
             tt_gdi_window_resized(h);
         }
     }
-    w->lw_state = 2;
     w->ulw_flags = (uint8_t)(flags & (ULW_COLORKEY_ | ULW_ALPHA_ | ULW_OPAQUE_));
     w->ulw_key = key;
     w->ulw_alpha = (flags & ULW_ALPHA_) && bf ? bf[2] : 255;               /* BLENDFUNCTION.SourceConstantAlpha */
     w->ulw_pixel_alpha = (flags & ULW_ALPHA_) && bf && (bf[3] & 1);       /* AlphaFormat AC_SRC_ALPHA */
+    __atomic_store_n(&w->lw_state, 2, __ATOMIC_RELEASE);
     tt_layered_compose(w);
     if (!src) return TRUE;   /* only moved */
     int cx = sz ? sz->cx : cur_w, cy = sz ? sz->cy : cur_h;
@@ -590,7 +592,7 @@ static WINAPI BOOL tt_LockWindowUpdate(HWND h)
         __atomic_store_n(&locked_window, nullptr, __ATOMIC_RELEASE);
         pthread_mutex_unlock(&lock_update_lock);
         if (was) tt_gdi_lock_update_changed(was);
-        if (was && tt_window_get(was))
+        if (tt_window *ww = was ? tt_window_get(was) : nullptr; ww && !tt_window_is_unredirected_layered(ww))
             u32<BOOL (WINAPI *)(HWND, const RECT *, void *, UINT)>("RedrawWindow")(was, nullptr, nullptr, 0x0001 | 0x0004 | 0x0080 | 0x0400);   /* INVALIDATE|ERASE|ALLCHILDREN|FRAME */
         return TRUE;
     }

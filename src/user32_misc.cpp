@@ -1799,7 +1799,7 @@ static HWND window_from_point_impl(POINT pt, bool send_hittest)
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
         if (!c->visible || c->minimized || !on_window(c, pt)) return false;
         if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
-        if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && c->lw_state == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0)) return false;
+        if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && __atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE) == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0)) return false;
         if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
             if (!me || c->thread != me) return false;
         }
@@ -2319,7 +2319,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             /* Top-level HTTRANSPARENT passes through to a visible window behind it on the same or attached input queue. */
             tt_window *next = topmost_child(NULL, [&](tt_window *c) {
                 if (c == w || !c->visible || c->minimized || !z_above(w, c) || !on_window(c, m->pt)) return false;
-                if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (c->lw_state == 1 && (c->lw_flags & 2) && c->lw_alpha == 0)))) return false;
+                if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (__atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE) == 1 && (c->lw_flags & 2) && c->lw_alpha == 0)))) return false;
                 return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
             });
             if (!next) return false;

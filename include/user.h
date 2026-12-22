@@ -158,6 +158,17 @@ static inline bool tt_window_wants_ssd(const tt_window *w)
 {
     return w && !w->fullscreen && !__atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE) && !tt_is_child(w) && (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
 }
+/* UpdateLayeredWindow-managed layered window (lw_state == 2). */
+static inline bool tt_window_is_ulw(const tt_window *w)
+{
+    return w && (w->exstyle & 0x80000u /* WS_EX_LAYERED */) && __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 2;
+}
+/* Unredirected layered window (WS_EX_LAYERED without SetLayeredWindowAttributes): neither uninitialized (0)
+ * nor UpdateLayeredWindow (2) receives automatic/implicit WM_PAINT, WM_NCPAINT, or WM_ERASEBKGND on Win11. */
+static inline bool tt_window_is_unredirected_layered(const tt_window *w)
+{
+    return w && (w->exstyle & 0x80000u /* WS_EX_LAYERED */) && __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1;
+}
 static inline bool tt_can_activate_window(const tt_window *w)
 {
     return w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !w->destroying &&

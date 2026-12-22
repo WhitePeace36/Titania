@@ -751,7 +751,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         }
         /* a top-level window this call showed gets its frame and background drawn now, before WM_WINDOWPOSCHANGED (Windows; a
          * child paints later); SWP_FRAMECHANGED on a visible window also erases before WM_WINDOWPOSCHANGED */
-        if (now_visible && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | SWP_NOREDRAW))) {
+        if (now_visible && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | SWP_NOREDRAW)) && !tt_window_is_unredirected_layered(w)) {
             if (!was_visible && !tt_is_child(w) && !(orig_flags & 0x1800) && shown_on_screen(w)) {
                 erase_now(h);
                 erased_now = true;
@@ -844,15 +844,16 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     bool full_redraw = ((new_cw != old_cw) && (w->cls->style & 0x2u /* CS_HREDRAW */)) ||
                        ((new_ch != old_ch) && (w->cls->style & 0x1u /* CS_VREDRAW */)) ||
                        (flags & 0x0100u /* SWP_NOCOPYBITS */) != 0 || !was_visible;
+    bool unred_layered = tt_window_is_unredirected_layered(w);
     if (tt_is_child(w) && now_visible && !(flags & SWP_NOREDRAW)) {
         if (!was_visible) {
             if (tt_window *pw = tt_window_get(w->parent); pw && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */))
                 redraw_parent_area(w, fin_r);
-            redraw_tree(w);
+            if (!unred_layered) redraw_tree(w);
         } else if (changed || z_changed) {
             if (resized) {
                 redraw_parent_on_child_resize(w, old);
-                if (full_redraw) redraw_tree(w);
+                if (full_redraw && !unred_layered) redraw_tree(w);
             } else if (moved || z_changed) {
                 propagate_child_move_update(w, old, z_changed);
             }
@@ -862,10 +863,10 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     }
     if (frame_changed || (flags & SWP_SHOWWINDOW)) w->lw_flags &= (uint8_t)~0x80u;
     if (resized || memcmp(&old_client, &fin_c, sizeof old_client)) {   /* the frame is drawn again */
-        if (!erased_now) set_paint_flags(w, true, false, false);
-        if (!(flags & SWP_NOREDRAW) && !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2))
+        if (!erased_now && !unred_layered) set_paint_flags(w, true, false, false);
+        if (!(flags & SWP_NOREDRAW) && !unred_layered)
             invalidate_resize_update(w, old_cw, old_ch, erased_now, full_redraw);
-    } else if (frame_changed && !(flags & SWP_NOREDRAW) && (flags & 0x2000 /* SWP_DEFERERASE */)) {
+    } else if (frame_changed && !(flags & SWP_NOREDRAW) && (flags & 0x2000 /* SWP_DEFERERASE */) && !unred_layered) {
         set_paint_flags(w, true, true, false, true);
     }
     embed_sync(w);
@@ -1050,7 +1051,7 @@ void tt_set_window_pos_rgn(HWND h, bool redraw)
     update_client(w, true, true, &old_rect, &old_client, &ncp_wp);
     if (!(w = tt_window_get(h)) || w->destroyed) return;
     UINT wp_flags = wp.flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
-    if (w->visible && redraw && !(wp.flags & (0x2000u | SWP_NOREDRAW)) && shown_on_screen(w)) {
+    if (w->visible && redraw && !(wp.flags & (0x2000u | SWP_NOREDRAW)) && shown_on_screen(w) && !tt_window_is_unredirected_layered(w)) {
         set_paint_flags(w, true, true, true);
         erase_now(h);
         if (!(w = tt_window_get(h)) || w->destroyed) return;
@@ -1064,7 +1065,7 @@ void tt_window_frame_changed(HWND h) { tt_SetWindowPos(h, NULL, 0, 0, 0, 0, SWP_
 void tt_window_redraw_frame(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return;
+    if (!w || tt_window_is_unredirected_layered(w)) return;
     set_paint_flags(w, true, false, false);
     mark_needs_paint(w);
     if (w->thread) tt_thread_wake(w->thread);
@@ -2285,7 +2286,8 @@ static void update_now(tt_window *w, UINT f, int depth)
     }
     if (f & RDW_NOCHILDREN_) return;
     if (!(f & RDW_ALLCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */)) return;
-    for (tt_window *c : visible_children(w)) update_now(c, f, depth + 1);
+    for (tt_window *c : visible_children(w))
+        if (!tt_window_is_unredirected_layered(c)) update_now(c, f, depth + 1);
 }
 /* GetUpdateRect/GetUpdateRgn (controls.cpp): a copy of the update region; erase: WM_ERASEBKGND now */
 bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
@@ -2350,7 +2352,7 @@ WINAPI BOOL tt_user32::tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f)
             pthread_mutex_unlock(&win_lock);
             for (HWND th : tops) {
                 tt_window *tw = tt_window_get(th);
-                if (!tw || tw->destroyed || !tw->visible) continue;
+                if (!tw || tw->destroyed || !tw->visible || tt_window_is_unredirected_layered(tw)) continue;
                 pixman_region32_t sub;
                 pixman_region32_init(&sub);
                 bool apply = !have;
@@ -2757,7 +2759,8 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         bool prev_vis = w->visible && !w->no_redraw;
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED);
         constexpr DWORD k_nc_style_bits = WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_HSCROLL | WS_VSCROLL | 0x00080000u /* WS_SYSMENU */;
-        if ((changed & k_nc_style_bits) || (!tt_is_child(w) && (changed & 0x00030000u /* WS_MINIMIZEBOX | WS_MAXIMIZEBOX */)))
+        if (!tt_window_is_unredirected_layered(w) &&
+            ((changed & k_nc_style_bits) || (!tt_is_child(w) && (changed & 0x00030000u /* WS_MINIMIZEBOX | WS_MAXIMIZEBOX */))))
             set_paint_flags(w, true, false, false);
         if (w->no_redraw) {
             if (w->style & WS_VISIBLE) {
@@ -2771,7 +2774,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
          * SWP_FRAMECHANGED); scroll-bar and control style bits send no WM_NCCALCSIZE until SWP_FRAMECHANGED */
         if ((changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME)) &&
-            !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2)) {
+            !tt_window_is_ulw(w)) {
             RECT wr = tt_rect_load(&w->rect);
             WINDOWPOS ncp_wp = { h, NULL, wr.left, wr.top, wr.right - wr.left, wr.bottom - wr.top,
                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
@@ -2801,7 +2804,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         }
         if (vis_changed) {
             /* Windows invalidates nothing here (comctl32:syslink:281); only a surface of our own needs a first frame */
-            if (w->visible && !prev_vis && w->wl && !w->wl_parked) redraw_tree(w);
+            if (w->visible && !prev_vis && w->wl && !w->wl_parked && !tt_window_is_unredirected_layered(w)) redraw_tree(w);
             else if (w->visible && !prev_vis && w->thread) {
                 /* re-arm paint_hint if this window or a descendant was already invalidated while hidden */
                 struct tt_msgq *tq = __atomic_load_n(&w->thread->msgq, __ATOMIC_ACQUIRE);
@@ -2852,7 +2855,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
                 w->frame_dirty = true;
                 if (w->visible && w->wl) sync_backend(w);
                 else if (w->wl && cur_custom != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
-            } else {
+            } else if (!tt_window_is_unredirected_layered(w)) {
                 set_paint_flags(w, true, false, false);
             }
             w = tt_window_get(h);

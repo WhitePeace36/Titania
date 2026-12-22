@@ -781,7 +781,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     } else tt_window_visible_region(w, dc->whole_window, flags & DCX_CLIPCHILDREN_, flags & DCX_CLIPSIBLINGS_, dc->visrgn);
     /* a window UpdateLayeredWindow shows has no surface to paint on: drawing into it (WM_PAINT, GetDC) does
      * not show, as on Windows (bug, topic 99: a WM_PAINT painted over the picture it had been handed) */
-    if (top->lw_state == 2 && (top->exstyle & 0x80000 /* WS_EX_LAYERED */) && !top->ulw_drawing) pixman_region32_clear(dc->visrgn);
+    if (tt_window_is_ulw(top) && !top->ulw_drawing) pixman_region32_clear(dc->visrgn);
     if (!(flags & DCX_LOCKWINDOWUPDATE_) && tt_is_window_update_locked(w->hwnd)) pixman_region32_clear(dc->visrgn);
     if ((flags & DCX_INTERSECTUPDATE_) && !dc->whole_window) {   /* the update region (client coordinates) */
         pixman_region32_t u; pixman_region32_init(&u);

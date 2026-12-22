@@ -3535,6 +3535,7 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
 '
 run "test_p7f_san_fixes_1440 (Phase 7.2 Sanitizer Sweep: SWAR strlen/strnlen ASan/TSan & cross-thread user32 paint-flag TSan race regression)" "TEST_P7F_SAN_FIXES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f_san_fixes_1440.exe
 run "test_apiset_local_ucrt_1440 (FragPunk API-set/KnownDLL system32 resolution vs app-local ucrtbase/psapi & dual-loaded GetModuleHandle)" "TEST_APISET_LOCAL_UCRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_apiset_local_ucrt_1440.exe
+run "test_arc_ulw_paint_1440 (Arc Raiders splash ULW/unredirected WS_EX_LAYERED paint suppression & Win11 explicit-invalidation parity)" "TEST_ARC_ULW_PAINT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_arc_ulw_paint_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
