@@ -229,17 +229,18 @@ static void rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &ou
         size_t start = i++;
         while (i < n && (in[i] == '-' || in[i] == '+' || in[i] == ' ' || in[i] == '#' || in[i] == '0')) i++;
         if (i < n && in[i] == '*') { arg_bytes += sizeof(void *); i++; }
-        else while (i < n && in[i] >= '0' && in[i] <= '9') i++;
+        while (i < n && in[i] >= '0' && in[i] <= '9') i++;
         if (i < n && in[i] == '.') {
             i++;
             if (i < n && in[i] == '*') { arg_bytes += sizeof(void *); i++; }
-            else while (i < n && in[i] >= '0' && in[i] <= '9') i++;
+            while (i < n && in[i] >= '0' && in[i] <= '9') i++;
         }
         size_t mod_start = i;
         bool has_len = false, is_64 = false;
         while (i < n) {
             if (in[i] == 'l') { has_len = true; if (i + 1 < n && in[i + 1] == 'l') { is_64 = true; i += 2; } else i++; }
             else if (in[i] == 'h') { has_len = true; if (i + 1 < n && in[i + 1] == 'h') i += 2; else i++; }
+            else if (in[i] == 'F' || in[i] == 'N') { i++; }
             else if (in[i] == 'w' || in[i] == 'j' || in[i] == 'z' || in[i] == 't' || in[i] == 'L') { has_len = true; if (in[i] == 'j' || in[i] == 'L') is_64 = true; i++; }
             else if (in[i] == 'I') {
                 has_len = true; i++;
@@ -284,8 +285,11 @@ static void rt_format_vprintf_a(LPCSTR fmt, tt_va_list ap)
         return;
     }
     char buf[512];
-    int n = tt_dbg_vsnprintf(buf, sizeof(buf), safe_fmt.c_str(), (const void *)ap);
-    if (n >= 0) TT_TRACE("rtutils: %s\n", buf);
+    int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe_fmt.c_str(), (const void *)ap);
+    if (n >= 0) {
+        buf[(size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1] = 0;
+        TT_TRACE("rtutils: %s\n", buf);
+    }
 }
 
 static void rt_format_vprintf_w(LPCWSTR fmt, tt_va_list ap)
@@ -302,8 +306,11 @@ static void rt_format_vprintf_w(LPCWSTR fmt, tt_va_list ap)
         return;
     }
     char buf[512];
-    int n = tt_dbg_vsnprintf(buf, sizeof(buf), safe_fmt.c_str(), (const void *)ap);
-    if (n >= 0) TT_TRACE("rtutils: %s\n", buf);
+    int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe_fmt.c_str(), (const void *)ap);
+    if (n >= 0) {
+        buf[(size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1] = 0;
+        TT_TRACE("rtutils: %s\n", buf);
+    }
 }
 
 static DWORD rt_trace_get_console_impl(DWORD dwTraceID, HANDLE *lphConsole)

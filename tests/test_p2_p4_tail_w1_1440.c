@@ -167,6 +167,10 @@ static void test_rtutils(void)
           "TracePrintfA bad %%s and %%n safe");
     CHECK(pPrintfW(tid, L"bad %s %n", (const WCHAR *)(uintptr_t)0x1234, &n_guard) == 0 && n_guard == 0x5A5A5A5A,
           "TracePrintfW bad %%s and %%n safe");
+    CHECK(pPrintfA(tid, "mod %Fn %Nn %*1n", &n_guard, &n_guard, 1, &n_guard) == 0 && n_guard == 0x5A5A5A5A,
+          "TracePrintfA %%Fn/%%Nn/%%*1n neutralized");
+    char buf512[513]; memset(buf512, 'A', 512); buf512[512] = 0;
+    CHECK(pPrintfA(tid, "%s", buf512) == 0, "TracePrintfA exact 512-byte output safe");
     CHECK(pVprintfExA(tid, 0, "va %d %s", (va_list)0) == 0, "TraceVprintfExA NULL va_list safe");
     CHECK(pVprintfExW(tid, 0, L"va %d %s", (va_list)(uintptr_t)0x1234) == 0, "TraceVprintfExW bad va_list safe");
     CHECK(pPrintfA(tid, NULL) == ERROR_INVALID_PARAMETER, "TracePrintfA NULL fmt");
