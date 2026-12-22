@@ -10,7 +10,6 @@
  *   - winsqlite3 (2 exports): sqlite3_win32_is_nt, sqlite3_unsupported_selecttrace.
  *   - mmcndmgr (2 exports): CreateExecutivePlatform, GetAllocCounters (_GetAllocCounters@0).
  *   - gameux (1 export): GameUxShimW.
- *   - mprapi (1 export): RasAdminGetErrorString.
  *   - odbccu32 (1 export): ReleaseCLStmtResources.
  */
 #include "titania.h"
@@ -1578,35 +1577,6 @@ static WINAPI void tt_GameUxShimW(HWND hwnd, HINSTANCE hinst, LPWSTR lpszCmdLine
     TT_TRACE("gameux!GameUxShimW(%s)\n", u8.c_str());
 }
 
-/* ---- mprapi (1 export) ---- */
-
-static WINAPI DWORD tt_RasAdminGetErrorString(UINT ResourceId, WCHAR *lpszString, DWORD InBufSize)
-{
-    if (!lpszString || InBufSize == 0) return ERROR_INVALID_PARAMETER;
-    size_t bytes = 0;
-    if (!tt::checked_mul((size_t)InBufSize, sizeof(WCHAR), &bytes) || !tt_mem_writable(lpszString, bytes))
-        return ERROR_INVALID_PARAMETER;
-    typedef DWORD (WINAPI *mpr_err_t)(DWORD, WCHAR **);
-    auto fn = p4_api<mpr_err_t>("mprapi", "MprAdminGetErrorString");
-    if (!fn) return 317u /* ERROR_MR_MID_NOT_FOUND */;
-    WCHAR *tmp = nullptr;
-    DWORD err = fn((DWORD)ResourceId, &tmp);
-    if (err != 0 || !tmp) {
-        if (tmp) tt_LocalFree(tmp);
-        return err ? err : 317u;
-    }
-    size_t len = tt_wcslen(tmp);
-    if (len + 1u > (size_t)InBufSize) {
-        if (InBufSize > 1u) memcpy(lpszString, tmp, (InBufSize - 1u) * sizeof(WCHAR));
-        lpszString[InBufSize - 1u] = 0;
-        tt_LocalFree(tmp);
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
-    memcpy(lpszString, tmp, (len + 1u) * sizeof(WCHAR));
-    tt_LocalFree(tmp);
-    return 0u;
-}
-
 } // extern "C"
 
 TT_EXPORTS("rtutils", rtutils_tail_w1,
@@ -1701,6 +1671,3 @@ TT_EXPORTS("mmcndmgr", mmcndmgr_tail_w1,
 
 TT_EXPORTS("gameux", gameux_tail_w1,
     TT_X(GameUxShimW))
-
-TT_EXPORTS("mprapi", mprapi_tail_w1,
-    TT_X(RasAdminGetErrorString))

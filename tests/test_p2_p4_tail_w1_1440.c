@@ -3,7 +3,8 @@
  * Pins all 99 newly implemented exports across 16 P4 satellite DLLs:
  *   rtutils (46), winbrand (14), cryptdll (8), mscat32 (6), pidgen (5),
  *   winnls32 (5), odbc32 (4), winsqlite3 (2), mmcndmgr (2), ctl3d32 (1),
- *   gameux (1), joy.cpl (1), mprapi (1), msctfmonitor (1), odbccu32 (1), wnaspi32 (1).
+ *   gameux (1), joy.cpl (1), msctfmonitor (1), odbccu32 (1), wnaspi32 (1)
+ *   (plus Win11-absent assertion for mprapi!RasAdminGetErrorString).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -779,18 +780,12 @@ static void test_pidgen_winnls_and_small_dlls(void)
         if (pShowJoy) pShowJoy(NULL);
     }
 
-    /* mprapi (1) */
+    /* mprapi: Win11 26100 does not export RasAdminGetErrorString */
     HMODULE hMpr = LoadLibraryA("mprapi.dll");
+    CHECK(hMpr != NULL, "LoadLibraryA(mprapi.dll)");
     if (hMpr) {
-        typedef DWORD (WINAPI *raserr_t)(UINT, WCHAR *, DWORD);
-        raserr_t pRasErr = (raserr_t)GetProcAddress(hMpr, "RasAdminGetErrorString");
-        CHECK(pRasErr != NULL, "RasAdminGetErrorString resolved");
-        if (pRasErr) {
-            WCHAR ebuf[128] = {0};
-            CHECK(pRasErr(600u, ebuf, 128) == 0 && ebuf[0] != 0, "RasAdminGetErrorString 600");
-            CHECK(pRasErr(600u, ebuf, 2) == ERROR_INSUFFICIENT_BUFFER, "RasAdminGetErrorString small buf");
-            CHECK(pRasErr(600u, NULL, 128) == ERROR_INVALID_PARAMETER, "RasAdminGetErrorString NULL");
-        }
+        CHECK(GetProcAddress(hMpr, "RasAdminGetErrorString") == NULL,
+              "RasAdminGetErrorString absent on Win11");
     }
 
     /* msctfmonitor (1) */

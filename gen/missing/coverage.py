@@ -77,7 +77,9 @@ NOT_WIN10 = {('ntdll', 'NtGetPlugPlayEvent'), ('ntdll', 'ZwGetPlugPlayEvent'),
              'CIBuildQueryNode', 'CIBuildQueryTree', 'CITextToSelectTree', 'CITextToSelectTreeEx',
              'CITextToFullTree', 'CITextToFullTreeEx')} | {
              # Absent on Win11 10.0.26100 (tools/win_probe/oracle_surface_table.h: 26 exports in nddeapi.dll)
-             ('nddeapi', 'NDdeSpecialCommandA'), ('nddeapi', 'NDdeSpecialCommandW')}
+             ('nddeapi', 'NDdeSpecialCommandA'), ('nddeapi', 'NDdeSpecialCommandW'),
+             # Absent on Win11 10.0.26100 mprapi.dll (pinned by wave_1199_p3_stubs_snmp_net & wave_1211_w22_s103_snmp_net)
+             ('mprapi', 'RasAdminGetErrorString')}
 # Windows 11 26100 itself returns a constant / ignores these functions' arguments (clr.dll 4.8.1, oracle matrix / pass 28 / Wave 814):
 # a body that does the same is the implementation, not a stub; the tests pin the answer.
 WIN_CONST = {('fusion', n) for n in ('CreateHistoryReader', 'GetHistoryFileDirectory', 'LookupHistoryAssembly',
