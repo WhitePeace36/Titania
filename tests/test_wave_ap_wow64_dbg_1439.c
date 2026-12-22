@@ -80,6 +80,33 @@ typedef BOOL (WINAPI *fn_Wow64SetThreadContext)(HANDLE, const WOW64_CONTEXT *);
 
 static fn_NtQueryInformationProcess pNtQueryInformationProcess;
 
+#ifndef _WIN64
+static DWORD WINAPI env_churn_thread(void *arg)
+{
+    HANDLE start_ev = (HANDLE)arg;
+    WaitForSingleObject(start_ev, 5000);
+    char val[1024];
+    for (int i = 0; i < 64; i++) {
+        size_t len = (i & 1) ? 900 : 16;
+        memset(val, 'A' + (i % 26), len);
+        val[len] = 0;
+        SetEnvironmentVariableA("WAVE_AP_CONC_ENV_1439", val);
+    }
+    SetEnvironmentVariableA("WAVE_AP_CONC_ENV_1439", NULL);
+    return 0;
+}
+
+static DWORD WINAPI cwd_churn_thread(void *arg)
+{
+    HANDLE start_ev = (HANDLE)arg;
+    WaitForSingleObject(start_ev, 5000);
+    for (int i = 0; i < 64; i++) {
+        SetCurrentDirectoryA((i & 1) ? "C:\\windows" : "C:\\windows\\system32");
+    }
+    return 0;
+}
+#endif
+
 static void check_ustr64_in_block(const char *name, uint64_t base, ULONG sz, const USTR64 *u)
 {
     CHECK(u->Buffer >= base && u->Buffer < base + sz,
@@ -206,6 +233,36 @@ static void test_current_peb_rupp(void)
                       pp64->CurrentDirectoryPath.Length == pp32->CurrentDirectoryPath.Length &&
                       pp64->CurrentDirectoryHandle == (uint64_t)pp32->CurrentDirectoryHandle,
                       "PEB64 CWD desync after restore");
+
+                /* Concurrent 2-thread env + CWD churn must never cross-clobber PEB64 fields */
+                HANDLE start_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+                HANDLE th_env = start_ev ? CreateThread(NULL, 0, env_churn_thread, start_ev, 0, NULL) : NULL;
+                HANDLE th_cwd = start_ev ? CreateThread(NULL, 0, cwd_churn_thread, start_ev, 0, NULL) : NULL;
+                CHECK(start_ev && th_env && th_cwd, "concurrent env+CWD thread creation failed");
+                if (start_ev && th_env && th_cwd) {
+                    SetEvent(start_ev);
+                    HANDLE ths[2] = { th_env, th_cwd };
+                    CHECK(WaitForMultipleObjects(2, ths, TRUE, 10000) == WAIT_OBJECT_0,
+                          "concurrent env+CWD threads timed out");
+                    CHECK(pp64->Environment == (uint64_t)pp32->Environment &&
+                          pp64->EnvironmentSize == (uint64_t)pp32->EnvironmentSize &&
+                          pp64->EnvironmentVersion == (uint64_t)pp32->EnvironmentVersion,
+                          "concurrent env+CWD PEB64 env mismatch: ptr=0x%llx/0x%lx sz=%llu/%lu ver=%llu/%lu",
+                          (unsigned long long)pp64->Environment, (unsigned long)pp32->Environment,
+                          (unsigned long long)pp64->EnvironmentSize, (unsigned long)pp32->EnvironmentSize,
+                          (unsigned long long)pp64->EnvironmentVersion, (unsigned long)pp32->EnvironmentVersion);
+                    CHECK(pp64->CurrentDirectoryPath.Buffer == (uint64_t)pp32->CurrentDirectoryPath.Buffer &&
+                          pp64->CurrentDirectoryPath.Length == pp32->CurrentDirectoryPath.Length &&
+                          pp64->CurrentDirectoryPath.MaximumLength == pp32->CurrentDirectoryPath.MaximumLength &&
+                          pp64->CurrentDirectoryHandle == (uint64_t)pp32->CurrentDirectoryHandle,
+                          "concurrent env+CWD PEB64 CWD mismatch: len=%u/%u h=0x%llx/0x%lx",
+                          pp64->CurrentDirectoryPath.Length, pp32->CurrentDirectoryPath.Length,
+                          (unsigned long long)pp64->CurrentDirectoryHandle, (unsigned long)pp32->CurrentDirectoryHandle);
+                }
+                if (th_env) CloseHandle(th_env);
+                if (th_cwd) CloseHandle(th_cwd);
+                if (start_ev) CloseHandle(start_ev);
+                CHECK(SetCurrentDirectoryA(saved_cwd), "restore SetCurrentDirectoryA #2 failed");
             }
         }
     }

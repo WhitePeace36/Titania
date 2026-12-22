@@ -615,18 +615,34 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, RuntimeData) == 0xE0, "RU
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, EnvironmentSize) == 0x3F0, "RUPP64.EnvironmentSize");
 static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS64_) == 0x410, "RUPP64.size");
 
-void tt_process::peb64_params_sync_env_cwd(void)
+static RTL_USER_PROCESS_PARAMETERS64_ *peb64_params_get(const RTL_USER_PROCESS_PARAMETERS **pp_out)
 {
-    if (!tt_peb64_shadow || !tt_peb) return;
+    if (!tt_peb64_shadow || !tt_peb) return nullptr;
     const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
-    if (!pp) return;
+    if (!pp) return nullptr;
     uint64_t p64_addr = __atomic_load_n((const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */), __ATOMIC_ACQUIRE);
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
+    if (!p64) return nullptr;
+    *pp_out = pp;
+    return p64;
+}
+
+void tt_process::peb64_params_sync_cwd(void)
+{
+    const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
+    RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
     if (!p64) return;
     __atomic_store_n(&p64->CurrentDirectoryPath.Buffer, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryPath.Buffer, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     __atomic_store_n(&p64->CurrentDirectoryPath.MaximumLength, __atomic_load_n(&pp->CurrentDirectoryPath.MaximumLength, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
     __atomic_store_n(&p64->CurrentDirectoryPath.Length, __atomic_load_n(&pp->CurrentDirectoryPath.Length, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
     __atomic_store_n(&p64->CurrentDirectoryHandle, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryHandle, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+void tt_process::peb64_params_sync_env(void)
+{
+    const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
+    RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
+    if (!p64) return;
     uint64_t env_ptr = (uint64_t)(uintptr_t)__atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE);
     uint64_t env_sz = (uint64_t)__atomic_load_n(&pp->EnvironmentSize, __ATOMIC_ACQUIRE);
     uint64_t old_sz = __atomic_load_n(&p64->EnvironmentSize, __ATOMIC_RELAXED);
