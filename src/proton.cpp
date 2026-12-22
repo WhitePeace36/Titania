@@ -933,7 +933,7 @@ void tt_proton_host_env_init(void)
     const char *wl_sock = getenv("WAYLAND_SOCKET");
     const char *gs_disp = getenv("GAMESCOPE_WAYLAND_DISPLAY");
     if ((!wl_disp || !*wl_disp) && (!wl_sock || !*wl_sock) && gs_disp && *gs_disp)
-        setenv("WAYLAND_DISPLAY", gs_disp, 0);
+        setenv("WAYLAND_DISPLAY", gs_disp, 1);
     { extern void tt_vk_host_env_init(void); tt_vk_host_env_init(); }
     proton_init();
     if ((proton_root.empty() && bundled_nvapi.empty()) || !nvapi_enabled()) return;

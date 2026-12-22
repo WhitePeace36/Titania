@@ -593,59 +593,107 @@ static bool drm_card_reachable(const std::string &card, const std::string &dev_d
     return r;
 }
 
-static bool parse_gpu_pref_val(const char *s, bool is_dri_prime, tt_gpu_pref *out)
+static bool parse_hex_u32(const char *&p, const char *end, unsigned max_digits, uint32_t max_val, uint32_t *out)
+{
+    uint32_t v = 0;
+    unsigned digits = 0;
+    while (p < end) {
+        unsigned char c = (unsigned char)*p;
+        uint32_t d;
+        if (c >= '0' && c <= '9') d = (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (uint32_t)(c - 'A' + 10);
+        else break;
+        if (++digits > max_digits) return false;
+        v = (v << 4) | d;
+        p++;
+    }
+    if (!digits || v > max_val) return false;
+    *out = v;
+    return true;
+}
+enum gpu_pref_src { PREF_SRC_TITANIA, PREF_SRC_MESA_SELECT, PREF_SRC_DRI_PRIME };
+static bool parse_gpu_pref_val(const char *s, gpu_pref_src src, tt_gpu_pref *out)
 {
     if (!s || !*s) return false;
     while (*s && isspace((unsigned char)*s)) s++;
-    if (!*s) return false;
-    if (!is_dri_prime) {
-        if (!strcasecmp(s, "high_performance") || !strcasecmp(s, "high-performance") ||
-            !strcasecmp(s, "discrete") || !strcasecmp(s, "dgpu") || !strcmp(s, "2")) {
+    const char *end = s + strlen(s);
+    while (end > s && isspace((unsigned char)end[-1])) end--;
+    size_t len = (size_t)(end - s);
+    if (!len) return false;
+    auto eq_ci = [&](const char *lit) { return strlen(lit) == len && !strncasecmp(s, lit, len); };
+    if (src == PREF_SRC_TITANIA) {
+        if (eq_ci("high_performance") || eq_ci("high-performance") ||
+            eq_ci("discrete") || eq_ci("dgpu") || eq_ci("2")) {
             out->mode = TT_GPU_PREF_HIGH_PERFORMANCE;
             return true;
         }
-        if (!strcasecmp(s, "minimum_power") || !strcasecmp(s, "minimum-power") ||
-            !strcasecmp(s, "integrated") || !strcasecmp(s, "igpu") || !strcmp(s, "1")) {
+        if (eq_ci("minimum_power") || eq_ci("minimum-power") ||
+            eq_ci("integrated") || eq_ci("igpu") || eq_ci("1")) {
             out->mode = TT_GPU_PREF_MINIMUM_POWER;
             return true;
         }
-    } else if (!strcmp(s, "1") || !strcmp(s, "1!")) {
+    } else if (src == PREF_SRC_DRI_PRIME && (eq_ci("1") || eq_ci("1!"))) {
         out->mode = TT_GPU_PREF_HIGH_PERFORMANCE;
         return true;
     }
-    unsigned d = 0, b = 0, sl = 0, fn = 0;
-    if ((!strncasecmp(s, "pci-", 4) && sscanf(s + 4, "%x_%x_%x_%x", &d, &b, &sl, &fn) == 4) ||
-        sscanf(s, "%x:%x:%x.%x", &d, &b, &sl, &fn) == 4) {
-        out->mode = TT_GPU_PREF_PCI_BDF;
-        out->domain = d; out->bus = b; out->dev = sl; out->func = fn;
-        return true;
+    /* Optional single trailing '!' (Mesa/PRIME strict selector syntax). */
+    const char *core_end = (end > s && end[-1] == '!') ? end - 1 : end;
+    if (core_end == s) return false;
+    /* PCI BDF: pci-DDDD_BB_DD_F (DRI_PRIME / TITANIA) or DDDD:BB:DD.F (TITANIA) */
+    if (src != PREF_SRC_MESA_SELECT) {
+        uint32_t d = 0, b = 0, sl = 0, fn = 0;
+        const char *p = s;
+        if ((size_t)(core_end - p) > 4 && !strncasecmp(p, "pci-", 4)) {
+            p += 4;
+            if (parse_hex_u32(p, core_end, 4, 0xFFFFu, &d) && p < core_end && *p++ == '_' &&
+                parse_hex_u32(p, core_end, 2, 0xFFu, &b) && p < core_end && *p++ == '_' &&
+                parse_hex_u32(p, core_end, 2, 0x1Fu, &sl) && p < core_end && *p++ == '_' &&
+                parse_hex_u32(p, core_end, 1, 7u, &fn) && p == core_end) {
+                out->mode = TT_GPU_PREF_PCI_BDF;
+                out->domain = d; out->bus = b; out->dev = sl; out->func = fn;
+                return true;
+            }
+        } else if (src == PREF_SRC_TITANIA) {
+            if (parse_hex_u32(p, core_end, 4, 0xFFFFu, &d) && p < core_end && *p++ == ':' &&
+                parse_hex_u32(p, core_end, 2, 0xFFu, &b) && p < core_end && *p++ == ':' &&
+                parse_hex_u32(p, core_end, 2, 0x1Fu, &sl) && p < core_end && *p++ == '.' &&
+                parse_hex_u32(p, core_end, 1, 7u, &fn) && p == core_end) {
+                out->mode = TT_GPU_PREF_PCI_BDF;
+                out->domain = d; out->bus = b; out->dev = sl; out->func = fn;
+                return true;
+            }
+        }
     }
-    unsigned ven = 0, dev_id = 0;
-    char trail = 0;
-    int n = sscanf(s, "%x:%x%c", &ven, &dev_id, &trail);
-    if ((n == 2 || (n == 3 && trail == '!')) && ven <= 0xFFFFu && dev_id <= 0xFFFFu) {
-        out->mode = TT_GPU_PREF_VEN_DEV;
-        out->ven = (uint16_t)ven; out->dev_id = (uint16_t)dev_id;
-        return true;
+    /* VVVV:DDDD[!] */
+    {
+        const char *p = s;
+        uint32_t ven = 0, dev_id = 0;
+        if (parse_hex_u32(p, core_end, 4, 0xFFFFu, &ven) && p < core_end && *p++ == ':' &&
+            parse_hex_u32(p, core_end, 4, 0xFFFFu, &dev_id) && p == core_end) {
+            out->mode = TT_GPU_PREF_VEN_DEV;
+            out->ven = (uint16_t)ven; out->dev_id = (uint16_t)dev_id;
+            return true;
+        }
     }
     return false;
 }
 tt_gpu_pref tt_gpu_preference_get(void)
 {
     tt_gpu_pref pref = {};
-    auto read_pref = [&](const char *name, bool is_dri_prime) -> bool {
+    auto read_pref = [&](const char *name, gpu_pref_src src) -> bool {
         char *wv = tt_env_get(name);
         if (wv) {
-            bool ok = parse_gpu_pref_val(wv, is_dri_prime, &pref);
+            bool ok = parse_gpu_pref_val(wv, src, &pref);
             free(wv);
             if (ok) return true;
         }
         const char *hv = getenv(name);
-        return hv && parse_gpu_pref_val(hv, is_dri_prime, &pref);
+        return hv && parse_gpu_pref_val(hv, src, &pref);
     };
-    if (read_pref("TITANIA_GPU_PREFERENCE", false)) return pref;
-    if (read_pref("MESA_VK_DEVICE_SELECT", false)) return pref;
-    if (read_pref("DRI_PRIME", true)) return pref;
+    if (read_pref("TITANIA_GPU_PREFERENCE", PREF_SRC_TITANIA)) return pref;
+    if (read_pref("MESA_VK_DEVICE_SELECT", PREF_SRC_MESA_SELECT)) return pref;
+    if (read_pref("DRI_PRIME", PREF_SRC_DRI_PRIME)) return pref;
     return pref;
 }
 static int adapter_pref_rank(const tt_display_adapter &a, const tt_gpu_pref &pref)

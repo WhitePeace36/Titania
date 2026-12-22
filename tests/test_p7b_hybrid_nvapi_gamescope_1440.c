@@ -398,6 +398,9 @@ static void test_amd_ags_probing(void)
     typedef int (__cdecl *mem_t)(void *, int, long long *);
     typedef int (__cdecl *disp_t)(void *, int, int, const void *);
     typedef int (__cdecl *dx11_create_t)(void *, const void *, const void *, void *);
+    typedef int (__cdecl *dx11_depth_t)(void *, void *, int, float, float);
+    typedef int (__cdecl *dx11_uav_t)(void *, void *);
+    typedef int (__cdecl *dx11_mdi_t)(void *, void *, unsigned, void *, unsigned, unsigned);
     typedef int (__cdecl *dx12_create_t)(void *, const void *, const void *, void *);
     typedef int (__cdecl *dx12_marker_t)(void *, void *, const char *);
     typedef int (__cdecl *dx12_pop_t)(void *, void *);
@@ -411,12 +414,15 @@ static void test_amd_ags_probing(void)
     mem_t pMem = (mem_t)GetProcAddress(m, "agsGetGPUMemorySize");
     disp_t pDisp = (disp_t)GetProcAddress(m, "agsSetDisplayMode");
     dx11_create_t pDx11 = (dx11_create_t)GetProcAddress(m, "agsDriverExtensionsDX11_CreateDevice");
+    dx11_depth_t pDepth = (dx11_depth_t)GetProcAddress(m, "agsDriverExtensionsDX11_SetDepthBounds");
+    dx11_uav_t pUavBeg = (dx11_uav_t)GetProcAddress(m, "agsDriverExtensionsDX11_BeginUAVOverlap");
+    dx11_mdi_t pMdi = (dx11_mdi_t)GetProcAddress(m, "agsDriverExtensionsDX11_MultiDrawInstancedIndirect");
     dx12_create_t pDx12 = (dx12_create_t)GetProcAddress(m, "agsDriverExtensionsDX12_CreateDevice");
     dx12_marker_t pPush = (dx12_marker_t)GetProcAddress(m, "agsDriverExtensionsDX12_PushMarker");
     dx12_marker_t pSetM = (dx12_marker_t)GetProcAddress(m, "agsDriverExtensionsDX12_SetMarker");
     dx12_pop_t pPop = (dx12_pop_t)GetProcAddress(m, "agsDriverExtensionsDX12_PopMarker");
-    CHECK(pVer && pInit6 && pDeInit && pGetInfo && pChkDrv && pTotal && pMem && pDisp && pDx11 && pDx12 && pPush && pSetM && pPop);
-    if (!pVer || !pInit6 || !pDeInit || !pGetInfo || !pChkDrv || !pTotal || !pMem || !pDisp || !pDx11 || !pDx12 || !pPush || !pSetM || !pPop) {
+    CHECK(pVer && pInit6 && pDeInit && pGetInfo && pChkDrv && pTotal && pMem && pDisp && pDx11 && pDepth && pUavBeg && pMdi && pDx12 && pPush && pSetM && pPop);
+    if (!pVer || !pInit6 || !pDeInit || !pGetInfo || !pChkDrv || !pTotal || !pMem || !pDisp || !pDx11 || !pDepth || !pUavBeg || !pMdi || !pDx12 || !pPush || !pSetM || !pPop) {
         FreeLibrary(m);
         return;
     }
@@ -464,13 +470,27 @@ static void test_amd_ags_probing(void)
     CHECK(pSetM(bad, NULL, (const char *)bad) == 2);
     CHECK(pPop(bad, NULL) == 2);
 
+    /* Review finding 1: naked AGS_ENTRY DX11 thunks must safely reject NULL / NOACCESS / bogus context pointers */
+    CHECK(pDepth(NULL, NULL, 1, 0.0f, 1.0f) == 2);
+    CHECK(pDepth((void *)(ULONG_PTR)0x123456, NULL, 1, 0.0f, 1.0f) == 2);
+    if (bad) {
+        CHECK(pDepth(bad, NULL, 1, 0.0f, 1.0f) == 2);
+        CHECK(pUavBeg(bad, NULL) == 2);
+        CHECK(pMdi(bad, NULL, 1, NULL, 0, 16) == 2);
+    }
+
     if (bad) VirtualFree(bad, 0, MEM_RELEASE);
     FreeLibrary(m);
 }
 
 /* ---- Part 4: Native-Wayland gamescope interop invariants ---- */
-static void test_gamescope_wayland_invariants(void)
+static void test_gamescope_wayland_invariants(int check_wl_env)
 {
+    if (check_wl_env) {
+        char wd[128] = { 0 };
+        DWORD n = GetEnvironmentVariableA("WAYLAND_DISPLAY", wd, sizeof wd);
+        CHECK(n > 0 && !strcmp(wd, "gamescope-test-7b"));
+    }
     WNDCLASSA wc = { 0 };
     wc.lpfnWndProc = DefWindowProcA;
     wc.hInstance = GetModuleHandleA(NULL);
@@ -552,7 +572,8 @@ int main(int argc, char **argv)
         else if (!strcmp(m, "nvapi-nonnvidia"))  test_nvapi_loaded(1);
         else if (!strcmp(m, "nvapi-forced"))     test_nvapi_loaded(0);
         else if (!strcmp(m, "ags-probe"))        test_amd_ags_probing();
-        else if (!strcmp(m, "gamescope"))        test_gamescope_wayland_invariants();
+        else if (!strcmp(m, "gamescope"))        test_gamescope_wayland_invariants(0);
+        else if (!strcmp(m, "gamescope-env"))    test_gamescope_wayland_invariants(1);
         else { printf("unknown mode: %s\n", m); return 2; }
         if (!fails) printf("TEST_P7B_MODE_%s OK\n", m);
         else printf("TEST_P7B_MODE_%s FAILED (%d)\n", m, fails);
@@ -562,7 +583,7 @@ int main(int argc, char **argv)
     /* Standalone default checks (no external env required) */
     test_dxgi_factory6_pref();
     test_amd_ags_probing();
-    test_gamescope_wayland_invariants();
+    test_gamescope_wayland_invariants(0);
     if (!fails) printf("TEST_P7B_HYBRID_NVAPI_GAMESCOPE_1440 OK\n");
     else printf("TEST_P7B_HYBRID_NVAPI_GAMESCOPE_1440 FAILED (%d)\n", fails);
     return fails ? 1 : 0;

@@ -550,7 +550,7 @@ static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t
                 *count = n;
                 tt_nostop_refresh();
                 phys_dev_record(instance, pds, n);
-                return n < total ? VK_INCOMPLETE : VK_SUCCESS;
+                return (rc == VK_INCOMPLETE || n < total) ? VK_INCOMPLETE : VK_SUCCESS;
             }
         }
     }
