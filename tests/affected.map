@@ -8730,3 +8730,13 @@ src/vulkan32.h                 ^test_perf_storm_present_1440\b
 gen/gen_vulkan.py              ^test_perf_storm_present_1440\b
 gen/gen_vulkan32.py            ^test_perf_storm_present_1440\b
 tests/test_perf_storm_present_1440.c ^test_perf_storm_present_1440\b
+src/wayland.cpp                ^test_perf_storm_wayland_wsi_1440\b
+src/wayland_surface.cpp        ^test_perf_storm_wayland_wsi_1440\b
+src/wayland_popup.cpp          ^test_perf_storm_wayland_wsi_1440\b
+src/wayland_internal.h         ^test_perf_storm_wayland_wsi_1440\b
+src/vulkan.cpp                 ^test_perf_storm_wayland_wsi_1440\b
+src/vblank.cpp                 ^test_perf_storm_wayland_wsi_1440\b
+src/user32_ext.cpp             ^test_perf_storm_wayland_wsi_1440\b
+src/gdi_blit.cpp               ^test_perf_storm_wayland_wsi_1440\b
+src/combobox.cpp               ^test_perf_storm_wayland_wsi_1440\b
+tests/test_perf_storm_wayland_wsi_1440.c ^test_perf_storm_wayland_wsi_1440\b
