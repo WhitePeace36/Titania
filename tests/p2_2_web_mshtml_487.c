@@ -236,9 +236,9 @@ static void test_html_document(void)
     IUnknown *u_base = NULL;
     CHECK(IHTMLDocument2_QueryInterface(doc2, &IID_IUnknown, (void **)&u_base) == S_OK, "QI IUnknown");
 
-    /* ReadyState / URL / Title / DesignMode / Cookie */
+    /* ReadyState / URL / Title / DesignMode / Cookie (Win11: freshly created HTMLDocument is "uninitialized") */
     BSTR b = NULL;
-    CHECK(IHTMLDocument2_get_readyState(doc2, &b) == S_OK && b && wcscmp(b, L"complete") == 0, "default readyState");
+    CHECK(IHTMLDocument2_get_readyState(doc2, &b) == S_OK && b && wcscmp(b, L"uninitialized") == 0, "default readyState");
     if (b) { SysFreeString(b); b = NULL; }
 
     BSTR url_in = SysAllocString(L"https://launcher.example.com/news");

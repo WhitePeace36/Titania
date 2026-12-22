@@ -4,6 +4,7 @@
  * HTTP engine (src/http.cpp) with apartment-thread HWND_MESSAGE event dispatch.
  */
 #include "mshtml_internal.h"
+#include "util/com_box.h"
 #include "http.h"
 #include "util/ascii.h"
 #include "util/str_conv.h"
@@ -196,6 +197,9 @@ enum : UINT {
     WM_MSHTML_XHR_STATE = 0x0400 + 0x62,
     WM_MSHTML_XDR_DONE  = 0x0400 + 0x63,
     WM_MSHTML_UPDATE_UI = 0x0400 + 0x64,
+    WM_MSHTML_POST_MSG  = 0x0400 + 0x65,
+    WM_MSHTML_TASK      = 0x0400 + 0x66,
+    WM_MSHTML_TIMER     = 0x0113, /* WM_TIMER */
 };
 
 struct MSG_x {
@@ -215,6 +219,41 @@ static void deliver_xhr_msg(HtmlXhrObj *x, WPARAM wp);
 static void deliver_xdr_msg(HtmlXdrObj *x, WPARAM wp);
 static void release_xhr_obj(HtmlXhrObj *x);
 static void release_xdr_obj(HtmlXdrObj *x);
+
+struct MshtmlTimerEntry {
+    LONG id = 0;
+    uintptr_t doc_token = 0;
+    HWND hwnd = nullptr;
+    bool is_interval = false;
+    tt::ComBox<IDispatch> cb;
+};
+
+struct MshtmlPostedMsg {
+    uintptr_t doc_token = 0;
+    std::u16string data;
+    std::u16string origin;
+    tt::ComBox<IDispatch> source;
+};
+
+struct MshtmlPostedTask {
+    void (*fn)(void *) = nullptr;
+    void *ctx = nullptr;
+};
+
+static pthread_mutex_t g_mshtml_timer_mu = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<MshtmlTimerEntry> g_mshtml_timers;
+static LONG g_next_mshtml_timer_id = 0;
+
+static void kill_win_timer(HWND hwnd, LONG id)
+{
+    typedef BOOL (WINAPI *kill_fn)(HWND, UINT_PTR);
+    static void *kill_slot_;
+    kill_fn const fn = (kill_fn)tt_cached_builtin(&kill_slot_, "user32", "KillTimer");
+    if (fn && hwnd && id) fn(hwnd, (UINT_PTR)id);
+}
+
+static void deliver_mshtml_timer(HWND hwnd, LONG id);
+static void deliver_mshtml_post_msg(MshtmlPostedMsg *m);
 
 static pthread_once_t g_mshtml_wnd_once = PTHREAD_ONCE_INIT;
 static pthread_key_t  g_mshtml_wnd_key;
@@ -287,16 +326,36 @@ static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         peek_fn const peek = (peek_fn)tt_cached_builtin(&peek_slot_, "user32", "PeekMessageW");
         if (peek) {
             MSG_x m{};
-            while (peek(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_XDR_DONE, 1 /* PM_REMOVE */)) {
+            while (peek(&m, h, WM_MSHTML_DOC_READY, WM_MSHTML_TASK, 1 /* PM_REMOVE */)) {
                 if (!m.lParam) continue;
-                if (m.message == WM_MSHTML_DOC_READY)
+                if (m.message == WM_MSHTML_DOC_READY || m.message == WM_MSHTML_UPDATE_UI)
                     continue; /* weak token, no COM ref held */
                 else if (m.message == WM_MSHTML_XHR_STATE)
                     release_xhr_obj(reinterpret_cast<HtmlXhrObj *>(m.lParam));
                 else if (m.message == WM_MSHTML_XDR_DONE)
                     release_xdr_obj(reinterpret_cast<HtmlXdrObj *>(m.lParam));
+                else if (m.message == WM_MSHTML_POST_MSG)
+                    delete reinterpret_cast<MshtmlPostedMsg *>(m.lParam);
+                else if (m.message == WM_MSHTML_TASK)
+                    delete reinterpret_cast<MshtmlPostedTask *>(m.lParam);
             }
         }
+        return 0;
+    }
+    if (msg == WM_MSHTML_TIMER && wp) {
+        deliver_mshtml_timer(h, (LONG)wp);
+        return 0;
+    }
+    if (msg == WM_MSHTML_POST_MSG && lp) {
+        deliver_mshtml_post_msg(reinterpret_cast<MshtmlPostedMsg *>(lp));
+        return 0;
+    }
+    if (msg == WM_MSHTML_TASK && lp) {
+        auto *t = reinterpret_cast<MshtmlPostedTask *>(lp);
+        auto fn = t->fn;
+        void *ctx = t->ctx;
+        delete t;
+        if (fn) fn(ctx);
         return 0;
     }
     if (msg == WM_MSHTML_DOC_READY && lp) {
@@ -413,6 +472,261 @@ void tt_mshtml_post_update_ui(HWND hwnd, uintptr_t token, WPARAM kind)
 {
     if (!hwnd || !token) return;
     tt_post_native(hwnd, WM_MSHTML_UPDATE_UI, kind, (LPARAM)token);
+}
+
+static void deliver_mshtml_timer(HWND hwnd, LONG id)
+{
+    tt::ComBox<IDispatch> cb;
+    uintptr_t token = 0;
+    bool is_interval = false;
+    bool found = false;
+    pthread_mutex_lock(&g_mshtml_timer_mu);
+    for (size_t i = 0; i < g_mshtml_timers.size(); i++) {
+        if (g_mshtml_timers[i].id == id && g_mshtml_timers[i].hwnd == hwnd) {
+            cb = g_mshtml_timers[i].cb;
+            token = g_mshtml_timers[i].doc_token;
+            is_interval = g_mshtml_timers[i].is_interval;
+            found = true;
+            if (!is_interval) g_mshtml_timers.erase(g_mshtml_timers.begin() + (ptrdiff_t)i);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mshtml_timer_mu);
+    if (!found) { kill_win_timer(hwnd, id); return; }
+    if (!is_interval) kill_win_timer(hwnd, id);
+
+    IMshtmlDocumentHost *host = acquire_live_doc_host(token);
+    if (!host) {
+        if (is_interval) tt_mshtml_window_clear_timer(id);
+        return;
+    }
+    IDispatch *d = cb.get();
+    if (d && tt_probe_com_iface(d, 7)) {
+        DISPPARAMS dp{};
+        VARIANT res{};
+        tt_VariantInit(&res);
+        EXCEPINFO ei{};
+        GUID iid_null{};
+        { tt::AppCall app; d->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
+        tt_VariantClear(&res);
+    }
+    host->host_release_inner();
+}
+
+static void deliver_mshtml_post_msg(MshtmlPostedMsg *m)
+{
+    if (!m) return;
+    uintptr_t token = m->doc_token;
+    std::u16string data = std::move(m->data);
+    std::u16string origin = std::move(m->origin);
+    tt::ComBox<IDispatch> src = std::move(m->source);
+    delete m;
+    if (auto *host = acquire_live_doc_host(token)) {
+        host->host_dispatch_window_message(data, origin, src.get());
+        host->host_release_inner();
+    }
+}
+
+HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id)
+{
+    if (out_id) {
+        if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
+        *out_id = 0;
+    }
+    if (!doc_token || !cb || !tt_probe_com_iface(cb, 7)) return E_INVALIDARG;
+    HWND w = mshtml_thread_window();
+    if (!w) return E_FAIL;
+    typedef UINT_PTR (WINAPI *set_timer_fn)(HWND, UINT_PTR, UINT, void *);
+    static void *set_timer_slot_;
+    set_timer_fn const set_timer = (set_timer_fn)tt_cached_builtin(&set_timer_slot_, "user32", "SetTimer");
+    if (!set_timer) return E_FAIL;
+
+    auto box = tt::ComBox<IDispatch>::retain(cb);
+    LONG id = 0;
+    pthread_mutex_lock(&g_mshtml_timer_mu);
+    id = ++g_next_mshtml_timer_id;
+    if (id <= 0) id = g_next_mshtml_timer_id = 1;
+    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, std::move(box) });
+    pthread_mutex_unlock(&g_mshtml_timer_mu);
+
+    UINT delay = (msec < 1) ? 1u : (UINT)msec;
+    if (!set_timer(w, (UINT_PTR)id, delay, nullptr)) {
+        tt_mshtml_window_clear_timer(id);
+        return E_FAIL;
+    }
+    if (out_id) *out_id = id;
+    return S_OK;
+}
+
+HRESULT tt_mshtml_window_clear_timer(LONG timer_id)
+{
+    if (timer_id == 0) return S_OK;
+    HWND hwnd = nullptr;
+    tt::ComBox<IDispatch> dropped;
+    pthread_mutex_lock(&g_mshtml_timer_mu);
+    for (size_t i = 0; i < g_mshtml_timers.size(); i++) {
+        if (g_mshtml_timers[i].id == timer_id) {
+            hwnd = g_mshtml_timers[i].hwnd;
+            dropped = std::move(g_mshtml_timers[i].cb);
+            g_mshtml_timers.erase(g_mshtml_timers.begin() + (ptrdiff_t)i);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_mshtml_timer_mu);
+    if (hwnd) kill_win_timer(hwnd, timer_id);
+    return S_OK;
+}
+
+void tt_mshtml_window_clear_timers_for_token(uintptr_t doc_token)
+{
+    if (!doc_token) return;
+    std::vector<MshtmlTimerEntry> drop;
+    pthread_mutex_lock(&g_mshtml_timer_mu);
+    for (auto it = g_mshtml_timers.begin(); it != g_mshtml_timers.end(); ) {
+        if (it->doc_token == doc_token) {
+            drop.push_back(std::move(*it));
+            it = g_mshtml_timers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    pthread_mutex_unlock(&g_mshtml_timer_mu);
+    for (const auto &e : drop) kill_win_timer(e.hwnd, e.id);
+}
+
+void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &data,
+                                   const std::u16string &origin, IDispatch *source_win)
+{
+    if (!doc_token) return;
+    HWND w = mshtml_thread_window();
+    if (!w) return;
+    auto *m = new (std::nothrow) MshtmlPostedMsg();
+    if (!m) return;
+    m->doc_token = doc_token;
+    m->data = data;
+    m->origin = origin;
+    if (source_win && tt_probe_com_iface(source_win, 7))
+        m->source = tt::ComBox<IDispatch>::retain(source_win);
+    if (!tt_post_native(w, WM_MSHTML_POST_MSG, 0, (LPARAM)m)) delete m;
+}
+
+void tt_mshtml_post_task(void (*fn)(void *), void *ctx)
+{
+    if (!fn) return;
+    HWND w = mshtml_thread_window();
+    if (!w) return;
+    auto *t = new (std::nothrow) MshtmlPostedTask{ fn, ctx };
+    if (!t) return;
+    if (!tt_post_native(w, WM_MSHTML_TASK, 0, (LPARAM)t)) delete t;
+}
+
+void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
+                                   bool has_key, const std::u16string &key,
+                                   bool has_old, const std::u16string &old_val,
+                                   bool has_new, const std::u16string &new_val,
+                                   const std::u16string &url, IDispatch *storage_area)
+{
+    if (!doc_token) return;
+    struct StorageJob {
+        uintptr_t tok;
+        bool is_local;
+        bool has_key, has_old, has_new;
+        std::u16string key, old_val, new_val, url;
+        tt::ComBox<IDispatch> area;
+    };
+    auto *j = new (std::nothrow) StorageJob();
+    if (!j) return;
+    j->tok = doc_token;
+    j->is_local = is_local;
+    j->has_key = has_key; j->key = key;
+    j->has_old = has_old; j->old_val = old_val;
+    j->has_new = has_new; j->new_val = new_val;
+    j->url = url;
+    if (storage_area && tt_probe_com_iface(storage_area, 7))
+        j->area = tt::ComBox<IDispatch>::retain(storage_area);
+    tt_mshtml_post_task([](void *p) {
+        auto *s = static_cast<StorageJob *>(p);
+        if (!s) return;
+        if (auto *h = acquire_live_doc_host(s->tok)) {
+            h->host_dispatch_storage_event(s->is_local, s->has_key, s->key,
+                                           s->has_old, s->old_val, s->has_new, s->new_val,
+                                           s->url, s->area.get());
+            h->host_release_inner();
+        }
+        delete s;
+    }, j);
+}
+
+struct AsyncFetchJob {
+    HWND hwnd = nullptr;
+    std::string url_utf8;
+    void (*cb)(bool ok, std::string body, void *ctx) = nullptr;
+    void *ctx = nullptr;
+    bool ok = false;
+    std::string body;
+};
+
+static void async_fetch_deliver(void *p)
+{
+    auto *j = static_cast<AsyncFetchJob *>(p);
+    if (!j) return;
+    auto cb = j->cb;
+    bool ok = j->ok;
+    std::string body = std::move(j->body);
+    void *ctx = j->ctx;
+    delete j;
+    if (cb) cb(ok, std::move(body), ctx);
+}
+
+static HRESULT read_http_body_all(tt_http_req *r, std::string &out);
+
+static void *async_fetch_worker(void *arg)
+{
+    auto *j = static_cast<AsyncFetchJob *>(arg);
+    if (!j) return nullptr;
+    tt_http_req req;
+    req.url = j->url_utf8;
+    req.method = "GET";
+    req.share = tt_http_share_global();
+    req.connect_ms = 10000;
+    req.recv_ms = 10000;
+    req.follow = true;
+    req.verify = false;
+    if (tt_http_start(&req) && tt_http_wait_headers(&req)) {
+        long st = tt_http_status(&req);
+        std::string data;
+        if (st >= 200 && st < 400 && read_http_body_all(&req, data) >= 0) {
+            j->ok = true;
+            j->body = std::move(data);
+        }
+    }
+    auto *t = new (std::nothrow) MshtmlPostedTask{ async_fetch_deliver, j };
+    if (!t || !tt_post_native(j->hwnd, WM_MSHTML_TASK, 0, (LPARAM)t)) {
+        delete t;
+        delete j;
+    }
+    return nullptr;
+}
+
+void tt_mshtml_fetch_url_async(const std::u16string &url,
+                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx)
+{
+    if (!cb) return;
+    HWND w = mshtml_thread_window();
+    if (!w) { cb(false, {}, ctx); return; }
+    auto *j = new (std::nothrow) AsyncFetchJob();
+    if (!j) { cb(false, {}, ctx); return; }
+    j->hwnd = w;
+    j->url_utf8 = tt_u16_to_utf8(url);
+    j->cb = cb;
+    j->ctx = ctx;
+    pthread_t th{};
+    if (pthread_create(&th, nullptr, async_fetch_worker, j) == 0) {
+        pthread_detach(th);
+    } else {
+        delete j;
+        cb(false, {}, ctx);
+    }
 }
 
 /* ================================================================== Helpers */

@@ -36,6 +36,7 @@ DOC_GUID(IID_IHTMLDOMNode3_dc,             0x305106E0, 0x98B5, 0x11CF, 0xBB,0x82
 DOC_GUID(IID_IDocumentRange_dc,            0x305104AF, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(IID_IDocumentSelector_dc,         0x30510462, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(IID_IEventTarget_dc,              0x305104B9, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+DOC_GUID(IID_IDocumentEvent_dc,            0x305104BC, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(IID_IHlinkTarget_dc,              0x79EAC9C4, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 DOC_GUID(IID_IOleDocument_dc,              0xB722BCC5, 0x4E68, 0x101B, 0xA2,0xBC, 0x00,0xAA,0x00,0x40,0x47,0x70);
 DOC_GUID(IID_IOleDocumentView_dc,          0xB722BCC6, 0x4E68, 0x101B, 0xA2,0xBC, 0x00,0xAA,0x00,0x40,0x47,0x70);
@@ -231,6 +232,10 @@ struct IEventTarget_dc : IDispatch {
     virtual HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *pfResult) = 0;
 };
 
+struct IDocumentEvent_dc : IDispatch {
+    virtual HRESULT WINAPI createEvent(BSTR eventType, void **ppEvent) = 0;
+};
+
 struct IDispatchEx_dc : IDispatch {
     virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
     virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
@@ -379,6 +384,11 @@ struct IViewObjectEx_dc : tt::IUnknown {
     virtual HRESULT WINAPI QueryHitPoint(DWORD, const RECT_dc *, POINT_dc, LONG, DWORD *pHit) = 0;
     virtual HRESULT WINAPI QueryHitRect(DWORD, const RECT_dc *, const RECT_dc *, LONG, DWORD *pHit) = 0;
     virtual HRESULT WINAPI GetNaturalExtent(DWORD, LONG, void *, HANDLE, void *, SIZE_dc *pSizel) = 0;
+};
+
+struct IAdviseSink_dc : tt::IUnknown {
+    virtual void WINAPI OnDataChange(void *, void *) = 0;
+    virtual void WINAPI OnViewChange(DWORD dwAspect, LONG lindex) = 0;
 };
 
 struct ICustomDoc_dc : tt::IUnknown {
@@ -555,7 +565,6 @@ static inline bool read_bstr_dc(BSTR b, std::u16string &out)
 static inline HRESULT var_null_dc(VARIANT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
-    tt_VariantInit(p);
     p->vt = VT_NULL;
     return S_OK;
 }
@@ -641,8 +650,18 @@ public:
             pthread_mutex_lock(&e_->mu_); std::u16string s = e_->media_; pthread_mutex_unlock(&e_->mu_);
             return mshtml_alloc_bstr(s, p);
         }
-        HRESULT WINAPI createEventObject(VARIANT *, void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI fireEvent(BSTR, VARIANT *, VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_TRUE; return S_OK; }
+        HRESULT WINAPI createEventObject(VARIANT *pvarEventObject, void **p) override
+        {
+            return tt_mshtml_create_event_object(pvarEventObject, p);
+        }
+        HRESULT WINAPI fireEvent(BSTR bstrEventName, VARIANT *pvarEventObject, VARIANT_BOOL *p) override
+        {
+            HostInnerPin pin(e_->host_);
+            bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
+            std::vector<EventChainNode> chain;
+            chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
+            return tt_mshtml_fire_event_on_chain(chain, bstrEventName, pvarEventObject, e_->host_, ie9, p);
+        }
         HRESULT WINAPI createRenderStyle(BSTR, void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI put_oncontrolselect(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_oncontrolselect(VARIANT *p) override { return var_null_dc(p); }
@@ -688,7 +707,13 @@ public:
     struct Doc7Sub final : IHTMLDocument7_dc {
         DocExtensionsImpl *e_; explicit Doc7Sub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IDISP_DELEGATE
-        HRESULT WINAPI get_defaultView(void **p) override { return e_->host_->host_get_parent_window(p); }
+        HRESULT WINAPI get_defaultView(void **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            if (e_->host_->host_is_detached()) return S_OK;
+            return e_->host_->host_get_parent_window(p);
+        }
         HRESULT WINAPI createCDATASection(BSTR text, void **out) override
         {
             std::u16string s; if (!read_bstr_dc(text, s)) return E_INVALIDARG;
@@ -781,7 +806,13 @@ public:
             safe_guest_release_dc(static_cast<tt::IUnknown *>(cloned));
             return hr;
         }
-        HRESULT WINAPI get_parentWindow(void **p) override { return e_->host_->host_get_parent_window(p); }
+        HRESULT WINAPI get_parentWindow(void **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            if (e_->host_->host_is_detached()) return S_OK;
+            return e_->host_->host_get_parent_window(p);
+        }
         HRESULT WINAPI putref_body(void *) override { return S_OK; }
         HRESULT WINAPI get_body(void **p) override { return tt_mshtml_dom_get_body(e_->tree_, p); }
         HRESULT WINAPI get_head(void **p) override { return tt_mshtml_dom_get_head(e_->tree_, p); }
@@ -830,9 +861,41 @@ public:
     struct DocEventTargetSub final : IEventTarget_dc {
         DocExtensionsImpl *e_; explicit DocEventTargetSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IDISP_DELEGATE
-        HRESULT WINAPI addEventListener(BSTR, IDispatch *, VARIANT_BOOL) override { return S_OK; }
-        HRESULT WINAPI removeEventListener(BSTR, IDispatch *, VARIANT_BOOL) override { return S_OK; }
-        HRESULT WINAPI dispatchEvent(void *, VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_TRUE; return S_OK; }
+        HRESULT WINAPI addEventListener(BSTR type, IDispatch *listener, VARIANT_BOOL useCapture) override
+        {
+            return tt_mshtml_ev_add_listener(e_->host_->host_doc_event_store(), type, listener, useCapture);
+        }
+        HRESULT WINAPI removeEventListener(BSTR type, IDispatch *listener, VARIANT_BOOL useCapture) override
+        {
+            return tt_mshtml_ev_remove_listener(e_->host_->host_doc_event_store(), type, listener, useCapture);
+        }
+        HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *p) override
+        {
+            HostInnerPin pin(e_->host_);
+            bool ie9 = tt_mshtml_dom_get_document_mode(e_->tree_) >= 9.0f;
+            std::vector<EventChainNode> chain;
+            chain.push_back(EventChainNode{ e_->host_->host_doc_event_store(), e_->host_->host_raw_dispatch(), true });
+            void *win_raw = nullptr;
+            if (e_->host_->host_get_parent_window(&win_raw) >= 0 && win_raw) {
+                chain.push_back(EventChainNode{ e_->host_->host_win_event_store(), static_cast<IDispatch *>(win_raw), false });
+            }
+            HRESULT hr = tt_mshtml_dispatch_dom_event_on_chain(chain, evt, e_->host_, ie9, p);
+            if (win_raw) safe_guest_release_dc(static_cast<tt::IUnknown *>(win_raw));
+            return hr;
+        }
+    };
+
+    struct DocEventFactorySub final : IDocumentEvent_dc {
+        DocExtensionsImpl *e_; explicit DocEventFactorySub(DocExtensionsImpl *e) : e_(e) {}
+        DOC_IDISP_DELEGATE
+        HRESULT WINAPI createEvent(BSTR eventType, void **ppEvent) override
+        {
+            if (!ppEvent || !tt_mem_writable(ppEvent, sizeof(void *))) return E_POINTER;
+            *ppEvent = nullptr;
+            std::u16string s;
+            if (!read_bstr_dc(eventType, s) || s.empty()) return (HRESULT)0x80700009u;
+            return tt_mshtml_create_dom_event(s, ppEvent);
+        }
     };
 
     struct DocDispExSub final : IDispatchEx_dc {
@@ -1498,6 +1561,7 @@ public:
     DocRangeSub         doc_range_;
     DocSelectorSub      doc_sel_;
     DocEventTargetSub   event_target_;
+    DocEventFactorySub  doc_event_;
     DocDispExSub        dispex_;
     DocNodeSub          node_;
     DocNode2Sub         node2_;
@@ -1524,7 +1588,7 @@ public:
     DocExtensionsImpl(IMshtmlDocumentHost *host, std::shared_ptr<DomTree> tree)
         : host_(host), tree_(std::move(tree)),
           doc4_(this), doc5_(this), doc7_(this), doc8_(this), doc_range_(this), doc_sel_(this),
-          event_target_(this), dispex_(this), node_(this), node2_(this), node3_(this),
+          event_target_(this), doc_event_(this), dispex_(this), node_(this), node2_(this), node3_(this),
           hlink_(this), doc_view_(this), ole_doc_(this), ole_cont_(this), ole_ctrl_(this),
           inplace_(this), inplace_active_(this), view_obj_(this), custom_doc_(this),
           safety_(this), service_prov_(this), support_err_(this), provide_cls_(this),
@@ -1594,6 +1658,23 @@ public:
         if (h) tt_mshtml_post_update_ui(h, host_->host_get_doc_token(), 0);
     }
 
+    HWND get_doc_hwnd() override
+    {
+        pthread_mutex_lock(&mu_); HWND h = doc_hwnd_; pthread_mutex_unlock(&mu_);
+        return h;
+    }
+
+    void fire_view_change() override
+    {
+        std::shared_ptr<tt::IUnknown> sink;
+        pthread_mutex_lock(&mu_);
+        sink = view_adv_sink_;
+        pthread_mutex_unlock(&mu_);
+        if (!sink || !tt_probe_com_iface(sink.get(), 5, true)) return;
+        tt::AppCall app;
+        static_cast<IAdviseSink_dc *>(sink.get())->OnViewChange(1 /* DVASPECT_CONTENT */, -1);
+    }
+
     HRESULT activate_me() override
     {
         HostInnerPin pin(host_);
@@ -1627,6 +1708,9 @@ public:
                 host_->host_addref(); *ppv = static_cast<IEventTarget_dc *>(&event_target_); return S_OK;
             }
             return E_NOINTERFACE;
+        }
+        if (giid == IID_IDocumentEvent_dc) {
+            host_->host_addref(); *ppv = static_cast<IDocumentEvent_dc *>(&doc_event_); return S_OK;
         }
         if (giid == IID_IDispatchEx_dc)    { host_->host_addref(); *ppv = static_cast<IDispatchEx_dc *>(&dispex_); return S_OK; }
         if (giid == IID_IHTMLDOMNode_dc)   { host_->host_addref(); *ppv = static_cast<IHTMLDOMNode_dc *>(&node_); return S_OK; }

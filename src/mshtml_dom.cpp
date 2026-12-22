@@ -16,6 +16,7 @@
 #include <new>
 #include <pthread.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1468,6 +1469,7 @@ struct DomTree : std::enable_shared_from_this<DomTree> {
     DomNode *root_ = nullptr;     /* strong ref owned by DomTree, detached in teardown */
     std::u16string raw_xmlview_body_; /* preserved verbatim for CLSID_XMLView */
     std::u16string selection_type_ = u"None";
+    std::unordered_set<std::u16string> loaded_img_urls_;
 
     DomTree(IMshtmlDocumentHost *host, bool is_xmlview) : host_(host), is_xmlview_(is_xmlview) {}
     ~DomTree();
@@ -1841,19 +1843,8 @@ struct ITypedElemSub {
     virtual HRESULT qi(const GUID &iid, void **ppv) = 0;
 };
 
-DOM_GUID(IID_IHTMLStyle_d,                 0x3050F25E, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLStyle2_d,                0x3050F4A2, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLStyle3_d,                0x3050F656, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLStyle4_d,                0x3050F816, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(DIID_DispHTMLStyle_d,             0x3050F55A, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLCurrentStyle_d,          0x3050F3DB, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLCurrentStyle2_d,         0x3050F658, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(IID_IHTMLCurrentStyle3_d,         0x3050F818, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-DOM_GUID(DIID_DispHTMLCurrentStyle_d,      0x3050F557, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
-
-static HRESULT create_elem_style(const std::shared_ptr<DomTree> &tree, DomNode *owner, bool current_style, void **ppv);
-
 static std::unique_ptr<ITypedElemSub> create_typed_elem_sub(DomNode *node, const std::u16string &tag_upper);
+static bool element_matches_simple_selector_locked(DomNode *el, const std::u16string &sel);
 
 class DomNode final : public IHTMLDOMNode_d {
 public:
@@ -1890,6 +1881,236 @@ public:
     bool has_tab_index_ = false;
     std::u16string content_editable_ = u"inherit";
     std::shared_ptr<tt::IUnknown> content_doc_; /* for IFRAME / FRAME */
+    std::shared_ptr<FrameNavHook> frame_nav_hook_;
+    std::u16string ready_state_ = u"complete";
+    bool img_complete_ = false;
+    std::shared_ptr<CssStyleStore> inline_style_;
+    std::shared_ptr<CssStyleStore> runtime_style_;
+    bool style_attr_dirty_ = true;
+    std::shared_ptr<EventTargetStore> ev_store_ = tt_mshtml_create_event_store();
+
+    bool is_ie9_mode() const { return tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f; }
+    HRESULT put_ev_on(const char16_t *nm, const VARIANT &v) { return tt_mshtml_ev_put_on(ev_store_, nm, v, is_ie9_mode()); }
+    HRESULT get_ev_on(const char16_t *nm, VARIANT *p) { return tt_mshtml_ev_get_on(ev_store_, nm, p); }
+
+    struct ChainGuard {
+        std::vector<DomNode *> nodes;
+        IMshtmlDocumentHost *host = nullptr;
+        void *win = nullptr;
+        ~ChainGuard()
+        {
+            if (win) static_cast<tt::IUnknown *>(win)->Release();
+            if (host) host->host_release_inner();
+            for (DomNode *n : nodes) n->Release();
+        }
+    };
+
+    void build_event_chain(ChainGuard &g, std::vector<EventChainNode> &chain, bool include_window = true)
+    {
+        bool attached = false;
+        pthread_mutex_lock(&tree_->mu_);
+        DomNode *cur = this;
+        size_t depth = 0;
+        while (cur && depth < kMaxDomDepth) {
+            if (cur->type_ == DOM_NODE_DOCUMENT) { attached = true; break; }
+            if (cur == tree_->root_) { attached = true; break; }
+            cur->add_ref();
+            g.nodes.push_back(cur);
+            cur = cur->parent_;
+            depth++;
+        }
+        if (attached) g.host = tree_->try_lock_host_locked();
+        pthread_mutex_unlock(&tree_->mu_);
+
+        for (DomNode *n : g.nodes) {
+            chain.push_back(EventChainNode{ n->ev_store_, static_cast<IDispatch *>(&n->elem_), false });
+        }
+        if (g.host) {
+            chain.push_back(EventChainNode{ g.host->host_doc_event_store(), g.host->host_raw_dispatch(), true });
+            if (include_window && g.host->host_get_parent_window(&g.win) >= 0 && g.win) {
+                chain.push_back(EventChainNode{ tt_mshtml_window_event_store(g.win), tt_mshtml_window_raw_dispatch(g.win), false });
+            }
+        }
+    }
+
+    bool dispatch_simple_event(const std::u16string &ev_name, EventKind kind, bool bubbles, bool cancelable)
+    {
+        ChainGuard g;
+        std::vector<EventChainNode> chain;
+        build_event_chain(g, chain, true);
+        IMshtmlDocumentHost *ev_host = g.host;
+        IMshtmlDocumentHost *extra_host = nullptr;
+        if (!ev_host) {
+            pthread_mutex_lock(&tree_->mu_);
+            extra_host = tree_->try_lock_host_locked();
+            pthread_mutex_unlock(&tree_->mu_);
+            ev_host = extra_host;
+        }
+        auto ev = tt_mshtml_make_event_data(ev_name, kind, bubbles, cancelable, true);
+        if (!ev) {
+            if (extra_host) extra_host->host_release_inner();
+            return true;
+        }
+        bool attached = (parent_ != nullptr);
+        tt::IUnknown *src = (ev_name == u"load" && name_ == u"IMG" && !attached) ? nullptr : static_cast<IDispatch *>(&elem_);
+        tt_mshtml_event_set_src_and_target(ev, src, static_cast<IDispatch *>(&elem_));
+        bool ok = tt_mshtml_dispatch_event(ev, chain, ev_host, false, is_ie9_mode());
+        if (extra_host) extra_host->host_release_inner();
+        return ok;
+    }
+
+    static void async_fire_ev_cb(void *ctx)
+    {
+        struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
+        auto *t = static_cast<EvTask *>(ctx);
+        if (!t) return;
+        if (t->mark_complete) {
+            pthread_mutex_lock(&t->n->tree_->mu_);
+            t->n->img_complete_ = true;
+            if (!t->cache_url.empty()) t->n->tree_->loaded_img_urls_.insert(t->cache_url);
+            pthread_mutex_unlock(&t->n->tree_->mu_);
+        }
+        t->n->dispatch_simple_event(t->ev, EventKind::Event, false, false);
+        t->n->Release();
+        delete t;
+    }
+
+    void post_simple_event(const std::u16string &ev_name, bool mark_complete = false, const std::u16string &cache_url = {})
+    {
+        struct EvTask { DomNode *n; std::u16string ev; bool mark_complete; std::u16string cache_url; };
+        add_ref();
+        auto *t = new (std::nothrow) EvTask{ this, ev_name, mark_complete, cache_url };
+        if (!t) { Release(); return; }
+        tt_mshtml_post_task(async_fire_ev_cb, t);
+    }
+
+    void trigger_img_load(const std::u16string &src)
+    {
+        if (name_ == u"INPUT") {
+            std::u16string tp;
+            pthread_mutex_lock(&tree_->mu_);
+            get_attr_locked(u"type", tp);
+            pthread_mutex_unlock(&tree_->mu_);
+            if (!tt_u16_ascii_ieq(tp, "image")) return;
+        }
+        if (src.empty()) return;
+        std::u16string slo = to_lower_u16(src.substr(0, 8));
+        bool is_http = (slo.rfind(u"http://", 0) == 0 || slo.rfind(u"https://", 0) == 0);
+        if (!is_http) {
+            pthread_mutex_lock(&tree_->mu_);
+            img_complete_ = false;
+            pthread_mutex_unlock(&tree_->mu_);
+            post_simple_event(u"error");
+            return;
+        }
+        bool cached = false;
+        pthread_mutex_lock(&tree_->mu_);
+        cached = (tree_->loaded_img_urls_.count(src) > 0);
+        if (!cached) img_complete_ = false;
+        pthread_mutex_unlock(&tree_->mu_);
+        if (cached) {
+            if (!is_ie9_mode()) {
+                pthread_mutex_lock(&tree_->mu_);
+                img_complete_ = true;
+                pthread_mutex_unlock(&tree_->mu_);
+                dispatch_simple_event(u"load", EventKind::Event, false, false);
+            } else {
+                post_simple_event(u"load", true, src);
+            }
+            return;
+        }
+        struct ImgFetchCtx { DomNode *n; std::u16string url; };
+        add_ref();
+        auto *fctx = new (std::nothrow) ImgFetchCtx{ this, src };
+        if (!fctx) { Release(); return; }
+        tt_mshtml_fetch_url_async(src, [](bool ok, std::string body, void *p) {
+            auto *c = static_cast<ImgFetchCtx *>(p);
+            if (!c) return;
+            if (ok && !body.empty()) {
+                pthread_mutex_lock(&c->n->tree_->mu_);
+                c->n->img_complete_ = true;
+                c->n->tree_->loaded_img_urls_.insert(c->url);
+                pthread_mutex_unlock(&c->n->tree_->mu_);
+                c->n->dispatch_simple_event(u"load", EventKind::Event, false, false);
+            } else {
+                c->n->dispatch_simple_event(u"error", EventKind::Event, false, false);
+            }
+            c->n->Release();
+            delete c;
+        }, fctx);
+    }
+
+    void trigger_link_load(const std::u16string &href)
+    {
+        if (href.empty()) return;
+        std::u16string hlo = to_lower_u16(href.substr(0, 8));
+        if (hlo.rfind(u"http://", 0) != 0 && hlo.rfind(u"https://", 0) != 0) {
+            post_simple_event(u"error");
+            return;
+        }
+        struct LinkFetchCtx { DomNode *n; };
+        add_ref();
+        auto *fctx = new (std::nothrow) LinkFetchCtx{ this };
+        if (!fctx) { Release(); return; }
+        tt_mshtml_fetch_url_async(href, [](bool ok, std::string, void *p) {
+            auto *c = static_cast<LinkFetchCtx *>(p);
+            if (!c) return;
+            c->n->dispatch_simple_event(ok ? u"load" : u"error", EventKind::Event, false, false);
+            c->n->Release();
+            delete c;
+        }, fctx);
+    }
+
+    void trigger_iframe_load()
+    {
+        struct FrameStep { DomNode *n; int step; };
+        add_ref();
+        auto *st = new (std::nothrow) FrameStep{ this, 0 };
+        if (!st) { Release(); return; }
+        tt_mshtml_post_task([](void *p) {
+            auto *s = static_cast<FrameStep *>(p);
+            if (!s) return;
+            DomNode *n = s->n;
+            /* Ensure content_doc_ exists */
+            pthread_mutex_lock(&n->tree_->mu_);
+            auto doc = n->content_doc_;
+            IMshtmlDocumentHost *h = doc ? nullptr : n->tree_->try_lock_host_locked();
+            pthread_mutex_unlock(&n->tree_->mu_);
+            if (!doc && h) {
+                void *sub = nullptr;
+                if (h->host_create_subdoc(&sub) >= 0 && sub) {
+                    auto *u = static_cast<tt::IUnknown *>(sub);
+                    auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *q){ if (q) q->Release(); });
+                    pthread_mutex_lock(&n->tree_->mu_);
+                    if (!n->content_doc_) n->content_doc_ = sp;
+                    doc = n->content_doc_;
+                    pthread_mutex_unlock(&n->tree_->mu_);
+                }
+                h->host_release_inner();
+            }
+            /* Step 1: loading */
+            pthread_mutex_lock(&n->tree_->mu_);
+            n->ready_state_ = u"loading";
+            pthread_mutex_unlock(&n->tree_->mu_);
+            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"loading", false);
+            n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
+            /* Step 2: interactive */
+            pthread_mutex_lock(&n->tree_->mu_);
+            n->ready_state_ = u"interactive";
+            pthread_mutex_unlock(&n->tree_->mu_);
+            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"interactive", true);
+            n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
+            /* Step 3: complete + load */
+            pthread_mutex_lock(&n->tree_->mu_);
+            n->ready_state_ = u"complete";
+            pthread_mutex_unlock(&n->tree_->mu_);
+            if (doc) tt_mshtml_doc_set_readystate(doc.get(), u"complete", true);
+            n->dispatch_simple_event(u"readystatechange", EventKind::Event, false, false);
+            n->dispatch_simple_event(u"load", EventKind::Event, false, false);
+            n->Release();
+            delete s;
+        }, st);
+    }
 
     /* Sub-objects sharing DomNode's canonical COM identity */
     struct Node2Sub final : public IHTMLDOMNode2_d {
@@ -2312,12 +2533,20 @@ public:
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ITypeInfo **t) override { return n_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return n_->GetIDsOfNames(r, nm, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return n_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-        HRESULT WINAPI addEventListener(BSTR, IDispatch *, VARIANT_BOOL) override { return S_OK; }
-        HRESULT WINAPI removeEventListener(BSTR, IDispatch *, VARIANT_BOOL) override { return S_OK; }
-        HRESULT WINAPI dispatchEvent(void *, VARIANT_BOOL *p) override
+        HRESULT WINAPI addEventListener(BSTR type, IDispatch *listener, VARIANT_BOOL useCapture) override
         {
-            if (p) { if (!tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; }
-            return S_OK;
+            return tt_mshtml_ev_add_listener(n_->ev_store_, type, listener, useCapture);
+        }
+        HRESULT WINAPI removeEventListener(BSTR type, IDispatch *listener, VARIANT_BOOL useCapture) override
+        {
+            return tt_mshtml_ev_remove_listener(n_->ev_store_, type, listener, useCapture);
+        }
+        HRESULT WINAPI dispatchEvent(void *evt, VARIANT_BOOL *p) override
+        {
+            ChainGuard g;
+            std::vector<EventChainNode> chain;
+            n_->build_event_chain(g, chain, true);
+            return tt_mshtml_dispatch_dom_event_on_chain(chain, evt, g.host, n_->is_ie9_mode(), p);
         }
     };
 
@@ -2416,36 +2645,36 @@ public:
             pthread_mutex_unlock(&n_->tree_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI get_style(void **p) override { return create_elem_style(n_->tree_, n_, false, p); }
-        HRESULT WINAPI put_onhelp(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onhelp(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onclick(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onclick(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_ondblclick(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_ondblclick(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onkeydown(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onkeydown(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onkeyup(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onkeyup(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onkeypress(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onkeypress(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onmouseout(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onmouseout(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onmouseover(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onmouseover(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onmousemove(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onmousemove(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onmousedown(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onmousedown(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onmouseup(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onmouseup(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI get_style(void **p) override { return tt_mshtml_create_elem_style(&n_->style_bridge_, false, p); }
+        HRESULT WINAPI put_onhelp(VARIANT v) override { return n_->put_ev_on(u"help", v); }
+        HRESULT WINAPI get_onhelp(VARIANT *p) override { return n_->get_ev_on(u"help", p); }
+        HRESULT WINAPI put_onclick(VARIANT v) override { return n_->put_ev_on(u"click", v); }
+        HRESULT WINAPI get_onclick(VARIANT *p) override { return n_->get_ev_on(u"click", p); }
+        HRESULT WINAPI put_ondblclick(VARIANT v) override { return n_->put_ev_on(u"dblclick", v); }
+        HRESULT WINAPI get_ondblclick(VARIANT *p) override { return n_->get_ev_on(u"dblclick", p); }
+        HRESULT WINAPI put_onkeydown(VARIANT v) override { return n_->put_ev_on(u"keydown", v); }
+        HRESULT WINAPI get_onkeydown(VARIANT *p) override { return n_->get_ev_on(u"keydown", p); }
+        HRESULT WINAPI put_onkeyup(VARIANT v) override { return n_->put_ev_on(u"keyup", v); }
+        HRESULT WINAPI get_onkeyup(VARIANT *p) override { return n_->get_ev_on(u"keyup", p); }
+        HRESULT WINAPI put_onkeypress(VARIANT v) override { return n_->put_ev_on(u"keypress", v); }
+        HRESULT WINAPI get_onkeypress(VARIANT *p) override { return n_->get_ev_on(u"keypress", p); }
+        HRESULT WINAPI put_onmouseout(VARIANT v) override { return n_->put_ev_on(u"mouseout", v); }
+        HRESULT WINAPI get_onmouseout(VARIANT *p) override { return n_->get_ev_on(u"mouseout", p); }
+        HRESULT WINAPI put_onmouseover(VARIANT v) override { return n_->put_ev_on(u"mouseover", v); }
+        HRESULT WINAPI get_onmouseover(VARIANT *p) override { return n_->get_ev_on(u"mouseover", p); }
+        HRESULT WINAPI put_onmousemove(VARIANT v) override { return n_->put_ev_on(u"mousemove", v); }
+        HRESULT WINAPI get_onmousemove(VARIANT *p) override { return n_->get_ev_on(u"mousemove", p); }
+        HRESULT WINAPI put_onmousedown(VARIANT v) override { return n_->put_ev_on(u"mousedown", v); }
+        HRESULT WINAPI get_onmousedown(VARIANT *p) override { return n_->get_ev_on(u"mousedown", p); }
+        HRESULT WINAPI put_onmouseup(VARIANT v) override { return n_->put_ev_on(u"mouseup", v); }
+        HRESULT WINAPI get_onmouseup(VARIANT *p) override { return n_->get_ev_on(u"mouseup", p); }
         HRESULT WINAPI get_document(IDispatch **p) override { return n_->get_owner_doc_disp(p); }
         HRESULT WINAPI put_title(BSTR v) override { return n_->set_attr_bstr(u"title", v); }
         HRESULT WINAPI get_title(BSTR *p) override { return n_->get_attr_bstr_opt(u"title", p); }
         HRESULT WINAPI put_language(BSTR v) override { return n_->set_attr_bstr(u"language", v); }
         HRESULT WINAPI get_language(BSTR *p) override { return n_->get_attr_bstr_opt(u"language", p); }
-        HRESULT WINAPI put_onselectstart(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onselectstart(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_onselectstart(VARIANT v) override { return n_->put_ev_on(u"selectstart", v); }
+        HRESULT WINAPI get_onselectstart(VARIANT *p) override { return n_->get_ev_on(u"selectstart", p); }
         HRESULT WINAPI scrollIntoView(VARIANT) override { return S_OK; }
         HRESULT WINAPI contains(IHTMLElement_d *pChild, VARIANT_BOOL *pfResult) override
         {
@@ -2529,29 +2758,56 @@ public:
             *p = te ? VARIANT_TRUE : VARIANT_FALSE;
             return S_OK;
         }
-        HRESULT WINAPI click() override { return S_OK; }
+        HRESULT WINAPI click() override
+        {
+            bool not_cancelled = n_->dispatch_simple_event(u"click", EventKind::MouseEvent, true, true);
+            if (not_cancelled) {
+                /* Default action for submit input/button: dispatch submit on ancestor FORM */
+                DomNode *form = nullptr;
+                pthread_mutex_lock(&n_->tree_->mu_);
+                bool is_submit = false;
+                if (n_->name_ == u"INPUT") {
+                    std::u16string ty;
+                    if (n_->get_attr_locked(u"type", ty) && (eq_ci_u16(ty, u"submit") || eq_ci_u16(ty, u"image")))
+                        is_submit = true;
+                } else if (n_->name_ == u"BUTTON") {
+                    std::u16string ty;
+                    if (!n_->get_attr_locked(u"type", ty) || eq_ci_u16(ty, u"submit")) is_submit = true;
+                }
+                if (is_submit) {
+                    form = n_->find_ancestor_tag_locked(u"FORM");
+                    if (form && !form->try_addref()) form = nullptr;
+                }
+                pthread_mutex_unlock(&n_->tree_->mu_);
+                if (form) {
+                    form->dispatch_simple_event(u"submit", EventKind::Event, true, true);
+                    form->Release();
+                }
+            }
+            return S_OK;
+        }
         HRESULT WINAPI get_filters(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-        HRESULT WINAPI put_ondragstart(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_ondragstart(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_ondragstart(VARIANT v) override { return n_->put_ev_on(u"dragstart", v); }
+        HRESULT WINAPI get_ondragstart(VARIANT *p) override { return n_->get_ev_on(u"dragstart", p); }
         HRESULT WINAPI toString(BSTR *p) override { return mshtml_alloc_bstr(u"[object]", p); }
-        HRESULT WINAPI put_onbeforeupdate(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onbeforeupdate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onafterupdate(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onafterupdate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onerrorupdate(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onerrorupdate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onrowexit(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onrowexit(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onrowenter(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onrowenter(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_ondatasetchanged(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_ondatasetchanged(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_ondataavailable(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_ondataavailable(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_ondatasetcomplete(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_ondatasetcomplete(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onfilterchange(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onfilterchange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_onbeforeupdate(VARIANT v) override { return n_->put_ev_on(u"beforeupdate", v); }
+        HRESULT WINAPI get_onbeforeupdate(VARIANT *p) override { return n_->get_ev_on(u"beforeupdate", p); }
+        HRESULT WINAPI put_onafterupdate(VARIANT v) override { return n_->put_ev_on(u"afterupdate", v); }
+        HRESULT WINAPI get_onafterupdate(VARIANT *p) override { return n_->get_ev_on(u"afterupdate", p); }
+        HRESULT WINAPI put_onerrorupdate(VARIANT v) override { return n_->put_ev_on(u"errorupdate", v); }
+        HRESULT WINAPI get_onerrorupdate(VARIANT *p) override { return n_->get_ev_on(u"errorupdate", p); }
+        HRESULT WINAPI put_onrowexit(VARIANT v) override { return n_->put_ev_on(u"rowexit", v); }
+        HRESULT WINAPI get_onrowexit(VARIANT *p) override { return n_->get_ev_on(u"rowexit", p); }
+        HRESULT WINAPI put_onrowenter(VARIANT v) override { return n_->put_ev_on(u"rowenter", v); }
+        HRESULT WINAPI get_onrowenter(VARIANT *p) override { return n_->get_ev_on(u"rowenter", p); }
+        HRESULT WINAPI put_ondatasetchanged(VARIANT v) override { return n_->put_ev_on(u"datasetchanged", v); }
+        HRESULT WINAPI get_ondatasetchanged(VARIANT *p) override { return n_->get_ev_on(u"datasetchanged", p); }
+        HRESULT WINAPI put_ondataavailable(VARIANT v) override { return n_->put_ev_on(u"dataavailable", v); }
+        HRESULT WINAPI get_ondataavailable(VARIANT *p) override { return n_->get_ev_on(u"dataavailable", p); }
+        HRESULT WINAPI put_ondatasetcomplete(VARIANT v) override { return n_->put_ev_on(u"datasetcomplete", v); }
+        HRESULT WINAPI get_ondatasetcomplete(VARIANT *p) override { return n_->get_ev_on(u"datasetcomplete", p); }
+        HRESULT WINAPI put_onfilterchange(VARIANT v) override { return n_->put_ev_on(u"filterchange", v); }
+        HRESULT WINAPI get_onfilterchange(VARIANT *p) override { return n_->get_ev_on(u"filterchange", p); }
         HRESULT WINAPI get_children(IDispatch **p) override
         {
             return create_elem_collection(n_->tree_, n_, 101 /* direct element children */, {}, reinterpret_cast<void **>(p));
@@ -2605,7 +2861,7 @@ public:
         HRESULT WINAPI get_onbeforepaste(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_onpaste(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onpaste(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI get_currentStyle(void **p) override { return create_elem_style(n_->tree_, n_, true, p); }
+        HRESULT WINAPI get_currentStyle(void **p) override { return tt_mshtml_create_current_style(&n_->style_bridge_, p); }
         HRESULT WINAPI put_onpropertychange(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onpropertychange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI getClientRects(IHTMLRectCollection_d **pRectCol) override;
@@ -2633,31 +2889,57 @@ public:
             pthread_mutex_unlock(&n_->tree_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI focus() override { return S_OK; }
+        HRESULT WINAPI focus() override
+        {
+            IMshtmlDocumentHost *h = nullptr;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            h = n_->tree_->try_lock_host_locked();
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            if (h) {
+                h->host_set_active_elem(static_cast<IHTMLElement_d *>(&n_->elem_));
+                h->host_release_inner();
+            }
+            n_->dispatch_simple_event(u"focusin", EventKind::UIEvent, true, false);
+            n_->dispatch_simple_event(u"focus", EventKind::UIEvent, false, false);
+            return S_OK;
+        }
         HRESULT WINAPI put_accessKey(BSTR v) override { return n_->set_attr_bstr(u"accesskey", v); }
         HRESULT WINAPI get_accessKey(BSTR *p) override { return n_->get_attr_bstr_opt(u"accesskey", p); }
-        HRESULT WINAPI put_onblur(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onblur(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onfocus(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onfocus(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onresize(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onresize(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI blur() override { return S_OK; }
+        HRESULT WINAPI put_onblur(VARIANT v) override { return n_->put_ev_on(u"blur", v); }
+        HRESULT WINAPI get_onblur(VARIANT *p) override { return n_->get_ev_on(u"blur", p); }
+        HRESULT WINAPI put_onfocus(VARIANT v) override { return n_->put_ev_on(u"focus", v); }
+        HRESULT WINAPI get_onfocus(VARIANT *p) override { return n_->get_ev_on(u"focus", p); }
+        HRESULT WINAPI put_onresize(VARIANT v) override { return n_->put_ev_on(u"resize", v); }
+        HRESULT WINAPI get_onresize(VARIANT *p) override { return n_->get_ev_on(u"resize", p); }
+        HRESULT WINAPI blur() override
+        {
+            n_->dispatch_simple_event(u"focusout", EventKind::UIEvent, true, false);
+            n_->dispatch_simple_event(u"blur", EventKind::UIEvent, false, false);
+            return S_OK;
+        }
         HRESULT WINAPI addFilter(tt::IUnknown *) override { return S_OK; }
         HRESULT WINAPI removeFilter(tt::IUnknown *) override { return S_OK; }
         HRESULT WINAPI get_clientHeight(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_clientWidth(LONG *p) override  { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_clientTop(LONG *p) override    { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
         HRESULT WINAPI get_clientLeft(LONG *p) override   { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return S_OK; }
-        HRESULT WINAPI attachEvent(BSTR, IDispatch *, VARIANT_BOOL *p) override
+        HRESULT WINAPI attachEvent(BSTR ev, IDispatch *disp, VARIANT_BOOL *p) override
         {
-            if (p) { if (!tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; }
-            return S_OK;
+            return tt_mshtml_ev_attach(n_->ev_store_, ev, disp, p);
         }
-        HRESULT WINAPI detachEvent(BSTR, IDispatch *) override { return S_OK; }
-        HRESULT WINAPI get_readyState(VARIANT *p) override { return variant_set_bstr(u"complete", p); }
-        HRESULT WINAPI put_onreadystatechange(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI detachEvent(BSTR ev, IDispatch *disp) override
+        {
+            return tt_mshtml_ev_detach(n_->ev_store_, ev, disp);
+        }
+        HRESULT WINAPI get_readyState(VARIANT *p) override
+        {
+            pthread_mutex_lock(&n_->tree_->mu_);
+            std::u16string rs = n_->ready_state_;
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return variant_set_bstr(rs, p);
+        }
+        HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return n_->put_ev_on(u"readystatechange", v); }
+        HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return n_->get_ev_on(u"readystatechange", p); }
         HRESULT WINAPI put_onrowsdelete(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onrowsdelete(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_onrowsinserted(VARIANT) override { return S_OK; }
@@ -2722,7 +3004,7 @@ public:
         }
         HRESULT WINAPI addBehavior(BSTR, VARIANT *, LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return E_NOTIMPL; }
         HRESULT WINAPI removeBehavior(LONG, VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
-        HRESULT WINAPI get_runtimeStyle(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI get_runtimeStyle(void **p) override { return tt_mshtml_create_elem_style(&n_->style_bridge_, true, p); }
         HRESULT WINAPI get_behaviorUrns(IDispatch **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
         HRESULT WINAPI put_tagUrn(BSTR) override { return S_OK; }
         HRESULT WINAPI get_tagUrn(BSTR *p) override { return mshtml_alloc_bstr(u"", p); }
@@ -2831,7 +3113,13 @@ public:
         HRESULT WINAPI get_onmove(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_oncontrolselect(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_oncontrolselect(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI fireEvent(BSTR, VARIANT *, VARIANT_BOOL *p) override { if (p && tt_mem_writable(p, sizeof(VARIANT_BOOL))) *p = VARIANT_TRUE; return S_OK; }
+        HRESULT WINAPI fireEvent(BSTR bstrEventName, VARIANT *pvarEventObject, VARIANT_BOOL *p) override
+        {
+            ChainGuard g;
+            std::vector<EventChainNode> chain;
+            n_->build_event_chain(g, chain, false);
+            return tt_mshtml_fire_event_on_chain(chain, bstrEventName, pvarEventObject, g.host, n_->is_ie9_mode(), p);
+        }
         HRESULT WINAPI put_onresizestart(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onresizestart(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
         HRESULT WINAPI put_onresizeend(VARIANT) override { return S_OK; }
@@ -2903,10 +3191,10 @@ public:
         HRESULT WINAPI removeAttributeNode(IHTMLDOMAttribute_d *pattr, IHTMLDOMAttribute_d **out) override { return n_->remove_attr_node(pattr, out); }
         HRESULT WINAPI put_onbeforeactivate(VARIANT) override { return S_OK; }
         HRESULT WINAPI get_onbeforeactivate(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onfocusin(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onfocusin(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onfocusout(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onfocusout(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_onfocusin(VARIANT v) override { return n_->put_ev_on(u"focusin", v); }
+        HRESULT WINAPI get_onfocusin(VARIANT *p) override { return n_->get_ev_on(u"focusin", p); }
+        HRESULT WINAPI put_onfocusout(VARIANT v) override { return n_->put_ev_on(u"focusout", v); }
+        HRESULT WINAPI get_onfocusout(VARIANT *p) override { return n_->get_ev_on(u"focusout", p); }
     };
 
     struct Elem6Sub final : public IHTMLElement6_d {
@@ -3089,10 +3377,24 @@ public:
             if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
             *ppEnum = nullptr; return E_NOTIMPL;
         }
-        HRESULT WINAPI FindConnectionPoint(const GUID &, void **ppCP) override
+        HRESULT WINAPI FindConnectionPoint(const GUID &riid, void **ppCP) override
         {
             if (!ppCP || !tt_mem_writable(ppCP, sizeof(void *))) return E_POINTER;
-            *ppCP = nullptr; return (HRESULT)0x80040200u; /* CONNECT_E_NOCONNECTION */
+            *ppCP = nullptr;
+            if (!tt_mem_readable(&riid, sizeof(GUID))) return E_POINTER;
+            static constexpr GUID DIID_HTMLElementEvents2_l = { 0x3050F60F, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID DIID_HTMLElementEvents_l  = { 0x3050F33C, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID DIID_HTMLFormEvents2_l    = { 0x3050F614, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID DIID_HTMLInputEvents2_l   = { 0x3050F61C, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            static constexpr GUID DIID_HTMLImgEvents2_l     = { 0x3050F616, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            if (riid == DIID_HTMLElementEvents2_l || riid == DIID_HTMLFormEvents2_l ||
+                riid == DIID_HTMLInputEvents2_l || riid == DIID_HTMLImgEvents2_l) {
+                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), riid, true, ppCP);
+            }
+            if (riid == DIID_HTMLElementEvents_l || riid == IID_IDispatch_d) {
+                return tt_mshtml_ev_create_cp(n_->ev_store_, static_cast<IHTMLElement_d *>(&n_->elem_), riid, false, ppCP);
+            }
+            return (HRESULT)0x80040200u; /* CONNECT_E_NOCONNECTION */
         }
     };
 
@@ -3124,6 +3426,120 @@ public:
         }
     };
 
+    struct StyleBridgeSub final : public IStyleNodeBridge {
+        DomNode *n_;
+        explicit StyleBridgeSub(DomNode *n) : n_(n) {}
+        void style_addref() override { n_->AddRef(); }
+        void style_release() override { n_->Release(); }
+        bool style_is_ie9() override
+        {
+            return n_->tree_ && tt_mshtml_dom_get_document_mode(n_->tree_) >= 9.0f;
+        }
+        std::u16string style_get_tag_upper() override
+        {
+            pthread_mutex_lock(&n_->tree_->mu_);
+            std::u16string t = n_->name_;
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return t;
+        }
+        std::u16string style_get_inline_attr() override
+        {
+            std::u16string out;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            n_->get_attr_locked(u"style", out);
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return out;
+        }
+        void style_set_inline_attr(const std::u16string &css) override
+        {
+            DomAttr *dropped = nullptr;
+            std::shared_ptr<VariantBox> old_box;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            if (css.empty()) dropped = n_->remove_attr_locked(u"style");
+            else n_->set_attr_locked(u"style", css, false, &old_box);
+            n_->style_attr_dirty_ = false;
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            if (dropped) dropped->Release();
+        }
+        std::shared_ptr<CssStyleStore> style_get_inline_store() override
+        {
+            std::shared_ptr<CssStyleStore> st;
+            bool need_sync = false;
+            std::u16string attr_css;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            if (!n_->inline_style_) n_->inline_style_ = tt_mshtml_create_style_store();
+            st = n_->inline_style_;
+            if (n_->style_attr_dirty_) {
+                n_->style_attr_dirty_ = false;
+                need_sync = true;
+                n_->get_attr_locked(u"style", attr_css);
+            }
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            if (need_sync && st) tt_mshtml_style_store_sync_from_attr(st, attr_css, style_is_ie9());
+            return st;
+        }
+        std::shared_ptr<CssStyleStore> style_get_runtime_store() override
+        {
+            pthread_mutex_lock(&n_->tree_->mu_);
+            if (!n_->runtime_style_) n_->runtime_style_ = tt_mshtml_create_style_store();
+            auto st = n_->runtime_style_;
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return st;
+        }
+        bool style_get_pres_attr(const std::u16string &name, std::u16string &out) override
+        {
+            pthread_mutex_lock(&n_->tree_->mu_);
+            bool ok = n_->get_attr_locked(name, out);
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return ok;
+        }
+        IStyleNodeBridge *style_get_parent() override
+        {
+            DomNode *par = nullptr;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            if (n_->parent_ && n_->parent_->type_ == DOM_NODE_ELEMENT) {
+                par = n_->parent_;
+                par->add_ref();
+            }
+            pthread_mutex_unlock(&n_->tree_->mu_);
+            return par ? &par->style_bridge_ : nullptr;
+        }
+        void style_collect_matching_rules(std::vector<std::u16string> &decls_out) override
+        {
+            if (!n_->tree_) return;
+            pthread_mutex_lock(&n_->tree_->mu_);
+            if (n_->tree_->root_ && n_->type_ == DOM_NODE_ELEMENT) {
+                std::vector<DomNode *> st;
+                for (size_t i = n_->tree_->root_->children_.size(); i > 0; i--)
+                    st.push_back(n_->tree_->root_->children_[i - 1]);
+                while (!st.empty()) {
+                    DomNode *cur = st.back(); st.pop_back();
+                    if (cur->type_ == DOM_NODE_ELEMENT && cur->name_ == u"STYLE") {
+                        std::u16string dis;
+                        if (!cur->get_attr_locked(u"disabled", dis)) {
+                            std::u16string css = collect_text_locked(cur);
+                            size_t pos = 0;
+                            while (pos < css.size()) {
+                                size_t lb = css.find(u'{', pos);
+                                if (lb == std::u16string::npos) break;
+                                size_t rb = css.find(u'}', lb + 1);
+                                if (rb == std::u16string::npos) break;
+                                std::u16string sel = trim_u16(css.substr(pos, lb - pos));
+                                std::u16string body = css.substr(lb + 1, rb - lb - 1);
+                                if (!sel.empty() && element_matches_simple_selector_locked(n_, sel))
+                                    decls_out.push_back(std::move(body));
+                                pos = rb + 1;
+                            }
+                        }
+                    }
+                    for (size_t i = cur->children_.size(); i > 0; i--)
+                        st.push_back(cur->children_[i - 1]);
+                }
+            }
+            pthread_mutex_unlock(&n_->tree_->mu_);
+        }
+    };
+
     Node2Sub       node2_;
     Node3Sub       node3_;
     TextSub        text_;
@@ -3142,6 +3558,7 @@ public:
     ProvideClassSub provide_cls_;
     ConnPointContSub cpc_;
     ElemSelectorSub elem_sel_;
+    StyleBridgeSub style_bridge_;
 
     void add_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_RELAXED); }
     bool try_addref()
@@ -3160,10 +3577,15 @@ public:
         : tree_(std::move(tree)), type_(type), name_(std::move(name)), data_(std::move(data)),
           node2_(this), node3_(this), text_(this), text2_(this), comment_(this), comment2_(this), doctype_(this),
           event_target_(this), unique_name_(this), dispex_(this),
-          elem_(this), elem2_(this), elem3_(this), elem4_(this), elem6_(this), provide_cls_(this), cpc_(this), elem_sel_(this) {}
+          elem_(this), elem2_(this), elem3_(this), elem4_(this), elem6_(this), provide_cls_(this), cpc_(this), elem_sel_(this), style_bridge_(this) {}
 
     ~DomNode()
     {
+        if (frame_nav_hook_) {
+            pthread_mutex_lock(&frame_nav_hook_->mu);
+            frame_nav_hook_->node = nullptr;
+            pthread_mutex_unlock(&frame_nav_hook_->mu);
+        }
         expandos_.clear();
         for (DomAttr *a : attrs_) {
             a->set_owner_locked(nullptr);
@@ -3212,6 +3634,7 @@ public:
                              std::shared_ptr<VariantBox> *old_box_out = nullptr)
     {
         DomAttr *a = find_attr_locked(name, case_sensitive);
+        if (eq_ci_u16(name, u"style")) style_attr_dirty_ = true;
         if (a) {
             auto old = a->set_value_locked(val);
             if (old_box_out) *old_box_out = std::move(old);
@@ -3228,6 +3651,7 @@ public:
     {
         for (auto it = attrs_.begin(); it != attrs_.end(); ++it) {
             if (case_sensitive ? ((*it)->name_locked() == name) : eq_ci_u16((*it)->name_locked(), name)) {
+                if (eq_ci_u16(name, u"style")) style_attr_dirty_ = true;
                 DomAttr *a = *it;
                 attrs_.erase(it);
                 a->set_removed_locked();
@@ -3415,7 +3839,10 @@ public:
         pthread_mutex_lock(&tree_->mu_);
         DomAttr *a = set_attr_locked(nm, v, case_sens, &old1);
         if (a) old2 = a->set_raw_box_locked(std::move(new_box), v);
+        std::u16string tag_up = name_;
         pthread_mutex_unlock(&tree_->mu_);
+        if (tt_u16_ascii_ieq(nm, "src") && (tag_up == u"IMG" || tag_up == u"INPUT"))
+            trigger_img_load(v);
         return S_OK;
     }
     HRESULT elem_get_attribute(BSTR name, LONG flags, VARIANT *out)
@@ -4060,77 +4487,87 @@ public:
         }
 
         std::vector<DomNode *> old_par_drops;
-        if (nc->tree_ != tree_ || (ref && ref->tree_ != tree_)) {
+        bool cross_frag = (nc->tree_ != tree_) &&
+            (type_ == DOM_NODE_DOCUMENT_FRAGMENT || nc->type_ == DOM_NODE_DOCUMENT_FRAGMENT ||
+             (tree_->root_ && tree_->root_->type_ == DOM_NODE_DOCUMENT_FRAGMENT));
+        if ((!cross_frag && nc->tree_ != tree_) || (ref && ref->tree_ != tree_)) {
             nc->Release(); if (ref) ref->Release();
             return E_INVALIDARG;
         }
-        pthread_mutex_lock(&tree_->mu_);
-        if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_COMMENT || type_ == DOM_NODE_CDATA_SECTION ||
-            type_ == DOM_NODE_DOCUMENT_TYPE) {
-            pthread_mutex_unlock(&tree_->mu_);
-            nc->Release(); if (ref) ref->Release();
-            return E_INVALIDARG;
-        }
+        auto src_tree = nc->tree_;
+        HRESULT hr = S_OK;
+        /* Lock both trees in deterministic address order to prevent AB-BA deadlock */
+        pthread_mutex_t *m1 = &tree_->mu_;
+        pthread_mutex_t *m2 = cross_frag ? &src_tree->mu_ : nullptr;
+        if (m2 && m1 > m2) std::swap(m1, m2);
+        if (m2 == m1) m2 = nullptr;
+        pthread_mutex_lock(m1);
+        if (m2) pthread_mutex_lock(m2);
+
+        auto rebind_subtree_tree_locked = [&](DomNode *root_n) {
+            std::vector<DomNode *> st = { root_n };
+            while (!st.empty()) {
+                DomNode *cur = st.back(); st.pop_back();
+                cur->tree_ = tree_;
+                for (DomNode *ch : cur->children_) st.push_back(ch);
+            }
+        };
         size_t my_depth = depth_locked();
-        if (my_depth >= kMaxDomDepth || is_ancestor_or_self_locked(nc)) {
-            pthread_mutex_unlock(&tree_->mu_);
-            nc->Release(); if (ref) ref->Release();
-            return E_INVALIDARG;
+        if (type_ == DOM_NODE_TEXT || type_ == DOM_NODE_COMMENT || type_ == DOM_NODE_CDATA_SECTION ||
+            type_ == DOM_NODE_DOCUMENT_TYPE || my_depth >= kMaxDomDepth || is_ancestor_or_self_locked(nc)) {
+            hr = E_INVALIDARG;
         }
         size_t pos = children_.size();
-        if (ref) {
+        if (hr >= 0 && ref) {
             auto it = std::find(children_.begin(), children_.end(), ref);
-            if (it == children_.end()) {
-                pthread_mutex_unlock(&tree_->mu_);
-                nc->Release(); ref->Release();
-                return E_INVALIDARG;
-            }
-            pos = (size_t)(it - children_.begin());
+            if (it == children_.end()) hr = E_INVALIDARG;
+            else pos = (size_t)(it - children_.begin());
         }
-
-        if (nc->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
-            /* Move all fragment children before ref */
+        if (hr >= 0 && nc->type_ == DOM_NODE_DOCUMENT_FRAGMENT) {
             for (DomNode *fc : nc->children_) {
-                if (fc->tree_ != tree_ || is_ancestor_or_self_locked(fc) ||
+                if ((!cross_frag && fc->tree_ != tree_) || is_ancestor_or_self_locked(fc) ||
                     my_depth + 1 + subtree_height_locked(fc) > kMaxDomDepth) {
-                    pthread_mutex_unlock(&tree_->mu_);
-                    nc->Release(); if (ref) ref->Release();
-                    return E_INVALIDARG;
+                    hr = E_INVALIDARG;
+                    break;
                 }
             }
-            std::vector<DomNode *> moved = std::move(nc->children_);
-            nc->children_.clear();
-            for (size_t i = 0; i < moved.size(); i++) {
-                moved[i]->parent_ = this;
-                children_.insert(children_.begin() + (ptrdiff_t)(pos + i), moved[i]);
+            if (hr >= 0) {
+                std::vector<DomNode *> moved = std::move(nc->children_);
+                nc->children_.clear();
+                for (size_t i = 0; i < moved.size(); i++) {
+                    if (cross_frag) rebind_subtree_tree_locked(moved[i]);
+                    moved[i]->parent_ = this;
+                    children_.insert(children_.begin() + (ptrdiff_t)(pos + i), moved[i]);
+                }
             }
-        } else {
+        } else if (hr >= 0) {
             if (my_depth + 1 + subtree_height_locked(nc) > kMaxDomDepth) {
-                pthread_mutex_unlock(&tree_->mu_);
-                nc->Release(); if (ref) ref->Release();
-                return E_INVALIDARG;
-            }
-            if (nc->parent_) {
-                auto &osibs = nc->parent_->children_;
-                auto oit = std::find(osibs.begin(), osibs.end(), nc);
-                if (oit != osibs.end()) {
-                    if (nc->parent_ == this && (size_t)(oit - osibs.begin()) < pos) pos--;
-                    osibs.erase(oit);
-                    old_par_drops.push_back(nc);
+                hr = E_INVALIDARG;
+            } else {
+                if (nc->parent_) {
+                    auto &osibs = nc->parent_->children_;
+                    auto oit = std::find(osibs.begin(), osibs.end(), nc);
+                    if (oit != osibs.end()) {
+                        if (nc->parent_ == this && (size_t)(oit - osibs.begin()) < pos) pos--;
+                        osibs.erase(oit);
+                        old_par_drops.push_back(nc);
+                    }
+                    nc->parent_ = nullptr;
                 }
-                nc->parent_ = nullptr;
+                if (cross_frag) rebind_subtree_tree_locked(nc);
+                nc->add_ref(); /* parent owns 1 ref */
+                nc->parent_ = this;
+                children_.insert(children_.begin() + (ptrdiff_t)pos, nc);
             }
-            nc->add_ref(); /* parent owns 1 ref */
-            nc->parent_ = this;
-            children_.insert(children_.begin() + (ptrdiff_t)pos, nc);
         }
-        if (out) { nc->add_ref(); *out = nc; }
-        pthread_mutex_unlock(&tree_->mu_);
+        if (hr >= 0 && out) { nc->add_ref(); *out = nc; }
+        if (m2) pthread_mutex_unlock(m2);
+        pthread_mutex_unlock(m1);
 
         for (DomNode *d : old_par_drops) d->Release();
         nc->Release();
         if (ref) ref->Release();
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI removeChild(IHTMLDOMNode_d *oldChild, IHTMLDOMNode_d **out) override
     {
@@ -5739,9 +6176,20 @@ public:
     void collect_unspecified_builtins_locked(std::vector<std::u16string> &extra) const
     {
         static const char16_t *kBuiltins[] = {
-            u"id", u"class", u"title", u"dir", u"lang", u"tabIndex",
-            u"accessKey", u"style", u"disabled", u"contentEditable",
-            u"hideFocus", u"language"
+            u"accessKey", u"aria-activedescendant", u"aria-atomic", u"aria-autocomplete", u"aria-busy", u"aria-checked", u"aria-controls", u"aria-describedby",
+            u"aria-disabled", u"aria-dropeffect", u"aria-expanded", u"aria-flowto", u"aria-grabbed", u"aria-haspopup", u"aria-hidden", u"aria-invalid", u"aria-label",
+            u"aria-labelledby", u"aria-level", u"aria-live", u"aria-multiline", u"aria-multiselectable", u"aria-orientation", u"aria-owns", u"aria-posinset",
+            u"aria-pressed", u"aria-readonly", u"aria-relevant", u"aria-required", u"aria-secret", u"aria-selected", u"aria-setsize", u"aria-sort", u"aria-valuemax",
+            u"aria-valuemin", u"aria-valuenow", u"aria-valuetext", u"class", u"contentEditable", u"dataFld", u"dataFormatAs", u"dataSrc", u"dir", u"disabled",
+            u"hideFocus", u"id", u"implementation", u"lang", u"language", u"onactivate", u"onafterupdate", u"onbeforeactivate", u"onbeforecopy", u"onbeforecut",
+            u"onbeforedeactivate", u"onbeforeeditfocus", u"onbeforepaste", u"onbeforeupdate", u"onblur", u"oncellchange", u"onclick", u"oncontextmenu", u"oncontrolselect",
+            u"oncopy", u"oncuechange", u"oncut", u"ondataavailable", u"ondatasetchanged", u"ondatasetcomplete", u"ondblclick", u"ondeactivate", u"ondrag", u"ondragend",
+            u"ondragenter", u"ondragleave", u"ondragover", u"ondragstart", u"ondrop", u"onerrorupdate", u"onfilterchange", u"onfocus", u"onfocusin", u"onfocusout",
+            u"onhelp", u"oninvalid", u"onkeydown", u"onkeypress", u"onkeyup", u"onlayoutcomplete", u"onlosecapture", u"onmousedown", u"onmouseenter", u"onmouseleave",
+            u"onmousemove", u"onmouseout", u"onmouseover", u"onmouseup", u"onmousewheel", u"onmove", u"onmoveend", u"onmovestart", u"onmsanimationend",
+            u"onmsanimationiteration", u"onmsanimationstart", u"onmsmanipulationstatechanged", u"onmstransitionend", u"onmstransitionstart", u"onpage", u"onpaste",
+            u"onpropertychange", u"onreadystatechange", u"onresize", u"onresizeend", u"onresizestart", u"onrowenter", u"onrowexit", u"onrowsdelete", u"onrowsinserted",
+            u"onscroll", u"onselectstart", u"role", u"spellcheck", u"style", u"tabIndex", u"title", u"x-ms-acceleratorkey", u"x-ms-aria-flowfrom"
         };
         for (const char16_t *bn : kBuiltins) {
             if (!owner_->find_attr_locked(bn)) extra.push_back(bn);
@@ -5999,7 +6447,7 @@ class DomImplementationObj final : public IHTMLDOMImplementation_d {
             IMshtmlDocumentHost *h = o_->tree_->try_lock_host_locked();
             pthread_mutex_unlock(&o_->tree_->mu_);
             if (!h) return E_FAIL;
-            HRESULT hr = h->host_create_subdoc(out);
+            HRESULT hr = h->host_create_html_doc(t, out);
             h->host_release_inner();
             return hr;
         }
@@ -6028,7 +6476,19 @@ public:
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMImpl_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return kDispEMember; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
+            if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit(res);
+            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u"[object]"), 8);
+            if (!b) return E_OUTOFMEMORY;
+            res->vt = VT_BSTR;
+            res->bstrVal = b;
+            return S_OK;
+        }
+        return kDispEMember;
+    }
     HRESULT WINAPI hasFeature(BSTR feat, VARIANT version, VARIANT_BOOL *pf) override
     {
         if (!pf || !tt_mem_writable(pf, sizeof(VARIANT_BOOL))) return E_POINTER;
@@ -6109,7 +6569,19 @@ public:
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLDOMRange_d, t) : (HRESULT)0x8002000Bu; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return kDispEMember; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD f, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (id == 0 && (f & 2 /* DISPATCH_PROPERTYGET */)) {
+            if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit(res);
+            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u"[object]"), 8);
+            if (!b) return E_OUTOFMEMORY;
+            res->vt = VT_BSTR;
+            res->bstrVal = b;
+            return S_OK;
+        }
+        return kDispEMember;
+    }
 
     HRESULT WINAPI get_startContainer(IHTMLDOMNode_d **p) override
     {
@@ -7180,16 +7652,16 @@ struct HtmlBodySub final : ITypedElemSub {
         HRESULT WINAPI get_vLink(VARIANT *p) override { return n_->get_var_attr(u"vlink", p); }
         HRESULT WINAPI put_aLink(VARIANT v) override { return n_->set_var_attr(u"alink", v); }
         HRESULT WINAPI get_aLink(VARIANT *p) override { return n_->get_var_attr(u"alink", p); }
-        HRESULT WINAPI put_onload(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onunload(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onunload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_onload(VARIANT v) override { return n_->put_ev_on(u"load", v); }
+        HRESULT WINAPI get_onload(VARIANT *p) override { return n_->get_ev_on(u"load", p); }
+        HRESULT WINAPI put_onunload(VARIANT v) override { return n_->put_ev_on(u"unload", v); }
+        HRESULT WINAPI get_onunload(VARIANT *p) override { return n_->get_ev_on(u"unload", p); }
         HRESULT WINAPI put_scroll(BSTR v) override { return n_->set_attr_bstr(u"scroll", v); }
         HRESULT WINAPI get_scroll(BSTR *p) override { return n_->get_attr_bstr_opt(u"scroll", p); }
-        HRESULT WINAPI put_onselect(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onselect(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onbeforeunload(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onbeforeunload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+        HRESULT WINAPI put_onselect(VARIANT v) override { return n_->put_ev_on(u"select", v); }
+        HRESULT WINAPI get_onselect(VARIANT *p) override { return n_->get_ev_on(u"select", p); }
+        HRESULT WINAPI put_onbeforeunload(VARIANT v) override { return n_->put_ev_on(u"beforeunload", v); }
+        HRESULT WINAPI get_onbeforeunload(VARIANT *p) override { return n_->get_ev_on(u"beforeunload", p); }
         HRESULT WINAPI createTextRange(IHTMLTxtRange_d **range) override { return create_txt_range(n_->tree_, n_, range); }
     };
     struct TextContIf final : IHTMLTextContainer_d {
@@ -7399,10 +7871,10 @@ struct HtmlFormSub final : ITypedElemSub, IHTMLFormElement_d {
     HRESULT WINAPI get_target(BSTR *p) override { return n_->get_attr_bstr_opt(u"target", p); }
     HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
     HRESULT WINAPI get_name(BSTR *p) override { return n_->get_attr_bstr_opt(u"name", p); }
-    HRESULT WINAPI put_onsubmit(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onsubmit(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onreset(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onreset(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+    HRESULT WINAPI put_onsubmit(VARIANT v) override { return n_->put_ev_on(u"submit", v); }
+    HRESULT WINAPI get_onsubmit(VARIANT *p) override { return n_->get_ev_on(u"submit", p); }
+    HRESULT WINAPI put_onreset(VARIANT v) override { return n_->put_ev_on(u"reset", v); }
+    HRESULT WINAPI get_onreset(VARIANT *p) override { return n_->get_ev_on(u"reset", p); }
     HRESULT WINAPI submit() override { return S_OK; }
     HRESULT WINAPI reset() override { return S_OK; }
     HRESULT WINAPI put_length(LONG) override { return E_NOTIMPL; }
@@ -7538,7 +8010,12 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     HRESULT WINAPI get_hspace(LONG *p) override { return n_->get_long_attr(u"hspace", 0, p); }
     HRESULT WINAPI put_alt(BSTR v) override { return n_->set_attr_bstr(u"alt", v); }
     HRESULT WINAPI get_alt(BSTR *p) override { return n_->get_attr_bstr_opt(u"alt", p); }
-    HRESULT WINAPI put_src(BSTR v) override { return n_->set_attr_bstr(u"src", v); }
+    HRESULT WINAPI put_src(BSTR v) override
+    {
+        HRESULT hr = n_->set_attr_bstr(u"src", v);
+        if (hr >= 0) { std::u16string s; if (read_bstr_d(v, s)) n_->trigger_img_load(s); }
+        return hr;
+    }
     HRESULT WINAPI get_src(BSTR *p) override { return n_->get_attr_bstr_opt(u"src", p); }
     HRESULT WINAPI put_lowsrc(BSTR v) override { return n_->set_attr_bstr(u"lowsrc", v); }
     HRESULT WINAPI get_lowsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"lowsrc", p); }
@@ -7547,17 +8024,24 @@ struct HtmlInputSub final : ITypedElemSub, IHTMLInputElement_d {
     HRESULT WINAPI put_dynsrc(BSTR v) override { return n_->set_attr_bstr(u"dynsrc", v); }
     HRESULT WINAPI get_dynsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"dynsrc", p); }
     HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
-    HRESULT WINAPI get_complete(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&n_->tree_->mu_);
+        *p = n_->img_complete_ ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&n_->tree_->mu_);
+        return S_OK;
+    }
     HRESULT WINAPI put_loop(VARIANT v) override { return n_->set_var_attr(u"loop", v); }
     HRESULT WINAPI get_loop(VARIANT *p) override { return n_->get_var_attr(u"loop", p); }
     HRESULT WINAPI put_align(BSTR v) override { return n_->set_attr_bstr(u"align", v); }
     HRESULT WINAPI get_align(BSTR *p) override { return n_->get_attr_bstr_opt(u"align", p); }
-    HRESULT WINAPI put_onload(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onerror(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onerror(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onabort(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onabort(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+    HRESULT WINAPI put_onload(VARIANT v) override { return n_->put_ev_on(u"load", v); }
+    HRESULT WINAPI get_onload(VARIANT *p) override { return n_->get_ev_on(u"load", p); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { return n_->put_ev_on(u"error", v); }
+    HRESULT WINAPI get_onerror(VARIANT *p) override { return n_->get_ev_on(u"error", p); }
+    HRESULT WINAPI put_onabort(VARIANT v) override { return n_->put_ev_on(u"abort", v); }
+    HRESULT WINAPI get_onabort(VARIANT *p) override { return n_->get_ev_on(u"abort", p); }
     HRESULT WINAPI put_width(LONG v) override { return n_->set_long_attr(u"width", v); }
     HRESULT WINAPI get_width(LONG *p) override { return n_->get_long_attr(u"width", 0, p); }
     HRESULT WINAPI put_height(LONG v) override { return n_->set_long_attr(u"height", v); }
@@ -7922,7 +8406,12 @@ struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
     HRESULT WINAPI get_hspace(LONG *p) override { return n_->get_long_attr(u"hspace", 0, p); }
     HRESULT WINAPI put_alt(BSTR v) override { return n_->set_attr_bstr(u"alt", v); }
     HRESULT WINAPI get_alt(BSTR *p) override { return n_->get_attr_bstr_opt(u"alt", p); }
-    HRESULT WINAPI put_src(BSTR v) override { return n_->set_attr_bstr(u"src", v); }
+    HRESULT WINAPI put_src(BSTR v) override
+    {
+        HRESULT hr = n_->set_attr_bstr(u"src", v);
+        if (hr >= 0) { std::u16string s; if (read_bstr_d(v, s)) n_->trigger_img_load(s); }
+        return hr;
+    }
     HRESULT WINAPI get_src(BSTR *p) override { return n_->get_attr_bstr_opt(u"src", p); }
     HRESULT WINAPI put_lowsrc(BSTR v) override { return n_->set_attr_bstr(u"lowsrc", v); }
     HRESULT WINAPI get_lowsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"lowsrc", p); }
@@ -7931,17 +8420,24 @@ struct HtmlImgSub final : ITypedElemSub, IHTMLImgElement_d {
     HRESULT WINAPI put_dynsrc(BSTR v) override { return n_->set_attr_bstr(u"dynsrc", v); }
     HRESULT WINAPI get_dynsrc(BSTR *p) override { return n_->get_attr_bstr_opt(u"dynsrc", p); }
     HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
-    HRESULT WINAPI get_complete(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_complete(VARIANT_BOOL *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER;
+        pthread_mutex_lock(&n_->tree_->mu_);
+        *p = n_->img_complete_ ? VARIANT_TRUE : VARIANT_FALSE;
+        pthread_mutex_unlock(&n_->tree_->mu_);
+        return S_OK;
+    }
     HRESULT WINAPI put_loop(VARIANT v) override { return n_->set_var_attr(u"loop", v); }
     HRESULT WINAPI get_loop(VARIANT *p) override { return n_->get_var_attr(u"loop", p); }
     HRESULT WINAPI put_align(BSTR v) override { return n_->set_attr_bstr(u"align", v); }
     HRESULT WINAPI get_align(BSTR *p) override { return n_->get_attr_bstr_opt(u"align", p); }
-    HRESULT WINAPI put_onload(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onerror(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onerror(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onabort(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onabort(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+    HRESULT WINAPI put_onload(VARIANT v) override { return n_->put_ev_on(u"load", v); }
+    HRESULT WINAPI get_onload(VARIANT *p) override { return n_->get_ev_on(u"load", p); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { return n_->put_ev_on(u"error", v); }
+    HRESULT WINAPI get_onerror(VARIANT *p) override { return n_->get_ev_on(u"error", p); }
+    HRESULT WINAPI put_onabort(VARIANT v) override { return n_->put_ev_on(u"abort", v); }
+    HRESULT WINAPI get_onabort(VARIANT *p) override { return n_->get_ev_on(u"abort", p); }
     HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
     HRESULT WINAPI get_name(BSTR *p) override { return n_->get_attr_bstr_opt(u"name", p); }
     HRESULT WINAPI put_width(LONG v) override { return n_->set_long_attr(u"width", v); }
@@ -8523,7 +9019,12 @@ struct HtmlLinkSub final : ITypedElemSub, IHTMLLinkElement_d {
         return E_NOINTERFACE;
     }
     TYPED_DISPATCH_DELEGATE(n_)
-    HRESULT WINAPI put_href(BSTR v) override { return n_->set_attr_bstr(u"href", v); }
+    HRESULT WINAPI put_href(BSTR v) override
+    {
+        HRESULT hr = n_->set_attr_bstr(u"href", v);
+        if (hr >= 0) { std::u16string s; if (read_bstr_d(v, s)) n_->trigger_link_load(s); }
+        return hr;
+    }
     HRESULT WINAPI get_href(BSTR *p) override { return n_->get_attr_bstr_opt(u"href", p); }
     HRESULT WINAPI put_rel(BSTR v) override { return n_->set_attr_bstr(u"rel", v); }
     HRESULT WINAPI get_rel(BSTR *p) override { return n_->get_attr_bstr_opt(u"rel", p); }
@@ -8532,12 +9033,12 @@ struct HtmlLinkSub final : ITypedElemSub, IHTMLLinkElement_d {
     HRESULT WINAPI put_type(BSTR v) override { return n_->set_attr_bstr(u"type", v); }
     HRESULT WINAPI get_type(BSTR *p) override { return n_->get_attr_bstr_opt(u"type", p); }
     HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
-    HRESULT WINAPI put_onreadystatechange(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onload(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-    HRESULT WINAPI put_onerror(VARIANT) override { return S_OK; }
-    HRESULT WINAPI get_onerror(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
+    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return n_->put_ev_on(u"readystatechange", v); }
+    HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return n_->get_ev_on(u"readystatechange", p); }
+    HRESULT WINAPI put_onload(VARIANT v) override { return n_->put_ev_on(u"load", v); }
+    HRESULT WINAPI get_onload(VARIANT *p) override { return n_->get_ev_on(u"load", p); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { return n_->put_ev_on(u"error", v); }
+    HRESULT WINAPI get_onerror(VARIANT *p) override { return n_->get_ev_on(u"error", p); }
     HRESULT WINAPI get_styleSheet(void **p) override { return get_or_create_stylesheet_for_node(n_->tree_, n_, p); }
     HRESULT WINAPI put_disabled(VARIANT_BOOL v) override { return n_->elem3_.put_disabled(v); }
     HRESULT WINAPI get_disabled(VARIANT_BOOL *p) override { return n_->elem3_.get_disabled(p); }
@@ -8552,6 +9053,43 @@ struct IServiceProvider_dom : tt::IUnknown {
 struct HtmlFrameSub final : ITypedElemSub {
     DomNode *n_;
     bool is_iframe_;
+    static void frame_nav_on_load(void *nd)
+    {
+        auto *el = static_cast<DomNode *>(nd);
+        if (el && el->try_addref()) {
+            el->post_simple_event(u"load");
+            el->Release();
+        }
+    }
+    static void *frame_lock_node(void *nd)
+    {
+        auto *el = static_cast<DomNode *>(nd);
+        return (el && el->try_addref()) ? el : nullptr;
+    }
+    static void frame_unlock_node(void *nd)
+    {
+        auto *el = static_cast<DomNode *>(nd);
+        if (el) el->Release();
+    }
+    static HRESULT frame_qi_elem(void *nd, void **out)
+    {
+        auto *el = static_cast<DomNode *>(nd);
+        if (!el) return E_FAIL;
+        return el->QueryInterface(IID_IHTMLFrameBase_d, out);
+    }
+    static HRESULT frame_get_parent_win(void *nd, void **out)
+    {
+        auto *el = static_cast<DomNode *>(nd);
+        if (!el || !el->tree_) return S_FALSE;
+        pthread_mutex_lock(&el->tree_->mu_);
+        IMshtmlDocumentHost *h = el->tree_->try_lock_host_locked();
+        pthread_mutex_unlock(&el->tree_->mu_);
+        if (!h) return S_FALSE;
+        HRESULT hr = h->host_get_parent_window(out);
+        h->host_release_inner();
+        return hr;
+    }
+
     HRESULT ensure_content_doc(IDispatch **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -8565,10 +9103,24 @@ struct HtmlFrameSub final : ITypedElemSub {
             if (h->host_create_subdoc(&sub) >= 0 && sub) {
                 auto *u = static_cast<tt::IUnknown *>(sub);
                 auto sp = std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p){ if (p) p->Release(); });
+                std::shared_ptr<FrameNavHook> hook;
                 pthread_mutex_lock(&n_->tree_->mu_);
-                if (!n_->content_doc_) n_->content_doc_ = sp;
+                if (!n_->content_doc_) {
+                    n_->content_doc_ = sp;
+                    if (!n_->frame_nav_hook_) {
+                        n_->frame_nav_hook_ = std::make_shared<FrameNavHook>();
+                        n_->frame_nav_hook_->node = n_;
+                        n_->frame_nav_hook_->on_nav = &HtmlFrameSub::frame_nav_on_load;
+                        n_->frame_nav_hook_->lock_node = &HtmlFrameSub::frame_lock_node;
+                        n_->frame_nav_hook_->unlock_node = &HtmlFrameSub::frame_unlock_node;
+                        n_->frame_nav_hook_->qi_frame_elem = &HtmlFrameSub::frame_qi_elem;
+                        n_->frame_nav_hook_->get_parent_win = &HtmlFrameSub::frame_get_parent_win;
+                    }
+                    hook = n_->frame_nav_hook_;
+                }
                 keep = n_->content_doc_;
                 pthread_mutex_unlock(&n_->tree_->mu_);
+                if (hook && keep) tt_mshtml_doc_set_frame_hook(keep.get(), hook);
             }
             h->host_release_inner();
         }
@@ -8578,7 +9130,12 @@ struct HtmlFrameSub final : ITypedElemSub {
     struct FB final : IHTMLFrameBase_d {
         DomNode *n_; explicit FB(DomNode *n) : n_(n) {}
         TYPED_DISPATCH_DELEGATE(n_)
-        HRESULT WINAPI put_src(BSTR v) override { return n_->set_attr_bstr(u"src", v); }
+        HRESULT WINAPI put_src(BSTR v) override
+        {
+            HRESULT hr = n_->set_attr_bstr(u"src", v);
+            if (hr >= 0) n_->trigger_iframe_load();
+            return hr;
+        }
         HRESULT WINAPI get_src(BSTR *p) override { return n_->get_attr_bstr_opt(u"src", p); }
         HRESULT WINAPI put_name(BSTR v) override { return n_->set_attr_bstr(u"name", v); }
         HRESULT WINAPI get_name(BSTR *p) override { return n_->get_attr_bstr_opt(u"name", p); }
@@ -8623,11 +9180,17 @@ struct HtmlFrameSub final : ITypedElemSub {
             d->Release();
             return hr;
         }
-        HRESULT WINAPI put_onload(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onload(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI put_onreadystatechange(VARIANT) override { return S_OK; }
-        HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return variant_set_bstr_opt(u"", false, p); }
-        HRESULT WINAPI get_readyState(BSTR *p) override { return mshtml_alloc_bstr(u"complete", p); }
+        HRESULT WINAPI put_onload(VARIANT v) override { return s_->n_->put_ev_on(u"load", v); }
+        HRESULT WINAPI get_onload(VARIANT *p) override { return s_->n_->get_ev_on(u"load", p); }
+        HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return s_->n_->put_ev_on(u"readystatechange", v); }
+        HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return s_->n_->get_ev_on(u"readystatechange", p); }
+        HRESULT WINAPI get_readyState(BSTR *p) override
+        {
+            pthread_mutex_lock(&s_->n_->tree_->mu_);
+            std::u16string rs = s_->n_->ready_state_;
+            pthread_mutex_unlock(&s_->n_->tree_->mu_);
+            return mshtml_alloc_bstr(rs, p);
+        }
         HRESULT WINAPI put_allowTransparency(VARIANT_BOOL v) override { return s_->n_->set_bool_attr(u"allowtransparency", v != VARIANT_FALSE); }
         HRESULT WINAPI get_allowTransparency(VARIANT_BOOL *p) override { return s_->n_->get_bool_attr(u"allowtransparency", p); }
     };
@@ -9281,6 +9844,17 @@ std::shared_ptr<DomTree> tt_mshtml_create_dom_tree(IMshtmlDocumentHost *host, bo
     auto tree = std::make_shared<DomTree>(host, is_xmlview);
     pthread_mutex_lock(&tree->mu_);
     init_default_structure_locked(tree);
+    pthread_mutex_unlock(&tree->mu_);
+    return tree;
+}
+
+std::shared_ptr<DomTree> tt_mshtml_create_dom_fragment_tree(IMshtmlDocumentHost *host, float doc_mode, bool std_mode)
+{
+    auto tree = std::make_shared<DomTree>(host, false);
+    pthread_mutex_lock(&tree->mu_);
+    tree->document_mode_ = doc_mode;
+    tree->standards_mode_ = std_mode;
+    tree->root_ = create_node_locked(tree, DOM_NODE_DOCUMENT_FRAGMENT, u"#document-fragment");
     pthread_mutex_unlock(&tree->mu_);
     return tree;
 }
@@ -9963,9 +10537,15 @@ struct IHTMLStyleSheet_d : IDispatch {
 class HtmlStyleSheetRuleObj final : public IHTMLStyleSheetRule_d {
     LONG refs_ = 1;
     std::u16string selector_;
+    std::shared_ptr<CssStyleStore> style_store_;
+    bool ie9_ = false;
     SimpleDispExSub<HtmlStyleSheetRuleObj> dispex_{ this };
 public:
-    explicit HtmlStyleSheetRuleObj(std::u16string sel) : selector_(std::move(sel)) {}
+    HtmlStyleSheetRuleObj(std::u16string sel, const std::u16string &body, bool ie9)
+        : selector_(std::move(sel)), style_store_(tt_mshtml_create_style_store()), ie9_(ie9)
+    {
+        tt_mshtml_style_store_sync_from_attr(style_store_, body, ie9_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -9987,16 +10567,18 @@ public:
     }
     HRESULT WINAPI put_selectorText(BSTR v) override { std::u16string s; if (!read_bstr_d(v, s)) return E_INVALIDARG; selector_ = std::move(s); return S_OK; }
     HRESULT WINAPI get_selectorText(BSTR *p) override { return mshtml_alloc_bstr(selector_, p); }
-    HRESULT WINAPI get_style(void **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI get_style(void **p) override { return tt_mshtml_create_rule_style(style_store_, ie9_, p); }
     HRESULT WINAPI get_readOnly(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return S_OK; }
 };
 
 class HtmlStyleSheetRulesColObj final : public IHTMLStyleSheetRulesCol_d {
     LONG refs_ = 1;
-    std::vector<std::u16string> selectors_;
+    std::vector<std::pair<std::u16string, std::u16string>> rules_;
+    bool ie9_ = false;
     SimpleDispExSub<HtmlStyleSheetRulesColObj> dispex_{ this };
 public:
-    explicit HtmlStyleSheetRulesColObj(std::vector<std::u16string> sels) : selectors_(std::move(sels)) {}
+    HtmlStyleSheetRulesColObj(std::vector<std::pair<std::u16string, std::u16string>> rules, bool ie9)
+        : rules_(std::move(rules)), ie9_(ie9) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
         HRESULT err = E_NOINTERFACE; GUID giid{};
@@ -10016,13 +10598,13 @@ public:
         if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
         return kDispEMember;
     }
-    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)selectors_.size(); return S_OK; }
+    HRESULT WINAPI get_length(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = (LONG)rules_.size(); return S_OK; }
     HRESULT WINAPI item(LONG index, IHTMLStyleSheetRule_d **ppRule) override
     {
         if (!ppRule || !tt_mem_writable(ppRule, sizeof(void *))) return E_POINTER;
         *ppRule = nullptr;
-        if (index < 0 || (size_t)index >= selectors_.size()) return E_INVALIDARG;
-        *ppRule = new (std::nothrow) HtmlStyleSheetRuleObj(selectors_[(size_t)index]);
+        if (index < 0 || (size_t)index >= rules_.size()) return E_INVALIDARG;
+        *ppRule = new (std::nothrow) HtmlStyleSheetRuleObj(rules_[(size_t)index].first, rules_[(size_t)index].second, ie9_);
         return *ppRule ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -10103,9 +10685,73 @@ public:
     HRESULT WINAPI get_type(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_def(u"type", u"text/css", p) : mshtml_alloc_bstr(u"text/css", p); }
     HRESULT WINAPI get_id(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_opt(u"id", p) : mshtml_alloc_bstr_opt(u"", false, p); }
     HRESULT WINAPI addImport(BSTR, LONG, LONG *pl) override { if (pl && tt_mem_writable(pl, sizeof(LONG))) *pl = 0; return E_NOTIMPL; }
-    HRESULT WINAPI addRule(BSTR, BSTR, LONG, LONG *pl) override { if (pl && tt_mem_writable(pl, sizeof(LONG))) *pl = 0; return S_OK; }
+    HRESULT WINAPI addRule(BSTR bstrSelector, BSTR bstrStyle, LONG lIndex, LONG *plNewIndex) override
+    {
+        if (plNewIndex) {
+            if (!tt_mem_writable(plNewIndex, sizeof(LONG))) return E_POINTER;
+            *plNewIndex = -1;
+        }
+        std::u16string sel, sty;
+        if (!read_bstr_d(bstrSelector, sel) || !read_bstr_d(bstrStyle, sty)) return E_INVALIDARG;
+        sel = trim_u16(sel);
+        if (sel.empty()) return E_INVALIDARG;
+        std::vector<std::pair<std::u16string, std::u16string>> rules;
+        if (owner_) {
+            pthread_mutex_lock(&tree_->mu_);
+            std::u16string css = collect_text_locked(owner_);
+            pthread_mutex_unlock(&tree_->mu_);
+            size_t pos = 0;
+            while (pos < css.size()) {
+                size_t lb = css.find(u'{', pos);
+                if (lb == std::u16string::npos) break;
+                size_t rb = css.find(u'}', lb + 1);
+                if (rb == std::u16string::npos) break;
+                std::u16string s = trim_u16(css.substr(pos, lb - pos));
+                if (!s.empty()) rules.emplace_back(std::move(s), trim_u16(css.substr(lb + 1, rb - lb - 1)));
+                pos = rb + 1;
+            }
+            size_t ins = (lIndex < 0 || (size_t)lIndex > rules.size()) ? rules.size() : (size_t)lIndex;
+            rules.insert(rules.begin() + (ptrdiff_t)ins, { sel, trim_u16(sty) });
+            std::u16string rebuilt;
+            for (const auto &r : rules) {
+                if (!rebuilt.empty()) rebuilt.push_back(u'\n');
+                rebuilt += r.first + u" { " + r.second + u" }";
+            }
+            BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
+            if (b) { owner_->elem_put_inner_text(b); tt_SysFreeString(b); }
+            if (plNewIndex) *plNewIndex = (LONG)ins;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI removeImport(LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI removeRule(LONG) override { return S_OK; }
+    HRESULT WINAPI removeRule(LONG lIndex) override
+    {
+        if (!owner_ || lIndex < 0) return E_INVALIDARG;
+        pthread_mutex_lock(&tree_->mu_);
+        std::u16string css = collect_text_locked(owner_);
+        pthread_mutex_unlock(&tree_->mu_);
+        std::vector<std::pair<std::u16string, std::u16string>> rules;
+        size_t pos = 0;
+        while (pos < css.size()) {
+            size_t lb = css.find(u'{', pos);
+            if (lb == std::u16string::npos) break;
+            size_t rb = css.find(u'}', lb + 1);
+            if (rb == std::u16string::npos) break;
+            std::u16string s = trim_u16(css.substr(pos, lb - pos));
+            if (!s.empty()) rules.emplace_back(std::move(s), trim_u16(css.substr(lb + 1, rb - lb - 1)));
+            pos = rb + 1;
+        }
+        if ((size_t)lIndex >= rules.size()) return E_INVALIDARG;
+        rules.erase(rules.begin() + (ptrdiff_t)lIndex);
+        std::u16string rebuilt;
+        for (const auto &r : rules) {
+            if (!rebuilt.empty()) rebuilt.push_back(u'\n');
+            rebuilt += r.first + u" { " + r.second + u" }";
+        }
+        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(rebuilt.c_str()), (UINT)rebuilt.size());
+        if (b) { owner_->elem_put_inner_text(b); tt_SysFreeString(b); }
+        return S_OK;
+    }
     HRESULT WINAPI put_media(BSTR v) override { return owner_ ? owner_->set_attr_bstr(u"media", v) : S_OK; }
     HRESULT WINAPI get_media(BSTR *p) override { return owner_ ? owner_->get_attr_bstr_def(u"media", u"all", p) : mshtml_alloc_bstr(u"all", p); }
     HRESULT WINAPI put_cssText(BSTR v) override
@@ -10125,7 +10771,7 @@ public:
     {
         if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
         *p = nullptr;
-        std::vector<std::u16string> sels;
+        std::vector<std::pair<std::u16string, std::u16string>> rules;
         if (owner_) {
             pthread_mutex_lock(&tree_->mu_);
             std::u16string css = collect_text_locked(owner_);
@@ -10136,14 +10782,13 @@ public:
                 if (lb == std::u16string::npos) break;
                 size_t rb = css.find(u'}', lb + 1);
                 if (rb == std::u16string::npos) break;
-                std::u16string sel = css.substr(pos, lb - pos);
-                while (!sel.empty() && (sel.front() == u' ' || sel.front() == u'\t' || sel.front() == u'\r' || sel.front() == u'\n')) sel.erase(sel.begin());
-                while (!sel.empty() && (sel.back() == u' ' || sel.back() == u'\t' || sel.back() == u'\r' || sel.back() == u'\n')) sel.pop_back();
-                if (!sel.empty()) sels.push_back(std::move(sel));
+                std::u16string sel = trim_u16(css.substr(pos, lb - pos));
+                if (!sel.empty()) rules.emplace_back(std::move(sel), trim_u16(css.substr(lb + 1, rb - lb - 1)));
                 pos = rb + 1;
             }
         }
-        *p = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(sels));
+        bool ie9 = tree_ && tt_mshtml_dom_get_document_mode(tree_) >= 9.0f;
+        *p = new (std::nothrow) HtmlStyleSheetRulesColObj(std::move(rules), ie9);
         return *p ? S_OK : E_OUTOFMEMORY;
     }
 };
@@ -10242,230 +10887,16 @@ public:
     }
 };
 
-/* Exact Windows SDK mshtml.idl IHTMLStyle (179 methods) & IHTMLCurrentStyle (91 methods) vtables */
-#define TT_HTML_STYLE_PROPS(P_B, P_V, P_BOOL, P_GB, P_L, P_F) \
-    P_B(fontFamily) P_B(fontStyle) P_B(fontVariant) P_B(fontWeight) P_V(fontSize) P_B(font) \
-    P_V(color) P_B(background) P_V(backgroundColor) P_B(backgroundImage) P_B(backgroundRepeat) P_B(backgroundAttachment) \
-    P_B(backgroundPosition) P_V(backgroundPositionX) P_V(backgroundPositionY) P_V(wordSpacing) P_V(letterSpacing) P_B(textDecoration) \
-    P_BOOL(textDecorationNone) P_BOOL(textDecorationUnderline) P_BOOL(textDecorationOverline) P_BOOL(textDecorationLineThrough) P_BOOL(textDecorationBlink) P_V(verticalAlign) \
-    P_B(textTransform) P_B(textAlign) P_V(textIndent) P_V(lineHeight) P_V(marginTop) P_V(marginRight) \
-    P_V(marginBottom) P_V(marginLeft) P_B(margin) P_V(paddingTop) P_V(paddingRight) P_V(paddingBottom) \
-    P_V(paddingLeft) P_B(padding) P_B(border) P_B(borderTop) P_B(borderRight) P_B(borderBottom) \
-    P_B(borderLeft) P_B(borderColor) P_V(borderTopColor) P_V(borderRightColor) P_V(borderBottomColor) P_V(borderLeftColor) \
-    P_B(borderWidth) P_V(borderTopWidth) P_V(borderRightWidth) P_V(borderBottomWidth) P_V(borderLeftWidth) P_B(borderStyle) \
-    P_B(borderTopStyle) P_B(borderRightStyle) P_B(borderBottomStyle) P_B(borderLeftStyle) P_V(width) P_V(height) \
-    P_B(styleFloat) P_B(clear) P_B(display) P_B(visibility) P_B(listStyleType) P_B(listStylePosition) \
-    P_B(listStyleImage) P_B(listStyle) P_B(whiteSpace) P_V(top) P_V(left) P_GB(position) \
-    P_V(zIndex) P_B(overflow) P_B(pageBreakBefore) P_B(pageBreakAfter) P_B(cssText) P_L(pixelTop) \
-    P_L(pixelLeft) P_L(pixelWidth) P_L(pixelHeight) P_F(posTop) P_F(posLeft) P_F(posWidth) \
-    P_F(posHeight) P_B(cursor) P_B(clip) P_B(filter)
-
-#define TT_CUR_STYLE_PROPS_A(P_GB, P_GV) \
-    P_GB(position) P_GB(styleFloat) P_GV(color) P_GV(backgroundColor) P_GB(fontFamily) P_GB(fontStyle) \
-    P_GB(fontVariant) P_GV(fontWeight) P_GV(fontSize) P_GB(backgroundImage) P_GV(backgroundPositionX) P_GV(backgroundPositionY) \
-    P_GB(backgroundRepeat) P_GV(borderLeftColor) P_GV(borderTopColor) P_GV(borderRightColor) P_GV(borderBottomColor) P_GB(borderTopStyle) \
-    P_GB(borderRightStyle) P_GB(borderBottomStyle) P_GB(borderLeftStyle) P_GV(borderTopWidth) P_GV(borderRightWidth) P_GV(borderBottomWidth) \
-    P_GV(borderLeftWidth) P_GV(left) P_GV(top) P_GV(width) P_GV(height) P_GV(paddingLeft) \
-    P_GV(paddingTop) P_GV(paddingRight) P_GV(paddingBottom) P_GB(textAlign) P_GB(textDecoration) P_GB(display) \
-    P_GB(visibility) P_GV(zIndex) P_GV(letterSpacing) P_GV(lineHeight) P_GV(textIndent) P_GV(verticalAlign) \
-    P_GB(backgroundAttachment) P_GV(marginTop) P_GV(marginRight) P_GV(marginBottom) P_GV(marginLeft) P_GB(clear) \
-    P_GB(listStyleType) P_GB(listStylePosition) P_GB(listStyleImage) P_GV(clipTop) P_GV(clipRight) P_GV(clipBottom) \
-    P_GV(clipLeft) P_GB(overflow) P_GB(pageBreakBefore) P_GB(pageBreakAfter) P_GB(cursor) P_GB(tableLayout) \
-    P_GB(borderCollapse) P_GB(direction) P_GB(behavior)
-
-#define TT_CUR_STYLE_PROPS_B(P_GB, P_GV) \
-    P_GB(unicodeBidi) P_GV(right) P_GV(bottom) P_GB(imeMode) P_GB(rubyAlign) P_GB(rubyPosition) \
-    P_GB(rubyOverhang) P_GB(textAutospace) P_GB(lineBreak) P_GB(wordBreak) P_GB(textJustify) P_GB(textJustifyTrim) \
-    P_GV(textKashida) P_GB(blockDirection) P_GV(layoutGridChar) P_GV(layoutGridLine) P_GB(layoutGridMode) P_GB(layoutGridType) \
-    P_GB(borderStyle) P_GB(borderColor) P_GB(borderWidth) P_GB(padding) P_GB(margin) P_GB(accelerator) \
-    P_GB(overflowX) P_GB(overflowY) P_GB(textTransform)
-
-struct IHTMLStyle_d : IDispatch {
-    #define ST_B(nm)    virtual HRESULT WINAPI put_##nm(BSTR v) = 0; virtual HRESULT WINAPI get_##nm(BSTR *p) = 0;
-    #define ST_V(nm)    virtual HRESULT WINAPI put_##nm(VARIANT v) = 0; virtual HRESULT WINAPI get_##nm(VARIANT *p) = 0;
-    #define ST_BOOL(nm) virtual HRESULT WINAPI put_##nm(VARIANT_BOOL v) = 0; virtual HRESULT WINAPI get_##nm(VARIANT_BOOL *p) = 0;
-    #define ST_GB(nm)   virtual HRESULT WINAPI get_##nm(BSTR *p) = 0;
-    #define ST_L(nm)    virtual HRESULT WINAPI put_##nm(LONG v) = 0; virtual HRESULT WINAPI get_##nm(LONG *p) = 0;
-    #define ST_F(nm)    virtual HRESULT WINAPI put_##nm(float v) = 0; virtual HRESULT WINAPI get_##nm(float *p) = 0;
-    TT_HTML_STYLE_PROPS(ST_B, ST_V, ST_BOOL, ST_GB, ST_L, ST_F)
-    #undef ST_B
-    #undef ST_V
-    #undef ST_BOOL
-    #undef ST_GB
-    #undef ST_L
-    #undef ST_F
-    virtual HRESULT WINAPI setAttribute(BSTR name, VARIANT val, LONG flags) = 0;
-    virtual HRESULT WINAPI getAttribute(BSTR name, LONG flags, VARIANT *val) = 0;
-    virtual HRESULT WINAPI removeAttribute(BSTR name, LONG flags, VARIANT_BOOL *ok) = 0;
-    virtual HRESULT WINAPI toString(BSTR *s) = 0;
-};
-
-struct IHTMLCurrentStyle_d : IDispatch {
-    #define CS_GB(nm) virtual HRESULT WINAPI get_##nm(BSTR *p) = 0;
-    #define CS_GV(nm) virtual HRESULT WINAPI get_##nm(VARIANT *p) = 0;
-    TT_CUR_STYLE_PROPS_A(CS_GB, CS_GV)
-    virtual HRESULT WINAPI getAttribute(BSTR name, LONG flags, VARIANT *val) = 0;
-    TT_CUR_STYLE_PROPS_B(CS_GB, CS_GV)
-    #undef CS_GB
-    #undef CS_GV
-};
-
-class HtmlMinimalStyleObj final : public IHTMLStyle_d {
-    LONG refs_ = 1;
-    std::shared_ptr<DomTree> tree_;
-    DomNode *owner_;
-    SimpleDispExSub<HtmlMinimalStyleObj> dispex_;
-    ~HtmlMinimalStyleObj() { if (owner_) owner_->Release(); }
-public:
-    HtmlMinimalStyleObj(std::shared_ptr<DomTree> tree, DomNode *owner)
-        : tree_(std::move(tree)), owner_(owner), dispex_(this)
-    {
-        if (owner_) owner_->AddRef();
-    }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        HRESULT err = E_NOINTERFACE;
-        GUID giid{};
-        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLStyle_d) {
-            AddRef(); *ppv = static_cast<IHTMLStyle_d *>(this); return S_OK;
-        }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
-        return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
-    {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
-        return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLStyle_d, t) : (HRESULT)0x8002000Bu;
-    }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
-    {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
-        return kDispEUnknown;
-    }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
-    {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) {
-            BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
-        }
-        return kDispEMember;
-    }
-    #define ST_IMP_B(nm) \
-        HRESULT WINAPI put_##nm(BSTR) override { return E_NOTIMPL; } \
-        HRESULT WINAPI get_##nm(BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-    #define ST_IMP_V(nm) \
-        HRESULT WINAPI put_##nm(VARIANT) override { return E_NOTIMPL; } \
-        HRESULT WINAPI get_##nm(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return E_NOTIMPL; }
-    #define ST_IMP_BOOL(nm) \
-        HRESULT WINAPI put_##nm(VARIANT_BOOL) override { return E_NOTIMPL; } \
-        HRESULT WINAPI get_##nm(VARIANT_BOOL *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT_BOOL))) return E_POINTER; *p = VARIANT_FALSE; return E_NOTIMPL; }
-    #define ST_IMP_GB(nm) \
-        HRESULT WINAPI get_##nm(BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-    #define ST_IMP_L(nm) \
-        HRESULT WINAPI put_##nm(LONG) override { return E_NOTIMPL; } \
-        HRESULT WINAPI get_##nm(LONG *p) override { if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER; *p = 0; return E_NOTIMPL; }
-    #define ST_IMP_F(nm) \
-        HRESULT WINAPI put_##nm(float) override { return E_NOTIMPL; } \
-        HRESULT WINAPI get_##nm(float *p) override { if (!p || !tt_mem_writable(p, sizeof(float))) return E_POINTER; *p = 0.0f; return E_NOTIMPL; }
-    TT_HTML_STYLE_PROPS(ST_IMP_B, ST_IMP_V, ST_IMP_BOOL, ST_IMP_GB, ST_IMP_L, ST_IMP_F)
-    #undef ST_IMP_B
-    #undef ST_IMP_V
-    #undef ST_IMP_BOOL
-    #undef ST_IMP_GB
-    #undef ST_IMP_L
-    #undef ST_IMP_F
-    HRESULT WINAPI setAttribute(BSTR, VARIANT, LONG) override { return E_NOTIMPL; }
-    HRESULT WINAPI getAttribute(BSTR, LONG, VARIANT *val) override { if (!val || !tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(val); return E_NOTIMPL; }
-    HRESULT WINAPI removeAttribute(BSTR, LONG, VARIANT_BOOL *ok) override { if (!ok || !tt_mem_writable(ok, sizeof(VARIANT_BOOL))) return E_POINTER; *ok = VARIANT_FALSE; return E_NOTIMPL; }
-    HRESULT WINAPI toString(BSTR *s) override { return mshtml_alloc_bstr(u"[object]", s); }
-};
-
-class HtmlMinimalCurrentStyleObj final : public IHTMLCurrentStyle_d {
-    LONG refs_ = 1;
-    std::shared_ptr<DomTree> tree_;
-    DomNode *owner_;
-    SimpleDispExSub<HtmlMinimalCurrentStyleObj> dispex_;
-    ~HtmlMinimalCurrentStyleObj() { if (owner_) owner_->Release(); }
-public:
-    HtmlMinimalCurrentStyleObj(std::shared_ptr<DomTree> tree, DomNode *owner)
-        : tree_(std::move(tree)), owner_(owner), dispex_(this)
-    {
-        if (owner_) owner_->AddRef();
-    }
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        HRESULT err = E_NOINTERFACE;
-        GUID giid{};
-        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IDispatch_d || giid == IID_IHTMLCurrentStyle_d) {
-            AddRef(); *ppv = static_cast<IHTMLCurrentStyle_d *>(this); return S_OK;
-        }
-        if (giid == IID_IDispatchEx_d) { AddRef(); *ppv = static_cast<IDispatchEx_d *>(&dispex_); return S_OK; }
-        return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **t) override
-    {
-        if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER;
-        *t = nullptr;
-        return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLCurrentStyle_d, t) : (HRESULT)0x8002000Bu;
-    }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT c, LCID, DISPID *ids) override
-    {
-        if (!ids || !names || c == 0 || c > 64) return E_INVALIDARG;
-        if (!tt_mem_readable(names, (size_t)c * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)c * sizeof(DISPID))) return E_POINTER;
-        for (UINT i = 0; i < c; i++) ids[i] = -1;
-        return kDispEUnknown;
-    }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
-    {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) {
-            BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
-        }
-        return kDispEMember;
-    }
-    #define CS_IMP_GB(nm) \
-        HRESULT WINAPI get_##nm(BSTR *p) override { if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
-    #define CS_IMP_GV(nm) \
-        HRESULT WINAPI get_##nm(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return E_NOTIMPL; }
-    TT_CUR_STYLE_PROPS_A(CS_IMP_GB, CS_IMP_GV)
-    HRESULT WINAPI getAttribute(BSTR, LONG, VARIANT *val) override { if (!val || !tt_mem_writable(val, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(val); return E_NOTIMPL; }
-    TT_CUR_STYLE_PROPS_B(CS_IMP_GB, CS_IMP_GV)
-    #undef CS_IMP_GB
-    #undef CS_IMP_GV
-};
-#undef TT_HTML_STYLE_PROPS
-#undef TT_CUR_STYLE_PROPS_A
-#undef TT_CUR_STYLE_PROPS_B
-
-static HRESULT create_elem_style(const std::shared_ptr<DomTree> &tree, DomNode *owner, bool current_style, void **ppv)
+HRESULT tt_mshtml_dom_get_computed_style(tt::IUnknown *elem_unk, void **ppv)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    if (current_style) {
-        auto *obj = new (std::nothrow) HtmlMinimalCurrentStyleObj(tree, owner);
-        if (!obj) return E_OUTOFMEMORY;
-        *ppv = static_cast<IHTMLCurrentStyle_d *>(obj);
-        return S_OK;
-    }
-    auto *obj = new (std::nothrow) HtmlMinimalStyleObj(tree, owner);
-    if (!obj) return E_OUTOFMEMORY;
-    *ppv = static_cast<IHTMLStyle_d *>(obj);
-    return S_OK;
+    if (!elem_unk || !tt_probe_com_iface(elem_unk)) return E_INVALIDARG;
+    DomNode *n = DomNode::downcast_node(elem_unk);
+    if (!n) return tt_mshtml_create_computed_style(nullptr, ppv);
+    HRESULT hr = tt_mshtml_create_computed_style(&n->style_bridge_, ppv);
+    n->Release();
+    return hr;
 }
 
 static HRESULT get_or_create_stylesheet_for_node(const std::shared_ptr<DomTree> &tree, DomNode *owner, void **ppv)
@@ -10545,6 +10976,78 @@ size_t tt_mshtml_dom_count_tag(const std::shared_ptr<DomTree> &tree, const std::
     }
     pthread_mutex_unlock(&tree->mu_);
     return count;
+}
+
+static void collect_frames_locked(DomNode *root, std::vector<DomNode *> &out)
+{
+    if (!root) return;
+    std::vector<DomNode *> st = { root };
+    while (!st.empty()) {
+        DomNode *cur = st.back(); st.pop_back();
+        if (cur->type_ == DOM_NODE_ELEMENT && (cur->name_ == u"IFRAME" || cur->name_ == u"FRAME"))
+            out.push_back(cur);
+        for (size_t i = cur->children_.size(); i > 0; i--) st.push_back(cur->children_[i - 1]);
+    }
+}
+
+LONG tt_mshtml_dom_frame_count(const std::shared_ptr<DomTree> &tree)
+{
+    if (!tree) return 0;
+    pthread_mutex_lock(&tree->mu_);
+    std::vector<DomNode *> frames;
+    collect_frames_locked(tree->root_, frames);
+    LONG cnt = (LONG)frames.size();
+    pthread_mutex_unlock(&tree->mu_);
+    return cnt;
+}
+
+HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *idx, VARIANT *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(VARIANT))) return E_POINTER;
+    tt_VariantInit(out);
+    if (!tree || !idx || !tt_mem_readable(idx, sizeof(VARIANT))) return E_INVALIDARG;
+    VARIANT v = *idx;
+    if (v.vt == (VT_VARIANT | VT_BYREF)) {
+        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        memcpy(&v, v.pvarVal, sizeof(v));
+    }
+    DomNode *found = nullptr;
+    pthread_mutex_lock(&tree->mu_);
+    std::vector<DomNode *> frames;
+    collect_frames_locked(tree->root_, frames);
+    if (v.vt == VT_BSTR && v.bstrVal) {
+        std::u16string nm;
+        if (read_bstr_d(v.bstrVal, nm)) {
+            for (DomNode *f : frames) {
+                std::u16string a;
+                if ((f->get_attr_locked(u"name", a) && a == nm) ||
+                    (f->get_attr_locked(u"id", a) && a == nm)) {
+                    found = f;
+                    break;
+                }
+            }
+        }
+    } else {
+        LONG i = -1;
+        if (variant_to_long(v, i) && i >= 0 && (size_t)i < frames.size()) {
+            found = frames[(size_t)i];
+        }
+    }
+    if (found) found->add_ref();
+    pthread_mutex_unlock(&tree->mu_);
+    if (!found) return kDispEMember;
+    void *win = nullptr;
+    IHTMLFrameBase2_d *fb2 = nullptr;
+    HRESULT hr = found->QueryInterface(IID_IHTMLFrameBase2_d, reinterpret_cast<void **>(&fb2));
+    if (hr >= 0 && fb2) {
+        hr = fb2->get_contentWindow(&win);
+        fb2->Release();
+    }
+    found->Release();
+    if (hr < 0 || !win) return E_FAIL;
+    out->vt = VT_DISPATCH;
+    out->pdispVal = static_cast<IDispatch *>(win);
+    return S_OK;
 }
 
 HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void **ppv)

@@ -1005,16 +1005,18 @@ static void test_review_fixes_1_to_10(void)
                 hr = IHTMLElement_get_style(div, &st);
                 CHECK(hr == S_OK && st != NULL, "R2: get_style S_OK");
                 if (st) {
-                    IUnknown *st2 = (IUnknown *)0x1;
+                    IUnknown *st2 = NULL;
                     hr = IHTMLStyle_QueryInterface(st, &kIID_IHTMLStyle2_t, (void **)&st2);
-                    CHECK(hr == E_NOINTERFACE && st2 == NULL, "R2: IHTMLStyle2 E_NOINTERFACE");
+                    CHECK(hr == S_OK && st2 != NULL, "R2: IHTMLStyle2 implemented");
+                    if (st2) IUnknown_Release(st2);
                     BSTR ts = NULL;
                     hr = IHTMLStyle_toString(st, &ts);
                     CHECK(hr == S_OK && ts && wcscmp(ts, L"[object]") == 0, "R2: IHTMLStyle::toString (slot 185) ok");
                     if (ts) SysFreeString(ts);
                     BSTR filt = NULL;
                     hr = IHTMLStyle_get_filter(st, &filt);
-                    CHECK(hr == E_NOTIMPL && filt == NULL, "R2: IHTMLStyle::get_filter safe E_NOTIMPL");
+                    CHECK(hr == S_OK && (!filt || wcscmp(filt, L"") == 0), "R2: IHTMLStyle::get_filter S_OK empty");
+                    if (filt) SysFreeString(filt);
                     IHTMLStyle_Release(st);
                 }
                 IHTMLElement2 *div2 = NULL;
@@ -1023,12 +1025,14 @@ static void test_review_fixes_1_to_10(void)
                     hr = IHTMLElement2_get_currentStyle(div2, &cs);
                     CHECK(hr == S_OK && cs != NULL, "R2: get_currentStyle S_OK");
                     if (cs) {
-                        IUnknown *cs2 = (IUnknown *)0x1;
+                        IUnknown *cs2 = NULL;
                         hr = IHTMLCurrentStyle_QueryInterface(cs, &kIID_IHTMLCurrentStyle2_t, (void **)&cs2);
-                        CHECK(hr == E_NOINTERFACE && cs2 == NULL, "R2: IHTMLCurrentStyle2 E_NOINTERFACE");
+                        CHECK(hr == S_OK && cs2 != NULL, "R2: IHTMLCurrentStyle2 implemented");
+                        if (cs2) IUnknown_Release(cs2);
                         BSTR tt = NULL;
                         hr = IHTMLCurrentStyle_get_textTransform(cs, &tt);
-                        CHECK(hr == E_NOTIMPL && tt == NULL, "R2: IHTMLCurrentStyle::get_textTransform (slot 97) safe");
+                        CHECK(hr == S_OK && tt != NULL && wcscmp(tt, L"none") == 0, "R2: IHTMLCurrentStyle::get_textTransform (slot 97) == none");
+                        if (tt) SysFreeString(tt);
                         IHTMLCurrentStyle_Release(cs);
                     }
                     IHTMLElement2_Release(div2);

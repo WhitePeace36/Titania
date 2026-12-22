@@ -9,8 +9,22 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace tt_mshtml {
+
+struct EventData;
+struct EventTargetStore;
+
+struct FrameNavHook {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    void (*on_nav)(void *node) = nullptr;
+    void *(*lock_node)(void *node) = nullptr;
+    void (*unlock_node)(void *node) = nullptr;
+    HRESULT (*qi_frame_elem)(void *node, void **out) = nullptr;
+    HRESULT (*get_parent_win)(void *node, void **out) = nullptr;
+    void *node = nullptr;
+};
 
 /* Internal C++ host bridge implemented by HtmlDocumentObj (never exposed to guest code). */
 struct IMshtmlDocumentHost {
@@ -40,11 +54,46 @@ struct IMshtmlDocumentHost {
     virtual void host_get_extent(LONG *cx, LONG *cy) = 0;
     virtual void host_set_extent(LONG cx, LONG cy) = 0;
     virtual HRESULT host_create_subdoc(void **ppv) = 0;
+    virtual HRESULT host_create_html_doc(const std::u16string &title, void **ppv) { (void)title; return host_create_subdoc(ppv); }
+    virtual bool host_is_detached() { return false; }
     virtual HRESULT host_create_element(const std::u16string &tag, void **ppv) = 0;
     virtual float host_get_document_mode() = 0;
     virtual bool host_is_design_mode() = 0;
     virtual uintptr_t host_get_doc_token() = 0;
     virtual void host_fire_update_ui(WPARAM kind) = 0;
+    virtual void host_push_event(const std::shared_ptr<EventData> &ev) { (void)ev; }
+    virtual void host_pop_event() {}
+    virtual std::shared_ptr<EventData> host_current_event() { return nullptr; }
+    virtual std::shared_ptr<EventTargetStore> host_doc_event_store() { return nullptr; }
+    virtual std::shared_ptr<EventTargetStore> host_win_event_store() { return nullptr; }
+    virtual bool host_fire_doc_cp_event(DISPID dispid, IDispatch *ev_obj) { (void)dispid; (void)ev_obj; return false; }
+    virtual void host_focus_window() {}
+    virtual void host_set_frame_owner(tt::IUnknown *elem) { (void)elem; }
+    virtual HRESULT host_get_frame_elem(void **ppv) { if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr; return S_OK; }
+    virtual HRESULT host_get_parent_frame_win(void **ppv) { if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr; return S_FALSE; }
+    virtual void host_fire_doc_readystatechange() {}
+    virtual void host_set_frame_nav_hook(const std::shared_ptr<FrameNavHook> &hook) { (void)hook; }
+    virtual LONG host_frame_count() { return 0; }
+    virtual HRESULT host_frame_item(VARIANT *idx, VARIANT *out)
+    {
+        (void)idx;
+        if (out && tt_mem_writable(out, sizeof(VARIANT))) tt_VariantInit(out);
+        return E_INVALIDARG;
+    }
+    virtual void host_set_active_elem(tt::IUnknown *elem) { (void)elem; }
+    virtual HRESULT host_get_active_elem(void **ppv) { if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr; return S_OK; }
+    virtual void host_dispatch_window_message(const std::u16string &data, const std::u16string &origin, IDispatch *source_win)
+    {
+        (void)data; (void)origin; (void)source_win;
+    }
+    virtual void host_dispatch_storage_event(bool is_local, bool has_key, const std::u16string &key,
+                                             bool has_old, const std::u16string &old_val,
+                                             bool has_new, const std::u16string &new_val,
+                                             const std::u16string &url, IDispatch *storage_area)
+    {
+        (void)is_local; (void)has_key; (void)key; (void)has_old; (void)old_val;
+        (void)has_new; (void)new_val; (void)url; (void)storage_area;
+    }
 };
 
 struct DomTree;
@@ -57,6 +106,8 @@ struct IDocExtensions {
     virtual HRESULT activate_me() = 0;
     virtual void post_set_title() = 0;
     virtual void post_update_ui() = 0;
+    virtual HWND get_doc_hwnd() { return nullptr; }
+    virtual void fire_view_change() {}
 };
 
 enum DomCollectionKind {
@@ -107,12 +158,28 @@ void tt_mshtml_post_doc_ready(uintptr_t token);
 HWND tt_mshtml_create_server_hwnd(HWND parent);
 void tt_mshtml_destroy_server_hwnd(HWND hwnd);
 void tt_mshtml_post_update_ui(HWND hwnd, uintptr_t token, WPARAM kind = 0);
+HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id);
+HRESULT tt_mshtml_window_clear_timer(LONG timer_id);
+void tt_mshtml_window_clear_timers_for_token(uintptr_t doc_token);
+void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &data,
+                                   const std::u16string &origin, IDispatch *source_win);
+void tt_mshtml_window_post_storage(uintptr_t doc_token, bool is_local,
+                                   bool has_key, const std::u16string &key,
+                                   bool has_old, const std::u16string &old_val,
+                                   bool has_new, const std::u16string &new_val,
+                                   const std::u16string &url, IDispatch *storage_area);
+void tt_mshtml_post_task(void (*fn)(void *), void *ctx);
+void tt_mshtml_fetch_url_async(const std::u16string &url,
+                               void (*cb)(bool ok, std::string body, void *ctx), void *ctx);
+void tt_mshtml_doc_set_readystate(tt::IUnknown *doc, const std::u16string &rs, bool fire_event);
+void tt_mshtml_doc_set_frame_hook(tt::IUnknown *doc, const std::shared_ptr<FrameNavHook> &hook);
 
 /* Shared minimal ITypeInfo returning a dispinterface or coclass GUID (src/mshtml_xhr.cpp) */
 HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out, bool coclass = false);
 
 /* Trident Core DOM Engine (src/mshtml_dom.cpp) */
 std::shared_ptr<DomTree> tt_mshtml_create_dom_tree(IMshtmlDocumentHost *host, bool is_xmlview);
+std::shared_ptr<DomTree> tt_mshtml_create_dom_fragment_tree(IMshtmlDocumentHost *host, float doc_mode, bool std_mode);
 void tt_mshtml_dom_detach_host(const std::shared_ptr<DomTree> &tree);
 void tt_mshtml_dom_reset(const std::shared_ptr<DomTree> &tree, bool create_default_html);
 void tt_mshtml_dom_ingest_html(const std::shared_ptr<DomTree> &tree, const std::u16string &html, bool append);
@@ -150,6 +217,8 @@ HRESULT tt_mshtml_dom_create_selection(const std::shared_ptr<DomTree> &tree, voi
 HRESULT tt_mshtml_dom_get_stylesheets(const std::shared_ptr<DomTree> &tree, void **ppv);
 HRESULT tt_mshtml_dom_create_stylesheet(const std::shared_ptr<DomTree> &tree, const std::u16string &href, LONG index, void **ppv);
 size_t tt_mshtml_dom_count_tag(const std::shared_ptr<DomTree> &tree, const std::u16string &tag_upper);
+LONG tt_mshtml_dom_frame_count(const std::shared_ptr<DomTree> &tree);
+HRESULT tt_mshtml_dom_frame_item(const std::shared_ptr<DomTree> &tree, VARIANT *idx, VARIANT *out);
 HRESULT tt_mshtml_dom_query_selector(const std::shared_ptr<DomTree> &tree, const std::u16string &sel,
                                      bool all, void **ppv);
 HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src_node, void **ppv);
@@ -160,6 +229,101 @@ HRESULT tt_mshtml_dom_elements_from_point(const std::shared_ptr<DomTree> &tree, 
 std::unique_ptr<IDocExtensions> tt_mshtml_create_doc_extensions(IMshtmlDocumentHost *host,
                                                                 std::shared_ptr<DomTree> tree);
 HRESULT tt_mshtml_create_markup_pointer(IMshtmlDocumentHost *host, void **ppv);
+
+/* Trident CSS Style Engine (src/mshtml_style.cpp) */
+struct CssStyleStore;
+
+struct IStyleNodeBridge {
+    virtual ~IStyleNodeBridge() = default;
+    virtual void style_addref() = 0;
+    virtual void style_release() = 0;
+    virtual bool style_is_ie9() = 0;
+    virtual std::u16string style_get_tag_upper() = 0;
+    virtual std::u16string style_get_inline_attr() = 0;
+    virtual void style_set_inline_attr(const std::u16string &css) = 0;
+    virtual std::shared_ptr<CssStyleStore> style_get_inline_store() = 0;
+    virtual std::shared_ptr<CssStyleStore> style_get_runtime_store() = 0;
+    virtual bool style_get_pres_attr(const std::u16string &name, std::u16string &out) = 0;
+    virtual IStyleNodeBridge *style_get_parent() = 0; /* returns addref'd parent or nullptr */
+    virtual void style_collect_matching_rules(std::vector<std::u16string> &decls_out) = 0;
+};
+
+std::shared_ptr<CssStyleStore> tt_mshtml_create_style_store();
+void tt_mshtml_style_store_sync_from_attr(const std::shared_ptr<CssStyleStore> &store,
+                                          const std::u16string &css, bool ie9);
+std::u16string tt_mshtml_style_store_serialize(const std::shared_ptr<CssStyleStore> &store, bool ie9);
+HRESULT tt_mshtml_create_elem_style(IStyleNodeBridge *bridge, bool is_runtime, void **ppv);
+HRESULT tt_mshtml_create_current_style(IStyleNodeBridge *bridge, void **ppv);
+HRESULT tt_mshtml_create_computed_style(IStyleNodeBridge *bridge, void **ppv);
+HRESULT tt_mshtml_create_rule_style(const std::shared_ptr<CssStyleStore> &store, bool ie9, void **ppv);
+HRESULT tt_mshtml_dom_get_computed_style(tt::IUnknown *elem_unk, void **ppv);
+
+/* Trident & DOM Level 2/3 Event Engine (src/mshtml_events.cpp) */
+enum class EventKind { Event = 0, UIEvent, MouseEvent, KeyboardEvent, CustomEvent, MessageEvent, StorageEvent };
+
+struct EventChainNode {
+    std::shared_ptr<EventTargetStore> store;
+    IDispatch *this_disp = nullptr; /* borrowed for duration of dispatch call (caller holds ref) */
+    bool is_document = false;
+};
+
+std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store();
+HRESULT tt_mshtml_ev_put_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
+                            const VARIANT &v, bool ie9);
+HRESULT tt_mshtml_ev_get_on(const std::shared_ptr<EventTargetStore> &st, const std::u16string &ev_name,
+                            VARIANT *out);
+HRESULT tt_mshtml_ev_attach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name,
+                            IDispatch *disp, VARIANT_BOOL *pfResult);
+HRESULT tt_mshtml_ev_detach(const std::shared_ptr<EventTargetStore> &st, BSTR ev_name, IDispatch *disp);
+HRESULT tt_mshtml_ev_add_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                  IDispatch *listener, VARIANT_BOOL useCapture);
+HRESULT tt_mshtml_ev_remove_listener(const std::shared_ptr<EventTargetStore> &st, BSTR type,
+                                     IDispatch *listener, VARIANT_BOOL useCapture);
+HRESULT tt_mshtml_ev_cp_advise(const std::shared_ptr<EventTargetStore> &st, const GUID &diid,
+                               bool takes_event_arg, tt::IUnknown *sink, DWORD *cookie);
+HRESULT tt_mshtml_ev_cp_unadvise(const std::shared_ptr<EventTargetStore> &st, DWORD cookie);
+HRESULT tt_mshtml_ev_create_cp(const std::shared_ptr<EventTargetStore> &st, tt::IUnknown *owner,
+                               const GUID &diid, bool takes_event_arg, void **ppv);
+
+HRESULT tt_mshtml_create_dom_event(const std::u16string &iface_name, void **ppv);
+HRESULT tt_mshtml_create_event_object(VARIANT *pvarTemplate, void **ppv);
+std::shared_ptr<EventData> tt_mshtml_make_event_data(const std::u16string &type, EventKind kind,
+                                                     bool bubbles, bool cancelable, bool trusted);
+std::shared_ptr<EventData> tt_mshtml_make_message_event_data(const std::u16string &data,
+                                                             const std::u16string &origin,
+                                                             IDispatch *source_win);
+std::shared_ptr<EventData> tt_mshtml_make_storage_event_data(const std::u16string &key,
+                                                             const std::u16string &old_v,
+                                                             const std::u16string &new_v,
+                                                             const std::u16string &url,
+                                                             IDispatch *storage_area);
+std::shared_ptr<EventData> tt_mshtml_extract_event_data(tt::IUnknown *evt_unk);
+void tt_mshtml_event_set_src_and_target(const std::shared_ptr<EventData> &ev,
+                                        tt::IUnknown *src_elem, tt::IUnknown *target);
+void tt_mshtml_event_set_storage(const std::shared_ptr<EventData> &ev,
+                                 bool has_key, const std::u16string &key,
+                                 bool has_old, const std::u16string &old_val,
+                                 bool has_new, const std::u16string &new_val,
+                                 const std::u16string &url, tt::IUnknown *storage_area);
+HRESULT tt_mshtml_wrap_html_event_obj(const std::shared_ptr<EventData> &ev, void **ppv);
+HRESULT tt_mshtml_wrap_dom_event_obj(const std::shared_ptr<EventData> &ev, void **ppv);
+DISPID tt_mshtml_event_dispid(const std::u16string &ev_name_lower);
+bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
+                              const std::vector<EventChainNode> &chain,
+                              IMshtmlDocumentHost *host,
+                              bool is_fire_event,
+                              bool ie9);
+HRESULT tt_mshtml_fire_event_on_chain(const std::vector<EventChainNode> &chain,
+                                      BSTR bstrEventName, VARIANT *pvarEventObject,
+                                      IMshtmlDocumentHost *host, bool ie9,
+                                      VARIANT_BOOL *pfCancelled);
+HRESULT tt_mshtml_dispatch_dom_event_on_chain(const std::vector<EventChainNode> &chain,
+                                              void *evt_unk, IMshtmlDocumentHost *host,
+                                              bool ie9, VARIANT_BOOL *pfResult);
+void tt_mshtml_window_deliver_message(void *win, const std::u16string &data,
+                                      const std::u16string &origin, IDispatch *source_win);
+std::shared_ptr<EventTargetStore> tt_mshtml_window_event_store(void *win);
+IDispatch *tt_mshtml_window_raw_dispatch(void *win);
 
 /* Shared QI & BSTR helpers */
 static inline bool mshtml_probe_qi(const GUID *piid, void **ppv, GUID *out_iid, HRESULT *err)
