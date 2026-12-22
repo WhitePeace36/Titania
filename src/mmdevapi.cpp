@@ -396,8 +396,9 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
 
 DrvMidi *drv_midi(DWORD_PTR user)
 {
+    if (!user || !tt_mem_readable((const void *)user, sizeof(DrvMidi))) return nullptr;
     DrvMidi *m = (DrvMidi *)user;
-    return m && m->magic == DrvMidi::MAGIC ? m : nullptr;
+    return m->magic == DrvMidi::MAGIC ? m : nullptr;
 }
 
 } // namespace

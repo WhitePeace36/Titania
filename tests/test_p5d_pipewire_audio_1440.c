@@ -392,10 +392,12 @@ static void test_spatial_audio(IMMDevice *dev)
     CHECK(ISpatialAudioObject_GetBuffer(d[3], &buf, &blen) == SPTLAUDCLNT_E_RESOURCES_INVALIDATED, "Un-updated dyn[3] -> INVALIDATED");
     CHECK(ISpatialAudioObjectRenderStream_EndUpdatingAudioObjects(sas) == S_OK, "EndUpdate #2");
 
-    /* GetService(IAudioClock) works through spatial stream */
+    /* GetService(IAudioClock) works through spatial stream + bad-pointer probing (review #534 #8) */
     IAudioClock *clk = NULL;
     CHECK(ISpatialAudioObjectRenderStream_GetService(sas, &IID_IAudioClock, (void **)&clk) == S_OK && clk, "Spatial GetService(IAudioClock)");
     if (clk) IAudioClock_Release(clk);
+    CHECK(ISpatialAudioObjectRenderStream_GetService(sas, &IID_IAudioClock, (void **)(ULONG_PTR)0x1234) == E_POINTER, "Spatial GetService(bad out)");
+    CHECK(ISpatialAudioObjectRenderStream_GetService(sas, (REFIID)(ULONG_PTR)0x1234, (void **)&clk) == E_POINTER, "Spatial GetService(bad riid)");
 
     CHECK(ISpatialAudioObjectRenderStream_Reset(sas) == SPTLAUDCLNT_E_STREAM_NOT_STOPPED, "Reset while running -> STREAM_NOT_STOPPED");
     CHECK(ISpatialAudioObjectRenderStream_Stop(sas) == S_OK, "Spatial Stop");
@@ -410,6 +412,76 @@ static void test_spatial_audio(IMMDevice *dev)
     if (sac2) sac2->lpVtbl->Release(sac2);
     ISpatialAudioClient_Release(sac);
     CloseHandle(ev);
+}
+
+/* Review #534 #5 & #7: SpatialAudioClient default-follow across old-default unplug + pinned EndUpdatingAudioObjects invalidation */
+static void test_spatial_hotplug_invalidation(IMMDeviceEnumerator *en)
+{
+    HMODULE mm = GetModuleHandleA("mmdevapi.dll");
+    if (!mm) mm = LoadLibraryA("mmdevapi.dll");
+    LONGLONG (WINAPI *hook)(int) = mm ? (void *)GetProcAddress(mm, "TitaniaAudioTest") : NULL;
+    if (!hook || hook(10) == -3) return;
+
+    /* Hotplug headset as default, activate default-following ISpatialAudioClient AND pinned ISpatialAudioClient on it */
+    CHECK(hook(5) == 0, "spatial-hp: hook(5)");
+    IMMDevice *def_dev = NULL, *pin_dev = NULL;
+    LPWSTR hp_id = NULL;
+    CHECK(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eRender, eConsole, &def_dev) == S_OK && def_dev, "spatial-hp: GetDefault");
+    CHECK(IMMDevice_GetId(def_dev, &hp_id) == S_OK && hp_id, "spatial-hp: GetId");
+    CHECK(IMMDeviceEnumerator_GetDevice(en, hp_id, &pin_dev) == S_OK && pin_dev, "spatial-hp: GetDevice(pinned)");
+
+    ISpatialAudioClient *def_sac = NULL, *pin_sac = NULL;
+    CHECK(IMMDevice_Activate(def_dev, &IID_ISpatialAudioClient, CLSCTX_ALL, NULL, (void **)&def_sac) == S_OK && def_sac, "spatial-hp: def SAC");
+    CHECK(IMMDevice_Activate(pin_dev, &IID_ISpatialAudioClient, CLSCTX_ALL, NULL, (void **)&pin_sac) == S_OK && pin_sac, "spatial-hp: pin SAC");
+
+    IAudioFormatEnumerator *afe = NULL;
+    WAVEFORMATEX *fmt = NULL;
+    CHECK(ISpatialAudioClient_GetSupportedAudioObjectFormatEnumerator(pin_sac, &afe) == S_OK && afe, "spatial-hp: format enum");
+    CHECK(IAudioFormatEnumerator_GetFormat(afe, 0, &fmt) == S_OK && fmt, "spatial-hp: format[0]");
+
+    HANDLE ev1 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    SpatialAudioObjectRenderStreamActivationParams ap;
+    memset(&ap, 0, sizeof(ap));
+    ap.ObjectFormat = fmt;
+    ap.StaticObjectTypeMask = AudioObjectType_FrontLeft | AudioObjectType_FrontRight;
+    ap.MaxDynamicObjectCount = 2;
+    ap.Category = AudioCategory_GameEffects;
+    ap.EventHandle = ev1;
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    pv.vt = VT_BLOB;
+    pv.blob.cbSize = sizeof(ap);
+    pv.blob.pBlobData = (BYTE *)&ap;
+
+    ISpatialAudioObjectRenderStream *pin_sas = NULL;
+    CHECK(ISpatialAudioClient_ActivateSpatialAudioStream(pin_sac, &pv, &IID_ISpatialAudioObjectRenderStream, (void **)&pin_sas) == S_OK && pin_sas, "spatial-hp: activate pinned stream");
+    CHECK(ISpatialAudioObjectRenderStream_Start(pin_sas) == S_OK, "spatial-hp: start pinned stream");
+    UINT32 dyn = 0, fr = 0;
+    CHECK(ISpatialAudioObjectRenderStream_BeginUpdatingAudioObjects(pin_sas, &dyn, &fr) == S_OK, "spatial-hp: BeginUpdate before unplug");
+
+    /* Switch default back and unplug the headset while pinned spatial stream is mid-update */
+    CHECK(hook(6) == 0, "spatial-hp: hook(6)");
+    CHECK(hook(7) == 0, "spatial-hp: hook(7) unplug");
+    CHECK(ISpatialAudioObjectRenderStream_EndUpdatingAudioObjects(pin_sas) == AUDCLNT_E_DEVICE_INVALIDATED,
+          "spatial-hp: pinned EndUpdatingAudioObjects -> DEVICE_INVALIDATED (#534 #5)");
+
+    /* Meanwhile, def_sac (created when headset was default, now unplugged!) still resolves current default (#534 #7) */
+    HANDLE ev2 = CreateEventW(NULL, FALSE, FALSE, NULL);
+    ap.EventHandle = ev2;
+    ISpatialAudioObjectRenderStream *def_sas = NULL;
+    CHECK(ISpatialAudioClient_ActivateSpatialAudioStream(def_sac, &pv, &IID_ISpatialAudioObjectRenderStream, (void **)&def_sas) == S_OK && def_sas,
+          "spatial-hp: follow_default SAC still activates after old default unplugged (#534 #7)");
+    if (def_sas) ISpatialAudioObjectRenderStream_Release(def_sas);
+
+    ISpatialAudioObjectRenderStream_Release(pin_sas);
+    IAudioFormatEnumerator_Release(afe);
+    ISpatialAudioClient_Release(pin_sac);
+    ISpatialAudioClient_Release(def_sac);
+    IMMDevice_Release(pin_dev);
+    IMMDevice_Release(def_dev);
+    CoTaskMemFree(hp_id);
+    CloseHandle(ev1);
+    CloseHandle(ev2);
 }
 
 /* ------------------------------------------------------------------ 3. IAudioClient3 low-latency */
@@ -442,10 +514,31 @@ static void test_low_latency_wasapi(IMMDevice *dev)
           "CurrentPeriod before init=%u (want %u)", cur_p, pdef);
     if (cur_wf) CoTaskMemFree(cur_wf);
 
-    /* Bad args & low-latency init */
+    /* Bad args, fund/max enforcement, and truncated WAVEFORMATEXTENSIBLE probe (review #534 #6) */
     CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, pmin, NULL, NULL) == E_POINTER, "InitShared(NULL wf)");
     CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, 0, mix, NULL) == E_INVALIDARG, "InitShared(period=0)");
     CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, pmin / 2, mix, NULL) == AUDCLNT_E_INVALID_DEVICE_PERIOD, "InitShared(min/2)");
+    if (pfund > 1) {
+        CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, pmin + 1, mix, NULL) == AUDCLNT_E_INVALID_DEVICE_PERIOD, "InitShared(non-multiple of fund)");
+    }
+    CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, pmax + pfund, mix, NULL) == AUDCLNT_E_INVALID_DEVICE_PERIOD, "InitShared(> max)");
+    {
+        BYTE *pages = (BYTE *)VirtualAlloc(NULL, 8192, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (pages) {
+            DWORD oldp = 0;
+            VirtualProtect(pages + 4096, 4096, PAGE_NOACCESS, &oldp);
+            WAVEFORMATEX *trunc = (WAVEFORMATEX *)(pages + 4096 - sizeof(WAVEFORMATEX));
+            memcpy(trunc, mix, sizeof(WAVEFORMATEX));
+            trunc->wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            trunc->cbSize = 22;
+            UINT32 td, tf, tmn, tmx;
+            CHECK(IAudioClient3_GetSharedModeEnginePeriod(ac3, trunc, &td, &tf, &tmn, &tmx) == E_POINTER,
+                  "GetSharedModeEnginePeriod(truncated EXTENSIBLE) -> E_POINTER");
+            CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, 0, pmin, trunc, NULL) == E_POINTER,
+                  "InitializeSharedAudioStream(truncated EXTENSIBLE) -> E_POINTER");
+            VirtualFree(pages, 0, MEM_RELEASE);
+        }
+    }
     CHECK(IAudioClient3_InitializeSharedAudioStream(ac3, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, pmin, mix, NULL) == S_OK, "InitShared(pmin=%u)", pmin);
 
     /* GetCurrentSharedModeEnginePeriod after init reflects active low-latency period! */
@@ -489,6 +582,17 @@ static void CALLBACK midi_in_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p
         if (hdr) g_last_mim_long_len = hdr->dwBytesRecorded;
         InterlockedIncrement(&g_mim_long);
     } else if (msg == MIM_CLOSE) InterlockedIncrement(&g_mim_close);
+}
+
+static volatile LONG g_reent_close_done = 0, g_reent_close_rc = -1, g_reent_mim_close = 0;
+static void CALLBACK midi_in_reent_cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+{
+    (void)inst; (void)p1; (void)p2;
+    if (msg == MIM_DATA && InterlockedCompareExchange(&g_reent_close_done, 1, 0) == 0) {
+        g_reent_close_rc = (LONG)midiInClose(h);
+    } else if (msg == MIM_CLOSE) {
+        InterlockedIncrement(&g_reent_mim_close);
+    }
 }
 
 static void test_virtual_midi(void)
@@ -581,12 +685,49 @@ static void test_virtual_midi(void)
 
     /* Re-queue buffer, verify Close -> STILLPLAYING, Reset drains with MIM_LONGDATA, then Unprepare & Close */
     CHECK(midiInAddBuffer(hvin, &ihdr, sizeof(ihdr)) == MMSYSERR_NOERROR, "InAddBuffer #2");
+    /* Review #534 #3: bad lpData rejected cleanly with MMSYSERR_INVALPARAM */
+    {
+        MIDIHDR badh;
+        memset(&badh, 0, sizeof(badh));
+        badh.lpData = (LPSTR)(ULONG_PTR)0x1234;
+        badh.dwBufferLength = 32;
+        badh.dwFlags = MHDR_PREPARED;
+        CHECK(midiInAddBuffer(hvin, &badh, sizeof(badh)) == MMSYSERR_INVALPARAM && badh.dwFlags == MHDR_PREPARED, "InAddBuffer(bad lpData)");
+    }
     CHECK(midiInClose(hvin) == MIDIERR_STILLPLAYING, "midiInClose while buffer queued -> STILLPLAYING");
     CHECK(midiInReset(hvin) == MMSYSERR_NOERROR, "midiInReset");
     CHECK(g_mim_long == 2 && (ihdr.dwFlags & MHDR_DONE), "midiInReset drained buffer via MIM_LONGDATA");
     CHECK(midiInUnprepareHeader(hvin, &ihdr, sizeof(ihdr)) == MMSYSERR_NOERROR && !(ihdr.dwFlags & MHDR_PREPARED), "InUnprepare OK");
 
     CHECK(midiDisconnect((HMIDI)hvin, hsynth, NULL) == MMSYSERR_NOERROR, "midiDisconnect");
+
+    /* Review #534 #1: virtual MIDI midiConnect loop (hvin -> hvout) must terminate cleanly without stack overflow */
+    CHECK(midiInStart(hvin) == MMSYSERR_NOERROR, "midiInStart for loop test");
+    CHECK(midiConnect((HMIDI)hvin, hvout, NULL) == MMSYSERR_NOERROR, "midiConnect(hvin -> hvout loop)");
+    CHECK(midiOutShortMsg(hvout, 0x00403C90) == MMSYSERR_NOERROR, "midiOutShortMsg on connected loop does not overflow stack");
+    CHECK(midiDisconnect((HMIDI)hvin, hvout, NULL) == MMSYSERR_NOERROR, "midiDisconnect loop");
+    CHECK(midiInStop(hvin) == MMSYSERR_NOERROR, "midiInStop after loop test");
+
+    /* Review #534 #2: re-entrant midiInClose(h) from inside MIM_DATA callback must not deadlock */
+    {
+        HMIDIIN hreent = NULL;
+        CHECK(midiInOpen(&hreent, 0, (DWORD_PTR)midi_in_reent_cb, 0, CALLBACK_FUNCTION) == MMSYSERR_NOERROR && hreent, "midiInOpen(reentrant)");
+        CHECK(midiInStart(hreent) == MMSYSERR_NOERROR, "midiInStart(reentrant)");
+        CHECK(midiOutShortMsg(hvout, 0x00503C90) == MMSYSERR_NOERROR, "trigger re-entrant midiInClose inside MIM_DATA");
+        CHECK(g_reent_close_done == 1 && g_reent_close_rc == MMSYSERR_NOERROR && g_reent_mim_close == 1,
+              "re-entrant midiInClose succeeded (done=%ld rc=%ld close=%ld)", g_reent_close_done, g_reent_close_rc, g_reent_mim_close);
+    }
+
+    /* Review #534 #8: mmdevapi!midMessage with bad user pointer must not crash */
+    {
+        HMODULE mm = GetModuleHandleA("mmdevapi.dll");
+        if (!mm) mm = LoadLibraryA("mmdevapi.dll");
+        DWORD (WINAPI *mid_msg)(UINT, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR) = mm ? (void *)GetProcAddress(mm, "midMessage") : NULL;
+        if (mid_msg) {
+            CHECK(mid_msg(0, 60 /* MIDM_START */, (DWORD_PTR)0x1234, 0, 0) == MMSYSERR_INVALHANDLE, "midMessage(bad user) -> INVALHANDLE");
+        }
+    }
+
     CHECK(midiInClose(hvin) == MMSYSERR_NOERROR && g_mim_close == 1, "midiInClose + MIM_CLOSE");
     CHECK(midiOutClose(hvout) == MMSYSERR_NOERROR, "virtual midiOutClose");
     CHECK(midiOutClose(hsynth) == MMSYSERR_NOERROR && g_mom_close == 2, "synth midiOutClose + MOM_CLOSE");
@@ -610,6 +751,7 @@ int main(void)
             test_low_latency_wasapi(dev);
             IMMDevice_Release(dev);
         }
+        test_spatial_hotplug_invalidation(en);
         IMMDeviceEnumerator_Release(en);
     }
 

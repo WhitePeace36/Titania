@@ -436,7 +436,6 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
                 }
                 break;
             case 3: { tt::AppCall app; c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break; }
-            case 4: { tt::AppCall app; c->OnDeviceRemoved(w); break; }
             }
         }
         free(w);
@@ -1400,22 +1399,33 @@ public:
         *min = MIN_PERIOD; *max = 20000000;
         return S_OK;
     }
+    static bool probe_waveformat(const WAVEFORMATEX *wf)
+    {
+        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return false;
+        WAVEFORMATEX h = {};
+        memcpy(&h, wf, sizeof(h));
+        if (h.wFormatTag == 0xFFFE && h.cbSize >= 22)
+            return tt_mem_readable(wf, sizeof(WAVEFORMATEXTENSIBLE));
+        return true;
+    }
+    static void shared_period_bounds(DWORD rate, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max)
+    {
+        UINT32 f_unit = (rate % 1000 == 0) ? (rate / 1000) : 1;
+        *fund = f_unit;
+        *min = (UINT32)(((UINT64)rate * MIN_PERIOD + 9999999) / 10000000);
+        *max = *def = (UINT32)((UINT64)rate * DEF_PERIOD / 10000000);
+    }
     HRESULT WINAPI GetSharedModeEnginePeriod(const WAVEFORMATEX *wf, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) override
     {
-        if (!wf || !def || !fund || !min || !max ||
-            !tt_mem_readable(wf, sizeof(WAVEFORMATEX)) ||
+        if (!probe_waveformat(wf) ||
+            !def || !fund || !min || !max ||
             !tt_mem_writable(def, sizeof(*def)) || !tt_mem_writable(fund, sizeof(*fund)) ||
             !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max)))
             return E_POINTER;
         if (HRESULT hr = validate_format(wf)) return hr;
         Format f;
         if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        /* Exact 1 ms fundamental for kHz rates (48k/96k/192k/etc.), 1 frame for 44.1k family so
-         * min/max/def are always exact multiples of fund on every sample rate. */
-        UINT32 f_unit = (wf->nSamplesPerSec % 1000 == 0) ? (wf->nSamplesPerSec / 1000) : 1;
-        *fund = f_unit;
-        *min = (UINT32)(((UINT64)wf->nSamplesPerSec * MIN_PERIOD + 9999999) / 10000000);
-        *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
+        shared_period_bounds(wf->nSamplesPerSec, def, fund, min, max);
         return S_OK;
     }
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
@@ -1439,11 +1449,15 @@ public:
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override
     {
-        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return E_POINTER;
+        if (!probe_waveformat(wf)) return E_POINTER;
         if (!period) return E_INVALIDARG;
         if (HRESULT hr = validate_format(wf)) return hr;
+        UINT32 pdef = 0, pfund = 1, pmin = 0, pmax = 0;
+        shared_period_bounds(wf->nSamplesPerSec, &pdef, &pfund, &pmin, &pmax);
+        if (period < pmin || period > pmax || (pfund && (period % pfund) != 0))
+            return AUDCLNT_E_INVALID_DEVICE_PERIOD;
         REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wf->nSamplesPerSec);
-        if (p < MIN_PERIOD || p > 5000000) return AUDCLNT_E_INVALID_DEVICE_PERIOD;
+        if (p < MIN_PERIOD) p = MIN_PERIOD;
         return init(AUDCLNT_SHAREMODE_SHARED, flags, 0, p, wf, session, true);
     }
 
@@ -2982,29 +2996,33 @@ public:
 
 HRESULT WINAPI AudioClient::GetService(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    GUID riid = {};
+    memcpy(&riid, piid, sizeof(riid));
     {
         tt::ScopedLock l(lock_);
         if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
     }
     tt::IUnknown *s = nullptr;
-    if (iid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
-    else if (iid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
-    else if (iid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
-    else if (iid == IID_ISimpleAudioVolume) s = new (std::nothrow) SimpleVolume(session_, this);
-    else if (iid == IID_IChannelAudioVolume) s = new (std::nothrow) ChannelVolume(session_, this);
-    else if (iid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
+    if (riid == IID_IAudioRenderClient) { if (capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) RenderClient(this); }
+    else if (riid == IID_IAudioCaptureClient) { if (!capture_) return AUDCLNT_E_WRONG_ENDPOINT_TYPE; s = new (std::nothrow) CaptureClient(this); }
+    else if (riid == IID_IAudioClock) s = new (std::nothrow) Clock(this);
+    else if (riid == IID_ISimpleAudioVolume) s = new (std::nothrow) SimpleVolume(session_, this);
+    else if (riid == IID_IChannelAudioVolume) s = new (std::nothrow) ChannelVolume(session_, this);
+    else if (riid == IID_IAudioClockAdjustment) {   /* only with AUDCLNT_STREAMFLAGS_RATEADJUST (Windows: E_INVALIDARG) */
         if (!rate_adjust_) return E_INVALIDARG;
         *out = clock_adjust();
         return S_OK;
     }
-    else if (iid == IID_IAudioStreamVolume) s = new (std::nothrow) StreamVolume(this);
-    else if (iid == IID_IAudioAmbisonicsControl) {   /* only for an ambisonics stream */
+    else if (riid == IID_IAudioStreamVolume) s = new (std::nothrow) StreamVolume(this);
+    else if (riid == IID_IAudioAmbisonicsControl) {   /* only for an ambisonics stream */
         if (!amb_) return E_NOINTERFACE;
         s = new (std::nothrow) AmbisonicsControl(this);
     }
-    else if (iid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
+    else if (riid == IID_IAudioSessionControl) {   /* the same object every time (IAudioSessionControl2 only through it) */
         IAudioSessionControl2 *ctl = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -3740,7 +3758,6 @@ class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudi
     AudioClient *ac_;
     SpatialStreamState *st_;
     ISpatialAudioObjectRenderStreamNotify *notify_;
-    std::vector<float> mix_buf_;
 
     /* Constant-power / spherical-head ILD spatial pan into stereo or multichannel speaker bed */
     void mix_object(const SpatialAudioObject *obj, UINT32 frames, unsigned ch, DWORD mask, float *dst)
@@ -3920,20 +3937,21 @@ public:
         unsigned ch = 2;
         DWORD mask = 0x3;
         bool any_audio = false;
+        std::vector<float> local_mix;
         {
             tt::ScopedLock l(st_->lock);
             if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
             frames = st_->cur_frames;
             ch = st_->out_ch;
             mask = st_->out_mask;
-            mix_buf_.assign((size_t)frames * ch, 0.0f);
+            local_mix.assign((size_t)frames * ch, 0.0f);
             std::vector<SpatialAudioObject *> keep;
             keep.reserve(st_->objects.size());
             for (SpatialAudioObject *o : st_->objects) {
                 if (o->updated_) {
                     UINT32 mix_n = o->eos_ ? (o->eos_frames_ < frames ? o->eos_frames_ : frames) : frames;
                     if (mix_n > 0) {
-                        mix_object(o, mix_n, ch, mask, mix_buf_.data());
+                        mix_object(o, mix_n, ch, mask, local_mix.data());
                         any_audio = true;
                     }
                 }
@@ -3954,21 +3972,28 @@ public:
             st_->objects.swap(keep);
             st_->in_update = false;
         }
-        /* Clamp mixed float buffer and submit to the underlying WASAPI AudioClient */
+        /* Clamp local mix buffer off-lock and submit to the underlying WASAPI AudioClient */
         if (any_audio) {
-            for (float &s : mix_buf_) {
+            for (float &s : local_mix) {
                 if (s > 1.0f) s = 1.0f;
                 else if (s < -1.0f) s = -1.0f;
             }
         }
         UINT32 bufsize = 0, pad = 0;
-        if (ac_->GetBufferSize(&bufsize) == S_OK && ac_->GetCurrentPadding(&pad) == S_OK && bufsize > pad) {
+        HRESULT phr = ac_->GetCurrentPadding(&pad);
+        if (phr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (phr == S_OK && ac_->GetBufferSize(&bufsize) == S_OK && bufsize > pad) {
             UINT32 avail = bufsize - pad;
             UINT32 n = frames < avail ? frames : avail;
             BYTE *dst = nullptr;
-            if (n && ac_->get_buffer(n, &dst) == S_OK && dst) {
-                if (any_audio) memcpy(dst, mix_buf_.data(), (size_t)n * ch * sizeof(float));
-                ac_->release_buffer(n, any_audio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+            if (n) {
+                HRESULT ghr = ac_->get_buffer(n, &dst);
+                if (ghr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
+                if (ghr == S_OK && dst) {
+                    if (any_audio) memcpy(dst, local_mix.data(), (size_t)n * ch * sizeof(float));
+                    HRESULT rhr = ac_->release_buffer(n, any_audio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+                    if (rhr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
+                }
             }
         }
         return S_OK;
@@ -3999,14 +4024,21 @@ public:
 
 class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudioClient2> {
     Device *d_;
+    int flow_;
     bool follow_default_;
+    Device *resolve_device_locked() const
+    {
+        if (follow_default_ && be.def[flow_]) return be.def[flow_];
+        return d_;
+    }
     unsigned endpoint_rate() const
     {
         tt::ScopedLock l(be.lock);
-        return d_->rate ? d_->rate : 48000;
+        Device *d = resolve_device_locked();
+        return d->rate ? d->rate : 48000;
     }
 public:
-    SpatialAudioClient(Device *d, bool follow_default) : d_(d), follow_default_(follow_default) {}
+    SpatialAudioClient(Device *d, bool follow_default) : d_(d), flow_(d->flow), follow_default_(follow_default) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_ISpatialAudioClient, &IID_ISpatialAudioClient2 });
@@ -4024,7 +4056,7 @@ public:
     {
         if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
         DWORD spk = 0x3;
-        { tt::ScopedLock l(be.lock); spk = d_->mask; }
+        { tt::ScopedLock l(be.lock); spk = resolve_device_locked()->mask; }
         *mask = spatial_native_mask(spk);
         return S_OK;
     }
@@ -4069,9 +4101,11 @@ public:
     HRESULT WINAPI IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
     {
         const GUID *piid = tt_refiid_ptr(stream_uuid);
-        if (!piid) return E_POINTER;
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (info && !tt_mem_readable(info, sizeof(PROPVARIANT))) return E_POINTER;
-        if (*piid == IID_ISpatialAudioObjectRenderStream || *piid == IID_ISpatialAudioObjectRenderStreamBase)
+        GUID g = {};
+        memcpy(&g, piid, sizeof(g));
+        if (g == IID_ISpatialAudioObjectRenderStream || g == IID_ISpatialAudioObjectRenderStreamBase)
             return S_OK;
         return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
     }
@@ -4080,8 +4114,10 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(riid);
-        if (!params || !piid || !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
-        if (!(*piid == IID_ISpatialAudioObjectRenderStream || *piid == IID_ISpatialAudioObjectRenderStreamBase || *piid == IID_IUnknown))
+        if (!params || !piid || !tt_mem_readable(piid, sizeof(GUID)) || !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
+        GUID target_iid = {};
+        memcpy(&target_iid, piid, sizeof(target_iid));
+        if (!(target_iid == IID_ISpatialAudioObjectRenderStream || target_iid == IID_ISpatialAudioObjectRenderStreamBase || target_iid == IID_IUnknown))
             return E_NOINTERFACE;
         PROPVARIANT pv = {};
         memcpy(&pv, params, sizeof(pv));
@@ -4111,7 +4147,9 @@ public:
             memcpy(&vt, ap.NotifyObject, sizeof(vt));
             if (!vt || !tt_mem_readable(vt, sizeof(void *) * 4)) return E_POINTER;
         }
-        auto *ac = new (std::nothrow) AudioClient(d_, follow_default_);
+        Device *target_dev = d_;
+        { tt::ScopedLock l(be.lock); target_dev = resolve_device_locked(); }
+        auto *ac = new (std::nothrow) AudioClient(target_dev, follow_default_);
         if (!ac) return E_OUTOFMEMORY;
         WAVEFORMATEX *mix = nullptr;
         HRESULT hr = ac->GetMixFormat(&mix);
@@ -4143,7 +4181,7 @@ public:
             ac->Release();
             return E_OUTOFMEMORY;
         }
-        hr = stream->QueryInterface(*piid, out);
+        hr = stream->QueryInterface(target_iid, out);
         stream->Release();
         return hr;
     }
