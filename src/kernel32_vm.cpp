@@ -591,10 +591,11 @@ static region_node *region_prev(region_node *n)
     while (n->parent && n == n->parent->left) n = n->parent;
     return n->parent;
 }
-static int win_to_prot(DWORD p)
+static inline int win_to_prot_pure(DWORD p, bool cow_ro)
 {
-    /* PAGE_GUARD: no access until the first touch has been reported (tt_vm_fault lifts it) */
-    if (p & 0x100) { __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED); return PROT_NONE; }
+    if (p & 0x100) return PROT_NONE;
+    if (cow_ro && ((p & 0xFF) == 0x08 || (p & 0xFF) == 0x80))
+        return (p & 0xFF) == 0x80 ? (PROT_READ | PROT_EXEC) : PROT_READ;
     switch (p & 0xFF) {
     case 0x01: return PROT_NONE;
     case 0x02: return PROT_READ;
@@ -605,6 +606,12 @@ static int win_to_prot(DWORD p)
     default: return PROT_READ | PROT_WRITE;
     }
 }
+static int win_to_prot(DWORD p)
+{
+    /* PAGE_GUARD: no access until the first touch has been reported (tt_vm_fault lifts it) */
+    if (p & 0x100) { __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED); return PROT_NONE; }
+    return win_to_prot_pure(p, false);
+}
 
 static int vm_cow_armed;   /* atomic: set once any MEM_MAPPED/MEM_IMAGE PAGE_WRITECOPY page is armed */
 static int win_to_prot_cow(DWORD p, bool cow_ro)
@@ -614,7 +621,7 @@ static int win_to_prot_cow(DWORD p, bool cow_ro)
         __atomic_store_n(&vm_cow_armed, 1, __ATOMIC_RELAXED);
         return (p & 0xFF) == 0x80 ? (PROT_READ | PROT_EXEC) : PROT_READ;
     }
-    return win_to_prot(p);
+    return win_to_prot_pure(p, false);
 }
 
 static region_node *region_insert(region r)
@@ -785,6 +792,33 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint16_t
     region_merge_next(last_mod);
 }
 
+static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e);
+/* Fast single-node protection update when [a, a+len) lies wholly inside region n (state unchanged). */
+static void region_set_single_locked(region_node *n, uint8_t *a, size_t len, DWORD prot)
+{
+    region r = n->r;
+    if (r.prot == prot) return;
+    uint8_t *rb = r.base, *re = r.base + r.size, *end = a + len;
+    if (rb == a && re == end) {
+        rput(n->r.prot, prot);
+        if (rb > r.alloc_base) n = region_merge_prev(n);
+        region_merge_next(n);
+    } else if (rb < a && re > end) {
+        rput(n->r.size, (size_t)(a - rb));
+        region_insert((region){ a, r.alloc_base, len, prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+    } else if (rb < a) {
+        rput(n->r.size, (size_t)(a - rb));
+        region_node *ins = region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        region_merge_next(ins);
+    } else {
+        rput(n->r.size, len);
+        rput(n->r.prot, prot);
+        region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags, r.awe_gen });
+        if (rb > r.alloc_base) region_merge_prev(n);
+    }
+}
+
 /* [a, a+len), from region n on, gets the protection slice_prot(node, &cow_ro) gives each node's part, and the state
  * (unless 0) in the table; 0 or the errno of the mprotect that failed, everything back as it was. No list: the table
  * changes only once every mprotect worked, so a rollback walks the nodes again (no malloc under mem_lock, see
@@ -802,7 +836,12 @@ template <class F> static int protect_range_locked(region_node *n, uint8_t *a, s
     for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
         if (!part(rn, a, &s, &e)) continue;
         DWORD sp = slice_prot(rn, &cow_ro);
-        if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) == 0) continue;
+        int new_kprot = win_to_prot_cow(sp, cow_ro);
+        if (rn->r.state == MEM_COMMIT &&
+            win_to_prot_pure(rn->r.prot, cow_ro) == new_kprot &&
+            !ws_evict_overlaps_locked((uintptr_t)s, (uintptr_t)e))
+            continue;
+        if (mprotect(s, (size_t)(e - s), new_kprot) == 0) continue;
         int err = errno;
         for (region_node *q = n; q != rn; q = region_next(q)) {
             if (!part(q, a, &s, &e)) continue;
@@ -876,6 +915,16 @@ static int ws_evict_find(uintptr_t a)
         if (a >= lo && a < hi) return k;
     }
     return -1;
+}
+static bool ws_evict_overlaps_locked(uintptr_t a, uintptr_t e)
+{
+    int n = rget(nws_evict);
+    if (__builtin_expect(!n, 1)) return false;
+    for (int k = 0; k < n; k++) {
+        uintptr_t glo = rget(ws_evict[k].lo), ghi = rget(ws_evict[k].hi);
+        if (ghi > a && glo < e) return true;
+    }
+    return false;
 }
 static void ws_evict_remove_locked(uintptr_t a, uintptr_t e)
 {
@@ -1042,7 +1091,7 @@ static bool guard_consume_locked(uintptr_t a)
     DWORD np = n->r.prot & ~0x100u;
     bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !(n->r.flags & 64);
     mprotect(page, 4096, win_to_prot_cow(np, cow_ro));
-    region_set(page, 4096, np, 0);
+    region_set_single_locked(n, page, 4096, np);
     return true;
 }
 /* (mem_lock held, in a fault) The guard page at a was just lifted. When it lies in the thread's stack as its TEB
@@ -2534,6 +2583,7 @@ static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
     return al;
 }
 
+static int host_vma_range_fast(uintptr_t a, uintptr_t *lo, uintptr_t *hi);
 #ifdef __i386__
 /* A large-address-aware 32-bit program may use all 4 GiB, but Windows (WOW64) hands memory out bottom-up: it lies
  * below 2 GiB until that is full. Linux places top-down from 0xF7xxxxxx, so every VirtualAlloc and heap block was
@@ -2554,23 +2604,31 @@ static void *map_low(size_t size, int prot)
     uintptr_t span = up64k(size);
     if (tt_max_app_address() < top || span < size || span > top - 0x10000) return NULL;   /* not large-address-aware: below 2 GiB already */
     if (vm_low_skip && span >= vm_low_miss) { vm_low_skip--; return NULL; }
+    /* Direct MAP_FIXED_NOREPLACE fast path for 64 KiB-multiple allocations: skips PROCMAP_QUERY when vm_low_next is free. */
+    if (size == span && vm_low_next >= 0x10000 && span <= top - vm_low_next &&
+        !(vm_low_next < vm_exe_hi && vm_low_next + span > vm_exe_lo)) {
+        void *p = mmap((void *)vm_low_next, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
+        if (p == (void *)vm_low_next) { vm_low_next += span; return p; }
+        if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
+        if (errno != EEXIST) return NULL;
+    }
     int budget = 4096;
     for (int pass = 0; pass < 2; pass++) {
         uintptr_t a = pass ? 0x10000 : vm_low_next, stop = pass ? vm_low_next : top;
         while (a < stop && span <= top - a && budget-- > 0) {
             if (a < vm_exe_hi && a + span > vm_exe_lo) { a = up64k(vm_exe_hi); continue; }
-            tt_host_vma_info v;
-            int r = tt_host_vma(a, true, &v);
+            uintptr_t vlo = 0, vhi = 0;
+            int r = host_vma_range_fast(a, &vlo, &vhi);
             if (r < 0) return NULL;
-            if (!r || v.lo >= a + span) {   /* [a, a + span) is free */
+            if (!r || vlo >= a + span) {   /* [a, a + span) is free */
                 void *p = mmap((void *)a, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0);
                 if (p == (void *)a) { vm_low_next = a + span; return p; }
                 if (p != MAP_FAILED) { munmap(p, size); return NULL; }   /* a kernel without MAP_FIXED_NOREPLACE */
                 if (errno != EEXIST) return NULL;
                 continue;   /* a host thread mapped there meanwhile: look again */
             }
-            if (v.hi >= top) break;
-            a = up64k(v.hi);
+            if (vhi >= top) break;
+            a = up64k(vhi);
         }
         if (budget < 0) {   /* not a full scan (bug: it tripped the skip, and with many low mappings no request was ever placed low again) */
             vm_low_next = a < top ? a : 0x10000;
@@ -2585,7 +2643,11 @@ static void *map_low(size_t size, int prot)
 static inline void vm_low_freed(uintptr_t lo)
 {
 #ifdef __i386__
-    if (lo < 0x80000000u) vm_low_skip = 0;
+    if (lo < 0x80000000u) {
+        vm_low_skip = 0;
+        if (lo >= 0x10000u && !(lo & 0xFFFFu) && lo < vm_low_next)
+            vm_low_next = lo;
+    }
 #else
     (void)lo;
 #endif
@@ -2985,10 +3047,10 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
                 continue;
             }
 #endif
-            tt_host_vma_info v;
-            int r = tt_host_vma(a, true, &v);
+            uintptr_t vlo = 0, vhi = 0;
+            int r = host_vma_range_fast(a, &vlo, &vhi);
             if (r < 0) return (uintptr_t)-1;
-            uintptr_t gap_end = r ? (v.lo - 1 < ahi ? v.lo - 1 : ahi) : ahi;
+            uintptr_t gap_end = r ? (vlo - 1 < ahi ? vlo - 1 : ahi) : ahi;
 #ifdef __i386__
             bool clamped_exe = false;
             if (vm_exe_hi && a < vm_exe_lo && gap_end >= vm_exe_lo) {
@@ -2996,7 +3058,7 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
                 clamped_exe = true;
             }
 #endif
-            if ((!r || v.lo > a) && gap_end >= a && span - 1 <= gap_end - a) {
+            if ((!r || vlo > a) && gap_end >= a && span - 1 <= gap_end - a) {
                 if (!top_down) return a;
                 uintptr_t cand = (gap_end - (span - 1)) & ~mask;
                 if (cand >= a) best = cand;
@@ -3009,8 +3071,8 @@ uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool
                 continue;
             }
 #endif
-            if (!r || v.hi >= ahi) break;
-            uintptr_t nxt = (v.hi + mask) & ~mask;
+            if (!r || vhi >= ahi) break;
+            uintptr_t nxt = (vhi + mask) & ~mask;
             if (nxt <= a) break;
             a = nxt;
         }
@@ -3632,9 +3694,41 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         wb_base = a_pg; wb_size = sz;
     } else if (type & MEM_RELEASE) {
         uint8_t *ab = n->r.alloc_base;
-        region_node *first = region_find(ab);
+        region_node *first = (a_pg == ab && n->r.base == ab) ? n : region_find(ab);
         size_t total = 0;
         for (region_node *k = first; k && k->r.alloc_base == ab; k = region_next(k)) { uint8_t *e = k->r.base + k->r.size; if ((size_t)(e - ab) > total) total = e - ab; }
+        auto release_whole_locked = [&]() {
+            bool had_commit = false;
+            uint16_t rflags = 0;
+            for (region_node *k = first; k && k->r.alloc_base == ab; ) {
+                region_node *nxt = region_next(k);
+                if (k->r.state == MEM_COMMIT) had_commit = true;
+                rflags |= k->r.flags;
+                region_erase(k);
+                k = nxt;
+            }
+            uintptr_t lo = (uintptr_t)ab, hi = lo + total;
+            uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
+            if (vm_npool && !rflags && !__builtin_expect(vm_test_remap_fail, 0) &&
+                vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
+                /* Pool VA [u_lo, u_hi): MADV_DONTNEED + mprotect(PROT_NONE) avoids mmap(MAP_FIXED) VMA teardown/re-creation
+                 * under mem_lock (serializing in userspace avoids 8-way Linux mmap_lock rwsem contention); untouched MEM_RESERVE
+                 * allocations need zero syscalls. */
+                vm_low_freed(lo);
+                bool ok = true;
+                if (had_commit) {
+                    ok = (madvise(ab, total, MADV_DONTNEED) == 0 && mprotect(ab, total, PROT_NONE) == 0) ||
+                         mmap(ab, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) != MAP_FAILED;
+                }
+                if (ok) vm_give(u_lo, u_hi);
+                else {
+                    mprotect(ab, total, PROT_NONE);
+                    region_insert((region){ ab, ab, total, 0, MEM_PRIVATE, 1, MEM_RESERVE, 16 });
+                }
+                return;
+            }
+            vm_release_subrange_locked(ab, total, (rflags & 2) == 0);
+        };
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
@@ -3646,8 +3740,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                 extern void tt_write_watch_remove(void *base);
                 tt_write_watch_remove(ab);
             }
-            for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
-            vm_release_subrange_locked(ab, total, true);
+            release_whole_locked();
             wb_base = ab; wb_size = total;
         } else {
             if ((uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul) {
@@ -3661,8 +3754,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
                     extern void tt_write_watch_remove(void *base);
                     tt_write_watch_remove(ab);
                 }
-                for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
-                vm_release_subrange_locked(ab, total, true);
+                release_whole_locked();
                 wb_base = ab; wb_size = total;
             } else {
                 /* Win11 NtFreeVirtualMemory(MEM_RELEASE, size != 0) splits a MEM_PRIVATE allocation (or placeholder)
@@ -4050,13 +4142,32 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
     }
     return 1;
 }
+/* Single-ioctl VMA bounds lookup without device-name, sbrk, or [vvar]/[stack] secondary queries. */
+static int host_vma_range_fast(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
+{
+    int fd = get_maps_fd();
+    if (fd < 0) return -1;
+    procmap_query_ q; memset(&q, 0, sizeof q);
+    q.size = sizeof q; q.query_flags = 0x10 /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */; q.query_addr = a;
+    int rc;
+    do { rc = ioctl(fd, TT_PROCMAP_QUERY, &q); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        int e = errno;
+        if (e == ENOENT) return 0;
+        if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP || e == EPERM || e == EACCES || e == ENOSYS) {
+            if (__atomic_exchange_n(&maps_fd, -2, __ATOMIC_ACQ_REL) != -2)
+                tt_log("vm: PROCMAP_QUERY failed (%s): host memory queries parse /proc/self/maps (slow with many mappings)\n", strerror(e));
+        }
+        return -1;
+    }
+    *lo = (uintptr_t)q.vma_start;
+    *hi = q.vma_end > (uint64_t)~(uintptr_t)0 ? ~(uintptr_t)0xFFF : (uintptr_t)q.vma_end;
+    return 1;
+}
 /* the mapping that holds a or the first one above it, [lo, hi) (find_gap, ntdll_vm.cpp): 1, 0 none, -1 parse the file */
 int tt_host_vma_range(uintptr_t a, uintptr_t *lo, uintptr_t *hi)
 {
-    tt_host_vma_info v;
-    int r = tt_host_vma(a, true, &v);
-    if (r > 0) { *lo = v.lo; *hi = v.hi; }
-    return r;
+    return host_vma_range_fast(a, lo, hi);
 }
 static DWORD prot_to_win(int p) { return (p & PROT_EXEC) ? ((p & PROT_WRITE) ? 0x40 : (p & PROT_READ) ? 0x20 : 0x10) : (p & PROT_WRITE) ? 0x04 : (p & PROT_READ) ? 0x02 : 0x01; }
 typedef struct {
@@ -4271,9 +4382,11 @@ static __attribute__((noinline, cold)) uint8_t vp_decode_insn(const uint8_t *p, 
     *len_out = i;
     return kind;
 }
+extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi);
+static unsigned vp_exec_n;
+static unsigned vp_reg_n;
 static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra, bool is_private, const void *caller_fp = nullptr)
 {
-    static unsigned vp_exec_n;
     if (!tt_trace_budget(&vp_exec_n, "VirtualProtect(exec)")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     const void *caller = tt_sud_unwrap_caller(ra);
@@ -4281,6 +4394,9 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
     tt_code_name(caller, c, sizeof c);
     tt_log("VirtualProtect(%p, %#zx): %#x -> %#x (exec granted) from %s\n", addr, (size_t)sz, (unsigned)old_prot, (unsigned)prot, c);
     if (!is_private || !tt_thread_has_teb()) return;
+    static uint32_t vp_deep_n;
+    if (__atomic_load_n(&vp_deep_n, __ATOMIC_RELAXED) >= 16u ||
+        __atomic_fetch_add(&vp_deep_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
     uintptr_t lo = TEB_FIELD(uintptr_t, TEB_StackLimit), hi = TEB_FIELD(uintptr_t, TEB_StackBase);
     uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
     bool on_sud_stack = false;
@@ -4851,7 +4967,8 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
+        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0) &&
+                             __atomic_load_n(&vp_exec_n, __ATOMIC_RELAXED) <= 200u, 0))
             trace_vp_exec(addr, size, cur, np, caller, true, caller_fp);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
@@ -4865,11 +4982,12 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     n = rview_sync_at(a, n);   /* pages another view of a SEC_RESERVE section committed are committed here (bug: ERROR_INVALID_ADDRESS) */
     if (n && (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC0000018; }   /* freed (poisoned tombstone): STATUS_CONFLICTING_ADDRESSES */
     if (!old) { mem_lock_leave(); return (NTSTATUS)0xC0000005; }   /* STATUS_ACCESS_VIOLATION */
-    if (!n || !range_in_allocation(n, a, len, false)) {
+    bool single_reg = (n && n->r.base + n->r.size >= a + len);
+    if (!n || (!single_reg && !range_in_allocation(n, a, len, false))) {
         mem_lock_leave();
         return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES: unallocated or cross-allocation range */
     }
-    if (!range_in_allocation(n, a, len, true)) {
+    if (single_reg ? (n->r.state != MEM_COMMIT) : !range_in_allocation(n, a, len, true)) {
         mem_lock_leave();
         DWORD na = 0x01;   /* Windows reports the reserved pages' PAGE_NOACCESS with the failure (Win11 26100, WoW64 too) */
         if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
@@ -4892,7 +5010,8 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
     uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
-    if (__builtin_expect(tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08, 0)) {
+    if (__builtin_expect(tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08 &&
+                         __atomic_load_n(&vp_reg_n, __ATOMIC_RELAXED) <= 200u, 0)) {
         want_vp_trace = true;
         vp_tr_base = n->r.base; vp_tr_size = n->r.size; vp_tr_state = n->r.state;
     }
@@ -4914,23 +5033,32 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         *cow_ro_out = (rn->r.type == 0x40000 || rn->r.type == MEM_IMAGE) && !dirty;
         return sp;
     };
-    if (n->r.base + n->r.size >= a + len) {
+    if (single_reg) {
         bool cow_ro = false;
         DWORD sp = slice_prot(n, &cow_ro);
-        if (mprotect(a, len, win_to_prot_cow(sp, cow_ro)) != 0) {
-            int e = errno;
-            mem_lock_leave();
-            if (e == EACCES) return (NTSTATUS)0xC000004E;
-            if (e == ENOMEM) return (NTSTATUS)0xC0000017;
-            return (NTSTATUS)0xC000000D;
-        }
-        ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
-        if ((old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) && len <= 0x10000u) {
-            /* Win11: restoring access after PAGE_NOACCESS leaves pages non-resident until touched (QueryWorkingSetEx Valid=0). */
-            if (ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len)))
+        int new_kprot = win_to_prot_cow(sp, cow_ro);
+        int old_kprot = win_to_prot_pure(old_prot, cow_ro);
+        bool want_ws_evict = (old_prot & 0xFF) == 0x01 && (sp & 0xFF) != 0x01 && !(sp & 0x100) &&
+                             len <= 0x10000u && !tt_veh_fault_in_range((uintptr_t)a, (uintptr_t)(a + len));
+        if (want_ws_evict && rtype == MEM_PRIVATE && old_kprot == PROT_NONE &&
+            ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len))) {
+            /* Already PROT_NONE in kernel; stay PROT_NONE until first touch/materialize (0 mprotect syscalls). */
+        } else {
+            bool was_evicted = ws_evict_overlaps_locked((uintptr_t)a, (uintptr_t)(a + len));
+            if (was_evicted || old_kprot != new_kprot) {
+                if (mprotect(a, len, new_kprot) != 0) {
+                    int e = errno;
+                    mem_lock_leave();
+                    if (e == EACCES) return (NTSTATUS)0xC000004E;
+                    if (e == ENOMEM) return (NTSTATUS)0xC0000017;
+                    return (NTSTATUS)0xC000000D;
+                }
+            }
+            if (was_evicted) ws_evict_remove_locked((uintptr_t)a, (uintptr_t)(a + len));
+            if (want_ws_evict && ws_evict_add_locked((uintptr_t)a, (uintptr_t)(a + len)))
                 mprotect(a, len, PROT_NONE);
         }
-        region_set(a, len, sp, 0);
+        region_set_single_locked(n, a, len, sp);
     } else if (int err_save = protect_range_locked(n, a, len, 0, slice_prot)) {
         mem_lock_leave();
         if (err_save == EACCES) return (NTSTATUS)0xC000004E;
@@ -4942,7 +5070,6 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     region_ensure_slack_locked();
     mem_lock_leave();
     if (__builtin_expect(want_vp_trace, 0)) {
-        static unsigned vp_reg_n;
         if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
             TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, old_prot, vp_tr_base, vp_tr_size, vp_tr_state, rtype);
     }
@@ -4953,8 +5080,9 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             tt_write_watch_on_protect(a, len);
         }
     }
-    if (__builtin_expect((prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
-    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
+    if (__builtin_expect(rtype == MEM_IMAGE && (prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
+    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0) &&
+                         __atomic_load_n(&vp_exec_n, __ATOMIC_RELAXED) <= 200u, 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
@@ -5781,8 +5909,9 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     NTSTATUS pst = (NTSTATUS)0xC0000005;
     if (!mbi || !tt_probe_write_range(mbi, sizeof *mbi, &pst)) { tt_set_last_nt_error(pst); return 0; }
     DWORD e;
-    if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
+    if (__builtin_expect(tt_debug && (!r || mbi->Type != MEM_PRIVATE), 0))
+        tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
     else if (__builtin_expect(tt_debug >= 2, 0))
         tt_trace_query_vm_ok("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, 0, mbi, sizeof *mbi, nullptr, __builtin_return_address(0));
@@ -5934,9 +6063,10 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
     pid_t pid;
     if (NTSTATUS st = vm_target_nt_impl(p, 0x1400u /* PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION */, true, &pid)) { tt_set_last_nt_error(st); return 0; }
     if (!pid) {
-        if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
         DWORD e;
         SIZE_T r = tt_virtual_query(a, m, l, &e);
+        if (__builtin_expect(tt_debug && (!r || m->Type != MEM_PRIVATE), 0))
+            tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
         if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
         else if (__builtin_expect(tt_debug >= 2, 0))
             tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));

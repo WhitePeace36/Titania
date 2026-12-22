@@ -191,15 +191,23 @@ static inline void veh_drop_ref_fast(veh *head, veh *v, uint64_t id)
     if (__builtin_expect(__atomic_fetch_sub(&v->refs, 1, __ATOMIC_ACQ_REL) == 1, 0))
         veh_finish_unlink(head, v, id);
 }
-struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; };
+struct veh_call_frame { uintptr_t sp; veh *head; veh *v; uint64_t id; uintptr_t fault_addr; };
 struct veh_call_stack {
     veh_call_frame items[16];
     size_t n;
     void unwind(uintptr_t sp);
-    bool push(uintptr_t sp, veh *head, veh *v, uint64_t id);
+    bool push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_t fault_addr = 0);
     void leave(uintptr_t sp, bool pushed, veh *head, veh *v, uint64_t id);
 };
 static __thread veh_call_stack veh_calls;
+extern "C" bool tt_veh_fault_in_range(uintptr_t lo, uintptr_t hi)
+{
+    for (size_t i = veh_calls.n; i > 0; i--) {
+        uintptr_t fa = veh_calls.items[i - 1].fault_addr;
+        if (fa && fa >= lo && fa < hi) return true;
+    }
+    return false;
+}
 
 static void *add_veh(veh *head, ULONG first, veh_fn fn)
 {
@@ -281,18 +289,21 @@ static ULONG remove_veh(veh *head, void *h)
     veh_free_retired(reclaim);
     return ret;
 }
+static uint32_t veh_pre32_rare_n, veh_pre32_gen_n, veh_cont32_rare_n, veh_cont32_gen_n, veh_ntcont32_n;
+static inline bool veh_trace32_has_budget(DWORD code, uint32_t *rare_n, uint32_t *gen_n)
+{
+    if (code == 0xC0000096u || code == 0xC000001Du)
+        return __atomic_load_n(rare_n, __ATOMIC_RELAXED) < 64u;
+    return __atomic_load_n(gen_n, __ATOMIC_RELAXED) < 16u;
+}
 static __attribute__((noinline, cold)) void trace_veh_pre32(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, const void *fn)
 {
     DWORD code = rec ? rec->ExceptionCode : 0;
     if (code == 0xC0000096u || code == 0xC000001Du) {
-        static uint32_t rare_n;
-        if (__atomic_load_n(&rare_n, __ATOMIC_RELAXED) >= 64u ||
-            __atomic_fetch_add(&rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+        if (__atomic_fetch_add(&veh_pre32_rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
     } else {
         if (code == 0x80000003u || code == 0x406D1388u || code == 0x40010006u || code == 0x4001000Au) return;
-        static uint32_t gen_n;
-        if (__atomic_load_n(&gen_n, __ATOMIC_RELAXED) >= 32u ||
-            __atomic_fetch_add(&gen_n, 1u, __ATOMIC_RELAXED) >= 32u) return;
+        if (__atomic_fetch_add(&veh_pre32_gen_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
     }
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t pc = ctx ? (uintptr_t)ctx->Eip : (rec ? (uintptr_t)rec->ExceptionAddress : 0);
@@ -312,14 +323,10 @@ static __attribute__((noinline, cold)) void trace_veh_cont32(const EXCEPTION_REC
 {
     DWORD code = rec ? rec->ExceptionCode : 0;
     if (code == 0xC0000096u || code == 0xC000001Du) {
-        static uint32_t rare_n;
-        if (__atomic_load_n(&rare_n, __ATOMIC_RELAXED) >= 64u ||
-            __atomic_fetch_add(&rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+        if (__atomic_fetch_add(&veh_cont32_rare_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
     } else {
         if (code == 0x80000003u || code == 0x406D1388u || code == 0x40010006u || code == 0x4001000Au) return;
-        static uint32_t gen_n;
-        if (__atomic_load_n(&gen_n, __ATOMIC_RELAXED) >= 32u ||
-            __atomic_fetch_add(&gen_n, 1u, __ATOMIC_RELAXED) >= 32u) return;
+        if (__atomic_fetch_add(&veh_cont32_gen_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
     }
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t eip = ctx ? (uintptr_t)ctx->Eip : 0;
@@ -375,10 +382,14 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
     LONG r = 0;
     void *last_fn = nullptr;
     DWORD exc_code = rec ? rec->ExceptionCode : 0;
+    uintptr_t av_fault_addr = (head == &veh_list && rec && exc_code == 0xC0000005u && rec->NumberParameters >= 2)
+                              ? (uintptr_t)rec->ExceptionInformation[1] : 0;
     bool dbg_eligible = __builtin_expect(
         tt_debug >= 1 && head == &veh_list &&
         exc_code != 0x80000003u && exc_code != 0x406D1388u &&
-        exc_code != 0x40010006u && exc_code != 0x4001000Au, 0);
+        exc_code != 0x40010006u && exc_code != 0x4001000Au &&
+        (veh_trace32_has_budget(exc_code, &veh_pre32_rare_n, &veh_pre32_gen_n) ||
+         veh_trace32_has_budget(exc_code, &veh_cont32_rare_n, &veh_cont32_gen_n)), 0);
     for (size_t i = 0; i < k && !r; i++) {
         veh *cur = snap[i].v;
         veh_fn fn = snap[i].fn;
@@ -406,17 +417,18 @@ static LONG call_veh(veh *head, EXCEPTION_RECORD *rec, CONTEXT *ctx, void **hand
             if (!pinned) continue;
         }
         uintptr_t vsp = (uintptr_t)&cur;
-        bool pushed = veh_calls.push(vsp, head, cur, id);
+        bool pushed = veh_calls.push(vsp, head, cur, id, av_fault_addr);
         uintptr_t orig_pc = 0;
         if (fn) {
             last_fn = (void *)fn;
             if (__builtin_expect(dbg_eligible, 0)) {
                 orig_pc = ctx ? (uintptr_t)ctx->Eip : (rec ? (uintptr_t)rec->ExceptionAddress : 0);
-                trace_veh_pre32(rec, ctx, (const void *)fn);
+                if (veh_trace32_has_budget(exc_code, &veh_pre32_rare_n, &veh_pre32_gen_n))
+                    trace_veh_pre32(rec, ctx, (const void *)fn);
             }
             if (fn(&ep) == -1) r = -1;
         }
-        if (__builtin_expect(r == -1 && dbg_eligible && fn, 0))
+        if (__builtin_expect(r == -1 && dbg_eligible && fn && veh_trace32_has_budget(exc_code, &veh_cont32_rare_n, &veh_cont32_gen_n), 0))
             trace_veh_cont32(rec, orig_pc, ctx);
         veh_calls.leave(vsp, pushed, head, cur, id);
     }
@@ -492,12 +504,12 @@ void veh_call_stack::unwind(uintptr_t sp)
         veh_drop_ref_fast(vf.head, vf.v, vf.id);
     }
 }
-bool veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id)
+bool veh_call_stack::push(uintptr_t sp, veh *head, veh *v, uint64_t id, uintptr_t fault_addr)
 {
     if (__builtin_expect(n != 0, 0))
         unwind(sp + 1);   /* drop frames skipped by raw/compiler longjmp (e.g. __builtin_longjmp), incl. same-depth loops */
     if (n >= sizeof items / sizeof items[0]) return false;
-    items[n++] = { sp, head, v, id };
+    items[n++] = { sp, head, v, id, fault_addr };
     return true;
 }
 /* the call at sp returned: its frame and those above it on this stack (nested calls a jump left) come off, each dropping
@@ -1892,7 +1904,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     void *fault_addr = si->si_addr;
     /* a guard page (PAGE_GUARD) or the end of the thread's stack: kernel32.cpp lifts the protection (see seh.cpp) */
     int vm = sig == SIGSEGV && si->si_code == SEGV_ACCERR ? tt_vm_fault(si->si_addr, pe_thread ? tt_current() : NULL, (g[REG_ERR] & 2) != 0, (uintptr_t)g[REG_ESP]) : 0;
-    if (sig == SIGSEGV && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
+    if (sig == SIGSEGV && !vm && tt_lazy_export_dir(si->si_addr, 1)) return;   /* built now: the read runs again */
     if (vm == 3) return;
     bool stack_end = vm == 4;   /* a guard page like any other for the runtime's own accesses and probes */
     if (stack_end) vm = 1;
@@ -2294,9 +2306,7 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
  * Programs call it directly via ntdll!NtContinue/ZwContinue or through WOW64 syscall 0x43 (syscall.cpp). */
 static __attribute__((noinline, cold)) void trace_veh_ntcontinue32(const CONTEXT *ctx)
 {
-    static uint32_t cont_n;
-    if (__atomic_load_n(&cont_n, __ATOMIC_RELAXED) >= 64u ||
-        __atomic_fetch_add(&cont_n, 1u, __ATOMIC_RELAXED) >= 64u) return;
+    if (__atomic_fetch_add(&veh_ntcont32_n, 1u, __ATOMIC_RELAXED) >= 16u) return;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     uintptr_t eip = (uintptr_t)ctx->Eip;
     char nm[96];
@@ -2323,7 +2333,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     memcpy(&local_ctx, ctx, sizeof local_ctx);
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
-    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0, 0))
+    if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont32_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue32(&local_ctx);
     restore_context_local(&local_ctx, &local_ctx, nullptr, nullptr, ymmh, caller_gp);
 }

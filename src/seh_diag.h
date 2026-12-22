@@ -321,6 +321,7 @@ struct tt_exc_code_t { DWORD code; uint32_t unique_sites; uint64_t count, suppre
 inline thread_local tt_exc_seen_t tt_exc_seen[TT_EXC_SLOTS];   /* (zero-initialised: no TLS init guard, signal-handler safe) */
 inline thread_local tt_exc_code_t tt_exc_code[TT_EXC_CODE_SLOTS];
 inline thread_local uint8_t tt_exc_seen_n;                     /* high-water mark of occupied tt_exc_seen slots */
+inline thread_local uint8_t tt_exc_last_idx;                   /* MRU tt_exc_seen slot for O(1) burst suppression */
 inline uint64_t tt_exc_now_ns()
 {
     timespec t; clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
@@ -328,9 +329,16 @@ inline uint64_t tt_exc_now_ns()
 }
 inline tt_exc_seen_t *tt_exc_find(const EXCEPTION_RECORD *rec)
 {
+    if (tt_exc_seen_n) {
+        tt_exc_seen_t &mru = tt_exc_seen[tt_exc_last_idx];
+        if (mru.last_ns && mru.code == rec->ExceptionCode && mru.addr == rec->ExceptionAddress) return &mru;
+    }
     for (uint8_t i = 0; i < tt_exc_seen_n; i++) {
         tt_exc_seen_t &e = tt_exc_seen[i];
-        if (e.last_ns && e.code == rec->ExceptionCode && e.addr == rec->ExceptionAddress) return &e;
+        if (e.last_ns && e.code == rec->ExceptionCode && e.addr == rec->ExceptionAddress) {
+            tt_exc_last_idx = i;
+            return &e;
+        }
     }
     return nullptr;
 }
@@ -340,7 +348,7 @@ inline tt_exc_code_t *tt_exc_find_code(DWORD code)
         if (c.last_ns && c.code == code) return &c;
     return nullptr;
 }
-inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
+static __attribute__((noinline, cold)) bool tt_exc_log_this_slow(const EXCEPTION_RECORD *rec)
 {
     uint64_t now = tt_exc_now_ns();
     /* Fast path: once an ExceptionCode has hit burst-cap suppression across >= TT_EXC_CODE_SHOWN
@@ -397,8 +405,28 @@ inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
         if (e->repeats >= TT_EXC_SHOWN)
             tt_log("exception %#x at %p repeated %llu times in all\n", e->code, e->addr, (unsigned long long)e->repeats);
         *e = { rec->ExceptionCode, rec->ExceptionAddress, 0, now };
+        tt_exc_last_idx = (uint8_t)(e - tt_exc_seen);
     }
     return true;
+}
+inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
+{
+    if (__builtin_expect(tt_exc_seen_n != 0, 1)) {
+        tt_exc_seen_t &e = tt_exc_seen[tt_exc_last_idx];
+        if (__builtin_expect(e.last_ns != 0 && e.code == rec->ExceptionCode &&
+                             e.addr == rec->ExceptionAddress && e.repeats >= TT_EXC_SHOWN, 1)) {
+            uint64_t now = tt_exc_now_ns();
+            if (__builtin_expect(now - e.last_ns < TT_EXC_QUIET_NS, 1)) {
+                e.last_ns = now;
+                uint64_t n = ++e.repeats;
+                if (__builtin_expect((n & (n - 1)) != 0, 1)) return false;
+                tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n",
+                       e.code, e.addr, (unsigned long long)n);
+                return false;
+            }
+        }
+    }
+    return tt_exc_log_this_slow(rec);
 }
 /* ahead = 1: asked before tt_exc_log_this counts this exception (a fault handler's own lines) */
 inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
