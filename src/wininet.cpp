@@ -1624,7 +1624,8 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         return TRUE;
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
-    if (!ready(h.get())) return FALSE;
+    /* Win11 26100: InternetReadFile on an unsent HTTP request succeeds with 0 bytes and GLE=0. */
+    if (!h->req || !tt_http_is_started(h->req)) { tt_set_last_error(0); return TRUE; }
     if (h->async && (!n || tt_http_avail(h->req, false) >= n || tt_http_is_done(h->req))) {
         long k = tt_http_read(h->req, buf, n, false);
         if (k < 0) {

@@ -2313,6 +2313,8 @@ static void run_pool_media(uint64_t seed)
                     IMFAttributes_UnlockStore(attrs[i]);
                 } else if (sub == 2) {
                     int dst = (int)rng_u32(&rng, 3);
+                    /* Win11 mfplat IMFAttributes::CopyAllItems(self, self) deadlocks on its internal lock */
+                    if (dst == i) dst = (i + 1) % 3;
                     hr = attrs[dst] ? IMFAttributes_CopyAllItems(attrs[i], attrs[dst]) : E_POINTER;
                 } else {
                     IMFAttributes_Release(attrs[i]); attrs[i] = NULL; hr = S_OK;

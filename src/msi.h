@@ -219,6 +219,8 @@ struct Package;
 struct Database : Obj {
     ustr path;                  /* Windows path as opened */
     std::string unix_path, out_path;
+    std::string lock_in_key, lock_out_key;
+    bool lock_in_write = false;
     int mode = 0;               /* MSIDBOPEN_* */
     bool read_only = true, dirty = false, committed = false, created_new = false;
     Storage stg;
@@ -258,6 +260,7 @@ struct Database : Obj {
 
     uint32_t intern(const ustr &s);
     UINT open(const ustr &path, int mode, const ustr &out);
+    void release_locks();
     Table *table(const ustr &name);          /* loads on first use; null when it does not exist */
     /* table() builds these anew on each call (freeing the last build); system tables never enter table_order,
        a stored _Property is shadowed (and not committed) while a package is attached */

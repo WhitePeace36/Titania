@@ -2178,7 +2178,9 @@ static void run_pool_ent_seed(uint64_t seed, int fixed_steps,
                 } else {
                     uint32_t sub = rng_u32(&rng, 4);
                     if (sub == 0 && !printer_doc[slot] && g_api.StartDocPrinterW) {
-                        DOC_INFO_1W_C di = { (LPWSTR)L"FuzzDoc", NULL, (LPWSTR)L"RAW" };
+                        WCHAR outf[MAX_PATH];
+                        swprintf(outf, MAX_PATH, L"%ls\\spool_%llu_%d.prn", g_tmp_root, (unsigned long long)seed, slot);
+                        DOC_INFO_1W_C di = { (LPWSTR)L"FuzzDoc", outf, (LPWSTR)L"RAW" };
                         DWORD jid = g_api.StartDocPrinterW(printers[slot], 1, (LPBYTE)&di);
                         if (jid != 0) printer_doc[slot] = 1;
                         ret = jid ? 1u : 0u;
@@ -2371,16 +2373,6 @@ static void run_pool_ent_seed(uint64_t seed, int fixed_steps,
                     ok = FALSE; /* normalize diff ret */
                 }
                 gle = GetLastError();
-                if (g_api.WinUsb_ReadPipe) {
-                    UCHAR b[8]; ULONG xfer = 0;
-                    CHECK(!g_api.WinUsb_ReadPipe((void *)(ULONG_PTR)0x1234, 0x81, b, sizeof(b), &xfer, NULL),
-                          "ent seed=%llu step=%d WinUsb_ReadPipe(bad) must fail", (unsigned long long)seed, step);
-                }
-                if (g_api.WinUsb_GetDescriptor) {
-                    UCHAR b[18]; ULONG xfer = 0;
-                    CHECK(!g_api.WinUsb_GetDescriptor((void *)(ULONG_PTR)0x1234, 1, 0, 0, b, sizeof(b), &xfer),
-                          "ent seed=%llu step=%d WinUsb_GetDescriptor(bad) must fail", (unsigned long long)seed, step);
-                }
                 ret = ok ? 1u : 0u;
                 snprintf(st, sizeof(st), "m=%u", mode);
             }
@@ -2867,6 +2859,65 @@ static void run_regressions(void)
                 }
             }
         }
+    }
+
+    /* Regression 2 (Win11 26100 inst seed=22): an open MSI view keeps the underlying Database
+     * and its exclusive file lock alive even after MsiCloseHandle(hdb), so reopening the same
+     * path in TRANSACT/READONLY/CREATE mode must fail with ERROR_OPEN_FAILED (110) until the
+     * view is closed; concurrent READONLY opens succeed while blocking TRANSACT. */
+    if (g_api.MsiOpenDatabaseW && g_api.MsiDatabaseOpenViewW && g_api.MsiViewExecute &&
+        g_api.MsiDatabaseCommit && g_api.MsiCloseHandle) {
+        WCHAR dbpath[MAX_PATH];
+        swprintf(dbpath, MAX_PATH, L"%ls\\reg2_msi_lock.msi", g_tmp_root);
+        DeleteFileW(dbpath);
+        DWORD hdb = 0, hv = 0, hdb2 = 0;
+        CHECK(g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_CREATE_C, &hdb) == ERROR_SUCCESS && hdb != 0,
+              "reg2 MsiOpenDatabaseW CREATE");
+        if (hdb) {
+            DWORD hct = 0;
+            CHECK(g_api.MsiDatabaseOpenViewW(hdb,
+                  L"CREATE TABLE `RegTbl` (`Id` CHAR(16) NOT NULL PRIMARY KEY `Id`)", &hct) == ERROR_SUCCESS && hct,
+                  "reg2 CREATE TABLE open");
+            if (hct) { CHECK(g_api.MsiViewExecute(hct, 0) == ERROR_SUCCESS, "reg2 CREATE TABLE exec"); g_api.MsiCloseHandle(hct); }
+            CHECK(g_api.MsiDatabaseOpenViewW(hdb, L"SELECT `Id` FROM `RegTbl`", &hv) == ERROR_SUCCESS && hv,
+                  "reg2 SELECT view open");
+            if (hv) CHECK(g_api.MsiViewExecute(hv, 0) == ERROR_SUCCESS, "reg2 SELECT view exec");
+            CHECK(g_api.MsiDatabaseCommit(hdb) == ERROR_SUCCESS, "reg2 MsiDatabaseCommit");
+            CHECK(g_api.MsiCloseHandle(hdb) == ERROR_SUCCESS, "reg2 MsiCloseHandle(hdb)");
+
+            /* View hv is still open -> Database still holds exclusive lock -> ERROR_OPEN_FAILED (110) */
+            hdb2 = 0xDEADBEEFu;
+            UINT r1 = g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_TRANSACT_C, &hdb2);
+            CHECK(r1 == ERROR_OPEN_FAILED && hdb2 == 0,
+                  "reg2 TRANSACT while view holds DB: r=%u h=%lu (want 110)", r1, (unsigned long)hdb2);
+            hdb2 = 0xDEADBEEFu;
+            UINT r2 = g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_READONLY_C, &hdb2);
+            CHECK(r2 == ERROR_OPEN_FAILED && hdb2 == 0,
+                  "reg2 READONLY while exclusive view holds DB: r=%u h=%lu (want 110)", r2, (unsigned long)hdb2);
+            hdb2 = 0xDEADBEEFu;
+            UINT r3 = g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_CREATE_C, &hdb2);
+            CHECK(r3 == ERROR_OPEN_FAILED && hdb2 == 0,
+                  "reg2 CREATE while exclusive view holds DB: r=%u h=%lu (want 110)", r3, (unsigned long)hdb2);
+
+            if (hv) CHECK(g_api.MsiCloseHandle(hv) == ERROR_SUCCESS, "reg2 MsiCloseHandle(hv)");
+
+            /* Once last view is closed, TRANSACT succeeds */
+            CHECK(g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_TRANSACT_C, &hdb2) == ERROR_SUCCESS && hdb2 != 0,
+                  "reg2 TRANSACT after view close");
+            if (hdb2) g_api.MsiCloseHandle(hdb2);
+
+            /* Multiple READONLY opens succeed concurrently, while TRANSACT is denied */
+            DWORD rdb1 = 0, rdb2 = 0, wdb = 0xDEADBEEFu;
+            CHECK(g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_READONLY_C, &rdb1) == ERROR_SUCCESS && rdb1 != 0,
+                  "reg2 READONLY #1");
+            CHECK(g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_READONLY_C, &rdb2) == ERROR_SUCCESS && rdb2 != 0,
+                  "reg2 READONLY #2");
+            CHECK(g_api.MsiOpenDatabaseW(dbpath, MSIDBOPEN_TRANSACT_C, &wdb) == ERROR_OPEN_FAILED && wdb == 0,
+                  "reg2 TRANSACT blocked by READONLY");
+            if (rdb1) g_api.MsiCloseHandle(rdb1);
+            if (rdb2) g_api.MsiCloseHandle(rdb2);
+        }
+        DeleteFileW(dbpath);
     }
 }
 

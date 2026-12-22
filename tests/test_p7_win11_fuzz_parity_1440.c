@@ -61,11 +61,19 @@ static int g_fails = 0;
     } \
 } while (0)
 
+typedef HINTERNET (WINAPI *pfn_InternetOpenW)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
 typedef HINTERNET (WINAPI *pfn_InternetConnectW)(HINTERNET, LPCWSTR, WORD, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD_PTR);
+typedef HINTERNET (WINAPI *pfn_HttpOpenRequestW)(HINTERNET, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD, DWORD_PTR);
 typedef BOOL (WINAPI *pfn_HttpQueryInfoW)(HINTERNET, DWORD, LPVOID, LPDWORD, LPDWORD);
 typedef BOOL (WINAPI *pfn_HttpQueryInfoA)(HINTERNET, DWORD, LPVOID, LPDWORD, LPDWORD);
+typedef BOOL (WINAPI *pfn_InternetReadFile)(HINTERNET, LPVOID, DWORD, LPDWORD);
 typedef BOOL (WINAPI *pfn_InternetCloseHandle)(HINTERNET);
 typedef NTSTATUS (WINAPI *pfn_BCryptCreateMultiHash)(BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE *, ULONG, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+typedef UINT (WINAPI *pfn_MsiOpenDatabaseW)(LPCWSTR, LPCWSTR, DWORD *);
+typedef UINT (WINAPI *pfn_MsiDatabaseOpenViewW)(DWORD, LPCWSTR, DWORD *);
+typedef UINT (WINAPI *pfn_MsiViewExecute)(DWORD, DWORD);
+typedef UINT (WINAPI *pfn_MsiDatabaseCommit)(DWORD);
+typedef UINT (WINAPI *pfn_MsiCloseHandle)(DWORD);
 
 static void test_winhttp_parity(void)
 {
@@ -175,12 +183,15 @@ static void test_wininet_parity(void)
     CHECK(m != NULL, "LoadLibraryA(wininet.dll) failed");
     if (!m) return;
 
+    pfn_InternetOpenW pOpenW = (pfn_InternetOpenW)(void *)GetProcAddress(m, "InternetOpenW");
     pfn_InternetConnectW pConnW = (pfn_InternetConnectW)(void *)GetProcAddress(m, "InternetConnectW");
+    pfn_HttpOpenRequestW pReqW = (pfn_HttpOpenRequestW)(void *)GetProcAddress(m, "HttpOpenRequestW");
     pfn_HttpQueryInfoW pQueryW = (pfn_HttpQueryInfoW)(void *)GetProcAddress(m, "HttpQueryInfoW");
     pfn_HttpQueryInfoA pQueryA = (pfn_HttpQueryInfoA)(void *)GetProcAddress(m, "HttpQueryInfoA");
+    pfn_InternetReadFile pRead = (pfn_InternetReadFile)(void *)GetProcAddress(m, "InternetReadFile");
     pfn_InternetCloseHandle pClose = (pfn_InternetCloseHandle)(void *)GetProcAddress(m, "InternetCloseHandle");
-    CHECK(pConnW && pQueryW && pQueryA && pClose, "wininet exports missing");
-    if (!pConnW || !pQueryW || !pQueryA || !pClose) return;
+    CHECK(pOpenW && pConnW && pReqW && pQueryW && pQueryA && pRead && pClose, "wininet exports missing");
+    if (!pOpenW || !pConnW || !pReqW || !pQueryW || !pQueryA || !pRead || !pClose) return;
 
     /* Pre-init: InternetCloseHandle(NULL) -> 6, HttpQueryInfoW/A(NULL) -> 12172 */
     SetLastError(0);
@@ -230,6 +241,29 @@ static void test_wininet_parity(void)
     CHECK(!ok && gle == ERROR_INVALID_HANDLE,
           "post-Connect HttpQueryInfoA(NULL) ok=%d gle=%lu exp=6",
           (int)ok, (unsigned long)gle);
+
+    /* Unsent HTTP request: HttpQueryInfoW(STATUS_CODE|NUMBER) -> TRUE (0), InternetReadFile -> TRUE (got=0, GLE=0) */
+    HINTERNET hOpen = pOpenW(L"TitaniaParity/1.0", 1 /* DIRECT */, NULL, NULL, 0);
+    HINTERNET hConn = hOpen ? pConnW(hOpen, L"127.0.0.1", 80, NULL, NULL, 3 /* HTTP */, 0, 0) : NULL;
+    HINTERNET hReq = hConn ? pReqW(hConn, L"GET", L"/ok", NULL, NULL, NULL, 0x84000000UL, 0) : NULL;
+    CHECK(hReq != NULL, "unsent HttpOpenRequestW failed gle=%lu", (unsigned long)GetLastError());
+    if (hReq) {
+        sc = 999; len = sizeof(sc);
+        SetLastError(99);
+        ok = pQueryW(hReq, 19 | 0x20000000UL, &sc, &len, NULL);
+        gle = GetLastError();
+        CHECK(ok && sc == 0 && gle == 0, "unsent HttpQueryInfoW ok=%d sc=%lu gle=%lu", (int)ok, (unsigned long)sc, (unsigned long)gle);
+
+        char rbuf[32];
+        DWORD got = 123;
+        SetLastError(99);
+        ok = pRead(hReq, rbuf, sizeof(rbuf), &got);
+        gle = GetLastError();
+        CHECK(ok && got == 0 && gle == 0, "unsent InternetReadFile ok=%d got=%lu gle=%lu", (int)ok, (unsigned long)got, (unsigned long)gle);
+        pClose(hReq);
+    }
+    if (hConn) pClose(hConn);
+    if (hOpen) pClose(hOpen);
 }
 
 static void test_comctl32_gle_parity(void)
@@ -317,12 +351,57 @@ static void test_bcrypt_parity(void)
     }
 }
 
+static void test_msi_open_sharing_parity(void)
+{
+    HMODULE m = LoadLibraryA("msi.dll");
+    CHECK(m != NULL, "LoadLibraryA(msi.dll) failed");
+    if (!m) return;
+    pfn_MsiOpenDatabaseW pOpen = (pfn_MsiOpenDatabaseW)(void *)GetProcAddress(m, "MsiOpenDatabaseW");
+    pfn_MsiDatabaseOpenViewW pView = (pfn_MsiDatabaseOpenViewW)(void *)GetProcAddress(m, "MsiDatabaseOpenViewW");
+    pfn_MsiViewExecute pExec = (pfn_MsiViewExecute)(void *)GetProcAddress(m, "MsiViewExecute");
+    pfn_MsiDatabaseCommit pCommit = (pfn_MsiDatabaseCommit)(void *)GetProcAddress(m, "MsiDatabaseCommit");
+    pfn_MsiCloseHandle pClose = (pfn_MsiCloseHandle)(void *)GetProcAddress(m, "MsiCloseHandle");
+    CHECK(pOpen && pView && pExec && pCommit && pClose, "msi exports missing");
+    if (!pOpen || !pView || !pExec || !pCommit || !pClose) return;
+
+    WCHAR tmp[MAX_PATH], dbp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    wsprintfW(dbp, L"%lsmsi_parity_1440_%lu.msi", tmp, (unsigned long)GetCurrentProcessId());
+    DeleteFileW(dbp);
+
+    DWORD hdb = 0, hv = 0, hdb2 = 0;
+    CHECK(pOpen(dbp, (LPCWSTR)(ULONG_PTR)3 /* CREATE */, &hdb) == ERROR_SUCCESS && hdb != 0,
+          "MsiOpenDatabaseW CREATE failed");
+    if (hdb) {
+        DWORD hct = 0;
+        CHECK(pView(hdb, L"CREATE TABLE `T` (`K` CHAR(16) NOT NULL PRIMARY KEY `K`)", &hct) == ERROR_SUCCESS && hct,
+              "CREATE TABLE open failed");
+        if (hct) { CHECK(pExec(hct, 0) == ERROR_SUCCESS, "CREATE TABLE exec failed"); pClose(hct); }
+        CHECK(pView(hdb, L"SELECT `K` FROM `T`", &hv) == ERROR_SUCCESS && hv, "SELECT open failed");
+        if (hv) CHECK(pExec(hv, 0) == ERROR_SUCCESS, "SELECT exec failed");
+        CHECK(pCommit(hdb) == ERROR_SUCCESS, "MsiDatabaseCommit failed");
+        CHECK(pClose(hdb) == ERROR_SUCCESS, "MsiCloseHandle(hdb) failed");
+
+        hdb2 = 0x1234;
+        UINT r = pOpen(dbp, (LPCWSTR)(ULONG_PTR)1 /* TRANSACT */, &hdb2);
+        CHECK(r == ERROR_OPEN_FAILED && hdb2 == 0,
+              "MsiOpenDatabaseW(TRANSACT) while view open: r=%u h=%lu (want 110)", r, (unsigned long)hdb2);
+
+        if (hv) pClose(hv);
+        CHECK(pOpen(dbp, (LPCWSTR)(ULONG_PTR)1 /* TRANSACT */, &hdb2) == ERROR_SUCCESS && hdb2 != 0,
+              "MsiOpenDatabaseW(TRANSACT) after view close failed");
+        if (hdb2) pClose(hdb2);
+    }
+    DeleteFileW(dbp);
+}
+
 int main(void)
 {
     test_winhttp_parity();
     test_wininet_parity();
     test_comctl32_gle_parity();
     test_bcrypt_parity();
+    test_msi_open_sharing_parity();
 
     if (g_fails) {
         fprintf(stderr, "TEST_P7_WIN11_FUZZ_PARITY_1440 FAILED (%d failures)\n", g_fails);

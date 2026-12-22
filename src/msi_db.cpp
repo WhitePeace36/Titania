@@ -624,6 +624,66 @@ bool string_pool_decode(const std::vector<uint8_t> &pool, const std::vector<uint
     return true;
 }
 
+namespace {
+pthread_mutex_t g_db_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+struct DbLockCounts { int readers = 0; int writers = 0; };
+std::unordered_map<std::string, DbLockCounts> g_db_locks;
+
+std::string canonical_db_key(const std::string &unix_path)
+{
+    char resolved[PATH_MAX];
+    if (realpath(unix_path.c_str(), resolved)) return resolved;
+    size_t slash = unix_path.rfind('/');
+    if (slash != std::string::npos) {
+        std::string dir = slash == 0 ? "/" : unix_path.substr(0, slash);
+        std::string base = unix_path.substr(slash + 1);
+        if (realpath(dir.c_str(), resolved)) {
+            std::string res = resolved;
+            if (!res.empty() && res.back() != '/') res += '/';
+            return res + base;
+        }
+    }
+    return unix_path;
+}
+
+bool db_lock_acquire(const std::string &key, bool write)
+{
+    tt::ScopedLock lk(g_db_lock_mu);
+    DbLockCounts &c = g_db_locks[key];
+    if (write) {
+        if (c.readers > 0 || c.writers > 0) return false;
+        c.writers++;
+        return true;
+    }
+    if (c.writers > 0) return false;
+    c.readers++;
+    return true;
+}
+
+void db_lock_release(const std::string &key, bool write)
+{
+    tt::ScopedLock lk(g_db_lock_mu);
+    auto it = g_db_locks.find(key);
+    if (it == g_db_locks.end()) return;
+    if (write) { if (it->second.writers > 0) it->second.writers--; }
+    else { if (it->second.readers > 0) it->second.readers--; }
+    if (it->second.readers == 0 && it->second.writers == 0) g_db_locks.erase(it);
+}
+}   /* namespace */
+
+void Database::release_locks()
+{
+    if (!lock_out_key.empty()) {
+        db_lock_release(lock_out_key, true);
+        lock_out_key.clear();
+    }
+    if (!lock_in_key.empty()) {
+        db_lock_release(lock_in_key, lock_in_write);
+        lock_in_key.clear();
+        lock_in_write = false;
+    }
+}
+
 Database::~Database()
 {
     /* MSIDBOPEN_DIRECT / CREATEDIRECT write through on Windows unless attached to a package (#hdb) */
@@ -632,6 +692,7 @@ Database::~Database()
         const std::string &dest = out_path.empty() ? unix_path : out_path;
         if (!dest.empty()) unlink(dest.c_str());
     }
+    release_locks();
 }
 
 uint32_t Database::intern(const ustr &s)
@@ -648,6 +709,7 @@ uint32_t Database::intern(const ustr &s)
 
 UINT Database::open(const ustr &wpath, int m, const ustr &out)
 {
+    release_locks();
     path = wpath;
     mode = m;
     char *u = tt_win_to_unix(u8(wpath).c_str());
@@ -656,6 +718,20 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
     free(u);
     if (!out.empty()) { char *o = tt_win_to_unix(u8(out).c_str()); if (o) { out_path = o; free(o); } }
     read_only = m == 0;
+    /* Win11 StgOpenStorage/StgCreateDocfile sharing: READONLY (and copy-on-save source) takes
+     * STGM_SHARE_DENY_WRITE; TRANSACT/DIRECT/CREATE/CREATEDIRECT (and persist output) takes
+     * STGM_SHARE_EXCLUSIVE, held until the Database object (including open views) is destroyed. */
+    struct LockGuard { Database *d; bool ok = false; ~LockGuard() { if (!ok) d->release_locks(); } } lg{ this };
+    bool in_write = (m != 0 && out_path.empty());
+    std::string ik = canonical_db_key(unix_path);
+    if (!db_lock_acquire(ik, in_write)) return E_OPEN_FAILED;
+    lock_in_key = std::move(ik);
+    lock_in_write = in_write;
+    if (!out_path.empty()) {
+        std::string ok = canonical_db_key(out_path);
+        if (!db_lock_acquire(ok, true)) return E_OPEN_FAILED;
+        lock_out_key = std::move(ok);
+    }
     if (m == 3 || m == 4) {   /* MSIDBOPEN_CREATE / CREATEDIRECT */
         codepage = 0;
         strings.assign(5, ustr());   /* 0: header; 1..4: reserved bootstrap slots (Win11 _StringPool layout) */
@@ -671,6 +747,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
             close(fd);
             created_new = true;
         }
+        lg.ok = true;
         return ERROR_SUCCESS;
     }
     if (!stg.open(unix_path.c_str())) {
@@ -739,6 +816,7 @@ UINT Database::open(const ustr &wpath, int m, const ustr &out)
         std::vector<uint8_t> d;
         if (stg.read_stream(si->second, d)) suminfo->load(d);
     }
+    lg.ok = true;
     return ERROR_SUCCESS;
 }
 
