@@ -50,6 +50,7 @@
 #include <memory>
 #include <pthread.h>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
@@ -2284,7 +2285,7 @@ static bool parse_driver_reg_path(const std::u16string &s, std::u16string &subke
         *st_out = ST_OBJECT_TYPE_MISMATCH;
         return false;
     }
-    static const std::u16string kPrefix = u"\\registry\\machine\\";
+    static constexpr std::u16string_view kPrefix = u"\\registry\\machine\\";
     if (low.size() <= kPrefix.size() || low.compare(0, kPrefix.size(), kPrefix) != 0) {
         *st_out = ST_OBJECT_NAME_NOT_FOUND;
         return false;

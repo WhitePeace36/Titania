@@ -11,16 +11,18 @@ static inline std::string tt_driver_basename(const std::string &image_path, cons
 {
     size_t a = 0, b = image_path.size();
     while (a < b && (image_path[a] == ' ' || image_path[a] == '\t' || image_path[a] == '"')) a++;
-    while (b > a && (image_path[b - 1] == ' ' || image_path[b - 1] == '\t' || image_path[b - 1] == '"')) b--;
+    while (b > a && (image_path[b - 1] == ' ' || image_path[b - 1] == '\t' || image_path[b - 1] == '"' ||
+                     image_path[b - 1] == '\\' || image_path[b - 1] == '/')) b--;
     std::string s = image_path.substr(a, b - a);
     size_t sep = s.find_last_of("\\/");
     if (sep != std::string::npos) s = s.substr(sep + 1);
     while (!s.empty() && (s.back() == '.' || s.back() == ' ')) s.pop_back();
     if (!s.empty()) return s;
-    if (!service_name.empty()) {
-        size_t dot = service_name.find_last_of('.');
-        if (dot != std::string::npos) return service_name;
-        return service_name + ".sys";
+    std::string fb = service_name;
+    while (!fb.empty() && (fb.back() == '.' || fb.back() == ' ')) fb.pop_back();
+    if (!fb.empty()) {
+        if (fb.find_last_of('.') != std::string::npos) return fb;
+        return fb + ".sys";
     }
     return "unknown.sys";
 }

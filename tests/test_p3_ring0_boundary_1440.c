@@ -168,15 +168,17 @@ static int count_substr(const char *hay, const char *needle)
 
 static void run_driver_child_tests(void)
 {
-    WCHAR tmp[MAX_PATH], drv_scm[MAX_PATH], drv_nt[MAX_PATH], drv_miss[MAX_PATH], drv_bad[MAX_PATH];
+    WCHAR tmp[MAX_PATH], drv_scm[MAX_PATH], drv_nt[MAX_PATH], drv_slash[MAX_PATH], drv_miss[MAX_PATH], drv_bad[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
     swprintf(drv_scm, MAX_PATH, L"%lsfake_ring0_test.sys", tmp);
     swprintf(drv_nt, MAX_PATH, L"%lsfake_ntload_test.sys", tmp);
+    swprintf(drv_slash, MAX_PATH, L"%lsfake_trailing_slash.sys", tmp);
     swprintf(drv_miss, MAX_PATH, L"%lsfake_missing_test.sys", tmp);
     swprintf(drv_bad, MAX_PATH, L"%lsfake_badpe_test.sys", tmp);
     DeleteFileW(drv_miss);
     CHECK(write_minimal_pe64(drv_scm), "write fake_ring0_test.sys");
     CHECK(write_minimal_pe64(drv_nt), "write fake_ntload_test.sys");
+    CHECK(write_minimal_pe64(drv_slash), "write fake_trailing_slash.sys");
     CHECK(write_raw_file(drv_bad, "not-a-pe", 8), "write fake_badpe_test.sys");
 
     /* 1. SCM third-party kernel driver lifecycle */
@@ -305,6 +307,13 @@ static void run_driver_child_tests(void)
             CHECK(st1 == STATUS_DRIVER_BLOCKED, "NtLoadDriver valid .sys #1 got 0x%08lx", (unsigned long)st1);
             CHECK(st2 == STATUS_DRIVER_BLOCKED, "ZwLoadDriver valid .sys #2 got 0x%08lx", (unsigned long)st2);
 
+            /* Trailing backslash in ImagePath -> still logs .sys basename, not <service_name>.sys */
+            swprintf(img_nt, MAX_PATH + 16, L"\\??\\%ls\\", drv_slash);
+            CHECK(RegSetValueExW(hk, L"ImagePath", 0, REG_EXPAND_SZ, (const BYTE *)img_nt,
+                                 (DWORD)((wcslen(img_nt) + 1) * sizeof(WCHAR))) == 0, "set trailing-slash ImagePath");
+            NTSTATUS st_sl = pNtLoadDriver(&svc_us);
+            CHECK(st_sl == STATUS_DRIVER_BLOCKED, "NtLoadDriver trailing-slash .sys got 0x%08lx", (unsigned long)st_sl);
+
             /* NtUnloadDriver on never-loaded third-party driver -> STATUS_OBJECT_NAME_NOT_FOUND */
             NTSTATUS ust = pNtUnloadDriver(&svc_us);
             CHECK(ust == STATUS_OBJECT_NAME_NOT_FOUND, "NtUnloadDriver unloaded drv got 0x%08lx", (unsigned long)ust);
@@ -335,6 +344,7 @@ static void run_driver_child_tests(void)
 
     DeleteFileW(drv_scm);
     DeleteFileW(drv_nt);
+    DeleteFileW(drv_slash);
     DeleteFileW(drv_bad);
 }
 
@@ -589,10 +599,14 @@ static void run_parent_with_captured_stderr(void)
     /* Verify exact deduplicated diagnostic lines */
     int c_scm = count_substr(logbuf, "unsupported kernel driver requested: fake_ring0_test.sys");
     int c_nt  = count_substr(logbuf, "unsupported kernel driver requested: fake_ntload_test.sys");
+    int c_sl  = count_substr(logbuf, "unsupported kernel driver requested: fake_trailing_slash.sys");
+    int c_fb  = count_substr(logbuf, "unsupported kernel driver requested: TitaniaNtDrv_1440.sys");
     int c_miss = count_substr(logbuf, "unsupported kernel driver requested: fake_missing_test.sys");
     int c_afd  = count_substr(logbuf, "unsupported kernel driver requested: afd.sys");
     CHECK(c_scm == 1, "expected 1 SCM diagnostic for fake_ring0_test.sys, got %d (log: %s)", c_scm, logbuf);
     CHECK(c_nt == 1, "expected 1 NtLoadDriver diagnostic for fake_ntload_test.sys, got %d (log: %s)", c_nt, logbuf);
+    CHECK(c_sl == 1, "expected 1 trailing-slash diagnostic for fake_trailing_slash.sys, got %d (log: %s)", c_sl, logbuf);
+    CHECK(c_fb == 0, "trailing-slash ImagePath fell back to service name (count=%d)", c_fb);
     CHECK(c_miss == 0, "unexpected diagnostic for missing driver (count=%d)", c_miss);
     CHECK(c_afd == 0, "unexpected diagnostic for built-in AFD driver (count=%d)", c_afd);
 }
