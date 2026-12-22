@@ -18,9 +18,18 @@
  *   4. BCrypt: BCryptCreateHash / BCryptCreateMultiHash on a non-hash algorithm
  *      handle (AES) returns STATUS_NOT_SUPPORTED (0xC00000BB), matching
  *      BCryptGenerateSymmetricKey on a hash algorithm handle.
+ *   5. MSI: MsiOpenDatabaseW / MsiGetSummaryInformationW sharing locks.
+ *   6. Prntvpt: PTOpenProvider / PTOpenProviderEx check printer existence BEFORE
+ *      schema version > 1 (nonexistent/empty printer returns 0x80070709 even
+ *      when version == 2; valid printer with version == 2 returns 0x80040001).
+ *   7. Cabinet FCI: FCICreate opens its scratch temp file via pfnfcigtf +
+ *      pfnopen (failing with FCIERR_TEMP_FILE if either fails), and FCIDestroy
+ *      closes + deletes the temp file.
+ *   8. Trayicon: Shell_NotifyIconW parameter/window validation and lifecycle.
  */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #include <commctrl.h>
 #include <bcrypt.h>
@@ -76,6 +85,46 @@ typedef UINT (WINAPI *pfn_MsiDatabaseCommit)(DWORD);
 typedef UINT (WINAPI *pfn_MsiGetSummaryInformationW)(DWORD, LPCWSTR, UINT, DWORD *);
 typedef UINT (WINAPI *pfn_MsiCloseHandle)(DWORD);
 typedef HRESULT (WINAPI *pfn_StgCreateDocfile)(LPCWSTR, DWORD, DWORD, void **);
+typedef HRESULT (WINAPI *pfn_PTOpenProvider)(PCWSTR, DWORD, HANDLE *);
+typedef HRESULT (WINAPI *pfn_PTOpenProviderEx)(PCWSTR, DWORD, DWORD, HANDLE *, DWORD *);
+typedef HRESULT (WINAPI *pfn_PTCloseProvider)(HANDLE);
+typedef BOOL (WINAPI *pfn_GetDefaultPrinterW)(LPWSTR, LPDWORD);
+typedef BOOL (WINAPI *pfn_Shell_NotifyIconW)(DWORD, const void *);
+
+typedef struct { int oper; int type; BOOL error; } FCI_ERF_;
+#ifndef _WIN64
+#pragma pack(push, 4)
+#endif
+typedef struct {
+    ULONG  cb;
+    ULONG  cbFolderThresh;
+    UINT   cbReserveCFHeader;
+    UINT   cbReserveCFFolder;
+    UINT   cbReserveCFData;
+    int    iCab;
+    int    iDisk;
+    int    fFailOnIncompressible;
+    USHORT setID;
+    char   szDisk[256];
+    char   szCab[256];
+    char   szCabPath[256];
+} FCI_CCAB_;
+#ifndef _WIN64
+#pragma pack(pop)
+#endif
+typedef void *(__cdecl *pfn_fci_alloc)(ULONG);
+typedef void  (__cdecl *pfn_fci_free)(void *);
+typedef int   (__cdecl *pfn_fci_fp)(FCI_CCAB_ *, char *, LONG, BOOL, void *);
+typedef INT_PTR (__cdecl *pfn_fci_open)(char *, int, int, int *, void *);
+typedef UINT  (__cdecl *pfn_fci_rw)(INT_PTR, void *, UINT, int *, void *);
+typedef int   (__cdecl *pfn_fci_close)(INT_PTR, int *, void *);
+typedef LONG  (__cdecl *pfn_fci_seek)(INT_PTR, LONG, int, int *, void *);
+typedef int   (__cdecl *pfn_fci_del)(char *, int *, void *);
+typedef BOOL  (__cdecl *pfn_fci_tmp)(char *, int, void *);
+typedef void *(__cdecl *pfn_FCICreate)(FCI_ERF_ *, pfn_fci_fp, pfn_fci_alloc, pfn_fci_free,
+                                       pfn_fci_open, pfn_fci_rw, pfn_fci_rw, pfn_fci_close,
+                                       pfn_fci_seek, pfn_fci_del, pfn_fci_tmp, FCI_CCAB_ *, void *);
+typedef BOOL  (__cdecl *pfn_FCIDestroy)(void *);
 
 static void test_winhttp_parity(void)
 {
@@ -483,6 +532,249 @@ static void test_msi_open_sharing_parity(void)
     }
 }
 
+static void test_prntvpt_parity(void)
+{
+    HMODULE m = LoadLibraryA("prntvpt.dll");
+    CHECK(m != NULL, "LoadLibraryA(prntvpt.dll) failed");
+    if (!m) return;
+
+    pfn_PTOpenProvider pOpen = (pfn_PTOpenProvider)(void *)GetProcAddress(m, "PTOpenProvider");
+    pfn_PTOpenProviderEx pOpenEx = (pfn_PTOpenProviderEx)(void *)GetProcAddress(m, "PTOpenProviderEx");
+    pfn_PTCloseProvider pClose = (pfn_PTCloseProvider)(void *)GetProcAddress(m, "PTCloseProvider");
+    CHECK(pOpen && pOpenEx && pClose, "prntvpt exports missing");
+    if (!pOpen || !pOpenEx || !pClose) return;
+
+    const HRESULT HR_INVALID_PRINTER = (HRESULT)0x80070709L;
+    const HRESULT HR_VER_UNSUP = (HRESULT)0x80040001L;
+
+    /* NULL printer or version == 0 -> E_INVALIDARG */
+    HANDLE hp = (HANDLE)(ULONG_PTR)0x1;
+    CHECK(pOpen(NULL, 1, &hp) == E_INVALIDARG, "PTOpenProvider(NULL, 1)");
+    CHECK(pOpen(NULL, 2, &hp) == E_INVALIDARG, "PTOpenProvider(NULL, 2)");
+    CHECK(pOpen(L"__nonexistent_printer_1440__", 0, &hp) == E_INVALIDARG, "PTOpenProvider(bad, 0)");
+    CHECK(pOpen(L"", 0, &hp) == E_INVALIDARG, "PTOpenProvider(empty, 0)");
+
+    /* Win11: nonexistent/empty printer returns 0x80070709 BEFORE schema version > 1 check */
+    hp = (HANDLE)(ULONG_PTR)0x1;
+    HRESULT hr = pOpen(L"__nonexistent_printer_1440__", 1, &hp);
+    CHECK(hr == HR_INVALID_PRINTER && hp == NULL,
+          "PTOpenProvider(bad, 1) hr=0x%08lx hp=%p", (unsigned long)hr, (void *)hp);
+
+    hp = (HANDLE)(ULONG_PTR)0x1;
+    hr = pOpen(L"__nonexistent_printer_1440__", 2, &hp);
+    CHECK(hr == HR_INVALID_PRINTER && hp == NULL,
+          "PTOpenProvider(bad, 2) hr=0x%08lx hp=%p (want 0x80070709)", (unsigned long)hr, (void *)hp);
+
+    hp = (HANDLE)(ULONG_PTR)0x1;
+    hr = pOpen(L"", 2, &hp);
+    CHECK(hr == HR_INVALID_PRINTER && hp == NULL,
+          "PTOpenProvider(empty, 2) hr=0x%08lx hp=%p (want 0x80070709)", (unsigned long)hr, (void *)hp);
+
+    DWORD used = 99;
+    hp = (HANDLE)(ULONG_PTR)0x1;
+    hr = pOpenEx(L"__nonexistent_printer_1440__", 2, 1, &hp, &used);
+    CHECK(hr == HR_INVALID_PRINTER && hp == NULL && used == 0,
+          "PTOpenProviderEx(bad, 2, 1) hr=0x%08lx hp=%p used=%lu", (unsigned long)hr, (void *)hp, (unsigned long)used);
+
+    /* Valid printer: version 1 -> S_OK, version 2 on PTOpenProvider -> 0x80040001, PTOpenProviderEx -> S_OK (used=1) */
+    HMODULE mw = LoadLibraryA("winspool.drv");
+    pfn_GetDefaultPrinterW pDef = mw ? (pfn_GetDefaultPrinterW)(void *)GetProcAddress(mw, "GetDefaultPrinterW") : NULL;
+    WCHAR def_name[256] = { 0 };
+    DWORD def_len = 256;
+    if (pDef && pDef(def_name, &def_len) && def_name[0]) {
+        hp = NULL;
+        hr = pOpen(def_name, 1, &hp);
+        CHECK(hr == S_OK && hp != NULL, "PTOpenProvider(def, 1) hr=0x%08lx", (unsigned long)hr);
+        if (hp) CHECK(pClose(hp) == S_OK, "PTCloseProvider(def, 1)");
+
+        hp = (HANDLE)(ULONG_PTR)0x1;
+        hr = pOpen(def_name, 2, &hp);
+        CHECK(hr == HR_VER_UNSUP && hp == NULL,
+              "PTOpenProvider(def, 2) hr=0x%08lx (want 0x80040001)", (unsigned long)hr);
+
+        hp = NULL; used = 0;
+        hr = pOpenEx(def_name, 2, 2, &hp, &used);
+        CHECK(hr == S_OK && hp != NULL && used == 1,
+              "PTOpenProviderEx(def, 2, 2) hr=0x%08lx used=%lu", (unsigned long)hr, (unsigned long)used);
+        if (hp) CHECK(pClose(hp) == S_OK, "PTCloseProvider(defEx)");
+    }
+}
+
+typedef struct {
+    char tmp_dir[MAX_PATH];
+    char last_tmp[MAX_PATH];
+    int  seq;
+    int  tmp_calls;
+    int  open_calls;
+    int  close_calls;
+    int  del_calls;
+    int  fail_tmp;
+    int  fail_open;
+} fci_parity_ctx_t;
+
+static void *__cdecl fci_p_alloc(ULONG cb) { return HeapAlloc(GetProcessHeap(), 0, cb ? cb : 1); }
+static void  __cdecl fci_p_free(void *p)   { HeapFree(GetProcessHeap(), 0, p); }
+static int   __cdecl fci_p_fp(FCI_CCAB_ *c, char *f, LONG cb, BOOL cont, void *pv)
+{ (void)c; (void)f; (void)cb; (void)cont; (void)pv; return 0; }
+static INT_PTR __cdecl fci_p_open(char *p, int f, int m, int *e, void *pv)
+{
+    (void)m;
+    fci_parity_ctx_t *ctx = (fci_parity_ctx_t *)pv;
+    if (ctx) ctx->open_calls++;
+    if (ctx && ctx->fail_open) { if (e) *e = 13 /* EACCES */; return -1; }
+    DWORD disp = (f & 0x0100) ? ((f & 0x0400) ? CREATE_NEW : ((f & 0x0200) ? CREATE_ALWAYS : OPEN_ALWAYS)) : OPEN_EXISTING;
+    HANDLE h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { if (e) *e = (int)GetLastError(); return -1; }
+    return (INT_PTR)h;
+}
+static UINT __cdecl fci_p_read(INT_PTR h, void *b, UINT c, int *e, void *pv)
+{
+    (void)pv; DWORD got = 0;
+    if (!ReadFile((HANDLE)h, b, c, &got, NULL)) { if (e) *e = (int)GetLastError(); return (UINT)-1; }
+    return got;
+}
+static UINT __cdecl fci_p_write(INT_PTR h, void *b, UINT c, int *e, void *pv)
+{
+    (void)pv; DWORD put = 0;
+    if (!WriteFile((HANDLE)h, b, c, &put, NULL)) { if (e) *e = (int)GetLastError(); return (UINT)-1; }
+    return put;
+}
+static int __cdecl fci_p_close(INT_PTR h, int *e, void *pv)
+{
+    fci_parity_ctx_t *ctx = (fci_parity_ctx_t *)pv;
+    if (ctx) ctx->close_calls++;
+    if (!CloseHandle((HANDLE)h)) { if (e) *e = (int)GetLastError(); return -1; }
+    return 0;
+}
+static LONG __cdecl fci_p_seek(INT_PTR h, LONG d, int o, int *e, void *pv)
+{
+    (void)pv;
+    DWORD r = SetFilePointer((HANDLE)h, d, NULL, (DWORD)o);
+    if (r == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR) { if (e) *e = (int)GetLastError(); return -1; }
+    return (LONG)r;
+}
+static int __cdecl fci_p_del(char *p, int *e, void *pv)
+{
+    fci_parity_ctx_t *ctx = (fci_parity_ctx_t *)pv;
+    if (ctx) ctx->del_calls++;
+    if (!DeleteFileA(p)) { if (e) *e = (int)GetLastError(); return -1; }
+    return 0;
+}
+static BOOL __cdecl fci_p_tmp(char *buf, int cb, void *pv)
+{
+    fci_parity_ctx_t *ctx = (fci_parity_ctx_t *)pv;
+    if (ctx) ctx->tmp_calls++;
+    if (!ctx || ctx->fail_tmp || !buf || cb < 16) return FALSE;
+    int n = snprintf(buf, (size_t)cb, "%sfci_par_%lu_%d.tmp", ctx->tmp_dir, (unsigned long)GetCurrentProcessId(), ++ctx->seq);
+    if (n <= 0 || n >= cb) return FALSE;
+    snprintf(ctx->last_tmp, sizeof(ctx->last_tmp), "%s", buf);
+    return TRUE;
+}
+
+static void test_cabinet_fci_parity(void)
+{
+    HMODULE m = LoadLibraryA("cabinet.dll");
+    CHECK(m != NULL, "LoadLibraryA(cabinet.dll) failed");
+    if (!m) return;
+    pfn_FCICreate pCreate = (pfn_FCICreate)(void *)GetProcAddress(m, "FCICreate");
+    pfn_FCIDestroy pDestroy = (pfn_FCIDestroy)(void *)GetProcAddress(m, "FCIDestroy");
+    CHECK(pCreate && pDestroy, "cabinet FCI exports missing");
+    if (!pCreate || !pDestroy) return;
+
+    fci_parity_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    GetTempPathA(sizeof(ctx.tmp_dir), ctx.tmp_dir);
+
+    FCI_CCAB_ ccab;
+    memset(&ccab, 0, sizeof(ccab));
+    ccab.cb = 0x100000u;
+    ccab.cbFolderThresh = 0x100000u;
+    snprintf(ccab.szCab, sizeof(ccab.szCab), "parity.cab");
+    snprintf(ccab.szCabPath, sizeof(ccab.szCabPath), "%s", ctx.tmp_dir);
+
+    /* 1. Failing pfnfcigtf -> NULL + FCIERR_TEMP_FILE (4) */
+    FCI_ERF_ erf = { 0, 0, FALSE };
+    ctx.fail_tmp = 1;
+    void *hf = pCreate(&erf, fci_p_fp, fci_p_alloc, fci_p_free, fci_p_open, fci_p_read, fci_p_write,
+                       fci_p_close, fci_p_seek, fci_p_del, fci_p_tmp, &ccab, &ctx);
+    CHECK(hf == NULL && erf.error && erf.oper == 4,
+          "FCICreate(fail_tmp) hf=%p err=%d oper=%d", hf, (int)erf.error, erf.oper);
+    if (hf) pDestroy(hf);
+
+    /* 2. Failing pfnopen -> NULL + FCIERR_TEMP_FILE (4) + erf.type == io_err (13) */
+    memset(&erf, 0, sizeof(erf));
+    ctx.fail_tmp = 0;
+    ctx.fail_open = 1;
+    hf = pCreate(&erf, fci_p_fp, fci_p_alloc, fci_p_free, fci_p_open, fci_p_read, fci_p_write,
+                 fci_p_close, fci_p_seek, fci_p_del, fci_p_tmp, &ccab, &ctx);
+    CHECK(hf == NULL && erf.error && erf.oper == 4 && erf.type == 13,
+          "FCICreate(fail_open) hf=%p err=%d oper=%d type=%d", hf, (int)erf.error, erf.oper, erf.type);
+    if (hf) pDestroy(hf);
+
+    /* 3. Valid callbacks -> succeeds, opens temp file, FCIDestroy closes + deletes it */
+    memset(&erf, 0, sizeof(erf));
+    ctx.fail_open = 0;
+    ctx.tmp_calls = ctx.open_calls = ctx.close_calls = ctx.del_calls = 0;
+    hf = pCreate(&erf, fci_p_fp, fci_p_alloc, fci_p_free, fci_p_open, fci_p_read, fci_p_write,
+                 fci_p_close, fci_p_seek, fci_p_del, fci_p_tmp, &ccab, &ctx);
+    CHECK(hf != NULL && !erf.error && ctx.tmp_calls >= 1 && ctx.open_calls >= 1,
+          "FCICreate(valid) hf=%p err=%d tmp=%d open=%d", hf, (int)erf.error, ctx.tmp_calls, ctx.open_calls);
+    if (hf) {
+        CHECK(pDestroy(hf), "FCIDestroy(valid) failed");
+        CHECK(ctx.close_calls >= 1 && ctx.del_calls >= 1,
+              "FCIDestroy cleanup close=%d del=%d", ctx.close_calls, ctx.del_calls);
+        CHECK(GetFileAttributesA(ctx.last_tmp) == INVALID_FILE_ATTRIBUTES,
+              "FCIDestroy leaked temp file %s", ctx.last_tmp);
+    }
+}
+
+static void test_trayicon_parity(void)
+{
+    HMODULE m = LoadLibraryA("shell32.dll");
+    pfn_Shell_NotifyIconW pNotify = m ? (pfn_Shell_NotifyIconW)(void *)GetProcAddress(m, "Shell_NotifyIconW") : NULL;
+    CHECK(pNotify != NULL, "Shell_NotifyIconW export missing");
+    if (!pNotify) return;
+
+    NOTIFYICONDATAW d;
+    memset(&d, 0, sizeof(d));
+    d.cbSize = sizeof(d);
+    d.hWnd = (HWND)(ULONG_PTR)0x1234560; /* nonexistent window */
+    d.uID = 1440;
+    d.uFlags = NIF_TIP;
+    lstrcpyW(d.szTip, L"bad");
+
+    CHECK(!pNotify(NIM_ADD, NULL), "Shell_NotifyIconW(NIM_ADD, NULL) must fail");
+    CHECK(!pNotify(NIM_ADD, &d), "Shell_NotifyIconW(NIM_ADD, bogus hwnd) must fail");
+    d.cbSize = 0;
+    CHECK(!pNotify(NIM_ADD, &d), "Shell_NotifyIconW(NIM_ADD, cbSize=0) must fail");
+
+    HWND hw = CreateWindowExW(0, L"STATIC", L"TrayParity", WS_POPUP,
+                              0, 0, 16, 16, NULL, NULL, GetModuleHandleW(NULL), NULL);
+    CHECK(hw != NULL, "CreateWindowExW TrayParity failed");
+    if (hw) {
+        memset(&d, 0, sizeof(d));
+        d.cbSize = sizeof(d);
+        d.hWnd = hw;
+        d.uID = 1440;
+        d.uFlags = NIF_TIP;
+        lstrcpyW(d.szTip, L"parity");
+        /* With a tray watcher (Win11 Explorer / StatusNotifierWatcher): ADD/MODIFY/DELETE succeed.
+         * Headless without a watcher: NIM_ADD honestly returns FALSE (matching Windows without Explorer). */
+        if (pNotify(NIM_ADD, &d)) {
+            CHECK(!pNotify(NIM_ADD, &d), "duplicate NIM_ADD must fail");
+            lstrcpyW(d.szTip, L"parity2");
+            CHECK(pNotify(NIM_MODIFY, &d), "NIM_MODIFY after NIM_ADD must succeed");
+            CHECK(pNotify(NIM_DELETE, &d), "NIM_DELETE after NIM_ADD must succeed");
+            CHECK(!pNotify(NIM_DELETE, &d), "duplicate NIM_DELETE must fail");
+        } else {
+            CHECK(!pNotify(NIM_MODIFY, &d), "NIM_MODIFY without icon must fail");
+            CHECK(!pNotify(NIM_DELETE, &d), "NIM_DELETE without icon must fail");
+        }
+        DestroyWindow(hw);
+    }
+}
+
 int main(void)
 {
     test_winhttp_parity();
@@ -490,6 +782,9 @@ int main(void)
     test_comctl32_gle_parity();
     test_bcrypt_parity();
     test_msi_open_sharing_parity();
+    test_prntvpt_parity();
+    test_cabinet_fci_parity();
+    test_trayicon_parity();
 
     if (g_fails) {
         fprintf(stderr, "TEST_P7_WIN11_FUZZ_PARITY_1440 FAILED (%d failures)\n", g_fails);

@@ -8574,6 +8574,9 @@ src/wininet.cpp                ^test_p7_win11_fuzz_parity_1440\b
 src/comctl32.cpp               ^test_p7_win11_fuzz_parity_1440\b
 src/crypto.cpp                 ^test_p7_win11_fuzz_parity_1440\b
 src/crypto_cng.inc             ^test_p7_win11_fuzz_parity_1440\b
+src/prntvpt.cpp                ^test_p7_win11_fuzz_parity_1440\b
+src/cabinet.cpp                ^test_p7_win11_fuzz_parity_1440\b
+src/trayicon.cpp               ^test_p7_win11_fuzz_parity_1440\b
 tests/test_p7_win11_fuzz_parity_1440.c ^test_p7_win11_fuzz_parity_1440\b
 tests/test_p7f6_seq_fuzz_kern_data_1440.c ^test_p7f6_seq_fuzz_kern_data_1440\b
 tests/test_p7f5_seq_fuzz_ui_img_1440.c ^test_p7f5_seq_fuzz_ui_img_1440\b

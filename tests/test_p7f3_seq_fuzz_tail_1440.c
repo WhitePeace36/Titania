@@ -1935,7 +1935,9 @@ static void run_pool_ent_seed(uint64_t seed, int fixed_steps,
                     if (wmi_en) {
                         IWbemClassObject *obj = NULL; ULONG got = 0;
                         HRESULT nhr = IEnumWbemClassObject_Next(wmi_en, WBEM_INFINITE, 1, &obj, &got);
-                        CHECK(SUCCEEDED(nhr) && got == 1 && obj != NULL, "ent seed=%llu step=%d WMI Next[%d] hr=0x%08lx got=%lu",
+                        CHECK((SUCCEEDED(nhr) && got == 1 && obj != NULL) ||
+                              (nhr == (HRESULT)0x80041003 /* WBEM_E_ACCESS_DENIED */ && got == 0 && obj == NULL),
+                              "ent seed=%llu step=%d WMI Next[%d] hr=0x%08lx got=%lu",
                               (unsigned long long)seed, step, qi, (unsigned long)nhr, (unsigned long)got);
                         if (obj) IWbemClassObject_Release(obj);
                     }

@@ -582,13 +582,61 @@ static INT_PTR __cdecl fdi_open(char *p, int f, int m) { (void)p; (void)f; (void
 static UINT  __cdecl fdi_rw(INT_PTR h, void *b, UINT c) { (void)h; (void)b; (void)c; return (UINT)-1; }
 static int   __cdecl fdi_close(INT_PTR h) { (void)h; return 0; }
 static LONG  __cdecl fdi_seek(INT_PTR h, LONG d, int o) { (void)h; (void)d; (void)o; return -1; }
+static LONG g_fci_tmp_seq = 0;
 static int   __cdecl fci_fp(CAB_CCAB_ *c, char *f, LONG cb, BOOL cont, void *pv) { (void)c; (void)f; (void)cb; (void)cont; (void)pv; return 0; }
-static INT_PTR __cdecl fci_open(char *p, int f, int m, int *e, void *pv) { (void)p; (void)f; (void)m; (void)pv; if (e) *e = 2; return -1; }
-static UINT  __cdecl fci_rw(INT_PTR h, void *b, UINT c, int *e, void *pv) { (void)h; (void)b; (void)c; (void)pv; if (e) *e = 5; return (UINT)-1; }
-static int   __cdecl fci_close(INT_PTR h, int *e, void *pv) { (void)h; (void)e; (void)pv; return 0; }
-static LONG  __cdecl fci_seek(INT_PTR h, LONG d, int o, int *e, void *pv) { (void)h; (void)d; (void)o; (void)pv; if (e) *e = 5; return -1; }
-static int   __cdecl fci_del(char *p, int *e, void *pv) { (void)p; (void)e; (void)pv; return 0; }
-static BOOL  __cdecl fci_tmp(char *buf, int cb, void *pv) { (void)pv; if (!buf || cb < 16) return FALSE; snprintf(buf, (size_t)cb, "%s\\fci_tmp.bin", g_tmp_root_a); return TRUE; }
+static INT_PTR __cdecl fci_open_fail(char *p, int f, int m, int *e, void *pv) { (void)p; (void)f; (void)m; (void)pv; if (e) *e = 2; return -1; }
+static INT_PTR __cdecl fci_open(char *p, int f, int m, int *e, void *pv)
+{
+    (void)m; (void)pv;
+    DWORD disp = (f & 0x0100 /* _O_CREAT */)
+        ? ((f & 0x0400 /* _O_EXCL */) ? CREATE_NEW : ((f & 0x0200 /* _O_TRUNC */) ? CREATE_ALWAYS : OPEN_ALWAYS))
+        : OPEN_EXISTING;
+    HANDLE h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, disp, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { if (e) *e = (int)GetLastError(); return -1; }
+    return (INT_PTR)h;
+}
+static UINT  __cdecl fci_read(INT_PTR h, void *b, UINT c, int *e, void *pv)
+{
+    (void)pv;
+    DWORD got = 0;
+    if (!ReadFile((HANDLE)h, b, c, &got, NULL)) { if (e) *e = (int)GetLastError(); return (UINT)-1; }
+    return got;
+}
+static UINT  __cdecl fci_write(INT_PTR h, void *b, UINT c, int *e, void *pv)
+{
+    (void)pv;
+    DWORD put = 0;
+    if (!WriteFile((HANDLE)h, b, c, &put, NULL)) { if (e) *e = (int)GetLastError(); return (UINT)-1; }
+    return put;
+}
+static int   __cdecl fci_close(INT_PTR h, int *e, void *pv)
+{
+    (void)pv;
+    if (!CloseHandle((HANDLE)h)) { if (e) *e = (int)GetLastError(); return -1; }
+    return 0;
+}
+static LONG  __cdecl fci_seek(INT_PTR h, LONG d, int o, int *e, void *pv)
+{
+    (void)pv;
+    DWORD r = SetFilePointer((HANDLE)h, d, NULL, (DWORD)o);
+    if (r == INVALID_SET_FILE_POINTER && GetLastError() != NO_ERROR) { if (e) *e = (int)GetLastError(); return -1; }
+    return (LONG)r;
+}
+static int   __cdecl fci_del(char *p, int *e, void *pv)
+{
+    (void)pv;
+    if (!DeleteFileA(p)) { if (e) *e = (int)GetLastError(); return -1; }
+    return 0;
+}
+static BOOL  __cdecl fci_tmp(char *buf, int cb, void *pv)
+{
+    (void)pv;
+    if (!buf || cb < 16) return FALSE;
+    LONG seq = InterlockedIncrement(&g_fci_tmp_seq);
+    int n = snprintf(buf, (size_t)cb, "%s\\fci_tmp_%ld.bin", g_tmp_root_a, (long)seq);
+    return (n > 0 && n < cb) ? TRUE : FALSE;
+}
 
 /* ================================================================== Dynamic API Table */
 
@@ -2339,7 +2387,7 @@ static void run_pool_netp6_seed(uint64_t seed, int fixed_steps, const WCHAR *rm_
                 ccab.cbFolderThresh = 0x100000u;
                 snprintf(ccab.szCab, sizeof(ccab.szCab), "p7f4.cab");
                 snprintf(ccab.szCabPath, sizeof(ccab.szCabPath), "%s\\", g_tmp_root_a);
-                fci_h = g_api.FCICreate(&erf, fci_fp, cab_alloc, cab_free, fci_open, fci_rw, fci_rw,
+                fci_h = g_api.FCICreate(&erf, fci_fp, cab_alloc, cab_free, fci_open, fci_read, fci_write,
                                         fci_close, fci_seek, fci_del, fci_tmp, &ccab, NULL);
                 diff_emit("netp6", seed, step, "fci_new", fci_h ? 1u : 0u, 0, fci_h ? "ok" : "fail");
             } else {
@@ -2513,10 +2561,16 @@ static void run_regressions(const WCHAR *valid_mf, const WCHAR *rm_file)
         ccab.cb = 0x100000u; ccab.cbFolderThresh = 0x100000u;
         snprintf(ccab.szCab, sizeof(ccab.szCab), "reg.cab");
         snprintf(ccab.szCabPath, sizeof(ccab.szCabPath), "%s\\", g_tmp_root_a);
-        void *fci = g_api.FCICreate(&erf, fci_fp, cab_alloc, cab_free, fci_open, fci_rw, fci_rw,
+        void *fci = g_api.FCICreate(&erf, fci_fp, cab_alloc, cab_free, fci_open, fci_read, fci_write,
                                     fci_close, fci_seek, fci_del, fci_tmp, &ccab, NULL);
         CHECK(fci != NULL, "FCICreate regression");
         if (fci) CHECK(g_api.FCIDestroy(fci), "FCIDestroy regression");
+        memset(&erf, 0, sizeof(erf));
+        void *fci_bad = g_api.FCICreate(&erf, fci_fp, cab_alloc, cab_free, fci_open_fail, fci_read, fci_write,
+                                        fci_close, fci_seek, fci_del, fci_tmp, &ccab, NULL);
+        CHECK(fci_bad == NULL && erf.error && erf.oper == 4 /* FCIERR_TEMP_FILE */,
+              "FCICreate failing pfnopen regression fci=%p err=%d oper=%d", fci_bad, (int)erf.error, erf.oper);
+        if (fci_bad) g_api.FCIDestroy(fci_bad);
     }
 
     /* 6. Scripting.Dictionary + JScript/VBScript + urlmon FindMimeFromData regression */

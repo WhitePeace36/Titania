@@ -523,14 +523,14 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
         tt_set_last_error(ERROR_SUCCESS);
         return E_INVALIDARG;
     }
-    if (exact_version && max_version > 1) {
-        tt_set_last_error(ERROR_SUCCESS);
-        return (HRESULT)0x80040001u; /* E_VERSION_NOT_SUPPORTED */
-    }
     tt_printer_desc d;
     if (!*printer || !tt_printer_find(printer, &d)) {
         tt_set_last_error(ERROR_SUCCESS);
         return HR_E_INVALID_PRINTER;
+    }
+    if (exact_version && max_version > 1) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return (HRESULT)0x80040001u; /* E_VERSION_NOT_SUPPORTED */
     }
     pt_provider *p = new pt_provider();
     p->printer_name = d.name;

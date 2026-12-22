@@ -326,6 +326,8 @@ struct FCIState {
     std::vector<FciFolder>    folders;
     std::vector<FciFileEntry> files;
     uint16_t                  cab_index = 0;   /* the header's iCabinet: this context's cabinets from 0, whatever CCAB.iCab says */
+    INT_PTR                   temp_hf = -1;
+    std::string               temp_path;
 };
 
 struct FCIHandle {
@@ -825,6 +827,31 @@ static CDECL void *tt_FCICreate(ERF_ *perf, fci_file_placed_t pfnfcifp, fci_allo
     st->ccab = *pccab;
     st->pv = pv;
 
+    /* Win11 cabinet.dll!FCICreate creates/opens scratch temp files via pfnfcigtf + pfnopen,
+     * failing with FCIERR_TEMP_FILE if either callback fails. Close and delete on FCIDestroy. */
+    char tmp_name[260] = {};
+    if (!pfnfcigtf(tmp_name, (int)sizeof(tmp_name), pv)) {
+        delete st;
+        pfnf(fh);
+        return fail_erf(FCIERR_TEMP_FILE, 0);
+    }
+    tmp_name[sizeof(tmp_name) - 1] = '\0';
+    if (!tmp_name[0]) {
+        delete st;
+        pfnf(fh);
+        return fail_erf(FCIERR_TEMP_FILE, 0);
+    }
+    int tmp_err = 0;
+    INT_PTR tmp_hf = pfnopen(tmp_name, 0x8302 /* _O_RDWR|_O_CREAT|_O_TRUNC|_O_BINARY */,
+                             0x0180 /* _S_IREAD|_S_IWRITE */, &tmp_err, pv);
+    if (tmp_hf == -1) {
+        delete st;
+        pfnf(fh);
+        return fail_erf(FCIERR_TEMP_FILE, tmp_err);
+    }
+    st->temp_hf = tmp_hf;
+    st->temp_path = tmp_name;
+
     fh->magic = FCI_MAGIC;
     fh->st = st;
     if (perf) { perf->oper = FCIERR_NONE; perf->type = 0; perf->error = FALSE; }
@@ -955,6 +982,16 @@ static CDECL BOOL tt_FCIDestroy(void *hfci)
     fci_free_t fn_free = st->free;
     tt::kill_magic(fh->magic);
     fh->st = nullptr;
+    if (st->temp_hf != -1) {
+        int io_err = 0;
+        st->close(st->temp_hf, &io_err, st->pv);
+        st->temp_hf = -1;
+    }
+    if (!st->temp_path.empty()) {
+        int io_err = 0;
+        st->del((char *)st->temp_path.c_str(), &io_err, st->pv);
+        st->temp_path.clear();
+    }
     delete st;
     fn_free(fh);
     return TRUE;

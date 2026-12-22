@@ -1097,7 +1097,10 @@ static void run_pool_kern_seed(uint64_t seed, int fixed_steps)
                 int idx = (int)rng_u32(&rng, 2u);
                 if (!evpairs[idx]) {
                     NTSTATUS_C st = g_api.NtCreateEventPair(&evpairs[idx], 0x001F0000u /* EVENT_PAIR_ALL_ACCESS */, NULL);
-                    CHECK(st == 0 && evpairs[idx] != NULL, "NtCreateEventPair failed 0x%08lx", (unsigned long)st);
+                    /* Win11 24H2 removed NtCreateEventPair (STATUS_NOT_IMPLEMENTED); Titania implements it. */
+                    CHECK((st == 0 && evpairs[idx] != NULL) ||
+                          (st == (NTSTATUS_C)0xC0000002 && evpairs[idx] == NULL),
+                          "NtCreateEventPair failed 0x%08lx", (unsigned long)st);
                     if (st == 0 && evpairs[idx]) {
                         NTSTATUS_C s1 = g_api.NtSetLowEventPair(evpairs[idx]);
                         NTSTATUS_C s2 = g_api.NtSetHighEventPair(evpairs[idx]);
