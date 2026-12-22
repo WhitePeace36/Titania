@@ -496,7 +496,7 @@ void attach_events(void)
             int k = recv_rec(port_fd, &r, &fd);
             if (fd >= 0) close(fd);
             if (k <= 0) { ok = false; break; }
-            if (r.op == DBGM_CONTINUE) break;
+            if (r.op == DBGM_CONTINUE) { resume_attach_susp(0); break; }
             if (r.op == DBGM_ATTACH_RESUME) {
                 resume_attach_susp(r.tid);
                 dbg_msg ack = {}; ack.op = DBGM_ATTACH_RESUME; ack.tid = r.tid;
@@ -663,7 +663,7 @@ DWORD install_port(int fd, bool created, bool only_this, bool auto_breakin = tru
     int r = pthread_create(&th, &a, port_main, created ? NULL : (void *)1);
     pthread_attr_destroy(&a);
     if (r) { __atomic_store_n(&port_fd, -1, __ATOMIC_RELEASE); __atomic_store_n(&no_inherit, prev_ni, __ATOMIC_RELEASE); __atomic_store_n(&attach_pending, 0, __ATOMIC_RELEASE); __atomic_store_n(&pending_breakin, 0, __ATOMIC_RELEASE); set_being_debugged(false); pthread_mutex_unlock(&state_lock); close(fd); return ERROR_NOT_ENOUGH_MEMORY; }
-    if (ni && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, 0x2000u /* TT_SPAWN_NO_DEBUG_INHERIT_LIVE */, __ATOMIC_RELEASE);
+    if (ni && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_NO_DEBUG_INHERIT_LIVE, __ATOMIC_RELEASE);
     port_thread = th; port_thread_set = true;
     pthread_mutex_unlock(&state_lock);
     __atomic_add_fetch(&port_gen, 1, __ATOMIC_ACQ_REL);

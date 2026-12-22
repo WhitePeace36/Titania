@@ -615,24 +615,36 @@ static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, RuntimeData) == 0xE0, "RU
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, EnvironmentSize) == 0x3F0, "RUPP64.EnvironmentSize");
 static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS64_) == 0x410, "RUPP64.size");
 
-static void peb64_params_sync(bool rebuild)
+void tt_process::peb64_params_sync_env_cwd(void)
 {
     if (!tt_peb64_shadow || !tt_peb) return;
     const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
     if (!pp) return;
-    if (!rebuild) {
-        uint64_t p64_addr = *(const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */);
-        RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
-        if (!p64) return;
-        p64->CurrentDirectoryPath.Length = pp->CurrentDirectoryPath.Length;
-        p64->CurrentDirectoryPath.MaximumLength = pp->CurrentDirectoryPath.MaximumLength;
-        p64->CurrentDirectoryPath.Buffer = (uint64_t)(uintptr_t)pp->CurrentDirectoryPath.Buffer;
-        p64->CurrentDirectoryHandle = (uint64_t)(uintptr_t)pp->CurrentDirectoryHandle;
-        p64->Environment = (uint64_t)(uintptr_t)pp->Environment;
-        p64->EnvironmentSize = (uint64_t)pp->EnvironmentSize;
-        p64->EnvironmentVersion = (uint64_t)pp->EnvironmentVersion;
-        return;
+    uint64_t p64_addr = __atomic_load_n((const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */), __ATOMIC_ACQUIRE);
+    RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
+    if (!p64) return;
+    __atomic_store_n(&p64->CurrentDirectoryPath.Buffer, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryPath.Buffer, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->CurrentDirectoryPath.MaximumLength, __atomic_load_n(&pp->CurrentDirectoryPath.MaximumLength, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->CurrentDirectoryPath.Length, __atomic_load_n(&pp->CurrentDirectoryPath.Length, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->CurrentDirectoryHandle, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryHandle, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    uint64_t env_ptr = (uint64_t)(uintptr_t)__atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE);
+    uint64_t env_sz = (uint64_t)__atomic_load_n(&pp->EnvironmentSize, __ATOMIC_ACQUIRE);
+    uint64_t old_sz = __atomic_load_n(&p64->EnvironmentSize, __ATOMIC_RELAXED);
+    if (env_sz > old_sz) {
+        __atomic_store_n(&p64->Environment, env_ptr, __ATOMIC_RELEASE);
+        __atomic_store_n(&p64->EnvironmentSize, env_sz, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&p64->EnvironmentSize, env_sz, __ATOMIC_RELEASE);
+        __atomic_store_n(&p64->Environment, env_ptr, __ATOMIC_RELEASE);
     }
+    __atomic_store_n(&p64->EnvironmentVersion, (uint64_t)__atomic_load_n(&pp->EnvironmentVersion, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+static void peb64_params_init(void)
+{
+    if (!tt_peb64_shadow || !tt_peb) return;
+    const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
+    if (!pp) return;
     const UNICODE_STRING *const src_fields[] = {
         &pp->ImagePathName, &pp->CommandLine, &pp->WindowTitle,
         &pp->DesktopInfo, &pp->ShellInfo, &pp->RuntimeData
@@ -682,7 +694,7 @@ static void peb64_params_sync(bool rebuild)
             cur += s->MaximumLength;
         }
     }
-    *(uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */) = (uint64_t)(uintptr_t)p64;
+    __atomic_store_n((uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */), (uint64_t)(uintptr_t)p64, __ATOMIC_RELEASE);
 }
 #endif
 
@@ -790,7 +802,7 @@ static void process_params_fill(void)
     tt_cwd_publish();
     peb_env_sync();
 #if !TT_64
-    peb64_params_sync(true);
+    peb64_params_init();
 #endif
 }
 
@@ -2597,9 +2609,6 @@ static void *win_main_thread(void *p)
         tt_env_set("COMPUTERNAME", cn.c_str());
         tt_env_set("USERDOMAIN", cn.c_str()); tt_env_set("USERDOMAIN_ROAMINGPROFILE", cn.c_str());
         tt_env_set("LOGONSERVER", ("\\\\" + cn).c_str());
-#if !TT_64
-        peb64_params_sync(false);
-#endif
     }
     tt_module *m = tt_load_exe(exe_path);
     if (!m) {   /* a missing DLL: STATUS_DLL_NOT_FOUND, as a parent's GetExitCodeProcess sees it on Windows (review 120 L2) */
@@ -2671,7 +2680,10 @@ static void *win_main_thread(void *p)
         extern bool tt_spawn_main_is_suspended(void);
         if (tt_spawn_main_is_suspended()) suspended_peb_hide(t->teb);
         ctx_set = tt_spawn_child_wait_resume(&init, &start_ctx);
-        if (ctx_set && (start_ctx.Dr7 & 0x55u)) { extern void tt_dr_set(tt_thread *t, const CONTEXT *c); tt_dr_set(t, &start_ctx); }
+        if (ctx_set && (start_ctx.Dr0 | start_ctx.Dr1 | start_ctx.Dr2 | start_ctx.Dr3 | (start_ctx.Dr7 & 0x55u)) != 0) {
+            extern void tt_dr_set(tt_thread *t, const CONTEXT *c);
+            tt_dr_set(t, &start_ctx);
+        }
     }
     tt_suspended_peb_restore();
     /* created by a debugger (DEBUG_PROCESS): CREATE_PROCESS, LOAD_DLL for the static imports and the initial breakpoint,

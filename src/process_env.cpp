@@ -795,6 +795,9 @@ static void cwd_publish_impl(bool force_reopen)
             pp->CurrentDirectoryHandle = h;
             cwd_peb_obj = hobj ? hobj.get() : NULL;
             if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
+#if !TT_64
+            tt_process::peb64_params_sync_env_cwd();
+#endif
         }
         pthread_mutex_unlock(&cwd_publish_lock);
         break;
@@ -1860,6 +1863,9 @@ static void *peb_env_sync_locked(void)
     if (old && old_sz >= bytes && tt_heap_size(old) == old_sz) {
         env_block_w_fill_locked((WCHAR *)old, chars);
         __atomic_fetch_add(&pp->EnvironmentVersion, (SIZE_T)1, __ATOMIC_RELEASE);
+#if !TT_64
+        tt_process::peb64_params_sync_env_cwd();
+#endif
         return NULL;
     }
     WCHAR *w = (WCHAR *)tt_heap_alloc(bytes, false);
@@ -1873,6 +1879,9 @@ static void *peb_env_sync_locked(void)
         __atomic_store_n(&pp->Environment, (void *)w, __ATOMIC_RELEASE);
     }
     __atomic_fetch_add(&pp->EnvironmentVersion, (SIZE_T)1, __ATOMIC_RELEASE);
+#if !TT_64
+    tt_process::peb64_params_sync_env_cwd();
+#endif
     void *evict = NULL;
     if (old) {
         evict = peb_env_retired[peb_env_retired_idx];
@@ -1956,6 +1965,9 @@ bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out)
                 __atomic_store_n(&pp->Environment, (void *)env, __ATOMIC_RELEASE);
                 __atomic_store_n(&pp->EnvironmentSize, env_sz, __ATOMIC_RELEASE);
                 __atomic_fetch_add(&pp->EnvironmentVersion, (SIZE_T)1, __ATOMIC_RELEASE);
+#if !TT_64
+                tt_process::peb64_params_sync_env_cwd();
+#endif
             }
         }
         for (unsigned i = 0; i < PEB_ENV_RETIRED_N; i++)

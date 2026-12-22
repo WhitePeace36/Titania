@@ -1857,7 +1857,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
     }
     if (!locked) pthread_mutex_unlock(&suspend_lock);
     if (t == main_thread && tt_spawn_info)
-        __atomic_fetch_or(&tt_spawn_info->flags, 0x1000u /* TT_SPAWN_EXT_SUSPENDED */, __ATOMIC_RELEASE);
+        __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);
     return prev;
 }
 /* The test hook (TITANIA_TEST_HOOKS=1) for the no-suspend regions; -1: hooks off or unknown op.

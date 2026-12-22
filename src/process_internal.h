@@ -69,6 +69,9 @@ int env_find(const char *name, size_t nl);
 void *env_set_locked(const char *name, size_t nl, const char *value);
 void env_free_evict(void *evict);
 void peb_env_sync(void);
+#if !TT_64
+void peb64_params_sync_env_cwd(void);
+#endif
 void freeze_gate(tt_thread *t);
 void initial_context(const tt_thread *t, CONTEXT *c);
 extern int live_threads;

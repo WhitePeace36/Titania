@@ -273,7 +273,6 @@ static bool fd_at_least(int &fd, int top)
     fd = n;
     return true;
 }
-static constexpr uint32_t TT_SPAWN_STD_EXPLICIT = 2048u; /* 1024 is TT_SPAWN_PARENT_ATTR in include/titania.h */
 static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
 
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
@@ -2904,7 +2903,7 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1;
     }
     if (resume && !__atomic_load_n(&t->u.thread.rsusp, __ATOMIC_ACQUIRE) &&
-        !(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & 0x1000u /* TT_SPAWN_EXT_SUSPENDED */)) {   /* only the start suspension: no call into the child */
+        !(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & TT_SPAWN_EXT_SUSPENDED)) {   /* only the start suspension: no call into the child */
         if (__atomic_fetch_and(&sh->suspended, ~1u, __ATOMIC_ACQ_REL) & 1u) {
             if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
             return 1;
@@ -2921,7 +2920,7 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
             return 1;
         }
     }
-    if (!(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & 0x1000u /* TT_SPAWN_EXT_SUSPENDED */) &&
+    if (!(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & TT_SPAWN_EXT_SUSPENDED) &&
         rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
     DWORD local = 0;
     DWORD err = tt_hbroker_thread_op(p->u.process.pid, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &local);
@@ -3063,8 +3062,10 @@ static void narrow_amd64_to_wow64(WOW64_CONTEXT_ *dst, const CONTEXT &src)
     DWORD parts = (f & 0x00100000u) ? (f & 0x3Fu) : 0;
     dst->ContextFlags = wow64_set_flags_from_amd64(f);
     if (parts & 0x10u) {   /* CONTEXT_DEBUG_REGISTERS */
-        dst->Dr0 = (DWORD)src.Dr0; dst->Dr1 = (DWORD)src.Dr1;
-        dst->Dr2 = (DWORD)src.Dr2; dst->Dr3 = (DWORD)src.Dr3;
+        dst->Dr0 = src.Dr0 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr0;
+        dst->Dr1 = src.Dr1 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr1;
+        dst->Dr2 = src.Dr2 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr2;
+        dst->Dr3 = src.Dr3 > 0x7FFEFFFFull ? 0u : (DWORD)src.Dr3;
         dst->Dr6 = (DWORD)src.Dr6; dst->Dr7 = (DWORD)src.Dr7;
     }
     if (parts & 0x01u) {   /* CONTEXT_CONTROL */
@@ -3355,7 +3356,7 @@ bool tt_spawn_no_debug_inherit(HANDLE h)
     if (!o) return false;
     tt_spawn_shared *sh = o->u.process.shared;
     if (!sh || sh->magic != SPAWN_MAGIC) return false;
-    return (__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & (TT_SPAWN_DEBUG_ONLY_THIS | 0x2000u /* TT_SPAWN_NO_DEBUG_INHERIT_LIVE */)) != 0;
+    return (__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & (TT_SPAWN_DEBUG_ONLY_THIS | TT_SPAWN_NO_DEBUG_INHERIT_LIVE)) != 0;
 }
 uint64_t tt_spawn_peb(HANDLE h, DWORD pid)
 {

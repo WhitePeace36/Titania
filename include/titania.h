@@ -1855,6 +1855,9 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_NO_CONSOLE 256               /* DETACHED_PROCESS: a console program starts without a console */
 #define TT_SPAWN_HAS_STD 512                  /* the parent's page has std_inherit */
 #define TT_SPAWN_PARENT_ATTR 1024             /* attr_ppid is the reported parent (InheritedFromUniqueProcessId), not the creator */
+#define TT_SPAWN_STD_EXPLICIT 2048            /* std_inherit[] was explicitly set by STARTF_USESTDHANDLES */
+#define TT_SPAWN_EXT_SUSPENDED 4096           /* primary thread was suspended externally (OpenThread/DebugActiveProcess) */
+#define TT_SPAWN_NO_DEBUG_INHERIT_LIVE 8192   /* NoDebugInherit set at runtime (DebugActiveProcess) and preserved past exit */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);

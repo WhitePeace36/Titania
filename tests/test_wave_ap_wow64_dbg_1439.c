@@ -164,6 +164,49 @@ static void test_current_peb_rupp(void)
             CHECK(pp64->Environment == (uint64_t)pp32->Environment,
                   "Environment 0x%llx != 0x%lx",
                   (unsigned long long)pp64->Environment, (unsigned long)pp32->Environment);
+
+            /* Review Finding 3: runtime env reallocation/in-place update & CWD change stay synced to PEB64 */
+            uint64_t old_ver = pp64->EnvironmentVersion;
+            char big_val[1024];
+            memset(big_val, 'Q', sizeof(big_val) - 1);
+            big_val[sizeof(big_val) - 1] = 0;
+            CHECK(SetEnvironmentVariableA("WAVE_AP_ENV_SYNC_1439", big_val), "SetEnvironmentVariableA grow failed");
+            CHECK(pp64->Environment == (uint64_t)pp32->Environment &&
+                  pp64->EnvironmentSize == (uint64_t)pp32->EnvironmentSize &&
+                  pp64->EnvironmentVersion == (uint64_t)pp32->EnvironmentVersion &&
+                  pp64->EnvironmentVersion > old_ver,
+                  "PEB64 env grow desync: ptr=0x%llx/0x%lx sz=%llu/%lu ver=%llu/%lu",
+                  (unsigned long long)pp64->Environment, (unsigned long)pp32->Environment,
+                  (unsigned long long)pp64->EnvironmentSize, (unsigned long)pp32->EnvironmentSize,
+                  (unsigned long long)pp64->EnvironmentVersion, (unsigned long)pp32->EnvironmentVersion);
+
+            uint64_t ver_after_grow = pp64->EnvironmentVersion;
+            CHECK(SetEnvironmentVariableA("WAVE_AP_ENV_SYNC_1439", NULL), "SetEnvironmentVariableA unset failed");
+            CHECK(pp64->Environment == (uint64_t)pp32->Environment &&
+                  pp64->EnvironmentSize == (uint64_t)pp32->EnvironmentSize &&
+                  pp64->EnvironmentVersion == (uint64_t)pp32->EnvironmentVersion &&
+                  pp64->EnvironmentVersion > ver_after_grow,
+                  "PEB64 env unset desync: ver=%llu/%lu",
+                  (unsigned long long)pp64->EnvironmentVersion, (unsigned long)pp32->EnvironmentVersion);
+
+            char saved_cwd[MAX_PATH];
+            DWORD cwd_len = GetCurrentDirectoryA(sizeof saved_cwd, saved_cwd);
+            CHECK(cwd_len > 0 && cwd_len < sizeof saved_cwd, "GetCurrentDirectoryA failed");
+            if (cwd_len > 0 && cwd_len < sizeof saved_cwd) {
+                CHECK(SetCurrentDirectoryA("C:\\windows"), "SetCurrentDirectoryA(C:\\windows) failed");
+                CHECK(pp64->CurrentDirectoryPath.Buffer == (uint64_t)pp32->CurrentDirectoryPath.Buffer &&
+                      pp64->CurrentDirectoryPath.Length == pp32->CurrentDirectoryPath.Length &&
+                      pp64->CurrentDirectoryPath.MaximumLength == pp32->CurrentDirectoryPath.MaximumLength &&
+                      pp64->CurrentDirectoryHandle == (uint64_t)pp32->CurrentDirectoryHandle,
+                      "PEB64 CWD desync after chdir: len=%u/%u h=0x%llx/0x%lx",
+                      pp64->CurrentDirectoryPath.Length, pp32->CurrentDirectoryPath.Length,
+                      (unsigned long long)pp64->CurrentDirectoryHandle, (unsigned long)pp32->CurrentDirectoryHandle);
+                CHECK(SetCurrentDirectoryA(saved_cwd), "restore SetCurrentDirectoryA failed");
+                CHECK(pp64->CurrentDirectoryPath.Buffer == (uint64_t)pp32->CurrentDirectoryPath.Buffer &&
+                      pp64->CurrentDirectoryPath.Length == pp32->CurrentDirectoryPath.Length &&
+                      pp64->CurrentDirectoryHandle == (uint64_t)pp32->CurrentDirectoryHandle,
+                      "PEB64 CWD desync after restore");
+            }
         }
     }
 #endif
@@ -436,10 +479,10 @@ static void test_wow64_set_thread_context(void)
     CHECK(GetThreadContext(pi.hThread, &ctx), "TT_MAIN_READY GetThreadContext failed err=%lu", GetLastError());
     DWORD64 orig_rip = ctx.Rip, orig_rsp = ctx.Rsp, orig_rbp = ctx.Rbp;
 
-    ctx.Dr0 = 0x12340000;
-    ctx.Dr1 = 0x12340001;
-    ctx.Dr2 = 0x12340002;
-    ctx.Dr3 = 0x90000000; /* > 0x7FFEFFFF: clamped to 0 */
+    ctx.Dr0 = 0x100012340000ULL; /* >4GB: must clamp to 0, NOT wrap mod 2^32 to 0x12340000 (Finding 1) */
+    ctx.Dr1 = 0x12340001ULL;
+    ctx.Dr2 = 0x12340002ULL;
+    ctx.Dr3 = 0x90000000ULL; /* > 0x7FFEFFFF: clamped to 0 */
     ctx.Dr7 = 0x155 | 0x2000; /* GD reserved bit stripped */
     CHECK(SetThreadContext(pi.hThread, &ctx), "TT_MAIN_READY SetThreadContext(64->32) failed err=%lu", GetLastError());
 
@@ -447,8 +490,12 @@ static void test_wow64_set_thread_context(void)
     memset(&chk, 0xcc, sizeof chk);
     chk.ContextFlags = CONTEXT_ALL;
     CHECK(GetThreadContext(pi.hThread, &chk), "TT_MAIN_READY GetThreadContext #2 failed");
-    CHECK(chk.Dr0 == 0x12340000 && chk.Dr1 == 0x12340001 && chk.Dr2 == 0x12340002 && chk.Dr3 == 0 && chk.Dr7 == 0x155,
+    CHECK(chk.Dr0 == 0 && chk.Dr1 == 0x12340001 && chk.Dr2 == 0x12340002 && chk.Dr3 == 0 && chk.Dr7 == 0x155,
           "TT_MAIN_READY DRs got %Ix %Ix %Ix %Ix dr7=%Ix", chk.Dr0, chk.Dr1, chk.Dr2, chk.Dr3, chk.Dr7);
+
+    /* Now set valid Dr0 before resuming so TT_MAIN_READY->RUNNING preserves all 3 */
+    ctx.Dr0 = 0x12340000ULL;
+    CHECK(SetThreadContext(pi.hThread, &ctx), "TT_MAIN_READY SetThreadContext #2 failed");
 
     /* Partial CONTEXT_INTEGER set must preserve Rip/Rsp while updating Rbp */
     CONTEXT part_int;
@@ -517,16 +564,16 @@ static void test_wow64_set_thread_context(void)
               chk.Dr0, chk.Dr1, chk.Dr2, chk.Dr3, chk.Dr7);
     }
 
-    /* 4c. byid (OpenThread): 64->32 SetThreadContext & partial CONTEXT_DEBUG_REGISTERS */
+    /* 4c. byid (OpenThread): 64->32 SetThreadContext >4GB DR clamp + partial CONTEXT_DEBUG_REGISTERS */
     HANDLE hById = OpenThread(THREAD_ALL_ACCESS, FALSE, pi.dwThreadId);
     CHECK(hById != NULL, "OpenThread(%lu) failed err=%lu", pi.dwThreadId, GetLastError());
     if (hById) {
         CONTEXT dr_only;
         memset(&dr_only, 0, sizeof dr_only);
         dr_only.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        dr_only.Dr0 = 0x22220000;
-        dr_only.Dr1 = 0x22220001;
-        dr_only.Dr2 = 0;
+        dr_only.Dr0 = 0x100022220000ULL; /* >4GB: must clamp to 0, NOT wrap to 0x22220000 */
+        dr_only.Dr1 = 0x22220001ULL;
+        dr_only.Dr2 = 0xFFFFFFFF22220002ULL; /* >4GB: must clamp to 0 */
         dr_only.Dr3 = 0;
         dr_only.Dr7 = 0x105;
         CHECK(SetThreadContext(hById, &dr_only), "byid SetThreadContext(64->32) failed err=%lu", GetLastError());
@@ -534,8 +581,8 @@ static void test_wow64_set_thread_context(void)
         memset(&chk, 0xcc, sizeof chk);
         chk.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         CHECK(GetThreadContext(hById, &chk), "byid GetThreadContext(64->32) failed err=%lu", GetLastError());
-        CHECK(chk.Dr0 == 0x22220000 && chk.Dr1 == 0x22220001 && chk.Dr7 == 0x105,
-              "byid DRs mismatch %Ix %Ix dr7=%Ix", chk.Dr0, chk.Dr1, chk.Dr7);
+        CHECK(chk.Dr0 == 0 && chk.Dr1 == 0x22220001 && chk.Dr2 == 0 && chk.Dr7 == 0x105,
+              "byid >4GB clamp DRs mismatch %Ix %Ix %Ix dr7=%Ix", chk.Dr0, chk.Dr1, chk.Dr2, chk.Dr7);
         CloseHandle(hById);
     }
 
@@ -548,10 +595,57 @@ static void test_wow64_set_thread_context(void)
 }
 #endif
 
+/* ---- Case 5 (x64 + i386): CREATE_SUSPENDED Dr0-Dr3 preserved across resume even when Dr7 == 0 (Finding 2) ---- */
+static void test_suspended_dr_without_dr7(const char *self_exe)
+{
+    char cmd[512];
+    snprintf(cmd, sizeof cmd, "\"%s\" child_sleep", self_exe);
+    STARTUPINFOA si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    memset(&pi, 0, sizeof pi);
+    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi);
+    CHECK(ok, "dr_no_dr7 CreateProcess failed err=%lu", GetLastError());
+    if (!ok) return;
+
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    ctx.Dr0 = 0x12340000;
+    ctx.Dr1 = 0x12340004;
+    ctx.Dr2 = 0;
+    ctx.Dr3 = 0;
+    ctx.Dr6 = 0;
+    ctx.Dr7 = 0;
+    CHECK(SetThreadContext(pi.hThread, &ctx), "dr_no_dr7 SetThreadContext failed err=%lu", GetLastError());
+    CHECK(ResumeThread(pi.hThread) == 1, "dr_no_dr7 ResumeThread failed");
+    Sleep(40);
+    CHECK(SuspendThread(pi.hThread) != (DWORD)-1, "dr_no_dr7 SuspendThread failed err=%lu", GetLastError());
+
+    CONTEXT chk;
+    memset(&chk, 0xcc, sizeof chk);
+    chk.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK(GetThreadContext(pi.hThread, &chk), "dr_no_dr7 GetThreadContext failed err=%lu", GetLastError());
+    CHECK(chk.Dr0 == 0x12340000 && chk.Dr1 == 0x12340004 && chk.Dr7 == 0,
+          "dr_no_dr7 after resume got Dr0=0x%Ix Dr1=0x%Ix Dr7=0x%Ix",
+          (ULONG_PTR)chk.Dr0, (ULONG_PTR)chk.Dr1, (ULONG_PTR)chk.Dr7);
+
+    ResumeThread(pi.hThread);
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 2000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "child") == 0) {
         Sleep(10);
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "child_sleep") == 0) {
+        Sleep(500);
         return 0;
     }
 
@@ -568,6 +662,7 @@ int main(int argc, char **argv)
 #ifdef _WIN64
     test_wow64_set_thread_context();
 #endif
+    test_suspended_dr_without_dr7(argv[0]);
 
     if (g_fail) {
         fprintf(stderr, "TEST_WAVE_AP_WOW64_DBG_1439 FAILED (%d failures)\n", g_fail);
