@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "nt_io.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
@@ -647,13 +648,25 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS64_) == 0x410, "RUPP64.size");
 static RTL_USER_PROCESS_PARAMETERS64_ *peb64_params_get(const RTL_USER_PROCESS_PARAMETERS **pp_out)
 {
     if (!tt_peb64_shadow || !tt_peb) return nullptr;
-    const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
-    if (!pp || !tt_mem_readable(pp, sizeof *pp)) return nullptr;
-    uint64_t p64_addr = __atomic_load_n((const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */), __ATOMIC_ACQUIRE);
+    void *pp_raw = nullptr;
+    if (!tt_peek_ptr(tt_peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return nullptr;
+    const RTL_USER_PROCESS_PARAMETERS *pp = (const RTL_USER_PROCESS_PARAMETERS *)pp_raw;
+    if (!tt_mem_readable(pp, sizeof *pp)) return nullptr;
+    int64_t p64_raw = 0;
+    if (!tt_peek_i64(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */, &p64_raw)) return nullptr;
+    uint64_t p64_addr = (uint64_t)p64_raw;
+    if (!p64_addr || p64_addr > UINT32_MAX) return nullptr;
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
-    if (!p64 || !tt_mem_writable(p64, sizeof *p64)) return nullptr;
+    if (!tt_mem_writable(p64, sizeof *p64)) return nullptr;
     *pp_out = pp;
     return p64;
+}
+
+static inline void peb64_poke_u64(uint64_t *dst, uint64_t val)
+{
+    uint32_t *w = (uint32_t *)dst;
+    tt_poke<false>(&w[1], (uint32_t)(val >> 32));
+    tt_poke<true>(&w[0], (uint32_t)val);
 }
 
 void tt_process::peb64_params_sync_cwd(void)
@@ -661,10 +674,11 @@ void tt_process::peb64_params_sync_cwd(void)
     const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
     if (!p64) return;
-    __atomic_store_n(&p64->CurrentDirectoryPath.Buffer, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryPath.Buffer, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->CurrentDirectoryPath.MaximumLength, __atomic_load_n(&pp->CurrentDirectoryPath.MaximumLength, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->CurrentDirectoryPath.Length, __atomic_load_n(&pp->CurrentDirectoryPath.Length, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->CurrentDirectoryHandle, (uint64_t)(uintptr_t)__atomic_load_n(&pp->CurrentDirectoryHandle, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    void *buf = nullptr, *hdl = nullptr;
+    uint32_t lens = 0;
+    if (tt_peek_ptr(&pp->CurrentDirectoryPath.Buffer, &buf)) peb64_poke_u64(&p64->CurrentDirectoryPath.Buffer, (uint64_t)(uintptr_t)buf);
+    if (tt_peek_u32(&pp->CurrentDirectoryPath.Length, &lens)) tt_poke<true>((uint32_t *)&p64->CurrentDirectoryPath.Length, lens);
+    if (tt_peek_ptr(&pp->CurrentDirectoryHandle, &hdl)) peb64_poke_u64(&p64->CurrentDirectoryHandle, (uint64_t)(uintptr_t)hdl);
 }
 
 void tt_process::peb64_params_sync_env(void)
@@ -672,17 +686,22 @@ void tt_process::peb64_params_sync_env(void)
     const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
     if (!p64) return;
-    uint64_t env_ptr = (uint64_t)(uintptr_t)__atomic_load_n(&pp->Environment, __ATOMIC_ACQUIRE);
-    uint64_t env_sz = (uint64_t)__atomic_load_n(&pp->EnvironmentSize, __ATOMIC_ACQUIRE);
-    uint64_t old_sz = __atomic_load_n(&p64->EnvironmentSize, __ATOMIC_RELAXED);
-    if (env_sz > old_sz) {
-        __atomic_store_n(&p64->Environment, env_ptr, __ATOMIC_RELEASE);
-        __atomic_store_n(&p64->EnvironmentSize, env_sz, __ATOMIC_RELEASE);
+    void *env_raw = nullptr;
+    uint32_t env_sz32 = 0, env_ver32 = 0;
+    int64_t old_sz_raw = 0;
+    if (!tt_peek_ptr(&pp->Environment, &env_raw) || !tt_peek_u32(&pp->EnvironmentSize, &env_sz32) ||
+        !tt_peek_u32(&pp->EnvironmentVersion, &env_ver32) || !tt_peek_i64(&p64->EnvironmentSize, &old_sz_raw))
+        return;
+    uint64_t env_ptr = (uint64_t)(uintptr_t)env_raw;
+    uint64_t env_sz = (uint64_t)env_sz32;
+    if (env_sz > (uint64_t)old_sz_raw) {
+        peb64_poke_u64(&p64->Environment, env_ptr);
+        peb64_poke_u64(&p64->EnvironmentSize, env_sz);
     } else {
-        __atomic_store_n(&p64->EnvironmentSize, env_sz, __ATOMIC_RELEASE);
-        __atomic_store_n(&p64->Environment, env_ptr, __ATOMIC_RELEASE);
+        peb64_poke_u64(&p64->EnvironmentSize, env_sz);
+        peb64_poke_u64(&p64->Environment, env_ptr);
     }
-    __atomic_store_n(&p64->EnvironmentVersion, (uint64_t)__atomic_load_n(&pp->EnvironmentVersion, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    peb64_poke_u64(&p64->EnvironmentVersion, (uint64_t)env_ver32);
 }
 
 extern "C" void tt_peb64_params_sync_std_console(void)
@@ -690,12 +709,14 @@ extern "C" void tt_peb64_params_sync_std_console(void)
     const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
     if (!p64) return;
-    __atomic_store_n(&p64->ConsoleHandle, (uint64_t)(uintptr_t)__atomic_load_n(&pp->ConsoleHandle, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->ConsoleFlags, __atomic_load_n(&pp->ConsoleFlags, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->StdInput, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdInput, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->StdOutput, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdOutput, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->StdError, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdError, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
-    __atomic_store_n(&p64->WindowFlags, __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    void *ch = nullptr, *si = nullptr, *so = nullptr, *se = nullptr;
+    uint32_t cf = 0, wf = 0;
+    if (tt_peek_ptr(&pp->ConsoleHandle, &ch)) peb64_poke_u64(&p64->ConsoleHandle, (uint64_t)(uintptr_t)ch);
+    if (tt_peek_u32(&pp->ConsoleFlags, &cf))  tt_poke<true>((uint32_t *)&p64->ConsoleFlags, cf);
+    if (tt_peek_ptr(&pp->StdInput, &si))      peb64_poke_u64(&p64->StdInput, (uint64_t)(uintptr_t)si);
+    if (tt_peek_ptr(&pp->StdOutput, &so))     peb64_poke_u64(&p64->StdOutput, (uint64_t)(uintptr_t)so);
+    if (tt_peek_ptr(&pp->StdError, &se))      peb64_poke_u64(&p64->StdError, (uint64_t)(uintptr_t)se);
+    if (tt_peek_u32(&pp->WindowFlags, &wf))   tt_poke<true>((uint32_t *)&p64->WindowFlags, wf);
 }
 
 static void peb64_params_init(void)

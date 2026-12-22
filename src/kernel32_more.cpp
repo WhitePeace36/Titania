@@ -1212,8 +1212,8 @@ void tt_ctrl_handlers_reset(void)
 
 static WINAPI BOOL tt_SetConsoleCtrlHandler(BOOL (WINAPI *h)(DWORD), BOOL add)
 {
-    tt::ScopedLock l(ctrl_lock);
     if (!h) { tt_ctrl_c_set_ignored(add != FALSE); return TRUE; }
+    tt::ScopedLock l(ctrl_lock);
     if (add) {
         if (!ctrl_start_locked()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
         ctrl_handlers.push_back(h);

@@ -212,52 +212,65 @@ static inline HANDLE *peb_std_slot(int i, bool write = false)
 HANDLE tt_std_handle(int fd)
 {
     if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
-    tt::ScopedLock l(std_handles_lock);
-    if (!std_handles_set[fd]) {
-        if (HANDLE *rslot = peb_std_slot(fd, false)) {
-            HANDLE existing = __atomic_load_n(rslot, __ATOMIC_RELAXED);
-            if (existing) {
-                __atomic_store_n(&std_handles[fd], existing, __ATOMIC_RELAXED);
-                __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
-                return existing;
+    HANDLE h_new = nullptr;
+    bool need_sync = false;
+    {
+        tt::ScopedLock l(std_handles_lock);
+        if (!std_handles_set[fd]) {
+            if (HANDLE *rslot = peb_std_slot(fd, false)) {
+                HANDLE existing = __atomic_load_n(rslot, __ATOMIC_RELAXED);
+                if (existing) {
+                    __atomic_store_n(&std_handles[fd], existing, __ATOMIC_RELAXED);
+                    __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
+                    return existing;
+                }
             }
+            tt_object *o = file_obj(fd, NULL);
+            if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            HANDLE h = tt_handle_alloc(o);
+            if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+            /* inheritable, as the std handles a Windows process starts with (console ones, a redirecting parent's): a
+             * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
+            tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
+            __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
+            if (HANDLE *wslot = peb_std_slot(fd, true)) {
+                __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
+                need_sync = true;
+            }
+            __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
+            h_new = h;
+        } else {
+            HANDLE *rslot = peb_std_slot(fd, false);
+            return rslot ? __atomic_load_n(rslot, __ATOMIC_RELAXED) : __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
         }
-        tt_object *o = file_obj(fd, NULL);
-        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        HANDLE h = tt_handle_alloc(o);
-        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-        /* inheritable, as the std handles a Windows process starts with (console ones, a redirecting parent's): a
-         * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
-        tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
-        __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
-        if (HANDLE *wslot = peb_std_slot(fd, true)) {
-            __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
-#if !TT_64
-            tt_peb64_params_sync_std_console();
-#endif
-        }
-        __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
-        return h;
     }
-    HANDLE *rslot = peb_std_slot(fd, false);
-    return rslot ? __atomic_load_n(rslot, __ATOMIC_RELAXED) : __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
+#if !TT_64
+    if (need_sync) tt_peb64_params_sync_std_console();
+#else
+    (void)need_sync;
+#endif
+    return h_new;
 }
 
 /* a child's std handle is the handle it inherited at the parent's value (spawn.cpp), as on Windows */
 void tt_std_handle_adopt(int i, HANDLE h)
 {
     if (i < 0 || i > 2) return;
+    bool need_sync = false;
     {
         tt::ScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
         if (HANDLE *slot = peb_std_slot(i, true)) {
             __atomic_store_n(slot, h, __ATOMIC_RELAXED);
-#if !TT_64
-            tt_peb64_params_sync_std_console();
-#endif
+            need_sync = true;
         }
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
+#if !TT_64
+    if (need_sync) tt_peb64_params_sync_std_console();
+#else
+    (void)need_sync;
+#endif
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
     struct stat a, b;
     if (o && o->u.file.fd > 2 && !fstat(o->u.file.fd, &a) && (S_ISFIFO(a.st_mode) || S_ISSOCK(a.st_mode)) && !fstat(i, &b)
@@ -303,15 +316,21 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
 {
     int i = n == (DWORD)-10 ? 0 : n == (DWORD)-11 ? 1 : n == (DWORD)-12 ? 2 : -1;
     if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    tt::ScopedLock l(std_handles_lock);
-    __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
-    if (HANDLE *slot = peb_std_slot(i, true)) {
-        __atomic_store_n(slot, h, __ATOMIC_RELAXED);
-#if !TT_64
-        tt_peb64_params_sync_std_console();
-#endif
+    bool need_sync = false;
+    {
+        tt::ScopedLock l(std_handles_lock);
+        __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
+        if (HANDLE *slot = peb_std_slot(i, true)) {
+            __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+            need_sync = true;
+        }
+        __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
+#if !TT_64
+    if (need_sync) tt_peb64_params_sync_std_console();
+#else
+    (void)need_sync;
+#endif
     return TRUE;
 }
 

@@ -9110,8 +9110,7 @@ tt_module *tt_load_exe(const char *unix_path)
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
 #if !TT_64
-    extern uint8_t *tt_peb64_shadow;
-    if (tt_peb64_shadow) *(uint64_t *)(tt_peb64_shadow + 0x10) = (uint64_t)(uintptr_t)m->base;
+    tt_peb64_store_ptr(PEB64_ImageBaseAddress, m->base);
 #endif
     if (m->relocated) {
         __atomic_fetch_or((uint8_t *)(tt_peb + PEB_BitField), PEB_BF_DYNAMICALLY_RELOCATED, __ATOMIC_RELEASE);

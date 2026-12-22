@@ -256,6 +256,23 @@ static DWORD spawn_self(const char *arg, DWORD flags, const char *env_k, const c
     return ec;
 }
 
+typedef struct {
+    void *page;
+    volatile LONG stop;
+} race_prot_arg;
+
+static DWORD WINAPI race_prot_proc(void *arg)
+{
+    race_prot_arg *a = (race_prot_arg *)arg;
+    DWORD oldp = 0;
+    for (int i = 0; i < 400 && !InterlockedCompareExchange(&a->stop, 0, 0); i++) {
+        VirtualProtect(a->page, 0x1000, (i & 1) ? PAGE_READWRITE : PAGE_NOACCESS, &oldp);
+        SwitchToThread();
+    }
+    VirtualProtect(a->page, 0x1000, PAGE_READWRITE, &oldp);
+    return 0;
+}
+
 static void test_wow64_peb64_teb64(void)
 {
     HMODULE ntdll = GetModuleHandleA("ntdll.dll");
@@ -428,6 +445,57 @@ static void test_wow64_peb64_teb64(void)
     CHK(SetConsoleCtrlHandler(NULL, FALSE), "SetConsoleCtrlHandler(NULL, FALSE)");
     CHK(read_mem64(rvm64, GetCurrentProcess(), rupp64 + 0x18, &cflags64, 4) && (cflags64 & 1u) == 0,
         "RUPP64.ConsoleFlags clear=0x%x", cflags64);
+
+    /* 8b. Review #440 Findings 1 & 2: >4 GiB PEB64+0x20 sentinel must not truncate/corrupt 32-bit
+     * guest memory, PAGE_NOACCESS PEB64+0x20 must not crash, and concurrent VirtualProtect toggle
+     * during SetStdHandle/SetConsoleCtrlHandler must not trigger tt_host_fault_fatal. */
+    {
+        uint64_t *peb64_pp_slot = (uint64_t *)(uintptr_t)(peb64 + 0x020);
+        uint64_t orig_rupp64 = *peb64_pp_slot;
+        uint8_t *victim = (uint8_t *)VirtualAlloc(NULL, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHK(victim != NULL, "VirtualAlloc(victim)");
+        if (victim) {
+            memset(victim, 0xA5, 0x1000);
+            *peb64_pp_slot = 0x100000000ULL | (uint64_t)(uintptr_t)victim;
+            CHK(SetStdHandle(STD_ERROR_HANDLE, sentinel), "SetStdHandle with >4G PEB64+0x20");
+            CHK(SetConsoleCtrlHandler(NULL, TRUE), "SetConsoleCtrlHandler(TRUE) with >4G PEB64+0x20");
+            CHK(SetEnvironmentVariableA("TT_PEB64_HI_TEST", "1"), "SetEnv with >4G PEB64+0x20");
+            CHK(SetCurrentDirectoryA("."), "SetCwd with >4G PEB64+0x20");
+            int untouched = 1;
+            for (size_t i = 0; i < 0x1000; i++) {
+                if (victim[i] != 0xA5) { untouched = 0; break; }
+            }
+            CHK(untouched, ">4 GiB PEB64+0x20 truncated and corrupted victim_buf!");
+
+            DWORD oldp = 0;
+            CHK(VirtualProtect(victim, 0x1000, PAGE_NOACCESS, &oldp), "VirtualProtect(NOACCESS)");
+            *peb64_pp_slot = (uint64_t)(uintptr_t)victim;
+            CHK(SetStdHandle(STD_ERROR_HANDLE, orig_err), "SetStdHandle with NOACCESS PEB64+0x20");
+            CHK(SetConsoleCtrlHandler(NULL, FALSE), "SetConsoleCtrlHandler(FALSE) with NOACCESS PEB64+0x20");
+            CHK(SetEnvironmentVariableA("TT_PEB64_HI_TEST", NULL), "UnsetEnv with NOACCESS PEB64+0x20");
+
+            /* Concurrent PAGE_NOACCESS/PAGE_READWRITE toggle during RUPP64 sync */
+            VirtualProtect(victim, 0x1000, PAGE_READWRITE, &oldp);
+            race_prot_arg ra = { victim, 0 };
+            HANDLE rth = CreateThread(NULL, 0, race_prot_proc, &ra, 0, NULL);
+            CHK(rth != NULL, "CreateThread(race_prot)");
+            for (int i = 0; i < 400; i++) {
+                SetStdHandle(STD_ERROR_HANDLE, orig_err);
+                SetConsoleCtrlHandler(NULL, FALSE);
+            }
+            InterlockedExchange(&ra.stop, 1);
+            if (rth) {
+                WaitForSingleObject(rth, 5000);
+                CloseHandle(rth);
+            }
+
+            *peb64_pp_slot = orig_rupp64;
+            VirtualFree(victim, 0, MEM_RELEASE);
+            CHK(SetStdHandle(STD_ERROR_HANDLE, orig_err), "restore orig_err after #440 test");
+            CHK(read_mem64(rvm64, GetCurrentProcess(), orig_rupp64 + 0x30, &std_err64, 8) &&
+                std_err64 == (uint64_t)(uintptr_t)orig_err, "orig RUPP64 sync resumed");
+        }
+    }
 
     FreeConsole();
     uint64_t conh64 = 0xDEADBEEFULL;
