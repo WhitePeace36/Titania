@@ -2945,13 +2945,23 @@ static HRESULT ds_disp_get_ids(const DsDispEntry *tbl, size_t ntbl, const GUID &
     return hr;
 }
 
+static bool ds_disp_get_var_arg(DISPPARAMS *p, UINT idx, VARIANT *out)
+{
+    if (!p || !tt_mem_readable(p, sizeof(*p))) return false;
+    DISPPARAMS dp{};
+    memcpy(&dp, p, sizeof(dp));
+    if (dp.cArgs > 256u || idx >= dp.cArgs || !dp.rgvarg) return false;
+    size_t total = 0;
+    if (!tt::checked_mul((size_t)dp.cArgs, sizeof(VARIANT), &total) || !tt_mem_readable(dp.rgvarg, total)) return false;
+    UINT slot = dp.cArgs - 1u - idx;
+    memcpy(out, dp.rgvarg + slot, sizeof(VARIANT));
+    return true;
+}
+
 static bool ds_disp_get_long_arg(DISPPARAMS *p, UINT idx, LONG *out)
 {
-    if (!p || !tt_mem_readable(p, sizeof(*p)) || idx >= p->cArgs || !p->rgvarg) return false;
-    UINT slot = p->cArgs - 1u - idx;
-    if (!tt_mem_readable(p->rgvarg + slot, sizeof(VARIANT))) return false;
     VARIANT src{};
-    memcpy(&src, p->rgvarg + slot, sizeof(VARIANT));
+    if (!ds_disp_get_var_arg(p, idx, &src)) return false;
     if (src.vt == VT_I4) { *out = src.lVal; return true; }
     if (src.vt == VT_I2) { *out = src.iVal; return true; }
     if (src.vt == VT_BOOL) { *out = src.boolVal ? -1 : 0; return true; }
@@ -2965,11 +2975,8 @@ static bool ds_disp_get_long_arg(DISPPARAMS *p, UINT idx, LONG *out)
 
 static bool ds_disp_get_ptr_arg(DISPPARAMS *p, UINT idx, LONG_PTR *out)
 {
-    if (!p || !tt_mem_readable(p, sizeof(*p)) || idx >= p->cArgs || !p->rgvarg) return false;
-    UINT slot = p->cArgs - 1u - idx;
-    if (!tt_mem_readable(p->rgvarg + slot, sizeof(VARIANT))) return false;
     VARIANT src{};
-    memcpy(&src, p->rgvarg + slot, sizeof(VARIANT));
+    if (!ds_disp_get_var_arg(p, idx, &src)) return false;
     if (src.vt == VT_I8) { *out = (LONG_PTR)src.llVal; return true; }
     if (src.vt == VT_UI8) { *out = (LONG_PTR)src.ullVal; return true; }
     if (src.vt == VT_I4) { *out = (LONG_PTR)src.lVal; return true; }
@@ -3059,10 +3066,11 @@ HRESULT VideoWindowImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DI
     switch (id) {
     case 1:
         if (is_put) {
-            if (!p || !tt_mem_readable(p, sizeof(*p)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
+            VARIANT src{};
+            if (!ds_disp_get_var_arg(p, 0, &src))
                 return (HRESULT)0x8002000Eu; /* DISP_E_BADPARAMCOUNT */
             VARIANT s{}; tt_VariantInit(&s);
-            if (tt_VariantChangeType(&s, &p->rgvarg[0], 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
+            if (tt_VariantChangeType(&s, &src, 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
             hr = put_Caption(s.bstrVal);
             tt_VariantClear(&s);
             return hr;

@@ -959,10 +959,22 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
                 size_t sz = 0;
                 if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &sz) || !tt_mem_writable(rgelt, sz)) return E_POINTER;
                 ULONG got = 0;
+                size_t start_pos = pos_;
                 while (got < celt && pos_ < items_.size()) {
                     tt_shdocvw_com::STATPROPSTG_sd st{};
-                    if (!items_[pos_].name.empty())
+                    if (!items_[pos_].name.empty()) {
                         st.lpwstrName = tt_co_wcsdup_alloc((const WCHAR *)items_[pos_].name.c_str());
+                        if (!st.lpwstrName) {
+                            for (ULONG j = 0; j < got; ++j) {
+                                tt_shdocvw_com::STATPROPSTG_sd prev{};
+                                memcpy(&prev, rgelt + j, sizeof(prev));
+                                if (prev.lpwstrName) tt_CoTaskMemFree(prev.lpwstrName);
+                            }
+                            memset(rgelt, 0, sz);
+                            pos_ = start_pos;
+                            return E_OUTOFMEMORY;
+                        }
+                    }
                     st.propid = items_[pos_].propid;
                     st.vt = items_[pos_].vt;
                     memcpy(rgelt + got, &st, sizeof(st));
@@ -1283,7 +1295,7 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             typedef BOOL (WINAPI *sgp_t)(const void *, WCHAR *);
             auto fn = (sgp_t)tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
             if (!fn) return E_FAIL;
-            WCHAR path[32768];
+            WCHAR path[260];
             path[0] = 0;
             if (!fn(pidl, path) || !path[0]) return E_INVALIDARG;
             return owner->SetURL(path, 0);
@@ -2018,13 +2030,39 @@ public:
         size_t sz = 0;
         if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &sz) || !tt_mem_writable(rgelt, sz)) return E_POINTER;
         ULONG got = 0;
+        size_t start_pos = pos_;
         while (got < celt && pos_ < entries_.size()) {
             const auto &e = entries_[pos_++];
             if (!matches(e)) continue;
             STATURL_shdoc st{};
             st.cbSize = sizeof(st);
             st.pwcsUrl = tt_co_wcsdup_alloc((const WCHAR *)e.url.c_str());
-            st.pwcsTitle = e.title.empty() ? nullptr : tt_co_wcsdup_alloc((const WCHAR *)e.title.c_str());
+            if (!st.pwcsUrl) {
+                for (ULONG j = 0; j < got; ++j) {
+                    STATURL_shdoc prev{};
+                    memcpy(&prev, rgelt + j, sizeof(prev));
+                    if (prev.pwcsUrl) tt_CoTaskMemFree(prev.pwcsUrl);
+                    if (prev.pwcsTitle) tt_CoTaskMemFree(prev.pwcsTitle);
+                }
+                memset(rgelt, 0, sz);
+                pos_ = start_pos;
+                return E_OUTOFMEMORY;
+            }
+            if (!e.title.empty()) {
+                st.pwcsTitle = tt_co_wcsdup_alloc((const WCHAR *)e.title.c_str());
+                if (!st.pwcsTitle) {
+                    tt_CoTaskMemFree(st.pwcsUrl);
+                    for (ULONG j = 0; j < got; ++j) {
+                        STATURL_shdoc prev{};
+                        memcpy(&prev, rgelt + j, sizeof(prev));
+                        if (prev.pwcsUrl) tt_CoTaskMemFree(prev.pwcsUrl);
+                        if (prev.pwcsTitle) tt_CoTaskMemFree(prev.pwcsTitle);
+                    }
+                    memset(rgelt, 0, sz);
+                    pos_ = start_pos;
+                    return E_OUTOFMEMORY;
+                }
+            }
             st.ftLastVisited = e.visited;
             st.ftLastUpdated = e.updated;
             st.ftExpires = e.expires;
@@ -2136,10 +2174,17 @@ public:
         if (st_void) {
             STATURL_shdoc st{};
             st.cbSize = sizeof(st);
-            if (!(dwFlags & 0x00020000u /* STATURL_QUERYFLAG_NOURL */))
+            if (!(dwFlags & 0x00020000u /* STATURL_QUERYFLAG_NOURL */)) {
                 st.pwcsUrl = tt_co_wcsdup_alloc((const WCHAR *)found.url.c_str());
-            if (!(dwFlags & 0x00040000u /* STATURL_QUERYFLAG_NOTITLE */) && !found.title.empty())
+                if (!st.pwcsUrl) return E_OUTOFMEMORY;
+            }
+            if (!(dwFlags & 0x00040000u /* STATURL_QUERYFLAG_NOTITLE */) && !found.title.empty()) {
                 st.pwcsTitle = tt_co_wcsdup_alloc((const WCHAR *)found.title.c_str());
+                if (!st.pwcsTitle) {
+                    if (st.pwcsUrl) tt_CoTaskMemFree(st.pwcsUrl);
+                    return E_OUTOFMEMORY;
+                }
+            }
             st.ftLastVisited = found.visited;
             st.ftLastUpdated = found.updated;
             st.ftExpires = found.expires;
@@ -2156,6 +2201,7 @@ public:
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         size_t ulen = 0;
         if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
+        std::u16string url_copy((const char16_t *)pocsUrl, ulen);
         GUID g{};
         memcpy(&g, piid, sizeof(GUID));
         typedef HRESULT (WINAPI *cum_t)(ttcom::IMoniker *, LPCWSTR, ttcom::IMoniker **);
@@ -2163,7 +2209,7 @@ public:
         auto fn_cum = (cum_t)tt_builtin_lookup("urlmon", "CreateURLMoniker");
         if (!fn_cum) return E_FAIL;
         ttcom::IMoniker *mk = nullptr;
-        HRESULT hr = fn_cum(nullptr, pocsUrl, &mk);
+        HRESULT hr = fn_cum(nullptr, (LPCWSTR)url_copy.c_str(), &mk);
         if (hr < 0 || !mk) return hr < 0 ? hr : E_FAIL;
         static const GUID kIID_IMoniker = { 0x0000000f, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
         if (g == IID_IUnknown || g == kIID_IMoniker) {
@@ -2172,9 +2218,15 @@ public:
         }
         ttcom::IBindCtx *bc = nullptr;
         if (auto fn_cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx")) fn_cbc(0, &bc);
-        hr = bc ? mk->BindToObject(bc, nullptr, g, ppvOut) : E_FAIL;
-        if (bc) bc->Release();
-        mk->Release();
+        if (bc) {
+            tt::AppCall app;
+            hr = mk->BindToObject(bc, nullptr, g, ppvOut);
+            bc->Release();
+            mk->Release();
+        } else {
+            { tt::AppCall app; mk->Release(); }
+            hr = E_FAIL;
+        }
         return hr;
     }
     HRESULT WINAPI EnumUrls(void **ppEnum) override
@@ -2285,13 +2337,21 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
         }
         HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *ppfti) override
         {
-            HRESULT hr = Initialize(pidlRoot);
-            if (hr < 0) return hr;
+            std::vector<BYTE> root_copy;
+            if (pidlRoot) {
+                size_t len = pidl_byte_len(pidlRoot);
+                if (!len) return E_INVALIDARG;
+                root_copy.assign((const BYTE *)pidlRoot, (const BYTE *)pidlRoot + len);
+            }
+            bool has_ti = false;
+            std::vector<BYTE> tpidl;
+            std::u16string tpn, tnp;
+            DWORD tattrs = 0;
+            int tcsidl = -1;
             if (ppfti) {
                 if (!tt_mem_readable(ppfti, sizeof(tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd))) return E_INVALIDARG;
                 tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd ti{};
                 memcpy(&ti, ppfti, sizeof(ti));
-                std::vector<BYTE> tpidl;
                 if (ti.pidlTargetFolder) {
                     size_t len = pidl_byte_len(ti.pidlTargetFolder);
                     if (!len) return E_INVALIDARG;
@@ -2300,13 +2360,20 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
                 size_t pn_len = 0, np_len = 0;
                 while (pn_len < 260 && ti.szTargetParsingName[pn_len]) ++pn_len;
                 while (np_len < 260 && ti.szNetworkProvider[np_len]) ++np_len;
-                tt::ScopedLock lk(o_->mu_);
+                tpn.assign((const char16_t *)ti.szTargetParsingName, pn_len);
+                tnp.assign((const char16_t *)ti.szNetworkProvider, np_len);
+                tattrs = ti.dwAttributes;
+                tcsidl = ti.csidl;
+                has_ti = true;
+            }
+            tt::ScopedLock lk(o_->mu_);
+            o_->pidl_ = std::move(root_copy);
+            if (has_ti) {
                 o_->target_pidl_ = std::move(tpidl);
-                o_->target_parsing_name_.assign((const char16_t *)ti.szTargetParsingName, pn_len);
-                o_->network_provider_.assign((const char16_t *)ti.szNetworkProvider, np_len);
-                o_->target_attrs_ = ti.dwAttributes;
-                o_->target_csidl_ = ti.csidl;
-                o_->has_target_info_ = true;
+                o_->target_parsing_name_ = std::move(tpn);
+                o_->network_provider_ = std::move(tnp);
+                o_->target_attrs_ = tattrs;
+                o_->target_csidl_ = tcsidl;
             }
             return S_OK;
         }
@@ -2345,7 +2412,6 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
     std::u16string network_provider_;
     DWORD target_attrs_ = 0;
     int target_csidl_ = -1;
-    bool has_target_info_ = false;
     PersistFolderTearOff pf_{ this };
 
     tt_shdocvw_com::IShellFolder_sd *bind_target_folder()

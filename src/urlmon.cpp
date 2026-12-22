@@ -11650,6 +11650,8 @@ static WINAPI HRESULT tt_HlinkSimpleNavigateToMoniker(ttcom::IMoniker *pmkTarget
     }
     if (pmkTarget) {
         if (!tt_probe_com_iface(pmkTarget, 10, true)) return E_INVALIDARG_;
+        if (pbc && !tt_probe_com_iface(pbc, 13, true)) return E_INVALIDARG_;
+        if (pbsc && !tt_probe_com_iface(pbsc, 3, true)) return E_INVALIDARG_;
         ttcom::IBindCtx *bc = pbc;
         bool own_bc = false;
         if (!bc) {
@@ -11661,7 +11663,7 @@ static WINAPI HRESULT tt_HlinkSimpleNavigateToMoniker(ttcom::IMoniker *pmkTarget
         tt::IUnknown *obj = nullptr;
         HRESULT hr = E_FAIL_;
         { tt::AppCall app; hr = pmkTarget->BindToObject(bc, nullptr, IID_IUnknown, (void **)&obj); }
-        if (obj) { tt::AppCall app; obj->Release(); }
+        if (obj && tt_probe_com_iface(obj, 3, true)) { tt::AppCall app; obj->Release(); }
         if (own_bc) { tt::AppCall app; bc->Release(); }
         return hr;
     }

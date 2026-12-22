@@ -109,6 +109,59 @@ static IMonikerVtbl g_mmk_vtbl = {
     (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub
 };
 
+static HRESULT WINAPI mmk_bindobj_badret(IMoniker *s, IBindCtx *pbc, IMoniker *left, REFIID riid, void **out)
+{
+    T_MockMoniker *m = (T_MockMoniker *)s;
+    (void)pbc; (void)left; (void)riid;
+    InterlockedIncrement(&m->bind_calls);
+    if (out) *out = (void *)(uintptr_t)0xdeadbeefu;
+    return S_OK;
+}
+static IMonikerVtbl g_mmk_badret_vtbl = {
+    mmk_qi, mmk_addref, mmk_rel, mmk_gclsid, mmk_dirty, mmk_load, mmk_save, mmk_sz,
+    mmk_bindobj_badret,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub
+};
+
+/* Re-entrant IUnknown whose AddRef destroys a RichEdit HWND (pins Finding 2 tom_pin/detach) */
+typedef struct T_DestroyOnAddRef {
+    IUnknown iface;
+    LONG refs;
+    HWND target_hwnd;
+} T_DestroyOnAddRef;
+static HRESULT WINAPI doa_qi(IUnknown *s, REFIID riid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown)) { *out = s; InterlockedIncrement(&((T_DestroyOnAddRef *)s)->refs); return S_OK; }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI doa_addref(IUnknown *s)
+{
+    T_DestroyOnAddRef *d = (T_DestroyOnAddRef *)s;
+    ULONG r = (ULONG)InterlockedIncrement(&d->refs);
+    if (d->target_hwnd) {
+        HWND h = d->target_hwnd;
+        d->target_hwnd = NULL;
+        DestroyWindow(h);
+    }
+    return r;
+}
+static ULONG WINAPI doa_rel(IUnknown *s) { return (ULONG)InterlockedDecrement(&((T_DestroyOnAddRef *)s)->refs); }
+static IUnknownVtbl g_doa_vtbl = { doa_qi, doa_addref, doa_rel };
+
+/* Fake COM object with NULL AddRef slot (pins Finding 2 strict vtable slot probe) */
+static void *g_null_addref_vtbl[23] = { (void *)mock_unk_qi, NULL, (void *)mock_unk_rel };
+static void *g_null_slot22_vtbl[23] = {
+    (void *)mmk_qi, (void *)mmk_addref, (void *)mmk_rel, (void *)mmk_gclsid, (void *)mmk_dirty,
+    (void *)mmk_load, (void *)mmk_save, (void *)mmk_sz, (void *)mmk_bindobj,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub,
+    (void *)mmk_stub, (void *)mmk_stub, (void *)mmk_stub, NULL
+};
+
 /* ---- Part 1a: DEBUG_PROCESS PEB64.NtGlobalFlag check ---- */
 static int run_debuggee_check(void)
 {
@@ -362,6 +415,15 @@ static void test_part2_shdocvw(void)
                   ti_out.csidl == CSIDL_DRIVES, "GetFolderTargetInfo");
             if (ti_out.pidlTargetFolder) CoTaskMemFree(ti_out.pidlTargetFolder);
 
+            /* Finding 7: invalid ppfti must NOT partially mutate pidl_ */
+            BYTE pidl2[6] = { 4, 0, 0xAA, 0xBB, 0, 0 };
+            CHECK(IPersistFolder3_InitializeEx(pf3, NULL, (LPCITEMIDLIST)pidl2, (const PERSIST_FOLDER_TARGET_INFO *)(uintptr_t)0xdeadbeefu) == E_INVALIDARG,
+                  "InitializeEx bad ppfti -> E_INVALIDARG");
+            LPITEMIDLIST cur_pidl = NULL;
+            CHECK(IPersistFolder3_GetCurFolder(pf3, &cur_pidl) == S_OK && cur_pidl && cur_pidl->mkid.cb == 0,
+                  "InitializeEx bad ppfti preserved prior pidl_");
+            if (cur_pidl) CoTaskMemFree(cur_pidl);
+
             IEnumIDList *eil = NULL;
             hr = IShellFolder_EnumObjects(fsf, NULL, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS, &eil);
             CHECK(hr != E_NOTIMPL, "FolderShortcut::EnumObjects hr=%#lx (not E_NOTIMPL)", (unsigned long)hr);
@@ -449,8 +511,13 @@ static void test_part2_dshow_render(void)
             DISPPARAMS dp0 = { NULL, NULL, 0, 0 };
             CHECK(IBasicAudio_Invoke(ba, did, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &res, NULL, NULL) == S_OK &&
                   res.vt == VT_I4 && res.lVal == -2500, "Invoke get Volume=%ld", (long)res.lVal);
+            DISPID did_vol = did;
             LPOLESTR bad = (LPOLESTR)L"NoSuchProp";
             CHECK(IBasicAudio_GetIDsOfNames(ba, &IID_NULL, &bad, 1, 0, &did) == DISP_E_UNKNOWNNAME, "Unknown name");
+            /* Finding 4: cArgs wrap overflow check (i386 0x10000001 * 16 wraps) */
+            DISPPARAMS dp_wrap = { &arg, &propput, 0x10000001u, 1 };
+            CHECK(IBasicAudio_Invoke(ba, did_vol, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dp_wrap, NULL, NULL, NULL) == DISP_E_TYPEMISMATCH,
+                  "IBasicAudio Invoke cArgs wrap -> DISP_E_TYPEMISMATCH");
             IBasicAudio_Release(ba);
         }
         IBaseFilter_Release(ar);
@@ -561,6 +628,12 @@ static void test_part2_dshow_classes(void)
                 CHECK(IMoniker_ComposeWith(mk, mk, TRUE, &comp) == MK_E_NEEDGENERIC && comp == NULL, "DeviceMoniker ComposeWith(onlyNonGeneric)");
                 CHECK(IMoniker_ComposeWith(mk, mk, FALSE, &comp) == S_OK && comp != NULL, "DeviceMoniker ComposeWith(generic)");
                 if (comp) IMoniker_Release(comp);
+                /* Finding 2: strict 23-slot non-null vtable probe rejects NULL slot 22 */
+                void *bad_mk = &g_null_slot22_vtbl;
+                CHECK(IMoniker_ComposeWith(mk, (IMoniker *)&bad_mk, FALSE, &comp) == E_INVALIDARG && comp == NULL,
+                      "DeviceMoniker ComposeWith NULL slot 22 -> E_INVALIDARG");
+                CHECK(IMoniker_RelativePathTo(mk, (IMoniker *)&bad_mk, &rel) == E_INVALIDARG && rel == NULL,
+                      "DeviceMoniker RelativePathTo NULL slot 22 -> E_INVALIDARG");
                 IMoniker_Release(mk);
             }
             IEnumMoniker_Release(em);
@@ -584,6 +657,15 @@ static void test_part2_dshow_classes(void)
                     ITypeInfo *bti = (ITypeInfo *)0x1; DESCKIND dk = DESCKIND_FUNCDESC; BINDPTR bp;
                     CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"Foo", 0, 0, &bti, &dk, &bp) == S_OK && dk == DESCKIND_NONE && bti == NULL,
                           "WMP ITypeComp::Bind");
+                    /* Finding 1: unwritable out-pointer -> E_POINTER (no silent S_OK / fault) */
+                    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+                    if (ro) {
+                        CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"Foo", 0, 0, (ITypeInfo **)ro, &dk, &bp) == E_POINTER,
+                              "WMP ITypeComp::Bind unwritable -> E_POINTER");
+                        CHECK(ITypeComp_BindType(tc, (LPOLESTR)L"Foo", 0, (ITypeInfo **)ro, (ITypeComp **)ro) == E_POINTER,
+                              "WMP ITypeComp::BindType unwritable -> E_POINTER");
+                        VirtualFree(ro, 0, MEM_RELEASE);
+                    }
                     ITypeComp_Release(tc);
                 }
                 BSTR mops = (BSTR)0x1;
@@ -632,6 +714,12 @@ static void test_part2_dshow_classes(void)
             }
             CHECK(IOleObject_Unadvise(oo, cookie) == S_OK, "WMP Unadvise");
             CHECK(IOleObject_Unadvise(oo, cookie) == OLE_E_NOCONNECTION, "WMP Unadvise twice");
+            /* Finding 2: NULL AddRef slot rejected by strict probe */
+            void *bad_unk = &g_null_addref_vtbl;
+            CHECK(IOleObject_SetMoniker(oo, 0, (IMoniker *)&bad_unk) == E_POINTER, "WMP SetMoniker NULL AddRef -> E_POINTER");
+            cookie = 99;
+            CHECK(IOleObject_Advise(oo, (IAdviseSink *)&bad_unk, &cookie) == E_INVALIDARG && cookie == 0,
+                  "WMP Advise NULL AddRef -> E_INVALIDARG");
             IOleObject_Release(oo);
         }
         IUnknown_Release(wmp);
@@ -723,7 +811,21 @@ static void test_part2_richedit(void)
             if (ti) {
                 ITypeComp *tc = NULL;
                 CHECK(ITypeInfo_GetTypeComp(ti, &tc) == S_OK && tc, "TOM ITypeInfo::GetTypeComp");
-                if (tc) ITypeComp_Release(tc);
+                if (tc) {
+                    /* Finding 1: unwritable out-pointer -> E_POINTER */
+                    void *ro = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+                    if (ro) {
+                        DESCKIND dk = DESCKIND_NONE; BINDPTR bp;
+                        CHECK(ITypeComp_Bind(tc, (LPOLESTR)L"X", 0, 0, (ITypeInfo **)ro, &dk, &bp) == E_POINTER,
+                              "TOM ITypeComp::Bind unwritable -> E_POINTER");
+                        CHECK(ITypeComp_BindType(tc, (LPOLESTR)L"X", 0, (ITypeInfo **)ro, (ITypeComp **)ro) == E_POINTER,
+                              "TOM ITypeComp::BindType unwritable -> E_POINTER");
+                        CHECK(ITypeInfo_GetDocumentation(ti, -1, (BSTR *)ro, NULL, NULL, NULL) == E_POINTER,
+                              "TOM ITypeInfo::GetDocumentation unwritable -> E_POINTER");
+                        VirtualFree(ro, 0, MEM_RELEASE);
+                    }
+                    ITypeComp_Release(tc);
+                }
                 BSTR nm = NULL;
                 CHECK(ITypeInfo_GetDocumentation(ti, -1, &nm, NULL, NULL, NULL) == S_OK && nm &&
                       wcscmp(nm, L"ITextDocument") == 0, "TOM GetDocumentation(-1)");
@@ -737,6 +839,11 @@ static void test_part2_richedit(void)
             /* ITextDocument IDispatch */
             LPOLESTR tab_nm = (LPOLESTR)L"DefaultTabStop";
             DISPID did = -1;
+            /* Finding 4: non-IID_NULL -> DISP_E_UNKNOWNINTERFACE */
+            CHECK(doc->lpVtbl->GetIDsOfNames(doc, &IID_IUnknown, &tab_nm, 1, 0, &did) == DISP_E_UNKNOWNINTERFACE,
+                  "Doc GetIDsOfNames non-IID_NULL -> DISP_E_UNKNOWNINTERFACE");
+            CHECK(doc->lpVtbl->Invoke(doc, 5, &IID_IUnknown, 0, DISPATCH_PROPERTYGET, NULL, NULL, NULL, NULL) == DISP_E_UNKNOWNINTERFACE,
+                  "Doc Invoke non-IID_NULL -> DISP_E_UNKNOWNINTERFACE");
             CHECK(doc->lpVtbl->GetIDsOfNames(doc, &IID_NULL, &tab_nm, 1, 0, &did) == S_OK && did != -1, "Doc GetIDsOfNames(DefaultTabStop)");
             VARIANT arg, res;
             VariantInit(&arg); VariantInit(&res);
@@ -783,7 +890,51 @@ static void test_part2_richedit(void)
                         CHECK(IDispatch_Invoke(rf.pdispVal, bdid, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &bdp, NULL, NULL, NULL) == S_OK, "Font Invoke put Bold");
                         CHECK(IDispatch_Invoke(rf.pdispVal, bdid, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &br, NULL, NULL) == S_OK &&
                               br.vt == VT_I4 && br.lVal == -1, "Font Invoke get Bold=%ld", (long)br.lVal);
+                        /* Finding 4: cArgs wrap overflow check on TomFont */
+                        DISPPARAMS bdp_wrap = { &ba, &pp, 0x10000001u, 1 };
+                        CHECK(IDispatch_Invoke(rf.pdispVal, bdid, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &bdp_wrap, NULL, NULL, NULL) == DISP_E_TYPEMISMATCH,
+                              "TomFont Invoke cArgs wrap -> DISP_E_TYPEMISMATCH");
                         IDispatch_Release(rf.pdispVal);
+                    }
+                    /* Finding 4: TomPara::Invoke preserves other indents when putting Left/Right/FirstLineIndent */
+                    LPOLESTR pnm = (LPOLESTR)L"Para";
+                    DISPID pdid = -1;
+                    CHECK(rng->lpVtbl->GetIDsOfNames(rng, &IID_NULL, &pnm, 1, 0, &pdid) == S_OK, "Range GetIDsOfNames(Para)");
+                    VARIANT rp; VariantInit(&rp);
+                    CHECK(rng->lpVtbl->Invoke(rng, pdid, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &rp, NULL, NULL) == S_OK &&
+                          rp.vt == VT_DISPATCH && rp.pdispVal != NULL, "Range Invoke get Para");
+                    if (rp.vt == VT_DISPATCH && rp.pdispVal) {
+                        LPOLESTR lnm = (LPOLESTR)L"LeftIndent", rnm = (LPOLESTR)L"RightIndent", fnm2 = (LPOLESTR)L"FirstLineIndent";
+                        DISPID ldid = -1, rdid = -1, fdid2 = -1;
+                        CHECK(IDispatch_GetIDsOfNames(rp.pdispVal, &IID_NULL, &lnm, 1, 0, &ldid) == S_OK, "Para LeftIndent");
+                        CHECK(IDispatch_GetIDsOfNames(rp.pdispVal, &IID_NULL, &rnm, 1, 0, &rdid) == S_OK, "Para RightIndent");
+                        CHECK(IDispatch_GetIDsOfNames(rp.pdispVal, &IID_NULL, &fnm2, 1, 0, &fdid2) == S_OK, "Para FirstLineIndent");
+                        VARIANT pa, pr; VariantInit(&pa); VariantInit(&pr);
+                        DISPPARAMS pdp = { &pa, &pp, 1, 1 };
+                        pa.vt = VT_R4; pa.fltVal = 12.0f;
+                        CHECK(IDispatch_Invoke(rp.pdispVal, ldid, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &pdp, NULL, NULL, NULL) == S_OK, "Para put LeftIndent");
+                        pa.fltVal = 24.0f;
+                        CHECK(IDispatch_Invoke(rp.pdispVal, rdid, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &pdp, NULL, NULL, NULL) == S_OK, "Para put RightIndent");
+                        pa.fltVal = 6.0f;
+                        CHECK(IDispatch_Invoke(rp.pdispVal, fdid2, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &pdp, NULL, NULL, NULL) == S_OK, "Para put FirstLineIndent");
+                        CHECK(IDispatch_Invoke(rp.pdispVal, ldid, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &pr, NULL, NULL) == S_OK &&
+                              pr.vt == VT_R4 && pr.fltVal == 12.0f, "Para LeftIndent preserved (%.1f)", (double)pr.fltVal);
+                        CHECK(IDispatch_Invoke(rp.pdispVal, rdid, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &pr, NULL, NULL) == S_OK &&
+                              pr.vt == VT_R4 && pr.fltVal == 24.0f, "Para RightIndent preserved (%.1f)", (double)pr.fltVal);
+                        CHECK(IDispatch_Invoke(rp.pdispVal, fdid2, &IID_NULL, 0, DISPATCH_PROPERTYGET, &dp0, &pr, NULL, NULL) == S_OK &&
+                              pr.vt == VT_R4 && pr.fltVal == 6.0f, "Para FirstLineIndent preserved (%.1f)", (double)pr.fltVal);
+                        IDispatch_Release(rp.pdispVal);
+                    }
+                    /* Finding 4: Range PUT Text uses rgvarg[cArgs - 1] (arg 0) */
+                    {
+                        VARIANT args2[2];
+                        VariantInit(&args2[0]); VariantInit(&args2[1]);
+                        args2[0].vt = VT_I4; args2[0].lVal = 999; /* extra trailing arg */
+                        args2[1].vt = VT_BSTR; args2[1].bstrVal = SysAllocString(L"Updated TOM");
+                        DISPPARAMS dp2 = { args2, &pp, 2, 1 };
+                        CHECK(rng->lpVtbl->Invoke(rng, tdid, &IID_NULL, 0, DISPATCH_PROPERTYPUT, &dp2, NULL, NULL, NULL) == S_OK,
+                              "Range PUT Text uses rgvarg[cArgs-1]");
+                        SysFreeString(args2[1].bstrVal);
                     }
                     rng->lpVtbl->Release(rng);
                 }
@@ -852,6 +1003,28 @@ static void test_part2_richedit(void)
         reo->lpVtbl->Release(reo);
     }
     DestroyWindow(hwnd);
+
+    /* Finding 2: re-entrant AttachMsgFilter AddRef destroying RichEdit HWND must not UAF/leak */
+    HWND hwnd2 = CreateWindowExW(0, L"RichEdit20W", L"DestroyTest", WS_CHILD | ES_MULTILINE,
+                                 0, 0, 100, 50, HWND_MESSAGE, NULL, NULL, NULL);
+    if (!hwnd2) hwnd2 = CreateWindowExW(0, L"RichEdit20W", L"DestroyTest", WS_OVERLAPPEDWINDOW | ES_MULTILINE,
+                                        0, 0, 100, 50, NULL, NULL, NULL, NULL);
+    if (hwnd2) {
+        IRichEditOle *reo2 = NULL;
+        SendMessageW(hwnd2, EM_GETOLEINTERFACE, 0, (LPARAM)&reo2);
+        if (reo2) {
+            static const IID kIID_ITextDocument2Old = { 0x01c25500, 0x4268, 0x11d1, { 0x88, 0x3a, 0x3c, 0x8b, 0x00, 0xc1, 0x00, 0x00 } };
+            T_ITextDocument2Old *doc2 = NULL;
+            if (SUCCEEDED(reo2->lpVtbl->QueryInterface(reo2, &kIID_ITextDocument2Old, (void **)&doc2)) && doc2) {
+                T_DestroyOnAddRef doa = { { &g_doa_vtbl }, 1, hwnd2 };
+                HRESULT dhr = doc2->lpVtbl->AttachMsgFilter(doc2, &doa.iface);
+                CHECK(dhr == (HRESULT)0x800401FFu, "AttachMsgFilter re-entrant destroy -> CO_E_RELEASED (hr=%#lx)", (unsigned long)dhr);
+                CHECK(doa.refs == 1, "AttachMsgFilter re-entrant destroy released filter (refs=%ld)", (long)doa.refs);
+                doc2->lpVtbl->Release(doc2);
+            }
+            reo2->lpVtbl->Release(reo2);
+        }
+    }
 }
 
 /* ---- Part 2e: urlmon (HlinkSimpleNavigateToMoniker, QueryAssociations) ---- */
@@ -869,6 +1042,14 @@ static void test_part2_urlmon(void)
         HRESULT hr = pNavMk(&mk.iface, NULL, NULL, NULL, NULL, NULL, 0, 0);
         CHECK(hr == S_OK && mk.bind_calls == 1, "HlinkSimpleNavigateToMoniker fallback BindToObject hr=%#lx calls=%ld",
               (unsigned long)hr, (long)mk.bind_calls);
+        /* Finding 3: unprobed pbc, pbsc, and bad returned obj pointer */
+        CHECK(pNavMk(&mk.iface, NULL, NULL, NULL, (IBindCtx *)(uintptr_t)0xdeadbeefu, NULL, 0, 0) == E_INVALIDARG,
+              "HlinkSimpleNavigateToMoniker bad pbc -> E_INVALIDARG");
+        CHECK(pNavMk(&mk.iface, NULL, NULL, NULL, NULL, (IBindStatusCallback *)(uintptr_t)0xdeadbeefu, 0, 0) == E_INVALIDARG,
+              "HlinkSimpleNavigateToMoniker bad pbsc -> E_INVALIDARG");
+        T_MockMoniker mk_bad = { { &g_mmk_badret_vtbl }, 1, 0 };
+        CHECK(pNavMk(&mk_bad.iface, NULL, NULL, NULL, NULL, NULL, 0, 0) == S_OK && mk_bad.bind_calls == 1,
+              "HlinkSimpleNavigateToMoniker bad returned obj does not fault on Release");
     }
 
     typedef HRESULT (WINAPI *QueryAssoc_t)(DWORD, DWORD, LPCWSTR, LPWSTR *);

@@ -2090,11 +2090,16 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!right || !tt_probe_com_iface(right)) return E_INVALIDARG;
+        if (!right || !tt_probe_com_iface(right, 23, true)) return E_INVALIDARG;
         if (only_if_not_generic) return (HRESULT)0x800401E2u; /* MK_E_NEEDGENERIC */
         typedef HRESULT (WINAPI *cgc_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **);
         auto fn = (cgc_t)tt_builtin_lookup("ole32", "CreateGenericComposite");
-        return fn ? fn(this, right, out) : E_FAIL;
+        if (!fn) return E_FAIL;
+        AddRef();
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = fn(this, right, out); }
+        Release();
+        return hr;
     }
     /* Non-composite (atomic) moniker returns S_OK with *out = NULL per MSDN IMoniker::Enum. */
     static HRESULT enum_atomic_moniker(ttcom::IEnumMoniker **out)
@@ -2111,14 +2116,18 @@ public:
     {
         if (!other) return E_INVALIDARG;
         if (other == this) return S_OK;
-        if (!tt_probe_com_iface(other)) return E_POINTER;
+        if (!tt_probe_com_iface(other, 21, true)) return E_POINTER;
         WCHAR *dn = nullptr;
-        HRESULT hr = other->GetDisplayName(nullptr, nullptr, &dn);
-        if (hr < 0 || !dn) return S_FALSE;
+        AddRef();
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = other->GetDisplayName(nullptr, nullptr, &dn); }
+        if (hr < 0 || !dn) { Release(); return S_FALSE; }
         std::u16string s;
         bool ok = safe_read_wstr(dn, 4096, &s);
         tt_CoTaskMemFree(dn);
-        return (ok && u16_ieq(s, display_name_.c_str())) ? S_OK : S_FALSE;
+        bool eq = ok && u16_ieq(s, display_name_.c_str());
+        Release();
+        return eq ? S_OK : S_FALSE;
     }
     HRESULT WINAPI Hash(DWORD *h) override
     {
@@ -2151,15 +2160,18 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (!other || !tt_probe_com_iface(other)) return E_INVALIDARG;
+        if (!other || !tt_probe_com_iface(other, 23, true)) return E_INVALIDARG;
+        AddRef();
         if (IsEqual(other) == S_OK) {
-            AddRef();
             *out = this;
             return (HRESULT)0x000401E5u; /* MK_S_HIM */
         }
         typedef HRESULT (WINAPI *mrp_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL);
         auto fn = (mrp_t)tt_builtin_lookup("ole32", "MonikerRelativePathTo");
-        return fn ? fn(this, other, out, TRUE) : (HRESULT)0x800401E8u /* MK_E_NOTBINDABLE */;
+        HRESULT hr = (HRESULT)0x800401E8u /* MK_E_NOTBINDABLE */;
+        if (fn) { tt::AppCall app; hr = fn(this, other, out, TRUE); }
+        Release();
+        return hr;
     }
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
     {
@@ -17411,17 +17423,22 @@ public:
     }
     HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
     {
-        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
-        if (pDescKind && tt_mem_writable(pDescKind, sizeof(*pDescKind))) *pDescKind = 0 /* DESCKIND_NONE */;
-        if (pBindPtr && tt_mem_writable(pBindPtr, sizeof(*pBindPtr))) memset(pBindPtr, 0, sizeof(*pBindPtr));
-        if (!ppTInfo || !pDescKind || !pBindPtr) return E_INVALIDARG;
+        bool ok_ti = ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo));
+        bool ok_dk = pDescKind && tt_mem_writable(pDescKind, sizeof(*pDescKind));
+        bool ok_bp = pBindPtr && tt_mem_writable(pBindPtr, sizeof(*pBindPtr));
+        if (ok_ti) *ppTInfo = nullptr;
+        if (ok_dk) *pDescKind = 0 /* DESCKIND_NONE */;
+        if (ok_bp) memset(pBindPtr, 0, sizeof(*pBindPtr));
+        if (!ok_ti || !ok_dk || !ok_bp) return E_POINTER;
         return S_OK;
     }
     HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
     {
-        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
-        if (ppTComp && tt_mem_writable(ppTComp, sizeof(*ppTComp))) *ppTComp = nullptr;
-        if (!ppTInfo || !ppTComp) return E_INVALIDARG;
+        bool ok_ti = ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo));
+        bool ok_tc = ppTComp && tt_mem_writable(ppTComp, sizeof(*ppTComp));
+        if (ok_ti) *ppTInfo = nullptr;
+        if (ok_tc) *ppTComp = nullptr;
+        if (!ok_ti || !ok_tc) return E_POINTER;
         return S_OK;
     }
 };
@@ -19342,9 +19359,17 @@ public:
             { -3, u"Hide", 0, 0 }
         };
         ULONG got = 0;
+        size_t start_idx = idx_;
         while (got < celt && idx_ < 5) {
+            WCHAR *nm = co_dup_u16(k_verbs[idx_].name);
+            if (!nm) {
+                for (ULONG j = 0; j < got; ++j) tt_CoTaskMemFree(rgelt[j].lpszVerbName);
+                memset(rgelt, 0, (size_t)celt * sizeof(*rgelt));
+                idx_ = start_idx;
+                return E_OUTOFMEMORY;
+            }
             rgelt[got].lVerb = k_verbs[idx_].verb;
-            rgelt[got].lpszVerbName = co_dup_u16(k_verbs[idx_].name);
+            rgelt[got].lpszVerbName = nm;
             rgelt[got].fuFlags = k_verbs[idx_].flags;
             rgelt[got].grfAttribs = k_verbs[idx_].attribs;
             ++idx_;
@@ -19399,17 +19424,22 @@ public:
         if (celt > 1 && !pceltFetched) return E_INVALIDARG;
         if (celt == 0) return S_OK;
         if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
+        AddRef();
         ULONG got = 0;
         while (got < celt && idx_ < items_.size()) {
-            memset(&rgelt[got], 0, sizeof(rgelt[got]));
-            rgelt[got].dwConnection = items_[idx_].cookie;
-            rgelt[got].pAdvSink = items_[idx_].sink.get();
-            if (rgelt[got].pAdvSink) { tt::AppCall ac; rgelt[got].pAdvSink->AddRef(); }
+            auto entry = items_[idx_];
+            STATDATA_wmp sd{};
+            sd.dwConnection = entry.cookie;
+            sd.pAdvSink = entry.sink.get();
+            if (sd.pAdvSink) { tt::AppCall ac; sd.pAdvSink->AddRef(); }
+            memcpy(rgelt + got, &sd, sizeof(sd));
             ++idx_;
             ++got;
         }
         if (pceltFetched) *pceltFetched = got;
-        return got == celt ? S_OK : S_FALSE;
+        HRESULT hr = got == celt ? S_OK : S_FALSE;
+        Release();
+        return hr;
     }
     HRESULT WINAPI Skip(ULONG celt) override
     {
@@ -19429,26 +19459,32 @@ public:
 
 HRESULT WINAPI WmpOleObjectTearOff::SetMoniker(DWORD, void *pmk)
 {
-    if (pmk && !tt_probe_com_iface(pmk)) return E_POINTER;
+    if (pmk && !tt_probe_com_iface(pmk, 3, true)) return E_POINTER;
+    owner_->AddRef();
     std::shared_ptr<tt::IUnknown> next = make_com_shared(static_cast<tt::IUnknown *>(pmk));
     std::shared_ptr<tt::IUnknown> old;
     pthread_mutex_lock(&owner_->lock_);
     old.swap(owner_->moniker_);
     owner_->moniker_ = next;
     pthread_mutex_unlock(&owner_->lock_);
+    old.reset();
+    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
 {
     if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
     *o = nullptr;
+    owner_->AddRef();
     std::shared_ptr<tt::IUnknown> cur;
     pthread_mutex_lock(&owner_->lock_);
     cur = owner_->moniker_;
     pthread_mutex_unlock(&owner_->lock_);
-    if (!cur) return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;
+    if (!cur) { owner_->Release(); return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */; }
     { tt::AppCall ac; cur->AddRef(); }
     *o = cur.get();
+    cur.reset();
+    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)
@@ -19461,7 +19497,8 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
 {
     if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
     *c = 0;
-    if (!pAdvSink || !tt_probe_com_iface(pAdvSink)) return E_INVALIDARG;
+    if (!pAdvSink || !tt_probe_com_iface(pAdvSink, 3, true)) return E_INVALIDARG;
+    owner_->AddRef();
     std::shared_ptr<tt::IUnknown> sp = make_com_shared(static_cast<tt::IUnknown *>(pAdvSink));
     pthread_mutex_lock(&owner_->lock_);
     DWORD cookie = owner_->next_advise_cookie_++;
@@ -19469,6 +19506,7 @@ HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
     owner_->advises_.push_back({ cookie, std::move(sp) });
     pthread_mutex_unlock(&owner_->lock_);
     *c = cookie;
+    owner_->Release();
     return S_OK;
 }
 HRESULT WINAPI WmpOleObjectTearOff::Unadvise(DWORD dwConnection)
