@@ -2099,6 +2099,7 @@ public:
         }
         if (need_poll) start_poll();
         else stop_poll();
+        reschedule_timers();
         return S_OK;
     }
     HRESULT WINAPI GetTimeSource(IMFPresentationTimeSource_ **src) override
@@ -2412,7 +2413,7 @@ void PresentationClock::stop_poll()
     poll_stop_ = true;
     pthread_cond_broadcast(&poll_cond_);
     if (has_poll_tid_ && pthread_equal(pthread_self(), poll_tid_)) return;
-    while (poll_running_) pthread_cond_wait(&poll_cond_, &lock_);
+    while (poll_running_ && poll_stop_) pthread_cond_wait(&poll_cond_, &lock_);
 }
 void PresentationClock::poll_proc(void *arg)
 {
@@ -2426,6 +2427,13 @@ void PresentationClock::poll_proc(void *arg)
     while (!c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING && c->source_ && !c->is_sys_source_) {
         next_ts.tv_nsec += TICK_NS;
         if (next_ts.tv_nsec >= 1000000000LL) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000LL; }
+        struct timespec cur_ts;
+        clock_gettime(CLOCK_MONOTONIC, &cur_ts);
+        if (next_ts.tv_sec < cur_ts.tv_sec || (next_ts.tv_sec == cur_ts.tv_sec && next_ts.tv_nsec < cur_ts.tv_nsec)) {
+            next_ts = cur_ts;
+            next_ts.tv_nsec += TICK_NS;
+            if (next_ts.tv_nsec >= 1000000000LL) { next_ts.tv_sec++; next_ts.tv_nsec -= 1000000000LL; }
+        }
         for (;;) {
             int rc = pthread_cond_clockwait(&c->poll_cond_, &c->lock_, CLOCK_MONOTONIC, &next_ts);
             if (rc == ETIMEDOUT || c->poll_stop_ || c->shutdown_ || c->state_ != MFCLOCK_STATE_RUNNING) break;
@@ -2442,6 +2450,8 @@ void PresentationClock::poll_proc(void *arg)
 
         std::vector<ClockTimerKey *> due;
         std::vector<ClockTimerKey *> to_release;
+        LONGLONG fwd_lim = (now <= INT64_MAX - 50000LL) ? (now + 50000LL) : INT64_MAX;
+        LONGLONG rev_lim = (now >= INT64_MIN + 50000LL) ? (now - 50000LL) : INT64_MIN;
         pthread_mutex_lock(&c->lock_);
         if (hr >= 0 && !c->poll_stop_ && !c->shutdown_ && c->state_ == MFCLOCK_STATE_RUNNING) {
             for (auto it = c->timers_.begin(); it != c->timers_.end(); ) {
@@ -2451,7 +2461,7 @@ void PresentationClock::poll_proc(void *arg)
                     to_release.push_back(k);
                     continue;
                 }
-                if (!k->relative && ((rate > 0.0f && k->target <= now + 50000LL) || (rate < 0.0f && k->target >= now - 50000LL))) {
+                if (!k->relative && ((rate > 0.0f && k->target <= fwd_lim) || (rate < 0.0f && k->target >= rev_lim))) {
                     if (!__atomic_exchange_n(&k->fired, true, __ATOMIC_ACQ_REL))
                         due.push_back(k);
                     else
@@ -2466,8 +2476,9 @@ void PresentationClock::poll_proc(void *arg)
         for (ClockTimerKey *k : to_release) k->Release();
 
         if (!due.empty()) {
-            std::sort(due.begin(), due.end(), [](ClockTimerKey *a, ClockTimerKey *b) {
-                return a->target != b->target ? a->target < b->target : a->order < b->order;
+            std::sort(due.begin(), due.end(), [rate](ClockTimerKey *a, ClockTimerKey *b) {
+                if (a->target != b->target) return rate < 0.0f ? (a->target > b->target) : (a->target < b->target);
+                return a->order < b->order;
             });
             for (ClockTimerKey *k : due) {
                 if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE)) {
@@ -2649,7 +2660,6 @@ public:
     HRESULT WINAPI SetRate(BOOL thin, float rate) override
     {
         if (thin) return MF_E_THINNING_UNSUPPORTED;
-        if (rate < 0) return MF_E_REVERSE_UNSUPPORTED;
         return c->set_rate(rate);
     }
     HRESULT WINAPI GetRate(BOOL *thin, float *rate) override
@@ -2884,6 +2894,7 @@ public:
     }
     HRESULT listen(IMFMediaEventGenerator_ *g, int kind)
     {
+        for (auto *l : listeners_) if (l->gen == g && l->kind == kind) return S_OK;
         if (kind == 0 || kind == 2) {
             std::vector<EventListener *> drop;
             EventListener *reused = nullptr;
@@ -3670,7 +3681,11 @@ public:
                         if (qhr >= 0 && tt_probe_com_iface(pr, 4, true)) {
                             HRESULT phr;
                             { tt::AppCall app; phr = pr->NotifyPreroll(start_pos_); pr->Release(); }
-                            if (phr >= 0) pr_cnt++;
+                            if (phr >= 0) {
+                                int matched = 0;
+                                for (const auto &b : branches_) if (b.media_sink == k.get()) matched++;
+                                pr_cnt += (matched > 0 ? matched : 1);
+                            }
                         } else if (qhr >= 0 && tt_probe_com_iface(pr, 3, true)) { tt::AppCall app; pr->Release(); }
                     }
                 }
@@ -3803,8 +3818,14 @@ public:
                 }
                 for (const auto &k : sinks_) {
                     IMFPresentationClock_ *cur_clk = nullptr;
-                    { tt::AppCall app; k.get()->GetPresentationClock(&cur_clk); }
-                    if (cur_clk) { tt::AppCall app; cur_clk->Release(); }
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
+                    if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) {
+                        tt::AppCall app;
+                        cur_clk->Release();
+                    } else {
+                        cur_clk = nullptr;
+                    }
                     if (cur_clk != static_cast<IMFPresentationClock_ *>(clock_)) {
                         tt::AppCall app;
                         k.get()->SetPresentationClock(clock_);
@@ -3820,8 +3841,9 @@ public:
             } else {
                 for (const auto &k : sinks_) {
                     IMFPresentationClock_ *cur_clk = nullptr;
-                    { tt::AppCall app; k.get()->GetPresentationClock(&cur_clk); }
-                    if (cur_clk) { tt::AppCall app; cur_clk->Release(); }
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
+                    if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) { tt::AppCall app; cur_clk->Release(); }
                     DWORD scnt = 0;
                     { tt::AppCall app; k.get()->GetStreamSinkCount(&scnt); }
                 }
@@ -3904,8 +3926,9 @@ public:
                 { tt::ScopedLock lk(lock_); rate_ = c.rate; thin_ = c.thin; }
                 for (const auto &k : sinks_) {
                     IMFPresentationClock_ *cur_clk = nullptr;
-                    { tt::AppCall app; k.get()->GetPresentationClock(&cur_clk); }
-                    if (cur_clk) { tt::AppCall app; cur_clk->Release(); }
+                    HRESULT ghr;
+                    { tt::AppCall app; ghr = k.get()->GetPresentationClock(&cur_clk); }
+                    if (ghr >= 0 && cur_clk && tt_probe_com_iface(cur_clk, 3, true)) { tt::AppCall app; cur_clk->Release(); }
                 }
                 clock_->set_rate(c.rate);
             } else {
@@ -5902,7 +5925,9 @@ ULONG WINAPI SequencerTopoProvider::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI SequencerTopoProvider::Release() { return owner_->Release(); }
 HRESULT WINAPI SequencerTopoProvider::GetMediaSourceTopology(IMFPresentationDescriptor_ *pd, IMFTopology_ **topology)
 {
-    if (!pd || !topology) return E_POINTER;
+    if (!topology || !tt_mem_writable(topology, sizeof(*topology))) return E_POINTER;
+    *topology = nullptr;
+    if (!pd || !tt_probe_com_iface(pd, 35, true)) return E_POINTER;
     return owner_->get_presentation_context(pd, nullptr, topology);
 }
 

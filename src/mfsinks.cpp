@@ -44,7 +44,7 @@ template <class T> struct ComBox {
         if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
             T *p = ptr;
             delete this;
-            if (p) p->Release();
+            if (p) { tt::AppCall app; p->Release(); }
         }
     }
 };
@@ -79,7 +79,7 @@ public:
         out.reset();
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
-        if (!b) { p->Release(); return false; }
+        if (!b) { { tt::AppCall app; p->Release(); } return false; }
         out.b_ = b;
         return true;
     }
@@ -89,7 +89,7 @@ public:
         if (!p) return true;
         ComBox<T> *b = new (std::nothrow) ComBox<T>(p);
         if (!b) return false;
-        p->AddRef();
+        { tt::AppCall app; p->AddRef(); }
         out.b_ = b;
         return true;
     }
@@ -97,7 +97,7 @@ public:
     T *get() const { return b_ ? b_->ptr : nullptr; }
     explicit operator bool() const { return b_ && b_->ptr; }
     void reset() { if (b_) { ComBox<T> *t = b_; b_ = nullptr; t->drop(); } }
-    T *export_ref() const { T *p = get(); if (p) p->AddRef(); return p; }
+    T *export_ref() const { T *p = get(); if (p) { tt::AppCall app; p->AddRef(); } return p; }
 };
 }   /* namespace */
 
@@ -744,29 +744,24 @@ public:
     }
 };
 
-HRESULT WINAPI TypeHandler::QueryInterface(const GUID &iid, void **out)
-{
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
-    if (*piid == IID_IUnknown || *piid == IID_IMFMediaTypeHandler) { *out = this; AddRef(); return S_OK; }
-    return sink->stream_.QueryInterface(*piid, out);
-}
+HRESULT WINAPI TypeHandler::QueryInterface(const GUID &iid, void **out) { return sink->stream_.QueryInterface(iid, out); }
 ULONG WINAPI TypeHandler::AddRef() { return sink->AddRef(); }
 ULONG WINAPI TypeHandler::Release() { return sink->Release(); }
 HRESULT WINAPI TypeHandler::IsMediaTypeSupported(IMFMediaType_ *type, IMFMediaType_ **closest)
 {
-    tt::ScopedLock l(sink->lock_);
-    if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
-    if (!type) return E_POINTER;
+    if (closest && !tt_mem_writable(closest, sizeof(*closest))) return E_POINTER;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
+    }
+    if (!type || !tt_probe_com_iface(type, 33, true)) return E_POINTER;
     if (sink->r_->supports(type)) return S_OK;
     if (closest) *closest = nullptr;
     return MF_E_INVALIDMEDIATYPE;
 }
 HRESULT WINAPI TypeHandler::GetMediaTypeCount(DWORD *n)
 {
-    if (!n) return E_POINTER;
+    if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER;
     DWORD cnt = 0;
     {
         tt::ScopedLock l(sink->lock_);
@@ -778,7 +773,7 @@ HRESULT WINAPI TypeHandler::GetMediaTypeCount(DWORD *n)
 }
 HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
 {
-    if (!type) return E_POINTER;
+    if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
     *type = nullptr;
     IMFMediaType_ *t = nullptr;
     {
@@ -796,25 +791,27 @@ HRESULT WINAPI TypeHandler::GetMediaTypeByIndex(DWORD i, IMFMediaType_ **type)
 }
 HRESULT WINAPI TypeHandler::SetCurrentMediaType(IMFMediaType_ *type)
 {
+    if (type && !tt_probe_com_iface(type, 33, true)) return E_POINTER;
     ComRef<IMFMediaType_> next, old;
     if (type && !ComRef<IMFMediaType_>::retain(type, next)) return E_OUTOFMEMORY;
+    bool ok = type ? sink->r_->supports(type) : false;
     HRESULT hr = S_OK;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) hr = sink->r_->is_grabber() ? MF_E_STREAMSINK_REMOVED : MF_E_SHUTDOWN;
         else if (!type) hr = E_POINTER;
-        else if (!sink->r_->supports(type)) hr = MF_E_INVALIDMEDIATYPE;
+        else if (!ok) hr = MF_E_INVALIDMEDIATYPE;
         else {
             old.swap(sink->current_);
             sink->current_.swap(next);
-            sink->r_->set_type(type);
         }
     }
+    if (hr >= 0) sink->r_->set_type(type);
     return hr;
 }
 HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 {
-    if (!type) return E_POINTER;
+    if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
     *type = nullptr;
     ComRef<IMFMediaType_> snap;
     {
@@ -828,7 +825,7 @@ HRESULT WINAPI TypeHandler::GetCurrentMediaType(IMFMediaType_ **type)
 }
 HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
 {
-    if (!major) return E_POINTER;
+    if (!major || !tt_mem_writable(major, sizeof(*major))) return E_POINTER;
     IMFMediaType_ *t = nullptr;
     ComRef<IMFMediaType_> cur;
     GUID g = {};
@@ -847,7 +844,7 @@ HRESULT WINAPI TypeHandler::GetMajorType(GUID *major)
         }
     }
     if (!fixed) {
-        if (cur) hr = cur.get()->GetGUID(MF_MT_MAJOR_TYPE, &g);
+        if (cur) { tt::AppCall app; hr = cur.get()->GetGUID(MF_MT_MAJOR_TYPE, &g); }
         else if (t) hr = t->GetGUID(MF_MT_MAJOR_TYPE, &g);
         else hr = E_OUTOFMEMORY;
     }
@@ -861,51 +858,52 @@ ULONG WINAPI SinkRateSupport::AddRef() { return sink->AddRef(); }
 ULONG WINAPI SinkRateSupport::Release() { return sink->Release(); }
 HRESULT WINAPI SinkRateSupport::GetSlowestRate(int dir, BOOL, float *rate)
 {
-    if (!rate) return E_POINTER;
+    if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+    float out_rate = 0.0f;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
-            *rate = dir ? -0.125f : 0.125f;
-            return S_OK;
+            out_rate = dir ? -0.125f : 0.125f;
         }
     }
-    *rate = 0.0f;
+    *rate = out_rate;
     return S_OK;
 }
 HRESULT WINAPI SinkRateSupport::GetFastestRate(int dir, BOOL, float *rate)
 {
-    if (!rate) return E_POINTER;
+    if (!rate || !tt_mem_writable(rate, sizeof(*rate))) return E_POINTER;
+    float out_rate = dir ? -FLT_MAX : FLT_MAX;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
-            *rate = dir ? -8.0f : 8.0f;
-            return S_OK;
+            out_rate = dir ? -8.0f : 8.0f;
         }
     }
-    *rate = dir ? -FLT_MAX : FLT_MAX;
+    *rate = out_rate;
     return S_OK;
 }
 HRESULT WINAPI SinkRateSupport::IsRateSupported(BOOL, float rate, float *nearest)
 {
+    if (nearest && !tt_mem_writable(nearest, sizeof(*nearest))) return E_POINTER;
+    HRESULT hr = S_OK;
+    float out_nearest = rate;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         if (sink->r_->time_source()) {
             if (!sink->current_) return MF_E_NOT_INITIALIZED;
-            if (rate >= 0.125f && rate <= 8.0f) {
-                if (nearest) *nearest = rate;
-                return S_OK;
+            if (rate < 0.125f || rate > 8.0f) {
+                out_nearest = rate < 0.125f ? 0.125f : 8.0f;
+                hr = MF_E_UNSUPPORTED_RATE;
             }
-            if (nearest) *nearest = rate < 0.125f ? 0.125f : 8.0f;
-            return MF_E_UNSUPPORTED_RATE;
         }
     }
-    if (nearest) *nearest = rate;
-    return S_OK;
+    if (nearest) *nearest = out_nearest;
+    return hr;
 }
 
 HRESULT WINAPI SinkTimeSource::QueryInterface(const GUID &iid, void **out) { return sink->QueryInterface(iid, out); }
@@ -913,7 +911,7 @@ ULONG WINAPI SinkTimeSource::AddRef() { return sink->AddRef(); }
 ULONG WINAPI SinkTimeSource::Release() { return sink->Release(); }
 HRESULT WINAPI SinkTimeSource::GetClockCharacteristics(DWORD *caps)
 {
-    if (!caps) return E_POINTER;
+    if (!caps || !tt_mem_writable(caps, sizeof(*caps))) return E_POINTER;
     *caps = 2 /* MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ */;
     return S_OK;
 }
@@ -925,19 +923,19 @@ HRESULT WINAPI SinkTimeSource::GetCorrelatedTime(DWORD, LONGLONG *clock, LONGLON
 }
 HRESULT WINAPI SinkTimeSource::GetContinuityKey(DWORD *key)
 {
-    if (!key) return E_POINTER;
+    if (!key || !tt_mem_writable(key, sizeof(*key))) return E_POINTER;
     *key = 0;
     return S_OK;
 }
 HRESULT WINAPI SinkTimeSource::GetState(DWORD, DWORD *state)
 {
-    if (!state) return E_POINTER;
+    if (!state || !tt_mem_writable(state, sizeof(*state))) return E_POINTER;
     *state = sink->r_->audio_clock_state();
     return S_OK;
 }
 HRESULT WINAPI SinkTimeSource::GetProperties(MFCLOCK_PROPERTIES_ *p)
 {
-    if (!p) return E_POINTER;
+    if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER;
     memset(p, 0, sizeof *p);
     p->qwClockFrequency = 10000000;
     p->dwClockTolerance = 50000 /* MFCLOCK_TOLERANCE_UNKNOWN */;
@@ -946,7 +944,7 @@ HRESULT WINAPI SinkTimeSource::GetProperties(MFCLOCK_PROPERTIES_ *p)
 }
 HRESULT WINAPI SinkTimeSource::GetUnderlyingClock(IMFClock_ **clock)
 {
-    if (!clock) return E_POINTER;
+    if (!clock || !tt_mem_writable(clock, sizeof(*clock))) return E_POINTER;
     *clock = nullptr;
     return E_NOINTERFACE;
 }
@@ -1003,7 +1001,7 @@ HRESULT WINAPI StreamSink::GetMediaSink(IMFMediaSink_ **out)
 }
 HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
 {
-    if (!id) return E_POINTER;
+    if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
@@ -1013,7 +1011,7 @@ HRESULT WINAPI StreamSink::GetIdentifier(DWORD *id)
 }
 HRESULT WINAPI StreamSink::GetMediaTypeHandler(IMFMediaTypeHandler_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
     {
         tt::ScopedLock l(sink->lock_);
@@ -1547,7 +1545,7 @@ public:
     GUID major_ = {};
     Grabber(IMFMediaType_ *t, IMFSampleGrabberSinkCallback_ *cb, IMFAttributes_ *attrs) : type_(t)
     {
-        t->AddRef();
+        { tt::AppCall app; t->AddRef(); }
         if (tt_probe_com_iface(cb, 3, true)) {
             ComRef<IMFSampleGrabberSinkCallback_>::retain(cb, cb_);
             IMFSampleGrabberSinkCallback2_ *c2 = nullptr;
@@ -1561,9 +1559,9 @@ public:
         if (attrs && attrs->GetUINT32(MF_SAMPLEGRABBERSINK_IGNORE_CLOCK, &v) >= 0) ignore_clock_ = v != 0;
         ULONGLONG off = 0;
         if (attrs && attrs->GetUINT64(MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET, &off) >= 0) offset_ = (LONGLONG)off;
-        t->GetGUID(MF_MT_MAJOR_TYPE, &major_);
+        { tt::AppCall app; t->GetGUID(MF_MT_MAJOR_TYPE, &major_); }
     }
-    ~Grabber() { type_->Release(); cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
+    ~Grabber() { { tt::AppCall app; type_->Release(); } cb_.reset(); cb2_.reset(); pthread_mutex_destroy(&cb_lock_); }
     ComRef<IMFSampleGrabberSinkCallback_> acquire_cb()
     {
         tt::ScopedLock l(cb_lock_);
@@ -1573,11 +1571,11 @@ public:
     bool supports(IMFMediaType_ *t) override
     {
         UINT n = 0;
-        type_->GetCount(&n);
+        { tt::AppCall app; type_->GetCount(&n); }
         for (UINT i = 0; i < n; i++) {
-            GUID k; PROPVARIANT pv; BOOL eq = FALSE;
-            type_->GetItemByIndex(i, &k, &pv);
-            t->CompareItem(k, pv, &eq);
+            GUID k = {}; PROPVARIANT pv = {}; BOOL eq = FALSE;
+            { tt::AppCall app; type_->GetItemByIndex(i, &k, &pv); }
+            { tt::AppCall app; t->CompareItem(k, pv, &eq); }
             prop_clear(&pv);
             if (!eq) return false;
         }
@@ -1659,8 +1657,9 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
 
 static WINAPI HRESULT tt_MFCreateSampleGrabberSinkActivate(IMFMediaType_ *type, IMFSampleGrabberSinkCallback_ *cb, IMFActivate_ **out)
 {
-    if (!type || !cb || !out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    if (!type || !cb || !tt_probe_com_iface(type, 33, true) || !tt_probe_com_iface(cb, 11, true)) return E_POINTER;
     SinkActivate *a = new (std::nothrow) SinkActivate(create_grabber, true);
     if (!a) return E_OUTOFMEMORY;
     if (!ComRef<IMFMediaType_>::retain(type, a->grabber_type_) ||
@@ -1704,7 +1703,7 @@ public:
         if (ts_state_ == MFCLOCK_STATE_PAUSED) return ts_paused_;
         if (clock_rate_ == 0.0f) return ts_start_off_;
         LONGLONG t = ts_start_off_ + (LONGLONG)((double)(mono - ts_start_mono_) * clock_rate_);
-        if (!eos_seen_ && t > rendered_end_) t = rendered_end_;
+        if (!eos_seen_ && clock_rate_ == 1.0f && t > rendered_end_) t = rendered_end_;
         return t;
     }
     AudioRenderer() { for (auto &c : chan_) c = 1.0f; }
@@ -1771,6 +1770,7 @@ public:
     bool supports(IMFMediaType_ *t) override
     {
         GUID major, sub; UINT rate = 0, ch = 0, bits = 0, ba = 0, avg = 0;
+        tt::AppCall app;
         if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Audio)) return false;
         if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return false;
         if (t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate) < 0) return false;
@@ -1811,7 +1811,8 @@ public:
     }
     void set_type(IMFMediaType_ *t) override
     {
-        GUID sub = {}; t->GetGUID(MF_MT_SUBTYPE, &sub);
+        GUID sub = {};
+        { tt::AppCall app; t->GetGUID(MF_MT_SUBTYPE, &sub); }
         tt::ScopedLock l(lock_);
         in_float_ = guid_eq(sub, MFAudioFormat_Float);
         in_bits_ = in_float_ ? 32 : 16;
@@ -2141,6 +2142,7 @@ public:
     bool supports(IMFMediaType_ *t) override
     {
         GUID major, sub; ULONGLONG fs = 0;
+        tt::AppCall app;
         if (t->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || !guid_eq(major, MFMediaType_Video)) return false;
         if (t->GetGUID(MF_MT_SUBTYPE, &sub) < 0 || !(guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32))) return false;
         return t->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && valid_size((UINT)(fs >> 32), (UINT)fs);
@@ -2154,14 +2156,19 @@ public:
     void set_type(IMFMediaType_ *t) override
     {
         ULONGLONG fs = 0, par = 0;
-        t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+        bool has_par = false;
+        {
+            tt::AppCall app;
+            t->GetUINT64(MF_MT_FRAME_SIZE, &fs);
+            has_par = t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (par >> 32);
+        }
         UINT w = (UINT)(fs >> 32), h = (UINT)fs;
         tt::ScopedLock l(lock_);
         if (!valid_size(w, h)) { w = 0; h = 0; }
         w_ = w; h_ = h;
         frame_.clear();
         frame_time_ = -1;
-        if (t->GetUINT64(MF_MT_PIXEL_ASPECT_RATIO, &par) >= 0 && (UINT)par && (par >> 32)) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
+        if (has_par) { par_n_ = (UINT)(par >> 32); par_d_ = (UINT)par; }
     }
     size_t target() override { return 3; }
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override

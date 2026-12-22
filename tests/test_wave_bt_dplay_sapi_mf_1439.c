@@ -1060,6 +1060,576 @@ static void test_media_session_parity(void)
     IMFMediaType_Release(mt);
 }
 
+/* ---- 10. Review #1-#7: clock switch/reverse/overflow/concurrent Stop+Start, Sequencer probe,
+ *          TypeHandler IUnknown identity, bad-pointer probes, SAR clock at rate=2.0 ---- */
+static DWORD WINAPI clock_toggle_thread(void *arg)
+{
+    IMFPresentationClock *clk = (IMFPresentationClock *)arg;
+    for (int i = 0; i < 40; i++) {
+        IMFPresentationClock_Start(clk, 0);
+        Sleep(1);
+        IMFPresentationClock_Stop(clk);
+    }
+    return 0;
+}
+
+static void test_review_clock_and_identity(void)
+{
+    /* #1, #2, #3: live SetTimeSource switch custom->system, reverse-rate sort, INT64_MAX clamp, concurrent Stop+Start */
+    IMFPresentationClock *clk = NULL;
+    IMFTimer *timer = NULL;
+    IMFRateControl *clk_rc = NULL;
+    IMFPresentationTimeSource *sys = NULL;
+    CustomTimeSource cts = { { &g_cts_ts_vtbl }, { &g_cts_cs_vtbl }, 1, 0, 0, 0 };
+    MFCreatePresentationClock(&clk);
+    MFCreateSystemTimeSource(&sys);
+    IMFPresentationClock_QueryInterface(clk, &IID_IMFTimer, (void **)&timer);
+    IMFPresentationClock_QueryInterface(clk, &IID_IMFRateControl, (void **)&clk_rc);
+
+    /* Reverse-rate descending timer sort (#2c) */
+    IMFPresentationClock_SetTimeSource(clk, &cts.ts);
+    cts.now = 500000;
+    IMFRateControl_SetRate(clk_rc, FALSE, -1.0f);
+    IMFPresentationClock_Start(clk, 500000);
+    {
+        TimerOrderCb cb = { { &g_toc_vtbl }, 1, {0}, {0}, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        InitializeCriticalSection(&cb.cs);
+        IMFAttributes *a1 = NULL, *a2 = NULL;
+        IUnknown *k1 = NULL, *k2 = NULL;
+        MFCreateAttributes(&a1, 1);
+        MFCreateAttributes(&a2, 1);
+        IMFAttributes_SetUINT32(a1, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        IMFAttributes_SetUINT32(a2, &MF_MT_ALL_SAMPLES_INDEPENDENT, 2);
+        /* Register target 100000 (id=1) first, 200000 (id=2) second; at rate -1.0, 200000 must fire before 100000 */
+        IMFTimer_SetTimer(timer, 0, 100000, &cb.iface, (IUnknown *)a1, &k1);
+        IMFTimer_SetTimer(timer, 0, 200000, &cb.iface, (IUnknown *)a2, &k2);
+        cts.now = 50000;
+        CHECK(WaitForSingleObject(cb.done_ev, 1000) == WAIT_OBJECT_0, "Reverse-rate custom TS timers fired");
+        EnterCriticalSection(&cb.cs);
+        CHECK(cb.count == 2 && cb.fired[0] == 2 && cb.fired[1] == 1,
+              "Reverse-rate timers fired descending (cnt=%d, [%d,%d])", cb.count, cb.fired[0], cb.fired[1]);
+        LeaveCriticalSection(&cb.cs);
+        if (k1) IUnknown_Release(k1);
+        if (k2) IUnknown_Release(k2);
+        IMFAttributes_Release(a1);
+        IMFAttributes_Release(a2);
+        CloseHandle(cb.done_ev);
+        DeleteCriticalSection(&cb.cs);
+    }
+    IMFPresentationClock_Stop(clk);
+
+    /* INT64_MAX near-overflow safety (#2b) */
+    IMFRateControl_SetRate(clk_rc, FALSE, 1.0f);
+    cts.now = 0x7fffffffffff0000LL;
+    IMFPresentationClock_Start(clk, cts.now);
+    {
+        TimerOrderCb cb = { { &g_toc_vtbl }, 1, {0}, {0}, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        InitializeCriticalSection(&cb.cs);
+        IMFAttributes *a1 = NULL;
+        IUnknown *k1 = NULL;
+        MFCreateAttributes(&a1, 1);
+        IMFAttributes_SetUINT32(a1, &MF_MT_ALL_SAMPLES_INDEPENDENT, 7);
+        IMFTimer_SetTimer(timer, 0, 0x7fffffffffffffffLL, &cb.iface, (IUnknown *)a1, &k1);
+        cts.now = 0x7ffffffffffff000LL;
+        Sleep(80);
+        EnterCriticalSection(&cb.cs);
+        CHECK(cb.count == 1 && cb.fired[0] == 7, "INT64_MAX timer fired without signed overflow (cnt=%d)", cb.count);
+        LeaveCriticalSection(&cb.cs);
+        if (k1) IUnknown_Release(k1);
+        IMFAttributes_Release(a1);
+        CloseHandle(cb.done_ev);
+        DeleteCriticalSection(&cb.cs);
+    }
+    IMFPresentationClock_Stop(clk);
+
+    /* Live SetTimeSource switch custom -> system while RUNNING reschedules pending timer (#3) */
+    cts.now = 0;
+    IMFPresentationClock_Start(clk, 0);
+    {
+        TimerOrderCb cb = { { &g_toc_vtbl }, 1, {0}, {0}, 0, CreateEventW(NULL, TRUE, FALSE, NULL) };
+        InitializeCriticalSection(&cb.cs);
+        IMFAttributes *a1 = NULL;
+        IUnknown *k1 = NULL;
+        MFCreateAttributes(&a1, 1);
+        IMFAttributes_SetUINT32(a1, &MF_MT_ALL_SAMPLES_INDEPENDENT, 9);
+        IMFTimer_SetTimer(timer, 0, 300000, &cb.iface, (IUnknown *)a1, &k1); /* 30ms */
+        CHECK(IMFPresentationClock_SetTimeSource(clk, sys) == S_OK, "Live SetTimeSource custom->system");
+        for (int w = 0; w < 40; w++) {
+            EnterCriticalSection(&cb.cs);
+            int c = cb.count;
+            LeaveCriticalSection(&cb.cs);
+            if (c >= 1) break;
+            Sleep(15);
+        }
+        EnterCriticalSection(&cb.cs);
+        CHECK(cb.count == 1 && cb.fired[0] == 9, "Pending timer fired after custom->system switch (cnt=%d)", cb.count);
+        LeaveCriticalSection(&cb.cs);
+        if (k1) IUnknown_Release(k1);
+        IMFAttributes_Release(a1);
+        CloseHandle(cb.done_ev);
+        DeleteCriticalSection(&cb.cs);
+    }
+    IMFPresentationClock_Stop(clk);
+
+    /* Concurrent Stop + Start on custom TS does not deadlock (#1) */
+    IMFPresentationClock_SetTimeSource(clk, &cts.ts);
+    {
+        HANDLE th = CreateThread(NULL, 0, clock_toggle_thread, clk, 0, NULL);
+        for (int i = 0; i < 40; i++) {
+            IMFPresentationClock_Stop(clk);
+            Sleep(1);
+            IMFPresentationClock_Start(clk, 0);
+        }
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "Concurrent Stop+Start completed without deadlock");
+        CloseHandle(th);
+        IMFPresentationClock_Stop(clk);
+    }
+
+    IMFRateControl_Release(clk_rc);
+    IMFTimer_Release(timer);
+    IMFPresentationTimeSource_Release(sys);
+    IMFPresentationClock_Release(clk);
+
+    /* #4d: SequencerTopoProvider::GetMediaSourceTopology pointer probing + *topology zeroing */
+    {
+        typedef struct MyTopoProvider MyTopoProvider;
+        typedef struct {
+            HRESULT (WINAPI *QueryInterface)(MyTopoProvider *, REFIID, void **);
+            ULONG (WINAPI *AddRef)(MyTopoProvider *);
+            ULONG (WINAPI *Release)(MyTopoProvider *);
+            HRESULT (WINAPI *GetMediaSourceTopology)(MyTopoProvider *, IMFPresentationDescriptor *, IMFTopology **);
+        } MyTopoProviderVtbl;
+        struct MyTopoProvider { const MyTopoProviderVtbl *lpVtbl; };
+        IMFSequencerSource *seq = NULL;
+        MyTopoProvider *tp = NULL;
+        if (SUCCEEDED(MFCreateSequencerSource(NULL, &seq)) && seq) {
+            if (SUCCEEDED(IUnknown_QueryInterface((IUnknown *)seq, &kIID_IMFMediaSourceTopologyProvider, (void **)&tp)) && tp) {
+                IMFTopology *sent = (IMFTopology *)(uintptr_t)0xdeadbeef;
+                HRESULT hr = tp->lpVtbl->GetMediaSourceTopology(tp, NULL, &sent);
+                CHECK(hr == E_POINTER && sent == NULL, "SequencerTopoProvider NULL pd zeroes *topology (hr=0x%08lx)", (unsigned long)hr);
+                hr = tp->lpVtbl->GetMediaSourceTopology(tp, NULL, (IMFTopology **)(uintptr_t)0x10);
+                CHECK(hr == E_POINTER, "SequencerTopoProvider bad out-ptr -> E_POINTER (hr=0x%08lx)", (unsigned long)hr);
+                tp->lpVtbl->Release(tp);
+            }
+            IUnknown_Release((IUnknown *)seq);
+        }
+    }
+
+    /* #5, #6, #7: TypeHandler IID_IUnknown identity, bad-pointer probes, and SAR clock at rate=2.0 */
+    {
+        IMFMediaSink *sar = NULL;
+        if (SUCCEEDED(MFCreateAudioRenderer(NULL, &sar)) && sar) {
+            IMFStreamSink *ss = NULL;
+            IMFMediaTypeHandler *th = NULL;
+            IUnknown *u_ss = NULL, *u_th = NULL;
+            IMFMediaSink_GetStreamSinkByIndex(sar, 0, &ss);
+            IMFStreamSink_GetMediaTypeHandler(ss, &th);
+            IMFStreamSink_QueryInterface(ss, &IID_IUnknown, (void **)&u_ss);
+            IMFMediaTypeHandler_QueryInterface(th, &IID_IUnknown, (void **)&u_th);
+            CHECK(u_ss != NULL && u_ss == u_th, "TypeHandler QI(IUnknown) == StreamSink QI(IUnknown) (%p vs %p)", (void *)u_ss, (void *)u_th);
+            if (u_ss) IUnknown_Release(u_ss);
+            if (u_th) IUnknown_Release(u_th);
+
+            /* #6: bad guest pointer probes must return E_POINTER without crashing */
+            void *bad = (void *)(uintptr_t)0x10;
+            CHECK(IMFMediaTypeHandler_GetMediaTypeCount(th, (DWORD *)bad) == E_POINTER, "TypeHandler GetMediaTypeCount bad ptr");
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(th, 0, (IMFMediaType **)bad) == E_POINTER, "TypeHandler GetMediaTypeByIndex bad ptr");
+            CHECK(IMFMediaTypeHandler_GetCurrentMediaType(th, (IMFMediaType **)bad) == E_POINTER, "TypeHandler GetCurrentMediaType bad ptr");
+            CHECK(IMFMediaTypeHandler_GetMajorType(th, (GUID *)bad) == E_POINTER, "TypeHandler GetMajorType bad ptr");
+            CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(th, (IMFMediaType *)bad, NULL) == E_POINTER, "TypeHandler IsMediaTypeSupported bad type");
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(th, (IMFMediaType *)bad) == E_POINTER, "TypeHandler SetCurrentMediaType bad type");
+            CHECK(IMFStreamSink_GetIdentifier(ss, (DWORD *)bad) == E_POINTER, "StreamSink GetIdentifier bad ptr");
+
+            IMFRateSupport *rs = NULL;
+            IMFPresentationTimeSource *ts = NULL;
+            IMFMediaSink_QueryInterface(sar, &IID_IMFRateSupport, (void **)&rs);
+            IMFMediaSink_QueryInterface(sar, &IID_IMFPresentationTimeSource, (void **)&ts);
+            CHECK(IMFRateSupport_GetSlowestRate(rs, MFRATE_FORWARD, FALSE, (float *)bad) == E_POINTER, "RateSupport GetSlowestRate bad ptr");
+            CHECK(IMFRateSupport_GetFastestRate(rs, MFRATE_FORWARD, FALSE, (float *)bad) == E_POINTER, "RateSupport GetFastestRate bad ptr");
+            CHECK(IMFRateSupport_IsRateSupported(rs, FALSE, 1.0f, (float *)bad) == E_POINTER, "RateSupport IsRateSupported bad ptr");
+            CHECK(IMFPresentationTimeSource_GetClockCharacteristics(ts, (DWORD *)bad) == E_POINTER, "TimeSource GetClockCharacteristics bad ptr");
+            CHECK(IMFPresentationTimeSource_GetContinuityKey(ts, (DWORD *)bad) == E_POINTER, "TimeSource GetContinuityKey bad ptr");
+            CHECK(IMFPresentationTimeSource_GetState(ts, 0, (MFCLOCK_STATE *)bad) == E_POINTER, "TimeSource GetState bad ptr");
+            CHECK(IMFPresentationTimeSource_GetProperties(ts, (MFCLOCK_PROPERTIES *)bad) == E_POINTER, "TimeSource GetProperties bad ptr");
+            CHECK(IMFPresentationTimeSource_GetUnderlyingClock(ts, (IMFClock **)bad) == E_POINTER, "TimeSource GetUnderlyingClock bad ptr");
+            CHECK(MFCreateSampleGrabberSinkActivate((IMFMediaType *)bad, (IMFSampleGrabberSinkCallback *)bad, (IMFActivate **)bad) == E_POINTER,
+                  "MFCreateSampleGrabberSinkActivate bad ptrs");
+
+            /* #7: SAR presentation clock advances at rate=2.0 without samples rendered */
+            IMFMediaType *t0 = NULL;
+            IMFMediaTypeHandler_GetMediaTypeByIndex(th, 0, &t0);
+            IMFMediaTypeHandler_SetCurrentMediaType(th, t0);
+            IMFPresentationClock *sclk = NULL;
+            IMFRateControl *src_rc = NULL;
+            MFCreatePresentationClock(&sclk);
+            IMFPresentationClock_SetTimeSource(sclk, ts);
+            IMFMediaSink_SetPresentationClock(sar, sclk);
+            IMFPresentationClock_QueryInterface(sclk, &IID_IMFRateControl, (void **)&src_rc);
+            IMFRateControl_SetRate(src_rc, FALSE, 2.0f);
+            IMFPresentationClock_Start(sclk, 0);
+            Sleep(60);
+            MFTIME now2x = 0;
+            CHECK(IMFPresentationClock_GetTime(sclk, &now2x) == S_OK && now2x > 200000,
+                  "SAR clock advances at rate=2.0 without rendered samples (got %lld)", (long long)now2x);
+            IMFPresentationClock_Stop(sclk);
+            IMFMediaSink_Shutdown(sar);
+            IMFRateControl_Release(src_rc);
+            IMFPresentationClock_Release(sclk);
+            IMFMediaType_Release(t0);
+            IMFPresentationTimeSource_Release(ts);
+            IMFRateSupport_Release(rs);
+            IMFMediaTypeHandler_Release(th);
+            IMFStreamSink_Release(ss);
+            IMFMediaSink_Release(sar);
+        }
+    }
+}
+
+/* ---- 11. Review #8: mfsource.cpp Start() duration bounds & negative start ---- */
+static void test_review_source_start_bounds(void)
+{
+    WCHAR tmpdir[MAX_PATH], wavpath[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmpdir);
+    GetTempFileNameW(tmpdir, L"mfs", 0, wavpath);
+    wcscat(wavpath, L".wav");
+
+    /* Write a minimal valid 0.2s 44100 Hz 16-bit mono PCM WAV file */
+    DWORD data_bytes = 17640; /* 0.2 s */
+    BYTE hdr[44];
+    memcpy(hdr + 0, "RIFF", 4);
+    *(DWORD *)(hdr + 4) = 36 + data_bytes;
+    memcpy(hdr + 8, "WAVEfmt ", 8);
+    *(DWORD *)(hdr + 16) = 16;
+    *(WORD *)(hdr + 20) = 1; /* PCM */
+    *(WORD *)(hdr + 22) = 1; /* mono */
+    *(DWORD *)(hdr + 24) = 44100;
+    *(DWORD *)(hdr + 28) = 88200;
+    *(WORD *)(hdr + 32) = 2;
+    *(WORD *)(hdr + 34) = 16;
+    memcpy(hdr + 36, "data", 4);
+    *(DWORD *)(hdr + 40) = data_bytes;
+
+    HANDLE hf = CreateFileW(wavpath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        BYTE *zeros = (BYTE *)calloc(1, data_bytes);
+        WriteFile(hf, hdr, sizeof(hdr), &wr, NULL);
+        WriteFile(hf, zeros, data_bytes, &wr, NULL);
+        free(zeros);
+        CloseHandle(hf);
+    }
+
+    IMFSourceResolver *res = NULL;
+    if (SUCCEEDED(MFCreateSourceResolver(&res)) && res) {
+        MF_OBJECT_TYPE otype = MF_OBJECT_INVALID;
+        IUnknown *unk = NULL;
+        HRESULT hr = IMFSourceResolver_CreateObjectFromURL(res, wavpath, MF_RESOLUTION_MEDIASOURCE, NULL, &otype, &unk);
+        if (SUCCEEDED(hr) && unk) {
+            IMFMediaSource *src = NULL;
+            if (SUCCEEDED(IUnknown_QueryInterface(unk, &IID_IMFMediaSource, (void **)&src)) && src) {
+                IMFPresentationDescriptor *pd = NULL;
+                IMFMediaSource_CreatePresentationDescriptor(src, &pd);
+                PROPVARIANT pv;
+                PropVariantInit(&pv);
+                pv.vt = VT_I8;
+                pv.hVal.QuadPart = 100000000LL; /* 10s > 0.2s */
+                hr = IMFMediaSource_Start(src, pd, &kGUID_NULL, &pv);
+                CHECK(hr == (HRESULT)0xC00D36E5 /* MF_E_INVALID_POSITION */,
+                      "Source::Start beyond MF_PD_DURATION -> MF_E_INVALID_POSITION (got 0x%08lx)", (unsigned long)hr);
+
+                pv.hVal.QuadPart = -500000LL; /* negative start clamped to 0 */
+                hr = IMFMediaSource_Start(src, pd, &kGUID_NULL, &pv);
+                CHECK(hr == S_OK, "Source::Start negative start -> S_OK (got 0x%08lx)", (unsigned long)hr);
+                CHECK(wait_ev((IMFMediaEventGenerator *)src, MESourceStarted, 1000, NULL) == S_OK,
+                      "Source::Start negative start emitted MESourceStarted");
+                IMFMediaSource_Stop(src);
+                wait_ev((IMFMediaEventGenerator *)src, MESourceStopped, 1000, NULL);
+                IMFMediaSource_Shutdown(src);
+                IMFPresentationDescriptor_Release(pd);
+                IMFMediaSource_Release(src);
+            }
+            IUnknown_Release(unk);
+        }
+        IMFSourceResolver_Release(res);
+    }
+    DeleteFileW(wavpath);
+}
+
+/* ---- 12. Review #9: Session async MFT (601/602/603 + MF_TRANSFORM_ASYNC_UNLOCK) & P_PREROLL ---- */
+static const GUID kMF_TRANSFORM_ASYNC        = {0xf81a699a,0x649a,0x497d,{0x8c,0x73,0x29,0xf8,0xfe,0xd6,0xad,0x7a}};
+static const GUID kMF_TRANSFORM_ASYNC_UNLOCK = {0xe5666d6b,0x3422,0x4eb6,{0xa4,0x21,0xda,0x7d,0xb1,0xf8,0xe2,0x07}};
+
+typedef struct {
+    IMFTransform mft;
+    IMFMediaEventGenerator eg;
+    LONG ref;
+    IMFAttributes *attrs;
+    IMFMediaEventQueue *q;
+    IMFMediaType *mt;
+    IMFSample *held;
+} AsyncPassMft;
+
+static AsyncPassMft *apm_from_mft(IMFTransform *i) { return (AsyncPassMft *)i; }
+static AsyncPassMft *apm_from_eg(IMFMediaEventGenerator *i) { return (AsyncPassMft *)((char *)i - offsetof(AsyncPassMft, eg)); }
+static HRESULT WINAPI apm_qi(IMFTransform *i, REFIID riid, void **out)
+{
+    AsyncPassMft *m = apm_from_mft(i);
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMFTransform)) { *out = &m->mft; InterlockedIncrement(&m->ref); return S_OK; }
+    if (IsEqualIID(riid, &IID_IMFMediaEventGenerator)) { *out = &m->eg; InterlockedIncrement(&m->ref); return S_OK; }
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI apm_ar(IMFTransform *i) { return (ULONG)InterlockedIncrement(&apm_from_mft(i)->ref); }
+static ULONG WINAPI apm_rl(IMFTransform *i) { return (ULONG)InterlockedDecrement(&apm_from_mft(i)->ref); }
+static HRESULT WINAPI apm_get_slim(IMFTransform *i, DWORD *a, DWORD *b, DWORD *c, DWORD *d) { (void)i; *a=*b=*c=*d=1; return S_OK; }
+static HRESULT WINAPI apm_get_scnt(IMFTransform *i, DWORD *a, DWORD *b) { (void)i; *a=*b=1; return S_OK; }
+static HRESULT WINAPI apm_get_sids(IMFTransform *i, DWORD a, DWORD *b, DWORD c, DWORD *d) { (void)i; (void)a; (void)b; (void)c; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI apm_get_isi(IMFTransform *i, DWORD id, MFT_INPUT_STREAM_INFO *info) { (void)i; (void)id; memset(info, 0, sizeof *info); return S_OK; }
+static HRESULT WINAPI apm_get_osi(IMFTransform *i, DWORD id, MFT_OUTPUT_STREAM_INFO *info) { (void)i; (void)id; memset(info, 0, sizeof *info); info->dwFlags = MFT_OUTPUT_STREAM_PROVIDES_SAMPLES; return S_OK; }
+static HRESULT WINAPI apm_get_attrs(IMFTransform *i, IMFAttributes **a) { *a = apm_from_mft(i)->attrs; IMFAttributes_AddRef(*a); return S_OK; }
+static HRESULT WINAPI apm_get_isa(IMFTransform *i, DWORD id, IMFAttributes **a) { (void)i; (void)id; *a = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI apm_get_osa(IMFTransform *i, DWORD id, IMFAttributes **a) { (void)i; (void)id; *a = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI apm_del_is(IMFTransform *i, DWORD id) { (void)i; (void)id; return E_NOTIMPL; }
+static HRESULT WINAPI apm_add_is(IMFTransform *i, DWORD c, DWORD *ids) { (void)i; (void)c; (void)ids; return E_NOTIMPL; }
+static HRESULT WINAPI apm_get_iat(IMFTransform *i, DWORD id, DWORD idx, IMFMediaType **t)
+{ (void)id; if (idx) return MF_E_NO_MORE_TYPES; *t = apm_from_mft(i)->mt; IMFMediaType_AddRef(*t); return S_OK; }
+static HRESULT WINAPI apm_get_oat(IMFTransform *i, DWORD id, DWORD idx, IMFMediaType **t)
+{ (void)id; if (idx) return MF_E_NO_MORE_TYPES; *t = apm_from_mft(i)->mt; IMFMediaType_AddRef(*t); return S_OK; }
+static HRESULT WINAPI apm_set_it(IMFTransform *i, DWORD id, IMFMediaType *t, DWORD f) { (void)i; (void)id; (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI apm_set_ot(IMFTransform *i, DWORD id, IMFMediaType *t, DWORD f) { (void)i; (void)id; (void)t; (void)f; return S_OK; }
+static HRESULT WINAPI apm_get_ict(IMFTransform *i, DWORD id, IMFMediaType **t)
+{ (void)id; *t = apm_from_mft(i)->mt; IMFMediaType_AddRef(*t); return S_OK; }
+static HRESULT WINAPI apm_get_oct(IMFTransform *i, DWORD id, IMFMediaType **t)
+{ (void)id; *t = apm_from_mft(i)->mt; IMFMediaType_AddRef(*t); return S_OK; }
+static HRESULT WINAPI apm_get_ist(IMFTransform *i, DWORD id, DWORD *f) { (void)i; (void)id; *f = MFT_INPUT_STATUS_ACCEPT_DATA; return S_OK; }
+static HRESULT WINAPI apm_get_ost(IMFTransform *i, DWORD *f) { (void)i; *f = 0; return S_OK; }
+static HRESULT WINAPI apm_set_ob(IMFTransform *i, LONGLONG a, LONGLONG b) { (void)i; (void)a; (void)b; return E_NOTIMPL; }
+static HRESULT WINAPI apm_proc_ev(IMFTransform *i, DWORD id, IMFMediaEvent *e) { (void)i; (void)id; (void)e; return E_NOTIMPL; }
+static HRESULT WINAPI apm_proc_msg(IMFTransform *i, MFT_MESSAGE_TYPE msg, ULONG_PTR p)
+{
+    AsyncPassMft *m = apm_from_mft(i);
+    (void)p;
+    if (msg == MFT_MESSAGE_NOTIFY_START_OF_STREAM) {
+        PROPVARIANT v; PropVariantInit(&v);
+        IMFMediaEventQueue_QueueEventParamVar(m->q, 601 /* METransformNeedInput */, &kGUID_NULL, S_OK, &v);
+    } else if (msg == MFT_MESSAGE_COMMAND_DRAIN) {
+        PROPVARIANT v; PropVariantInit(&v);
+        IMFMediaEventQueue_QueueEventParamVar(m->q, 603 /* METransformDrainComplete */, &kGUID_NULL, S_OK, &v);
+    }
+    return S_OK;
+}
+static HRESULT WINAPI apm_proc_in(IMFTransform *i, DWORD id, IMFSample *s, DWORD f)
+{
+    AsyncPassMft *m = apm_from_mft(i);
+    (void)id; (void)f;
+    if (m->held) IMFSample_Release(m->held);
+    m->held = s;
+    if (s) IMFSample_AddRef(s);
+    PROPVARIANT v; PropVariantInit(&v);
+    IMFMediaEventQueue_QueueEventParamVar(m->q, 602 /* METransformHaveOutput */, &kGUID_NULL, S_OK, &v);
+    return S_OK;
+}
+static HRESULT WINAPI apm_proc_out(IMFTransform *i, DWORD f, DWORD cnt, MFT_OUTPUT_DATA_BUFFER *buf, DWORD *st)
+{
+    AsyncPassMft *m = apm_from_mft(i);
+    (void)f; (void)cnt;
+    *st = 0;
+    if (!m->held) return MF_E_TRANSFORM_NEED_MORE_INPUT;
+    buf[0].pSample = m->held;
+    m->held = NULL;
+    {
+        PROPVARIANT v; PropVariantInit(&v);
+        IMFMediaEventQueue_QueueEventParamVar(m->q, 601 /* METransformNeedInput */, &kGUID_NULL, S_OK, &v);
+    }
+    return S_OK;
+}
+static IMFTransformVtbl g_apm_vtbl = {
+    apm_qi, apm_ar, apm_rl, apm_get_slim, apm_get_scnt, apm_get_sids,
+    apm_get_isi, apm_get_osi, apm_get_attrs, apm_get_isa, apm_get_osa,
+    apm_del_is, apm_add_is, apm_get_iat, apm_get_oat, apm_set_it, apm_set_ot,
+    apm_get_ict, apm_get_oct, apm_get_ist, apm_get_ost, apm_set_ob,
+    apm_proc_ev, apm_proc_msg, apm_proc_in, apm_proc_out
+};
+static HRESULT WINAPI apm_eg_qi(IMFMediaEventGenerator *i, REFIID r, void **o) { return apm_qi(&apm_from_eg(i)->mft, r, o); }
+static ULONG WINAPI apm_eg_ar(IMFMediaEventGenerator *i) { return apm_ar(&apm_from_eg(i)->mft); }
+static ULONG WINAPI apm_eg_rl(IMFMediaEventGenerator *i) { return apm_rl(&apm_from_eg(i)->mft); }
+static HRESULT WINAPI apm_eg_ge(IMFMediaEventGenerator *i, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(apm_from_eg(i)->q, f, e); }
+static HRESULT WINAPI apm_eg_bge(IMFMediaEventGenerator *i, IMFAsyncCallback *cb, IUnknown *s) { return IMFMediaEventQueue_BeginGetEvent(apm_from_eg(i)->q, cb, s); }
+static HRESULT WINAPI apm_eg_ege(IMFMediaEventGenerator *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(apm_from_eg(i)->q, r, e); }
+static HRESULT WINAPI apm_eg_qe(IMFMediaEventGenerator *i, MediaEventType t, REFGUID g, HRESULT s, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(apm_from_eg(i)->q, t, g, s, v); }
+static IMFMediaEventGeneratorVtbl g_apm_eg_vtbl = { apm_eg_qi, apm_eg_ar, apm_eg_rl, apm_eg_ge, apm_eg_bge, apm_eg_ege, apm_eg_qe };
+
+/* Minimal single-sample MockStream for async MFT + SAR preroll test */
+typedef struct {
+    IMFMediaStream stream;
+    LONG ref;
+    IMFMediaSource *src;
+    IMFStreamDescriptor *sd;
+    IMFMediaEventQueue *q;
+    int sent;
+} OneSampleStream;
+
+static HRESULT WINAPI oss_qi(IMFMediaStream *i, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFMediaEventGenerator) || IsEqualIID(r, &IID_IMFMediaStream)) {
+        *o = i; InterlockedIncrement(&((OneSampleStream *)i)->ref); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI oss_ar(IMFMediaStream *i) { return (ULONG)InterlockedIncrement(&((OneSampleStream *)i)->ref); }
+static ULONG WINAPI oss_rl(IMFMediaStream *i) { return (ULONG)InterlockedDecrement(&((OneSampleStream *)i)->ref); }
+static HRESULT WINAPI oss_ge(IMFMediaStream *i, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((OneSampleStream *)i)->q, f, e); }
+static HRESULT WINAPI oss_bge(IMFMediaStream *i, IMFAsyncCallback *cb, IUnknown *s) { return IMFMediaEventQueue_BeginGetEvent(((OneSampleStream *)i)->q, cb, s); }
+static HRESULT WINAPI oss_ege(IMFMediaStream *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((OneSampleStream *)i)->q, r, e); }
+static HRESULT WINAPI oss_qe(IMFMediaStream *i, MediaEventType t, REFGUID g, HRESULT s, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((OneSampleStream *)i)->q, t, g, s, v); }
+static HRESULT WINAPI oss_gms(IMFMediaStream *i, IMFMediaSource **s) { *s = ((OneSampleStream *)i)->src; IMFMediaSource_AddRef(*s); return S_OK; }
+static HRESULT WINAPI oss_gsd(IMFMediaStream *i, IMFStreamDescriptor **sd) { *sd = ((OneSampleStream *)i)->sd; IMFStreamDescriptor_AddRef(*sd); return S_OK; }
+static HRESULT WINAPI oss_req(IMFMediaStream *i, IUnknown *tok)
+{
+    OneSampleStream *o = (OneSampleStream *)i;
+    (void)tok;
+    PROPVARIANT v; PropVariantInit(&v);
+    if (o->sent < 1) {
+        o->sent++;
+        IMFSample *s = make_sample(0, 2000000, 38400);
+        v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)s;
+        IMFMediaEventQueue_QueueEventParamVar(o->q, MEMediaSample, &kGUID_NULL, S_OK, &v);
+        IMFSample_Release(s);
+    } else {
+        IMFMediaEventQueue_QueueEventParamVar(o->q, MEEndOfStream, &kGUID_NULL, S_OK, &v);
+    }
+    return S_OK;
+}
+static IMFMediaStreamVtbl g_oss_vtbl = { oss_qi, oss_ar, oss_rl, oss_ge, oss_bge, oss_ege, oss_qe, oss_gms, oss_gsd, oss_req };
+
+typedef struct {
+    IMFMediaSource src;
+    LONG ref;
+    IMFMediaEventQueue *q;
+    IMFPresentationDescriptor *pd;
+    OneSampleStream *st;
+} OneSampleSource;
+static HRESULT WINAPI osrc_qi(IMFMediaSource *i, REFIID r, void **o)
+{
+    if (!o) return E_POINTER;
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFMediaEventGenerator) || IsEqualIID(r, &IID_IMFMediaSource)) {
+        *o = i; InterlockedIncrement(&((OneSampleSource *)i)->ref); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI osrc_ar(IMFMediaSource *i) { return (ULONG)InterlockedIncrement(&((OneSampleSource *)i)->ref); }
+static ULONG WINAPI osrc_rl(IMFMediaSource *i) { return (ULONG)InterlockedDecrement(&((OneSampleSource *)i)->ref); }
+static HRESULT WINAPI osrc_ge(IMFMediaSource *i, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((OneSampleSource *)i)->q, f, e); }
+static HRESULT WINAPI osrc_bge(IMFMediaSource *i, IMFAsyncCallback *cb, IUnknown *s) { return IMFMediaEventQueue_BeginGetEvent(((OneSampleSource *)i)->q, cb, s); }
+static HRESULT WINAPI osrc_ege(IMFMediaSource *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((OneSampleSource *)i)->q, r, e); }
+static HRESULT WINAPI osrc_qe(IMFMediaSource *i, MediaEventType t, REFGUID g, HRESULT s, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((OneSampleSource *)i)->q, t, g, s, v); }
+static HRESULT WINAPI osrc_chars(IMFMediaSource *i, DWORD *c) { (void)i; *c = MFMEDIASOURCE_CAN_PAUSE; return S_OK; }
+static HRESULT WINAPI osrc_cpd(IMFMediaSource *i, IMFPresentationDescriptor **pd) { *pd = ((OneSampleSource *)i)->pd; IMFPresentationDescriptor_AddRef(*pd); return S_OK; }
+static HRESULT WINAPI osrc_start(IMFMediaSource *i, IMFPresentationDescriptor *pd, const GUID *f, const PROPVARIANT *p)
+{
+    OneSampleSource *m = (OneSampleSource *)i;
+    (void)pd; (void)f; (void)p;
+    PROPVARIANT v; PropVariantInit(&v);
+    v.vt = VT_UNKNOWN; v.punkVal = (IUnknown *)&m->st->stream;
+    IMFMediaEventQueue_QueueEventParamVar(m->q, MENewStream, &kGUID_NULL, S_OK, &v);
+    PropVariantInit(&v);
+    IMFMediaEventQueue_QueueEventParamVar(m->q, MESourceStarted, &kGUID_NULL, S_OK, &v);
+    IMFMediaEventQueue_QueueEventParamVar(m->st->q, MEStreamStarted, &kGUID_NULL, S_OK, &v);
+    return S_OK;
+}
+static HRESULT WINAPI osrc_stop(IMFMediaSource *i) { (void)i; return S_OK; }
+static HRESULT WINAPI osrc_pause(IMFMediaSource *i) { (void)i; return S_OK; }
+static HRESULT WINAPI osrc_shut(IMFMediaSource *i) { IMFMediaEventQueue_Shutdown(((OneSampleSource *)i)->q); return S_OK; }
+static IMFMediaSourceVtbl g_osrc_vtbl = { osrc_qi, osrc_ar, osrc_rl, osrc_ge, osrc_bge, osrc_ege, osrc_qe, osrc_chars, osrc_cpd, osrc_start, osrc_stop, osrc_pause, osrc_shut };
+
+static void test_review_async_mft_and_preroll(void)
+{
+    IMFMediaSink *sar = NULL;
+    IMFStreamSink *sar_ss = NULL;
+    IMFMediaTypeHandler *th = NULL;
+    IMFMediaType *mt = NULL;
+    if (FAILED(MFCreateAudioRenderer(NULL, &sar)) || !sar) return;
+    IMFMediaSink_GetStreamSinkByIndex(sar, 0, &sar_ss);
+    IMFStreamSink_GetMediaTypeHandler(sar_ss, &th);
+    IMFMediaTypeHandler_GetMediaTypeByIndex(th, 0, &mt);
+    IMFMediaTypeHandler_SetCurrentMediaType(th, mt);
+
+    IMFStreamDescriptor *sd = NULL;
+    IMFPresentationDescriptor *pd = NULL;
+    MFCreateStreamDescriptor(0, 1, &mt, &sd);
+    MFCreatePresentationDescriptor(1, &sd, &pd);
+    IMFPresentationDescriptor_SelectStream(pd, 0);
+
+    OneSampleStream ost = { { &g_oss_vtbl }, 1, NULL, sd, NULL, 0 };
+    OneSampleSource osrc = { { &g_osrc_vtbl }, 1, NULL, pd, &ost };
+    ost.src = &osrc.src;
+    MFCreateEventQueue(&ost.q);
+    MFCreateEventQueue(&osrc.q);
+
+    AsyncPassMft apm = { { &g_apm_vtbl }, { &g_apm_eg_vtbl }, 1, NULL, NULL, mt, NULL };
+    MFCreateAttributes(&apm.attrs, 2);
+    IMFAttributes_SetUINT32(apm.attrs, &kMF_TRANSFORM_ASYNC, 1);
+    MFCreateEventQueue(&apm.q);
+
+    IMFTopology *topo = NULL;
+    IMFTopologyNode *sn = NULL, *tn = NULL, *on = NULL;
+    MFCreateTopology(&topo);
+    MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &sn);
+    MFCreateTopologyNode(MF_TOPOLOGY_TRANSFORM_NODE, &tn);
+    MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &on);
+    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_SOURCE, (IUnknown *)&osrc.src);
+    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_PRESENTATION_DESCRIPTOR, (IUnknown *)pd);
+    IMFTopologyNode_SetUnknown(sn, &MF_TOPONODE_STREAM_DESCRIPTOR, (IUnknown *)sd);
+    IMFTopologyNode_SetObject(tn, (IUnknown *)&apm.mft);
+    IMFTopologyNode_SetObject(on, (IUnknown *)sar_ss);
+    IMFTopology_AddNode(topo, sn);
+    IMFTopology_AddNode(topo, tn);
+    IMFTopology_AddNode(topo, on);
+    IMFTopologyNode_ConnectOutput(sn, 0, tn, 0);
+    IMFTopologyNode_ConnectOutput(tn, 0, on, 0);
+
+    IMFMediaSession *sess = NULL;
+    MFCreateMediaSession(NULL, &sess);
+    IMFMediaSession_SetTopology(sess, 0, topo);
+    HRESULT st = E_FAIL;
+    CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologySet, 2000, &st) == S_OK && st == S_OK,
+          "Async MFT + SAR preroll SetTopology S_OK (0x%08lx)", (unsigned long)st);
+
+    UINT32 unlocked = 0;
+    IMFAttributes_GetUINT32(apm.attrs, &kMF_TRANSFORM_ASYNC_UNLOCK, &unlocked);
+    CHECK(unlocked == 1, "Session unlocked async MFT (MF_TRANSFORM_ASYNC_UNLOCK=%u)", unlocked);
+
+    PROPVARIANT pv; PropVariantInit(&pv);
+    IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+    CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 3000, &st) == S_OK && st == S_OK,
+          "Async MFT + SAR preroll completed P_PREROLL and emitted MESessionStarted");
+    CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionEnded, 4000, NULL) == S_OK,
+          "Async MFT + SAR preroll drained (601->602->603) and emitted MESessionEnded");
+
+    IMFMediaSession_Shutdown(sess);
+    IMFMediaSession_Release(sess);
+    IMFTopologyNode_Release(on);
+    IMFTopologyNode_Release(tn);
+    IMFTopologyNode_Release(sn);
+    IMFTopology_Release(topo);
+    if (apm.held) IMFSample_Release(apm.held);
+    IMFMediaEventQueue_Shutdown(apm.q);
+    IMFMediaEventQueue_Release(apm.q);
+    IMFAttributes_Release(apm.attrs);
+    IMFMediaEventQueue_Shutdown(ost.q);
+    IMFMediaEventQueue_Release(ost.q);
+    IMFMediaEventQueue_Shutdown(osrc.q);
+    IMFMediaEventQueue_Release(osrc.q);
+    IMFPresentationDescriptor_Release(pd);
+    IMFStreamDescriptor_Release(sd);
+    IMFMediaType_Release(mt);
+    IMFMediaTypeHandler_Release(th);
+    IMFStreamSink_Release(sar_ss);
+    IMFMediaSink_Release(sar);
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -1076,6 +1646,9 @@ int main(void)
     test_sample_grabber_parity();
     test_sar_parity();
     test_media_session_parity();
+    test_review_clock_and_identity();
+    test_review_source_start_bounds();
+    test_review_async_mft_and_preroll();
 
     MFShutdown();
     CoUninitialize();
