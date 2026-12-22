@@ -1299,9 +1299,12 @@ public:
     HRESULT WINAPI SetProxy(LONG proxy_setting, VARIANT proxy_server, VARIANT bypass_list) override
     {
         if (proxy_setting < 0 || proxy_setting > 2) return E_INVALIDARG;
+        VARIANT ps_u, bl_u;
+        if (unwrap_variant_value(proxy_server, &ps_u) < 0) return E_INVALIDARG;
+        if (unwrap_variant_value(bypass_list, &bl_u) < 0) return E_INVALIDARG;
         std::u16string ps, bl;
-        if (!is_wh_optional_missing(proxy_server) && variant_to_bstr(proxy_server, &ps) < 0) return E_INVALIDARG;
-        if (!is_wh_optional_missing(bypass_list) && variant_to_bstr(bypass_list, &bl) < 0) return E_INVALIDARG;
+        if (!is_wh_optional_missing(ps_u) && variant_to_bstr(ps_u, &ps) < 0) return E_INVALIDARG;
+        if (!is_wh_optional_missing(bl_u) && variant_to_bstr(bl_u, &bl) < 0) return E_INVALIDARG;
         tt::ScopedLock lk(mu_);
         proxy_setting_ = proxy_setting;
         proxy_server_ = std::move(ps);
@@ -1333,8 +1336,10 @@ public:
         if (!safe_read_wstr(method, &m) || !safe_read_wstr(url, &u)) return E_INVALIDARG;
         if (m.empty() || u.empty()) return E_INVALIDARG;
         bool is_async = false;
-        if (!is_wh_optional_missing(async)) {
-            if (variant_to_bool(async, &is_async) < 0) return E_INVALIDARG;
+        VARIANT async_u;
+        if (unwrap_variant_value(async, &async_u) < 0) return E_INVALIDARG;
+        if (!is_wh_optional_missing(async_u)) {
+            if (variant_to_bool(async_u, &is_async) < 0) return E_INVALIDARG;
         }
         HttpHandleSet *old_hs = nullptr;
         {

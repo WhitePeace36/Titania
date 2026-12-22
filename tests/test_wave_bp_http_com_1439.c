@@ -191,7 +191,23 @@ static DWORD WINAPI mock_server_thread(void *arg)
                 "Content-Length: 0\r\n"
                 "Connection: close\r\n\r\n", srv->port);
             send_all(c, resp, rlen);
-        } else {
+        } else if (strcmp(path, "/stall") == 0) {
+            const char *hdr =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: application/octet-stream\r\n"
+                "Content-Length: 100\r\n"
+                "Connection: close\r\n\r\n"
+                "0123456789";
+            send_all(c, hdr, (int)strlen(hdr));
+            for (int w = 0; w < 60 && !InterlockedCompareExchange(&srv->stop, 0, 0); w++) {
+                fd_set efds; FD_ZERO(&efds); FD_SET(c, &efds);
+                struct timeval stv = { 0, 50000 };
+                if (select(0, &efds, NULL, NULL, &stv) > 0) {
+                    char tmp[16];
+                    if (recv(c, tmp, sizeof(tmp), 0) <= 0) break;
+                }
+            }
+        } else if (strcmp(path, "/hello") == 0) {
             const char *out = "<!DOCTYPE html PUBLIC>Hello-BP!";
             char resp[256];
             int rlen = sprintf(resp,
@@ -200,6 +216,14 @@ static DWORD WINAPI mock_server_thread(void *arg)
                 "Accept-Ranges: bytes\r\n"
                 "Connection: Keep-Alive\r\n"
                 "Content-Length: %d\r\n\r\n%s", (int)strlen(out), out);
+            send_all(c, resp, rlen);
+        } else {
+            const char *out = "404";
+            char resp[256];
+            int rlen = sprintf(resp,
+                "HTTP/1.1 404 Not Found\r\n"
+                "Content-Type: text/plain\r\n"
+                "Content-Length: 3\r\n\r\n%s", out);
             send_all(c, resp, rlen);
         }
         closesocket(c);
@@ -338,8 +362,38 @@ static void test_winhttprequest_invoke_and_methods(int port)
     CHECK(req->lpVtbl->get_ResponseText(req, &rtxt) == S_OK && rtxt && wcsstr(rtxt, L"Hello-BP!") != NULL, "ResponseText");
     if (rtxt) SysFreeString(rtxt);
 
+    /* Finding #10: VT_BYREF|VT_VARIANT optional args in SetProxy & Open */
+    {
+        VARIANT inner_err, byref_err, inner_emp, byref_emp, bad_ref;
+        VariantInit(&inner_err); inner_err.vt = VT_ERROR; inner_err.scode = (SCODE)0xdeadbeef;
+        VariantInit(&byref_err); byref_err.vt = VT_BYREF | VT_VARIANT; byref_err.pvarVal = &inner_err;
+        VariantInit(&inner_emp);
+        VariantInit(&byref_emp); byref_emp.vt = VT_BYREF | VT_VARIANT; byref_emp.pvarVal = &inner_emp;
+        VariantInit(&bad_ref);   bad_ref.vt = VT_BYREF | VT_VARIANT; bad_ref.pvarVal = (VARIANT *)(uintptr_t)0x1;
+        CHECK(req->lpVtbl->SetProxy(req, 1, byref_err, byref_emp) == S_OK, "SetProxy with VT_BYREF|VT_VARIANT optional args");
+        CHECK(req->lpVtbl->SetProxy(req, 1, bad_ref, byref_emp) == E_INVALIDARG, "SetProxy with bad VT_BYREF pointer");
+        WCHAR u2[128];
+        swprintf(u2, 128, L"http://127.0.0.1:%d/hello", port);
+        BSTR bm2 = SysAllocString(L"GET"), bu2 = SysAllocString(u2);
+        CHECK(req->lpVtbl->Open(req, bm2, bu2, byref_err) == S_OK, "Open with VT_BYREF|VT_VARIANT VT_ERROR async");
+        CHECK(req->lpVtbl->Open(req, bm2, bu2, byref_emp) == S_OK, "Open with VT_BYREF|VT_VARIANT VT_EMPTY async");
+        CHECK(req->lpVtbl->Open(req, bm2, bu2, bad_ref) == E_INVALIDARG, "Open with bad VT_BYREF pointer");
+        SysFreeString(bm2); SysFreeString(bu2);
+    }
+
     SysFreeString(bm); SysFreeString(bu); SysFreeString(hdr); SysFreeString(val);
     req->lpVtbl->Release(req);
+}
+
+typedef struct {
+    HINTERNET hreq;
+} CancelCtx;
+static DWORD WINAPI cancel_inet_thread(void *arg)
+{
+    CancelCtx *c = (CancelCtx *)arg;
+    Sleep(40);
+    InternetCloseHandle(c->hreq);
+    return 0;
 }
 
 /* ---- Part 2: Per-chunk WinHttpQueryDataAvailable + WinINet chunked compat ---- */
@@ -402,6 +456,24 @@ static void test_chunked_buffering(int port)
                       "WinINet chunked read got=%lu (expected 75)", (unsigned long)got);
                 InternetCloseHandle(hr);
             }
+            /* Case D (Finding #7): cancel mid-read after partial buffered bytes must fail with OPERATION_CANCELLED */
+            hr = HttpOpenRequestA(hc, "GET", "/stall", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
+            if (hr) {
+                CHECK(HttpSendRequestA(hr, NULL, 0, NULL, 0), "HttpSendRequestA /stall");
+                DWORD avail = 0;
+                CHECK(InternetQueryDataAvailable(hr, &avail, 0, 0) && avail == 10, "/stall avail=%lu", (unsigned long)avail);
+                CancelCtx cctx = { hr };
+                HANDLE cth = CreateThread(NULL, 0, cancel_inet_thread, &cctx, 0, NULL);
+                char buf[64];
+                DWORD got = 0xdeadbeef;
+                SetLastError(0);
+                BOOL ok = InternetReadFile(hr, buf, 50, &got);
+                DWORD le = GetLastError();
+                WaitForSingleObject(cth, 5000);
+                CloseHandle(cth);
+                CHECK(!ok && le == ERROR_INTERNET_OPERATION_CANCELLED,
+                      "cancel mid-read ok=%d le=%lu (expected 0, 12017)", (int)ok, (unsigned long)le);
+            }
             InternetCloseHandle(hc);
         }
         InternetCloseHandle(hi);
@@ -428,7 +500,12 @@ typedef struct {
     DWORD last_bscf;
     HRESULT last_hr;
     WCHAR last_result_str[256];
+    WCHAR cache_file_path[260];
     BOOL checked_http_info;
+    BOOL defer_switch;
+    BOOL release_on_sending;
+    PROTOCOLDATA pending_pd;
+    HANDLE ev_switch_ready;
 } ProtoHarness;
 
 static ProtoHarness *from_sink(IInternetProtocolSink *p) { return (ProtoHarness *)((char *)p - offsetof(ProtoHarness, sink_iface)); }
@@ -452,6 +529,11 @@ static HRESULT WINAPI H_Sink_Switch(IInternetProtocolSink *iface, PROTOCOLDATA *
 {
     ProtoHarness *h = from_sink(iface);
     h->cnt_switch++;
+    if (h->defer_switch) {
+        h->pending_pd = *pd;
+        SetEvent(h->ev_switch_ready);
+        return S_OK;
+    }
     if (h->proto) IInternetProtocol_Continue(h->proto, pd);
     SetEvent(h->ev_done);
     return S_OK;
@@ -461,11 +543,22 @@ static HRESULT WINAPI H_Sink_ReportProgress(IInternetProtocolSink *iface, ULONG 
     ProtoHarness *h = from_sink(iface);
     switch (code) {
     case BINDSTATUS_DIRECTBIND: h->cnt_directbind++; break;
-    case BINDSTATUS_SENDINGREQUEST: h->cnt_sending++; break;
+    case BINDSTATUS_SENDINGREQUEST:
+        h->cnt_sending++;
+        if (h->release_on_sending && h->proto) {
+            IInternetProtocol *p = h->proto;
+            h->proto = NULL;
+            IInternetProtocol_Release(p);
+            SetEvent(h->ev_done);
+        }
+        break;
     case BINDSTATUS_RAWMIMETYPE: h->cnt_rawmime++; break;
     case BINDSTATUS_MIMETYPEAVAILABLE: h->cnt_mime++; break;
     case BINDSTATUS_CACHEFILENAMEAVAILABLE:
-        if (text && *text) h->cnt_cachefile++;
+        if (text && *text) {
+            h->cnt_cachefile++;
+            wcsncpy(h->cache_file_path, text, 259);
+        }
         break;
     case BINDSTATUS_ACCEPTRANGES: h->cnt_acceptranges++; break;
     case BINDSTATUS_REDIRECTING: h->cnt_redirecting++; break;
@@ -624,7 +717,8 @@ static HRESULT WINAPI H_Stm_Read(IStream *iface, void *pv, ULONG cb, ULONG *pcbR
 {
     ProtoHarness *h = from_stm(iface);
     h->cnt_stm_read++;
-    CHECK(GetCurrentThreadId() != h->main_tid, "IStream::Read must run on worker thread");
+    if (!h->defer_switch)
+        CHECK(GetCurrentThreadId() != h->main_tid, "IStream::Read must run on worker thread");
     CHECK(cb == 0x20000, "IStream::Read cb=0x%lx (expected 0x20000)", (unsigned long)cb);
     if (h->stm_read_done) { *pcbRead = 0; return S_FALSE; }
     memcpy(pv, "mode=Test", 9);
@@ -742,23 +836,57 @@ static void test_http_protocol(int port)
         CloseHandle(h.ev_done);
     }
 
-    /* Case 2: BINDF_FROMURLMON | BINDF_NEEDFILE + StartEx via IUri */
+    /* Case 2: BINDF_FROMURLMON | BINDF_NEEDFILE + StartEx via IUri + Finding #3/#4/#5 */
     {
         ProtoHarness h;
         init_harness(&h, BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA | BINDF_FROMURLMON | BINDF_NEEDFILE, 0, 0);
         CHECK(CoCreateInstance(&CLSID_HttpProtocol, NULL, CLSCTX_INPROC_SERVER, &IID_IInternetProtocol, (void **)&h.proto) == S_OK, "create #2");
+        /* Finding #3: unprobed Continue(NULL / bad ptr) -> E_POINTER */
+        CHECK(IInternetProtocol_Continue(h.proto, NULL) == E_POINTER, "Continue(NULL) -> E_POINTER");
+        CHECK(IInternetProtocol_Continue(h.proto, (PROTOCOLDATA *)(uintptr_t)0x1) == E_POINTER, "Continue(0x1) -> E_POINTER");
+
         IInternetProtocolEx *pex = NULL;
         IUri *uri = NULL;
         swprintf(url, 128, L"http://127.0.0.1:%d/data", port);
         CHECK(IInternetProtocol_QueryInterface(h.proto, &IID_IInternetProtocolEx, (void **)&pex) == S_OK, "QI ProtocolEx");
         CHECK(CreateUri(url, 0, 0, &uri) == S_OK && uri != NULL, "CreateUri");
         CHECK(IInternetProtocolEx_StartEx(pex, uri, &h.sink_iface, &h.bi_iface, 0, 0) == S_OK, "StartEx #2");
-        size_t got = drain_protocol(&h, NULL, 0, FALSE);
+        /* Wait for headers/first chunk, then test Finding #5: Read(pv, 0, &cb) while avail > 0 must NOT end download */
+        CHECK(WaitForSingleObject(h.ev_done, 10000) == WAIT_OBJECT_0, "wait #2 headers");
+        char zbuf[16];
+        ULONG zcb = 0xdeadbeef;
+        CHECK(IInternetProtocol_Read(h.proto, zbuf, 0, &zcb) == S_OK && zcb == 0 && h.cnt_report_result == 0,
+              "Read(cb=0) while avail>0: cb=%lu rr=%d", (unsigned long)zcb, h.cnt_report_result);
+        /* Drain all 7400 bytes */
+        size_t got = 0;
+        for (int it = 0; it < 64; it++) {
+            char tmp[3600];
+            ULONG cb = 0;
+            HRESULT rhr = IInternetProtocol_Read(h.proto, tmp, sizeof(tmp), &cb);
+            if (rhr == E_PENDING) {
+                CHECK(WaitForSingleObject(h.ev_done, 10000) == WAIT_OBJECT_0, "wait #2 chunk");
+                continue;
+            }
+            got += cb;
+            if (rhr == S_FALSE || cb == 0) { CHECK(rhr == S_FALSE, "case 2 final Read"); break; }
+        }
         CHECK(got == 7400 && h.cnt_mime == 1 && h.cnt_cachefile == 1 && h.cnt_switch >= 2 && h.cnt_report_result == 1,
               "case 2 got=%lu mime=%d cf=%d sw=%d rr=%d", (unsigned long)got, h.cnt_mime, h.cnt_cachefile, h.cnt_switch, h.cnt_report_result);
+        /* Finding #4: BINDF_NEEDFILE cache file must contain ALL 7400 bytes, not truncated at 2048 */
+        HANDLE hcf = CreateFileW(h.cache_file_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hcf != INVALID_HANDLE_VALUE, "open BINDF_NEEDFILE cache '%ls'", h.cache_file_path);
+        if (hcf != INVALID_HANDLE_VALUE) {
+            DWORD fsz = GetFileSize(hcf, NULL);
+            CHECK(fsz == 7400, "BINDF_NEEDFILE cache size=%lu (expected 7400)", (unsigned long)fsz);
+            CloseHandle(hcf);
+        }
         IUri_Release(uri);
         IInternetProtocolEx_Release(pex);
         CHECK(IInternetProtocol_Terminate(h.proto, 0) == S_OK, "Terminate #2");
+        /* Finding #5: Read after Terminate returns S_FALSE and 0 bytes */
+        zcb = 99;
+        CHECK(IInternetProtocol_Read(h.proto, zbuf, sizeof(zbuf), &zcb) == S_FALSE && zcb == 0,
+              "Read post-Terminate cb=%lu", (unsigned long)zcb);
         CHECK(IInternetProtocol_Release(h.proto) == 0, "Release #2 == 0");
         CloseHandle(h.ev_done);
     }
@@ -826,7 +954,7 @@ static void test_http_protocol(int port)
         CloseHandle(h.ev_done);
     }
 
-    /* Case 6: Mid-download Abort */
+    /* Case 6: Mid-download Abort + Finding #5 (Read after Abort must return S_FALSE, no stale bytes) */
     {
         ProtoHarness h;
         init_harness(&h, BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA | BINDF_FROMURLMON, 0, 0);
@@ -835,7 +963,67 @@ static void test_http_protocol(int port)
         CHECK(IInternetProtocol_Start(h.proto, url, &h.sink_iface, &h.bi_iface, 0, 0) == S_OK, "Start abort");
         drain_protocol(&h, NULL, 0, TRUE);
         CHECK(h.cnt_report_result == 1 && h.last_hr == E_ABORT, "abort rr=%d hr=0x%08lx", h.cnt_report_result, (unsigned long)h.last_hr);
+        char sbuf[16];
+        ULONG scb = 99;
+        CHECK(IInternetProtocol_Read(h.proto, sbuf, sizeof(sbuf), &scb) == S_FALSE && scb == 0,
+              "Read post-Abort cb=%lu", (unsigned long)scb);
         CHECK(IInternetProtocol_Terminate(h.proto, 0) == S_OK && IInternetProtocol_Release(h.proto) == 0, "cleanup abort");
+        CloseHandle(h.ev_done);
+    }
+
+    /* Case 7 (Finding #6): Async Switch(HSTATE_SEND_STREAM) — Switch returns S_OK without calling Continue; main thread calls Continue later */
+    {
+        ProtoHarness h;
+        init_harness(&h, BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA | BINDF_FROMURLMON, 0, TYMED_ISTREAM);
+        h.defer_switch = TRUE;
+        h.ev_switch_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+        CHECK(CoCreateInstance(&CLSID_HttpProtocol, NULL, CLSCTX_INPROC_SERVER, &IID_IInternetProtocol, (void **)&h.proto) == S_OK, "create async post");
+        swprintf(url, 128, L"http://127.0.0.1:%d/post", port);
+        CHECK(IInternetProtocol_Start(h.proto, url, &h.sink_iface, &h.bi_iface, 0, 0) == S_OK, "Start async post");
+        /* 1st Switch: HSTATE_SEND_STREAM — delay 30ms before calling Continue to prove worker waits for post_body_ */
+        CHECK(WaitForSingleObject(h.ev_switch_ready, 10000) == WAIT_OBJECT_0, "wait async Switch #1");
+        Sleep(30);
+        PROTOCOLDATA pd1 = h.pending_pd;
+        CHECK(IInternetProtocol_Continue(h.proto, &pd1) == S_OK, "Continue async Switch #1");
+        /* 2nd Switch: HSTATE_HEADERS */
+        CHECK(WaitForSingleObject(h.ev_switch_ready, 10000) == WAIT_OBJECT_0, "wait async Switch #2");
+        PROTOCOLDATA pd2 = h.pending_pd;
+        CHECK(IInternetProtocol_Continue(h.proto, &pd2) == S_OK, "Continue async Switch #2");
+        char body[64] = { 0 };
+        ULONG cb = 0;
+        CHECK(IInternetProtocol_Read(h.proto, body, sizeof(body) - 1, &cb) == S_OK && cb == 13 && strcmp(body, "mode => Test\n") == 0,
+              "async Switch POST body='%s' cb=%lu", body, (unsigned long)cb);
+        CHECK(IInternetProtocol_Read(h.proto, body, sizeof(body) - 1, &cb) == S_FALSE && cb == 0, "async Switch POST EOF");
+        CHECK(IInternetProtocol_Terminate(h.proto, 0) == S_OK && IInternetProtocol_Release(h.proto) == 0, "cleanup async post");
+        CloseHandle(h.ev_switch_ready);
+        CloseHandle(h.ev_done);
+    }
+
+    /* Case 8 (Finding #9): URL #fragment must be stripped before sending HTTP request path */
+    {
+        ProtoHarness h;
+        init_harness(&h, BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA | BINDF_FROMURLMON, 0, 0);
+        CHECK(CoCreateInstance(&CLSID_HttpProtocol, NULL, CLSCTX_INPROC_SERVER, &IID_IInternetProtocol, (void **)&h.proto) == S_OK, "create frag");
+        swprintf(url, 128, L"http://127.0.0.1:%d/hello#section-ignored", port);
+        CHECK(IInternetProtocol_Start(h.proto, url, &h.sink_iface, &h.bi_iface, 0, 0) == S_OK, "Start frag");
+        char body[64] = { 0 };
+        size_t got = drain_protocol(&h, body, sizeof(body) - 1, FALSE);
+        CHECK(got > 0 && strstr(body, "Hello-BP!") != NULL, "fragment stripped body='%s'", body);
+        CHECK(IInternetProtocol_Terminate(h.proto, 0) == S_OK && IInternetProtocol_Release(h.proto) == 0, "cleanup frag");
+        CloseHandle(h.ev_done);
+    }
+
+    /* Case 9 (Finding #1): Releasing last caller ref inside worker callback must NOT UAF */
+    {
+        ProtoHarness h;
+        init_harness(&h, BINDF_ASYNCHRONOUS | BINDF_ASYNCSTORAGE | BINDF_PULLDATA, 0, 0);
+        h.release_on_sending = TRUE;
+        CHECK(CoCreateInstance(&CLSID_HttpProtocol, NULL, CLSCTX_INPROC_SERVER, &IID_IInternetProtocol, (void **)&h.proto) == S_OK, "create self-rel");
+        swprintf(url, 128, L"http://127.0.0.1:%d/hello", port);
+        CHECK(IInternetProtocol_Start(h.proto, url, &h.sink_iface, &h.bi_iface, 0, 0) == S_OK, "Start self-rel");
+        CHECK(WaitForSingleObject(h.ev_done, 10000) == WAIT_OBJECT_0, "wait self-rel callback");
+        Sleep(100); /* allow worker to finish and release its own ref cleanly */
+        CHECK(h.cnt_sending == 1, "self-rel sending=%d", h.cnt_sending);
         CloseHandle(h.ev_done);
     }
 }

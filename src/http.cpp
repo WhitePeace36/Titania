@@ -890,7 +890,6 @@ size_t on_header(char *p, size_t sz, size_t n, void *u)
         bool auth_wait = (r->status == 401 && (!r->user.empty() || !r->pass.empty())) ||
                          (r->status == 407 && (!r->proxy_user.empty() || !r->proxy_pass.empty()));
         if (redirect) {
-            r->redirected = true;
             xfer *x = (xfer *)u;
             size_t col = loc.find(':'), sep = loc.find_first_of("/?#");
             if (col != std::string::npos && (sep == std::string::npos || col < sep) &&
@@ -1709,7 +1708,7 @@ bool tt_http_start(tt_http_req *r)
     unsigned tgen = ready ? ossl_sync_trust() : 0;
     pthread_mutex_lock(&r->mu);
     r->started = false; r->joined = false;
-    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->redirected = r->upload_eof = false;
+    r->sent = r->send_go = r->headers_done = r->done = r->cancel = r->paused = r->timed_out = r->upload_eof = false;
     r->err = TT_HTTP_OK; r->errtext.clear(); r->status = 0; r->status_text.clear(); r->raw.clear(); r->resp.clear();
     r->body.clear(); r->body_pos = 0; r->received = 0; r->up_base = 0; r->up_sent = 0; r->last_data_ms = 0;
     chunk_track().reset(r);
@@ -1852,6 +1851,7 @@ static long http_read_impl(tt_http_req *r, void *p, size_t n, bool fill, bool no
         }
         while (r->body.size() == r->body_pos && !r->done && (fill || !got)) pthread_cond_wait(&r->cv, &r->mu);
         if (r->cancel || r->err == TT_HTTP_CANCELLED) {
+            if (r->cancel && r->err == TT_HTTP_OK) r->err = TT_HTTP_CANCELLED;
             pthread_mutex_unlock(&r->mu);
             return -1;
         }

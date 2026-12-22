@@ -75,7 +75,7 @@ struct tt_http_req {
     pthread_mutex_t mu; pthread_cond_t cv;
     bool started = false, joined = false;
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
-    bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false, redirected = false;
+    bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
     bool upload_eof = false;                                  /* chunked_upload: WinHttpReceiveResponse signaled end of request body */
     bool auth_wait = false;                                   /* a 401/407 libcurl may still answer: published at body or end */
     void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
@@ -106,7 +106,6 @@ inline uint64_t tt_http_up_sent(tt_http_req *r) { pthread_mutex_lock(&r->mu); ui
 inline bool tt_http_headers_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->headers_done; pthread_mutex_unlock(&r->mu); return d; }
 inline bool tt_http_is_done(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->done; pthread_mutex_unlock(&r->mu); return d; }
 inline bool tt_http_is_started(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool s = r->started; pthread_mutex_unlock(&r->mu); return s; }
-inline bool tt_http_redirected(tt_http_req *r) { pthread_mutex_lock(&r->mu); bool d = r->redirected; pthread_mutex_unlock(&r->mu); return d; }
 inline long tt_http_status(tt_http_req *r) { pthread_mutex_lock(&r->mu); long s = r->status; pthread_mutex_unlock(&r->mu); return s; }
 inline void tt_http_end_upload(tt_http_req *r) { pthread_mutex_lock(&r->mu); r->upload_eof = true; pthread_cond_broadcast(&r->cv); pthread_mutex_unlock(&r->mu); }
 
