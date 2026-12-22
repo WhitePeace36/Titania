@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "prefix_tools.h"
 #include "nt_io.h"
 #include <string.h>
 #include <strings.h>
@@ -45,7 +46,9 @@ int drive_number(const char *s)
 }
 bool drive_present(char l)
 {
-    if (l == 'C' || l == 'Z') return true;
+    if (l == 'C') return true;
+    if (l == 'Z') return !tt_no_z_drive();
+    if (tt_no_z_exe_drive_root((char)(l + 32))) return true;
     char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l + 32);
     struct stat st;
     return !stat((std::string(tt_prefix ? tt_prefix : "") + p).c_str(), &st) && S_ISDIR(st.st_mode);

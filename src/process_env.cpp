@@ -1,5 +1,6 @@
 /* process_env.cpp: Windows<->Unix path mapping, the prefix, the environment and its APIs, the command line (split from process.cpp) */
 #include "process_internal.h"
+#include "prefix_tools.h"
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/flock_ns.h"
@@ -719,7 +720,12 @@ static char *cwd_get_host(void)
         tt::ScopedRdLock l(cwd_lock);
         if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
     }
-    return r ? r : tt_unix_to_win(cwd);
+    char *w = r ? r : tt_unix_to_win(cwd);
+    if (w && tt_no_z_drive() && (w[0] == 'Z' || w[0] == 'z') && w[1] == ':') {
+        free(w);
+        return strdup("C:\\");
+    }
+    return w;
 }
 static bool peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len)
 {
@@ -936,6 +942,7 @@ char *tt_win_to_unix(const char *win)
     }
     /* Wine's "\??\unix\..." / "\\?\unix\..." NT symlink -> direct Linux root path (case-preserving). */
     if (in_dos_ns && !strncasecmp(s, "unix", 4) && (s[4] == '/' || s[4] == '\0')) {
+        if (tt_no_z_drive()) { free_tmp(); return NULL; }
         char *rest = s + 4;
         while (rest[0] == '/' && rest[1] == '/') rest++;
         size_t rlen = strlen(rest);
@@ -972,10 +979,22 @@ char *tt_win_to_unix(const char *win)
         if (drive == 'c' && allow_redir) wow64_redirect(rest);
         size_t rlen = strlen(rest);
         if (drive == 'z') {
+            if (tt_no_z_drive()) return false;
             res = alloc_res(rlen + 2);
             if (!res) return false;
             res[0] = '/'; memcpy(res + 1, rest, rlen + 1);
             l = rlen + 1;
+            return true;
+        }
+        if (const char *vroot = tt_no_z_exe_drive_root(drive)) {
+            size_t vlen = strlen(vroot);
+            res = alloc_res(vlen + 1 + rlen + 1);
+            if (!res) return false;
+            memcpy(res, vroot, vlen);
+            res[vlen] = '/';
+            memcpy(res + vlen + 1, rest, rlen + 1);
+            l = vlen + 1 + rlen;
+            keep = vlen;
             return true;
         }
         if (!tt_prefix || !*tt_prefix) return false;
@@ -1227,6 +1246,12 @@ char *tt_unix_to_win(const char *up)
             for (char &c : out) if (c == '/') c = '\\';
             return strdup(out.c_str());
         }
+    }
+    size_t vlen = 0;
+    if (char vdrv = tt_no_z_exe_drive_match(abs.c_str(), &vlen)) {
+        std::string out = std::string(1, vdrv) + ":" + (abs.size() > vlen ? abs.substr(vlen) : std::string("/"));
+        for (char &c : out) if (c == '/') c = '\\';
+        return strdup(out.c_str());
     }
     std::string out = "Z:" + abs;
     for (char &c : out) if (c == '/') c = '\\';
@@ -1849,6 +1874,16 @@ static void prefix_init(void)
     tt_builtin_programs_install(tt_prefix);
     extern void tt_vcredist_prefix_hook(const char *prefix, bool fresh);   /* src/redist.cpp */
     tt_vcredist_prefix_hook(tt_prefix, fresh);
+}
+
+void tt_prefix_init_for(const char *canon_prefix)
+{
+    if (!canon_prefix || !*canon_prefix) return;
+    char *saved = tt_prefix;
+    tt_prefix = strdup(canon_prefix);
+    prefix_init();
+    free(tt_prefix);
+    tt_prefix = saved;
 }
 
 /* ------------------------------------------------------------------ environment */

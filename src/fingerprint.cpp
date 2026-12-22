@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "prefix_tools.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -614,6 +615,7 @@ static uint32_t c_serial()
 static char drive_of(dev_t dev)
 {
     for (char l = 'a'; l <= 'z'; l++) {
+        if (l == 'z' && tt_no_z_drive()) continue;
         char p[16]; snprintf(p, sizeof p, "/dosdevices/%c:", l);
         struct stat st;
         if (!stat((std::string(tt_prefix ? tt_prefix : "") + p).c_str(), &st) && st.st_dev == dev) return (char)(l - 32);

@@ -8561,3 +8561,6 @@ src/wayland_popup.cpp          ^(test_p7b_hybrid_nvapi_gamescope_1440|wlhints)\b
 tests/test_p7b_hybrid_nvapi_gamescope_1440.c ^test_p7b_hybrid_nvapi_gamescope_1440\b
 src/windows_storage.cpp        ^test_p7f3_seq_fuzz_tail_1440\b
 tests/test_p7f3_seq_fuzz_tail_1440.c ^test_p7f3_seq_fuzz_tail_1440\b
+src/prefix_tools.cpp           ^(test_p7p_packaging_prefix_1440|steam_tool|lutris_tool|shortcuts)\b
+src/prefix_tools.h             ^(test_p7p_packaging_prefix_1440|steam_tool|lutris_tool|shortcuts)\b
+tests/test_p7p_packaging_prefix_1440.c ^test_p7p_packaging_prefix_1440\b

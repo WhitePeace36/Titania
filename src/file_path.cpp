@@ -1,6 +1,7 @@
 /* file_path.cpp: path-based APIs (delete, attributes, move, copy), directories, full paths, drives and volumes,
  * FindFirstFile, the A functions (split from file.cpp) */
 #include "file_internal.h"
+#include "prefix_tools.h"
 #include "nls.h"
 #include "util/dos_wild.h"
 #include <sys/ioctl.h>
@@ -1431,10 +1432,12 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     memmove(d, a, al + 1);
     return (DWORD)al;
 }
-/* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
+/* drives: C: (drive_c), Z: (the host's /, unless TITANIA_NO_Z_DRIVE=1) and every prefix dosdevices/<letter>: link that leads to a directory */
 bool tt_file::drive_present(int i)
 {
-    if (i == 2 || i == 25) return true;
+    if (i == 2) return true;
+    if (i == 25) return !tt_no_z_drive();
+    if (tt_no_z_exe_drive_root((char)('a' + i))) return true;
     char link[PATH_MAX]; struct stat st;
     snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, 'a' + i);
     return !stat(link, &st) && S_ISDIR(st.st_mode);
@@ -1518,7 +1521,7 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
         free(a); free(u);
         return t;
     }
-    if (d == 2 || d == 25) return 3;   /* C:, Z: */
+    if (d == 2 || (d == 25 && !tt_no_z_drive())) return 3;   /* C:, Z: */
     char root[] = "C:\\";
     root[0] = (char)('A' + d);
     char *u = tt_win_to_unix(root);
@@ -1786,7 +1789,9 @@ static const char *in_prefix(const char *u)
 bool tt_drive_root_path(const char *u)
 {
     if (!u) return false;
-    if (!strcmp(u, "/")) return true;
+    if (!strcmp(u, "/")) return !tt_no_z_drive();
+    size_t vlen = 0;
+    if (tt_no_z_exe_drive_match(u, &vlen) && u[vlen] == '\0') return true;
     const char *r = in_prefix(u);
     if (!r) return false;
     if (!strcmp(r, "/drive_c")) return true;

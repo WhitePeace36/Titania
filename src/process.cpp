@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "prefix_tools.h"
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
@@ -2828,6 +2829,11 @@ static void *win_main_thread(void *p)
      * before any DllMain or TLS callback runs (ntdll's LdrpDoDebuggerBreak) */
     if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_DEBUG)) { extern void tt_dbg_process_start(tt_module *m); tt_dbg_process_start(m); }
     { extern void tt_vm_release_eos_page(void); tt_vm_release_eos_page(); }   /* release EOS syscall page after startup host mmaps, before guest entry */
+    if (!tt_landlock_apply(exe_path)) {
+        exit_status = 1;
+        if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, 1);
+        return NULL;
+    }
     extern void tt_spawn_run_start_apcs(void);   /* early-bird APCs: after the DLL initialisation, before the entry point */
     if (ctx_set) tt_call_at_sp([](void *) { tt_process_attach_all(); tt_spawn_run_start_apcs(); }, NULL, (init_sp - 1024) & ~(uintptr_t)15);
     else { tt_process_attach_all(); tt_spawn_run_start_apcs(); }
@@ -3198,6 +3204,17 @@ int main(int argc, char **argv)
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
         }
+        else if (!strcmp(argv[ai], "--clone-prefix") || !strcmp(argv[ai], "--reset-prefix") || !strcmp(argv[ai], "--kill-prefix")) {
+            return tt_prefix_tools_main(argc, argv, ai);
+        }
+        else if (!strcmp(argv[ai], "--no-z-drive")) {
+            setenv("TITANIA_NO_Z_DRIVE", "1", 1);
+            tt_set_no_z_drive(true);
+        }
+        else if (!strcmp(argv[ai], "--sandbox")) {
+            const char *cur = getenv("TITANIA_LANDLOCK");
+            if (!cur || !*cur || !strcmp(cur, "0")) setenv("TITANIA_LANDLOCK", "1", 1);
+        }
         else if (!strcmp(argv[ai], "--open-uri")) {
             if (ai + 1 >= argc) { fprintf(stderr, "usage: titania --open-uri URI\n"); return 2; }
             extern bool tt_uri_validate(const char *uri, std::string *scheme_out);
@@ -3317,8 +3334,12 @@ int main(int argc, char **argv)
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
                         "       titania --sync-uri-handlers [PFX] (register XDG URI handlers for custom URL protocols in PFX)\n"
                         "       titania --remove-uri-handlers [PFX] (remove Titania XDG URI handlers, for PFX or all)\n"
+                        "       titania --clone-prefix SRC DST  (CoW reflink clone of prefix SRC to DST, with copy fallback)\n"
+                        "       titania --reset-prefix [--keep-users] [PFX] (stop prefix processes and re-initialize PFX)\n"
+                        "       titania --kill-prefix [PFX]     (cleanly terminate all Titania processes running in PFX)\n"
+                        "       titania [--no-z-drive] [--sandbox] program.exe [args...] (disable Z: / enable Landlock containment)\n"
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_FFMPEG_PATH (a dir with FFmpeg's\n"
-                        "     libraries; TITANIA_FFMPEG=0: none), TITANIA_DEBUG, TITANIA_STRICT\n");
+                        "     libraries; TITANIA_FFMPEG=0: none), TITANIA_DEBUG, TITANIA_STRICT, TITANIA_NO_Z_DRIVE, TITANIA_LANDLOCK\n");
         return 2;
     }
     int launcher = 0;
@@ -3442,6 +3463,7 @@ int main(int argc, char **argv)
         char *rp = realpath(p, NULL);
         tt_prefix = rp ? rp : strdup(p);
         free(old);
+        tt_no_z_register_exe_dir(exe_path);
     }
     if (getenv("TITANIA_SPAWN_FD") && !getenv("TITANIA_SERVICE_LOCKFD") && !getenv("TITANIA_SERVICE")) {
         extern void tt_prefix_live_hold_shared(void);

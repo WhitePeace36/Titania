@@ -112,7 +112,9 @@ esac
 dos_links() {   # DIR C-TARGET: Wine's dosdevices/c: and z: (-> /) in DIR, each only when DIR has none
     mkdir -p "$1/dosdevices" 2>/dev/null || return 0
     [ -e "$1/dosdevices/c:" ] || [ -L "$1/dosdevices/c:" ] || ln -s "$2" "$1/dosdevices/c:" 2>/dev/null
-    [ -e "$1/dosdevices/z:" ] || [ -L "$1/dosdevices/z:" ] || ln -s / "$1/dosdevices/z:" 2>/dev/null
+    if [ "${TITANIA_NO_Z_DRIVE:-0}" = 0 ]; then
+        [ -e "$1/dosdevices/z:" ] || [ -L "$1/dosdevices/z:" ] || ln -s / "$1/dosdevices/z:" 2>/dev/null
+    fi
 }
 own_pfx=0 inner_pfx=0
 if [ -z "${TITANIA_PREFIX:-}" ]; then
@@ -244,7 +246,8 @@ to_native() {   # Windows path (X:\..., X:/...) -> Linux path, case resolved; a 
     esac
     letter=$(printf '%s' "$p" | cut -c1 | tr 'A-Z' 'a-z')
     case $letter in
-        c|z) ;;
+        c) ;;
+        z) [ "${TITANIA_NO_Z_DRIVE:-0}" != 0 ] && { log "drive z: disabled (TITANIA_NO_Z_DRIVE)"; return 1; } ;;
         *) [ -e "$TITANIA_PREFIX/dosdevices/$letter:" ] || { log "no drive $letter: in $TITANIA_PREFIX"; return 1; } ;;
     esac
     # the runtime's own mapping (dot segments, case as a program's file calls resolve it)

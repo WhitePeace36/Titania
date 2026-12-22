@@ -114,27 +114,36 @@ uint64_t tt_prefix_hash(void)
     const char *p = tt_prefix ? tt_prefix : "";
     return tt_fnv1a_64(p, strlen(p));
 }
-/* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
- * Every level we make must be a private directory: in a shared /tmp another user could have made the
- * predictable name first or planted symlinks in it (review 103 F6). "": none is safe. */
-const char *tt_prefix_run_dir(void)
+/* Compute <XDG_RUNTIME_DIR>/titania-<hash> or <TMPDIR or /tmp>/titania-<uid>/<hash> for an arbitrary prefix.
+ * When create==false, verifies existing private directory without creating anything (used by --kill-prefix). */
+static bool existing_private_dir(const char *p)
 {
-    if (__builtin_expect(__atomic_load_n(&run_state, __ATOMIC_ACQUIRE) == 1, 1)) return run_buf;
-    tt::ScopedLock l(run_lock);
-    if (run_state) return run_state == 1 ? run_buf : "";
+    int fd = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = !fstat(fd, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && !(st.st_mode & 077);
+    close(fd);
+    return ok;
+}
+bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool create)
+{
+    if (!out || !cap) return false;
+    out[0] = 0;
+    const char *p = prefix ? prefix : "";
+    uint64_t h = tt_fnv1a_64(p, strlen(p));
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    uint64_t h = tt_prefix_hash();
     char b[400] = "";
     bool ok = false;
     bool use_tmp = !(rt && *rt);
+    auto check_dir = [create](const char *d) { return create ? tt_private_dir(d) : existing_private_dir(d); };
     if (!use_tmp) {
         /* containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for TMPDIR (review 110 R6) */
         ok = tt_safe_parent_dir(rt);
-        if (!ok) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", rt);
+        if (!ok && create) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", rt);
         if (ok && (size_t)snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h) < sizeof b - 8) {
             errno = 0;
-            ok = tt_private_dir(b);
-            if (!ok && errno == EROFS) { b[0] = 0; use_tmp = true; }
+            ok = check_dir(b);
+            if (!ok && (errno == EROFS || (!create && errno == ENOENT))) { b[0] = 0; use_tmp = true; }
         } else {
             ok = false;
         }
@@ -143,13 +152,31 @@ const char *tt_prefix_run_dir(void)
         const char *tmp = getenv("TMPDIR");
         if (!tmp || *tmp != '/') tmp = "/tmp";
         ok = tt_safe_parent_dir(tmp);
-        if (!ok) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", tmp);
-        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid()) < sizeof b - 40 && tt_private_dir(b);
+        if (!ok && create) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", tmp);
+        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%u", tmp, (unsigned)getuid()) < sizeof b - 40 && check_dir(b);
         size_t n = strlen(b);
         snprintf(b + n, sizeof b - n, "/%016llx", (unsigned long long)h);
-        ok = ok && tt_private_dir(b);
+        ok = ok && check_dir(b);
     }
-    if (!ok && *b) tt_log("titania: %s is not a private directory of this user: no out-of-process COM or process list\n", b);
+    if (!ok) {
+        if (create && *b) tt_log("titania: %s is not a private directory of this user: no out-of-process COM or process list\n", b);
+        return false;
+    }
+    size_t bl = strlen(b);
+    if (bl >= cap) return false;
+    memcpy(out, b, bl + 1);
+    return true;
+}
+/* <XDG_RUNTIME_DIR>/titania-<prefix hash>; without XDG_RUNTIME_DIR <TMPDIR or /tmp>/titania-<uid>/<prefix hash>.
+ * Every level we make must be a private directory: in a shared /tmp another user could have made the
+ * predictable name first or planted symlinks in it (review 103 F6). "": none is safe. */
+const char *tt_prefix_run_dir(void)
+{
+    if (__builtin_expect(__atomic_load_n(&run_state, __ATOMIC_ACQUIRE) == 1, 1)) return run_buf;
+    tt::ScopedLock l(run_lock);
+    if (run_state) return run_state == 1 ? run_buf : "";
+    char b[400] = "";
+    bool ok = tt_prefix_run_dir_for(tt_prefix, b, sizeof b, true);
     if (ok) memcpy(run_buf, b, strlen(b) + 1);
     __atomic_store_n(&run_state, ok ? 1 : 2, __ATOMIC_RELEASE);
     return ok ? run_buf : "";

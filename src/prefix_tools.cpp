@@ -1,0 +1,1056 @@
+/*
+ * Prefix tooling & optional containment (Phase 7.4):
+ *   - titania --clone-prefix SRC DST          CoW reflink clone (FICLONE) with copy_file_range / read+write fallback
+ *   - titania --reset-prefix [--keep-users] [PFX]  stop prefix processes, validate PFX, reset & re-init skeleton
+ *   - titania --kill-prefix [PFX]             clean SIGTERM -> bounded wait -> SIGKILL shutdown of prefix processes
+ *   - --no-z-drive / TITANIA_NO_Z_DRIVE=1     hide/block Z: -> / while keeping C: and launched .exe dir accessible
+ *   - --sandbox / TITANIA_LANDLOCK=1|strict   Linux Landlock filesystem containment before guest entry
+ */
+#include "titania.h"
+#include "prefix_tools.h"
+#include "util/ascii.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <linux/fs.h>
+#include <linux/landlock.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+#include <algorithm>
+#include <atomic>
+#include <string>
+#include <vector>
+
+namespace tt_process { const char *prefix_path(char *buf, size_t n); }   /* src/process_env.cpp */
+extern void tt_prefix_init_for(const char *canon_prefix);                 /* src/process_env.cpp */
+extern bool tt_prefix_run_dir_for(const char *prefix, char *out, size_t cap, bool create); /* src/orpc.cpp */
+extern const char *tt_rt_dir(void);                                       /* src/hbroker.cpp */
+extern uint64_t tt_proc_start(pid_t pid);                                 /* src/hbroker.cpp */
+extern bool tt_proc_alive(pid_t pid, uint64_t start);                     /* src/hbroker.cpp */
+extern uint64_t tt_pidns_id(void);                                        /* src/hbroker.cpp */
+extern bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);          /* src/process.cpp */
+
+#ifndef SYS_landlock_create_ruleset
+#define SYS_landlock_create_ruleset 444
+#endif
+#ifndef SYS_landlock_add_rule
+#define SYS_landlock_add_rule 445
+#endif
+#ifndef SYS_landlock_restrict_self
+#define SYS_landlock_restrict_self 446
+#endif
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+#ifndef SYS_pidfd_send_signal
+#define SYS_pidfd_send_signal 424
+#endif
+
+namespace {
+
+static constexpr int MAX_WALK_DEPTH = 128;
+
+uint64_t monotonic_ns(void)
+{
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void sleep_ms_eintr(uint64_t ms)
+{
+    uint64_t deadline = monotonic_ns() + ms * 1000000ull;
+    for (;;) {
+        uint64_t now = monotonic_ns();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now;
+        struct timespec ts = { (time_t)(rem / 1000000000ull), (long)(rem % 1000000000ull) };
+        if (nanosleep(&ts, nullptr) == 0 || errno != EINTR) break;
+    }
+}
+
+bool ends_with(const char *s, const char *suf)
+{
+    size_t sl = strlen(s), fl = strlen(suf);
+    return sl >= fl && !memcmp(s + sl - fl, suf, fl);
+}
+
+std::string canonical_or_clean(const char *p)
+{
+    if (!p || !*p) return "";
+    char *rp = realpath(p, nullptr);
+    if (rp) {
+        std::string r(rp);
+        free(rp);
+        while (r.size() > 1 && r.back() == '/') r.pop_back();
+        return r;
+    }
+    std::string r(p);
+    while (r.size() > 1 && r.back() == '/') r.pop_back();
+    return r;
+}
+
+bool path_is_within(const std::string &child, const std::string &parent)
+{
+    if (parent.empty() || child.size() < parent.size()) return false;
+    if (parent == "/") return !child.empty() && child[0] == '/';
+    return !child.compare(0, parent.size(), parent) &&
+           (child.size() == parent.size() || child[parent.size()] == '/');
+}
+
+/* Safe recursive removal of directory contents (never follows symlinks). */
+bool rm_contents_at(int dfd, int depth, const char *keep_entry_ci)
+{
+    if (depth > MAX_WALK_DEPTH) return false;
+    int dupfd = fcntl(dfd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return false;
+    DIR *d = fdopendir(dupfd);
+    if (!d) { close(dupfd); return false; }
+    rewinddir(d);
+    bool ok = true;
+    while (struct dirent *de = readdir(d)) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (keep_entry_ci && !strcasecmp(de->d_name, keep_entry_ci)) continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno != ENOENT) ok = false;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if ((st.st_mode & 0700) != 0700) (void)fchmodat(dfd, de->d_name, (st.st_mode & 07777) | 0700, 0);
+            int sub = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub >= 0) {
+                if (!rm_contents_at(sub, depth + 1, nullptr)) ok = false;
+                close(sub);
+            } else if (errno != ENOENT) {
+                ok = false;
+            }
+            if (unlinkat(dfd, de->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) ok = false;
+        } else {
+            if (unlinkat(dfd, de->d_name, 0) != 0 && errno != ENOENT) ok = false;
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+void rm_tree_path(const std::string &path)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        rm_contents_at(fd, 0, nullptr);
+        close(fd);
+    }
+    rmdir(path.c_str());
+}
+
+/* ------------------------------------------------------------------ CoW reflink clone */
+
+bool copy_fd_fallback(int sfd, int dfd, off_t size)
+{
+    off_t rem = size;
+    bool use_cfr = (rem > 0);
+    while (use_cfr && rem > 0) {
+        size_t chunk = rem > (off_t)(1u << 26) ? (1u << 26) : (size_t)rem;
+        ssize_t n = copy_file_range(sfd, nullptr, dfd, nullptr, chunk, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EXDEV || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL || errno == EPERM || errno == EACCES) {
+                use_cfr = false;
+                break;
+            }
+            return false;
+        }
+        if (n == 0) break;
+        rem -= n;
+    }
+    if (use_cfr) return true;
+    char buf[65536];
+    for (;;) {
+        ssize_t r;
+        do r = read(sfd, buf, sizeof buf); while (r < 0 && errno == EINTR);
+        if (r < 0) return false;
+        if (r == 0) return true;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w;
+            do w = write(dfd, buf + off, (size_t)(r - off)); while (w < 0 && errno == EINTR);
+            if (w <= 0) return false;
+            off += w;
+        }
+    }
+}
+
+bool clone_regular_file(int src_dfd, int dst_dfd, const char *name, const struct stat &st)
+{
+    mode_t orig_mode = st.st_mode & 07777;
+    int sfd = openat(src_dfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0) return false;
+    int dfd = openat(dst_dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, orig_mode | 0600);
+    if (dfd < 0) {
+        close(sfd);
+        return false;
+    }
+    bool ok = true;
+    if (st.st_size > 0) {
+        if (ioctl(dfd, FICLONE, sfd) != 0) {
+            int err = errno;
+            if (err == EXDEV || err == EOPNOTSUPP || err == EINVAL || err == ENOSYS ||
+                err == EBADF || err == EPERM || err == EACCES || err == ETXTBSY) {
+                ok = copy_fd_fallback(sfd, dfd, st.st_size);
+            } else {
+                ok = false;
+            }
+        }
+    }
+    if (ok) {
+        (void)fchmod(dfd, orig_mode);
+        struct timespec ts[2] = { st.st_atim, st.st_mtim };
+        (void)futimens(dfd, ts);
+    }
+    int cr = close(dfd);
+    close(sfd);
+    if (cr != 0) ok = false;
+    return ok;
+}
+
+bool is_ephemeral_entry(const char *name, bool is_prefix_root, mode_t mode)
+{
+    if (S_ISSOCK(mode) || S_ISFIFO(mode) || S_ISCHR(mode) || S_ISBLK(mode)) return true;
+    if (ends_with(name, ".lock")) return true;
+    if (is_prefix_root) {
+        if (!strcmp(name, "run_dir") || !strcmp(name, ".run") || !strcmp(name, "procs")) return true;
+    }
+    return false;
+}
+
+bool clone_dir_fd(int src_dfd, int dst_dfd, int depth, bool is_prefix_root)
+{
+    if (depth > MAX_WALK_DEPTH) {
+        fprintf(stderr, "titania: --clone-prefix: directory nesting too deep\n");
+        return false;
+    }
+    int dupfd = fcntl(src_dfd, F_DUPFD_CLOEXEC, 0);
+    if (dupfd < 0) return false;
+    DIR *d = fdopendir(dupfd);
+    if (!d) { close(dupfd); return false; }
+    rewinddir(d);
+    bool ok = true;
+    while (ok) {
+        errno = 0;
+        struct dirent *de = readdir(d);
+        if (!de) { if (errno) ok = false; break; }
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(src_dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT) continue;
+            ok = false;
+            break;
+        }
+        if (is_ephemeral_entry(de->d_name, is_prefix_root, st.st_mode)) continue;
+        if (S_ISLNK(st.st_mode)) {
+            char lbuf[PATH_MAX];
+            ssize_t ln = readlinkat(src_dfd, de->d_name, lbuf, sizeof lbuf - 1);
+            if (ln < 0) { ok = false; break; }
+            lbuf[ln] = '\0';
+            if (symlinkat(lbuf, dst_dfd, de->d_name) != 0) { ok = false; break; }
+        } else if (S_ISDIR(st.st_mode)) {
+            mode_t orig_mode = st.st_mode & 07777;
+            if (mkdirat(dst_dfd, de->d_name, orig_mode | 0700) != 0) { ok = false; break; }
+            int ssub = openat(src_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (ssub < 0) { ok = false; break; }
+            int dsub = openat(dst_dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dsub < 0) { close(ssub); ok = false; break; }
+            ok = clone_dir_fd(ssub, dsub, depth + 1, false);
+            if (ok) {
+                (void)fchmod(dsub, orig_mode);
+                struct timespec ts[2] = { st.st_atim, st.st_mtim };
+                (void)futimens(dsub, ts);
+            }
+            close(dsub);
+            close(ssub);
+        } else if (S_ISREG(st.st_mode)) {
+            if (!clone_regular_file(src_dfd, dst_dfd, de->d_name, st)) { ok = false; break; }
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+int cmd_clone_prefix(const char *src_arg, const char *dst_arg)
+{
+    if (!src_arg || !*src_arg || !dst_arg || !*dst_arg) {
+        fprintf(stderr, "usage: titania --clone-prefix SRC DST\n");
+        return 2;
+    }
+    struct stat src_st;
+    if (stat(src_arg, &src_st) != 0 || !S_ISDIR(src_st.st_mode)) {
+        fprintf(stderr, "titania: --clone-prefix: source is not a directory: %s\n", src_arg);
+        return 1;
+    }
+    std::string canon_src = canonical_or_clean(src_arg);
+    struct stat dst_st;
+    if (lstat(dst_arg, &dst_st) == 0) {
+        fprintf(stderr, "titania: --clone-prefix: destination already exists: %s\n", dst_arg);
+        return 1;
+    }
+    /* Compute canonical destination path from parent directory to prevent cloning SRC into itself. */
+    std::string dst_str(dst_arg);
+    while (dst_str.size() > 1 && dst_str.back() == '/') dst_str.pop_back();
+    size_t sl = dst_str.rfind('/');
+    std::string dst_parent = (sl == std::string::npos) ? "." : (sl == 0 ? "/" : dst_str.substr(0, sl));
+    std::string dst_base = (sl == std::string::npos) ? dst_str : dst_str.substr(sl + 1);
+    if (dst_base.empty() || dst_base == "." || dst_base == "..") {
+        fprintf(stderr, "titania: --clone-prefix: invalid destination path: %s\n", dst_arg);
+        return 1;
+    }
+    char *rp_parent = realpath(dst_parent.c_str(), nullptr);
+    if (!rp_parent) {
+        fprintf(stderr, "titania: --clone-prefix: destination parent does not exist: %s\n", dst_parent.c_str());
+        return 1;
+    }
+    std::string canon_dst = std::string(rp_parent) + (strcmp(rp_parent, "/") ? "/" : "") + dst_base;
+    free(rp_parent);
+    if (path_is_within(canon_dst, canon_src)) {
+        fprintf(stderr, "titania: --clone-prefix: destination cannot be inside source prefix\n");
+        return 1;
+    }
+
+    int src_fd = open(canon_src.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (src_fd < 0) {
+        fprintf(stderr, "titania: --clone-prefix: cannot open %s: %s\n", canon_src.c_str(), strerror(errno));
+        return 1;
+    }
+    mode_t root_mode = src_st.st_mode & 07777;
+    if (mkdir(canon_dst.c_str(), root_mode | 0700) != 0) {
+        int err = errno;
+        close(src_fd);
+        fprintf(stderr, "titania: --clone-prefix: cannot create %s: %s\n", canon_dst.c_str(), strerror(err));
+        return 1;
+    }
+    int dst_fd = open(canon_dst.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dst_fd < 0) {
+        int err = errno;
+        close(src_fd);
+        rmdir(canon_dst.c_str());
+        fprintf(stderr, "titania: --clone-prefix: cannot open %s: %s\n", canon_dst.c_str(), strerror(err));
+        return 1;
+    }
+    bool ok = clone_dir_fd(src_fd, dst_fd, 0, true);
+    if (ok) {
+        (void)fchmod(dst_fd, root_mode);
+        struct timespec ts[2] = { src_st.st_atim, src_st.st_mtim };
+        (void)futimens(dst_fd, ts);
+    }
+    close(dst_fd);
+    close(src_fd);
+    if (!ok) {
+        rm_tree_path(canon_dst);
+        fprintf(stderr, "titania: --clone-prefix: failed cloning %s -> %s\n", canon_src.c_str(), canon_dst.c_str());
+        return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ --kill-prefix */
+
+struct RtIdentity {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    std::string path;
+};
+
+std::vector<RtIdentity> own_runtimes(void)
+{
+    std::vector<RtIdentity> out;
+    auto add = [&](const char *p) {
+        if (!p || !*p) return;
+        struct stat st;
+        RtIdentity id;
+        id.path = p;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) {
+            id.dev = st.st_dev;
+            id.ino = st.st_ino;
+        }
+        out.push_back(std::move(id));
+    };
+    char self[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0) {
+        self[n] = '\0';
+        const char *del = " (deleted)";
+        if (ends_with(self, del)) self[strlen(self) - strlen(del)] = '\0';
+        add(self);
+    }
+    char cands[4][PATH_MAX];
+    if (tt_other_runtime_candidates(cands)) {
+        for (int i = 0; i < 4; i++) if (cands[i][0]) add(cands[i]);
+    }
+    return out;
+}
+
+bool proc_is_titania_runtime(pid_t pid, const std::vector<RtIdentity> &rts)
+{
+    char lp[64];
+    snprintf(lp, sizeof lp, "/proc/%d/exe", (int)pid);
+    struct stat st;
+    bool have_st = (stat(lp, &st) == 0);
+    char target[PATH_MAX] = "";
+    ssize_t n = readlink(lp, target, sizeof target - 1);
+    if (n > 0) {
+        target[n] = '\0';
+        const char *del = " (deleted)";
+        if (ends_with(target, del)) target[strlen(target) - strlen(del)] = '\0';
+    }
+    for (const auto &rt : rts) {
+        if (have_st && rt.ino && st.st_dev == rt.dev && st.st_ino == rt.ino) return true;
+        if (n > 0 && !rt.path.empty() && rt.path == target) return true;
+    }
+    return false;
+}
+
+/* Extract the canonical TITANIA_PREFIX of a running Titania process from /proc/<pid>/environ. */
+std::string proc_prefix_of(pid_t pid)
+{
+    char ep[64];
+    snprintf(ep, sizeof ep, "/proc/%d/environ", (int)pid);
+    int fd = open(ep, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    std::string raw;
+    char buf[8192];
+    for (;;) {
+        ssize_t r;
+        do r = read(fd, buf, sizeof buf); while (r < 0 && errno == EINTR);
+        if (r <= 0) break;
+        raw.append(buf, (size_t)r);
+        if (raw.size() >= (1u << 20)) break;
+    }
+    close(fd);
+    std::string pfx, home;
+    for (size_t pos = 0; pos < raw.size(); ) {
+        size_t end = raw.find('\0', pos);
+        if (end == std::string::npos) end = raw.size();
+        size_t len = end - pos;
+        if (len > 15 && !raw.compare(pos, 15, "TITANIA_PREFIX=")) pfx = raw.substr(pos + 15, len - 15);
+        else if (len > 5 && !raw.compare(pos, 5, "HOME=")) home = raw.substr(pos + 5, len - 5);
+        pos = end + 1;
+    }
+    if (pfx.empty()) {
+        const char *h = !home.empty() ? home.c_str() : getenv("HOME");
+        pfx = std::string(h ? h : "/tmp") + "/.local/share/titania/default";
+    } else if (pfx[0] != '/') {
+        char cp[64], cwd[PATH_MAX];
+        snprintf(cp, sizeof cp, "/proc/%d/cwd", (int)pid);
+        ssize_t cn = readlink(cp, cwd, sizeof cwd - 1);
+        if (cn > 0) {
+            cwd[cn] = '\0';
+            pfx = std::string(cwd) + "/" + pfx;
+        }
+    }
+    return canonical_or_clean(pfx.c_str());
+}
+
+struct KillTarget {
+    pid_t pid = 0;
+    uint64_t start = 0;
+    int pidfd = -1;
+};
+
+void signal_target(const KillTarget &t, int sig)
+{
+    if (t.pidfd >= 0) {
+        (void)syscall(SYS_pidfd_send_signal, t.pidfd, sig, nullptr, 0);
+        return;
+    }
+    if (tt_proc_start(t.pid) == t.start) (void)kill(t.pid, sig);
+}
+
+bool target_alive(const KillTarget &t)
+{
+    if (t.pidfd >= 0) {
+        struct pollfd p = { t.pidfd, POLLIN, 0 };
+        int r = poll(&p, 1, 0);
+        if (r > 0 && (p.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) return false;
+        return tt_proc_alive(t.pid, t.start);
+    }
+    return tt_proc_alive(t.pid, t.start);
+}
+
+void cleanup_stale_sockets_in(const std::string &dir, bool unlink_all_socks)
+{
+    int dfd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return; }
+    while (struct dirent *de = readdir(d)) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        struct stat st;
+        if (fstatat(dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) continue;
+        if (unlink_all_socks && S_ISSOCK(st.st_mode)) unlinkat(dfd, de->d_name, 0);
+    }
+    closedir(d);
+}
+
+void cleanup_dead_procs_in(const std::string &pdir, uint64_t my_ns)
+{
+    int dfd = open(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR *d = fdopendir(dfd);
+    if (!d) { close(dfd); return; }
+    while (struct dirent *de = readdir(d)) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        unsigned pid = 0;
+        unsigned long long ns = 0, st_t = 0;
+        if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) == 3 && ns == my_ns) {
+            if (!tt_proc_alive((pid_t)pid, (uint64_t)st_t)) unlinkat(dfd, de->d_name, 0);
+        }
+    }
+    closedir(d);
+}
+
+int kill_prefix_impl(const std::string &canon_pfx)
+{
+    pid_t self_pid = getpid();
+    uid_t my_uid = getuid();
+    uint64_t my_ns = tt_pidns_id();
+    std::vector<KillTarget> targets;
+    auto add_target = [&](pid_t pid, uint64_t start) {
+        if (pid <= 1 || pid == self_pid || !start) return;
+        for (const auto &t : targets) if (t.pid == pid) return;
+        if (!tt_proc_alive(pid, start)) return;
+        int pfd = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (pfd >= 0) {
+            fcntl(pfd, F_SETFD, FD_CLOEXEC);
+            if (tt_proc_start(pid) != start) { close(pfd); return; }
+        } else if (tt_proc_start(pid) != start) {
+            return;
+        }
+        targets.push_back({ pid, start, pfd });
+    };
+
+    /* 1. Enumerate registered processes in <run_dir>/procs/ for this exact prefix. */
+    char rdir[400] = "";
+    bool have_rdir = tt_prefix_run_dir_for(canon_pfx.c_str(), rdir, sizeof rdir, false);
+    if (have_rdir) {
+        std::string pdir = std::string(rdir) + "/procs";
+        int dfd = open(pdir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dfd >= 0) {
+            DIR *d = fdopendir(dfd);
+            if (d) {
+                while (struct dirent *de = readdir(d)) {
+                    if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+                    if (ends_with(de->d_name, ".t") || ends_with(de->d_name, ".tmp") || ends_with(de->d_name, ".ptmp")) continue;
+                    unsigned pid = 0;
+                    unsigned long long ns = 0, st_t = 0;
+                    if (sscanf(de->d_name, "%u-%llx-%llx", &pid, &ns, &st_t) == 3 && ns == my_ns)
+                        add_target((pid_t)pid, (uint64_t)st_t);
+                }
+                closedir(d);
+            } else {
+                close(dfd);
+            }
+        }
+    }
+
+    /* 2. Scan /proc for any live Titania runtime belonging to canon_pfx (catches early-startup or service processes). */
+    std::vector<RtIdentity> rts = own_runtimes();
+    if (DIR *pd = opendir("/proc")) {
+        while (struct dirent *de = readdir(pd)) {
+            if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+            char *end = nullptr;
+            unsigned long v = strtoul(de->d_name, &end, 10);
+            if (!end || *end != '\0' || v <= 1 || (pid_t)v == self_pid) continue;
+            pid_t pid = (pid_t)v;
+            char ppath[64];
+            snprintf(ppath, sizeof ppath, "/proc/%d", (int)pid);
+            struct stat pst;
+            if (stat(ppath, &pst) != 0 || pst.st_uid != my_uid) continue;
+            if (!proc_is_titania_runtime(pid, rts)) continue;
+            if (proc_prefix_of(pid) != canon_pfx) continue;
+            uint64_t start = tt_proc_start(pid);
+            if (start) add_target(pid, start);
+        }
+        closedir(pd);
+    }
+
+    /* 3. SIGTERM -> wait up to 2000ms (CLOCK_MONOTONIC) -> escalate stragglers to SIGKILL. */
+    for (const auto &t : targets) signal_target(t, SIGTERM);
+    if (!targets.empty()) {
+        uint64_t deadline = monotonic_ns() + 2000000000ull;
+        for (;;) {
+            bool any_alive = false;
+            for (const auto &t : targets) if (target_alive(t)) { any_alive = true; break; }
+            if (!any_alive || monotonic_ns() >= deadline) break;
+            sleep_ms_eintr(20);
+        }
+        bool sent_kill = false;
+        for (const auto &t : targets) {
+            if (target_alive(t)) {
+                signal_target(t, SIGKILL);
+                sent_kill = true;
+            }
+        }
+        if (sent_kill) {
+            uint64_t kdeadline = monotonic_ns() + 500000000ull;
+            for (;;) {
+                bool any_alive = false;
+                for (const auto &t : targets) if (target_alive(t)) { any_alive = true; break; }
+                if (!any_alive || monotonic_ns() >= kdeadline) break;
+                sleep_ms_eintr(20);
+            }
+        }
+    }
+
+    /* 4. Clean up stale broker sockets for the terminated targets + stale prefix runtime sockets. */
+    const char *hb_dir = tt_rt_dir();
+    if (hb_dir && *hb_dir) {
+        for (const auto &t : targets) {
+            if (!target_alive(t)) {
+                char sp[PATH_MAX];
+                if ((size_t)snprintf(sp, sizeof sp, "%s/hb-%llx-%x-%llx", hb_dir,
+                                     (unsigned long long)my_ns, (unsigned)t.pid, (unsigned long long)t.start) < sizeof sp)
+                    unlink(sp);
+            }
+        }
+    }
+    for (auto &t : targets) if (t.pidfd >= 0) { close(t.pidfd); t.pidfd = -1; }
+
+    if (have_rdir) {
+        /* Only sweep prefix runtime sockets when no live process holds prefix-live.lock. */
+        bool idle = true;
+        std::string lockp = std::string(rdir) + "/prefix-live.lock";
+        int lfd = open(lockp.c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (lfd >= 0) {
+            if (flock(lfd, LOCK_EX | LOCK_NB) != 0) idle = false;
+        }
+        cleanup_dead_procs_in(std::string(rdir) + "/procs", my_ns);
+        if (idle) {
+            cleanup_stale_sockets_in(rdir, true);
+            cleanup_stale_sockets_in(std::string(rdir) + "/com", true);
+        }
+        if (lfd >= 0) close(lfd);
+    }
+    return 0;
+}
+
+int cmd_kill_prefix(const char *pfx_arg)
+{
+    char buf[PATH_MAX];
+    const char *raw = (pfx_arg && *pfx_arg) ? pfx_arg : tt_process::prefix_path(buf, sizeof buf);
+    std::string canon = canonical_or_clean(raw);
+    if (canon.empty()) {
+        fprintf(stderr, "titania: --kill-prefix: invalid prefix path\n");
+        return 2;
+    }
+    return kill_prefix_impl(canon);
+}
+
+/* ------------------------------------------------------------------ --reset-prefix */
+
+bool file_starts_with(const std::string &path, const char *magic)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t ml = strlen(magic);
+    char b[64];
+    if (ml > sizeof b) { close(fd); return false; }
+    ssize_t n;
+    do n = read(fd, b, ml); while (n < 0 && errno == EINTR);
+    close(fd);
+    return n == (ssize_t)ml && !memcmp(b, magic, ml);
+}
+
+bool is_valid_titania_prefix(const std::string &canon)
+{
+    if (canon.empty() || canon[0] != '/' || canon == "/") return false;
+    static const char *const forbidden[] = {
+        "/home", "/root", "/tmp", "/var", "/usr", "/etc", "/opt", "/boot", "/dev", "/proc", "/sys", "/run", "/bin", "/lib", "/lib64", "/sbin"
+    };
+    for (const char *f : forbidden) if (canon == f) return false;
+    if (const char *h = getenv("HOME"); h && *h) {
+        std::string ch = canonical_or_clean(h);
+        if (!ch.empty() && canon == ch) return false;
+    }
+    /* Must contain a real drive_c directory (not a symlink). */
+    struct stat st;
+    if (lstat((canon + "/drive_c").c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    /* Never touch a Wine/Proton prefix. */
+    if (file_starts_with(canon + "/system.reg", "WINE REGISTRY")) return false;
+    if (lstat((canon + "/.update-timestamp").c_str(), &st) == 0 &&
+        lstat((canon + "/.titania-prefix").c_str(), &st) != 0)
+        return false;
+    /* Require a concrete Titania prefix marker or Windows system32 + dosdevices layout. */
+    if (lstat((canon + "/.titania-prefix").c_str(), &st) == 0) return true;
+    if (lstat((canon + "/.titania-skeleton").c_str(), &st) == 0) return true;
+    if (file_starts_with(canon + "/system.reg", "TITANIA REGISTRY")) return true;
+    if (file_starts_with(canon + "/user.reg", "TITANIA REGISTRY")) return true;
+    struct stat sys32_st, dd_st;
+    if (lstat((canon + "/drive_c/windows/system32").c_str(), &sys32_st) == 0 && S_ISDIR(sys32_st.st_mode) &&
+        lstat((canon + "/dosdevices").c_str(), &dd_st) == 0 && S_ISDIR(dd_st.st_mode))
+        return true;
+    return false;
+}
+
+int cmd_reset_prefix(int argc, char **argv, int ai)
+{
+    bool keep_users = false;
+    const char *pfx_arg = nullptr;
+    for (int i = ai + 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--keep-users")) {
+            keep_users = true;
+        } else if (argv[i][0] == '-') {
+            fprintf(stderr, "usage: titania --reset-prefix [--keep-users] [PFX]\n");
+            return 2;
+        } else if (!pfx_arg) {
+            pfx_arg = argv[i];
+        } else {
+            fprintf(stderr, "usage: titania --reset-prefix [--keep-users] [PFX]\n");
+            return 2;
+        }
+    }
+    char buf[PATH_MAX];
+    const char *raw = (pfx_arg && *pfx_arg) ? pfx_arg : tt_process::prefix_path(buf, sizeof buf);
+    struct stat st;
+    if (lstat(raw, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "titania: --reset-prefix: refusing %s (not a directory)\n", raw);
+        return 1;
+    }
+    std::string canon = canonical_or_clean(raw);
+    if (!is_valid_titania_prefix(canon)) {
+        fprintf(stderr, "titania: --reset-prefix: refusing %s (does not look like a Titania prefix)\n", canon.c_str());
+        return 1;
+    }
+
+    /* Stop any live processes in this prefix before resetting files. */
+    kill_prefix_impl(canon);
+
+    int pfd = open(canon.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) {
+        fprintf(stderr, "titania: --reset-prefix: cannot open %s: %s\n", canon.c_str(), strerror(errno));
+        return 1;
+    }
+    bool ok = true;
+    if (keep_users) {
+        ok = rm_contents_at(pfd, 0, "drive_c");
+        int dcfd = openat(pfd, "drive_c", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dcfd >= 0) {
+            if (!rm_contents_at(dcfd, 1, "users")) ok = false;
+            close(dcfd);
+        }
+    } else {
+        ok = rm_contents_at(pfd, 0, nullptr);
+    }
+    close(pfd);
+    if (!ok) {
+        fprintf(stderr, "titania: --reset-prefix: failed to clear %s cleanly\n", canon.c_str());
+        return 1;
+    }
+
+    /* Re-initialize fresh prefix skeleton cleanly. */
+    tt_prefix_init_for(canon.c_str());
+    int mfd = open((canon + "/.titania-prefix").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (mfd >= 0) {
+        static const char tag[] = "titania prefix\n";
+        ssize_t w;
+        do w = write(mfd, tag, sizeof tag - 1); while (w < 0 && errno == EINTR);
+        (void)w;
+        close(mfd);
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------------------ --no-z-drive state */
+
+std::atomic<int> no_z_override{ -1 };   /* -1: check env, 0: off, 1: on */
+char exe_drive_letter = 0;              /* lowercase 'd'..'y', or 0 when none */
+char exe_drive_dir[PATH_MAX] = "";
+size_t exe_drive_dir_len = 0;
+
+bool dir_already_mapped(const std::string &dir)
+{
+    if (!tt_prefix || !*tt_prefix) return false;
+    std::string dc = canonical_or_clean((std::string(tt_prefix) + "/drive_c").c_str());
+    if (path_is_within(dir, dc)) return true;
+    for (char d = 'a'; d <= 'y'; d++) {
+        if (d == 'c') continue;
+        char link[PATH_MAX];
+        if ((size_t)snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, d) >= sizeof link) continue;
+        struct stat st;
+        if (lstat(link, &st) != 0) continue;
+        std::string tgt = canonical_or_clean(link);
+        if (!tgt.empty() && path_is_within(dir, tgt)) return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ Landlock containment */
+
+struct tt_landlock_ruleset_attr {
+    uint64_t handled_access_fs;
+};
+
+void landlock_add_path(int ruleset_fd, const char *path, uint64_t handled, bool rw, bool exec)
+{
+    if (!path || !*path) return;
+    int fd = open(path, O_PATH | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) != 0) { close(fd); return; }
+    uint64_t allowed = LANDLOCK_ACCESS_FS_READ_FILE;
+    if (exec) allowed |= LANDLOCK_ACCESS_FS_EXECUTE;
+    if (rw) allowed |= LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_TRUNCATE;
+    if (S_ISDIR(st.st_mode)) {
+        allowed |= LANDLOCK_ACCESS_FS_READ_DIR;
+        if (rw) {
+            allowed |= LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                       LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR |
+                       LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_SYM | LANDLOCK_ACCESS_FS_REFER;
+        }
+    }
+    allowed &= handled;
+    if (allowed) {
+        struct landlock_path_beneath_attr pb = {};
+        pb.allowed_access = allowed;
+        pb.parent_fd = fd;
+        (void)syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &pb, 0);
+    }
+    close(fd);
+}
+
+void landlock_add_colon_dirs(int ruleset_fd, const char *env_val, uint64_t handled, bool rw, bool exec)
+{
+    if (!env_val || !*env_val) return;
+    const char *p = env_val;
+    while (*p) {
+        const char *c = strchr(p, ':');
+        std::string item = c ? std::string(p, (size_t)(c - p)) : std::string(p);
+        if (!item.empty()) {
+            std::string canon = canonical_or_clean(item.c_str());
+            if (!canon.empty() && canon != "/") landlock_add_path(ruleset_fd, canon.c_str(), handled, rw, exec);
+        }
+        if (!c) break;
+        p = c + 1;
+    }
+}
+
+std::string parent_dir_of(const std::string &path)
+{
+    size_t sl = path.rfind('/');
+    if (sl == std::string::npos || sl == 0) return "";
+    return path.substr(0, sl);
+}
+
+} // namespace
+
+bool tt_no_z_drive(void)
+{
+    int ov = no_z_override.load(std::memory_order_acquire);
+    if (ov >= 0) return ov != 0;
+    const char *e = getenv("TITANIA_NO_Z_DRIVE");
+    return e && *e && strcmp(e, "0") != 0;
+}
+
+void tt_set_no_z_drive(bool on)
+{
+    no_z_override.store(on ? 1 : 0, std::memory_order_release);
+}
+
+void tt_no_z_register_exe_dir(const char *exe_unix)
+{
+    if (!tt_no_z_drive()) return;
+    /* Check inherited virtual exe-dir drive first (CreateProcess children). */
+    if (const char *inh = getenv("TITANIA_NO_Z_EXE_DRIVE"); inh && isalpha((unsigned char)inh[0]) && inh[1] == '=' && inh[2] == '/') {
+        char d = (char)tolower((unsigned char)inh[0]);
+        if (d >= 'd' && d <= 'y') {
+            std::string r = canonical_or_clean(inh + 2);
+            if (!r.empty() && r != "/" && r.size() < sizeof exe_drive_dir) {
+                exe_drive_letter = d;
+                memcpy(exe_drive_dir, r.c_str(), r.size() + 1);
+                exe_drive_dir_len = r.size();
+            }
+        }
+    }
+    if (!exe_unix || !*exe_unix) return;
+    std::string canon_exe = canonical_or_clean(exe_unix);
+    std::string dir = parent_dir_of(canon_exe);
+    if (dir.empty() || dir == "/" || dir.size() >= sizeof exe_drive_dir) return;
+    if (dir_already_mapped(dir)) return;
+    if (exe_drive_letter && path_is_within(dir, std::string(exe_drive_dir, exe_drive_dir_len))) return;
+    /* Pick the highest free drive letter from Y: down to D: not used in dosdevices/. */
+    for (char d = 'y'; d >= 'd'; d--) {
+        if (tt_prefix && *tt_prefix) {
+            char link[PATH_MAX];
+            if ((size_t)snprintf(link, sizeof link, "%s/dosdevices/%c:", tt_prefix, d) < sizeof link) {
+                struct stat st;
+                if (lstat(link, &st) == 0) continue;
+            }
+        }
+        exe_drive_letter = d;
+        memcpy(exe_drive_dir, dir.c_str(), dir.size() + 1);
+        exe_drive_dir_len = dir.size();
+        std::string env_v = std::string(1, (char)(d - 'a' + 'A')) + "=" + dir;
+        setenv("TITANIA_NO_Z_EXE_DRIVE", env_v.c_str(), 1);
+        return;
+    }
+}
+
+const char *tt_no_z_exe_drive_root(char drive_lower)
+{
+    if (!exe_drive_letter || drive_lower != exe_drive_letter || !tt_no_z_drive()) return nullptr;
+    return exe_drive_dir;
+}
+
+char tt_no_z_exe_drive_match(const char *unix_abs, size_t *prefix_len)
+{
+    if (!exe_drive_letter || !unix_abs || !tt_no_z_drive()) return 0;
+    size_t al = strlen(unix_abs);
+    if (al >= exe_drive_dir_len && !memcmp(unix_abs, exe_drive_dir, exe_drive_dir_len) &&
+        (al == exe_drive_dir_len || unix_abs[exe_drive_dir_len] == '/')) {
+        if (prefix_len) *prefix_len = exe_drive_dir_len;
+        return (char)(exe_drive_letter - 'a' + 'A');
+    }
+    return 0;
+}
+
+bool tt_landlock_apply(const char *exe_unix)
+{
+    const char *env = getenv("TITANIA_LANDLOCK");
+    if (!env || !*env || !strcmp(env, "0")) return true;
+    bool strict = !strcasecmp(env, "strict");
+
+    long abi = syscall(SYS_landlock_create_ruleset, nullptr, 0, LANDLOCK_CREATE_RULESET_VERSION);
+    if (abi < 1) {
+        int err = errno;
+        tt_log("titania: landlock unsupported on this kernel (errno=%d: %s); %s\n",
+               err, strerror(err), strict ? "aborting (TITANIA_LANDLOCK=strict)" : "continuing without sandbox");
+        return !strict;
+    }
+
+    uint64_t handled = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_WRITE_FILE |
+                       LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+                       LANDLOCK_ACCESS_FS_REMOVE_DIR | LANDLOCK_ACCESS_FS_REMOVE_FILE |
+                       LANDLOCK_ACCESS_FS_MAKE_CHAR | LANDLOCK_ACCESS_FS_MAKE_DIR |
+                       LANDLOCK_ACCESS_FS_MAKE_REG | LANDLOCK_ACCESS_FS_MAKE_SOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_FIFO | LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+                       LANDLOCK_ACCESS_FS_MAKE_SYM;
+    if (abi >= 2) handled |= LANDLOCK_ACCESS_FS_REFER;
+    if (abi >= 3) handled |= LANDLOCK_ACCESS_FS_TRUNCATE;
+
+    tt_landlock_ruleset_attr attr = { handled };
+    int rfd = (int)syscall(SYS_landlock_create_ruleset, &attr, sizeof attr, 0);
+    if (rfd < 0) {
+        int err = errno;
+        tt_log("titania: landlock_create_ruleset failed (errno=%d: %s); %s\n",
+               err, strerror(err), strict ? "aborting" : "continuing without sandbox");
+        return !strict;
+    }
+    fcntl(rfd, F_SETFD, FD_CLOEXEC);
+
+    /* RW rules: active prefix, prefix runtime dir, handle broker dir, shm, GPU/basic dev nodes, Wayland/PipeWire sockets. */
+    if (tt_prefix && *tt_prefix) {
+        std::string pfx = canonical_or_clean(tt_prefix);
+        if (!pfx.empty() && pfx != "/") landlock_add_path(rfd, pfx.c_str(), handled, true, true);
+    }
+    if (const char *rdir = tt_prefix_run_dir(); rdir && *rdir)
+        landlock_add_path(rfd, rdir, handled, true, false);
+    if (const char *hdir = tt_rt_dir(); hdir && *hdir)
+        landlock_add_path(rfd, hdir, handled, true, false);
+
+    landlock_add_path(rfd, "/dev/shm", handled, true, false);
+    landlock_add_path(rfd, "/dev/dri", handled, true, false);
+    for (const char *dev : { "/dev/null", "/dev/zero", "/dev/urandom", "/dev/random", "/dev/tty", "/dev/pts" })
+        landlock_add_path(rfd, dev, handled, true, false);
+
+    const char *xdg_rt = getenv("XDG_RUNTIME_DIR");
+    if (const char *wl = getenv("WAYLAND_DISPLAY"); wl && *wl) {
+        std::string wp = wl[0] == '/' ? std::string(wl) : (xdg_rt && *xdg_rt ? std::string(xdg_rt) + "/" + wl : "");
+        if (!wp.empty()) landlock_add_path(rfd, wp.c_str(), handled, true, false);
+    }
+    if (xdg_rt && *xdg_rt) {
+        landlock_add_path(rfd, (std::string(xdg_rt) + "/pipewire-0").c_str(), handled, true, false);
+        if (const char *pw = getenv("PIPEWIRE_REMOTE"); pw && *pw) {
+            std::string pp = pw[0] == '/' ? std::string(pw) : std::string(xdg_rt) + "/" + pw;
+            landlock_add_path(rfd, pp.c_str(), handled, true, false);
+        }
+    }
+    for (const char *sc_var : { "MESA_SHADER_CACHE_DIR", "__GL_SHADER_DISK_CACHE_PATH", "VKD3D_SHADER_CACHE_PATH" }) {
+        if (const char *v = getenv(sc_var); v && v[0] == '/')
+            landlock_add_path(rfd, v, handled, true, false);
+    }
+
+    /* RO+EXEC rules: Titania binary dir, sibling deps/arch dirs, launched .exe dir, system libs. */
+    char self[PATH_MAX];
+    ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
+    if (sl > 0) {
+        self[sl] = '\0';
+        std::string sdir = parent_dir_of(self);
+        if (!sdir.empty() && sdir != "/") {
+            landlock_add_path(rfd, sdir.c_str(), handled, false, true);
+            std::string up = parent_dir_of(sdir);
+            if (!up.empty() && up != "/") {
+                for (const char *sib : { "deps", "build32", "build", "i386", "x86_64", "lib", "dxvk", "vkd3d-proton", "vkd3d", "ffmpeg", "fonts", "lsteamclient" }) {
+                    std::string cand = canonical_or_clean((up + "/" + sib).c_str());
+                    if (!cand.empty() && cand != "/") landlock_add_path(rfd, cand.c_str(), handled, false, true);
+                }
+            }
+        }
+    }
+    if (exe_unix && *exe_unix) {
+        std::string edir = parent_dir_of(canonical_or_clean(exe_unix));
+        if (!edir.empty() && edir != "/") landlock_add_path(rfd, edir.c_str(), handled, false, true);
+    }
+    landlock_add_colon_dirs(rfd, getenv("TITANIA_DLL_PATH"), handled, false, true);
+    landlock_add_colon_dirs(rfd, getenv("TITANIA_FFMPEG_PATH"), handled, false, true);
+    landlock_add_colon_dirs(rfd, getenv("TITANIA_PROTON"), handled, false, true);
+
+    for (const char *sys_rx : { "/usr", "/lib", "/lib64", "/lib32", "/bin", "/sbin" })
+        landlock_add_path(rfd, sys_rx, handled, false, true);
+    for (const char *sys_ro : { "/etc", "/proc", "/sys", "/var/cache/fontconfig" })
+        landlock_add_path(rfd, sys_ro, handled, false, false);
+
+    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        int err = errno;
+        close(rfd);
+        tt_log("titania: prctl(PR_SET_NO_NEW_PRIVS) failed (errno=%d: %s); %s\n",
+               err, strerror(err), strict ? "aborting" : "continuing without sandbox");
+        return !strict;
+    }
+    if (syscall(SYS_landlock_restrict_self, rfd, 0) != 0) {
+        int err = errno;
+        close(rfd);
+        tt_log("titania: landlock_restrict_self failed (errno=%d: %s); %s\n",
+               err, strerror(err), strict ? "aborting" : "continuing without sandbox");
+        return !strict;
+    }
+    close(rfd);
+    return true;
+}
+
+int tt_prefix_tools_main(int argc, char **argv, int ai)
+{
+    const char *opt = argv[ai];
+    if (!strcmp(opt, "--clone-prefix")) {
+        if (ai + 2 >= argc) {
+            fprintf(stderr, "usage: titania --clone-prefix SRC DST\n");
+            return 2;
+        }
+        return cmd_clone_prefix(argv[ai + 1], argv[ai + 2]);
+    }
+    if (!strcmp(opt, "--reset-prefix")) return cmd_reset_prefix(argc, argv, ai);
+    if (!strcmp(opt, "--kill-prefix")) return cmd_kill_prefix(ai + 1 < argc ? argv[ai + 1] : nullptr);
+    return -1;
+}
