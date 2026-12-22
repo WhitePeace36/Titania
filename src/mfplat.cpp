@@ -921,7 +921,7 @@ public:
             pthread_cond_broadcast(&c_);
         }
         for (auto *e : drop) if (e) e->Release();
-        if (r) { r->SetStatus(MF_E_SHUTDOWN); tt_rtwq_invoke_callback_take(r); }
+        if (r) r->Release();
         return S_OK;
     }
 };

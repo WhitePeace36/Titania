@@ -8164,3 +8164,8 @@ src/sync.cpp                   ^(wave_bs_threads_rwlock_1439|threads|sync)\b
 src/user32_msg.cpp             ^(wave_bs_threads_rwlock_1439|msgqueue)\b
 src/user32_window.cpp          ^(wave_bs_threads_rwlock_1439|window)\b
 tests/test_wave_bs_threads_rwlock_1439.c ^wave_bs_threads_rwlock_1439\b
+src/mfsession.cpp                  ^wave_bt_dplay_sapi_mf_1439\b
+src/mfsinks.cpp                    ^wave_bt_dplay_sapi_mf_1439\b
+src/mfplat.cpp                     ^wave_bt_dplay_sapi_mf_1439\b
+src/mfsource.cpp                   ^wave_bt_dplay_sapi_mf_1439\b
+tests/test_wave_bt_dplay_sapi_mf_1439.c ^wave_bt_dplay_sapi_mf_1439\b

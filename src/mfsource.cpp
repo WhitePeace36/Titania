@@ -1886,10 +1886,12 @@ public:
         {
             UnwindLock l(lock_);
             if (state_ == SHUTDOWN) return MF_E_SHUTDOWN;
-            if (has_pos && start < 0) return E_INVALIDARG;
+            UINT64 pd_dur = 0;
+            if (has_pos && pd_ && pd_->GetUINT64(MF_PD_DURATION, &pd_dur) >= 0 && pd_dur > 0 && start > (LONGLONG)pd_dur)
+                return (HRESULT)0xC00D36E5 /* MF_E_INVALID_POSITION */;
             State was = state_;
             bool seeked = has_pos && was != STOPPED;
-            if (has_pos || (was == STOPPED && rewind_)) seek(start);
+            if (has_pos || (was == STOPPED && rewind_)) seek(start < 0 ? 0 : start);
             if (state_ == SHUTDOWN) {
                 start_hr = MF_E_SHUTDOWN;
             } else {
