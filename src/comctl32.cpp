@@ -2423,10 +2423,11 @@ static bool register_one_class(size_t i, bool v6)
     for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
     if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
     DWORD saved_gle = tt_get_last_error();
-    rc(&wc);
-    tt_set_last_error(saved_gle);
+    WORD atom = rc(&wc);
+    bool ok = atom != 0 || tt_get_last_error() == 1410 /* ERROR_CLASS_ALREADY_EXISTS */;
+    if (ok) tt_set_last_error(saved_gle);
     free(w);
-    return true;
+    return ok;
 }
 static void register_classes(void)
 {
@@ -2452,8 +2453,7 @@ bool tt_comctl32_register(const WCHAR *name)
                     __atomic_store_n(&comctl32_mod_loaded, true, __ATOMIC_RELEASE);
                 tt_set_last_error(saved_gle);
             }
-            register_one_class(idx, v6);
-            return true;
+            return register_one_class(idx, v6);
         }
     }
     return false;

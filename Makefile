@@ -583,7 +583,6 @@ $(BUILD)/tests/test_p2_com_mf_wmv_1440.exe: TEST_LIBS += -lmfplat -lmfreadwrite 
 $(BUILD)/tests/test_p2_mf_evr_edge_1440.exe: TEST_LIBS += -lmfplat -lmf -lmfuuid
 $(BUILD)/tests/test_p5c_hwvideo_capture_1440.exe: TEST_LIBS += -lmfplat -lmf -lmfuuid -ldxva2 -lole32 -loleaut32 -lstrmiids -luuid
 $(BUILD)/tests/test_p7f2_seq_fuzz_sec_1440.exe: TEST_LIBS += -lncrypt -ld2d1 -ldwrite -lwindowscodecs -lmf -lmfplat -lmfuuid -lstrmiids -lmmdevapi -ldinput8 -ldxguid -lhid -lole32 -loleaut32 -luuid
-$(BUILD)/tests/test_p7_win11_fuzz_parity_1440.exe: TEST_LIBS += -lwinhttp -lcomctl32 -lbcrypt
 $(BUILD)/tests/test_p2_com_notimpl_w5_1440.exe: TEST_LIBS += -lmfplat -lmfuuid -lole32 -loleaut32 -luuid
 $(BUILD)/tests/test_p2_conf_reg_1440.exe: TEST_LIBS += -lgdi32 -luser32 -lole32 -luuid
 $(BUILD)/tests/test_p2_com_dshow_1440.exe: TEST_LIBS += -lole32 -loleaut32 -luuid -lstrmiids
