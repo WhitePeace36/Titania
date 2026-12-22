@@ -561,6 +561,7 @@ bool vault_load(const std::string &path, std::vector<stored_cred> &out)
         enc.insert(enc.end(), buf, buf + k);
     }
     close(fd);
+    if (k < 0) return false;
     if (enc.empty()) return true;
     if (enc.size() < 32 || memcmp(enc.data(), kVaultMagic, 4) != 0) return false;
     std::vector<BYTE> plain;
@@ -762,7 +763,7 @@ bool load_fido2()
     g_fido.tried = true;
     void *h = dlopen("libfido2.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!h) return false;
-#define FSYM(f, n) if (!(*(void **)&g_fido.f = dlsym(h, n))) return false
+#define FSYM(f, n) if (!(*(void **)&g_fido.f = dlsym(h, n))) { dlclose(h); g_fido = {}; g_fido.tried = true; return false; }
     FSYM(init, "fido_init");
     FSYM(dev_info_new, "fido_dev_info_new");
     FSYM(dev_info_free, "fido_dev_info_free");
@@ -1051,6 +1052,10 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorMakeCredential(
                 }
             }
         }
+        if (recs.size() >= 1024) {
+            for (auto &x : recs) cleanse_cred(x);
+            return HR_NTE_TOKEN_FULL_;
+        }
 
         EVP_PKEY *pkey = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "P-256");
         if (!pkey) {
@@ -1240,38 +1245,42 @@ static WINAPI HRESULT tt_WebAuthNAuthenticatorGetAssertion(
     /* Path 1: Software platform authenticator */
     if (platform_auth_enabled() && attachment != WA_ATTACH_CROSS_PLATFORM) {
         std::string vp = vault_path();
-        vault_lock vl(vp);
-        std::vector<stored_cred> recs;
-        if (!vl.locked || !vault_load(vp, recs)) {
-            for (auto &r : recs) cleanse_cred(r);
-            return HR_E_FAIL_;
-        }
-        size_t match_idx = (size_t)-1;
-        for (size_t i = 0; i < recs.size(); i++) {
-            if (recs[i].rp_id_lower != rp_id_low) continue;
-            if (!allow_ids.empty()) {
-                bool ok = false;
-                for (const auto &aid : allow_ids) if (aid == recs[i].cred_id) { ok = true; break; }
-                if (!ok) continue;
+        uint32_t new_cnt = 0;
+        std::vector<BYTE> cred_id, user_id, der;
+        {
+            vault_lock vl(vp);
+            std::vector<stored_cred> recs;
+            if (!vl.locked || !vault_load(vp, recs)) {
+                for (auto &r : recs) cleanse_cred(r);
+                return HR_E_FAIL_;
             }
-            match_idx = i;
-            break;
-        }
-        if (match_idx == (size_t)-1) {
-            for (auto &r : recs) cleanse_cred(r);
-            return HR_NTE_NOT_FOUND_;
-        }
+            size_t match_idx = (size_t)-1;
+            for (size_t i = 0; i < recs.size(); i++) {
+                if (recs[i].rp_id_lower != rp_id_low) continue;
+                if (!allow_ids.empty()) {
+                    bool ok = false;
+                    for (const auto &aid : allow_ids) if (aid == recs[i].cred_id) { ok = true; break; }
+                    if (!ok) continue;
+                }
+                match_idx = i;
+                break;
+            }
+            if (match_idx == (size_t)-1) {
+                for (auto &r : recs) cleanse_cred(r);
+                return HR_NTE_NOT_FOUND_;
+            }
 
-        recs[match_idx].sign_count++;
-        uint32_t new_cnt = recs[match_idx].sign_count;
-        std::vector<BYTE> cred_id = recs[match_idx].cred_id;
-        std::vector<BYTE> user_id = recs[match_idx].user_id;
-        std::vector<BYTE> der = recs[match_idx].pkcs8_der;
-        bool saved = vault_save(vp, recs);
-        for (auto &r : recs) cleanse_cred(r);
-        if (!saved) {
-            if (!der.empty()) OPENSSL_cleanse(der.data(), der.size());
-            return HR_E_FAIL_;
+            recs[match_idx].sign_count++;
+            new_cnt = recs[match_idx].sign_count;
+            cred_id = recs[match_idx].cred_id;
+            user_id = recs[match_idx].user_id;
+            der = recs[match_idx].pkcs8_der;
+            bool saved = vault_save(vp, recs);
+            for (auto &r : recs) cleanse_cred(r);
+            if (!saved) {
+                if (!der.empty()) OPENSSL_cleanse(der.data(), der.size());
+                return HR_E_FAIL_;
+            }
         }
 
         const unsigned char *dp = der.data();

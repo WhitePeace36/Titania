@@ -78,11 +78,15 @@ void mkdirs(const std::string &p)
     mkdir(p.c_str(), 0755);
 }
 
-bool read_file_bounded(const std::string &p, std::string &out, size_t max_bytes = 4u << 20)
+bool read_file_bounded(const std::string &p, std::string &out, bool *not_found_out = nullptr, size_t max_bytes = 4u << 20)
 {
+    if (not_found_out) *not_found_out = false;
     int fd;
     do { fd = open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW); } while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        if (not_found_out && errno == ENOENT) *not_found_out = true;
+        return false;
+    }
     struct stat st = {};
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { close(fd); return false; }
     out.clear();
@@ -96,7 +100,8 @@ bool read_file_bounded(const std::string &p, std::string &out, size_t max_bytes 
         out.append(buf, (size_t)n);
     }
     close(fd);
-    return n >= 0;
+    if (n < 0) { out.clear(); return false; }
+    return true;
 }
 
 bool write_file_if_changed(const std::string &p, const std::string &data)
@@ -173,14 +178,43 @@ bool is_hostopen_command(const std::u16string &cmd)
     return low.find("\\hostopen.exe") != std::string::npos || low.find("/hostopen.exe") != std::string::npos;
 }
 
+/* Split a freedesktop mimeapps.list semicolon-delimited handler list into non-empty tokens */
+std::vector<std::string> split_semi(const std::string &v)
+{
+    std::vector<std::string> out;
+    size_t pos = 0;
+    while (pos < v.size()) {
+        size_t e = v.find(';', pos);
+        if (e == std::string::npos) e = v.size();
+        std::string tok = v.substr(pos, e - pos);
+        if (!tok.empty()) out.push_back(std::move(tok));
+        pos = (e < v.size()) ? e + 1 : v.size();
+    }
+    return out;
+}
+
+std::string join_semi(const std::vector<std::string> &toks)
+{
+    std::string r;
+    for (size_t i = 0; i < toks.size(); i++) {
+        if (i) r += ';';
+        r += toks[i];
+    }
+    return r;
+}
+
 /* Update $XDG_CONFIG_HOME/mimeapps.list [Default Applications] atomically for desktop_id */
 void update_mimeapps(const std::string &desktop_id, const std::vector<std::string> &schemes)
 {
     std::string cfg = config_home();
     std::string path = cfg + "/mimeapps.list";
     std::string content;
-    bool existed = read_file_bounded(path, content);
-    if (!existed && schemes.empty()) return;
+    bool not_found = false;
+    if (!read_file_bounded(path, content, &not_found)) {
+        /* Never overwrite an existing mimeapps.list on read/size/permission errors. */
+        if (!not_found) return;
+        if (schemes.empty()) return;
+    }
 
     std::set<std::string> wanted;
     for (const auto &s : schemes) wanted.insert("x-scheme-handler/" + s);
@@ -224,17 +258,27 @@ void update_mimeapps(const std::string &desktop_id, const std::vector<std::strin
             if (eq != std::string::npos) {
                 std::string k = ln.substr(0, eq);
                 std::string v = ln.substr(eq + 1);
-                /* Drop stale entries previously pointing to this prefix's desktop file */
-                if (v == desktop_id && k.compare(0, 17, "x-scheme-handler/") == 0) {
-                    if (wanted.count(k) && emitted.insert(k).second)
-                        out_lines.push_back(ln);
-                    continue;
-                }
-                /* Replace existing association for a scheme this prefix now claims */
-                if (wanted.count(k)) {
-                    if (emitted.insert(k).second)
-                        out_lines.push_back(k + "=" + desktop_id);
-                    continue;
+                if (k.compare(0, 17, "x-scheme-handler/") == 0) {
+                    std::vector<std::string> toks = split_semi(v);
+                    std::vector<std::string> others;
+                    bool had_ours = false;
+                    for (const auto &t : toks) {
+                        if (t == desktop_id) had_ours = true;
+                        else others.push_back(t);
+                    }
+                    if (wanted.count(k)) {
+                        if (emitted.insert(k).second) {
+                            std::vector<std::string> merged;
+                            merged.push_back(desktop_id);
+                            merged.insert(merged.end(), others.begin(), others.end());
+                            out_lines.push_back(k + "=" + join_semi(merged));
+                        }
+                        continue;
+                    }
+                    if (had_ours) {
+                        if (!others.empty()) out_lines.push_back(k + "=" + join_semi(others));
+                        continue;
+                    }
                 }
             }
         }
@@ -408,7 +452,7 @@ int tt_uri_sync_live(bool verbose)
     text += "Type=Application\n";
     text += "Name=Titania URI Handler\n";
     text += "NoDisplay=true\n";
-    text += "Exec=env TITANIA_PREFIX=" + exec_quote(root) + " " + exec_quote(runtime) + " --open-uri %u\n";
+    text += "Exec=env " + exec_quote("TITANIA_PREFIX=" + root) + " " + exec_quote(runtime) + " --open-uri %u\n";
     text += "MimeType=" + mime_line + "\n";
     text += "X-Titania-Owned=1\n";
     text += "X-Titania-Uri-Handler=1\n";

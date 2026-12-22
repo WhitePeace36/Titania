@@ -537,6 +537,48 @@ static void test_cred_and_dpapi(void)
               GetLastError() == ERROR_INVALID_DATA, "CredUnprotectW rejects tampered ciphertext");
     }
 
+    /* 2d2. CredProtectA / CredIsProtectedA / CredUnprotectA + legacy TTCP1: compat */
+    {
+        typedef BOOL (WINAPI *pCredProtA)(BOOL, char *, DWORD, char *, DWORD *, DWORD *);
+        typedef BOOL (WINAPI *pCredUnprotA)(BOOL, char *, DWORD, char *, DWORD *);
+        typedef BOOL (WINAPI *pCredIsProtA)(char *, DWORD *);
+        pCredProtA fnProtA = (pCredProtA)GetProcAddress(hadv, "CredProtectA");
+        pCredUnprotA fnUnprotA = (pCredUnprotA)GetProcAddress(hadv, "CredUnprotectA");
+        pCredIsProtA fnIsProtA = (pCredIsProtA)GetProcAddress(hadv, "CredIsProtectedA");
+        CHECK(fnProtA && fnUnprotA && fnIsProtA, "CredProtectA/UnprotectA/IsProtectedA exports");
+        if (fnProtA && fnUnprotA && fnIsProtA) {
+            char seca[] = "Ansi-Secret-1440";
+            char prota[512] = {0};
+            DWORD plen = 512, ptype = 0;
+            CHECK(fnProtA(FALSE, seca, (DWORD)strlen(seca) + 1, prota, &plen, &ptype) && ptype == 1,
+                  "CredProtectA roundtrip");
+            DWORD is_t = 99;
+            CHECK(fnIsProtA(prota, &is_t) && is_t == 1, "CredIsProtectedA protected=1");
+            CHECK(fnIsProtA(seca, &is_t) && is_t == 0, "CredIsProtectedA plain=0");
+            char backa[128] = {0};
+            DWORD blen = 128;
+            CHECK(fnUnprotA(FALSE, prota, (DWORD)strlen(prota), backa, &blen) && strcmp(backa, seca) == 0,
+                  "CredUnprotectA exact recovery");
+            size_t idx = strlen(prota) - 4;
+            prota[idx] = (prota[idx] == 'A') ? 'B' : 'A';
+            blen = 128;
+            SetLastError(0);
+            CHECK(!fnUnprotA(FALSE, prota, (DWORD)strlen(prota), backa, &blen) &&
+                  GetLastError() == ERROR_INVALID_DATA, "CredUnprotectA rejects tampered ciphertext");
+
+            /* Legacy TTCP1: backward-compatibility check (per-process key, strict Base64 + WCHAR even-byte check) */
+            is_t = 99;
+            CHECK(fnIsProtA("TTCP1:AAAA", &is_t) && is_t == 1, "CredIsProtectedA legacy TTCP1:");
+            blen = sizeof backa;
+            CHECK(fnUnprotA(FALSE, "TTCP1:AAAA", 10, backa, &blen) && blen == 3,
+                  "CredUnprotectA legacy TTCP1: decode (len=%lu)", (unsigned long)blen);
+            SetLastError(0);
+            blen = sizeof backa;
+            CHECK(!fnUnprotA(FALSE, "TTCP1:AAA", 9, backa, &blen) && GetLastError() == ERROR_INVALID_DATA,
+                  "CredUnprotectA legacy TTCP1: rejects unpadded Base64");
+        }
+    }
+
     /* 2e. CryptProtectMemory / CryptUnprotectMemory (scopes + block-size validation) */
     BYTE mem16[32], orig16[32];
     for (int i = 0; i < 32; i++) mem16[i] = orig16[i] = (BYTE)(0x30 + i);
@@ -867,6 +909,16 @@ static int run_webauthn_platform_child(void)
 }
 
 /* ---- Child modes ---- */
+static DWORD WINAPI suspend_probe_worker(LPVOID param)
+{
+    HANDLE ev = (HANDLE)param;
+    PCREDENTIALW c = NULL;
+    if (CredReadW(L"P6A-CRED-LOCAL", CRED_TYPE_GENERIC, 0, &c) && c) CredFree(c);
+    SetEvent(ev);
+    Sleep(500);
+    return 0;
+}
+
 static int run_xproc_child(void)
 {
     PCREDENTIALW c = NULL;
@@ -874,6 +926,24 @@ static int run_xproc_child(void)
           wcscmp(c->UserName, L"alice") == 0 && c->Persist == CRED_PERSIST_LOCAL_MACHINE,
           "xproc CredReadW LOCAL_MACHINE");
     if (c) CredFree(c);
+    /* Verify zero tt_nosuspend leak on second process joining active session (Review #1) */
+    {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE th = CreateThread(NULL, 0, suspend_probe_worker, ev, 0, NULL);
+        CHECK(ev && th, "create suspend_probe_worker");
+        if (ev && th) {
+            WaitForSingleObject(ev, 5000);
+            DWORD sc = SuspendThread(th);
+            CHECK(sc == 0, "SuspendThread after CredReadW in 2nd process (sc=%lu)", (unsigned long)sc);
+            if (sc != (DWORD)-1) {
+                DWORD rc = ResumeThread(th);
+                CHECK(rc == 1, "ResumeThread after SuspendThread (rc=%lu)", (unsigned long)rc);
+            }
+            WaitForSingleObject(th, 5000);
+            CloseHandle(th);
+        }
+        if (ev) CloseHandle(ev);
+    }
     c = NULL;
     CHECK(CredReadW(L"p6a-cred-ent", CRED_TYPE_GENERIC, 0, &c) && c &&
           wcscmp(c->UserName, L"bob") == 0 && c->Persist == CRED_PERSIST_ENTERPRISE,
@@ -1021,6 +1091,75 @@ static int run_verify_cold(void)
     return g_fails ? 1 : 0;
 }
 
+/* Review #2a: parent writes CRED_PERSIST_SESSION, spawns child, and exits immediately. */
+static int run_handover_parent(void)
+{
+    CREDENTIALW c;
+    memset(&c, 0, sizeof c);
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = L"p6a-handover-sess";
+    c.UserName = L"handover";
+    c.Persist = CRED_PERSIST_SESSION;
+    c.CredentialBlob = (BYTE *)"handover-token";
+    c.CredentialBlobSize = 14;
+    if (!CredWriteW(&c, 0)) return 1;
+
+    WCHAR exe[MAX_PATH] = {0}, cmd[MAX_PATH * 2] = {0};
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    _snwprintf(cmd, MAX_PATH * 2, L"\"%ls\" --handover-child", exe);
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    memset(&si, 0, sizeof si);
+    memset(&pi, 0, sizeof pi);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 2;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    /* Exit immediately without waiting for child! */
+    return 0;
+}
+
+static int run_handover_child(void)
+{
+    /* Wait so parent has definitely exited before we touch CredReadW. */
+    Sleep(300);
+    PCREDENTIALW c = NULL;
+    BOOL ok = CredReadW(L"p6a-handover-sess", CRED_TYPE_GENERIC, 0, &c) && c &&
+              c->CredentialBlobSize == 14 && memcmp(c->CredentialBlob, "handover-token", 14) == 0;
+    if (c) CredFree(c);
+    WCHAR p[MAX_PATH];
+    get_temp_file(L"p6a_handover.txt", p, MAX_PATH);
+    write_all(p, ok ? "HANDOVER_OK" : "HANDOVER_FAIL", ok ? 11 : 13);
+    return ok ? 0 : 1;
+}
+
+/* Review #2b: live launcher parent never calls Cred* until after short-lived OAuth helper writes & exits. */
+static int run_helper_parent(void)
+{
+    int rc = run_self_child(L"--helper-write-session", FALSE);
+    CHECK(rc == 0, "helper-write-session exited rc=%d", rc);
+    PCREDENTIALW c = NULL;
+    CHECK(CredReadW(L"p6a-helper-sess", CRED_TYPE_GENERIC, 0, &c) && c &&
+          c->CredentialBlobSize == 12 && memcmp(c->CredentialBlob, "helper-token", 12) == 0,
+          "live parent reads session cred written by exited helper");
+    if (c) CredFree(c);
+    printf(g_fails ? "HELPER_PARENT FAIL\n" : "HELPER_PARENT OK\n");
+    return g_fails ? 1 : 0;
+}
+
+static int run_helper_write_session(void)
+{
+    CREDENTIALW c;
+    memset(&c, 0, sizeof c);
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = L"p6a-helper-sess";
+    c.UserName = L"oauth-helper";
+    c.Persist = CRED_PERSIST_SESSION;
+    c.CredentialBlob = (BYTE *)"helper-token";
+    c.CredentialBlobSize = 12;
+    return CredWriteW(&c, 0) ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--uri-cb") == 0) {
@@ -1034,6 +1173,10 @@ int main(int argc, char **argv)
     if (argc >= 2 && strcmp(argv[1], "--webauthn-platform") == 0) return run_webauthn_platform_child();
     if (argc >= 2 && strcmp(argv[1], "--setup-cold") == 0) return run_setup_cold();
     if (argc >= 2 && strcmp(argv[1], "--verify-cold") == 0) return run_verify_cold();
+    if (argc >= 2 && strcmp(argv[1], "--handover-parent") == 0) return run_handover_parent();
+    if (argc >= 2 && strcmp(argv[1], "--handover-child") == 0) return run_handover_child();
+    if (argc >= 2 && strcmp(argv[1], "--helper-parent") == 0) return run_helper_parent();
+    if (argc >= 2 && strcmp(argv[1], "--helper-write-session") == 0) return run_helper_write_session();
 
     test_oauth_uri();
     test_cred_and_dpapi();

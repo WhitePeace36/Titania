@@ -2726,6 +2726,10 @@ static void *win_main_thread(void *p)
     __atomic_store_n(&main_registered, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_registered, INT32_MAX);
     process_params_fill();   /* before the parent learns our PEB (tt_load_exe publishes it): ProcessParameters complete then */
+    if (!spawn_service && !getenv("TITANIA_SERVICE_LOCKFD") && !getenv("TITANIA_SERVICE")) {
+        extern void tt_cred_session_process_init(void);
+        tt_cred_session_process_init();
+    }
     tt_seh_init();
     /* Acquire prefix-live.lock (and run cold-boot PFR if first user-session process) BEFORE waking
      * the parent's CreateProcess so a parent exiting right after CreateProcess cannot drop the prefix cold. */

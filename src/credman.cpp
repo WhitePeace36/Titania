@@ -30,6 +30,7 @@
 #include "util/flock_ns.h"
 #include "util/random.h"
 #include "nls.h"
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <locale.h>
@@ -313,7 +314,8 @@ std::string prefix_root()
     return s;
 }
 std::string persistent_file() { return std::string(tt_prefix) + "/credentials.dat"; }
-std::string session_file()
+
+std::string session_dir()
 {
     std::string dir;
     const char *rt = getenv("XDG_RUNTIME_DIR");
@@ -326,41 +328,82 @@ std::string session_file()
         char t[PATH_MAX];
         dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";
     }
-    /* persisted session credential filename; keep legacy offset */
+    return dir;
+}
+
+std::string prefix_hash_hex()
+{
     std::string root = prefix_root();
     uint64_t h = tt_fnv1a_64_seed(root.data(), root.size(), TT_FNV1A_64_LEGACY_OFFSET);
+    char b[20];
+    snprintf(b, sizeof b, "%016llx", (unsigned long long)h);
+    return b;
+}
+
+std::string session_file()
+{
+    std::string dir = session_dir();
+    std::string ph = prefix_hash_hex();
     unsigned char key[32];
-    if (tt_dpapi_key(key)) h = tt_fnv1a_64_update(h, key, sizeof key);
+    uint64_t kh = TT_FNV1A_64_LEGACY_OFFSET;
+    if (tt_dpapi_key(key)) kh = tt_fnv1a_64_update(kh, key, sizeof key);
     OPENSSL_cleanse(key, sizeof key);
-    char name[64]; snprintf(name, sizeof name, "/titania-credentials-%016llx", (unsigned long long)h);
+    char name[96];
+    snprintf(name, sizeof name, "/titania-credentials-%s-%016llx", ph.c_str(), (unsigned long long)kh);
     return dir + name;
 }
 
-/* Keep a shared flock on "<session_file>.alive" for this process's lifetime.
- * On a cold prefix start (no live process holds LOCK_SH), LOCK_EX|LOCK_NB succeeds
- * and clears stale CRED_PERSIST_SESSION credentials from any prior cold run before
- * downgrading to LOCK_SH. Called under cred_lock. */
-void session_ensure_alive(const std::string &sf)
+/* Process-lifetime shared flock on "<session_dir>/titania-cred-<prefix_hash>.alive".
+ * Acquired at process startup (before tt_spawn_main_started) so short-lived parents or
+ * OAuth helpers exiting while another process in the prefix is live never wipe
+ * CRED_PERSIST_SESSION, while a genuine cold prefix boot wins LOCK_EX|LOCK_NB, unlinks
+ * stale session credential files for this prefix, and downgrades to LOCK_SH. */
+int g_session_alive_fd = -1;
+std::string g_session_alive_prefix;
+
+void session_alive_init_locked()
 {
-    static int s_alive_fd = -1;
-    static std::string s_alive_path;
-    if (s_alive_fd >= 0 && s_alive_path == sf) return;
-    int fd = open((sf + ".alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (!tt_prefix || !*tt_prefix || getenv("TITANIA_SERVICE_LOCKFD") || getenv("TITANIA_SERVICE")) return;
+    std::string ph = prefix_hash_hex();
+    if (g_session_alive_fd >= 0 && g_session_alive_prefix == ph) return;
+    std::string dir = session_dir();
+    std::string alive = dir + "/titania-cred-" + ph + ".alive";
+    int fd = open(alive.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return;
-    {
-        file_lock fl(sf);
-        int r;
+    /* A child spawned by CreateProcess (TITANIA_SPAWN_FD / tt_spawn_info) inherits an active
+     * prefix session even if its parent exits immediately after CreateProcess returns; never
+     * treat a CreateProcess handover as a cold prefix boot. */
+    bool spawned_child = (tt_spawn_info != nullptr) || (getenv("TITANIA_SPAWN_FD") != nullptr);
+    int r = -1;
+    if (spawned_child) {
+        if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(fd); return; }
+    } else {
         do { r = flock(fd, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
         if (r == 0) {
-            unlink(sf.c_str());
+            /* Cold prefix start: no other live user process holds LOCK_SH; clear stale session files. */
+            std::string pfx = "titania-credentials-" + ph + "-";
+            if (DIR *d = opendir(dir.c_str())) {
+                while (dirent *de = readdir(d)) {
+                    size_t nl = strlen(de->d_name);
+                    if (nl > pfx.size() && strncmp(de->d_name, pfx.c_str(), pfx.size()) == 0) {
+                        if (nl <= 5 || strcmp(de->d_name + nl - 5, ".lock") != 0)
+                            unlink((dir + "/" + de->d_name).c_str());
+                    }
+                }
+                closedir(d);
+            }
             do { r = flock(fd, LOCK_SH); } while (r < 0 && errno == EINTR);
+            if (r != 0) { close(fd); return; }
         } else if (errno == EWOULDBLOCK) {
-            (void)tt_flock_lock_ns(fd, LOCK_SH);
+            if (tt_flock_eintr_blocked(fd, LOCK_SH) != 0) { close(fd); return; }
+        } else {
+            close(fd);
+            return;
         }
     }
-    if (s_alive_fd >= 0) close(s_alive_fd);
-    s_alive_fd = fd;
-    s_alive_path = sf;
+    if (g_session_alive_fd >= 0) close(g_session_alive_fd);
+    g_session_alive_fd = fd;
+    g_session_alive_prefix = ph;
 }
 
 /* ------------------------------------------------------------------ Secret Service (libsecret) */
@@ -495,8 +538,8 @@ bool store_list(const std::string *key, std::vector<cred_rec> *out, DWORD *err)
     int b = choose_backend();
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     std::vector<cred_rec> s;
+    session_alive_init_locked();
     std::string sf = session_file();
-    session_ensure_alive(sf);
     { file_lock fl(sf); file_load(sf, &s); }
     std::string pf = persistent_file();
     std::vector<cred_rec> p;
@@ -543,8 +586,8 @@ bool store_delete(const std::string &key, bool *found, DWORD *err)
         for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
         if (had) { if (!ss_delete(key)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
     }
+    session_alive_init_locked();
     std::string sf = session_file();
-    session_ensure_alive(sf);
     if (!file_remove(sf, key, found) || !file_remove(persistent_file(), key, found)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     return true;
 }
@@ -554,8 +597,8 @@ bool store_put(const cred_rec &r, DWORD *err)
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     std::string key = key_of(r.type, r.target);
     bool ok;
+    session_alive_init_locked();
     std::string sf = session_file();
-    session_ensure_alive(sf);
     if (r.persist == CRED_PERSIST_SESSION || b == BK_FILE) {
         std::string dst = r.persist == CRED_PERSIST_SESSION ? sf : persistent_file();
         std::string other = r.persist == CRED_PERSIST_SESSION ? persistent_file() : sf;
@@ -791,9 +834,10 @@ template <class C> BOOL cred_delete(const C *target, DWORD type, DWORD flags)
     if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    std::string key = key_of(type, in_str(target));
     tt::ScopedLock l(cred_lock);
     bool found = false; DWORD err = 0;
-    if (!store_delete(key_of(type, in_str(target)), &found, &err)) { tt_set_last_error(err); return FALSE; }
+    if (!store_delete(key, &found, &err)) { tt_set_last_error(err); return FALSE; }
     if (!found) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
     tt_set_last_error(0);
     return TRUE;
@@ -840,6 +884,12 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     tt_set_last_error(0);
     return TRUE;
 }
+}
+
+void tt_cred_session_process_init(void)
+{
+    tt::ScopedLock l(cred_lock);
+    session_alive_init_locked();
 }
 
 static WINAPI BOOL tt_CredWriteW(CREDENTIALW_ *c, DWORD flags) { return cred_write<WCHAR>(c, flags); }
