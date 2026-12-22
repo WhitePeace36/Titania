@@ -17,6 +17,7 @@
  * Named jobs are found within the process (not across processes).
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "util/ascii.h"
 #include "nt_io.h"
 #include "console_session.h"
@@ -1029,8 +1030,12 @@ void tt_spawn_child_init(void)
     if (((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) { munmap(m, (size_t)st.st_size); return; }
     tt_spawn_info = (tt_spawn_shared *)m;
     spawn_info_mapped = (size_t)st.st_size;
-    if (tt_peb && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE))
+    if (tt_peb && __atomic_load_n(&tt_spawn_info->job_n, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
+#if !TT_64
+        tt_peb64_or_u32(PEB64_CrossProcessFlags, PEB_CPF_IN_JOB);
+#endif
+    }
     tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */
     /* Adopt CreateProcessAsUser's primary token before tt_hbroker_start() opens the broker socket, so early
      * cross-process requests (e.g. a sibling's TT_VM_PINFO) see the token's real integrity level immediately. */
@@ -1194,8 +1199,12 @@ bool tt_spawn_child_wait_resume(const CONTEXT *init, CONTEXT *start)
     /* the impersonation token the parent put on this thread while it waited (Chromium's sandbox: its initial token) */
     uint32_t isz = tok ? __atomic_load_n(&sh->imp_size, __ATOMIC_ACQUIRE) : 0;
     if (isz && isz <= sh->imp_cap && (uint64_t)sh->imp_off + sh->imp_cap <= sh->size) tt_token_adopt((const uint8_t *)sh + sh->imp_off, isz, true);
-    if (tt_peb && __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE))
+    if (tt_peb && __atomic_load_n(&sh->job_n, __ATOMIC_ACQUIRE)) {
         __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
+#if !TT_64
+        tt_peb64_or_u32(PEB64_CrossProcessFlags, PEB_CPF_IN_JOB);
+#endif
+    }
     if (!shared) return false;
     uint32_t st = TT_MAIN_READY;
     if (!__atomic_compare_exchange_n(&sh->main_state, &st, TT_MAIN_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
@@ -4284,8 +4293,12 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
         }
         for (job *aj : attach)
             if (!aj->has_self) { aj->has_self = true; self_jobs.push_back(aj); aj->total++; job_post(aj, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
-        if (!self_jobs.empty() && tt_peb)
+        if (!self_jobs.empty() && tt_peb) {
             __atomic_fetch_or((uint32_t *)(tt_peb + PEB_CrossProcessFlags), PEB_CPF_IN_JOB, __ATOMIC_RELEASE);
+#if !TT_64
+            tt_peb64_or_u32(PEB64_CrossProcessFlags, PEB_CPF_IN_JOB);
+#endif
+        }
         return J_SUCCESS;
     }
     tt_object *o = proc_ref.get();

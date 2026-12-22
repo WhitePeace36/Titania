@@ -1,6 +1,7 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "util/k32_alloc.h"
+#include "util/wow64_mirror.h"
 #include <unordered_map>
 
 /* ------------------------------------------------------------------ heap */
@@ -1860,6 +1861,9 @@ extern "C" void tt_heap_peb_init(void)
     *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_heaps;
     *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = PEB_ProcessHeapsCap;
     *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = 0u;
+#if !TT_64
+    tt_peb64_store_u32(PEB64_MaximumNumberOfHeaps, PEB_ProcessHeapsCap);
+#endif
 }
 extern "C" void tt_heap_apply_debug_flags(void)
 {

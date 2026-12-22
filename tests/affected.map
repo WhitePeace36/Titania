@@ -8350,3 +8350,5 @@ tests/test_p2_p4_tail_w4_1440.c ^p2_p4_tail_w4_1440\b
 src/prntvpt.cpp                ^(test_p2_i386_urlmon_shell_1440|printing|test_conf_midtier_tail_1434)\b
 src/user32_display.cpp         ^(test_p2_i386_urlmon_shell_1440|user32sizes|display)\b
 tests/test_p2_i386_urlmon_shell_1440.c ^test_p2_i386_urlmon_shell_1440\b
+src/util/wow64_mirror.h        ^(test_p2_i386_peb64_sibs_1440|process|ntdll)\b
+tests/test_p2_i386_peb64_sibs_1440.c ^test_p2_i386_peb64_sibs_1440\b

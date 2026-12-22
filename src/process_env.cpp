@@ -3,6 +3,7 @@
 #include "nls.h"
 #include "util/ascii.h"
 #include "util/flock_ns.h"
+#include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include <list>
 #include <unordered_map>
@@ -2145,6 +2146,9 @@ void tt_session0_enter(void)
 {
     tt_session0 = true;
     if (tt_peb) { ULONG id = 0; memcpy(tt_peb + PEB_SessionId, &id, sizeof id); }
+#if !TT_64
+    tt_peb64_store_u32(PEB64_SessionId, 0u);
+#endif
 }
 static void service_marker(void)
 {

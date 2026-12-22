@@ -1,5 +1,6 @@
 /* loader_builtin.cpp: the builtin registry (export tables, DLL groups, API sets), unimplemented-import stubs (split from loader.cpp) */
 #include "loader_internal.h"
+#include "util/wow64_mirror.h"
 #include "nls.h"
 #include "util/fnv1a.h"
 #include <algorithm>
@@ -668,6 +669,9 @@ void tt_apiset_map_init(void)
     mprotect(base, aligned_sz, PROT_READ);
     tt_memory_register(base, aligned_sz, 0x02 /* PAGE_READONLY */, 0x40000 /* MEM_MAPPED */, base);
     *(void **)(tt_peb + PEB_ApiSetMap) = base;
+#if !TT_64
+    tt_peb64_store_ptr(PEB64_ApiSetMap, base);
+#endif
 }
 
 /* Map a DLL name to the builtin "group" it is served from. API sets resolve to their host. A few builtins exist only

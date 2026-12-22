@@ -9,6 +9,7 @@
 #include "console_session.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/wow64_mirror.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include "proclist.h"
@@ -1174,8 +1175,12 @@ static void update_peb_console_handle(bool on)
     void *pp_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return;
     RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
-    if (tt_mem_writable(&pp->ConsoleHandle, sizeof(HANDLE)))
+    if (tt_mem_writable(&pp->ConsoleHandle, sizeof(HANDLE))) {
         pp->ConsoleHandle = on ? (HANDLE)(uintptr_t)0x3u : NULL;
+#if !TT_64
+        if (peb == tt_peb) tt_peb64_params_sync_std_console();
+#endif
+    }
 }
 static void set_console_attached(bool on)
 {
@@ -1237,6 +1242,9 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         if (idx == 0) pp->StdInput = h;
         else if (idx == 1) pp->StdOutput = h;
         else if (idx == 2) pp->StdError = h;
+#if !TT_64
+        if (peb == tt_peb) tt_peb64_params_sync_std_console();
+#endif
     };
     HANDLE out_h = nullptr;
     for (int s = 0; s < 3; s++) {

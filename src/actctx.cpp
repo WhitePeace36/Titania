@@ -27,6 +27,7 @@
  * CActivationContext ENSUREs every call and throws CInvalidArgException on failure).
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "fingerprint.h"
 #include "util/guid.h"
 #include "util/rwlock.h"
@@ -2498,6 +2499,11 @@ void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = maj;
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = min;
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = bld;
+#if !TT_64
+    tt_peb64_store_u32(PEB64_OSMajorVersion, maj);
+    tt_peb64_store_u32(PEB64_OSMinorVersion, min);
+    tt_peb64_store_u16(PEB64_OSBuildNumber, bld);
+#endif
 }
 
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)

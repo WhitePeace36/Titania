@@ -6,6 +6,7 @@
  * ExitProcess/TerminateProcess/TerminateThread).
  */
 #include "process_internal.h"
+#include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
@@ -343,6 +344,12 @@ static ULONG_PTR peb_affinity_mask(int n)
 }
 #if !TT_64
 uint8_t *tt_peb64_shadow = nullptr;
+static uint64_t peb_affinity_mask64(int n)
+{
+    if (n <= 0) return 1ull;
+    if (n >= 64) return ~0ull;
+    return (1ull << n) - 1ull;
+}
 #endif
 static void peb_init(void)
 {
@@ -400,6 +407,12 @@ static void peb_init(void)
         *(void **)(tt_peb + PEB_ReadOnlyStaticServerData) = ro_base + 0x100;
         *(ULONGLONG *)(tt_peb + PEB_CsrServerReadOnlySharedMemoryBase) = (ULONGLONG)(uintptr_t)ro_base;
         *(void **)(tt_peb + PEB_SystemDefaultActivationContextData) = ro_base + 0x1000;
+#if !TT_64
+        tt_peb64_store_ptr(PEB64_ReadOnlySharedMemoryBase, ro_base);
+        tt_peb64_store_ptr(PEB64_ReadOnlyStaticServerData, ro_base + 0x100);
+        tt_peb64_store_u64(PEB64_CsrServerReadOnlySharedMemoryBase, (uint64_t)(uintptr_t)ro_base);
+        tt_peb64_store_ptr(PEB64_SystemDefaultActivationContextData, ro_base + 0x1000);
+#endif
     }
     /* TlsBitmap / TlsExpansionBitmap: programs (and debuggers) read the allocated TLS indexes from the PEB. The two
      * RTL_BITMAP headers are ntdll data on Windows; here they sit in the tail of the PEB page reserved for them (PEB_TlsBitmapHeaders). */
@@ -415,20 +428,25 @@ static void peb_init(void)
 #if !TT_64
     /* WoW64 PEB64 shadow (at tt_peb - 0x1000) + embedded WOW64INFO at PEB32+0x480 (Win11 26100 layout). */
     if (tt_peb64_shadow) {
-        *(uint8_t *)(tt_peb64_shadow + 0x003) = 0x80u; /* IsLongPathAwareProcess */
-        *(uint64_t *)(tt_peb64_shadow + 0x008) = (uint64_t)(int64_t)-1; /* Mutant */
-        *(uint32_t *)(tt_peb64_shadow + 0x050) = PEB_CPF_INITIALIZING;  /* CrossProcessFlags */
-        *(uint64_t *)(tt_peb64_shadow + 0x0A0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_AnsiCodePageData);
-        *(uint64_t *)(tt_peb64_shadow + 0x0A8) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_OemCodePageData);
-        *(uint64_t *)(tt_peb64_shadow + 0x0B0) = (uint64_t)(uintptr_t)*(void **)(tt_peb + PEB_UnicodeCaseTableData);
-        *(ULONG *)(tt_peb64_shadow + 0x0B8) = (ULONG)ncpu;
-        *(ULONG *)(tt_peb64_shadow + 0x118) = TT_WIN_MAJOR;
-        *(ULONG *)(tt_peb64_shadow + 0x11C) = TT_WIN_MINOR;
-        *(USHORT *)(tt_peb64_shadow + 0x120) = TT_WIN_BUILD;
-        *(ULONG *)(tt_peb64_shadow + 0x124) = 2;
-        *(ULONG *)(tt_peb64_shadow + 0x2C0) = *(ULONG *)(tt_peb + PEB_SessionId);
-        *(USHORT *)(tt_peb64_shadow + 0x34C) = *(USHORT *)(tt_peb + PEB_ActiveCodePage);
-        *(USHORT *)(tt_peb64_shadow + 0x34E) = *(USHORT *)(tt_peb + PEB_OemCodePage);
+        *(uint8_t *)(tt_peb64_shadow + PEB64_BitField) = 0x80u; /* IsLongPathAwareProcess */
+        *(uint64_t *)(tt_peb64_shadow + PEB64_Mutant) = (uint64_t)(int64_t)-1; /* Mutant */
+        *(uint32_t *)(tt_peb64_shadow + PEB64_CrossProcessFlags) = PEB_CPF_INITIALIZING;  /* CrossProcessFlags */
+        *(ULONG *)(tt_peb64_shadow + PEB64_NumberOfProcessors) = (ULONG)ncpu;
+        *(LONGLONG *)(tt_peb64_shadow + PEB64_CriticalSectionTimeout) = -25920000000000LL;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_HeapSegmentReserve) = 0x00100000ull;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_HeapSegmentCommit) = 0x00002000ull;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_HeapDeCommitTotalFreeThreshold) = 0x00010000ull;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_HeapDeCommitFreeBlockThreshold) = 0x00001000ull;
+        *(ULONG *)(tt_peb64_shadow + PEB64_GdiDCAttributeList) = 0x14u;
+        *(ULONG *)(tt_peb64_shadow + PEB64_OSMajorVersion) = TT_WIN_MAJOR;
+        *(ULONG *)(tt_peb64_shadow + PEB64_OSMinorVersion) = TT_WIN_MINOR;
+        *(USHORT *)(tt_peb64_shadow + PEB64_OSBuildNumber) = TT_WIN_BUILD;
+        *(ULONG *)(tt_peb64_shadow + PEB64_OSPlatformId) = 2;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_ActiveProcessAffinityMask) = peb_affinity_mask64(ncpu);
+        *(ULONG *)(tt_peb64_shadow + PEB64_SessionId) = *(ULONG *)(tt_peb + PEB_SessionId);
+        uint64_t tpp64 = (uint64_t)(uintptr_t)(tt_peb64_shadow + PEB64_TppWorkerpList);
+        *(uint64_t *)(tt_peb64_shadow + PEB64_TppWorkerpList) = tpp64;
+        *(uint64_t *)(tt_peb64_shadow + PEB64_TppWorkerpList + 8u) = tpp64;
     }
     struct {
         ULONG NativeSystemPageSize, CpuFlags, Wow64ExecuteFlags, unknown;
@@ -610,9 +628,15 @@ struct RTL_USER_PROCESS_PARAMETERS64_ {
     ULONG ProcessGroupId;
     ULONG LoaderThreads;
 };
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ConsoleHandle) == 0x10, "RUPP64.ConsoleHandle");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ConsoleFlags) == 0x18, "RUPP64.ConsoleFlags");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, StdInput) == 0x20, "RUPP64.StdInput");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, StdOutput) == 0x28, "RUPP64.StdOutput");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, StdError) == 0x30, "RUPP64.StdError");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ImagePathName) == 0x60, "RUPP64.ImagePathName");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, CommandLine) == 0x70, "RUPP64.CommandLine");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, Environment) == 0x80, "RUPP64.Environment");
+static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, WindowFlags) == 0xA4, "RUPP64.WindowFlags");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, WindowTitle) == 0xB0, "RUPP64.WindowTitle");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, DesktopInfo) == 0xC0, "RUPP64.DesktopInfo");
 static_assert(offsetof(RTL_USER_PROCESS_PARAMETERS64_, ShellInfo) == 0xD0, "RUPP64.ShellInfo");
@@ -624,10 +648,10 @@ static RTL_USER_PROCESS_PARAMETERS64_ *peb64_params_get(const RTL_USER_PROCESS_P
 {
     if (!tt_peb64_shadow || !tt_peb) return nullptr;
     const RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *const *)(tt_peb + PEB_ProcessParameters);
-    if (!pp) return nullptr;
+    if (!pp || !tt_mem_readable(pp, sizeof *pp)) return nullptr;
     uint64_t p64_addr = __atomic_load_n((const uint64_t *)(tt_peb64_shadow + 0x20 /* PEB64_ProcessParameters */), __ATOMIC_ACQUIRE);
     RTL_USER_PROCESS_PARAMETERS64_ *p64 = (RTL_USER_PROCESS_PARAMETERS64_ *)(uintptr_t)p64_addr;
-    if (!p64) return nullptr;
+    if (!p64 || !tt_mem_writable(p64, sizeof *p64)) return nullptr;
     *pp_out = pp;
     return p64;
 }
@@ -659,6 +683,19 @@ void tt_process::peb64_params_sync_env(void)
         __atomic_store_n(&p64->Environment, env_ptr, __ATOMIC_RELEASE);
     }
     __atomic_store_n(&p64->EnvironmentVersion, (uint64_t)__atomic_load_n(&pp->EnvironmentVersion, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+}
+
+extern "C" void tt_peb64_params_sync_std_console(void)
+{
+    const RTL_USER_PROCESS_PARAMETERS *pp = nullptr;
+    RTL_USER_PROCESS_PARAMETERS64_ *p64 = peb64_params_get(&pp);
+    if (!p64) return;
+    __atomic_store_n(&p64->ConsoleHandle, (uint64_t)(uintptr_t)__atomic_load_n(&pp->ConsoleHandle, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->ConsoleFlags, __atomic_load_n(&pp->ConsoleFlags, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->StdInput, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdInput, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->StdOutput, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdOutput, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->StdError, (uint64_t)(uintptr_t)__atomic_load_n(&pp->StdError, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    __atomic_store_n(&p64->WindowFlags, __atomic_load_n(&pp->WindowFlags, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
 }
 
 static void peb64_params_init(void)
@@ -1086,7 +1123,8 @@ static tt_thread *thread_alloc(void)
     *(void **)(t->teb + (TT_64 ? 0x20 : 0x10)) = (void *)(uintptr_t)0x1e00;   /* NT_TIB.Version / FiberData */
     *(void **)(t->teb + TEB_TlsExpansionSlots) = exp;
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;   /* a pooled block may hold the last thread's */
-    *(ULONG *)(t->teb + (TT_64 ? 0x108 : 0xC4)) = tt_nls_user_lcid();   /* TEB.CurrentLocale */
+    ULONG init_lcid = tt_nls_user_lcid();
+    *(ULONG *)(t->teb + (TT_64 ? 0x108 : 0xC4)) = init_lcid;   /* TEB.CurrentLocale */
     /* StaticUnicodeString: empty, its buffer the TEB's StaticUnicodeBuffer[261] (MaximumLength 522), as Windows sets it */
     *(uint16_t *)(t->teb + (TT_64 ? 0x1258 : 0xBF8)) = 0;
     *(uint16_t *)(t->teb + (TT_64 ? 0x125A : 0xBFA)) = 522;
@@ -1094,12 +1132,14 @@ static tt_thread *thread_alloc(void)
     *(tt_thread **)(t->teb + 0x1FF8) = t;
 #if !TT_64
     /* WoW64 TEB64 companion immediately below TEB32 (teb64 + 0x2000 == teb32). */
-    uint8_t *teb64 = t->teb - WOW_TEB64_SIZE;
+    uint8_t *teb64 = tt_teb64_of(t->teb);
     *(uint32_t *)(t->teb + 0xF70 /* TEB32.GdiBatchCount */) = (uint32_t)(uintptr_t)teb64;
     *(int32_t *)(t->teb + 0xFDC /* TEB32.WowTebOffset */) = -(int32_t)WOW_TEB64_SIZE;
     *(uint64_t *)(teb64 + 0x00 /* TEB64.Tib.ExceptionList */) = (uint64_t)(uintptr_t)t->teb;
+    *(uint64_t *)(teb64 + TEB64_NtTibVersion) = 0x1E00ull;
     *(uint64_t *)(teb64 + 0x30 /* TEB64.Tib.Self */) = (uint64_t)(uintptr_t)teb64;
     *(uint64_t *)(teb64 + 0x60 /* TEB64.Peb */) = (uint64_t)(uintptr_t)tt_peb64_shadow;
+    *(ULONG *)(teb64 + TEB64_CurrentLocale) = init_lcid;
     *(uint16_t *)(teb64 + 0x1258) = 0;
     *(uint16_t *)(teb64 + 0x125A) = 522;
     *(uint64_t *)(teb64 + 0x1260 /* TEB64.StaticUnicodeString.Buffer */) = (uint64_t)(uintptr_t)(teb64 + 0x1268);
@@ -1220,9 +1260,13 @@ static void thread_bind(tt_thread *t)
     *(DWORD *)(t->teb + (TT_64 ? 0x7F0 : 0x6C0)) = cur_pid;   /* GdiClientPID */
     *(DWORD *)(t->teb + (TT_64 ? 0x7F4 : 0x6C4)) = cur_tid;   /* GdiClientTID */
 #if !TT_64
-    uint8_t *teb64 = t->teb - WOW_TEB64_SIZE;
+    uint8_t *teb64 = tt_teb64_of(t->teb);
     *(uint64_t *)(teb64 + 0x40 /* TEB64.ClientId.UniqueProcess */) = (uint64_t)cur_pid;
     *(uint64_t *)(teb64 + 0x48 /* TEB64.ClientId.UniqueThread */) = (uint64_t)cur_tid;
+    *(uint64_t *)(teb64 + TEB64_RealClientId) = (uint64_t)cur_pid;
+    *(uint64_t *)(teb64 + TEB64_RealClientId + 8u) = (uint64_t)cur_tid;
+    *(DWORD *)(teb64 + TEB64_GdiClientPID) = cur_pid;
+    *(DWORD *)(teb64 + TEB64_GdiClientTID) = cur_tid;
 #endif
 #ifdef __x86_64__
     if (t->win_stack) {
@@ -2224,6 +2268,9 @@ static void suspended_peb_hide(uint8_t *teb)
         *(ULONG *)(teb + TEB_CurrentLocale_off_) = 0;
         *(void **)(teb + TEB_TlsExpansionSlots) = nullptr;
         *(void **)(teb + TEB_FlsSlots_off_) = nullptr;
+#if !TT_64
+        *(ULONG *)(tt_teb64_of(teb) + TEB64_CurrentLocale) = 0;
+#endif
     }
     __atomic_store_n(&susp_peb.state, 1, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&susp_peb.lock);
@@ -2248,6 +2295,10 @@ void tt_suspended_peb_restore(void)
             if (!*(ULONG *)(susp_peb.teb + TEB_CurrentLocale_off_)) *(ULONG *)(susp_peb.teb + TEB_CurrentLocale_off_) = susp_peb.lcid;
             if (!*(void **)(susp_peb.teb + TEB_TlsExpansionSlots)) *(void **)(susp_peb.teb + TEB_TlsExpansionSlots) = susp_peb.tls_exp_slots;
             if (!*(void **)(susp_peb.teb + TEB_FlsSlots_off_)) *(void **)(susp_peb.teb + TEB_FlsSlots_off_) = susp_peb.fls_slots;
+#if !TT_64
+            ULONG *lcid64 = (ULONG *)(tt_teb64_of(susp_peb.teb) + TEB64_CurrentLocale);
+            if (!*lcid64) *lcid64 = susp_peb.lcid;
+#endif
         }
     }
     { extern void tt_loader_commit_deferred_iat(void); tt_loader_commit_deferred_iat(); }
@@ -2638,7 +2689,12 @@ static void *win_main_thread(void *p)
 {
     (void)p;
     tt_thread *t = tt_thread_setup(NULL, NULL);
-    if (t->teb) __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_INITIAL_THREAD, __ATOMIC_RELEASE);
+    if (t->teb) {
+        __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_INITIAL_THREAD, __ATOMIC_RELEASE);
+#if !TT_64
+        __atomic_fetch_or((uint16_t *)(tt_teb64_of(t->teb) + TEB64_SameTebFlags), (uint16_t)TEB_STF_INITIAL_THREAD, __ATOMIC_RELEASE);
+#endif
+    }
     t->handle_obj = tt_thread_object_new(t);
     if (!t->handle_obj) { tt_log("out of memory for the main thread's object\n"); abort(); }   /* (as its TEB) */
     t->resume_futex = 1;
@@ -3351,6 +3407,10 @@ int main(int argc, char **argv)
         char n[16]; snprintf(n, sizeof n, "%d", ncpu); tt_env_set("NUMBER_OF_PROCESSORS", n);
         *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)ncpu;
         *(ULONG_PTR *)(tt_peb + PEB_ActiveProcessAffinityMask) = peb_affinity_mask(ncpu);
+#if !TT_64
+        tt_peb64_store_u32(PEB64_NumberOfProcessors, (ULONG)ncpu);
+        tt_peb64_store_u64(PEB64_ActiveProcessAffinityMask, peb_affinity_mask64(ncpu));
+#endif
         extern void tt_kuser_sync_cpus(int ncpu);
         tt_kuser_sync_cpus(ncpu);
     }

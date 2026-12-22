@@ -9,6 +9,7 @@
 #include "nt_io.h"
 #include "util/endian.h"
 #include "util/filetime.h"
+#include "util/wow64_mirror.h"
 #include "file_internal.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -229,7 +230,12 @@ HANDLE tt_std_handle(int fd)
          * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
         tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
         __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
-        if (HANDLE *wslot = peb_std_slot(fd, true)) __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
+        if (HANDLE *wslot = peb_std_slot(fd, true)) {
+            __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
+#if !TT_64
+            tt_peb64_params_sync_std_console();
+#endif
+        }
         __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
         return h;
     }
@@ -244,7 +250,12 @@ void tt_std_handle_adopt(int i, HANDLE h)
     {
         tt::ScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
-        if (HANDLE *slot = peb_std_slot(i, true)) __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+        if (HANDLE *slot = peb_std_slot(i, true)) {
+            __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+#if !TT_64
+            tt_peb64_params_sync_std_console();
+#endif
+        }
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
     tt::Ref o = tt::handle(h, TT_OBJ_FILE);
@@ -294,7 +305,12 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
     if (i < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock l(std_handles_lock);
     __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
-    if (HANDLE *slot = peb_std_slot(i, true)) __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+    if (HANDLE *slot = peb_std_slot(i, true)) {
+        __atomic_store_n(slot, h, __ATOMIC_RELAXED);
+#if !TT_64
+        tt_peb64_params_sync_std_console();
+#endif
+    }
     __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     return TRUE;
 }

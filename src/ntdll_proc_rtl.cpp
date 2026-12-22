@@ -13,6 +13,7 @@
  *   securemem  RtlRegisterSecureMemoryCacheCallback, RtlFlushSecureMemoryCache
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
 #include <algorithm>
@@ -1637,6 +1638,9 @@ static WINAPI char tt_RtlSetProcessPlaceholderCompatibilityMode(char mode)
         volatile char *p = (volatile char *)(peb + PEB_PHCM_OFF);
         char prev = *p;
         *p = mode;
+#if !TT_64
+        if (peb == tt_peb) tt_peb64_store_u8(PEB64_PlaceholderCompatibilityMode, (uint8_t)mode);
+#endif
         return prev;
     }
     tt::ScopedLock l(g_proc_rtl_ext_mu);

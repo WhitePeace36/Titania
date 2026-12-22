@@ -11,6 +11,7 @@
  *    Nt(Query|Set)DebugFilterState, DbgBreakPoint.
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
@@ -1196,6 +1197,9 @@ void tt_ctrl_c_set_ignored(bool on)
             if (tt_mem_writable(&pp->ConsoleFlags, sizeof(pp->ConsoleFlags))) {
                 if (on) pp->ConsoleFlags |= 1u;
                 else pp->ConsoleFlags &= ~1u;
+#if !TT_64
+                if (peb == tt_peb) tt_peb64_params_sync_std_console();
+#endif
             }
         }
     }

@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "fingerprint.h"
 #include "nls.h"
@@ -163,6 +164,8 @@ static_assert(sizeof(peb_ldr_data64) == 0x58, "peb_ldr_data64.size");
 static_assert(offsetof(peb_ldr_data64, InLoadOrderModuleList) == 0x10, "peb_ldr_data64.InLoadOrderModuleList");
 static_assert(offsetof(peb_ldr_data64, InMemoryOrderModuleList) == 0x20, "peb_ldr_data64.InMemoryOrderModuleList");
 static_assert(offsetof(peb_ldr_data64, InInitializationOrderModuleList) == 0x30, "peb_ldr_data64.InInitializationOrderModuleList");
+static_assert(offsetof(peb_ldr_data64, ShutdownInProgress) == 0x48, "peb_ldr_data64.ShutdownInProgress");
+static_assert(offsetof(peb_ldr_data64, ShutdownThreadId) == 0x50, "peb_ldr_data64.ShutdownThreadId");
 static_assert(sizeof(ldr_entry64) == 0x120, "ldr_entry64.size");
 static_assert(offsetof(ldr_entry64, DllBase) == 0x30, "ldr_entry64.DllBase");
 static_assert(offsetof(ldr_entry64, FullDllName) == 0x48, "ldr_entry64.FullDllName");
@@ -2807,9 +2810,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 if (!strcmp(en, "LdrSystemDllInitBlock") || !strcmp(en, "__wine_unix_call_dispatcher") ||
                     !strcmp(en, "_fltused") || !strcmp(en, "Wow64Transition")) continue;
                 if (!is_code(ex[i]->fn)) { extra_slots++; continue; }
-                if (!strcmp(en, "KiUserExceptionDispatcher") || !strcmp(en, "KiUserApcDispatcher") ||
-                    !strcmp(en, "KiUserCallbackDispatcher") || !strcmp(en, "RtlUserThreadStart") ||
-                    !strcmp(en, "LdrInitializeThunk") || !strcmp(en, "DbgBreakPoint") || !strcmp(en, "DbgUserBreakPoint"))
+                if (!strcmp(en, "KiUserExceptionDispatcher") || !strcmp(en, "KiFastSystemCallRet") ||
+                    !strcmp(en, "RtlUserThreadStart") || !strcmp(en, "DbgBreakPoint") || !strcmp(en, "DbgUserBreakPoint"))
                     continue;
                 if (en[0] == 'Z' && en[1] == 'w') {
                     char nt_alias[128];
@@ -8895,8 +8897,12 @@ static void process_attach_hooked_qip_run(void *)
 
 void tt_process_attach_all(void)
 {
-    if (tt_thread *cur = tt_current(); cur && cur->teb)
+    if (tt_thread *cur = tt_current(); cur && cur->teb) {
         __atomic_fetch_or((uint16_t *)(cur->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_RAN_PROCESS_INIT, __ATOMIC_RELEASE);
+#if !TT_64
+        __atomic_fetch_or((uint16_t *)(tt_teb64_of(cur->teb) + TEB64_SameTebFlags), (uint16_t)TEB_STF_RAN_PROCESS_INIT, __ATOMIC_RELEASE);
+#endif
+    }
     tt_actctx_thread_init();   /* the first thread */
     pthread_mutex_lock(&tt_loader_lock);
     /* Snapshot & pin module refs before invoking DllMain/TLS callbacks: tt_loader_lock is recursive,
@@ -8949,8 +8955,12 @@ void tt_process_attach_all(void)
             }
         }
     }
-    if (tt_peb)
+    if (tt_peb) {
         __atomic_fetch_and((uint32_t *)(tt_peb + PEB_CrossProcessFlags), ~PEB_CPF_INITIALIZING, __ATOMIC_ACQ_REL);
+#if !TT_64
+        tt_peb64_and_u32(PEB64_CrossProcessFlags, ~PEB_CPF_INITIALIZING);
+#endif
+    }
 }
 
 void tt_thread_attach_all(tt_thread *t, DWORD reason)
@@ -9024,10 +9034,15 @@ void tt_thread_attach_all(tt_thread *t, DWORD reason)
 void tt_loader_mark_shutdown(void)
 {
     if (!ldr_data) return;
-    __atomic_store_n(&ldr_data->ShutdownThreadId,
-                     (HANDLE)(uintptr_t)(tt_thread_has_teb() && tt_current() ? tt_current()->tid : (DWORD)syscall(SYS_gettid)),
-                     __ATOMIC_RELEASE);
+    DWORD tid = tt_thread_has_teb() && tt_current() ? tt_current()->tid : (DWORD)syscall(SYS_gettid);
+    __atomic_store_n(&ldr_data->ShutdownThreadId, (HANDLE)(uintptr_t)tid, __ATOMIC_RELEASE);
     __atomic_store_n(&ldr_data->ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
+#if !TT_64
+    if (ldr_global_mem *g = __atomic_load_n(&g_ldr_globals, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g->ldr64.ShutdownThreadId, (uint64_t)tid, __ATOMIC_RELEASE);
+        __atomic_store_n(&g->ldr64.ShutdownInProgress, (BOOLEAN)1, __ATOMIC_RELEASE);
+    }
+#endif
 }
 
 void tt_loader_process_detach(void)
@@ -9098,10 +9113,20 @@ tt_module *tt_load_exe(const char *unix_path)
     extern uint8_t *tt_peb64_shadow;
     if (tt_peb64_shadow) *(uint64_t *)(tt_peb64_shadow + 0x10) = (uint64_t)(uintptr_t)m->base;
 #endif
-    if (m->relocated) __atomic_fetch_or((uint8_t *)(tt_peb + PEB_BitField), PEB_BF_DYNAMICALLY_RELOCATED, __ATOMIC_RELEASE);
+    if (m->relocated) {
+        __atomic_fetch_or((uint8_t *)(tt_peb + PEB_BitField), PEB_BF_DYNAMICALLY_RELOCATED, __ATOMIC_RELEASE);
+#if !TT_64
+        tt_peb64_or_u8(PEB64_BitField, PEB_BF_DYNAMICALLY_RELOCATED);
+#endif
+    }
     const auto &oh = nt_headers(m->base)->OptionalHeader;
     const ULONG subsystem[3] = { oh.Subsystem, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion };
     memcpy(tt_peb + PEB_OSMajorVersion + 0x10, subsystem, sizeof subsystem);   /* ImageSubsystem, its major and minor version */
+#if !TT_64
+    tt_peb64_store_u32(PEB64_ImageSubsystem, subsystem[0]);
+    tt_peb64_store_u32(PEB64_ImageSubsystemMajorVersion, subsystem[1]);
+    tt_peb64_store_u32(PEB64_ImageSubsystemMinorVersion, subsystem[2]);
+#endif
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
     tt_crt_clock_start();   /* clock() counts from here */

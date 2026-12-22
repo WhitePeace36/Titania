@@ -3,6 +3,7 @@
  * NlsAnsiCodePage / NlsMbCodePageTag / NlsMbOemCodePageTag data exports.
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "fingerprint.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
@@ -421,9 +422,18 @@ void tt_nls_codepage_sync(void)
             *(void **)(tt_peb + PEB_AnsiCodePageData) = g_peb_nls_base;
             *(void **)(tt_peb + PEB_OemCodePageData) = g_peb_nls_base + 0x11000;
             *(void **)(tt_peb + PEB_UnicodeCaseTableData) = g_peb_nls_base + 0x22000;
+#if !TT_64
+            tt_peb64_store_ptr(PEB64_AnsiCodePageData, g_peb_nls_base);
+            tt_peb64_store_ptr(PEB64_OemCodePageData, g_peb_nls_base + 0x11000);
+            tt_peb64_store_ptr(PEB64_UnicodeCaseTableData, g_peb_nls_base + 0x22000);
+#endif
         }
         *(USHORT *)(tt_peb + PEB_ActiveCodePage) = (USHORT)tt_acp;
         *(USHORT *)(tt_peb + PEB_OemCodePage) = (USHORT)tt_oemcp;
+#if !TT_64
+        tt_peb64_store_u16(PEB64_ActiveCodePage, (USHORT)tt_acp);
+        tt_peb64_store_u16(PEB64_OemCodePage, (USHORT)tt_oemcp);
+#endif
     }
     pthread_mutex_unlock(&g_nls_lock);
 }

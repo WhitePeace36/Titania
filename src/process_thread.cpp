@@ -3,6 +3,7 @@
 #include "process_internal.h"
 #include "util/rwlock.h"
 #include "util/str_conv.h"
+#include "util/wow64_mirror.h"
 #include "proclist.h"
 #include "nt_hook_call.h"
 #include "nt_io.h"
@@ -1459,6 +1460,9 @@ static inline void mirror_teb_ideal_cpu(tt_thread *t, uint8_t cpu)
     if (teb) {
         PROCESSOR_NUMBER_ pn = { 0, cpu, 0 };
         tt_poke_copy(teb + TEB_IDEAL_PROC_OFF, &pn, sizeof pn);
+#if !TT_64
+        tt_poke_copy(tt_teb64_of(teb) + TEB64_CurrentIdealProcessor, &pn, sizeof pn);
+#endif
     }
 }
 static inline uint8_t read_teb_ideal_cpu(tt_thread *t)
