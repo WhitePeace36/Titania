@@ -3352,6 +3352,7 @@ run "test_p5a_wayland_hdr_vrr_dpi_1440 (Phase 5 Wave 5A: Pure-Wayland HDR/color-
   WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe &&
   echo "TEST_P5A_WAYLAND_HDR_VRR_DPI_1440 ALL OK"
 '
+run "test_p6e_bt_upnp_mdns_1440 (Phase 6E: Bluetooth BlueZ/WinRT BLE, mDNS wire/.local, UPnP/SSDP IGD SOAP & upnp.dll)" "TEST_P6E_BT_UPNP_MDNS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_p6e_bt_upnp_mdns_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

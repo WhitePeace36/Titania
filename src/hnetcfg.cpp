@@ -15,8 +15,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "util/random.h"
+#include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/random.h"
+#include "util/ssdp_upnp.h"
+#include "util/str_conv.h"
 #include <algorithm>
 #include <atomic>
 #include <memory>
@@ -3086,59 +3089,132 @@ struct StaticPortMappingData {
     OptStr description;
 };
 
+static StaticPortMappingData spm_from_upnp(const tt_upnp_port_mapping &m, const std::string &ext_ip)
+{
+    StaticPortMappingData d;
+    if (!ext_ip.empty()) { d.ext_ip.set = true; d.ext_ip.val = tt_utf8_to_u16(ext_ip); }
+    d.ext_port = m.ext_port;
+    d.int_port = m.int_port;
+    d.protocol.set = true; d.protocol.val = tt_utf8_to_u16(m.protocol);
+    d.int_client.set = true; d.int_client.val = tt_utf8_to_u16(m.int_client);
+    d.enabled = m.enabled;
+    d.description.set = true; d.description.val = tt_utf8_to_u16(m.description);
+    return d;
+}
+
 class StaticPortMapping final : public tt::Com<StaticPortMapping, IStaticPortMapping> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     StaticPortMappingData d_;
+    tt_upnp_igd igd_;
     HRESULT get_long(LONG *v, LONG StaticPortMappingData::*m)
     {
-        if (!v) return E_POINTER;
+        if (!tt_probe_write_obj(v)) return E_POINTER;
         *v = locked(lock_, [&] { return d_.*m; });
         return S_OK;
     }
+    HRESULT push_update(const StaticPortMappingData &snap)
+    {
+        if (!igd_.valid) return S_OK;
+        std::string proto = tt_u16_to_utf8(snap.protocol.val);
+        std::string client = tt_u16_to_utf8(snap.int_client.val);
+        std::string desc = tt_u16_to_utf8(snap.description.val);
+        return tt_upnp_igd_add_port_mapping(igd_, snap.ext_port, proto, snap.int_port, client, snap.enabled, desc)
+                   ? S_OK : E_FAIL;
+    }
 public:
-    explicit StaticPortMapping(const StaticPortMappingData &d) : d_(d) {}
+    explicit StaticPortMapping(const StaticPortMappingData &d, const tt_upnp_igd &igd = {}) : d_(d), igd_(igd) {}
     ~StaticPortMapping() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IStaticPortMapping }); }
     FW_DISPATCH_IMPL
 
-    HRESULT WINAPI get_ExternalIPAddress(BSTR *v) override { return locked(lock_, [&] { return d_.ext_ip; }).to_bstr(v); }
+    HRESULT WINAPI get_ExternalIPAddress(BSTR *v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        return locked(lock_, [&] { return d_.ext_ip; }).to_bstr(v);
+    }
     HRESULT WINAPI get_ExternalPort(LONG *v) override { return get_long(v, &StaticPortMappingData::ext_port); }
     HRESULT WINAPI get_InternalPort(LONG *v) override { return get_long(v, &StaticPortMappingData::int_port); }
-    HRESULT WINAPI get_Protocol(BSTR *v) override { return locked(lock_, [&] { return d_.protocol; }).to_bstr(v); }
-    HRESULT WINAPI get_InternalClient(BSTR *v) override { return locked(lock_, [&] { return d_.int_client; }).to_bstr(v); }
+    HRESULT WINAPI get_Protocol(BSTR *v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        return locked(lock_, [&] { return d_.protocol; }).to_bstr(v);
+    }
+    HRESULT WINAPI get_InternalClient(BSTR *v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        return locked(lock_, [&] { return d_.int_client; }).to_bstr(v);
+    }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override
     {
-        if (!v) return E_POINTER;
+        if (!tt_probe_write_obj(v)) return E_POINTER;
         *v = vbool(locked(lock_, [&] { return d_.enabled; }));
         return S_OK;
     }
-    HRESULT WINAPI get_Description(BSTR *v) override { return locked(lock_, [&] { return d_.description; }).to_bstr(v); }
+    HRESULT WINAPI get_Description(BSTR *v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        return locked(lock_, [&] { return d_.description; }).to_bstr(v);
+    }
     HRESULT WINAPI EditInternalClient(BSTR client) override
     {
-        if (!client || !*client) return E_INVALIDARG;
+        if (!client || !tt_mem_readable(client, sizeof(WCHAR)) || !*client) return E_INVALIDARG;
         OptStr s; s.assign_bstr(client);
-        tt::ScopedLock g(lock_); d_.int_client = std::move(s); return S_OK;
+        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_client = s; return tmp; });
+        HRESULT hr = push_update(snap);
+        if (hr >= 0) { tt::ScopedLock g(lock_); d_.int_client = std::move(s); }
+        return hr;
     }
-    HRESULT WINAPI Enable(VARIANT_BOOL enable) override { tt::ScopedLock g(lock_); d_.enabled = (enable != VARIANT_FALSE); return S_OK; }
-    HRESULT WINAPI EditDescription(BSTR desc) override { OptStr s; s.assign_bstr(desc); tt::ScopedLock g(lock_); d_.description = std::move(s); return S_OK; }
+    HRESULT WINAPI Enable(VARIANT_BOOL enable) override
+    {
+        bool en = (enable != VARIANT_FALSE);
+        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.enabled = en; return tmp; });
+        HRESULT hr = push_update(snap);
+        if (hr >= 0) { tt::ScopedLock g(lock_); d_.enabled = en; }
+        return hr;
+    }
+    HRESULT WINAPI EditDescription(BSTR desc) override
+    {
+        if (desc && !tt_mem_readable(desc, sizeof(WCHAR))) return E_INVALIDARG;
+        OptStr s; s.assign_bstr(desc);
+        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.description = s; return tmp; });
+        HRESULT hr = push_update(snap);
+        if (hr >= 0) { tt::ScopedLock g(lock_); d_.description = std::move(s); }
+        return hr;
+    }
     HRESULT WINAPI EditInternalPort(LONG port) override
     {
         if (port <= 0 || port > 65535) return E_INVALIDARG;
-        tt::ScopedLock g(lock_); d_.int_port = port; return S_OK;
+        StaticPortMappingData snap = locked(lock_, [&] { StaticPortMappingData tmp = d_; tmp.int_port = port; return tmp; });
+        HRESULT hr = push_update(snap);
+        if (hr >= 0) { tt::ScopedLock g(lock_); d_.int_port = port; }
+        return hr;
     }
 };
 
 class StaticPortMappingCollection final : public tt::Com<StaticPortMappingCollection, IStaticPortMappingCollection> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<StaticPortMappingData> entries_;
+    tt_upnp_igd igd_;
 
     static bool valid_proto(BSTR p)
     {
-        if (!p) return false;
+        if (!p || !tt_mem_readable(p, sizeof(WCHAR))) return false;
         std::u16string s = bstr_to_u16(p);
         return s == u"TCP" || s == u"UDP";
     }
+    std::vector<StaticPortMappingData> enumerate_live()
+    {
+        if (!igd_.valid) return locked(lock_, [&] { return entries_; });
+        std::vector<StaticPortMappingData> list;
+        for (uint32_t i = 0; i < 256; i++) {
+            tt_upnp_port_mapping m;
+            if (!tt_upnp_igd_get_generic_port_mapping(igd_, i, m)) break;
+            list.push_back(spm_from_upnp(m, igd_.external_ip));
+        }
+        return list;
+    }
 public:
+    explicit StaticPortMappingCollection(const tt_upnp_igd &igd = {}) : igd_(igd) {}
     ~StaticPortMappingCollection() { pthread_mutex_destroy(&lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3148,12 +3224,12 @@ public:
 
     HRESULT WINAPI get__NewEnum(IUnknown **value) override
     {
-        if (!value) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)value)) return E_POINTER;
         *value = nullptr;
-        std::vector<StaticPortMappingData> snap = locked(lock_, [&] { return entries_; });
+        std::vector<StaticPortMappingData> snap = enumerate_live();
         std::vector<IDispatch *> items;
         for (const auto &e : snap) {
-            auto *o = new (std::nothrow) StaticPortMapping(e);
+            auto *o = new (std::nothrow) StaticPortMapping(e, igd_);
             if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
             items.push_back(o);
         }
@@ -3163,30 +3239,40 @@ public:
     }
     HRESULT WINAPI get_Item(LONG port, BSTR protocol, IStaticPortMapping **mapping) override
     {
-        if (!mapping) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
         *mapping = nullptr;
         if (port < 0 || port > 65535 || !valid_proto(protocol)) return E_INVALIDARG;
         std::u16string proto = bstr_to_u16(protocol);
         StaticPortMappingData snap;
-        bool found = locked(lock_, [&] {
-            for (const auto &e : entries_)
-                if (e.ext_port == port && e.protocol.val == proto) { snap = e; return true; }
-            return false;
-        });
-        if (!found) return HR_FILE_NOT_FOUND;
-        *mapping = new (std::nothrow) StaticPortMapping(snap);
+        if (igd_.valid) {
+            tt_upnp_port_mapping m;
+            if (!tt_upnp_igd_get_specific_port_mapping(igd_, port, tt_u16_to_utf8(proto), m))
+                return HR_FILE_NOT_FOUND;
+            snap = spm_from_upnp(m, igd_.external_ip);
+        } else {
+            bool found = locked(lock_, [&] {
+                for (const auto &e : entries_)
+                    if (e.ext_port == port && e.protocol.val == proto) { snap = e; return true; }
+                return false;
+            });
+            if (!found) return HR_FILE_NOT_FOUND;
+        }
+        *mapping = new (std::nothrow) StaticPortMapping(snap, igd_);
         return *mapping ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_Count(LONG *value) override
     {
-        if (!value) return E_POINTER;
-        *value = locked(lock_, [&] { return (LONG)entries_.size(); });
+        if (!tt_probe_write_obj(value)) return E_POINTER;
+        *value = (LONG)enumerate_live().size();
         return S_OK;
     }
     HRESULT WINAPI Remove(LONG port, BSTR protocol) override
     {
         if (port < 0 || port > 65535 || !valid_proto(protocol)) return E_INVALIDARG;
         std::u16string proto = bstr_to_u16(protocol);
+        if (igd_.valid) {
+            return tt_upnp_igd_delete_port_mapping(igd_, port, tt_u16_to_utf8(proto)) ? S_OK : HR_FILE_NOT_FOUND;
+        }
         tt::ScopedLock g(lock_);
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->ext_port == port && it->protocol.val == proto) { entries_.erase(it); return S_OK; }
@@ -3196,20 +3282,30 @@ public:
     HRESULT WINAPI Add(LONG external, BSTR protocol, LONG internal, BSTR client,
                        VARIANT_BOOL enabled, BSTR description, IStaticPortMapping **mapping) override
     {
-        if (mapping) *mapping = nullptr;
-        if (!mapping) return E_POINTER;
-        if (external <= 0 || external > 65535 || internal <= 0 || internal > 65535 || !valid_proto(protocol) || !client || !*client)
+        if (!tt_probe_out_ptr((void **)mapping)) return E_POINTER;
+        *mapping = nullptr;
+        if (external <= 0 || external > 65535 || internal <= 0 || internal > 65535 || !valid_proto(protocol) ||
+            !client || !tt_mem_readable(client, sizeof(WCHAR)) || !*client)
             return E_INVALIDARG;
+        if (description && !tt_mem_readable(description, sizeof(WCHAR))) return E_INVALIDARG;
         StaticPortMappingData d;
+        if (igd_.valid && !igd_.external_ip.empty()) { d.ext_ip.set = true; d.ext_ip.val = tt_utf8_to_u16(igd_.external_ip); }
         d.ext_port = external;
         d.int_port = internal;
         d.protocol.assign_bstr(protocol);
         d.int_client.assign_bstr(client);
         d.enabled = (enabled != VARIANT_FALSE);
         d.description.assign_bstr(description);
-        auto *m = new (std::nothrow) StaticPortMapping(d);
+        if (igd_.valid) {
+            std::string proto_u8 = tt_u16_to_utf8(d.protocol.val);
+            std::string client_u8 = tt_u16_to_utf8(d.int_client.val);
+            std::string desc_u8 = tt_u16_to_utf8(d.description.val);
+            if (!tt_upnp_igd_add_port_mapping(igd_, external, proto_u8, internal, client_u8, d.enabled, desc_u8))
+                return E_FAIL;
+        }
+        auto *m = new (std::nothrow) StaticPortMapping(d, igd_);
         if (!m) return E_OUTOFMEMORY;
-        {
+        if (!igd_.valid) {
             tt::ScopedLock g(lock_);
             bool replaced = false;
             for (auto &e : entries_) {
@@ -3231,6 +3327,7 @@ class NATEventManager final : public tt::Com<NATEventManager, INATEventManager> 
 
     HRESULT replace(IUnknown *NATEventManager::*slot, IUnknown *unk)
     {
+        if (unk && !tt_probe_com_iface(unk, 3, true)) return E_INVALIDARG;
         if (unk) { tt::AppCall app; unk->AddRef(); }
         IUnknown *old;
         {
@@ -3256,35 +3353,53 @@ public:
 };
 
 class UPnPNAT final : public tt::Com<UPnPNAT, IUPnPNAT> {
-    IStaticPortMappingCollection *static_coll_ = nullptr;
-    IDynamicPortMappingCollection *dyn_coll_ = nullptr;
+    std::atomic<IStaticPortMappingCollection *> static_coll_{ nullptr };
+    std::atomic<IDynamicPortMappingCollection *> dyn_coll_{ nullptr };
 public:
     ~UPnPNAT()
     {
-        if (static_coll_) static_coll_->Release();
-        if (dyn_coll_) dyn_coll_->Release();
+        if (auto *p = static_coll_.load(std::memory_order_relaxed)) p->Release();
+        if (auto *p = dyn_coll_.load(std::memory_order_relaxed)) p->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_fw, &IID_IUPnPNAT }); }
     FW_DISPATCH_IMPL
 
-    /* Windows returns S_OK with *collection == NULL when no UPnP IGD router is present on the network */
+    /* Discovers a UPnP IGD gateway via SSDP M-SEARCH; returns S_OK with *collection == NULL when none is present. */
     HRESULT WINAPI get_StaticPortMappingCollection(IStaticPortMappingCollection **collection) override
     {
-        if (!collection) return E_POINTER;
-        if (static_coll_) static_coll_->AddRef();
-        *collection = static_coll_;
+        if (!tt_probe_out_ptr((void **)collection)) return E_POINTER;
+        *collection = nullptr;
+        if (IStaticPortMappingCollection *cur = static_coll_.load(std::memory_order_acquire)) {
+            cur->AddRef();
+            *collection = cur;
+            return S_OK;
+        }
+        tt_upnp_igd igd;
+        if (!tt_upnp_igd_discover(igd)) return S_OK;
+        IStaticPortMappingCollection *fresh = new (std::nothrow) StaticPortMappingCollection(igd);
+        if (!fresh) return E_OUTOFMEMORY;
+        IStaticPortMappingCollection *expected = nullptr;
+        if (!static_coll_.compare_exchange_strong(expected, fresh, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            fresh->Release();
+            expected->AddRef();
+            *collection = expected;
+            return S_OK;
+        }
+        fresh->AddRef();
+        *collection = fresh;
         return S_OK;
     }
     HRESULT WINAPI get_DynamicPortMappingCollection(IDynamicPortMappingCollection **collection) override
     {
-        if (!collection) return E_POINTER;
-        if (dyn_coll_) dyn_coll_->AddRef();
-        *collection = dyn_coll_;
+        if (!tt_probe_out_ptr((void **)collection)) return E_POINTER;
+        IDynamicPortMappingCollection *cur = dyn_coll_.load(std::memory_order_acquire);
+        if (cur) cur->AddRef();
+        *collection = cur;
         return S_OK;
     }
     HRESULT WINAPI get_NATEventManager(INATEventManager **manager) override
     {
-        if (!manager) return E_POINTER;
+        if (!tt_probe_out_ptr((void **)manager)) return E_POINTER;
         *manager = new (std::nothrow) NATEventManager();
         return *manager ? S_OK : E_OUTOFMEMORY;
     }

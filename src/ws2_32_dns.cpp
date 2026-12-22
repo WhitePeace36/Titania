@@ -3,9 +3,13 @@
 #include "iphlpapi_shared.h"
 #include "util/idn.h"
 #include "util/rwlock.h"
+#include <array>
 #include <limits>
 #include <new>
 #include <unordered_map>
+
+extern bool tt_mdns_resolve_local(const char *name, bool want_v4, bool want_v6,
+                                  std::vector<uint32_t> &v4_out, std::vector<std::array<uint8_t, 16>> &v6_out);
 
 /* ------------------------------------------------------------------ name resolution */
 
@@ -383,6 +387,43 @@ static int getaddrinfo_core(const char *node, const char *service, const ws_addr
     int r = host_getaddrinfo(node, service, &h, &res);
     if (__builtin_expect(tt_debug, 0)) trace_gai(node, service, r, res);
     if (r) {
+        if (node && !(h.ai_flags & AI_NUMERICHOST) && (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET || h.ai_family == AF_INET6)) {
+            std::vector<uint32_t> v4s;
+            std::vector<std::array<uint8_t, 16>> v6s;
+            bool w4 = (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET);
+            bool w6 = (h.ai_family == AF_UNSPEC || h.ai_family == AF_INET6);
+            if (tt_mdns_resolve_local(node, w4, w6, v4s, v6s)) {
+                uint16_t port_num = service ? (uint16_t)strtoul(service, nullptr, 10) : 0;
+                ws_addrinfo *head = nullptr, **tail = &head;
+                size_t cn = (h.ai_flags & AI_CANONNAME) ? strlen(node) + 1 : 0;
+                auto append_sa = [&](int fam, const void *sa, size_t salen) -> bool {
+                    size_t use_cn = head ? 0 : cn;
+                    uint8_t *blk = (uint8_t *)ai_alloc(sizeof(ws_addrinfo) + salen + use_cn + 8, AI_KIND_A);
+                    if (!blk) { tt_freeaddrinfo(head); return false; }
+                    ws_addrinfo *w = (ws_addrinfo *)blk;
+                    w->ai_flags = 0; w->ai_family = family_to_win(fam); w->ai_socktype = type; w->ai_protocol = proto;
+                    w->ai_addrlen = salen; w->ai_addr = blk + sizeof(ws_addrinfo);
+                    memcpy(w->ai_addr, sa, salen);
+                    ((uint16_t *)w->ai_addr)[0] = (uint16_t)family_to_win(fam);
+                    if (use_cn) { w->ai_canonname = (char *)blk + sizeof(ws_addrinfo) + salen; memcpy(w->ai_canonname, node, use_cn); }
+                    *tail = w; tail = &w->ai_next;
+                    return true;
+                };
+                for (uint32_t ip4 : v4s) {
+                    sockaddr_in sa4 = {}; sa4.sin_family = AF_INET; sa4.sin_port = htons(port_num); sa4.sin_addr.s_addr = ip4;
+                    if (!append_sa(AF_INET, &sa4, sizeof sa4)) return 8 /* WSA_NOT_ENOUGH_MEMORY */;
+                }
+                for (const auto &ip6 : v6s) {
+                    sockaddr_in6 sa6 = {}; sa6.sin6_family = AF_INET6; sa6.sin6_port = htons(port_num); memcpy(&sa6.sin6_addr, ip6.data(), 16);
+                    if (!append_sa(AF_INET6, &sa6, sizeof sa6)) return 8 /* WSA_NOT_ENOUGH_MEMORY */;
+                }
+                if (head) {
+                    *out = head;
+                    if (cache) dns_store(key, 0, *out, gen);
+                    return 0;
+                }
+            }
+        }
         if (cache && (r == EAI_NONAME || r == EAI_NODATA)) dns_store(key, eai_to_wsa(r), nullptr, gen);   /* the name has no address */
         return eai_to_wsa(r);
     }

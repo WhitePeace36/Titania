@@ -224,7 +224,7 @@ const char *const image_dlls[] = {
     "amstream", "devenum", "qcap", "qasf", "qdvd", "l3codecx.ax", "vidreszr", "wmp", "ksproxy.ax", "strmdll",
     "mcicda", "mciseq", "mciwave", "iccvid", "ir50_32", "iyuv_32", "msrle32", "msvidc32", "mciavi32", "mciqtz32",
     "dplay", "dplayx", "dpnet", "dpnaddr", "dpnlobby", "dpnhpast", "dpnhupnp", "dpvoice", "dpwsockx",
-    "xinput1_4", "xinput9_1_0", "xinputuap", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "winnsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
+    "xinput1_4", "xinput9_1_0", "xinputuap", "gamingtcui", "ws2_32", "wsock32", "mswsock", "iphlpapi", "nsi", "winnsi", "icmp", "sensapi", "qwave", "rasapi32", "tapi32", "wlanapi", "fwpuclnt", "hnetcfg", "upnp", "webservices", "windows.networking", "windows.networking.connectivity", "windows.networking.hostname", "netprofm",
     "winhttp", "wininet", "urlmon", "url", "hlink", "iertutil", "ieframe", "mshtml", "npmshtml", "scrrun", "bcp47langs", "websocket", "jsproxy", "hhctrl.ocx",
     "wshom.ocx", "vbscript", "jscript", "jscript9",
 #if !TT_64

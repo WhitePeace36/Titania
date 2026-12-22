@@ -17,6 +17,7 @@
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/file_url.h"
+#include "util/bluez_dbus.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/live_com.h"
@@ -8179,11 +8180,168 @@ public:
  *     - UsbDevice
  * ============================================================================ */
 
+TT_GUID(IID_IBluetoothAdapter_,                0x7974f04c, 0x5f7a, 0x4a34, 0x92,0x25, 0xa8,0x55,0xf8,0x4b,0x1a,0x8b);
+TT_GUID(IID_IBluetoothDevice_,                 0x2335b156, 0x90d2, 0x4a04, 0xae,0xf5, 0x0e,0x20,0xb9,0xe6,0xb7,0x07);
+TT_GUID(IID_IBluetoothLEDevice_,               0xb5ee2f7b, 0x4ad8, 0x4642, 0xac,0x48, 0x80,0xa0,0xb5,0x00,0xe8,0x87);
 TT_GUID(IID_IBluetoothAdapterStatics_,         0x8b02fb6a, 0xac4c, 0x4741, 0x86,0x61, 0x8e,0xab,0x7d,0x17,0xea,0x9f);
 TT_GUID(IID_IBluetoothDeviceStatics_,          0x0991df51, 0x57db, 0x4725, 0xbb,0xd7, 0x84,0xf6,0x43,0x27,0xec,0x2c);
 TT_GUID(IID_IBluetoothLEDeviceStatics_,        0xc8cf1a19, 0xf0b6, 0x4bf0, 0x86,0x89, 0x41,0x30,0x3d,0xe2,0xd9,0xf4);
 TT_GUID(IID_IBluetoothLEAdvWatcher_,           0xa6ac336f, 0xf3d3, 0x4297, 0x8d,0x6c, 0xc8,0x1e,0xa6,0x62,0x3f,0x40);
 TT_GUID(IID_IUsbDeviceStatics_,                0x066b85a2, 0x09b7, 0x4446, 0x85,0x02, 0x6f,0xe6,0xdc,0xaa,0x73,0x09);
+
+struct IBluetoothAdapter_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DeviceId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_BluetoothAddress(uint64_t *v) = 0;
+    virtual HRESULT WINAPI get_IsClassicSupported(uint8_t *v) = 0;
+    virtual HRESULT WINAPI get_IsLowEnergySupported(uint8_t *v) = 0;
+    virtual HRESULT WINAPI get_IsPeripheralRoleSupported(uint8_t *v) = 0;
+    virtual HRESULT WINAPI get_IsCentralRoleSupported(uint8_t *v) = 0;
+    virtual HRESULT WINAPI get_IsAdvertisementOffloadSupported(uint8_t *v) = 0;
+    virtual HRESULT WINAPI GetRadioAsync(IAsyncOperation_<tt::IInspectable *> **op) = 0;
+};
+
+class BluetoothAdapterImpl final : public IBluetoothAdapter_ {
+    LONG refs_ = 1;
+    tt_bt_adapter ad_;
+    WeakRefSourceTearOff weak_;
+    ~BluetoothAdapterImpl() { weak_.destroy(); }
+public:
+    explicit BluetoothAdapterImpl(const tt_bt_adapter &a) : ad_(a) { weak_.init(this, &refs_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothAdapter_) {
+            AddRef(); *ppv = static_cast<IBluetoothAdapter_ *>(this); return S_OK;
+        }
+        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothAdapter_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothAdapter", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_DeviceId(HSTRING *v) override { return make_hstring_ascii_out(ad_.path.c_str(), v); }
+    HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = ad_.address; return S_OK; }
+    HRESULT WINAPI get_IsClassicSupported(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_IsLowEnergySupported(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_IsPeripheralRoleSupported(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI get_IsCentralRoleSupported(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 1; return S_OK; }
+    HRESULT WINAPI get_IsAdvertisementOffloadSupported(uint8_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+    HRESULT WINAPI GetRadioAsync(IAsyncOperation_<tt::IInspectable *> **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_Radio, nullptr, S_OK, false);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+struct IBluetoothDevice_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DeviceId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_HostName(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_Name(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_ClassOfDevice(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_SdpRecords(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_RfcommServices(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_ConnectionStatus(int32_t *v) = 0;
+    virtual HRESULT WINAPI get_BluetoothAddress(uint64_t *v) = 0;
+    virtual HRESULT WINAPI add_NameChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_NameChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_SdpRecordsChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_SdpRecordsChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_ConnectionStatusChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_ConnectionStatusChanged(EventRegistrationToken t) = 0;
+};
+
+class BluetoothDeviceImpl final : public IBluetoothDevice_ {
+    LONG refs_ = 1;
+    tt_bt_device dev_;
+    WeakRefSourceTearOff weak_;
+    ~BluetoothDeviceImpl() { weak_.destroy(); }
+public:
+    explicit BluetoothDeviceImpl(const tt_bt_device &d) : dev_(d) { weak_.init(this, &refs_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothDevice_) {
+            AddRef(); *ppv = static_cast<IBluetoothDevice_ *>(this); return S_OK;
+        }
+        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothDevice_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothDevice", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_DeviceId(HSTRING *v) override { return make_hstring_ascii_out(dev_.path.c_str(), v); }
+    HRESULT WINAPI get_HostName(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string u = tt_utf8_to_u16(dev_.name); return make_hstring_out(u.c_str(), v); }
+    HRESULT WINAPI get_ClassOfDevice(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_SdpRecords(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_RfcommServices(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_ConnectionStatus(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.connected ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.address; return S_OK; }
+    HRESULT WINAPI add_NameChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_NameChanged(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_SdpRecordsChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_SdpRecordsChanged(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_ConnectionStatusChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_ConnectionStatusChanged(EventRegistrationToken) override { return S_OK; }
+};
+
+struct IBluetoothLEDevice_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DeviceId(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Name(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_GattServices(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_ConnectionStatus(int32_t *v) = 0;
+    virtual HRESULT WINAPI get_BluetoothAddress(uint64_t *v) = 0;
+    virtual HRESULT WINAPI GetGattService(GUID svc, tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI add_NameChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_NameChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_GattServicesChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_GattServicesChanged(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_ConnectionStatusChanged(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_ConnectionStatusChanged(EventRegistrationToken t) = 0;
+};
+
+class BluetoothLEDeviceImpl final : public IBluetoothLEDevice_ {
+    LONG refs_ = 1;
+    tt_bt_device dev_;
+    WeakRefSourceTearOff weak_;
+    ~BluetoothLEDeviceImpl() { weak_.destroy(); }
+public:
+    explicit BluetoothLEDeviceImpl(const tt_bt_device &d) : dev_(d) { weak_.init(this, &refs_); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IBluetoothLEDevice_) {
+            AddRef(); *ppv = static_cast<IBluetoothLEDevice_ *>(this); return S_OK;
+        }
+        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IBluetoothLEDevice_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Devices.Bluetooth.BluetoothLEDevice", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_DeviceId(HSTRING *v) override { return make_hstring_ascii_out(dev_.path.c_str(), v); }
+    HRESULT WINAPI get_Name(HSTRING *v) override { std::u16string u = tt_utf8_to_u16(dev_.name); return make_hstring_out(u.c_str(), v); }
+    HRESULT WINAPI get_GattServices(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return S_OK; }
+    HRESULT WINAPI get_ConnectionStatus(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.connected ? 1 : 0; return S_OK; }
+    HRESULT WINAPI get_BluetoothAddress(uint64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = dev_.address; return S_OK; }
+    HRESULT WINAPI GetGattService(GUID, tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; *v = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI add_NameChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_NameChanged(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_GattServicesChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_GattServicesChanged(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_ConnectionStatusChanged(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_ConnectionStatusChanged(EventRegistrationToken) override { return S_OK; }
+};
 
 struct IBluetoothAdapterStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI GetDeviceSelector(HSTRING *result) = 0;
@@ -8207,13 +8365,40 @@ class BluetoothAdapterFactory final : public tt::IActivationFactory {
                 u"System.Devices.InterfaceClassGuid:=\"{92383B0E-F90E-4AC9-8D44-8C2D0D0EBDA2}\" AND System.Devices.InterfaceEnabled:=System.StructuredQueryType.Boolean#True",
                 r);
         }
-        HRESULT WINAPI FromIdAsync(HSTRING, IAsyncOperation_<tt::IInspectable *> **op) override
+        HRESULT WINAPI FromIdAsync(HSTRING id, IAsyncOperation_<tt::IInspectable *> **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothAdapter, nullptr, S_OK, false);
+            std::u16string u16;
+            std::string want = (id && read_hstring_u16(id, u16)) ? tt_u16_to_utf8(u16) : std::string();
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (!want.empty() && tt_bluez_query_snapshot(snap)) {
+                for (const auto &a : snap.adapters) {
+                    char mac[18]; tt_bt_format_mac(a.address, mac);
+                    if (tt_ascii_ieq(a.path, want) || tt_ascii_ieq(mac, want)) {
+                        obj = new (std::nothrow) BluetoothAdapterImpl(a);
+                        break;
+                    }
+                }
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothAdapter, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
             return *op ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI GetDefaultAsync(IAsyncOperation_<tt::IInspectable *> **op) override { return FromIdAsync(nullptr, op); }
+        HRESULT WINAPI GetDefaultAsync(IAsyncOperation_<tt::IInspectable *> **op) override
+        {
+            if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (tt_bluez_query_snapshot(snap) && !snap.adapters.empty()) {
+                const tt_bt_adapter *pick = &snap.adapters[0];
+                for (const auto &a : snap.adapters) if (a.powered) { pick = &a; break; }
+                obj = new (std::nothrow) BluetoothAdapterImpl(*pick);
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothAdapter, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
     };
     S1 s1_;
 public:
@@ -8254,14 +8439,41 @@ class BluetoothDeviceFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI FromIdAsync(HSTRING, IAsyncOperation_<tt::IInspectable *> **op) override
+        HRESULT WINAPI FromIdAsync(HSTRING id, IAsyncOperation_<tt::IInspectable *> **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothDevice, nullptr, S_OK, false);
+            std::u16string u16;
+            std::string want = (id && read_hstring_u16(id, u16)) ? tt_u16_to_utf8(u16) : std::string();
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (!want.empty() && tt_bluez_query_snapshot(snap)) {
+                for (const auto &d : snap.devices) {
+                    char mac[18]; tt_bt_format_mac(d.address, mac);
+                    if (tt_ascii_ieq(d.path, want) || tt_ascii_ieq(mac, want)) {
+                        obj = new (std::nothrow) BluetoothDeviceImpl(d);
+                        break;
+                    }
+                }
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothDevice, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
             return *op ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI FromHostNameAsync(tt::IInspectable *, IAsyncOperation_<tt::IInspectable *> **op) override { return FromIdAsync(nullptr, op); }
-        HRESULT WINAPI FromBluetoothAddressAsync(uint64_t, IAsyncOperation_<tt::IInspectable *> **op) override { return FromIdAsync(nullptr, op); }
+        HRESULT WINAPI FromBluetoothAddressAsync(uint64_t addr, IAsyncOperation_<tt::IInspectable *> **op) override
+        {
+            if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (addr && tt_bluez_query_snapshot(snap)) {
+                for (const auto &d : snap.devices) {
+                    if (d.address == addr) { obj = new (std::nothrow) BluetoothDeviceImpl(d); break; }
+                }
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothDevice, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
         HRESULT WINAPI GetDeviceSelector(HSTRING *r) override { return make_hstring_out(u"System.Devices.Aep.ProtocolId:=\"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}\"", r); }
     };
     S1 s1_;
@@ -8302,13 +8514,40 @@ class BluetoothLEDeviceFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI FromIdAsync(HSTRING, IAsyncOperation_<tt::IInspectable *> **op) override
+        HRESULT WINAPI FromIdAsync(HSTRING id, IAsyncOperation_<tt::IInspectable *> **op) override
         {
             if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothLEDevice, nullptr, S_OK, false);
+            std::u16string u16;
+            std::string want = (id && read_hstring_u16(id, u16)) ? tt_u16_to_utf8(u16) : std::string();
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (!want.empty() && tt_bluez_query_snapshot(snap)) {
+                for (const auto &d : snap.devices) {
+                    char mac[18]; tt_bt_format_mac(d.address, mac);
+                    if (tt_ascii_ieq(d.path, want) || tt_ascii_ieq(mac, want)) {
+                        obj = new (std::nothrow) BluetoothLEDeviceImpl(d);
+                        break;
+                    }
+                }
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothLEDevice, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
             return *op ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI FromBluetoothAddressAsync(uint64_t, IAsyncOperation_<tt::IInspectable *> **op) override { return FromIdAsync(nullptr, op); }
+        HRESULT WINAPI FromBluetoothAddressAsync(uint64_t addr, IAsyncOperation_<tt::IInspectable *> **op) override
+        {
+            if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+            tt::IInspectable *obj = nullptr;
+            tt_bt_snapshot snap;
+            if (addr && tt_bluez_query_snapshot(snap)) {
+                for (const auto &d : snap.devices) {
+                    if (d.address == addr) { obj = new (std::nothrow) BluetoothLEDeviceImpl(d); break; }
+                }
+            }
+            *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_BluetoothLEDevice, obj, S_OK, obj != nullptr);
+            if (obj) obj->Release();
+            return *op ? S_OK : E_OUTOFMEMORY;
+        }
         HRESULT WINAPI GetDeviceSelector(HSTRING *r) override { return make_hstring_out(u"System.Devices.Aep.ProtocolId:=\"{bb7bb05e-5972-42b5-94fc-76eaa7084d49}\"", r); }
     };
     S1 s1_;

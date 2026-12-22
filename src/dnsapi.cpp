@@ -9,11 +9,13 @@
 #include "fingerprint.h"
 #include "iphlpapi_shared.h"
 #include "nls.h"
+#include "util/ascii.h"
 #include "util/idn.h"
 #include "util/poll_eintr.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include <arpa/inet.h>
+#include <array>
 #include <netinet/in.h>
 #include <resolv.h>
 #include <netdb.h>
@@ -251,13 +253,20 @@ int get_name(const wire &w, size_t off, std::string &out)
     out.clear();
     int used = -1;
     size_t p = off;
-    for (int hops = 0; hops < 128; hops++) {
+    size_t seen_ptrs[32];
+    int nptrs = 0;
+    for (int steps = 0; steps < 128; steps++) {
         if (p >= w.len) return -1;
         BYTE c = w.base[p];
         if ((c & 0xC0) == 0xC0) {
             if (p + 1 >= w.len) return -1;
             if (used < 0) used = (int)(p + 2 - off);
-            p = (size_t)(c & 0x3F) << 8 | w.base[p + 1];
+            size_t target = ((size_t)(c & 0x3F) << 8) | w.base[p + 1];
+            if (target >= w.len || target == p || nptrs >= 32) return -1;
+            for (int i = 0; i < nptrs; i++)
+                if (seen_ptrs[i] == target) return -1;
+            seen_ptrs[nptrs++] = p;
+            p = target;
             continue;
         }
         if (c & 0xC0) return -1;
@@ -408,6 +417,44 @@ DWORD rcode_error(int rc)
 }
 
 DWORD parse_answer(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out);
+bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool allow_wire,
+                             std::vector<DWORD> &v4_out, std::vector<std::array<BYTE, 16>> &v6_out);
+struct mdns_rr;
+void update_remote_cache_locked(const mdns_rr &rr, int64_t now);
+bool is_dot_local_name(const std::string &nm)
+{
+    if (nm.size() <= 6) return false;
+    return tt_ascii_ieq(std::string_view(nm).substr(nm.size() - 6), ".local");
+}
+uint16_t test_mdns_loopback_port()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    if (!h || h[0] != '1') return 0;
+    const char *ev = getenv("TITANIA_TEST_MDNS_PORT");
+    char v[32] = {};
+    if (ev && *ev) {
+        snprintf(v, sizeof v, "%s", ev);
+    } else if (tt_teb()) {
+        typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+        gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+        DWORD n = gev ? gev("TITANIA_TEST_MDNS_PORT", v, sizeof v) : 0;
+        if (!n || n >= sizeof v) return 0;
+    } else {
+        return 0;
+    }
+    long port = strtol(v, nullptr, 10);
+    return (port > 0 && port <= 65535) ? (uint16_t)port : 0;
+}
+bool has_test_dns_server()
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS");
+    if (!h || h[0] != '1') return false;
+    char v[64];
+    typedef DWORD (WINAPI *gev_t)(const char *, char *, DWORD);
+    gev_t gev = (gev_t)tt_builtin_lookup("kernel32", "GetEnvironmentVariableA");
+    DWORD n = gev ? gev("TITANIA_TEST_DNS_SERVER", v, sizeof v) : 0;
+    return n > 0 && n < sizeof v;
+}
 /* the test hook (TITANIA_TEST_HOOKS=1): the program's environment variable TITANIA_TEST_DNS_SERVER
  * ("a.b.c.d:port", a loopback responder of the test's own) replaces the host's name servers, so the tests
  * never send a query to a real resolver */
@@ -558,6 +605,34 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
             }
             *out = head;
             return 0;
+        }
+    }
+    if ((type == T_A_ || type == T_AAAA_) && is_dot_local_name(nm) &&
+        !(opts & 0x20u /* DNS_QUERY_NO_LOCAL_NAME */) &&
+        (!has_test_dns_server() || test_mdns_loopback_port() != 0)) {
+        std::vector<DWORD> v4s;
+        std::vector<std::array<BYTE, 16>> v6s;
+        bool allow_wire = !(opts & DNS_QUERY_NO_WIRE_QUERY_);
+        if (mdns_resolve_local_name(nm.c_str(), type == T_A_, type == T_AAAA_, allow_wire, v4s, v6s)) {
+            DNS_RECORD_ *head = nullptr, **tail = &head;
+            if (type == T_A_) {
+                for (DWORD ip : v4s) {
+                    DNS_RECORD_ *r = new_record(cs, nm, T_A_, 120u, 4, {}, 1u);
+                    if (!r) { free_list(head); return ERROR_NOT_ENOUGH_MEMORY; }
+                    r->dwReserved = 0;
+                    memcpy(&r->Data.A, &ip, 4);
+                    *tail = r; tail = &r->pNext;
+                }
+            } else {
+                for (const auto &ip6 : v6s) {
+                    DNS_RECORD_ *r = new_record(cs, nm, T_AAAA_, 120u, 16, {}, 1u);
+                    if (!r) { free_list(head); return ERROR_NOT_ENOUGH_MEMORY; }
+                    r->dwReserved = 0;
+                    memcpy(r->Data.AAAA, ip6.data(), 16);
+                    *tail = r; tail = &r->pNext;
+                }
+            }
+            if (head) { *out = head; return 0; }
         }
     }
     if (opts & DNS_QUERY_NO_WIRE_QUERY_) return 9701 /* DNS_ERROR_RECORD_DOES_NOT_EXIST: nothing cached */;
@@ -2687,10 +2762,11 @@ int open_mdns_sock4()
 #ifdef SO_REUSEPORT
     setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
 #endif
+    uint16_t test_port = test_mdns_loopback_port();
     sockaddr_in sa = {};
     sa.sin_family = AF_INET;
-    sa.sin_port = htons(5353);
-    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    sa.sin_port = htons(test_port ? test_port : 5353);
+    sa.sin_addr.s_addr = test_port ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY);
     if (bind(fd, (const sockaddr *)&sa, sizeof sa) < 0) {
         sa.sin_port = 0;
         if (bind(fd, (const sockaddr *)&sa, sizeof sa) < 0) {
@@ -2699,14 +2775,23 @@ int open_mdns_sock4()
             return -1;
         }
     }
+    if (test_port) return fd;
     unsigned char ttl = 255, loop = 1;
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
     setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
     ip_mreq mreq = {};
     inet_pton(AF_INET, "224.0.0.251", &mreq.imr_multiaddr);
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
-    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) < 0)
-        TT_TRACE("dnsapi: mDNS IPv4 multicast join unavailable errno=%d\n", errno);
+    if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) < 0) {
+        /* Fallback to loopback multicast interface when no non-loopback route exists (e.g. isolated netns). */
+        mreq.imr_interface.s_addr = htonl(INADDR_LOOPBACK);
+        if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof mreq) == 0) {
+            in_addr lo{}; lo.s_addr = htonl(INADDR_LOOPBACK);
+            setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &lo, sizeof lo);
+        } else {
+            TT_TRACE("dnsapi: mDNS IPv4 multicast join unavailable errno=%d\n", errno);
+        }
+    }
     return fd;
 }
 
@@ -2748,20 +2833,141 @@ void mdns_send_multicast(const std::vector<BYTE> &pkt)
     if (pkt.empty()) return;
     int s4 = __atomic_load_n(&sd_sock4, __ATOMIC_ACQUIRE);
     int s6 = __atomic_load_n(&sd_sock6, __ATOMIC_ACQUIRE);
+    uint16_t test_port = test_mdns_loopback_port();
     if (s4 >= 0) {
         sockaddr_in dst = {};
         dst.sin_family = AF_INET;
-        dst.sin_port = htons(5353);
-        inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
+        if (test_port) {
+            dst.sin_port = htons(test_port);
+            dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        } else {
+            dst.sin_port = htons(5353);
+            inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
+        }
         (void)sendto(s4, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
     }
-    if (s6 >= 0) {
+    if (!test_port && s6 >= 0) {
         sockaddr_in6 dst = {};
         dst.sin6_family = AF_INET6;
         dst.sin6_port = htons(5353);
         inet_pton(AF_INET6, "ff02::fb", &dst.sin6_addr);
         (void)sendto(s6, pkt.data(), pkt.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst);
     }
+}
+
+bool mdns_resolve_local_name(const char *name, bool want_v4, bool want_v6, bool allow_wire,
+                             std::vector<DWORD> &v4_out, std::vector<std::array<BYTE, 16>> &v6_out)
+{
+    v4_out.clear();
+    v6_out.clear();
+    if (!name || !*name) return false;
+    std::string norm;
+    if (!normalize_wire_name(name, norm, false)) return false;
+    std::string canon = canon_dns_name(norm);
+
+    auto add_v4 = [&](DWORD ip) {
+        for (DWORD x : v4_out) if (x == ip) return;
+        v4_out.push_back(ip);
+    };
+    auto add_v6 = [&](const BYTE b[16]) {
+        for (const auto &x : v6_out) if (memcmp(x.data(), b, 16) == 0) return;
+        std::array<BYTE, 16> a{};
+        memcpy(a.data(), b, 16);
+        v6_out.push_back(a);
+    };
+
+    /* 1. Local registered services and non-expired mDNS cache (zero network I/O). */
+    int64_t now = sd_now_ms();
+    {
+        tt::ScopedLock l(sd_lock);
+        for (const reg_service &svc : sd_reg_services) {
+            if (svc.canon_host != canon) continue;
+            if (want_v4 && svc.has_eff_ip4) add_v4(svc.eff_ip4);
+            if (want_v6 && svc.has_eff_ip6) add_v6(svc.eff_ip6);
+        }
+        for (const cached_rr &c : sd_remote_cache) {
+            if (c.expires_ms <= now || c.rr.canon_owner != canon) continue;
+            if (want_v4 && c.rr.type == T_A_) add_v4(c.rr.ip4);
+            if (want_v6 && c.rr.type == T_AAAA_) add_v6(c.rr.ip6);
+        }
+    }
+    if (!v4_out.empty() || !v6_out.empty()) return true;
+
+    /* 2. Local machine's own <hostname>.local address. */
+    std::string local_host = default_local_host();
+    if (canon == canon_dns_name(local_host)) {
+        bool ok4 = false, ok6 = false;
+        DWORD ip4 = 0;
+        BYTE ip6[16] = {};
+        default_local_addrs(0, ok4, ip4, ok6, ip6);
+        if (want_v4 && ok4) add_v4(ip4);
+        if (want_v6 && ok6) add_v6(ip6);
+        if (!v4_out.empty() || !v6_out.empty()) return true;
+    }
+
+    if (!allow_wire) return false;
+
+    /* 3. Bounded short non-blocking one-shot mDNS UDP query (0 delay if unreachable). */
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_UDP);
+    if (fd < 0) return false;
+    uint16_t test_port = test_mdns_loopback_port();
+    sockaddr_in dst = {};
+    dst.sin_family = AF_INET;
+    if (test_port) {
+        dst.sin_port = htons(test_port);
+        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else {
+        dst.sin_port = htons(5353);
+        inet_pton(AF_INET, "224.0.0.251", &dst.sin_addr);
+        unsigned char ttl = 255, loop = 1;
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+        setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+    }
+    bool sent = false;
+    auto send_q = [&](WORD qt) {
+        std::vector<BYTE> q = build_mdns_query_pkt(norm, qt);
+        if (q.size() >= 12) {
+            /* Request unicast response (QU bit) so ephemeral-port reply arrives directly on fd. */
+            q[q.size() - 2] |= 0x80u;
+            if (sendto(fd, q.data(), q.size(), MSG_DONTWAIT, (const sockaddr *)&dst, sizeof dst) > 0)
+                sent = true;
+        }
+    };
+    if (want_v4) send_q(T_A_);
+    if (want_v6) send_q(T_AAAA_);
+    if (!sent) {
+        close(fd);
+        return false;
+    }
+
+    int64_t deadline = sd_now_ms() + 150;
+    BYTE buf[4096];
+    while (v4_out.empty() && v6_out.empty()) {
+        int64_t rem = deadline - sd_now_ms();
+        if (rem <= 0) break;
+        pollfd pfd{ fd, POLLIN, 0 };
+        int pr = tt_poll_eintr(&pfd, 1, (int)rem);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+        for (int iter = 0; iter < 16; iter++) {
+            ssize_t n = recvfrom(fd, buf, sizeof buf, MSG_DONTWAIT, nullptr, nullptr);
+            if (n <= 0) break;
+            parsed_mdns_pkt pkt;
+            if (!parse_mdns_packet(buf, (size_t)n, pkt) || !pkt.is_response) continue;
+            int64_t rx_now = sd_now_ms();
+            for (const mdns_rr &rr : pkt.rrs) {
+                if (rr.canon_owner != canon || rr.ttl == 0) continue;
+                if (want_v4 && rr.type == T_A_) add_v4(rr.ip4);
+                if (want_v6 && rr.type == T_AAAA_) add_v6(rr.ip6);
+            }
+            if (!v4_out.empty() || !v6_out.empty()) {
+                tt::ScopedLock l(sd_lock);
+                for (const mdns_rr &rr : pkt.rrs)
+                    if (rr.canon_owner == canon) update_remote_cache_locked(rr, rx_now);
+            }
+        }
+    }
+    close(fd);
+    return !v4_out.empty() || !v6_out.empty();
 }
 
 /* ---- Per-operation serialized Windows callback workers ---- */
@@ -2799,9 +3005,9 @@ WINAPI DWORD browse_worker_thread(void *p)
             qr.QueryOptions = 0;
             qr.pQueryRecords = item.recs;
             qr.Reserved = nullptr;
-            cb2(ctx, &qr);
+            { tt::AppCall app; cb2(ctx, &qr); }
         } else {
-            cb1(item.status, ctx, item.recs);
+            { tt::AppCall app; cb1(item.status, ctx, item.recs); }
         }
         sd_in_cb_op = prev;
     }
@@ -2876,7 +3082,7 @@ WINAPI DWORD mdns_query_worker_thread(void *p)
         qr.QueryOptions = opts;
         qr.pQueryRecords = recs;
         qr.Reserved = nullptr;
-        cb(ctx, h, &qr);
+        { tt::AppCall app; cb(ctx, h, &qr); }
         sd_in_cb_op = prev;
     }
 }
@@ -2918,7 +3124,7 @@ struct resolve_delivery {
 WINAPI DWORD resolve_cb_thread(void *p)
 {
     resolve_delivery *d = (resolve_delivery *)p;
-    d->cb(d->status, d->ctx, d->inst);
+    { tt::AppCall app; d->cb(d->status, d->ctx, d->inst); }
     delete d;
     return 0;
 }
@@ -3495,7 +3701,7 @@ WINAPI DWORD reg_worker_thread(void *p)
         else if (rinst) tt_DnsServiceFreeInstance(rinst);
     }
 
-    cb(status, ctx, inst_copy);
+    { tt::AppCall app; cb(status, ctx, inst_copy); }
     return 0;
 }
 
@@ -3505,14 +3711,14 @@ WINAPI DWORD reg_cancel_cb_thread(void *p)
     dns_svc_register_cb cb = op->cb;
     void *ctx = op->ctx;
     { tt::ScopedLock l(sd_lock); sd_unref_reg_locked(op); }
-    cb(ERROR_CANCELLED_, ctx, nullptr);
+    { tt::AppCall app; cb(ERROR_CANCELLED_, ctx, nullptr); }
     return 0;
 }
 
 WINAPI DWORD dereg_worker_thread(void *p)
 {
     dereg_op *op = (dereg_op *)p;
-    op->cb(0, op->ctx, op->inst);
+    { tt::AppCall app; op->cb(0, op->ctx, op->inst); }
     delete op;
     return 0;
 }
@@ -3550,7 +3756,7 @@ WINAPI DWORD resolve_local_worker_thread(void *p)
     }
     if (won) {
         DNS_SERVICE_INSTANCE_ *inst = instance_from_service(arg->svc, arg->from_local);
-        cb(inst ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY, ctx, inst);
+        { tt::AppCall app; cb(inst ? 0u : (DWORD)ERROR_NOT_ENOUGH_MEMORY, ctx, inst); }
     }
     delete arg;
     return 0;
@@ -4041,7 +4247,7 @@ static WINAPI LONG tt_DnsServiceResolveCancel(DNS_SERVICE_CANCEL_ *pCancelHandle
         sd_unref_resolve_locked(op);
     }
     sd_wake_pump();
-    if (!d) cancel_cb(ERROR_CANCELLED_, cancel_ctx, nullptr);
+    if (!d) { tt::AppCall app; cancel_cb(ERROR_CANCELLED_, cancel_ctx, nullptr); }
     else if (!spawn(resolve_cb_thread, d)) resolve_cb_thread(d);
     return 0;
 }
@@ -7419,3 +7625,16 @@ TT_EXPORTS("dnsapi", dnsapi, TT_X(DnsValidateUtf8Byte), TT_X(DnsRecordBuild_UTF8
     TT_X(Socket_SetMulticastLoopBack), TT_X(Socket_SetTtl), TT_X(Socket_TcpListen), TT_X(ThreadPool_QueueWork),
     TT_X(Trace_Reset), TT_X(Update_ReplaceAddressRecordsW), TT_X(Util_IsIp6Running), TT_X(Util_IsRunningOnXboxOne),
     TT_X(WriteDnsNrptRulesToRegistry))
+
+bool tt_mdns_resolve_local(const char *name, bool want_v4, bool want_v6,
+                           std::vector<uint32_t> &v4_out, std::vector<std::array<uint8_t, 16>> &v6_out)
+{
+    if (!name || !*name) return false;
+    std::string nm(name);
+    if (nm.size() > 1 && nm.back() == '.') nm.pop_back();
+    if (!is_dot_local_name(nm)) return false;
+    std::vector<DWORD> d4;
+    bool ok = mdns_resolve_local_name(nm.c_str(), want_v4, want_v6, true, d4, v6_out);
+    v4_out.assign(d4.begin(), d4.end());
+    return ok;
+}

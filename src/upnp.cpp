@@ -1,0 +1,596 @@
+/*
+ * UPnP Control Point API (upnp.dll):
+ *   CLSID_UPnPDeviceFinder, IUPnPDeviceFinder, IUPnPDevices, IUPnPDevice,
+ *   IUPnPServices, IUPnPService backed by SSDP M-SEARCH + UPnP XML & SOAP.
+ */
+#include "titania.h"
+#include "com.h"
+#include "oleauto.h"
+#include "util/guest_probe.h"
+#include "util/oleaut_decl.h"
+#include "util/ssdp_upnp.h"
+#include "util/str_conv.h"
+#include <atomic>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#define CLASS_E_CLASSNOTAVAILABLE_ ((HRESULT)0x80040111)
+
+/* Non-anonymous namespace: IUPnPDeviceFinderCallback is called on guest COM objects (no GCC IPA devirtualization). */
+namespace tt_upnp {
+
+using tt::IUnknown;
+
+TT_GUID(CLSID_UPnPDeviceFinder_,      0xe2085f28, 0xfeb7, 0x404a, 0xb8, 0xe7, 0xe6, 0x59, 0xbd, 0xea, 0xaa, 0x02);
+TT_GUID(IID_IDispatch_,               0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IEnumVARIANT_,            0x00020404, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IUPnPDeviceFinder_,       0xadda3d55, 0x6f72, 0x4319, 0xbf, 0xf9, 0x18, 0x60, 0x0a, 0x53, 0x9b, 0x10);
+TT_GUID(IID_IUPnPDeviceFinderCallback_, 0x415a984a, 0x88b3, 0x49f3, 0x92, 0xaf, 0x05, 0x08, 0xbe, 0xdf, 0x0d, 0x6c);
+TT_GUID(IID_IUPnPDevices_,            0xfdbc0c73, 0xbda3, 0x4c66, 0xac, 0x4f, 0xf2, 0xd9, 0x6f, 0xda, 0xd6, 0x8c);
+TT_GUID(IID_IUPnPDevice_,             0x3d44d0d1, 0x98c9, 0x4889, 0xac, 0xd1, 0xf9, 0xd6, 0x74, 0xbf, 0x22, 0x21);
+TT_GUID(IID_IUPnPServices_,           0x3f8c8e9e, 0x9a7a, 0x4dc8, 0xbc, 0x41, 0xff, 0x31, 0xfa, 0x37, 0x49, 0x56);
+TT_GUID(IID_IUPnPService_,            0xa295019c, 0xdc65, 0x47dd, 0x90, 0xdc, 0x7f, 0xe9, 0x18, 0xa1, 0xab, 0x44);
+
+struct IDispatch_ : IUnknown {
+    virtual HRESULT WINAPI GetTypeInfoCount(UINT *pctinfo) = 0;
+    virtual HRESULT WINAPI GetTypeInfo(UINT iTInfo, LCID lcid, void **ppTInfo) = 0;
+    virtual HRESULT WINAPI GetIDsOfNames(const GUID &riid, WCHAR **rgszNames, UINT cNames, LCID lcid, DISPID *rgDispId) = 0;
+    virtual HRESULT WINAPI Invoke(DISPID dispIdMember, const GUID &riid, LCID lcid, WORD wFlags,
+                                  void *pDispParams, VARIANT *pVarResult, void *pExcepInfo, UINT *puArgErr) = 0;
+};
+
+struct IEnumVARIANT_ : IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) = 0;
+};
+
+struct IUPnPService_ : IDispatch_ {
+    virtual HRESULT WINAPI QueryStateVariable(BSTR bstrVariableName, VARIANT *pValue) = 0;
+    virtual HRESULT WINAPI InvokeAction(BSTR bstrActionName, VARIANT vInActionArgs, VARIANT *pvOutActionArgs, VARIANT *pvRetVal) = 0;
+    virtual HRESULT WINAPI get_ServiceTypeIdentifier(BSTR *pVal) = 0;
+    virtual HRESULT WINAPI AddCallback(IUnknown *pUnkCallback) = 0;
+    virtual HRESULT WINAPI get_Id(BSTR *pbstrId) = 0;
+    virtual HRESULT WINAPI get_LastTransportStatus(LONG *plValue) = 0;
+};
+
+struct IUPnPServices_ : IDispatch_ {
+    virtual HRESULT WINAPI get_Count(LONG *plCount) = 0;
+    virtual HRESULT WINAPI get__NewEnum(IUnknown **ppunk) = 0;
+    virtual HRESULT WINAPI get_Item(BSTR bstrServiceId, IUPnPService_ **ppService) = 0;
+};
+
+struct IUPnPDevices_;
+
+struct IUPnPDevice_ : IDispatch_ {
+    virtual HRESULT WINAPI get_IsRootDevice(VARIANT_BOOL *pvarb) = 0;
+    virtual HRESULT WINAPI get_RootDevice(IUPnPDevice_ **ppudRootDevice) = 0;
+    virtual HRESULT WINAPI get_ParentDevice(IUPnPDevice_ **ppudDeviceParent) = 0;
+    virtual HRESULT WINAPI get_HasChildren(VARIANT_BOOL *pvarb) = 0;
+    virtual HRESULT WINAPI get_Children(IUPnPDevices_ **ppudChildren) = 0;
+    virtual HRESULT WINAPI get_UniqueDeviceName(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_FriendlyName(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_Type(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_PresentationURL(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_ManufacturerName(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_ManufacturerURL(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_ModelName(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_ModelNumber(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_Description(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_ModelURL(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_UPC(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI get_SerialNumber(BSTR *pbstr) = 0;
+    virtual HRESULT WINAPI IconURL(BSTR bstrEncodingFormat, LONG lSizeX, LONG lSizeY, LONG lBitDepth, BSTR *pbstrIconURL) = 0;
+    virtual HRESULT WINAPI get_Services(IUPnPServices_ **ppusServices) = 0;
+};
+
+struct IUPnPDevices_ : IDispatch_ {
+    virtual HRESULT WINAPI get_Count(LONG *plCount) = 0;
+    virtual HRESULT WINAPI get__NewEnum(IUnknown **ppunk) = 0;
+    virtual HRESULT WINAPI get_Item(BSTR bstrUDN, IUPnPDevice_ **ppDevice) = 0;
+};
+
+struct IUPnPDeviceFinderCallback_ : IUnknown {
+    virtual HRESULT WINAPI DeviceAdded(LONG lFindData, IUPnPDevice_ *pDevice) = 0;
+    virtual HRESULT WINAPI DeviceRemoved(LONG lFindData, BSTR bstrUDN) = 0;
+    virtual HRESULT WINAPI SearchComplete(LONG lFindData) = 0;
+};
+
+struct IUPnPDeviceFinder_ : IDispatch_ {
+    virtual HRESULT WINAPI FindByType(BSTR bstrTypeURI, DWORD dwFlags, IUPnPDevices_ **pDevices) = 0;
+    virtual HRESULT WINAPI CreateAsyncFind(BSTR bstrTypeURI, DWORD dwFlags, IUnknown *punkDeviceFinderCallback, LONG *plFindData) = 0;
+    virtual HRESULT WINAPI StartAsyncFind(LONG lFindData) = 0;
+    virtual HRESULT WINAPI CancelAsyncFind(LONG lFindData) = 0;
+    virtual HRESULT WINAPI FindByUDN(BSTR bstrUDN, IUPnPDevice_ **pDevice) = 0;
+};
+
+#define UPNP_DISPATCH_IMPL \
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!tt_probe_write_obj(n)) return E_POINTER; *n = 0; return S_OK; } \
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, void **p) override { if (tt_probe_out_ptr(p)) *p = nullptr; return E_NOTIMPL; } \
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT c, LCID, DISPID *ids) override { \
+        if (ids && tt_probe_write(ids, (size_t)c * sizeof(DISPID))) for (UINT i = 0; i < c; i++) ids[i] = -1; \
+        return (HRESULT)0x80020006 /* DISP_E_UNKNOWNNAME */; \
+    } \
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, void *, VARIANT *, void *, UINT *) override { return (HRESULT)0x80020003 /* DISP_E_MEMBERNOTFOUND */; }
+
+static HRESULT bstr_out_u8(const std::string &s, BSTR *out)
+{
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    std::u16string u16 = tt_utf8_to_u16(s);
+    BSTR b = tt_SysAllocStringLen((const WCHAR *)u16.c_str(), (UINT)u16.size());
+    if (!b) return E_OUTOFMEMORY;
+    *out = b;
+    return S_OK;
+}
+
+static bool read_bstr_u8(BSTR b, std::string &out)
+{
+    out.clear();
+    if (!b) return true;
+    std::u16string u16;
+    if (!tt_probe_copy_wstr((const WCHAR *)b, u16, 2048)) return false;
+    out = tt_u16_to_utf8(u16);
+    return true;
+}
+
+class UpnpVariantEnum final : public tt::Com<UpnpVariantEnum, IEnumVARIANT_> {
+    std::vector<IDispatch_ *> items_;
+    size_t pos_ = 0;
+public:
+    explicit UpnpVariantEnum(std::vector<IDispatch_ *> items) : items_(std::move(items)) {}
+    ~UpnpVariantEnum() { for (auto *p : items_) p->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
+    HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *fetched) override
+    {
+        if (fetched) {
+            if (!tt_probe_write_obj(fetched)) return E_POINTER;
+            *fetched = 0;
+        }
+        if (celt > 0 && (!rgVar || !tt_probe_write(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+        ULONG n = 0;
+        while (n < celt && pos_ < items_.size()) {
+            tt_VariantInit(&rgVar[n]);
+            rgVar[n].vt = VT_DISPATCH;
+            rgVar[n].pdispVal = (IDispatch *)items_[pos_++];
+            items_[pos_ - 1]->AddRef();
+            n++;
+        }
+        if (fetched) *fetched = n;
+        return n == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        size_t rem = items_.size() - pos_;
+        if (celt > rem) { pos_ = items_.size(); return S_FALSE; }
+        pos_ += celt;
+        return S_OK;
+    }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override
+    {
+        if (!tt_probe_out_ptr((void **)ppEnum)) return E_POINTER;
+        std::vector<IDispatch_ *> copy;
+        copy.reserve(items_.size());
+        for (auto *p : items_) { p->AddRef(); copy.push_back(p); }
+        auto *e = new (std::nothrow) UpnpVariantEnum(std::move(copy));
+        if (!e) return E_OUTOFMEMORY;
+        e->pos_ = pos_;
+        *ppEnum = e;
+        return S_OK;
+    }
+};
+
+class UPnPServiceImpl final : public tt::Com<UPnPServiceImpl, IUPnPService_> {
+    tt_upnp_service_desc desc_;
+    std::atomic<LONG> last_status_{ 200 };
+public:
+    explicit UPnPServiceImpl(const tt_upnp_service_desc &d) : desc_(d) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPService_ }); }
+    UPNP_DISPATCH_IMPL
+
+    HRESULT WINAPI QueryStateVariable(BSTR var_name, VARIANT *val) override
+    {
+        if (!tt_probe_write_obj(val)) return E_POINTER;
+        tt_VariantInit(val);
+        std::string vname;
+        if (!var_name || !read_bstr_u8(var_name, vname) || !tt_ssdp_is_safe_token(vname, 128))
+            return E_INVALIDARG;
+        tt_upnp_url cu;
+        if (desc_.control_url.empty() || !tt_upnp_parse_http_url(desc_.control_url, cu)) return E_FAIL;
+        std::string args = "<u:varName>" + tt_upnp_xml_escape(vname) + "</u:varName>";
+        int status = 0;
+        std::string resp;
+        if (!tt_upnp_soap_action(cu, "urn:schemas-upnp-org:control-1-0", "QueryStateVariable", args, status, resp)) {
+            last_status_.store(0, std::memory_order_relaxed);
+            return E_FAIL;
+        }
+        last_status_.store(status, std::memory_order_relaxed);
+        if (status < 200 || status >= 300) return E_FAIL;
+        std::string ret;
+        if (tt_upnp_xml_find_tag(resp, "return", 0, ret)) {
+            BSTR b = nullptr;
+            if (bstr_out_u8(ret, &b) >= 0) { val->vt = VT_BSTR; val->bstrVal = b; }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI InvokeAction(BSTR action_name, VARIANT, VARIANT *out_args, VARIANT *ret_val) override
+    {
+        if (out_args && !tt_probe_write_obj(out_args)) return E_POINTER;
+        if (ret_val && !tt_probe_write_obj(ret_val)) return E_POINTER;
+        if (out_args) tt_VariantInit(out_args);
+        if (ret_val) tt_VariantInit(ret_val);
+        std::string act;
+        if (!action_name || !read_bstr_u8(action_name, act) || !tt_ssdp_is_safe_token(act, 128))
+            return E_INVALIDARG;
+        tt_upnp_url cu;
+        if (desc_.control_url.empty() || !tt_upnp_parse_http_url(desc_.control_url, cu)) return E_FAIL;
+        int status = 0;
+        std::string resp;
+        if (!tt_upnp_soap_action(cu, desc_.service_type, act, "", status, resp)) {
+            last_status_.store(0, std::memory_order_relaxed);
+            return E_FAIL;
+        }
+        last_status_.store(status, std::memory_order_relaxed);
+        return (status >= 200 && status < 300) ? S_OK : E_FAIL;
+    }
+    HRESULT WINAPI get_ServiceTypeIdentifier(BSTR *v) override { return bstr_out_u8(desc_.service_type, v); }
+    HRESULT WINAPI AddCallback(IUnknown *cb) override
+    {
+        if (!cb || !tt_probe_com_iface(cb, 3, true)) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI get_Id(BSTR *v) override { return bstr_out_u8(desc_.service_id, v); }
+    HRESULT WINAPI get_LastTransportStatus(LONG *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        *v = last_status_.load(std::memory_order_relaxed);
+        return S_OK;
+    }
+};
+
+class UPnPServicesImpl final : public tt::Com<UPnPServicesImpl, IUPnPServices_> {
+    std::vector<tt_upnp_service_desc> svcs_;
+public:
+    explicit UPnPServicesImpl(std::vector<tt_upnp_service_desc> svcs) : svcs_(std::move(svcs)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPServices_ }); }
+    UPNP_DISPATCH_IMPL
+
+    HRESULT WINAPI get_Count(LONG *c) override { if (!tt_probe_write_obj(c)) return E_POINTER; *c = (LONG)svcs_.size(); return S_OK; }
+    HRESULT WINAPI get__NewEnum(IUnknown **ppunk) override
+    {
+        if (!tt_probe_out_ptr((void **)ppunk)) return E_POINTER;
+        std::vector<IDispatch_ *> items;
+        for (const auto &s : svcs_) {
+            auto *o = new (std::nothrow) UPnPServiceImpl(s);
+            if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+            items.push_back(o);
+        }
+        *ppunk = new (std::nothrow) UpnpVariantEnum(std::move(items));
+        if (!*ppunk) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Item(BSTR id, IUPnPService_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        *out = nullptr;
+        std::string want;
+        if (!id || !read_bstr_u8(id, want) || want.empty()) return E_INVALIDARG;
+        for (const auto &s : svcs_) {
+            if (tt_ascii_ieq(s.service_id, want) || tt_ascii_ieq(s.service_type, want)) {
+                *out = new (std::nothrow) UPnPServiceImpl(s);
+                return *out ? S_OK : E_OUTOFMEMORY;
+            }
+        }
+        return E_INVALIDARG;
+    }
+};
+
+class UPnPDevicesImpl;
+
+class UPnPDeviceImpl final : public tt::Com<UPnPDeviceImpl, IUPnPDevice_> {
+    tt_upnp_device_desc desc_;
+public:
+    explicit UPnPDeviceImpl(const tt_upnp_device_desc &d) : desc_(d) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDevice_ }); }
+    UPNP_DISPATCH_IMPL
+
+    HRESULT WINAPI get_IsRootDevice(VARIANT_BOOL *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = VARIANT_TRUE; return S_OK; }
+    HRESULT WINAPI get_RootDevice(IUPnPDevice_ **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; AddRef(); *out = this; return S_OK; }
+    HRESULT WINAPI get_ParentDevice(IUPnPDevice_ **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; *out = nullptr; return S_OK; }
+    HRESULT WINAPI get_HasChildren(VARIANT_BOOL *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = VARIANT_FALSE; return S_OK; }
+    HRESULT WINAPI get_Children(IUPnPDevices_ **out) override;
+    HRESULT WINAPI get_UniqueDeviceName(BSTR *v) override { return bstr_out_u8(desc_.udn, v); }
+    HRESULT WINAPI get_FriendlyName(BSTR *v) override { return bstr_out_u8(desc_.friendly_name, v); }
+    HRESULT WINAPI get_Type(BSTR *v) override { return bstr_out_u8(desc_.device_type, v); }
+    HRESULT WINAPI get_PresentationURL(BSTR *v) override { return bstr_out_u8(desc_.presentation_url, v); }
+    HRESULT WINAPI get_ManufacturerName(BSTR *v) override { return bstr_out_u8(desc_.manufacturer, v); }
+    HRESULT WINAPI get_ManufacturerURL(BSTR *v) override { return bstr_out_u8(desc_.manufacturer_url, v); }
+    HRESULT WINAPI get_ModelName(BSTR *v) override { return bstr_out_u8(desc_.model_name, v); }
+    HRESULT WINAPI get_ModelNumber(BSTR *v) override { return bstr_out_u8(desc_.model_number, v); }
+    HRESULT WINAPI get_Description(BSTR *v) override { return bstr_out_u8(desc_.model_desc, v); }
+    HRESULT WINAPI get_ModelURL(BSTR *v) override { return bstr_out_u8(desc_.model_url, v); }
+    HRESULT WINAPI get_UPC(BSTR *v) override { return bstr_out_u8(desc_.upc, v); }
+    HRESULT WINAPI get_SerialNumber(BSTR *v) override { return bstr_out_u8(desc_.serial_number, v); }
+    HRESULT WINAPI IconURL(BSTR, LONG, LONG, LONG, BSTR *v) override { return bstr_out_u8("", v); }
+    HRESULT WINAPI get_Services(IUPnPServices_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        *out = new (std::nothrow) UPnPServicesImpl(desc_.services);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class UPnPDevicesImpl final : public tt::Com<UPnPDevicesImpl, IUPnPDevices_> {
+    std::vector<tt_upnp_device_desc> devs_;
+public:
+    explicit UPnPDevicesImpl(std::vector<tt_upnp_device_desc> devs) : devs_(std::move(devs)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDevices_ }); }
+    UPNP_DISPATCH_IMPL
+
+    HRESULT WINAPI get_Count(LONG *c) override { if (!tt_probe_write_obj(c)) return E_POINTER; *c = (LONG)devs_.size(); return S_OK; }
+    HRESULT WINAPI get__NewEnum(IUnknown **ppunk) override
+    {
+        if (!tt_probe_out_ptr((void **)ppunk)) return E_POINTER;
+        std::vector<IDispatch_ *> items;
+        for (const auto &d : devs_) {
+            auto *o = new (std::nothrow) UPnPDeviceImpl(d);
+            if (!o) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+            items.push_back(o);
+        }
+        *ppunk = new (std::nothrow) UpnpVariantEnum(std::move(items));
+        if (!*ppunk) { for (auto *p : items) p->Release(); return E_OUTOFMEMORY; }
+        return S_OK;
+    }
+    HRESULT WINAPI get_Item(BSTR udn, IUPnPDevice_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        *out = nullptr;
+        std::string want;
+        if (!udn || !read_bstr_u8(udn, want) || want.empty()) return E_INVALIDARG;
+        for (const auto &d : devs_) {
+            if (tt_ascii_ieq(d.udn, want)) {
+                *out = new (std::nothrow) UPnPDeviceImpl(d);
+                return *out ? S_OK : E_OUTOFMEMORY;
+            }
+        }
+        return E_INVALIDARG;
+    }
+};
+
+HRESULT WINAPI UPnPDeviceImpl::get_Children(IUPnPDevices_ **out)
+{
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    *out = new (std::nothrow) UPnPDevicesImpl({});
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+static std::vector<tt_upnp_device_desc> discover_devices_for_type(const std::string &type_uri)
+{
+    std::vector<tt_ssdp_hit> hits;
+    tt_ssdp_msearch({ type_uri }, 250, false, hits);
+    std::vector<tt_upnp_device_desc> devs;
+    for (const auto &h : hits) {
+        tt_upnp_device_desc d;
+        if (tt_upnp_fetch_device_desc(h.location, d)) {
+            if (d.udn.empty() && !h.usn.empty()) {
+                size_t sep = h.usn.find("::");
+                d.udn = (sep == std::string::npos) ? h.usn : h.usn.substr(0, sep);
+            }
+            if (d.device_type.empty()) d.device_type = h.st;
+            devs.push_back(std::move(d));
+        }
+    }
+    return devs;
+}
+
+class UPnPDeviceFinderImpl final : public tt::Com<UPnPDeviceFinderImpl, IUPnPDeviceFinder_> {
+    struct AsyncFindJob {
+        LONG id = 0;
+        std::string type_uri;
+        IUPnPDeviceFinderCallback_ *cb = nullptr;
+        std::atomic<bool> cancelled{ false };
+        bool started = false;
+        LONG refs = 1;
+        void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+        void release()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                if (cb) { tt::AppCall app; cb->Release(); }
+                delete this;
+            }
+        }
+    };
+
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    LONG next_id_ = 1;
+    std::unordered_map<LONG, AsyncFindJob *> jobs_;
+
+    static WINAPI DWORD async_find_worker(void *arg)
+    {
+        auto *job = (AsyncFindJob *)arg;
+        if (!job->cancelled.load(std::memory_order_acquire)) {
+            std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(job->type_uri);
+            for (const auto &d : devs) {
+                if (job->cancelled.load(std::memory_order_acquire)) break;
+                auto *dev = new (std::nothrow) UPnPDeviceImpl(d);
+                if (!dev) continue;
+                { tt::AppCall app; job->cb->DeviceAdded(job->id, dev); }
+                dev->Release();
+            }
+            if (!job->cancelled.load(std::memory_order_acquire)) {
+                tt::AppCall app;
+                job->cb->SearchComplete(job->id);
+            }
+        }
+        job->release();
+        return 0;
+    }
+
+public:
+    ~UPnPDeviceFinderImpl()
+    {
+        std::vector<AsyncFindJob *> to_drop;
+        {
+            tt::ScopedLock l(mu_);
+            for (auto &kv : jobs_) {
+                kv.second->cancelled.store(true, std::memory_order_release);
+                to_drop.push_back(kv.second);
+            }
+            jobs_.clear();
+        }
+        for (auto *j : to_drop) j->release();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDispatch_, &IID_IUPnPDeviceFinder_ }); }
+    UPNP_DISPATCH_IMPL
+
+    HRESULT WINAPI FindByType(BSTR bstrTypeURI, DWORD dwFlags, IUPnPDevices_ **pDevices) override
+    {
+        if (!tt_probe_out_ptr((void **)pDevices)) return E_POINTER;
+        *pDevices = nullptr;
+        if (dwFlags != 0) return E_INVALIDARG;
+        std::string uri;
+        if (!bstrTypeURI || !read_bstr_u8(bstrTypeURI, uri) || !tt_ssdp_is_safe_token(uri, 256))
+            return E_INVALIDARG;
+        std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(uri);
+        *pDevices = new (std::nothrow) UPnPDevicesImpl(std::move(devs));
+        return *pDevices ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT WINAPI CreateAsyncFind(BSTR bstrTypeURI, DWORD dwFlags, IUnknown *punkCb, LONG *plFindData) override
+    {
+        if (!tt_probe_write_obj(plFindData)) return E_POINTER;
+        *plFindData = 0;
+        if (dwFlags != 0) return E_INVALIDARG;
+        std::string uri;
+        if (!bstrTypeURI || !read_bstr_u8(bstrTypeURI, uri) || !tt_ssdp_is_safe_token(uri, 256))
+            return E_INVALIDARG;
+        if (!punkCb || !tt_probe_com_iface(punkCb, 3, true)) return E_INVALIDARG;
+
+        IUPnPDeviceFinderCallback_ *cb = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = punkCb->QueryInterface(IID_IUPnPDeviceFinderCallback_, (void **)&cb); }
+        if (hr < 0 || !cb) return E_NOINTERFACE;
+
+        auto *job = new (std::nothrow) AsyncFindJob;
+        if (!job) {
+            { tt::AppCall app; cb->Release(); }
+            return E_OUTOFMEMORY;
+        }
+        job->type_uri = std::move(uri);
+        job->cb = cb;
+        LONG id = 0;
+        {
+            tt::ScopedLock l(mu_);
+            id = next_id_++;
+            job->id = id;
+            jobs_[id] = job;
+        }
+        *plFindData = id;
+        return S_OK;
+    }
+
+    HRESULT WINAPI StartAsyncFind(LONG lFindData) override
+    {
+        AsyncFindJob *job = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            auto it = jobs_.find(lFindData);
+            if (it == jobs_.end() || it->second->started) return E_INVALIDARG;
+            job = it->second;
+            job->started = true;
+            job->addref();
+        }
+        using create_thr_t = HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+        using close_h_t = BOOL (WINAPI *)(HANDLE);
+        static create_thr_t ct = (create_thr_t)tt_builtin_lookup("kernel32", "CreateThread");
+        static close_h_t ch = (close_h_t)tt_builtin_lookup("kernel32", "CloseHandle");
+        HANDLE t = ct ? ct(nullptr, 0, async_find_worker, job, 0, nullptr) : nullptr;
+        if (!t) {
+            {
+                tt::ScopedLock l(mu_);
+                auto it = jobs_.find(lFindData);
+                if (it != jobs_.end() && it->second == job) job->started = false;
+            }
+            job->release();
+            return E_OUTOFMEMORY;
+        }
+        if (ch) ch(t);
+        return S_OK;
+    }
+
+    HRESULT WINAPI CancelAsyncFind(LONG lFindData) override
+    {
+        AsyncFindJob *job = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            auto it = jobs_.find(lFindData);
+            if (it == jobs_.end()) return E_INVALIDARG;
+            job = it->second;
+            jobs_.erase(it);
+            job->cancelled.store(true, std::memory_order_release);
+        }
+        job->release();
+        return S_OK;
+    }
+
+    HRESULT WINAPI FindByUDN(BSTR bstrUDN, IUPnPDevice_ **pDevice) override
+    {
+        if (!tt_probe_out_ptr((void **)pDevice)) return E_POINTER;
+        *pDevice = nullptr;
+        std::string udn;
+        if (!bstrUDN || !read_bstr_u8(bstrUDN, udn) || !tt_ssdp_is_safe_token(udn, 256))
+            return E_INVALIDARG;
+        std::vector<tt_upnp_device_desc> devs = discover_devices_for_type(udn);
+        for (const auto &d : devs) {
+            if (tt_ascii_ieq(d.udn, udn)) {
+                *pDevice = new (std::nothrow) UPnPDeviceImpl(d);
+                return *pDevice ? S_OK : E_OUTOFMEMORY;
+            }
+        }
+        return S_OK;
+    }
+};
+
+static HRESULT create_finder(const GUID &iid, void **out)
+{
+    auto *o = new (std::nothrow) UPnPDeviceFinderImpl();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
+
+} // namespace tt_upnp
+
+TT_COM_CLASS(UPnPDeviceFinder, tt_upnp::CLSID_UPnPDeviceFinder_, tt_upnp::create_finder)
+
+extern void tt_com_register_progid(const char *progid, const GUID *clsid);
+__attribute__((constructor)) static void upnp_progids(void)
+{
+    tt_com_register_progid("UPnP.UPnPDeviceFinder", &tt_upnp::CLSID_UPnPDeviceFinder_);
+    tt_com_register_progid("UPnP.UPnPDeviceFinder.1", &tt_upnp::CLSID_UPnPDeviceFinder_);
+}
+
+HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+static WINAPI HRESULT tt_upnp_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!tt_probe_out_ptr(out)) return E_POINTER;
+    *out = nullptr;
+    GUID c{}, i{};
+    if (!clsid || !iid || !tt_probe_read_guid(clsid, &c) || !tt_probe_read_guid(iid, &i))
+        return E_INVALIDARG;
+    if (!(c == tt_upnp::CLSID_UPnPDeviceFinder_)) return CLASS_E_CLASSNOTAVAILABLE_;
+    return tt_com_builtin_class_object(c, i, out);
+}
+static WINAPI HRESULT tt_upnp_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_upnp_DllRegisterServer(void) { return S_OK; }
+
+TT_EXPORTS("upnp", upnp_api,
+    { "DllGetClassObject",   (void *)tt_upnp_DllGetClassObject },
+    { "DllCanUnloadNow",     (void *)tt_upnp_DllCanUnloadNow },
+    { "DllRegisterServer",   (void *)tt_upnp_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_upnp_DllRegisterServer })

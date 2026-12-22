@@ -8511,3 +8511,11 @@ src/vulkan.cpp                 ^(test_p5a_wayland_hdr_vrr_dpi_1440|vkinfo|vkwsi)
 src/amd_gpu.cpp                ^(test_p5a_wayland_hdr_vrr_dpi_1440|amdlibs)\b
 src/winrt_classes_ext.cpp      ^test_p5a_wayland_hdr_vrr_dpi_1440\b
 tests/test_p5a_wayland_hdr_vrr_dpi_1440.c ^test_p5a_wayland_hdr_vrr_dpi_1440\b
+src/bluetooth_bth.cpp          ^(test_p6e_bt_upnp_mdns_1440|wine_impl_sec_bt_snmp_474|wave_1159_p2_netapi_twin_cm_bt|wave_1178_s97_netapi_bt_cm_twin|test_wave_bt_dplay_sapi_mf_1439)\b
+src/util/bluez_dbus.h          ^(test_p6e_bt_upnp_mdns_1440|wine_impl_sec_bt_snmp_474|winrt_classes_closure_488)\b
+src/util/ssdp_upnp.h           ^(test_p6e_bt_upnp_mdns_1440|qwave)\b
+src/hnetcfg.cpp                ^(test_p6e_bt_upnp_mdns_1440|qwave|wave_1203_w21_ui_com_tail)\b
+src/upnp.cpp                   ^test_p6e_bt_upnp_mdns_1440\b
+src/dnsapi.cpp                 ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|test_wave_be_iphlp_dns_1439|wave_1091_wine_conf_net_http_dns)\b
+src/ws2_32_dns.cpp             ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|wave_1102_sweep88_ws2_dns_afd|sockets)\b
+tests/test_p6e_bt_upnp_mdns_1440.c ^test_p6e_bt_upnp_mdns_1440\b
