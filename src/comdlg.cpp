@@ -417,6 +417,7 @@ struct MinShellView_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI GetItemObject(UINT uItem, const GUID &iid, void **ppv);
 };
 struct MinShellBrowser_cd final : public tt::IUnknown {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     HWND hwnd = nullptr;
     wstr status;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
@@ -429,16 +430,19 @@ struct MinShellBrowser_cd final : public tt::IUnknown {
     }
     ULONG WINAPI AddRef() override { return 2; }
     ULONG WINAPI Release() override { return 1; }
-    virtual HRESULT WINAPI GetWindow(HWND *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; *p = hwnd; return hwnd ? S_OK : E_FAIL; }
+    virtual HRESULT WINAPI GetWindow(HWND *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return E_POINTER; tt::ScopedLock l(mu); *p = hwnd; return hwnd ? S_OK : E_FAIL; }
     virtual HRESULT WINAPI ContextSensitiveHelp(BOOL) { return S_OK; }
     virtual HRESULT WINAPI InsertMenusSB(HANDLE, void *) { return E_NOTIMPL; }
     virtual HRESULT WINAPI SetMenuSB(HANDLE, HANDLE, HWND) { return E_NOTIMPL; }
     virtual HRESULT WINAPI RemoveMenusSB(HANDLE) { return E_NOTIMPL; }
     virtual HRESULT WINAPI SetStatusTextSB(const WCHAR *s) {
+        wstr tmp;
         if (s && tt_mem_readable(s, sizeof(WCHAR))) {
             size_t n = 0; while (n < 1024 && tt_mem_readable(s + n, sizeof(WCHAR)) && s[n]) n++;
-            status.assign(s, n);
-        } else status.clear();
+            tmp.assign(s, n);
+        }
+        tt::ScopedLock l(mu);
+        status = std::move(tmp);
         return S_OK;
     }
     virtual HRESULT WINAPI EnableModelessSB(BOOL) { return S_OK; }
@@ -466,6 +470,7 @@ struct MinShellBrowser_cd final : public tt::IUnknown {
 struct MinFolderView2_cd final : public tt::IUnknown {
     struct SortCol { GUID fmtid; DWORD pid; int direction; };
     LONG refs = 1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     wstr folder;
     UINT view_mode = 1;
     int icon_size = 32;
@@ -482,28 +487,43 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     bool scanned = false;
     std::vector<wstr> entries;
     explicit MinFolderView2_cd(wstr f) : folder(std::move(f)) {}
+    ~MinFolderView2_cd() { pthread_mutex_destroy(&mu); }
     void ensure_entries() {
-        if (scanned) return;
-        scanned = true;
-        if (folder.empty()) return;
-        wstr pat = folder;
-        if (pat.back() != '\\' && pat.back() != '/') pat.push_back('\\');
-        pat.push_back('*');
-        struct Wfd { DWORD attr; uint64_t ct, at, wt; DWORD szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd{};
-        auto fff = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
-        auto fnf = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "FindNextFileW");
-        auto fc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
-        if (!fff || !fnf || !fc) return;
-        HANDLE h = fff(pat.c_str(), &fd);
-        if (h == (HANDLE)(intptr_t)-1 || !h) return;
-        do {
-            if (fd.name[0] == '.' && (fd.name[1] == 0 || (fd.name[1] == '.' && fd.name[2] == 0))) continue;
-            wstr full = folder;
-            if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
-            full += fd.name;
-            entries.push_back(std::move(full));
-        } while (entries.size() < 4096 && fnf(h, &fd));
-        fc(h);
+        wstr dir;
+        {
+            tt::ScopedLock l(mu);
+            if (scanned) return;
+            dir = folder;
+        }
+        std::vector<wstr> found;
+        if (!dir.empty()) {
+            wstr pat = dir;
+            if (pat.back() != '\\' && pat.back() != '/') pat.push_back('\\');
+            pat.push_back('*');
+            struct Wfd { DWORD attr; DWORD ct[2], at[2], wt[2]; DWORD szh, szl, r0, r1; WCHAR name[260]; WCHAR alt[14]; } fd{};
+            static_assert(sizeof(Wfd) == 592 && offsetof(Wfd, name) == 44);
+            auto fff = (HANDLE (WINAPI *)(const WCHAR *, void *))tt_builtin_lookup("kernel32", "FindFirstFileW");
+            auto fnf = (BOOL (WINAPI *)(HANDLE, void *))tt_builtin_lookup("kernel32", "FindNextFileW");
+            auto fc = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "FindClose");
+            if (fff && fnf && fc) {
+                HANDLE h = fff(pat.c_str(), &fd);
+                if (h != (HANDLE)(intptr_t)-1 && h) {
+                    do {
+                        if (fd.name[0] == '.' && (fd.name[1] == 0 || (fd.name[1] == '.' && fd.name[2] == 0))) continue;
+                        wstr full = dir;
+                        if (full.back() != '\\' && full.back() != '/') full.push_back('\\');
+                        full += fd.name;
+                        found.push_back(std::move(full));
+                    } while (found.size() < 4096 && fnf(h, &fd));
+                    fc(h);
+                }
+            }
+        }
+        tt::ScopedLock l(mu);
+        if (!scanned) {
+            entries = std::move(found);
+            scanned = true;
+        }
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -518,29 +538,37 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     /* IFolderView */
-    virtual HRESULT WINAPI GetCurrentViewMode(UINT *m) { if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER; *m = view_mode; return S_OK; }
-    virtual HRESULT WINAPI SetCurrentViewMode(UINT m) { view_mode = m; return S_OK; }
+    virtual HRESULT WINAPI GetCurrentViewMode(UINT *m) { if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER; tt::ScopedLock l(mu); *m = view_mode; return S_OK; }
+    virtual HRESULT WINAPI SetCurrentViewMode(UINT m) { tt::ScopedLock l(mu); view_mode = m; return S_OK; }
     virtual HRESULT WINAPI GetFolder(const GUID &riid, void **ppv) {
         if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
         *ppv = nullptr;
         const GUID *g = tt_refiid_ptr(riid);
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
-        if (folder.empty()) return E_FAIL;
-        return ::tt_shell32_create_item_for_path(folder.c_str(), *g, ppv);
+        wstr f;
+        { tt::ScopedLock l(mu); f = folder; }
+        if (f.empty()) return E_FAIL;
+        return ::tt_shell32_create_item_for_path(f.c_str(), *g, ppv);
     }
     virtual HRESULT WINAPI Item(int idx, void **ppidl) {
         if (!ppidl || !tt_mem_writable(ppidl, sizeof *ppidl)) return E_POINTER;
         *ppidl = nullptr;
         ensure_entries();
-        if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
+        wstr path;
+        {
+            tt::ScopedLock l(mu);
+            if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
+            path = entries[(size_t)idx];
+        }
         auto ilc = (void *(WINAPI *)(const WCHAR *))tt_builtin_lookup("shell32", "ILCreateFromPathW");
         if (!ilc) return E_FAIL;
-        *ppidl = ilc(entries[(size_t)idx].c_str());
+        *ppidl = ilc(path.c_str());
         return *ppidl ? S_OK : E_OUTOFMEMORY;
     }
     virtual HRESULT WINAPI ItemCount(UINT flags, int *n) {
         if (!n || !tt_mem_writable(n, sizeof *n)) return E_POINTER;
         ensure_entries();
+        tt::ScopedLock l(mu);
         if ((flags & 0xF) == 1 /* SVGIO_SELECTION */) *n = (int)selected.size();
         else *n = (int)entries.size();
         return S_OK;
@@ -552,10 +580,13 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
         ensure_entries();
         std::vector<wstr> paths;
-        if ((flags & 0xF) == 1 /* SVGIO_SELECTION */) {
-            for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
-        } else {
-            paths = entries;
+        {
+            tt::ScopedLock l(mu);
+            if ((flags & 0xF) == 1 /* SVGIO_SELECTION */) {
+                for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
+            } else {
+                paths = entries;
+            }
         }
         auto *arr = (tt::IUnknown *)::tt_shell32_array_for_paths(paths);
         if (!arr) return E_OUTOFMEMORY;
@@ -563,8 +594,8 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         arr->Release();
         return hr;
     }
-    virtual HRESULT WINAPI GetSelectionMarkedItem(int *i) { if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER; *i = marked; return marked >= 0 ? S_OK : E_FAIL; }
-    virtual HRESULT WINAPI GetFocusedItem(int *i) { if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER; *i = focused; return focused >= 0 ? S_OK : E_FAIL; }
+    virtual HRESULT WINAPI GetSelectionMarkedItem(int *i) { if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER; tt::ScopedLock l(mu); *i = marked; return marked >= 0 ? S_OK : E_FAIL; }
+    virtual HRESULT WINAPI GetFocusedItem(int *i) { if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER; tt::ScopedLock l(mu); *i = focused; return focused >= 0 ? S_OK : E_FAIL; }
     virtual HRESULT WINAPI GetItemPosition(const void *pidl, void *ppt) {
         if (!pidl || !ppt || !tt_mem_writable(ppt, sizeof(LONG) * 2)) return E_INVALIDARG;
         LONG pt[2] = { 0, 0 };
@@ -573,7 +604,9 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     }
     virtual HRESULT WINAPI GetSpacing(void *ppt) {
         if (!ppt || !tt_mem_writable(ppt, sizeof(LONG) * 2)) return E_POINTER;
-        LONG pt[2] = { icon_size + 43, icon_size + 43 };
+        int isz;
+        { tt::ScopedLock l(mu); isz = icon_size; }
+        LONG pt[2] = { isz + 43, isz + 43 };
         memcpy(ppt, pt, sizeof pt);
         return S_OK;
     }
@@ -586,6 +619,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI GetAutoArrange() { return S_FALSE; }
     virtual HRESULT WINAPI SelectItem(int idx, DWORD flags) {
         ensure_entries();
+        tt::ScopedLock l(mu);
         if (flags & 0x00000004 /* SVSI_DESELECTOTHERS */) selected.clear();
         if (idx >= 0 && (size_t)idx < entries.size()) {
             if (flags & 0x00000001 /* SVSI_SELECT */) {
@@ -599,28 +633,33 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         return S_OK;
     }
     virtual HRESULT WINAPI SelectAndPositionItems(UINT cidl, const void **apidl, void *, DWORD flags) {
-        if (cidl && (!apidl || !tt_mem_readable(apidl, sizeof(void *) * cidl))) return E_INVALIDARG;
-        if (flags & 0x00000004 /* SVSI_DESELECTOTHERS */) selected.clear();
+        size_t bytes = 0;
+        if (cidl && (!apidl || !tt::checked_mul((size_t)cidl, sizeof(void *), &bytes) || !tt_mem_readable(apidl, bytes))) return E_INVALIDARG;
+        if (flags & 0x00000004 /* SVSI_DESELECTOTHERS */) { tt::ScopedLock l(mu); selected.clear(); }
         return S_OK;
     }
     /* IFolderView2 */
     virtual HRESULT WINAPI SetGroupBy(const void *key, BOOL asc) {
         if (!key || !tt_mem_readable(key, sizeof(GUID) + sizeof(DWORD))) return E_INVALIDARG;
-        memcpy(&group_fmtid, key, sizeof(GUID));
-        memcpy(&group_pid, (const char *)key + sizeof(GUID), sizeof(DWORD));
+        GUID g{}; DWORD pid = 0;
+        memcpy(&g, key, sizeof(GUID));
+        memcpy(&pid, (const char *)key + sizeof(GUID), sizeof(DWORD));
+        tt::ScopedLock l(mu);
+        group_fmtid = g;
+        group_pid = pid;
         group_asc = asc ? TRUE : FALSE;
         return S_OK;
     }
     virtual HRESULT WINAPI GetGroupBy(void *key, BOOL *asc) {
+        if (key && !tt_mem_writable(key, sizeof(GUID) + sizeof(DWORD))) return E_POINTER;
+        if (asc && !tt_mem_writable(asc, sizeof *asc)) return E_POINTER;
+        GUID g{}; DWORD pid = 0; BOOL ga = TRUE;
+        { tt::ScopedLock l(mu); g = group_fmtid; pid = group_pid; ga = group_asc; }
         if (key) {
-            if (!tt_mem_writable(key, sizeof(GUID) + sizeof(DWORD))) return E_POINTER;
-            memcpy(key, &group_fmtid, sizeof(GUID));
-            memcpy((char *)key + sizeof(GUID), &group_pid, sizeof(DWORD));
+            memcpy(key, &g, sizeof(GUID));
+            memcpy((char *)key + sizeof(GUID), &pid, sizeof(DWORD));
         }
-        if (asc) {
-            if (!tt_mem_writable(asc, sizeof *asc)) return E_POINTER;
-            *asc = group_asc;
-        }
+        if (asc) *asc = ga;
         return S_OK;
     }
     virtual HRESULT WINAPI SetViewProperty(const void *pidl, const void *propkey, const void *pv) {
@@ -635,25 +674,35 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     virtual HRESULT WINAPI SetTileViewProperties(const void *pidl, const WCHAR *) { return pidl ? S_OK : E_INVALIDARG; }
     virtual HRESULT WINAPI SetExtendedTileViewProperties(const void *pidl, const WCHAR *) { return pidl ? S_OK : E_INVALIDARG; }
     virtual HRESULT WINAPI SetText(int type, const WCHAR *text) {
+        bool has = false;
+        wstr tmp;
         if (text && tt_mem_readable(text, sizeof(WCHAR))) {
             size_t n = 0; while (n < 1024 && tt_mem_readable(text + n, sizeof(WCHAR)) && text[n]) n++;
-            texts[type] = wstr(text, n);
-        } else texts.erase(type);
+            tmp.assign(text, n);
+            has = true;
+        }
+        tt::ScopedLock l(mu);
+        if (has) texts[type] = std::move(tmp);
+        else texts.erase(type);
         return S_OK;
     }
-    virtual HRESULT WINAPI SetCurrentFolderFlags(DWORD mask, DWORD flags) { folder_flags = (folder_flags & ~mask) | (flags & mask); return S_OK; }
-    virtual HRESULT WINAPI GetCurrentFolderFlags(DWORD *f) { if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER; *f = folder_flags; return S_OK; }
-    virtual HRESULT WINAPI GetSortColumnCount(int *c) { if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER; *c = (int)sort_cols.size(); return S_OK; }
+    virtual HRESULT WINAPI SetCurrentFolderFlags(DWORD mask, DWORD flags) { tt::ScopedLock l(mu); folder_flags = (folder_flags & ~mask) | (flags & mask); return S_OK; }
+    virtual HRESULT WINAPI GetCurrentFolderFlags(DWORD *f) { if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER; tt::ScopedLock l(mu); *f = folder_flags; return S_OK; }
+    virtual HRESULT WINAPI GetSortColumnCount(int *c) { if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER; tt::ScopedLock l(mu); *c = (int)sort_cols.size(); return S_OK; }
     virtual HRESULT WINAPI SetSortColumns(const void *cols, int count) {
         if (count < 0 || count > 64) return E_INVALIDARG;
         if (count > 0 && (!cols || !tt_mem_readable(cols, sizeof(SortCol) * (size_t)count))) return E_INVALIDARG;
-        sort_cols.resize((size_t)count);
-        if (count > 0) memcpy(sort_cols.data(), cols, sizeof(SortCol) * (size_t)count);
+        std::vector<SortCol> tmp((size_t)count);
+        if (count > 0) memcpy(tmp.data(), cols, sizeof(SortCol) * (size_t)count);
+        tt::ScopedLock l(mu);
+        sort_cols = std::move(tmp);
         return S_OK;
     }
     virtual HRESULT WINAPI GetSortColumns(void *cols, int count) {
         if (count < 0) return E_INVALIDARG;
-        if (count > 0 && (!cols || !tt_mem_writable(cols, sizeof(SortCol) * (size_t)count))) return E_INVALIDARG;
+        size_t bytes = 0;
+        if (count > 0 && (!cols || !tt::checked_mul((size_t)count, sizeof(SortCol), &bytes) || !tt_mem_writable(cols, bytes))) return E_INVALIDARG;
+        tt::ScopedLock l(mu);
         int n = std::min<int>(count, (int)sort_cols.size());
         if (n > 0) memcpy(cols, sort_cols.data(), sizeof(SortCol) * (size_t)n);
         return S_OK;
@@ -664,12 +713,18 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         const GUID *g = tt_refiid_ptr(riid);
         if (!g || !tt_mem_readable(g, sizeof(GUID))) return E_INVALIDARG;
         ensure_entries();
-        if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
-        return ::tt_shell32_create_item_for_path(entries[(size_t)idx].c_str(), *g, ppv);
+        wstr path;
+        {
+            tt::ScopedLock l(mu);
+            if (idx < 0 || (size_t)idx >= entries.size()) return E_INVALIDARG;
+            path = entries[(size_t)idx];
+        }
+        return ::tt_shell32_create_item_for_path(path.c_str(), *g, ppv);
     }
     virtual HRESULT WINAPI GetVisibleItem(int start, BOOL prev, int *i) {
         if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER;
         ensure_entries();
+        tt::ScopedLock l(mu);
         int n = (int)entries.size();
         int next = prev ? (start - 1) : (start + 1);
         if (next >= 0 && next < n) { *i = next; return S_OK; }
@@ -677,6 +732,7 @@ struct MinFolderView2_cd final : public tt::IUnknown {
     }
     virtual HRESULT WINAPI GetSelectedItem(int start, int *i) {
         if (!i || !tt_mem_writable(i, sizeof *i)) return E_POINTER;
+        tt::ScopedLock l(mu);
         for (int idx : selected) if (idx > start) { *i = idx; return S_OK; }
         *i = -1; return E_FAIL;
     }
@@ -684,33 +740,38 @@ struct MinFolderView2_cd final : public tt::IUnknown {
         if (!array || !tt_mem_writable(array, sizeof *array)) return E_POINTER;
         *array = nullptr;
         ensure_entries();
-        if (!selected.empty()) {
-            std::vector<wstr> paths;
-            for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
-            *array = ::tt_shell32_array_for_paths(paths);
-            return *array ? S_OK : E_OUTOFMEMORY;
+        std::vector<wstr> paths;
+        {
+            tt::ScopedLock l(mu);
+            if (!selected.empty()) {
+                for (int idx : selected) if (idx >= 0 && (size_t)idx < entries.size()) paths.push_back(entries[(size_t)idx]);
+            } else if (none_implies_folder && !folder.empty()) {
+                paths.push_back(folder);
+            } else {
+                return E_FAIL;
+            }
         }
-        if (none_implies_folder && !folder.empty()) {
-            std::vector<wstr> one = { folder };
-            *array = ::tt_shell32_array_for_paths(one);
-            return *array ? S_OK : E_OUTOFMEMORY;
-        }
-        return E_FAIL;
+        *array = ::tt_shell32_array_for_paths(paths);
+        return *array ? S_OK : E_OUTOFMEMORY;
     }
     virtual HRESULT WINAPI GetSelectionState(const void *, DWORD *f) { if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER; *f = 0; return S_OK; }
-    virtual HRESULT WINAPI InvokeVerbOnSelection(const char *) { return selected.empty() ? S_FALSE : S_OK; }
+    virtual HRESULT WINAPI InvokeVerbOnSelection(const char *) { tt::ScopedLock l(mu); return selected.empty() ? S_FALSE : S_OK; }
     virtual HRESULT WINAPI SetViewModeAndIconSize(int mode, int size) {
+        tt::ScopedLock l(mu);
         if (mode >= 0) view_mode = (UINT)mode;
         if (size > 0) icon_size = size;
         return S_OK;
     }
     virtual HRESULT WINAPI GetViewModeAndIconSize(int *mode, int *size) {
-        if (mode) { if (!tt_mem_writable(mode, sizeof *mode)) return E_POINTER; *mode = (int)view_mode; }
-        if (size) { if (!tt_mem_writable(size, sizeof *size)) return E_POINTER; *size = icon_size; }
+        if (mode && !tt_mem_writable(mode, sizeof *mode)) return E_POINTER;
+        if (size && !tt_mem_writable(size, sizeof *size)) return E_POINTER;
+        tt::ScopedLock l(mu);
+        if (mode) *mode = (int)view_mode;
+        if (size) *size = icon_size;
         return S_OK;
     }
-    virtual HRESULT WINAPI SetGroupSubsetCount(UINT rows) { group_subset = rows; return S_OK; }
-    virtual HRESULT WINAPI GetGroupSubsetCount(UINT *rows) { if (!rows || !tt_mem_writable(rows, sizeof *rows)) return E_POINTER; *rows = group_subset; return S_OK; }
+    virtual HRESULT WINAPI SetGroupSubsetCount(UINT rows) { tt::ScopedLock l(mu); group_subset = rows; return S_OK; }
+    virtual HRESULT WINAPI GetGroupSubsetCount(UINT *rows) { if (!rows || !tt_mem_writable(rows, sizeof *rows)) return E_POINTER; tt::ScopedLock l(mu); *rows = group_subset; return S_OK; }
     virtual HRESULT WINAPI SetRedraw(BOOL) { return S_OK; }
     virtual HRESULT WINAPI IsMoveInSameFolder() { return S_FALSE; }
     virtual HRESULT WINAPI DoRename() { return S_FALSE; }

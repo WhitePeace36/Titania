@@ -2185,7 +2185,7 @@ public:
     }
     HRESULT WINAPI GetDataHere(FORMATETC_ *fmt, STGMEDIUM_ *med) override
     {
-        if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_readable(med, sizeof *med)) return E_INVALIDARG;
+        if (!fmt || !med || !tt_mem_readable(fmt, sizeof *fmt) || !tt_mem_writable(med, sizeof *med)) return E_INVALIDARG;
         if (med->tymed != 1 /* TYMED_HGLOBAL */) return DV_E_TYMED_;
         if (!med->u.hGlobal) return E_INVALIDARG;
         STGMEDIUM_ tmp = {};

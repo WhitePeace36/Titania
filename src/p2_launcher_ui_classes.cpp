@@ -7608,11 +7608,16 @@ class ActiveDesktopImpl final : public IActiveDesktop_ {
     static std::u16string read_comp_source(const uint8_t *blob, size_t sz)
     {
         if (sz < kSourceOff + 2) return {};
-        const char16_t *p = reinterpret_cast<const char16_t *>(blob + kSourceOff);
         size_t maxc = std::min<size_t>((sz - kSourceOff) / 2, 2084);
-        size_t len = 0;
-        while (len < maxc && p[len]) len++;
-        return std::u16string(p, len);
+        std::u16string out;
+        out.reserve(std::min<size_t>(maxc, 64));
+        for (size_t i = 0; i < maxc; ++i) {
+            char16_t ch = 0;
+            memcpy(&ch, blob + kSourceOff + i * 2, sizeof ch);
+            if (!ch) break;
+            out.push_back(ch);
+        }
+        return out;
     }
 public:
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
@@ -8990,7 +8995,8 @@ class ExplorerBrowserImpl final : public IExplorerBrowser_ {
             {
                 if (celt > 1 && !fetched) return E_INVALIDARG;
                 if (fetched) { if (!tt_probe_write_obj(fetched)) return E_POINTER; *fetched = 0; }
-                if (celt && (!rg || !tt_mem_writable(rg, sizeof(void *) * celt))) return E_POINTER;
+                size_t bytes = 0;
+                if (celt && (!rg || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rg, bytes))) return E_POINTER;
                 return celt == 0 ? S_OK : S_FALSE;
             }
             virtual HRESULT WINAPI Skip(ULONG celt) { return celt == 0 ? S_OK : S_FALSE; }
@@ -12755,7 +12761,10 @@ public:
     {
         if (!bName) return E_INVALIDARG;
         std::u16string nm;
-        if (!tt_read_guest_wstr(bName, nm) || nm.empty() || path_.empty() || path_[0] == u':') return E_INVALIDARG;
+        if (!tt_read_guest_wstr(bName, nm) || nm.empty() || path_.empty() || path_[0] == u':' ||
+            nm == u"." || nm.find(u"..") != std::u16string::npos ||
+            nm.find(u'\\') != std::u16string::npos || nm.find(u'/') != std::u16string::npos)
+            return E_INVALIDARG;
         std::u16string full = path_;
         if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
         full += nm;
@@ -12782,7 +12791,7 @@ public:
                 BSTR bs = nullptr;
                 HRESULT phr = E_FAIL;
                 if (guest_com_ok(fi, 12)) { tt::AppCall app; phr = fi->get_Path(&bs); }
-                { tt::AppCall app; fi->Release(); }
+                if (guest_com_ok(fi, 3)) { tt::AppCall app; fi->Release(); }
                 if (phr >= 0 && bs) {
                     tt_read_guest_wstr(bs, src);
                     tt_SysFreeString(bs);
@@ -12792,7 +12801,7 @@ public:
         if (src.empty()) return E_INVALIDARG;
         size_t sep = src.find_last_of(u"\\/");
         std::u16string fname = (sep == std::u16string::npos) ? src : src.substr(sep + 1);
-        if (fname.empty()) return E_INVALIDARG;
+        if (fname.empty() || fname == u"." || fname == u"..") return E_INVALIDARG;
         std::u16string dst = path_;
         if (dst.back() != u'\\' && dst.back() != u'/') dst.push_back(u'\\');
         dst += fname;

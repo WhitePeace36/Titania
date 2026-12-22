@@ -6794,7 +6794,7 @@ struct ReDataObject final : tt::Com<ReDataObject, tt_tom::IDataObject_> {
     }
     HRESULT WINAPI GetDataHere(tt_tom::FORMATETC_ *f, tt_tom::STGMEDIUM_ *m) override
     {
-        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_readable(m, sizeof(*m))) return E_INVALIDARG;
+        if (!f || !m || !tt_mem_readable(f, sizeof(*f)) || !tt_mem_writable(m, sizeof(*m))) return E_INVALIDARG;
         if (m->tymed != 1 /* TYMED_HGLOBAL */) return (HRESULT)0x80040069 /* DV_E_TYMED */;
         if (!m->h) return E_INVALIDARG;
         HRESULT hr = check_fmt(f);
@@ -6908,6 +6908,8 @@ HRESULT WINAPI ole_ImportDataObject(re_IRichEditOle *iface, void *lpdataobj, WOR
     tt::CtlRef<re> pin = tom_pin(e);
     auto *dobj = static_cast<tt_tom::IDataObject_ *>(lpdataobj);
     UINT cfr = rtf_format();
+    if (cf && cf != 13 && cf != 1 && (!cfr || cf != (WORD)cfr))
+        return (HRESULT)0x80040064 /* DV_E_FORMATETC */;
     WORD try_cf[3] = { cf ? cf : (WORD)cfr, cf ? (WORD)0 : (WORD)13, cf ? (WORD)0 : (WORD)1 };
     for (WORD fmt_id : try_cf) {
         if (!fmt_id) continue;

@@ -359,6 +359,42 @@ static MockHlinkFrameVtbl g_mhf_vtbl = { mhf_qi, mhf_ar, mhf_rel, mhf_sbc, mhf_g
 
 /* ================================================================== Test Sections */
 
+/* Hostile IDispatch returning bogus FolderItem* from QI (review finding #5) */
+typedef struct {
+    IDispatchVtbl *lpVtbl;
+    LONG refs;
+} HostileDisp;
+static HRESULT WINAPI hd_qi(IDispatch *s, REFIID riid, void **ppv) {
+    static const GUID kIID_FolderItem = { 0xfac32c80, 0xcbe4, 0x11ce, { 0x83,0x50,0x44,0x45,0x53,0x54,0x00,0x00 } };
+    if (IsEqualGUID(riid, &IID_IUnknown) || IsEqualGUID(riid, &IID_IDispatch)) {
+        InterlockedIncrement(&((HostileDisp *)s)->refs);
+        *ppv = s;
+        return S_OK;
+    }
+    if (IsEqualGUID(riid, &kIID_FolderItem)) {
+        *ppv = (void *)(uintptr_t)0x1234;
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG WINAPI hd_addref(IDispatch *s) { return (ULONG)InterlockedIncrement(&((HostileDisp *)s)->refs); }
+static ULONG WINAPI hd_release(IDispatch *s) { return (ULONG)InterlockedDecrement(&((HostileDisp *)s)->refs); }
+static HRESULT WINAPI hd_gtic(IDispatch *s, UINT *n) { (void)s; *n = 0; return S_OK; }
+static HRESULT WINAPI hd_gti(IDispatch *s, UINT i, LCID l, ITypeInfo **p) { (void)s; (void)i; (void)l; *p = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI hd_gidon(IDispatch *s, REFIID r, LPOLESTR *n, UINT c, LCID l, DISPID *d) { (void)s; (void)r; (void)n; (void)c; (void)l; (void)d; return E_NOTIMPL; }
+static HRESULT WINAPI hd_inv(IDispatch *s, DISPID d, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *a) { (void)s; (void)d; (void)r; (void)l; (void)f; (void)p; (void)res; (void)e; (void)a; return E_NOTIMPL; }
+static IDispatchVtbl g_hd_vtbl = { hd_qi, hd_addref, hd_release, hd_gtic, hd_gti, hd_gidon, hd_inv };
+
+typedef HRESULT (WINAPI *undo_fn_t)(void **, BOOL);
+static DWORD WINAPI undo_worker_proc(LPVOID arg) {
+    undo_fn_t undo = (undo_fn_t)arg;
+    IUnknown *um = NULL;
+    HRESULT hr = undo((void **)&um, TRUE);
+    if (hr == S_OK && um) IUnknown_Release(um);
+    return (hr == S_OK) ? 0 : 1;
+}
+
 static void test_launcher_ui(void)
 {
     /* 1a. ActiveDesktop CRUD */
@@ -482,6 +518,18 @@ static void test_launcher_ui(void)
             CHECK(GetFileAttributesW(copied) != INVALID_FILE_ATTRIBUTES &&
                   GetFileAttributesW(src_file) == INVALID_FILE_ATTRIBUTES, "MoveHere moved file");
             VariantClear(&vsrc);
+
+            /* Review findings #5 & #10: path traversal rejection & hostile FolderItem QI safety */
+            BSTR bbad1 = SysAllocString(L"..\\escape"), bbad2 = SysAllocString(L"a/b");
+            CHECK(Folder_NewFolder(fld, bbad1, vopt) == E_INVALIDARG, "Folder::NewFolder rejects ..\\");
+            CHECK(Folder_NewFolder(fld, bbad2, vopt) == E_INVALIDARG, "Folder::NewFolder rejects slash");
+            SysFreeString(bbad1); SysFreeString(bbad2);
+            VARIANT vtrav; VariantInit(&vtrav); vtrav.vt = VT_BSTR; vtrav.bstrVal = SysAllocString(L"C:\\foo\\..");
+            CHECK(Folder_CopyHere(fld, vtrav, vopt) == E_INVALIDARG, "Folder::CopyHere rejects ..");
+            VariantClear(&vtrav);
+            HostileDisp hd = { &g_hd_vtbl, 1 };
+            VARIANT vhd; VariantInit(&vhd); vhd.vt = VT_DISPATCH; vhd.pdispVal = (IDispatch *)&hd;
+            CHECK(Folder_CopyHere(fld, vhd, vopt) == E_INVALIDARG && hd.refs == 1, "Folder::CopyHere hostile QI safe");
 
             BSTR bsub = SysAllocString(L"sub1");
             FolderItem *fi = NULL;
@@ -655,6 +703,21 @@ static void test_web_script(void)
               "SC Invoke Eval(2+40) hr=0x%lx vt=%u", (unsigned long)hr, (unsigned)ev_res.vt);
         VariantClear(&ev_res);
 
+        /* Review findings #2 & #3: hostile huge cArgs in Invoke + QuickActivate struct probe */
+        VARIANT dummy_v; VariantInit(&dummy_v);
+        DISPPARAMS dp_huge = { &dummy_v, NULL, 100000, 0 };
+        CHECK(IDispatch_Invoke(sc, did_eval, &IID_NULL, 0, DISPATCH_METHOD, &dp_huge, NULL, NULL, NULL) == DISP_E_BADPARAMCOUNT,
+              "SC Invoke huge cArgs rejected");
+        IQuickActivate *qa = NULL;
+        if (IDispatch_QueryInterface(sc, &IID_IQuickActivate, (void **)&qa) == S_OK && qa) {
+            QACONTAINER qac; memset(&qac, 0, sizeof qac); qac.cbSize = sizeof qac;
+            QACONTROL qactl; memset(&qactl, 0, sizeof qactl); qactl.cbSize = sizeof qactl;
+            hr = IQuickActivate_QuickActivate(qa, &qac, &qactl);
+            CHECK(hr == S_OK && qactl.dwMiscStatus == 0x20591u && qactl.dwViewStatus == 1u,
+                  "SC QuickActivate hr=0x%lx misc=0x%lx", (unsigned long)hr, (unsigned long)qactl.dwMiscStatus);
+            IQuickActivate_Release(qa);
+        }
+
         IPersistStreamInit *psi = NULL;
         if (IDispatch_QueryInterface(sc, &IID_IPersistStreamInit, (void **)&psi) == S_OK && psi) {
             ULARGE_INTEGER sz = { .QuadPart = 99 };
@@ -730,10 +793,26 @@ static void test_web_script(void)
     CHECK(hr == S_OK && pdn, "MSITStore CoCreate hr=0x%lx", (unsigned long)hr);
     if (pdn) {
         IBindCtx *bc = NULL; CreateBindCtx(0, &bc);
+        /* Review findings #1 & #13: real file mtime parity (x64 padding fix) & Load clears stale path */
+        WCHAR tmpdir[MAX_PATH], chm_file[MAX_PATH], chm_url[MAX_PATH + 64];
+        GetTempPathW(MAX_PATH, tmpdir);
+        swprintf(chm_file, MAX_PATH, L"%stt_msit_1440_%lu.chm", tmpdir, (unsigned long)GetCurrentProcessId());
+        HANDLE hchm = CreateFileW(chm_file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        FILETIME ft_exp = { 0, 0 };
+        if (hchm != INVALID_HANDLE_VALUE) {
+            DWORD w = 0; WriteFile(hchm, "ITSF", 4, &w, NULL);
+            GetFileTime(hchm, NULL, NULL, &ft_exp);
+            CloseHandle(hchm);
+        }
+        swprintf(chm_url, MAX_PATH + 64, L"@MSITStore:%s::/a/index.html", chm_file);
         IMoniker *mk = NULL; ULONG eaten = 0;
-        hr = IParseDisplayName_ParseDisplayName(pdn, bc, (LPOLESTR)L"@MSITStore:C:\\doc.chm::/a/index.html", &eaten, &mk);
+        hr = IParseDisplayName_ParseDisplayName(pdn, bc, chm_url, &eaten, &mk);
         CHECK(hr == S_OK && mk, "MSITStore ParseDisplayName hr=0x%lx", (unsigned long)hr);
         if (mk) {
+            FILETIME ft_got = { 0, 0 };
+            hr = IMoniker_GetTimeOfLastChange(mk, bc, NULL, &ft_got);
+            CHECK(hr == S_OK && ft_got.dwLowDateTime == ft_exp.dwLowDateTime && ft_got.dwHighDateTime == ft_exp.dwHighDateTime,
+                  "MsitMoniker GetTimeOfLastChange mtime parity hr=0x%lx", (unsigned long)hr);
             ULARGE_INTEGER sz = { 0 };
             CHECK(IMoniker_GetSizeMax(mk, &sz) == S_OK && sz.QuadPart > 0, "MsitMoniker GetSizeMax");
             IStream *stm = NULL; CreateStreamOnHGlobal(NULL, TRUE, &stm);
@@ -760,8 +839,22 @@ static void test_web_script(void)
                 if (dn) CoTaskMemFree(dn);
                 IMoniker_Release(rel);
             }
+            /* Load malformed display name without '::' must clear stale chm_path_ */
+            IStream *bad_stm = NULL; CreateStreamOnHGlobal(NULL, TRUE, &bad_stm);
+            if (bad_stm) {
+                static const WCHAR kBad[] = L"not_a_chm";
+                ULONG chars = 9, wr = 0;
+                IStream_Write(bad_stm, &chars, sizeof chars, &wr);
+                IStream_Write(bad_stm, kBad, chars * 2, &wr);
+                LARGE_INTEGER z = { 0 }; IStream_Seek(bad_stm, z, STREAM_SEEK_SET, NULL);
+                CHECK(IMoniker_Load(mk, bad_stm) == S_OK, "MsitMoniker Load malformed");
+                FILETIME ft2 = { 0, 0 };
+                CHECK(IMoniker_GetTimeOfLastChange(mk, bc, NULL, &ft2) == MK_E_UNAVAILABLE, "MsitMoniker stale chm_path cleared");
+                IStream_Release(bad_stm);
+            }
             IMoniker_Release(mk);
         }
+        DeleteFileW(chm_file);
         if (bc) IBindCtx_Release(bc);
         IParseDisplayName_Release(pdn);
     }
@@ -894,6 +987,13 @@ static void test_shell_ext(void)
             int arr[4] = { 0 }; UINT cnt = 0;
             HRESULT hr = cat(&v, arr, 4, &cnt);
             CHECK(hr == S_OK && cnt == 3 && arr[0] == 1 && arr[1] == 5 && arr[2] == 9, "CPL_CategoryIdArrayFromVariant cnt=%u", cnt);
+            /* Review finding #6: 32-bit cMax*sizeof(int) overflow & huge-digit clamping */
+            int small_buf[1] = { 0 };
+            CHECK(cat(&v, small_buf, 0x40000001u, &cnt) == E_INVALIDARG, "CPL_CategoryIdArrayFromVariant overflow rejected");
+            VariantClear(&v);
+            v.vt = VT_BSTR; v.bstrVal = SysAllocString(L"999999999999999999999, -999999999999999999999");
+            CHECK(cat(&v, arr, 4, &cnt) == S_OK && cnt == 2 && arr[0] == INT_MAX && arr[1] == INT_MIN,
+                  "CPL_CategoryIdArrayFromVariant clamped (%d, %d)", arr[0], arr[1]);
             VariantClear(&v);
         }
         typedef HRESULT (WINAPI *undo_t)(void **, BOOL);
@@ -903,6 +1003,15 @@ static void test_shell_ext(void)
             HRESULT hr = undo((void **)&um, TRUE);
             CHECK(hr == S_OK && um, "SHGetThreadUndoManager hr=0x%lx", (unsigned long)hr);
             if (um) IUnknown_Release(um);
+            /* Review finding #9: thread-exit pthread_key destructor cleans up worker thread undo manager */
+            HANDLE hth = CreateThread(NULL, 0, undo_worker_proc, (LPVOID)undo, 0, NULL);
+            CHECK(hth != NULL, "SHGetThreadUndoManager worker thread");
+            if (hth) {
+                WaitForSingleObject(hth, 5000);
+                DWORD ec = 99; GetExitCodeThread(hth, &ec);
+                CHECK(ec == 0, "SHGetThreadUndoManager worker ec=%lu", (unsigned long)ec);
+                CloseHandle(hth);
+            }
         }
         typedef HRESULT (WINAPI *enum_t)(IUnknown *, void **);
         enum_t ect = (enum_t)GetProcAddress(h_s32, "SHELL32_EnumCommonTasks");
@@ -1015,6 +1124,19 @@ static void test_richedit_tom_ole(void)
             if (p) GlobalUnlock(sm.hGlobal);
             GlobalFree(sm.hGlobal);
 
+            /* Review finding #4: read-only STGMEDIUM must fail cleanly without host SIGSEGV */
+            STGMEDIUM *ro_sm = (STGMEDIUM *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (ro_sm) {
+                ro_sm->tymed = TYMED_HGLOBAL;
+                ro_sm->hGlobal = GlobalAlloc(GMEM_MOVEABLE, 2);
+                DWORD oldp = 0;
+                VirtualProtect(ro_sm, 4096, PAGE_READONLY, &oldp);
+                CHECK(IDataObject_GetDataHere(dobj, &fe, ro_sm) == E_INVALIDARG, "ReDataObject GetDataHere readonly STGMEDIUM");
+                VirtualProtect(ro_sm, 4096, PAGE_READWRITE, &oldp);
+                GlobalFree(ro_sm->hGlobal);
+                VirtualFree(ro_sm, 0, MEM_RELEASE);
+            }
+
             /* Import into a fresh RichEdit */
             HWND hw2 = CreateWindowW(L"RICHEDIT50W", L"", WS_CHILD | ES_MULTILINE, 0, 0, 200, 100, GetDesktopWindow(), NULL, NULL, NULL);
             if (!hw2) hw2 = CreateWindowW(L"RichEdit20W", L"", WS_CHILD | ES_MULTILINE, 0, 0, 200, 100, GetDesktopWindow(), NULL, NULL, NULL);
@@ -1022,6 +1144,9 @@ static void test_richedit_tom_ole(void)
                 IRichEditOle_t *reole2 = NULL;
                 SendMessageW(hw2, EM_GETOLEINTERFACE, 0, (LPARAM)&reole2);
                 if (reole2) {
+                    /* Review finding #11: unsupported explicit cf must return DV_E_FORMATETC */
+                    CHECK(reole2->lpVtbl->ImportDataObject(reole2, dobj, CF_BITMAP, NULL) == DV_E_FORMATETC,
+                          "RE ImportDataObject unsupported cf");
                     hr = reole2->lpVtbl->ImportDataObject(reole2, dobj, CF_UNICODETEXT, NULL);
                     CHECK(hr == S_OK, "RE ImportDataObject hr=0x%lx", (unsigned long)hr);
                     WCHAR b2[64] = { 0 };
@@ -1069,6 +1194,18 @@ static void test_ole32_and_urlmon(void)
             CHECK(pout && strcmp(pout, "olecache_ok") == 0, "OleCache::GetDataHere payload");
             if (pout) GlobalUnlock(sm_out.hGlobal);
             GlobalFree(sm_out.hGlobal);
+            /* Review finding #4: read-only STGMEDIUM in DataCache::GetDataHere */
+            STGMEDIUM *ro_sm = (STGMEDIUM *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (ro_sm) {
+                ro_sm->tymed = TYMED_HGLOBAL;
+                ro_sm->hGlobal = GlobalAlloc(GMEM_MOVEABLE, 2);
+                DWORD oldp = 0;
+                VirtualProtect(ro_sm, 4096, PAGE_READONLY, &oldp);
+                CHECK(IDataObject_GetDataHere(dobj, &fe, ro_sm) == E_INVALIDARG, "OleCache::GetDataHere readonly STGMEDIUM");
+                VirtualProtect(ro_sm, 4096, PAGE_READWRITE, &oldp);
+                GlobalFree(ro_sm->hGlobal);
+                VirtualFree(ro_sm, 0, MEM_RELEASE);
+            }
             IDataObject_Release(dobj);
         }
         IOleCache_Release(cache);

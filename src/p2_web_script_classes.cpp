@@ -29575,10 +29575,10 @@ class ScriptControlObj final : public IScriptControl_ {
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI QuickActivate(void *pQaContainer, void *pQaControl) override
         {
-            if (!pQaContainer || !pQaControl || !tt_mem_readable(pQaContainer, sizeof(ULONG) + sizeof(void *)) ||
-                !tt_mem_writable(pQaControl, sizeof(ULONG) * 6)) return E_INVALIDARG;
             struct QaContHead { ULONG cbSize; IUnknown *pClientSite; };
             struct QaCtrl { ULONG cbSize; DWORD dwMiscStatus, dwViewStatus, dwEventCookie, dwPropNotifyCookie, dwPointerActivationPolicy; };
+            if (!pQaContainer || !pQaControl || !tt_mem_readable(pQaContainer, sizeof(QaContHead)) ||
+                !tt_mem_writable(pQaControl, sizeof(QaCtrl))) return E_INVALIDARG;
             QaContHead ch{};
             memcpy(&ch, pQaContainer, sizeof ch);
             if (ch.pClientSite) p_->ole_to_.SetClientSite(ch.pClientSite);
@@ -29942,15 +29942,15 @@ public:
         if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
         bool is_put = (flags & DISPATCH_PROPERTYPUT_) != 0;
         auto get_arg0_u16 = [&](std::u16string &out) -> HRESULT {
-            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
+            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
-            return variant_to_u16(&p->rgvarg[p->cArgs - 1], &out);
+            return variant_to_u16(&p->rgvarg[0], &out);
         };
         auto get_arg0_i4 = [&](LONG &out) -> HRESULT {
-            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
+            if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS)) || p->cArgs != 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
                 return DISP_E_BADPARAMCOUNT_;
             VARIANT v;
-            if (FAILED(unwrap_byref_readonly(&p->rgvarg[p->cArgs - 1], &v))) return E_INVALIDARG;
+            if (FAILED(unwrap_byref_readonly(&p->rgvarg[0], &v))) return E_INVALIDARG;
             if (v.vt == VT_I4 || v.vt == VT_UI4) { out = v.lVal; return S_OK; }
             if (v.vt == VT_I2) { out = v.iVal; return S_OK; }
             if (v.vt == VT_BOOL) { out = v.boolVal ? -1 : 0; return S_OK; }
@@ -35169,8 +35169,21 @@ public:
             if (hr < 0 || got != chars * 2u) return E_FAIL;
         }
         disp_name_ = disp;
+        chm_path_.clear();
+        norm_obj_.clear();
         size_t after = 0;
-        if (its_skip_schema(disp, &after) >= 0) {
+        bool has_schema = (its_skip_schema(disp, &after) >= 0);
+        if (!has_schema && disp.size() >= 11) {
+            static const char kPfx[] = "@msitstore:";
+            bool m = true;
+            for (size_t i = 0; i < 11; i++) {
+                char16_t c = disp[i];
+                if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+                if (c != (char16_t)(unsigned char)kPfx[i]) { m = false; break; }
+            }
+            if (m) { after = 11; has_schema = true; }
+        }
+        if (has_schema) {
             size_t sep = disp.find(u"::", after);
             if (sep != std::u16string::npos) {
                 chm_path_ = disp.substr(after, sep - after);
@@ -35258,9 +35271,10 @@ public:
     {
         if (!pFileTime || !tt_mem_writable(pFileTime, 8)) return E_POINTER;
         auto gfae = lookup_fn<BOOL (WINAPI *)(const WCHAR *, int, void *)>("kernel32", "GetFileAttributesExW");
-        struct Win32FileAttrData { DWORD attr; uint64_t ct, at, wt; DWORD szh, szl; } fad{};
+        struct Win32FileAttrData { DWORD attr; DWORD ct[2], at[2], wt[2]; DWORD szh, szl; } fad{};
+        static_assert(sizeof(Win32FileAttrData) == 36 && offsetof(Win32FileAttrData, wt) == 20);
         if (gfae && !chm_path_.empty() && gfae(reinterpret_cast<const WCHAR *>(chm_path_.c_str()), 0, &fad)) {
-            memcpy(pFileTime, &fad.wt, 8);
+            memcpy(pFileTime, fad.wt, 8);
             return S_OK;
         }
         return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;

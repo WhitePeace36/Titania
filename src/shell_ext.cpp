@@ -6471,7 +6471,8 @@ struct EmptyShellEnum final : tt::IUnknown {
     {
         if (celt > 1 && !fetched) return E_INVALIDARG;
         if (fetched) { if (!tt_mem_writable(fetched, sizeof *fetched)) return E_POINTER; *fetched = 0; }
-        if (celt && (!rgelt || !tt_mem_writable(rgelt, sizeof(void *) * celt))) return E_POINTER;
+        size_t bytes = 0;
+        if (celt && (!rgelt || !tt::checked_mul((size_t)celt, sizeof(void *), &bytes) || !tt_mem_writable(rgelt, bytes))) return E_POINTER;
         return celt == 0 ? S_OK : S_FALSE;
     }
     virtual HRESULT WINAPI Skip(ULONG celt) { return celt == 0 ? S_OK : S_FALSE; }
@@ -6765,7 +6766,8 @@ static WINAPI HRESULT tt_SHELL32_CPL_CategoryIdArrayFromVariant(const void *pvar
     if (pcOut && !tt_mem_writable(pcOut, sizeof(UINT))) return E_POINTER;
     if (pcOut) *pcOut = 0;
     if (!pvar || !tt_mem_readable(pvar, TT_64 ? 24 : 16)) return E_INVALIDARG;
-    if (cMax && (!pArr || !tt_mem_writable(pArr, sizeof(int) * cMax))) return E_INVALIDARG;
+    size_t arr_bytes = 0;
+    if (cMax && (!pArr || !tt::checked_mul((size_t)cMax, sizeof(int), &arr_bytes) || !tt_mem_writable(pArr, arr_bytes))) return E_INVALIDARG;
     USHORT vt = 0;
     memcpy(&vt, pvar, sizeof vt);
     UINT count = 0;
@@ -6782,13 +6784,22 @@ static WINAPI HRESULT tt_SHELL32_CPL_CategoryIdArrayFromVariant(const void *pvar
             while (count < cMax && i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i]) {
                 while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && (s[i] == ' ' || s[i] == ',' || s[i] == ';')) i++;
                 if (i >= 1024 || !tt_mem_readable(s + i, sizeof(WCHAR)) || !s[i]) break;
-                int sign = 1, v = 0; bool any = false;
-                if (s[i] == '-') { sign = -1; i++; }
+                bool neg = false, any = false;
+                uint64_t uv = 0;
+                if (s[i] == '-') { neg = true; i++; }
                 while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] >= '0' && s[i] <= '9') {
-                    v = v * 10 + (s[i] - '0'); any = true; i++;
+                    uint64_t lim = neg ? 2147483648ull : 2147483647ull;
+                    uint64_t d = (uint64_t)(s[i] - '0');
+                    uv = (uv > (lim - d) / 10ull) ? lim : (uv * 10ull + d);
+                    any = true;
+                    i++;
                 }
-                if (any) pArr[count++] = sign * v;
-                else { while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] && s[i] != ',' && s[i] != ';') i++; }
+                if (any) {
+                    int out_v = neg ? (uv >= 2147483648ull ? INT32_MIN : -(int)uv) : (int)uv;
+                    pArr[count++] = out_v;
+                } else {
+                    while (i < 1024 && tt_mem_readable(s + i, sizeof(WCHAR)) && s[i] && s[i] != ',' && s[i] != ';') i++;
+                }
             }
         }
     }
@@ -6918,18 +6929,28 @@ static WINAPI HRESULT tt_SHELL32_SHCreateLocalServer(const GUID *clsid, DWORD, c
     auto cci = (HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **))tt_builtin_lookup("ole32", "CoCreateInstance");
     return cci ? cci(clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, riid, ppv) : E_FAIL;
 }
+static pthread_key_t g_undo_tls_key;
+static pthread_once_t g_undo_tls_once = PTHREAD_ONCE_INIT;
+static void undo_tls_dtor(void *p) { if (p) static_cast<shell_ext_com::ThreadUndoManager *>(p)->Release(); }
+static void undo_tls_init(void) { pthread_key_create(&g_undo_tls_key, undo_tls_dtor); }
+
 static WINAPI HRESULT tt_SHELL32_SHGetThreadUndoManager(void **ppv, BOOL fCreate)
 {
     if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
     *ppv = nullptr;
-    static __thread shell_ext_com::ThreadUndoManager *tls_undo = nullptr;
-    if (!tls_undo) {
+    pthread_once(&g_undo_tls_once, undo_tls_init);
+    auto *um = static_cast<shell_ext_com::ThreadUndoManager *>(pthread_getspecific(g_undo_tls_key));
+    if (!um) {
         if (!fCreate) return E_FAIL;
-        tls_undo = new (std::nothrow) shell_ext_com::ThreadUndoManager();
-        if (!tls_undo) return E_OUTOFMEMORY;
+        um = new (std::nothrow) shell_ext_com::ThreadUndoManager();
+        if (!um) return E_OUTOFMEMORY;
+        if (pthread_setspecific(g_undo_tls_key, um) != 0) {
+            um->Release();
+            return E_OUTOFMEMORY;
+        }
     }
-    tls_undo->AddRef();
-    *ppv = tls_undo;
+    um->AddRef();
+    *ppv = um;
     return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_SHUICommandFromGUID(const GUID *guid, const GUID *riid, void **ppv)
