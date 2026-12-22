@@ -105,6 +105,14 @@ struct IDispatcherQueueShutdownStartingEventArgs_CM : IInspectable {
     virtual HRESULT WINAPI GetDeferral(IInspectable **result) = 0;
 };
 
+struct IDeferral_CM : IInspectable {
+    virtual HRESULT WINAPI Complete() = 0;
+};
+
+struct IClosable_CM : IInspectable {
+    virtual HRESULT WINAPI Close() = 0;
+};
+
 }   /* namespace tt_cm */
 
 using namespace tt_cm;
@@ -120,6 +128,8 @@ TT_GUID(IID_IDispatcherQueueTimer_CM, 0x5FEABB1D, 0xA31C, 0x4727, 0xB1, 0xAC, 0x
 TT_GUID(IID_IDispatcherQueueStatics_CM, 0xA96D83D7, 0x9371, 0x4517, 0x92, 0x45, 0xD0, 0x82, 0x4A, 0xC1, 0x2C, 0x74);
 TT_GUID(IID_IDispatcherQueueControllerStatics_CM, 0x0A6C98E0, 0x5198, 0x49A2, 0xA3, 0x13, 0x3F, 0x70, 0xD1, 0xF1, 0x3C, 0x27);
 TT_GUID(IID_IDispatcherQueueShutdownStartingEventArgs_CM, 0xC4724C4C, 0xFF97, 0x40C0, 0xA2, 0x26, 0xCC, 0x0A, 0xAA, 0x54, 0x5E, 0x89);
+TT_GUID(IID_IDeferral_CM, 0xD6269732, 0x3B7F, 0x46A7, 0xB4, 0x0B, 0x4F, 0xDC, 0xA2, 0xA2, 0xC6, 0x93);
+TT_GUID(IID_IClosable_CM, 0x30D5A829, 0x7FA4, 0x4026, 0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E);
 
 constexpr int32_t DQTYPE_DEDICATED_ = 1;
 constexpr int32_t DQTYPE_CURRENT_ = 2;
@@ -196,10 +206,81 @@ BOOL cm_kill_timer(HWND h, UINT_PTR id)
     return fn && h ? fn(h, id) : FALSE;
 }
 
-/* ---- ShutdownStartingEventArgs */
+/* ---- ShutdownStartingEventArgs & Deferral */
+
+class DispatcherQueueImpl;
+
+class ShutdownDeferralObj final : public IDeferral_CM {
+    LONG refs_ = 1;
+    DispatcherQueueImpl *queue_ = nullptr;
+    LONG completed_ = 0;
+    struct ClosableTearOff final : IClosable_CM {
+        ShutdownDeferralObj *outer;
+        explicit ClosableTearOff(ShutdownDeferralObj *o) : outer(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **i) override { return outer->GetIids(c, i); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override { return outer->Complete(); }
+    } closable_{ this };
+    ~ShutdownDeferralObj();
+    void complete_once();
+public:
+    explicit ShutdownDeferralObj(DispatcherQueueImpl *q);
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
+        if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDeferral_CM) {
+            *out = static_cast<IDeferral_CM *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (g == IID_IClosable_CM) {
+            *out = static_cast<IClosable_CM *>(&closable_);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
+    {
+        return tt_winrt_iids(count, iids, { &IID_IDeferral_CM, &IID_IClosable_CM });
+    }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *name) override
+    {
+        return tt_hstring_create(u"Windows.Foundation.Deferral", name);
+    }
+    HRESULT WINAPI GetTrustLevel(int *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Complete() override
+    {
+        complete_once();
+        return S_OK;
+    }
+};
 
 class ShutdownStartingArgs final : public tt::Com<ShutdownStartingArgs, IDispatcherQueueShutdownStartingEventArgs_CM> {
+    DispatcherQueueImpl *queue_ = nullptr;
 public:
+    explicit ShutdownStartingArgs(DispatcherQueueImpl *q);
+    ~ShutdownStartingArgs();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return qi(iid, out, { &IID_IInspectable, &IID_IAgileObject, &IID_IDispatcherQueueShutdownStartingEventArgs_CM });
@@ -212,13 +293,13 @@ public:
     {
         return tt_hstring_create(u"Windows.System.DispatcherQueueShutdownStartingEventArgs", name);
     }
-    HRESULT WINAPI GetTrustLevel(int *level) override { if (!level) return E_POINTER; *level = 0; return S_OK; }
-    HRESULT WINAPI GetDeferral(IInspectable **result) override
+    HRESULT WINAPI GetTrustLevel(int *level) override
     {
-        if (!result) return E_POINTER;
-        *result = nullptr;
-        return E_NOTIMPL;
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0;
+        return S_OK;
     }
+    HRESULT WINAPI GetDeferral(IInspectable **result) override;
 };
 
 /* ---- ShutdownQueueAsync IAsyncAction + IAsyncInfo */
@@ -675,6 +756,8 @@ class DispatcherQueueImpl final : public IDispatcherQueue_CM {
     QState state_ = QState::Running;
     int draining_ = 0;
     bool shutdown_msg_ref_ = false;
+    uint32_t pending_deferrals_ = 0;
+    bool awaiting_deferrals_ = false;
     std::deque<IDispatcherQueueHandler_ *> q_high_;
     std::deque<IDispatcherQueueHandler_ *> q_normal_;
     std::deque<IDispatcherQueueHandler_ *> q_low_;
@@ -868,17 +951,79 @@ public:
         pthread_mutex_unlock(&lock_);
 
         if (!starting.empty()) {
-            ShutdownStartingArgs *args = new ShutdownStartingArgs();
-            for (auto *n : starting) {
-                n->handler->Invoke(this, args);
-                n->release();
+            ShutdownStartingArgs *args = new (std::nothrow) ShutdownStartingArgs(this);
+            if (args) {
+                for (auto *n : starting) {
+                    n->handler->Invoke(this, args);
+                    n->release();
+                }
+                args->Release();
+            } else {
+                for (auto *n : starting) n->release();
             }
-            args->Release();
         }
 
         /* Drain anything enqueued during ShutdownStarting (M1). */
         drain_work_items();
 
+        /* If any ShutdownStarting handler acquired a deferral, keep the queue accepting work
+         * until all deferrals complete (Win11 ShutdownStarting deferral semantics). */
+        pthread_mutex_lock(&lock_);
+        if (pending_deferrals_ > 0 && msg_hwnd_ != nullptr) {
+            awaiting_deferrals_ = true;
+            pthread_mutex_unlock(&lock_);
+            Release();
+            return;
+        }
+        pthread_mutex_unlock(&lock_);
+
+        finish_shutdown_on_thread();
+        Release();
+    }
+
+    bool add_shutdown_deferral()
+    {
+        pthread_mutex_lock(&lock_);
+        if (state_ != QState::ShutdownStarting) {
+            pthread_mutex_unlock(&lock_);
+            return false;
+        }
+        pending_deferrals_++;
+        pthread_mutex_unlock(&lock_);
+        return true;
+    }
+
+    void complete_shutdown_deferral()
+    {
+        bool finish_now = false;
+        HWND h = nullptr;
+        DWORD tid = 0;
+        pthread_mutex_lock(&lock_);
+        if (pending_deferrals_ > 0) pending_deferrals_--;
+        if (pending_deferrals_ == 0 && awaiting_deferrals_) {
+            awaiting_deferrals_ = false;
+            finish_now = true;
+            h = msg_hwnd_;
+            tid = owner_tid_;
+        }
+        pthread_mutex_unlock(&lock_);
+        if (!finish_now) return;
+        if (tid && cm_current_tid() == tid) {
+            finish_shutdown_on_thread();
+        } else if (h) {
+            AddRef();
+            if (!cm_post_message(h, WM_DQ_SHUTDOWN_, 0, 2)) {
+                Release();
+                finish_shutdown_on_thread();
+            }
+        } else {
+            finish_shutdown_on_thread();
+        }
+    }
+
+    void finish_shutdown_on_thread()
+    {
+        AddRef();
         /* 3. Stop accepting new work items, stop active timers, and tear down message window. */
         std::vector<DispatcherQueueTimerImpl *> active_timers;
         std::vector<HandlerNode *> completed;
@@ -886,6 +1031,11 @@ public:
         DWORD tid_to_remove = 0;
         bool is_dedicated = false;
         pthread_mutex_lock(&lock_);
+        if (state_ >= QState::ShuttingDown) {
+            pthread_mutex_unlock(&lock_);
+            Release();
+            return;
+        }
         state_ = QState::ShuttingDown;
         hwnd_to_destroy = msg_hwnd_;
         msg_hwnd_ = nullptr;
@@ -1248,6 +1398,50 @@ void DispatcherQueueTimerImpl::fire_on_dispatcher_thread()
     }
 }
 
+/* ---- ShutdownDeferralObj & ShutdownStartingArgs deferred bodies */
+
+ShutdownDeferralObj::ShutdownDeferralObj(DispatcherQueueImpl *q) : queue_(q)
+{
+    if (queue_) queue_->AddRef();
+}
+
+ShutdownDeferralObj::~ShutdownDeferralObj()
+{
+    complete_once();
+    if (queue_) queue_->Release();
+}
+
+void ShutdownDeferralObj::complete_once()
+{
+    if (__atomic_exchange_n(&completed_, 1, __ATOMIC_ACQ_REL) == 0 && queue_) {
+        queue_->complete_shutdown_deferral();
+    }
+}
+
+ShutdownStartingArgs::ShutdownStartingArgs(DispatcherQueueImpl *q) : queue_(q)
+{
+    if (queue_) queue_->AddRef();
+}
+
+ShutdownStartingArgs::~ShutdownStartingArgs()
+{
+    if (queue_) queue_->Release();
+}
+
+HRESULT WINAPI ShutdownStartingArgs::GetDeferral(IInspectable **result)
+{
+    if (!result || !tt_mem_writable(result, sizeof(*result))) return E_POINTER;
+    *result = nullptr;
+    if (!queue_ || !queue_->add_shutdown_deferral()) return E_ILLEGAL_METHOD_CALL_;
+    auto *def = new (std::nothrow) ShutdownDeferralObj(queue_);
+    if (!def) {
+        queue_->complete_shutdown_deferral();
+        return E_OUTOFMEMORY;
+    }
+    *result = def;
+    return S_OK;
+}
+
 /* ---- Message-only window proc & dedicated worker thread */
 
 LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
@@ -1266,8 +1460,13 @@ LRESULT WINAPI dq_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (q) {
             if (msg == WM_DQ_WAKE_) q->drain_work_items(64);
             else if (msg == WM_DQ_SHUTDOWN_) {
-                q->perform_shutdown_on_thread();
-                q->consume_shutdown_msg_ref();
+                if (lp == 2) {
+                    q->finish_shutdown_on_thread();
+                    q->Release(); /* balances AddRef in complete_shutdown_deferral */
+                } else {
+                    q->perform_shutdown_on_thread();
+                    q->consume_shutdown_msg_ref();
+                }
             }
             else if (msg == WM_DQ_TIMER_CTL_) q->handle_timer_ctl((UINT_PTR)wp, lp);
             else if (msg == WM_TIMER_) q->handle_wm_timer((UINT_PTR)wp);
