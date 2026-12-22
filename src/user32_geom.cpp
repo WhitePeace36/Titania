@@ -717,7 +717,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     bool erased_now = false;
     if (changed || z_changed || force_move || now_visible != was_visible) {
         if (changed) {
-            if (now_visible) sync_backend(w);
+            if (w->visible) sync_backend(w);
             else if (w->wl && custom_changed) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         }
@@ -848,9 +848,10 @@ WINAPI BOOL tt_user32::set_window_pos_internal(HWND h, HWND after, int x, int y,
     return set_window_pos_core(h, after, x, y, cx, cy, flags, force_move, check_unlinked, false, false, false, 0);
 }
 namespace tt_user32 {
-BOOL end_defer_window_pos_batch(HWND *vh, HWND *va, int *vx, int *vy, int *vcx, int *vcy, UINT *vf, size_t count);
+struct dwp_entry { HWND h, after; int x, y, cx, cy; UINT flags; };
+BOOL end_defer_window_pos_batch(dwp_entry *entries, size_t count);
 }
-BOOL tt_user32::end_defer_window_pos_batch(HWND *vh, HWND *va, int *vx, int *vy, int *vcx, int *vcy, UINT *vf, size_t count)
+BOOL tt_user32::end_defer_window_pos_batch(dwp_entry *entries, size_t count)
 {
     struct dwp_state {
         bool skip = false;
@@ -863,12 +864,13 @@ BOOL tt_user32::end_defer_window_pos_batch(HWND *vh, HWND *va, int *vx, int *vy,
     BOOL ok = TRUE;
     /* Pass 1: validate and send WM_WINDOWPOSCHANGING to every window in the batch before mutating z-order or geometry. */
     for (size_t i = 0; i < count; i++) {
-        UINT flags = vf[i];
+        dwp_entry &e = entries[i];
+        UINT flags = e.flags;
         if (flags & 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */) {
             tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */);
             ok = FALSE; st[i].skip = true; continue;
         }
-        HWND h = vh[i], after = va[i];
+        HWND h = e.h, after = e.after;
         tt_window *w = tt_window_get(h);
         if (!w) {
             if (!tt_xwin_owner(h, NULL)) st[i].skip = true;
@@ -920,51 +922,74 @@ BOOL tt_user32::end_defer_window_pos_batch(HWND *vh, HWND *va, int *vx, int *vy,
             }
             if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
         }
-        int x = std::clamp(vx[i], -32768, 32767), y = std::clamp(vy[i], -32768, 32767);
-        int cx = std::clamp(vcx[i], 0, 32767), cy = std::clamp(vcy[i], 0, 32767);
+        int x = std::clamp(e.x, -32768, 32767), y = std::clamp(e.y, -32768, 32767);
+        int cx = std::clamp(e.cx, 0, 32767), cy = std::clamp(e.cy, 0, 32767);
         WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
         if (!(flags & 0x0400u /* SWP_NOSENDCHANGING */)) {
             if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
             else send_message(h, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
         }
         if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
-        va[i] = wp.hwndInsertAfter; vx[i] = wp.x; vy[i] = wp.y; vcx[i] = wp.cx; vcy[i] = wp.cy; vf[i] = wp.flags;
+        e.after = wp.hwndInsertAfter; e.x = wp.x; e.y = wp.y; e.cx = wp.cx; e.cy = wp.cy; e.flags = wp.flags;
+        if (!(e.flags & SWP_NOZORDER) && !(e.flags & 0x0200u /* SWP_NOOWNERZORDER */) &&
+            !(e.flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) &&
+            !w->parent && !tt_is_child(w) && !w->message_only && w->owner &&
+            e.after == (HWND)0 /* HWND_TOP */ && (w->visible || (e.flags & SWP_SHOWWINDOW))) {
+            if (tt_window *ow = tt_window_get(w->owner); ow && !ow->destroyed && ow != w) {
+                WINDOWPOS owp = { ow->hwnd, NULL, ow->rect.left, ow->rect.top,
+                                  ow->rect.right - ow->rect.left, ow->rect.bottom - ow->rect.top,
+                                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE };
+                if (!ow->thread || ow->thread == tt_ensure_thread()) call_wndproc(ow, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                else send_message(ow->hwnd, WM_WINDOWPOSCHANGING, 0, (LPARAM)&owp);
+                if (!(w = tt_window_get(h)) || w->destroyed) { st[i].skip = true; continue; }
+            }
+        }
         st[i].changing_done = true;
     }
-    /* Pass 2a: apply batch z-order changes and emit a single EVENT_OBJECT_REORDER on the shared parent. */
-    HWND reorder_parent = NULL;
+    /* Pass 2a: apply batch z-order changes and emit a single EVENT_OBJECT_REORDER per affected parent. */
+    std::vector<HWND> reorder_parents;
     for (size_t i = 0; i < count; i++) {
         if (st[i].skip || !st[i].changing_done) continue;
-        tt_window *w = tt_window_get(vh[i]);
+        dwp_entry &e = entries[i];
+        tt_window *w = tt_window_get(e.h);
         if (!w || w->destroyed) { st[i].skip = true; continue; }
-        UINT flags = vf[i];
+        UINT flags = e.flags;
         if (!(flags & SWP_NOZORDER)) {
             bool no_own = (flags & 0x0200u /* SWP_NOOWNERZORDER */) != 0;
-            HWND eff_after = va[i];
-            if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
-                tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
-                __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != vh[i] &&
-                eff_after != (HWND)0 && eff_after != (HWND)1 && eff_after != (HWND)(LONG_PTR)-1 && eff_after != (HWND)(LONG_PTR)-2) {
-                if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
-                    eff_after = (HWND)0 /* HWND_TOP */;
+            HWND eff_after = e.after;
+            bool skip_z = (eff_after == e.h) ||
+                          ((eff_after == (HWND)(LONG_PTR)-1 || eff_after == (HWND)(LONG_PTR)-2) && (w->parent || w->message_only));
+            if (!skip_z) {
+                if (!(flags & (SWP_NOACTIVATE | SWP_HIDEWINDOW)) && !w->parent && !tt_is_child(w) && !w->message_only &&
+                    tt_can_activate_window(w) && (w->visible || (flags & SWP_SHOWWINDOW)) &&
+                    __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) != e.h &&
+                    eff_after != (HWND)0 && eff_after != (HWND)1 && eff_after != (HWND)(LONG_PTR)-1 && eff_after != (HWND)(LONG_PTR)-2) {
+                    if (tt_window *a = tt_window_get(eff_after); a && ((w->exstyle & 0x8u) != (a->exstyle & 0x8u)))
+                        eff_after = (HWND)0 /* HWND_TOP */;
+                }
+                st[i].z_changed = set_zorder(w, eff_after, no_own, nullptr);
+                if (st[i].z_changed && tt_is_child(w) && w->parent) {
+                    bool seen = false;
+                    for (HWND p : reorder_parents) if (p == w->parent) { seen = true; break; }
+                    if (!seen) reorder_parents.push_back(w->parent);
+                }
             }
-            st[i].z_changed = set_zorder(w, eff_after, no_own, nullptr);
-            if (st[i].z_changed && tt_is_child(w) && w->parent) reorder_parent = w->parent;
         }
         st[i].pre_z_done = true;
     }
-    if (reorder_parent) {
-        if (tt_window *pw = tt_window_get(reorder_parent); pw && !pw->destroyed)
+    for (HWND rp : reorder_parents) {
+        if (tt_window *pw = tt_window_get(rp); pw && !pw->destroyed)
             client_event(0x8004 /* EVENT_OBJECT_REORDER */, pw);
     }
     /* Pass 2b: apply geometry, visibility, activation, and WM_WINDOWPOSCHANGED per entry. */
     for (size_t i = 0; i < count; i++) {
         if (st[i].skip) continue;
+        dwp_entry &e = entries[i];
         if (!st[i].changing_done) {
-            if (!set_window_pos_internal(vh[i], va[i], vx[i], vy[i], vcx[i], vcy[i], vf[i], false, true)) ok = FALSE;
+            if (!set_window_pos_internal(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags, false, true)) ok = FALSE;
         } else {
-            if (tt_window *w = tt_window_get(vh[i]); w && !w->destroyed) {
-                if (!set_window_pos_core(vh[i], va[i], vx[i], vy[i], vcx[i], vcy[i], vf[i], false, true,
+            if (tt_window *w = tt_window_get(e.h); w && !w->destroyed) {
+                if (!set_window_pos_core(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags, false, true,
                                          true, st[i].pre_z_done, st[i].z_changed, st[i].orig_flags))
                     ok = FALSE;
             }

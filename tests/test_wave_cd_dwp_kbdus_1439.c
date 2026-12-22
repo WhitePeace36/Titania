@@ -138,11 +138,16 @@ static int g_log_n = 0;
 static int g_recording = 0;
 static HWND g_track_a = NULL, g_track_b = NULL, g_track_parent = NULL;
 static int g_adjust_cx_on_a = 0;
+static HWND g_set_after_on_a = NULL;
+static HWND g_reparent_b_to = NULL;
+static HWND g_track_parent2 = NULL;
+static int g_owner_changing_cnt = 0;
 
 static void log_reset(HWND parent, HWND a, HWND b)
 {
     g_log_n = 0;
     g_track_parent = parent;
+    g_track_parent2 = NULL;
     g_track_a = a;
     g_track_b = b;
     g_recording = 1;
@@ -161,7 +166,7 @@ static void CALLBACK winevent_cb(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                                  LONG idObject, LONG idChild, DWORD tid, DWORD time)
 {
     (void)hook; (void)idObject; (void)idChild; (void)tid; (void)time;
-    if (event == EVENT_OBJECT_REORDER && hwnd == g_track_parent)
+    if (event == EVENT_OBJECT_REORDER && (hwnd == g_track_parent || (g_track_parent2 && hwnd == g_track_parent2)))
         log_push(EV_REORDER, hwnd, 0, 0);
     else if (event == EVENT_OBJECT_LOCATIONCHANGE && (hwnd == g_track_a || hwnd == g_track_b))
         log_push(EV_LOCCHANGE, hwnd, 0, 0);
@@ -183,6 +188,15 @@ static LRESULT CALLBACK dwp_child_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             WINDOWPOS *p = (WINDOWPOS *)lp;
             log_push(EV_CHANGING, h, p->flags, 0);
             if (g_adjust_cx_on_a && h == g_track_a) p->cx = 77;
+            if (g_set_after_on_a && h == g_track_a) {
+                p->flags &= ~(UINT)SWP_NOZORDER;
+                p->hwndInsertAfter = g_set_after_on_a;
+            }
+            if (g_reparent_b_to && h == g_track_b) {
+                HWND dst = g_reparent_b_to;
+                g_reparent_b_to = NULL;
+                SetParent(h, dst);
+            }
         } else if (m == WM_WINDOWPOSCHANGED) {
             WINDOWPOS *p = (WINDOWPOS *)lp;
             log_push(EV_CHANGED, h, p->flags, 0);
@@ -190,6 +204,12 @@ static LRESULT CALLBACK dwp_child_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             log_push(EV_CHILDACT, h, 0, 0);
         }
     }
+    return DefWindowProcA(h, m, wp, lp);
+}
+
+static LRESULT CALLBACK dwp_owner_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_WINDOWPOSCHANGING) g_owner_changing_cnt++;
     return DefWindowProcA(h, m, wp, lp);
 }
 
@@ -259,6 +279,80 @@ static void test_dwp_two_pass(void)
     RECT rc1 = {0};
     GetWindowRect(c1, &rc1);
     CHECK(rc1.right - rc1.left == 77, "WM_WINDOWPOSCHANGING cx override lost: got %ld", rc1.right - rc1.left);
+
+    /* Case C (review-cd #1a): child WM_WINDOWPOSCHANGING clearing SWP_NOZORDER + setting HWND_TOPMOST/NOTOPMOST must NOT reorder child */
+    SetWindowPos(c2, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(GetWindow(parent, GW_CHILD) == c2, "precondition: c2 must be top child");
+    g_set_after_on_a = HWND_TOPMOST;
+    log_reset(parent, c1, c2);
+    d = BeginDeferWindowPos(2);
+    d = DeferWindowPos(d, c1, NULL, 12, 13, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    d = DeferWindowPos(d, c2, NULL, 22, 23, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(d != NULL && EndDeferWindowPos(d), "EndDeferWindowPos child HWND_TOPMOST edit failed");
+    g_recording = 0;
+    g_set_after_on_a = NULL;
+    CHECK(GetWindow(parent, GW_CHILD) == c2, "child HWND_TOPMOST in WM_WINDOWPOSCHANGING must not move c1 to top");
+
+    g_set_after_on_a = HWND_NOTOPMOST;
+    log_reset(parent, c1, c2);
+    d = BeginDeferWindowPos(2);
+    d = DeferWindowPos(d, c1, NULL, 14, 15, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    d = DeferWindowPos(d, c2, NULL, 24, 25, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(d != NULL && EndDeferWindowPos(d), "EndDeferWindowPos child HWND_NOTOPMOST edit failed");
+    g_recording = 0;
+    g_set_after_on_a = NULL;
+    CHECK(GetWindow(parent, GW_CHILD) == c2, "child HWND_NOTOPMOST in WM_WINDOWPOSCHANGING must not move c1 to top");
+
+    /* Case D (review-cd #1b): Pass 1 reparenting sibling to parent2 must still emit EVENT_OBJECT_REORDER on BOTH parent and parent2 */
+    HWND parent2 = CreateWindowExA(0, "Static", "", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                   80, 80, 240, 180, NULL, NULL, wc.hInstance, NULL);
+    HWND c3 = CreateWindowExA(0, "Static", "", WS_CHILD | WS_VISIBLE,
+                              5, 5, 40, 30, parent2, NULL, wc.hInstance, NULL);
+    HWND c1_sib = CreateWindowExA(0, "Static", "", WS_CHILD | WS_VISIBLE,
+                                  5, 5, 40, 30, parent, NULL, wc.hInstance, NULL);
+    SetWindowPos(c1_sib, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    log_reset(parent, c1, c2);
+    g_track_parent2 = parent2;
+    g_reparent_b_to = parent2;
+    d = BeginDeferWindowPos(2);
+    d = DeferWindowPos(d, c1, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    d = DeferWindowPos(d, c2, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(d != NULL && EndDeferWindowPos(d), "EndDeferWindowPos reparent batch failed");
+    g_recording = 0;
+    g_reparent_b_to = NULL;
+    int reord_p1 = 0, reord_p2 = 0;
+    for (int i = 0; i < g_log_n; i++) {
+        if (g_log[i].kind == EV_REORDER && g_log[i].hwnd == parent) reord_p1++;
+        if (g_log[i].kind == EV_REORDER && g_log[i].hwnd == parent2) reord_p2++;
+    }
+    CHECK(reord_p1 >= 1, "reparented DWP batch lost EVENT_OBJECT_REORDER on original parent (%d)", reord_p1);
+    CHECK(reord_p2 >= 1, "reparented DWP batch missed EVENT_OBJECT_REORDER on new parent (%d)", reord_p2);
+    (void)c3;
+    DestroyWindow(parent2);
+
+    /* Case E (review-cd #2): 2-window top-level DWP raising an activating owned window must notify w->owner with WM_WINDOWPOSCHANGING */
+    WNDCLASSA wco = {0};
+    wco.lpfnWndProc = dwp_owner_proc;
+    wco.hInstance = wc.hInstance;
+    wco.lpszClassName = "WaveCDOwner";
+    RegisterClassA(&wco);
+    HWND owner = CreateWindowExA(0, "WaveCDOwner", "Owner", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 20, 20, 200, 150, NULL, NULL, wc.hInstance, NULL);
+    HWND owned = CreateWindowExA(0, "Static", "Owned", WS_POPUP | WS_VISIBLE,
+                                 30, 30, 120, 90, owner, NULL, wc.hInstance, NULL);
+    HWND other = CreateWindowExA(0, "Static", "Other", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                                 60, 60, 160, 120, NULL, NULL, wc.hInstance, NULL);
+    SetWindowPos(other, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    g_owner_changing_cnt = 0;
+    d = BeginDeferWindowPos(2);
+    d = DeferWindowPos(d, owned, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    d = DeferWindowPos(d, other, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(d != NULL && EndDeferWindowPos(d), "EndDeferWindowPos owned top-level batch failed");
+    CHECK(g_owner_changing_cnt >= 1, "2-window DWP raising owned window must send WM_WINDOWPOSCHANGING to owner (cnt=%d)", g_owner_changing_cnt);
+    DestroyWindow(other);
+    DestroyWindow(owned);
+    DestroyWindow(owner);
+    UnregisterClassA("WaveCDOwner", wc.hInstance);
 
     if (weh) UnhookWinEvent(weh);
     DestroyWindow(parent);
