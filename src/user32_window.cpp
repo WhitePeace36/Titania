@@ -521,6 +521,24 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (tt_is_child_style(style) && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
+    /* Win11: creating a visible WS_EX_MDICHILD restores any currently maximized sibling MDI child
+     * BEFORE HCBT_CREATEWND runs for the new child (msg.c:4608,4651,4754). */
+    if ((ex & 0x40u /* WS_EX_MDICHILD */) && (style & WS_VISIBLE) && tt_is_child_style(style) && parent && tt_window_get(parent)) {
+        HWND prev_max = NULL;
+        pthread_mutex_lock(&win_lock);
+        if (tt_window *pw = tt_window_get(parent)) {
+            for (tt_window *c = pw->first_child; c; c = c->next_sib) {
+                if (!c->destroyed && (c->exstyle & 0x40u) && c->maximized) { prev_max = c->hwnd; break; }
+            }
+        }
+        pthread_mutex_unlock(&win_lock);
+        if (prev_max) {
+            send_notify(prev_max, 0x000B /* WM_SETREDRAW */, FALSE, 0);
+            if (tt_window_get(prev_max)) tt_ShowWindow(prev_max, 1 /* SW_SHOWNORMAL */);
+            if (tt_window_get(prev_max)) send_notify(prev_max, 0x000B /* WM_SETREDRAW */, TRUE, 0);
+            if (!tt_window_get(parent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+        }
+    }
     WNDPROC win_proc = cls_now.dual ? dual_proc(cls_now.proc, kind) : cls_now.proc;
     /* the program's title, read before win_lock is taken: a fault under the lock would leave it locked for good.
      * ANSI resource-ordinal escape {0xFF, lo, hi} (used by Static SS_BITMAP/SS_ICON) maps to {0xFFFF, id, 0}. */
@@ -1106,6 +1124,25 @@ void tt_user32::redraw_parent_area(tt_window *child, RECT r)
     redraw_locked(p, &g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
     pixman_region32_fini(&g);
 }
+void tt_user32::redraw_parent_on_child_resize(tt_window *child, const RECT &old_r)
+{
+    tt_window *p = (tt_is_child(child)) ? tt_window_get(child->parent) : nullptr;
+    if (!p) return;
+    pixman_region32_t old_g, new_g, unc;
+    if (old_r.right > old_r.left && old_r.bottom > old_r.top)
+        pixman_region32_init_rect(&old_g, old_r.left, old_r.top, (unsigned)(old_r.right - old_r.left), (unsigned)(old_r.bottom - old_r.top));
+    else pixman_region32_init(&old_g);
+    if (child->rect.right > child->rect.left && child->rect.bottom > child->rect.top)
+        pixman_region32_init_rect(&new_g, child->rect.left, child->rect.top, (unsigned)(child->rect.right - child->rect.left), (unsigned)(child->rect.bottom - child->rect.top));
+    else pixman_region32_init(&new_g);
+    pixman_region32_init(&unc);
+    pixman_region32_subtract(&unc, &old_g, &new_g);
+    if (pixman_region32_not_empty(&unc))
+        redraw_locked(p, &unc, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_ALLCHILDREN_);
+    if (!(p->style & 0x02000000u /* WS_CLIPCHILDREN */) && pixman_region32_not_empty(&new_g))
+        redraw_locked(p, &new_g, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_NOCHILDREN_);
+    pixman_region32_fini(&old_g); pixman_region32_fini(&new_g); pixman_region32_fini(&unc);
+}
 static void clip_update_locked(tt_window *w, int depth = 0)
 {
     if (!w || depth > 64) return;
@@ -1130,33 +1167,67 @@ void tt_user32::clip_update_tree(tt_window *w)
     clip_update_locked(w);
     pthread_mutex_unlock(&upd_lock);
 }
-void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect)
+void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect, bool z_changed)
 {
     tt_window *p = (w && tt_is_child(w)) ? tt_window_get(w->parent) : nullptr;
     if (!p) return;
+    bool is_composited = ((p->exstyle | w->exstyle) & 0x02000000u /* WS_EX_COMPOSITED */) != 0;
+    bool rect_moved = memcmp(&old_rect, &w->rect, sizeof old_rect) != 0;
+    if (!rect_moved && !(z_changed && is_composited)) return;
+    RECT pc = { 0, 0, p->client.right - p->client.left, p->client.bottom - p->client.top };
+    auto clip_rect = [&](const RECT &r) -> RECT {
+        RECT o = { std::max(r.left, pc.left), std::max(r.top, pc.top), std::min(r.right, pc.right), std::min(r.bottom, pc.bottom) };
+        if (o.right <= o.left || o.bottom <= o.top) return { 0, 0, 0, 0 };
+        return o;
+    };
+    RECT old_vis = clip_rect(old_rect), new_vis = clip_rect(w->rect);
     pthread_mutex_lock(&upd_lock);
-    /* 1. Uncover old_rect minus w's new rect in parent. */
-    if (old_rect.right > old_rect.left && old_rect.bottom > old_rect.top) {
+    /* 1. Parent update region: WS_EX_COMPOSITED unions old_vis|new_vis (even under WS_CLIPCHILDREN);
+     * non-composited uncovers old_vis \ new_vis (msg.c:9542). */
+    {
         pixman_region32_t unc, nw;
-        pixman_region32_init_rect(&unc, old_rect.left, old_rect.top, (unsigned)(old_rect.right - old_rect.left), (unsigned)(old_rect.bottom - old_rect.top));
-        if (w->rect.right > w->rect.left && w->rect.bottom > w->rect.top)
-            pixman_region32_init_rect(&nw, w->rect.left, w->rect.top, (unsigned)(w->rect.right - w->rect.left), (unsigned)(w->rect.bottom - w->rect.top));
+        if (old_vis.right > old_vis.left && old_vis.bottom > old_vis.top)
+            pixman_region32_init_rect(&unc, old_vis.left, old_vis.top, (unsigned)(old_vis.right - old_vis.left), (unsigned)(old_vis.bottom - old_vis.top));
+        else
+            pixman_region32_init(&unc);
+        if (new_vis.right > new_vis.left && new_vis.bottom > new_vis.top)
+            pixman_region32_init_rect(&nw, new_vis.left, new_vis.top, (unsigned)(new_vis.right - new_vis.left), (unsigned)(new_vis.bottom - new_vis.top));
         else
             pixman_region32_init(&nw);
-        pixman_region32_subtract(&unc, &unc, &nw);
-        if (pixman_region32_not_empty(&unc))
-            redraw_rgn(p, &unc, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_NOCHILDREN_);
+        if (is_composited) {
+            pixman_region32_union(&unc, &unc, &nw);
+            if (pixman_region32_not_empty(&unc)) upd_add(p, &unc, true);
+        } else {
+            pixman_region32_subtract(&unc, &unc, &nw);
+            if (pixman_region32_not_empty(&unc))
+                redraw_rgn(p, &unc, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_NOCHILDREN_);
+        }
         pixman_region32_fini(&unc); pixman_region32_fini(&nw);
     }
-    /* 2. Clip w's existing update region to new visible bounds and map it to parent & children. */
+    /* 2. Child update region: WS_EX_COMPOSITED invalidates child client clipped to parent client (msg.c:9603). */
+    if (is_composited) {
+        LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+        LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+        RECT cc = { std::max<LONG>(0, pc.left - ox), std::max<LONG>(0, pc.top - oy),
+                    std::min<LONG>(cw, pc.right - ox), std::min<LONG>(ch, pc.bottom - oy) };
+        if (cc.right > cc.left && cc.bottom > cc.top) {
+            pixman_region32_t cr;
+            pixman_region32_init_rect(&cr, cc.left, cc.top, (unsigned)(cc.right - cc.left), (unsigned)(cc.bottom - cc.top));
+            upd_add(w, &cr, true);
+            pixman_region32_fini(&cr);
+        }
+    }
+    /* 3. Clip w's existing update region to new visible bounds and map it to parent & children. */
     clip_update_locked(w);
     if (w->update && pixman_region32_not_empty(w->update)) {
-        pixman_region32_t pu;
-        pixman_region32_init(&pu);
-        pixman_region32_copy(&pu, w->update);
-        pixman_region32_translate(&pu, w->rect.left + w->client.left, w->rect.top + w->client.top);
-        upd_add(p, &pu, w->erase_pending);
-        pixman_region32_fini(&pu);
+        if (!is_composited) {
+            pixman_region32_t pu;
+            pixman_region32_init(&pu);
+            pixman_region32_copy(&pu, w->update);
+            pixman_region32_translate(&pu, w->rect.left + w->client.left, w->rect.top + w->client.top);
+            upd_add(p, &pu, w->erase_pending);
+            pixman_region32_fini(&pu);
+        }
         for (tt_window *c : visible_children(w)) {
             pixman_region32_t cu;
             pixman_region32_init(&cu);
@@ -1168,6 +1239,42 @@ void tt_user32::propagate_child_move_update(tt_window *w, const RECT &old_rect)
     }
     pthread_mutex_unlock(&upd_lock);
     if (p->thread) tt_thread_wake(p->thread);
+    if (is_composited && w->thread && w->thread != p->thread) tt_thread_wake(w->thread);
+}
+void tt_user32::invalidate_resize_update(tt_window *w, LONG old_cw, LONG old_ch, bool erased_now, bool full_redraw)
+{
+    LONG new_cw = w->client.right - w->client.left, new_ch = w->client.bottom - w->client.top;
+    if (erased_now) {
+        if (new_cw > 0 && new_ch > 0) {
+            pixman_region32_t cr;
+            pixman_region32_init_rect(&cr, 0, 0, (unsigned)new_cw, (unsigned)new_ch);
+            pthread_mutex_lock(&upd_lock);
+            upd_add(w, &cr, false);
+            pthread_mutex_unlock(&upd_lock);
+            pixman_region32_fini(&cr);
+            if (w->thread) tt_thread_wake(w->thread);
+        }
+        return;
+    }
+    if (full_redraw) {
+        mark_needs_paint(w);
+        return;
+    }
+    /* Win11: without CS_HREDRAW/CS_VREDRAW, only newly exposed client strips are invalidated (msg.c:9874,5737). */
+    pixman_region32_t nr, or_, diff;
+    if (new_cw > 0 && new_ch > 0) pixman_region32_init_rect(&nr, 0, 0, (unsigned)new_cw, (unsigned)new_ch);
+    else pixman_region32_init(&nr);
+    if (old_cw > 0 && old_ch > 0) pixman_region32_init_rect(&or_, 0, 0, (unsigned)old_cw, (unsigned)old_ch);
+    else pixman_region32_init(&or_);
+    pixman_region32_init(&diff);
+    pixman_region32_subtract(&diff, &nr, &or_);
+    pthread_mutex_lock(&upd_lock);
+    clip_update_locked(w);
+    bool added = pixman_region32_not_empty(&diff);
+    if (added) upd_add(w, &diff, true);
+    pthread_mutex_unlock(&upd_lock);
+    if (added && w->thread) tt_thread_wake(w->thread);
+    pixman_region32_fini(&nr); pixman_region32_fini(&or_); pixman_region32_fini(&diff);
 }
 extern "C" int tt_scroll_window_update(HWND h, int dx, int dy, const RECT *moved, const RECT *clip, void *out_hrgn, RECT *out_rect, bool invalidate, bool erase)
 {
@@ -1520,8 +1627,24 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     w->in_create = false;
     if (how == DESTROY_CALL && !w->destroy_sent)   /* (a creation that failed was never announced; children go with parent) */
         window_event(EVENT_OBJECT_DESTROY_, w);
+    /* Win11: if parent's WM_SETFOCUS bounced focus back into the dying child, re-shift to parent
+     * before WM_DESTROY and again before WM_NCDESTROY (msg.c:4403,4622,4677,4865). */
+    if (how == DESTROY_CALL && !w->destroy_sent && messages && tt_is_child(w) &&
+        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+            tt_SetFocus(w->parent);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
+    }
     if (messages && how != DESTROY_NCCREATE_FAILED) {
         send_destroy(w);
+    }
+    if (how == DESTROY_CALL && messages && tt_is_child(w) &&
+        w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+            tt_SetFocus(w->parent);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     if (messages) {
         std::vector<std::pair<tt_thread *, HWND>> cross_ncdestroy;
@@ -1980,10 +2103,10 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     bool no_act = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == SW_MINIMIZE || cmd == 11 /* SW_FORCEMINIMIZE */ ||
                    w->overlay || w->wl_popup || w->message_only || (w->exstyle & 0x08000000u) || (w->style & WS_DISABLED));
     UINT sf = 0x8000u /* SWP_STATECHANGED */ | SWP_FRAMECHANGED;
-    if (!was || cmd == SW_MINIMIZE) sf |= SWP_SHOWWINDOW;
+    if (((cmd == SW_SHOWNORMAL && (w->exstyle & 0x40u)) ? !w->visible : !was) || cmd == SW_MINIMIZE) sf |= SWP_SHOWWINDOW;
     if (new_min || was_min) sf |= 0x0100u /* SWP_NOCOPYBITS */;
     if (no_act) sf |= SWP_NOACTIVATE;
-    if (new_min && (tt_is_child(w) || no_act)) sf |= SWP_NOZORDER;
+    if ((new_min && (tt_is_child(w) || no_act)) || (no_act && tt_is_child(w))) sf |= SWP_NOZORDER;
 
     bool restore_active_min = was_min && !new_min && !tt_is_child(w) &&
         (get_active_window() == h || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h);
@@ -2001,8 +2124,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (w->minimized != was_min)
         window_event(w->minimized ? EVENT_SYSTEM_MINIMIZESTART_ : EVENT_SYSTEM_MINIMIZEEND_, w);
     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
-    if (restore_active_min && !no_act) {
-        tt_SetFocus(h);
+    if (was_min && !w->minimized && !tt_is_child(w) && !no_act &&
+        (restore_active_min || __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h)) {
+        if (!focus_within(h)) tt_SetFocus(h);
+        if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
+        send_notify(h, WM_ACTIVATE, 1 /* WA_ACTIVE */, 0);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
     }
 
@@ -2032,13 +2158,14 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 }
             }
         }
-    } else if (was_min && !w->minimized && !tt_is_child(w) && !no_act && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
-        if (!focus_within(h)) tt_SetFocus(h);
-        if (tt_window_get(h) && !w->destroyed) send_notify(h, WM_ACTIVATE, 1 /* WA_ACTIVE */, 0);
     } else if (was_min && !w->minimized && tt_is_child(w) && cmd == SW_RESTORE) {
-        HWND root = tt_GetAncestor(h, 2 /* GA_ROOT */);
-        if (root && root != h && tt_window_get(root))
-            tt_SetWindowPos(root, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (w->exstyle & 0x40u /* WS_EX_MDICHILD */) {
+            if (!focus_within(h)) tt_SetFocus(h);
+        } else {
+            HWND root = tt_GetAncestor(h, 2 /* GA_ROOT */);
+            if (root && root != h && tt_window_get(root))
+                tt_SetWindowPos(root, (HWND)0 /* HWND_TOP */, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     if (w->need_size && tt_window_get(h) && !w->destroyed) send_create_size(w, true);
     return was ? 0x18 : FALSE;   /* Windows' value for a window that was visible */

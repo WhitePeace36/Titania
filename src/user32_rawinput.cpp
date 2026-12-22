@@ -671,6 +671,7 @@ static pthread_mutex_t track_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct { HWND hwnd; DWORD flags, hover_ms; POINT pt; } track;
 static bool cursor_inside(tt_window *w, bool nonclient)
 {
+    if (nonclient && __atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE) != NULL) return false;
     POINT cur = cursor_pos_get();
     HWND at = window_from_point_geom(cur);
     if (at != w->hwnd) return false;
@@ -824,6 +825,18 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
     }
     pthread_mutex_unlock(&track_lock);
     return TRUE;
+}
+void tt_user32::track_nc_leave_if_idle(HWND h)
+{
+    pthread_mutex_lock(&track_lock);
+    if (!track.flags) {
+        if (tt_window *w = tt_window_get(h); w && !w->destroyed && cursor_inside(w, true)) {
+            track.hwnd = h;
+            __atomic_store_n(&track.flags, (DWORD)(TME_NONCLIENT | TME_LEAVE), __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+    }
+    pthread_mutex_unlock(&track_lock);
 }
 UINT tt_double_click_time = 500;   /* SetDoubleClickTime (user32_more.cpp) */
 WINAPI UINT tt_user32::tt_GetDoubleClickTime(void) { return __atomic_load_n(&tt_double_click_time, __ATOMIC_RELAXED); }
@@ -1014,7 +1027,18 @@ static void inject_mouse(const MOUSEINPUT_ &m)
             ny = r.top + (LONG)(((long long)m.dy * (r.bottom - r.top) + 32768) / 65536);
         } else { nx = cur.x + m.dx; ny = cur.y + m.dy; }
         LONG ddx = (f & 0x8000) ? nx - cur.x : m.dx, ddy = (f & 0x8000) ? ny - cur.y : m.dy;
-        if (!w) { POINT np = { nx, ny }; if (HWND under = window_from_point(np)) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)); }   /* the window under the cursor */
+        if (!w) {
+            POINT np = { nx, ny };
+            if (HWND under = window_from_point(np)) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */));
+            HWND rfg = NULL;
+            if (w && xproc_other_fg_active(&rfg)) {
+                tt_xwin_info xi = {};
+                if (tt_xwin_query(rfg, &xi) && xi.visible &&
+                    nx >= xi.window.left && nx < xi.window.right && ny >= xi.window.top && ny < xi.window.bottom &&
+                    ((xi.exstyle & 0x8u /* WS_EX_TOPMOST */) || !(w->exstyle & 0x8u)))
+                    w = nullptr;
+            }
+        }   /* the window under the cursor */
         if (!(f & (0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100)))
             pointer_record_mouse(w ? w->hwnd : nullptr, { nx, ny }, 0x1u);
         if (w) { LONG ox, oy; surface_origin(w, &ox, &oy); tt_user_on_pointer_motion(w, nx - ox, ny - oy); }
@@ -1028,11 +1052,17 @@ static void inject_mouse(const MOUSEINPUT_ &m)
         POINT after = cursor_pos_get();
         if (after.x != cur.x || after.y != cur.y) tt_shm_cursor_publish(after.x, after.y);
         tt_dinput_mouse_move(ddx, ddy);
-        if (raw_on(raw_mouse_rt) && (ddx || ddy)) {
-            RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
-            ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
-            ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
-            post_raw(&ri);
+        if (ddx || ddy) {
+            bool local_fg_consumed = raw_foreground_active() && raw_on(raw_mouse_rt);
+            bool remote_fg_consumed = xproc_broadcast_raw_mouse((f & 0x8000) ? m.dx : ddx, (f & 0x8000) ? m.dy : ddy,
+                                                                (f & 0x8000) ? 1 : 0, in_send_input, (ULONG)injected_extra,
+                                                                local_fg_consumed, get_thread_desktop_obj(tt_ensure_thread()));
+            if (raw_on(raw_mouse_rt)) {
+                RAWINPUT ri = { 0, sizeof(RAWINPUT), NULL, 0, { 0 } };
+                ri.d.mouse.usFlags = (f & 0x8000) ? 1 /* MOUSE_MOVE_ABSOLUTE */ : 0;
+                ri.d.mouse.lLastX = (f & 0x8000) ? m.dx : ddx; ri.d.mouse.lLastY = (f & 0x8000) ? m.dy : ddy;
+                post_raw(&ri, remote_fg_consumed);
+            }
         }
     }
     if (!w) { if (HWND under = window_from_point(cursor_pos_get())) w = tt_window_get(tt_GetAncestor(under, 2 /* GA_ROOT */)); }

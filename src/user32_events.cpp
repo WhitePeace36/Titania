@@ -305,6 +305,9 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
     case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
     case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h, wp); return 0;
     case 0x00A0: case 0x00A1: case 0x00A2: case 0x00A3: case 0x00A4: case 0x00A6:   /* WM_NCMOUSEMOVE ... */
+        if (m == 0x00A0 /* WM_NCMOUSEMOVE */ && w && (wp == 2 /* HTCAPTION */ || wp == 3 /* HTSYSMENU */ ||
+            wp == 8 /* HTMINBUTTON */ || wp == 9 /* HTMAXBUTTON */ || wp == 20 /* HTCLOSE */ || wp == 21 /* HTHELP */))
+            track_nc_leave_if_idle(h);
         if (m == 0x00A1 /* WM_NCLBUTTONDOWN */ && wp == 2 /* HTCAPTION */ && w && !tt_is_child(w) && !(w->style & WS_DISABLED) && get_active_window() != h) {
             typedef HWND (WINAPI *saw_t)(HWND);
             static void *s_saw;
@@ -762,6 +765,10 @@ void tt_user32::handle_internal(MSG *m)
     /* Leaving maximized into floating without a compositor-dictated size (0x0 floating configure or
      * non-resizable window): restore the saved floating rect and sync the backend's app_size back to it. */
     if (!fs && !mx && was_cfg_max && !sized && w->has_normal_rect) {
+        if (!was_max && memcmp(&w->rect, &w->normal_rect, sizeof w->rect) == 0) {
+            if (w->visible && w->wl) sync_backend(w);
+            return;
+        }
         RECT old_r = w->rect, old_c = w->client;
         w->rect = w->normal_rect;
         update_client(w, true, true, &old_r, &old_c, nullptr);
@@ -1147,9 +1154,11 @@ bool tt_user32::raw_on(const uint64_t &w) { return __atomic_load_n(&w, __ATOMIC_
  * while another window kept the focus, and ShowWindow made an unfocused process "foreground") */
 static bool raw_foreground(void)
 {
+    if (xproc_other_fg_active()) return false;
     if (__atomic_load_n(&wl_focus_seen, __ATOMIC_ACQUIRE)) return __atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED) != NULL;
     return tt_window_get(active_hwnd) != NULL;
 }
+bool tt_user32::raw_foreground_active(void) { return raw_foreground(); }
 
 /* Deferred raw-input wakes & note_input() during a Wayland dispatch batch (event_thread):
  * every individual RAWINPUT is still appended to the target queue in exact 1:1 order, while
@@ -1195,13 +1204,15 @@ void tt_user_input_batch_end(void)
  * stall every queued WM_INPUT had lost its data, button and key events included). On a full queue a
  * relative mouse move is added to the newest queued WM_INPUT when that is a relative move of the same
  * device too, so no motion is lost; other events are dropped. Lock order: queue, then ring. */
-static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
+static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_injected = false, LPARAM remote_extra = 0)
 {
     queue_ref ref(t);
     struct tt_msgq *q = ref.q;
     if (q == &dead_queue) return false;   /* the thread ended (review 99 L1: no check) */
     const uint16_t qs = QS_RAWINPUT_;
-    const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
+    const bool inj = in_send_input || remote_injected;
+    const LPARAM ext = in_send_input ? (LPARAM)injected_extra : (remote_injected ? remote_extra : 0);
+    const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, inj ? IMO_INJECTED_ : IMO_HARDWARE_);
     msgq_lock(q);
     int used = (q->tail - q->head + QMAX) % QMAX;
     int next = (q->tail + 1) % QMAX;
@@ -1220,7 +1231,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
                     o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
                     o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
                     q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_get();
-                    q->extra[r] = in_send_input ? (LPARAM)injected_extra : 0;
+                    q->extra[r] = ext;
                     q->input_src[r] = raw_src;
                     merged = true;
                 }
@@ -1248,7 +1259,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     q->qs[q->tail] = qs;
     q->xc[q->tail] = 0;
     q->pointer_frame_id[q->tail] = 0;
-    q->extra[q->tail] = in_send_input ? (LPARAM)injected_extra : 0;
+    q->extra[q->tail] = ext;
     q->input_src[q->tail] = raw_src;
     __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
@@ -1260,12 +1271,15 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
 /* WM_INPUT to the registration's target (the focus window without one). A process without the
  * foreground gets raw input only with RIDEV_(EX)INPUTSINK, as RIM_INPUTSINK (bug: one target for every
  * device, the last one registered, and always RIM_INPUT) */
-void tt_user32::post_raw(RAWINPUT *ri)
+void tt_user32::post_raw(RAWINPUT *ri, bool remote_fg_consumed)
 {
     raw_route rt = raw_route_get(ri->dwType == 0 ? raw_mouse_rt : raw_kbd_rt);
     if (!rt.on) return;
     bool fg = raw_foreground();
-    if (!fg && !(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
+    if (!fg) {
+        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return;
+        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && remote_fg_consumed) return;
+    }
     tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
     if (!t) t = tt_window_get(focus_hwnd);
     if (!t) t = tt_window_get(active_hwnd);
@@ -1278,6 +1292,29 @@ void tt_user32::post_raw(RAWINPUT *ri)
         else ri->d.kb.ExtraInformation = (ULONG)injected_extra;
     }
     queue_raw(t->thread, t->hwnd, ri);
+}
+bool tt_user32::post_raw_remote_mouse(LONG dx, LONG dy, USHORT usFlags, bool injected, ULONG extra, bool fg_consumed, int sender_desk)
+{
+    raw_route rt = raw_route_get(raw_mouse_rt);
+    if (!rt.on) return false;
+    bool fg = raw_foreground();
+    if (!fg) {
+        if (!(rt.flags & (RIDEV_INPUTSINK | RIDEV_EXINPUTSINK))) return false;
+        if ((rt.flags & RIDEV_EXINPUTSINK) && !(rt.flags & RIDEV_INPUTSINK) && fg_consumed) return false;
+    }
+    tt_window *t = rt.target ? tt_window_get(rt.target) : NULL;
+    if (!t && fg) t = tt_window_get(focus_hwnd);
+    if (!t && fg) t = tt_window_get(active_hwnd);
+    if (!t && fg) t = tt_window_get(__atomic_load_n(&wl_focus_hwnd, __ATOMIC_RELAXED));
+    if (!t || t->destroyed) return false;
+    if (!fg && desktop_window_obj(t->hwnd) != sender_desk) return false;
+    RAWINPUT ri = { 0, sizeof(RAWINPUT), injected ? NULL : (HANDLE)(uintptr_t)0x10001u, fg ? 0u : 1u, { 0 } };
+    ri.d.mouse.usFlags = usFlags;
+    ri.d.mouse.lLastX = dx;
+    ri.d.mouse.lLastY = dy;
+    ri.d.mouse.ulExtraInformation = extra;
+    queue_raw(t->thread, t->hwnd, &ri, injected, (LPARAM)extra);
+    return fg;
 }
 /* RIDEV_NOLEGACY: the device makes no window messages (WM_KEY*, WM_CHAR; WM_MOUSEMOVE, buttons, wheel,
  * also the WM_MOUSEMOVE of SetCursorPos), as in Wine's Windows-verified tests (bug: they all came) */
