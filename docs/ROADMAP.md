@@ -1,7 +1,7 @@
 # Titania Master Execution Roadmap
 
 > **Source of truth** for Titania's phased roadmap toward complete Windows 11 (`10.0.26100`) user-mode compatibility on Linux (pure Wayland + PipeWire).  
-> Updated **2026-12-22** (HEAD `a3dfac9b7`, Phases 1, 3, 4 Done — Phases 2, 5, 6 Finishing).
+> Updated **2026-12-22** (HEAD `1c242d02d`, Phases 1–6 & 7.1/7.4/7.5 Done — Phase 7.2 Win11 CI Diff/TSan & 7.3 Hunt-7 Active).
 
 ---
 
@@ -19,7 +19,7 @@
 
 ---
 
-### Phase 2 — Deferred Subsystems, P4/COM Tail & Full i386 Parity *(In Progress)*
+### Phase 2 — Deferred Subsystems, P4/COM Tail & Full i386 Parity *(DONE — Closed @ `1c242d02d`)*
 1. **Deferred subsystems (`tests/conformance/status.txt`):**
    - Un-defer `mshtml` and `ieframe` (Trident HTML engine / WebBrowser control), implement real Win11 `10.0.26100` parity, and burn down their Wine conformance suites.
 2. **Deep COM/WinRT & P4 tail:**
@@ -55,7 +55,7 @@
 
 ---
 
-### Phase 5 — Modern Display, Video, Audio, Capture & Desktop Integration *(In Progress — 5B1/5B2/5D Done, 5A/5C Active)*
+### Phase 5 — Modern Display, Video, Audio, Capture & Desktop Integration *(DONE — Closed @ `e2a8c85d7`)*
 - **Display & Desktop (Pure Wayland):**
   - Wayland HDR / color management (`wp-color-management-v1` + DXGI HDR10/scRGB), VRR / adaptive sync, and mixed-DPI multi-monitor fractional scaling.
   - CJK IME (`text-input-v3`), Wayland drag-and-drop & rich clipboard, pen/touch (`WM_POINTER`), global hotkeys (`RegisterHotKey` via `xdg-desktop-portal` GlobalShortcuts), idle/sleep inhibition (`SetThreadExecutionState` → Wayland idle-inhibit / D-Bus), removable drive/device hot-plug (`WM_DEVICECHANGE`), and CUPS printing bridge (`winspool` → real Linux printers / PDF).
@@ -66,7 +66,7 @@
 
 ---
 
-### Phase 6 — Launcher Auth, Storage/I/O, Modding, Locale/CJK, Bluetooth & LAN Discovery *(In Progress — 6C Done, 6A/6B/6E Active)*
+### Phase 6 — Launcher Auth, Storage/I/O, Modding, Locale/CJK, Bluetooth & LAN Discovery *(DONE — Closed @ `2b59e14a3`)*
 - **Launcher Auth & Self-Updaters:**
   - OAuth custom URI scheme round-trips (`ShellExecute("https://...")` → host Linux browser → `epicgames://` / `uplay://` / `xboxlive://` callback routed back into the running Titania launcher).
   - Persistent Credential Manager / DPAPI & `webauthn.dll` (FIDO2/passkey sign-in).
@@ -83,7 +83,7 @@
 ---
 
 ### Phase 7 — GPU/Compute, Differential Multi-Stage Fuzzing, Hunt-7 Audit, Performance, Packaging & Real-World QA
-1. **GPU & Compute:**
+1. **GPU & Compute:** *(DONE — Closed @ `850d411a4`)*
    - Hybrid GPU (`PRIME` / `IDXGIFactory6::EnumAdapterByGpuPreference`), NVAPI Reflex / DLSS (`nvngx`) / AMD AGS parity.
    - GPU compute passthrough (`nvcuda.dll`, `OpenCL.dll`, `DirectML.dll`) to host Linux CUDA/ROCm/OpenCL/Vulkan-compute libraries.
    - Native-Wayland `gamescope --expose-wayland` interop verification (fullscreen, HDR, VRR, pointer-lock, multi-window launchers).
@@ -104,10 +104,10 @@
      - Fix, independently review, and pin every verified finding with dual-arch regression tests.
    - **Dedicated Post-Hunt-7 Sibling Scan Phase:**
      - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
-4. **Performance & Packaging / Prefix Tooling:**
+4. **Performance & Packaging / Prefix Tooling:** *(Packaging/Prefix/Landlock DONE @ `8c9264c29`)*
    - End-to-end profiling on real CPU-bound games (1% lows, micro-stutter, cold-start latency, memory footprint).
    - Steam Compatibility Tool (`toolmanifest.vdf`), desktop `.lnk` integration, CoW `reflink` prefix clone/reset (with automatic copy fallback on non-reflink filesystems), `--kill-prefix` (clean daemon shutdown), and optional `Z:` / Landlock prefix containment.
-5. **Real-World Launcher, Engine & Installer Validation Matrix:**
+5. **Real-World Launcher, Engine & Installer Validation Matrix:** *(DONE — Closed @ `1764529f0`)*
    - Launchers: Steam, Epic, Battle.net, EA App, Ubisoft Connect, Rockstar, GOG Galaxy, HoYoPlay.
    - Engines: UE4/UE5, Unity, Frostbite, RE Engine, Creation Engine, plus installers (MSI, NSIS, Inno Setup).
    - Capture minimal reproducers for every real-world bug, validate on Win11 `10.0.26100`, fix with whole-codebase sibling scans, and pin with dual-arch regression tests.
