@@ -733,7 +733,9 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
-static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+extern __thread uintptr_t tt_peek_fault_addr;   /* kernel32_heap.cpp / seh*.cpp */
+static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, bool *guard_fault, bool *guard_write, uintptr_t *guard_addr)
 {
     if (w <= 0 || h <= 0) return false;
     if ((int64_t)x + w > INT_MAX || (int64_t)y + h > INT_MAX ||
@@ -752,6 +754,7 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int32_t dw = __atomic_load_n(&ds.w, __ATOMIC_RELAXED);
     int32_t dh = __atomic_load_n(&ds.h, __ATOMIC_RELAXED);
     uint32_t dbmp = __atomic_load_n(&ds.bmp_handle, __ATOMIC_RELAXED);
+    uint8_t d_dib = __atomic_load_n(&ds.is_dib, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__builtin_expect(__atomic_load_n(&ds.seq, __ATOMIC_RELAXED) != dseq, 0)) return false;
 
@@ -763,6 +766,7 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int32_t sw = __atomic_load_n(&ss.w, __ATOMIC_RELAXED);
     int32_t sh = __atomic_load_n(&ss.h, __ATOMIC_RELAXED);
     uint32_t sbmp = __atomic_load_n(&ss.bmp_handle, __ATOMIC_RELAXED);
+    uint8_t s_dib = __atomic_load_n(&ss.is_dib, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     if (__builtin_expect(__atomic_load_n(&ss.seq, __ATOMIC_RELAXED) != sseq, 0)) return false;
 
@@ -784,6 +788,32 @@ static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int 
     int64_t cnt = a1 - a0, rows = b1 - b0;
     int64_t src_x0 = sxi + (a0 - oxl), src_y0 = syi + (b0 - oyl);
     size_t row_bytes = (size_t)cnt * 4u;
+
+    /* Probe guest-exposed DIB pixel spans under tt_peek_table before memcpy so a PAGE_NOACCESS/PAGE_GUARD
+     * DIB never hits tt_host_fault_fatal under tt_nosuspend == 1. */
+    if (d_dib) {
+        int64_t abs_dp = dpitch >= 0 ? (int64_t)dpitch : -(int64_t)dpitch;
+        uint8_t *d_lo = dtop + (dpitch >= 0 ? b0 : (b0 + rows - 1)) * (int64_t)dpitch + a0 * 4;
+        size_t d_span = (size_t)(rows - 1) * (size_t)abs_dp + row_bytes;
+        NTSTATUS st = 0;
+        tt_peek_fault_vm = 0;
+        if (__builtin_expect(!tt_probe_write_range(d_lo, d_span, &st), 0)) {
+            if (st == (NTSTATUS)0x80000001u) { *guard_fault = true; *guard_write = true; *guard_addr = tt_peek_fault_addr; }
+            return false;
+        }
+    }
+    if (s_dib) {
+        int64_t abs_sp = spitch >= 0 ? (int64_t)spitch : -(int64_t)spitch;
+        const uint8_t *s_lo = stop + (spitch >= 0 ? src_y0 : (src_y0 + rows - 1)) * (int64_t)spitch + src_x0 * 4;
+        size_t s_span = (size_t)(rows - 1) * (size_t)abs_sp + row_bytes;
+        NTSTATUS st = 0;
+        tt_peek_fault_vm = 0;
+        if (__builtin_expect(!tt_probe_read_range(s_lo, s_span, &st), 0)) {
+            if (st == (NTSTATUS)0x80000001u) { *guard_fault = true; *guard_write = false; *guard_addr = tt_peek_fault_addr; }
+            return false;
+        }
+    }
+
     if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch > 0 && (size_t)dpitch == row_bytes) {
         memcpy(dtop + b0 * (int64_t)dpitch, stop + src_y0 * (int64_t)spitch, row_bytes * (size_t)rows);
     } else if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch < 0 && (size_t)(-(int64_t)dpitch) == row_bytes) {
@@ -820,8 +850,15 @@ static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx,
 {
     if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
     if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
-    if (__builtin_expect(((uint8_t)(rop >> 16)) == 0xCCu, 1) && bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy))
-        return TRUE;
+    if (__builtin_expect(((uint8_t)(rop >> 16)) == 0xCCu, 1)) {
+        bool guard_fault = false, guard_write = false;
+        uintptr_t guard_addr = 0;
+        if (bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy, &guard_fault, &guard_write, &guard_addr)) return TRUE;
+        if (__builtin_expect(guard_fault, 0)) {
+            ULONG_PTR info[2] = { guard_write ? 1u : 0u, (ULONG_PTR)guard_addr };
+            tt_RaiseException(0x80000001u /* STATUS_GUARD_PAGE_VIOLATION */, 0, 2, info);
+        }
+    }
     return bitblt_slow(hd, x, y, w, h, hs, sx, sy, rop);
 }
 static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop)

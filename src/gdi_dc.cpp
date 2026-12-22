@@ -94,7 +94,13 @@ struct dc_tls_pool {
                 return dc;
             }
         }
-        return new gdi_dc();
+        gdi_dc *dc = new gdi_dc();
+        dc->type = G_MEMDC;
+        dc->kind = 0;
+        state_init(dc->s);
+        dc->surface = default_bitmap;
+        dc->vis = { 0, 0, default_bitmap->w, default_bitmap->h };
+        return dc;
     }
     bool can_push() const { return n < 2; }
     void push_with_slot(gdi_dc *dc, uint32_t slot, int stripe) { items[n++] = { dc, slot, stripe }; }
@@ -105,7 +111,7 @@ struct dc_tls_pool {
             items[n++] = { dc, 0u, -1 };
         } else delete dc;
     }
-    ~dc_tls_pool()
+    void drain()
     {
         if (!n) return;
         gdi_lock_hold g;
@@ -115,8 +121,10 @@ struct dc_tls_pool {
         }
         n = 0;
     }
+    ~dc_tls_pool() { drain(); }
 };
 static thread_local dc_tls_pool g_dc_pool;
+void tt_gdi_thread_exit(void) { g_dc_pool.drain(); }
 
 static void state_init(gdi_dcstate &s)
 {
@@ -184,11 +192,6 @@ static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
         }
     }
     gdi_dc *dc = g_dc_pool.alloc_slow();
-    dc->type = G_MEMDC;
-    dc->kind = 0;
-    state_init(dc->s);
-    dc->surface = default_bitmap;
-    set_vis(dc);
     HDC h = nullptr;
     {
         gdi_lock_hold g;
@@ -399,6 +402,7 @@ void tt_gdi::dc_fast_publish(const gdi_dc *dc)
         __atomic_store_n(&bs.w, (int32_t)b->w, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.h, (int32_t)b->h, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.bmp_handle, (uint32_t)(uintptr_t)b->handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.is_dib, b->dib ? 1u : 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
     } else if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v) {
         uint32_t bseq = seqlock_write_begin(&bs.seq);
@@ -1531,6 +1535,7 @@ static void dc_fast_publish_blt_only(const gdi_dc *dc)
         __atomic_store_n(&bs.w, (int32_t)b->w, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.h, (int32_t)b->h, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.bmp_handle, (uint32_t)(uintptr_t)b->handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.is_dib, b->dib ? 1u : 0u, __ATOMIC_RELAXED);
         __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
     } else if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v) {
         uint32_t bseq = seqlock_write_begin(&bs.seq);
@@ -1568,35 +1573,26 @@ static bool select_bitmap_shared(HDC h, HGDIOBJ obj, HGDIOBJ *out_old)
     if (__atomic_load_n(&gdi_slots[di].obj, __ATOMIC_RELAXED) == dc && dc->handle == (HGDIOBJ)(uintptr_t)dv &&
         __atomic_load_n(&gdi_slots[bi].obj, __ATOMIC_RELAXED) == b && b->handle == (HGDIOBJ)(uintptr_t)bv &&
         dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !b->window_surface &&
-        !(dc->surface && dc->surface->kmt) &&
-        (b->dib || b->bpp == 1 || (b->bpp == 32 && !__atomic_load_n(&tt_wl_monitor(0)->emu_bpp, __ATOMIC_RELAXED)))) {
+        !(dc->surface && dc->surface->kmt) && (b->dib || b->bpp == 1)) {
         HGDIOBJ old = dc->s.bitmap;
         if (b == dc->surface) {
             *out_old = old;
             ok = true;
         } else {
-            bool claimed = false;
-            bool busy = false;
-            if (b != default_bitmap) {
-                gdi_dc *expected = nullptr;
-                if (!__atomic_compare_exchange_n(&b->in_dc, &expected, dc, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-                    busy = (expected != dc);
-                } else {
-                    __atomic_fetch_add(&b->selected, 1, __ATOMIC_ACQ_REL);
-                    claimed = true;
-                }
-            }
-            if (busy) {
-                *out_old = nullptr;
-                ok = true;
-            } else {
-                gdi_bitmap *prev = (dc->surface && dc->surface != default_bitmap) ? dc->surface : nullptr;
-                if (prev && __atomic_load_n(&prev->doomed, __ATOMIC_ACQUIRE)) {
-                    /* Doomed bitmap requires exclusive gdi_lock to destroy(); undo claim and fall back. */
-                    if (claimed) {
-                        __atomic_fetch_sub(&b->selected, 1, __ATOMIC_ACQ_REL);
-                        __atomic_store_n(&b->in_dc, nullptr, __ATOMIC_RELEASE);
+            gdi_bitmap *prev = (dc->surface && dc->surface != default_bitmap) ? dc->surface : nullptr;
+            if (!prev || !__atomic_load_n(&prev->doomed, __ATOMIC_ACQUIRE)) {
+                bool busy = false;
+                if (b != default_bitmap) {
+                    gdi_dc *expected = nullptr;
+                    if (!__atomic_compare_exchange_n(&b->in_dc, &expected, dc, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                        busy = (expected != dc);
+                    } else {
+                        __atomic_fetch_add(&b->selected, 1, __ATOMIC_ACQ_REL);
                     }
+                }
+                if (busy) {
+                    *out_old = nullptr;
+                    ok = true;
                 } else {
                     dc->surface = b;
                     dc->s.bitmap = b->handle;

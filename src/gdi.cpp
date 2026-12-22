@@ -61,7 +61,7 @@ void gdi_lock(void)
     /* Dekker: publish g_gdi_excl=1 with SEQ_CST, then drain all 64 reader stripes. */
     __atomic_exchange_n(&g_gdi_excl, 1u, __ATOMIC_SEQ_CST);
     for (uint32_t k = 0; k < 64u; k++) {
-        if (__builtin_expect(__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_ACQUIRE) != 0u, 0))
+        if (__builtin_expect(__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_SEQ_CST) != 0u, 0))
             gdi_wait_stripe_idle(k);
     }
     gdi_lock_depth = 1;
@@ -124,7 +124,7 @@ int tt_gdi::gdi_shared_try_enter(void)
         }
         tt_nosuspend_enter();
         __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
-        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) == 0u, 1))
+        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1))
             return s;
         __atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE);
         tt_nosuspend_leave();
@@ -228,7 +228,8 @@ DWORD gdi_object_count(bool peak)
 {
     gdi_guard g;
     DWORD n = gdi_live_locked();
-    return peak && gdi_peak > n ? gdi_peak : n;
+    DWORD peak_val = __atomic_load_n(&gdi_peak, __ATOMIC_RELAXED);
+    return peak && peak_val > n ? peak_val : n;
 }
 static bool type_matches(int want, int have);
 /* Caller must hold gdi_lock. Returns nullptr (without freeing o) when the table is full. */
@@ -244,7 +245,8 @@ HGDIOBJ tt_gdi::gdi_add_locked(gdi_obj *o)
     gdi_slot &sl = gdi_slots[i];
     sl.obj = o;
     if (o->stock) stock_count++;
-    if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
+    if (DWORD n = gdi_live_locked(); n > __atomic_load_n(&gdi_peak, __ATOMIC_RELAXED))
+        __atomic_store_n(&gdi_peak, n, __ATOMIC_RELAXED);
     sl.gen = (uint8_t)((sl.gen + 1u) & 0x7Fu);
     if (!sl.gen) sl.gen = 1u;
     uint8_t ext = ntgdi_ext_type(o->type);
@@ -288,6 +290,19 @@ HGDIOBJ tt_gdi::gdi_add_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
         e.UserPointer = 0;
     }
     __atomic_fetch_add(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
+    /* Cold GR_GDIOBJECTS_PEAK update: base = table_hwm - 1 - free_slots_n - stock_count is immutable
+     * under gdi_shared_guard and upper-bounds live; only sum stripes when base exceeds gdi_peak. */
+    uint32_t base = (table_hwm > 1u + free_slots_n + stock_count) ? (table_hwm - 1u - free_slots_n - stock_count) : 0u;
+    DWORD cur_peak = __atomic_load_n(&gdi_peak, __ATOMIC_RELAXED);
+    if (__builtin_expect(base > cur_peak, 0)) {
+        int64_t live = (int64_t)base;
+        for (uint32_t k = 0; k < 64u; k++) live += __atomic_load_n(&g_gdi_stripes[k].live_delta, __ATOMIC_RELAXED);
+        if (live > 0) {
+            DWORD lv = (DWORD)live;
+            while (lv > cur_peak &&
+                   !__atomic_compare_exchange_n(&gdi_peak, &cur_peak, lv, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+        }
+    }
     return h;
 }
 void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)

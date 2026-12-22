@@ -152,6 +152,7 @@ struct alignas(64) dc_blt_slot {
     int32_t  pitch;
     int32_t  w, h;
     uint32_t bmp_handle;
+    uint8_t  is_dib;
 };
 extern dc_blt_slot g_dc_blt[DC_FAST_SLOTS];
 struct gdi_shared_guard {

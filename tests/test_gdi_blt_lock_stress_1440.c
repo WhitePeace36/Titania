@@ -8,6 +8,7 @@
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -320,12 +321,176 @@ static void test_churn_and_gui_resources(void)
     CHECK(after == before, "GetGuiResources(GR_GDIOBJECTS) exact after 8T churn + thread exit");
 }
 
+/* 5. PAGE_NOACCESS & PAGE_GUARD DIB BitBlt SEH recovery (must not hit tt_host_fault_fatal or leak stripe) */
+static jmp_buf g_seh_jmp;
+static volatile DWORD g_seh_code = 0;
+static volatile LONG g_seh_armed = 0;
+
+static LONG CALLBACK blt_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    if (InterlockedCompareExchange(&g_seh_armed, 0, 1) == 1 &&
+        (c == EXCEPTION_ACCESS_VIOLATION || c == STATUS_GUARD_PAGE_VIOLATION)) {
+        g_seh_code = c;
+        longjmp(g_seh_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void test_dib_seh_recovery(void)
+{
+    void *veh = AddVectoredExceptionHandler(1, blt_veh);
+    CHECK(veh != NULL, "AddVectoredExceptionHandler");
+
+    uint32_t *sbits = NULL, *dbits = NULL;
+    HBITMAP sb = make_dib(64, -64, &sbits);
+    HBITMAP db = make_dib(64, -64, &dbits);
+    HDC sdc = CreateCompatibleDC(NULL);
+    HDC ddc = CreateCompatibleDC(NULL);
+    HGDIOBJ os = SelectObject(sdc, sb);
+    HGDIOBJ od = SelectObject(ddc, db);
+    for (int i = 0; i < 64 * 64; i++) sbits[i] = 0x00123456u;
+
+    /* Prime g_dc_blt with a normal fast-path BitBlt */
+    CHECK(BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY), "SEH prime BitBlt");
+
+    DWORD oldp = 0;
+    /* (a) PAGE_NOACCESS on source DIB */
+    CHECK(VirtualProtect(sbits, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect src PAGE_NOACCESS");
+    g_seh_code = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jmp) == 0) {
+        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
+        InterlockedExchange(&g_seh_armed, 0);
+    }
+    CHECK(g_seh_code == EXCEPTION_ACCESS_VIOLATION, "PAGE_NOACCESS src DIB raised ACCESS_VIOLATION");
+    CHECK(VirtualProtect(sbits, 4096, PAGE_READWRITE, &oldp), "restore src PAGE_READWRITE");
+
+    /* (b) PAGE_NOACCESS on dest DIB */
+    CHECK(VirtualProtect(dbits, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect dst PAGE_NOACCESS");
+    g_seh_code = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jmp) == 0) {
+        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
+        InterlockedExchange(&g_seh_armed, 0);
+    }
+    CHECK(g_seh_code == EXCEPTION_ACCESS_VIOLATION, "PAGE_NOACCESS dst DIB raised ACCESS_VIOLATION");
+    CHECK(VirtualProtect(dbits, 4096, PAGE_READWRITE, &oldp), "restore dst PAGE_READWRITE");
+
+    /* (c) PAGE_GUARD on dest DIB */
+    CHECK(VirtualProtect(dbits, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect dst PAGE_GUARD");
+    g_seh_code = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jmp) == 0) {
+        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
+        InterlockedExchange(&g_seh_armed, 0);
+    }
+    CHECK(g_seh_code == STATUS_GUARD_PAGE_VIOLATION, "PAGE_GUARD dst DIB raised GUARD_PAGE_VIOLATION");
+
+    /* (d) PAGE_GUARD on source DIB */
+    CHECK(VirtualProtect(sbits, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp), "VirtualProtect src PAGE_GUARD");
+    g_seh_code = 0;
+    InterlockedExchange(&g_seh_armed, 1);
+    if (setjmp(g_seh_jmp) == 0) {
+        BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY);
+        InterlockedExchange(&g_seh_armed, 0);
+    }
+    CHECK(g_seh_code == STATUS_GUARD_PAGE_VIOLATION, "PAGE_GUARD src DIB raised GUARD_PAGE_VIOLATION");
+
+    /* Verify exclusive gdi_lock() and fast BitBlt both still work cleanly (zero leaked stripe count) */
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(1, 2, 3));
+    CHECK(pen != NULL && DeleteObject(pen), "exclusive gdi_lock clean after SEH recovery");
+    CHECK(BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY), "post-SEH BitBlt succeeds");
+    CHECK((dbits[0] & 0x00FFFFFFu) == 0x00123456u, "post-SEH BitBlt pixel check");
+
+    SelectObject(sdc, os);
+    SelectObject(ddc, od);
+    DeleteDC(sdc);
+    DeleteDC(ddc);
+    DeleteObject(sb);
+    DeleteObject(db);
+    RemoveVectoredExceptionHandler(veh);
+}
+
+/* 6. GR_GDIOBJECTS_PEAK exactness across shared pool reuse + doomed-prev SelectObject + DDB BITSPIXEL parity */
+static void test_peak_doomed_and_ddb_parity(void)
+{
+    /* (a) GR_GDIOBJECTS_PEAK must rise when CreateCompatibleDC(NULL) re-activates a pooled slot */
+    HANDLE me = GetCurrentProcess();
+    DWORD cur = GetGuiResources(me, GR_GDIOBJECTS);
+    DWORD pk = GetGuiResources(me, GR_GDIOBJECTS_PEAK);
+    DWORD need = (pk > cur ? (pk - cur) : 0) + 4;
+    if (need > 512) need = 512;
+    HPEN *pens = (HPEN *)calloc(need + 2, sizeof(HPEN));
+    CHECK(pens != NULL, "calloc pens");
+    for (DWORD i = 0; i < need; i++) pens[i] = CreatePen(PS_SOLID, 1, RGB(i & 255, 0, 0));
+
+    HDC dc1 = CreateCompatibleDC(NULL);
+    CHECK(dc1 != NULL, "peak dc1");
+    DWORD pk_before = GetGuiResources(me, GR_GDIOBJECTS_PEAK);
+    CHECK(DeleteDC(dc1), "DeleteDC dc1 into pool");
+
+    /* Push live count up by +2 via slow-path pens (now live == pk_before + 1) */
+    pens[need]     = CreatePen(PS_SOLID, 1, RGB(10, 20, 30));
+    pens[need + 1] = CreatePen(PS_SOLID, 1, RGB(40, 50, 60));
+    DWORD pk_after_pens = GetGuiResources(me, GR_GDIOBJECTS_PEAK);
+    CHECK(pk_after_pens >= pk_before + 1, "GR_GDIOBJECTS_PEAK advanced by slow pens");
+
+    /* Now CreateCompatibleDC(NULL) hits the shared pool path -> live becomes pk_after_pens + 1 */
+    HDC dc2 = CreateCompatibleDC(NULL);
+    CHECK(dc2 != NULL, "peak dc2 from shared pool");
+    CHECK(DeleteDC(dc2), "DeleteDC dc2 back to pool");
+    DWORD pk_after_shared = GetGuiResources(me, GR_GDIOBJECTS_PEAK);
+    CHECK(pk_after_shared >= pk_after_pens + 1, "GR_GDIOBJECTS_PEAK updated by gdi_add_memdc_shared");
+
+    for (DWORD i = 0; i < need + 2; i++) if (pens[i]) DeleteObject(pens[i]);
+    free(pens);
+
+    /* (b) SelectObject replacing a doomed bitmap destroys it cleanly without losing the new bitmap */
+    uint32_t *b1 = NULL, *b2 = NULL;
+    HBITMAP hb1 = make_dib(16, -16, &b1);
+    HBITMAP hb2 = make_dib(16, -16, &b2);
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ def = SelectObject(dc, hb1);
+    CHECK(def != NULL && DeleteObject(hb1), "doom selected hb1");
+    CHECK(GetObjectType(hb1) == OBJ_BITMAP, "doomed hb1 stays alive while selected");
+    CHECK(SelectObject(dc, hb2) == hb1, "SelectObject over doomed hb1 succeeds");
+    CHECK(GetObjectType(hb1) == 0, "doomed hb1 destroyed upon deselect");
+    CHECK(SelectObject(dc, def) == hb2, "deselect hb2");
+    CHECK(DeleteDC(dc) && DeleteObject(hb2), "cleanup doomed test");
+
+    /* (c) Non-DIB 32bpp vs 16bpp DDB SelectObject depth compatibility + 32bpp DDB BitBlt */
+    HBITMAP ddb32 = CreateBitmap(16, 16, 1, 32, NULL);
+    HBITMAP ddb16 = CreateBitmap(16, 16, 1, 16, NULL);
+    HDC ddc = CreateCompatibleDC(NULL);
+    CHECK(ddb32 != NULL && ddb16 != NULL, "CreateBitmap 32bpp & 16bpp DDBs");
+    CHECK(SelectObject(ddc, ddb16) == NULL, "16bpp DDB rejected on 32bpp memDC");
+    HGDIOBJ o32 = SelectObject(ddc, ddb32);
+    CHECK(o32 != NULL && o32 != HGDI_ERROR, "32bpp DDB accepted on 32bpp memDC");
+    uint32_t *spx = NULL;
+    HBITMAP sdib = make_dib(16, -16, &spx);
+    for (int i = 0; i < 16 * 16; i++) spx[i] = 0x00ABCDEFu;
+    HDC sdc = CreateCompatibleDC(NULL);
+    HGDIOBJ os = SelectObject(sdc, sdib);
+    CHECK(BitBlt(ddc, 0, 0, 16, 16, sdc, 0, 0, SRCCOPY), "BitBlt DIB -> 32bpp DDB");
+    CHECK((GetPixel(ddc, 5, 5) & 0x00FFFFFFu) == RGB(0xAB, 0xCD, 0xEF), "32bpp DDB pixel parity");
+    SelectObject(sdc, os);
+    SelectObject(ddc, o32);
+    DeleteDC(sdc);
+    DeleteDC(ddc);
+    DeleteObject(sdib);
+    DeleteObject(ddb32);
+    DeleteObject(ddb16);
+}
+
 int main(void)
 {
     test_blt_parity_and_invalidation();
     test_concurrent_blt_delete_race();
     test_select_bitmap_exclusivity();
     test_churn_and_gui_resources();
+    test_dib_seh_recovery();
+    test_peak_doomed_and_ddb_parity();
 
     if (g_fail != 0) {
         printf("TEST_GDI_BLT_LOCK_STRESS_1440 FAILED (%ld failures)\n", (long)g_fail);

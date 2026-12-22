@@ -1389,6 +1389,7 @@ static void ensure_thread_dtor(void *p)
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
     { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
+    { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
     if (t->msgq) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
@@ -2064,6 +2065,7 @@ static void *thread_trampoline(void *p)
         { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
+        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
         tt_dbg_thread_teardown(t);
         tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
         thread_list_remove(t);
@@ -2119,6 +2121,7 @@ static void *thread_trampoline(void *p)
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
     { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }            /* IoCancelThreadIo (iocp/uring/sock/pipe/dirwatch/comm/flocks/http/hid) */
     { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* opengl32: the context still current on it */
+    { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
     thread_list_remove(t);
@@ -2187,6 +2190,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         { extern void tt_fls_thread_free(tt_thread *); tt_fls_thread_free(t); }
         { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(false); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }   /* (no ERROR_BUSY on its context for good) */
+        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
         tt_dbg_thread_teardown(t);
         thread_list_remove(t);
     } else {
@@ -2207,6 +2211,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
         { extern void tt_io_thread_exit(tt_thread *); tt_io_thread_exit(t); }
         { extern void tt_gl_thread_exit(void); tt_gl_thread_exit(); }
+        { extern void tt_gdi_thread_exit(void); tt_gdi_thread_exit(); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
         thread_list_remove(t);
     }
