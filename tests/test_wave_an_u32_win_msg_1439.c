@@ -404,7 +404,7 @@ static void test_capture_enable_msgonly_syskey_deskfg(void)
           "key with focus==NULL expected WM_SYSKEYDOWN/UP (sys=%d/%d reg=%d)",
           g_syskey_down, g_syskey_up, g_regkey_down);
 
-    /* SetForegroundWindow(GetDesktopWindow()) keeps SetFocus thread-local (user32:win:3858) */
+    /* SetForegroundWindow(GetDesktopWindow()) keeps SetFocus thread-local across unattached threads (user32:win:3858) */
     SetForegroundWindow(GetDesktopWindow());
     SetFocus(h1);
     CHECK(GetFocus() == h1 && GetActiveWindow() == h1 && GetForegroundWindow() == NULL,
@@ -413,6 +413,153 @@ static void test_capture_enable_msgonly_syskey_deskfg(void)
 
     DestroyWindow(h2);
     DestroyWindow(h1);
+}
+
+/* ---- 11b. Review items #1, #3, #4: multi-thread desktop_fg, xthread HWND_MESSAGE SWP, active-min restore ---- */
+typedef struct {
+    HANDLE ready, go, done;
+    HWND hwnd;
+    HWND focus_got, active_got, fg_got;
+    int setfocus_seen;
+} DeskFgWorkerCtx;
+
+static LRESULT CALLBACK xmsg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    DeskFgWorkerCtx *c = (DeskFgWorkerCtx *)GetWindowLongPtrA(h, GWLP_USERDATA);
+    if (c && m == WM_SETFOCUS) c->setfocus_seen++;
+    return DefWindowProcA(h, m, wp, lp);
+}
+
+static DWORD WINAPI deskfg_worker(LPVOID arg)
+{
+    DeskFgWorkerCtx *c = (DeskFgWorkerCtx *)arg;
+    c->hwnd = CreateWindowExA(0, "STATIC", "dfw", WS_OVERLAPPEDWINDOW,
+                              10, 10, 80, 60, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    SetEvent(c->ready);
+    WaitForSingleObject(c->go, 5000);
+    SetFocus(c->hwnd);
+    c->focus_got = GetFocus();
+    c->active_got = GetActiveWindow();
+    c->fg_got = GetForegroundWindow();
+    SetEvent(c->done);
+    Sleep(30);
+    DestroyWindow(c->hwnd);
+    return 0;
+}
+
+static DWORD WINAPI xmsg_worker(LPVOID arg)
+{
+    DeskFgWorkerCtx *c = (DeskFgWorkerCtx *)arg;
+    WNDCLASSA wc = { 0 };
+    wc.lpfnWndProc = xmsg_proc;
+    wc.hInstance = GetModuleHandleA(NULL);
+    wc.lpszClassName = "WaveANXMsgCls";
+    RegisterClassA(&wc);
+    c->hwnd = CreateWindowExA(0, "WaveANXMsgCls", "xm", WS_OVERLAPPED, 0, 0, 10, 10,
+                              HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    SetWindowLongPtrA(c->hwnd, GWLP_USERDATA, (LONG_PTR)c);
+    SetEvent(c->ready);
+    while (WaitForSingleObject(c->go, 10) == WAIT_TIMEOUT) pump_all();
+    pump_all();
+    c->focus_got = GetFocus();
+    SetEvent(c->done);
+    DestroyWindow(c->hwnd);
+    return 0;
+}
+
+static int g_rst_ncact, g_rst_wpc, g_rst_ncpaint, g_rst_erase;
+static LRESULT CALLBACK restore_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    if (m == WM_NCACTIVATE && wp) g_rst_ncact++;
+    else if (m == WM_WINDOWPOSCHANGING) g_rst_wpc++;
+    else if (m == WM_NCPAINT) g_rst_ncpaint++;
+    else if (m == WM_ERASEBKGND) g_rst_erase++;
+    return DefWindowProcA(h, m, wp, lp);
+}
+
+static void test_desktop_fg_xmsg_and_restore(void)
+{
+    HWND h1 = CreateWindowExA(0, "STATIC", "d1", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              10, 10, 100, 80, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    SetForegroundWindow(h1);
+
+    /* Review #1: 2 unattached threads calling SetFocus under desktop_fg stay isolated;
+     * SetActiveWindow(NULL) clears thread-local active; SetForegroundWindow clears desktop_fg. */
+    SetForegroundWindow(GetDesktopWindow());
+    SetFocus(h1);
+    DeskFgWorkerCtx wc = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
+                           CreateEventA(NULL, TRUE, FALSE, NULL), NULL, NULL, NULL, NULL, 0 };
+    HANDLE th = CreateThread(NULL, 0, deskfg_worker, &wc, 0, NULL);
+    WaitForSingleObject(wc.ready, 5000);
+    SetEvent(wc.go);
+    WaitForSingleObject(wc.done, 5000);
+    CHECK(wc.focus_got == wc.hwnd && wc.active_got == wc.hwnd && wc.fg_got == NULL,
+          "worker SetFocus under desktop_fg isolated (f=%p a=%p fg=%p)",
+          (void *)wc.focus_got, (void *)wc.active_got, (void *)wc.fg_got);
+    CHECK(GetFocus() == h1 && GetActiveWindow() == h1 && GetForegroundWindow() == NULL,
+          "main thread focus/active preserved under desktop_fg (f=%p a=%p fg=%p)",
+          (void *)GetFocus(), (void *)GetActiveWindow(), (void *)GetForegroundWindow());
+    CHECK(SetActiveWindow(NULL) == h1 && GetActiveWindow() == NULL,
+          "SetActiveWindow(NULL) must clear thread-local active under desktop_fg (got %p)",
+          (void *)GetActiveWindow());
+    WaitForSingleObject(th, 5000);
+    CloseHandle(th);
+    CloseHandle(wc.ready); CloseHandle(wc.go); CloseHandle(wc.done);
+
+    /* Activation clears desktop_fg so subsequent SetFocus participates in foreground */
+    SetForegroundWindow(h1);
+    CHECK(GetForegroundWindow() == h1, "SetForegroundWindow(h1) restored foreground");
+    HWND h2 = CreateWindowExA(0, "STATIC", "d2", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              20, 20, 100, 80, NULL, NULL, GetModuleHandleA(NULL), NULL);
+    SetFocus(h1);
+    CHECK(GetForegroundWindow() == h1 && GetFocus() == h1,
+          "SetFocus after desktop_fg cleared updates global foreground (fg=%p f=%p)",
+          (void *)GetForegroundWindow(), (void *)GetFocus());
+
+    /* Review #3: cross-thread SetWindowPos on HWND_MESSAGE clears focus without focusing hmsg */
+    DeskFgWorkerCtx xm = { CreateEventA(NULL, TRUE, FALSE, NULL), CreateEventA(NULL, TRUE, FALSE, NULL),
+                           CreateEventA(NULL, TRUE, FALSE, NULL), NULL, NULL, NULL, NULL, 0 };
+    HANDLE xth = CreateThread(NULL, 0, xmsg_worker, &xm, 0, NULL);
+    WaitForSingleObject(xm.ready, 5000);
+    SetForegroundWindow(h1);
+    SetFocus(h1);
+    SetWindowPos(xm.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+    SetEvent(xm.go);
+    WaitForSingleObject(xm.done, 5000);
+    CHECK(GetFocus() == NULL && xm.focus_got == NULL && xm.setfocus_seen == 0,
+          "cross-thread HWND_MESSAGE SWP must clear focus without WM_SETFOCUS (f=%p wf=%p sf=%d)",
+          (void *)GetFocus(), (void *)xm.focus_got, xm.setfocus_seen);
+    WaitForSingleObject(xth, 5000);
+    CloseHandle(xth);
+    CloseHandle(xm.ready); CloseHandle(xm.go); CloseHandle(xm.done);
+
+    DestroyWindow(h2);
+    DestroyWindow(h1);
+
+    /* Review #4: active minimized restore SW_RESTORE vs SW_SHOWNOACTIVATE */
+    WNDCLASSA rwc = { 0 };
+    rwc.lpfnWndProc = restore_proc;
+    rwc.hInstance = GetModuleHandleA(NULL);
+    rwc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+    rwc.lpszClassName = "WaveANRestoreCls";
+    RegisterClassA(&rwc);
+    HWND hr = CreateWindowExA(0, "WaveANRestoreCls", "rst", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                              20, 20, 120, 100, NULL, NULL, rwc.hInstance, NULL);
+    ShowWindow(hr, SW_MINIMIZE);
+    SetActiveWindow(hr);
+    CHECK(GetActiveWindow() == hr, "hr active while minimized");
+    g_rst_ncact = g_rst_wpc = g_rst_ncpaint = g_rst_erase = 0;
+    ShowWindow(hr, SW_RESTORE);
+    CHECK(g_rst_ncact >= 1 && g_rst_wpc >= 1 && g_rst_ncpaint >= 1 && g_rst_erase >= 1,
+          "active minimized SW_RESTORE expected NCACT+WPC+NCPAINT+ERASE (got %d,%d,%d,%d)",
+          g_rst_ncact, g_rst_wpc, g_rst_ncpaint, g_rst_erase);
+
+    ShowWindow(hr, SW_MINIMIZE);
+    SetActiveWindow(hr);
+    g_rst_ncact = g_rst_wpc = g_rst_ncpaint = g_rst_erase = 0;
+    ShowWindow(hr, SW_SHOWNOACTIVATE);
+    CHECK(g_rst_ncact == 0, "active minimized SW_SHOWNOACTIVATE must NOT send WM_NCACTIVATE (got %d)", g_rst_ncact);
+    DestroyWindow(hr);
 }
 
 /* ---- 12. Owned-window Z-order (user32:win:12077,12274,12309,12334,12483,12485,12507) ---- */
@@ -453,6 +600,13 @@ static void test_owned_zorder(void)
     SetForegroundWindow(h2);
     SetWindowPos(h1, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     CHECK(is_above(h1, h2), "HWND_NOTOPMOST activating inactive h1 raises h1 > h2");
+
+    /* Review #2: owned -> HWND_TOPMOST -> HWND_BOTTOM clears owner from promoted_owners so unrelated HWND_TOP rises above both */
+    SetWindowPos(owned, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(owned, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    SetWindowPos(h2, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    CHECK(is_above(h2, owned) && is_above(owned, h1),
+          "owned TOPMOST->BOTTOM clears owner promotion so unrelated HWND_TOP rises above owned & owner");
 
     /* SW_MINIMIZE demotes non-topmost window to HWND_BOTTOM */
     SetForegroundWindow(h1);
@@ -702,6 +856,7 @@ int main(void)
     test_attach_detach_bg_focus();
     test_modal_dialog_owner_enable();
     test_capture_enable_msgonly_syskey_deskfg();
+    test_desktop_fg_xmsg_and_restore();
     test_owned_zorder();
     test_redraw_rgn_printwindow();
     test_sendmessagetimeout();

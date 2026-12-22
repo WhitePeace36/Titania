@@ -988,24 +988,30 @@ after_owner_wpc:
         if (own_input_queue(nw)) {
             tt_SetFocus(nw->message_only ? NULL : nh);
         } else {
-            HWND of = __atomic_exchange_n(&focus_hwnd, nh, __ATOMIC_ACQ_REL);
-            if (of != nh) {
+            HWND nf = nw->message_only ? NULL : nh;
+            HWND of = __atomic_exchange_n(&focus_hwnd, nf, __ATOMIC_ACQ_REL);
+            if (of != nf) {
                 if (of) {
                     if (tt_window *ofw = tt_window_get(of); ofw && !ofw->destroyed)
-                        send_notify(of, WM_KILLFOCUS, (WPARAM)nh, 0);
+                        send_notify(of, WM_KILLFOCUS, (WPARAM)nf, 0);
                 }
-                if (tt_window *nfw = tt_window_get(nh); nfw && !nfw->destroyed)
-                    send_notify(nh, WM_SETFOCUS, (WPARAM)of, 0);
-                tt_imm_focus_changed(of, nh);
+                if (nf) {
+                    if (tt_window *nfw = tt_window_get(nf); nfw && !nfw->destroyed)
+                        send_notify(nf, WM_SETFOCUS, (WPARAM)of, 0);
+                }
+                tt_imm_focus_changed(of, nf);
             }
         }
     }
 }
-static bool desktop_fg;   /* SetForegroundWindow(GetDesktopWindow()): SetFocus stays thread-local until foreground returns */
+bool tt_user32::desktop_fg;   /* SetForegroundWindow(GetDesktopWindow()): SetFocus/SetActiveWindow stay thread-local until foreground returns */
+static inline bool fg_allowed(void)
+{
+    return (!tt_wl_available() || tt_wl_may_activate()) && !__atomic_load_n(&desktop_fg, __ATOMIC_ACQUIRE);
+}
 static bool foreground(tt_window *w, bool flash)
 {
     if (hooked(WH_CBT_) && active_hwnd != w->hwnd && (cbt_refuses_activation(w->hwnd, false) || w->destroyed)) return false;
-    __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
     if (!tt_wl_available()) { activate_change(w); tt_wnf_foreground(true); return true; }   /* no compositor to decide: the process is the foreground one */
     if (w->wl ? !tt_wl_activate(w->wl) : !tt_wl_may_activate()) {   /* (a window never shown: whether the process may) */
         if (flash && w->wl) tt_wl_demand_attention(w->wl);
@@ -1133,6 +1139,7 @@ static HWND bg_focus_get_queue(DWORD tid)
 }
 static HWND bg_focus_swap_queue(DWORD tid, HWND nh)
 {
+    if (!nh && !__atomic_load_n(&bg_focus_nonempty, __ATOMIC_ACQUIRE)) return NULL;
     std::vector<DWORD> tids;
     attached_queue_tids(tid, tids);
     auto in_q = [&](tt_window *tw) {
@@ -1316,11 +1323,11 @@ static WINAPI HWND tt_SetActiveWindow(HWND h)
     HWND o = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *ow = o ? tt_window_get(o) : nullptr;
     bool owns_fg = !ow || ow->destroyed || own_input_queue(ow);
-    bool fg_mine = owns_fg && !__atomic_load_n(&desktop_fg, __ATOMIC_ACQUIRE);
+    bool fg_mine = owns_fg && fg_allowed();
     HWND prev = tt_GetActiveWindow();
     if (!h) {
         if (!prev) return NULL;
-        if (owns_fg) {
+        if (fg_mine && o) {
             activate_change(nullptr);
         } else {
             struct tt_msgq *q = my_queue();
@@ -1387,7 +1394,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (!h) {
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
-        bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
+        bool fg_mine = (!act_w || act_w->destroyed || own_input_queue(act_w)) && fg_allowed();
         if (!fg_mine) {
             HWND o = bg_focus_get_queue(my_tid);
             if (!o) return NULL;
@@ -1422,7 +1429,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     else if (!tt_xembed_owns_child(h)) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     HWND cur_act0 = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     tt_window *act_w0 = cur_act0 ? tt_window_get(cur_act0) : nullptr;
-    bool fg_mine0 = !act_w0 || act_w0->destroyed || own_input_queue(act_w0);
+    bool fg_mine0 = (!act_w0 || act_w0->destroyed || own_input_queue(act_w0)) && fg_allowed();
     HWND cur = fg_mine0 ? __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) : bg_focus_get_queue(my_tid);
     if (cur == h) return h;
     bool bg_mode = false;
@@ -1454,9 +1461,9 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
         }
         HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
         tt_window *act_w = cur_act ? tt_window_get(cur_act) : nullptr;
-        bool fg_mine = !act_w || act_w->destroyed || own_input_queue(act_w);
+        bool fg_mine = (!act_w || act_w->destroyed || own_input_queue(act_w)) && fg_allowed();
         bg_mode = !fg_mine;
-        bool can_fg = fg_mine && !__atomic_load_n(&desktop_fg, __ATOMIC_ACQUIRE);
+        bool can_fg = fg_mine;
         HWND prev_act = can_fg ? cur_act : tt_GetActiveWindow();
         if (top && top->hwnd != prev_act && !tt_is_child(top) && !top->message_only && !top->minimized && own_input_queue(top)) {
             HWND orig_cur = cur;
@@ -1510,7 +1517,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (!nw) {
         if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
         HWND o = __atomic_exchange_n(&focus_hwnd, h, __ATOMIC_ACQ_REL);
-    bg_focus_swap_queue(my_tid, NULL);
+        bg_focus_swap_queue(my_tid, NULL);
         HWND prev_f = (o == h) ? cur : o;
         tt_window *pw = tt_window_get(prev_f);
         HWND ret = pw ? (own_input_queue(pw) ? prev_f : NULL) : (prev_f && tt_xembed_owns_child(prev_f) ? prev_f : NULL);

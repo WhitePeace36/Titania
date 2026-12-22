@@ -277,11 +277,12 @@ static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = N
     tt_wev_send(pids, q);
 }
 void tt_user32::window_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, 0 /* OBJID_WINDOW */, 0 /* CHILDID_SELF */, w->thread); }
-void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w ? w->hwnd : NULL, -4 /* OBJID_CLIENT */, 0 /* CHILDID_SELF */, w ? w->thread : tt_ensure_thread()); }
+void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w ? w->hwnd : NULL, -4 /* OBJID_CLIENT */, 0 /* CHILDID_SELF */, w ? w->thread : NULL); }
 /* the foreground window changes (GetForegroundWindow): EVENT_SYSTEM_FOREGROUND for a new one */
 void tt_user32::set_active(tt_window *w)
 {
     HWND h = w ? w->hwnd : NULL;
+    if (w) __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
     if (__atomic_exchange_n(&active_hwnd, h, __ATOMIC_ACQ_REL) != h && w) {
         if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
         window_event(EVENT_SYSTEM_FOREGROUND_, w);
@@ -1903,7 +1904,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (no_act) sf |= SWP_NOACTIVATE;
     if (new_min && (tt_is_child(w) || no_act)) sf |= SWP_NOZORDER;
 
-    if (was_min && !new_min && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
+    if (was_min && !new_min && !no_act && !tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
         send(WM_NCACTIVATE, TRUE, 0);
         if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
         WINDOWPOS pre_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, SWP_NOSIZE | SWP_NOMOVE };
@@ -2690,6 +2691,7 @@ bool tt_user32::set_zorder(tt_window *w, HWND after, bool no_owner_zorder, std::
             std::vector<tt_window *> owners;
             collect_nontopmost_owners(w, owners);
             if (!owners.empty()) {
+                for (tt_window *ow : owners) promoted_owners.erase(ow->hwnd);
                 tt_window *base = owners.back();
                 place_bottom(base);
                 for (int i = (int)owners.size() - 2; i >= 0; i--) {
