@@ -2462,6 +2462,9 @@ static WINAPI BOOL tt_IsCharLowerW(WCHAR c)
 /* ------------------------------------------------------------------ DeferWindowPos, thread info and small helpers */
 
 struct defer_entry { HWND h, after; int x, y, cx, cy; UINT flags; };
+namespace tt_user32 {
+BOOL end_defer_window_pos_batch(HWND *h, HWND *after, int *x, int *y, int *cx, int *cy, UINT *flags, size_t count);
+}
 struct defer_set { DWORD magic; std::vector<defer_entry> v; };
 #define ERROR_INVALID_DWP_HANDLE 1405
 static std::vector<defer_set *> dwp_live;                    /* valid HDWPs (win_lock): never dereference a bad one */
@@ -2535,8 +2538,22 @@ static WINAPI BOOL tt_EndDeferWindowPos(HANDLE d)
                 return TRUE;
         }
     }
-    for (auto &e : v) if (tt_window_get(e.h) && !tt_SetWindowPos(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags)) ok = FALSE;
-    return ok;
+    if (v.empty()) return TRUE;
+    if (v.size() == 1) {
+        auto &e = v[0];
+        if (tt_window_get(e.h) && !tt_SetWindowPos(e.h, e.after, e.x, e.y, e.cx, e.cy, e.flags)) ok = FALSE;
+        return ok;
+    }
+    const size_t n = v.size();
+    std::vector<HWND> vh(n), va(n);
+    std::vector<int> vx(n), vy(n), vcx(n), vcy(n);
+    std::vector<UINT> vf(n);
+    for (size_t i = 0; i < n; i++) {
+        vh[i] = v[i].h; va[i] = v[i].after;
+        vx[i] = v[i].x; vy[i] = v[i].y; vcx[i] = v[i].cx; vcy[i] = v[i].cy;
+        vf[i] = v[i].flags;
+    }
+    return tt_user32::end_defer_window_pos_batch(vh.data(), va.data(), vx.data(), vy.data(), vcx.data(), vcy.data(), vf.data(), n);
 }
 
 bool tt_caret_info(HWND *h, RECT *r, bool *visible);   /* stdctrls.cpp */

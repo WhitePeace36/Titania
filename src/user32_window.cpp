@@ -1927,8 +1927,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     }
     bool hide_no_activate = (from_swp && cmd == -1);
     if (hide_no_activate) cmd = SW_HIDE;
+    constexpr int SW_NORMALNA = 0xCC;
     bool was = w->visible && !w->no_redraw, was_min = w->minimized, was_max = w->maximized;
-    if (!from_swp && (cmd < 0 || cmd > 11)) return was ? 0x18 : FALSE;
+    if (!from_swp && cmd != SW_NORMALNA && (cmd < 0 || cmd > 11)) return was ? 0x18 : FALSE;
     if (!from_swp && cmd == 11 /* SW_FORCEMINIMIZE */ && (tt_is_child(w) || !was)) return was ? 0x18 : FALSE;
 
     if (from_swp) {
@@ -1978,10 +1979,11 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
     bool want_min = cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */;
     bool want_max = cmd == SW_SHOWMAXIMIZED;
-    bool want_restore = cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */;
+    bool want_restore = cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == SW_NORMALNA;
     bool is_minmax = want_min || want_max || (want_restore && (was_min || was_max));
 
     if (!is_minmax) {
+        if (cmd == SW_NORMALNA) return was ? 0x18 : FALSE;
         bool show = cmd != SW_HIDE;
         if (show == was && cmd != 8 /* SW_SHOWNA */) {
             if (show && w->wl && !w->minimized && cmd != 4 &&
@@ -2065,7 +2067,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         new_max = true;
     } else if (was_min) {
         new_min = false;
-        new_max = (cmd == 4 /* SW_SHOWNOACTIVATE */) ? false : (was_max || placement_restore_to_max(h));
+        new_max = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == SW_NORMALNA) ? false : (was_max || placement_restore_to_max(h));
     }
     if ((new_min && !was_min) || (new_max && !was_max && !was_min)) {
         if (!was_max && !was_min && !w->fullscreen) {
@@ -2098,12 +2100,12 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (w->minimized != was_min) tt_dcomp_window_changed();
     placement_on_show(w, was_min, was_max, cmd);
 
-    if (w->wl && !w->minimized && cmd != 4 && cmd != 8 &&
+    if (w->wl && !w->minimized && cmd != 4 && cmd != 8 && cmd != SW_NORMALNA &&
         !(w->exstyle & 0x08000000u) && !(w->style & WS_DISABLED) && !w->overlay && !w->wl_popup &&
         (was_min || (was && tt_wl_has_runtime_token())))
         tt_wl_activate(w->wl);
 
-    bool no_act = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == SW_MINIMIZE || cmd == 11 /* SW_FORCEMINIMIZE */ ||
+    bool no_act = (cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == SW_NORMALNA || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == SW_MINIMIZE || cmd == 11 /* SW_FORCEMINIMIZE */ ||
                    w->overlay || w->wl_popup || w->message_only || (w->exstyle & 0x08000000u) || (w->style & WS_DISABLED));
     UINT sf = 0x8000u /* SWP_STATECHANGED */ | SWP_FRAMECHANGED;
     if (((cmd == SW_SHOWNORMAL && (w->exstyle & 0x40u)) ? !w->visible : !was) || cmd == SW_MINIMIZE) sf |= SWP_SHOWWINDOW;

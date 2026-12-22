@@ -138,7 +138,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* C runtime */
     { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "ism", "user32" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
+    { "user32", "user32" }, { "ism", "user32" }, { "kbdus", "kbdus" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" },
 #ifndef __x86_64__

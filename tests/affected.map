@@ -8215,3 +8215,10 @@ src/mfsession.cpp              ^wave_ca_mf_dinput_1439\b
 src/mfsinks.cpp                ^wave_ca_mf_dinput_1439\b
 src/mfplat.cpp                 ^wave_ca_mf_dinput_1439\b
 tests/test_wave_ca_mf_dinput_1439.c ^wave_ca_mf_dinput_1439\b
+src/kbdlayout.cpp              ^(wave_cd_dwp_kbdus_1439|keyboard)\b
+src/loader_builtin.cpp         ^(wave_cd_dwp_kbdus_1439|export_parity)\b
+src/controls.cpp               ^(wave_cd_dwp_kbdus_1439|wave_br_mdi_scroll_1439|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/user32_geom.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|wave_bm_u32_burn2_1439|winhier)\b
+src/user32_misc.cpp            ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|msgqueue)\b
+src/user32_window.cpp          ^(wave_cd_dwp_kbdus_1439|wave_by_u32_burn3_1439|wave_br_mdi_scroll_1439|winhier)\b
+tests/test_wave_cd_dwp_kbdus_1439.c ^wave_cd_dwp_kbdus_1439\b

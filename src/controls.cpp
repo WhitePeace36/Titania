@@ -1319,7 +1319,7 @@ constexpr int GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, GWLP_ID_ = -12, GCL_STYLE_ =
 constexpr UINT GW_HWNDNEXT_ = 2, GW_OWNER_ = 4, GW_CHILD_ = 5;
 constexpr UINT SWP_NOSIZE_ = 0x1, SWP_NOMOVE_ = 0x2, SWP_NOZORDER_ = 0x4, SWP_NOREDRAW_ = 0x8, SWP_NOACTIVATE_ = 0x10,
     SWP_FRAMECHANGED_ = 0x20, SWP_SHOWWINDOW_ = 0x40, SWP_HIDEWINDOW_ = 0x80;
-constexpr int SW_HIDE_ = 0, SW_SHOWNORMAL_ = 1, SW_MAXIMIZE_ = 3, SW_SHOWNOACTIVATE_ = 4, SW_SHOW_ = 5;
+constexpr int SW_HIDE_ = 0, SW_SHOWNORMAL_ = 1, SW_MAXIMIZE_ = 3, SW_SHOWNOACTIVATE_ = 4, SW_SHOW_ = 5, SW_NORMALNA_ = 0xCC;
 constexpr UINT MF_BYCOMMAND_ = 0, MF_GRAYED_ = 0x1, MF_DISABLED_ = 0x2, MF_BITMAP_ = 0x4, MF_CHECKED_ = 0x8,
     MF_BYPOSITION_ = 0x400, MF_SEPARATOR_ = 0x800, MF_HELP_ = 0x4000;
 constexpr UINT MIIM_ID_ = 0x2, MIIM_SUBMENU_ = 0x4, MIIM_DATA_ = 0x20, MIIM_BITMAP_ = 0x80, MIIM_FTYPE_ = 0x100;
@@ -1356,6 +1356,9 @@ struct mdi_user32 {   /* only function pointers: mdi_api checks them all */
     MDI_FN(HWND, GetParent, HWND);
     MDI_FN(HWND, GetWindow, HWND, UINT);
     MDI_FN(BOOL, SetWindowPos, HWND, HWND, int, int, int, int, UINT);
+    MDI_FN(HANDLE, BeginDeferWindowPos, int);
+    MDI_FN(HANDLE, DeferWindowPos, HANDLE, HWND, HWND, int, int, int, int, UINT);
+    MDI_FN(BOOL, EndDeferWindowPos, HANDLE);
     MDI_FN(BOOL, ShowWindow, HWND, int);
     MDI_FN(BOOL, MoveWindow, HWND, int, int, int, int, BOOL);
     MDI_FN(BOOL, IsWindowEnabled, HWND);
@@ -1662,7 +1665,18 @@ static LRESULT mdi_destroy(const mdi_user32 *u, HWND client, HWND child)
     if (!mdi_get(u, client, &ci) || !mdi_child_of(u, client, child)) return 0;
     if (child == ci.active) {
         if (HWND next = mdi_next(u, client, child, true, 0)) {
-            u->SetWindowPos(next, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
+            tt_window *cw = tt_window_get(client);
+            if (ci.maxed && cw && cw->visible && !cw->no_redraw) {
+                cw->no_redraw = true;
+                cw->style &= ~WS_VISIBLE_;
+            }
+            if (HANDLE dwp = u->BeginDeferWindowPos(2)) {
+                if (HANDLE d2 = u->DeferWindowPos(dwp, next, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_)) dwp = d2;
+                if (HANDLE d2 = u->DeferWindowPos(dwp, child, HWND_BOTTOM_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_ | SWP_NOACTIVATE_)) dwp = d2;
+                u->EndDeferWindowPos(dwp);
+            } else {
+                u->SetWindowPos(next, HWND_TOP_, 0, 0, 0, 0, SWP_NOMOVE_ | SWP_NOSIZE_);
+            }
             mdi_unmaximized(u, client, child);   /* (the next one has no maximize box) */
             u->ShowWindow(client, SW_SHOW_);
             u->SendMessageW(client, WM_MDIREFRESHMENU_, 0, 0);
@@ -2053,7 +2067,7 @@ static LRESULT mdichild_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool uni)
             mdi_set(client, [&](mdi_info &i) { i.maxed = h; i.maxed_gone = false; });
             if (prev_max) {   /* one maximized child at a time: restore previous without extra frame redraw */
                 u->SendMessageW(prev_max, WM_SETREDRAW_, FALSE, 0);
-                u->ShowWindow(prev_max, SW_SHOWNOACTIVATE_);
+                u->ShowWindow(prev_max, SW_NORMALNA_);
                 u->SendMessageW(prev_max, WM_SETREDRAW_, TRUE, 0);
                 if (!mdi_get(u, client, &ci) || ci.maxed != h) return def();
                 mdi_unaugment(u, frame, nullptr, false);

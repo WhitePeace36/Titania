@@ -680,3 +680,168 @@ bool tt_kbd_unload(HANDLE hkl)
         }
     return false;
 }
+
+/* ---- kbdus.dll: Win11 US keyboard layout descriptor (64-bit KBD_LONG_POINTER ABI for x64 & WOW64) ---- */
+namespace {
+struct kbd_vk_to_bit { BYTE vk, mod_bits; };
+struct alignas(8) kbd_modifiers {
+    alignas(8) uint64_t pVkToBit;
+    WORD wMaxModBits;
+    BYTE ModNumber[8];
+};
+struct kbd_vk_to_wchars2 { BYTE vk, attr; WCHAR wch[2]; };
+struct kbd_vk_to_wchars3 { BYTE vk, attr; WCHAR wch[3]; };
+struct kbd_vk_to_wchars4 { BYTE vk, attr; WCHAR wch[4]; };
+struct alignas(8) kbd_vk_to_wchar_table {
+    alignas(8) uint64_t pVkToWchars;
+    BYTE nModifications;
+    BYTE cbSize;
+};
+struct alignas(8) kbd_vsc_lpwstr {
+    BYTE vsc;
+    alignas(8) uint64_t pwsz;
+};
+struct kbd_vsc_vk {
+    BYTE vsc;
+    uint16_t vk;
+};
+struct alignas(8) kbd_tables64 {
+    alignas(8) uint64_t pCharModifiers;
+    alignas(8) uint64_t pVkToWcharTable;
+    alignas(8) uint64_t pDeadKey;
+    alignas(8) uint64_t pKeyNames;
+    alignas(8) uint64_t pKeyNamesExt;
+    alignas(8) uint64_t pKeyNamesDead;
+    alignas(8) uint64_t pusVSCtoVK;
+    BYTE bMaxVSCtoVK;
+    alignas(8) uint64_t pVSCtoVK_E0;
+    alignas(8) uint64_t pVSCtoVK_E1;
+    DWORD fLocaleFlags;
+    BYTE nLgMax;
+    BYTE cbLgEntry;
+    alignas(8) uint64_t pLigature;
+    DWORD dwType;
+    DWORD dwSubType;
+};
+static_assert(offsetof(kbd_tables64, pCharModifiers) == 0);
+static_assert(offsetof(kbd_tables64, pusVSCtoVK) == 48);
+static_assert(offsetof(kbd_tables64, bMaxVSCtoVK) == 56);
+static_assert(offsetof(kbd_tables64, pVSCtoVK_E0) == 64);
+static_assert(offsetof(kbd_tables64, pVSCtoVK_E1) == 72);
+static_assert(offsetof(kbd_tables64, fLocaleFlags) == 80);
+static_assert(offsetof(kbd_tables64, pLigature) == 88);
+static_assert(offsetof(kbd_tables64, dwType) == 96);
+static_assert(offsetof(kbd_tables64, dwSubType) == 100);
+static_assert(sizeof(kbd_tables64) == 104);
+static_assert(sizeof(kbd_vk_to_wchar_table) == 16);
+static_assert(offsetof(kbd_vsc_lpwstr, pwsz) == 8);
+static_assert(sizeof(kbd_vsc_lpwstr) == 16);
+static_assert(sizeof(kbd_vsc_vk) == 4);
+
+static const kbd_vk_to_bit kbdus_vk_to_bit[] = {
+    { 0x10 /* VK_SHIFT */, 1 }, { 0x11 /* VK_CONTROL */, 2 }, { 0x12 /* VK_MENU */, 4 }, { 0, 0 }
+};
+static const kbd_vk_to_wchars2 kbdus_wchars2[] = {
+    { '1', 0, {'1', '!'} }, { '3', 0, {'3', '#'} }, { '4', 0, {'4', '$'} }, { '5', 0, {'5', '%'} },
+    { '7', 0, {'7', '&'} }, { '8', 0, {'8', '*'} }, { '9', 0, {'9', '('} }, { '0', 0, {'0', ')'} },
+    { 0xBB /* VK_OEM_PLUS */, 0, {'=', '+'} },
+    { 'Q', 1, {'q', 'Q'} }, { 'W', 1, {'w', 'W'} }, { 'E', 1, {'e', 'E'} }, { 'R', 1, {'r', 'R'} },
+    { 'T', 1, {'t', 'T'} }, { 'Y', 1, {'y', 'Y'} }, { 'U', 1, {'u', 'U'} }, { 'I', 1, {'i', 'I'} },
+    { 'O', 1, {'o', 'O'} }, { 'P', 1, {'p', 'P'} }, { 'A', 1, {'a', 'A'} }, { 'S', 1, {'s', 'S'} },
+    { 'D', 1, {'d', 'D'} }, { 'F', 1, {'f', 'F'} }, { 'G', 1, {'g', 'G'} }, { 'H', 1, {'h', 'H'} },
+    { 'J', 1, {'j', 'J'} }, { 'K', 1, {'k', 'K'} }, { 'L', 1, {'l', 'L'} }, { 'Z', 1, {'z', 'Z'} },
+    { 'X', 1, {'x', 'X'} }, { 'C', 1, {'c', 'C'} }, { 'V', 1, {'v', 'V'} }, { 'B', 1, {'b', 'B'} },
+    { 'N', 1, {'n', 'N'} }, { 'M', 1, {'m', 'M'} },
+    { 0xBA /* VK_OEM_1 */, 0, {';', ':'} }, { 0xDE /* VK_OEM_7 */, 0, {'\'', '"'} },
+    { 0xC0 /* VK_OEM_3 */, 0, {'`', '~'} }, { 0xBC /* VK_OEM_COMMA */, 0, {',', '<'} },
+    { 0xBE /* VK_OEM_PERIOD */, 0, {'.', '>'} }, { 0xBF /* VK_OEM_2 */, 0, {'/', '?'} },
+    { 0x09 /* VK_TAB */, 0, {'\t', '\t'} }, { 0x6B /* VK_ADD */, 0, {'+', '+'} },
+    { 0x6E /* VK_DECIMAL */, 0, {'.', '.'} }, { 0x6F /* VK_DIVIDE */, 0, {'/', '/'} },
+    { 0x6A /* VK_MULTIPLY */, 0, {'*', '*'} }, { 0x6D /* VK_SUBTRACT */, 0, {'-', '-'} },
+    { 0x60, 0, {'0', '0'} }, { 0x61, 0, {'1', '1'} }, { 0x62, 0, {'2', '2'} }, { 0x63, 0, {'3', '3'} },
+    { 0x64, 0, {'4', '4'} }, { 0x65, 0, {'5', '5'} }, { 0x66, 0, {'6', '6'} }, { 0x67, 0, {'7', '7'} },
+    { 0x68, 0, {'8', '8'} }, { 0x69, 0, {'9', '9'} },
+    { 0, 0, {0, 0} }
+};
+static const kbd_vk_to_wchars3 kbdus_wchars3[] = {
+    { 0xDB /* VK_OEM_4 */, 0, {'[', '{', 0x1B} },
+    { 0xDD /* VK_OEM_6 */, 0, {']', '}', 0x1D} },
+    { 0xDC /* VK_OEM_5 */, 0, {'\\', '|', 0x1C} },
+    { 0x08 /* VK_BACK */, 0, {'\b', '\b', 0x7F} },
+    { 0x1B /* VK_ESCAPE */, 0, {0x1B, 0x1B, 0x1B} },
+    { 0x0D /* VK_RETURN */, 0, {'\r', '\r', '\n'} },
+    { 0x20 /* VK_SPACE */, 0, {' ', ' ', ' '} },
+    { 0x03 /* VK_CANCEL */, 0, {0x03, 0x03, 0x03} },
+    { 0, 0, {0, 0, 0} }
+};
+static const kbd_vk_to_wchars4 kbdus_wchars4[] = {
+    { '2', 0, {'2', '@', 0xF000 /* WCH_NONE */, 0x00} },
+    { '6', 0, {'6', '^', 0xF000 /* WCH_NONE */, 0x1E} },
+    { 0xBD /* VK_OEM_MINUS */, 0, {'-', '_', 0xF000 /* WCH_NONE */, 0x1F} },
+    { 0, 0, {0, 0, 0, 0} }
+};
+static const uint16_t kbdus_vsc_to_vk[0x80] = {
+    0xFF, 0x1B, '1',  '2',  '3',  '4',  '5',  '6',  '7',  '8',  '9',  '0',  0xBD, 0xBB, 0x08, 0x09,
+    'Q',  'W',  'E',  'R',  'T',  'Y',  'U',  'I',  'O',  'P',  0xDB, 0xDD, 0x0D, 0xA2, 'A',  'S',
+    'D',  'F',  'G',  'H',  'J',  'K',  'L',  0xBA, 0xDE, 0xC0, 0xA0, 0xDC, 'Z',  'X',  'C',  'V',
+    'B',  'N',  'M',  0xBC, 0xBE, 0xBF, 0x01A1, 0x026A, 0xA4, 0x20, 0x14, 0x70, 0x71, 0x72, 0x73, 0x74,
+    0x75, 0x76, 0x77, 0x78, 0x79, 0x0390, 0x0291, 0x0A24, 0x0A26, 0x0A21, 0x6D, 0x0A25, 0x0A0C, 0x0A27, 0x6B, 0x0A23,
+    0x0A28, 0x0A22, 0x0A2D, 0x0A2E, 0x2C, 0xFF, 0xE2, 0x7A, 0x7B, 0x0C, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0x7C, 0x7D, 0x7E, 0x7F, 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x87, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+};
+static const kbd_vsc_vk kbdus_vsc_to_vk_e0[] = {
+    { 0x1C, 0x010D }, { 0x1D, 0x01A3 }, { 0x35, 0x016F }, { 0x37, 0x012C }, { 0x38, 0x01A5 },
+    { 0x45, 0x0190 }, { 0x46, 0x0103 }, { 0x47, 0x0124 }, { 0x48, 0x0126 }, { 0x49, 0x0121 },
+    { 0x4B, 0x0125 }, { 0x4D, 0x0127 }, { 0x4F, 0x0123 }, { 0x50, 0x0128 }, { 0x51, 0x0122 },
+    { 0x52, 0x012D }, { 0x53, 0x012E }, { 0x5B, 0x015B }, { 0x5C, 0x015C }, { 0x5D, 0x015D },
+    { 0, 0 }
+};
+static const kbd_vsc_vk kbdus_vsc_to_vk_e1[] = {
+    { 0x1D, 0x13 /* VK_PAUSE */ }, { 0, 0 }
+};
+static const char16_t kn_esc[] = u"Esc", kn_bs[] = u"Backspace", kn_tab[] = u"Tab", kn_ent[] = u"Enter",
+                      kn_ctrl[] = u"Ctrl", kn_sh[] = u"Shift", kn_alt[] = u"Alt", kn_sp[] = u"Space",
+                      kn_rctrl[] = u"Right Ctrl", kn_ralt[] = u"Right Alt";
+static kbd_tables64 make_kbdus_tables()
+{
+    static const kbd_modifiers mods = {
+        (uint64_t)(uintptr_t)kbdus_vk_to_bit, 3, { 0, 1, 2, 3, 0x0F, 0x0F, 0x0F, 0x0F }
+    };
+    static const kbd_vk_to_wchar_table wtables[] = {
+        { (uint64_t)(uintptr_t)kbdus_wchars2, 2, sizeof(kbd_vk_to_wchars2) },
+        { (uint64_t)(uintptr_t)kbdus_wchars3, 3, sizeof(kbd_vk_to_wchars3) },
+        { (uint64_t)(uintptr_t)kbdus_wchars4, 4, sizeof(kbd_vk_to_wchars4) },
+        { 0, 0, 0 }
+    };
+    static const kbd_vsc_lpwstr key_names[] = {
+        { 0x01, (uint64_t)(uintptr_t)kn_esc }, { 0x0E, (uint64_t)(uintptr_t)kn_bs },
+        { 0x0F, (uint64_t)(uintptr_t)kn_tab }, { 0x1C, (uint64_t)(uintptr_t)kn_ent },
+        { 0x1D, (uint64_t)(uintptr_t)kn_ctrl }, { 0x2A, (uint64_t)(uintptr_t)kn_sh },
+        { 0x38, (uint64_t)(uintptr_t)kn_alt }, { 0x39, (uint64_t)(uintptr_t)kn_sp },
+        { 0, 0 }
+    };
+    static const kbd_vsc_lpwstr key_names_ext[] = {
+        { 0x1D, (uint64_t)(uintptr_t)kn_rctrl }, { 0x38, (uint64_t)(uintptr_t)kn_ralt },
+        { 0, 0 }
+    };
+    kbd_tables64 t = {};
+    t.pCharModifiers = (uint64_t)(uintptr_t)&mods;
+    t.pVkToWcharTable = (uint64_t)(uintptr_t)wtables;
+    t.pKeyNames = (uint64_t)(uintptr_t)key_names;
+    t.pKeyNamesExt = (uint64_t)(uintptr_t)key_names_ext;
+    t.pusVSCtoVK = (uint64_t)(uintptr_t)kbdus_vsc_to_vk;
+    t.bMaxVSCtoVK = (BYTE)(sizeof(kbdus_vsc_to_vk) / sizeof(kbdus_vsc_to_vk[0]));
+    t.pVSCtoVK_E0 = (uint64_t)(uintptr_t)kbdus_vsc_to_vk_e0;
+    t.pVSCtoVK_E1 = (uint64_t)(uintptr_t)kbdus_vsc_to_vk_e1;
+    t.fLocaleFlags = 0x00010000u;   /* MAKELONG(0, KBD_VERSION=1): US layout has no KLLF_ALTGR */
+    t.dwType = 4;
+    return t;
+}
+}   /* namespace */
+static WINAPI void *tt_KbdLayerDescriptor(void)
+{
+    static const kbd_tables64 t = make_kbdus_tables();
+    return (void *)&t;
+}
+TT_EXPORTS("kbdus", kbdus_exports, TT_X(KbdLayerDescriptor))
