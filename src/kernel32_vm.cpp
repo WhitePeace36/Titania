@@ -2553,6 +2553,12 @@ static bool beyond_limit(const void *addr, size_t size)
     uintptr_t max = tt_max_app_address();
     return (uintptr_t)addr > max || size > max - (uintptr_t)addr + 1;
 }
+/* the error for memory there. Win11 26100: STATUS_INVALID_PARAMETER on x64, STATUS_CONFLICTING_ADDRESSES under WoW64
+ * (ntdll:virtual 319, 330, 1897). Not known for a large-address-aware 32-bit program: as x64, as before. */
+DWORD tt_beyond_limit_error(void)
+{
+    return !TT_64 && tt_max_app_address() < 0x80000000u ? 487 /* ERROR_INVALID_ADDRESS */ : ERROR_INVALID_PARAMETER;
+}
 static void *map_aligned(void *hint, size_t size, int prot, int flags_extra)
 {
     if (hint) {
@@ -3361,8 +3367,8 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     SIZE_T bytes = size;
     size = (size + 0xFFF) & ~0xFFFul;
     /* Bug: an address beyond user space was tried like any other (32-bit: and granted, above the 2 GiB of a
-     * program that is not large-address-aware). Windows: STATUS_INVALID_PARAMETER_2/_4. */
-    if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+     * program that is not large-address-aware). */
+    if (addr && beyond_limit(addr, size)) { *err = tt_beyond_limit_error(); return NULL; }
     /* the first 64 KiB are never user memory (bug: a reserve there rounded to a NULL hint, placed anywhere) */
     if (addr && (uintptr_t)addr < 0x10000) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory

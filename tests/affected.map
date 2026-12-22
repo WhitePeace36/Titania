@@ -2262,7 +2262,7 @@ src/shell32_ui.cpp        ^(stubburn_game_core|p3_shell32_444)\b
 tests/audit_vm_seh.c      ^audit_vm_seh\b
 src/kernel32_vm.cpp       ^(audit_vm_seh|seh)\b
 src/ntdll_vm.cpp          ^audit_vm_seh\b
-src/file_map.cpp          ^audit_vm_seh\b
+src/file_map.cpp          ^(addrspace|audit_vm_seh)\b
 src/writewatch.cpp        ^(audit_vm_seh|vm|ntdll|kernelext|syscall|core_ntdll_614)\b
 src/seh.cpp               ^(seh|audit_vm_seh)\b
 src/winspool_ext.cpp      ^(stubburn_game_core|printing|p3_ui_print_449)\b

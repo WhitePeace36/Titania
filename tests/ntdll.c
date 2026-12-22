@@ -6935,8 +6935,8 @@ int main(int argc, char **argv)
         a2 = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); sz = 0x1000;
         { void *at = a2; CHECK(NtAllocateVirtualMemory(self, &at, 0, &sz, MEM_RESET, PAGE_READWRITE) == 0 && at == a2); }
         VirtualFree(a2, 0, MEM_RELEASE);
-        /* an address that is taken: STATUS_CONFLICTING_ADDRESSES; one beyond user space is not a conflict
-         * (STATUS_INVALID_PARAMETER_2, tests/addrspace.c) */
+        /* an address that is taken: STATUS_CONFLICTING_ADDRESSES; for one beyond user space
+         * see tests/addrspace.c */
         a2 = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS);
         { void *at = a2; sz = 0x10000; CHECK(NtAllocateVirtualMemory(self, &at, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000018); }
         VirtualFree(a2, 0, MEM_RELEASE);

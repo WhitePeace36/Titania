@@ -238,6 +238,8 @@ static void extend_section(void)
         CHECK(UnmapViewOfFile(v), "UnmapViewOfFile");
         CHECK(read_at(f, (1 << 20) - 1) == 'Z' && read_at(f, PSZ) == 'Y', "the writes in the new tail reached the file");
     }
+    LONGLONG had = alloc_size(f);
+    CHECK(had <= 2 << 20, "no more than its tail allocated: %lld", had);   /* (2 MiB: a huge page of tmpfs) */
     ns.QuadPart = BIG;
     st = NtES(s, &ns);
     CHECK(st == (NTSTATUS)0xC000007F, "NtExtendSection(1 PiB): STATUS_DISK_FULL %#lx", st);
@@ -245,7 +247,7 @@ static void extend_section(void)
     if ((ns.QuadPart = beyond_free())) {
         st = NtES(s, &ns);
         CHECK(st == (NTSTATUS)0xC000007F, "NtExtendSection(free + 1 GiB): STATUS_DISK_FULL %#lx", st);
-        CHECK(file_size(f) == 1 << 20 && alloc_size(f) < 2 << 20, "nothing allocated: %lld %lld", file_size(f), alloc_size(f));
+        CHECK(file_size(f) == 1 << 20 && alloc_size(f) <= had, "nothing allocated: %lld %lld, had %lld", file_size(f), alloc_size(f), had);
     }
     ns.QuadPart = 4096;   /* smaller: nothing to do, the section's size back */
     CHECK(NtES(s, &ns) == 0 && ns.QuadPart == 1 << 20, "NtExtendSection(smaller): %lld", ns.QuadPart);
@@ -266,9 +268,21 @@ static void create_mapping_grows(void)
     CHECK(v != NULL, "MapViewOfFile");
     if (v) { v[(1 << 20) - 1] = 'Q'; CHECK(UnmapViewOfFile(v), "UnmapViewOfFile"); CHECK(read_at(f, (1 << 20) - 1) == 'Q', "the write reached the file"); }
     if (m) CloseHandle(m);
+    LONGLONG had = alloc_size(f);
+    CHECK(had <= 2 << 20, "no more than its tail allocated: %lld", had);
     SetLastError(0);
     m = CreateFileMappingW(f, NULL, PAGE_READWRITE, (DWORD)(BIG >> 32), 0, NULL);
     CHECK(m == NULL && GetLastError() == ERROR_DISK_FULL, "CreateFileMapping(1 PiB): ERROR_DISK_FULL");
+    if (m) CloseHandle(m);
+    HANDLE s = NULL;   /* (bug: STATUS_NO_MEMORY) */
+    LARGE_INTEGER big; big.QuadPart = BIG;
+    NTSTATUS st = NtCS(&s, SECTION_ALL_ACCESS, NULL, &big, PAGE_READWRITE, SEC_COMMIT, f);
+    CHECK(st == (NTSTATUS)0xC000007F && !s, "NtCreateSection(1 PiB): STATUS_DISK_FULL %#lx", st);
+    if (s) CloseHandle(s);
+    /* more than any section holds: not the disk's error (Win11 26100, kernel32:file test_MapFile) */
+    SetLastError(0);
+    m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0x8000000, 0x10000, NULL);
+    CHECK(m == NULL && (GetLastError() == ERROR_NOT_ENOUGH_MEMORY || GetLastError() == ERROR_INVALID_PARAMETER), "CreateFileMapping(512 PiB) %lu", GetLastError());
     if (m) CloseHandle(m);
     CHECK(file_size(f) == 1 << 20, "the file as it was: %lld", file_size(f));
     LONGLONG over = beyond_free();
@@ -277,7 +291,7 @@ static void create_mapping_grows(void)
         m = CreateFileMappingW(f, NULL, PAGE_READWRITE, (DWORD)(over >> 32), (DWORD)over, NULL);
         CHECK(m == NULL && GetLastError() == ERROR_DISK_FULL, "CreateFileMapping(free + 1 GiB): ERROR_DISK_FULL %lu", GetLastError());
         if (m) CloseHandle(m);
-        CHECK(file_size(f) == 1 << 20 && alloc_size(f) < 2 << 20, "nothing allocated: %lld %lld", file_size(f), alloc_size(f));
+        CHECK(file_size(f) == 1 << 20 && alloc_size(f) <= had, "nothing allocated: %lld %lld, had %lld", file_size(f), alloc_size(f), had);
     }
     /* a read-only handle cannot grow the file: ERROR_ACCESS_DENIED, as before */
     HANDLE ro = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
@@ -293,7 +307,32 @@ static void create_mapping_grows(void)
     CHECK(DeleteFileW(path), "DeleteFileW");
 }
 
-int main(void)
+/* a size past the file system's or the process' file size limit (EFBIG; the run sets RLIMIT_FSIZE to 1 GiB) is a full
+ * disk to all three calls, as Microsoft's FAT driver answers past 4 GiB (bug: STATUS_NO_MEMORY, ERROR_NOT_ENOUGH_MEMORY) */
+static void file_limit(void)
+{
+    ULARGE_INTEGER avail;
+    if (!GetDiskFreeSpaceExW(tmpdir, &avail, NULL, NULL) || avail.QuadPart < 3ull << 30) { printf("SKIP: no verdict, less than 3 GiB free\n"); return; }
+    WCHAR path[MAX_PATH];
+    HANDLE f = new_file(L"efbig.dat", path, PSZ), s = NULL;
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz; sz.QuadPart = 2ll << 30;
+    NTSTATUS st = NtCS(&s, SECTION_ALL_ACCESS, NULL, &sz, PAGE_READWRITE, SEC_COMMIT, f);
+    CHECK(st == (NTSTATUS)0xC000007F && !s, "NtCreateSection past the file size limit: STATUS_DISK_FULL %#lx", st);
+    SetLastError(0);
+    HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, 2u << 30, NULL);
+    CHECK(m == NULL && GetLastError() == ERROR_DISK_FULL, "CreateFileMapping past the file size limit: ERROR_DISK_FULL");
+    st = NtCS(&s, SECTION_ALL_ACCESS, NULL, NULL, PAGE_READWRITE, SEC_COMMIT, f);
+    CHECK(st == 0 && s, "NtCreateSection(file) %#lx", st);
+    st = NtES(s, &sz);
+    CHECK(st == (NTSTATUS)0xC000007F, "NtExtendSection past the file size limit: STATUS_DISK_FULL %#lx", st);
+    CHECK(file_size(f) == PSZ, "the file as it was: %lld", file_size(f));
+    CloseHandle(s);
+    CloseHandle(f);
+    CHECK(DeleteFileW(path), "DeleteFileW");
+}
+
+int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleW(L"ntdll.dll");
     NtCS = (pNtCreateSection)(void *)GetProcAddress(nt, "NtCreateSection");
@@ -302,10 +341,13 @@ int main(void)
     NtES = (pNtExtendSection)(void *)GetProcAddress(nt, "NtExtendSection");
     if (!NtCS || !NtMVS || !NtUVS || !NtES) { printf("FAIL ntdll exports\n"); return 1; }
     GetTempPathW(MAX_PATH, tmpdir);
-    stress_reserve_view();
-    unmap_while_growing();
-    extend_section();
-    create_mapping_grows();
+    if (argc > 1 && !strcmp(argv[1], "filelimit")) file_limit();
+    else {
+        stress_reserve_view();
+        unmap_while_growing();
+        extend_section();
+        create_mapping_grows();
+    }
     if (fails) { printf("%d failures\n", fails); return 1; }
     printf("AUDIT_VM_SEH OK\n");
     return 0;

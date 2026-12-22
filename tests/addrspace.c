@@ -126,19 +126,29 @@ static void test_limit(void)
      * the zone itself then) */
     int top = max_addr == 0xFFFEFFFFu;
     char *beyond = (char *)(max_addr + 1) + (top ? 0 : 0x10000);
+#ifdef _WIN64
+    const DWORD past = ERROR_INVALID_PARAMETER;
+#else
+    /* Win11 26100 WoW64: STATUS_CONFLICTING_ADDRESSES = ERROR_INVALID_ADDRESS, but a view based beyond the limit is
+     * STATUS_INVALID_PARAMETER (ntdll:virtual lines 319, 330, 1888, 1897; ntdll:error line 266). Those runs were not
+     * large-address-aware: for such a program (top) nothing is recorded, its values here are unproven. */
+    const DWORD past = top ? ERROR_INVALID_PARAMETER : ERROR_INVALID_ADDRESS;
+    const NTSTATUS nt_past = top ? (NTSTATUS)0xC00000F0 : (NTSTATUS)0xC0000018, nt_span = top ? (NTSTATUS)0xC00000F2 : (NTSTATUS)0xC0000018,
+                   nt_view = top ? (NTSTATUS)0xC00000F1 : (NTSTATUS)0xC000000D;
+#endif
     SetLastError(0xdeadbeef);
-    CHECK(VirtualAlloc((void *)(max_addr + 1), 0x10000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(VirtualAlloc((void *)(max_addr + 1), 0x10000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == past);
 #ifndef _WIN64
     if (max_addr < 0x80000000u) {   /* these addresses exist in a 32-bit process on Linux: they must not be given out */
         for (ULONG_PTR a = 0x80000000u; a < 0xF0000000u; a += 0x8000000u) {
             SetLastError(0xdeadbeef);
-            CHECK(VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(VirtualAlloc((void *)a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == past);
         }
     }
 #endif
     /* a range that starts inside and ends beyond */
     SetLastError(0xdeadbeef);
-    CHECK(VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x20000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(VirtualAlloc((void *)(max_addr + 1 - 0x10000), 0x20000, MEM_RESERVE, PAGE_READWRITE) == NULL && GetLastError() == past);
     void *b = (void *)(max_addr + 1); SIZE_T n = 0x10000;
 #ifdef _WIN64
     CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC000000D);   /* Win11 x64: STATUS_INVALID_PARAMETER */
@@ -147,11 +157,11 @@ static void test_limit(void)
     b = (void *)(max_addr + 1 - 0x10000); n = 0x20000;
     CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC000000D);
 #else
-    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0);   /* STATUS_INVALID_PARAMETER_2 */
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == nt_past);
     b = beyond; n = 0x1000;
-    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F0 && b == beyond);
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == nt_past && b == beyond);
     b = (void *)(max_addr + 1 - 0x10000); n = 0x20000;
-    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
+    CHECK(pNtAllocateVirtualMemory(self, &b, 0, &n, MEM_RESERVE, PAGE_READWRITE) == nt_span);
 #endif
     /* a size no address space holds */
     SetLastError(0xdeadbeef);
@@ -184,12 +194,12 @@ static void test_limit(void)
     SetLastError(0xdeadbeef);
     CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, beyond) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(MapViewOfFileEx(sec, FILE_MAP_WRITE, 0, 0, 0, (void *)(max_addr + 1 - 0x10000)) == NULL && GetLastError() == past);
     b = beyond; n = 0;
 #ifdef _WIN64
     CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC000000D && b == beyond);   /* Win11 x64: STATUS_INVALID_PARAMETER */
 #else
-    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F1 && b == beyond);   /* STATUS_INVALID_PARAMETER_3 */
+    CHECK(pNtMapViewOfSection(sec, self, &b, 0, 0, NULL, &n, 1, 0, PAGE_READWRITE) == nt_view && b == beyond);
 #endif
     CloseHandle(sec);
 

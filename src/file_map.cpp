@@ -684,7 +684,10 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
          * when touched. */
         bool grows = (prot & 0xFF) == 0x04 || (prot & 0xFF) == 0x40;
         if (!size && !st.st_size) { tt_set_last_error(1006 /* ERROR_FILE_INVALID */); free(pn); return NULL; }
-        if (size > (uint64_t)st.st_size && (!grows || size > (1ULL << 48))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
+        /* a huge size is too big for a section whatever the disk (Win11 26100 refuses 512 PiB so, kernel32:file 3277);
+         * the 16 PiB here are our choice, Windows' limit is not known. Below it the disk decides, ERROR_DISK_FULL
+         * (tt_file_grow; bug: ERROR_NOT_ENOUGH_MEMORY from 256 TiB on) */
+        if (size > (uint64_t)st.st_size && (!grows || size > (1ULL << 54))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); free(pn); return NULL; }
         fd = fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 0);
         if (fd < 0) { tt_set_last_error(tt_errno_to_win(errno)); free(pn); return NULL; }
         if (!size) size = st.st_size;
@@ -694,7 +697,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
                 /* growing the file through a handle without write access: ERROR_ACCESS_DENIED, as Windows (bug: the
                  * section kept the size, its views past the end of the file took the program down when touched) */
                 close(fd);
-                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == EFBIG ? ERROR_NOT_ENOUGH_MEMORY : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
+                tt_set_last_error(e == EBADF || e == EINVAL ? ERROR_ACCESS_DENIED : e == ENOSPC || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : tt_errno_to_win(e));
                 free(pn);
                 return NULL;
             }
@@ -825,8 +828,10 @@ void *tt_map_view_raw_from(int fd, uint64_t sec_size, DWORD sec_prot, void *rsec
     if (n > SIZE_MAX - 0xFFF) return fail(ERROR_NOT_ENOUGH_MEMORY);
     {
         extern uintptr_t tt_max_app_address(void);
+        extern DWORD tt_beyond_limit_error(void);
         uintptr_t max = tt_max_app_address();
-        if (addr && ((uintptr_t)addr > max || n > max - (uintptr_t)addr + 1)) return fail(ERROR_INVALID_PARAMETER);
+        if (addr && (uintptr_t)addr > max) return fail(ERROR_INVALID_PARAMETER);
+        if (addr && n > max - (uintptr_t)addr + 1) return fail(tt_beyond_limit_error());
     }
     auto file_access_to_wp = [](DWORD a) -> DWORD {
         bool ex = (a & 0x20u /* FILE_MAP_EXECUTE */) != 0;
