@@ -292,7 +292,6 @@ struct inet {
     std::atomic<DWORD> sec_flags{0};
     DWORD error_mask = 0; bool decoding = false;
     std::string agent, proxy, bypass; DWORD access = 0;            /* session */
-    std::unordered_set<std::string> resolved_hosts;                /* session DNS cache for RESOLVING_NAME/NAME_RESOLVED parity */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
     std::string autoconfig_url, autoconfig_secondary_url, autoconfig_last_detect_url;
@@ -642,9 +641,61 @@ void clear_resolved_hosts()
     pthread_mutex_unlock(&g_resolved_mu);
 }
 
+/* Normalize scheme/host case, default port, and dot-segments so libcurl URL canonicalization
+ * is not mistaken for an HTTP redirect.
+ * shortcut: canonical URL comparison instead of tt_http_req::redirected (src/http.cpp is Wave BP's). */
+std::string canonical_http_url(const std::string &u)
+{
+    size_t sp = u.find("://");
+    if (sp == std::string::npos) return u;
+    std::string scheme;
+    scheme.reserve(sp);
+    for (size_t i = 0; i < sp; i++) scheme += (char)tt_ascii_tolower((unsigned char)u[i]);
+    size_t auth_s = sp + 3;
+    size_t hash = u.find('#', auth_s);
+    size_t end = (hash == std::string::npos) ? u.size() : hash;
+    size_t path_s = u.find_first_of("/?", auth_s);
+    if (path_s == std::string::npos || path_s > end) path_s = end;
+    std::string auth;
+    for (size_t i = auth_s; i < path_s; i++) auth += (char)tt_ascii_tolower((unsigned char)u[i]);
+    if (scheme == "http" && auth.size() > 3 && auth.compare(auth.size() - 3, 3, ":80") == 0)
+        auth.resize(auth.size() - 3);
+    else if (scheme == "https" && auth.size() > 4 && auth.compare(auth.size() - 4, 4, ":443") == 0)
+        auth.resize(auth.size() - 4);
+    size_t q_s = u.find('?', path_s);
+    if (q_s == std::string::npos || q_s > end) q_s = end;
+    std::string raw_path = (path_s < q_s) ? u.substr(path_s, q_s - path_s) : "/";
+    if (raw_path.empty() || raw_path[0] != '/') raw_path.insert(raw_path.begin(), '/');
+    std::vector<std::string> segs;
+    bool trail_slash = raw_path.size() > 1 && raw_path.back() == '/';
+    size_t p = 1;
+    while (p <= raw_path.size()) {
+        size_t sl = raw_path.find('/', p);
+        if (sl == std::string::npos) sl = raw_path.size();
+        std::string seg = raw_path.substr(p, sl - p);
+        if (seg == "..") {
+            if (!segs.empty()) segs.pop_back();
+            if (sl == raw_path.size()) trail_slash = true;
+        } else if (seg == ".") {
+            if (sl == raw_path.size()) trail_slash = true;
+        } else if (!seg.empty()) {
+            segs.push_back(std::move(seg));
+        }
+        p = sl + 1;
+    }
+    std::string norm_path = "/";
+    for (size_t i = 0; i < segs.size(); i++) {
+        if (i) norm_path += '/';
+        norm_path += segs[i];
+    }
+    if (trail_slash && norm_path.size() > 1) norm_path += '/';
+    return scheme + "://" + auth + norm_path + u.substr(q_s, end - q_s);
+}
+
 /* sending: progress callbacks, then the response headers; returns the error (0: ok) */
 DWORD finish_send(inet *h)
 {
+    auto is_closed = [h] { return __atomic_load_n(&h->closed, __ATOMIC_ACQUIRE); };
     bool first_resolve = false;
     std::string host;
     if (h->parent && !h->parent->host.empty()) {
@@ -655,9 +706,11 @@ DWORD finish_send(inet *h)
         if (first_resolve) {
             std::string hbuf = host;
             notify(h, 10 /* RESOLVING_NAME */, hbuf.data(), (DWORD)(hbuf.size() + 1));
+            if (is_closed()) return (DWORD)ERR(17);
         }
     }
     bool connected = tt_http_wait_sent(h->req, 0);
+    if (is_closed()) return (DWORD)ERR(17);
     if (connected) {
         if (!host.empty()) {
             tt_http_conn_info ci;
@@ -669,32 +722,49 @@ DWORD finish_send(inet *h)
                 pthread_mutex_unlock(&g_resolved_mu);
                 std::string ibuf = ip;
                 notify(h, 11 /* NAME_RESOLVED */, ibuf.data(), (DWORD)(ibuf.size() + 1));
+                if (is_closed()) return (DWORD)ERR(17);
             }
             std::string ibuf1 = ip;
             notify(h, 20 /* CONNECTING_TO_SERVER */, ibuf1.data(), (DWORD)(ibuf1.size() + 1));
+            if (is_closed()) return (DWORD)ERR(17);
             std::string ibuf2 = ip;
             notify(h, 21 /* CONNECTED_TO_SERVER */, ibuf2.data(), (DWORD)(ibuf2.size() + 1));
+            if (is_closed()) return (DWORD)ERR(17);
         }
         notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
+        if (is_closed()) return (DWORD)ERR(17);
         bool sent = tt_http_wait_sent(h->req, h->req->upload_total);
-        if (sent) { DWORD n = (DWORD)tt_http_up_sent(h->req); notify(h, 31 /* REQUEST_SENT */, &n, sizeof n); notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0); }
+        if (is_closed()) return (DWORD)ERR(17);
+        if (sent) {
+            DWORD n = (DWORD)tt_http_up_sent(h->req);
+            notify(h, 31 /* REQUEST_SENT */, &n, sizeof n);
+            if (is_closed()) return (DWORD)ERR(17);
+            notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+            if (is_closed()) return (DWORD)ERR(17);
+        }
     }
     if (!tt_http_wait_headers(h->req)) return map_err(tt_http_get_err(h->req));
+    if (is_closed()) return (DWORD)ERR(17);
     h->received.store(true, std::memory_order_release);
     sec_cache_record(h->req);
     DWORD n = (DWORD)tt_http_raw_size(h->req);
     std::string eff = tt_http_effective_url(h->req);
-    if (h->req->follow && !eff.empty() && eff != h->url) {
+    if (h->req->follow && !eff.empty() && canonical_http_url(eff) != canonical_http_url(h->url)) {
         notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
+        if (is_closed()) return (DWORD)ERR(17);
         std::string rbuf = eff;
         notify(h, 110 /* INTERNET_STATUS_REDIRECT */, rbuf.data(), (DWORD)(rbuf.size() + 1));
+        if (is_closed()) return (DWORD)ERR(17);
         notify(h, 30 /* SENDING_REQUEST */, nullptr, 0);
+        if (is_closed()) return (DWORD)ERR(17);
         DWORD sent_n = (DWORD)tt_http_up_sent(h->req);
         notify(h, 31 /* REQUEST_SENT */, &sent_n, sizeof sent_n);
+        if (is_closed()) return (DWORD)ERR(17);
         notify(h, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        if (is_closed()) return (DWORD)ERR(17);
     }
     notify(h, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
-    return 0;
+    return is_closed() ? (DWORD)ERR(17) : 0;
 }
 bool post_job(inet *h, std::function<void()> f)
 {
@@ -1562,16 +1632,40 @@ static WINAPI BOOL tt_InternetReadFile(HANDLE r, void *buf, DWORD n, DWORD *got)
         return TRUE;
     }
     inet *hp = h.get();
-    if (hp->async) notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+    if (hp->async) {
+        notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+            tt_set_last_error(ERR(17));
+            return FALSE;
+        }
+    }
     return run(hp, [hp, buf, n, got] {
+        pthread_mutex_lock(&hp->mu);
+        if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&hp->mu);
+            return (DWORD)ERR(17);
+        }
+        hp->io_inflight++;
+        pthread_mutex_unlock(&hp->mu);
+
         long k = tt_http_read(hp->req, buf, n, true);
+        tt_http_err herr = tt_http_get_err(hp->req);
+        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
+        DWORD dk = (k >= 0) ? (DWORD)k : 0;
+        if (!cancelled && k >= 0 && tt_mem_writable(got, sizeof *got)) *got = dk;
+
+        pthread_mutex_lock(&hp->mu);
+        if (--hp->io_inflight == 0 && hp->io_closing)
+            pthread_cond_broadcast(&hp->io_cv);
+        pthread_mutex_unlock(&hp->mu);
+
+        if (cancelled) return (DWORD)ERR(17);
         if (k < 0) {
-            DWORD err = map_err(tt_http_get_err(hp->req));
+            DWORD err = map_err(herr);
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
-        DWORD dk = (DWORD)k;
-        if (hp->async) notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
-        if (tt_mem_writable(got, sizeof *got)) *got = dk;
+        if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
+            notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
         return (DWORD)0;
     });
 }
@@ -1596,7 +1690,15 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
     bool done = tt_http_is_done(h->req);
     if ((no_wait && (!n || av > 0 || done)) ||
         (!no_wait && h->async && (!n || av >= n || done))) {
-        long got = av ? tt_http_read(h->req, buf, n, false) : 0;
+        if (!av && done) {
+            tt_http_err e = tt_http_get_err(h->req);
+            if (e != TT_HTTP_OK) {
+                DWORD err = map_err(e);
+                tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+        }
+        long got = (av > 0 || (done && n)) ? tt_http_read(h->req, buf, n, false) : 0;
         if (got < 0) {
             DWORD err = map_err(tt_http_get_err(h->req));
             tt_set_last_error(err ? err : ERROR_INVALID_PARAMETER);
@@ -1606,26 +1708,68 @@ static BOOL read_ex(void *r, inet_buffers<char> *b, DWORD flags)
         return TRUE;
     }
     inet *hp = h.get();
-    if (hp->async) notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+    if (hp->async) {
+        notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+            tt_set_last_error(ERR(17));
+            return FALSE;
+        }
+    }
     if (no_wait && hp->async) {
         return run(hp, [hp] {
+            pthread_mutex_lock(&hp->mu);
+            if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_unlock(&hp->mu);
+                return (DWORD)ERR(17);
+            }
+            hp->io_inflight++;
+            pthread_mutex_unlock(&hp->mu);
+
             size_t k = tt_http_avail(hp->req, true);
-            tt_http_err e = !k ? tt_http_get_err(hp->req) : TT_HTTP_OK;
+            tt_http_err e = tt_http_get_err(hp->req);
+            bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || e == TT_HTTP_CANCELLED;
+
+            pthread_mutex_lock(&hp->mu);
+            if (--hp->io_inflight == 0 && hp->io_closing)
+                pthread_cond_broadcast(&hp->io_cv);
+            pthread_mutex_unlock(&hp->mu);
+
+            if (cancelled) return (DWORD)ERR(17);
             if (!k && e != TT_HTTP_OK) return map_err(e);
             DWORD dk = (DWORD)k;
-            notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
+            if (!__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
+                notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
             return (DWORD)0;
         });
     }
-    return run(hp, [hp, b, buf, n] {
-        long k = tt_http_read(hp->req, buf, n, true);
+    bool fill = !no_wait;
+    return run(hp, [hp, b, buf, n, fill] {
+        pthread_mutex_lock(&hp->mu);
+        if (hp->io_closing || __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&hp->mu);
+            return (DWORD)ERR(17);
+        }
+        hp->io_inflight++;
+        pthread_mutex_unlock(&hp->mu);
+
+        long k = tt_http_read(hp->req, buf, n, fill);
+        tt_http_err herr = tt_http_get_err(hp->req);
+        bool cancelled = __atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE) || herr == TT_HTTP_CANCELLED;
+        DWORD dk = (k >= 0) ? (DWORD)k : 0;
+        if (!cancelled && k >= 0 && tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
+
+        pthread_mutex_lock(&hp->mu);
+        if (--hp->io_inflight == 0 && hp->io_closing)
+            pthread_cond_broadcast(&hp->io_cv);
+        pthread_mutex_unlock(&hp->mu);
+
+        if (cancelled) return (DWORD)ERR(17);
         if (k < 0) {
-            DWORD err = map_err(tt_http_get_err(hp->req));
+            DWORD err = map_err(herr);
             return err ? err : (DWORD)ERROR_INVALID_PARAMETER;
         }
-        DWORD dk = (DWORD)k;
-        if (hp->async) notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
-        if (tt_mem_writable(b, sizeof *b)) b->dwBufferLength = dk;
+        if (hp->async && !__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE))
+            notify(hp, 41 /* RESPONSE_RECEIVED */, &dk, sizeof dk);
         return (DWORD)0;
     });
 }

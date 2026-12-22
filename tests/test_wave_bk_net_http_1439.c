@@ -122,6 +122,14 @@ static DWORD WINAPI srv_client_thread(void *arg)
         send(c, p1, (int)strlen(p1), 0);
         WaitForSingleObject(g_trickle_go, 5000);
         send(c, "12345", 5, 0);
+    } else if (strstr(req, "GET /truncated ")) {
+        const char *resp =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html\r\n"
+            "Content-Length: 1000\r\n"
+            "Connection: close\r\n\r\n"
+            "hello";
+        send(c, resp, (int)strlen(resp), 0);
     } else {
         const char *resp =
             "HTTP/1.1 200 OK\r\n"
@@ -252,22 +260,30 @@ static void test_dhcpcsvc(void)
 }
 
 /* ---- 2. winhttp tests ---- */
+typedef BOOL (WINAPI *pWhCloseFn)(HINTERNET);
+
 typedef struct {
     int saw_redirect;
     int recv_resp_count;
     int resp_recv_count;
     int send_req_count;
     int req_sent_count;
+    int saw_closing;
+    int cb_after_closing;
+    int close_on_redirect;
+    pWhCloseFn fn_close;
     WCHAR redir_url[256];
     DWORD redir_len;
 } wh_cb_state;
 
 static void CALLBACK wh_status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
 {
-    (void)h;
     wh_cb_state *st = (wh_cb_state *)ctx;
     if (!st) return;
-    if (status == 0x00004000 /* WINHTTP_CALLBACK_STATUS_REDIRECT */) {
+    if (st->saw_closing) st->cb_after_closing++;
+    if (status == 0x00000800 /* WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING */) {
+        st->saw_closing++;
+    } else if (status == 0x00004000 /* WINHTTP_CALLBACK_STATUS_REDIRECT */) {
         st->saw_redirect++;
         st->redir_len = len;
         if (info && len > 0) {
@@ -275,6 +291,7 @@ static void CALLBACK wh_status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVO
             memcpy(st->redir_url, info, cp * sizeof(WCHAR));
             st->redir_url[255] = 0;
         }
+        if (st->close_on_redirect && st->fn_close) st->fn_close(h);
     } else if (status == 0x00000040) st->recv_resp_count++;
     else if (status == 0x00000080) st->resp_recv_count++;
     else if (status == 0x00000010) st->send_req_count++;
@@ -373,6 +390,34 @@ static void test_winhttp(void)
           "winhttp redirect cb counts recv=%d resp=%d send=%d sent=%d",
           st.recv_resp_count, st.resp_recv_count, st.send_req_count, st.req_sent_count);
     fnClose(req);
+
+    /* Non-redirect with dot-segment URL canonicalization must NOT emit fake REDIRECT */
+    memset(&st, 0, sizeof(st));
+    req = fnOpenReq(con, L"GET", L"/foo/../final", NULL, NULL, NULL, 0);
+    CHECK(req != NULL, "WinHttpOpenRequest /foo/../final");
+    fnSetCb(req, (void *)wh_status_cb, 0xFFFFFFFFu, 0);
+    fnSetOpt(req, 45, &ctx, sizeof(ctx));
+    CHECK(fnSend(req, NULL, 0, NULL, 0, 0, ctx), "Send /foo/../final");
+    CHECK(fnRecv(req, NULL), "Recv /foo/../final");
+    CHECK(st.saw_redirect == 0, "winhttp dot-segment canonicalization emitted fake redirect=%d", st.saw_redirect);
+    fnClose(req);
+
+    /* Close handle inside REDIRECT callback: must stop immediately with OPERATION_CANCELLED, 0 callbacks after HANDLE_CLOSING */
+    memset(&st, 0, sizeof(st));
+    st.close_on_redirect = 1;
+    st.fn_close = fnClose;
+    req = fnOpenReq(con, L"GET", L"/redir", NULL, NULL, NULL, 0);
+    CHECK(req != NULL, "WinHttpOpenRequest /redir close-in-cb");
+    fnSetCb(req, (void *)wh_status_cb, 0xFFFFFFFFu, 0);
+    fnSetOpt(req, 45, &ctx, sizeof(ctx));
+    CHECK(fnSend(req, NULL, 0, NULL, 0, 0, ctx), "Send /redir close-in-cb");
+    SetLastError(0xdead);
+    ok = fnRecv(req, NULL);
+    CHECK(!ok && GetLastError() == 12017 /* ERROR_WINHTTP_OPERATION_CANCELLED */,
+          "winhttp close-in-redirect ok=%d gle=%lu want 12017", ok, (unsigned long)GetLastError());
+    CHECK(st.saw_redirect == 1 && st.saw_closing == 1 && st.cb_after_closing == 0,
+          "winhttp close-in-redirect redir=%d closing=%d after=%d",
+          st.saw_redirect, st.saw_closing, st.cb_after_closing);
     fnClose(con);
 
     /* Unload event must NOT fire before session close, MUST fire on session close */
@@ -394,16 +439,24 @@ typedef struct {
     int recv_resp_cnt;
     int resp_recv_cnt;
     int req_complete_cnt;
+    int saw_closing;
+    int cb_after_closing;
+    int close_on_redirect;
     DWORD last_err;
     HANDLE complete_ev;
+    HANDLE closing_ev;
 } wi_cb_state;
 
 static void CALLBACK wi_status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
 {
-    (void)h;
     wi_cb_state *st = (wi_cb_state *)ctx;
     if (!st) return;
+    if (st->saw_closing) st->cb_after_closing++;
     switch (status) {
+    case INTERNET_STATUS_HANDLE_CLOSING:
+        st->saw_closing++;
+        if (st->closing_ev) SetEvent(st->closing_ev);
+        break;
     case INTERNET_STATUS_RESOLVING_NAME:
         st->resolving_cnt++;
         if (info && len > 0) *(char *)info = '\0'; /* mutate like wine test */
@@ -424,6 +477,7 @@ static void CALLBACK wi_status_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVO
         break;
     case INTERNET_STATUS_REDIRECT:
         st->redirect_cnt++;
+        if (st->close_on_redirect) InternetCloseHandle(h);
         break;
     case INTERNET_STATUS_RECEIVING_RESPONSE:
         st->recv_resp_cnt++;
@@ -514,6 +568,77 @@ static void test_wininet(void)
           "ReadFile(NULL,0) got=%lu gle=%lu", (unsigned long)got, (unsigned long)GetLastError());
 
     InternetCloseHandle(req);
+
+    /* Non-redirect dot-segment URL canonicalization must NOT emit INTERNET_STATUS_REDIRECT */
+    wi_cb_state st_dot;
+    memset(&st_dot, 0, sizeof(st_dot));
+    req = HttpOpenRequestA(con, "GET", "/foo/../final", NULL, NULL, NULL, 0, (DWORD_PTR)&st_dot);
+    CHECK(req && HttpSendRequestA(req, NULL, 0, NULL, 0), "wininet /foo/../final");
+    CHECK(st_dot.redirect_cnt == 0, "wininet dot-segment emitted fake redirect=%d", st_dot.redirect_cnt);
+    InternetCloseHandle(req);
+
+    /* Close handle inside INTERNET_STATUS_REDIRECT callback -> ERROR_INTERNET_OPERATION_CANCELLED, 0 callbacks after HANDLE_CLOSING */
+    wi_cb_state st_cls;
+    memset(&st_cls, 0, sizeof(st_cls));
+    st_cls.close_on_redirect = 1;
+    req = HttpOpenRequestA(con, "GET", "/redir", NULL, NULL, NULL, 0, (DWORD_PTR)&st_cls);
+    CHECK(req != NULL, "wininet /redir close-in-cb");
+    SetLastError(0xdead);
+    BOOL cok = HttpSendRequestA(req, NULL, 0, NULL, 0);
+    CHECK(!cok && GetLastError() == 12017 /* ERROR_INTERNET_OPERATION_CANCELLED */,
+          "wininet close-in-redirect ok=%d gle=%lu want 12017", cok, (unsigned long)GetLastError());
+    CHECK(st_cls.redirect_cnt == 1 && st_cls.saw_closing == 1 && st_cls.cb_after_closing == 0,
+          "wininet close-in-redirect redir=%d closing=%d after=%d",
+          st_cls.redirect_cnt, st_cls.saw_closing, st_cls.cb_after_closing);
+
+    /* Sync InternetReadFileExW(IRF_NO_WAIT) on /truncated must surface transfer error, NOT fake EOF */
+    req = HttpOpenRequestA(con, "GET", "/truncated", NULL, NULL, NULL, 0, 0);
+    CHECK(req && HttpSendRequestA(req, NULL, 0, NULL, 0), "send /truncated");
+    {
+        char tbuf[64];
+        INTERNET_BUFFERSW tib;
+        memset(&tib, 0, sizeof(tib));
+        tib.dwStructSize = sizeof(tib);
+        tib.lpvBuffer = tbuf;
+        size_t total = 0;
+        BOOL saw_err = FALSE;
+        DWORD err_code = 0;
+        for (int iter = 0; iter < 16; iter++) {
+            tib.dwBufferLength = sizeof(tbuf);
+            if (!InternetReadFileExW(req, &tib, IRF_NO_WAIT, 0)) {
+                saw_err = TRUE;
+                err_code = GetLastError();
+                break;
+            }
+            if (tib.dwBufferLength == 0) break;
+            total += tib.dwBufferLength;
+        }
+        CHECK(total == 5 && saw_err && err_code != 0,
+              "read_ex /truncated total=%u saw_err=%d gle=%lu", (unsigned)total, saw_err, (unsigned long)err_code);
+    }
+    InternetCloseHandle(req);
+
+    /* Sync InternetReadFileExW(IRF_NO_WAIT) on /trickle must return partial bytes without blocking for full buffer */
+    ResetEvent(g_trickle_go);
+    req = HttpOpenRequestA(con, "GET", "/trickle", NULL, NULL, NULL, 0, 0);
+    CHECK(req && HttpSendRequestA(req, NULL, 0, NULL, 0), "sync send /trickle");
+    {
+        char tbuf[64];
+        memset(tbuf, 0, sizeof(tbuf));
+        INTERNET_BUFFERSW tib;
+        memset(&tib, 0, sizeof(tib));
+        tib.dwStructSize = sizeof(tib);
+        tib.lpvBuffer = tbuf;
+        tib.dwBufferLength = sizeof(tbuf);
+        DWORD t0 = GetTickCount();
+        BOOL tok = InternetReadFileExW(req, &tib, IRF_NO_WAIT, 0);
+        DWORD elapsed = GetTickCount() - t0;
+        SetEvent(g_trickle_go);
+        CHECK(tok && tib.dwBufferLength == 2 && memcmp(tbuf, "xx", 2) == 0 && elapsed < 2000,
+              "sync IRF_NO_WAIT trickle ok=%d len=%lu elapsed=%lu", tok, (unsigned long)tib.dwBufferLength, (unsigned long)elapsed);
+    }
+    InternetCloseHandle(req);
+
     InternetCloseHandle(con);
     InternetCloseHandle(ses);
 
@@ -596,6 +721,54 @@ static void test_wininet(void)
           "IRF_NO_WAIT read 12345 ok=%d len=%lu", rok, (unsigned long)ib.dwBufferLength);
 
     InternetCloseHandle(areq);
+
+    /* (c) Async InternetReadFile + InternetReadFileExW close-and-VirtualFree UAF fence:
+     *     InternetCloseHandle must drain in-flight tt_http_read before returning so immediately
+     *     unmapping the caller buffer/out-param never faults or fires callbacks after HANDLE_CLOSING. */
+    for (int mode = 0; mode < 2; mode++) {
+        wi_cb_state ust;
+        memset(&ust, 0, sizeof(ust));
+        ust.complete_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        ust.closing_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+        areq = HttpOpenRequestA(acon, "GET", "/trickle", NULL, NULL, NULL, 0, (DWORD_PTR)&ust);
+        ResetEvent(g_trickle_go);
+        CHECK(!HttpSendRequestA(areq, NULL, 0, NULL, 0) && GetLastError() == ERROR_IO_PENDING, "uaf send mode=%d", mode);
+        CHECK(WaitForSingleObject(ust.complete_ev, 5000) == WAIT_OBJECT_0 && ust.last_err == 0, "uaf send done mode=%d", mode);
+        Sleep(40);
+        void *page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CHECK(page != NULL, "VirtualAlloc uaf page");
+        if (page) {
+            BOOL ok2;
+            if (mode == 0) {
+                DWORD *pgot = (DWORD *)((char *)page + 128);
+                *pgot = 0x12345678u;
+                ok2 = InternetReadFile(areq, page, 4, pgot);
+            } else {
+                INTERNET_BUFFERSW *pib = (INTERNET_BUFFERSW *)((char *)page + 128);
+                memset(pib, 0, sizeof(*pib));
+                pib->dwStructSize = sizeof(*pib);
+                pib->lpvBuffer = page;
+                pib->dwBufferLength = 4;
+                ok2 = InternetReadFileExW(areq, pib, IRF_ASYNC, 0);
+            }
+            CHECK(!ok2 && GetLastError() == ERROR_IO_PENDING, "uaf async read mode=%d ok=%d gle=%lu", mode, ok2, (unsigned long)GetLastError());
+            Sleep(30); /* let worker enter blocking tt_http_read */
+            CHECK(InternetCloseHandle(areq), "uaf InternetCloseHandle mode=%d", mode);
+            /* Immediately release caller memory while server still holds connection open */
+            CHECK(VirtualFree(page, 0, MEM_RELEASE), "uaf VirtualFree mode=%d", mode);
+            SetEvent(g_trickle_go);
+            CHECK(WaitForSingleObject(ust.closing_ev, 5000) == WAIT_OBJECT_0, "uaf HANDLE_CLOSING mode=%d", mode);
+            Sleep(40);
+            CHECK(ust.saw_closing == 1 && ust.cb_after_closing == 0,
+                  "uaf mode=%d closing=%d cb_after_closing=%d", mode, ust.saw_closing, ust.cb_after_closing);
+        } else {
+            SetEvent(g_trickle_go);
+            InternetCloseHandle(areq);
+        }
+        CloseHandle(ust.complete_ev);
+        CloseHandle(ust.closing_ev);
+    }
+
     InternetCloseHandle(acon);
     InternetCloseHandle(ases);
     CloseHandle(ast.complete_ev);
@@ -624,9 +797,16 @@ typedef struct {
     int on_data_cnt;
     DWORD got_tymed;
     int had_punk_rel;
+    int retain_punk;
+    WCHAR saved_file[MAX_PATH];
+    IUnknown *saved_punk;
     int on_obj_cnt;
     int on_stop_cnt;
     HRESULT stop_hr;
+    DWORD bindf;
+    int abort_on_response;
+    int abort_on_mime;
+    IBinding *binding;
     WCHAR mime_got[64];
 } TestBsc;
 
@@ -655,9 +835,14 @@ static ULONG WINAPI tbsc_AddRef(IBindStatusCallback *iface) { return Interlocked
 static ULONG WINAPI tbsc_Release(IBindStatusCallback *iface) { return InterlockedDecrement(&((TestBsc *)iface)->refs); }
 static HRESULT WINAPI tbsc_OnStartBinding(IBindStatusCallback *iface, DWORD r, IBinding *b)
 {
-    (void)r; (void)b;
+    (void)r;
     TestBsc *t = (TestBsc *)iface;
     t->start_cnt++;
+    if (b) {
+        IBinding_AddRef(b);
+        if (t->binding) IBinding_Release(t->binding);
+        t->binding = b;
+    }
     return t->start_hr;
 }
 static HRESULT WINAPI tbsc_GetPriority(IBindStatusCallback *iface, LONG *p) { (void)iface; *p = 0; return S_OK; }
@@ -673,6 +858,7 @@ static HRESULT WINAPI tbsc_OnProgress(IBindStatusCallback *iface, ULONG p, ULONG
     case BINDSTATUS_MIMETYPEAVAILABLE:
         t->mime_cnt++;
         if (txt) { wcsncpy(t->mime_got, txt, 63); t->mime_got[63] = 0; }
+        if (t->abort_on_mime && t->binding) IBinding_Abort(t->binding);
         break;
     case BINDSTATUS_BEGINDOWNLOADDATA: t->begin_dl_cnt++; break;
     case BINDSTATUS_DOWNLOADINGDATA: t->dl_data_cnt++; break;
@@ -688,12 +874,14 @@ static HRESULT WINAPI tbsc_OnStopBinding(IBindStatusCallback *iface, HRESULT hr,
     TestBsc *t = (TestBsc *)iface;
     t->on_stop_cnt++;
     t->stop_hr = hr;
+    if (t->binding) { IBinding_Release(t->binding); t->binding = NULL; }
     return S_OK;
 }
 static HRESULT WINAPI tbsc_GetBindInfo(IBindStatusCallback *iface, DWORD *bindf, BINDINFO *bi)
 {
-    (void)iface; (void)bi;
-    *bindf = 0;
+    (void)bi;
+    TestBsc *t = (TestBsc *)iface;
+    *bindf = t->bindf;
     return S_OK;
 }
 static HRESULT WINAPI tbsc_OnDataAvailable(IBindStatusCallback *iface, DWORD bscf, DWORD sz, FORMATETC *fe, STGMEDIUM *stg)
@@ -703,7 +891,15 @@ static HRESULT WINAPI tbsc_OnDataAvailable(IBindStatusCallback *iface, DWORD bsc
     t->on_data_cnt++;
     if (stg) {
         t->got_tymed = stg->tymed;
-        if (stg->pUnkForRelease) t->had_punk_rel = 1;
+        if (stg->pUnkForRelease) {
+            t->had_punk_rel = 1;
+            if (t->retain_punk && stg->tymed == TYMED_FILE && stg->lpszFileName && !t->saved_punk) {
+                wcsncpy(t->saved_file, stg->lpszFileName, MAX_PATH - 1);
+                t->saved_file[MAX_PATH - 1] = 0;
+                IUnknown_AddRef(stg->pUnkForRelease);
+                t->saved_punk = stg->pUnkForRelease;
+            }
+        }
     }
     return S_OK;
 }
@@ -731,6 +927,7 @@ static HRESULT WINAPI thn_OnResponse(IHttpNegotiate2 *iface, DWORD code, LPCWSTR
     TestBsc *t = bsc_from_hn(iface);
     t->on_resp_cnt++;
     t->resp_code = code;
+    if (t->abort_on_response && t->binding) IBinding_Abort(t->binding);
     return S_OK;
 }
 static HRESULT WINAPI thn_GetRootSecId(IHttpNegotiate2 *iface, BYTE *buf, DWORD *cb, DWORD_PTR r)
@@ -789,9 +986,11 @@ static void test_urlmon(void)
           "OnDataAvailable cnt=%d tymed=%lu punk=%d", bsc1.on_data_cnt, (unsigned long)bsc1.got_tymed, bsc1.had_punk_rel);
     IBindCtx_Release(bc);
 
-    /* (b) Second HTTP bind to same host (TYMED_FILE): FINDINGRESOURCE NOT repeated, tymed==TYMED_FILE */
+    /* (b) Second HTTP bind to same host (TYMED_FILE): FINDINGRESOURCE NOT repeated, tymed==TYMED_FILE,
+     *     and AddRef'ing stg.pUnkForRelease keeps the temp file alive on disk until released. */
     TestBsc bsc2;
     init_tbsc(&bsc2, S_OK);
+    bsc2.retain_punk = 1;
     CHECK(CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc2, NULL, &bc) == S_OK, "CreateAsyncBindCtx 2");
     unk = NULL;
     hr = IMoniker_BindToStorage(mk, bc, NULL, &IID_IUnknown, (void **)&unk);
@@ -800,6 +999,25 @@ static void test_urlmon(void)
     CHECK(bsc2.on_data_cnt == 1 && bsc2.got_tymed == TYMED_FILE && bsc2.had_punk_rel == 1,
           "TYMED_FILE OnDataAvailable cnt=%d tymed=%lu punk=%d", bsc2.on_data_cnt, (unsigned long)bsc2.got_tymed, bsc2.had_punk_rel);
     IBindCtx_Release(bc);
+    CHECK(bsc2.saved_punk != NULL && bsc2.saved_file[0] != 0, "TYMED_FILE saved pUnkForRelease/path");
+    if (bsc2.saved_punk) {
+        CHECK(GetFileAttributesW(bsc2.saved_file) != INVALID_FILE_ATTRIBUTES,
+              "TYMED_FILE temp file disappeared while pUnkForRelease still held");
+        HANDLE hf = CreateFileW(bsc2.saved_file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hf != INVALID_HANDLE_VALUE, "open retained TYMED_FILE gle=%lu", (unsigned long)GetLastError());
+        if (hf != INVALID_HANDLE_VALUE) {
+            char fbuf[32] = { 0 };
+            DWORD rd = 0;
+            CHECK(ReadFile(hf, fbuf, sizeof(fbuf), &rd, NULL) && rd == 18 && memcmp(fbuf, "<html>final</html>", 18) == 0,
+                  "retained TYMED_FILE content rd=%lu data=%.18s", (unsigned long)rd, fbuf);
+            CloseHandle(hf);
+        }
+        IUnknown_Release(bsc2.saved_punk);
+        bsc2.saved_punk = NULL;
+        CHECK(GetFileAttributesW(bsc2.saved_file) == INVALID_FILE_ATTRIBUTES,
+              "TYMED_FILE temp file leaked after pUnkForRelease released");
+    }
 
     /* (c) Direct BindToStorage aborts on OnStartBinding E_NOTIMPL */
     TestBsc bsc3;
@@ -841,6 +1059,64 @@ static void test_urlmon(void)
           bsc5.begin_sync_cnt == 1 && bsc5.end_sync_cnt == 1 && bsc5.on_obj_cnt == 1,
           "BindToObject callbacks bdl=%d dl=%d edl=%d bsync=%d esync=%d obj=%d",
           bsc5.begin_dl_cnt, bsc5.dl_data_cnt, bsc5.end_dl_cnt, bsc5.begin_sync_cnt, bsc5.end_sync_cnt, bsc5.on_obj_cnt);
+    IBindCtx_Release(bc);
+    IMoniker_Release(mk);
+
+    /* (f) BindToObject HTTP DNS failure (0x80072EE7): MUST still invoke OnStopBinding */
+    TestBsc bsc6;
+    init_tbsc(&bsc6, S_OK);
+    CHECK(CreateURLMoniker(NULL, L"http://nonexistent.invalid/", &mk) == S_OK, "CreateURLMoniker dns");
+    CHECK(CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc6, NULL, &bc) == S_OK, "CreateAsyncBindCtx 6");
+    unk = NULL;
+    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)&unk);
+    CHECK(hr == (HRESULT)0x80072EE7 && unk == NULL && bsc6.on_stop_cnt == 1 && bsc6.stop_hr == (HRESULT)0x80072EE7,
+          "BindToObject DNS fail hr=0x%08lx stop=%d stop_hr=0x%08lx",
+          (unsigned long)hr, bsc6.on_stop_cnt, (unsigned long)bsc6.stop_hr);
+    IBindCtx_Release(bc);
+    IMoniker_Release(mk);
+
+    /* (g) BindToObject HTTP truncated body: MUST fail INET_E_DOWNLOAD_FAILURE + OnStopBinding */
+    WCHAR url_trunc[128];
+    swprintf(url_trunc, 128, L"http://127.0.0.1:%u/truncated", (unsigned)g_srv_port);
+    TestBsc bsc7;
+    init_tbsc(&bsc7, S_OK);
+    CHECK(CreateURLMoniker(NULL, url_trunc, &mk) == S_OK, "CreateURLMoniker trunc");
+    CHECK(CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc7, NULL, &bc) == S_OK, "CreateAsyncBindCtx 7");
+    unk = NULL;
+    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)&unk);
+    CHECK(hr == (HRESULT)0x800C0008 /* INET_E_DOWNLOAD_FAILURE */ && unk == NULL &&
+          bsc7.on_stop_cnt == 1 && bsc7.stop_hr == (HRESULT)0x800C0008,
+          "BindToObject truncated hr=0x%08lx stop=%d stop_hr=0x%08lx",
+          (unsigned long)hr, bsc7.on_stop_cnt, (unsigned long)bsc7.stop_hr);
+    IBindCtx_Release(bc);
+    IMoniker_Release(mk);
+
+    /* (h) BindToObject HTTP abort in OnResponse (BINDF_ASYNCHRONOUS -> MK_S_ASYNCHRONOUS)
+     *     and abort in MIMETYPEAVAILABLE (sync -> E_ABORT) */
+    CHECK(CreateURLMoniker(NULL, url_html, &mk) == S_OK, "CreateURLMoniker abort");
+    TestBsc bsc8;
+    init_tbsc(&bsc8, S_OK);
+    bsc8.bindf = BINDF_ASYNCHRONOUS;
+    bsc8.abort_on_response = 1;
+    CHECK(CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc8, NULL, &bc) == S_OK, "CreateAsyncBindCtx 8");
+    unk = NULL;
+    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)&unk);
+    CHECK(hr == (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ && unk == NULL &&
+          bsc8.mime_cnt == 0 && bsc8.on_stop_cnt == 1 && bsc8.stop_hr == E_ABORT,
+          "BindToObject async abort OnResponse hr=0x%08lx mime=%d stop=%d stop_hr=0x%08lx",
+          (unsigned long)hr, bsc8.mime_cnt, bsc8.on_stop_cnt, (unsigned long)bsc8.stop_hr);
+    IBindCtx_Release(bc);
+
+    TestBsc bsc9;
+    init_tbsc(&bsc9, S_OK);
+    bsc9.abort_on_mime = 1;
+    CHECK(CreateAsyncBindCtx(0, (IBindStatusCallback *)&bsc9, NULL, &bc) == S_OK, "CreateAsyncBindCtx 9");
+    unk = NULL;
+    hr = IMoniker_BindToObject(mk, bc, NULL, &IID_IUnknown, (void **)&unk);
+    CHECK(hr == E_ABORT && unk == NULL &&
+          bsc9.begin_dl_cnt == 0 && bsc9.on_stop_cnt == 1 && bsc9.stop_hr == E_ABORT,
+          "BindToObject sync abort MIME hr=0x%08lx bdl=%d stop=%d stop_hr=0x%08lx",
+          (unsigned long)hr, bsc9.begin_dl_cnt, bsc9.on_stop_cnt, (unsigned long)bsc9.stop_hr);
     IBindCtx_Release(bc);
     IMoniker_Release(mk);
 

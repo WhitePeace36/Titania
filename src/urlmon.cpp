@@ -6533,7 +6533,7 @@ class SpillBody {
         h_ = cf(name, 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x100 /* FILE_ATTRIBUTE_TEMPORARY */, nullptr);
         if (h_ == (HANDLE)(LONG_PTR)-1) return false;
         file_ = std::move(f);
-        if (!write(mem_.data(), mem_.size())) return false;
+        if (!write(mem_.data(), mem_.size())) { close(); file_.reset(); return false; }
         std::vector<BYTE>().swap(mem_);
         return true;
     }
@@ -8023,7 +8023,7 @@ public:
                         bind->set_result(proto_clsid, (DWORD)0x80004004);
                         bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
                         bind->Release(); bsc->Release();
-                        return (HRESULT)0x80004004;
+                        return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */ : (HRESULT)0x80004004;
                     }
                 }
                 std::u16string ua = tt_ascii_to_u16(get_current_ua());
@@ -8034,10 +8034,8 @@ public:
                     if (hInet) iclose(hInet);
                     HRESULT err = (le == 12007) ? (HRESULT)0x80072EE7 : INET_E_RESOURCE_NOT_FOUND_;
                     if (bsc) {
-                        if (err != (HRESULT)0x80072EE7) {
-                            bind->set_result(proto_clsid, (DWORD)err);
-                            bsc->OnStopBinding(err, nullptr);
-                        }
+                        bind->set_result(proto_clsid, (DWORD)err);
+                        bsc->OnStopBinding(err, nullptr);
                         bsc->Release();
                     }
                     bind->Release();
@@ -8059,6 +8057,13 @@ public:
                         if (extra_req) tt_CoTaskMemFree(extra_req);
                         hn->Release();
                     }
+                    if (bind->is_aborted()) {
+                        iclose(hUrl); iclose(hInet);
+                        bind->set_result(proto_clsid, (DWORD)0x80004004);
+                        bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                        bind->Release(); bsc->Release();
+                        return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 : (HRESULT)0x80004004;
+                    }
                 }
                 if (status >= 400) {
                     iclose(hUrl); iclose(hInet);
@@ -8069,17 +8074,41 @@ public:
                 }
                 if (bsc) {
                     bsc->OnProgress(0, 0, 13 /* BINDSTATUS_MIMETYPEAVAILABLE */, (const WCHAR *)mime.c_str());
-                    bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    if (!bind->is_aborted())
+                        bsc->OnProgress(0, cl_val, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    if (bind->is_aborted()) {
+                        iclose(hUrl); iclose(hInet);
+                        bind->set_result(proto_clsid, (DWORD)0x80004004);
+                        bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                        bind->Release(); bsc->Release();
+                        return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 : (HRESULT)0x80004004;
+                    }
                 }
                 BYTE chunk[16384];
+                bool read_err = false, overflow = false;
                 for (;;) {
                     DWORD got = 0;
-                    if (!iread(hUrl, chunk, sizeof chunk, &got) || got == 0) break;
-                    if (body.size() + got > 0x4000000u) break;
+                    if (!iread(hUrl, chunk, sizeof chunk, &got)) { read_err = true; break; }
+                    if (got == 0) break;
+                    if (got > sizeof chunk || body.size() + got > 0x4000000u) { overflow = true; break; }
                     body.insert(body.end(), chunk, chunk + got);
                 }
                 iclose(hUrl); iclose(hInet);
-                if (bsc) bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                if (read_err || overflow) {
+                    HRESULT err = overflow ? E_OUTOFMEMORY_ : INET_E_DOWNLOAD_FAILURE_;
+                    if (bsc) { bind->set_result(proto_clsid, (DWORD)err); bsc->OnStopBinding(err, nullptr); bsc->Release(); }
+                    bind->Release();
+                    return err;
+                }
+                if (bsc) {
+                    bsc->OnProgress((ULONG)body.size(), (ULONG)body.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    if (bind->is_aborted()) {
+                        bind->set_result(proto_clsid, (DWORD)0x80004004);
+                        bsc->OnStopBinding((HRESULT)0x80004004, nullptr);
+                        bind->Release(); bsc->Release();
+                        return (pre_bindf & 1u /* BINDF_ASYNCHRONOUS */) ? (HRESULT)0x000401E8 : (HRESULT)0x80004004;
+                    }
+                }
             } else if (scheme == URL_SCHEME_FILE_) {
                 std::u16string path, host;
                 IUri_ *u2 = get_uri_ref();
@@ -8223,16 +8252,14 @@ public:
 
         HRESULT err = MK_E_UNAVAILABLE_;
         if (bsc) {
-            if (err != (HRESULT)0x80072EE7) {
-                SimpleBinding *bind = new (std::nothrow) SimpleBinding();
-                if (bind) {
-                    bsc->OnStartBinding(0xff, bind);
-                    bind->set_result(GUID{}, (DWORD)err);
-                    bsc->OnStopBinding(err, nullptr);
-                    bind->Release();
-                } else {
-                    bsc->OnStopBinding(err, nullptr);
-                }
+            SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+            if (bind) {
+                bsc->OnStartBinding(0xff, bind);
+                bind->set_result(GUID{}, (DWORD)err);
+                bsc->OnStopBinding(err, nullptr);
+                bind->Release();
+            } else {
+                bsc->OnStopBinding(err, nullptr);
             }
             bsc->Release();
         }
@@ -8658,7 +8685,7 @@ public:
             }
 
             std::u16string file_path;
-            if (want_file) file_path = body.materialize_file();
+            if (want_file && bsc) file_path = body.materialize_file();
             IStream_um *stm = body.make_stream();
             if (!stm) {
                 if (bsc) {
@@ -8687,11 +8714,11 @@ public:
                     fe.tymed = TYMED_FILE_;
                     stg.tymed = TYMED_FILE_;
                     stg.h = tt_co_wcsdup_alloc((const WCHAR *)file_path.c_str());
-                    bind->AddRef();
-                    stg.pUnkForRelease = bind;
+                    stm->AddRef();
+                    stg.pUnkForRelease = stm;
                     bsc->OnDataAvailable(0x1 | 0x4 | 0x8, ulong_size(body.size()), &fe, &stg);
                     if (stg.h) tt_CoTaskMemFree(stg.h);
-                    bind->Release();
+                    stm->Release();
                 } else {
                     fe.tymed = TYMED_ISTREAM_;
                     stg.tymed = TYMED_ISTREAM_;
