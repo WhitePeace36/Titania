@@ -13,6 +13,7 @@
 #include "dshow.h"
 #include "mf_ffmpeg.h"
 #include "util/ascii.h"
+#include "util/asf_bitrate.h"
 #include "util/dib.h"
 #include "util/endian.h"
 #include "util/guest_probe.h"
@@ -14125,125 +14126,13 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                                    std::vector<std::shared_ptr<AM_MEDIA_TYPE>> &vid_mts,
                                    std::vector<std::shared_ptr<AM_MEDIA_TYPE>> &aud_mts)
 {
-    static const GUID kAsfHeader     = { 0x75b22630, 0x668e, 0x11cf, { 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c } };
-    static const GUID kAsfFileProps  = { 0x8cabdca1, 0xa947, 0x11cf, { 0x8e, 0xe4, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
     static const GUID kAsfStreamProp = { 0xb7dc0791, 0xa9b7, 0x11cf, { 0x8e, 0xe6, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
-    static const GUID kAsfBitrateProp= { 0x7bf875ce, 0x468d, 0x11d1, { 0x8d, 0x82, 0x00, 0x60, 0x97, 0xc9, 0xa2, 0xb2 } };
-    static const GUID kAsfHdrExt     = { 0x5fbf03b5, 0xa92e, 0x11cf, { 0x8e, 0xe3, 0x00, 0xc0, 0x0c, 0x20, 0x53, 0x65 } };
-    static const GUID kAsfExtStream  = { 0x14e6a5cb, 0xc672, 0x4332, { 0x83, 0x99, 0xa9, 0x69, 0x52, 0x06, 0x5b, 0x5a } };
     static const GUID kAsfAudioMedia = { 0xf8699e40, 0x5b4d, 0x11cf, { 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b } };
     static const GUID kAsfVideoMedia = { 0xbc19efc0, 0x5b4d, 0x11cf, { 0xa8, 0xfd, 0x00, 0x80, 0x5f, 0x5c, 0x44, 0x2b } };
-    if (buf.size() < 30) return;
-    GUID top{};
-    memcpy(&top, buf.data(), 16);
-    if (!(top == kAsfHeader)) return;
-    uint64_t hdr_sz = 0;
-    memcpy(&hdr_sz, buf.data() + 16, 8);
-    if (hdr_sz < 30) return;
+    tt_asf_header_rates rates{};
+    if (!tt_asf_parse_header_rates(buf.data(), buf.size(), &rates)) return;
+    uint64_t hdr_sz = tt_rd64_le(buf.data() + 16);
     size_t hdr_end = (hdr_sz < buf.size()) ? (size_t)hdr_sz : buf.size();
-
-    DWORD bitrates[128] = {};
-    DWORD file_max_br = 0, file_min_pkt = 0, file_max_pkt = 0;
-    struct AudioRateInfo { WORD snum; DWORD avg_bps; WORD block_align; };
-    std::vector<AudioRateInfo> aud_info;
-    std::vector<WORD> vid_snums;
-    /* Pass 1: collect File Properties, per-stream bitrates, and stream rate descriptors. */
-    for (size_t pos = 30; pos + 24 <= hdr_end; ) {
-        GUID g{};
-        uint64_t osz = 0;
-        memcpy(&g, buf.data() + pos, 16);
-        memcpy(&osz, buf.data() + pos + 16, 8);
-        if (osz < 24 || osz > hdr_end - pos) break;
-        if (g == kAsfFileProps && osz >= 104) {
-            memcpy(&file_min_pkt, buf.data() + pos + 92, 4);
-            memcpy(&file_max_pkt, buf.data() + pos + 96, 4);
-            memcpy(&file_max_br, buf.data() + pos + 100, 4);
-        } else if (g == kAsfBitrateProp && osz >= 26) {
-            WORD cnt = 0;
-            memcpy(&cnt, buf.data() + pos + 24, 2);
-            size_t rec_off = pos + 26;
-            for (WORD k = 0; k < cnt && rec_off + 6 <= pos + (size_t)osz; ++k, rec_off += 6) {
-                WORD fl = 0;
-                DWORD br = 0;
-                memcpy(&fl, buf.data() + rec_off, 2);
-                memcpy(&br, buf.data() + rec_off + 2, 4);
-                bitrates[fl & 0x7Fu] = br;
-            }
-        } else if (g == kAsfHdrExt && osz >= 46) {
-            DWORD ext_sz = 0;
-            memcpy(&ext_sz, buf.data() + pos + 42, 4);
-            size_t ext_end = pos + 46 + (ext_sz <= (size_t)osz - 46 ? (size_t)ext_sz : (size_t)osz - 46);
-            for (size_t ep = pos + 46; ep + 24 <= ext_end; ) {
-                GUID eg{}; uint64_t eosz = 0;
-                memcpy(&eg, buf.data() + ep, 16);
-                memcpy(&eosz, buf.data() + ep + 16, 8);
-                if (eosz < 24 || eosz > ext_end - ep) break;
-                if (eg == kAsfExtStream && eosz >= 88) {
-                    DWORD br = 0; WORD snum = 0;
-                    memcpy(&br, buf.data() + ep + 40, 4);
-                    memcpy(&snum, buf.data() + ep + 72, 2);
-                    if (br && !bitrates[snum & 0x7Fu]) bitrates[snum & 0x7Fu] = br;
-                }
-                ep += (size_t)eosz;
-            }
-        } else if (g == kAsfStreamProp && osz >= 78) {
-            GUID stype{};
-            DWORD tlen = 0;
-            WORD flags = 0;
-            memcpy(&stype, buf.data() + pos + 24, 16);
-            memcpy(&tlen, buf.data() + pos + 64, 4);
-            memcpy(&flags, buf.data() + pos + 72, 2);
-            size_t tdata = pos + 78;
-            if (tlen <= (pos + (size_t)osz) - tdata) {
-                WORD sn = (WORD)(flags & 0x7Fu);
-                if (stype == kAsfAudioMedia && tlen >= 16 && tlen <= 4096) {
-                    WAVEFORMATEX_DS wf{};
-                    memcpy(&wf, buf.data() + tdata, tlen < sizeof(wf) ? tlen : sizeof(wf));
-                    aud_info.push_back({ sn, wf.nAvgBytesPerSec, wf.nBlockAlign });
-                } else if (stype == kAsfVideoMedia && tlen >= 11 + sizeof(BITMAPINFOHEADER_) && tlen <= 4096) {
-                    vid_snums.push_back(sn);
-                }
-            }
-        }
-        pos += (size_t)osz;
-    }
-    /* When Stream Bitrate Properties is absent (e.g. FFmpeg-muxed ASF), derive missing video stream
-     * bitrates from File Properties MaxBitrate minus audio/known stream wire rates and 12B packet headers. */
-    if (file_max_br && !vid_snums.empty()) {
-        static constexpr DWORD kAsfPktHdrBytes = 12u;
-        DWORD pkt_sz = file_max_pkt ? file_max_pkt : file_min_pkt;
-        uint64_t known_wire_Bps = 0;
-        size_t missing = 0;
-        for (const auto &ai : aud_info) {
-            uint64_t avg_Bps = ai.avg_bps ? ai.avg_bps : (bitrates[ai.snum] / 8u);
-            if (!avg_Bps) continue;
-            if (pkt_sz > kAsfPktHdrBytes && ai.block_align > 0) {
-                uint64_t blocks_per_pkt = (pkt_sz - kAsfPktHdrBytes) / ai.block_align;
-                if (blocks_per_pkt > 0)
-                    known_wire_Bps += (avg_Bps * pkt_sz) / (blocks_per_pkt * ai.block_align);
-                else
-                    known_wire_Bps += avg_Bps;
-            } else {
-                known_wire_Bps += avg_Bps;
-            }
-        }
-        for (WORD sn : vid_snums) {
-            if (bitrates[sn]) {
-                uint64_t v_Bps = bitrates[sn] / 8u;
-                known_wire_Bps += (pkt_sz > kAsfPktHdrBytes) ? (v_Bps * pkt_sz) / (pkt_sz - kAsfPktHdrBytes) : v_Bps;
-            } else {
-                missing++;
-            }
-        }
-        uint64_t total_wire_Bps = file_max_br / 8u;
-        if (missing && total_wire_Bps > known_wire_Bps) {
-            uint64_t rem_wire_Bps = (total_wire_Bps - known_wire_Bps) / missing;
-            uint64_t net_Bps = (pkt_sz > kAsfPktHdrBytes) ? (rem_wire_Bps * (pkt_sz - kAsfPktHdrBytes)) / pkt_sz : rem_wire_Bps;
-            DWORD est = (net_Bps <= UINT32_MAX / 8u) ? (DWORD)(net_Bps * 8u) : UINT32_MAX;
-            for (WORD sn : vid_snums)
-                if (!bitrates[sn]) bitrates[sn] = est;
-        }
-    }
     /* Pass 2: build media types from Stream Properties objects. */
     for (size_t pos = 30; pos + 24 <= hdr_end; ) {
         GUID g{};
@@ -14278,7 +14167,7 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                     BITMAPINFOHEADER_ bih{};
                     memcpy(&bih, buf.data() + tdata + 11, sizeof(bih));
                     DWORD extra = tlen - 11 - (DWORD)sizeof(BITMAPINFOHEADER_);
-                    DWORD br = bitrates[flags & 0x7Fu];
+                    DWORD br = rates.bitrates[flags & 0x7Fu];
                     GUID sub = bih.biCompression
                         ? GUID{ bih.biCompression, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } }
                         : MEDIASUBTYPE_RGB24;

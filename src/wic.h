@@ -384,6 +384,11 @@ struct IWICDdsFrameDecode_ : tt::IUnknown {
     virtual HRESULT WINAPI GetFormatInfo(WICDdsFormatInfo *i) = 0;
     virtual HRESULT WINAPI CopyBlocks(const WICRect *rc, UINT stride, UINT size, BYTE *buf) = 0;
 };
+struct IWICDdsEncoder_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetParameters(WICDdsParameters *p) = 0;
+    virtual HRESULT WINAPI GetParameters(WICDdsParameters *p) = 0;
+    virtual HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, UINT *array_index, UINT *mip_level, UINT *slice_index) = 0;
+};
 TT_GUID(IID_IPropertyBag2_, 0x22f55882, 0x280b, 0x11d0, 0xa8, 0xa9, 0x00, 0xa0, 0xc9, 0x0c, 0x20, 0x04);
 TT_GUID(IID_IEnumUnknown_, 0x00000100, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IEnumString_, 0x00000101, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);

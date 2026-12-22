@@ -8106,7 +8106,7 @@ src/ntdll_syscalls_ext.cpp     ^wave_bj_wow64_sxs_1439\b
 src/spawn.cpp                  ^(wave_bj_wow64_sxs_1439|wave_ay_auth_proc_1439)\b
 src/actctx.cpp                 ^(wave_bj_wow64_sxs_1439|sxs)\b
 tests/test_wave_bj_wow64_sxs_1439.c ^wave_bj_wow64_sxs_1439\b
-src/dshow_classes.cpp          ^(wave_bl_media_1439|dshow)\b
+src/dshow_classes.cpp          ^(wave_bl_media_1439|wave_bo_wmvcore_tail_1439|dshow)\b
 tests/test_wave_bl_media_1439.c ^wave_bl_media_1439\b
 src/loader.cpp                 ^wave_bn_nt_k32_1439\b
 src/process.cpp                ^wave_bn_nt_k32_1439\b
@@ -8117,3 +8117,7 @@ src/winhttp.cpp                ^wave_bk_net_http_1439\b
 src/wininet.cpp                ^wave_bk_net_http_1439\b
 src/urlmon.cpp                 ^wave_bk_net_http_1439\b
 tests/test_wave_bk_net_http_1439.c ^wave_bk_net_http_1439\b
+src/util/asf_bitrate.h         ^(wave_bo_wmvcore_tail_1439|wave_bl_media_1439|wmvcore)\b
+src/wic_codecs.cpp             ^(wave_bo_wmvcore_tail_1439|wic)\b
+src/wic.h                      ^(wave_bo_wmvcore_tail_1439|wic)\b
+tests/test_wave_bo_wmvcore_tail_1439.c ^wave_bo_wmvcore_tail_1439\b

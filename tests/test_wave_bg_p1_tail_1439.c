@@ -426,7 +426,7 @@ static void test_wmvcore_asf_bitrate_fallback(void)
                 if (sc) {
                     DWORD br = 0;
                     hr = IWMStreamConfig_GetBitrate(sc, &br);
-                    CHECK(hr == S_OK && br == 200000, "stream1 GetBitrate hr=0x%lx br=%lu want 200000",
+                    CHECK(hr == S_OK && br == 0x0002e418u, "stream1 GetBitrate hr=0x%lx br=%lu want 189464 (0x2e418)",
                           (unsigned long)hr, (unsigned long)br);
                     IWMMediaProps *mp = NULL;
                     hr = IWMStreamConfig_QueryInterface(sc, &IID_IWMMediaProps, (void **)&mp);
@@ -438,7 +438,7 @@ static void test_wmvcore_asf_bitrate_fallback(void)
                             WM_MEDIA_TYPE *mt = (WM_MEDIA_TYPE *)mtbuf;
                             typedef struct { RECT rcSource, rcTarget; DWORD dwBitRate, dwBitErrorRate; LONGLONG AvgTimePerFrame; BITMAPINFOHEADER bmiHeader; } VIH_;
                             VIH_ *v = (VIH_ *)mt->pbFormat;
-                            CHECK(v && v->dwBitRate == 200000, "stream1 native dwBitRate=%lu want 200000",
+                            CHECK(v && v->dwBitRate == 0x0002e418u, "stream1 native dwBitRate=%lu want 189464 (0x2e418)",
                                   v ? (unsigned long)v->dwBitRate : 0UL);
                         }
                         IWMMediaProps_Release(mp);

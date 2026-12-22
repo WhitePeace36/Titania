@@ -1346,15 +1346,7 @@ public:
         f->dx = x; f->dy = y;
         return S_OK;
     }
-    HRESULT WINAPI SetPixelFormat(GUID *fmt) override
-    {
-        if (!fmt) return E_INVALIDARG;
-        if (!f->initialized || f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
-        const GUID *g = kind()->negotiate(*fmt, f->bag);
-        *fmt = *g;
-        f->pf = wic_pf_find(*g);
-        return S_OK;
-    }
+    HRESULT WINAPI SetPixelFormat(GUID *fmt) override;
     HRESULT WINAPI SetColorContexts(UINT count, IWICColorContext_ **ctx) override
     {
         if (count && !ctx) return E_INVALIDARG;
@@ -1467,11 +1459,82 @@ public:
     std::vector<WICColor> global_pal;
     bool has_global_pal = false;
     bool committed = false;
+    WICDdsParameters dds_params = { 1, 1, 1, 1, 1, 77 /* DXGI_FORMAT_BC3_UNORM */, 1 /* WICDdsTexture2D */, 0 /* WICDdsAlphaModeUnknown */ };
+    bool dds_bad_init = false;
     Encoder(const wic_codec *c, const EncKind *k) : codec(c), kind(k) {}
     ~Encoder() { if (stream) { tt::AppCall app; stream->Release(); } }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override { return qi(iid, o, { &IID_IWICBitmapEncoder }); }
+    bool is_dds() const { return *codec->container == GUID_ContainerFormatDds; }
+    static bool dds_valid_params(const WICDdsParameters &p)
+    {
+        if (!p.Width || !p.Height || !p.Depth || !p.MipLevels || !p.ArraySize) return false;
+        if (p.Width > 0x10000000u || p.Height > 0x10000000u || p.Depth > 0x10000000u || p.MipLevels > 32u || p.ArraySize > 65536u) return false;
+        if (!(p.DxgiFormat == 71 || p.DxgiFormat == 72 || p.DxgiFormat == 74 || p.DxgiFormat == 75 || p.DxgiFormat == 77 || p.DxgiFormat == 78)) return false;
+        if (p.Dimension > 2u) return false; /* 1D, 2D, 3D only; cubemaps unsupported on Win11 WIC DDS */
+        if (p.Dimension == 0u && p.Height != 1u) return false;
+        if (p.Dimension == 2u ? (p.ArraySize != 1u) : (p.Depth != 1u)) return false;
+        if (p.AlphaMode > 4u) return false;
+        UINT max_dim = std::max(p.Width, std::max(p.Height, p.Depth));
+        if (p.MipLevels > 1u && (max_dim >> (p.MipLevels - 1u)) == 0u) return false;
+        return true;
+    }
+    bool dds_subresource_at(size_t idx, UINT *out_a, UINT *out_m, UINT *out_s, UINT *out_w = nullptr, UINT *out_h = nullptr) const
+    {
+        size_t cur = 0;
+        for (UINT a = 0; a < dds_params.ArraySize; a++) {
+            for (UINT m = 0; m < dds_params.MipLevels; m++) {
+                UINT dd = (dds_params.Dimension == 2u && m < 32u) ? std::max(1u, dds_params.Depth >> m) : 1u;
+                if (idx < cur + dd) {
+                    if (out_a) *out_a = a;
+                    if (out_m) *out_m = m;
+                    if (out_s) *out_s = (UINT)(idx - cur);
+                    if (out_w) *out_w = m < 32u ? std::max(1u, dds_params.Width >> m) : 1u;
+                    if (out_h) *out_h = m < 32u ? std::max(1u, dds_params.Height >> m) : 1u;
+                    return true;
+                }
+                cur += dd;
+            }
+        }
+        return false;
+    }
+    size_t dds_total_frames() const
+    {
+        size_t total = 0;
+        for (UINT m = 0; m < dds_params.MipLevels; m++) {
+            UINT dd = (dds_params.Dimension == 2u && m < 32u) ? std::max(1u, dds_params.Depth >> m) : 1u;
+            total += (size_t)dd * dds_params.ArraySize;
+        }
+        return total;
+    }
+    HRESULT create_dds_frame(IWICBitmapFrameEncode_ **out, UINT *out_a, UINT *out_m, UINT *out_s)
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
+        if (committed) return WINCODEC_ERR_WRONGSTATE;
+        if (!frames.empty() && !frames.back()->committed) return WINCODEC_ERR_WRONGSTATE;
+        UINT a = 0, m = 0, s = 0;
+        if (!dds_subresource_at(frames.size(), &a, &m, &s)) return WINCODEC_ERR_WRONGSTATE;
+        auto fr = std::make_shared<EncFrame>();
+        frames.push_back(fr);
+        *out = new (std::nothrow) FrameEncode(this, fr);
+        if (!*out) { frames.pop_back(); return E_OUTOFMEMORY; }
+        if (out_a) *out_a = a;
+        if (out_m) *out_m = m;
+        if (out_s) *out_s = s;
+        return S_OK;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override;
     HRESULT WINAPI Initialize(IStream_ *s, DWORD cache) override
     {
+        if (is_dds()) {
+            if (dds_bad_init) return E_INVALIDARG;
+            if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
+            if (stream) return WINCODEC_ERR_WRONGSTATE;
+            if (cache != 2u /* WICBitmapEncoderNoCache */) { dds_bad_init = true; return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
+            { tt::AppCall app; s->AddRef(); }
+            stream = s;
+            return S_OK;
+        }
         (void)cache;
         if (!tt_probe_com_iface(s, 6, true)) return E_INVALIDARG;
         if (stream) return WINCODEC_ERR_WRONGSTATE;
@@ -1501,6 +1564,10 @@ public:
     HRESULT WINAPI SetPreview(IWICBitmapSource_ *) override { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
     HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, IPropertyBag2_ **opts) override
     {
+        if (is_dds()) {
+            if (opts) *opts = nullptr;
+            return create_dds_frame(out, nullptr, nullptr, nullptr);
+        }
         if (!out) return E_INVALIDARG;
         *out = nullptr;
         if (opts) *opts = nullptr;
@@ -1519,6 +1586,7 @@ public:
         }
         return S_OK;
     }
+    HRESULT dds_write_all(std::vector<BYTE> &out) const;
     HRESULT WINAPI Commit() override
     {
         if (!stream) return WINCODEC_ERR_NOTINITIALIZED;
@@ -1527,7 +1595,8 @@ public:
         /* a frame not committed: wrong state (Win11 26100); one committed without a size has nothing to write */
         for (const auto &fr : frames) if (!fr->committed || !fr->w || !fr->pf || !fr->px.p) return WINCODEC_ERR_WRONGSTATE;
         std::vector<BYTE> out;
-        HRESULT hr = kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]);
+        HRESULT hr = is_dds() ? dds_write_all(out)
+            : (kind->write_multi ? kind->write_multi(out, frames, global_pal) : kind->write(out, *frames[0]));
         if (FAILED(hr)) return hr;
         if (FAILED(hr = wic_stream_write(stream, out.data(), out.size()))) return hr;
         if (*codec->container == GUID_ContainerFormatBmp) { uint64_t np = 0; tt::AppCall app; stream->Seek(0, 0, &np); }
@@ -1541,6 +1610,65 @@ public:
         return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     }
 };
+
+class DdsEncoderTearoff final : public tt::Com<DdsEncoderTearoff, IWICDdsEncoder_> {
+public:
+    Encoder *enc;
+    explicit DdsEncoderTearoff(Encoder *e) : enc(e) { e->AddRef(); }
+    ~DdsEncoderTearoff() { enc->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **o) override
+    {
+        if (!o) return E_POINTER;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) { *o = nullptr; return E_POINTER; }
+        if (*piid == IID_IWICDdsEncoder) { AddRef(); *o = this; return S_OK; }
+        return enc->QueryInterface(*piid, o);
+    }
+    HRESULT WINAPI SetParameters(WICDdsParameters *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!enc->stream || !enc->frames.empty() || enc->committed) return WINCODEC_ERR_WRONGSTATE;
+        if (!Encoder::dds_valid_params(*p)) return WINCODEC_ERR_BADHEADER;
+        enc->dds_params = *p;
+        return S_OK;
+    }
+    HRESULT WINAPI GetParameters(WICDdsParameters *p) override
+    {
+        if (!p) return E_INVALIDARG;
+        if (!enc->stream) return WINCODEC_ERR_WRONGSTATE;
+        *p = enc->dds_params;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateNewFrame(IWICBitmapFrameEncode_ **out, UINT *a, UINT *m, UINT *s) override
+    {
+        return enc->create_dds_frame(out, a, m, s);
+    }
+};
+
+HRESULT WINAPI Encoder::QueryInterface(const GUID &iid, void **o)
+{
+    if (!o) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *o = nullptr; return E_POINTER; }
+    if (*piid == IID_IWICDdsEncoder && is_dds()) {
+        *o = new (std::nothrow) DdsEncoderTearoff(this);
+        return *o ? S_OK : E_OUTOFMEMORY;
+    }
+    return qi(*piid, o, { &IID_IWICBitmapEncoder });
+}
+
+HRESULT WINAPI FrameEncode::SetPixelFormat(GUID *fmt)
+{
+    if (!fmt) return E_INVALIDARG;
+    if (!f->initialized) return enc->is_dds() ? WINCODEC_ERR_NOTINITIALIZED : WINCODEC_ERR_WRONGSTATE;
+    if (f->lines || f->committed) return WINCODEC_ERR_WRONGSTATE;
+    const GUID *g = enc->is_dds()
+        ? (enc->dds_params.AlphaMode == 2u ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA)
+        : kind()->negotiate(*fmt, f->bag);
+    *fmt = *g;
+    f->pf = wic_pf_find(*g);
+    return S_OK;
+}
 
 FrameEncode::FrameEncode(Encoder *e, std::shared_ptr<EncFrame> fr) : enc(e), f(std::move(fr))
 {
@@ -2180,6 +2308,176 @@ static const GUID *wmp_negotiate(const GUID &g, IPropertyBag2_ *)
 }
 static HRESULT wmp_write(std::vector<BYTE> &, EncFrame &) { return WINCODEC_ERR_UNSUPPORTEDOPERATION; }
 static const EncKind wmp_kind = { nullptr, 0, true, wmp_negotiate, wmp_write, nullptr, true };
+
+/* ---- DDS (BC1/BC2/BC3) encoder ---- */
+static const GUID *dds_negotiate(const GUID &, IPropertyBag2_ *) { return &GUID_WICPixelFormat32bppBGRA; }
+static const EncKind dds_kind = { nullptr, 0, false, dds_negotiate, nullptr, nullptr, false };
+
+static uint16_t dds_pack_rgb565(BYTE r, BYTE g, BYTE b)
+{
+    return (uint16_t)(((uint32_t)(r * 31u + 127u) / 255u) << 11)
+         | (uint16_t)(((uint32_t)(g * 63u + 127u) / 255u) << 5)
+         | (uint16_t)((uint32_t)(b * 31u + 127u) / 255u);
+}
+static void dds_unpack_rgb565(uint16_t c, BYTE rgb[3])
+{
+    rgb[0] = (BYTE)(((c >> 11) & 31u) * 255u / 31u);
+    rgb[1] = (BYTE)(((c >> 5) & 63u) * 255u / 63u);
+    rgb[2] = (BYTE)((c & 31u) * 255u / 31u);
+}
+static void dds_encode_bc_color(const BYTE px[16][4], bool bc1_alpha, BYTE out[8])
+{
+    BYTE min_c[3] = { 255, 255, 255 }, max_c[3] = { 0, 0, 0 };
+    bool has_trans = false, has_opaque = false;
+    for (int i = 0; i < 16; i++) {
+        if (bc1_alpha && px[i][3] < 128) { has_trans = true; continue; }
+        has_opaque = true;
+        for (int k = 0; k < 3; k++) {
+            if (px[i][k] < min_c[k]) min_c[k] = px[i][k];
+            if (px[i][k] > max_c[k]) max_c[k] = px[i][k];
+        }
+    }
+    if (!has_opaque) { min_c[0] = min_c[1] = min_c[2] = 0; max_c[0] = max_c[1] = max_c[2] = 0; }
+    uint16_t c0 = dds_pack_rgb565(max_c[2], max_c[1], max_c[0]);
+    uint16_t c1 = dds_pack_rgb565(min_c[2], min_c[1], min_c[0]);
+    if (bc1_alpha && has_trans) { if (c0 > c1) std::swap(c0, c1); }
+    else if (c0 < c1) { std::swap(c0, c1); }
+    BYTE pal[4][3] = {};
+    dds_unpack_rgb565(c0, pal[0]);
+    dds_unpack_rgb565(c1, pal[1]);
+    int ncolors = 4;
+    if (bc1_alpha && has_trans) {
+        ncolors = 3;
+        for (int k = 0; k < 3; k++) pal[2][k] = (BYTE)((pal[0][k] + pal[1][k]) / 2);
+    } else if (c0 > c1 || !bc1_alpha) {
+        for (int k = 0; k < 3; k++) {
+            pal[2][k] = (BYTE)((2 * pal[0][k] + pal[1][k] + 1) / 3);
+            pal[3][k] = (BYTE)((pal[0][k] + 2 * pal[1][k] + 1) / 3);
+        }
+    } else {
+        ncolors = 3;
+        for (int k = 0; k < 3; k++) pal[2][k] = pal[0][k];
+    }
+    uint32_t bits = 0;
+    for (int i = 0; i < 16; i++) {
+        uint32_t best = 0;
+        if (bc1_alpha && has_trans && px[i][3] < 128) {
+            best = 3;
+        } else {
+            uint32_t best_d = UINT32_MAX;
+            for (int j = 0; j < ncolors; j++) {
+                int dr = (int)px[i][2] - (int)pal[j][0];
+                int dg = (int)px[i][1] - (int)pal[j][1];
+                int db = (int)px[i][0] - (int)pal[j][2];
+                uint32_t d = (uint32_t)(dr * dr + dg * dg + db * db);
+                if (d < best_d) { best_d = d; best = (uint32_t)j; }
+            }
+        }
+        bits |= (best << (2 * i));
+    }
+    out[0] = (BYTE)(c0 & 0xff); out[1] = (BYTE)(c0 >> 8);
+    out[2] = (BYTE)(c1 & 0xff); out[3] = (BYTE)(c1 >> 8);
+    out[4] = (BYTE)(bits & 0xff); out[5] = (BYTE)((bits >> 8) & 0xff);
+    out[6] = (BYTE)((bits >> 16) & 0xff); out[7] = (BYTE)((bits >> 24) & 0xff);
+}
+static void dds_encode_bc3_alpha(const BYTE px[16][4], BYTE out[8])
+{
+    BYTE min_a = 255, max_a = 0;
+    for (int i = 0; i < 16; i++) {
+        if (px[i][3] < min_a) min_a = px[i][3];
+        if (px[i][3] > max_a) max_a = px[i][3];
+    }
+    BYTE pal[8];
+    pal[0] = max_a; pal[1] = min_a;
+    if (max_a > min_a) {
+        for (int k = 1; k < 7; k++) pal[k + 1] = (BYTE)(((7 - k) * max_a + k * min_a + 3) / 7);
+    } else {
+        for (int k = 2; k < 8; k++) pal[k] = max_a;
+    }
+    uint64_t bits = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t best = 0;
+        int best_d = 999;
+        for (int j = 0; j < 8; j++) {
+            int d = std::abs((int)px[i][3] - (int)pal[j]);
+            if (d < best_d) { best_d = d; best = (uint64_t)j; }
+        }
+        bits |= (best << (3 * i));
+    }
+    out[0] = max_a; out[1] = min_a;
+    for (int k = 0; k < 6; k++) out[2 + k] = (BYTE)((bits >> (8 * k)) & 0xff);
+}
+HRESULT Encoder::dds_write_all(std::vector<BYTE> &out) const
+{
+    if (frames.size() != dds_total_frames()) return WINCODEC_ERR_FRAMEMISSING;
+    for (size_t i = 0; i < frames.size(); i++) {
+        UINT mw = 0, mh = 0;
+        dds_subresource_at(i, nullptr, nullptr, nullptr, &mw, &mh);
+        if (frames[i]->w != mw || frames[i]->h != mh) return WINCODEC_ERR_WRONGSTATE;
+    }
+    bool is_bc1 = dds_params.DxgiFormat == 71 || dds_params.DxgiFormat == 72;
+    bool is_bc2 = dds_params.DxgiFormat == 74 || dds_params.DxgiFormat == 75;
+    UINT block_bytes = is_bc1 ? 8u : 16u;
+    uint32_t bw0 = (dds_params.Width + 3u) / 4u, bh0 = (dds_params.Height + 3u) / 4u;
+    uint64_t lin_sz64 = (uint64_t)bw0 * (uint64_t)bh0 * (uint64_t)block_bytes;
+    uint32_t lin_sz = lin_sz64 > UINT32_MAX ? UINT32_MAX : (uint32_t)lin_sz64;
+    uint32_t flags = 0x1u | 0x2u | 0x4u | 0x1000u | 0x80000u;
+    if (dds_params.MipLevels > 1u) flags |= 0x20000u;
+    if (dds_params.Dimension == 2u) flags |= 0x800000u;
+    uint32_t caps = 0x1000u;
+    if (dds_params.MipLevels > 1u || dds_params.ArraySize > 1u || dds_params.Dimension == 2u) caps |= 0x8u;
+    if (dds_params.MipLevels > 1u) caps |= 0x400000u;
+    uint32_t caps2 = (dds_params.Dimension == 2u) ? 0x200000u : 0u;
+    /* "DDS " + 124B DDS_HEADER + 20B DDS_HEADER_DXT10 */
+    out.insert(out.end(), { 'D', 'D', 'S', ' ' });
+    put32(out, 124); put32(out, flags); put32(out, dds_params.Height); put32(out, dds_params.Width);
+    put32(out, lin_sz); put32(out, dds_params.Dimension == 2u ? dds_params.Depth : 1u);
+    put32(out, dds_params.MipLevels);
+    for (int i = 0; i < 11; i++) put32(out, 0);
+    /* DDS_PIXELFORMAT (32 bytes) */
+    put32(out, 32); put32(out, 4 /* DDPF_FOURCC */);
+    out.insert(out.end(), { 'D', 'X', '1', '0' });
+    for (int i = 0; i < 5; i++) put32(out, 0);
+    put32(out, caps); put32(out, caps2); put32(out, 0); put32(out, 0); put32(out, 0);
+    /* DDS_HEADER_DXT10 (20 bytes) */
+    put32(out, dds_params.DxgiFormat);
+    put32(out, dds_params.Dimension == 0u ? 2u : (dds_params.Dimension == 2u ? 4u : 3u));
+    put32(out, 0);
+    put32(out, dds_params.ArraySize);
+    put32(out, dds_params.AlphaMode);
+    for (const auto &fr : frames) {
+        UINT bw = (fr->w + 3u) / 4u, bh = (fr->h + 3u) / 4u;
+        for (UINT by = 0; by < bh; by++) {
+            for (UINT bx = 0; bx < bw; bx++) {
+                BYTE px[16][4];
+                for (int k = 0; k < 16; k++) {
+                    UINT x = std::min(bx * 4u + (UINT)(k & 3), fr->w - 1u);
+                    UINT y = std::min(by * 4u + (UINT)(k >> 2), fr->h - 1u);
+                    memcpy(px[k], fr->px.p + (size_t)y * fr->stride + 4u * x, 4);
+                }
+                if (is_bc1) {
+                    BYTE blk[8];
+                    dds_encode_bc_color(px, true, blk);
+                    out.insert(out.end(), blk, blk + 8);
+                } else {
+                    BYTE ablk[8] = {}, cblk[8];
+                    if (is_bc2) {
+                        for (int k = 0; k < 16; k++) {
+                            BYTE a4 = (BYTE)((px[k][3] * 15u + 127u) / 255u);
+                            ablk[k / 2] |= (BYTE)(a4 << (4 * (k & 1)));
+                        }
+                    } else {
+                        dds_encode_bc3_alpha(px, ablk);
+                    }
+                    dds_encode_bc_color(px, false, cblk);
+                    out.insert(out.end(), ablk, ablk + 8);
+                    out.insert(out.end(), cblk, cblk + 8);
+                }
+            }
+        }
+    }
+    return S_OK;
+}
 }
 
 /* ===================================================================== codec table */
@@ -2199,6 +2497,7 @@ static const GUID *const fmts_gif[] = { G(8bppIndexed), nullptr };
 static const GUID *const fmts_ico[] = { G(32bppBGRA), nullptr };
 static const GUID *const fmts_tif[] = { G(BlackWhite), G(4bppGray), G(8bppGray), G(16bppGray), G(4bppIndexed), G(8bppIndexed), G(24bppBGR), G(32bppBGRA), G(32bppPBGRA), G(48bppRGB), G(64bppRGBA), G(32bppCMYK), nullptr };
 static const GUID *const fmts_dds[] = { G(32bppBGRA), G(32bppPBGRA), G(32bppBGR), G(32bppRGBA), G(16bppBGR565), G(16bppBGRA5551), G(24bppBGR), G(8bppGray), G(8bppAlpha), G(64bppRGBAHalf), G(128bppRGBAFloat), nullptr };
+static const GUID *const fmts_dds_enc[] = { G(32bppBGRA), G(32bppPBGRA), nullptr };
 static const GUID *const fmts_wmp[] = { G(24bppBGR), G(32bppBGRA), G(32bppPBGRA), G(8bppGray), G(16bppGray), G(48bppRGB), G(64bppRGBA), G(32bppCMYK), nullptr };
 #undef G
 
@@ -2216,6 +2515,7 @@ static HRESULT create_jpg_enc(void **o);
 static HRESULT create_gif_enc(void **o);
 static HRESULT create_tif_enc(void **o);
 static HRESULT create_wmp_enc(void **o);
+static HRESULT create_dds_enc(void **o);
 
 static const wic_codec codecs[] = {
     { &CLSID_WICPngDecoder, &GUID_ContainerFormatPng, "PNG Decoder", "image/png", ".png", fmts_png, false, false, true, false, pats_png, 1, create_png_dec, nullptr },
@@ -2231,6 +2531,7 @@ static const wic_codec codecs[] = {
     { &CLSID_WICGifEncoder, &GUID_ContainerFormatGif, "GIF Encoder", "image/gif", ".gif", fmts_gif, true, true, true, true, nullptr, 0, create_gif_enc, nullptr },
     { &CLSID_WICTiffEncoder, &GUID_ContainerFormatTiff, "TIFF Encoder", "image/tiff,image/tif", ".tiff,.tif", fmts_tif, true, false, true, true, nullptr, 0, create_tif_enc, nullptr },
     { &CLSID_WICWmpEncoder, &GUID_ContainerFormatWmp, "WMPhoto Encoder", "image/vnd.ms-photo", ".wdp,.jxr", fmts_wmp, true, false, false, false, nullptr, 0, create_wmp_enc, nullptr },
+    { &CLSID_WICDdsEncoder, &GUID_ContainerFormatDds, "DDS Encoder", "image/vnd.ms-dds", ".dds", fmts_dds_enc, true, false, false, true, nullptr, 0, create_dds_enc, nullptr },
 };
 static HRESULT create_png_dec(void **o) { return make_dec(&codecs[0], new PngBackend(), o); }
 static HRESULT create_jpg_dec(void **o) { return make_dec(&codecs[1], new JpegBackend(), o); }
@@ -2245,6 +2546,7 @@ static HRESULT create_jpg_enc(void **o) { *o = new Encoder(&codecs[9], &jpeg_kin
 static HRESULT create_gif_enc(void **o) { *o = new Encoder(&codecs[10], &gif_kind); return S_OK; }
 static HRESULT create_tif_enc(void **o) { *o = new Encoder(&codecs[11], &tiff_kind); return S_OK; }
 static HRESULT create_wmp_enc(void **o) { *o = new Encoder(&codecs[12], &wmp_kind); return S_OK; }
+static HRESULT create_dds_enc(void **o) { *o = new Encoder(&codecs[13], &dds_kind); return S_OK; }
 
 /* the DIB decoder ICO uses for BMP entries */
 wic_decoder_backend *wic_new_dib_backend() { BmpBackend *b = new BmpBackend(); b->dib = true; return b; }
@@ -2322,6 +2624,7 @@ TT_COM_CLASS(wic_jpg_enc, CLSID_WICJpegEncoder, codec_class<9>)
 TT_COM_CLASS(wic_gif_enc, CLSID_WICGifEncoder, codec_class<10>)
 TT_COM_CLASS(wic_tif_enc, CLSID_WICTiffEncoder, codec_class<11>)
 TT_COM_CLASS(wic_wmp_enc, CLSID_WICWmpEncoder, codec_class<12>)
+TT_COM_CLASS(wic_dds_enc, CLSID_WICDdsEncoder, codec_class<13>)
 
 /* ===================================================================== component infos */
 namespace {
