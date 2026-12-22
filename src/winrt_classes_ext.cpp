@@ -14,6 +14,7 @@
 #include "util/ascii.h"
 #include "util/base64.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/file_url.h"
@@ -24,6 +25,8 @@
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
+#include "portal.h"
+#include "util/screencast_pw.h"
 #include "com_server.h"
 #include "util/k32_alloc.h"
 #include <algorithm>
@@ -8894,7 +8897,24 @@ public:
  * ============================================================================ */
 
 TT_GUID(IID_IGeolocator_,                    0xa9c3bf62, 0x4524, 0x4989, 0x8a,0xa9, 0xde,0x01,0x9d,0x2e,0x55,0x1f);
+TT_GUID(IID_IGraphicsCaptureSession_,        0x814e42a9, 0xf70f, 0x4ad7, 0x93,0x9b, 0xfd,0xdc,0xc6,0xeb,0x88,0x0d);
+TT_GUID(IID_IGraphicsCaptureSession2_,       0x2c39ae40, 0x7d2e, 0x5044, 0x80,0x4e, 0x8b,0x67,0x99,0xd4,0xcf,0x9e);
+TT_GUID(IID_IGraphicsCaptureSession3_,       0xf2cdd966, 0x22ae, 0x5ea1, 0x95,0x96, 0x3a,0x28,0x93,0x44,0xc3,0xbe);
 TT_GUID(IID_IGraphicsCaptureSessionStatics_, 0x2224a540, 0x5974, 0x49aa, 0xb2,0x32, 0x08,0x82,0x53,0x6f,0x4c,0xb5);
+TT_GUID(IID_IDirect3D11CaptureFrame_,        0xfa50c623, 0x38da, 0x4b32, 0xac,0xf3, 0xfa,0x97,0x34,0xad,0x80,0x0e);
+TT_GUID(IID_IDirect3D11CaptureFrame2_,       0x37869cfa, 0x2b48, 0x5ebf, 0x9a,0xfb, 0xdf,0xfd,0x80,0x5d,0xef,0xdb);
+TT_GUID(IID_IDirect3D11CaptureFramePool_,    0x24eb6d22, 0x1975, 0x422e, 0x82,0xe7, 0x78,0x0d,0xbd,0x8d,0xdf,0x24);
+TT_GUID(IID_IDirect3D11CaptureFramePoolStatics_,  0x7784056a, 0x67aa, 0x4d53, 0xae,0x54, 0x10,0x88,0xd5,0xa8,0xca,0x21);
+TT_GUID(IID_IDirect3D11CaptureFramePoolStatics2_, 0x589b103f, 0x6bbc, 0x5df5, 0xa9,0x91, 0x02,0xe2,0x8b,0x3b,0x66,0xd5);
+TT_GUID(IID_IGraphicsCaptureItem_,           0x79c3f95b, 0x31f7, 0x4ec2, 0xa4,0x64, 0x63,0x2e,0xf5,0xd3,0x07,0x60);
+TT_GUID(IID_IGraphicsCaptureItemStatics_,    0xa87ebea5, 0x457c, 0x5788, 0xab,0x47, 0x0c,0xf1,0xd3,0x63,0x7e,0x74);
+TT_GUID(IID_IGraphicsCaptureItemStatics2_,   0x3b92acc9, 0xe584, 0x5862, 0xbf,0x5c, 0x9c,0x31,0x6c,0x6d,0x2d,0xbb);
+TT_GUID(IID_IGraphicsCaptureItemInterop_,    0x3628e81b, 0x3cac, 0x4c60, 0xb7,0xf4, 0x23,0xce,0x0e,0x0c,0x33,0x56);
+TT_GUID(IID_IGraphicsCapturePicker_,         0x5a1711b3, 0xad79, 0x4b4a, 0x93,0x36, 0x13,0x18,0xfd,0xde,0x35,0x39);
+TT_GUID(IID_IInitializeWithWindow_wgc_,      0x3e68d4bd, 0x7135, 0x4d10, 0x80,0x18, 0x9f,0xb6,0xd9,0xf3,0x3f,0xa1);
+TT_GUID(IID_IDirect3DSurface_wgc_,           0x0bf4a146, 0x13c1, 0x4694, 0xbe,0xe3, 0x7a,0xbf,0x15,0xea,0xf5,0x86);
+TT_GUID(IID_IDirect3DDxgiInterfaceAccess_wgc_, 0xa9b3d012, 0x3df2, 0x4ee3, 0xb8,0xd1, 0x86,0x95,0xf4,0x57,0xd3,0xc1);
+TT_GUID(IID_IAsyncOp_GraphicsCaptureItem_,   0x688f999d, 0x0c9a, 0x5d65, 0xa1,0xcc, 0x9e,0x08,0xa4,0x9c,0x0e,0x6c);
 TT_GUID(IID_IPackageManager_,                0x9a7d4b65, 0x5e8f, 0x4fc7, 0xa2,0xe5, 0x7f,0x69,0x25,0xcb,0x8b,0x53);
 TT_GUID(IID_IAppCapability_,                 0x4c49d915, 0x8a2a, 0x4295, 0x94,0x37, 0x2d,0xf7,0xc3,0x96,0xaf,0xf4);
 TT_GUID(IID_IAppCapabilityStatics_,          0x7c353e2a, 0x46ee, 0x44e5, 0xaf,0x3d, 0x6a,0xd3,0xfc,0x49,0xbd,0x22);
@@ -8980,9 +9000,699 @@ public:
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (!tt_probe_out_ptr((void **)out)) return E_POINTER; *out = new (std::nothrow) GeolocatorImpl(); return *out ? S_OK : E_OUTOFMEMORY; }
 };
 
+struct WgcSizeInt32_ { int32_t Width; int32_t Height; };
+struct WgcWindowId_ { uint64_t Value; };
+struct WgcDisplayId_ { uint64_t Value; };
+struct WgcDirect3DSurfaceDesc_ { int32_t Width; int32_t Height; int32_t Format; int32_t SampleCount; int32_t SampleQuality; };
+
+struct ITypedEventHandler_Wgc_ : tt::IUnknown {
+    virtual HRESULT WINAPI Invoke(tt::IInspectable *sender, tt::IInspectable *args) = 0;
+};
+
+struct IDirect3DSurface_wgc_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Description(WgcDirect3DSurfaceDesc_ *v) = 0;
+};
+
+struct IDirect3DDxgiInterfaceAccess_wgc_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetInterface(const GUID &iid, void **out) = 0;
+};
+
+struct IGraphicsCaptureItem_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DisplayName(HSTRING *v) = 0;
+    virtual HRESULT WINAPI get_Size(WgcSizeInt32_ *v) = 0;
+    virtual HRESULT WINAPI add_Closed(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_Closed(EventRegistrationToken t) = 0;
+};
+
+struct IGraphicsCaptureItemStatics_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateFromVisual(tt::IInspectable *visual, IGraphicsCaptureItem_ **result) = 0;
+};
+
+struct IGraphicsCaptureItemStatics2_ : tt::IInspectable {
+    virtual HRESULT WINAPI TryCreateFromWindowId(WgcWindowId_ id, IGraphicsCaptureItem_ **result) = 0;
+    virtual HRESULT WINAPI TryCreateFromDisplayId(WgcDisplayId_ id, IGraphicsCaptureItem_ **result) = 0;
+};
+
+struct IGraphicsCaptureItemInterop_ : tt::IUnknown {
+    virtual HRESULT WINAPI CreateForWindow(HWND window, const GUID &riid, void **result) = 0;
+    virtual HRESULT WINAPI CreateForMonitor(HMONITOR monitor, const GUID &riid, void **result) = 0;
+};
+
+struct IDirect3D11CaptureFrame_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_Surface(IDirect3DSurface_wgc_ **v) = 0;
+    virtual HRESULT WINAPI get_SystemRelativeTime(WinRtTimeSpan *v) = 0;
+    virtual HRESULT WINAPI get_ContentSize(WgcSizeInt32_ *v) = 0;
+};
+
+struct IDirect3D11CaptureFrame2_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) = 0;
+    virtual HRESULT WINAPI get_DirtyRegionMode(int32_t *v) = 0;
+};
+
+struct IGraphicsCaptureSession_ : tt::IInspectable {
+    virtual HRESULT WINAPI StartCapture() = 0;
+};
+
+struct IGraphicsCaptureSession2_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_IsCursorCaptureEnabled(uint8_t *v) = 0;
+    virtual HRESULT WINAPI put_IsCursorCaptureEnabled(uint8_t v) = 0;
+};
+
+struct IGraphicsCaptureSession3_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_IsBorderRequired(uint8_t *v) = 0;
+    virtual HRESULT WINAPI put_IsBorderRequired(uint8_t v) = 0;
+};
+
 struct IGraphicsCaptureSessionStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI IsSupported(uint8_t *result) = 0;
 };
+
+struct IDirect3D11CaptureFramePool_ : tt::IInspectable {
+    virtual HRESULT WINAPI Recreate(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers, WgcSizeInt32_ size) = 0;
+    virtual HRESULT WINAPI TryGetNextFrame(IDirect3D11CaptureFrame_ **result) = 0;
+    virtual HRESULT WINAPI add_FrameArrived(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_FrameArrived(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI CreateCaptureSession(IGraphicsCaptureItem_ *item, IGraphicsCaptureSession_ **result) = 0;
+    virtual HRESULT WINAPI get_DispatcherQueue(tt::IInspectable **v) = 0;
+};
+
+struct IDirect3D11CaptureFramePoolStatics_ : tt::IInspectable {
+    virtual HRESULT WINAPI Create(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers,
+                                  WgcSizeInt32_ size, IDirect3D11CaptureFramePool_ **result) = 0;
+};
+
+struct IDirect3D11CaptureFramePoolStatics2_ : tt::IInspectable {
+    virtual HRESULT WINAPI CreateFreeThreaded(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers,
+                                              WgcSizeInt32_ size, IDirect3D11CaptureFramePool_ **result) = 0;
+};
+
+struct IGraphicsCapturePicker_ : tt::IInspectable {
+    virtual HRESULT WINAPI PickSingleItemAsync(IAsyncOperation_<tt::IInspectable *> **op) = 0;
+};
+
+struct IInitializeWithWindow_wgc_ : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(HWND hwnd) = 0;
+};
+
+class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
+    LONG refs_ = 1;
+    WgcDirect3DSurfaceDesc_ desc_;
+    std::vector<uint8_t> pixels_;
+    bool closed_ = false;
+    struct CloseIface final : IClosable_ {
+        WgcSurfaceImpl *o;
+        explicit CloseIface(WgcSurfaceImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override { o->closed_ = true; o->pixels_.clear(); return S_OK; }
+    } close_{ this };
+    struct DxgiIface final : IDirect3DDxgiInterfaceAccess_wgc_ {
+        WgcSurfaceImpl *o;
+        explicit DxgiIface(WgcSurfaceImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetInterface(const GUID &iid, void **out) override
+        {
+            if (!tt_probe_out_ptr(out)) return E_POINTER;
+            GUID g; if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+            (void)g;
+            return E_NOINTERFACE;
+        }
+    } dxgi_{ this };
+    ~WgcSurfaceImpl() = default;
+public:
+    WgcSurfaceImpl(int32_t w, int32_t h, int32_t fmt, std::vector<uint8_t> px = {})
+        : desc_{ w, h, fmt, 1, 0 }, pixels_(std::move(px)) {}
+    void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3DSurface_wgc_) {
+            AddRef(); *ppv = static_cast<IDirect3DSurface_wgc_ *>(this); return S_OK;
+        }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        if (id == IID_IDirect3DDxgiInterfaceAccess_wgc_) { AddRef(); *ppv = static_cast<IDirect3DDxgiInterfaceAccess_wgc_ *>(&dxgi_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3DSurface_wgc_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Description(WgcDirect3DSurfaceDesc_ *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        if (closed_) return RO_E_CLOSED_;
+        *v = desc_;
+        return S_OK;
+    }
+};
+
+class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    WgcSurfaceImpl *surf_ = nullptr;
+    WinRtTimeSpan rel_time_{ 0 };
+    WgcSizeInt32_ size_{ 0, 0 };
+    bool closed_ = false;
+    struct F2 final : IDirect3D11CaptureFrame2_ {
+        Direct3D11CaptureFrameImpl *o;
+        explicit F2(Direct3D11CaptureFrameImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+    } f2_{ this };
+    struct CloseIface final : IClosable_ {
+        Direct3D11CaptureFrameImpl *o;
+        explicit CloseIface(Direct3D11CaptureFrameImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            WgcSurfaceImpl *drop = nullptr;
+            { tt::ScopedLock l(o->mu_); o->closed_ = true; drop = o->surf_; o->surf_ = nullptr; }
+            if (drop) drop->Release();
+            return S_OK;
+        }
+    } close_{ this };
+    ~Direct3D11CaptureFrameImpl()
+    {
+        if (surf_) surf_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    Direct3D11CaptureFrameImpl(WgcSurfaceImpl *surf, int64_t ts, WgcSizeInt32_ sz)
+        : surf_(surf), rel_time_{ ts }, size_(sz) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3D11CaptureFrame_) {
+            AddRef(); *ppv = static_cast<IDirect3D11CaptureFrame_ *>(this); return S_OK;
+        }
+        if (id == IID_IDirect3D11CaptureFrame2_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFrame2_ *>(&f2_); return S_OK; }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFrame_, &IID_IDirect3D11CaptureFrame2_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.Direct3D11CaptureFrame", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_Surface(IDirect3DSurface_wgc_ **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        if (surf_) { surf_->grab(); *v = surf_; }
+        return S_OK;
+    }
+    HRESULT WINAPI get_SystemRelativeTime(WinRtTimeSpan *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        *v = rel_time_;
+        return S_OK;
+    }
+    HRESULT WINAPI get_ContentSize(WgcSizeInt32_ *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        *v = size_;
+        return S_OK;
+    }
+};
+
+class GraphicsCaptureItemImpl final : public IGraphicsCaptureItem_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::u16string name_;
+    WgcSizeInt32_ size_;
+    std::vector<std::pair<int64_t, tt::IUnknown *>> closed_handlers_;
+    WeakRefSourceTearOff weak_;
+    ~GraphicsCaptureItemImpl()
+    {
+        for (auto &kv : closed_handlers_) if (kv.second) { tt::AppCall app; kv.second->Release(); }
+        weak_.destroy();
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    GraphicsCaptureItemImpl(std::u16string name, int32_t w, int32_t h)
+        : name_(std::move(name)), size_{ w > 0 ? w : 1920, h > 0 ? h : 1080 }
+    { weak_.init(this, &refs_); }
+    WgcSizeInt32_ size() const { return size_; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCaptureItem_) {
+            AddRef(); *ppv = static_cast<IGraphicsCaptureItem_ *>(this); return S_OK;
+        }
+        if (id == IID_IWeakReferenceSource_) { AddRef(); *ppv = static_cast<IWeakReferenceSource_ *>(&weak_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureItem_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureItem", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_DisplayName(HSTRING *v) override { return make_hstring_out(name_.c_str(), v); }
+    HRESULT WINAPI get_Size(WgcSizeInt32_ *v) override
+    {
+        if (!tt_probe_write_obj(v)) return E_POINTER;
+        *v = size_;
+        return S_OK;
+    }
+    HRESULT WINAPI add_Closed(tt::IUnknown *h, EventRegistrationToken *t) override
+    {
+        if (!tt_probe_write_obj(t)) return E_POINTER;
+        if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        int64_t tok = next_event_token();
+        { tt::AppCall app; h->AddRef(); }
+        { tt::ScopedLock l(mu_); closed_handlers_.push_back({ tok, h }); }
+        t->value = tok;
+        return S_OK;
+    }
+    HRESULT WINAPI remove_Closed(EventRegistrationToken t) override
+    {
+        tt::IUnknown *drop = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            for (auto it = closed_handlers_.begin(); it != closed_handlers_.end(); ++it) {
+                if (it->first == t.value) { drop = it->second; closed_handlers_.erase(it); break; }
+            }
+        }
+        if (drop) { tt::AppCall app; drop->Release(); }
+        return S_OK;
+    }
+};
+
+class Direct3D11CaptureFramePoolImpl;
+
+class GraphicsCaptureSessionImpl final : public IGraphicsCaptureSession_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    Direct3D11CaptureFramePoolImpl *pool_ = nullptr;
+    IGraphicsCaptureItem_ *item_ = nullptr;
+    bool cursor_enabled_ = true;
+    bool border_required_ = true;
+    bool started_ = false;
+    bool closed_ = false;
+    std::string portal_session_;
+    tt_screencast::PwStream pw_;
+    struct S2 final : IGraphicsCaptureSession2_ {
+        GraphicsCaptureSessionImpl *o;
+        explicit S2(GraphicsCaptureSessionImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI get_IsCursorCaptureEnabled(uint8_t *v) override
+        {
+            if (!tt_probe_write_obj(v)) return E_POINTER;
+            tt::ScopedLock l(o->mu_);
+            if (o->closed_) return RO_E_CLOSED_;
+            *v = o->cursor_enabled_ ? 1 : 0;
+            return S_OK;
+        }
+        HRESULT WINAPI put_IsCursorCaptureEnabled(uint8_t v) override
+        {
+            tt::ScopedLock l(o->mu_);
+            if (o->closed_) return RO_E_CLOSED_;
+            o->cursor_enabled_ = (v != 0);
+            return S_OK;
+        }
+    } s2_{ this };
+    struct S3 final : IGraphicsCaptureSession3_ {
+        GraphicsCaptureSessionImpl *o;
+        explicit S3(GraphicsCaptureSessionImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI get_IsBorderRequired(uint8_t *v) override
+        {
+            if (!tt_probe_write_obj(v)) return E_POINTER;
+            tt::ScopedLock l(o->mu_);
+            if (o->closed_) return RO_E_CLOSED_;
+            *v = o->border_required_ ? 1 : 0;
+            return S_OK;
+        }
+        HRESULT WINAPI put_IsBorderRequired(uint8_t v) override
+        {
+            tt::ScopedLock l(o->mu_);
+            if (o->closed_) return RO_E_CLOSED_;
+            o->border_required_ = (v != 0);
+            return S_OK;
+        }
+    } s3_{ this };
+    struct CloseIface final : IClosable_ {
+        GraphicsCaptureSessionImpl *o;
+        explicit CloseIface(GraphicsCaptureSessionImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override { return o->close_session(); }
+    } close_{ this };
+    ~GraphicsCaptureSessionImpl();
+    HRESULT close_session();
+    static void on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns);
+public:
+    GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoolImpl *pool, IGraphicsCaptureItem_ *item);
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCaptureSession_) {
+            AddRef(); *ppv = static_cast<IGraphicsCaptureSession_ *>(this); return S_OK;
+        }
+        if (id == IID_IGraphicsCaptureSession2_) { AddRef(); *ppv = static_cast<IGraphicsCaptureSession2_ *>(&s2_); return S_OK; }
+        if (id == IID_IGraphicsCaptureSession3_) { AddRef(); *ppv = static_cast<IGraphicsCaptureSession3_ *>(&s3_); return S_OK; }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCaptureSession_, &IID_IGraphicsCaptureSession2_, &IID_IGraphicsCaptureSession3_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCaptureSession", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI StartCapture() override;
+};
+
+class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_ {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    tt::IInspectable *dev_ = nullptr;
+    int32_t fmt_ = 87 /* B8G8R8A8UIntNormalized */;
+    int32_t max_bufs_ = 2;
+    WgcSizeInt32_ size_{ 1920, 1080 };
+    bool closed_ = false;
+    std::vector<Direct3D11CaptureFrameImpl *> queue_;
+    std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> arrived_handlers_;
+    struct CloseIface final : IClosable_ {
+        Direct3D11CaptureFramePoolImpl *o;
+        explicit CloseIface(Direct3D11CaptureFramePoolImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI Close() override
+        {
+            tt::IInspectable *drop_dev = nullptr;
+            std::vector<Direct3D11CaptureFrameImpl *> drop_q;
+            std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
+            {
+                tt::ScopedLock l(o->mu_);
+                o->closed_ = true;
+                drop_dev = o->dev_; o->dev_ = nullptr;
+                drop_q.swap(o->queue_);
+                drop_h.swap(o->arrived_handlers_);
+            }
+            for (auto *f : drop_q) if (f) f->Release();
+            for (auto &kv : drop_h) if (kv.second) kv.second->release();
+            if (drop_dev) { tt::AppCall app; drop_dev->Release(); }
+            return S_OK;
+        }
+    } close_{ this };
+    ~Direct3D11CaptureFramePoolImpl()
+    {
+        for (auto *f : queue_) if (f) f->Release();
+        for (auto &kv : arrived_handlers_) if (kv.second) kv.second->release();
+        if (dev_) { tt::AppCall app; dev_->Release(); }
+        pthread_mutex_destroy(&mu_);
+    }
+public:
+    Direct3D11CaptureFramePoolImpl(tt::IInspectable *dev, int32_t fmt, int32_t bufs, WgcSizeInt32_ sz)
+        : dev_(dev), fmt_(fmt), max_bufs_(bufs < 1 ? 1 : (bufs > 16 ? 16 : bufs)), size_(sz)
+    {
+        if (dev_) { tt::AppCall app; dev_->AddRef(); }
+    }
+    void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    void push_frame_and_notify(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra)
+    {
+        int32_t fmt = 87;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return;
+            fmt = fmt_;
+            if (w <= 0) w = size_.Width;
+            if (h <= 0) h = size_.Height;
+        }
+        auto *surf = new (std::nothrow) WgcSurfaceImpl(w, h, fmt, std::move(bgra));
+        if (!surf) return;
+        auto *frame = new (std::nothrow) Direct3D11CaptureFrameImpl(surf, ts_100ns, { w, h });
+        if (!frame) { surf->Release(); return; }
+        Direct3D11CaptureFrameImpl *evicted = nullptr;
+        Direct3D11CaptureFrameImpl *drop_closed = nullptr;
+        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_call;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                drop_closed = frame;
+            } else {
+                if ((int32_t)queue_.size() >= max_bufs_ && !queue_.empty()) {
+                    evicted = queue_.front();
+                    queue_.erase(queue_.begin());
+                }
+                queue_.push_back(frame);
+                to_call.reserve(arrived_handlers_.size());
+                for (const auto &kv : arrived_handlers_) {
+                    if (kv.second) { kv.second->pin(); to_call.push_back(kv.second); }
+                }
+            }
+        }
+        if (drop_closed) { drop_closed->Release(); return; }
+        if (evicted) evicted->Release();
+        for (auto *box : to_call) {
+            tt::IUnknown *h_u = box->ptr;
+            if (h_u && tt_probe_com_iface(h_u, 4, true)) {
+                auto *th = static_cast<ITypedEventHandler_Wgc_ *>(h_u);
+                tt::AppCall app;
+                th->Invoke(static_cast<tt::IInspectable *>(this), nullptr);
+            }
+            box->release();
+        }
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IDirect3D11CaptureFramePool_) {
+            AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePool_ *>(this); return S_OK;
+        }
+        if (id == IID_IClosable_) { AddRef(); *ppv = static_cast<IClosable_ *>(&close_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IDirect3D11CaptureFramePool_, &IID_IClosable_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.Direct3D11CaptureFramePool", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI Recreate(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers, WgcSizeInt32_ size) override
+    {
+        if (num_buffers <= 0 || size.Width <= 0 || size.Height <= 0) return E_INVALIDARG;
+        if (device && !tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
+        if (device) { tt::AppCall app; device->AddRef(); }
+        tt::IInspectable *old_dev = nullptr;
+        std::vector<Direct3D11CaptureFrameImpl *> drop_q;
+        bool was_closed = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                was_closed = true;
+            } else {
+                old_dev = dev_;
+                dev_ = device;
+                fmt_ = pixel_format;
+                max_bufs_ = num_buffers > 16 ? 16 : num_buffers;
+                size_ = size;
+                drop_q.swap(queue_);
+            }
+        }
+        if (was_closed) {
+            if (device) { tt::AppCall app; device->Release(); }
+            return RO_E_CLOSED_;
+        }
+        for (auto *f : drop_q) if (f) f->Release();
+        if (old_dev) { tt::AppCall app; old_dev->Release(); }
+        return S_OK;
+    }
+    HRESULT WINAPI TryGetNextFrame(IDirect3D11CaptureFrame_ **result) override
+    {
+        if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        if (queue_.empty()) return S_OK;
+        *result = queue_.front();
+        queue_.erase(queue_.begin());
+        return S_OK;
+    }
+    HRESULT WINAPI add_FrameArrived(tt::IUnknown *h, EventRegistrationToken *t) override
+    {
+        if (!tt_probe_write_obj(t)) return E_POINTER;
+        if (!h || !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        int64_t tok = next_event_token();
+        auto *box = tt::ComBoxNode<tt::IUnknown>::retain(h);
+        if (!box) return E_OUTOFMEMORY;
+        bool was_closed = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) was_closed = true;
+            else arrived_handlers_.push_back({ tok, box });
+        }
+        if (was_closed) { box->release(); return RO_E_CLOSED_; }
+        t->value = tok;
+        return S_OK;
+    }
+    HRESULT WINAPI remove_FrameArrived(EventRegistrationToken t) override
+    {
+        tt::ComBoxNode<tt::IUnknown> *drop = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            for (auto it = arrived_handlers_.begin(); it != arrived_handlers_.end(); ++it) {
+                if (it->first == t.value) { drop = it->second; arrived_handlers_.erase(it); break; }
+            }
+        }
+        if (drop) drop->release();
+        return S_OK;
+    }
+    HRESULT WINAPI CreateCaptureSession(IGraphicsCaptureItem_ *item, IGraphicsCaptureSession_ **result) override
+    {
+        if (!tt_probe_out_ptr((void **)result)) return E_POINTER;
+        if (!item || !tt_probe_com_iface(item, 6, true)) return E_INVALIDARG;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return RO_E_CLOSED_;
+        }
+        auto *sess = new (std::nothrow) GraphicsCaptureSessionImpl(this, item);
+        if (!sess) return E_OUTOFMEMORY;
+        *result = sess;
+        return S_OK;
+    }
+    HRESULT WINAPI get_DispatcherQueue(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        return closed_ ? RO_E_CLOSED_ : S_OK;
+    }
+};
+
+GraphicsCaptureSessionImpl::GraphicsCaptureSessionImpl(Direct3D11CaptureFramePoolImpl *pool, IGraphicsCaptureItem_ *item)
+    : pool_(pool), item_(item)
+{
+    if (pool_) pool_->AddRef();
+    if (item_) { tt::AppCall app; item_->AddRef(); }
+}
+
+GraphicsCaptureSessionImpl::~GraphicsCaptureSessionImpl()
+{
+    close_session();
+    if (pool_) pool_->Release();
+    if (item_) { tt::AppCall app; item_->Release(); }
+    pthread_mutex_destroy(&mu_);
+}
+
+HRESULT GraphicsCaptureSessionImpl::close_session()
+{
+    std::string sp;
+    {
+        tt::ScopedLock l(mu_);
+        if (closed_) return S_OK;
+        closed_ = true;
+        started_ = false;
+        sp.swap(portal_session_);
+    }
+    pw_.stop();
+    if (!sp.empty()) tt_portal_screencast_close(sp);
+    return S_OK;
+}
+
+void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns)
+{
+    auto *self = static_cast<GraphicsCaptureSessionImpl *>(ctx);
+    std::vector<uint8_t> px;
+    uint32_t fw = w, fh = h;
+    uint64_t fts = ts_100ns;
+    if (!self->pw_.copy_latest(px, &fw, &fh, &fts, nullptr)) return;
+    Direct3D11CaptureFramePoolImpl *p = nullptr;
+    {
+        tt::ScopedLock l(self->mu_);
+        if (!self->closed_ && self->started_ && self->pool_) { p = self->pool_; p->grab(); }
+    }
+    if (p) {
+        p->push_frame_and_notify((int32_t)fw, (int32_t)fh, (int64_t)fts, std::move(px));
+        p->Release();
+    }
+}
+
+HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
+{
+    Direct3D11CaptureFramePoolImpl *p = nullptr;
+    WgcSizeInt32_ sz{ 640, 480 };
+    {
+        tt::ScopedLock l(mu_);
+        if (closed_) return RO_E_CLOSED_;
+        if (started_) return S_OK;
+        started_ = true;
+        p = pool_;
+        if (p) p->grab();
+    }
+    if (item_) {
+        WgcSizeInt32_ isz{};
+        HRESULT ihr;
+        { tt::AppCall app; ihr = item_->get_Size(&isz); }
+        if (ihr >= 0 && isz.Width > 0 && isz.Height > 0) sz = isz;
+    }
+    /* Optional live portal ScreenCast + PipeWire stream (0ms instant no-op when headless/bwrap) */
+    int pw_fd = -1;
+    uint32_t node_id = 0;
+    int pw_w = 0, pw_h = 0;
+    std::string sp;
+    if (tt_portal_screencast_start(&pw_fd, &node_id, &pw_w, &pw_h, &sp) == TT_PORTAL_OK && pw_fd >= 0) {
+        if (!pw_.start(pw_fd, node_id, on_pw_frame, this)) {
+            close(pw_fd);
+            tt_portal_screencast_close(sp);
+        } else {
+            tt::ScopedLock l(mu_);
+            portal_session_ = std::move(sp);
+        }
+    } else {
+        const char *th = getenv("TITANIA_TEST_HOOKS");
+        const char *tw = getenv("TITANIA_TEST_WGC");
+        if (p && th && !strcmp(th, "1") && tw && !strcmp(tw, "1")) {
+            std::vector<uint8_t> synth((size_t)sz.Width * (size_t)sz.Height * 4u, 0x7fu);
+            p->push_frame_and_notify(sz.Width, sz.Height, (int64_t)tt_qpc_100ns(), std::move(synth));
+        }
+    }
+    if (p) p->Release();
+    return S_OK;
+}
 
 class GraphicsCaptureSessionFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
@@ -9016,6 +9726,236 @@ public:
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+};
+
+class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    static HRESULT make_pool(tt::IInspectable *dev, int32_t fmt, int32_t bufs, WgcSizeInt32_ sz, IDirect3D11CaptureFramePool_ **res)
+    {
+        if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
+        if (bufs <= 0 || sz.Width <= 0 || sz.Height <= 0) return E_INVALIDARG;
+        if (dev && !tt_probe_com_iface(dev, 3, true)) return E_INVALIDARG;
+        auto *p = new (std::nothrow) Direct3D11CaptureFramePoolImpl(dev, fmt, bufs, sz);
+        if (!p) return E_OUTOFMEMORY;
+        *res = p;
+        return S_OK;
+    }
+    struct S1 final : IDirect3D11CaptureFramePoolStatics_ {
+        Direct3D11CaptureFramePoolFactory *o;
+        explicit S1(Direct3D11CaptureFramePoolFactory *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI Create(tt::IInspectable *d, int32_t fmt, int32_t n, WgcSizeInt32_ sz, IDirect3D11CaptureFramePool_ **r) override
+        { return make_pool(d, fmt, n, sz, r); }
+    } s1_{ this };
+    struct S2 final : IDirect3D11CaptureFramePoolStatics2_ {
+        Direct3D11CaptureFramePoolFactory *o;
+        explicit S2(Direct3D11CaptureFramePoolFactory *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI CreateFreeThreaded(tt::IInspectable *d, int32_t fmt, int32_t n, WgcSizeInt32_ sz, IDirect3D11CaptureFramePool_ **r) override
+        { return make_pool(d, fmt, n, sz, r); }
+    } s2_{ this };
+    ~Direct3D11CaptureFramePoolFactory() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IDirect3D11CaptureFramePoolStatics_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePoolStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IDirect3D11CaptureFramePoolStatics2_) { AddRef(); *ppv = static_cast<IDirect3D11CaptureFramePoolStatics2_ *>(&s2_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDirect3D11CaptureFramePoolStatics_, &IID_IDirect3D11CaptureFramePoolStatics2_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+};
+
+class GraphicsCaptureItemFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct WgcRect_ { LONG left, top, right, bottom; };
+    static HRESULT make_item_for_hwnd(HWND hwnd, const GUID &riid, void **out)
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!hwnd) return E_INVALIDARG;
+        typedef BOOL (WINAPI *get_rect_t)(HWND, WgcRect_ *);
+        typedef int (WINAPI *get_text_t)(HWND, WCHAR *, int);
+        static const get_rect_t fn_rect = lookup_api<get_rect_t>("user32", "GetWindowRect");
+        static const get_text_t fn_text = lookup_api<get_text_t>("user32", "GetWindowTextW");
+        WgcRect_ rc = { 0, 0, 1280, 720 };
+        if (fn_rect) {
+            if (!fn_rect(hwnd, &rc)) return E_INVALIDARG;
+        }
+        int32_t w = rc.right - rc.left, h = rc.bottom - rc.top;
+        if (w <= 0) w = 1280;
+        if (h <= 0) h = 720;
+        WCHAR title[256] = {};
+        if (fn_text) fn_text(hwnd, title, 255);
+        std::u16string name = title[0] ? std::u16string((const char16_t *)title) : std::u16string(u"Window");
+        auto *item = new (std::nothrow) GraphicsCaptureItemImpl(std::move(name), w, h);
+        if (!item) return E_OUTOFMEMORY;
+        HRESULT hr = item->QueryInterface(id, out);
+        item->Release();
+        return hr;
+    }
+    static HRESULT make_item_for_monitor(HMONITOR hmon, const GUID &riid, void **out)
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (!hmon) return E_INVALIDARG;
+        struct MonInfo_ { DWORD cbSize; WgcRect_ rcMonitor, rcWork; DWORD dwFlags; };
+        typedef BOOL (WINAPI *gmi_t)(HMONITOR, MonInfo_ *);
+        static const gmi_t fn_gmi = lookup_api<gmi_t>("user32", "GetMonitorInfoW");
+        MonInfo_ mi = { sizeof(mi), { 0, 0, 1920, 1080 }, { 0, 0, 1920, 1080 }, 0 };
+        if (fn_gmi && !fn_gmi(hmon, &mi)) return E_INVALIDARG;
+        int32_t w = mi.rcMonitor.right - mi.rcMonitor.left;
+        int32_t h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (w <= 0) w = 1920;
+        if (h <= 0) h = 1080;
+        auto *item = new (std::nothrow) GraphicsCaptureItemImpl(u"Display", w, h);
+        if (!item) return E_OUTOFMEMORY;
+        HRESULT hr = item->QueryInterface(id, out);
+        item->Release();
+        return hr;
+    }
+    struct S1 final : IGraphicsCaptureItemStatics_ {
+        GraphicsCaptureItemFactory *o;
+        explicit S1(GraphicsCaptureItemFactory *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI CreateFromVisual(tt::IInspectable *vis, IGraphicsCaptureItem_ **res) override
+        {
+            if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
+            if (!vis || !tt_probe_com_iface(vis, 3, true)) return E_INVALIDARG;
+            *res = new (std::nothrow) GraphicsCaptureItemImpl(u"Visual", 1280, 720);
+            return *res ? S_OK : E_OUTOFMEMORY;
+        }
+    } s1_{ this };
+    struct S2 final : IGraphicsCaptureItemStatics2_ {
+        GraphicsCaptureItemFactory *o;
+        explicit S2(GraphicsCaptureItemFactory *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
+        HRESULT WINAPI TryCreateFromWindowId(WgcWindowId_ id, IGraphicsCaptureItem_ **res) override
+        { return make_item_for_hwnd((HWND)(uintptr_t)id.Value, IID_IGraphicsCaptureItem_, (void **)res); }
+        HRESULT WINAPI TryCreateFromDisplayId(WgcDisplayId_ id, IGraphicsCaptureItem_ **res) override
+        { return make_item_for_monitor((HMONITOR)(uintptr_t)id.Value, IID_IGraphicsCaptureItem_, (void **)res); }
+    } s2_{ this };
+    struct Interop final : IGraphicsCaptureItemInterop_ {
+        GraphicsCaptureItemFactory *o;
+        explicit Interop(GraphicsCaptureItemFactory *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI CreateForWindow(HWND w, const GUID &riid, void **res) override { return make_item_for_hwnd(w, riid, res); }
+        HRESULT WINAPI CreateForMonitor(HMONITOR m, const GUID &riid, void **res) override { return make_item_for_monitor(m, riid, res); }
+    } interop_{ this };
+    ~GraphicsCaptureItemFactory() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_IGraphicsCaptureItemStatics_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemStatics_ *>(&s1_); return S_OK; }
+        if (id == IID_IGraphicsCaptureItemStatics2_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemStatics2_ *>(&s2_); return S_OK; }
+        if (id == IID_IGraphicsCaptureItemInterop_) { AddRef(); *ppv = static_cast<IGraphicsCaptureItemInterop_ *>(&interop_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IGraphicsCaptureItemStatics_, &IID_IGraphicsCaptureItemStatics2_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (tt_probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+};
+
+class GraphicsCapturePickerImpl final : public IGraphicsCapturePicker_ {
+    LONG refs_ = 1;
+    HWND owner_ = nullptr;
+    struct InitWin final : IInitializeWithWindow_wgc_ {
+        GraphicsCapturePickerImpl *o;
+        explicit InitWin(GraphicsCapturePickerImpl *p) : o(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return o->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return o->AddRef(); }
+        ULONG WINAPI Release() override { return o->Release(); }
+        HRESULT WINAPI Initialize(HWND hwnd) override { o->owner_ = hwnd; return S_OK; }
+    } init_{ this };
+    ~GraphicsCapturePickerImpl() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IGraphicsCapturePicker_) {
+            AddRef(); *ppv = static_cast<IGraphicsCapturePicker_ *>(this); return S_OK;
+        }
+        if (id == IID_IInitializeWithWindow_wgc_) { AddRef(); *ppv = static_cast<IInitializeWithWindow_wgc_ *>(&init_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IGraphicsCapturePicker_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Capture.GraphicsCapturePicker", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI PickSingleItemAsync(IAsyncOperation_<tt::IInspectable *> **op) override
+    {
+        if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
+        /* Cancelled/no item when headless (no portal dialog available) */
+        *op = new (std::nothrow) CompletedAsyncOp<tt::IInspectable *>(IID_IAsyncOp_GraphicsCaptureItem_, nullptr, S_OK, false);
+        return *op ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class GraphicsCapturePickerFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    ~GraphicsCapturePickerFactory() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        *out = new (std::nothrow) GraphicsCapturePickerImpl();
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 struct IPackageManager_ : tt::IInspectable {
@@ -19396,6 +20336,9 @@ TT_WINRT_CLASS(CryptographicBuffer,             u"Windows.Security.Cryptography.
 TT_WINRT_CLASS(KeyCredentialManager,            u"Windows.Security.Credentials.KeyCredentialManager",                                create_obj<KeyCredentialManagerFactory>)
 TT_WINRT_CLASS(Geolocator,                      u"Windows.Devices.Geolocation.Geolocator",                                           create_obj<GeolocatorFactory>)
 TT_WINRT_CLASS(GraphicsCaptureSession,          u"Windows.Graphics.Capture.GraphicsCaptureSession",                                  create_obj<GraphicsCaptureSessionFactory>)
+TT_WINRT_CLASS(Direct3D11CaptureFramePool,      u"Windows.Graphics.Capture.Direct3D11CaptureFramePool",                              create_obj<Direct3D11CaptureFramePoolFactory>)
+TT_WINRT_CLASS(GraphicsCaptureItem,             u"Windows.Graphics.Capture.GraphicsCaptureItem",                                     create_obj<GraphicsCaptureItemFactory>)
+TT_WINRT_CLASS(GraphicsCapturePicker,           u"Windows.Graphics.Capture.GraphicsCapturePicker",                                   create_obj<GraphicsCapturePickerFactory>)
 TT_WINRT_CLASS(ThreadPool,                      u"Windows.System.Threading.ThreadPool",                                              create_obj<ThreadPoolFactory>)
 TT_WINRT_CLASS(DesignMode,                      u"Windows.ApplicationModel.DesignMode",                                              get_singleton_obj<DesignModeFactory>)
 TT_WINRT_CLASS(Package,                         u"Windows.ApplicationModel.Package",                                                 get_singleton_obj<PackageFactory>)
@@ -19512,7 +20455,10 @@ DEFINE_WINRT_DLL_AF(geolocation,
     { u"Windows.Devices.Geolocation.Geolocator", create_obj<GeolocatorFactory> })
 
 DEFINE_WINRT_DLL_AF(graphicscapture,
-    { u"Windows.Graphics.Capture.GraphicsCaptureSession", create_obj<GraphicsCaptureSessionFactory> })
+    { u"Windows.Graphics.Capture.GraphicsCaptureSession", create_obj<GraphicsCaptureSessionFactory> },
+    { u"Windows.Graphics.Capture.Direct3D11CaptureFramePool", create_obj<Direct3D11CaptureFramePoolFactory> },
+    { u"Windows.Graphics.Capture.GraphicsCaptureItem", create_obj<GraphicsCaptureItemFactory> },
+    { u"Windows.Graphics.Capture.GraphicsCapturePicker", create_obj<GraphicsCapturePickerFactory> })
 
 DEFINE_WINRT_DLL_AF(threadpoolwinrt,
     { u"Windows.System.Threading.ThreadPool", create_obj<ThreadPoolFactory> })

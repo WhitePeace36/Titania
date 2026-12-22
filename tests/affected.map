@@ -8519,3 +8519,12 @@ src/upnp.cpp                   ^test_p6e_bt_upnp_mdns_1440\b
 src/dnsapi.cpp                 ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|test_wave_be_iphlp_dns_1439|wave_1091_wine_conf_net_http_dns)\b
 src/ws2_32_dns.cpp             ^(test_p6e_bt_upnp_mdns_1440|nsi_dns|wave_1102_sweep88_ws2_dns_afd|sockets)\b
 tests/test_p6e_bt_upnp_mdns_1440.c ^test_p6e_bt_upnp_mdns_1440\b
+src/util/v4l2_cam.h            ^(test_p5c_hwvideo_capture_1440|mfsession|dshow)\b
+src/util/screencast_pw.h       ^test_p5c_hwvideo_capture_1440\b
+src/mfav.cpp                   ^(test_p5c_hwvideo_capture_1440|mfplat|mfengine|mfsession)\b
+src/mftransform.cpp            ^(test_p5c_hwvideo_capture_1440|mfplat|mfengine|mfsession)\b
+src/mf_video_classes.cpp       ^(test_p5c_hwvideo_capture_1440|p1_4_video_mf_482|mfplat)\b
+src/mfdxgi.cpp                 ^(test_p5c_hwvideo_capture_1440|mfplat|mfengine)\b
+src/dxva2.cpp                  ^(test_p5c_hwvideo_capture_1440|dxva2)\b
+src/portal.cpp                 ^(test_p5c_hwvideo_capture_1440|filedlg|test_p5b1_wayland_desktop_1440)\b
+tests/test_p5c_hwvideo_capture_1440.c ^test_p5c_hwvideo_capture_1440\b

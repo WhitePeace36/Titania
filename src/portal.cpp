@@ -14,7 +14,9 @@
 #include "util/poll_eintr.h"
 #include <ctype.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <sys/eventfd.h>
+#include <time.h>
 #include <type_traits>
 #include <pthread.h>
 #include <unistd.h>
@@ -784,4 +786,293 @@ void tt_portal_idle_inhibit(bool display, bool system)
     int fd = inh_wake_fd;
     pthread_mutex_unlock(&inh_lock);
     if (fd >= 0) { uint64_t one = 1; (void)write(fd, &one, sizeof one); }
+}
+
+/* ---- org.freedesktop.portal.ScreenCast (CreateSession -> SelectSources -> Start -> OpenPipeWireRemote) */
+
+static inline uint64_t portal_mono_ns()
+{
+    timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static bool portal_wait_response(DBusConnection *c, const std::string &req_path, uint32_t call_serial,
+                                 int timeout_ms, uint32_t *out_code, DBusMessage **out_sig)
+{
+    *out_code = 2;
+    *out_sig = nullptr;
+    std::string path = req_path;
+    bool replied = false;
+    uint64_t deadline = portal_mono_ns() + (uint64_t)timeout_ms * 1000000ull;
+    while (portal_mono_ns() < deadline) {
+        if (!dbus.read_write(c, 25) || !dbus.connection_get_is_connected(c)) break;
+        while (DBusMessage *m = dbus.pop_message(c)) {
+            if (!replied && dbus.get_reply_serial(m) == call_serial) {
+                replied = true;
+                if (dbus.get_type(m) != 2 /* METHOD_RETURN */) { dbus.message_unref(m); return false; }
+                DBusMessageIter_ ri;
+                const char *arg = nullptr;
+                if (dbus.iter_init(m, &ri) && (dbus.iter_get_arg_type(&ri) == 'o' || dbus.iter_get_arg_type(&ri) == T_STRING))
+                    dbus.iter_get_basic(&ri, &arg);
+                if (arg && arg[0] && path != arg) {
+                    path = arg;
+                    DBusError_ e; dbus.error_init(&e);
+                    std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
+                    dbus.bus_add_match(c, match.c_str(), &e);
+                    if (dbus.error_is_set(&e)) dbus.error_free(&e);
+                }
+                dbus.message_unref(m);
+            } else if (dbus.is_signal(m, "org.freedesktop.portal.Request", "Response") &&
+                       dbus.get_path(m) && path == dbus.get_path(m)) {
+                DBusMessageIter_ si;
+                if (dbus.iter_init(m, &si) && dbus.iter_get_arg_type(&si) == T_UINT32)
+                    dbus.iter_get_basic(&si, out_code);
+                *out_sig = m;
+                return true;
+            } else {
+                dbus.message_unref(m);
+            }
+        }
+    }
+    return false;
+}
+
+int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path)
+{
+    if (pw_fd) *pw_fd = -1;
+    if (node_id) *node_id = 0;
+    if (width) *width = 0;
+    if (height) *height = 0;
+    if (session_path) session_path->clear();
+
+    const char *pw_rem = getenv("PIPEWIRE_REMOTE");
+    if ((pw_rem && !strcmp(pw_rem, "titania-no-such-server")) || !dbus_desktop_ready() || !tt_dbus_load())
+        return TT_PORTAL_UNAVAILABLE;
+
+    DBusError_ err;
+    dbus.error_init(&err);
+    DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
+    if (!c) { dbus.error_free(&err); return TT_PORTAL_UNAVAILABLE; }
+    dbus.set_exit_on_disconnect(c, 0);
+    if (!dbus_has_owner(c, "org.freedesktop.portal.Desktop")) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
+    const char *unique = dbus.bus_get_unique_name(c);
+    if (!unique || !unique[0]) {
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
+    std::string sender = unique[0] == ':' ? unique + 1 : unique;
+    for (char &ch : sender) if (ch == '.') ch = '_';
+
+    auto make_req = [&](std::string &tok, std::string &rpath) {
+        char buf[64];
+        snprintf(buf, sizeof buf, "ttsc%d_%u", (int)getpid(), __atomic_add_fetch(&token_counter, 1, __ATOMIC_RELAXED));
+        tok = buf;
+        rpath = "/org/freedesktop/portal/desktop/request/" + sender + "/" + tok;
+        std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + rpath + "'";
+        dbus.bus_add_match(c, match.c_str(), &err);
+        if (dbus.error_is_set(&err)) dbus.error_free(&err);
+    };
+
+    /* 1. CreateSession */
+    std::string tok, rpath, spath;
+    make_req(tok, rpath);
+    char stok[64];
+    snprintf(stok, sizeof stok, "ttscs%d_%u", (int)getpid(), __atomic_add_fetch(&token_counter, 1, __ATOMIC_RELAXED));
+    DBusMessage *m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                                          "org.freedesktop.portal.ScreenCast", "CreateSession");
+    if (!m) { dbus.connection_close(c); dbus.connection_unref(c); return TT_PORTAL_UNAVAILABLE; }
+    {
+        DBusMessageIter_ it, arr;
+        dbus.iter_init_append(m, &it);
+        dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+        Dict d{ &arr, {}, {} };
+        d.str("handle_token", tok);
+        d.str("session_handle_token", stok);
+        dbus.iter_close_container(&it, &arr);
+    }
+    uint32_t serial = 0;
+    bool sent = dbus.send(c, m, &serial);
+    dbus.message_unref(m);
+    if (sent) dbus.flush(c);
+    uint32_t code = 2;
+    DBusMessage *sig = nullptr;
+    if (!sent || !portal_wait_response(c, rpath, serial, 2000, &code, &sig) || code != 0 || !sig) {
+        if (sig) dbus.message_unref(sig);
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return code == 1 ? TT_PORTAL_CANCELLED : TT_PORTAL_UNAVAILABLE;
+    }
+    {
+        DBusMessageIter_ si, dict, e, v;
+        if (dbus.iter_init(sig, &si) && dbus.iter_next(&si) && dbus.iter_get_arg_type(&si) == T_ARRAY) {
+            dbus.iter_recurse(&si, &dict);
+            while (dbus.iter_get_arg_type(&dict) == T_DICT) {
+                dbus.iter_recurse(&dict, &e);
+                const char *k = nullptr;
+                if (dbus.iter_get_arg_type(&e) == T_STRING) dbus.iter_get_basic(&e, &k);
+                if (k && !strcmp(k, "session_handle") && dbus.iter_next(&e) && dbus.iter_get_arg_type(&e) == T_VARIANT) {
+                    dbus.iter_recurse(&e, &v);
+                    const char *sh = nullptr;
+                    if (dbus.iter_get_arg_type(&v) == T_STRING || dbus.iter_get_arg_type(&v) == 'o') {
+                        dbus.iter_get_basic(&v, &sh);
+                        if (sh && valid_dbus_object_path(sh)) spath = sh;
+                    }
+                }
+                dbus.iter_next(&dict);
+            }
+        }
+        dbus.message_unref(sig);
+    }
+    if (spath.empty()) { dbus.connection_close(c); dbus.connection_unref(c); return TT_PORTAL_UNAVAILABLE; }
+
+    /* 2. SelectSources (types=3 monitor|window, cursor_mode=2 embedded) */
+    make_req(tok, rpath);
+    m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                             "org.freedesktop.portal.ScreenCast", "SelectSources");
+    if (m) {
+        DBusMessageIter_ it, arr;
+        const char *sp = spath.c_str();
+        dbus.iter_init_append(m, &it);
+        dbus.iter_append_basic(&it, 'o', &sp);
+        dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+        Dict d{ &arr, {}, {} };
+        d.str("handle_token", tok);
+        uint32_t types = 3u, cmode = 2u;
+        d.begin("types", "u"); dbus.iter_append_basic(&d.v, T_UINT32, &types); d.end();
+        d.begin("cursor_mode", "u"); dbus.iter_append_basic(&d.v, T_UINT32, &cmode); d.end();
+        dbus.iter_close_container(&it, &arr);
+        sent = dbus.send(c, m, &serial);
+        dbus.message_unref(m);
+        if (sent) dbus.flush(c);
+    } else sent = false;
+    sig = nullptr; code = 2;
+    if (!sent || !portal_wait_response(c, rpath, serial, 2000, &code, &sig) || code != 0) {
+        if (sig) dbus.message_unref(sig);
+        gs_close_session(c, spath);
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return code == 1 ? TT_PORTAL_CANCELLED : TT_PORTAL_UNAVAILABLE;
+    }
+    if (sig) dbus.message_unref(sig);
+
+    /* 3. Start */
+    make_req(tok, rpath);
+    m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                             "org.freedesktop.portal.ScreenCast", "Start");
+    if (m) {
+        DBusMessageIter_ it, arr;
+        const char *sp = spath.c_str();
+        dbus.iter_init_append(m, &it);
+        dbus.iter_append_basic(&it, 'o', &sp);
+        tt_dbus_append_str(&it, "");
+        dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+        Dict d{ &arr, {}, {} };
+        d.str("handle_token", tok);
+        dbus.iter_close_container(&it, &arr);
+        sent = dbus.send(c, m, &serial);
+        dbus.message_unref(m);
+        if (sent) dbus.flush(c);
+    } else sent = false;
+    sig = nullptr; code = 2;
+    if (!sent || !portal_wait_response(c, rpath, serial, 15000, &code, &sig) || code != 0 || !sig) {
+        if (sig) dbus.message_unref(sig);
+        gs_close_session(c, spath);
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return code == 1 ? TT_PORTAL_CANCELLED : TT_PORTAL_UNAVAILABLE;
+    }
+    uint32_t got_node = 0;
+    int got_w = 0, got_h = 0;
+    {
+        DBusMessageIter_ si, dict, e, v, sarr, st, pdict, pe, pv, sz;
+        if (dbus.iter_init(sig, &si) && dbus.iter_next(&si) && dbus.iter_get_arg_type(&si) == T_ARRAY) {
+            dbus.iter_recurse(&si, &dict);
+            while (dbus.iter_get_arg_type(&dict) == T_DICT) {
+                dbus.iter_recurse(&dict, &e);
+                const char *k = nullptr;
+                if (dbus.iter_get_arg_type(&e) == T_STRING) dbus.iter_get_basic(&e, &k);
+                if (k && !strcmp(k, "streams") && dbus.iter_next(&e) && dbus.iter_get_arg_type(&e) == T_VARIANT) {
+                    dbus.iter_recurse(&e, &v);
+                    if (dbus.iter_get_arg_type(&v) == T_ARRAY) {
+                        dbus.iter_recurse(&v, &sarr);
+                        if (dbus.iter_get_arg_type(&sarr) == T_STRUCT) {
+                            dbus.iter_recurse(&sarr, &st);
+                            if (dbus.iter_get_arg_type(&st) == T_UINT32) dbus.iter_get_basic(&st, &got_node);
+                            if (dbus.iter_next(&st) && dbus.iter_get_arg_type(&st) == T_ARRAY) {
+                                dbus.iter_recurse(&st, &pdict);
+                                while (dbus.iter_get_arg_type(&pdict) == T_DICT) {
+                                    dbus.iter_recurse(&pdict, &pe);
+                                    const char *pk = nullptr;
+                                    if (dbus.iter_get_arg_type(&pe) == T_STRING) dbus.iter_get_basic(&pe, &pk);
+                                    if (pk && !strcmp(pk, "size") && dbus.iter_next(&pe) && dbus.iter_get_arg_type(&pe) == T_VARIANT) {
+                                        dbus.iter_recurse(&pe, &pv);
+                                        if (dbus.iter_get_arg_type(&pv) == T_STRUCT) {
+                                            dbus.iter_recurse(&pv, &sz);
+                                            if (dbus.iter_get_arg_type(&sz) == 'i') dbus.iter_get_basic(&sz, &got_w);
+                                            if (dbus.iter_next(&sz) && dbus.iter_get_arg_type(&sz) == 'i') dbus.iter_get_basic(&sz, &got_h);
+                                        }
+                                    }
+                                    dbus.iter_next(&pdict);
+                                }
+                            }
+                        }
+                    }
+                }
+                dbus.iter_next(&dict);
+            }
+        }
+        dbus.message_unref(sig);
+    }
+
+    /* 4. OpenPipeWireRemote -> unix fd */
+    int fd_out = -1;
+    m = dbus.new_method_call("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop",
+                             "org.freedesktop.portal.ScreenCast", "OpenPipeWireRemote");
+    if (m) {
+        DBusMessageIter_ it, arr;
+        const char *sp = spath.c_str();
+        dbus.iter_init_append(m, &it);
+        dbus.iter_append_basic(&it, 'o', &sp);
+        dbus.iter_open_container(&it, T_ARRAY, "{sv}", &arr);
+        dbus.iter_close_container(&it, &arr);
+        DBusMessage *rep = dbus.send_with_reply_and_block(c, m, 2000, &err);
+        dbus.message_unref(m);
+        if (dbus.error_is_set(&err)) dbus.error_free(&err);
+        if (rep) {
+            DBusMessageIter_ ri;
+            if (dbus.iter_init(rep, &ri) && dbus.iter_get_arg_type(&ri) == 'h')
+                dbus.iter_get_basic(&ri, &fd_out);
+            dbus.message_unref(rep);
+        }
+    }
+    if (fd_out < 0) {
+        gs_close_session(c, spath);
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
+    fcntl(fd_out, F_SETFD, fcntl(fd_out, F_GETFD) | FD_CLOEXEC);
+    dbus.connection_close(c);
+    dbus.connection_unref(c);
+    if (pw_fd) *pw_fd = fd_out; else close(fd_out);
+    if (node_id) *node_id = got_node;
+    if (width) *width = got_w;
+    if (height) *height = got_h;
+    if (session_path) *session_path = spath;
+    return TT_PORTAL_OK;
+}
+
+void tt_portal_screencast_close(const std::string &session_path)
+{
+    if (session_path.empty() || !valid_dbus_object_path(session_path.c_str()) || !dbus_desktop_ready() || !tt_dbus_load())
+        return;
+    DBusError_ err;
+    dbus.error_init(&err);
+    DBusConnection *c = dbus.bus_get_private(TT_DBUS_SESSION, &err);
+    if (!c) { dbus.error_free(&err); return; }
+    dbus.set_exit_on_disconnect(c, 0);
+    std::string sp = session_path;
+    gs_close_session(c, sp);
+    dbus.connection_close(c);
+    dbus.connection_unref(c);
 }

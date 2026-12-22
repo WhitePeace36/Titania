@@ -528,7 +528,9 @@ HRESULT create_surfaces(void *dev, UINT w, UINT h, UINT n, UINT fmt, UINT pool, 
     if (!out) return E_POINTER;
     /* bounds n + 1 before it sizes the memset (and the caller's array cannot be that large anyway) */
     if (n >= 0xFFFF || type > DXVA2_VideoSoftwareRenderTarget) return E_INVALIDARG;
+    if (!tt_mem_writable(out, (size_t)(n + 1) * sizeof(*out))) return E_POINTER;
     if (shared && n) return E_INVALIDARG;   /* one shared handle names one surface */
+    if (shared && !tt_mem_writable(shared, sizeof(*shared))) return E_POINTER;
     memset(out, 0, (n + 1) * sizeof(*out));
     for (UINT i = 0; i <= n; i++) {
         HRESULT hr = d3d9_create_offscreen(dev, w, h, fmt, pool, &out[i], shared);
@@ -545,13 +547,15 @@ HRESULT create_surfaces(void *dev, UINT w, UINT h, UINT n, UINT fmt, UINT pool, 
 /* "no GUIDs": an empty CoTaskMemAlloc-style list */
 HRESULT no_guids(UINT *count, GUID **guids)
 {
-    if (!count || !guids) return E_POINTER;
+    if (!count || !guids || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(guids, sizeof(*guids))) return E_POINTER;
     *count = 0;
     *guids = nullptr;
     return S_OK;
 }
 HRESULT no_formats(UINT *count, UINT **formats)
 {
+    if (count && !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+    if (formats && !tt_mem_writable(formats, sizeof(*formats))) return E_POINTER;
     if (count) *count = 0;
     if (formats) *formats = nullptr;
     return E_INVALIDARG;   /* the GUID is none of this device's */
@@ -564,13 +568,28 @@ public:
     ~DecoderService() { dev_->Release(); }
     void grab() { tt::Com<DecoderService, IDirectXVideoDecoderService_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    { return qi(iid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoDecoderService }); }
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoDecoderService });
+    }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
     HRESULT WINAPI GetDecoderDeviceGuids(UINT *count, GUID **guids) override { return no_guids(count, guids); }
-    HRESULT WINAPI GetDecoderRenderTargets(const GUID &, UINT *count, UINT **formats) override { return no_formats(count, formats); }
-    HRESULT WINAPI GetDecoderConfigurations(const GUID &, const void *, void *, UINT *count, void **configs) override
-    { return no_formats(count, (UINT **)configs); }
+    HRESULT WINAPI GetDecoderRenderTargets(const GUID &g, UINT *count, UINT **formats) override
+    {
+        const GUID *pg = tt_refiid_ptr(g);
+        if (!pg || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+        return no_formats(count, formats);
+    }
+    HRESULT WINAPI GetDecoderConfigurations(const GUID &g, const void *, void *, UINT *count, void **configs) override
+    {
+        const GUID *pg = tt_refiid_ptr(g);
+        if (!pg || !tt_mem_readable(pg, sizeof(GUID))) return E_INVALIDARG;
+        return no_formats(count, (UINT **)configs);
+    }
     HRESULT WINAPI CreateVideoDecoder(const GUID &g, const void *desc, const void *config, void **rts, UINT n, void **decoder) override
     {
         if (!decoder || !tt_mem_writable(decoder, sizeof(*decoder))) return E_POINTER;
@@ -731,7 +750,7 @@ ULONG WINAPI MemConfigIface::AddRef() { return ps_->AddRef(); }
 ULONG WINAPI MemConfigIface::Release() { return ps_->Release(); }
 HRESULT WINAPI MemConfigIface::GetAvailableSurfaceTypeByIndex(DWORD idx, DWORD *type)
 {
-    if (!type) return E_POINTER;
+    if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
     if (idx == 0) { *type = DXVA2_VideoProcessorRenderTarget; return S_OK; }
     if (idx == 1) { *type = 2 /* DXVA2_SurfaceType_D3DRenderTargetTexture */; return S_OK; }
     return DXVA2_MF_E_NO_MORE_TYPES_;
@@ -805,22 +824,36 @@ public:
     const UINT token;
     explicit DeviceManager9(UINT t) : token(t) {}
     ~DeviceManager9() { clear_services(); pthread_mutex_destroy(&svc_lock_); }
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirect3DDeviceManager9 }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IDirect3DDeviceManager9 });
+    }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
         if (!device || t != token) return E_INVALIDARG;
+        if (!tt_dxva2::probe_com_unk(device)) return E_INVALIDARG;
         void *d = nullptr;
-        if (device->QueryInterface(IID_IDirect3DDevice9_, &d) < 0 || !d) return E_INVALIDARG;
+        HRESULT hr;
+        { tt::AppCall app; hr = device->QueryInterface(IID_IDirect3DDevice9_, &d); }
+        if (hr < 0 || !d) return E_INVALIDARG;
         h_.reset((tt::IUnknown *)d);
         clear_services();
         return S_OK;
     }
-    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override { return h_.open(h); }
+    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override
+    {
+        if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
+        return h_.open(h);
+    }
     HRESULT WINAPI CloseDeviceHandle(HANDLE h) override { return h_.close(h); }
     HRESULT WINAPI TestDevice(HANDLE h) override { return h_.test(h); }
     HRESULT WINAPI LockDevice(HANDLE h, void **dev, BOOL block) override
     {
-        if (!dev) return E_POINTER;
+        if (!dev || !tt_mem_writable(dev, sizeof(*dev))) return E_POINTER;
         *dev = nullptr;
         tt::IUnknown *state;
         HRESULT hr = h_.lock(h, block, IID_IDirect3DDevice9_, dev, &state);
@@ -920,7 +953,8 @@ UINT next_token;
 
 static WINAPI HRESULT tt_DXVA2CreateDirect3DDeviceManager9(UINT *token, IDirect3DDeviceManager9_ **out)
 {
-    if (!token || !out) return E_POINTER;
+    if (!token || !out || !tt_mem_writable(token, sizeof(*token)) || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     static const UINT seed = (UINT)(tt_qpc_100ns() / 10000) | 0x10000;   /* differs per process */
     DeviceManager9 *m = new (std::nothrow) DeviceManager9(seed + __atomic_add_fetch(&next_token, 1, __ATOMIC_RELAXED));
     if (!m) { *out = nullptr; return E_OUTOFMEMORY; }

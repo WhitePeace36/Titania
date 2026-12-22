@@ -129,10 +129,186 @@ static void av_load()
 #define LOAD(lib, fn) av.fn = (decltype(av.fn))dlsym(lib, #fn); if (!av.fn) { TT_TRACE("mf: no %s\n", #fn); all = false; }
     TT_AV_FUNCS(LOAD)
 #undef LOAD
+    bool hw_all = true;
+#define LOAD_HW(lib, fn) av.fn = (decltype(av.fn))dlsym(lib, #fn); if (!av.fn) { hw_all = false; }
+    TT_AV_HW_FUNCS(LOAD_HW)
+#undef LOAD_HW
     if (all && !tt_debug) av.av_log_set_level(AV_LOG_ERROR);   /* FFmpeg warnings are not the app's output */
     av.ok = all;
+    av.hw_ok = all && hw_all;
 }
 bool tt_av_load(void) { pthread_once(&av_once, av_load); return av.ok; }
+
+/* ---- VA-API / Vulkan Video hardware device probing & frame transfer ---- */
+namespace {
+pthread_once_t hw_once = PTHREAD_ONCE_INIT;
+AVBufferRef *hw_dev_ctx = nullptr;
+AVHWDeviceType hw_dev_type = AV_HWDEVICE_TYPE_NONE;
+
+bool find_dri_render_node(char *out, size_t out_len)
+{
+    for (int i = 128; i < 136; i++) {
+        snprintf(out, out_len, "/dev/dri/renderD%d", i);
+        if (access(out, R_OK | W_OK) == 0) return true;
+    }
+    return false;
+}
+
+void hw_probe_once()
+{
+    if (!tt_av_load() || !av.hw_ok) return;
+    const char *env = getenv("TITANIA_HWVIDEO");
+    if (env && !strcmp(env, "0")) return;
+    char node[64] = {};
+    if (!find_dri_render_node(node, sizeof(node))) return;   /* instant fast-fail in headless bwrap */
+
+    bool want_vulkan = env && !strcmp(env, "vulkan");
+    if (!want_vulkan) {
+        AVBufferRef *ctx = nullptr;
+        if (av.av_hwdevice_ctx_create(&ctx, AV_HWDEVICE_TYPE_VAAPI, node, nullptr, 0) == 0 && ctx) {
+            hw_dev_ctx = ctx;
+            hw_dev_type = AV_HWDEVICE_TYPE_VAAPI;
+            TT_TRACE("mf: VA-API hardware video active on %s\n", node);
+            return;
+        }
+    }
+    if (want_vulkan || (env && !strcmp(env, "auto"))) {
+        AVBufferRef *ctx = nullptr;
+        if (av.av_hwdevice_ctx_create(&ctx, AV_HWDEVICE_TYPE_VULKAN, nullptr, nullptr, 0) == 0 && ctx) {
+            hw_dev_ctx = ctx;
+            hw_dev_type = AV_HWDEVICE_TYPE_VULKAN;
+            TT_TRACE("mf: Vulkan Video hardware decode active\n");
+            return;
+        }
+    }
+}
+
+enum AVPixelFormat hw_get_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts)
+{
+    AVPixelFormat want = (AVPixelFormat)(intptr_t)ctx->opaque;
+    for (const enum AVPixelFormat *p = pix_fmts; p && *p != AV_PIX_FMT_NONE; p++) {
+        if (*p == want) return *p;
+    }
+    /* Transparent fallback to the first software format offered by FFmpeg */
+    for (const enum AVPixelFormat *p = pix_fmts; p && *p != AV_PIX_FMT_NONE; p++) {
+        if (*p != AV_PIX_FMT_VAAPI && *p != AV_PIX_FMT_VULKAN) return *p;
+    }
+    return pix_fmts ? pix_fmts[0] : AV_PIX_FMT_NONE;
+}
+}   /* namespace */
+
+AVBufferRef *tt_av_hw_device(AVHWDeviceType *type_out)
+{
+    pthread_once(&hw_once, hw_probe_once);
+    if (type_out) *type_out = hw_dev_type;
+    return hw_dev_ctx;
+}
+
+bool tt_av_hw_attach_decoder(AVCodecContext *c, const AVCodec *codec)
+{
+    if (!c || !codec) return false;
+    AVHWDeviceType dtype = AV_HWDEVICE_TYPE_NONE;
+    AVBufferRef *dev = tt_av_hw_device(&dtype);
+    if (!dev || dtype == AV_HWDEVICE_TYPE_NONE) return false;
+    AVPixelFormat hw_fmt = AV_PIX_FMT_NONE;
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = av.avcodec_get_hw_config(codec, i);
+        if (!cfg) break;
+        if ((cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) && cfg->device_type == dtype) {
+            hw_fmt = cfg->pix_fmt;
+            break;
+        }
+    }
+    if (hw_fmt == AV_PIX_FMT_NONE) return false;
+    AVBufferRef *ref = av.av_buffer_ref(dev);
+    if (!ref) return false;
+    c->hw_device_ctx = ref;
+    c->opaque = (void *)(intptr_t)hw_fmt;
+    c->get_format = hw_get_format;
+    return true;
+}
+
+void tt_av_hw_detach_decoder(AVCodecContext *c)
+{
+    if (!c) return;
+    if (c->hw_device_ctx && av.av_buffer_unref) av.av_buffer_unref(&c->hw_device_ctx);
+    c->get_format = nullptr;
+    c->opaque = nullptr;
+}
+
+bool tt_av_hw_download_frame(AVFrame *f, AVFrame *sw_tmp)
+{
+    if (!f || !f->hw_frames_ctx) return true;
+    if (!sw_tmp || !av.hw_ok) return false;
+    av.av_frame_unref(sw_tmp);
+    sw_tmp->format = AV_PIX_FMT_NV12;
+    if (av.av_hwframe_transfer_data(sw_tmp, f, 0) < 0) {
+        av.av_frame_unref(sw_tmp);
+        if (av.av_hwframe_transfer_data(sw_tmp, f, 0) < 0) return false;
+    }
+    sw_tmp->pts = f->pts;
+    sw_tmp->best_effort_timestamp = f->best_effort_timestamp;
+    sw_tmp->duration = f->duration;
+    sw_tmp->sample_aspect_ratio = f->sample_aspect_ratio;
+    av.av_frame_unref(f);
+    if (av.av_frame_ref(f, sw_tmp) < 0) return false;
+    av.av_frame_unref(sw_tmp);
+    return true;
+}
+
+const AVCodec *tt_av_hw_find_encoder(AVCodecID id, bool *is_vaapi)
+{
+    if (is_vaapi) *is_vaapi = false;
+    AVHWDeviceType dtype = AV_HWDEVICE_TYPE_NONE;
+    if (!tt_av_hw_device(&dtype) || dtype != AV_HWDEVICE_TYPE_VAAPI) return nullptr;
+    const char *name = nullptr;
+    switch (id) {
+    case AV_CODEC_ID_H264: name = "h264_vaapi"; break;
+    case AV_CODEC_ID_HEVC: name = "hevc_vaapi"; break;
+    case AV_CODEC_ID_VP9:  name = "vp9_vaapi"; break;
+    case AV_CODEC_ID_AV1:  name = "av1_vaapi"; break;
+    default: return nullptr;
+    }
+    const AVCodec *enc = av.avcodec_find_encoder_by_name(name);
+    if (enc && is_vaapi) *is_vaapi = true;
+    return enc;
+}
+
+bool tt_av_hw_init_vaapi_encoder(AVCodecContext *c, int w, int h)
+{
+    AVHWDeviceType dtype = AV_HWDEVICE_TYPE_NONE;
+    AVBufferRef *dev = tt_av_hw_device(&dtype);
+    if (!c || !dev || dtype != AV_HWDEVICE_TYPE_VAAPI || !av.hw_ok) return false;
+    AVBufferRef *fref = av.av_hwframe_ctx_alloc(dev);
+    if (!fref) return false;
+    auto *fc = (AVHWFramesContext *)fref->data;
+    fc->format = AV_PIX_FMT_VAAPI;
+    fc->sw_format = AV_PIX_FMT_NV12;
+    fc->width = w;
+    fc->height = h;
+    fc->initial_pool_size = 8;
+    if (av.av_hwframe_ctx_init(fref) < 0) {
+        av.av_buffer_unref(&fref);
+        return false;
+    }
+    c->hw_frames_ctx = fref;
+    c->pix_fmt = AV_PIX_FMT_VAAPI;
+    return true;
+}
+
+bool tt_av_hw_upload_frame(AVCodecContext *c, AVFrame *sw_nv12, AVFrame *hw_out)
+{
+    if (!c || !c->hw_frames_ctx || !sw_nv12 || !hw_out || !av.hw_ok) return false;
+    av.av_frame_unref(hw_out);
+    if (av.av_hwframe_get_buffer(c->hw_frames_ctx, hw_out, 0) < 0) return false;
+    if (av.av_hwframe_transfer_data(hw_out, sw_nv12, 0) < 0) {
+        av.av_frame_unref(hw_out);
+        return false;
+    }
+    hw_out->pts = sw_nv12->pts;
+    hw_out->duration = sw_nv12->duration;
+    return true;
+}
 
 /* ---- containers ---- */
 /* FFmpeg's I/O over the program's IMFByteStream. Windows' media sources read box/packet-exact ranges inside the

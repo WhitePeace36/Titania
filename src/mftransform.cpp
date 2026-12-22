@@ -20,6 +20,8 @@
 #include "com_server.h"
 #include "util/mpeg_audio.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/guest_probe.h"
 #include <deque>
 #include <new>
 
@@ -363,6 +365,7 @@ const GUID *const h264_in[] = { &MFVideoFormat_H264, &MFVideoFormat_H264_ES_, nu
 const GUID *const hevc_in[] = { &MFVideoFormat_HEVC, nullptr };
 const GUID *const mp4v_in[] = { &MFVideoFormat_MP4V, nullptr };
 const GUID *const vpx_in[] = { &MFVideoFormat_VP80, &MFVideoFormat_VP90, nullptr };
+const GUID *const av1_in[] = { &MFVideoFormat_AV1, nullptr };
 const GUID *const wmv_in[] = {
     &MFVideoFormat_WMV1_, &MFVideoFormat_WMV2_, &MFVideoFormat_WMV3, &MFVideoFormat_WMVP_,
     &MFVideoFormat_WVP2_, &MFVideoFormat_WMVR_, &MFVideoFormat_WMVA_, &MFVideoFormat_WVC1_, &MFVideoFormat_VC1S_, nullptr
@@ -391,6 +394,7 @@ const GUID MSFLACDecoder_ = { 0x6b0b3e6b, 0xa2c5, 0x4514, { 0x80, 0x55, 0xaf, 0x
 const GUID MSMPEG2Decoder_ = { 0x2d709e52, 0x123f, 0x49b5, { 0x9c, 0xbc, 0x9a, 0xf5, 0xcd, 0xe2, 0x8f, 0xb9 } };
 const GUID CLSID_CWMAudioAEC_ = { 0x745057C7, 0xF353, 0x4F2D, { 0xA7, 0xEE, 0x58, 0x43, 0x44, 0x77, 0x73, 0x0E } };
 const GUID CLSID_CResizerDMO_ = { 0x1ea1ea14, 0x48f4, 0x4054, { 0xad, 0x1a, 0xe8, 0xae, 0xe1, 0x0a, 0xc8, 0x05 } };
+const GUID CLSID_MSAV1Decoder_ = { 0x1487312c, 0x84d2, 0x4d30, { 0xa1, 0xd4, 0x22, 0x4d, 0x85, 0x1f, 0x2c, 0xf8 } };
 const MftInfo builtin_mfts[] = {
     { &CLSID_MSH264DecoderMFT, "Microsoft H264 Video Decoder MFT", &MFT_CATEGORY_VIDEO_DECODER, true, true, h264_in, yuv_out, false, false },
     { &CLSID_MSH265DecoderMFT, "Microsoft H265 Video Decoder MFT", &MFT_CATEGORY_VIDEO_DECODER, true, true, hevc_in, yuv_out, false, false },
@@ -409,6 +413,7 @@ const MftInfo builtin_mfts[] = {
     { &CLSID_CResamplerMediaObject, "Resampler MFT", &MFT_CATEGORY_AUDIO_EFFECT, false, false, pcm_float, pcm_float, true, true },
     { &CLSID_CWMAudioAEC_, "AEC", &MFT_CATEGORY_AUDIO_EFFECT, false, false, aec_types, aec_types, true, true },
     { &CLSID_CResizerDMO_, "Resizer MFT", &MFT_CATEGORY_VIDEO_EFFECT, true, false, resizer_mft_types, resizer_mft_types, true, true },
+    { &CLSID_MSAV1Decoder_, "Microsoft AV1 Video Decoder MFT", &MFT_CATEGORY_VIDEO_DECODER, true, true, av1_in, yuv_out, false, false },
 };
 #ifdef TT_HAVE_FFMPEG
 bool in_list(const GUID *const *l, const GUID &g) { for (; *l; l++) if (tt_guid_eq(**l, g)) return true; return false; }
@@ -503,7 +508,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     std::vector<uint8_t> custom_in_buf_;
     AVCodecContext *dec_ = nullptr;
     AVFrame *frame_ = nullptr;                       /* persistent reusable frame */
+    AVFrame *hw_tmp_ = nullptr;                      /* staging frame for VA-API / Vulkan Video download */
     AVPacket *pkt_ = nullptr;                        /* persistent reusable input packet */
+    tt::ComBoxNode<IMFDXGIDeviceManager_> *d3d_mgr_ = nullptr; /* optional D3D11 device manager (MFT_MESSAGE_SET_D3D_MANAGER) */
+    TtTexturePool *tex_pool_ = nullptr;              /* texture pool when outputting D3D11 samples */
     bool has_pending_ = false;                       /* frame_ holds a decoded frame ready for ProcessOutput */
     IMFSample_ *raw_ = nullptr;                      /* converter/mp3dec: the input sample not yet consumed */
     size_t mp3_pos_ = 0;                             /* byte offset into mp3 raw_ buffer */
@@ -535,7 +543,74 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
 
     size_t fifo_size() const { return fifo_.size() - fifo_head_; }
     AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
+    AVFrame *ensure_hw_tmp() { if (!hw_tmp_ && tt_av_load()) hw_tmp_ = av.av_frame_alloc(); return hw_tmp_; }
     AVPacket *ensure_pkt() { if (!pkt_ && tt_av_load()) pkt_ = av.av_packet_alloc(); return pkt_; }
+    bool is_d3d11_capable() const { return info_->video && info_->decoder; }
+    static UINT dxgi_format_for_subtype(const GUID &sub)
+    {
+        if (tt_guid_eq(sub, MFVideoFormat_NV12)) return DXGI_NV12_;
+        if (tt_guid_eq(sub, MFVideoFormat_ARGB32)) return DXGI_B8G8R8A8_UNORM_;
+        if (tt_guid_eq(sub, MFVideoFormat_RGB32)) return DXGI_B8G8R8X8_UNORM_;
+        if (tt_guid_eq(sub, MFVideoFormat_YUY2)) return DXGI_YUY2_;
+        if (tt_guid_eq(sub, video_sub(32))) return DXGI_R8G8B8A8_UNORM_;
+        return 0;
+    }
+    IMFSample_ *wrap_d3d11_sample(IMFDXGIDeviceManager_ *mgr, IMFSample_ *cpu_sample, const GUID &out_sub, int w, int h, bool tracked)
+    {
+        if (!mgr || !cpu_sample || w <= 0 || h <= 0) return nullptr;
+        UINT fmt = dxgi_format_for_subtype(out_sub);
+        if (!fmt) return nullptr;
+        HANDLE hdev = nullptr;
+        HRESULT hr;
+        { tt::AppCall app; hr = mgr->OpenDeviceHandle(&hdev); }
+        if (hr < 0 || !hdev) return nullptr;
+        void *d3d_dev = nullptr;
+        { tt::AppCall app; hr = mgr->GetVideoService(hdev, IID_ID3D11Device, &d3d_dev); }
+        { tt::AppCall app; mgr->CloseDeviceHandle(hdev); }
+        if (hr < 0 || !d3d_dev) return nullptr;
+        IMFMediaBuffer_ *src_buf = nullptr;
+        if (cpu_sample->ConvertToContiguousBuffer(&src_buf) < 0 || !src_buf) {
+            { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
+            return nullptr;
+        }
+        BYTE *sp = nullptr; DWORD slen = 0;
+        if (src_buf->Lock(&sp, nullptr, &slen) < 0 || !sp) {
+            src_buf->Release();
+            { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
+            return nullptr;
+        }
+        UINT row_bytes = 0, rows = 0;
+        IMFMediaBuffer_ *dxgi_buf = nullptr;
+        if (tt_mf_dxgi_layout(fmt, (UINT)w, (UINT)h, &row_bytes, &rows) && (uint64_t)row_bytes * rows <= slen) {
+            TtTexturePool *pool = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                if (!tex_pool_) tex_pool_ = tt_mf_texture_pool_create();
+                pool = tex_pool_;
+            }
+            if (pool) {
+                UINT bind = is_h264dec() ? D3D11_BIND_DECODER_ : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_);
+                { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, bind, sp, row_bytes, &dxgi_buf); }
+                if (hr < 0 && bind != 0) {
+                    { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, 0, sp, row_bytes, &dxgi_buf); }
+                }
+            }
+        }
+        src_buf->Unlock();
+        src_buf->Release();
+        { tt::AppCall app; tt_d3d::unk(d3d_dev)->Release(); }
+        if (!dxgi_buf) return nullptr;
+        IMFSample_ *out_s = nullptr;
+        hr = tracked ? tt_mf_create_tracked_sample(&out_s) : tt_mf_create_sample(&out_s);
+        if (hr < 0 || !out_s) { dxgi_buf->Release(); return nullptr; }
+        out_s->AddBuffer(dxgi_buf);
+        dxgi_buf->Release();
+        cpu_sample->CopyAllItems(out_s);
+        LONGLONG ts = 0, dur = 0;
+        if (cpu_sample->GetSampleTime(&ts) >= 0) out_s->SetSampleTime(ts);
+        if (cpu_sample->GetSampleDuration(&dur) >= 0) out_s->SetSampleDuration(dur);
+        return out_s;
+    }
     bool compressed() const { return info_->decoder; }
     bool is_mp3dec() const { return tt_guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
     bool is_wmadec() const { return tt_guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
@@ -649,7 +724,13 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             }
             tt_CoTaskMemFree(blob);
         }
+        bool hw_attached = info_->video && tt_av_hw_attach_decoder(c, codec);
         if (av.avcodec_open2(c, codec, nullptr) < 0) {
+            if (hw_attached) {
+                /* Transparent fallback to software decode if HW profile/codec init failed */
+                tt_av_hw_detach_decoder(c);
+                if (av.avcodec_open2(c, codec, nullptr) >= 0) { dec_ = c; return S_OK; }
+            }
             av.avcodec_free_context(&c);
             if (is_wmvdec() && (id == AV_CODEC_ID_WMV3 || id == AV_CODEC_ID_VC1)) {
                 const AVCodec *fb = av.avcodec_find_decoder(AV_CODEC_ID_WMV1);
@@ -1245,6 +1326,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (r == AVERROR_EOF) { av.avcodec_flush_buffers(dec_); draining_ = false; video_next_ts_ = 0; }   /* drained: ready for a new stream */
                 return MF_E_TRANSFORM_NEED_MORE_INPUT;
             }
+            if (f->hw_frames_ctx && !tt_av_hw_download_frame(f, ensure_hw_tmp())) {
+                av.av_frame_unref(f);
+                return E_FAIL;
+            }
             has_pending_ = true;
         }
         if (info_->video) {   /* the stream's size differs from what the input/output type said */
@@ -1394,6 +1479,10 @@ public:
                 attrs_->SetUINT32(MF_SA_D3D11_AWARE_, 1);
                 attrs_->SetUINT32(MFT_DECODER_EXPOSE_OUTPUT_TYPES_IN_NATIVE_ORDER_, 0);
                 tt_mf_create_attributes(&out_stream_attrs_);
+            } else if (info->video && info->decoder) {
+                attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 1);
+                attrs_->SetUINT32(MF_SA_D3D11_AWARE_, 1);
+                tt_mf_create_attributes(&out_stream_attrs_);
             } else if (tt_guid_eq(*info->clsid, CLSID_MSAACDecMFT)) {
                 attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 0);
             }
@@ -1403,8 +1492,11 @@ public:
     {
         close_decoder();
         if (wmv_last_frame_) av.av_frame_free(&wmv_last_frame_);
+        if (hw_tmp_) av.av_frame_free(&hw_tmp_);
         if (frame_) av.av_frame_free(&frame_);
         if (pkt_) av.av_packet_free(&pkt_);
+        if (tex_pool_) tt_mf_texture_pool_release(tex_pool_);
+        if (d3d_mgr_) d3d_mgr_->release();
         if (in_) in_->Release();
         if (out_) out_->Release();
         if (out_ref_) out_ref_->Release();
@@ -1543,7 +1635,7 @@ public:
             return S_OK;
         }
         if (is_h264dec()) {
-            info->dwFlags = 0x7u; /* WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER | FIXED_SAMPLE_SIZE */
+            info->dwFlags = 0x7u | (d3d_mgr_ ? 0x100u /* MFT_OUTPUT_STREAM_PROVIDES_SAMPLES */ : 0u);
             ULONGLONG fs = 0;
             if (geometry_ && geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && (UINT32)(fs >> 32) && (UINT32)fs) {
                 uint64_t sz = (uint64_t)(UINT32)(fs >> 32) * (uint64_t)(UINT32)fs * 2ull;
@@ -1561,7 +1653,7 @@ public:
             return S_OK;
         }
         if (is_videoproc()) {
-            info->dwFlags = 0;
+            info->dwFlags = d3d_mgr_ ? 0x100u /* MFT_OUTPUT_STREAM_PROVIDES_SAMPLES */ : 0u;
             info->cbSize = out_ ? out_sample_size_ : 0;
             return S_OK;
         }
@@ -2397,7 +2489,14 @@ public:
             AVFrame *f = ensure_frame();
             if (!f) return false;
             av.av_frame_unref(f);
-            if (av.avcodec_receive_frame(dec_, f) == 0) { has_pending_ = true; return true; }
+            if (av.avcodec_receive_frame(dec_, f) == 0) {
+                if (f->hw_frames_ctx && !tt_av_hw_download_frame(f, ensure_hw_tmp())) {
+                    av.av_frame_unref(f);
+                    return false;
+                }
+                has_pending_ = true;
+                return true;
+            }
         }
         return false;
     }
@@ -2428,7 +2527,32 @@ public:
     HRESULT WINAPI ProcessEvent(DWORD, IMFMediaEvent_ *) override { return E_NOTIMPL; }
     HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
     {
-        (void)param;
+        if (msg == MFT_MESSAGE_SET_D3D_MANAGER) {
+            if (!is_d3d11_capable()) return param ? E_NOINTERFACE : S_OK;
+            tt::ComBoxNode<IMFDXGIDeviceManager_> *next_mgr = nullptr;
+            if (param) {
+                auto *u = (tt::IUnknown *)param;
+                if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
+                IMFDXGIDeviceManager_ *raw_mgr = nullptr;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = u->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&raw_mgr); }
+                if (qhr < 0 || !raw_mgr) return E_NOINTERFACE;
+                next_mgr = tt::ComBoxNode<IMFDXGIDeviceManager_>::adopt(raw_mgr);
+                if (!next_mgr) return E_OUTOFMEMORY;
+            }
+            tt::ComBoxNode<IMFDXGIDeviceManager_> *old_mgr = nullptr;
+            TtTexturePool *old_pool = nullptr;
+            {
+                tt::ScopedLock l(lock_);
+                old_mgr = d3d_mgr_;
+                d3d_mgr_ = next_mgr;
+                old_pool = tex_pool_;
+                tex_pool_ = nullptr;
+            }
+            if (old_pool) tt_mf_texture_pool_release(old_pool);
+            if (old_mgr) old_mgr->release();
+            return S_OK;
+        }
         tt::ScopedLock l(lock_);
         switch (msg) {
         case MFT_MESSAGE_COMMAND_FLUSH: reset_stream(); return S_OK;
@@ -2442,7 +2566,6 @@ public:
                 swr_flushed_ = false;
             }
             return S_OK;
-        case MFT_MESSAGE_SET_D3D_MANAGER: return param ? E_NOINTERFACE : S_OK;   /* no hardware D3D11 decode/VP */
         default: return S_OK;   /* NOTIFY_BEGIN/END_STREAMING, START/END_OF_STREAM, COMMAND_MARKER... */
         }
     }
@@ -2540,10 +2663,14 @@ public:
         std::vector<tt::IUnknown *> drop;
         HRESULT res = S_OK;
         if (info_->video) {
+            tt::ComBoxNode<IMFDXGIDeviceManager_> *snap_mgr = nullptr;
+            GUID snap_out_sub = {};
             {
                 tt::ScopedLock l(lock_);
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-                if (!dst && is_h264dec()) return E_INVALIDARG;
+                if (!dst && is_h264dec() && !d3d_mgr_) return E_INVALIDARG;
+                if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); }
+                if (out_) out_->GetGUID(MF_MT_SUBTYPE, &snap_out_sub);
             }
             IMFMediaBuffer_ *dst_buf = nullptr;
             IMF2DBuffer_ *dst_2d = nullptr;
@@ -2572,7 +2699,7 @@ public:
                 tt::ScopedLock l(lock_);
                 if (!in_) {
                     hr = MF_E_TRANSFORM_TYPE_NOT_SET;
-                } else if (!dst && is_h264dec()) {
+                } else if (!dst && is_h264dec() && !d3d_mgr_) {
                     hr = E_INVALIDARG;
                 } else {
                     bool override_flip = use_2d_dst, flip_val = false;
@@ -2609,7 +2736,17 @@ public:
                 res = hr;
             } else {
                 if (had_discont) s->SetUINT32(MFSampleExtension_Discontinuity, 1);
-                if (!dst) { bufs[0].pSample = s; res = S_OK; }   /* the transform provides the sample */
+                if (!dst) {
+                    if (snap_mgr) {
+                        IMFSample_ *d3d_s = wrap_d3d11_sample(snap_mgr->ptr, s, snap_out_sub, conv_w, conv_h, is_h264dec());
+                        if (d3d_s) {
+                            drop.push_back(s);
+                            s = d3d_s;
+                        }
+                    }
+                    bufs[0].pSample = s;
+                    res = S_OK;
+                }   /* the transform provides the sample */
                 else if (use_2d_dst) {
                     drop.push_back(s);
                     IMFMediaBuffer_ *src = nullptr;
@@ -2744,6 +2881,7 @@ public:
                     }
                 }
             }
+            if (snap_mgr) snap_mgr->release();
         } else {
             bool own = !dst;
             UINT32 align = 1, rate = 1;
@@ -4122,6 +4260,7 @@ MFT_CLASS(MSFLACDecoder, 11)
 MFT_CLASS(VideoProcessorMFT, 12)
 MFT_CLASS(CColorConvertDMO, 13)
 MFT_CLASS(CResamplerMediaObject, 14)
+MFT_CLASS(MSAV1Decoder, 17)
 
 extern "C" HRESULT tt_mf_create_resizer_dmo(tt::IUnknown *outer, const GUID &iid, void **out)
 {

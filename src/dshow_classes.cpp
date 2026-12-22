@@ -21,7 +21,9 @@
 #include "util/mpeg_audio.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
+#include "util/str_conv.h"
 #include "util/unwind_lock.h"
+#include "util/v4l2_cam.h"
 #include "fingerprint.h"
 #include "com_moniker.h"
 #include "wasapi_com.h"
@@ -2962,6 +2964,18 @@ public:
                                                   { { u"WaveInID", VT_I4, {}, 0 } }))
                     list.push_back(m);
             }
+        } else if (cat == CLSID_VideoInputDeviceCategory) {
+            for (const auto &cam : tt_cam::enumerate()) {
+                std::u16string name_u16 = tt_utf8_to_u16(cam.name);
+                std::u16string sym_u16 = tt_utf8_to_u16(cam.symlink);
+                std::u16string dev_u16 = tt_utf8_to_u16(cam.dev_path);
+                std::vector<PropEntry> extra;
+                extra.push_back({ u"DevicePath", VT_BSTR, sym_u16, 0 });
+                extra.push_back({ u"V4L2Path", VT_BSTR, dev_u16, 0 });
+                if (auto *m = make_filter_moniker(cat, CLSID_VfwCapture, name_u16, std::move(extra)))
+                    list.push_back(m);
+            }
+            collect_reg_sw_instances(cat, list);
         } else if (cat == CLSID_MidiRendererCategory) {
             if (auto *m = make_filter_moniker(cat, CLSID_AudioRender, u"Default MidiOut Device",
                                               { { u"MidiOutId", VT_I4, {}, 0 } }))

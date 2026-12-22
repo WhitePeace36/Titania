@@ -35,3 +35,7 @@ void tt_portal_shortcuts_sync(uint64_t gen, const std::vector<tt_portal_shortcut
 
 /* non-blocking D-Bus idle/sleep inhibition (org.freedesktop.portal.Inhibit / org.freedesktop.ScreenSaver) */
 void tt_portal_idle_inhibit(bool display, bool system);
+
+/* xdg-desktop-portal ScreenCast session (returns TT_PORTAL_UNAVAILABLE in 0ms when headless/no D-Bus) */
+int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *height, std::string *session_path);
+void tt_portal_screencast_close(const std::string &session_path);

@@ -19,6 +19,7 @@ extern "C" {
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
 #include <libavutil/audio_fifo.h>
+#include <libavutil/hwcontext.h>
 }
 #include <vector>
 
@@ -39,14 +40,31 @@ extern "C" {
     X(avc, avcodec_parameters_from_context) X(avc, av_packet_rescale_ts) \
     X(avu, av_frame_get_buffer) X(avu, av_opt_set) X(avu, av_rescale_q) X(avu, av_audio_fifo_alloc) X(avu, av_audio_fifo_write) \
     X(avu, av_audio_fifo_read) X(avu, av_audio_fifo_size) X(avu, av_audio_fifo_free) X(avu, av_samples_set_silence)
+
+#define TT_AV_HW_FUNCS(X) \
+    X(avu, av_hwdevice_ctx_create) X(avu, av_hwframe_transfer_data) X(avu, av_hwframe_ctx_alloc) \
+    X(avu, av_hwframe_ctx_init) X(avu, av_hwframe_get_buffer) X(avu, av_buffer_ref) X(avu, av_buffer_unref) \
+    X(avc, avcodec_get_hw_config)
 struct TtAv {
 #define TT_AV_DECL(lib, fn) decltype(&::fn) fn;
     TT_AV_FUNCS(TT_AV_DECL)
+    TT_AV_HW_FUNCS(TT_AV_DECL)
 #undef TT_AV_DECL
     bool ok;
+    bool hw_ok;
 };
 extern TtAv av;
 bool tt_av_load(void);   /* false: FFmpeg is missing */
+
+/* Opt-in / auto-probed VA-API & Vulkan Video hardware acceleration with transparent SW fallback.
+ * Never opens or blocks when /dev/dri/renderD* is absent (e.g. headless bwrap) or TITANIA_HWVIDEO=0. */
+AVBufferRef *tt_av_hw_device(AVHWDeviceType *type_out = nullptr);
+bool tt_av_hw_attach_decoder(AVCodecContext *c, const AVCodec *codec);
+void tt_av_hw_detach_decoder(AVCodecContext *c);
+bool tt_av_hw_download_frame(AVFrame *hw_or_sw, AVFrame *sw_tmp);
+const AVCodec *tt_av_hw_find_encoder(AVCodecID id, bool *is_vaapi);
+bool tt_av_hw_init_vaapi_encoder(AVCodecContext *c, int w, int h);
+bool tt_av_hw_upload_frame(AVCodecContext *c, AVFrame *sw_nv12, AVFrame *hw_out);
 
 /* opens a container from a URL/path or an IMFByteStream (custom I/O) and reads the stream info:
  * S_OK, 0x80070002 (file not found) or MF_E_UNSUPPORTED_BYTESTREAM_TYPE */

@@ -17,6 +17,8 @@
  * namespace) to avoid GCC IPA devirtualization hazards on guest-visible COM objects.
  */
 #include "mf.h"
+#include "mf_ffmpeg.h"
+#include "mf_d3d.h"
 #include "util/guest_probe.h"
 #include "mf_attr.h"
 #include "com_server.h"
@@ -675,6 +677,148 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     MtBox *in_type_ = nullptr;
     MtBox *out_type_ = nullptr;
     IMFSample_ *pending_sample_ = nullptr;
+    IMFDXGIDeviceManager_ *d3d_mgr_ = nullptr;
+#ifdef TT_HAVE_FFMPEG
+    AVCodecContext *enc_ = nullptr;
+    SwsContext *sws_ = nullptr;
+    AVFrame *sw_frame_ = nullptr;
+    AVFrame *hw_frame_ = nullptr;
+    AVPacket *enc_pkt_ = nullptr;
+    int enc_w_ = 0, enc_h_ = 0, enc_in_fmt_ = -1;
+    bool enc_vaapi_ = false;
+    int64_t enc_pts_ = 0;
+    std::vector<std::vector<BYTE>> encoded_q_;
+    std::vector<std::pair<int64_t, int64_t>> encoded_ts_;
+
+    void close_encoder_locked()
+    {
+        if (sws_) { av.sws_freeContext(sws_); sws_ = nullptr; }
+        if (enc_) { av.avcodec_free_context(&enc_); }
+        if (sw_frame_) { av.av_frame_free(&sw_frame_); }
+        if (hw_frame_) { av.av_frame_free(&hw_frame_); }
+        if (enc_pkt_) { av.av_packet_free(&enc_pkt_); }
+        enc_w_ = enc_h_ = 0;
+        enc_in_fmt_ = -1;
+        enc_vaapi_ = false;
+        enc_pts_ = 0;
+        encoded_q_.clear();
+        encoded_ts_.clear();
+    }
+
+    bool ensure_encoder_locked(int w, int h, int fps_n, int fps_d, int bitrate)
+    {
+        if (enc_ && enc_w_ == w && enc_h_ == h) return true;
+        close_encoder_locked();
+        if (!tt_av_load()) return false;
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { w = 320; h = 240; }
+        w &= ~1; h &= ~1;
+        if (w < 16) w = 16;
+        if (h < 16) h = 16;
+        if (fps_n <= 0 || fps_d <= 0) { fps_n = 30; fps_d = 1; }
+        if (bitrate <= 0) bitrate = 1000000;
+
+        bool vaapi = false;
+        const AVCodec *codec = tt_av_hw_find_encoder(AV_CODEC_ID_H264, &vaapi);
+        if (!codec) {
+            static const char *const sw_names[] = { "libx264", "libopenh264", nullptr };
+            for (const char *const *p = sw_names; *p && !codec; p++)
+                codec = av.avcodec_find_encoder_by_name(*p);
+            if (!codec) codec = av.avcodec_find_encoder(AV_CODEC_ID_H264);
+        }
+        if (!codec) return false;
+
+        auto open_ctx = [&](const AVCodec *c_codec, bool use_vaapi) -> AVCodecContext * {
+            AVCodecContext *c = av.avcodec_alloc_context3(c_codec);
+            if (!c) return nullptr;
+            c->width = w;
+            c->height = h;
+            c->time_base = AVRational{ fps_d, fps_n };
+            c->framerate = AVRational{ fps_n, fps_d };
+            c->bit_rate = bitrate;
+            c->gop_size = 30;
+            c->max_b_frames = 0;
+            if (use_vaapi) {
+                if (!tt_av_hw_init_vaapi_encoder(c, w, h)) { av.avcodec_free_context(&c); return nullptr; }
+            } else {
+                c->pix_fmt = AV_PIX_FMT_YUV420P;
+                av.av_opt_set(c->priv_data, "preset", "ultrafast", 0);
+                av.av_opt_set(c->priv_data, "tune", "zerolatency", 0);
+            }
+            if (av.avcodec_open2(c, c_codec, nullptr) < 0) { av.avcodec_free_context(&c); return nullptr; }
+            return c;
+        };
+
+        AVCodecContext *c = open_ctx(codec, vaapi);
+        if (!c && vaapi) {
+            vaapi = false;
+            const AVCodec *sw = av.avcodec_find_encoder_by_name("libx264");
+            if (!sw) sw = av.avcodec_find_encoder_by_name("libopenh264");
+            if (!sw) sw = av.avcodec_find_encoder(AV_CODEC_ID_H264);
+            if (sw) c = open_ctx(sw, false);
+        }
+        if (!c) return false;
+
+        enc_ = c;
+        enc_w_ = w;
+        enc_h_ = h;
+        enc_vaapi_ = vaapi;
+        sw_frame_ = av.av_frame_alloc();
+        enc_pkt_ = av.av_packet_alloc();
+        if (vaapi) hw_frame_ = av.av_frame_alloc();
+        if (!sw_frame_ || !enc_pkt_ || (vaapi && !hw_frame_)) { close_encoder_locked(); return false; }
+        sw_frame_->format = vaapi ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        sw_frame_->width = w;
+        sw_frame_->height = h;
+        if (av.av_frame_get_buffer(sw_frame_, 32) < 0) { close_encoder_locked(); return false; }
+        return true;
+    }
+
+    static AVPixelFormat in_pix_fmt(const GUID &sub, bool *swap_uv)
+    {
+        if (swap_uv) *swap_uv = false;
+        if (sub == MFVideoFormat_NV12) return AV_PIX_FMT_NV12;
+        if (sub == MFVideoFormat_IYUV || sub == MFVideoFormat_I420) return AV_PIX_FMT_YUV420P;
+        if (sub == MFVideoFormat_YV12) { if (swap_uv) *swap_uv = true; return AV_PIX_FMT_YUV420P; }
+        if (sub == MFVideoFormat_YUY2) return AV_PIX_FMT_YUYV422;
+        return AV_PIX_FMT_NONE;
+    }
+
+    bool encode_sample_locked(const BYTE *src, DWORD slen, const GUID &in_sub, int w, int h, int fps_n, int fps_d, int br, LONGLONG ts, LONGLONG dur)
+    {
+        if (!ensure_encoder_locked(w, h, fps_n, fps_d, br)) return false;
+        bool swap_uv = false;
+        AVPixelFormat sfmt = in_pix_fmt(in_sub, &swap_uv);
+        if (sfmt == AV_PIX_FMT_NONE) return false;
+        int need = av.av_image_get_buffer_size(sfmt, enc_w_, enc_h_, 1);
+        if (need <= 0 || slen < (DWORD)need) return false;
+        uint8_t *splanes[4] = {}; int slines[4] = {};
+        if (av.av_image_fill_arrays(splanes, slines, src, sfmt, enc_w_, enc_h_, 1) < 0) return false;
+        if (swap_uv) { uint8_t *tmp = splanes[1]; splanes[1] = splanes[2]; splanes[2] = tmp; }
+        AVPixelFormat dfmt = enc_vaapi_ ? AV_PIX_FMT_NV12 : AV_PIX_FMT_YUV420P;
+        if (!sws_ || enc_in_fmt_ != (int)sfmt) {
+            if (sws_) av.sws_freeContext(sws_);
+            sws_ = av.sws_getContext(enc_w_, enc_h_, sfmt, enc_w_, enc_h_, dfmt, SWS_BILINEAR, nullptr, nullptr, nullptr);
+            enc_in_fmt_ = (int)sfmt;
+        }
+        if (!sws_) return false;
+        av.sws_scale(sws_, splanes, slines, 0, enc_h_, sw_frame_->data, sw_frame_->linesize);
+        sw_frame_->pts = enc_pts_++;
+        AVFrame *send_f = sw_frame_;
+        if (enc_vaapi_) {
+            if (!tt_av_hw_upload_frame(enc_, sw_frame_, hw_frame_)) return false;
+            send_f = hw_frame_;
+        }
+        if (av.avcodec_send_frame(enc_, send_f) < 0) return false;
+        while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
+            if (enc_pkt_->data && enc_pkt_->size > 0) {
+                encoded_q_.emplace_back(enc_pkt_->data, enc_pkt_->data + enc_pkt_->size);
+                encoded_ts_.emplace_back(ts, dur);
+            }
+            av.av_packet_unref(enc_pkt_);
+        }
+        return !encoded_q_.empty();
+    }
+#endif
 
     static bool is_supported_in_subtype(const GUID &sub)
     {
@@ -700,9 +844,20 @@ public:
         tt_mf_create_attributes(&attrs_);
         tt_mf_create_attributes(&in_stream_attrs_);
         tt_mf_create_attributes(&out_stream_attrs_);
+        if (attrs_) {
+            static constexpr GUID MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_ = { 0x53476a11, 0x3f13, 0x49fb, { 0xac, 0x42, 0xee, 0x27, 0x33, 0xc9, 0x67, 0x41 } };
+            static constexpr GUID MF_SA_D3D11_AWARE_ = { 0x206b4fc8, 0xfcf9, 0x4c51, { 0xaf, 0xe3, 0x97, 0x64, 0x36, 0x9e, 0x33, 0xa0 } };
+            attrs_->SetGUID(MFT_TRANSFORM_CLSID_Attribute, CLSID_CMSH264EncoderMFT);
+            attrs_->SetUINT32(MFT_SUPPORT_DYNAMIC_FORMAT_CHANGE_, 1);
+            attrs_->SetUINT32(MF_SA_D3D11_AWARE_, 1);
+        }
     }
     ~H264EncoderMFT()
     {
+#ifdef TT_HAVE_FFMPEG
+        close_encoder_locked();
+#endif
+        if (d3d_mgr_) { tt::AppCall app; d3d_mgr_->Release(); }
         if (pending_sample_) pending_sample_->Release();
         if (in_type_) in_type_->unpin();
         if (out_type_) out_type_->unpin();
@@ -942,7 +1097,11 @@ public:
         if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (!in_type_ || !out_type_) return MF_E_TRANSFORM_TYPE_NOT_SET;
-        *flags = pending_sample_ ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
+        *flags = (pending_sample_
+#ifdef TT_HAVE_FFMPEG
+                  || !encoded_q_.empty()
+#endif
+                  ) ? 1u /* MFT_OUTPUT_STATUS_SAMPLE_READY */ : 0;
         return S_OK;
     }
 
@@ -960,16 +1119,49 @@ public:
         return E_NOTIMPL;
     }
 
-    HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR) override
+    HRESULT WINAPI ProcessMessage(DWORD msg, ULONG_PTR param) override
     {
+        if (msg == 2 /* MFT_MESSAGE_SET_D3D_MANAGER */) {
+            IMFDXGIDeviceManager_ *next_mgr = nullptr;
+            if (param) {
+                auto *u = (tt::IUnknown *)param;
+                if (!tt_probe_com_iface(u, 3, true)) return E_NOINTERFACE;
+                HRESULT qhr;
+                { tt::AppCall app; qhr = u->QueryInterface(IID_IMFDXGIDeviceManager, (void **)&next_mgr); }
+                if (qhr < 0 || !next_mgr) return E_NOINTERFACE;
+            }
+            IMFDXGIDeviceManager_ *old_mgr = nullptr;
+            { tt::ScopedLock l(lock_); old_mgr = d3d_mgr_; d3d_mgr_ = next_mgr; }
+            if (old_mgr) { tt::AppCall app; old_mgr->Release(); }
+            return S_OK;
+        }
         if (msg == 0 /* MFT_MESSAGE_COMMAND_FLUSH */) {
             IMFSample_ *drop = nullptr;
             {
                 tt::ScopedLock l(lock_);
                 drop = pending_sample_;
                 pending_sample_ = nullptr;
+#ifdef TT_HAVE_FFMPEG
+                close_encoder_locked();
+#endif
             }
             if (drop) drop->Release();
+            return S_OK;
+        }
+        if (msg == 1 /* MFT_MESSAGE_COMMAND_DRAIN */) {
+#ifdef TT_HAVE_FFMPEG
+            tt::ScopedLock l(lock_);
+            if (enc_ && enc_pkt_) {
+                av.avcodec_send_frame(enc_, nullptr);
+                while (av.avcodec_receive_packet(enc_, enc_pkt_) == 0) {
+                    if (enc_pkt_->data && enc_pkt_->size > 0) {
+                        encoded_q_.emplace_back(enc_pkt_->data, enc_pkt_->data + enc_pkt_->size);
+                        encoded_ts_.emplace_back(0, 0);
+                    }
+                    av.av_packet_unref(enc_pkt_);
+                }
+            }
+#endif
             return S_OK;
         }
         return S_OK;
@@ -1028,38 +1220,103 @@ public:
         }
 
         IMFSample_ *in_sample = nullptr;
+        MtBox *in_box = nullptr, *out_box = nullptr;
+        std::vector<BYTE> payload;
+        LONGLONG out_ts = 0, out_dur = 0;
+        bool has_ts = false, has_dur = false;
         HRESULT lock_hr = S_OK;
         {
             tt::ScopedLock l(lock_);
             if (!in_type_ || !out_type_) {
                 lock_hr = MF_E_TRANSFORM_TYPE_NOT_SET;
             } else {
-                in_sample = pending_sample_;
-                pending_sample_ = nullptr;
+#ifdef TT_HAVE_FFMPEG
+                if (!encoded_q_.empty()) {
+                    payload = std::move(encoded_q_.front());
+                    out_ts = encoded_ts_.front().first;
+                    out_dur = encoded_ts_.front().second;
+                    has_ts = true; has_dur = true;
+                    encoded_q_.erase(encoded_q_.begin());
+                    encoded_ts_.erase(encoded_ts_.begin());
+                } else
+#endif
+                {
+                    in_sample = pending_sample_;
+                    pending_sample_ = nullptr;
+                    if (in_sample) {
+                        in_box = in_type_; in_box->pin();
+                        out_box = out_type_; out_box->pin();
+                    }
+                }
             }
         }
         if (lock_hr < 0) {
             if (caller_buf) caller_buf->Release();
             return lock_hr;
         }
-        if (!in_sample) {
+        if (!in_sample && payload.empty()) {
             if (caller_buf) caller_buf->Release();
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        }
+        if (in_sample) {
+            has_ts = (in_sample->GetSampleTime(&out_ts) >= 0);
+            has_dur = (in_sample->GetSampleDuration(&out_dur) >= 0);
+#ifdef TT_HAVE_FFMPEG
+            GUID in_sub{};
+            ULONGLONG fs = 0, fr = 0;
+            UINT32 br = 1000000;
+            int w = 0, h = 0, fps_n = 30, fps_d = 1;
+            if (in_box && in_box->p) {
+                in_box->p->GetGUID(MF_MT_SUBTYPE, &in_sub);
+                if (in_box->p->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
+                if (in_box->p->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (UINT)fr) { fps_n = (int)(fr >> 32); fps_d = (int)(UINT)fr; }
+            }
+            if (out_box && out_box->p) {
+                if (!w && out_box->p->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { w = (int)(fs >> 32); h = (int)(UINT)fs; }
+                out_box->p->GetUINT32(MF_MT_AVG_BITRATE, &br);
+            }
+            IMFMediaBuffer_ *ib = nullptr;
+            if (w > 0 && h > 0 && in_sample->ConvertToContiguousBuffer(&ib) >= 0 && ib) {
+                BYTE *sp = nullptr; DWORD slen = 0;
+                if (ib->Lock(&sp, nullptr, &slen) >= 0 && sp) {
+                    tt::ScopedLock l(lock_);
+                    if (encode_sample_locked(sp, slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
+                        payload = std::move(encoded_q_.front());
+                        encoded_q_.erase(encoded_q_.begin());
+                        encoded_ts_.erase(encoded_ts_.begin());
+                    }
+                    ib->Unlock();
+                }
+                ib->Release();
+            }
+#endif
+            if (in_box) in_box->unpin();
+            if (out_box) out_box->unpin();
+            in_sample->Release();
+            in_sample = nullptr;
+        }
+        if (payload.empty()) payload.assign(aud_nal, aud_nal + sizeof(aud_nal));
+        if (caller_buf) {
+            DWORD max_len = 0;
+            HRESULT bhr = caller_buf->GetMaxLength(&max_len);
+            if (bhr < 0 || max_len < payload.size()) {
+                caller_buf->Release();
+                return bhr < 0 ? bhr : MF_E_BUFFERTOOSMALL;
+            }
         }
 
         bool created = false;
         if (!out_sample) {
             HRESULT hr = tt_mf_create_sample(&out_sample);
-            if (hr < 0 || !out_sample) { in_sample->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
+            if (hr < 0 || !out_sample) { if (caller_buf) caller_buf->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
             created = true;
         }
 
         IMFMediaBuffer_ *buf = caller_buf;
         bool added_buf = false;
         if (!buf) {
-            HRESULT hr = tt_mf_create_memory_buffer(sizeof(aud_nal), &buf);
+            HRESULT hr = tt_mf_create_memory_buffer((DWORD)payload.size(), &buf);
             if (hr < 0 || !buf) {
-                in_sample->Release();
                 if (created) out_sample->Release();
                 return hr < 0 ? hr : E_OUTOFMEMORY;
             }
@@ -1068,21 +1325,18 @@ public:
         BYTE *dst = nullptr;
         HRESULT hr = buf->Lock(&dst, nullptr, nullptr);
         if (hr >= 0 && dst) {
-            memcpy(dst, aud_nal, sizeof(aud_nal));
+            memcpy(dst, payload.data(), payload.size());
             buf->Unlock();
-            hr = buf->SetCurrentLength(sizeof(aud_nal));
+            hr = buf->SetCurrentLength((DWORD)payload.size());
         }
         if (hr >= 0 && added_buf) hr = out_sample->AddBuffer(buf);
         buf->Release();
         if (hr < 0) {
-            in_sample->Release();
             if (created) out_sample->Release();
             return hr;
         }
-        LONGLONG ts = 0, dur = 0;
-        if (in_sample->GetSampleTime(&ts) >= 0) out_sample->SetSampleTime(ts);
-        if (in_sample->GetSampleDuration(&dur) >= 0) out_sample->SetSampleDuration(dur);
-        in_sample->Release();
+        if (has_ts) out_sample->SetSampleTime(out_ts);
+        if (has_dur) out_sample->SetSampleDuration(out_dur);
         bufs[0].dwStatus = 0;
         bufs[0].pEvents = nullptr;
         if (created) bufs[0].pSample = out_sample;

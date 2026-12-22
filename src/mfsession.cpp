@@ -27,6 +27,8 @@
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
+#include "util/str_conv.h"
+#include "util/v4l2_cam.h"
 #include <algorithm>
 #include <deque>
 #include <new>
@@ -4872,6 +4874,9 @@ using IMMDeviceCollection_mf = tt_wasapi::IMMDeviceCollection;
 using IMMDeviceEnumerator_mf = tt_wasapi::IMMDeviceEnumerator;
 constexpr const GUID &CLSID_MMDeviceEnumerator_mf = tt_wasapi::CLSID_MMDeviceEnumerator;
 constexpr const GUID &IID_IMMDeviceEnumerator_mf = tt_wasapi::IID_IMMDeviceEnumerator;
+}   /* namespace */
+static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSource_ **source);
+namespace tt_mf_cam {
 TT_GUID(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, 0x60D0E559, 0x52F8, 0x4FA2, 0xBB, 0xCE, 0xAC, 0xDB, 0x34, 0xA8, 0xEC, 0x01);
 TT_GUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, 0xC60AC5FE, 0x252A, 0x478F, 0xA0, 0xEF, 0xBC, 0x8F, 0xA5, 0xF7, 0xCA, 0xD3);
 TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_GUID, 0x14DD9A1C, 0x7CFF, 0x41BE, 0xB1, 0xB9, 0xBA, 0x1A, 0xC6, 0xEC, 0xB5, 0x71);
@@ -4879,33 +4884,438 @@ TT_GUID(MF_DEVSOURCE_ATTR_VIDCAP_GUID, 0x8AC3587A, 0x4AE7, 0x42D8, 0x99, 0xE0, 0
 TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_ENDPOINT_ID, 0x30DA9258, 0xFEB9, 0x47A7, 0xA4, 0x53, 0x76, 0x3A, 0x7A, 0x8E, 0x1C, 0x5F);
 TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_ROLE, 0xBC9D118E, 0x8C67, 0x4A18, 0x85, 0xD4, 0x12, 0xD3, 0x00, 0x40, 0x05, 0x52);
 TT_GUID(MF_DEVSOURCE_ATTR_AUDCAP_SYMLINK, 0x98D24B5E, 0x5930, 0x4614, 0xB5, 0xA1, 0xF6, 0x00, 0xF9, 0x35, 0x5A, 0x78);
+TT_GUID(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK, 0x58F0AAD8, 0x22BF, 0x4F8A, 0xBB, 0x3D, 0xD2, 0xC4, 0x97, 0x8C, 0x6E, 0x2F);
+TT_GUID(MF_DEVSOURCE_ATTR_VIDCAP_MAX_BUFFERS, 0x7DD9B730, 0x4F2D, 0x41D5, 0x8F, 0x95, 0x0C, 0xC9, 0xA9, 0x12, 0xBA, 0x26);
+TT_GUID(MFSampleExtension_Token_cam, 0x8294DA66, 0xF328, 0x4805, 0xB5, 0x51, 0x00, 0xDE, 0xB4, 0xC5, 0x7A, 0x61);
+
+static HRESULT create_vidcap_media_source(const tt_cam::CamDevice &dev, IMFMediaSource_ **out);
+
+class WebcamMediaStream;
+class WebcamMediaSource final : public tt::Com<WebcamMediaSource, IMFMediaSource_> {
+    friend class WebcamMediaStream;
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    tt_cam::CamDevice dev_;
+    tt_cam::CamStream stream_;
+    IMFMediaEventQueue_ *eq_ = nullptr;
+    IMFPresentationDescriptor_ *pd_ = nullptr;
+    IMFStreamDescriptor_ *sd_ = nullptr;
+    WebcamMediaStream *media_stream_ = nullptr;
+    bool shutdown_ = false;
+    bool started_ = false;
+    bool stream_announced_ = false;
+    uint32_t cur_w_ = 320, cur_h_ = 240, cur_fmt_ = tt_cam::FMT_NV12;
+    uint32_t fps_num_ = 30, fps_den_ = 1;
+
+    static GUID mf_sub_of(uint32_t fmt)
+    {
+        switch (fmt) {
+        case tt_cam::FMT_NV12:  return MFVideoFormat_NV12;
+        case tt_cam::FMT_YUY2:  return MFVideoFormat_YUY2;
+        case tt_cam::FMT_RGB32: return MFVideoFormat_RGB32;
+        case tt_cam::FMT_RGB24: return MFVideoFormat_RGB24;
+        default: return MFVideoFormat_NV12;
+        }
+    }
+    static uint32_t cam_fmt_of(const GUID &sub)
+    {
+        if (guid_eq(sub, MFVideoFormat_NV12)) return tt_cam::FMT_NV12;
+        if (guid_eq(sub, MFVideoFormat_YUY2)) return tt_cam::FMT_YUY2;
+        if (guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32)) return tt_cam::FMT_RGB32;
+        if (guid_eq(sub, MFVideoFormat_RGB24)) return tt_cam::FMT_RGB24;
+        return tt_cam::FMT_NV12;
+    }
+    static IMFMediaType_ *make_cam_mt(uint32_t fmt, uint32_t w, uint32_t h, uint32_t fps_n, uint32_t fps_d)
+    {
+        IMFMediaType_ *mt = nullptr;
+        if (tt_mf_create_media_type(&mt) < 0 || !mt) return nullptr;
+        mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        mt->SetGUID(MF_MT_SUBTYPE, mf_sub_of(fmt));
+        mt->SetUINT64(MF_MT_FRAME_SIZE, ((ULONGLONG)w << 32) | h);
+        mt->SetUINT64(MF_MT_FRAME_RATE, ((ULONGLONG)(fps_n ? fps_n : 30) << 32) | (fps_d ? fps_d : 1));
+        mt->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, ((ULONGLONG)1 << 32) | 1);
+        mt->SetUINT32(MF_MT_INTERLACE_MODE, 2 /* MFVideoInterlace_Progressive */);
+        mt->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+        size_t sz = tt_cam::output_frame_bytes(fmt, w, h);
+        mt->SetUINT32(MF_MT_SAMPLE_SIZE, (UINT32)sz);
+        UINT32 stride = fmt == tt_cam::FMT_NV12 ? w : fmt == tt_cam::FMT_YUY2 ? w * 2 : fmt == tt_cam::FMT_RGB24 ? w * 3 : w * 4;
+        mt->SetUINT32(MF_MT_DEFAULT_STRIDE, stride);
+        return mt;
+    }
+
+public:
+    explicit WebcamMediaSource(const tt_cam::CamDevice &d) : dev_(d) {}
+    ~WebcamMediaSource();
+    HRESULT init();
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IMFMediaSource, &IID_IMFMediaEventGenerator });
+    }
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return eq_ ? eq_->GetEvent(flags, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return eq_ ? eq_->BeginGetEvent(cb, st) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return eq_ ? eq_->EndGetEvent(res, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI QueueEvent(DWORD type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override
+    { return eq_ ? eq_->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN; }
+
+    HRESULT WINAPI GetCharacteristics(DWORD *caps) override
+    {
+        if (!tt_probe_write_obj(caps)) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        *caps = 0x1u /* MFMEDIASOURCE_IS_LIVE */;
+        return S_OK;
+    }
+    HRESULT WINAPI CreatePresentationDescriptor(IMFPresentationDescriptor_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        return pd_ ? pd_->Clone(out) : E_UNEXPECTED_;
+    }
+    HRESULT WINAPI Start(IMFPresentationDescriptor_ *pd, const GUID *fmt, const PROPVARIANT *pos) override;
+    HRESULT WINAPI Stop() override;
+    HRESULT WINAPI Pause() override;
+    HRESULT WINAPI Shutdown() override;
+};
+
+class WebcamMediaStream final : public tt::Com<WebcamMediaStream, IMFMediaStream_> {
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    WebcamMediaSource *src_;
+    IMFMediaEventQueue_ *eq_ = nullptr;
+    bool shutdown_ = false;
+public:
+    explicit WebcamMediaStream(WebcamMediaSource *s) : src_(s) { src_->AddRef(); }
+    void grab() { tt::Com<WebcamMediaStream, IMFMediaStream_>::AddRef(); }
+    ~WebcamMediaStream()
+    {
+        if (eq_) eq_->Release();
+        if (src_) src_->Release();
+        pthread_mutex_destroy(&lock_);
+    }
+    HRESULT init() { return tt_mf_create_event_queue(&eq_); }
+    void queue_state(DWORD ev)
+    {
+        PROPVARIANT pv = {};
+        if (eq_) eq_->QueueEventParamVar(ev, GUID_NULL_, S_OK, &pv);
+    }
+    void mark_shutdown()
+    {
+        tt::ScopedLock l(lock_);
+        shutdown_ = true;
+        if (eq_) eq_->Shutdown();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IMFMediaStream, &IID_IMFMediaEventGenerator });
+    }
+    HRESULT WINAPI GetEvent(DWORD flags, IMFMediaEvent_ **ev) override { return eq_ ? eq_->GetEvent(flags, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI BeginGetEvent(IMFAsyncCallback_ *cb, tt::IUnknown *st) override { return eq_ ? eq_->BeginGetEvent(cb, st) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI EndGetEvent(IMFAsyncResult_ *res, IMFMediaEvent_ **ev) override { return eq_ ? eq_->EndGetEvent(res, ev) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI QueueEvent(DWORD type, const GUID &ext, HRESULT status, const PROPVARIANT *v) override
+    { return eq_ ? eq_->QueueEventParamVar(type, ext, status, v) : MF_E_SHUTDOWN; }
+    HRESULT WINAPI GetMediaSource(IMFMediaSource_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        WebcamMediaSource *s = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_ || !src_) return MF_E_SHUTDOWN;
+            s = src_;
+        }
+        s->AddRef();
+        *out = s;
+        return S_OK;
+    }
+    HRESULT WINAPI GetStreamDescriptor(IMFStreamDescriptor_ **out) override
+    {
+        if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+        IMFStreamDescriptor_ *sd = nullptr;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_ || !src_ || !src_->sd_) return MF_E_SHUTDOWN;
+            sd = src_->sd_;
+        }
+        sd->AddRef();
+        *out = sd;
+        return S_OK;
+    }
+    HRESULT WINAPI RequestSample(tt::IUnknown *token) override
+    {
+        if (token && !tt_probe_com_iface(token, 3, true)) return E_INVALIDARG;
+        std::vector<uint8_t> pixels;
+        uint64_t ts_100ns = 0;
+        uint32_t fps_n = 30, fps_d = 1;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_ || !src_) return MF_E_SHUTDOWN;
+        }
+        {
+            tt::ScopedLock l(src_->lock_);
+            if (src_->shutdown_) return MF_E_SHUTDOWN;
+            if (!src_->started_ || !src_->stream_.is_open()) return MF_E_INVALIDREQUEST;
+            fps_n = src_->fps_num_;
+            fps_d = src_->fps_den_;
+            if (!src_->stream_.grab_frame(pixels, 250, &ts_100ns)) return E_FAIL;
+        }
+        IMFMediaBuffer_ *buf = nullptr;
+        HRESULT hr = tt_mf_create_memory_buffer((DWORD)pixels.size(), &buf);
+        if (hr < 0 || !buf) return hr < 0 ? hr : E_OUTOFMEMORY;
+        BYTE *dst = nullptr;
+        if (buf->Lock(&dst, nullptr, nullptr) >= 0 && dst) {
+            memcpy(dst, pixels.data(), pixels.size());
+            buf->Unlock();
+            buf->SetCurrentLength((DWORD)pixels.size());
+        } else {
+            buf->Release();
+            return E_FAIL;
+        }
+        IMFSample_ *smp = nullptr;
+        hr = tt_mf_create_sample(&smp);
+        if (hr < 0 || !smp) { buf->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
+        smp->AddBuffer(buf);
+        buf->Release();
+        smp->SetSampleTime((LONGLONG)ts_100ns);
+        LONGLONG dur = (LONGLONG)((10000000ull * (uint64_t)(fps_d ? fps_d : 1)) / (uint64_t)(fps_n ? fps_n : 30));
+        smp->SetSampleDuration(dur);
+        smp->SetUINT32(MFSampleExtension_CleanPoint, 1);
+        if (token) smp->SetUnknown(MFSampleExtension_Token_cam, token);
+        hr = eq_ ? eq_->QueueEventParamUnk(MEMediaSample, GUID_NULL_, S_OK, smp) : MF_E_SHUTDOWN;
+        smp->Release();
+        return hr;
+    }
+};
+
+WebcamMediaSource::~WebcamMediaSource()
+{
+    stream_.close();
+    if (media_stream_) media_stream_->Release();
+    if (pd_) pd_->Release();
+    if (sd_) sd_->Release();
+    if (eq_) eq_->Release();
+    pthread_mutex_destroy(&lock_);
+}
+
+HRESULT WebcamMediaSource::init()
+{
+    HRESULT hr = tt_mf_create_event_queue(&eq_);
+    if (hr < 0) return hr;
+    uint32_t w = 320, h = 240, fn = 30, fd = 1;
+    if (!dev_.formats.empty()) {
+        w = dev_.formats[0].width;
+        h = dev_.formats[0].height;
+        fn = dev_.formats[0].fps_num;
+        fd = dev_.formats[0].fps_den;
+    }
+    cur_w_ = w; cur_h_ = h; fps_num_ = fn; fps_den_ = fd; cur_fmt_ = tt_cam::FMT_NV12;
+    IMFMediaType_ *mts[3] = {
+        make_cam_mt(tt_cam::FMT_NV12, w, h, fn, fd),
+        make_cam_mt(tt_cam::FMT_YUY2, w, h, fn, fd),
+        make_cam_mt(tt_cam::FMT_RGB32, w, h, fn, fd),
+    };
+    DWORD nmt = 0;
+    IMFMediaType_ *valid[3] = {};
+    for (auto *m : mts) if (m) valid[nmt++] = m;
+    if (!nmt) return E_OUTOFMEMORY;
+    hr = tt_mf_create_stream_descriptor(0, nmt, valid, &sd_);
+    if (hr >= 0 && sd_) {
+        IMFMediaTypeHandler_ *th = nullptr;
+        if (sd_->GetMediaTypeHandler(&th) >= 0 && th) {
+            th->SetCurrentMediaType(valid[0]);
+            th->Release();
+        }
+        hr = tt_mf_create_presentation_descriptor(1, &sd_, &pd_);
+        if (hr >= 0 && pd_) pd_->SelectStream(0);
+    }
+    for (DWORD i = 0; i < nmt; i++) valid[i]->Release();
+    return hr;
+}
+
+HRESULT WINAPI WebcamMediaSource::Start(IMFPresentationDescriptor_ *pd, const GUID *fmt, const PROPVARIANT *pos)
+{
+    (void)fmt; (void)pos;
+    if (!pd || !tt_probe_com_iface(pd, 3, true)) return E_INVALIDARG;
+    /* Read current media type off-lock (sd_ is immutable once initialized) */
+    uint32_t want_fmt = cur_fmt_, want_w = cur_w_, want_h = cur_h_;
+    if (sd_) {
+        IMFMediaTypeHandler_ *th = nullptr;
+        if (sd_->GetMediaTypeHandler(&th) >= 0 && th) {
+            IMFMediaType_ *cmt = nullptr;
+            if (th->GetCurrentMediaType(&cmt) >= 0 && cmt) {
+                GUID sub = {};
+                if (cmt->GetGUID(MF_MT_SUBTYPE, &sub) >= 0) want_fmt = cam_fmt_of(sub);
+                ULONGLONG fs = 0;
+                if (cmt->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 && (UINT32)(fs >> 32) && (UINT32)fs) {
+                    want_w = (UINT32)(fs >> 32);
+                    want_h = (UINT32)fs;
+                }
+                cmt->Release();
+            }
+            th->Release();
+        }
+    }
+    WebcamMediaStream *announce = nullptr;
+    WebcamMediaStream *bad = nullptr;
+    bool is_new = false;
+    HRESULT lock_hr = S_OK;
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) {
+            lock_hr = MF_E_SHUTDOWN;
+        } else {
+            cur_fmt_ = want_fmt; cur_w_ = want_w; cur_h_ = want_h;
+            if (!stream_.is_open() && !stream_.open(dev_, cur_w_, cur_h_, cur_fmt_)) {
+                lock_hr = E_FAIL;
+            } else {
+                if (!media_stream_) {
+                    media_stream_ = new (std::nothrow) WebcamMediaStream(this);
+                    if (!media_stream_ || media_stream_->init() < 0) {
+                        bad = media_stream_;
+                        media_stream_ = nullptr;
+                        lock_hr = E_OUTOFMEMORY;
+                    }
+                }
+                if (lock_hr >= 0) {
+                    is_new = !stream_announced_;
+                    stream_announced_ = true;
+                    started_ = true;
+                    announce = media_stream_;
+                    announce->grab();
+                }
+            }
+        }
+    }
+    if (bad) bad->Release();
+    if (lock_hr < 0) return lock_hr;
+    if (eq_) eq_->QueueEventParamUnk(is_new ? MENewStream : MEUpdatedStream, GUID_NULL_, S_OK, announce);
+    PROPVARIANT pv = {};
+    if (eq_) eq_->QueueEventParamVar(MESourceStarted, GUID_NULL_, S_OK, &pv);
+    announce->queue_state(MEStreamStarted);
+    announce->Release();
+    return S_OK;
+}
+
+HRESULT WINAPI WebcamMediaSource::Stop()
+{
+    WebcamMediaStream *st = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        started_ = false;
+        stream_.close();
+        st = media_stream_;
+        if (st) st->grab();
+    }
+    PROPVARIANT pv = {};
+    if (eq_) eq_->QueueEventParamVar(MESourceStopped, GUID_NULL_, S_OK, &pv);
+    if (st) { st->queue_state(MEStreamStopped); st->Release(); }
+    return S_OK;
+}
+
+HRESULT WINAPI WebcamMediaSource::Pause()
+{
+    WebcamMediaStream *st = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        st = media_stream_;
+        if (st) st->grab();
+    }
+    PROPVARIANT pv = {};
+    if (eq_) eq_->QueueEventParamVar(MESourcePaused, GUID_NULL_, S_OK, &pv);
+    if (st) { st->queue_state(MEStreamPaused); st->Release(); }
+    return S_OK;
+}
+
+HRESULT WINAPI WebcamMediaSource::Shutdown()
+{
+    WebcamMediaStream *st = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return S_OK;
+        shutdown_ = true;
+        started_ = false;
+        stream_.close();
+        st = media_stream_;
+        media_stream_ = nullptr;
+        if (eq_) eq_->Shutdown();
+    }
+    if (st) { st->mark_shutdown(); st->Release(); }
+    return S_OK;
+}
+
+static HRESULT create_vidcap_media_source(const tt_cam::CamDevice &dev, IMFMediaSource_ **out)
+{
+    auto *src = new (std::nothrow) WebcamMediaSource(dev);
+    if (!src) return E_OUTOFMEMORY;
+    HRESULT hr = src->init();
+    if (hr < 0) { src->Release(); return hr; }
+    *out = src;
+    return S_OK;
+}
 
 class DeviceSourceActivate final : public Attributes<DeviceSourceActivate, IMFActivate_> {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        return qi(iid, out, { &IID_IMFActivate, &IID_IMFAttributes });
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IMFActivate, &IID_IMFAttributes });
     }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
     {
-        (void)iid;
-        if (!out) return E_POINTER;
-        *out = nullptr;
-        return E_NOTIMPL;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        IMFMediaSource_ *src = nullptr;
+        HRESULT hr = ::tt_MFCreateDeviceSource(this, &src);
+        if (hr < 0 || !src) return hr < 0 ? hr : E_FAIL;
+        hr = src->QueryInterface(g, out);
+        src->Release();
+        return hr;
     }
     HRESULT WINAPI ShutdownObject() override { return S_OK; }
     HRESULT WINAPI DetachObject() override { return S_OK; }
 };
-}   /* namespace */
+}   /* namespace tt_mf_cam */
+using namespace tt_mf_cam;
 
 static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSource_ **source)
 {
     if (!attrs || !source) { tt_set_last_error(0); return E_INVALIDARG; }
-    *source = nullptr;
+    if (!tt_probe_com_iface(attrs, 3, true)) return E_INVALIDARG;
+    if (!tt_probe_out_ptr((void **)source)) return E_POINTER;
     GUID type = {};
     HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
     if (hr < 0) return hr;
-    if (!guid_eq(type, MF_DEVSOURCE_ATTR_AUDCAP_GUID) && !guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID))
+    if (guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID)) {
+        auto devs = tt_cam::enumerate();
+        if (devs.empty()) return E_NOTFOUND;
+        std::string want_sym;
+        WCHAR *wsym = nullptr;
+        UINT32 wlen = 0;
+        if (attrs->GetAllocatedString(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK, &wsym, &wlen) >= 0 && wsym) {
+            want_sym = tt_u16_to_utf8((const char16_t *)wsym, wlen);
+            tt_CoTaskMemFree(wsym);
+        }
+        const tt_cam::CamDevice *chosen = nullptr;
+        if (!want_sym.empty()) {
+            for (const auto &d : devs) {
+                if (d.symlink == want_sym || d.dev_path == want_sym) { chosen = &d; break; }
+            }
+            if (!chosen) return E_NOTFOUND;
+        } else {
+            chosen = &devs[0];
+        }
+        return create_vidcap_media_source(*chosen, source);
+    }
+    if (!guid_eq(type, MF_DEVSOURCE_ATTR_AUDCAP_GUID))
         return E_INVALIDARG;
     return E_NOTFOUND;
 }
@@ -4913,6 +5323,8 @@ static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSou
 static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_ ***sources, UINT *count)
 {
     if (!attrs || !sources || !count) { tt_set_last_error(0); return E_INVALIDARG; }
+    if (!tt_probe_com_iface(attrs, 3, true)) return E_INVALIDARG;
+    if (!tt_probe_write_obj(sources) || !tt_probe_write_obj(count)) return E_POINTER;
     GUID type = {};
     HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
     if (hr < 0) return hr;
@@ -4920,6 +5332,28 @@ static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_
     if (guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID)) {
         *sources = nullptr;
         *count = 0;
+        auto devs = tt_cam::enumerate();
+        if (devs.empty()) return S_OK;
+        IMFActivate_ **arr = (IMFActivate_ **)co_alloc(devs.size() * sizeof(IMFActivate_ *));
+        if (!arr) return E_OUTOFMEMORY;
+        UINT out_n = 0;
+        for (const auto &d : devs) {
+            auto *act = new (std::nothrow) DeviceSourceActivate();
+            if (!act) {
+                for (UINT k = 0; k < out_n; k++) arr[k]->Release();
+                tt_CoTaskMemFree(arr);
+                return E_OUTOFMEMORY;
+            }
+            act->SetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, MF_DEVSOURCE_ATTR_VIDCAP_GUID);
+            std::u16string name_u16 = tt_utf8_to_u16(d.name);
+            std::u16string sym_u16 = tt_utf8_to_u16(d.symlink);
+            act->SetString(MF_DEVSOURCE_ATTR_FRIENDLY_NAME, (const WCHAR *)name_u16.c_str());
+            act->SetString(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK, (const WCHAR *)sym_u16.c_str());
+            act->SetUINT32(MF_DEVSOURCE_ATTR_VIDCAP_MAX_BUFFERS, 4);
+            arr[out_n++] = act;
+        }
+        *sources = arr;
+        *count = out_n;
         return S_OK;
     }
     if (!guid_eq(type, MF_DEVSOURCE_ATTR_AUDCAP_GUID)) return E_INVALIDARG;

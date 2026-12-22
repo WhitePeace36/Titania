@@ -28,25 +28,47 @@ class DeviceManager final : public tt::Com<DeviceManager, IMFDXGIDeviceManager_>
 public:
     const UINT token;
     explicit DeviceManager(UINT t) : token(t) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFDXGIDeviceManager }); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        return qi(g, out, { &IID_IMFDXGIDeviceManager });
+    }
     HRESULT WINAPI CloseDeviceHandle(HANDLE h) override { return h_.close(h); }
     HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) override
     {
-        tt::IUnknown *d;
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
-        hr = d->QueryInterface(iid, out);   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
-        d->Release();
+        { tt::AppCall app; hr = d->QueryInterface(g, out); }   /* ID3D11Device, ID3D11VideoDevice (DXVK), IDXGIDevice, ... */
+        { tt::AppCall app; d->Release(); }
         return hr;
     }
-    HRESULT WINAPI LockDevice(HANDLE h, const GUID &iid, void **out, BOOL block) override { return h_.lock(h, block, iid, out); }
-    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override { return h_.open(h); }
+    HRESULT WINAPI LockDevice(HANDLE h, const GUID &iid, void **out, BOOL block) override
+    {
+        if (!tt_probe_out_ptr(out)) return E_POINTER;
+        GUID g;
+        if (!tt_probe_guid_ref(iid, &g)) return E_INVALIDARG;
+        return h_.lock(h, block, g, out);
+    }
+    HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override
+    {
+        if (!tt_probe_write_obj(h)) return E_POINTER;
+        return h_.open(h);
+    }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
         if (!device || t != token) return E_INVALIDARG;
+        if (!tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
         tt::IUnknown *d = nullptr;
-        if (device->QueryInterface(IID_ID3D11Device, (void **)&d) < 0 && device->QueryInterface(IID_ID3D12Device, (void **)&d) < 0)
-            return E_INVALIDARG;
+        HRESULT hr1, hr2 = E_NOINTERFACE;
+        { tt::AppCall app; hr1 = device->QueryInterface(IID_ID3D11Device, (void **)&d); }
+        if (hr1 < 0 || !d) { tt::AppCall app; hr2 = device->QueryInterface(IID_ID3D12Device, (void **)&d); }
+        if ((hr1 < 0 && hr2 < 0) || !d) return E_INVALIDARG;
         h_.reset(d);
         return S_OK;
     }
@@ -92,8 +114,7 @@ static UINT new_token(void)
 
 static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
-    if (!token || !out) return E_POINTER;
-    *out = nullptr;
+    if (!tt_probe_write_obj(token) || !tt_probe_out_ptr((void **)out)) return E_POINTER;
     DeviceManager *m = new (std::nothrow) DeviceManager(new_token());
     if (!m) return E_OUTOFMEMORY;
     *token = m->token;
@@ -102,7 +123,8 @@ static WINAPI HRESULT tt_MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceMan
 }
 static WINAPI HRESULT tt_MFLockDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!tt_probe_out_ptr((void **)out)) return E_POINTER;
+    if (token && !tt_probe_write_obj(token)) return E_POINTER;
     SharedMgrBox *box = nullptr;
     {
         tt::ScopedLock l(shared_lock);
