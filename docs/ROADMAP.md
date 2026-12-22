@@ -1,7 +1,7 @@
 # Titania Master Execution Roadmap
 
 > **Source of truth** for Titania's phased roadmap toward complete Windows 11 (`10.0.26100`) user-mode compatibility on Linux (pure Wayland + PipeWire).  
-> Updated **2026-12-22** (HEAD `eef187d28`, Phase 1 Closed — Phase 2 In Progress).
+> Updated **2026-12-22** (HEAD `a3dfac9b7`, Phases 1, 3, 4 Done — Phases 2, 5, 6 Finishing).
 
 ---
 
@@ -31,7 +31,7 @@
 
 ---
 
-### Phase 3 — Kernel-Mode & Anti-Cheat Boundaries
+### Phase 3 — Kernel-Mode & Anti-Cheat Boundaries *(DONE — Closed @ `169cbeaf3`)*
 1. **Ring-0 boundary spec & honest diagnostics:**
    - Codify the exact Ring-0 boundary in `docs/KERNEL_BOUNDARY.md` (separating legitimate user-mode virtual Windows devices such as `\\.\Afd`, `\\.\Nsi`, `\\.\KsecDD`, `\\.\MountPointManager`, HID/audio/input from arbitrary third-party `.sys` drivers).
    - Audit SCM (`CreateService`/`StartService`), `NtLoadDriver`, and `DeviceIoControl` so unsupported third-party `.sys` drivers return authentic Windows error codes without hanging, crashing, or faking success, and emit a clear diagnostic log (`unsupported kernel driver requested: <name>.sys`).
@@ -45,7 +45,7 @@
 
 ---
 
-### Phase 4 — User-Space Peripheral & Device Passthrough (Steam Input Coexistence)
+### Phase 4 — User-Space Peripheral & Device Passthrough (Steam Input Coexistence) *(DONE — Closed @ `74d60ccac`)*
 - Audit and harden user-space device passthrough onto Linux user-space nodes (`/dev/hidraw*`, `/dev/bus/usb`, `evdev`, serial): `winusb.dll`, `hid.dll`/`hidraw`, `setupapi` device interfaces, and `COM`/serial ports.
 - **Strict Steam Input coexistence:**
   - Honor Steam's device-filter environment variables (`SDL_GAMECONTROLLER_IGNORE_DEVICES`, `SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT`, `SteamVirtualGamepadInfo`, and explicit `hidraw` allowlists/blocklists). When Steam Input is active and hiding a physical VID:PID, Titania hides that physical `hidraw`/`evdev` node and exposes only Steam's virtual gamepad (preventing double input and LED/rumble conflicts).
@@ -55,7 +55,7 @@
 
 ---
 
-### Phase 5 — Modern Display, Video, Audio, Capture & Desktop Integration
+### Phase 5 — Modern Display, Video, Audio, Capture & Desktop Integration *(In Progress — 5B1/5B2/5D Done, 5A/5C Active)*
 - **Display & Desktop (Pure Wayland):**
   - Wayland HDR / color management (`wp-color-management-v1` + DXGI HDR10/scRGB), VRR / adaptive sync, and mixed-DPI multi-monitor fractional scaling.
   - CJK IME (`text-input-v3`), Wayland drag-and-drop & rich clipboard, pen/touch (`WM_POINTER`), global hotkeys (`RegisterHotKey` via `xdg-desktop-portal` GlobalShortcuts), idle/sleep inhibition (`SetThreadExecutionState` → Wayland idle-inhibit / D-Bus), removable drive/device hot-plug (`WM_DEVICECHANGE`), and CUPS printing bridge (`winspool` → real Linux printers / PDF).
@@ -66,7 +66,7 @@
 
 ---
 
-### Phase 6 — Launcher Auth, Storage/I/O, Modding, Locale/CJK, Bluetooth & LAN Discovery
+### Phase 6 — Launcher Auth, Storage/I/O, Modding, Locale/CJK, Bluetooth & LAN Discovery *(In Progress — 6C Done, 6A/6B/6E Active)*
 - **Launcher Auth & Self-Updaters:**
   - OAuth custom URI scheme round-trips (`ShellExecute("https://...")` → host Linux browser → `epicgames://` / `uplay://` / `xboxlive://` callback routed back into the running Titania launcher).
   - Persistent Credential Manager / DPAPI & `webauthn.dll` (FIDO2/passkey sign-in).
@@ -82,7 +82,7 @@
 
 ---
 
-### Phase 7 — GPU/Compute, Differential Multi-Stage Fuzzing, Performance, Packaging & Real-World QA
+### Phase 7 — GPU/Compute, Differential Multi-Stage Fuzzing, Hunt-7 Audit, Performance, Packaging & Real-World QA
 1. **GPU & Compute:**
    - Hybrid GPU (`PRIME` / `IDXGIFactory6::EnumAdapterByGpuPreference`), NVAPI Reflex / DLSS (`nvngx`) / AMD AGS parity.
    - GPU compute passthrough (`nvcuda.dll`, `OpenCL.dll`, `DirectML.dll`) to host Linux CUDA/ROCm/OpenCL/Vulkan-compute libraries.
@@ -93,27 +93,24 @@
      - **Part 2 — Secondary High-Impact:** `winhttp`/`wininet` (async callbacks + close-inside-callback), `advapi32`/registry/SCM/security/crypto (`crypt32`/`bcrypt`/`ncrypt`/`schannel`/`wintrust`), `gdi32`/`d2d1`/`dwrite`/`comctl32`/`shell32`, media/audio/input (`mf*`/`dshow`/`wasapi`/`dinput`/`xinput`/`hid`).
      - **Part 3 — Full Codebase Tail:** Remaining subsystems (`msxml`/`xmllite`/`mshtml`/`ieframe`/`winrt`, `msi`/`setupapi`/`cfgmgr32`, `rpcrt4`/`wmi`/`taskschd`/`wldap32`/`iphlpapi`/`netapi32`/`winspool`/`dstorage`/`winusb`, CLI tools).
    - Fix and pin every divergence, crash, deadlock, or sanitizer finding with dual-arch regression tests.
-3. **Performance & Packaging / Prefix Tooling:**
+3. **Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase (Directly After Multi-Stage Fuzzers):**
+   - **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, covering all Phases 1–7.2):**
+     - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
+     - Lock contention & multi-thread scaling bottlenecks (global mutexes, O(N²) hot paths, false sharing, thundering herds).
+     - General hot-path performance (0-XMM spills, unnecessary syscalls/allocations, cacheline/atomic layout).
+     - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
+     - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
+     - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
+     - Fix, independently review, and pin every verified finding with dual-arch regression tests.
+   - **Dedicated Post-Hunt-7 Sibling Scan Phase:**
+     - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
+4. **Performance & Packaging / Prefix Tooling:**
    - End-to-end profiling on real CPU-bound games (1% lows, micro-stutter, cold-start latency, memory footprint).
    - Steam Compatibility Tool (`toolmanifest.vdf`), desktop `.lnk` integration, CoW `reflink` prefix clone/reset (with automatic copy fallback on non-reflink filesystems), `--kill-prefix` (clean daemon shutdown), and optional `Z:` / Landlock prefix containment.
-4. **Real-World Launcher, Engine & Installer Validation Matrix:**
+5. **Real-World Launcher, Engine & Installer Validation Matrix:**
    - Launchers: Steam, Epic, Battle.net, EA App, Ubisoft Connect, Rockstar, GOG Galaxy, HoYoPlay.
    - Engines: UE4/UE5, Unity, Frostbite, RE Engine, Creation Engine, plus installers (MSI, NSIS, Inno Setup).
    - Capture minimal reproducers for every real-world bug, validate on Win11 `10.0.26100`, fix with whole-codebase sibling scans, and pin with dual-arch regression tests.
-
----
-
-### Final Phase (Post-Phase-7) — Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase
-1. **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, covering all Phases 1–7):**
-   - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
-   - Lock contention & multi-thread scaling bottlenecks (global mutexes, O(N²) hot paths, false sharing, thundering herds).
-   - General hot-path performance (0-XMM spills, unnecessary syscalls/allocations, cacheline/atomic layout).
-   - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
-   - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
-   - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
-   - Fix, independently review, and pin every verified finding with dual-arch regression tests.
-2. **Dedicated Post-Hunt-7 Sibling Scan Phase:**
-   - Immediately after Hunt-7 fixes land, spawn **1 dedicated read-only sibling scanner per discovered bug class across the entire relevant codebase**, fix every sibling found, independently review, and pin with dual-arch regression tests.
 
 ---
 
