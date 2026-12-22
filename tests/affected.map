@@ -8280,3 +8280,5 @@ src/richedit.cpp               ^(p2_com_shell_script_1440|richedit)\b
 src/ole32_ext.cpp              ^(p2_com_shell_script_1440|oledrag|marshal)\b
 src/urlmon.cpp                 ^(p2_com_shell_script_1440|urlmon)\b
 tests/test_p2_com_shell_script_1440.c ^p2_com_shell_script_1440\b
+src/mfformat.cpp               ^(p2_i386_media_p0_1440|mfplat)\b
+tests/test_p2_i386_media_p0_1440.c ^p2_i386_media_p0_1440\b

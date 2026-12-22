@@ -892,11 +892,23 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, co
     return hr;
 }
 
+static HRESULT apply_video_flags(IMFMediaType_ *t, ULONGLONG flags)
+{
+    HRESULT hr = S_OK;
+    if (flags & PAN_SCAN_ENABLED) hr = t->SetUINT32(MF_MT_PAN_SCAN_ENABLED, 1);
+    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0 && (flags & CONTENT_HINT_MASK)) hr = t->SetUINT32(MF_MT_SOURCE_CONTENT_HINT, (UINT)((flags & CONTENT_HINT_MASK) >> 2));
+    if (hr >= 0 && (flags & (ANALOG_PROTECTED | DIGITALLY_PROTECTED)))
+        hr = t->SetUINT32(MF_MT_DRM_FLAGS, (UINT)((flags & (ANALOG_PROTECTED | DIGITALLY_PROTECTED)) >> 5));
+    return hr;
+}
+
 /* KS_VIDEOINFOHEADER has VIDEOINFOHEADER's layout */
 static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOINFOHEADER_ *v, DWORD size, DWORD par_x, DWORD par_y,
                                                                     DWORD interlace, ULONGLONG flags, const GUID *sub, IMFMediaType_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
     if (!v || size < sizeof *v || size > (16u << 20) || !par_x || !par_y || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     VIDEOINFOHEADER2_ v2;
@@ -906,7 +918,7 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader(const VIDEOIN
     if (hr < 0) return hr;
     hr = init_from_vih2(t, &v2, sub, par_x, par_y);
     if (hr >= 0 && interlace) hr = t->SetUINT32(MF_MT_INTERLACE_MODE, interlace);
-    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0) hr = apply_video_flags(t, flags);
     if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
     if (hr < 0) { t->Release(); return hr; }
     *out = t;
@@ -943,7 +955,7 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromVideoInfoHeader2(const VIDEOI
     HRESULT hr = tt_mf_create_media_type(&t);
     if (hr < 0) return hr;
     hr = init_from_vih2(t, v, sub, px, py);
-    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0) hr = apply_video_flags(t, flags);
     if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
     if (hr < 0) { t->Release(); return hr; }
     *out = t;
@@ -974,9 +986,9 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(const BITM
                                                                        DWORD interlace, ULONGLONG flags, DWORD fps_num, DWORD fps_den,
                                                                        DWORD max_bitrate, IMFMediaType_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!b || size < sizeof *b || !par_x || !par_y) return E_INVALIDARG;
+    if (!b || size < sizeof *b || !par_x || !par_y || !tt_mem_readable(b, sizeof *b)) return E_INVALIDARG;
     GUID sub;
     if (!dib_subtype(b, &sub)) return MF_E_INVALIDMEDIATYPE;
     VIDEOINFOHEADER2_ v = {};
@@ -988,7 +1000,7 @@ static WINAPI HRESULT tt_MFCreateVideoMediaTypeFromBitMapInfoHeaderEx(const BITM
     hr = init_from_vih2(t, &v, &sub, par_x, par_y);
     if (hr >= 0 && fps_num && fps_den) hr = t->SetUINT64(MF_MT_FRAME_RATE, (ULONGLONG)fps_num << 32 | fps_den);
     if (hr >= 0 && interlace) hr = t->SetUINT32(MF_MT_INTERLACE_MODE, interlace);
-    if (hr >= 0 && (flags & PAD_TO_MASK)) hr = t->SetUINT32(MF_MT_PAD_CONTROL_FLAGS, (UINT)(flags & PAD_TO_MASK));
+    if (hr >= 0) hr = apply_video_flags(t, flags);
     if (hr < 0) { t->Release(); return hr; }
     *out = t;
     return S_OK;
