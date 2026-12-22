@@ -1,0 +1,880 @@
+# Expected results of the conformance tests (i386); written by "make conformance-update", see docs/CONFORMANCE.md.
+# unit, status, checks (about), lines with failed checks
+activeds:activeds	ok	73
+adsldp:ldap	ok	20
+adsldp:sysinfo	ok	13
+advapi32:cred	ok	365
+advapi32:crypt	fail	166	crypt.c:1306
+advapi32:crypt_lmhash	ok	75
+advapi32:crypt_md4	ok	11
+advapi32:crypt_md5	ok	5
+advapi32:crypt_sha	ok	1
+advapi32:eventlog	fail	520	eventlog.c:163,218,273,333,403,411,419,426,432,438,446
+advapi32:lsa	ok	109
+advapi32:perf	ok	101
+advapi32:registry	ok	7870
+advapi32:security	fail	3701	security.c:1875,4078,4114,4120,4131,4767,4769,4780,4840,4871,4888,7989,8605
+advapi32:service	ok	829
+advpack:advpack	ok	101
+advpack:files	ok	119
+advpack:install	ok	42
+amstream:amstream	fail	4475	amstream.c:468,538,540,572,577,595,634,640,641
+apphelp:apphelp	ok	15
+atl100:atl	missing	0
+atl110:atl	missing	0
+atl80:atl	missing	0
+atl:atl_ax	ok	21
+atl:module	ok	550
+atl:registrar	ok	31
+atlthunk:atlthunk	ok	3078
+avifil32:api	ok	228
+bcp47langs:bcp47langs	ok	13
+bcrypt:bcrypt	fail	23563	bcrypt.c:630,634,635,642,661,671,697,740,744,745,752,829,833,834,841,959,970
+bluetoothapis:device	ok	20
+bluetoothapis:gatt	ok	6
+bluetoothapis:radio	ok	16
+bluetoothapis:sdp	fail	161	sdp.c:416,423
+browseui:autocomplete	ok	65
+browseui:progressdlg	ok	4
+cabinet:extract	ok	259
+cabinet:fdi	ok	164
+capabilityaccessmanagerclient:capability	ok	16
+cfgmgr32:cfgmgr32	ok	3334
+cmd:batch	fail	2768	batch.c:390
+cmd:console	ok	42
+cmd:directory	ok	24
+combase:roapi	fail	838	roapi.c:124,133
+combase:string	ok	598
+comcat:comcat	ok	9
+comctl32:animate	ok	30
+comctl32:button	ok	11335
+comctl32:combo	ok	1042
+comctl32:datetime	ok	959
+comctl32:dpa	ok	857
+comctl32:edit	ok	267336
+comctl32:header	ok	1039
+comctl32:imagelist	fail	11124	imagelist.c:1563,2306
+comctl32:ipaddress	ok	91
+comctl32:listbox	fail	6249	listbox.c:2751
+comctl32:listview	ok	11706
+comctl32:misc	fail	2799	misc.c:177
+comctl32:monthcal	ok	2033
+comctl32:mru	ok	94
+comctl32:pager	ok	2934
+comctl32:progress	ok	353
+comctl32:propsheet	ok	972
+comctl32:rebar	ok	1380
+comctl32:static	ok	507
+comctl32:status	fail	12033	status.c:515
+comctl32:subclass	ok	282
+comctl32:syslink	ok	190
+comctl32:tab	ok	5713
+comctl32:taskdialog	ok	2391
+comctl32:toolbar	ok	2166
+comctl32:tooltips	ok	1099
+comctl32:trackbar	ok	3496
+comctl32:treeview	ok	5048
+comctl32:updown	ok	1553
+comdlg32:filedlg	ok	269
+comdlg32:finddlg	ok	43
+comdlg32:fontdlg	ok	13
+comdlg32:itemdlg	ok	1320
+comdlg32:printdlg	ok	53
+compstui:compstui	ok	146
+comsvcs:comsvcs	ok	154
+comsvcs:property	ok	11
+concrt140:concrt140	missing	0
+conhost:tty	timeout	0	tty.c:139,986,987,988,989,990,995,996,997,998,999,1000,1005,1006,1007,1008,1009,1838,1839,1840,1841,1843,1845
+coremessaging:coremessaging	ok	226
+credui:credui	ok	7
+crypt32:base64	ok	4113
+crypt32:cert	fail	653	cert.c:4113,4114,4410,4423,4429
+crypt32:chain	crash	0	chain.c:3419,3432,3477,3489,4549,4552,4561,4564,4566
+crypt32:crl	ok	140
+crypt32:ctl	ok	37
+crypt32:encode	ok	6338
+crypt32:main	ok	104
+crypt32:message	ok	155
+crypt32:msg	ok	1074
+crypt32:object	ok	16
+crypt32:oid	fail	176	oid.c:559
+crypt32:protectdata	ok	42
+crypt32:sip	ok	50
+crypt32:store	ok	672
+crypt32:str	ok	1590
+cryptext:cryptext	ok	0
+cryptnet:cryptnet	ok	141
+cryptowinrt:crypto	ok	68
+cryptui:cryptui	ok	30
+cryptxml:cryptxml	ok	43
+d2d1:d2d1	crash	0
+d3d10:device	ok	218
+d3d10:effect	crash	0	effect.c:140
+d3d10:reflection	crash	0	reflection.c:235
+d3d10_1:d3d10_1	crash	0	d3d10_1.c:314,335,738,1069
+d3d10_1:reflection	crash	0	reflection.c:235
+d3d10core:d3d10core	crash	0	d3d10core.c:1743,1861,2190,2198,2380,2434,2441,2777,2778,2784,3015,3159,3160,3759,3798,3799,3805
+d3d11:d3d11	crash	0	d3d11.c:2377,2378,2408,2536,2553,2600,2938,2962,3105,3202,3210,3334,3366,3426,3480,3487,3895,3915,4131,4132,4138,4370,4514,4515,4521,4915,4916,4922,5219,5252,5263,5296,5307,5340,5364
+d3d12:d3d12	fail	673	d3d12.c:1103,1157,1169,1174,1179,1185,1188,1454,1459,1463,1525,1545
+d3d8:device	crash	0	device.c:1463
+d3d8:stateblock	ok	9283
+d3d8:visual	crash	0	visual.c:2421
+d3d9:d3d9ex	fail	2596	d3d9ex.c:608,705,775,806,819,842,843,1205,1388,1398,1786,1990,1996,1997,2039,2046,2049,2051,2153,2520,2920,2924,2938,2940,2949,2957,2961,2990,3007,3015,3016,3022,3024,3036,3100,3119,3183,3203,3209,3220,3230,3345,3349,3421,3425,3516,3521,3534,3540,3552,3600,3605,3633,3637,3834,4105,4117,4540
+d3d9:device	crash	0	device.c:126,793,990,1063,1067,1231,1252,1261,1375,1686,1931,2315,2520,2522,2530,2532,3176,3201,3512,3513,3622,3786,4215,4219,4234,4244,4253,4257,4289,4294,4298,4315,4324,4325,4336,4406,4420,4428,4483,4521,4541,4547,4558,4568,4693,4697,4770,4774,4867,5175,5180,5193,5199,5211,5216,5234,5238,5971,5974,6283,6287,6583,6586,6723,6776,6838,6848,6850,6851,6855,6879,6882,6886,7084,7086,7088,7991,7994,8008,8024,8033,8065,8075,8078,8792,8941,8967,8968,9181,9227,9229,9231,9233,9238,9256,9258,9265,9274,9278,9283,9285,9287,9292,9296,9453
+d3d9:stateblock	ok	14738
+d3d9:visual	crash	0	visual.c:1864,1894,2442,2444,3906,4502
+d3dcompiler_42:asm	missing	0
+d3dcompiler_42:blob	missing	0
+d3dcompiler_42:hlsl_d3d11	missing	0
+d3dcompiler_42:hlsl_d3d9	missing	0
+d3dcompiler_42:reflection	missing	0
+d3dcompiler_43:asm	missing	0
+d3dcompiler_43:blob	missing	0
+d3dcompiler_43:hlsl_d3d11	missing	0
+d3dcompiler_43:hlsl_d3d9	missing	0
+d3dcompiler_43:reflection	missing	0
+d3dcompiler_46:asm	crash	0	asm.c:1659,1670,1688,1704,1754
+d3dcompiler_46:blob	crash	0	blob.c:183
+d3dcompiler_46:hlsl_d3d11	crash	0	hlsl_d3d11.c:817
+d3dcompiler_46:hlsl_d3d9	ok	0
+d3dcompiler_46:reflection	crash	0	reflection.c:92
+d3dcompiler_47:asm	crash	0	asm.c:1659,1670,1688,1704,1754
+d3dcompiler_47:blob	crash	0	blob.c:183
+d3dcompiler_47:hlsl_d3d11	crash	0	hlsl_d3d11.c:817
+d3dcompiler_47:hlsl_d3d9	ok	0
+d3dcompiler_47:reflection	crash	0	reflection.c:92
+d3drm:d3drm	fail	24392	d3drm.c:1104,1425,1810,1854,1901,2165,2167,2169,2171,2174,2175,2176,2177,2178,2180,2182,2184,2187,2189,2191,2193,2195,2197,2205,2207,2209,2216,2224,2311,2315,2328,2330,2334,2342,2358,2360,2362,2364,2367,2368,2369,2370,2371,2373,2375,2377,2380,2382,2384,2386,2388,2390,2397,2399,2401,2410,2497,2501,2514,2516,2520,2528,2533,2539,2541,2546,2609,2625,2751,2758,2765,2808,2812,2816,2821,2823,2825,2829,2831,2833,2837,2839,2841,2845,2847,2849,2882,3266,3367,3383,3399,3410,3421,3447,3661,5027,5132,6110,6111,6113,6131,6132,6134,6153,6154,6156,7136,7146,7158,7163,7173,7181,7184,7201,7210,7212,7350,7360,7373,7378,7383,7389,7397,7407,7427,7431,7433,7451,7458,7567,7575,7583,7695,7700,7706,7729,7732,7736,7737,7750,7757,7762,7765,7770,7773,7776,7779,7802,7805,7836,7838,7839,7840,7841,7842,7843,7848,7849,7852,7853,7854,7855,7887,7892,7901,7905,7909,7919,7924,7930,7936,7956,7958,7959,7960,7961,7962,7963,7964,7965,7966,7973,7974,7979,7982,7992,7994,7995,7996,7997,7998,7999,8004,8005,8009,8014,8139
+d3drm:vector	ok	31
+d3dx10_33:d3dx10	missing	0
+d3dx10_34:d3dx10	missing	0
+d3dx10_35:d3dx10	missing	0
+d3dx10_36:d3dx10	missing	0
+d3dx10_37:d3dx10	missing	0
+d3dx10_38:d3dx10	missing	0
+d3dx10_39:d3dx10	missing	0
+d3dx10_40:d3dx10	missing	0
+d3dx10_41:d3dx10	missing	0
+d3dx10_42:d3dx10	missing	0
+d3dx10_43:d3dx10	missing	0
+d3dx11_42:d3dx11	missing	0
+d3dx11_43:d3dx11	missing	0
+d3dx9_35:asm	missing	0
+d3dx9_35:core	missing	0
+d3dx9_35:effect	missing	0
+d3dx9_35:line	missing	0
+d3dx9_35:math	missing	0
+d3dx9_35:mesh	missing	0
+d3dx9_35:shader	missing	0
+d3dx9_35:surface	missing	0
+d3dx9_35:texture	missing	0
+d3dx9_35:volume	missing	0
+d3dx9_35:xfile	missing	0
+d3dx9_36:asm	missing	0
+d3dx9_36:core	missing	0
+d3dx9_36:effect	missing	0
+d3dx9_36:line	missing	0
+d3dx9_36:math	missing	0
+d3dx9_36:mesh	missing	0
+d3dx9_36:shader	missing	0
+d3dx9_36:surface	missing	0
+d3dx9_36:texture	missing	0
+d3dx9_36:volume	missing	0
+d3dx9_36:xfile	missing	0
+d3dx9_42:asm	missing	0
+d3dx9_42:core	missing	0
+d3dx9_42:effect	missing	0
+d3dx9_42:line	missing	0
+d3dx9_42:math	missing	0
+d3dx9_42:mesh	missing	0
+d3dx9_42:shader	missing	0
+d3dx9_42:surface	missing	0
+d3dx9_42:texture	missing	0
+d3dx9_42:volume	missing	0
+d3dx9_42:xfile	missing	0
+d3dx9_43:asm	missing	0
+d3dx9_43:core	missing	0
+d3dx9_43:effect	missing	0
+d3dx9_43:line	missing	0
+d3dx9_43:math	missing	0
+d3dx9_43:mesh	missing	0
+d3dx9_43:shader	missing	0
+d3dx9_43:surface	missing	0
+d3dx9_43:texture	missing	0
+d3dx9_43:volume	missing	0
+d3dx9_43:xfile	missing	0
+d3dxof:d3dxof	missing	0
+dataexchange:dataexchange	ok	32
+dbgeng:dbgeng	ok	108
+dbghelp:dbghelp	fail	1055	dbghelp.c:922,1418,1421,1427,1430
+dbghelp:minidump	ok	1335
+dbghelp:path	fail	5495	path.c:1897
+ddraw:d3d	ok	14
+ddraw:ddraw1	fail	5680	ddraw1.c:2973,7377,11610,15221
+ddraw:ddraw2	fail	5777	ddraw2.c:3039,8025,11982,15499
+ddraw:ddraw4	fail	5765	ddraw4.c:3279,9920,14055
+ddraw:ddraw7	fail	5727	ddraw7.c:3147,10045,14313
+ddraw:ddrawmodes	ok	471
+ddraw:dsurface	ok	1117
+ddraw:refcount	ok	76
+ddraw:visual	ok	3
+ddrawex:ddrawex	ok	15
+ddrawex:surface	ok	160
+devenum:devenum	ok	703
+dhcpcsvc:dhcpcsvc	ok	0
+dinput:device8	fail	3482	device8.c:3247
+dinput:dinput	ok	2520
+dinput:force_feedback	ok	7
+dinput:hid	ok	7
+dinput:hotplug	ok	7
+dinput:joystick8	ok	7
+directmanipulation:manipulation	ok	2
+dispex:marshal	ok	23
+dmband:dmband	ok	175
+dmcompos:dmcompos	ok	201
+dmime:dmime	fail	11008	dmime.c:251,346,2077,2096,2258,2259,2260,2277,2278,2279,2944,2952,2960,2986,3000,3014,3855,3856,4094,4101,4108,4115,4122,4196,4208,4224,4238,4381,4385,4386,4387,4395,4396,4397,4398,4405,4873,4883,4884,4895,4905,4906,4907,5035,5036,5037,5040,5042,5045,5046,5047,5050,5051,5052,5055,5056,5057,5060,5061,5062,5066,5067,5103,5107,5111,5121,5126,5131,5186,5191,5196,5254,5267,5271,5284,5300,5301,5305,5313,5346,5373,5377,5386,5389,5417,5443,5449,5450,5456,5567,5579
+dmloader:loader	fail	111	loader.c:269,270
+dmscript:dmscript	ok	142
+dmstyle:dmstyle	ok	692
+dmsynth:dmsynth	fail	2859	dmsynth.c:350,351,352,362,365,366,367,370,371,372,385,387,405,406,407,410,422,423,425,426,437,438,450,454,462,463,464,492,494,498,518,530,536,1129,1204,1252,1985,2002,2010,2023,2034,2045,2056,2087,2112,2179,2190,2203,2247,2259,2271,2285,2302,2618,2631,2649,2662,2680,2694,2704,2714,3001,3010,3026,3040,3048,3056,3064,3072,3091,3109,3116,3123,3143,3163,3173,3182,3191,3202,3213,3224,3235,3271,3279,3326,3335,3345,3356,3359,3361,3368,3379,3381,3385,3389,3393,3399,3407,3431,3435,3437
+dmusic:dmusic	fail	795	dmusic.c:786,787
+dnsapi:cache	fail	4	cache.c:40
+dnsapi:name	ok	124
+dnsapi:query	ok	29
+dnsapi:record	ok	136
+dnsapi:service	ok	15
+dplayx:dplayx	ok	3686
+dpnet:address	ok	120
+dpnet:client	fail	214	client.c:437,438,439,440,441,442,869,870,871,872,873,874
+dpnet:server	ok	73
+dpnet:thread	fail	65	thread.c:151,176
+dpvoice:voice	ok	199
+dsdmo:dsdmo	ok	3011
+dsound:capture	ok	31
+dsound:ds3d	ok	4009
+dsound:ds3d8	ok	763
+dsound:dsound	ok	3629
+dsound:dsound8	ok	5562
+dsound:duplex	ok	45
+dsound:propset	ok	74
+dssenh:dssenh	ok	1332
+dswave:dswave	ok	39
+dwmapi:dwmapi	ok	26
+dwrite:analyzer	ok	10638888
+dwrite:font	fail	408950	font.c:7591,7592
+dwrite:layout	fail	147238	layout.c:4081,6190
+dxcore:dxcore	ok	112
+dxdiagn:container	ok	1211
+dxdiagn:provider	ok	14
+dxgi:dxgi	crash	0	dxgi.c:1183,1190,1192,1193,4017,4045,4071,4100,4138,4143,4144,5225,5232,5284,6019,6573,7123,7179,7715,7725,7728
+dxva2:dxva2	ok	148
+evr:evr	crash	0	evr.c:776,783,900,991,994,1020,1028,1030,1031,1049,1129,1148,1181,1184,1187,1191,1197,1209,1212,1218,1232,1235,1238,1248,1251,1286,1316,1334,1337,1354,1364,1367,1374,1381,1399,1402,1409,1413,1513,1516,1543,1563,1566,1567,1571,1575,1581,1588,1592,1594,1600,1607,1875,1931,1982,1993,1998,2080,2387,2388,2400,2401,2411,2436,2647,2650,2659,2662,2688,2767,2768,2769,2777,2778,2779,2786,2787,2788
+explorer:explorer	ok	2
+explorerframe:nstc	fail	10947	nstc.c:1989
+explorerframe:taskbarlist	ok	33
+faultrep:faultrep	ok	4
+fc:fc	ok	90
+find:find	ok	94
+findstr:findstr	ok	137
+fsutil:fsutil	ok	11
+fusion:asmcache	ok	0
+fusion:asmenum	ok	0
+fusion:asmname	ok	0
+fusion:fusion	ok	0
+gameux:gameexplorer	ok	36
+gameux:gamestatistics	ok	78
+gdi32:bitmap	ok	1548976
+gdi32:brush	ok	699
+gdi32:clipping	fail	129	clipping.c:46,291,343
+gdi32:dc	fail	1968	dc.c:168,186,571
+gdi32:dib	fail	2369757	dib.c:1462
+gdi32:font	fail	161684	fontfont.c:7998
+gdi32:gdiobj	crash	0
+gdi32:generated	ok	0
+gdi32:icm	ok	53
+gdi32:mapping	ok	477
+gdi32:metafile	fail	33875	metafile.c:3573,4116,4224,9097,9113
+gdi32:palette	ok	1618
+gdi32:path	fail	2152	path.c:109,115,121,127,133,139,145,151,157,166,174,182,190,198,207,216,295,304
+gdi32:pen	ok	907
+gdiplus:brush	ok	1180
+gdiplus:customlinecap	ok	123
+gdiplus:font	fail	1210	font.c:1224,1272,1320
+gdiplus:graphics	ok	6132
+gdiplus:graphicspath	ok	1253
+gdiplus:image	fail	6045	image.c:2077,4467,6197,6198
+gdiplus:matrix	ok	119
+gdiplus:metafile	ok	1932
+gdiplus:pathiterator	ok	253
+gdiplus:pen	ok	257
+gdiplus:region	ok	6042
+gdiplus:stringformat	ok	142
+geolocation:geolocator	ok	27
+glu32:glu	ok	15
+graphicscapture:graphicscapture	ok	11
+hid:device	ok	0
+hlink:browse_ctx	ok	30
+hlink:hlink	ok	701
+hnetcfg:policy	ok	34
+httpapi:httpapi	ok	716
+hvsimanagementapi:isolation	fail	3	isolation.c:64
+iccvid:iccvid	ok	0
+icmui:icmui	ok	2
+icu:icu	ok	1
+iertutil:iertutil	ok	4194
+imagehlp:image	ok	115
+imagehlp:integrity	ok	67
+imm32:imm32	fail	5616	imm32.c:3205,5462,5704
+inetcomm:mimeintl	ok	52
+inetcomm:mimeole	ok	446
+inetmib1:main	ok	60
+infosoft:infosoft	ok	31
+iphlpapi:iphlpapi	fail	696	iphlpapi.c:1511,1817,1873,2148,3161,3725,3735,3736,3746,3758,3766,3767,3769,3771,3772,3777,3785,3786,3792,3793,3799,3800,3802,3810,3812,3819,3821,3833,3834,3844,3845,3850,3853,3859,3871,3872,3885,3886,3888,3894,3895,3900,3906,3907,3912,3913
+ir50_32:ir50_32	ok	0
+itss:protocol	ok	2077
+iyuv_32:iyuv_32	ok	179
+jscript:activex	ok	916
+jscript:caller	fail	636	caller.c:118,119,241,242,250,488,489
+jscript:jscript	fail	1726	jscript.c:1086,1094,1099
+jscript:run	ok	98312
+jsproxy:jsproxy	ok	36
+kernel32:actctx	fail	3300	actctx.c:2327,2354,2373,2402,2437,2577,2597,2618,2634,3955
+kernel32:atom	ok	1049715
+kernel32:change	ok	333
+kernel32:codepage	ok	394757
+kernel32:comm	ok	8842
+kernel32:console	fail	20177	console.c:925,1446,1456,1736,3042,4115,4129
+kernel32:debugger	fail	1204	debugger.c:836,973,975,977,1087,1100
+kernel32:directory	ok	104
+kernel32:drive	ok	130
+kernel32:environ	ok	432
+kernel32:fiber	ok	32993
+kernel32:file	fail	571482	file.c:1474,1607
+kernel32:format_msg	ok	1552
+kernel32:generated	ok	0
+kernel32:heap	fail	280522	heap.c:342,764,802,3023,3123
+kernel32:loader	crash	0	loader.c:4801,4863,4865
+kernel32:locale	fail	2306327	locale.c:3799,3803,5918,5920,5922
+kernel32:mailslot	ok	137
+kernel32:module	fail	841	module.c:631,965,1609,1680,1681,2036,2043,2053
+kernel32:path	ok	202576
+kernel32:pipe	fail	38499	pipe.c:3206,4234,4236
+kernel32:power	ok	5
+kernel32:process	ok	3227
+kernel32:profile	ok	578
+kernel32:resource	ok	556
+kernel32:sync	fail	359103	sync.c:527,1037,1090
+kernel32:thread	ok	1093
+kernel32:time	ok	46127
+kernel32:timer	ok	4
+kernel32:toolhelp	fail	124	toolhelp.c:517,537
+kernel32:version	ok	235
+kernel32:virtual	fail	26575	virtual.c:2690,2694,2710,2716,2842,2851,2864,2866
+kernel32:volume	fail	523	volume.c:945
+kernelbase:file	ok	1
+kernelbase:memory	ok	2
+kernelbase:path	ok	4135
+kernelbase:process	fail	159	process.c:508
+kernelbase:security	ok	6
+kernelbase:sync	ok	68
+localspl:localmon	fail	98	localmon.c:1409
+localui:localui	ok	11
+lz32:lzexpand_main	ok	201
+mapi32:imalloc	ok	0
+mapi32:prop	ok	0
+mapi32:util	ok	0
+mf:mf	crash	0	mf.c:1795,3436,4367,5015,9128,9129,9150,9200,9205,9224,9229,12495,12502,12509,12510
+mf:topology	crash	0	topology.c:3407,3464,3528,3532,3533,3537,3538,3542,3543,3547,3548,3555
+mf:transform	crash	0	transform.c:8558
+mfmediaengine:mfmediaengine	fail	842	mfmediaengine.c:1391,2192,2195,2197,2204,2206,2266,2557,2626,2902,2905,2911,2923,2933,3003,3006
+mfplat:mfplat	fail	5709755	mfplat.c:1103,1617,1658,1678,1708,1730,2587,2589,2662,2663,2719,2773,2774,3236,3237,3368,3369,3371,3377,3390,3394,3395,3400,3401,3437,3440,3460,3463,3467,3478,3487,3790,3804,3805,3806,4006,4174,4193,4530,4537,4541,4559,4600,4681,4689,5037,5041,5110,5315,5324,5330,5340,5349,5360,5365,5813,5879,6429,6446,6447,6453,6474,7580,7665,7668,7888,7906,8030,8681,8695,8915,8925,8926,8929,8930,8949,8954,8964,8965,8966,8975,8979,8980,9002,9003,9004,9014,9019,9020,9061,9062,9065,9066,9271,9274,9496,9498,9500,9502,9503,9505,9527,9652,9715,9717,9719,9721,9724,9758,9760,9777,9779,9805,9807,9822,9824,9839,9841,9863,9872,9924,9969,9979,9981,10054,10089,10101,10236,10246,10297,10709,10738,11701,11706,11735,11737,11739,11745,11747,11749,11878,12656,12697,12731,12734,12737,12839,12873,12927,12933,12967,13049,13161,13316,13317,13362,13386,13496,13739,13758,13983,14149,14244,14247,14250,14306,14308,14426,14496,14501,14505,14506,14507,14516,14520,14521,14522,14588,14591,14594,14618,14650,14652,14679,14688,14819,14889,14894,14898,14899,14900,14909,14913,14914,14915,14955,14958,14961,15066,15069,15072,15094,15106,15500
+mfplay:mfplay	crash	0	mfplay.c:313
+mfreadwrite:mfplat	crash	0	mfplat.c:945,1164,3081,3086,3091
+mfsrcsnk:mfsrcsnk	crash	0	mfsrcsnk.c:1021,1024
+mlang:mlang	ok	5861
+mmcndmgr:mmcndmgr	ok	1
+mmdevapi:capture	ok	1
+mmdevapi:dependency	ok	11
+mmdevapi:mmdevenum	ok	69
+mmdevapi:propstore	ok	52
+mmdevapi:render	ok	5181
+mmdevapi:spatialaudio	ok	3
+mp3dmod:mp3dmod	ok	0
+mpr:mpr	ok	341
+msacm32:msacm	fail	1313	msacm.c:956,980,981,982,984,988,1326,1337,1351
+msado15:msado15	ok	2032
+msasn1:asn1	fail	203	asn1.c:80,82
+mscms:profile	ok	220
+mscoree:comtest	ok	0
+mscoree:debugging	ok	0
+mscoree:metahost	ok	0
+mscoree:mscoree	ok	0
+msctf:inputprocessor	fail	298	inputprocessor.c:1441
+msdasql:provider	ok	209
+msdmo:msdmo	ok	46
+msftedit:richole	ok	36
+msi:action	ok	3334
+msi:automation	ok	936
+msi:db	ok	20363
+msi:format	ok	1005
+msi:install	fail	4122	install.c:2410,2413,2419,2472,6673,6676,6710,6714,6716,6717,6718,6719,6720,6721
+msi:msi	ok	4426
+msi:package	ok	4120
+msi:patch	ok	329
+msi:record	ok	221
+msi:source	ok	788
+msi:suminfo	ok	140
+mspatcha:apply_patch	ok	2145
+msrle32:msrle	ok	45
+msscript.ocx:msscript	fail	1842	msscript.c:2517
+mstask:task	ok	152
+mstask:task_scheduler	ok	142
+mstask:task_trigger	ok	257
+msvcirt:msvcirt	ok	6027
+msvcp100:misc	missing	0
+msvcp100:string	missing	0
+msvcp110:msvcp110	missing	0
+msvcp120:msvcp120	missing	0
+msvcp140:msvcp140	missing	0
+msvcp140_1:msvcp140_1	missing	0
+msvcp140_2:math	missing	0
+msvcp140_atomic_wait:msvcp140_atomic_wait	missing	0
+msvcp60:ios	missing	0
+msvcp60:string	missing	0
+msvcp90:ios	missing	0
+msvcp90:misc	missing	0
+msvcp90:string	missing	0
+msvcr100:msvcr100	missing	0
+msvcr110:msvcr110	missing	0
+msvcr120:msvcr120	missing	0
+msvcr70:msvcr70	fail	13	msvcr70.c:44,46,48
+msvcr71:msvcr71	fail	13	msvcr71.c:44,46,48
+msvcr80:msvcr80	missing	0
+msvcr90:msvcr90	missing	0
+msvcrt:cpp	ok	629
+msvcrt:data	ok	16
+msvcrt:dir	ok	367
+msvcrt:environ	ok	110
+msvcrt:file	ok	1152
+msvcrt:heap	ok	1136
+msvcrt:locale	fail	451	locale.c:512
+msvcrt:misc	ok	833
+msvcrt:printf	ok	1016
+msvcrt:scanf	fail	152	scanf.c:427
+msvcrt:signal	ok	15
+msvcrt:string	fail	410075	string.c:1833,1837,1842,1846,1850
+msvcrt:time	fail	341	time.c:186,258
+msvcrtd:debug	ok	4
+msvfw32:drawdib	ok	20
+msvfw32:mciwnd	fail	93	mciwnd.c:304,305,306,307,315,316,317,318,328,329,330,331,341,357,358,366,371
+msvfw32:msvfw	fail	617	msvfw.c:61,66,71,76,81,86,221,226,244
+msxml3:domdoc	crash	0	domdoc.c:6918,7471,12959,12963
+msxml3:httpreq	ok	115
+msxml3:saxreader	ok	7635
+msxml3:schema	ok	643
+msxml3:xmldoc	ok	535
+msxml3:xmlparser	ok	14
+msxml3:xmlview	fail	20	xmlview.c:253
+msxml4:domdoc	missing	0
+msxml4:saxreader	missing	0
+msxml4:schema	missing	0
+msxml6:domdoc	ok	458
+msxml6:httpreq	ok	101
+msxml6:saxreader	ok	3472
+msxml6:schema	ok	296
+ncrypt:ncrypt	ok	453
+ndis.sys:ndis	ok	17
+net:net	ok	2
+netapi32:access	ok	165
+netapi32:apibuf	ok	20
+netapi32:ds	ok	7
+netapi32:wksta	fail	26	wksta.c:148
+netcfgx:netcfgx	ok	10
+netprofm:list	ok	43
+ninput:ninput	ok	89
+nsi:nsi	ok	1458
+ntdll:alpc	ok	1704
+ntdll:atom	fail	164064	atom.c:369,382,384,388,392,438,440,452,453,454
+ntdll:change	ok	82
+ntdll:directory	fail	7281	directory.c:867,1349,1355,1449
+ntdll:env	ok	608
+ntdll:error	ok	1448
+ntdll:exception	crash	0	exception.c:263,269,271,1357,1466,1496,2050,2051,2052,2053,2055,2058,2065,2066,2391,2490,9775,9914,10129,10213,10215,10222,10224,10558,10566,10587,10591,10634,10649,10866,11786,12600,12755,12770,12777,12788,12813,12819,12831,12841
+ntdll:file	fail	3006	file.c:698,1540,2298,2434,2537,2571,2951,2984,3055,3086,3155,4263,4293,4319,5425,5638,5682,6783
+ntdll:generated	ok	0
+ntdll:info	fail	2445	info.c:213,231,320,632,667,688,722,741,1563,2129,2136,2143,2307,2493,2501,2508,2517,2518,2537,2545,2587,2671,2675,2684,2898,3211,3220,3228,3236,3419,3466,3482,3850,3852,4206
+ntdll:large_int	fail	740	large_int.c:369
+ntdll:om	fail	5028	om.c:172,181,197,206,460,463,472,475,482,491,494,501,522,525,532,541,544,553,556,565,577,588,597,607,786,798,810,834,846,858,2180,2187,2217,2221,2233,2527,2766,2869,2881
+ntdll:path	fail	1018	path.c:195
+ntdll:pipe	fail	2347	pipe.c:403,877,954,1117,1754
+ntdll:port	fail	26	port.c:200,273,348
+ntdll:reg	ok	2274
+ntdll:rtl	fail	599913	rtl.c:2821,3051,3061
+ntdll:rtlbitmap	ok	378
+ntdll:rtlstr	fail	2178609	rtlstr.c:844,1684
+ntdll:string	ok	1973921
+ntdll:sync	ok	433
+ntdll:thread	fail	58	thread.c:386
+ntdll:threadpool	fail	4727	threadpool.c:413,1625,1645,1743,1776
+ntdll:time	ok	10656
+ntdll:unwind	ok	0
+ntdll:virtual	fail	2653	virtual.c:169,271,319,330,755,767,1145,1146,1163,1164,1520,1527,1839,1888,1897,1970,1979,2006,2159,2163,2168,2685,2691,2696,3305
+ntdll:wow64	fail	1294	wow64.c:306,1112,1118,1352,1353,1358,1359,2473,2474,2478,2479,2597,2632,2701,2808,2810,2811,2813,2818
+ntdsapi:ntdsapi	ok	54
+ntoskrnl.exe:ntoskrnl	missing	0
+ntprint:ntprint	ok	12
+odbc32:odbc32	ok	701
+odbccp32:misc	ok	296
+ole32:clipboard	fail	549	clipboard.c:610,752,1066,1134,1232,1278,1302,1311,1404,1441,1773,1779,1783,1793,1803,1815,1825,1835,1847,1857,1867,1920,1921
+ole32:compobj	fail	1223	compobj.c:1934,3055,3179,3190,3202,3226,3255,3277,3291,3363,3389,3421,3439
+ole32:defaulthandler	ok	36
+ole32:dragdrop	ok	674
+ole32:errorinfo	ok	19
+ole32:hglobalstream	ok	277
+ole32:marshal	ok	1164
+ole32:moniker	crash	0	moniker.c:64,949,956,969,975,1032,1320,1321,2076
+ole32:ole2	ok	3138
+ole32:ole_server	ok	33
+ole32:propvariant	ok	1590
+ole32:stg_prop	ok	258
+ole32:storage32	ok	19032
+ole32:usrmarshal	fail	750	usrmarshal.c:273,305,1247
+oleacc:main	ok	1275
+oleaut32:dispatch	ok	67
+oleaut32:olefont	ok	2430
+oleaut32:olepicture	fail	3595	olepicture.c:321,322
+oleaut32:safearray	ok	11563
+oleaut32:tmarshal	ok	823
+oleaut32:typelib	fail	7715	typelib.c:1606,1610
+oleaut32:usrmarshal	fail	711	usrmarshal.c:1122,1178,1265,1311,1589,1592
+oleaut32:varformat	ok	890
+oleaut32:vartest	fail	1039527	vartest.c:1881,1894,1931,2003,2017,8626
+oleaut32:vartype	ok	2517740
+oledb32:convert	ok	11237
+oledb32:database	ok	272
+oledb32:marshal	ok	20
+oledlg:main	ok	66
+opcservices:opcservices	ok	686
+opengl32:opengl	fail	5780	opengl.c:3002
+packager:oleobj	ok	16
+pdh:pdh	fail	302	pdh.c:1164
+prntvpt:prntvpt	fail	120	prntvpt.c:64,102
+propsys:propsys	fail	1222	propsys.c:2559
+psapi:psapi_main	fail	970	psapi_main.c:652
+pstorec:pstorec	ok	3
+qasf:asfreader	ok	264
+qasf:dmowrapper	ok	1239
+qcap:audiorecord	fail	744	audiorecord.c:997
+qcap:avico	ok	250
+qcap:avimux	ok	268
+qcap:capturegraph	ok	1233
+qcap:filewriter	ok	219
+qcap:qcap	ok	150
+qcap:smartteefilter	ok	459
+qcap:videocapture	ok	1
+qdvd:graph	ok	27
+qdvd:navigator	ok	47
+qedit:mediadet	ok	178
+qedit:nullrenderer	ok	320
+qedit:samplegrabber	ok	428
+qedit:timeline	ok	806
+qmgr:enum_files	ok	25
+qmgr:enum_jobs	ok	50
+qmgr:file	ok	8
+qmgr:job	ok	100
+qmgr:qmgr	ok	12
+quartz:acmwrapper	ok	157
+quartz:avidec	ok	873
+quartz:avisplit	ok	921
+quartz:colorconv	ok	5458
+quartz:dsoundrender	ok	779
+quartz:filesource	ok	3377
+quartz:filtergraph	fail	6469	filtergraph.c:153,155,157,159,163,165,167,169,170,171,172,173,176,178,180,182,184,187,189,191,193,195,197,200,202,205,208,209,211,212,214,215,217,218,221,223,224,225,228,230,231,232,235,237,238,239,242,244,245,246,252,254,256,258,259,260,261,262,265,267,270,272,274,277,279,281,283,285,287,290,292,295,298,299,301,302,304,305,307,308,311,313,314,315,318,320,321,322,325,327,328,329,332,334,335,336,340,344,389,390,393,397,399,403,501,504,535,555,559,844
+quartz:filtermapper	ok	330
+quartz:memallocator	ok	488
+quartz:mpegaudio	crash	0	mpegaudio.c:737,740,745,750,755,1136,1140,1142
+quartz:mpeglayer3	crash	0	mpeglayer3.c:738,743,1124,1129,1131
+quartz:mpegsplit	ok	657
+quartz:mpegvideo	crash	0	mpegvideo.c:697,702,1362,1373,1375,1527
+quartz:passthrough	ok	23
+quartz:systemclock	ok	85
+quartz:videorenderer	ok	2513
+quartz:vmr7	ok	2974
+quartz:vmr9	ok	4026
+quartz:waveparser	ok	320
+qwave:qos	ok	18
+rasapi32:rasapi	ok	23
+reg:add	ok	685
+reg:copy	ok	502
+reg:delete	ok	142
+reg:export	ok	305
+reg:import	ok	3787
+reg:query	ok	148
+regedit:regedit	ok	3084
+riched20:editor	ok	10702
+riched20:richole	fail	183120	richole.c:1266,1269
+riched20:txtsrv	ok	213
+riched32:editor	fail	828	editor.c:437,444
+rometadata:rometadata	ok	2107
+rpcrt4:cstub	ok	213
+rpcrt4:generated	ok	0
+rpcrt4:ndr_marshall	ok	31973
+rpcrt4:rpc	fail	16511	rpc.c:563
+rpcrt4:rpc_async	ok	19
+rpcrt4:server	ok	2281
+rsaenh:rsaenh	fail	4585	rsaenh.c:751,1517
+rtworkq:rtworkq	ok	152
+sapi:automation	ok	5
+sapi:mmaudio	ok	62
+sapi:resource	ok	10
+sapi:stream	ok	73
+sapi:token	ok	229
+sapi:tts	ok	433
+sc:sc	ok	338
+schannel:main	ok	36
+schedsvc:atsvcapi	ok	34
+schedsvc:rpcapi	ok	153
+schtasks:schtasks	ok	58
+scrobj:scrobj	ok	329
+scrrun:dictionary	fail	580	dictionary.c:615,617,641,643,650,652
+scrrun:filesystem	fail	8957	filesystem.c:624,632
+secur32:main	ok	16
+secur32:negotiate	ok	60
+secur32:ntlm	ok	417
+secur32:schannel	fail	131	schannel.c:192,195,221,257,468,473,640,700,1660,1928,1942,1943,1955,1960,1965,1977,1980,1986,1990,1993,2000,2001,2003,2005,2006,2013,2022,2027,2028,2029,2037,2042,2043,2044
+secur32:secur32	ok	236
+serialui:confdlg	ok	74
+services:service	ok	1043
+setupapi:devinst	ok	4382
+setupapi:dialog	ok	20
+setupapi:diskspace	ok	228
+setupapi:install	ok	1038
+setupapi:misc	ok	125
+setupapi:parser	ok	1046
+setupapi:query	ok	95
+setupapi:setupcab	ok	134
+setupapi:stringtable	ok	72
+shcore:shcore	ok	240
+shdocvw:shortcut	ok	2
+shell32:appbar	ok	174
+shell32:assoc	ok	64
+shell32:autocomplete	ok	294
+shell32:brsfolder	ok	28
+shell32:ebrowser	ok	655
+shell32:generated	ok	0
+shell32:progman_dde	fail	223	progman_dde.c:228,293,355,360,368,383,478,484
+shell32:recyclebin	ok	10
+shell32:shelldispatch	fail	389	shelldispatch.c:509
+shell32:shelllink	fail	991	shelllink.c:1354,1366
+shell32:shellole	ok	260
+shell32:shellpath	ok	2256
+shell32:shfldr_special	ok	102
+shell32:shlexec	fail	1808	shlexec.c:2147
+shell32:shlfileop	ok	1715
+shell32:shlfolder	ok	2886
+shell32:shlview	fail	217	shlview.c:746,750,1125,1147
+shell32:string	ok	5
+shell32:systray	fail	10	systray.c:49,50,57,61,75,76,84,88
+shlwapi:assoc	ok	35
+shlwapi:clist	fail	236	clist.c:374
+shlwapi:clsid	ok	171
+shlwapi:generated	ok	0
+shlwapi:istream	ok	21600
+shlwapi:ordinal	fail	456	ordinal.c:528
+shlwapi:path	ok	66836
+shlwapi:shreg	ok	63
+shlwapi:string	ok	36355
+shlwapi:thread	ok	14
+shlwapi:url	ok	93343
+slc:slc	fail	10	slc.c:48
+snmpapi:util	ok	78
+spoolss:spoolss	ok	18
+sti:sti	ok	9
+sxs:cache	ok	9
+sxs:name	ok	163
+sxs:sxs	ok	8
+t2embed:t2embed	ok	2791
+tapi32:tapi	ok	7
+tasklist:tasklist	ok	78
+taskschd:scheduler	ok	573
+tdh:tdh	ok	10
+threadpoolwinrt:threadpool	ok	69
+thumbcache:thumbcache	ok	2
+timeout:timeout	ok	14
+titania/combase:apartment	ok	14
+titania/kernel32:objects	ok	55
+titania/ws2_32:names	ok	26
+twain_32:dsm	ok	8
+twinapi.appcore:twinapi	ok	73
+ucrtbase:cpp	ok	36
+ucrtbase:environ	ok	120
+ucrtbase:file	ok	524
+ucrtbase:misc	ok	199082
+ucrtbase:printf	ok	1954
+ucrtbase:scanf	ok	381
+ucrtbase:string	ok	787359
+ucrtbase:thread	ok	60
+uianimation:uianimation	ok	14
+uiautomationcore:uiautomation	fail	8185	uiautomation.c:674,780,798,921,3398,3399,3400,3403,3404,3739,3742,3875,3898,3973,3976,3995,4018,4019,4020,4021,4042,4045,4046,4047,4066,4103,4121,4122,4123,4124,4145,4146,4147,4148,4216,4217,4238,4239,4275,4276,4414,4416,4443,4446,4475,4476,4477,4478,4479,4480,4481,4482,4483,4484,4485,4496,4514,4515,4516,4527,4543,4545,4546,4547,4553,4556,4605,4639,4642,4643,4644,4645,4646,4647,4648,4649,4650,4651,4652,4653,4654,4667,4673,4679,4697,4700,4703,4704,4711,4720,4723,4732,4735,4741,4752,4758,4759,4766,4775,4778,4787,4790,4796,4800,4809,4810,4831,4835,4836,4837,4838,4839,4842,4848,4854,4897,4898,4899,4900,4901,4902,4903,4904,4905,4906,4907,4908,4909,4929,4930,4931,4932,4933,4934,4941,4943,4944,4945,4946,4957,4964,4975,4980,4987,4992,5013,5014,5022,5053,5061,5063,5072,5074,5095,5101,5108,5116,5123,5127,5140,5141,5148,5150,5174,5176,5190,5192,5206,5208,5220,5234,5237,5243,5265,5316,5325,5326,5327,5337,5338,5340,5358,5359,5369,5373,5405,5410,5445,5455,5466,5467,5468,5469,5470,5471,5472,5484,5487,5496,5505,5516,5524,5556,5557,5558,5559,5560,5561,5562,5563,5564,5565,5566,5567,5568,5579,5590,5607,5608,5609,5610,5611,5612,5613,5614,5620,5623,5632,5646,5647,5648,5649,5650,5651,5657,5660,5665,5688,5689,5690,5691,5692,5693,5694,5695,5696,5697,5698,5699,5710,5715,5735,5736,5737,5738,5739,5740,5741,5742,5743,5744,5745,5746,5752,5755,5760,5781,5782,5783,5784,5785,5786,5787,5788,5789,5790,5801,5811,5827,5828,5845,5852,5865,5877,6430,6525,6558,6573,6579,6581,6585,6605,6615,6617,6621,6640,6646,6648,6651,6653 +595
+urlmon:generated	ok	0
+urlmon:misc	fail	1959	misc.c:740
+urlmon:protocol	fail	6628	protocol.c:3261,3267,3662,3668
+urlmon:sec_mgr	fail	667	sec_mgr.c:734,794,1816
+urlmon:stream	ok	62
+urlmon:uri	ok	59121
+urlmon:url	fail	9665	url.c:3162,3589,3623,3625,3626,3631,3636,3731,3743,3746,3747,3749,3985
+user32:broadcast	ok	32
+user32:class	fail	2128	class.c:733,795,797,1033,1035,1110,2575
+user32:clipboard	fail	54972	clipboard.c:829
+user32:combo	ok	493
+user32:cursoricon	ok	5209
+user32:dce	ok	212
+user32:dde	ok	1032
+user32:dialog	fail	1122	dialog.c:1949
+user32:edit	ok	263167
+user32:generated	ok	0
+user32:input	fail	6216	input.c:754,755,2122,2228,2229,2230,2477,2480,2612,2673,6379,6388
+user32:listbox	ok	1520
+user32:menu	fail	14864	menu.c:3529
+user32:monitor	fail	2271	monitor.c:762,2557
+user32:msg	fail	35259	msg.c:5345,5730,7788,8222,10772,12757,16074,16538,20413,20434,20454
+user32:resource	ok	140
+user32:scroll	fail	243	scroll.c:121,658,680,684,780,792,802,803,804
+user32:static	fail	509	static.c:372,373
+user32:sysparams	fail	7409	sysparams.c:675,682,1019,3959,4149,4159,4209,4213,4251,4335,4339
+user32:text	ok	656280
+user32:uitools	ok	42
+user32:win	fail	64583	win.c:1838,3911,3922,3925,3928,11726,11728
+user32:winstation	ok	334
+user32:wsprintf	ok	86
+userenv:userenv	fail	190	userenv.c:167
+usp10:usp10	fail	13477	usp10.c:1704
+uxtheme:system	ok	22343
+vbscript:caller	ok	116
+vbscript:createobj	ok	575
+vbscript:run	fail	68036	run.c:1363
+vbscript:vbscript	ok	3205
+vccorlib140:vccorlib	missing	0
+vcomp110:vcomp110	missing	0
+vcomp:vcomp	missing	0
+version:info	fail	263	info.c:909,915,918,920,925,928,934,937,939,944,946,955
+version:install	ok	43
+virtdisk:virtdisk	ok	9
+vulkan-1:vulkan	fail	663	vulkan.c:862,882,1705,1708,1711,1713,1715,1716,1734,1736,1756,1763,1766,1768,1769,1776,1778,1779
+wbemdisp:wbemdisp	ok	216
+wbemprox:query	ok	1219
+wbemprox:services	ok	70
+webservices:channel	ok	415
+webservices:msg	ok	584
+webservices:proxy	ok	122
+webservices:reader	ok	3795
+webservices:url	ok	274
+webservices:writer	fail	2642	writer.c:3071
+wer:main	ok	59
+wevtapi:wevtapi	ok	10
+wiaservc:wia	ok	7
+win32u:d3dkmt	crash	0	d3dkmt.c:235,236,237,238,239,240,242,243,246,247,248,249,293,294,295,335,498,519,4590,4697,4700,4735,4749,4894,4907,4922,4927,5451,5453,5458,5464,5470,5476,5482,5490,5498,5500,5505,5513,5515,5520,5532,5533,5542,5543,5561
+win32u:win32u	ok	37890
+windows.applicationmodel:model	fail	143	model.c:426,429,430,434
+windows.devices.bluetooth:bluetooth	ok	106
+windows.devices.enumeration:devices	ok	3880
+windows.devices.radios:radios	ok	51
+windows.devices.usb:usb	ok	18
+windows.gaming.input:input	ok	60
+windows.gaming.ui.gamebar:gamebar	ok	15
+windows.globalization:globalization	ok	108
+windows.graphics:graphics	ok	9
+windows.media.devices:devices	ok	24
+windows.media.mediacontrol:mediacontrol	ok	76
+windows.media.playback.backgroundmediaplayer:playback	ok	12
+windows.media.playback.mediaplayer:mediaplayer	ok	20
+windows.media.speech:speech	fail	488	.speech.c:1974 speech.c:1079,1151,1197,1506,1510,1511,1557,1685,1693,1696,1725,1741,1769,1772,1872,1943,1947,1951,1955,1959,1966,1989,2009,2031,2034,2042,2082,2103
+windows.media:media	ok	45
+windows.networking.connectivity:connectivity	ok	14
+windows.networking.hostname:hostname	ok	25
+windows.perception.stub:perception	fail	75	perception.c:241
+windows.security.authentication.onlineid:onlineid	ok	19
+windows.security.credentials.ui.userconsentverifier:verifier	ok	47
+windows.storage.applicationdata:data	ok	12
+windows.storage:storage	fail	237	storage.c:317
+windows.system.profile.systemid:systemid	ok	27
+windows.system.profile.systemmanufacturers:smbios	ok	9
+windows.ui.core.textinput:textinput	ok	35
+windows.ui.xaml:xaml	ok	10
+windows.ui:corewindow	ok	12
+windows.ui:uisettings	ok	198
+windows.web:web	ok	321
+windowscodecs:bitmap	ok	659
+windowscodecs:bmpformat	ok	298
+windowscodecs:converter	crash	0	converter.c:1753
+windowscodecs:ddsformat	ok	3854
+windowscodecs:gifformat	ok	867
+windowscodecs:icoformat	ok	62
+windowscodecs:info	crash	0	info.c:171
+windowscodecs:jpegformat	fail	1	jpegformat.c:79
+windowscodecs:metadata	crash	0	metadata.c:5341,5441
+windowscodecs:palette	ok	2882
+windowscodecs:pngformat	ok	541
+windowscodecs:propertybag	ok	49
+windowscodecs:stream	ok	361
+windowscodecs:tiffformat	ok	990
+windowscodecs:wmpformat	ok	0
+windowscodecsext:transform	ok	6
+wing32:wing32	ok	5
+winhttp:notification	timeout	0	notification.c:305
+winhttp:url	ok	245
+winhttp:winhttp	crash	0	winhttp.c:358,359,464,491,492,496,500,504,506,507,1148,1151,1156,1157,1221,1227,1228,1230
+wininet:ftp	ok	1
+wininet:generated	ok	0
+wininet:http	timeout	0	http.c:357,983,1036,1047,1057,1060,1061,1062,1063,1065,1072,1082,1083,1087,1088,1094,1095,1100,1101,1102,1103,1108,1113,1114,1121,1124,1129,1132,1133,1134,1136,1143,1153,1292,1504,1514,1517,1518,1519,1520,1523,1554,1565,1638,7492,7495,7496,7497,7500,7501,7502,7503,7508,7509,7513,7514,7548,7553,7554,7563,7585,7586,7592,7593,7599,7602,7603,7604,7605,7807,8256,8257,8262,8263
+wininet:internet	ok	1691
+wininet:url	ok	1478
+wininet:urlcache	ok	389
+winmm:capture	ok	13
+winmm:generated	ok	0
+winmm:joystick	ok	34
+winmm:mci	fail	593	mci.c:1332,1428,1610,1614,1620,1623,1631,1637,1641,1643,1649,1657,1670,1674,1677,1681,1683,1686,1688,1691,1693,1698,1702,1706,1710,1715,1720,1721,1728,1732,1736,1737,1742,1743,1744,1750,1751,1756,1758,1763,1764,1765,1768,1769,1775,1776,1781,1783,1786,1814,1820,1821,1826,1834,1835,1839,1844,1850,1854,1859,1863,1867,1871,1876,1881,1886,1887,1892,1896,1899,1956,1961,1963,1965,1968,1969,1977,1981,1982,1986
+winmm:mcicda	ok	6
+winmm:midi	ok	406
+winmm:mixer	ok	56
+winmm:mmio	ok	367
+winmm:timer	ok	88
+winmm:wave	fail	7515	wave.c:1912,1916,1919
+winscard:winscard	ok	3
+winspool.drv:info	ok	509
+winsqlite3:winsqlite3	ok	16
+wintab32:context	ok	8
+wintrust:asn	ok	211
+wintrust:crypt	ok	366
+wintrust:register	ok	40
+wintrust:softpub	ok	331
+wintypes:wintypes	ok	1255
+wlanapi:wlanapi	ok	40
+wldap32:ber	ok	9
+wldap32:parse	fail	129	parse.c:208,210,212,219,221,223,230,232,236,243,245,247,262,264,266,273,275,277,284,286,290,297,299,301,314,318,320,327,329,331,333,340,344,346,348,352,359,361,363,365,367,611,613
+wldp:wldp	fail	6	wldp.c:44
+wmiutils:path	ok	277
+wmp:media	ok	204
+wmp:oleobj	ok	177
+wmvcore:wmvcore	crash	0	wmvcore.c:4039,4040,4059,4063,4068,4071,4075,4078,4079,4082,4085,4089,4094,4097,4101,4104,4105,4108,4111,4115,4120,4122,4124,4126,4132,4135,4336,4337,4341,4342,4343,4350,4352
+wpc:wpc	ok	1
+wpcap:wpcap	fail	25	wpcap.c:161,164
+wpnapps:wpnapps	ok	63
+ws2_32:afd	ok	1334
+ws2_32:protocol	crash	0	protocol.c:1909,1910,1920,1921,1932,1933,1943,1944,1959,1960,2070,2072,2074
+ws2_32:sock	fail	2673139	sock.c:1598,3993,3997,3999,4019,4023,4025,4049,4057,4081,4082,4084,12003,12013,12019,12032,12033,12043,12063,12064,12075,12103,13106,13112,13121,13122,13123,13133,13161,13167,13168,13169,14628,14637,14646,14657
+wscript:run	ok	347
+wsdapi:address	ok	102
+wsdapi:discovery	ok	157
+wsdapi:memory	ok	104
+wsdapi:msgparams	ok	68
+wsdapi:xml	ok	179
+wshom.ocx:wshom	ok	199
+wsnmp32:wsnmp	ok	4
+wtsapi32:wtsapi	ok	219
+xactengine3_7:xact3	missing	0
+xaudio2_7:xaudio2	missing	0
+xaudio2_8:xaudio2	fail	509	xaudio2.c:1514
+xcopy:xcopy	ok	26
+xinput1_3:xinput	ok	151
+xmllite:reader	ok	1922
+xmllite:writer	fail	2735	writer.c:174,180,1541,1568,2120,2123,2174
