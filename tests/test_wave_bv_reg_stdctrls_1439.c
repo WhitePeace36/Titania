@@ -323,6 +323,7 @@ static void test_combo_edit_focus_and_redraw(void)
     HWND ro_edit = CreateWindowExA(0, "Edit", "readonly", WS_CHILD | WS_VISIBLE | ES_READONLY,
                                    5, 150, 120, 24, par, (HMENU)43, hi, NULL);
     CHECK(ro_edit != NULL, "create readonly edit");
+    SetFocus(ro_edit);
     SendMessageA(ro_edit, EM_SETSEL, 0, 0);
     reset_log();
     g_recording = 1;

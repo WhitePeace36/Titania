@@ -8205,3 +8205,9 @@ src/user32_misc.cpp            ^(wave_by_u32_burn3_1439|msgqueue)\b
 src/user32_rawinput.cpp        ^(wave_by_u32_burn3_1439|rawinput)\b
 src/user32_xproc.cpp           ^(wave_by_u32_burn3_1439|xwindow|rawinput)\b
 tests/test_wave_by_u32_burn3_1439.c ^wave_by_u32_burn3_1439\b
+src/marshal.cpp                ^(wave_cc_u32_aux_marshal_1439|wave_1030_sweep80_msxml|marshal)\b
+src/stdctrls.cpp               ^(wave_cc_u32_aux_marshal_1439|wave_bv_reg_stdctrls_1439|combobox|comctl32)\b
+src/clipboard.cpp              ^(wave_cc_u32_aux_marshal_1439|clipboard)\b
+src/devenum.cpp                ^(wave_cc_u32_aux_marshal_1439|hid)\b
+src/registry.cpp               ^(wave_cc_u32_aux_marshal_1439|registry)\b
+tests/test_wave_cc_u32_aux_marshal_1439.c ^wave_cc_u32_aux_marshal_1439\b

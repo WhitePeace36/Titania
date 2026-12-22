@@ -7322,8 +7322,10 @@ static WINAPI HANDLE tt_RegisterDeviceNotificationW(HANDLE recipient, void *filt
 }
 static WINAPI BOOL tt_UnregisterDeviceNotification(HANDLE h)
 {
-    if (!h || !remove_notif((Notif *)h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    return TRUE;
+    if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (remove_notif((Notif *)h)) return TRUE;
+    tt_set_last_error(tt_mem_readable(h, sizeof(DWORD)) ? ERROR_INVALID_HANDLE : 1066 /* ERROR_SERVICE_SPECIFIC_ERROR */);
+    return FALSE;
 }
 
 #define CM_EXPORTS \

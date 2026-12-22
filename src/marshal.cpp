@@ -20,6 +20,7 @@
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/com_alloc.h"
+#include <deque>
 #include <memory>
 #include <new>
 #include <pthread.h>
@@ -27,6 +28,7 @@
 #include "util/random.h"
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 TT_GUID(IID_IMarshal_,        0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -498,6 +500,8 @@ std::vector<StubMgr *> active_stubs;
 std::vector<InprocProxyManager *> active_proxies;
 std::vector<Entry> table;
 std::unordered_map<uint64_t, size_t> cookie_idx;
+std::deque<uint64_t> disc_oids_q;
+std::unordered_set<uint64_t> disc_oids;
 uint64_t next_oid = 1;
 uint64_t next_cookie = 1;
 
@@ -1193,6 +1197,7 @@ public:
         StubMgr *sm = nullptr;
         bool adopted_strong = false;
         bool pinned = false;
+        bool was_disconnected = false;
         {
             tt::ScopedLock l(table_lock);
             if (weak) {
@@ -1222,6 +1227,7 @@ public:
                     }
                 }
             }
+            if (!sm) was_disconnected = disc_oids.count(std_ref.oid) != 0;
         }
         auto unpin_sm = [&]() {
             if (!pinned) return;
@@ -1230,7 +1236,7 @@ public:
             pinned = false;
         };
         if (!sm) {
-            if (!normal) return CO_E_OBJNOTREG;
+            if (!normal) return (was_disconnected && src_apt == dst_apt) ? CO_E_OBJNOTCONNECTED : CO_E_OBJNOTREG;
             if (src_apt >= 0 && dst_apt >= 0 && src_apt != dst_apt)
                 return make_disconnected_proxy(src_apt, target_iid, out);
             return CO_E_OBJNOTCONNECTED;
@@ -1930,7 +1936,15 @@ void disconnect(tt::IUnknown *identity)
                 pthread_cond_wait(&table_cv, &table_lock);
                 continue;
             }
+            uint64_t oid = sm->oid;
             td = stub_detach_locked(sm);
+            if (td.sm && disc_oids.insert(oid).second) {
+                disc_oids_q.push_back(oid);
+                while (disc_oids_q.size() > 4096) {
+                    disc_oids.erase(disc_oids_q.front());
+                    disc_oids_q.pop_front();
+                }
+            }
             break;
         }
     }

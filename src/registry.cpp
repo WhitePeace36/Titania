@@ -2700,6 +2700,62 @@ void seed_defaults()
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
     Key *fips = walk(cs001, u"Control\\Lsa\\FipsAlgorithmPolicy", true);
     if (!has(fips, u"Enabled")) set_dword(fips, u"Enabled", 0);
+    /* Standard Windows keyboard layout registry entries (used by GetKeyboardLayoutNameW callers, user32:input:795) */
+    {
+        Key *kls = walk(cs001, u"Control\\Keyboard Layouts", true);
+        static const struct { const char16_t *klid; const char *file, *text; } layouts[] = {
+            { u"00000409", "KBDUS.DLL",  "US" },
+            { u"00000407", "KBDGR.DLL",  "German" },
+            { u"00000807", "KBDSG.DLL",  "Swiss German" },
+            { u"0000040c", "KBDFR.DLL",  "French" },
+            { u"0000080c", "KBDBE.DLL",  "Belgian French" },
+            { u"00000809", "KBDUK.DLL",  "United Kingdom" },
+            { u"00001809", "KBDIR.DLL",  "Irish" },
+            { u"00001009", "KBDCA.DLL",  "Canadian French" },
+            { u"0000040a", "KBDSP.DLL",  "Spanish" },
+            { u"0000080a", "KBDLA.DLL",  "Latin American" },
+            { u"00000816", "KBDPO.DLL",  "Portuguese" },
+            { u"00000416", "KBDBR.DLL",  "Portuguese (Brazil ABNT)" },
+            { u"00000410", "KBDIT.DLL",  "Italian" },
+            { u"00000413", "KBDNE.DLL",  "Dutch" },
+            { u"0000041d", "KBDSW.DLL",  "Swedish" },
+            { u"00000414", "KBDNO.DLL",  "Norwegian" },
+            { u"00000406", "KBDDA.DLL",  "Danish" },
+            { u"0000040b", "KBDFI.DLL",  "Finnish" },
+            { u"0000040f", "KBDIC.DLL",  "Icelandic" },
+            { u"00000415", "KBDPL1.DLL", "Polish (Programmers)" },
+            { u"00000405", "KBDCZ.DLL",  "Czech" },
+            { u"0000041b", "KBDSL.DLL",  "Slovak" },
+            { u"0000040e", "KBDHU.DLL",  "Hungarian" },
+            { u"00000424", "KBDCR.DLL",  "Slovenian" },
+            { u"0000041a", "KBDCR.DLL",  "Standard" },
+            { u"00000418", "KBDRO.DLL",  "Romanian (Legacy)" },
+            { u"00000402", "KBDBGPH.DLL","Bulgarian (Typewriter)" },
+            { u"00000408", "KBDHE.DLL",  "Greek" },
+            { u"0000041f", "KBDTUQ.DLL", "Turkish Q" },
+            { u"00000419", "KBDRU.DLL",  "Russian" },
+            { u"00000422", "KBDUR.DLL",  "Ukrainian" },
+            { u"00000423", "KBDBLR.DLL", "Belarusian" },
+            { u"00000425", "KBDEST.DLL", "Estonian" },
+            { u"00000426", "KBDLV.DLL",  "Latvian" },
+            { u"00000427", "KBDLT1.DLL", "Lithuanian" },
+            { u"0000040d", "KBDHEB.DLL", "Hebrew" },
+            { u"00000401", "KBDA1.DLL",  "Arabic (101)" },
+            { u"00000429", "KBDFA.DLL",  "Persian" },
+            { u"00000411", "KBDJPN.DLL", "Japanese" },
+            { u"00000412", "KBDKOR.DLL", "Korean" },
+            { u"00000804", "KBDUS.DLL",  "Chinese (Simplified) - US Keyboard" },
+            { u"00000404", "KBDUS.DLL",  "Chinese (Traditional) - US Keyboard" },
+            { u"0000041e", "KBDTH0.DLL", "Thai Kedmanee" },
+            { u"0000042a", "KBDVNTC.DLL","Vietnamese" },
+            { u"00000439", "KBDINDEV.DLL","Devanagari - INSCRIPT" },
+        };
+        for (const auto &l : layouts) {
+            Key *k = walk(kls, l.klid, true);
+            if (!has(k, u"Layout File")) set_sz(k, u"Layout File", l.file);
+            if (!has(k, u"Layout Text")) set_sz(k, u"Layout Text", l.text);
+        }
+    }
     /* present on every Windows; Chromium's DNS config watcher refuses to start without them */
     walk(cs001, u"Services\\Tcpip\\Parameters", true);
     walk(cs001, u"Services\\Tcpip6\\Parameters", true);

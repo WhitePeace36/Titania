@@ -1749,8 +1749,31 @@ void render_delayed(void *p)
     delete j;
 }
 
-/* sent without waiting, as Windows does (Wine user32:clipboard: a viewer's thread that waits for the caller hung both) */
-void draw_clipboard(HWND viewer, HWND owner) { u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0); }
+/* sent without waiting, as Windows does (Wine user32:clipboard: a viewer's thread that waits for the caller hung both);
+ * suppress same-thread re-entrant WM_DRAWCLIPBOARD when a viewer modifies the clipboard inside its handler (msg.c:18844) */
+std::vector<pthread_t> draw_clip_tids;
+void draw_clipboard(HWND viewer, HWND owner)
+{
+    pthread_t self = pthread_self();
+    {
+        tt::ScopedLock lk(clip_lock);
+        for (pthread_t t : draw_clip_tids) if (pthread_equal(t, self)) return;
+        draw_clip_tids.push_back(self);
+    }
+    struct Guard {
+        pthread_t tid;
+        ~Guard() {
+            tt::ScopedLock lk(clip_lock);
+            for (size_t i = draw_clip_tids.size(); i-- > 0;) {
+                if (pthread_equal(draw_clip_tids[i], tid)) {
+                    draw_clip_tids.erase(draw_clip_tids.begin() + (ptrdiff_t)i);
+                    break;
+                }
+            }
+        }
+    } guard{ self };
+    u32<BOOL (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendNotifyMessageW")(viewer, 0x0308 /* WM_DRAWCLIPBOARD */, (WPARAM)owner, 0);
+}
 void notify_listeners()
 {
     std::vector<HWND> l; HWND viewer = nullptr, owner = nullptr;

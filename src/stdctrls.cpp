@@ -1143,7 +1143,7 @@ struct edit : ctl_base {
     int anchor = 0, caret = 0, undo_anchor = 0, undo_caret = 0;
     UINT limit = 30000;                 /* Windows' initial limit */
     bool modified = false, can_undo = false, focused = false, mouse = false;
-    bool created = false, in_dialog = false, no_redraw = false;
+    bool created = false, in_dialog = false, no_redraw = false, in_killfocus = false;
     UINT ime_status = 0;
     WCHAR password = 0;
     HANDLE font = nullptr;
@@ -1582,7 +1582,8 @@ void set_sel(HWND h, edit *e, int a, int c, bool paint_ctlcolor = false)
     scroll_to_caret(h, e);
     caret_update(h, e);
     invalidate(h);
-    if (paint_ctlcolor && sel_changed && !multiline(h) && !e->no_redraw && is_visible(h)) {
+    if (paint_ctlcolor && sel_changed && !multiline(h) && !e->no_redraw && is_visible(h) &&
+        (e->focused || e->in_killfocus || (style_of(h) & ES_NOHIDESEL))) {
         measure mm(h, e);
         bool st_clr = !enabled(h) || (style_of(h) & ES_READONLY);
         ctl_brush(h, mm.dc, st_clr ? WM_CTLCOLORSTATIC_ : WM_CTLCOLOREDIT_, st_clr ? COLOR_BTNFACE : COLOR_WINDOW);
@@ -1836,8 +1837,11 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
         if (InvalidateRect_) InvalidateRect_(h, nullptr, FALSE);
         HWND p = parent_of(h);
-        if (tt_is_combobox(p)) send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
-        else notify(h, EN_KILLFOCUS);
+        if (tt_is_combobox(p)) {
+            e->in_killfocus = true;
+            send(p, 0x0167 /* CBEC_KILLCOMBOFOCUS */, wp, 0);
+            if (!e->dead) e->in_killfocus = false;
+        } else notify(h, EN_KILLFOCUS);
         return 0;
     }
     case WM_KEYDOWN_: edit_key(h, e, wp); return 1;   /* Win11 26100: TRUE */
