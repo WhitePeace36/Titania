@@ -9421,7 +9421,9 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     bool closed_ = false;
     bool dispatch_stop_ = false;
     bool dispatch_pending_ = false;
+    bool dispatch_starting_ = false;
     HANDLE dispatch_thread_ = nullptr;
+    DWORD dispatch_tid_ = 0;
     std::vector<Direct3D11CaptureFrameImpl *> queue_;
     std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> arrived_handlers_;
 
@@ -9439,19 +9441,29 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
                     tt_nosuspend_leave();
                 }
                 if (self->dispatch_stop_) break;
+                if (!self->try_grab()) break;
                 self->dispatch_pending_ = false;
             }
             self->dispatch_frame_arrived();
+            bool stop = false;
+            {
+                tt::ScopedLock l(self->mu_);
+                stop = self->dispatch_stop_;
+            }
+            ULONG rem = self->Release();
+            if (stop || rem == 0) break;
         }
         return 0;
     }
 
-    void stop_dispatcher_off_lock(HANDLE th)
+    void stop_dispatcher_off_lock(HANDLE th, DWORD tid)
     {
         if (!th) return;
+        auto gctid = lookup_api<DWORD (WINAPI *)()>("kernel32", "GetCurrentThreadId");
         auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
         auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
-        if (wfso) wfso(th, 5000);
+        DWORD cur_tid = gctid ? gctid() : 0;
+        if (wfso && cur_tid != tid) wfso(th, INFINITE);
         if (ch) ch(th);
     }
 
@@ -9470,18 +9482,21 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             std::vector<Direct3D11CaptureFrameImpl *> drop_q;
             std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
             HANDLE th = nullptr;
+            DWORD tid = 0;
             {
                 tt::ScopedLock l(o->mu_);
                 o->closed_ = true;
                 o->dispatch_stop_ = true;
                 th = o->dispatch_thread_;
+                tid = o->dispatch_tid_;
                 o->dispatch_thread_ = nullptr;
+                o->dispatch_tid_ = 0;
                 pthread_cond_broadcast(&o->dispatch_cv_);
                 drop_dev = o->dev_; o->dev_ = nullptr;
                 drop_q.swap(o->queue_);
                 drop_h.swap(o->arrived_handlers_);
             }
-            o->stop_dispatcher_off_lock(th);
+            o->stop_dispatcher_off_lock(th, tid);
             for (auto *f : drop_q) if (f) f->Release();
             for (auto &kv : drop_h) if (kv.second) kv.second->release();
             if (drop_dev) { tt::AppCall app; drop_dev->Release(); }
@@ -9491,14 +9506,17 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     ~Direct3D11CaptureFramePoolImpl()
     {
         HANDLE th = nullptr;
+        DWORD tid = 0;
         {
             tt::ScopedLock l(mu_);
             dispatch_stop_ = true;
             th = dispatch_thread_;
+            tid = dispatch_tid_;
             dispatch_thread_ = nullptr;
+            dispatch_tid_ = 0;
             pthread_cond_broadcast(&dispatch_cv_);
         }
-        stop_dispatcher_off_lock(th);
+        stop_dispatcher_off_lock(th, tid);
         for (auto *f : queue_) if (f) f->Release();
         for (auto &kv : arrived_handlers_) if (kv.second) kv.second->release();
         if (dev_) { tt::AppCall app; dev_->Release(); }
@@ -9512,12 +9530,43 @@ public:
         if (dev_) { tt::AppCall app; dev_->AddRef(); }
     }
     void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    bool try_grab()
+    {
+        LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     void ensure_win_dispatcher()
     {
-        tt::ScopedLock l(mu_);
-        if (closed_ || dispatch_stop_ || dispatch_thread_) return;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || dispatch_stop_ || dispatch_thread_ || dispatch_starting_) return;
+            dispatch_starting_ = true;
+        }
         auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
-        if (ct) dispatch_thread_ = ct(nullptr, 0, dispatch_worker_proc, this, 0, nullptr);
+        DWORD tid = 0;
+        HANDLE th = ct ? ct(nullptr, 0, dispatch_worker_proc, this, 0, &tid) : nullptr;
+        HANDLE stop_th = nullptr;
+        DWORD stop_tid = 0;
+        {
+            tt::ScopedLock l(mu_);
+            dispatch_starting_ = false;
+            if (th) {
+                if (dispatch_stop_ || closed_) {
+                    stop_th = th;
+                    stop_tid = tid;
+                    pthread_cond_broadcast(&dispatch_cv_);
+                } else {
+                    dispatch_thread_ = th;
+                    dispatch_tid_ = tid;
+                    if (dispatch_pending_) pthread_cond_signal(&dispatch_cv_);
+                }
+            }
+        }
+        if (stop_th) stop_dispatcher_off_lock(stop_th, stop_tid);
     }
     bool enqueue_frame_only(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra, bool signal_async)
     {
@@ -9577,11 +9626,6 @@ public:
             }
             box->release();
         }
-    }
-    void push_frame_and_notify(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra)
-    {
-        if (enqueue_frame_only(w, h, ts_100ns, std::move(bgra), false))
-            dispatch_frame_arrived();
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9790,8 +9834,9 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         const char *th = getenv("TITANIA_TEST_HOOKS");
         const char *tw = getenv("TITANIA_TEST_WGC");
         if (p && th && !strcmp(th, "1") && tw && !strcmp(tw, "1")) {
+            p->ensure_win_dispatcher();
             std::vector<uint8_t> synth((size_t)sz.Width * (size_t)sz.Height * 4u, 0x7fu);
-            p->push_frame_and_notify(sz.Width, sz.Height, (int64_t)tt_qpc_100ns(), std::move(synth));
+            p->enqueue_frame_only(sz.Width, sz.Height, (int64_t)tt_qpc_100ns(), std::move(synth), true);
         }
     }
     if (p) p->Release();

@@ -253,7 +253,7 @@ static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t sr
         uint64_t uv_bytes = uv_stride * ch;
         if (y_stride > 65536ull || y_bytes + uv_bytes > src_len) return false;
         const uint8_t *uv = src + (size_t)y_bytes;
-        uint32_t uv_max_pair = uv_stride >= 2u ? (uint32_t)(uv_stride - 2u) : 0u;
+        uint32_t uv_max_pair = uv_stride >= 2u ? (uint32_t)((uv_stride - 2u) & ~1ull) : 0u;
         for (uint32_t y = 0; y < h; y++) {
             const uint8_t *yrow = src + (size_t)y * (size_t)y_stride;
             uint32_t cy = y / 2u;

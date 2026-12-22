@@ -706,6 +706,8 @@ typedef struct {
     int got_frame;
     MySizeInt32 got_size;
     int64_t got_ts;
+    DWORD invoke_tid;
+    HANDLE done_ev;
 } FrameArrivedHandler;
 
 static HRESULT WINAPI fah_qi(FrameArrivedHandler *o, REFIID iid, void **out)
@@ -720,6 +722,7 @@ static ULONG WINAPI fah_release(FrameArrivedHandler *o) { return (ULONG)Interloc
 static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *args)
 {
     (void)args;
+    o->invoke_tid = GetCurrentThreadId();
     o->calls++;
     if (sender) {
         WgcFrame *fr = NULL;
@@ -773,9 +776,47 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
             fr->v->Release(fr);
         }
     }
+    if (o->done_ev) SetEvent(o->done_ev);
     return S_OK;
 }
 static void *g_fah_vtbl[4] = { fah_qi, fah_addref, fah_release, fah_invoke };
+
+/* Re-review regression pin #1: reentrant remove_FrameArrived + Close + final Release inside FrameArrived on dispatcher thread */
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    MyEventToken tok;
+    HANDLE go_ev;
+    HANDLE done_ev;
+    int ran;
+    HRESULT rm_hr;
+    HRESULT close_hr;
+    DWORD close_ms;
+    DWORD invoke_tid;
+} ReentrantCloseHandler;
+
+static HRESULT WINAPI rch_invoke(ReentrantCloseHandler *o, WgcPool *sender, void *args)
+{
+    (void)args;
+    o->invoke_tid = GetCurrentThreadId();
+    if (o->go_ev) WaitForSingleObject(o->go_ev, 2000);
+    if (sender) {
+        o->rm_hr = sender->v->remove_FrameArrived(sender, o->tok);
+        WgcClosable *cl = NULL;
+        DWORD t0 = GetTickCount();
+        if (sender->v->QI(sender, &MY_IID_IClosable, (void **)&cl) == S_OK && cl) {
+            o->close_hr = cl->v->Close(cl);
+            cl->v->Release(cl);
+        }
+        o->close_ms = GetTickCount() - t0;
+        /* Drop guest's sole remaining ref from inside the dispatcher callback */
+        sender->v->Release(sender);
+    }
+    o->ran = 1;
+    if (o->done_ev) SetEvent(o->done_ev);
+    return S_OK;
+}
+static void *g_rch_vtbl[4] = { fah_qi, fah_addref, fah_release, rch_invoke };
 
 /* Review regression pin #7: custom guest IGraphicsCaptureItem returning huge dimensions */
 static HRESULT WINAPI huge_item_qi(FakeObj *o, REFIID iid, void **out)
@@ -887,7 +928,9 @@ static void test_wgc_screen_capture(int synth)
         CHECK(pool->v->TryGetNextFrame(pool, NULL) == E_POINTER);
         CHECK(pool->v->TryGetNextFrame(pool, &empty_fr) == S_OK && empty_fr == NULL);
 
-        FrameArrivedHandler fah = { g_fah_vtbl, 1, 0, 0, { 0, 0 }, 0 };
+        HANDLE fah_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+        CHECK(fah_ev != NULL);
+        FrameArrivedHandler fah = { g_fah_vtbl, 1, 0, 0, { 0, 0 }, 0, 0, fah_ev };
         MyEventToken tok = { 0 };
         CHECK(pool->v->add_FrameArrived(pool, (IUnknown *)&fah, NULL) == E_POINTER);
         CHECK(pool->v->add_FrameArrived(pool, (IUnknown *)0x1234, &tok) == E_INVALIDARG);
@@ -920,7 +963,9 @@ static void test_wgc_screen_capture(int synth)
             CHECK((GetTickCount() - t0) < 1000);
 
             if (synth) {
+                CHECK(WaitForSingleObject(fah_ev, 2000) == WAIT_OBJECT_0);
                 CHECK(fah.calls == 1 && fah.got_frame == 1);
+                CHECK(fah.invoke_tid != 0 && fah.invoke_tid != GetCurrentThreadId());
                 CHECK(fah.got_size.Width == item_sz.Width && fah.got_size.Height == item_sz.Height);
                 CHECK(fah.got_ts > 0);
             } else {
@@ -935,6 +980,8 @@ static void test_wgc_screen_capture(int synth)
         }
 
         CHECK(pool->v->remove_FrameArrived(pool, tok) == S_OK);
+        for (int wi = 0; wi < 200 && InterlockedCompareExchange(&fah.refs, 1, 1) > 1; wi++) Sleep(5);
+        if (fah_ev) CloseHandle(fah_ev);
         CHECK(fah.refs == 1);
 
         /* Review regression pin #7: huge guest IGraphicsCaptureItem::get_Size must be clamped/ignored without OOM/wrap */
@@ -967,6 +1014,62 @@ static void test_wgc_screen_capture(int synth)
         CHECK(pool->v->TryGetNextFrame(pool, &empty_fr) == (HRESULT)0x80000013 /* RO_E_CLOSED */);
     }
     if (pool) pool->v->Release(pool);
+
+    /* Re-review regression pin #1: reentrant remove_FrameArrived + Close + final Release inside dispatcher FrameArrived */
+    if (synth && item) {
+        WgcPoolStat *pstat_r = NULL;
+        CHECK(pWcs(s_pool, (UINT32)wcslen(s_pool), &hs) == S_OK);
+        CHECK(pRoFactory(hs, &MY_IID_IDirect3D11CaptureFramePoolStat2, (void **)&pstat_r) == S_OK && pstat_r);
+        pWds(hs);
+        if (pstat_r) {
+            MySizeInt32 ok_sz = { 160, 120 };
+            WgcPool *pool2 = NULL;
+            CHECK(pstat_r->v->Create(pstat_r, NULL, 87, 2, ok_sz, &pool2) == S_OK && pool2);
+            if (pool2) {
+                HANDLE go_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+                HANDLE done_ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+                ReentrantCloseHandler rch = { g_rch_vtbl, 1, { 0 }, go_ev, done_ev, 0, E_FAIL, E_FAIL, 99999, 0 };
+                CHECK(pool2->v->add_FrameArrived(pool2, (IUnknown *)&rch, &rch.tok) == S_OK && rch.tok.value != 0);
+                WgcSess *sess2 = NULL;
+                CHECK(pool2->v->CreateCaptureSession(pool2, item, &sess2) == S_OK && sess2);
+                if (sess2) {
+                    CHECK(sess2->v->StartCapture(sess2) == S_OK);
+                    WgcClosable *scl2 = NULL;
+                    if (sess2->v->QI(sess2, &MY_IID_IClosable, (void **)&scl2) == S_OK && scl2) {
+                        CHECK(scl2->v->Close(scl2) == S_OK);
+                        scl2->v->Release(scl2);
+                    }
+                    sess2->v->Release(sess2);
+                }
+                /* Now pool2 has only the guest ref + dispatcher's try_grab() ref; let callback run Close+Release */
+                SetEvent(go_ev);
+                DWORD t0 = GetTickCount();
+                CHECK(WaitForSingleObject(done_ev, 2000) == WAIT_OBJECT_0);
+                CHECK((GetTickCount() - t0) < 1000);
+                CHECK(rch.ran == 1 && rch.rm_hr == S_OK && rch.close_hr == S_OK && rch.close_ms < 1000);
+                CHECK(rch.invoke_tid != 0 && rch.invoke_tid != GetCurrentThreadId());
+                for (int wi = 0; wi < 200 && InterlockedCompareExchange(&rch.refs, 1, 1) > 1; wi++) Sleep(5);
+                CHECK(rch.refs == 1);
+                CloseHandle(go_ev);
+                CloseHandle(done_ev);
+            }
+            /* Also test Release() without Close() while dispatcher is parked sleeping on dispatch_cv_ */
+            WgcPool *pool3 = NULL;
+            CHECK(pstat_r->v->Create(pstat_r, NULL, 87, 2, ok_sz, &pool3) == S_OK && pool3);
+            if (pool3) {
+                WgcSess *sess3 = NULL;
+                CHECK(pool3->v->CreateCaptureSession(pool3, item, &sess3) == S_OK && sess3);
+                if (sess3) {
+                    CHECK(sess3->v->StartCapture(sess3) == S_OK);
+                    sess3->v->Release(sess3);
+                }
+                DWORD t0 = GetTickCount();
+                pool3->v->Release(pool3);
+                CHECK((GetTickCount() - t0) < 1000);
+            }
+            pstat_r->v->Release(pstat_r);
+        }
+    }
     if (item) item->v->Release(item);
 
     /* 4. GraphicsCapturePicker activation */
