@@ -1,6 +1,6 @@
 /*
  * qmgr.dll: Background Intelligent Transfer Service (BITS) svchost service entry point
- * and COM BackgroundCopyManager (CLSID_BackgroundCopyManager / 1.5 / 2.0).
+ * and COM BackgroundCopyManager (CLSID_BackgroundCopyManager / 1.5 / 2.0 / 2.5 / 3.0).
  *
  * Exports ServiceMain only (Win11 26100 qmgr.dll is a 64-bit svchost service DLL).
  * BackgroundCopyManager is registered via TT_COM_CLASS (also activated via CLSCTX_LOCAL_SERVER).
@@ -10,6 +10,7 @@
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
+#include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
 #include "util/random.h"
@@ -48,12 +49,16 @@ static constexpr DWORD BG_NOTIFY_JOB_ERROR_       = 0x0002;
 TT_GUID(CLSID_BackgroundCopyManager_,    0x4991D34B, 0x80A1, 0x4291, 0x83, 0xB6, 0x33, 0x28, 0x36, 0x6B, 0x90, 0x97);
 TT_GUID(CLSID_BackgroundCopyManager1_5_, 0xF087771F, 0xD74F, 0x4C1A, 0xBB, 0x8A, 0xE1, 0x6A, 0xCA, 0x91, 0x24, 0xEA);
 TT_GUID(CLSID_BackgroundCopyManager2_0_, 0x6D18AD12, 0xBDE3, 0x4393, 0xB3, 0x11, 0x09, 0x9C, 0x34, 0x6E, 0x6D, 0xF9);
+TT_GUID(CLSID_BackgroundCopyManager2_5_, 0x03CA98D6, 0xFF5D, 0x49B8, 0xAB, 0xC6, 0x03, 0xDD, 0x84, 0x12, 0x70, 0x20);
+TT_GUID(CLSID_BackgroundCopyManager3_0_, 0x659CDEA7, 0x489E, 0x11D9, 0xA9, 0xCD, 0x00, 0x0D, 0x56, 0x96, 0x52, 0x51);
 
 TT_GUID(IID_IBackgroundCopyManager_,     0x5CE34C0D, 0x0DC9, 0x4C1F, 0x89, 0x7C, 0xDA, 0xA1, 0xB7, 0x8C, 0xEE, 0x7C);
 TT_GUID(IID_IEnumBackgroundCopyJobs_,    0x1AF4F612, 0x3B71, 0x466F, 0x8F, 0x58, 0x7B, 0x6F, 0x73, 0xAC, 0x57, 0xAD);
 TT_GUID(IID_IBackgroundCopyJob_,         0x37668D37, 0x507E, 0x4160, 0x93, 0x16, 0x26, 0x30, 0x6D, 0x15, 0x0B, 0x12);
 TT_GUID(IID_IBackgroundCopyJob2_,        0x54B50739, 0x686F, 0x45EB, 0x9D, 0xFF, 0xD6, 0xA9, 0xA0, 0xFA, 0xA9, 0xAF);
 TT_GUID(IID_IBackgroundCopyJob3_,        0x443C8934, 0x90FF, 0x48ED, 0xBC, 0xDE, 0x26, 0xF5, 0xC7, 0x45, 0x00, 0x42);
+TT_GUID(IID_IBackgroundCopyJob4_,        0x659CDEAE, 0x489E, 0x11D9, 0xA9, 0xCD, 0x00, 0x0D, 0x56, 0x96, 0x52, 0x51);
+TT_GUID(IID_IBackgroundCopyJob5_,        0xE847030C, 0xBBBA, 0x4657, 0xAF, 0x6D, 0x48, 0x4A, 0xA4, 0x2B, 0xF1, 0xFE);
 TT_GUID(IID_IBackgroundCopyFile_,        0x01B7BD23, 0xFB88, 0x4A77, 0x84, 0x90, 0x58, 0x91, 0xD3, 0xE4, 0x65, 0x3A);
 TT_GUID(IID_IEnumBackgroundCopyFiles_,   0xCA51E165, 0xC365, 0x424C, 0x8D, 0x41, 0x24, 0xAA, 0xA4, 0xFF, 0x3C, 0x40);
 
@@ -94,6 +99,21 @@ struct alignas(8) BG_FILE_RANGE_ {
     uint64_t InitialOffset;
     uint64_t Length;
 };
+
+union alignas(8) BITS_JOB_PROPERTY_VALUE_ {
+    DWORD Dword;
+    GUID ClsID;
+    BOOL Enable;
+    uint64_t Uint64;
+    DWORD Target;
+};
+static_assert(sizeof(BITS_JOB_PROPERTY_VALUE_) == 16, "BITS_JOB_PROPERTY_VALUE ABI");
+
+static inline BG_FILETIME_ bits_now_ft()
+{
+    uint64_t t = tt_kuser_system_time();
+    return { (DWORD)(t & 0xFFFFFFFFu), (DWORD)(t >> 32) };
+}
 
 struct IBackgroundCopyFile_ : IUnknown {
     virtual HRESULT WINAPI GetRemoteName(LPWSTR *pVal) = 0;
@@ -160,6 +180,20 @@ struct IBackgroundCopyJob3_ : IBackgroundCopyJob2_ {
     virtual HRESULT WINAPI AddFileWithRanges(LPCWSTR RemoteUrl, LPCWSTR LocalName, DWORD RangeCount, BG_FILE_RANGE_ *Ranges) = 0;
     virtual HRESULT WINAPI SetFileACLFlags(DWORD Flags) = 0;
     virtual HRESULT WINAPI GetFileACLFlags(DWORD *Flags) = 0;
+};
+
+struct IBackgroundCopyJob4_ : IBackgroundCopyJob3_ {
+    virtual HRESULT WINAPI SetPeerCachingFlags(DWORD flags) = 0;
+    virtual HRESULT WINAPI GetPeerCachingFlags(DWORD *flags) = 0;
+    virtual HRESULT WINAPI GetOwnerIntegrityLevel(ULONG *level) = 0;
+    virtual HRESULT WINAPI GetOwnerElevationState(BOOL *elevated) = 0;
+    virtual HRESULT WINAPI SetMaximumDownloadTime(ULONG timeout) = 0;
+    virtual HRESULT WINAPI GetMaximumDownloadTime(ULONG *timeout) = 0;
+};
+
+struct IBackgroundCopyJob5_ : IBackgroundCopyJob4_ {
+    virtual HRESULT WINAPI SetProperty(DWORD id, BITS_JOB_PROPERTY_VALUE_ value) = 0;
+    virtual HRESULT WINAPI GetProperty(DWORD id, BITS_JOB_PROPERTY_VALUE_ *value) = 0;
 };
 
 struct IEnumBackgroundCopyJobs_ : IUnknown {
@@ -277,6 +311,16 @@ struct JobData {
     ULONG no_progress_timeout = 1209600;
     DWORD proxy_usage = 0;
     DWORD acl_flags = 0;
+    DWORD peer_caching_flags = 0;
+    ULONG max_download_time = 7776000; /* 90 days (BITS default) */
+    DWORD cost_flags = 0x80000013u;    /* BITS_COST_STATE_DEFAULT */
+    GUID notification_clsid = {};
+    BOOL dynamic_content = FALSE;
+    BOOL high_performance = FALSE;
+    uint64_t max_download_size = 0;
+    DWORD use_stored_credentials = 0;
+    DWORD min_notification_interval_ms = 500;
+    BOOL on_demand_mode = FALSE;
     std::u16string display_name;
     std::u16string description;
     std::u16string proxy_list;
@@ -439,7 +483,7 @@ public:
     }
 };
 
-class BackgroundCopyJobImpl final : public tt::Com<BackgroundCopyJobImpl, IBackgroundCopyJob3_> {
+class BackgroundCopyJobImpl final : public tt::Com<BackgroundCopyJobImpl, IBackgroundCopyJob5_> {
     std::shared_ptr<JobData> data_;
 public:
     explicit BackgroundCopyJobImpl(std::shared_ptr<JobData> d) : data_(std::move(d)) {}
@@ -448,7 +492,8 @@ public:
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         const GUID *p = tt_refiid_ptr(iid);
         if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
-        return qi(*p, out, { &IID_IBackgroundCopyJob_, &IID_IBackgroundCopyJob2_, &IID_IBackgroundCopyJob3_ });
+        return qi(*p, out, { &IID_IBackgroundCopyJob_, &IID_IBackgroundCopyJob2_, &IID_IBackgroundCopyJob3_,
+                             &IID_IBackgroundCopyJob4_, &IID_IBackgroundCopyJob5_ });
     }
     HRESULT WINAPI AddFileSet(ULONG cFileCount, BG_FILE_INFO_ *pFileSet) override
     {
@@ -547,8 +592,12 @@ public:
         }
         {
             tt::ScopedLock l(data_->mu);
-            if (!is_terminal(data_->state))
+            if (!is_terminal(data_->state)) {
                 data_->state = all_ok ? BG_JOB_STATE_TRANSFERRED_ : 4 /* BG_JOB_STATE_ERROR */;
+                BG_FILETIME_ now = bits_now_ft();
+                data_->times.ModificationTime = now;
+                if (all_ok) data_->times.TransferCompletionTime = now;
+            }
         }
         return S_OK;
     }
@@ -908,6 +957,94 @@ public:
         *Flags = v;
         return S_OK;
     }
+
+    /* IBackgroundCopyJob4 */
+    HRESULT WINAPI SetPeerCachingFlags(DWORD flags) override
+    {
+        if (flags & ~0x7u) return E_INVALIDARG;
+        tt::ScopedLock l(data_->mu);
+        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        data_->peer_caching_flags = flags;
+        data_->times.ModificationTime = bits_now_ft();
+        return S_OK;
+    }
+    HRESULT WINAPI GetPeerCachingFlags(DWORD *flags) override
+    {
+        if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_POINTER;
+        DWORD v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->peer_caching_flags; }
+        *flags = v;
+        return S_OK;
+    }
+    HRESULT WINAPI GetOwnerIntegrityLevel(ULONG *level) override
+    {
+        if (!level || !tt_mem_writable(level, sizeof(*level))) return E_POINTER;
+        *level = 0x2000u; /* SECURITY_MANDATORY_MEDIUM_RID */
+        return S_OK;
+    }
+    HRESULT WINAPI GetOwnerElevationState(BOOL *elevated) override
+    {
+        if (!elevated || !tt_mem_writable(elevated, sizeof(*elevated))) return E_POINTER;
+        *elevated = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI SetMaximumDownloadTime(ULONG timeout) override
+    {
+        tt::ScopedLock l(data_->mu);
+        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        data_->max_download_time = timeout;
+        data_->times.ModificationTime = bits_now_ft();
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaximumDownloadTime(ULONG *timeout) override
+    {
+        if (!timeout || !tt_mem_writable(timeout, sizeof(*timeout))) return E_POINTER;
+        ULONG v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->max_download_time; }
+        *timeout = v;
+        return S_OK;
+    }
+
+    /* IBackgroundCopyJob5 */
+    HRESULT WINAPI SetProperty(DWORD id, BITS_JOB_PROPERTY_VALUE_ value) override
+    {
+        tt::ScopedLock l(data_->mu);
+        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+        switch (id) {
+        case 1:  data_->cost_flags = value.Dword; break;
+        case 2:  data_->notification_clsid = value.ClsID; break;
+        case 3:  data_->dynamic_content = value.Enable ? TRUE : FALSE; break;
+        case 4:  data_->high_performance = value.Enable ? TRUE : FALSE; break;
+        case 5:  data_->max_download_size = value.Uint64; break;
+        case 7:  data_->use_stored_credentials = value.Target; break;
+        case 9:  data_->min_notification_interval_ms = value.Dword; break;
+        case 10: data_->on_demand_mode = value.Enable ? TRUE : FALSE; break;
+        default: return E_INVALIDARG;
+        }
+        data_->times.ModificationTime = bits_now_ft();
+        return S_OK;
+    }
+    HRESULT WINAPI GetProperty(DWORD id, BITS_JOB_PROPERTY_VALUE_ *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        BITS_JOB_PROPERTY_VALUE_ out = {};
+        {
+            tt::ScopedLock l(data_->mu);
+            switch (id) {
+            case 1:  out.Dword = data_->cost_flags; break;
+            case 2:  out.ClsID = data_->notification_clsid; break;
+            case 3:  out.Enable = data_->dynamic_content; break;
+            case 4:  out.Enable = data_->high_performance; break;
+            case 5:  out.Uint64 = data_->max_download_size; break;
+            case 7:  out.Target = data_->use_stored_credentials; break;
+            case 9:  out.Dword = data_->min_notification_interval_ms; break;
+            case 10: out.Enable = data_->on_demand_mode; break;
+            default: *value = out; return E_INVALIDARG;
+            }
+        }
+        *value = out;
+        return S_OK;
+    }
 };
 
 class EnumBackgroundCopyJobsImpl final : public tt::Com<EnumBackgroundCopyJobsImpl, IEnumBackgroundCopyJobs_> {
@@ -1074,6 +1211,8 @@ public:
         jd->id.d4[0] = (BYTE)((jd->id.d4[0] & 0x3Fu) | 0x80u);
         jd->type = Type;
         jd->display_name = name;
+        jd->times.CreationTime = bits_now_ft();
+        jd->times.ModificationTime = jd->times.CreationTime;
 
         auto *job = new (std::nothrow) BackgroundCopyJobImpl(jd);
         if (!job) return E_OUTOFMEMORY;
@@ -1200,6 +1339,8 @@ static WINAPI void tt_qmgr_ServiceMain(DWORD argc, LPWSTR *argv)
 TT_COM_CLASS(BackgroundCopyManager,    tt_qmgr::CLSID_BackgroundCopyManager_,    tt_qmgr::create_bits_manager)
 TT_COM_CLASS(BackgroundCopyManager1_5, tt_qmgr::CLSID_BackgroundCopyManager1_5_, tt_qmgr::create_bits_manager)
 TT_COM_CLASS(BackgroundCopyManager2_0, tt_qmgr::CLSID_BackgroundCopyManager2_0_, tt_qmgr::create_bits_manager)
+TT_COM_CLASS(BackgroundCopyManager2_5, tt_qmgr::CLSID_BackgroundCopyManager2_5_, tt_qmgr::create_bits_manager)
+TT_COM_CLASS(BackgroundCopyManager3_0, tt_qmgr::CLSID_BackgroundCopyManager3_0_, tt_qmgr::create_bits_manager)
 
 /* Win11 26100 qmgr.dll exports ServiceMain only (BITS svchost service). */
 TT_EXPORTS("qmgr", qmgr,

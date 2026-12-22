@@ -12,6 +12,7 @@
  */
 #include "oleauto.h"
 #include "http.h"
+#include "util/guest_probe.h"
 #include <string>
 #include <vector>
 #include <deque>
@@ -275,7 +276,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (s) {
                 next = new (std::nothrow) SiteBox{ 1, s };
                 if (!next) return E_OUTOFMEMORY;
-                s->AddRef();
+                { tt::AppCall app; s->AddRef(); }
                 next->add();
                 probe = next;
             }
@@ -286,27 +287,35 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 std::string doc_url;
                 IUnknown *su = probe->p;
                 IServiceProvider_ *sp = NULL;
-                if (su->QueryInterface(IID_IServiceProvider_, (void **)&sp) >= 0 && sp && probe_vtable(sp, 4)) {
+                HRESULT qi_sp;
+                { tt::AppCall app; qi_sp = su->QueryInterface(IID_IServiceProvider_, (void **)&sp); }
+                if (qi_sp >= 0 && sp && probe_vtable(sp, 4)) {
                     void *p = NULL;
-                    if (sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p) >= 0 && p && probe_vtable(p, 3))
-                        ((IUnknown *)p)->Release();
+                    HRESULT qs_hr;
+                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SBindHost_, SID_SBindHost_, &p); }
+                    if (qs_hr >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                     IUnknown *doc2 = NULL;
-                    if (sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2) < 0 || !doc2)
+                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SContainerDispatch_, IID_IHTMLDocument2_, (void **)&doc2); }
+                    if (qs_hr < 0 || !doc2) {
+                        tt::AppCall app;
                         sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, (void **)&doc2);
-                    else {
+                    } else {
                         void *p2 = NULL;
-                        if (sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2) >= 0 && p2 && probe_vtable(p2, 3))
-                            ((IUnknown *)p2)->Release();
+                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2); }
+                        if (qs_hr >= 0 && p2 && probe_vtable(p2, 3)) { tt::AppCall app; ((IUnknown *)p2)->Release(); }
                     }
                     if (owner->version >= 6) {
                         static const GUID kIID_IInternetHostSecurityManager = { 0x3af280b6, 0xcb3f, 0x11d0, { 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4 } };
                         IUnknown *sm = NULL;
-                        if (sp->QueryService(SID_SInternetHostSecurityManager_, kIID_IInternetHostSecurityManager, (void **)&sm) >= 0 && sm) {
+                        { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, kIID_IInternetHostSecurityManager, (void **)&sm); }
+                        if (qs_hr >= 0 && sm) {
                             if (probe_vtable(sm, 4)) {
                                 void **svt = *(void ***)sm;
                                 typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
                                 BYTE sid[512]; DWORD cb = sizeof(sid);
-                                if (svt[3] && ((get_sid_t)svt[3])(sm, sid, &cb, 0) >= 0 && cb > 4 && cb <= sizeof(sid)) {
+                                HRESULT sid_hr = E_FAIL;
+                                if (svt[3]) { tt::AppCall app; sid_hr = ((get_sid_t)svt[3])(sm, sid, &cb, 0); }
+                                if (sid_hr >= 0 && cb > 4 && cb <= sizeof(sid)) {
                                     /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
                                     std::string raw((const char *)sid, cb - 4);
                                     size_t col = raw.find(':');
@@ -314,7 +323,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                                         doc_url = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
                                 }
                             }
-                            if (probe_vtable(sm, 3)) sm->Release();
+                            if (probe_vtable(sm, 3)) { tt::AppCall app; sm->Release(); }
                         }
                     } else if (doc2 && probe_vtable(doc2, 41)) {
                         void **vt = *(void ***)doc2;
@@ -322,32 +331,39 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         typedef HRESULT (WINAPI *get_len_t)(IUnknown *, LONG *);
                         typedef HRESULT (WINAPI *get_url_t)(IUnknown *, BSTR *);
                         IUnknown *all = NULL;
-                        if (vt[8] && ((get_all_t)vt[8])(doc2, &all) >= 0 && all && probe_vtable(all, 10)) {
+                        HRESULT all_hr = E_FAIL;
+                        if (vt[8]) { tt::AppCall app; all_hr = ((get_all_t)vt[8])(doc2, &all); }
+                        if (all_hr >= 0 && all && probe_vtable(all, 10)) {
                             void **avt = *(void ***)all;
                             LONG len = 0;
-                            if (avt[9]) ((get_len_t)avt[9])(all, &len);
-                            all->Release();
+                            if (avt[9]) { tt::AppCall app; ((get_len_t)avt[9])(all, &len); }
+                            { tt::AppCall app; all->Release(); }
                         }
                         BSTR u = NULL;
-                        if (vt[40] && ((get_url_t)vt[40])(doc2, &u) >= 0 && u) {
-                            doc_url = utf8(u);
+                        HRESULT url_hr = E_FAIL;
+                        if (vt[40]) { tt::AppCall app; url_hr = ((get_url_t)vt[40])(doc2, &u); }
+                        if (url_hr >= 0 && u) {
+                            size_t ulen = 0;
+                            if (tt_safe_cwcsnlen(u, 65536, &ulen)) doc_url = utf8(u);
                             tt_SysFreeString(u);
                         }
                     }
-                    if (doc2 && probe_vtable(doc2, 3)) doc2->Release();
+                    if (doc2 && probe_vtable(doc2, 3)) { tt::AppCall app; doc2->Release(); }
                     p = NULL;
-                    if (sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p) >= 0 && p && probe_vtable(p, 3))
-                        ((IUnknown *)p)->Release();
-                    sp->Release();
+                    { tt::AppCall app; qs_hr = sp->QueryService(SID_SInternetHostSecurityManager_, IID_IXMLDOMDocument_, &p); }
+                    if (qs_hr >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
+                    { tt::AppCall app; sp->Release(); }
                 } else if (sp && probe_vtable(sp, 3)) {
+                    tt::AppCall app;
                     sp->Release();
                 }
                 void *p = NULL;
-                if (su->QueryInterface(IID_IXMLDOMDocument_, &p) >= 0 && p && probe_vtable(p, 3))
-                    ((IUnknown *)p)->Release();
+                HRESULT qi_p;
+                { tt::AppCall app; qi_p = su->QueryInterface(IID_IXMLDOMDocument_, &p); }
+                if (qi_p >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                 p = NULL;
-                if (su->QueryInterface(IID_IOleClientSite_, &p) >= 0 && p && probe_vtable(p, 3))
-                    ((IUnknown *)p)->Release();
+                { tt::AppCall app; qi_p = su->QueryInterface(IID_IOleClientSite_, &p); }
+                if (qi_p >= 0 && p && probe_vtable(p, 3)) { tt::AppCall app; ((IUnknown *)p)->Release(); }
                 if (!doc_url.empty()) {
                     tt::ScopedLock l(owner->mu);
                     if (owner->site == probe) owner->site_url = std::move(doc_url);
@@ -358,12 +374,17 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         HRESULT WINAPI GetSite(const GUID &riid, void **out) override
         {
-            if (!out) return E_POINTER;
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
             *out = NULL;
+            const GUID *priid = tt_refiid_ptr(riid);
+            if (!priid || !tt_mem_readable(priid, sizeof(GUID))) return E_INVALIDARG;
+            GUID g{};
+            memcpy(&g, priid, sizeof(GUID));
             SiteBox *s = NULL;
             { tt::ScopedLock l(owner->mu); s = owner->site; if (s) s->add(); }
             if (!s) return E_FAIL;
-            HRESULT hr = s->p->QueryInterface(riid, out);
+            HRESULT hr;
+            { tt::AppCall app; hr = s->p->QueryInterface(g, out); }
             s->drop();
             return hr;
         }
@@ -428,14 +449,18 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_XMLHTTPRequest) ||
-            (server && (same(iid, IID_ServerXMLHTTPRequest) || same(iid, IID_ServerXMLHTTPRequest2)))) { AddRef(); *out = this; return S_OK; }
-        if (!server && same(iid, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
-        if (same(iid, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
-        if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&err_to); return S_OK; }
-        if (server && same(iid, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_XMLHTTPRequest) ||
+            (server && (same(g, IID_ServerXMLHTTPRequest) || same(g, IID_ServerXMLHTTPRequest2)))) { AddRef(); *out = this; return S_OK; }
+        if (!server && same(g, IID_IObjectSafety_)) { AddRef(); *out = static_cast<IObjectSafety_ *>(&safety_to); return S_OK; }
+        if (same(g, IID_IObjectWithSite_)) { AddRef(); *out = static_cast<IObjectWithSite_ *>(&site_to); return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&err_to); return S_OK; }
+        if (server && same(g, IID_IDispatchEx_)) { AddRef(); *out = static_cast<IDispatchEx_ *>(&dispex_to); return S_OK; }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -450,8 +475,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         }
         return (ULONG)r;
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
-    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) { if (!tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; } return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) { if (!tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = NULL; } return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
     HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
 
@@ -460,6 +485,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     static void fire(IDispatch *d)
     {
         DISPPARAMS p = {};
+        tt::AppCall app;
         d->Invoke(0, GUID_NULL_, 0x0800 /* LOCALE_SYSTEM_DEFAULT */, 1 /* DISPATCH_METHOD */, &p, NULL, NULL, NULL);
     }
     void unpin_sink(IDispatch *d, pthread_t self)
@@ -485,15 +511,16 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             if (d) sink_pinners.push_back({ d, self });
         }
         if (!d) return;
-        d->AddRef();
+        { tt::AppCall app; d->AddRef(); }
         unpin_sink(d, self);
         fire(d);
-        d->Release();
+        { tt::AppCall app; d->Release(); }
     }
 
     HRESULT WINAPI open(BSTR m, BSTR u, VARIANT async, VARIANT usr, VARIANT pwd) override
     {
-        if (!m || !u) return E_INVALIDARG;
+        size_t mlen = 0, ulen = 0;
+        if (!m || !u || !tt_safe_cwcsnlen(m, 256, &mlen) || !tt_safe_cwcsnlen(u, 65536, &ulen)) return E_INVALIDARG;
         std::string mm = utf8(m), uu = utf8(u);
         if (mm.empty() || uu.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
         std::string base;
@@ -560,20 +587,27 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI setRequestHeader(BSTR h, BSTR v) override
     {
-        if (!h || !*h) return E_INVALIDARG;
+        size_t hlen = 0, vlen = 0;
+        if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen) || !hlen) return E_INVALIDARG;
+        std::string hh = utf8(h);
+        std::string vv;
+        if (v) {
+            if (!tt_safe_cwcsnlen(v, 1024 * 1024, &vlen)) return E_INVALIDARG;
+            vv = utf8(v);
+        }
         tt::ScopedLock l(mu);
         if (state != LOADING) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
         if (!v) return E_INVALIDARG;
-        std::string hh = utf8(h), vv = utf8(v);
         if (hh.find_first_of(":\r\n") != std::string::npos || vv.find_first_of("\r\n") != std::string::npos) return E_INVALIDARG;
         for (auto &p : headers)   /* a header set twice is sent once with both values */
             if (!strcasecmp(p.first.c_str(), hh.c_str())) { p.second += ", " + vv; return S_OK; }
-        headers.push_back({ hh, vv });
+        headers.push_back({ std::move(hh), std::move(vv) });
         return S_OK;
     }
     HRESULT WINAPI getResponseHeader(BSTR h, BSTR *v) override
     {
-        if (!h) return E_INVALIDARG;
+        size_t hlen = 0;
+        if (!h || !tt_safe_cwcsnlen(h, 65536, &hlen)) return E_INVALIDARG;
         if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
         *v = NULL;
         std::string hh = utf8(h), all;
@@ -606,15 +640,23 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (is_text) *is_text = false;
         VARIANT v = in;
-        if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) v = *v.pvarVal;
+        if (v.vt == (VT_VARIANT | VT_BYREF)) {
+            if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+            v = *v.pvarVal;
+        }
         switch (v.vt) {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
-        case VT_BSTR: out = utf8(v.bstrVal); if (is_text) *is_text = true; return S_OK;
+        case VT_BSTR: {
+            size_t blen = 0;
+            if (v.bstrVal && !tt_safe_cwcsnlen(v.bstrVal, 64 * 1024 * 1024, &blen)) return E_INVALIDARG;
+            out = utf8(v.bstrVal); if (is_text) *is_text = true; return S_OK;
+        }
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
             if (v.parray) {
+                if (!tt_mem_readable(v.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
                 if (v.parray->cDims < 1) return E_INVALIDARG;
                 ULONG n = v.parray->rgsabound[0].cElements;
-                if (n && !v.parray->pvData) return E_INVALIDARG;
+                if (n && (!v.parray->pvData || !tt_mem_readable(v.parray->pvData, n))) return E_INVALIDARG;
                 if (n) out.assign((const char *)v.parray->pvData, n);
             }
             return S_OK;
@@ -842,10 +884,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 delivering++;
             }
             if (d) {
-                d->AddRef();
+                { tt::AppCall app; d->AddRef(); }
                 unpin_sink(d, self);
                 fire(d);
-                d->Release();
+                { tt::AppCall app; d->Release(); }
             }
             tt::ScopedLock l(mu);
             delivering--;
@@ -914,7 +956,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_responseText(BSTR *out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         std::string b, cs;
         {
             tt::ScopedLock l(mu);
@@ -947,7 +989,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_responseXML(IDispatch **out) override
     {
-        if (!out) return E_INVALIDARG;
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_INVALIDARG;
+        *out = NULL;
         std::string b;
         { tt::ScopedLock l(mu); if (state != COMPLETE) return E_FAIL; b = body; }
         HRESULT hr = tt_msxml_doc_from_bytes(b, version, out);
@@ -955,7 +998,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_responseBody(VARIANT *v) override
     {
-        if (!v) return E_INVALIDARG;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
         tt_VariantInit(v);
         std::string b;
         {
@@ -973,7 +1016,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI get_responseStream(VARIANT *v) override
     {
-        if (!v) return E_INVALIDARG;
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_INVALIDARG;
         tt_VariantInit(v);
         std::string b;
         {
@@ -1012,7 +1055,11 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     }
     HRESULT WINAPI put_onreadystatechange(IDispatch *d) override
     {
-        if (d) d->AddRef();
+        if (d) {
+            if (!probe_vtable(d, 7)) return E_INVALIDARG;
+            tt::AppCall app;
+            d->AddRef();
+        }
         IDispatch *old = NULL;
         pthread_t self = pthread_self();
         {
@@ -1030,7 +1077,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 }
             }
         }
-        if (old) old->Release();
+        if (old) { tt::AppCall app; old->Release(); }
         return S_OK;
     }
     /* IServerXMLHTTPRequest */
@@ -1046,7 +1093,10 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     /* waits up to `timeout` seconds (missing or -1: no limit) for the asynchronous transfer */
     HRESULT WINAPI waitForResponse(VARIANT timeout, VARIANT_BOOL *ok) override
     {
-        if (ok) *ok = VARIANT_FALSE;
+        if (ok) {
+            if (!tt_mem_writable(ok, sizeof *ok)) return E_POINTER;
+            *ok = VARIANT_FALSE;
+        }
         LONG secs = -1;
         VARIANT c; tt_VariantInit(&c);
         if (timeout.vt != VT_ERROR && timeout.vt != VT_EMPTY && timeout.vt != VT_NULL) {

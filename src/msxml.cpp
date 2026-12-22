@@ -4574,10 +4574,12 @@ struct StaticNamedNodeMap final : IXMLDOMNamedNodeMap {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
-        if (same(iid, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
-        if (same(iid, IID_IEnumVARIANT_)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_NamedNodeMap)) { AddRef(); *out = this; return S_OK; }
+        if (same(g, IID_ISupportErrorInfo_)) { AddRef(); *out = static_cast<ISupportErrorInfo_ *>(&sei_to); return S_OK; }
+        if (same(g, IID_IEnumVARIANT_)) {
             NamedMapEnum<StaticNamedNodeMap> *e = nullptr;
             {
                 LOCK;
@@ -4752,8 +4754,10 @@ struct EntityNode final : DetachedDtdItemBase<IXMLDOMEntity> {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_Node) || same(iid, IID_IXMLDOMEntity)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMEntity)) {
             AddRef(); *out = this; return S_OK;
         }
         return E_NOINTERFACE;
@@ -4788,8 +4792,10 @@ struct NotationNode final : DetachedDtdItemBase<IXMLDOMNotation> {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IUnknown_) || same(iid, IID_IDispatch_) || same(iid, IID_Node) || same(iid, IID_IXMLDOMNotation)) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IUnknown_) || same(g, IID_IDispatch_) || same(g, IID_Node) || same(g, IID_IXMLDOMNotation)) {
             AddRef(); *out = this; return S_OK;
         }
         return E_NOINTERFACE;
@@ -5005,9 +5011,11 @@ struct XtlRuntimeTearOff final : IXTLRuntime {
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
         *out = NULL;
-        if (!tt_mem_readable(&iid, sizeof(GUID))) return E_POINTER;
-        if (same(iid, IID_IXTLRuntime)) { AddRef(); *out = this; return S_OK; }
-        return owner->QueryInterface(iid, out);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g{}; memcpy(&g, piid, sizeof(GUID));
+        if (same(g, IID_IXTLRuntime)) { AddRef(); *out = this; return S_OK; }
+        return owner->QueryInterface(g, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }

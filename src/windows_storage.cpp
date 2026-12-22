@@ -521,7 +521,7 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     }
     ~CompletedOpenReadOp()
     {
-        if (handler) handler->Release();
+        if (handler) { tt::AppCall app; handler->Release(); }
         if (result) result->Release();
         pthread_mutex_destroy(&lock);
     }
@@ -568,8 +568,8 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     }
     HRESULT WINAPI put_Completed(IAsyncOpCompletedHandler_ *h) override
     {
-        if (h && !tt_mem_readable(h, sizeof(void *))) return E_INVALIDARG;
-        if (h) h->AddRef();
+        if (h && !tt_probe_com_iface(h, 4, true)) return E_INVALIDARG;
+        if (h) { tt::AppCall app; h->AddRef(); }
         bool already = false;
         {
             tt::ScopedLock lk(lock);
@@ -577,14 +577,14 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
             else handler = h;
         }
         if (already) {
-            if (h) h->Release();
+            if (h) { tt::AppCall app; h->Release(); }
             return (HRESULT)0x80000018u; /* E_ILLEGAL_DELEGATE_ASSIGNMENT */
         }
         if (h) {
             AddRef();
-            h->AddRef();
-            h->Invoke(this, 1 /* Completed */);
-            h->Release();
+            { tt::AppCall app; h->AddRef(); }
+            { tt::AppCall app; h->Invoke(this, 1 /* Completed */); }
+            { tt::AppCall app; h->Release(); }
             Release();
         }
         return S_OK;
@@ -592,12 +592,13 @@ struct CompletedOpenReadOp final : IAsyncOpRasWithCT_ {
     HRESULT WINAPI get_Completed(IAsyncOpCompletedHandler_ **h) override
     {
         if (!h || !tt_mem_writable(h, sizeof(*h))) return E_POINTER;
+        *h = nullptr;
         IAsyncOpCompletedHandler_ *cur = nullptr;
         {
             tt::ScopedLock lk(lock);
             cur = handler;
         }
-        if (cur) cur->AddRef();
+        if (cur) { tt::AppCall app; cur->AddRef(); }
         *h = cur;
         return S_OK;
     }

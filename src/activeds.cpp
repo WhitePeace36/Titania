@@ -180,9 +180,10 @@ struct ADsSecurityDescriptorObj final : IADsSecurityDescriptor_ {
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
-        const GUID *volatile piid = &riid;
-        if (!piid || !tt_mem_readable((const void *)piid, sizeof(GUID))) return E_INVALIDARG;
-        GUID g = *piid;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, piid, sizeof(GUID));
         if (g == IID_IUnknown || g == IID_IDispatch_ads_ || g == IID_IADsSecurityDescriptor_) {
             AddRef();
             *ppv = static_cast<IADsSecurityDescriptor_ *>(this);

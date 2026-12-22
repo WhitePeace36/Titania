@@ -576,7 +576,7 @@ public:
     }
     HRESULT WINAPI GetResults(IInspectable **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         if (closed()) return E_ILLEGAL_METHOD_CALL_;
         if ((*out = result_)) result_->AddRef();
@@ -1359,23 +1359,23 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
     std::u16string profile_name_;
     struct Profile2 final : Part<IConnectionProfile2, ConnectionProfileObj> {
         using Part::Part;
-        HRESULT WINAPI get_IsWwanConnectionProfile(BYTE *v) override { if (!v) return E_POINTER; *v = o_->snap_.wwan ? 1 : 0; return S_OK; }
-        HRESULT WINAPI get_IsWlanConnectionProfile(BYTE *v) override { if (!v) return E_POINTER; *v = o_->snap_.wireless ? 1 : 0; return S_OK; }
+        HRESULT WINAPI get_IsWwanConnectionProfile(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = o_->snap_.wwan ? 1 : 0; return S_OK; }
+        HRESULT WINAPI get_IsWlanConnectionProfile(BYTE *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = o_->snap_.wireless ? 1 : 0; return S_OK; }
         HRESULT WINAPI get_WwanConnectionProfileDetails(IInspectable **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = nullptr;
             return o_->snap_.wwan ? E_NOTIMPL : S_OK;
         }
         HRESULT WINAPI get_WlanConnectionProfileDetails(IWlanConnectionProfileDetails **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = o_->snap_.wireless ? new (std::nothrow) WlanDetailsObj(o_->snap_.name) : nullptr;
             return (o_->snap_.wireless && !*v) ? E_OUTOFMEMORY : S_OK;
         }
         HRESULT WINAPI get_ServiceProviderGuid(IReference_T<GUID> **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = o_->snap_.has_sp_guid
                 ? new (std::nothrow) ReferenceVal<GUID>(o_->snap_.sp_guid, &IID_IReference_GUID_, u"Windows.Foundation.IReference`1<Guid>")
                 : nullptr;
@@ -1383,7 +1383,7 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
         }
         HRESULT WINAPI GetSignalBars(IReference_T<BYTE> **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             if (!o_->snap_.wireless) { *v = nullptr; return S_OK; }
             uint32_t q = 75;
             tt_wlan_query_link(o_->snap_.name.c_str(), nullptr, nullptr, &q, nullptr);
@@ -1392,10 +1392,10 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
             *v = new (std::nothrow) ReferenceVal<BYTE>(bars, &IID_IReference_BYTE_, u"Windows.Foundation.IReference`1<Byte>");
             return *v ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI GetDomainConnectivityLevel(int32_t *v) override { if (!v) return E_POINTER; *v = 0 /* None */; return S_OK; }
+        HRESULT WINAPI GetDomainConnectivityLevel(int32_t *v) override { if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER; *v = 0 /* None */; return S_OK; }
         HRESULT WINAPI GetNetworkUsageAsync(DateTime_, DateTime_, int32_t, NetworkUsageStates_, IAsyncOp_Obj **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = nullptr;
             ObjView *empty = new (std::nothrow) ObjView(&vv_usage);
             if (!empty) return E_OUTOFMEMORY;
@@ -1406,7 +1406,7 @@ class ConnectionProfileObj final : public tt::Com<ConnectionProfileObj, IConnect
         }
         HRESULT WINAPI GetConnectivityIntervalsAsync(DateTime_, DateTime_, NetworkUsageStates_, IAsyncOp_Obj **v) override
         {
-            if (!v) return E_POINTER;
+            if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = nullptr;
             ObjView *empty = new (std::nothrow) ObjView(&vv_intv);
             if (!empty) return E_OUTOFMEMORY;
@@ -1444,7 +1444,7 @@ public:
     HRESULT WINAPI get_ProfileName(HSTRING *v) override { return u16_to_hstr(profile_name_, v); }
     HRESULT WINAPI GetNetworkConnectivityLevel(int32_t *v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         unsigned c = 0;
         for (const tt_netlist_if &n : tt_netlist_connected()) {
             if (!memcmp(n.guid, &snap_.guid, 16)) { c = n.connectivity; break; }
@@ -1454,7 +1454,7 @@ public:
     }
     HRESULT WINAPI GetNetworkNames(IVectorView_Str **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         *v = nullptr;
         StrView *sv = new (std::nothrow) StrView();
         if (!sv) return E_OUTOFMEMORY;
@@ -1464,25 +1464,25 @@ public:
     }
     HRESULT WINAPI GetConnectionCost(IConnectionCost **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         *v = new (std::nothrow) ConnectionCostObj();
         return *v ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetDataPlanStatus(IDataPlanStatus **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         *v = new (std::nothrow) DataPlanStatusObj();
         return *v ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_NetworkAdapter(INetworkAdapter **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         *v = new (std::nothrow) NetworkAdapterObj(snap_);
         return *v ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetLocalUsage(DateTime_, DateTime_, IDataUsage **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         tt_net::ifc dummy;
         dummy.name = snap_.name;
         *v = new (std::nothrow) DataUsageObj(tt_net::stat_of(dummy, "tx_bytes"), tt_net::stat_of(dummy, "rx_bytes"));
@@ -1490,13 +1490,13 @@ public:
     }
     HRESULT WINAPI GetLocalUsagePerRoamingStates(DateTime_ s, DateTime_ e, uint32_t states, IDataUsage **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         if (states == 2 /* Roaming only */) { *v = new (std::nothrow) DataUsageObj(0, 0); return *v ? S_OK : E_OUTOFMEMORY; }
         return GetLocalUsage(s, e, v);
     }
     HRESULT WINAPI get_NetworkSecuritySettings(INetworkSecuritySettings **v) override
     {
-        if (!v) return E_POINTER;
+        if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
         int32_t auth = AUTH_NONE, enc = ENC_NONE;
         if (snap_.wireless) {
             bool secured = false;
@@ -1844,7 +1844,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         using Part::Part;
         HRESULT WINAPI GetConnectionProfiles(IVectorView_Obj **value) override
         {
-            if (!value) return E_POINTER;
+            if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
             *value = nullptr;
             ObjView *view = new (std::nothrow) ObjView(&vv_profile);
             if (!view) return E_OUTOFMEMORY;
@@ -1858,7 +1858,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetInternetConnectionProfile(IConnectionProfile **value) override
         {
-            if (!value) return E_POINTER;
+            if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
             *value = nullptr;
             std::vector<adapter_snap> snaps = connected_snaps();
             if (snaps.empty()) return S_OK;
@@ -1871,13 +1871,13 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI GetLanIdentifiers(IVectorView_Obj **value) override
         {
-            if (!value) return E_POINTER;
+            if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
             *value = new (std::nothrow) ObjView(&vv_lanid);
             return *value ? S_OK : E_OUTOFMEMORY;
         }
         HRESULT WINAPI GetHostNames(IVectorView_Obj **value) override
         {
-            if (!value) return E_POINTER;
+            if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
             *value = nullptr;
             ObjView *view = new (std::nothrow) ObjView(&vv_hostname);
             if (!view) return E_OUTOFMEMORY;
