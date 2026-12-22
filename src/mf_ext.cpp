@@ -1913,9 +1913,10 @@ HRESULT type_from_attributes(IMFAttributes_ *attrs, const GUID &major, IMFMediaT
 {
     *out = nullptr;
     if (!attrs) return S_OK;
+    if (!tt_probe_com_iface(attrs, 33, true)) return E_INVALIDARG;
     IMFMediaType_ *t = nullptr;
     HRESULT hr = tt_mf_create_media_type(&t);
-    if (hr >= 0) hr = attrs->CopyAllItems(t);
+    if (hr >= 0) { tt::AppCall app; hr = attrs->CopyAllItems(t); }
     if (hr >= 0) hr = t->SetGUID(MF_MT_MAJOR_TYPE, major);
     if (hr < 0) { if (t) t->Release(); return hr; }
     *out = t;
@@ -1935,17 +1936,27 @@ struct TranscodeTargets {
 HRESULT read_targets(IMFTranscodeProfile_ *profile, TranscodeTargets *t)
 {
     if (!profile) return MF_E_TRANSCODE_INVALID_PROFILE_;
+    if (!tt_probe_com_iface(profile, 9, true)) return E_INVALIDARG;
     IMFAttributes_ *c = nullptr, *a = nullptr, *v = nullptr;
-    HRESULT hr = profile->GetContainerAttributes(&c);
-    if (hr >= 0 && (!c || c->GetGUID(MF_TRANSCODE_CONTAINERTYPE_mfx, &t->container) < 0)) hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
-    if (hr >= 0) hr = profile->GetAudioAttributes(&a);
-    if (hr >= 0) hr = profile->GetVideoAttributes(&v);
+    HRESULT hr;
+    { tt::AppCall app; hr = profile->GetContainerAttributes(&c); }
+    if (hr >= 0) {
+        if (!c || !tt_probe_com_iface(c, 33, true)) {
+            hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
+        } else {
+            HRESULT ghr;
+            { tt::AppCall app; ghr = c->GetGUID(MF_TRANSCODE_CONTAINERTYPE_mfx, &t->container); }
+            if (ghr < 0) hr = MF_E_TRANSCODE_NO_CONTAINERTYPE_;
+        }
+    }
+    if (hr >= 0) { tt::AppCall app; hr = profile->GetAudioAttributes(&a); }
+    if (hr >= 0) { tt::AppCall app; hr = profile->GetVideoAttributes(&v); }
     if (hr >= 0) hr = type_from_attributes(v, MFMediaType_Video, &t->video);
     if (hr >= 0) hr = type_from_attributes(a, MFMediaType_Audio, &t->audio);
     if (hr >= 0 && !t->video && !t->audio) hr = MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS_;
-    if (c) c->Release();
-    if (a) a->Release();
-    if (v) v->Release();
+    if (c && tt_probe_com_iface(c, 3, true)) { tt::AppCall app; c->Release(); }
+    if (a && tt_probe_com_iface(a, 3, true)) { tt::AppCall app; a->Release(); }
+    if (v && tt_probe_com_iface(v, 3, true)) { tt::AppCall app; v->Release(); }
     return hr;
 }
 
@@ -1977,6 +1988,22 @@ HRESULT create_container_sink(const TranscodeTargets &t, IMFByteStream_ *bs, IMF
     return MF_E_TRANSCODE_NO_CONTAINERTYPE_;
 }
 
+/* Refcounted box for guest COM pointers whose final Release() is probed and framed in tt::AppCall */
+template <class T> struct GuestObjRef {
+    T *ptr;
+    LONG refs = 1;
+    explicit GuestObjRef(T *p) : ptr(p) {}
+    void grab() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+    void drop()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            T *p = ptr;
+            delete this;
+            if (p && tt_probe_com_iface(p, 3, true)) { tt::AppCall app; p->Release(); }
+        }
+    }
+};
+
 /* ---- the transcode sink activate (+ IMFTranscodeSinkInfoProvider as an embedded tear-off) */
 class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     struct Info final : IMFTranscodeSinkInfoProvider_ {
@@ -1991,15 +2018,17 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
     } info_;
     pthread_mutex_t cfg_lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<WCHAR> path_;
-    ObjRef<IMFActivate_> *bs_activate_ = nullptr;
-    ObjRef<IMFTranscodeProfile_> *profile_ = nullptr;
+    GuestObjRef<IMFActivate_> *bs_activate_ = nullptr;
+    GuestObjRef<IMFTranscodeProfile_> *profile_ = nullptr;
 
-    template <class T> HRESULT swap_ref(ObjRef<T> *&slot, T *v, bool clear_path = false)
+    template <class T> HRESULT swap_ref(GuestObjRef<T> *&slot, T *v, bool clear_path = false)
     {
-        if (v) v->AddRef();
-        ObjRef<T> *next = v ? new (std::nothrow) ObjRef<T>(v) : nullptr;
-        if (v && !next) { v->Release(); return E_OUTOFMEMORY; }
-        ObjRef<T> *old;
+        if (v && !tt_probe_com_iface(v, 3, true)) return E_INVALIDARG;
+        AddRef();
+        if (v) { tt::AppCall app; v->AddRef(); }
+        GuestObjRef<T> *next = v ? new (std::nothrow) GuestObjRef<T>(v) : nullptr;
+        if (v && !next) { { tt::AppCall app; v->Release(); } Release(); return E_OUTOFMEMORY; }
+        GuestObjRef<T> *old;
         {
             tt::ScopedLock l(cfg_lock_);
             old = slot;
@@ -2007,9 +2036,10 @@ class TranscodeSinkActivate final : public ActivateBase<TranscodeSinkActivate> {
             if (clear_path) path_.clear();
         }
         if (old) old->drop();
+        Release();
         return S_OK;
     }
-    template <class T> ObjRef<T> *take_ref(ObjRef<T> *slot)
+    template <class T> GuestObjRef<T> *take_ref(GuestObjRef<T> *slot)
     {
         tt::ScopedLock l(cfg_lock_);
         if (slot) slot->grab();
@@ -2031,7 +2061,7 @@ public:
         size_t len = 0;
         if (!path) return E_INVALIDARG;
         if (!tt_safe_wcsnlen(path, 32767, &len) || len >= 32767) return E_INVALIDARG;
-        ObjRef<IMFActivate_> *old_bs = nullptr;
+        GuestObjRef<IMFActivate_> *old_bs = nullptr;
         {
             tt::ScopedLock l(cfg_lock_);
             path_.assign(path, path + len);
@@ -2048,7 +2078,7 @@ public:
     {
         if (!info) return E_POINTER;
         memset(info, 0, sizeof *info);
-        ObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
+        GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
         if (!p) return MF_E_TRANSCODE_INVALID_PROFILE_;
         TranscodeTargets t;
         HRESULT hr = read_targets(p->ptr, &t);
@@ -2062,8 +2092,8 @@ public:
     }
     HRESULT create(tt::IUnknown **out)
     {
-        ObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
-        ObjRef<IMFActivate_> *bsa = take_ref(bs_activate_);
+        GuestObjRef<IMFTranscodeProfile_> *p = take_ref(profile_);
+        GuestObjRef<IMFActivate_> *bsa = take_ref(bs_activate_);
         std::vector<WCHAR> path;
         { tt::ScopedLock l(cfg_lock_); path = path_; }
         TranscodeTargets t;
@@ -2210,7 +2240,7 @@ static HRESULT build_transcode_topology(IMFMediaSource_ *src, TranscodeSinkActiv
     IMFPresentationDescriptor_ *pd = nullptr;
     IMFTopology_ *topo = nullptr;
     if (hr >= 0) { tt::AppCall app; hr = src->CreatePresentationDescriptor(&pd); }
-    if (hr >= 0 && !pd) hr = E_UNEXPECTED_;
+    if (hr >= 0 && (!pd || !tt_probe_com_iface(pd, 38, true))) hr = E_UNEXPECTED_;
     if (hr >= 0) hr = create_topo(&topo);
     DWORD n = 0;
     if (hr >= 0) { tt::AppCall app; hr = pd->GetStreamDescriptorCount(&n); }
@@ -2221,9 +2251,12 @@ static HRESULT build_transcode_topology(IMFMediaSource_ *src, TranscodeSinkActiv
         IMFMediaTypeHandler_ *h = nullptr;
         GUID major = {};
         { tt::AppCall app; hr = pd->GetStreamDescriptorByIndex(i, &selected, &sd); }
-        if (hr >= 0 && !sd) hr = E_UNEXPECTED_;
+        if (hr >= 0 && (!sd || !tt_probe_com_iface(sd, 35, true))) hr = E_UNEXPECTED_;
         if (hr >= 0) { tt::AppCall app; hr = sd->GetMediaTypeHandler(&h); }
-        if (hr >= 0 && h) { tt::AppCall app; hr = h->GetMajorType(&major); }
+        if (hr >= 0 && h) {
+            if (!tt_probe_com_iface(h, 9, true)) hr = E_UNEXPECTED_;
+            else { tt::AppCall app; hr = h->GetMajorType(&major); }
+        }
         bool audio = guid_eq(major, MFMediaType_Audio) && t.audio && !have_audio;
         bool video = guid_eq(major, MFMediaType_Video) && t.video && !have_video;
         if (hr >= 0 && !audio && !video) { tt::AppCall app; hr = pd->DeselectStream(i); }
@@ -2245,11 +2278,11 @@ static HRESULT build_transcode_topology(IMFMediaSource_ *src, TranscodeSinkActiv
             if (outn) outn->Release();
             (audio ? have_audio : have_video) = true;
         }
-        if (h) { tt::AppCall app; h->Release(); }
-        if (sd) { tt::AppCall app; sd->Release(); }
+        if (h && tt_probe_com_iface(h, 3, true)) { tt::AppCall app; h->Release(); }
+        if (sd && tt_probe_com_iface(sd, 3, true)) { tt::AppCall app; sd->Release(); }
     }
     if (hr >= 0 && !have_audio && !have_video) hr = MF_E_TRANSCODE_PROFILE_NO_MATCHING_STREAMS_;
-    if (pd) { tt::AppCall app; pd->Release(); }
+    if (pd && tt_probe_com_iface(pd, 3, true)) { tt::AppCall app; pd->Release(); }
     if (hr < 0) { if (topo) topo->Release(); return hr; }
     *out = topo;
     return S_OK;
@@ -3025,12 +3058,15 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
         {
             if (!scanline0 || !pitch || !tt_mem_writable(scanline0, sizeof *scanline0) ||
                 !tt_mem_writable(pitch, sizeof *pitch)) return E_POINTER;
+            o->AddRef();
             BYTE *base = nullptr;
             HRESULT hr = o->lock_base(&base);
-            if (hr < 0) return hr;
-            *scanline0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
-            *pitch = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
-            return S_OK;
+            if (hr >= 0) {
+                *scanline0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
+                *pitch = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
+            }
+            o->Release();
+            return hr;
         }
         HRESULT WINAPI Unlock2D() override { return o->Unlock(); }
         HRESULT WINAPI GetScanline0AndPitch(BYTE **scanline0, LONG *pitch) override
@@ -3039,9 +3075,13 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
                 !tt_mem_writable(pitch, sizeof *pitch)) return E_POINTER;
             *scanline0 = nullptr;
             *pitch = 0;
-            tt::ScopedLock l(o->lock_);
-            if (!o->locked_base_) return (HRESULT)0x8007000Du; /* ERROR_INVALID_DATA */
-            *scanline0 = o->bottom_up_ ? (o->locked_base_ + (size_t)(o->height_ - 1u) * o->row_bytes_) : o->locked_base_;
+            BYTE *lb = nullptr;
+            {
+                tt::ScopedLock l(o->lock_);
+                lb = o->locked_base_;
+            }
+            if (!lb) return (HRESULT)0x8007000Du; /* ERROR_INVALID_DATA */
+            *scanline0 = o->bottom_up_ ? (lb + (size_t)(o->height_ - 1u) * o->row_bytes_) : lb;
             *pitch = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
             return S_OK;
         }
@@ -3061,23 +3101,29 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
         {
             if (!dst || len < o->total_bytes_ || !tt_mem_writable(dst, o->total_bytes_))
                 return !dst ? E_POINTER : MF_E_BUFFERTOOSMALL;
+            o->AddRef();
             BYTE *base = nullptr;
             HRESULT hr = o->lock_base(&base);
-            if (hr < 0) return hr;
-            memcpy(dst, base, o->total_bytes_);
-            o->Unlock();
-            return S_OK;
+            if (hr >= 0) {
+                memcpy(dst, base, o->total_bytes_);
+                o->Unlock();
+            }
+            o->Release();
+            return hr;
         }
         HRESULT WINAPI ContiguousCopyFrom(const BYTE *src, DWORD len) override
         {
             if (!src || len < o->total_bytes_ || !tt_mem_readable(src, o->total_bytes_))
                 return !src ? E_POINTER : E_INVALIDARG;
+            o->AddRef();
             BYTE *base = nullptr;
-            HRESULT hr = o->lock_base(&base);
-            if (hr < 0) return hr;
-            memcpy(base, src, o->total_bytes_);
-            o->Unlock();
-            return S_OK;
+            HRESULT hr = o->lock_base(&base, true);
+            if (hr >= 0) {
+                memcpy(base, src, o->total_bytes_);
+                o->Unlock();
+            }
+            o->Release();
+            return hr;
         }
         HRESULT WINAPI Lock2DSize(DWORD flags, BYTE **scanline0, LONG *pitch, BYTE **start, DWORD *len) override
         {
@@ -3086,64 +3132,78 @@ class TwoDOnOneDBuffer final : public tt::Com<TwoDOnOneDBuffer, IMFMediaBuffer_>
                 !tt_mem_writable(scanline0, sizeof *scanline0) || !tt_mem_writable(pitch, sizeof *pitch) ||
                 !tt_mem_writable(start, sizeof *start) || !tt_mem_writable(len, sizeof *len))
                 return E_POINTER;
+            o->AddRef();
             BYTE *base = nullptr;
-            HRESULT hr = o->lock_base(&base);
-            if (hr < 0) return hr;
-            *scanline0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
-            *pitch = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
-            *start = base;
-            *len = o->total_bytes_;
-            return S_OK;
+            HRESULT hr = o->lock_base(&base, (flags & 2u) != 0);
+            if (hr >= 0) {
+                *scanline0 = o->bottom_up_ ? (base + (size_t)(o->height_ - 1u) * o->row_bytes_) : base;
+                *pitch = o->bottom_up_ ? -(LONG)o->row_bytes_ : (LONG)o->row_bytes_;
+                *start = base;
+                *len = o->total_bytes_;
+            }
+            o->Release();
+            return hr;
         }
         HRESULT WINAPI Copy2DTo(tt_mfx_iface::IMF2DBuffer2_mfx *dst) override
         {
             if (!dst || !tt_probe_com_iface(dst, 10, true)) return E_POINTER;
-            BYTE *base = nullptr;
-            HRESULT hr = o->lock_base(&base);
-            if (hr < 0) return hr;
-            if (!tt_mem_readable(base, o->total_bytes_)) { o->Unlock(); return E_ACCESSDENIED_; }
-            std::vector<BYTE> snap(base, base + o->total_bytes_);
-            o->Unlock();
             o->AddRef();
-            { tt::AppCall app; hr = dst->ContiguousCopyFrom(snap.data(), o->total_bytes_); }
+            BYTE *base = nullptr;
+            HRESULT hr = o->lock_base(&base, false);
+            if (hr >= 0) {
+                BYTE *snap = new (std::nothrow) BYTE[o->total_bytes_];
+                if (!snap) { o->Unlock(); o->Release(); return E_OUTOFMEMORY; }
+                memcpy(snap, base, o->total_bytes_);
+                o->Unlock();
+                { tt::AppCall app; hr = dst->ContiguousCopyFrom(snap, o->total_bytes_); }
+                delete[] snap;
+            }
             o->Release();
             return hr;
         }
     } twod_{ this };
 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    ObjRef<IMFMediaBuffer_> *inner_;
+    GuestObjRef<IMFMediaBuffer_> *inner_;
     DWORD offset_, row_bytes_, height_, total_bytes_, cur_len_;
     bool bottom_up_;
     BYTE *locked_base_ = nullptr;
     DWORD lock_count_ = 0;
 
-    HRESULT lock_base(BYTE **out_base)
+    HRESULT lock_base(BYTE **out_base, bool for_write = false)
     {
-        ObjRef<IMFMediaBuffer_> *ref = inner_;
+        AddRef();
+        GuestObjRef<IMFMediaBuffer_> *ref = inner_;
         ref->grab();
         BYTE *raw = nullptr;
         DWORD max_l = 0, cur_l = 0;
         HRESULT hr;
         { tt::AppCall app; hr = ref->ptr->Lock(&raw, &max_l, &cur_l); }
-        if (hr < 0 || !raw || (uint64_t)max_l < (uint64_t)offset_ + total_bytes_ || !tt_mem_readable(raw + offset_, total_bytes_)) {
+        uintptr_t sub_addr = 0;
+        bool ok_addr = hr >= 0 && raw &&
+            (uint64_t)max_l >= (uint64_t)offset_ + total_bytes_ &&
+            tt::checked_add<uintptr_t>((uintptr_t)raw, offset_, &sub_addr);
+        BYTE *sub = ok_addr ? reinterpret_cast<BYTE *>(sub_addr) : nullptr;
+        bool ok_mem = ok_addr && (for_write ? tt_mem_writable(sub, total_bytes_) : tt_mem_readable(sub, total_bytes_));
+        if (!ok_mem) {
             if (hr >= 0 && raw) { tt::AppCall app; ref->ptr->Unlock(); }
             ref->drop();
-            return hr < 0 ? hr : MF_E_BUFFERTOOSMALL;
+            Release();
+            return hr < 0 ? hr : (ok_addr ? E_ACCESSDENIED_ : MF_E_BUFFERTOOSMALL);
         }
-        BYTE *sub = raw + offset_;
         {
             tt::ScopedLock l(lock_);
             locked_base_ = sub;
             lock_count_++;
         }
         ref->drop();
+        Release();
         *out_base = sub;
         return S_OK;
     }
 
 public:
-    TwoDOnOneDBuffer(ObjRef<IMFMediaBuffer_> *inner, DWORD offset, DWORD row_bytes, DWORD height, DWORD total_bytes, bool bottom_up)
+    TwoDOnOneDBuffer(GuestObjRef<IMFMediaBuffer_> *inner, DWORD offset, DWORD row_bytes, DWORD height, DWORD total_bytes, bool bottom_up)
         : inner_(inner), offset_(offset), row_bytes_(row_bytes),
           height_(height), total_bytes_(total_bytes), cur_len_(total_bytes), bottom_up_(bottom_up) {}
     ~TwoDOnOneDBuffer()
@@ -3168,21 +3228,24 @@ public:
         if (!data || !tt_mem_writable(data, sizeof *data)) return E_POINTER;
         if (max && !tt_mem_writable(max, sizeof *max)) return E_POINTER;
         if (cur && !tt_mem_writable(cur, sizeof *cur)) return E_POINTER;
+        AddRef();
         BYTE *base = nullptr;
         HRESULT hr = lock_base(&base);
-        if (hr < 0) return hr;
-        *data = base;
-        if (max) *max = total_bytes_;
-        if (cur) {
-            DWORD cl;
-            { tt::ScopedLock l(lock_); cl = cur_len_; }
-            *cur = cl;
+        if (hr >= 0) {
+            *data = base;
+            if (max) *max = total_bytes_;
+            if (cur) {
+                DWORD cl;
+                { tt::ScopedLock l(lock_); cl = cur_len_; }
+                *cur = cl;
+            }
         }
-        return S_OK;
+        Release();
+        return hr;
     }
     HRESULT WINAPI Unlock() override
     {
-        ObjRef<IMFMediaBuffer_> *ref = nullptr;
+        GuestObjRef<IMFMediaBuffer_> *ref = nullptr;
         {
             tt::ScopedLock l(lock_);
             if (lock_count_ == 0) return S_OK;
@@ -3219,10 +3282,10 @@ public:
 };
 
 class ReusableByteStream final : public tt::Com<ReusableByteStream, IMFByteStream_> {
-    ObjRef<IMFByteStream_> *inner_;
+    GuestObjRef<IMFByteStream_> *inner_;
     template <typename F> HRESULT fwd(F &&fn)
     {
-        ObjRef<IMFByteStream_> *r = inner_;
+        GuestObjRef<IMFByteStream_> *r = inner_;
         r->grab();
         HRESULT hr;
         { tt::AppCall app; hr = fn(r->ptr); }
@@ -3230,7 +3293,7 @@ class ReusableByteStream final : public tt::Com<ReusableByteStream, IMFByteStrea
         return hr;
     }
 public:
-    explicit ReusableByteStream(ObjRef<IMFByteStream_> *bs) : inner_(bs) {}
+    explicit ReusableByteStream(GuestObjRef<IMFByteStream_> *bs) : inner_(bs) {}
     ~ReusableByteStream() { if (inner_) inner_->drop(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -3258,7 +3321,7 @@ public:
     HRESULT WINAPI Close() override
     {
         /* Reusable: reset underlying stream position to 0 instead of closing it */
-        ObjRef<IMFByteStream_> *r = inner_;
+        GuestObjRef<IMFByteStream_> *r = inner_;
         r->grab();
         DWORD caps = 0;
         HRESULT hr;
@@ -3309,11 +3372,13 @@ public:
     HRESULT WINAPI GetLength(QWORD *len) override
     {
         if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (closed_ || !h_) return E_HANDLE_;
-        auto gfs = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_mfx_fn("kernel32", "GetFileSizeEx");
         LONGLONG sz = 0;
-        if (!gfs || !gfs(h_, &sz)) return E_FAIL;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed_ || !h_) return E_HANDLE_;
+            auto gfs = (BOOL (WINAPI *)(HANDLE, LONGLONG *))tt_mfx_fn("kernel32", "GetFileSizeEx");
+            if (!gfs || !gfs(h_, &sz)) return E_FAIL;
+        }
         *len = (QWORD)sz;
         return S_OK;
     }
@@ -3334,11 +3399,13 @@ public:
     HRESULT WINAPI GetCurrentPosition(QWORD *pos) override
     {
         if (!pos || !tt_mem_writable(pos, sizeof *pos)) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (closed_ || !h_) return E_HANDLE_;
-        auto sfpe = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_mfx_fn("kernel32", "SetFilePointerEx");
         LONGLONG cur = 0;
-        if (!sfpe || !sfpe(h_, 0, &cur, 1)) return E_FAIL;
+        {
+            tt::ScopedLock l(lock_);
+            if (closed_ || !h_) return E_HANDLE_;
+            auto sfpe = (BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD))tt_mfx_fn("kernel32", "SetFilePointerEx");
+            if (!sfpe || !sfpe(h_, 0, &cur, 1)) return E_FAIL;
+        }
         *pos = (QWORD)cur;
         return S_OK;
     }
@@ -3366,16 +3433,24 @@ public:
         *got = 0;
         if (n && (!buf || !tt_mem_writable(buf, n))) return E_POINTER;
         if (!(caps_ & 0x1u)) return E_ACCESSDENIED_;
-        std::vector<BYTE> tmp(n);
-        DWORD rd = 0;
-        {
-            tt::ScopedLock l(lock_);
-            if (closed_ || !h_) return E_HANDLE_;
-            auto rf = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "ReadFile");
-            if (!rf || !rf(h_, tmp.data(), n, &rd, nullptr)) return E_FAIL;
+        auto rf = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "ReadFile");
+        if (!rf) return E_FAIL;
+        BYTE chunk[65536];
+        ULONG total = 0;
+        while (total < n) {
+            DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
+            DWORD rd = 0;
+            {
+                tt::ScopedLock l(lock_);
+                if (closed_ || !h_) return total ? (*got = total, S_OK) : E_HANDLE_;
+                if (!rf(h_, chunk, step, &rd, nullptr)) return total ? (*got = total, S_OK) : E_FAIL;
+            }
+            if (rd == 0) break;
+            memcpy(buf + total, chunk, rd);
+            total += rd;
+            if (rd < step) break;
         }
-        if (rd) memcpy(buf, tmp.data(), rd);
-        *got = rd;
+        *got = total;
         return S_OK;
     }
     HRESULT WINAPI BeginRead(BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -3415,16 +3490,23 @@ public:
         *wr = 0;
         if (n && (!buf || !tt_mem_readable(buf, n))) return E_POINTER;
         if (!(caps_ & 0x2u)) return E_ACCESSDENIED_;
-        std::vector<BYTE> tmp;
-        if (n) tmp.assign(buf, buf + n);
-        DWORD wrote = 0;
-        {
-            tt::ScopedLock l(lock_);
-            if (closed_ || !h_) return E_HANDLE_;
-            auto wf = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "WriteFile");
-            if (!wf || !wf(h_, tmp.data(), n, &wrote, nullptr)) return E_FAIL;
+        auto wf = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_mfx_fn("kernel32", "WriteFile");
+        if (!wf) return E_FAIL;
+        BYTE chunk[65536];
+        ULONG total = 0;
+        while (total < n) {
+            DWORD step = (n - total) > sizeof(chunk) ? (DWORD)sizeof(chunk) : (DWORD)(n - total);
+            memcpy(chunk, buf + total, step);
+            DWORD wrote = 0;
+            {
+                tt::ScopedLock l(lock_);
+                if (closed_ || !h_) return total ? (*wr = total, S_OK) : E_HANDLE_;
+                if (!wf(h_, chunk, step, &wrote, nullptr)) return total ? (*wr = total, S_OK) : E_FAIL;
+            }
+            total += wrote;
+            if (wrote < step) break;
         }
-        *wr = wrote;
+        *wr = total;
         return S_OK;
     }
     HRESULT WINAPI BeginWrite(const BYTE *buf, ULONG n, IMFAsyncCallback_ *cb, tt::IUnknown *state) override
@@ -3500,13 +3582,13 @@ public:
 
 class MediaExtensionActivate final : public ActivateBase<MediaExtensionActivate> {
     std::u16string id_;
-    ObjRef<tt::IUnknown> *cfg_ = nullptr;
+    GuestObjRef<tt::IUnknown> *cfg_ = nullptr;
 public:
     MediaExtensionActivate(std::u16string id, tt::IUnknown *cfg) : id_(std::move(id))
     {
         if (cfg) {
             { tt::AppCall app; cfg->AddRef(); }
-            cfg_ = new (std::nothrow) ObjRef<tt::IUnknown>(cfg);
+            cfg_ = new (std::nothrow) GuestObjRef<tt::IUnknown>(cfg);
             if (!cfg_) { tt::AppCall app; cfg->Release(); }
         }
     }
@@ -3535,13 +3617,13 @@ public:
 };
 
 class ByteStreamActivate final : public ActivateBase<ByteStreamActivate> {
-    ObjRef<IMFByteStream_> *bs_;
+    GuestObjRef<IMFByteStream_> *bs_;
 public:
-    explicit ByteStreamActivate(ObjRef<IMFByteStream_> *bs) : bs_(bs) {}
+    explicit ByteStreamActivate(GuestObjRef<IMFByteStream_> *bs) : bs_(bs) {}
     ~ByteStreamActivate() { if (bs_) bs_->drop(); }
     HRESULT create(tt::IUnknown **out)
     {
-        ObjRef<IMFByteStream_> *r = bs_;
+        GuestObjRef<IMFByteStream_> *r = bs_;
         r->grab();
         { tt::AppCall app; r->ptr->AddRef(); }
         *out = r->ptr;
@@ -3837,7 +3919,7 @@ static WINAPI HRESULT tt_MFCreate2DMediaBufferOn1DMediaBuffer(void *buf1d, DWORD
     if (hr < 0) return hr;
     if (end64 > max_len) return MF_E_BUFFERTOOSMALL;
     { tt::AppCall app; mb->AddRef(); }
-    auto *ref = new (std::nothrow) ObjRef<IMFMediaBuffer_>(mb);
+    auto *ref = new (std::nothrow) GuestObjRef<IMFMediaBuffer_>(mb);
     if (!ref) { tt::AppCall app; mb->Release(); return E_OUTOFMEMORY; }
     auto *b2d = new (std::nothrow) TwoDOnOneDBuffer(ref, offset, row, height, (DWORD)total_bytes64, bottom_up != 0);
     if (!b2d) { ref->drop(); return E_OUTOFMEMORY; }
@@ -3860,7 +3942,7 @@ static WINAPI HRESULT tt_MFCreateSharedMemoryMediaBufferFromMediaType(void *mt, 
     (void)a5; (void)a6; (void)a7;
     if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
-    if (!mt || !tt_probe_com_iface(mt, 10, true)) return E_INVALIDARG;
+    if (!mt || !tt_probe_com_iface(mt, 34, true)) return E_INVALIDARG;
     static void *s_fn;
     auto fn = (HRESULT (WINAPI *)(void *, LONGLONG, DWORD, DWORD, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMediaBufferFromMediaType");
     return fn ? fn(mt, (LONGLONG)a2, a3, a4, out) : E_NOTIMPL;
@@ -3880,7 +3962,10 @@ static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, vo
     HRESULT hr;
     { tt::AppCall app; hr = unk->QueryInterface(tt_mfx_iface::IID_IWICBitmapSource_mfx, (void **)&src); }
     if (hr < 0 || !src) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(src, 8, true)) { tt::AppCall app; src->Release(); return E_INVALIDARG; }
+    if (!tt_probe_com_iface(src, 8, true)) {
+        if (tt_probe_com_iface(src, 3, true)) { tt::AppCall app; src->Release(); }
+        return E_INVALIDARG;
+    }
     UINT w = 0, h = 0;
     GUID pf = {};
     { tt::AppCall app; hr = src->GetSize(&w, &h); if (hr >= 0) hr = src->GetPixelFormat(&pf); }
@@ -3994,7 +4079,7 @@ static WINAPI HRESULT tt_MFCreatePropertiesFromMediaType(void *mt, const GUID *r
     if (!mt) return E_POINTER;
     if (!riid || !tt_mem_readable(riid, sizeof *riid)) return E_INVALIDARG;
     auto *attrs = static_cast<IMFAttributes_ *>(mt);
-    if (!tt_probe_com_iface(attrs, 30, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(attrs, 32, true)) return E_INVALIDARG;
     IPropertyStore_mfx *ps = nullptr;
     HRESULT hr = tt_mfx_create_property_store(&ps);
     if (hr < 0 || !ps) return hr < 0 ? hr : E_OUTOFMEMORY;
@@ -4034,7 +4119,7 @@ static WINAPI HRESULT tt_MFCreateReusableByteStream(void *bs, void **out)
     auto *src = static_cast<IMFByteStream_ *>(bs);
     if (!tt_probe_com_iface(src, 18, true)) return E_INVALIDARG;
     { tt::AppCall app; src->AddRef(); }
-    auto *ref = new (std::nothrow) ObjRef<IMFByteStream_>(src);
+    auto *ref = new (std::nothrow) GuestObjRef<IMFByteStream_>(src);
     if (!ref) { tt::AppCall app; src->Release(); return E_OUTOFMEMORY; }
     auto *r = new (std::nothrow) ReusableByteStream(ref);
     if (!r) { ref->drop(); return E_OUTOFMEMORY; }
@@ -4099,7 +4184,7 @@ static WINAPI HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWO
     if (!dst || !src) return E_POINTER;
     auto *sdst = static_cast<IMFSample_ *>(dst);
     auto *ssrc = static_cast<IMFSample_ *>(src);
-    if (!tt_probe_com_iface(sdst, 42, true) || !tt_probe_com_iface(ssrc, 42, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(sdst, 43, true) || !tt_probe_com_iface(ssrc, 43, true)) return E_INVALIDARG;
     DWORD cnt = 0;
     HRESULT hr;
     { tt::AppCall app; hr = ssrc->GetBufferCount(&cnt); }
@@ -4108,13 +4193,18 @@ static WINAPI HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWO
         IMFMediaBuffer_ *b = nullptr;
         { tt::AppCall app; hr = ssrc->GetBufferByIndex(i, &b); }
         if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(b, 3, true)) return E_INVALIDARG;
         { tt::AppCall app; hr = sdst->AddBuffer(b); b->Release(); }
         if (hr < 0) return hr;
     }
     LONGLONG d1 = 0, d2 = 0;
     HRESULT hr1, hr2;
     { tt::AppCall app; hr1 = sdst->GetSampleDuration(&d1); hr2 = ssrc->GetSampleDuration(&d2); }
-    if (hr1 >= 0 && hr2 >= 0) { tt::AppCall app; sdst->SetSampleDuration(d1 + d2); }
+    if (hr1 >= 0 && hr2 >= 0) {
+        LONGLONG sum = (LONGLONG)((uint64_t)d1 + (uint64_t)d2);
+        tt::AppCall app;
+        sdst->SetSampleDuration(sum);
+    }
     if (out_flags) *out_flags = cnt ? 1u : 0u;
     return S_OK;
 }
@@ -4124,7 +4214,7 @@ static WINAPI HRESULT tt_MFSplitSample(void *src, void *cb, DWORD flags, void *c
     (void)flags;
     if (!src || !cb) return E_POINTER;
     auto *ssrc = static_cast<IMFSample_ *>(src);
-    if (!tt_probe_com_iface(ssrc, 42, true) || !tt_mem_readable(cb, 1)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(ssrc, 43, true) || !tt_mem_readable(cb, 1)) return E_INVALIDARG;
     auto pfn = (HRESULT (WINAPI *)(IMFSample_ *, void *))cb;
     static void *s_cs;
     auto create_sample = (HRESULT (WINAPI *)(IMFSample_ **))tt_cached_builtin(&s_cs, "mfplat", "MFCreateSample");
@@ -4140,6 +4230,7 @@ static WINAPI HRESULT tt_MFSplitSample(void *src, void *cb, DWORD flags, void *c
         IMFMediaBuffer_ *b = nullptr;
         { tt::AppCall app; hr = ssrc->GetBufferByIndex(i, &b); }
         if (hr < 0 || !b) return hr < 0 ? hr : E_FAIL;
+        if (!tt_probe_com_iface(b, 3, true)) return E_INVALIDARG;
         IMFSample_ *sub = nullptr;
         hr = create_sample(&sub);
         if (hr < 0 || !sub) { tt::AppCall app; b->Release(); return hr < 0 ? hr : E_OUTOFMEMORY; }
@@ -4349,7 +4440,7 @@ static WINAPI HRESULT tt_MFCreateTranscodeTopologyFromByteStream(void *pSrc, voi
     if (!tt_probe_com_iface(src, 10, true) || !tt_probe_com_iface(bs, 18, true) || !tt_probe_com_iface(prof, 9, true))
         return E_INVALIDARG;
     { tt::AppCall app; bs->AddRef(); }
-    auto *ref = new (std::nothrow) ObjRef<IMFByteStream_>(bs);
+    auto *ref = new (std::nothrow) GuestObjRef<IMFByteStream_>(bs);
     if (!ref) { tt::AppCall app; bs->Release(); return E_OUTOFMEMORY; }
     auto *bsa = new (std::nothrow) ByteStreamActivate(ref);
     if (!bsa) { ref->drop(); return E_OUTOFMEMORY; }

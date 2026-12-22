@@ -1000,18 +1000,28 @@ static HRESULT std_get_type_info(ITypeInfo **ppti)
 }
 
 /* Shared IDispatch::Invoke argument validation & result helpers */
-static HRESULT disp_validate_params(DISPPARAMS *p, UINT min_args, VARIANT *res)
+static HRESULT disp_validate_params(const GUID &riid, DISPPARAMS *p, UINT min_args, VARIANT *res)
 {
+    static constexpr GUID kNullGuid = {};
+    const GUID *pr = tt_refiid_ptr(riid);
+    if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
+    GUID g{};
+    memcpy(&g, pr, sizeof(GUID));
+    if (memcmp(&g, &kNullGuid, sizeof(GUID)) != 0) return (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
     if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
-    if (p) {
-        if (!tt_mem_readable(p, sizeof(DISPPARAMS))) return E_POINTER;
-        if (p->cArgs > 0) {
-            size_t vb = 0;
-            if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &vb) || !tt_mem_readable(p->rgvarg, vb))
-                return E_POINTER;
-        }
+    if (!p || !tt_mem_readable(p, sizeof(DISPPARAMS))) return E_INVALIDARG;
+    if (p->cNamedArgs > p->cArgs) return E_INVALIDARG;
+    if (p->cArgs > 0) {
+        size_t vb = 0;
+        if (!p->rgvarg || !tt::checked_mul((size_t)p->cArgs, sizeof(VARIANT), &vb) || !tt_mem_readable(p->rgvarg, vb))
+            return E_POINTER;
     }
-    if (min_args > 0 && (!p || p->cArgs < min_args)) return DISP_E_BADPARAMCOUNT_;
+    if (p->cNamedArgs > 0) {
+        size_t nb = 0;
+        if (!p->rgdispidNamedArgs || !tt::checked_mul((size_t)p->cNamedArgs, sizeof(DISPID), &nb) || !tt_mem_readable(p->rgdispidNamedArgs, nb))
+            return E_POINTER;
+    }
+    if (min_args > 0 && p->cArgs < min_args) return DISP_E_BADPARAMCOUNT_;
     return S_OK;
 }
 
@@ -2118,9 +2128,9 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0x2710: { LONG v = 0; return disp_set_i4(res, v, get_Line(&v)); }
@@ -2868,9 +2878,9 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 3, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -3169,9 +3179,9 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 3, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -3257,9 +3267,9 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "Add", 2 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 4, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -4777,9 +4787,9 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "length", 2 }, { "Remove", 0x3e9 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 5, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:
@@ -4929,9 +4939,9 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 1: { LONG v = 0; hr = get_Status(&v); return disp_set_i4(res, v, hr); }
@@ -5095,9 +5105,9 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         auto rw_bstr = [&](HRESULT (WINAPI WshShortcutObj::*getf)(BSTR *), HRESULT (WINAPI WshShortcutObj::*putf)(BSTR)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {
@@ -28619,9 +28629,9 @@ public:
         };
         return lookup_dispids(kNames, 7, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0:     { BSTR b = nullptr; hr = get_Name(&b); return disp_set_bstr(res, b, hr); }
@@ -29058,9 +29068,9 @@ public:
         static const DispNameEntry kNames[] = { { "Item", 0 }, { "Count", 1 }, { "Add", 2 }, { "_NewEnum", -4 } };
         return lookup_dispids(kNames, 4, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 0: {
@@ -29694,14 +29704,18 @@ class ScriptConnPointObj final : public IConnectionPoint_SC_ {
                     return E_POINTER;
             }
             ULONG got = 0;
+            AddRef();
             while (got < celt && pos_ < items_.size()) {
-                const auto &e = items_[pos_++];
+                ConnEntry e = items_[pos_++];
+                if (e.sink) e.sink->grab();
                 if (e.sink && e.sink->ptr_) guest_addref(e.sink->ptr_);
                 rg[got].pUnk = e.sink ? e.sink->ptr_ : nullptr;
                 rg[got].dwCookie = e.cookie;
+                if (e.sink) e.sink->drop();
                 got++;
             }
             if (fetched) *fetched = got;
+            Release();
             return got == celt ? S_OK : S_FALSE;
         }
         virtual HRESULT WINAPI Skip(ULONG celt)
@@ -29773,12 +29787,15 @@ public:
         if (!pUnkSink || !probe_com_ptr(pUnkSink)) return E_POINTER;
         auto *ref = new (std::nothrow) GuestRef<IUnknown>(pUnkSink);
         if (!ref) return E_OUTOFMEMORY;
+        AddRef();
         guest_addref(pUnkSink);
         pthread_mutex_lock(&mu_);
         DWORD c = next_cookie_++;
+        if (!c) c = next_cookie_++;
         conns_.push_back({ c, ref });
         pthread_mutex_unlock(&mu_);
         *pdwCookie = c;
+        Release();
         return S_OK;
     }
     HRESULT WINAPI Unadvise(DWORD dwCookie) override
@@ -29876,9 +29893,10 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (s && !probe_com_ptr(s)) return E_INVALIDARG;
             GuestRef<IUnknown> *nr = nullptr;
+            p_->AddRef();
             if (s) {
                 nr = new (std::nothrow) GuestRef<IUnknown>(s);
-                if (!nr) return E_OUTOFMEMORY;
+                if (!nr) { p_->Release(); return E_OUTOFMEMORY; }
                 guest_addref(s);
             }
             pthread_mutex_lock(&p_->mu_);
@@ -29886,6 +29904,7 @@ class ScriptControlObj final : public IScriptControl_ {
             p_->client_site_ = nr;
             pthread_mutex_unlock(&p_->mu_);
             if (old) old->drop();
+            p_->Release();
             return S_OK;
         }
         HRESULT WINAPI GetClientSite(IUnknown **pp) override
@@ -29907,9 +29926,10 @@ class ScriptControlObj final : public IScriptControl_ {
         {
             if (pmk && !probe_com_ptr(pmk)) return E_INVALIDARG;
             GuestRef<IUnknown> *nr = nullptr;
+            p_->AddRef();
             if (pmk) {
                 nr = new (std::nothrow) GuestRef<IUnknown>(pmk);
-                if (!nr) return E_OUTOFMEMORY;
+                if (!nr) { p_->Release(); return E_OUTOFMEMORY; }
                 guest_addref(pmk);
             }
             pthread_mutex_lock(&p_->mu_);
@@ -29917,6 +29937,7 @@ class ScriptControlObj final : public IScriptControl_ {
             p_->moniker_ = nr;
             pthread_mutex_unlock(&p_->mu_);
             if (old) old->drop();
+            p_->Release();
             return S_OK;
         }
         HRESULT WINAPI GetMoniker(DWORD, DWORD, IUnknown **pp) override
@@ -31449,9 +31470,9 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         switch (id) {
         case 1: {
@@ -31810,9 +31831,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             static const DispNameEntry kNames[] = { { "abort", 1 }, { "resume", 2 }, { "suspend", 3 } };
             return lookup_dispids(kNames, 3, names, n, ids);
         }
-        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+        HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
         {
-            HRESULT hr = disp_validate_params(p, 0, res);
+            HRESULT hr = disp_validate_params(riid, p, 0, res);
             if (hr < 0) return hr;
             switch (id) {
             case 1: return abort();
@@ -33625,7 +33646,11 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
         HRESULT WINAPI putref_documentLocator(IUnknown *) override { return S_OK; }
         HRESULT WINAPI startDocument() override { return p_->on_start_doc(); }
         HRESULT WINAPI endDocument() override { return p_->on_end_doc(); }
@@ -33693,7 +33718,11 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
         HRESULT WINAPI startDTD(BSTR *name, BSTR *pub, BSTR *sys) override
         {
             if (!name || !pub || !sys) return E_POINTER;
@@ -33728,7 +33757,11 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
         HRESULT WINAPI elementDecl(BSTR *name, BSTR *model) override
         {
             if (!name || !model) return E_POINTER;
@@ -33773,7 +33806,11 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
         HRESULT WINAPI notationDecl(BSTR *name, BSTR *pub, BSTR *sys) override
         {
             if (!name || !pub || !sys) return E_POINTER;
@@ -33815,7 +33852,11 @@ class MXWriterObj final : public IMXWriter_ {
         HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return std_get_type_info_count(n); }
         HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { return std_get_type_info(ti); }
         HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
-        HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
         HRESULT WINAPI error(IUnknown *, BSTR *, LONG) override { return S_OK; }
         HRESULT WINAPI fatalError(IUnknown *, BSTR *, LONG) override { return S_OK; }
         HRESULT WINAPI ignorableWarning(IUnknown *, BSTR *, LONG) override { return S_OK; }
@@ -34501,9 +34542,9 @@ public:
         };
         return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         auto rw_bool = [&](HRESULT (WINAPI MXWriterObj::*getf)(VARIANT_BOOL *), HRESULT (WINAPI MXWriterObj::*putf)(VARIANT_BOOL)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {
@@ -34685,9 +34726,9 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
             };
             return lookup_dispids(kNames, sizeof(kNames) / sizeof(kNames[0]), names, n, ids);
         }
-        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+        HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
         {
-            HRESULT hr = disp_validate_params(p, 0, res);
+            HRESULT hr = disp_validate_params(riid, p, 0, res);
             if (hr < 0) return hr;
             switch (id) {
             case 1:
@@ -34730,8 +34771,14 @@ class MXNamespaceManagerObj final : public IMXNamespaceManager_ {
             }
             case 10: {
                 BSTR pfx = nullptr; hr = disp_arg_bstr(p, 0, &pfx); if (hr < 0) return hr;
+                IUnknown *ctx_node = nullptr;
+                if (VARIANT *v1 = disp_arg_pos(p, 1)) {
+                    VARIANT dv; hr = deref_variant(v1, &dv);
+                    if (hr < 0) { tt_SysFreeString(pfx); return hr; }
+                    ctx_node = (dv.vt == VT_UNKNOWN) ? dv.punkVal : (dv.vt == VT_DISPATCH ? static_cast<IUnknown *>(dv.pdispVal) : nullptr);
+                }
                 VARIANT out; tt_VariantInit(&out);
-                hr = getURIFromNode(pfx, nullptr, &out); tt_SysFreeString(pfx);
+                hr = getURIFromNode(pfx, ctx_node, &out); tt_SysFreeString(pfx);
                 if (hr >= 0 && res) *res = out; else tt_VariantClear(&out);
                 return hr;
             }
@@ -36371,7 +36418,11 @@ public:
     {
         return lookup_dispids(nullptr, 0, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return DISP_E_MEMBERNOTFOUND; }
+    HRESULT WINAPI Invoke(DISPID, const GUID &riid, LCID, WORD, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
+        return hr < 0 ? hr : DISP_E_MEMBERNOTFOUND;
+    }
 };
 
 /* ================================================================== 8. scrobj (1 class) */
@@ -36424,9 +36475,9 @@ public:
         };
         return lookup_dispids(kNames, 9, names, n, ids);
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
     {
-        HRESULT hr = disp_validate_params(p, 0, res);
+        HRESULT hr = disp_validate_params(riid, p, 0, res);
         if (hr < 0) return hr;
         auto rw_bstr = [&](HRESULT (WINAPI ScriptletTypeLibObj::*getf)(BSTR *), HRESULT (WINAPI ScriptletTypeLibObj::*putf)(BSTR)) -> HRESULT {
             if (flags & DISPATCH_PROPERTYPUT_) {

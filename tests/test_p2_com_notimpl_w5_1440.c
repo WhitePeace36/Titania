@@ -44,6 +44,13 @@ DEFINE_GUID(kIID_IAsyncInfo,           0x00000036, 0x0000, 0x0000, 0xc0, 0x00, 0
 DEFINE_GUID(kIID_IHolographicSpaceInterop, 0x5c4ee536, 0x6a98, 0x4b86, 0xa1, 0x70, 0x58, 0x70, 0x13, 0xd6, 0xfd, 0x4b);
 DEFINE_GUID(kIID_IHolographicSpace,    0x4380dba6, 0x5e78, 0x434f, 0x80, 0x7c, 0x34, 0x33, 0xd1, 0xef, 0xe8, 0xb7);
 DEFINE_GUID(kIID_IHolographicFrame,    0xc6988eb6, 0xa8b9, 0x3054, 0xa6, 0xeb, 0xd6, 0x24, 0xb6, 0x53, 0x63, 0x75);
+DEFINE_GUID(kIID_IVV_HoloCamera,       0x01d6c0ae, 0xada5, 0x50b0, 0x85, 0x62, 0x41, 0xfb, 0x12, 0x05, 0xbb, 0x4a);
+DEFINE_GUID(kIID_IIt_HoloCamera,       0xb2afd154, 0x8db0, 0x5bb2, 0xad, 0x7a, 0x68, 0x4a, 0xfd, 0x47, 0x92, 0x64);
+DEFINE_GUID(kIID_IItr_HoloCamera,      0x6acc8576, 0x2fea, 0x561d, 0x84, 0xdd, 0x4a, 0x1a, 0xb0, 0x5f, 0xc7, 0xed);
+DEFINE_GUID(kIID_IVV_HoloCameraPose,   0x17c5dfb1, 0x6e87, 0x5a17, 0xa7, 0x91, 0xac, 0x07, 0xf8, 0xee, 0x92, 0x92);
+DEFINE_GUID(kIID_IIt_HoloCameraPose,   0x92111aff, 0x8dcc, 0x538e, 0xae, 0x3d, 0x31, 0xfd, 0x25, 0x2a, 0x0a, 0xd5);
+DEFINE_GUID(kIID_IItr_HoloCameraPose,  0x93e27fb4, 0x332b, 0x591e, 0xae, 0x6b, 0x61, 0x92, 0xfa, 0x0a, 0x10, 0x09);
+DEFINE_GUID(kIID_IWICBitmapSource,     0x00000120, 0xa8f2, 0x4877, 0xba, 0x0a, 0xfd, 0x2b, 0x66, 0x45, 0xfb, 0x94);
 DEFINE_GUID(kIID_ICoreApplication,     0x0aacf7a4, 0x5e1d, 0x49df, 0x80, 0x34, 0xfb, 0x6a, 0x68, 0xbc, 0x5e, 0xd1);
 DEFINE_GUID(kIID_IFrameworkViewSource, 0xcd770614, 0x65c4, 0x426c, 0x94, 0x94, 0x34, 0xfc, 0x43, 0x55, 0x48, 0x62);
 DEFINE_GUID(kIID_IFrameworkView,       0xfaab5cd0, 0x8924, 0x45ac, 0xad, 0x0f, 0xa0, 0x8f, 0xae, 0x5d, 0x03, 0x24);
@@ -476,8 +483,7 @@ typedef struct {
     HRESULT (WINAPI *UpdateCurrentPrediction)(void *);
     HRESULT (WINAPI *PresentUsingCurrentPrediction)(void *, INT32 *);
     HRESULT (WINAPI *PresentUsingCurrentPredictionWithBehavior)(void *, INT32, INT32 *);
-    HRESULT (WINAPI *WaitForNextFrameReady)(void *);
-    HRESULT (WINAPI *WaitForNextFrameReadyWithHeadStart)(void *, INT64);
+    HRESULT (WINAPI *WaitForFrameToFinish)(void *);
 } HoloFrame_Vtbl;
 typedef struct { const HoloFrame_Vtbl *vtbl; } HoloFrame_Obj;
 
@@ -608,11 +614,49 @@ static void test_winrt_ext(void)
                     void *pred = NULL, *added = NULL;
                     CHECK(frame->vtbl->get_Duration(frame, &dur) == S_OK && dur == 166667, "HoloFrame duration");
                     CHECK(frame->vtbl->get_AddedCameras(frame, &added) == S_OK && added != NULL, "HoloFrame AddedCameras");
-                    if (added) IUnknown_Release((IUnknown *)added);
+                    if (added) {
+                        void *vv = NULL, *it = NULL, *itr = NULL, *first_obj = NULL;
+                        CHECK(IUnknown_QueryInterface((IUnknown *)added, &kIID_IVV_HoloCamera, &vv) == S_OK && vv != NULL, "AddedCameras QI IVectorView<HoloCamera>");
+                        if (vv) IUnknown_Release((IUnknown *)vv);
+                        CHECK(IUnknown_QueryInterface((IUnknown *)added, &kIID_IIt_HoloCamera, &it) == S_OK && it != NULL, "AddedCameras QI IIterable<HoloCamera>");
+                        if (it) {
+                            typedef HRESULT (WINAPI *fn_first_t)(void *, void **);
+                            void **it_vt = (void **)*(void **)it;
+                            if (SUCCEEDED(((fn_first_t)it_vt[6])(it, &first_obj)) && first_obj) {
+                                CHECK(IUnknown_QueryInterface((IUnknown *)first_obj, &kIID_IItr_HoloCamera, &itr) == S_OK && itr != NULL, "AddedCameras First QI IIterator<HoloCamera>");
+                                if (itr) IUnknown_Release((IUnknown *)itr);
+                                IUnknown_Release((IUnknown *)first_obj);
+                            }
+                            IUnknown_Release((IUnknown *)it);
+                        }
+                        IUnknown_Release((IUnknown *)added);
+                    }
                     CHECK(frame->vtbl->get_CurrentPrediction(frame, &pred) == S_OK && pred != NULL, "HoloFrame Prediction");
-                    if (pred) IUnknown_Release((IUnknown *)pred);
+                    if (pred) {
+                        typedef HRESULT (WINAPI *fn_poses_t)(void *, void **);
+                        void **pr_vt = (void **)*(void **)pred;
+                        void *poses = NULL;
+                        if (SUCCEEDED(((fn_poses_t)pr_vt[6])(pred, &poses)) && poses) {
+                            void *vv = NULL, *it = NULL, *itr = NULL, *first_obj = NULL;
+                            CHECK(IUnknown_QueryInterface((IUnknown *)poses, &kIID_IVV_HoloCameraPose, &vv) == S_OK && vv != NULL, "CameraPoses QI IVectorView<HoloCameraPose>");
+                            if (vv) IUnknown_Release((IUnknown *)vv);
+                            CHECK(IUnknown_QueryInterface((IUnknown *)poses, &kIID_IIt_HoloCameraPose, &it) == S_OK && it != NULL, "CameraPoses QI IIterable<HoloCameraPose>");
+                            if (it) {
+                                typedef HRESULT (WINAPI *fn_first_t)(void *, void **);
+                                void **it_vt = (void **)*(void **)it;
+                                if (SUCCEEDED(((fn_first_t)it_vt[6])(it, &first_obj)) && first_obj) {
+                                    CHECK(IUnknown_QueryInterface((IUnknown *)first_obj, &kIID_IItr_HoloCameraPose, &itr) == S_OK && itr != NULL, "CameraPoses First QI IIterator<HoloCameraPose>");
+                                    if (itr) IUnknown_Release((IUnknown *)itr);
+                                    IUnknown_Release((IUnknown *)first_obj);
+                                }
+                                IUnknown_Release((IUnknown *)it);
+                            }
+                            IUnknown_Release((IUnknown *)poses);
+                        }
+                        IUnknown_Release((IUnknown *)pred);
+                    }
                     CHECK(frame->vtbl->PresentUsingCurrentPrediction(frame, &pres) == S_OK && pres == 0, "HoloFrame Present==0");
-                    CHECK(frame->vtbl->WaitForNextFrameReady(frame) == S_OK, "HoloFrame WaitForNextFrameReady");
+                    CHECK(frame->vtbl->WaitForFrameToFinish(frame) == S_OK, "HoloFrame WaitForFrameToFinish");
                     frame->vtbl->Release(frame);
                 }
                 space->vtbl->Release(space);
@@ -1058,7 +1102,24 @@ static void test_web_script(void)
         CHECK(disp_call(nsm, L"declarePrefix", DISPATCH_METHOD, 2, a, NULL) == S_OK, "MXNSMgr::Invoke(declarePrefix)");
         VARIANT vUri;
         CHECK(disp_call(nsm, L"getURI", DISPATCH_METHOD, 1, &a[0], &vUri) == S_OK && vUri.vt == VT_BSTR && wcscmp(vUri.bstrVal, L"urn:test") == 0, "MXNSMgr::Invoke(getURI)");
-        VariantClear(&a[0]); VariantClear(&a[1]); VariantClear(&vUri);
+        VariantClear(&vUri);
+        /* getURIFromNode with 2nd contextNode arg + Invoke riid/DISPPARAMS validation */
+        VARIANT gn_args[2];
+        VariantInit(&gn_args[0]); gn_args[0].vt = VT_BSTR; gn_args[0].bstrVal = SysAllocString(L"p");
+        VariantInit(&gn_args[1]); gn_args[1].vt = VT_UNKNOWN; gn_args[1].punkVal = (IUnknown *)nsm; IUnknown_AddRef((IUnknown *)nsm);
+        hr = disp_call(nsm, L"getURIFromNode", DISPATCH_METHOD, 2, gn_args, &vUri);
+        CHECK(hr != E_NOTIMPL, "MXNSMgr::Invoke(getURIFromNode, 2 args) dispatched hr=%08lx", (unsigned long)hr);
+        VariantClear(&gn_args[0]); VariantClear(&gn_args[1]); VariantClear(&vUri);
+        /* Non-null riid -> DISP_E_UNKNOWNINTERFACE; NULL pDispParams & cNamedArgs > cArgs -> E_INVALIDARG */
+        DISPPARAMS dp_empty = { 0 };
+        CHECK(IDispatch_Invoke(nsm, 3, &kIID_IDispatch, 0, DISPATCH_METHOD, &dp_empty, NULL, NULL, NULL) == DISP_E_UNKNOWNINTERFACE,
+              "IDispatch::Invoke non-null riid==DISP_E_UNKNOWNINTERFACE");
+        CHECK(IDispatch_Invoke(nsm, 3, &kNullGuid, 0, DISPATCH_METHOD, NULL, NULL, NULL, NULL) == E_INVALIDARG,
+              "IDispatch::Invoke(NULL pDispParams)==E_INVALIDARG");
+        DISPPARAMS dp_bad_named = { NULL, NULL, 0, 1 };
+        CHECK(IDispatch_Invoke(nsm, 3, &kNullGuid, 0, DISPATCH_METHOD, &dp_bad_named, NULL, NULL, NULL) == E_INVALIDARG,
+              "IDispatch::Invoke(cNamedArgs>cArgs)==E_INVALIDARG");
+        VariantClear(&a[0]); VariantClear(&a[1]);
         IDispatch_Release(nsm);
     }
     IDispatch *rctl = NULL;
@@ -1084,6 +1145,158 @@ static void test_web_script(void)
     }
 }
 
+/* ---- 5. Review Hardening Regression Tests (hostile vtables, RO 1D buffer, re-entrancy) ---- */
+static HRESULT WINAPI bad_unk_qi(void *s, REFIID r, void **o) { (void)s; (void)r; *o = (void *)(uintptr_t)0x1234; return S_OK; }
+static ULONG WINAPI bad_unk_ar(void *s) { (void)s; return 2; }
+static ULONG WINAPI bad_unk_rl(void *s) { (void)s; return 1; }
+static void *g_bad_wic_vtbl[3] = { (void *)bad_unk_qi, (void *)bad_unk_ar, (void *)bad_unk_rl };
+
+typedef struct {
+    void **vtbl;
+    LONG refs;
+    BYTE *ro_mem;
+    DWORD len;
+    IUnknown *release_on_lock;
+} Mock1DBuf;
+
+static HRESULT WINAPI m1d_qi(Mock1DBuf *s, REFIID r, void **o) { (void)r; s->refs++; *o = s; return S_OK; }
+static ULONG WINAPI m1d_ar(Mock1DBuf *s) { return ++s->refs; }
+static ULONG WINAPI m1d_rl(Mock1DBuf *s) { return --s->refs; }
+static HRESULT WINAPI m1d_lock(Mock1DBuf *s, BYTE **pb, DWORD *maxl, DWORD *curl) {
+    if (s->release_on_lock) {
+        IUnknown *u = s->release_on_lock;
+        s->release_on_lock = NULL;
+        IUnknown_Release(u);
+    }
+    *pb = s->ro_mem;
+    if (maxl) *maxl = s->len;
+    if (curl) *curl = s->len;
+    return S_OK;
+}
+static HRESULT WINAPI m1d_unlock(Mock1DBuf *s) { (void)s; return S_OK; }
+static HRESULT WINAPI m1d_get_cur(Mock1DBuf *s, DWORD *l) { *l = s->len; return S_OK; }
+static HRESULT WINAPI m1d_set_cur(Mock1DBuf *s, DWORD l) { s->len = l; return S_OK; }
+static HRESULT WINAPI m1d_get_max(Mock1DBuf *s, DWORD *l) { *l = s->len; return S_OK; }
+static void *g_m1d_vtbl[8] = {
+    (void *)m1d_qi, (void *)m1d_ar, (void *)m1d_rl,
+    (void *)m1d_lock, (void *)m1d_unlock, (void *)m1d_get_cur, (void *)m1d_set_cur, (void *)m1d_get_max
+};
+
+#ifndef _WIN64
+typedef struct {
+    void **vtbl;
+    IConnectionPoint *cp_to_release;
+    int released;
+} ReentrantSink;
+static HRESULT WINAPI rs_qi(ReentrantSink *s, REFIID r, void **o) { (void)r; *o = s; return S_OK; }
+static ULONG WINAPI rs_ar(ReentrantSink *s) {
+    if (s->cp_to_release) {
+        IConnectionPoint *c = s->cp_to_release;
+        s->cp_to_release = NULL;
+        s->released = 1;
+        IConnectionPoint_Release(c);
+    }
+    return 2;
+}
+static ULONG WINAPI rs_rl(ReentrantSink *s) { (void)s; return 1; }
+static void *g_rs_vtbl[3] = { (void *)rs_qi, (void *)rs_ar, (void *)rs_rl };
+#endif
+
+static void test_review_hardening(void)
+{
+    HMODULE hmfplat = LoadLibraryW(L"mfplat.dll");
+    if (!hmfplat) return;
+
+    /* Short-vtable mock object placed at end of a page followed by PAGE_NOACCESS */
+    BYTE *guard = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(guard != NULL, "VirtualAlloc guard page");
+    if (guard) {
+        DWORD oldp = 0;
+        VirtualProtect(guard + 4096, 4096, PAGE_NOACCESS, &oldp);
+        void **short_vt = (void **)(guard + 4096 - 3 * sizeof(void *));
+        short_vt[0] = (void *)bad_unk_qi;
+        short_vt[1] = (void *)bad_unk_ar;
+        short_vt[2] = (void *)bad_unk_rl;
+        void *short_obj = (void *)short_vt;
+        void *out = (void *)0x1;
+
+        typedef HRESULT (WINAPI *fn_props_from_mt_t)(void *, REFIID, void **);
+        typedef HRESULT (WINAPI *fn_sh_mt_t)(void *, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_comb_t)(void *, void *, DWORD, DWORD *);
+        typedef HRESULT (WINAPI *fn_split_t)(void *, void *, DWORD, void *);
+        typedef HRESULT (WINAPI *fn_wic_t)(REFIID, void *, void **);
+        typedef HRESULT (WINAPI *fn_2don1d_t)(void *, DWORD, DWORD, DWORD, DWORD, BOOL, void **);
+
+        fn_props_from_mt_t pProps = (fn_props_from_mt_t)GetProcAddress(hmfplat, "MFCreatePropertiesFromMediaType");
+        fn_sh_mt_t pShMt = (fn_sh_mt_t)GetProcAddress(hmfplat, "MFCreateSharedMemoryMediaBufferFromMediaType");
+        fn_comb_t pComb = (fn_comb_t)GetProcAddress(hmfplat, "MFCombineSamples");
+        fn_split_t pSplit = (fn_split_t)GetProcAddress(hmfplat, "MFSplitSample");
+        fn_wic_t pWic = (fn_wic_t)GetProcAddress(hmfplat, "MFCreateWICBitmapBuffer");
+        fn_2don1d_t p2dOn1d = (fn_2don1d_t)GetProcAddress(hmfplat, "MFCreate2DMediaBufferOn1DMediaBuffer");
+
+        if (pProps) CHECK(pProps(&short_obj, &IID_IUnknown, &out) == E_INVALIDARG && out == NULL, "short vtable MFCreatePropertiesFromMediaType==E_INVALIDARG");
+        if (pShMt) CHECK(pShMt(&short_obj, 0, 0, 0, 0, 0, 0, &out) == E_INVALIDARG && out == NULL, "short vtable MFCreateSharedMemoryMediaBufferFromMediaType==E_INVALIDARG");
+        if (pComb) CHECK(pComb(&short_obj, &short_obj, 0, NULL) == E_INVALIDARG, "short vtable MFCombineSamples==E_INVALIDARG");
+        if (pSplit) CHECK(pSplit(&short_obj, (void *)split_cb, 0, NULL) == E_INVALIDARG, "short vtable MFSplitSample==E_INVALIDARG");
+        if (pWic) {
+            void *bad_wic = (void *)g_bad_wic_vtbl;
+            CHECK(pWic(&kIID_IWICBitmapSource, &bad_wic, &out) == E_INVALIDARG && out == NULL, "hostile QI MFCreateWICBitmapBuffer==E_INVALIDARG");
+        }
+        /* TwoDOnOneDBuffer: read-only backing buffer rejects ContiguousCopyFrom + re-entrant Release in Lock() */
+        if (p2dOn1d) {
+            BYTE *ro_page = (BYTE *)VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (ro_page) {
+                memset(ro_page, 0x5A, 64);
+                VirtualProtect(ro_page, 4096, PAGE_READONLY, &oldp);
+                Mock1DBuf m1 = { g_m1d_vtbl, 1, ro_page, 64, NULL };
+                IMFMediaBuffer *b2d = NULL;
+                HRESULT hr = p2dOn1d(&m1, 0, 4, 4, 21, FALSE, (void **)&b2d);
+                CHECK(hr == S_OK && b2d != NULL, "2dOn1d RO mock create");
+                if (b2d) {
+                    IMF2DBuffer *i2d = NULL;
+                    if (SUCCEEDED(IMFMediaBuffer_QueryInterface(b2d, &IID_IMF2DBuffer, (void **)&i2d)) && i2d) {
+                        BYTE src[64] = { 1 };
+                        CHECK(IMF2DBuffer_ContiguousCopyFrom(i2d, src, 64) == E_ACCESSDENIED, "2dOn1d RO ContiguousCopyFrom==E_ACCESSDENIED");
+                        IMF2DBuffer_Release(i2d);
+                    }
+                    IMFMediaBuffer_Release(b2d);
+                }
+                /* Re-entrant Release dropping the ONLY external ref on b2d_re during inner->Lock() must not UAF */
+                IMFMediaBuffer *b2d_re = NULL;
+                if (SUCCEEDED(p2dOn1d(&m1, 0, 4, 4, 21, FALSE, (void **)&b2d_re)) && b2d_re) {
+                    m1.release_on_lock = (IUnknown *)b2d_re;
+                    BYTE *p = NULL; DWORD maxl = 0, curl = 0;
+                    CHECK(IMFMediaBuffer_Lock(b2d_re, &p, &maxl, &curl) == S_OK && p == ro_page && maxl == 64 && curl == 64,
+                          "2dOn1d re-entrant last-ref Lock safe");
+                    /* b2d_re was destroyed cleanly on Lock() return once SelfPin released */
+                }
+                VirtualFree(ro_page, 0, MEM_RELEASE);
+            }
+        }
+        VirtualFree(guard, 0, MEM_RELEASE);
+    }
+
+#ifndef _WIN64
+    /* ScriptConnPoint re-entrant AddRef releasing caller's last CP ref */
+    IDispatch *sc = NULL;
+    if (SUCCEEDED(CoCreateInstance(&kCLSID_ScriptControl, NULL, CLSCTX_INPROC_SERVER, &kIID_IDispatch, (void **)&sc)) && sc) {
+        IConnectionPointContainer *cpc = NULL;
+        if (SUCCEEDED(IDispatch_QueryInterface(sc, &IID_IConnectionPointContainer, (void **)&cpc)) && cpc) {
+            IConnectionPoint *cp = NULL;
+            if (SUCCEEDED(IConnectionPointContainer_FindConnectionPoint(cpc, &kDIID_DScriptCtrlSource, &cp)) && cp) {
+                ReentrantSink rs = { g_rs_vtbl, cp, 0 };
+                DWORD ck = 0;
+                HRESULT hr = IConnectionPoint_Advise(cp, (IUnknown *)&rs, &ck);
+                CHECK(hr == S_OK && ck != 0 && rs.released == 1, "SC CP Advise re-entrant AddRef safe");
+                /* cp ref was already released inside rs_ar */
+            }
+            IConnectionPointContainer_Release(cpc);
+        }
+        IDispatch_Release(sc);
+    }
+#endif
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -1093,6 +1306,7 @@ int main(void)
     test_winrt_ext();
     test_launcher_ui();
     test_web_script();
+    test_review_hardening();
 
     CoUninitialize();
     printf("passed=%d failed=%d\n", g_pass, g_fail);

@@ -14304,9 +14304,11 @@ public:
             VARIANT *out = reinterpret_cast<VARIANT *>(pv);
             memset(out, 0, sizeof(*out));
             const char16_t *nm = virtual_display_name();
+            BSTR b = tt_SysAllocString((const WCHAR *)nm);
+            if (!b) return E_OUTOFMEMORY;
             out->vt = 8 /* VT_BSTR */;
-            out->bstrVal = tt_SysAllocString((const WCHAR *)nm);
-            return out->bstrVal ? S_OK : E_OUTOFMEMORY;
+            out->bstrVal = b;
+            return S_OK;
         }
         return E_INVALIDARG;
     }
