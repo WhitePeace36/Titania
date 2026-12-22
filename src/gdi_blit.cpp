@@ -388,7 +388,7 @@ static void blit_finish_unlocked(HDC dst_h, gdi_bitmap *db, bool dst_argb, const
     if (!dst_argb && vrect.left < vrect.right && vrect.top < vrect.bottom)
         bitmap_from32(db, vrect.left, vrect.top, vrect.right - vrect.left, vrect.bottom - vrect.top,
                       v.px + (size_t)vrect.top * (size_t)v.pitch + vrect.left, v.pitch, !overwrite);
-    if (gdi_dc *dc_now = gdi_get_dc(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area);
+    if (gdi_dc *dc_now = gdi_get_dc_locked(dst_h); dc_now && dc_now->surface == db) gdi_touched(dc_now, &area);
 }
 /* the common blit: destination rectangle in logical units of dc (or device pixels when device_coords), source in surface pixels of src */
 BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode, bool stretch_blt_exc, bool device_coords)
@@ -733,26 +733,96 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
     gdi_lp_to_dp(sdc, sx, sy, &ax, &ay); gdi_lp_to_dp(sdc, (double)sx + sw, (double)sy + sh, &bx, &by);
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, bx - ax, by - ay, rop, dc->s.stretch, true);
 }
-static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
+static bool bitblt_fast_srccopy(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy)
 {
-    if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
-    if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
-    gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
+    if (w <= 0 || h <= 0) return false;
+    if ((int64_t)x + w > INT_MAX || (int64_t)y + h > INT_MAX ||
+        (int64_t)sx + w > INT_MAX || (int64_t)sy + h > INT_MAX) return false;
+    uint32_t dv = (uint32_t)(uintptr_t)hd, sv = (uint32_t)(uintptr_t)hs;
+    if (!dv || !sv) return false;
+    if (__builtin_expect(tt_gdi_lock_depth() != 0, 0)) return false;
+
+    gdi_shared_guard guard;
+    if (__builtin_expect(!guard, 0)) return false;
+    const dc_blt_slot &ds = g_dc_blt[dv & (DC_FAST_SLOTS - 1u)];
+    uint32_t dseq = __atomic_load_n(&ds.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((dseq & 1u) || __atomic_load_n(&ds.handle, __ATOMIC_RELAXED) != dv, 0)) return false;
+    uint8_t *dtop = __atomic_load_n(&ds.top, __ATOMIC_RELAXED);
+    int32_t dpitch = __atomic_load_n(&ds.pitch, __ATOMIC_RELAXED);
+    int32_t dw = __atomic_load_n(&ds.w, __ATOMIC_RELAXED);
+    int32_t dh = __atomic_load_n(&ds.h, __ATOMIC_RELAXED);
+    uint32_t dbmp = __atomic_load_n(&ds.bmp_handle, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&ds.seq, __ATOMIC_RELAXED) != dseq, 0)) return false;
+
+    const dc_blt_slot &ss = g_dc_blt[sv & (DC_FAST_SLOTS - 1u)];
+    uint32_t sseq = __atomic_load_n(&ss.seq, __ATOMIC_ACQUIRE);
+    if (__builtin_expect((sseq & 1u) || __atomic_load_n(&ss.handle, __ATOMIC_RELAXED) != sv, 0)) return false;
+    const uint8_t *stop = __atomic_load_n(&ss.top, __ATOMIC_RELAXED);
+    int32_t spitch = __atomic_load_n(&ss.pitch, __ATOMIC_RELAXED);
+    int32_t sw = __atomic_load_n(&ss.w, __ATOMIC_RELAXED);
+    int32_t sh = __atomic_load_n(&ss.h, __ATOMIC_RELAXED);
+    uint32_t sbmp = __atomic_load_n(&ss.bmp_handle, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__builtin_expect(__atomic_load_n(&ss.seq, __ATOMIC_RELAXED) != sseq, 0)) return false;
+
+    if (__builtin_expect(dbmp == sbmp || !dtop || !stop, 0)) return false;
+
+    int64_t cl = sx < 0 ? -(int64_t)sx : 0;
+    int64_t cr = (int64_t)sx + w > sw ? (int64_t)sx + w - sw : 0;
+    int64_t ct = sy < 0 ? -(int64_t)sy : 0;
+    int64_t cb = (int64_t)sy + h > sh ? (int64_t)sy + h - sh : 0;
+    if (cl + cr >= w || ct + cb >= h) return true;
+    int64_t sxi = (int64_t)sx + cl, syi = (int64_t)sy + ct;
+    int64_t oxl = (int64_t)x + cl, oyl = (int64_t)y + ct;
+    int64_t eff_w = (int64_t)w - (cl + cr), eff_h = (int64_t)h - (ct + cb);
+    int64_t a0 = oxl > 0 ? oxl : 0, b0 = oyl > 0 ? oyl : 0;
+    int64_t a1 = (oxl + eff_w) < dw ? (oxl + eff_w) : dw;
+    int64_t b1 = (oyl + eff_h) < dh ? (oyl + eff_h) : dh;
+    if (a0 >= a1 || b0 >= b1) return true;
+
+    int64_t cnt = a1 - a0, rows = b1 - b0;
+    int64_t src_x0 = sxi + (a0 - oxl), src_y0 = syi + (b0 - oyl);
+    size_t row_bytes = (size_t)cnt * 4u;
+    if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch > 0 && (size_t)dpitch == row_bytes) {
+        memcpy(dtop + b0 * (int64_t)dpitch, stop + src_y0 * (int64_t)spitch, row_bytes * (size_t)rows);
+    } else if (a0 == 0 && src_x0 == 0 && dpitch == spitch && dpitch < 0 && (size_t)(-(int64_t)dpitch) == row_bytes) {
+        int64_t dlast = b0 + rows - 1, slast = src_y0 + rows - 1;
+        memcpy(dtop + dlast * (int64_t)dpitch, stop + slast * (int64_t)spitch, row_bytes * (size_t)rows);
+    } else {
+        uint8_t *dp = dtop + b0 * (int64_t)dpitch + a0 * 4;
+        const uint8_t *sp = stop + src_y0 * (int64_t)spitch + src_x0 * 4;
+        for (int64_t r = 0; r < rows; r++, dp += dpitch, sp += spitch)
+            memcpy(dp, sp, row_bytes);
+    }
+    return true;
+}
+static WINAPI __attribute__((noinline)) BOOL bitblt_slow(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc_locked(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) {
-        gdi_dc *sdc = rop_uses_src(rop) ? gdi_get_dc(hs) : nullptr;
+        gdi_dc *sdc = rop_uses_src(rop) ? gdi_get_dc_locked(hs) : nullptr;
         if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
         tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop, false);
         return TRUE;
     }
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
-    gdi_dc *sdc = gdi_get_dc(hs);
+    gdi_dc *sdc = gdi_get_dc_locked(hs);
     src_info si;
     if (!sdc || !source_of(dc, sdc, &si)) return FALSE;
     /* BitBlt does not stretch: the source has the destination's device size */
     RECT lr = blit_rect(x, y, w, h), d = gdi_rect_to_dev(dc, &lr);
     double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
     return blit(dc, x, y, w, h, &si, ax + si.ox, ay + si.oy, (double)d.right - d.left, (double)d.bottom - d.top, rop, 1);
+}
+static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, DWORD rop)
+{
+    if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
+    if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
+    if (__builtin_expect(((uint8_t)(rop >> 16)) == 0xCCu, 1) && bitblt_fast_srccopy(hd, x, y, w, h, hs, sx, sy))
+        return TRUE;
+    return bitblt_slow(hd, x, y, w, h, hs, sx, sy, rop);
 }
 static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, HGDIOBJ mask, int mx, int my, DWORD rop)
 {

@@ -1868,6 +1868,7 @@ static WINAPI DWORD tt_SetLayoutWidth(HDC hdc, LONG wox, DWORD dwLayout)
         }
         old_layout = dc->s.layout;
         dc->s.layout = dwLayout;
+        dc_fast_publish(dc);
         dc_obj = dc;
     }
     prune_stale_gdi_map(g_dc_layout_width, G_DC);

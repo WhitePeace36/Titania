@@ -394,8 +394,8 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
             }
         }
     }
-    if ((flags & 12u) == 4u) dc->track_bounds = true;
-    else if ((flags & 12u) == 8u) dc->track_bounds = false;
+    if ((flags & 12u) == 4u) { dc->track_bounds = true; dc_fast_publish(dc); }
+    else if ((flags & 12u) == 8u) { dc->track_bounds = false; dc_fast_publish(dc); }
     return old;
 }
 static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
@@ -686,7 +686,8 @@ static WINAPI BOOL tt_GetICMProfileA(HDC h, DWORD *n, LPSTR name)
     return TRUE;
 }
 static std::unordered_map<HDC, int> gdi_icm_modes;
-extern "C" void tt_gdi_icm_mode_erase(HDC h) { gdi_icm_modes.erase(h); }
+extern "C" void tt_gdi_icm_mode_erase(HDC h) { if (!gdi_icm_modes.empty()) gdi_icm_modes.erase(h); }
+extern "C" bool tt_gdi_icm_has_entries(void) { return !gdi_icm_modes.empty(); }
 static WINAPI int tt_SetICMMode(HDC h, int m)
 {
     gdi_guard g;

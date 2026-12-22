@@ -373,6 +373,7 @@ int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool
     if (!in_rgn) {
         if (mode != 5 /* RGN_COPY */) return 0;
         if (dc->s.clip) { delete dc->s.clip; dc->s.clip = nullptr; }
+        dc_fast_publish(dc);
         return clip_type(dc);
     }
     if (mode < 1 || mode > 5) return 0;
@@ -390,6 +391,7 @@ int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool
             dc->s.clip->type = G_REGION;
             pixman_region32_copy(&dc->s.clip->r, src);
             if (src == &mir) pixman_region32_fini(&mir);
+            dc_fast_publish(dc);
             return clip_type(dc);
         }
         /* XOR/DIFF against "everything": start from the visible area */
@@ -407,6 +409,7 @@ int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool
     case 5: pixman_region32_copy(c, src); break;
     }
     if (src == &mir) pixman_region32_fini(&mir);
+    dc_fast_publish(dc);
     return clip_type(dc);
 }
 static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
@@ -460,6 +463,7 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     else if (!had_clip) pixman_region32_copy(&dc->s.clip->r, &tmp.r);
     else pixman_region32_intersect(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     /* the type of the clip region itself (a part off the surface still counts) */
+    dc_fast_publish(dc);
     int type = region_type(&dc->s.clip->r);
     /* Win11: emptying a one-rectangle clip with a non-empty rect starting above its bottom still reports COMPLEXREGION
      * (a complex clip emptied so, or a rect below the clip, is NULLREGION) */
@@ -581,6 +585,7 @@ static WINAPI int tt_SetMetaRgn(HDC h)
             dc->s.meta = dc->s.clip;
         }
         dc->s.clip = nullptr;
+        dc_fast_publish(dc);
     }
     return clip_type(dc);
 }

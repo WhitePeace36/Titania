@@ -31,16 +31,104 @@ static gdi_bitmap *get_screen_surface()
     }
     return screen_surface;
 }
+extern "C" bool tt_gdi_icm_has_entries(void);
+extern "C" bool tt_mf_has_mapper_flags(void);
+
+static void state_init(gdi_dcstate &s);
+static void reset_memdc_in_place(gdi_dc *dc)
+{
+    dc->type = G_MEMDC;
+    dc->stock = false;
+    dc->selected = 0;
+    dc->doomed = false;
+    dc->kind = 0;
+    dc->hwnd = nullptr;
+    dc->whole_window = false;
+    dc->desktop = false;
+    dc->monitor = 0;
+    dc->surface = default_bitmap;
+    dc->origin = {};
+    dc->vis = { 0, 0, default_bitmap->w, default_bitmap->h };
+    state_init(dc->s);
+    dc->path.open = dc->path.closed = dc->path.widened = dc->path.use_fig_start = false;
+    dc->path.new_fig = true;
+    dc->path.fx = dc->path.fy = 0;
+    dc->bounds = {};
+    dc->track_bounds = false;
+    dc->dirty = {};
+    dc->has_dirty = false;
+    dc->owner_thread = 0;
+    dc->in_paint = false;
+    dc->playing = 0;
+    dc->owner_kind = 0;
+    static const int16_t def_cadj[12] = { 24, 0, 0, 10000, 10000, 10000, 0, 10000, 0, 0, 0, 0 };
+    memcpy(dc->color_adj, def_cadj, sizeof def_cadj);
+}
+
+/* Per-thread pool of recycled G_MEMDC objects and (optional) exclusively-owned handle slots.
+ * Cached gdi_dc* memory stays alive (never deleted) until ~dc_tls_pool() under exclusive gdi_lock(). */
+struct dc_tls_pool {
+    struct entry { gdi_dc *dc; uint32_t slot; int stripe; };
+    entry items[2] = {};
+    int n = 0;
+    bool pop_with_slot(gdi_dc **out_dc, uint32_t *out_slot, int *out_stripe)
+    {
+        for (int i = n - 1; i >= 0; i--) {
+            if (items[i].slot != 0u) {
+                *out_dc = items[i].dc;
+                *out_slot = items[i].slot;
+                *out_stripe = items[i].stripe;
+                items[i] = items[--n];
+                return true;
+            }
+        }
+        return false;
+    }
+    gdi_dc *alloc_slow()
+    {
+        for (int i = n - 1; i >= 0; i--) {
+            if (items[i].slot == 0u) {
+                gdi_dc *dc = items[i].dc;
+                items[i] = items[--n];
+                reset_memdc_in_place(dc);
+                return dc;
+            }
+        }
+        return new gdi_dc();
+    }
+    bool can_push() const { return n < 2; }
+    void push_with_slot(gdi_dc *dc, uint32_t slot, int stripe) { items[n++] = { dc, slot, stripe }; }
+    void free_dc_no_slot(gdi_dc *dc)
+    {
+        if (!dc) return;
+        if (n < 2 && dc->saved.empty() && dc->path.x.empty() && dc->path.y.empty() && dc->path.type.empty()) {
+            items[n++] = { dc, 0u, -1 };
+        } else delete dc;
+    }
+    ~dc_tls_pool()
+    {
+        if (!n) return;
+        gdi_lock_hold g;
+        for (int i = 0; i < n; i++) {
+            if (items[i].slot != 0u) gdi_return_cached_slot_locked(items[i].slot, items[i].stripe);
+            delete items[i].dc;
+        }
+        n = 0;
+    }
+};
+static thread_local dc_tls_pool g_dc_pool;
+
 static void state_init(gdi_dcstate &s)
 {
     ensure_stock();
     s = gdi_dcstate();
+    /* Default pen/brush/font/palette/bitmap are immortal stock objects: no refcount needed. */
     s.pen = stock[7]; s.brush = stock[0]; s.font = stock[13]; s.palette = stock[15]; s.bitmap = stock[20];
-    for (HGDIOBJ h : { s.pen, s.brush, s.font, s.palette }) select_ref(h);
 }
 static void state_release(gdi_dcstate &s)
 {
-    for (HGDIOBJ h : { s.pen, s.brush, s.font, s.palette }) deselect(gdi_get(h));
+    for (HGDIOBJ h : { s.pen, s.brush, s.font, s.palette })
+        if (((uint32_t)(uintptr_t)h & 0x00800000u) == 0u) deselect(gdi_get_locked(h));
     if (s.clip) { delete s.clip; s.clip = nullptr; }
     if (s.meta) { delete s.meta; s.meta = nullptr; }
 }
@@ -71,22 +159,59 @@ gdi_dc *tt_gdi::new_dc(int kind)
 }
 static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
 {
-    gdi_guard g;
-    gdi_dc *rdc = ref ? gdi_get_dc(ref) : nullptr;
-    if (ref && (!rdc || rdc->type == G_METADC)) return nullptr;
-    gdi_dc *dc = new_dc(0);
-    if (rdc) dc->monitor = rdc->monitor;
-    dc->surface = default_bitmap;
-    set_vis(dc);
-    HDC h = (HDC)gdi_add(dc);
-    if (h && rdc) {
-        if (rdc->print) dc_ref_print_metrics[h] = rdc->print->m;
-        else {
-            auto it = dc_ref_print_metrics.find(ref);
-            if (it != dc_ref_print_metrics.end()) dc_ref_print_metrics[h] = it->second;
+    ensure_stock();
+    /* Lock-free parallel path when ref == NULL and this thread has a cached (dc, slot) pair. */
+    if (!ref) {
+        gdi_dc *dc = nullptr;
+        uint32_t slot = 0;
+        int prev_stripe = -1;
+        if (g_dc_pool.pop_with_slot(&dc, &slot, &prev_stripe)) {
+            gdi_shared_guard sg;
+            if (sg) {
+                gdi_obj_fast_lock(dc);
+                reset_memdc_in_place(dc);
+                HDC h = (HDC)gdi_add_memdc_shared(dc, slot, sg.stripe);
+                gdi_obj_fast_unlock(dc);
+                return h;
+            }
+            /* Writer active: return cached slot under gdi_lock and allocate normally. */
+            gdi_lock_hold g;
+            gdi_return_cached_slot_locked(slot, prev_stripe);
+            reset_memdc_in_place(dc);
+            HDC h = (HDC)gdi_add_locked(dc);
+            if (!h) { delete dc; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+            return h;
         }
     }
-    return h;
+    gdi_dc *dc = g_dc_pool.alloc_slow();
+    dc->type = G_MEMDC;
+    dc->kind = 0;
+    state_init(dc->s);
+    dc->surface = default_bitmap;
+    set_vis(dc);
+    HDC h = nullptr;
+    {
+        gdi_lock_hold g;
+        gdi_dc *rdc = ref ? gdi_get_dc_locked(ref) : nullptr;
+        if (ref && (!rdc || rdc->type == G_METADC)) goto fail_locked;
+        if (rdc) dc->monitor = rdc->monitor;
+        h = (HDC)gdi_add_locked(dc);
+        if (!h) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            goto fail_locked;
+        }
+        if (rdc) {
+            if (rdc->print) dc_ref_print_metrics[h] = rdc->print->m;
+            else if (!dc_ref_print_metrics.empty()) {
+                auto it = dc_ref_print_metrics.find(ref);
+                if (it != dc_ref_print_metrics.end()) dc_ref_print_metrics[h] = it->second;
+            }
+        }
+        return h;
+    fail_locked:;
+    }
+    g_dc_pool.free_dc_no_slot(dc);
+    return nullptr;
 }
 HDC tt_gdi::screen_dc(int kind, int monitor)
 {
@@ -189,7 +314,6 @@ enum {
     DC_FAST_COUNT, DC_FAST_LAYOUT = DC_FAST_COUNT,
 };
 enum { DC_OBJ_PEN = 0, DC_OBJ_BRUSH, DC_OBJ_FONT, DC_OBJ_PAL, DC_OBJ_BITMAP, DC_OBJ_COUNT };
-static constexpr uint32_t DC_FAST_SLOTS = 4096u;
 struct alignas(64) dc_fast_slot {
     uint32_t seq;
     uint32_t handle;
@@ -199,16 +323,49 @@ struct alignas(64) dc_fast_slot {
     HGDIOBJ objs[DC_OBJ_COUNT];
 };
 static dc_fast_slot g_dc_fast[DC_FAST_SLOTS];
+dc_blt_slot tt_gdi::g_dc_blt[DC_FAST_SLOTS];
+
+static inline bool is_fast_blt_dc(const gdi_dc *dc)
+{
+    const gdi_bitmap *b = dc->surface;
+    return dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !dc->track_bounds &&
+           !dc->visrgn && !dc->s.clip && !dc->s.meta &&
+           dc->origin.x == 0 && dc->origin.y == 0 &&
+           !(dc->s.layout & 1u) && dc->s.mapmode == 1 &&
+           dc->s.wnd_org.x == 0 && dc->s.wnd_org.y == 0 &&
+           dc->s.vp_org.x == 0 && dc->s.vp_org.y == 0 &&
+           dc->s.wnd_ext.cx == 1 && dc->s.wnd_ext.cy == 1 &&
+           dc->s.vp_ext.cx == 1 && dc->s.vp_ext.cy == 1 &&
+           dc->s.world.m11 == 1.0 && dc->s.world.m22 == 1.0 &&
+           dc->s.world.m12 == 0.0 && dc->s.world.m21 == 0.0 &&
+           dc->s.world.dx == 0.0 && dc->s.world.dy == 0.0 &&
+           b && b->handle && !b->window_surface && !b->kmt && b->argb() &&
+           b->top != nullptr && b->w > 0 && b->h > 0 &&
+           dc->vis.left == 0 && dc->vis.top == 0 &&
+           dc->vis.right == b->w && dc->vis.bottom == b->h;
+}
+
+static inline uint32_t seqlock_write_begin(uint32_t *seqp)
+{
+    uint32_t s = __atomic_load_n(seqp, __ATOMIC_RELAXED);
+    for (;;) {
+        if (s & 1u) { __builtin_ia32_pause(); s = __atomic_load_n(seqp, __ATOMIC_RELAXED); continue; }
+        if (__atomic_compare_exchange_n(seqp, &s, s + 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            return s;
+        }
+    }
+}
 
 void tt_gdi::dc_fast_publish(const gdi_dc *dc)
 {
     if (!dc || !dc->handle) return;
     uint32_t v = (uint32_t)(uintptr_t)dc->handle;
-    dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
-    uint8_t caps_ok = (!dc->print && dc->type != G_METADC && dc_ref_print_metrics.find((HDC)dc->handle) == dc_ref_print_metrics.end()) ? 1u : 0u;
-    uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&s.seq, seq + 1u, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
+    uint32_t idx = v & (DC_FAST_SLOTS - 1u);
+    dc_fast_slot &s = g_dc_fast[idx];
+    uint8_t caps_ok = (!dc->print && dc->type != G_METADC &&
+                       (dc_ref_print_metrics.empty() || dc_ref_print_metrics.find((HDC)dc->handle) == dc_ref_print_metrics.end())) ? 1u : 0u;
+    uint32_t seq = seqlock_write_begin(&s.seq);
     __atomic_store_n(&s.handle, v, __ATOMIC_RELAXED);
     __atomic_store_n(&s.type, dc->type, __ATOMIC_RELAXED);
     __atomic_store_n(&s.fast_caps_ok, caps_ok, __ATOMIC_RELAXED);
@@ -231,18 +388,44 @@ void tt_gdi::dc_fast_publish(const gdi_dc *dc)
     __atomic_store_n(&s.objs[DC_OBJ_PAL], dc->s.palette, __ATOMIC_RELAXED);
     __atomic_store_n(&s.objs[DC_OBJ_BITMAP], dc->s.bitmap, __ATOMIC_RELAXED);
     __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
+
+    dc_blt_slot &bs = g_dc_blt[idx];
+    if (is_fast_blt_dc(dc)) {
+        const gdi_bitmap *b = dc->surface;
+        uint32_t bseq = seqlock_write_begin(&bs.seq);
+        __atomic_store_n(&bs.handle, v, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.top, b->top, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.pitch, (int32_t)b->pitch, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.w, (int32_t)b->w, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.h, (int32_t)b->h, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.bmp_handle, (uint32_t)(uintptr_t)b->handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v) {
+        uint32_t bseq = seqlock_write_begin(&bs.seq);
+        if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v)
+            __atomic_store_n(&bs.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
+    }
 }
 static void dc_fast_invalidate(HGDIOBJ h)
 {
     uint32_t v = (uint32_t)(uintptr_t)h;
     if (!v) return;
-    dc_fast_slot &s = g_dc_fast[v & (DC_FAST_SLOTS - 1u)];
-    if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) != v) return;
-    uint32_t seq = __atomic_load_n(&s.seq, __ATOMIC_RELAXED);
-    __atomic_store_n(&s.seq, seq + 1u, __ATOMIC_RELAXED);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
+    uint32_t idx = v & (DC_FAST_SLOTS - 1u);
+    dc_fast_slot &s = g_dc_fast[idx];
+    if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v) {
+        uint32_t seq = seqlock_write_begin(&s.seq);
+        if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v)
+            __atomic_store_n(&s.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
+    }
+    dc_blt_slot &bs = g_dc_blt[idx];
+    if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v) {
+        uint32_t bseq = seqlock_write_begin(&bs.seq);
+        if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v)
+            __atomic_store_n(&bs.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
+    }
 }
 static WINAPI __attribute__((noinline, cold)) uint32_t dc_get_state_slow(HDC h, int field, uint32_t def, bool reject_metadc)
 {
@@ -287,7 +470,7 @@ static inline __attribute__((always_inline)) uint32_t dc_get_state_fast(HDC h, i
     return dc_get_state_slow(h, field, def, reject_metadc);
 }
 
-void tt_gdi::dc_free(gdi_dc *dc)
+static void dc_detach_locked(gdi_dc *dc)
 {
     if (dc->in_win_dcs) {
         if (dc->win_dc_prev) dc->win_dc_prev->win_dc_next = dc->win_dc_next;
@@ -297,14 +480,16 @@ void tt_gdi::dc_free(gdi_dc *dc)
         dc->in_win_dcs = false;
     }
     dc_fast_invalidate(dc->handle);
-    if (dc->handle) dc_ref_print_metrics.erase((HDC)dc->handle);
-    dc_saved_paths.erase(dc);
+    if (!dc_ref_print_metrics.empty() && dc->handle) dc_ref_print_metrics.erase((HDC)dc->handle);
+    if (!dc_saved_paths.empty()) dc_saved_paths.erase(dc);
     if (dc->mf) tt_mf_discard(dc);
-    for (gdi_dcstate &s : dc->saved) state_release(s);
-    dc->saved.clear();
+    if (!dc->saved.empty()) {
+        for (gdi_dcstate &s : dc->saved) state_release(s);
+        dc->saved.clear();
+    }
     if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
-    if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
+    if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get_locked(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
     if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
     if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */
         if (dc->surface && dc->surface != default_bitmap && dc->surface != p->idle) destroy(dc->surface);   /* the page */
@@ -316,7 +501,12 @@ void tt_gdi::dc_free(gdi_dc *dc)
         dc->print = nullptr;
     }
     state_release(dc->s);
-    destroy(dc);
+    destroy_unlink_locked(dc);
+}
+void tt_gdi::dc_free(gdi_dc *dc)
+{
+    dc_detach_locked(dc);
+    delete dc;
 }
 /* for metafile.cpp: recording DCs (kind 4 enhanced, 5 Windows metafile) draw nowhere */
 gdi_dc *gdi_new_metadc(bool emf)
@@ -361,16 +551,60 @@ void gdi_free_dc(gdi_dc *dc) { dc_free(dc); }
 void gdi_destroy_obj(gdi_obj *o) { destroy(o); }
 static WINAPI BOOL tt_DeleteDC(HDC h)
 {
-    HANDLE fh = (HANDLE)(intptr_t)-1;
-    {
-        gdi_guard g;
-        gdi_dc *dc = gdi_get_dc(h);
-        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        if (tt_gdi_is_own_dc(h)) return TRUE;
-        fh = tt_mf_detach_fh(dc);
-        dc_free(dc);
+    /* Lock-free parallel path for clean memory DCs with only stock objects selected. */
+    if (h && g_dc_pool.can_push()) {
+        gdi_dc *recycled = nullptr;
+        uint32_t slot = 0u;
+        int rec_stripe = -1;
+        {
+            gdi_shared_guard sg;
+            if (sg && dc_ref_print_metrics.empty() && dc_saved_paths.empty() &&
+                !tt_gdi_icm_has_entries() && !tt_mf_has_mapper_flags()) {
+                uint32_t v = (uint32_t)(uintptr_t)h;
+                uint32_t i = v & 0xFFFFu;
+                gdi_obj *o = gdi_get_shared(h, G_MEMDC);
+                if (o && gdi_obj_fast_trylock(o)) {
+                    gdi_dc *dc = static_cast<gdi_dc *>(o);
+                    if (__atomic_load_n(&gdi_slots[i].obj, __ATOMIC_RELAXED) == dc &&
+                        dc->handle == (HGDIOBJ)(uintptr_t)v &&
+                        dc->type == G_MEMDC && dc->kind == 0 && dc->owner_kind == 0 &&
+                        !dc->mf && !dc->print && !dc->in_win_dcs &&
+                        !dc->visrgn && !dc->paint_rgn && !dc->dcex_rgn &&
+                        dc->saved.empty() && dc->s.clip == nullptr && dc->s.meta == nullptr &&
+                        dc->surface == default_bitmap &&
+                        dc->path.x.empty() && dc->path.y.empty() && dc->path.type.empty() &&
+                        (((uint32_t)(uintptr_t)dc->s.pen & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.brush & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.font & 0x00800000u) != 0u) &&
+                        (((uint32_t)(uintptr_t)dc->s.palette & 0x00800000u) != 0u)) {
+                        dc_fast_invalidate(dc->handle);
+                        gdi_remove_memdc_shared(dc, i, sg.stripe);
+                        recycled = dc;
+                        slot = i;
+                        rec_stripe = sg.stripe;
+                    }
+                    gdi_obj_fast_unlock(o);
+                }
+            }
+        }
+        if (recycled) {
+            g_dc_pool.push_with_slot(recycled, slot, rec_stripe);
+            return TRUE;
+        }
     }
-    tt_mf_close_fh(fh);
+    HANDLE fh = (HANDLE)(intptr_t)-1;
+    gdi_dc *recycle = nullptr;
+    {
+        gdi_lock_hold g;
+        gdi_dc *dc = gdi_get_dc_locked(h);
+        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (dc->owner_kind != 0) return TRUE;
+        if (dc->mf) fh = tt_mf_detach_fh(dc);
+        dc_detach_locked(dc);
+        recycle = dc;
+    }
+    g_dc_pool.free_dc_no_slot(recycle);
+    if (fh != (HANDLE)(intptr_t)-1) tt_mf_close_fh(fh);
     return TRUE;
 }
 /* a printer DC takes the new DEVMODE (the printer's defaults where it sets nothing) from the next page on;
@@ -520,7 +754,8 @@ static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
     if (dc->type == G_METADC) { if (dc->mf) tt_mf_layout(dc, v); return 1 /* LAYOUT_RTL */; }
     DWORD o = dc->s.layout;
     dc->s.layout = v;
-    if (v & 1 /* LAYOUT_RTL */) { dc->s.mapmode = 8 /* MM_ANISOTROPIC */; dc_fast_publish(dc); }
+    if (v & 1 /* LAYOUT_RTL */) dc->s.mapmode = 8 /* MM_ANISOTROPIC */;
+    dc_fast_publish(dc);
     return o;
 }
 static WINAPI __attribute__((no_stack_protector)) int tt_GetBkMode(HDC h) { return (int)dc_get_state_fast(h, DC_FAST_BKMODE, 0u, true); }
@@ -774,11 +1009,11 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     return o;
 }
 static WINAPI BOOL tt_GetWindowOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; *p = dc->s.wnd_org; return TRUE; }
-static WINAPI BOOL tt_SetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, x, y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.wnd_org; dc->s.wnd_org = { x, y }; return TRUE; }
-static WINAPI BOOL tt_OffsetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, dc->s.wnd_org.x + x, dc->s.wnd_org.y + y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.wnd_org; dc->s.wnd_org.x += x; dc->s.wnd_org.y += y; return TRUE; }
+static WINAPI BOOL tt_SetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, x, y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.wnd_org; dc->s.wnd_org = { x, y }; dc_fast_publish(dc); return TRUE; }
+static WINAPI BOOL tt_OffsetWindowOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_WINORG, dc->s.wnd_org.x + x, dc->s.wnd_org.y + y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.wnd_org; dc->s.wnd_org.x += x; dc->s.wnd_org.y += y; dc_fast_publish(dc); return TRUE; }
 static WINAPI BOOL tt_GetViewportOrgEx(HDC h, POINT *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; *p = dc->s.vp_org; return TRUE; }
-static WINAPI BOOL tt_SetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, x, y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.vp_org; dc->s.vp_org = { x, y }; return TRUE; }
-static WINAPI BOOL tt_OffsetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, dc->s.vp_org.x + x, dc->s.vp_org.y + y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.vp_org; dc->s.vp_org.x += x; dc->s.vp_org.y += y; return TRUE; }
+static WINAPI BOOL tt_SetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, x, y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.vp_org; dc->s.vp_org = { x, y }; dc_fast_publish(dc); return TRUE; }
+static WINAPI BOOL tt_OffsetViewportOrgEx(HDC h, int x, int y, POINT *old) { if (old && !tt_mem_writable(old, sizeof *old)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (dc->mf) tt_mf_xy(dc, MF_VPORG, dc->s.vp_org.x + x, dc->s.vp_org.y + y); if (dc->type == G_METADC) return TRUE; if (old) *old = dc->s.vp_org; dc->s.vp_org.x += x; dc->s.vp_org.y += y; dc_fast_publish(dc); return TRUE; }
 static WINAPI BOOL tt_GetWindowExtEx(HDC h, SIZE *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; *p = dc->s.wnd_ext; return TRUE; }
 static WINAPI BOOL tt_GetViewportExtEx(HDC h, SIZE *p) { if (!p || !tt_mem_writable(p, sizeof *p)) return FALSE; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || dc->type == G_METADC) return FALSE; *p = dc->s.vp_ext; return TRUE; }
 static WINAPI BOOL tt_SetWindowExtEx(HDC h, int x, int y, SIZE *old)
@@ -792,6 +1027,7 @@ static WINAPI BOOL tt_SetWindowExtEx(HDC h, int x, int y, SIZE *old)
     if (dc->s.mapmode < 7) return TRUE;   /* fixed mapping modes ignore extents */
     if (!x || !y) return FALSE;
     dc->s.wnd_ext = { x, y }; fix_isotropic(dc);
+    dc_fast_publish(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_SetViewportExtEx(HDC h, int x, int y, SIZE *old)
@@ -805,6 +1041,7 @@ static WINAPI BOOL tt_SetViewportExtEx(HDC h, int x, int y, SIZE *old)
     if (dc->s.mapmode < 7) return TRUE;
     if (!x || !y) return FALSE;
     dc->s.vp_ext = { x, y }; fix_isotropic(dc);
+    dc_fast_publish(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, SIZE *old)
@@ -817,6 +1054,7 @@ static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, 
     int64_t nx = (int64_t)dc->s.vp_ext.cx * xn / xd, ny = (int64_t)dc->s.vp_ext.cy * yn / yd;
     if (!nx || !ny || nx < INT_MIN || nx > INT_MAX || ny < INT_MIN || ny > INT_MAX) return FALSE;
     dc->s.vp_ext = { (LONG)nx, (LONG)ny }; fix_isotropic(dc);
+    dc_fast_publish(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SIZE *old)
@@ -829,6 +1067,7 @@ static WINAPI BOOL tt_ScaleWindowExtEx(HDC h, int xn, int xd, int yn, int yd, SI
     int64_t nx = (int64_t)dc->s.wnd_ext.cx * xn / xd, ny = (int64_t)dc->s.wnd_ext.cy * yn / yd;
     if (!nx || !ny || nx < INT_MIN || nx > INT_MAX || ny < INT_MIN || ny > INT_MAX) return FALSE;
     dc->s.wnd_ext = { (LONG)nx, (LONG)ny }; fix_isotropic(dc);
+    dc_fast_publish(dc);
     return TRUE;
 }
 static WINAPI BOOL tt_GetWorldTransform(HDC h, XFORM_ *x)
@@ -888,6 +1127,7 @@ static WINAPI BOOL tt_SetWorldTransform(HDC h, const XFORM_ *x)
     if (!dc || dc->s.graphics != 2) return FALSE;
     if (!valid_xform(t)) return FALSE;
     dc->s.world = t;
+    dc_fast_publish(dc);
     if (dc->mf && dc->type == G_ENHMETADC) { float f[6] = { x->eM11, x->eM12, x->eM21, x->eM22, x->eDx, x->eDy }; tt_mf_xform(dc, f, 0, false); }
     return TRUE;
 }
@@ -922,6 +1162,7 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
     case 4: if (!valid_xform(t)) return FALSE; dc->s.world = t; break;                                                  /* MWT_SET */
     default: return FALSE;
     }
+    dc_fast_publish(dc);
     if (dc->mf && dc->type == G_ENHMETADC) {
         float f[6] = { 1, 0, 0, 1, 0, 0 };
         if (mode != 1) { f[0] = x->eM11; f[1] = x->eM12; f[2] = x->eM21; f[3] = x->eM22; f[4] = x->eDx; f[5] = x->eDy; }
@@ -1268,14 +1509,111 @@ void gdi_paint_pixel(gdi_view *v, pixman_region32_t *clip, const gdi_paint *p, i
 
 /* ------------------------------------------------------------------ SelectObject */
 
+static void dc_fast_publish_blt_only(const gdi_dc *dc)
+{
+    if (!dc || !dc->handle) return;
+    uint32_t v = (uint32_t)(uintptr_t)dc->handle;
+    uint32_t idx = v & (DC_FAST_SLOTS - 1u);
+    dc_fast_slot &s = g_dc_fast[idx];
+    if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v) {
+        uint32_t seq = seqlock_write_begin(&s.seq);
+        if (__atomic_load_n(&s.handle, __ATOMIC_RELAXED) == v)
+            __atomic_store_n(&s.objs[DC_OBJ_BITMAP], dc->s.bitmap, __ATOMIC_RELAXED);
+        __atomic_store_n(&s.seq, seq + 2u, __ATOMIC_RELEASE);
+    }
+    dc_blt_slot &bs = g_dc_blt[idx];
+    if (is_fast_blt_dc(dc)) {
+        const gdi_bitmap *b = dc->surface;
+        uint32_t bseq = seqlock_write_begin(&bs.seq);
+        __atomic_store_n(&bs.handle, v, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.top, b->top, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.pitch, (int32_t)b->pitch, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.w, (int32_t)b->w, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.h, (int32_t)b->h, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.bmp_handle, (uint32_t)(uintptr_t)b->handle, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
+    } else if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v) {
+        uint32_t bseq = seqlock_write_begin(&bs.seq);
+        if (__atomic_load_n(&bs.handle, __ATOMIC_RELAXED) == v)
+            __atomic_store_n(&bs.handle, 0u, __ATOMIC_RELAXED);
+        __atomic_store_n(&bs.seq, bseq + 2u, __ATOMIC_RELEASE);
+    }
+}
+
 static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b)
 {
-    if (dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
+    gdi_bitmap *prev = (dc->surface && dc->surface != default_bitmap) ? dc->surface : nullptr;
     dc->surface = b;
     if (b != default_bitmap) { b->in_dc = dc; b->selected++; }
     dc->s.bitmap = b->handle;
     set_vis(dc);
-    dc_fast_publish(dc);
+    dc_fast_publish_blt_only(dc);
+    if (prev) { prev->in_dc = nullptr; deselect(prev); }
+}
+/* Parallel SelectObject(memdc, bitmap) under gdi_shared_guard + dc->fast_mu (no gdi_lock).
+ * Returns true if handled (with *out_old set); false to fall back to select_object_slow. */
+static bool select_bitmap_shared(HDC h, HGDIOBJ obj, HGDIOBJ *out_old)
+{
+    gdi_shared_guard sg;
+    if (!sg) return false;
+    uint32_t dv = (uint32_t)(uintptr_t)h, di = dv & 0xFFFFu;
+    uint32_t bv = (uint32_t)(uintptr_t)obj, bi = bv & 0xFFFFu;
+    gdi_obj *do_ = gdi_get_shared(h, G_MEMDC);
+    gdi_obj *bo_ = gdi_get_shared(obj, G_BITMAP);
+    if (!do_ || !bo_) return false;
+    if (!gdi_obj_fast_trylock(do_)) return false;
+    gdi_dc *dc = static_cast<gdi_dc *>(do_);
+    gdi_bitmap *b = static_cast<gdi_bitmap *>(bo_);
+    bool ok = false;
+    if (__atomic_load_n(&gdi_slots[di].obj, __ATOMIC_RELAXED) == dc && dc->handle == (HGDIOBJ)(uintptr_t)dv &&
+        __atomic_load_n(&gdi_slots[bi].obj, __ATOMIC_RELAXED) == b && b->handle == (HGDIOBJ)(uintptr_t)bv &&
+        dc->kind == 0 && dc->type == G_MEMDC && !dc->mf && !b->window_surface &&
+        !(dc->surface && dc->surface->kmt) &&
+        (b->dib || b->bpp == 1 || (b->bpp == 32 && !__atomic_load_n(&tt_wl_monitor(0)->emu_bpp, __ATOMIC_RELAXED)))) {
+        HGDIOBJ old = dc->s.bitmap;
+        if (b == dc->surface) {
+            *out_old = old;
+            ok = true;
+        } else {
+            bool claimed = false;
+            bool busy = false;
+            if (b != default_bitmap) {
+                gdi_dc *expected = nullptr;
+                if (!__atomic_compare_exchange_n(&b->in_dc, &expected, dc, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+                    busy = (expected != dc);
+                } else {
+                    __atomic_fetch_add(&b->selected, 1, __ATOMIC_ACQ_REL);
+                    claimed = true;
+                }
+            }
+            if (busy) {
+                *out_old = nullptr;
+                ok = true;
+            } else {
+                gdi_bitmap *prev = (dc->surface && dc->surface != default_bitmap) ? dc->surface : nullptr;
+                if (prev && __atomic_load_n(&prev->doomed, __ATOMIC_ACQUIRE)) {
+                    /* Doomed bitmap requires exclusive gdi_lock to destroy(); undo claim and fall back. */
+                    if (claimed) {
+                        __atomic_fetch_sub(&b->selected, 1, __ATOMIC_ACQ_REL);
+                        __atomic_store_n(&b->in_dc, nullptr, __ATOMIC_RELEASE);
+                    }
+                } else {
+                    dc->surface = b;
+                    dc->s.bitmap = b->handle;
+                    set_vis(dc);
+                    dc_fast_publish_blt_only(dc);
+                    if (prev) {
+                        __atomic_fetch_sub(&prev->selected, 1, __ATOMIC_ACQ_REL);
+                        __atomic_store_n(&prev->in_dc, nullptr, __ATOMIC_RELEASE);
+                    }
+                    *out_old = old;
+                    ok = true;
+                }
+            }
+        }
+    }
+    gdi_obj_fast_unlock(do_);
+    return ok;
 }
 extern "C" HANDLE tt_gdi_get_colorspace(HDC hdc);
 extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs);
@@ -1315,11 +1653,20 @@ static WINAPI __attribute__((noinline)) HGDIOBJ select_object_slow(HDC h, HGDIOB
     if (__builtin_expect(dc->mf != nullptr, 0)) mf_select_cold(dc, obj, o);
     HGDIOBJ old = *slot;
     if (old == obj) return old;
-    o->selected++;
+    if (!o->stock) o->selected++;
     *slot = obj;
-    deselect(gdi_get_locked(old));
+    if (((uint32_t)(uintptr_t)old & 0x00800000u) == 0u) deselect(gdi_get_locked(old));
     dc_fast_publish(dc);
     return old;
+}
+static WINAPI __attribute__((noinline)) HGDIOBJ select_object_bitmap_or_slow(HDC h, HGDIOBJ obj)
+{
+    /* Fast parallel path for SelectObject(memdc, HBITMAP) — ext type 0x09 (NTGDI_OBJ_BITMAP). */
+    if ((((uint32_t)(uintptr_t)obj >> 16) & 0x7Fu) == 0x09u) {
+        HGDIOBJ old = nullptr;
+        if (select_bitmap_shared(h, obj, &old)) return old;
+    }
+    return select_object_slow(h, obj);
 }
 static WINAPI TT_NOSP HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
 {
@@ -1341,7 +1688,7 @@ static WINAPI TT_NOSP HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
                 return obj32;
         }
     }
-    return select_object_slow(h, obj);
+    return select_object_bitmap_or_slow(h, obj);
 }
 /* Shared display DC bitmap (32-bpp virtual screen DDB): regenerated on resolution/bpp changes,
  * replacing and invalidating the previous handle as Windows does (Wine user32:monitor). */

@@ -15,23 +15,136 @@
 
 /* ------------------------------------------------------------------ handles */
 
-static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+alignas(64) static uint32_t g_gdi_mu = 0;   /* 0=unlocked, 1=locked uncontended, 2=locked contended */
+alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers */
+struct alignas(64) gdi_reader_stripe {
+    uint32_t in_use;
+    int32_t  live_delta;
+};
+static gdi_reader_stripe g_gdi_stripes[64];
+static uint32_t g_gdi_stripe_next = 0;
+static thread_local int g_gdi_my_stripe = -1;
 static thread_local int gdi_lock_depth = 0;
-__attribute__((constructor)) static void gdi_lock_region(void) { tt_mutex_region(&lock); }
-void gdi_lock(void) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
-void gdi_unlock(void) { if (gdi_lock_depth > 0) { gdi_lock_depth--; pthread_mutex_unlock(&lock); } }
-void gdi_unlock_unwind(void) { if (gdi_lock_depth > 0) { gdi_lock_depth--; tt_mutex_unlock_unwind(&lock); } }
+
+static __attribute__((noinline)) void gdi_wait_stripe_idle(uint32_t k)
+{
+    uint32_t spins = 0;
+    while (__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_ACQUIRE) != 0u) {
+        if (++spins < 1024u) __builtin_ia32_pause();
+        else sched_yield();
+    }
+}
+static __attribute__((noinline)) void gdi_lock_slow(void)
+{
+    for (int i = 0; i < 200; i++) {
+        __builtin_ia32_pause();
+        uint32_t z = 0;
+        if (__atomic_load_n(&g_gdi_mu, __ATOMIC_RELAXED) == 0u &&
+            __atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+    }
+    while (__atomic_exchange_n(&g_gdi_mu, 2u, __ATOMIC_ACQUIRE) != 0u) {
+        tt_ns_blocked++;
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_futex_wait(&g_gdi_mu, 2u, nullptr);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_ns_blocked--;
+    }
+}
+void gdi_lock(void)
+{
+    if (gdi_lock_depth > 0) { gdi_lock_depth++; return; }
+    tt_nosuspend_enter();
+    uint32_t z = 0;
+    if (__builtin_expect(!__atomic_compare_exchange_n(&g_gdi_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED), 0))
+        gdi_lock_slow();
+    /* Dekker: publish g_gdi_excl=1 with SEQ_CST, then drain all 64 reader stripes. */
+    __atomic_exchange_n(&g_gdi_excl, 1u, __ATOMIC_SEQ_CST);
+    for (uint32_t k = 0; k < 64u; k++) {
+        if (__builtin_expect(__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_ACQUIRE) != 0u, 0))
+            gdi_wait_stripe_idle(k);
+    }
+    gdi_lock_depth = 1;
+}
+void gdi_unlock(void)
+{
+    if (gdi_lock_depth <= 0) return;
+    if (--gdi_lock_depth > 0) return;
+    __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        tt_futex_wake(&g_gdi_mu, 1);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
+}
+void gdi_unlock_unwind(void)
+{
+    if (gdi_lock_depth <= 0) return;
+    if (--gdi_lock_depth > 0) return;
+    __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
+    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        tt_futex_wake(&g_gdi_mu, 1);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    if (tt_nosuspend > 0) tt_nosuspend_leave();
+}
 int gdi_unlock_all(void)
 {
     int d = gdi_lock_depth;
-    for (int i = 0; i < d; i++) { gdi_lock_depth--; pthread_mutex_unlock(&lock); }
+    if (d > 0) {
+        gdi_lock_depth = 0;
+        __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
+        if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
+            tt_futex_wake(&g_gdi_mu, 1);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        tt_nosuspend_leave();
+    }
     return d;
 }
 void gdi_relock_all(int depth)
 {
-    for (int i = 0; i < depth; i++) { pthread_mutex_lock(&lock); gdi_lock_depth++; }
+    if (depth > 0) {
+        gdi_lock();
+        gdi_lock_depth = depth;
+    }
 }
 extern "C" int tt_gdi_lock_depth(void) { return gdi_lock_depth; }
+
+int tt_gdi::gdi_shared_try_enter(void)
+{
+    if (__builtin_expect(gdi_lock_depth > 0, 0)) return -1;
+    int s = g_gdi_my_stripe;
+    if (__builtin_expect(s < 0, 0)) {
+        s = (int)(__atomic_fetch_add(&g_gdi_stripe_next, 1u, __ATOMIC_RELAXED) & 63u);
+        g_gdi_my_stripe = s;
+    }
+    uint32_t spins = 0;
+    for (;;) {
+        while (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) != 0u, 0)) {
+            if (++spins < 256u) __builtin_ia32_pause();
+            else sched_yield();
+        }
+        tt_nosuspend_enter();
+        __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
+        if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) == 0u, 1))
+            return s;
+        __atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE);
+        tt_nosuspend_leave();
+    }
+}
+void tt_gdi::gdi_shared_leave(int stripe)
+{
+    __atomic_fetch_sub(&g_gdi_stripes[stripe].in_use, 1u, __ATOMIC_RELEASE);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    tt_nosuspend_leave();
+}
+void tt_gdi::gdi_shared_leave_unwind(void *stripe_ptr)
+{
+    int s = (int)(intptr_t)stripe_ptr;
+    if (s >= 0 && s < 64) {
+        __atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE);
+        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (tt_nosuspend > 0) tt_nosuspend_leave();
+    }
+}
 
 /* Windows GDI_HANDLE_ENTRY (PEB->GdiSharedHandleTable->Handles[0x10000]):
  * 24 bytes on x64 and WOW64 i386 (64-bit win32k shared table; native 32-bit Windows uses 16 bytes) */
@@ -50,13 +163,14 @@ static_assert(sizeof(gdi_handle_entry_) == 24 &&
               offsetof(gdi_handle_entry_, Type) == 14 &&
               offsetof(gdi_handle_entry_, UserPointer) == 16, "GDI_HANDLE_ENTRY layout");
 
-static constexpr uint32_t GDI_MAX_HANDLES = 0x10000u;
 static gdi_handle_entry_ *gdi_shared_entries;
+static uint16_t gdi_cached_pid;
 extern "C" { void *tt_gdi_pGdiSharedHandleTable = nullptr; }
 static pthread_once_t gdi_shared_once = PTHREAD_ONCE_INIT;
 
 static void init_gdi_shared_table(void)
 {
+    gdi_cached_pid = (uint16_t)tt_self_pid();
     void *p = tt_vm_mmap_user((size_t)GDI_MAX_HANDLES * sizeof(gdi_handle_entry_),
                               PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p && p != MAP_FAILED) {
@@ -97,17 +211,18 @@ uint8_t tt_gdi::ntgdi_ext_type(int type)
     }
 }
 
-std::vector<gdi_obj *> tt_gdi::table(1);   /* slot 0 unused */
-static std::vector<uint8_t> gens(1);
-static std::vector<uint32_t> free_slots;
-static uint32_t gdi_fast_meta[GDI_MAX_HANDLES];   /* (unique << 16) | type for lock-free GetObjectType; 0 = free */
+gdi_slot tt_gdi::gdi_slots[GDI_MAX_HANDLES];   /* slot 0 unused */
+static uint32_t table_hwm = 1u;
+static uint32_t free_slots[GDI_MAX_HANDLES];
+static uint32_t free_slots_n = 0u;
 
 static DWORD gdi_peak;   /* most objects at once (GetGuiResources GR_GDIOBJECTS_PEAK) */
 static DWORD stock_count;
 static DWORD gdi_live_locked(void)
 {
-    DWORD n = (DWORD)(table.size() - 1 - free_slots.size());
-    return n > stock_count ? n - stock_count : 0;
+    int64_t n = (int64_t)table_hwm - 1 - (int64_t)free_slots_n - (int64_t)stock_count;
+    for (uint32_t k = 0; k < 64u; k++) n += __atomic_load_n(&g_gdi_stripes[k].live_delta, __ATOMIC_RELAXED);
+    return n > 0 ? (DWORD)n : 0u;
 }
 DWORD gdi_object_count(bool peak)
 {
@@ -116,48 +231,84 @@ DWORD gdi_object_count(bool peak)
     return peak && gdi_peak > n ? gdi_peak : n;
 }
 static bool type_matches(int want, int have);
+/* Caller must hold gdi_lock. Returns nullptr (without freeing o) when the table is full. */
+HGDIOBJ tt_gdi::gdi_add_locked(gdi_obj *o)
+{
+    uint32_t i;
+    if (free_slots_n > 0u) i = free_slots[--free_slots_n];
+    else {
+        i = table_hwm;
+        if (i >= GDI_MAX_HANDLES) return nullptr;
+        table_hwm = i + 1u;
+    }
+    gdi_slot &sl = gdi_slots[i];
+    sl.obj = o;
+    if (o->stock) stock_count++;
+    if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
+    sl.gen = (uint8_t)((sl.gen + 1u) & 0x7Fu);
+    if (!sl.gen) sl.gen = 1u;
+    uint8_t ext = ntgdi_ext_type(o->type);
+    uint16_t unique = (uint16_t)(((uint16_t)sl.gen << 8) | (o->stock ? 0x80u : 0u) | ext);
+    o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
+    __atomic_store_n(&sl.fast_meta, ((uint32_t)unique << 16) | (uint32_t)(uint8_t)o->type, __ATOMIC_RELEASE);
+    gdi_handle_entry_ *shared = gdi_shared_entries ? gdi_shared_entries : (gdi_handle_entry_ *)tt_gdi_shared_table_init();
+    if (shared) {
+        gdi_handle_entry_ &e = shared[i];
+        /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
+        e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
+        e.ProcessId = o->stock ? 0 : gdi_cached_pid;
+        e.LockCount = 0;
+        e.Unique = unique;
+        e.Type = (uint8_t)(ext & 0x1Fu);
+        e.Flags = 0;
+        e.UserPointer = 0;
+    }
+    return o->handle;
+}
+/* Caller holds gdi_shared_guard + dc->fast_mu and exclusively owns cached slot_idx (gdi_slots[i].obj==nullptr). */
+HGDIOBJ tt_gdi::gdi_add_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
+{
+    gdi_slot &sl = gdi_slots[i];
+    uint8_t g = (uint8_t)((sl.gen + 1u) & 0x7Fu);
+    if (!g) g = 1u;
+    sl.gen = g;
+    uint16_t unique = (uint16_t)(((uint16_t)g << 8) | 0x01u /* NTGDI_OBJ_DC */);
+    HGDIOBJ h = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
+    dc->handle = h;
+    __atomic_store_n(&sl.obj, dc, __ATOMIC_RELEASE);
+    __atomic_store_n(&sl.fast_meta, ((uint32_t)unique << 16) | (uint32_t)(uint8_t)G_MEMDC, __ATOMIC_RELEASE);
+    if (gdi_handle_entry_ *shared = gdi_shared_entries) {
+        gdi_handle_entry_ &e = shared[i];
+        e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)h;
+        e.ProcessId = gdi_cached_pid;
+        e.LockCount = 0;
+        e.Unique = unique;
+        e.Type = 0x01u;
+        e.Flags = 0;
+        e.UserPointer = 0;
+    }
+    __atomic_fetch_add(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
+    return h;
+}
+void tt_gdi::gdi_return_cached_slot_locked(uint32_t i, int stripe)
+{
+    if (i > 0u && i < GDI_MAX_HANDLES && free_slots_n < GDI_MAX_HANDLES) {
+        free_slots[free_slots_n++] = i;
+        if (stripe >= 0 && stripe < 64)
+            __atomic_fetch_add(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
+    }
+}
 /* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
 HGDIOBJ gdi_add(gdi_obj *o)
 {
     HANDLE fh = (HANDLE)(intptr_t)-1;
     {
-        gdi_guard g;
-        uint32_t i;
-        if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
-        else {
-            i = (uint32_t)table.size();
-            if (i >= GDI_MAX_HANDLES) {
-                fh = tt_mf_detach_fh(o);
-                if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
-                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-                goto table_full;
-            }
-            table.push_back(nullptr); gens.push_back(0);
-        }
-        table[i] = o;
-        if (o->stock) stock_count++;
-        if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
-        gens[i] = (uint8_t)((gens[i] + 1) & 0x7F);
-        if (!gens[i]) gens[i] = 1;
-        uint8_t ext = ntgdi_ext_type(o->type);
-        uint16_t unique = (uint16_t)(((uint16_t)gens[i] << 8) | (o->stock ? 0x80u : 0u) | ext);
-        o->handle = (HGDIOBJ)(uintptr_t)(((uint32_t)unique << 16) | i);
-        __atomic_store_n(&gdi_fast_meta[i], ((uint32_t)unique << 16) | (uint32_t)(uint8_t)o->type, __ATOMIC_RELEASE);
-        if (gdi_handle_entry_ *shared = (gdi_handle_entry_ *)tt_gdi_shared_table_init()) {
-            DWORD pid = tt_self_pid();
-            gdi_handle_entry_ &e = shared[i];
-            /* Synthetic kernel-range token: never expose raw host C++ heap pointers to guest memory */
-            e.Object = 0xFFFFF90000000000ull | (uint64_t)(uintptr_t)o->handle;
-            e.ProcessId = o->stock ? 0 : (uint16_t)pid;
-            e.LockCount = 0;
-            e.Unique = unique;
-            e.Type = (uint8_t)(ext & 0x1Fu);
-            e.Flags = 0;
-            e.UserPointer = 0;
-        }
-        return o->handle;
+        gdi_lock_hold g;
+        if (HGDIOBJ h = gdi_add_locked(o)) return h;
+        fh = tt_mf_detach_fh(o);
+        if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     }
-table_full:
     tt_mf_close_fh(fh);
     return nullptr;
 }
@@ -172,12 +323,24 @@ gdi_obj *tt_gdi::gdi_get_locked(HGDIOBJ h, int type)
 {
     /* Windows GDI handles are 32-bit values; upper 32 bits on x64 are ignored (Wine gdi32:gdiobj). */
     uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
-    if (!i || i >= table.size() || !table[i] || table[i]->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
-    return type_matches(type, table[i]->type) ? table[i] : nullptr;
+    gdi_obj *o = i ? gdi_slots[i].obj : nullptr;
+    if (!o || o->handle != (HGDIOBJ)(uintptr_t)v) return nullptr;
+    return type_matches(type, o->type) ? o : nullptr;
+}
+/* Caller holds gdi_shared_guard: validates handle via gdi_slots[i].fast_meta before touching object. */
+gdi_obj *tt_gdi::gdi_get_shared(HGDIOBJ h, int type)
+{
+    uint32_t v = (uint32_t)(uintptr_t)h, i = v & 0xFFFFu;
+    if (!i) return nullptr;
+    const gdi_slot &sl = gdi_slots[i];
+    uint32_t meta = __atomic_load_n(&sl.fast_meta, __ATOMIC_ACQUIRE);
+    if ((meta >> 16) != (v >> 16)) return nullptr;
+    if (!type_matches(type, (int)(meta & 0xFFu))) return nullptr;
+    return __atomic_load_n(&sl.obj, __ATOMIC_ACQUIRE);
 }
 gdi_obj *gdi_get(HGDIOBJ h, int type)
 {
-    gdi_guard g;
+    gdi_lock_hold g;
     return gdi_get_locked(h, type);
 }
 gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
@@ -197,16 +360,32 @@ extern "C" void tt_gl_dc_erase(HDC h);
 extern "C" {
 void tt_win32u_gdi_obj_erase(HGDIOBJ h);
 }
-void tt_gdi::destroy(gdi_obj *o)
+void tt_gdi::gdi_remove_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
+{
+    HDC hdc = (HDC)dc->handle;
+    dc->handle = nullptr;
+    gdi_slot &sl = gdi_slots[i];
+    __atomic_store_n(&sl.fast_meta, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sl.obj, nullptr, __ATOMIC_RELEASE);
+    if (gdi_shared_entries) gdi_shared_entries[i] = {};
+    tt_gdi_ext_dc_erase(hdc);
+    tt_gdi_opm_dc_erase(hdc);
+    tt_gdi_font_emf_dc_erase(hdc);
+    tt_gdi_ddi_local_dc_erase(hdc);
+    tt_dci_dc_erase(hdc);
+    tt_gl_dc_erase(hdc);
+    __atomic_fetch_sub(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
+}
+void tt_gdi::destroy_unlink_locked(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
-    if (i < table.size() && table[i] == o) {
-        __atomic_store_n(&gdi_fast_meta[i], 0u, __ATOMIC_RELEASE);
-        table[i] = nullptr;
-        free_slots.push_back(i);
+    if (i > 0u && i < GDI_MAX_HANDLES && gdi_slots[i].obj == o) {
+        __atomic_store_n(&gdi_slots[i].fast_meta, 0u, __ATOMIC_RELEASE);
+        gdi_slots[i].obj = nullptr;
+        free_slots[free_slots_n++] = i;
         /* Win11 batches DeleteObject(HRGN) (Wine gdi32:gdiobj & user_gdi_610 expect its entry kept
          * until reuse); clear PEB->GdiSharedHandleTable immediately for all other GDI object types. */
-        if (gdi_shared_entries && i < GDI_MAX_HANDLES && o->type != G_REGION) gdi_shared_entries[i] = {};
+        if (gdi_shared_entries && o->type != G_REGION) gdi_shared_entries[i] = {};
     }
     if (o->type == G_BRUSH) {
         if (!dib_pal_brush_idx.empty()) dib_pal_brush_idx.erase(o->handle);
@@ -237,6 +416,10 @@ void tt_gdi::destroy(gdi_obj *o)
             static void *uv_slot; ((uv_t)tt_cached_builtin(&uv_slot, "kernel32", "UnmapViewOfFile"))(b->view);
         } else if (b->owned) free(b->mem);
     }
+}
+void tt_gdi::destroy(gdi_obj *o)
+{
+    destroy_unlink_locked(o);
     delete o;
 }
 
@@ -1696,7 +1879,7 @@ static WINAPI TT_NOSP DWORD tt_GetObjectType(HGDIOBJ h)
         return get_object_type_display_bmp(h);
     uint32_t i = v & 0xFFFFu;
     if (__builtin_expect(i != 0u, 1)) {
-        uint32_t meta = __atomic_load_n(&gdi_fast_meta[i], __ATOMIC_ACQUIRE);
+        uint32_t meta = __atomic_load_n(&gdi_slots[i].fast_meta, __ATOMIC_ACQUIRE);
         if (__builtin_expect((meta >> 16) == (v >> 16) && (meta & 0xFFu) != 0u, 1))
             return meta & 0xFFu;
     }
@@ -1728,11 +1911,15 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 }
 void tt_gdi::deselect(gdi_obj *o)
 {
-    if (!o) return;
+    if (!o || o->stock) return;
     if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o); }
 }
 void gdi_unpin_obj(gdi_obj *o) { deselect(o); }
-void tt_gdi::select_ref(HGDIOBJ h) { if (gdi_obj *o = gdi_get(h)) o->selected++; }
+void tt_gdi::select_ref(HGDIOBJ h)
+{
+    if (((uint32_t)(uintptr_t)h & 0x00800000u) != 0u) return;
+    if (gdi_obj *o = gdi_get_locked(h)) if (!o->stock) o->selected++;
+}
 static WINAPI BOOL tt_UnrealizeObject(HGDIOBJ h) { gdi_guard g; return gdi_get(h) != nullptr; }
 
 TT_EXPORTS("gdi32", gdi32_core_gdi, TT_X(GetStockObject), TT_X(CreatePen), TT_X(CreatePenIndirect), TT_X(ExtCreatePen), TT_X(CreateSolidBrush),

@@ -1,0 +1,336 @@
+/* Focused dual-arch stress & parity test for parallel GDI BitBlt / DC churn locking.
+ * Verifies:
+ *  1. Top-down & bottom-up 32bpp DIB BitBlt parity (contiguous, sub-rect, clipped, self-overlap)
+ *  2. Immediate g_dc_blt invalidation on clip, meta-rgn, window/viewport org, world xform, RTL layout, bounds tracking
+ *  3. Concurrent BitBlt + SelectObject + DeleteObject (including doomed selected bitmaps) + DeleteDC lifetime safety
+ *  4. Concurrent SelectObject(dc_i, shared_bmp) single-DC exclusivity
+ *  5. 8-thread DC churn + thread-exit pool reclamation with exact GetGuiResources(GR_GDIOBJECTS) parity
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static volatile LONG g_fail = 0;
+
+#define CHECK(cond, msg) do { \
+    if (!(cond)) { \
+        InterlockedIncrement(&g_fail); \
+        printf("FAIL: %s (line %d, gle=%lu)\n", (msg), __LINE__, (unsigned long)GetLastError()); \
+    } \
+} while (0)
+
+static HBITMAP make_dib(int w, int h_signed, uint32_t **out_bits)
+{
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = h_signed;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    void *bits = NULL;
+    HDC hdc = CreateCompatibleDC(NULL);
+    HBITMAP hb = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    DeleteDC(hdc);
+    if (out_bits) *out_bits = (uint32_t *)bits;
+    return hb;
+}
+
+static void fill_pattern(uint32_t *px, int w, int h, uint32_t tag)
+{
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            px[y * w + x] = (tag & 0x00FF0000u) | ((uint32_t)(y & 0xFF) << 8) | (uint32_t)(x & 0xFF);
+}
+
+/* 1. Top-down/bottom-up, clipping, self-overlap, and state-change invalidation parity */
+static void test_blt_parity_and_invalidation(void)
+{
+    const int W = 32, H = 32;
+    uint32_t *td_src = NULL, *td_dst = NULL, *bu_src = NULL, *bu_dst = NULL;
+    HBITMAP h_td_src = make_dib(W, -H, &td_src);
+    HBITMAP h_td_dst = make_dib(W, -H, &td_dst);
+    HBITMAP h_bu_src = make_dib(W,  H, &bu_src);
+    HBITMAP h_bu_dst = make_dib(W,  H, &bu_dst);
+    CHECK(h_td_src && h_td_dst && h_bu_src && h_bu_dst, "make_dib 32x32");
+
+    fill_pattern(td_src, W, H, 0x00AA0000u);
+    /* Bottom-up row 0 is bottom scanline (y=H-1), row H-1 is top scanline (y=0). */
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            bu_src[(H - 1 - y) * W + x] = 0x00550000u | ((uint32_t)y << 8) | (uint32_t)x;
+
+    HDC sdc = CreateCompatibleDC(NULL);
+    HDC ddc = CreateCompatibleDC(NULL);
+    HGDIOBJ os = SelectObject(sdc, h_td_src);
+    HGDIOBJ od = SelectObject(ddc, h_td_dst);
+
+    /* Full top-down -> top-down contiguous fast path */
+    memset(td_dst, 0, W * H * 4);
+    CHECK(BitBlt(ddc, 0, 0, W, H, sdc, 0, 0, SRCCOPY), "BitBlt td->td");
+    CHECK(memcmp(td_dst, td_src, W * H * 4) == 0, "td->td exact pixels");
+
+    /* Bottom-up -> bottom-up contiguous fast path */
+    SelectObject(sdc, h_bu_src);
+    SelectObject(ddc, h_bu_dst);
+    memset(bu_dst, 0, W * H * 4);
+    CHECK(BitBlt(ddc, 0, 0, W, H, sdc, 0, 0, SRCCOPY), "BitBlt bu->bu");
+    CHECK(memcmp(bu_dst, bu_src, W * H * 4) == 0, "bu->bu exact pixels");
+
+    /* Bottom-up -> top-down (opposite pitch signs) + negative source offset clipping */
+    SelectObject(ddc, h_td_dst);
+    memset(td_dst, 0xCC, W * H * 4);
+    CHECK(BitBlt(ddc, 4, 5, 10, 8, sdc, -2, -1, SRCCOPY), "BitBlt bu->td clipped neg src");
+    /* Pixels (4..5, 5..12) and (4..13, 5) are clipped by negative sx/sy -> untouched (0xCCCCCCCC). */
+    CHECK(td_dst[5 * W + 4] == 0xCCCCCCCCu, "neg src clipped corner untouched");
+    CHECK(td_dst[6 * W + 6] == 0x00550000u, "neg src clipped origin pixel (0,0) mapped to (6,6)");
+    CHECK(td_dst[12 * W + 13] == (0x00550000u | (6u << 8) | 7u), "neg src clipped inner pixel");
+
+    /* Same-bitmap overlapping BitBlt (must fall back safely without corruption) */
+    SelectObject(sdc, h_td_src);
+    SelectObject(ddc, h_td_dst);
+    CHECK(BitBlt(ddc, 0, 0, W, H, sdc, 0, 0, SRCCOPY), "prime td_dst");
+    CHECK(BitBlt(ddc, 2, 1, 16, 16, ddc, 0, 0, SRCCOPY), "self-overlap BitBlt");
+    CHECK((td_dst[1 * W + 2] & 0x00FFFFFFu) == 0x00AA0000u, "self-overlap (2,1)==old(0,0)");
+    CHECK((td_dst[16 * W + 17] & 0x00FFFFFFu) == (0x00AA0000u | (15u << 8) | 15u), "self-overlap (17,16)==old(15,15)");
+
+    /* SelectClipRgn invalidates g_dc_blt immediately */
+    memset(td_dst, 0, W * H * 4);
+    HRGN rgn = CreateRectRgn(4, 4, 12, 12);
+    CHECK(SelectClipRgn(ddc, rgn) != ERROR, "SelectClipRgn");
+    CHECK(BitBlt(ddc, 0, 0, W, H, sdc, 0, 0, SRCCOPY), "clipped BitBlt");
+    CHECK(td_dst[0] == 0u && (td_dst[4 * W + 4] & 0x00FFFFFFu) == (0x00AA0000u | (4u << 8) | 4u) &&
+          td_dst[12 * W + 12] == 0u, "clip region honored after fast publish");
+    SelectClipRgn(ddc, NULL);
+    DeleteObject(rgn);
+
+    /* SetWindowOrgEx invalidates g_dc_blt immediately */
+    memset(td_dst, 0, W * H * 4);
+    CHECK(SetWindowOrgEx(ddc, -3, -2, NULL), "SetWindowOrgEx");
+    CHECK(BitBlt(ddc, 0, 0, 8, 8, sdc, 0, 0, SRCCOPY), "window-org BitBlt");
+    CHECK(td_dst[0] == 0u && (td_dst[2 * W + 3] & 0x00FFFFFFu) == 0x00AA0000u, "window org honored");
+    SetWindowOrgEx(ddc, 0, 0, NULL);
+
+    /* SetWorldTransform invalidates g_dc_blt immediately */
+    memset(td_dst, 0, W * H * 4);
+    SetGraphicsMode(ddc, GM_ADVANCED);
+    XFORM xf = { 1.0f, 0.0f, 0.0f, 1.0f, 5.0f, 6.0f };
+    CHECK(SetWorldTransform(ddc, &xf), "SetWorldTransform");
+    CHECK(BitBlt(ddc, 0, 0, 8, 8, sdc, 0, 0, SRCCOPY), "world-xform BitBlt");
+    CHECK(td_dst[0] == 0u && (td_dst[6 * W + 5] & 0x00FFFFFFu) == 0x00AA0000u, "world xform honored");
+    ModifyWorldTransform(ddc, NULL, MWT_IDENTITY);
+    SetGraphicsMode(ddc, GM_COMPATIBLE);
+
+    /* SetBoundsRect(DCB_ENABLE) invalidates g_dc_blt immediately so bounds accumulate */
+    SetBoundsRect(ddc, NULL, DCB_RESET | DCB_ENABLE);
+    CHECK(BitBlt(ddc, 3, 4, 10, 11, sdc, 0, 0, SRCCOPY), "bounds-tracked BitBlt");
+    RECT br = { 0, 0, 0, 0 };
+    UINT bs = GetBoundsRect(ddc, &br, 0);
+    CHECK((bs & DCB_SET) == DCB_SET && br.left == 3 && br.top == 4 && br.right == 13 && br.bottom == 15,
+          "SetBoundsRect accumulated after BitBlt");
+    SetBoundsRect(ddc, NULL, DCB_RESET | DCB_DISABLE);
+
+    /* SetLayout(LAYOUT_RTL) invalidates g_dc_blt immediately */
+    memset(td_dst, 0, W * H * 4);
+    SetLayout(ddc, LAYOUT_RTL);
+    CHECK(BitBlt(ddc, 0, 0, 8, 4, sdc, 0, 0, SRCCOPY), "RTL BitBlt");
+    CHECK(td_dst[0] == 0u && (td_dst[0 * W + (W - 1)] & 0x00FFFFFFu) != 0u, "RTL layout honored");
+    SetLayout(ddc, 0);
+
+    SelectObject(sdc, os);
+    SelectObject(ddc, od);
+    DeleteDC(sdc);
+    DeleteDC(ddc);
+    DeleteObject(h_td_src);
+    DeleteObject(h_td_dst);
+    DeleteObject(h_bu_src);
+    DeleteObject(h_bu_dst);
+}
+
+/* 2. Concurrent BitBlt + SelectObject + DeleteObject (doomed & live) + DeleteDC lifetime stress */
+typedef struct {
+    volatile LONG stop;
+    HDC shared_src_dc;
+    HDC shared_dst_dc;
+    HBITMAP shared_src_bmp;
+    HBITMAP shared_dst_bmp;
+} RaceCtx;
+
+static DWORD WINAPI race_blitter_proc(LPVOID arg)
+{
+    RaceCtx *ctx = (RaceCtx *)arg;
+    HDC local_dc = CreateCompatibleDC(NULL);
+    uint32_t *bits = NULL;
+    HBITMAP local_bmp = make_dib(64, -64, &bits);
+    HGDIOBJ old = SelectObject(local_dc, local_bmp);
+    while (!InterlockedCompareExchange(&ctx->stop, 0, 0)) {
+        HDC sd = (HDC)InterlockedCompareExchangePointer((PVOID *)&ctx->shared_src_dc, NULL, NULL);
+        HDC dd = (HDC)InterlockedCompareExchangePointer((PVOID *)&ctx->shared_dst_dc, NULL, NULL);
+        if (sd) BitBlt(local_dc, 0, 0, 64, 64, sd, 0, 0, SRCCOPY);
+        if (dd && sd) BitBlt(dd, 0, 0, 64, 64, sd, 0, 0, SRCCOPY);
+        if (dd) BitBlt(dd, 0, 0, 64, 64, local_dc, 0, 0, SRCCOPY);
+    }
+    SelectObject(local_dc, old);
+    DeleteDC(local_dc);
+    DeleteObject(local_bmp);
+    return 0;
+}
+
+static DWORD WINAPI race_mutator_proc(LPVOID arg)
+{
+    RaceCtx *ctx = (RaceCtx *)arg;
+    for (int iter = 0; iter < 600; iter++) {
+        HDC ndc = CreateCompatibleDC(NULL);
+        uint32_t *bits = NULL;
+        HBITMAP nbmp = make_dib(64, (iter & 1) ? 64 : -64, &bits);
+        if (bits) memset(bits, (iter & 0x7F) + 1, 64 * 64 * 4);
+        HGDIOBJ old = SelectObject(ndc, nbmp);
+
+        /* Publish into shared slots while blitters hammer them */
+        HDC prev_dc = (HDC)InterlockedExchangePointer((PVOID *)((iter & 1) ? &ctx->shared_src_dc : &ctx->shared_dst_dc), ndc);
+        if (prev_dc) {
+            /* Alternate between DeleteObject-while-selected (doomed) and normal deselect+delete */
+            HGDIOBJ cur_bmp = GetCurrentObject(prev_dc, OBJ_BITMAP);
+            if (iter & 2) {
+                if (cur_bmp) DeleteObject(cur_bmp);   /* doom while selected! */
+                DeleteDC(prev_dc);                    /* frees doomed bitmap on detach */
+            } else {
+                DeleteDC(prev_dc);
+                if (cur_bmp) DeleteObject(cur_bmp);
+            }
+        }
+        (void)old;
+    }
+    return 0;
+}
+
+static void test_concurrent_blt_delete_race(void)
+{
+    RaceCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+
+    HANDLE threads[8];
+    for (int i = 0; i < 6; i++) threads[i] = CreateThread(NULL, 0, race_blitter_proc, &ctx, 0, NULL);
+    for (int i = 6; i < 8; i++) threads[i] = CreateThread(NULL, 0, race_mutator_proc, &ctx, 0, NULL);
+
+    WaitForMultipleObjects(2, &threads[6], TRUE, INFINITE);
+    InterlockedExchange(&ctx.stop, 1);
+    WaitForMultipleObjects(6, &threads[0], TRUE, INFINITE);
+    for (int i = 0; i < 8; i++) CloseHandle(threads[i]);
+
+    /* Clean up final published DCs + their selected bitmaps */
+    HDC rem[2] = { ctx.shared_src_dc, ctx.shared_dst_dc };
+    for (int i = 0; i < 2; i++) {
+        if (rem[i]) {
+            HGDIOBJ b = GetCurrentObject(rem[i], OBJ_BITMAP);
+            DeleteDC(rem[i]);
+            if (b) DeleteObject(b);
+        }
+    }
+}
+
+/* 3. Concurrent SelectObject(dc_i, shared_bmp) single-DC exclusivity */
+typedef struct {
+    HBITMAP shared_bmp;
+    volatile LONG holders;
+    volatile LONG max_holders;
+    volatile LONG successes;
+} ExclCtx;
+
+static DWORD WINAPI excl_worker_proc(LPVOID arg)
+{
+    ExclCtx *ctx = (ExclCtx *)arg;
+    HDC dc = CreateCompatibleDC(NULL);
+    for (int i = 0; i < 4000; i++) {
+        HGDIOBJ old = SelectObject(dc, ctx->shared_bmp);
+        if (old && old != HGDI_ERROR) {
+            LONG h = InterlockedIncrement(&ctx->holders);
+            if (h > ctx->max_holders) InterlockedExchange(&ctx->max_holders, h);
+            InterlockedIncrement(&ctx->successes);
+            /* Brief work while holding */
+            if ((i & 31) == 0) Sleep(0);
+            InterlockedDecrement(&ctx->holders);
+            HGDIOBJ r = SelectObject(dc, old);
+            CHECK(r == ctx->shared_bmp, "deselect returned shared_bmp");
+        }
+    }
+    DeleteDC(dc);
+    return 0;
+}
+
+static void test_select_bitmap_exclusivity(void)
+{
+    ExclCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    uint32_t *bits = NULL;
+    ctx.shared_bmp = make_dib(16, -16, &bits);
+    CHECK(ctx.shared_bmp != NULL, "make_dib excl");
+
+    HANDLE th[8];
+    for (int i = 0; i < 8; i++) th[i] = CreateThread(NULL, 0, excl_worker_proc, &ctx, 0, NULL);
+    WaitForMultipleObjects(8, th, TRUE, INFINITE);
+    for (int i = 0; i < 8; i++) CloseHandle(th[i]);
+
+    CHECK(ctx.max_holders == 1, "shared bitmap selected into at most 1 DC concurrently");
+    CHECK(ctx.successes > 100, "shared bitmap acquired multiple times");
+    CHECK(DeleteObject(ctx.shared_bmp), "DeleteObject shared_bmp");
+}
+
+/* 4. 8-thread DC churn + thread-exit slot reclamation + exact GetGuiResources check */
+static DWORD WINAPI churn_worker_proc(LPVOID arg)
+{
+    int tid = (int)(intptr_t)arg;
+    uint32_t magic = 0x00224466u ^ (uint32_t)(tid * 0x010203u);
+    uint32_t *sbits = NULL, *dbits = NULL;
+    HBITMAP sb = make_dib(64, -64, &sbits);
+    HBITMAP db = make_dib(64, -64, &dbits);
+    for (int i = 0; i < 64 * 64; i++) sbits[i] = magic;
+
+    HDC sdc = CreateCompatibleDC(NULL);
+    HGDIOBJ os = SelectObject(sdc, sb);
+    for (int i = 0; i < 2000; i++) {
+        HDC tmp = CreateCompatibleDC(NULL);
+        HGDIOBJ od = SelectObject(tmp, db);
+        CHECK(tmp && od && od != HGDI_ERROR, "churn CreateCompatibleDC+SelectObject");
+        CHECK(BitBlt(tmp, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY), "churn BitBlt");
+        CHECK(SelectObject(tmp, od) == db, "churn restore bitmap");
+        CHECK(DeleteDC(tmp), "churn DeleteDC");
+    }
+    CHECK((dbits[0] & 0x00FFFFFFu) == (magic & 0x00FFFFFFu) &&
+          (dbits[64 * 64 - 1] & 0x00FFFFFFu) == (magic & 0x00FFFFFFu), "churn pixel check");
+    SelectObject(sdc, os);
+    DeleteDC(sdc);
+    DeleteObject(sb);
+    DeleteObject(db);
+    return 0;
+}
+
+static void test_churn_and_gui_resources(void)
+{
+    DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    HANDLE th[8];
+    for (int i = 0; i < 8; i++) th[i] = CreateThread(NULL, 0, churn_worker_proc, (LPVOID)(intptr_t)i, 0, NULL);
+    WaitForMultipleObjects(8, th, TRUE, INFINITE);
+    for (int i = 0; i < 8; i++) CloseHandle(th[i]);
+    DWORD after = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    CHECK(after == before, "GetGuiResources(GR_GDIOBJECTS) exact after 8T churn + thread exit");
+}
+
+int main(void)
+{
+    test_blt_parity_and_invalidation();
+    test_concurrent_blt_delete_race();
+    test_select_bitmap_exclusivity();
+    test_churn_and_gui_resources();
+
+    if (g_fail != 0) {
+        printf("TEST_GDI_BLT_LOCK_STRESS_1440 FAILED (%ld failures)\n", (long)g_fail);
+        return 1;
+    }
+    printf("TEST_GDI_BLT_LOCK_STRESS_1440 OK\n");
+    return 0;
+}

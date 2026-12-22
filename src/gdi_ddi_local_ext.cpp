@@ -2803,8 +2803,8 @@ static WINAPI HGDIOBJ tt_GdiFixUpHandle(HGDIOBJ hobj)
         uint32_t idx = v & 0xFFFFu;
         uint32_t req_ext = (v >> 16) & 0x7Fu;
         bool req_stock = ((v >> 23) & 1u) != 0u;
-        if (idx > 0u && idx < table.size() && table[idx] != nullptr) {
-            gdi_obj *o = table[idx];
+        if (idx > 0u && idx < GDI_MAX_HANDLES && gdi_slots[idx].obj != nullptr) {
+            gdi_obj *o = gdi_slots[idx].obj;
             if ((req_ext == 0u || req_ext == ntgdi_ext_type(o->type)) && (!req_stock || o->stock)) {
                 return o->handle;
             }

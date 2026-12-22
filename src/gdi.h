@@ -28,6 +28,7 @@ struct gdi_obj {
     bool stock = false;
     int selected = 0;          /* DCs that have it selected: DeleteObject waits */
     bool doomed = false;       /* DeleteObject while selected */
+    uint32_t fast_mu = 0;      /* per-object spinlock used only under gdi_shared (never nested with gdi_lock) */
     HGDIOBJ handle = nullptr;
     virtual ~gdi_obj() {}
 };

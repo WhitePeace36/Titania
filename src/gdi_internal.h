@@ -105,11 +105,66 @@ WINAPI UINT tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out);
 WINAPI UINT tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in);
 WINAPI int tt_SelectClipRgn(HDC h, HGDIOBJ rgn);
 uint8_t ntgdi_ext_type(int type);
-extern std::vector<gdi_obj *> table;
+static constexpr uint32_t GDI_MAX_HANDLES = 0x10000u;
+struct alignas(64) gdi_slot {
+    gdi_obj *obj;
+    uint32_t fast_meta;
+    uint8_t  gen;
+};
+extern gdi_slot gdi_slots[GDI_MAX_HANDLES];
 extern gdi_dc *win_dc_head;
 extern uint32_t display_bmp_handle;
 bool display_bitmap_stale_invalidate_locked();
 void dc_fast_publish(const gdi_dc *dc);
+HGDIOBJ gdi_add_locked(gdi_obj *o);
+void destroy_unlink_locked(gdi_obj *o);
+/* 64-stripe asymmetric reader-writer lock: gdi_lock() is exclusive writer, gdi_shared_try_enter()
+ * is a zero-contention parallel reader (used by fast BitBlt, CreateCompatibleDC, SelectObject, DeleteDC). */
+int  gdi_shared_try_enter(void);
+void gdi_shared_leave(int stripe);
+void gdi_shared_leave_unwind(void *stripe_ptr);
+HGDIOBJ gdi_add_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
+void gdi_remove_memdc_shared(gdi_dc *dc, uint32_t slot_idx, int stripe);
+void gdi_return_cached_slot_locked(uint32_t slot_idx, int stripe);
+gdi_obj *gdi_get_shared(HGDIOBJ h, int type = 0);
+static inline void gdi_obj_fast_lock(gdi_obj *o)
+{
+    uint32_t z = 0;
+    while (!__atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        z = 0;
+        __builtin_ia32_pause();
+    }
+}
+static inline bool gdi_obj_fast_trylock(gdi_obj *o)
+{
+    uint32_t z = 0;
+    return __atomic_compare_exchange_n(&o->fast_mu, &z, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+static inline void gdi_obj_fast_unlock(gdi_obj *o)
+{
+    __atomic_store_n(&o->fast_mu, 0u, __ATOMIC_RELEASE);
+}
+static constexpr uint32_t DC_FAST_SLOTS = 4096u;
+struct alignas(64) dc_blt_slot {
+    uint32_t seq;
+    uint32_t handle;
+    uint8_t *top;
+    int32_t  pitch;
+    int32_t  w, h;
+    uint32_t bmp_handle;
+};
+extern dc_blt_slot g_dc_blt[DC_FAST_SLOTS];
+struct gdi_shared_guard {
+    int stripe;
+    tt_unwind_entry on_unwind;
+    __attribute__((always_inline)) gdi_shared_guard()
+        : stripe(gdi_shared_try_enter()),
+          on_unwind((void *)(intptr_t)stripe, gdi_shared_leave_unwind) {}
+    __attribute__((always_inline)) ~gdi_shared_guard() { if (stripe >= 0) gdi_shared_leave(stripe); }
+    explicit operator bool() const { return stripe >= 0; }
+    gdi_shared_guard(const gdi_shared_guard &) = delete;
+    gdi_shared_guard &operator=(const gdi_shared_guard &) = delete;
+};
 gdi_obj *gdi_get_locked(HGDIOBJ h, int type = 0);
 static inline gdi_dc *gdi_get_dc_locked(HDC h) { return static_cast<gdi_dc *>(gdi_get_locked(h, G_DC)); }
 } // namespace tt_gdi

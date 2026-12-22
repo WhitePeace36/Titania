@@ -8654,6 +8654,12 @@ src/user32_misc.cpp            ^test_perf_storm_ui_com_1440\b
 src/gdi.cpp                    ^test_perf_storm_ui_com_1440\b
 src/gdi_dc.cpp                 ^test_perf_storm_ui_com_1440\b
 src/gdi_blit.cpp               ^test_perf_storm_ui_com_1440\b
+src/gdi.cpp                    ^test_gdi_blt_lock_stress_1440\b
+src/gdi_dc.cpp                 ^test_gdi_blt_lock_stress_1440\b
+src/gdi_blit.cpp               ^test_gdi_blt_lock_stress_1440\b
+src/gdi_region.cpp             ^test_gdi_blt_lock_stress_1440\b
+src/gdi_misc.cpp               ^test_gdi_blt_lock_stress_1440\b
+tests/test_gdi_blt_lock_stress_1440.c ^test_gdi_blt_lock_stress_1440\b
 src/com_runtime.cpp            ^test_perf_storm_ui_com_1440\b
 src/ole32_git.cpp              ^test_perf_storm_ui_com_1440\b
 src/ole32_storage.cpp          ^test_perf_storm_ui_com_1440\b
