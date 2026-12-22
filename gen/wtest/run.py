@@ -116,11 +116,17 @@ def sandbox(titania, exe, unit, weston, hosts=None):
         cand = os.path.join(os.path.dirname(tdir), sib_name)
         if os.path.isfile(os.path.join(cand, 'titania')):
             sib = (os.path.realpath(cand), cand)
+    deps = None
+    deps_cand = os.path.join(os.path.dirname(tdir), 'deps')
+    if os.path.isdir(deps_cand):
+        deps = (os.path.realpath(deps_cand), deps_cand)
     homes = _real_homes()
     forbidden = set(homes) | {'/', '/home', '/run', '/tmp', '/dev', '/proc', '/tmp/wtest'}
     check_dirs = [('titania dir', tdir)] + [('bind dir', os.path.realpath(x)) for x in BINDS]
     if sib:
         check_dirs += [('sibling titania dir', sib[0]), ('sibling titania mount', sib[1])]
+    if deps:
+        check_dirs += [('deps dir', deps[0]), ('deps mount', deps[1])]
     for label, d in check_dirs:
         if (d in forbidden or any(h == d or h.startswith(d + '/') for h in homes)
                 or d.startswith(('/run/', '/dev/', '/proc/', '/tmp/wtest/'))):
@@ -142,6 +148,8 @@ def sandbox(titania, exe, unit, weston, hosts=None):
     cmd += ['--ro-bind', tdir, tdir]
     if sib:
         cmd += ['--ro-bind', sib[0], sib[1]]
+    if deps:
+        cmd += ['--ro-bind', deps[0], deps[1]]
     cmd += ['--ro-bind', exe, '/tmp/wtest/' + os.path.basename(exe), '--unshare-pid', '--unshare-ipc', '--unshare-net',
             '--die-with-parent', '--new-session', '--chdir', '/tmp/wtest', '--clearenv']
     for d in BINDS:
@@ -396,13 +404,27 @@ def cmd_selftest(args):
     import tempfile
     with tempfile.TemporaryDirectory(prefix='titania-wtest-sib-') as td:
         b64, b32 = os.path.join(td, 'build'), os.path.join(td, 'build32')
-        os.makedirs(b64); os.makedirs(b32)
+        real_deps = os.path.join(td, 'real-deps')
+        deps_link = os.path.join(td, 'deps')
+        os.makedirs(b64); os.makedirs(b32); os.makedirs(real_deps)
+        os.symlink(real_deps, deps_link)
         for p in (os.path.join(b64, 'titania'), os.path.join(b32, 'titania')):
             open(p, 'wb').close()
         c64 = sandbox(os.path.join(b64, 'titania'), '/bin/true', 'u', False)
         c32 = sandbox(os.path.join(b32, 'titania'), '/bin/true', 'u', False)
         assert ['--ro-bind', os.path.realpath(b32), os.path.realpath(b32)] in [c64[i:i + 3] for i in range(len(c64) - 2)]
         assert ['--ro-bind', os.path.realpath(b64), os.path.realpath(b64)] in [c32[i:i + 3] for i in range(len(c32) - 2)]
+        deps_bind = ['--ro-bind', os.path.realpath(real_deps), os.path.join(os.path.realpath(td), 'deps')]
+        assert deps_bind in [c64[i:i + 3] for i in range(len(c64) - 2)]
+        assert deps_bind in [c32[i:i + 3] for i in range(len(c32) - 2)]
+        os.unlink(deps_link)
+        os.symlink('/dev', deps_link)
+        try:
+            sandbox(os.path.join(b32, 'titania'), '/bin/true', 'u', False)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError('sandbox accepted forbidden deps symlink -> /dev')
     print('selftest ok')
 
 
