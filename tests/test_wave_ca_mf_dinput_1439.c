@@ -356,6 +356,7 @@ struct MockSink {
     int get_cnt_calls;
     int set_rate_calls;
     int clock_start_calls;
+    int fail_clock_start;
     int log_events;
     float rate;
     HANDLE set_rate_ev;
@@ -430,6 +431,7 @@ static HRESULT WINAPI mcs_start(IMFClockStateSink *i, MFTIME sys, LONGLONG off)
     (void)sys; (void)off;
     s->clock_start_calls++;
     if (s->log_events) log_push(EV_SINK_ON_CLOCK_START);
+    if (s->fail_clock_start) return E_FAIL;
     IMFMediaEventQueue_QueueEventParamVar(s->ss.q, MEStreamSinkStarted, &kGUID_NULL, S_OK, NULL);
     return S_OK;
 }
@@ -548,6 +550,9 @@ typedef struct MockStream {
     int is_new;
     int delay_sample;
     int return_wrongstate;
+    int fail_bge;
+    int zero_dur_second;
+    int eos_after_n;
     LONGLONG sample_time;
     LONGLONG sample_dur;
     LONGLONG prev_key_frame;
@@ -567,6 +572,7 @@ struct MockSource {
     IMFPresentationDescriptor *pd;
     MockStream st;
     int is_shutdown;
+    int stop_fail_event;
     int log_events;
     int log_begin_ev;
     HRESULT start_hr;
@@ -644,6 +650,10 @@ static HRESULT WINAPI msrc_stop(IMFMediaSource *i)
     MockSource *s = (MockSource *)i;
     if (s->is_shutdown) return MF_E_SHUTDOWN;
     if (s->log_events) log_push(EV_SRC_STOP);
+    if (s->stop_fail_event) {
+        IMFMediaEventQueue_QueueEventParamVar(s->q, MESourceStopped, &kGUID_NULL, E_FAIL, NULL);
+        return S_OK;
+    }
     IMFMediaEventQueue_QueueEventParamVar(s->q, MESourceStopped, &kGUID_NULL, S_OK, NULL);
     IMFMediaEventQueue_QueueEventParamVar(s->st.q, MEStreamStopped, &kGUID_NULL, S_OK, NULL);
     return S_OK;
@@ -705,7 +715,12 @@ static HRESULT WINAPI mst_qi(IMFMediaStream *i, REFIID iid, void **o)
 static ULONG WINAPI mst_add(IMFMediaStream *i) { return msrc_add(&((MockStream *)i)->parent->iface); }
 static ULONG WINAPI mst_rel(IMFMediaStream *i) { return msrc_rel(&((MockStream *)i)->parent->iface); }
 static HRESULT WINAPI mst_getev(IMFMediaStream *i, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((MockStream *)i)->q, f, e); }
-static HRESULT WINAPI mst_begev(IMFMediaStream *i, IMFAsyncCallback *cb, IUnknown *st) { return IMFMediaEventQueue_BeginGetEvent(((MockStream *)i)->q, cb, st); }
+static HRESULT WINAPI mst_begev(IMFMediaStream *i, IMFAsyncCallback *cb, IUnknown *st)
+{
+    MockStream *ms = (MockStream *)i;
+    if (ms->fail_bge) return E_FAIL;
+    return IMFMediaEventQueue_BeginGetEvent(ms->q, cb, st);
+}
 static HRESULT WINAPI mst_endev(IMFMediaStream *i, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((MockStream *)i)->q, r, e); }
 static HRESULT WINAPI mst_qev(IMFMediaStream *i, MediaEventType t, REFGUID ext, HRESULT hr, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((MockStream *)i)->q, t, ext, hr, v); }
 static HRESULT WINAPI mst_getms(IMFMediaStream *i, IMFMediaSource **o) { *o = &((MockStream *)i)->parent->iface; IMFMediaSource_AddRef(*o); return S_OK; }
@@ -717,6 +732,10 @@ static HRESULT WINAPI mst_req(IMFMediaStream *i, IUnknown *tok)
     st->req_count++;
     if (st->log_events) log_push(EV_SRC_REQ_SAMPLE);
     if (st->return_wrongstate) return MF_E_MEDIA_SOURCE_WRONGSTATE;
+    if (st->eos_after_n > 0 && st->req_count > st->eos_after_n) {
+        IMFMediaEventQueue_QueueEventParamVar(st->q, MEEndOfStream, &kGUID_NULL, S_OK, NULL);
+        return S_OK;
+    }
     IMFSample *smp = NULL;
     IMFMediaBuffer *buf = NULL;
     MFCreateSample(&smp);
@@ -725,7 +744,8 @@ static HRESULT WINAPI mst_req(IMFMediaStream *i, IUnknown *tok)
     IMFSample_AddBuffer(smp, buf);
     IMFMediaBuffer_Release(buf);
     IMFSample_SetSampleTime(smp, st->sample_time);
-    IMFSample_SetSampleDuration(smp, st->sample_dur);
+    LONGLONG dur = (st->zero_dur_second && st->req_count == 2) ? 0 : st->sample_dur;
+    IMFSample_SetSampleDuration(smp, dur);
     st->sample_time += st->sample_dur;
     if (st->delay_sample && st->delayed_n < 8) {
         st->delayed[st->delayed_n++] = smp;
@@ -1303,6 +1323,195 @@ static void test_source_shutdown_and_topology_reuse(void)
     IMFMediaType_Release(mt);
 }
 
+/* ---- 7. Review-CA findings: StreamSink IMFGetService identity/lifetime, P_SINK_START/P_SEEK_STOP no-hang, SetRate override, trim_held zero-dur ---- */
+static void test_review_ca_findings(void)
+{
+    IMFMediaType *mt = NULL;
+    MFCreateMediaType(&mt);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+    IMFMediaType_SetUINT64(mt, &MF_MT_FRAME_SIZE, ((UINT64)64 << 32) | 64);
+
+    /* 7a (Finding #1): StreamSink::QI(IID_IMFGetService) COM identity + safe post-Shutdown lifetime */
+    {
+        MiniGrabCb cb = { { &g_mg_vtbl }, 1, 0 };
+        IMFActivate *act = NULL;
+        IMFMediaSink *sink = NULL;
+        IMFStreamSink *ss = NULL;
+        IMFGetService *gs = NULL;
+        IUnknown *u_ss = NULL, *u_gs = NULL, *dummy = NULL;
+        CHECK(MFCreateSampleGrabberSinkActivate(mt, &cb.iface, &act) == S_OK, "7a create activate");
+        CHECK(IMFActivate_ActivateObject(act, &IID_IMFMediaSink, (void **)&sink) == S_OK, "7a activate sink");
+        CHECK(IMFActivate_Release(act) == 0, "7a release activate");
+        CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK, "7a get stream sink");
+
+        /* Pre-shutdown COM identity: QI(ss, IMFGetService)->QI(IUnknown) == QI(ss, IUnknown) */
+        CHECK(IMFStreamSink_QueryInterface(ss, &IID_IMFGetService, (void **)&gs) == S_OK && gs != NULL, "7a pre-shutdown QI IMFGetService");
+        CHECK(IMFStreamSink_QueryInterface(ss, &IID_IUnknown, (void **)&u_ss) == S_OK, "7a QI ss IUnknown");
+        CHECK(IMFGetService_QueryInterface(gs, &IID_IUnknown, (void **)&u_gs) == S_OK, "7a QI gs IUnknown");
+        CHECK(u_ss == u_gs, "7a StreamSink/IMFGetService canonical IUnknown identity (%p == %p)", (void *)u_ss, (void *)u_gs);
+        IUnknown_Release(u_gs);
+        IUnknown_Release(u_ss);
+        IMFGetService_Release(gs);
+        gs = NULL;
+
+        /* Shutdown + Release(sink) == 0 while ss still held; post-shutdown QI(IMFGetService) must NOT resurrect/UAF */
+        CHECK(IMFMediaSink_Shutdown(sink) == S_OK, "7a Shutdown");
+        ULONG sref = IMFMediaSink_Release(sink);
+        CHECK(sref == 0, "7a Release(sink) == 0 with ss live (got %lu)", sref);
+        CHECK(IMFStreamSink_QueryInterface(ss, &IID_IMFGetService, (void **)&gs) == S_OK && gs != NULL, "7a post-shutdown QI IMFGetService");
+        HRESULT ghr = IMFGetService_GetService(gs, &MF_RATE_CONTROL_SERVICE, &IID_IUnknown, (void **)&dummy);
+        CHECK(ghr == MF_E_STREAMSINK_REMOVED, "7a post-shutdown GetService == MF_E_STREAMSINK_REMOVED (0x%08lx)", (unsigned long)ghr);
+        if (dummy) IUnknown_Release(dummy);
+        ULONG gref = IMFGetService_Release(gs);
+        CHECK(gref == 1, "7a post-shutdown Release(gs) leaves ss ref=1 (got %lu)", gref);
+        ULONG ssref = IMFStreamSink_Release(ss);
+        CHECK(ssref == 0, "7a final Release(ss) == 0 cleanly (got %lu)", ssref);
+    }
+
+    /* 7b (Finding #2): OnClockStart failure must NOT hang Session in P_SINK_START */
+    {
+        MockSource *src = create_mock_source(mt);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        sink->fail_clock_start = 1;
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK && st == S_OK,
+              "7b OnClockStart E_FAIL does not hang P_SINK_START (hr=0x%08lx)", (unsigned long)st);
+        IMFMediaSession_Stop(sess);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStopped, 2000, &st) == S_OK,
+              "7b Stop executes cleanly after failing OnClockStart");
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    /* 7c (Finding #3a & #3b): P_SEEK_STOP does not hang when stream listener failed OR MESourceStopped fails */
+    {
+        MockSource *src = create_mock_source(mt);
+        src->st.fail_bge = 1;
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK, "7c1 initial Start");
+        pv.vt = VT_I8; pv.hVal.QuadPart = 1000000;
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK && st == S_OK,
+              "7c1 seek with dead stream listener does not hang (hr=0x%08lx)", (unsigned long)st);
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+    {
+        MockSource *src = create_mock_source(mt);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK, "7c2 initial Start");
+        src->stop_fail_event = 1;
+        pv.vt = VT_I8; pv.hVal.QuadPart = 1000000;
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK && st == E_FAIL,
+              "7c2 seek with failing MESourceStopped does not hang (hr=0x%08lx)", (unsigned long)st);
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    /* 7d (Finding #4): Pre-start SetRate(0.0f) overridden by SetRate(1.0f) before Start does not replay 0.0f */
+    {
+        MockSource *src = create_mock_source(mt);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        IMFTopology *topo = make_topo(src, NULL, sink, 0);
+        IMFMediaSession *sess = NULL;
+        IMFRateControl *rc = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+        MFGetService((IUnknown *)sess, &MF_RATE_CONTROL_SERVICE, &IID_IMFRateControl, (void **)&rc);
+        CHECK(IMFRateControl_SetRate(rc, FALSE, 0.0f) == S_OK, "7d pre-start SetRate(0.0)");
+        CHECK(IMFRateControl_SetRate(rc, FALSE, 1.0f) == S_OK, "7d pre-start override SetRate(1.0)");
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionRateChanged, 2000, &st) == S_OK, "7d RateChanged");
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK, "7d Started");
+        float got_rate = -1.0f;
+        IMFRateControl_GetRate(rc, NULL, &got_rate);
+        CHECK(got_rate == 1.0f && sink->rate == 1.0f, "7d Start did not replay stale 0.0f (session=%.1f sink=%.1f)", got_rate, sink->rate);
+        IMFRateControl_Release(rc);
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    /* 7e (Finding #6): trim_held cleared when zero-duration pre-mark-in sample is delivered directly (no out-of-order replay at EOS) */
+    {
+        MockSource *src = create_mock_source(mt);
+        MockMft *mft = create_mock_mft(mt);
+        MockSink *sink = create_mock_sink(MF_E_NOT_INITIALIZED);
+        IMFTopology *topo = make_topo(src, mft, sink, 1);
+        IMFMediaSession *sess = NULL;
+        HRESULT st = S_OK;
+        MFCreateMediaSession(NULL, &sess);
+        IMFMediaSession_SetTopology(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo);
+        wait_ev((IMFMediaEventGenerator *)sess, MESessionTopologyStatus, 2000, &st);
+
+        src->st.prev_key_frame = 5000000;
+        src->st.sample_dur = 1000000;
+        src->st.zero_dur_second = 1;
+        src->st.eos_after_n = 2;
+        PROPVARIANT pv; memset(&pv, 0, sizeof(pv));
+        pv.vt = VT_I8; pv.hVal.QuadPart = 10000000;
+        IMFMediaSession_Start(sess, &kGUID_NULL, &pv);
+        CHECK(wait_ev((IMFMediaEventGenerator *)sess, MESessionStarted, 2000, &st) == S_OK, "7e Started");
+
+        /* Request 2 samples: sample 1 (5M, dur 1M) held, sample 2 (6M, dur 0) delivered directly, sample 3 -> EOS (must NOT replay 5M!) */
+        IMFStreamSink_QueueEvent(&sink->ss.iface, MEStreamSinkRequestSample, &kGUID_NULL, S_OK, NULL);
+        IMFStreamSink_QueueEvent(&sink->ss.iface, MEStreamSinkRequestSample, &kGUID_NULL, S_OK, NULL);
+        DWORD dl = GetTickCount() + 1500;
+        while (sink->ss.marker_count < 1 && (LONG)(dl - GetTickCount()) > 0) Sleep(10);
+        CHECK(sink->ss.marker_count == 1 && sink->ss.process_count == 1 && sink->ss.last_time == 6000000,
+              "7e zero-dur sample clears trim_held (markers=%d count=%d last_time=%lld)",
+              sink->ss.marker_count, sink->ss.process_count, (long long)sink->ss.last_time);
+
+        IMFMediaSession_Shutdown(sess);
+        IMFMediaSession_Release(sess);
+        IMFTopology_Release(topo);
+        IMFTransform_Release(&mft->iface);
+        IMFMediaSink_Release(&sink->iface);
+        IMFMediaSource_Release(&src->iface);
+    }
+
+    IMFMediaType_Release(mt);
+}
+
 int main(void)
 {
     InitializeCriticalSection(&g_log_cs);
@@ -1314,6 +1523,7 @@ int main(void)
     test_session_startup_rate_shutdown();
     test_seek_mft_trim_and_eos_race();
     test_source_shutdown_and_topology_reuse();
+    test_review_ca_findings();
 
     CHECK(MFShutdown() == S_OK, "MFShutdown");
     DeleteCriticalSection(&g_log_cs);

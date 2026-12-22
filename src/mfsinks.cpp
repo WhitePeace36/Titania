@@ -296,6 +296,15 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
 };
+class StreamServices final : public tt::Com<StreamServices, IMFGetService_> {
+public:
+    Sink *sink;
+    explicit StreamServices(Sink *s) : sink(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetService(const GUID &service, const GUID &iid, void **out) override;
+};
 class SinkEventGen final : public EventGen<SinkEventGen, IMFMediaEventGenerator_> {
 public:
     Sink *sink;
@@ -351,6 +360,7 @@ public:
     ClockSink clock_sink_{ this };
     PrerollSink preroll_{ this };
     Services services_{ this };
+    StreamServices stream_services_{ this };
     SinkEventGen events_{ this };
     SinkTimerCb timer_cb_{ this };
     ComRef<IMFPresentationClock_> clock_;
@@ -997,7 +1007,11 @@ HRESULT WINAPI StreamSink::QueryInterface(const GUID &iid, void **out)
         AddRef();
         return S_OK;
     }
-    if (*piid == IID_IMFGetService) return sink->QueryInterface(*piid, out);
+    if (*piid == IID_IMFGetService) {
+        *out = static_cast<IMFGetService_ *>(&sink->stream_services_);
+        AddRef();
+        return S_OK;
+    }
     return qi(*piid, out, { &IID_IMFMediaEventGenerator, &IID_IMFStreamSink });
 }
 ULONG WINAPI StreamSink::AddRef() { return sink->stream_addref(); }
@@ -1385,6 +1399,23 @@ HRESULT WINAPI Services::QueryInterface(const GUID &iid, void **out)
 }
 ULONG WINAPI Services::AddRef() { return sink->AddRef(); }
 ULONG WINAPI Services::Release() { return sink->Release(); }
+
+HRESULT WINAPI StreamServices::QueryInterface(const GUID &iid, void **out) { return sink->stream_.QueryInterface(iid, out); }
+ULONG WINAPI StreamServices::AddRef() { return sink->stream_addref(); }
+ULONG WINAPI StreamServices::Release() { return sink->stream_release(); }
+HRESULT WINAPI StreamServices::GetService(const GUID &service, const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
+        sink->grab_ref();
+    }
+    HRESULT hr = sink->services_.GetService(service, iid, out);
+    sink->Release();
+    return hr;
+}
 
 HRESULT WINAPI SinkEventGen::QueryInterface(const GUID &iid, void **out)
 {

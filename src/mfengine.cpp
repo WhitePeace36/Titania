@@ -996,7 +996,7 @@ public:
             /* the scrub's start becomes the playback, unless the session is no longer running or its clock is past
              * the target with the frame still to come (the clip has a gap or no video there) */
             scrubbing = scrub_ && ss_ == SS_RUNNING && !(scrub_started_ && !scrub_done_);
-            if (scrub_ && !scrubbing) { scrub_ = false; scrub_starts_ = 0; restart_at = true; }
+            if (scrub_ && !scrubbing) { pending_starts_ += scrub_starts_; scrub_ = false; scrub_starts_ = 0; restart_at = true; }
             if (scrubbing) {
                 started = scrub_started_;   /* its MESessionStarted came already: playing now */
                 int ss = scrub_starts_;
@@ -1057,6 +1057,12 @@ public:
             else {
                 resume_at_pos_ = false;
                 if (playing_ || !paused_) {
+                    if (scrub_) {
+                        pending_starts_ += scrub_starts_;
+                        scrub_ = false;
+                        scrub_starts_ = 0;
+                        need_vol = true;
+                    }
                     seeking_ = true;
                     pending_starts_++;
                     ss_ = SS_RUNNING;
@@ -1066,6 +1072,7 @@ public:
                     /* paused: run the session just long enough to present the frame at the new position (muted) */
                     emit_seeked = seeking_; seeking_ = false;
                     scrub_ = true;
+                    if (pending_starts_ > 0) { scrub_starts_ += pending_starts_; pending_starts_ = 0; }
                     scrub_starts_++;
                     scrub_target_ = pos; scrub_seq_++;
                     scrub_started_ = scrub_done_ = false;
@@ -1077,8 +1084,10 @@ public:
         if (emit_seeked) { notify(EV_SEEKED); notify(EV_TIMEUPDATE); }
         if (need_vol) {
             apply_volume();
-            tt::ScopedLock l2(lock_);
-            if (session_) { s = session_; s->grab(); }
+            if (!s) {
+                tt::ScopedLock l2(lock_);
+                if (session_) { s = session_; s->grab(); }
+            }
         }
         if (s) {
             s->ptr->Start(&GUID_NULL_, &pv);
@@ -1204,6 +1213,7 @@ public:
                 tt::ScopedLock fl(frame_lock_);
                 if (held_) { publish_locked(held_, held_pts_); held_ = nullptr; }
             }
+            pending_starts_ += scrub_starts_;
             scrub_ = false; scrub_starts_ = 0;
             step = step_; step_ = false;
             resume_at_pos_ = timeout && !scrub_done_;   /* the clock ran on past the target */
