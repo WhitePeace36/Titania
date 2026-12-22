@@ -225,6 +225,17 @@ static bool env_add(const char *name, const char *val)
     __atomic_store_n(&environ, nv, __ATOMIC_RELEASE);
     return true;
 }
+/* Thread-safe host environment setter shared with anticheat.cpp (uses env_add for new names so glibc < 2.40
+ * never frees an old environ array while another thread is in getenv). */
+void tt_unix_env_set(const char *name, const char *val)
+{
+    if (!name || !*name || !val) return;
+    tt::ScopedLock l(tt_unix_env_lock);
+    const char *cur = getenv(name);
+    if (cur && !strcmp(cur, val)) return;
+    if (cur) setenv(name, val, 1);
+    else env_add(name, val);
+}
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
     if (!name) return ST_INVALID_PARAMETER;
@@ -249,18 +260,32 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 }
 static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)
 {
-    if (!attr || !attr->ObjectName || !attr->ObjectName->Buffer || !size) return ST_INVALID_PARAMETER;
-    std::string nt = narrow(attr->ObjectName->Buffer, attr->ObjectName->Length / 2);
-    if (attr->RootDirectory) {                                   /* relative to a directory handle */
+    if (!attr || !size) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(size, sizeof(ULONG), &pst)) return pst;
+    ULONG cap = 0;
+    memcpy(&cap, size, sizeof cap);
+    OBJECT_ATTRIBUTES_ oa = {};
+    if (!tt_probe_read_val(attr, &oa, &pst)) return pst;
+    if (!oa.ObjectName) return ST_INVALID_PARAMETER;
+    UNICODE_STRING us = {};
+    if (!tt_probe_read_val(oa.ObjectName, &us, &pst)) return pst;
+    if (!us.Buffer) return ST_INVALID_PARAMETER;
+    USHORT ulen = us.Length;
+    if (ulen && !tt_probe_read_range(us.Buffer, ulen, &pst)) return pst;
+    std::u16string wbuf(ulen / 2, 0);
+    if (ulen >= 2) memcpy(wbuf.data(), us.Buffer, (size_t)(ulen & ~1u));
+    std::string nt = narrow((const WCHAR *)wbuf.data(), wbuf.size());
+    if (oa.RootDirectory) {                                      /* relative to a directory handle */
         std::u16string dpath;
-        if (tt_nt_dir_path(attr->RootDirectory, dpath)) {
+        if (tt_nt_dir_path(oa.RootDirectory, dpath)) {
             if (nt.empty()) return ST_OBJECT_TYPE_MISMATCH;
             if (nt[0] == '\\') return (NTSTATUS)0xC000003B; /* STATUS_OBJECT_PATH_SYNTAX_BAD */
             std::string dp = narrow((const WCHAR *)dpath.data(), dpath.size());
             nt = (dp == "\\" ? dp : dp + "\\") + nt;
         } else {
             WCHAR dir[1024];
-            DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(attr->RootDirectory, dir, 1024, 0);
+            DWORD n = api<DWORD (WINAPI *)(HANDLE, WCHAR *, DWORD, DWORD)>("kernel32", "GetFinalPathNameByHandleW")(oa.RootDirectory, dir, 1024, 0);
             if (!n || n >= 1024) return ST_INVALID_HANDLE;
             nt = narrow(dir, n) + "\\" + nt;
         }
@@ -268,9 +293,12 @@ static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *at
     std::string out;
     NTSTATUS st = nt_to_unix(nt, disposition, out);
     if (st && st != ST_NO_SUCH_FILE) return st;
-    if (name && *size > out.size()) memcpy(name, out.c_str(), out.size() + 1);
-    else st = ST_BUFFER_TOO_SMALL;
-    *size = (ULONG)out.size() + 1;
+    ULONG need = (ULONG)out.size() + 1;
+    if (name && cap >= need) {
+        if (!tt_probe_write_range(name, need, &pst)) return pst;
+        memcpy(name, out.c_str(), need);
+    } else st = ST_BUFFER_TOO_SMALL;
+    memcpy(size, &need, sizeof need);
     return st;
 }
 static WINAPI NTSTATUS tt_wine_unix_to_nt_file_name(const char *name, WCHAR *buffer, DWORD *size)
@@ -361,8 +389,15 @@ static WINAPI unsigned int tt___wine_dbg_ftrace(char *str, unsigned int size, un
 static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
 {
     if (!dos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::u16string wdos;
+    for (size_t i = 0; i < 32768; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(dos + i, &ch)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
+        if (!ch) break;
+        wdos.push_back((char16_t)ch);
+    }
     WCHAR full[1024];
-    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")(dos, 1024, full, nullptr);
+    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD, WCHAR *, WCHAR **)>("kernel32", "GetFullPathNameW")((const WCHAR *)wdos.c_str(), 1024, full, nullptr);
     if (!n || n >= 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::string out;
     NTSTATUS st = nt_to_unix(narrow(full, n), 3 /* FILE_OPEN_IF */, out);
@@ -374,8 +409,11 @@ static CDECL char *tt_wine_get_unix_file_name(const WCHAR *dos)
 /* a Linux path (relative to the working directory allowed) -> DOS path in HeapAlloc memory */
 static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
 {
-    if (!unix_name || !*unix_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    std::string p = unix_name;
+    if (!unix_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    size_t ulen = 0;
+    if (!tt_safe_cstrnlen(unix_name, 32768, &ulen)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return nullptr; }
+    if (!ulen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    std::string p(unix_name, ulen);
     if (p[0] != '/') { char cwd[4096]; if (!getcwd(cwd, sizeof cwd)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; } p = std::string(cwd) + "/" + p; }
     char *w = tt_unix_to_win(p.c_str());
     if (!w) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
@@ -388,8 +426,33 @@ static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
 
 /* ================================================================== Windows functions Proton's components import */
 
-static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl) { return utf8_to_utf16(d, db, r, s, sl); }
-static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
+static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl)
+{
+    if (!s) return ST_INVALID_PARAMETER_4;
+    if (!r) return ST_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(r, sizeof(ULONG), &pst)) return pst;
+    if (sl && !tt_probe_read_range(s, sl, &pst)) return pst;
+    if (d && db && !tt_probe_write_range(d, db, &pst)) return pst;
+    ULONG out = 0;
+    NTSTATUS st = utf8_to_utf16(d, db, &out, s, sl);
+    memcpy(r, &out, sizeof out);
+    return st;
+}
+static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb)
+{
+    if (!s) return ST_INVALID_PARAMETER_4;
+    if (!r) return ST_INVALID_PARAMETER;
+    if (d && (sb & 1)) return (NTSTATUS)0xC00000F3;
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_range(r, sizeof(ULONG), &pst)) return pst;
+    if (sb && !tt_probe_read_range(s, sb, &pst)) return pst;
+    if (d && dl && !tt_probe_write_range(d, dl, &pst)) return pst;
+    ULONG out = 0;
+    NTSTATUS st = utf16_to_utf8(d, dl, &out, s, sb);
+    memcpy(r, &out, sizeof out);
+    return st;
+}
 static bool is_invalid_token_info_class(int cls)
 {
     if (cls < 1 || cls >= 49) return true;

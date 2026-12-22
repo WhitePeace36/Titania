@@ -2345,30 +2345,37 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi, tt::Ref *pro
     if (!opt.cwd.empty()) posix_spawn_file_actions_addchdir_np(&fa, opt.cwd.c_str());
 
     std::vector<char *> envp;
-    std::vector<std::string> synced;   /* owns the strings added for the EOS bootstrapper */
+    std::vector<std::string> synced;   /* owns the strings synced from the child's Windows environment */
     static const char *const eos_vars[] = { "UPLAY_ARGUMENTS", "UPC_GAME_STARTER_RUNNING" };
-    if (eos_bootstrapper)
-        for (const char *name : eos_vars) {
-            ws key = Wu(name);
-            for (const char16_t *p = opt.envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
-                size_t n = std::char_traits<char16_t>::length(p);
-                if (n <= key.size() || p[key.size()] != u'=') continue;
-                size_t i = 0;
-                auto up = [](char16_t c) { return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c; };   /* names are case-insensitive */
-                for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
-                if (i < key.size()) continue;
-                tt::U8 val((const WCHAR *)(p + key.size() + 1));
-                synced.push_back(std::string(name) + "=" + val.c_str());
-                break;
-            }
+    static const char *const rt_vars[] = { "PROTON_EAC_RUNTIME", "PROTON_BATTLEYE_RUNTIME" };
+    auto sync_win_var = [&](const char *name) {
+        ws key = Wu(name);
+        for (const char16_t *p = opt.envb.c_str(); *p; p += std::char_traits<char16_t>::length(p) + 1) {
+            size_t n = std::char_traits<char16_t>::length(p);
+            if (n <= key.size() || p[key.size()] != u'=') continue;
+            size_t i = 0;
+            auto up = [](char16_t c) { return c >= u'a' && c <= u'z' ? (char16_t)(c - 32) : c; };   /* names are case-insensitive */
+            for (; i < key.size(); i++) if (up(p[i]) != up(key[i])) break;
+            if (i < key.size()) continue;
+            tt::U8 val((const WCHAR *)(p + key.size() + 1));
+            synced.push_back(std::string(name) + "=" + val.c_str());
+            return true;
         }
-    auto is_eos_var = [&](const char *e) {
-        if (!eos_bootstrapper) return false;
-        for (const char *name : eos_vars) { size_t l = strlen(name); if (!strncmp(e, name, l) && e[l] == '=') return true; }
+        return false;
+    };
+    if (eos_bootstrapper)
+        for (const char *name : eos_vars) sync_win_var(name);
+    bool synced_rt[2] = { false, false };
+    for (size_t ri = 0; ri < 2; ri++) synced_rt[ri] = sync_win_var(rt_vars[ri]);
+    auto is_replaced_var = [&](const char *e) {
+        if (eos_bootstrapper)
+            for (const char *name : eos_vars) { size_t l = strlen(name); if (!strncmp(e, name, l) && e[l] == '=') return true; }
+        for (size_t ri = 0; ri < 2; ri++)
+            if (synced_rt[ri]) { size_t l = strlen(rt_vars[ri]); if (!strncmp(e, rt_vars[ri], l) && e[l] == '=') return true; }
         return false;
     };
     for (char **e = environ; *e; e++)
-        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_eos_var(*e)) envp.push_back(*e);
+        if (strncmp(*e, "TITANIA_SPAWN_FD=", 17) && strncmp(*e, "XDG_ACTIVATION_TOKEN=", 21) && !is_replaced_var(*e)) envp.push_back(*e);
     for (std::string &v : synced) envp.push_back(v.data());
     /* the foreground permission (Windows: a process the foreground one starts may take the foreground): an
      * xdg_activation token in its host environment, used by its first window */

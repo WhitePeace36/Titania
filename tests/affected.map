@@ -8416,3 +8416,9 @@ src/misc.cpp                   ^(test_p3_ring0_boundary_1440|files)\b
 src/file.cpp                   ^(test_p3_ring0_boundary_1440|files)\b
 src/process_env.cpp            ^(test_p3_ring0_boundary_1440|files)\b
 tests/test_p3_ring0_boundary_1440.c ^test_p3_ring0_boundary_1440\b
+src/anticheat.cpp              ^(test_p3_eac_battleye_1440|anticheat|test_hunt5_fd_pe_nt)\b
+src/unixlib.cpp                ^(test_p3_eac_battleye_1440|unixcall|anticheat|wave_1326_track1_pass3_audit)\b
+src/proton_ntdll.cpp           ^(test_p3_eac_battleye_1440|proton|anticheat)\b
+tests/test_p3_eac_battleye_1440.c ^test_p3_eac_battleye_1440\b
+tests/p3_ac_bridge_pe.c        ^test_p3_eac_battleye_1440\b
+tests/p3_ac_bridge_unix.c      ^test_p3_eac_battleye_1440\b

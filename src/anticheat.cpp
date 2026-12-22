@@ -59,15 +59,26 @@
 #include <vector>
 
 bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::string &out);   /* version.cpp */
+void tt_unix_env_set(const char *name, const char *val);   /* proton_ntdll.cpp */
 #define TT_ANTICHEAT_DOC "https://github.com/WhitePeace36/Titania/blob/main/docs/ANTICHEAT.md"
 
 namespace {
 
 enum { AC_EAC, AC_BATTLEYE, AC_COUNT };
-const struct runtime_desc { const char *env; const char *appid; const char *what; const char *dirs[2]; const char *probe[2]; } descs[AC_COUNT] = {
-    { "PROTON_EAC_RUNTIME", "1826330", "Proton EasyAntiCheat Runtime", { "/v2/lib32", "/v2/lib64" },
+const struct runtime_desc { const char *env; const char *appid; const char *what; const char *dirs[6]; const char *probe[2]; } descs[AC_COUNT] = {
+    { "PROTON_EAC_RUNTIME", "1826330", "Proton EasyAntiCheat Runtime",
+#ifdef __x86_64__
+      { "/v2/lib64", "/v2/lib32", "/v1/lib64", "/v1/lib32", nullptr, nullptr },
+#else
+      { "/v2/lib32", "/v2/lib64", "/v1/lib32", "/v1/lib64", nullptr, nullptr },
+#endif
       { "easyanticheat_x86.dll", "easyanticheat_x64.dll" } },
-    { "PROTON_BATTLEYE_RUNTIME", "1161040", "Proton BattlEye Runtime", { "/v1/lib/wine", "/v1/lib64/wine" },
+    { "PROTON_BATTLEYE_RUNTIME", "1161040", "Proton BattlEye Runtime",
+#ifdef __x86_64__
+      { "/v1/lib64/wine", "/v1/lib/wine", "/v2/lib64/wine", "/v2/lib/wine", "/lib64/wine", "/lib/wine" },
+#else
+      { "/v1/lib/wine", "/v1/lib64/wine", "/v2/lib/wine", "/v2/lib64/wine", "/lib/wine", "/lib64/wine" },
+#endif
       { "beclient.dll", "beclient_x64.dll" } },
 };
 const char *const arch_windows = TT_64 ? "x86_64-windows" : "i386-windows";
@@ -110,9 +121,11 @@ bool pe_for_this_arch(const std::string &path)
  * (<dir>/<arch>-windows/<file>, <dir>/<file>) */
 bool bridge_in(const std::string &root, int kind, const std::string &file, std::string &out)
 {
-    for (const char *d : descs[kind].dirs)
+    for (const char *d : descs[kind].dirs) {
+        if (!d) continue;
         for (const std::string &dir : { root + d + "/" + arch_windows, root + d })
             if (find_ci(dir, file, out) && pe_for_this_arch(out)) return true;
+    }
     return false;
 }
 /* a runtime directory is one that holds a bridge for this architecture */
@@ -328,7 +341,8 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
         std::string dir = found, so;
         size_t sl = dir.find_last_of('/');
         dir = sl == std::string::npos ? "." : dir.substr(0, sl);
-        if (!find_ci(dir, std::string(!strcmp(lname, "easyanticheat") ? "easyanticheat_x64" : lname) + ".so", so)) return false;
+        const char *so_stem = !strcmp(lname, "easyanticheat") ? (TT_64 ? "easyanticheat_x64" : "easyanticheat_x86") : lname;
+        if (!find_ci(dir, std::string(so_stem) + ".so", so)) return false;
         if (eac_launcher_process()) return false;
     }
     int kind = eac ? AC_EAC : AC_BATTLEYE;
@@ -340,19 +354,15 @@ bool tt_anticheat_bridge(const char *lname, const char *found, char *out, size_t
              "its directory in the runtime's environment variable\n", descs[kind].what, descs[kind].appid);
         return false;
     }
-    if (!bridge_in(root, kind, std::string(lname) + ".dll", bridge)) return false;
+    if (!bridge_in(root, kind, std::string(lname) + ".dll", bridge)) {
+        if (!eac || strcmp(lname, "easyanticheat") || !bridge_in(root, kind, descs[kind].probe[TT_64 ? 1 : 0], bridge))
+            return false;
+    }
     if (bridge.size() >= n) return false;
     memcpy(out, bridge.c_str(), bridge.size() + 1);
     /* the runtime under the name Steam's Proton gives it in the Linux environment: the BattlEye bridge's Linux half
      * reads PROTON_BATTLEYE_RUNTIME to find BattlEye's client library, and child processes skip the search */
-    {   /* serialised with Titania's other Linux-environment writers (__wine_set_unix_env); native readers rely on
-         * glibc >= 2.40, whose getenv tolerates a concurrent setenv (the array is never freed) (re-check N5) */
-        extern pthread_mutex_t tt_unix_env_lock;
-        pthread_mutex_lock(&tt_unix_env_lock);
-        const char *cur = getenv(descs[kind].env);
-        if (!cur || root != cur) setenv(descs[kind].env, root.c_str(), 1);
-        pthread_mutex_unlock(&tt_unix_env_lock);
-    }
+    tt_unix_env_set(descs[kind].env, root.c_str());
     tt_log("anticheat: %s.dll is served by the %s (%s)\n", lname, descs[kind].what, bridge.c_str());
     anticheat_notice(eac ? "Easy Anti-Cheat" : "BattlEye");
     return true;
@@ -403,8 +413,14 @@ int tt_anticheat_launcher(const char *unix_exe)
     if (eac_dir && name == "Easy Anti-Cheat Bootstrapper (EOS)") return 2;
     if (eac_dir && name == "EasyAntiCheat Launcher") return 1;
     if (be_dir && name == "BattlEye Launcher") {
-        tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
-        return runtime_root(AC_BATTLEYE).empty() ? 0 : 3;
+        std::string root;
+        {
+            tt::ScopedLock l(tt_loader_lock);   /* the runtime cache is the loader's */
+            root = runtime_root(AC_BATTLEYE);
+        }
+        if (root.empty()) return 0;
+        tt_unix_env_set(descs[AC_BATTLEYE].env, root.c_str());
+        return 3;
     }
     return 0;
 }
@@ -565,14 +581,15 @@ struct be_procinfo { HANDLE process, thread; DWORD pid, tid; };
 typedef BOOL (WINAPI *create_process_t)(const WCHAR *, WCHAR *, void *, void *, BOOL, DWORD, void *, const WCHAR *, be_startup *, be_procinfo *);
 void be_status(unsigned char code) { if (write(1, &code, 1) < 0) { /* nobody listens */ } }
 std::u16string widen(const std::string &s) { tt::U16 w(s.c_str()); return std::u16string((const char16_t *)w.c_str()); }
-/* a value of BELauncher.ini: "Key=value" at the start of a line */
+/* a value of BELauncher.ini: "Key=value" at the start of a line (case-insensitive, skips UTF-8 BOM) */
 bool ini_value(const std::string &text, const char *key, std::string &out)
 {
     size_t kl = strlen(key);
-    for (size_t a = 0; a < text.size();) {
+    size_t a = (text.size() >= 3 && (unsigned char)text[0] == 0xEF && (unsigned char)text[1] == 0xBB && (unsigned char)text[2] == 0xBF) ? 3 : 0;
+    for (; a < text.size();) {
         size_t e = text.find('\n', a);
         if (e == std::string::npos) e = text.size();
-        if (!text.compare(a, kl, key)) {
+        if (e - a >= kl && !strncasecmp(text.c_str() + a, key, kl)) {
             out = text.substr(a + kl, e - a - kl);
             while (!out.empty() && (out.back() == '\r' || out.back() == '\n')) out.pop_back();
             return true;
@@ -590,7 +607,7 @@ int tt_belauncher_main(void)
     be_status(0x3);                                             /* starting */
     std::string orig, dir, text;
     if (char *v = tt_env_get("PROTON_ORIG_LAUNCHER_NAME")) { orig = v; free(v); }
-    size_t sl = orig.find_last_of('\\');
+    size_t sl = orig.find_last_of("\\/");
     if (sl != std::string::npos) dir = orig.substr(0, sl + 1);
     /* BattlEye\BELauncher.ini next to the original launcher, else in the current directory */
     bool have = false;
@@ -607,7 +624,7 @@ int tt_belauncher_main(void)
     /* the launcher's arguments: "1 ..." installs and "4 ..." uninstalls the BattlEye service (nothing to do
      * here), "-exe NAME" names the game */
     for (int i = 1; i < tt_argc; i++) {
-        if (i == 1 && tt_argv[i][0] >= '0' && tt_argv[i][0] <= '9' && (atoi(tt_argv[i]) == 4 || atoi(tt_argv[i]) == 1)) return 0;
+        if (i == 1 && (!strcmp(tt_argv[i], "1") || !strcmp(tt_argv[i], "4"))) return 0;
         if (!strcmp(tt_argv[i], "-exe") && i + 1 < tt_argc) { game = tt_argv[i + 1]; break; }
     }
     if (game.empty()) game = has64 && !exe64.empty() ? exe64 : has32 ? exe32 : "";
@@ -646,7 +663,7 @@ int tt_belauncher_main(void)
         DWORD err = last_error();
         tt::U8 c((const WCHAR *)cmd.c_str());
         tt_log("belauncher: cannot start %s: error %u\n", c.c_str(), (unsigned)err);
-        if (orig_process) terminate(orig_process, err);
+        if (orig_process) { terminate(orig_process, err); close_handle(orig_process); }
         be_status(0xA);                                         /* launch failed */
         return (int)err;
     }

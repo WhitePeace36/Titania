@@ -5906,9 +5906,16 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 m->wine_names = 1;   /* staged into system32/SysWOW64: still Proton's/Titania's bridge */
         }
         if (m && stands_for) {
-            /* the module is the game's DLL to the program (GetModuleFileName: the bridge finds the game's Linux
-             * library next to that name); its file, and with it its Linux half, is the runtime's */
+            /* the module is the game's DLL to the program (GetModuleFileName / GetModuleHandle: the bridge finds the
+             * game's Linux library next to that name); its file, and with it its Linux half, is the runtime's */
             if (char *wp = tt_unix_to_win(stands_for)) { tt_heap_free(m->win_path); m->win_path = tt_ldr_dup_win_path(wp); free(wp); }
+            const char *sb = strrchr(stands_for, '/');
+            sb = sb ? sb + 1 : stands_for;
+            if (*sb) {
+                size_t i = 0;
+                for (; sb[i] && i + 1 < sizeof m->name; i++) m->name[i] = (char)tolower((unsigned char)sb[i]);
+                m->name[i] = 0;
+            }
             m->wine_names = 1;   /* a Proton runtime's module: GetProcAddress resolves the wine_* names for it (loader_api.cpp) */
         }
         bool had_stands_for = stands_for != nullptr;

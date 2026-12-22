@@ -29,6 +29,7 @@
  */
 #include "titania.h"
 #include "module_lookup.h"
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <elf.h>
@@ -56,6 +57,21 @@ typedef NTSTATUS (*unixlib_entry_t)(void *args);   /* Linux ABI */
 struct unixlib { std::string path; void *so; const unixlib_entry_t *funcs; };
 pthread_mutex_t libs_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<unixlib> libs;
+/* Lock-free fast set of loaded unixlib tables (appended under libs_lock; unixlibs never unload). */
+constexpr size_t VALID_TABLES_CAP = 64;
+const unixlib_entry_t *valid_tables[VALID_TABLES_CAP];
+size_t valid_tables_n;
+
+bool is_valid_unixlib_table(const unixlib_entry_t *t)
+{
+    size_t n = __atomic_load_n(&valid_tables_n, __ATOMIC_ACQUIRE);
+    size_t lim = n < VALID_TABLES_CAP ? n : VALID_TABLES_CAP;
+    for (size_t i = 0; i < lim; i++) if (valid_tables[i] == t) return true;
+    if (n <= VALID_TABLES_CAP) return false;
+    tt::ScopedLock l(libs_lock);
+    for (const auto &lib : libs) if (lib.funcs == t) return true;
+    return false;
+}
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -145,11 +161,25 @@ const unixlib_entry_t *load_lib(const std::string &path)
     auto funcs = (const unixlib_entry_t *)dlsym(so, "__wine_unix_call_funcs");
     if (!funcs) { tt_log("unixlib: %s has no __wine_unix_call_funcs\n", path.c_str()); dlclose(so); return nullptr; }
     libs.push_back({ path, so, funcs });
+    size_t idx = __atomic_load_n(&valid_tables_n, __ATOMIC_RELAXED);
+    if (idx < VALID_TABLES_CAP) valid_tables[idx] = funcs;
+    __atomic_store_n(&valid_tables_n, idx + 1, __ATOMIC_RELEASE);
     TT_TRACE("unixlib: loaded %s\n", path.c_str());
     return funcs;
 }
 
 std::string lower(std::string s) { for (auto &c : s) c = (char)tolower((unsigned char)c); return s; }
+
+bool find_file_ci(const std::string &dir, const std::string &name, std::string &out)
+{
+    DIR *d = opendir(dir.c_str());
+    if (!d) return false;
+    bool hit = false;
+    while (dirent *e = readdir(d))
+        if (!strcasecmp(e->d_name, name.c_str())) { out = dir + "/" + e->d_name; hit = true; break; }
+    closedir(d);
+    return hit && exists(out);
+}
 
 const unixlib_entry_t *lib_for_module(const void *base)
 {
@@ -166,7 +196,11 @@ const unixlib_entry_t *lib_for_module(const void *base)
     std::vector<std::string> cands;
     size_t w = dir.rfind("-windows");
     if (w != std::string::npos) cands.push_back(dir.substr(0, w) + "-unix/" + so);
-    if (tt_anticheat_is_bridge(p.c_str())) cands.push_back(dir + "/" + so);   /* an anti-cheat runtime's bridge: beside the DLL */
+    if (tt_anticheat_is_bridge(p.c_str())) {   /* an anti-cheat runtime's bridge: beside the DLL (any case) */
+        cands.push_back(dir + "/" + so);
+        std::string ci;
+        if (find_file_ci(dir, so, ci) && ci != dir + "/" + so) cands.push_back(ci);
+    }
     for (auto &d : unix_dirs()) cands.push_back(d + "/" + so);
     for (auto &c : cands) if (exists(c)) return load_lib(c);
     return nullptr;
@@ -182,7 +216,7 @@ __thread ucall_frame ucall_items[UCALL_MAX];
 __thread size_t ucall_n;
 
 /* ---- KeUserModeCallback / NtCallbackReturn ---- */
-struct cb_frame { jmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
+struct cb_frame { sigjmp_buf jb; NTSTATUS status; void *ret; ULONG ret_len; cb_frame *prev; };
 __thread cb_frame *cb_top;
 __thread void *cb_buf;
 __thread size_t cb_buf_size;
@@ -217,9 +251,17 @@ static inline void ucall_pop(uintptr_t sp)
 static NTSTATUS WINAPI unix_call_dispatcher(UINT64 handle, unsigned int code, void *args)
 {
     if (!handle) return ST_DLL_NOT_FOUND;
+    if (handle != (UINT64)(ULONG_PTR)handle) return ST_INVALID_PARAMETER;
+    const unixlib_entry_t *table = (const unixlib_entry_t *)(ULONG_PTR)handle;
+    if (!is_valid_unixlib_table(table)) return ST_INVALID_PARAMETER;
+    if ((size_t)code > (UINTPTR_MAX - (uintptr_t)table) / sizeof(unixlib_entry_t)) return ST_INVALID_PARAMETER;
+    unixlib_entry_t fn = nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&table[code], &fn, &pst)) return pst;
+    if (!fn) return ST_NOT_IMPLEMENTED;
     uintptr_t sp = (uintptr_t)&handle;
     ucall_push(sp, tt_unix_call_depth + 1);
-    NTSTATUS st = ((const unixlib_entry_t *)(ULONG_PTR)handle)[code](args);
+    NTSTATUS st = fn(args);
     ucall_pop(sp);
     return st;
 }
@@ -243,39 +285,53 @@ extern "C" void tt_unix_call_unwind(uintptr_t sp, bool (*left)(uintptr_t, uintpt
 /* ntdll.cpp: NtQueryVirtualMemory's Wine classes (1000-1004) */
 NTSTATUS tt_unixlib_query(int cls, const void *addr, void *buf, SIZE_T len, SIZE_T *ret)
 {
-    tt::ScopedLock l(libs_lock);
+    /* Probe all guest pointers BEFORE acquiring libs_lock (a guest fault under ScopedLock is fatal). */
+    NTSTATUS pst = 0;
     switch (cls) {
     case 1000: {                                                   /* MemoryWineLoadUnixLib: addr is the module */
         if (!buf || len < sizeof(UINT64)) return ST_INFO_LENGTH_MISMATCH;
+        tt::ScopedLock l(libs_lock);
         const unixlib_entry_t *f = lib_for_module(addr);
         if (!f) return ST_DLL_NOT_FOUND;
-        *(UINT64 *)buf = (UINT64)(ULONG_PTR)f;
-        if (ret) *ret = sizeof(UINT64);
+        UINT64 h = (UINT64)(ULONG_PTR)f;
+        memcpy(buf, &h, sizeof h);
+        if (ret) { SIZE_T r = sizeof(UINT64); memcpy(ret, &r, sizeof r); }
         return ST_SUCCESS;
     }
     case 1002: {                                                   /* MemoryWineLoadUnixLibByName: addr is a UNICODE_STRING */
-        const UNICODE_STRING *name = (const UNICODE_STRING *)addr;
-        if (!name || !name->Buffer || !buf || (len != sizeof(UINT64) && len != 2 * sizeof(UINT64))) return ST_INVALID_PARAMETER;
+        if (!addr || !buf || (len != sizeof(UINT64) && len != 2 * sizeof(UINT64))) return ST_INVALID_PARAMETER;
+        UNICODE_STRING us = {};
+        if (!tt_probe_read_val((const UNICODE_STRING *)addr, &us, &pst)) return pst;
+        if (!us.Buffer || !us.Length || (us.Length & 1)) return ST_INVALID_PARAMETER;
+        USHORT ulen = us.Length;
+        if (!tt_probe_read_range(us.Buffer, ulen, &pst)) return pst;
+        std::vector<WCHAR> wbuf(ulen / 2);
+        memcpy(wbuf.data(), us.Buffer, ulen);
         std::string n;
-        for (USHORT i = 0; i < name->Length / 2; i++) n += (char)(name->Buffer[i] < 0x80 ? name->Buffer[i] : '_');
-        if (n.find('/') != std::string::npos || n.find('\\') != std::string::npos) return ST_INVALID_PARAMETER;
+        n.reserve(wbuf.size() + 3);
+        for (WCHAR ch : wbuf) n += (char)(ch < 0x80 ? ch : '_');
+        if (n.empty() || n == "." || n == ".." || n.find('/') != std::string::npos || n.find('\\') != std::string::npos)
+            return ST_INVALID_PARAMETER;
         if (n.size() < 3 || n.compare(n.size() - 3, 3, ".so")) n += ".so";
+        tt::ScopedLock l(libs_lock);
         for (auto &d : unix_dirs()) {
             std::string p = d + "/" + n;
             if (!exists(p)) continue;
             const unixlib_entry_t *f = load_lib(p);
             if (!f) return ST_DLL_NOT_FOUND;
-            UINT64 *out = (UINT64 *)buf;
-            for (auto &lib : libs) if (lib.funcs == f) out[0] = (UINT64)(ULONG_PTR)lib.so;
-            if (len == 2 * sizeof(UINT64)) out[1] = (UINT64)(ULONG_PTR)f;
-            if (ret) *ret = len;
+            UINT64 out[2] = { 0, (UINT64)(ULONG_PTR)f };
+            for (auto &lib : libs) if (lib.funcs == f) { out[0] = (UINT64)(ULONG_PTR)lib.so; break; }
+            memcpy(buf, out, len);
+            if (ret) memcpy(ret, &len, sizeof len);
             return ST_SUCCESS;
         }
         return ST_DLL_NOT_FOUND;
     }
     case 1004: {                                                   /* MemoryWineUnloadUnixLib: addr points at the module id */
         if (!addr) return ST_INVALID_PARAMETER;
-        UINT64 id = *(const UINT64 *)addr;
+        UINT64 id = 0;
+        if (!tt_probe_read_val((const UINT64 *)addr, &id, &pst)) return pst;
+        tt::ScopedLock l(libs_lock);
         for (auto &lib : libs) if ((UINT64)(ULONG_PTR)lib.so == id) return ST_SUCCESS;   /* stays mapped: tables may still be referenced */
         return ST_INVALID_PARAMETER;
     }
@@ -352,8 +408,15 @@ HOST NTSTATUS ntdll_get_unix_file_name(const WCHAR *nt, char **unix_name, UINT d
 {
     if (!nt || !unix_name) return ST_INVALID_PARAMETER;
     *unix_name = nullptr;
+    std::u16string wnt;
+    for (size_t i = 0; i < 32768; i++) {
+        uint16_t ch = 0;
+        if (!tt_peek_u16(nt + i, &ch)) return (NTSTATUS)0xC0000005;
+        if (!ch) break;
+        wnt.push_back((char16_t)ch);
+    }
     std::string out;
-    NTSTATUS st = tt_nt_to_unix_path(nt, disposition, out);
+    NTSTATUS st = tt_nt_to_unix_path((const WCHAR *)wnt.c_str(), disposition, out);
     if (st && st != (NTSTATUS)0xC000000F /* STATUS_NO_SUCH_FILE */) return st;
     *unix_name = strdup(out.c_str());
     return *unix_name ? st : ST_NO_MEMORY;
@@ -523,6 +586,12 @@ HOST int __wine_dbg_header(int cls, wine_debug_channel *ch, const char *function
     return __wine_dbg_output(buf) ? n : 0;
 }
 
+static __attribute__((noinline)) void kcb_invoke(cb_frame *f, void *fn, const void *args, ULONG len, void *seh)
+{
+    if (!sigsetjmp(f->jb, 0)) f->status = ((NTSTATUS (WINAPI *)(void *, ULONG))fn)((void *)args, len);   /* plain return: no result buffer */
+    else *(void **)tt_teb() = seh;   /* NtCallbackReturn from inside a __try: its frames are gone with the stack (review 88 L6) */
+}
+
 /* a call into PE code through the process's kernel callback table */
 HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **ret, ULONG *ret_len)
 {
@@ -533,6 +602,7 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     if (!table) return ST_NOT_IMPLEMENTED;
     if (table == __atomic_load_n(&tt_u32_kcb_table, __ATOMIC_ACQUIRE) && id >= TT_U32_KCB_COUNT)
         return ST_NOT_IMPLEMENTED;
+    if ((size_t)id > (UINTPTR_MAX - (uintptr_t)table) / sizeof(void *)) return ST_NOT_IMPLEMENTED;
     void *fn = nullptr;
     NTSTATUS pst = 0;
     if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return ST_NOT_IMPLEMENTED;
@@ -542,8 +612,10 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
     uintptr_t ucall_slot[3];
     tt_unix_call_pause(ucall_slot, (uintptr_t)ucall_slot);
-    if (!setjmp(f.jb)) f.status = ((NTSTATUS (WINAPI *)(void *, ULONG))fn)((void *)args, len);   /* plain return: no result buffer */
-    else *(void **)tt_teb() = seh;   /* NtCallbackReturn from inside a __try: its frames are gone with the stack (review 88 L6) */
+    {
+        tt::AppCall app_call;
+        kcb_invoke(&f, fn, args, len, seh);
+    }
     tt_unix_call_unpause(ucall_slot);
     cb_top = f.prev;
     if (ret) *ret = f.ret;
