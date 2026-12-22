@@ -8705,3 +8705,8 @@ src/gdiplus.cpp                ^test_perf_storm_assets_text_1440\b
 src/gdiplus_draw.cpp           ^test_perf_storm_assets_text_1440\b
 src/gdiplus_text.cpp           ^test_perf_storm_assets_text_1440\b
 tests/test_perf_storm_assets_text_1440.c ^test_perf_storm_assets_text_1440\b
+src/wayland.cpp                ^test_aion2_hotplug_clamp_1440\b
+src/wlhints.cpp                ^test_aion2_hotplug_clamp_1440\b
+src/user32_input.cpp           ^test_aion2_hotplug_clamp_1440\b
+src/dwrite.cpp                 ^test_aion2_hotplug_clamp_1440\b
+tests/test_aion2_hotplug_clamp_1440.c ^test_aion2_hotplug_clamp_1440\b

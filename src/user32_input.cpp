@@ -1032,7 +1032,11 @@ WINAPI BOOL tt_user32::tt_SetCursorPos(int x, int y)
     pthread_mutex_lock(&input_state_lock);
     if (have_shm_clip) { clip_active = shm_ca; if (shm_ca) clip_rect = shm_cr; }
     old = cursor_pos_get();
-    vcur_x = std::clamp((LONG)x, v.left, v.right - 1); vcur_y = std::clamp((LONG)y, v.top, v.bottom - 1);
+    if (v.right > v.left && v.bottom > v.top) {   /* an empty desktop (hotplug) has no bounds: std::clamp would abort */
+        x = std::clamp((LONG)x, v.left, v.right - 1);
+        y = std::clamp((LONG)y, v.top, v.bottom - 1);
+    }
+    vcur_x = x; vcur_y = y;
     clamp_clip();
     cur.x = (LONG)vcur_x; cur.y = (LONG)vcur_y;
     cursor_pos_store(cur.x, cur.y);

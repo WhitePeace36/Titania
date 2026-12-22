@@ -1715,7 +1715,7 @@ HRESULT make_face(IDWriteFontFile *file, const std::string &unix_path, UINT32 in
         if (a.tag == DWRITE_FONT_AXIS_TAG_SLANT_ && (sims & 2)) val = -20.0f;
         for (UINT32 i = 0; req_axes && i < req_axis_count; i++) {
             if (req_axes[i].axisTag == a.tag && isfinite(req_axes[i].value))
-                val = (a.attrs & DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_) ? std::clamp(req_axes[i].value, a.min_val, a.max_val) : val;
+                val = (a.attrs & DWRITE_FONT_AXIS_ATTRIBUTES_VARIABLE_) ? std::clamp(req_axes[i].value, a.min_val, std::max(a.min_val, a.max_val)) : val;   /* a Type 1 MM axis may run downwards */
         }
         f->axis_values.push_back({ a.tag, val });
     }

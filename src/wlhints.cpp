@@ -259,4 +259,13 @@ static WINAPI int tt_TitaniaWlTestHints(HWND h, int what)
     return -1;
 }
 
-TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps), TT_X(TitaniaWlTestHints))
+/* monitor hotplug without a compositor (ops: tt_wl_test_hotplug); 6: a tray click's cursor position at x, y. 0 without hooks */
+extern uint32_t tt_wl_test_hotplug(int op, int w, int h);
+static WINAPI DWORD tt_TitaniaWlTestHotplug(int op, int x, int y)
+{
+    if (!hooks_on()) return 0;
+    if (op == 6) { tt_user_set_cursor_pos_hint(x, y); return 1; }
+    return tt_wl_test_hotplug(op, x, y);
+}
+
+TT_EXPORTS("user32", user32_wlhints, TT_X(TitaniaWlTestHotplug), TT_X(TitaniaWlTestFakePointer), TT_X(TitaniaWlTestWarps), TT_X(TitaniaWlTestHints))

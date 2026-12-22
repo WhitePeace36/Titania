@@ -16,6 +16,7 @@
  */
 #include "wayland_internal.h"
 #include "util/rwlock.h"
+#include <sys/socket.h>
 struct tt_wl_state tt_wl::wl;
 __attribute__((constructor)) static void wl_lock_region(void) { tt_mutex_region(&wl.lock); }
 void tt_wl_lock(void) { pthread_mutex_lock(&wl.lock); }
@@ -74,6 +75,9 @@ static void update_monitor_geom(wl_monitor *m)
             m->logical_w = (nw + s - 1) / s;
             m->logical_h = (nh + s - 1) / s;
         }
+    } else if (m->has_xdg_size) {   /* no mode yet: the real logical size replaces add_output's placeholder */
+        m->native_w = m->logical_w;
+        m->native_h = m->logical_h;
     }
     if (m->has_xdg_size && m->native_w > 0 && m->logical_w > 0) {
         m->scale = (double)m->native_w / (double)m->logical_w;
@@ -149,7 +153,7 @@ static void xo_size(void *d, struct zxdg_output_v1 *x, int32_t w, int32_t h)
     }
     tt_wl_unlock();
 }
-static void xo_done(void *d, struct zxdg_output_v1 *x) {}
+static void xo_done(void *d, struct zxdg_output_v1 *x) { tt_user_on_monitors_changed(); }   /* xdg-output < v3: the logical size may come after wl_output.done */
 static void xo_name(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static void xo_desc(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_size, xo_done, xo_name, xo_desc };
@@ -384,8 +388,16 @@ static void add_output(struct wl_output *o, uint32_t name)
     if (wl.nmonitors >= 16 || slot == 16) { output_release(o); return; }   /* (bug: the bound output leaked) */
     mon_pool_used[slot] = true;
     wl_monitor *m = &mon_pool[slot];
-    { tt::ScopedWrLock lk(mon_lock); *m = wl_monitor{}; }
-    m->output = o; m->scale = 1.0;
+    {
+        /* the headless geometry until the mode event: a reader (also one that still holds the slot's old pointer)
+         * never sees a 0x0 monitor */
+        wl_monitor s{};
+        s.logical_w = s.native_w = 1920; s.logical_h = s.native_h = 1080;
+        s.refresh_mhz = 60000; s.scale = 1.0;
+        tt::ScopedWrLock lk(mon_lock);
+        *m = s;
+    }
+    m->output = o;
     for (bool used = true; used;) {
         m->id = next_monitor_id++ & 0xFFF;
         used = false;
@@ -1110,6 +1122,44 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t name)
 
 
 static const struct wl_registry_listener registry_listener = { reg_global, reg_remove };
+
+/* test hook, headless only: output hotplug through the real add_output/reg_remove, on a connection nobody answers.
+ * op 0 removes every output, 1 adds one (no event sent yet), 2 its mode event w x h, 3 wl_output.done, 4 xdg_output's
+ * logical size w x h (0: none) and done, 5 empties the first output's geometry. Returns the topology id, 0 when it cannot */
+uint32_t tt_wl_test_hotplug(int op, int w, int h)
+{
+    static struct wl_registry *reg;
+    static uint32_t next_name = 1000;
+    if (tt_wl_available()) return 0;
+    if (!reg) {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv)) return 0;
+        struct wl_display *dpy = wl_display_connect_to_fd(sv[0]);   /* sv[1] stays open: the requests go nowhere */
+        if (!dpy) { close(sv[0]); close(sv[1]); return 0; }
+        reg = wl_display_get_registry(dpy);
+    }
+    struct wl_output *o = wl.nmonitors ? (struct wl_output *)wl.monitors[0]->output : NULL;
+    switch (op) {
+    case 0: while (wl.nmonitors) reg_remove(NULL, NULL, wl.output_names[0]); break;
+    case 1:
+        tt_wl_lock();
+        add_output((struct wl_output *)wl_registry_bind(reg, next_name, &wl_output_interface, 4), next_name);
+        next_name++;
+        tt_wl_unlock();
+        break;
+    case 2: out_mode(NULL, o, WL_OUTPUT_MODE_CURRENT, w, h, 144000); break;
+    case 3: out_done(NULL, o); break;
+    case 4: if (wl.nmonitors) xo_size(wl.monitors[0], NULL, w, h); xo_done(NULL, NULL); break;
+    case 5: {
+        tt::ScopedWrLock lk(mon_lock);
+        if (!wl.nmonitors) return 0;
+        wl.monitors[0]->native_w = wl.monitors[0]->native_h = wl.monitors[0]->logical_w = wl.monitors[0]->logical_h = 0;
+        break;
+    }
+    default: return 0;
+    }
+    return tt_user_monitor_topology();
+}
 
 /* ------------------------------------------------------------------ event thread */
 
