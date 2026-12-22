@@ -4009,7 +4009,13 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
                                              * CreateProcess (and while it waited suspended) the child had no PEB */
                 extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
                 uint64_t peb = tt_spawn_peb(h, pid);
-                o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)(peb ? peb : tt_process_peb(pid));
+                if (!peb) peb = tt_process_peb(pid);
+#if TT_64
+                /* Win11 WoW64 layout: ProcessBasicInformation returns PEB64 (PEB32 - 0x1000), while ProcessWow64Information returns PEB32. */
+                extern int tt_process_is_32bit(HANDLE h);
+                if (peb >= 0x1000u && tt_process_is_32bit(h) > 0) peb -= 0x1000u;
+#endif
+                o.UniqueProcessId = pid; o.InheritedFromUniqueProcessId = ppid; o.PebBaseAddress = (void *)(uintptr_t)peb;
             }
         }
         if (len == (TT_64 ? 64u : 32u)) {

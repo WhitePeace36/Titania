@@ -5874,6 +5874,9 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     if (!out_teb.empty()) {
         void *teb = nullptr;
         if (tt::Ref tr = tt::handle(pi.hThread, TT_OBJ_THREAD)) teb = tt_rthread_teb(tr.get());
+#if TT_64
+        if (sii.Machine == 0x014Cu && (uintptr_t)teb >= 0x2000u) teb = (uint8_t *)teb - 0x2000u;
+#endif
         for (const out_slot &s : out_teb) {
             memcpy(s.ptr, &teb, sizeof teb);
             if (s.ret) { SIZE_T sz = sizeof teb; memcpy(s.ret, &sz, sizeof sz); }
@@ -5885,8 +5888,12 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     ci.Size = sizeof(PS_CREATE_INFO_);
     ci.State = PsCreateSuccess;
     ci.SuccessState.CurrentParameterFlags = pp.Flags;
-    ci.SuccessState.PebAddressNative = peb;
-    if (sii.Machine == 0x014Cu && peb <= 0xFFFFFFFFull) ci.SuccessState.PebAddressWow64 = (ULONG)peb;
+    if (sii.Machine == 0x014Cu && peb <= 0xFFFFFFFFull) {
+        ci.SuccessState.PebAddressWow64 = (ULONG)peb;
+        ci.SuccessState.PebAddressNative = peb >= 0x1000u ? peb - 0x1000u : peb;
+    } else {
+        ci.SuccessState.PebAddressNative = peb;
+    }
     memcpy(CreateInfo, &ci, sizeof ci);
 
     memcpy(ProcessHandle, &pi.hProcess, sizeof(HANDLE));

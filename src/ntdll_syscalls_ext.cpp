@@ -3016,7 +3016,8 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
     o.ExitStatus = b32.ExitStatus; o.AffinityMask = b32.Affinity; o.BasePriority = b32.BasePriority;
     o.UniqueProcessId = b32.Pid; o.InheritedFromUniqueProcessId = b32.PPid;
     extern int tt_process_is_32bit(HANDLE h);
-    if (tt_process_is_32bit(h) == 0) {   /* a 64-bit process: its PEB as NtQueryInformationProcess finds it (ntdll.cpp) */
+    int is32 = tt_process_is_32bit(h);
+    if (is32 == 0) {   /* a 64-bit process: its PEB as NtQueryInformationProcess finds it (ntdll.cpp) */
         extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
         uint64_t peb = tt_spawn_peb(h, b32.Pid);
         o.PebBaseAddress = peb ? peb : tt_process_peb(b32.Pid);
@@ -3031,6 +3032,11 @@ static WINAPI NTSTATUS tt_NtWow64QueryInformationProcess64(HANDLE h, ULONG cls, 
             }
             o.PebBaseAddress = peb64 ? peb64 : (uint64_t)(uintptr_t)tt_peb64_shadow;
         }
+    } else if (is32 > 0) {
+        extern uint64_t tt_process_peb(DWORD pid); extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+        uint64_t peb = tt_spawn_peb(h, b32.Pid);
+        if (!peb) peb = tt_process_peb(b32.Pid);
+        if (peb >= 0x1000u) o.PebBaseAddress = peb - 0x1000u;   /* WoW64 PEB64 at PEB32 - 0x1000 */
     }
     memcpy(buf, &o, sizeof o);
     return ST_OK;

@@ -8101,3 +8101,8 @@ src/user32_misc.cpp            ^test_wave_bh_u32_sibs_1439\b
 src/user32_pointer.cpp         ^test_wave_bh_u32_sibs_1439\b
 src/user32_window.cpp          ^test_wave_bh_u32_sibs_1439\b
 tests/test_wave_bh_u32_sibs_1439.c ^test_wave_bh_u32_sibs_1439\b
+src/ntdll.cpp                  ^(wave_bj_wow64_sxs_1439|wave_ap_wow64_dbg_1439)\b
+src/ntdll_syscalls_ext.cpp     ^wave_bj_wow64_sxs_1439\b
+src/spawn.cpp                  ^(wave_bj_wow64_sxs_1439|wave_ay_auth_proc_1439)\b
+src/actctx.cpp                 ^(wave_bj_wow64_sxs_1439|sxs)\b
+tests/test_wave_bj_wow64_sxs_1439.c ^wave_bj_wow64_sxs_1439\b
