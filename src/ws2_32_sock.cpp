@@ -97,6 +97,12 @@ WINAPI SOCKET tt_ws2::tt_socket(int af, int type, int proto) { return tt_WSASock
 static uint32_t emu_key(int level, int opt);
 static int emu_get(tt_sock *s, int level, int opt);
 
+/* a small array of srefs: on the stack up to 32 */
+struct sref_array {
+    sref small[32]; std::unique_ptr<sref[]> big; sref *p;
+    explicit sref_array(size_t n) : p(small) { if (n > 32) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
+};
+
 /* Windows TCP/IPv4/IPv6 bind & listen sharing table: implements exact Win11 SO_REUSEADDR,
  * SO_EXCLUSIVEADDRUSE, wildcard+specific simultaneous bind/listen, and FIFO standby listener
  * handoff when multiple SO_REUSEADDR sockets listen on the same exact IP:port. */
@@ -712,14 +718,23 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                 }
             }
             if (!peers.empty()) {
-                struct saved_peer { int fd, ra, rp; bool has_ra, has_rp; };
-                std::vector<saved_peer> saved;
-                saved.reserve(peers.size());
-                int one = 1;
-                tt::ScopedLock retry_lk(bind_reuse_retry_m);
-                for (auto &po : peers) {
-                    int pfd = __atomic_load_n(&po->u.file.fd, __ATOMIC_ACQUIRE);
-                    if (pfd >= 0) {
+                sref_array peer_refs(peers.size());
+                size_t npinned = 0;
+                for (size_t i = 0; i < peers.size(); i++) {
+                    if (!peers[i]->u.file.sock) continue;
+                    peer_refs.p[i].o = std::move(peers[i]);
+                    peer_refs.p[i].s = peer_refs.p[i].o->u.file.sock;
+                    if (peer_refs.p[i].hold()) npinned++;
+                }
+                if (npinned) {
+                    struct saved_peer { int fd, ra, rp; bool has_ra, has_rp; };
+                    std::vector<saved_peer> saved;
+                    saved.reserve(npinned);
+                    int one = 1;
+                    tt::ScopedLock retry_lk(bind_reuse_retry_m);
+                    for (size_t i = 0; i < peers.size(); i++) {
+                        int pfd = peer_refs.p[i].fd;
+                        if (pfd < 0) continue;
                         saved_peer sp = { pfd, 0, 0, false, false };
                         socklen_t sl = sizeof(int);
                         sp.has_ra = !getsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, &sl);
@@ -729,21 +744,23 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
                         setsockopt(pfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
                         if (is_tcp_ip) setsockopt(pfd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
                     }
-                }
-                setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-                if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-                if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
-                else e = errno;
-                if (e || is_udp_ip) {
-                    /* Restore peer and r.fd reuse options on failed retry (and always for UDP, where Linux
-                     * does not re-check SO_REUSEADDR after bind) so cross-process exclusivity is preserved. */
-                    for (const auto &sp : saved) {
-                        if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
-                        if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
+                    if (!saved.empty()) {
+                        setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+                        if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+                        if (!bind(r.fd, (sockaddr *)&ss, n)) e = 0;
+                        else e = errno;
+                        if (e || is_udp_ip) {
+                            /* Restore peer and r.fd reuse options on failed retry (and always for UDP, where Linux
+                             * does not re-check SO_REUSEADDR after bind) so cross-process exclusivity is preserved. */
+                            for (const auto &sp : saved) {
+                                if (sp.has_ra) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEADDR, &sp.ra, sizeof sp.ra);
+                                if (is_tcp_ip && sp.has_rp) setsockopt(sp.fd, SOL_SOCKET, SO_REUSEPORT, &sp.rp, sizeof sp.rp);
+                            }
+                            int opt = (win_reuse && !win_excl) ? 1 : 0;
+                            setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
+                            if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
+                        }
                     }
-                    int opt = (win_reuse && !win_excl) ? 1 : 0;
-                    setsockopt(r.fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof opt);
-                    if (is_tcp_ip) setsockopt(r.fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof opt);
                 }
             }
         }
@@ -2061,11 +2078,6 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
 
 typedef struct { UINT fd_count; SOCKET fd_array[1]; } WS_FD_SET;
 
-/* a small array of srefs: on the stack up to 32 */
-struct sref_array {
-    sref small[32]; std::unique_ptr<sref[]> big; sref *p;
-    explicit sref_array(size_t n) : p(small) { if (n > 32) { big.reset(new sref[n]); p = big.get(); for (size_t i = 0; i < n; i++) p[i].mark = (uintptr_t)this; } }
-};
 /* poll() for select/WSAPoll. The sockets stay pinned (their fds open, the numbers unused) and, while it
  * sleeps, registered as waiters: a closesocket from another thread or from an APC ends the wait, and
  * gone[i] reports that socket (bug: the pin dropped right after the fd was copied, so poll slept on a

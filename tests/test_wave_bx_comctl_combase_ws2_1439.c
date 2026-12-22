@@ -323,6 +323,149 @@ static void test_udp_close_rebind_stress(void)
     }
 }
 
+/* Multithreaded stress test for review-bx #203: concurrent closesocket() on UDP wildcard peers
+ * while another thread runs overlapping specific bind() retries and a 3rd thread churns fresh
+ * sockets (reusing fd numbers), verifying no deadlock, fd option corruption, or unexpected error. */
+typedef struct {
+    unsigned short port;
+    volatile LONG stop;
+    volatile LONG fails;
+} MtBindStressCtx;
+
+static DWORD WINAPI mt_wild_churn_thread(void *arg)
+{
+    MtBindStressCtx *ctx = (MtBindStressCtx *)arg;
+    struct sockaddr_in any_a;
+    memset(&any_a, 0, sizeof(any_a));
+    any_a.sin_family = AF_INET;
+    any_a.sin_addr.s_addr = htonl(INADDR_ANY);
+    any_a.sin_port = htons(ctx->port);
+
+    for (int i = 0; i < 250 && !InterlockedCompareExchange(&ctx->stop, 0, 0); i++) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) { InterlockedIncrement(&ctx->fails); break; }
+        int rc = bind(s, (struct sockaddr *)&any_a, sizeof(any_a));
+        if (rc != 0 && WSAGetLastError() != WSAEADDRINUSE) {
+            fprintf(stderr, "mt_wild: unexpected bind err=%d iter=%d\n", WSAGetLastError(), i);
+            InterlockedIncrement(&ctx->fails);
+        }
+        closesocket(s);
+    }
+    return 0;
+}
+
+static DWORD WINAPI mt_spec_retry_thread(void *arg)
+{
+    MtBindStressCtx *ctx = (MtBindStressCtx *)arg;
+    struct sockaddr_in lo_a;
+    memset(&lo_a, 0, sizeof(lo_a));
+    lo_a.sin_family = AF_INET;
+    lo_a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    lo_a.sin_port = htons(ctx->port);
+    int one = 1;
+
+    for (int i = 0; i < 250 && !InterlockedCompareExchange(&ctx->stop, 0, 0); i++) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) { InterlockedIncrement(&ctx->fails); break; }
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof(one));
+        int rc = bind(s, (struct sockaddr *)&lo_a, sizeof(lo_a));
+        if (rc != 0 && WSAGetLastError() != WSAEADDRINUSE) {
+            fprintf(stderr, "mt_spec: unexpected bind err=%d iter=%d\n", WSAGetLastError(), i);
+            InterlockedIncrement(&ctx->fails);
+        }
+        int ru = -1, rl = sizeof(ru);
+        if (getsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&ru, &rl) != 0 || ru != 0) {
+            fprintf(stderr, "mt_spec: SO_REUSEADDR corrupted (%d) iter=%d\n", ru, i);
+            InterlockedIncrement(&ctx->fails);
+        }
+        closesocket(s);
+    }
+    return 0;
+}
+
+static DWORD WINAPI mt_fd_reuse_guard_thread(void *arg)
+{
+    MtBindStressCtx *ctx = (MtBindStressCtx *)arg;
+    struct sockaddr_in ep;
+    memset(&ep, 0, sizeof(ep));
+    ep.sin_family = AF_INET;
+    ep.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int one = 1;
+
+    for (int i = 0; i < 200 && !InterlockedCompareExchange(&ctx->stop, 0, 0); i++) {
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) { InterlockedIncrement(&ctx->fails); break; }
+        ep.sin_port = 0;
+        if (bind(s, (struct sockaddr *)&ep, sizeof(ep)) != 0) {
+            fprintf(stderr, "mt_guard: bind ephemeral err=%d iter=%d\n", WSAGetLastError(), i);
+            InterlockedIncrement(&ctx->fails);
+            closesocket(s);
+            break;
+        }
+        int alen = sizeof(ep);
+        getsockname(s, (struct sockaddr *)&ep, &alen);
+        /* Verify no unpinned peer-retry corrupted this freshly opened socket's SO_REUSEADDR */
+        int ru = -1, rl = sizeof(ru);
+        if (getsockopt(s, SOL_SOCKET, SO_REUSEADDR, (char *)&ru, &rl) != 0 || ru != 0) {
+            fprintf(stderr, "mt_guard: fresh sock SO_REUSEADDR corrupted (%d) iter=%d\n", ru, i);
+            InterlockedIncrement(&ctx->fails);
+        }
+        SOCKET probe = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        setsockopt(probe, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof(one));
+        if (bind(probe, (struct sockaddr *)&ep, sizeof(ep)) != SOCKET_ERROR || WSAGetLastError() != WSAEACCES) {
+            fprintf(stderr, "mt_guard: SO_REUSEADDR stole default sock err=%d iter=%d\n", WSAGetLastError(), i);
+            InterlockedIncrement(&ctx->fails);
+        }
+        closesocket(probe);
+        closesocket(s);
+
+        /* Also churn an AF_UNIX socket (where getsockopt(SO_REUSEADDR) queries the live kernel fd
+         * directly) to catch any unpinned setsockopt(pfd, SO_REUSEADDR, 1) on a recycled fd number. */
+        SOCKET u = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (u != INVALID_SOCKET) {
+            int uru = -1, url = sizeof(uru);
+            SwitchToThread();
+            if (getsockopt(u, SOL_SOCKET, SO_REUSEADDR, (char *)&uru, &url) != 0 || uru != 0) {
+                fprintf(stderr, "mt_guard: recycled AF_UNIX kernel fd SO_REUSEADDR corrupted (%d) iter=%d\n", uru, i);
+                InterlockedIncrement(&ctx->fails);
+            }
+            closesocket(u);
+        }
+    }
+    return 0;
+}
+
+static void test_udp_mt_peer_pin_stress(void)
+{
+    SOCKET tmp = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(tmp, (struct sockaddr *)&a, sizeof(a)) == 0, "mt stress reserve port");
+    int alen = sizeof(a);
+    getsockname(tmp, (struct sockaddr *)&a, &alen);
+    unsigned short port = ntohs(a.sin_port);
+    closesocket(tmp);
+
+    MtBindStressCtx ctx;
+    ctx.port = port;
+    ctx.stop = 0;
+    ctx.fails = 0;
+
+    HANDLE th[3];
+    th[0] = CreateThread(NULL, 0, mt_wild_churn_thread, &ctx, 0, NULL);
+    th[1] = CreateThread(NULL, 0, mt_spec_retry_thread, &ctx, 0, NULL);
+    th[2] = CreateThread(NULL, 0, mt_fd_reuse_guard_thread, &ctx, 0, NULL);
+    CHECK(th[0] && th[1] && th[2], "mt stress create threads");
+    DWORD wr = WaitForMultipleObjects(3, th, TRUE, 15000);
+    InterlockedExchange(&ctx.stop, 1);
+    if (wr != WAIT_OBJECT_0) WaitForMultipleObjects(3, th, TRUE, 5000);
+    for (int i = 0; i < 3; i++) if (th[i]) CloseHandle(th[i]);
+    CHECK(wr == WAIT_OBJECT_0, "mt stress threads completed without deadlock (wr=%lu)", (unsigned long)wr);
+    CHECK(ctx.fails == 0, "mt stress failures=%ld", (long)ctx.fails);
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--child-udp") == 0)
@@ -338,6 +481,7 @@ int main(int argc, char **argv)
     check_reuse_excl_matrix(SOCK_DGRAM, IPPROTO_UDP, self_exe, "udp");
     check_reuse_excl_matrix(SOCK_STREAM, IPPROTO_TCP, NULL, "tcp");
     test_udp_close_rebind_stress();
+    test_udp_mt_peer_pin_stress();
 
     WSACleanup();
 
