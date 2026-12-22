@@ -593,6 +593,81 @@ static bool drm_card_reachable(const std::string &card, const std::string &dev_d
     return r;
 }
 
+static bool parse_gpu_pref_val(const char *s, bool is_dri_prime, tt_gpu_pref *out)
+{
+    if (!s || !*s) return false;
+    while (*s && isspace((unsigned char)*s)) s++;
+    if (!*s) return false;
+    if (!is_dri_prime) {
+        if (!strcasecmp(s, "high_performance") || !strcasecmp(s, "high-performance") ||
+            !strcasecmp(s, "discrete") || !strcasecmp(s, "dgpu") || !strcmp(s, "2")) {
+            out->mode = TT_GPU_PREF_HIGH_PERFORMANCE;
+            return true;
+        }
+        if (!strcasecmp(s, "minimum_power") || !strcasecmp(s, "minimum-power") ||
+            !strcasecmp(s, "integrated") || !strcasecmp(s, "igpu") || !strcmp(s, "1")) {
+            out->mode = TT_GPU_PREF_MINIMUM_POWER;
+            return true;
+        }
+    } else if (!strcmp(s, "1") || !strcmp(s, "1!")) {
+        out->mode = TT_GPU_PREF_HIGH_PERFORMANCE;
+        return true;
+    }
+    unsigned d = 0, b = 0, sl = 0, fn = 0;
+    if ((!strncasecmp(s, "pci-", 4) && sscanf(s + 4, "%x_%x_%x_%x", &d, &b, &sl, &fn) == 4) ||
+        sscanf(s, "%x:%x:%x.%x", &d, &b, &sl, &fn) == 4) {
+        out->mode = TT_GPU_PREF_PCI_BDF;
+        out->domain = d; out->bus = b; out->dev = sl; out->func = fn;
+        return true;
+    }
+    unsigned ven = 0, dev_id = 0;
+    char trail = 0;
+    int n = sscanf(s, "%x:%x%c", &ven, &dev_id, &trail);
+    if ((n == 2 || (n == 3 && trail == '!')) && ven <= 0xFFFFu && dev_id <= 0xFFFFu) {
+        out->mode = TT_GPU_PREF_VEN_DEV;
+        out->ven = (uint16_t)ven; out->dev_id = (uint16_t)dev_id;
+        return true;
+    }
+    return false;
+}
+tt_gpu_pref tt_gpu_preference_get(void)
+{
+    tt_gpu_pref pref = {};
+    auto read_pref = [&](const char *name, bool is_dri_prime) -> bool {
+        char *wv = tt_env_get(name);
+        if (wv) {
+            bool ok = parse_gpu_pref_val(wv, is_dri_prime, &pref);
+            free(wv);
+            if (ok) return true;
+        }
+        const char *hv = getenv(name);
+        return hv && parse_gpu_pref_val(hv, is_dri_prime, &pref);
+    };
+    if (read_pref("TITANIA_GPU_PREFERENCE", false)) return pref;
+    if (read_pref("MESA_VK_DEVICE_SELECT", false)) return pref;
+    if (read_pref("DRI_PRIME", true)) return pref;
+    return pref;
+}
+static int adapter_pref_rank(const tt_display_adapter &a, const tt_gpu_pref &pref)
+{
+    bool hw = a.pci || a.ven != TT_DISPLAY_FALLBACK_VEN;
+    switch (pref.mode) {
+    case TT_GPU_PREF_HIGH_PERFORMANCE:
+        if (!hw) return 2;
+        return a.integrated ? 1 : 0;
+    case TT_GPU_PREF_MINIMUM_POWER:
+        if (!hw) return 2;
+        return a.integrated ? 0 : 1;
+    case TT_GPU_PREF_PCI_BDF:
+        return (a.pci && a.pci_domain == pref.domain && a.pci_bus == pref.bus &&
+                a.pci_dev == pref.dev && a.pci_func == pref.func) ? 0 : 1;
+    case TT_GPU_PREF_VEN_DEV:
+        return (a.ven == pref.ven && a.dev == pref.dev_id) ? 0 : 1;
+    default:
+        return 0;
+    }
+}
+
 static void scan_adapters(std::vector<tt_display_adapter> &out);
 /* The list is rebuilt only when the monitor topology changes (bug: a full DRM/sysfs/EDID scan per call, and
  * D3DKMTQueryStatistics, EnumDisplayDevices & co. are polled by overlays); vram_used stays live. shortcut: a GPU
@@ -700,10 +775,26 @@ static void scan_adapters(std::vector<tt_display_adapter> &out)
         pci_names(a.ven, a.dev, a.vendor, sizeof a.vendor, a.name, sizeof a.name);
         if (!a.name[0]) snprintf(a.name, sizeof a.name, "Microsoft Basic Display Adapter");
         if (!a.vendor[0]) snprintf(a.vendor, sizeof a.vendor, "(Standard display types)");
-        a.luid_low = 0x54540001u + (DWORD)out.size();
-        a.luid_high = 0;
-        a.num_sources = out.empty() ? (UINT)mons : 0;
         out.push_back(a);
+    }
+    if (out.size() > 1) {
+        tt_gpu_pref pref = tt_gpu_preference_get();
+        if (pref.mode != TT_GPU_PREF_NONE) {
+            std::stable_sort(out.begin(), out.end(), [&pref](const tt_display_adapter &a, const tt_display_adapter &b) {
+                int ra = adapter_pref_rank(a, pref), rb = adapter_pref_rank(b, pref);
+                if (ra != rb) return ra < rb;
+                if (pref.mode == TT_GPU_PREF_HIGH_PERFORMANCE && a.vram_total != b.vram_total)
+                    return a.vram_total > b.vram_total;
+                if (pref.mode == TT_GPU_PREF_MINIMUM_POWER && a.vram_total != b.vram_total)
+                    return a.vram_total < b.vram_total;
+                return false;
+            });
+        }
+    }
+    for (size_t i = 0; i < out.size(); i++) {
+        out[i].luid_low = 0x54540001u + (DWORD)i;
+        out[i].luid_high = 0;
+        out[i].num_sources = (i == 0) ? (UINT)mons : 0;
     }
     if (out.empty()) {
         tt_display_adapter a;

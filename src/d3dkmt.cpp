@@ -2621,6 +2621,7 @@ static WINAPI NTSTATUS tt_D3DKMTQueryAdapterInfo(void *p)
         if (!tt_mem_writable(d.pPrivateDriverData, sizeof(UINT))) return KMT_STATUS_INVALID_PARAMETER;
         UINT val = 1u /* RenderSupported */ | (1u << 8) /* ACGSupported */;
         if (ad.num_sources > 0) val |= (1u << 1) /* DisplaySupported */;
+        if (!ad.pci && ad.ven == TT_DISPLAY_FALLBACK_VEN) val |= (1u << 2) /* SoftwareDevice */;
         if (ent.adapter_idx == 0) val |= (1u << 3) /* PostDevice */;
         if (ad.integrated) val |= (1u << 5) /* HybridIntegrated */;
         else if (ent.has_integrated_peer) val |= (1u << 4) /* HybridDiscrete */;

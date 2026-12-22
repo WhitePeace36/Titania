@@ -477,10 +477,83 @@ static void phys_dev_record(VkInstance inst, const VkPhysicalDevice *pds, uint32
         if (pds[i]) (*m)[pds[i]] = inst;
 }
 extern "C" void tt_nostop_refresh(void);
+static int vk_pd_pref_rank(VkInstance instance, VkPhysicalDevice pd, const tt_gpu_pref &pref)
+{
+    PFN_vkGetInstanceProcAddr gipa = __atomic_load_n(&host_gipa, __ATOMIC_ACQUIRE);
+    if (!gipa) return 1;
+    auto gp = (PFN_vkGetPhysicalDeviceProperties)gipa(instance, "vkGetPhysicalDeviceProperties");
+    if (!gp) return 1;
+    VkPhysicalDeviceProperties props = {};
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT };
+    bool have_pci = false;
+    if (pref.mode == TT_GPU_PREF_PCI_BDF) {
+        auto gp2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(instance, "vkGetPhysicalDeviceProperties2");
+        auto edep = (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
+        if (gp2 && edep) {
+            uint32_t ne = 0;
+            if (edep(pd, NULL, &ne, NULL) == VK_SUCCESS && ne > 0 && ne < 4096) {
+                std::vector<VkExtensionProperties> exts(ne);
+                if (edep(pd, NULL, &ne, exts.data()) == VK_SUCCESS) {
+                    for (uint32_t i = 0; i < ne && i < exts.size(); i++) {
+                        if (!strcmp(exts[i].extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME)) {
+                            VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &pci };
+                            gp2(pd, &p2);
+                            props = p2.properties;
+                            have_pci = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!have_pci) gp(pd, &props);
+    switch (pref.mode) {
+    case TT_GPU_PREF_HIGH_PERFORMANCE:
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 0;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 1;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return 3;
+        return 2;
+    case TT_GPU_PREF_MINIMUM_POWER:
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) return 0;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) return 1;
+        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) return 3;
+        return 2;
+    case TT_GPU_PREF_PCI_BDF:
+        return (have_pci && pci.pciDomain == pref.domain && pci.pciBus == pref.bus &&
+                pci.pciDevice == pref.dev && pci.pciFunction == pref.func) ? 0 : 1;
+    case TT_GPU_PREF_VEN_DEV:
+        return (props.vendorID == pref.ven && props.deviceID == pref.dev_id) ? 0 : 1;
+    default:
+        return 0;
+    }
+}
 static VkResult tt_wrap_vkEnumeratePhysicalDevices(VkInstance instance, uint32_t *count, VkPhysicalDevice *pds)
 {
     PFN_vkEnumeratePhysicalDevices fn = __atomic_load_n(&host_vkEnumeratePhysicalDevices, __ATOMIC_ACQUIRE);
     if (!fn) return VK_ERROR_INITIALIZATION_FAILED;
+    tt_gpu_pref pref = (pds && count && *count > 0) ? tt_gpu_preference_get() : tt_gpu_pref{};
+    if (pref.mode != TT_GPU_PREF_NONE) {
+        uint32_t total = 0;
+        VkResult rc = fn(instance, &total, NULL);
+        if (rc == VK_SUCCESS && total > 1 && total <= 64) {
+            std::vector<VkPhysicalDevice> all(total);
+            rc = fn(instance, &total, all.data());
+            if ((rc == VK_SUCCESS || rc == VK_INCOMPLETE) && total > 0) {
+                all.resize(total);
+                std::vector<std::pair<int, VkPhysicalDevice>> ranked;
+                ranked.reserve(total);
+                for (VkPhysicalDevice pd : all) ranked.emplace_back(vk_pd_pref_rank(instance, pd, pref), pd);
+                std::stable_sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+                uint32_t n = *count < total ? *count : total;
+                for (uint32_t i = 0; i < n; i++) pds[i] = ranked[i].second;
+                *count = n;
+                tt_nostop_refresh();
+                phys_dev_record(instance, pds, n);
+                return n < total ? VK_INCOMPLETE : VK_SUCCESS;
+            }
+        }
+    }
     VkResult r = fn(instance, count, pds);
     if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
         tt_nostop_refresh();

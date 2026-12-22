@@ -29,6 +29,8 @@
  */
 #include "amd_gpu.h"
 #include "util/pe_view.h"
+#include <algorithm>
+#include <pthread.h>
 #include <vector>
 
 #ifdef __x86_64__
@@ -325,7 +327,40 @@ void set_displays(AGSContext *c, int i, int n, void *arr)
 /* the interface version of a context; without one (a NULL context) the version the game's AGS last initialised
  * with (one AGS DLL per process), else the newest */
 Ver ags_last_ver = V630;
-Ver vc(const AGSContext *c) { return c ? c->ver : ags_last_ver; }
+pthread_mutex_t ags_ctx_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<AGSContext *> ags_live_ctxs;
+bool ctx_valid(const AGSContext *c)
+{
+    if (!c) return false;
+    tt::ScopedLock l(ags_ctx_lock);
+    return std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c) != ags_live_ctxs.end();
+}
+void ctx_register(AGSContext *c)
+{
+    tt::ScopedLock l(ags_ctx_lock);
+    ags_live_ctxs.push_back(c);
+}
+bool ctx_unregister(AGSContext *c)
+{
+    if (!c) return false;
+    tt::ScopedLock l(ags_ctx_lock);
+    auto it = std::find(ags_live_ctxs.begin(), ags_live_ctxs.end(), c);
+    if (it == ags_live_ctxs.end()) return false;
+    ags_live_ctxs.erase(it);
+    return true;
+}
+Ver vc(const AGSContext *c) { return ctx_valid(c) ? c->ver : ags_last_ver; }
+bool safe_copy_cstr(const char *src, char *dst, size_t cap)
+{
+    if (!src || !cap) return false;
+    for (size_t i = 0; i < cap - 1; i++) {
+        if (!tt_mem_readable(src + i, 1)) return false;
+        dst[i] = src[i];
+        if (!dst[i]) return true;
+    }
+    dst[cap - 1] = 0;
+    return true;
+}
 
 void destroy(AGSContext *c);
 
@@ -357,6 +392,7 @@ AGSContext *create(Ver v, unsigned pub, int *err)
         if (tt_gpu_is_amd(g[i])) { adl += first_amd && i == 0 && nd ? nd : 1; first_amd = false; }
     }
     *err = 0;
+    ctx_register(c);
     return c;
 }
 void destroy(AGSContext *c)
@@ -426,43 +462,47 @@ static CDECL int tt_agsInit(AGSContext **context, const void *config, void *gpu_
         TT_FIXME("agsInit: AGS %u.%u.%u is not supported\n", pub >> 22, pub >> 12 & 0x3FF, pub & 0xFFF);
         return 1;   /* AGS_FAILURE (AGS 3/5) */
     }
-    if (!context) return rc(v, INVALID_ARGS);
+    if (!context || !tt_mem_writable(context, sizeof(*context))) return rc(v, INVALID_ARGS);
+    if (gpu_info && !tt_mem_writable(gpu_info, v == V403 ? sizeof(GPUInfo403) : sizeof(GPUInfo511)))
+        return rc(v, INVALID_ARGS);
     int err;
     AGSContext *c = create(v, pub, &err);
     *context = c;
     if (!c) return err;
     if (gpu_info && v == V403) {
-        GPUInfo403 *gi = (GPUInfo403 *)gpu_info;
+        GPUInfo403 gi = {};
         /* the AMD GPU: AGS 4 describes one (bug: device 0, which is another vendor's dGPU beside an AMD iGPU) */
         const Dev511 *d = (const Dev511 *)c->devices;
         for (int i = 0; i < c->ndev; i++) if (((const Dev511 *)c->devices)[i].vendorId == 0x1002) { d = (const Dev511 *)c->devices + i; break; }
-        memset(gi, 0, sizeof *gi);
-        gi->major = (int)(pub >> 22); gi->minor = (int)(pub >> 12 & 0x3FF); gi->patch = (int)(pub & 0xFFF);
-        gi->architectureVersion = d->architectureVersion; gi->adapterString = d->adapterString; gi->deviceId = d->deviceId;
-        gi->revisionId = d->revisionId; gi->driverVersion = tt_amd_driver_version; gi->radeonSoftwareVersion = tt_amd_software_version;
-        gi->numCUs = d->numCUs; gi->coreClock = d->coreClock; gi->memoryClock = d->memoryClock; gi->teraFlops = d->teraFlops;
+        gi.major = (int)(pub >> 22); gi.minor = (int)(pub >> 12 & 0x3FF); gi.patch = (int)(pub & 0xFFF);
+        gi.architectureVersion = d->architectureVersion; gi.adapterString = d->adapterString; gi.deviceId = d->deviceId;
+        gi.revisionId = d->revisionId; gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
+        gi.numCUs = d->numCUs; gi.coreClock = d->coreClock; gi.memoryClock = d->memoryClock; gi.teraFlops = d->teraFlops;
+        memcpy(gpu_info, &gi, sizeof gi);
     } else if (gpu_info) {
-        GPUInfo511 *gi = (GPUInfo511 *)gpu_info;
-        memset(gi, 0, sizeof *gi);
-        gi->major = (int)(pub >> 22); gi->minor = (int)(pub >> 12 & 0x3FF); gi->patch = (int)(pub & 0xFFF);
-        gi->driverVersion = tt_amd_driver_version; gi->radeonSoftwareVersion = tt_amd_software_version;
-        gi->numDevices = c->ndev; gi->devices = c->devices;
+        GPUInfo511 gi = {};
+        gi.major = (int)(pub >> 22); gi.minor = (int)(pub >> 12 & 0x3FF); gi.patch = (int)(pub & 0xFFF);
+        gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
+        gi.numDevices = c->ndev; gi.devices = c->devices;
+        memcpy(gpu_info, &gi, sizeof gi);
     }
     return 0;
 }
 
 static CDECL int tt_agsDeInit(AGSContext *c)
 {
-    if (c) destroy(c);
+    if (!c) return 0;
+    if (!ctx_unregister(c)) return rc(ags_last_ver, INVALID_ARGS);
+    destroy(c);
     return 0;
 }
 
 static void gpu_info_600(AGSContext *c, void *gpu_info)
 {
-    GPUInfo600 *gi = (GPUInfo600 *)gpu_info;
-    memset(gi, 0, sizeof *gi);
-    gi->driverVersion = tt_amd_driver_version; gi->radeonSoftwareVersion = tt_amd_software_version;
-    gi->numDevices = c->ndev; gi->devices = c->devices;
+    GPUInfo600 gi = {};
+    gi.driverVersion = tt_amd_driver_version; gi.radeonSoftwareVersion = tt_amd_software_version;
+    gi.numDevices = c->ndev; gi.devices = c->devices;
+    memcpy(gpu_info, &gi, sizeof gi);
 }
 static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContext **context, void *gpu_info)
 {
@@ -472,7 +512,8 @@ static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContex
         if ((unsigned)ags_version > vers[V630].hi) TT_FIXME("agsInitialize: AGS %u.%u.%u is not supported\n", (unsigned)ags_version >> 22, (unsigned)ags_version >> 12 & 0x3FF, (unsigned)ags_version & 0xFFF);
         return rc(V630, INVALID_ARGS);
     }
-    if (!context) return rc(v, INVALID_ARGS);
+    if (!context || !tt_mem_writable(context, sizeof(*context))) return rc(v, INVALID_ARGS);
+    if (gpu_info && !tt_mem_writable(gpu_info, sizeof(GPUInfo600))) return rc(v, INVALID_ARGS);
     int err;
     AGSContext *c = create(v, (unsigned)ags_version, &err);
     *context = c;
@@ -482,7 +523,8 @@ static CDECL int tt_agsInitialize(int ags_version, const void *config, AGSContex
 }
 static CDECL int tt_agsGetGPUInfo(AGSContext *c, void *gpu_info)
 {
-    if (!c || !gpu_info || c->ver < V600) return rc(vc(c), INVALID_ARGS);
+    if (!ctx_valid(c) || !gpu_info || c->ver < V600 || !tt_mem_writable(gpu_info, sizeof(GPUInfo600)))
+        return rc(vc(c), INVALID_ARGS);
     gpu_info_600(c, gpu_info);
     return 0;
 }
@@ -491,41 +533,45 @@ static CDECL int tt_agsGetGPUInfo(AGSContext *c, void *gpu_info)
 static CDECL int tt_agsCheckDriverVersion(const char *reported, unsigned required)
 {
     enum { OK_, OLDER, UNDEFINED };
+    char buf[64];
     unsigned a, b, c = 0;
-    if (!reported || sscanf(reported, "%u.%u.%u", &a, &b, &c) < 2) return UNDEFINED;
+    if (!safe_copy_cstr(reported, buf, sizeof buf) || sscanf(buf, "%u.%u.%u", &a, &b, &c) < 2) return UNDEFINED;
     return AGS_MAKE_VERSION(a, b, c) >= required ? OK_ : OLDER;
 }
 
 /* AGS 4 */
 static CDECL int tt_agsGetTotalGPUCount(AGSContext *c, int *n)
 {
-    if (!c || !n) return rc(vc(c), INVALID_ARGS);
-    *n = c->ndev;
+    if (!ctx_valid(c) || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(c), INVALID_ARGS);
+    memcpy(n, &c->ndev, sizeof c->ndev);
     return 0;
 }
 static CDECL int tt_agsGetGPUMemorySize(AGSContext *c, int index, long long *size)
 {
-    if (!c || !size || index < 0 || index >= c->ndev) return rc(vc(c), INVALID_ARGS);
+    if (!ctx_valid(c) || !size || index < 0 || index >= c->ndev || !tt_mem_writable(size, sizeof(*size)))
+        return rc(vc(c), INVALID_ARGS);
     const tt_gpu *g; tt_gpu_list(&g);
-    *size = (long long)g[index].local_bytes;
+    long long sz = (long long)g[index].local_bytes;
+    memcpy(size, &sz, sizeof sz);
     return 0;
 }
 static CDECL int tt_agsGetEyefinityConfigInfo(AGSContext *c, int, void *, int *, void *)
 {
-    return rc(vc(c), EXT_NOT_SUPPORTED);
+    return rc(vc(c), ctx_valid(c) ? EXT_NOT_SUPPORTED : INVALID_ARGS);
 }
 static CDECL int tt_agsGetCrossfireGPUCount(AGSContext *c, int *n)
 {
-    if (!c || !n) return rc(vc(c), INVALID_ARGS);
-    *n = 1;   /* Crossfire off: one GPU renders */
+    if (!ctx_valid(c) || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(c), INVALID_ARGS);
+    int one = 1;   /* Crossfire off: one GPU renders */
+    memcpy(n, &one, sizeof one);
     return 0;
 }
-static CDECL int tt_agsDriverExtensions_SetCrossfireMode(AGSContext *c, int) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensions_SetCrossfireMode(AGSContext *c, int) { return ctx_valid(c) ? 0 : rc(vc(nullptr), INVALID_ARGS); }
 
 /* HDR: DXVK's global colour space and metadata for its swap chains */
 static CDECL int tt_agsSetDisplayMode(AGSContext *c, int device, int display, const void *settings)
 {
-    if (!c || !settings || device < 0 || device >= c->ndev) return rc(vc(c), INVALID_ARGS);
+    if (!ctx_valid(c) || !settings || device < 0 || device >= c->ndev) return rc(vc(c), INVALID_ARGS);
     int nd = 0;
     uint8_t *p = (uint8_t *)c->devices + dev_size(c->ver) * (size_t)device;
     switch (c->ver) {
@@ -538,7 +584,10 @@ static CDECL int tt_agsSetDisplayMode(AGSContext *c, int device, int display, co
     if (display < 0 || display >= nd) return rc(c->ver, INVALID_ARGS);
     /* every version: int mode, then the chromaticities and luminances as doubles */
     struct Settings { int mode; DOUBLE red[2], green[2], blue[2], white[2], min_lum, max_lum, max_cll, max_fall; };
-    const Settings *s = (const Settings *)settings;
+    if (!tt_mem_readable(settings, sizeof(Settings))) return rc(c->ver, INVALID_ARGS);
+    Settings sv;
+    memcpy(&sv, settings, sizeof sv);
+    const Settings *s = &sv;
     enum { SDR, PQ, SCRGB, GAMMA22, DOLBY } kind;
     if (c->ver == V500) {   /* SDR, scRGB, PQ, DolbyVision */
         static const int m[] = { SDR, SCRGB, PQ, DOLBY };
@@ -576,29 +625,34 @@ static CDECL int tt_agsSetDisplayMode(AGSContext *c, int device, int display, co
 static CDECL int tt_agsDriverExtensionsDX11_CreateDevice(AGSContext *c, const DX11Create *cp, const void *ep, void *ret)
 {
     (void)ep;   /* app/engine registration and the UAV slot of shader intrinsics: no driver to tell */
-    if (!c || !cp || !ret) return rc(vc(c), INVALID_ARGS);
+    if (!ctx_valid(c) || !cp || !ret || !tt_mem_readable(cp, sizeof(*cp))) return rc(vc(c), INVALID_ARGS);
     size_t rs = c->ver < V520 ? sizeof(DX11Ret511) : sizeof(DX11Ret520);
+    if (!tt_mem_writable(ret, rs)) return rc(c->ver, INVALID_ARGS);
+    DX11Create cpv;
+    memcpy(&cpv, cp, sizeof cpv);
     memset(ret, 0, rs);
     auto create = (d3d11_create_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDevice");
     auto create_sc = (d3d11_create_sc_t)tt_amd_native_proc("d3d11.dll", "D3D11CreateDeviceAndSwapChain");
     if (!create || !create_sc) return rc(c->ver, MISSING_DLL);
     tt::IUnknown *dev = nullptr, *ctx = nullptr, *sc = nullptr;
     int level = 0;
-    HRESULT hr = cp->pSwapChainDesc
-        ? create_sc(cp->pAdapter, cp->DriverType, cp->Software, cp->Flags, cp->pFeatureLevels, cp->FeatureLevels, cp->SDKVersion,
-                    cp->pSwapChainDesc, &sc, &dev, &level, &ctx)
-        : create(cp->pAdapter, cp->DriverType, cp->Software, cp->Flags, cp->pFeatureLevels, cp->FeatureLevels, cp->SDKVersion, &dev, &level, &ctx);
+    HRESULT hr = cpv.pSwapChainDesc
+        ? create_sc(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion,
+                    cpv.pSwapChainDesc, &sc, &dev, &level, &ctx)
+        : create(cpv.pAdapter, cpv.DriverType, cpv.Software, cpv.Flags, cpv.pFeatureLevels, cpv.FeatureLevels, cpv.SDKVersion, &dev, &level, &ctx);
     if (hr < 0 || !dev) return rc(c->ver, DX_FAILURE);
     c->dx11_ext = dx11_extensions(dev);
     c->dx11_dev = dev; c->dx11_ctx = ctx;   /* the context the 5.1/5.2 extension calls act on */
     if (c->ver < V520) {
-        DX11Ret511 *r = (DX11Ret511 *)ret;
-        r->pDevice = dev; r->FeatureLevel = level; r->pImmediateContext = ctx; r->pSwapChain = sc; r->extensionsSupported = dx11_bits_v5(c->ver, c->dx11_ext);
+        DX11Ret511 r = {};
+        r.pDevice = dev; r.FeatureLevel = level; r.pImmediateContext = ctx; r.pSwapChain = sc; r.extensionsSupported = dx11_bits_v5(c->ver, c->dx11_ext);
+        memcpy(ret, &r, sizeof r);
     } else {
-        DX11Ret520 *r = (DX11Ret520 *)ret;
-        r->pDevice = dev; r->pImmediateContext = ctx; r->pSwapChain = sc; r->FeatureLevel = level;
-        r->extensionsSupported = c->ver >= V600 ? c->dx11_ext : dx11_bits_v5(c->ver, c->dx11_ext);
-        r->crossfireGPUCount = 1;
+        DX11Ret520 r = {};
+        r.pDevice = dev; r.pImmediateContext = ctx; r.pSwapChain = sc; r.FeatureLevel = level;
+        r.extensionsSupported = c->ver >= V600 ? c->dx11_ext : dx11_bits_v5(c->ver, c->dx11_ext);
+        r.crossfireGPUCount = 1;
+        memcpy(ret, &r, sizeof r);
     }
     return 0;
 }
@@ -609,18 +663,21 @@ static void forget_device(AGSContext *c, tt::IUnknown *dev)
 /* 5.1: (context, device, references); 5.2 on also the immediate context and its references */
 static CDECL int tt_agsDriverExtensionsDX11_DestroyDevice(AGSContext *c, tt::IUnknown *dev, unsigned *dev_refs, tt::IUnknown *ctx, unsigned *ctx_refs)
 {
-    if (!c) return rc(vc(nullptr), INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    if (dev_refs && !tt_mem_writable(dev_refs, sizeof(*dev_refs))) return rc(c->ver, INVALID_ARGS);
+    if (c->ver >= V520 && ctx_refs && !tt_mem_writable(ctx_refs, sizeof(*ctx_refs))) return rc(c->ver, INVALID_ARGS);
     forget_device(c, dev);
-    if (c->ver >= V520 && ctx) { ULONG r = ctx->Release(); if (ctx_refs) *ctx_refs = r; }
-    if (dev) { ULONG r = dev->Release(); if (dev_refs) *dev_refs = r; }
+    if (c->ver >= V520 && ctx) { ULONG r = ctx->Release(); if (ctx_refs) { unsigned ur = (unsigned)r; memcpy(ctx_refs, &ur, sizeof ur); } }
+    if (dev) { ULONG r = dev->Release(); if (dev_refs) { unsigned ur = (unsigned)r; memcpy(dev_refs, &ur, sizeof ur); } }
     return 0;
 }
 /* 4.x, 5.0: the extensions of a device the game created; the calls then act on its immediate context */
 static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *dev, unsigned uav_slot, unsigned *ext)
 {
     (void)uav_slot;   /* shader intrinsics: not offered */
-    if (!c || !ext) return rc(vc(c), INVALID_ARGS);
-    *ext = 0;
+    if (!ctx_valid(c) || !ext || !tt_mem_writable(ext, sizeof(*ext))) return rc(vc(c), INVALID_ARGS);
+    unsigned zero = 0;
+    memcpy(ext, &zero, sizeof zero);
     c->dx11_dev = c->dx11_ctx = nullptr; c->dx11_ext = 0;
     if (!dev) return 0;
     tt::IUnknown *ctx = nullptr;
@@ -629,13 +686,14 @@ static CDECL int tt_agsDriverExtensionsDX11_Init(AGSContext *c, tt::IUnknown *de
     ctx->Release();   /* the device keeps it alive */
     c->dx11_dev = dev; c->dx11_ctx = ctx;
     c->dx11_ext = dx11_extensions(dev);
-    *ext = dx11_bits_v5(c->ver, c->dx11_ext);
+    unsigned bits = dx11_bits_v5(c->ver, c->dx11_ext);
+    memcpy(ext, &bits, sizeof bits);
     return 0;
 }
 static CDECL int tt_agsDriverExtensions_Init(AGSContext *c, tt::IUnknown *dev, unsigned *ext) { return tt_agsDriverExtensionsDX11_Init(c, dev, 7, ext); }
 static CDECL int tt_agsDriverExtensionsDX11_DeInit(AGSContext *c)
 {
-    if (!c) return rc(vc(nullptr), INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
     c->dx11_dev = c->dx11_ctx = nullptr; c->dx11_ext = 0;
     return 0;
 }
@@ -657,44 +715,47 @@ static CDECL int tt_agsDriverExtensionsDX11_DeInit(AGSContext *c)
 
 static int depth_bounds(AGSContext *c, tt::IUnknown *dc, bool enabled, float min, float max)
 {
-    ID3D11VkExtContext *e = c && (c->dx11_ext & X11_DEPTH_BOUNDS) ? ext_context(c, dc) : nullptr;
-    if (!e) return rc(vc(c), c ? EXT_NOT_SUPPORTED : INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    ID3D11VkExtContext *e = (c->dx11_ext & X11_DEPTH_BOUNDS) ? ext_context(c, dc) : nullptr;
+    if (!e) return rc(c->ver, EXT_NOT_SUPPORTED);
     e->SetDepthBoundsTest(enabled, min, max);
     e->Release();
     return 0;
 }
 AGS_HIDDEN int tt_ags_depth_new(AGSContext *c, tt::IUnknown *dc, bool enabled, float min, float max) { return depth_bounds(c, dc, enabled, min, max); }
-AGS_HIDDEN int tt_ags_depth_old(AGSContext *c, bool enabled, float min, float max) { return depth_bounds(c, c->dx11_ctx, enabled, min, max); }
+AGS_HIDDEN int tt_ags_depth_old(AGSContext *c, bool enabled, float min, float max) { return depth_bounds(c, ctx_valid(c) ? c->dx11_ctx : nullptr, enabled, min, max); }
 AGS_ENTRY(depth)
 
 static int uav_overlap(AGSContext *c, tt::IUnknown *dc, bool on)
 {
-    ID3D11VkExtContext *e = c && (c->dx11_ext & X11_UAV_OVERLAP) ? ext_context(c, dc) : nullptr;
-    if (!e) return rc(vc(c), c ? EXT_NOT_SUPPORTED : INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    ID3D11VkExtContext *e = (c->dx11_ext & X11_UAV_OVERLAP) ? ext_context(c, dc) : nullptr;
+    if (!e) return rc(c->ver, EXT_NOT_SUPPORTED);
     e->SetBarrierControl(on ? 1u /* D3D11_VK_BARRIER_CONTROL_IGNORE_WRITE_AFTER_WRITE */ : 0u);
     e->Release();
     return 0;
 }
 AGS_HIDDEN int tt_ags_uavbegin_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap(c, dc, true); }
-AGS_HIDDEN int tt_ags_uavbegin_old(AGSContext *c) { return uav_overlap(c, c->dx11_ctx, true); }
+AGS_HIDDEN int tt_ags_uavbegin_old(AGSContext *c) { return uav_overlap(c, ctx_valid(c) ? c->dx11_ctx : nullptr, true); }
 AGS_HIDDEN int tt_ags_uavend_new(AGSContext *c, tt::IUnknown *dc) { return uav_overlap(c, dc, false); }
-AGS_HIDDEN int tt_ags_uavend_old(AGSContext *c) { return uav_overlap(c, c->dx11_ctx, false); }
+AGS_HIDDEN int tt_ags_uavend_old(AGSContext *c) { return uav_overlap(c, ctx_valid(c) ? c->dx11_ctx : nullptr, false); }
 AGS_ENTRY(uavbegin)
 AGS_ENTRY(uavend)
 
 static int mdi(AGSContext *c, tt::IUnknown *dc, bool indexed, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride)
 {
-    ID3D11VkExtContext *e = c && (c->dx11_ext & X11_MDI) ? ext_context(c, dc) : nullptr;
-    if (!e) return rc(vc(c), c ? EXT_NOT_SUPPORTED : INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    ID3D11VkExtContext *e = (c->dx11_ext & X11_MDI) ? ext_context(c, dc) : nullptr;
+    if (!e) return rc(c->ver, EXT_NOT_SUPPORTED);
     if (indexed) e->MultiDrawIndexedIndirect(n, args, off, stride);
     else e->MultiDrawIndirect(n, args, off, stride);
     e->Release();
     return 0;
 }
 AGS_HIDDEN int tt_ags_mdi_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, dc, false, n, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdi_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, c->dx11_ctx, false, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdi_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, ctx_valid(c) ? c->dx11_ctx : nullptr, false, n, args, off, stride); }
 AGS_HIDDEN int tt_ags_mdii_new(AGSContext *c, tt::IUnknown *dc, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, dc, true, n, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdii_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, c->dx11_ctx, true, n, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdii_old(AGSContext *c, unsigned n, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi(c, ctx_valid(c) ? c->dx11_ctx : nullptr, true, n, args, off, stride); }
 AGS_ENTRY(mdi)
 AGS_ENTRY(mdii)
 
@@ -711,43 +772,50 @@ static uint32_t max_draws(tt::IUnknown *args, unsigned off, unsigned stride, uns
 }
 static int mdi_count(AGSContext *c, tt::IUnknown *dc, bool indexed, tt::IUnknown *count, unsigned count_off, tt::IUnknown *args, unsigned off, unsigned stride)
 {
-    ID3D11VkExtContext *e = c && (c->dx11_ext & X11_MDI_COUNT) ? ext_context(c, dc) : nullptr;
-    if (!e) return rc(vc(c), c ? EXT_NOT_SUPPORTED : INVALID_ARGS);
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    ID3D11VkExtContext *e = (c->dx11_ext & X11_MDI_COUNT) ? ext_context(c, dc) : nullptr;
+    if (!e) return rc(c->ver, EXT_NOT_SUPPORTED);
     if (indexed) e->MultiDrawIndexedIndirectCount(max_draws(args, off, stride, 20), count, count_off, args, off, stride);
     else e->MultiDrawIndirectCount(max_draws(args, off, stride, 16), count, count_off, args, off, stride);
     e->Release();
     return 0;
 }
 AGS_HIDDEN int tt_ags_mdic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, dc, false, count, coff, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, c->dx11_ctx, false, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, ctx_valid(c) ? c->dx11_ctx : nullptr, false, count, coff, args, off, stride); }
 AGS_HIDDEN int tt_ags_mdiic_new(AGSContext *c, tt::IUnknown *dc, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, dc, true, count, coff, args, off, stride); }
-AGS_HIDDEN int tt_ags_mdiic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, c->dx11_ctx, true, count, coff, args, off, stride); }
+AGS_HIDDEN int tt_ags_mdiic_old(AGSContext *c, tt::IUnknown *count, unsigned coff, tt::IUnknown *args, unsigned off, unsigned stride) { return mdi_count(c, ctx_valid(c) ? c->dx11_ctx : nullptr, true, count, coff, args, off, stride); }
 AGS_ENTRY(mdic)
 AGS_ENTRY(mdiic)
 #undef AGS_ENTRY
 #undef AGS_HIDDEN
 
 /* hints with no observable effect */
-static CDECL int tt_agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount(AGSContext *c, unsigned) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
-static CDECL int tt_agsDriverExtensionsDX11_SetDiskShaderCacheEnabled(AGSContext *c, int) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensionsDX11_SetMaxAsyncCompileThreadCount(AGSContext *c, unsigned) { return ctx_valid(c) ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensionsDX11_SetDiskShaderCacheEnabled(AGSContext *c, int) { return ctx_valid(c) ? 0 : rc(vc(nullptr), INVALID_ARGS); }
 static CDECL int tt_agsDriverExtensionsDX11_NumPendingAsyncCompileJobs(AGSContext *c, unsigned *n)
 {
-    if (!c || !n) return rc(vc(c), INVALID_ARGS);
-    *n = 0;
+    if (!ctx_valid(c) || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(c), INVALID_ARGS);
+    unsigned zero = 0;
+    memcpy(n, &zero, sizeof zero);
     return 0;
 }
 static CDECL int tt_agsDriverExtensionsDX11_GetMaxClipRects(AGSContext *c, unsigned *n)
 {
-    if (!c || !n) return rc(vc(c), INVALID_ARGS);
-    *n = 0;
+    if (!ctx_valid(c) || !n || !tt_mem_writable(n, sizeof(*n))) return rc(vc(c), INVALID_ARGS);
+    unsigned zero = 0;
+    memcpy(n, &zero, sizeof zero);
     return rc(c->ver, EXT_NOT_SUPPORTED);
 }
 /* driver features DXVK has no equivalent for (Crossfire resources, breadcrumbs, clip rects, multi-view, topologies) */
-static CDECL int ags_dx11_not_supported(AGSContext *c) { return rc(vc(c), c ? EXT_NOT_SUPPORTED : INVALID_ARGS); }
+static CDECL int ags_dx11_not_supported(AGSContext *c) { return rc(vc(c), ctx_valid(c) ? EXT_NOT_SUPPORTED : INVALID_ARGS); }
 /* the out-pointer of agsDriverExtensionsDX11_CreateBuffer / CreateTexture*: (context, desc, data, out, ...) */
 static CDECL int ags_dx11_create_not_supported(AGSContext *c, const void *, const void *, void **out)
 {
-    if (out) *out = nullptr;
+    if (out) {
+        if (!tt_mem_writable(out, sizeof(*out))) return rc(vc(c), INVALID_ARGS);
+        void *nullp = nullptr;
+        memcpy(out, &nullp, sizeof nullp);
+    }
     return ags_dx11_not_supported(c);
 }
 
@@ -781,35 +849,56 @@ static unsigned dx12_extensions(Ver v, tt::IUnknown *dev, unsigned uav_slot, boo
 }
 static CDECL int tt_agsDriverExtensionsDX12_CreateDevice(AGSContext *c, const DX12Create *cp, const DX12Ext *ep, DX12Ret *ret)
 {
-    if (!c || !cp || !ret) return rc(vc(c), INVALID_ARGS);
-    memset(ret, 0, sizeof *ret);
+    if (!ctx_valid(c) || !cp || !ret || !tt_mem_readable(cp, sizeof(*cp)) || !tt_mem_writable(ret, sizeof(*ret)))
+        return rc(vc(c), INVALID_ARGS);
+    bool slot = ep && c->ver >= V540;   /* uavSlot exists from 5.4.0 on */
+    unsigned uav_slot = 0;
+    if (ep) {
+        size_t esz = slot ? sizeof(DX12Ext) : offsetof(DX12Ext, uavSlot);
+        if (!tt_mem_readable(ep, esz)) return rc(c->ver, INVALID_ARGS);
+        if (slot) memcpy(&uav_slot, &ep->uavSlot, sizeof uav_slot);
+    }
+    DX12Create cpv;
+    memcpy(&cpv, cp, sizeof cpv);
+    DX12Ret out = {};
+    memcpy(ret, &out, sizeof out);
     auto create = (d3d12_create_t)tt_amd_native_proc("d3d12.dll", "D3D12CreateDevice");
     if (!create) return rc(c->ver, MISSING_DLL);
     void *dev = nullptr;
-    if (create(cp->pAdapter, cp->FeatureLevel, cp->iid, &dev) < 0 || !dev) return rc(c->ver, DX_FAILURE);
-    ret->pDevice = (tt::IUnknown *)dev;
-    bool slot = ep && c->ver >= V540;   /* uavSlot exists from 5.4.0 on */
-    ret->extensionsSupported = dx12_extensions(c->ver, ret->pDevice, slot ? ep->uavSlot : 0, slot);
+    if (create(cpv.pAdapter, cpv.FeatureLevel, cpv.iid, &dev) < 0 || !dev) return rc(c->ver, DX_FAILURE);
+    out.pDevice = (tt::IUnknown *)dev;
+    out.extensionsSupported = dx12_extensions(c->ver, out.pDevice, uav_slot, slot);
+    memcpy(ret, &out, sizeof out);
     return 0;
 }
 static CDECL int tt_agsDriverExtensionsDX12_DestroyDevice(AGSContext *c, tt::IUnknown *dev, unsigned *refs)
 {
-    if (!c) return rc(vc(nullptr), INVALID_ARGS);
-    if (dev) { ULONG r = dev->Release(); if (refs) *refs = r; }
+    if (!ctx_valid(c)) return rc(vc(nullptr), INVALID_ARGS);
+    if (refs && !tt_mem_writable(refs, sizeof(*refs))) return rc(c->ver, INVALID_ARGS);
+    if (dev) { ULONG r = dev->Release(); if (refs) { unsigned ur = (unsigned)r; memcpy(refs, &ur, sizeof ur); } }
     return 0;
 }
 /* 4.x - 5.1: extensions of a device the game created */
 static CDECL int tt_agsDriverExtensionsDX12_Init(AGSContext *c, tt::IUnknown *dev, unsigned *ext)
 {
-    if (!c || !ext) return rc(vc(c), INVALID_ARGS);
-    *ext = dev ? dx12_extensions(c->ver, dev, 0, false) : 0;
+    if (!ctx_valid(c) || !ext || !tt_mem_writable(ext, sizeof(*ext))) return rc(vc(c), INVALID_ARGS);
+    unsigned bits = dev ? dx12_extensions(c->ver, dev, 0, false) : 0;
+    memcpy(ext, &bits, sizeof bits);
     return 0;
 }
-static CDECL int tt_agsDriverExtensionsDX12_DeInit(AGSContext *c) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensionsDX12_DeInit(AGSContext *c) { return ctx_valid(c) ? 0 : rc(vc(nullptr), INVALID_ARGS); }
 /* user markers (PIX/RGP): there is no AMD profiler to receive them */
-static CDECL int tt_agsDriverExtensionsDX12_PushMarker(AGSContext *c, tt::IUnknown *, const char *) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
-static CDECL int tt_agsDriverExtensionsDX12_PopMarker(AGSContext *c, tt::IUnknown *) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
-static CDECL int tt_agsDriverExtensionsDX12_SetMarker(AGSContext *c, tt::IUnknown *, const char *) { return c ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensionsDX12_PushMarker(AGSContext *c, tt::IUnknown *, const char *name)
+{
+    if (!ctx_valid(c) || (name && !tt_mem_readable(name, 1))) return rc(vc(c), INVALID_ARGS);
+    return 0;
+}
+static CDECL int tt_agsDriverExtensionsDX12_PopMarker(AGSContext *c, tt::IUnknown *) { return ctx_valid(c) ? 0 : rc(vc(nullptr), INVALID_ARGS); }
+static CDECL int tt_agsDriverExtensionsDX12_SetMarker(AGSContext *c, tt::IUnknown *, const char *name)
+{
+    if (!ctx_valid(c) || (name && !tt_mem_readable(name, 1))) return rc(vc(c), INVALID_ARGS);
+    return 0;
+}
 
 #define NS(n) { #n, (void *)ags_dx11_not_supported }
 #define E(n, f) { #n, (void *)tt_ags_##f##_entry }

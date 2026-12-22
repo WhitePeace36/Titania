@@ -1364,13 +1364,18 @@ void tt_wl::owner_gone(struct tt_wl_window *ww)
 }
 void tt_wl_set_owner(struct tt_wl_window *ww, struct tt_wl_window *owner, bool dialog, bool modal)
 {
-    if (!ww || !wl.ok) return;
+    if (!ww) return;
     tt_wl_lock();
     ww->owner_ww = owner; ww->want_dialog = dialog; ww->want_modal = modal;
-    if (owner && std::find(dlg.owned.begin(), dlg.owned.end(), ww) == dlg.owned.end()) dlg.owned.push_back(ww);
-    apply_dialog(ww);
+    auto it = std::find(dlg.owned.begin(), dlg.owned.end(), ww);
+    if (owner) {
+        if (it == dlg.owned.end()) dlg.owned.push_back(ww);
+    } else if (it != dlg.owned.end()) {
+        dlg.owned.erase(it);
+    }
+    if (wl.ok) apply_dialog(ww);
     tt_wl_unlock();
-    flush();
+    if (wl.ok) flush();
 }
 /* test hooks: bit 0 a parent is set, bit 1 an xdg_dialog_v1 exists, bit 2 it is modal */
 int tt_wl_test_dialog(struct tt_wl_window *ww)
@@ -1808,6 +1813,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     }
     ww->activated = ww->pending_act;
     double s = dpi_scale_locked(ww);
+    int prev_app_w = ww->app_w, prev_app_h = ww->app_h;
     int app_surf_w = s > 1.0 ? std::max(1, (int)lround(ww->app_w / s)) : ww->app_w;
     int app_surf_h = s > 1.0 ? std::max(1, (int)lround(ww->app_h / s)) : ww->app_h;
     bool has_pending_size = ww->pending_w > 0 || ww->pending_h > 0;
@@ -1827,12 +1833,17 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
          * the output the surface is on (bug: letterboxed to fs_monitor's size, a stale monitor) */
         int mon = ww->win->fullscreen ? ww->win->fs_monitor : tt_wl_window_monitor(ww);
         if (mon >= 0) {
+            if (!has_pending_size) {
+                /* Lean compositors (e.g. gamescope --expose-wayland) may send 0x0 with FULLSCREEN: adopt output logical bounds. */
+                tt_monitor *m = tt_wl_monitor(mon);
+                if (m && m->logical_w > 0 && m->logical_h > 0) { ww->surf_w = m->logical_w; ww->surf_h = m->logical_h; }
+            }
             int mw = 0, mh = 0;
             tt_user_monitor_size(mon, &mw, &mh);
             if (mw > 0 && mh > 0) { report_w = mw; report_h = mh; }
         }
     }
-    bool sized = compositor_sized;
+    bool sized = compositor_sized || (ww->cfg_fullscreen && (report_w != prev_app_w || report_h != prev_app_h));
     if (!compositor_sized && !ww->cfg_fullscreen && has_pending_size) {
         /* compositor suggested a size for a floating window (e.g. interactive resize); xdg-shell 0 means keep own axis */
         if (ww->resizable) {
@@ -1983,7 +1994,7 @@ void tt_wl::create_roles(struct tt_wl_window *ww)
     size_limits(ww);
     if (ww->fullscreen) {
         tt_monitor *m = tt_wl_monitor(ww->win ? ww->win->fs_monitor : 0);
-        xdg_toplevel_set_fullscreen(ww->top, ((wl_output*)m->output));
+        xdg_toplevel_set_fullscreen(ww->top, m ? ((wl_output*)m->output) : NULL);
     }
     if (ww->maximized) xdg_toplevel_set_maximized(ww->top);   /* also under fullscreen: back to it after */
     ww->icon_on_top = false;   /* a new toplevel: the icon goes on it again */

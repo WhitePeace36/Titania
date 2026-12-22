@@ -3389,6 +3389,23 @@ run "test_p7a_gpu_compute_1440 (Phase 7.1A: OpenCL.dll callback/ABI, nvcuda.dll 
 run "test_p7f1_seq_fuzz_core_1440 (Phase 7.2 Part 1: Core Runtime Differential Multi-Stage Stateful Sequence Fuzzer — io/vm_sync/ws2/user32/com)" "TEST_P7F1_SEQ_FUZZ_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f1_seq_fuzz_core_1440.exe
 run "test_p7f2_seq_fuzz_sec_1440 (Phase 7.2 Part 2: stateful sequence fuzzer — winhttp/wininet, advapi/crypto, gdi/d2d1/dwrite/comctl32/shell32, mf/dshow/wasapi/input)" "TEST_P7F2_SEQ_FUZZ_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f2_seq_fuzz_sec_1440.exe
 run "test_p7m_realworld_matrix_1440 (Phase 7 Wave 7.5: Real-World Launcher, Engine & Installer Validation Matrix)" "TEST_P7M_REALWORLD_MATRIX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7m_realworld_matrix_1440.exe
+run "test_p7b_hybrid_nvapi_gamescope_1440 (Phase 7.1B: Hybrid GPU PRIME/DXCore/D3DKMT/DXGI preference, NVAPI Reflex/HDR/card9, AMD AGS probing, gamescope native Wayland interop)" "TEST_P7B_HYBRID_NVAPI_GAMESCOPE_1440 ALL OK" sh -c '
+  D=$(mktemp -d) || exit 1
+  trap "rm -rf \"$D\"" EXIT
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --setup-drm "Z:$D" &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-default &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" TITANIA_GPU_PREFERENCE=high_performance ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-highperf &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" DRI_PRIME=1 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-highperf &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" MESA_VK_DEVICE_SELECT=1002:744c! ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-highperf &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" TITANIA_GPU_PREFERENCE=pci-0000_03_00_0 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-highperf &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" TITANIA_GPU_PREFERENCE=minimum_power DRI_PRIME=1 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-minpower &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/sw" ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode hybrid-software &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode nvapi-absent &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/nv9" PROTON_ENABLE_NVAPI=0 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode nvapi-absent &&
+  WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D/hyb" PROTON_HIDE_AMD_GPU=1 ../titania test_p7b_hybrid_nvapi_gamescope_1440.exe --mode ags-probe &&
+  python3 -I -c "import os,socket,subprocess,sys; d=sys.argv[1]; s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.bind(d+\"/gamescope-test-7b\"); s.listen(2); s.settimeout(5); env={k:v for k,v in os.environ.items() if k not in (\"WAYLAND_DISPLAY\",\"WAYLAND_SOCKET\")}; env.update({\"XDG_RUNTIME_DIR\":d,\"GAMESCOPE_WAYLAND_DISPLAY\":\"gamescope-test-7b\",\"PIPEWIRE_REMOTE\":\"titania-no-such-server\",\"TITANIA_STRICT\":\"1\"}); p=subprocess.Popen([\"../titania\",\"test_p7b_hybrid_nvapi_gamescope_1440.exe\",\"--mode\",\"gamescope\"],env=env); c,_=s.accept(); c.close(); s.close(); sys.exit(p.wait())" "$D" &&
+  echo "TEST_P7B_HYBRID_NVAPI_GAMESCOPE_1440 ALL OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

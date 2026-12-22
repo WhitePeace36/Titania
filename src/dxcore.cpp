@@ -5,6 +5,7 @@
  */
 #include "com.h"
 #include "display.h"
+#include "util/display_guid.h"
 #include <algorithm>
 #include <new>
 #include <vector>
@@ -133,6 +134,11 @@ struct IDXCoreAdapterFactory : tt::IUnknown {
 };
 
 } // namespace dxcore_ifaces
+
+static inline bool dxcore_is_hardware(const tt_display_adapter &a)
+{
+    return a.pci || a.ven != TT_DISPLAY_FALLBACK_VEN;
+}
 
 static bool dxcore_supports_attribute(const GUID &attr)
 {
@@ -291,9 +297,13 @@ public:
             memcpy(propertyData, &v, sizeof v);
             break;
         }
-        case DXCoreProp_AcgCompatible:
-        case DXCoreProp_IsHardware: {
+        case DXCoreProp_AcgCompatible: {
             uint8_t b = 1;
+            memcpy(propertyData, &b, 1);
+            break;
+        }
+        case DXCoreProp_IsHardware: {
+            uint8_t b = dxcore_is_hardware(ad_) ? 1 : 0;
             memcpy(propertyData, &b, 1);
             break;
         }
@@ -498,16 +508,19 @@ public:
         tt::ScopedLock l(lock_);
         std::stable_sort(adapters_.begin(), adapters_.end(), [&unique, nunique](const DXCoreAdapterImpl *a, const DXCoreAdapterImpl *b) {
             const tt_display_adapter &ai = a->info(), &bi = b->info();
+            bool ahw = dxcore_is_hardware(ai), bhw = dxcore_is_hardware(bi);
             for (size_t i = 0; i < nunique; i++) {
                 switch (unique[i]) {
                 case DXCorePref_Hardware:
-                    /* All enumerated adapters are hardware adapters; preserve order */
+                    if (ahw != bhw) return ahw && !bhw;
                     break;
                 case DXCorePref_MinimumPower:
+                    if (ahw != bhw) return ahw && !bhw;
                     if (ai.integrated != bi.integrated) return ai.integrated && !bi.integrated;
                     if (ai.vram_total != bi.vram_total) return ai.vram_total < bi.vram_total;
                     break;
                 case DXCorePref_HighPerformance:
+                    if (ahw != bhw) return ahw && !bhw;
                     if (ai.integrated != bi.integrated) return !ai.integrated && bi.integrated;
                     if (ai.vram_total != bi.vram_total) return ai.vram_total > bi.vram_total;
                     break;

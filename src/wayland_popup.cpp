@@ -1058,8 +1058,10 @@ uint32_t tt_wl_set_fullscreen(struct tt_wl_window *ww, bool fs, int monitor)
         /* min/max size is double-buffered while set_fullscreen is immediate: lift fixed limits before asking.
          * Commit even while !ww->configured (no buffer is attached yet, so a state-only commit is valid in xdg-shell). */
         if (fs && size_limits(ww) && ww->shown && ww->surface) wl_surface_commit(ww->surface);
-        if (fs) xdg_toplevel_set_fullscreen(ww->top, (struct wl_output *)tt_wl_monitor(monitor)->output);
-        else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
+        if (fs) {
+            tt_monitor *m = tt_wl_monitor(monitor);
+            xdg_toplevel_set_fullscreen(ww->top, m ? (struct wl_output *)m->output : NULL);
+        } else xdg_toplevel_unset_fullscreen(ww->top);   /* xdg_configure restores fixed limits once unfullscreened */
     }
     do fs_seq++; while (!(fs_seq & 0x0FFFFFFF));
     ww->fs_req = fs_seq; ww->fs_req_ns = mono_ns();

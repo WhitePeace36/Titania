@@ -68,11 +68,13 @@ bool tt_amd_gpu_installed(void)
     int s = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
     if (!s) {
         s = -1;
-        if (!amd_hidden())
-            if (DIR *d = opendir("/sys/class/drm")) {
+        if (!amd_hidden()) {
+            const char *root = getenv("TITANIA_DRM_ROOT");
+            if (!root || !*root) root = "/sys/class/drm";
+            if (DIR *d = opendir(root)) {
                 while (dirent *e = readdir(d)) {
                     if (strncmp(e->d_name, "card", 4) || strchr(e->d_name, '-')) continue;
-                    char p[300]; snprintf(p, sizeof p, "/sys/class/drm/%s/device/vendor", e->d_name);
+                    char p[PATH_MAX]; snprintf(p, sizeof p, "%s/%s/device/vendor", root, e->d_name);
                     FILE *f = fopen(p, "re");
                     if (!f) continue;
                     unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
@@ -81,6 +83,7 @@ bool tt_amd_gpu_installed(void)
                 }
                 closedir(d);
             }
+        }
         __atomic_store_n(&state, s, __ATOMIC_RELEASE);
     }
     return s > 0;
@@ -258,8 +261,25 @@ static void enumerate(std::vector<tt_gpu> &out)
     }
     vkDestroyInstance(inst, NULL);
     dlclose(lib);
-    /* DXVK's adapter order: discrete GPUs before integrated ones, otherwise as Vulkan enumerates them */
-    std::stable_sort(out.begin(), out.end(), [](const tt_gpu &a, const tt_gpu &b) { return !a.integrated && b.integrated; });
+    /* DXVK's adapter order: discrete GPUs before integrated ones unless an explicit GPU preference overrides it */
+    tt_gpu_pref pref = tt_gpu_preference_get();
+    if (pref.mode == TT_GPU_PREF_MINIMUM_POWER) {
+        std::stable_sort(out.begin(), out.end(), [](const tt_gpu &a, const tt_gpu &b) { return a.integrated && !b.integrated; });
+    } else if (pref.mode == TT_GPU_PREF_PCI_BDF) {
+        std::stable_sort(out.begin(), out.end(), [&pref](const tt_gpu &a, const tt_gpu &b) {
+            bool am = a.pci && a.domain == pref.domain && a.bus == pref.bus && a.dev == pref.dev && a.func == pref.func;
+            bool bm = b.pci && b.domain == pref.domain && b.bus == pref.bus && b.dev == pref.dev && b.func == pref.func;
+            return am && !bm;
+        });
+    } else if (pref.mode == TT_GPU_PREF_VEN_DEV) {
+        std::stable_sort(out.begin(), out.end(), [&pref](const tt_gpu &a, const tt_gpu &b) {
+            bool am = a.vendor == pref.ven && a.device == pref.dev_id;
+            bool bm = b.vendor == pref.ven && b.device == pref.dev_id;
+            return am && !bm;
+        });
+    } else {
+        std::stable_sort(out.begin(), out.end(), [](const tt_gpu &a, const tt_gpu &b) { return !a.integrated && b.integrated; });
+    }
 }
 
 int tt_gpu_list(const tt_gpu **out)

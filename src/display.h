@@ -78,6 +78,21 @@ void tt_display_set_hdr_override(int i, int mode);
 void tt_display_adapter_info(tt_display_adapter *out);
 void tt_display_adapters(std::vector<tt_display_adapter> &out);
 uint64_t tt_display_adapter_vram_used(const tt_display_adapter &a);
+
+/* Hybrid GPU preference parsed from TITANIA_GPU_PREFERENCE > MESA_VK_DEVICE_SELECT > DRI_PRIME. */
+enum tt_gpu_pref_mode {
+    TT_GPU_PREF_NONE = 0,
+    TT_GPU_PREF_HIGH_PERFORMANCE,
+    TT_GPU_PREF_MINIMUM_POWER,
+    TT_GPU_PREF_PCI_BDF,
+    TT_GPU_PREF_VEN_DEV,
+};
+struct tt_gpu_pref {
+    tt_gpu_pref_mode mode;
+    uint32_t domain, bus, dev, func;
+    uint16_t ven, dev_id;
+};
+tt_gpu_pref tt_gpu_preference_get(void);
 /* device instance IDs: "DISPLAY\DEL40A3\5&...&0&UID..." and "PCI\VEN_....&DEV_....&SUBSYS_........&REV_..\3&..." */
 std::string tt_display_monitor_id(const tt_display_mon &m);
 std::string tt_display_adapter_id(const tt_display_adapter &a);

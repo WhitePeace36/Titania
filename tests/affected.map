@@ -8544,3 +8544,15 @@ tests/seq_fuzz/seq_fuzz_core.c ^test_p7f1_seq_fuzz_core_1440\b
 tests/seq_fuzz/diff_run.py     ^test_p7f1_seq_fuzz_core_1440\b
 tests/test_p7f2_seq_fuzz_sec_1440.c ^test_p7f2_seq_fuzz_sec_1440\b
 tests/test_p7m_realworld_matrix_1440.c ^test_p7m_realworld_matrix_1440\b
+src/display.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore|display)\b
+src/display.h                  ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore|display)\b
+src/dxcore.cpp                 ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore)\b
+src/d3dkmt.cpp                 ^(test_p7b_hybrid_nvapi_gamescope_1440|dxcore)\b
+src/vulkan.cpp                 ^(test_p7b_hybrid_nvapi_gamescope_1440|vkinfo|vkwsi)\b
+src/proton.cpp                 ^(test_p7b_hybrid_nvapi_gamescope_1440|nvapi|proton)\b
+src/amd_ags.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|amdlibs)\b
+src/amd_gpu.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|amdlibs)\b
+src/wayland.cpp                ^(test_p7b_hybrid_nvapi_gamescope_1440|wlhints)\b
+src/wayland_surface.cpp        ^(test_p7b_hybrid_nvapi_gamescope_1440|wlhints)\b
+src/wayland_popup.cpp          ^(test_p7b_hybrid_nvapi_gamescope_1440|wlhints)\b
+tests/test_p7b_hybrid_nvapi_gamescope_1440.c ^test_p7b_hybrid_nvapi_gamescope_1440\b

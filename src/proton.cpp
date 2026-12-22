@@ -320,18 +320,33 @@ static bool nvidia_gpu(void)
             if (hit) return true;
         }
     }
-    for (int i = 0; i < 8; i++) {
-        char p[4096]; snprintf(p, sizeof p, "%s/card%d/device/vendor", root, i);
-        FILE *f = fopen(p, "re");
-        if (!f) continue;
-        unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
-        fclose(f);
-        if (v == 0x10de) return true;
+    if (DIR *d = opendir(root)) {
+        bool hit = false;
+        for (dirent *e = readdir(d); !hit && e; e = readdir(d)) {
+            if (strncmp(e->d_name, "card", 4) || !e->d_name[4]) continue;
+            bool digits = true;
+            for (const char *q = e->d_name + 4; *q; q++) if (*q < '0' || *q > '9') { digits = false; break; }
+            if (!digits) continue;
+            char p[4096]; snprintf(p, sizeof p, "%s/%s/device/vendor", root, e->d_name);
+            FILE *f = fopen(p, "re");
+            if (!f) continue;
+            unsigned v = 0; if (fscanf(f, "%x", &v) != 1) v = 0;
+            fclose(f);
+            if (v == 0x10de) hit = true;
+        }
+        closedir(d);
+        if (hit) return true;
     }
     return false;
 }
-/* Proton: use_nvapi = not disablenvapi or forcenvapi */
-static bool nvapi_enabled(void) { return env_on("PROTON_FORCE_NVAPI") || (!env_on("PROTON_DISABLE_NVAPI") && nvidia_gpu()); }
+/* Proton: use_nvapi = forcenvapi || (!disablenvapi && PROTON_ENABLE_NVAPI!=0 && nvidia_gpu) */
+static bool nvapi_enabled(void)
+{
+    if (env_on("PROTON_FORCE_NVAPI")) return true;
+    if (env_on("PROTON_DISABLE_NVAPI")) return false;
+    if (const char *en = getenv("PROTON_ENABLE_NVAPI"); en && !strcmp(en, "0")) return false;
+    return nvidia_gpu();
+}
 
 static bool exists_ci(const std::string &dir, const char *name, char *out, size_t n)
 {
@@ -835,12 +850,16 @@ static std::string nvidia_wine_dir(void)
     }
     for (const char *d : { "/usr/lib64", "/usr/lib/x86_64-linux-gnu", "/usr/lib", "/lib64", "/lib/x86_64-linux-gnu", "/run/opengl-driver/lib" }) libs.push_back(d);
     for (const std::string &d : libs) {
-        char real[4096];
-        if (!realpath((d + "/libGLX_nvidia.so.0").c_str(), real)) continue;
-        std::string w = std::string(real, strrchr(real, '/') - real) + "/nvidia/wine";
-        if (has(w)) return w;
+        for (const char *so : { "/libGLX_nvidia.so.0", "/libnvidia-ngx.so.1" }) {
+            char real[4096];
+            if (!realpath((d + so).c_str(), real)) continue;
+            const char *slash = strrchr(real, '/');
+            if (!slash) continue;
+            std::string w = std::string(real, slash - real) + "/nvidia/wine";
+            if (has(w)) return w;
+        }
     }
-    for (const char *d : { "/usr/lib/nvidia/wine", "/usr/lib64/nvidia/wine", "/usr/lib/x86_64-linux-gnu/nvidia/wine" }) if (has(d)) return d;
+    for (const char *d : { "/usr/lib/nvidia/wine", "/usr/lib64/nvidia/wine", "/usr/lib/x86_64-linux-gnu/nvidia/wine", "/usr/lib/x86_64-linux-gnu/nvidia/current/nvidia/wine" }) if (has(d)) return d;
     return "";
 }
 /* Stage the driver's nvngx files into system32 via reflink/copy (never symlinks, so neither realpath()
@@ -908,6 +927,13 @@ static void nvapi_vkreflex_layer(void)
  * glibc): the host environment that host libraries read (the Vulkan loader, the AMD layer) */
 void tt_proton_host_env_init(void)
 {
+    /* Native-Wayland gamescope (--expose-wayland): propagate GAMESCOPE_WAYLAND_DISPLAY when
+     * WAYLAND_DISPLAY and WAYLAND_SOCKET are both unset so Wayland, Vulkan WSI, and EGL share it. */
+    const char *wl_disp = getenv("WAYLAND_DISPLAY");
+    const char *wl_sock = getenv("WAYLAND_SOCKET");
+    const char *gs_disp = getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    if ((!wl_disp || !*wl_disp) && (!wl_sock || !*wl_sock) && gs_disp && *gs_disp)
+        setenv("WAYLAND_DISPLAY", gs_disp, 0);
     { extern void tt_vk_host_env_init(void); tt_vk_host_env_init(); }
     proton_init();
     if ((proton_root.empty() && bundled_nvapi.empty()) || !nvapi_enabled()) return;

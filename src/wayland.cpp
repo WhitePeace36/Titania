@@ -1303,7 +1303,14 @@ static void init_headless_test_monitors(void)
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
 static void wl_init(void)
 {
-    wl.display = wl_display_connect(NULL);
+    const char *wl_disp = getenv("WAYLAND_DISPLAY");
+    const char *wl_sock = getenv("WAYLAND_SOCKET");
+    const char *gs_disp = getenv("GAMESCOPE_WAYLAND_DISPLAY");
+    if ((!wl_disp || !*wl_disp) && (!wl_sock || !*wl_sock) && gs_disp && *gs_disp) {
+        wl.display = wl_display_connect(gs_disp);
+        if (wl.display) TT_TRACE("wayland: connected via GAMESCOPE_WAYLAND_DISPLAY=%s\n", gs_disp);
+    }
+    if (!wl.display) wl.display = wl_display_connect(NULL);
     if (!wl.display) {
         init_headless_test_monitors();
         tt_log("no Wayland compositor (WAYLAND_DISPLAY unset?) - windows will be headless\n");
