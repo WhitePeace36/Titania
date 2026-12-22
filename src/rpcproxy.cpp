@@ -674,7 +674,7 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
     CStdStubBuffer_ *s;
     if (info->pDelegatedIIDs && info->pDelegatedIIDs[index]) {
         DelegatingStub *d = (DelegatingStub *)calloc(1, sizeof *d);
-        if (!d) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+        if (!d) { if (obj && tt::com_outer_slot_ok(obj, 2)) { tt::AppCall app; obj->Release(); } return E_OUTOFMEMORY; }
         d->lpForwardingVtbl = get_stub_fwd_vtbl();
         d->stub.lpVtbl = &vt->Vtbl;
         d->stub.RefCount = 1;
@@ -689,7 +689,7 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
         s = &d->stub;
     } else {
         s = (CStdStubBuffer_ *)calloc(1, sizeof *s);
-        if (!s) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+        if (!s) { if (obj && tt::com_outer_slot_ok(obj, 2)) { tt::AppCall app; obj->Release(); } return E_OUTOFMEMORY; }
     }
     s->lpVtbl = &vt->Vtbl;
     s->RefCount = 1;

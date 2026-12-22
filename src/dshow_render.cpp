@@ -1268,6 +1268,7 @@ public:
         else if ((iid == IID_IVMRAspectRatioControl9_ && kind_ == KIND_VMR9) || (iid == IID_IVMRAspectRatioControl_ && kind_ == KIND_VMR7))
             p = static_cast<IVMRAspectRatioControl_ *>(&ar_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) {
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) { *out = nullptr; return E_FAIL; }
             auto *n = new (std::nothrow) AllocNotify(notify9_state_);
             if (!n) { *out = nullptr; return E_OUTOFMEMORY; }
             *out = static_cast<IVMRSurfaceAllocatorNotify9_ *>(n);

@@ -2008,8 +2008,8 @@ static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnk
     if (!agg) return E_INVALIDARG;
     if (pHandler) { tt::AppCall app; pHandler->AddRef(); }
     tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
-    if (old) { tt::AppCall app; old->Release(); }
     agg->Release();
+    if (old && tt::com_outer_slot_ok(old, 2)) { tt::AppCall app; old->Release(); }
     return S_OK;
 }
 

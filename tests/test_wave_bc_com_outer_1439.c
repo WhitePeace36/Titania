@@ -80,6 +80,8 @@ static const CLSID kCLSID_MemoryAllocator =
     { 0x1e651cc0, 0xb199, 0x11d0, { 0x82, 0x12, 0x00, 0xc0, 0x4f, 0xc3, 0x2c, 0x45 } };
 static const IID kIID_IBaseFilter =
     { 0x56a86895, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+static const IID kIID_IMediaSeeking =
+    { 0x36b73880, 0xc2c8, 0x11cf, { 0x8b, 0x46, 0x00, 0x80, 0x5f, 0x6c, 0xef, 0x60 } };
 static const IID kIID_IFilterGraph =
     { 0x56a8689f, 0x0ad4, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
 static const CLSID kCLSID_ITSProtocol =
@@ -502,12 +504,19 @@ static void test_dshow_base_filter(void)
                                   &IID_IUnknown, (void **)&inner);
     CHECK(hr == S_OK && inner != NULL, "NullRenderer agg hr=%#lx", (unsigned long)hr);
     if (inner) {
-        IUnknown *bf = NULL;
+        IUnknown *bf = NULL, *ms = NULL;
         hr = IUnknown_QueryInterface(inner, &kIID_IBaseFilter, (void **)&bf);
         CHECK(hr == S_OK && bf != NULL, "NullRenderer QI(IBaseFilter) hr=%#lx", (unsigned long)hr);
         if (bf) {
             exercise_delegating_iface("DShow/BaseFilter", &outer, bf, inner, &kIID_IBaseFilter);
             IUnknown_Release(bf);
+        }
+        /* query_extra path (Renderer::query_extra -> IMediaSeeking) must also reject corrupt outer slot 1 */
+        hr = IUnknown_QueryInterface(inner, &kIID_IMediaSeeking, (void **)&ms);
+        CHECK(hr == S_OK && ms != NULL, "NullRenderer QI(IMediaSeeking) hr=%#lx", (unsigned long)hr);
+        if (ms) {
+            exercise_delegating_iface("DShow/BaseFilter/query_extra", &outer, ms, inner, &kIID_IMediaSeeking);
+            IUnknown_Release(ms);
         }
         IUnknown_Release(inner);
     }
@@ -619,6 +628,73 @@ static void test_ole32_psfactory_and_combase_avifile(void)
                     exercise_delegating_iface("CoGetStdMarshalEx", &outer, m, inner, &IID_IMarshal);
                     IUnknown_Release(m);
                 }
+                IUnknown_Release(inner);
+            }
+        }
+        /* InternalCreateIdentityHandler, InternalCreateCAggId, InternalCAggIdSetHandler */
+        typedef HRESULT (WINAPI *icih_t)(IUnknown *, DWORD, void *, DWORD, const GUID *, void **);
+        typedef HRESULT (WINAPI *iccai_t)(const GUID *, DWORD, IUnknown *, const GUID *, void **);
+        typedef HRESULT (WINAPI *icaish_t)(IUnknown *, IUnknown *);
+        icih_t pCreateStdId = (icih_t)GetProcAddress(hcb, "InternalCreateIdentityHandler");
+        iccai_t pCreateAggId = (iccai_t)GetProcAddress(hcb, "InternalCreateCAggId");
+        icaish_t pSetHandler = (icaish_t)GetProcAddress(hcb, "InternalCAggIdSetHandler");
+        CHECK(pCreateStdId != NULL && pCreateAggId != NULL && pSetHandler != NULL,
+              "GetProcAddress(combase internal identity exports)");
+        if (pCreateStdId) {
+            GuestOuter outer;
+            outer_init(&outer);
+            IUnknown *inner = NULL;
+            hr = pCreateStdId((IUnknown *)&outer, 0, NULL, 0, &IID_IUnknown, (void **)&inner);
+            CHECK(hr == S_OK && inner != NULL, "InternalCreateIdentityHandler hr=%#lx", (unsigned long)hr);
+            if (inner) {
+                IUnknown *m = NULL;
+                hr = IUnknown_QueryInterface(inner, &IID_IMarshal, (void **)&m);
+                CHECK(hr == S_OK && m != NULL, "StdIdentityHandler QI(IMarshal) hr=%#lx", (unsigned long)hr);
+                if (m) {
+                    exercise_delegating_iface("StdIdentityMarshalTearOff", &outer, m, inner, &IID_IMarshal);
+                    IUnknown_Release(m);
+                }
+                IUnknown_Release(inner);
+            }
+        }
+        if (pCreateAggId && pSetHandler) {
+            GuestOuter outer, h1, h2;
+            outer_init(&outer);
+            outer_init(&h1);
+            outer_init(&h2);
+            IUnknown *inner = NULL;
+            hr = pCreateAggId(&kCLSID_SystemClock, 0, (IUnknown *)&outer, &IID_IUnknown, (void **)&inner);
+            CHECK(hr == S_OK && inner != NULL, "InternalCreateCAggId hr=%#lx", (unsigned long)hr);
+            if (inner) {
+                IUnknown *m = NULL;
+                hr = IUnknown_QueryInterface(inner, &IID_IMarshal, (void **)&m);
+                CHECK(hr == S_OK && m != NULL, "AggIdHandler QI(IMarshal) hr=%#lx", (unsigned long)hr);
+                if (m) {
+                    exercise_delegating_iface("AggIdMarshalTearOff", &outer, m, inner, &IID_IMarshal);
+                    IUnknown_Release(m);
+                }
+                /* Set guest handler h1, corrupt h1->lpVtbl, then replace via InternalCAggIdSetHandler -> no crash */
+                hr = pSetHandler(inner, (IUnknown *)&h1);
+                CHECK(hr == S_OK && h1.refs == 2, "InternalCAggIdSetHandler(h1) hr=%#lx refs=%ld",
+                      (unsigned long)hr, h1.refs);
+                h1.lpVtbl = NULL;
+                hr = pSetHandler(inner, (IUnknown *)&h2);
+                CHECK(hr == S_OK && h2.refs == 2, "InternalCAggIdSetHandler(replace corrupt h1) hr=%#lx refs=%ld",
+                      (unsigned long)hr, h2.refs);
+                h1.lpVtbl = &g_outer_vtbl;
+
+                /* Unwind in old handler Release() under AppCall must be caught cleanly by VEH without leaking agg */
+                h2.release_fault = 2;
+                g_veh_code = 0;
+                if (setjmp(g_veh_jb) == 0) {
+                    g_veh_armed = 1;
+                    (void)pSetHandler(inner, NULL);
+                    g_veh_armed = 0;
+                }
+                h2.release_fault = 0;
+                CHECK(g_veh_code == EXCEPTION_ACCESS_VIOLATION, "InternalCAggIdSetHandler(old AV) code=%#lx",
+                      (unsigned long)g_veh_code);
+
                 IUnknown_Release(inner);
             }
         }

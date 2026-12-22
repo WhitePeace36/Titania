@@ -1151,13 +1151,19 @@ HRESULT BaseFilter::inner_qi(const GUID &iid, void **out)
     *out = nullptr;
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    bool outer_ok = !outer_ || tt::com_outer_slot_ok(outer_, 1);
     if ((!outer_ && *piid == IID_IUnknown) || *piid == IID_IPersist || *piid == IID_IMediaFilter || *piid == IID_IBaseFilter) {
-        if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
+        if (!outer_ok) return E_FAIL;
         AddRef();
         *out = static_cast<IBaseFilter_ *>(this);
         return S_OK;
     }
-    return query_extra(*piid, out);
+    HRESULT hr = query_extra(*piid, out);
+    if (hr == S_OK && !outer_ok) {
+        *out = nullptr;
+        return E_FAIL;
+    }
+    return hr;
 }
 HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
 {
