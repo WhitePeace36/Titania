@@ -70,7 +70,7 @@ struct Combo : tt::ctl_base {
     Combo *next;        /* the list of live ones, under combos_lock */
     HWND hwnd, parent, edit, list;
     UINT style;
-    bool unicode, dropped, extended_ui, focused, pressed, resizing, v6;
+    bool unicode, dropped, extended_ui, focused, pressed, resizing, v6, in_sync;
     bool redraw = true;
     bool popup;         /* the open list is an xdg_popup (else a child) */
     DWORD cancel_tick;  /* when a click outside closed the popup list */
@@ -248,7 +248,9 @@ void sync_text(Combo *c, bool immediate_paint = false)
         return;
     }
     if (i < 0) {
+        c->in_sync = true;
         send(c->edit, 0x000C /* WM_SETTEXT */, 0, c->unicode ? (LPARAM)u"" : (LPARAM)"");
+        c->in_sync = false;
         if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
         return;
     }
@@ -257,7 +259,11 @@ void sync_text(Combo *c, bool immediate_paint = false)
     void *buf = calloc((size_t)n + 1, c->unicode ? 2 : 1);
     if (!buf) return;
     send(c->list, LB_GETTEXT, (WPARAM)i, (LPARAM)buf);
-    if (!c->dead) send(c->edit, 0x000C, 0, (LPARAM)buf);
+    if (!c->dead) {
+        c->in_sync = true;
+        send(c->edit, 0x000C, 0, (LPARAM)buf);
+        c->in_sync = false;
+    }
     free(buf);
     if (!c->dead && c->focused) send(c->edit, 0x00B1 /* EM_SETSEL */, 0, 0x7FFFFFFF /* INT_MAX */);
 }
@@ -894,6 +900,7 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         } else if (from == c->edit && c->edit) {
             if (code == 0x100 /* EN_SETFOCUS */) focus_change(c, true, nullptr);
             else if (code == 0x300 /* EN_CHANGE */) {
+                if (c->in_sync) return 0;
                 notify(c, CBN_EDITCHANGE);
                 if (c->dropped) {   /* the list follows what is typed */
                     int n = (int)send(c->edit, 0x000E, 0, 0);
@@ -905,7 +912,9 @@ LRESULT WINAPI combo_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
                     if (i >= 0) send(c->list, LB_SETTOPINDEX, (WPARAM)i, 0);
                     free(buf);
                 }
-            } else if (code == 0x400 /* EN_UPDATE */) notify(c, CBN_EDITUPDATE);
+            } else if (code == 0x400 /* EN_UPDATE */) {
+                if (!c->in_sync) notify(c, CBN_EDITUPDATE);
+            }
         }
         return 0;
     }

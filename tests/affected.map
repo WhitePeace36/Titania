@@ -8130,3 +8130,7 @@ tests/test_wave_bp_http_com_1439.c ^wave_bp_http_com_1439\b
 src/comdlg.cpp                 ^wave_bq_sec_ldap_1439\b
 src/wldap32.cpp                ^wave_bq_sec_ldap_1439\b
 tests/test_wave_bq_sec_ldap_1439.c ^wave_bq_sec_ldap_1439\b
+src/controls.cpp               ^(test_wave_br_mdi_scroll_1439|wave_1084_user32_mdi_menu|wave_1117_sweep90_u32_mdi_dlg)\b
+src/scrollbar.cpp              ^(test_wave_br_mdi_scroll_1439|nonclient)\b
+src/combobox.cpp               ^(test_wave_br_mdi_scroll_1439|combobox|wave_am_comctl_combo_1439)\b
+tests/test_wave_br_mdi_scroll_1439.c ^test_wave_br_mdi_scroll_1439\b

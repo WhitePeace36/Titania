@@ -267,7 +267,6 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
     memcpy(&copy, arg, in_bytes);
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) return 0;
     int ret, action = 0;   /* 1 refresh, 2 hide, 4 show */
-    bool pos_changed = false;
     UINT new_flags;
     /* SIF_DISABLENOSCROLL sets a SCROLLBAR control's arrows only when redrawn while really visible, and never
      * its window's enabled state: only EnableScrollBar changes that (Wine user32:scroll 658/680/684, Win11 26100) */
@@ -303,15 +302,17 @@ int set_info(HWND h, int bar, const SCROLLINFO_ *arg, BOOL redraw_now)
             }
             if (ctl_arrows && s->flags != new_flags) { s->flags = new_flags; action |= 1; }
         }
-        if (s->pos != prev) pos_changed = true;
         ret = (si->fMask & SIF_RETURNPREV) ? prev : s->pos;
     }
     if (action & 2) show_bar(h, bar, false);
     else if ((action & 4) && show_bar(h, bar, true)) {}
     else if (redraw_now || (action & 1)) redraw(h, bar);
-    if (pos_changed && bar != SB_CTL) {
-        UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
-        if (NotifyWinEvent_) NotifyWinEvent_(0x800Eu /* EVENT_OBJECT_VALUECHANGE */, h, bar == SB_HORZ ? -6 /* OBJID_HSCROLL */ : -5 /* OBJID_VSCROLL */, 0);
+    if (redraw_now && bar != SB_CTL) {
+        if (tt_window *w2 = tt_window_get(h); w2 && !w2->destroyed &&
+            (w2->style & (bar == SB_HORZ ? WS_HSCROLL_ : WS_VSCROLL_))) {
+            UI("user32", NotifyWinEvent, void (WINAPI *)(DWORD, HWND, LONG, LONG));
+            if (NotifyWinEvent_) NotifyWinEvent_(0x800Eu /* EVENT_OBJECT_VALUECHANGE */, h, bar == SB_HORZ ? -6 /* OBJID_HSCROLL */ : -5 /* OBJID_VSCROLL */, 0);
+        }
     }
     return ret;
 }
@@ -513,7 +514,13 @@ static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
 }
 static WINAPI BOOL tt_GetScrollInfo(HWND h, int bar, SCROLLINFO_ *si)
 {
-    return bar == SB_CTL ? (BOOL)sbm(h, 0x00EA /* SBM_GETSCROLLINFO */, 0, (LPARAM)si) : get_info(h, bar, si);
+    if (bar == SB_CTL) {
+        if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        send(h, 0x00EA /* SBM_GETSCROLLINFO */, 0, (LPARAM)si);
+        return TRUE;
+    }
+    return get_info(h, bar, si);
 }
 static WINAPI int tt_SetScrollPos(HWND h, int bar, int pos, BOOL redraw_now)
 {
@@ -561,7 +568,12 @@ static BOOL get_range(HWND h, int bar, int *lo, int *hi)
 }
 static WINAPI BOOL tt_GetScrollRange(HWND h, int bar, int *lo, int *hi)
 {
-    return bar == SB_CTL ? (BOOL)sbm(h, 0x00E3 /* SBM_GETRANGE */, (WPARAM)lo, (LPARAM)hi) : get_range(h, bar, lo, hi);
+    if (bar == SB_CTL) {
+        if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        send(h, 0x00E3 /* SBM_GETRANGE */, (WPARAM)lo, (LPARAM)hi);
+        return TRUE;
+    }
+    return get_range(h, bar, lo, hi);
 }
 static WINAPI BOOL tt_ShowScrollBar(HWND h, int bar, BOOL show)
 {
@@ -820,6 +832,67 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
         if (upd) *upd = {};
         return 1 /* NULLREGION */;
     }
+    if ((w->style & 0x02000000u /* WS_CLIPCHILDREN */) && !(flags & 0x1 /* SW_SCROLLCHILDREN */)) {
+        std::vector<RECT> kids;
+        for (HWND c = GetWindow_(h, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+            tt_window *cw = tt_window_get(c);
+            if (cw && !cw->destroyed && (cw->style & 0x10000000u /* WS_VISIBLE */)) kids.push_back(cw->rect);
+        }
+        if (!kids.empty()) {
+            UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
+            UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
+            UI("gdi32", OffsetRgn, int (WINAPI *)(HANDLE, int, int));
+            UI("gdi32", GetRgnBox, int (WINAPI *)(HANDLE, RECT *));
+            UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
+            UI("user32", GetUpdateRgn, int (WINAPI *)(HWND, HANDLE, BOOL));
+            UI("user32", RedrawWindow, BOOL (WINAPI *)(HWND, const RECT *, HANDLE, UINT));
+            bool inv = (flags & (0x2 /* SW_INVALIDATE */ | 0x4 /* SW_ERASE */)) != 0;
+            bool erase = (flags & 0x4 /* SW_ERASE */) != 0;
+            HANDLE vis = CreateRectRgn_(cl.left, cl.top, cl.right, cl.bottom);
+            for (const RECT &kr : kids) {
+                HANDLE crgn = CreateRectRgn_(kr.left, kr.top, kr.right, kr.bottom);
+                CombineRgn_(vis, vis, crgn, 4 /* RGN_DIFF */);
+                DeleteObject_(crgn);
+            }
+            HANDLE src_r = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom);
+            HANDLE all = CreateRectRgn_(0, 0, 0, 0);
+            CombineRgn_(all, src_r, vis, 1 /* RGN_AND */);
+            HANDLE dst_valid = CreateRectRgn_(0, 0, 0, 0);
+            CombineRgn_(dst_valid, all, nullptr, 5 /* RGN_COPY */);
+            OffsetRgn_(dst_valid, dx, dy);
+            CombineRgn_(dst_valid, dst_valid, vis, 1 /* RGN_AND */);
+            HANDLE dst_area = CreateRectRgn_(0, 0, 0, 0);
+            CombineRgn_(dst_area, src_r, nullptr, 5 /* RGN_COPY */);
+            OffsetRgn_(dst_area, dx, dy);
+            CombineRgn_(dst_area, dst_area, vis, 1 /* RGN_AND */);
+            HANDLE res = CreateRectRgn_(0, 0, 0, 0);
+            CombineRgn_(res, all, dst_area, 2 /* RGN_OR */);
+            int type = CombineRgn_(res, res, dst_valid, 4 /* RGN_DIFF */);
+            if (inv && GetUpdateRgn_) {
+                HANDLE cur_upd = CreateRectRgn_(0, 0, 0, 0);
+                if (GetUpdateRgn_(h, cur_upd, FALSE) > 1) {
+                    HANDLE shifted = CreateRectRgn_(0, 0, 0, 0), kept = CreateRectRgn_(0, 0, 0, 0);
+                    CombineRgn_(shifted, cur_upd, all, 1 /* RGN_AND */);
+                    OffsetRgn_(shifted, dx, dy);
+                    CombineRgn_(shifted, shifted, vis, 1 /* RGN_AND */);
+                    CombineRgn_(kept, cur_upd, vis, 1 /* RGN_AND */);
+                    CombineRgn_(res, res, shifted, 2 /* RGN_OR */);
+                    type = CombineRgn_(res, res, kept, 2 /* RGN_OR */);
+                    DeleteObject_(shifted); DeleteObject_(kept);
+                }
+                DeleteObject_(cur_upd);
+            }
+            if (inv && type > 1 && RedrawWindow_)
+                RedrawWindow_(h, nullptr, res, 0x0001u /* RDW_INVALIDATE */ | (erase ? 0x0004u /* RDW_ERASE */ : 0u));
+            if (rgn) CombineRgn_(rgn, res, nullptr, 5 /* RGN_COPY */);
+            if (upd) {
+                if (type > 1) GetRgnBox_(res, upd); else *upd = {};
+            }
+            DeleteObject_(vis); DeleteObject_(src_r); DeleteObject_(all);
+            DeleteObject_(dst_valid); DeleteObject_(dst_area); DeleteObject_(res);
+            return type > 0 ? type : 1;
+        }
+    }
     return tt_scroll_window_update(h, dx, dy, &moved, &cl, rgn, upd,
                                    (flags & (0x2 /* SW_INVALIDATE */ | 0x4 /* SW_ERASE */)) != 0,
                                    (flags & 0x4 /* SW_ERASE */) != 0);
@@ -831,9 +904,14 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     UI("gdi32", GetClipBox, int (WINAPI *)(HDC, RECT *));
     UI("gdi32", CreateRectRgn, HANDLE (WINAPI *)(int, int, int, int));
     UI("gdi32", CombineRgn, int (WINAPI *)(HANDLE, HANDLE, HANDLE, int));
+    UI("gdi32", OffsetRgn, int (WINAPI *)(HANDLE, int, int));
+    UI("gdi32", GetRandomRgn, int (WINAPI *)(HDC, HANDLE, int));
+    UI("gdi32", GetDCOrgEx, BOOL (WINAPI *)(HDC, POINT *));
     UI("gdi32", GetRgnBox, int (WINAPI *)(HANDLE, RECT *));
     UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
     UI("user32", IntersectRect, BOOL (WINAPI *)(RECT *, const RECT *, const RECT *));
+    UI("user32", WindowFromDC, HWND (WINAPI *)(HDC));
+    UI("user32", GetAncestor, HWND (WINAPI *)(HWND, UINT));
     if ((scroll && !tt_mem_readable(scroll, sizeof(RECT))) || (clip && !tt_mem_readable(clip, sizeof(RECT))) ||
         (upd && !tt_mem_writable(upd, sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     RECT box;
@@ -848,11 +926,62 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };
     if (!IntersectRect_(&dst, &dst, &cl)) dst = {};
     if (!rect_empty(dst)) gdi(dc).blit(dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, dc, dst.left - dx, dst.top - dy);
-    HANDLE all = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom), got = CreateRectRgn_(dst.left, dst.top, dst.right, dst.bottom);
+    HANDLE vis = CreateRectRgn_(cl.left, cl.top, cl.right, cl.bottom);
+    HANDLE tmp = CreateRectRgn_(0, 0, 0, 0);
+    if (GetRandomRgn_ && GetRandomRgn_(dc, tmp, 4 /* SYSRGN */) == 1) {
+        if (HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr) {
+            POINT org = {};
+            if (GetDCOrgEx_) GetDCOrgEx_(dc, &org);
+            HWND top = GetAncestor_ ? GetAncestor_(hw, 2 /* GA_ROOT */) : hw;
+            RECT sr = {};
+            window_rect(top ? top : hw, &sr);
+            OffsetRgn_(tmp, -(sr.left + org.x), -(sr.top + org.y));
+        }
+        CombineRgn_(vis, vis, tmp, 1 /* RGN_AND */);
+    }
+    if (HWND hw = WindowFromDC_ ? WindowFromDC_(dc) : nullptr) {
+        if (tt_window *w = tt_window_get(hw); w && !w->destroyed) {
+            UI("user32", GetWindow, HWND (WINAPI *)(HWND, UINT));
+            if (w->parent && (w->style & 0x04000000u /* WS_CLIPSIBLINGS */) && GetWindow_) {
+                LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+                for (HWND s = GetWindow_(w->parent, 5 /* GW_CHILD */); s && s != hw; s = GetWindow_(s, 2 /* GW_HWNDNEXT */)) {
+                    tt_window *sw = tt_window_get(s);
+                    if (!sw || sw->destroyed || !(sw->style & 0x10000000u /* WS_VISIBLE */)) continue;
+                    HANDLE srgn = CreateRectRgn_(sw->rect.left - ox, sw->rect.top - oy, sw->rect.right - ox, sw->rect.bottom - oy);
+                    CombineRgn_(vis, vis, srgn, 4 /* RGN_DIFF */);
+                    DeleteObject_(srgn);
+                }
+            }
+            if ((w->style & 0x02000000u /* WS_CLIPCHILDREN */) && GetWindow_) {
+                for (HWND c = GetWindow_(hw, 5 /* GW_CHILD */); c; c = GetWindow_(c, 2 /* GW_HWNDNEXT */)) {
+                    tt_window *cw = tt_window_get(c);
+                    if (!cw || cw->destroyed || !(cw->style & 0x10000000u /* WS_VISIBLE */)) continue;
+                    HANDLE crgn = CreateRectRgn_(cw->rect.left, cw->rect.top, cw->rect.right, cw->rect.bottom);
+                    CombineRgn_(vis, vis, crgn, 4 /* RGN_DIFF */);
+                    DeleteObject_(crgn);
+                }
+            }
+        }
+    }
+    if (GetRandomRgn_ && GetRandomRgn_(dc, tmp, 3 /* APIRGN */) == 1)
+        CombineRgn_(vis, vis, tmp, 1 /* RGN_AND */);
+    HANDLE src_r = CreateRectRgn_(moved.left, moved.top, moved.right, moved.bottom);
+    HANDLE all = CreateRectRgn_(0, 0, 0, 0);
+    CombineRgn_(all, src_r, vis, 1 /* RGN_AND */);
+    HANDLE got = CreateRectRgn_(0, 0, 0, 0);
+    CombineRgn_(got, all, nullptr, 5 /* RGN_COPY */);
+    OffsetRgn_(got, dx, dy);
+    CombineRgn_(got, got, vis, 1 /* RGN_AND */);
+    HANDLE dst_area = CreateRectRgn_(0, 0, 0, 0);
+    CombineRgn_(dst_area, src_r, nullptr, 5 /* RGN_COPY */);
+    OffsetRgn_(dst_area, dx, dy);
+    CombineRgn_(dst_area, dst_area, vis, 1 /* RGN_AND */);
+    CombineRgn_(all, all, dst_area, 2 /* RGN_OR */);
     CombineRgn_(all, all, got, 4 /* RGN_DIFF */);
     if (rgn) CombineRgn_(rgn, all, nullptr, 5 /* RGN_COPY */);
     if (upd) GetRgnBox_(all, upd);
-    DeleteObject_(all); DeleteObject_(got);
+    DeleteObject_(vis); DeleteObject_(tmp); DeleteObject_(src_r);
+    DeleteObject_(all); DeleteObject_(got); DeleteObject_(dst_area);
     return TRUE;
 }
 static WINAPI BOOL tt_ScrollWindow(HWND h, int dx, int dy, const RECT *r, const RECT *clip)
