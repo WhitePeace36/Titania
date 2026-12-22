@@ -818,7 +818,7 @@ static int process_info_tests(void)
 #ifdef _WIN64
     const LONG icb_set = 0;
 #else
-    const LONG icb_set = (LONG)0xC00000BB;
+    const LONG icb_set = (LONG)0xC0000004;   /* Win11 26100 WoW64: lengths other than 4 or 12 -> STATUS_INFO_LENGTH_MISMATCH */
 #endif
     BYTE icb_big[32] = { 0 };
     /* clearing (a NULL callback, as the struct or a bare pointer) succeeds on 32-bit too (golden x86

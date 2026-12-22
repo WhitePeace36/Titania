@@ -2086,10 +2086,15 @@ public:
         *out = this;
         return (HRESULT)0x000401E2; /* MK_S_REDUCED_TO_SELF */
     }
-    HRESULT WINAPI ComposeWith(ttcom::IMoniker *, BOOL, ttcom::IMoniker **out) override
+    HRESULT WINAPI ComposeWith(ttcom::IMoniker *right, BOOL only_if_not_generic, ttcom::IMoniker **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-        return E_NOTIMPL;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!right || !tt_probe_com_iface(right)) return E_INVALIDARG;
+        if (only_if_not_generic) return (HRESULT)0x800401E2u; /* MK_E_NEEDGENERIC */
+        typedef HRESULT (WINAPI *cgc_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **);
+        auto fn = (cgc_t)tt_builtin_lookup("ole32", "CreateGenericComposite");
+        return fn ? fn(this, right, out) : E_FAIL;
     }
     /* Non-composite (atomic) moniker returns S_OK with *out = NULL per MSDN IMoniker::Enum. */
     static HRESULT enum_atomic_moniker(ttcom::IEnumMoniker **out)
@@ -2127,7 +2132,11 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsRunning(ttcom::IBindCtx *, ttcom::IMoniker *, ttcom::IMoniker *) override { return S_FALSE; }
-    HRESULT WINAPI GetTimeOfLastChange(ttcom::IBindCtx *, ttcom::IMoniker *, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetTimeOfLastChange(ttcom::IBindCtx *, ttcom::IMoniker *, void *ft) override
+    {
+        if (!ft || !tt_mem_writable(ft, 8)) return E_POINTER;
+        return (HRESULT)0x800401E3u; /* MK_E_UNAVAILABLE */
+    }
     HRESULT WINAPI Inverse(ttcom::IMoniker **out) override
     {
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
@@ -2138,10 +2147,19 @@ public:
         if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
         return (HRESULT)0x800401EE; /* MK_E_NOPREFIX */
     }
-    HRESULT WINAPI RelativePathTo(ttcom::IMoniker *, ttcom::IMoniker **out) override
+    HRESULT WINAPI RelativePathTo(ttcom::IMoniker *other, ttcom::IMoniker **out) override
     {
-        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-        return E_NOTIMPL;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        if (!other || !tt_probe_com_iface(other)) return E_INVALIDARG;
+        if (IsEqual(other) == S_OK) {
+            AddRef();
+            *out = this;
+            return (HRESULT)0x000401E5u; /* MK_S_HIM */
+        }
+        typedef HRESULT (WINAPI *mrp_t)(ttcom::IMoniker *, ttcom::IMoniker *, ttcom::IMoniker **, BOOL);
+        auto fn = (mrp_t)tt_builtin_lookup("ole32", "MonikerRelativePathTo");
+        return fn ? fn(this, other, out, TRUE) : (HRESULT)0x800401E8u /* MK_E_NOTBINDABLE */;
     }
     HRESULT WINAPI GetDisplayName(ttcom::IBindCtx *, ttcom::IMoniker *, WCHAR **out) override
     {
@@ -8363,6 +8381,9 @@ struct AMQueuedSample {
     bool pending_ = false, continuous_ = false;
     HRESULT update_hr_ = S_OK;
     HANDLE ext_event_ = nullptr;
+    void *apc_fn_ = nullptr;
+    ULONG_PTR apc_data_ = 0;
+    HANDLE apc_thread_ = nullptr;
     STREAM_TIME_ start_ = 0, end_ = 0;
     BYTE *buf_ = nullptr;   /* audio: the buffer being filled */
     DWORD len_ = 0, pos_ = 0;
@@ -8383,7 +8404,13 @@ struct AMQueuedSample {
         return E_NOTIMPL;
     }
 protected:
-    ~AMQueuedSample() = default;
+    ~AMQueuedSample()
+    {
+        if (apc_thread_ && ds::w32.CloseHandle) {
+            ds::w32.CloseHandle(apc_thread_);
+            apc_thread_ = nullptr;
+        }
+    }
 };
 
 class AudioStreamSampleImpl final : public tt::Com<AudioStreamSampleImpl, IAudioStreamSample_>, public AMQueuedSample {
@@ -8617,6 +8644,18 @@ public:
         s->update_hr_ = hr;
         s->finished();
         if (s->ext_event_ && ds::w32.SetEvent) ds::w32.SetEvent(s->ext_event_);
+        if (s->apc_fn_ && s->apc_thread_) {
+            void *fn = s->apc_fn_;
+            ULONG_PTR data = s->apc_data_;
+            HANDLE th = s->apc_thread_;
+            s->apc_fn_ = nullptr;
+            s->apc_data_ = 0;
+            s->apc_thread_ = nullptr;
+            typedef DWORD (WINAPI *quapc_t)(void *, HANDLE, ULONG_PTR);
+            auto quapc = (quapc_t)tt_builtin_lookup("kernel32", "QueueUserAPC");
+            if (quapc) quapc(fn, th, data);
+            if (ds::w32.CloseHandle) ds::w32.CloseHandle(th);
+        }
         pthread_cond_broadcast(&cv_);
     }
     REFERENCE_TIME audio_time_locked(const Recv &r) const
@@ -8654,14 +8693,21 @@ public:
         recvs_.clear();
     }
     static void release_all(std::vector<IMediaSample_ *> &rel) { for (auto *m : rel) m->Release(); }
-    HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc)
+    HRESULT update(AMQueuedSample *s, DWORD flags, HANDLE ev, void *apc, DWORD apc_data = 0)
     {
         BYTE *buf = nullptr;
         DWORD len = 0;
         HRESULT hr = s->update_buffer(&buf, &len);   /* first: MS_E_NOTINIT wins over bad arguments */
         if (hr < 0) return hr;
         if (ev && apc) return E_INVALIDARG;
-        if (apc) return E_NOTIMPL;   /* shortcut: no APC completion yet, add QueueUserAPC when an app needs it */
+        HANDLE apc_th = nullptr;
+        if (apc) {
+            typedef HANDLE (WINAPI *ot_t)(DWORD, BOOL, DWORD);
+            auto open_th = (ot_t)tt_builtin_lookup("kernel32", "OpenThread");
+            if (!open_th || !ds::w32.GetCurrentThreadId) return E_FAIL;
+            apc_th = open_th(0x0010u /* THREAD_SET_CONTEXT */, FALSE, ds::w32.GetCurrentThreadId());
+            if (!apc_th) return E_FAIL;
+        }
         std::vector<IMediaSample_ *> rel;
         pthread_mutex_lock(lock_);
         if (state_ != State_Running) {
@@ -8671,6 +8717,7 @@ public:
         } else if (s->pending_) {
             hr = MS_E_BUSY_;
         } else {
+            if (s->apc_thread_ && ds::w32.CloseHandle) ds::w32.CloseHandle(s->apc_thread_);
             s->buf_ = buf;
             s->len_ = len;
             s->pos_ = 0;
@@ -8678,10 +8725,14 @@ public:
             s->pending_ = true;
             s->update_hr_ = MS_S_NOUPDATE_;
             s->ext_event_ = ev;
+            s->apc_fn_ = apc;
+            s->apc_data_ = (ULONG_PTR)apc_data;
+            s->apc_thread_ = apc_th;
+            apc_th = nullptr;
             updates_.push_back(s);
             pthread_cond_broadcast(&cv_);
             if (is_audio()) process_audio_locked(rel);
-            if (s->pending_ && ((flags & 1u /* SSUPDATE_ASYNC */) || ev)) {
+            if (s->pending_ && ((flags & 1u /* SSUPDATE_ASYNC */) || ev || apc)) {
                 hr = MS_S_PENDING_;
             } else {
                 while (s->pending_) pthread_cond_wait(&cv_, lock_);
@@ -8689,6 +8740,7 @@ public:
             }
         }
         pthread_mutex_unlock(lock_);
+        if (apc_th && ds::w32.CloseHandle) ds::w32.CloseHandle(apc_th);
         release_all(rel);
         return hr;
     }
@@ -9376,7 +9428,7 @@ AudioStreamSampleImpl::~AudioStreamSampleImpl()
 }
 HRESULT WINAPI AudioStreamSampleImpl::GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) { return am_sample_times(this, st, en, cur); }
 HRESULT WINAPI AudioStreamSampleImpl::SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) { return am_set_sample_times(this, st, en); }
-HRESULT WINAPI AudioStreamSampleImpl::Update(DWORD flags, HANDLE ev, void *apc, DWORD) { return qpin_->update(this, flags, ev, apc); }
+HRESULT WINAPI AudioStreamSampleImpl::Update(DWORD flags, HANDLE ev, void *apc, DWORD apc_data) { return qpin_->update(this, flags, ev, apc, apc_data); }
 HRESULT WINAPI AudioStreamSampleImpl::CompletionStatus(DWORD flags, DWORD ms) { return qpin_->completion_status(this, flags, ms); }
 
 class AMAudioStreamImpl final : public tt::AggCom<AMAudioStreamImpl, IAudioMediaStream_> {
@@ -9828,7 +9880,7 @@ public:
     }
     HRESULT WINAPI GetSampleTimes(STREAM_TIME_ *st, STREAM_TIME_ *en, STREAM_TIME_ *cur) override { return am_sample_times(this, st, en, cur); }
     HRESULT WINAPI SetSampleTimes(const STREAM_TIME_ *st, const STREAM_TIME_ *en) override { return am_set_sample_times(this, st, en); }
-    HRESULT WINAPI Update(DWORD flags, HANDLE ev, void *apc, DWORD) override { return qpin_->update(this, flags, ev, apc); }
+    HRESULT WINAPI Update(DWORD flags, HANDLE ev, void *apc, DWORD apc_data) override { return qpin_->update(this, flags, ev, apc, apc_data); }
     HRESULT WINAPI CompletionStatus(DWORD flags, DWORD ms) override { return qpin_->completion_status(this, flags, ms); }
     void pin_addref() override { ref_internal(); }
     void pin_release() override { Release(); }
@@ -17345,6 +17397,35 @@ public:
     }
 };
 
+class WmpTypeComp final : public tt::Com<WmpTypeComp, ITypeComp> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!probe_qi_args(iid, out, &g)) return E_POINTER;
+        static const GUID kIID_ITypeComp = { 0x00020403, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (g == IID_IUnknown || g == kIID_ITypeComp) {
+            AddRef(); *out = static_cast<ITypeComp *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Bind(WCHAR *, ULONG, WORD, ITypeInfo **ppTInfo, int *pDescKind, BINDPTR *pBindPtr) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
+        if (pDescKind && tt_mem_writable(pDescKind, sizeof(*pDescKind))) *pDescKind = 0 /* DESCKIND_NONE */;
+        if (pBindPtr && tt_mem_writable(pBindPtr, sizeof(*pBindPtr))) memset(pBindPtr, 0, sizeof(*pBindPtr));
+        if (!ppTInfo || !pDescKind || !pBindPtr) return E_INVALIDARG;
+        return S_OK;
+    }
+    HRESULT WINAPI BindType(WCHAR *, ULONG, ITypeInfo **ppTInfo, ITypeComp **ppTComp) override
+    {
+        if (ppTInfo && tt_mem_writable(ppTInfo, sizeof(*ppTInfo))) *ppTInfo = nullptr;
+        if (ppTComp && tt_mem_writable(ppTComp, sizeof(*ppTComp))) *ppTComp = nullptr;
+        if (!ppTInfo || !ppTComp) return E_INVALIDARG;
+        return S_OK;
+    }
+};
+
 class WmpTypeInfoImpl final : public tt::Com<WmpTypeInfoImpl, ITypeInfo> {
     GUID clsid_;
 public:
@@ -17369,7 +17450,12 @@ public:
         *pp = ta;
         return S_OK;
     }
-    HRESULT WINAPI GetTypeComp(ITypeComp **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetTypeComp(ITypeComp **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = new (std::nothrow) WmpTypeComp();
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
     HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */; }
     HRESULT WINAPI GetVarDesc(UINT, VARDESC **pp) override { if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER; *pp = nullptr; return (HRESULT)0x8002802Bu; }
     HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (!pc || !tt_mem_writable(pc, sizeof(*pc))) return E_POINTER; *pc = 0; return (HRESULT)0x8002802Bu; }
@@ -17415,13 +17501,13 @@ public:
     {
         if (!pb || !tt_mem_writable(pb, sizeof(*pb))) return E_POINTER;
         *pb = nullptr;
-        return memid == -1 ? E_NOTIMPL : (HRESULT)0x8002802Bu;
+        return memid == -1 ? S_OK : (HRESULT)0x8002802Bu;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *idx) override
     {
         if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr;
         if (idx && tt_mem_writable(idx, sizeof(*idx))) *idx = 0;
-        return E_NOTIMPL;
+        return (HRESULT)0x8002802Bu /* TYPE_E_ELEMENTNOTFOUND */;
     }
     void WINAPI ReleaseTypeAttr(TYPEATTR *ta) override { if (ta) tt_heap_free(ta); }
     void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
@@ -17778,11 +17864,11 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetWindow(HWND *phwnd) override;
-    HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI ContextSensitiveHelp(BOOL f) override;
     HRESULT WINAPI InPlaceDeactivate() override;
     HRESULT WINAPI UIDeactivate() override { return S_OK; }
     HRESULT WINAPI SetObjectRects(const RECT *lprcPosRect, const RECT *lprcClipRect) override;
-    HRESULT WINAPI ReactivateAndUndo() override { return E_NOTIMPL; }
+    HRESULT WINAPI ReactivateAndUndo() override { return (HRESULT)0x800401A0u /* INPLACE_E_NOTUNDOABLE */; }
     HRESULT WINAPI OnWindowMessage(UINT, WPARAM, LPARAM, LRESULT *) override { return S_FALSE; }
     HRESULT WINAPI GetDropTarget(void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
 };
@@ -17837,12 +17923,12 @@ public:
     HRESULT WINAPI GetClientSite(tt::IUnknown **site) override;
     HRESULT WINAPI SetHostNames(const WCHAR *, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI Close(DWORD) override;
-    HRESULT WINAPI SetMoniker(DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetMoniker(DWORD, DWORD, void **o) override { if (o && tt_mem_writable(o, sizeof(*o))) *o = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI InitFromData(void *, BOOL, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetMoniker(DWORD dwWhichMoniker, void *pmk) override;
+    HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **o) override;
+    HRESULT WINAPI InitFromData(void *pDataObject, BOOL, DWORD) override { return pDataObject ? (HRESULT)0x80040064u /* DV_E_FORMATETC */ : S_FALSE; }
     HRESULT WINAPI GetClipboardData(DWORD, void **o) override { if (o && tt_mem_writable(o, sizeof(*o))) *o = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI DoVerb(LONG verb, void *msg, void *site, LONG idx, HWND parent, const void *pos) override;
-    HRESULT WINAPI EnumVerbs(void **o) override { if (o && tt_mem_writable(o, sizeof(*o))) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumVerbs(void **o) override;
     HRESULT WINAPI Update() override { return S_OK; }
     HRESULT WINAPI IsUpToDate() override { return S_OK; }
     HRESULT WINAPI GetUserClassID(GUID *g) override
@@ -17859,16 +17945,9 @@ public:
     }
     HRESULT WINAPI SetExtent(DWORD dwDrawAspect, void *psizel) override;
     HRESULT WINAPI GetExtent(DWORD dwDrawAspect, void *psizel) override;
-    HRESULT WINAPI Advise(void *, DWORD *c) override
-    {
-        if (c) {
-            if (!tt_mem_writable(c, sizeof(*c))) return E_POINTER;
-            *c = 1;
-        }
-        return S_OK;
-    }
-    HRESULT WINAPI Unadvise(DWORD) override { return S_OK; }
-    HRESULT WINAPI EnumAdvise(void **o) override { if (o && tt_mem_writable(o, sizeof(*o))) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI Advise(void *pAdvSink, DWORD *c) override;
+    HRESULT WINAPI Unadvise(DWORD dwConnection) override;
+    HRESULT WINAPI EnumAdvise(void **o) override;
     HRESULT WINAPI GetMiscStatus(DWORD, DWORD *st) override
     {
         if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
@@ -17987,7 +18066,12 @@ public:
     SIZE extent_{};
     HWND hwnd_ = nullptr;
     bool in_place_active_ = false;
+    bool help_mode_ = false;
     std::shared_ptr<tt::IUnknown> client_site_;
+    std::shared_ptr<tt::IUnknown> moniker_;
+    struct WmpAdviseEntry { DWORD cookie; std::shared_ptr<tt::IUnknown> sink; };
+    std::vector<WmpAdviseEntry> advises_;
+    DWORD next_advise_cookie_ = 1;
     std::shared_ptr<IWMPPlaylist_> cur_playlist_;   /* M6: the playlist and media objects themselves (identity, items) */
     std::shared_ptr<IWMPMedia_> cur_media_;         /* made on first get_currentMedia, dropped when the media changes */
     std::shared_ptr<IDispatch> media_col_, playlist_col_, cdrom_col_, closed_cap_, err_obj_, dvd_obj_, player_app_;
@@ -18021,6 +18105,8 @@ public:
         dvd_obj_.reset();
         player_app_.reset();
         client_site_.reset();
+        moniker_.reset();
+        advises_.clear();
         pthread_mutex_destroy(&lock_);
     }
 
@@ -19096,6 +19182,13 @@ HRESULT WINAPI WmpInPlaceTearOff::GetWindow(HWND *phwnd)
     *phwnd = h;
     return h ? S_OK : E_UNEXPECTED;
 }
+HRESULT WINAPI WmpInPlaceTearOff::ContextSensitiveHelp(BOOL f)
+{
+    pthread_mutex_lock(&owner_->lock_);
+    owner_->help_mode_ = (f != 0);
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
 HRESULT WINAPI WmpInPlaceTearOff::InPlaceDeactivate()
 {
     std::shared_ptr<tt::IUnknown> site;
@@ -19211,6 +19304,199 @@ HRESULT WINAPI WmpOleObjectTearOff::GetClientSite(tt::IUnknown **site)
     if (!cur) return E_FAIL;
     cur->AddRef();
     return S_OK;
+}
+struct OLEVERB_wmp { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags; DWORD grfAttribs; };
+struct IEnumOLEVERB_wmp : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, OLEVERB_wmp *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumOLEVERB_wmp **ppenum) = 0;
+};
+class WmpEnumOleVerb final : public tt::Com<WmpEnumOleVerb, IEnumOLEVERB_wmp> {
+    size_t idx_;
+public:
+    explicit WmpEnumOleVerb(size_t start = 0) : idx_(start) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!probe_qi_args(iid, out, &g)) return E_POINTER;
+        static const GUID kIID_IEnumOLEVERB = { 0x00000104, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (g == IID_IUnknown || g == kIID_IEnumOLEVERB) { AddRef(); *out = static_cast<IEnumOLEVERB_wmp *>(this); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG celt, OLEVERB_wmp *rgelt, ULONG *pceltFetched) override
+    {
+        if (pceltFetched) {
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt == 0) return S_OK;
+        if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
+        struct VerbDef { LONG verb; const char16_t *name; DWORD flags; DWORD attribs; };
+        static const VerbDef k_verbs[5] = {
+            { 0, u"Primary", 0, 2 /* OLEVERBATTRIB_ONCONTAINERMENU */ },
+            { -1, u"Show", 0, 0 },
+            { -5, u"InPlaceActivate", 0, 0 },
+            { -4, u"UIActivate", 0, 0 },
+            { -3, u"Hide", 0, 0 }
+        };
+        ULONG got = 0;
+        while (got < celt && idx_ < 5) {
+            rgelt[got].lVerb = k_verbs[idx_].verb;
+            rgelt[got].lpszVerbName = co_dup_u16(k_verbs[idx_].name);
+            rgelt[got].fuFlags = k_verbs[idx_].flags;
+            rgelt[got].grfAttribs = k_verbs[idx_].attribs;
+            ++idx_;
+            ++got;
+        }
+        if (pceltFetched) *pceltFetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        size_t rem = 5 - idx_;
+        if (celt <= rem) { idx_ += celt; return S_OK; }
+        idx_ = 5;
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumOLEVERB_wmp **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = new (std::nothrow) WmpEnumOleVerb(idx_);
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+struct FORMATETC_wmp { WORD cfFormat; void *ptd; DWORD dwAspect; LONG lindex; DWORD tymed; };
+struct STATDATA_wmp { FORMATETC_wmp formatetc; DWORD advf; tt::IUnknown *pAdvSink; DWORD dwConnection; };
+struct IEnumSTATDATA_wmp : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, STATDATA_wmp *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATDATA_wmp **ppenum) = 0;
+};
+class WmpEnumStatData final : public tt::Com<WmpEnumStatData, IEnumSTATDATA_wmp> {
+    std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> items_;
+    size_t idx_;
+public:
+    WmpEnumStatData(std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> items, size_t start = 0) : items_(std::move(items)), idx_(start) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        GUID g{};
+        if (!probe_qi_args(iid, out, &g)) return E_POINTER;
+        static const GUID kIID_IEnumSTATDATA = { 0x00000105, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (g == IID_IUnknown || g == kIID_IEnumSTATDATA) { AddRef(); *out = static_cast<IEnumSTATDATA_wmp *>(this); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI Next(ULONG celt, STATDATA_wmp *rgelt, ULONG *pceltFetched) override
+    {
+        if (pceltFetched) {
+            if (!tt_mem_writable(pceltFetched, sizeof(*pceltFetched))) return E_POINTER;
+            *pceltFetched = 0;
+        }
+        if (celt > 1 && !pceltFetched) return E_INVALIDARG;
+        if (celt == 0) return S_OK;
+        if (!rgelt || celt > SIZE_MAX / sizeof(*rgelt) || !tt_mem_writable(rgelt, (size_t)celt * sizeof(*rgelt))) return E_POINTER;
+        ULONG got = 0;
+        while (got < celt && idx_ < items_.size()) {
+            memset(&rgelt[got], 0, sizeof(rgelt[got]));
+            rgelt[got].dwConnection = items_[idx_].cookie;
+            rgelt[got].pAdvSink = items_[idx_].sink.get();
+            if (rgelt[got].pAdvSink) { tt::AppCall ac; rgelt[got].pAdvSink->AddRef(); }
+            ++idx_;
+            ++got;
+        }
+        if (pceltFetched) *pceltFetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        size_t rem = items_.size() - idx_;
+        if (celt <= rem) { idx_ += celt; return S_OK; }
+        idx_ = items_.size();
+        return S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { idx_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATDATA_wmp **ppenum) override
+    {
+        if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+        *ppenum = new (std::nothrow) WmpEnumStatData(items_, idx_);
+        return *ppenum ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+HRESULT WINAPI WmpOleObjectTearOff::SetMoniker(DWORD, void *pmk)
+{
+    if (pmk && !tt_probe_com_iface(pmk)) return E_POINTER;
+    std::shared_ptr<tt::IUnknown> next = make_com_shared(static_cast<tt::IUnknown *>(pmk));
+    std::shared_ptr<tt::IUnknown> old;
+    pthread_mutex_lock(&owner_->lock_);
+    old.swap(owner_->moniker_);
+    owner_->moniker_ = next;
+    pthread_mutex_unlock(&owner_->lock_);
+    return S_OK;
+}
+HRESULT WINAPI WmpOleObjectTearOff::GetMoniker(DWORD, DWORD, void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = nullptr;
+    std::shared_ptr<tt::IUnknown> cur;
+    pthread_mutex_lock(&owner_->lock_);
+    cur = owner_->moniker_;
+    pthread_mutex_unlock(&owner_->lock_);
+    if (!cur) return (HRESULT)0x800401E3u /* MK_E_UNAVAILABLE */;
+    { tt::AppCall ac; cur->AddRef(); }
+    *o = cur.get();
+    return S_OK;
+}
+HRESULT WINAPI WmpOleObjectTearOff::EnumVerbs(void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = new (std::nothrow) WmpEnumOleVerb();
+    return *o ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT WINAPI WmpOleObjectTearOff::Advise(void *pAdvSink, DWORD *c)
+{
+    if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER;
+    *c = 0;
+    if (!pAdvSink || !tt_probe_com_iface(pAdvSink)) return E_INVALIDARG;
+    std::shared_ptr<tt::IUnknown> sp = make_com_shared(static_cast<tt::IUnknown *>(pAdvSink));
+    pthread_mutex_lock(&owner_->lock_);
+    DWORD cookie = owner_->next_advise_cookie_++;
+    if (!cookie) cookie = owner_->next_advise_cookie_++;
+    owner_->advises_.push_back({ cookie, std::move(sp) });
+    pthread_mutex_unlock(&owner_->lock_);
+    *c = cookie;
+    return S_OK;
+}
+HRESULT WINAPI WmpOleObjectTearOff::Unadvise(DWORD dwConnection)
+{
+    std::shared_ptr<tt::IUnknown> removed;
+    bool found = false;
+    pthread_mutex_lock(&owner_->lock_);
+    for (auto it = owner_->advises_.begin(); it != owner_->advises_.end(); ++it) {
+        if (it->cookie == dwConnection) {
+            removed = std::move(it->sink);
+            owner_->advises_.erase(it);
+            found = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&owner_->lock_);
+    return found ? S_OK : (HRESULT)0x80040004u /* OLE_E_NOCONNECTION */;
+}
+HRESULT WINAPI WmpOleObjectTearOff::EnumAdvise(void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
+    *o = nullptr;
+    std::vector<WindowsMediaPlayerImpl::WmpAdviseEntry> snap;
+    pthread_mutex_lock(&owner_->lock_);
+    snap = owner_->advises_;
+    pthread_mutex_unlock(&owner_->lock_);
+    *o = new (std::nothrow) WmpEnumStatData(std::move(snap));
+    return *o ? S_OK : E_OUTOFMEMORY;
 }
 HRESULT WINAPI WmpOleObjectTearOff::Close(DWORD)
 {

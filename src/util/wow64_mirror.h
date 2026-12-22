@@ -20,6 +20,7 @@ static constexpr size_t PEB64_AnsiCodePageData                 = 0x0A0u;
 static constexpr size_t PEB64_OemCodePageData                  = 0x0A8u;
 static constexpr size_t PEB64_UnicodeCaseTableData             = 0x0B0u;
 static constexpr size_t PEB64_NumberOfProcessors               = 0x0B8u;
+static constexpr size_t PEB64_NtGlobalFlag                     = 0x0BCu;
 static constexpr size_t PEB64_CriticalSectionTimeout           = 0x0C0u;
 static constexpr size_t PEB64_HeapSegmentReserve               = 0x0C8u;
 static constexpr size_t PEB64_HeapSegmentCommit                = 0x0D0u;

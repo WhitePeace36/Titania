@@ -8350,7 +8350,7 @@ tests/test_p2_p4_tail_w4_1440.c ^p2_p4_tail_w4_1440\b
 src/prntvpt.cpp                ^(test_p2_i386_urlmon_shell_1440|printing|test_conf_midtier_tail_1434)\b
 src/user32_display.cpp         ^(test_p2_i386_urlmon_shell_1440|user32sizes|display)\b
 tests/test_p2_i386_urlmon_shell_1440.c ^test_p2_i386_urlmon_shell_1440\b
-src/util/wow64_mirror.h        ^(test_p2_i386_peb64_sibs_1440|process|ntdll)\b
+src/util/wow64_mirror.h        ^(test_p2_i386_peb64_sibs_1440|test_p2_com_notimpl_w6_1440|process|ntdll)\b
 tests/test_p2_i386_peb64_sibs_1440.c ^test_p2_i386_peb64_sibs_1440\b
 src/p123_com_classes.cpp       ^(p2_com_notimpl_w2_1440|p123_com_classes_489)\b
 src/msxml.cpp                  ^(p2_com_notimpl_w2_1440|msxml)\b
@@ -8380,3 +8380,8 @@ src/mscms.cpp                  ^(test_p2_unit_triage_1440|p3_kernel_sat_445)\b
 src/snmp_net_ext.cpp           ^(test_p2_unit_triage_1440|wine_impl_sec_bt_snmp_474)\b
 src/shell_fileop.cpp           ^(test_p2_unit_triage_1440|shfileop)\b
 tests/test_p2_unit_triage_1440.c ^test_p2_unit_triage_1440\b
+src/dshow_classes.cpp          ^(test_p2_com_notimpl_w6_1440|test_p2_com_dshow_1440|dshow)\b
+src/dshow_render.cpp           ^(test_p2_com_notimpl_w6_1440|test_p2_com_dshow_1440|dshow)\b
+src/shdocvw.cpp                ^(test_p2_com_notimpl_w6_1440|test_p2_ieframe_w1_1440)\b
+src/urlmon.cpp                 ^(test_p2_com_notimpl_w6_1440|urlmon)\b
+tests/test_p2_com_notimpl_w6_1440.c ^test_p2_com_notimpl_w6_1440\b

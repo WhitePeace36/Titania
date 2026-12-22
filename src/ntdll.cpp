@@ -4830,7 +4830,7 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 40:
         if (!buf) return ST_INFO_LENGTH_MISMATCH;
         if (TT_64 && len && ((uintptr_t)buf & 7u)) return (NTSTATUS_)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
-        if (len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
+        if (TT_64 ? (len < sizeof(void *)) : (len != 4 && len != 12)) return ST_INFO_LENGTH_MISMATCH;
         break;
     case 41:
         if (!TT_64 && !buf && len == 0) return ST_ACCESS_VIOLATION;

@@ -16,6 +16,7 @@
 #include "util/str_conv.h"
 #include "user.h"
 #include "com.h"
+#include "com_moniker.h"
 #include "util/file_url.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
@@ -120,6 +121,41 @@ struct PROPSPEC_sd {
 };
 static_assert(sizeof(PROPSPEC_sd) == (TT_64 ? 16 : 8));
 
+struct FILETIME_sd { DWORD dwLowDateTime, dwHighDateTime; };
+struct STATPROPSTG_sd {
+    WCHAR *lpwstrName;
+    ULONG propid;
+    WORD vt;
+};
+struct STATPROPSETSTG_sd {
+    GUID fmtid;
+    GUID clsid;
+    DWORD grfFlags;
+    FILETIME_sd mtime;
+    FILETIME_sd ctime;
+    FILETIME_sd atime;
+    DWORD dwOSVersion;
+};
+static_assert(sizeof(STATPROPSETSTG_sd) == 64);
+struct IEnumSTATPROPSTG_sd : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, STATPROPSTG_sd *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSTG_sd **ppenum) = 0;
+};
+struct IEnumSTATPROPSETSTG_sd : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, STATPROPSETSTG_sd *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATPROPSETSTG_sd **ppenum) = 0;
+};
+struct PERSIST_FOLDER_TARGET_INFO_sd {
+    void *pidlTargetFolder;
+    WCHAR szTargetParsingName[260];
+    WCHAR szNetworkProvider[260];
+    DWORD dwAttributes;
+    int csidl;
+};
 struct IPropertyStorage_sd : tt::IUnknown {
     virtual HRESULT WINAPI ReadMultiple(ULONG cpspec, const PROPSPEC_sd *rgpspec, PROPVARIANT *rgpropvar) = 0;
     virtual HRESULT WINAPI WriteMultiple(ULONG cpspec, const PROPSPEC_sd *rgpspec, const PROPVARIANT *rgpropvar, ULONG propidNameFirst) = 0;
@@ -538,6 +574,9 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
     std::u16string cur_file_;
     std::u16string hook_folder_;
     std::u16string arguments_;
+    std::u16string rel_path_;
+    std::unordered_map<ULONG, std::u16string> prop_names_;
+    tt_shdocvw_com::FILETIME_sd ctime_{}, atime_{}, mtime_{};
     bool dirty_ = false;
 
     static constexpr ULONG PID_IS_URL_        = 2;
@@ -899,9 +938,131 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             pthread_mutex_unlock(&owner_->lock_);
             return S_OK;
         }
-        HRESULT WINAPI ReadPropertyNames(ULONG, const ULONG *, WCHAR **) override { return E_NOTIMPL; }
-        HRESULT WINAPI WritePropertyNames(ULONG, const ULONG *, const WCHAR *const *) override { return E_NOTIMPL; }
-        HRESULT WINAPI DeletePropertyNames(ULONG, const ULONG *) override { return E_NOTIMPL; }
+        struct PropStgEnum final : tt::Com<PropStgEnum, tt_shdocvw_com::IEnumSTATPROPSTG_sd> {
+            struct Item { std::u16string name; ULONG propid; WORD vt; };
+            std::vector<Item> items_;
+            size_t pos_ = 0;
+            explicit PropStgEnum(std::vector<Item> items, size_t start = 0) : items_(std::move(items)), pos_(start) {}
+            HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+            {
+                static const GUID kIID = { 0x00000139, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                return qi(iid, out, { &kIID });
+            }
+            HRESULT WINAPI Next(ULONG celt, tt_shdocvw_com::STATPROPSTG_sd *rgelt, ULONG *fetched) override
+            {
+                if (fetched) {
+                    if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
+                    *fetched = 0;
+                }
+                if (celt > 1 && !fetched) return E_INVALIDARG;
+                if (celt == 0) return S_OK;
+                size_t sz = 0;
+                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &sz) || !tt_mem_writable(rgelt, sz)) return E_POINTER;
+                ULONG got = 0;
+                while (got < celt && pos_ < items_.size()) {
+                    tt_shdocvw_com::STATPROPSTG_sd st{};
+                    if (!items_[pos_].name.empty())
+                        st.lpwstrName = tt_co_wcsdup_alloc((const WCHAR *)items_[pos_].name.c_str());
+                    st.propid = items_[pos_].propid;
+                    st.vt = items_[pos_].vt;
+                    memcpy(rgelt + got, &st, sizeof(st));
+                    ++pos_;
+                    ++got;
+                }
+                if (fetched) *fetched = got;
+                return got == celt ? S_OK : S_FALSE;
+            }
+            HRESULT WINAPI Skip(ULONG celt) override
+            {
+                size_t rem = items_.size() - pos_;
+                if (celt <= rem) { pos_ += celt; return S_OK; }
+                pos_ = items_.size();
+                return S_FALSE;
+            }
+            HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+            HRESULT WINAPI Clone(tt_shdocvw_com::IEnumSTATPROPSTG_sd **pp) override
+            {
+                if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+                *pp = new (std::nothrow) PropStgEnum(items_, pos_);
+                return *pp ? S_OK : E_OUTOFMEMORY;
+            }
+        };
+        HRESULT WINAPI ReadPropertyNames(ULONG cpropid, const ULONG *rgpropid, WCHAR **rglpwstrName) override
+        {
+            if (cpropid == 0) return S_OK;
+            if (cpropid > 4096) return E_INVALIDARG;
+            size_t sz_id = 0, sz_out = 0;
+            if (!rgpropid || !rglpwstrName || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) ||
+                !tt::checked_mul((size_t)cpropid, sizeof(WCHAR *), &sz_out) ||
+                !tt_mem_readable(rgpropid, sz_id) || !tt_mem_writable(rglpwstrName, sz_out))
+                return E_INVALIDARG;
+            std::vector<ULONG> ids(cpropid);
+            memcpy(ids.data(), rgpropid, sz_id);
+            std::unordered_map<ULONG, std::u16string> names_snap;
+            pthread_mutex_lock(&owner_->lock_);
+            names_snap = owner_->prop_names_;
+            pthread_mutex_unlock(&owner_->lock_);
+            memset(rglpwstrName, 0, sz_out);
+            bool any = false;
+            for (ULONG i = 0; i < cpropid; ++i) {
+                auto it = names_snap.find(ids[i]);
+                if (it != names_snap.end()) {
+                    WCHAR *dup = tt_co_wcsdup_alloc((const WCHAR *)it->second.c_str());
+                    if (!dup) {
+                        for (ULONG j = 0; j < i; ++j) if (rglpwstrName[j]) tt_CoTaskMemFree(rglpwstrName[j]);
+                        memset(rglpwstrName, 0, sz_out);
+                        return E_OUTOFMEMORY;
+                    }
+                    rglpwstrName[i] = dup;
+                    any = true;
+                }
+            }
+            return any ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI WritePropertyNames(ULONG cpropid, const ULONG *rgpropid, const WCHAR *const *rglpwstrName) override
+        {
+            if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
+            if (cpropid == 0) return S_OK;
+            if (cpropid > 4096) return E_INVALIDARG;
+            size_t sz_id = 0, sz_nm = 0;
+            if (!rgpropid || !rglpwstrName || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) ||
+                !tt::checked_mul((size_t)cpropid, sizeof(const WCHAR *), &sz_nm) ||
+                !tt_mem_readable(rgpropid, sz_id) || !tt_mem_readable(rglpwstrName, sz_nm))
+                return E_INVALIDARG;
+            std::vector<std::pair<ULONG, std::u16string>> pairs;
+            pairs.reserve(cpropid);
+            for (ULONG i = 0; i < cpropid; ++i) {
+                ULONG id = 0;
+                const WCHAR *nm = nullptr;
+                memcpy(&id, rgpropid + i, sizeof(id));
+                memcpy(&nm, rglpwstrName + i, sizeof(nm));
+                if (!nm) return E_INVALIDARG;
+                size_t len = 0;
+                if (!tt_safe_cwcsnlen(nm, 32768, &len)) return E_INVALIDARG;
+                pairs.emplace_back(id, std::u16string((const char16_t *)nm, len));
+            }
+            pthread_mutex_lock(&owner_->lock_);
+            for (auto &pr : pairs) owner_->prop_names_[pr.first] = std::move(pr.second);
+            owner_->dirty_ = true;
+            pthread_mutex_unlock(&owner_->lock_);
+            return S_OK;
+        }
+        HRESULT WINAPI DeletePropertyNames(ULONG cpropid, const ULONG *rgpropid) override
+        {
+            if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
+            if (cpropid == 0) return S_OK;
+            if (cpropid > 4096) return E_INVALIDARG;
+            size_t sz_id = 0;
+            if (!rgpropid || !tt::checked_mul((size_t)cpropid, sizeof(ULONG), &sz_id) || !tt_mem_readable(rgpropid, sz_id))
+                return E_INVALIDARG;
+            std::vector<ULONG> ids(cpropid);
+            memcpy(ids.data(), rgpropid, sz_id);
+            pthread_mutex_lock(&owner_->lock_);
+            for (ULONG id : ids) owner_->prop_names_.erase(id);
+            owner_->dirty_ = true;
+            pthread_mutex_unlock(&owner_->lock_);
+            return S_OK;
+        }
         HRESULT WINAPI Commit(DWORD grfCommitFlags) override
         {
             (void)grfCommitFlags;
@@ -925,16 +1086,52 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
         HRESULT WINAPI Revert() override { return S_OK; }
         HRESULT WINAPI Enum(void **ppenum) override
         {
-            if (ppenum && tt_mem_writable(ppenum, sizeof(*ppenum))) *ppenum = nullptr;
-            return E_NOTIMPL;
+            if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+            *ppenum = nullptr;
+            std::vector<PropStgEnum::Item> items;
+            pthread_mutex_lock(&owner_->lock_);
+            auto name_for = [&](ULONG pid) -> std::u16string {
+                auto it = owner_->prop_names_.find(pid);
+                return it != owner_->prop_names_.end() ? it->second : std::u16string();
+            };
+            if (!owner_->data_.url.empty()) items.push_back({ name_for(PID_IS_URL_), PID_IS_URL_, VT_LPWSTR });
+            if (owner_->data_.has_icon_file) items.push_back({ name_for(PID_IS_ICONFILE_), PID_IS_ICONFILE_, VT_LPWSTR });
+            if (owner_->data_.has_icon_index) items.push_back({ name_for(PID_IS_ICONINDEX_), PID_IS_ICONINDEX_, VT_I4 });
+            if (owner_->data_.has_working_dir) items.push_back({ name_for(PID_IS_WORKINGDIR_), PID_IS_WORKINGDIR_, VT_LPWSTR });
+            if (owner_->data_.has_hotkey) items.push_back({ name_for(PID_IS_HOTKEY_), PID_IS_HOTKEY_, VT_UI2 });
+            if (owner_->data_.has_show_cmd) items.push_back({ name_for(PID_IS_SHOWCMD_), PID_IS_SHOWCMD_, VT_I4 });
+            if (owner_->data_.has_description) items.push_back({ name_for(PID_IS_DESCRIPTION_), PID_IS_DESCRIPTION_, VT_LPWSTR });
+            if (owner_->data_.has_comment) items.push_back({ name_for(PID_IS_COMMENT_), PID_IS_COMMENT_, VT_LPWSTR });
+            pthread_mutex_unlock(&owner_->lock_);
+            *ppenum = new (std::nothrow) PropStgEnum(std::move(items));
+            return *ppenum ? S_OK : E_OUTOFMEMORY;
         }
-        HRESULT WINAPI SetTimes(const void *, const void *, const void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetTimes(const void *pctime, const void *patime, const void *pmtime) override
+        {
+            if ((mode_ & 3u) == 0) return STG_E_ACCESSDENIED;
+            tt_shdocvw_com::FILETIME_sd ct{}, at{}, mt{};
+            if (pctime) { if (!tt_mem_readable(pctime, sizeof(ct))) return E_INVALIDARG; memcpy(&ct, pctime, sizeof(ct)); }
+            if (patime) { if (!tt_mem_readable(patime, sizeof(at))) return E_INVALIDARG; memcpy(&at, patime, sizeof(at)); }
+            if (pmtime) { if (!tt_mem_readable(pmtime, sizeof(mt))) return E_INVALIDARG; memcpy(&mt, pmtime, sizeof(mt)); }
+            pthread_mutex_lock(&owner_->lock_);
+            if (pctime) owner_->ctime_ = ct;
+            if (patime) owner_->atime_ = at;
+            if (pmtime) owner_->mtime_ = mt;
+            pthread_mutex_unlock(&owner_->lock_);
+            return S_OK;
+        }
         HRESULT WINAPI SetClass(const GUID &) override { return S_OK; }
         HRESULT WINAPI Stat(void *statpsstg) override
         {
-            if (!statpsstg || !tt_mem_writable(statpsstg, 64)) return E_INVALIDARG;
-            memset(statpsstg, 0, 64);
-            memcpy(statpsstg, &fmtid_, sizeof(GUID));
+            if (!statpsstg || !tt_mem_writable(statpsstg, sizeof(tt_shdocvw_com::STATPROPSETSTG_sd))) return E_INVALIDARG;
+            tt_shdocvw_com::STATPROPSETSTG_sd st{};
+            st.fmtid = fmtid_;
+            pthread_mutex_lock(&owner_->lock_);
+            st.mtime = owner_->mtime_;
+            st.ctime = owner_->ctime_;
+            st.atime = owner_->atime_;
+            pthread_mutex_unlock(&owner_->lock_);
+            memcpy(statpsstg, &st, sizeof(st));
             return S_OK;
         }
     };
@@ -965,11 +1162,78 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             *ppprstg = ps;
             return S_OK;
         }
-        HRESULT WINAPI Delete(const GUID &rfmtid) override { (void)rfmtid; return E_NOTIMPL; }
+        struct PropSetStgEnum final : tt::Com<PropSetStgEnum, tt_shdocvw_com::IEnumSTATPROPSETSTG_sd> {
+            std::vector<tt_shdocvw_com::STATPROPSETSTG_sd> items_;
+            size_t pos_ = 0;
+            PropSetStgEnum(std::vector<tt_shdocvw_com::STATPROPSETSTG_sd> items, size_t start = 0) : items_(std::move(items)), pos_(start) {}
+            HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+            {
+                static const GUID kIID = { 0x0000013b, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                return qi(iid, out, { &kIID });
+            }
+            HRESULT WINAPI Next(ULONG celt, tt_shdocvw_com::STATPROPSETSTG_sd *rgelt, ULONG *fetched) override
+            {
+                if (fetched) {
+                    if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
+                    *fetched = 0;
+                }
+                if (celt > 1 && !fetched) return E_INVALIDARG;
+                if (celt == 0) return S_OK;
+                size_t sz = 0;
+                if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &sz) || !tt_mem_writable(rgelt, sz)) return E_POINTER;
+                ULONG got = 0;
+                while (got < celt && pos_ < items_.size()) {
+                    memcpy(rgelt + got, &items_[pos_], sizeof(items_[pos_]));
+                    ++pos_;
+                    ++got;
+                }
+                if (fetched) *fetched = got;
+                return got == celt ? S_OK : S_FALSE;
+            }
+            HRESULT WINAPI Skip(ULONG celt) override
+            {
+                size_t rem = items_.size() - pos_;
+                if (celt <= rem) { pos_ += celt; return S_OK; }
+                pos_ = items_.size();
+                return S_FALSE;
+            }
+            HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+            HRESULT WINAPI Clone(tt_shdocvw_com::IEnumSTATPROPSETSTG_sd **pp) override
+            {
+                if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+                *pp = new (std::nothrow) PropSetStgEnum(items_, pos_);
+                return *pp ? S_OK : E_OUTOFMEMORY;
+            }
+        };
+        HRESULT WINAPI Delete(const GUID &rfmtid) override
+        {
+            const GUID *pf = tt_refiid_ptr(rfmtid);
+            if (!pf || !tt_mem_readable(pf, sizeof(GUID))) return E_INVALIDARG;
+            GUID g{};
+            memcpy(&g, pf, sizeof(GUID));
+            if (!(g == FMTID_Intshcut_sd_) && !(g == FMTID_InternetSite_sd_)) return STG_E_FILENOTFOUND;
+            pthread_mutex_lock(&owner->lock_);
+            owner->data_ = UrlShortcutData{};
+            owner->prop_names_.clear();
+            owner->dirty_ = true;
+            pthread_mutex_unlock(&owner->lock_);
+            return S_OK;
+        }
         HRESULT WINAPI Enum(void **ppenum) override
         {
-            if (ppenum && tt_mem_writable(ppenum, sizeof(*ppenum))) *ppenum = nullptr;
-            return E_NOTIMPL;
+            if (!ppenum || !tt_mem_writable(ppenum, sizeof(*ppenum))) return E_POINTER;
+            *ppenum = nullptr;
+            tt_shdocvw_com::STATPROPSETSTG_sd st{};
+            st.fmtid = FMTID_Intshcut_sd_;
+            pthread_mutex_lock(&owner->lock_);
+            st.mtime = owner->mtime_;
+            st.ctime = owner->ctime_;
+            st.atime = owner->atime_;
+            pthread_mutex_unlock(&owner->lock_);
+            std::vector<tt_shdocvw_com::STATPROPSETSTG_sd> items;
+            items.push_back(st);
+            *ppenum = new (std::nothrow) PropSetStgEnum(std::move(items));
+            return *ppenum ? S_OK : E_OUTOFMEMORY;
         }
     } propset_;
 
@@ -1012,7 +1276,18 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             return copy_w_out(pszFile, cch, u);
         }
         HRESULT WINAPI GetIDList(void **ppidl) override { if (ppidl && tt_mem_writable(ppidl, sizeof(*ppidl))) *ppidl = nullptr; return S_FALSE; }
-        HRESULT WINAPI SetIDList(const void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetIDList(const void *pidl) override
+        {
+            if (!pidl) return owner->SetURL(nullptr, 0);
+            if (!tt_mem_readable(pidl, 2)) return E_INVALIDARG;
+            typedef BOOL (WINAPI *sgp_t)(const void *, WCHAR *);
+            auto fn = (sgp_t)tt_builtin_lookup("shell32", "SHGetPathFromIDListW");
+            if (!fn) return E_FAIL;
+            WCHAR path[32768];
+            path[0] = 0;
+            if (!fn(pidl, path) || !path[0]) return E_INVALIDARG;
+            return owner->SetURL(path, 0);
+        }
         HRESULT WINAPI GetDescription(LPWSTR pszName, int cch) override
         {
             pthread_mutex_lock(&owner->lock_);
@@ -1143,7 +1418,17 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             pthread_mutex_unlock(&owner->lock_);
             return S_OK;
         }
-        HRESULT WINAPI SetRelativePath(LPCWSTR, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetRelativePath(LPCWSTR pszPathRel, DWORD dwReserved) override
+        {
+            if (dwReserved != 0) return E_INVALIDARG;
+            if (!pszPathRel) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(pszPathRel, 32768, &len)) return E_INVALIDARG;
+            pthread_mutex_lock(&owner->lock_);
+            owner->rel_path_.assign((const char16_t *)pszPathRel, len);
+            pthread_mutex_unlock(&owner->lock_);
+            return S_OK;
+        }
         HRESULT WINAPI Resolve(HWND, DWORD) override { return S_OK; }
         HRESULT WINAPI SetPath(LPCWSTR pszFile) override { return owner->SetURL(pszFile, 0); }
     } slw_;
@@ -1235,7 +1520,14 @@ class InternetShortcut final : public IUniformResourceLocatorW_shdoc {
             std::u16string w = tt_acp_to_u16(std::string(pszIconPath, len));
             return owner->slw_.SetIconLocation((LPCWSTR)w.c_str(), iIcon);
         }
-        HRESULT WINAPI SetRelativePath(LPCSTR, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI SetRelativePath(LPCSTR pszPathRel, DWORD dwReserved) override
+        {
+            if (!pszPathRel) return E_INVALIDARG;
+            size_t len = 0;
+            if (!tt_safe_strnlen(pszPathRel, 1, 32768, &len)) return E_INVALIDARG;
+            std::u16string w = tt_acp_to_u16(std::string(pszPathRel, len));
+            return owner->slw_.SetRelativePath((LPCWSTR)w.c_str(), dwReserved);
+        }
         HRESULT WINAPI Resolve(HWND h, DWORD f) override { return owner->slw_.Resolve(h, f); }
         HRESULT WINAPI SetPath(LPCSTR pszFile) override { return owner->urla_.SetURL(pszFile, 0); }
     } sla_;
@@ -1644,6 +1936,22 @@ namespace tt_shdocvw_hist {
 TT_GUID(IID_IUrlHistoryStg_,  0x3c374a41, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
 TT_GUID(IID_IUrlHistoryStg2_, 0xafa0dc11, 0xc313, 0x11d0, 0x83, 0x1a, 0x00, 0xc0, 0x4f, 0xd5, 0xae, 0x38);
 
+struct STATURL_shdoc {
+    DWORD cbSize;
+    LPWSTR pwcsUrl;
+    LPWSTR pwcsTitle;
+    tt_shdocvw_com::FILETIME_sd ftLastVisited;
+    tt_shdocvw_com::FILETIME_sd ftLastUpdated;
+    tt_shdocvw_com::FILETIME_sd ftExpires;
+    DWORD dwFlags;
+};
+struct IEnumSTATURL_shdoc : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, STATURL_shdoc *rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumSTATURL_shdoc **ppenum) = 0;
+    virtual HRESULT WINAPI SetFilter(LPCWSTR poszFilter, DWORD dwFlags) = 0;
+};
 struct IUrlHistoryStg2_shdoc : tt::IUnknown {
     virtual HRESULT WINAPI AddUrl(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags) = 0;
     virtual HRESULT WINAPI DeleteUrl(LPCWSTR pocsUrl, DWORD dwFlags) = 0;
@@ -1654,10 +1962,121 @@ struct IUrlHistoryStg2_shdoc : tt::IUnknown {
     virtual HRESULT WINAPI ClearHistory() = 0;
 };
 
+struct UrlHistEntry {
+    std::u16string url;
+    std::u16string title;
+    tt_shdocvw_com::FILETIME_sd visited{};
+    tt_shdocvw_com::FILETIME_sd updated{};
+    tt_shdocvw_com::FILETIME_sd expires{};
+    DWORD flags = 0;
+};
+
+static bool u16_ieq_hist(const std::u16string &a, const std::u16string &b)
+{
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        char16_t ca = a[i], cb = b[i];
+        if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+        if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+class UrlHistEnum final : public tt::Com<UrlHistEnum, IEnumSTATURL_shdoc> {
+    std::vector<UrlHistEntry> entries_;
+    std::u16string filter_;
+    size_t pos_ = 0;
+public:
+    UrlHistEnum(std::vector<UrlHistEntry> entries, size_t start = 0, std::u16string flt = {})
+        : entries_(std::move(entries)), filter_(std::move(flt)), pos_(start) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        static const GUID kIID = { 0x3c374a42, 0xbae4, 0x11cf, { 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee } };
+        return qi(iid, out, { &kIID });
+    }
+    bool matches(const UrlHistEntry &e) const
+    {
+        if (filter_.empty()) return true;
+        if (e.url.size() < filter_.size()) return false;
+        for (size_t i = 0; i < filter_.size(); ++i) {
+            char16_t ca = e.url[i], cb = filter_[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+    HRESULT WINAPI Next(ULONG celt, STATURL_shdoc *rgelt, ULONG *fetched) override
+    {
+        if (fetched) {
+            if (!tt_mem_writable(fetched, sizeof(*fetched))) return E_POINTER;
+            *fetched = 0;
+        }
+        if (celt > 1 && !fetched) return E_INVALIDARG;
+        if (celt == 0) return S_OK;
+        size_t sz = 0;
+        if (!rgelt || !tt::checked_mul((size_t)celt, sizeof(*rgelt), &sz) || !tt_mem_writable(rgelt, sz)) return E_POINTER;
+        ULONG got = 0;
+        while (got < celt && pos_ < entries_.size()) {
+            const auto &e = entries_[pos_++];
+            if (!matches(e)) continue;
+            STATURL_shdoc st{};
+            st.cbSize = sizeof(st);
+            st.pwcsUrl = tt_co_wcsdup_alloc((const WCHAR *)e.url.c_str());
+            st.pwcsTitle = e.title.empty() ? nullptr : tt_co_wcsdup_alloc((const WCHAR *)e.title.c_str());
+            st.ftLastVisited = e.visited;
+            st.ftLastUpdated = e.updated;
+            st.ftExpires = e.expires;
+            st.dwFlags = e.flags;
+            memcpy(rgelt + got, &st, sizeof(st));
+            ++got;
+        }
+        if (fetched) *fetched = got;
+        return got == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Skip(ULONG celt) override
+    {
+        ULONG skipped = 0;
+        while (skipped < celt && pos_ < entries_.size()) {
+            if (matches(entries_[pos_++])) ++skipped;
+        }
+        return skipped == celt ? S_OK : S_FALSE;
+    }
+    HRESULT WINAPI Reset() override { pos_ = 0; return S_OK; }
+    HRESULT WINAPI Clone(IEnumSTATURL_shdoc **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(*pp))) return E_POINTER;
+        *pp = new (std::nothrow) UrlHistEnum(entries_, pos_, filter_);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI SetFilter(LPCWSTR poszFilter, DWORD) override
+    {
+        if (!poszFilter) { filter_.clear(); return S_OK; }
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(poszFilter, 32768, &len)) return E_INVALIDARG;
+        filter_.assign((const char16_t *)poszFilter, len);
+        return S_OK;
+    }
+};
+
 class UrlHistoryObj final : public tt::Com<UrlHistoryObj, IUrlHistoryStg2_shdoc> {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<UrlHistEntry> entries_;
+    static tt_shdocvw_com::FILETIME_sd now_ft()
+    {
+        typedef void (WINAPI *gst_t)(tt_shdocvw_com::FILETIME_sd *);
+        tt_shdocvw_com::FILETIME_sd ft{};
+        if (auto fn = (gst_t)tt_builtin_lookup("kernel32", "GetSystemTimeAsFileTime")) fn(&ft);
+        return ft;
+    }
 public:
     UrlHistoryObj() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
-    ~UrlHistoryObj() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~UrlHistoryObj()
+    {
+        pthread_mutex_destroy(&mu_);
+        __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1665,13 +2084,119 @@ public:
         if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
         return qi(*p, out, { &IID_IUrlHistoryStg_, &IID_IUrlHistoryStg2_ });
     }
-    HRESULT WINAPI AddUrl(LPCWSTR pocsUrl, LPCWSTR, DWORD) override { return pocsUrl ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI DeleteUrl(LPCWSTR pocsUrl, DWORD) override { return pocsUrl ? (HRESULT)0x80070002 : E_INVALIDARG; }
-    HRESULT WINAPI QueryUrl(LPCWSTR pocsUrl, DWORD, void *st) override { return (pocsUrl && st) ? (HRESULT)0x80070002 : E_INVALIDARG; }
-    HRESULT WINAPI BindToObject(LPCWSTR, const GUID &, void **ppvOut) override { if (ppvOut && tt_mem_writable(ppvOut, sizeof(*ppvOut))) *ppvOut = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI EnumUrls(void **ppEnum) override { if (ppEnum && tt_mem_writable(ppEnum, sizeof(*ppEnum))) *ppEnum = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI AddUrlAndNotify(LPCWSTR pocsUrl, LPCWSTR, DWORD, BOOL, void *, tt::IUnknown *) override { return pocsUrl ? S_OK : E_INVALIDARG; }
-    HRESULT WINAPI ClearHistory() override { return S_OK; }
+    HRESULT WINAPI AddUrl(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags) override
+    {
+        size_t ulen = 0;
+        if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
+        std::u16string url((const char16_t *)pocsUrl, ulen), title;
+        if (pocsTitle) {
+            size_t tlen = 0;
+            if (!tt_safe_cwcsnlen(pocsTitle, 32768, &tlen)) return E_INVALIDARG;
+            title.assign((const char16_t *)pocsTitle, tlen);
+        }
+        tt_shdocvw_com::FILETIME_sd ft = now_ft();
+        tt::ScopedLock lk(mu_);
+        for (auto &e : entries_) {
+            if (u16_ieq_hist(e.url, url)) {
+                if (!title.empty()) e.title = std::move(title);
+                e.visited = e.updated = ft;
+                e.flags = dwFlags;
+                return S_OK;
+            }
+        }
+        entries_.push_back({ std::move(url), std::move(title), ft, ft, tt_shdocvw_com::FILETIME_sd{}, dwFlags });
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteUrl(LPCWSTR pocsUrl, DWORD) override
+    {
+        size_t ulen = 0;
+        if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
+        std::u16string url((const char16_t *)pocsUrl, ulen);
+        tt::ScopedLock lk(mu_);
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            if (u16_ieq_hist(it->url, url)) { entries_.erase(it); return S_OK; }
+        }
+        return (HRESULT)0x80070002;
+    }
+    HRESULT WINAPI QueryUrl(LPCWSTR pocsUrl, DWORD dwFlags, void *st_void) override
+    {
+        size_t ulen = 0;
+        if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
+        if (st_void && !tt_mem_writable(st_void, sizeof(STATURL_shdoc))) return E_INVALIDARG;
+        std::u16string url((const char16_t *)pocsUrl, ulen);
+        UrlHistEntry found{};
+        bool ok = false;
+        {
+            tt::ScopedLock lk(mu_);
+            for (const auto &e : entries_) {
+                if (u16_ieq_hist(e.url, url)) { found = e; ok = true; break; }
+            }
+        }
+        if (!ok) return (HRESULT)0x80070002;
+        if (st_void) {
+            STATURL_shdoc st{};
+            st.cbSize = sizeof(st);
+            if (!(dwFlags & 0x00020000u /* STATURL_QUERYFLAG_NOURL */))
+                st.pwcsUrl = tt_co_wcsdup_alloc((const WCHAR *)found.url.c_str());
+            if (!(dwFlags & 0x00040000u /* STATURL_QUERYFLAG_NOTITLE */) && !found.title.empty())
+                st.pwcsTitle = tt_co_wcsdup_alloc((const WCHAR *)found.title.c_str());
+            st.ftLastVisited = found.visited;
+            st.ftLastUpdated = found.updated;
+            st.ftExpires = found.expires;
+            st.dwFlags = found.flags;
+            memcpy(st_void, &st, sizeof(st));
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI BindToObject(LPCWSTR pocsUrl, const GUID &riid, void **ppvOut) override
+    {
+        if (!ppvOut || !tt_mem_writable(ppvOut, sizeof(*ppvOut))) return E_POINTER;
+        *ppvOut = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        size_t ulen = 0;
+        if (!pocsUrl || !tt_safe_cwcsnlen(pocsUrl, 32768, &ulen) || ulen == 0) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, piid, sizeof(GUID));
+        typedef HRESULT (WINAPI *cum_t)(ttcom::IMoniker *, LPCWSTR, ttcom::IMoniker **);
+        typedef HRESULT (WINAPI *cbc_t)(DWORD, ttcom::IBindCtx **);
+        auto fn_cum = (cum_t)tt_builtin_lookup("urlmon", "CreateURLMoniker");
+        if (!fn_cum) return E_FAIL;
+        ttcom::IMoniker *mk = nullptr;
+        HRESULT hr = fn_cum(nullptr, pocsUrl, &mk);
+        if (hr < 0 || !mk) return hr < 0 ? hr : E_FAIL;
+        static const GUID kIID_IMoniker = { 0x0000000f, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+        if (g == IID_IUnknown || g == kIID_IMoniker) {
+            *ppvOut = mk;
+            return S_OK;
+        }
+        ttcom::IBindCtx *bc = nullptr;
+        if (auto fn_cbc = (cbc_t)tt_builtin_lookup("ole32", "CreateBindCtx")) fn_cbc(0, &bc);
+        hr = bc ? mk->BindToObject(bc, nullptr, g, ppvOut) : E_FAIL;
+        if (bc) bc->Release();
+        mk->Release();
+        return hr;
+    }
+    HRESULT WINAPI EnumUrls(void **ppEnum) override
+    {
+        if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(*ppEnum))) return E_POINTER;
+        *ppEnum = nullptr;
+        std::vector<UrlHistEntry> snap;
+        { tt::ScopedLock lk(mu_); snap = entries_; }
+        *ppEnum = new (std::nothrow) UrlHistEnum(std::move(snap));
+        return *ppEnum ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI AddUrlAndNotify(LPCWSTR pocsUrl, LPCWSTR pocsTitle, DWORD dwFlags, BOOL fWriteHistory, void *, tt::IUnknown *) override
+    {
+        if (!pocsUrl) return E_INVALIDARG;
+        return fWriteHistory ? AddUrl(pocsUrl, pocsTitle, dwFlags) : S_OK;
+    }
+    HRESULT WINAPI ClearHistory() override
+    {
+        tt::ScopedLock lk(mu_);
+        entries_.clear();
+        return S_OK;
+    }
 };
 
 static HRESULT create_url_history(const GUID &iid, void **out)
@@ -1758,16 +2283,111 @@ class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com
             *ppidl = buf;
             return S_OK;
         }
-        HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
+        HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *ppfti) override
+        {
+            HRESULT hr = Initialize(pidlRoot);
+            if (hr < 0) return hr;
+            if (ppfti) {
+                if (!tt_mem_readable(ppfti, sizeof(tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd))) return E_INVALIDARG;
+                tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd ti{};
+                memcpy(&ti, ppfti, sizeof(ti));
+                std::vector<BYTE> tpidl;
+                if (ti.pidlTargetFolder) {
+                    size_t len = pidl_byte_len(ti.pidlTargetFolder);
+                    if (!len) return E_INVALIDARG;
+                    tpidl.assign((const BYTE *)ti.pidlTargetFolder, (const BYTE *)ti.pidlTargetFolder + len);
+                }
+                size_t pn_len = 0, np_len = 0;
+                while (pn_len < 260 && ti.szTargetParsingName[pn_len]) ++pn_len;
+                while (np_len < 260 && ti.szNetworkProvider[np_len]) ++np_len;
+                tt::ScopedLock lk(o_->mu_);
+                o_->target_pidl_ = std::move(tpidl);
+                o_->target_parsing_name_.assign((const char16_t *)ti.szTargetParsingName, pn_len);
+                o_->network_provider_.assign((const char16_t *)ti.szNetworkProvider, np_len);
+                o_->target_attrs_ = ti.dwAttributes;
+                o_->target_csidl_ = ti.csidl;
+                o_->has_target_info_ = true;
+            }
+            return S_OK;
+        }
         HRESULT WINAPI GetFolderTargetInfo(void *ppfti) override
         {
-            if (!ppfti || !tt_mem_writable(ppfti, sizeof(void *))) return E_POINTER;
-            return E_NOTIMPL;
+            if (!ppfti || !tt_mem_writable(ppfti, sizeof(tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd))) return E_POINTER;
+            tt_shdocvw_com::PERSIST_FOLDER_TARGET_INFO_sd out{};
+            std::vector<BYTE> tpidl;
+            std::u16string pn, np;
+            {
+                tt::ScopedLock lk(o_->mu_);
+                tpidl = o_->target_pidl_;
+                pn = o_->target_parsing_name_;
+                np = o_->network_provider_;
+                out.dwAttributes = o_->target_attrs_;
+                out.csidl = o_->target_csidl_;
+            }
+            if (!tpidl.empty()) {
+                void *buf = tt_CoTaskMemAlloc(tpidl.size());
+                if (!buf) return E_OUTOFMEMORY;
+                memcpy(buf, tpidl.data(), tpidl.size());
+                out.pidlTargetFolder = buf;
+            }
+            size_t pn_copy = pn.size() < 259 ? pn.size() : 259;
+            if (pn_copy) memcpy(out.szTargetParsingName, pn.data(), pn_copy * sizeof(WCHAR));
+            size_t np_copy = np.size() < 259 ? np.size() : 259;
+            if (np_copy) memcpy(out.szNetworkProvider, np.data(), np_copy * sizeof(WCHAR));
+            memcpy(ppfti, &out, sizeof(out));
+            return S_OK;
         }
     };
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<BYTE> pidl_;
+    std::vector<BYTE> target_pidl_;
+    std::u16string target_parsing_name_;
+    std::u16string network_provider_;
+    DWORD target_attrs_ = 0;
+    int target_csidl_ = -1;
+    bool has_target_info_ = false;
     PersistFolderTearOff pf_{ this };
+
+    tt_shdocvw_com::IShellFolder_sd *bind_target_folder()
+    {
+        std::vector<BYTE> tpidl, rpidl;
+        std::u16string pn;
+        {
+            tt::ScopedLock lk(mu_);
+            tpidl = target_pidl_;
+            rpidl = pidl_;
+            pn = target_parsing_name_;
+        }
+        typedef HRESULT (WINAPI *sgdf_t)(tt_shdocvw_com::IShellFolder_sd **);
+        auto fn_df = (sgdf_t)tt_builtin_lookup("shell32", "SHGetDesktopFolder");
+        if (!fn_df) return nullptr;
+        tt_shdocvw_com::IShellFolder_sd *desk = nullptr;
+        if (fn_df(&desk) < 0 || !desk) return nullptr;
+        const std::vector<BYTE> &use_pidl = !tpidl.empty() ? tpidl : rpidl;
+        if (use_pidl.size() > 2) {
+            tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
+            HRESULT hr = desk->BindToObject(use_pidl.data(), nullptr, IID_IShellFolder_sd_, (void **)&sub);
+            desk->Release();
+            return (hr >= 0 && sub) ? sub : nullptr;
+        }
+        if (!pn.empty()) {
+            void *parsed = nullptr;
+            std::vector<WCHAR> wbuf(pn.size() + 1);
+            memcpy(wbuf.data(), pn.data(), pn.size() * sizeof(WCHAR));
+            wbuf[pn.size()] = 0;
+            HRESULT hr = desk->ParseDisplayName(nullptr, nullptr, wbuf.data(), nullptr, &parsed, nullptr);
+            if (hr >= 0 && parsed) {
+                tt_shdocvw_com::IShellFolder_sd *sub = nullptr;
+                hr = desk->BindToObject(parsed, nullptr, IID_IShellFolder_sd_, (void **)&sub);
+                tt_CoTaskMemFree(parsed);
+                desk->Release();
+                return (hr >= 0 && sub) ? sub : nullptr;
+            }
+        }
+        if (!use_pidl.empty()) return desk; /* empty desktop PIDL (2-byte terminator) */
+        desk->Release();
+        return nullptr;
+    }
 public:
     FolderShortcutObj() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
     ~FolderShortcutObj()
@@ -1796,16 +2416,93 @@ public:
         }
         return E_NOINTERFACE;
     }
-    HRESULT WINAPI ParseDisplayName(HWND, void *, LPWSTR, ULONG *, void **pp, ULONG *) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI EnumObjects(HWND, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CompareIDs(LPARAM, const void *, const void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetAttributesOf(UINT, const void *const *, ULONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void *const *, const GUID &, UINT *, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetNameOf(HWND, const void *, LPCWSTR, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ParseDisplayName(HWND hwnd, void *pbc, LPWSTR name, ULONG *eaten, void **pp, ULONG *attrs) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->ParseDisplayName(hwnd, pbc, name, eaten, pp, attrs);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI EnumObjects(HWND hwnd, DWORD flags, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->EnumObjects(hwnd, flags, pp);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI BindToObject(const void *pidl, void *pbc, const GUID &riid, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->BindToObject(pidl, pbc, riid, pp);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI BindToStorage(const void *pidl, void *pbc, const GUID &riid, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->BindToStorage(pidl, pbc, riid, pp);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI CompareIDs(LPARAM lParam, const void *p1, const void *p2) override
+    {
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->CompareIDs(lParam, p1, p2);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI CreateViewObject(HWND hwnd, const GUID &riid, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->CreateViewObject(hwnd, riid, pp);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetAttributesOf(UINT cidl, const void *const *apidl, ULONG *rgfInOut) override
+    {
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->GetAttributesOf(cidl, apidl, rgfInOut);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetUIObjectOf(HWND hwnd, UINT cidl, const void *const *apidl, const GUID &riid, UINT *rgfRes, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->GetUIObjectOf(hwnd, cidl, apidl, riid, rgfRes, pp);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI GetDisplayNameOf(const void *pidl, DWORD uFlags, void *pName) override
+    {
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->GetDisplayNameOf(pidl, uFlags, pName);
+        tf->Release();
+        return hr;
+    }
+    HRESULT WINAPI SetNameOf(HWND hwnd, const void *pidl, LPCWSTR pszName, DWORD uFlags, void **pp) override
+    {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        auto *tf = bind_target_folder();
+        if (!tf) return E_FAIL;
+        HRESULT hr = tf->SetNameOf(hwnd, pidl, pszName, uFlags, pp);
+        tf->Release();
+        return hr;
+    }
 };
 
 class FolderShortcutFactory final : public tt::Com<FolderShortcutFactory, IClassFactory_shdoc> {

@@ -11648,7 +11648,24 @@ static WINAPI HRESULT tt_HlinkSimpleNavigateToMoniker(ttcom::IMoniker *pmkTarget
             return hr;
         }
     }
-    return E_NOTIMPL;
+    if (pmkTarget) {
+        if (!tt_probe_com_iface(pmkTarget, 10, true)) return E_INVALIDARG_;
+        ttcom::IBindCtx *bc = pbc;
+        bool own_bc = false;
+        if (!bc) {
+            auto cbc = api<HRESULT (WINAPI *)(DWORD, ttcom::IBindCtx **)>("ole32", "CreateBindCtx");
+            if (!cbc || FAILED(cbc(0, &bc)) || !bc) return E_FAIL_;
+            own_bc = true;
+        }
+        if (pbsc) tt_RegisterBindStatusCallback(bc, pbsc, nullptr, 0);
+        tt::IUnknown *obj = nullptr;
+        HRESULT hr = E_FAIL_;
+        { tt::AppCall app; hr = pmkTarget->BindToObject(bc, nullptr, IID_IUnknown, (void **)&obj); }
+        if (obj) { tt::AppCall app; obj->Release(); }
+        if (own_bc) { tt::AppCall app; bc->Release(); }
+        return hr;
+    }
+    return E_FAIL_;
 }
 
 static WINAPI HRESULT tt_HlinkSimpleNavigateToString(const WCHAR *szTarget, const WCHAR *szLocation,
@@ -12744,11 +12761,22 @@ static WINAPI HRESULT tt_SetAccessForIEAppContainer(HANDLE obj, DWORD obj_type, 
 static WINAPI HRESULT tt_UrlmonCleanupCurrentThread(void) { return S_OK; }
 static WINAPI HRESULT tt_QueryAssociations(DWORD flags, DWORD assoc_str, const WCHAR *assoc, void *out)
 {
-    (void)flags; (void)assoc_str;
-    if (out && tt_mem_writable(out, sizeof(void *))) *(void **)out = nullptr;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *(void **)out = nullptr;
     std::u16string a;
-    if (assoc && !um_safe_wstr(assoc, 512, a)) return E_INVALIDARG_;
-    return E_NOTIMPL;
+    if (!assoc || !um_safe_wstr(assoc, 512, a) || a.empty()) return E_INVALIDARG_;
+    auto aqs = api<HRESULT (WINAPI *)(DWORD, int, const WCHAR *, const WCHAR *, WCHAR *, DWORD *)>("shlwapi", "AssocQueryStringW");
+    if (!aqs) return E_FAIL_;
+    DWORD cch = 0;
+    HRESULT hr = aqs(flags, (int)assoc_str, (const WCHAR *)a.c_str(), nullptr, nullptr, &cch);
+    if (hr < 0 && hr != S_FALSE && hr != (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */) return hr;
+    if (cch == 0 || cch > 65536u) return E_FAIL_;
+    WCHAR *buf = (WCHAR *)tt_CoTaskMemAlloc((size_t)cch * sizeof(WCHAR));
+    if (!buf) return E_OUTOFMEMORY;
+    hr = aqs(flags, (int)assoc_str, (const WCHAR *)a.c_str(), nullptr, buf, &cch);
+    if (hr < 0) { tt_CoTaskMemFree(buf); return hr; }
+    *(WCHAR **)out = buf;
+    return S_OK;
 }
 static WINAPI HRESULT tt_QueryClsidAssociation(DWORD flags, const WCHAR *assoc, GUID *clsid_out)
 {

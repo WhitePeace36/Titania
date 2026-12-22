@@ -37,6 +37,7 @@
  * enters a builtin function ends there: the program runs on to the next breakpoint).
  */
 #include "titania.h"
+#include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
@@ -898,6 +899,9 @@ void tt_dbg_process_start(tt_module *main)
     char *nd = tt_env_get("_NO_DEBUG_HEAP");
     if (!(nd && nd[0] == '1')) {
         *(volatile uint32_t *)(tt_peb + PEB_NtGlobalFlag) |= 0x70;
+#if !TT_64
+        tt_peb64_or_u32(PEB64_NtGlobalFlag, 0x70u);
+#endif
         tt_heap_apply_debug_flags();
     }
     free(nd);

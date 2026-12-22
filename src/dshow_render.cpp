@@ -561,8 +561,8 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IVideoWindow, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI put_Caption(BSTR v) override;
     HRESULT WINAPI get_Caption(BSTR *v) override;
     HRESULT WINAPI put_WindowStyle(LONG v) override;
@@ -612,8 +612,8 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicVideo, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI get_AvgTimePerFrame(REFTIME *t) override;
     HRESULT WINAPI get_BitRate(LONG *v) override;
     HRESULT WINAPI get_BitErrorRate(LONG *v) override;
@@ -859,10 +859,10 @@ public:
     HRESULT WINAPI GetCurrentImage(BITMAPINFOHEADER_ *bih, BYTE **dib, DWORD *size, LONGLONG *time) override;
     HRESULT WINAPI SetBorderColor(DWORD c) override;
     HRESULT WINAPI GetBorderColor(DWORD *c) override;
-    HRESULT WINAPI SetRenderingPrefs(DWORD f) override { (void)f; return S_OK; }
-    HRESULT WINAPI GetRenderingPrefs(DWORD *f) override { if (!f) return E_POINTER; *f = 0; return S_OK; }
-    HRESULT WINAPI SetFullscreen(BOOL) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetFullscreen(BOOL *f) override { if (!f) return E_POINTER; *f = FALSE; return S_OK; }
+    HRESULT WINAPI SetRenderingPrefs(DWORD f) override;
+    HRESULT WINAPI GetRenderingPrefs(DWORD *f) override;
+    HRESULT WINAPI SetFullscreen(BOOL f) override;
+    HRESULT WINAPI GetFullscreen(BOOL *f) override;
 };
 class EvrConfig final : public IEVRFilterConfig_ {
 public:
@@ -1166,10 +1166,30 @@ public:
     struct CoppStub final : IAMCertifiedOutputProtection_r_ {
         tt::IUnknown *o_; explicit CoppStub(tt::IUnknown *o) : o_(o) {}
         DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI KeyExchange(GUID *, BYTE **, DWORD *) override { return E_NOTIMPL; }
-        HRESULT WINAPI SessionSequenceStart(void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI ProtectionCommand(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI ProtectionStatus(const void *, void *) override { return E_NOTIMPL; }
+        HRESULT WINAPI KeyExchange(GUID *rnd, BYTE **cert, DWORD *len) override
+        {
+            if (cert && tt_mem_writable(cert, sizeof(*cert))) *cert = nullptr;
+            if (len && tt_mem_writable(len, sizeof(*len))) *len = 0;
+            if (!rnd || !cert || !len || !tt_mem_writable(rnd, sizeof(*rnd)) ||
+                !tt_mem_writable(cert, sizeof(*cert)) || !tt_mem_writable(len, sizeof(*len)))
+                return E_POINTER;
+            return (HRESULT)0x80040273u; /* VFW_E_DDRAW_CAPS_NOT_SUITABLE: no COPP hardware session */
+        }
+        HRESULT WINAPI SessionSequenceStart(void *sig) override
+        {
+            if (!sig || !tt_mem_readable(sig, sizeof(DWORD))) return E_POINTER;
+            return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED: KeyExchange not established */
+        }
+        HRESULT WINAPI ProtectionCommand(const void *cmd) override
+        {
+            if (!cmd || !tt_mem_readable(cmd, sizeof(DWORD))) return E_POINTER;
+            return (HRESULT)0x8000FFFFu;
+        }
+        HRESULT WINAPI ProtectionStatus(const void *in, void *out) override
+        {
+            if (!in || !out || !tt_mem_readable(in, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(DWORD))) return E_POINTER;
+            return (HRESULT)0x8000FFFFu;
+        }
     } copp_{ static_cast<IBaseFilter_ *>(this) };
     struct VmrDeintStub final : IVMRDeinterlaceControl_r_ {
         VideoRenderer *r_; explicit VmrDeintStub(VideoRenderer *r) : r_(r) {}
@@ -1216,21 +1236,71 @@ public:
         HRESULT WINAPI GetAvailableMonitors(void *info, DWORD max_n, DWORD *out_n) override;
     } mon9_{ this };
     struct VidAccelStub final : IAMVideoAccelerator_r_ {
-        tt::IUnknown *o_; explicit VidAccelStub(tt::IUnknown *o) : o_(o) {}
-        DS_DELEGATE_UNKNOWN(o_)
-        HRESULT WINAPI GetVideoAcceleratorGUIDs(DWORD *, GUID *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetUncompFormatsSupported(const GUID *, DWORD *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetInternalMemInfo(const GUID *, const void *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetCompBufferInfo(const GUID *, const void *, DWORD *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetInternalCompBufferInfo(DWORD *, void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI BeginFrame(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI EndFrame(const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI GetBuffer(DWORD, DWORD, BOOL, void **, LONG *) override { return E_NOTIMPL; }
-        HRESULT WINAPI ReleaseBuffer(DWORD, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI Execute(DWORD, void *, DWORD, void *, DWORD, DWORD, const void *) override { return E_NOTIMPL; }
-        HRESULT WINAPI QueryRenderStatus(DWORD, DWORD, DWORD) override { return E_NOTIMPL; }
-        HRESULT WINAPI DisplayFrame(DWORD, IMediaSample_ *) override { return E_NOTIMPL; }
-    } va_{ static_cast<IBaseFilter_ *>(this) };
+        VideoRenderer *r_; explicit VidAccelStub(VideoRenderer *r) : r_(r) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return r_->in_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return r_->AddRef(); }
+        ULONG WINAPI Release() override { return r_->Release(); }
+        HRESULT WINAPI GetVideoAcceleratorGUIDs(DWORD *cnt, GUID *) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
+            *cnt = 0;
+            return r_->connected_() ? S_OK : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI GetUncompFormatsSupported(const GUID *g, DWORD *cnt, void *) override
+        {
+            if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) *cnt = 0;
+            if (!g || !cnt || !tt_mem_readable(g, sizeof(GUID)) || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
+            return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI GetInternalMemInfo(const GUID *g, const void *fmt, void *info) override
+        {
+            if (!g || !fmt || !info || !tt_mem_readable(g, sizeof(GUID)) ||
+                !tt_mem_readable(fmt, sizeof(DWORD)) || !tt_mem_writable(info, sizeof(DWORD)))
+                return E_POINTER;
+            return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI GetCompBufferInfo(const GUID *g, const void *fmt, DWORD *cnt, void *) override
+        {
+            if (cnt && tt_mem_writable(cnt, sizeof(*cnt))) *cnt = 0;
+            if (!g || !fmt || !cnt || !tt_mem_readable(g, sizeof(GUID)) ||
+                !tt_mem_readable(fmt, sizeof(DWORD)) || !tt_mem_writable(cnt, sizeof(*cnt)))
+                return E_POINTER;
+            return r_->connected_() ? E_INVALIDARG : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI GetInternalCompBufferInfo(DWORD *cnt, void *) override
+        {
+            if (!cnt || !tt_mem_writable(cnt, sizeof(*cnt))) return E_POINTER;
+            *cnt = 0;
+            return r_->connected_() ? S_OK : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI BeginFrame(const void *info) override
+        {
+            if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER;
+            return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI EndFrame(const void *info) override
+        {
+            if (!info || !tt_mem_readable(info, sizeof(DWORD))) return E_POINTER;
+            return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI GetBuffer(DWORD, DWORD, BOOL, void **buf, LONG *stride) override
+        {
+            if (buf && tt_mem_writable(buf, sizeof(*buf))) *buf = nullptr;
+            if (stride && tt_mem_writable(stride, sizeof(*stride))) *stride = 0;
+            if (!buf || !stride || !tt_mem_writable(buf, sizeof(*buf)) || !tt_mem_writable(stride, sizeof(*stride))) return E_POINTER;
+            return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
+        }
+        HRESULT WINAPI ReleaseBuffer(DWORD, DWORD) override { return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED; }
+        HRESULT WINAPI Execute(DWORD, void *, DWORD, void *, DWORD, DWORD, const void *) override { return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED; }
+        HRESULT WINAPI QueryRenderStatus(DWORD, DWORD, DWORD) override { return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED; }
+        HRESULT WINAPI DisplayFrame(DWORD, IMediaSample_ *s) override
+        {
+            if (!s || !tt_probe_com_iface(s)) return E_POINTER;
+            return r_->connected_() ? VFW_E_WRONG_STATE : VFW_E_NOT_CONNECTED;
+        }
+    } va_{ this };
+    DWORD evr_prefs_ = 0;
+    BOOL evr_fullscreen_ = FALSE;
     /* COM state for VMR/Overlay/DDrawVideo/QualProp/PinConnection */
     ApBox *img_compositor_ = nullptr;
     ApBox *overlay_notify_ = nullptr;
@@ -2835,6 +2905,274 @@ HRESULT VideoWindowImpl::put_BorderColor(LONG v)
     w32.InvalidateRect(r->hwnd_, nullptr, FALSE);
     return S_OK;
 }
+static bool ds_ascii_ieq(const WCHAR *w, const char *a)
+{
+    if (!w || !a) return false;
+    for (size_t i = 0; i < 64; ++i) {
+        if (!tt_mem_readable(w + i, sizeof(WCHAR))) return false;
+        WCHAR c = w[i];
+        unsigned char b = (unsigned char)a[i];
+        if (!c && !b) return true;
+        if (!c || !b) return false;
+        if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + 32);
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + 32);
+        if (c != b) return false;
+    }
+    return false;
+}
+
+struct DsDispEntry { const char *name; DISPID id; };
+
+static HRESULT ds_disp_get_ids(const DsDispEntry *tbl, size_t ntbl, const GUID &iid, WCHAR **names, UINT n, DISPID *ids)
+{
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*piid == GUID_NULL_)) return (HRESULT)0x80020001u /* DISP_E_UNKNOWNINTERFACE */;
+    if (!names || !ids) return E_POINTER;
+    if (n == 0) return E_INVALIDARG;
+    if (n > 256 || !tt_mem_readable(names, (size_t)n * sizeof(WCHAR *)) || !tt_mem_writable(ids, (size_t)n * sizeof(DISPID)))
+        return E_POINTER;
+    HRESULT hr = S_OK;
+    for (UINT i = 0; i < n; ++i) {
+        ids[i] = -1 /* DISPID_UNKNOWN */;
+        if (i == 0 && names[0]) {
+            for (size_t k = 0; k < ntbl; ++k) {
+                if (ds_ascii_ieq(names[0], tbl[k].name)) { ids[0] = tbl[k].id; break; }
+            }
+        }
+        if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
+    }
+    return hr;
+}
+
+static bool ds_disp_get_long_arg(DISPPARAMS *p, UINT idx, LONG *out)
+{
+    if (!p || !tt_mem_readable(p, sizeof(*p)) || idx >= p->cArgs || !p->rgvarg) return false;
+    UINT slot = p->cArgs - 1u - idx;
+    if (!tt_mem_readable(p->rgvarg + slot, sizeof(VARIANT))) return false;
+    VARIANT src{};
+    memcpy(&src, p->rgvarg + slot, sizeof(VARIANT));
+    if (src.vt == VT_I4) { *out = src.lVal; return true; }
+    if (src.vt == VT_I2) { *out = src.iVal; return true; }
+    if (src.vt == VT_BOOL) { *out = src.boolVal ? -1 : 0; return true; }
+    VARIANT dst{};
+    tt_VariantInit(&dst);
+    if (tt_VariantChangeType(&dst, &src, 0, VT_I4) < 0) return false;
+    *out = dst.lVal;
+    tt_VariantClear(&dst);
+    return true;
+}
+
+static bool ds_disp_get_ptr_arg(DISPPARAMS *p, UINT idx, LONG_PTR *out)
+{
+    if (!p || !tt_mem_readable(p, sizeof(*p)) || idx >= p->cArgs || !p->rgvarg) return false;
+    UINT slot = p->cArgs - 1u - idx;
+    if (!tt_mem_readable(p->rgvarg + slot, sizeof(VARIANT))) return false;
+    VARIANT src{};
+    memcpy(&src, p->rgvarg + slot, sizeof(VARIANT));
+    if (src.vt == VT_I8) { *out = (LONG_PTR)src.llVal; return true; }
+    if (src.vt == VT_UI8) { *out = (LONG_PTR)src.ullVal; return true; }
+    if (src.vt == VT_I4) { *out = (LONG_PTR)src.lVal; return true; }
+    if (src.vt == VT_UI4) { *out = (LONG_PTR)src.ulVal; return true; }
+    LONG v = 0;
+    if (!ds_disp_get_long_arg(p, idx, &v)) return false;
+    *out = (LONG_PTR)v;
+    return true;
+}
+
+static HRESULT ds_disp_ret_long(VARIANT *res, LONG v)
+{
+    if (res) {
+        if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
+        tt_VariantInit(res);
+        res->vt = VT_I4;
+        res->lVal = v;
+    }
+    return S_OK;
+}
+
+static HRESULT ds_disp_ret_ptr(VARIANT *res, LONG_PTR v)
+{
+    if (res) {
+        if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
+        tt_VariantInit(res);
+#if TT_64
+        res->vt = VT_I8;
+        res->llVal = (LONGLONG)v;
+#else
+        res->vt = VT_I4;
+        res->lVal = (LONG)v;
+#endif
+    }
+    return S_OK;
+}
+
+static HRESULT ds_disp_ret_double(VARIANT *res, double v)
+{
+    if (res) {
+        if (!tt_mem_writable(res, sizeof(*res))) return E_POINTER;
+        tt_VariantInit(res);
+        res->vt = VT_R8;
+        res->dblVal = v;
+    }
+    return S_OK;
+}
+
+static HRESULT ds_disp_ret_bstr(VARIANT *res, BSTR v)
+{
+    if (res) {
+        if (!tt_mem_writable(res, sizeof(*res))) { if (v) tt_SysFreeString(v); return E_POINTER; }
+        tt_VariantInit(res);
+        res->vt = VT_BSTR;
+        res->bstrVal = v;
+    } else if (v) {
+        tt_SysFreeString(v);
+    }
+    return S_OK;
+}
+
+HRESULT VideoWindowImpl::GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids)
+{
+    static const DsDispEntry k_vw[] = {
+        { "Caption", 1 }, { "WindowStyle", 2 }, { "WindowStyleEx", 3 }, { "AutoShow", 4 },
+        { "WindowState", 5 }, { "BackgroundPalette", 6 }, { "Visible", 7 }, { "Left", 8 },
+        { "Width", 9 }, { "Top", 10 }, { "Height", 11 }, { "Owner", 12 }, { "MessageDrain", 13 },
+        { "BorderColor", 14 }, { "FullScreenMode", 15 }, { "SetWindowForeground", 16 },
+        { "NotifyOwnerMessage", 17 }, { "SetWindowPosition", 18 }, { "GetWindowPosition", 19 },
+        { "GetMinIdealImageSize", 20 }, { "GetMaxIdealImageSize", 21 }, { "GetRestorePosition", 22 },
+        { "HideCursor", 23 }, { "IsCursorHidden", 24 }
+    };
+    return ds_disp_get_ids(k_vw, sizeof(k_vw) / sizeof(k_vw[0]), iid, names, n, ids);
+}
+
+HRESULT VideoWindowImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *)
+{
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*piid == GUID_NULL_)) return (HRESULT)0x80020001u;
+    bool is_put = (flags & (4 /* DISPATCH_PROPERTYPUT */ | 8 /* DISPATCH_PROPERTYPUTREF */)) != 0;
+    bool is_get = (flags & 2 /* DISPATCH_PROPERTYGET */) != 0;
+    bool is_call = (flags & 1 /* DISPATCH_METHOD */) != 0;
+    LONG v = 0;
+    LONG_PTR vp = 0;
+    HRESULT hr = S_OK;
+    switch (id) {
+    case 1:
+        if (is_put) {
+            if (!p || !tt_mem_readable(p, sizeof(*p)) || p->cArgs < 1 || !p->rgvarg || !tt_mem_readable(p->rgvarg, sizeof(VARIANT)))
+                return (HRESULT)0x8002000Eu; /* DISP_E_BADPARAMCOUNT */
+            VARIANT s{}; tt_VariantInit(&s);
+            if (tt_VariantChangeType(&s, &p->rgvarg[0], 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
+            hr = put_Caption(s.bstrVal);
+            tt_VariantClear(&s);
+            return hr;
+        }
+        if (is_get || is_call) { BSTR b = nullptr; hr = get_Caption(&b); return hr < 0 ? hr : ds_disp_ret_bstr(res, b); }
+        return DISP_E_MEMBERNOTFOUND;
+#define VW_LONG_PROP(ID, NAME) \
+    case ID: \
+        if (is_put) { if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH; return put_##NAME(v); } \
+        if (is_get || is_call) { hr = get_##NAME(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v); } \
+        return DISP_E_MEMBERNOTFOUND;
+    VW_LONG_PROP(2, WindowStyle)   VW_LONG_PROP(3, WindowStyleEx) VW_LONG_PROP(4, AutoShow)
+    VW_LONG_PROP(5, WindowState)   VW_LONG_PROP(6, BackgroundPalette) VW_LONG_PROP(7, Visible)
+    VW_LONG_PROP(8, Left)          VW_LONG_PROP(9, Width)         VW_LONG_PROP(10, Top)
+    VW_LONG_PROP(11, Height)       VW_LONG_PROP(14, BorderColor)  VW_LONG_PROP(15, FullScreenMode)
+#undef VW_LONG_PROP
+    case 12:
+        if (is_put) { if (!ds_disp_get_ptr_arg(p, 0, &vp)) return DISP_E_TYPEMISMATCH; return put_Owner((OAHWND)vp); }
+        if (is_get || is_call) { OAHWND o = 0; hr = get_Owner(&o); return hr < 0 ? hr : ds_disp_ret_ptr(res, (LONG_PTR)o); }
+        return DISP_E_MEMBERNOTFOUND;
+    case 13:
+        if (is_put) { if (!ds_disp_get_ptr_arg(p, 0, &vp)) return DISP_E_TYPEMISMATCH; return put_MessageDrain((OAHWND)vp); }
+        if (is_get || is_call) { OAHWND o = 0; hr = get_MessageDrain(&o); return hr < 0 ? hr : ds_disp_ret_ptr(res, (LONG_PTR)o); }
+        return DISP_E_MEMBERNOTFOUND;
+    case 16:
+        if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH;
+        return SetWindowForeground(v);
+    case 17: {
+        LONG_PTR h = 0, w = 0, l = 0; LONG m = 0;
+        if (!ds_disp_get_ptr_arg(p, 0, &h) || !ds_disp_get_long_arg(p, 1, &m) ||
+            !ds_disp_get_ptr_arg(p, 2, &w) || !ds_disp_get_ptr_arg(p, 3, &l)) return DISP_E_TYPEMISMATCH;
+        return NotifyOwnerMessage((OAHWND)h, m, w, l);
+    }
+    case 18: {
+        LONG l = 0, t = 0, w = 0, h = 0;
+        if (!ds_disp_get_long_arg(p, 0, &l) || !ds_disp_get_long_arg(p, 1, &t) ||
+            !ds_disp_get_long_arg(p, 2, &w) || !ds_disp_get_long_arg(p, 3, &h)) return DISP_E_TYPEMISMATCH;
+        return SetWindowPosition(l, t, w, h);
+    }
+    case 23:
+        if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH;
+        return HideCursor(v);
+    case 24:
+        hr = IsCursorHidden(&v);
+        return hr < 0 ? hr : ds_disp_ret_long(res, v);
+    default:
+        return DISP_E_MEMBERNOTFOUND;
+    }
+}
+
+HRESULT BasicVideoImpl::GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids)
+{
+    static const DsDispEntry k_bv[] = {
+        { "AvgTimePerFrame", 1 }, { "BitRate", 2 }, { "BitErrorRate", 3 }, { "VideoWidth", 4 },
+        { "VideoHeight", 5 }, { "SourceLeft", 6 }, { "SourceWidth", 7 }, { "SourceTop", 8 },
+        { "SourceHeight", 9 }, { "DestinationLeft", 10 }, { "DestinationWidth", 11 },
+        { "DestinationTop", 12 }, { "DestinationHeight", 13 }, { "SetSourcePosition", 14 },
+        { "SetDefaultSourcePosition", 15 }, { "SetDestinationPosition", 16 },
+        { "SetDefaultDestinationPosition", 17 }, { "IsUsingDefaultSource", 18 },
+        { "IsUsingDefaultDestination", 19 }
+    };
+    return ds_disp_get_ids(k_bv, sizeof(k_bv) / sizeof(k_bv[0]), iid, names, n, ids);
+}
+
+HRESULT BasicVideoImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *)
+{
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*piid == GUID_NULL_)) return (HRESULT)0x80020001u;
+    bool is_put = (flags & (4 | 8)) != 0;
+    bool is_get = (flags & 2) != 0;
+    bool is_call = (flags & 1) != 0;
+    LONG v = 0;
+    HRESULT hr = S_OK;
+    switch (id) {
+    case 1: { REFTIME t = 0; hr = get_AvgTimePerFrame(&t); return hr < 0 ? hr : ds_disp_ret_double(res, t); }
+    case 2: hr = get_BitRate(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v);
+    case 3: hr = get_BitErrorRate(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v);
+    case 4: hr = get_VideoWidth(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v);
+    case 5: hr = get_VideoHeight(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v);
+#define BV_LONG_PROP(ID, NAME) \
+    case ID: \
+        if (is_put) { if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH; return put_##NAME(v); } \
+        if (is_get || is_call) { hr = get_##NAME(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v); } \
+        return DISP_E_MEMBERNOTFOUND;
+    BV_LONG_PROP(6, SourceLeft)      BV_LONG_PROP(7, SourceWidth)
+    BV_LONG_PROP(8, SourceTop)       BV_LONG_PROP(9, SourceHeight)
+    BV_LONG_PROP(10, DestinationLeft) BV_LONG_PROP(11, DestinationWidth)
+    BV_LONG_PROP(12, DestinationTop)  BV_LONG_PROP(13, DestinationHeight)
+#undef BV_LONG_PROP
+    case 14: {
+        LONG l = 0, t = 0, w = 0, h = 0;
+        if (!ds_disp_get_long_arg(p, 0, &l) || !ds_disp_get_long_arg(p, 1, &t) ||
+            !ds_disp_get_long_arg(p, 2, &w) || !ds_disp_get_long_arg(p, 3, &h)) return DISP_E_TYPEMISMATCH;
+        return SetSourcePosition(l, t, w, h);
+    }
+    case 15: return SetDefaultSourcePosition();
+    case 16: {
+        LONG l = 0, t = 0, w = 0, h = 0;
+        if (!ds_disp_get_long_arg(p, 0, &l) || !ds_disp_get_long_arg(p, 1, &t) ||
+            !ds_disp_get_long_arg(p, 2, &w) || !ds_disp_get_long_arg(p, 3, &h)) return DISP_E_TYPEMISMATCH;
+        return SetDestinationPosition(l, t, w, h);
+    }
+    case 17: return SetDefaultDestinationPosition();
+    case 18: return IsUsingDefaultSource();
+    case 19: return IsUsingDefaultDestination();
+    default: return DISP_E_MEMBERNOTFOUND;
+    }
+}
+
 HRESULT VideoWindowImpl::get_FullScreenMode(LONG *v) { if (!v) return E_POINTER; return E_NOTIMPL; }
 HRESULT VideoWindowImpl::put_FullScreenMode(LONG) { return E_NOTIMPL; }
 HRESULT VideoWindowImpl::SetWindowForeground(LONG focus)
@@ -3562,6 +3900,32 @@ HRESULT EvrConfig::SetNumberOfStreams(DWORD n)
 }
 HRESULT EvrConfig::GetNumberOfStreams(DWORD *n) { if (!n) return E_POINTER; tt::ScopedLock l(r->lock_); *n = r->streams_ ? r->streams_ : 1; return S_OK; }
 
+HRESULT EvrDisplay::SetRenderingPrefs(DWORD f)
+{
+    tt::ScopedLock l(r->frame_lock_);
+    r->evr_prefs_ = f;
+    return S_OK;
+}
+HRESULT EvrDisplay::GetRenderingPrefs(DWORD *f)
+{
+    if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
+    tt::ScopedLock l(r->frame_lock_);
+    *f = r->evr_prefs_;
+    return S_OK;
+}
+HRESULT EvrDisplay::SetFullscreen(BOOL f)
+{
+    tt::ScopedLock l(r->frame_lock_);
+    r->evr_fullscreen_ = f ? TRUE : FALSE;
+    return S_OK;
+}
+HRESULT EvrDisplay::GetFullscreen(BOOL *f)
+{
+    if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER;
+    tt::ScopedLock l(r->frame_lock_);
+    *f = r->evr_fullscreen_;
+    return S_OK;
+}
 HRESULT EvrVideoRenderer::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
 ULONG EvrVideoRenderer::AddRef() { return r->AddRef(); }
 ULONG EvrVideoRenderer::Release() { return r->Release(); }
@@ -4206,8 +4570,8 @@ public:
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(*n))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **ti) override { if (!ti || !tt_mem_writable(ti, sizeof(*ti))) return E_POINTER; *ti = nullptr; if (i != 0) return (HRESULT)0x8002000Bu; return create_dispatch_typeinfo(IID_IBasicAudio, ti); }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override;
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *ei, UINT *argerr) override;
     HRESULT WINAPI put_Volume(LONG v) override;
     HRESULT WINAPI get_Volume(LONG *v) override;
     HRESULT WINAPI put_Balance(LONG v) override;
@@ -4874,6 +5238,30 @@ public:
 HRESULT BasicAudioImpl::QueryInterface(const GUID &iid, void **out) { return r->QueryInterface(iid, out); }
 ULONG BasicAudioImpl::AddRef() { return r->AddRef(); }
 ULONG BasicAudioImpl::Release() { return r->Release(); }
+HRESULT BasicAudioImpl::GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID, DISPID *ids)
+{
+    static const DsDispEntry k_ba[] = { { "Volume", 1 }, { "Balance", 2 } };
+    return ds_disp_get_ids(k_ba, sizeof(k_ba) / sizeof(k_ba[0]), iid, names, n, ids);
+}
+HRESULT BasicAudioImpl::Invoke(DISPID id, const GUID &iid, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *)
+{
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (!(*piid == GUID_NULL_)) return (HRESULT)0x80020001u;
+    bool is_put = (flags & (4 | 8)) != 0;
+    bool is_get = (flags & 2) != 0;
+    bool is_call = (flags & 1) != 0;
+    LONG v = 0;
+    HRESULT hr = S_OK;
+    if (id == 1) {
+        if (is_put) { if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH; return put_Volume(v); }
+        if (is_get || is_call) { hr = get_Volume(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v); }
+    } else if (id == 2) {
+        if (is_put) { if (!ds_disp_get_long_arg(p, 0, &v)) return DISP_E_TYPEMISMATCH; return put_Balance(v); }
+        if (is_get || is_call) { hr = get_Balance(&v); return hr < 0 ? hr : ds_disp_ret_long(res, v); }
+    }
+    return DISP_E_MEMBERNOTFOUND;
+}
 HRESULT BasicAudioImpl::put_Volume(LONG v)
 {
     if (v > 0 || v < -10000) return E_INVALIDARG;

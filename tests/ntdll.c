@@ -5897,9 +5897,19 @@ static void test_topic357_parity(void)
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 0xFFFFFFFF) == ST_AV);
         } else {
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == ST_NOT_SUPP);
-            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == ST_NOT_SUPP);
+            /* Win11 26100 WoW64: lengths other than 4 or 12 -> STATUS_INFO_LENGTH_MISMATCH;
+             * valid length (4 or 12) with NULL callback -> STATUS_SUCCESS, non-NULL -> STATUS_NOT_SUPPORTED. */
+            BYTE non_null_cb[12];
+            memset(non_null_cb, 0, sizeof non_null_cb);
+            *(void **)(non_null_cb + 0) = (void *)(uintptr_t)0x12345678u;
+            *(void **)(non_null_cb + 8) = (void *)(uintptr_t)0x12345678u;
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 8) == ST_LEN);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 16) == ST_LEN);
             CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 2) == ST_LEN);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 4) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, cb_buf, 12) == 0);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 4) == ST_NOT_SUPP);
+            CHECK(pNtSetInformationProcess(GetCurrentProcess(), 40, non_null_cb, 12) == ST_NOT_SUPP);
         }
 
         ULONG resp = 0xDEADBEEFu;
