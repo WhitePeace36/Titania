@@ -541,29 +541,33 @@ public:
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IFilterMapper_ || iid == IID_IFilterMapper2_ || iid == IID_IFilterMapper3_ || iid == IID_IAMFilterData_) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        const GUID g = *piid;
+        if (g == IID_IFilterMapper_ || g == IID_IFilterMapper2_ || g == IID_IFilterMapper3_ || g == IID_IAMFilterData_) {
             tt::IUnknown *m = ensure_mapper();
-            return m ? m->QueryInterface(iid, out) : E_NOINTERFACE;
+            return m ? m->QueryInterface(g, out) : E_NOINTERFACE;
         }
         void *p = nullptr;
-        if ((!outer() && iid == IID_IUnknown) || iid == IID_IFilterGraph || iid == IID_IGraphBuilder || iid == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
-        else if (iid == IID_IMediaControl) p = static_cast<IMediaControl_ *>(&mc_);
-        else if (iid == IID_IMediaEvent || iid == IID_IMediaEventEx) p = static_cast<IMediaEventEx_ *>(&me_);
-        else if (iid == IID_IMediaEventSink) p = static_cast<IMediaEventSink_ *>(&es_);
-        else if (iid == IID_IMediaSeeking) p = static_cast<IMediaSeeking_ *>(&ms_);
-        else if (iid == IID_IMediaPosition) p = static_cast<IMediaPosition_ *>(&mp_);
-        else if (iid == IID_IBasicAudio) p = static_cast<IBasicAudio_ *>(&ba_);
-        else if (iid == IID_IBasicVideo || iid == IID_IBasicVideo2) p = static_cast<IBasicVideo_ *>(&bv_);
-        else if (iid == IID_IVideoWindow) p = static_cast<IVideoWindow_ *>(&vw_);
-        else if (iid == IID_IMediaFilter || iid == IID_IPersist) p = static_cast<IMediaFilter_ *>(&mf_);
-        else if (iid == IID_IObjectWithSite_) p = static_cast<IObjectWithSite_ *>(&ows_);
-        else if (iid == IID_IGraphVersion_) p = static_cast<IGraphVersion_ *>(&gv_);
-        else if (iid == IID_IVideoFrameStep_) p = static_cast<IVideoFrameStep_ *>(&vfs_);
-        else if (iid == IID_IGraphConfig_) p = static_cast<IGraphConfig_ *>(&gc_);
-        else if (iid == IID_IPersistStream_q) p = static_cast<IPersistStream_ *>(&ps_);
-        if (!p) return tt_com_qi_ftm(controlling_unknown(), iid, out);
+        if ((!outer() && g == IID_IUnknown) || g == IID_IFilterGraph || g == IID_IGraphBuilder || g == IID_IFilterGraph2) p = static_cast<IFilterGraph2_ *>(this);
+        else if (g == IID_IMediaControl) p = static_cast<IMediaControl_ *>(&mc_);
+        else if (g == IID_IMediaEvent || g == IID_IMediaEventEx) p = static_cast<IMediaEventEx_ *>(&me_);
+        else if (g == IID_IMediaEventSink) p = static_cast<IMediaEventSink_ *>(&es_);
+        else if (g == IID_IMediaSeeking) p = static_cast<IMediaSeeking_ *>(&ms_);
+        else if (g == IID_IMediaPosition) p = static_cast<IMediaPosition_ *>(&mp_);
+        else if (g == IID_IBasicAudio) p = static_cast<IBasicAudio_ *>(&ba_);
+        else if (g == IID_IBasicVideo || g == IID_IBasicVideo2) p = static_cast<IBasicVideo_ *>(&bv_);
+        else if (g == IID_IVideoWindow) p = static_cast<IVideoWindow_ *>(&vw_);
+        else if (g == IID_IMediaFilter || g == IID_IPersist) p = static_cast<IMediaFilter_ *>(&mf_);
+        else if (g == IID_IObjectWithSite_) p = static_cast<IObjectWithSite_ *>(&ows_);
+        else if (g == IID_IGraphVersion_) p = static_cast<IGraphVersion_ *>(&gv_);
+        else if (g == IID_IVideoFrameStep_) p = static_cast<IVideoFrameStep_ *>(&vfs_);
+        else if (g == IID_IGraphConfig_) p = static_cast<IGraphConfig_ *>(&gc_);
+        else if (g == IID_IPersistStream_q) p = static_cast<IPersistStream_ *>(&ps_);
+        if (!p) return tt_com_qi_ftm(controlling_unknown(), g, out);
+        if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
         AddRef();
         *out = p;
         return S_OK;
@@ -2973,13 +2977,16 @@ HRESULT GraphVideoFrameStep::CancelStep() { return S_OK; }
 
 static HRESULT create_filter_graph_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     Graph *g = new (std::nothrow) Graph();
-    if (!g) { *out = nullptr; return E_OUTOFMEMORY; }
+    if (!g) return E_OUTOFMEMORY;
     g->mta_.emplace();
     g->threaded_ = true;
-    return tt::finish_agg(g, outer, iid, out);
+    return tt::finish_agg(g, outer, *piid, out);
 }
 HRESULT create_filter_graph(const GUID &iid, void **out)
 {
@@ -2987,9 +2994,12 @@ HRESULT create_filter_graph(const GUID &iid, void **out)
 }
 static HRESULT create_filter_graph_no_thread_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) Graph(), outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) Graph(), outer, *piid, out);
 }
 
 } // namespace ds

@@ -564,15 +564,17 @@ struct Factory final : IAmdExtD3DFactory {   /* one static object, as the driver
     ULONG WINAPI Release() override { return 1; }
     HRESULT WINAPI CreateInterface(tt::IUnknown *, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (iid == IID_IAmdExtD3DShaderIntrinsics) {
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IAmdExtD3DShaderIntrinsics) {
             auto *s = new (std::nothrow) ShaderIntrinsics();
             if (!s) return E_OUTOFMEMORY;
             *out = static_cast<IAmdExtD3DShaderIntrinsics *>(s);
             return S_OK;
         }
-        if (iid == IID_IUnknown || iid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
+        if (*piid == IID_IUnknown || *piid == IID_IAmdExtD3DFactory) { *out = this; return S_OK; }
         return E_NOINTERFACE;
     }
 };
@@ -582,27 +584,45 @@ static amd_ifaces::Factory amd_factory;
 /* VKD3D-Proton's answer to D3D12_AGS_EXTENSION_WMMA_FP8 for the D3D12 device (false: not VKD3D-Proton, or too old) */
 static bool device_wmma_fp8(tt::IUnknown *dev)
 {
+    if (!tt::com_outer_slot_ok(dev, 0)) return false;
     ID3D12DeviceExt3 *ext = nullptr;
-    if (!dev || dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext) < 0 || !ext) return false;
-    bool r = ext->SupportsAGSExtension(TT_D3D12_AGS_EXTENSION_WMMA_FP8);
-    ext->Release();
+    HRESULT hr;
+    { tt::AppCall app; hr = dev->QueryInterface(IID_ID3D12DeviceExt3, (void **)&ext); }
+    if (hr < 0 || !ext) return false;
+    bool r = false;
+    if (tt::com_outer_slot_ok(ext, 16)) {
+        tt::AppCall app;
+        r = ext->SupportsAGSExtension(TT_D3D12_AGS_EXTENSION_WMMA_FP8) != 0;
+    }
+    if (tt::com_outer_slot_ok(ext, 2)) {
+        tt::AppCall app;
+        ext->Release();
+    }
     return r;
 }
 
 static CDECL HRESULT tt_AmdExtD3DCreateInterface(tt::IUnknown *outer, const GUID *iid, void **out)
 {
-    if (!out || !iid) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (*iid == IID_IAmdExtFfxApi) {
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_POINTER;
+    GUID g;
+    memcpy(&g, iid, sizeof g);
+    if (g == IID_IAmdExtFfxApi) {
         auto *f = new (std::nothrow) amd_ifaces::FfxApi();
         if (!f) return E_OUTOFMEMORY;
         f->wmma_fp8 = device_wmma_fp8(outer);
         *out = static_cast<amd_ifaces::IAmdExtFfxApi *>(f);
         return S_OK;
     }
-    if (*iid == IID_IAmdExtAntiLagApi) return outer ? outer->QueryInterface(*iid, out) : E_INVALIDARG;   /* VKD3D-Proton's device */
-    if (*iid == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
-    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x\n", iid->d1, iid->d2, iid->d3);
+    if (g == IID_IAmdExtAntiLagApi) {
+        if (!outer) return E_INVALIDARG;
+        if (!tt::com_outer_slot_ok(outer, 0)) return E_FAIL;
+        tt::AppCall app;
+        return outer->QueryInterface(g, out);   /* VKD3D-Proton's device */
+    }
+    if (g == IID_IAmdExtD3DFactory) { *out = static_cast<amd_ifaces::IAmdExtD3DFactory *>(&amd_factory); return S_OK; }
+    TT_FIXME("AmdExtD3DCreateInterface: unknown interface %08x-%04x-%04x\n", g.d1, g.d2, g.d3);
     return E_NOINTERFACE;
 }
 /* the module the driver compiles shaders with; there is none: the program's own, as Proton answers */

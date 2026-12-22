@@ -485,10 +485,9 @@ struct IMediaParamInfo_ : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentTimeFormat(GUID *fmt, DWORD *unit) = 0;
 };
 
-/* the DMO state of one effect; `owner` is the effect object, `outer` is the controlling IUnknown */
+/* the DMO state of one effect; `owner` is the effect object (tt::AggCom, which delegates to outer when aggregated) */
 struct DmoState {
     tt::IUnknown *owner = nullptr;
-    tt::IUnknown *outer = nullptr;
     FxCore *core = nullptr;
     GUID clsid = {};
     HRESULT (*clone)(tt::IUnknown *owner, tt::IUnknown **out) = nullptr;   /* a new effect with the same parameters */
@@ -629,9 +628,9 @@ class DmoObject final : public IMediaObject {
 public:
     DmoState *st;
     explicit DmoObject(DmoState *s) : st(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
-    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI GetStreamCount(DWORD *in, DWORD *out) override
     {
         if (!in || !out) return E_POINTER;
@@ -917,9 +916,9 @@ class DmoInPlace final : public IMediaObjectInPlace {
 public:
     DmoState *st;
     explicit DmoInPlace(DmoState *s) : st(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
-    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI Process(ULONG size, BYTE *data, REFERENCE_TIME, DWORD flags) override
     {
         if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
@@ -969,9 +968,9 @@ class DmoParams final : public IMediaParams_ {
 public:
     DmoState *st;
     explicit DmoParams(DmoState *s) : st(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
-    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI GetParam(DWORD i, float *v) override
     {
         if (!v) return E_POINTER;
@@ -1006,9 +1005,9 @@ class DmoParamInfo final : public IMediaParamInfo_ {
 public:
     DmoState *st;
     explicit DmoParamInfo(DmoState *s) : st(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
-    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI GetParamCount(DWORD *n) override { if (!n) return E_POINTER; *n = st->nparams; return S_OK; }
     HRESULT WINAPI GetParamInfo(DWORD i, MP_PARAMINFO_ *info) override
     {
@@ -1070,9 +1069,9 @@ class DmoPersistStream final : public IPersistStream_ds {
 public:
     DmoState *st;
     explicit DmoPersistStream(DmoState *s) : st(s) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->outer->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return st->outer->AddRef(); }
-    ULONG WINAPI Release() override { return st->outer->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return st->owner->QueryInterface(iid, out); }
+    ULONG WINAPI AddRef() override { return st->owner->AddRef(); }
+    ULONG WINAPI Release() override { return st->owner->Release(); }
     HRESULT WINAPI GetClassID(GUID *pClassID) override
     {
         if (!pClassID || !tt_mem_writable(pClassID, sizeof(GUID))) return E_POINTER;
@@ -1098,15 +1097,16 @@ struct DmoParts {
     DmoParams mp{ &st };
     DmoParamInfo mpi{ &st };
     DmoPersistStream ps{ &st };
-    bool answer(const GUID &iid, void **out)
+    HRESULT answer(const GUID &iid, tt::IUnknown *outer, void **out)
     {
         tt::IUnknown *r = iid == IID_IMediaObject_ ? static_cast<tt::IUnknown *>(&mo) : iid == IID_IMediaObjectInPlace_ ? static_cast<tt::IUnknown *>(&mip)
                         : iid == IID_IMediaParams_ ? static_cast<tt::IUnknown *>(&mp) : iid == IID_IMediaParamInfo_ ? static_cast<tt::IUnknown *>(&mpi)
                         : (iid == IID_IPersist_ds || iid == IID_IPersistStream_ds) ? static_cast<tt::IUnknown *>(&ps) : nullptr;
-        if (!r) return false;
-        st.outer->AddRef();
+        if (!r) return E_NOINTERFACE;
+        if (outer && !tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+        st.owner->AddRef();
         *out = r;
-        return true;
+        return S_OK;
     }
 };
 template <class P> const ParamDesc *param_table(const GUID &clsid, DWORD *n)
@@ -1126,38 +1126,14 @@ template <class P> const ParamDesc *param_table(const GUID &clsid, DWORD *n)
 HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
 
 /* the COM side: aggregatable inner IUnknown plus the parameter interface */
-template <class Core, class P> class FxObj final : public IDirectSoundFX<P> {
+template <class Core, class P> class FxObj final : public tt::AggCom<FxObj<Core, P>, IDirectSoundFX<P>> {
 public:
-    struct InnerUnk final : tt::IUnknown {
-        FxObj *p;
-        explicit InnerUnk(FxObj *owner) : p(owner) {}
-        HRESULT WINAPI QueryInterface(const GUID &id, void **out) override
-        {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
-            const GUID *pid = tt_refiid_ptr(id);
-            if (!pid) return E_INVALIDARG;
-            if (*pid == IID_IUnknown) {
-                p->inner_addref();
-                *out = this;
-                return S_OK;
-            }
-            return p->qi_inner(*pid, out);
-        }
-        ULONG WINAPI AddRef() override { return p->inner_addref(); }
-        ULONG WINAPI Release() override { return p->inner_release(); }
-    };
-
-    std::atomic<LONG> ref_{ 1 };
-    InnerUnk inner_unk{ this };
-    tt::IUnknown *outer;
     Core core;
     const GUID *iid;
     DmoParts dmo;
-    FxObj(const GUID *i, const GUID &clsid, tt::IUnknown *pOuter = nullptr)
-        : outer(pOuter ? pOuter : static_cast<tt::IUnknown *>(&inner_unk)), iid(i)
+    FxObj(const GUID *i, const GUID &clsid) : iid(i)
     {
-        dmo.st.owner = this; dmo.st.outer = outer; dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
+        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = clsid; core.dmo = &dmo.st;
         static_assert(sizeof(P) % 4 == 0 && sizeof(P) <= 64);
         dmo.st.params = param_table<P>(clsid, &dmo.st.nparams);
         dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
@@ -1181,26 +1157,16 @@ public:
             return hr;
         };
     }
-    ULONG inner_addref() { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG inner_release()
+    HRESULT inner_qi(const GUID &id, void **out)
     {
-        ULONG r = (ULONG)ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (!r) delete this;
-        return r;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
+        HRESULT hr = dmo.answer(*pid, this->outer(), out);
+        if (hr != E_NOINTERFACE) return hr;
+        return this->qi(*pid, out, { iid });
     }
-    HRESULT qi_inner(const GUID &id, void **out)
-    {
-        if (dmo.answer(id, out)) return S_OK;
-        if (id == *iid) {
-            outer->AddRef();
-            *out = static_cast<IDirectSoundFX<P> *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override { return outer->QueryInterface(id, out); }
-    ULONG WINAPI AddRef() override { return outer->AddRef(); }
-    ULONG WINAPI Release() override { return outer->Release(); }
     HRESULT apply(const P *p)
     {
         if (!p) return E_POINTER;
@@ -1233,37 +1199,13 @@ public:
         return S_OK;
     }
 };
-class I3DL2Obj final : public IDirectSoundFXI3DL2Reverb {
+class I3DL2Obj final : public tt::AggCom<I3DL2Obj, IDirectSoundFXI3DL2Reverb> {
 public:
-    struct InnerUnk final : tt::IUnknown {
-        I3DL2Obj *p;
-        explicit InnerUnk(I3DL2Obj *owner) : p(owner) {}
-        HRESULT WINAPI QueryInterface(const GUID &id, void **out) override
-        {
-            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-            *out = nullptr;
-            const GUID *pid = tt_refiid_ptr(id);
-            if (!pid) return E_INVALIDARG;
-            if (*pid == IID_IUnknown) {
-                p->inner_addref();
-                *out = this;
-                return S_OK;
-            }
-            return p->qi_inner(*pid, out);
-        }
-        ULONG WINAPI AddRef() override { return p->inner_addref(); }
-        ULONG WINAPI Release() override { return p->inner_release(); }
-    };
-
-    std::atomic<LONG> ref_{ 1 };
-    InnerUnk inner_unk{ this };
-    tt::IUnknown *outer;
     I3DL2Core core;
     DmoParts dmo;
-    explicit I3DL2Obj(tt::IUnknown *pOuter = nullptr)
-        : outer(pOuter ? pOuter : static_cast<tt::IUnknown *>(&inner_unk))
+    I3DL2Obj()
     {
-        dmo.st.owner = this; dmo.st.outer = outer; dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
+        dmo.st.owner = this; dmo.st.core = &core; dmo.st.clsid = GUID_DSFX_STANDARD_I3DL2REVERB; core.dmo = &dmo.st;
         dmo.st.params = param_table<DSFXI3DL2Reverb>(GUID_DSFX_STANDARD_I3DL2REVERB, &dmo.st.nparams);
         dmo.st.get = [](tt::IUnknown *o, uint32_t *w) {
             DSFXI3DL2Reverb p;
@@ -1286,27 +1228,17 @@ public:
             return S_OK;
         };
     }
-    ULONG inner_addref() { return (ULONG)ref_.fetch_add(1, std::memory_order_relaxed) + 1; }
-    ULONG inner_release()
+    HRESULT inner_qi(const GUID &id, void **out)
     {
-        ULONG r = (ULONG)ref_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (!r) delete this;
-        return r;
-    }
-    HRESULT qi_inner(const GUID &id, void **out)
-    {
-        if (dmo.answer(id, out)) return S_OK;
-        if (id == IID_IDirectSoundFXI3DL2Reverb) {
-            outer->AddRef();
-            *out = static_cast<IDirectSoundFXI3DL2Reverb *>(this);
-            return S_OK;
-        }
-        return E_NOINTERFACE;
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *pid = tt_refiid_ptr(id);
+        if (!pid || !tt_mem_readable(pid, sizeof(GUID))) return E_POINTER;
+        HRESULT hr = dmo.answer(*pid, outer(), out);
+        if (hr != E_NOINTERFACE) return hr;
+        return qi(*pid, out, { &IID_IDirectSoundFXI3DL2Reverb });
     }
     template <class F> void locked(F f) { pthread_mutex_t *l = core.dev_lock(); if (l) pthread_mutex_lock(l); f(); if (l) pthread_mutex_unlock(l); }
-    HRESULT WINAPI QueryInterface(const GUID &id, void **out) override { return outer->QueryInterface(id, out); }
-    ULONG WINAPI AddRef() override { return outer->AddRef(); }
-    ULONG WINAPI Release() override { return outer->Release(); }
     HRESULT apply(const DSFXI3DL2Reverb *p)
     {
         if (!p) return E_POINTER;
@@ -1343,34 +1275,30 @@ public:
     HRESULT WINAPI GetQuality(LONG *q) override { if (!q) return E_POINTER; *q = core.quality; return S_OK; }
 };
 
-template <class Core, class P> HRESULT make_fx(const GUID *iid, const GUID &clsid, tt::IUnknown *outer,
-                                               tt::IUnknown **inner_out, tt::IUnknown **obj, FxCore **core)
+template <class Core, class P> HRESULT make_fx(const GUID *iid, const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 {
-    auto *o = new (std::nothrow) FxObj<Core, P>(iid, clsid, outer);
+    auto *o = new (std::nothrow) FxObj<Core, P>(iid, clsid);
     if (!o) return E_OUTOFMEMORY;
-    if (inner_out) *inner_out = &o->inner_unk;
     if (obj) *obj = o;
     if (core) *core = &o->core;
     return S_OK;
 }
 
-static HRESULT create_fx_agg(tt::IUnknown *outer, const GUID &clsid, tt::IUnknown **inner_out, tt::IUnknown **obj, FxCore **core)
+HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 {
-    if (inner_out) *inner_out = nullptr;
     if (obj) *obj = nullptr;
     if (core) *core = nullptr;
-    if (clsid == GUID_DSFX_STANDARD_GARGLE) return make_fx<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_CHORUS) return make_fx<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_FLANGER) return make_fx<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_ECHO) return make_fx<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return make_fx<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return make_fx<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return make_fx<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid, outer, inner_out, obj, core);
-    if (clsid == GUID_DSFX_WAVES_REVERB) return make_fx<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid, outer, inner_out, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_GARGLE) return make_fx<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_CHORUS) return make_fx<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_FLANGER) return make_fx<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_ECHO) return make_fx<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return make_fx<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return make_fx<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid, obj, core);
+    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return make_fx<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid, obj, core);
+    if (clsid == GUID_DSFX_WAVES_REVERB) return make_fx<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid, obj, core);
     if (clsid == GUID_DSFX_STANDARD_I3DL2REVERB) {
-        auto *o = new (std::nothrow) I3DL2Obj(outer);
+        auto *o = new (std::nothrow) I3DL2Obj();
         if (!o) return E_OUTOFMEMORY;
-        if (inner_out) *inner_out = &o->inner_unk;
         if (obj) *obj = o;
         if (core) *core = &o->core;
         return S_OK;
@@ -1378,9 +1306,23 @@ static HRESULT create_fx_agg(tt::IUnknown *outer, const GUID &clsid, tt::IUnknow
     return REGDB_E_CLASSNOTREG;
 }
 
-HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
+HRESULT create_fx_com_dispatch(const GUID &clsid, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    return create_fx_agg(nullptr, clsid, nullptr, obj, core);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    if (clsid == GUID_DSFX_STANDARD_GARGLE) return tt::finish_agg(new (std::nothrow) FxObj<GargleCore, DSFXGargle>(&IID_IDirectSoundFXGargle, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_CHORUS) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<false>, DSFXChorus>(&IID_IDirectSoundFXChorus, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_FLANGER) return tt::finish_agg(new (std::nothrow) FxObj<ModCore<true>, DSFXFlanger>(&IID_IDirectSoundFXFlanger, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_ECHO) return tt::finish_agg(new (std::nothrow) FxObj<EchoCore, DSFXEcho>(&IID_IDirectSoundFXEcho, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_DISTORTION) return tt::finish_agg(new (std::nothrow) FxObj<DistortionCore, DSFXDistortion>(&IID_IDirectSoundFXDistortion, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_COMPRESSOR) return tt::finish_agg(new (std::nothrow) FxObj<CompressorCore, DSFXCompressor>(&IID_IDirectSoundFXCompressor, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_PARAMEQ) return tt::finish_agg(new (std::nothrow) FxObj<ParamEqCore, DSFXParamEq>(&IID_IDirectSoundFXParamEq, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_WAVES_REVERB) return tt::finish_agg(new (std::nothrow) FxObj<WavesCore, DSFXWavesReverb>(&IID_IDirectSoundFXWavesReverb, clsid), outer, *piid, out);
+    if (clsid == GUID_DSFX_STANDARD_I3DL2REVERB) return tt::finish_agg(new (std::nothrow) I3DL2Obj(), outer, *piid, out);
+    return REGDB_E_CLASSNOTREG;
 }
 
 /* An application's own effect (Windows): the DMO registered under its CLSID, with the buffer's format as input
@@ -1421,21 +1363,7 @@ void app_dmo_process(tt::IUnknown *ip, BYTE *data, ULONG bytes) { static_cast<IM
 /* the standard effects as COM classes (dsdmo.dll on Windows: their GUIDs are the CLSIDs) */
 template <const GUID &C> HRESULT create_fx_com_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
-    *out = nullptr;
-    const GUID *piid = tt_refiid_ptr(iid);
-    if (!piid) return E_INVALIDARG;
-    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
-    tt::IUnknown *inner = nullptr;
-    HRESULT hr = create_fx_agg(outer, C, &inner, nullptr, nullptr);
-    if (hr != S_OK) return hr;
-    if (outer) {
-        *out = inner;
-        return S_OK;
-    }
-    hr = inner->QueryInterface(*piid, out);
-    inner->Release();
-    return hr;
+    return tt_ds::create_fx_com_dispatch(C, outer, iid, out);
 }
 TT_COM_CLASS_AGG(DSFX_Gargle, GUID_DSFX_STANDARD_GARGLE, create_fx_com_agg<GUID_DSFX_STANDARD_GARGLE>)
 TT_COM_CLASS_AGG(DSFX_Chorus, GUID_DSFX_STANDARD_CHORUS, create_fx_com_agg<GUID_DSFX_STANDARD_CHORUS>)

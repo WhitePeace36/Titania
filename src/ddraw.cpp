@@ -4301,28 +4301,31 @@ Clipper *clipper_new()
 
 template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    const GUID g = *piid;
     int v = 0;
-    if (iid == IID_IUnknown) v = ver;
-    else if (iid == IID_IDirectDraw) v = 1;
-    else if (iid == IID_IDirectDraw2) v = 2;
-    else if (iid == IID_IDirectDraw3 && d->ex) v = 3;   /* plain ddraw: E_NOINTERFACE, as Windows */
-    else if (iid == IID_IDirectDraw4) v = 4;
-    else if (iid == IID_IDirectDraw7) v = 7;
+    if (g == IID_IUnknown) v = ver;
+    else if (g == IID_IDirectDraw) v = 1;
+    else if (g == IID_IDirectDraw2) v = 2;
+    else if (g == IID_IDirectDraw3 && d->ex) v = 3;   /* plain ddraw: E_NOINTERFACE, as Windows */
+    else if (g == IID_IDirectDraw4) v = 4;
+    else if (g == IID_IDirectDraw7) v = 7;
     if (!v) {
-        if (!d->is_dd7 && (iid == IID_IDirect3D || iid == IID_IDirect3D2 ||
-                           (iid == IID_IDirect3D3 && __atomic_load_n(&d->d3d_ref_ver, __ATOMIC_ACQUIRE) != 0))) {
+        if (!d->is_dd7 && (g == IID_IDirect3D || g == IID_IDirect3D2 ||
+                           (g == IID_IDirect3D3 && __atomic_load_n(&d->d3d_ref_ver, __ATOMIC_ACQUIRE) != 0))) {
             int expected = 0;
             __atomic_compare_exchange_n(&d->d3d_ref_ver, &expected, ver, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            if (iid == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); }
-            else if (iid == IID_IDirect3D2) { d->d3d2.AddRef(); *out = static_cast<ID3D2 *>(&d->d3d2); }
+            if (g == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); }
+            else if (g == IID_IDirect3D2) { d->d3d2.AddRef(); *out = static_cast<ID3D2 *>(&d->d3d2); }
             else { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
             return S_OK;
         }
         /* Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw: the shells it needs, only for it */
-        if ((iid == IID_IDirect3D3 || iid == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
-            if (iid == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
+        if ((g == IID_IDirect3D3 || g == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
+            if (g == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
             else { d->d3d7.AddRef(); *out = static_cast<ID3D7 *>(&d->d3d7); }
             return S_OK;
         }

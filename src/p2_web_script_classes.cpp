@@ -34129,38 +34129,14 @@ static bool chm_read_object(const std::u16string &chm_path, const std::string &n
     return out->size() == (size_t)ent.sz;
 }
 
-class ITSProtocolObj final : public IInternetProtocol_ {
-    class InnerUnknown final : public IUnknown {
-        ITSProtocolObj *p_;
-    public:
-        explicit InnerUnknown(ITSProtocolObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-        {
-            HRESULT hr = S_OK;
-            const GUID *riid = tt_refiid_ptr(iid);
-            if (!probe_qi_args(riid, out, &hr)) return hr;
-            if (*riid == IID_IUnknown) {
-                AddRef(); *out = static_cast<IUnknown *>(this); return S_OK;
-            }
-            if (*riid == IID_IInternetProtocolRoot_ || *riid == IID_IInternetProtocol_) {
-                p_->outer_->AddRef(); *out = static_cast<IInternetProtocol_ *>(p_); return S_OK;
-            }
-            if (*riid == IID_IInternetProtocolInfo_) {
-                p_->outer_->AddRef(); *out = static_cast<IInternetProtocolInfo_ *>(&p_->info_); return S_OK;
-            }
-            return E_NOINTERFACE;
-        }
-        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&p_->refs_, 1, __ATOMIC_ACQ_REL); }
-        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&p_->refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete p_; return (ULONG)r; }
-    };
-
+class ITSProtocolObj final : public tt::AggCom<ITSProtocolObj, IInternetProtocol_> {
     class InfoTearOff final : public IInternetProtocolInfo_ {
         ITSProtocolObj *p_;
     public:
         explicit InfoTearOff(ITSProtocolObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->outer_->QueryInterface(iid, out); }
-        ULONG WINAPI AddRef() override { return p_->outer_->AddRef(); }
-        ULONG WINAPI Release() override { return p_->outer_->Release(); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI ParseUrl(const WCHAR *, DWORD, DWORD, WCHAR *, DWORD, DWORD *, DWORD) override { return INET_E_DEFAULT_ACTION_; }
         HRESULT WINAPI CombineUrl(const WCHAR *pwzBaseUrl, const WCHAR *pwzRelativeUrl, DWORD,
                                   WCHAR *pwzResult, DWORD cchResult, DWORD *pcchResult, DWORD) override
@@ -34205,22 +34181,28 @@ class ITSProtocolObj final : public IInternetProtocol_ {
         HRESULT WINAPI QueryInfo(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD *, DWORD) override { return INET_E_DEFAULT_ACTION_; }
     };
 
-    LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<uint8_t> data_;
     size_t pos_ = 0;
     bool started_ = false;
-    InnerUnknown inner_{ this };
-    IUnknown *outer_ = &inner_;
     InfoTearOff info_{ this };
-    ~ITSProtocolObj() { pthread_mutex_destroy(&mu_); }
 public:
-    explicit ITSProtocolObj(IUnknown *outer = nullptr) : outer_(outer ? outer : &inner_) {}
-    IUnknown *inner_unknown() { return &inner_; }
+    ITSProtocolObj() = default;
+    ~ITSProtocolObj() { pthread_mutex_destroy(&mu_); }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return outer_->QueryInterface(iid, out); }
-    ULONG WINAPI AddRef() override { return outer_->AddRef(); }
-    ULONG WINAPI Release() override { return outer_->Release(); }
+    HRESULT inner_qi(const GUID &iid, void **out)
+    {
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IInternetProtocolInfo_) {
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            AddRef();
+            *out = static_cast<IInternetProtocolInfo_ *>(&info_);
+            return S_OK;
+        }
+        return qi(*riid, out, { &IID_IInternetProtocolRoot_, &IID_IInternetProtocol_ });
+    }
     HRESULT WINAPI Start(const WCHAR *szUrl, IUnknown *pOIProtSink, IUnknown *pOIBindInfo, DWORD, ULONG_PTR) override
     {
         std::u16string url;
@@ -34344,15 +34326,7 @@ public:
         if (!probe_qi_args(riid, out, &hr)) return hr;
         if (outer && !probe_com_ptr(outer)) return E_INVALIDARG;
         if (outer && !(*riid == IID_IUnknown)) return CLASS_E_NOAGGREGATION_;
-        auto *obj = new (std::nothrow) ITSProtocolObj(outer);
-        if (!obj) return E_OUTOFMEMORY;
-        if (outer) {
-            *out = obj->inner_unknown();
-            return S_OK;
-        }
-        hr = obj->inner_unknown()->QueryInterface(*riid, out);
-        obj->inner_unknown()->Release();
-        return hr;
+        return tt::finish_agg(new (std::nothrow) ITSProtocolObj(), outer, *riid, out);
     }
     HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
 };

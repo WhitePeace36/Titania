@@ -1682,25 +1682,11 @@ public:
     HRESULT WINAPI OnResponse(DWORD dwResponseCode, const WCHAR *szResponseHeaders, const WCHAR *szRequestHeaders, WCHAR **pszAdditionalRequestHeaders) override;
 };
 
-class ExtServIfaceTearoff final : public tt::Com<ExtServIfaceTearoff, IExtensionServices_hl> {
-    ExtensionServicesObj *owner_;
-public:
-    explicit ExtServIfaceTearoff(ExtensionServicesObj *owner);
-    ~ExtServIfaceTearoff();
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override;
-    ULONG WINAPI Release() override;
-    HRESULT WINAPI SetAdditionalHeaders(const WCHAR *pwzAdditionalHeaders) override;
-    HRESULT WINAPI SetAuthenticateData(HWND phwnd, const WCHAR *pwzUsername, const WCHAR *pwzPassword) override;
-};
-
-class ExtensionServicesObj final : public tt::Com<ExtensionServicesObj, tt::IUnknown> {
+class ExtensionServicesObj final : public tt::AggCom<ExtensionServicesObj, IExtensionServices_hl> {
     friend class ExtServAuthTearoff;
     friend class ExtServHttpTearoff;
-    friend class ExtServIfaceTearoff;
 
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    tt::IUnknown *outer_ = nullptr; /* non-owning when aggregated */
     HWND hwnd_ = nullptr;
     std::u16string headers_;
     bool has_headers_ = false;
@@ -1713,11 +1699,9 @@ class ExtensionServicesObj final : public tt::Com<ExtensionServicesObj, tt::IUnk
 
     ExtServAuthTearoff auth_;
     ExtServHttpTearoff http_;
-    ExtServIfaceTearoff ext_;
 
 public:
-    explicit ExtensionServicesObj(tt::IUnknown *outer)
-        : outer_(outer ? outer : static_cast<tt::IUnknown *>(this)), auth_(this), http_(this), ext_(this)
+    ExtensionServicesObj() : auth_(this), http_(this)
     {
         __atomic_add_fetch(&g_hlink_locks, 1, __ATOMIC_RELAXED);
     }
@@ -1727,7 +1711,8 @@ public:
         __atomic_sub_fetch(&g_hlink_locks, 1, __ATOMIC_RELAXED);
     }
 
-    tt::IUnknown *controlling_outer() const { return outer_; }
+    HRESULT WINAPI SetAdditionalHeaders(const WCHAR *pwzAdditionalHeaders) override { return set_headers(pwzAdditionalHeaders); }
+    HRESULT WINAPI SetAuthenticateData(HWND phwnd, const WCHAR *pwzUsername, const WCHAR *pwzPassword) override { return set_auth(phwnd, pwzUsername, pwzPassword); }
 
     HRESULT set_headers(const WCHAR *h)
     {
@@ -1759,41 +1744,33 @@ public:
         return S_OK;
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    HRESULT inner_qi(const GUID &iid, void **out)
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown) {
-            AddRef();
-            *out = static_cast<tt::IUnknown *>(this);
-            return S_OK;
-        }
-        if (*piid == IID_IExtensionServices_hl) {
-            outer_->AddRef();
-            *out = static_cast<IExtensionServices_hl *>(&ext_);
-            return S_OK;
-        }
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IAuthenticate_hl) {
-            outer_->AddRef();
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            AddRef();
             *out = static_cast<IAuthenticate_hl *>(&auth_);
             return S_OK;
         }
         if (*piid == IID_IHttpNegotiate_hl) {
-            outer_->AddRef();
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            AddRef();
             *out = static_cast<IHttpNegotiate_hl *>(&http_);
             return S_OK;
         }
-        *out = nullptr;
-        return E_NOINTERFACE;
+        return qi(*piid, out, { &IID_IExtensionServices_hl });
     }
 };
 
 ExtServAuthTearoff::ExtServAuthTearoff(ExtensionServicesObj *o) : owner_(o) {}
 ExtServAuthTearoff::~ExtServAuthTearoff() = default;
-HRESULT WINAPI ExtServAuthTearoff::QueryInterface(const GUID &iid, void **out) { return owner_->controlling_outer()->QueryInterface(iid, out); }
-ULONG WINAPI ExtServAuthTearoff::AddRef() { return owner_->controlling_outer()->AddRef(); }
-ULONG WINAPI ExtServAuthTearoff::Release() { return owner_->controlling_outer()->Release(); }
+HRESULT WINAPI ExtServAuthTearoff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI ExtServAuthTearoff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI ExtServAuthTearoff::Release() { return owner_->Release(); }
 HRESULT WINAPI ExtServAuthTearoff::Authenticate(HWND *phwnd, WCHAR **pszUsername, WCHAR **pszPassword)
 {
     if (!phwnd || !pszUsername || !pszPassword) return E_INVALIDARG_;
@@ -1817,9 +1794,9 @@ HRESULT WINAPI ExtServAuthTearoff::Authenticate(HWND *phwnd, WCHAR **pszUsername
 
 ExtServHttpTearoff::ExtServHttpTearoff(ExtensionServicesObj *o) : owner_(o) {}
 ExtServHttpTearoff::~ExtServHttpTearoff() = default;
-HRESULT WINAPI ExtServHttpTearoff::QueryInterface(const GUID &iid, void **out) { return owner_->controlling_outer()->QueryInterface(iid, out); }
-ULONG WINAPI ExtServHttpTearoff::AddRef() { return owner_->controlling_outer()->AddRef(); }
-ULONG WINAPI ExtServHttpTearoff::Release() { return owner_->controlling_outer()->Release(); }
+HRESULT WINAPI ExtServHttpTearoff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI ExtServHttpTearoff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI ExtServHttpTearoff::Release() { return owner_->Release(); }
 HRESULT WINAPI ExtServHttpTearoff::BeginningTransaction(const WCHAR *szURL, const WCHAR *szHeaders, DWORD dwReserved, WCHAR **pszAdditionalHeaders)
 {
     (void)szURL; (void)szHeaders; (void)dwReserved;
@@ -1855,14 +1832,6 @@ HRESULT WINAPI ExtServHttpTearoff::OnResponse(DWORD dwResponseCode, const WCHAR 
     }
     return S_OK;
 }
-
-ExtServIfaceTearoff::ExtServIfaceTearoff(ExtensionServicesObj *o) : owner_(o) {}
-ExtServIfaceTearoff::~ExtServIfaceTearoff() = default;
-HRESULT WINAPI ExtServIfaceTearoff::QueryInterface(const GUID &iid, void **out) { return owner_->controlling_outer()->QueryInterface(iid, out); }
-ULONG WINAPI ExtServIfaceTearoff::AddRef() { return owner_->controlling_outer()->AddRef(); }
-ULONG WINAPI ExtServIfaceTearoff::Release() { return owner_->controlling_outer()->Release(); }
-HRESULT WINAPI ExtServIfaceTearoff::SetAdditionalHeaders(const WCHAR *pwzAdditionalHeaders) { return owner_->set_headers(pwzAdditionalHeaders); }
-HRESULT WINAPI ExtServIfaceTearoff::SetAuthenticateData(HWND phwnd, const WCHAR *pwzUsername, const WCHAR *pwzPassword) { return owner_->set_auth(phwnd, pwzUsername, pwzPassword); }
 
 /* ================================================================== Class factories */
 
@@ -2386,22 +2355,16 @@ static WINAPI HRESULT tt_HlinkCreateExtensionServices(const WCHAR *pwzAdditional
     memcpy(&iid, riid, sizeof iid);
     if (piunkOuter && !(iid == IID_IUnknown)) return E_INVALIDARG_;
 
-    ExtensionServicesObj *obj = new (std::nothrow) ExtensionServicesObj(piunkOuter);
+    ExtensionServicesObj *obj = new (std::nothrow) ExtensionServicesObj();
     if (!obj) return E_OUTOFMEMORY;
     HRESULT hr = obj->set_headers(pwzAdditionalHeaders);
     if (SUCCEEDED(hr)) hr = obj->set_auth(phwnd, pszUsername, pszPassword);
     if (FAILED(hr)) {
-        obj->Release();
+        obj->inner_release();
         return hr;
     }
 
-    if (piunkOuter) {
-        *ppvObj = static_cast<tt::IUnknown *>(obj);
-        return S_OK;
-    }
-    hr = obj->QueryInterface(iid, ppvObj);
-    obj->Release();
-    return hr;
+    return tt::finish_agg(obj, piunkOuter, iid, ppvObj);
 }
 
 static WINAPI HRESULT tt_HlinkSetSpecialReference(ULONG uReference, const WCHAR *pwzReference)

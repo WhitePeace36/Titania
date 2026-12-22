@@ -297,9 +297,11 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IAsyncAction_CM) {
             *out = static_cast<IAsyncAction_CM *>(this);
             AddRef();
@@ -310,7 +312,6 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     void addref_internal() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -544,15 +545,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueueTimer_CM) {
             *out = static_cast<IDispatcherQueueTimer_CM *>(this);
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1012,9 +1014,11 @@ public:
     /* IUnknown / IInspectable */
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueue_CM) {
             *out = static_cast<IDispatcherQueue_CM *>(this);
             AddRef();
@@ -1025,7 +1029,6 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1425,15 +1428,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IDispatcherQueueController_CM) {
             *out = static_cast<IDispatcherQueueController_CM *>(this);
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -1572,9 +1576,11 @@ public:
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             AddRef();
@@ -1585,7 +1591,6 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override
@@ -1646,9 +1651,11 @@ public:
     ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        GUID g = {};
-        memcpy(&g, &iid, sizeof g);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID g = *piid;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
             *out = static_cast<tt::IActivationFactory *>(this);
             AddRef();
@@ -1659,7 +1666,6 @@ public:
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     HRESULT WINAPI GetIids(ULONG *count, GUID **iids) override

@@ -907,17 +907,32 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (outer_) { tt::AppCall app; return outer_->QueryInterface(iid, out); }
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 0)) {
+                if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+                return E_FAIL;
+            }
+            tt::AppCall app;
+            return outer_->QueryInterface(iid, out);
+        }
         return inner_.QueryInterface(iid, out);
     }
     ULONG WINAPI AddRef() override
     {
-        if (outer_) { tt::AppCall app; return outer_->AddRef(); }
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
+            tt::AppCall app;
+            return outer_->AddRef();
+        }
         return inner_.AddRef();
     }
     ULONG WINAPI Release() override
     {
-        if (outer_) { tt::AppCall app; return outer_->Release(); }
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 2)) return 0;
+            tt::AppCall app;
+            return outer_->Release();
+        }
         return inner_.Release();
     }
 

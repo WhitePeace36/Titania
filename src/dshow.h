@@ -783,8 +783,24 @@ public:
     ULONG inner_release();
     virtual HRESULT inner_qi(const GUID &iid, void **out);
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
-    ULONG WINAPI AddRef() override { return outer_ ? outer_->AddRef() : inner_addref(); }
-    ULONG WINAPI Release() override { return outer_ ? outer_->Release() : inner_release(); }
+    ULONG WINAPI AddRef() override
+    {
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
+            tt::AppCall app;
+            return outer_->AddRef();
+        }
+        return inner_addref();
+    }
+    ULONG WINAPI Release() override
+    {
+        if (outer_) {
+            if (!tt::com_outer_slot_ok(outer_, 2)) return 0;
+            tt::AppCall app;
+            return outer_->Release();
+        }
+        return inner_release();
+    }
     HRESULT WINAPI GetClassID(GUID *clsid) override { if (!clsid) return E_POINTER; *clsid = clsid_; return S_OK; }
     HRESULT WINAPI Stop() override;
     HRESULT WINAPI Pause() override;

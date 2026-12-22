@@ -627,9 +627,12 @@ HRESULT create_dispatch_typeinfo(const GUID &iid, ITypeInfo **out)
 }
 static HRESULT create_allocator_com(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) Allocator(), outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) Allocator(), outer, *piid, out);
 }
 
 /* ================================================================== enumerators */
@@ -1144,17 +1147,28 @@ ULONG BaseFilter::inner_release()
 }
 HRESULT BaseFilter::inner_qi(const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if ((!outer_ && iid == IID_IUnknown) || iid == IID_IPersist || iid == IID_IMediaFilter || iid == IID_IBaseFilter) {
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if ((!outer_ && *piid == IID_IUnknown) || *piid == IID_IPersist || *piid == IID_IMediaFilter || *piid == IID_IBaseFilter) {
+        if (outer_ && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
         AddRef();
         *out = static_cast<IBaseFilter_ *>(this);
         return S_OK;
     }
-    return query_extra(iid, out);
+    return query_extra(*piid, out);
 }
 HRESULT BaseFilter::QueryInterface(const GUID &iid, void **out)
 {
-    if (outer_) return outer_->QueryInterface(iid, out);
+    if (outer_) {
+        if (!tt::com_outer_slot_ok(outer_, 0)) {
+            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            return E_FAIL;
+        }
+        tt::AppCall app;
+        return outer_->QueryInterface(iid, out);
+    }
     return inner_qi(iid, out);
 }
 HRESULT BaseFilter::Stop()
@@ -1850,9 +1864,12 @@ public:
 
 static HRESULT create_system_clock_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) SystemClock(), outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) SystemClock(), outer, *piid, out);
 }
 HRESULT create_system_clock(const GUID &iid, void **out)
 {

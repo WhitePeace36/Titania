@@ -471,9 +471,12 @@ HRESULT FileSource::GetCurFile(WCHAR **file, AM_MEDIA_TYPE *mt)
 
 static HRESULT create_async_reader_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) AsyncReaderFilter(), outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) AsyncReaderFilter(), outer, *piid, out);
 }
 HRESULT create_async_reader(const GUID &iid, void **out)
 {
@@ -1272,9 +1275,12 @@ HRESULT SplitSeeking::GetRate(double *r) { if (!r || !tt_mem_writable(r, sizeof(
 
 static HRESULT create_ffmpeg_splitter_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return tt::finish_agg(new (std::nothrow) Splitter(), outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(new (std::nothrow) Splitter(), outer, *piid, out);
 }
 HRESULT create_ffmpeg_splitter(const GUID &iid, void **out)
 {

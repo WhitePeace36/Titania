@@ -487,13 +487,48 @@ struct StdProxy {
 };
 static_assert(offsetof(StdProxy, base_object) - offsetof(StdProxy, PVtbl) == (TT_64 ? 56 : 28), "tt_ndr_fwd_entry");
 StdProxy *proxy_of_itf(void *itf) { return (StdProxy *)((char *)itf - offsetof(StdProxy, PVtbl)); }
+WINAPI HRESULT proxy_qi(void *This, const GUID &iid, void **out);
+WINAPI ULONG proxy_addref(void *This);
+WINAPI ULONG proxy_release(void *This);
+static bool proxy_is_agg(const StdProxy *p) { return p->outer && p->outer != (tt::IUnknown *)p; }
+static HRESULT proxy_outer_qi(StdProxy *p, const GUID &iid, void **out)
+{
+    if (!proxy_is_agg(p)) return proxy_qi(p, iid, out);
+    if (!tt::com_outer_slot_ok(p->outer, 0)) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_FAIL;
+    }
+    tt::AppCall app;
+    return p->outer->QueryInterface(iid, out);
+}
+static ULONG proxy_outer_addref(StdProxy *p)
+{
+    if (!proxy_is_agg(p)) return proxy_addref(p);
+    if (!tt::com_outer_slot_ok(p->outer, 1)) return 0;
+    tt::AppCall app;
+    return p->outer->AddRef();
+}
+static ULONG proxy_outer_release(StdProxy *p)
+{
+    if (!proxy_is_agg(p)) return proxy_release(p);
+    if (!tt::com_outer_slot_ok(p->outer, 2)) return 0;
+    tt::AppCall app;
+    return p->outer->Release();
+}
 WINAPI HRESULT proxy_qi(void *This, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    StdProxy *p = (StdProxy *)This;
-    if (iid == IID_IUnknown || iid == IID_IRpcProxyBuffer_) { *out = p; __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); return S_OK; }
-    if (iid == *p->piid) { *out = &p->PVtbl; p->outer->AddRef(); return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    StdProxy *p = (StdProxy *)This;
+    if (*piid == IID_IUnknown || *piid == IID_IRpcProxyBuffer_) { *out = p; __atomic_add_fetch(&p->refs, 1, __ATOMIC_ACQ_REL); return S_OK; }
+    if (*piid == *p->piid) {
+        if (proxy_is_agg(p) && !tt::com_outer_slot_ok(p->outer, 1)) return E_FAIL;
+        proxy_outer_addref(p);
+        *out = &p->PVtbl;
+        return S_OK;
+    }
     return E_NOINTERFACE;
 }
 WINAPI ULONG proxy_addref(void *This) { return (ULONG)__atomic_add_fetch(&((StdProxy *)This)->refs, 1, __ATOMIC_ACQ_REL); }
@@ -546,15 +581,15 @@ WINAPI HRESULT proxy_connect(void *This, tt::IUnknown *channel)
     tt::IUnknown *old = __atomic_exchange_n(&p->channel, channel, __ATOMIC_ACQ_REL);
     if (old) old->Release();
     if (p->base_proxy) return ((IRpcProxyBufferVtbl_ *)*(void **)p->base_proxy)->Connect(p->base_proxy, channel);
-    if (p->lazy_base && !__atomic_load_n(&p->base_object, __ATOMIC_ACQUIRE) && p->outer != (tt::IUnknown *)p) {
+    if (p->lazy_base && !__atomic_load_n(&p->base_object, __ATOMIC_ACQUIRE) && proxy_is_agg(p)) {
         /* the base interface's proxy is the outer unknown's (orpc's proxy manager: its typelib/IDispatch proxy). Not
          * referenced: the manager owns both proxies and frees them together (a reference would be a cycle) */
         tt::IUnknown *b = nullptr;
-        if (p->outer->QueryInterface(*p->lazy_base, (void **)&b) >= 0 && b) {
+        if (proxy_outer_qi(p, *p->lazy_base, (void **)&b) >= 0 && b) {
             tt::IUnknown *expect = nullptr;
             p->base_weak = true;
             __atomic_compare_exchange_n(&p->base_object, &expect, b, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-            b->Release();
+            if (tt::com_outer_slot_ok(b, 2)) { tt::AppCall app; b->Release(); }
         }
     }
     return S_OK;
@@ -585,10 +620,10 @@ extern "C" {
 /* the IUnknown methods of a generated proxy vtable: the proxy answers through its outer unknown */
 WINAPI HRESULT tt_IUnknown_QueryInterface_Proxy(void *This, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (!This || !iid) return E_INVALIDARG;
-    return proxy_of_itf(This)->outer->QueryInterface(*iid, out);
+    if (!This || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    return proxy_outer_qi(proxy_of_itf(This), *iid, out);
 }
 }   /* extern "C" */
 /* the outer unknown of a proxy/stub DLL's proxy interface (orpc's proxy manager when remote), else null */
@@ -601,33 +636,39 @@ tt::IUnknown *tt_ndr_proxy_outer(void *itf)
     return outer;
 }
 extern "C" {
-WINAPI ULONG tt_IUnknown_AddRef_Proxy(void *This) { return proxy_of_itf(This)->outer->AddRef(); }
-WINAPI ULONG tt_IUnknown_Release_Proxy(void *This) { return proxy_of_itf(This)->outer->Release(); }
+WINAPI ULONG tt_IUnknown_AddRef_Proxy(void *This) { return This ? proxy_outer_addref(proxy_of_itf(This)) : 0; }
+WINAPI ULONG tt_IUnknown_Release_Proxy(void *This) { return This ? proxy_outer_release(proxy_of_itf(This)) : 0; }
 }
 
 /* ================================================================== the PS factory buffer */
 
 static WINAPI HRESULT psf_qi(IPSFactoryBuffer_ *This, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (iid == IID_IUnknown || iid == IID_IPSFactoryBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (*piid == IID_IUnknown || *piid == IID_IPSFactoryBuffer_) { *out = This; This->lpVtbl->AddRef(This); return S_OK; }
     return E_NOINTERFACE;
 }
 static WINAPI ULONG psf_addref(IPSFactoryBuffer_ *This) { return (ULONG)__atomic_add_fetch(&((CStdPSFactoryBuffer_ *)This)->RefCount, 1, __ATOMIC_ACQ_REL); }
 static WINAPI ULONG psf_release(IPSFactoryBuffer_ *This) { return (ULONG)__atomic_sub_fetch(&((CStdPSFactoryBuffer_ *)This)->RefCount, 1, __ATOMIC_ACQ_REL); }   /* static in the DLL */
 static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, tt::IUnknown *server, IRpcStubBuffer_ **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     CStdPSFactoryBuffer_ *f = (CStdPSFactoryBuffer_ *)This;
     const ProxyFileInfo_ *info; int index;
-    if (!find_interface(f->pProxyFileList, iid, &info, &index)) return E_NOINTERFACE;
+    if (!find_interface(f->pProxyFileList, *piid, &info, &index)) return E_NOINTERFACE;
     CInterfaceStubVtbl_ *vt = info->pStubVtblList[index];
-    if (*vt->header.piid != iid) return RPC_E_UNEXPECTED_;
+    if (*vt->header.piid != *piid) return RPC_E_UNEXPECTED_;
     tt::IUnknown *obj = nullptr;
     if (server) {
-        HRESULT hr = server->QueryInterface(iid, (void **)&obj);
+        if (!tt::com_outer_slot_ok(server, 0)) return E_FAIL;
+        HRESULT hr;
+        { tt::AppCall app; hr = server->QueryInterface(*piid, (void **)&obj); }
         if (hr < 0) return hr;
     }
     CStdStubBuffer_ *s;
@@ -660,16 +701,19 @@ static WINAPI HRESULT psf_create_stub(IPSFactoryBuffer_ *This, const GUID &iid, 
 }
 static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *outer, const GUID &iid, void **proxy, void **itf)
 {
-    if (!proxy || !itf) return E_POINTER;
+    if (!proxy || !itf || !tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(itf, sizeof(*itf))) return E_POINTER;
     *proxy = *itf = nullptr;
+    const GUID *req_iid = tt_refiid_ptr(iid);
+    if (!req_iid || !tt_mem_readable(req_iid, sizeof(GUID))) return E_POINTER;
     CStdPSFactoryBuffer_ *f = (CStdPSFactoryBuffer_ *)This;
     const ProxyFileInfo_ *info; int index;
-    if (!find_interface(f->pProxyFileList, iid, &info, &index)) return E_NOINTERFACE;
+    if (!find_interface(f->pProxyFileList, *req_iid, &info, &index)) return E_NOINTERFACE;
     void **vt = (void **)info->pProxyVtblList[index];
     if (info->TableVersion > 1) vt++;   /* the stubless proxy info comes first */
     const GUID *piid = (const GUID *)vt[0];
     void **methods = vt + 1;
-    if (*piid != iid) return RPC_E_UNEXPECTED_;
+    if (*piid != *req_iid) return RPC_E_UNEXPECTED_;
+    if (outer && !tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
     ULONG count = info->pStubVtblList[index]->header.DispatchTableCount;
     bool delegated = info->pDelegatedIIDs && info->pDelegatedIIDs[index];
     bool needs_patch = false;
@@ -727,9 +771,9 @@ static WINAPI HRESULT psf_create_proxy(IPSFactoryBuffer_ *This, tt::IUnknown *ou
         tt::ScopedLock l(stdproxy_live_lock);
         live_stdproxies[&p->PVtbl] = p;
     }
+    proxy_outer_addref(p);
     *proxy = p;
     *itf = &p->PVtbl;
-    p->outer->AddRef();
     return S_OK;
 }
 static const IPSFactoryBufferVtbl_ psf_vtbl = { psf_qi, psf_addref, psf_release, psf_create_proxy, psf_create_stub };

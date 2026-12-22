@@ -588,19 +588,20 @@ struct AggStdMarshalInner final : tt::IUnknown {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !safe_read_range(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
         if (*piid == IID_IUnknown) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
         }
         if (*piid == IID_IMarshal_) {
-            outer->AddRef();
+            if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+            { tt::AppCall app; outer->AddRef(); }
             *out = &marshal_iface;
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -612,9 +613,27 @@ struct AggStdMarshalInner final : tt::IUnknown {
     }
 };
 
-HRESULT WINAPI AggStdMarshalTearOff::QueryInterface(const GUID &iid, void **out) { return owner->outer->QueryInterface(iid, out); }
-ULONG WINAPI AggStdMarshalTearOff::AddRef() { return owner->outer->AddRef(); }
-ULONG WINAPI AggStdMarshalTearOff::Release() { return owner->outer->Release(); }
+HRESULT WINAPI AggStdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
+{
+    if (!tt::com_outer_slot_ok(owner->outer, 0)) {
+        if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+        return E_FAIL;
+    }
+    tt::AppCall app;
+    return owner->outer->QueryInterface(iid, out);
+}
+ULONG WINAPI AggStdMarshalTearOff::AddRef()
+{
+    if (!tt::com_outer_slot_ok(owner->outer, 1)) return 0;
+    tt::AppCall app;
+    return owner->outer->AddRef();
+}
+ULONG WINAPI AggStdMarshalTearOff::Release()
+{
+    if (!tt::com_outer_slot_ok(owner->outer, 2)) return 0;
+    tt::AppCall app;
+    return owner->outer->Release();
+}
 HRESULT WINAPI AggStdMarshalTearOff::GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid)
 {
     return owner->stdm->GetUnmarshalClass(iid, pv ? pv : owner->outer, ctx, pvctx, flags, clsid);

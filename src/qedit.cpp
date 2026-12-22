@@ -442,14 +442,17 @@ HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
 
 static HRESULT create_sample_grabber_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
     auto *g = new (std::nothrow) qedit_detail::Grabber();
     if (g && (!g->in_ || !g->out_)) {
         g->inner_release();
         g = nullptr;
     }
-    return tt::finish_agg(g, outer, iid, out);
+    return tt::finish_agg(g, outer, *piid, out);
 }
 
 HRESULT create_sample_grabber(const GUID &iid, void **out)

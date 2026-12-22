@@ -403,8 +403,13 @@ struct StdIdentityHandler final : tt::IUnknown {
             return S_OK;
         }
         if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
-            if (outer) { tt::AppCall app; outer->AddRef(); }
-            else AddRef();
+            if (outer) {
+                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+                tt::AppCall app;
+                outer->AddRef();
+            } else {
+                AddRef();
+            }
             *out = (*piid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
@@ -453,20 +458,33 @@ HRESULT WINAPI StdIdentityMarshalTearOff::QueryInterface(const GUID &iid, void *
 {
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-    if (owner->outer) { tt::AppCall app; return owner->outer->QueryInterface(iid, out); }
-    return owner->QueryInterface(iid, out);
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 0)) return E_FAIL;
+        tt::AppCall app;
+        return owner->outer->QueryInterface(*piid, out);
+    }
+    return owner->QueryInterface(*piid, out);
 }
 
 ULONG WINAPI StdIdentityMarshalTearOff::AddRef()
 {
-    if (owner->outer) { tt::AppCall app; return owner->outer->AddRef(); }
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 1)) return 0;
+        tt::AppCall app;
+        return owner->outer->AddRef();
+    }
     return owner->AddRef();
 }
 
 ULONG WINAPI StdIdentityMarshalTearOff::Release()
 {
-    if (owner->outer) { tt::AppCall app; return owner->outer->Release(); }
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 2)) return 0;
+        tt::AppCall app;
+        return owner->outer->Release();
+    }
     return owner->Release();
 }
 
@@ -577,7 +595,7 @@ struct AggIdHandler final : tt::IUnknown {
     ~AggIdHandler()
     {
         unpublish();
-        if (handler) { tt::AppCall app; handler->Release(); }
+        if (handler && tt::com_outer_slot_ok(handler, 2)) { tt::AppCall app; handler->Release(); }
         if (stdm) stdm->Release();
     }
 
@@ -609,8 +627,13 @@ struct AggIdHandler final : tt::IUnknown {
             return S_OK;
         }
         if (*piid == IID_IMarshal_ || (outer && *piid == IID_IStdIdentity_)) {
-            if (outer) { tt::AppCall app; outer->AddRef(); }
-            else AddRef();
+            if (outer) {
+                if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+                tt::AppCall app;
+                outer->AddRef();
+            } else {
+                AddRef();
+            }
             *out = (*piid == IID_IMarshal_)
                 ? static_cast<void *>(static_cast<IMarshal_ *>(&marshal_tearoff))
                 : static_cast<void *>(static_cast<tt::IUnknown *>(&marshal_tearoff));
@@ -659,20 +682,33 @@ HRESULT WINAPI AggIdMarshalTearOff::QueryInterface(const GUID &iid, void **out)
 {
     if (!safe_write_range(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!safe_read_range(&iid, sizeof(GUID))) return E_INVALIDARG;
-    if (owner->outer) { tt::AppCall app; return owner->outer->QueryInterface(iid, out); }
-    return owner->QueryInterface(iid, out);
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 0)) return E_FAIL;
+        tt::AppCall app;
+        return owner->outer->QueryInterface(*piid, out);
+    }
+    return owner->QueryInterface(*piid, out);
 }
 
 ULONG WINAPI AggIdMarshalTearOff::AddRef()
 {
-    if (owner->outer) { tt::AppCall app; return owner->outer->AddRef(); }
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 1)) return 0;
+        tt::AppCall app;
+        return owner->outer->AddRef();
+    }
     return owner->AddRef();
 }
 
 ULONG WINAPI AggIdMarshalTearOff::Release()
 {
-    if (owner->outer) { tt::AppCall app; return owner->outer->Release(); }
+    if (owner->outer) {
+        if (!tt::com_outer_slot_ok(owner->outer, 2)) return 0;
+        tt::AppCall app;
+        return owner->outer->Release();
+    }
     return owner->Release();
 }
 

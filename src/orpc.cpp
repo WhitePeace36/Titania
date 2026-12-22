@@ -996,25 +996,28 @@ void **vtbl_for(const Iface *d)
 }
 HRESULT mgr_qi(ProxyMgr *m, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    if (iid == IID_IUnknown) { mgr_addref(m); *out = m; return S_OK; }
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    const GUID g = *piid;
+    if (g == IID_IUnknown) { mgr_addref(m); *out = m; return S_OK; }
     {
         tt::ScopedLock l(m->lock);
-        for (ProxyItf *p : m->itfs) if (p->iid == iid) { mgr_addref(m); *out = p->ndr_itf ? p->ndr_itf : (void *)p; return S_OK; }
+        for (ProxyItf *p : m->itfs) if (p->iid == g) { mgr_addref(m); *out = p->ndr_itf ? p->ndr_itf : (void *)p; return S_OK; }
     }
-    const Iface *d = lookup(iid);
-    if (d && d->ps) return ndr_proxy(m, d, iid, out);
+    const Iface *d = lookup(g);
+    if (d && d->ps) return ndr_proxy(m, d, g, out);
     if (!d || !d->proxyable) return E_NOINTERFACE;   /* i386: a method's argument size is unknown */
     Wr w; msg_start(w);
     Hdr h; Rd r;
-    HRESULT hr = rpc(m->pid, w, M_QI, m->oid, iid, 0, 0, &h, &r, nullptr);
+    HRESULT hr = rpc(m->pid, w, M_QI, m->oid, g, 0, 0, &h, &r, nullptr);
     if (hr < 0) return hr == RPC_S_SERVER_UNAVAILABLE_ ? hr : hr;
     tt::ScopedLock l(m->lock);
     ProxyItf *p = nullptr;
-    for (ProxyItf *x : m->itfs) if (x->iid == iid) p = x;
+    for (ProxyItf *x : m->itfs) if (x->iid == g) p = x;
     if (!p) {
-        p = new ProxyItf{ vtbl_for(d), m, d, iid };
+        p = new ProxyItf{ vtbl_for(d), m, d, g };
         m->itfs.push_back(p);
         tt::ScopedLock pl(proxy_ptr_lock);
         live_proxy_ptrs[p] = m;

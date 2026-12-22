@@ -1912,19 +1912,29 @@ public:
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
-        if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoMixerControl_) || guid_eq(iid, IID_IMFVideoMixerControl2_)) { *out = &control_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoPositionMapper_)) { *out = &pos_mapper_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFTopologyServiceLookupClient_)) { *out = &lookup_client_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFGetService)) { *out = &get_service_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) { *out = &mem_config_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoMixerBitmap_)) { *out = &bitmap_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoProcessor_)) { *out = &video_proc_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFQualityAdvise_evr)) { *out = &quality_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFClockStateSink)) { *out = &clock_sink_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFAttributes)) { *out = &qi_attrs_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFTransform });
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        const GUID g = *piid;
+        auto ret = [&](void *p) -> HRESULT {
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            AddRef();
+            *out = p;
+            return S_OK;
+        };
+        if (guid_eq(g, IID_IMFVideoDeviceID_)) return ret(&dev_id_);
+        if (guid_eq(g, IID_IMFVideoMixerControl_) || guid_eq(g, IID_IMFVideoMixerControl2_)) return ret(&control_);
+        if (guid_eq(g, IID_IMFVideoPositionMapper_)) return ret(&pos_mapper_);
+        if (guid_eq(g, IID_IMFTopologyServiceLookupClient_)) return ret(&lookup_client_);
+        if (guid_eq(g, IID_IMFGetService)) return ret(&get_service_);
+        if (guid_eq(g, IID_IDirectXVideoMemoryConfiguration_evr)) return ret(&mem_config_);
+        if (guid_eq(g, IID_IMFVideoMixerBitmap_)) return ret(&bitmap_);
+        if (guid_eq(g, IID_IMFVideoProcessor_)) return ret(&video_proc_);
+        if (guid_eq(g, IID_IMFQualityAdvise_evr)) return ret(&quality_);
+        if (guid_eq(g, IID_IMFClockStateSink)) return ret(&clock_sink_);
+        if (guid_eq(g, IID_IMFAttributes)) return ret(&qi_attrs_);
+        return qi(g, out, { &IID_IMFTransform });
     }
     HRESULT WINAPI GetStreamLimits(DWORD *in_min, DWORD *in_max, DWORD *out_min, DWORD *out_max) override
     {
@@ -2847,20 +2857,29 @@ public:
     }
     HRESULT inner_qi(const GUID &iid, void **out)
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        if (guid_eq(iid, IID_IMFVideoDeviceID_)) { *out = &dev_id_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoDisplayControl)) { *out = &display_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFTopologyServiceLookupClient_)) { *out = &lookup_client_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFGetService)) { *out = &get_service_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IDirectXVideoMemoryConfiguration_evr)) { *out = &mem_config_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IQualProp_evr)) { *out = &qual_prop_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFVideoPositionMapper_)) { *out = &pos_mapper_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFRateSupport)) { *out = &rate_support_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFQualityAdvise_evr)) { *out = &quality_advise_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IMFQualityAdviseLimits_evr)) { *out = &quality_limits_; AddRef(); return S_OK; }
-        if (guid_eq(iid, IID_IDirect3DDeviceManager9_evr)) { *out = &d3d_mgr_; AddRef(); return S_OK; }
-        return qi(iid, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        const GUID g = *piid;
+        auto ret = [&](void *p) -> HRESULT {
+            if (outer() && !tt::com_outer_slot_ok(outer(), 1)) return E_FAIL;
+            AddRef();
+            *out = p;
+            return S_OK;
+        };
+        if (guid_eq(g, IID_IMFVideoDeviceID_)) return ret(&dev_id_);
+        if (guid_eq(g, IID_IMFVideoDisplayControl)) return ret(&display_);
+        if (guid_eq(g, IID_IMFTopologyServiceLookupClient_)) return ret(&lookup_client_);
+        if (guid_eq(g, IID_IMFGetService)) return ret(&get_service_);
+        if (guid_eq(g, IID_IDirectXVideoMemoryConfiguration_evr)) return ret(&mem_config_);
+        if (guid_eq(g, IID_IQualProp_evr)) return ret(&qual_prop_);
+        if (guid_eq(g, IID_IMFVideoPositionMapper_)) return ret(&pos_mapper_);
+        if (guid_eq(g, IID_IMFRateSupport)) return ret(&rate_support_);
+        if (guid_eq(g, IID_IMFQualityAdvise_evr)) return ret(&quality_advise_);
+        if (guid_eq(g, IID_IMFQualityAdviseLimits_evr)) return ret(&quality_limits_);
+        if (guid_eq(g, IID_IDirect3DDeviceManager9_evr)) return ret(&d3d_mgr_);
+        return qi(g, out, { &IID_IMFClockStateSink, &IID_IMFVideoPresenter_ });
     }
     HRESULT WINAPI OnClockStart(LONGLONG, LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_RUNNING; return S_OK; }
     HRESULT WINAPI OnClockStop(LONGLONG) override { tt::ScopedLock l(lock_); clock_state_ = MFCLOCK_STATE_STOPPED; return S_OK; }

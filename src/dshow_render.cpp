@@ -3936,54 +3936,45 @@ public:
     HRESULT accept(const AM_MEDIA_TYPE *) override { return S_OK; }
 };
 
-template <class T> HRESULT make_agg(T *f, tt::IUnknown *outer, const GUID &iid, void **out)
+template <class F> HRESULT make_agg(F &&ctor, tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    return tt::finish_agg(f, outer, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+    if (outer && !(*piid == IID_IUnknown)) return E_NOINTERFACE;
+    return tt::finish_agg(ctor(), outer, *piid, out);
 }
 
 } // namespace
 
 static HRESULT create_video_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoRenderer, KIND_VR), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) VideoRenderer(CLSID_VideoRenderer, KIND_VR); }, outer, iid, out);
 }
 static HRESULT create_vmr7_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer, KIND_VMR7), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer, KIND_VMR7); }, outer, iid, out);
 }
 static HRESULT create_vmr9_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer9, KIND_VMR9), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) VideoRenderer(CLSID_VideoMixingRenderer9, KIND_VMR9); }, outer, iid, out);
 }
 static HRESULT create_evr_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) VideoRenderer(CLSID_EnhancedVideoRenderer, KIND_EVR), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) VideoRenderer(CLSID_EnhancedVideoRenderer, KIND_EVR); }, outer, iid, out);
 }
 static HRESULT create_dsound_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) AudioRenderer(CLSID_DSoundRender, true), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) AudioRenderer(CLSID_DSoundRender, true); }, outer, iid, out);
 }
 static HRESULT create_waveout_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) AudioRenderer(CLSID_AudioRender, false), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) AudioRenderer(CLSID_AudioRender, false); }, outer, iid, out);
 }
 static HRESULT create_null_renderer_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
-    if (!out) return E_POINTER;
-    if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    return make_agg(new (std::nothrow) NullRenderer(), outer, iid, out);
+    return make_agg([] { return new (std::nothrow) NullRenderer(); }, outer, iid, out);
 }
 
 HRESULT create_video_renderer(const GUID &iid, void **out) { return create_video_renderer_agg(nullptr, iid, out); }

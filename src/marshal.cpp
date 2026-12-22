@@ -2207,6 +2207,31 @@ struct Ftm {
         if (!__atomic_load_n(&g_ftm_vtbl, __ATOMIC_RELAXED))
             __atomic_store_n(&g_ftm_vtbl, *(void *const *)static_cast<IMarshal_ *>(&marshal), __ATOMIC_RELEASE);
     }
+    bool is_agg() const { return outer && outer != static_cast<const tt::IUnknown *>(&inner); }
+    HRESULT outer_qi(const GUID &iid, void **out)
+    {
+        if (!is_agg()) return inner.QueryInterface(iid, out);
+        if (!tt::com_outer_slot_ok(outer, 0)) {
+            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            return E_FAIL;
+        }
+        tt::AppCall app;
+        return outer->QueryInterface(iid, out);
+    }
+    ULONG outer_addref()
+    {
+        if (!is_agg()) return inner.AddRef();
+        if (!tt::com_outer_slot_ok(outer, 1)) return 0;
+        tt::AppCall app;
+        return outer->AddRef();
+    }
+    ULONG outer_release()
+    {
+        if (!is_agg()) return inner.Release();
+        if (!tt::com_outer_slot_ok(outer, 2)) return 0;
+        tt::AppCall app;
+        return outer->Release();
+    }
 };
 HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
 {
@@ -2215,8 +2240,18 @@ HRESULT WINAPI FtmInner::QueryInterface(const GUID &iid, void **out)
     const GUID *piid = tt_refiid_ptr(iid);
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (*piid == IID_IUnknown) { *out = this; AddRef(); return S_OK; }
-    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) { *out = &ftm->marshal; ftm->marshal.AddRef(); return S_OK; }
-    if (*piid == IID_IAgileObject_m) { *out = &ftm->agile; ftm->agile.AddRef(); return S_OK; }
+    if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
+        if (ftm->is_agg() && !tt::com_outer_slot_ok(ftm->outer, 1)) return E_FAIL;
+        ftm->outer_addref();
+        *out = &ftm->marshal;
+        return S_OK;
+    }
+    if (*piid == IID_IAgileObject_m) {
+        if (ftm->is_agg() && !tt::com_outer_slot_ok(ftm->outer, 1)) return E_FAIL;
+        ftm->outer_addref();
+        *out = &ftm->agile;
+        return S_OK;
+    }
     return E_NOINTERFACE;
 }
 ULONG WINAPI FtmInner::AddRef() { return (ULONG)__atomic_add_fetch(&ftm->refs, 1, __ATOMIC_ACQ_REL); }
@@ -2226,12 +2261,12 @@ ULONG WINAPI FtmInner::Release()
     if (!r) delete ftm;
     return (ULONG)r;
 }
-HRESULT WINAPI FtmMarshal::QueryInterface(const GUID &iid, void **out) { return ftm->outer->QueryInterface(iid, out); }
-ULONG WINAPI FtmMarshal::AddRef() { return ftm->outer->AddRef(); }
-ULONG WINAPI FtmMarshal::Release() { return ftm->outer->Release(); }
-HRESULT WINAPI FtmAgile::QueryInterface(const GUID &iid, void **out) { return ftm->outer->QueryInterface(iid, out); }
-ULONG WINAPI FtmAgile::AddRef() { return ftm->outer->AddRef(); }
-ULONG WINAPI FtmAgile::Release() { return ftm->outer->Release(); }
+HRESULT WINAPI FtmMarshal::QueryInterface(const GUID &iid, void **out) { return ftm->outer_qi(iid, out); }
+ULONG WINAPI FtmMarshal::AddRef() { return ftm->outer_addref(); }
+ULONG WINAPI FtmMarshal::Release() { return ftm->outer_release(); }
+HRESULT WINAPI FtmAgile::QueryInterface(const GUID &iid, void **out) { return ftm->outer_qi(iid, out); }
+ULONG WINAPI FtmAgile::AddRef() { return ftm->outer_addref(); }
+ULONG WINAPI FtmAgile::Release() { return ftm->outer_release(); }
 
 /* Stateless tear-off FTM IMarshal for builtin COM classes: holds one strong ref on `outer` and delegates
  * QueryInterface back to `outer`, preserving canonical IUnknown identity with zero per-class fields. */
@@ -2239,8 +2274,11 @@ class FtmTearOff final : public IMarshal_ {
     LONG refs_ = 1;
     tt::IUnknown *outer_;
 public:
-    explicit FtmTearOff(tt::IUnknown *outer) : outer_(outer) { outer_->AddRef(); }
-    ~FtmTearOff() { outer_->Release(); }
+    explicit FtmTearOff(tt::IUnknown *outer) : outer_(outer) {}   /* caller already AddRef'd outer */
+    ~FtmTearOff()
+    {
+        if (tt::com_outer_slot_ok(outer_, 2)) { tt::AppCall app; outer_->Release(); }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
@@ -2252,6 +2290,8 @@ public:
             *out = static_cast<IMarshal_ *>(this);
             return S_OK;
         }
+        if (!tt::com_outer_slot_ok(outer_, 0)) return E_FAIL;
+        tt::AppCall app;
         return outer_->QueryInterface(*piid, out);
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2311,13 +2351,19 @@ HRESULT tt_com_qi_ftm(tt::IUnknown *outer, const GUID &iid, void **out, bool wit
     if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
     if (!outer) return E_INVALIDARG;
     if (*piid == IID_IMarshal_ || *piid == IID_IMarshal2_m) {
+        if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+        { tt::AppCall app; outer->AddRef(); }
         auto *t = new (std::nothrow) FtmTearOff(outer);
-        if (!t) return E_OUTOFMEMORY;
+        if (!t) {
+            if (tt::com_outer_slot_ok(outer, 2)) { tt::AppCall app; outer->Release(); }
+            return E_OUTOFMEMORY;
+        }
         *out = static_cast<IMarshal_ *>(t);
         return S_OK;
     }
     if (with_agile && *piid == IID_IAgileObject_m) {
-        outer->AddRef();
+        if (!tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+        { tt::AppCall app; outer->AddRef(); }
         *out = outer;
         return S_OK;
     }
@@ -2604,7 +2650,9 @@ public:
     }
     IRpcStubBuffer_m *WINAPI IsIIDSupported(const GUID &iid) override
     {
-        if (iid == iid_) { AddRef(); return this; }
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return nullptr;
+        if (*piid == iid_) { AddRef(); return this; }
         return nullptr;
     }
     ULONG WINAPI CountRefs() override
@@ -2642,6 +2690,31 @@ public:
     }
     ~Ole32ProxyBuffer() { Disconnect(); pthread_mutex_destroy(&mu_); }
     tt::IUnknown *ctrl() const { return outer_; }
+    bool is_agg() const { return outer_ && outer_ != static_cast<const tt::IUnknown *>(this); }
+    HRESULT outer_qi(const GUID &iid, void **out)
+    {
+        if (!is_agg()) return QueryInterface(iid, out);
+        if (!tt::com_outer_slot_ok(outer_, 0)) {
+            if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+            return E_FAIL;
+        }
+        tt::AppCall app;
+        return outer_->QueryInterface(iid, out);
+    }
+    ULONG outer_addref()
+    {
+        if (!is_agg()) return AddRef();
+        if (!tt::com_outer_slot_ok(outer_, 1)) return 0;
+        tt::AppCall app;
+        return outer_->AddRef();
+    }
+    ULONG outer_release()
+    {
+        if (!is_agg()) return Release();
+        if (!tt::com_outer_slot_ok(outer_, 2)) return 0;
+        tt::AppCall app;
+        return outer_->Release();
+    }
     const GUID &iid() const { return iid_; }
     std::shared_ptr<tt::IUnknown> snap_channel()
     {
@@ -2659,12 +2732,17 @@ public:
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
-        const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown || *piid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
-        if (*piid == iid_) { *out = &iface; outer_->AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IRpcProxyBuffer_m) { *out = this; AddRef(); return S_OK; }
+        if (*piid == iid_) {
+            if (is_agg() && !tt::com_outer_slot_ok(outer_, 1)) return E_FAIL;
+            outer_addref();
+            *out = &iface;
+            return S_OK;
+        }
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -2691,9 +2769,9 @@ public:
         old.reset();
     }
 };
-WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->ctrl()->QueryInterface(iid, out); }
-WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This) { return This->owner->ctrl()->AddRef(); }
-WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This) { return This->owner->ctrl()->Release(); }
+WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->outer_qi(iid, out); }
+WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This) { return This->owner->outer_addref(); }
+WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This) { return This->owner->outer_release(); }
 WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
 {
     if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
@@ -2807,29 +2885,39 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) override
     {
-        if (!proxy || !ppv) return E_POINTER;
+        if (!proxy || !ppv || !tt_mem_writable(proxy, sizeof(*proxy)) || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *proxy = nullptr; *ppv = nullptr;
-        void *const *vtbl = ole32_std_iid_vtbl(iid);
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        void *const *vtbl = ole32_std_iid_vtbl(*piid);
         if (!vtbl) return E_NOINTERFACE;
-        Ole32ProxyBuffer *p = new (std::nothrow) Ole32ProxyBuffer(outer, iid, vtbl);
+        if (outer && !tt::com_outer_slot_ok(outer, 1)) return E_FAIL;
+        Ole32ProxyBuffer *p = new (std::nothrow) Ole32ProxyBuffer(outer, *piid, vtbl);
         if (!p) return E_OUTOFMEMORY;
+        p->outer_addref();
         *proxy = static_cast<IRpcProxyBuffer_m *>(p);
         *ppv = &p->iface;
-        p->ctrl()->AddRef();
         return S_OK;
     }
     HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) override
     {
-        if (!stub) return E_POINTER;
+        if (!stub || !tt_mem_writable(stub, sizeof(*stub))) return E_POINTER;
         *stub = nullptr;
-        if (!is_ole32_std_iid(iid)) return E_NOINTERFACE;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!is_ole32_std_iid(*piid)) return E_NOINTERFACE;
         tt::IUnknown *obj = nullptr;
         if (server) {
-            HRESULT hr = server->QueryInterface(iid, (void **)&obj);
+            if (!tt::com_outer_slot_ok(server, 0)) return E_FAIL;
+            HRESULT hr;
+            { tt::AppCall app; hr = server->QueryInterface(*piid, (void **)&obj); }
             if (hr < 0) return hr;
         }
-        auto *s = new (std::nothrow) Ole32StubBuffer(iid, obj);
-        if (!s) { if (obj) obj->Release(); return E_OUTOFMEMORY; }
+        auto *s = new (std::nothrow) Ole32StubBuffer(*piid, obj);
+        if (!s) {
+            if (obj && tt::com_outer_slot_ok(obj, 2)) { tt::AppCall app; obj->Release(); }
+            return E_OUTOFMEMORY;
+        }
         *stub = static_cast<IRpcStubBuffer_m *>(s);
         return S_OK;
     }

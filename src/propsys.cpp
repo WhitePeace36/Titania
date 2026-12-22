@@ -1516,10 +1516,12 @@ class MemStoreFactory final : public IClassFactory_ps {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        GUID g = read_guid(&iid);
-        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID g = read_guid(piid);
+        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -3775,14 +3777,16 @@ public:
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        GUID g = read_guid(&iid);
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID g = read_guid(piid);
         if (g == IID_IUnknown || g == IID_IPropertyDescriptionList_) {
             *out = static_cast<IPropertyDescriptionList_ *>(this);
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4109,10 +4113,12 @@ class PropSystemFactory final : public IClassFactory_ps {
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER_;
-        GUID g = read_guid(&iid);
-        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
         *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID g = read_guid(piid);
+        if (g == IID_IUnknown || g == IID_IClassFactory_ps) { *out = static_cast<IClassFactory_ps *>(this); AddRef(); return S_OK; }
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -4215,13 +4221,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER_;
-        GUID g = read_guid(&iid);
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER_;
+        GUID g = read_guid(piid);
         if (g == IID_IUnknown || g == IID_IPropertyStore_) {
             *out = static_cast<IPropertyStore_ *>(this);
             AddRef();
             return S_OK;
         }
-        *out = nullptr;
         return E_NOINTERFACE_;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
