@@ -482,13 +482,13 @@ def main():
             if alloc: call.append("NULL"); continue
             if t in converting_unions:
                 raise RuntimeError(f"gen_vulkan32: converting union {t} passed directly to command {name}")
-            if ptr == 1 and t in ok and needs[t]:
+            if ptr == 1 and t in ok and needs[t] and name != "vkSetHdrMetadataEXT":
                 cnt = "1"
                 if i > 0:
                     pp = args[i - 1]
                     if pp[1].endswith("Count") and pp[3] == "uint32_t" and pp[4] == 0: cnt = pp[1]
                     elif pp[1].endswith("Count") and pp[3] == "uint32_t" and pp[4] == 1: cnt = f"({pp[1]} ? *{pp[1]} : 0)"
-                    elif i > 1 and args[i - 2][1].endswith("Count") and args[i - 2][3] == "uint32_t" and args[i - 2][4] == 0 and pp[4] == 1 and pp[3] in ok and needs[pp[3]]:
+                    elif i > 1 and args[i - 2][1].endswith("Count") and args[i - 2][3] == "uint32_t" and args[i - 2][4] == 0 and pp[4] == 1 and (pp[3] in ok or pp[3].startswith("Vk")):
                         cnt = args[i - 2][1]   # two arrays sharing one count
                 pre.append(f"    void *h{i} = vk32_in(ar, {ok[t].sidx}, {an}, {cnt});")
                 call.append(f"({p.rsplit(an, 1)[0].strip()})h{i}")

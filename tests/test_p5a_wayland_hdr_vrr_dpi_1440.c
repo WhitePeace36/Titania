@@ -8,6 +8,8 @@
 #define INITGUID
 #include <windows.h>
 #include <dxgi1_6.h>
+#include <d3d11.h>
+#include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -127,16 +129,36 @@ static void make_sdr_edid(BYTE out[128])
     out[127] = (BYTE)(0 - sum);
 }
 
+static void make_malformed_cta_edid(BYTE out[256])
+{
+    make_sdr_edid(out);
+    out[126] = 1; /* 1 CTA-861 extension block */
+    BYTE sum = 0;
+    for (int i = 0; i < 127; i++) sum = (BYTE)(sum + out[i]);
+    out[127] = (BYTE)(0 - sum);
+
+    /* CTA-861 extension with valid checksum but short/truncated & overflowing data blocks */
+    BYTE *cta = out + 128;
+    memset(cta, 0, 128);
+    cta[0] = 0x02; cta[1] = 0x03; cta[2] = 10; cta[3] = 0x00;
+    /* Extended tag claiming len=1 (too short for 0x05/0x06), followed by tag claiming 31 bytes past dtd */
+    cta[4] = 0xE1; cta[5] = 0x06;
+    cta[6] = 0xFF; cta[7] = 0x06; cta[8] = 0x05; cta[9] = 0x01;
+    sum = 0;
+    for (int i = 0; i < 127; i++) sum = (BYTE)(sum + cta[i]);
+    cta[127] = (BYTE)(0 - sum);
+}
+
 static void test_hdr_edid_vrr(void)
 {
     UINT32 np = 0, nm = 0;
     CHECK(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_REFRESH_RATE_AWARE, &np, &nm) == ERROR_SUCCESS);
-    CHECK(np == 2 && nm == 4);
+    CHECK(np == 3 && nm == 6);
     DISPLAYCONFIG_PATH_INFO pi[4];
     DISPLAYCONFIG_MODE_INFO mi[8];
     CHECK(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_REFRESH_RATE_AWARE, &np, pi, &nm, mi, NULL) == ERROR_SUCCESS);
-    CHECK(np == 2);
-    /* Monitor 0: VRR=1, 144 Hz; Monitor 1: VRR=0, 60 Hz */
+    CHECK(np == 3);
+    /* Monitor 0: VRR=1, 144 Hz; Monitor 1: VRR=0, 60 Hz; Monitor 2: malformed CTA-861 EDID */
     CHECK(pi[0].targetInfo.refreshRate.Numerator == 144000 && pi[0].targetInfo.refreshRate.Denominator == 1000);
     CHECK((pi[0].flags & DISPLAYCONFIG_PATH_BOOST_REFRESH_RATE) != 0);
     CHECK(pi[1].targetInfo.refreshRate.Numerator == 60000 && pi[1].targetInfo.refreshRate.Denominator == 1000);
@@ -187,6 +209,11 @@ static void test_hdr_edid_vrr(void)
     sh.value = 0;
     CHECK(DisplayConfigSetDeviceInfo(&sh.header) == ERROR_SUCCESS);
 
+    /* Monitor 2: malformed/truncated CTA-861 EDID -> safe SDR fallback, no OOB read */
+    ci.header.id = 2;
+    CHECK(DisplayConfigGetDeviceInfo(&ci.header) == ERROR_SUCCESS);
+    CHECK(ci.advancedColorSupported == 0 && ci.advancedColorEnabled == 0 && ci.bitsPerColorChannel == 8);
+
     /* Probing & size validation on GET_ADVANCED_COLOR_INFO_2 */
     ci2.header.size = sizeof ci2 - 4;
     CHECK(DisplayConfigGetDeviceInfo(&ci2.header) == ERROR_INVALID_PARAMETER);
@@ -223,6 +250,115 @@ static void test_hdr_env_and_dxgi(void)
         { DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL, sizeof sdr, luid, 0 }, 0
     };
     CHECK(DisplayConfigGetDeviceInfo(&sdr.header) == ERROR_SUCCESS && sdr.level == 1000);
+
+    /* Pin vkSetHdrMetadataEXT special handler: swapchainCount >= 2, count > 64, and bad-pointer probing (x64 & i386) */
+    {
+        HMODULE hvk = LoadLibraryA("vulkan-1.dll");
+        if (hvk) {
+            PFN_vkGetInstanceProcAddr pGipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(hvk, "vkGetInstanceProcAddr");
+            PFN_vkCreateInstance pCI = (PFN_vkCreateInstance)GetProcAddress(hvk, "vkCreateInstance");
+            PFN_vkDestroyInstance pDI = (PFN_vkDestroyInstance)GetProcAddress(hvk, "vkDestroyInstance");
+            if (pGipa && pCI && pDI) {
+                VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO, NULL, "p5a", 1, "p5a", 1, VK_API_VERSION_1_1 };
+                VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, NULL, 0, &ai, 0, NULL, 0, NULL };
+                VkInstance inst = VK_NULL_HANDLE;
+                if (pCI(&ici, NULL, &inst) == VK_SUCCESS && inst) {
+                    PFN_vkSetHdrMetadataEXT pSetHdr = (PFN_vkSetHdrMetadataEXT)pGipa(inst, "vkSetHdrMetadataEXT");
+                    CHECK(pSetHdr != NULL);
+                    if (pSetHdr) {
+                        /* Guard-paged 2-element array: catches i386 vk32_in OOB or missing pointer probes */
+                        BYTE *pg = (BYTE *)VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+                        CHECK(pg != NULL);
+                        if (pg) {
+                            DWORD oldp = 0;
+                            CHECK(VirtualProtect(pg + 4096, 4096, PAGE_NOACCESS, &oldp));
+                            VkSwapchainKHR scs[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
+                            VkHdrMetadataEXT *mds = (VkHdrMetadataEXT *)(pg + 4096 - 2 * sizeof(VkHdrMetadataEXT));
+                            memset(mds, 0, 2 * sizeof(VkHdrMetadataEXT));
+                            mds[0].sType = mds[1].sType = VK_STRUCTURE_TYPE_HDR_METADATA_EXT;
+                            mds[0].maxLuminance = 1000.0f; mds[1].maxLuminance = 600.0f;
+                            /* Must not crash on count=0, count>64, bad pointers, or 2-element edge array */
+                            pSetHdr(VK_NULL_HANDLE, 0, NULL, NULL);
+                            pSetHdr(VK_NULL_HANDLE, 65, scs, mds);
+                            pSetHdr(VK_NULL_HANDLE, 2, (const VkSwapchainKHR *)(ULONG_PTR)0x1000, mds);
+                            pSetHdr(VK_NULL_HANDLE, 2, scs, (const VkHdrMetadataEXT *)(ULONG_PTR)0x1000);
+                            pSetHdr(VK_NULL_HANDLE, 2, scs, mds);
+                            VirtualFree(pg, 0, MEM_RELEASE);
+                        }
+                    }
+                    pDI(inst, NULL);
+                }
+            }
+            FreeLibrary(hvk);
+        }
+    }
+
+    /* Pin DComp composition swapchain CheckColorSpaceSupport / SetColorSpace1 / SetHDRMetaData & probing */
+    {
+        HMODULE hdcomp = LoadLibraryA("dcomp.dll");
+        HMODULE hd3d11 = LoadLibraryA("d3d11.dll");
+        HMODULE hdxgi2 = LoadLibraryA("dxgi.dll");
+        if (hdcomp && hd3d11 && hdxgi2) {
+            typedef HRESULT (WINAPI *cdev_t)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT, const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+            typedef HRESULT (WINAPI *cf1_t)(REFIID, void **);
+            cdev_t pD3D11CreateDevice = (cdev_t)GetProcAddress(hd3d11, "D3D11CreateDevice");
+            cf1_t pCF1 = (cf1_t)GetProcAddress(hdxgi2, "CreateDXGIFactory1");
+            if (pD3D11CreateDevice && pCF1) {
+                ID3D11Device *dev = NULL;
+                ID3D11DeviceContext *ctx = NULL;
+                D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+                if (SUCCEEDED(pD3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1, D3D11_SDK_VERSION, &dev, NULL, &ctx)) && dev) {
+                    IDXGIFactory2 *f2 = NULL;
+                    if (SUCCEEDED(pCF1(&IID_IDXGIFactory2, (void **)&f2)) && f2) {
+                        DXGI_SWAP_CHAIN_DESC1 sd;
+                        memset(&sd, 0, sizeof sd);
+                        sd.Width = 64; sd.Height = 64;
+                        sd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                        sd.SampleDesc.Count = 1;
+                        sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                        sd.BufferCount = 2;
+                        sd.Scaling = DXGI_SCALING_STRETCH;
+                        sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                        sd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+                        IDXGISwapChain1 *sc1 = NULL;
+                        if (SUCCEEDED(IDXGIFactory2_CreateSwapChainForComposition(f2, (IUnknown *)dev, &sd, NULL, &sc1)) && sc1) {
+                            IDXGISwapChain4 *sc4 = NULL;
+                            CHECK(SUCCEEDED(IDXGISwapChain1_QueryInterface(sc1, &IID_IDXGISwapChain4, (void **)&sc4)) && sc4);
+                            if (sc4) {
+                                UINT sup = 0;
+                                CHECK(IDXGISwapChain4_CheckColorSpaceSupport(sc4, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, &sup) == S_OK && (sup & 1u));
+                                sup = 0;
+                                CHECK(IDXGISwapChain4_CheckColorSpaceSupport(sc4, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &sup) == S_OK && (sup & 1u));
+                                CHECK(IDXGISwapChain4_CheckColorSpaceSupport(sc4, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, NULL) == E_INVALIDARG);
+                                CHECK(IDXGISwapChain4_CheckColorSpaceSupport(sc4, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, (UINT *)(ULONG_PTR)0x1000) == E_INVALIDARG);
+                                CHECK(IDXGISwapChain4_SetColorSpace1(sc4, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) == S_OK);
+                                CHECK(IDXGISwapChain4_SetColorSpace1(sc4, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) == S_OK);
+                                CHECK(IDXGISwapChain4_SetColorSpace1(sc4, (DXGI_COLOR_SPACE_TYPE)999) == E_INVALIDARG);
+
+                                DXGI_HDR_METADATA_HDR10 md;
+                                memset(&md, 0, sizeof md);
+                                md.MaxMasteringLuminance = 1000; md.MinMasteringLuminance = 50;
+                                md.MaxContentLightLevel = 1000; md.MaxFrameAverageLightLevel = 400;
+                                CHECK(IDXGISwapChain4_SetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_HDR10, sizeof md, &md) == S_OK);
+                                CHECK(IDXGISwapChain4_SetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_NONE, 0, NULL) == S_OK);
+                                CHECK(IDXGISwapChain4_SetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_NONE, 4, &md) == E_INVALIDARG);
+                                CHECK(IDXGISwapChain4_SetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_HDR10, 20, &md) == E_INVALIDARG);
+                                CHECK(IDXGISwapChain4_SetHDRMetaData(sc4, DXGI_HDR_METADATA_TYPE_HDR10, sizeof md, (void *)(ULONG_PTR)0x1000) == E_INVALIDARG);
+                                IDXGISwapChain4_Release(sc4);
+                            }
+                            IDXGISwapChain1_Release(sc1);
+                        }
+                        IDXGIFactory2_Release(f2);
+                    }
+                    if (ctx) ID3D11DeviceContext_Release(ctx);
+                    ID3D11Device_Release(dev);
+                }
+            }
+        }
+        if (hdxgi2) FreeLibrary(hdxgi2);
+        if (hd3d11) FreeLibrary(hd3d11);
+        if (hdcomp) FreeLibrary(hdcomp);
+    }
 
     /* DXGI checks (when dxgi.dll is installed in prefix/deps) */
     HMODULE hdxgi = LoadLibraryA("dxgi.dll");
@@ -508,9 +644,10 @@ static void setup_synthetic_drm(const char *win_root)
     snprintf(p, sizeof p, "%s\\card0\\device\\revision", win_root); write_file_bytes(p, "0x02\n", 5);
     snprintf(p, sizeof p, "%s\\card0\\device\\class", win_root); write_file_bytes(p, "0x030000\n", 9);
 
-    BYTE edid_hdr[256], edid_sdr[128];
+    BYTE edid_hdr[256], edid_sdr[128], edid_bad[256];
     make_hdr_vrr_edid(edid_hdr);
     make_sdr_edid(edid_sdr);
+    make_malformed_cta_edid(edid_bad);
 
     snprintf(p, sizeof p, "%s\\card0-HEADLESS-1", win_root); CreateDirectoryA(p, NULL);
     snprintf(p, sizeof p, "%s\\card0-HEADLESS-1\\edid", win_root); write_file_bytes(p, edid_hdr, sizeof edid_hdr);
@@ -521,6 +658,11 @@ static void setup_synthetic_drm(const char *win_root)
     snprintf(p, sizeof p, "%s\\card0-HEADLESS-2\\edid", win_root); write_file_bytes(p, edid_sdr, sizeof edid_sdr);
     snprintf(p, sizeof p, "%s\\card0-HEADLESS-2\\vrr_capable", win_root); write_file_bytes(p, "0\n", 2);
     snprintf(p, sizeof p, "%s\\card0-HEADLESS-2\\status", win_root); write_file_bytes(p, "connected\n", 10);
+
+    snprintf(p, sizeof p, "%s\\card0-HEADLESS-3", win_root); CreateDirectoryA(p, NULL);
+    snprintf(p, sizeof p, "%s\\card0-HEADLESS-3\\edid", win_root); write_file_bytes(p, edid_bad, sizeof edid_bad);
+    snprintf(p, sizeof p, "%s\\card0-HEADLESS-3\\vrr_capable", win_root); write_file_bytes(p, "0\n", 2);
+    snprintf(p, sizeof p, "%s\\card0-HEADLESS-3\\status", win_root); write_file_bytes(p, "connected\n", 10);
 }
 
 static void test_standalone_default(void)

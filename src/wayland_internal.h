@@ -96,8 +96,6 @@ struct tt_wl_window {
     struct wl_subsurface *vk_sub;
     struct wp_viewport *vk_viewport;
     struct wp_tearing_control_v1 *tearing;
-    struct wp_color_management_surface_v1 *cm_surface;   /* only on Titania-owned vk_surface (!wsi_surfaces) */
-    struct wp_image_description_v1 *cm_img_desc;
     struct wp_linux_drm_syncobj_surface_v1 *syncobj = NULL;   /* explicit sync for other processes' frames on vk_surface */
     int local_presenters = 0;   /* Vulkan surfaces and GL on vk_surface: they own its syncobj object */
     int wsi_surfaces = 0;       /* Vulkan surfaces on vk_surface: their WSI (Mesa) owns its fifo, commit timer and tearing objects */
@@ -261,9 +259,6 @@ struct tt_wl_state {
     struct zxdg_output_manager_v1 *xdg_output_mgr;
     struct wp_tearing_control_manager_v1 *tearing_mgr;
     struct wp_color_manager_v1 *color_mgr;
-    uint32_t color_mgr_features;
-    uint32_t color_mgr_tfs;
-    uint32_t color_mgr_primaries;
     struct wp_alpha_modifier_v1 *alpha_mgr;   /* layered windows' constant alpha without touching the pixels */
     bool allow_tearing;     /* TITANIA_ALLOW_TEARING set (not empty, not "0") and the manager bound */
     struct zwp_linux_dmabuf_v1 *dmabuf;      /* other processes' frames in our windows (xwindow.cpp) */
@@ -382,6 +377,7 @@ extern bool clip_pending;
 void clip_set_locked(uint32_t serial);
 void clip_set_pending(uint32_t serial);
 void clip_cb_after(void);
+void dpi_cb_after(void);
 bool configure_current(struct tt_wl_window *ww, struct xdg_surface *x);
 void create_bare_surface(struct tt_wl_window *ww, bool with_pace);
 void create_roles(struct tt_wl_window *ww);
@@ -431,7 +427,6 @@ extern int ngrab;
 void owner_gone(struct tt_wl_window *ww);
 void send_input_region(struct tt_wl_window *ww);
 void own_tearing(struct tt_wl_window *ww, bool mine);
-void own_color_mgmt(struct tt_wl_window *ww, bool mine);
 void pace_attach(struct tt_wl_window *ww);
 bool pace_commit(struct tt_wl_window *ww);
 void pace_detach(struct tt_wl_window *ww);

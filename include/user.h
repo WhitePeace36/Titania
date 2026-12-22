@@ -367,11 +367,6 @@ void tt_user_on_grab_end(tt_window *w);           /* the compositor's move/resiz
 void tt_user_on_pointer_buttons_lost(void);       /* the pointer left with buttons held: their releases go elsewhere */
 void tt_user_on_monitors_changed(void);
 void tt_user_on_dpi_changed(tt_window *w, uint32_t new_dpi);
-bool tt_wl_has_color_management(void);
-/* Set HDR image description on a Titania-owned content surface (no-op when Vulkan WSI owns the surface).
- * colorspace: 0=sRGB/unset, 1=scRGB (G10 P709), 12=HDR10 (G2084 P2020). primaries8: optional R/G/B/W xy. */
-void tt_wl_set_hdr_metadata(struct tt_wl_window *ww, int colorspace, const float *primaries8,
-                            float min_lum, float max_lum, uint32_t max_cll, uint32_t max_fall);
 uint32_t tt_user_monitor_topology(void);   /* bumped by every monitor change: caches of the display topology key on it */
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */

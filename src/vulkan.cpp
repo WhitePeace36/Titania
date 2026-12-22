@@ -539,6 +539,7 @@ TT_SPEC_DISP_RET(vkWaitForPresent2KHR, VkResult, d, (VkDevice d, VkSwapchainKHR 
 TT_SPEC_DISP_RET(vkGetSwapchainStatusKHR, VkResult, d, (VkDevice d, VkSwapchainKHR s), (d, s))
 TT_SPEC_DISP_RET(vkReleaseSwapchainImagesKHR, VkResult, d, (VkDevice d, const VkReleaseSwapchainImagesInfoKHR *ri), (d, ri))
 TT_SPEC_DISP_RET(vkReleaseSwapchainImagesEXT, VkResult, d, (VkDevice d, const VkReleaseSwapchainImagesInfoKHR *ri), (d, ri))
+TT_SPEC_DISP_VOID(vkSetHdrMetadataEXT, d, (VkDevice d, uint32_t count, const VkSwapchainKHR *scs, const VkHdrMetadataEXT *md), (d, count, scs, md))
 TT_SPEC_DISP_RET(vkGetCalibratedTimestampsKHR, VkResult, d, (VkDevice d, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max), (d, n, info, ts, dev_max))
 TT_SPEC_DISP_RET(vkGetCalibratedTimestampsEXT, VkResult, d, (VkDevice d, uint32_t n, const VkCalibratedTimestampInfoKHR *info, uint64_t *ts, uint64_t *dev_max), (d, n, info, ts, dev_max))
 TT_SPEC_DISP_RET(vkSetSwapchainPresentTimingQueueSizeEXT, VkResult, d, (VkDevice d, VkSwapchainKHR s, uint32_t size), (d, s, size))
@@ -602,6 +603,7 @@ static void init_dispatch_tables_locked(void)
     REG_SPEC_DISP(vkGetSwapchainStatusKHR);
     REG_SPEC_DISP(vkReleaseSwapchainImagesKHR);
     REG_SPEC_DISP(vkReleaseSwapchainImagesEXT);
+    REG_SPEC_DISP(vkSetHdrMetadataEXT);
     REG_SPEC_DISP(vkGetCalibratedTimestampsKHR);
     REG_SPEC_DISP(vkGetCalibratedTimestampsEXT);
     REG_SPEC_DISP(vkSetSwapchainPresentTimingQueueSizeEXT);
@@ -6223,7 +6225,7 @@ static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t 
 {
     static_assert(sizeof(VkHdrMetadataEXT) == (TT_64 ? 64 : 56), "VkHdrMetadataEXT ABI");
     PFN_vkSetHdrMetadataEXT real_fn = __atomic_load_n(&tt_real_vkSetHdrMetadataEXT, __ATOMIC_ACQUIRE);
-    if (!real_fn || !count || count > 64u || !scs || !md) return;
+    if (!dev || !real_fn || !count || count > 64u || !scs || !md) return;
     NTSTATUS pst = 0;
     VkSwapchainKHR sc_in[64];
     VkHdrMetadataEXT md_in[64];
@@ -6234,6 +6236,7 @@ static VKT_WINAPI void tt_vk_special_vkSetHdrMetadataEXT(VkDevice dev, uint32_t 
     VkHdrMetadataEXT md_out[64];
     uint32_t out_n = 0;
     for (uint32_t i = 0; i < count; i++) {
+        if (!sc_in[i]) continue;
         rswap_ref r = rswap_of(sc_in[i], dev);
         if (!r) {
             sc_out[out_n] = sc_in[i];

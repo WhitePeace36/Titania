@@ -628,6 +628,7 @@ struct D12 {
     void *queue = NULL, *dev = NULL, *bufs[16] = {}, *alloc[3] = {}, *list = NULL, *fence = NULL;   /* referenced */
     uint64_t fv = 0, slot_fv[3] = {}; UINT index = 0, frame = 0; HANDLE ev = NULL;
     void *win = NULL; HWND hwnd = NULL; UINT ww = 0, wh = 0, wfmt = 0; bool warned = false;   /* wfmt: win's format */
+    uint32_t sent_cs_gen = 0, sent_hdr_gen = 0;
 };
 void d12_free(D12 *d);
 HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags);
@@ -652,6 +653,7 @@ struct SwapChain final : IDXGISwapChain4_ {
     UINT hdr_type = 0;
     uint8_t hdr_meta[72] = {};
     UINT hdr_meta_size = 0;
+    uint32_t cs_gen = 0, hdr_gen = 0;
     M3x2 matrix = { 1, 0, 0, 1, 0, 0 };
     RGBA bg = { 0, 0, 0, 0 };
     HANDLE waitable = NULL;   /* the frame latency semaphore (DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) */
@@ -986,7 +988,7 @@ struct SwapChain final : IDXGISwapChain4_ {
         UINT s = 0;
         CheckColorSpaceSupport(cs, &s);
         if (!s) return E_INVALIDARG;
-        { Lock l; colorspace = cs; }
+        { Lock l; colorspace = cs; cs_gen++; }
         return S_OK;
     }
     HRESULT WINAPI ResizeBuffers1(UINT count, UINT w, UINT h, UINT fmt, UINT flags, const UINT *, tt::IUnknown *const *) override { return ResizeBuffers(count, w, h, fmt, flags); }
@@ -994,14 +996,14 @@ struct SwapChain final : IDXGISwapChain4_ {
     {
         if (type == 0 /* DXGI_HDR_METADATA_TYPE_NONE */) {
             if (size != 0 || data != NULL) return E_INVALIDARG;
-            Lock l; hdr_type = 0; hdr_meta_size = 0;
+            Lock l; hdr_type = 0; hdr_meta_size = 0; hdr_gen++;
             return S_OK;
         }
         UINT need = (type == 1 /* HDR10 */) ? 28u : (type == 2 /* HDR10PLUS */) ? 72u : 0u;
         if (!need || !data || size < need || !tt_mem_readable(data, need)) return E_INVALIDARG;
         uint8_t tmp[72] = {};
         memcpy(tmp, data, need);
-        { Lock l; hdr_type = type; hdr_meta_size = need; memcpy(hdr_meta, tmp, need); }
+        { Lock l; hdr_type = type; hdr_meta_size = need; memcpy(hdr_meta, tmp, need); hdr_gen++; }
         return S_OK;
     }
 };
@@ -2682,33 +2684,14 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             if (!d->warned) { d->warned = true; TT_TRACE("dcomp: no D3D12 swapchain on window %p: %#x\n", h, (unsigned)hr); }
             h = NULL;
         } else {
-            UINT cs_want = 0, ht_want = 0, hs_want = 0;
-            uint8_t hm_want[72] = {};
             void *old_win = NULL;
             {
                 Lock l;
                 old_win = d->win;
                 d->win = nw; d->hwnd = h; d->ww = cw; d->wh = ch; d->wfmt = sd.format;
+                d->sent_cs_gen = 0; d->sent_hdr_gen = 0;
                 win = nw; ref(win);
                 ww = cw; wh = ch;
-                cs_want = sc->colorspace;
-                ht_want = sc->hdr_type;
-                hs_want = sc->hdr_meta_size;
-                if (hs_want) memcpy(hm_want, sc->hdr_meta, hs_want);
-            }
-            if (cs_want) {
-                void *sc3 = NULL;
-                if (qi(win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
-                    vf<HRESULT (WINAPI *)(void *, UINT)>(sc3, SC3_SetColorSpace1)(sc3, cs_want);
-                    rel(sc3);
-                }
-            }
-            if (ht_want && hs_want) {
-                void *sc4 = NULL;
-                if (qi(win, IID_IDXGISwapChain4, &sc4) >= 0 && sc4) {
-                    vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *)>(sc4, SC4_SetHDRMetaData)(sc4, ht_want, hs_want, hm_want);
-                    rel(sc4);
-                }
             }
             rel(old_win);
             __atomic_add_fetch(&d12_made, 1, __ATOMIC_RELAXED);
@@ -2720,6 +2703,38 @@ HRESULT d12_present(SwapChain *sc, UINT sync, UINT flags)
             Lock l;
             if (d->win == win) { d->ww = cw; d->wh = ch; }
             ww = cw; wh = ch;
+        }
+    }
+    if (h && win) {
+        bool send_cs = false, send_hdr = false;
+        UINT cs_want = 0, ht_want = 0, hs_want = 0;
+        uint8_t hm_want[72] = {};
+        {
+            Lock l;
+            if (d->win == win) {
+                if (sc->cs_gen != d->sent_cs_gen) {
+                    send_cs = true; cs_want = sc->colorspace; d->sent_cs_gen = sc->cs_gen;
+                }
+                if (sc->hdr_gen != d->sent_hdr_gen) {
+                    send_hdr = true; ht_want = sc->hdr_type; hs_want = sc->hdr_meta_size;
+                    if (hs_want) memcpy(hm_want, sc->hdr_meta, hs_want);
+                    d->sent_hdr_gen = sc->hdr_gen;
+                }
+            }
+        }
+        if (send_cs) {
+            void *sc3 = NULL;
+            if (qi(win, IID_IDXGISwapChain3, &sc3) >= 0 && sc3) {
+                vf<HRESULT (WINAPI *)(void *, UINT)>(sc3, SC3_SetColorSpace1)(sc3, cs_want);
+                rel(sc3);
+            }
+        }
+        if (send_hdr) {
+            void *sc4 = NULL;
+            if (qi(win, IID_IDXGISwapChain4, &sc4) >= 0 && sc4) {
+                vf<HRESULT (WINAPI *)(void *, UINT, UINT, void *)>(sc4, SC4_SetHDRMetaData)(sc4, ht_want, hs_want, hs_want ? hm_want : NULL);
+                rel(sc4);
+            }
         }
     }
     HRESULT hr = S_OK;

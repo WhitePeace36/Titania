@@ -1873,13 +1873,27 @@ const struct xdg_surface_listener tt_wl::xdg_surface_listener = { xdg_configure 
 static void deco_configure(void *d, struct zxdg_toplevel_decoration_v1 *dc, uint32_t mode) {}
 static const struct zxdg_toplevel_decoration_v1_listener deco_listener = { deco_configure };
 
+/* cb_dispatch holds tt_wl_lock around fscale_preferred: queue DPI notifications and flush them
+ * in dpi_cb_after() once cb_dispatch releases tt_wl_lock (never take user32 msgq_lock under tt_wl_lock). */
+struct pending_dpi_note { tt_window *win; uint32_t dpi; };
+static std::vector<pending_dpi_note> pending_dpi_notes;
+static int pending_dpi_count;
+void tt_wl::dpi_cb_after(void)
+{
+    if (!__atomic_load_n(&pending_dpi_count, __ATOMIC_ACQUIRE)) return;
+    std::vector<pending_dpi_note> todo;
+    tt_wl_lock();
+    todo.swap(pending_dpi_notes);
+    __atomic_store_n(&pending_dpi_count, 0, __ATOMIC_RELEASE);
+    tt_wl_unlock();
+    for (const auto &n : todo) tt_user_on_dpi_changed(n.win, n.dpi);
+}
+
 static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t scale120)
 {
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     if (!scale120) return;
     bool need_flush = false;
-    tt_window *notify_win = NULL;
-    uint32_t notify_dpi = 0;
     tt_wl_lock();
     if (f == ww->fscale) {
         double s = scale120 / 120.0;
@@ -1909,16 +1923,15 @@ static void fscale_preferred(void *d, struct wp_fractional_scale_v1 *f, uint32_t
                     }
                 }
                 if (had_scale && ww->win && ww->shown) {
-                    notify_dpi = (scale120 * 4u + 2u) / 5u;
-                    if (!notify_dpi) notify_dpi = 96;
-                    notify_win = ww->win;
+                    uint32_t dpi = (scale120 * 4u + 2u) / 5u;
+                    pending_dpi_notes.push_back({ ww->win, dpi ? dpi : 96u });
+                    __atomic_add_fetch(&pending_dpi_count, 1, __ATOMIC_RELEASE);
                 }
             }
         }
     }
     tt_wl_unlock();
     if (need_flush) wl_mark_flush();
-    if (notify_win && notify_dpi) tt_user_on_dpi_changed(notify_win, notify_dpi);
 }
 static const struct wp_fractional_scale_v1_listener fscale_listener = { fscale_preferred };
 

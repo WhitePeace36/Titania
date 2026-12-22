@@ -933,26 +933,28 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
 {
     NTSTATUS pst = 0;
     if (!h || !tt_probe_read_range(h, sizeof *h, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }   /* ERROR_GEN_FAILURE */
-    if (h->size < sizeof *h) return 31;
+    DC_HEADER hdr;
+    memcpy(&hdr, h, sizeof hdr);
+    if (hdr.size < sizeof hdr) return 31;
     static const struct { UINT type, size; } sizes[] = {
         { (UINT)-3, 32 }, /* GET_SOURCE_DPI_SCALE */
         { 1, 84 }, { 2, 420 }, { 3, 80 }, { 4, 276 }, { 6, 24 }, { 7, 24 }, { 9, 32 }, { 11, 24 }, { 12, 24 }, { 15, 36 }
     };
     bool known = false;
-    for (auto &s : sizes) if (s.type == h->type) { if (s.size != h->size) return ERROR_INVALID_PARAMETER; known = true; }
+    for (auto &s : sizes) if (s.type == hdr.type) { if (s.size != hdr.size) return ERROR_INVALID_PARAMETER; known = true; }
     if (!known) return ERROR_INVALID_PARAMETER;
-    if (!tt_probe_write_range(h, h->size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
+    if (!tt_probe_write_range(h, hdr.size, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return 31; }
     const DC_LUID dc_luid = get_dc_luid();
-    if (h->adapterId.LowPart != dc_luid.LowPart || h->adapterId.HighPart != dc_luid.HighPart) return 31;
+    if (hdr.adapterId.LowPart != dc_luid.LowPart || hdr.adapterId.HighPart != dc_luid.HighPart) return 31;
     int n = tt_wl_monitor_count();
-    if (h->type != 4 && h->id >= (UINT)n) return ERROR_INVALID_PARAMETER;
+    if (hdr.type != 4 && hdr.id >= (UINT)n) return ERROR_INVALID_PARAMETER;
     uint8_t *body = (uint8_t *)(h + 1);
     tt_display_mon dm;
-    if (h->type != 4) tt_display_monitor((int)h->id, &dm);
-    switch (h->type) {
+    if (hdr.type != 4) tt_display_monitor((int)hdr.id, &dm);
+    switch (hdr.type) {
     case (UINT)-3: {   /* DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_DPI_SCALE */
-        int max_step = dc_max_dpi_step((int)h->id);
-        int cur_step = (h->id < 16) ? __atomic_load_n(&dc_dpi_step[h->id], __ATOMIC_RELAXED) : 0;
+        int max_step = dc_max_dpi_step((int)hdr.id);
+        int cur_step = (hdr.id < 16) ? __atomic_load_n(&dc_dpi_step[hdr.id], __ATOMIC_RELAXED) : 0;
         if (cur_step < 0) cur_step = 0;
         if (cur_step > max_step) cur_step = max_step;
         int vals[3] = { 0, cur_step, max_step };
@@ -960,7 +962,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         return 0;
     }
     case 1:   /* GET_SOURCE_NAME */
-        memcpy(body, tt_wl_monitor((int)h->id)->device, 64);
+        memcpy(body, tt_wl_monitor((int)hdr.id)->device, 64);
         return 0;
     case 2: {   /* GET_TARGET_NAME */
         struct T { UINT flags, outputTechnology; USHORT edidManufactureId, edidProductCodeId; UINT connectorInstance; WCHAR friendly[64]; WCHAR path[128]; } *t = (T *)body;
@@ -976,10 +978,10 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     case 3: {   /* GET_TARGET_PREFERRED_MODE */
         /* the mode's 64-bit pixel rate aligns it to 8 (offset 32 from the header) on Win32 as well */
         struct P { UINT width, height, pad; DC_SIGNAL mode; } __attribute__((packed)) *p = (P *)body;
-        tt_monitor *m = tt_wl_monitor((int)h->id);
+        tt_monitor *m = tt_wl_monitor((int)hdr.id);
         int w = dm.pref_w ? dm.pref_w : m->native_w, hh = dm.pref_h ? dm.pref_h : m->native_h;
         p->width = (UINT)w; p->height = (UINT)hh;
-        p->mode = signal_of((int)h->id, w, hh);
+        p->mode = signal_of((int)hdr.id, w, hh);
         return 0;
     }
     case 4: {   /* GET_ADAPTER_NAME: Win11 emits GUID_DISPLAY_DEVICE_ARRIVAL ({1ca05180-...}) */
@@ -995,13 +997,13 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
         *(UINT *)body = (UINT)dm.otech;
         return 0;
     case 7: {   /* GET_SUPPORT_VIRTUAL_RESOLUTION */
-        UINT32 v = (h->id < 64 && (__atomic_load_n(&dc_disable_virt_res, __ATOMIC_RELAXED) & (1ull << h->id))) ? 1u : 0u;
+        UINT32 v = (hdr.id < 64 && (__atomic_load_n(&dc_disable_virt_res, __ATOMIC_RELAXED) & (1ull << hdr.id))) ? 1u : 0u;
         memcpy(body, &v, sizeof v);
         return 0;
     }
     case 9: {   /* GET_ADVANCED_COLOR_INFO */
         tt_display_hdr_info hi;
-        tt_display_monitor_hdr((int)h->id, &hi);
+        tt_display_monitor_hdr((int)hdr.id, &hi);
         UINT32 flags = (hi.hdr_supported || hi.wcg_supported ? 1u /* advancedColorSupported */ : 0u) |
                        (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorEnabled */ : 0u) |
                        (hi.wcg_enabled && !hi.hdr_enabled ? 4u /* wideColorEnforced */ : 0u);
@@ -1011,7 +1013,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     }
     case 11: {   /* GET_SDR_WHITE_LEVEL: 1000 = 80 nits */
         tt_display_hdr_info hi;
-        tt_display_monitor_hdr((int)h->id, &hi);
+        tt_display_monitor_hdr((int)hdr.id, &hi);
         ULONG level = hi.sdr_white_nits ? (ULONG)((uint64_t)hi.sdr_white_nits * 1000u / 80u) : 1000u;
         memcpy(body, &level, sizeof level);
         return 0;
@@ -1023,7 +1025,7 @@ static WINAPI LONG tt_DisplayConfigGetDeviceInfo(DC_HEADER *h)
     }
     case 15: {   /* GET_ADVANCED_COLOR_INFO_2 (Win11 24H2) */
         tt_display_hdr_info hi;
-        tt_display_monitor_hdr((int)h->id, &hi);
+        tt_display_monitor_hdr((int)hdr.id, &hi);
         UINT32 flags = (hi.hdr_supported || hi.wcg_supported ? 1u /* advancedColorSupported */ : 0u) |
                        (hi.hdr_enabled || hi.wcg_enabled ? 2u /* advancedColorActive */ : 0u) |
                        (hi.hdr_supported ? 0x10u /* highDynamicRangeSupported */ : 0u) |

@@ -208,11 +208,20 @@ static void cm_info_done(void *d, struct wp_image_description_info_v1 *info)
                 memcpy(m->cm_green, st->green, sizeof m->cm_green);
                 memcpy(m->cm_blue, st->blue, sizeof m->cm_blue);
                 memcpy(m->cm_white, st->white, sizeof m->cm_white);
+            } else {
+                memset(m->cm_red, 0, sizeof m->cm_red);
+                memset(m->cm_green, 0, sizeof m->cm_green);
+                memset(m->cm_blue, 0, sizeof m->cm_blue);
+                memset(m->cm_white, 0, sizeof m->cm_white);
             }
             if (maxl > 0.0f) {
                 m->cm_min_lum = st->min_lum_f;
                 m->cm_max_lum = maxl;
                 m->cm_max_fall = st->max_fall_f > 0.0f ? st->max_fall_f : maxl;
+            } else {
+                m->cm_min_lum = 0.0f;
+                m->cm_max_lum = 0.0f;
+                m->cm_max_fall = 0.0f;
             }
             __atomic_store_n(&m->cm_valid, true, __ATOMIC_RELEASE);
         }
@@ -304,6 +313,12 @@ static void cm_desc_ready_common(cm_out_state *st, struct wp_image_description_v
     st->primaries_named = st->tf_named = st->ref_lum = st->max_lum = st->max_fall = 0;
     st->min_lum_f = st->max_lum_f = st->max_fall_f = 0.0f;
     st->info = wp_image_description_v1_get_information(desc);
+    if (!st->info) {
+        st->img_desc = NULL;
+        wp_image_description_v1_destroy(desc);
+        tt_wl_unlock();
+        return;
+    }
     wp_image_description_info_v1_add_listener(st->info, &cm_info_listener, st);
     tt_wl_unlock();
     wl_mark_flush();
@@ -351,15 +366,6 @@ static void cm_output_destroy_locked(cm_out_state *st)
     if (st->cm_out) { wp_color_management_output_v1_destroy(st->cm_out); st->cm_out = NULL; }
     delete st;
 }
-
-static void cm_mgr_intent(void *, struct wp_color_manager_v1 *, uint32_t) {}
-static void cm_mgr_feature(void *, struct wp_color_manager_v1 *, uint32_t f) { if (f < 32) wl.color_mgr_features |= (1u << f); }
-static void cm_mgr_tf(void *, struct wp_color_manager_v1 *, uint32_t tf) { if (tf < 32) wl.color_mgr_tfs |= (1u << tf); }
-static void cm_mgr_primaries(void *, struct wp_color_manager_v1 *, uint32_t p) { if (p < 32) wl.color_mgr_primaries |= (1u << p); }
-static void cm_mgr_done(void *, struct wp_color_manager_v1 *) {}
-static const struct wp_color_manager_v1_listener cm_mgr_listener = {
-    cm_mgr_intent, cm_mgr_feature, cm_mgr_tf, cm_mgr_primaries, cm_mgr_done
-};
 
 static uint32_t next_monitor_id;   /* (wl_display thread) tt_monitor.id: not reused while its monitor is there */
 static void output_release(struct wl_output *o)
@@ -1014,7 +1020,6 @@ static void reg_global(void *d, struct wl_registry *r, uint32_t name, const char
     else if (!strcmp(iface, wp_tearing_control_manager_v1_interface.name)) wl.tearing_mgr = BIND(wp_tearing_control_manager_v1_interface, 1);
     else if (!strcmp(iface, wp_color_manager_v1_interface.name)) {
         wl.color_mgr = BIND(wp_color_manager_v1_interface, 2);
-        wp_color_manager_v1_add_listener(wl.color_mgr, &cm_mgr_listener, NULL);
         for (int i = 0; i < wl.nmonitors; i++)
             if (!wl.cm_outputs[i] && wl.monitors[i] && wl.monitors[i]->output)
                 wl.cm_outputs[i] = cm_output_attach_locked(wl.monitors[i], (struct wl_output *)wl.monitors[i]->output);
@@ -1115,7 +1120,7 @@ struct wl_input_batch_scope {
 
 static int cb_dispatch(void)
 {
-    if (!wl.cb_queue) { clip_cb_after(); return 0; }   /* (its callbacks ran on the default queue) */
+    if (!wl.cb_queue) { clip_cb_after(); dpi_cb_after(); return 0; }   /* (its callbacks ran on the default queue) */
     if (wl_display_prepare_read_queue(wl.display, wl.cb_queue) == 0) {
         wl_display_cancel_read(wl.display);
         return 0;   /* empty: avoid taking tt_wl_lock() on default-queue traffic */
@@ -1125,6 +1130,7 @@ static int cb_dispatch(void)
     int r = wl_display_dispatch_queue_pending(wl.display, wl.cb_queue);
     tt_wl_unlock();
     clip_cb_after();   /* user32 hooks a cb_queue listener left for after the lock (lock order: clip_lock before tt_wl_lock) */
+    dpi_cb_after();
     return r;
 }
 
