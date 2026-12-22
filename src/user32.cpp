@@ -1547,8 +1547,9 @@ void tt_nc_layout(tt_window *w, tt_nc_parts *p)
 RECT tt_user32::surface_of(tt_window *w)
 {
     RECT ins; frame_insets(w, &ins);
-    if (w->fullscreen || w->custom_frame || (tt_is_child(w))) memset(&ins, 0, sizeof ins);
-    int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
+    if (w->fullscreen || __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE) || (tt_is_child(w))) memset(&ins, 0, sizeof ins);
+    RECT wr = tt_rect_load(&w->rect);
+    int ww = wr.right - wr.left, hh = wr.bottom - wr.top;
     RECT s = { ins.left, ins.top, ww - ins.right, hh - ins.bottom };
     if (s.right < s.left) s.right = s.left;
     if (s.bottom < s.top) s.bottom = s.top;
@@ -1590,37 +1591,38 @@ void tt_user32::update_client(tt_window *w, bool ask, bool use_params,
         }
     } else nc_calc(w, w->style, w->exstyle, &r);
     if (w->destroyed) return;
+    RECT wr = tt_rect_load(&w->rect);
     if (!ask || tt_is_child(w) || w->fullscreen) {
-        w->custom_frame = false;
+        __atomic_store_n(&w->custom_frame, false, __ATOMIC_RELEASE);
     } else {
         RECT ins; frame_insets(w, &ins);
-        LONG ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
+        LONG ww = wr.right - wr.left, hh = wr.bottom - wr.top;
         bool has_h = (ins.left > 0 || ins.right > 0) && ww >= ins.left + ins.right;
         bool has_v = (ins.top > 0 || ins.bottom > 0) && hh >= ins.top + ins.bottom;
         if (!ins.left && !ins.top && !ins.right && !ins.bottom) {
-            w->custom_frame = false;
+            __atomic_store_n(&w->custom_frame, false, __ATOMIC_RELEASE);
         } else if (has_h || has_v) {
             bool custom = false;
-            if (has_v && ((ins.top > 0 && r.top - w->rect.top < ins.top) ||
-                          (ins.bottom > 0 && w->rect.bottom - r.bottom < ins.bottom)))
+            if (has_v && ((ins.top > 0 && r.top - wr.top < ins.top) ||
+                          (ins.bottom > 0 && wr.bottom - r.bottom < ins.bottom)))
                 custom = true;
-            if (has_h && ((ins.left > 0 && r.left - w->rect.left < ins.left) ||
-                          (ins.right > 0 && w->rect.right - r.right < ins.right)))
+            if (has_h && ((ins.left > 0 && r.left - wr.left < ins.left) ||
+                          (ins.right > 0 && wr.right - r.right < ins.right)))
                 custom = true;
-            w->custom_frame = custom;
+            __atomic_store_n(&w->custom_frame, custom, __ATOMIC_RELEASE);
         }
     }
-    w->client.left = r.left - w->rect.left; w->client.top = r.top - w->rect.top;
-    w->client.right = r.right - w->rect.left; w->client.bottom = r.bottom - w->rect.top;
+    RECT nc = { r.left - wr.left, r.top - wr.top, r.right - wr.left, r.bottom - wr.top };
     if (!ask) {
         RECT s = surface_of(w);
-        if (w->client.left < s.left) w->client.left = s.left;
-        if (w->client.top < s.top) w->client.top = s.top;
-        if (w->client.right > s.right) w->client.right = s.right;
-        if (w->client.bottom > s.bottom) w->client.bottom = s.bottom;
-        if (w->client.right < w->client.left) w->client.right = w->client.left;
-        if (w->client.bottom < w->client.top) w->client.bottom = w->client.top;
+        if (nc.left < s.left) nc.left = s.left;
+        if (nc.top < s.top) nc.top = s.top;
+        if (nc.right > s.right) nc.right = s.right;
+        if (nc.bottom > s.bottom) nc.bottom = s.bottom;
+        if (nc.right < nc.left) nc.right = nc.left;
+        if (nc.bottom < nc.top) nc.bottom = nc.top;
     }
+    tt_rect_store(&w->client, nc);
 }
 
 /* A borderless window covering a whole monitor is treated as fullscreen (what Windows' DWM

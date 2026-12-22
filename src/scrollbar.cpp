@@ -816,9 +816,11 @@ static WINAPI int tt_ScrollWindowEx(HWND h, int dx, int dy, const RECT *scroll, 
             tt_window *cw = tt_window_get(c);
             if (!cw || cw->destroyed) continue;
             RECT x;
-            if (scroll && !IntersectRect_(&x, &cw->rect, &src)) continue;
-            cw->rect.left += dx; cw->rect.right += dx;
-            cw->rect.top += dy; cw->rect.bottom += dy;
+            RECT cr = tt_rect_load(&cw->rect);
+            if (scroll && !IntersectRect_(&x, &cr, &src)) continue;
+            cr.left += dx; cr.right += dx;
+            cr.top += dy; cr.bottom += dy;
+            tt_rect_store(&cw->rect, cr);
             if (!scroll) {
                 LPARAM mv = (LPARAM)(((uint32_t)(uint16_t)(cw->rect.top + cw->client.top) << 16) |
                                      (uint32_t)(uint16_t)(cw->rect.left + cw->client.left));

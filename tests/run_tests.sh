@@ -3321,6 +3321,7 @@ run "test_p6b_pfr_rm_fs_1440 (Phase 6 Wave 6B: PendingFileRenameOperations cold 
   TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" ../titania test_p6b_pfr_rm_fs_1440.exe --pfr-verify &&
   (trap "" TERM; TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe --rm-sigterm-ign) &&
   TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe
+'
 run "test_p6a_oauth_cred_webauthn_1440 (Phase 6 Wave 6A: OAuth custom URI scheme bridging & routing, persistent Credential Manager/DPAPI & cold restart, webauthn.dll FIDO2/ES256)" "TEST_P6A_OAUTH_CRED_WEBAUTHN_1440 ALL OK" sh -c '
   D=$(mktemp -d); trap "rm -rf \"$D\"" EXIT
   PFX="$D/my pfx"; XDATA="$D/xdg_data"; XCFG="$D/xdg_cfg"
@@ -3346,7 +3347,9 @@ run "test_p6a_oauth_cred_webauthn_1440 (Phase 6 Wave 6A: OAuth custom URI scheme
   XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --remove-uri-handlers "$PFX" &&
   [ ! -e "$DESKTOP" ] && ! grep -q "testoauth1440" "$XCFG/mimeapps.list" && grep -q "x-scheme-handler/unrelated=keep.desktop;" "$XCFG/mimeapps.list" &&
   echo "TEST_P6A_OAUTH_CRED_WEBAUTHN_1440 ALL OK"
+'
 run "test_p5a_wayland_hdr_vrr_dpi_1440 (Phase 5 Wave 5A: Pure-Wayland HDR/color-mgmt, EDID CTA-861, DisplayConfig HDR/VRR, DXGI tearing/HDR, mixed-DPI fractional scaling & WM_DPICHANGED)" "TEST_P5A_WAYLAND_HDR_VRR_DPI_1440 ALL OK" sh -c '
+  D=$(mktemp -d); trap "rm -rf \"$D\"" EXIT
   WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --setup-drm "Z:$D" dummy &&
   WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D" TITANIA_TEST_MONITORS="1920x1080@144:100,1920x1080@60:100,1280x720@60:100" ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --mode hdr-edid &&
   WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_DRM_ROOT="$D" TITANIA_HDR=1 ../titania test_p5a_wayland_hdr_vrr_dpi_1440.exe --mode hdr-env &&
@@ -3530,6 +3533,7 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
 
   echo "TEST_P7P_PACKAGING_PREFIX_1440 OK"
 '
+run "test_p7f_san_fixes_1440 (Phase 7.2 Sanitizer Sweep: SWAR strlen/strnlen ASan/TSan & cross-thread user32 paint-flag TSan race regression)" "TEST_P7F_SAN_FIXES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f_san_fixes_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

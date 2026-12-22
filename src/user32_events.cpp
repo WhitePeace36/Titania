@@ -770,28 +770,32 @@ void tt_user32::handle_internal(MSG *m)
             if (w->visible && w->wl) sync_backend(w);
             return;
         }
-        RECT old_r = w->rect, old_c = w->client;
-        w->rect = w->normal_rect;
+        RECT old_r = tt_rect_load(&w->rect), old_c = tt_rect_load(&w->client);
+        tt_rect_store(&w->rect, w->normal_rect);
         update_client(w, true, true, &old_r, &old_c, nullptr);
         if (w->visible && w->wl) sync_backend(w);
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-        w->needs_ncpaint = true;
+        pthread_mutex_lock(&upd_lock);
+        __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&upd_lock);
         mark_needs_paint(w);
         return;
     }
     RECT sr = surface_of(w);   /* the configured size is the surface's: client area, menu bar and scroll bars */
     if (w->fullscreen && fs) { RECT mr = monitor_rect(w->fs_monitor); cw = mr.right - mr.left; ch = mr.bottom - mr.top; }
     if (cw > 0 && ch > 0 && (cw != sr.right - sr.left || ch != sr.bottom - sr.top)) {
-        RECT old_r = w->rect, old_c = w->client;
-        bool old_custom = w->custom_frame;
+        RECT old_r = tt_rect_load(&w->rect), old_c = tt_rect_load(&w->client);
+        bool old_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
         auto apply_cfg_rect = [&]() {
             RECT ins; frame_insets(w, &ins);
-            if (fs || w->fullscreen || w->custom_frame) memset(&ins, 0, sizeof ins);
-            if (fs) { RECT mr = monitor_rect(w->fs_monitor); w->rect.left = mr.left; w->rect.top = mr.top; }
-            w->rect.right = w->rect.left + cw + ins.left + ins.right;
-            w->rect.bottom = w->rect.top + ch + ins.top + ins.bottom;
-            if (!fs && !mx && !w->fullscreen) { w->normal_rect = w->rect; w->has_normal_rect = true; }
+            if (fs || w->fullscreen || __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE)) memset(&ins, 0, sizeof ins);
+            RECT nr = tt_rect_load(&w->rect);
+            if (fs) { RECT mr = monitor_rect(w->fs_monitor); nr.left = mr.left; nr.top = mr.top; }
+            nr.right = nr.left + cw + ins.left + ins.right;
+            nr.bottom = nr.top + ch + ins.top + ins.bottom;
+            tt_rect_store(&w->rect, nr);
+            if (!fs && !mx && !w->fullscreen) { w->normal_rect = nr; w->has_normal_rect = true; }
         };
         apply_cfg_rect();
         update_client(w, true, true, &old_r, &old_c, nullptr);
@@ -808,7 +812,9 @@ void tt_user32::handle_internal(MSG *m)
         }
         send_size_move(w);
         window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-        w->needs_ncpaint = true;
+        pthread_mutex_lock(&upd_lock);
+        __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+        pthread_mutex_unlock(&upd_lock);
         mark_needs_paint(w);
     } else if (max_changed && !w->minimized) {
         send_size_move(w);
@@ -882,9 +888,10 @@ void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int heigh
     (void)width; (void)height;
     RECT s = surface_of(w);
     int nx = x - s.left, ny = y - s.top;
-    if (nx == w->rect.left && ny == w->rect.top) return;
-    int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top;
-    w->rect = (RECT){ nx, ny, nx + ww, ny + hh };
+    RECT wr = tt_rect_load(&w->rect);
+    if (nx == wr.left && ny == wr.top) return;
+    int ww = wr.right - wr.left, hh = wr.bottom - wr.top;
+    tt_rect_store(&w->rect, (RECT){ nx, ny, nx + ww, ny + hh });
     __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
 }
 /* dismissed (a click outside a menu): the window's thread cancels its mode */

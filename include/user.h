@@ -129,9 +129,25 @@ static inline bool tt_is_child(const tt_window *w)
 {
     return tt_is_child_style(w->style) || ((w->style & 0x40000000u /* WS_CHILD */) && w->parent);
 }
+static inline RECT tt_rect_load(const RECT *r)
+{
+    return RECT{
+        __atomic_load_n(&r->left, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->top, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->right, __ATOMIC_RELAXED),
+        __atomic_load_n(&r->bottom, __ATOMIC_RELAXED),
+    };
+}
+static inline void tt_rect_store(RECT *dst, const RECT &v)
+{
+    __atomic_store_n(&dst->left, v.left, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->top, v.top, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->right, v.right, __ATOMIC_RELAXED);
+    __atomic_store_n(&dst->bottom, v.bottom, __ATOMIC_RELAXED);
+}
 static inline bool tt_window_wants_ssd(const tt_window *w)
 {
-    return w && !w->fullscreen && !w->custom_frame && !tt_is_child(w) && (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
+    return w && !w->fullscreen && !__atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE) && !tt_is_child(w) && (w->style & 0x00C00000u /* WS_CAPTION */) == 0x00C00000u;
 }
 static inline bool tt_can_activate_window(const tt_window *w)
 {
@@ -143,6 +159,8 @@ static inline bool tt_can_activate_window(const tt_window *w)
 }
 
 /* painting (user32.cpp, for gdi32's BeginPaint and window DCs) */
+bool tt_window_take_ncpaint(tt_window *w);   /* BeginPaint: atomically claim pending WM_NCPAINT under upd_lock */
+void tt_window_clear_erase(tt_window *w);    /* PrintWindow: clear erase_pending under upd_lock */
 bool tt_window_take_update(tt_window *w, pixman_region32_t *client_rgn, bool *erase, bool *full_out = nullptr);   /* BeginPaint: the update region, now validated */
 void tt_window_copy_update(tt_window *w, pixman_region32_t *client_rgn);   /* GetDCEx(DCX_INTERSECTUPDATE): a copy, taken under the update lock */
 void tt_window_visible_region(tt_window *w, bool whole, bool clip_children, bool clip_siblings, pixman_region32_t *out);   /* surface pixels */

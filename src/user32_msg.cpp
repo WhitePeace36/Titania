@@ -777,7 +777,7 @@ paint:
         __atomic_load_n(&q->paint_hint, __ATOMIC_ACQUIRE) && __atomic_exchange_n(&q->paint_hint, 0, __ATOMIC_ACQ_REL)) {
         if (filter) {
             tt_window *fw = tt_window_get(filter);
-            if (fw && !__atomic_load_n(&fw->destroyed, __ATOMIC_ACQUIRE) && fw->needs_paint &&
+            if (fw && !__atomic_load_n(&fw->destroyed, __ATOMIC_ACQUIRE) && __atomic_load_n(&fw->needs_paint, __ATOMIC_ACQUIRE) &&
                 !fw->dispatching_paint && fw->visible && fw->thread == q->owner && shown_on_screen(fw) &&
                 !ancestor_needs_paint(fw)) {
                 *out = (MSG){ fw->hwnd, WM_PAINT, 0, 0, msg_time(), cursor_pos_get() };
@@ -792,7 +792,7 @@ paint:
             size_t n = pd->list.size();
             for (auto it = pd->list.begin(); n-- > 0 && it != pd->list.end(); ) {
                 tt_window *w = *it;
-                if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !w->needs_paint || w->thread != q->owner) {
+                if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) || w->thread != q->owner) {
                     pd->idx.erase(w);
                     it = pd->list.erase(it);
                     continue;
@@ -806,7 +806,7 @@ paint:
                 if (!hwnd_matches(filter, w->hwnd)) { ++it; continue; }
                 bool blocked_by_anc = false;
                 for (tt_window *p = w; (tt_is_child(p)) && (p = tt_window_get(p->parent)); ) {
-                    if (p->needs_paint) {
+                    if (__atomic_load_n(&p->needs_paint, __ATOMIC_ACQUIRE)) {
                         if (p->thread == q->owner && !p->dispatching_paint && hwnd_matches(filter, p->hwnd)) w = p;
                         else { blocked_by_anc = true; break; }
                     }
@@ -896,7 +896,7 @@ static bool paint_pending_locked(struct tt_msgq *q)
     if (!pd || pd->list.empty()) return false;
     for (auto it = pd->list.begin(); it != pd->list.end(); ) {
         tt_window *w = *it;
-        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !w->needs_paint || w->thread != q->owner) {
+        if (__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) || !__atomic_load_n(&w->needs_paint, __ATOMIC_ACQUIRE) || w->thread != q->owner) {
             pd->idx.erase(w);
             it = pd->list.erase(it);
             continue;
@@ -1709,7 +1709,7 @@ static WINAPI __attribute__((noinline, cold)) LRESULT dispatch_xlate_slow(tt_win
 static WINAPI __attribute__((noinline, cold)) void dispatch_paint_validate_slow(HWND hwnd)
 {
     tt_window *w = tt_window_get(hwnd);
-    if (w && (w->needs_ncpaint || w->erase_pending)) erase_now(hwnd);   /* no BeginPaint: send pending NC/erase, keep client invalid */
+    if (w && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) erase_now(hwnd);   /* no BeginPaint: send pending NC/erase, keep client invalid */
 }
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
@@ -1761,7 +1761,7 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
         w->dispatching_paint++;
         r = p(w->hwnd, msg, wp, lp);
         if (tt_window *w2 = tt_window_get(hwnd); w2 && w2->dispatching_paint) {
-            if (--w2->dispatching_paint == 0 && w2->needs_paint && w2->thread) {
+            if (--w2->dispatching_paint == 0 && __atomic_load_n(&w2->needs_paint, __ATOMIC_ACQUIRE) && w2->thread) {
                 if (struct tt_msgq *q = __atomic_load_n(&w2->thread->msgq, __ATOMIC_ACQUIRE); q && q != &dead_queue)
                     __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
             }

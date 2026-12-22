@@ -1292,7 +1292,8 @@ static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
         return FALSE;
     }
     bool any = pixman_region32_not_empty(&u);
-    bool nc_or_int = w && !w->destroyed && (w->ncpaint_dirty || w->internal_paint);
+    bool nc_or_int = w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) &&
+                     (__atomic_load_n(&w->ncpaint_dirty, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->internal_paint, __ATOMIC_ACQUIRE));
     if (r) { pixman_box32_t *e = pixman_region32_extents(&u); *r = any ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}; }
     pixman_region32_fini(&u);
     return (any || nc_or_int) ? TRUE : FALSE;

@@ -244,7 +244,8 @@ static WINAPI __attribute__((noinline, cold)) void add_foreign_parent_origin(con
 }
 static inline void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
 {
-    LONG ox = w->rect.left + w->client.left, oy = w->rect.top + w->client.top;
+    RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
+    LONG ox = wr.left + wc.left, oy = wr.top + wc.top;
     const tt_window *last = w;
     for (int d = 0; d < 64; d++) {
         if (!last->parent) break;
@@ -253,7 +254,8 @@ static inline void client_origin_fast(const tt_window *w, LONG *x, LONG *y)
             if (__builtin_expect(tt_is_child(last), 0)) add_foreign_parent_origin(last, &ox, &oy);
             break;
         }
-        ox += p->rect.left + p->client.left; oy += p->rect.top + p->client.top;
+        RECT pr = tt_rect_load(&p->rect), pc = tt_rect_load(&p->client);
+        ox += pr.left + pc.left; oy += pr.top + pc.top;
         last = p;
     }
     *x = ox; *y = oy;
@@ -267,7 +269,7 @@ static WINAPI TT_NOSP BOOL tt_GetWindowRect(HWND h, RECT *r)
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(!w, 0)) return get_window_rect_cold(h, r);
     if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
-    RECT rc = w->rect;
+    RECT rc = tt_rect_load(&w->rect);
     if (w->parent) {
         if (tt_window *p = tt_window_get(w->parent)) {
             LONG x, y; client_origin_fast(p, &x, &y);
@@ -304,7 +306,8 @@ static WINAPI TT_NOSP BOOL tt_GetClientRect(HWND h, RECT *r)
     if (__builtin_expect(!geom_rect_out(r), 0)) return FALSE;
     if (__builtin_expect(__atomic_load_n(&tt_richedit_dirty_scroll_count, __ATOMIC_ACQUIRE) != 0, 0))
         tt_richedit_flush_scroll_if_dirty(h);
-    RECT rc = { 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
+    RECT wc = tt_rect_load(&w->client);
+    RECT rc = { 0, 0, wc.right - wc.left, wc.bottom - wc.top };
     if (__builtin_expect((w->dpi_ctx & 0x1ff0fu) != (current_dpi_ctx_fast() & 0x1ff0fu), 0))
         window_dpi_scale_rect_cold(w, &rc, FALSE);
     *r = rc;
@@ -341,7 +344,10 @@ static WINAPI TT_NOSP BOOL tt_ClientToScreen(HWND h, POINT *p)
     if (__builtin_expect(!w, 0)) return client_to_screen_cold(h, p);
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
     LONG x, y; client_origin_fast(w, &x, &y);
-    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
+        RECT wc = tt_rect_load(&w->client);
+        p->x = x + (wc.right - wc.left) - p->x;
+    }
     else p->x += x;
     p->y += y;
     return TRUE;
@@ -383,7 +389,10 @@ static WINAPI TT_NOSP BOOL tt_ScreenToClient(HWND h, POINT *p)
     if (__builtin_expect(!w, 0)) return screen_to_client_cold(h, p);
     if (__builtin_expect(!geom_pt_out(p), 0)) return FALSE;
     LONG x, y; client_origin_fast(w, &x, &y);
-    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
+    if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) {
+        RECT wc = tt_rect_load(&w->client);
+        p->x = x + (wc.right - wc.left) - p->x;
+    }
     else p->x -= x;
     p->y -= y;
     return TRUE;
@@ -472,6 +481,15 @@ static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, 
 static void update_now(tt_window *w, UINT f, int depth = 0);
 static void placement_note_max_pos(HWND h, const RECT &wr, const RECT &mr);
 static bool foreground(tt_window *w, bool flash);
+static void set_paint_flags(tt_window *w, bool nc, bool ncd, bool erase, bool notify = false)
+{
+    pthread_mutex_lock(&upd_lock);
+    if (nc) __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
+    if (ncd) __atomic_store_n(&w->ncpaint_dirty, true, __ATOMIC_RELEASE);
+    if (erase) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
+    if (notify) upd_changed(w);
+    pthread_mutex_unlock(&upd_lock);
+}
 static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags, bool force_move, bool check_unlinked,
                                 bool skip_changing, bool pre_z_done, bool pre_z_changed, UINT pre_orig_flags)
 {
@@ -599,25 +617,28 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         flags |= tt_is_child(w) ? SWP_NOSIZE : (SWP_NOSIZE | SWP_NOMOVE);   /* minimized top-levels stay at (-32000,-32000) */
     tt_window *rtl_pw = (tt_is_child(w) && w->parent) ? tt_window_get(w->parent) : nullptr;
     bool parent_rtl = rtl_pw && (rtl_pw->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
+    RECT nr = tt_rect_load(&w->rect);
     if (parent_rtl) {
-        int new_w = (flags & SWP_NOSIZE) ? (w->rect.right - w->rect.left) : (cx < 0 ? 0 : cx);
-        int new_h = (flags & SWP_NOSIZE) ? (w->rect.bottom - w->rect.top) : (cy < 0 ? 0 : cy);
-        int pcw = rtl_pw->client.right - rtl_pw->client.left;
+        int new_w = (flags & SWP_NOSIZE) ? (nr.right - nr.left) : (cx < 0 ? 0 : cx);
+        int new_h = (flags & SWP_NOSIZE) ? (nr.bottom - nr.top) : (cy < 0 ? 0 : cy);
+        RECT prc = tt_rect_load(&rtl_pw->client);
+        int pcw = prc.right - prc.left;
         if (!(flags & SWP_NOMOVE)) {
             int px = pcw - x - new_w;
-            w->rect = (RECT){ px, y, px + new_w, y + new_h };
+            nr = (RECT){ px, y, px + new_w, y + new_h };
         } else if (!(flags & SWP_NOSIZE)) {
-            w->rect.left = w->rect.right - new_w;
-            w->rect.bottom = w->rect.top + new_h;
+            nr.left = nr.right - new_w;
+            nr.bottom = nr.top + new_h;
         }
     } else {
-        if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
-        if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
+        if (!(flags & SWP_NOMOVE)) { int ww = nr.right - nr.left, hh = nr.bottom - nr.top; nr = (RECT){ x, y, x + ww, y + hh }; }
+        if (!(flags & SWP_NOSIZE)) { nr.right = nr.left + (cx < 0 ? 0 : cx); nr.bottom = nr.top + (cy < 0 ? 0 : cy); }
     }
+    tt_rect_store(&w->rect, nr);
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
-    bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
-    RECT old_client = w->client;
-    bool old_custom = w->custom_frame;
+    bool resized = old.right - old.left != nr.right - nr.left || old.bottom - old.top != nr.bottom - nr.top;
+    RECT old_client = tt_rect_load(&w->client);
+    bool old_custom = __atomic_load_n(&w->custom_frame, __ATOMIC_ACQUIRE);
     /* SetWindowLong already recomputed the client (frame_dirty): the program has not seen that size in a WM_SIZE yet */
     const bool client_pending = w->frame_dirty;
     if (resized || (flags & SWP_FRAMECHANGED) || w->frame_dirty) {
@@ -632,8 +653,10 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
             pthread_mutex_lock(&win_lock);
             for (tt_window *c = w->first_child; c; c = c->next_sib) {
                 if (!c->destroyed && tt_is_child(c) && c->parent == h) {
-                    c->rect.left += dw;
-                    c->rect.right += dw;
+                    RECT cr = tt_rect_load(&c->rect);
+                    cr.left += dw;
+                    cr.right += dw;
+                    tt_rect_store(&c->rect, cr);
                 }
             }
             pthread_mutex_unlock(&win_lock);
@@ -729,23 +752,21 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
                 erased_now = true;
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             } else if ((flags & SWP_FRAMECHANGED) && !resized && was_visible && shown_on_screen(w)) {
-                w->needs_ncpaint = true;
                 if (tt_is_child(w)) {
+                    set_paint_flags(w, true, false, false);
                     if (tt_window *pw = tt_window_get(w->parent); pw && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
                         redraw_parent_area(w, w->rect);
                         update_now(pw, RDW_ERASENOW_ | RDW_NOCHILDREN_);
                     }
                 } else {
-                    w->ncpaint_dirty = true;
+                    set_paint_flags(w, true, true, false);
                     update_now(w, RDW_ERASENOW_);
                     erased_now = true;
                 }
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
             } else if ((flags & (0x8000u /* SWP_STATECHANGED */ | 0x0100u /* SWP_NOCOPYBITS */)) == (0x8000u | 0x0100u) &&
                        !w->minimized && !tt_is_child(w) && was_visible && shown_on_screen(w)) {
-                w->needs_ncpaint = true;
-                w->ncpaint_dirty = true;
-                w->erase_pending = true;
+                set_paint_flags(w, true, true, true);
                 erase_now(h);
                 erased_now = true;
                 if (!tt_window_get(h) || w->destroyed) return TRUE;
@@ -833,15 +854,11 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     }
     if (frame_changed || (flags & SWP_SHOWWINDOW)) w->lw_flags &= (uint8_t)~0x80u;
     if (resized || memcmp(&old_client, &w->client, sizeof old_client)) {   /* the frame is drawn again */
-        if (!erased_now) w->needs_ncpaint = true;
+        if (!erased_now) set_paint_flags(w, true, false, false);
         if (!(flags & SWP_NOREDRAW) && !((w->exstyle & 0x80000u /* WS_EX_LAYERED */) && w->lw_state == 2))
             invalidate_resize_update(w, old_cw, old_ch, erased_now, full_redraw);
     } else if (frame_changed && !(flags & SWP_NOREDRAW) && (flags & 0x2000 /* SWP_DEFERERASE */)) {
-        w->needs_ncpaint = true;
-        w->ncpaint_dirty = true;
-        pthread_mutex_lock(&upd_lock);
-        upd_changed(w);
-        pthread_mutex_unlock(&upd_lock);
+        set_paint_flags(w, true, true, false, true);
     }
     embed_sync(w);
     tt_xembed_relayout();   /* children of other processes embedded under it move along */
@@ -1026,9 +1043,7 @@ void tt_set_window_pos_rgn(HWND h, bool redraw)
     if (!(w = tt_window_get(h)) || w->destroyed) return;
     UINT wp_flags = wp.flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
     if (w->visible && redraw && !(wp.flags & (0x2000u | SWP_NOREDRAW)) && shown_on_screen(w)) {
-        w->needs_ncpaint = true;
-        w->ncpaint_dirty = true;
-        w->erase_pending = true;
+        set_paint_flags(w, true, true, true);
         erase_now(h);
         if (!(w = tt_window_get(h)) || w->destroyed) return;
     }
@@ -1042,7 +1057,7 @@ void tt_window_redraw_frame(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return;
-    w->needs_ncpaint = true;
+    set_paint_flags(w, true, false, false);
     mark_needs_paint(w);
     if (w->thread) tt_thread_wake(w->thread);
 }
@@ -1050,7 +1065,8 @@ void tt_window_surface_rect(tt_window *top, RECT *r)
 {
     RECT s = surface_of(top);
     LONG x, y; client_origin(top, &x, &y);
-    x -= top->client.left; y -= top->client.top;   /* the window's origin */
+    RECT tc = tt_rect_load(&top->client);
+    x -= tc.left; y -= tc.top;   /* the window's origin */
     *r = (RECT){ x + s.left, y + s.top, x + s.right, y + s.bottom };
 }
 void tt_window_client_origin(tt_window *w, LONG *x, LONG *y) { client_origin(w, x, y); }
@@ -2178,21 +2194,22 @@ static void update_now(tt_window *w, UINT f, int depth)
     HWND hwnd = w->hwnd;
     if (f & RDW_UPDATENOW_) {
         bool nc_only = false;
-        if (w->ncpaint_dirty && !w->internal_paint) {
-            pthread_mutex_lock(&upd_lock);
-            nc_only = w->ncpaint_dirty && !w->internal_paint && !upd_has_client_dirty(w);
-            pthread_mutex_unlock(&upd_lock);
-        }
-        if (nc_only) {
-            w->needs_ncpaint = false;
-            w->ncpaint_dirty = false;
-            pthread_mutex_lock(&upd_lock);
+        bool need_paint = false;
+        pthread_mutex_lock(&upd_lock);
+        if (w->ncpaint_dirty && !w->internal_paint && !upd_has_client_dirty(w)) {
+            nc_only = true;
+            __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
             upd_changed(w);
-            pthread_mutex_unlock(&upd_lock);
+        } else {
+            need_paint = w->needs_paint;
+        }
+        pthread_mutex_unlock(&upd_lock);
+        if (nc_only) {
             send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
             w = tt_window_get(hwnd);
             if (!w) return;
-        } else if (w->needs_paint) {
+        } else if (need_paint) {
             /* RDW_UPDATENOW on a child whose parent lacks WS_CLIPCHILDREN validates the child's rect in parent. */
             if (depth == 0 && tt_is_child(w) && w->parent) {
                 if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !(pw->style & 0x02000000u /* WS_CLIPCHILDREN */)) {
@@ -2209,7 +2226,7 @@ static void update_now(tt_window *w, UINT f, int depth)
             send_notify(hwnd, WM_PAINT, 0, 0);
             w = tt_window_get(hwnd);
             if (!w || w->destroyed) return;
-            if (paint_seq == seq && (w->needs_ncpaint || w->erase_pending)) {
+            if (paint_seq == seq && (__atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE))) {
                 erase_now(hwnd);
                 w = tt_window_get(hwnd);
                 if (!w || w->destroyed) return;
@@ -2217,28 +2234,40 @@ static void update_now(tt_window *w, UINT f, int depth)
         }
     } else if (f & RDW_ERASENOW_) {
         if (depth == 0 && !(f & RDW_NOCHILDREN_) && ancestor_needs_paint(w)) return;
+        bool do_nc = false;
+        pthread_mutex_lock(&upd_lock);
         if (w->needs_ncpaint && (w->ncpaint_dirty || w->needs_paint)) {
             bool was_ncd = w->ncpaint_dirty;
             bool was_erase = w->erase_pending;
-            w->needs_ncpaint = false;
-            w->ncpaint_dirty = false;
+            __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+            __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
             if (was_ncd) {
-                pthread_mutex_lock(&upd_lock);
                 upd_changed(w);
-                if (was_erase) w->erase_pending = true;
-                pthread_mutex_unlock(&upd_lock);
+                if (was_erase) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
             }
+            do_nc = true;
+        }
+        pthread_mutex_unlock(&upd_lock);
+        if (do_nc) {
             send_notify(hwnd, 0x0085 /* WM_NCPAINT */, 1, 0);
             w = tt_window_get(hwnd);
             if (!w) return;
         }
-        if (w->erase_pending && w->thread == tt_ensure_thread()) {
+        bool do_erase = false;
+        if (w->thread == tt_ensure_thread()) {
+            pthread_mutex_lock(&upd_lock);
+            if (w->erase_pending) {
+                __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+                do_erase = true;
+            }
+            pthread_mutex_unlock(&upd_lock);
+        }
+        if (do_erase) {
             typedef HDC (WINAPI *gdcex_t)(HWND, HANDLE, DWORD); typedef int (WINAPI *rdc_t)(HWND, HDC);
             static gdcex_t gdcex = (gdcex_t)tt_builtin_lookup("user32", "GetDCEx"); static rdc_t rdc = (rdc_t)tt_builtin_lookup("user32", "ReleaseDC");
-            w->erase_pending = false;
             if (HDC dc = gdcex(hwnd, nullptr, 0x10000 /* DCX_USESTYLE */ | 0x200 /* DCX_INTERSECTUPDATE */)) {
                 if (send_message(hwnd, WM_ERASEBKGND, (WPARAM)dc, 0) == 0) {
-                    if (tt_window *w2 = tt_window_get(hwnd)) w2->erase_pending = true;
+                    if (tt_window *w2 = tt_window_get(hwnd)) set_paint_flags(w2, false, false, true);
                 }
                 rdc(hwnd, dc);
             }
@@ -2255,7 +2284,8 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 {
     tt_window *w = tt_window_get(h);
     if (!w) return false;
-    if (erase && (w->erase_pending || w->needs_ncpaint)) update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
+    if (erase && (__atomic_load_n(&w->erase_pending, __ATOMIC_ACQUIRE) || __atomic_load_n(&w->needs_ncpaint, __ATOMIC_ACQUIRE)))
+        update_now(w, RDW_ERASENOW_ | RDW_NOCHILDREN_);
     pthread_mutex_lock(&upd_lock);
     if (w->update) {
         pixman_region32_t cl;
@@ -2719,7 +2749,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED);
         constexpr DWORD k_nc_style_bits = WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_HSCROLL | WS_VSCROLL | 0x00080000u /* WS_SYSMENU */;
         if ((changed & k_nc_style_bits) || (!tt_is_child(w) && (changed & 0x00030000u /* WS_MINIMIZEBOX | WS_MAXIMIZEBOX */)))
-            w->needs_ncpaint = true;
+            set_paint_flags(w, true, false, false);
         if (w->no_redraw) {
             if (w->style & WS_VISIBLE) {
                 w->no_redraw = false;
@@ -2808,7 +2838,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
                 if (w->visible && w->wl) sync_backend(w);
                 else if (w->wl && w->custom_frame != old_custom) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
             } else {
-                w->needs_ncpaint = true;
+                set_paint_flags(w, true, false, false);
             }
             w = tt_window_get(h);
             if (!w) return old;

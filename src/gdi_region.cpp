@@ -636,8 +636,9 @@ static tt_window *toplevel_of(tt_window *w)
 }
 static void client_size(tt_window *w, int *cw, int *ch)
 {
-    *cw = std::max<LONG>(0, w->client.right - w->client.left);
-    *ch = std::max<LONG>(0, w->client.bottom - w->client.top);
+    RECT c = tt_rect_load(&w->client);
+    *cw = std::max<LONG>(0, c.right - c.left);
+    *ch = std::max<LONG>(0, c.bottom - c.top);
 }
 gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
 {
@@ -1085,8 +1086,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static sm_t sm = (sm_t)tt_builtin_lookup("user32", "SendMessageW");
-    if (w->needs_ncpaint) {
-        w->needs_ncpaint = false; w->ncpaint_dirty = false;
+    if (tt_window_take_ncpaint(w)) {
         sm(h, 0x0085 /* WM_NCPAINT */, 1, 0);
         w = tt_window_get(h);
         if (!w || w->destroyed) return nullptr;

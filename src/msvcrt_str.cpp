@@ -9,7 +9,8 @@
 
 /* ------------------------------------------------------------------ narrow strings */
 
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strlen(const char *s)
+/* no_sanitize_address/thread: the aligned 8-byte SWAR loads read past the terminator on purpose (make asan/tsan) */
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"), no_sanitize_address, no_sanitize_thread)) size_t tt_strlen(const char *s)
 {
     const char *p = s;
 #ifdef __x86_64__
@@ -27,7 +28,7 @@ static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribut
     return (size_t)(p - s);
 #endif
 }
-static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"))) size_t tt_strnlen(const char *s, size_t n)
+static CDECL __attribute__((no_stack_protector, optimize("no-tree-loop-distribute-patterns"), no_sanitize_address, no_sanitize_thread)) size_t tt_strnlen(const char *s, size_t n)
 {
     const char *p = s;
     size_t rem = n;

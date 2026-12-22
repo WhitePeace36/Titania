@@ -910,8 +910,8 @@ bool tt_user32::is_descendant(const tt_window *c, HWND root)
  * clips to the region, so the erase and the paint only touch what was invalidated. */
 pthread_mutex_t tt_user32::upd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 __attribute__((constructor)) static void upd_lock_region(void) { tt_mutex_region(&tt_user32::upd_lock); }
-int tt_user32::client_w(const tt_window *w) { return w->client.right - w->client.left; }
-int tt_user32::client_h(const tt_window *w) { return w->client.bottom - w->client.top; }
+int tt_user32::client_w(const tt_window *w) { RECT c = tt_rect_load(&w->client); return c.right - c.left; }
+int tt_user32::client_h(const tt_window *w) { RECT c = tt_rect_load(&w->client); return c.bottom - c.top; }
 static RECT visible_client_bounds(const tt_window *w)
 {
     if (client_w(w) <= 0 || client_h(w) <= 0) return (RECT){ 0, 0, 0, 0 };
@@ -920,13 +920,15 @@ static RECT visible_client_bounds(const tt_window *w)
     for (int d = 0; d < 64 && tt_is_child(base) && base->parent && base->cls && (base->cls->style & 0x80 /* CS_PARENTDC */); d++) {
         const tt_window *p = tt_window_get(base->parent);
         if (!p || p->destroyed) break;
-        shift_x += base->rect.left + base->client.left;
-        shift_y += base->rect.top + base->client.top;
+        RECT br = tt_rect_load(&base->rect), bc = tt_rect_load(&base->client);
+        shift_x += br.left + bc.left;
+        shift_y += br.top + bc.top;
         base = p;
     }
     RECT vis = { -shift_x, -shift_y, client_w(base) - shift_x, client_h(base) - shift_y };
     if (vis.right <= vis.left || vis.bottom <= vis.top) return (RECT){ 0, 0, 0, 0 };
-    LONG ox = base->rect.left + base->client.left + shift_x, oy = base->rect.top + base->client.top + shift_y;
+    RECT br0 = tt_rect_load(&base->rect), bc0 = tt_rect_load(&base->client);
+    LONG ox = br0.left + bc0.left + shift_x, oy = br0.top + bc0.top + shift_y;
     const tt_window *cur = base;
     for (int d = 0; d < 64 && tt_is_child(cur) && cur->parent; d++) {
         const tt_window *p = tt_window_get(cur->parent);
@@ -937,8 +939,9 @@ static RECT visible_client_bounds(const tt_window *w)
         if (pr < vis.right) vis.right = pr;
         if (pb < vis.bottom) vis.bottom = pb;
         if (vis.right <= vis.left || vis.bottom <= vis.top) return (RECT){ 0, 0, 0, 0 };
-        ox += p->rect.left + p->client.left;
-        oy += p->rect.top + p->client.top;
+        RECT pr0 = tt_rect_load(&p->rect), pc0 = tt_rect_load(&p->client);
+        ox += pr0.left + pc0.left;
+        oy += pr0.top + pc0.top;
         cur = p;
     }
     return vis;
@@ -960,7 +963,7 @@ bool tt_user32::ancestor_needs_paint(const tt_window *w)
     for (const tt_window *p = w; tt_is_child(p) && p->parent; ) {
         p = tt_window_get(p->parent);
         if (!p) break;
-        if (p->needs_paint) return true;
+        if (__atomic_load_n(&p->needs_paint, __ATOMIC_ACQUIRE)) return true;
     }
     return false;
 }
@@ -969,8 +972,8 @@ void tt_user32::upd_changed(tt_window *w)
 {
     bool need = upd_has_client_dirty(w) || w->internal_paint || w->ncpaint_dirty;
     bool was = w->needs_paint;
-    w->needs_paint = need;
-    if (!need) w->erase_pending = false;
+    __atomic_store_n(&w->needs_paint, need, __ATOMIC_RELEASE);
+    if (!need) __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
     if (w->thread) {
         if (need) {
             queue_ref ref(w->thread);
@@ -1000,10 +1003,11 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
     auto clip_erase_region = [&](pixman_region32_t *reg) {
         if (!(w->style & 0x02000000u /* WS_CLIPCHILDREN */)) return;
         for (tt_window *k : visible_children(w)) {
-            int kw = k->rect.right - k->rect.left, kh = k->rect.bottom - k->rect.top;
+            RECT krc = tt_rect_load(&k->rect);
+            int kw = krc.right - krc.left, kh = krc.bottom - krc.top;
             if (kw <= 0 || kh <= 0) continue;
             pixman_region32_t kr;
-            pixman_region32_init_rect(&kr, k->rect.left, k->rect.top, (unsigned)kw, (unsigned)kh);
+            pixman_region32_init_rect(&kr, krc.left, krc.top, (unsigned)kw, (unsigned)kh);
             pixman_region32_subtract(reg, reg, &kr);
             pixman_region32_fini(&kr);
         }
@@ -1015,7 +1019,7 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
                 pixman_region32_union(w->update, w->update, &c);
                 if (erase) {
                     clip_erase_region(&c);
-                    if (pixman_region32_not_empty(&c)) w->erase_pending = true;
+                    if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
                 }
             }
         } else {
@@ -1023,7 +1027,7 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
             if (erase && pixman_region32_not_empty(&c)) {
                 pixman_region32_intersect(&c, &c, (pixman_region32_t *)r);
                 clip_erase_region(&c);
-                if (pixman_region32_not_empty(&c)) w->erase_pending = true;
+                if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
             }
         }
     } else {
@@ -1032,7 +1036,7 @@ static void upd_add(tt_window *w, const pixman_region32_t *r, bool erase)
             pixman_region32_union(w->update, w->update, &c);
             if (erase) {
                 clip_erase_region(&c);
-                if (pixman_region32_not_empty(&c)) w->erase_pending = true;
+                if (pixman_region32_not_empty(&c)) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
             }
         }
     }
@@ -1065,34 +1069,35 @@ std::vector<tt_window *> tt_user32::visible_children(tt_window *w)
 static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int depth = 0)
 {
     if (!w || depth > 64) return;
-    int ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
+    RECT wr = tt_rect_load(&w->rect), wc = tt_rect_load(&w->client);
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     /* the window rectangle in client coordinates: does rgn touch the frame? */
     pixman_region32_t win, cl;
-    pixman_region32_init_rect(&win, -w->client.left, -w->client.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
-    pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, client_w(w)), (unsigned)std::max(0, client_h(w)));
+    pixman_region32_init_rect(&win, -wc.left, -wc.top, (unsigned)std::max(0, ww), (unsigned)std::max(0, wh));
+    pixman_region32_init_rect(&cl, 0, 0, (unsigned)std::max(0, wc.right - wc.left), (unsigned)std::max(0, wc.bottom - wc.top));
     if (rgn) pixman_region32_intersect(&win, &win, (pixman_region32_t *)rgn);
     if (f & RDW_INVALIDATE_) {
-        if (f & RDW_FRAME_) w->needs_ncpaint = true;
+        if (f & RDW_FRAME_) __atomic_store_n(&w->needs_ncpaint, true, __ATOMIC_RELEASE);
         if (f & RDW_INTERNALPAINT_) {
-            w->internal_paint = true;
-            if (f & RDW_ERASE_) w->erase_pending = true;
+            __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
+            if (f & RDW_ERASE_) __atomic_store_n(&w->erase_pending, true, __ATOMIC_RELEASE);
         }
         upd_add(w, rgn, f & RDW_ERASE_);
         if ((f & RDW_FRAME_) && !upd_has_client_dirty(w) && !w->internal_paint &&
             ww > 0 && wh > 0 &&
             (!rgn || pixman_region32_not_empty(&win))) {
-            w->ncpaint_dirty = true;
+            __atomic_store_n(&w->ncpaint_dirty, true, __ATOMIC_RELEASE);
             upd_changed(w);
         }
     } else if (f & RDW_VALIDATE_) {
-        if (f & RDW_NOFRAME_) { w->needs_ncpaint = false; w->ncpaint_dirty = false; }
-        if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
-        if (f & RDW_NOERASE_) w->erase_pending = false;
+        if (f & RDW_NOFRAME_) { __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE); __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); }
+        if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
+        if (f & RDW_NOERASE_) __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
         upd_sub(w, rgn);
-        if (!upd_has_client_dirty(w)) { if (!rgn) w->ncpaint_dirty = false; upd_changed(w); }
+        if (!upd_has_client_dirty(w)) { if (!rgn) __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE); upd_changed(w); }
     } else {
-        if (f & RDW_INTERNALPAINT_) w->internal_paint = true;
-        if (f & RDW_NOINTERNALPAINT_) w->internal_paint = false;
+        if (f & RDW_INTERNALPAINT_) __atomic_store_n(&w->internal_paint, true, __ATOMIC_RELEASE);
+        if (f & RDW_NOINTERNALPAINT_) __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
         upd_changed(w);
     }
     bool children = (f & RDW_ALLCHILDREN_) || (!(f & RDW_NOCHILDREN_) && !(w->style & 0x02000000 /* WS_CLIPCHILDREN */));
@@ -1101,12 +1106,13 @@ static void redraw_rgn(tt_window *w, const pixman_region32_t *rgn, UINT f, int d
             /* the part of rgn over the child, in the child's client coordinates; the parent paints over
              * the child's frame too, so a child whose frame it touches draws its frame again */
             bool is_pdc = c->cls && (c->cls->style & 0x80 /* CS_PARENTDC */);
+            RECT crc = tt_rect_load(&c->rect), ccl = tt_rect_load(&c->client);
             pixman_region32_t k;
-            pixman_region32_init_rect(&k, c->rect.left, c->rect.top, (unsigned)std::max(0L, (long)(c->rect.right - c->rect.left)), (unsigned)std::max(0L, (long)(c->rect.bottom - c->rect.top)));
+            pixman_region32_init_rect(&k, crc.left, crc.top, (unsigned)std::max(0L, (long)(crc.right - crc.left)), (unsigned)std::max(0L, (long)(crc.bottom - crc.top)));
             pixman_region32_intersect(&k, &k, rgn ? &win : &cl);
             if (pixman_region32_not_empty(&k)) {
                 if (is_pdc) pixman_region32_copy(&k, rgn ? &win : &cl);
-                pixman_region32_translate(&k, -(c->rect.left + c->client.left), -(c->rect.top + c->client.top));
+                pixman_region32_translate(&k, -(crc.left + ccl.left), -(crc.top + ccl.top));
                 UINT cf = (f & RDW_INVALIDATE_) ? (f | RDW_FRAME_ | RDW_ERASE_) : (f & ~(UINT)(RDW_NOFRAME_ | RDW_NOERASE_));
                 redraw_rgn(c, &k, cf, depth + 1);
             }
@@ -1131,7 +1137,6 @@ void tt_user32::mark_needs_paint(tt_window *w) { redraw_locked(w, nullptr, RDW_I
 void tt_user32::redraw_tree(tt_window *root)
 {
     if (!root) return;
-    root->needs_ncpaint = true;
     redraw_locked(root, nullptr, RDW_INVALIDATE_ | RDW_ERASE_ | RDW_FRAME_ | RDW_ALLCHILDREN_);
 }
 /* a child's old place (a rectangle in its parent's client coordinates) shows the parent again, and
@@ -1345,13 +1350,33 @@ extern "C" int tt_scroll_window_update(HWND h, int dx, int dy, const RECT *moved
     pixman_region32_fini(&all); pixman_region32_fini(&dst); pixman_region32_fini(&res); pixman_region32_fini(&cl);
     return type;
 }
+bool tt_window_take_ncpaint(tt_window *w)
+{
+    pthread_mutex_lock(&upd_lock);
+    bool take = w->needs_ncpaint;
+    if (take) {
+        __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&upd_lock);
+    return take;
+}
+void tt_window_clear_erase(tt_window *w)
+{
+    pthread_mutex_lock(&upd_lock);
+    __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&upd_lock);
+}
 bool tt_window_take_update(tt_window *w, pixman_region32_t *out, bool *erase, bool *full_out)
 {
     pthread_mutex_lock(&upd_lock);
     if (w->update) pixman_region32_copy(out, w->update); else pixman_region32_clear(out);
     *erase = w->erase_pending;
     if (full_out) *full_out = w->update_full;
-    w->erase_pending = false; w->internal_paint = false; w->update_full = false; w->ncpaint_dirty = false;
+    __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
+    w->update_full = false;
+    __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
     if (w->update) pixman_region32_clear(w->update);
     upd_changed(w);
     pthread_mutex_unlock(&upd_lock);
@@ -1373,7 +1398,7 @@ void tt_window_copy_update(tt_window *w, pixman_region32_t *out)
 /* screen rectangles of a window and of its client area */
 static RECT screen_window_rect(tt_window *w)
 {
-    RECT r = w->rect;
+    RECT r = tt_rect_load(&w->rect);
     if (tt_window *p = (tt_is_child(w)) ? tt_window_get(w->parent) : nullptr) { LONG x, y; client_origin(p, &x, &y); r.left += x; r.right += x; r.top += y; r.bottom += y; }
     return r;
 }
@@ -1687,7 +1712,11 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }
     bool had_paint = w->needs_paint;
-    w->needs_paint = false;
+    __atomic_store_n(&w->needs_paint, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->needs_ncpaint, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->ncpaint_dirty, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->erase_pending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&w->internal_paint, false, __ATOMIC_RELEASE);
     if (had_paint && w->thread) {
         queue_ref ref(w->thread);
         if (ref.q != &dead_queue) paint_dirty_set(ref.q, w, false);

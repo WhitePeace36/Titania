@@ -8578,3 +8578,14 @@ tests/test_p7_win11_fuzz_parity_1440.c ^test_p7_win11_fuzz_parity_1440\b
 tests/test_p7f6_seq_fuzz_kern_data_1440.c ^test_p7f6_seq_fuzz_kern_data_1440\b
 tests/test_p7f5_seq_fuzz_ui_img_1440.c ^test_p7f5_seq_fuzz_ui_img_1440\b
 tests/test_p7f4_seq_fuzz_gaps_1440.c ^test_p7f4_seq_fuzz_gaps_1440\b
+src/msvcrt_str.cpp             ^test_p7f_san_fixes_1440\b
+src/user32.cpp                 ^test_p7f_san_fixes_1440\b
+src/user32_geom.cpp            ^test_p7f_san_fixes_1440\b
+src/user32_window.cpp          ^test_p7f_san_fixes_1440\b
+src/user32_msg.cpp             ^test_p7f_san_fixes_1440\b
+src/user32_events.cpp          ^test_p7f_san_fixes_1440\b
+src/user32_ext.cpp             ^test_p7f_san_fixes_1440\b
+src/gdi_region.cpp             ^test_p7f_san_fixes_1440\b
+src/controls.cpp               ^test_p7f_san_fixes_1440\b
+src/scrollbar.cpp              ^test_p7f_san_fixes_1440\b
+tests/test_p7f_san_fixes_1440.c ^test_p7f_san_fixes_1440\b

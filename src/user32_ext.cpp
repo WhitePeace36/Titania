@@ -342,10 +342,12 @@ static BOOL update_layered(HWND h, POINT *pt, SIZE *sz, HDC src, POINT *spt, DWO
         int ncx = resize ? sz->cx : cur_w;
         int ncy = resize ? sz->cy : cur_h;
         int dw = ncx - cur_w, dh = ncy - cur_h;
-        w->rect = { nx, ny, nx + ncx, ny + ncy };
+        tt_rect_store(&w->rect, RECT{ nx, ny, nx + ncx, ny + ncy });
         if (dw || dh) {
-            w->client.right = std::max(w->client.left, w->client.right + dw);
-            w->client.bottom = std::max(w->client.top, w->client.bottom + dh);
+            RECT nc = tt_rect_load(&w->client);
+            nc.right = std::max(nc.left, nc.right + dw);
+            nc.bottom = std::max(nc.top, nc.bottom + dh);
+            tt_rect_store(&w->client, nc);
             tt_gdi_window_resized(h);
         }
     }
@@ -522,7 +524,7 @@ static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags)
         return TRUE;
     }
     if (!vis) {
-        w->erase_pending = false;
+        tt_window_clear_erase(w);
         u32<rdw_t>("RedrawWindow")(h, nullptr, nullptr, 0x0001 | 0x0020 | 0x0400 /* RDW_INVALIDATE | RDW_NOERASE | RDW_FRAME */);
         u32<sm_t>("SendMessageW")(h, 0x000F /* WM_PAINT */, 0, 0);
         auto pPb = (pb_t)tt_builtin_lookup("gdi32", "PatBlt");
