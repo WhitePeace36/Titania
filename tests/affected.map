@@ -8608,3 +8608,7 @@ src/gdi_region.cpp             ^test_arc_ulw_paint_1440\b
 tests/test_arc_ulw_paint_1440.c ^test_arc_ulw_paint_1440\b
 src/crypt_cmsg.cpp             ^(authenticode|crypt32)\b
 tests/authenticode_sign.py     ^authenticode\b
+src/seh.cpp                    ^test_veh_fastpath_1440\b
+src/seh32.cpp                  ^test_veh_fastpath_1440\b
+src/seh_diag.h                 ^test_veh_fastpath_1440\b
+tests/test_veh_fastpath_1440.c ^test_veh_fastpath_1440\b
