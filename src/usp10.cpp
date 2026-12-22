@@ -1272,7 +1272,11 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
     /* Visual-LTR Arabic (!fRTL): reverse into logical order for ICU shaping, then reverse glyphs back (matches HarfBuzz). */
     bool rev_arabic = arabic && !psa->fRTL && n > 1;
     std::vector<WCHAR> src(s, s + n);
-    if (rev_arabic) std::reverse(src.begin(), src.end());
+    if (rev_arabic) {
+        std::reverse(src.begin(), src.end());
+        for (int j = 0; j + 1 < n; j++)
+            if (is_low(src[j]) && is_high(src[j + 1])) { std::swap(src[j], src[j + 1]); j++; }
+    }
     std::vector<WCHAR> shaped = src;
     if (arabic) {
         UErrorCode err = U_ZERO_ERROR;
@@ -1280,6 +1284,10 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
         int r = u_shapeArabic((const UChar *)src.data(), n, tmp.data(), n, U_SHAPE_LETTERS_SHAPE | U_SHAPE_LENGTH_FIXED_SPACES_NEAR | U_SHAPE_TEXT_DIRECTION_LOGICAL, &err);
         if (U_SUCCESS(err) && r == n) for (int i = 0; i < n; i++) shaped[i] = (WCHAR)tmp[i];
     }
+    auto extend_tail_cluster = [&](int cl) {
+        int base_cl = gl.back().cluster;
+        for (size_t k = gl.size(); k > 0 && gl[k - 1].cluster == base_cl; k--) gl[k - 1].cluster = cl;
+    };
     for (int i = 0; i < n; ) {
         uint32_t ch = pair_at(src.data(), i, n);
         int used = ch ? 2 : 1;
@@ -1287,7 +1295,7 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
         if (psa->fRTL && !psa->s.fInhibitSymSwap) ch = (uint32_t)u_charMirror((UChar32)ch);
         /* an alef the lam-alef ligature absorbed */
         if (shaped[i] == 0x20 && src[i] != 0x20 && !gl.empty()) {
-            if (rev_arabic) gl.back().cluster = (n - 1) - (i + used - 1);
+            if (rev_arabic) extend_tail_cluster((n - 1) - (i + used - 1));
             i += used;
             continue;
         }
@@ -1303,12 +1311,8 @@ HRESULT shape_simple(HDC hdc, usp_cache *c, const SCRIPT_ANALYSIS_ *psa, const W
         int cl = rev_arabic ? (n - 1) - (i + used - 1) : i;
         sglyph sg = { g, cl, mark, 0, 0, 0, 0 };
         if (mark) {
-            if (rev_arabic) {
-                int base_cl = gl.back().cluster;
-                for (size_t k = gl.size(); k > 0 && gl[k - 1].cluster == base_cl; k--) gl[k - 1].cluster = cl;
-            } else {
-                sg.cluster = gl.back().cluster;
-            }
+            if (rev_arabic) extend_tail_cluster(cl);
+            else sg.cluster = gl.back().cluster;
         }
         gl.push_back(sg);
         i += used;

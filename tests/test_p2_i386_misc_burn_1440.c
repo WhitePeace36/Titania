@@ -611,7 +611,60 @@ static void test_usp10_arabic_visual_ltr(void)
               gl2[0] == gl1[0] && gl2[1] == gl1[1] && gl2[2] == gl1[2],
               "Arabic visual-LTR shape hr=0x%08lx ng=%d lc=[%u,%u,%u,%u]",
               (unsigned long)hr, ng2, lc2[0], lc2[1], lc2[2], lc2[3]);
+
+        /* Review #427 F3: visual-LTR Arabic reversal must preserve UTF-16 surrogate pairs (1 glyph, not 2). */
+        static const WCHAR arab_sur[4] = { 0x0645, 0xD83B, 0xDE00, 0x0633 };
+        WORD lc3[4], gl3[8];
+        SCRIPT_CHARPROP cp3[4];
+        SCRIPT_GLYPHPROP gp3[8];
+        int ng3 = 0;
+        items[0].a.fRTL = 0;
+        items[0].a.fLogicalOrder = 0;
+        hr = pShape(hdc, &sc, &items[0].a, tags[0], 0, NULL, NULL, 0, arab_sur, 4, 8, lc3, cp3, gl3, gp3, &ng3);
+        CHECK(hr == S_OK && ng3 == 3 && lc3[0] == 0 && lc3[1] == 1 && lc3[2] == 1 && lc3[3] == 2,
+              "Arabic visual-LTR surrogate hr=0x%08lx ng=%d lc=[%u,%u,%u,%u]",
+              (unsigned long)hr, ng3, lc3[0], lc3[1], lc3[2], lc3[3]);
         pFree(&sc);
+    }
+    SelectObject(hdc, old);
+    DeleteObject(hf);
+    DeleteDC(hdc);
+}
+
+/* ---- 7b. gdi32 bare-filename AddFontResourceExW WoW64 parity ---- */
+static void test_gdi32_bare_font_sysnative(void)
+{
+    HDC hdc = CreateCompatibleDC(NULL);
+    HFONT hf = CreateFontA(-16, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, "DejaVu Sans");
+    HFONT old = (HFONT)SelectObject(hdc, hf);
+    DWORD sz = GetFontData(hdc, 0, 0, NULL, 0);
+    if (sz != GDI_ERROR && sz > 256) {
+        BYTE *buf = (BYTE *)malloc(sz);
+        if (buf && GetFontData(hdc, 0, 0, buf, sz) == sz) {
+            WCHAR sysdir[MAX_PATH], dst[MAX_PATH];
+            GetSystemDirectoryW(sysdir, MAX_PATH);
+            swprintf(dst, MAX_PATH, L"%ls\\w1440_bare_test.ttf", sysdir);
+            HANDLE f = CreateFileW(dst, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (f != INVALID_HANDLE_VALUE) {
+                DWORD nw = 0;
+                WriteFile(f, buf, sz, &nw, NULL);
+                CloseHandle(f);
+                /* On i386 WoW64, dst was redirected to SysWOW64; bare filename must NOT redirect (returns 0 on Win11).
+                 * On x64, dst is in real System32; bare filename succeeds (> 0). */
+                int cnt = AddFontResourceExW(L"w1440_bare_test.ttf", FR_PRIVATE, NULL);
+#if !defined(_WIN64)
+                CHECK(cnt == 0, "i386 WoW64 bare AddFontResourceExW returned %d expected 0", cnt);
+                int full_cnt = AddFontResourceExW(dst, FR_PRIVATE, NULL);
+                CHECK(full_cnt > 0, "i386 full-path AddFontResourceExW returned %d", full_cnt);
+                if (full_cnt > 0) RemoveFontResourceExW(dst, FR_PRIVATE, NULL);
+#else
+                CHECK(cnt > 0, "x64 bare AddFontResourceExW returned %d expected >0", cnt);
+                if (cnt > 0) RemoveFontResourceExW(L"w1440_bare_test.ttf", FR_PRIVATE, NULL);
+#endif
+                DeleteFileW(dst);
+            }
+        }
+        free(buf);
     }
     SelectObject(hdc, old);
     DeleteObject(hf);
@@ -625,6 +678,29 @@ static void test_aedebug_key(void)
     LONG r = RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", 0, KEY_READ, &hk);
     CHECK(r == ERROR_SUCCESS && hk != NULL, "RegOpenKeyExA(AeDebug) err=%ld", (long)r);
     if (hk) RegCloseKey(hk);
+}
+
+/* Review #427 F2: map SEC_IMAGE on a ThreadHideFromDebugger thread, then unmap on a normal thread -> 0 UNLOAD_DLL events. */
+typedef struct { void *view; } HiddenMapArg;
+static DWORD WINAPI hidden_map_thread(LPVOID param)
+{
+    HiddenMapArg *a = (HiddenMapArg *)param;
+    typedef LONG (NTAPI *nsit_t)(HANDLE, ULONG, PVOID, ULONG);
+    nsit_t pNsit = (nsit_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtSetInformationThread");
+    if (pNsit) pNsit((HANDLE)(LONG_PTR)-2, 17 /* ThreadHideFromDebugger */, NULL, 0);
+    WCHAR path[MAX_PATH];
+    GetSystemDirectoryW(path, MAX_PATH);
+    wcscat(path, L"\\dwrite.dll");
+    HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f != INVALID_HANDLE_VALUE) {
+        HANDLE m = CreateFileMappingW(f, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL);
+        if (m) {
+            a->view = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(m);
+        }
+        CloseHandle(f);
+    }
+    return 0;
 }
 
 static int run_dbg_child(void)
@@ -641,6 +717,15 @@ static int run_dbg_child(void)
     CloseHandle(f);
     CloseHandle(m);
     UnmapViewOfFile(v);
+
+    /* Hidden thread maps dwrite.dll SEC_IMAGE; main (unhidden) thread unmaps it. */
+    HiddenMapArg ha = { NULL };
+    HANDLE ht = CreateThread(NULL, 0, hidden_map_thread, &ha, 0, NULL);
+    if (ht) {
+        WaitForSingleObject(ht, 5000);
+        CloseHandle(ht);
+    }
+    if (ha.view) UnmapViewOfFile(ha.view);
 
 #if !defined(_WIN64)
     /* On i386 WoW64, mapping a 64-bit SEC_IMAGE via sysnative must NOT fire LOAD_DLL_DEBUG_EVENT. */
@@ -698,7 +783,12 @@ static void test_debugger_sec_image_and_dbghelp(const char *exe)
 
     void *oleaut_base = NULL;
     int oleaut_loaded = 0, oleaut_unloaded = 0, oleacc_loaded = 0;
+    int dwrite_loaded = 0, total_unloads = 0;
     int checked_dbghelp = 0;
+    typedef LONG (NTAPI *nmvos_t)(HANDLE, HANDLE, PVOID *, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, ULONG, ULONG, ULONG);
+    typedef LONG (NTAPI *nuvos_t)(HANDLE, PVOID);
+    nmvos_t pNtMapView = (nmvos_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtMapViewOfSection");
+    nuvos_t pNtUnmapView = (nuvos_t)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtUnmapViewOfSection");
     for (;;) {
         DEBUG_EVENT ev;
         if (!WaitForDebugEvent(&ev, 10000)) {
@@ -713,9 +803,11 @@ static void test_debugger_sec_image_and_dbghelp(const char *exe)
                 bn = bn ? bn + 1 : mod;
                 if (_wcsicmp(bn, L"usp10.dll") == 0) { oleaut_base = ev.u.LoadDll.lpBaseOfDll; oleaut_loaded++; }
                 if (_wcsicmp(bn, L"oleacc.dll") == 0) oleacc_loaded++;
+                if (_wcsicmp(bn, L"dwrite.dll") == 0) dwrite_loaded++;
             }
             if (ev.u.LoadDll.hFile) CloseHandle(ev.u.LoadDll.hFile);
         } else if (ev.dwDebugEventCode == UNLOAD_DLL_DEBUG_EVENT) {
+            total_unloads++;
             if (oleaut_base && ev.u.UnloadDll.lpBaseOfDll == oleaut_base) oleaut_unloaded++;
         } else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT && !checked_dbghelp &&
                    ev.u.Exception.ExceptionRecord.ExceptionCode == EXCEPTION_BREAKPOINT) {
@@ -724,6 +816,30 @@ static void test_debugger_sec_image_and_dbghelp(const char *exe)
             BOOL er = pEnumLoadedModsW64(pi.hProcess, enum_mod_cb, &mc);
             CHECK(er && mc.sys32_dlls >= 2 && mc.wow64_dlls == 0,
                   "EnumerateLoadedModulesW64 er=%d sys32=%d wow64=%d", er, mc.sys32_dlls, mc.wow64_dlls);
+
+            /* Review #427 F1: remote NtMapViewOfSection/NtUnmapViewOfSection of SEC_IMAGE from debugger
+             * onto paused debuggee must NOT deadlock tt-hbroker or emit spurious LOAD/UNLOAD_DLL events. */
+            if (pNtMapView && pNtUnmapView) {
+                WCHAR rpath[MAX_PATH];
+                GetSystemDirectoryW(rpath, MAX_PATH);
+                wcscat(rpath, L"\\dwrite.dll");
+                HANDLE rf = CreateFileW(rpath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+                if (rf != INVALID_HANDLE_VALUE) {
+                    HANDLE rsec = CreateFileMappingW(rf, NULL, SEC_IMAGE | PAGE_READONLY, 0, 0, NULL);
+                    CloseHandle(rf);
+                    if (rsec) {
+                        PVOID rbase = NULL;
+                        SIZE_T rsz = 0;
+                        LONG st = pNtMapView(rsec, pi.hProcess, &rbase, 0, 0, NULL, &rsz, 2 /* ViewUnmap */, 0, PAGE_READONLY);
+                        CHECK(st >= 0 && rbase != NULL, "remote NtMapViewOfSection(SEC_IMAGE) st=0x%08lx base=%p", (unsigned long)st, rbase);
+                        if (st >= 0 && rbase) {
+                            LONG ust = pNtUnmapView(pi.hProcess, rbase);
+                            CHECK(ust == 0, "remote NtUnmapViewOfSection(SEC_IMAGE) st=0x%08lx", (unsigned long)ust);
+                        }
+                        CloseHandle(rsec);
+                    }
+                }
+            }
         } else if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
             if (ev.u.CreateProcessInfo.hFile) CloseHandle(ev.u.CreateProcessInfo.hFile);
         } else if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) {
@@ -737,7 +853,9 @@ static void test_debugger_sec_image_and_dbghelp(const char *exe)
     GetExitCodeProcess(pi.hProcess, &ec);
     CHECK(ec == 0, "dbg child exit=%lu", (unsigned long)ec);
     CHECK(oleaut_loaded == 1 && oleaut_unloaded == 1,
-          "SEC_IMAGE oleaut32.dll events loaded=%d unloaded=%d", oleaut_loaded, oleaut_unloaded);
+          "SEC_IMAGE usp10.dll events loaded=%d unloaded=%d", oleaut_loaded, oleaut_unloaded);
+    CHECK(dwrite_loaded == 0 && total_unloads == 1,
+          "hidden/remote SEC_IMAGE must not emit LOAD/UNLOAD_DLL (dwrite_loaded=%d total_unloads=%d)", dwrite_loaded, total_unloads);
 #if !defined(_WIN64)
     CHECK(oleacc_loaded == 0, "i386 WoW64 sysnative 64-bit oleacc.dll must not fire LOAD_DLL (got %d)", oleacc_loaded);
 #else
@@ -760,6 +878,7 @@ int main(int argc, char **argv)
     test_dmloader_segment_validation();
     test_dwrite_nfc_composition();
     test_usp10_arabic_visual_ltr();
+    test_gdi32_bare_font_sysnative();
     test_aedebug_key();
     test_debugger_sec_image_and_dbghelp(argv[0]);
     CoUninitialize();

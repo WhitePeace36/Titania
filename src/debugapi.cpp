@@ -803,7 +803,7 @@ void tt_dbg_dll(const tt_module *mod, bool load)
 }
 bool tt_dbg_sec_image(void *base, int fd, bool load)
 {
-    if (!tt_dbg_on || !base) return false;
+    if (!tt_dbg_on || !base || !tt_thread_has_teb()) return false;
     dbg_msg m;
     int img = -1;
     if (load) {
@@ -842,8 +842,9 @@ bool tt_dbg_sec_image(void *base, int fd, bool load)
         m.op = DBGM_EVENT; m.tid = gettid_(); m.code = 7; m.a[0] = (uint64_t)(uintptr_t)base;   /* UNLOAD_DLL_DEBUG_EVENT */
     }
     alignas(16) CONTEXT c; capture(&c);
-    send_event(&m, &c, img);
-    return true;
+    bool sent = false;
+    send_event(&m, &c, img, &sent);
+    return sent;
 }
 /* OutputDebugString with a debugger: the string reaches it (the ANSI one; WaitForDebugEventEx gets OutputDebugStringW's
  * as it was). True when a debugger took it. */
