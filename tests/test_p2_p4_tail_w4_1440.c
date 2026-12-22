@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -265,6 +266,11 @@ static void test_wiaservc(void)
     typedef HRESULT (WINAPI *ipc_t)(ULONG, void *, BOOL *);
     typedef HRESULT (WINAPI *spc_t)(ULONG, void *, BOOL);
     typedef HRESULT (WINAPI *pend_t)(BYTE *, LONG, void *, BSTR *);
+    typedef HRESULT (WINAPI *gcvl_t)(BYTE *, void *, BOOL, ULONG, void *);
+    typedef HRESULT (WINAPI *gii_t)(BYTE *, LONG, void *);
+    typedef HRESULT (WINAPI *wpbs_t)(void *, IStream *);
+    typedef HRESULT (WINAPI *sipa_t)(BYTE *, LONG, const void *, const void *);
+    typedef HRESULT (WINAPI *usr_t)(BYTE *, void *, LONG, LONG);
 
     ccai_t  pCcai  = (ccai_t)GetProcAddress(h, "wiasCreateChildAppItem");
     cdi_t   pCdi   = (cdi_t)GetProcAddress(h, "wiasCreateDrvItem");
@@ -289,6 +295,11 @@ static void test_wiaservc(void)
     ipc_t   pIpc   = (ipc_t)GetProcAddress(h, "wiasIsPropChanged");
     spc_t   pSpc   = (spc_t)GetProcAddress(h, "wiasSetPropChanged");
     pend_t  pPend  = (pend_t)GetProcAddress(h, "wiasParseEndorserString");
+    gcvl_t  pGcvl  = (gcvl_t)GetProcAddress(h, "wiasGetChangedValueLong");
+    gii_t   pGii   = (gii_t)GetProcAddress(h, "wiasGetImageInformation");
+    wpbs_t  pWpbs  = (wpbs_t)GetProcAddress(h, "wiasWritePageBufToStream");
+    sipa_t  pSipa  = (sipa_t)GetProcAddress(h, "wiasSetItemPropAttribs");
+    usr_t   pUsr   = (usr_t)GetProcAddress(h, "wiasUpdateScanRect");
 
     BSTR rootN = SysAllocString(L"Root");
     BSTR rootF = SysAllocString(L"0000\\Root");
@@ -333,25 +344,196 @@ static void test_wiaservc(void)
     if (parsed) SysFreeString(parsed);
     SysFreeString(endorser);
 
-    /* Property context */
+    /* Property context + WIAS_CHANGED_VALUE_INFO (LONG vt) + wiasUpdateScanRect overflow */
     ULONG mapIds[2] = { 6147u, 6148u };
     struct { ULONG cProps; ULONG *pProps; BOOL *pChanged; } pctx = {0};
     CHECK(pCpc(1, &ps1, 2, mapIds, &pctx) == S_OK && pctx.cProps == 2, "wiasCreatePropContext");
     BOOL chg = FALSE;
     CHECK(pIpc(6147u, &pctx, &chg) == S_OK && chg == TRUE, "wiasIsPropChanged true");
+    struct {
+        BOOL bChanged;
+        LONG vt;
+        union { LONG lVal; FLOAT fltVal; BSTR bstrVal; GUID guidVal; } Old;
+        union { LONG lVal; FLOAT fltVal; BSTR bstrVal; GUID guidVal; } Current;
+    } cvi;
+    memset(&cvi, 0, sizeof(cvi));
+    CHECK(pGcvl(kidCtx, &pctx, TRUE, 6147u, &cvi) == S_OK && cvi.bChanged == TRUE &&
+          cvi.vt == VT_I4 && cvi.Current.lVal == 9999 && cvi.Old.lVal == 600,
+          "wiasGetChangedValueLong layout + LONG vt");
     CHECK(pSpc(6147u, &pctx, FALSE) == S_OK && pIpc(6147u, &pctx, &chg) == S_OK && chg == FALSE, "wiasSetPropChanged false");
+
+    /* Finding #9: signed overflow clamp in wiasUpdateScanRect */
+    CHECK(pWpl(kidCtx, 6149, 10) == S_OK && pWpl(kidCtx, 6151, INT_MAX) == S_OK &&
+          pWpl(kidCtx, 6150, 20) == S_OK && pWpl(kidCtx, 6152, INT_MAX) == S_OK, "wiasUpdateScanRect setup");
+    CHECK(pUsr(kidCtx, &pctx, 100, 200) == S_OK, "wiasUpdateScanRect INT_MAX clamp");
+    LONG xext = 0, yext = 0;
+    CHECK(pRpl(kidCtx, 6151, &xext, NULL, TRUE) == S_OK && xext == 90 &&
+          pRpl(kidCtx, 6152, &yext, NULL, TRUE) == S_OK && yext == 180,
+          "wiasUpdateScanRect clamped without overflow");
     CHECK(pFpc(&pctx) == S_OK, "wiasFreePropContext");
 
-    /* Driver item + Log + FormatArgs + DownSampleBuffer */
-    BYTE *devSpec = NULL; IUnknown *drvItem = NULL;
-    CHECK(pCdi(1, rootN, rootF, NULL, 32, &devSpec, &drvItem) == S_OK && devSpec != NULL && drvItem != NULL, "wiasCreateDrvItem");
-    if (drvItem) drvItem->lpVtbl->Release(drvItem);
+    /* Finding #3: multi-item WIA_PROPERTY_INFO with double RangeFloat + MINIDRV_TRANSFER_CONTEXT */
+    struct { ULONG ulKind; union { ULONG propid; LPWSTR lpwstr; } u; } ps2[2] = {
+        { 1u, { 7001u } }, { 1u, { 7002u } }
+    };
+    struct {
+        ULONG lAccessFlags;
+        WORD vt;
+        union {
+            struct { LONG Min, Nom, Max, Inc; } Range;
+            struct { double Min, Nom, Max, Inc; } RangeFloat;
+            struct { LONG cNumList; GUID Nom; BYTE *pList; } ListGuid;
+        } ValidVal;
+    } wpi2[2];
+    memset(wpi2, 0, sizeof(wpi2));
+    wpi2[0].lAccessFlags = 0x13u; wpi2[0].vt = VT_R4;
+    wpi2[0].ValidVal.RangeFloat.Min = 1.0; wpi2[0].ValidVal.RangeFloat.Nom = 2.0;
+    wpi2[0].ValidVal.RangeFloat.Max = 5.0; wpi2[0].ValidVal.RangeFloat.Inc = 0.5;
+    wpi2[1].lAccessFlags = 0x13u; wpi2[1].vt = VT_I4;
+    wpi2[1].ValidVal.Range.Min = 10; wpi2[1].ValidVal.Range.Nom = 20;
+    wpi2[1].ValidVal.Range.Max = 30; wpi2[1].ValidVal.Range.Inc = 1;
+    CHECK(pSipa(kidCtx, 2, ps2, wpi2) == S_OK, "wiasSetItemPropAttribs 2-item double RangeFloat");
+    CHECK(pWpf(kidCtx, 7001u, 3.0f) == S_OK && pWpl(kidCtx, 7002u, 25) == S_OK &&
+          pVip(kidCtx, 2, ps2) == S_OK, "wiasSetItemPropAttribs 2-item in-range");
+    CHECK(pWpl(kidCtx, 7002u, 99) == S_OK && pVip(kidCtx, 2, ps2) == E_INVALIDARG,
+          "wiasSetItemPropAttribs 2nd item stride verified");
+
+    struct {
+        LONG lSize, lWidthInPixels, lLines, lDepth, lXRes, lYRes, lCompression;
+        GUID guidFormatID;
+        LONG tymed;
+        ULONG_PTR hFile;
+        LONG cbOffset, lBufferSize, lActiveBuffer, lNumBuffers;
+        BYTE *pBaseBuffer, *pTransferBuffer;
+        BOOL bTransferDataCB, bClassDrvAllocBuf;
+        ULONG_PTR lClientAddress;
+        void *pIWiaMiniDrvCallBack;
+        LONG lImageSize, lHeaderSize, lItemSize, cbWidthInBytes, lPage, lCurIfdOffset, lPrevIfdOffset;
+    } mdtc;
+    memset(&mdtc, 0, sizeof(mdtc));
+    mdtc.lSize = (LONG)sizeof(mdtc);
+    mdtc.lHeaderSize = 16;
+    CHECK(pWpl(kidCtx, 4103, 10) == S_OK && pWpl(kidCtx, 4104, 4) == S_OK && pWpl(kidCtx, 4105, 8) == S_OK,
+          "wiasGetImageInformation props");
+    CHECK(pGii(kidCtx, 0, &mdtc) == S_OK && mdtc.cbWidthInBytes == 12 &&
+          mdtc.lImageSize == 48 && mdtc.lItemSize == 64,
+          "wiasGetImageInformation exact WDK MINIDRV_TRANSFER_CONTEXT offsets");
+    IStream *wiaStm = NULL;
+    if (CreateStreamOnHGlobal(NULL, TRUE, &wiaStm) == S_OK && wiaStm) {
+        BYTE pageData[6] = { 'W', 'I', 'A', '1', '2', '3' };
+        mdtc.pTransferBuffer = pageData;
+        mdtc.lItemSize = 6;
+        CHECK(pWpbs(&mdtc, wiaStm) == S_OK, "wiasWritePageBufToStream");
+        LARGE_INTEGER z = {{0, 0}};
+        wiaStm->lpVtbl->Seek(wiaStm, z, STREAM_SEEK_SET, NULL);
+        BYTE back[6] = {0}; ULONG got = 0;
+        CHECK(wiaStm->lpVtbl->Read(wiaStm, back, 6, &got) == S_OK && got == 6 && memcmp(back, pageData, 6) == 0,
+              "wiasWritePageBufToStream payload exact");
+        wiaStm->lpVtbl->Release(wiaStm);
+    }
+
+    /* Finding #5: IWiaDrvItem multi-child FindItemByName, cycle/fake-parent rejection, recursive UnlinkItemTree */
+    typedef struct {
+        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+        ULONG   (WINAPI *AddRef)(void *);
+        ULONG   (WINAPI *Release)(void *);
+        HRESULT (WINAPI *GetItemFlags)(void *, LONG *);
+        HRESULT (WINAPI *GetDeviceSpecContext)(void *, BYTE **);
+        HRESULT (WINAPI *DumpItemData)(void *, BSTR *);
+        HRESULT (WINAPI *AddItemToFolder)(void *, void *);
+        HRESULT (WINAPI *UnlinkItemTree)(void *, LONG);
+        HRESULT (WINAPI *RemoveItemFromFolder)(void *, LONG);
+        HRESULT (WINAPI *FindItemByName)(void *, LONG, BSTR, void **);
+        HRESULT (WINAPI *FindChildItemByName)(void *, BSTR, void **);
+        HRESULT (WINAPI *GetParentItem)(void *, void **);
+        HRESULT (WINAPI *GetFirstChildItem)(void *, void **);
+        HRESULT (WINAPI *GetNextSiblingItem)(void *, void **);
+        HRESULT (WINAPI *GetItemName)(void *, BSTR *);
+        HRESULT (WINAPI *GetFullItemName)(void *, BSTR *);
+    } IWiaDrvItemVtbl_;
+    typedef struct { IWiaDrvItemVtbl_ *lpVtbl; } IWiaDrvItem_;
+
+    BYTE *devSpec = NULL;
+    IWiaDrvItem_ *drvRoot = NULL, *drvA = NULL, *drvB = NULL, *drvGrand = NULL;
+    BSTR nA = SysAllocString(L"ChildA"), fA = SysAllocString(L"0000\\Root\\ChildA");
+    BSTR nB = SysAllocString(L"ChildB"), fB = SysAllocString(L"0000\\Root\\ChildB");
+    BSTR nG = SysAllocString(L"GrandB"), fG = SysAllocString(L"0000\\Root\\ChildB\\GrandB");
+    BSTR fMiss = SysAllocString(L"0000\\Root\\NoSuch");
+    CHECK(pCdi(1, rootN, rootF, NULL, 32, &devSpec, (IUnknown **)&drvRoot) == S_OK && devSpec != NULL && drvRoot != NULL,
+          "wiasCreateDrvItem root");
+    CHECK(pCdi(2, nA, fA, NULL, 0, NULL, (IUnknown **)&drvA) == S_OK && drvA != NULL, "wiasCreateDrvItem childA");
+    CHECK(pCdi(2, nB, fB, NULL, 0, NULL, (IUnknown **)&drvB) == S_OK && drvB != NULL, "wiasCreateDrvItem childB");
+    CHECK(pCdi(2, nG, fG, NULL, 0, NULL, (IUnknown **)&drvGrand) == S_OK && drvGrand != NULL, "wiasCreateDrvItem grandB");
+    if (drvRoot && drvA && drvB && drvGrand) {
+        CHECK(drvA->lpVtbl->AddItemToFolder(drvA, drvRoot) == S_OK, "AddItemToFolder childA");
+        CHECK(drvB->lpVtbl->AddItemToFolder(drvB, drvRoot) == S_OK, "AddItemToFolder childB");
+        CHECK(drvGrand->lpVtbl->AddItemToFolder(drvGrand, drvB) == S_OK, "AddItemToFolder grandB");
+        CHECK(drvRoot->lpVtbl->AddItemToFolder(drvRoot, drvRoot) == E_INVALIDARG, "AddItemToFolder self rejected");
+        CHECK(drvRoot->lpVtbl->AddItemToFolder(drvRoot, drvGrand) == E_INVALIDARG, "AddItemToFolder cycle rejected");
+        CHECK(drvA->lpVtbl->AddItemToFolder(drvA, bad_ptr()) == E_INVALIDARG, "AddItemToFolder fake parent rejected");
+
+        void *found = NULL;
+        CHECK(drvRoot->lpVtbl->FindItemByName(drvRoot, 0, fB, &found) == S_OK && found == drvB,
+              "FindItemByName visits 2nd sibling");
+        if (found) { ((IUnknown *)found)->lpVtbl->Release((IUnknown *)found); found = NULL; }
+        CHECK(drvRoot->lpVtbl->FindItemByName(drvRoot, 0, fG, &found) == S_OK && found == drvGrand,
+              "FindItemByName visits grandchild");
+        if (found) { ((IUnknown *)found)->lpVtbl->Release((IUnknown *)found); found = NULL; }
+        CHECK(drvRoot->lpVtbl->FindItemByName(drvRoot, 0, fMiss, &found) == S_FALSE && found == NULL,
+              "FindItemByName missing returns S_FALSE");
+
+        CHECK(drvRoot->lpVtbl->UnlinkItemTree(drvRoot, 0) == S_OK, "UnlinkItemTree recursive");
+        void *subKid = NULL;
+        CHECK(drvB->lpVtbl->GetFirstChildItem(drvB, &subKid) == S_FALSE && subKid == NULL,
+              "UnlinkItemTree unlinked grandchild too");
+        drvGrand->lpVtbl->Release(drvGrand);
+        drvB->lpVtbl->Release(drvB);
+        drvA->lpVtbl->Release(drvA);
+        drvRoot->lpVtbl->Release(drvRoot);
+    }
+    SysFreeString(nA); SysFreeString(fA); SysFreeString(nB); SysFreeString(fB);
+    SysFreeString(nG); SysFreeString(fG); SysFreeString(fMiss);
+
+    /* Finding #2: IWiaLogEx real IID + exact 3-method vtable */
+    static const GUID kIID_IWiaLogEx = { 0xa00c10b6, 0x82a1, 0x452f, { 0x8b, 0x6c, 0x86, 0x06, 0x2a, 0xad, 0x68, 0x90 } };
+    typedef struct {
+        HRESULT (WINAPI *QI)(void *, REFIID, void **);
+        ULONG   (WINAPI *AddRef)(void *);
+        ULONG   (WINAPI *Release)(void *);
+        HRESULT (WINAPI *InitializeLogEx)(void *, BYTE *);
+        HRESULT (WINAPI *LogEx)(void *, LONG, LONG, LONG, LONG, BSTR);
+        HRESULT (WINAPI *hResultEx)(void *, LONG, HRESULT);
+    } IWiaLogExVtbl_;
+    typedef struct { IWiaLogExVtbl_ *lpVtbl; } IWiaLogEx_;
     IUnknown *logObj = NULL;
     CHECK(pCli(NULL, &logObj) == S_OK && logObj != NULL, "wiasCreateLogInstance");
-    if (logObj) logObj->lpVtbl->Release(logObj);
+    if (logObj) {
+        IWiaLogEx_ *logEx = NULL;
+        CHECK(logObj->lpVtbl->QueryInterface(logObj, &kIID_IWiaLogEx, (void **)&logEx) == S_OK && logEx != NULL,
+              "IWiaLogEx real IID QI");
+        if (logEx) {
+            CHECK(logEx->lpVtbl->InitializeLogEx(logEx, NULL) == S_OK, "IWiaLogEx::InitializeLogEx slot 3");
+            CHECK(logEx->lpVtbl->LogEx(logEx, 1, 2, 3, 4, rootN) == S_OK, "IWiaLogEx::LogEx slot 4");
+            CHECK(logEx->lpVtbl->hResultEx(logEx, 1, S_OK) == S_OK, "IWiaLogEx::hResultEx slot 5");
+            logEx->lpVtbl->Release(logEx);
+        }
+        logObj->lpVtbl->Release(logObj);
+    }
+
+    /* Finding #6: wiasFormatArgs %1*n / %.1*n neutralization + >1024-byte truncation */
     BSTR fmts = pFmt("wia=%d %s", 42, "ok");
     CHECK(fmts != NULL && wcscmp(fmts, L"wia=42 ok") == 0, "wiasFormatArgs");
     if (fmts) SysFreeString(fmts);
+    int n_guard = 0x5A5A5A5A;
+    BSTR fsec = pFmt("%1*n %.1*n", 1, &n_guard, 1, &n_guard);
+    CHECK(fsec != NULL && n_guard == 0x5A5A5A5A, "wiasFormatArgs %%1*n/%%.1*n neutralized");
+    if (fsec) SysFreeString(fsec);
+    char big[1501];
+    memset(big, 'X', 1500); big[1500] = 0;
+    BSTR flong = pFmt("%s", big);
+    CHECK(flong != NULL && SysStringLen(flong) == 1023u && flong[0] == L'X' && flong[1022] == L'X',
+          "wiasFormatArgs >1024-byte output returns truncated BSTR");
+    if (flong) SysFreeString(flong);
     pDbgT(NULL, "trace %d", 1);
 
     BYTE srcPx[16] = { 10,20,30,40, 50,60,70,80, 90,100,110,120, 130,140,150,160 };
@@ -381,6 +563,8 @@ static int WINAPI atm_enum_cb_a(LPCSTR name, int style, LPARAM lp)
 static int g_atm_outline_pts = 0;
 static BOOL WINAPI atm_move_cb(const void *pt, void *data) { (void)pt; (void)data; g_atm_outline_pts++; return TRUE; }
 static BOOL WINAPI atm_line_cb(const void *pt, void *data) { (void)pt; (void)data; g_atm_outline_pts++; return TRUE; }
+static BOOL WINAPI atm_stop_cb(const void *pt, void *data) { (void)pt; (void)data; g_atm_outline_pts++; return FALSE; }
+static BOOL WINAPI atm_close_cb(void *data) { (void)data; g_atm_outline_pts += 100; return TRUE; }
 
 static void test_atmlib(void)
 {
@@ -487,6 +671,9 @@ static void test_atmlib(void)
         g_atm_outline_pts = 0;
         CHECK(pOutl(hdc, 'A', NULL, (void *)atm_move_cb, (void *)atm_line_cb, NULL, NULL, NULL) == 0 &&
               g_atm_outline_pts == 4, "ATMGetOutlineA invokes callbacks");
+        g_atm_outline_pts = 0;
+        CHECK(pOutl(hdc, 'A', NULL, (void *)atm_stop_cb, (void *)atm_line_cb, NULL, (void *)atm_close_cb, NULL) == 0 &&
+              g_atm_outline_pts == 1, "ATMGetOutlineA aborts when callback returns FALSE");
         int32_t tb[4] = {0};
         CHECK(pShow(hdc, 10, 20, "Hello", 5, NULL, tb) == 0 && tb[0] == 10 && tb[2] > 10, "ATMBBoxBaseXYShowTextA");
         DeleteDC(hdc);
@@ -498,6 +685,56 @@ static void test_atmlib(void)
 /* ==========================================================================
  * 4. inetcomm (87 exports)
  * ========================================================================== */
+
+/* Mock guest IRangeList whose Save() returns an unmapped buffer pointer (Finding #1) */
+static HRESULT WINAPI bad_rl_qi(void *self, REFIID riid, void **ppv) { (void)self; (void)riid; *ppv = NULL; return E_NOINTERFACE; }
+static ULONG   WINAPI bad_rl_ref(void *self) { (void)self; return 1; }
+static HRESULT WINAPI bad_rl_noop(void *self) { (void)self; return S_OK; }
+static HRESULT WINAPI bad_rl_save(void *self, BYTE **ppb, ULONG *psz) { (void)self; *ppb = (BYTE *)bad_ptr(); *psz = 16; return S_OK; }
+static void *g_bad_rl_vtbl[8] = {
+    (void *)bad_rl_qi, (void *)bad_rl_ref, (void *)bad_rl_ref,
+    (void *)bad_rl_noop, (void *)bad_rl_noop, (void *)bad_rl_noop, (void *)bad_rl_noop,
+    (void *)bad_rl_save
+};
+
+/* Custom ESS pfnAlloc returning unmapped pointer (Finding #4) */
+static void *WINAPI ess_bad_alloc(size_t cb) { (void)cb; return bad_ptr(); }
+
+/* Mock IMimeMessageTree + IMimeBody for HrSaveAttachToFile path-traversal test (Finding #8) */
+static const char *g_mock_disp_name = "..\\..\\evil_escape.txt";
+static HRESULT WINAPI mock_body_qi(void *s, REFIID r, void **p) { (void)s; (void)r; *p = NULL; return E_NOINTERFACE; }
+static ULONG   WINAPI mock_body_ref(void *s) { (void)s; return 1; }
+static HRESULT WINAPI mock_body_stub(void *s) { (void)s; return E_NOTIMPL; }
+static HRESULT WINAPI mock_body_get_disp(void *s, LPSTR *ppsz)
+{
+    (void)s;
+    size_t n = strlen(g_mock_disp_name) + 1;
+    *ppsz = (LPSTR)CoTaskMemAlloc(n);
+    if (!*ppsz) return E_OUTOFMEMORY;
+    memcpy(*ppsz, g_mock_disp_name, n);
+    return S_OK;
+}
+static HRESULT WINAPI mock_body_get_data(void *s, DWORD enc, IStream **ppStm)
+{
+    (void)s; (void)enc;
+    if (CreateStreamOnHGlobal(NULL, TRUE, ppStm) != S_OK) return E_FAIL;
+    ULONG wr = 0;
+    (*ppStm)->lpVtbl->Write(*ppStm, "SAFE", 4, &wr);
+    LARGE_INTEGER z = {{0, 0}};
+    (*ppStm)->lpVtbl->Seek(*ppStm, z, STREAM_SEEK_SET, NULL);
+    return S_OK;
+}
+static void *g_mock_body_vtbl[37];
+static struct { void **lpVtbl; } g_mock_body = { g_mock_body_vtbl };
+
+static HRESULT WINAPI mock_msg_bind(void *s, HANDLE hBody, REFIID riid, void **ppv)
+{
+    (void)s; (void)hBody; (void)riid;
+    *ppv = &g_mock_body;
+    return S_OK;
+}
+static void *g_mock_msg_vtbl[20];
+static struct { void **lpVtbl; } g_mock_msg = { g_mock_msg_vtbl };
 
 static void test_inetcomm(void)
 {
@@ -554,7 +791,7 @@ static void test_inetcomm(void)
     typedef HRESULT (WINAPI *mhtml_t)(LPSTR, LPSTR *, LPSTR *);
     typedef HRESULT (WINAPI *ct2e_t)(LPCSTR, LPSTR *);
     typedef HRESULT (WINAPI *finfo_t)(LPSTR, LPSTR *, LPSTR *, LPSTR *, LPSTR *, LPSTR *);
-    typedef LPSTR   (WINAPI *unesc_t)(LPSTR);
+    typedef HRESULT (WINAPI *unesc_t)(LPSTR);
     typedef HRESULT (WINAPI *enr_t)(UINT, IStream *, IStream *);
     typedef HRESULT (WINAPI *safe_t)(HWND, LPCSTR);
     typedef HRESULT (WINAPI *rfc_t)(DWORD, DWORD, LPCSTR, void *);
@@ -567,6 +804,9 @@ static void test_inetcomm(void)
     typedef HRESULT (WINAPI *disp_t)(LPCWSTR, LPWSTR, ULONG, BOOL);
     typedef HRESULT (WINAPI *atfile_t)(void *, LPCWSTR, void **);
     typedef HRESULT (WINAPI *atfree_t)(void *);
+    typedef HRESULT (WINAPI *gcpc_t)(UINT, DWORD, HANDLE *);
+    typedef HRESULT (WINAPI *gcpi_t)(HANDLE, void *);
+    typedef HRESULT (WINAPI *saveatt_t)(void *, HANDLE, LPWSTR *);
 
     ver_t    pVer   = (ver_t)GetProcAddress(h, "GetDllMajorVersion");
     mk1_t    pImap2 = (mk1_t)GetProcAddress(h, "CreateIMAPTransport2");
@@ -599,6 +839,9 @@ static void test_inetcomm(void)
     disp_t    pDisp = (disp_t)GetProcAddress(h, "HrGetDisplayNameWithSizeForFile");
     atfile_t  pAtF  = (atfile_t)GetProcAddress(h, "HrAttachDataFromFile");
     atfree_t  pAtFr = (atfree_t)GetProcAddress(h, "HrFreeAttachData");
+    gcpc_t    pGcpc = (gcpc_t)GetProcAddress(h, "MimeOleGetCodePageCharset");
+    gcpi_t    pGcpi = (gcpi_t)GetProcAddress(h, "MimeOleGetCodePageInfo");
+    saveatt_t pSavA = (saveatt_t)GetProcAddress(h, "HrSaveAttachToFile");
 
     CHECK(pVer() == 6u, "GetDllMajorVersion == 6");
 
@@ -610,10 +853,19 @@ static void test_inetcomm(void)
     CHECK(pBody((void **)&u) == S_OK && u != NULL, "MimeOleCreateBody");     if (u) { u->lpVtbl->Release(u); u = NULL; }
     CHECK(pParts((void **)&u) == S_OK && u != NULL, "MimeOleCreateMessageParts"); if (u) { u->lpVtbl->Release(u); u = NULL; }
     CHECK(pHdrT((void **)&u) == S_OK && u != NULL, "MimeOleCreateHeaderTable");   if (u) { u->lpVtbl->Release(u); u = NULL; }
-    CHECK(pHash(16, FALSE, (void **)&u) == S_OK && u != NULL, "MimeOleCreateHashTable"); if (u) { u->lpVtbl->Release(u); u = NULL; }
+    static const GUID kIID_IHashTable = { 0x64577981, 0x86d7, 0x11d1, { 0xbd, 0xfc, 0x00, 0xc0, 0x4f, 0xa3, 0x10, 0x09 } };
+    CHECK(pHash(16, FALSE, (void **)&u) == S_OK && u != NULL, "MimeOleCreateHashTable");
+    if (u) {
+        void *ht = NULL;
+        CHECK(u->lpVtbl->QueryInterface(u, &kIID_IHashTable, &ht) == S_OK && ht != NULL, "IHashTable real IID QI");
+        if (ht) ((IUnknown *)ht)->lpVtbl->Release((IUnknown *)ht);
+        u->lpVtbl->Release(u);
+        u = NULL;
+    }
     CHECK(pImap2(NULL) == E_POINTER, "CreateIMAPTransport2 NULL rejected");
 
-    /* IRangeList real sorted-interval operations */
+    /* Finding #1: IRangeList real IID + exact 22-slot vtable + full-range Cardinality + bad guest Save probe */
+    static const GUID kIID_IRangeList = { 0x8c438160, 0x4ef6, 0x11d0, { 0x87, 0x4f, 0x00, 0xaa, 0x00, 0x53, 0x0e, 0xe9 } };
     typedef struct {
         HRESULT (WINAPI *QI)(void *, REFIID, void **);
         ULONG   (WINAPI *AddRef)(void *);
@@ -622,28 +874,68 @@ static void test_inetcomm(void)
         HRESULT (WINAPI *IsInRange)(void *, ULONG);
         HRESULT (WINAPI *Min)(void *, ULONG *);
         HRESULT (WINAPI *Max)(void *, ULONG *);
-        void *Save, *Load;
+        HRESULT (WINAPI *Save)(void *, BYTE **, ULONG *);
+        HRESULT (WINAPI *Load)(void *, const BYTE *, ULONG);
         HRESULT (WINAPI *AddRange)(void *, ULONG, ULONG);
         HRESULT (WINAPI *AddSingleValue)(void *, ULONG);
-        void *AddRL;
+        HRESULT (WINAPI *AddRangeList)(void *, void *);
         HRESULT (WINAPI *DeleteRange)(void *, ULONG, ULONG);
-        void *DelSV, *DelRL, *MinOf, *MaxOf, *CardFrom, *CardTo, *Next, *Prev, *NextM, *PrevM;
-        HRESULT (WINAPI *RangeToString)(void *, LPSTR *);
+        HRESULT (WINAPI *DeleteSingleValue)(void *, ULONG);
+        HRESULT (WINAPI *DeleteRangeList)(void *, void *);
+        HRESULT (WINAPI *MinOfRange)(void *, ULONG, ULONG *);
+        HRESULT (WINAPI *MaxOfRange)(void *, ULONG, ULONG *);
+        HRESULT (WINAPI *RangeToIMAPString)(void *, LPSTR *, DWORD *);
+        HRESULT (WINAPI *Next)(void *, ULONG, ULONG *);
+        HRESULT (WINAPI *Prev)(void *, ULONG, ULONG *);
+        HRESULT (WINAPI *Cardinality)(void *, ULONG *);
+        HRESULT (WINAPI *CardinalityFrom)(void *, ULONG, ULONG *);
     } IRangeListVtbl_;
     typedef struct { IRangeListVtbl_ *lpVtbl; } IRangeList_;
     IRangeList_ *rl = NULL;
     CHECK(pRl((void **)&rl) == S_OK && rl != NULL, "CreateRangeList");
     if (rl) {
+        void *rlQi = NULL;
+        CHECK(rl->lpVtbl->QI(rl, &kIID_IRangeList, &rlQi) == S_OK && rlQi != NULL, "IRangeList real IID QI");
+        if (rlQi) ((IUnknown *)rlQi)->lpVtbl->Release((IUnknown *)rlQi);
         rl->lpVtbl->AddRange(rl, 1, 5);
         rl->lpVtbl->AddRange(rl, 6, 10);
         rl->lpVtbl->DeleteRange(rl, 4, 6);
-        ULONG mn = 0, mx = 0;
+        ULONG mn = 0, mx = 0, nv = 0, pv = 0, card = 0, cardF = 0;
         CHECK(rl->lpVtbl->IsInRange(rl, 3) == S_OK && rl->lpVtbl->IsInRange(rl, 5) == S_FALSE, "IRangeList IsInRange");
         CHECK(rl->lpVtbl->Min(rl, &mn) == S_OK && mn == 1 && rl->lpVtbl->Max(rl, &mx) == S_OK && mx == 10, "IRangeList Min/Max");
-        LPSTR rstr = NULL;
-        CHECK(rl->lpVtbl->RangeToString(rl, &rstr) == S_OK && rstr && strcmp(rstr, "1:3,7:10") == 0, "IRangeList RangeToString");
+        LPSTR rstr = NULL; DWORD rlen = 0;
+        CHECK(rl->lpVtbl->RangeToIMAPString(rl, &rstr, &rlen) == S_OK && rstr &&
+              strcmp(rstr, "1:3,7:10") == 0 && rlen == 8u, "IRangeList RangeToIMAPString slot 17");
         if (rstr) CoTaskMemFree(rstr);
+        CHECK(rl->lpVtbl->Next(rl, 3, &nv) == S_OK && nv == 7u, "IRangeList Next slot 18");
+        CHECK(rl->lpVtbl->Prev(rl, 7, &pv) == S_OK && pv == 3u, "IRangeList Prev slot 19");
+        CHECK(rl->lpVtbl->Cardinality(rl, &card) == S_OK && card == 7u, "IRangeList Cardinality slot 20");
+        CHECK(rl->lpVtbl->CardinalityFrom(rl, 3, &cardF) == S_OK && cardF == 5u, "IRangeList CardinalityFrom slot 21");
+
+        /* Full-range saturation + bad guest Save buffer probe */
+        struct { void **lpVtbl; } badRl = { g_bad_rl_vtbl };
+        CHECK(rl->lpVtbl->AddRangeList(rl, &badRl) == E_INVALIDARG, "IRangeList::AddRangeList probes guest Save buf");
+        rl->lpVtbl->Clear(rl);
+        rl->lpVtbl->AddRange(rl, 0u, 0xFFFFFFFFu);
+        card = 0;
+        CHECK(rl->lpVtbl->Cardinality(rl, &card) == S_OK && card == 0xFFFFFFFFu,
+              "IRangeList::Cardinality full [0,0xFFFFFFFF] saturates safely");
         rl->lpVtbl->Release(rl);
+    }
+
+    /* Finding #3: CODEPAGEINFO exact 804-byte layout */
+    HANDLE hCset = NULL;
+    if (pGcpc(65001u, 0, &hCset) == S_OK && hCset) {
+        struct {
+            DWORD dwMask; UINT cpiCodePage; BOOL fIsValidCodePage; ULONG ulMaxCharSize;
+            BOOL fInternetCP; UINT cpiFamily;
+            CHAR szName[128], szBodyCset[128], szHeaderCset[128], szWebCset[128], szFixedFont[128], szVariableFont[128];
+            DWORD ietNewsDefault, ietMailDefault, dwReserved1;
+        } cpi;
+        memset(&cpi, 0, sizeof(cpi));
+        CHECK(sizeof(cpi) == 804u && pGcpi(hCset, &cpi) == S_OK && cpi.cpiCodePage == 65001u &&
+              strcmp(cpi.szFixedFont, "Courier New") == 0 && strcmp(cpi.szVariableFont, "Arial") == 0,
+              "MimeOleGetCodePageInfo exact 804-byte layout");
     }
 
     /* RFC 2822 Date round-trip + CID/MID + MHTML + extensions + FileInfo + UnEscape */
@@ -677,8 +969,11 @@ static void test_inetcomm(void)
     if (pri) CoTaskMemFree(pri); if (sub) CoTaskMemFree(sub); if (desc) CoTaskMemFree(desc);
     if (fn) CoTaskMemFree(fn);   if (fx) CoTaskMemFree(fx);
 
+    /* Finding #7: MimeOleUnEscapeStringInPlace returns HRESULT */
     char esc[] = "hello\\\"world\\\\ok";
-    CHECK(pUnesc(esc) == esc && strcmp(esc, "hello\"world\\ok") == 0, "MimeOleUnEscapeStringInPlace");
+    CHECK(pUnesc(esc) == S_OK && strcmp(esc, "hello\"world\\ok") == 0, "MimeOleUnEscapeStringInPlace S_OK");
+    CHECK(pUnesc(NULL) == E_INVALIDARG && pUnesc((LPSTR)bad_ptr()) == E_INVALIDARG,
+          "MimeOleUnEscapeStringInPlace bad input E_INVALIDARG");
 
     /* Enriched to HTML */
     IStream *sIn = NULL, *sOut = NULL;
@@ -697,12 +992,40 @@ static void test_inetcomm(void)
         sOut->lpVtbl->Release(sOut);
     }
 
-    /* MimeEditIsSafeToRun + RFC822 parser */
+    /* Finding #3: ADDRESSPROPS exact layout + IAP_EMAIL == 0x20 */
     CHECK(pSafe(NULL, "photo.png") == S_OK && pSafe(NULL, "evil.exe") == S_FALSE, "MimeEditIsSafeToRun");
-    struct { ULONG cAdrs; void *prgAdr; } alist = {0};
-    CHECK(pRfc(0, 0, "\"Alice\" <alice@example.com>, bob@example.com", &alist) == S_OK &&
+    typedef struct {
+        DWORD dwProps;
+        HANDLE hAddress;
+        DWORD ietFriendly;
+        HANDLE hCharset;
+        DWORD dwAdrType;
+        LPSTR pszFriendly;
+        LPWSTR pwszReserved;
+        LPSTR pszEmail;
+        DWORD certstate;
+        struct { ULONG cbSize; BYTE *pBlobData; } tbSigning;
+        struct { ULONG cbSize; BYTE *pBlobData; } tbEncryption;
+        DWORD dwCookie, dwReserved1, dwReserved2;
+    } ADDRESSPROPS_T;
+    struct { ULONG cAdrs; ADDRESSPROPS_T *prgAdr; } alist = {0};
+    CHECK(pRfc(1u, 2u, "\"Alice\" <alice@example.com>, bob@example.com", &alist) == S_OK &&
           alist.cAdrs == 2 && alist.prgAdr != NULL, "MimeOleParseRfc822Address");
-    if (alist.prgAdr) CoTaskMemFree(alist.prgAdr);
+    if (alist.prgAdr) {
+        CHECK((alist.prgAdr[0].dwProps & 0x00000020u) != 0 &&
+              alist.prgAdr[0].dwAdrType == 1u && alist.prgAdr[0].ietFriendly == 2u &&
+              alist.prgAdr[0].pszFriendly && strcmp(alist.prgAdr[0].pszFriendly, "Alice") == 0 &&
+              alist.prgAdr[0].pwszReserved && wcscmp(alist.prgAdr[0].pwszReserved, L"Alice") == 0 &&
+              alist.prgAdr[0].pszEmail && strcmp(alist.prgAdr[0].pszEmail, "alice@example.com") == 0 &&
+              alist.prgAdr[1].pszEmail && strcmp(alist.prgAdr[1].pszEmail, "bob@example.com") == 0,
+              "MimeOleParseRfc822Address exact ADDRESSPROPS fields + IAP_EMAIL=0x20");
+        for (ULONG i = 0; i < alist.cAdrs; i++) {
+            if (alist.prgAdr[i].pszEmail) CoTaskMemFree(alist.prgAdr[i].pszEmail);
+            if (alist.prgAdr[i].pszFriendly) CoTaskMemFree(alist.prgAdr[i].pszFriendly);
+            if (alist.prgAdr[i].pwszReserved) CoTaskMemFree(alist.prgAdr[i].pwszReserved);
+        }
+        CoTaskMemFree(alist.prgAdr);
+    }
 
     /* S/MIME Capabilities + ESS DER round-trip */
     const BYTE aes256[] = { 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x01, 0x2A };
@@ -724,6 +1047,40 @@ static void test_inetcomm(void)
     DWORD essOut[4] = {0};
     DWORD cbOut = sizeof(essOut);
     CHECK(pEssD(1, NULL, der, cbDer, 0, NULL, essOut, &cbOut) == TRUE && essOut[0] == 0x11223344u, "EssContentHintDecodeEx");
+    /* Finding #4: ESS custom pfnAlloc returning unmapped ptr rejected safely */
+    struct { DWORD cbSize; void *(WINAPI *pfnAlloc)(size_t); void (WINAPI *pfnFree)(void *); } badPara = {
+        (DWORD)sizeof(badPara), ess_bad_alloc, NULL
+    };
+    void *badOut = NULL;
+    DWORD cbBad = 0;
+    CHECK(pEssE(1, NULL, essIn, 0x00008000u, &badPara, &badOut, &cbBad) == FALSE && badOut == NULL,
+          "EssContentHintEncodeEx bad pfnAlloc ptr rejected");
+    CHECK(pEssD(1, NULL, der, cbDer, 0x00008000u, &badPara, &badOut, &cbBad) == FALSE && badOut == NULL,
+          "EssContentHintDecodeEx bad pfnAlloc ptr rejected");
+
+    /* Finding #8: HrSaveAttachToFile path traversal stripped to basename inside %TEMP% */
+    for (int i = 0; i < 37; i++) g_mock_body_vtbl[i] = (void *)mock_body_stub;
+    g_mock_body_vtbl[0] = (void *)mock_body_qi;
+    g_mock_body_vtbl[1] = (void *)mock_body_ref;
+    g_mock_body_vtbl[2] = (void *)mock_body_ref;
+    g_mock_body_vtbl[30] = (void *)mock_body_get_disp;
+    g_mock_body_vtbl[36] = (void *)mock_body_get_data;
+    for (int i = 0; i < 20; i++) g_mock_msg_vtbl[i] = (void *)mock_body_stub;
+    g_mock_msg_vtbl[0] = (void *)mock_body_qi;
+    g_mock_msg_vtbl[1] = (void *)mock_body_ref;
+    g_mock_msg_vtbl[2] = (void *)mock_body_ref;
+    g_mock_msg_vtbl[16] = (void *)mock_msg_bind;
+    g_mock_disp_name = "..\\..\\evil_escape.txt";
+    LPWSTR savedPath = NULL;
+    CHECK(pSavA(&g_mock_msg, (HANDLE)(uintptr_t)1, &savedPath) == S_OK && savedPath != NULL &&
+          wcsstr(savedPath, L"..") == NULL && wcsstr(savedPath, L"evil_escape.txt") != NULL,
+          "HrSaveAttachToFile strips traversal path");
+    if (savedPath) { DeleteFileW(savedPath); CoTaskMemFree(savedPath); savedPath = NULL; }
+    g_mock_disp_name = "..";
+    CHECK(pSavA(&g_mock_msg, (HANDLE)(uintptr_t)1, &savedPath) == S_OK && savedPath != NULL &&
+          wcsstr(savedPath, L"..") == NULL && wcsstr(savedPath, L"attachment.dat") != NULL,
+          "HrSaveAttachToFile rejects '..' fallback");
+    if (savedPath) { DeleteFileW(savedPath); CoTaskMemFree(savedPath); }
 
     /* HrGetDisplayNameWithSizeForFile + HrAttachDataFromFile/Free */
     WCHAR disp[128] = {0};

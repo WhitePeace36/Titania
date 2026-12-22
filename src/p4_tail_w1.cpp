@@ -216,7 +216,9 @@ static bool probe_substr_array_w(DWORD count, LPWSTR *arr)
     return true;
 }
 
-static void rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &out, size_t &arg_bytes)
+} // namespace tt_p4_tail_w1
+
+void tt_rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &out, size_t &arg_bytes)
 {
     out.clear();
     out.reserve(in.size() + 16);
@@ -227,12 +229,16 @@ static void rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &ou
         if (i + 1 < n && in[i + 1] == '%') { out.append("%%"); i += 2; continue; }
         size_t start = i++;
         while (i < n && (in[i] == '-' || in[i] == '+' || in[i] == ' ' || in[i] == '#' || in[i] == '0')) i++;
-        if (i < n && in[i] == '*') { arg_bytes += sizeof(void *); i++; }
-        while (i < n && in[i] >= '0' && in[i] <= '9') i++;
+        while (i < n && (in[i] == '*' || (in[i] >= '0' && in[i] <= '9'))) {
+            if (in[i] == '*') arg_bytes += sizeof(void *);
+            i++;
+        }
         if (i < n && in[i] == '.') {
             i++;
-            if (i < n && in[i] == '*') { arg_bytes += sizeof(void *); i++; }
-            while (i < n && in[i] >= '0' && in[i] <= '9') i++;
+            while (i < n && (in[i] == '*' || (in[i] >= '0' && in[i] <= '9'))) {
+                if (in[i] == '*') arg_bytes += sizeof(void *);
+                i++;
+            }
         }
         size_t mod_start = i;
         bool has_len = false, is_64 = false;
@@ -271,6 +277,8 @@ static void rt_sanitize_fmt(const std::string &in, bool is_wide, std::string &ou
     }
 }
 
+namespace tt_p4_tail_w1 {
+
 static void rt_format_vprintf_a(LPCSTR fmt, tt_va_list ap)
 {
     if (!__builtin_expect(tt_debug, 0)) return;
@@ -278,15 +286,16 @@ static void rt_format_vprintf_a(LPCSTR fmt, tt_va_list ap)
     if (!read_guest_astr(fmt, raw, 4096)) return;
     std::string safe_fmt;
     size_t arg_bytes = 0;
-    rt_sanitize_fmt(raw, false, safe_fmt, arg_bytes);
+    tt_rt_sanitize_fmt(raw, false, safe_fmt, arg_bytes);
     if (arg_bytes > 0 && (!ap || !tt_mem_readable((const void *)ap, arg_bytes))) {
         TT_TRACE("rtutils: %s (bad va_list)\n", raw.c_str());
         return;
     }
     char buf[512];
     int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe_fmt.c_str(), (const void *)ap);
-    if (n >= 0) {
-        buf[(size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1] = 0;
+    if (n >= -1) {
+        size_t out_n = (n < 0 || (size_t)n >= sizeof(buf)) ? (sizeof(buf) - 1) : (size_t)n;
+        buf[out_n] = 0;
         TT_TRACE("rtutils: %s\n", buf);
     }
 }
@@ -299,15 +308,16 @@ static void rt_format_vprintf_w(LPCWSTR fmt, tt_va_list ap)
     std::string raw = tt_u16_to_utf8(wraw);
     std::string safe_fmt;
     size_t arg_bytes = 0;
-    rt_sanitize_fmt(raw, true, safe_fmt, arg_bytes);
+    tt_rt_sanitize_fmt(raw, true, safe_fmt, arg_bytes);
     if (arg_bytes > 0 && (!ap || !tt_mem_readable((const void *)ap, arg_bytes))) {
         TT_TRACE("rtutils: %s (bad va_list)\n", raw.c_str());
         return;
     }
     char buf[512];
     int n = tt_dbg_vsnprintf(buf, sizeof(buf) - 1, safe_fmt.c_str(), (const void *)ap);
-    if (n >= 0) {
-        buf[(size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1] = 0;
+    if (n >= -1) {
+        size_t out_n = (n < 0 || (size_t)n >= sizeof(buf)) ? (sizeof(buf) - 1) : (size_t)n;
+        buf[out_n] = 0;
         TT_TRACE("rtutils: %s\n", buf);
     }
 }
