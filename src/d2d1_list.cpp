@@ -80,7 +80,7 @@ HRESULT CommandList::check_geometry(ID2D1Geometry *g)
 static HRESULT check_bitmap(Device *dev, ID2D1Image *img)
 {
     auto b = bitmap_of(img, dev->factory);
-    return !b ? E_INVALIDARG : b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
+    return !b ? E_INVALIDARG : b->dev->factory != dev->factory ? D2DERR_WRONG_FACTORY : b->dev->dev == dev->dev ? S_OK : D2DERR_WRONG_RESOURCE_DOMAIN;
 }
 HRESULT CommandList::take_image(ID2D1Image *&img)
 {

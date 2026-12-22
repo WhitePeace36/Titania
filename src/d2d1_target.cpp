@@ -317,6 +317,7 @@ struct RT {
     {
         Mat inv;
         if (!bm || !bm->w || !bm->h) return false;
+        if (bm->dev->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
         if (bound_as_target(bm, false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
         if (!bm->srv) { set_error(D2DERR_INVALID_CALL); return false; }
@@ -576,6 +577,7 @@ struct RT {
     {
         auto bm = bitmap_of(bmp);
         if (!bm) { set_error(E_INVALIDARG); return false; }
+        if (bm->dev->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
         if (!bm->w || !bm->h) return false;
         if (bound_as_target(bm.get(), false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
@@ -866,6 +868,7 @@ void RT::push_layer(const D2D1_LAYER_PARAMETERS *lp, ID2D1Layer *layer, UINT ble
     if (layer) {
         lpin = live_pin<Layer>(layer, ObjKind::Layer);
         if (!lpin) { set_error(E_INVALIDARG); return; }
+        if (lpin->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return; }
     }
     if (lpin && lpin->in_use) { set_error(D2DERR_LAYER_ALREADY_IN_USE); return; }
     if (!can_draw()) return;
@@ -1369,6 +1372,7 @@ HRESULT WINAPI Bitmap::CopyFromRenderTarget(const D2D1_POINT_2U *dst, tt::IUnkno
     auto r = rt_of(rto);
     if (!r) return E_INVALIDARG;
     FLock l(dev->factory);
+    if (r->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (!r->target) return D2DERR_RECREATE_TARGET;   /* also when it records into a command list */
     if (!r->target->tex) return D2DERR_WRONG_STATE;
     if (r->dev != dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
@@ -2140,6 +2144,7 @@ template <class I> struct DCFront : RTFront<I> {
                 if (!usable) r->set_error(D2DERR_INVALID_TARGET);
             } else {
                 if (!b) { r->set_error(E_INVALIDARG); return; }
+                if (b->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
                 if (b->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
                 if (!b->rtv) { r->set_error(D2DERR_INVALID_TARGET); return; }
                 old_list = r->swap_list(nullptr);
@@ -2366,6 +2371,7 @@ template <class I> struct DCFront : RTFront<I> {
         {
             RTL;
             if (!z) { r->set_error(E_INVALIDARG); }
+            else if (z->dev->factory != r->factory) r->set_error(D2DERR_WRONG_FACTORY);
             else if (z->dev->dev != r->dev->dev) r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN);
             else if (z->stroked) this->DrawGeometry(z->geometry, b, z->width, z->style);
             else this->FillGeometry(z->geometry, b, nullptr);

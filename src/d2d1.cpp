@@ -479,6 +479,7 @@ HRESULT WINAPI Bitmap::CopyFromBitmap(const D2D1_POINT_2U *dst, ID2D1Bitmap *bmp
     auto s = bitmap_of(bmp);
     if (!s) return E_INVALIDARG;
     FLock l(dev->factory);
+    if (s->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (s->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     if (s->pf.format != pf.format) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     D2D1_RECT_U r = src ? sr : D2D1_RECT_U{ 0, 0, s->w, s->h };
