@@ -3388,6 +3388,7 @@ run "test_p6d_mods_locale_1440 (Phase 6 Wave 6D: native-before-builtin DLL proxy
 run "test_p7a_gpu_compute_1440 (Phase 7.1A: OpenCL.dll callback/ABI, nvcuda.dll CUDA passthrough, DirectML.dll COM & CPU compute)" "TEST_P7A_GPU_COMPUTE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7a_gpu_compute_1440.exe
 run "test_p7f1_seq_fuzz_core_1440 (Phase 7.2 Part 1: Core Runtime Differential Multi-Stage Stateful Sequence Fuzzer — io/vm_sync/ws2/user32/com)" "TEST_P7F1_SEQ_FUZZ_CORE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f1_seq_fuzz_core_1440.exe
 run "test_p7f2_seq_fuzz_sec_1440 (Phase 7.2 Part 2: stateful sequence fuzzer — winhttp/wininet, advapi/crypto, gdi/d2d1/dwrite/comctl32/shell32, mf/dshow/wasapi/input)" "TEST_P7F2_SEQ_FUZZ_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f2_seq_fuzz_sec_1440.exe
+run "test_p7m_realworld_matrix_1440 (Phase 7 Wave 7.5: Real-World Launcher, Engine & Installer Validation Matrix)" "TEST_P7M_REALWORLD_MATRIX_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7m_realworld_matrix_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
