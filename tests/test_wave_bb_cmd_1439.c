@@ -365,6 +365,70 @@ int main(void)
         (void)buf;
     }
 
+    /* 8. Review-BB regression pins: builtin/switch pipes, nested %CMDCMDLINE%, for+ext pipe,
+     *    for /f tokens= 64-bit/garbage/empty/reverse-range, copy locked concat source,
+     *    var_value LONG_MAX substring clamp, standalone call :missing_label errorlevel */
+    {
+        /* Builtin+switch in pipe must NOT trigger missing-path 255 abort */
+        put("rev_pipe.cmd",
+            "@echo off\r\n"
+            "echo/hello| more\r\n"
+            "mkdir dp & echo x>dp\\only.txt\r\n"
+            "dir/b dp| more\r\n"
+            "rd /s /q dp\r\n");
+        CHECK(batch("rev_pipe.cmd", "") == 0 &&
+              !strcmp(out, "hello\r\n\r\nonly.txt\r\n\r\n"));
+
+        /* Nested in-proc cmd.exe %CMDCMDLINE% reflects child cmdline, not parent */
+        put("rev_cmdline.cmd",
+            "@echo off\r\n"
+            "cmd /c \"echo %%CMDCMDLINE%%\"\r\n");
+        CHECK(batch("rev_cmdline.cmd", "") == 0 &&
+              strstr(out, "echo %CMDCMDLINE%") != NULL &&
+              strstr(out, "rev_cmdline.cmd") == NULL);
+
+        /* External .exe inside FOR in a pipe must run concurrently via OS pipe (not misclassified) */
+        put("rev_for_ext.cmd",
+            "@echo off\r\n"
+            "(for /l %%i in (1,1,1) do @reg.exe /?)| more\r\n");
+        CHECK(batch("rev_for_ext.cmd", "") == 0 && strstr(out, "REG Operation") != NULL);
+
+        /* for /f tokens= 64-bit overflow, trailing junk, multi-dash, empty, and valid reverse range 3-1,5 */
+        put("rev_toks.cmd",
+            "@echo off\r\n"
+            "(for /f \"tokens=4294967297\" %%i in (\"a b c d e\") do echo BAD1) 2>nul || echo OVF_ERR\r\n"
+            "(for /f \"tokens=1a\" %%i in (\"a b c d e\") do echo BAD2) 2>nul || echo JUNK_ERR\r\n"
+            "(for /f \"tokens=1-2-3\" %%i in (\"a b c d e\") do echo BAD3) 2>nul || echo DASH_ERR\r\n"
+            "(for /f \"tokens=\" %%i in (\"a b c d e\") do echo BAD4) 2>nul || echo EMPTY_ERR\r\n"
+            "for /f \"tokens=3-1,5\" %%i in (\"a b c d e\") do echo REV=%%i\r\n");
+        CHECK(batch("rev_toks.cmd", "") == 1 &&
+              !strcmp(out, "OVF_ERR\r\nJUNK_ERR\r\nDASH_ERR\r\nEMPTY_ERR\r\nREV=e\r\n"));
+
+        /* copy concat must fail when a source cannot be opened (locked exclusively) */
+        put("lk_a.txt", "AAA");
+        put("lk_b.txt", "BBB");
+        {
+            HANDLE hlock = CreateFileA("lk_b.txt", GENERIC_READ | GENERIC_WRITE, 0 /* no sharing */,
+                                       NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            CHECK(hlock != INVALID_HANDLE_VALUE);
+            int crc = cmd("copy /b lk_a.txt+lk_b.txt lk_out.txt");
+            CloseHandle(hlock);
+            CHECK(crc != 0);
+            DeleteFileA("lk_a.txt"); DeleteFileA("lk_b.txt"); DeleteFileA("lk_out.txt");
+        }
+
+        /* var_value huge substring len (no signed overflow UB) & standalone call :missing_label errorlevel */
+        put("rev_misc.cmd",
+            "@echo off\r\n"
+            "set V=abcdef\r\n"
+            "echo SUB=%V:~1,999999999999999999999%\r\n"
+            "call :no_such_label_xyz 2>nul\r\n"
+            "echo MISS_EL=%ERRORLEVEL%\r\n"
+            "cmd /v:on /c \"call :outside_lbl 2>nul & echo OUT_EL=!ERRORLEVEL!\"\r\n");
+        CHECK(batch("rev_misc.cmd", "") == 1 &&
+              !strcmp(out, "SUB=bcdef\r\nMISS_EL=1\r\nOUT_EL=1\r\n"));
+    }
+
     SetCurrentDirectoryA(tmp);
     snprintf(cmdbuf, sizeof cmdbuf, "C:\\windows\\system32\\cmd.exe /c \"rd /s /q \"%s\"\"", dir);
     run(cmdbuf);
