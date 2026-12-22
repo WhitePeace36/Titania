@@ -924,13 +924,7 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
         if (!empty && !cut && !image_nt_off(have.data(), got)) {
             const char *base = strrchr(path, '/');
             base = base ? base + 1 : path;
-            for (const char *d : stub_dlls) {
-                size_t dn = strlen(d);
-                if (!strncasecmp(base, d, dn) && !strcasecmp(base + dn, ".dll")) {
-                    old_stub = stub_of(have.data(), got, stub_file(d, true).c_str(), true);
-                    break;
-                }
-            }
+            old_stub = stub_of(have.data(), got, base, true);
         }
         if (!empty && !cut && !image_nt_off(have.data(), got) && !old_stub) return true;
         ours = true;
@@ -1146,6 +1140,38 @@ void tt_builtin_images_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s", wbem, image_file(d).c_str());
         all &= tt_builtin_image_file(d, img) && write_image(p, img);
     }
+#if !TT_64
+    /* A 32-bit-only prefix (before any 64-bit process runs) still needs authentic PE32+ DLL stubs in
+     * system32/ for WoW64 callers that disable FS redirection (version:info, msi:install). write_file()
+     * never overwrites existing full 64-bit images or native DLLs, and write_image() upgrades these
+     * stubs cleanly once a 64-bit process runs. */
+    char sys64[4096];
+    if (*tt_prefix_path(sys64, sizeof sys64, prefix, "drive_c/windows/system32") && safe_prefix_dir(sys64, nullptr)) {
+        static const char *const x86_only[] = {
+            "olepro32", "dmime", "dmstyle", "dmband", "dmcompos", "dmscript", "msscript.ocx",
+        };
+        auto is_x86_only = [](const char *name) {
+            for (const char *x : x86_only) if (!strcmp(name, x)) return true;
+            return false;
+        };
+        auto install_sys64_stub = [&](const char *dir, const char *d) {
+            std::string fn = image_file(d);
+            int wn = snprintf(p, sizeof p, "%s/%s", dir, fn.c_str());
+            if (wn < 0 || wn >= (int)sizeof p) { all = false; return; }
+            all &= write_file(p, stub_pe(true, fn.c_str(), true), fn.c_str(), true);
+        };
+        for (const char *d : image_dlls) if (!is_x86_only(d)) install_sys64_stub(sys64, d);
+        for (const char *d : { "qmgr", "wiaservc" }) install_sys64_stub(sys64, d);
+        char wbem64[4200];
+        int wn = snprintf(wbem64, sizeof wbem64, "%s/wbem", sys64);
+        bool wbem_skipped = false;
+        if (wn > 0 && wn < (int)sizeof wbem64 && safe_prefix_dir(wbem64, &wbem_skipped)) {
+            for (const char *d : wbem_image_dlls) install_sys64_stub(wbem64, d);
+        } else if (!wbem_skipped) {
+            all = false;
+        }
+    }
+#endif
     if (!key[0] || !all) return;
     temp_path(p, sizeof p, stamp);
     int fd = open(p, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1261,15 +1287,27 @@ bool tt_builtin_image_at(const char *unix_path);
 /* a stub DLL file or an image file of a builtin (never mapped as code: the loader serves the builtin) */
 bool tt_builtin_stub_file(const char *unix_path)
 {
-    /* review 75 F6: only a file named as one of the stub DLLs is read (no open per native DLL load) */
+    /* review 75 F6: only a file named as one of the stub/image DLLs is read (no open per native DLL load) */
     const char *base = strrchr(unix_path, '/');
     base = base ? base + 1 : unix_path;
-    const char *named = nullptr;
+    bool known_dll = false;
     for (const char *d : stub_dlls) {
         size_t n = strlen(d);
-        if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
+        if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) { known_dll = true; break; }
     }
-    if (named && file_is_stub(unix_path, stub_file(named, true).c_str(), true)) return true;
+    if (!known_dll) {
+        for (const char *d : image_dlls) {
+            size_t n = strlen(d);
+            if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) { known_dll = true; break; }
+        }
+    }
+    if (!known_dll) {
+        for (const char *d : wbem_image_dlls) {
+            size_t n = strlen(d);
+            if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) { known_dll = true; break; }
+        }
+    }
+    if (known_dll && file_is_stub(unix_path, base, true)) return true;
     for (const KernelStub &ks : kernel_stubs)
         if (!strcasecmp(base, ks.file)) return file_is_stub(unix_path, ks.file, is_dll_file(ks.file));
     for (const char *ds : driver_stubs)

@@ -256,7 +256,7 @@ std::vector<uint8_t> synth(const std::string &file)
 }
 
 /* the version block of a file, or false with the error set */
-bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
+bool block_of(LPCWSTR file, std::vector<uint8_t> &out, bool allow_loaded = true)
 {
     if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
@@ -265,6 +265,46 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
     std::string base = slash == std::string::npos ? n : n.substr(slash + 1), lbase;
     for (char c : base) lbase += (char)tolower((unsigned char)c);
     std::string stem = lbase.size() > 4 && lbase.compare(lbase.size() - 4, 4, ".dll") == 0 ? lbase.substr(0, lbase.size() - 4) : lbase;
+#if !TT_64
+    /* Win11 WoW64 (version:info test_wow64_redirection): GetFileVersionInfo resolves an already-loaded
+     * 32-bit module (whose LDR path is system32 via FS redirection) before opening the unredirected disk file. */
+    if (allow_loaded && tt_wow64_fsredir_off && slash != std::string::npos) {
+        typedef BOOL (WINAPI *gmhex_t)(DWORD, LPCWSTR, HMODULE *);
+        typedef HANDLE (WINAPI *frex_t)(HMODULE, LPCWSTR, LPCWSTR, WORD);
+        typedef HANDLE (WINAPI *lr_t)(HMODULE, HANDLE);
+        typedef void *(WINAPI *lkr_t)(HANDLE);
+        typedef DWORD (WINAPI *sr_t)(HMODULE, HANDLE);
+        typedef BOOL (WINAPI *fl_t)(HMODULE);
+        auto gmhex = (gmhex_t)tt_builtin_lookup("kernel32", "GetModuleHandleExW");
+        HMODULE hm = nullptr;
+        DWORD saved_redir = tt_wow64_fsredir_off;
+        tt_wow64_fsredir_off = 0;
+        BOOL found = gmhex && gmhex(0, file, &hm);
+        tt_wow64_fsredir_off = saved_redir;
+        if (found && hm) {
+            auto frex = (frex_t)tt_builtin_lookup("kernel32", "FindResourceExW");
+            auto lr = (lr_t)tt_builtin_lookup("kernel32", "LoadResource");
+            auto lkr = (lkr_t)tt_builtin_lookup("kernel32", "LockResource");
+            auto sr = (sr_t)tt_builtin_lookup("kernel32", "SizeofResource");
+            auto fl = (fl_t)tt_builtin_lookup("kernel32", "FreeLibrary");
+            HANDLE hr = frex ? frex(hm, (LPCWSTR)(uintptr_t)16 /* RT_VERSION */, (LPCWSTR)(uintptr_t)1, 0) : nullptr;
+            HANDLE hg = hr && lr ? lr(hm, hr) : nullptr;
+            const void *ptr = hg && lkr ? lkr(hg) : nullptr;
+            DWORD rsz = hr && sr ? sr(hm, hr) : 0;
+            bool ok = false;
+            if (ptr && rsz >= 6 && rsz <= (16u << 20) && tt_mem_readable(ptr, rsz)) {
+                out.assign((const uint8_t *)ptr, (const uint8_t *)ptr + rsz);
+                uint16_t total = 0;
+                memcpy(&total, out.data(), 2);
+                if (total > out.size()) { total = (uint16_t)out.size(); memcpy(out.data(), &total, 2); }
+                ok = true;
+            }
+            if (fl) fl(hm);
+            if (ok) { tt_set_last_error(0); return true; }
+        }
+    }
+#endif
+    (void)allow_loaded;
     char *u = tt_win_to_unix(n.c_str());
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
@@ -470,6 +510,22 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
     tt::U8 u((const WCHAR *)w.c_str());
     out = u.c_str();
     return true;
+}
+
+/* msi_package.cpp: fixed file version (MS << 32 | LS) straight from the on-disk file, without
+ * matching 32-bit modules loaded in the caller process (the Windows Installer service runs out-of-process). */
+uint64_t tt_version_disk_fixed(LPCWSTR file)
+{
+    std::vector<uint8_t> b;
+    if (!block_of(file, b, /*allow_loaded=*/false) || b.size() < 6) return 0;
+    const uint8_t *val = nullptr;
+    UINT len = 0;
+    bool text = false;
+    if (!query(b.data(), u"\\", &val, &len, &text) || text || !val || len < 16) return 0;
+    DWORD ms = 0, ls = 0;
+    memcpy(&ms, val + 8, 4);
+    memcpy(&ls, val + 12, 4);
+    return ((uint64_t)ms << 32) | ls;
 }
 
 static size_t version_raw_len(const std::vector<uint8_t> &b)

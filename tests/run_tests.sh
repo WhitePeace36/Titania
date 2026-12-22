@@ -3259,6 +3259,7 @@ run "p2_com_shell_script_1440 (Phase 2 Wave 1F: COM E_NOTIMPL burn-down across l
 run "p2_i386_media_p0_1440 (Phase 2 Wave 2C: MFCreateVideoMediaTypeFromVideoInfoHeader*/BitMapInfoHeaderEx MF_MT_DRM_FLAGS/PAD/CONTENT_HINT/PAN_SCAN flags parity & probing)" "TEST_P2_I386_MEDIA_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_media_p0_1440.exe
 run "p2_mshtml_w1_1440 (Phase 2 Wave 2A: mshtml protocol/misc/htmllocation/xmlhttprequest Win11 parity)" "TEST_P2_MSHTML_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_mshtml_w1_1440.exe
 run "test_p2_i386_net_sec_1440 (Phase 2 Wave 2E: i386 WinHTTP pack(4) CONNECTION_INFO/PROXY_SETTINGS_EX ABI, msxml_http worker unlock-after-free & re-entrant Release SelfPin UAFs, msxml3 DOM/XSLT)" "TEST_P2_I386_NET_SEC_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_net_sec_1440.exe
+run "test_p2_i386_winmm_msi_1440 (Phase 2 Wave 2G: i386 msacm32 cbDstLength=-4 probe+clamp, i386-only prefix system32 PE32+ stubs, WoW64 version.dll loaded-module precedence)" "TEST_P2_I386_WINMM_MSI_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_winmm_msi_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

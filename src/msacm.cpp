@@ -934,9 +934,33 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
     if (hdr.cbSrcLength > hdr.dwReservedDriver[0] || hdr.cbDstLength > hdr.dwReservedDriver[1]) return MMSYSERR_INVALPARAM;   /* grown since prepared */
     Converting busy(st);   /* before buffer probes: faulting large demand-zero buffers must report ACMERR_BUSY to concurrent Close */
     NTSTATUS pst = 0;
+    DWORD probe_dst = hdr.cbDstLength;
+#if !TT_64
+    /* 32-bit Windows (Lost Horizon bug 24723, msacm.c:968) allows huge cbDstLength (e.g. (DWORD)-4)
+     * in PrepareHeader+Convert; probe only the upper bound convert() can actually write, and clamp
+     * hdr.cbDstLength to that bound so convert() can never write past probed memory. */
+    if (hdr.cbDstLength) {
+        DWORD max_dst = 0;
+        if (st->kind == K_MP3) {
+            if (hdr.cbSrcLength && stream_size(st, hdr.cbSrcLength, &max_dst, true) == MMSYSERR_NOERROR) {
+                uint64_t cap = (uint64_t)max_dst + 16384ull * st->dst.align;
+                if (cap < probe_dst) probe_dst = (DWORD)cap;
+            }
+        } else if (hdr.cbSrcLength && stream_size(st, hdr.cbSrcLength, &max_dst, true) == MMSYSERR_NOERROR) {
+            uint64_t cap = (uint64_t)max_dst + (st->kind == K_PCM ? (uint64_t)st->dst.align : 0ull);
+            if (cap < probe_dst) probe_dst = (DWORD)cap;
+        } else if (hdr.cbSrcLength < st->src.align) {
+            probe_dst = 1;
+            hdr.cbDstLength = 0;
+        }
+    }
+#endif
     if ((hdr.cbSrcLength && (!hdr.pbSrc || !tt_probe_read_range(hdr.pbSrc, hdr.cbSrcLength, &pst))) ||
-        (hdr.cbDstLength && (!hdr.pbDst || !tt_probe_write_range(hdr.pbDst, hdr.cbDstLength, &pst))))
+        (probe_dst && (!hdr.pbDst || !tt_probe_write_range(hdr.pbDst, probe_dst, &pst))))
         return MMSYSERR_INVALPARAM;
+#if !TT_64
+    if (hdr.cbDstLength > probe_dst) hdr.cbDstLength = probe_dst;
+#endif
     h->fdwStatus &= ~STATUS_DONE;
     {
         tt::ScopedLock cl(st->convert_lock);

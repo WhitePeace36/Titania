@@ -8290,3 +8290,8 @@ tests/test_p2_mshtml_w1_1440.c ^p2_mshtml_w1_1440\b
 src/winhttp.cpp                      ^(test_p2_i386_net_sec_1440|winhttp|wave_1353_heap_web_mailslot_siblings)\b
 src/msxml_http.cpp                   ^(test_p2_i386_net_sec_1440|msxml)\b
 tests/test_p2_i386_net_sec_1440.c    ^test_p2_i386_net_sec_1440\b
+src/msacm.cpp                  ^(test_p2_i386_winmm_msi_1440|msacm|wave_1405_h4_sibs_safety)\b
+src/version.cpp                ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleton)\b
+src/msi_package.cpp            ^(test_p2_i386_winmm_msi_1440|msi|msi_patch)\b
+src/builtin_programs.cpp       ^(test_p2_i386_winmm_msi_1440|builtinprog|skeleton)\b
+tests/test_p2_i386_winmm_msi_1440.c ^test_p2_i386_winmm_msi_1440\b

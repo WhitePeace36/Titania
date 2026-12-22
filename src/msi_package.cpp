@@ -31,6 +31,8 @@
 #include "util/fnv1a.h"
 #include "util/win_path.h"
 
+extern uint64_t tt_version_disk_fixed(LPCWSTR file);   /* version.cpp */
+
 namespace msi {
 
 UIState ui{ 1 };   /* INSTALLUILEVEL_DEFAULT */
@@ -245,15 +247,9 @@ static bool parse_version(const ustr &s, uint64_t &v)
 }
 static uint64_t file_version(const ustr &path)
 {
-    DWORD h = 0;
-    DWORD n = api<DWORD (WINAPI *)(const WCHAR *, DWORD *)>("version", "GetFileVersionInfoSizeW")(wc(path), &h);
-    if (!n) return 0;
-    std::vector<uint8_t> b(n);
-    if (!api<BOOL (WINAPI *)(const WCHAR *, DWORD, DWORD, void *)>("version", "GetFileVersionInfoW")(wc(path), 0, n, b.data())) return 0;
-    struct VS_FIXED { DWORD sig, struc, ms, ls, pms, pls, mask, flags, os, type, sub, dms, dls; } *f = nullptr;
-    UINT len = 0;
-    if (!api<BOOL (WINAPI *)(void *, const WCHAR *, void **, UINT *)>("version", "VerQueryValueW")(b.data(), (const WCHAR *)u"\\", (void **)&f, &len) || !f || len < 16) return 0;   /* 16: up to ls */
-    return (uint64_t)f->ms << 32 | f->ls;
+    /* Windows Installer checks target files in its 64-bit service: always read the on-disk file,
+     * never a WoW64-redirected 32-bit module loaded inside a 32-bit caller (msi:install test_wow64). */
+    return ::tt_version_disk_fixed(wc(path));
 }
 ustr version_string(uint64_t v)
 {
