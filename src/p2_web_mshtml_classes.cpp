@@ -1574,6 +1574,59 @@ struct IWebBrowserPriv_m : tt::IUnknown {
 static constexpr GUID IID_IWebBrowserPriv_m = { 0x3050F804, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
 static constexpr GUID IID_IWebBrowserApp_m  = { 0x0002DF05, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
 
+struct DocCloseFn final : public IDispatch {
+    LONG refs_ = 1;
+    bool ie9_ = true;
+    struct DxSub final : public IDispatch {
+        DocCloseFn *f_;
+        explicit DxSub(DocCloseFn *f) : f_(f) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **pp) override { return f_->QueryInterface(r, pp); }
+        ULONG WINAPI AddRef() override { return f_->AddRef(); }
+        ULONG WINAPI Release() override { return f_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return f_->GetTypeInfoCount(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return f_->GetTypeInfo(i, l, t); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return f_->GetIDsOfNames(r, nm, c, l, d); }
+        HRESULT WINAPI Invoke(DISPID d, const GUID &r, LCID l, WORD fl, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return f_->Invoke(d, r, l, fl, dp, vr, ei, ae); }
+        virtual HRESULT WINAPI GetDispID(BSTR, DWORD, DISPID *pid) { if (pid && tt_mem_writable(pid, sizeof(DISPID))) *pid = -1; return DISP_E_UNKNOWNNAME; }
+        virtual HRESULT WINAPI InvokeEx(DISPID d, LCID l, WORD fl, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, void *) { return f_->Invoke(d, GUID{}, l, fl, dp, vr, ei, nullptr); }
+        virtual HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) { return E_NOTIMPL; }
+        virtual HRESULT WINAPI DeleteMemberByDispID(DISPID) { return E_NOTIMPL; }
+        virtual HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
+        virtual HRESULT WINAPI GetMemberName(DISPID, BSTR *p) { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return DISP_E_MEMBERNOTFOUND; }
+        virtual HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
+        virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    } dx_{ this };
+    explicit DocCloseFn(bool ie9) : ie9_(ie9) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE; GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        static constexpr GUID IID_IDispatchEx_l = { 0xA6EF9860, 0xC720, 0x11D0, { 0x93,0x37,0x00,0xA0,0xC9,0x0D,0xCA,0xA9 } };
+        if (giid == IID_IUnknown || giid == IID_IDispatch_m) { AddRef(); *ppv = static_cast<IDispatch *>(this); return S_OK; }
+        if (giid == IID_IDispatchEx_l) { AddRef(); *ppv = &dx_; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **t) override { if (t && tt_mem_writable(t, sizeof(void *))) *t = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+    HRESULT WINAPI Invoke(DISPID d, const GUID &, LCID, WORD fl, DISPPARAMS *, VARIANT *vr, EXCEPINFO *, UINT *) override
+    {
+        if (vr) { if (!tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(vr); }
+        if (d == 0 && (fl & (1 | 2))) {
+            if (!ie9_) return (HRESULT)0x80070005u /* E_ACCESSDENIED */;
+            if (vr) {
+                BSTR b = tt_SysAllocString(reinterpret_cast<const WCHAR *>(u"function close() { [native code] }"));
+                if (!b) return E_OUTOFMEMORY;
+                vr->vt = VT_BSTR; vr->bstrVal = b;
+            }
+            return S_OK;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+};
+
 class HtmlDocumentObj final : public IHTMLDocument2_m {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -2045,6 +2098,9 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
             old = std::move(o_->client_site_);
             o_->client_site_ = std::move(next);
             pthread_mutex_unlock(&o_->mu_);
+            if (!pClientSite && old) {
+                tt_mshtml::tt_mshtml_dom_close_activex(o_->dom_tree_);
+            }
             return S_OK;
         }
         HRESULT WINAPI GetClientSite(tt::IUnknown **ppClientSite) override
@@ -2874,8 +2930,14 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                     pthread_mutex_lock(&o_->mu_);
                     o_->ready_state_ = u"complete";
                     pthread_mutex_unlock(&o_->mu_);
+                    if (o_->script_host_) o_->script_host_->connect_scripts();
                     o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
                     o_->fire_readystatechange();
+                    bool fire_ol = false;
+                    pthread_mutex_lock(&o_->mu_);
+                    if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
+                    pthread_mutex_unlock(&o_->mu_);
+                    if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
                     if (hist_upd) {
                         static constexpr GUID CGID_Explorer_l = { 0x000214D0, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
                         VARIANT vh{}; tt_VariantInit(&vh); vh.vt = VT_I4; vh.lVal = 0;
@@ -2922,8 +2984,16 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
                 pthread_mutex_lock(&o_->mu_);
                 o_->ready_state_ = u"complete";
                 pthread_mutex_unlock(&o_->mu_);
+                if (!is_js && o_->script_host_) o_->script_host_->connect_scripts();
                 o_->fire_property_changed(-525 /* DISPID_READYSTATE */);
-                if (!is_js) o_->fire_readystatechange();
+                if (!is_js) {
+                    o_->fire_readystatechange();
+                    bool fire_ol = false;
+                    pthread_mutex_lock(&o_->mu_);
+                    if (!o_->body_onload_fired_) { o_->body_onload_fired_ = true; fire_ol = true; }
+                    pthread_mutex_unlock(&o_->mu_);
+                    if (fire_ol) tt_mshtml::tt_mshtml_dom_fire_body_onload(o_->dom_tree_);
+                }
             }
             if (ct) safe_guest_release(ct);
             if (edit && o_->doc_ext_) o_->doc_ext_->post_update_ui();
@@ -3175,6 +3245,188 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
         }
         LONG host_frame_count() override { return tt_mshtml::tt_mshtml_dom_frame_count(o_->dom_tree_); }
         HRESULT host_frame_item(VARIANT *idx, VARIANT *out) override { return tt_mshtml::tt_mshtml_dom_frame_item(o_->dom_tree_, idx, out); }
+        HRESULT host_exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag = false) override
+        {
+            if (o_->is_fragment_ || o_->is_detached_) return E_FAIL;
+            if (!o_->script_host_) o_->script_host_ = tt_mshtml::tt_mshtml_create_script_host(this);
+            if (!o_->script_host_) return E_OUTOFMEMORY;
+            return o_->script_host_->exec_script(code, lang, ret, is_script_tag);
+        }
+        HRESULT host_compile_event_handler(const std::u16string &code, const std::u16string &formal_params,
+                                           const std::u16string &lang, IDispatch **out_disp) override
+        {
+            if (o_->is_fragment_ || o_->is_detached_) return E_FAIL;
+            if (!o_->script_host_) o_->script_host_ = tt_mshtml::tt_mshtml_create_script_host(this);
+            if (!o_->script_host_) return E_OUTOFMEMORY;
+            return o_->script_host_->compile_procedure(code, formal_params, lang, out_disp);
+        }
+        HRESULT host_script_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
+        {
+            return o_->script_host_ ? o_->script_host_->get_script_dispid(name, grfdex, out_id)
+                                    : (HRESULT)0x80020006u;
+        }
+        HRESULT host_script_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                                   VARIANT *res, EXCEPINFO *ei, void *sp_caller) override
+        {
+            return o_->script_host_ ? o_->script_host_->invoke_script_dispid(id, lcid, flags, dp, res, ei, sp_caller)
+                                    : (HRESULT)0x80020003u;
+        }
+        HRESULT host_script_get_member_name(DISPID id, BSTR *out_name) override
+        {
+            return o_->script_host_ ? o_->script_host_->get_script_member_name(id, out_name)
+                                    : (HRESULT)0x80020003u;
+        }
+        HRESULT host_script_collect_garbage() override
+        {
+            return o_->script_host_ ? o_->script_host_->collect_garbage() : S_OK;
+        }
+        HRESULT host_get_named_element(const std::u16string &name, IDispatch **out_disp) override
+        {
+            return tt_mshtml::tt_mshtml_dom_get_named_element(o_->dom_tree_, name, out_disp);
+        }
+        HWND host_get_doc_hwnd() override
+        {
+            return o_->doc_ext_ ? o_->doc_ext_->get_doc_hwnd() : nullptr;
+        }
+        HRESULT host_get_cur_moniker(void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            ttcom::IMoniker *mk = nullptr;
+            HRESULT hr = o_->persist_moniker_.GetCurMoniker(&mk);
+            if (hr >= 0 && mk) *ppv = mk;
+            return hr;
+        }
+        HRESULT host_get_ole_container(void **ppv) override
+        {
+            static constexpr GUID IID_IOleContainer_l = { 0x0000011B, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+            return o_->QueryInterface(IID_IOleContainer_l, ppv);
+        }
+        HRESULT host_get_security_manager(void **ppv) override
+        {
+            static constexpr GUID IID_IInternetHostSecurityMgr_l = { 0x3AF280B6, 0xCB3F, 0x11D0, { 0x89,0x1E,0x00,0xC0,0x4F,0xB6,0xBF,0xC4 } };
+            return o_->QueryInterface(IID_IInternetHostSecurityMgr_l, ppv);
+        }
+        bool host_fetch_resource_text(const std::u16string &src_url, std::u16string &out_text) override
+        {
+            out_text.clear();
+            if (src_url.empty()) return false;
+            std::u16string full_url = src_url;
+            bool has_scheme = (src_url.find(u"://") != std::u16string::npos ||
+                               (src_url.size() >= 6 && tt_u16_ascii_ieq(src_url.substr(0, 6), "res://")));
+            if (!has_scheme) {
+                std::u16string base = host_get_url();
+                if (!base.empty()) {
+                    size_t q = base.find(u'?');
+                    if (q != std::u16string::npos) base = base.substr(0, q);
+                    size_t sl = base.rfind(u'/');
+                    if (sl != std::u16string::npos) {
+                        if (!src_url.empty() && src_url[0] == u'/') {
+                            size_t sc = base.find(u"://");
+                            size_t host_end = (sc != std::u16string::npos) ? base.find(u'/', sc + 3) : std::u16string::npos;
+                            full_url = (host_end != std::u16string::npos) ? (base.substr(0, host_end) + src_url) : (base + src_url);
+                        } else {
+                            full_url = base.substr(0, sl + 1) + src_url;
+                        }
+                    }
+                }
+            }
+            if (full_url.size() >= 6 && tt_u16_ascii_ieq(full_url.substr(0, 6), "res://")) {
+                std::vector<uint8_t> bytes;
+                if (load_res_url_bytes(full_url, bytes) && !bytes.empty()) {
+                    out_text = utf8_to_u16(bytes.data(), bytes.size());
+                    return true;
+                }
+                return false;
+            }
+            if (full_url.size() >= 7 &&
+                (tt_u16_ascii_ieq(full_url.substr(0, 7), "http://") ||
+                 tt_u16_ascii_ieq(full_url.substr(0, 8), "https://"))) {
+                typedef HRESULT (WINAPI *get_sess_fn)(DWORD, IInternetSession_m **, DWORD);
+                typedef HRESULT (WINAPI *create_uri_fn)(const WCHAR *, DWORD, DWORD_PTR, IUri_m **);
+                static void *gs_slot_, *cu_slot_;
+                auto const get_sess = (get_sess_fn)tt_cached_builtin(&gs_slot_, "urlmon", "CoInternetGetSession");
+                auto const create_uri = (create_uri_fn)tt_cached_builtin(&cu_slot_, "urlmon", "CreateUri");
+                IInternetSession_m *sess = nullptr;
+                IUri_m *uri = nullptr;
+                bool ok = false;
+                if (get_sess && create_uri &&
+                    ok_hr(get_sess(0, &sess, 0)) && sess &&
+                    ok_hr(create_uri(reinterpret_cast<const WCHAR *>(full_url.c_str()), 0, 0, &uri)) && uri) {
+                    IInternetProtocol_m *proto = nullptr;
+                    HRESULT bhr = E_FAIL;
+                    { tt::AppCall app; bhr = sess->CreateBinding(nullptr, reinterpret_cast<const WCHAR *>(full_url.c_str()), nullptr, nullptr, &proto, 0); }
+                    if (ok_hr(bhr) && proto && probe_com_obj(proto, 13)) {
+                        IInternetProtocolEx_m *pex = nullptr;
+                        HRESULT qhr = E_NOINTERFACE;
+                        { tt::AppCall app; qhr = proto->QueryInterface(IID_IInternetProtocolEx_m, reinterpret_cast<void **>(&pex)); }
+                        if (ok_hr(qhr) && pex && probe_com_obj(pex, 14)) {
+                            auto *sink = new (std::nothrow) MonProtSink(pex);
+                            if (sink) {
+                                HRESULT shr = E_FAIL;
+                                { tt::AppCall app; shr = pex->StartEx(uri, sink, &sink->bi_, 0, 0); }
+                                if (shr == (HRESULT)0x8000000Au) {
+                                    struct timespec dl{};
+                                    clock_gettime(CLOCK_MONOTONIC, &dl);
+                                    dl.tv_sec += 2;
+                                    for (int spins = 0; spins < 8; spins++) {
+                                        bool do_sw = false, is_done = false;
+                                        PROTOCOLDATA_m pd{};
+                                        pthread_mutex_lock(&sink->mu_);
+                                        while (!sink->has_switch_ && !sink->done_) {
+                                            int wr = pthread_cond_clockwait(&sink->cv_, &sink->mu_, CLOCK_MONOTONIC, &dl);
+                                            if (wr == EINTR) continue;
+                                            if (wr != 0) break;
+                                        }
+                                        if (sink->has_switch_) { do_sw = true; pd = sink->switch_pd_; sink->has_switch_ = false; }
+                                        is_done = sink->done_;
+                                        pthread_mutex_unlock(&sink->mu_);
+                                        if (do_sw) { tt::AppCall app; pex->Continue(&pd); }
+                                        if (is_done || !do_sw) break;
+                                    }
+                                }
+                                { tt::AppCall app; pex->Terminate(0); }
+                                sink->detach_proto();
+                                pthread_mutex_lock(&sink->mu_);
+                                if (!sink->body_.empty()) {
+                                    out_text = utf8_to_u16(reinterpret_cast<const uint8_t *>(sink->body_.data()), sink->body_.size());
+                                    ok = true;
+                                }
+                                pthread_mutex_unlock(&sink->mu_);
+                                sink->Release();
+                            }
+                            { tt::AppCall app; pex->Release(); }
+                        }
+                        { tt::AppCall app; proto->Release(); }
+                    }
+                }
+                if (uri)  { tt::AppCall app; uri->Release(); }
+                if (sess) { tt::AppCall app; sess->Release(); }
+                return ok;
+            }
+            return false;
+        }
+        HRESULT host_bind_activex_event(const std::u16string &target_id, const std::u16string &event_expr,
+                                        const std::u16string &code, const std::u16string &lang) override
+        {
+            std::u16string ev_name = event_expr;
+            std::u16string formal_params;
+            size_t lp = event_expr.find(u'(');
+            if (lp != std::u16string::npos) {
+                ev_name = event_expr.substr(0, lp);
+                size_t rp = event_expr.rfind(u')');
+                if (rp != std::u16string::npos && rp > lp + 1) {
+                    formal_params = event_expr.substr(lp + 1, rp - lp - 1);
+                }
+            }
+            while (!ev_name.empty() && (ev_name.back() == u' ' || ev_name.back() == u'\t')) ev_name.pop_back();
+            IDispatch *fn = nullptr;
+            HRESULT hr = host_compile_event_handler(code, formal_params, lang, &fn);
+            if (hr < 0 || !fn) return hr;
+            hr = tt_mshtml::tt_mshtml_dom_bind_activex_event(o_->dom_tree_, target_id, ev_name, fn);
+            if (tt_probe_com_iface(fn, 3, true)) { tt::AppCall app; fn->Release(); }
+            return hr;
+        }
         void host_set_active_elem(tt::IUnknown *elem) override
         {
             std::shared_ptr<tt::IUnknown> nb;
@@ -3308,11 +3560,13 @@ class HtmlDocumentObj final : public IHTMLDocument2_m {
     DocHostBridge           host_bridge_;
     std::shared_ptr<tt_mshtml::DomTree> dom_tree_;
     std::unique_ptr<tt_mshtml::IDocExtensions> doc_ext_;
+    std::unique_ptr<tt_mshtml::IScriptHost> script_host_;
     void                   *owned_window_ = nullptr;
     uintptr_t               doc_token_ = 0;
     bool                    is_xmlview_ = false;
     bool                    is_fragment_ = false;
     bool                    is_detached_ = false;
+    bool                    body_onload_fired_ = false;
     DWORD                   next_sink_cookie_ = 0;
     struct DocEventSink {
         DWORD cookie = 0;
@@ -3360,6 +3614,11 @@ public:
     {
         tt_mshtml::tt_mshtml_window_clear_timers_for_token(doc_token_);
         tt_mshtml::tt_mshtml_unregister_doc_host(doc_token_);
+        tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
+        if (script_host_) {
+            script_host_->close_all();
+            script_host_.reset();
+        }
         tt_mshtml::tt_mshtml_dom_detach_host(dom_tree_);
         if (owned_window_) {
             tt_mshtml::tt_mshtml_detach_owned_window(owned_window_);
@@ -3495,8 +3754,16 @@ public:
         }
         pthread_mutex_unlock(&mu_);
         if (reparse_open) {
+            tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, full_open, false);
         } else {
+            if (!append) {
+                tt_mshtml::tt_mshtml_dom_close_activex(dom_tree_);
+                if (script_host_) {
+                    script_host_->close_all();
+                    script_host_.reset();
+                }
+            }
             tt_mshtml::tt_mshtml_dom_ingest_html(dom_tree_, html, append);
         }
         std::u16string parsed_title = tt_mshtml::tt_mshtml_dom_get_title(dom_tree_);
@@ -3509,10 +3776,14 @@ public:
             } else {
                 body_html_ = html;
                 dirty_ = false;
+                body_onload_fired_ = false;
             }
         }
         ready_state_ = u"complete";
         pthread_mutex_unlock(&mu_);
+        if (!is_xmlview_ && !is_fragment_ && !is_detached_) {
+            tt_mshtml::tt_mshtml_dom_run_pending_scripts(dom_tree_);
+        }
     }
 
     std::u16string serialize_html()
@@ -3658,6 +3929,14 @@ public:
             { u"title", 1 }, { u"URL", 2 }, { u"readyState", 3 }, { u"body", 4 },
             { u"domain", 5 }, { u"cookie", 6 }, { u"charset", 7 }, { u"designMode", 8 },
             { u"write", 9 }, { u"writeln", 10 }, { u"open", 11 }, { u"close", 12 }, { u"clear", 13 },
+            { u"getElementById", 14 }, { u"createElement", 15 }, { u"createTextNode", 16 },
+            { u"getElementsByTagName", 17 }, { u"getElementsByName", 18 }, { u"getElementsByClassName", 19 },
+            { u"documentElement", 20 }, { u"head", 21 }, { u"parentWindow", 22 }, { u"all", 23 },
+            { u"scripts", 24 }, { u"forms", 25 }, { u"links", 26 }, { u"images", 27 }, { u"anchors", 28 },
+            { u"location", 29 }, { u"documentMode", 30 }, { u"compatMode", 31 },
+            { u"querySelector", 32 }, { u"querySelectorAll", 33 },
+            { u"addEventListener", 34 }, { u"removeEventListener", 35 },
+            { u"attachEvent", 36 }, { u"detachEvent", 37 }, { u"createDocumentFragment", 38 },
             { u"onstoragecommit", 1072 }, { u"onstorage", 1073 },
         };
         for (const DispEntry &e : kProps) {
@@ -3702,8 +3981,61 @@ public:
             if (id == 4) {
                 IHTMLElement_m *el = nullptr;
                 HRESULT hr = get_body(&el);
-                if (ok_hr(hr)) { res->vt = VT_DISPATCH; res->pdispVal = el; }
+                if (ok_hr(hr)) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
                 return hr;
+            }
+            if (id == 20) {
+                IHTMLElement_m *el = nullptr;
+                HRESULT hr = doc3_.get_documentElement(&el);
+                if (ok_hr(hr)) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 21) {
+                void *el = nullptr;
+                HRESULT hr = tt_mshtml::tt_mshtml_dom_get_head(dom_tree_, &el);
+                if (ok_hr(hr)) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(el); } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 22) {
+                void *w = nullptr;
+                HRESULT hr = get_parentWindow(&w);
+                if (ok_hr(hr)) { if (w) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(w); } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id >= 23 && id <= 29) {
+                void *obj = nullptr;
+                HRESULT hr = DISP_E_MEMBERNOTFOUND;
+                if (id == 23) hr = get_all(&obj);
+                else if (id == 24) hr = get_scripts(&obj);
+                else if (id == 25) hr = get_forms(&obj);
+                else if (id == 26) hr = get_links(&obj);
+                else if (id == 27) hr = get_images(&obj);
+                else if (id == 28) hr = get_anchors(&obj);
+                else if (id == 29) hr = get_location(&obj);
+                if (ok_hr(hr)) { if (obj) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(obj); } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 30) {
+                res->vt = VT_R4;
+                res->fltVal = tt_mshtml::tt_mshtml_dom_get_document_mode(dom_tree_);
+                return S_OK;
+            }
+            if (id == 31) {
+                BSTR b = nullptr;
+                HRESULT hr = alloc_bstr_out(tt_mshtml::tt_mshtml_dom_is_standards_mode(dom_tree_) ? u"CSS1Compat" : u"BackCompat", &b);
+                if (ok_hr(hr)) { res->vt = VT_BSTR; res->bstrVal = b; }
+                return hr;
+            }
+            if (id == 12) {
+                bool ie9 = !is_fragment_ && !is_detached_ && tt_mshtml::tt_mshtml_dom_get_document_mode(dom_tree_) >= 9.0f;
+                UINT argc = (p && tt_mem_readable(p, sizeof(DISPPARAMS))) ? p->cArgs : 0;
+                if (!is_method || (ie9 && argc == 0)) {
+                    auto *fn = new (std::nothrow) DocCloseFn(ie9);
+                    if (!fn) return E_OUTOFMEMORY;
+                    res->vt = VT_DISPATCH;
+                    res->pdispVal = fn;
+                    return S_OK;
+                }
             }
             BSTR b = nullptr;
             HRESULT hr = DISP_E_MEMBERNOTFOUND;
@@ -3714,8 +4046,11 @@ public:
             else if (id == 6) hr = get_cookie(&b);
             else if (id == 7) hr = get_charset(&b);
             else if (id == 8) hr = get_designMode(&b);
-            if (ok_hr(hr)) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
+            if (hr != DISP_E_MEMBERNOTFOUND) {
+                if (ok_hr(hr)) { res->vt = VT_BSTR; res->bstrVal = b; }
+                return hr;
+            }
+            if (!is_method) return DISP_E_MEMBERNOTFOUND;
         }
         if (is_put && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
             p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
@@ -3755,6 +4090,90 @@ public:
             }
             if (id == 12) return close();
             if (id == 13) return clear();
+            if (id == 14 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* getElementById */
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IHTMLElement_m *el = nullptr;
+                HRESULT hr = doc3_.getElementById(b, &el);
+                if (ok_hr(hr) && res) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
+                else if (el) el->Release();
+                return hr;
+            }
+            if (id == 15 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* createElement */
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IHTMLElement_m *el = nullptr;
+                HRESULT hr = createElement(b, &el);
+                if (ok_hr(hr) && res) { if (el) { res->vt = VT_DISPATCH; res->pdispVal = el; } else res->vt = VT_NULL; }
+                else if (el) el->Release();
+                return hr;
+            }
+            if (id == 16 && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) { /* createTextNode */
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                void *tn = nullptr;
+                std::u16string s;
+                if (b) read_wstr((const WCHAR *)b, s);
+                HRESULT hr = tt_mshtml::tt_mshtml_dom_create_text(dom_tree_, s, &tn);
+                if (ok_hr(hr) && res) { if (tn) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(tn); } else res->vt = VT_NULL; }
+                else if (tn) static_cast<tt::IUnknown *>(tn)->Release();
+                return hr;
+            }
+            if ((id == 17 || id == 18 || id == 19) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                std::u16string s;
+                if (b) read_wstr((const WCHAR *)b, s);
+                void *col = nullptr;
+                HRESULT hr = (id == 17) ? tt_mshtml::tt_mshtml_dom_get_elements_by_tag(dom_tree_, s, &col)
+                           : ((id == 18) ? tt_mshtml::tt_mshtml_dom_get_elements_by_name(dom_tree_, s, &col)
+                                         : tt_mshtml::tt_mshtml_dom_get_elements_by_class(dom_tree_, s, &col));
+                if (ok_hr(hr) && res) { if (col) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(col); } else res->vt = VT_NULL; }
+                else if (col) static_cast<tt::IUnknown *>(col)->Release();
+                return hr;
+            }
+            if ((id == 32 || id == 33) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 1 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, sizeof(VARIANT))) {
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                std::u16string s;
+                if (b) read_wstr((const WCHAR *)b, s);
+                void *r = nullptr;
+                HRESULT hr = tt_mshtml::tt_mshtml_dom_query_selector(dom_tree_, s, id == 33, &r);
+                if (ok_hr(hr) && res) { if (r) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(r); } else res->vt = VT_NULL; }
+                else if (r) static_cast<tt::IUnknown *>(r)->Release();
+                return hr;
+            }
+            if ((id == 34 || id == 35) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 2 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, (size_t)p->cArgs * sizeof(VARIANT))) {
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IDispatch *cb = (p->rgvarg[p->cArgs - 2].vt == VT_DISPATCH) ? p->rgvarg[p->cArgs - 2].pdispVal : nullptr;
+                VARIANT_BOOL cap = (p->cArgs >= 3 && p->rgvarg[p->cArgs - 3].vt == VT_BOOL) ? p->rgvarg[p->cArgs - 3].boolVal : VARIANT_FALSE;
+                return (id == 34) ? tt_mshtml::tt_mshtml_ev_add_listener(doc_ev_store_, b, cb, cap)
+                                  : tt_mshtml::tt_mshtml_ev_remove_listener(doc_ev_store_, b, cb, cap);
+            }
+            if (id == 38) { /* createDocumentFragment */
+                void *fr = nullptr;
+                HRESULT hr = tt_mshtml::tt_mshtml_dom_create_fragment(dom_tree_, &fr);
+                if (ok_hr(hr) && res) { if (fr) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(fr); } else res->vt = VT_NULL; }
+                else if (fr) static_cast<tt::IUnknown *>(fr)->Release();
+                return hr;
+            }
+            if ((id == 36 || id == 37) && p && tt_mem_readable(p, sizeof(DISPPARAMS)) && p->cArgs >= 2 &&
+                p->rgvarg && tt_mem_readable(p->rgvarg, (size_t)p->cArgs * sizeof(VARIANT))) {
+                BSTR b = nullptr;
+                if (!extract_variant_bstr(p->rgvarg[p->cArgs - 1], &b)) return DISP_E_TYPEMISMATCH;
+                IDispatch *cb = (p->rgvarg[p->cArgs - 2].vt == VT_DISPATCH) ? p->rgvarg[p->cArgs - 2].pdispVal : nullptr;
+                VARIANT_BOOL vb = VARIANT_FALSE;
+                HRESULT hr = (id == 36) ? doc3_.attachEvent(b, cb, &vb) : doc3_.detachEvent(b, cb);
+                if (id == 36 && ok_hr(hr) && res) { res->vt = VT_BOOL; res->boolVal = vb; }
+                return hr;
+            }
         }
         return DISP_E_MEMBERNOTFOUND;
     }

@@ -226,6 +226,8 @@ struct MshtmlTimerEntry {
     HWND hwnd = nullptr;
     bool is_interval = false;
     tt::ComBox<IDispatch> cb;
+    std::u16string code;
+    std::u16string lang;
 };
 
 struct MshtmlPostedMsg {
@@ -481,6 +483,7 @@ void tt_mshtml_post_update_ui(HWND hwnd, uintptr_t token, WPARAM kind)
 static void deliver_mshtml_timer(HWND hwnd, LONG id)
 {
     tt::ComBox<IDispatch> cb;
+    std::u16string code, lang;
     uintptr_t token = 0;
     bool is_interval = false;
     bool found = false;
@@ -488,6 +491,8 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
     for (size_t i = 0; i < g_mshtml_timers.size(); i++) {
         if (g_mshtml_timers[i].id == id && g_mshtml_timers[i].hwnd == hwnd) {
             cb = g_mshtml_timers[i].cb;
+            code = g_mshtml_timers[i].code;
+            lang = g_mshtml_timers[i].lang;
             token = g_mshtml_timers[i].doc_token;
             is_interval = g_mshtml_timers[i].is_interval;
             found = true;
@@ -513,6 +518,8 @@ static void deliver_mshtml_timer(HWND hwnd, LONG id)
         GUID iid_null{};
         { tt::AppCall app; d->Invoke(0, iid_null, 0, 1 /* DISPATCH_METHOD */, &dp, &res, &ei, nullptr); }
         tt_VariantClear(&res);
+    } else if (!code.empty()) {
+        host->host_exec_script(code, lang, nullptr, false);
     }
     host->host_release_inner();
 }
@@ -550,7 +557,38 @@ HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec
     pthread_mutex_lock(&g_mshtml_timer_mu);
     id = ++g_next_mshtml_timer_id;
     if (id <= 0) id = g_next_mshtml_timer_id = 1;
-    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, std::move(box) });
+    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, std::move(box), {}, {} });
+    pthread_mutex_unlock(&g_mshtml_timer_mu);
+
+    UINT delay = (msec < 1) ? 1u : (UINT)msec;
+    if (!set_timer(w, (UINT_PTR)id, delay, nullptr)) {
+        tt_mshtml_window_clear_timer(id);
+        return E_FAIL;
+    }
+    if (out_id) *out_id = id;
+    return S_OK;
+}
+
+HRESULT tt_mshtml_window_set_code_timer(uintptr_t doc_token, const std::u16string &code, const std::u16string &lang,
+                                        LONG msec, bool is_interval, LONG *out_id)
+{
+    if (out_id) {
+        if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
+        *out_id = 0;
+    }
+    if (!doc_token) return E_INVALIDARG;
+    HWND w = mshtml_thread_window();
+    if (!w) return E_FAIL;
+    typedef UINT_PTR (WINAPI *set_timer_fn)(HWND, UINT_PTR, UINT, void *);
+    static void *set_timer_slot_;
+    set_timer_fn const set_timer = (set_timer_fn)tt_cached_builtin(&set_timer_slot_, "user32", "SetTimer");
+    if (!set_timer) return E_FAIL;
+
+    LONG id = 0;
+    pthread_mutex_lock(&g_mshtml_timer_mu);
+    id = ++g_next_mshtml_timer_id;
+    if (id <= 0) id = g_next_mshtml_timer_id = 1;
+    g_mshtml_timers.push_back(MshtmlTimerEntry{ id, doc_token, w, is_interval, {}, code, lang });
     pthread_mutex_unlock(&g_mshtml_timer_mu);
 
     UINT delay = (msec < 1) ? 1u : (UINT)msec;

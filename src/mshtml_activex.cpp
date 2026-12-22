@@ -1,0 +1,1656 @@
+/*
+ * Trident <object> / ActiveX Control Host (mshtml_activex.cpp)
+ *
+ * Implements CoCreateInstance instantiation for <object classid="clsid:...">,
+ * IObjectSafety, IOleControl::FreezeEvents, IQuickActivate, IOleClientSite /
+ * IAdviseSinkEx / IPropertyNotifySink / IOleInPlaceSiteEx / IOleControlSite /
+ * IBindHost / IServiceProvider, IPropertyBag / IPropertyBag2 for <param>,
+ * IProvideClassInfo / IConnectionPoint event binding, IDispatch forwarding,
+ * arbitrary interface wrapping, and clean COM teardown.
+ */
+
+#include "mshtml_internal.h"
+#include "user.h"
+#include "util/ascii.h"
+#include "util/com_box.h"
+
+#include <cstddef>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace tt_mshtml {
+
+#define AX_GUID(name, l, w1, w2, b1,b2,b3,b4,b5,b6,b7,b8) \
+    static constexpr GUID name = { l, w1, w2, { b1,b2,b3,b4,b5,b6,b7,b8 } }
+
+AX_GUID(IID_IDispatch_ax,            0x00020400, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IDispatchEx_ax,          0xA6EF9860, 0xC720, 0x11D0, 0x93,0x37, 0x00,0xA0,0xC9,0x0D,0xCA,0xA9);
+AX_GUID(IID_IObjectSafety_ax,        0xCB5BDC81, 0x93C1, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+AX_GUID(IID_IOleObject_ax,           0x00000112, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleControl_ax,          0xB196B288, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA, 0x00,0x34,0x1D,0x07);
+AX_GUID(IID_IOleClientSite_ax,       0x00000118, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IAdviseSink_ax,          0x0000010F, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IAdviseSinkEx_ax,        0x3AF24290, 0x0C96, 0x11CE, 0xA0,0xCF, 0x00,0xAA, 0x00,0x60,0x0A,0xB8);
+AX_GUID(IID_IPropertyNotifySink_ax,  0x9BFBBC02, 0xEFF1, 0x101A, 0x84,0xED, 0x00,0xAA, 0x00,0x34,0x1D,0x07);
+AX_GUID(IID_IOleWindow_ax,           0x00000114, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleInPlaceSite_ax,      0x00000119, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleInPlaceSiteEx_ax,    0x9C2CAD80, 0x3424, 0x11CF, 0xB6,0x70, 0x00,0xAA, 0x00,0x4C,0xD6,0xD8);
+AX_GUID(IID_IOleInPlaceObject_ax,    0x00000113, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleInPlaceFrame_ax,     0x00000116, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleInPlaceUIWindow_ax,  0x00000115, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IOleControlSite_ax,      0xB196B289, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA, 0x00,0x34,0x1D,0x07);
+AX_GUID(IID_IBindHost_ax,            0xFC4801A1, 0x2BA9, 0x11CF, 0xA2,0x29, 0x00,0xAA, 0x00,0x3D,0x73,0x52);
+AX_GUID(IID_IServiceProvider_ax,     0x6D5140C1, 0x7436, 0x11CE, 0x80,0x34, 0x00,0xAA, 0x00,0x60,0x09,0xFA);
+AX_GUID(IID_IQuickActivate_ax,       0xCF51ED10, 0x62FE, 0x11CF, 0xBF,0x86, 0x00,0xA0, 0xC9,0x03,0x48,0x36);
+AX_GUID(IID_IViewObject_ax,          0x0000010D, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IViewObject2_ax,         0x00000127, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+AX_GUID(IID_IViewObjectEx_ax,        0x3AF24292, 0x0C96, 0x11CE, 0xA0,0xCF, 0x00,0xAA, 0x00,0x60,0x0A,0xB8);
+AX_GUID(IID_IPropertyBag_ax,         0x55272A00, 0x42CB, 0x11CE, 0x81,0x35, 0x00,0xAA, 0x00,0x4B,0xB8,0x51);
+AX_GUID(IID_IPropertyBag2_ax,        0x22F55882, 0x280B, 0x11D0, 0xA8,0xA9, 0x00,0xA0, 0xC9,0x0C,0x20,0x04);
+AX_GUID(IID_IPersistPropertyBag_ax,  0x37D84F60, 0x42CB, 0x11CE, 0x81,0x35, 0x00,0xAA, 0x00,0x4B,0xB8,0x51);
+AX_GUID(IID_IPersistStreamInit_ax,   0x7FD52380, 0x4E07, 0x101B, 0xAE,0x2D, 0x08,0x00, 0x2B,0x2E,0xC7,0x13);
+AX_GUID(IID_IProvideClassInfo_ax,    0xB196B283, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA, 0x00,0x34,0x1D,0x07);
+AX_GUID(IID_IProvideClassInfo2_ax,   0xA6BC3AC0, 0xDBAA, 0x11CE, 0x9D,0xE3, 0x00,0xAA, 0x00,0x4B,0xB8,0x51);
+AX_GUID(IID_IConnectionPointCont_ax, 0xB196B284, 0xBAB4, 0x101A, 0xB6,0x9C, 0x00,0xAA, 0x00,0x34,0x1D,0x07);
+AX_GUID(IID_IHTMLWindow2_ax,         0x332C4427, 0x26CB, 0x11D0, 0xB4,0x83, 0x00,0xC0, 0x4F,0xD9,0x01,0x19);
+
+static constexpr DISPID kDispidReadyState  = -525;
+static constexpr DISPID kDispidValid       = -524;
+static constexpr DISPID kDispidEnabled     = -514;
+static constexpr DISPID kDispidSecurityCtx = -5511;
+
+static constexpr HRESULT kDispEUnknown_ax  = (HRESULT)0x80020006u;
+static constexpr HRESULT kDispEMember_ax   = (HRESULT)0x80020003u;
+static constexpr HRESULT kDispEType_ax     = (HRESULT)0x80020005u;
+
+/* ================================================================== COM Interfaces (named namespace) */
+
+struct IObjectSafety_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *pdwSupported, DWORD *pdwEnabled) = 0;
+    virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD dwMask, DWORD dwEnabled) = 0;
+};
+
+struct IOleClientSite_ax : tt::IUnknown {
+    virtual HRESULT WINAPI SaveObject() = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
+    virtual HRESULT WINAPI GetContainer(void **ppContainer) = 0;
+    virtual HRESULT WINAPI ShowObject() = 0;
+    virtual HRESULT WINAPI OnShowWindow(BOOL fShow) = 0;
+    virtual HRESULT WINAPI RequestNewObjectLayout() = 0;
+};
+
+struct IAdviseSink_ax : tt::IUnknown {
+    virtual void WINAPI OnDataChange(void *pFormatetc, void *pStgmed) = 0;
+    virtual void WINAPI OnViewChange(DWORD dwAspect, LONG lindex) = 0;
+    virtual void WINAPI OnRename(void *pmk) = 0;
+    virtual void WINAPI OnSave() = 0;
+    virtual void WINAPI OnClose() = 0;
+};
+
+struct IAdviseSinkEx_ax : IAdviseSink_ax {
+    virtual void WINAPI OnViewStatusChange(DWORD dwViewStatus) = 0;
+};
+
+struct IPropertyNotifySink_ax : tt::IUnknown {
+    virtual HRESULT WINAPI OnChanged(DISPID dispID) = 0;
+    virtual HRESULT WINAPI OnRequestEdit(DISPID dispID) = 0;
+};
+
+struct IOleWindow_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
+    virtual HRESULT WINAPI ContextSensitiveHelp(BOOL fEnterMode) = 0;
+};
+
+struct OLEINPLACEFRAMEINFO_ax {
+    UINT cb;
+    BOOL fMDIApp;
+    HWND hwndFrame;
+    void *haccel;
+    UINT cAccelEntries;
+};
+
+struct IOleInPlaceSite_ax : IOleWindow_ax {
+    virtual HRESULT WINAPI CanInPlaceActivate() = 0;
+    virtual HRESULT WINAPI OnInPlaceActivate() = 0;
+    virtual HRESULT WINAPI OnUIActivate() = 0;
+    virtual HRESULT WINAPI GetWindowContext(void **ppFrame, void **ppDoc, RECT *lprcPosRect, RECT *lprcClipRect, OLEINPLACEFRAMEINFO_ax *lpFrameInfo) = 0;
+    virtual HRESULT WINAPI Scroll(SIZE scrollExtant) = 0;
+    virtual HRESULT WINAPI OnUIDeactivate(BOOL fUndoable) = 0;
+    virtual HRESULT WINAPI OnInPlaceDeactivate() = 0;
+    virtual HRESULT WINAPI DiscardUndoState() = 0;
+    virtual HRESULT WINAPI DeactivateAndUndo() = 0;
+    virtual HRESULT WINAPI OnPosRectChange(const RECT *lprcPosRect) = 0;
+};
+
+struct IOleInPlaceSiteEx_ax : IOleInPlaceSite_ax {
+    virtual HRESULT WINAPI OnInPlaceActivateEx(BOOL *pfNoRedraw, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI OnInPlaceDeactivateEx(BOOL fNoRedraw) = 0;
+    virtual HRESULT WINAPI RequestUIActivate() = 0;
+};
+
+struct IOleControlSite_ax : tt::IUnknown {
+    virtual HRESULT WINAPI OnControlInfoChanged() = 0;
+    virtual HRESULT WINAPI LockInPlaceActive(BOOL fLock) = 0;
+    virtual HRESULT WINAPI GetExtendedControl(IDispatch **ppDisp) = 0;
+    virtual HRESULT WINAPI TransformCoords(POINT *pPtlHimetric, void *pPtfContainer, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI TranslateAccelerator(MSG *pMsg, DWORD grfModifiers) = 0;
+    virtual HRESULT WINAPI OnFocus(BOOL fGotFocus) = 0;
+    virtual HRESULT WINAPI ShowPropertyFrame() = 0;
+};
+
+struct IBindHost_ax : tt::IUnknown {
+    virtual HRESULT WINAPI CreateMoniker(WCHAR *szName, void *pBC, void **ppmk, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI MonikerBindToStorage(void *pMk, void *pBC, void *pBSC, const GUID &riid, void **ppvObj) = 0;
+    virtual HRESULT WINAPI MonikerBindToObject(void *pMk, void *pBC, void *pBSC, const GUID &riid, void **ppvObj) = 0;
+};
+
+struct IServiceProvider_ax : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+
+struct IOleObject_ax : tt::IUnknown {
+    virtual HRESULT WINAPI SetClientSite(IOleClientSite_ax *pClientSite) = 0;
+    virtual HRESULT WINAPI GetClientSite(IOleClientSite_ax **ppClientSite) = 0;
+    virtual HRESULT WINAPI SetHostNames(const WCHAR *szContainerApp, const WCHAR *szContainerObj) = 0;
+    virtual HRESULT WINAPI Close(DWORD dwSaveOption) = 0;
+    virtual HRESULT WINAPI SetMoniker(DWORD dwWhichMoniker, void *pmk) = 0;
+    virtual HRESULT WINAPI GetMoniker(DWORD dwAssign, DWORD dwWhichMoniker, void **ppmk) = 0;
+    virtual HRESULT WINAPI InitFromData(void *pDataObject, BOOL fCreation, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI GetClipboardData(DWORD dwReserved, void **ppDataObject) = 0;
+    virtual HRESULT WINAPI DoVerb(LONG iVerb, MSG *lpmsg, IOleClientSite_ax *pActiveSite, LONG lindex, HWND hwndParent, const RECT *lprcPosRect) = 0;
+    virtual HRESULT WINAPI EnumVerbs(void **ppEnumOleVerb) = 0;
+    virtual HRESULT WINAPI Update() = 0;
+    virtual HRESULT WINAPI IsUpToDate() = 0;
+    virtual HRESULT WINAPI GetUserClassID(GUID *pClsid) = 0;
+    virtual HRESULT WINAPI GetUserType(DWORD dwFormOfType, WCHAR **pszUserType) = 0;
+    virtual HRESULT WINAPI SetExtent(DWORD dwDrawAspect, SIZE *psizel) = 0;
+    virtual HRESULT WINAPI GetExtent(DWORD dwDrawAspect, SIZE *psizel) = 0;
+    virtual HRESULT WINAPI Advise(IAdviseSink_ax *pAdvSink, DWORD *pdwConnection) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwConnection) = 0;
+    virtual HRESULT WINAPI EnumAdvise(void **ppenumAdvise) = 0;
+    virtual HRESULT WINAPI GetMiscStatus(DWORD dwAspect, DWORD *pdwStatus) = 0;
+    virtual HRESULT WINAPI SetColorScheme(void *pLogpal) = 0;
+};
+
+struct IOleControl_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetControlInfo(void *pCI) = 0;
+    virtual HRESULT WINAPI OnMnemonic(MSG *pMsg) = 0;
+    virtual HRESULT WINAPI OnAmbientPropertyChange(DISPID dispID) = 0;
+    virtual HRESULT WINAPI FreezeEvents(BOOL bFreeze) = 0;
+};
+
+struct IOleInPlaceObject_ax : IOleWindow_ax {
+    virtual HRESULT WINAPI InPlaceDeactivate() = 0;
+    virtual HRESULT WINAPI UIDeactivate() = 0;
+    virtual HRESULT WINAPI SetObjectRects(const RECT *lprcPosRect, const RECT *lprcClipRect) = 0;
+    virtual HRESULT WINAPI ReactivateAndUndo() = 0;
+};
+
+struct QACONTAINER_ax {
+    ULONG cbSize;
+    IOleClientSite_ax *pClientSite;
+    IAdviseSinkEx_ax *pAdviseSink;
+    IPropertyNotifySink_ax *pPropertyNotifySink;
+    tt::IUnknown *pUnkEventSink;
+    DWORD dwAmbientFlags;
+    DWORD colorFore;
+    DWORD colorBack;
+    void *pFont;
+    void *pUndoMgr;
+    DWORD dwAppearance;
+    LONG lcid;
+    void *hpal;
+    IBindHost_ax *pBindHost;
+    IOleControlSite_ax *pOleControlSite;
+    IServiceProvider_ax *pServiceProvider;
+};
+
+struct QACONTROL_ax {
+    ULONG cbSize;
+    DWORD dwMiscStatus;
+    DWORD dwViewStatus;
+    DWORD dwEventCookie;
+    DWORD dwPropNotifyCookie;
+    DWORD dwPointerActivationPolicy;
+};
+
+struct IQuickActivate_ax : tt::IUnknown {
+    virtual HRESULT WINAPI QuickActivate(QACONTAINER_ax *pQaContainer, QACONTROL_ax *pQaControl) = 0;
+    virtual HRESULT WINAPI SetContentExtent(SIZE *pSizel) = 0;
+    virtual HRESULT WINAPI GetContentExtent(SIZE *pSizel) = 0;
+};
+
+struct IViewObject_ax : tt::IUnknown {
+    virtual HRESULT WINAPI Draw(DWORD, LONG, void *, void *, HDC, HDC, const RECT *, const RECT *, void *, ULONG_PTR) = 0;
+    virtual HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **) = 0;
+    virtual HRESULT WINAPI Freeze(DWORD, LONG, void *, DWORD *) = 0;
+    virtual HRESULT WINAPI Unfreeze(DWORD) = 0;
+    virtual HRESULT WINAPI SetAdvise(DWORD aspects, DWORD advf, IAdviseSink_ax *pAdvSink) = 0;
+    virtual HRESULT WINAPI GetAdvise(DWORD *pAspects, DWORD *pAdvf, IAdviseSink_ax **ppAdvSink) = 0;
+};
+
+struct IViewObject2_ax : IViewObject_ax {
+    virtual HRESULT WINAPI GetExtent(DWORD dwDrawAspect, LONG lindex, void *ptd, SIZE *lpsizel) = 0;
+};
+
+struct IViewObjectEx_ax : IViewObject2_ax {
+    virtual HRESULT WINAPI GetRect(DWORD dwAspect, RECT *pRect) = 0;
+    virtual HRESULT WINAPI GetViewStatus(DWORD *pdwStatus) = 0;
+    virtual HRESULT WINAPI QueryHitPoint(DWORD, const RECT *, POINT, LONG, DWORD *) = 0;
+    virtual HRESULT WINAPI QueryHitRect(DWORD, const RECT *, const RECT *, LONG, DWORD *) = 0;
+    virtual HRESULT WINAPI GetNaturalExtent(DWORD, LONG, void *, HDC, void *, SIZE *) = 0;
+};
+
+struct IPropertyBag_ax : tt::IUnknown {
+    virtual HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Write(const WCHAR *pszPropName, VARIANT *pVar) = 0;
+};
+
+struct IPropertyBag2_ax : tt::IUnknown {
+    virtual HRESULT WINAPI Read(ULONG cProperties, void *pPropBag, void *pErrLog, VARIANT *pvarValue, HRESULT *phrError) = 0;
+    virtual HRESULT WINAPI Write(ULONG cProperties, void *pPropBag, VARIANT *pvarValue) = 0;
+    virtual HRESULT WINAPI CountProperties(ULONG *pcProperties) = 0;
+    virtual HRESULT WINAPI GetPropertyInfo(ULONG iProperty, ULONG cProperties, void *pPropBag, ULONG *pcProperties) = 0;
+    virtual HRESULT WINAPI LoadObject(const WCHAR *pstrName, DWORD dwHint, tt::IUnknown *pUnkObject, void *pErrLog) = 0;
+};
+
+struct IPersistPropertyBag_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_ax *pPropBag, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_ax *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
+};
+
+struct IPersistStreamInit_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(ULONGLONG *pCbSize) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+};
+
+struct IProvideClassInfo_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassInfo(::ITypeInfo **ppTI) = 0;
+};
+
+struct IConnectionPoint_ax : tt::IUnknown {
+    virtual HRESULT WINAPI GetConnectionInterface(GUID *pIID) = 0;
+    virtual HRESULT WINAPI GetConnectionPointContainer(void **ppCPC) = 0;
+    virtual HRESULT WINAPI Advise(tt::IUnknown *pUnkSink, DWORD *pdwCookie) = 0;
+    virtual HRESULT WINAPI Unadvise(DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI EnumConnections(void **ppEnum) = 0;
+};
+
+struct IConnectionPointContainer_ax : tt::IUnknown {
+    virtual HRESULT WINAPI EnumConnectionPoints(void **ppEnum) = 0;
+    virtual HRESULT WINAPI FindConnectionPoint(const GUID &riid, IConnectionPoint_ax **ppCP) = 0;
+};
+
+struct IDispatchEx_ax : IDispatch {
+    virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
+    virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                                    VARIANT *pvarRes, EXCEPINFO *pei, void *pspCaller) = 0;
+    virtual HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) = 0;
+    virtual HRESULT WINAPI DeleteMemberByDispID(DISPID id) = 0;
+    virtual HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) = 0;
+    virtual HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) = 0;
+    virtual HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) = 0;
+    virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) = 0;
+};
+
+/* Minimal dummy IOleInPlaceFrame for GetWindowContext */
+struct IOleInPlaceFrame_min : IOleWindow_ax {
+    virtual HRESULT WINAPI GetBorder(RECT *) = 0;
+    virtual HRESULT WINAPI RequestBorderSpace(const RECT *) = 0;
+    virtual HRESULT WINAPI SetBorderSpace(const RECT *) = 0;
+    virtual HRESULT WINAPI SetActiveObject(void *, const WCHAR *) = 0;
+    virtual HRESULT WINAPI InsertMenus(void *, void *) = 0;
+    virtual HRESULT WINAPI SetMenu(void *, void *, HWND) = 0;
+    virtual HRESULT WINAPI RemoveMenus(void *) = 0;
+    virtual HRESULT WINAPI SetStatusText(const WCHAR *) = 0;
+    virtual HRESULT WINAPI EnableModeless(BOOL) = 0;
+    virtual HRESULT WINAPI TranslateAccelerator(MSG *, WORD) = 0;
+};
+
+class AxDummyInPlaceFrame final : public IOleInPlaceFrame_min {
+    LONG refs_ = 1;
+    HWND hwnd_ = nullptr;
+public:
+    explicit AxDummyInPlaceFrame(HWND h) : hwnd_(h) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IOleWindow_ax ||
+            giid == IID_IOleInPlaceUIWindow_ax || giid == IID_IOleInPlaceFrame_ax) {
+            AddRef(); *ppv = static_cast<IOleInPlaceFrame_min *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetWindow(HWND *p) override { if (!p || !tt_mem_writable(p, sizeof(HWND))) return E_POINTER; *p = hwnd_; return S_OK; }
+    HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
+    HRESULT WINAPI GetBorder(RECT *r) override { if (r && tt_mem_writable(r, sizeof(RECT))) memset(r, 0, sizeof(RECT)); return S_OK; }
+    HRESULT WINAPI RequestBorderSpace(const RECT *) override { return S_OK; }
+    HRESULT WINAPI SetBorderSpace(const RECT *) override { return S_OK; }
+    HRESULT WINAPI SetActiveObject(void *, const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI InsertMenus(void *, void *) override { return S_OK; }
+    HRESULT WINAPI SetMenu(void *, void *, HWND) override { return S_OK; }
+    HRESULT WINAPI RemoveMenus(void *) override { return S_OK; }
+    HRESULT WINAPI SetStatusText(const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
+    HRESULT WINAPI TranslateAccelerator(MSG *, WORD) override { return S_FALSE; }
+};
+
+template <class T>
+static inline void ax_safe_release(T *&p)
+{
+    if (!p) return;
+    T *tmp = p;
+    p = nullptr;
+    if (tt_probe_com_iface(tmp, 3, true)) {
+        tt::AppCall app;
+        tmp->Release();
+    }
+}
+
+/* ================================================================== CLSID Parsing */
+
+static bool parse_clsid_attr(const std::u16string &raw, GUID *out)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && (raw[a] == u' ' || raw[a] == u'\t')) a++;
+    while (b > a && (raw[b - 1] == u' ' || raw[b - 1] == u'\t')) b--;
+    std::u16string s = raw.substr(a, b - a);
+    if (s.size() < 6 || !tt_u16_ascii_ieq(s.substr(0, 6), "clsid:")) return false;
+    std::u16string g = s.substr(6);
+    if (g.empty()) return false;
+    if (g.front() != u'{') g = u"{" + g + u"}";
+
+    using cfs_fn = HRESULT (WINAPI *)(const WCHAR *, GUID *);
+    static void *cfs_slot_ = nullptr;
+    auto cfs = reinterpret_cast<cfs_fn>(tt_cached_builtin(&cfs_slot_, "ole32", "CLSIDFromString"));
+    if (!cfs) return false;
+    return cfs(reinterpret_cast<const WCHAR *>(g.c_str()), out) >= 0;
+}
+
+/* ================================================================== IPropertyBag / IPropertyBag2 */
+
+class AxPropertyBag final : public IPropertyBag_ax {
+    LONG refs_ = 1;
+    std::vector<ActiveXParam> params_;
+
+    struct Bag2Sub final : IPropertyBag2_ax {
+        AxPropertyBag *b_;
+        explicit Bag2Sub(AxPropertyBag *b) : b_(b) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return b_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return b_->AddRef(); }
+        ULONG WINAPI Release() override { return b_->Release(); }
+        HRESULT WINAPI Read(ULONG, void *, void *, VARIANT *, HRESULT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Write(ULONG, void *, VARIANT *) override { return E_NOTIMPL; }
+        HRESULT WINAPI CountProperties(ULONG *pc) override
+        {
+            if (!pc || !tt_mem_writable(pc, sizeof(ULONG))) return E_POINTER;
+            *pc = (ULONG)b_->params_.size();
+            return S_OK;
+        }
+        HRESULT WINAPI GetPropertyInfo(ULONG, ULONG, void *, ULONG *pc) override
+        {
+            if (pc && tt_mem_writable(pc, sizeof(ULONG))) *pc = 0;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI LoadObject(const WCHAR *, DWORD, tt::IUnknown *, void *) override { return E_NOTIMPL; }
+    } bag2_{ this };
+
+    static bool eq_ci(const std::u16string &a, const std::u16string &b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+public:
+    explicit AxPropertyBag(std::vector<ActiveXParam> params) : params_(std::move(params)) {}
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IPropertyBag_ax) {
+            AddRef(); *ppv = static_cast<IPropertyBag_ax *>(this); return S_OK;
+        }
+        if (giid == IID_IPropertyBag2_ax) {
+            AddRef(); *ppv = static_cast<IPropertyBag2_ax *>(&bag2_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+
+    HRESULT WINAPI Read(const WCHAR *pszPropName, VARIANT *pVar, void *) override
+    {
+        if (!pszPropName || !pVar || !tt_mem_writable(pVar, sizeof(VARIANT))) return E_POINTER;
+        std::u16string nm;
+        if (!tt_read_guest_wstr(pszPropName, nm, 512)) return E_INVALIDARG;
+        const ActiveXParam *found = nullptr;
+        for (const auto &pr : params_) {
+            if (eq_ci(pr.name, nm)) { found = &pr; break; }
+        }
+        if (!found) return E_INVALIDARG; /* Must NOT modify *pVar when missing */
+
+        VARTYPE want_vt = pVar->vt;
+        BSTR b = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(found->value.c_str()),
+                                      (UINT)found->value.size());
+        if (!b) return E_OUTOFMEMORY;
+
+        if (want_vt == VT_EMPTY || want_vt == VT_BSTR) {
+            pVar->vt = VT_BSTR;
+            pVar->bstrVal = b;
+            return S_OK;
+        }
+
+        VARIANT src{}, dst{};
+        tt_VariantInit(&src);
+        tt_VariantInit(&dst);
+        src.vt = VT_BSTR;
+        src.bstrVal = b;
+
+        using vct_fn = HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE);
+        static void *vct_slot_ = nullptr;
+        auto vct = reinterpret_cast<vct_fn>(tt_cached_builtin(&vct_slot_, "oleaut32", "VariantChangeType"));
+        HRESULT hr = vct ? vct(&dst, &src, 0, want_vt) : kDispEType_ax;
+        tt_VariantClear(&src);
+        if (hr < 0) {
+            tt_VariantClear(&dst);
+            return kDispEType_ax; /* Must NOT modify *pVar on type mismatch */
+        }
+        *pVar = dst;
+        return S_OK;
+    }
+
+    HRESULT WINAPI Write(const WCHAR *, VARIANT *) override { return E_NOTIMPL; }
+};
+
+/* ================================================================== Generic 64-slot COM Interface Wrapper */
+
+struct AxWrappedIface {
+    void **lpVtbl;         /* offset 0 */
+    tt::IUnknown *inner;   /* offset sizeof(void*) */
+    tt::IUnknown *outer;
+    LONG refs;
+};
+static_assert(offsetof(AxWrappedIface, inner) == sizeof(void *), "AxWrappedIface::inner offset mismatch");
+
+static HRESULT WINAPI ax_wrap_qi(AxWrappedIface *self, const GUID &riid, void **ppv)
+{
+    HRESULT err = E_NOINTERFACE;
+    GUID giid{};
+    if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+    if (!self || !self->outer) return E_NOINTERFACE;
+    return self->outer->QueryInterface(giid, ppv);
+}
+
+static ULONG WINAPI ax_wrap_addref(AxWrappedIface *self)
+{
+    return (ULONG)__atomic_add_fetch(&self->refs, 1, __ATOMIC_ACQ_REL);
+}
+
+static ULONG WINAPI ax_wrap_release(AxWrappedIface *self)
+{
+    LONG r = __atomic_sub_fetch(&self->refs, 1, __ATOMIC_ACQ_REL);
+    if (r == 0) {
+        tt::IUnknown *in = self->inner;
+        tt::IUnknown *ou = self->outer;
+        delete self;
+        if (in && tt_probe_com_iface(in, 3, true)) { tt::AppCall app; in->Release(); }
+        if (ou) ou->Release();
+    }
+    return (ULONG)r;
+}
+
+/* Tail-call thunks preserving all registers, floats, XMMs, and stack alignment on both x64 & i386. */
+#if defined(__x86_64__)
+#define AX_WRAP_THUNK(N) \
+    extern "C" void tt_ax_wrap_thunk_##N(); \
+    __asm__( \
+        ".text\n" \
+        ".align 16\n" \
+        "tt_ax_wrap_thunk_" #N ":\n" \
+        "movq 8(%rcx), %rcx\n" \
+        "movq (%rcx), %rax\n" \
+        "jmpq *" #N "*8(%rax)\n" \
+    );
+#else
+#define AX_WRAP_THUNK(N) \
+    extern "C" void tt_ax_wrap_thunk_##N(); \
+    __asm__( \
+        ".text\n" \
+        ".align 16\n" \
+        "tt_ax_wrap_thunk_" #N ":\n" \
+        "movl 4(%esp), %eax\n" \
+        "movl 4(%eax), %eax\n" \
+        "movl %eax, 4(%esp)\n" \
+        "movl (%eax), %eax\n" \
+        "jmpl *" #N "*4(%eax)\n" \
+    );
+#endif
+
+AX_WRAP_THUNK(3)  AX_WRAP_THUNK(4)  AX_WRAP_THUNK(5)  AX_WRAP_THUNK(6)  AX_WRAP_THUNK(7)
+AX_WRAP_THUNK(8)  AX_WRAP_THUNK(9)  AX_WRAP_THUNK(10) AX_WRAP_THUNK(11) AX_WRAP_THUNK(12)
+AX_WRAP_THUNK(13) AX_WRAP_THUNK(14) AX_WRAP_THUNK(15) AX_WRAP_THUNK(16) AX_WRAP_THUNK(17)
+AX_WRAP_THUNK(18) AX_WRAP_THUNK(19) AX_WRAP_THUNK(20) AX_WRAP_THUNK(21) AX_WRAP_THUNK(22)
+AX_WRAP_THUNK(23) AX_WRAP_THUNK(24) AX_WRAP_THUNK(25) AX_WRAP_THUNK(26) AX_WRAP_THUNK(27)
+AX_WRAP_THUNK(28) AX_WRAP_THUNK(29) AX_WRAP_THUNK(30) AX_WRAP_THUNK(31) AX_WRAP_THUNK(32)
+AX_WRAP_THUNK(33) AX_WRAP_THUNK(34) AX_WRAP_THUNK(35) AX_WRAP_THUNK(36) AX_WRAP_THUNK(37)
+AX_WRAP_THUNK(38) AX_WRAP_THUNK(39) AX_WRAP_THUNK(40) AX_WRAP_THUNK(41) AX_WRAP_THUNK(42)
+AX_WRAP_THUNK(43) AX_WRAP_THUNK(44) AX_WRAP_THUNK(45) AX_WRAP_THUNK(46) AX_WRAP_THUNK(47)
+AX_WRAP_THUNK(48) AX_WRAP_THUNK(49) AX_WRAP_THUNK(50) AX_WRAP_THUNK(51) AX_WRAP_THUNK(52)
+AX_WRAP_THUNK(53) AX_WRAP_THUNK(54) AX_WRAP_THUNK(55) AX_WRAP_THUNK(56) AX_WRAP_THUNK(57)
+AX_WRAP_THUNK(58) AX_WRAP_THUNK(59) AX_WRAP_THUNK(60) AX_WRAP_THUNK(61) AX_WRAP_THUNK(62)
+AX_WRAP_THUNK(63)
+
+#undef AX_WRAP_THUNK
+
+static void *g_ax_wrap_vtbl[64] = {
+    reinterpret_cast<void *>(&ax_wrap_qi),
+    reinterpret_cast<void *>(&ax_wrap_addref),
+    reinterpret_cast<void *>(&ax_wrap_release),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_3),  reinterpret_cast<void *>(&tt_ax_wrap_thunk_4),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_5),  reinterpret_cast<void *>(&tt_ax_wrap_thunk_6),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_7),  reinterpret_cast<void *>(&tt_ax_wrap_thunk_8),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_9),  reinterpret_cast<void *>(&tt_ax_wrap_thunk_10),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_11), reinterpret_cast<void *>(&tt_ax_wrap_thunk_12),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_13), reinterpret_cast<void *>(&tt_ax_wrap_thunk_14),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_15), reinterpret_cast<void *>(&tt_ax_wrap_thunk_16),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_17), reinterpret_cast<void *>(&tt_ax_wrap_thunk_18),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_19), reinterpret_cast<void *>(&tt_ax_wrap_thunk_20),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_21), reinterpret_cast<void *>(&tt_ax_wrap_thunk_22),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_23), reinterpret_cast<void *>(&tt_ax_wrap_thunk_24),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_25), reinterpret_cast<void *>(&tt_ax_wrap_thunk_26),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_27), reinterpret_cast<void *>(&tt_ax_wrap_thunk_28),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_29), reinterpret_cast<void *>(&tt_ax_wrap_thunk_30),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_31), reinterpret_cast<void *>(&tt_ax_wrap_thunk_32),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_33), reinterpret_cast<void *>(&tt_ax_wrap_thunk_34),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_35), reinterpret_cast<void *>(&tt_ax_wrap_thunk_36),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_37), reinterpret_cast<void *>(&tt_ax_wrap_thunk_38),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_39), reinterpret_cast<void *>(&tt_ax_wrap_thunk_40),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_41), reinterpret_cast<void *>(&tt_ax_wrap_thunk_42),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_43), reinterpret_cast<void *>(&tt_ax_wrap_thunk_44),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_45), reinterpret_cast<void *>(&tt_ax_wrap_thunk_46),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_47), reinterpret_cast<void *>(&tt_ax_wrap_thunk_48),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_49), reinterpret_cast<void *>(&tt_ax_wrap_thunk_50),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_51), reinterpret_cast<void *>(&tt_ax_wrap_thunk_52),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_53), reinterpret_cast<void *>(&tt_ax_wrap_thunk_54),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_55), reinterpret_cast<void *>(&tt_ax_wrap_thunk_56),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_57), reinterpret_cast<void *>(&tt_ax_wrap_thunk_58),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_59), reinterpret_cast<void *>(&tt_ax_wrap_thunk_60),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_61), reinterpret_cast<void *>(&tt_ax_wrap_thunk_62),
+    reinterpret_cast<void *>(&tt_ax_wrap_thunk_63),
+};
+
+/* ================================================================== ActiveX Event Sink */
+
+class AxEventSink final : public IDispatch {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID source_iid_{};
+    std::unordered_map<DISPID, tt::ComBox<IDispatch>> handlers_;
+
+    ~AxEventSink()
+    {
+        handlers_.clear();
+        pthread_mutex_destroy(&mu_);
+    }
+
+public:
+    explicit AxEventSink(const GUID &src_iid) : source_iid_(src_iid) {}
+
+    void set_handler(DISPID id, IDispatch *h)
+    {
+        auto box = tt::ComBox<IDispatch>::retain(h);
+        tt::ComBox<IDispatch> old;
+        {
+            tt::ScopedLock l(mu_);
+            auto &slot = handlers_[id];
+            old = std::move(slot);
+            slot = std::move(box);
+        }
+    }
+
+    void clear_handlers()
+    {
+        std::unordered_map<DISPID, tt::ComBox<IDispatch>> old;
+        {
+            tt::ScopedLock l(mu_);
+            old.swap(handlers_);
+        }
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_ax || giid == source_iid_) {
+            AddRef(); *ppv = static_cast<IDispatch *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *p) override { if (!p || !tt_mem_writable(p, sizeof(UINT))) return E_POINTER; *p = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown_ax; }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID lcid, WORD, DISPPARAMS *dp,
+                          VARIANT *res, EXCEPINFO *ei, UINT *arg_err) override
+    {
+        if (res) {
+            if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit(res);
+        }
+        tt::ComBox<IDispatch> cb;
+        {
+            tt::ScopedLock l(mu_);
+            auto it = handlers_.find(id);
+            if (it != handlers_.end()) cb = it->second;
+        }
+        IDispatch *d = cb.get();
+        if (!d || !tt_probe_com_iface(d, 7, true)) return S_OK;
+
+        DISPPARAMS empty{};
+        DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
+        static const GUID kNull{};
+        tt::AppCall app;
+        return d->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, ei, arg_err);
+    }
+};
+
+/* ================================================================== Plugin Site (IOleClientSite + all sub-ifaces) */
+
+class ActiveXHostImpl;
+
+class AxPluginSite final : public IOleClientSite_ax {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IMshtmlDocumentHost *doc_host_ = nullptr; /* weak non-owning, cleared on close() */
+    ActiveXHostImpl *owner_ = nullptr;        /* weak non-owning, cleared on close() */
+    RECT pos_rect_{ 0, 0, 300, 200 };
+    bool ip_activated_ = false;
+    bool ui_active_ = false;
+    LONG ready_state_ = 4;
+
+    IMshtmlDocumentHost *lock_doc()
+    {
+        tt::ScopedLock l(mu_);
+        if (!doc_host_ || !doc_host_->host_try_addref()) return nullptr;
+        return doc_host_;
+    }
+
+    struct AdviseSub final : IAdviseSinkEx_ax {
+        AxPluginSite *s_; explicit AdviseSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        void WINAPI OnDataChange(void *, void *) override {}
+        void WINAPI OnViewChange(DWORD, LONG) override {}
+        void WINAPI OnRename(void *) override {}
+        void WINAPI OnSave() override {}
+        void WINAPI OnClose() override {}
+        void WINAPI OnViewStatusChange(DWORD) override {}
+    };
+
+    struct PropNotifSub final : IPropertyNotifySink_ax {
+        AxPluginSite *s_; explicit PropNotifSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI OnChanged(DISPID dispID) override
+        {
+            if (dispID == kDispidReadyState) s_->refresh_readystate_from_owner();
+            return S_OK;
+        }
+        HRESULT WINAPI OnRequestEdit(DISPID) override { return S_OK; }
+    };
+
+    struct AmbientDispSub final : IDispatch {
+        AxPluginSite *s_; explicit AmbientDispSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *p) override { if (!p || !tt_mem_writable(p, sizeof(UINT))) return E_POINTER; *p = 0; return S_OK; }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return kDispEUnknown_ax; }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+        {
+            if (!res || !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+            tt_VariantInit(res);
+            switch (id) {
+            case -709 /* DISPID_AMBIENT_USERMODE */:
+            case -714 /* DISPID_AMBIENT_SUPPORTSMNEMONICS */:
+            case -706 /* DISPID_AMBIENT_MESSAGEREFLECT */:
+                res->vt = VT_BOOL; res->boolVal = VARIANT_TRUE; return S_OK;
+            case -708 /* DISPID_AMBIENT_SHOWHATCHING */:
+            case -711 /* DISPID_AMBIENT_SHOWGRABHANDLES */:
+            case -713 /* DISPID_AMBIENT_DISPLAYASDEFAULT */:
+                res->vt = VT_BOOL; res->boolVal = VARIANT_FALSE; return S_OK;
+            case -716 /* DISPID_AMBIENT_APPEARANCE */:
+                res->vt = VT_I2; res->iVal = 0; return S_OK;
+            case -705 /* DISPID_AMBIENT_LOCALEID */:
+                res->vt = VT_I4; res->lVal = 0x0409; return S_OK;
+            default:
+                return kDispEMember_ax;
+            }
+        }
+    };
+
+    struct InPlaceSiteSub final : IOleInPlaceSiteEx_ax {
+        AxPluginSite *s_; explicit InPlaceSiteSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI GetWindow(HWND *phwnd) override
+        {
+            if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
+            *phwnd = nullptr;
+            if (auto *h = s_->lock_doc()) {
+                *phwnd = h->host_get_doc_hwnd();
+                h->host_release_inner();
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI ContextSensitiveHelp(BOOL) override { return S_OK; }
+        HRESULT WINAPI CanInPlaceActivate() override { return S_OK; }
+        HRESULT WINAPI OnInPlaceActivate() override { return S_OK; }
+        HRESULT WINAPI OnUIActivate() override
+        {
+            { tt::ScopedLock l(s_->mu_); s_->ui_active_ = true; }
+            return S_OK;
+        }
+        HRESULT WINAPI GetWindowContext(void **ppFrame, void **ppDoc, RECT *lprcPosRect, RECT *lprcClipRect, OLEINPLACEFRAMEINFO_ax *lpFrameInfo) override
+        {
+            HWND h = nullptr;
+            if (auto *dh = s_->lock_doc()) {
+                IOleWindow_ax *cwin = nullptr;
+                if (dh->host_get_client_site(IID_IOleInPlaceSite_ax, reinterpret_cast<void **>(&cwin)) >= 0 && cwin) {
+                    if (tt_probe_com_iface(cwin, 5, true)) { tt::AppCall app; cwin->GetWindow(&h); }
+                    ax_safe_release(cwin);
+                }
+                if (!h) h = dh->host_get_doc_hwnd();
+                dh->host_release_inner();
+            }
+            if (ppFrame && tt_mem_writable(ppFrame, sizeof(void *)))
+                *ppFrame = new (std::nothrow) AxDummyInPlaceFrame(h);
+            if (ppDoc && tt_mem_writable(ppDoc, sizeof(void *)))
+                *ppDoc = new (std::nothrow) AxDummyInPlaceFrame(h);
+            RECT r{};
+            { tt::ScopedLock l(s_->mu_); r = s_->pos_rect_; }
+            if (lprcPosRect && tt_mem_writable(lprcPosRect, sizeof(RECT))) *lprcPosRect = r;
+            if (lprcClipRect && tt_mem_writable(lprcClipRect, sizeof(RECT))) *lprcClipRect = r;
+            if (lpFrameInfo && tt_mem_writable(lpFrameInfo, sizeof(OLEINPLACEFRAMEINFO_ax))) {
+                memset(lpFrameInfo, 0, sizeof(OLEINPLACEFRAMEINFO_ax));
+                lpFrameInfo->cb = sizeof(OLEINPLACEFRAMEINFO_ax);
+                lpFrameInfo->hwndFrame = h;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI Scroll(SIZE) override { return S_OK; }
+        HRESULT WINAPI OnUIDeactivate(BOOL) override
+        {
+            { tt::ScopedLock l(s_->mu_); s_->ui_active_ = false; }
+            return S_OK;
+        }
+        HRESULT WINAPI OnInPlaceDeactivate() override { return S_OK; }
+        HRESULT WINAPI DiscardUndoState() override { return S_OK; }
+        HRESULT WINAPI DeactivateAndUndo() override { return S_OK; }
+        HRESULT WINAPI OnPosRectChange(const RECT *r) override
+        {
+            if (r && tt_mem_readable(r, sizeof(RECT))) {
+                tt::ScopedLock l(s_->mu_);
+                s_->pos_rect_ = *r;
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI OnInPlaceActivateEx(BOOL *pfNoRedraw, DWORD) override
+        {
+            bool first = false;
+            {
+                tt::ScopedLock l(s_->mu_);
+                if (!s_->ip_activated_) { s_->ip_activated_ = true; first = true; }
+            }
+            if (!first) return S_OK;
+            if (pfNoRedraw && tt_mem_writable(pfNoRedraw, sizeof(BOOL))) *pfNoRedraw = FALSE;
+            s_->query_owner_inplace_window();
+            return S_OK;
+        }
+        HRESULT WINAPI OnInPlaceDeactivateEx(BOOL) override { return S_OK; }
+        HRESULT WINAPI RequestUIActivate() override { return S_OK; }
+    };
+
+    struct CtrlSiteSub final : IOleControlSite_ax {
+        AxPluginSite *s_; explicit CtrlSiteSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI OnControlInfoChanged() override { return S_OK; }
+        HRESULT WINAPI LockInPlaceActive(BOOL) override { return S_OK; }
+        HRESULT WINAPI GetExtendedControl(IDispatch **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI TransformCoords(POINT *, void *, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI TranslateAccelerator(MSG *, DWORD) override { return S_FALSE; }
+        HRESULT WINAPI OnFocus(BOOL) override { return S_OK; }
+        HRESULT WINAPI ShowPropertyFrame() override { return E_NOTIMPL; }
+    };
+
+    struct BindHostSub final : IBindHost_ax {
+        AxPluginSite *s_; explicit BindHostSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI CreateMoniker(WCHAR *szName, void *, void **ppmk, DWORD) override
+        {
+            if (!ppmk || !tt_mem_writable(ppmk, sizeof(void *))) return E_POINTER;
+            *ppmk = nullptr;
+            void *base_mk = nullptr;
+            if (auto *h = s_->lock_doc()) {
+                h->host_get_cur_moniker(&base_mk);
+                h->host_release_inner();
+            }
+            using cum_fn = HRESULT (WINAPI *)(void *, const WCHAR *, void **);
+            static void *cum_slot_ = nullptr;
+            auto cum = reinterpret_cast<cum_fn>(tt_cached_builtin(&cum_slot_, "urlmon", "CreateURLMoniker"));
+            HRESULT hr = cum ? cum(base_mk, szName, ppmk) : E_FAIL;
+            if (base_mk) {
+                auto *u = static_cast<tt::IUnknown *>(base_mk);
+                if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+            }
+            return hr;
+        }
+        HRESULT WINAPI MonikerBindToStorage(void *, void *, void *, const GUID &, void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI MonikerBindToObject(void *, void *, void *, const GUID &, void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            return E_NOTIMPL;
+        }
+    };
+
+    struct SpSub final : IServiceProvider_ax {
+        AxPluginSite *s_; explicit SpSub(AxPluginSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **ppv) override
+        {
+            HRESULT err = E_NOINTERFACE;
+            GUID giid{}, gsvc{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            const GUID *ps = tt_refiid_ptr(svc);
+            if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
+            memcpy(&gsvc, ps, sizeof(GUID));
+            if (gsvc == IID_IBindHost_ax) return s_->QueryInterface(giid, ppv);
+            auto *h = s_->lock_doc();
+            if (!h) return E_NOINTERFACE;
+            HRESULT hr = E_NOINTERFACE;
+            if (gsvc == IID_IHTMLWindow2_ax) {
+                void *win = nullptr;
+                hr = h->host_get_parent_window(&win);
+                if (hr >= 0 && win) {
+                    hr = static_cast<tt::IUnknown *>(win)->QueryInterface(giid, ppv);
+                    static_cast<tt::IUnknown *>(win)->Release();
+                }
+            } else {
+                IServiceProvider_ax *csp = nullptr;
+                if (h->host_get_client_site(IID_IServiceProvider_ax, reinterpret_cast<void **>(&csp)) >= 0 && csp) {
+                    if (tt_probe_com_iface(csp, 4, true)) {
+                        tt::AppCall app;
+                        hr = csp->QueryService(gsvc, giid, ppv);
+                    }
+                    ax_safe_release(csp);
+                }
+                if (hr < 0) hr = h->host_query_service(gsvc, giid, ppv);
+            }
+            h->host_release_inner();
+            return hr;
+        }
+    };
+
+    AdviseSub      advise_{ this };
+    PropNotifSub   prop_notif_{ this };
+    AmbientDispSub ambient_{ this };
+    InPlaceSiteSub inplace_{ this };
+    CtrlSiteSub    ctrl_site_{ this };
+    BindHostSub    bind_host_{ this };
+    SpSub          sp_{ this };
+
+    ~AxPluginSite() { pthread_mutex_destroy(&mu_); }
+
+public:
+    AxPluginSite(IMshtmlDocumentHost *dh, ActiveXHostImpl *owner, LONG w, LONG h)
+        : doc_host_(dh), owner_(owner)
+    {
+        pos_rect_ = RECT{ 0, 0, w > 0 ? w : 300, h > 0 ? h : 200 };
+    }
+
+    void detach()
+    {
+        tt::ScopedLock l(mu_);
+        doc_host_ = nullptr;
+        owner_ = nullptr;
+    }
+
+    bool is_ui_active()
+    {
+        tt::ScopedLock l(mu_);
+        return ui_active_;
+    }
+
+    void set_pos_size(LONG w, LONG h)
+    {
+        tt::ScopedLock l(mu_);
+        if (w > 0) pos_rect_.right = pos_rect_.left + w;
+        if (h > 0) pos_rect_.bottom = pos_rect_.top + h;
+    }
+
+    RECT get_pos_rect()
+    {
+        tt::ScopedLock l(mu_);
+        return pos_rect_;
+    }
+
+    void set_ready_state(LONG rs)
+    {
+        tt::ScopedLock l(mu_);
+        ready_state_ = rs;
+    }
+
+    LONG get_ready_state()
+    {
+        tt::ScopedLock l(mu_);
+        return ready_state_;
+    }
+
+    void refresh_readystate_from_owner();
+    void query_owner_inplace_window();
+
+    IAdviseSinkEx_ax *advise_iface() { return &advise_; }
+    IPropertyNotifySink_ax *prop_notif_iface() { return &prop_notif_; }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IOleClientSite_ax) {
+            AddRef(); *ppv = static_cast<IOleClientSite_ax *>(this); return S_OK;
+        }
+        if (giid == IID_IAdviseSink_ax || giid == IID_IAdviseSinkEx_ax) {
+            AddRef(); *ppv = static_cast<IAdviseSinkEx_ax *>(&advise_); return S_OK;
+        }
+        if (giid == IID_IPropertyNotifySink_ax) {
+            AddRef(); *ppv = static_cast<IPropertyNotifySink_ax *>(&prop_notif_); return S_OK;
+        }
+        if (giid == IID_IDispatch_ax) {
+            AddRef(); *ppv = static_cast<IDispatch *>(&ambient_); return S_OK;
+        }
+        if (giid == IID_IOleWindow_ax || giid == IID_IOleInPlaceSite_ax || giid == IID_IOleInPlaceSiteEx_ax) {
+            AddRef(); *ppv = static_cast<IOleInPlaceSiteEx_ax *>(&inplace_); return S_OK;
+        }
+        if (giid == IID_IOleControlSite_ax) {
+            AddRef(); *ppv = static_cast<IOleControlSite_ax *>(&ctrl_site_); return S_OK;
+        }
+        if (giid == IID_IBindHost_ax) {
+            AddRef(); *ppv = static_cast<IBindHost_ax *>(&bind_host_); return S_OK;
+        }
+        if (giid == IID_IServiceProvider_ax) {
+            AddRef(); *ppv = static_cast<IServiceProvider_ax *>(&sp_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+
+    /* IOleClientSite */
+    HRESULT WINAPI SaveObject() override { return S_OK; }
+    HRESULT WINAPI GetMoniker(DWORD, DWORD dwWhichMoniker, void **ppmk) override
+    {
+        if (!ppmk || !tt_mem_writable(ppmk, sizeof(void *))) return E_POINTER;
+        *ppmk = nullptr;
+        if (dwWhichMoniker != 1 /* OLEWHICHMK_CONTAINER */) return E_NOTIMPL;
+        auto *h = lock_doc();
+        if (!h) return E_FAIL;
+        HRESULT hr = h->host_get_cur_moniker(ppmk);
+        h->host_release_inner();
+        return hr;
+    }
+    HRESULT WINAPI GetContainer(void **ppContainer) override
+    {
+        if (!ppContainer || !tt_mem_writable(ppContainer, sizeof(void *))) return E_POINTER;
+        *ppContainer = nullptr;
+        auto *h = lock_doc();
+        if (!h) return E_FAIL;
+        HRESULT hr = h->host_get_ole_container(ppContainer);
+        h->host_release_inner();
+        return hr;
+    }
+    HRESULT WINAPI ShowObject() override { return S_OK; }
+    HRESULT WINAPI OnShowWindow(BOOL) override { return S_OK; }
+    HRESULT WINAPI RequestNewObjectLayout() override { return S_OK; }
+};
+
+/* ================================================================== ActiveXHostImpl */
+
+class ActiveXHostImpl final : public IActiveXObjectHost {
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IMshtmlDocumentHost *doc_host_ = nullptr;
+    AxPluginSite *site_ = nullptr;
+    tt::IUnknown *unk_ = nullptr;
+    IOleObject_ax *ole_obj_ = nullptr;
+    IOleControl_ax *ole_ctrl_ = nullptr;
+    IOleInPlaceObject_ax *ip_obj_ = nullptr;
+    IDispatch *disp_ = nullptr;
+    IDispatchEx_ax *dispex_ = nullptr;
+    bool inplace_active_ = false;
+    bool closed_ = false;
+
+    /* Event connection point state */
+    bool has_ev_sink_ = false;
+    GUID ev_source_iid_{};
+    DWORD ev_cookie_ = 0;
+    AxEventSink *ev_sink_ = nullptr;
+    std::unordered_map<std::u16string, DISPID> ev_name_to_dispid_;
+
+    void probe_disp_prop(DISPID id, LONG *out_i4 = nullptr)
+    {
+        if (!disp_ || !tt_probe_com_iface(disp_, 7, true)) return;
+        DISPPARAMS dp{};
+        VARIANT res{};
+        tt_VariantInit(&res);
+        UINT arg_err = 0;
+        static const GUID kNull{};
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = disp_->Invoke(id, kNull, 0, 2 /* DISPATCH_PROPERTYGET */, &dp, &res, nullptr, &arg_err);
+        }
+        if (hr >= 0 && out_i4 && res.vt == VT_I4) *out_i4 = res.lVal;
+        tt_VariantClear(&res);
+    }
+
+    void activate_in_place(bool send_extent = true)
+    {
+        if (inplace_active_ || !ole_obj_ || !site_) return;
+        HWND hwnd = doc_host_ ? doc_host_->host_get_doc_hwnd() : nullptr;
+        RECT pos = site_->get_pos_rect();
+
+        if (tt_probe_com_iface(ole_obj_, 19, true)) {
+            if (send_extent) {
+                /* HIMETRIC extent (96 DPI: 1 px = 2540/96 himetric) */
+                SIZE sz{};
+                sz.cx = ((pos.right - pos.left) * 2540 + 48) / 96;
+                sz.cy = ((pos.bottom - pos.top) * 2540 + 48) / 96;
+                { tt::AppCall app; ole_obj_->SetExtent(1 /* DVASPECT_CONTENT */, &sz); }
+                SIZE got{};
+                { tt::AppCall app; ole_obj_->GetExtent(1 /* DVASPECT_CONTENT */, &got); }
+            }
+            {
+                tt::AppCall app;
+                ole_obj_->DoVerb(-5 /* OLEIVERB_INPLACEACTIVATE */, nullptr, site_, 0, hwnd, &pos);
+            }
+        }
+        inplace_active_ = true;
+
+        if (!ip_obj_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&ip_obj_)) < 0)
+                ip_obj_ = nullptr;
+        }
+        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 8, true)) {
+            HWND plug_hwnd = nullptr;
+            { tt::AppCall app; ip_obj_->GetWindow(&plug_hwnd); }
+            { tt::AppCall app; ip_obj_->SetObjectRects(&pos, &pos); }
+        }
+    }
+
+    bool discover_event_interface()
+    {
+        if (has_ev_sink_) return true;
+        if (!unk_ || !tt_probe_com_iface(unk_, 3, true)) return false;
+
+        IProvideClassInfo_ax *pci = nullptr;
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IProvideClassInfo_ax, reinterpret_cast<void **>(&pci)) < 0)
+                pci = nullptr;
+        }
+        if (!pci || !tt_probe_com_iface(pci, 4, true)) {
+            ax_safe_release(pci);
+            return false;
+        }
+        ::ITypeInfo *co_ti = nullptr;
+        HRESULT hr = E_FAIL;
+        { tt::AppCall app; hr = pci->GetClassInfo(&co_ti); }
+        ax_safe_release(pci);
+        if (hr < 0 || !co_ti || !tt_probe_com_iface(co_ti, 12, true)) {
+            ax_safe_release(co_ti);
+            return false;
+        }
+
+        /* Inspect coclass TYPEATTR to find IMPLTYPEFLAG_FDEFAULT | IMPLTYPEFLAG_FSOURCE */
+        ::TYPEATTR *ta = nullptr;
+        { tt::AppCall app; hr = co_ti->GetTypeAttr(&ta); }
+        ::ITypeInfo *src_ti = nullptr;
+        if (hr >= 0 && ta) {
+            WORD n = ta->cImplTypes;
+            for (WORD i = 0; i < n; i++) {
+                INT flags = 0;
+                { tt::AppCall app; hr = co_ti->GetImplTypeFlags(i, &flags); }
+                if (hr >= 0 && (flags & 0x3) == 0x3 /* IMPLTYPEFLAG_FDEFAULT | IMPLTYPEFLAG_FSOURCE */) {
+                    DWORD href = 0;
+                    { tt::AppCall app; hr = co_ti->GetRefTypeOfImplType(i, &href); }
+                    if (hr >= 0) {
+                        tt::AppCall app;
+                        if (co_ti->GetRefTypeInfo(href, &src_ti) < 0) src_ti = nullptr;
+                    }
+                    break;
+                }
+            }
+            { tt::AppCall app; co_ti->ReleaseTypeAttr(ta); }
+        }
+        ax_safe_release(co_ti);
+        if (!src_ti || !tt_probe_com_iface(src_ti, 12, true)) {
+            ax_safe_release(src_ti);
+            return false;
+        }
+
+        ::TYPEATTR *sta = nullptr;
+        { tt::AppCall app; hr = src_ti->GetTypeAttr(&sta); }
+        if (hr >= 0 && sta) {
+            ev_source_iid_ = sta->guid;
+            WORD nf = sta->cFuncs;
+            for (WORD i = 0; i < nf; i++) {
+                ::FUNCDESC *fd = nullptr;
+                { tt::AppCall app; hr = src_ti->GetFuncDesc(i, &fd); }
+                if (hr >= 0 && fd) {
+                    BSTR fnm = nullptr;
+                    UINT got = 0;
+                    { tt::AppCall app; src_ti->GetNames(fd->memid, &fnm, 1, &got); }
+                    if (got >= 1 && fnm) {
+                        std::u16string nm;
+                        if (tt_read_guest_wstr(fnm, nm, 256)) {
+                            for (char16_t &c : nm) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+                            ev_name_to_dispid_[nm] = fd->memid;
+                        }
+                        tt_SysFreeString(fnm);
+                    }
+                    { tt::AppCall app; src_ti->ReleaseFuncDesc(fd); }
+                }
+            }
+            { tt::AppCall app; src_ti->ReleaseTypeAttr(sta); }
+        }
+        ax_safe_release(src_ti);
+
+        /* Advise our AxEventSink onto the control's IConnectionPointContainer */
+        IConnectionPointContainer_ax *cpc = nullptr;
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
+                cpc = nullptr;
+        }
+        if (!cpc || !tt_probe_com_iface(cpc, 5, true)) {
+            ax_safe_release(cpc);
+            return false;
+        }
+        if (ole_ctrl_ && tt_probe_com_iface(ole_ctrl_, 6, true)) {
+            tt::AppCall app;
+            ole_ctrl_->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+        }
+        IConnectionPoint_ax *cp = nullptr;
+        { tt::AppCall app; hr = cpc->FindConnectionPoint(ev_source_iid_, &cp); }
+        ax_safe_release(cpc);
+        if (hr < 0 || !cp || !tt_probe_com_iface(cp, 7, true)) {
+            ax_safe_release(cp);
+            return false;
+        }
+        ev_sink_ = new (std::nothrow) AxEventSink(ev_source_iid_);
+        if (!ev_sink_) {
+            ax_safe_release(cp);
+            return false;
+        }
+        { tt::AppCall app; hr = cp->Advise(ev_sink_, &ev_cookie_); }
+        ax_safe_release(cp);
+        if (hr < 0) {
+            ev_sink_->Release();
+            ev_sink_ = nullptr;
+            return false;
+        }
+        has_ev_sink_ = true;
+        return true;
+    }
+
+public:
+    ActiveXHostImpl(IMshtmlDocumentHost *dh, LONG w, LONG h)
+        : doc_host_(dh), site_(new (std::nothrow) AxPluginSite(dh, this, w, h)) {}
+
+    ~ActiveXHostImpl() override
+    {
+        close();
+        pthread_mutex_destroy(&mu_);
+    }
+
+    void refresh_readystate()
+    {
+        LONG rs = 4;
+        probe_disp_prop(kDispidReadyState, &rs);
+        if (site_) site_->set_ready_state(rs);
+    }
+
+    void query_inplace_window()
+    {
+        if (!ip_obj_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IOleInPlaceObject_ax, reinterpret_cast<void **>(&ip_obj_)) < 0)
+                ip_obj_ = nullptr;
+        }
+        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 5, true)) {
+            HWND plug_hwnd = nullptr;
+            tt::AppCall app;
+            ip_obj_->GetWindow(&plug_hwnd);
+        }
+    }
+
+    bool init(const GUID &clsid, const std::vector<ActiveXParam> &params, bool has_params, bool is_attached)
+    {
+        if (!site_) return false;
+        using cci_fn = HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+        static void *cci_slot_ = nullptr;
+        auto cci = reinterpret_cast<cci_fn>(tt_cached_builtin(&cci_slot_, "ole32", "CoCreateInstance"));
+        if (!cci) return false;
+
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */ | 2 /* CLSCTX_INPROC_HANDLER */,
+                     &IID_IUnknown, reinterpret_cast<void **>(&unk_));
+        }
+        if (hr < 0 || !unk_ || !tt_probe_com_iface(unk_, 3, true)) {
+            ax_safe_release(unk_);
+            return false;
+        }
+
+        /* Respect IObjectSafety if implemented */
+        IObjectSafety_ax *safety = nullptr;
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IObjectSafety_ax, reinterpret_cast<void **>(&safety)) < 0)
+                safety = nullptr;
+        }
+        if (safety && tt_probe_com_iface(safety, 5, true)) {
+            DWORD sup = 0, ena = 0;
+            { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_ax, &sup, &ena); }
+            DWORD want = sup & 0x3u;
+            if (want) {
+                tt::AppCall app;
+                safety->SetInterfaceSafetyOptions(IID_IDispatch_ax, want, want);
+            }
+        }
+        ax_safe_release(safety);
+
+        /* Query IDispatch / IDispatchEx */
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IDispatch_ax, reinterpret_cast<void **>(&disp_)) < 0)
+                disp_ = nullptr;
+        }
+        if (disp_ && !tt_probe_com_iface(disp_, 7, true)) ax_safe_release(disp_);
+        if (disp_) {
+            tt::AppCall app;
+            if (disp_->QueryInterface(IID_IDispatchEx_ax, reinterpret_cast<void **>(&dispex_)) < 0)
+                dispex_ = nullptr;
+            if (dispex_ && !tt_probe_com_iface(dispex_, 15, true)) ax_safe_release(dispex_);
+        }
+
+        /* Query IOleObject & IOleControl */
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IOleObject_ax, reinterpret_cast<void **>(&ole_obj_)) < 0)
+                ole_obj_ = nullptr;
+        }
+        if (ole_obj_ && !tt_probe_com_iface(ole_obj_, 24, true)) ax_safe_release(ole_obj_);
+
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IOleControl_ax, reinterpret_cast<void **>(&ole_ctrl_)) < 0)
+                ole_ctrl_ = nullptr;
+        }
+        if (ole_ctrl_ && !tt_probe_com_iface(ole_ctrl_, 7, true)) ax_safe_release(ole_ctrl_);
+
+        if (ole_obj_) {
+            if (ole_ctrl_) {
+                tt::AppCall app;
+                ole_ctrl_->FreezeEvents(TRUE);
+            }
+
+            /* Try IQuickActivate first; fall back to GetMiscStatus + SetClientSite + IViewObject */
+            IQuickActivate_ax *qa = nullptr;
+            {
+                tt::AppCall app;
+                if (unk_->QueryInterface(IID_IQuickActivate_ax, reinterpret_cast<void **>(&qa)) < 0)
+                    qa = nullptr;
+            }
+            bool did_qa = false;
+            if (qa && tt_probe_com_iface(qa, 4, true)) {
+                QACONTAINER_ax qac{};
+                qac.cbSize = sizeof(qac);
+                qac.pClientSite = site_;
+                qac.pAdviseSink = site_->advise_iface();
+                qac.pPropertyNotifySink = site_->prop_notif_iface();
+                qac.dwAmbientFlags = 0x80u /* SUPPORTSMNEMONICS */ | 0x40u /* MESSAGEREFLECT */ | 0x04u /* USERMODE */;
+                qac.colorBack = 0xFFFFFFu;
+                QACONTROL_ax qactrl{};
+                qactrl.cbSize = sizeof(qactrl);
+                { tt::AppCall app; hr = qa->QuickActivate(&qac, &qactrl); }
+                did_qa = (hr >= 0);
+            }
+            ax_safe_release(qa);
+
+            if (!did_qa) {
+                DWORD misc = 0;
+                { tt::AppCall app; ole_obj_->GetMiscStatus(1 /* DVASPECT_CONTENT */, &misc); }
+                { tt::AppCall app; ole_obj_->SetClientSite(site_); }
+                IViewObjectEx_ax *voe = nullptr;
+                {
+                    tt::AppCall app;
+                    if (unk_->QueryInterface(IID_IViewObjectEx_ax, reinterpret_cast<void **>(&voe)) < 0)
+                        voe = nullptr;
+                }
+                if (voe && tt_probe_com_iface(voe, 12, true)) {
+                    { tt::AppCall app; voe->SetAdvise(1 /* DVASPECT_CONTENT */, 0, site_->advise_iface()); }
+                    DWORD vs = 0;
+                    { tt::AppCall app; voe->GetViewStatus(&vs); }
+                } else {
+                    IViewObject_ax *vo = nullptr;
+                    {
+                        tt::AppCall app;
+                        if (unk_->QueryInterface(IID_IViewObject_ax, reinterpret_cast<void **>(&vo)) < 0)
+                            vo = nullptr;
+                    }
+                    if (vo && tt_probe_com_iface(vo, 8, true)) {
+                        tt::AppCall app;
+                        vo->SetAdvise(1, 0, site_->advise_iface());
+                    }
+                    ax_safe_release(vo);
+                }
+                ax_safe_release(voe);
+            }
+        }
+
+        /* Load <param> properties via IPersistPropertyBag (or InitNew) */
+        IPersistPropertyBag_ax *ppb = nullptr;
+        {
+            tt::AppCall app;
+            if (unk_->QueryInterface(IID_IPersistPropertyBag_ax, reinterpret_cast<void **>(&ppb)) < 0)
+                ppb = nullptr;
+        }
+        if (ppb && tt_probe_com_iface(ppb, 6, true)) {
+            if (has_params || !params.empty()) {
+                auto *bag = new (std::nothrow) AxPropertyBag(params);
+                if (bag) {
+                    { tt::AppCall app; ppb->Load(bag, nullptr); }
+                    bag->Release();
+                }
+            } else {
+                tt::AppCall app;
+                ppb->InitNew();
+            }
+        } else {
+            IPersistStreamInit_ax *psi = nullptr;
+            {
+                tt::AppCall app;
+                if (unk_->QueryInterface(IID_IPersistStreamInit_ax, reinterpret_cast<void **>(&psi)) < 0)
+                    psi = nullptr;
+            }
+            if (psi && tt_probe_com_iface(psi, 9, true)) {
+                tt::AppCall app;
+                psi->InitNew();
+            }
+            ax_safe_release(psi);
+        }
+        ax_safe_release(ppb);
+
+        if (ole_ctrl_) {
+            tt::AppCall app;
+            ole_ctrl_->FreezeEvents(FALSE);
+        }
+
+        /* Probe initial READYSTATE */
+        refresh_readystate();
+
+        if (is_attached && ole_obj_) activate_in_place();
+        return true;
+    }
+
+    HRESULT get_object(IDispatch **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        if (closed_ || !disp_ || !tt_probe_com_iface(disp_, 7, true)) return E_FAIL;
+        probe_disp_prop(kDispidSecurityCtx);
+        { tt::AppCall app; disp_->AddRef(); }
+        *p = disp_;
+        return S_OK;
+    }
+
+    HRESULT get_ready_state(LONG *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+        *p = site_ ? site_->get_ready_state() : 4;
+        return S_OK;
+    }
+
+    HRESULT query_wrapped_iface(const GUID &iid, void **ppv, tt::IUnknown *outer_elem) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        if (closed_ || !unk_ || !outer_elem || !tt_probe_com_iface(unk_, 3, true)) return E_NOINTERFACE;
+
+        tt::IUnknown *inner = nullptr;
+        HRESULT hr = E_NOINTERFACE;
+        { tt::AppCall app; hr = unk_->QueryInterface(iid, reinterpret_cast<void **>(&inner)); }
+        if (hr < 0 || !inner || !tt_probe_com_iface(inner, 3, true)) {
+            ax_safe_release(inner);
+            return E_NOINTERFACE;
+        }
+        auto *wrap = new (std::nothrow) AxWrappedIface();
+        if (!wrap) {
+            ax_safe_release(inner);
+            return E_OUTOFMEMORY;
+        }
+        /* Match Trident wrapping refcount sequence (AddRef on wrap, Release original QI ref). */
+        { tt::AppCall app; inner->AddRef(); }
+        { tt::AppCall app; inner->Release(); }
+        outer_elem->AddRef();
+        wrap->lpVtbl = g_ax_wrap_vtbl;
+        wrap->inner = inner;
+        wrap->outer = outer_elem;
+        wrap->refs = 1;
+        *ppv = wrap;
+        return S_OK;
+    }
+
+    HRESULT forward_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
+    {
+        if (!out_id || !tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
+        *out_id = -1;
+        if (closed_ || !disp_ || name.empty()) return kDispEUnknown_ax;
+
+        BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
+        if (!bnm) return E_OUTOFMEMORY;
+        HRESULT hr = kDispEUnknown_ax;
+        if (dispex_ && tt_probe_com_iface(dispex_, 15, true)) {
+            tt::AppCall app;
+            hr = dispex_->GetDispID(bnm, grfdex, out_id);
+        } else if (tt_probe_com_iface(disp_, 7, true)) {
+            WCHAR *w = bnm;
+            static const GUID kNull{};
+            tt::AppCall app;
+            hr = disp_->GetIDsOfNames(kNull, &w, 1, 0, out_id);
+        }
+        tt_SysFreeString(bnm);
+        return hr;
+    }
+
+    HRESULT forward_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                           VARIANT *res, EXCEPINFO *ei, void *sp_caller) override
+    {
+        if (closed_ || !disp_ || !tt_probe_com_iface(disp_, 7, true)) return kDispEMember_ax;
+        probe_disp_prop(kDispidSecurityCtx);
+        EXCEPINFO local_ei{};
+        EXCEPINFO *use_ei = (ei && tt_mem_writable(ei, sizeof(EXCEPINFO))) ? ei : &local_ei;
+        DISPPARAMS empty{};
+        DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
+        if (dispex_ && tt_probe_com_iface(dispex_, 15, true)) {
+            tt::AppCall app;
+            return dispex_->InvokeEx(id, lcid, flags, use_dp, res, use_ei, sp_caller);
+        }
+        static const GUID kNull{};
+        tt::AppCall app;
+        return disp_->Invoke(id, kNull, lcid, flags, use_dp, res, use_ei, nullptr);
+    }
+
+    void on_size_changed(LONG w_px, LONG h_px) override
+    {
+        if (closed_) return;
+        if (site_) site_->set_pos_size(w_px, h_px);
+        if (ole_ctrl_ && tt_probe_com_iface(ole_ctrl_, 6, true)) {
+            tt::AppCall app;
+            ole_ctrl_->OnAmbientPropertyChange(-1 /* DISPID_UNKNOWN */);
+        }
+    }
+
+    void on_attached_to_doc() override
+    {
+        if (closed_) return;
+        if (ole_obj_ && !inplace_active_) activate_in_place(false);
+    }
+
+    HRESULT bind_event(const std::u16string &event_name, IDispatch *handler) override
+    {
+        if (closed_ || !handler) return E_FAIL;
+        if (!discover_event_interface() || !ev_sink_) return E_NOINTERFACE;
+        std::u16string key = event_name;
+        for (char16_t &c : key) if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+        auto it = ev_name_to_dispid_.find(key);
+        if (it == ev_name_to_dispid_.end()) return kDispEUnknown_ax;
+        ev_sink_->set_handler(it->second, handler);
+        return S_OK;
+    }
+
+    void close() override
+    {
+        if (closed_) return;
+        closed_ = true;
+
+        if (has_ev_sink_ && unk_ && tt_probe_com_iface(unk_, 3, true)) {
+            IConnectionPointContainer_ax *cpc = nullptr;
+            {
+                tt::AppCall app;
+                if (unk_->QueryInterface(IID_IConnectionPointCont_ax, reinterpret_cast<void **>(&cpc)) < 0)
+                    cpc = nullptr;
+            }
+            if (cpc && tt_probe_com_iface(cpc, 5, true)) {
+                IConnectionPoint_ax *cp = nullptr;
+                { tt::AppCall app; cpc->FindConnectionPoint(ev_source_iid_, &cp); }
+                if (cp && tt_probe_com_iface(cp, 7, true)) {
+                    tt::AppCall app;
+                    cp->Unadvise(ev_cookie_);
+                }
+                ax_safe_release(cp);
+            }
+            ax_safe_release(cpc);
+            has_ev_sink_ = false;
+        }
+        if (ev_sink_) {
+            ev_sink_->clear_handlers();
+            ev_sink_->Release();
+            ev_sink_ = nullptr;
+        }
+
+        if (ip_obj_ && tt_probe_com_iface(ip_obj_, 8, true)) {
+            if (site_ && site_->is_ui_active()) {
+                { tt::AppCall app; ip_obj_->UIDeactivate(); }
+                probe_disp_prop(kDispidValid);
+            }
+            if (inplace_active_) {
+                tt::AppCall app;
+                ip_obj_->InPlaceDeactivate();
+                inplace_active_ = false;
+            }
+        }
+        if (ole_obj_ && tt_probe_com_iface(ole_obj_, 7, true)) {
+            { tt::AppCall app; ole_obj_->Close(1 /* OLECLOSE_NOSAVE */); }
+            { tt::AppCall app; ole_obj_->SetClientSite(nullptr); }
+        }
+
+        if (site_) site_->detach();
+        ax_safe_release(ip_obj_);
+        ax_safe_release(ole_ctrl_);
+        ax_safe_release(ole_obj_);
+        ax_safe_release(dispex_);
+        ax_safe_release(disp_);
+        ax_safe_release(unk_);
+        if (site_) {
+            site_->Release();
+            site_ = nullptr;
+        }
+        doc_host_ = nullptr;
+    }
+};
+
+void AxPluginSite::refresh_readystate_from_owner()
+{
+    ActiveXHostImpl *ow = nullptr;
+    { tt::ScopedLock l(mu_); ow = owner_; }
+    if (ow) ow->refresh_readystate();
+}
+
+void AxPluginSite::query_owner_inplace_window()
+{
+    ActiveXHostImpl *ow = nullptr;
+    { tt::ScopedLock l(mu_); ow = owner_; }
+    if (ow) ow->query_inplace_window();
+}
+
+std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(
+    IMshtmlDocumentHost *doc_host,
+    const std::u16string &classid_str,
+    const std::vector<ActiveXParam> &params,
+    bool has_params_section,
+    bool is_attached,
+    LONG width_px,
+    LONG height_px)
+{
+    GUID clsid{};
+    if (!parse_clsid_attr(classid_str, &clsid)) return nullptr;
+    auto ax = std::make_shared<ActiveXHostImpl>(doc_host, width_px, height_px);
+    if (!ax->init(clsid, params, has_params_section, is_attached)) {
+        ax->close();
+        return nullptr;
+    }
+    return ax;
+}
+
+} // namespace tt_mshtml

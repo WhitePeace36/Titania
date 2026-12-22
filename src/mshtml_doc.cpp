@@ -59,6 +59,7 @@ DOC_GUID(IID_IProvideMultipleClassInfo_dc, 0xA7ABA9C1, 0x8983, 0x11CF, 0x8F,0x20
 DOC_GUID(IID_IOleDocumentSite_dc,          0xB722BCC7, 0x4E68, 0x101B, 0xA2,0xBC, 0x00,0xAA,0x00,0x40,0x47,0x70);
 DOC_GUID(IID_ITargetContainer_dc,          0x7847EC01, 0x2BEC, 0x11D0, 0x82,0xB4, 0x00,0xA0,0xC9,0x0C,0x29,0xC5);
 DOC_GUID(IID_IActiveScriptSite_dc,         0xDB01A1E3, 0xA42B, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+DOC_GUID(IID_IInternetHostSecurityMgr_dc,  0x3AF280B6, 0xCB3F, 0x11D0, 0x89,0x1E, 0x00,0xC0,0x4F,0xB6,0xBF,0xC4);
 DOC_GUID(CLSID_HTMLDocument_dc,            0x25336920, 0x03F9, 0x11CF, 0x8F,0xD0, 0x00,0xAA,0x00,0x68,0x6F,0x13);
 DOC_GUID(IID_IMarkupContainer_dc,          0x3050F5F9, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
 DOC_GUID(IID_IMarkupContainer2_dc,         0x3050F648, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
@@ -440,6 +441,12 @@ struct IActiveScriptSite_dc : tt::IUnknown {
     virtual HRESULT WINAPI OnLeaveScript() = 0;
 };
 
+struct IInternetHostSecurityManager_dc : tt::IUnknown {
+    virtual HRESULT WINAPI GetSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, DWORD_PTR dwReserved) = 0;
+    virtual HRESULT WINAPI ProcessUrlAction(DWORD dwAction, BYTE *pPolicy, DWORD cbPolicy, BYTE *pContext, DWORD cbContext, DWORD dwFlags, DWORD dwReserved) = 0;
+    virtual HRESULT WINAPI QueryCustomPolicy(const GUID &guidKey, BYTE **ppPolicy, DWORD *pcbPolicy, BYTE *pContext, DWORD cbContext, DWORD dwReserved) = 0;
+};
+
 struct IHTMLElementCol_min_dc : IDispatch {
     virtual HRESULT WINAPI toString(BSTR *String) = 0;
     virtual HRESULT WINAPI put_length(LONG v) = 0;
@@ -607,6 +614,13 @@ public:
     HWND doc_hwnd_ = nullptr;
     bool in_place_active_ = false;
     std::vector<std::u16string> named_dispids_;
+    struct DocExpando {
+        std::u16string name;
+        std::shared_ptr<VariantBox> val;
+        bool deleted = false;
+    };
+    std::vector<DocExpando> doc_expandos_;
+    static constexpr DISPID kDocExpandoBase = 0x20000;
 
     #define DOC_IUNK_DELEGATE \
         HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return e_->host_->host_qi_doc(r, p); } \
@@ -909,7 +923,54 @@ public:
         }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override
         {
-            if (id >= 0x10000 && (f & 2)) {
+            if (id >= kDocExpandoBase) {
+                if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
+                if (vr) tt_VariantInit(vr);
+                size_t idx = (size_t)(id - kDocExpandoBase);
+                const bool is_put = (f & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (f & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
+                const bool is_get = (f & 2 /* DISPATCH_PROPERTYGET */) != 0;
+                const bool is_call = (f & 1 /* DISPATCH_METHOD */) != 0;
+                if (is_put && dp && tt_mem_readable(dp, sizeof(DISPPARAMS)) && dp->cArgs >= 1 &&
+                    dp->rgvarg && tt_mem_readable(dp->rgvarg, sizeof(VARIANT))) {
+                    HRESULT hr = S_OK;
+                    auto box = VariantBox::copy_from(dp->rgvarg[0], &hr);
+                    if (!box) return hr;
+                    std::shared_ptr<VariantBox> old;
+                    pthread_mutex_lock(&e_->mu_);
+                    if (idx < e_->doc_expandos_.size()) {
+                        old = std::move(e_->doc_expandos_[idx].val);
+                        e_->doc_expandos_[idx].val = std::move(box);
+                        e_->doc_expandos_[idx].deleted = false;
+                        pthread_mutex_unlock(&e_->mu_);
+                        return S_OK;
+                    }
+                    pthread_mutex_unlock(&e_->mu_);
+                    return kDispEMember_dc;
+                }
+                std::shared_ptr<VariantBox> box;
+                bool ok = false;
+                pthread_mutex_lock(&e_->mu_);
+                if (idx < e_->doc_expandos_.size() && !e_->doc_expandos_[idx].deleted) {
+                    ok = true;
+                    box = e_->doc_expandos_[idx].val;
+                }
+                pthread_mutex_unlock(&e_->mu_);
+                if (!ok) return kDispEMember_dc;
+                if (is_call && !is_get && box && box->v.vt == VT_DISPATCH && box->v.pdispVal &&
+                    tt_probe_com_iface(box->v.pdispVal, 7, true)) {
+                    DISPPARAMS empty{};
+                    DISPPARAMS *use_dp = (dp && tt_mem_readable(dp, sizeof(DISPPARAMS))) ? dp : &empty;
+                    static const GUID kNull{};
+                    tt::AppCall app;
+                    return box->v.pdispVal->Invoke(0, kNull, l, 1 /* DISPATCH_METHOD */, use_dp, vr, ei, ae);
+                }
+                if (vr) {
+                    if (!box) { tt_VariantInit(vr); return S_OK; }
+                    return tt_VariantCopy(vr, &box->v);
+                }
+                return S_OK;
+            }
+            if (id >= 0x10000 && id < kDocExpandoBase && (f & 2)) {
                 if (vr && !tt_mem_writable(vr, sizeof(VARIANT))) return E_POINTER;
                 if (vr) tt_VariantInit(vr);
                 std::u16string nm;
@@ -950,7 +1011,7 @@ public:
             }
             return e_->host_->host_raw_dispatch()->Invoke(id, r, l, f, dp, vr, ei, ae);
         }
-        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
+        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
         {
             if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
             *pid = -1;
@@ -961,6 +1022,20 @@ public:
             std::u16string s;
             if (!tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), s, 256) || s.empty())
                 return kDispEUnknown_dc;
+            bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
+            bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
+            /* Check existing document expandos */
+            pthread_mutex_lock(&e_->mu_);
+            for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
+                if (e_->doc_expandos_[i].deleted) continue;
+                bool match = ci ? tt_u16_ieq(e_->doc_expandos_[i].name, s) : (e_->doc_expandos_[i].name == s);
+                if (match) {
+                    *pid = kDocExpandoBase + (DISPID)i;
+                    pthread_mutex_unlock(&e_->mu_);
+                    return S_OK;
+                }
+            }
+            pthread_mutex_unlock(&e_->mu_);
             bool found = false;
             void *el = nullptr;
             if (tt_mshtml_dom_get_element_by_id(e_->tree_, s, IID_IDispatch_dc, &el) >= 0 && el) {
@@ -976,7 +1051,25 @@ public:
                     col->Release();
                 }
             }
-            if (!found) return kDispEUnknown_dc;
+            if (!found) {
+                if (ensure) {
+                    pthread_mutex_lock(&e_->mu_);
+                    for (size_t i = 0; i < e_->doc_expandos_.size(); i++) {
+                        if (e_->doc_expandos_[i].name == s) {
+                            e_->doc_expandos_[i].deleted = false;
+                            *pid = kDocExpandoBase + (DISPID)i;
+                            pthread_mutex_unlock(&e_->mu_);
+                            return S_OK;
+                        }
+                    }
+                    DISPID did = kDocExpandoBase + (DISPID)e_->doc_expandos_.size();
+                    e_->doc_expandos_.push_back(DocExpando{ s, nullptr, false });
+                    pthread_mutex_unlock(&e_->mu_);
+                    *pid = did;
+                    return S_OK;
+                }
+                return kDispEUnknown_dc;
+            }
             pthread_mutex_lock(&e_->mu_);
             DISPID did = -1;
             for (size_t i = 0; i < e_->named_dispids_.size(); i++) {
@@ -1388,6 +1481,14 @@ public:
                 }
                 return E_NOINTERFACE;
             }
+            if (gsvc == IID_IInternetHostSecurityMgr_dc) {
+                if (giid == IID_IUnknown || giid == IID_IInternetHostSecurityMgr_dc) {
+                    e_->host_->host_addref();
+                    *ppv = static_cast<IInternetHostSecurityManager_dc *>(&e_->sec_mgr_);
+                    return S_OK;
+                }
+                return E_NOINTERFACE;
+            }
             if (gsvc == IID_IActiveScriptSite_dc) {
                 if (giid == IID_IUnknown || giid == IID_IActiveScriptSite_dc || giid == IID_IOleCommandTarget_dc)
                     return e_->host_->host_qi_doc(giid == IID_IActiveScriptSite_dc ? IID_IActiveScriptSite_dc : giid, ppv);
@@ -1543,6 +1644,103 @@ public:
         }
     };
 
+    struct HostSecMgrSub final : IInternetHostSecurityManager_dc {
+        DocExtensionsImpl *e_; explicit HostSecMgrSub(DocExtensionsImpl *e) : e_(e) {}
+        DOC_IUNK_DELEGATE
+        HRESULT WINAPI GetSecurityId(BYTE *pbSecurityId, DWORD *pcbSecurityId, DWORD_PTR) override
+        {
+            if (!pcbSecurityId || !tt_mem_writable(pcbSecurityId, sizeof(DWORD))) return E_POINTER;
+            std::u16string url = e_->host_->host_get_url();
+            if (url.empty()) url = u"about:blank";
+            auto parsed = tt_mshtml_parse_url(url);
+            std::string key;
+            for (char16_t c : parsed.protocol) key.push_back((c < 128) ? (char)c : '?');
+            if (!parsed.host.empty()) {
+                for (char16_t c : parsed.host) key.push_back((c < 128) ? (char)c : '?');
+            }
+            /* Standard 4-byte URLZONE_INTRANET/LOCAL (1) suffix */
+            DWORD need = (DWORD)key.size() + 4u;
+            if (!pbSecurityId || *pcbSecurityId < need) {
+                *pcbSecurityId = need;
+                return (HRESULT)0x8007007Au /* ERROR_INSUFFICIENT_BUFFER */;
+            }
+            if (!tt_mem_writable(pbSecurityId, need)) return E_POINTER;
+            memcpy(pbSecurityId, key.data(), key.size());
+            DWORD zone = 0; /* URLZONE_LOCAL_MACHINE */
+            memcpy(pbSecurityId + key.size(), &zone, 4);
+            *pcbSecurityId = need;
+            return S_OK;
+        }
+        HRESULT WINAPI ProcessUrlAction(DWORD, BYTE *pPolicy, DWORD cbPolicy, BYTE *, DWORD, DWORD, DWORD) override
+        {
+            if (!pPolicy || cbPolicy < sizeof(DWORD) || !tt_mem_writable(pPolicy, sizeof(DWORD))) return E_POINTER;
+            DWORD allow = 0; /* URLPOLICY_ALLOW */
+            memcpy(pPolicy, &allow, sizeof(DWORD));
+            return S_OK;
+        }
+        HRESULT WINAPI QueryCustomPolicy(const GUID &guidKey, BYTE **ppPolicy, DWORD *pcbPolicy, BYTE *pContext, DWORD cbContext, DWORD) override
+        {
+            if (ppPolicy) {
+                if (!tt_mem_writable(ppPolicy, sizeof(void *))) return E_POINTER;
+                *ppPolicy = nullptr;
+            }
+            if (pcbPolicy) {
+                if (!tt_mem_writable(pcbPolicy, sizeof(DWORD))) return E_POINTER;
+                *pcbPolicy = 0;
+            }
+            const GUID *pk = tt_refiid_ptr(guidKey);
+            if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
+            GUID gkey{};
+            memcpy(&gkey, pk, sizeof(GUID));
+            static constexpr GUID kConfirmSafety = { 0x10200490, 0xFA38, 0x11D0, { 0xAC,0x0E,0x00,0xA0,0xC9,0x0F,0xFF,0xC0 } };
+            if (!(gkey == kConfirmSafety)) return (HRESULT)0x800C0011u /* INET_E_DEFAULT_ACTION */;
+
+            struct ConfirmSafetyCtx {
+                GUID clsid;
+                tt::IUnknown *pUnk;
+                DWORD dwFlags;
+            };
+            if (!pContext || cbContext < sizeof(ConfirmSafetyCtx) || !tt_mem_readable(pContext, sizeof(ConfirmSafetyCtx)))
+                return E_INVALIDARG;
+            ConfirmSafetyCtx cs{};
+            memcpy(&cs, pContext, sizeof(cs));
+            DWORD policy = 3; /* URLPOLICY_DISALLOW */
+            if (cs.pUnk && tt_probe_com_iface(cs.pUnk, 3, true)) {
+                static constexpr GUID kIActiveScript = { 0xBB1A2AE1, 0xA4F9, 0x11CF, { 0x8F,0x20,0x00,0x80,0x5F,0x2C,0xD0,0x64 } };
+                tt::IUnknown *as_chk = nullptr;
+                { tt::AppCall app; if (cs.pUnk->QueryInterface(kIActiveScript, reinterpret_cast<void **>(&as_chk)) < 0) as_chk = nullptr; }
+                safe_guest_release_dc(as_chk);
+
+                IObjectSafety_dc *os = nullptr;
+                { tt::AppCall app; if (cs.pUnk->QueryInterface(IID_IObjectSafety_dc, reinterpret_cast<void **>(&os)) < 0) os = nullptr; }
+                if (os && tt_probe_com_iface(os, 5, true)) {
+                    DWORD sup = 0, ena = 0;
+                    HRESULT hr = E_FAIL;
+                    { tt::AppCall app; hr = os->GetInterfaceSafetyOptions(IID_IDispatchEx_dc, &sup, &ena); }
+                    DWORD mask = 0x01u /* CALLER */ | 0x08u /* SECURITY_MANAGER */;
+                    if (hr >= 0) {
+                        tt::AppCall app;
+                        hr = os->SetInterfaceSafetyOptions(IID_IDispatchEx_dc, mask & sup ? (mask & sup) : mask, mask & sup ? (mask & sup) : mask);
+                    }
+                    if (hr >= 0 && (cs.dwFlags & 1u /* CONFIRMSAFETYACTION_LOADOBJECT */)) {
+                        tt::AppCall app;
+                        hr = os->SetInterfaceSafetyOptions(IID_IDispatch_dc, 0x02u /* DATA */, 0x02u /* DATA */);
+                    }
+                    if (hr >= 0) policy = 0; /* URLPOLICY_ALLOW */
+                }
+                safe_guest_release_dc(os);
+            }
+            if (ppPolicy && pcbPolicy) {
+                BYTE *buf = static_cast<BYTE *>(tt_CoTaskMemAlloc(sizeof(DWORD)));
+                if (!buf) return E_OUTOFMEMORY;
+                memcpy(buf, &policy, sizeof(DWORD));
+                *ppPolicy = buf;
+                *pcbPolicy = sizeof(DWORD);
+            }
+            return S_OK;
+        }
+    };
+
     struct HtmlEditServicesSub final : IHTMLEditServices_dc {
         DocExtensionsImpl *e_; explicit HtmlEditServicesSub(DocExtensionsImpl *e) : e_(e) {}
         DOC_IUNK_DELEGATE
@@ -1583,6 +1781,7 @@ public:
     TargetContSub       target_cont_;
     ActiveScriptSiteSub script_site_;
     WindowForBindingUISub binding_ui_;
+    HostSecMgrSub       sec_mgr_;
     HtmlEditServicesSub edit_svc_;
 
     DocExtensionsImpl(IMshtmlDocumentHost *host, std::shared_ptr<DomTree> tree)
@@ -1592,7 +1791,7 @@ public:
           hlink_(this), doc_view_(this), ole_doc_(this), ole_cont_(this), ole_ctrl_(this),
           inplace_(this), inplace_active_(this), view_obj_(this), custom_doc_(this),
           safety_(this), service_prov_(this), support_err_(this), provide_cls_(this),
-          markup_cont_(this), target_cont_(this), script_site_(this), binding_ui_(this), edit_svc_(this) {}
+          markup_cont_(this), target_cont_(this), script_site_(this), binding_ui_(this), sec_mgr_(this), edit_svc_(this) {}
 
     void activate_in_place()
     {
@@ -1744,6 +1943,9 @@ public:
         }
         if (giid == IID_IActiveScriptSite_dc) {
             host_->host_addref(); *ppv = static_cast<IActiveScriptSite_dc *>(&script_site_); return S_OK;
+        }
+        if (giid == IID_IInternetHostSecurityMgr_dc) {
+            host_->host_addref(); *ppv = static_cast<IInternetHostSecurityManager_dc *>(&sec_mgr_); return S_OK;
         }
         return E_NOINTERFACE;
     }

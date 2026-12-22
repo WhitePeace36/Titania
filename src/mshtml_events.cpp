@@ -1967,8 +1967,27 @@ bool tt_mshtml_dispatch_event(const std::shared_ptr<EventData> &ev,
             pthread_mutex_unlock(&node.store->mu_);
         }
 
-        if (on_h && on_h->v.vt == VT_DISPATCH && on_h->v.pdispVal && !imm_stopped())
+        if (on_h && on_h->v.vt == VT_DISPATCH && on_h->v.pdispVal && !imm_stopped()) {
             invoke_event_handler(on_h->v.pdispVal, node.this_disp, ie9_ev_arg, false, ie9, ev);
+        } else if (!imm_stopped() && host) {
+            std::u16string inline_code;
+            bool have_code = false;
+            if (on_h && on_h->v.vt == VT_BSTR && on_h->v.bstrVal) {
+                have_code = read_bstr_ev(on_h->v.bstrVal, inline_code) && !inline_code.empty();
+            } else if (!on_h && node.get_inline_attr) {
+                have_code = node.get_inline_attr(node.inline_attr_ctx, ev_type, inline_code) && !inline_code.empty();
+            }
+            if (have_code) {
+                IDispatch *compiled = nullptr;
+                HRESULT chr = host->host_compile_event_handler(inline_code, u"", u"", &compiled);
+                if (chr >= 0 && compiled) {
+                    invoke_event_handler(compiled, node.this_disp, ie9_ev_arg, false, ie9, ev);
+                    if (tt_probe_com_iface(compiled, 3, true)) { tt::AppCall app; compiled->Release(); }
+                } else {
+                    host->host_exec_script(inline_code, u"", nullptr, false);
+                }
+            }
+        }
 
         for (const auto &cb : att_list) {
             if (imm_stopped()) break;

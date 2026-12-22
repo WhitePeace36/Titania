@@ -94,6 +94,72 @@ struct IMshtmlDocumentHost {
         (void)is_local; (void)has_key; (void)key; (void)has_old; (void)old_val;
         (void)has_new; (void)new_val; (void)url; (void)storage_area;
     }
+    /* ActiveScript & ActiveX host hooks (Wave 4) */
+    virtual HRESULT host_exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag = false)
+    {
+        (void)code; (void)lang; (void)is_script_tag;
+        if (ret && tt_mem_writable(ret, sizeof(VARIANT))) tt_VariantInit(ret);
+        return E_NOTIMPL;
+    }
+    virtual HRESULT host_compile_event_handler(const std::u16string &code, const std::u16string &formal_params,
+                                               const std::u16string &lang, IDispatch **out_disp)
+    {
+        (void)code; (void)formal_params; (void)lang;
+        if (out_disp && tt_mem_writable(out_disp, sizeof(void *))) *out_disp = nullptr;
+        return E_NOTIMPL;
+    }
+    virtual HRESULT host_script_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id)
+    {
+        (void)name; (void)grfdex;
+        if (out_id && tt_mem_writable(out_id, sizeof(DISPID))) *out_id = -1;
+        return (HRESULT)0x80020006u /* DISP_E_UNKNOWNNAME */;
+    }
+    virtual HRESULT host_script_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                                       VARIANT *res, EXCEPINFO *ei, void *sp_caller)
+    {
+        (void)id; (void)lcid; (void)flags; (void)dp; (void)res; (void)ei; (void)sp_caller;
+        return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */;
+    }
+    virtual HRESULT host_script_get_member_name(DISPID id, BSTR *out_name)
+    {
+        (void)id;
+        if (out_name && tt_mem_writable(out_name, sizeof(BSTR))) *out_name = nullptr;
+        return (HRESULT)0x80020003u /* DISP_E_MEMBERNOTFOUND */;
+    }
+    virtual HRESULT host_script_collect_garbage() { return S_OK; }
+    virtual HRESULT host_get_named_element(const std::u16string &name, IDispatch **out_disp)
+    {
+        (void)name;
+        if (out_disp && tt_mem_writable(out_disp, sizeof(void *))) *out_disp = nullptr;
+        return (HRESULT)0x80020006u;
+    }
+    virtual HWND host_get_doc_hwnd() { return nullptr; }
+    virtual HRESULT host_get_cur_moniker(void **ppv)
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+    }
+    virtual HRESULT host_get_ole_container(void **ppv)
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    virtual HRESULT host_get_security_manager(void **ppv)
+    {
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    virtual bool host_fetch_resource_text(const std::u16string &src_url, std::u16string &out_text)
+    {
+        (void)src_url; (void)out_text;
+        return false;
+    }
+    virtual HRESULT host_bind_activex_event(const std::u16string &target_id, const std::u16string &event_expr,
+                                            const std::u16string &code, const std::u16string &lang)
+    {
+        (void)target_id; (void)event_expr; (void)code; (void)lang;
+        return S_FALSE;
+    }
 };
 
 struct DomTree;
@@ -159,6 +225,8 @@ HWND tt_mshtml_create_server_hwnd(HWND parent);
 void tt_mshtml_destroy_server_hwnd(HWND hwnd);
 void tt_mshtml_post_update_ui(HWND hwnd, uintptr_t token, WPARAM kind = 0);
 HRESULT tt_mshtml_window_set_timer(uintptr_t doc_token, IDispatch *cb, LONG msec, bool is_interval, LONG *out_id);
+HRESULT tt_mshtml_window_set_code_timer(uintptr_t doc_token, const std::u16string &code, const std::u16string &lang,
+                                        LONG msec, bool is_interval, LONG *out_id);
 HRESULT tt_mshtml_window_clear_timer(LONG timer_id);
 void tt_mshtml_window_clear_timers_for_token(uintptr_t doc_token);
 void tt_mshtml_window_post_message(uintptr_t doc_token, const std::u16string &data,
@@ -225,6 +293,56 @@ HRESULT tt_mshtml_dom_query_selector(const std::shared_ptr<DomTree> &tree, const
 HRESULT tt_mshtml_dom_adopt_node(const std::shared_ptr<DomTree> &tree, void *src_node, void **ppv);
 HRESULT tt_mshtml_dom_element_from_point(const std::shared_ptr<DomTree> &tree, LONG x, LONG y, void **ppv);
 HRESULT tt_mshtml_dom_elements_from_point(const std::shared_ptr<DomTree> &tree, float x, float y, void **ppv);
+void tt_mshtml_dom_run_pending_scripts(const std::shared_ptr<DomTree> &tree);
+void tt_mshtml_dom_fire_body_onload(const std::shared_ptr<DomTree> &tree);
+void tt_mshtml_dom_close_activex(const std::shared_ptr<DomTree> &tree);
+HRESULT tt_mshtml_dom_bind_activex_event(const std::shared_ptr<DomTree> &tree, const std::u16string &target_id,
+                                         const std::u16string &event_name, IDispatch *handler);
+HRESULT tt_mshtml_dom_get_named_element(const std::shared_ptr<DomTree> &tree, const std::u16string &name,
+                                        IDispatch **out_disp);
+
+/* ActiveScript Hosting Engine (src/mshtml_script.cpp) */
+struct IScriptHost {
+    virtual ~IScriptHost() = default;
+    virtual HRESULT exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag) = 0;
+    virtual HRESULT compile_procedure(const std::u16string &code, const std::u16string &formal_params,
+                                      const std::u16string &lang, IDispatch **out_disp) = 0;
+    virtual void connect_scripts() = 0;
+    virtual void close_all() = 0;
+    virtual HRESULT get_script_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) = 0;
+    virtual HRESULT invoke_script_dispid(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                                         VARIANT *res, EXCEPINFO *ei, void *sp_caller) = 0;
+    virtual HRESULT get_script_member_name(DISPID id, BSTR *out_name) = 0;
+    virtual HRESULT collect_garbage() = 0;
+};
+std::unique_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host);
+
+/* ActiveX / <object> Hosting Engine (src/mshtml_activex.cpp) */
+struct ActiveXParam {
+    std::u16string name;
+    std::u16string value;
+};
+struct IActiveXObjectHost {
+    virtual ~IActiveXObjectHost() = default;
+    virtual HRESULT get_object(IDispatch **p) = 0;
+    virtual HRESULT get_ready_state(LONG *p) = 0;
+    virtual HRESULT query_wrapped_iface(const GUID &iid, void **ppv, tt::IUnknown *outer_elem) = 0;
+    virtual HRESULT forward_get_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) = 0;
+    virtual HRESULT forward_invoke(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                                   VARIANT *res, EXCEPINFO *ei, void *sp_caller) = 0;
+    virtual void on_size_changed(LONG w_px, LONG h_px) = 0;
+    virtual void on_attached_to_doc() = 0;
+    virtual HRESULT bind_event(const std::u16string &event_name, IDispatch *handler) = 0;
+    virtual void close() = 0;
+};
+std::shared_ptr<IActiveXObjectHost> tt_mshtml_create_activex_host(
+    IMshtmlDocumentHost *doc_host,
+    const std::u16string &classid_str,
+    const std::vector<ActiveXParam> &params,
+    bool has_params_section,
+    bool is_attached,
+    LONG width_px,
+    LONG height_px);
 
 /* Document Extensions: IHTMLDocument4/5/7/8, IHTMLDOMNode1..3, OLE/Site/Hlink/Range/Selector (src/mshtml_doc.cpp) */
 std::unique_ptr<IDocExtensions> tt_mshtml_create_doc_extensions(IMshtmlDocumentHost *host,
@@ -266,6 +384,8 @@ struct EventChainNode {
     std::shared_ptr<EventTargetStore> store;
     IDispatch *this_disp = nullptr; /* borrowed for duration of dispatch call (caller holds ref) */
     bool is_document = false;
+    bool (*get_inline_attr)(void *ctx, const std::u16string &ev_name, std::u16string &out_code) = nullptr;
+    void *inline_attr_ctx = nullptr;
 };
 
 std::shared_ptr<EventTargetStore> tt_mshtml_create_event_store();

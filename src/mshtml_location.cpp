@@ -536,6 +536,8 @@ static bool url_has_external_ext(const std::u16string &s)
         if (s.empty()) return S_OK;
         if (s[0] == u'#') return put_hash(v);
         if (s.size() >= 11 && tt_u16_ascii_ieq(s.substr(0, 11), "javascript:")) {
+            std::u16string js_code = s.substr(11);
+            if (!js_code.empty()) host_->host_exec_script(js_code, u"javascript", nullptr, false);
             host_->host_post_nav_ready(true, false);
             return S_OK;
         }
@@ -1125,11 +1127,88 @@ public:
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ::ITypeInfo **t) override { if (!t || !tt_mem_writable(t, sizeof(void *))) return E_POINTER; *t = nullptr; return i == 0 ? tt_mshtml_create_disp_typeinfo(DIID_DispHTMLNavigator_m, t) : (HRESULT)0x8002000Bu; }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    {
+        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
+        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
+            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        std::u16string nm;
+        if (names[0] && tt_read_guest_wstr(names[0], nm, 128)) {
+            if (tt_u16_ascii_ieq(nm, "toString")) { ids[0] = 11 /* DISPID_IOMNAVIGATOR_TOSTRING */; return S_OK; }
+            if (tt_u16_ascii_ieq(nm, "userAgent")) { ids[0] = 4; return S_OK; }
+            if (tt_u16_ascii_ieq(nm, "appName")) { ids[0] = 2; return S_OK; }
+            if (tt_u16_ascii_ieq(nm, "appVersion")) { ids[0] = 3; return S_OK; }
+            if (tt_u16_ascii_ieq(nm, "appCodeName")) { ids[0] = 1; return S_OK; }
+        }
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        return DISP_E_UNKNOWNNAME;
+    }
+    struct NavToStringFn final : public IDispatchEx_loc {
+        LONG refs_ = 1;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+        {
+            HRESULT err = E_NOINTERFACE; GUID giid{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            if (giid == IID_IUnknown || giid == IID_IDispatch_loc || giid == IID_IDispatchEx_loc) {
+                AddRef(); *ppv = static_cast<IDispatchEx_loc *>(this); return S_OK;
+            }
+            return E_NOINTERFACE;
+        }
+        ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+        ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (r == 0) delete this; return (ULONG)r; }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
+        HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **t) override { if (t && tt_mem_writable(t, sizeof(void *))) *t = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, LCID, DISPID *) override { return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+        {
+            if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+            if (id == 0 && (flags & (1 | 2)) && res) {
+                BSTR b = nullptr;
+                HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
+                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+                return hr;
+            }
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        HRESULT WINAPI GetDispID(BSTR, DWORD, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override
+        {
+            return Invoke(id, GUID{}, lcid, wFlags, pdp, pvarRes, pei, nullptr);
+        }
+        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return DISP_E_MEMBERNOTFOUND; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+    };
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
     {
         if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) { BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+        if (id == 11) {
+            if ((flags & 1 /* DISPATCH_METHOD */) && res) {
+                BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
+                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+                return hr;
+            }
+            if ((flags & 2 /* DISPATCH_PROPERTYGET */) && res) {
+                auto *fn = new (std::nothrow) NavToStringFn();
+                if (!fn) return E_OUTOFMEMORY;
+                res->vt = VT_DISPATCH;
+                res->pdispVal = fn;
+                return S_OK;
+            }
+        }
+        if ((flags & 2) && res) {
+            BSTR b = nullptr; HRESULT hr = DISP_E_MEMBERNOTFOUND;
+            if (id == 0) hr = mshtml_alloc_bstr(u"[object]", &b);
+            else if (id == 1) hr = get_appCodeName(&b);
+            else if (id == 2) hr = get_appName(&b);
+            else if (id == 3) hr = get_appVersion(&b);
+            else if (id == 4) hr = get_userAgent(&b);
+            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            return hr;
+        }
         return DISP_E_MEMBERNOTFOUND;
     }
     HRESULT WINAPI get_appCodeName(BSTR *p) override { return mshtml_alloc_bstr(u"Mozilla", p); }
@@ -2022,6 +2101,485 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
     std::shared_ptr<VariantBox> custom_perf_;
     tt::IUnknown *frame_element_ = nullptr;
     std::shared_ptr<EventTargetStore> ev_store_ = tt_mshtml_create_event_store();
+    struct WinExpando {
+        std::u16string name;
+        std::shared_ptr<VariantBox> val;
+        bool deleted = false;
+    };
+    std::vector<WinExpando> expandos_;
+    std::vector<std::u16string> named_elems_; /* DISPID 0x30000000 + idx -> DOM element id/name */
+
+    static constexpr DISPID kWinExpandoBase = 0x10000;
+    static constexpr DISPID kWinScriptBase  = 0x20000000;
+    static constexpr DISPID kWinScriptMax   = 0x2FFFFFFF;
+    static constexpr DISPID kWinNamedBase   = 0x30000000;
+    static constexpr DISPID kWinNamedMax    = 0x3FFFFFFF;
+
+    static bool u16_eq_ci_win(const std::u16string &a, const std::u16string &b)
+    {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) {
+            char16_t ca = a[i], cb = b[i];
+            if (ca >= u'A' && ca <= u'Z') ca = (char16_t)(ca + 32);
+            if (cb >= u'A' && cb <= u'Z') cb = (char16_t)(cb + 32);
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    static bool variant_to_u16_win(const VARIANT &v, std::u16string &out)
+    {
+        if (v.vt == VT_BSTR) return read_bstr_safe(v.bstrVal, out);
+        if (v.vt == VT_I4) {
+            std::string s = std::to_string(v.lVal);
+            out.assign(s.begin(), s.end());
+            return true;
+        }
+        if (v.vt == VT_EMPTY || v.vt == VT_NULL) { out.clear(); return true; }
+        VARIANT dst{};
+        tt_VariantInit(&dst);
+        using vct_fn = HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE);
+        static void *vct_slot_ = nullptr;
+        auto vct = reinterpret_cast<vct_fn>(tt_cached_builtin(&vct_slot_, "oleaut32", "VariantChangeType"));
+        if (vct && vct(&dst, &v, 0, VT_BSTR) >= 0) {
+            bool ok = read_bstr_safe(dst.bstrVal, out);
+            tt_VariantClear(&dst);
+            return ok;
+        }
+        tt_VariantClear(&dst);
+        return false;
+    }
+
+    static LONG variant_to_i4_win(const VARIANT &v, LONG def_val = 0)
+    {
+        if (v.vt == VT_I4) return v.lVal;
+        if (v.vt == VT_I2) return v.iVal;
+        if (v.vt == VT_R8) return (LONG)v.dblVal;
+        if (v.vt == VT_R4) return (LONG)v.fltVal;
+        VARIANT dst{};
+        tt_VariantInit(&dst);
+        using vct_fn = HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE);
+        static void *vct_slot_ = nullptr;
+        auto vct = reinterpret_cast<vct_fn>(tt_cached_builtin(&vct_slot_, "oleaut32", "VariantChangeType"));
+        if (vct && vct(&dst, &v, 0, VT_I4) >= 0) return dst.lVal;
+        return def_val;
+    }
+
+    HRESULT lookup_builtin_dispid(const std::u16string &nm, bool ci, DISPID *out_id)
+    {
+        struct E { const char16_t *k; DISPID id; };
+        static const E kMap[] = {
+            { u"showHelp", 1155 }, { u"performance", 1156 }, { u"location", 1157 },
+            { u"document", 1158 }, { u"navigator", 1159 }, { u"screen", 1160 },
+            { u"history", 1161 }, { u"Option", 1162 }, { u"Image", 1163 },
+            { u"XMLHttpRequest", 1164 }, { u"XDomainRequest", 1165 },
+            { u"self", 1166 }, { u"window", 1167 }, { u"top", 1168 }, { u"parent", 1169 },
+            { u"postMessage", 1170 }, { u"CollectGarbage", 1171 },
+            { u"external", 1172 }, { u"event", 1173 }, { u"frames", 1174 },
+            { u"name", 1175 }, { u"status", 1176 }, { u"defaultStatus", 1177 },
+            { u"closed", 1178 }, { u"clientInformation", 1179 },
+            { u"execScript", 1180 }, { u"setTimeout", 1181 }, { u"clearTimeout", 1182 },
+            { u"setInterval", 1183 }, { u"clearInterval", 1184 },
+            { u"alert", 1185 }, { u"confirm", 1186 }, { u"prompt", 1187 },
+            { u"focus", 1188 }, { u"blur", 1189 }, { u"close", 1190 }, { u"navigate", 1191 },
+            { u"toString", 1192 }, { u"getComputedStyle", 1193 },
+            { u"addEventListener", 1194 }, { u"removeEventListener", 1195 },
+            { u"dispatchEvent", 1196 }, { u"attachEvent", 1197 }, { u"detachEvent", 1198 },
+            { u"onload", 1199 }, { u"onunload", 1200 }, { u"onerror", 1201 },
+            { u"onmessage", 1202 }, { u"onhashchange", 1203 }, { u"onfocus", 1204 },
+            { u"onblur", 1205 }, { u"onresize", 1206 }, { u"onscroll", 1207 },
+            { u"onstorage", 1208 }, { u"opener", 1209 }, { u"frameElement", 1210 },
+            { u"innerWidth", 1211 }, { u"innerHeight", 1212 },
+        };
+        for (const auto &e : kMap) {
+            if (ci ? u16_eq_ci_win(nm, e.k) : (nm == e.k)) {
+                *out_id = e.id;
+                return S_OK;
+            }
+        }
+        return DISP_E_UNKNOWNNAME;
+    }
+
+    HRESULT window_get_dispid(const std::u16string &nm, DWORD grfdex, DISPID *pid)
+    {
+        bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
+        bool ensure = (grfdex & 0x2u /* fdexNameEnsure */) != 0;
+        /* 1. Built-in window properties/methods (IE treats case-insensitive unless strictly sensitive? Actually IE checks built-ins) */
+        if (lookup_builtin_dispid(nm, ci, pid) == S_OK) return S_OK;
+        /* 2. Window expandos */
+        {
+            tt::ScopedLock l(mu_);
+            for (size_t i = 0; i < expandos_.size(); i++) {
+                if (expandos_[i].deleted) continue;
+                if (ci ? u16_eq_ci_win(expandos_[i].name, nm) : (expandos_[i].name == nm)) {
+                    *pid = kWinExpandoBase + (DISPID)i;
+                    return S_OK;
+                }
+            }
+        }
+        /* 3. Script engine global namespace (e.g. functions/vars declared in <script>) */
+        if (auto *h = lock_host()) {
+            DISPID sid = -1;
+            HRESULT shr = h->host_script_get_dispid(nm, grfdex, &sid);
+            if (shr >= 0 && sid >= kWinScriptBase && sid <= kWinScriptMax) {
+                h->host_release_inner();
+                *pid = sid;
+                return S_OK;
+            }
+            /* 4. Named DOM element (e.g. <object id="objid"> or <div id="divid">) */
+            if (!ensure) {
+                IDispatch *el = nullptr;
+                HRESULT ehr = h->host_get_named_element(nm, &el);
+                h->host_release_inner();
+                if (ehr >= 0 && el) {
+                    el->Release();
+                    tt::ScopedLock l(mu_);
+                    for (size_t i = 0; i < named_elems_.size(); i++) {
+                        if (u16_eq_ci_win(named_elems_[i], nm)) {
+                            *pid = kWinNamedBase + (DISPID)i;
+                            return S_OK;
+                        }
+                    }
+                    DISPID nid = kWinNamedBase + (DISPID)named_elems_.size();
+                    if (nid <= kWinNamedMax) {
+                        named_elems_.push_back(nm);
+                        *pid = nid;
+                        return S_OK;
+                    }
+                }
+            } else {
+                h->host_release_inner();
+            }
+        }
+        /* 5. Ensure new expando on window */
+        if (ensure) {
+            tt::ScopedLock l(mu_);
+            for (size_t i = 0; i < expandos_.size(); i++) {
+                if (expandos_[i].name == nm) {
+                    expandos_[i].deleted = false;
+                    *pid = kWinExpandoBase + (DISPID)i;
+                    return S_OK;
+                }
+            }
+            size_t idx = expandos_.size();
+            expandos_.push_back(WinExpando{ nm, nullptr, false });
+            *pid = kWinExpandoBase + (DISPID)idx;
+            return S_OK;
+        }
+        /* Retry builtins case-insensitively for legacy IDispatch compatibility when grfdex==0 */
+        if (!ci && lookup_builtin_dispid(nm, true, pid) == S_OK) return S_OK;
+        return DISP_E_UNKNOWNNAME;
+    }
+
+    HRESULT window_invoke_ex(DISPID id, LCID lcid, WORD flags, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *pei, void *pspCaller)
+    {
+        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
+        const bool is_get = (flags & 2 /* DISPATCH_PROPERTYGET */) != 0;
+        const bool is_put = (flags & 4 /* DISPATCH_PROPERTYPUT */) != 0 || (flags & 8 /* DISPATCH_PROPERTYPUTREF */) != 0;
+        const bool is_call = (flags & 1 /* DISPATCH_METHOD */) != 0;
+
+        /* Script engine global member */
+        if (id >= kWinScriptBase && id <= kWinScriptMax) {
+            auto *h = lock_host();
+            if (!h) return DISP_E_MEMBERNOTFOUND;
+            HRESULT hr = h->host_script_invoke(id, lcid, flags, pdp, res, pei, pspCaller);
+            h->host_release_inner();
+            return hr;
+        }
+        /* Named DOM element lookup */
+        if (id >= kWinNamedBase && id <= kWinNamedMax) {
+            size_t idx = (size_t)(id - kWinNamedBase);
+            std::u16string nm;
+            {
+                tt::ScopedLock l(mu_);
+                if (idx >= named_elems_.size()) return DISP_E_MEMBERNOTFOUND;
+                nm = named_elems_[idx];
+            }
+            if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
+                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+                HRESULT hr = S_OK;
+                auto box = VariantBox::copy_from(pdp->rgvarg[0], &hr);
+                if (!box) return hr;
+                std::shared_ptr<VariantBox> old;
+                tt::ScopedLock l(mu_);
+                for (auto &ex : expandos_) {
+                    if (ex.name == nm) { old = std::move(ex.val); ex.val = std::move(box); ex.deleted = false; return S_OK; }
+                }
+                expandos_.push_back(WinExpando{ nm, std::move(box), false });
+                return S_OK;
+            }
+            if ((is_get || is_call) && res) {
+                auto *h = lock_host();
+                if (!h) return DISP_E_MEMBERNOTFOUND;
+                IDispatch *el = nullptr;
+                HRESULT hr = h->host_get_named_element(nm, &el);
+                h->host_release_inner();
+                if (hr >= 0 && el) {
+                    res->vt = VT_DISPATCH;
+                    res->pdispVal = el;
+                    return S_OK;
+                }
+            }
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        /* Window expando property */
+        if (id >= kWinExpandoBase && id < kWinScriptBase) {
+            size_t idx = (size_t)(id - kWinExpandoBase);
+            if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
+                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+                HRESULT hr = S_OK;
+                auto box = VariantBox::copy_from(pdp->rgvarg[0], &hr);
+                if (!box) return hr;
+                std::shared_ptr<VariantBox> old;
+                {
+                    tt::ScopedLock l(mu_);
+                    if (idx >= expandos_.size()) return DISP_E_MEMBERNOTFOUND;
+                    old = std::move(expandos_[idx].val);
+                    expandos_[idx].val = std::move(box);
+                    expandos_[idx].deleted = false;
+                }
+                return S_OK;
+            }
+            std::shared_ptr<VariantBox> box;
+            bool ok = false;
+            {
+                tt::ScopedLock l(mu_);
+                if (idx < expandos_.size() && !expandos_[idx].deleted) {
+                    ok = true;
+                    box = expandos_[idx].val;
+                }
+            }
+            if (!ok) return DISP_E_MEMBERNOTFOUND;
+            if (is_call && !is_get && box && box->v.vt == VT_DISPATCH && box->v.pdispVal &&
+                tt_probe_com_iface(box->v.pdispVal, 7, true)) {
+                DISPPARAMS empty{};
+                DISPPARAMS *use_dp = (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS))) ? pdp : &empty;
+                static const GUID kNull{};
+                tt::AppCall app;
+                return box->v.pdispVal->Invoke(0, kNull, lcid, 1 /* DISPATCH_METHOD */, use_dp, res, pei, nullptr);
+            }
+            if (res) {
+                if (!box) { tt_VariantInit(res); return S_OK; }
+                return tt_VariantCopy(res, &box->v);
+            }
+            return S_OK;
+        }
+
+        /* Built-in window methods */
+        if (id == 1170 && is_call) return invoke_post_message(pdp, pspCaller);
+        if (id == 1171 && (is_call || is_get)) {
+            if (is_call) {
+                if (auto *h = lock_host()) { h->host_script_collect_garbage(); h->host_release_inner(); }
+                return S_OK;
+            }
+        }
+        if (id == 1180 && is_call) { /* execScript(code[, lang]) */
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
+                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
+                return E_INVALIDARG;
+            std::u16string code, lang;
+            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], code)) return E_INVALIDARG;
+            if (pdp->cArgs >= 2) variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 2], lang);
+            BSTR bc = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(code.c_str()), (UINT)code.size());
+            BSTR bl = lang.empty() ? nullptr : tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(lang.c_str()), (UINT)lang.size());
+            HRESULT hr = execScript(bc, bl, res);
+            if (bc) tt_SysFreeString(bc);
+            if (bl) tt_SysFreeString(bl);
+            return hr;
+        }
+        if ((id == 1181 || id == 1183) && is_call) { /* setTimeout / setInterval */
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
+                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
+                return E_INVALIDARG;
+            VARIANT expr{};
+            memcpy(&expr, &pdp->rgvarg[pdp->cArgs - 1], sizeof(VARIANT));
+            LONG msec = (pdp->cArgs >= 2) ? variant_to_i4_win(pdp->rgvarg[pdp->cArgs - 2], 0) : 0;
+            VARIANT lang_v{};
+            tt_VariantInit(&lang_v);
+            if (pdp->cArgs >= 3) memcpy(&lang_v, &pdp->rgvarg[pdp->cArgs - 3], sizeof(VARIANT));
+            LONG tid = 0;
+            HRESULT hr = schedule_timer_var(&expr, msec, (id == 1183), &tid, (pdp->cArgs >= 3) ? &lang_v : nullptr);
+            if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = tid; }
+            return hr;
+        }
+        if ((id == 1182 || id == 1184) && is_call) { /* clearTimeout / clearInterval */
+            LONG tid = 0;
+            if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
+                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+                tid = variant_to_i4_win(pdp->rgvarg[pdp->cArgs - 1], 0);
+            }
+            return tt_mshtml_window_clear_timer(tid);
+        }
+        if (id == 1185 && is_call) return S_OK; /* alert */
+        if (id == 1186 && is_call) { if (res) { res->vt = VT_BOOL; res->boolVal = VARIANT_FALSE; } return S_OK; }
+        if (id == 1187 && is_call) { if (res) { res->vt = VT_NULL; } return S_OK; }
+        if (id == 1188 && is_call) return focus();
+        if (id == 1189 && is_call) return blur();
+        if (id == 1190 && is_call) return close();
+        if (id == 1191 && is_call) {
+            if (pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
+                pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+                std::u16string u;
+                if (variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], u)) {
+                    BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                    HRESULT hr = navigate(bu);
+                    if (bu) tt_SysFreeString(bu);
+                    return hr;
+                }
+            }
+            return S_OK;
+        }
+        if (id == 1192 && is_call && res) {
+            BSTR b = nullptr; HRESULT hr = toString(&b);
+            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+            return hr;
+        }
+        if ((id == 1194 || id == 1195) && is_call) { /* addEventListener / removeEventListener */
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 2 ||
+                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
+                return E_INVALIDARG;
+            std::u16string type;
+            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], type)) return E_INVALIDARG;
+            VARIANT vcb{}; memcpy(&vcb, &pdp->rgvarg[pdp->cArgs - 2], sizeof(VARIANT));
+            IDispatch *cb = (vcb.vt == VT_DISPATCH) ? vcb.pdispVal : nullptr;
+            VARIANT_BOOL cap = VARIANT_FALSE;
+            if (pdp->cArgs >= 3 && pdp->rgvarg[pdp->cArgs - 3].vt == VT_BOOL) cap = pdp->rgvarg[pdp->cArgs - 3].boolVal;
+            BSTR bt = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(type.c_str()), (UINT)type.size());
+            HRESULT hr = (id == 1194) ? event_target_.addEventListener(bt, cb, cap)
+                                      : event_target_.removeEventListener(bt, cb, cap);
+            if (bt) tt_SysFreeString(bt);
+            return hr;
+        }
+        if ((id == 1197 || id == 1198) && is_call) { /* attachEvent / detachEvent */
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 2 ||
+                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
+                return E_INVALIDARG;
+            std::u16string ev;
+            if (!variant_to_u16_win(pdp->rgvarg[pdp->cArgs - 1], ev)) return E_INVALIDARG;
+            VARIANT vcb{}; memcpy(&vcb, &pdp->rgvarg[pdp->cArgs - 2], sizeof(VARIANT));
+            IDispatch *cb = (vcb.vt == VT_DISPATCH) ? vcb.pdispVal : nullptr;
+            BSTR be = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(ev.c_str()), (UINT)ev.size());
+            VARIANT_BOOL ok_vb = VARIANT_FALSE;
+            HRESULT hr = (id == 1197) ? win3_.attachEvent(be, cb, &ok_vb) : win3_.detachEvent(be, cb);
+            if (be) tt_SysFreeString(be);
+            if (id == 1197 && hr >= 0 && res) { res->vt = VT_BOOL; res->boolVal = ok_vb; }
+            return hr;
+        }
+        if (id == 1193 && is_call) { /* getComputedStyle(elt[, pseudo]) */
+            if (!pdp || !tt_mem_readable(pdp, sizeof(DISPPARAMS)) || pdp->cArgs < 1 ||
+                !pdp->rgvarg || !tt_mem_readable(pdp->rgvarg, (size_t)pdp->cArgs * sizeof(VARIANT)))
+                return E_INVALIDARG;
+            VARIANT velt{}; memcpy(&velt, &pdp->rgvarg[pdp->cArgs - 1], sizeof(VARIANT));
+            void *elt = (velt.vt == VT_DISPATCH) ? static_cast<void *>(velt.pdispVal)
+                      : ((velt.vt == VT_UNKNOWN) ? static_cast<void *>(velt.punkVal) : nullptr);
+            void *st = nullptr;
+            HRESULT hr = win7_.getComputedStyle(elt, nullptr, &st);
+            if (hr >= 0 && st && res) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(st); }
+            else if (st) static_cast<tt::IUnknown *>(st)->Release();
+            return hr;
+        }
+
+        /* Built-in window properties (PUT) */
+        if (is_put && pdp && tt_mem_readable(pdp, sizeof(DISPPARAMS)) && pdp->cArgs >= 1 &&
+            pdp->rgvarg && tt_mem_readable(pdp->rgvarg, sizeof(VARIANT))) {
+            VARIANT v{}; memcpy(&v, &pdp->rgvarg[0], sizeof(VARIANT));
+            if (id == 1157) { /* location = url */
+                std::u16string u;
+                if (variant_to_u16_win(v, u)) {
+                    void *loc = nullptr;
+                    if (get_location(&loc) >= 0 && loc) {
+                        BSTR bu = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u.c_str()), (UINT)u.size());
+                        static_cast<IHTMLLocation_m *>(loc)->put_href(bu);
+                        if (bu) tt_SysFreeString(bu);
+                        static_cast<IHTMLLocation_m *>(loc)->Release();
+                    }
+                    return S_OK;
+                }
+            }
+            if (id == 1175) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); name_ = std::move(s); } return S_OK; }
+            if (id == 1176) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); status_ = std::move(s); } return S_OK; }
+            if (id == 1177) { std::u16string s; if (variant_to_u16_win(v, s)) { tt::ScopedLock l(mu_); default_status_ = std::move(s); } return S_OK; }
+            if (id == 1156) return win7_.put_performance(v);
+            if (id == 1199) return put_onload(v);
+            if (id == 1200) return put_onunload(v);
+            if (id == 1201) return put_onerror(v);
+            if (id == 1202) return win6_.put_onmessage(v);
+            if (id == 1203) return win6_.put_onhashchange(v);
+            if (id == 1204) return put_onfocus(v);
+            if (id == 1205) return put_onblur(v);
+            if (id == 1206) return put_onresize(v);
+            if (id == 1207) return put_onscroll(v);
+            if (id == 1208) return put_on_ev(u"storage", v);
+        }
+
+        /* Built-in window properties (GET) */
+        if (is_get && res) {
+            if (id == 0) {
+                BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
+                if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
+                return hr;
+            }
+            if (id == 1156) return win7_.get_performance(res);
+            if (id == 1164) return win5_.get_XMLHttpRequest(res);
+            if (id == 1165) return win6_.get_XDomainRequest(res);
+            if (id == 1172) {
+                IDispatch *ext = nullptr;
+                HRESULT hr = get_external(&ext);
+                if (hr >= 0) { if (ext) { res->vt = VT_DISPATCH; res->pdispVal = ext; } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 1173) {
+                void *ev = nullptr;
+                HRESULT hr = get_event(&ev);
+                if (hr >= 0) { if (ev) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(ev); } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 1174) { AddRef(); res->vt = VT_DISPATCH; res->pdispVal = static_cast<IHTMLWindow2_m *>(this); return S_OK; }
+            if (id == 1175) { BSTR b = nullptr; HRESULT hr = get_name(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            if (id == 1176) { BSTR b = nullptr; HRESULT hr = get_status(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            if (id == 1177) { BSTR b = nullptr; HRESULT hr = get_defaultStatus(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
+            if (id == 1178) { res->vt = VT_BOOL; res->boolVal = VARIANT_FALSE; return S_OK; }
+            if (id == 1179) { void *n = nullptr; HRESULT hr = get_navigator(&n); if (hr >= 0 && n) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(n); } return hr; }
+            if (id == 1199) return get_onload(res);
+            if (id == 1200) return get_onunload(res);
+            if (id == 1201) return get_onerror(res);
+            if (id == 1202) return win6_.get_onmessage(res);
+            if (id == 1203) return win6_.get_onhashchange(res);
+            if (id == 1204) return get_onfocus(res);
+            if (id == 1205) return get_onblur(res);
+            if (id == 1206) return get_onresize(res);
+            if (id == 1207) return get_onscroll(res);
+            if (id == 1208) return get_on_ev(u"storage", res);
+            if (id == 1209) return get_opener(res);
+            if (id == 1210) {
+                void *fe = nullptr;
+                HRESULT hr = win4_.get_frameElement(&fe);
+                if (hr >= 0) { if (fe) { res->vt = VT_DISPATCH; res->pdispVal = static_cast<IDispatch *>(fe); } else res->vt = VT_NULL; }
+                return hr;
+            }
+            if (id == 1211 || id == 1212) { res->vt = VT_I4; res->lVal = 0; return S_OK; }
+            void *obj = nullptr;
+            HRESULT hr = DISP_E_MEMBERNOTFOUND;
+            if (id == 1157) hr = get_location(&obj);
+            else if (id == 1158) hr = get_document(&obj);
+            else if (id == 1159) hr = get_navigator(&obj);
+            else if (id == 1160) hr = get_screen(&obj);
+            else if (id == 1161) hr = get_history(&obj);
+            else if (id == 1162) hr = get_Option(&obj);
+            else if (id == 1163) hr = get_Image(&obj);
+            else if (id == 1166 || id == 1167) { AddRef(); obj = static_cast<IHTMLWindow2_m *>(this); hr = S_OK; }
+            else if (id == 1168) { IHTMLWindow2_m *w = nullptr; hr = get_top(&w); obj = w; }
+            else if (id == 1169) { IHTMLWindow2_m *w = nullptr; hr = get_parent(&w); obj = w; }
+            if (hr >= 0 && obj) {
+                res->vt = VT_DISPATCH;
+                res->pdispVal = static_cast<IDispatch *>(obj);
+                return S_OK;
+            }
+            if (hr != DISP_E_MEMBERNOTFOUND) return hr;
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
     struct WinDispExSub final : public IDispatchEx_loc {
         HtmlWindowObj *o_;
         explicit WinDispExSub(HtmlWindowObj *o) : o_(o) {}
@@ -2032,26 +2590,107 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
         HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **nm, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, nm, c, l, d); }
         HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
-        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
+        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
         {
             if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
             *pid = -1;
-            WCHAR *nm = reinterpret_cast<WCHAR *>(bstrName);
-            return o_->GetIDsOfNames(GUID{}, &nm, 1, 0, pid);
+            std::u16string nm;
+            if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512))
+                return DISP_E_UNKNOWNNAME;
+            return o_->window_get_dispid(nm, grfdex, pid);
         }
         HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *pspCaller) override
         {
-            if (id == 1170 && (wFlags & 1 /* DISPATCH_METHOD */)) {
-                return o_->invoke_post_message(pdp, pspCaller);
-            }
-            return o_->Invoke(id, GUID{}, lcid, wFlags, pdp, pvarRes, pei, nullptr);
+            return o_->window_invoke_ex(id, lcid, wFlags, pdp, pvarRes, pei, pspCaller);
         }
-        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return S_OK; }
-        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return S_OK; }
+        HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override
+        {
+            std::u16string nm;
+            if (!bstrName || !tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(bstrName), nm, 512)) return S_OK;
+            bool ci = (grfdex & 0x8u /* fdexNameCaseInsensitive */) != 0;
+            std::shared_ptr<VariantBox> dropped;
+            {
+                tt::ScopedLock l(o_->mu_);
+                for (auto &ex : o_->expandos_) {
+                    if (!ex.deleted && (ci ? u16_eq_ci_win(ex.name, nm) : (ex.name == nm))) {
+                        dropped = std::move(ex.val);
+                        ex.deleted = true;
+                        break;
+                    }
+                }
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID id) override
+        {
+            if (id >= kWinExpandoBase && id < kWinScriptBase) {
+                size_t idx = (size_t)(id - kWinExpandoBase);
+                std::shared_ptr<VariantBox> dropped;
+                tt::ScopedLock l(o_->mu_);
+                if (idx < o_->expandos_.size()) {
+                    dropped = std::move(o_->expandos_[idx].val);
+                    o_->expandos_[idx].deleted = true;
+                }
+            }
+            return S_OK;
+        }
         HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return S_OK; }
-        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return DISP_E_MEMBERNOTFOUND; }
-        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
-        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER; *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberName(DISPID id, BSTR *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+            *p = nullptr;
+            if (id >= kWinExpandoBase && id < kWinScriptBase) {
+                size_t idx = (size_t)(id - kWinExpandoBase);
+                std::u16string nm;
+                {
+                    tt::ScopedLock l(o_->mu_);
+                    if (idx >= o_->expandos_.size() || o_->expandos_[idx].deleted) return DISP_E_MEMBERNOTFOUND;
+                    nm = o_->expandos_[idx].name;
+                }
+                return mshtml_alloc_bstr(nm, p);
+            }
+            if (id >= kWinScriptBase && id <= kWinScriptMax) {
+                auto *h = o_->lock_host();
+                if (!h) return DISP_E_MEMBERNOTFOUND;
+                HRESULT hr = h->host_script_get_member_name(id, p);
+                h->host_release_inner();
+                return hr;
+            }
+            if (id >= kWinNamedBase && id <= kWinNamedMax) {
+                size_t idx = (size_t)(id - kWinNamedBase);
+                std::u16string nm;
+                {
+                    tt::ScopedLock l(o_->mu_);
+                    if (idx >= o_->named_elems_.size()) return DISP_E_MEMBERNOTFOUND;
+                    nm = o_->named_elems_[idx];
+                }
+                return mshtml_alloc_bstr(nm, p);
+            }
+            return DISP_E_MEMBERNOTFOUND;
+        }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID id, DISPID *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(DISPID))) return E_POINTER;
+            *p = -1;
+            tt::ScopedLock l(o_->mu_);
+            size_t start = (id == -1) ? 0 : ((id >= kWinExpandoBase && id < kWinScriptBase) ? (size_t)(id - kWinExpandoBase) + 1 : o_->expandos_.size());
+            for (size_t i = start; i < o_->expandos_.size(); i++) {
+                if (!o_->expandos_[i].deleted) {
+                    *p = kWinExpandoBase + (DISPID)i;
+                    return S_OK;
+                }
+            }
+            return S_FALSE;
+        }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+            *p = nullptr;
+            tt::IUnknown *fe = nullptr;
+            { tt::ScopedLock l(o_->mu_); fe = o_->frame_element_; }
+            if (fe) { fe->AddRef(); *p = fe; }
+            return S_OK;
+        }
     } dispex_{ this };
 
     HRESULT invoke_post_message(DISPPARAMS *pdp, void *pspCaller)
@@ -2117,18 +2756,27 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         return tt_mshtml_ev_get_on(ev_store_, nm, p);
     }
 
-    HRESULT schedule_timer_var(VARIANT *expr, LONG msec, bool is_interval, LONG *out_id)
+    HRESULT schedule_timer_var(VARIANT *expr, LONG msec, bool is_interval, LONG *out_id, VARIANT *lang_v = nullptr)
     {
         if (out_id) {
             if (!tt_mem_writable(out_id, sizeof(LONG))) return E_POINTER;
             *out_id = 0;
         }
         if (!expr || !tt_mem_readable(expr, sizeof(VARIANT))) return E_INVALIDARG;
-        if (expr->vt != VT_DISPATCH || !expr->pdispVal) return E_INVALIDARG;
         auto *h = lock_host();
         if (!h) return E_FAIL;
         uintptr_t tok = h->host_get_doc_token();
-        HRESULT hr = tt_mshtml_window_set_timer(tok, expr->pdispVal, msec, is_interval, out_id);
+        HRESULT hr = E_INVALIDARG;
+        if (expr->vt == VT_DISPATCH && expr->pdispVal) {
+            hr = tt_mshtml_window_set_timer(tok, expr->pdispVal, msec, is_interval, out_id);
+        } else if (expr->vt == VT_BSTR) {
+            std::u16string code, lang;
+            if (read_bstr_safe(expr->bstrVal, code)) {
+                if (lang_v && tt_mem_readable(lang_v, sizeof(VARIANT)) && lang_v->vt == VT_BSTR)
+                    read_bstr_safe(lang_v->bstrVal, lang);
+                hr = tt_mshtml_window_set_code_timer(tok, code, lang, msec, is_interval, out_id);
+            }
+        }
         h->host_release_inner();
         return hr;
     }
@@ -2228,13 +2876,13 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
         {
             return tt_mshtml_ev_detach(o_->ev_store_, ev, disp);
         }
-        HRESULT WINAPI setTimeout(VARIANT *expr, LONG msec, VARIANT *, LONG *t) override
+        HRESULT WINAPI setTimeout(VARIANT *expr, LONG msec, VARIANT *lang, LONG *t) override
         {
-            return o_->schedule_timer_var(expr, msec, false, t);
+            return o_->schedule_timer_var(expr, msec, false, t, lang);
         }
-        HRESULT WINAPI setInterval(VARIANT *expr, LONG msec, VARIANT *, LONG *t) override
+        HRESULT WINAPI setInterval(VARIANT *expr, LONG msec, VARIANT *lang, LONG *t) override
         {
-            return o_->schedule_timer_var(expr, msec, true, t);
+            return o_->schedule_timer_var(expr, msec, true, t, lang);
         }
         HRESULT WINAPI print() override { return S_OK; }
         HRESULT WINAPI put_onbeforeprint(VARIANT v) override { return o_->put_on_ev(u"beforeprint", v); }
@@ -2504,7 +3152,12 @@ class HtmlWindowObj final : public IHTMLWindow2_m {
             auto *h = o_->lock_host();
             if (!h) return E_FAIL;
             bool is_js = (u.size() >= 11 && tt_u16_ascii_ieq(u.substr(0, 11), "javascript:"));
-            if (!u.empty() && !is_js) h->host_set_url(u);
+            if (is_js) {
+                std::u16string js_code = u.substr(11);
+                if (!js_code.empty()) h->host_exec_script(js_code, u"javascript", nullptr, false);
+            } else if (!u.empty()) {
+                h->host_set_url(u);
+            }
             h->host_post_nav_ready(is_js);
             h->host_release_inner();
             return S_OK;
@@ -2672,55 +3325,15 @@ public:
         if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
             !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
         std::u16string nm;
-        if (!tt_read_guest_wstr(names[0], nm, 128)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
-        struct E { const char *k; DISPID id; };
-        static const E kMap[] = {
-            { "showHelp", 1155 }, { "performance", 1156 }, { "location", 1157 },
-            { "document", 1158 }, { "navigator", 1159 }, { "screen", 1160 },
-            { "history", 1161 }, { "Option", 1162 }, { "Image", 1163 },
-            { "XMLHttpRequest", 1164 }, { "XDomainRequest", 1165 },
-            { "self", 1166 }, { "window", 1167 }, { "top", 1168 }, { "parent", 1169 },
-            { "postMessage", 1170 }, { "CollectGarbage", 1171 }
-        };
-        for (const auto &e : kMap) {
-            if (tt_u16_ascii_ieq(nm, e.k)) {
-                ids[0] = e.id;
-                return S_OK;
-            }
-        }
+        if (!tt_read_guest_wstr(names[0], nm, 512)) { ids[0] = -1; return DISP_E_UNKNOWNNAME; }
+        HRESULT hr = window_get_dispid(nm, 0x8u /* fdexNameCaseInsensitive */, &ids[0]);
+        if (hr >= 0) return S_OK;
         for (UINT i = 0; i < cNames; i++) ids[i] = -1;
         return DISP_E_UNKNOWNNAME;
     }
-    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID lcid, WORD flags, DISPPARAMS *pdp, VARIANT *res, EXCEPINFO *pei, UINT *) override
     {
-        if (res) { if (!tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(res); }
-        if (id == 0 && (flags & 2) && res) {
-            BSTR b = nullptr; HRESULT hr = mshtml_alloc_bstr(u"[object]", &b);
-            if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; }
-            return hr;
-        }
-        if ((flags & 2) && res) {
-            if (id == 1156) return win7_.get_performance(res);
-            if (id == 1164) return win5_.get_XMLHttpRequest(res);
-            if (id == 1165) return win6_.get_XDomainRequest(res);
-            void *obj = nullptr;
-            HRESULT hr = DISP_E_MEMBERNOTFOUND;
-            if (id == 1157) hr = get_location(&obj);
-            else if (id == 1158) hr = get_document(&obj);
-            else if (id == 1159) hr = get_navigator(&obj);
-            else if (id == 1160) hr = get_screen(&obj);
-            else if (id == 1161) hr = get_history(&obj);
-            else if (id == 1162) hr = get_Option(&obj);
-            else if (id == 1163) hr = get_Image(&obj);
-            else if (id >= 1166 && id <= 1169) { AddRef(); obj = static_cast<IHTMLWindow2_m *>(this); hr = S_OK; }
-            if (hr >= 0 && obj) {
-                res->vt = VT_DISPATCH;
-                res->pdispVal = static_cast<IDispatch *>(obj);
-                return S_OK;
-            }
-            if (hr != DISP_E_MEMBERNOTFOUND) return hr;
-        }
-        return DISP_E_MEMBERNOTFOUND;
+        return window_invoke_ex(id, lcid, flags, pdp, res, pei, nullptr);
     }
 
     /* IHTMLFramesCollection2 */
@@ -2770,10 +3383,20 @@ public:
         std::u16string s; { tt::ScopedLock l(mu_); s = status_; }
         return mshtml_alloc_bstr(s, p);
     }
-    HRESULT WINAPI setTimeout(BSTR, LONG, VARIANT *, LONG *timerID) override
+    HRESULT WINAPI setTimeout(BSTR expression, LONG msec, VARIANT *language, LONG *timerID) override
     {
         if (!timerID || !tt_mem_writable(timerID, sizeof(LONG))) return E_POINTER;
-        *timerID = 0; return E_NOTIMPL;
+        *timerID = 0;
+        std::u16string code, lang;
+        if (!read_bstr_safe(expression, code)) return E_INVALIDARG;
+        if (language && tt_mem_readable(language, sizeof(VARIANT)) && language->vt == VT_BSTR)
+            read_bstr_safe(language->bstrVal, lang);
+        auto *h = lock_host();
+        if (!h) return E_FAIL;
+        uintptr_t tok = h->host_get_doc_token();
+        HRESULT hr = tt_mshtml_window_set_code_timer(tok, code, lang, msec, false, timerID);
+        h->host_release_inner();
+        return hr;
     }
     HRESULT WINAPI clearTimeout(LONG id) override { return tt_mshtml_window_clear_timer(id); }
     HRESULT WINAPI alert(BSTR) override { return S_OK; }
@@ -2876,7 +3499,15 @@ public:
         std::u16string s; if (!read_bstr_safe(url, s)) return E_INVALIDARG;
         if (!s.empty()) {
             auto *h = lock_host();
-            if (h) { h->host_set_url(tt_mshtml_parse_url(s).href); h->host_release_inner(); }
+            if (h) {
+                if (s.size() >= 11 && tt_u16_ascii_ieq(s.substr(0, 11), "javascript:")) {
+                    std::u16string js_code = s.substr(11);
+                    if (!js_code.empty()) h->host_exec_script(js_code, u"javascript", nullptr, false);
+                } else {
+                    h->host_set_url(tt_mshtml_parse_url(s).href);
+                }
+                h->host_release_inner();
+            }
         }
         return S_OK;
     }
@@ -2950,11 +3581,36 @@ public:
     HRESULT WINAPI blur() override { return S_OK; }
     HRESULT WINAPI scroll(LONG, LONG) override { return S_OK; }
     HRESULT WINAPI get_clientInformation(void **p) override { return get_navigator(p); }
-    HRESULT WINAPI setInterval(BSTR, LONG, VARIANT *, LONG *timerID) override { if (!timerID || !tt_mem_writable(timerID, sizeof(LONG))) return E_POINTER; *timerID = 0; return E_NOTIMPL; }
+    HRESULT WINAPI setInterval(BSTR expression, LONG msec, VARIANT *language, LONG *timerID) override
+    {
+        if (!timerID || !tt_mem_writable(timerID, sizeof(LONG))) return E_POINTER;
+        *timerID = 0;
+        std::u16string code, lang;
+        if (!read_bstr_safe(expression, code)) return E_INVALIDARG;
+        if (language && tt_mem_readable(language, sizeof(VARIANT)) && language->vt == VT_BSTR)
+            read_bstr_safe(language->bstrVal, lang);
+        auto *h = lock_host();
+        if (!h) return E_FAIL;
+        uintptr_t tok = h->host_get_doc_token();
+        HRESULT hr = tt_mshtml_window_set_code_timer(tok, code, lang, msec, true, timerID);
+        h->host_release_inner();
+        return hr;
+    }
     HRESULT WINAPI clearInterval(LONG id) override { return tt_mshtml_window_clear_timer(id); }
     HRESULT WINAPI put_offscreenBuffering(VARIANT) override { return S_OK; }
     HRESULT WINAPI get_offscreenBuffering(VARIANT *p) override { if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER; tt_VariantInit(p); return S_OK; }
-    HRESULT WINAPI execScript(BSTR, BSTR, VARIANT *pvarRet) override { if (pvarRet && tt_mem_writable(pvarRet, sizeof(VARIANT))) tt_VariantInit(pvarRet); return E_NOTIMPL; }
+    HRESULT WINAPI execScript(BSTR scode, BSTR language, VARIANT *pvarRet) override
+    {
+        if (pvarRet && !tt_mem_writable(pvarRet, sizeof(VARIANT))) return E_POINTER;
+        std::u16string code, lang;
+        if (!read_bstr_safe(scode, code)) return E_INVALIDARG;
+        if (language && !read_bstr_safe(language, lang)) return E_INVALIDARG;
+        auto *h = lock_host();
+        if (!h) return E_FAIL;
+        HRESULT hr = h->host_exec_script(code, lang, pvarRet, false);
+        h->host_release_inner();
+        return hr;
+    }
     HRESULT WINAPI toString(BSTR *String) override { return mshtml_alloc_bstr(u"[object Window]", String); }
     HRESULT WINAPI scrollBy(LONG, LONG) override { return S_OK; }
     HRESULT WINAPI scrollTo(LONG, LONG) override { return S_OK; }

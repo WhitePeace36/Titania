@@ -1,0 +1,1149 @@
+/*
+ * Trident ActiveScript Host (mshtml_script.cpp)
+ *
+ * Implements IActiveScriptSite / IActiveScriptSiteWindow / IActiveScriptSiteInterruptPoll /
+ * IActiveScriptSiteDebug / IActiveScriptSiteUIControl / IServiceProvider hosting Titania's
+ * JScript, VBScript, and registered custom ActiveScript engines for inline <script>,
+ * window.execScript(), setTimeout/setInterval strings, inline on* handlers, and javascript: URLs.
+ */
+
+#include "mshtml_internal.h"
+#include "util/ascii.h"
+#include "util/com_box.h"
+
+#include <cstring>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace tt_mshtml {
+
+/* ================================================================== GUIDs & COM Interfaces */
+
+#define SCR_GUID(name, l, w1, w2, b1,b2,b3,b4,b5,b6,b7,b8) \
+    static constexpr GUID name = { l, w1, w2, { b1,b2,b3,b4,b5,b6,b7,b8 } }
+
+SCR_GUID(CLSID_JScript_s,          0xF414C260, 0x6AC0, 0x11CF, 0xB6,0xD1, 0x00,0xAA,0x00,0xBB,0xBB,0x58);
+SCR_GUID(CLSID_VBScript_s,         0xB54F3741, 0x5B07, 0x11CF, 0xA4,0xB0, 0x00,0xAA,0x00,0x4A,0x55,0xE8);
+
+SCR_GUID(IID_IActiveScript_s,              0xBB1A2AE1, 0xA4F9, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+SCR_GUID(IID_IActiveScriptSite_s,          0xDB01A1E3, 0xA42B, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+SCR_GUID(IID_IActiveScriptSiteWindow_s,    0xD10F6761, 0x83E9, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+SCR_GUID(IID_IActiveScriptSiteInterruptPoll_s, 0x539698A0, 0xCDCA, 0x11CF, 0xA5,0xEB, 0x00,0xAA,0x00,0x47,0xA0,0x63);
+SCR_GUID(IID_IActiveScriptSiteUIControl_s, 0xAEDAE97E, 0xD7EE, 0x4796, 0xB9,0x60, 0x7F,0x09,0x2A,0xE8,0x44,0xAB);
+SCR_GUID(IID_IActiveScriptProperty_s,      0x4954E0D0, 0xFBC7, 0x11D1, 0x84,0x10, 0x00,0x60,0x08,0xC3,0xFB,0xFC);
+SCR_GUID(IID_IActiveScriptGC_s,            0x6AA2C4A0, 0x2B53, 0x11D4, 0xA2,0xA0, 0x00,0x10,0x4B,0xD3,0x50,0x90);
+SCR_GUID(IID_IObjectSafety_s,              0xCB5BDC81, 0x93C1, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+SCR_GUID(IID_IServiceProvider_s,           0x6D5140C1, 0x7436, 0x11CE, 0x80,0x34, 0x00,0xAA,0x00,0x60,0x09,0xFA);
+SCR_GUID(IID_IDispatch_s,                  0x00020400, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+SCR_GUID(IID_IDispatchEx_s,                0xA6EF9860, 0xC720, 0x11D0, 0x93,0x37, 0x00,0xA0,0xC9,0x0D,0xCA,0xA9);
+SCR_GUID(IID_IHTMLWindow2_s,               0x332C4427, 0x26CB, 0x11D0, 0xB4,0x83, 0x00,0xC0,0x4F,0xD9,0x01,0x19);
+SCR_GUID(IID_IInternetHostSecurityManager_s, 0x3AF280B6, 0xCB3F, 0x11D0, 0x89,0x1E, 0x00,0xC0,0x4F,0xB6,0xBF,0xC4);
+SCR_GUID(IID_IOleCommandTarget_s,            0xB722BCCB, 0x4E68, 0x101B, 0xA2,0xBC, 0x00,0xAA,0x00,0x40,0x47,0x70);
+
+#if defined(__x86_64__)
+SCR_GUID(IID_IActiveScriptParse_s,          0xC7EF7658, 0xE1EE, 0x480E, 0x97,0xEA, 0xD5,0x2C,0xB4,0xD7,0x6D,0x17);
+SCR_GUID(IID_IActiveScriptParseProcedure2_s,0xFE7C4271, 0x210C, 0x448D, 0x9F,0x54, 0x76,0xDA,0xB7,0x04,0x7B,0x28);
+SCR_GUID(IID_IActiveScriptSiteDebug_s,      0xD6B96B0A, 0x7463, 0x402C, 0x92,0xAC, 0x89,0x98,0x42,0x26,0x94,0x2F);
+#else
+SCR_GUID(IID_IActiveScriptParse_s,          0xBB1A2AE2, 0xA4F9, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+SCR_GUID(IID_IActiveScriptParseProcedure2_s,0x71EE5B20, 0xFB04, 0x11D1, 0xB3,0xA8, 0x00,0xA0,0xC9,0x11,0xE8,0xB2);
+SCR_GUID(IID_IActiveScriptSiteDebug_s,      0x51973C11, 0xCB0C, 0x11D0, 0xB5,0xC9, 0x00,0xA0,0x24,0x4A,0x0E,0x7A);
+#endif
+
+static constexpr DWORD kScriptStateInitialized  = 5;
+static constexpr DWORD kScriptStateStarted      = 1;
+static constexpr DWORD kScriptStateConnected    = 2;
+static constexpr DWORD kScriptStateDisconnected = 3;
+
+static constexpr DWORD kScriptItemIsVisible     = 0x00000002u;
+static constexpr DWORD kScriptItemIsSource      = 0x00000004u;
+static constexpr DWORD kScriptItemGlobalMembers = 0x00000008u;
+
+static constexpr DWORD kScriptTextIsVisible          = 0x00000002u;
+static constexpr DWORD kScriptTextHostManagesSource  = 0x00000080u;
+static constexpr DWORD kScriptPropInvokeVersioning   = 0x00004000u;
+static constexpr DWORD kScriptPropHackTridentEvSink  = 0x70000001u;
+static constexpr DWORD kScriptPropAbbrevGlobalRes    = 0x70000002u;
+
+static constexpr DWORD kSafeForUntrustedCaller       = 0x00000001u;
+static constexpr DWORD kSafeForUntrustedData         = 0x00000002u;
+static constexpr DWORD kIfaceUsesDispEx              = 0x00000004u;
+static constexpr DWORD kIfaceUsesSecurityManager     = 0x00000008u;
+
+static constexpr HRESULT kCoEClassString  = (HRESULT)0x800401F3u;
+static constexpr HRESULT kDispEUnknown_s  = (HRESULT)0x80020006u;
+static constexpr HRESULT kDispEMember_s   = (HRESULT)0x80020003u;
+static constexpr HRESULT kTypeEElementNotFound = (HRESULT)0x8002802Bu;
+
+/* Named namespace (never anonymous) so GCC IPA never devirtualizes guest COM calls. */
+struct IActiveScriptSite_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetLCID(LCID *plcid) = 0;
+    virtual HRESULT WINAPI GetItemInfo(const WCHAR *pstrName, DWORD dwReturnMask, tt::IUnknown **ppiunkItem, ::ITypeInfo **ppti) = 0;
+    virtual HRESULT WINAPI GetDocVersionString(BSTR *pbstrVersion) = 0;
+    virtual HRESULT WINAPI OnScriptTerminate(const VARIANT *pvarResult, const EXCEPINFO *pexcepinfo) = 0;
+    virtual HRESULT WINAPI OnStateChange(DWORD ssScriptState) = 0;
+    virtual HRESULT WINAPI OnScriptError(tt::IUnknown *pscripterror) = 0;
+    virtual HRESULT WINAPI OnEnterScript() = 0;
+    virtual HRESULT WINAPI OnLeaveScript() = 0;
+};
+
+struct IActiveScriptSiteWindow_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetWindow(HWND *phwnd) = 0;
+    virtual HRESULT WINAPI EnableModeless(BOOL fEnable) = 0;
+};
+
+struct IActiveScriptSiteInterruptPoll_s : tt::IUnknown {
+    virtual HRESULT WINAPI QueryContinue() = 0;
+};
+
+struct IActiveScriptSiteUIControl_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetUIBehavior(DWORD UicItem, DWORD *pUicHandling) = 0;
+};
+
+struct IActiveScriptSiteDebug_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetDocumentContextFromPosition(DWORD_PTR dwSourceContext, ULONG uCharacterOffset, ULONG uNumChars, void **ppsc) = 0;
+    virtual HRESULT WINAPI GetApplication(void **ppda) = 0;
+    virtual HRESULT WINAPI GetRootApplicationNode(void **ppdanRoot) = 0;
+    virtual HRESULT WINAPI OnScriptErrorDebug(tt::IUnknown *pErrorDebug, BOOL *pfEnterDebugger, BOOL *pfCallOnScriptErrorWhenContinuing) = 0;
+};
+
+struct IServiceProvider_s : tt::IUnknown {
+    virtual HRESULT WINAPI QueryService(const GUID &guidService, const GUID &riid, void **ppvObject) = 0;
+};
+
+struct IOleCommandTarget_s : tt::IUnknown {
+    virtual HRESULT WINAPI QueryStatus(const GUID *pguidCmdGroup, ULONG cCmds, void *prgCmds, void *pCmdText) = 0;
+    virtual HRESULT WINAPI Exec(const GUID *pguidCmdGroup, DWORD nCmdID, DWORD nCmdexecopt, VARIANT *pvaIn, VARIANT *pvaOut) = 0;
+};
+
+struct IActiveScript_s : tt::IUnknown {
+    virtual HRESULT WINAPI SetScriptSite(IActiveScriptSite_s *pass) = 0;
+    virtual HRESULT WINAPI GetScriptSite(const GUID &riid, void **ppvObject) = 0;
+    virtual HRESULT WINAPI SetScriptState(DWORD ss) = 0;
+    virtual HRESULT WINAPI GetScriptState(DWORD *pssState) = 0;
+    virtual HRESULT WINAPI Close() = 0;
+    virtual HRESULT WINAPI AddNamedItem(const WCHAR *pstrName, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI AddTypeLib(const GUID &rguidTypeLib, DWORD dwMajor, DWORD dwMinor, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI GetScriptDispatch(const WCHAR *pstrItemName, IDispatch **ppdisp) = 0;
+    virtual HRESULT WINAPI GetCurrentScriptThreadID(DWORD *pstidThread) = 0;
+    virtual HRESULT WINAPI GetScriptThreadID(DWORD dwWin32ThreadId, DWORD *pstidThread) = 0;
+    virtual HRESULT WINAPI GetScriptThreadState(DWORD stidThread, DWORD *pstsState) = 0;
+    virtual HRESULT WINAPI InterruptScriptThread(DWORD stidThread, const EXCEPINFO *pexcepinfo, DWORD dwFlags) = 0;
+    virtual HRESULT WINAPI Clone(IActiveScript_s **ppscript) = 0;
+};
+
+struct IActiveScriptParse_s : tt::IUnknown {
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI AddScriptlet(const WCHAR *pstrDefaultName, const WCHAR *pstrCode, const WCHAR *pstrItemName,
+                                        const WCHAR *pstrSubItemName, const WCHAR *pstrEventName, const WCHAR *pstrDelimiter,
+                                        DWORD_PTR dwSourceContextCookie, ULONG ulStartingLineNumber, DWORD dwFlags,
+                                        BSTR *pbstrName, EXCEPINFO *pexcepinfo) = 0;
+    virtual HRESULT WINAPI ParseScriptText(const WCHAR *pstrCode, const WCHAR *pstrItemName, tt::IUnknown *punkContext,
+                                           const WCHAR *pstrDelimiter, DWORD_PTR dwSourceContextCookie,
+                                           ULONG ulStartingLineNumber, DWORD dwFlags, VARIANT *pvarResult,
+                                           EXCEPINFO *pexcepinfo) = 0;
+};
+
+struct IActiveScriptParseProcedure2_s : tt::IUnknown {
+    virtual HRESULT WINAPI ParseProcedureText(const WCHAR *pstrCode, const WCHAR *pstrFormalParams,
+                                              const WCHAR *pstrProcedureName, const WCHAR *pstrItemName,
+                                              tt::IUnknown *punkContext, const WCHAR *pstrDelimiter,
+                                              DWORD_PTR dwSourceContextCookie, ULONG ulStartingLineNumber,
+                                              DWORD dwFlags, IDispatch **ppdisp) = 0;
+};
+
+struct IActiveScriptProperty_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetProperty(DWORD dwProperty, VARIANT *pvarIndex, VARIANT *pvarValue) = 0;
+    virtual HRESULT WINAPI SetProperty(DWORD dwProperty, VARIANT *pvarIndex, VARIANT *pvarValue) = 0;
+};
+
+struct IActiveScriptGC_s : tt::IUnknown {
+    virtual HRESULT WINAPI CollectGarbage(LONG gctype) = 0;
+};
+
+struct IObjectSafety_s : tt::IUnknown {
+    virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *pdwSupportedOptions, DWORD *pdwEnabledOptions) = 0;
+    virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD dwOptionSetMask, DWORD dwEnabledOptions) = 0;
+};
+
+struct IDispatchEx_s : IDispatch {
+    virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
+    virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                                    VARIANT *pvarRes, EXCEPINFO *pei, void *pspCaller) = 0;
+    virtual HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) = 0;
+    virtual HRESULT WINAPI DeleteMemberByDispID(DISPID id) = 0;
+    virtual HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) = 0;
+    virtual HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) = 0;
+    virtual HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) = 0;
+    virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) = 0;
+};
+
+/* Safe off-lock guest COM release helper */
+template <class T>
+static inline void safe_release_com(T *&p)
+{
+    if (!p) return;
+    T *tmp = p;
+    p = nullptr;
+    if (tt_probe_com_iface(tmp, 3, true)) {
+        tt::AppCall app;
+        tmp->Release();
+    }
+}
+
+/* ================================================================== Language -> CLSID Resolution */
+
+static std::u16string trim_lower_lang(const std::u16string &raw)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && (raw[a] == u' ' || raw[a] == u'\t' || raw[a] == u'\r' || raw[a] == u'\n')) a++;
+    while (b > a && (raw[b - 1] == u' ' || raw[b - 1] == u'\t' || raw[b - 1] == u'\r' || raw[b - 1] == u'\n')) b--;
+    std::u16string out;
+    for (size_t i = a; i < b; i++) {
+        char16_t c = raw[i];
+        if (c == u';') break; /* strip ";charset=..." */
+        if (c >= u'A' && c <= u'Z') c = (char16_t)(c + 32);
+        out.push_back(c);
+    }
+    while (!out.empty() && (out.back() == u' ' || out.back() == u'\t')) out.pop_back();
+    return out;
+}
+
+static HRESULT resolve_script_clsid(const std::u16string &raw_lang, GUID *out_clsid)
+{
+    std::u16string lang = trim_lower_lang(raw_lang);
+    if (lang.empty() ||
+        lang == u"javascript" || lang == u"jscript" || lang == u"ecmascript" ||
+        lang == u"text/javascript" || lang == u"application/javascript" ||
+        lang == u"text/jscript" || lang == u"application/x-javascript" ||
+        lang == u"text/ecmascript" || lang == u"application/ecmascript" ||
+        lang == u"jscript.compact" || lang == u"jscript.encode" ||
+        lang == u"livescript" ||
+        (lang.size() > 10 && lang.compare(0, 10, u"javascript") == 0) ||
+        (lang.size() > 7 && lang.compare(0, 7, u"jscript") == 0)) {
+        *out_clsid = CLSID_JScript_s;
+        return S_OK;
+    }
+    if (lang == u"vbscript" || lang == u"vbs" || lang == u"text/vbscript" ||
+        lang == u"vbscript.encode" || lang == u"vbscript.compact") {
+        *out_clsid = CLSID_VBScript_s;
+        return S_OK;
+    }
+    /* Custom script engine ProgID (e.g. TestScript1 / TestScript2 in mshtml:script) */
+    using clsid_progid_fn = HRESULT (WINAPI *)(const WCHAR *, GUID *);
+    static void *progid_slot_ = nullptr;
+    auto fn = reinterpret_cast<clsid_progid_fn>(tt_cached_builtin(&progid_slot_, "ole32", "CLSIDFromProgID"));
+    if (fn) {
+        std::u16string trimmed = raw_lang;
+        size_t a = 0, b = trimmed.size();
+        while (a < b && (trimmed[a] == u' ' || trimmed[a] == u'\t')) a++;
+        while (b > a && (trimmed[b - 1] == u' ' || trimmed[b - 1] == u'\t')) b--;
+        trimmed = trimmed.substr(a, b - a);
+        GUID g{};
+        HRESULT hr = fn(reinterpret_cast<const WCHAR *>(trimmed.c_str()), &g);
+        if (hr >= 0) {
+            *out_clsid = g;
+            return S_OK;
+        }
+    }
+    return kCoEClassString;
+}
+
+/* ================================================================== ActiveScriptSite Implementation */
+
+class MshtmlActiveScriptSite final : public IActiveScriptSite_s {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IMshtmlDocumentHost *host_ = nullptr; /* non-owning weak ptr, detached before Close() */
+
+    IMshtmlDocumentHost *lock_host()
+    {
+        tt::ScopedLock l(mu_);
+        if (!host_ || !host_->host_try_addref()) return nullptr;
+        return host_;
+    }
+
+    struct SiteWinSub final : IActiveScriptSiteWindow_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SiteWinSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI GetWindow(HWND *phwnd) override
+        {
+            if (!phwnd || !tt_mem_writable(phwnd, sizeof(HWND))) return E_POINTER;
+            *phwnd = nullptr;
+            if (auto *h = s_->lock_host()) {
+                *phwnd = h->host_get_doc_hwnd();
+                h->host_release_inner();
+            }
+            return S_OK;
+        }
+        HRESULT WINAPI EnableModeless(BOOL) override { return S_OK; }
+    };
+
+    struct SitePollSub final : IActiveScriptSiteInterruptPoll_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SitePollSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI QueryContinue() override { return S_OK; }
+    };
+
+    struct SiteUiCtrlSub final : IActiveScriptSiteUIControl_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SiteUiCtrlSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI GetUIBehavior(DWORD, DWORD *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER;
+            *p = 0; /* SCRIPTUICHANDLING_ALLOW */
+            return S_OK;
+        }
+    };
+
+    struct SiteDebugSub final : IActiveScriptSiteDebug_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SiteDebugSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI GetDocumentContextFromPosition(DWORD_PTR, ULONG, ULONG, void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetApplication(void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI GetRootApplicationNode(void **p) override
+        {
+            if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+            return E_NOTIMPL;
+        }
+        HRESULT WINAPI OnScriptErrorDebug(tt::IUnknown *, BOOL *pfEnter, BOOL *pfCall) override
+        {
+            if (pfEnter && tt_mem_writable(pfEnter, sizeof(BOOL))) *pfEnter = FALSE;
+            if (pfCall && tt_mem_writable(pfCall, sizeof(BOOL))) *pfCall = TRUE;
+            return S_OK;
+        }
+    };
+
+    struct SiteSpSub final : IServiceProvider_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SiteSpSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI QueryService(const GUID &svc, const GUID &riid, void **ppv) override
+        {
+            HRESULT err = E_NOINTERFACE;
+            GUID giid{}, gsvc{};
+            if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+            const GUID *ps = tt_refiid_ptr(svc);
+            if (!ps || !tt_mem_readable(ps, sizeof(GUID))) return E_POINTER;
+            memcpy(&gsvc, ps, sizeof(GUID));
+            if (gsvc == IID_IActiveScriptSite_s && (giid == IID_IUnknown || giid == IID_IActiveScriptSite_s || giid == IID_IOleCommandTarget_s)) {
+                return s_->QueryInterface(giid, ppv);
+            }
+            auto *h = s_->lock_host();
+            if (!h) return E_NOINTERFACE;
+            HRESULT hr = E_NOINTERFACE;
+            if (gsvc == IID_IInternetHostSecurityManager_s) {
+                hr = h->host_get_security_manager(ppv);
+            } else if (gsvc == IID_IHTMLWindow2_s) {
+                void *win = nullptr;
+                hr = h->host_get_parent_window(&win);
+                if (hr >= 0 && win) {
+                    hr = static_cast<tt::IUnknown *>(win)->QueryInterface(giid, ppv);
+                    static_cast<tt::IUnknown *>(win)->Release();
+                }
+            } else {
+                hr = h->host_query_service(gsvc, giid, ppv);
+            }
+            h->host_release_inner();
+            return hr;
+        }
+    };
+
+    struct SiteCmdSub final : IOleCommandTarget_s {
+        MshtmlActiveScriptSite *s_;
+        explicit SiteCmdSub(MshtmlActiveScriptSite *s) : s_(s) {}
+        HRESULT WINAPI QueryInterface(const GUID &r, void **p) override { return s_->QueryInterface(r, p); }
+        ULONG WINAPI AddRef() override { return s_->AddRef(); }
+        ULONG WINAPI Release() override { return s_->Release(); }
+        HRESULT WINAPI QueryStatus(const GUID *, ULONG, void *, void *) override { return (HRESULT)0x80040100u /* OLECMDERR_E_NOTSUPPORTED */; }
+        HRESULT WINAPI Exec(const GUID *pguidCmdGroup, DWORD nCmdID, DWORD, VARIANT *, VARIANT *pvaOut) override
+        {
+            static constexpr GUID kCgidScriptSite = { 0x3050F3F1, 0x98B5, 0x11CF, { 0xBB,0x82,0x00,0xAA,0x00,0xBD,0xCE,0x0B } };
+            if (pguidCmdGroup && tt_mem_readable(pguidCmdGroup, sizeof(GUID))) {
+                GUID g{}; memcpy(&g, pguidCmdGroup, sizeof(GUID));
+                if (g == kCgidScriptSite && nCmdID == 5 /* CMDID_SCRIPTSITE_SECURITY_WINDOW */) {
+                    if (!pvaOut || !tt_mem_writable(pvaOut, sizeof(VARIANT))) return E_POINTER;
+                    tt_VariantInit(pvaOut);
+                    auto *h = s_->lock_host();
+                    if (!h) return E_FAIL;
+                    void *win = nullptr;
+                    HRESULT hr = h->host_get_parent_window(&win);
+                    h->host_release_inner();
+                    if (hr >= 0 && win) {
+                        pvaOut->vt = VT_DISPATCH;
+                        pvaOut->pdispVal = static_cast<IDispatch *>(win);
+                        return S_OK;
+                    }
+                    return (hr < 0) ? hr : E_FAIL;
+                }
+            }
+            return (HRESULT)0x80040100u /* OLECMDERR_E_NOTSUPPORTED */;
+        }
+    };
+
+    SiteWinSub    win_{ this };
+    SitePollSub   poll_{ this };
+    SiteUiCtrlSub uictrl_{ this };
+    SiteDebugSub  debug_{ this };
+    SiteSpSub     sp_{ this };
+    SiteCmdSub    cmd_{ this };
+
+    ~MshtmlActiveScriptSite() { pthread_mutex_destroy(&mu_); }
+
+public:
+    explicit MshtmlActiveScriptSite(IMshtmlDocumentHost *host) : host_(host) {}
+
+    void detach()
+    {
+        tt::ScopedLock l(mu_);
+        host_ = nullptr;
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IActiveScriptSite_s) {
+            AddRef(); *ppv = static_cast<IActiveScriptSite_s *>(this); return S_OK;
+        }
+        if (giid == IID_IActiveScriptSiteWindow_s) {
+            AddRef(); *ppv = static_cast<IActiveScriptSiteWindow_s *>(&win_); return S_OK;
+        }
+        if (giid == IID_IActiveScriptSiteInterruptPoll_s) {
+            AddRef(); *ppv = static_cast<IActiveScriptSiteInterruptPoll_s *>(&poll_); return S_OK;
+        }
+        if (giid == IID_IActiveScriptSiteUIControl_s) {
+            AddRef(); *ppv = static_cast<IActiveScriptSiteUIControl_s *>(&uictrl_); return S_OK;
+        }
+        if (giid == IID_IActiveScriptSiteDebug_s) {
+            AddRef(); *ppv = static_cast<IActiveScriptSiteDebug_s *>(&debug_); return S_OK;
+        }
+        if (giid == IID_IServiceProvider_s) {
+            AddRef(); *ppv = static_cast<IServiceProvider_s *>(&sp_); return S_OK;
+        }
+        if (giid == IID_IOleCommandTarget_s) {
+            AddRef(); *ppv = static_cast<IOleCommandTarget_s *>(&cmd_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT WINAPI GetLCID(LCID *plcid) override
+    {
+        if (!plcid || !tt_mem_writable(plcid, sizeof(LCID))) return E_POINTER;
+        *plcid = 0x0409;
+        return S_OK;
+    }
+    HRESULT WINAPI GetItemInfo(const WCHAR *pstrName, DWORD dwReturnMask,
+                               tt::IUnknown **ppiunkItem, ::ITypeInfo **ppti) override
+    {
+        if (ppiunkItem) {
+            if (!tt_mem_writable(ppiunkItem, sizeof(void *))) return E_POINTER;
+            *ppiunkItem = nullptr;
+        }
+        if (ppti) {
+            if (!tt_mem_writable(ppti, sizeof(void *))) return E_POINTER;
+            *ppti = nullptr;
+        }
+        if (!pstrName) return E_INVALIDARG;
+        std::u16string nm;
+        if (!tt_read_guest_wstr(pstrName, nm, 256)) return E_INVALIDARG;
+        auto *h = lock_host();
+        if (!h) return kTypeEElementNotFound;
+
+        if (tt_u16_ascii_ieq(nm, "window")) {
+            HRESULT hr = S_OK;
+            if (dwReturnMask & 1 /* SCRIPTINFO_IUNKNOWN */) {
+                void *win = nullptr;
+                hr = h->host_get_parent_window(&win);
+                if (hr >= 0 && win && ppiunkItem) {
+                    *ppiunkItem = static_cast<tt::IUnknown *>(win);
+                } else if (win) {
+                    static_cast<tt::IUnknown *>(win)->Release();
+                }
+            }
+            if (hr >= 0 && (dwReturnMask & 2 /* SCRIPTINFO_ITYPEINFO */) && ppti) {
+                void *win = nullptr;
+                if (h->host_get_parent_window(&win) >= 0 && win) {
+                    IDispatch *d = static_cast<IDispatch *>(win);
+                    d->GetTypeInfo(0, 0x0409, ppti);
+                    d->Release();
+                }
+            }
+            h->host_release_inner();
+            return hr;
+        }
+
+        /* Fallback: named DOM element (for <script for="id" event="..."> or named item) */
+        IDispatch *elem = nullptr;
+        HRESULT ehr = h->host_get_named_element(nm, &elem);
+        h->host_release_inner();
+        if (ehr >= 0 && elem) {
+            if ((dwReturnMask & 1) && ppiunkItem) {
+                *ppiunkItem = elem;
+            } else {
+                elem->Release();
+            }
+            return S_OK;
+        }
+        return kTypeEElementNotFound;
+    }
+    HRESULT WINAPI GetDocVersionString(BSTR *pbstrVersion) override { return mshtml_alloc_bstr(u"", pbstrVersion); }
+    HRESULT WINAPI OnScriptTerminate(const VARIANT *, const EXCEPINFO *) override { return S_OK; }
+    HRESULT WINAPI OnStateChange(DWORD) override { return S_OK; }
+    HRESULT WINAPI OnScriptError(tt::IUnknown *) override { return S_OK; }
+    HRESULT WINAPI OnEnterScript() override { return S_OK; }
+    HRESULT WINAPI OnLeaveScript() override { return S_OK; }
+};
+
+/* ================================================================== ScriptHost Implementation */
+
+/*
+ * Mapped DISPIDs returned to HtmlWindowObj for script-engine global members:
+ * [0x20000000 .. 0x2FFFFFFF]: encodes (engine_idx, slot_idx) -> actual engine DISPID.
+ */
+static constexpr DISPID kScriptDispidBase = 0x20000000;
+static constexpr DISPID kScriptDispidMax  = 0x2FFFFFFF;
+
+class ScriptHostImpl final : public IScriptHost {
+    struct EngineEntry {
+        GUID clsid{};
+        MshtmlActiveScriptSite *site = nullptr;
+        IActiveScript_s *as = nullptr;
+        IActiveScriptParse_s *parse = nullptr;
+        IActiveScriptParseProcedure2_s *parse_proc = nullptr;
+        IActiveScriptProperty_s *prop = nullptr;
+        IActiveScriptGC_s *gc = nullptr;
+        IDispatch *script_disp = nullptr;
+        IDispatchEx_s *script_dispex = nullptr;
+        bool connected = false;
+        bool abbrev_true = false;
+    };
+
+    struct MappedDisp {
+        size_t engine_idx = 0;
+        DISPID inner_id = -1;
+        std::u16string orig_name;
+    };
+
+    IMshtmlDocumentHost *host_ = nullptr; /* owning HtmlDocumentObj outlives ScriptHostImpl */
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<std::shared_ptr<EngineEntry>> engines_;
+    std::vector<MappedDisp> disp_map_;
+    bool closed_ = false;
+    bool all_connected_ = false;
+
+    static void release_engine(const std::shared_ptr<EngineEntry> &e)
+    {
+        if (!e) return;
+        if (e->as && tt_probe_com_iface(e->as, 8, true)) {
+            if (e->connected) {
+                tt::AppCall app;
+                e->as->SetScriptState(kScriptStateDisconnected);
+            }
+            {
+                tt::AppCall app;
+                e->as->Close();
+            }
+        }
+        if (e->site) e->site->detach();
+        safe_release_com(e->script_dispex);
+        safe_release_com(e->script_disp);
+        safe_release_com(e->gc);
+        safe_release_com(e->prop);
+        safe_release_com(e->parse_proc);
+        safe_release_com(e->parse);
+        safe_release_com(e->as);
+        if (e->site) {
+            e->site->Release();
+            e->site = nullptr;
+        }
+    }
+
+    HRESULT create_engine_for_clsid(const GUID &clsid, std::shared_ptr<EngineEntry> &out)
+    {
+        using cci_fn = HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+        static void *cci_slot_ = nullptr;
+        auto cci = reinterpret_cast<cci_fn>(tt_cached_builtin(&cci_slot_, "ole32", "CoCreateInstance"));
+        if (!cci) return E_FAIL;
+
+        IActiveScript_s *as = nullptr;
+        HRESULT hr = E_FAIL;
+        {
+            tt::AppCall app;
+            hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */ | 2 /* CLSCTX_INPROC_HANDLER */,
+                     &IID_IActiveScript_s, reinterpret_cast<void **>(&as));
+        }
+        if (hr < 0 || !as || !tt_probe_com_iface(as, 10, true)) {
+            safe_release_com(as);
+            return (hr < 0) ? hr : E_FAIL;
+        }
+
+        auto entry = std::make_shared<EngineEntry>();
+        entry->clsid = clsid;
+        entry->as = as;
+        entry->site = new (std::nothrow) MshtmlActiveScriptSite(host_);
+        if (!entry->site) {
+            release_engine(entry);
+            return E_OUTOFMEMORY;
+        }
+
+        /* 1. IObjectSafety (exact Trident sequence) */
+        IObjectSafety_s *safety = nullptr;
+        {
+            tt::AppCall app;
+            if (as->QueryInterface(IID_IObjectSafety_s, reinterpret_cast<void **>(&safety)) < 0)
+                safety = nullptr;
+        }
+        if (safety && tt_probe_com_iface(safety, 5, true)) {
+            DWORD sup = 0, ena = 0;
+            { tt::AppCall app; safety->GetInterfaceSafetyOptions(IID_IDispatch_s, &sup, &ena); }
+            DWORD want = kSafeForUntrustedData | kSafeForUntrustedCaller | kIfaceUsesDispEx | kIfaceUsesSecurityManager;
+            { tt::AppCall app; safety->SetInterfaceSafetyOptions(IID_IDispatch_s, want, want); }
+        }
+        safe_release_com(safety);
+
+        /* 2. IActiveScriptProperty */
+        {
+            tt::AppCall app;
+            if (as->QueryInterface(IID_IActiveScriptProperty_s, reinterpret_cast<void **>(&entry->prop)) < 0)
+                entry->prop = nullptr;
+        }
+        if (entry->prop && tt_probe_com_iface(entry->prop, 5, true)) {
+            float mode = host_->host_get_document_mode();
+            VARIANT ver{};
+            tt_VariantInit(&ver);
+            ver.vt = VT_I4;
+            ver.lVal = (mode >= 9.0f) ? 2 : 1; /* SCRIPTLANGUAGEVERSION_5_8 / 5_7 */
+            { tt::AppCall app; entry->prop->SetProperty(kScriptPropInvokeVersioning, nullptr, &ver); }
+
+            VARIANT trid{};
+            tt_VariantInit(&trid);
+            trid.vt = VT_BOOL;
+            trid.boolVal = VARIANT_TRUE;
+            { tt::AppCall app; entry->prop->SetProperty(kScriptPropHackTridentEvSink, nullptr, &trid); }
+        } else {
+            safe_release_com(entry->prop);
+        }
+
+        /* 3. IActiveScriptParse & IActiveScriptParseProcedure2 & IActiveScriptGC */
+        {
+            tt::AppCall app;
+            hr = as->QueryInterface(IID_IActiveScriptParse_s, reinterpret_cast<void **>(&entry->parse));
+        }
+        if (hr < 0 || !entry->parse || !tt_probe_com_iface(entry->parse, 6, true)) {
+            release_engine(entry);
+            return (hr < 0) ? hr : E_NOINTERFACE;
+        }
+        {
+            tt::AppCall app;
+            if (as->QueryInterface(IID_IActiveScriptParseProcedure2_s, reinterpret_cast<void **>(&entry->parse_proc)) < 0)
+                entry->parse_proc = nullptr;
+        }
+        if (entry->parse_proc && !tt_probe_com_iface(entry->parse_proc, 4, true))
+            safe_release_com(entry->parse_proc);
+
+        {
+            tt::AppCall app;
+            if (as->QueryInterface(IID_IActiveScriptGC_s, reinterpret_cast<void **>(&entry->gc)) < 0)
+                entry->gc = nullptr;
+        }
+        if (entry->gc && !tt_probe_com_iface(entry->gc, 4, true))
+            safe_release_com(entry->gc);
+
+        /* 4. InitNew -> SetScriptSite -> GetScriptState -> SetScriptState(STARTED) -> AddNamedItem("window") */
+        {
+            tt::AppCall app;
+            hr = entry->parse->InitNew();
+        }
+        if (hr < 0) {
+            release_engine(entry);
+            return hr;
+        }
+
+        {
+            tt::AppCall app;
+            hr = as->SetScriptSite(entry->site);
+        }
+        if (hr < 0) {
+            release_engine(entry);
+            return hr;
+        }
+
+        bool is_first_engine = false;
+        std::vector<std::shared_ptr<EngineEntry>> existing;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                l.unlock();
+                release_engine(entry);
+                return E_FAIL;
+            }
+            is_first_engine = engines_.empty();
+            existing = engines_;
+        }
+
+        DWORD st = 0;
+        { tt::AppCall app; as->GetScriptState(&st); }
+        if (st != kScriptStateStarted && st != kScriptStateConnected) {
+            tt::AppCall app;
+            as->SetScriptState(kScriptStateStarted);
+        }
+
+        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        {
+            tt::AppCall app;
+            hr = as->AddNamedItem(kWindow, kScriptItemIsVisible | kScriptItemIsSource | kScriptItemGlobalMembers);
+        }
+        if (hr < 0) {
+            release_engine(entry);
+            return hr;
+        }
+
+        /* ABBREVIATE_GLOBALNAME_RESOLUTION: TRUE when single engine, FALSE across all engines when >1 */
+        if (is_first_engine) {
+            if (entry->prop) {
+                VARIANT v{};
+                tt_VariantInit(&v);
+                v.vt = VT_BOOL;
+                v.boolVal = VARIANT_TRUE;
+                { tt::AppCall app; entry->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &v); }
+                entry->abbrev_true = true;
+            }
+        } else {
+            VARIANT vf{};
+            tt_VariantInit(&vf);
+            vf.vt = VT_BOOL;
+            vf.boolVal = VARIANT_FALSE;
+            for (const auto &ex : existing) {
+                if (ex && ex->prop && ex->abbrev_true) {
+                    { tt::AppCall app; ex->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &vf); }
+                    ex->abbrev_true = false;
+                }
+            }
+            if (entry->prop) {
+                { tt::AppCall app; entry->prop->SetProperty(kScriptPropAbbrevGlobalRes, nullptr, &vf); }
+                entry->abbrev_true = false;
+            }
+        }
+
+        /* Cache script global dispatch (if engine provides one) */
+        IDispatch *sd = nullptr;
+        {
+            tt::AppCall app;
+            if (as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
+        }
+        if (!sd) {
+            tt::AppCall app;
+            if (as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
+        }
+        if (sd && tt_probe_com_iface(sd, 7, true)) {
+            entry->script_disp = sd;
+            IDispatchEx_s *sdx = nullptr;
+            {
+                tt::AppCall app;
+                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                    sdx && tt_probe_com_iface(sdx, 15, true)) {
+                    entry->script_dispex = sdx;
+                } else {
+                    safe_release_com(sdx);
+                }
+            }
+        } else {
+            safe_release_com(sd);
+        }
+
+        bool need_connect = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) {
+                l.unlock();
+                release_engine(entry);
+                return E_FAIL;
+            }
+            engines_.push_back(entry);
+            need_connect = all_connected_;
+        }
+        if (need_connect && !is_first_engine) {
+            /* Subsequent dynamically-inserted engines don't need extra STARTED if already connected,
+               matching script.c:4985-5009 expectations. */
+        }
+        out = entry;
+        return S_OK;
+    }
+
+    HRESULT get_or_create_engine(const std::u16string &lang, std::shared_ptr<EngineEntry> &out)
+    {
+        GUID clsid{};
+        HRESULT hr = resolve_script_clsid(lang, &clsid);
+        if (hr < 0) return hr;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return E_FAIL;
+            for (const auto &e : engines_) {
+                if (e && e->clsid == clsid) {
+                    out = e;
+                    return S_OK;
+                }
+            }
+        }
+        return create_engine_for_clsid(clsid, out);
+    }
+
+    void refresh_script_dispatch(const std::shared_ptr<EngineEntry> &e)
+    {
+        if (!e || e->script_disp || !e->as || !tt_probe_com_iface(e->as, 10, true)) return;
+        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        IDispatch *sd = nullptr;
+        {
+            tt::AppCall app;
+            if (e->as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
+        }
+        if (!sd) {
+            tt::AppCall app;
+            if (e->as->GetScriptDispatch(nullptr, &sd) < 0) sd = nullptr;
+        }
+        if (sd && tt_probe_com_iface(sd, 7, true)) {
+            IDispatchEx_s *sdx = nullptr;
+            {
+                tt::AppCall app;
+                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) >= 0 &&
+                    sdx && tt_probe_com_iface(sdx, 15, true)) {
+                    /* ok */
+                } else {
+                    safe_release_com(sdx);
+                }
+            }
+            tt::ScopedLock l(mu_);
+            if (!closed_ && !e->script_disp) {
+                e->script_disp = sd;
+                e->script_dispex = sdx;
+                sd = nullptr;
+                sdx = nullptr;
+            }
+            l.unlock();
+            safe_release_com(sdx);
+            safe_release_com(sd);
+        } else {
+            safe_release_com(sd);
+        }
+    }
+
+public:
+    explicit ScriptHostImpl(IMshtmlDocumentHost *host) : host_(host) {}
+
+    ~ScriptHostImpl() override
+    {
+        close_all();
+        pthread_mutex_destroy(&mu_);
+    }
+
+    HRESULT exec_script(const std::u16string &code, const std::u16string &lang, VARIANT *ret, bool is_script_tag) override
+    {
+        std::shared_ptr<EngineEntry> eng;
+        HRESULT hr = get_or_create_engine(lang, eng);
+        if (hr < 0 || !eng || !eng->parse) return hr;
+
+        static const WCHAR kWindow[]    = { 'w','i','n','d','o','w',0 };
+        static const WCHAR kEndScript[] = { '<','/','S','C','R','I','P','T','>',0 };
+        static const WCHAR kQuote[]     = { '"',0 };
+
+        VARIANT local_res{};
+        tt_VariantInit(&local_res);
+        EXCEPINFO ei{};
+
+        const WCHAR *item_name = is_script_tag ? kWindow : nullptr;
+        const WCHAR *delim     = is_script_tag ? kEndScript : kQuote;
+        DWORD flags            = is_script_tag ? (kScriptTextIsVisible | kScriptTextHostManagesSource)
+                                               : kScriptTextIsVisible;
+
+        {
+            tt::AppCall app;
+            hr = eng->parse->ParseScriptText(
+                reinterpret_cast<const WCHAR *>(code.c_str()),
+                item_name, nullptr, delim, 0, 0, flags, &local_res, &ei);
+        }
+
+        if (ret && tt_mem_writable(ret, sizeof(VARIANT))) {
+            if (hr >= 0) {
+                tt_VariantInit(ret);
+                tt_VariantCopy(ret, &local_res);
+            }
+        }
+        tt_VariantClear(&local_res);
+        if (ei.bstrSource)      tt_SysFreeString(ei.bstrSource);
+        if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
+        if (ei.bstrHelpFile)    tt_SysFreeString(ei.bstrHelpFile);
+
+        if (hr >= 0) refresh_script_dispatch(eng);
+        return hr;
+    }
+
+    HRESULT compile_procedure(const std::u16string &code, const std::u16string &formal_params,
+                              const std::u16string &lang, IDispatch **out_disp) override
+    {
+        if (!out_disp || !tt_mem_writable(out_disp, sizeof(void *))) return E_POINTER;
+        *out_disp = nullptr;
+        std::shared_ptr<EngineEntry> eng;
+        HRESULT hr = get_or_create_engine(lang, eng);
+        if (hr < 0 || !eng) return hr;
+        if (!eng->parse_proc || !tt_probe_com_iface(eng->parse_proc, 4, true)) return E_NOTIMPL;
+
+        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        static const WCHAR kQuote[]  = { '"',0 };
+        const WCHAR *fp = formal_params.empty() ? nullptr : reinterpret_cast<const WCHAR *>(formal_params.c_str());
+
+        IDispatch *disp = nullptr;
+        {
+            tt::AppCall app;
+            hr = eng->parse_proc->ParseProcedureText(
+                reinterpret_cast<const WCHAR *>(code.c_str()),
+                fp, nullptr, kWindow, nullptr, kQuote, 0, 0,
+                kScriptTextIsVisible | 0x00000100u /* SCRIPTPROC_IMPLICIT_THIS */ | 0x00000200u /* SCRIPTPROC_IMPLICIT_PARENTS */,
+                &disp);
+        }
+        if (hr < 0 || !disp) {
+            safe_release_com(disp);
+            return (hr < 0) ? hr : E_FAIL;
+        }
+        *out_disp = disp;
+        return S_OK;
+    }
+
+    void connect_scripts() override
+    {
+        std::vector<std::shared_ptr<EngineEntry>> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return;
+            all_connected_ = true;
+            snap = engines_;
+        }
+        for (const auto &e : snap) {
+            if (!e || e->connected || !e->as || !tt_probe_com_iface(e->as, 6, true)) continue;
+            e->connected = true;
+            {
+                tt::AppCall app;
+                e->as->SetScriptState(kScriptStateConnected);
+            }
+            refresh_script_dispatch(e);
+        }
+    }
+
+    void close_all() override
+    {
+        std::vector<std::shared_ptr<EngineEntry>> old;
+        {
+            tt::ScopedLock l(mu_);
+            closed_ = true;
+            old.swap(engines_);
+            disp_map_.clear();
+        }
+        for (const auto &e : old) release_engine(e);
+    }
+
+    HRESULT get_script_dispid(const std::u16string &name, DWORD grfdex, DISPID *out_id) override
+    {
+        if (!out_id || !tt_mem_writable(out_id, sizeof(DISPID))) return E_POINTER;
+        *out_id = -1;
+        if (name.empty()) return kDispEUnknown_s;
+
+        std::vector<std::shared_ptr<EngineEntry>> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return kDispEUnknown_s;
+            snap = engines_;
+        }
+        if (snap.empty()) return kDispEUnknown_s;
+
+        BSTR bnm = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(name.c_str()), (UINT)name.size());
+        if (!bnm) return E_OUTOFMEMORY;
+
+        /* Never pass fdexNameEnsure to the script engine when probing globals (window expandos handle Ensure). */
+        DWORD probe_flags = grfdex & ~0x2u /* fdexNameEnsure */;
+
+        /* Always query live GetScriptDispatch so engines that populate script_disp dynamically work. */
+        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        for (size_t i = 0; i < snap.size(); i++) {
+            const auto &e = snap[i];
+            if (!e || !e->as || !tt_probe_com_iface(e->as, 11, true)) continue;
+            IDispatch *sd = nullptr;
+            {
+                tt::AppCall app;
+                if (e->as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
+            }
+            if (!sd && e->script_disp && tt_probe_com_iface(e->script_disp, 7, true)) {
+                { tt::AppCall app; e->script_disp->AddRef(); }
+                sd = e->script_disp;
+            }
+            if (!sd || !tt_probe_com_iface(sd, 7, true)) { safe_release_com(sd); continue; }
+            IDispatchEx_s *sdx = nullptr;
+            {
+                tt::AppCall app;
+                if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
+            }
+            if (sdx && !tt_probe_com_iface(sdx, 15, true)) safe_release_com(sdx);
+
+            DISPID inner = -1;
+            HRESULT hr = kDispEUnknown_s;
+            if (sdx) {
+                tt::AppCall app;
+                hr = sdx->GetDispID(bnm, probe_flags, &inner);
+            } else {
+                WCHAR *w = bnm;
+                static const GUID kNull{};
+                tt::AppCall app;
+                hr = sd->GetIDsOfNames(kNull, &w, 1, 0x0409, &inner);
+            }
+            if (hr >= 0 && inner != -1) {
+                std::u16string canonical = name;
+                if (sdx) {
+                    BSTR mb = nullptr;
+                    HRESULT mhr = E_FAIL;
+                    { tt::AppCall app; mhr = sdx->GetMemberName(inner, &mb); }
+                    if (mhr >= 0 && mb) {
+                        std::u16string tmp;
+                        if (tt_read_guest_wstr(mb, tmp, 512) && !tmp.empty()) canonical = std::move(tmp);
+                        tt_SysFreeString(mb);
+                    }
+                }
+                safe_release_com(sdx);
+                safe_release_com(sd);
+                tt_SysFreeString(bnm);
+                tt::ScopedLock l(mu_);
+                for (size_t k = 0; k < disp_map_.size(); k++) {
+                    if (disp_map_[k].engine_idx == i && disp_map_[k].inner_id == inner) {
+                        *out_id = kScriptDispidBase + (DISPID)k;
+                        return S_OK;
+                    }
+                }
+                DISPID mapped = kScriptDispidBase + (DISPID)disp_map_.size();
+                if (mapped > kScriptDispidMax) return E_OUTOFMEMORY;
+                disp_map_.push_back(MappedDisp{ i, inner, std::move(canonical) });
+                *out_id = mapped;
+                return S_OK;
+            }
+            safe_release_com(sdx);
+            safe_release_com(sd);
+        }
+        tt_SysFreeString(bnm);
+        return kDispEUnknown_s;
+    }
+
+    HRESULT invoke_script_dispid(DISPID id, LCID lcid, WORD flags, DISPPARAMS *dp,
+                                 VARIANT *res, EXCEPINFO *ei, void *sp_caller) override
+    {
+        if (id < kScriptDispidBase || id > kScriptDispidMax) return kDispEMember_s;
+        size_t idx = (size_t)(id - kScriptDispidBase);
+        std::shared_ptr<EngineEntry> e;
+        DISPID inner = -1;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || idx >= disp_map_.size()) return kDispEMember_s;
+            size_t eidx = disp_map_[idx].engine_idx;
+            if (eidx >= engines_.size()) return kDispEMember_s;
+            e = engines_[eidx];
+            inner = disp_map_[idx].inner_id;
+        }
+        if (!e || !e->as || !tt_probe_com_iface(e->as, 11, true)) return kDispEMember_s;
+        static const WCHAR kWindow[] = { 'w','i','n','d','o','w',0 };
+        IDispatch *sd = nullptr;
+        {
+            tt::AppCall app;
+            if (e->as->GetScriptDispatch(kWindow, &sd) < 0) sd = nullptr;
+        }
+        if (!sd && e->script_disp && tt_probe_com_iface(e->script_disp, 7, true)) {
+            { tt::AppCall app; e->script_disp->AddRef(); }
+            sd = e->script_disp;
+        }
+        if (!sd || !tt_probe_com_iface(sd, 7, true)) { safe_release_com(sd); return kDispEMember_s; }
+        IDispatchEx_s *sdx = nullptr;
+        {
+            tt::AppCall app;
+            if (sd->QueryInterface(IID_IDispatchEx_s, reinterpret_cast<void **>(&sdx)) < 0) sdx = nullptr;
+        }
+        HRESULT hr = kDispEMember_s;
+        if (sdx && tt_probe_com_iface(sdx, 15, true)) {
+            tt::AppCall app;
+            hr = sdx->InvokeEx(inner, lcid, flags, dp, res, ei, sp_caller);
+        } else {
+            static const GUID kNull{};
+            tt::AppCall app;
+            hr = sd->Invoke(inner, kNull, lcid, flags, dp, res, ei, nullptr);
+        }
+        safe_release_com(sdx);
+        safe_release_com(sd);
+        return hr;
+    }
+
+    HRESULT get_script_member_name(DISPID id, BSTR *out_name) override
+    {
+        if (!out_name || !tt_mem_writable(out_name, sizeof(BSTR))) return E_POINTER;
+        *out_name = nullptr;
+        if (id < kScriptDispidBase || id > kScriptDispidMax) return kDispEMember_s;
+        size_t idx = (size_t)(id - kScriptDispidBase);
+        std::u16string nm;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_ || idx >= disp_map_.size()) return kDispEMember_s;
+            nm = disp_map_[idx].orig_name;
+        }
+        return mshtml_alloc_bstr(nm, out_name);
+    }
+
+    HRESULT collect_garbage() override
+    {
+        std::vector<std::shared_ptr<EngineEntry>> snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return S_OK;
+            snap = engines_;
+        }
+        for (const auto &e : snap) {
+            if (e && e->gc && tt_probe_com_iface(e->gc, 4, true)) {
+                tt::AppCall app;
+                e->gc->CollectGarbage(1 /* SCRIPTGCTYPE_EXHAUSTIVE */);
+            }
+        }
+        return S_OK;
+    }
+};
+
+std::unique_ptr<IScriptHost> tt_mshtml_create_script_host(IMshtmlDocumentHost *host)
+{
+    if (!host) return nullptr;
+    return std::unique_ptr<IScriptHost>(new (std::nothrow) ScriptHostImpl(host));
+}
+
+} // namespace tt_mshtml
