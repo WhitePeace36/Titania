@@ -6140,6 +6140,36 @@ void tt_vm_release_eos_page(void)
 void tt_vm_release_eos_page(void) {}
 static uintptr_t user_limit = 0x7FFEFFFFu;
 uintptr_t tt_max_app_address(void) { return user_limit; }
+/* Core system DLLs (KnownDlls) share fixed bases across all 32-bit processes (both LAA and non-LAA,
+ * below 0x7FFE0000 KUSER_SHARED_DATA) so cross-process CreateRemoteThread(ExitThread/LoadLibrary*)
+ * resolves identically regardless of fresh-prefix init or host mmap drift. */
+struct core_builtin_slot_32 { const char *lname; uintptr_t base; size_t span; bool reserved; };
+static core_builtin_slot_32 core_slots_32[3] = {
+    { "ntdll",      0x7FB00000u, 0x400000u, false },
+    { "kernel32",   0x7F700000u, 0x400000u, false },
+    { "kernelbase", 0x7F300000u, 0x400000u, false },
+};
+void *tt_vm_claim_core_builtin(const char *lname, size_t size, int prot)
+{
+    vm_change changed_;
+    size = (size + 0xFFFu) & ~(size_t)0xFFFu;
+    if (!size) return NULL;
+    mem_lock_enter();
+    void *res = NULL;
+    for (auto &s : core_slots_32) {
+        if (!s.reserved || strcmp(s.lname, lname) != 0) continue;
+        s.reserved = false;
+        if (size <= s.span && (prot == PROT_NONE || mprotect((void *)s.base, size, prot) == 0)) {
+            if (size < s.span) munmap((void *)(s.base + size), s.span - size);
+            res = (void *)s.base;
+        } else {
+            munmap((void *)s.base, s.span);
+        }
+        break;
+    }
+    mem_lock_leave();
+    return res;
+}
 /* The legacy mmap layout (ulimit -s unlimited, personality ADDR_COMPAT_LAYOUT, vm.legacy_va_layout): the
  * kernel places mappings bottom-up from a third of the address space and never looks below it, so a third of
  * a 32-bit program's memory is out of reach (1212 of 1956 MiB could be had). The first two are this process's
@@ -6237,6 +6267,11 @@ void tt_address_space_init(const char *exe, char **argv)
             preload_host_libraries();
         }
         close(fd);
+    }
+    for (auto &s : core_slots_32) {
+        if (vm_exe_hi && s.base < vm_exe_hi && s.base + s.span > vm_exe_lo) continue;
+        if (mmap((void *)s.base, s.span, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) == (void *)s.base)
+            s.reserved = true;
     }
     if (laa) { user_limit = 0xFFFEFFFFu; return; }
     /* mappings now start right below 0x7FFF0000: keep the 64 KiB of KUSER_SHARED_DATA (0x7FFE0000: one page of

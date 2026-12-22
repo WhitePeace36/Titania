@@ -2063,7 +2063,8 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
                              const std::vector<unsigned char> *verified_signer_der = nullptr,
                              const std::vector<unsigned char> *primary_sig = nullptr,
                              const std::vector<std::vector<unsigned char>> *secondary_sigs = nullptr,
-                             DWORD verified_idx = 0, DWORD attempt_count = 1)
+                             DWORD verified_idx = 0, DWORD attempt_count = 1,
+                             void *sig_settings = nullptr)
 {
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd);
@@ -2071,9 +2072,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
     s->pd.pWintrustData = data;
     s->pd.hWndParent = hwnd;
     s->pd.dwEncoding = 0x10001;
-    WINTRUST_DATA_ *wd = (WINTRUST_DATA_ *)data;
-    if (wd && tt_mem_readable(wd, sizeof(WINTRUST_DATA_)) && wd->cbStruct >= sizeof(WINTRUST_DATA_))
-        s->pSigSettings = wd->pSignatureSettings;
+    s->pSigSettings = sig_settings;
     if (action && tt_mem_readable(action, sizeof s->action)) memcpy(&s->action, action, sizeof s->action);
     s->pd.pgActionID = &s->action;
     s->pd.cdwTrustStepErrors = 38; s->pd.padwTrustStepErrors = s->steps;
@@ -2192,11 +2191,12 @@ wvt_state *wvt_make_from_sig(HWND hwnd, Bytes sig, void *data, const GUID *actio
     return s;
 }
 wvt_state *wvt_make(HWND hwnd, Bytes f, void *data, const GUID *action,
-                    const std::vector<unsigned char> *verified_signer_der = nullptr)
+                    const std::vector<unsigned char> *verified_signer_der = nullptr,
+                    void *sig_settings = nullptr)
 {
     std::vector<unsigned char> sig;
     if (!f.empty()) file_signature(f, &sig);
-    return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der);
+    return wvt_make_from_sig(hwnd, sig, data, action, 1, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings);
 }
 /* Build provider data directly from a CERT_CONTEXT (WTD_CHOICE_CERT). Takes ownership of extra_store if non-null. */
 wvt_state *wvt_make_from_cert(HWND hwnd, const CERT_CONTEXT *cert, void *extra_store, void *data,
@@ -2378,13 +2378,14 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
         return 1;
     }
+    void *sig_settings = have_full_wtd ? dsnap.pSignatureSettings : nullptr;
     auto finish = [&](LONG r, Bytes sig_or_file, bool is_catalog,
                       const std::vector<unsigned char> *verified_signer_der) -> LONG {
         if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
             wvt_state *s = is_catalog
-                ? wvt_make_from_sig(hwnd, sig_or_file, &dsnap, action_p, 2, verified_signer_der)
-                : wvt_make(hwnd, sig_or_file, &dsnap, action_p, verified_signer_der);
+                ? wvt_make_from_sig(hwnd, sig_or_file, d, action_p, 2, verified_signer_der, nullptr, nullptr, 0, 1, sig_settings)
+                : wvt_make(hwnd, sig_or_file, d, action_p, verified_signer_der, sig_settings);
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
         }
@@ -2510,9 +2511,12 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (!cis.psCertContext || !tt_mem_readable(cis.psCertContext, sizeof(CERT_CONTEXT)))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
         memcpy(&cert_snap, cis.psCertContext, sizeof cert_snap);
-        if (!cert_snap.pbCertEncoded || !cert_snap.cbCertEncoded ||
+        if (!cert_snap.pbCertEncoded || !cert_snap.cbCertEncoded || cert_snap.cbCertEncoded > (1u << 20) ||
             !tt_mem_readable(cert_snap.pbCertEncoded, cert_snap.cbCertEncoded))
             return finish(ERROR_INVALID_PARAMETER, kEmptyBytes, false, nullptr);
+        /* Build an owned refcounted CERT_CONTEXT from the snapshotted DER so CertGetCertificateChain /
+         * WTHelperGetProvCertFromChain never retain a dangling pointer to stack-local cert_snap. */
+        const CERT_CONTEXT *leaf_cert = cert_create(cert_snap.pbCertEncoded, cert_snap.cbCertEncoded);
         void *extra_store = store_new_memory();
         if (extra_store && cert_snap.hCertStore)
             copy_store_into(extra_store, cert_snap.hCertStore);
@@ -2520,6 +2524,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             if (cis.chStores > 64 || !cis.pahStores ||
                 !tt_mem_readable(cis.pahStores, (size_t)cis.chStores * sizeof(void *))) {
                 if (extra_store) store_close(extra_store);
+                if (leaf_cert) cert_free(leaf_cert);
                 return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
             }
             std::vector<void *> stores_snap(cis.chStores);
@@ -2531,6 +2536,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (cis.cbStruct >= sizeof(WINTRUST_CERT_INFO_) && cis.psftVerifyAsOf) {
             if (!tt_mem_readable(cis.psftVerifyAsOf, sizeof(FT))) {
                 if (extra_store) store_close(extra_store);
+                if (leaf_cert) cert_free(leaf_cert);
                 return finish((LONG)0x80070057, kEmptyBytes, false, nullptr);
             }
             memcpy(&ts, cis.psftVerifyAsOf, sizeof ts);
@@ -2542,15 +2548,16 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             usage = "1.3.6.1.5.5.7.3.3";
         DWORD cf = wtd_chain_flags(dsnap.dwProvFlags, dsnap.fdwRevocationChecks);
         if (dsnap.dwProvFlags & 0x800u /* WTD_LIFETIME_SIGNING_FLAG */) ts = 0;
-        LONG r = chain_check(extra_store, &cert_snap, usage, ts, cf);
+        LONG r = chain_check(extra_store, leaf_cert, usage, ts, cf);
         if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&
             tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-            wvt_state *s = wvt_make_from_cert(hwnd, &cert_snap, extra_store, &dsnap, action_p, ts, cf);
+            wvt_state *s = wvt_make_from_cert(hwnd, leaf_cert, extra_store, d, action_p, ts, cf);
             extra_store = nullptr;   /* ownership transferred to wvt_state */
             s->pd.dwFinalError = (DWORD)r;
             d->hWVTStateData = s;
         }
         if (extra_store) store_close(extra_store);
+        if (leaf_cert) cert_free(leaf_cert);
         tt_set_last_error((DWORD)r);
         return r;
     }
@@ -2631,7 +2638,7 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         if (ss && tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
     }
     if (dsnap.dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
-        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, &dsnap, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count);
+        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action_p, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count, sig_settings);
         s->pd.dwFinalError = (DWORD)r;
         d->hWVTStateData = s;
     }

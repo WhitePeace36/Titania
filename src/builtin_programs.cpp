@@ -280,6 +280,35 @@ static WINAPI LONG_PTR msinfo32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     auto dwp = (LONG_PTR (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "DefWindowProcW");
     return dwp ? dwp(hwnd, msg, wp, lp) : 0;
 }
+static int run_stub_window(const WCHAR *cls, const WCHAR *title, DWORD style, const WCHAR *extra_dll = nullptr)
+{
+    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
+    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
+    auto gmh = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW");
+    HMODULE u32 = llw ? llw((const WCHAR *)u"user32.dll") : nullptr;
+    if (!u32 || !gpa) return 0;
+    if (extra_dll) llw(extra_dll);
+    auto rcw = (WORD (WINAPI *)(const void *))gpa(u32, "RegisterClassW");
+    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HMODULE, void *))gpa(u32, "CreateWindowExW");
+    auto gm = (int (WINAPI *)(void *, HWND, UINT, UINT))gpa(u32, "GetMessageW");
+    auto tm = (BOOL (WINAPI *)(const void *))gpa(u32, "TranslateMessage");
+    auto dm = (LONG_PTR (WINAPI *)(const void *))gpa(u32, "DispatchMessageW");
+    if (!cw || !gm) return 0;
+    HMODULE inst = gmh ? gmh(nullptr) : nullptr;
+    struct { UINT style; void *proc; int cbCls, cbWnd; HMODULE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *cls; } wc = {};
+    wc.proc = (void *)msinfo32_wndproc;
+    wc.inst = inst;
+    wc.cls = cls;
+    if (rcw) rcw(&wc);
+    HWND hwnd = cw(0, cls, title, style, 0, 0, 320, 200, nullptr, nullptr, inst, nullptr);
+    if (!hwnd) return 0;
+    uint64_t msg[8] = {};
+    while (gm(msg, nullptr, 0, 0) > 0) {
+        if (tm) tm(msg);
+        if (dm) dm(msg);
+    }
+    return 0;
+}
 static int tt_msinfo32_main(void)
 {
     auto gcl = (const WCHAR *(WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCommandLineW");
@@ -291,33 +320,14 @@ static int tt_msinfo32_main(void)
         while (*p == ' ' || *p == '\t') p++;
         if (*p) return 0;   /* batch /report, /nfo, /? flags exit cleanly */
     }
-    auto llw = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "LoadLibraryW");
-    auto gpa = (void *(WINAPI *)(HMODULE, const char *))tt_builtin_lookup("kernel32", "GetProcAddress");
-    auto gmh = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW");
-    HMODULE u32 = llw ? llw((const WCHAR *)u"user32.dll") : nullptr;
-    if (!u32 || !gpa) return 0;
-    llw((const WCHAR *)u"shell32.dll"); /* real msinfo32.exe imports shell32.dll (kernel32:toolhelp) */
-    auto rcw = (WORD (WINAPI *)(const void *))gpa(u32, "RegisterClassW");
-    auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HMODULE, void *))gpa(u32, "CreateWindowExW");
-    auto gm = (int (WINAPI *)(void *, HWND, UINT, UINT))gpa(u32, "GetMessageW");
-    auto tm = (BOOL (WINAPI *)(const void *))gpa(u32, "TranslateMessage");
-    auto dm = (LONG_PTR (WINAPI *)(const void *))gpa(u32, "DispatchMessageW");
-    if (!cw || !gm) return 0;
-    HMODULE inst = gmh ? gmh(nullptr) : nullptr;
-    struct { UINT style; void *proc; int cbCls, cbWnd; HMODULE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *cls; } wc = {};
-    wc.proc = (void *)msinfo32_wndproc;
-    wc.inst = inst;
-    wc.cls = (const WCHAR *)u"MSInfo32Wnd";
-    if (rcw) rcw(&wc);
-    HWND hwnd = cw(0, (const WCHAR *)u"MSInfo32Wnd", (const WCHAR *)u"System Information",
-                   0x10CF0000u /* WS_OVERLAPPEDWINDOW | WS_VISIBLE */, 0, 0, 320, 200, nullptr, nullptr, inst, nullptr);
-    if (!hwnd) return 0;
-    uint64_t msg[8] = {};
-    while (gm(msg, nullptr, 0, 0) > 0) {
-        if (tm) tm(msg);
-        if (dm) dm(msg);
-    }
-    return 0;
+    /* real msinfo32.exe imports shell32.dll (kernel32:toolhelp) */
+    return run_stub_window((const WCHAR *)u"MSInfo32Wnd", (const WCHAR *)u"System Information",
+                           0x10CF0000u /* WS_OVERLAPPEDWINDOW | WS_VISIBLE */, (const WCHAR *)u"shell32.dll");
+}
+static int tt_iexplore_main(void)
+{
+    return run_stub_window((const WCHAR *)u"IEFrame", (const WCHAR *)u"Internet Explorer",
+                           0x00CF0000u /* WS_OVERLAPPEDWINDOW */);
 }
 static int tt_fsutil_main(void)
 {
@@ -487,7 +497,8 @@ const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh
                              { "hostname", tt_hostname_main }, { "mountvol", tt_mountvol_main },
                              { "xcopy", tt_xcopy_main }, { "find", tt_find_main }, { "findstr", tt_findstr_main }, { "fc", tt_fc_main },
                              { "net", tt_net_main }, { "sc", tt_sc_main }, { "tasklist", tt_tasklist_main }, { "timeout", tt_timeout_main },
-                             { "conhost", tt_conhost_main }, { "wscript", tt_wscript_main }, { "cscript", tt_cscript_main } };
+                             { "conhost", tt_conhost_main }, { "wscript", tt_wscript_main }, { "cscript", tt_cscript_main },
+                             { "iexplore", tt_iexplore_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };
@@ -946,6 +957,17 @@ bool write_image(const char *path, const std::vector<uint8_t> &want)
     return true;
 }
 
+bool safe_prefix_dir(const char *path, bool *skipped)
+{
+    struct stat st;
+    if (!lstat(path, &st)) {
+        if (S_ISDIR(st.st_mode)) return true;
+        if (skipped) *skipped = true;
+        return false;   /* symlink or non-directory: never traverse out of prefix */
+    }
+    return !mkdir(path, 0755) || (!lstat(path, &st) && S_ISDIR(st.st_mode));
+}
+
 bool write_stub(const char *path, bool pe64, const char *name, bool dll)
 {
     std::string f = stub_file(name, dll);
@@ -982,6 +1004,25 @@ void tt_builtin_programs_install(const char *prefix)
     if (!*win || !*sys64 || !*sys32) return;
     for (const Program &pr : programs) {
         if (pr.entry == tt_belauncher_main) continue;   /* tt_belauncher_install: only for a BattlEye launcher */
+        if (pr.entry == tt_iexplore_main) {
+            for (int arch64 = 0; arch64 < 2; arch64++) {
+                char pf[4096], ie[4096];
+                const char *pf_rel = arch64 ? "drive_c/Program Files" : "drive_c/Program Files (x86)";
+                const char *ie_rel = arch64 ? "drive_c/Program Files/Internet Explorer" : "drive_c/Program Files (x86)/Internet Explorer";
+                bool skipped = false;
+                if (!*tt_prefix_path(pf, sizeof pf, prefix, pf_rel) || !safe_prefix_dir(pf, &skipped)) {
+                    if (!skipped) all = false;
+                    continue;
+                }
+                if (!*tt_prefix_path(ie, sizeof ie, prefix, ie_rel) || !safe_prefix_dir(ie, &skipped)) {
+                    if (!skipped) all = false;
+                    continue;
+                }
+                snprintf(p, sizeof p, "%s/%s.exe", ie, pr.name);
+                all &= write_stub(p, arch64 != 0, pr.name, false);
+            }
+            continue;
+        }
         if (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) {   /* C:\windows\explorer.exe, regedit.exe, and the 32-bit ones in SysWOW64 */
             snprintf(p, sizeof p, "%s/%s.exe", win, pr.name);
             all &= write_stub(p, true, pr.name, false);
@@ -1183,14 +1224,23 @@ bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, si
         if (pr.entry == tt_belauncher_main || pr.entry == tt_redist_ui_main || pr.entry == tt_svchost_main || pr.entry == tt_services_main) continue;
         if (strlen(pr.name) != l || strncasecmp(name, pr.name, l)) continue;
         char dir[4096];   /* in the prefix's case (audit 6.6) */
-        bool win = (pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64;
+        const char *rel = pr.entry == tt_iexplore_main
+            ? (TT_64 ? "drive_c/Program Files/Internet Explorer" : "drive_c/Program Files (x86)/Internet Explorer")
+            : ((pr.entry == tt_explorer_main || pr.entry == tt_regedit_main) && TT_64) ? "drive_c/windows"
+            : TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64";
         /* too long: buf "", never a path from the host's root (review 220 R-L2) */
-        if (!*tt_prefix_path(dir, sizeof dir, prefix, win ? "drive_c/windows" : TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64")) {
+        if (!*tt_prefix_path(dir, sizeof dir, prefix, rel)) {
             if (n) buf[0] = 0;
             return true;
         }
+        bool can_write = restore;
+        if (restore && pr.entry == tt_iexplore_main) {
+            char pf[4096];
+            can_write = *tt_prefix_path(pf, sizeof pf, prefix, TT_64 ? "drive_c/Program Files" : "drive_c/Program Files (x86)") &&
+                        safe_prefix_dir(pf, nullptr) && safe_prefix_dir(dir, nullptr);
+        }
         snprintf(buf, n, "%s/%s.exe", dir, pr.name);
-        if (restore && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
+        if (can_write && access(buf, F_OK)) write_stub(buf, TT_64, pr.name, false);
         return true;
     }
     return false;

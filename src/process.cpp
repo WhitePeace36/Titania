@@ -2215,6 +2215,7 @@ void tt_suspended_peb_restore(void)
             if (!*(void **)(susp_peb.teb + TEB_FlsSlots_off_)) *(void **)(susp_peb.teb + TEB_FlsSlots_off_) = susp_peb.fls_slots;
         }
     }
+    { extern void tt_loader_commit_deferred_iat(void); tt_loader_commit_deferred_iat(); }
     __atomic_store_n(&susp_peb.state, 2, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&susp_peb.lock);
 }
@@ -3319,8 +3320,9 @@ int main(int argc, char **argv)
         tt_kuser_sync_cpus(ncpu);
     }
     { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
-    /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now */
-    { extern void tt_builtin_images_install(const char *prefix); if (tt_prefix && *tt_prefix) tt_builtin_images_install(tt_prefix); }
+    /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now;
+     * internal service hosts (TITANIA_SERVICE_LOCKFD) skip redundant cross-arch writes matching prefix_init() */
+    { extern void tt_builtin_images_install(const char *prefix); if (tt_prefix && *tt_prefix && !getenv("TITANIA_SERVICE_LOCKFD")) tt_builtin_images_install(tt_prefix); }
     __atomic_store_n(&main_go, 1, __ATOMIC_RELEASE);
     tt_futex_wake(&main_go, 1);
     { extern void tt_anticheat_name_process(const char *exe); tt_anticheat_name_process(exe_path); }   /* EOS Easy Anti-Cheat's game (anticheat.cpp) */

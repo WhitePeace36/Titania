@@ -1334,18 +1334,16 @@ static void process_finish(tt_object *o, bool from_monitor)
     struct rusage ru = {};
     int wr;
     do { wr = (int)syscall(SYS_waitid, (idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED | WNOHANG, &ru); } while (wr < 0 && errno == EINTR);
-    bool woke_reap = false;
     if (wr == 0 && si.si_pid == 0) {
         /* pidfd is already POLLIN (dying multi-threaded child whose sibling threads are still tearing
          * down into EXIT_ZOMBIE): block in waitid(WEXITED) for both monitor_main and synchronous
          * callers so exited=true is guaranteed before returning (Battle.net Mojo IsProcessDead race). */
         o->u.process.reaping = true;
-        woke_reap = true;
         tt_obj_unlock(o);
         do { wr = (int)syscall(SYS_waitid, (idtype_t)P_PIDFD, (id_t)o->u.process.pidfd, &si, WEXITED, &ru); } while (wr < 0 && errno == EINTR);
         tt_obj_lock(o);
-        o->u.process.reaping = false;
         if (o->u.process.exited) {
+            o->u.process.reaping = false;
             __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
             tt_obj_unlock(o);
             syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
@@ -1371,18 +1369,27 @@ static void process_finish(tt_object *o, bool from_monitor)
             if (stat_kt > rec.kernel_100ns) rec.kernel_100ns = stat_kt;
         }
     }
+    /* Post job exit completions BEFORE signaling process waiters (Win11: WaitForSingleObject(hProcess)
+     * followed by GetQueuedCompletionStatus(..., 0) sees JOB_OBJECT_MSG_EXIT_PROCESS immediately).
+     * Keep reaping=true while unlocked so concurrent job_attach_locked / callers synchronize without
+     * violating job_lock -> tt_obj_lock order. Read main_thread only alongside exited=true so
+     * rthread_end_seen() cannot store a new main_thread into an already-cleared slot. */
     o->u.process.status = code;
+    o->u.process.reaping = true;
+    tt_obj_unlock(o);
+    jobs_process_exited(o, code);
+    tt_obj_lock(o);
     __atomic_store_n(&o->u.process.exited, true, __ATOMIC_RELEASE);
-    if (woke_reap) __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
-    tt_obj_wake_locked(o);
+    o->u.process.reaping = false;
     tt_object *mt = o->u.process.main_thread;   /* its primary thread ended with it */
     o->u.process.main_thread = NULL;
+    __atomic_add_fetch(&o->u.process.reap_seq, 1, __ATOMIC_RELEASE);
+    tt_obj_wake_locked(o);
     tt_obj_unlock(o);
-    if (woke_reap) syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
+    syscall(SYS_futex, &o->u.process.reap_seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     TT_TRACE("child %d ended: exit code %#x%s\n", (int)o->u.process.pid, code, have && si.si_code != CLD_EXITED ? " (signal)" : "");
     if (mt) { rthread_signal(mt, code); tt_object_release(mt); }
     pending_rt_ops_clear(o->u.process.pid);
-    jobs_process_exited(o, code);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
 static void *monitor_main(void *)
@@ -4139,8 +4146,8 @@ void job_attach_locked(job *j, tt_object *o)
     j->total++;
     job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
     job_chain_add_locked(o, job_holder(j), job_hid(j));
-    tt_obj_lock(o);   /* the monitor sets exited under the object lock, then reports to the jobs */
-    bool gone = o->u.process.exited;
+    tt_obj_lock(o);   /* the monitor sets reaping/exited under the object lock, then reports to the jobs */
+    bool gone = o->u.process.exited || o->u.process.reaping;
     if (!gone) j->procs.push_back(o);
     tt_obj_unlock(o);
     if (gone) {   /* already gone: report it like the monitor would */
@@ -4211,7 +4218,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     if (already) return J_SUCCESS;
     if (check_proc_access) {
         tt_obj_lock(o);
-        bool ended = o->u.process.exited;
+        bool ended = o->u.process.exited || o->u.process.reaping;
         tt_obj_unlock(o);
         if (ended) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
     }

@@ -4524,8 +4524,13 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     /* the header page (and the reservation for the directory): a module handle like any other (64 KiB boundary,
      * high, where Windows loads its system DLLs, with >= 64 MiB free above ntdll.dll and 1 MiB gaps between builtins
      * on x64 so hook engines searching for ±2 GB trampoline pages succeed immediately) and an image to VirtualQuery */
-    m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE,
-                                   TT_VM_TOP_DOWN | TT_VM_HEADROOM | TT_VM_BUILTIN_GAP);
+#ifndef __x86_64__
+    { extern void *tt_vm_claim_core_builtin(const char *lname, size_t size, int prot);
+      m->base = (uint8_t *)tt_vm_claim_core_builtin(lname_noext, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE); }
+#endif
+    if (!m->base)
+        m->base = (uint8_t *)tt_vm_map(NULL, m->size, dir ? PROT_NONE : PROT_READ | PROT_WRITE,
+                                       TT_VM_TOP_DOWN | TT_VM_HEADROOM | TT_VM_BUILTIN_GAP);
     if (!m->base) { tt_log("out of address space for %s\n", m->name); abort(); }
     if (dir) mprotect(m->base, 0x1000, PROT_READ | PROT_WRITE);
     builtin_headers(m->base, L, (uintptr_t)m->base);
@@ -7810,6 +7815,87 @@ static bool unresolved_first(const char *dll, const char *name)
     }
     return true;
 }
+namespace {
+struct deferred_iat_slot { PE_ULONG_PTR *iat; PE_ULONG_PTR orig; PE_ULONG_PTR fn; };
+pthread_mutex_t deferred_iat_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<deferred_iat_slot> deferred_exe_iat;
+void *deferred_exe_base = nullptr;
+bool deferred_iat_committed = false;
+std::vector<deferred_iat_slot> *defer_exe_iat_out = nullptr;   /* tt_loader_lock held */
+
+/* Query one 4 KiB page's live protection via tt_virtual_query (TEB-less safe, lock-free on MEM_IMAGE).
+ * Returns false if the page is no longer a committed, accessible page of the original EXE image. */
+bool deferred_iat_page_prot(uintptr_t page, void *exe_base, int *restore_prot, bool *already_rw)
+{
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    static_assert(sizeof(MBI_) == (TT_64 ? 48 : 28), "MEMORY_BASIC_INFORMATION ABI");
+    MBI_ mbi{};
+    DWORD err = 0;
+    if (!tt_virtual_query((const void *)page, &mbi, sizeof mbi, &err)) return false;
+    if (mbi.State != 0x1000u /* MEM_COMMIT */ || mbi.Type != 0x1000000u /* MEM_IMAGE */ || mbi.AllocBase != exe_base)
+        return false;
+    DWORD p = mbi.Protect;
+    if ((p & 0x100u /* PAGE_GUARD */) || (p & 0xFFu) == 0x01u /* PAGE_NOACCESS */) return false;
+    DWORD base_p = p & 0xFFu;
+    bool rw = (base_p == 0x04u /* PAGE_READWRITE */ || base_p == 0x40u /* PAGE_EXECUTE_READWRITE */);
+    int lp = PROT_READ;
+    if (rw) lp |= PROT_WRITE;
+    if (base_p & 0xF0u) lp |= PROT_EXEC;
+    *restore_prot = lp;
+    *already_rw = rw;
+    return true;
+}
+
+void commit_deferred_iat_slots(const std::vector<deferred_iat_slot> &slots, void *exe_base)
+{
+    if (slots.empty() || !exe_base) return;
+    size_t n = slots.size();
+    for (size_t i = 0; i < n; ) {
+        uintptr_t lo = (uintptr_t)slots[i].iat & ~(uintptr_t)0xFFFu;
+        uintptr_t hi = ((uintptr_t)slots[i].iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
+        size_t j = i + 1;
+        while (j < n && lo == hi) {
+            uintptr_t jlo = (uintptr_t)slots[j].iat & ~(uintptr_t)0xFFFu;
+            uintptr_t jhi = ((uintptr_t)slots[j].iat + sizeof(PE_ULONG_PTR) - 1) & ~(uintptr_t)0xFFFu;
+            if (jlo != lo || jhi != lo) break;
+            j++;
+        }
+        int prot_lo = 0, prot_hi = 0;
+        bool rw_lo = false, rw_hi = false;
+        if (!deferred_iat_page_prot(lo, exe_base, &prot_lo, &rw_lo)) { i = j; continue; }
+        if (hi != lo && !deferred_iat_page_prot(hi, exe_base, &prot_hi, &rw_hi)) { i = j; continue; }
+        bool chg_lo = !rw_lo, chg_hi = (hi != lo && !rw_hi);
+        if (chg_lo && mprotect((void *)lo, 0x1000u, PROT_READ | PROT_WRITE) != 0) { i = j; continue; }
+        if (chg_hi && mprotect((void *)hi, 0x1000u, PROT_READ | PROT_WRITE) != 0) {
+            if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
+            i = j;
+            continue;
+        }
+        for (size_t k = i; k < j; k++) {
+            PE_ULONG_PTR cur = 0;
+            memcpy(&cur, slots[k].iat, sizeof cur);
+            if (cur == slots[k].orig)
+                memcpy(slots[k].iat, &slots[k].fn, sizeof slots[k].fn);
+        }
+        if (chg_hi) mprotect((void *)hi, 0x1000u, prot_hi);
+        if (chg_lo) mprotect((void *)lo, 0x1000u, prot_lo);
+        i = j;
+    }
+}
+}
+
+void tt_loader_commit_deferred_iat(void)
+{
+    std::vector<deferred_iat_slot> slots;
+    void *exe_base = nullptr;
+    pthread_mutex_lock(&deferred_iat_lock);
+    deferred_iat_committed = true;
+    slots.swap(deferred_exe_iat);
+    exe_base = deferred_exe_base;
+    pthread_mutex_unlock(&deferred_iat_lock);
+    commit_deferred_iat_slots(slots, exe_base);
+}
+
 bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
 {
     DWORD *const err_out = err;   /* (the loop shadows err) */
@@ -7872,7 +7958,12 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 fn = make_stub(orig_dll, fname);
                 if (!fn) { if (err_out) *err_out = 8 /* ERROR_NOT_ENOUGH_MEMORY */; rollback_deps(); return false; }   /* (no memory for the stub: the load fails, never a 0 in the IAT; review 141 L5) */
             }
-            *iat = (PE_ULONG_PTR)(uintptr_t)fn;
+            if (defer_exe_iat_out && m == tt_main_module) {
+                PE_ULONG_PTR orig = 0;
+                memcpy(&orig, iat, sizeof orig);
+                defer_exe_iat_out->push_back({ iat, orig, (PE_ULONG_PTR)(uintptr_t)fn });
+            } else
+                *iat = (PE_ULONG_PTR)(uintptr_t)fn;
         }
     }
     if (repeated) tt_log("%s: %u more unresolved imports, already logged\n", m->name, repeated);   /* the count stays */
@@ -8775,9 +8866,13 @@ tt_module *tt_load_exe(const char *unix_path)
     if (tt_module *c = tt_load_library("kernel32.dll", NULL))   c->pinned = true;
     if (tt_module *c = tt_load_library("kernelbase.dll", NULL)) c->pinned = true;   /* in every process since Windows 7 (and where RaiseException raises from) */
     redist_start_scan(m);
+    extern bool tt_spawn_main_is_suspended(void);
+    std::vector<deferred_iat_slot> local_deferred;
     loading_exe_imports = true;
+    defer_exe_iat_out = tt_spawn_main_is_suspended() ? &local_deferred : nullptr;
     DWORD ierr = ERROR_MOD_NOT_FOUND;
     bool ok = tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS)) && resolve_imports(m, &ierr);
+    defer_exe_iat_out = nullptr;
     loading_exe_imports = false;
     scan_clear();
     if (!ok) {
@@ -8789,6 +8884,15 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     tls_register(m);   /* before protect_sections: AddressOfIndex may lie in a read-only section */
     protect_sections(m);
+    if (!local_deferred.empty()) {
+        bool commit_now = false;
+        pthread_mutex_lock(&deferred_iat_lock);
+        deferred_exe_base = m->base;
+        if (deferred_iat_committed) commit_now = true;
+        else deferred_exe_iat = std::move(local_deferred);
+        pthread_mutex_unlock(&deferred_iat_lock);
+        if (commit_now) commit_deferred_iat_slots(local_deferred, m->base);
+    }
     if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesReadyToInit, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&tt_loader_lock);
     { extern void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor); tt_actctx_apply_exe_os_version(oh.MajorOperatingSystemVersion, oh.MinorOperatingSystemVersion); }

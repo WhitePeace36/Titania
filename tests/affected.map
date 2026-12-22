@@ -8021,3 +8021,10 @@ src/dbghelp.cpp                ^(wave_ba_dbghelp_1439|wow64_dbghelp_1435|dbghelp
 src/kernel32_ext.cpp           ^(wave_ba_dbghelp_1439|wow64_dbghelp_1435)\b
 src/debugapi.cpp               ^(wave_ba_dbghelp_1439|debugapi)\b
 tests/test_wave_ba_dbghelp_1439.c ^wave_ba_dbghelp_1439\b
+src/crypt_msg.cpp              ^wave_ay_auth_proc_1439\b
+src/kernel32_vm.cpp            ^wave_ay_auth_proc_1439\b
+src/loader.cpp                 ^wave_ay_auth_proc_1439\b
+src/process.cpp                ^(wave_ay_auth_proc_1439|skeleton)\b
+src/spawn.cpp                  ^wave_ay_auth_proc_1439\b
+src/builtin_programs.cpp       ^wave_ay_auth_proc_1439\b
+tests/test_wave_ay_auth_proc_1439.c ^wave_ay_auth_proc_1439\b
