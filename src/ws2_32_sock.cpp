@@ -1,6 +1,8 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
 #include "util/poll_eintr.h"
+#include <linux/icmp.h>
+#include <netinet/icmp6.h>
 #include <sys/un.h>
 
 /* ---- the BSD-style API */
@@ -21,6 +23,7 @@ static int socket_triple(int *af, int *type, int *proto)
     if (!*type) {
         if (*proto == IPPROTO_UDP) *type = SOCK_DGRAM;
         else if (!*proto || *proto == IPPROTO_TCP) *type = SOCK_STREAM;
+        else if (*proto == IPPROTO_RAW) *type = SOCK_RAW;
         else return WSAEPROTONOSUPPORT;   /* no protocol entry to take the type from */
     }
     return 0;
@@ -64,6 +67,16 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
     if (!proto) { socklen_t l = sizeof proto; getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &l); }
     if (type == SOCK_DGRAM && proto == IPPROTO_UDP && (family == AF_INET || family == AF_INET6)) udp_recverr(fd, family, true);   /* SIO_UDP_CONNRESET is on */
     if (type == SOCK_STREAM && proto == IPPROTO_TCP && (family == AF_INET || family == AF_INET6)) tcp_defaults(fd);
+    if (type == SOCK_RAW && family == AF_INET && proto == IPPROTO_ICMP) {
+        /* Windows raw ICMP sockets do not receive outgoing loopback Echo Requests; Linux delivers both request and reply. */
+        struct icmp_filter f = { 1u << ICMP_ECHO };
+        setsockopt(fd, SOL_RAW, ICMP_FILTER, &f, sizeof f);
+    } else if (type == SOCK_RAW && family == AF_INET6 && proto == IPPROTO_ICMPV6) {
+        struct icmp6_filter f6;
+        ICMP6_FILTER_SETPASSALL(&f6);
+        ICMP6_FILTER_SETBLOCK(ICMP6_ECHO_REQUEST, &f6);
+        setsockopt(fd, IPPROTO_ICMPV6, ICMP6_FILTER, &f6, sizeof f6);
+    }
     tt_object *o = sock_create(fd, family, type, proto);
     if (!o) { close(fd); set_wsa(WSAENOBUFS); return INVALID_SOCKET; }   /* out of memory (Windows: WSAENOBUFS) */
     if (!(flags & WSA_FLAG_OVERLAPPED)) { o->u.file.sock->sync_io = true; o->u.file.overlapped = false; }
@@ -1214,6 +1227,7 @@ enum : uint32_t {
     OF_SOL_BOOL      = 0x20000, /* SOL_SOCKET bool allowing non-NULL len==0 in setsockopt (Wine sock.c) */
     OF_TCP4_UDP1     = 0x40000, /* TCP: DWORD (4 bytes); UDP: 1-byte bool */
     OF_SET_TCP       = 0x80000, /* setsockopt valid only on SOCK_STREAM (get allowed on both) */
+    OF_DGRAM_RAW     = 0x100000, /* valid on SOCK_DGRAM and SOCK_RAW (not SOCK_STREAM) */
 };
 struct sockopt_desc {
     int opt;
@@ -1314,35 +1328,35 @@ static const sockopt_desc k_ip_opts[] = {
     { 2,  IP_HDRINCL,               K_INT,     OF_RAW_ONLY | OF_GET_DWORD },  /* IP_HDRINCL */
     { 3,  IP_TOS,                   K_INT,     OF_GET_FLEX },                 /* IP_TOS */
     { 4,  IP_TTL,                   K_INT,     OF_GET_FLEX },                 /* IP_TTL */
-    { 9,  IP_MULTICAST_IF,          K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_MULTICAST_IF */
-    { 10, IP_MULTICAST_TTL,         K_INT,     OF_UDP_ONLY | OF_GET_FLEX },   /* IP_MULTICAST_TTL */
-    { 11, IP_MULTICAST_LOOP,        K_INT,     OF_UDP_ONLY | OF_GET_FLEX },   /* IP_MULTICAST_LOOP */
-    { 12, IP_ADD_MEMBERSHIP,        K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_ADD_MEMBERSHIP */
-    { 13, IP_DROP_MEMBERSHIP,       K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_DROP_MEMBERSHIP */
+    { 9,  IP_MULTICAST_IF,          K_SPECIAL, OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_MULTICAST_IF */
+    { 10, IP_MULTICAST_TTL,         K_INT,     OF_DGRAM_RAW | OF_GET_FLEX },  /* IP_MULTICAST_TTL */
+    { 11, IP_MULTICAST_LOOP,        K_INT,     OF_DGRAM_RAW | OF_GET_FLEX },  /* IP_MULTICAST_LOOP */
+    { 12, IP_ADD_MEMBERSHIP,        K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_ADD_MEMBERSHIP */
+    { 13, IP_DROP_MEMBERSHIP,       K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_DROP_MEMBERSHIP */
     { 14, IP_MTU_DISCOVER,          K_SPECIAL, OF_GET_FLEX },                 /* IP_DONTFRAGMENT */
-    { 15, IP_ADD_SOURCE_MEMBERSHIP, K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_ADD_SOURCE_MEMBERSHIP */
-    { 16, IP_DROP_SOURCE_MEMBERSHIP,K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_DROP_SOURCE_MEMBERSHIP */
-    { 17, IP_BLOCK_SOURCE,          K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_BLOCK_SOURCE */
-    { 18, IP_UNBLOCK_SOURCE,        K_SPECIAL, OF_WO | OF_UDP_ONLY },         /* IP_UNBLOCK_SOURCE */
-    { 19, IP_PKTINFO,               K_INT,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_PKTINFO */
-    { 21, IP_RECVTTL,               K_INT,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVTTL */
-    { 22, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECEIVE_BROADCAST */
+    { 15, IP_ADD_SOURCE_MEMBERSHIP, K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_ADD_SOURCE_MEMBERSHIP */
+    { 16, IP_DROP_SOURCE_MEMBERSHIP,K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_DROP_SOURCE_MEMBERSHIP */
+    { 17, IP_BLOCK_SOURCE,          K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_BLOCK_SOURCE */
+    { 18, IP_UNBLOCK_SOURCE,        K_SPECIAL, OF_WO | OF_DGRAM_RAW },        /* IP_UNBLOCK_SOURCE */
+    { 19, IP_PKTINFO,               K_INT,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_PKTINFO */
+    { 21, IP_RECVTTL,               K_INT,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVTTL */
+    { 22, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECEIVE_BROADCAST */
     { 23, 0,                        K_EMU,     OF_GET_DWORD | OF_SET_INVAL }, /* IP_PROTECTION_LEVEL */
-    { 24, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVIF */
-    { 25, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVDSTADDR */
+    { 24, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVIF */
+    { 25, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVDSTADDR */
     { 28, 0,                        K_EMU,     OF_GET_DWORD },                /* IP_ORIGINAL_ARRIVAL_IF */
     { 29, 0,                        K_EMU,     OF_WO | OF_SET_INVAL },        /* IP_ADD_IFLIST */
     { 30, 0,                        K_EMU,     OF_WO | OF_SET_INVAL },        /* IP_DEL_IFLIST */
     { 31, IP_UNICAST_IF,            K_INT,     OF_GET_DWORD },                /* IP_UNICAST_IF */
     { 32, 0,                        K_EMU,     OF_GET_ZERO | OF_SET_INVAL },  /* IP_IFLIST */
     { 33, 0,                        K_EMU,     OF_GET_INVAL | OF_RO | OF_RO_NOP }, /* IP_GET_IFLIST */
-    { 38, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVRTHDR */
-    { 40, IP_RECVTOS,               K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVTOS */
-    { 47, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_WFP_REDIRECT_CONTEXT */
-    { 50, IP_RECVTOS,               K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVECN */
-    { 51, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
-    { 60, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
-    { 70, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 38, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVRTHDR */
+    { 40, IP_RECVTOS,               K_SPECIAL, OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVTOS */
+    { 47, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_WFP_REDIRECT_CONTEXT */
+    { 50, IP_RECVTOS,               K_SPECIAL, OF_DGRAM_RAW | OF_GET_DWORD }, /* IP_RECVECN */
+    { 51, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
+    { 60, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
+    { 70, 0,                        K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
     { 71, IP_MTU_DISCOVER,          K_SPECIAL, OF_GET_DWORD },                /* IP_MTU_DISCOVER */
     { 73, IP_MTU,                   K_INT,     OF_GET_DWORD },                /* IP_MTU */
     { 75, 0,                        K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },  /* IP_RECVERR */
@@ -1353,22 +1367,22 @@ static const sockopt_desc k_ipv6_opts[] = {
     { 2,  0,                    K_EMU,     OF_RAW_ONLY | OF_GET_DWORD },      /* IPV6_HDRINCL */
     { 3,  IPV6_TCLASS,          K_INT,     OF_GET_FLEX },                     /* IPV6_TOS */
     { 4,  IPV6_UNICAST_HOPS,    K_INT,     OF_GET_FLEX },                     /* IPV6_UNICAST_HOPS */
-    { 9,  IPV6_MULTICAST_IF,    K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_MULTICAST_IF */
-    { 10, IPV6_MULTICAST_HOPS,  K_INT,     OF_UDP_ONLY | OF_GET_FLEX },       /* IPV6_MULTICAST_HOPS */
-    { 11, IPV6_MULTICAST_LOOP,  K_INT,     OF_UDP_ONLY | OF_GET_FLEX },       /* IPV6_MULTICAST_LOOP */
-    { 12, IPV6_ADD_MEMBERSHIP,  K_RAW,     OF_WO | OF_UDP_ONLY },             /* IPV6_ADD_MEMBERSHIP */
-    { 13, IPV6_DROP_MEMBERSHIP, K_RAW,     OF_WO | OF_UDP_ONLY },             /* IPV6_DROP_MEMBERSHIP */
+    { 9,  IPV6_MULTICAST_IF,    K_INT,     OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_MULTICAST_IF */
+    { 10, IPV6_MULTICAST_HOPS,  K_INT,     OF_DGRAM_RAW | OF_GET_FLEX },      /* IPV6_MULTICAST_HOPS */
+    { 11, IPV6_MULTICAST_LOOP,  K_INT,     OF_DGRAM_RAW | OF_GET_FLEX },      /* IPV6_MULTICAST_LOOP */
+    { 12, IPV6_ADD_MEMBERSHIP,  K_RAW,     OF_WO | OF_DGRAM_RAW },            /* IPV6_ADD_MEMBERSHIP */
+    { 13, IPV6_DROP_MEMBERSHIP, K_RAW,     OF_WO | OF_DGRAM_RAW },            /* IPV6_DROP_MEMBERSHIP */
     { 14, IPV6_DONTFRAG,        K_INT,     OF_GET_FLEX },                     /* IPV6_DONTFRAG */
     { 15, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },            /* (IPv4-only source filter) */
     { 16, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
     { 17, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
     { 18, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
-    { 19, IPV6_RECVPKTINFO,     K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_PKTINFO */
-    { 21, IPV6_RECVHOPLIMIT,    K_INT,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_HOPLIMIT */
-    { 22, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 19, IPV6_RECVPKTINFO,     K_INT,     OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_PKTINFO */
+    { 21, IPV6_RECVHOPLIMIT,    K_INT,     OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_HOPLIMIT */
+    { 22, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
     { 23, 0,                    K_EMU,     OF_GET_DWORD | OF_SET_INVAL },     /* IPV6_PROTECTION_LEVEL */
-    { 24, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVIF */
-    { 25, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVDSTADDR */
+    { 24, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_RECVIF */
+    { 25, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_RECVDSTADDR */
     { 27, IPV6_V6ONLY,          K_SPECIAL, OF_TCP4_UDP1 },                    /* IPV6_V6ONLY */
     { 28, 0,                    K_EMU,     OF_GET_DWORD },
     { 29, 0,                    K_EMU,     OF_WO | OF_SET_INVAL },
@@ -1376,14 +1390,14 @@ static const sockopt_desc k_ipv6_opts[] = {
     { 31, IPV6_UNICAST_IF,      K_INT,     OF_GET_DWORD },                    /* IPV6_UNICAST_IF */
     { 32, 0,                    K_EMU,     OF_GET_ZERO | OF_SET_INVAL },
     { 33, 0,                    K_EMU,     OF_GET_INVAL | OF_RO | OF_RO_NOP },
-    { 38, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 38, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
     { 39, IPV6_TCLASS,          K_INT,     OF_GET_DWORD },                    /* IPV6_TCLASS (AF_INET6 only) */
-    { 40, IPV6_RECVTCLASS,      K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVTCLASS */
-    { 47, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
-    { 50, IPV6_RECVTCLASS,      K_SPECIAL, OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVECN */
-    { 51, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
-    { 60, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
-    { 70, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },
+    { 40, IPV6_RECVTCLASS,      K_SPECIAL, OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_RECVTCLASS */
+    { 47, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
+    { 50, IPV6_RECVTCLASS,      K_SPECIAL, OF_DGRAM_RAW | OF_GET_DWORD },     /* IPV6_RECVECN */
+    { 51, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
+    { 60, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
+    { 70, 0,                    K_EMU,     OF_DGRAM_RAW | OF_GET_DWORD },
     { 71, IPV6_MTU_DISCOVER,    K_SPECIAL, OF_GET_DWORD },                    /* IPV6_MTU_DISCOVER */
     { 72, IPV6_MTU,             K_INT,     OF_GET_DWORD },                    /* IPV6_MTU */
     { 75, 0,                    K_EMU,     OF_UDP_ONLY | OF_GET_DWORD },      /* IPV6_RECVERR */
@@ -1408,6 +1422,7 @@ static bool sockopt_type_mismatch(const sockopt_desc *d, int type)
     if ((d->flags & OF_TCP_ONLY) && type != SOCK_STREAM) return true;
     if ((d->flags & OF_UDP_ONLY) && type != SOCK_DGRAM) return true;
     if ((d->flags & OF_RAW_ONLY) && type != SOCK_RAW) return true;
+    if ((d->flags & OF_DGRAM_RAW) && type != SOCK_DGRAM && type != SOCK_RAW) return true;
     return false;
 }
 static uint32_t emu_key(int level, int opt) { return ((uint32_t)level << 16) ^ (uint32_t)opt; }
@@ -1462,20 +1477,21 @@ void tt_ws2::protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int prot
         tt_utf8_to_utf16("AF_UNIX", -1, p->szProtocol, 256);
         return;
     }
-    bool v6 = family == AF_INET6, tcp = type == SOCK_STREAM;
+    bool v6 = family == AF_INET6, tcp = type == SOCK_STREAM, raw = type == SOCK_RAW;
     p->dwServiceFlags1 = tcp ? 0x20066 : 0x20609;   /* XP1_GUARANTEED_*|GRACEFUL_CLOSE|EXPEDITED|IFS_HANDLES ; CONNECTIONLESS|MESSAGE_ORIENTED|BROADCAST|MULTIPOINT|IFS_HANDLES */
-    p->dwProviderFlags = 8;                         /* PFL_MATCHES_PROTOCOL_ZERO */
+    p->dwProviderFlags = raw ? (8 | 0x04) : 8;      /* PFL_MATCHES_PROTOCOL_ZERO | (raw: PFL_HIDDEN) */
     p->ProviderId = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };   /* MSAFD Tcpip */
-    p->dwCatalogEntryId = 1001 + (v6 ? 2 : 0) + (tcp ? 0 : 1);
+    p->dwCatalogEntryId = raw ? (v6 ? 1007 : 1006) : (1001 + (v6 ? 2 : 0) + (tcp ? 0 : 1));
     p->ProtocolChain.ChainLen = 1;
     p->iVersion = 2;
     p->iAddressFamily = family_to_win(family);
     p->iMaxSockAddr = p->iMinSockAddr = v6 ? 28 : 16;
     p->iSocketType = type;
-    p->iProtocol = proto ? proto : tcp ? IPPROTO_TCP : IPPROTO_UDP;
+    p->iProtocol = raw ? 0 : (proto ? proto : tcp ? IPPROTO_TCP : IPPROTO_UDP);
+    p->iProtocolMaxOffset = raw ? 255 : 0;
     p->dwMessageSize = tcp ? 0 : 65467;
     char name[64];
-    snprintf(name, sizeof name, "MSAFD Tcpip [%s/IP%s]", tcp ? "TCP" : "UDP", v6 ? "v6" : "");
+    snprintf(name, sizeof name, "MSAFD Tcpip [%s/IP%s]", tcp ? "TCP" : raw ? "RAW" : "UDP", v6 ? "v6" : "");
     tt_utf8_to_utf16(name, -1, p->szProtocol, 256);
 }
 
@@ -1569,7 +1585,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         else v = *(const unsigned char *)val;   /* BOOL options may be 1 byte */
     }
     if (level == 41 && opt == 27 /* IPV6_V6ONLY */) {
-        if (v6_emu) {
+        if (v6_emu || r.s->type == SOCK_RAW) {   /* Linux rejects IPV6_V6ONLY on AF_INET6 SOCK_RAW (inet_num == proto != 0) */
             if (!unbound(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
             emu_set(r.s, 41, 27, v ? 2 : 1);   /* 1=false, 2=true (0=unset -> default true) */
             return 0;
@@ -1827,7 +1843,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     auto host_int = [&](int hl2, int ho2, int *v) { socklen_t n = sizeof *v; *v = 0; return getsockopt(s, hl2, ho2, v, &n) ? fail() : 0; };
     if (level == 41 && opt == 27 /* IPV6_V6ONLY */) {
         int bv = 1;
-        if (v6_emu) { int ev = emu_get(r.s, 41, 27); bv = ev ? (ev == 2) : 1; }
+        if (v6_emu || r.s->type == SOCK_RAW) { int ev = emu_get(r.s, 41, 27); bv = ev ? (ev == 2) : 1; }
         else { if (host_int(IPPROTO_IPV6, IPV6_V6ONLY, &bv)) return SOCKET_ERROR; bv = bv != 0; }
         return put_val(bv);
     }

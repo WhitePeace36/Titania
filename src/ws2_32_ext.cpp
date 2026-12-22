@@ -13,6 +13,7 @@ extern void tt_sock_mark_shared(tt_object *o);   /* ws2_32_sock.cpp */
 
 bool tt_ws2::unbound_slow(tt_sock *s, int fd)
 {
+    if (s->type == SOCK_RAW) return true;   /* Linux stores raw protocol in inet_num (sin_port != 0) even when unbound */
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (getsockname(fd, (sockaddr *)&ss, &l)) return true;
     bool u = ss.ss_family == AF_INET ? !((sockaddr_in *)&ss)->sin_port

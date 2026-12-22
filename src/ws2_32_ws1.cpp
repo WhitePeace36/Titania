@@ -172,12 +172,22 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
 {
     if (not_started()) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!tt_safe_cstrnlen(node, 4096, nullptr) || !tt_safe_cstrnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
     sref r; if (!r.get(h)) return FALSE;
-    if (tv && (tv->tv_sec < 0 || tv->tv_usec < 0)) { set_wsa(WSAEINVAL); return FALSE; }
+    WS_TIMEVAL tv_snap = {};
+    if (tv) {
+        if (!user_readable(tv, sizeof *tv)) { set_wsa(WSAEFAULT); return FALSE; }
+        memcpy(&tv_snap, tv, sizeof tv_snap);
+        if (tv_snap.tv_sec < 0 || tv_snap.tv_usec < 0) { set_wsa(WSAEINVAL); return FALSE; }
+    }
     if (r.s->type != SOCK_STREAM) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
     DWORD min_al = r.s->family == AF_INET6 ? (DWORD)sizeof(sockaddr_in6) : (DWORD)sizeof(sockaddr_in);
-    if ((laddr && llen && *llen < min_al) || (raddr && rlen && *rlen < min_al)) { set_wsa(WSAEFAULT); return FALSE; }
+    DWORD lcap = 0, rcap = 0;
+    if (llen) { if (!user_writable(llen, sizeof *llen)) { set_wsa(WSAEFAULT); return FALSE; } lcap = *llen; }
+    if (rlen) { if (!user_writable(rlen, sizeof *rlen)) { set_wsa(WSAEFAULT); return FALSE; } rcap = *rlen; }
+    if ((laddr && llen && (lcap < min_al || !user_writable(laddr, min_al))) ||
+        (raddr && rlen && (rcap < min_al || !user_writable(raddr, min_al)))) { set_wsa(WSAEFAULT); return FALSE; }
     addrinfo hints = {}, *res = nullptr;
     hints.ai_family = r.s->family; hints.ai_socktype = r.s->type;
     int g = host_getaddrinfo(node, service, &hints, &res);
@@ -185,8 +195,8 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
     bool has_to = tv != nullptr;
     int64_t deadline = 0;
     if (has_to) {
-        int64_t sec_ns = tv->tv_sec > (INT64_MAX / 1000000000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv->tv_sec * 1000000000LL;
-        int64_t usec_ns = tv->tv_usec > (INT64_MAX / 1000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv->tv_usec * 1000LL;
+        int64_t sec_ns = tv_snap.tv_sec > (INT64_MAX / 1000000000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv_snap.tv_sec * 1000000000LL;
+        int64_t usec_ns = tv_snap.tv_usec > (INT64_MAX / 1000LL - 2) ? (INT64_MAX / 2) : (int64_t)tv_snap.tv_usec * 1000LL;
         int64_t dur = (sec_ns > INT64_MAX - usec_ns) ? INT64_MAX : sec_ns + usec_ns;
         int64_t now = mono_ns();
         deadline = (dur > INT64_MAX - now) ? INT64_MAX : now + dur;
@@ -216,7 +226,7 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
         }
         if (rc) { err = errno_to_wsa(errno); continue; }
         ok = true;
-        if (raddr && rlen) { sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen); int n = (int)*rlen; addr_out(&ss, a->ai_addrlen, raddr, &n); *rlen = (DWORD)n; }
+        if (raddr && rlen) { sockaddr_storage ss = {}; memcpy(&ss, a->ai_addr, a->ai_addrlen); int n = (int)rcap; addr_out(&ss, a->ai_addrlen, raddr, &n); *rlen = (DWORD)n; }
     }
     freeaddrinfo(res);
     if (!ok) { set_wsa(err); return FALSE; }
@@ -226,7 +236,7 @@ static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWO
         /* Windows reports only the local address: its port is 0 (Wine sock.c test_WSAConnectByName) */
         if (ss.ss_family == AF_INET) ((sockaddr_in *)&ss)->sin_port = 0;
         else if (ss.ss_family == AF_INET6) ((sockaddr_in6 *)&ss)->sin6_port = 0;
-        int n = (int)*llen; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n;
+        int n = (int)lcap; addr_out(&ss, sl, laddr, &n); *llen = (DWORD)n;
     }
     return TRUE;
 }
@@ -234,7 +244,9 @@ static WINAPI BOOL tt_WSAConnectByNameA(SOCKET h, const char *node, const char *
 { return connect_by_name(h, node, service, llen, laddr, rlen, raddr, tv, reserved); }
 static WINAPI BOOL tt_WSAConnectByNameW(SOCKET h, const WCHAR *node, const WCHAR *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
 {
-    if (!node || !service) return connect_by_name(h, nullptr, nullptr, llen, laddr, rlen, raddr, tv, reserved);
+    if (not_started()) return FALSE;
+    if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    if (!tt_safe_cwcsnlen(node, 4096, nullptr) || !tt_safe_cwcsnlen(service, 4096, nullptr)) { set_wsa(WSAEFAULT); return FALSE; }
     tt::U8 n(node), s(service);
     return connect_by_name(h, n.c_str(), s.c_str(), llen, laddr, rlen, raddr, tv, reserved);
 }
