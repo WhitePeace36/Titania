@@ -303,7 +303,7 @@ TT_GUID(IID_IMAPIPropData_, 0x00020327, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 
 TT_GUID(IID_IMAPIProgress_, 0x0002031F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMAPIAdviseSink_, 0x00020302, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMAPITable_,      0x00020301, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
-TT_GUID(IID_ITableData_,      0x00020328, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ITableData_,      0x00020316, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMessage_,        0x00020307, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ITnef_,           0x00020319, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStorage_,        0x0000000B, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -3026,30 +3026,37 @@ static WINAPI ULONG tt_cmc_query_configuration(ULONG_PTR session, ULONG item, LP
     if (!reference) return CMC_E_INVALID_PARAM_CODE;
     switch (item) {
     case 1: /* CMC_CONFIG_CHARACTER_SET */
-        if (tt_mem_writable(reference, 24)) strcpy((char *)reference, "1 2 840 113556 3 2 1252");
+        if (!tt_mem_writable(reference, 24)) return CMC_E_INVALID_PARAM_CODE;
+        strcpy((char *)reference, "1 2 840 113556 3 2 1252");
         return CMC_SUCCESS_CODE;
     case 2: /* CMC_CONFIG_LINE_TERM */
-        if (tt_mem_writable(reference, sizeof(ULONG))) *(ULONG *)reference = 0; /* CRLF */
+        if (!tt_mem_writable(reference, sizeof(ULONG))) return CMC_E_INVALID_PARAM_CODE;
+        *(ULONG *)reference = 0; /* CRLF */
         return CMC_SUCCESS_CODE;
     case 3: /* CMC_CONFIG_DEFAULT_SERVICE */
     case 4: /* CMC_CONFIG_DEFAULT_USER */
-        if (tt_mem_writable(reference, 1)) *(char *)reference = '\0';
+        if (!tt_mem_writable(reference, 1)) return CMC_E_INVALID_PARAM_CODE;
+        *(char *)reference = '\0';
         return CMC_SUCCESS_CODE;
     case 5: /* CMC_CONFIG_REQ_PASSWORD (also legacy UI_AVAIL probe) */
-        if (tt_mem_writable(reference, sizeof(ULONG))) *(ULONG *)reference = 0;
+        if (!tt_mem_writable(reference, sizeof(ULONG))) return CMC_E_INVALID_PARAM_CODE;
+        *(ULONG *)reference = 0;
         return CMC_SUCCESS_CODE;
     case 6: /* CMC_CONFIG_REQ_SERVICE (legacy VER_IMPLEM probe) */
     case 7: /* CMC_CONFIG_REQ_USER (legacy VER_SPEC probe) */
-        if (tt_mem_writable(reference, sizeof(ULONG))) *(ULONG *)reference = 100;
+        if (!tt_mem_writable(reference, sizeof(ULONG))) return CMC_E_INVALID_PARAM_CODE;
+        *(ULONG *)reference = 100;
         return CMC_SUCCESS_CODE;
     case 8: /* CMC_CONFIG_UI_AVAIL */
     case 9: /* CMC_CONFIG_SUP_NOMKMSGREAD */
     case 10: /* CMC_CONFIG_SUP_COUNTED_STR */
-        if (tt_mem_writable(reference, sizeof(USHORT))) *(USHORT *)reference = (item == 8 ? 0 : 1);
+        if (!tt_mem_writable(reference, sizeof(USHORT))) return CMC_E_INVALID_PARAM_CODE;
+        *(USHORT *)reference = (item == 8 ? 0 : 1);
         return CMC_SUCCESS_CODE;
     case 11: /* CMC_CONFIG_VER_IMPLEM */
     case 12: /* CMC_CONFIG_VER_SPEC */
-        if (tt_mem_writable(reference, sizeof(USHORT))) *(USHORT *)reference = 100;
+        if (!tt_mem_writable(reference, sizeof(USHORT))) return CMC_E_INVALID_PARAM_CODE;
+        *(USHORT *)reference = 100;
         return CMC_SUCCESS_CODE;
     default:
         return CMC_E_NOT_SUPPORTED;
@@ -3223,7 +3230,7 @@ static constexpr ULONG fnevExtended_             = 0x80000000u;
 
 typedef LONG (WINAPI *PFN_NOTIFCALLBACK)(LPVOID, ULONG, NOTIFICATION_ *);
 typedef void (WINAPI *PFN_CALLERRELEASE)(ULONG, void *, void *);
-typedef void (WINAPI *PFN_FILTERCOLS)(SPropTagArray *);
+typedef void (CDECL *PFN_FILTERCOLS)(SPropTagArray *);
 typedef BOOL (WINAPI *PFN_IDLE)(LPVOID);
 typedef void (WINAPI *PFN_MSGCALLRELEASE)(ULONG, void *);
 
@@ -3276,7 +3283,11 @@ struct MapiTableViewImpl final : IMAPITable_ {
             PFN_CALLERRELEASE cb = rel_cb_;
             ULONG data = rel_data_;
             MapiTableDataImpl *ow = owner_;
-            if (cb) { tt::AppCall app; cb(data, ow, static_cast<IMAPITable_ *>(this)); }
+            if (cb && tt_mem_readable((const void *)cb, 1)) {
+                ref_.store(1, std::memory_order_release); /* pin across guest callback */
+                tt::AppCall app;
+                cb(data, ow, static_cast<IMAPITable_ *>(this));
+            }
             delete this;
         }
         return r;
@@ -3295,9 +3306,11 @@ struct MapiTableViewImpl final : IMAPITable_ {
         return S_OK;
     }
     HRESULT WINAPI Advise(ULONG, void *lpSink, ULONG_PTR *lpCxn) override {
-        if (!lpSink || !lpCxn || !tt_mem_writable(lpCxn, sizeof(ULONG_PTR))) return MAPI_E_INVALID_PARAMETER;
-        if (!tt_mem_readable(lpSink, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        if (!lpCxn || !tt_mem_writable(lpCxn, sizeof(ULONG_PTR))) return MAPI_E_INVALID_PARAMETER;
+        *lpCxn = 0;
+        if (!tt_probe_com_iface(lpSink, 4, true)) return MAPI_E_INVALID_PARAMETER;
         auto box = tt::ComBox<IMAPIAdviseSink_>::retain((IMAPIAdviseSink_ *)lpSink);
+        if (!box) return MAPI_E_INVALID_PARAMETER;
         pthread_mutex_lock(&mu_);
         ULONG_PTR id = next_cxn_++;
         sinks_.emplace(id, std::move(box));
@@ -3500,11 +3513,46 @@ struct MapiTableDataImpl final : ITableData_ {
         if (old_props) mapi_free_buffer(old_props);
         return S_OK;
     }
+    static bool snapshot_key(const SPropValue *lpKey, std::vector<BYTE> &buf) {
+        if (prop_bad_one(lpKey)) return false;
+        ULONG cb = 0;
+        if (count_props_impl(1, lpKey, &cb) != S_OK) return false;
+        buf.resize(cb ? cb : sizeof(SPropValue));
+        return copy_props_impl(1, lpKey, buf.data(), &cb) == S_OK;
+    }
+
+    static bool alloc_linked_row(const StoredRow &src, SRow **lppRow) {
+        LPVOID rbuf = nullptr;
+        if (mapi_alloc_buffer(sizeof(SRow), &rbuf) != S_OK) return false;
+        SRow *r = (SRow *)rbuf;
+        r->ulAdrEntryPad = 0;
+        r->cValues = src.cValues;
+        r->lpProps = nullptr;
+        if (src.cValues > 0) {
+            ULONG cb = 0;
+            if (count_props_impl((INT)src.cValues, src.props, &cb) != S_OK) {
+                mapi_free_buffer(rbuf);
+                return false;
+            }
+            LPVOID pbuf = nullptr;
+            if (mapi_alloc_more(cb ? cb : 8, rbuf, &pbuf) != S_OK ||
+                copy_props_impl((INT)src.cValues, src.props, pbuf, &cb) != S_OK) {
+                mapi_free_buffer(rbuf);
+                return false;
+            }
+            r->lpProps = (SPropValue *)pbuf;
+        }
+        *lppRow = r;
+        return true;
+    }
+
     HRESULT WINAPI HrDeleteRow(SPropValue *lpKey) override {
-        if (!lpKey || !tt_mem_readable(lpKey, sizeof(SPropValue))) return MAPI_E_INVALID_PARAMETER;
+        std::vector<BYTE> kbuf;
+        if (!snapshot_key(lpKey, kbuf)) return MAPI_E_INVALID_PARAMETER;
+        const SPropValue *key = (const SPropValue *)kbuf.data();
         SPropValue *old_props = nullptr;
         pthread_mutex_lock(&mu_);
-        int idx = find_row_by_key_locked(lpKey);
+        int idx = find_row_by_key_locked(key);
         if (idx >= 0) {
             old_props = rows_[(size_t)idx].props;
             rows_.erase(rows_.begin() + idx);
@@ -3514,14 +3562,16 @@ struct MapiTableDataImpl final : ITableData_ {
         return idx >= 0 ? S_OK : MAPI_E_NOT_FOUND;
     }
     HRESULT WINAPI HrQueryRow(SPropValue *lpKey, SRow **lppRow, ULONG *lpRowNum) override {
-        if (!lpKey || !tt_mem_readable(lpKey, sizeof(SPropValue))) return MAPI_E_INVALID_PARAMETER;
         if (lppRow && !tt_mem_writable(lppRow, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
         if (lpRowNum && !tt_mem_writable(lpRowNum, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
         if (lppRow) *lppRow = nullptr;
+        std::vector<BYTE> kbuf;
+        if (!snapshot_key(lpKey, kbuf)) return MAPI_E_INVALID_PARAMETER;
+        const SPropValue *key = (const SPropValue *)kbuf.data();
         StoredRow snap;
         int idx = -1;
         pthread_mutex_lock(&mu_);
-        idx = find_row_by_key_locked(lpKey);
+        idx = find_row_by_key_locked(key);
         if (idx >= 0) {
             SRow tmp{ 0, rows_[(size_t)idx].cValues, rows_[(size_t)idx].props };
             if (!dup_row_to_mapi(&tmp, snap)) { pthread_mutex_unlock(&mu_); return MAPI_E_NOT_ENOUGH_MEMORY; }
@@ -3530,16 +3580,9 @@ struct MapiTableDataImpl final : ITableData_ {
         if (idx < 0) return MAPI_E_NOT_FOUND;
         if (lpRowNum) *lpRowNum = (ULONG)idx;
         if (lppRow) {
-            LPVOID rbuf = nullptr;
-            if (mapi_alloc_buffer(sizeof(SRow), &rbuf) != S_OK) {
-                if (snap.props) mapi_free_buffer(snap.props);
-                return MAPI_E_NOT_ENOUGH_MEMORY;
-            }
-            SRow *r = (SRow *)rbuf;
-            r->ulAdrEntryPad = 0;
-            r->cValues = snap.cValues;
-            r->lpProps = snap.props;
-            *lppRow = r;
+            bool ok = alloc_linked_row(snap, lppRow);
+            if (snap.props) mapi_free_buffer(snap.props);
+            if (!ok) return MAPI_E_NOT_ENOUGH_MEMORY;
         } else if (snap.props) {
             mapi_free_buffer(snap.props);
         }
@@ -3557,17 +3600,9 @@ struct MapiTableDataImpl final : ITableData_ {
         }
         pthread_mutex_unlock(&mu_);
         if (!found) return S_OK; /* MAPI HrEnumRow sets *lppRow=NULL & returns S_OK past end */
-        LPVOID rbuf = nullptr;
-        if (mapi_alloc_buffer(sizeof(SRow), &rbuf) != S_OK) {
-            if (snap.props) mapi_free_buffer(snap.props);
-            return MAPI_E_NOT_ENOUGH_MEMORY;
-        }
-        SRow *r = (SRow *)rbuf;
-        r->ulAdrEntryPad = 0;
-        r->cValues = snap.cValues;
-        r->lpProps = snap.props;
-        *lppRow = r;
-        return S_OK;
+        bool ok = alloc_linked_row(snap, lppRow);
+        if (snap.props) mapi_free_buffer(snap.props);
+        return ok ? S_OK : MAPI_E_NOT_ENOUGH_MEMORY;
     }
     HRESULT WINAPI HrNotify(ULONG, ULONG, SPropValue *) override { return S_OK; }
     HRESULT WINAPI HrInsertRow(ULONG ulRow, SRow *lpRow) override {
@@ -3647,10 +3682,10 @@ HRESULT WINAPI MapiTableViewImpl::SeekRow(ULONG bkOrigin, LONG lRowCount, LONG *
         if (it == bookmarks_.end()) { pthread_mutex_unlock(&mu_); return MAPI_E_INVALID_PARAMETER; }
         base = (LONG)it->second;
     }
-    LONG target = base + lRowCount;
+    int64_t target = (int64_t)base + (int64_t)lRowCount;
     if (target < 0) target = 0;
-    if (target > total) target = total;
-    LONG moved = target - base;
+    if (target > (int64_t)total) target = (int64_t)total;
+    LONG moved = (LONG)(target - (int64_t)base);
     pos_ = (ULONG)target;
     pthread_mutex_unlock(&mu_);
     if (lplRowsSought) *lplRowsSought = moved;
@@ -3701,9 +3736,11 @@ HRESULT WINAPI MapiTableViewImpl::QueryRows(LONG lRowCount, ULONG ulFlags, SRowS
     }
     std::vector<MapiTableDataImpl::StoredRow> snap;
     snap.reserve(take);
+    bool oom = false;
     for (ULONG i = 0; i < take; i++) {
         const auto &r = owner_->rows_[start + i];
         MapiTableDataImpl::StoredRow nr;
+        bool ok = false;
         if (!cols.empty()) {
             std::vector<SPropValue> projected(cols.size());
             for (size_t c = 0; c < cols.size(); c++) {
@@ -3717,14 +3754,19 @@ HRESULT WINAPI MapiTableViewImpl::QueryRows(LONG lRowCount, ULONG ulFlags, SRowS
                 }
             }
             SRow tmp{ 0, (ULONG)projected.size(), projected.data() };
-            MapiTableDataImpl::dup_row_to_mapi(&tmp, nr);
+            ok = MapiTableDataImpl::dup_row_to_mapi(&tmp, nr);
         } else {
             SRow tmp{ 0, r.cValues, r.props };
-            MapiTableDataImpl::dup_row_to_mapi(&tmp, nr);
+            ok = MapiTableDataImpl::dup_row_to_mapi(&tmp, nr);
         }
+        if (!ok) { oom = true; break; }
         snap.push_back(nr);
     }
     pthread_mutex_unlock(&owner_->mu_);
+    if (oom) {
+        for (auto &s : snap) if (s.props) mapi_free_buffer(s.props);
+        return MAPI_E_NOT_ENOUGH_MEMORY;
+    }
     if (advance) {
         pthread_mutex_lock(&mu_);
         pos_ = lRowCount >= 0 ? (start + take) : start;
@@ -3772,8 +3814,11 @@ struct MapiCallbackAdviseSink final : IMAPIAdviseSink_ {
     }
     ULONG WINAPI OnNotify(ULONG cNotif, void *lpNotif) override {
         if (!cb_) return 0;
-        tt::AppCall app;
-        return (ULONG)cb_(ctx_, cNotif, (NOTIFICATION_ *)lpNotif);
+        AddRef();
+        ULONG ret;
+        { tt::AppCall app; ret = (ULONG)cb_(ctx_, cNotif, (NOTIFICATION_ *)lpNotif); }
+        Release();
+        return ret;
     }
 };
 
@@ -3807,6 +3852,171 @@ struct SPropAttrArray_ {
     ULONG aPropAttr[1];
 };
 
+/* ---- 22-slot IMessage COM interface & IMsgOnIStgImpl ---- */
+struct IMessage_ : IMAPIProp_ {
+    virtual HRESULT WINAPI GetAttachmentTable(ULONG ulFlags, void **lppTable) = 0;
+    virtual HRESULT WINAPI OpenAttach(ULONG ulAttachmentNum, const GUID *lpInterface, ULONG ulFlags, void **lppAttach) = 0;
+    virtual HRESULT WINAPI CreateAttach(const GUID *lpInterface, ULONG ulFlags, ULONG *lpulAttachmentNum, void **lppAttach) = 0;
+    virtual HRESULT WINAPI DeleteAttach(ULONG ulAttachmentNum, ULONG_PTR ulUIParam, void *lpProgress, ULONG ulFlags) = 0;
+    virtual HRESULT WINAPI GetRecipientTable(ULONG ulFlags, void **lppTable) = 0;
+    virtual HRESULT WINAPI ModifyRecipients(ULONG ulFlags, SRowSet *lpMods) = 0;
+    virtual HRESULT WINAPI SubmitMessage(ULONG ulFlags) = 0;
+    virtual HRESULT WINAPI SetReadFlag(ULONG ulFlags) = 0;
+};
+
+struct IMsgOnIStgImpl final : IMessage_ {
+    std::atomic<ULONG> ref_{1};
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IPropDataImpl *props_;
+    PFN_MSGCALLRELEASE rel_cb_;
+    ULONG caller_data_;
+    MapiTableDataImpl *att_tbl_;
+    MapiTableDataImpl *recip_tbl_;
+    std::map<ULONG, IPropDataImpl *> attaches_;
+    ULONG next_att_ = 0;
+
+    IMsgOnIStgImpl(PFN_ALLOCATEBUFFER a, PFN_ALLOCATEMORE m, PFN_FREEBUFFER f,
+                   PFN_MSGCALLRELEASE rel_cb, ULONG caller_data)
+        : props_(new (std::nothrow) IPropDataImpl(a, m, f)),
+          rel_cb_(rel_cb), caller_data_(caller_data),
+          att_tbl_(new (std::nothrow) MapiTableDataImpl(0x0E210003u /* PR_ATTACH_NUM */, {})),
+          recip_tbl_(new (std::nothrow) MapiTableDataImpl(0x30000003u /* PR_ROWID */, {})) {}
+    ~IMsgOnIStgImpl() {
+        pthread_mutex_lock(&g_imsg_mu);
+        g_imsg_attrs.erase(static_cast<IMessage_ *>(this));
+        pthread_mutex_unlock(&g_imsg_mu);
+        for (auto &kv : attaches_) if (kv.second) kv.second->Release();
+        if (att_tbl_) att_tbl_->Release();
+        if (recip_tbl_) recip_tbl_->Release();
+        if (props_) props_->Release();
+        pthread_mutex_destroy(&mu_);
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
+        GUID g; memcpy(&g, p, sizeof g);
+        if (g == IID_IUnknown || g == IID_IMAPIProp_ || g == IID_IMessage_) {
+            AddRef(); *ppv = static_cast<IMessage_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override {
+        ULONG r = ref_.fetch_sub(1) - 1;
+        if (r == 0) {
+            PFN_MSGCALLRELEASE cb = rel_cb_;
+            ULONG cd = caller_data_;
+            if (cb && tt_mem_readable((const void *)cb, 1)) {
+                ref_.store(1, std::memory_order_release);
+                tt::AppCall app;
+                cb(cd, static_cast<IMessage_ *>(this));
+            }
+            delete this;
+        }
+        return r;
+    }
+    /* IMAPIProp delegation (slots 3..13) */
+    HRESULT WINAPI GetLastError(HRESULT hr, ULONG fl, void **err) override { return props_ ? props_->GetLastError(hr, fl, err) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI SaveChanges(ULONG fl) override { return props_ ? props_->SaveChanges(fl) : S_OK; }
+    HRESULT WINAPI GetProps(SPropTagArray *t, ULONG fl, ULONG *c, SPropValue **v) override { return props_ ? props_->GetProps(t, fl, c, v) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI GetPropList(ULONG fl, SPropTagArray **t) override { return props_ ? props_->GetPropList(fl, t) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI OpenProperty(ULONG tag, const GUID *iid, ULONG opts, ULONG fl, tt::IUnknown **u) override { return props_ ? props_->OpenProperty(tag, iid, opts, fl, u) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI SetProps(ULONG c, SPropValue *p, SPropProblemArray **pr) override { return props_ ? props_->SetProps(c, p, pr) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI DeleteProps(SPropTagArray *t, SPropProblemArray **pr) override { return props_ ? props_->DeleteProps(t, pr) : MAPI_E_CALL_FAILED; }
+    HRESULT WINAPI CopyTo(ULONG ci, const GUID *ri, SPropTagArray *ex, ULONG_PTR ui, void *pg, const GUID *ifp, LPVOID dst, ULONG fl, SPropProblemArray **pr) override {
+        return props_ ? props_->CopyTo(ci, ri, ex, ui, pg, ifp, dst, fl, pr) : MAPI_E_CALL_FAILED;
+    }
+    HRESULT WINAPI CopyProps(SPropTagArray *inc, ULONG_PTR ui, void *pg, const GUID *ifp, LPVOID dst, ULONG fl, SPropProblemArray **pr) override {
+        return props_ ? props_->CopyProps(inc, ui, pg, ifp, dst, fl, pr) : MAPI_E_CALL_FAILED;
+    }
+    HRESULT WINAPI GetNamesFromIDs(SPropTagArray **t, const GUID *g, ULONG fl, ULONG *c, MAPINAMEID ***n) override {
+        return props_ ? props_->GetNamesFromIDs(t, g, fl, c, n) : MAPI_E_CALL_FAILED;
+    }
+    HRESULT WINAPI GetIDsFromNames(ULONG c, MAPINAMEID **n, ULONG fl, SPropTagArray **t) override {
+        return props_ ? props_->GetIDsFromNames(c, n, fl, t) : MAPI_E_CALL_FAILED;
+    }
+    /* IMessage methods (slots 14..21) */
+    HRESULT WINAPI GetAttachmentTable(ULONG, void **lppTable) override {
+        if (!lppTable || !tt_mem_writable(lppTable, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        *lppTable = nullptr;
+        return att_tbl_ ? att_tbl_->HrGetView(nullptr, nullptr, 0, lppTable) : MAPI_E_NOT_ENOUGH_MEMORY;
+    }
+    HRESULT WINAPI OpenAttach(ULONG num, const GUID *, ULONG, void **lppAttach) override {
+        if (!lppAttach || !tt_mem_writable(lppAttach, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        *lppAttach = nullptr;
+        IPropDataImpl *att = nullptr;
+        pthread_mutex_lock(&mu_);
+        auto it = attaches_.find(num);
+        if (it != attaches_.end()) { att = it->second; att->ref_.fetch_add(1); }
+        pthread_mutex_unlock(&mu_);
+        if (!att) return MAPI_E_NOT_FOUND;
+        *lppAttach = static_cast<IMAPIProp_ *>(att);
+        return S_OK;
+    }
+    HRESULT WINAPI CreateAttach(const GUID *, ULONG, ULONG *lpNum, void **lppAttach) override {
+        if (!lppAttach || !tt_mem_writable(lppAttach, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        if (lpNum && !tt_mem_writable(lpNum, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
+        *lppAttach = nullptr;
+        IPropDataImpl *att = new (std::nothrow) IPropDataImpl(
+            props_ ? props_->alloc_ : tt_MAPIAllocateBuffer,
+            props_ ? props_->alloc_more_ : mapi_alloc_more_cb,
+            props_ ? props_->free_ : tt_MAPIFreeBuffer);
+        if (!att) return MAPI_E_NOT_ENOUGH_MEMORY;
+        att->ref_.fetch_add(1); /* 1 ref for attaches_ map, 1 ref returned to caller */
+        pthread_mutex_lock(&mu_);
+        ULONG num = next_att_++;
+        attaches_[num] = att;
+        pthread_mutex_unlock(&mu_);
+        if (att_tbl_) {
+            SPropValue pv{}; pv.ulPropTag = 0x0E210003u; pv.Value.l = (LONG)num;
+            SRow row{ 0, 1, &pv };
+            att_tbl_->HrModifyRow(&row);
+        }
+        if (lpNum) *lpNum = num;
+        *lppAttach = static_cast<IMAPIProp_ *>(att);
+        return S_OK;
+    }
+    HRESULT WINAPI DeleteAttach(ULONG num, ULONG_PTR, void *, ULONG) override {
+        IPropDataImpl *drop = nullptr;
+        pthread_mutex_lock(&mu_);
+        auto it = attaches_.find(num);
+        if (it != attaches_.end()) { drop = it->second; attaches_.erase(it); }
+        pthread_mutex_unlock(&mu_);
+        if (!drop) return MAPI_E_NOT_FOUND;
+        drop->Release();
+        if (att_tbl_) {
+            SPropValue key{}; key.ulPropTag = 0x0E210003u; key.Value.l = (LONG)num;
+            att_tbl_->HrDeleteRow(&key);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI GetRecipientTable(ULONG, void **lppTable) override {
+        if (!lppTable || !tt_mem_writable(lppTable, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+        *lppTable = nullptr;
+        return recip_tbl_ ? recip_tbl_->HrGetView(nullptr, nullptr, 0, lppTable) : MAPI_E_NOT_ENOUGH_MEMORY;
+    }
+    HRESULT WINAPI ModifyRecipients(ULONG ulFlags, SRowSet *lpMods) override {
+        if (!recip_tbl_) return MAPI_E_NOT_ENOUGH_MEMORY;
+        if (ulFlags == 0) {
+            recip_tbl_->HrDeleteRows(1u, nullptr, nullptr);
+            if (!lpMods) return S_OK;
+        }
+        if (!lpMods) return MAPI_E_INVALID_PARAMETER;
+        return recip_tbl_->HrModifyRows(0, lpMods);
+    }
+    HRESULT WINAPI SubmitMessage(ULONG) override { return S_OK; }
+    HRESULT WINAPI SetReadFlag(ULONG ulFlags) override {
+        if (!props_) return MAPI_E_CALL_FAILED;
+        SPropValue pv{};
+        pv.ulPropTag = 0x0E070003u; /* PR_MESSAGE_FLAGS */
+        pv.Value.l = (ulFlags & 4u /* CLEAR_READ_FLAG */) ? 0 : 1;
+        return props_->SetProps(1, &pv, nullptr);
+    }
+};
+
 /* ---- ITnef COM Implementation ---- */
 struct ITnef_ : tt::IUnknown {
     virtual HRESULT WINAPI AddProps(ULONG ulFlags, ULONG ulElemID, LPVOID lpvData, SPropTagArray *lpPropList) = 0;
@@ -3827,8 +4037,8 @@ struct MapiTnefImpl final : ITnef_ {
     WORD key_;
     std::vector<ULONG> added_tags_;
 
-    MapiTnefImpl(IStream_ *s, IMAPIProp_ *m, ULONG fl, WORD k)
-        : stream_(tt::ComBox<IStream_>::retain(s)), msg_(tt::ComBox<IMAPIProp_>::retain(m)), flags_(fl), key_(k) {}
+    MapiTnefImpl(tt::ComBox<IStream_> s, tt::ComBox<IMAPIProp_> m, ULONG fl, WORD k)
+        : stream_(std::move(s)), msg_(std::move(m)), flags_(fl), key_(k) {}
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
         if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
         *ppv = nullptr;
@@ -3902,7 +4112,7 @@ struct MapiTnefImpl final : ITnef_ {
             for (int i = 15; i < 23; i++) csum = (uint16_t)(csum + hdr[i]);
             memcpy(hdr + 23, &csum, 2);
             ULONG wr = 0;
-            stream_->Write(hdr, (ULONG)sizeof(hdr), &wr);
+            { tt::AppCall app; stream_->Write(hdr, (ULONG)sizeof(hdr), &wr); }
         }
         if (lpKey && tt_mem_writable(lpKey, sizeof(WORD))) *lpKey = key_;
         return S_OK;
@@ -4167,7 +4377,8 @@ static WINAPI SCODE tt_ScBinFromHexBounded(LPSTR lpsz, BYTE *lpb, ULONG cb)
 
 static WINAPI ULONG tt_CchOfEncoding(ULONG cb)
 {
-    return (ULONG)(((cb + 2u) / 3u) * 4u + 1u);
+    uint64_t n = (((uint64_t)cb + 2ull) / 3ull) * 4ull + 1ull;
+    return n > UINT32_MAX ? 0u : (ULONG)n;
 }
 
 static WINAPI BOOL tt_EncodeID(ULONG cbEID, const BYTE *lpEID, LPSTR lpsz)
@@ -4480,6 +4691,7 @@ static WINAPI SCODE tt_ScCountNotifications(INT cNotif, const NOTIFICATION_ *lpN
 
 static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNotif, LPVOID lpDst, ULONG *lpcb)
 {
+    if (lpcb && !tt_mem_writable(lpcb, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
     ULONG needed = 0;
     SCODE sc = count_notifs_impl(cNotif, lpNotif, &needed);
     if (sc != S_OK) return sc;
@@ -4488,89 +4700,185 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
     if (!lpDst || !tt_mem_writable(lpDst, needed)) return MAPI_E_INVALID_PARAMETER;
 
     NOTIFICATION_ *dst = (NOTIFICATION_ *)lpDst;
-    memcpy(dst, lpNotif, (size_t)cNotif * sizeof(NOTIFICATION_));
-    BYTE *cur = (BYTE *)lpDst + align8((size_t)cNotif * sizeof(NOTIFICATION_));
-    auto alloc_cur = [&](size_t n) -> BYTE * { BYTE *r = cur; cur += align8(n); return r; };
-    auto copy_bin = [&](ULONG cb, BYTE *&ptr) {
-        if (cb && ptr) { BYTE *b = alloc_cur(cb); memcpy(b, ptr, cb); ptr = b; }
-        else ptr = nullptr;
+    size_t hdr_bytes = (size_t)cNotif * sizeof(NOTIFICATION_);
+    memcpy(dst, lpNotif, hdr_bytes);
+    BYTE *cur = (BYTE *)lpDst + align8(hdr_bytes);
+    BYTE *end = (BYTE *)lpDst + needed;
+    auto alloc_cur = [&](size_t n) -> BYTE * {
+        size_t a = align8(n);
+        if (a > (size_t)(end - cur)) return nullptr;
+        BYTE *r = cur;
+        cur += a;
+        return r;
     };
-    auto copy_str = [&](LPSTR &ptr, bool uni) {
-        if (!ptr) return;
-        size_t n = uni ? ((tt_wcslen((const WCHAR *)ptr) + 1) * sizeof(WCHAR)) : (strlen(ptr) + 1);
+    auto copy_bin = [&](ULONG cb, BYTE *&ptr) -> bool {
+        if (!cb || !ptr) { ptr = nullptr; return true; }
+        if (!tt_mem_readable(ptr, cb)) return false;
+        BYTE *b = alloc_cur(cb);
+        if (!b) return false;
+        memcpy(b, ptr, cb);
+        ptr = b;
+        return true;
+    };
+    auto copy_str = [&](LPSTR &ptr, bool uni) -> bool {
+        if (!ptr) return true;
+        size_t max_chars = uni ? ((size_t)(end - cur) / sizeof(WCHAR)) : (size_t)(end - cur);
+        size_t len = 0;
+        if (uni) {
+            if (!tt_safe_cwcsnlen((const WCHAR *)ptr, max_chars, &len)) return false;
+            size_t n = (len + 1) * sizeof(WCHAR);
+            BYTE *b = alloc_cur(n);
+            if (!b) return false;
+            memcpy(b, ptr, n);
+            ptr = (LPSTR)b;
+            return true;
+        }
+        if (!tt_safe_cstrnlen(ptr, max_chars, &len)) return false;
+        size_t n = len + 1;
         BYTE *b = alloc_cur(n);
+        if (!b) return false;
         memcpy(b, ptr, n);
         ptr = (LPSTR)b;
+        return true;
+    };
+    auto copy_inline_prop = [&](SPropValue &p) -> bool {
+        USHORT pt = PROP_TYPE(p.ulPropTag);
+        if (!is_valid_prop_type(pt)) return false;
+        if (pt == PT_STRING8) return copy_str(p.Value.lpszA, false);
+        if (pt == PT_UNICODE) { LPSTR q = (LPSTR)p.Value.lpszW; bool ok = copy_str(q, true); p.Value.lpszW = (LPWSTR)q; return ok; }
+        if (pt == PT_BINARY) return copy_bin(p.Value.bin.cb, p.Value.bin.lpb);
+        if (pt == PT_CLSID && p.Value.lpguid) {
+            if (!tt_mem_readable(p.Value.lpguid, sizeof(GUID))) return false;
+            GUID *g = (GUID *)alloc_cur(sizeof(GUID));
+            if (!g) return false;
+            *g = *p.Value.lpguid;
+            p.Value.lpguid = g;
+            return true;
+        }
+        if (pt & MV_FLAG) {
+            ULONG c = p.Value.MVl.cValues;
+            if (!c) { p.Value.MVl.lpl = nullptr; return true; }
+            USHORT base = pt & (USHORT)~(MV_FLAG | MV_INSTANCE);
+            size_t ab = 0;
+            auto copy_arr = [&](void *&ptr, size_t elem) -> bool {
+                if (!ptr || !checked_mul_sz(c, elem, &ab) || !tt_mem_readable(ptr, ab)) return false;
+                BYTE *b = alloc_cur(ab);
+                if (!b) return false;
+                memcpy(b, ptr, ab);
+                ptr = b;
+                return true;
+            };
+            void *q = p.Value.MVl.lpl;
+            switch (base) {
+            case PT_I2: if (!copy_arr(q, sizeof(SHORT))) return false; p.Value.MVi.lpi = (SHORT *)q; return true;
+            case PT_LONG: if (!copy_arr(q, sizeof(LONG))) return false; p.Value.MVl.lpl = (LONG *)q; return true;
+            case PT_R4: if (!copy_arr(q, sizeof(float))) return false; p.Value.MVflt.lpflt = (float *)q; return true;
+            case PT_DOUBLE: case PT_APPTIME: if (!copy_arr(q, sizeof(DOUBLE))) return false; p.Value.MVdbl.lpdbl = (DOUBLE *)q; return true;
+            case PT_CURRENCY: case PT_I8: if (!copy_arr(q, sizeof(LONGLONG))) return false; p.Value.MVli.lpli = (LONGLONG *)q; return true;
+            case PT_SYSTIME: if (!copy_arr(q, sizeof(MapiFileTime))) return false; p.Value.MVft.lpft = (MapiFileTime *)q; return true;
+            case PT_CLSID: if (!copy_arr(q, sizeof(GUID))) return false; p.Value.MVguid.lpguid = (GUID *)q; return true;
+            case PT_BINARY:
+                if (!copy_arr(q, sizeof(SBinary))) return false;
+                p.Value.MVbin.lpbin = (SBinary *)q;
+                for (ULONG j = 0; j < c; j++)
+                    if (!copy_bin(p.Value.MVbin.lpbin[j].cb, p.Value.MVbin.lpbin[j].lpb)) return false;
+                return true;
+            case PT_STRING8:
+                if (!copy_arr(q, sizeof(LPSTR))) return false;
+                p.Value.MVszA.lppszA = (LPSTR *)q;
+                for (ULONG j = 0; j < c; j++)
+                    if (!copy_str(p.Value.MVszA.lppszA[j], false)) return false;
+                return true;
+            case PT_UNICODE:
+                if (!copy_arr(q, sizeof(LPWSTR))) return false;
+                p.Value.MVszW.lppszW = (LPWSTR *)q;
+                for (ULONG j = 0; j < c; j++) {
+                    LPSTR s = (LPSTR)p.Value.MVszW.lppszW[j];
+                    if (!copy_str(s, true)) return false;
+                    p.Value.MVszW.lppszW[j] = (LPWSTR)s;
+                }
+                return true;
+            default: return false;
+            }
+        }
+        return true;
     };
 
     for (INT i = 0; i < cNotif; i++) {
         NOTIFICATION_ &d = dst[i];
         switch (d.ulEventType) {
         case fnevCriticalError_:
-            copy_bin(d.info.err.cbEntryID, d.info.err.lpEntryID);
+            if (!copy_bin(d.info.err.cbEntryID, d.info.err.lpEntryID)) return MAPI_E_INVALID_PARAMETER;
             if (d.info.err.lpMAPIError) {
+                if (!tt_mem_readable(d.info.err.lpMAPIError, sizeof(MAPIERROR_))) return MAPI_E_INVALID_PARAMETER;
                 MAPIERROR_ *me = (MAPIERROR_ *)alloc_cur(sizeof(MAPIERROR_));
+                if (!me) return MAPI_E_INVALID_PARAMETER;
                 *me = *d.info.err.lpMAPIError;
                 bool uni = (d.info.err.ulFlags & 0x80000000u) != 0;
-                copy_str(me->lpszError, uni);
-                copy_str(me->lpszComponent, uni);
+                if (!copy_str(me->lpszError, uni) || !copy_str(me->lpszComponent, uni)) return MAPI_E_INVALID_PARAMETER;
                 d.info.err.lpMAPIError = me;
             }
             break;
         case fnevNewMail_: {
             bool uni = (d.info.newmail.ulFlags & 0x80000000u) != 0;
-            copy_bin(d.info.newmail.cbEntryID, d.info.newmail.lpEntryID);
-            copy_bin(d.info.newmail.cbParentID, d.info.newmail.lpParentID);
-            copy_str(d.info.newmail.lpszMessageClass, uni);
+            if (!copy_bin(d.info.newmail.cbEntryID, d.info.newmail.lpEntryID) ||
+                !copy_bin(d.info.newmail.cbParentID, d.info.newmail.lpParentID) ||
+                !copy_str(d.info.newmail.lpszMessageClass, uni))
+                return MAPI_E_INVALID_PARAMETER;
             break;
         }
         case fnevObjectCreated_: case fnevObjectDeleted_: case fnevObjectModified_:
         case fnevObjectMoved_: case fnevObjectCopied_: case fnevSearchComplete_:
-            copy_bin(d.info.obj.cbEntryID, d.info.obj.lpEntryID);
-            copy_bin(d.info.obj.cbParentID, d.info.obj.lpParentID);
-            copy_bin(d.info.obj.cbOldID, d.info.obj.lpOldID);
-            copy_bin(d.info.obj.cbOldParentID, d.info.obj.lpOldParentID);
+            if (!copy_bin(d.info.obj.cbEntryID, d.info.obj.lpEntryID) ||
+                !copy_bin(d.info.obj.cbParentID, d.info.obj.lpParentID) ||
+                !copy_bin(d.info.obj.cbOldID, d.info.obj.lpOldID) ||
+                !copy_bin(d.info.obj.cbOldParentID, d.info.obj.lpOldParentID))
+                return MAPI_E_INVALID_PARAMETER;
             if (d.info.obj.lpPropTagArray) {
-                size_t full = offsetof(SPropTagArray, aulPropTag) + (size_t)d.info.obj.lpPropTagArray->cValues * sizeof(ULONG);
+                if (!tt_mem_readable(d.info.obj.lpPropTagArray, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
+                ULONG tc = d.info.obj.lpPropTagArray->cValues;
+                size_t tsz = 0;
+                if (!checked_mul_sz(tc, sizeof(ULONG), &tsz)) return MAPI_E_INVALID_PARAMETER;
+                size_t full = offsetof(SPropTagArray, aulPropTag) + tsz;
+                if (!tt_mem_readable(d.info.obj.lpPropTagArray, full)) return MAPI_E_INVALID_PARAMETER;
                 SPropTagArray *ta = (SPropTagArray *)alloc_cur(full);
+                if (!ta) return MAPI_E_INVALID_PARAMETER;
                 memcpy(ta, d.info.obj.lpPropTagArray, full);
+                ta->cValues = tc;
                 d.info.obj.lpPropTagArray = ta;
             }
             break;
         case fnevTableModified_: {
-            auto copy_inline_prop = [&](SPropValue &p) {
-                USHORT pt = PROP_TYPE(p.ulPropTag);
-                if (pt == PT_STRING8 && p.Value.lpszA) copy_str(p.Value.lpszA, false);
-                else if (pt == PT_UNICODE && p.Value.lpszW) { LPSTR q = (LPSTR)p.Value.lpszW; copy_str(q, true); p.Value.lpszW = (LPWSTR)q; }
-                else if (pt == PT_BINARY) copy_bin(p.Value.bin.cb, p.Value.bin.lpb);
-                else if (pt == PT_CLSID && p.Value.lpguid) { GUID *g = (GUID *)alloc_cur(sizeof(GUID)); *g = *p.Value.lpguid; p.Value.lpguid = g; }
-            };
-            copy_inline_prop(d.info.tab.propIndex);
-            copy_inline_prop(d.info.tab.propPrior);
+            if (!copy_inline_prop(d.info.tab.propIndex) || !copy_inline_prop(d.info.tab.propPrior))
+                return MAPI_E_INVALID_PARAMETER;
             if (d.info.tab.row.cValues && d.info.tab.row.lpProps) {
                 ULONG pr = 0;
-                if (count_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, &pr) == S_OK) {
-                    BYTE *b = alloc_cur(pr);
-                    copy_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, b, nullptr);
-                    d.info.tab.row.lpProps = (SPropValue *)b;
-                }
+                if (count_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, &pr) != S_OK)
+                    return MAPI_E_INVALID_PARAMETER;
+                BYTE *b = alloc_cur(pr);
+                if (!b || copy_props_impl((INT)d.info.tab.row.cValues, d.info.tab.row.lpProps, b, nullptr) != S_OK)
+                    return MAPI_E_INVALID_PARAMETER;
+                d.info.tab.row.lpProps = (SPropValue *)b;
             }
             break;
         }
         case fnevExtended_:
-            copy_bin(d.info.ext.cb, d.info.ext.pbEventParameters);
+            if (!copy_bin(d.info.ext.cb, d.info.ext.pbEventParameters)) return MAPI_E_INVALID_PARAMETER;
             break;
         case fnevStatusObjectModified_:
-            copy_bin(d.info.statobj.cbEntryID, d.info.statobj.lpEntryID);
+            if (!copy_bin(d.info.statobj.cbEntryID, d.info.statobj.lpEntryID)) return MAPI_E_INVALID_PARAMETER;
             if (d.info.statobj.cValues && d.info.statobj.lpPropVals) {
                 ULONG pr = 0;
-                if (count_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, &pr) == S_OK) {
-                    BYTE *b = alloc_cur(pr);
-                    copy_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, b, nullptr);
-                    d.info.statobj.lpPropVals = (SPropValue *)b;
-                }
+                if (count_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, &pr) != S_OK)
+                    return MAPI_E_INVALID_PARAMETER;
+                BYTE *b = alloc_cur(pr);
+                if (!b || copy_props_impl((INT)d.info.statobj.cValues, d.info.statobj.lpPropVals, b, nullptr) != S_OK)
+                    return MAPI_E_INVALID_PARAMETER;
+                d.info.statobj.lpPropVals = (SPropValue *)b;
             }
             break;
+        default:
+            return MAPI_E_INVALID_PARAMETER;
         }
     }
     return S_OK;
@@ -4579,16 +4887,18 @@ static WINAPI SCODE tt_ScCopyNotifications(INT cNotif, const NOTIFICATION_ *lpNo
 static WINAPI SCODE tt_ScRelocNotifications(INT cNotif, NOTIFICATION_ *lpNotif, LPVOID lpBaseOld, LPVOID lpBaseNew, ULONG *lpcb)
 {
     if (cNotif < 0) return MAPI_E_INVALID_PARAMETER;
+    if (lpcb && !tt_mem_writable(lpcb, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
     size_t base_bytes = 0;
     if (!checked_mul_sz((size_t)cNotif, sizeof(NOTIFICATION_), &base_bytes)) return MAPI_E_INVALID_PARAMETER;
     if (cNotif > 0 && (!lpNotif || !tt_mem_writable(lpNotif, base_bytes))) return MAPI_E_INVALID_PARAMETER;
-    ptrdiff_t delta = (BYTE *)lpBaseNew - (BYTE *)lpBaseOld;
+    uintptr_t delta = (uintptr_t)lpBaseNew - (uintptr_t)lpBaseOld;
     auto reloc = [&](auto *&ptr) {
         using P = std::remove_reference_t<decltype(ptr)>;
-        if (ptr) ptr = (P)((BYTE *)ptr + delta);
+        if (ptr) ptr = (P)((uintptr_t)ptr + delta);
     };
     for (INT i = 0; i < cNotif; i++) {
         NOTIFICATION_ &n = lpNotif[i];
+        SCODE rsc = S_OK;
         switch (n.ulEventType) {
         case fnevCriticalError_:
             reloc(n.info.err.lpEntryID);
@@ -4612,11 +4922,13 @@ static WINAPI SCODE tt_ScRelocNotifications(INT cNotif, NOTIFICATION_ *lpNotif, 
             reloc(n.info.obj.lpPropTagArray);
             break;
         case fnevTableModified_:
-            tt_ScRelocProps(1, &n.info.tab.propIndex, lpBaseOld, lpBaseNew, nullptr);
-            tt_ScRelocProps(1, &n.info.tab.propPrior, lpBaseOld, lpBaseNew, nullptr);
+            if ((rsc = tt_ScRelocProps(1, &n.info.tab.propIndex, lpBaseOld, lpBaseNew, nullptr)) != S_OK) return rsc;
+            if ((rsc = tt_ScRelocProps(1, &n.info.tab.propPrior, lpBaseOld, lpBaseNew, nullptr)) != S_OK) return rsc;
             reloc(n.info.tab.row.lpProps);
-            if (n.info.tab.row.cValues && n.info.tab.row.lpProps)
-                tt_ScRelocProps((INT)n.info.tab.row.cValues, n.info.tab.row.lpProps, lpBaseOld, lpBaseNew, nullptr);
+            if (n.info.tab.row.cValues && n.info.tab.row.lpProps) {
+                if ((rsc = tt_ScRelocProps((INT)n.info.tab.row.cValues, n.info.tab.row.lpProps, lpBaseOld, lpBaseNew, nullptr)) != S_OK)
+                    return rsc;
+            }
             break;
         case fnevExtended_:
             reloc(n.info.ext.pbEventParameters);
@@ -4624,8 +4936,10 @@ static WINAPI SCODE tt_ScRelocNotifications(INT cNotif, NOTIFICATION_ *lpNotif, 
         case fnevStatusObjectModified_:
             reloc(n.info.statobj.lpEntryID);
             reloc(n.info.statobj.lpPropVals);
-            if (n.info.statobj.cValues && n.info.statobj.lpPropVals)
-                tt_ScRelocProps((INT)n.info.statobj.cValues, n.info.statobj.lpPropVals, lpBaseOld, lpBaseNew, nullptr);
+            if (n.info.statobj.cValues && n.info.statobj.lpPropVals) {
+                if ((rsc = tt_ScRelocProps((INT)n.info.statobj.cValues, n.info.statobj.lpPropVals, lpBaseOld, lpBaseNew, nullptr)) != S_OK)
+                    return rsc;
+            }
             break;
         default:
             return MAPI_E_INVALID_PARAMETER;
@@ -4707,8 +5021,9 @@ static WINAPI HRESULT tt_BuildDisplayTable(PFN_ALLOCATEBUFFER lpAlloc, PFN_ALLOC
 static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, PFN_ALLOCATEBUFFER lpAlloc,
                                         PFN_FREEBUFFER lpFree, PFN_FILTERCOLS lpfnFilter)
 {
-    if (!lptbl || !tt_mem_readable(lptbl, sizeof(void *)) || !lpNewCols || !tt_mem_readable(lpNewCols, sizeof(ULONG)))
+    if (!tt_probe_com_iface(lptbl, 9, true) || !lpNewCols || !tt_mem_readable(lpNewCols, sizeof(ULONG)))
         return MAPI_E_INVALID_PARAMETER;
+    if (lpfnFilter && !tt_mem_readable((const void *)lpfnFilter, 1)) return MAPI_E_INVALID_PARAMETER;
     ULONG nc = lpNewCols->cValues;
     size_t nbytes = 0;
     if (!checked_mul_sz(nc, sizeof(ULONG), &nbytes) || (nbytes && !tt_mem_readable(lpNewCols->aulPropTag, nbytes)))
@@ -4717,7 +5032,8 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
     PFN_FREEBUFFER free_fn = lpFree ? lpFree : tt_MAPIFreeBuffer;
     IMAPITable_ *tbl = (IMAPITable_ *)lptbl;
     SPropTagArray *cur = nullptr;
-    HRESULT hr = tbl->QueryColumns(0, &cur);
+    HRESULT hr;
+    { tt::AppCall app; hr = tbl->QueryColumns(0, &cur); }
     if (FAILED(hr)) return hr;
     std::vector<ULONG> merged(lpNewCols->aulPropTag, lpNewCols->aulPropTag + nc);
     if (cur && tt_mem_readable(cur, sizeof(ULONG))) {
@@ -4734,16 +5050,26 @@ static WINAPI HRESULT tt_HrAddColumnsEx(void *lptbl, SPropTagArray *lpNewCols, P
         tt::AppCall app;
         free_fn(cur);
     }
-    ULONG total_cb = (ULONG)(offsetof(SPropTagArray, aulPropTag) + (merged.size() ? merged.size() : 1) * sizeof(ULONG));
+    size_t elem_bytes = 0, total_sz = 0;
+    size_t cnt = merged.size() ? merged.size() : 1;
+    if (!checked_mul_sz(cnt, sizeof(ULONG), &elem_bytes) ||
+        __builtin_add_overflow(offsetof(SPropTagArray, aulPropTag), elem_bytes, &total_sz) ||
+        total_sz > UINT32_MAX)
+        return MAPI_E_NOT_ENOUGH_MEMORY;
     LPVOID mbuf = nullptr;
     SCODE sc;
-    { tt::AppCall app; sc = alloc_fn(total_cb, &mbuf); }
+    { tt::AppCall app; sc = alloc_fn((ULONG)total_sz, &mbuf); }
     if (sc != S_OK || !mbuf) return sc != S_OK ? sc : MAPI_E_NOT_ENOUGH_MEMORY;
+    if (!tt_mem_writable(mbuf, total_sz)) {
+        tt::AppCall app;
+        free_fn(mbuf);
+        return MAPI_E_INVALID_PARAMETER;
+    }
     SPropTagArray *arr = (SPropTagArray *)mbuf;
     arr->cValues = (ULONG)merged.size();
     for (size_t i = 0; i < merged.size(); i++) arr->aulPropTag[i] = merged[i];
     if (lpfnFilter) { tt::AppCall app; lpfnFilter(arr); }
-    hr = tbl->SetColumns(arr, 0);
+    { tt::AppCall app; hr = tbl->SetColumns(arr, 0); }
     { tt::AppCall app; free_fn(arr); }
     return hr;
 }
@@ -4755,7 +5081,8 @@ static WINAPI HRESULT tt_HrAddColumns(void *lptbl, SPropTagArray *lpNewCols, PFN
 
 static WINAPI HRESULT tt_HrAllocAdviseSink(PFN_NOTIFCALLBACK lpfnCallback, LPVOID lpvContext, void **lppAdviseSink)
 {
-    if (!lpfnCallback || !lppAdviseSink || !tt_mem_writable(lppAdviseSink, sizeof(void *)))
+    if (!lpfnCallback || !tt_mem_readable((const void *)lpfnCallback, 1) ||
+        !lppAdviseSink || !tt_mem_writable(lppAdviseSink, sizeof(void *)))
         return MAPI_E_INVALID_PARAMETER;
     *lppAdviseSink = nullptr;
     MapiCallbackAdviseSink *s = new (std::nothrow) MapiCallbackAdviseSink(lpfnCallback, lpvContext);
@@ -4891,16 +5218,17 @@ static WINAPI SCODE tt_OpenIMsgOnIStg(void *lpMsgSess, PFN_ALLOCATEBUFFER lpAllo
                                       PFN_FREEBUFFER lpFree, void *lpMalloc, LPVOID lpMapiSup, void *lpStg,
                                       PFN_MSGCALLRELEASE lpfRelease, ULONG ulCallerData, ULONG ulFlags, void **lppMsg)
 {
-    (void)lpMsgSess; (void)lpMalloc; (void)lpMapiSup; (void)lpfRelease; (void)ulCallerData; (void)ulFlags;
+    (void)lpMsgSess; (void)lpMalloc; (void)lpMapiSup; (void)ulFlags;
     if (!lppMsg || !tt_mem_writable(lppMsg, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppMsg = nullptr;
-    if (!lpStg || !tt_mem_readable(lpStg, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(lpStg, 3, true)) return MAPI_E_INVALID_PARAMETER;
+    if (lpfRelease && !tt_mem_readable((const void *)lpfRelease, 1)) return MAPI_E_INVALID_PARAMETER;
     PFN_ALLOCATEBUFFER a = lpAlloc ? lpAlloc : tt_MAPIAllocateBuffer;
     PFN_ALLOCATEMORE m = lpMore ? lpMore : mapi_alloc_more_cb;
     PFN_FREEBUFFER f = lpFree ? lpFree : tt_MAPIFreeBuffer;
-    IPropDataImpl *obj = new (std::nothrow) IPropDataImpl(a, m, f);
-    if (!obj) return MAPI_E_NOT_ENOUGH_MEMORY;
-    *lppMsg = static_cast<IPropData_ *>(obj);
+    IMsgOnIStgImpl *obj = new (std::nothrow) IMsgOnIStgImpl(a, m, f, lpfRelease, ulCallerData);
+    if (!obj || !obj->props_) { delete obj; return MAPI_E_NOT_ENOUGH_MEMORY; }
+    *lppMsg = static_cast<IMessage_ *>(obj);
     return S_OK;
 }
 
@@ -4964,7 +5292,7 @@ static WINAPI HRESULT tt_HrIStorageFromStream(void *lpUnkIn, const GUID *lpInter
     (void)lpInterface; (void)ulFlags;
     if (!lppStorageOut || !tt_mem_writable(lppStorageOut, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppStorageOut = nullptr;
-    if (!lpUnkIn || !tt_mem_readable(lpUnkIn, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(lpUnkIn, 3, true)) return MAPI_E_INVALID_PARAMETER;
     typedef HRESULT (WINAPI *fn_stg_create_t)(void *, DWORD, DWORD, void **);
     typedef HRESULT (WINAPI *fn_ilb_create_t)(void *, BOOL, void **);
     auto fn_ilb = (fn_ilb_create_t)tt_builtin_lookup("ole32", "CreateILockBytesOnHGlobal");
@@ -4984,13 +5312,13 @@ static WINAPI HRESULT tt_HrValidateIPMSubtree(void *lpMDB, ULONG ulFlags, ULONG 
     if (lpcValues && tt_mem_writable(lpcValues, sizeof(ULONG))) *lpcValues = 0;
     if (lppProps && tt_mem_writable(lppProps, sizeof(void *))) *lppProps = nullptr;
     if (lppMapiError && tt_mem_writable(lppMapiError, sizeof(void *))) *lppMapiError = nullptr;
-    if (!lpMDB || !tt_mem_readable(lpMDB, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(lpMDB, 3, true)) return MAPI_E_INVALID_PARAMETER;
     return MAPI_E_NO_SUPPORT;
 }
 
 static WINAPI HRESULT tt_RTFSync(void *lpMessage, ULONG ulFlags, BOOL *lpfMessageUpdated)
 {
-    if (!lpMessage || !tt_mem_readable(lpMessage, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(lpMessage, 14, true)) return MAPI_E_INVALID_PARAMETER;
     if (!lpfMessageUpdated || !tt_mem_writable(lpfMessageUpdated, sizeof(BOOL))) return MAPI_E_INVALID_PARAMETER;
     *lpfMessageUpdated = FALSE;
     if ((ulFlags & 3u) == 0) return MAPI_E_INVALID_PARAMETER; /* RTF_SYNC_RTF_CHANGED | RTF_SYNC_BODY_CHANGED */
@@ -4998,7 +5326,14 @@ static WINAPI HRESULT tt_RTFSync(void *lpMessage, ULONG ulFlags, BOOL *lpfMessag
     SPropValue in_sync{};
     in_sync.ulPropTag = 0x0E1F000Bu; /* PR_RTF_IN_SYNC (PT_BOOLEAN) */
     in_sync.Value.b = 1;
-    HRESULT hr = tt_HrSetOneProp(msg, &in_sync);
+    SPropProblemArray *probs = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = msg->SetProps(1, &in_sync, &probs); }
+    if (probs) {
+        if (SUCCEEDED(hr) && tt_mem_readable(probs, sizeof(SPropProblemArray)) && probs->cProblem > 0)
+            hr = probs->aProblem[0].scode;
+        mapi_free_buffer(probs);
+    }
     if (SUCCEEDED(hr)) *lpfMessageUpdated = TRUE;
     return hr;
 }
@@ -5009,9 +5344,16 @@ static WINAPI HRESULT tt_OpenTnefStreamEx(LPVOID lpvSupport, void *lpStream, LPS
     (void)lpvSupport; (void)lpszStreamName; (void)lpAddressBook;
     if (!lppTNEF || !tt_mem_writable(lppTNEF, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *lppTNEF = nullptr;
-    if (!lpStream || !tt_mem_readable(lpStream, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
-    if (lpMessage && !tt_mem_readable(lpMessage, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
-    MapiTnefImpl *t = new (std::nothrow) MapiTnefImpl((IStream_ *)lpStream, (IMAPIProp_ *)lpMessage, ulFlags, wKeyVal);
+    if (!tt_probe_com_iface(lpStream, 6, true)) return MAPI_E_INVALID_PARAMETER;
+    if (lpMessage && !tt_probe_com_iface(lpMessage, 14, true)) return MAPI_E_INVALID_PARAMETER;
+    auto sbox = tt::ComBox<IStream_>::retain((IStream_ *)lpStream);
+    if (!sbox) return MAPI_E_INVALID_PARAMETER;
+    tt::ComBox<IMAPIProp_> mbox;
+    if (lpMessage) {
+        mbox = tt::ComBox<IMAPIProp_>::retain((IMAPIProp_ *)lpMessage);
+        if (!mbox) return MAPI_E_INVALID_PARAMETER;
+    }
+    MapiTnefImpl *t = new (std::nothrow) MapiTnefImpl(std::move(sbox), std::move(mbox), ulFlags, wKeyVal);
     if (!t) return MAPI_E_NOT_ENOUGH_MEMORY;
     *lppTNEF = static_cast<ITnef_ *>(t);
     return S_OK;
@@ -5025,7 +5367,7 @@ static WINAPI HRESULT tt_OpenTnefStream(LPVOID lpvSupport, void *lpStream, LPSTR
 
 static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepage, ULONG *lpulSubCodepage)
 {
-    if (!lpStream || !tt_mem_readable(lpStream, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(lpStream, 6, true)) return MAPI_E_INVALID_PARAMETER;
     if (!lpulCodepage || !tt_mem_writable(lpulCodepage, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
     if (lpulSubCodepage && !tt_mem_writable(lpulSubCodepage, sizeof(ULONG))) return MAPI_E_INVALID_PARAMETER;
     *lpulCodepage = 0;
@@ -5033,7 +5375,8 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
     IStream_ *s = (IStream_ *)lpStream;
     BYTE hdr[6] = {};
     ULONG got = 0;
-    HRESULT hr = s->Read(hdr, 6, &got);
+    HRESULT hr;
+    { tt::AppCall app; hr = s->Read(hdr, 6, &got); }
     if (FAILED(hr) || got < 6) return MAPI_E_CORRUPT_DATA;
     uint32_t sig = 0;
     memcpy(&sig, hdr, 4);
@@ -5042,7 +5385,8 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
     for (int iter = 0; iter < 128; iter++) {
         BYTE ah[9] = {};
         ULONG ag = 0;
-        if (FAILED(s->Read(ah, 9, &ag)) || ag < 9) break;
+        { tt::AppCall app; hr = s->Read(ah, 9, &ag); }
+        if (FAILED(hr) || ag < 9) break;
         uint32_t att_id = 0, att_len = 0;
         memcpy(&att_id, ah + 1, 4);
         memcpy(&att_len, ah + 5, 4);
@@ -5051,13 +5395,15 @@ static WINAPI HRESULT tt_GetTnefStreamCodepage(void *lpStream, ULONG *lpulCodepa
             BYTE payload[8] = {};
             ULONG rd = 0;
             ULONG want = att_len >= 8 ? 8 : 4;
-            if (SUCCEEDED(s->Read(payload, want, &rd)) && rd >= 4) {
+            { tt::AppCall app; hr = s->Read(payload, want, &rd); }
+            if (SUCCEEDED(hr) && rd >= 4) {
                 memcpy(&cp, payload, 4);
                 if (rd >= 8) memcpy(&sub, payload + 4, 4);
             }
             break;
         }
-        if (FAILED(s->Seek((LONGLONG)att_len + 2, 1 /* STREAM_SEEK_CUR */, nullptr))) break;
+        { tt::AppCall app; hr = s->Seek((LONGLONG)att_len + 2, 1 /* STREAM_SEEK_CUR */, nullptr); }
+        if (FAILED(hr)) break;
     }
     *lpulCodepage = cp;
     if (lpulSubCodepage) *lpulSubCodepage = sub;
@@ -5476,7 +5822,7 @@ static WINAPI HRESULT tt_MAPIOpenFormMgr(void *pSession, void **ppmgr)
 {
     if (!ppmgr || !tt_mem_writable(ppmgr, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
     *ppmgr = nullptr;
-    if (!pSession || !tt_mem_readable(pSession, sizeof(void *))) return MAPI_E_INVALID_PARAMETER;
+    if (!tt_probe_com_iface(pSession, 3, true)) return MAPI_E_INVALID_PARAMETER;
     return MAPI_E_NO_SUPPORT;
 }
 

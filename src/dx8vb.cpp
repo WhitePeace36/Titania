@@ -82,7 +82,7 @@ struct ID3DXBaseMesh8_ : tt::IUnknown {
     virtual HRESULT WINAPI UnlockIndexBuffer() = 0;
 };
 
-static inline float clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+static inline float clamp01(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
 static inline uint32_t clamp255_i(LONG v) { return (uint32_t)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
 
 template <class T>
@@ -1443,24 +1443,47 @@ static WINAPI HRESULT tt_VB_AddDataToBuffer(SAFEARRAY_ **ppsa, const void *data,
         return E_POINTER;
     if (size < 0 || *offset < 0) return E_INVALIDARG;
     if (size > 0 && (!data || !tt_mem_readable(data, (size_t)size))) return E_POINTER;
-    if (!*ppsa) {
-        *ppsa = sa_create_vec(17 /* VT_UI1 */, 0, 0);
-        if (!*ppsa) return E_OUTOFMEMORY;
+    SAFEARRAY_ *sa = *ppsa;
+    bool created = false;
+    if (!sa) {
+        sa = sa_create_vec(17 /* VT_UI1 */, 0, 0);
+        if (!sa) return E_OUTOFMEMORY;
+        created = true;
+    }
+    if (!tt_mem_readable(sa, sizeof(SAFEARRAY_)) || sa->cDims != 1 || sa->cbElements != 1) {
+        if (created) sa_destroy(sa);
+        return E_INVALIDARG;
     }
     ULONG cur_off = (ULONG)*offset;
     ULONG need = 0;
-    if (__builtin_add_overflow(cur_off, (ULONG)size, &need)) return E_INVALIDARG;
-    if (!tt_mem_readable(*ppsa, sizeof(SAFEARRAY_))) return E_INVALIDARG;
-    if (need > (*ppsa)->rgsabound[0].cElements) {
-        SAFEARRAYBOUND_ b{ need, (*ppsa)->rgsabound[0].lLbound };
-        HRESULT hr = sa_redim(*ppsa, &b);
-        if (FAILED(hr)) return hr;
+    if (__builtin_add_overflow(cur_off, (ULONG)size, &need) || need > 0x7FFFFFFFu) {
+        if (created) sa_destroy(sa);
+        return E_INVALIDARG;
+    }
+    if (need > sa->rgsabound[0].cElements) {
+        SAFEARRAYBOUND_ b{ need, sa->rgsabound[0].lLbound };
+        HRESULT hr = sa_redim(sa, &b);
+        if (FAILED(hr)) {
+            if (created) sa_destroy(sa);
+            return hr;
+        }
     }
     void *pv = nullptr;
-    HRESULT hr = sa_access(*ppsa, &pv);
-    if (FAILED(hr)) return hr;
-    if (size > 0 && pv) memcpy((BYTE *)pv + cur_off, data, (size_t)size);
-    sa_unaccess(*ppsa);
+    HRESULT hr = sa_access(sa, &pv);
+    if (FAILED(hr)) {
+        if (created) sa_destroy(sa);
+        return hr;
+    }
+    if (size > 0) {
+        if (!pv || !tt_mem_writable((BYTE *)pv + cur_off, (size_t)size)) {
+            sa_unaccess(sa);
+            if (created) sa_destroy(sa);
+            return E_POINTER;
+        }
+        memcpy((BYTE *)pv + cur_off, data, (size_t)size);
+    }
+    sa_unaccess(sa);
+    if (created) *ppsa = sa;
     *offset = (LONG)need;
     return S_OK;
 }
@@ -1469,70 +1492,98 @@ static WINAPI HRESULT tt_VB_GetDataFromBuffer(SAFEARRAY_ **ppsa, void *data, LON
 {
     if (!ppsa || !offset || !tt_mem_readable(ppsa, sizeof(void *)) || !tt_mem_writable(offset, sizeof(LONG)))
         return E_POINTER;
-    if (!*ppsa || !tt_mem_readable(*ppsa, sizeof(SAFEARRAY_)) || size < 0 || *offset < 0) return E_INVALIDARG;
+    SAFEARRAY_ *sa = *ppsa;
+    if (!sa || !tt_mem_readable(sa, sizeof(SAFEARRAY_)) || sa->cDims != 1 || sa->cbElements != 1 || size < 0 || *offset < 0)
+        return E_INVALIDARG;
     if (size > 0 && (!data || !tt_mem_writable(data, (size_t)size))) return E_POINTER;
     ULONG cur_off = (ULONG)*offset;
     ULONG end_off = 0;
-    if (__builtin_add_overflow(cur_off, (ULONG)size, &end_off) || end_off > (*ppsa)->rgsabound[0].cElements)
+    if (__builtin_add_overflow(cur_off, (ULONG)size, &end_off) || end_off > 0x7FFFFFFFu ||
+        end_off > sa->rgsabound[0].cElements)
         return E_INVALIDARG;
     void *pv = nullptr;
-    HRESULT hr = sa_access(*ppsa, &pv);
+    HRESULT hr = sa_access(sa, &pv);
     if (FAILED(hr)) return hr;
-    if (size > 0 && pv) memcpy(data, (const BYTE *)pv + cur_off, (size_t)size);
-    sa_unaccess(*ppsa);
+    if (size > 0) {
+        if (!pv || !tt_mem_readable((const BYTE *)pv + cur_off, (size_t)size)) {
+            sa_unaccess(sa);
+            return E_POINTER;
+        }
+        memcpy(data, (const BYTE *)pv + cur_off, (size_t)size);
+    }
+    sa_unaccess(sa);
     *offset = (LONG)end_off;
     return S_OK;
 }
 
 static WINAPI HRESULT tt_VB_AddStringToBuffer(SAFEARRAY_ **ppsa, WCHAR *bstr, LONG *offset)
 {
-    if (!ppsa || !offset || !tt_mem_writable(offset, sizeof(LONG))) return E_POINTER;
-    ULONG chars = bstr ? tt_SysStringLen(bstr) : 0;
-    HRESULT hr = tt_VB_AddDataToBuffer(ppsa, &chars, (LONG)sizeof(ULONG), offset);
-    if (FAILED(hr)) return hr;
-    if (chars > 0) {
-        ULONG bytes = 0;
+    if (!ppsa || !offset || !tt_mem_writable(ppsa, sizeof(void *)) || !tt_mem_writable(offset, sizeof(LONG)))
+        return E_POINTER;
+    ULONG chars = 0;
+    ULONG bytes = 0;
+    if (bstr) {
+        if ((uintptr_t)bstr < 4 || !tt_mem_readable((const uint8_t *)bstr - 4, 4))
+            return E_POINTER;
+        chars = tt_SysStringLen(bstr);
         if (__builtin_mul_overflow(chars, (ULONG)sizeof(WCHAR), &bytes) || bytes > 0x7FFFFFFFu)
             return E_INVALIDARG;
-        hr = tt_VB_AddDataToBuffer(ppsa, bstr, (LONG)bytes, offset);
+        if (bytes > 0 && !tt_mem_readable(bstr, bytes))
+            return E_POINTER;
     }
-    return hr;
+    LONG tmp_off = *offset;
+    HRESULT hr = tt_VB_AddDataToBuffer(ppsa, &chars, (LONG)sizeof(ULONG), &tmp_off);
+    if (FAILED(hr)) return hr;
+    if (bytes > 0) {
+        hr = tt_VB_AddDataToBuffer(ppsa, bstr, (LONG)bytes, &tmp_off);
+        if (FAILED(hr)) return hr;
+    }
+    *offset = tmp_off;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_VB_GetStringFromBuffer(SAFEARRAY_ **ppsa, LONG *offset, WCHAR **out_bstr)
 {
-    if (!ppsa || !offset || !out_bstr || !tt_mem_writable(out_bstr, sizeof(WCHAR *))) return E_POINTER;
+    if (!ppsa || !offset || !out_bstr || !tt_mem_writable(offset, sizeof(LONG)) || !tt_mem_writable(out_bstr, sizeof(WCHAR *)))
+        return E_POINTER;
     *out_bstr = nullptr;
+    LONG tmp_off = *offset;
     ULONG chars = 0;
-    HRESULT hr = tt_VB_GetDataFromBuffer(ppsa, &chars, (LONG)sizeof(ULONG), offset);
+    HRESULT hr = tt_VB_GetDataFromBuffer(ppsa, &chars, (LONG)sizeof(ULONG), &tmp_off);
     if (FAILED(hr)) return hr;
     if (chars > (1u << 22)) return E_INVALIDARG;
     WCHAR *s = tt_SysAllocStringLen(nullptr, chars);
     if (!s) return E_OUTOFMEMORY;
     if (chars > 0) {
-        hr = tt_VB_GetDataFromBuffer(ppsa, s, (LONG)(chars * sizeof(WCHAR)), offset);
+        hr = tt_VB_GetDataFromBuffer(ppsa, s, (LONG)(chars * sizeof(WCHAR)), &tmp_off);
         if (FAILED(hr)) { tt_SysFreeString(s); return hr; }
     }
+    *offset = tmp_off;
     *out_bstr = s;
     return S_OK;
 }
 
 static HRESULT d3d_buf_xfer(IDirect3DBuffer8_ *buf, LONG offset, LONG size, DWORD flags, void *data, bool is_set)
 {
-    if (!buf || !tt_mem_readable(buf, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(buf, 13, true)) return E_INVALIDARG;
     if (offset < 0 || size < 0) return E_INVALIDARG;
     if (size == 0) return S_OK;
     if (!data || !(is_set ? tt_mem_readable(data, (size_t)size) : tt_mem_writable(data, (size_t)size)))
         return E_POINTER;
     BYTE *locked = nullptr;
-    HRESULT hr = buf->Lock((UINT)offset, (UINT)size, &locked, flags);
+    HRESULT hr;
+    { tt::AppCall app; hr = buf->Lock((UINT)offset, (UINT)size, &locked, flags); }
     if (FAILED(hr)) return hr;
-    if (locked) {
-        if (is_set) memcpy(locked, data, (size_t)size);
-        else memcpy(data, locked, (size_t)size);
+    HRESULT ret = S_OK;
+    if (!locked || !(is_set ? tt_mem_writable(locked, (size_t)size) : tt_mem_readable(locked, (size_t)size))) {
+        ret = E_POINTER;
+    } else if (is_set) {
+        memcpy(locked, data, (size_t)size);
+    } else {
+        memcpy(data, locked, (size_t)size);
     }
-    buf->Unlock();
-    return S_OK;
+    { tt::AppCall app; buf->Unlock(); }
+    return ret;
 }
 
 static WINAPI HRESULT tt_D3DVertexBuffer8SetData(IDirect3DBuffer8_ *vb, LONG offset, LONG size, DWORD flags, void *data)
@@ -1554,21 +1605,29 @@ static WINAPI HRESULT tt_D3DIndexBuffer8GetData(IDirect3DBuffer8_ *ib, LONG offs
 
 static HRESULT d3dx_mesh_xfer(ID3DXBaseMesh8_ *mesh, LONG offset, LONG size, DWORD flags, void *data, bool is_ib, bool is_set)
 {
-    if (!mesh || !tt_mem_readable(mesh, sizeof(void *))) return E_INVALIDARG;
+    if (!tt_probe_com_iface(mesh, 18, true)) return E_INVALIDARG;
     if (offset < 0 || size < 0) return E_INVALIDARG;
+    ULONG end_off = 0;
+    if (__builtin_add_overflow((ULONG)offset, (ULONG)size, &end_off)) return E_INVALIDARG;
     if (size == 0) return S_OK;
     if (!data || !(is_set ? tt_mem_readable(data, (size_t)size) : tt_mem_writable(data, (size_t)size)))
         return E_POINTER;
     BYTE *locked = nullptr;
-    HRESULT hr = is_ib ? mesh->LockIndexBuffer(flags, &locked) : mesh->LockVertexBuffer(flags, &locked);
+    HRESULT hr;
+    { tt::AppCall app; hr = is_ib ? mesh->LockIndexBuffer(flags, &locked) : mesh->LockVertexBuffer(flags, &locked); }
     if (FAILED(hr)) return hr;
-    if (locked) {
-        if (is_set) memcpy(locked + offset, data, (size_t)size);
-        else memcpy(data, locked + offset, (size_t)size);
+    HRESULT ret = S_OK;
+    if (!locked || (uintptr_t)locked > UINTPTR_MAX - (uintptr_t)(ULONG)offset ||
+        !(is_set ? tt_mem_writable(locked + (ULONG)offset, (size_t)size)
+                 : tt_mem_readable(locked + (ULONG)offset, (size_t)size))) {
+        ret = E_POINTER;
+    } else if (is_set) {
+        memcpy(locked + (ULONG)offset, data, (size_t)size);
+    } else {
+        memcpy(data, locked + (ULONG)offset, (size_t)size);
     }
-    if (is_ib) mesh->UnlockIndexBuffer();
-    else mesh->UnlockVertexBuffer();
-    return S_OK;
+    { tt::AppCall app; if (is_ib) mesh->UnlockIndexBuffer(); else mesh->UnlockVertexBuffer(); }
+    return ret;
 }
 
 static WINAPI HRESULT tt_D3DXMeshVertexBuffer8SetData(ID3DXBaseMesh8_ *m, LONG offset, LONG size, DWORD flags, void *data)

@@ -35,6 +35,7 @@ typedef struct {
         M_SBinary bin;
         GUID *lpguid;
         LONGLONG li;
+        struct { ULONG cValues; LPSTR *lppszA; } MVszA;
     } Value;
 } M_SPropValue;
 typedef struct { ULONG ulAdrEntryPad; ULONG cValues; M_SPropValue *lpProps; } M_SRow;
@@ -100,10 +101,38 @@ static LONG WINAPI test_advise_cb(LPVOID ctx, ULONG cNotif, void *lpNotif)
 }
 
 static int g_filter_hits = 0;
-static void WINAPI test_filter_cols(M_SPropTagArray *arr)
+static void test_filter_cols(M_SPropTagArray *arr)
 {
     if (arr && arr->cValues >= 2) g_filter_hits++;
 }
+
+static int g_view_rel_hits = 0;
+static void WINAPI test_view_release_cb(ULONG data, void *tbl, void *view)
+{
+    (void)tbl;
+    if (data == 0x7788u && view) {
+        /* Re-entrant AddRef/Release while pinned must not double-free */
+        void **vt = *(void ***)view;
+        ((ULONG (WINAPI *)(void *))vt[1])(view);
+        ((ULONG (WINAPI *)(void *))vt[2])(view);
+        g_view_rel_hits++;
+    }
+}
+
+static int g_msg_rel_hits = 0;
+static void WINAPI test_msg_release_cb(ULONG data, void *msg)
+{
+    if (data == 0x3344u && msg) {
+        void **vt = *(void ***)msg;
+        ((ULONG (WINAPI *)(void *))vt[1])(msg);
+        ((ULONG (WINAPI *)(void *))vt[2])(msg);
+        g_msg_rel_hits++;
+    }
+}
+
+static HRESULT WINAPI test_stub_qi(void *p, const GUID *r, void **o) { (void)p; (void)r; if (o) *o = NULL; return E_NOINTERFACE; }
+static ULONG   WINAPI test_stub_ar(void *p) { (void)p; return 1; }
+static void *g_min_unk_vtbl[4] = { (void *)test_stub_qi, (void *)test_stub_ar, (void *)test_stub_ar, NULL };
 
 static void test_mapi_surface(void)
 {
@@ -268,7 +297,7 @@ static void test_mapi_surface(void)
     CHK(pBadRes(&r_and) == FALSE, "FBadRestriction valid");
     CHK(pBadRes((M_SRestriction *)0x1234) == TRUE, "FBadRestriction bad ptr");
 
-    /* 6. ScCountNotifications, ScCopyNotifications, ScRelocNotifications */
+    /* 6. ScCountNotifications, ScCopyNotifications, ScRelocNotifications (+ MV_FLAG & bad lpcb) */
     typedef LONG (WINAPI *fn_cnt_n_t)(int, const M_NOTIFICATION *, ULONG *);
     typedef LONG (WINAPI *fn_cpy_n_t)(int, const M_NOTIFICATION *, LPVOID, ULONG *);
     typedef LONG (WINAPI *fn_rel_n_t)(int, M_NOTIFICATION *, LPVOID, LPVOID, ULONG *);
@@ -284,6 +313,7 @@ static void test_mapi_surface(void)
     CHK(pCntN(1, &n_in, &ncb) == S_OK && ncb > sizeof(M_NOTIFICATION), "ScCountNotifications");
     BYTE *nbuf1 = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncb);
     BYTE *nbuf2 = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ncb);
+    CHK(pCpyN(1, &n_in, nbuf1, (ULONG *)0x1234) == (LONG)0x80070057, "ScCopyNotifications bad lpcb");
     CHK(pCpyN(1, &n_in, nbuf1, &ncb) == S_OK, "ScCopyNotifications");
     memcpy(nbuf2, nbuf1, ncb);
     CHK(pRelN(1, (M_NOTIFICATION *)nbuf2, nbuf1, nbuf2, NULL) == S_OK, "ScRelocNotifications");
@@ -293,9 +323,37 @@ static void test_mapi_surface(void)
     HeapFree(GetProcessHeap(), 0, nbuf1);
     HeapFree(GetProcessHeap(), 0, nbuf2);
 
-    /* 7. CreateTable + ITableData + IMAPITable + HrAddColumnsEx + BuildDisplayTable + HrAllocAdviseSink */
+    /* Finding 7: fnevTableModified with PT_MV_STRING8 propIndex copy + reloc */
+    LPSTR mv_strs[2] = { "alpha", "beta" };
+    M_NOTIFICATION nt_in = {};
+    nt_in.ulEventType = 0x100u; /* fnevTableModified */
+    nt_in.info.tab.propIndex.ulPropTag = 0x101Eu; /* PT_MV_STRING8 */
+    nt_in.info.tab.propIndex.Value.MVszA.cValues = 2;
+    nt_in.info.tab.propIndex.Value.MVszA.lppszA = mv_strs;
+    nt_in.info.tab.propPrior.ulPropTag = 1; /* PT_NULL */
+    ULONG ntcb = 0;
+    CHK(pCntN(1, &nt_in, &ntcb) == S_OK && ntcb > sizeof(M_NOTIFICATION), "ScCountNotifications MV_STRING8");
+    BYTE *ntb1 = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ntcb);
+    BYTE *ntb2 = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, ntcb);
+    CHK(pCpyN(1, &nt_in, ntb1, &ntcb) == S_OK, "ScCopyNotifications MV_STRING8");
+    memcpy(ntb2, ntb1, ntcb);
+    memset(ntb1, 0xCC, ntcb);
+    CHK(pRelN(1, (M_NOTIFICATION *)ntb2, ntb1, ntb2, NULL) == S_OK, "ScRelocNotifications MV_STRING8");
+    M_NOTIFICATION *nt2 = (M_NOTIFICATION *)ntb2;
+    CHK(nt2->info.tab.propIndex.Value.MVszA.cValues == 2 &&
+        strcmp(nt2->info.tab.propIndex.Value.MVszA.lppszA[0], "alpha") == 0 &&
+        strcmp(nt2->info.tab.propIndex.Value.MVszA.lppszA[1], "beta") == 0, "ScRelocNotifications MV_STRING8 intact");
+    HeapFree(GetProcessHeap(), 0, ntb1);
+    HeapFree(GetProcessHeap(), 0, ntb2);
+
+    /* Finding 9: CchOfEncoding overflow & cmc_query_configuration bad ptr */
+    CHK(pCch(0xFFFFFFFEu) == 0, "CchOfEncoding overflow");
+    typedef ULONG (WINAPI *fn_cqc_t)(ULONG_PTR, ULONG, LPVOID, LPVOID);
+    CHK(((fn_cqc_t)GetProcAddress(hm, "cmc_query_configuration"))(0, 8, (LPVOID)0x1234, NULL) == 16, "cmc_query_configuration bad ptr");
+
+    /* 7. CreateTable (IID_IMAPITableData = 0x20316) + ITableData + IMAPITable + HrAddColumnsEx (__cdecl) + BuildDisplayTable + HrAllocAdviseSink */
     typedef LONG (WINAPI *fn_ctbl_t)(const GUID *, void *, void *, void *, void *, ULONG, ULONG, M_SPropTagArray *, void **);
-    typedef HRESULT (WINAPI *fn_addc_ex_t)(void *, M_SPropTagArray *, void *, void *, void (WINAPI *)(M_SPropTagArray *));
+    typedef HRESULT (WINAPI *fn_addc_ex_t)(void *, M_SPropTagArray *, void *, void *, void (*)(M_SPropTagArray *));
     typedef HRESULT (WINAPI *fn_bdt_t)(void *, void *, void *, void *, HINSTANCE, UINT, LPVOID, ULONG, void **, void **);
     typedef HRESULT (WINAPI *fn_adv_t)(LONG (WINAPI *)(LPVOID, ULONG, void *), LPVOID, void **);
     fn_ctbl_t pCTbl = (fn_ctbl_t)GetProcAddress(hm, "CreateTable@36");
@@ -303,29 +361,67 @@ static void test_mapi_surface(void)
     fn_bdt_t pBDT = (fn_bdt_t)GetProcAddress(hm, "BuildDisplayTable@40");
     fn_adv_t pAdv = (fn_adv_t)GetProcAddress(hm, "HrAllocAdviseSink@12");
 
+    static const GUID kIID_IMAPITableData = { 0x00020316, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+    static const GUID kIID_IMessage       = { 0x00020307, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+
     M_SPropTagArray init_cols = { 1, { 0x3E000003u } };
     void *td = NULL;
-    CHK(pCTbl(NULL, NULL, NULL, NULL, NULL, 2, 0x3E000003u, &init_cols, &td) == S_OK && td != NULL, "CreateTable");
+    CHK(pCTbl(&kIID_IMAPITableData, NULL, NULL, NULL, NULL, 2, 0x3E000003u, &init_cols, &td) == S_OK && td != NULL, "CreateTable IID_IMAPITableData");
     if (td) {
         void **vt = *(void ***)td;
+        typedef HRESULT (WINAPI *fn_qi_t)(void *, const GUID *, void **);
         typedef HRESULT (WINAPI *fn_mod_t)(void *, M_SRow *);
-        typedef HRESULT (WINAPI *fn_view_t)(void *, void *, void *, ULONG, void **);
+        typedef HRESULT (WINAPI *fn_del_t)(void *, M_SPropValue *);
+        typedef HRESULT (WINAPI *fn_qrow_t)(void *, M_SPropValue *, M_SRow **, ULONG *);
+        typedef HRESULT (WINAPI *fn_view_t)(void *, void *, void (WINAPI *)(ULONG, void *, void *), ULONG, void **);
         typedef ULONG (WINAPI *fn_rel_t)(void *);
+        void *td_qi = NULL;
+        CHK(((fn_qi_t)vt[0])(td, &kIID_IMAPITableData, &td_qi) == S_OK && td_qi == td, "ITableData QI(IID_IMAPITableData)");
+        if (td_qi) ((fn_rel_t)vt[2])(td_qi);
+
         M_SPropValue rprops[2] = {};
         rprops[0].ulPropTag = 0x3E000003u; rprops[0].Value.l = 77;
         rprops[1].ulPropTag = 0x0037001Eu; rprops[1].Value.lpszA = "Hello";
         M_SRow row = { 0, 2, rprops };
         CHK(((fn_mod_t)vt[4])(td, &row) == S_OK, "ITableData::HrModifyRow");
+
+        /* Finding 5: bad nested pointer in lpKey fails safely before lock */
+        M_SPropValue bad_key = {}; bad_key.ulPropTag = 0x0037001Eu; bad_key.Value.lpszA = (LPSTR)0x1234;
+        CHK(((fn_del_t)vt[5])(td, &bad_key) == (HRESULT)0x80070057, "HrDeleteRow bad nested ptr");
+        M_SRow *qrow = NULL;
+        CHK(((fn_qrow_t)vt[6])(td, &bad_key, &qrow, NULL) == (HRESULT)0x80070057, "HrQueryRow bad nested ptr");
+
+        /* Finding 6: HrQueryRow links lpProps so single MAPIFreeBuffer frees both */
+        M_SPropValue good_key = {}; good_key.ulPropTag = 0x3E000003u; good_key.Value.l = 77;
+        ULONG rnum = 99;
+        CHK(((fn_qrow_t)vt[6])(td, &good_key, &qrow, &rnum) == S_OK && qrow && rnum == 0 && qrow->lpProps, "HrQueryRow linked");
+        if (qrow) {
+            typedef void *(WINAPI *fn_dm_t)(void);
+            void *dm = ((fn_dm_t)GetProcAddress(hm, "MAPIGetDefaultMalloc@0"))();
+            void *pptr = qrow->lpProps;
+            pFree(qrow);
+            int did = ((int (WINAPI *)(void *, void *))(*(void ***)dm)[7])(dm, pptr);
+            CHK(did == 0, "HrQueryRow single MAPIFreeBuffer freed linked lpProps (did=%d)", did);
+        }
+
         void *view = NULL;
-        CHK(((fn_view_t)vt[3])(td, NULL, NULL, 0, &view) == S_OK && view != NULL, "ITableData::HrGetView");
+        CHK(((fn_view_t)vt[3])(td, NULL, test_view_release_cb, 0x7788u, &view) == S_OK && view != NULL, "ITableData::HrGetView");
         if (view) {
             void **vvt = *(void ***)view;
             typedef HRESULT (WINAPI *fn_cnt_t)(void *, ULONG, ULONG *);
+            typedef HRESULT (WINAPI *fn_seek_t)(void *, ULONG, LONG, LONG *);
             typedef HRESULT (WINAPI *fn_qrows_t)(void *, LONG, ULONG, M_SRowSet **);
             ULONG rcnt = 0;
             CHK(((fn_cnt_t)vvt[9])(view, 0, &rcnt) == S_OK && rcnt == 1, "IMAPITable::GetRowCount=%lu", rcnt);
+            /* Finding 6: SeekRow signed overflow with LONG_MAX */
+            LONG sought = -1;
+            CHK(((fn_seek_t)vvt[10])(view, 1 /* BOOKMARK_CURRENT */, 0x7FFFFFFF, &sought) == S_OK && sought == 1, "SeekRow LONG_MAX=%ld", sought);
+            CHK(((fn_seek_t)vvt[10])(view, 0 /* BOOKMARK_BEGINNING */, 0, &sought) == S_OK, "SeekRow rewind");
+            /* Finding 3 & 4: __cdecl filter callback + bad ptr rejection */
             M_SPropTagArray extra = { 1, { 0x0037001Eu } };
-            CHK(pAddC(view, &extra, NULL, NULL, test_filter_cols) == S_OK && g_filter_hits == 1, "HrAddColumnsEx");
+            CHK(pAddC((void *)0x1234, &extra, NULL, NULL, NULL) == (HRESULT)0x80070057, "HrAddColumnsEx bad COM ptr");
+            CHK(pAddC(view, &extra, NULL, NULL, (void (*)(M_SPropTagArray *))0x1234) == (HRESULT)0x80070057, "HrAddColumnsEx bad cb");
+            CHK(pAddC(view, &extra, NULL, NULL, test_filter_cols) == S_OK && g_filter_hits == 1, "HrAddColumnsEx __cdecl");
             M_SRowSet *rs = NULL;
             CHK(((fn_qrows_t)vvt[19])(view, 10, 0, &rs) == S_OK && rs && rs->cRows == 1 && rs->aRow[0].cValues == 2, "IMAPITable::QueryRows");
             if (rs) {
@@ -333,14 +429,44 @@ static void test_mapi_surface(void)
                 ((fn_fp_t)GetProcAddress(hm, "FreeProws@4"))(rs);
             }
             ((fn_rel_t)vvt[2])(view);
+            CHK(g_view_rel_hits == 1, "MapiTableViewImpl pinned CALLERRELEASE");
         }
         ((fn_rel_t)vt[2])(td);
     }
+
+    /* Finding 1: OpenIMsgOnIStg 22-slot IMessage + QI(IID_IMessage) + lpfRelease + g_imsg_attrs cleanup */
+    typedef LONG (WINAPI *fn_oim_t)(void *, void *, void *, void *, void *, LPVOID, void *, void (WINAPI *)(ULONG, void *), ULONG, ULONG, void **);
+    fn_oim_t pOim = (fn_oim_t)GetProcAddress(hm, "OpenIMsgOnIStg@44");
+    void *fake_stg_obj = &g_min_unk_vtbl;
+    void *imsg = NULL;
+    CHK(pOim(NULL, NULL, NULL, NULL, NULL, NULL, (void *)0x1234, NULL, 0, 0, &imsg) == (LONG)0x80070057, "OpenIMsgOnIStg bad stg");
+    CHK(pOim(NULL, NULL, NULL, NULL, NULL, NULL, &fake_stg_obj, test_msg_release_cb, 0x3344u, 0, &imsg) == S_OK && imsg != NULL, "OpenIMsgOnIStg");
+    if (imsg) {
+        void **mvt = *(void ***)imsg;
+        void *qi_msg = NULL;
+        CHK(((HRESULT (WINAPI *)(void *, const GUID *, void **))mvt[0])(imsg, &kIID_IMessage, &qi_msg) == S_OK && qi_msg == imsg, "IMessage QI");
+        if (qi_msg) ((ULONG (WINAPI *)(void *))mvt[2])(qi_msg);
+        ULONG att_num = 99; void *att = NULL;
+        CHK(((HRESULT (WINAPI *)(void *, const GUID *, ULONG, ULONG *, void **))mvt[16])(imsg, NULL, 0, &att_num, &att) == S_OK && att && att_num == 0, "IMessage::CreateAttach");
+        if (att) ((ULONG (WINAPI *)(void *))(*(void ***)att)[2])(att);
+        void *atbl = NULL;
+        CHK(((HRESULT (WINAPI *)(void *, ULONG, void **))mvt[14])(imsg, 0, &atbl) == S_OK && atbl, "IMessage::GetAttachmentTable");
+        if (atbl) {
+            ULONG acnt = 0;
+            CHK(((HRESULT (WINAPI *)(void *, ULONG, ULONG *))(*(void ***)atbl)[9])(atbl, 0, &acnt) == S_OK && acnt == 1, "IMessage attachment count=1");
+            ((ULONG (WINAPI *)(void *))(*(void ***)atbl)[2])(atbl);
+        }
+        CHK(((HRESULT (WINAPI *)(void *, ULONG))mvt[21])(imsg, 0) == S_OK, "IMessage::SetReadFlag");
+        ((ULONG (WINAPI *)(void *))mvt[2])(imsg);
+        CHK(g_msg_rel_hits == 1, "IMsgOnIStg lpfRelease invoked safely");
+    }
+
     void *dtbl = NULL;
     CHK(pBDT(NULL, NULL, NULL, NULL, NULL, 0, NULL, 0, &dtbl, NULL) == S_OK && dtbl != NULL, "BuildDisplayTable");
     if (dtbl) ((ULONG (WINAPI *)(void *))(*(void ***)dtbl)[2])(dtbl);
 
     void *sink = NULL;
+    CHK(pAdv((LONG (WINAPI *)(LPVOID, ULONG, void *))0x1234, NULL, &sink) == (HRESULT)0x80070057, "HrAllocAdviseSink bad cb");
     CHK(pAdv(test_advise_cb, (LPVOID)(uintptr_t)0x55AAu, &sink) == S_OK && sink != NULL, "HrAllocAdviseSink");
     if (sink) {
         void **svt = *(void ***)sink;
@@ -459,7 +585,22 @@ static HRESULT WINAPI mb_lock(MockBuf *b, UINT off, UINT sz, BYTE **pp, DWORD fl
     (void)sz; (void)fl; b->locks++; *pp = b->data + off; return S_OK;
 }
 static HRESULT WINAPI mb_unlock(MockBuf *b) { b->locks--; return S_OK; }
-static const struct MockBufVtbl g_mb_vtbl = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, mb_lock, mb_unlock };
+static HRESULT WINAPI mb_bad_lock(MockBuf *b, UINT off, UINT sz, BYTE **pp, DWORD fl) {
+    (void)off; (void)sz; (void)fl; b->locks++; *pp = (BYTE *)0x1234; return S_OK;
+}
+static HRESULT WINAPI mb_stub_hr(void) { return E_NOTIMPL; }
+static const struct MockBufVtbl g_mb_vtbl = {
+    (void *)test_stub_qi, (void *)test_stub_ar, (void *)test_stub_ar,
+    (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr,
+    (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr,
+    mb_lock, mb_unlock
+};
+static const struct MockBufVtbl g_mb_bad_vtbl = {
+    (void *)test_stub_qi, (void *)test_stub_ar, (void *)test_stub_ar,
+    (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr,
+    (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr, (void *)mb_stub_hr,
+    mb_bad_lock, mb_unlock
+};
 
 static void test_dx8vb_surface(void)
 {
@@ -574,6 +715,7 @@ static void test_dx8vb_surface(void)
     typedef DWORD (WINAPI *fn_make_t)(float, float, float, float);
     CHK(((fn_rgba_t)GetProcAddress(hd, "VB_D3DColorRGBA"))(0x11, 0x22, 0x33, 0x44) == 0x44112233u, "D3DColorRGBA");
     CHK(((fn_make_t)GetProcAddress(hd, "VB_D3DColorMake"))(1.0f, 0.0f, 0.0f, 1.0f) == 0xFFFF0000u, "D3DColorMake");
+    CHK(((fn_make_t)GetProcAddress(hd, "VB_D3DColorMake"))(NAN, 0.5f, 0.0f, 1.0f) == 0xFF008000u, "D3DColorMake NaN");
 
     /* DXCopyMemory, VB_NewBuffer / AddData / AddString / GetData / GetString, D3DVertexBuffer8SetData/GetData */
     typedef HRESULT (WINAPI *fn_cpy_t)(void *, const void *, LONG);
@@ -592,12 +734,23 @@ static void test_dx8vb_surface(void)
     CHK(((fn_nb_t)GetProcAddress(hd, "VB_NewBuffer"))(&sa, &off) == S_OK && sa != NULL && off == 0, "VB_NewBuffer");
     DWORD val_in = 0x12345678u, val_out = 0;
     CHK(((fn_adb_t)GetProcAddress(hd, "VB_AddDataToBuffer"))(&sa, &val_in, 4, &off) == S_OK && off == 4, "VB_AddDataToBuffer");
+    /* Finding 8: bad BSTR, >0x7FFFFFFF offset wrap, and failed GetString must not advance offset */
+    LONG bad_off = 0x7FFFFFFE;
+    CHK(((fn_adb_t)GetProcAddress(hd, "VB_AddDataToBuffer"))(&sa, &val_in, 4, &bad_off) == E_INVALIDARG && bad_off == 0x7FFFFFFE, "VB_AddDataToBuffer signed wrap");
+    LONG pre_off = off;
+    CHK(((fn_asb_t)GetProcAddress(hd, "VB_AddStringToBuffer"))(&sa, (BSTR)0x1234, &off) == E_POINTER && off == pre_off, "VB_AddStringToBuffer bad bstr");
     BSTR sin = SysAllocString(L"DX8VB!");
     BSTR sout = NULL;
     CHK(((fn_asb_t)GetProcAddress(hd, "VB_AddStringToBuffer"))(&sa, sin, &off) == S_OK && off == 4 + 4 + 12, "VB_AddStringToBuffer");
     LONG roff = 0;
     CHK(((fn_gdb_t)GetProcAddress(hd, "VB_GetDataFromBuffer"))(&sa, &val_out, 4, &roff) == S_OK && val_out == val_in, "VB_GetDataFromBuffer");
     CHK(((fn_gsb_t)GetProcAddress(hd, "VB_GetStringFromBuffer"))(&sa, &roff, &sout) == S_OK && sout && wcscmp(sout, L"DX8VB!") == 0, "VB_GetStringFromBuffer");
+    /* Truncated string read must fail and keep offset untouched */
+    LONG trunc_off = 4;
+    DWORD fake_len = 500;
+    CHK(((fn_adb_t)GetProcAddress(hd, "VB_AddDataToBuffer"))(&sa, &fake_len, 4, &trunc_off) == S_OK, "overwrite len");
+    LONG try_off = 4; BSTR sout2 = NULL;
+    CHK(((fn_gsb_t)GetProcAddress(hd, "VB_GetStringFromBuffer"))(&sa, &try_off, &sout2) == E_INVALIDARG && try_off == 4 && sout2 == NULL, "VB_GetStringFromBuffer truncated keeps offset");
     SysFreeString(sin); if (sout) SysFreeString(sout);
     if (sa) SafeArrayDestroy(sa);
 
@@ -606,6 +759,10 @@ static void test_dx8vb_surface(void)
     CHK(((fn_vb_t)GetProcAddress(hd, "D3DVertexBuffer8SetData"))(&mb, 8, 8, 0, vtx_in) == S_OK && mb.locks == 0, "D3DVertexBuffer8SetData");
     CHK(((fn_vb_t)GetProcAddress(hd, "D3DVertexBuffer8GetData"))(&mb, 8, 8, 0, vtx_out) == S_OK &&
         vtx_out[0] == vtx_in[0] && vtx_out[1] == vtx_in[1] && mb.locks == 0, "D3DVertexBuffer8GetData");
+    /* Finding 4: bad COM ptr + unwritable locked ptr still unlocks cleanly */
+    CHK(((fn_vb_t)GetProcAddress(hd, "D3DVertexBuffer8SetData"))((void *)0x1234, 0, 8, 0, vtx_in) == E_INVALIDARG, "D3DVertexBuffer8SetData bad COM");
+    MockBuf bad_mb = { &g_mb_bad_vtbl, {}, 0 };
+    CHK(((fn_vb_t)GetProcAddress(hd, "D3DVertexBuffer8SetData"))(&bad_mb, 0, 8, 0, vtx_in) == E_POINTER && bad_mb.locks == 0, "D3DVertexBuffer8SetData bad locked ptr unlocks");
 
     FreeLibrary(hd);
 }
