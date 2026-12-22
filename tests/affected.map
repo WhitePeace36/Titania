@@ -8329,3 +8329,6 @@ src/user32_rawinput.cpp        ^(test_p2_i386_core_burn_1440|rawinput)\b
 src/user32_geom.cpp            ^(test_p2_i386_core_burn_1440|winhier|user32sizes)\b
 src/user32_xlate.cpp           ^(test_p2_i386_core_burn_1440|winhier)\b
 tests/test_p2_i386_core_burn_1440.c ^test_p2_i386_core_burn_1440\b
+src/mapi32.cpp                 ^(p2_p4_tail_w3_1440|p4_other_460)\b
+src/dx8vb.cpp                  ^(p2_p4_tail_w3_1440|p4_com_classes_490)\b
+tests/test_p2_p4_tail_w3_1440.c ^p2_p4_tail_w3_1440\b
