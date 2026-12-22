@@ -567,7 +567,59 @@ static int run_dde_command(SEIW *e, HANDLE verb_root, const std::u16string &verb
         typedef DWORD (WINAPI *wfii_t)(HANDLE, DWORD);
         typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
         typedef void (WINAPI *sleep_t)(DWORD);
-        auto fn_wfii = (wfii_t)tt_builtin_lookup("user32", "WaitForInputIdle");
+        /* Dispatch WaitForInputIdle through shell32.dll's IAT slot when materialized so IAT hooks
+         * (e.g. shell32:shlexec DDE tests patching user32!WaitForInputIdle) are honored. */
+        auto resolve_wfii = [&]() -> wfii_t {
+            HMODULE hsh = k32<HMODULE (WINAPI *)(const char *)>("GetModuleHandleA")("shell32.dll");
+            const uint8_t *base = (const uint8_t *)hsh;
+            if (base && tt_mem_readable(base, 0x40)) {
+                uint16_t mz = 0; uint32_t lfanew = 0;
+                memcpy(&mz, base, 2); memcpy(&lfanew, base + 0x3C, 4);
+                if (mz == 0x5A4Du && lfanew >= 0x40u && lfanew <= 0x10000u && tt_mem_readable(base + lfanew, 0x98)) {
+                    uint32_t sig = 0; uint16_t magic = 0;
+                    memcpy(&sig, base + lfanew, 4); memcpy(&magic, base + lfanew + 0x18, 2);
+                    uint32_t dd_off = (magic == 0x20Bu) ? 0x88u : (magic == 0x10Bu ? 0x78u : 0u);
+                    if (sig == 0x00004550u && dd_off && tt_mem_readable(base + lfanew + dd_off, 16)) {
+                        uint32_t num_dirs = 0, imp_rva = 0;
+                        memcpy(&num_dirs, base + lfanew + dd_off - 4u, 4);
+                        memcpy(&imp_rva, base + lfanew + dd_off + 8u, 4);
+                        if (num_dirs > 1u && imp_rva) {
+                            for (uint32_t d = 0; d < 64u; ++d) {
+                                const uint8_t *dp = base + imp_rva + d * 20u;
+                                if (!tt_mem_readable(dp, 20)) break;
+                                uint32_t ilt_rva = 0, name_rva = 0, iat_rva = 0;
+                                memcpy(&ilt_rva, dp, 4); memcpy(&name_rva, dp + 12u, 4); memcpy(&iat_rva, dp + 16u, 4);
+                                if (!ilt_rva || !name_rva || !iat_rva) break;
+                                size_t nlen = 0;
+                                if (!tt_safe_cstrnlen((const char *)(base + name_rva), 64, &nlen)) continue;
+                                const char *dll = (const char *)(base + name_rva);
+                                if (strcasecmp(dll, "user32.dll") && strcasecmp(dll, "user32")) continue;
+                                constexpr uintptr_t ORD_BIT = (uintptr_t)1 << (sizeof(uintptr_t) * 8 - 1);
+                                for (uint32_t k = 0; k < 256u; ++k) {
+                                    const uint8_t *ip = base + ilt_rva + k * sizeof(uintptr_t);
+                                    const uint8_t *ap = base + iat_rva + k * sizeof(uintptr_t);
+                                    if (!tt_mem_readable(ip, sizeof(uintptr_t)) || !tt_mem_readable(ap, sizeof(uintptr_t))) break;
+                                    uintptr_t ilt = 0; memcpy(&ilt, ip, sizeof ilt);
+                                    if (!ilt) break;
+                                    if (ilt & ORD_BIT) continue;
+                                    size_t flen = 0;
+                                    const char *fn = (const char *)(base + ilt + 2u);
+                                    if (!tt_safe_cstrnlen(fn, 64, &flen)) continue;
+                                    if (!strcmp(fn, "WaitForInputIdle")) {
+                                        uintptr_t p = 0; memcpy(&p, ap, sizeof p);
+                                        if (p && p != ilt) return (wfii_t)p;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            return (wfii_t)tt_builtin_lookup("user32", "WaitForInputIdle");
+        };
+        auto fn_wfii = resolve_wfii();
         auto fn_wfso = k32<wfso_t>("WaitForSingleObject");
         auto fn_sleep = k32<sleep_t>("Sleep");
         if (fn_wfii) fn_wfii(hproc, 5000);

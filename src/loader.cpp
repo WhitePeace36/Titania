@@ -1246,7 +1246,7 @@ struct builtin_layout {
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
     uint32_t n_procs;   /* TT_IMAGE_PROCS thunks: the last slots before thunk_end */
     uint32_t raise_rva, nt_body_rva, body_rva, u32_kcb_rva, text_end;
-    uint32_t dir_rva, dir_end, unwind_rva, kb_imp_rva;
+    uint32_t dir_rva, dir_end, unwind_rva, kb_imp_rva, sh_imp_rva;
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
     uint32_t reloc_rva, reloc_span;
@@ -1477,6 +1477,12 @@ enum : uint32_t {
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
+    SH_IMP_RESERVE      = 128u,   /* shell32 .rdata tail reserved for user32.dll!WaitForInputIdle import dir + IAT */
+    SH_IMP_IAT_OFF      = 0x00u,  /* IMAGE_THUNK_DATA[2] (DIR_IAT) */
+    SH_IMP_ILT_OFF      = 0x10u,  /* IMAGE_THUNK_DATA[2] (OriginalFirstThunk) */
+    SH_IMP_DESC_OFF     = 0x20u,  /* IMAGE_IMPORT_DESCRIPTOR[2] (DIR_IMPORT) */
+    SH_IMP_DLL_OFF      = 0x48u,  /* "user32.dll\0" */
+    SH_IMP_BYNAME_OFF   = 0x54u,  /* IMAGE_IMPORT_BY_NAME: hint(2) + "WaitForInputIdle\0" */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1512,6 +1518,31 @@ void **tt_u32_kcb_table = nullptr;
  * The call is Windows' kernelbase import call, "FF 15 rel32" (call [rip + iat_slot]) directly through kernelbase.dll's
  * real read-only .rdata IMAGE_DIRECTORY_ENTRY_IAT (resolved to ntdll.dll's exports before mprotect(PROT_READ)), backed
  * by a real IMAGE_DIRECTORY_ENTRY_IMPORT descriptor for ntdll.dll. */
+static_assert(2u * sizeof(uintptr_t) <= SH_IMP_ILT_OFF, "shell32 IAT fits before ILT");
+static_assert(SH_IMP_ILT_OFF + 2u * sizeof(uintptr_t) <= SH_IMP_DESC_OFF, "shell32 ILT fits before desc");
+static_assert(SH_IMP_DESC_OFF + 2u * sizeof(IMAGE_IMPORT_DESCRIPTOR) <= SH_IMP_DLL_OFF, "shell32 desc fits before dll");
+static_assert(SH_IMP_DLL_OFF + sizeof("user32.dll") <= SH_IMP_BYNAME_OFF, "shell32 dll fits before byname");
+static_assert(SH_IMP_BYNAME_OFF + 2u + sizeof("WaitForInputIdle") <= SH_IMP_RESERVE, "shell32 byname fits SH_IMP_RESERVE");
+/* shell32.dll synthetic IMAGE_DIRECTORY_ENTRY_IMPORT + DIR_IAT for user32.dll!WaitForInputIdle so
+ * programs/tests that IAT-hook shell32!WaitForInputIdle (e.g. shell32:shlexec DDE tests) find and patch it. */
+static void sh_import_dir_fill(uint8_t *buf, uint32_t base_rva, bool resolve_iat)
+{
+    memset(buf, 0, SH_IMP_RESERVE);
+    static constexpr char dll_name[] = "user32.dll";
+    static constexpr char fn_name[] = "WaitForInputIdle";
+    memcpy(buf + SH_IMP_DLL_OFF, dll_name, sizeof dll_name);
+    memcpy(buf + SH_IMP_BYNAME_OFF + 2u, fn_name, sizeof fn_name);
+    uintptr_t ilt = (uintptr_t)(base_rva + SH_IMP_BYNAME_OFF);
+    uintptr_t iat = resolve_iat ? (uintptr_t)tt_builtin_lookup("user32", fn_name) : ilt;
+    if (resolve_iat && !iat) iat = ilt;
+    memcpy(buf + SH_IMP_ILT_OFF, &ilt, sizeof ilt);
+    memcpy(buf + SH_IMP_IAT_OFF, &iat, sizeof iat);
+    IMAGE_IMPORT_DESCRIPTOR desc = {};
+    desc.OriginalFirstThunk = base_rva + SH_IMP_ILT_OFF;
+    desc.Name = base_rva + SH_IMP_DLL_OFF;
+    desc.FirstThunk = base_rva + SH_IMP_IAT_OFF;
+    memcpy(buf + SH_IMP_DESC_OFF, &desc, sizeof desc);
+}
 #ifdef __x86_64__
 static constexpr const char *kb_nt_imports[] = {
     "NtCancelIoFile",
@@ -2265,7 +2296,8 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     for_each_ord_forwarder(lname, [&](WORD, const char *fwd) { strings += strlen(fwd) + 1; });
     munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
-    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + EMPTY_IMP_RESERVE;
+    const size_t imp_res = !strcmp(lname, "shell32") ? SH_IMP_RESERVE : EMPTY_IMP_RESERVE;
+    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + imp_res;
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
 #ifdef __x86_64__
     /* Reserve 2 extra 32-byte slots at thunk_end: shared in-image dispatcher (-64) and DllMain stub (-32). */
@@ -2363,12 +2395,13 @@ static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t cal
 #endif
 static inline uint32_t rdata_empty_imp_rva(const builtin_layout &L)
 {
-    return (L.dir && !L.nt_body && !L.kb_imp_rva)
+    return (L.dir && !L.nt_body && !L.kb_imp_rva && !L.sh_imp_rva)
          ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - EMPTY_IMP_RESERVE) : 0u;
 }
 static inline uint32_t rdata_export_end(const builtin_layout &L)
 {
     if (L.kb_imp_rva) return L.kb_imp_rva;
+    if (L.sh_imp_rva) return L.sh_imp_rva;
     if (uint32_t imp = rdata_empty_imp_rva(L)) return imp;
     return TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end;
 }
@@ -2813,6 +2846,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
+        if (L.sh_imp_rva) {
+            if (dir) sh_import_dir_fill(dir + (L.sh_imp_rva - at), L.sh_imp_rva, !sentinel_table);
+            if (disk_sum) {
+                uint8_t sbuf[SH_IMP_RESERVE];
+                sh_import_dir_fill(sbuf, L.sh_imp_rva, false);
+                pe_sum_at(sum, L.sh_imp_rva, sbuf, sizeof sbuf);
+            }
+        }
 #ifdef __x86_64__
         /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (176 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
@@ -3278,6 +3319,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.dir_end = L.dir_rva + dir_span;
     L.unwind_rva = TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : 0u;
     L.kb_imp_rva = (TT_64 && L.raise) ? (L.dir_end - 0x2000u) : 0u;
+    L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - SH_IMP_RESERVE) : 0u;
     L.size = L.dir_end;
     if (pdata_span) {
         L.pdata_rva = (uint32_t)L.size;
@@ -3779,6 +3821,12 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         nt->OptionalHeader.DataDirectory[DIR_IAT].Size = (KB_NT_SLOTS + 1u) * 8u;
     }
 #endif
+    if (L.sh_imp_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = L.sh_imp_rva + SH_IMP_DESC_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IMPORT].Size = 2u * (uint32_t)sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        nt->OptionalHeader.DataDirectory[DIR_IAT].VirtualAddress = L.sh_imp_rva + SH_IMP_IAT_OFF;
+        nt->OptionalHeader.DataDirectory[DIR_IAT].Size = 2u * (uint32_t)sizeof(uintptr_t);
+    }
     if (uint32_t empty_imp = rdata_empty_imp_rva(L)) {
         /* 20-byte zero terminator inside .rdata so ImageRvaToSection / ImageDirectoryEntryToDataEx resolve .rdata. */
         nt->OptionalHeader.DataDirectory[DIR_IMPORT].VirtualAddress = empty_imp;

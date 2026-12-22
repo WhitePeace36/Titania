@@ -296,6 +296,7 @@ static int tt_msinfo32_main(void)
     auto gmh = (HMODULE (WINAPI *)(const WCHAR *))tt_builtin_lookup("kernel32", "GetModuleHandleW");
     HMODULE u32 = llw ? llw((const WCHAR *)u"user32.dll") : nullptr;
     if (!u32 || !gpa) return 0;
+    llw((const WCHAR *)u"shell32.dll"); /* real msinfo32.exe imports shell32.dll (kernel32:toolhelp) */
     auto rcw = (WORD (WINAPI *)(const void *))gpa(u32, "RegisterClassW");
     auto cw = (HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HMODULE, void *))gpa(u32, "CreateWindowExW");
     auto gm = (int (WINAPI *)(void *, HWND, UINT, UINT))gpa(u32, "GetMessageW");

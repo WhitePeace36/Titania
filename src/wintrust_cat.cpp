@@ -2775,8 +2775,14 @@ static WINAPI HANDLE tt_CryptCATOpen(WCHAR *pwszFileName, DWORD fdwOpenFlags, UL
     }
     s->version = dwPublicVersion ? dwPublicVersion : 0x100;
     s->encoding = dwEncodingType ? dwEncodingType : 0x10001;
+    /* Minimum PKCS#7 ContentInfo header (SEQUENCE + OID 1.2.840.113549.1.7.2) is 13 bytes;
+     * Win11 26100 CryptCATOpen(CRYPTCAT_OPEN_EXISTING) accepts shorter files (e.g. 9-byte
+     * "test text" in wintrust:crypt) as an empty store, while rejecting >= 13-byte non-catalogs
+     * with ERROR_INVALID_DATA (sweep96 / wintrust_cryptnet). */
+    constexpr size_t MIN_PKCS7_HEADER = 13;
     if (!(mode & 1 /* CRYPTCAT_OPEN_CREATENEW */) && !existing.empty()) {
-        if (!load_catalog_into_store(s, existing) && mode == 4 /* CRYPTCAT_OPEN_EXISTING */) {
+        if (!load_catalog_into_store(s, existing) &&
+            mode == 4 /* CRYPTCAT_OPEN_EXISTING */ && existing.size() >= MIN_PKCS7_HEADER) {
             delete s;
             tt_set_last_error(ERROR_INVALID_DATA_);
             return (HANDLE)(intptr_t)-1;

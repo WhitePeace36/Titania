@@ -458,32 +458,36 @@ static void test_shell_and_userenv_profiles(void)
     CHECK(!pCEB(&bad_env, (HANDLE)(uintptr_t)0xdeadbeef, FALSE) && GetLastError() == ERROR_INVALID_HANDLE,
           "CEB(bad tok) err=%lu", (unsigned long)GetLastError());
 
-    /* Service-account tokens via LogonUserA (exercises S-1-5-18/19/20 once NT AUTHORITY service logon is available). */
+    /* Service-account tokens via LogonUserA (exercises S-1-5-18/19/20 via NT AUTHORITY service logon). */
     static const struct {
         const char *user;
         const WCHAR *prof;
+        const char *prof_a;
         const WCHAR *appdata;
         const WCHAR *local_appdata;
     } svc_accts[] = {
         { "System",
           L"C:\\WINDOWS\\system32\\config\\systemprofile",
+          "C:\\WINDOWS\\system32\\config\\systemprofile",
           L"C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Roaming",
           L"C:\\WINDOWS\\system32\\config\\systemprofile\\AppData\\Local" },
         { "LocalService",
           L"C:\\WINDOWS\\ServiceProfiles\\LocalService",
+          "C:\\WINDOWS\\ServiceProfiles\\LocalService",
           L"C:\\WINDOWS\\ServiceProfiles\\LocalService\\AppData\\Roaming",
           L"C:\\WINDOWS\\ServiceProfiles\\LocalService\\AppData\\Local" },
         { "NetworkService",
           L"C:\\WINDOWS\\ServiceProfiles\\NetworkService",
+          "C:\\WINDOWS\\ServiceProfiles\\NetworkService",
           L"C:\\WINDOWS\\ServiceProfiles\\NetworkService\\AppData\\Roaming",
           L"C:\\WINDOWS\\ServiceProfiles\\NetworkService\\AppData\\Local" },
     };
     for (size_t i = 0; i < sizeof(svc_accts) / sizeof(svc_accts[0]); i++) {
         HANDLE stok = NULL;
-        if (!LogonUserA(svc_accts[i].user, "NT AUTHORITY", NULL,
-                        LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &stok)) {
-            continue;
-        }
+        CHECK(LogonUserA(svc_accts[i].user, "NT AUTHORITY", NULL,
+                         LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, &stok) && stok != NULL,
+              "%s LogonUserA err=%lu", svc_accts[i].user, (unsigned long)GetLastError());
+        if (!stok) continue;
         for (int inh = 0; inh <= 1; inh++) {
             LPVOID env = NULL;
             CHECK(pCEB(&env, stok, inh ? TRUE : FALSE) && env != NULL,
@@ -502,7 +506,9 @@ static void test_shell_and_userenv_profiles(void)
         CHECK(pGUPW(stok, wbuf, &n) && !_wcsicmp(wbuf, svc_accts[i].prof),
               "%s GetUserProfileDirectoryW got=%ls", svc_accts[i].user, wbuf);
         n = MAX_PATH;
-        CHECK(pGUPA(stok, abuf, &n), "%s GetUserProfileDirectoryA", svc_accts[i].user);
+        abuf[0] = '\0';
+        CHECK(pGUPA(stok, abuf, &n) && !_stricmp(abuf, svc_accts[i].prof_a),
+              "%s GetUserProfileDirectoryA got=%s", svc_accts[i].user, abuf);
 
         CHECK(ImpersonateLoggedOnUser(stok), "%s ImpersonateLoggedOnUser", svc_accts[i].user);
         hr = pSHW(NULL, CSIDL_PROFILE | CSIDL_FLAG_DONT_VERIFY, NULL, 0, wbuf);

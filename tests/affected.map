@@ -7999,3 +7999,8 @@ tests/test_wave_ap_wow64_dbg_1439.c ^wave_ap_wow64_dbg_1439\b
 src/treeview.cpp                 ^wave_au_ui_tail_1439\b
 src/stdctrls.cpp                 ^wave_au_ui_tail_1439\b
 tests/test_wave_au_ui_tail_1439.c ^wave_au_ui_tail_1439\b
+src/loader.cpp                 ^wave_av_shell_trust_1439\b
+src/shell_ext.cpp              ^wave_av_shell_trust_1439\b
+src/wintrust_cat.cpp           ^wave_av_shell_trust_1439\b
+src/builtin_programs.cpp       ^wave_av_shell_trust_1439\b
+tests/test_wave_av_shell_trust_1439.c ^wave_av_shell_trust_1439\b
