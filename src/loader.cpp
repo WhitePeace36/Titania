@@ -627,7 +627,7 @@ bool tt_pe_code_addr(uintptr_t addr)
 }
 /* The base of the module found, read inside a single ModListRead no-suspend section (the module may be freed by
  * FreeLibrary once the section ends). */
-void *tt_loader::module_base_by_name(const char *name, bool *redirected)
+void *tt_loader::module_base_by_name(const char *name, bool *redirected, bool sys_only)
 {
     if ((!strcasecmp(name, "comctl32") || !strcasecmp(name, "comctl32.dll")) && comctl32_v6_active()) {
         tt::ModListRead rd;
@@ -655,6 +655,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected)
             if (!tt::module_lname_eq(m->name, name, wl)) continue;
             if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { saw_redir = true; continue; }
             if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+            if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
             if (!module_dying(m)) { live = m->base; break; }
             if (!dying) dying = m->base;
         }
@@ -669,6 +670,7 @@ void *tt_loader::module_base_by_name(const char *name, bool *redirected)
         if (!tt::module_lname_eq(m->name, name, wl)) continue;
         if (tt_module_ldr_flags(m) & LDRP_REDIRECTED) { if (redirected) *redirected = true; continue; }   /* as find_live_module_by_name_locked */
         if (m->builtin && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+        if (sys_only && !m->builtin && !(m->unix_path && in_system_dir(m->unix_path))) continue;
         if (!module_dying(m)) return m->base;
         if (!dying) dying = m->base;
     }
@@ -5699,6 +5701,7 @@ static void scan_closure(tt_module *exe, std::vector<std::pair<std::string, int>
         DllOverride ovr = dll_override_mode(lname);
         if (is_builtin_only(lname) && !is_proxy_eligible_builtin(lname) &&
             (is_known_dll(lname) || (ovr != OVR_NATIVE_BUILTIN && ovr != OVR_NATIVE_ONLY))) continue;
+        if (is_known_dll(lname) && ovr == OVR_NONE && builtin_group(lname)) continue;
         if (ovr == OVR_DISABLED) continue;
         if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname)) continue;
         if (tt::with_module_by_name(name.c_str(), [](tt_module *m) { return m != nullptr; })) continue;   /* loaded already: the load takes that module, no search */
@@ -5832,8 +5835,9 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     const bool no_resolve = load_flags & 1, require_signed = load_flags & 0x80;
     load_flags &= ~0x81u;
     /* Windows 10/11 API-Set redirection: api-ms-win-* / ext-ms-win-* resolve directly to their real
-     * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) so callers and
-     * manual PE EAT walkers receive a real populated PE module (and app-local native ucrtbase.dll wins). */
+     * host DLL (e.g. ucrtbase.dll, kernelbase.dll, combase.dll, sechost.dll, user32.dll) from system32/builtin
+     * so callers and manual PE EAT walkers receive a real populated PE module. */
+    bool from_apiset = false;
     char apiset_lname[128];
     base_name_lower(name, apiset_lname, sizeof apiset_lname, true);
     if (is_apiset_name(apiset_lname)) {
@@ -5844,6 +5848,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             return NULL;
         }
         name = host_dll;
+        from_apiset = true;
     }
     pthread_mutex_lock(&tt_loader_lock);
     bool by_path = strchr(name, '\\') || strchr(name, '/');   /* by path: matched by the file below */
@@ -5880,7 +5885,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     if ((ovr == OVR_BUILTIN_ONLY || ovr == OVR_BUILTIN_NATIVE) && builtin_group(lname) && !ags) only_builtin = true;
 
     char sxs_path[4096] = "";
-    bool sxs_redirect = !by_path && !only_builtin && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
+    bool sxs_redirect = !by_path && !only_builtin && !from_apiset && tt_sxs_find_dll(sxs_importer, name, sxs_path, sizeof sxs_path);
     bool comctl32_v6 = !strcmp(lname, "comctl32") &&
                        ((!by_path && comctl32_v6_active()) || (by_path && strcasestr(name, "winsxs") != nullptr));
     tt_module *m = NULL;
@@ -5889,11 +5894,13 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     } else if (sxs_redirect) {
         if (char *rp = realpath(sxs_path, NULL)) { m = module_by_file(rp); free(rp); }
     } else if (!by_path) {
-        m = find_live_module_by_name_locked(name);
+        m = find_live_module_by_name_locked(name, from_apiset);
     }
     if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
     m = NULL;
     if (sxs_redirect) { name = sxs_path; by_path = true; }
+    /* API-set redirects and bare KnownDLLs (e.g. ucrtbase.dll, clbcatq.dll) resolve from system32/builtin only. */
+    bool sys_only_disk = from_apiset || (known && !by_path && ovr == OVR_NONE);
 
     char path[4096] = "";
     bool have_file = false, new_builtin = false;
@@ -5931,11 +5938,15 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             }
         }
         if (!have_file) {   /* the scan's result where it searched this already (review 120 M3) */
-            int c = by_path ? -1 : scan_cached(name, path, sizeof path);
             char bn[128]; base_name_lower(name, bn, sizeof bn, false);
-            /* a system-directory path without a file there: what Titania has in its place (DXVK for d3d9, else
-             * the builtin), never the program's own copy of that name */
-            have_file = c < 0 ? (sys_path ? search_dll(bn, path, sizeof path, true) : find_dll(name, path, sizeof path)) : c == 1;
+            if (sys_only_disk) {
+                have_file = allow_sys_builtin && search_dll(bn, path, sizeof path, true);
+            } else {
+                int c = by_path ? -1 : scan_cached(name, path, sizeof path);
+                /* a system-directory path without a file there: what Titania has in its place (DXVK for d3d9, else
+                 * the builtin), never the program's own copy of that name */
+                have_file = c < 0 ? (sys_path ? search_dll(bn, path, sizeof path, true) : find_dll(name, path, sizeof path)) : c == 1;
+            }
         }
         /* the stub file of a builtin (system32\mscoree.dll, src/builtin_programs.cpp) is not a native DLL;
          * default proxy-eligible builtins only load native proxies placed outside system32/SysWOW64. */
@@ -5964,17 +5975,26 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                 bool installed = scan_install(missing, false);
                 /* the lock was free: another thread may have loaded it meanwhile, also when nothing was installed (a
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
-                if (!by_path) m = find_live_module_by_name_locked(name);
+                if (!by_path) m = find_live_module_by_name_locked(name, from_apiset);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
                 if (m && !module_dying(m)) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock); return m; }
                 m = NULL;
-                if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
+                if (installed && !have_file) {
+                    char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+                    have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
+                                               : find_dll(name, path, sizeof path)) &&
+                                !(in_system_dir(path) && tt_builtin_stub_file(path));
+                }
             }
         }
         /* not found: the runtime that has it installs in the background (a nested load must not wait under the loader
          * lock), or an install this process did not wait for put it on the Path (1: search again) */
-        if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports))
-            have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
+        if (!have_file && !by_path && !has_builtin && !tt_list_imports && tt_redist_dll_missing(lname, loading_exe_imports)) {
+            char bn[128]; base_name_lower(name, bn, sizeof bn, false);
+            have_file = (sys_only_disk ? (allow_sys_builtin && search_dll(bn, path, sizeof path, true))
+                                       : find_dll(name, path, sizeof path)) &&
+                        !(in_system_dir(path) && tt_builtin_stub_file(path));
+        }
     }
     /* AMD GPU Services: games ship AMD's amd_ags DLL, which needs AMD's Windows driver; the builtin replaces it
      * (TITANIA_DLLOVERRIDES=amd_ags_x64=n keeps it), as Proton does. The game's file stays the module's name and
@@ -6266,20 +6286,23 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
 {
     if (depth >= 32) { tt_fwd_loop_err = true; return NULL; }
     tt_module *const owner = depth && fwd_owner ? fwd_owner : m;
+    const char *orig_dll = dll;
+    bool from_apiset = false;
     char apiset_lname[128];
     base_name_lower(dll, apiset_lname, sizeof apiset_lname, true);
     if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) return NULL;
         dll = host_dll;
+        from_apiset = true;
     }
     tt_module *t;
     {
         tt::ScopedLock l(tt_loader_lock);
-        t = find_live_module_by_name_locked(dll);
+        t = find_live_module_by_name_locked(dll, from_apiset);
         bool have = t == m || t == owner;
         for (int i = 0; t && !have && i < owner->nfwd_deps; i++) have = owner->fwd_deps[i] == t;
-        if (!have && (t = tt_load_library(dll, NULL))) {
+        if (!have && (t = tt_load_library(from_apiset ? orig_dll : dll, NULL))) {
             bool dup = (t == m || t == owner);
             for (int i = 0; !dup && i < owner->nfwd_deps; i++) dup = owner->fwd_deps[i] == t;
             if (dup) {
@@ -8050,11 +8073,6 @@ const char *tt_loader::import_dll_name(tt_module *m, const char *dll)
 {
     bool steam64 = steam_redirected(m);
     if (steam64 && (!strcasecmp(dll, "tier0_s64.dll") || !strcasecmp(dll, "vstdlib_s64.dll"))) return "ntdll.dll";
-    char lname[128];
-    base_name_lower(dll, lname, sizeof lname, true);
-    if (is_apiset_name(lname)) {
-        if (const char *host_dll = apiset_resolve_host_dll(lname)) return host_dll;
-    }
     return dll;
 }
 /* The import descriptors (up to the first without a name or IAT, as Windows), their DLL names, lookup

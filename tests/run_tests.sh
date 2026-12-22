@@ -3534,6 +3534,7 @@ run "test_p7p_packaging_prefix_1440 (Phase 7.4: --clone-prefix CoW/fallback, --k
   echo "TEST_P7P_PACKAGING_PREFIX_1440 OK"
 '
 run "test_p7f_san_fixes_1440 (Phase 7.2 Sanitizer Sweep: SWAR strlen/strnlen ASan/TSan & cross-thread user32 paint-flag TSan race regression)" "TEST_P7F_SAN_FIXES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p7f_san_fixes_1440.exe
+run "test_apiset_local_ucrt_1440 (FragPunk API-set/KnownDLL system32 resolution vs app-local ucrtbase/psapi & dual-loaded GetModuleHandle)" "TEST_APISET_LOCAL_UCRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_apiset_local_ucrt_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

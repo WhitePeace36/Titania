@@ -928,15 +928,8 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
             }
         }
     }
-    if (!h) h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected));
-    if (h && from_apiset) {
-        /* Win11: API-set redirects only match a host DLL loaded from system32 (or builtin), not a local copy. */
-        bool sys_ok = tt::with_module_by_addr(h, [](tt_module *m) {
-            return m && (m->builtin || (m->unix_path && in_system_dir(m->unix_path)));
-        });
-        if (!sys_ok) h = NULL;
-    }
-    if (!h && redirected) {
+    if (!h) h = (HMODULE)(by_path ? module_base_by_path(name) : module_base_by_name(lname, &redirected, from_apiset));
+    if (!h && redirected && !from_apiset) {
         char bname[64];
         base_name_lower(name, bname, sizeof bname, false);
         h = (HMODULE)sxs_module_base(bname);

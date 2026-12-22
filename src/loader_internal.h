@@ -114,9 +114,10 @@ enum {
     LdrModulesInitError = -4,
     LdrModulesUnloading = -1,
 };
+namespace tt_loader { bool in_system_dir(const char *unix_path); }
 /* a DLL an activation context redirected is not that name outside the context (Windows: LoadLibrary of the bare name
  * there is ERROR_MOD_NOT_FOUND, not the redirected module); a load under the context finds it by its file */
-static inline tt_module *find_live_module_by_name_locked(const char *name)
+static inline tt_module *find_live_module_by_name_locked(const char *name, bool sys_only = false)
 {
     char want[64];
     tt::module_lname_normalize(name, want, sizeof want);
@@ -124,6 +125,7 @@ static inline tt_module *find_live_module_by_name_locked(const char *name)
     TT_FOR_EACH_MODULE(m) {
         if (module_dying(m) || (tt_module_ldr_flags(m) & LDRP_REDIRECTED)) continue;
         if (m->builtin && !m->pinned && __atomic_load_n(&m->refcount, __ATOMIC_RELAXED) <= 0) continue;
+        if (sys_only && !m->builtin && !(m->unix_path && tt_loader::in_system_dir(m->unix_path))) continue;
         if (strncmp(m->name, want, wl)) continue;
         if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
     }
@@ -177,7 +179,7 @@ extern __thread NTSTATUS image_status;   /* map_pe's NtCreateSection status when
 bool pe_image_ok(const uint8_t *file, size_t fsize);
 void modlist_synchronize(void);
 void *module_base_by_addr(const void *addr);
-void *module_base_by_name(const char *name, bool *redirected);   /* *redirected: a match was skipped as LDRP_REDIRECTED */
+void *module_base_by_name(const char *name, bool *redirected, bool sys_only = false);   /* *redirected: a match was skipped as LDRP_REDIRECTED */
 tt_module *module_by_file(const char *real);
 void module_unlink(tt_module *m);
 void notify_dll(tt_module *m, ULONG reason);

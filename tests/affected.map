@@ -8593,3 +8593,7 @@ src/controls.cpp               ^test_p7f_san_fixes_1440\b
 src/nonclient.cpp              ^test_p7f_san_fixes_1440\b
 src/scrollbar.cpp              ^test_p7f_san_fixes_1440\b
 tests/test_p7f_san_fixes_1440.c ^test_p7f_san_fixes_1440\b
+src/loader.cpp                 ^test_apiset_local_ucrt_1440\b
+src/loader_api.cpp             ^test_apiset_local_ucrt_1440\b
+src/loader_internal.h          ^test_apiset_local_ucrt_1440\b
+tests/test_apiset_local_ucrt_1440.c ^test_apiset_local_ucrt_1440\b
