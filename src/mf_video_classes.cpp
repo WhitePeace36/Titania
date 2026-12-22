@@ -707,13 +707,13 @@ class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
 
     bool ensure_encoder_locked(int w, int h, int fps_n, int fps_d, int bitrate)
     {
-        if (enc_ && enc_w_ == w && enc_h_ == h) return true;
-        close_encoder_locked();
-        if (!tt_av_load()) return false;
         if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { w = 320; h = 240; }
         w &= ~1; h &= ~1;
         if (w < 16) w = 16;
         if (h < 16) h = 16;
+        if (enc_ && enc_w_ == w && enc_h_ == h) return true;
+        close_encoder_locked();
+        if (!tt_av_load()) return false;
         if (fps_n <= 0 || fps_d <= 0) { fps_n = 30; fps_d = 1; }
         if (bitrate <= 0) bitrate = 1000000;
 
@@ -1277,17 +1277,25 @@ public:
             }
             IMFMediaBuffer_ *ib = nullptr;
             if (w > 0 && h > 0 && in_sample->ConvertToContiguousBuffer(&ib) >= 0 && ib) {
+                std::vector<BYTE> in_copy;
                 BYTE *sp = nullptr; DWORD slen = 0;
-                if (ib->Lock(&sp, nullptr, &slen) >= 0 && sp) {
+                HRESULT lhr;
+                { tt::AppCall app; lhr = ib->Lock(&sp, nullptr, &slen); }
+                if (lhr >= 0 && sp) {
+                    if (slen > 0 && slen <= 64u * 1024u * 1024u && tt_mem_readable(sp, slen)) {
+                        in_copy.assign(sp, sp + slen);
+                    }
+                    { tt::AppCall app; ib->Unlock(); }
+                }
+                { tt::AppCall app; ib->Release(); }
+                if (!in_copy.empty()) {
                     tt::ScopedLock l(lock_);
-                    if (encode_sample_locked(sp, slen, in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
+                    if (encode_sample_locked(in_copy.data(), (DWORD)in_copy.size(), in_sub, w, h, fps_n, fps_d, (int)br, out_ts, out_dur) && !encoded_q_.empty()) {
                         payload = std::move(encoded_q_.front());
                         encoded_q_.erase(encoded_q_.begin());
                         encoded_ts_.erase(encoded_ts_.begin());
                     }
-                    ib->Unlock();
                 }
-                ib->Release();
             }
 #endif
             if (in_box) in_box->unpin();
@@ -1300,6 +1308,13 @@ public:
             DWORD max_len = 0;
             HRESULT bhr = caller_buf->GetMaxLength(&max_len);
             if (bhr < 0 || max_len < payload.size()) {
+#ifdef TT_HAVE_FFMPEG
+                if (bhr >= 0 && max_len < payload.size()) {
+                    tt::ScopedLock l(lock_);
+                    encoded_q_.insert(encoded_q_.begin(), std::move(payload));
+                    encoded_ts_.insert(encoded_ts_.begin(), { (int64_t)out_ts, (int64_t)out_dur });
+                }
+#endif
                 caller_buf->Release();
                 return bhr < 0 ? bhr : MF_E_BUFFERTOOSMALL;
             }

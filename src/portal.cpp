@@ -815,7 +815,7 @@ static bool portal_wait_response(DBusConnection *c, const std::string &req_path,
                 const char *arg = nullptr;
                 if (dbus.iter_init(m, &ri) && (dbus.iter_get_arg_type(&ri) == 'o' || dbus.iter_get_arg_type(&ri) == T_STRING))
                     dbus.iter_get_basic(&ri, &arg);
-                if (arg && arg[0] && path != arg) {
+                if (arg && valid_dbus_object_path(arg) && path != arg) {
                     path = arg;
                     DBusError_ e; dbus.error_init(&e);
                     std::string match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
@@ -1024,6 +1024,11 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         }
         dbus.message_unref(sig);
     }
+    if (got_node == 0) {
+        gs_close_session(c, spath);
+        dbus.connection_close(c); dbus.connection_unref(c);
+        return TT_PORTAL_UNAVAILABLE;
+    }
 
     /* 4. OpenPipeWireRemote -> unix fd */
     int fd_out = -1;
@@ -1051,7 +1056,8 @@ int tt_portal_screencast_start(int *pw_fd, uint32_t *node_id, int *width, int *h
         dbus.connection_close(c); dbus.connection_unref(c);
         return TT_PORTAL_UNAVAILABLE;
     }
-    fcntl(fd_out, F_SETFD, fcntl(fd_out, F_GETFD) | FD_CLOEXEC);
+    int fd_flags = fcntl(fd_out, F_GETFD);
+    if (fd_flags >= 0) fcntl(fd_out, F_SETFD, fd_flags | FD_CLOEXEC);
     dbus.connection_close(c);
     dbus.connection_unref(c);
     if (pw_fd) *pw_fd = fd_out; else close(fd_out);

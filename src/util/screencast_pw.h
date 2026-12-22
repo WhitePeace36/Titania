@@ -16,6 +16,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#include "titania.h"
 #include <pipewire/pipewire.h>
 #include <spa/param/video/format-utils.h>
 
@@ -133,10 +134,12 @@ class PwStream {
             format = self->fmt_.format;
             pthread_mutex_unlock(&self->frame_lock_);
             if (w > 0 && h > 0 && w <= 7680 && h <= 4320) {
-                uint32_t stride = sb->datas[0].chunk->stride > 0 ? (uint32_t)sb->datas[0].chunk->stride : w * 4u;
-                const uint8_t *src = (const uint8_t *)sb->datas[0].data + sb->datas[0].chunk->offset;
+                uint32_t maxsz = sb->datas[0].maxsize;
+                uint32_t off = sb->datas[0].chunk->offset;
                 uint32_t avail = sb->datas[0].chunk->size;
-                if (stride >= w * 4u && (uint64_t)stride * h <= avail) {
+                uint32_t stride = sb->datas[0].chunk->stride > 0 ? (uint32_t)sb->datas[0].chunk->stride : w * 4u;
+                if (off <= maxsz && avail <= maxsz - off && stride >= w * 4u && (uint64_t)stride * h <= avail) {
+                    const uint8_t *src = (const uint8_t *)sb->datas[0].data + off;
                     timespec ts = {};
                     clock_gettime(CLOCK_MONOTONIC, &ts);
                     uint64_t t100 = (uint64_t)ts.tv_sec * 10000000ull + (uint64_t)ts.tv_nsec / 100ull;
@@ -179,27 +182,31 @@ public:
     PwStream(const PwStream &) = delete;
     PwStream &operator=(const PwStream &) = delete;
 
-    /* Takes ownership of pw_fd on success; caller closes pw_fd if start() returns false. */
+    /* Always takes ownership of pw_fd (closes it on error before PipeWire adopts it;
+     * pw_context_connect_fd unconditionally owns and closes pw_fd on both success and error). */
     bool start(int pw_fd, uint32_t node_id, FrameReadyCb cb, void *cb_ctx)
     {
         stop();
-        if (pw_fd < 0 || pw_env_headless()) return false;
+        if (pw_fd < 0) return false;
+        if (pw_env_headless()) { ::close(pw_fd); return false; }
         pw_ = pw_load();
-        if (!pw_) return false;
+        if (!pw_) { ::close(pw_fd); return false; }
         cb_ = cb;
         cb_ctx_ = cb_ctx;
 
         loop_ = pw_->pw_thread_loop_new("titania-screencast", nullptr);
-        if (!loop_) return false;
+        if (!loop_) { ::close(pw_fd); return false; }
         ctx_ = pw_->pw_context_new(pw_->pw_thread_loop_get_loop(loop_), nullptr, 0);
-        if (!ctx_) { stop(); return false; }
+        if (!ctx_) { ::close(pw_fd); stop(); return false; }
 
-        if (pw_->pw_thread_loop_start(loop_) < 0) { stop(); return false; }
+        if (pw_->pw_thread_loop_start(loop_) < 0) { ::close(pw_fd); stop(); return false; }
+        tt_nosuspend_enter();
         pw_->pw_thread_loop_lock(loop_);
 
         core_ = pw_->pw_context_connect_fd(ctx_, pw_fd, nullptr, 0);
         if (!core_) {
             pw_->pw_thread_loop_unlock(loop_);
+            tt_nosuspend_leave();
             stop();
             return false;
         }
@@ -211,6 +218,7 @@ public:
         stream_ = pw_->pw_stream_new(core_, "Titania ScreenCast", props);
         if (!stream_) {
             pw_->pw_thread_loop_unlock(loop_);
+            tt_nosuspend_leave();
             stop();
             return false;
         }
@@ -237,7 +245,8 @@ public:
             &b, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
             SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
             SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
-            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(4,
+            SPA_FORMAT_VIDEO_format, SPA_POD_CHOICE_ENUM_Id(5,
+                SPA_VIDEO_FORMAT_BGRA,
                 SPA_VIDEO_FORMAT_BGRA, SPA_VIDEO_FORMAT_BGRx,
                 SPA_VIDEO_FORMAT_RGBA, SPA_VIDEO_FORMAT_RGBx),
             SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&def_sz, &min_sz, &max_sz),
@@ -247,6 +256,7 @@ public:
                                         (enum pw_stream_flags)(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS),
                                         params, 1);
         pw_->pw_thread_loop_unlock(loop_);
+        tt_nosuspend_leave();
         if (cr < 0) { stop(); return false; }
         return true;
     }

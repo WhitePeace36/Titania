@@ -62,6 +62,8 @@ static const GUID MY_IID_IGraphicsCaptureItemInterop     = { 0x3628e81b, 0x3cac,
 static const GUID MY_IID_IGraphicsCaptureItemStatics2    = { 0x3b92acc9, 0xe584, 0x5862, { 0xbf,0x5c,0x9c,0x31,0x6c,0x6d,0x2d,0xbb } };
 static const GUID MY_IID_IGraphicsCapturePicker          = { 0x5a1711b3, 0xad79, 0x4b4a, { 0x93,0x36,0x13,0x18,0xfd,0xde,0x35,0x39 } };
 static const GUID MY_IID_IInitializeWithWindow           = { 0x3e68d4bd, 0x7135, 0x4d10, { 0x80,0x18,0x9f,0xb6,0xd9,0xf3,0x3f,0xa1 } };
+static const GUID MY_IID_IDirect3D11CaptureFrame2        = { 0x37869cfa, 0x2b48, 0x5ebf, { 0x9a,0xfb,0xdf,0xfd,0x80,0x5d,0xef,0xdb } };
+static const GUID MY_IID_IAsyncOp_GraphicsCaptureItem    = { 0x01ccf2ae, 0x1059, 0x5d57, { 0xa8,0x05,0x0a,0x1d,0xfc,0x54,0xca,0xb9 } };
 
 /* ---- Stand-in COM objects (fake ID3D11Device & IDirect3DDevice9) ---- */
 typedef struct { void **vtbl; LONG refs; } FakeObj;
@@ -243,6 +245,22 @@ static void test_h264_encode_decode_roundtrip(void)
     CHECK(IMFTransform_ProcessInput(enc, 0, isamp, 0) == S_OK);
     IMFSample_Release(isamp);
 
+    /* Review regression pin #10: caller buffer too small -> MF_E_BUFFERTOOSMALL must NOT drop the encoded packet! */
+    {
+        IMFMediaBuffer *tiny_b = NULL;
+        IMFSample *tiny_s = NULL;
+        CHECK(MFCreateMemoryBuffer(8, &tiny_b) == S_OK && tiny_b);
+        CHECK(MFCreateSample(&tiny_s) == S_OK && tiny_s);
+        IMFSample_AddBuffer(tiny_s, tiny_b);
+        IMFMediaBuffer_Release(tiny_b);
+        MFT_OUTPUT_DATA_BUFFER tob = { 0 };
+        tob.pSample = tiny_s;
+        DWORD tst = 0;
+        CHECK(IMFTransform_ProcessOutput(enc, 0, 1, &tob, &tst) == MF_E_BUFFERTOOSMALL);
+        IMFSample_Release(tiny_s);
+    }
+
+    /* Retry with transform-allocated sample: must still receive the preserved Annex-B keyframe */
     MFT_OUTPUT_DATA_BUFFER ob = { 0 };
     DWORD st = 0;
     HRESULT hr = IMFTransform_ProcessOutput(enc, 0, 1, &ob, &st);
@@ -309,6 +327,40 @@ static void test_h264_encode_decode_roundtrip(void)
         }
         IMFSample_Release(dsamp);
         IMFSample_Release(ob.pSample);
+    }
+
+    /* Review regression pin #13: consecutive odd-dimension (65x65) frames reuse clamped encoder cleanly */
+    {
+        IMFMediaType *odd_in = NULL, *odd_out = NULL;
+        CHECK(MFCreateMediaType(&odd_in) == S_OK && MFCreateMediaType(&odd_out) == S_OK);
+        IMFMediaType_SetGUID(odd_in, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        IMFMediaType_SetGUID(odd_in, &MF_MT_SUBTYPE, &MFVideoFormat_NV12);
+        IMFMediaType_SetUINT64(odd_in, &MF_MT_FRAME_SIZE, ((UINT64)65 << 32) | 65);
+        IMFMediaType_SetGUID(odd_out, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        IMFMediaType_SetGUID(odd_out, &MF_MT_SUBTYPE, &MFVideoFormat_H264);
+        IMFMediaType_SetUINT64(odd_out, &MF_MT_FRAME_SIZE, ((UINT64)65 << 32) | 65);
+        CHECK(IMFTransform_SetOutputType(enc, 0, odd_out, 0) == S_OK);
+        CHECK(IMFTransform_SetInputType(enc, 0, odd_in, 0) == S_OK);
+        for (int k = 0; k < 2; k++) {
+            IMFMediaBuffer *b = NULL; IMFSample *s = NULL;
+            CHECK(MFCreateMemoryBuffer(66 * 66 * 2, &b) == S_OK);
+            BYTE *bp = NULL;
+            if (IMFMediaBuffer_Lock(b, &bp, NULL, NULL) == S_OK && bp) {
+                memset(bp, 64 + k * 20, 64 * 64 * 3 / 2);
+                IMFMediaBuffer_Unlock(b);
+                IMFMediaBuffer_SetCurrentLength(b, 64 * 64 * 3 / 2);
+            }
+            CHECK(MFCreateSample(&s) == S_OK);
+            IMFSample_AddBuffer(s, b);
+            IMFMediaBuffer_Release(b);
+            CHECK(IMFTransform_ProcessInput(enc, 0, s, 0) == S_OK);
+            IMFSample_Release(s);
+            MFT_OUTPUT_DATA_BUFFER o2 = { 0 }; DWORD st2 = 0;
+            CHECK(IMFTransform_ProcessOutput(enc, 0, 1, &o2, &st2) == S_OK && o2.pSample != NULL);
+            if (o2.pSample) IMFSample_Release(o2.pSample);
+        }
+        IMFMediaType_Release(odd_in);
+        IMFMediaType_Release(odd_out);
     }
 
     IMFMediaType_Release(in_mt);
@@ -681,7 +733,34 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
             if (fr->v->get_Surface(fr, &sf) == S_OK && sf) {
                 MySurfaceDesc sd = { 0 };
                 CHECK(sf->v->get_Description(sf, &sd) == S_OK && sd.Width == o->got_size.Width && sd.Height == o->got_size.Height);
+                /* Review regression pin #14: closing surface returns RO_E_CLOSED on subsequent get_Description */
+                WgcClosable *scl = NULL;
+                if (sf->v->QI(sf, &MY_IID_IClosable, (void **)&scl) == S_OK && scl) {
+                    CHECK(scl->v->Close(scl) == S_OK);
+                    scl->v->Release(scl);
+                    CHECK(sf->v->get_Description(sf, &sd) == (HRESULT)0x80000013);
+                }
                 sf->v->Release(sf);
+            }
+            /* Review regression pin #12: IDirect3D11CaptureFrame2::get_DirtyRegions returns E_NOTIMPL, not fake S_OK + NULL */
+            {
+                typedef struct {
+                    HRESULT (WINAPI *QI)(void *, REFIID, void **);
+                    ULONG   (WINAPI *AddRef)(void *);
+                    ULONG   (WINAPI *Release)(void *);
+                    HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+                    HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+                    HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+                    HRESULT (WINAPI *get_DirtyRegions)(void *, void **);
+                    HRESULT (WINAPI *get_DirtyRegionMode)(void *, int32_t *);
+                } WgcFrame2Vtbl;
+                typedef struct { WgcFrame2Vtbl *v; } WgcFrame2;
+                WgcFrame2 *f2 = NULL;
+                if (fr->v->QI(fr, &MY_IID_IDirect3D11CaptureFrame2, (void **)&f2) == S_OK && f2) {
+                    void *dr = (void *)0x1;
+                    CHECK(f2->v->get_DirtyRegions(f2, &dr) == E_NOTIMPL && dr == NULL);
+                    f2->v->Release(f2);
+                }
             }
             WgcClosable *cl = NULL;
             if (fr->v->QI(fr, &MY_IID_IClosable, (void **)&cl) == S_OK && cl) {
@@ -697,6 +776,31 @@ static HRESULT WINAPI fah_invoke(FrameArrivedHandler *o, WgcPool *sender, void *
     return S_OK;
 }
 static void *g_fah_vtbl[4] = { fah_qi, fah_addref, fah_release, fah_invoke };
+
+/* Review regression pin #7: custom guest IGraphicsCaptureItem returning huge dimensions */
+static HRESULT WINAPI huge_item_qi(FakeObj *o, REFIID iid, void **out)
+{
+    if (!out) return E_POINTER;
+    if (IsEqualGUID(iid, &IID_IUnknown) || IsEqualGUID(iid, &MY_IID_IGraphicsCaptureItem)) {
+        fake_addref(o); *out = o; return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+static HRESULT WINAPI huge_item_stub(void *o, ...) { (void)o; return E_NOTIMPL; }
+static HRESULT WINAPI huge_item_get_size(FakeObj *o, MySizeInt32 *sz)
+{
+    (void)o;
+    if (!sz) return E_POINTER;
+    sz->Width = 0x40000;
+    sz->Height = 0x40000;
+    return S_OK;
+}
+static void *g_huge_item_vtbl[10] = {
+    huge_item_qi, fake_addref, fake_release,
+    huge_item_stub, huge_item_stub, huge_item_stub,
+    huge_item_stub, huge_item_get_size, huge_item_stub, huge_item_stub
+};
 
 static void test_wgc_screen_capture(int synth)
 {
@@ -764,10 +868,13 @@ static void test_wgc_screen_capture(int synth)
 
     WgcPool *pool = NULL;
     if (pstat2) {
-        MySizeInt32 bad_sz = { 0, 100 };
-        MySizeInt32 ok_sz  = { 320, 240 };
+        MySizeInt32 bad_sz  = { 0, 100 };
+        MySizeInt32 huge_sz = { 0x40000, 0x40000 };
+        MySizeInt32 ok_sz   = { 320, 240 };
         CHECK(pstat2->v->Create(pstat2, NULL, 87, 0, ok_sz, &pool) == E_INVALIDARG);
         CHECK(pstat2->v->Create(pstat2, NULL, 87, 2, bad_sz, &pool) == E_INVALIDARG);
+        /* Review regression pin #7: huge dimensions rejected cleanly without integer wrap / OOM */
+        CHECK(pstat2->v->Create(pstat2, NULL, 87, 2, huge_sz, &pool) == E_INVALIDARG);
         CHECK(pstat2->v->Create(pstat2, NULL, 87, 2, ok_sz, NULL) == E_POINTER);
         CHECK(pstat2->v->Create(pstat2, NULL, 87, 2, ok_sz, &pool) == S_OK && pool);
         pstat2->v->Release(pstat2);
@@ -830,6 +937,30 @@ static void test_wgc_screen_capture(int synth)
         CHECK(pool->v->remove_FrameArrived(pool, tok) == S_OK);
         CHECK(fah.refs == 1);
 
+        /* Review regression pin #7: huge guest IGraphicsCaptureItem::get_Size must be clamped/ignored without OOM/wrap */
+        {
+            FakeObj huge_item = { g_huge_item_vtbl, 1 };
+            WgcSess *hsess = NULL;
+            CHECK(pool->v->CreateCaptureSession(pool, (WgcItem *)&huge_item, &hsess) == S_OK && hsess);
+            if (hsess) {
+                CHECK(hsess->v->StartCapture(hsess) == S_OK);
+                WgcClosable *hcl = NULL;
+                if (hsess->v->QI(hsess, &MY_IID_IClosable, (void **)&hcl) == S_OK && hcl) {
+                    CHECK(hcl->v->Close(hcl) == S_OK);
+                    hcl->v->Release(hcl);
+                }
+                hsess->v->Release(hsess);
+            }
+            CHECK(huge_item.refs == 1);
+            /* Drain any synthetic frame produced for huge_item */
+            WgcFrame *dfr = NULL;
+            if (pool->v->TryGetNextFrame(pool, &dfr) == S_OK && dfr) {
+                MySizeInt32 dsz = { 0, 0 };
+                CHECK(dfr->v->get_ContentSize(dfr, &dsz) == S_OK && dsz.Width <= 7680 && dsz.Height <= 4320);
+                dfr->v->Release(dfr);
+            }
+        }
+
         WgcClosable *pcl = NULL;
         CHECK(pool->v->QI(pool, &MY_IID_IClosable, (void **)&pcl) == S_OK && pcl);
         if (pcl) { CHECK(pcl->v->Close(pcl) == S_OK); pcl->v->Release(pcl); }
@@ -845,9 +976,31 @@ static void test_wgc_screen_capture(int synth)
     CHECK(pRoInst(hs, (void **)&picker) == S_OK && picker != NULL);
     pWds(hs);
     if (picker) {
-        IUnknown *p2 = NULL, *iw = NULL;
+        typedef struct {
+            HRESULT (WINAPI *QI)(void *, REFIID, void **);
+            ULONG   (WINAPI *AddRef)(void *);
+            ULONG   (WINAPI *Release)(void *);
+            HRESULT (WINAPI *GetIids)(void *, ULONG *, GUID **);
+            HRESULT (WINAPI *GetRuntimeClassName)(void *, MY_HSTRING *);
+            HRESULT (WINAPI *GetTrustLevel)(void *, int *);
+            HRESULT (WINAPI *PickSingleItemAsync)(void *, IUnknown **);
+        } WgcPickVtbl;
+        typedef struct { WgcPickVtbl *v; } WgcPick;
+        WgcPick *p2 = NULL;
+        IUnknown *iw = NULL;
         CHECK(IUnknown_QueryInterface(picker, &MY_IID_IGraphicsCapturePicker, (void **)&p2) == S_OK && p2);
-        if (p2) IUnknown_Release(p2);
+        if (p2) {
+            /* Review regression pin #6: PickSingleItemAsync returns IAsyncOperation<GraphicsCaptureItem> with exact WinRT UUIDv5 */
+            IUnknown *op = NULL;
+            CHECK(p2->v->PickSingleItemAsync(p2, &op) == S_OK && op != NULL);
+            if (op) {
+                IUnknown *aop = NULL;
+                CHECK(IUnknown_QueryInterface(op, &MY_IID_IAsyncOp_GraphicsCaptureItem, (void **)&aop) == S_OK && aop != NULL);
+                if (aop) IUnknown_Release(aop);
+                IUnknown_Release(op);
+            }
+            p2->v->Release(p2);
+        }
         CHECK(IUnknown_QueryInterface(picker, &MY_IID_IInitializeWithWindow, (void **)&iw) == S_OK && iw);
         if (iw) IUnknown_Release(iw);
         IUnknown_Release(picker);

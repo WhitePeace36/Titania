@@ -109,6 +109,8 @@ HRESULT tt_mf_d3d11_write(void *texture, UINT sub, const BYTE *data, UINT pitch)
 /* textures the source reader decodes into, reused once the application released the sample */
 struct TtTexturePool;
 TtTexturePool *tt_mf_texture_pool_create(void);
+void tt_mf_texture_pool_pin(TtTexturePool *p);
+void tt_mf_texture_pool_unpin(TtTexturePool *p);
 void tt_mf_texture_pool_release(TtTexturePool *p);   /* the owner lets go; buffers still out keep it alive */
 /* a buffer over a texture of the pool (w x h, format, bind flags) on `device`, holding the CPU image */
 HRESULT tt_mf_texture_pool_buffer(TtTexturePool *p, void *device, UINT w, UINT h, UINT format, UINT bind,

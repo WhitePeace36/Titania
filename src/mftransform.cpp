@@ -587,6 +587,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 tt::ScopedLock l(lock_);
                 if (!tex_pool_) tex_pool_ = tt_mf_texture_pool_create();
                 pool = tex_pool_;
+                if (pool) tt_mf_texture_pool_pin(pool);
             }
             if (pool) {
                 UINT bind = is_h264dec() ? D3D11_BIND_DECODER_ : (D3D11_BIND_SHADER_RESOURCE_ | D3D11_BIND_RENDER_TARGET_);
@@ -594,6 +595,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (hr < 0 && bind != 0) {
                     { tt::AppCall app; hr = tt_mf_texture_pool_buffer(pool, d3d_dev, (UINT)w, (UINT)h, fmt, 0, sp, row_bytes, &dxgi_buf); }
                 }
+                tt_mf_texture_pool_unpin(pool);
             }
         }
         src_buf->Unlock();

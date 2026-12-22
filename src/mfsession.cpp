@@ -5140,8 +5140,13 @@ HRESULT WINAPI WebcamMediaSource::Start(IMFPresentationDescriptor_ *pd, const GU
 {
     (void)fmt; (void)pos;
     if (!pd || !tt_probe_com_iface(pd, 3, true)) return E_INVALIDARG;
+    uint32_t want_fmt = tt_cam::FMT_NV12, want_w = 320, want_h = 240;
+    {
+        tt::ScopedLock l(lock_);
+        if (shutdown_) return MF_E_SHUTDOWN;
+        want_fmt = cur_fmt_; want_w = cur_w_; want_h = cur_h_;
+    }
     /* Read current media type off-lock (sd_ is immutable once initialized) */
-    uint32_t want_fmt = cur_fmt_, want_w = cur_w_, want_h = cur_h_;
     if (sd_) {
         IMFMediaTypeHandler_ *th = nullptr;
         if (sd_->GetMediaTypeHandler(&th) >= 0 && th) {
@@ -5289,10 +5294,11 @@ using namespace tt_mf_cam;
 static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSource_ **source)
 {
     if (!attrs || !source) { tt_set_last_error(0); return E_INVALIDARG; }
-    if (!tt_probe_com_iface(attrs, 3, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(attrs, 22, true)) return E_INVALIDARG;
     if (!tt_probe_out_ptr((void **)source)) return E_POINTER;
     GUID type = {};
-    HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
+    HRESULT hr;
+    { tt::AppCall app; hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type); }
     if (hr < 0) return hr;
     if (guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID)) {
         auto devs = tt_cam::enumerate();
@@ -5300,7 +5306,9 @@ static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSou
         std::string want_sym;
         WCHAR *wsym = nullptr;
         UINT32 wlen = 0;
-        if (attrs->GetAllocatedString(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK, &wsym, &wlen) >= 0 && wsym) {
+        HRESULT shr;
+        { tt::AppCall app; shr = attrs->GetAllocatedString(MF_DEVSOURCE_ATTR_VIDCAP_SYMLINK, &wsym, &wlen); }
+        if (shr >= 0 && wsym) {
             want_sym = tt_u16_to_utf8((const char16_t *)wsym, wlen);
             tt_CoTaskMemFree(wsym);
         }
@@ -5323,10 +5331,11 @@ static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSou
 static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_ ***sources, UINT *count)
 {
     if (!attrs || !sources || !count) { tt_set_last_error(0); return E_INVALIDARG; }
-    if (!tt_probe_com_iface(attrs, 3, true)) return E_INVALIDARG;
+    if (!tt_probe_com_iface(attrs, 22, true)) return E_INVALIDARG;
     if (!tt_probe_write_obj(sources) || !tt_probe_write_obj(count)) return E_POINTER;
     GUID type = {};
-    HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
+    HRESULT hr;
+    { tt::AppCall app; hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type); }
     if (hr < 0) return hr;
 
     if (guid_eq(type, MF_DEVSOURCE_ATTR_VIDCAP_GUID)) {

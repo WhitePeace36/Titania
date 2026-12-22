@@ -8914,7 +8914,7 @@ TT_GUID(IID_IGraphicsCapturePicker_,         0x5a1711b3, 0xad79, 0x4b4a, 0x93,0x
 TT_GUID(IID_IInitializeWithWindow_wgc_,      0x3e68d4bd, 0x7135, 0x4d10, 0x80,0x18, 0x9f,0xb6,0xd9,0xf3,0x3f,0xa1);
 TT_GUID(IID_IDirect3DSurface_wgc_,           0x0bf4a146, 0x13c1, 0x4694, 0xbe,0xe3, 0x7a,0xbf,0x15,0xea,0xf5,0x86);
 TT_GUID(IID_IDirect3DDxgiInterfaceAccess_wgc_, 0xa9b3d012, 0x3df2, 0x4ee3, 0xb8,0xd1, 0x86,0x95,0xf4,0x57,0xd3,0xc1);
-TT_GUID(IID_IAsyncOp_GraphicsCaptureItem_,   0x688f999d, 0x0c9a, 0x5d65, 0xa1,0xcc, 0x9e,0x08,0xa4,0x9c,0x0e,0x6c);
+TT_GUID(IID_IAsyncOp_GraphicsCaptureItem_,   0x01ccf2ae, 0x1059, 0x5d57, 0xa8,0x05, 0x0a,0x1d,0xfc,0x54,0xca,0xb9);
 TT_GUID(IID_IPackageManager_,                0x9a7d4b65, 0x5e8f, 0x4fc7, 0xa2,0xe5, 0x7f,0x69,0x25,0xcb,0x8b,0x53);
 TT_GUID(IID_IAppCapability_,                 0x4c49d915, 0x8a2a, 0x4295, 0x94,0x37, 0x2d,0xf7,0xc3,0x96,0xaf,0xf4);
 TT_GUID(IID_IAppCapabilityStatics_,          0x7c353e2a, 0x46ee, 0x44e5, 0xaf,0x3d, 0x6a,0xd3,0xfc,0x49,0xbd,0x22);
@@ -9096,6 +9096,7 @@ struct IInitializeWithWindow_wgc_ : tt::IUnknown {
 
 class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
     LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     WgcDirect3DSurfaceDesc_ desc_;
     std::vector<uint8_t> pixels_;
     bool closed_ = false;
@@ -9108,7 +9109,12 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
-        HRESULT WINAPI Close() override { o->closed_ = true; o->pixels_.clear(); return S_OK; }
+        HRESULT WINAPI Close() override
+        {
+            std::vector<uint8_t> drop;
+            { tt::ScopedLock l(o->mu_); o->closed_ = true; drop.swap(o->pixels_); }
+            return S_OK;
+        }
     } close_{ this };
     struct DxgiIface final : IDirect3DDxgiInterfaceAccess_wgc_ {
         WgcSurfaceImpl *o;
@@ -9124,7 +9130,7 @@ class WgcSurfaceImpl final : public IDirect3DSurface_wgc_ {
             return E_NOINTERFACE;
         }
     } dxgi_{ this };
-    ~WgcSurfaceImpl() = default;
+    ~WgcSurfaceImpl() { pthread_mutex_destroy(&mu_); }
 public:
     WgcSurfaceImpl(int32_t w, int32_t h, int32_t fmt, std::vector<uint8_t> px = {})
         : desc_{ w, h, fmt, 1, 0 }, pixels_(std::move(px)) {}
@@ -9148,6 +9154,7 @@ public:
     HRESULT WINAPI get_Description(WgcDirect3DSurfaceDesc_ *v) override
     {
         if (!tt_probe_write_obj(v)) return E_POINTER;
+        tt::ScopedLock l(mu_);
         if (closed_) return RO_E_CLOSED_;
         *v = desc_;
         return S_OK;
@@ -9170,7 +9177,7 @@ class Direct3D11CaptureFrameImpl final : public IDirect3D11CaptureFrame_ {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return o->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return o->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return o->GetTrustLevel(l); }
-        HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return S_OK; }
+        HRESULT WINAPI get_DirtyRegions(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
         HRESULT WINAPI get_DirtyRegionMode(int32_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
     } f2_{ this };
     struct CloseIface final : IClosable_ {
@@ -9406,13 +9413,48 @@ public:
 class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t dispatch_cv_ = PTHREAD_COND_INITIALIZER;
     tt::IInspectable *dev_ = nullptr;
     int32_t fmt_ = 87 /* B8G8R8A8UIntNormalized */;
     int32_t max_bufs_ = 2;
     WgcSizeInt32_ size_{ 1920, 1080 };
     bool closed_ = false;
+    bool dispatch_stop_ = false;
+    bool dispatch_pending_ = false;
+    HANDLE dispatch_thread_ = nullptr;
     std::vector<Direct3D11CaptureFrameImpl *> queue_;
     std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> arrived_handlers_;
+
+    static DWORD WINAPI dispatch_worker_proc(void *arg)
+    {
+        auto *self = static_cast<Direct3D11CaptureFramePoolImpl *>(arg);
+        for (;;) {
+            {
+                tt::ScopedLock l(self->mu_);
+                while (!self->dispatch_pending_ && !self->dispatch_stop_) {
+                    tt_nosuspend_enter();
+                    tt_ns_blocked++;
+                    pthread_cond_wait(&self->dispatch_cv_, &self->mu_);
+                    tt_ns_blocked--;
+                    tt_nosuspend_leave();
+                }
+                if (self->dispatch_stop_) break;
+                self->dispatch_pending_ = false;
+            }
+            self->dispatch_frame_arrived();
+        }
+        return 0;
+    }
+
+    void stop_dispatcher_off_lock(HANDLE th)
+    {
+        if (!th) return;
+        auto wfso = lookup_api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject");
+        auto ch = lookup_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+        if (wfso) wfso(th, 5000);
+        if (ch) ch(th);
+    }
+
     struct CloseIface final : IClosable_ {
         Direct3D11CaptureFramePoolImpl *o;
         explicit CloseIface(Direct3D11CaptureFramePoolImpl *p) : o(p) {}
@@ -9427,13 +9469,19 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
             tt::IInspectable *drop_dev = nullptr;
             std::vector<Direct3D11CaptureFrameImpl *> drop_q;
             std::vector<std::pair<int64_t, tt::ComBoxNode<tt::IUnknown> *>> drop_h;
+            HANDLE th = nullptr;
             {
                 tt::ScopedLock l(o->mu_);
                 o->closed_ = true;
+                o->dispatch_stop_ = true;
+                th = o->dispatch_thread_;
+                o->dispatch_thread_ = nullptr;
+                pthread_cond_broadcast(&o->dispatch_cv_);
                 drop_dev = o->dev_; o->dev_ = nullptr;
                 drop_q.swap(o->queue_);
                 drop_h.swap(o->arrived_handlers_);
             }
+            o->stop_dispatcher_off_lock(th);
             for (auto *f : drop_q) if (f) f->Release();
             for (auto &kv : drop_h) if (kv.second) kv.second->release();
             if (drop_dev) { tt::AppCall app; drop_dev->Release(); }
@@ -9442,9 +9490,19 @@ class Direct3D11CaptureFramePoolImpl final : public IDirect3D11CaptureFramePool_
     } close_{ this };
     ~Direct3D11CaptureFramePoolImpl()
     {
+        HANDLE th = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            dispatch_stop_ = true;
+            th = dispatch_thread_;
+            dispatch_thread_ = nullptr;
+            pthread_cond_broadcast(&dispatch_cv_);
+        }
+        stop_dispatcher_off_lock(th);
         for (auto *f : queue_) if (f) f->Release();
         for (auto &kv : arrived_handlers_) if (kv.second) kv.second->release();
         if (dev_) { tt::AppCall app; dev_->Release(); }
+        pthread_cond_destroy(&dispatch_cv_);
         pthread_mutex_destroy(&mu_);
     }
 public:
@@ -9454,23 +9512,30 @@ public:
         if (dev_) { tt::AppCall app; dev_->AddRef(); }
     }
     void grab() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    void push_frame_and_notify(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra)
+    void ensure_win_dispatcher()
+    {
+        tt::ScopedLock l(mu_);
+        if (closed_ || dispatch_stop_ || dispatch_thread_) return;
+        auto ct = lookup_api<HANDLE (WINAPI *)(void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread");
+        if (ct) dispatch_thread_ = ct(nullptr, 0, dispatch_worker_proc, this, 0, nullptr);
+    }
+    bool enqueue_frame_only(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra, bool signal_async)
     {
         int32_t fmt = 87;
         {
             tt::ScopedLock l(mu_);
-            if (closed_) return;
+            if (closed_) return false;
             fmt = fmt_;
             if (w <= 0) w = size_.Width;
             if (h <= 0) h = size_.Height;
         }
+        if (w <= 0 || h <= 0 || w > 7680 || h > 4320) return false;
         auto *surf = new (std::nothrow) WgcSurfaceImpl(w, h, fmt, std::move(bgra));
-        if (!surf) return;
+        if (!surf) return false;
         auto *frame = new (std::nothrow) Direct3D11CaptureFrameImpl(surf, ts_100ns, { w, h });
-        if (!frame) { surf->Release(); return; }
+        if (!frame) { surf->Release(); return false; }
         Direct3D11CaptureFrameImpl *evicted = nullptr;
         Direct3D11CaptureFrameImpl *drop_closed = nullptr;
-        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_call;
         {
             tt::ScopedLock l(mu_);
             if (closed_) {
@@ -9481,14 +9546,28 @@ public:
                     queue_.erase(queue_.begin());
                 }
                 queue_.push_back(frame);
-                to_call.reserve(arrived_handlers_.size());
-                for (const auto &kv : arrived_handlers_) {
-                    if (kv.second) { kv.second->pin(); to_call.push_back(kv.second); }
+                if (signal_async) {
+                    dispatch_pending_ = true;
+                    pthread_cond_signal(&dispatch_cv_);
                 }
             }
         }
-        if (drop_closed) { drop_closed->Release(); return; }
+        if (drop_closed) { drop_closed->Release(); return false; }
         if (evicted) evicted->Release();
+        return true;
+    }
+    /* Must ONLY be called on a TEB-bearing Windows thread. */
+    void dispatch_frame_arrived()
+    {
+        std::vector<tt::ComBoxNode<tt::IUnknown> *> to_call;
+        {
+            tt::ScopedLock l(mu_);
+            if (closed_) return;
+            to_call.reserve(arrived_handlers_.size());
+            for (const auto &kv : arrived_handlers_) {
+                if (kv.second) { kv.second->pin(); to_call.push_back(kv.second); }
+            }
+        }
         for (auto *box : to_call) {
             tt::IUnknown *h_u = box->ptr;
             if (h_u && tt_probe_com_iface(h_u, 4, true)) {
@@ -9498,6 +9577,11 @@ public:
             }
             box->release();
         }
+    }
+    void push_frame_and_notify(int32_t w, int32_t h, int64_t ts_100ns, std::vector<uint8_t> bgra)
+    {
+        if (enqueue_frame_only(w, h, ts_100ns, std::move(bgra), false))
+            dispatch_frame_arrived();
     }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -9516,7 +9600,7 @@ public:
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI Recreate(tt::IInspectable *device, int32_t pixel_format, int32_t num_buffers, WgcSizeInt32_ size) override
     {
-        if (num_buffers <= 0 || size.Width <= 0 || size.Height <= 0) return E_INVALIDARG;
+        if (num_buffers <= 0 || size.Width <= 0 || size.Height <= 0 || size.Width > 7680 || size.Height > 4320) return E_INVALIDARG;
         if (device && !tt_probe_com_iface(device, 3, true)) return E_INVALIDARG;
         if (device) { tt::AppCall app; device->AddRef(); }
         tt::IInspectable *old_dev = nullptr;
@@ -9635,6 +9719,7 @@ HRESULT GraphicsCaptureSessionImpl::close_session()
 
 void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, uint64_t ts_100ns)
 {
+    /* Runs on PipeWire's TEB-less thread: NEVER invoke guest callbacks here; enqueue and signal Win32 dispatcher. */
     auto *self = static_cast<GraphicsCaptureSessionImpl *>(ctx);
     std::vector<uint8_t> px;
     uint32_t fw = w, fh = h;
@@ -9646,7 +9731,7 @@ void GraphicsCaptureSessionImpl::on_pw_frame(void *ctx, uint32_t w, uint32_t h, 
         if (!self->closed_ && self->started_ && self->pool_) { p = self->pool_; p->grab(); }
     }
     if (p) {
-        p->push_frame_and_notify((int32_t)fw, (int32_t)fh, (int64_t)fts, std::move(px));
+        p->enqueue_frame_only((int32_t)fw, (int32_t)fh, (int64_t)fts, std::move(px), true);
         p->Release();
     }
 }
@@ -9667,7 +9752,7 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
         WgcSizeInt32_ isz{};
         HRESULT ihr;
         { tt::AppCall app; ihr = item_->get_Size(&isz); }
-        if (ihr >= 0 && isz.Width > 0 && isz.Height > 0) sz = isz;
+        if (ihr >= 0 && isz.Width > 0 && isz.Height > 0 && isz.Width <= 7680 && isz.Height <= 4320) sz = isz;
     }
     /* Optional live portal ScreenCast + PipeWire stream (0ms instant no-op when headless/bwrap) */
     int pw_fd = -1;
@@ -9675,12 +9760,31 @@ HRESULT WINAPI GraphicsCaptureSessionImpl::StartCapture()
     int pw_w = 0, pw_h = 0;
     std::string sp;
     if (tt_portal_screencast_start(&pw_fd, &node_id, &pw_w, &pw_h, &sp) == TT_PORTAL_OK && pw_fd >= 0) {
-        if (!pw_.start(pw_fd, node_id, on_pw_frame, this)) {
+        bool was_closed = false;
+        { tt::ScopedLock l(mu_); was_closed = closed_; }
+        if (was_closed) {
             close(pw_fd);
             tt_portal_screencast_close(sp);
+            if (p) p->Release();
+            return RO_E_CLOSED_;
+        }
+        if (p) p->ensure_win_dispatcher();
+        /* pw_.start() unconditionally takes ownership of pw_fd (no close(pw_fd) on failure). */
+        if (!pw_.start(pw_fd, node_id, on_pw_frame, this)) {
+            tt_portal_screencast_close(sp);
         } else {
-            tt::ScopedLock l(mu_);
-            portal_session_ = std::move(sp);
+            bool closed_during_start = false;
+            {
+                tt::ScopedLock l(mu_);
+                if (closed_) closed_during_start = true;
+                else portal_session_ = std::move(sp);
+            }
+            if (closed_during_start) {
+                pw_.stop();
+                tt_portal_screencast_close(sp);
+                if (p) p->Release();
+                return RO_E_CLOSED_;
+            }
         }
     } else {
         const char *th = getenv("TITANIA_TEST_HOOKS");
@@ -9733,7 +9837,7 @@ class Direct3D11CaptureFramePoolFactory final : public tt::IActivationFactory {
     static HRESULT make_pool(tt::IInspectable *dev, int32_t fmt, int32_t bufs, WgcSizeInt32_ sz, IDirect3D11CaptureFramePool_ **res)
     {
         if (!tt_probe_out_ptr((void **)res)) return E_POINTER;
-        if (bufs <= 0 || sz.Width <= 0 || sz.Height <= 0) return E_INVALIDARG;
+        if (bufs <= 0 || sz.Width <= 0 || sz.Height <= 0 || sz.Width > 7680 || sz.Height > 4320) return E_INVALIDARG;
         if (dev && !tt_probe_com_iface(dev, 3, true)) return E_INVALIDARG;
         auto *p = new (std::nothrow) Direct3D11CaptureFramePoolImpl(dev, fmt, bufs, sz);
         if (!p) return E_OUTOFMEMORY;

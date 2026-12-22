@@ -277,6 +277,8 @@ struct TtTexturePool {
     }
 };
 TtTexturePool *tt_mf_texture_pool_create(void) { return new (std::nothrow) TtTexturePool; }
+void tt_mf_texture_pool_pin(TtTexturePool *p) { if (p) p->ref(); }
+void tt_mf_texture_pool_unpin(TtTexturePool *p) { if (p) p->unref(); }
 void tt_mf_texture_pool_release(TtTexturePool *p)
 {
     if (!p) return;

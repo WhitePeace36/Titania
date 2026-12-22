@@ -207,69 +207,110 @@ static inline size_t output_frame_bytes(uint32_t out_fmt, uint32_t w, uint32_t h
 
 /* Convert raw V4L2 frame (YUYV, NV12, YUV420, RGB24, BGR24, XRGB32, BGR32) into NV12 / YUY2 / RGB32 / RGB24 */
 static inline bool convert_frame(uint32_t src_fcc, const uint8_t *src, size_t src_len,
-                                 uint32_t w, uint32_t h, uint32_t dst_fmt, std::vector<uint8_t> &dst)
+                                 uint32_t w, uint32_t h, uint32_t dst_fmt, std::vector<uint8_t> &dst,
+                                 uint32_t src_stride = 0)
 {
-    if (!src || !w || !h || w > 4096 || h > 2160) return false;
+    if (!src || w < 2 || h < 2 || w > 4096 || h > 2160) return false;
     size_t dst_sz = output_frame_bytes(dst_fmt, w, h);
     if (!dst_sz) return false;
     dst.resize(dst_sz);
 
-    if (src_fcc == V4L2_PIX_FMT_NV12 && dst_fmt == FMT_NV12 && src_len >= dst_sz) {
+    if (!src_stride && src_fcc == V4L2_PIX_FMT_NV12 && dst_fmt == FMT_NV12 && (w & 1u) == 0 && (h & 1u) == 0 && src_len >= dst_sz) {
         memcpy(dst.data(), src, dst_sz);
         return true;
     }
-    if (src_fcc == V4L2_PIX_FMT_YUYV && dst_fmt == FMT_YUY2 && src_len >= dst_sz) {
+    if (!src_stride && src_fcc == V4L2_PIX_FMT_YUYV && dst_fmt == FMT_YUY2 && (w & 1u) == 0 && src_len >= dst_sz) {
         memcpy(dst.data(), src, dst_sz);
         return true;
     }
 
     /* Decode source into intermediate BGRA (small capture frames) then pack into dst_fmt */
     std::vector<uint8_t> bgra((size_t)w * h * 4, 0);
-    if (src_fcc == V4L2_PIX_FMT_YUYV && src_len >= (size_t)w * h * 2) {
+    if (src_fcc == V4L2_PIX_FMT_YUYV) {
+        uint64_t row_bytes = src_stride >= w * 2u ? src_stride : (uint64_t)w * 2u;
+        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *row = src + (size_t)y * w * 2;
+            const uint8_t *row = src + (size_t)y * (size_t)row_bytes;
             uint8_t *out = bgra.data() + (size_t)y * w * 4;
             for (uint32_t x = 0; x + 1 < w; x += 2) {
                 uint8_t y0 = row[x * 2], u = row[x * 2 + 1], y1 = row[x * 2 + 2], v = row[x * 2 + 3];
                 yuv_to_bgr(y0, u, v, &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]); out[x * 4 + 3] = 255;
                 yuv_to_bgr(y1, u, v, &out[(x + 1) * 4], &out[(x + 1) * 4 + 1], &out[(x + 1) * 4 + 2]); out[(x + 1) * 4 + 3] = 255;
             }
+            if (w & 1u) {
+                uint32_t x = w - 1;
+                out[x * 4 + 0] = out[(x - 1) * 4 + 0];
+                out[x * 4 + 1] = out[(x - 1) * 4 + 1];
+                out[x * 4 + 2] = out[(x - 1) * 4 + 2];
+                out[x * 4 + 3] = 255;
+            }
         }
-    } else if (src_fcc == V4L2_PIX_FMT_NV12 && src_len >= (size_t)w * h + (size_t)w * (h / 2)) {
-        const uint8_t *uv = src + (size_t)w * h;
+    } else if (src_fcc == V4L2_PIX_FMT_NV12) {
+        uint64_t y_stride = src_stride >= w ? src_stride : (uint64_t)w;
+        uint64_t uv_stride = y_stride;
+        uint32_t ch = (h + 1u) / 2u;
+        uint64_t y_bytes = y_stride * h;
+        uint64_t uv_bytes = uv_stride * ch;
+        if (y_stride > 65536ull || y_bytes + uv_bytes > src_len) return false;
+        const uint8_t *uv = src + (size_t)y_bytes;
+        uint32_t uv_max_pair = uv_stride >= 2u ? (uint32_t)(uv_stride - 2u) : 0u;
         for (uint32_t y = 0; y < h; y++) {
-            const uint8_t *yrow = src + (size_t)y * w;
-            const uint8_t *uvrow = uv + (size_t)(y / 2) * w;
+            const uint8_t *yrow = src + (size_t)y * (size_t)y_stride;
+            uint32_t cy = y / 2u;
+            if (cy >= ch) cy = ch - 1u;
+            const uint8_t *uvrow = uv + (size_t)cy * (size_t)uv_stride;
             uint8_t *out = bgra.data() + (size_t)y * w * 4;
             for (uint32_t x = 0; x < w; x++) {
                 uint32_t cx = x & ~1u;
+                if (cx > uv_max_pair) cx = uv_max_pair;
                 yuv_to_bgr(yrow[x], uvrow[cx], uvrow[cx + 1], &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]);
                 out[x * 4 + 3] = 255;
             }
         }
-    } else if (src_fcc == V4L2_PIX_FMT_YUV420 && src_len >= (size_t)w * h * 3 / 2) {
-        const uint8_t *u_p = src + (size_t)w * h;
-        const uint8_t *v_p = u_p + (size_t)(w / 2) * (h / 2);
+    } else if (src_fcc == V4L2_PIX_FMT_YUV420) {
+        uint64_t y_stride = src_stride >= w ? src_stride : (uint64_t)w;
+        uint32_t cw = (w + 1u) / 2u;
+        uint32_t ch = (h + 1u) / 2u;
+        uint64_t c_stride = (y_stride + 1u) / 2u;
+        if (c_stride < cw) c_stride = cw;
+        uint64_t y_bytes = y_stride * h;
+        uint64_t c_bytes = c_stride * ch;
+        if (y_stride > 65536ull || y_bytes + c_bytes * 2ull > src_len) return false;
+        const uint8_t *u_p = src + (size_t)y_bytes;
+        const uint8_t *v_p = u_p + (size_t)c_bytes;
         for (uint32_t y = 0; y < h; y++) {
             uint8_t *out = bgra.data() + (size_t)y * w * 4;
+            const uint8_t *yrow = src + (size_t)y * (size_t)y_stride;
+            uint32_t cy = y / 2u;
+            if (cy >= ch) cy = ch - 1u;
+            const uint8_t *urow = u_p + (size_t)cy * (size_t)c_stride;
+            const uint8_t *vrow = v_p + (size_t)cy * (size_t)c_stride;
             for (uint32_t x = 0; x < w; x++) {
-                uint8_t yy = src[(size_t)y * w + x];
-                uint8_t uu = u_p[(size_t)(y / 2) * (w / 2) + (x / 2)];
-                uint8_t vv = v_p[(size_t)(y / 2) * (w / 2) + (x / 2)];
-                yuv_to_bgr(yy, uu, vv, &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]);
+                uint32_t cx = x / 2u;
+                if (cx >= cw) cx = cw - 1u;
+                yuv_to_bgr(yrow[x], urow[cx], vrow[cx], &out[x * 4], &out[x * 4 + 1], &out[x * 4 + 2]);
                 out[x * 4 + 3] = 255;
             }
         }
-    } else if ((src_fcc == V4L2_PIX_FMT_RGB24 || src_fcc == V4L2_PIX_FMT_BGR24) && src_len >= (size_t)w * h * 3) {
+    } else if (src_fcc == V4L2_PIX_FMT_RGB24 || src_fcc == V4L2_PIX_FMT_BGR24) {
+        uint64_t row_bytes = src_stride >= w * 3u ? src_stride : (uint64_t)w * 3u;
+        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
         bool is_rgb = (src_fcc == V4L2_PIX_FMT_RGB24);
-        for (size_t i = 0; i < (size_t)w * h; i++) {
-            bgra[i * 4 + 0] = src[i * 3 + (is_rgb ? 2 : 0)];
-            bgra[i * 4 + 1] = src[i * 3 + 1];
-            bgra[i * 4 + 2] = src[i * 3 + (is_rgb ? 0 : 2)];
-            bgra[i * 4 + 3] = 255;
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *srow = src + (size_t)y * (size_t)row_bytes;
+            uint8_t *drow = bgra.data() + (size_t)y * w * 4;
+            for (uint32_t x = 0; x < w; x++) {
+                drow[x * 4 + 0] = srow[x * 3 + (is_rgb ? 2 : 0)];
+                drow[x * 4 + 1] = srow[x * 3 + 1];
+                drow[x * 4 + 2] = srow[x * 3 + (is_rgb ? 0 : 2)];
+                drow[x * 4 + 3] = 255;
+            }
         }
-    } else if ((src_fcc == V4L2_PIX_FMT_XRGB32 || src_fcc == V4L2_PIX_FMT_BGR32) && src_len >= (size_t)w * h * 4) {
-        memcpy(bgra.data(), src, (size_t)w * h * 4);
+    } else if (src_fcc == V4L2_PIX_FMT_XRGB32 || src_fcc == V4L2_PIX_FMT_BGR32) {
+        uint64_t row_bytes = src_stride >= w * 4u ? src_stride : (uint64_t)w * 4u;
+        if (row_bytes > 65536ull || row_bytes * h > src_len) return false;
+        for (uint32_t y = 0; y < h; y++)
+            memcpy(bgra.data() + (size_t)y * w * 4, src + (size_t)y * (size_t)row_bytes, (size_t)w * 4);
     } else {
         return false;
     }
@@ -328,6 +369,7 @@ class CamStream {
     bool streaming_ = false;
     bool use_read_ = false;
     uint32_t src_fcc_ = V4L2_PIX_FMT_YUYV;
+    uint32_t src_stride_ = 0;
     uint32_t out_fmt_ = FMT_NV12;
     uint32_t w_ = 320, h_ = 240;
     uint32_t frame_seq_ = 0;
@@ -402,7 +444,9 @@ public:
         }
         w_ = fmt.fmt.pix.width ? fmt.fmt.pix.width : w_;
         h_ = fmt.fmt.pix.height ? fmt.fmt.pix.height : h_;
+        if (w_ < 16 || h_ < 16 || w_ > 4096 || h_ > 2160) { close(); return false; }
         src_fcc_ = fmt.fmt.pix.pixelformat;
+        src_stride_ = fmt.fmt.pix.bytesperline;
 
         if (dcaps & V4L2_CAP_STREAMING) {
             v4l2_requestbuffers req = {};
@@ -430,11 +474,18 @@ public:
                 }
                 for (auto &mb : bufs_) if (mb.ptr) munmap(mb.ptr, mb.len);
                 bufs_.clear();
+                v4l2_requestbuffers rel = {};
+                rel.count = 0;
+                rel.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                rel.memory = V4L2_MEMORY_MMAP;
+                v4l2_xioctl(fd_, VIDIOC_REQBUFS, &rel);
             }
         }
         if (dcaps & V4L2_CAP_READWRITE) {
+            uint64_t rsz = fmt.fmt.pix.sizeimage ? (uint64_t)fmt.fmt.pix.sizeimage : (uint64_t)w_ * (uint64_t)h_ * 4ull;
+            if (rsz == 0 || rsz > 64ull * 1024ull * 1024ull) { close(); return false; }
             use_read_ = true;
-            read_scratch_.resize(fmt.fmt.pix.sizeimage ? fmt.fmt.pix.sizeimage : (size_t)w_ * h_ * 4);
+            read_scratch_.resize((size_t)rsz);
             return true;
         }
         close();
@@ -462,7 +513,7 @@ public:
             do { r = ::read(fd_, read_scratch_.data(), read_scratch_.size()); } while (r < 0 && errno == EINTR);
             if (r <= 0) return false;
             frame_seq_++;
-            return convert_frame(src_fcc_, read_scratch_.data(), (size_t)r, w_, h_, out_fmt_, out);
+            return convert_frame(src_fcc_, read_scratch_.data(), (size_t)r, w_, h_, out_fmt_, out, src_stride_);
         }
 
         v4l2_buffer b = {};
@@ -473,7 +524,7 @@ public:
         if (b.index < bufs_.size() && bufs_[b.index].ptr) {
             size_t got = b.bytesused ? b.bytesused : bufs_[b.index].len;
             if (got > bufs_[b.index].len) got = bufs_[b.index].len;
-            ok = convert_frame(src_fcc_, (const uint8_t *)bufs_[b.index].ptr, got, w_, h_, out_fmt_, out);
+            ok = convert_frame(src_fcc_, (const uint8_t *)bufs_[b.index].ptr, got, w_, h_, out_fmt_, out, src_stride_);
         }
         v4l2_xioctl(fd_, VIDIOC_QBUF, &b);
         if (ok) frame_seq_++;
