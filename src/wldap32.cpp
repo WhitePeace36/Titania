@@ -378,6 +378,7 @@ struct AllocTracker {
     std::unordered_set<BERVAL_ *> bervals;
     std::unordered_set<BERVAL_ **> bvecs;
     std::unordered_set<LDAPMessage_ *> msgs;
+    std::unordered_set<LDAPMessage_ *> msg_nodes;
     std::unordered_set<LDAPControlA_ *> ctrl_a;
     std::unordered_set<LDAPControlW_ *> ctrl_w;
     std::unordered_set<LDAPControlA_ **> ctrls_a;
@@ -756,6 +757,7 @@ static LDAPMessage_ *alloc_ldap_msg(LDAP_ *ld, MsgData *data)
     m->lm_ber = data;
     m->Connection = ld;
     m->lm_returncode = data->result_code;
+    track_add(g_allocs.msg_nodes, m);
     return m;
 }
 
@@ -763,6 +765,7 @@ static void free_ldap_msg_chain_untracked(LDAPMessage_ *m)
 {
     while (m) {
         LDAPMessage_ *next = m->lm_chain ? m->lm_chain : m->lm_next;
+        track_take(g_allocs.msg_nodes, m);
         delete (MsgData *)m->lm_ber;
         free(m);
         m = next;
@@ -4595,7 +4598,7 @@ static CDECL ULONG tt_ldap_parse_resultW(LDAP_ *ld, LDAPMessage_ *res, ULONG *re
 static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !msg || !track_has(g_allocs.msgs, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
+    if (!s || !msg || !track_has(g_allocs.msg_nodes, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
         !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;
@@ -4614,7 +4617,7 @@ static CDECL ULONG tt_ldap_parse_referenceA(LDAP_ *ld, LDAPMessage_ *msg, char *
 static CDECL ULONG tt_ldap_parse_referenceW(LDAP_ *ld, LDAPMessage_ *msg, WCHAR ***referrals)
 {
     SessionRef s = session_acquire(ld);
-    if (!s || !msg || !track_has(g_allocs.msgs, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
+    if (!s || !msg || !track_has(g_allocs.msg_nodes, msg) || !probe_read(msg, sizeof(*msg)) || !msg->lm_ber ||
         !probe_write(referrals, sizeof(*referrals))) {
         set_ldap_err(s ? &s->pub : nullptr, LDAP_PARAM_ERROR);
         return LDAP_PARAM_ERROR;

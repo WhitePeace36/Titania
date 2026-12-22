@@ -235,6 +235,18 @@ static DWORD WINAPI mock_paged_server(void *arg) {
         entry[6] = (unsigned char)(sizeof(entry) - 7);
         send(c, (const char *)entry, (int)sizeof(entry), 0);
 
+        /* SearchResultReference (non-head node in multi-node chain): ldap://ref.example.com/dc=example */
+        static const char ref_uri[] = "ldap://ref.example.com/dc=example";
+        unsigned char ref_pkt[64];
+        int ulen = (int)(sizeof(ref_uri) - 1);
+        ref_pkt[0] = 0x30;
+        ref_pkt[1] = (unsigned char)(3 + 2 + 2 + ulen);
+        ref_pkt[2] = 0x02; ref_pkt[3] = 0x01; ref_pkt[4] = msgid;
+        ref_pkt[5] = 0x73; ref_pkt[6] = (unsigned char)(2 + ulen);
+        ref_pkt[7] = 0x04; ref_pkt[8] = (unsigned char)ulen;
+        memcpy(ref_pkt + 9, ref_uri, (size_t)ulen);
+        send(c, (const char *)ref_pkt, 9 + ulen, 0);
+
         /* SearchResultDone with pagedResultsControl (1.2.840.113556.1.4.319, size=0, cookie="") */
         unsigned char done[] = {
             0x30, 0x30, 0x02, 0x01, msgid,
@@ -368,6 +380,24 @@ static void test_wldap32_fixes(void) {
     CHECK(rc == LDAP_SUCCESS);
     CHECK(res != NULL);
     CHECK(count == 0);
+    /* Verify non-head SearchResultReference node succeeds in ldap_parse_referenceA/W */
+    LDAPMessage *ref_msg = ldap_first_reference(pld, res);
+    CHECK(ref_msg != NULL && ref_msg != res);
+    if (ref_msg) {
+        refs_a = NULL;
+        CHECK(ldap_parse_referenceA(pld, ref_msg, &refs_a) == LDAP_SUCCESS);
+        CHECK(refs_a != NULL && refs_a[0] != NULL && strcmp(refs_a[0], "ldap://ref.example.com/dc=example") == 0);
+        if (refs_a) ldap_value_freeA(refs_a);
+
+        refs_w = NULL;
+        CHECK(ldap_parse_referenceW(pld, ref_msg, &refs_w) == LDAP_SUCCESS);
+        CHECK(refs_w != NULL && refs_w[0] != NULL && wcscmp(refs_w[0], L"ldap://ref.example.com/dc=example") == 0);
+        if (refs_w) ldap_value_freeW(refs_w);
+
+        CHECK(ldap_parse_referenceA(NULL, ref_msg, &refs_a) == LDAP_PARAM_ERROR);
+        CHECK(ldap_parse_referenceW(NULL, ref_msg, &refs_w) == LDAP_PARAM_ERROR);
+    }
+
     /* Verify NULL ld rejected even with a real tracked LDAPMessage */
     CHECK(ldap_parse_extended_resultA(NULL, res, &ext_oid_a, &ext_data, 0) == LDAP_PARAM_ERROR);
     CHECK(ldap_parse_extended_resultW(NULL, res, &ext_oid_w, &ext_data, 0) == LDAP_PARAM_ERROR);
