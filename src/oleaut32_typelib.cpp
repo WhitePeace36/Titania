@@ -2607,7 +2607,15 @@ public:
     void *self; ITypeInfo *ti;
     StdDispatch(tt::IUnknown *o, void *s, ITypeInfo *t) : self(s), ti(t) { set_outer(o); ti->AddRef(); }
     ~StdDispatch() { ti->Release(); }
-    HRESULT inner_qi(const GUID &iid, void **out) { return qi(iid, out, { &IID_IDispatch_ }); }
+    HRESULT inner_qi(const GUID &iid, void **out)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (!outer() && *piid == IID_IUnknown) { inner_addref(); *out = inner_unknown(); return S_OK; }
+        return qi(*piid, out, { &IID_IDispatch_ });
+    }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_INVALIDARG; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT i, LCID, ITypeInfo **out) override
     {
@@ -2638,7 +2646,8 @@ static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITyp
     if (!self || !ti || !out) { if (out) *out = nullptr; return E_INVALIDARG; }
     StdDispatch *d = new (std::nothrow) StdDispatch(outer, self, ti);
     if (!d) { *out = nullptr; return E_OUTOFMEMORY; }
-    *out = outer ? d->inner_unknown() : static_cast<tt::IUnknown *>(d);
+    /* Win11 always returns the separate inner IUnknown (distinct from IDispatch), even when outer == NULL. */
+    *out = d->inner_unknown();
     return S_OK;
 }
 
