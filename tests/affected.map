@@ -8364,3 +8364,9 @@ src/d3drm.cpp                  ^test_p2_com_notimpl_w3_1440\b
 src/p4_com_classes.cpp         ^test_p2_com_notimpl_w3_1440\b
 src/wic.cpp                    ^test_p2_com_notimpl_w3_1440\b
 tests/test_p2_com_notimpl_w3_1440.c ^test_p2_com_notimpl_w3_1440\b
+src/ddraw.cpp                  ^(p2_com_notimpl_w4_1440|ddraw)\b
+src/p2_web_ifaces.cpp          ^(p2_com_notimpl_w4_1440|p2_2_web_ifaces_495)\b
+src/shell32_pidl.cpp           ^(p2_com_notimpl_w4_1440|shellns_590|p3_shell32_444)\b
+src/shell32_ui.cpp             ^(p2_com_notimpl_w4_1440|p3_shell32_444|shell_ui_611)\b
+src/shell_ext.cpp              ^(p2_com_notimpl_w4_1440|p3_shell_443|shelllink)\b
+tests/test_p2_com_notimpl_w4_1440.c ^p2_com_notimpl_w4_1440\b

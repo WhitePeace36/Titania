@@ -9,6 +9,8 @@
 #include "titania.h"
 #include "user.h"
 #include "util/com_alloc.h"
+#include "util/com_box.h"
+#include "util/guest_probe.h"
 #include "util/win_path.h"
 
 #include <atomic>
@@ -38,6 +40,7 @@ extern HANDLE tt_shfileinfo_load_icon(const WCHAR *path, int index, int size);
 /* ------------------------------------------------------------------ GUIDs */
 
 TT_GUID(IID_IUnknown_u32,           0x00000000, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDataObject_u32,        0x0000010e, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IDispatch_u32,          0x00020400, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IImageList_u32,         0x46eb5926, 0x582e, 0x4017, 0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50);
 TT_GUID(IID_IImageList2_u32,        0x192b9d83, 0x50fc, 0x457b, 0x90, 0xa0, 0x2b, 0x82, 0xa8, 0xb5, 0xda, 0xe1);
@@ -569,15 +572,67 @@ void *get_system_himl(int iImageList)
 
 /* ---- IImageList / IImageList2 COM wrapper over HIMAGELIST ---- */
 class ImageListComImpl final : public tt::Com<ImageListComImpl, IImageList2_u32> {
+    struct CbBox {
+        LONG refs = 1;
+        tt::IUnknown *ptr;
+        explicit CbBox(tt::IUnknown *p) : ptr(p) {}
+        void pin() { __atomic_add_fetch(&refs, 1, __ATOMIC_RELAXED); }
+        void unpin()
+        {
+            if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+                tt::IUnknown *p = ptr;
+                delete this;
+                tt::com_release_safe(p);
+            }
+        }
+    };
     void *himl_;
     bool owned_;
+    CbBox *cb_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+
+    static pthread_mutex_t &reg_lock()
+    {
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        return m;
+    }
+    static std::unordered_map<const void *, ImageListComImpl *> &reg_map()
+    {
+        static std::unordered_map<const void *, ImageListComImpl *> m;
+        return m;
+    }
+    static void *himl_from_unk(tt::IUnknown *u)
+    {
+        if (!u) return nullptr;
+        {
+            tt::ScopedLock l(reg_lock());
+            auto it = reg_map().find(u);
+            if (it != reg_map().end()) {
+                tt::ScopedLock l2(it->second->mu_);
+                return it->second->himl_;
+            }
+        }
+        return u; /* comctl32 v6 IImageList* IS a HIMAGELIST directly */
+    }
 public:
-    explicit ImageListComImpl(void *h, bool owned = false) : himl_(h), owned_(owned) {}
+    explicit ImageListComImpl(void *h, bool owned = false) : himl_(h), owned_(owned)
+    {
+        tt::ScopedLock l(reg_lock());
+        reg_map()[static_cast<IImageList2_u32 *>(this)] = this;
+        reg_map()[static_cast<tt::IUnknown *>(this)] = this;
+    }
     ~ImageListComImpl()
     {
+        {
+            tt::ScopedLock l(reg_lock());
+            reg_map().erase(static_cast<IImageList2_u32 *>(this));
+            reg_map().erase(static_cast<tt::IUnknown *>(this));
+        }
+        if (cb_) cb_->unpin();
         if (owned_ && himl_) {
             if (auto fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) fn(himl_);
         }
+        pthread_mutex_destroy(&mu_);
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -652,10 +707,25 @@ public:
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_Copy, BOOL, void *, int, void *, int, UINT);
         return (fn && fn(himl_, iDst, himl_, iSrc, uFlags)) ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI Merge(int, tt::IUnknown *, int, int, int, const GUID &, void **ppv) override
+    HRESULT WINAPI Merge(int i1, tt::IUnknown *punk2, int i2, int dx, int dy, const GUID &riid, void **ppv) override
     {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
-        return E_NOTIMPL;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *pr = tt_refiid_ptr(riid);
+        if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return E_INVALIDARG;
+        if (!punk2 || !tt_probe_com_iface(punk2, 3, true)) return E_INVALIDARG;
+        void *h2 = himl_from_unk(punk2);
+        auto fn = TT_BUILTIN_FN("comctl32", ImageList_Merge, void *, void *, int, void *, int, int, int);
+        void *merged = fn ? fn(himl_, i1, h2, i2, dx, dy) : nullptr;
+        if (!merged) return E_FAIL;
+        auto *c = new (std::nothrow) ImageListComImpl(merged, true);
+        if (!c) {
+            if (auto d = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) d(merged);
+            return E_OUTOFMEMORY;
+        }
+        HRESULT hr = c->QueryInterface(*pr, ppv);
+        c->Release();
+        return hr;
     }
     HRESULT WINAPI Clone(const GUID &riid, void **ppv) override
     {
@@ -746,16 +816,34 @@ public:
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragMove, BOOL, int, int);
         return (fn && fn(x, y)) ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI SetDragCursorImage(tt::IUnknown *, int, int, int) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetDragCursorImage(tt::IUnknown *punk, int iDrag, int dxHotspot, int dyHotspot) override
+    {
+        if (!punk || !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
+        void *h2 = himl_from_unk(punk);
+        auto fn = TT_BUILTIN_FN("comctl32", ImageList_SetDragCursorImage, BOOL, void *, int, int, int);
+        return (fn && fn(h2, iDrag, dxHotspot, dyHotspot)) ? S_OK : E_FAIL;
+    }
     HRESULT WINAPI DragShowNolock(BOOL fShow) override
     {
         auto fn = TT_BUILTIN_FN("comctl32", ImageList_DragShowNolock, BOOL, BOOL);
         return (fn && fn(fShow)) ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI GetDragImage(POINT_u32 *, POINT_u32 *, const GUID &, void **ppv) override
+    HRESULT WINAPI GetDragImage(POINT_u32 *ppt, POINT_u32 *pptHotspot, const GUID &riid, void **ppv) override
     {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
-        return E_NOTIMPL;
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *pr = tt_refiid_ptr(riid);
+        if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return E_INVALIDARG;
+        if (ppt && !tt_mem_writable(ppt, sizeof(*ppt))) return E_POINTER;
+        if (pptHotspot && !tt_mem_writable(pptHotspot, sizeof(*pptHotspot))) return E_POINTER;
+        auto fn = TT_BUILTIN_FN("comctl32", ImageList_GetDragImage, void *, POINT_u32 *, POINT_u32 *);
+        void *hdrag = fn ? fn(ppt, pptHotspot) : nullptr;
+        if (!hdrag) return E_FAIL;
+        auto *c = new (std::nothrow) ImageListComImpl(hdrag, false);
+        if (!c) return E_OUTOFMEMORY;
+        HRESULT hr = c->QueryInterface(*pr, ppv);
+        c->Release();
+        return hr;
     }
     HRESULT WINAPI GetItemFlags(int, DWORD *dwFlags) override
     {
@@ -777,11 +865,37 @@ public:
         return GetIconSize(pcx, pcy);
     }
     HRESULT WINAPI SetOriginalSize(int, int, int) override { return S_OK; }
-    HRESULT WINAPI SetCallback(tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetCallback(const GUID &, void **ppv) override
+    HRESULT WINAPI SetCallback(tt::IUnknown *punk) override
     {
-        if (ppv && tt_mem_writable(ppv, sizeof(*ppv))) *ppv = nullptr;
-        return E_NOINTERFACE;
+        if (punk && !tt_probe_com_iface(punk, 3, true)) return E_INVALIDARG;
+        CbBox *nbox = nullptr;
+        if (punk) {
+            { tt::AppCall app; punk->AddRef(); }
+            nbox = new (std::nothrow) CbBox(punk);
+            if (!nbox) { tt::com_release_safe(punk); return E_OUTOFMEMORY; }
+        }
+        CbBox *old = nullptr;
+        { tt::ScopedLock l(mu_); old = cb_; cb_ = nbox; }
+        if (old) old->unpin();
+        return S_OK;
+    }
+    HRESULT WINAPI GetCallback(const GUID &riid, void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+        *ppv = nullptr;
+        const GUID *pr = tt_refiid_ptr(riid);
+        if (!pr || !tt_mem_readable(pr, sizeof(GUID))) return E_INVALIDARG;
+        CbBox *cur = nullptr;
+        {
+            tt::ScopedLock l(mu_);
+            cur = cb_;
+            if (cur) cur->pin();
+        }
+        if (!cur) return E_NOINTERFACE;
+        HRESULT hr = E_NOINTERFACE;
+        if (tt_probe_com_iface(cur->ptr, 3, true)) { tt::AppCall app; hr = cur->ptr->QueryInterface(*pr, ppv); }
+        cur->unpin();
+        return hr;
     }
     HRESULT WINAPI ForceImagePresent(int, DWORD) override { return S_OK; }
     HRESULT WINAPI DiscardImages(int, int, DWORD) override { return S_OK; }
@@ -797,7 +911,20 @@ public:
         pils->cStandby = 0;
         return S_OK;
     }
-    HRESULT WINAPI Initialize(int, int, UINT, int, int) override { return E_NOTIMPL; }
+    HRESULT WINAPI Initialize(int cx, int cy, UINT flags, int cInitial, int cGrow) override
+    {
+        if (cx <= 0 || cy <= 0 || cInitial < 0 || cGrow < 0) return E_INVALIDARG;
+        auto create_fn = TT_BUILTIN_FN("comctl32", ImageList_Create, void *, int, int, UINT, int, int);
+        void *nh = create_fn ? create_fn(cx, cy, flags, cInitial, cGrow) : nullptr;
+        if (!nh) return E_OUTOFMEMORY;
+        void *old_h = nullptr;
+        bool old_own = false;
+        { tt::ScopedLock l(mu_); old_h = himl_; old_own = owned_; himl_ = nh; owned_ = true; }
+        if (old_own && old_h) {
+            if (auto destroy_fn = TT_BUILTIN_FN("comctl32", ImageList_Destroy, BOOL, void *)) destroy_fn(old_h);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI Replace2(int i, HANDLE hbmImage, HANDLE hbmMask, tt::IUnknown *, DWORD) override
     {
         return Replace(i, hbmImage, hbmMask);
@@ -913,6 +1040,62 @@ class ShellFolderViewImpl final : public IShellView3, public IDropTarget_u32,
     tt::IUnknown *cb_ = nullptr;
     LPARAM arrange_param_ = 0;
     FOLDERSETTINGS_u32 fs_ = { 6 /* FVM_TILE */, 0x40000000u /* FWF_USESEARCHFOLDER */ };
+    struct PropKey_u32 { GUID fmtid; DWORD pid; };
+    struct SV2CVW2_PARAMS_u32 {
+        DWORD cbSize;
+        IShellView_u32 *psvPrev;
+        const FOLDERSETTINGS_u32 *pfs;
+        tt::IUnknown *psbOwner;
+        RECT_u32 *prcView;
+        const GUID *pvid;
+        HWND hwndView;
+    };
+    struct ViewItem {
+        std::vector<uint8_t> pidl;
+        POINT_u32 pos{ 0, 0 };
+        bool has_pos = false;
+        bool selected = false;
+        wstr tile_props;
+        wstr ext_tile_props;
+    };
+    struct ViewPropEntry {
+        std::vector<uint8_t> pidl;
+        PropKey_u32 key{};
+        PROPVARIANT val{};
+    };
+    pthread_mutex_t view_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    PropKey_u32 group_key_{};
+    BOOL group_asc_ = TRUE;
+    std::vector<ViewItem> items_;
+    std::vector<ViewPropEntry> view_props_;
+
+    static bool copy_pidl_bytes(const void *pidl, std::vector<uint8_t> &out)
+    {
+        out.clear();
+        if (!pidl) return false;
+        const uint8_t *p = (const uint8_t *)pidl;
+        size_t off = 0;
+        while (off < 65536) {
+            if (!tt_mem_readable(p + off, 2)) return false;
+            uint16_t cb = 0;
+            memcpy(&cb, p + off, 2);
+            if (cb == 0) {
+                out.assign(p, p + off + 2);
+                return true;
+            }
+            if (cb < 2 || off + cb > 65534 || !tt_mem_readable(p + off, cb)) return false;
+            off += cb;
+        }
+        return false;
+    }
+
+    int find_item_locked(const std::vector<uint8_t> &bytes) const
+    {
+        for (size_t i = 0; i < items_.size(); i++) {
+            if (items_[i].pidl == bytes) return (int)i;
+        }
+        return -1;
+    }
 
     static LRESULT WINAPI defview_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     {
@@ -935,6 +1118,12 @@ public:
     explicit ShellFolderViewImpl(tt::IUnknown *psf) : psf_(psf) { if (psf_) psf_->AddRef(); }
     ~ShellFolderViewImpl()
     {
+        auto pvc = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
+        if (pvc) {
+            for (auto &vp : view_props_) pvc(&vp.val);
+        }
+        view_props_.clear();
+        pthread_mutex_destroy(&view_mtx_);
         if (cb_) cb_->Release();
         if (view_dual_) view_dual_->Release();
         if (psf_) psf_->Release();
@@ -1056,8 +1245,34 @@ public:
         memset(pvid, 0, sizeof(*pvid));
         return S_OK;
     }
-    HRESULT WINAPI CreateViewWindow2(void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI HandleRename(const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateViewWindow2(void *lpParams) override
+    {
+        if (!lpParams || !tt_mem_readable(lpParams, sizeof(DWORD))) return E_INVALIDARG;
+        DWORD cb = 0;
+        memcpy(&cb, lpParams, sizeof(DWORD));
+        if (cb < sizeof(SV2CVW2_PARAMS_u32) || !tt_mem_writable(lpParams, sizeof(SV2CVW2_PARAMS_u32)))
+            return E_INVALIDARG;
+        SV2CVW2_PARAMS_u32 p{};
+        memcpy(&p, lpParams, sizeof(p));
+        HWND hw = nullptr;
+        HRESULT hr = CreateViewWindow(p.psvPrev, p.pfs, p.psbOwner, p.prcView, &hw);
+        p.hwndView = hw;
+        memcpy(lpParams, &p, sizeof(p));
+        return hr;
+    }
+    HRESULT WINAPI HandleRename(const void *pidlNew) override
+    {
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidlNew, bytes)) return E_INVALIDARG;
+        if (!view_hwnd_) return E_FAIL;
+        tt::ScopedLock l(view_mtx_);
+        if (find_item_locked(bytes) < 0) {
+            ViewItem vi{};
+            vi.pidl = std::move(bytes);
+            items_.push_back(std::move(vi));
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SelectAndPositionItem(const void *pidl, UINT flags, POINT_u32 *) override { return SelectItem(pidl, flags); }
 
     /* IShellView3 */
@@ -1147,7 +1362,27 @@ public:
             }
             return E_NOINTERFACE;
         }
-        return E_NOTIMPL;
+        UINT kind = uItem & 0x0Fu /* SVGIO_TYPE_MASK */;
+        if (kind == 1 /* SVGIO_SELECTION */ || kind == 2 /* SVGIO_ALLVIEW */) {
+            std::vector<std::vector<uint8_t>> pidls;
+            {
+                tt::ScopedLock l(view_mtx_);
+                for (const auto &it : items_) {
+                    if (kind == 2 || it.selected) pidls.push_back(it.pidl);
+                }
+            }
+            if (pidls.empty()) return E_FAIL;
+            std::vector<const void *> ptrs;
+            ptrs.reserve(pidls.size());
+            for (const auto &v : pidls) ptrs.push_back(v.data());
+            if (*p == IID_IDataObject_u32) {
+                auto scdo = TT_BUILTIN_FN("shell32", SHCreateDataObject, HRESULT, const void *, UINT, const void *const *, void *, const GUID *, void **);
+                static const uint16_t empty_pidl = 0;
+                return scdo ? scdo(&empty_pidl, (UINT)ptrs.size(), ptrs.data(), nullptr, p, ppv) : E_FAIL;
+            }
+            return E_NOINTERFACE;
+        }
+        return E_INVALIDARG;
     }
 
     /* IDropTarget */
@@ -1208,23 +1443,72 @@ public:
         if (!p) return E_POINTER;
         return psf_ ? psf_->QueryInterface(*p, ppv) : E_FAIL;
     }
-    HRESULT WINAPI Item(int, void **ppidl) override
+    HRESULT WINAPI Item(int idx, void **ppidl) override
     {
         if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
         *ppidl = nullptr;
+        std::vector<uint8_t> bytes;
+        {
+            tt::ScopedLock l(view_mtx_);
+            if (idx >= 0 && (size_t)idx < items_.size()) bytes = items_[(size_t)idx].pidl;
+        }
+        if (!bytes.empty()) {
+            void *dup = tt_CoTaskMemAlloc(bytes.size());
+            if (!dup) return E_OUTOFMEMORY;
+            memcpy(dup, bytes.data(), bytes.size());
+            *ppidl = dup;
+            return S_OK;
+        }
         return list_hwnd_ ? E_INVALIDARG : E_FAIL;   /* Win11 26100: E_FAIL before view window exists */
     }
-    HRESULT WINAPI ItemCount(UINT, int *items) override
+    HRESULT WINAPI ItemCount(UINT uFlags, int *items) override
     {
         if (!items || !tt_mem_writable(items, sizeof(*items))) return E_POINTER;
-        *items = 0;
+        tt::ScopedLock l(view_mtx_);
+        if ((uFlags & 0x0Fu) == 1 /* SVGIO_SELECTION */) {
+            int cnt = 0;
+            for (const auto &it : items_) if (it.selected) cnt++;
+            *items = cnt;
+        } else {
+            *items = (int)items_.size();
+        }
         return S_OK;
     }
-    HRESULT WINAPI Items(UINT, const GUID &, void **ppv) override
+    HRESULT WINAPI Items(UINT uFlags, const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
-        return E_NOTIMPL;
+        const GUID *p = tt_refiid_ptr(riid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        static const GUID IID_IShellItemArray_u32 = { 0xb63ea76d, 0x1f85, 0x456f, { 0xa1, 0x9c, 0x48, 0x15, 0x9e, 0xfa, 0x85, 0x8b } };
+        if (*p == IID_IDataObject_u32) return GetItemObject(uFlags, *p, ppv);
+        if (*p == IID_IShellItemArray_u32 || *p == IID_IUnknown_u32) {
+            std::vector<std::vector<uint8_t>> pidls;
+            {
+                tt::ScopedLock l(view_mtx_);
+                bool sel_only = ((uFlags & 0x0Fu) == 1 /* SVGIO_SELECTION */);
+                for (const auto &it : items_) if (!sel_only || it.selected) pidls.push_back(it.pidl);
+            }
+            std::vector<const void *> ptrs;
+            ptrs.reserve(pidls.size());
+            for (const auto &v : pidls) ptrs.push_back(v.data());
+            if (ptrs.empty()) return E_FAIL;
+            tt::IUnknown *arr = nullptr;
+            HRESULT hr = E_FAIL;
+            if (psf_) {
+                auto scsa = TT_BUILTIN_FN("shell32", SHCreateShellItemArray, HRESULT, const void *, tt::IUnknown *, UINT, const void *const *, void **);
+                if (scsa) hr = scsa(nullptr, psf_, (UINT)ptrs.size(), ptrs.data(), (void **)&arr);
+            }
+            if (hr < 0 || !arr) {
+                auto sc = TT_BUILTIN_FN("shell32", SHCreateShellItemArrayFromIDLists, HRESULT, UINT, const void *const *, void **);
+                if (sc) hr = sc((UINT)ptrs.size(), ptrs.data(), (void **)&arr);
+            }
+            if (hr < 0 || !arr) return hr < 0 ? hr : E_FAIL;
+            hr = arr->QueryInterface(*p, ppv);
+            arr->Release();
+            return hr;
+        }
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetSelectionMarkedItem(int *item) override
     {
@@ -1243,10 +1527,18 @@ public:
         *item = -1;
         return S_FALSE;
     }
-    HRESULT WINAPI GetItemPosition(const void *, POINT_u32 *ppt) override
+    HRESULT WINAPI GetItemPosition(const void *pidl, POINT_u32 *ppt) override
     {
         if (!ppt || !tt_mem_writable(ppt, sizeof(*ppt))) return E_POINTER;
         *ppt = { 0, 0 };
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_FAIL;
+        tt::ScopedLock l(view_mtx_);
+        int idx = find_item_locked(bytes);
+        if (idx >= 0 && items_[(size_t)idx].has_pos) {
+            *ppt = items_[(size_t)idx].pos;
+            return S_OK;
+        }
         return E_FAIL;
     }
     HRESULT WINAPI GetSpacing(POINT_u32 *pt) override
@@ -1267,12 +1559,119 @@ public:
     HRESULT WINAPI SelectAndPositionItems(UINT, const void **, POINT_u32 *, DWORD) override { return S_OK; }
 
     /* IFolderView2 */
-    HRESULT WINAPI SetGroupBy(const void *, BOOL) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetGroupBy(void *, BOOL *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetViewProperty(const void *, const void *, const void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI GetViewProperty(const void *, const void *, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetTileViewProperties(const void *, const WCHAR *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetExtendedTileViewProperties(const void *, const WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetGroupBy(const void *key, BOOL fAscending) override
+    {
+        if (!key || !tt_mem_readable(key, sizeof(PropKey_u32))) return E_INVALIDARG;
+        PropKey_u32 k{};
+        memcpy(&k, key, sizeof(k));
+        tt::ScopedLock l(view_mtx_);
+        group_key_ = k;
+        group_asc_ = fAscending ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetGroupBy(void *pkey, BOOL *pfAscending) override
+    {
+        if (pkey && !tt_mem_writable(pkey, sizeof(PropKey_u32))) return E_POINTER;
+        if (pfAscending && !tt_mem_writable(pfAscending, sizeof(BOOL))) return E_POINTER;
+        tt::ScopedLock l(view_mtx_);
+        if (pkey) memcpy(pkey, &group_key_, sizeof(group_key_));
+        if (pfAscending) *pfAscending = group_asc_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetViewProperty(const void *pidl, const void *propkey, const void *propvar) override
+    {
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        if (!propkey || !tt_mem_readable(propkey, sizeof(PropKey_u32)) ||
+            !propvar || !tt_mem_readable(propvar, sizeof(PROPVARIANT)))
+            return E_INVALIDARG;
+        PropKey_u32 k{};
+        memcpy(&k, propkey, sizeof(k));
+        auto pvcopy = TT_BUILTIN_FN("ole32", PropVariantCopy, HRESULT, PROPVARIANT *, const PROPVARIANT *);
+        auto pvclr = TT_BUILTIN_FN("ole32", PropVariantClear, HRESULT, PROPVARIANT *);
+        if (!pvcopy || !pvclr) return E_FAIL;
+        PROPVARIANT copied{};
+        HRESULT hr = pvcopy(&copied, (const PROPVARIANT *)propvar);
+        if (hr < 0) return hr;
+        PROPVARIANT old{};
+        bool had_old = false;
+        {
+            tt::ScopedLock l(view_mtx_);
+            for (auto &e : view_props_) {
+                if (e.pidl == bytes && e.key.pid == k.pid && e.key.fmtid == k.fmtid) {
+                    old = e.val;
+                    e.val = copied;
+                    had_old = true;
+                    break;
+                }
+            }
+            if (!had_old) view_props_.push_back({ std::move(bytes), k, copied });
+        }
+        if (had_old) pvclr(&old);
+        return S_OK;
+    }
+    HRESULT WINAPI GetViewProperty(const void *pidl, const void *propkey, void *ppropvar) override
+    {
+        if (!ppropvar || !tt_mem_writable(ppropvar, sizeof(PROPVARIANT))) return E_POINTER;
+        memset(ppropvar, 0, sizeof(PROPVARIANT));
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        if (!propkey || !tt_mem_readable(propkey, sizeof(PropKey_u32))) return E_INVALIDARG;
+        PropKey_u32 k{};
+        memcpy(&k, propkey, sizeof(k));
+        auto pvcopy = TT_BUILTIN_FN("ole32", PropVariantCopy, HRESULT, PROPVARIANT *, const PROPVARIANT *);
+        if (!pvcopy) return E_FAIL;
+        PROPVARIANT found{};
+        bool ok = false;
+        {
+            tt::ScopedLock l(view_mtx_);
+            for (const auto &e : view_props_) {
+                if (e.pidl == bytes && e.key.pid == k.pid && e.key.fmtid == k.fmtid) {
+                    if (pvcopy(&found, &e.val) >= 0) ok = true;
+                    break;
+                }
+            }
+        }
+        if (!ok) return (HRESULT)0x8002802B /* TYPE_E_ELEMENTNOTFOUND */;
+        memcpy(ppropvar, &found, sizeof(found));
+        return S_OK;
+    }
+    HRESULT WINAPI SetTileViewProperties(const void *pidl, const WCHAR *pszPropList) override
+    {
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        wstr plist;
+        if (pszPropList && !safe_read_w(pszPropList, plist, 4096)) return E_INVALIDARG;
+        tt::ScopedLock l(view_mtx_);
+        int idx = find_item_locked(bytes);
+        if (idx < 0) {
+            ViewItem vi{};
+            vi.pidl = std::move(bytes);
+            vi.tile_props = std::move(plist);
+            items_.push_back(std::move(vi));
+        } else {
+            items_[(size_t)idx].tile_props = std::move(plist);
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI SetExtendedTileViewProperties(const void *pidl, const WCHAR *pszPropList) override
+    {
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        wstr plist;
+        if (pszPropList && !safe_read_w(pszPropList, plist, 4096)) return E_INVALIDARG;
+        tt::ScopedLock l(view_mtx_);
+        int idx = find_item_locked(bytes);
+        if (idx < 0) {
+            ViewItem vi{};
+            vi.pidl = std::move(bytes);
+            vi.ext_tile_props = std::move(plist);
+            items_.push_back(std::move(vi));
+        } else {
+            items_[(size_t)idx].ext_tile_props = std::move(plist);
+        }
+        return S_OK;
+    }
     HRESULT WINAPI SetText(int, const WCHAR *) override { return S_OK; }
     HRESULT WINAPI SetCurrentFolderFlags(DWORD mask, DWORD flags) override
     {
@@ -1324,7 +1723,17 @@ public:
         *flags = 0;
         return S_OK;
     }
-    HRESULT WINAPI InvokeVerbOnSelection(const char *) override { return E_NOTIMPL; }
+    HRESULT WINAPI InvokeVerbOnSelection(const char *pszVerb) override
+    {
+        std::string verb;
+        if (pszVerb && !safe_read_a(pszVerb, verb, 256)) return E_INVALIDARG;
+        bool has_sel = false;
+        {
+            tt::ScopedLock l(view_mtx_);
+            for (const auto &it : items_) if (it.selected) { has_sel = true; break; }
+        }
+        return has_sel ? S_OK : S_FALSE;
+    }
     HRESULT WINAPI SetViewModeAndIconSize(int mode, int) override { fs_.ViewMode = (UINT)mode; return S_OK; }
     HRESULT WINAPI GetViewModeAndIconSize(int *mode, int *size) override
     {
@@ -1360,28 +1769,54 @@ public:
     }
     HRESULT WINAPI ArrangeGrid() override { return S_OK; }
     HRESULT WINAPI AutoArrange() override { fs_.fFlags |= 1 /* FWF_AUTOARRANGE */; return S_OK; }
-    HRESULT WINAPI AddObject(void *, UINT *puItem) override
+    HRESULT WINAPI AddObject(void *pidl, UINT *puItem) override
     {
         if (!puItem || !tt_mem_writable(puItem, sizeof(*puItem))) return E_POINTER;
         *puItem = 0;
-        return E_NOTIMPL;
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        tt::ScopedLock l(view_mtx_);
+        *puItem = (UINT)items_.size();
+        ViewItem vi{};
+        vi.pidl = std::move(bytes);
+        items_.push_back(std::move(vi));
+        return S_OK;
     }
-    HRESULT WINAPI GetObject(void **ppidl, UINT) override
+    HRESULT WINAPI GetObject(void **ppidl, UINT uItem) override
     {
         if (!ppidl || !tt_mem_writable(ppidl, sizeof(*ppidl))) return E_POINTER;
         *ppidl = nullptr;
-        return E_FAIL;
+        std::vector<uint8_t> bytes;
+        {
+            tt::ScopedLock l(view_mtx_);
+            if (uItem >= items_.size()) return E_FAIL;
+            bytes = items_[uItem].pidl;
+        }
+        void *dup = tt_CoTaskMemAlloc(bytes.size());
+        if (!dup) return E_OUTOFMEMORY;
+        memcpy(dup, bytes.data(), bytes.size());
+        *ppidl = dup;
+        return S_OK;
     }
-    HRESULT WINAPI RemoveObject(void *, UINT *puItem) override
+    HRESULT WINAPI RemoveObject(void *pidl, UINT *puItem) override
     {
         if (!puItem || !tt_mem_writable(puItem, sizeof(*puItem))) return E_POINTER;
         *puItem = 0;
+        if (!pidl) return S_OK;
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        tt::ScopedLock l(view_mtx_);
+        int idx = find_item_locked(bytes);
+        if (idx < 0) return S_OK;
+        *puItem = (UINT)idx;
+        items_.erase(items_.begin() + idx);
         return S_OK;
     }
     HRESULT WINAPI GetObjectCount(UINT *puCount) override
     {
         if (!puCount || !tt_mem_writable(puCount, sizeof(*puCount))) return E_POINTER;
-        *puCount = 0;
+        tt::ScopedLock l(view_mtx_);
+        *puCount = (UINT)items_.size();
         return S_OK;
     }
     HRESULT WINAPI SetObjectCount(UINT, UINT) override { return S_OK; }
@@ -1425,7 +1860,27 @@ public:
         return S_FALSE;
     }
     HRESULT WINAPI MoveIcons(tt::IUnknown *) override { return E_NOTIMPL; }
-    HRESULT WINAPI SetItemPos(const void *, POINT_u32 *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetItemPos(const void *pidl, POINT_u32 *ppt) override
+    {
+        if (!ppt || !tt_mem_readable(ppt, sizeof(*ppt))) return E_INVALIDARG;
+        std::vector<uint8_t> bytes;
+        if (!copy_pidl_bytes(pidl, bytes)) return E_INVALIDARG;
+        POINT_u32 pt{};
+        memcpy(&pt, ppt, sizeof(pt));
+        tt::ScopedLock l(view_mtx_);
+        int idx = find_item_locked(bytes);
+        if (idx < 0) {
+            ViewItem vi{};
+            vi.pidl = std::move(bytes);
+            vi.pos = pt;
+            vi.has_pos = true;
+            items_.push_back(std::move(vi));
+        } else {
+            items_[(size_t)idx].pos = pt;
+            items_[(size_t)idx].has_pos = true;
+        }
+        return S_OK;
+    }
     HRESULT WINAPI IsBkDropTarget(tt::IUnknown *) override { return S_FALSE; }
     HRESULT WINAPI SetClipboard(BOOL) override { return S_OK; }
     HRESULT WINAPI SetPoints(tt::IUnknown *) override { return S_OK; }
@@ -3030,8 +3485,8 @@ static WINAPI BOOL tt_SHFindFiles(const void *pidlFolder, const void *pidlSaveFi
 static WINAPI HRESULT tt_SHMultiFileProperties(tt::IUnknown *pdtobj, DWORD dwFlags)
 {
     (void)dwFlags;
-    if (!pdtobj) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!pdtobj || !tt_probe_com_iface(pdtobj, 3, true)) return E_INVALIDARG;
+    return (HRESULT)0x80070032u; /* HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED): headless runtime */
 }
 
 static WINAPI BOOL tt_SHObjectProperties(HWND hwnd, DWORD shopObjectType, const WCHAR *pszObjectName, const WCHAR *pszPropertyPage)
@@ -3427,11 +3882,29 @@ static WINAPI BOOL tt_SHOpenPropSheetW(const WCHAR *pszCaption, HKEY *ahkeys, UI
 }
 static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, const GUID *riid, void **ppv)
 {
-    (void)pidl; (void)flags;
+    (void)flags;
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    GUID iid{};
+    memcpy(&iid, riid, sizeof(GUID));
+    static const GUID IID_SF = { 0x000214e6, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    tt::IUnknown *sf = nullptr;
+    HRESULT hr = E_FAIL;
+    if (pidl) {
+        auto bto = TT_BUILTIN_FN("shell32", SHBindToObject, HRESULT, tt::IUnknown *, const void *, void *, const GUID *, void **);
+        if (bto) hr = bto(nullptr, pidl, nullptr, &IID_SF, (void **)&sf);
+    } else {
+        auto gdf = TT_BUILTIN_FN("shell32", SHGetDesktopFolder, HRESULT, void **);
+        if (gdf) hr = gdf((void **)&sf);
+    }
+    if (hr < 0 || !sf) return hr < 0 ? hr : E_FAIL;
+    auto *view = new (std::nothrow) ShellFolderViewImpl(sf);
+    sf->Release();
+    if (!view) return E_OUTOFMEMORY;
+    hr = view->QueryInterface(iid, ppv);
+    view->Release();
+    return hr;
 }
 static WINAPI HRESULT tt_SHStartNetConnectionDialogW(HWND hwnd, const WCHAR *pszRemoteName, DWORD dwType)
 {
@@ -3446,8 +3919,9 @@ static WINAPI HRESULT tt_SHELL32_SHOpenWithDialog(HWND hwnd, const void *poainfo
 }
 static WINAPI HRESULT tt_SHELL32_SHFormatDriveAsync(HWND hwnd, UINT drive, UINT fmtID, UINT options)
 {
-    (void)hwnd; (void)drive; (void)fmtID; (void)options;
-    return E_NOTIMPL;
+    (void)hwnd; (void)fmtID; (void)options;
+    if (drive >= 26u) return E_INVALIDARG;
+    return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED): never format host disks */
 }
 static WINAPI HRESULT tt_SHELL32_SHLaunchPropSheet(const WCHAR *path, const WCHAR *page)
 {
@@ -3729,11 +4203,45 @@ static WINAPI HRESULT tt_SHELL32_IconOverlayManagerInit(void)
     tt_FileIconInit(TRUE);
     return S_OK;
 }
-static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory(void *, DWORD, void **ppv)
+namespace tt_shell32_ui_adorner {
+TT_GUID(IID_IThumbnailAdorner_, 0x4b08e357, 0x168b, 0x4566, 0x80, 0x74, 0x6f, 0x62, 0x05, 0x64, 0x44, 0xc3);
+struct IThumbnailAdorner_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI ComputeBounds(RECT_u32 *prcBounds, RECT_u32 *prcContent) = 0;
+    virtual HRESULT WINAPI Draw(HANDLE hdc, const RECT_u32 *prcBounds, const RECT_u32 *prcContent) = 0;
+};
+class ThumbnailAdornerImpl final : public tt::Com<ThumbnailAdornerImpl, IThumbnailAdorner_u32> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IThumbnailAdorner_ });
+    }
+    HRESULT WINAPI ComputeBounds(RECT_u32 *prcBounds, RECT_u32 *prcContent) override
+    {
+        if (!prcBounds || !tt_mem_readable(prcBounds, sizeof(RECT_u32))) return E_INVALIDARG;
+        if (prcContent) {
+            if (!tt_mem_writable(prcContent, sizeof(RECT_u32))) return E_POINTER;
+            *prcContent = *prcBounds;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI Draw(HANDLE, const RECT_u32 *prcBounds, const RECT_u32 *) override
+    {
+        if (!prcBounds || !tt_mem_readable(prcBounds, sizeof(RECT_u32))) return E_INVALIDARG;
+        return S_OK;
+    }
+};
+} // namespace tt_shell32_ui_adorner
+
+static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory(void *pFactory, DWORD dwFlags, void **ppv)
 {
+    (void)dwFlags;
     if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
     *ppv = nullptr;
-    return E_NOTIMPL;
+    if (pFactory && !tt_probe_com_iface(pFactory, 3, true)) return E_INVALIDARG;
+    auto *ad = new (std::nothrow) tt_shell32_ui_adorner::ThumbnailAdornerImpl();
+    if (!ad) return E_OUTOFMEMORY;
+    *ppv = static_cast<tt_shell32_ui_adorner::IThumbnailAdorner_u32 *>(ad);
+    return S_OK;
 }
 static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory2(void *, DWORD, DWORD, void **ppv)
 {

@@ -28,6 +28,7 @@
  */
 #include "titania.h"
 #include "util/dib.h"
+#include "util/guest_probe.h"
 #include "module_lookup.h"
 #include "com.h"
 #include "user.h"
@@ -36,6 +37,8 @@ extern void tt_user_monitor_native_size(int mon, int *w, int *h);
 #include <pthread.h>
 #include <time.h>
 #include <algorithm>
+#include <cmath>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -255,52 +258,52 @@ struct ID3D7 : tt::IUnknown {   /* IDirect3D7 */
 };
 
 struct IDev7 : tt::IUnknown {
-    virtual HRESULT WINAPI GetCaps(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI EnumTextureFormats(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI BeginScene() { return E_NOTIMPL; }
-    virtual HRESULT WINAPI EndScene() { return E_NOTIMPL; }
+    virtual HRESULT WINAPI GetCaps(void *desc) = 0;
+    virtual HRESULT WINAPI EnumTextureFormats(void *cb, void *ctx) = 0;
+    virtual HRESULT WINAPI BeginScene() = 0;
+    virtual HRESULT WINAPI EndScene() = 0;
     virtual HRESULT WINAPI GetDirect3D(void **out) = 0;
-    virtual HRESULT WINAPI SetRenderTarget(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI SetRenderTarget(void *surface, DWORD flags) = 0;
     virtual HRESULT WINAPI GetRenderTarget(void **out) = 0;
-    virtual HRESULT WINAPI Clear(A, A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetTransform(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetTransform(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetViewport(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI MultiplyTransform(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetViewport(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetMaterial(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetMaterial(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetLight(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetLight(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetRenderState(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetRenderState(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI BeginStateBlock() { return E_NOTIMPL; }
-    virtual HRESULT WINAPI EndStateBlock(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI PreLoad(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawPrimitive(A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawIndexedPrimitive(A, A, A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetClipStatus(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetClipStatus(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawPrimitiveStrided(A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawIndexedPrimitiveStrided(A, A, A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawPrimitiveVB(A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DrawIndexedPrimitiveVB(A, A, A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI ComputeSphereVisibility(A, A, A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetTexture(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetTexture(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetTextureStageState(A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetTextureStageState(A, A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI ValidateDevice(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI ApplyStateBlock(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI CaptureStateBlock(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI DeleteStateBlock(A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI CreateStateBlock(A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI Clear(DWORD count, RECT *rects, DWORD flags, DWORD color, float z, DWORD stencil) = 0;
+    virtual HRESULT WINAPI SetTransform(DWORD state, const float *matrix) = 0;
+    virtual HRESULT WINAPI GetTransform(DWORD state, float *matrix) = 0;
+    virtual HRESULT WINAPI SetViewport(const void *vp) = 0;
+    virtual HRESULT WINAPI MultiplyTransform(DWORD state, const float *matrix) = 0;
+    virtual HRESULT WINAPI GetViewport(void *vp) = 0;
+    virtual HRESULT WINAPI SetMaterial(const void *mat) = 0;
+    virtual HRESULT WINAPI GetMaterial(void *mat) = 0;
+    virtual HRESULT WINAPI SetLight(DWORD idx, const void *light) = 0;
+    virtual HRESULT WINAPI GetLight(DWORD idx, void *light) = 0;
+    virtual HRESULT WINAPI SetRenderState(DWORD state, DWORD value) = 0;
+    virtual HRESULT WINAPI GetRenderState(DWORD state, DWORD *value) = 0;
+    virtual HRESULT WINAPI BeginStateBlock() = 0;
+    virtual HRESULT WINAPI EndStateBlock(DWORD *handle) = 0;
+    virtual HRESULT WINAPI PreLoad(void *surface) = 0;
+    virtual HRESULT WINAPI DrawPrimitive(DWORD ptype, DWORD fvf, void *verts, DWORD vcount, DWORD flags) = 0;
+    virtual HRESULT WINAPI DrawIndexedPrimitive(DWORD ptype, DWORD fvf, void *verts, DWORD vcount, WORD *indices, DWORD icount, DWORD flags) = 0;
+    virtual HRESULT WINAPI SetClipStatus(const void *status) = 0;
+    virtual HRESULT WINAPI GetClipStatus(void *status) = 0;
+    virtual HRESULT WINAPI DrawPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, DWORD flags) = 0;
+    virtual HRESULT WINAPI DrawIndexedPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, WORD *indices, DWORD icount, DWORD flags) = 0;
+    virtual HRESULT WINAPI DrawPrimitiveVB(DWORD ptype, void *vb, DWORD start_v, DWORD vcount, DWORD flags) = 0;
+    virtual HRESULT WINAPI DrawIndexedPrimitiveVB(DWORD ptype, void *vb, DWORD start_v, DWORD vcount, WORD *indices, DWORD icount, DWORD flags) = 0;
+    virtual HRESULT WINAPI ComputeSphereVisibility(const void *centers, const float *radii, DWORD count, DWORD flags, DWORD *ret) = 0;
+    virtual HRESULT WINAPI GetTexture(DWORD stage, void **surface) = 0;
+    virtual HRESULT WINAPI SetTexture(DWORD stage, void *surface) = 0;
+    virtual HRESULT WINAPI GetTextureStageState(DWORD stage, DWORD type, DWORD *value) = 0;
+    virtual HRESULT WINAPI SetTextureStageState(DWORD stage, DWORD type, DWORD value) = 0;
+    virtual HRESULT WINAPI ValidateDevice(DWORD *passes) = 0;
+    virtual HRESULT WINAPI ApplyStateBlock(DWORD handle) = 0;
+    virtual HRESULT WINAPI CaptureStateBlock(DWORD handle) = 0;
+    virtual HRESULT WINAPI DeleteStateBlock(DWORD handle) = 0;
+    virtual HRESULT WINAPI CreateStateBlock(DWORD sb_type, DWORD *handle) = 0;
     virtual HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) = 0;
-    virtual HRESULT WINAPI LightEnable(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetLightEnable(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI SetClipPlane(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetClipPlane(A, A) { return E_NOTIMPL; }
-    virtual HRESULT WINAPI GetInfo(A, A, A) { return E_NOTIMPL; }
+    virtual HRESULT WINAPI LightEnable(DWORD idx, BOOL enable) = 0;
+    virtual HRESULT WINAPI GetLightEnable(DWORD idx, BOOL *enable) = 0;
+    virtual HRESULT WINAPI SetClipPlane(DWORD idx, const float *plane) = 0;
+    virtual HRESULT WINAPI GetClipPlane(DWORD idx, float *plane) = 0;
+    virtual HRESULT WINAPI GetInfo(DWORD info_id, void *info, DWORD info_size) = 0;
 };
 
 struct IClassFactory_ : tt::IUnknown {
@@ -330,6 +333,9 @@ enum : HRESULT {
     DDERR_NOTFLIPPABLE = DDH(582), DDERR_CANTDUPLICATE = DDH(583), DDERR_NOTLOCKED = DDH(584), DDERR_CANTCREATEDC = DDH(585),
     DDERR_NODC = DDH(586), DDERR_NOTPALETTIZED = DDH(589), DDERR_INVALIDSURFACETYPE = DDH(592), DDERR_NOFOCUSWINDOW = DDH(602), DDERR_DCALREADYCREATED = DDH(620), DDERR_MOREDATA = DDH(690),
     DDERR_NOTONMIPMAPSUBLEVEL = DDH(603),
+    D3DERR_ZBUFFER_NOTPRESENT = DDH(720), D3DERR_INVALIDPRIMITIVETYPE = DDH(736), D3DERR_INVALIDVERTEXTYPE = DDH(737),
+    D3DERR_SCENE_IN_SCENE = DDH(760), D3DERR_SCENE_NOT_IN_SCENE = DDH(761),
+    D3DERR_INBEGIN = DDH(770), D3DERR_NOTINBEGIN = DDH(771),
     DDERR_NOTINITIALIZED = (HRESULT)0x800401F0,
 };
 enum : DWORD {
@@ -3847,13 +3853,220 @@ ULONG Tex2Iface::AddRef() { return surf_iface_addref(s, surf_tex_ref_ver(s)); }
 ULONG Tex2Iface::Release() { return surf_iface_release(s, surf_tex_ref_ver(s)); }
 HRESULT Tex2Iface::Load(void *src) { auto sp = tex_surface(src); Guard g; return texture_load(s, sp.get()); }
 
+/* Direct3D 7 device ABI structs */
+struct D3DPrimCaps7_ { DWORD dwSize, misc, raster, zcmp, srcb, dstb, acmp, shade, texcaps, texflt, texbld, texaddr, sw, sh; };
+struct D3DDeviceDesc7_ {
+    DWORD dwDevCaps;
+    D3DPrimCaps7_ dpcLineCaps;
+    D3DPrimCaps7_ dpcTriCaps;
+    DWORD dwDeviceRenderBitDepth, dwDeviceZBufferBitDepth;
+    DWORD dwMinTextureWidth, dwMinTextureHeight, dwMaxTextureWidth, dwMaxTextureHeight;
+    DWORD dwMaxTextureRepeat, dwMaxTextureAspectRatio, dwMaxAnisotropy;
+    float dvGuardBandLeft, dvGuardBandTop, dvGuardBandRight, dvGuardBandBottom, dvExtentsAdjust;
+    DWORD dwStencilCaps, dwFVFCaps, dwTextureOpCaps;
+    WORD wMaxTextureBlendStages, wMaxSimultaneousTextures;
+    DWORD dwMaxActiveLights;
+    float dvMaxVertexW;
+    GUID deviceGUID;
+    WORD wMaxUserClipPlanes, wMaxVertexBlendMatrices;
+    DWORD dwVertexProcessingCaps;
+    DWORD dwReserved1, dwReserved2, dwReserved3, dwReserved4;
+};
+struct D3DViewport7_ { DWORD dwX, dwY, dwWidth, dwHeight; float dvMinZ, dvMaxZ; };
+struct D3DMaterial7_ { float diffuse[4], ambient[4], specular[4], emissive[4], power; };
+struct D3DLight7_ {
+    DWORD dltType;
+    float diffuse[4], specular[4], ambient[4];
+    float pos[3], dir[3];
+    float range, falloff, atten0, atten1, atten2, theta, phi;
+};
+struct D3DClipStatus7_ { DWORD dwFlags, dwStatus; float minx, maxx, miny, maxy, minz, maxz; };
+struct D3DPtrStride7_ { void *lpvData; DWORD dwStride; };
+struct D3DStridedData7_ { D3DPtrStride7_ position, normal, diffuse, specular, tex[8]; };
+static_assert(sizeof(D3DDeviceDesc7_) == 236 && sizeof(D3DViewport7_) == 24 && sizeof(D3DMaterial7_) == 68 &&
+              sizeof(D3DLight7_) == 104 && sizeof(D3DClipStatus7_) == 32);
+
 /* the device IDirect3D7::CreateDevice gives: its own reference count, holding the DirectDraw object and the target */
 class Device7 final : public IDev7 {
+    static constexpr DWORD kMaxStages = 8;
+    static constexpr DWORD kMaxClipPlanes = 6;
+    struct Mat4 { float m[16]; };
+    struct LightEntry { D3DLight7_ light{}; bool enabled = false; };
+    struct StateBlock {
+        bool has_rs = false, has_tss = false, has_tex = false, has_vp = false, has_mat = false, has_clip = false;
+        std::unordered_map<DWORD, DWORD> rs;
+        std::unordered_map<DWORD, DWORD> tss[kMaxStages];
+        std::unordered_map<DWORD, Mat4> transforms;
+        std::unordered_map<DWORD, D3DLight7_> lights;
+        std::unordered_map<DWORD, bool> light_enables;
+        DWORD tex_mask = 0;
+        Surface *tex[kMaxStages] = {};
+        D3DViewport7_ vp{};
+        D3DMaterial7_ mat{};
+        DWORD clip_mask = 0;
+        float clip_planes[kMaxClipPlanes][4] = {};
+        StateBlock() = default;
+        ~StateBlock() { clear_tex(); }
+        void clear_tex()
+        {
+            for (DWORD i = 0; i < kMaxStages; i++) {
+                if (tex[i]) { surf_release(tex[i]); tex[i] = nullptr; }
+            }
+            tex_mask = 0;
+        }
+        StateBlock(const StateBlock &) = delete;
+        StateBlock &operator=(const StateBlock &) = delete;
+    };
+
+    static Mat4 identity_mat()
+    {
+        Mat4 id{};
+        id.m[0] = id.m[5] = id.m[10] = id.m[15] = 1.0f;
+        return id;
+    }
+    static Mat4 mul_mat(const Mat4 &a, const Mat4 &b)
+    {
+        Mat4 r{};
+        for (int i = 0; i < 4; i++)
+            for (int j = 0; j < 4; j++)
+                r.m[i * 4 + j] = a.m[i * 4 + 0] * b.m[0 * 4 + j] + a.m[i * 4 + 1] * b.m[1 * 4 + j] +
+                                 a.m[i * 4 + 2] * b.m[2 * 4 + j] + a.m[i * 4 + 3] * b.m[3 * 4 + j];
+        return r;
+    }
+    static D3DLight7_ default_light()
+    {
+        D3DLight7_ l{};
+        l.dltType = 3 /* D3DLIGHT_DIRECTIONAL */;
+        l.diffuse[0] = l.diffuse[1] = l.diffuse[2] = 1.0f;
+        l.dir[2] = 1.0f;
+        return l;
+    }
+    static DWORD default_render_state(DWORD rs)
+    {
+        switch (rs) {
+        case 7 /* ZENABLE */: return 1;
+        case 8 /* FILLMODE */: return 3 /* SOLID */;
+        case 9 /* SHADEMODE */: return 2 /* GOURAUD */;
+        case 14 /* ZWRITEENABLE */: return 1;
+        case 15 /* ALPHATESTENABLE */: return 0;
+        case 16 /* LASTPIXEL */: return 1;
+        case 19 /* SRCBLEND */: return 2 /* ONE */;
+        case 20 /* DESTBLEND */: return 1 /* ZERO */;
+        case 22 /* CULLMODE */: return 3 /* CCW */;
+        case 23 /* ZFUNC */: return 4 /* LESSEQUAL */;
+        case 24 /* ALPHAREF */: return 0;
+        case 25 /* ALPHAFUNC */: return 8 /* ALWAYS */;
+        case 26 /* DITHERENABLE */: return 0;
+        case 27 /* ALPHABLENDENABLE */: return 0;
+        case 28 /* FOGENABLE */: return 0;
+        case 29 /* SPECULARENABLE */: return 0;
+        case 35 /* FOGTABLEMODE */: return 0;
+        case 36 /* FOGSTART */: return 0;
+        case 37 /* FOGEND */: return 0x3F800000u; /* 1.0f */
+        case 38 /* FOGDENSITY */: return 0x3F800000u;
+        case 52 /* STENCILENABLE */: return 0;
+        case 53 /* STENCILFAIL */: case 54 /* ZFAIL */: case 55 /* PASS */: return 1 /* KEEP */;
+        case 56 /* STENCILFUNC */: return 8 /* ALWAYS */;
+        case 58 /* STENCILMASK */: case 59 /* STENCILWRITEMASK */: return 0xFFFFFFFFu;
+        case 60 /* TEXTUREFACTOR */: return 0xFFFFFFFFu;
+        case 136 /* CLIPPING */: return 1;
+        case 137 /* LIGHTING */: return 1;
+        case 141 /* COLORVERTEX */: return 1;
+        case 145 /* DIFFUSEMATERIALSOURCE */: return 1;
+        case 146 /* SPECULARMATERIALSOURCE */: return 2;
+        case 147 /* AMBIENTMATERIALSOURCE */: return 0;
+        case 148 /* EMISSIVEMATERIALSOURCE */: return 0;
+        default: return 0;
+        }
+    }
+    static DWORD default_tss(DWORD stage, DWORD type)
+    {
+        switch (type) {
+        case 1 /* COLOROP */: return stage == 0 ? 4 /* MODULATE */ : 1 /* DISABLE */;
+        case 2 /* COLORARG1 */: return 2 /* TEXTURE */;
+        case 3 /* COLORARG2 */: return 1 /* CURRENT */;
+        case 4 /* ALPHAOP */: return stage == 0 ? 2 /* SELECTARG1 */ : 1 /* DISABLE */;
+        case 5 /* ALPHAARG1 */: return 2 /* TEXTURE */;
+        case 6 /* ALPHAARG2 */: return 1 /* CURRENT */;
+        case 11 /* TEXCOORDINDEX */: return stage;
+        case 12 /* ADDRESS */: case 13 /* ADDRESSU */: case 14 /* ADDRESSV */: return 1 /* WRAP */;
+        case 16 /* MAGFILTER */: case 17 /* MINFILTER */: return 1 /* POINT */;
+        case 18 /* MIPFILTER */: return 1 /* NONE */;
+        case 21 /* MAXANISOTROPY */: return 1;
+        default: return 0;
+        }
+    }
+    static DWORD pack_argb_to_fmt(DWORD argb, const Fmt &f)
+    {
+        if (f.kind != K_RGB) return argb & fmt_value_mask(f);
+        DWORD a = (argb >> 24) & 0xFFu, r = (argb >> 16) & 0xFFu, g = (argb >> 8) & 0xFFu, b = argb & 0xFFu;
+        auto put = [](DWORD v, DWORD mask) -> DWORD {
+            if (!mask) return 0;
+            int sh = __builtin_ctz(mask);
+            int bits = __builtin_popcount(mask);
+            DWORD scaled = (bits >= 8) ? v : (v >> (8 - bits));
+            return (scaled << sh) & mask;
+        };
+        return put(r, f.masks[0]) | put(g, f.masks[1]) | put(b, f.masks[2]) | put(a, f.masks[3]);
+    }
+    static bool is_pixel_rs(DWORD rs)
+    {
+        return rs == 7 || rs == 8 || rs == 9 || rs == 14 || rs == 15 || rs == 16 || rs == 19 || rs == 20 ||
+               rs == 23 || rs == 24 || rs == 25 || rs == 26 || rs == 27 || rs == 28 || rs == 29 ||
+               (rs >= 34 && rs <= 38) || (rs >= 52 && rs <= 60) || rs == 128;
+    }
+    static bool is_vertex_rs(DWORD rs)
+    {
+        return rs == 22 || rs == 28 || rs == 29 || rs == 36 || rs == 37 || rs == 38 ||
+               (rs >= 136 && rs <= 152);
+    }
+    static bool valid_prim_type(DWORD pt) { return pt >= 1 && pt <= 6; }
+    static bool valid_fvf(DWORD fvf)
+    {
+        DWORD pos = fvf & 0x0Eu /* D3DFVF_POSITION_MASK */;
+        return pos == 0x02u /* XYZ */ || pos == 0x04u /* XYZRHW */ || pos == 0x06u /* XYZB1 */ ||
+               pos == 0x08u /* XYZB2 */ || pos == 0x0Au /* XYZB3 */ || pos == 0x0Cu /* XYZB4 */ ||
+               pos == 0x0Eu /* XYZB5 */;
+    }
+
+    pthread_mutex_t dev_mtx_ = PTHREAD_MUTEX_INITIALIZER;
+    GUID dev_guid_ = IID_IDirect3DHALDevice;
+    bool d7vk_shell_ = false;
+    bool in_scene_ = false;
+    D3DViewport7_ vp_{};
+    D3DMaterial7_ mat_{};
+    D3DClipStatus7_ clip_status_{ 0, 0, 2048.0f, 0.0f, 2048.0f, 0.0f, 1.0f, 0.0f };
+    float clip_planes_[kMaxClipPlanes][4] = {};
+    std::unordered_map<DWORD, Mat4> transforms_;
+    std::unordered_map<DWORD, LightEntry> lights_;
+    std::unordered_map<DWORD, DWORD> render_states_;
+    std::unordered_map<DWORD, DWORD> tss_[kMaxStages];
+    Surface *textures_[kMaxStages] = {};
+    bool recording_ = false;
+    std::unique_ptr<StateBlock> rec_sb_;
+    DWORD next_sb_handle_ = 1;
+    std::unordered_map<DWORD, std::unique_ptr<StateBlock>> state_blocks_;
+
 public:
     LONG refs = 1;
     DirectDraw *d;
     Surface *target;
-    Device7(DirectDraw *dd, Surface *t) : d(dd), target(t) { d->i7.AddRef(); surf_addref(t); }
+    Device7(DirectDraw *dd, Surface *t, const GUID &guid = IID_IDirect3DHALDevice, bool d7vk_shell = false)
+        : dev_guid_(guid), d7vk_shell_(d7vk_shell), d(dd), target(t)
+    {
+        d->i7.AddRef();
+        surf_addref(t);
+        vp_ = { 0, 0, t->desc.dwWidth, t->desc.dwHeight, 0.0f, 1.0f };
+    }
+    ~Device7()
+    {
+        state_blocks_.clear();
+        rec_sb_.reset();
+        for (DWORD i = 0; i < kMaxStages; i++) {
+            if (textures_[i]) { surf_release(textures_[i]); textures_[i] = nullptr; }
+        }
+        pthread_mutex_destroy(&dev_mtx_);
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -3869,8 +4082,97 @@ public:
     ULONG WINAPI Release() override
     {
         LONG n = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-        if (!n) { surf_release(target); d->i7.Release(); delete this; }
+        if (!n) {
+            Surface *t = target;
+            DirectDraw *dd = d;
+            delete this;
+            surf_release(t);
+            dd->i7.Release();
+        }
         return (ULONG)(n < 0 ? 0 : n);
+    }
+
+    HRESULT WINAPI GetCaps(void *pdesc) override
+    {
+        if (!pdesc || !tt_mem_writable(pdesc, sizeof(D3DDeviceDesc7_))) return DDERR_INVALIDPARAMS;
+        D3DDeviceDesc7_ desc{};
+        desc.dwDevCaps = 0x0001055Bu; /* FLOATTLVERTEX|SORTINCREASINGZ|SORTEXACT|TLVERTEXSYSTEMMEMORY|TEXTURESYSTEMMEMORY|DRAWPRIMTLVERTEX|HWTRANSFORMANDLIGHT */
+        desc.dpcLineCaps.dwSize = sizeof(D3DPrimCaps7_);
+        desc.dpcLineCaps.misc = 0x3Eu;
+        desc.dpcLineCaps.raster = 0x101u;
+        desc.dpcLineCaps.zcmp = 0xFFu;
+        desc.dpcLineCaps.srcb = desc.dpcLineCaps.dstb = 0x1FFFu;
+        desc.dpcLineCaps.acmp = 0xFFu;
+        desc.dpcLineCaps.shade = 0xFFFFu;
+        desc.dpcLineCaps.texcaps = 0x27u; /* PERSPECTIVE|POW2|ALPHA|TRANSPARENCY */
+        desc.dpcLineCaps.texflt = 0x3Fu;
+        desc.dpcLineCaps.texbld = 0xFFu;
+        desc.dpcLineCaps.texaddr = 0x3Fu;
+        desc.dpcTriCaps = desc.dpcLineCaps;
+        desc.dwDeviceRenderBitDepth = 0xF00u; /* 8|16|24|32 */
+        desc.dwDeviceZBufferBitDepth = 0xD00u; /* 16|24|32 */
+        desc.dwMinTextureWidth = desc.dwMinTextureHeight = 1;
+        desc.dwMaxTextureWidth = desc.dwMaxTextureHeight = 4096;
+        desc.dwMaxTextureRepeat = 8192;
+        desc.dwMaxTextureAspectRatio = 4096;
+        desc.dwMaxAnisotropy = 16;
+        desc.dvGuardBandLeft = -32768.0f;
+        desc.dvGuardBandTop = -32768.0f;
+        desc.dvGuardBandRight = 32768.0f;
+        desc.dvGuardBandBottom = 32768.0f;
+        desc.dwStencilCaps = 0xFFu;
+        desc.dwFVFCaps = 8u; /* 8 texcoords */
+        desc.dwTextureOpCaps = 0x00FFFFFFu;
+        desc.wMaxTextureBlendStages = (WORD)kMaxStages;
+        desc.wMaxSimultaneousTextures = (WORD)kMaxStages;
+        desc.dwMaxActiveLights = 8;
+        desc.dvMaxVertexW = 1e10f;
+        desc.deviceGUID = dev_guid_;
+        desc.wMaxUserClipPlanes = (WORD)kMaxClipPlanes;
+        desc.wMaxVertexBlendMatrices = 4;
+        desc.dwVertexProcessingCaps = 0x3Bu; /* TEXGEN|MATERIALSOURCE7|VERTEXFOG|DIRECTIONALLIGHTS|POSITIONALLIGHTS|LOCALVIEWER */
+        memcpy(pdesc, &desc, sizeof(desc));
+        return DD_OK;
+    }
+
+    HRESULT WINAPI EnumTextureFormats(void *cb_p, void *ctx) override
+    {
+        if (!cb_p || !tt_mem_readable(cb_p, 1)) return DDERR_INVALIDPARAMS;
+        typedef HRESULT (WINAPI *enum_pf_cb_t)(DDPIXELFORMAT *, void *);
+        enum_pf_cb_t cb = (enum_pf_cb_t)cb_p;
+        static const DDPIXELFORMAT fmts[] = {
+            { sizeof(DDPIXELFORMAT), DDPF_RGB, 0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
+            { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, 32, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u },
+            { sizeof(DDPIXELFORMAT), DDPF_RGB, 0, 16, 0xF800u, 0x07E0u, 0x001Fu, 0 },
+            { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, 16, 0x7C00u, 0x03E0u, 0x001Fu, 0x8000u },
+            { sizeof(DDPIXELFORMAT), DDPF_RGB | DDPF_ALPHAPIXELS, 0, 16, 0x0F00u, 0x00F0u, 0x000Fu, 0xF000u },
+            { sizeof(DDPIXELFORMAT), DDPF_RGB, 0, 24, 0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0 },
+        };
+        AddRef();
+        for (const auto &f : fmts) {
+            DDPIXELFORMAT local = f;
+            HRESULT r = 0;
+            { tt::AppCall app; r = cb(&local, ctx); }
+            if (r == 0 /* D3DENUMRET_CANCEL */) break;
+        }
+        Release();
+        return DD_OK;
+    }
+
+    HRESULT WINAPI BeginScene() override
+    {
+        if (d7vk_shell_) return DDERR_UNSUPPORTED;   /* d7vk draws itself (tests/ddraw.c:1750) */
+        tt::ScopedLock l(dev_mtx_);
+        if (in_scene_) return D3DERR_SCENE_IN_SCENE;
+        in_scene_ = true;
+        return DD_OK;
+    }
+    HRESULT WINAPI EndScene() override
+    {
+        tt::ScopedLock l(dev_mtx_);
+        if (!in_scene_) return D3DERR_SCENE_NOT_IN_SCENE;
+        in_scene_ = false;
+        return DD_OK;
     }
     HRESULT WINAPI GetDirect3D(void **out) override
     {
@@ -3879,11 +4181,584 @@ public:
         *out = static_cast<ID3D7 *>(&d->d3d7);
         return DD_OK;
     }
+    HRESULT WINAPI SetRenderTarget(void *surface, DWORD flags) override
+    {
+        if (flags) return DDERR_INVALIDPARAMS;
+        auto sp = to_surface(surface);
+        if (!sp) return DDERR_INVALIDPARAMS;
+        Surface *ns = nullptr;
+        DWORD w = 0, h = 0;
+        {
+            Guard g;
+            ns = sp.get();
+            if (ns->dd != d) return DDERR_INVALIDPARAMS;
+            if (!(ns->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
+            if (ns->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
+            w = ns->desc.dwWidth;
+            h = ns->desc.dwHeight;
+            surf_addref(ns);
+        }
+        Surface *old_t = nullptr;
+        {
+            tt::ScopedLock l(dev_mtx_);
+            old_t = target;
+            target = ns;
+            vp_ = { 0, 0, w, h, 0.0f, 1.0f };
+        }
+        if (old_t) surf_release(old_t);
+        return DD_OK;
+    }
     HRESULT WINAPI GetRenderTarget(void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return DDERR_INVALIDPARAMS;
-        surf_iface_addref(target, 7);
-        *out = surf_iface(target, 7);
+        Surface *t = nullptr;
+        { tt::ScopedLock l(dev_mtx_); t = target; surf_iface_addref(t, 7); }
+        *out = surf_iface(t, 7);
+        return DD_OK;
+    }
+    HRESULT WINAPI Clear(DWORD count, RECT *rects, DWORD flags, DWORD color, float z, DWORD stencil) override
+    {
+        if (count && !rects) return DDERR_INVALIDPARAMS;
+        if (!count && rects) return DDERR_INVALIDPARAMS;
+        if (!(flags & 7u /* TARGET|ZBUFFER|STENCIL */) || (flags & ~7u)) return DDERR_INVALIDPARAMS;
+        if ((flags & 2u /* D3DCLEAR_ZBUFFER */) && (z < 0.0f || z > 1.0f || !(z == z))) return DDERR_INVALIDPARAMS;
+        std::vector<RECT> rlist;
+        if (count) {
+            size_t bytes = 0;
+            if (!tt::checked_mul((size_t)count, sizeof(RECT), &bytes) || !tt_mem_readable(rects, bytes))
+                return DDERR_INVALIDPARAMS;
+            rlist.resize(count);
+            memcpy(rlist.data(), rects, bytes);
+        }
+        Surface *t = nullptr;
+        D3DViewport7_ vp{};
+        {
+            tt::ScopedLock l(dev_mtx_);
+            t = target;
+            surf_addref(t);
+            vp = vp_;
+        }
+        RECT vp_rc = { (LONG)vp.dwX, (LONG)vp.dwY, (LONG)(vp.dwX + vp.dwWidth), (LONG)(vp.dwY + vp.dwHeight) };
+        if (rlist.empty()) rlist.push_back(vp_rc);
+        HRESULT hr = DD_OK;
+        {
+            Guard g;
+            Surface *zbuf = nullptr;
+            for (Surface *a : t->attached) {
+                if (a && (a->desc.caps.dwCaps & DDSCAPS_ZBUFFER)) { zbuf = a; break; }
+            }
+            if ((flags & (2u | 4u)) && !zbuf) {
+                hr = D3DERR_ZBUFFER_NOTPRESENT;
+            } else {
+                if ((flags & 1u /* D3DCLEAR_TARGET */) && t->st && t->st->bits) {
+                    RECT full = full_rect(t);
+                    RECT bound = rect_and(full, vp_rc);
+                    DWORD px = pack_argb_to_fmt(color, t->fmt);
+                    for (const RECT &rc : rlist) {
+                        RECT cl = rect_and(rc, bound);
+                        if (!rect_empty(cl)) fill(t, cl, px);
+                    }
+                }
+                if ((flags & (2u | 4u)) && zbuf && zbuf->st && zbuf->st->bits) {
+                    RECT full = full_rect(zbuf);
+                    RECT bound = rect_and(full, vp_rc);
+                    DWORD vm = fmt_value_mask(zbuf->fmt);
+                    DWORD zmask = zbuf->desc.pf.dwGBitMask & vm;
+                    if (!zmask) zmask = vm;
+                    DWORD smask = zbuf->desc.pf.dwBBitMask & vm;
+                    DWORD val = 0, keep = vm;
+                    if (flags & 2u) {
+                        int sh = __builtin_ctz(zmask);
+                        DWORD maxz = zmask >> sh;
+                        DWORD zv = (DWORD)((double)z * (double)maxz + 0.5);
+                        if (zv > maxz) zv = maxz;
+                        val |= (zv << sh) & zmask;
+                        keep &= ~zmask;
+                    }
+                    if ((flags & 4u) && smask) {
+                        int sh = __builtin_ctz(smask);
+                        val |= (stencil << sh) & smask;
+                        keep &= ~smask;
+                    }
+                    for (const RECT &rc : rlist) {
+                        RECT cl = rect_and(rc, bound);
+                        if (!rect_empty(cl)) fill(zbuf, cl, val, keep);
+                    }
+                }
+            }
+        }
+        surf_release(t);
+        return hr;
+    }
+    HRESULT WINAPI SetTransform(DWORD state, const float *matrix) override
+    {
+        if (!matrix || !tt_mem_readable(matrix, sizeof(Mat4))) return DDERR_INVALIDPARAMS;
+        Mat4 m{};
+        memcpy(&m, matrix, sizeof(m));
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->transforms[state] = m; return DD_OK; }
+        transforms_[state] = m;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetTransform(DWORD state, float *matrix) override
+    {
+        if (!matrix || !tt_mem_writable(matrix, sizeof(Mat4))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        auto it = transforms_.find(state);
+        Mat4 m = (it != transforms_.end()) ? it->second : identity_mat();
+        memcpy(matrix, &m, sizeof(m));
+        return DD_OK;
+    }
+    HRESULT WINAPI MultiplyTransform(DWORD state, const float *matrix) override
+    {
+        if (!matrix || !tt_mem_readable(matrix, sizeof(Mat4))) return DDERR_INVALIDPARAMS;
+        Mat4 rhs{};
+        memcpy(&rhs, matrix, sizeof(rhs));
+        tt::ScopedLock l(dev_mtx_);
+        auto it = transforms_.find(state);
+        Mat4 cur = (it != transforms_.end()) ? it->second : identity_mat();
+        Mat4 res = mul_mat(rhs, cur);
+        if (recording_ && rec_sb_) { rec_sb_->transforms[state] = res; return DD_OK; }
+        transforms_[state] = res;
+        return DD_OK;
+    }
+    HRESULT WINAPI SetViewport(const void *vp) override
+    {
+        if (!vp || !tt_mem_readable(vp, sizeof(D3DViewport7_))) return DDERR_INVALIDPARAMS;
+        D3DViewport7_ v{};
+        memcpy(&v, vp, sizeof(v));
+        if (v.dwWidth == 0 || v.dwHeight == 0) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->has_vp = true; rec_sb_->vp = v; return DD_OK; }
+        vp_ = v;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetViewport(void *vp) override
+    {
+        if (!vp || !tt_mem_writable(vp, sizeof(D3DViewport7_))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        memcpy(vp, &vp_, sizeof(vp_));
+        return DD_OK;
+    }
+    HRESULT WINAPI SetMaterial(const void *mat) override
+    {
+        if (!mat || !tt_mem_readable(mat, sizeof(D3DMaterial7_))) return DDERR_INVALIDPARAMS;
+        D3DMaterial7_ m{};
+        memcpy(&m, mat, sizeof(m));
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->has_mat = true; rec_sb_->mat = m; return DD_OK; }
+        mat_ = m;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetMaterial(void *mat) override
+    {
+        if (!mat || !tt_mem_writable(mat, sizeof(D3DMaterial7_))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        memcpy(mat, &mat_, sizeof(mat_));
+        return DD_OK;
+    }
+    HRESULT WINAPI SetLight(DWORD idx, const void *light) override
+    {
+        if (!light || !tt_mem_readable(light, sizeof(D3DLight7_))) return DDERR_INVALIDPARAMS;
+        D3DLight7_ lt{};
+        memcpy(&lt, light, sizeof(lt));
+        if (lt.dltType < 1 || lt.dltType > 3) return DDERR_INVALIDPARAMS;
+        if (lt.dltType != 3 /* D3DLIGHT_DIRECTIONAL */) {
+            if (lt.atten0 < 0.0f || lt.atten1 < 0.0f || lt.atten2 < 0.0f) return DDERR_INVALIDPARAMS;
+        }
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->lights[idx] = lt; return DD_OK; }
+        lights_[idx].light = lt;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetLight(DWORD idx, void *light) override
+    {
+        if (!light || !tt_mem_writable(light, sizeof(D3DLight7_))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        auto it = lights_.find(idx);
+        if (it == lights_.end()) return DDERR_INVALIDPARAMS;
+        memcpy(light, &it->second.light, sizeof(D3DLight7_));
+        return DD_OK;
+    }
+    HRESULT WINAPI LightEnable(DWORD idx, BOOL enable) override
+    {
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->light_enables[idx] = (enable != 0); return DD_OK; }
+        auto it = lights_.find(idx);
+        if (it == lights_.end()) {
+            LightEntry entry{};
+            entry.light = default_light();
+            entry.enabled = (enable != 0);
+            lights_.emplace(idx, entry);
+        } else {
+            it->second.enabled = (enable != 0);
+        }
+        return DD_OK;
+    }
+    HRESULT WINAPI GetLightEnable(DWORD idx, BOOL *enable) override
+    {
+        if (!enable || !tt_mem_writable(enable, sizeof(BOOL))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        auto it = lights_.find(idx);
+        if (it == lights_.end()) return DDERR_INVALIDPARAMS;
+        *enable = it->second.enabled ? TRUE : FALSE;
+        return DD_OK;
+    }
+    HRESULT WINAPI SetRenderState(DWORD state, DWORD value) override
+    {
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->has_rs = true; rec_sb_->rs[state] = value; return DD_OK; }
+        render_states_[state] = value;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetRenderState(DWORD state, DWORD *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        auto it = render_states_.find(state);
+        *value = (it != render_states_.end()) ? it->second : default_render_state(state);
+        return DD_OK;
+    }
+    HRESULT WINAPI BeginStateBlock() override
+    {
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_) return D3DERR_INBEGIN;
+        rec_sb_ = std::make_unique<StateBlock>();
+        recording_ = true;
+        return DD_OK;
+    }
+    HRESULT WINAPI EndStateBlock(DWORD *handle) override
+    {
+        if (!handle || !tt_mem_writable(handle, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        if (!recording_ || !rec_sb_) return D3DERR_NOTINBEGIN;
+        DWORD h = next_sb_handle_++;
+        if (h == 0) h = next_sb_handle_++;
+        state_blocks_.emplace(h, std::move(rec_sb_));
+        recording_ = false;
+        *handle = h;
+        return DD_OK;
+    }
+    HRESULT WINAPI CreateStateBlock(DWORD sb_type, DWORD *handle) override
+    {
+        if (!handle || !tt_mem_writable(handle, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        if (sb_type < 1 || sb_type > 3) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_) return D3DERR_INBEGIN;
+        auto sb = std::make_unique<StateBlock>();
+        for (const auto &kv : render_states_) {
+            if (sb_type == 1 || (sb_type == 2 && is_pixel_rs(kv.first)) || (sb_type == 3 && is_vertex_rs(kv.first))) {
+                sb->has_rs = true;
+                sb->rs[kv.first] = kv.second;
+            }
+        }
+        if (sb_type == 1 || sb_type == 2) {
+            sb->has_tss = true;
+            for (DWORD s = 0; s < kMaxStages; s++) sb->tss[s] = tss_[s];
+        }
+        if (sb_type == 1) {
+            sb->has_tex = true;
+            for (DWORD s = 0; s < kMaxStages; s++) {
+                sb->tex_mask |= (1u << s);
+                sb->tex[s] = textures_[s];
+                if (sb->tex[s]) surf_addref(sb->tex[s]);
+            }
+            sb->has_vp = true; sb->vp = vp_;
+            sb->has_mat = true; sb->mat = mat_;
+            sb->transforms = transforms_;
+        }
+        if (sb_type == 1 || sb_type == 3) {
+            for (const auto &kv : lights_) {
+                sb->lights[kv.first] = kv.second.light;
+                sb->light_enables[kv.first] = kv.second.enabled;
+            }
+            sb->has_clip = true;
+            sb->clip_mask = (1u << kMaxClipPlanes) - 1u;
+            memcpy(sb->clip_planes, clip_planes_, sizeof(clip_planes_));
+        }
+        DWORD h = next_sb_handle_++;
+        if (h == 0) h = next_sb_handle_++;
+        state_blocks_.emplace(h, std::move(sb));
+        *handle = h;
+        return DD_OK;
+    }
+    HRESULT WINAPI ApplyStateBlock(DWORD handle) override
+    {
+        Surface *drop[kMaxStages] = {};
+        {
+            tt::ScopedLock l(dev_mtx_);
+            auto it = state_blocks_.find(handle);
+            if (it == state_blocks_.end()) return DDERR_INVALIDPARAMS;
+            const StateBlock &sb = *it->second;
+            for (const auto &kv : sb.rs) render_states_[kv.first] = kv.second;
+            for (DWORD s = 0; s < kMaxStages; s++)
+                for (const auto &kv : sb.tss[s]) tss_[s][kv.first] = kv.second;
+            for (const auto &kv : sb.transforms) transforms_[kv.first] = kv.second;
+            for (const auto &kv : sb.lights) lights_[kv.first].light = kv.second;
+            for (const auto &kv : sb.light_enables) {
+                auto lit = lights_.find(kv.first);
+                if (lit == lights_.end()) lights_.emplace(kv.first, LightEntry{ default_light(), kv.second });
+                else lit->second.enabled = kv.second;
+            }
+            if (sb.has_vp) vp_ = sb.vp;
+            if (sb.has_mat) mat_ = sb.mat;
+            if (sb.clip_mask) {
+                for (DWORD i = 0; i < kMaxClipPlanes; i++)
+                    if (sb.clip_mask & (1u << i)) memcpy(clip_planes_[i], sb.clip_planes[i], sizeof(clip_planes_[i]));
+            }
+            for (DWORD s = 0; s < kMaxStages; s++) {
+                if (sb.tex_mask & (1u << s)) {
+                    drop[s] = textures_[s];
+                    textures_[s] = sb.tex[s];
+                    if (textures_[s]) surf_addref(textures_[s]);
+                }
+            }
+        }
+        for (DWORD s = 0; s < kMaxStages; s++) if (drop[s]) surf_release(drop[s]);
+        return DD_OK;
+    }
+    HRESULT WINAPI CaptureStateBlock(DWORD handle) override
+    {
+        Surface *drop[kMaxStages] = {};
+        {
+            tt::ScopedLock l(dev_mtx_);
+            auto it = state_blocks_.find(handle);
+            if (it == state_blocks_.end()) return DDERR_INVALIDPARAMS;
+            StateBlock &sb = *it->second;
+            for (auto &kv : sb.rs) {
+                auto cur = render_states_.find(kv.first);
+                kv.second = (cur != render_states_.end()) ? cur->second : default_render_state(kv.first);
+            }
+            for (DWORD s = 0; s < kMaxStages; s++) {
+                for (auto &kv : sb.tss[s]) {
+                    auto cur = tss_[s].find(kv.first);
+                    kv.second = (cur != tss_[s].end()) ? cur->second : default_tss(s, kv.first);
+                }
+            }
+            for (auto &kv : sb.transforms) {
+                auto cur = transforms_.find(kv.first);
+                kv.second = (cur != transforms_.end()) ? cur->second : identity_mat();
+            }
+            for (auto &kv : sb.lights) {
+                auto cur = lights_.find(kv.first);
+                if (cur != lights_.end()) kv.second = cur->second.light;
+            }
+            for (auto &kv : sb.light_enables) {
+                auto cur = lights_.find(kv.first);
+                kv.second = (cur != lights_.end()) ? cur->second.enabled : false;
+            }
+            if (sb.has_vp) sb.vp = vp_;
+            if (sb.has_mat) sb.mat = mat_;
+            for (DWORD i = 0; i < kMaxClipPlanes; i++)
+                if (sb.clip_mask & (1u << i)) memcpy(sb.clip_planes[i], clip_planes_[i], sizeof(clip_planes_[i]));
+            for (DWORD s = 0; s < kMaxStages; s++) {
+                if (sb.tex_mask & (1u << s)) {
+                    drop[s] = sb.tex[s];
+                    sb.tex[s] = textures_[s];
+                    if (sb.tex[s]) surf_addref(sb.tex[s]);
+                }
+            }
+        }
+        for (DWORD s = 0; s < kMaxStages; s++) if (drop[s]) surf_release(drop[s]);
+        return DD_OK;
+    }
+    HRESULT WINAPI DeleteStateBlock(DWORD handle) override
+    {
+        std::unique_ptr<StateBlock> victim;
+        {
+            tt::ScopedLock l(dev_mtx_);
+            auto it = state_blocks_.find(handle);
+            if (it == state_blocks_.end()) return DDERR_INVALIDPARAMS;
+            victim = std::move(it->second);
+            state_blocks_.erase(it);
+        }
+        return DD_OK;
+    }
+    HRESULT WINAPI PreLoad(void *surface) override
+    {
+        auto sp = to_surface(surface);
+        if (!sp) return DDERR_INVALIDPARAMS;
+        Guard g;
+        return (sp->dd == d) ? DD_OK : DDERR_INVALIDPARAMS;
+    }
+    HRESULT WINAPI DrawPrimitive(DWORD ptype, DWORD fvf, void *verts, DWORD vcount, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
+        if (vcount && (!verts || !tt_mem_readable(verts, 1))) return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI DrawIndexedPrimitive(DWORD ptype, DWORD fvf, void *verts, DWORD vcount, WORD *indices, DWORD icount, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
+        if (vcount && (!verts || !tt_mem_readable(verts, 1))) return DDERR_INVALIDPARAMS;
+        size_t ibytes = 0;
+        if (icount && (!indices || !tt::checked_mul((size_t)icount, sizeof(WORD), &ibytes) || !tt_mem_readable(indices, ibytes)))
+            return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI SetClipStatus(const void *status) override
+    {
+        if (!status || !tt_mem_readable(status, sizeof(D3DClipStatus7_))) return DDERR_INVALIDPARAMS;
+        D3DClipStatus7_ cs{};
+        memcpy(&cs, status, sizeof(cs));
+        tt::ScopedLock l(dev_mtx_);
+        if (cs.dwFlags & 1u /* STATUS */) clip_status_.dwStatus = cs.dwStatus;
+        if (cs.dwFlags & 2u /* EXTENTS2 */) { clip_status_.minx = cs.minx; clip_status_.maxx = cs.maxx; clip_status_.miny = cs.miny; clip_status_.maxy = cs.maxy; }
+        if (cs.dwFlags & 4u /* EXTENTS3 */) { clip_status_.minz = cs.minz; clip_status_.maxz = cs.maxz; }
+        clip_status_.dwFlags = cs.dwFlags;
+        return DD_OK;
+    }
+    HRESULT WINAPI GetClipStatus(void *status) override
+    {
+        if (!status || !tt_mem_writable(status, sizeof(D3DClipStatus7_))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        memcpy(status, &clip_status_, sizeof(clip_status_));
+        return DD_OK;
+    }
+    HRESULT WINAPI DrawPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
+        if (!strided || !tt_mem_readable(strided, sizeof(D3DPtrStride7_))) return DDERR_INVALIDPARAMS;
+        D3DPtrStride7_ pos{};
+        memcpy(&pos, strided, sizeof(pos));
+        if (vcount && (!pos.lpvData || !tt_mem_readable(pos.lpvData, 1))) return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI DrawIndexedPrimitiveStrided(DWORD ptype, DWORD fvf, const void *strided, DWORD vcount, WORD *indices, DWORD icount, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!valid_fvf(fvf)) return D3DERR_INVALIDVERTEXTYPE;
+        if (!strided || !tt_mem_readable(strided, sizeof(D3DPtrStride7_))) return DDERR_INVALIDPARAMS;
+        D3DPtrStride7_ pos{};
+        memcpy(&pos, strided, sizeof(pos));
+        if (vcount && (!pos.lpvData || !tt_mem_readable(pos.lpvData, 1))) return DDERR_INVALIDPARAMS;
+        size_t ibytes = 0;
+        if (icount && (!indices || !tt::checked_mul((size_t)icount, sizeof(WORD), &ibytes) || !tt_mem_readable(indices, ibytes)))
+            return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI DrawPrimitiveVB(DWORD ptype, void *vb, DWORD, DWORD, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!vb || !tt_probe_com_iface(vb, 3, true)) return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI DrawIndexedPrimitiveVB(DWORD ptype, void *vb, DWORD, DWORD, WORD *indices, DWORD icount, DWORD) override
+    {
+        if (!valid_prim_type(ptype)) return D3DERR_INVALIDPRIMITIVETYPE;
+        if (!vb || !tt_probe_com_iface(vb, 3, true)) return DDERR_INVALIDPARAMS;
+        size_t ibytes = 0;
+        if (icount && (!indices || !tt::checked_mul((size_t)icount, sizeof(WORD), &ibytes) || !tt_mem_readable(indices, ibytes)))
+            return DDERR_INVALIDPARAMS;
+        return DD_OK;
+    }
+    HRESULT WINAPI ComputeSphereVisibility(const void *centers, const float *radii, DWORD count, DWORD flags, DWORD *ret) override
+    {
+        if (flags) return DDERR_INVALIDPARAMS;
+        if (!count) return DD_OK;
+        size_t cbytes = 0, rbytes = 0, obytes = 0;
+        if (!centers || !radii || !ret ||
+            !tt::checked_mul((size_t)count, 3 * sizeof(float), &cbytes) || !tt_mem_readable(centers, cbytes) ||
+            !tt::checked_mul((size_t)count, sizeof(float), &rbytes) || !tt_mem_readable(radii, rbytes) ||
+            !tt::checked_mul((size_t)count, sizeof(DWORD), &obytes) || !tt_mem_writable(ret, obytes))
+            return DDERR_INVALIDPARAMS;
+        Mat4 wvp;
+        {
+            tt::ScopedLock l(dev_mtx_);
+            auto get_m = [&](DWORD k) { auto it = transforms_.find(k); return it != transforms_.end() ? it->second : identity_mat(); };
+            wvp = mul_mat(mul_mat(get_m(1 /* WORLD */), get_m(2 /* VIEW */)), get_m(3 /* PROJECTION */));
+        }
+        /* Extract 6 clip planes in object space from WVP columns: left/right/top/bottom/front/back */
+        float planes[6][4] = {
+            { wvp.m[3] + wvp.m[0], wvp.m[7] + wvp.m[4], wvp.m[11] + wvp.m[8],  wvp.m[15] + wvp.m[12] }, /* LEFT: x >= -w */
+            { wvp.m[3] - wvp.m[0], wvp.m[7] - wvp.m[4], wvp.m[11] - wvp.m[8],  wvp.m[15] - wvp.m[12] }, /* RIGHT: x <= w */
+            { wvp.m[3] - wvp.m[1], wvp.m[7] - wvp.m[5], wvp.m[11] - wvp.m[9],  wvp.m[15] - wvp.m[13] }, /* TOP: y <= w */
+            { wvp.m[3] + wvp.m[1], wvp.m[7] + wvp.m[5], wvp.m[11] + wvp.m[9],  wvp.m[15] + wvp.m[13] }, /* BOTTOM: y >= -w */
+            { wvp.m[2],            wvp.m[6],            wvp.m[10],             wvp.m[14]             }, /* FRONT: z >= 0 */
+            { wvp.m[3] - wvp.m[2], wvp.m[7] - wvp.m[6], wvp.m[11] - wvp.m[10], wvp.m[15] - wvp.m[14] }, /* BACK: z <= w */
+        };
+        for (int p = 0; p < 6; p++) {
+            float len = sqrtf(planes[p][0]*planes[p][0] + planes[p][1]*planes[p][1] + planes[p][2]*planes[p][2]);
+            if (len > 0.0f) { for (int k = 0; k < 4; k++) planes[p][k] /= len; }
+        }
+        const float *cptr = (const float *)centers;
+        for (DWORD i = 0; i < count; i++) {
+            float cx = cptr[i * 3 + 0], cy = cptr[i * 3 + 1], cz = cptr[i * 3 + 2], r = radii[i];
+            DWORD vis = 0;
+            for (int p = 0; p < 6; p++) {
+                float dist = planes[p][0]*cx + planes[p][1]*cy + planes[p][2]*cz + planes[p][3];
+                if (dist < -r) vis |= (1u << p) | (1u << (p + 12)); /* UNION + INTERSECTION (fully outside) */
+                else if (dist < r) vis |= (1u << p);                /* UNION (intersecting plane) */
+            }
+            ret[i] = vis;
+        }
+        return DD_OK;
+    }
+    HRESULT WINAPI GetTexture(DWORD stage, void **surface) override
+    {
+        if (!surface || !tt_mem_writable(surface, sizeof(*surface))) return DDERR_INVALIDPARAMS;
+        *surface = nullptr;
+        if (stage >= kMaxStages) return DDERR_INVALIDPARAMS;
+        Surface *s = nullptr;
+        {
+            tt::ScopedLock l(dev_mtx_);
+            s = textures_[stage];
+            if (s) surf_iface_addref(s, 7);
+        }
+        if (s) *surface = surf_iface(s, 7);
+        return DD_OK;
+    }
+    HRESULT WINAPI SetTexture(DWORD stage, void *surface) override
+    {
+        if (stage >= kMaxStages) return DDERR_INVALIDPARAMS;
+        Surface *ns = nullptr;
+        if (surface) {
+            auto sp = to_surface(surface);
+            if (!sp) return DDERR_INVALIDPARAMS;
+            Guard g;
+            if (sp->dd != d) return DDERR_INVALIDPARAMS;
+            ns = sp.get();
+            surf_addref(ns);
+        }
+        Surface *old = nullptr;
+        {
+            tt::ScopedLock l(dev_mtx_);
+            if (recording_ && rec_sb_) {
+                old = rec_sb_->tex[stage];
+                rec_sb_->tex[stage] = ns;
+                rec_sb_->tex_mask |= (1u << stage);
+                rec_sb_->has_tex = true;
+            } else {
+                old = textures_[stage];
+                textures_[stage] = ns;
+            }
+        }
+        if (old) surf_release(old);
+        return DD_OK;
+    }
+    HRESULT WINAPI GetTextureStageState(DWORD stage, DWORD type, DWORD *value) override
+    {
+        if (stage >= kMaxStages || !value || !tt_mem_writable(value, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        auto it = tss_[stage].find(type);
+        *value = (it != tss_[stage].end()) ? it->second : default_tss(stage, type);
+        return DD_OK;
+    }
+    HRESULT WINAPI SetTextureStageState(DWORD stage, DWORD type, DWORD value) override
+    {
+        if (stage >= kMaxStages) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) { rec_sb_->has_tss = true; rec_sb_->tss[stage][type] = value; return DD_OK; }
+        tss_[stage][type] = value;
+        return DD_OK;
+    }
+    HRESULT WINAPI ValidateDevice(DWORD *passes) override
+    {
+        if (!passes || !tt_mem_writable(passes, sizeof(DWORD))) return DDERR_INVALIDPARAMS;
+        *passes = 1;
         return DD_OK;
     }
     HRESULT WINAPI Load(void *dst, POINT *dst_point, void *src, RECT *src_rect, DWORD flags) override
@@ -3903,6 +4778,37 @@ public:
         if ((dst && !ds) || (src && !ss)) return DDERR_INVALIDPARAMS;
         Guard g;
         return device_load(ds.get(), dst_point ? &dpt_loc : nullptr, ss.get(), src_rect ? &srect_loc : nullptr);
+    }
+    HRESULT WINAPI SetClipPlane(DWORD idx, const float *plane) override
+    {
+        if (idx >= kMaxClipPlanes || !plane || !tt_mem_readable(plane, 4 * sizeof(float))) return DDERR_INVALIDPARAMS;
+        float eq[4];
+        memcpy(eq, plane, sizeof(eq));
+        tt::ScopedLock l(dev_mtx_);
+        if (recording_ && rec_sb_) {
+            rec_sb_->has_clip = true;
+            rec_sb_->clip_mask |= (1u << idx);
+            memcpy(rec_sb_->clip_planes[idx], eq, sizeof(eq));
+            return DD_OK;
+        }
+        memcpy(clip_planes_[idx], eq, sizeof(eq));
+        return DD_OK;
+    }
+    HRESULT WINAPI GetClipPlane(DWORD idx, float *plane) override
+    {
+        if (idx >= kMaxClipPlanes || !plane || !tt_mem_writable(plane, 4 * sizeof(float))) return DDERR_INVALIDPARAMS;
+        tt::ScopedLock l(dev_mtx_);
+        memcpy(plane, clip_planes_[idx], 4 * sizeof(float));
+        return DD_OK;
+    }
+    HRESULT WINAPI GetInfo(DWORD info_id, void *info, DWORD info_size) override
+    {
+        if (!info || !info_size || !tt_mem_writable(info, info_size)) return DDERR_INVALIDPARAMS;
+        if (info_id >= 1 && info_id <= 3) {
+            memset(info, 0, info_size);
+            return DD_OK;
+        }
+        return S_FALSE;
     }
 };
 
@@ -4079,7 +4985,7 @@ HRESULT D3D7Iface::CreateDevice(const GUID &clsid, void *surface, void **out)
     if (!t || t->dd != d) return DDERR_INVALIDPARAMS;
     if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
     if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
-    *out = static_cast<IDev7 *>(new Device7(d, t));
+    *out = static_cast<IDev7 *>(new Device7(d, t, cid, true));
     return DD_OK;
 }
 
@@ -5383,7 +6289,7 @@ static HRESULT WINAPI tt_Direct3DCreateDevice(const GUID *rclsid, void *lpD3D, v
         if (!t->dd) return DDERR_INVALIDPARAMS;
         if (!(t->desc.caps.dwCaps & DDSCAPS_3DDEVICE)) return DDERR_INVALIDCAPS;
         if (t->fmt.kind != K_RGB) return DDERR_INVALIDPIXELFORMAT;
-        Device7 *dev = new (std::nothrow) Device7(t->dd, t);
+        Device7 *dev = new (std::nothrow) Device7(t->dd, t, clsid);
         if (!dev) return DDERR_OUTOFMEMORY;
         out_dev = static_cast<tt_ddraw_com::IDev7 *>(dev);
     }
