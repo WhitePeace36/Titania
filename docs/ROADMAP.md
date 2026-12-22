@@ -96,10 +96,11 @@
    - All Win11 CI parity divergences (`WinHttp*`, `WinINet`, `ComCtl32`, `BCrypt`, `MSI` `STGM_SHARE_EXCLUSIVE`, `prntvpt!PTOpenProvider`, `cabinet!FCICreate`) and sanitizer findings (`msvcrt_str` SWAR, cross-thread `user32`/`gdi`/`controls` atomics) fixed, reviewed, and pinned dual-arch.
 3. **Deep Systematic Audit ("Hunt-7") + Dedicated Sibling Scan Phase (Directly After Multi-Stage Fuzzers):**
    - **Hunt-7 Deep Audit (1 dedicated read-only specialist scanner per topic across the entire codebase, covering all Phases 1–7.2):**
-     - **Hot-path bottlenecks** (high-frequency exception/VEH/SEH/syscall/message-pump/loader/WSI/render-loop bottlenecks: extra kernel syscalls like `arch_prctl`, redundant binary searches/table walks/copies, debug-logging hot-path overhead, 0-XMM spills, heap/string allocation churn, cache-line bouncing).
+     - **Hot-path bottlenecks** (high-frequency exception/VEH/SEH/syscall/message-pump/loader/WSI/render-loop bottlenecks: extra kernel syscalls like `arch_prctl`, redundant binary searches/table walks/copies, debug-logging hot-path overhead, 0-XMM spills, cache-line bouncing).
+     - **General performance bottlenecks** (broad CPU/memory/I/O/IPC/Wayland/PipeWire/cold-start bottlenecks, unnecessary allocations/copies, serialization bottlenecks, slow paths & quadratic scans).
      - Deadlocks, lock-order inversions, suspend/signal safety, UAF/reentrancy.
      - Lock contention & multi-thread scaling bottlenecks (global mutexes/rwlocks, O(N²) hot paths, false sharing, thundering herds).
-     - Time shifts & clock inversions (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME`, 32-bit timeout wraps, `EINTR` loops).
+     - **Time & timer shifts / clock inversions** (`CLOCK_REALTIME`/`MONOTONIC`/`BOOTTIME` dual-clock jitter, timer drift/deadline shifts in `SetTimer`/`NtSetTimer`/`timeSetEvent`/waitable/threadpool timers, 32-bit timeout & `GetTickCount` wraps, `EINTR` loops).
      - Code unification & deduplication (shared helpers, eliminating copy-paste divergence).
      - Logic bugs, guest-pointer probing, TOCTOU, CoW `EFAULT`, handle ABA, COM `AppCall`, live `PEB`/`TEB`/`KUSER_SHARED_DATA` & `BOOL`/`BOOLEAN` Win11 ABI parity.
      - Fix, independently review, and pin every verified finding with dual-arch regression tests.
