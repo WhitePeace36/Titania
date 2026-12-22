@@ -837,8 +837,10 @@ static DWORD best_interface(const sockaddr_storage &dst, socklen_t dl, DWORD *id
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list)
         for (const uaddr &a : loc.ss_family == AF_INET ? i.v4 : i.v6) {
-            bool same = loc.ss_family == AF_INET ? ((sockaddr_in *)&a.a)->sin_addr.s_addr == ((sockaddr_in *)&loc)->sin_addr.s_addr
-                                                 : !memcmp(&((sockaddr_in6 *)&a.a)->sin6_addr, &((sockaddr_in6 *)&loc)->sin6_addr, 16);
+            bool same = loc.ss_family == AF_INET
+                ? ((sockaddr_in *)&a.a)->sin_addr.s_addr == ((sockaddr_in *)&loc)->sin_addr.s_addr
+                : !memcmp(&((sockaddr_in6 *)&a.a)->sin6_addr, &((sockaddr_in6 *)&loc)->sin6_addr, 16) &&
+                  (!((sockaddr_in6 *)&loc)->sin6_scope_id || ((sockaddr_in6 *)&loc)->sin6_scope_id == i.index);
             if (same) { *idx = i.index; return NO_ERROR_; }
         }
     return ERR_FILE_NOT_FOUND;
@@ -889,6 +891,8 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
     if (f != AF_INET) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(dst, sizeof(sockaddr_in))) return ERR_INVALID_PARAMETER;
     memcpy(&s, dst, sizeof(sockaddr_in)); s.ss_family = AF_INET;
+    DWORD d4 = ((sockaddr_in *)&s)->sin_addr.s_addr;
+    if ((d4 & 0xFFu) == 0 && d4 != 0) return 1231 /* ERROR_NETWORK_UNREACHABLE */;
     if (!((sockaddr_in *)&s)->sin_port) ((sockaddr_in *)&s)->sin_port = htons(9);
     return best_interface(s, sizeof(sockaddr_in), idx);
 }
@@ -1019,6 +1023,12 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     auto is_v6_lo = [](const uint8_t *a) { static const uint8_t lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }; return !memcmp(a, lo, 16); };
     if (fam == AF_INET6 && dest->u.v6.scope && !is_v6_ll(d) && d[0] != 0xFF) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces();
+    /* Win11 converts InterfaceIndex -> LUID first when InterfaceLuid is NULL, failing with
+     * ERROR_FILE_NOT_FOUND before validating SourceAddress (iphlpapi.c:3916). */
+    const ifc *want = nullptr;
+    if (!luid && index) {
+        if (!find_if(list, 0, index, &want)) return ERR_FILE_NOT_FOUND;
+    }
     const uint8_t *s = nullptr;
     const ifc *src_if = nullptr;
     static const uint8_t zero[16] = {};
@@ -1040,11 +1050,8 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
             s = cand;
         }
     }
-    const ifc *want = nullptr;
-    if (luid) {
-        if (*luid && !src_if && !find_if(list, *luid, 0, &want)) return ERR_NOT_FOUND;
-    } else if (index) {
-        if (!find_if(list, 0, index, &want)) return ERR_FILE_NOT_FOUND;
+    if (luid && *luid && !src_if) {
+        if (!find_if(list, *luid, 0, &want)) return ERR_NOT_FOUND;
     }
     if (want && !src_if) {
         if (fam == AF_INET6 && dest->u.v6.scope && dest->u.v6.scope != want->index) return ERR_INVALID_PARAMETER;
@@ -1092,6 +1099,23 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     const ifc *out = nullptr;
     for (const ifc &i : list) if (i.index == r.oif) out = &i;
     if (!out) return 1168;
+    /* Linux RTM_GETROUTE reports lo (oif 1) for RTN_LOCAL routes to addresses owned by non-loopback
+     * interfaces; Win11 attributes the route and link-local scope to the owning interface. */
+    if (r.type == RTN_LOCAL && (out->flags & IFF_LOOPBACK)) {
+        const ifc *owner = nullptr;
+        for (const ifc &i : list) {
+            for (const uaddr &u : fam == AF_INET ? i.v4 : i.v6) {
+                bool same = fam == AF_INET ? !memcmp(&((const sockaddr_in *)&u.a)->sin_addr, d, 4)
+                                           : !memcmp(&((const sockaddr_in6 *)&u.a)->sin6_addr, d, 16);
+                if (same) {
+                    if (!owner || (oif && i.index == oif)) owner = &i;
+                    if (oif && i.index == oif) break;
+                }
+            }
+            if (owner && oif && owner->index == oif) break;
+        }
+        if (owner) out = owner;
+    }
     route->InterfaceLuid = luid_of(*out); route->InterfaceIndex = out->index;
     put_inet(&route->DestinationPrefix, fam, m.has_dst ? m.dst : nullptr, 0);
     route->PrefixLength = m.dst_len;
@@ -1116,6 +1140,19 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         if (u >= 0 && !connect(u, (sockaddr *)&to, tl) && !getsockname(u, (sockaddr *)&loc, &ll))
             memcpy(src, fam == AF_INET ? (void *)&((sockaddr_in *)&loc)->sin_addr : (void *)&((sockaddr_in6 *)&loc)->sin6_addr, fam == AF_INET ? 4 : 16);
         if (u >= 0) close(u);
+    }
+    if (fam == AF_INET6 && !s && !memcmp(d, zero, 16) && is_v6_ll(src)) {
+        /* Win11 treats :: as matching ::/0 (global scope) and selects a global source on out, whereas
+         * Linux treats :: as UNSPEC scope in ipv6_dev_get_saddr and returns a link-local RTA_PREFSRC. */
+        static const uint8_t v6_global[16] = { 0x20, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        route_info gr = route_get(AF_INET6, v6_global, nullptr, out->index, false);
+        if (gr.ok && gr.has_src && !is_v6_ll(gr.src)) memcpy(src, gr.src, 16);
+        else {
+            for (const uaddr &u : out->v6) {
+                const uint8_t *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
+                if (!is_v6_ll(b) && !is_v6_lo(b)) { memcpy(src, b, 16); break; }
+            }
+        }
     }
     put_inet(best_src, fam, src, fam == AF_INET6 && is_v6_ll(src) ? out->index : 0);
     memcpy(route_dst, route, sizeof *route_dst);
@@ -2049,6 +2086,24 @@ std::vector<neigh_row> tt_net::list_neighbors(int fam)
         nr.is_router = (nd->ndm_flags & NTF_ROUTER) != 0;
         out.push_back(nr);
     });
+    if (fam == AF_INET) {
+        static const uint8_t igmp3_ip[4] = { 224, 0, 0, 22 };
+        static const uint8_t igmp3_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0x16 };
+        std::set<unsigned> seen_v4, has_igmp3;
+        for (const neigh_row &nr : out) {
+            seen_v4.insert(nr.ifindex);
+            if (!memcmp(nr.addr, igmp3_ip, 4)) has_igmp3.insert(nr.ifindex);
+        }
+        for (unsigned idx : seen_v4) {
+            if (has_igmp3.count(idx)) continue;
+            neigh_row nr = {};
+            nr.fam = AF_INET; nr.ifindex = idx;
+            memcpy(nr.addr, igmp3_ip, 4);
+            memcpy(nr.phys, igmp3_mac, 6); nr.phys_len = 6;
+            nr.state = 6 /* NlnsPermanent */;
+            out.push_back(nr);
+        }
+    }
     return out;
 }
 static void fill_netrow2(NETROW2 *w, const ifc &i, const neigh_row &nr)
@@ -2074,30 +2129,6 @@ static WINAPI DWORD tt_GetIpNetTable2(ULONG family, void **table)
             if (!i) continue;
             NETROW2 w; fill_netrow2(&w, *i, nr);
             rows.push_back(w);
-        }
-    }
-    if (family_ok(family, AF_INET)) {
-        static const uint8_t igmp3_ip[4] = { 224, 0, 0, 22 };
-        static const uint8_t igmp3_mac[6] = { 0x01, 0x00, 0x5E, 0x00, 0x00, 0x16 };
-        std::set<DWORD> seen_v4, has_igmp3;
-        for (const NETROW2 &r : rows) {
-            if (r.Address.family != AF_INET) continue;
-            seen_v4.insert(r.InterfaceIndex);
-            if (!memcmp(r.Address.u.v4.a4, igmp3_ip, 4)) has_igmp3.insert(r.InterfaceIndex);
-        }
-        for (DWORD idx : seen_v4) {
-            if (has_igmp3.count(idx)) continue;
-            for (const ifc &x : list) {
-                if (x.index != idx) continue;
-                neigh_row nr = {};
-                nr.fam = AF_INET; nr.ifindex = idx;
-                memcpy(nr.addr, igmp3_ip, 4);
-                memcpy(nr.phys, igmp3_mac, 6); nr.phys_len = 6;
-                nr.state = 6 /* NlnsPermanent */;
-                NETROW2 w; fill_netrow2(&w, x, nr);
-                rows.push_back(w);
-                break;
-            }
         }
     }
     return mib_table(rows, table);
@@ -2880,7 +2911,9 @@ echo_result do_echo(int fam, const sockaddr_storage *src, const sockaddr_storage
         uint16_t c = htons((uint16_t)~sum); memcpy(&pkt[2], &c, 2);
     }
     int64_t t0_ns = now_ns();
-    int64_t timeout_ns = (int64_t)timeout * 1000000LL;
+    /* Win11 Vista+: timeout 0 waits at least one kernel timer tick (~15 ms), so a loopback echo reply
+     * never races a 0 ns poll and fails with IP_REQ_TIMED_OUT. */
+    int64_t timeout_ns = (timeout ? (int64_t)timeout : 15LL) * 1000000LL;
     int64_t deadline_ns = (timeout_ns > INT64_MAX - t0_ns) ? INT64_MAX : t0_ns + timeout_ns;
     ssize_t sr;
     do { sr = sendto(s, pkt.data(), pkt.size(), 0, (const sockaddr *)&dst, fam == AF_INET ? sizeof(sockaddr_in) : sizeof(sockaddr_in6)); } while (sr < 0 && errno == EINTR);

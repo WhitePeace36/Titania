@@ -896,11 +896,16 @@ static void test_dnsapi(void)
         DWORD adsz = 0;
         CHECK(fnQCfg(DnsConfigAdapterInfo, 0, NULL, NULL, NULL, &adsz) == ERROR_CALL_NOT_IMPLEMENTED);
 
-        /* DnsConfigDnsServers{Unspec,Ipv4,Ipv6} (4144..4146): verify Family and DnsFreeFlat */
+        /* DnsConfigDnsServers{Unspec,Ipv4,Ipv6} (4144..4146): Win11 leaves header Family == 0; verify per-entry MaxSa family and DnsFreeFlat */
+        struct my_dns_addr {
+            BYTE MaxSa[32];
+            DWORD DnsAddrUserDword[8];
+        };
         struct my_dns_addr_array {
             DWORD MaxCount, AddrCount, Tag;
             WORD Family, WordReserved;
             DWORD Flags, MatchFlag, Reserved1, Reserved2;
+            struct my_dns_addr AddrArray[1];
         };
         const struct { DNS_CONFIG_TYPE cfg; WORD fam; } dsrvs[3] = {
             { (DNS_CONFIG_TYPE)4144, AF_UNSPEC },
@@ -911,7 +916,12 @@ static void test_dnsapi(void)
             struct my_dns_addr_array *arr = NULL; DWORD asz_d = 0;
             DNS_STATUS st = fnQCfg(dsrvs[i].cfg, DNS_CONFIG_FLAG_ALLOC, NULL, NULL, &arr, &asz_d);
             if (st == NO_ERROR) {
-                CHECK(arr != NULL && arr->AddrCount >= 1 && arr->MaxCount == arr->AddrCount && arr->Family == dsrvs[i].fam);
+                CHECK(arr != NULL && arr->AddrCount >= 1 && arr->MaxCount == arr->AddrCount && arr->Family == 0);
+                for (DWORD k = 0; k < arr->AddrCount; k++) {
+                    WORD ef = *(const WORD *)arr->AddrArray[k].MaxSa;
+                    if (dsrvs[i].fam == AF_UNSPEC) CHECK(ef == AF_INET || ef == AF_INET6);
+                    else CHECK(ef == dsrvs[i].fam);
+                }
                 fnDnsFree(arr, DnsFreeFlat);
             } else {
                 CHECK(st == 9852 /* DNS_ERROR_NO_DNS_SERVERS */);

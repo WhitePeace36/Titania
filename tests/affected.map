@@ -8077,3 +8077,6 @@ src/user32_rawinput.cpp        ^test_wave_aw_u32_burn_1439\b
 src/user32_window.cpp          ^test_wave_aw_u32_burn_1439\b
 src/wayland_popup.cpp          ^test_wave_aw_u32_burn_1439\b
 tests/test_wave_aw_u32_burn_1439.c ^test_wave_aw_u32_burn_1439\b
+src/iphlpapi.cpp               ^wave_be_iphlp_dns_1439\b
+src/dnsapi.cpp                 ^wave_be_iphlp_dns_1439\b
+tests/test_wave_be_iphlp_dns_1439.c ^wave_be_iphlp_dns_1439\b

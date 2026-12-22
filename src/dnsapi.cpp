@@ -274,8 +274,10 @@ int get_name(const wire &w, size_t off, std::string &out)
     return -1;
 }
 
-/* a record from the wire answer, or nullptr for types not represented (skipped) */
-DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD type, DWORD ttl, size_t rdoff, unsigned len)
+/* a record from the wire answer, or nullptr for types not represented (skipped).
+ * Win11: DnsExtractRecordsFromMessage_* includes the trailing string bytes in wDataLength for
+ * PTR/CNAME/MX/SRV, whereas DnsQuery_* reports only the fixed DNS_*_DATA struct size. */
+DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD type, DWORD ttl, size_t rdoff, unsigned len, bool include_str_len = false)
 {
     if (rdoff > w.len || len > w.len - rdoff) return nullptr;
     /* Bound get_name() strictly to rdoff + len so malformed RDATA can never read into subsequent
@@ -300,8 +302,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff, dn);
         if (used < 0 || (unsigned)used > len) return nullptr;
         std::vector<std::string> s{ dn };
-        builder sb{ cs, s };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.PTR + sb.str_bytes(dn), s);
+        size_t dl = sizeof(DNS_RECORD_::Data.PTR) + (include_str_len ? builder{ cs, s }.str_bytes(dn) : 0);
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, s);
         if (r) fill(r, cs, s, { &r->Data.PTR.pNameHost });
         return r;
     }
@@ -310,8 +312,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff + 2, dn);
         if (used < 0 || (unsigned)used > len - 2) return nullptr;
         std::vector<std::string> s{ dn };
-        builder sb{ cs, s };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MX + sb.str_bytes(dn), s);
+        size_t dl = sizeof(DNS_RECORD_::Data.MX) + (include_str_len ? builder{ cs, s }.str_bytes(dn) : 0);
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, s);
         if (r) { r->Data.MX.wPreference = get16(rd); fill(r, cs, s, { &r->Data.MX.pNameExchange }); }
         return r;
     }
@@ -320,8 +322,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff + 6, dn);
         if (used < 0 || (unsigned)used > len - 6) return nullptr;
         std::vector<std::string> s{ dn };
-        builder sb{ cs, s };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.SRV + sb.str_bytes(dn), s);
+        size_t dl = sizeof(DNS_RECORD_::Data.SRV) + (include_str_len ? builder{ cs, s }.str_bytes(dn) : 0);
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, dl, s);
         if (r) { r->Data.SRV.wPriority = get16(rd); r->Data.SRV.wWeight = get16(rd + 2); r->Data.SRV.wPort = get16(rd + 4); fill(r, cs, s, { &r->Data.SRV.pNameTarget }); }
         return r;
     }
@@ -496,6 +498,66 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
             return 0;
         }
         if (local || type == T_A_ || type == T_AAAA_) return DNS_INFO_NO_RECORDS_;
+    }
+    /* Win11 resolves the local computer's own hostname locally to its adapter addresses (preferring
+     * up non-loopback interfaces, falling back to loopback) unless DNS_QUERY_WIRE_ONLY is set. */
+    if ((type == T_A_ || type == T_AAAA_) && !(opts & 0x100u /* DNS_QUERY_WIRE_ONLY */)) {
+        std::string host = tt_fp::dns_host_name(), dom = tt_fp::dns_domain();
+        bool self_host = !host.empty() &&
+            (!strcasecmp(nm.c_str(), host.c_str()) ||
+             (!dom.empty() && !strcasecmp(nm.c_str(), (host + "." + dom).c_str())));
+        if (self_host) {
+            std::vector<tt_net::ifc> ifs = tt_net::interfaces();
+            DNS_RECORD_ *head = nullptr, **tail = &head;
+            if (type == T_A_) {
+                std::vector<DWORD> addrs;
+                auto add4 = [&](DWORD ip) {
+                    for (DWORD x : addrs) if (x == ip) return;
+                    addrs.push_back(ip);
+                };
+                for (const tt_net::ifc &i : ifs) {
+                    if (!tt_net::up(i) || i.iftype == 24 || i.name == "lo") continue;
+                    for (const tt_net::uaddr &u : i.v4)
+                        add4(((const sockaddr_in *)&u.a)->sin_addr.s_addr);
+                }
+                if (addrs.empty()) add4(htonl(INADDR_LOOPBACK));
+                for (DWORD ip : addrs) {
+                    DNS_RECORD_ *r = new_record(cs, nm, T_A_, 1200u, 4, {}, 1u);
+                    if (!r) { free_list(head); return ERROR_NOT_ENOUGH_MEMORY; }
+                    r->dwReserved = 0;
+                    memcpy(&r->Data.A, &ip, 4);
+                    *tail = r; tail = &r->pNext;
+                }
+            } else {
+                struct v6b { BYTE b[16]; };
+                std::vector<v6b> addrs;
+                auto add6 = [&](const BYTE b[16]) {
+                    for (const v6b &x : addrs) if (!memcmp(x.b, b, 16)) return;
+                    v6b v; memcpy(v.b, b, 16); addrs.push_back(v);
+                };
+                for (int pass = 0; pass < 2 && addrs.empty(); pass++) {
+                    for (const tt_net::ifc &i : ifs) {
+                        if (!tt_net::up(i) || i.iftype == 24 || i.name == "lo") continue;
+                        for (const tt_net::uaddr &u : i.v6) {
+                            const BYTE *b = ((const sockaddr_in6 *)&u.a)->sin6_addr.s6_addr;
+                            bool ll = b[0] == 0xFE && (b[1] & 0xC0) == 0x80;
+                            if (pass == 0 && ll) continue;
+                            add6(b);
+                        }
+                    }
+                }
+                if (addrs.empty()) add6(in6addr_loopback.s6_addr);
+                for (const v6b &v : addrs) {
+                    DNS_RECORD_ *r = new_record(cs, nm, T_AAAA_, 1200u, 16, {}, 1u);
+                    if (!r) { free_list(head); return ERROR_NOT_ENOUGH_MEMORY; }
+                    r->dwReserved = 0;
+                    memcpy(r->Data.AAAA, v.b, 16);
+                    *tail = r; tail = &r->pNext;
+                }
+            }
+            *out = head;
+            return 0;
+        }
     }
     if (opts & DNS_QUERY_NO_WIRE_QUERY_) return 9701 /* DNS_ERROR_RECORD_DOES_NOT_EXIST: nothing cached */;
     struct __res_state st;
@@ -1072,7 +1134,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
             unsigned rdlen = get16(msg + p + 8);
             p += 10;
             if (rdlen > len - p) { free_list(head); return DNS_ERROR_BAD_PACKET_; }
-            DNS_RECORD_ *r = cls == 1 ? wire_record(cs, w, name, type, ttl, p, rdlen) : nullptr;
+            DNS_RECORD_ *r = cls == 1 ? wire_record(cs, w, name, type, ttl, p, rdlen, true) : nullptr;
             p += rdlen;
             if (!r) continue;   /* a type without a DNS_RECORD shape here, or another class */
             r->Flags = (r->Flags & ~3u) | section;
@@ -1431,7 +1493,7 @@ static WINAPI LONG tt_DnsQueryConfig(DWORD config, DWORD flag, const WCHAR *adap
         std::vector<BYTE> out(need, 0);
         DNS_ADDR_ARRAY_ *arr = (DNS_ADDR_ARRAY_ *)out.data();
         arr->MaxCount = arr->AddrCount = (DWORD)keep.size();
-        arr->Family = (WORD)(config == 4145 ? AF_INET : config == 4146 ? tt_net::WS_AF_INET6_ : 0);
+        /* Win11 26100 leaves DNS_ADDR_ARRAY::Family == 0; each DNS_ADDR::MaxSa carries its sa_family. */
         for (size_t i = 0; i < keep.size(); i++) {
             if (keep[i].ss_family == AF_INET) {
                 memcpy(arr->AddrArray[i].MaxSa, &keep[i], sizeof(sockaddr_in));
