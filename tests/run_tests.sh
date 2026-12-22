@@ -1157,6 +1157,7 @@ wayland_tests() {  # compositor-label
     run "repaint on Wayland (invalidation, keys to the focus window)" "REPAINT OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe
     run "layered windows and window regions on Wayland (constant alpha by wp_alpha_modifier_v1 or premultiplied pixels, colour key, UpdateLayeredWindow, SetWindowRgn input/visual clip)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 ../titania repaint.exe layered
     run "layered windows without wp_alpha_modifier_v1 (the alpha multiplied into the pixels)" "LAYERED OK" env TITANIA_TEST_HOOKS=1 TITANIA_TEST_NO_ALPHA_MODIFIER=1 ../titania repaint.exe layered
+    run "test_wwm_layered_clickthrough_1440 on Wayland (WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 empty input region, SetWindowRgn/SWP_FRAMECHANGED restore, post_mouse click-through)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
     run "oledrag on Wayland (drop targets under wl_data_device; injected offers)" "OLEDRAG OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania oledrag.exe
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
@@ -3537,6 +3538,7 @@ run "test_p7f_san_fixes_1440 (Phase 7.2 Sanitizer Sweep: SWAR strlen/strnlen ASa
 run "test_apiset_local_ucrt_1440 (FragPunk API-set/KnownDLL system32 resolution vs app-local ucrtbase/psapi & dual-loaded GetModuleHandle)" "TEST_APISET_LOCAL_UCRT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_apiset_local_ucrt_1440.exe
 run "test_arc_ulw_paint_1440 (Arc Raiders splash ULW/unredirected WS_EX_LAYERED paint suppression & Win11 explicit-invalidation parity)" "TEST_ARC_ULW_PAINT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_arc_ulw_paint_1440.exe
 run "test_veh_fastpath_1440 (Wave 1440: Aion 2 SEH/VEH lock-free RCU snapshot, FSGSBASE, modtab cache, NtContinue & debug-log fastpath)" "TEST_VEH_FASTPATH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_veh_fastpath_1440.exe
+run "test_wwm_layered_clickthrough_1440 (WWM DuiShadowWnd WS_EX_LAYERED|WS_EX_TRANSPARENT & LWA_ALPHA==0 click-through parity)" "TEST_WWM_LAYERED_CLICKTHROUGH_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_wwm_layered_clickthrough_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

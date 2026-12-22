@@ -8612,3 +8612,11 @@ src/seh.cpp                    ^test_veh_fastpath_1440\b
 src/seh32.cpp                  ^test_veh_fastpath_1440\b
 src/seh_diag.h                 ^test_veh_fastpath_1440\b
 tests/test_veh_fastpath_1440.c ^test_veh_fastpath_1440\b
+include/user.h                           ^test_wwm_layered_clickthrough_1440\b
+src/user32_ext.cpp                       ^test_wwm_layered_clickthrough_1440\b
+src/user32_geom.cpp                      ^test_wwm_layered_clickthrough_1440\b
+src/user32_misc.cpp                      ^test_wwm_layered_clickthrough_1440\b
+src/user32_events.cpp                    ^test_wwm_layered_clickthrough_1440\b
+src/wlhints.cpp                          ^test_wwm_layered_clickthrough_1440\b
+src/wayland_surface.cpp                  ^test_wwm_layered_clickthrough_1440\b
+tests/test_wwm_layered_clickthrough_1440.c ^test_wwm_layered_clickthrough_1440\b

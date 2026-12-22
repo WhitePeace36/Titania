@@ -169,6 +169,20 @@ static inline bool tt_window_is_unredirected_layered(const tt_window *w)
 {
     return w && (w->exstyle & 0x80000u /* WS_EX_LAYERED */) && __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) != 1;
 }
+/* Win32 full-window click-through: WS_EX_LAYERED|WS_EX_TRANSPARENT, LWA_ALPHA with alpha==0,
+ * or sticky zero-alpha click-through (lw_flags & 0x80u) persisting until SWP_FRAMECHANGED/SWP_SHOWWINDOW. */
+static inline bool tt_window_is_click_through(const tt_window *w)
+{
+    if (!w) return false;
+    uint8_t lwf = __atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE);
+    if (lwf & 0x80u) return true;
+    DWORD ex = w->exstyle;
+    if (!(ex & 0x80000u /* WS_EX_LAYERED */)) return false;
+    if (ex & 0x20u /* WS_EX_TRANSPARENT */) return true;
+    return __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 &&
+           (lwf & 2u /* LWA_ALPHA */) &&
+           __atomic_load_n(&w->lw_alpha, __ATOMIC_RELAXED) == 0;
+}
 static inline bool tt_can_activate_window(const tt_window *w)
 {
     return w && !__atomic_load_n(&w->destroyed, __ATOMIC_ACQUIRE) && !w->destroying &&
@@ -488,7 +502,8 @@ HANDLE tt_user_thread_hkl(void);
 void tt_user_set_thread_hkl(HANDLE hkl);
 bool tt_msg_char_atow(MSG *m);
 void tt_layered_compose(tt_window *w);           /* user32_ext.cpp: layered state and window region to the surface */
-void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED went away: the attributes reset */   /* IsDialogMessageA: an ANSI character message in UTF-16 (false: a lead byte, kept) */
+void tt_layered_sync_input_region(tt_window *w); /* user32_ext.cpp: Wayland input region (empty when click-through, else wrgn/full) */
+void tt_layered_exstyle(tt_window *w, DWORD old_ex);   /* WS_EX_LAYERED/WS_EX_TRANSPARENT changed: reset attributes & sync input */
 
 tt_window *tt_window_get(HWND h);   /* no reference counting: windows are freed lazily */
 

@@ -1735,7 +1735,7 @@ static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti)
 bool tt_user32::pt_in(const RECT &r, POINT p) { return p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom; }
 /* p (in the coordinates of c's rect) is on window c: inside its rect and its window region (SetWindowRgn) */
 pthread_mutex_t tt_wrgn_lock = PTHREAD_MUTEX_INITIALIZER;   /* w->wrgn: replaced by SetWindowRgn while other threads hit-test */
-static bool on_window(tt_window *c, POINT p)
+bool tt_user32::on_window(tt_window *c, POINT p)
 {
     if (!pt_in(c->rect, p)) return false;
     if (!__atomic_load_n(&c->wrgn, __ATOMIC_RELAXED)) return true;
@@ -1794,12 +1794,11 @@ static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 }
 static HWND window_from_point_impl(POINT pt, bool send_hittest)
 {
-    tt_thread *me = tt_current();
+    tt_thread *me = tt_thread_has_teb() ? tt_current() : NULL;
     LPARAM ht_lp = (LPARAM)(((WORD)(short)pt.x) | ((DWORD)(WORD)(short)pt.y << 16));
     tt_window *w = topmost_child(NULL, [&](tt_window *c) {
         if (!c->visible || c->minimized || !on_window(c, pt)) return false;
-        if ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */)) return false;
-        if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000 /* WS_EX_LAYERED */) && __atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE) == 1 && (c->lw_flags & 2 /* LWA_ALPHA */) && c->lw_alpha == 0)) return false;
+        if (tt_window_is_click_through(c)) return false;
         if (c->exstyle & 0x20 /* WS_EX_TRANSPARENT */) {
             if (!me || c->thread != me) return false;
         }
@@ -2017,6 +2016,7 @@ void tt_user32::sync_toplevel(tt_window *w)
         struct tt_wl_window *new_wl = tt_wl_create_toplevel(w);
         __atomic_store_n(&w->wl, new_wl, __ATOMIC_RELEASE);
         if (new_wl) {
+            tt_layered_compose(w);
             if (w->maximized) tt_wl_set_maximized(new_wl, true);
             if (w->minimized) tt_wl_set_minimized(new_wl);
             if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(new_wl, true); }
@@ -2259,7 +2259,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
      * showing a window before PeekMessage redirects or drops queued hardware mouse input). Never bounce
      * a still-visible window's mouse input back to a different thread's covering HTTRANSPARENT window. */
     if (!embed_root(w)) {
-        bool w_gone = !w->visible || w->minimized || !shown_on_screen(w);
+        bool w_gone = !w->visible || w->minimized || !shown_on_screen(w) || tt_window_is_click_through(w);
         HWND cur_at = window_from_point_geom(m->pt);
         if (!cur_at) return false;
         if (cur_at != w->hwnd) {
@@ -2319,7 +2319,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             /* Top-level HTTRANSPARENT passes through to a visible window behind it on the same or attached input queue. */
             tt_window *next = topmost_child(NULL, [&](tt_window *c) {
                 if (c == w || !c->visible || c->minimized || !z_above(w, c) || !on_window(c, m->pt)) return false;
-                if ((c->lw_flags & 0x80u) || ((c->exstyle & 0x80000) && ((c->exstyle & 0x20) || (__atomic_load_n(&c->lw_state, __ATOMIC_ACQUIRE) == 1 && (c->lw_flags & 2) && c->lw_alpha == 0)))) return false;
+                if (tt_window_is_click_through(c)) return false;
                 return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
             });
             if (!next) return false;

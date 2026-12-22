@@ -229,6 +229,7 @@ static WINAPI BOOL tt_GetKeyboardLayoutNameA(LPSTR buf)
  * ARGB buffers; key and region make the pixels transparent; the region is the input region too.
  * (Bug: SetLayeredWindowAttributes and SetWindowRgn were stubs that returned success, GetLayeredWindowAttributes
  * made up 255.) */
+#define WS_EX_TRANSPARENT_ 0x20u
 #define WS_EX_LAYERED_ 0x80000u
 #define LWA_COLORKEY_ 1
 #define LWA_ALPHA_ 2
@@ -257,15 +258,35 @@ static bool region_in_buffer(tt_window *w, pixman_region32_t *out)
     pixman_region32_translate(out, (int)(ox - sr.left), (int)(oy - sr.top));
     return true;
 }
+void tt_layered_sync_input_region(tt_window *w)
+{
+    if (!w) return;
+    struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
+    if (!wl) return;
+    if (tt_window_is_click_through(w)) {
+        pixman_region32_t empty;
+        pixman_region32_init(&empty);
+        tt_wl_set_input_region(wl, &empty);
+        pixman_region32_fini(&empty);
+        return;
+    }
+    pixman_region32_t in;
+    bool has = region_in_buffer(w, &in);
+    tt_wl_set_input_region(wl, has ? &in : nullptr);
+    if (has) pixman_region32_fini(&in);
+}
 void tt_layered_compose(tt_window *w)
 {
-    if (!w || !w->wl) return;
+    if (!w) return;
+    struct tt_wl_window *wl = __atomic_load_n(&w->wl, __ATOMIC_ACQUIRE);
+    if (!wl) return;
     int a = 255; uint32_t key = ~0u; bool pa = false;
     if (w->exstyle & WS_EX_LAYERED_) {
         uint8_t lws = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE);
         if (lws == 1) {
-            if (w->lw_flags & LWA_ALPHA_) a = w->lw_alpha;
-            if (w->lw_flags & LWA_COLORKEY_) key = w->lw_key & 0xFFFFFF;
+            uint8_t lwf = __atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE);
+            if (lwf & LWA_ALPHA_) a = __atomic_load_n(&w->lw_alpha, __ATOMIC_RELAXED);
+            if (lwf & LWA_COLORKEY_) key = w->lw_key & 0xFFFFFF;
         } else if (lws == 2) {
             if (w->ulw_flags & ULW_ALPHA_) { a = w->ulw_alpha; pa = w->ulw_pixel_alpha; }
             if (w->ulw_flags & ULW_COLORKEY_) key = w->ulw_key & 0xFFFFFF;
@@ -273,20 +294,31 @@ void tt_layered_compose(tt_window *w)
     }
     pixman_region32_t clip;
     bool has = region_in_buffer(w, &clip);
-    tt_wl_set_compose(w->wl, a, key, has ? &clip : nullptr, pa);
+    tt_wl_set_compose(wl, a, key, has ? &clip : nullptr, pa);
     if (has) pixman_region32_fini(&clip);
+    tt_layered_sync_input_region(w);
 }
 void tt_layered_exstyle(tt_window *w, DWORD old_ex)
 {
-    if (!((old_ex ^ w->exstyle) & WS_EX_LAYERED_)) return;
-    if (!(w->exstyle & WS_EX_LAYERED_)) {
+    DWORD cur_ex = w->exstyle;
+    DWORD diff = old_ex ^ cur_ex;
+    if (!(diff & WS_EX_LAYERED_)) {
+        if ((diff & WS_EX_TRANSPARENT_) && (cur_ex & WS_EX_LAYERED_))
+            tt_layered_sync_input_region(w);
+        return;
+    }
+    if (!(cur_ex & WS_EX_LAYERED_)) {
         /* Win11: removing WS_EX_LAYERED resets attributes (GetLayeredWindowAttributes fails),
          * while alpha==0 click-through persists until SetWindowPos/SWP_FRAMECHANGED (input.c:4579). */
-        bool zero_alpha = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 && (w->lw_flags & LWA_ALPHA_) && w->lw_alpha == 0;
+        bool zero_alpha = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 &&
+                          (__atomic_load_n(&w->lw_flags, __ATOMIC_ACQUIRE) & LWA_ALPHA_) &&
+                          __atomic_load_n(&w->lw_alpha, __ATOMIC_RELAXED) == 0;
+        __atomic_store_n(&w->lw_flags, zero_alpha ? (uint8_t)0x80u : (uint8_t)0u, __ATOMIC_RELEASE);
         __atomic_store_n(&w->lw_state, 0, __ATOMIC_RELEASE);
-        w->lw_alpha = 0; w->lw_flags = zero_alpha ? 0x80u : 0u; w->lw_key = 0;
+        __atomic_store_n(&w->lw_alpha, 0, __ATOMIC_RELAXED);
+        w->lw_key = 0;
     } else {
-        w->lw_flags &= (LWA_ALPHA_ | LWA_COLORKEY_);
+        __atomic_and_fetch(&w->lw_flags, (uint8_t)(LWA_ALPHA_ | LWA_COLORKEY_), __ATOMIC_RELEASE);
     }
     tt_layered_compose(w);
 }
@@ -299,9 +331,9 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
      * L3: every call repainted the whole window, a fade animation each frame) */
     bool alpha_only = __atomic_load_n(&w->lw_state, __ATOMIC_ACQUIRE) == 1 && (flags & (LWA_ALPHA_ | LWA_COLORKEY_)) == w->lw_flags && (!(flags & LWA_COLORKEY_) || key == w->lw_key);
     /* only what the flags name changes; both start at 0 (Windows since Vista) */
-    if (flags & LWA_ALPHA_) w->lw_alpha = alpha;
+    if (flags & LWA_ALPHA_) __atomic_store_n(&w->lw_alpha, alpha, __ATOMIC_RELAXED);
     if (flags & LWA_COLORKEY_) w->lw_key = key;
-    w->lw_flags = (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_));
+    __atomic_store_n(&w->lw_flags, (uint8_t)(flags & (LWA_ALPHA_ | LWA_COLORKEY_)), __ATOMIC_RELEASE);
     __atomic_store_n(&w->lw_state, 1, __ATOMIC_RELEASE);
     tt_layered_compose(w);
     if (alpha_only && w->wl && tt_wl_commit_alpha(w->wl)) return TRUE;
@@ -405,12 +437,6 @@ static WINAPI int tt_SetWindowRgn(HWND h, HANDLE rgn, BOOL redraw)
     pthread_mutex_unlock(&tt_wrgn_lock);
     if (old) { pixman_region32_fini(old); free(old); }
     tt_layered_compose(w);
-    if (w->wl) {
-        pixman_region32_t in;
-        bool has = region_in_buffer(w, &in);
-        tt_wl_set_input_region(w->wl, has ? &in : nullptr);
-        if (has) pixman_region32_fini(&in);
-    }
     tt_set_window_pos_rgn(h, redraw != FALSE);
     return 1;
 }

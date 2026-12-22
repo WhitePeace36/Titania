@@ -861,7 +861,9 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
     } else if (moved && !resized && now_visible) {
         clip_update_tree(w);
     }
-    if (frame_changed || (flags & SWP_SHOWWINDOW)) w->lw_flags &= (uint8_t)~0x80u;
+    if ((frame_changed || (flags & SWP_SHOWWINDOW)) &&
+        (__atomic_fetch_and(&w->lw_flags, (uint8_t)~0x80u, __ATOMIC_ACQ_REL) & 0x80u))
+        tt_layered_sync_input_region(w);
     if (resized || memcmp(&old_client, &fin_c, sizeof old_client)) {   /* the frame is drawn again */
         if (!erased_now && !unred_layered) set_paint_flags(w, true, false, false);
         if (!(flags & SWP_NOREDRAW) && !unred_layered)
@@ -1054,6 +1056,7 @@ void tt_set_window_pos_rgn(HWND h, bool redraw)
     if (!(w = tt_window_get(h)) || w->destroyed) return;
     UINT wp_flags = wp.flags | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | 0x1800u /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */;
     if (w->visible && redraw && !(wp.flags & (0x2000u | SWP_NOREDRAW)) && shown_on_screen(w) && !tt_window_is_unredirected_layered(w)) {
+        redraw_tree(w);
         set_paint_flags(w, true, true, true);
         erase_now(h);
         if (!(w = tt_window_get(h)) || w->destroyed) return;

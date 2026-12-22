@@ -794,8 +794,13 @@ void tt_wl_set_input_region(struct tt_wl_window *ww, const pixman_region32_t *rg
 {
     if (!ww || !wl.ok) return;
     tt_wl_lock();
+    bool new_on = rgn != nullptr;
+    if (ww->in_on == new_on && (!new_on || pixman_region32_equal(&ww->in_rgn, (pixman_region32_t *)rgn))) {
+        tt_wl_unlock();
+        return;
+    }
     if (ww->in_on) pixman_region32_fini(&ww->in_rgn);
-    ww->in_on = rgn != nullptr;
+    ww->in_on = new_on;
     if (rgn) { pixman_region32_init(&ww->in_rgn); pixman_region32_copy(&ww->in_rgn, (pixman_region32_t *)rgn); }
     bool sent = ww->surface && !ww->popup;
     send_input_region(ww);
@@ -1567,11 +1572,11 @@ static bool activate_mapped(struct tt_wl_window *ww)
      * focused the window instead, and the focus restored it) */
     if (ww->win && ww->win->minimized) { xdg_toplevel_set_minimized(ww->top); return false; }
     bool rt_tok = tt_wl_has_runtime_token();
-    if (ww->win && (ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) && !want && !rt_tok) return false;
+    if (ww->win && ((ww->win->exstyle & 0x08000000 /* WS_EX_NOACTIVATE */) || tt_window_is_click_through(ww->win)) && !want && !rt_tok) return false;
     if (wl.keyboard_focus == ww) return false;
-    /* (a WS_EX_NOACTIVATE window the compositor focused anyway is not one: on Windows it never has the focus) */
+    /* (a WS_EX_NOACTIVATE or click-through window the compositor focused anyway is not one: on Windows it never steals focus on map) */
     struct tt_wl_window *f = wl.keyboard_focus;
-    if (f && !(f->win && (f->win->exstyle & 0x08000000)) && !rt_tok) { if (want) focus_request(ww); return false; }
+    if (f && !(f->win && ((f->win->exstyle & 0x08000000) || tt_window_is_click_through(f->win))) && !rt_tok) { if (want) focus_request(ww); return false; }
     if (startup_activate(ww)) return true;
     if (want && focus_request(ww)) return false;
     if (flash && wl.focus_away) demand_attention_locked(ww);

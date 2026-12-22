@@ -156,7 +156,7 @@ static void update_owner(tt_window *w)
     if (ow) o->owns_windows = true;
     static const char16_t dialog_class[] = u"#32770";
     bool dialog = w->cls && !memcmp(w->cls->name, dialog_class, sizeof dialog_class);
-    tt_wl_set_owner(w->wl, ow, dialog, ow && !o->enabled);
+    tt_wl_set_owner(w->wl, ow, dialog, ow && !o->enabled && !tt_window_is_click_through(w));
 }
 static BOOL WINAPI owned_cb(HWND h, LPARAM lp)
 {
@@ -183,6 +183,7 @@ void tt_wlhints_before_show(tt_window *w)
 {
     if (w->wl && !tt_wl_icon_known(w->wl)) update_icon(w);
     update_owner(w);
+    tt_layered_sync_input_region(w);
 }
 
 static bool hooks_on(void) { const char *e = getenv("TITANIA_TEST_HOOKS"); return e && e[0] == '1'; }
