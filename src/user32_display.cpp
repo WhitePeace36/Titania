@@ -36,6 +36,7 @@ int tt_user32::window_monitor(const tt_window *w, bool *on_screen)
  * the primary (always index 0) with MONITOR_DEFAULTTOPRIMARY, else NULL */
 static HMONITOR monitor_by_flags(int i, bool on_screen, DWORD f)
 {
+    if (i && !is_interactive_winsta()) i = 0;   /* a non-interactive window station has the one WinDisc monitor */
     if (on_screen || (f & 2 /* MONITOR_DEFAULTTONEAREST */)) return HMONITOR_OF(i);
     return (f & 1 /* MONITOR_DEFAULTTOPRIMARY */) ? HMONITOR_OF(0) : NULL;
 }
@@ -58,6 +59,12 @@ static WINAPI HMONITOR tt_MonitorFromRect(const RECT *r, DWORD f)
     if (f > 2 /* MONITOR_DEFAULTTONEAREST */) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return NULL; }
     NTSTATUS pst = 0;
     if (!r || !tt_probe_read_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return NULL; }
+    if (!is_interactive_winsta()) {
+        int64_t l = r->left, t = r->top, rt = r->right, bt = r->bottom;
+        if (l >= rt || t >= bt) { rt = l + 1; bt = t + 1; }
+        bool on = rt > 0 && l < 1024 && bt > 0 && t < 768;
+        return monitor_by_flags(0, on, f);
+    }
     bool on_screen;
     int i = monitor_from_rect(r, &on_screen);
     return monitor_by_flags(i, on_screen, f);
@@ -69,12 +76,20 @@ static WINAPI HMONITOR tt_MonitorFromPoint(POINT p, DWORD f) { RECT r = { p.x, p
 static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
 {
     int i = monitor_index(h);
-    if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    bool vis = is_interactive_winsta();
+    if (i < 0 || i >= (vis ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     NTSTATUS pst = 0;
     if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     DWORD sz = mi->cbSize;
     if (sz != offsetof(MONITORINFOEXW, szDevice) && sz != sizeof(MONITORINFOEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_probe_write_range(mi, sz, &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (!vis) {   /* a non-interactive window station (a service's): one virtual 1024x768 primary, "WinDisc" (services:service:170) */
+        static const WCHAR windisc[32] = { 'W', 'i', 'n', 'D', 'i', 's', 'c' };
+        mi->rcMonitor = mi->rcWork = RECT{ 0, 0, 1024, 768 };
+        mi->dwFlags = 1 /* MONITORINFOF_PRIMARY */;
+        if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, windisc, sizeof windisc);
+        return TRUE;
+    }
     mi->rcMonitor = mi->rcWork = monitor_rect(i);
     mi->dwFlags = tt_wl_monitor(i)->primary ? 1 : 0;
     if (sz == sizeof(MONITORINFOEXW)) memcpy(mi->szDevice, tt_wl_monitor(i)->device, 64);
@@ -83,7 +98,7 @@ static WINAPI BOOL tt_GetMonitorInfoW(HMONITOR h, MONITORINFOEXW *mi)
 static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 {
     int i = monitor_index(h);
-    if (i < 0 || i >= tt_wl_monitor_count()) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
+    if (i < 0 || i >= (is_interactive_winsta() ? tt_wl_monitor_count() : 1)) { tt_set_last_error(1461 /* ERROR_INVALID_MONITOR_HANDLE */); return FALSE; }
     NTSTATUS pst = 0;
     if (!mi || !tt_probe_read_range(mi, sizeof(DWORD), &pst)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (mi->cbSize != sizeof(MONITORINFOEXA)) return tt_GetMonitorInfoW(h, (MONITORINFOEXW *)mi);
@@ -106,8 +121,9 @@ static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn f
         memcpy(&cr, clip, sizeof cr);
         if (cr.left >= cr.right || cr.top >= cr.bottom) return TRUE;
     }
-    for (int i = 0; i < tt_wl_monitor_count(); i++) {
-        RECT r = monitor_rect(i);
+    bool vis = is_interactive_winsta();
+    for (int i = 0; i < (vis ? tt_wl_monitor_count() : 1); i++) {
+        RECT r = vis ? monitor_rect(i) : RECT{ 0, 0, 1024, 768 };
         if (clip) {
             if (r.left < cr.left) r.left = cr.left;
             if (r.top < cr.top) r.top = cr.top;
@@ -1687,10 +1703,11 @@ static void mm_snapshot(int out[4])
 }
 WINAPI int tt_user32::tt_GetSystemMetrics(int i)
 {
-    RECT p = monitor_rect(0);
+    auto interactive = []() -> bool { return !tt_thread_has_teb() || is_interactive_winsta(); };
+    auto primary_rect = [&]() -> RECT { return interactive() ? monitor_rect(0) : RECT{ 0, 0, 1024, 768 }; };
     switch (i) {
-    case 0: if (tt_thread_has_teb()) tt_set_last_error(0); return p.right - p.left;   /* SM_CXSCREEN (Win11 clears LastError; internal callers may have no TEB) */
-    case 1: return p.bottom - p.top;                   /* SM_CYSCREEN */
+    case 0: { RECT p = primary_rect(); if (tt_thread_has_teb()) tt_set_last_error(0); return p.right - p.left; }   /* SM_CXSCREEN (Win11 clears LastError; internal callers may have no TEB) */
+    case 1: { RECT p = primary_rect(); return p.bottom - p.top; }   /* SM_CYSCREEN */
     case 2: case 3: return ncm_snapshot().iScrollWidth; /* SM_CXVSCROLL, SM_CYHSCROLL */
     case 4: return ncm_snapshot().iCaptionHeight + 1;  /* SM_CYCAPTION */
     case 5: case 6: return 1;                          /* SM_CXBORDER */
@@ -1715,8 +1732,9 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 11: case 12: return 32;                       /* SM_CXICON */
     case 13: case 14: return 32;                       /* SM_CXCURSOR */
     case 15: return ncm_snapshot().iMenuHeight + 1;    /* SM_CYMENU */
-    case 16: return (p.right - p.left) - 2 * (ncm_snapshot().iBorderWidth + 3); /* SM_CXFULLSCREEN */
+    case 16: { RECT p = primary_rect(); return (p.right - p.left) - 2 * (ncm_snapshot().iBorderWidth + 3); } /* SM_CXFULLSCREEN */
     case 17: {                                         /* SM_CYFULLSCREEN */
+        RECT p = primary_rect();
         ncm_state s = ncm_snapshot();
         return (p.bottom - p.top) - ((s.iCaptionHeight + 1) + 2 * (s.iBorderWidth + 3));
     }
@@ -1767,14 +1785,14 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
         }
         return 16;
     }
-    case 59: return (p.right - p.left) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CXMAXTRACK */
-    case 60: return (p.bottom - p.top) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4;   /* SM_CYMAXTRACK */
-    case 61: return p.right - p.left;                  /* SM_CXMAXIMIZED */
-    case 62: return p.bottom - p.top;
+    case 59: { RECT p = primary_rect(); return (p.right - p.left) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4; }   /* SM_CXMAXTRACK */
+    case 60: { RECT p = primary_rect(); return (p.bottom - p.top) + 2 * (ncm_snapshot().iBorderWidth + 3) + 4; }   /* SM_CYMAXTRACK */
+    case 61: { RECT p = primary_rect(); return p.right - p.left; }   /* SM_CXMAXIMIZED */
+    case 62: { RECT p = primary_rect(); return p.bottom - p.top; }
     case 75: return 1;                                 /* SM_MOUSEWHEELPRESENT */
-    case 76: case 77: { RECT v = virtual_desktop_rect(); return i == 76 ? v.left : v.top; }
-    case 78: case 79: { RECT v = virtual_desktop_rect(); return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
-    case 80: return tt_wl_monitor_count();             /* SM_CMONITORS */
+    case 76: case 77: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 76 ? v.left : v.top; }
+    case 78: case 79: { RECT v = interactive() ? virtual_desktop_rect() : RECT{ 0, 0, 1024, 768 }; return i == 78 ? (v.right - v.left) : (v.bottom - v.top); }
+    case 80: return interactive() ? tt_wl_monitor_count() : 1;   /* SM_CMONITORS */
     case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
     case 82: return 1;                                 /* SM_IMMENABLED */
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center

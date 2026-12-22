@@ -1110,7 +1110,7 @@ void tt_user32::pointer_record_mouse(HWND target, POINT pt, DWORD mouse_flags, D
     if (tw && !tw->destroyed) {
         WPARAM wp = (WPARAM)(1u | ((pflags & 0xFFFFu) << 16));
         LPARAM lp = (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF));
-        queue_post(tw->thread, target, wm, wp, lp, false, QS_POINTER_, 0, fid);
+        queue_post(tw->thread, target, wm, wp, lp, false, QS_POINTER_, 0, fid, input_src_pack(IMDT_MOUSE_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_));
     }
 }
 

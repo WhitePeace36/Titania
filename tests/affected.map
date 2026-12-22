@@ -8094,3 +8094,10 @@ src/nls.cpp                    ^(wave_bg_p1_tail_1439|wave_1085_wine_conf_nls_lo
 src/dinput.cpp                 ^(wave_bg_p1_tail_1439|dinput)\b
 src/wmvcore.cpp                ^(wave_bg_p1_tail_1439|wmvcore)\b
 tests/test_wave_bg_p1_tail_1439.c ^wave_bg_p1_tail_1439\b
+src/msgbox.cpp                 ^test_wave_bh_u32_sibs_1439\b
+src/tooltips.cpp               ^test_wave_bh_u32_sibs_1439\b
+src/user32_display.cpp         ^test_wave_bh_u32_sibs_1439\b
+src/user32_misc.cpp            ^test_wave_bh_u32_sibs_1439\b
+src/user32_pointer.cpp         ^test_wave_bh_u32_sibs_1439\b
+src/user32_window.cpp          ^test_wave_bh_u32_sibs_1439\b
+tests/test_wave_bh_u32_sibs_1439.c ^test_wave_bh_u32_sibs_1439\b

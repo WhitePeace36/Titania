@@ -248,7 +248,7 @@ void show(tooltip *t, int i, bool track)
     if (t->dead) return;
     if (placed) {   /* the owner placed it */
         RECT wr; window_rect(t->hwnd, &wr);
-        set_window_pos(t->hwnd, (HWND)-1 /* HWND_TOPMOST */, wr.left, wr.top, sz.cx, sz.cy, 0x0002 | 0x0010 | show_flag /* NOMOVE | NOACTIVATE */);
+        set_window_pos(t->hwnd, (HWND)-1 /* HWND_TOPMOST */, wr.left, wr.top, sz.cx, sz.cy, 0x0002 | 0x0010 | 0x0200 | show_flag /* NOMOVE | NOACTIVATE | NOOWNERZORDER */);
     } else {
         i = find_tool(t, th, tid);
         if (i < 0) return;
@@ -269,7 +269,7 @@ void show(tooltip *t, int i, bool track)
             POINT p = {}; GetCursorPos_(&p);
             x0 = p.x; y0 = p.y + 20;
         }
-        set_window_pos(t->hwnd, (HWND)-1, x0, y0, sz.cx, sz.cy, 0x0010 | show_flag);
+        set_window_pos(t->hwnd, (HWND)-1, x0, y0, sz.cx, sz.cy, 0x0010 | 0x0200 | show_flag /* NOACTIVATE | NOOWNERZORDER */);
     }
     if (t->dead) return;
     t->shown = true;

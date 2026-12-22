@@ -124,9 +124,17 @@ bool has_extra_window_desktops = false;
 bool tt_user32::has_custom_desktop = false;
 namespace {
 
+void service_winsta_name(char *out, size_t n);
 void user_objects_init_once(void)
 {
     DWORD saved_le = tt_get_last_error();
+    if (tt_session0) {   /* a service's process: its non-interactive window station (services:service:100) */
+        char ws[64];
+        service_winsta_name(ws, sizeof ws);
+        tt::ScopedWrLock l(user_objects_lock);
+        snprintf(user_objects[0].name, sizeof user_objects[0].name, "%s", ws);
+        user_objects[0].interactive = false;
+    }
     typedef void (WINAPI *gsi_t)(void *);
     if (auto gsi = (gsi_t)tt_builtin_lookup("kernel32", "GetStartupInfoW")) {
         struct si_w {
@@ -140,9 +148,9 @@ void user_objects_init_once(void)
                 tt::ScopedWrLock l(user_objects_lock);
                 if (char *bs = strchr(u, '\\')) {
                     *bs = 0;
-                    if (u[0]) {
+                    if (u[0] && !(tt_session0 && !strcasecmp(u, "WinSta0"))) {
                         snprintf(user_objects[0].name, sizeof user_objects[0].name, "%s", u);
-                        user_objects[0].interactive = !strcasecmp(u, "WinSta0");
+                        user_objects[0].interactive = !tt_session0 && !strcasecmp(u, "WinSta0");
                     }
                     if (bs[1]) snprintf(user_objects[1].name, sizeof user_objects[1].name, "%s", bs + 1);
                 } else {
@@ -476,7 +484,7 @@ bool tt_user32::is_interactive_winsta(void)
     ensure_user_objects_init();
     tt::ScopedRdLock l(user_objects_lock);
     user_object *o = user_obj_locked(process_winsta);
-    return !o || !strcasecmp(o->name, "WinSta0");
+    return !o || o->interactive;
 }
 static WINAPI HANDLE tt_GetThreadDesktop(DWORD t)
 {

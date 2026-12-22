@@ -409,6 +409,9 @@ static WCHAR *wcs_dup(const WCHAR *s)
 }
 static void insert_below_locked(tt_window *w, tt_window *a);
 static tt_window *lowest_topmost_locked(tt_window *skip);
+static HWND owner_root_locked(tt_window *c);
+static void collect_owned_locked(tt_window *owner, std::vector<HWND> &out, int depth);
+static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0);
 /* unicode: the strings' kind; kind: the window's kind for the system controls (the creating API's) */
 static void apply_create_minmax(tt_window *w, int cmd);
 extern "C" { void tt_mdi_child_created(HWND client, HWND child); }
@@ -566,7 +569,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
      * new top-level windows above their band (non-topmost below existing WS_EX_TOPMOST windows) */
     if (tt_is_child_style(style)) w->zorder = ++zorder_bottom;
     else if (!w->message_only && !(norm_ex & 0x8u /* WS_EX_TOPMOST */)) {
-        if (tt_window *lt = lowest_topmost_locked(w)) insert_below_locked(w, lt);
+        if (tt_window *lt = lowest_topmost_locked(nullptr)) insert_below_locked(w, lt);   /* below a promoted owner too (Win11) */
         else w->zorder = --zorder_top;
     } else {
         w->zorder = --zorder_top;
@@ -1542,6 +1545,21 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     zlist_unlink_locked(w);
     win_unlink(w);
     promoted_owners.erase(h);
+    if (w->owner && !promoted_owners.empty()) {   /* owners it promoted stop being promoted without a topmost owned window left */
+        tt_window *o = w;
+        for (int d = 0; d < 32; d++) {
+            tt_window *ow = tt_window_get(owner_root_locked(o));
+            if (!ow || ow == w || ow == o) break;
+            if (promoted_owners.count(ow->hwnd)) {
+                std::vector<HWND> owned;
+                collect_owned_locked(ow, owned, 0);
+                bool tm = false;
+                for (HWND x : owned) if (tt_window *c = tt_window_get(x); c && (c->exstyle & 0x8u)) { tm = true; break; }
+                if (!tm) promoted_owners.erase(ow->hwnd);
+            }
+            o = ow;
+        }
+    }
     free(w->title);   /* readers on other threads hold win_lock; the struct stays, its title (up to 1 MiB) need not */
     w->title = NULL;
     uint8_t *extra = w->extra;   /* other threads copy it under win_lock (extra_copy), this one is its own */
@@ -2525,21 +2543,33 @@ bool promote_topmost_owner(tt_window *ow, tt_window *topmost)
     if (ow && !ow->destroyed && topmost && !topmost->destroyed && !(ow->exstyle & 0x8u) &&
         !ow->parent && !tt_is_child(ow) && !ow->message_only &&
         !topmost->parent && !tt_is_child(topmost) && !topmost->message_only) {
+        auto owned_by_ow = [&](tt_window *c) {
+            for (int d = 0; c && d < 32; d++) {
+                HWND r = owner_root_locked(c);
+                if (!r || r == ow->hwnd) return r != NULL;
+                c = tt_window_get(r);
+            }
+            return false;
+        };
         bool already_below = ow->zorder > topmost->zorder;
-        if (already_below) {
+        if (already_below) {   /* ow's own owned popups may sit between them */
             for (tt_window *c = top_zlist.first; c; c = c->next_sib) {
                 if (c != ow && c != topmost && !c->destroyed && !c->parent && !tt_is_child(c) && !c->message_only &&
-                    c->zorder > topmost->zorder && c->zorder < ow->zorder) { already_below = false; break; }
+                    c->zorder > topmost->zorder && c->zorder < ow->zorder && !owned_by_ow(c)) { already_below = false; break; }
             }
         }
-        if (!already_below) { insert_below_locked(ow, topmost); moved = true; }
+        if (!already_below) {
+            insert_below_locked(ow, topmost);
+            place_owned_above_locked(ow, nullptr);   /* its other owned popups stay above it (win.c:12224) */
+            moved = true;
+        }
         promoted_owners.insert(ow->hwnd);
     }
     pthread_mutex_unlock(&win_lock);
     return moved;
 }
 }
-static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified = nullptr, int depth = 0)
+static void place_owned_above_locked(tt_window *owner, std::vector<HWND> *notified, int depth)
 {
     if (depth >= 32) return;
     std::vector<tt_window *> owned;
@@ -2942,7 +2972,7 @@ static HWND find_window_ex(HWND parent, HWND after, const void *cls, const void 
             if (!started) { started = w.hwnd == after; continue; }
             if (foreign_match(w, cls, title, unicode)) return w.hwnd;
         }
-        if (!msg && top && !after && cls && !k.atom && wcscmp_ci(k.name, (const WCHAR *)u"Shell_TrayWnd") == 0 &&
+        if (!msg && top && !after && (!cls || (!k.atom && wcscmp_ci(k.name, (const WCHAR *)u"Shell_TrayWnd") == 0)) &&
             (!has_title || !want_title[0])) {
             return ensure_shell_tray_wnd();
         }

@@ -237,7 +237,7 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         layout(h, m);
         bool sysmodal = (type & MB_MODEMASK_) == MB_SYSTEMMODAL_;
-        if ((type & MB_TOPMOST_) || sysmodal) SetWindowPos_(h, (HWND)(LONG_PTR)-1 /* HWND_TOPMOST */, 0, 0, 0, 0, 0x13 /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */);
+        if ((type & MB_TOPMOST_) || sysmodal) SetWindowPos_(h, (HWND)(LONG_PTR)-1 /* HWND_TOPMOST */, 0, 0, 0, 0, 0x213 /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER */);
         if (m->timeout) SetTimer_(h, 0x7777, m->timeout, nullptr);
         /* the default button: MB_DEFBUTTONn, the first one if there is no n-th */
         int def = (int)((type & MB_DEFMASK_) >> 8);
