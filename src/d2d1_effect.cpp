@@ -2334,6 +2334,8 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
     *out = { 0, 0, 0, 0 };
     if (!img) return S_OK;
     if (auto b = bitmap_of(img, h.dev->factory)) {
+        if (b->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+        if (b->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
         *out = { 0, 0, (int32_t)b->w, (int32_t)b->h };
         return S_OK;
     }
@@ -2341,7 +2343,11 @@ static HRESULT custom_input_rectl(const EffectHost &h, ID2D1Image *img, D2D1_REC
     HRESULT hr = E_INVALIDARG;
     if (auto e = effect_of(img)) hr = effect_bounds(h, e.get(), &r);
     else if (is_custom_effect(img)) hr = custom_effect_bounds(h, img, &r);
-    else if (auto cl = list_of(img)) hr = list_bounds(cl.get(), IDENTITY, h.dpix, h.dpiy, &r);
+    else if (auto cl = list_of(img)) {
+        if (cl->dev->factory != h.dev->factory) return D2DERR_WRONG_FACTORY;
+        if (cl->dev->dev != h.dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
+        hr = list_bounds(cl.get(), IDENTITY, h.dpix, h.dpiy, &r);
+    }
     if (FAILED(hr)) return hr;
     *out = rectf_to_rectl(r);
     return S_OK;
@@ -2509,6 +2515,10 @@ HRESULT custom_effect_draw(ID2D1DeviceContext *dc, const EffectHost &h, tt::IUnk
             if (!ce->inputs.empty() && ce->inputs[0] && ce->inputs[0]->img) {
                 in0 = bitmap_of(ce->inputs[0]->img, ce->dev->factory).detach();
             }
+        }
+        if (in0) {
+            if (in0->dev->factory != ce->dev->factory) { in0->Release(); return D2DERR_WRONG_FACTORY; }
+            if (in0->dev->dev != ce->dev->dev) { in0->Release(); return D2DERR_WRONG_RESOURCE_DOMAIN; }
         }
         int64_t w = (int64_t)out_r.right - (int64_t)out_r.left;
         int64_t ht = (int64_t)out_r.bottom - (int64_t)out_r.top;

@@ -8149,6 +8149,7 @@ src/user32_window.cpp          ^test_wave_bm_u32_burn2_1439\b
 src/user32_xproc.cpp           ^test_wave_bm_u32_burn2_1439\b
 tests/test_wave_bm_u32_burn2_1439.c ^test_wave_bm_u32_burn2_1439\b
 src/d2d1.cpp                   ^(wave_bu_dev_gfx_sys_1439|d2d1)\b
+src/d2d1_effect.cpp            ^(wave_bu_dev_gfx_sys_1439|d2d1|d2d1_effect)\b
 src/d2d1_list.cpp              ^(wave_bu_dev_gfx_sys_1439|d2d1)\b
 src/d2d1_target.cpp            ^(wave_bu_dev_gfx_sys_1439|d2d1)\b
 tests/test_wave_bu_dev_gfx_sys_1439.c ^wave_bu_dev_gfx_sys_1439\b

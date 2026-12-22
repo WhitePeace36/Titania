@@ -316,9 +316,10 @@ struct RT {
     bool bitmap_brush(const BrushCore *c, Bitmap *bm, const Mat &m, Params &p, void **srv, void **samp)
     {
         Mat inv;
-        if (!bm || !bm->w || !bm->h) return false;
+        if (!bm) return false;
         if (bm->dev->factory != factory) { set_error(D2DERR_WRONG_FACTORY); return false; }
         if (bm->dev->dev != dev->dev) { set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return false; }
+        if (!bm->w || !bm->h) return false;
         if (bound_as_target(bm, false)) { set_error(D2DERR_BITMAP_BOUND_AS_TARGET); return false; }
         if (!bm->srv) { set_error(D2DERR_INVALID_CALL); return false; }
         if (!invert(m, &inv)) return false;
@@ -1528,6 +1529,8 @@ template <class I> struct RTFront : I {
         if (d.extendModeX > 2 || d.extendModeY > 2 || d.interpolationMode > 1) return E_INVALIDARG;
         auto bm = bitmap_of(b);
         if (b && !bm) return E_INVALIDARG;
+        if (bm && bm->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;
+        if (bm && bm->dev->dev != r->dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
         auto *br = new (std::nothrow) BitmapBrush(r->factory, bm.get(), d.extendModeX, d.extendModeY, d.interpolationMode, p);
         if (!br) return E_OUTOFMEMORY;
         br->publish();
@@ -1997,6 +2000,8 @@ template <class I> struct DCFront : RTFront<I> {
         if (d.extendModeX > 2 || d.extendModeY > 2 || d.interpolationMode > 5) return E_INVALIDARG;
         auto bm = bitmap_of(b);
         if (b && !bm) return E_INVALIDARG;
+        if (bm && bm->dev->factory != r->factory) return D2DERR_WRONG_FACTORY;
+        if (bm && bm->dev->dev != r->dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
         auto *br = new (std::nothrow) BitmapBrush(r->factory, bm.get(), d.extendModeX, d.extendModeY, d.interpolationMode, p);
         if (!br) return E_OUTOFMEMORY;
         br->publish();
@@ -2062,9 +2067,13 @@ template <class I> struct DCFront : RTFront<I> {
             if (l) hr = image_bounds(l.get(), IDENTITY, &res);
             else if (e) hr = effect_bounds(EffectHost(r->dev, r->dpix, r->dpiy, r->unit != 0), e.get(), &res);
             else if (b) {
-                res = r->unit == D2D1_UNIT_MODE_PIXELS ? D2D1_RECT_F{ 0, 0, (float)b->w, (float)b->h }
-                                                       : D2D1_RECT_F{ 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
-                hr = S_OK;
+                if (b->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
+                else if (b->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
+                else {
+                    res = r->unit == D2D1_UNIT_MODE_PIXELS ? D2D1_RECT_F{ 0, 0, (float)b->w, (float)b->h }
+                                                           : D2D1_RECT_F{ 0, 0, b->w * 96.f / b->dpix, b->h * 96.f / b->dpiy };
+                    hr = S_OK;
+                }
             } else hr = not_image(img, r->factory);
         }
         if (SUCCEEDED(hr)) *out = res;
@@ -2137,6 +2146,7 @@ template <class I> struct DCFront : RTFront<I> {
                 old_target = r->swap_target(nullptr);
                 old_list = r->swap_list(nullptr);
             } else if (l) {
+                if (l->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
                 bool usable = l->owner == r && !l->closed;   /* only its context records into a list, until it is closed */
                 old_target = r->swap_target(nullptr);
                 old_list = r->swap_list(usable ? l.get() : nullptr);
@@ -2211,6 +2221,9 @@ template <class I> struct DCFront : RTFront<I> {
         }
         D2D1_POINT_2F o = off_v;
         if (b) {
+            if (!r->can_draw()) return;
+            if (b->dev->factory != r->factory) { r->set_error(D2DERR_WRONG_FACTORY); return; }
+            if (b->dev->dev != r->dev->dev) { r->set_error(D2DERR_WRONG_RESOURCE_DOMAIN); return; }
             float W = b->w * 96.f / b->dpix, H = b->h * 96.f / b->dpiy;
             D2D1_RECT_F s = prect ? *prect : D2D1_RECT_F{ 0, 0, W, H };
             if (s.left > s.right) std::swap(s.left, s.right);
@@ -2613,6 +2626,8 @@ template <class I> struct DCFront : RTFront<I> {
         const Sprite *s;
         HRESULT hr = sprites_of(batch, r->dev, start, n, &s, &sb_pin);
         if (SUCCEEDED(hr) && !bm) hr = E_INVALIDARG;
+        if (SUCCEEDED(hr) && bm->dev->factory != r->factory) hr = D2DERR_WRONG_FACTORY;
+        if (SUCCEEDED(hr) && bm->dev->dev != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
         if (FAILED(hr)) { r->set_error(hr); return; }
         float kx = 96.f / bm->dpix, ky = 96.f / bm->dpiy;   /* source pixels to the bitmap's DIPs */
         Mat xf = r->xf;

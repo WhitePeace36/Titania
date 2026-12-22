@@ -55,6 +55,7 @@ HRESULT CommandList::brush(ID2D1Brush *b, void **out)
     auto c = brush_core(b);
     if (!c) return E_INVALIDARG;
     if (c->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    if (c->bmp && c->bmp->dev->factory != dev->factory) return D2DERR_WRONG_FACTORY;
     if (c->bmp && c->bmp->dev->dev != dev->dev) return D2DERR_WRONG_RESOURCE_DOMAIN;
     BrushCore k = *c;
     if (k.img) TRY(take_image(k.img));
@@ -325,6 +326,12 @@ HRESULT CommandList::push_clip(const D2D1_RECT_F &r, UINT32 aa)
 }
 HRESULT CommandList::push_layer(const D2D1_LAYER_PARAMETERS &p, ID2D1Layer *layer)
 {
+    Pin<Layer> lpin;
+    if (layer) {
+        lpin = live_pin<Layer>(layer, ObjKind::Layer);
+        if (!lpin) return E_INVALIDARG;
+        if (lpin->factory != dev->factory) return D2DERR_WRONG_FACTORY;
+    }
     void *ob = nullptr;
     if (p.geometricMask) TRY(check_geometry(p.geometricMask));
     if (p.opacityBrush) TRY(brush(p.opacityBrush, &ob));
