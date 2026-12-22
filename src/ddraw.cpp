@@ -1572,7 +1572,8 @@ static LRESULT WINAPI ddraw_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                         else if (SubclassEntry *e = find_subclass_locked(h)) if (e->dd) e->dd->mode_suspended = true;
                     }
                     if (w32.SetWindowPos && sw && sh)
-                        w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh, SWP_NOZORDER_ | SWP_NOACTIVATE_);
+                        w32.SetWindowPos(h, nullptr, 0, 0, (int)sw, (int)sh,
+                                         SWP_NOZORDER_ | SWP_NOACTIVATE_ | SWP_SHOWWINDOW_);
                     if (applied) deliver_or_drain_display_change(h, true, sw, sh, sbpp);
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) e->in_focus_change = false;
@@ -1750,7 +1751,7 @@ struct WinOp {
     bool no_win_changes = false;
     bool clip_set = false, clip_clear = false;
     bool send_disp = false;
-    bool check_activateapp = false;
+    bool force_topmost = false;
     void run() const
     {
         if (kind == NONE) return;
@@ -1762,8 +1763,11 @@ struct WinOp {
         if (kind == COVER && h && w32.IsWindow && w32.IsWindow(h)) {
             if (!no_win_changes) {
                 HWND fg = w32.GetForegroundWindow ? w32.GetForegroundWindow() : nullptr;
-                bool make_topmost = (fg == h || fg == nullptr);
+                /* Win11: promote to topmost/visible when h already holds foreground (never on NULL
+                 * foreground during async cross-thread SetForegroundWindow) or when clearing
+                 * DDSCL_NOWINDOWCHANGES on an already-exclusive window. */
                 bool was_fg = (fg == h);
+                bool make_topmost = was_fg || force_topmost;
                 bool unmaxed = false;
                 if (w32.GetWindowLongW && w32.ShowWindow && (w32.GetWindowLongW(h, GWL_STYLE_) & WS_MAXIMIZE_)) {
                     w32.ShowWindow(h, 4 /* SW_SHOWNOACTIVATE */);
@@ -1789,15 +1793,6 @@ struct WinOp {
                     w32.SetTimer(h, DDRAW_TOPMOST_TIMER_, 1500, nullptr);
                     Guard g;
                     if (SubclassEntry *e = find_subclass_locked(h)) e->timer_on = true;
-                }
-                if (check_activateapp && !was_fg && w32.SendMessageW) {
-                    bool in_coop = false;
-                    { Guard g; in_coop = dd && dd->in_set_coop; }
-                    if (!in_coop) {
-                        { Guard g; if (dd) dd->in_set_coop = true; }
-                        w32.SendMessageW(h, 0x1C /* WM_ACTIVATEAPP */, 1, 0);
-                        { Guard g; if (dd) dd->in_set_coop = false; }
-                    }
                 }
             }
             if (clip_set && w32.ClipCursor) w32.ClipCursor(&r);
@@ -1848,7 +1843,7 @@ bool restore_mode(DirectDraw *d, WinOps *ops, DWORD *out_w = nullptr, DWORD *out
     if (changed) lose_all_surfaces();   /* only a real change (the native mode set: none) */
     return changed;
 }
-WinOp cover_screen(DirectDraw *d, bool check_activateapp = false)
+WinOp cover_screen(DirectDraw *d, bool force_topmost = false)
 {
     WinOp op;
     if (!d->hwnd || !w32.IsWindow(d->hwnd)) return op;
@@ -1862,7 +1857,7 @@ WinOp cover_screen(DirectDraw *d, bool check_activateapp = false)
     op.sub_install = true;
     op.no_win_changes = (d->coop & DDSCL_NOWINDOWCHANGES) != 0;
     op.clip_set = true;
-    op.check_activateapp = check_activateapp;
+    op.force_topmost = force_topmost;
     return op;
 }
 WinOp resize_screen(DirectDraw *d, HWND h, bool send_disp, DWORD w, DWORD h_px, DWORD bpp, bool clip)
@@ -3442,7 +3437,8 @@ static bool excl_fg_lost(DirectDraw *d)
 {
     if (!(d->coop & DDSCL_EXCLUSIVE) || !d->hwnd || !w32.GetForegroundWindow) return false;
     HWND fg = w32.GetForegroundWindow();
-    if (!fg || fg == d->hwnd || (d->focus_hwnd && fg == d->focus_hwnd) || (d->device_hwnd && fg == d->device_hwnd)) return false;
+    /* NULL foreground (e.g. during async cross-thread SetForegroundWindow) means exclusive focus is lost. */
+    if (fg == d->hwnd || (d->focus_hwnd && fg == d->focus_hwnd) || (d->device_hwnd && fg == d->device_hwnd)) return false;
     for (Surface *s : d->surfaces) if (s->desc.caps.dwCaps & DDSCAPS_VIDEOMEMORY) s->lost = true;
     return true;
 }
@@ -4733,7 +4729,7 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
             d->coop = flags;
             if (ver == 1) d->ddraw1_coop = true;
             g_exclusive = d;
-            ops.add(cover_screen(d, true));
+            ops.add(cover_screen(d, false));
         }
     } else if (hr >= 0 && !(flags & (DDSCL_EXCLUSIVE | DDSCL_SETFOCUSWINDOW))) {
         Guard g;
@@ -4744,10 +4740,12 @@ template <class B> HRESULT DDImpl<B>::SetCooperativeLevel(HWND h, DWORD flags)
     if (hr == DD_OK && (flags & DDSCL_EXCLUSIVE)) {
         Guard g;
         outer_excl = !d->in_set_coop;
+        if (outer_excl) d->in_set_coop = true;
     }
     ops.run();
     if (outer_excl) {
         Guard g;
+        d->in_set_coop = false;
         if (__atomic_load_n(&d->refs, __ATOMIC_ACQUIRE) > 0 && !(d->coop & DDSCL_EXCLUSIVE) &&
             (!g_exclusive || g_exclusive == d)) {
             d->hwnd = need_dev && d->device_hwnd ? d->device_hwnd : h;
@@ -4797,6 +4795,7 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
     if (excl && g_exclusive && g_exclusive != d) return DDERR_EXCLUSIVEMODEALREADYSET;
     if (ver == 1) d->ddraw1_coop = true;
     bool was_excl = d->coop & DDSCL_EXCLUSIVE;
+    bool cleared_no_win_chg = was_excl && (d->coop & DDSCL_NOWINDOWCHANGES) && !(flags & DDSCL_NOWINDOWCHANGES) && h == d->hwnd;
     HWND old_hwnd = d->hwnd;
     if (was_excl && h != old_hwnd && excl) ops.add(uncover_screen(d, (flags & DDSCL_NOWINDOWCHANGES) != 0, false));
     if (was_excl && !excl) {
@@ -4819,7 +4818,7 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops,
                 ops.add(notify_display_change(target, nw, nh, nbpp));
         }
     }
-    if (excl) { g_exclusive = d; ops.add(cover_screen(d, !was_excl)); }
+    if (excl) { g_exclusive = d; ops.add(cover_screen(d, cleared_no_win_chg)); }
     return DD_OK;
 }
 HRESULT set_display_mode(DirectDraw *d, DWORD w, DWORD h, DWORD bpp, DWORD rate, DWORD flags)

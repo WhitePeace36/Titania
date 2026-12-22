@@ -1083,6 +1083,7 @@ struct async_fg_ctx {
     bool send_app;
 };
 
+static void activate_change_impl(tt_window *nw, bool click_active, bool from_async);
 static void async_fg_run(void *arg)
 {
     async_fg_ctx *ctx = (async_fg_ctx *)arg;
@@ -1132,7 +1133,7 @@ static void async_fg_run(void *arg)
     bool superseded = !was_pending && exp_pfg != NULL && exp_pfg != h;
     if (!superseded && (!cur_fg || cur_fg == h || (tt_window_get(cur_fg) && tt_window_get(cur_fg)->thread == me))) {
         /* Target thread takes (or already holds) foreground: run normal activate_change. */
-        if (cur_fg != h) activate_change(w);
+        if (cur_fg != h) activate_change_impl(w, false, true);
         else set_thread_active(w, h);
     } else {
         /* Foreground was stolen again before we pumped (SET_1 | STEAL_2): still deliver
@@ -1178,8 +1179,18 @@ static void queue_async_fg(tt_window *target, bool activate, bool send_app, DWOR
 /* Synchronously transition active/foreground window with Win11 activation + focus messages (DD1/DD3). */
 void tt_user32::activate_change(tt_window *nw, bool click_active)
 {
+    activate_change_impl(nw, click_active, false);
+}
+static void activate_change_impl(tt_window *nw, bool click_active, bool from_async)
+{
     HWND nh = nw ? nw->hwnd : NULL;
     tt_thread *me = tt_ensure_thread();
+    int cas_retry = 0;
+retry:
+    if (nh) {
+        nw = tt_window_get(nh);
+        if (!nw || nw->destroyed) return;
+    }
     if (nw && nw->thread == me) {
         if (struct tt_msgq *mq = my_queue()) {
             __atomic_add_fetch(&mq->fg_gen, 1u, __ATOMIC_ACQ_REL);
@@ -1241,6 +1252,12 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
         nw = tt_window_get(nh);
         if (!nw || nw->destroyed) { nw = nullptr; nh = NULL; }
     }
+    /* Atomically commit active_hwnd from prev -> nh so an async cross-thread activation cannot
+     * clobber a concurrent synchronous foreground change without deactivating it. */
+    if (!set_active_cas(nw, prev)) {
+        if (!from_async && (!had_prev || async_deact_prev) && ++cas_retry < 8) goto retry;
+        return;
+    }
     HWND stolen_pending_fg = NULL;
     if (nw) {
         HWND pfg = __atomic_exchange_n(&pending_fg_hwnd, (HWND)NULL, __ATOMIC_ACQ_REL);
@@ -1264,7 +1281,6 @@ void tt_user32::activate_change(tt_window *nw, bool click_active)
             nw_prev_local_act = __atomic_load_n(&mq->active_hwnd, __ATOMIC_ACQUIRE);
     }
     HWND nw_prev_bg_foc = (nw && nw->thread == me) ? bg_focus_swap_queue((DWORD)me->tid, NULL) : NULL;
-    set_active(nw);
     if (nw) {
         set_thread_active(nw, nh);
         if (nw->thread && nw->thread != me) bg_focus_swap_queue((DWORD)nw->thread->tid, NULL);

@@ -335,6 +335,22 @@ void tt_user32::set_active(tt_window *w)
         window_event(EVENT_SYSTEM_FOREGROUND_, w);
     }
 }
+bool tt_user32::set_active_cas(tt_window *w, HWND expected)
+{
+    HWND h = w ? w->hwnd : NULL;
+    HWND cur = expected;
+    if (!__atomic_compare_exchange_n(&active_hwnd, &cur, h, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return false;
+    if (w) {
+        __atomic_store_n(&desktop_fg, false, __ATOMIC_RELEASE);
+        xproc_fg_clear();
+        if (cur != h) {
+            if (w->thread) sync_queue_cursor_state((DWORD)w->thread->tid);
+            window_event(EVENT_SYSTEM_FOREGROUND_, w);
+        }
+    }
+    return true;
+}
 static WINAPI HANDLE tt_SetWinEventHook(DWORD min, DWORD max, HMODULE mod, void *fn, DWORD idproc, DWORD idthread, DWORD flags)
 {
     /* Windows' checks, in its order: an in-context hook needs its module; the range; the procedure */

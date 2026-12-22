@@ -497,6 +497,7 @@ void send_create_size(tt_window *w, bool shown);
 bool sent_abandon(tt_sent *s);
 void sent_free_unwaited(tt_sent *s);
 void set_active(tt_window *w);
+bool set_active_cas(tt_window *w, HWND expected);
 extern bool desktop_fg;   /* SetForegroundWindow(GetDesktopWindow()): SetFocus/SetActiveWindow stay thread-local until foreground returns */
 HWND set_capture(HWND h);
 void set_key_state(uint8_t vk, bool down);

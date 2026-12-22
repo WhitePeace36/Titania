@@ -8230,3 +8230,7 @@ tests/test_wave_ch_ns_blocked_sibs_1439.c ^wave_ch_ns_blocked_sibs_1439\b
 src/mfbuffer.cpp               ^(wave_cg_mfplat_1439|mfplat)\b
 src/mfdxgi.cpp                 ^(wave_cg_mfplat_1439|mfplat)\b
 tests/test_wave_cg_mfplat_1439.c ^wave_cg_mfplat_1439\b
+src/ddraw.cpp                  ^(wave_ce_ddraw_reg_1439|ddraw|wave_t_conf_win32u_wsd_1439)\b
+src/user32_geom.cpp            ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|wave_by_u32_burn3_1439)\b
+src/user32_window.cpp          ^(wave_ce_ddraw_reg_1439|test_wave_bm_u32_burn2_1439|winhier)\b
+tests/test_wave_ce_ddraw_reg_1439.c ^wave_ce_ddraw_reg_1439\b
