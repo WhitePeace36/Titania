@@ -14,6 +14,7 @@
 #include "util/base64.h"
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
+#include "util/filetime.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
@@ -10607,8 +10608,50 @@ public:
     HRESULT WINAPI AddPackageAsync(tt::IInspectable *uri, tt::IInspectable *, uint32_t options, tt::IInspectable **op) override
     {
         if (!tt_probe_out_ptr((void **)op)) return E_POINTER;
-        if (!uri || (options & 2u /* DeploymentOptions_DevelopmentMode */)) return E_INVALIDARG;
-        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(E_NOTIMPL);
+        if (!uri || !tt_probe_com_iface(uri, 1, true) || (options & 2u /* DeploymentOptions_DevelopmentMode */))
+            return E_INVALIDARG;
+        IUriRuntimeClass_ *u = nullptr;
+        HRESULT qhr;
+        { tt::AppCall app; qhr = uri->QueryInterface(IID_IUriRuntimeClass_, (void **)&u); }
+        HRESULT ext_hr = (HRESULT)0x80070002; /* ERROR_FILE_NOT_FOUND */
+        if (qhr >= 0 && u) {
+            if (tt_probe_com_iface(u, 17, true)) {
+                HSTRING raw = nullptr;
+                HRESULT rhr;
+                { tt::AppCall app; rhr = u->get_RawUri(&raw); }
+                if (rhr >= 0 && raw) {
+                    std::u16string rs;
+                    bool ok = read_hstring_u16(raw, rs);
+                    tt_hstring_delete(raw);
+                    RegisteredPkgInfo info;
+                    if (ok && parse_dev_manifest(rs, &info)) {
+                        {
+                            tt::ScopedLock l(g_reg_pkgs_mu);
+                            auto &v = reg_pkgs();
+                            bool replaced = false;
+                            for (auto &e : v) {
+                                if (tt_u16_ieq(e.name, info.name) && tt_u16_ieq(e.publisher, info.publisher)) {
+                                    e = info;
+                                    replaced = true;
+                                    break;
+                                }
+                            }
+                            if (!replaced) v.push_back(std::move(info));
+                        }
+                        ext_hr = S_OK;
+                    } else if (ok && !rs.empty()) {
+                        std::u16string win_path;
+                        if (tt_file_url_to_win_path(rs, &win_path) && !win_path.empty()) {
+                            auto gfa = lookup_api<DWORD (WINAPI *)(const WCHAR *)>("kernel32", "GetFileAttributesW");
+                            if (gfa && gfa(reinterpret_cast<const WCHAR *>(win_path.c_str())) != 0xFFFFFFFFu)
+                                ext_hr = E_ACCESSDENIED_;
+                        }
+                    }
+                }
+            }
+            if (tt_probe_com_iface(u, 3, true)) { tt::AppCall app; u->Release(); }
+        }
+        DeploymentAsyncOpImpl *o = new (std::nothrow) DeploymentAsyncOpImpl(ext_hr);
         if (!o) return E_OUTOFMEMORY;
         *op = o;
         return S_OK;
@@ -13097,8 +13140,164 @@ struct IHolographicSpaceStatics3_ : tt::IInspectable {
     virtual HRESULT WINAPI get_IsConfigured(uint8_t *v) = 0;
 };
 
-TT_GUID(IID_IHolographicSpace_,        0x4380dba6, 0x5e78, 0x434f, 0x80,0x7c, 0x34,0x33,0xd1,0xef,0xe8,0xb7);
-TT_GUID(IID_IHolographicSpaceInterop_, 0x5c4ee536, 0x6a98, 0x4b86, 0xa1,0x70, 0x58,0x70,0x13,0xd6,0xfd,0x4b);
+TT_GUID(IID_IHolographicSpace_,            0x4380dba6, 0x5e78, 0x434f, 0x80,0x7c, 0x34,0x33,0xd1,0xef,0xe8,0xb7);
+TT_GUID(IID_IHolographicSpaceInterop_,     0x5c4ee536, 0x6a98, 0x4b86, 0xa1,0x70, 0x58,0x70,0x13,0xd6,0xfd,0x4b);
+TT_GUID(IID_IHolographicFrame_,            0xc6988eb6, 0xa8b9, 0x3054, 0xa6,0xeb, 0xd6,0x24,0xb6,0x53,0x63,0x75);
+TT_GUID(IID_IHolographicFramePrediction_,  0x520f4de1, 0x5c0a, 0x4e79, 0xa8,0x1e, 0x6a,0xbe,0x02,0xbb,0x27,0x39);
+TT_GUID(IID_IPerceptionTimestamp_,         0x87c24804, 0xa22e, 0x4adb, 0xba,0x26, 0xd7,0x8e,0xf6,0x39,0xbc,0xf4);
+TT_GUID(IID_IVectorView_HoloCamera_,       0x814f5455, 0xe261, 0x5472, 0x97,0x56, 0xa5,0x9d,0x90,0x42,0x5c,0x2e);
+TT_GUID(IID_IIterable_HoloCamera_,         0x252a6b6e, 0x582c, 0x568d, 0x8a,0x73, 0x9c,0x0c,0xc5,0x12,0x98,0xd1);
+TT_GUID(IID_IIterator_HoloCamera_,         0x439c8824, 0x9b64, 0x5a4c, 0x92,0xa2, 0x54,0x80,0x5a,0x9b,0x22,0x0c);
+TT_GUID(IID_IVectorView_HoloCameraPose_,   0xa3b7e8a5, 0xa8c0, 0x56a4, 0xbf,0x7d, 0x22,0xd2,0x8b,0x56,0x7d,0x59);
+TT_GUID(IID_IIterable_HoloCameraPose_,     0x9525465d, 0x5b6a, 0x5f4e, 0xa8,0x13, 0x88,0x96,0x9a,0x01,0x37,0x4c);
+TT_GUID(IID_IIterator_HoloCameraPose_,     0x6e85b3a7, 0x454e, 0x5d11, 0x96,0x13, 0x45,0x49,0xa3,0x1e,0x81,0x01);
+
+struct IPerceptionTimestamp_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_TargetTime(int64_t *value) = 0;
+    virtual HRESULT WINAPI get_PredictionAmount(int64_t *value) = 0;
+};
+
+struct IHolographicFramePrediction_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_CameraPoses(IVectorView_<tt::IInspectable *> **value) = 0;
+    virtual HRESULT WINAPI get_Timestamp(IPerceptionTimestamp_ **value) = 0;
+};
+
+struct IHolographicFrame_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_AddedCameras(IVectorView_<tt::IInspectable *> **value) = 0;
+    virtual HRESULT WINAPI get_RemovedCameras(IVectorView_<tt::IInspectable *> **value) = 0;
+    virtual HRESULT WINAPI GetRenderingParameters(tt::IInspectable *pose, tt::IInspectable **value) = 0;
+    virtual HRESULT WINAPI get_Duration(int64_t *value) = 0;
+    virtual HRESULT WINAPI get_CurrentPrediction(IHolographicFramePrediction_ **value) = 0;
+    virtual HRESULT WINAPI UpdateCurrentPrediction() = 0;
+    virtual HRESULT WINAPI PresentUsingCurrentPrediction(int32_t *result) = 0;
+    virtual HRESULT WINAPI PresentUsingCurrentPredictionWithBehavior(int32_t behavior, int32_t *result) = 0;
+    virtual HRESULT WINAPI WaitForNextFrameReady() = 0;
+    virtual HRESULT WINAPI WaitForNextFrameReadyWithHeadStart(int64_t headStart) = 0;
+};
+
+class PerceptionTimestampImpl final : public IPerceptionTimestamp_ {
+    LONG refs_ = 1;
+    int64_t target_time_;
+    ~PerceptionTimestampImpl() = default;
+public:
+    explicit PerceptionTimestampImpl(int64_t t) : target_time_(t) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IPerceptionTimestamp_) {
+            AddRef(); *ppv = static_cast<IPerceptionTimestamp_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IPerceptionTimestamp_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Perception.PerceptionTimestamp", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_TargetTime(int64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = target_time_; return S_OK; }
+    HRESULT WINAPI get_PredictionAmount(int64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 0; return S_OK; }
+};
+
+class HolographicFramePredictionImpl final : public IHolographicFramePrediction_ {
+    LONG refs_ = 1;
+    int64_t target_time_;
+    ~HolographicFramePredictionImpl() = default;
+public:
+    explicit HolographicFramePredictionImpl(int64_t t) : target_time_(t) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicFramePrediction_) {
+            AddRef(); *ppv = static_cast<IHolographicFramePrediction_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IHolographicFramePrediction_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Holographic.HolographicFramePrediction", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_CameraPoses(IVectorView_<tt::IInspectable *> **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_HoloCameraPose_, IID_IIterable_HoloCameraPose_, IID_IIterator_HoloCameraPose_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_Timestamp(IPerceptionTimestamp_ **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) PerceptionTimestampImpl(target_time_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class HolographicFrameImpl final : public IHolographicFrame_ {
+    LONG refs_ = 1;
+    int64_t target_time_ = 0;
+    ~HolographicFrameImpl() = default;
+public:
+    HolographicFrameImpl() : target_time_((int64_t)tt_now_ft100()) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!tt_probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!tt_probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicFrame_) {
+            AddRef(); *ppv = static_cast<IHolographicFrame_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IHolographicFrame_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Holographic.HolographicFrame", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_AddedCameras(IVectorView_<tt::IInspectable *> **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_HoloCamera_, IID_IIterable_HoloCamera_, IID_IIterator_HoloCamera_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_RemovedCameras(IVectorView_<tt::IInspectable *> **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) EmptyVectorView<tt::IInspectable *>(IID_IVectorView_HoloCamera_, IID_IIterable_HoloCamera_, IID_IIterator_HoloCamera_);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetRenderingParameters(tt::IInspectable *pose, tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        return pose ? E_INVALIDARG : E_POINTER;
+    }
+    HRESULT WINAPI get_Duration(int64_t *v) override { if (!tt_probe_write_obj(v)) return E_POINTER; *v = 166667; return S_OK; }
+    HRESULT WINAPI get_CurrentPrediction(IHolographicFramePrediction_ **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        int64_t t = __atomic_load_n(&target_time_, __ATOMIC_ACQUIRE);
+        *v = new (std::nothrow) HolographicFramePredictionImpl(t);
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI UpdateCurrentPrediction() override
+    {
+        __atomic_store_n(&target_time_, (int64_t)tt_now_ft100(), __ATOMIC_RELEASE);
+        return S_OK;
+    }
+    HRESULT WINAPI PresentUsingCurrentPrediction(int32_t *res) override
+    {
+        if (!tt_probe_write_obj(res)) return E_POINTER;
+        *res = 0; /* HolographicFramePresentResult_Success */
+        return S_OK;
+    }
+    HRESULT WINAPI PresentUsingCurrentPredictionWithBehavior(int32_t, int32_t *res) override
+    {
+        if (!tt_probe_write_obj(res)) return E_POINTER;
+        *res = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI WaitForNextFrameReady() override { return S_OK; }
+    HRESULT WINAPI WaitForNextFrameReadyWithHeadStart(int64_t) override { return S_OK; }
+};
 
 struct HolographicAdapterId_ { uint32_t LowPart; int32_t HighPart; };
 static_assert(sizeof(HolographicAdapterId_) == 8);
@@ -13138,7 +13337,12 @@ public:
     HRESULT WINAPI remove_CameraAdded(EventRegistrationToken) override { return S_OK; }
     HRESULT WINAPI add_CameraRemoved(tt::IUnknown *, EventRegistrationToken *t) override { if (!tt_probe_write_obj(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
     HRESULT WINAPI remove_CameraRemoved(EventRegistrationToken) override { return S_OK; }
-    HRESULT WINAPI CreateNextFrame(tt::IInspectable **v) override { if (!tt_probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+    HRESULT WINAPI CreateNextFrame(tt::IInspectable **v) override
+    {
+        if (!tt_probe_out_ptr((void **)v)) return E_POINTER;
+        *v = new (std::nothrow) HolographicFrameImpl();
+        return *v ? S_OK : E_OUTOFMEMORY;
+    }
 };
 
 struct IHolographicSpaceInterop_ : tt::IInspectable {
@@ -14174,7 +14378,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IWwwFormUrlDecoderFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================
@@ -14789,7 +14993,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IUriRuntimeClassFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================
@@ -15168,7 +15372,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IMemoryBufferFactory_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================
@@ -16251,7 +16455,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDataReaderFactory_, &IID_IDataReaderStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================
@@ -16508,7 +16712,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICalendarIdentifiersStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 class ClockIdentifiersFactoryImpl final : public tt::IActivationFactory {
@@ -16543,7 +16747,7 @@ public:
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IClockIdentifiersStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return tt_winrt_factory_class_name(n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (tt_probe_out_ptr((void **)o)) *o = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **o) override { if (!tt_probe_out_ptr((void **)o)) return E_POINTER; return E_NOTIMPL; }
 };
 
 /* ============================================================================

@@ -513,7 +513,7 @@ public:
             fn_t fn = (fn_t)tt_builtin_lookup("mfsrcsnk", "MFCreateWAVEMediaSink");
             return fn ? fn(bs, audio, out) : E_NOTIMPL;
         }
-        return E_NOTIMPL;
+        return (HRESULT)0x8000FFFFu; /* E_UNEXPECTED */
     }
 };
 
@@ -655,6 +655,7 @@ static HRESULT create_rw_class_factory(const GUID &iid, void **out)
 class H264EncoderMFT final : public tt::Com<H264EncoderMFT, IMFTransform_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     IMFAttributes_ *attrs_ = nullptr;
+    IMFAttributes_ *in_stream_attrs_ = nullptr;
     IMFAttributes_ *out_stream_attrs_ = nullptr;
     LONGLONG out_lower_ = 0, out_upper_ = 0;
     struct MtBox {
@@ -697,6 +698,7 @@ public:
     H264EncoderMFT()
     {
         tt_mf_create_attributes(&attrs_);
+        tt_mf_create_attributes(&in_stream_attrs_);
         tt_mf_create_attributes(&out_stream_attrs_);
     }
     ~H264EncoderMFT()
@@ -704,6 +706,7 @@ public:
         if (pending_sample_) pending_sample_->Release();
         if (in_type_) in_type_->unpin();
         if (out_type_) out_type_->unpin();
+        if (in_stream_attrs_) in_stream_attrs_->Release();
         if (out_stream_attrs_) out_stream_attrs_->Release();
         if (attrs_) attrs_->Release();
         pthread_mutex_destroy(&lock_);
@@ -766,7 +769,11 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        return id == 0 ? E_NOTIMPL : MF_E_INVALIDSTREAMNUMBER;
+        if (id != 0) return MF_E_INVALIDSTREAMNUMBER;
+        if (!in_stream_attrs_) return E_OUTOFMEMORY;
+        in_stream_attrs_->AddRef();
+        *out = in_stream_attrs_;
+        return S_OK;
     }
 
     HRESULT WINAPI GetOutputStreamAttributes(DWORD id, IMFAttributes_ **out) override
@@ -1112,6 +1119,46 @@ public:
     }
 };
 
+/* IMFOutputTrustAuthority (mfidl.h): {D19F8E94-B126-4446-890C-5DCB7AD71453} */
+TT_GUID(IID_IMFOutputTrustAuthority_, 0xd19f8e94, 0xb126, 0x4446, 0x89, 0x0c, 0x5d, 0xcb, 0x7a, 0xd7, 0x14, 0x53);
+
+struct IMFOutputTrustAuthority_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetAction(DWORD *pAction) = 0;
+    virtual HRESULT WINAPI SetPolicy(void **ppPolicy, DWORD nPolicy, BYTE **ppbTicket, DWORD *pcbTicket) = 0;
+};
+
+class VideoOTAImpl final : public tt::Com<VideoOTAImpl, IMFOutputTrustAuthority_> {
+    DWORD action_ = 1u; /* PEACTION_PLAY */
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return safe_qi_match(this, iid, out, { &IID_IMFOutputTrustAuthority_ });
+    }
+    HRESULT WINAPI GetAction(DWORD *pAction) override
+    {
+        if (!pAction || !tt_mem_writable(pAction, sizeof(*pAction))) return E_POINTER;
+        *pAction = action_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetPolicy(void **ppPolicy, DWORD nPolicy, BYTE **ppbTicket, DWORD *pcbTicket) override
+    {
+        if (nPolicy) {
+            size_t pb = 0;
+            if (!ppPolicy || !tt::checked_mul<size_t>(nPolicy, sizeof(void *), &pb) || !tt_mem_readable(ppPolicy, pb))
+                return E_INVALIDARG;
+        }
+        if (ppbTicket) {
+            if (!tt_mem_writable(ppbTicket, sizeof(*ppbTicket))) return E_POINTER;
+            *ppbTicket = nullptr;
+        }
+        if (pcbTicket) {
+            if (!tt_mem_writable(pcbTicket, sizeof(*pcbTicket))) return E_POINTER;
+            *pcbTicket = 0;
+        }
+        return S_OK;
+    }
+};
+
 /* Lightweight attribute-backed COM object used by MFCreateMediaProcessor / MFCreateCacheManager /
  * MFCreateFileBlockMap / LFGetGlobalPool / ASFCreateLibrary. */
 class SimpleMfObject final : public tt_mfattr::Attributes<SimpleMfObject, IMFAttributes_> {
@@ -1171,7 +1218,11 @@ static WINAPI HRESULT tt_MFCreateVideoOTA(const GUID *riid, void **out)
     if (!tt_mf_video::probe_out_ptr(out)) return E_POINTER;
     *out = nullptr;
     if (!tt_mf_video::probe_guid(riid)) return E_INVALIDARG;
-    return E_NOTIMPL;
+    auto *ota = new (std::nothrow) tt_mf_video::VideoOTAImpl;
+    if (!ota) return E_OUTOFMEMORY;
+    HRESULT hr = ota->QueryInterface(*riid, out);
+    ota->Release();
+    return hr;
 }
 
 static WINAPI HRESULT tt_MFCreateVideoPresenter2(tt::IUnknown *owner, const GUID *riid_device,

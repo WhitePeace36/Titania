@@ -8370,3 +8370,9 @@ src/shell32_pidl.cpp           ^(p2_com_notimpl_w4_1440|shellns_590|p3_shell32_4
 src/shell32_ui.cpp             ^(p2_com_notimpl_w4_1440|p3_shell32_444|shell_ui_611)\b
 src/shell_ext.cpp              ^(p2_com_notimpl_w4_1440|p3_shell_443|shelllink)\b
 tests/test_p2_com_notimpl_w4_1440.c ^p2_com_notimpl_w4_1440\b
+src/mf_ext.cpp                 ^(p2_com_notimpl_w5_1440|mfplat)\b
+src/mf_video_classes.cpp       ^(p2_com_notimpl_w5_1440|p2_com_mf_wmv_1440)\b
+src/winrt_classes_ext.cpp      ^(p2_com_notimpl_w5_1440|p2_com_winrt_1440)\b
+src/p2_launcher_ui_classes.cpp ^(p2_com_notimpl_w5_1440|p2_ui_435)\b
+src/p2_web_script_classes.cpp  ^(p2_com_notimpl_w5_1440|p2_2_web_xml_script_486)\b
+tests/test_p2_com_notimpl_w5_1440.c ^p2_com_notimpl_w5_1440\b
