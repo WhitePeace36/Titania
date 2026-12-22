@@ -1,0 +1,150 @@
+# Phase 7.2 3-Tier Differential Multi-Stage Stateful Sequence Fuzzers on real Windows 11 (windows-latest, 10.0.26100).
+#
+# bins:    cross-compile the exact same MinGW x64/x86 fuzzer binaries used by Titania's Makefile;
+# run:     execute Part 1 (core), Part 2 (sec), and Part 3 (tail) on windows-latest with --diff-log;
+# publish: commit normalized Win11 traces + stderr + summary to orphan branch win-seq-fuzz-results.
+name: win-seq-fuzz
+on:
+  push:
+    branches:
+      - 'win-probe/seq-fuzz'
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: 'Number of seeds per pool'
+        default: '32'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  bins:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 30
+    steps:
+      - run: pacman -Sy --noconfirm --needed git make mingw-w64-gcc >/dev/null
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build x64 and x86 fuzzer binaries
+        run: |
+          set -eu
+          git config --global --add safe.directory '*'
+          make -j4 \
+            build/tests/test_p7f1_seq_fuzz_core_1440.exe \
+            build/tests/test_p7f2_seq_fuzz_sec_1440.exe \
+            build/tests/test_p7f3_seq_fuzz_tail_1440.exe
+          make -j4 ARCH=i386 \
+            build32/tests/test_p7f1_seq_fuzz_core_1440.exe \
+            build32/tests/test_p7f2_seq_fuzz_sec_1440.exe \
+            build32/tests/test_p7f3_seq_fuzz_tail_1440.exe
+          mkdir -p stage/x64 stage/x86
+          cp build/tests/test_p7f1_seq_fuzz_core_1440.exe   stage/x64/core.exe
+          cp build/tests/test_p7f2_seq_fuzz_sec_1440.exe    stage/x64/sec.exe
+          cp build/tests/test_p7f3_seq_fuzz_tail_1440.exe   stage/x64/tail.exe
+          cp build32/tests/test_p7f1_seq_fuzz_core_1440.exe stage/x86/core.exe
+          cp build32/tests/test_p7f2_seq_fuzz_sec_1440.exe  stage/x86/sec.exe
+          cp build32/tests/test_p7f3_seq_fuzz_tail_1440.exe stage/x86/tail.exe
+          ls -lh stage/x64 stage/x86
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seq-fuzz-bins
+          path: stage/
+          retention-days: 7
+          if-no-files-found: error
+
+  run:
+    needs: [bins]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, sec, tail]
+        arch: [x64, x86]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: seq-fuzz-bins
+          path: bins
+      - name: Run ${{ matrix.suite }} (${{ matrix.arch }}) on Windows 11
+        shell: pwsh
+        timeout-minutes: 20
+        continue-on-error: true
+        env:
+          SEEDS: ${{ github.event.inputs.seeds || '32' }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $suite = "${{ matrix.suite }}"
+          $arch  = "${{ matrix.arch }}"
+          $seeds = $env:SEEDS
+          if (-not ($seeds -match '^\d+$')) { $seeds = '32' }
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          $sum = "out\summary_${suite}_${arch}.txt"
+          $ver = (cmd /c ver | Out-String).Trim()
+          "winver=$ver seeds=$seeds" | Out-File -Encoding utf8 $sum
+
+          $exe = ".\bins\$arch\$suite.exe"
+          $stdout = "out\${suite}_win26100_${arch}.tsv"
+          $stderr = "out\${suite}_win26100_${arch}_err.log"
+          $args = @("--seeds", $seeds, "--diff-log")
+          $t0 = Get-Date
+          $p = Start-Process -FilePath $exe -ArgumentList $args -RedirectStandardOutput $stdout -RedirectStandardError $stderr -NoNewWindow -PassThru
+          $null = $p.Handle
+          if (-not $p.WaitForExit(300000)) {
+            try { $p.Kill($true) } catch { try { $p.Kill() } catch {} }
+            $dt = [int]((Get-Date) - $t0).TotalSeconds
+            "${suite}_${arch} TIMEOUT_300S elapsed=${dt}s" | Out-File -Append -Encoding utf8 $sum
+          } else {
+            $p.WaitForExit()
+            $rc = $p.ExitCode
+            $dt = [int]((Get-Date) - $t0).TotalSeconds
+            $lines = if (Test-Path $stdout) { (Get-Content $stdout | Measure-Object -Line).Lines } else { 0 }
+            $errs  = if (Test-Path $stderr) { (Get-Content $stderr | Measure-Object -Line).Lines } else { 0 }
+            "${suite}_${arch} rc=$rc elapsed=${dt}s lines=$lines err_lines=$errs" | Out-File -Append -Encoding utf8 $sum
+          }
+          exit 0
+      - name: Upload trace artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-seq-fuzz-${{ matrix.suite }}-${{ matrix.arch }}
+          path: out/
+          retention-days: 7
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [run]
+    if: always()
+    timeout-minutes: 10
+    concurrency:
+      group: win-seq-fuzz-publish
+      cancel-in-progress: false
+    steps:
+      - name: Download all trace artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: out
+          pattern: win-seq-fuzz-*
+          merge-multiple: true
+      - name: Publish Win11 fuzzer traces to win-seq-fuzz-results branch
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          rm -rf /tmp/seq-fuzz-repo
+          mkdir -p /tmp/seq-fuzz-repo
+          cp -r out/* /tmp/seq-fuzz-repo/
+          cd /tmp/seq-fuzz-repo
+          cat summary_*.txt > summary_all.txt 2>/dev/null || true
+          git init -b win-seq-fuzz-results
+          git config --global --add safe.directory '*'
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git add .
+          git commit -m "win-seq-fuzz results for ${GITHUB_SHA} (${GITHUB_REF_NAME})"
+          git push --force origin HEAD:refs/heads/win-seq-fuzz-results 2>&1
