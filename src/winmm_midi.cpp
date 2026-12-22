@@ -38,8 +38,12 @@
 #include "winmm_int.h"
 #include "midi_synth.h"
 #include <algorithm>
+#include <alsa/asoundlib.h>
 #include <atomic>
 #include <deque>
+#include <dlfcn.h>
+#include <poll.h>
+#include <string>
 #include <vector>
 #include <fcntl.h>
 #include <time.h>
@@ -53,10 +57,12 @@ typedef UINT MMRESULT;
 constexpr MMRESULT MMSYSERR_NOERROR = 0, MMSYSERR_BADDEVICEID = 2, MMSYSERR_NOMEM = 7, MMSYSERR_INVALHANDLE = 5, MMSYSERR_NODRIVER = 6,
     MMSYSERR_NOTSUPPORTED = 8, MMSYSERR_INVALFLAG = 10, MMSYSERR_INVALPARAM = 11, MIDIERR_UNPREPARED = 64, MIDIERR_STILLPLAYING = 65, MIDIERR_NOTREADY = 67;
 constexpr DWORD MHDR_DONE = 1, MHDR_PREPARED = 2, MHDR_INQUEUE = 4, MHDR_ISSTRM = 8;
+constexpr UINT MIM_OPEN = 0x3C1, MIM_CLOSE = 0x3C2, MIM_DATA = 0x3C3, MIM_LONGDATA = 0x3C4;
 constexpr UINT MOM_OPEN = 0x3C7, MOM_CLOSE = 0x3C8, MOM_DONE = 0x3C9, MOM_POSITIONCB = 0x3CA;
 constexpr DWORD CALLBACK_NULL = 0, CALLBACK_TYPEMASK = 0x70000, CALLBACK_WINDOW = 0x10000, CALLBACK_THREAD = 0x20000, CALLBACK_FUNCTION = 0x30000,
     CALLBACK_EVENT = 0x50000;
-constexpr UINT MIDI_MAPPER = 0xFFFFFFFF, NUM_DEVS = 1;
+constexpr UINT MIDI_MAPPER = 0xFFFFFFFF;
+constexpr DWORD MAX_LONG_MSG = 16u << 20;
 constexpr DWORD MEVT_F_LONG = 0x80000000, MEVT_F_CALLBACK = 0x40000000;
 constexpr BYTE MEVT_SHORTMSG = 0x00, MEVT_TEMPO = 0x01, MEVT_LONGMSG = 0x80;
 constexpr DWORD MIDIPROP_SET = 0x80000000, MIDIPROP_GET = 0x40000000, MIDIPROP_TIMEDIV = 1, MIDIPROP_TEMPO = 2;
@@ -66,11 +72,14 @@ constexpr UINT TIME_MS = 1, TIME_SMPTE = 8, TIME_MIDI = 0x10, TIME_TICKS = 0x20;
 struct MIDIHDR_ { char *lpData; DWORD dwBufferLength, dwBytesRecorded; DWORD_PTR dwUser; DWORD dwFlags; MIDIHDR_ *lpNext; DWORD_PTR reserved; DWORD dwOffset; DWORD_PTR dwReserved[8]; };
 struct MIDIOUTCAPSW_ { WORD wMid, wPid; UINT vDriverVersion; WCHAR szPname[32]; WORD wTechnology, wVoices, wNotes, wChannelMask; DWORD dwSupport; };
 struct MIDIOUTCAPSA_ { WORD wMid, wPid; UINT vDriverVersion; char szPname[32]; WORD wTechnology, wVoices, wNotes, wChannelMask; DWORD dwSupport; };
+struct MIDIINCAPSW_ { WORD wMid, wPid; UINT vDriverVersion; WCHAR szPname[32]; DWORD dwSupport; };
+struct MIDIINCAPSA_ { WORD wMid, wPid; UINT vDriverVersion; char szPname[32]; DWORD dwSupport; };
 struct MMTIME_ { UINT wType; union { DWORD ms, sample, cb, ticks; struct { BYTE hour, min, sec, frame, fps, dummy, pad[2]; } smpte; struct { DWORD songptrpos; } midi; } u; };
 struct MIDIPROP_ { DWORD cbStruct, value; };
 #pragma pack(pop)
 constexpr UINT HDR_MIN = offsetof(MIDIHDR_, dwOffset);   /* the pre-stream MIDIHDR size Windows still accepts */
 static_assert(sizeof(MIDIHDR_) == (sizeof(void *) == 8 ? 112 : 64));
+static_assert(sizeof(MIDIINCAPSW_) == 76 && sizeof(MIDIINCAPSA_) == 44);
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 inline DWORD rd32(const BYTE *p) { return tt_rd32_le(p); }
@@ -601,16 +610,164 @@ void synth_release()
     pthread_cond_broadcast(&g.cv);
 }
 
+/* ================================================================ MIDI port discovery (GM synth + PipeWire/ALSA seq + virtual loopback) */
+enum PortKind { PORT_SYNTH = 0, PORT_VIRTUAL = 1, PORT_ALSA_SEQ = 2 };
+struct MidiPort {
+    PortKind kind = PORT_SYNTH;
+    std::string name;
+    int alsa_client = -1;
+    int alsa_port = -1;
+};
+
+#define ALSA_FUNCS(X) X(snd_seq_open) X(snd_seq_close) X(snd_seq_client_id) X(snd_seq_set_client_name) \
+    X(snd_seq_client_info_malloc) X(snd_seq_client_info_free) X(snd_seq_client_info_set_client) \
+    X(snd_seq_query_next_client) X(snd_seq_client_info_get_client) X(snd_seq_client_info_get_name) \
+    X(snd_seq_port_info_malloc) X(snd_seq_port_info_free) X(snd_seq_port_info_set_client) \
+    X(snd_seq_port_info_set_port) X(snd_seq_query_next_port) X(snd_seq_port_info_get_port) \
+    X(snd_seq_port_info_get_capability) X(snd_seq_port_info_get_name) \
+    X(snd_seq_create_simple_port) X(snd_seq_connect_to) X(snd_seq_connect_from) \
+    X(snd_seq_event_output_direct) X(snd_seq_event_input) X(snd_seq_poll_descriptors_count) \
+    X(snd_seq_poll_descriptors) X(snd_midi_event_new) X(snd_midi_event_free) \
+    X(snd_midi_event_encode) X(snd_midi_event_decode) X(snd_midi_event_reset_encode) X(snd_midi_event_reset_decode)
+#define ALSA_DECL(n) decltype(&::n) p_##n;
+struct AlsaApi {
+    bool tried = false;
+    bool ok = false;
+    ALSA_FUNCS(ALSA_DECL)
+};
+AlsaApi alsa;
+
+bool load_alsa()
+{
+    if (alsa.tried) return alsa.ok;
+    alsa.tried = true;
+    void *h = dlopen("libasound.so.2", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return false;
+#define ALSA_LOAD(n) if (!(alsa.p_##n = (decltype(alsa.p_##n))dlsym(h, #n))) { dlclose(h); return false; }
+    ALSA_FUNCS(ALSA_LOAD)
+#undef ALSA_LOAD
+    alsa.ok = true;
+    return true;
+}
+
+pthread_mutex_t ports_lock = PTHREAD_MUTEX_INITIALIZER;
+bool ports_inited = false;
+bool virtual_added = false;
+std::vector<MidiPort> out_ports;
+std::vector<MidiPort> in_ports;
+
+bool virtual_midi_enabled()
+{
+    if (const char *e = getenv("TITANIA_VIRTUAL_MIDI")) return strcmp(e, "1") == 0;
+    auto gev = api<DWORD (WINAPI *)(const char *, char *, DWORD)>("kernel32", "GetEnvironmentVariableA");
+    if (gev) {
+        char buf[8] = {};
+        if (gev("TITANIA_VIRTUAL_MIDI", buf, sizeof(buf)) == 1 && buf[0] == '1') return true;
+    }
+    return false;
+}
+
+bool alsa_discovery_allowed()
+{
+    if (const char *pw = getenv("PIPEWIRE_REMOTE"))
+        if (!strcmp(pw, "titania-no-such-server")) return false;
+    if (const char *au = getenv("TITANIA_AUDIO"))
+        if (!strcmp(au, "null")) return false;
+    return true;
+}
+
+void ensure_ports_locked()
+{
+    if (!ports_inited) {
+        ports_inited = true;
+        out_ports.push_back({ PORT_SYNTH, "Microsoft GS Wavetable Synth", -1, -1 });
+        if (alsa_discovery_allowed() && load_alsa()) {
+            snd_seq_t *seq = nullptr;
+            if (alsa.p_snd_seq_open(&seq, "default", SND_SEQ_OPEN_DUPLEX, SND_SEQ_NONBLOCK) == 0 && seq) {
+                int self_id = alsa.p_snd_seq_client_id(seq);
+                snd_seq_client_info_t *cinfo = nullptr;
+                snd_seq_port_info_t *pinfo = nullptr;
+                if (alsa.p_snd_seq_client_info_malloc(&cinfo) == 0 && alsa.p_snd_seq_port_info_malloc(&pinfo) == 0) {
+                    alsa.p_snd_seq_client_info_set_client(cinfo, -1);
+                    while (alsa.p_snd_seq_query_next_client(seq, cinfo) >= 0) {
+                        int cid = alsa.p_snd_seq_client_info_get_client(cinfo);
+                        if (cid < 16 || cid == self_id) continue;
+                        const char *cname = alsa.p_snd_seq_client_info_get_name(cinfo);
+                        if (cname && !strncmp(cname, "Midi Through", 12)) continue;
+                        alsa.p_snd_seq_port_info_set_client(pinfo, cid);
+                        alsa.p_snd_seq_port_info_set_port(pinfo, -1);
+                        while (alsa.p_snd_seq_query_next_port(seq, pinfo) >= 0) {
+                            unsigned cap = alsa.p_snd_seq_port_info_get_capability(pinfo);
+                            if (cap & SND_SEQ_PORT_CAP_NO_EXPORT) continue;
+                            int pid = alsa.p_snd_seq_port_info_get_port(pinfo);
+                            const char *pname = alsa.p_snd_seq_port_info_get_name(pinfo);
+                            std::string label = pname && *pname ? pname : (cname && *cname ? cname : "PipeWire MIDI");
+                            if ((cap & (SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE)) ==
+                                (SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE))
+                                out_ports.push_back({ PORT_ALSA_SEQ, label, cid, pid });
+                            if ((cap & (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ)) ==
+                                (SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ))
+                                in_ports.push_back({ PORT_ALSA_SEQ, label, cid, pid });
+                        }
+                    }
+                }
+                if (pinfo) alsa.p_snd_seq_port_info_free(pinfo);
+                if (cinfo) alsa.p_snd_seq_client_info_free(cinfo);
+                alsa.p_snd_seq_close(seq);
+            }
+        }
+    }
+    if (!virtual_added && virtual_midi_enabled()) {
+        virtual_added = true;
+        out_ports.push_back({ PORT_VIRTUAL, "Titania Virtual MIDI Out", -1, -1 });
+        in_ports.push_back({ PORT_VIRTUAL, "Titania Virtual MIDI In", -1, -1 });
+    }
+}
+
+UINT num_out_devs()
+{
+    tt::ScopedLock l(ports_lock);
+    ensure_ports_locked();
+    return (UINT)out_ports.size();
+}
+UINT num_in_devs()
+{
+    tt::ScopedLock l(ports_lock);
+    ensure_ports_locked();
+    return (UINT)in_ports.size();
+}
+bool get_out_port(UINT id, MidiPort *out)
+{
+    tt::ScopedLock l(ports_lock);
+    ensure_ports_locked();
+    if (id == MIDI_MAPPER) { if (out_ports.empty()) return false; *out = out_ports[0]; return true; }
+    if (id >= out_ports.size()) return false;
+    *out = out_ports[id];
+    return true;
+}
+bool get_in_port(UINT id, MidiPort *out)
+{
+    tt::ScopedLock l(ports_lock);
+    ensure_ports_locked();
+    if (id >= in_ports.size()) return false;
+    *out = in_ports[id];
+    return true;
+}
+
 /* ================================================================ handles */
 struct Stream;
 struct MidiOut {
     uint32_t magic = 0x4D4F5554;   /* 'MOUT' */
-    UINT dev = 0;                  /* 0 or MIDI_MAPPER, as opened */
+    UINT dev = 0;                  /* device index or MIDI_MAPPER, as opened */
+    PortKind kind = PORT_SYNTH;
     DWORD cb_type = 0;
     DWORD_PTR cb = 0, inst = 0;
     BYTE running = 0;              /* running status of midiOutShortMsg */
     std::vector<uint8_t> sysex;    /* a SysEx message continued across midiOutLongMsg calls */
     Stream *strm = nullptr;
+    snd_seq_t *alsa_seq = nullptr;
+    snd_midi_event_t *alsa_enc = nullptr;
+    int alsa_port = -1;
     /* the notes this handle has sounding and the channels it holds the sustain pedal on: closing,
      * resetting, pausing or stopping it ends only those (bug: every handle shares the synth, and a
      * close or reset of one silenced every other handle's notes) */
@@ -641,11 +798,14 @@ struct MidiOutUse {
 };
 
 struct CbInfo { HANDLE h; DWORD type; DWORD_PTR cb, inst; };
-void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1)
+void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1, DWORD_PTR p2 = 0)
 {
     switch (c.type) {
     case CALLBACK_FUNCTION:
-        if (c.cb) ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, 0);
+        if (c.cb && tt_mem_readable((void *)c.cb, 1)) {
+            tt::AppCall app;
+            ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))c.cb)(c.h, msg, c.inst, p1, p2);
+        }
         break;
     case CALLBACK_WINDOW:   /* a null window gets nothing (Windows; Wine's midi tests) */
         if (c.cb) api<BOOL (WINAPI *)(HANDLE, UINT, WPARAM, LPARAM)>("user32", "PostMessageW")((HANDLE)c.cb, msg, (WPARAM)c.h, (LPARAM)p1);
@@ -656,8 +816,16 @@ void fire_cb(const CbInfo &c, UINT msg, DWORD_PTR p1)
 }
 void callback(MidiOut *o, UINT msg, DWORD_PTR p1)
 {
-    fire_cb({ (HANDLE)o, o->cb_type, o->cb, o->inst }, msg, p1);
+    fire_cb({ (HANDLE)o, o->cb_type, o->cb, o->inst }, msg, p1, 0);
 }
+
+/* Forward declarations for virtual MIDI loopback & midiConnect */
+void alsa_send_bytes(MidiOut *o, const uint8_t *buf, size_t len);
+void deliver_virtual_short(DWORD msg);
+void deliver_virtual_long(const uint8_t *data, DWORD len);
+MMRESULT midi_out_short_impl(HANDLE h, DWORD msg);
+struct MidiIn;
+void midiin_use_release(MidiIn *m);
 
 /* a short message with running status resolved; system common/realtime messages do nothing on a synth. Called with g.lock held. */
 MMRESULT send_short(MidiOut *o, BYTE *running, DWORD msg, uint64_t when = 0)
@@ -725,7 +893,7 @@ bool check_callback(DWORD_PTR cb, DWORD flags)
     return (flags & CALLBACK_TYPEMASK) != CALLBACK_WINDOW || !cb || api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb);
 }
 
-/* the device a handle or device ID stands for: 0 (the synth) or MIDI_MAPPER; false: neither */
+/* the device a handle or device ID stands for; false: neither */
 bool resolve(HANDLE h, UINT *dev)
 {
     {
@@ -733,7 +901,7 @@ bool resolve(HANDLE h, UINT *dev)
         if (MidiOut *o = find_locked(h)) { *dev = o->dev; return true; }
     }
     UINT_PTR v = (UINT_PTR)h;
-    if (v < NUM_DEVS) { *dev = (UINT)v; return true; }
+    if (v < num_out_devs()) { *dev = (UINT)v; return true; }
     if ((UINT)v == MIDI_MAPPER && (v >> 31 >> 1 == 0 || v == (UINT_PTR)-1)) { *dev = MIDI_MAPPER; return true; }
     return false;
 }
@@ -832,14 +1000,35 @@ DWORD WINAPI player(void *arg)
         s->off = whole ? s->off + size : h->dwBytesRecorded;
         BYTE type = (BYTE)(ev >> 24) & ~0x40;
         if (type == MEVT_SHORTMSG) {
-            tt::ScopedLock gl(g.lock);
-            send_short(s->out, &s->running, ev & 0xFFFFFF, when);
+            if (s->out->kind == PORT_SYNTH) {
+                tt::ScopedLock gl(g.lock);
+                send_short(s->out, &s->running, ev & 0xFFFFFF, when);
+            } else if (s->out->kind == PORT_VIRTUAL) {
+                pthread_mutex_unlock(&s->lock);
+                deliver_virtual_short(ev & 0xFFFFFF);
+                pthread_mutex_lock(&s->lock);
+            } else {
+                DWORD m = ev & 0xFFFFFF;
+                uint8_t b[3] = { (uint8_t)(m & 0xFF), (uint8_t)((m >> 8) & 0x7F), (uint8_t)((m >> 16) & 0x7F) };
+                BYTE hi = b[0] & 0xF0;
+                size_t nb = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
+                alsa_send_bytes(s->out, b, nb);
+            }
         } else if (type == MEVT_TEMPO) {
             /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
             if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
         } else if (type == MEVT_LONGMSG && whole) {
-            tt::ScopedLock gl(g.lock);
-            send_long(s->out, e + 12, ev & 0xFFFFFF, when);
+            if (s->out->kind == PORT_SYNTH) {
+                tt::ScopedLock gl(g.lock);
+                send_long(s->out, e + 12, ev & 0xFFFFFF, when);
+            } else if (s->out->kind == PORT_VIRTUAL) {
+                std::vector<uint8_t> tmp(e + 12, e + 12 + (ev & 0xFFFFFF));
+                pthread_mutex_unlock(&s->lock);
+                deliver_virtual_long(tmp.data(), (DWORD)tmp.size());
+                pthread_mutex_lock(&s->lock);
+            } else {
+                alsa_send_bytes(s->out, e + 12, ev & 0xFFFFFF);
+            }
         }
         if (ev & MEVT_F_CALLBACK) {
             h->dwOffset = at;
@@ -854,14 +1043,17 @@ DWORD WINAPI player(void *arg)
     if (self) {
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
         delete s;
-        {
+        if (o->kind == PORT_SYNTH) {
             tt::ScopedLock gl(g.lock);
             release_owned(o);
         }
+        if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
+        if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
+        bool was_synth = o->kind == PORT_SYNTH;
         callback(o, MOM_CLOSE, 0);
         tt::kill_magic(o->magic);
         delete o;
-        synth_release();
+        if (was_synth) synth_release();
     }
     return 0;
 }
@@ -881,7 +1073,7 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
         s->idle = true;
     }
     pthread_cond_broadcast(&s->cv);
-    {
+    if (s->out->kind == PORT_SYNTH) {
         tt::ScopedLock l(g.lock);
         release_owned(s->out);
     }
@@ -890,20 +1082,52 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
 
 MMRESULT open_handle(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags, bool stream)
 {
-    MMRESULT r = synth_acquire();
-    if (r) return r;
-    MidiOut *o = new MidiOut();
-    o->dev = id == MIDI_MAPPER ? MIDI_MAPPER : 0;
+    MidiPort port;
+    if (!get_out_port(id, &port)) return MMSYSERR_BADDEVICEID;
+    if (port.kind == PORT_SYNTH) {
+        MMRESULT r = synth_acquire();
+        if (r) return r;
+    }
+    MidiOut *o = new (std::nothrow) MidiOut();
+    if (!o) { if (port.kind == PORT_SYNTH) synth_release(); return MMSYSERR_NOMEM; }
+    o->dev = id == MIDI_MAPPER ? MIDI_MAPPER : id;
+    o->kind = port.kind;
     o->cb_type = flags & CALLBACK_TYPEMASK; o->cb = cb; o->inst = inst;
+    if (port.kind == PORT_ALSA_SEQ) {
+        if (!load_alsa() || alsa.p_snd_seq_open(&o->alsa_seq, "default", SND_SEQ_OPEN_OUTPUT, SND_SEQ_NONBLOCK) < 0) {
+            delete o;
+            return MMSYSERR_NODRIVER;
+        }
+        alsa.p_snd_seq_set_client_name(o->alsa_seq, "Titania MIDI Out");
+        o->alsa_port = alsa.p_snd_seq_create_simple_port(o->alsa_seq, "out", SND_SEQ_PORT_CAP_READ, SND_SEQ_PORT_TYPE_MIDI_GENERIC);
+        if (o->alsa_port < 0 || alsa.p_snd_seq_connect_to(o->alsa_seq, o->alsa_port, port.alsa_client, port.alsa_port) < 0 ||
+            alsa.p_snd_midi_event_new(4096, &o->alsa_enc) < 0) {
+            if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
+            alsa.p_snd_seq_close(o->alsa_seq);
+            delete o;
+            return MMSYSERR_NODRIVER;
+        }
+    }
     if (stream) {
-        Stream *s = new Stream();
+        Stream *s = new (std::nothrow) Stream();
+        if (!s) {
+            if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
+            if (o->alsa_seq) alsa.p_snd_seq_close(o->alsa_seq);
+            bool is_synth = o->kind == PORT_SYNTH;
+            delete o;
+            if (is_synth) synth_release();
+            return MMSYSERR_NOMEM;
+        }
         s->out = o;
         o->strm = s;
         s->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, player, s, 0, &s->tid);
         if (!s->thread) {
             delete s;
+            if (o->alsa_enc) alsa.p_snd_midi_event_free(o->alsa_enc);
+            if (o->alsa_seq) alsa.p_snd_seq_close(o->alsa_seq);
+            bool is_synth = o->kind == PORT_SYNTH;
             delete o;
-            synth_release();
+            if (is_synth) synth_release();
             return MMSYSERR_NOMEM;
         }
     }
@@ -981,14 +1205,17 @@ MMRESULT close_handle(HANDLE h, bool is_stream = false)
         api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->thread);
         delete s;
     }
-    {
+    if (o->kind == PORT_SYNTH) {
         tt::ScopedLock l(g.lock);
         release_owned(o);
     }
+    if (o->alsa_enc) { alsa.p_snd_midi_event_free(o->alsa_enc); o->alsa_enc = nullptr; }
+    if (o->alsa_seq) { alsa.p_snd_seq_close(o->alsa_seq); o->alsa_seq = nullptr; }
+    bool was_synth = o->kind == PORT_SYNTH;
     callback(o, MOM_CLOSE, 0);
     tt::kill_magic(o->magic);
     delete o;
-    synth_release();
+    if (was_synth) synth_release();
     return MMSYSERR_NOERROR;
 }
 
@@ -998,17 +1225,288 @@ void fill_caps(UINT dev, MIDIOUTCAPSW_ *c)
     c->wMid = 1;   /* MM_MICROSOFT */
     c->vDriverVersion = 0x0100;
     c->wChannelMask = 0xFFFF;
-    c->dwSupport = 0x1 | 0x2;   /* MIDICAPS_VOLUME | MIDICAPS_LRVOLUME */
-    const char *name;
-    if (dev == MIDI_MAPPER) { c->wPid = 1 /* MM_MIDI_MAPPER */; c->wTechnology = 5 /* MOD_MAPPER */; name = "Microsoft MIDI Mapper"; }
-    else { c->wPid = 27 /* MM_MSFT_GENERIC_MIDISYNTH */; c->wTechnology = 7 /* MOD_SWSYNTH */; c->wVoices = c->wNotes = 32; name = "Microsoft GS Wavetable Synth"; }
-    for (int i = 0; name[i]; i++) c->szPname[i] = (WCHAR)name[i];
+    std::string label;
+    if (dev == MIDI_MAPPER) {
+        c->wPid = 1 /* MM_MIDI_MAPPER */;
+        c->wTechnology = 5 /* MOD_MAPPER */;
+        c->dwSupport = 0x1 | 0x2;   /* MIDICAPS_VOLUME | MIDICAPS_LRVOLUME */
+        label = "Microsoft MIDI Mapper";
+    } else {
+        MidiPort p;
+        get_out_port(dev, &p);
+        if (p.kind == PORT_SYNTH) {
+            c->wPid = 27 /* MM_MSFT_GENERIC_MIDISYNTH */;
+            c->wTechnology = 7 /* MOD_SWSYNTH */;
+            c->wVoices = c->wNotes = 32;
+            c->dwSupport = 0x1 | 0x2;
+            label = p.name;
+        } else {
+            c->wPid = 2;
+            c->wTechnology = 1 /* MOD_MIDIPORT */;
+            c->dwSupport = 0;
+            label = p.name;
+        }
+    }
+    for (size_t i = 0; i < label.size() && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)label[i];
 }
 
 MMRESULT check_hdr(MidiOut *o, MIDIHDR_ *h, UINT size)
 {
     if (!o) return MMSYSERR_INVALHANDLE;
-    if (!h || size < HDR_MIN) return MMSYSERR_INVALPARAM;
+    if (!h || size < HDR_MIN || !tt_mem_writable(h, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    return MMSYSERR_NOERROR;
+}
+
+void alsa_send_bytes(MidiOut *o, const uint8_t *buf, size_t len)
+{
+    if (!o->alsa_seq || !o->alsa_enc || !len) return;
+    snd_seq_event_t ev;
+    size_t off = 0;
+    while (off < len) {
+        snd_seq_ev_clear(&ev);
+        long n = alsa.p_snd_midi_event_encode(o->alsa_enc, buf + off, (long)(len - off), &ev);
+        if (n <= 0) { alsa.p_snd_midi_event_reset_encode(o->alsa_enc); break; }
+        off += (size_t)n;
+        if (ev.type != SND_SEQ_EVENT_NONE) {
+            snd_seq_ev_set_source(&ev, o->alsa_port);
+            snd_seq_ev_set_subs(&ev);
+            snd_seq_ev_set_direct(&ev);
+            alsa.p_snd_seq_event_output_direct(o->alsa_seq, &ev);
+        }
+    }
+}
+
+/* ================================================================ MIDI Input (virtual loopback + ALSA seq) */
+struct MidiIn {
+    uint32_t magic = 0x4D494E20;   /* 'MIN ' */
+    UINT dev = 0;
+    PortKind kind = PORT_VIRTUAL;
+    DWORD cb_type = 0, flags = 0;
+    DWORD_PTR cb = 0, inst = 0;
+    bool running = false;
+    uint64_t start_time = 0;
+    std::deque<MIDIHDR_ *> queued;
+    unsigned users = 0;
+    bool closing = false;
+    /* ALSA sequencer capture state */
+    snd_seq_t *alsa_seq = nullptr;
+    snd_midi_event_t *alsa_dec = nullptr;
+    int alsa_port = -1;
+    int wake_pipe[2] = { -1, -1 };
+    HANDLE thread = nullptr;
+    std::atomic<bool> quit{false};
+};
+
+pthread_mutex_t in_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t in_handles_idle = PTHREAD_COND_INITIALIZER;
+std::vector<MidiIn *> in_handles;
+
+MidiIn *find_in_locked(HANDLE h)
+{
+    for (auto *m : in_handles) if ((HANDLE)m == h && !m->closing) return m;
+    return nullptr;
+}
+struct MidiInUse {
+    MidiIn *m = nullptr;
+    explicit MidiInUse(HANDLE h)
+    {
+        tt::ScopedLock l(in_lock);
+        if (MidiIn *x = find_in_locked(h)) { m = x; m->users++; }
+    }
+    ~MidiInUse()
+    {
+        if (!m) return;
+        tt::ScopedLock l(in_lock);
+        if (!--m->users && m->closing) pthread_cond_broadcast(&in_handles_idle);
+    }
+    MidiInUse(const MidiInUse &) = delete;
+    MidiInUse &operator=(const MidiInUse &) = delete;
+    MidiIn *get() const { return m; }
+};
+
+void midiin_use_release(MidiIn *m)
+{
+    if (!m) return;
+    tt::ScopedLock l(in_lock);
+    if (!--m->users && m->closing) pthread_cond_broadcast(&in_handles_idle);
+}
+
+void deliver_in_short_unlocked(MidiIn *m, DWORD msg)
+{
+    CbInfo cb = {};
+    DWORD ts = 0;
+    {
+        tt::ScopedLock l(in_lock);
+        if (!m->running || m->closing) return;
+        cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
+        uint64_t now = tt_monotonic_100ns();
+        ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
+    }
+    fire_cb(cb, MIM_DATA, (DWORD_PTR)msg, (DWORD_PTR)ts);
+    /* Forward to any midiConnect-ed HMIDIOUT handles */
+    std::vector<HANDLE> targets;
+    {
+        tt::ScopedLock lk(g_midi_conn_lock);
+        for (const auto &p : g_midi_conns)
+            if (p.first == (HANDLE)m) targets.push_back(p.second);
+    }
+    for (HANDLE out : targets) midi_out_short_impl(out, msg);
+}
+
+void deliver_in_long_unlocked(MidiIn *m, const uint8_t *data, DWORD len)
+{
+    if (!data || !len) return;
+    MIDIHDR_ *hdr = nullptr;
+    CbInfo cb = {};
+    DWORD ts = 0;
+    {
+        tt::ScopedLock l(in_lock);
+        if (!m->running || m->closing || m->queued.empty()) return;
+        hdr = m->queued.front();
+        m->queued.pop_front();
+        cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
+        uint64_t now = tt_monotonic_100ns();
+        ts = now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
+    }
+    if (hdr && tt_mem_writable(hdr, HDR_MIN)) {
+        DWORD cap = hdr->dwBufferLength;
+        char *dst = hdr->lpData;
+        DWORD n = len < cap ? len : cap;
+        if (n && dst && tt_mem_writable(dst, n)) {
+            memcpy(dst, data, n);
+            hdr->dwBytesRecorded = n;
+        } else {
+            hdr->dwBytesRecorded = 0;
+        }
+        hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+        fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
+    }
+}
+
+void deliver_virtual_short(DWORD msg)
+{
+    std::vector<MidiIn *> dsts;
+    {
+        tt::ScopedLock l(in_lock);
+        for (MidiIn *m : in_handles) {
+            if (!m->closing && m->running && m->kind == PORT_VIRTUAL) {
+                m->users++;
+                dsts.push_back(m);
+            }
+        }
+    }
+    for (MidiIn *m : dsts) {
+        deliver_in_short_unlocked(m, msg);
+        midiin_use_release(m);
+    }
+}
+
+void deliver_virtual_long(const uint8_t *data, DWORD len)
+{
+    if (!data || !len) return;
+    std::vector<MidiIn *> dsts;
+    {
+        tt::ScopedLock l(in_lock);
+        for (MidiIn *m : in_handles) {
+            if (!m->closing && m->running && m->kind == PORT_VIRTUAL) {
+                m->users++;
+                dsts.push_back(m);
+            }
+        }
+    }
+    for (MidiIn *m : dsts) {
+        deliver_in_long_unlocked(m, data, len);
+        midiin_use_release(m);
+    }
+}
+
+DWORD WINAPI alsa_in_thread(void *arg)
+{
+    MidiIn *m = (MidiIn *)arg;
+    std::vector<uint8_t> sysex;
+    uint8_t dec[1024];
+    while (!m->quit.load(std::memory_order_acquire)) {
+        int npfd = alsa.p_snd_seq_poll_descriptors_count(m->alsa_seq, POLLIN);
+        std::vector<pollfd> pfds((size_t)(npfd > 0 ? npfd : 0) + 1);
+        pfds[0].fd = m->wake_pipe[0];
+        pfds[0].events = POLLIN;
+        if (npfd > 0) alsa.p_snd_seq_poll_descriptors(m->alsa_seq, &pfds[1], (unsigned)npfd, POLLIN);
+        int pr;
+        do {
+            pr = poll(pfds.data(), (nfds_t)pfds.size(), 100);
+        } while (pr < 0 && errno == EINTR && !m->quit.load(std::memory_order_acquire));
+        if (pr <= 0) continue;
+        if (pfds[0].revents & POLLIN) break;
+        snd_seq_event_t *ev = nullptr;
+        while (!m->quit.load(std::memory_order_acquire) && alsa.p_snd_seq_event_input(m->alsa_seq, &ev) > 0 && ev) {
+            long n = alsa.p_snd_midi_event_decode(m->alsa_dec, dec, sizeof(dec), ev);
+            if (n <= 0) continue;
+            if (dec[0] == 0xF0) {
+                deliver_in_long_unlocked(m, dec, (DWORD)n);
+            } else if (n <= 3) {
+                DWORD msg = dec[0] | (n > 1 ? ((DWORD)dec[1] << 8) : 0) | (n > 2 ? ((DWORD)dec[2] << 16) : 0);
+                deliver_in_short_unlocked(m, msg);
+            }
+        }
+    }
+    return 0;
+}
+
+void fill_in_caps(UINT dev, MIDIINCAPSW_ *c)
+{
+    memset(c, 0, sizeof *c);
+    c->wMid = 1;
+    c->wPid = 2;
+    c->vDriverVersion = 0x0100;
+    c->dwSupport = 0;
+    MidiPort p;
+    if (get_in_port(dev, &p)) {
+        for (size_t i = 0; i < p.name.size() && i < 31; i++) c->szPname[i] = (WCHAR)(unsigned char)p.name[i];
+    }
+}
+
+bool resolve_in(HANDLE h, UINT *dev)
+{
+    {
+        tt::ScopedLock l(in_lock);
+        if (MidiIn *m = find_in_locked(h)) { *dev = m->dev; return true; }
+    }
+    UINT_PTR v = (UINT_PTR)h;
+    if (v < num_in_devs()) { *dev = (UINT)v; return true; }
+    return false;
+}
+
+MMRESULT midi_out_short_impl(HANDLE h, DWORD msg)
+{
+    MidiOutUse u(h);
+    MidiOut *o = u.get();
+    if (!o) return MMSYSERR_INVALHANDLE;
+    if (o->kind == PORT_SYNTH) {
+        tt::ScopedLock l(g.lock);
+        return send_short(o, &o->running, msg);
+    }
+    DWORD resolved = msg;
+    {
+        tt::ScopedLock l(g.lock);
+        BYTE st = (BYTE)(msg & 0xFF);
+        if (st < 0x80) {
+            if (!o->running) return MMSYSERR_NOERROR;
+            resolved = (msg << 8) | o->running;
+        } else if (st < 0xF0) {
+            o->running = st;
+        } else if (st < 0xF8) {
+            o->running = 0;
+        }
+    }
+    if (o->kind == PORT_VIRTUAL) {
+        deliver_virtual_short(resolved & 0xFFFFFFu);
+        return MMSYSERR_NOERROR;
+    }
+    /* PORT_ALSA_SEQ */
+    uint8_t b[3] = { (uint8_t)(resolved & 0xFF), (uint8_t)((resolved >> 8) & 0x7F), (uint8_t)((resolved >> 16) & 0x7F) };
+    BYTE hi = b[0] & 0xF0;
+    size_t n = (hi == 0xC0 || hi == 0xD0) ? 2 : (b[0] >= 0xF8 ? 1 : 3);
+    alsa_send_bytes(o, b, n);
     return MMSYSERR_NOERROR;
 }
 
@@ -1016,7 +1514,7 @@ MMRESULT check_hdr(MidiOut *o, MIDIHDR_ *h, UINT size)
 
 /* ================================================================ midiOut */
 
-static WINAPI UINT tt_midiOutGetNumDevs(void) { return NUM_DEVS; }
+static WINAPI UINT tt_midiOutGetNumDevs(void) { return num_out_devs(); }
 static WINAPI MMRESULT tt_midiOutGetDevCapsW(UINT_PTR id, MIDIOUTCAPSW_ *caps, UINT size)
 {
     if (!size) return MMSYSERR_NOERROR;
@@ -1051,24 +1549,25 @@ static WINAPI MMRESULT tt_midiOutOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_
         return MMSYSERR_INVALFLAG;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
-    if (id >= NUM_DEVS && id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
+    if (id >= num_out_devs() && id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, id, cb, inst, flags, false);
 }
 static WINAPI MMRESULT tt_midiOutClose(HANDLE h) { return close_handle(h); }
 static WINAPI MMRESULT tt_midiOutShortMsg(HANDLE h, DWORD msg)
 {
-    tt::ScopedLock l(g.lock);
-    MidiOut *o = find_locked(h);
-    if (!o) return MMSYSERR_INVALHANDLE;
-    return send_short(o, &o->running, msg);
+    return midi_out_short_impl(h, msg);
 }
 static WINAPI MMRESULT tt_midiOutPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (MMRESULT r = check_hdr(o, hdr, size)) return r;
-    if (o->strm && hdr->dwBufferLength > 0x10000) return MMSYSERR_INVALPARAM;   /* a stream buffer holds at most 64 KiB */
+    DWORD buflen = hdr->dwBufferLength;
+    const char *lp = hdr->lpData;
+    if (o->strm && buflen > 0x10000) return MMSYSERR_INVALPARAM;   /* a stream buffer holds at most 64 KiB */
+    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
+    if (buflen && (!lp || !tt_mem_readable(lp, buflen))) return MMSYSERR_INVALPARAM;
     if (!(hdr->dwFlags & MHDR_PREPARED)) hdr->dwFlags = (hdr->dwFlags & ~(MHDR_DONE | MHDR_INQUEUE)) | MHDR_PREPARED;
     return MMSYSERR_NOERROR;
 }
@@ -1085,20 +1584,35 @@ static WINAPI MMRESULT tt_midiOutUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT s
 static WINAPI MMRESULT tt_midiOutLongMsg(HANDLE h, MIDIHDR_ *hdr, UINT size)
 {
     if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
-    CbInfo cb;
-    {
-        tt::ScopedLock l(g.lock);
-        MidiOut *o = find_locked(h);
-        if (MMRESULT r = check_hdr(o, hdr, size)) return r;
-        if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-        if (hdr->dwBufferLength && (!hdr->lpData || !tt_mem_readable(hdr->lpData, hdr->dwBufferLength))) return MMSYSERR_INVALPARAM;
-        hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
-        MMRESULT r = send_long(o, (const BYTE *)hdr->lpData, hdr->dwBufferLength);
-        hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
-        if (r) return r;
-        cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
+    DWORD flags = hdr->dwFlags;
+    DWORD buflen = hdr->dwBufferLength;
+    const char *lp = hdr->lpData;
+    asm volatile("" : "+r"(flags), "+r"(buflen), "+r"(lp));
+    if (!(flags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    if (flags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
+    std::vector<uint8_t> copy;
+    if (buflen) {
+        if (!lp || !tt_mem_readable(lp, buflen)) return MMSYSERR_INVALPARAM;
+        copy.resize(buflen);
+        memcpy(copy.data(), lp, buflen);
     }
+    MidiOutUse u(h);
+    MidiOut *o = u.get();
+    if (!o) return MMSYSERR_INVALHANDLE;
+    CbInfo cb = { (HANDLE)o, o->cb_type, o->cb, o->inst };
+    hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
+    MMRESULT r = MMSYSERR_NOERROR;
+    if (o->kind == PORT_SYNTH) {
+        tt::ScopedLock l(g.lock);
+        r = send_long(o, copy.data(), (DWORD)copy.size());
+    } else if (o->kind == PORT_VIRTUAL) {
+        deliver_virtual_long(copy.data(), (DWORD)copy.size());
+    } else {
+        alsa_send_bytes(o, copy.data(), copy.size());
+    }
+    hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | (r ? 0 : MHDR_DONE);
+    if (r) return r;
     fire_cb(cb, MOM_DONE, (DWORD_PTR)hdr);
     return MMSYSERR_NOERROR;
 }
@@ -1116,7 +1630,8 @@ static WINAPI MMRESULT tt_midiOutReset(HANDLE h)
         } else {
             tt::ScopedLock l(g.lock);
             o->sysex.clear();
-            release_owned(o);   /* this handle's notes: other handles keep theirs */
+            if (o->kind == PORT_SYNTH) release_owned(o);   /* this handle's notes: other handles keep theirs */
+            else o->running = 0;
             return MMSYSERR_NOERROR;
         }
     }
@@ -1128,6 +1643,8 @@ static WINAPI MMRESULT tt_midiOutGetVolume(HANDLE h, DWORD *v)
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
     if (!v || !tt_mem_writable(v, sizeof *v)) return MMSYSERR_INVALPARAM;
+    MidiPort p;
+    if (dev != MIDI_MAPPER && (!get_out_port(dev, &p) || p.kind != PORT_SYNTH)) return MMSYSERR_NOTSUPPORTED;
     DWORD out = 0;
     { tt::ScopedLock l(g.lock); out = dev == MIDI_MAPPER ? g.mapper_volume : g.volume.load(); }
     *v = out;
@@ -1137,6 +1654,8 @@ static WINAPI MMRESULT tt_midiOutSetVolume(HANDLE h, DWORD v)
 {
     UINT dev;
     if (!resolve(h, &dev)) return MMSYSERR_INVALHANDLE;
+    MidiPort p;
+    if (dev != MIDI_MAPPER && (!get_out_port(dev, &p) || p.kind != PORT_SYNTH)) return MMSYSERR_NOTSUPPORTED;
     tt::ScopedLock ul(g.lock);
     if (dev == MIDI_MAPPER) g.mapper_volume = v;   /* the mapper forwards to the synth */
     g.volume.store(v);
@@ -1174,12 +1693,15 @@ static WINAPI MMRESULT tt_midiOutCacheDrumPatches(HANDLE h, UINT patch, WORD *ke
     if (!keys) return MMSYSERR_INVALPARAM;
     return MidiOutUse(h).get() ? MMSYSERR_NOTSUPPORTED : MMSYSERR_INVALHANDLE;
 }
-/* MIDI through connections: hold MidiOutUse refs across g_midi_conn_lock to prevent close race */
+/* MIDI through connections: supports HMIDIIN -> HMIDIOUT and HMIDIOUT -> HMIDIOUT */
 static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (!in || !out) { tt_set_last_error(0); return MMSYSERR_INVALHANDLE; }
-    MidiOutUse u_out(out), u_in(in);
-    if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_out(out);
+    if (!u_out.get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_in_out(in);
+    MidiInUse u_in_in(in);
+    if (!u_in_out.get() && !u_in_in.get()) return MMSYSERR_INVALHANDLE;
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_midi_conn_lock);
     for (const auto &p : g_midi_conns) {
@@ -1191,14 +1713,243 @@ static WINAPI MMRESULT tt_midiConnect(HANDLE in, HANDLE out, void *reserved)
 static WINAPI MMRESULT tt_midiDisconnect(HANDLE in, HANDLE out, void *reserved)
 {
     if (!in || !out) return MMSYSERR_INVALHANDLE;
-    MidiOutUse u_out(out), u_in(in);
-    if (!u_out.get() || !u_in.get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_out(out);
+    if (!u_out.get()) return MMSYSERR_INVALHANDLE;
+    MidiOutUse u_in_out(in);
+    MidiInUse u_in_in(in);
+    if (!u_in_out.get() && !u_in_in.get()) return MMSYSERR_INVALHANDLE;
     if (reserved != nullptr) return MMSYSERR_INVALPARAM;
     tt::ScopedLock lk(g_midi_conn_lock);
     auto it = std::find(g_midi_conns.begin(), g_midi_conns.end(), std::make_pair(in, out));
     if (it == g_midi_conns.end()) return MMSYSERR_INVALHANDLE;
     g_midi_conns.erase(it);
     return MMSYSERR_NOERROR;
+}
+
+/* ================================================================ midiIn */
+
+static WINAPI UINT tt_midiInGetNumDevs(void) { return num_in_devs(); }
+static WINAPI MMRESULT tt_midiInGetDevCapsW(UINT_PTR id, MIDIINCAPSW_ *caps, UINT size)
+{
+    if (!size) return MMSYSERR_NOERROR;
+    UINT copy_sz = size < sizeof(MIDIINCAPSW_) ? size : sizeof(MIDIINCAPSW_);
+    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
+    UINT dev = 0;
+    if (!resolve_in((HANDLE)id, &dev)) return MMSYSERR_BADDEVICEID;
+    MIDIINCAPSW_ c;
+    fill_in_caps(dev, &c);
+    memcpy(caps, &c, copy_sz);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInGetDevCapsA(UINT_PTR id, MIDIINCAPSA_ *caps, UINT size)
+{
+    if (!size) return MMSYSERR_NOERROR;
+    UINT copy_sz = size < sizeof(MIDIINCAPSA_) ? size : sizeof(MIDIINCAPSA_);
+    if (!caps || !tt_mem_writable(caps, copy_sz)) return MMSYSERR_INVALPARAM;
+    MIDIINCAPSW_ w;
+    if (MMRESULT r = tt_midiInGetDevCapsW(id, &w, sizeof w)) return r;
+    MIDIINCAPSA_ a = {};
+    a.wMid = w.wMid; a.wPid = w.wPid; a.vDriverVersion = w.vDriverVersion; a.dwSupport = w.dwSupport;
+    for (int i = 0; i < 32; i++) a.szPname[i] = (char)w.szPname[i];
+    memcpy(caps, &a, copy_sz);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
+{
+    DWORD type = flags & CALLBACK_TYPEMASK;
+    if (flags & ~(CALLBACK_TYPEMASK | 0x20 /* MIDI_IO_STATUS */)) return MMSYSERR_INVALFLAG;
+    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
+        return MMSYSERR_INVALFLAG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
+    *out = nullptr;
+    MidiPort port;
+    if (!get_in_port(id, &port)) return MMSYSERR_BADDEVICEID;
+    if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
+    MidiIn *m = new (std::nothrow) MidiIn();
+    if (!m) return MMSYSERR_NOMEM;
+    m->dev = id;
+    m->kind = port.kind;
+    m->cb_type = type;
+    m->flags = flags;
+    m->cb = cb;
+    m->inst = inst;
+    if (port.kind == PORT_ALSA_SEQ) {
+        if (!load_alsa() || alsa.p_snd_seq_open(&m->alsa_seq, "default", SND_SEQ_OPEN_INPUT, SND_SEQ_NONBLOCK) < 0) {
+            delete m;
+            return MMSYSERR_NODRIVER;
+        }
+        alsa.p_snd_seq_set_client_name(m->alsa_seq, "Titania MIDI In");
+        m->alsa_port = alsa.p_snd_seq_create_simple_port(m->alsa_seq, "in", SND_SEQ_PORT_CAP_WRITE, SND_SEQ_PORT_TYPE_MIDI_GENERIC);
+        if (m->alsa_port < 0 || alsa.p_snd_seq_connect_from(m->alsa_seq, m->alsa_port, port.alsa_client, port.alsa_port) < 0 ||
+            alsa.p_snd_midi_event_new(4096, &m->alsa_dec) < 0 || pipe2(m->wake_pipe, O_CLOEXEC | O_NONBLOCK) < 0) {
+            if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
+            if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
+            alsa.p_snd_seq_close(m->alsa_seq);
+            delete m;
+            return MMSYSERR_NODRIVER;
+        }
+        m->thread = api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
+            nullptr, 0, alsa_in_thread, m, 0, nullptr);
+        if (!m->thread) {
+            close(m->wake_pipe[0]); close(m->wake_pipe[1]);
+            alsa.p_snd_midi_event_free(m->alsa_dec);
+            alsa.p_snd_seq_close(m->alsa_seq);
+            delete m;
+            return MMSYSERR_NOMEM;
+        }
+    }
+    {
+        tt::ScopedLock l(in_lock);
+        in_handles.push_back(m);
+    }
+    *out = (HANDLE)m;
+    fire_cb({ (HANDLE)m, m->cb_type, m->cb, m->inst }, MIM_OPEN, 0, 0);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInClose(HANDLE h)
+{
+    MidiIn *m = nullptr;
+    {
+        tt::ScopedLock l(in_lock);
+        m = find_in_locked(h);
+        if (!m) return MMSYSERR_INVALHANDLE;
+        if (!m->queued.empty()) return MIDIERR_STILLPLAYING;
+        m->closing = true;
+        m->running = false;
+        while (m->users != 0) pthread_cond_wait(&in_handles_idle, &in_lock);
+        auto it = std::find(in_handles.begin(), in_handles.end(), m);
+        if (it != in_handles.end()) in_handles.erase(it);
+    }
+    {
+        tt::ScopedLock lk(g_midi_conn_lock);
+        g_midi_conns.erase(std::remove_if(g_midi_conns.begin(), g_midi_conns.end(),
+                                          [h](const std::pair<HANDLE, HANDLE> &p) { return p.first == h || p.second == h; }),
+                           g_midi_conns.end());
+    }
+    if (m->thread) {
+        m->quit.store(true, std::memory_order_release);
+        char b = 1;
+        if (m->wake_pipe[1] >= 0) { ssize_t r = write(m->wake_pipe[1], &b, 1); (void)r; }
+        api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(m->thread, 0xFFFFFFFF);
+        api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(m->thread);
+    }
+    if (m->wake_pipe[0] >= 0) { close(m->wake_pipe[0]); close(m->wake_pipe[1]); }
+    if (m->alsa_dec) alsa.p_snd_midi_event_free(m->alsa_dec);
+    if (m->alsa_seq) alsa.p_snd_seq_close(m->alsa_seq);
+    CbInfo cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
+    tt::kill_magic(m->magic);
+    delete m;
+    fire_cb(cb, MIM_CLOSE, 0, 0);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInStart(HANDLE h)
+{
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    tt::ScopedLock l(in_lock);
+    if (!m->running) {
+        m->start_time = tt_monotonic_100ns();
+        m->running = true;
+    }
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInStop(HANDLE h)
+{
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    tt::ScopedLock l(in_lock);
+    m->running = false;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInReset(HANDLE h)
+{
+    std::vector<MIDIHDR_ *> drained;
+    CbInfo cb = {};
+    DWORD ts = 0;
+    {
+        MidiInUse u(h);
+        MidiIn *m = u.get();
+        if (!m) return MMSYSERR_INVALHANDLE;
+        tt::ScopedLock l(in_lock);
+        m->running = false;
+        cb = { (HANDLE)m, m->cb_type, m->cb, m->inst };
+        uint64_t now = tt_monotonic_100ns();
+        ts = m->start_time && now >= m->start_time ? (DWORD)((now - m->start_time) / 10000ULL) : 0;
+        while (!m->queued.empty()) {
+            drained.push_back(m->queued.front());
+            m->queued.pop_front();
+        }
+    }
+    for (MIDIHDR_ *hdr : drained) {
+        if (hdr && tt_mem_writable(hdr, HDR_MIN)) {
+            hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+            fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
+        }
+    }
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+{
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    DWORD buflen = hdr->dwBufferLength;
+    char *lp = hdr->lpData;
+    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
+    if (buflen && (!lp || !tt_mem_writable(lp, buflen))) return MMSYSERR_INVALPARAM;
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    if (!(hdr->dwFlags & MHDR_PREPARED))
+        hdr->dwFlags = (hdr->dwFlags & ~(MHDR_DONE | MHDR_INQUEUE)) | MHDR_PREPARED;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, MIDIHDR_ *hdr, UINT size)
+{
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    if (!(hdr->dwFlags & MHDR_PREPARED)) return MMSYSERR_NOERROR;
+    if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    hdr->dwFlags &= ~MHDR_PREPARED;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, MIDIHDR_ *hdr, UINT size)
+{
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN)) return MMSYSERR_INVALPARAM;
+    DWORD flags = hdr->dwFlags;
+    DWORD buflen = hdr->dwBufferLength;
+    char *lp = hdr->lpData;
+    if (!(flags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    if (flags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    if (buflen > MAX_LONG_MSG) return MMSYSERR_INVALPARAM;
+    if (buflen && (!lp || !tt_mem_writable(lp, buflen))) return MMSYSERR_INVALPARAM;
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    tt::ScopedLock l(in_lock);
+    if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+    hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE;
+    hdr->dwBytesRecorded = 0;
+    m->queued.push_back(hdr);
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
+{
+    if (!id || !tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
+    MidiInUse u(h);
+    MidiIn *m = u.get();
+    if (!m) return MMSYSERR_INVALHANDLE;
+    *id = m->dev;
+    return MMSYSERR_NOERROR;
+}
+static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT msg, DWORD_PTR a, DWORD_PTR b)
+{
+    (void)msg; (void)a; (void)b;
+    UINT dev = 0;
+    if (!resolve_in(h, &dev)) return MMSYSERR_BADDEVICEID;
+    return MMSYSERR_NOTSUPPORTED;
 }
 
 /* ================================================================ midiStream */
@@ -1208,7 +1959,7 @@ static WINAPI MMRESULT tt_midiStreamOpen(HANDLE *out, UINT *id, DWORD n, DWORD_P
     if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
     *out = nullptr;
     if (!id || n != 1 || !tt_mem_readable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
-    if (*id >= NUM_DEVS && *id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
+    if (*id >= num_out_devs() && *id != MIDI_MAPPER) return MMSYSERR_BADDEVICEID;
     if (!check_callback(cb, flags)) return MMSYSERR_INVALPARAM;
     return open_handle(out, *id, cb, inst, flags, true);
 }
@@ -1353,6 +2104,9 @@ TT_EXPORTS("winmm", winmm_midi,
     TT_X(midiOutShortMsg), TT_X(midiOutLongMsg), TT_X(midiOutPrepareHeader), TT_X(midiOutUnprepareHeader), TT_X(midiOutReset),
     TT_X(midiOutGetVolume), TT_X(midiOutSetVolume), TT_X(midiOutGetID), TT_X(midiOutMessage), TT_X(midiOutCachePatches),
     TT_X(midiOutCacheDrumPatches), TT_X(midiConnect), TT_X(midiDisconnect),
+    TT_X(midiInGetNumDevs), TT_X(midiInGetDevCapsW), TT_X(midiInGetDevCapsA), TT_X(midiInOpen), TT_X(midiInClose),
+    TT_X(midiInReset), TT_X(midiInStart), TT_X(midiInStop), TT_X(midiInPrepareHeader), TT_X(midiInUnprepareHeader),
+    TT_X(midiInAddBuffer), TT_X(midiInGetID), TT_X(midiInMessage),
     TT_X(midiStreamOpen), TT_X(midiStreamClose), TT_X(midiStreamOut), TT_X(midiStreamPause), TT_X(midiStreamRestart),
     TT_X(midiStreamStop), TT_X(midiStreamPosition), TT_X(midiStreamProperty))
 

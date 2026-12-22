@@ -79,6 +79,7 @@ pthread_mutex_t reconnect_lock = PTHREAD_MUTEX_INITIALIZER;
 class PwStream;
 std::vector<PwStream *> active_streams;   /* guarded by LoopLock */
 void invalidate_stream(PwStream *s);
+void invalidate_pinned_streams(int flow, const std::string &name);
 void destroy_stream_locked(PwStream *s);
 
 uint64_t mono_ns()
@@ -350,7 +351,7 @@ void registry_global(void *, uint32_t id, uint32_t, const char *type, uint32_t, 
     const char *cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS), *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
     if (!cls || !name) return;
     int flow;
-    if (!strcmp(cls, "Audio/Sink")) flow = 0;
+    if (!strcmp(cls, "Audio/Sink") || !strcmp(cls, "Audio/Sink/Virtual")) flow = 0;
     else if (!strcmp(cls, "Audio/Source") || !strcmp(cls, "Audio/Source/Virtual")) flow = 1;
     else return;
     Node *n = new Node();
@@ -395,6 +396,8 @@ void registry_global_remove(void *, uint32_t id)
         if (nodes[i]->id == id) {
             Node *n = nodes[i];
             nodes.erase(nodes.begin() + i);
+            /* Immediately invalidate any pinned stream targeting this node so wait_event() wakes right away. */
+            invalidate_pinned_streams(n->flow, n->name);
             be_device_removed(n->flow, id);
             if (n->proxy) { spa_hook_remove(&n->listener); pw.p_pw_proxy_destroy(n->proxy); }
             delete n;
@@ -559,6 +562,9 @@ class PwStream final : public Stream {
 public:
     pw_stream *s_ = nullptr;
     spa_hook listener_ = {};
+    int flow_ = 0;
+    bool follow_default_ = true;
+    std::string target_name_;
     bool capture_;
     unsigned block_, rate_;
     uint32_t period_;
@@ -920,6 +926,12 @@ public:
 };
 
 void invalidate_stream(PwStream *s) { s->invalidate(); }
+void invalidate_pinned_streams(int flow, const std::string &name)
+{
+    for (PwStream *s : active_streams)
+        if (!s->follow_default_ && s->flow_ == flow && s->target_name_ == name)
+            s->invalidate();
+}
 void destroy_stream_locked(PwStream *s)
 {
     s->invalidate();
@@ -1044,7 +1056,12 @@ public:
          * never lower/re-clock desktop audio, while also preventing PipeWire from floating up to clock.max-quantum
          * (e.g. 8192 frames / 42.7 ms at 192 kHz, exceeding a 40 ms WASAPI buffer and causing fill-to-padding bursts). */
         if (low_latency) {
-            pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", period, f.rate);
+            uint32_t req = period < 32u ? 32u : period;
+            uint32_t minq = scale_graph_quantum(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE), f.rate);
+            uint32_t maxq = scale_graph_quantum(__atomic_load_n(&clock_max_quantum, __ATOMIC_ACQUIRE), f.rate);
+            if (minq && req < minq) req = minq;
+            if (maxq && req > maxq) req = maxq;
+            pw.p_pw_properties_setf(props, PW_KEY_NODE_LATENCY, "%u/%u", req, f.rate);
         } else if (uint32_t gq = __atomic_load_n(&clock_quantum, __ATOMIC_ACQUIRE)) {
             uint32_t dq = scale_graph_quantum(gq, f.rate);
             uint32_t minq = scale_graph_quantum(__atomic_load_n(&clock_min_quantum, __ATOMIC_ACQUIRE), f.rate);
@@ -1060,6 +1077,9 @@ public:
         if (!ps) return nullptr;
         PwStream *s = new PwStream(capture, f, period, low_latency);
         s->s_ = ps;
+        s->flow_ = flow;
+        s->follow_default_ = follow_default;
+        s->target_name_ = device;
         s->registered_ = true;
         active_streams.push_back(s);
         pw.p_pw_stream_add_listener(s->s_, &s->listener_, &the_stream_events, s);

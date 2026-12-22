@@ -426,21 +426,25 @@ void post_device_event(int kind, const std::string &id, DWORD state, int flow)
         for (auto *c : cbs) {
             if (!still_registered(c)) continue;
             switch (kind) {
-            case 0: c->OnDeviceAdded(w); break;
-            case 1: c->OnDeviceStateChanged(w, state); break;
+            case 0: { tt::AppCall app; c->OnDeviceAdded(w); break; }
+            case 1: { tt::AppCall app; c->OnDeviceStateChanged(w, state); break; }
             case 2:
                 for (int role = 0; role < 3; role++) {
                     if (role > 0 && !still_registered(c)) break;
+                    tt::AppCall app;
                     c->OnDefaultDeviceChanged(flow, role, w);
                 }
                 break;
-            case 3: c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break;
+            case 3: { tt::AppCall app; c->OnPropertyValueChanged(w, PKEY_AudioEngine_DeviceFormat); break; }
+            case 4: { tt::AppCall app; c->OnDeviceRemoved(w); break; }
             }
         }
         free(w);
     });
 }
 void post_volume_event(Device *d, const GUID &ctx);
+void wake_pinned_clients(Device *removed);
+void rebind_default_clients(int flow, Device *new_def);
 
 /* applies a report ignored during an own request's window once the window has closed (vlock held) */
 bool reconcile_locked(Device *d)
@@ -512,10 +516,11 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     __atomic_store_n(&d->mask, new_mask, __ATOMIC_RELEASE);
     /* the engine format changed (the sink now runs at another rate): apps that cache the mix format re-query */
     bool fmt_changed = !added && be.ready && (d->rate != old_rate || d->channels != old_ch || d->mask != old_mask);
+    Device *new_def = nullptr;
     if (added || revived) {
         pick_defaults_locked();
         def_changed = be.ready && be.def[flow] != old_def;
-        if (be.def[flow]) def_id = be.def[flow]->id;
+        if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
     }
     std::string id = d->id;
     pthread_mutex_unlock(&be.lock);
@@ -551,7 +556,10 @@ void be_device_update(int flow, const char *name, const char *desc, uint32_t ind
     }
     if (added) post_device_event(0, id, DEVICE_STATE_ACTIVE, flow);
     if (revived) post_device_event(1, id, DEVICE_STATE_ACTIVE, flow);
-    if (def_changed) post_device_event(2, def_id, 0, flow);
+    if (def_changed) {
+        if (new_def) rebind_default_clients(flow, new_def);
+        post_device_event(2, def_id, 0, flow);
+    }
     if (fmt_changed) post_device_event(3, id, 0, flow);
     if (changed && be.ready && !added) post_volume_event(d, GUID_NULL_);
 }
@@ -560,6 +568,7 @@ void be_device_removed(int flow, uint32_t index)
 {
     std::string id, def_id;
     bool def_changed = false;
+    Device *removed_dev = nullptr, *new_def = nullptr;
     pthread_mutex_lock(&be.lock);
     Device *old_def = be.def[flow];
     for (Device *d : be.devs[flow])
@@ -567,15 +576,20 @@ void be_device_removed(int flow, uint32_t index)
             __atomic_store_n(&d->state, (DWORD)DEVICE_STATE_NOTPRESENT, __ATOMIC_RELEASE);
             d->index = 0xFFFFFFFF;
             id = d->id;
+            removed_dev = d;
         }
     if (!id.empty()) {
         pick_defaults_locked();
         def_changed = be.ready && be.def[flow] != old_def;
-        if (be.def[flow]) def_id = be.def[flow]->id;
+        if (be.def[flow]) { def_id = be.def[flow]->id; new_def = be.def[flow]; }
     }
     pthread_mutex_unlock(&be.lock);
+    if (removed_dev) wake_pinned_clients(removed_dev);
     if (!id.empty()) post_device_event(1, id, DEVICE_STATE_NOTPRESENT, flow);
-    if (def_changed) post_device_event(2, def_id, 0, flow);
+    if (def_changed) {
+        if (new_def) rebind_default_clients(flow, new_def);
+        post_device_event(2, def_id, 0, flow);
+    }
 }
 
 void be_defaults(const char *sink, const char *source)
@@ -586,10 +600,19 @@ void be_defaults(const char *sink, const char *source)
     if (source) be.default_name[eCapture] = source;
     pick_defaults_locked();
     std::string ids[2];
+    Device *new_defs[2] = {};
     bool changed[2];
-    for (int f = 0; f < 2; f++) { changed[f] = be.ready && be.def[f] != old[f]; if (be.def[f]) ids[f] = be.def[f]->id; }
+    for (int f = 0; f < 2; f++) {
+        changed[f] = be.ready && be.def[f] != old[f];
+        if (be.def[f]) { ids[f] = be.def[f]->id; new_defs[f] = be.def[f]; }
+    }
     pthread_mutex_unlock(&be.lock);
-    for (int f = 0; f < 2; f++) if (changed[f]) post_device_event(2, ids[f], 0, f);
+    for (int f = 0; f < 2; f++) {
+        if (changed[f]) {
+            if (new_defs[f]) rebind_default_clients(f, new_defs[f]);
+            post_device_event(2, ids[f], 0, f);
+        }
+    }
 }
 
 namespace {
@@ -933,6 +956,38 @@ WINAPI int64_t tt_TitaniaAudioTest(int what)
         backend_init();
         return (be.impl && be.impl->simulate_disconnect()) ? 0 : -1;
     }
+    if (what == 5) {
+        backend_init();
+        tt_audio_be::Volume v = { 2, { tt_audio_be::VOL_NORM, tt_audio_be::VOL_NORM } };
+        be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 48000, 2, 0x3, &v, 0);
+        be_defaults("titania_hotplug_sink", nullptr);
+        return 0;
+    }
+    if (what == 6) {
+        backend_init();
+        std::string primary;
+        {
+            tt::ScopedLock lk(be.lock);
+            for (Device *x : be.devs[eRender]) {
+                if (x->name != "titania_hotplug_sink" && __atomic_load_n(&x->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) {
+                    primary = x->name;
+                    break;
+                }
+            }
+        }
+        be_defaults(primary.c_str(), nullptr);
+        return 0;
+    }
+    if (what == 7) {
+        backend_init();
+        be_device_removed(eRender, 9001);
+        return 0;
+    }
+    if (what == 8) {
+        backend_init();
+        be_device_update(eRender, "titania_hotplug_sink", "Titania Hotplug Headset (USB Audio)", 9001, 96000, 2, 0x3, nullptr, -1);
+        return 0;
+    }
     if (what != 1 && what != 2) return -1;
     backend_init();
     static Device *unplugged;   /* the endpoint hook 1 removed (be.lock); Device objects are never freed */
@@ -1070,7 +1125,7 @@ template <class F> void session_notify(Session *s, F f)
         cbs.reserve(s->events.size());
         for (auto *b : s->events) { b->pin(); cbs.emplace_back(b); }
         pthread_mutex_unlock(&sess_lock);
-        for (auto &b : cbs) f(b->p);
+        for (auto &b : cbs) { tt::AppCall app; f(b->p); }
         session_release(s);
     });
 }
@@ -1084,9 +1139,13 @@ void session_volume_changed(Session *s, const GUID *ctx)
 
 /* ------------------------------------------------------------------ IAudioClient */
 
+/* Active AudioClient registry (strict leaf mutex: NEVER acquire any other lock under g_clients_lock) */
+pthread_mutex_t g_clients_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<AudioClient *> g_clients;
+
 class AudioClient final : public tt::Com<AudioClient, IAudioClient3> {
 public:
-    AudioClient(Device *d, bool follow_default) : dev_(d), follow_default_(follow_default)
+    AudioClient(Device *d, bool follow_default) : dev_(d), flow_(d->flow), follow_default_(follow_default)
     {
         pthread_mutex_init(&lock_, nullptr);
         pthread_cond_init(&cond_, nullptr);
@@ -1099,9 +1158,16 @@ public:
                 stall_end_ms_ = (uint64_t)a + l;
             }
         }
+        tt::ScopedLock cl(g_clients_lock);
+        g_clients.push_back(this);
     }
     ~AudioClient()
     {
+        {
+            tt::ScopedLock cl(g_clients_lock);
+            for (size_t i = 0; i < g_clients.size(); i++)
+                if (g_clients[i] == this) { g_clients.erase(g_clients.begin() + (long)i); break; }
+        }
         if (thread_started_) {
             pthread_mutex_lock(&lock_);
             quit_ = true;
@@ -1111,11 +1177,25 @@ public:
             pthread_join(thread_, nullptr);
         }
         if (session_) { set_session_running(false, true); session_release(session_); session_ = nullptr; }
-        delete stream_;
+        tt_audio_be::Stream *st = __atomic_exchange_n(&stream_, nullptr, __ATOMIC_ACQ_REL);
+        delete st;
         free(ring_);
-        if (event_) tt_object_release(event_);
+        tt_object *ev = __atomic_exchange_n(&event_, nullptr, __ATOMIC_ACQ_REL);
+        if (ev) tt_object_release(ev);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
+    }
+    Device *device() const { return __atomic_load_n(&dev_, __ATOMIC_ACQUIRE); }
+    int flow() const { return flow_; }
+    bool follow_default() const { return follow_default_; }
+    void rebind_device(Device *d) { if (follow_default_ && d) __atomic_store_n(&dev_, d, __ATOMIC_RELEASE); }
+    /* Called under g_clients_lock (leaf lock, zero nested locks): immediately invalidates and wakes a pinned client */
+    void wake_for_invalidation()
+    {
+        __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
+        if (tt_audio_be::Stream *s = __atomic_load_n(&stream_, __ATOMIC_ACQUIRE)) s->wake();
+        pthread_cond_signal(&cond_);
+        if (tt_object *ev = __atomic_load_n(&event_, __ATOMIC_ACQUIRE)) tt_event_set(ev);
     }
 
     /* IAudioClockAdjustment is an interface of the client itself on Windows (one reference count) */
@@ -1206,7 +1286,12 @@ public:
      * negotiated Format) at any time (bug: read without be.lock, a reader could pair a new rate with
      * the old channel count) */
     struct MixFmt { unsigned rate, channels; DWORD mask; };
-    MixFmt mix_format() { tt::ScopedLock l(be.lock); return { dev_->rate, dev_->channels, dev_->mask }; }
+    MixFmt mix_format()
+    {
+        tt::ScopedLock l(be.lock);
+        Device *d = device();
+        return { d->rate, d->channels, d->mask };
+    }
     HRESULT WINAPI GetMixFormat(WAVEFORMATEX **out) override
     {
         if (!out) return E_POINTER;
@@ -1291,7 +1376,7 @@ public:
         if (event_) return E_UNEXPECTED_;   /* a second handle: Windows 10 refuses it (older versions ERROR_INVALID_NAME) */
         tt_object *o = tt_handle_get(h, TT_OBJ_EVENT);
         if (!o) return E_INVALIDARG;
-        event_ = o;
+        __atomic_store_n(&event_, o, __ATOMIC_RELEASE);
         return S_OK;
     }
     HRESULT WINAPI GetService(const GUID &iid, void **out) override;
@@ -1317,30 +1402,44 @@ public:
     }
     HRESULT WINAPI GetSharedModeEnginePeriod(const WAVEFORMATEX *wf, UINT32 *def, UINT32 *fund, UINT32 *min, UINT32 *max) override
     {
-        if (!wf || !def || !fund || !min || !max) return E_POINTER;
+        if (!wf || !def || !fund || !min || !max ||
+            !tt_mem_readable(wf, sizeof(WAVEFORMATEX)) ||
+            !tt_mem_writable(def, sizeof(*def)) || !tt_mem_writable(fund, sizeof(*fund)) ||
+            !tt_mem_writable(min, sizeof(*min)) || !tt_mem_writable(max, sizeof(*max)))
+            return E_POINTER;
         if (HRESULT hr = validate_format(wf)) return hr;
         Format f;
         if (!parse_format(wf, &f)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
-        /* any multiple of 1 ms between 3 ms and 10 ms; the period thread runs at whatever is asked */
-        UINT32 ms = wf->nSamplesPerSec / 1000;
-        *fund = ms; *min = (UINT32)(((UINT64)wf->nSamplesPerSec * MIN_PERIOD + 9999999) / 10000000);
+        /* Exact 1 ms fundamental for kHz rates (48k/96k/192k/etc.), 1 frame for 44.1k family so
+         * min/max/def are always exact multiples of fund on every sample rate. */
+        UINT32 f_unit = (wf->nSamplesPerSec % 1000 == 0) ? (wf->nSamplesPerSec / 1000) : 1;
+        *fund = f_unit;
+        *min = (UINT32)(((UINT64)wf->nSamplesPerSec * MIN_PERIOD + 9999999) / 10000000);
         *max = *def = (UINT32)((UINT64)wf->nSamplesPerSec * DEF_PERIOD / 10000000);
         return S_OK;
     }
     HRESULT WINAPI GetCurrentSharedModeEnginePeriod(WAVEFORMATEX **wf, UINT32 *period) override
     {
-        if (!wf || !period) return E_POINTER;
+        if (!wf || !period || !tt_mem_writable(wf, sizeof(*wf)) || !tt_mem_writable(period, sizeof(*period))) return E_POINTER;
         *wf = nullptr;
         MixFmt m = mix_format();
         WAVEFORMATEXTENSIBLE *x = make_float_format(m.rate, m.channels, m.mask);
         if (!x) return E_OUTOFMEMORY;
+        UINT32 cur_p = (UINT32)((UINT64)m.rate * DEF_PERIOD / 10000000);
+        {
+            tt::ScopedLock l(lock_);
+            if (initialized_ && shared_ && period_frames_) {
+                cur_p = fmt_.rate == m.rate ? period_frames_
+                    : (UINT32)(((UINT64)period_frames_ * m.rate + fmt_.rate - 1) / fmt_.rate);
+            }
+        }
         *wf = &x->Format;
-        *period = (UINT32)((UINT64)m.rate * DEF_PERIOD / 10000000);
+        *period = cur_p;
         return S_OK;
     }
     HRESULT WINAPI InitializeSharedAudioStream(DWORD flags, UINT32 period, const WAVEFORMATEX *wf, const GUID *session) override
     {
-        if (!wf) return E_POINTER;
+        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return E_POINTER;
         if (!period) return E_INVALIDARG;
         if (HRESULT hr = validate_format(wf)) return hr;
         REFERENCE_TIME p = (REFERENCE_TIME)((UINT64)period * 10000000 / wf->nSamplesPerSec);
@@ -1492,11 +1591,12 @@ private:
         if (be.impl) be.impl->ensure_connected();
         tt::ScopedLock l(lock_);
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
-        if (__atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
-        if (be.impl && !dev_->name.empty() && be.impl->is_disconnected()) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
+        Device *d = device();
+        if (__atomic_load_n(&d->state, __ATOMIC_ACQUIRE) != DEVICE_STATE_ACTIVE) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "device inactive");
+        if (be.impl && !d->name.empty() && be.impl->is_disconnected()) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "backend disconnected");
         loopback_ = flags & AUDCLNT_STREAMFLAGS_LOOPBACK;
-        if (loopback_ && (dev_->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return fail(AUDCLNT_E_WRONG_ENDPOINT_TYPE, "bad loopback");
-        capture_ = loopback_ || dev_->flow == eCapture;
+        if (loopback_ && (d->flow != eRender || mode != AUDCLNT_SHAREMODE_SHARED)) return fail(AUDCLNT_E_WRONG_ENDPOINT_TYPE, "bad loopback");
+        capture_ = loopback_ || d->flow == eCapture;
         if (!parse_format(wf, &fmt_)) return fail(AUDCLNT_E_UNSUPPORTED_FORMAT, "parse_format");
         shared_ = mode == AUDCLNT_SHAREMODE_SHARED;
         event_mode_ = flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
@@ -1546,16 +1646,16 @@ private:
         period_frames_ = (UINT32)pf64;
         bufsize_ = (UINT32)bf64;
         low_latency_ = !shared_ || (explicit_period && period < DEF_PERIOD);
-        if (be.impl && !dev_->name.empty()) {
+        if (be.impl && !d->name.empty()) {
             uint32_t gen = be.impl->generation();
             open_stream();
             if (!stream_ && (be.impl->is_disconnected() || be.impl->generation() != gen)) {
-                if (!be.impl->is_disconnected() && __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE)
+                if (!be.impl->is_disconnected() && __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE)
                     open_stream();
                 if (!stream_) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "open_stream");
             }
         }
-        session_ = session_get(dev_, session && !(*session == GUID_NULL_) ? session : nullptr);
+        session_ = session_get(d, session && !(*session == GUID_NULL_) ? session : nullptr);
         {
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
@@ -1599,8 +1699,10 @@ private:
             f.channels = m.channels; f.mask = m.mask; f.block = 4 * f.channels;
             amb_ch_ = f.channels; amb_mask_ = f.mask;
         }
-        stream_ = be.impl->open(dev_->name, dev_->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_);
-        if (!stream_) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
+        Device *d = device();
+        tt_audio_be::Stream *s = be.impl->open(d->name, d->flow, follow_default_, loopback_, f, period_frames_, app_name(), low_latency_);
+        __atomic_store_n(&stream_, s, __ATOMIC_RELEASE);
+        if (!s) tt_log("audio: could not open a server stream; this stream runs on the null endpoint\n");
     }
     void cork(bool c) { if (stream_) stream_->set_active(!c); }
     int silence() const { return fmt_.fmt == tt_audio_be::FMT_U8 ? 0x80 : 0; }
@@ -2253,6 +2355,7 @@ private:
     }
 
     Device *dev_;
+    int flow_;
     bool follow_default_;
     pthread_cond_t cond_;
     pthread_t thread_;
@@ -2265,13 +2368,14 @@ private:
     mutable bool invalidated_ = false;
     bool gone() const
     {
-        if (__atomic_load_n(&invalidated_, __ATOMIC_RELAXED)) return true;
+        if (__atomic_load_n(&invalidated_, __ATOMIC_ACQUIRE)) return true;
         if (stream_ && stream_->is_invalidated()) {
-            __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
+            __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
             return true;
         }
-        if (follow_default_ || __atomic_load_n(&dev_->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
-        __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
+        Device *d = device();
+        if (follow_default_ || __atomic_load_n(&d->state, __ATOMIC_ACQUIRE) == DEVICE_STATE_ACTIVE) return false;
+        __atomic_store_n(&invalidated_, true, __ATOMIC_RELEASE);
         return true;
     }
     bool stall_on_ = false;
@@ -2966,8 +3070,25 @@ void post_volume_event(Device *d, const GUID &ctx)
         n->fMasterVolume = scalar_of(vol_max(d->vol));
         for (unsigned c = 0; c < d->vol.channels; c++) n->afChannelVolumes[c] = scalar_of(d->vol.v[c]);
         pthread_mutex_unlock(&be.vlock);
-        for (auto &b : cbs) b->p->OnNotify(n);
+        for (auto &b : cbs) { tt::AppCall app; b->p->OnNotify(n); }
     });
+}
+
+void wake_pinned_clients(Device *removed)
+{
+    tt::ScopedLock cl(g_clients_lock);
+    for (AudioClient *c : g_clients)
+        if (!c->follow_default() && c->device() == removed)
+            c->wake_for_invalidation();
+}
+
+void rebind_default_clients(int flow, Device *new_def)
+{
+    if (!new_def) return;
+    tt::ScopedLock cl(g_clients_lock);
+    for (AudioClient *c : g_clients)
+        if (c->follow_default() && c->flow() == flow)
+            c->rebind_device(new_def);
 }
 
 constexpr HRESULT CHANGED = 2;
@@ -3390,6 +3511,656 @@ public:
     HRESULT WINAPI Commit() override { return S_OK; }
 };
 
+/* ------------------------------------------------------------------ Spatial Audio (ISpatialAudioClient / 2) */
+
+constexpr UINT32 SPATIAL_MAX_DYNAMIC_OBJECTS = 128;
+
+bool spatial_static_pos(UINT32 type, float *x, float *y, float *z)
+{
+    if (!type || (type & (type - 1u)) != 0 || type == AudioObjectType_Dynamic) return false;
+    switch (type) {
+    case AudioObjectType_FrontLeft:        *x = -0.5f;        *y =  0.0f;        *z = -0.8660254f; return true;
+    case AudioObjectType_FrontRight:       *x =  0.5f;        *y =  0.0f;        *z = -0.8660254f; return true;
+    case AudioObjectType_FrontCenter:      *x =  0.0f;        *y =  0.0f;        *z = -1.0f;       return true;
+    case AudioObjectType_LowFrequency:     *x =  0.0f;        *y =  0.0f;        *z =  0.0f;       return true;
+    case AudioObjectType_SideLeft:         *x = -1.0f;        *y =  0.0f;        *z =  0.0f;       return true;
+    case AudioObjectType_SideRight:        *x =  1.0f;        *y =  0.0f;        *z =  0.0f;       return true;
+    case AudioObjectType_BackLeft:         *x = -0.7071068f;  *y =  0.0f;        *z =  0.7071068f; return true;
+    case AudioObjectType_BackRight:        *x =  0.7071068f;  *y =  0.0f;        *z =  0.7071068f; return true;
+    case AudioObjectType_TopFrontLeft:     *x = -0.5f;        *y =  0.7071068f;  *z = -0.5f;       return true;
+    case AudioObjectType_TopFrontRight:    *x =  0.5f;        *y =  0.7071068f;  *z = -0.5f;       return true;
+    case AudioObjectType_TopBackLeft:      *x = -0.5f;        *y =  0.7071068f;  *z =  0.5f;       return true;
+    case AudioObjectType_TopBackRight:     *x =  0.5f;        *y =  0.7071068f;  *z =  0.5f;       return true;
+    case AudioObjectType_BottomFrontLeft:  *x = -0.5f;        *y = -0.7071068f;  *z = -0.5f;       return true;
+    case AudioObjectType_BottomFrontRight: *x =  0.5f;        *y = -0.7071068f;  *z = -0.5f;       return true;
+    case AudioObjectType_BottomBackLeft:   *x = -0.5f;        *y = -0.7071068f;  *z =  0.5f;       return true;
+    case AudioObjectType_BottomBackRight:  *x =  0.5f;        *y = -0.7071068f;  *z =  0.5f;       return true;
+    case AudioObjectType_BackCenter:       *x =  0.0f;        *y =  0.0f;        *z =  1.0f;       return true;
+    default: return false;
+    }
+}
+
+UINT32 spatial_native_mask(DWORD spk_mask)
+{
+    UINT32 m = 0;
+    if (spk_mask & 0x00001u) m |= AudioObjectType_FrontLeft;
+    if (spk_mask & 0x00002u) m |= AudioObjectType_FrontRight;
+    if (spk_mask & 0x00004u) m |= AudioObjectType_FrontCenter;
+    if (spk_mask & 0x00008u) m |= AudioObjectType_LowFrequency;
+    if (spk_mask & 0x00010u) m |= AudioObjectType_BackLeft;
+    if (spk_mask & 0x00020u) m |= AudioObjectType_BackRight;
+    if (spk_mask & 0x00100u) m |= AudioObjectType_BackCenter;
+    if (spk_mask & 0x00200u) m |= AudioObjectType_SideLeft;
+    if (spk_mask & 0x00400u) m |= AudioObjectType_SideRight;
+    if (spk_mask & 0x01000u) m |= AudioObjectType_TopFrontLeft;
+    if (spk_mask & 0x04000u) m |= AudioObjectType_TopFrontRight;
+    if (spk_mask & 0x08000u) m |= AudioObjectType_TopBackLeft;
+    if (spk_mask & 0x20000u) m |= AudioObjectType_TopBackRight;
+    return m ? m : (AudioObjectType_FrontLeft | AudioObjectType_FrontRight);
+}
+
+class AudioFormatEnumerator final : public tt::Com<AudioFormatEnumerator, IAudioFormatEnumerator> {
+    WAVEFORMATEX fmt_ = {};
+public:
+    explicit AudioFormatEnumerator(unsigned rate)
+    {
+        fmt_.wFormatTag = 3; /* WAVE_FORMAT_IEEE_FLOAT */
+        fmt_.nChannels = 1;
+        fmt_.nSamplesPerSec = rate ? rate : 48000;
+        fmt_.wBitsPerSample = 32;
+        fmt_.nBlockAlign = 4;
+        fmt_.nAvgBytesPerSec = fmt_.nSamplesPerSec * 4;
+        fmt_.cbSize = 0;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IAudioFormatEnumerator }); }
+    HRESULT WINAPI GetCount(UINT32 *count) override
+    {
+        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+        *count = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFormat(UINT32 index, WAVEFORMATEX **format) override
+    {
+        if (!format || !tt_mem_writable(format, sizeof(*format))) return E_POINTER;
+        *format = nullptr;
+        if (index >= 1) return E_INVALIDARG;
+        *format = &fmt_;
+        return S_OK;
+    }
+};
+
+class SpatialAudioObject;
+struct SpatialStreamState {
+    LONG refs = 1;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    bool destroyed = false;
+    bool in_update = false;
+    bool started = false;
+    UINT32 static_mask = 0;
+    UINT32 active_static_mask = 0;
+    UINT32 max_dyn = 0;
+    UINT32 active_dyn = 0;
+    UINT32 max_frames = 480;
+    UINT32 cur_frames = 480;
+    unsigned out_ch = 2;
+    DWORD out_mask = 0x3;
+    std::vector<SpatialAudioObject *> objects;
+    void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    void release()
+    {
+        if (__atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL) == 0) {
+            pthread_mutex_destroy(&lock);
+            delete this;
+        }
+    }
+};
+
+class SpatialAudioObject final : public tt::Com<SpatialAudioObject, ISpatialAudioObject> {
+public:
+    SpatialStreamState *st_;
+    UINT32 type_;
+    bool active_ = true;
+    bool updated_ = false;
+    bool eos_ = false;
+    bool registered_ = true;
+    UINT32 eos_frames_ = 0;
+    float pos_[3] = { 0.0f, 0.0f, -1.0f };
+    float vol_ = 1.0f;
+    std::vector<float> buf_;
+
+    SpatialAudioObject(SpatialStreamState *st, UINT32 type) : st_(st), type_(type), buf_(st->max_frames, 0.0f)
+    {
+        st_->addref();
+        if (type_ != AudioObjectType_Dynamic)
+            spatial_static_pos(type_, &pos_[0], &pos_[1], &pos_[2]);
+    }
+    ~SpatialAudioObject()
+    {
+        {
+            tt::ScopedLock l(st_->lock);
+            if (registered_) {
+                for (size_t i = 0; i < st_->objects.size(); i++) {
+                    if (st_->objects[i] == this) {
+                        st_->objects.erase(st_->objects.begin() + (long)i);
+                        break;
+                    }
+                }
+                if (active_) {
+                    if (type_ == AudioObjectType_Dynamic) {
+                        if (st_->active_dyn > 0) st_->active_dyn--;
+                    } else {
+                        st_->active_static_mask &= ~type_;
+                    }
+                    active_ = false;
+                }
+                registered_ = false;
+            }
+        }
+        st_->release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ISpatialAudioObject, &IID_ISpatialAudioObjectBase });
+    }
+    HRESULT WINAPI GetBuffer(BYTE **buffer, UINT32 *bytes) override
+    {
+        if (buffer && tt_mem_writable(buffer, sizeof(*buffer))) *buffer = nullptr;
+        if (bytes && tt_mem_writable(bytes, sizeof(*bytes))) *bytes = 0;
+        if (!buffer || !bytes || !tt_mem_writable(buffer, sizeof(*buffer)) || !tt_mem_writable(bytes, sizeof(*bytes)))
+            return E_POINTER;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+        if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+        if (buf_.size() < st_->cur_frames) buf_.resize(st_->cur_frames, 0.0f);
+        if (!updated_) {
+            memset(buf_.data(), 0, (size_t)st_->cur_frames * sizeof(float));
+            updated_ = true;
+        }
+        *buffer = (BYTE *)buf_.data();
+        *bytes = st_->cur_frames * (UINT32)sizeof(float);
+        return S_OK;
+    }
+    HRESULT WINAPI SetEndOfStream(UINT32 frames) override
+    {
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+        if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+        if (frames > st_->cur_frames) return E_INVALIDARG;
+        eos_ = true;
+        eos_frames_ = frames;
+        active_ = false;
+        if (type_ == AudioObjectType_Dynamic) {
+            if (st_->active_dyn > 0) st_->active_dyn--;
+        } else {
+            st_->active_static_mask &= ~type_;
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI IsActive(BOOL *active) override
+    {
+        if (!active || !tt_mem_writable(active, sizeof(*active))) return E_POINTER;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        *active = active_ ? TRUE : FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetAudioObjectType(UINT32 *type) override
+    {
+        if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        *type = type_;
+        return S_OK;
+    }
+    HRESULT WINAPI SetPosition(float x, float y, float z) override
+    {
+        if (!(x == x && x - x == 0.0f) || !(y == y && y - y == 0.0f) || !(z == z && z - z == 0.0f))
+            return E_INVALIDARG;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+        if (type_ != AudioObjectType_Dynamic) return SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED;
+        pos_[0] = x; pos_[1] = y; pos_[2] = z;
+        return S_OK;
+    }
+    HRESULT WINAPI SetVolume(float vol) override
+    {
+        if (!(vol >= 0.0f && vol <= 1.0f)) return E_INVALIDARG;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+        vol_ = vol;
+        return S_OK;
+    }
+};
+
+class SpatialAudioStream final : public tt::Com<SpatialAudioStream, ISpatialAudioObjectRenderStream> {
+    AudioClient *ac_;
+    SpatialStreamState *st_;
+    ISpatialAudioObjectRenderStreamNotify *notify_;
+    std::vector<float> mix_buf_;
+
+    /* Constant-power / spherical-head ILD spatial pan into stereo or multichannel speaker bed */
+    void mix_object(const SpatialAudioObject *obj, UINT32 frames, unsigned ch, DWORD mask, float *dst)
+    {
+        if (!frames || !ch || obj->vol_ <= 0.0f) return;
+        const float *src = obj->buf_.data();
+        if (obj->type_ == AudioObjectType_LowFrequency) {
+            /* Route LFE directly to LFE channel when present, else gentle -6 dB mono sum */
+            int lfe_idx = -1;
+            if (mask & 0x8u) lfe_idx = __builtin_popcount(mask & 0x7u);
+            if (lfe_idx >= 0 && (unsigned)lfe_idx < ch) {
+                float g = obj->vol_;
+                for (UINT32 i = 0; i < frames; i++) dst[(size_t)i * ch + (unsigned)lfe_idx] += src[i] * g;
+            } else if (ch >= 2) {
+                float g = obj->vol_ * 0.5f;
+                for (UINT32 i = 0; i < frames; i++) {
+                    float s = src[i] * g;
+                    dst[(size_t)i * ch + 0] += s;
+                    dst[(size_t)i * ch + 1] += s;
+                }
+            }
+            return;
+        }
+        float x = obj->pos_[0], y = obj->pos_[1], z = obj->pos_[2];
+        float d = sqrtf(x * x + y * y + z * z);
+        float dx = 0.0f, dy = 0.0f, dz = -1.0f;
+        if (d > 1e-6f) { dx = x / d; dy = y / d; dz = z / d; }
+        /* Dynamic objects attenuate smoothly beyond 1 m (matches Windows Sonic natural distance curve) */
+        float atten = obj->vol_;
+        if (obj->type_ == AudioObjectType_Dynamic && d > 1.0f) atten /= d;
+        /* Subtle elevation & rear head-shadow shading */
+        float rear_shade = dz > 0.0f ? (1.0f - 0.15f * dz) : 1.0f;
+        float elev_shade = 1.0f - 0.10f * fabsf(dy);
+        float base_g = atten * rear_shade * elev_shade;
+
+        if (ch == 1) {
+            for (UINT32 i = 0; i < frames; i++) dst[i] += src[i] * base_g;
+            return;
+        }
+        if (ch == 2) {
+            /* Constant-power stereo pan from horizontal azimuth + spherical-head ILD */
+            float pan = dx; /* [-1, +1]: -1 left, +1 right */
+            if (pan < -1.0f) pan = -1.0f;
+            if (pan > 1.0f) pan = 1.0f;
+            float angle = (pan + 1.0f) * (float)(M_PI * 0.25);
+            float gL = cosf(angle) * base_g;
+            float gR = sinf(angle) * base_g;
+            for (UINT32 i = 0; i < frames; i++) {
+                float s = src[i];
+                dst[2 * i + 0] += s * gL;
+                dst[2 * i + 1] += s * gR;
+            }
+            return;
+        }
+        /* Multichannel speaker bed: match static speaker directly if present, else cosine-weight speakers */
+        static const UINT32 spk_to_obj[18] = {
+            AudioObjectType_FrontLeft, AudioObjectType_FrontRight, AudioObjectType_FrontCenter, AudioObjectType_LowFrequency,
+            AudioObjectType_BackLeft, AudioObjectType_BackRight, 0, 0, AudioObjectType_BackCenter,
+            AudioObjectType_SideLeft, AudioObjectType_SideRight, 0,
+            AudioObjectType_TopFrontLeft, 0, AudioObjectType_TopFrontRight,
+            AudioObjectType_TopBackLeft, 0, AudioObjectType_TopBackRight
+        };
+        float gains[32] = {};
+        float sum2 = 0.0f;
+        unsigned ci = 0;
+        for (int b = 0; b < 18 && ci < ch; b++) {
+            if (!(mask & (1u << b))) continue;
+            if (spk_to_obj[b] == obj->type_) {
+                gains[ci] = obj->vol_;
+                sum2 = 1.0f;
+                for (UINT32 i = 0; i < frames; i++) dst[(size_t)i * ch + ci] += src[i] * obj->vol_;
+                return;
+            }
+            float sx = 0, sy = 0, sz = -1;
+            if (spk_to_obj[b] && spk_to_obj[b] != AudioObjectType_LowFrequency && spatial_static_pos(spk_to_obj[b], &sx, &sy, &sz)) {
+                float sl = sqrtf(sx * sx + sy * sy + sz * sz);
+                if (sl > 1e-6f) { sx /= sl; sy /= sl; sz /= sl; }
+                float dot = dx * sx + dy * sy + dz * sz;
+                if (dot > 0.0f) { gains[ci] = dot; sum2 += dot * dot; }
+            }
+            ci++;
+        }
+        if (sum2 > 1e-6f) {
+            float norm = base_g / sqrtf(sum2);
+            for (unsigned c = 0; c < ch; c++) gains[c] *= norm;
+            for (UINT32 i = 0; i < frames; i++) {
+                float s = src[i];
+                for (unsigned c = 0; c < ch; c++)
+                    if (gains[c] > 0.0f) dst[(size_t)i * ch + c] += s * gains[c];
+            }
+        }
+    }
+
+public:
+    SpatialAudioStream(AudioClient *ac, SpatialStreamState *st, ISpatialAudioObjectRenderStreamNotify *notify)
+        : ac_(ac), st_(st), notify_(notify) {}
+    ~SpatialAudioStream()
+    {
+        {
+            tt::ScopedLock l(st_->lock);
+            st_->destroyed = true;
+            for (SpatialAudioObject *o : st_->objects) {
+                o->active_ = false;
+                o->registered_ = false;
+            }
+            st_->objects.clear();
+            st_->active_dyn = 0;
+            st_->active_static_mask = 0;
+        }
+        if (ac_) { ac_->Stop(); ac_->Release(); ac_ = nullptr; }
+        ISpatialAudioObjectRenderStreamNotify *n = notify_;
+        notify_ = nullptr;
+        if (n) { tt::AppCall app; n->Release(); }
+        st_->release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ISpatialAudioObjectRenderStream, &IID_ISpatialAudioObjectRenderStreamBase });
+    }
+    HRESULT WINAPI GetAvailableDynamicObjectCount(UINT32 *count) override
+    {
+        if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+        tt::ScopedLock l(st_->lock);
+        *count = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetService(const GUID &riid, void **service) override
+    {
+        return ac_->GetService(riid, service);
+    }
+    HRESULT WINAPI Start() override
+    {
+        HRESULT hr = ac_->Start();
+        if (hr == S_OK) {
+            tt::ScopedLock l(st_->lock);
+            st_->started = true;
+        }
+        return hr;
+    }
+    HRESULT WINAPI Stop() override
+    {
+        HRESULT hr = ac_->Stop();
+        {
+            tt::ScopedLock l(st_->lock);
+            st_->started = false;
+        }
+        return hr == S_FALSE ? S_OK : hr;
+    }
+    HRESULT WINAPI Reset() override
+    {
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->started) return SPTLAUDCLNT_E_STREAM_NOT_STOPPED;
+        }
+        HRESULT hr = ac_->Reset();
+        return hr == AUDCLNT_E_NOT_STOPPED ? SPTLAUDCLNT_E_STREAM_NOT_STOPPED : hr;
+    }
+    HRESULT WINAPI BeginUpdatingAudioObjects(UINT32 *count, UINT32 *frames) override
+    {
+        if (!count || !frames || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(frames, sizeof(*frames)))
+            return E_POINTER;
+        UINT32 pad = 0;
+        HRESULT phr = ac_->GetCurrentPadding(&pad);
+        if (phr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
+        tt::ScopedLock l(st_->lock);
+        if (st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+        st_->in_update = true;
+        st_->cur_frames = st_->max_frames;
+        for (SpatialAudioObject *o : st_->objects) o->updated_ = false;
+        *count = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
+        *frames = st_->cur_frames;
+        return S_OK;
+    }
+    HRESULT WINAPI EndUpdatingAudioObjects() override
+    {
+        UINT32 frames = 0;
+        unsigned ch = 2;
+        DWORD mask = 0x3;
+        bool any_audio = false;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+            frames = st_->cur_frames;
+            ch = st_->out_ch;
+            mask = st_->out_mask;
+            mix_buf_.assign((size_t)frames * ch, 0.0f);
+            std::vector<SpatialAudioObject *> keep;
+            keep.reserve(st_->objects.size());
+            for (SpatialAudioObject *o : st_->objects) {
+                if (o->updated_) {
+                    UINT32 mix_n = o->eos_ ? (o->eos_frames_ < frames ? o->eos_frames_ : frames) : frames;
+                    if (mix_n > 0) {
+                        mix_object(o, mix_n, ch, mask, mix_buf_.data());
+                        any_audio = true;
+                    }
+                }
+                if (o->eos_ || !o->updated_) {
+                    if (o->active_) {
+                        o->active_ = false;
+                        if (o->type_ == AudioObjectType_Dynamic) {
+                            if (st_->active_dyn > 0) st_->active_dyn--;
+                        } else {
+                            st_->active_static_mask &= ~o->type_;
+                        }
+                    }
+                    o->registered_ = false;
+                } else {
+                    keep.push_back(o);
+                }
+            }
+            st_->objects.swap(keep);
+            st_->in_update = false;
+        }
+        /* Clamp mixed float buffer and submit to the underlying WASAPI AudioClient */
+        if (any_audio) {
+            for (float &s : mix_buf_) {
+                if (s > 1.0f) s = 1.0f;
+                else if (s < -1.0f) s = -1.0f;
+            }
+        }
+        UINT32 bufsize = 0, pad = 0;
+        if (ac_->GetBufferSize(&bufsize) == S_OK && ac_->GetCurrentPadding(&pad) == S_OK && bufsize > pad) {
+            UINT32 avail = bufsize - pad;
+            UINT32 n = frames < avail ? frames : avail;
+            BYTE *dst = nullptr;
+            if (n && ac_->get_buffer(n, &dst) == S_OK && dst) {
+                if (any_audio) memcpy(dst, mix_buf_.data(), (size_t)n * ch * sizeof(float));
+                ac_->release_buffer(n, any_audio ? 0 : AUDCLNT_BUFFERFLAGS_SILENT);
+            }
+        }
+        return S_OK;
+    }
+    HRESULT WINAPI ActivateSpatialAudioObject(UINT32 type, ISpatialAudioObject **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        tt::ScopedLock l(st_->lock);
+        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        if (type == AudioObjectType_Dynamic) {
+            if (st_->active_dyn >= st_->max_dyn) return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+        } else {
+            if (!type || (type & (type - 1u)) != 0 || !(type & st_->static_mask))
+                return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
+            if (st_->active_static_mask & type)
+                return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
+        }
+        auto *obj = new (std::nothrow) SpatialAudioObject(st_, type);
+        if (!obj) return E_OUTOFMEMORY;
+        if (type == AudioObjectType_Dynamic) st_->active_dyn++;
+        else st_->active_static_mask |= type;
+        st_->objects.push_back(obj);
+        *out = obj;
+        return S_OK;
+    }
+};
+
+class SpatialAudioClient final : public tt::Com<SpatialAudioClient, ISpatialAudioClient2> {
+    Device *d_;
+    bool follow_default_;
+    unsigned endpoint_rate() const
+    {
+        tt::ScopedLock l(be.lock);
+        return d_->rate ? d_->rate : 48000;
+    }
+public:
+    SpatialAudioClient(Device *d, bool follow_default) : d_(d), follow_default_(follow_default) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ISpatialAudioClient, &IID_ISpatialAudioClient2 });
+    }
+    HRESULT WINAPI GetStaticObjectPosition(UINT32 type, float *x, float *y, float *z) override
+    {
+        if (!x || !y || !z || !tt_mem_writable(x, sizeof(*x)) || !tt_mem_writable(y, sizeof(*y)) || !tt_mem_writable(z, sizeof(*z)))
+            return E_POINTER;
+        float px = 0, py = 0, pz = 0;
+        if (!spatial_static_pos(type, &px, &py, &pz)) return E_INVALIDARG;
+        *x = px; *y = py; *z = pz;
+        return S_OK;
+    }
+    HRESULT WINAPI GetNativeStaticObjectTypeMask(UINT32 *mask) override
+    {
+        if (!mask || !tt_mem_writable(mask, sizeof(*mask))) return E_POINTER;
+        DWORD spk = 0x3;
+        { tt::ScopedLock l(be.lock); spk = d_->mask; }
+        *mask = spatial_native_mask(spk);
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) override
+    {
+        if (!value || !tt_mem_writable(value, sizeof(*value))) return E_POINTER;
+        *value = SPATIAL_MAX_DYNAMIC_OBJECTS;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) override
+    {
+        if (!enumerator || !tt_mem_writable(enumerator, sizeof(*enumerator))) return E_POINTER;
+        *enumerator = new (std::nothrow) AudioFormatEnumerator(endpoint_rate());
+        return *enumerator ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *wf) override
+    {
+        if (!wf || !tt_mem_readable(wf, sizeof(WAVEFORMATEX))) return E_POINTER;
+        WAVEFORMATEX h = {};
+        memcpy(&h, wf, sizeof(h));
+        if (h.wFormatTag == 0xFFFE) {
+            if (h.cbSize < 22) return E_INVALIDARG;
+            if (!tt_mem_readable(wf, sizeof(WAVEFORMATEXTENSIBLE))) return E_POINTER;
+            WAVEFORMATEXTENSIBLE x = {};
+            memcpy(&x, wf, sizeof(x));
+            if (!(x.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        } else if (h.wFormatTag != 3 /* WAVE_FORMAT_IEEE_FLOAT */) {
+            return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        }
+        if (h.nChannels != 1 || h.wBitsPerSample != 32) return E_INVALIDARG;
+        if (h.nSamplesPerSec != endpoint_rate()) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxFrameCount(const WAVEFORMATEX *wf, UINT32 *count) override
+    {
+        if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+        HRESULT hr = IsAudioObjectFormatSupported(wf);
+        if (hr != S_OK) return hr;
+        *count = endpoint_rate() / 100;
+        return S_OK;
+    }
+    HRESULT WINAPI IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) override
+    {
+        const GUID *piid = tt_refiid_ptr(stream_uuid);
+        if (!piid) return E_POINTER;
+        if (info && !tt_mem_readable(info, sizeof(PROPVARIANT))) return E_POINTER;
+        if (*piid == IID_ISpatialAudioObjectRenderStream || *piid == IID_ISpatialAudioObjectRenderStreamBase)
+            return S_OK;
+        return SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE;
+    }
+    HRESULT WINAPI ActivateSpatialAudioStream(const PROPVARIANT *params, const GUID &riid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(riid);
+        if (!params || !piid || !tt_mem_readable(params, sizeof(PROPVARIANT))) return E_POINTER;
+        if (!(*piid == IID_ISpatialAudioObjectRenderStream || *piid == IID_ISpatialAudioObjectRenderStreamBase || *piid == IID_IUnknown))
+            return E_NOINTERFACE;
+        PROPVARIANT pv = {};
+        memcpy(&pv, params, sizeof(pv));
+        asm volatile("" : "+m"(pv));
+        constexpr ULONG sz1 = (ULONG)sizeof(SpatialAudioObjectRenderStreamActivationParams);
+        if (pv.vt != VT_BLOB || !pv.blob.pBlobData ||
+            (pv.blob.cbSize != sz1 && pv.blob.cbSize != sz1 + 4 && pv.blob.cbSize != sz1 + 8))
+            return E_INVALIDARG;
+        if (!tt_mem_readable(pv.blob.pBlobData, sz1)) return E_POINTER;
+        SpatialAudioObjectRenderStreamActivationParams ap = {};
+        memcpy(&ap, pv.blob.pBlobData, sz1);
+        asm volatile("" : "+m"(ap));
+        if (!ap.EventHandle) return E_INVALIDARG;
+        tt_object *ev_chk = tt_handle_get(ap.EventHandle, TT_OBJ_EVENT);
+        if (!ev_chk) return E_INVALIDARG;
+        tt_object_release(ev_chk);
+        if (!ap.ObjectFormat) return E_INVALIDARG;
+        HRESULT fhr = IsAudioObjectFormatSupported(ap.ObjectFormat);
+        if (fhr != S_OK) return fhr;
+        if ((ap.StaticObjectTypeMask & AudioObjectType_Dynamic) || (ap.StaticObjectTypeMask & ~AudioObjectType_AllStatic))
+            return E_INVALIDARG;
+        if (ap.MinDynamicObjectCount > ap.MaxDynamicObjectCount) return E_INVALIDARG;
+        if (ap.MaxDynamicObjectCount > SPATIAL_MAX_DYNAMIC_OBJECTS) return AUDCLNT_E_UNSUPPORTED_FORMAT;
+        if (ap.NotifyObject) {
+            if (!tt_mem_readable(ap.NotifyObject, sizeof(void *))) return E_POINTER;
+            void *vt = nullptr;
+            memcpy(&vt, ap.NotifyObject, sizeof(vt));
+            if (!vt || !tt_mem_readable(vt, sizeof(void *) * 4)) return E_POINTER;
+        }
+        auto *ac = new (std::nothrow) AudioClient(d_, follow_default_);
+        if (!ac) return E_OUTOFMEMORY;
+        WAVEFORMATEX *mix = nullptr;
+        HRESULT hr = ac->GetMixFormat(&mix);
+        unsigned out_ch = 2, rate = endpoint_rate();
+        DWORD out_mask = 0x3;
+        if (hr == S_OK && mix) {
+            out_ch = mix->nChannels;
+            rate = mix->nSamplesPerSec;
+            if (mix->wFormatTag == 0xFFFE && mix->cbSize >= 22)
+                out_mask = ((const WAVEFORMATEXTENSIBLE *)mix)->dwChannelMask;
+            hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, 0, 0, mix, nullptr);
+        }
+        if (mix) tt_CoTaskMemFree(mix);
+        if (hr == S_OK) hr = ac->SetEventHandle(ap.EventHandle);
+        if (hr != S_OK) { ac->Release(); return hr; }
+        auto *st = new (std::nothrow) SpatialStreamState();
+        if (!st) { ac->Release(); return E_OUTOFMEMORY; }
+        st->static_mask = ap.StaticObjectTypeMask;
+        st->max_dyn = ap.MaxDynamicObjectCount;
+        st->max_frames = rate / 100;
+        st->cur_frames = st->max_frames;
+        st->out_ch = out_ch;
+        st->out_mask = out_mask;
+        if (ap.NotifyObject) { tt::AppCall app; ap.NotifyObject->AddRef(); }
+        auto *stream = new (std::nothrow) SpatialAudioStream(ac, st, ap.NotifyObject);
+        if (!stream) {
+            if (ap.NotifyObject) { tt::AppCall app; ap.NotifyObject->Release(); }
+            st->release();
+            ac->Release();
+            return E_OUTOFMEMORY;
+        }
+        hr = stream->QueryInterface(*piid, out);
+        stream->Release();
+        return hr;
+    }
+    HRESULT WINAPI IsOffloadCapable(int, BOOL *capable) override
+    {
+        if (!capable || !tt_mem_writable(capable, sizeof(*capable))) return E_POINTER;
+        *capable = FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetMaxFrameCountForCategory(int, BOOL offload, const WAVEFORMATEX *wf, UINT32 *count) override
+    {
+        if (!wf || !count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
+        if (offload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+        return GetMaxFrameCount(wf, count);
+    }
+};
+
 class MMDevice final : public tt::Com<MMDevice, IMMDevice> {
     Device *d_;
     bool follow_default_;
@@ -3439,6 +4210,10 @@ public:
         const GUID &riid = *piid;
         tt::IUnknown *o = nullptr;
         if (riid == IID_IAudioClient || riid == IID_IAudioClient2 || riid == IID_IAudioClient3) o = new (std::nothrow) AudioClient(d_, follow_default_);
+        else if (riid == IID_ISpatialAudioClient || riid == IID_ISpatialAudioClient2) {
+            if (d_->flow != eRender) return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
+            o = new (std::nothrow) SpatialAudioClient(d_, follow_default_);
+        }
         else if (riid == IID_IAudioEndpointVolume || riid == IID_IAudioEndpointVolumeEx) o = new (std::nothrow) EndpointVolume(d_);
         else if (riid == IID_IAudioSessionManager || riid == IID_IAudioSessionManager2) o = new (std::nothrow) SessionManager(d_);
         else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(d_, nullptr);
@@ -3686,7 +4461,10 @@ public:
     }
     HRESULT WINAPI RegisterEndpointNotificationCallback(IMMNotificationClient *cb) override
     {
-        if (!cb) return E_POINTER;
+        if (!cb || !tt_mem_readable(cb, sizeof(void *))) return E_POINTER;
+        void *vt = nullptr;
+        memcpy(&vt, cb, sizeof(vt));
+        if (!vt || !tt_mem_readable(vt, sizeof(void *) * 8)) return E_POINTER;
         notify_start();
         /* Windows/MSDN: IMMDeviceEnumerator does NOT AddRef/Release IMMNotificationClient. */
         tt::ScopedLock lk(be.lock);

@@ -164,7 +164,7 @@ public:
             dev->Release();
         }
         __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
-        handler->ActivateCompleted(this);
+        { tt::AppCall app; handler->ActivateCompleted(this); }
     }
 };
 
@@ -286,6 +286,8 @@ constexpr const GUID &IID_IAudioSessionManager2_ = tt_wasapi::IID_IAudioSessionM
 constexpr const GUID &IID_IAudioEndpointVolume_ = tt_wasapi::IID_IAudioEndpointVolume;
 constexpr const GUID &IID_IAudioEndpointVolumeEx_ = tt_wasapi::IID_IAudioEndpointVolumeEx;
 constexpr const GUID &IID_IAudioMeterInformation_ = tt_wasapi::IID_IAudioMeterInformation;
+constexpr const GUID &IID_ISpatialAudioClient_ = tt_wasapi::IID_ISpatialAudioClient;
+constexpr const GUID &IID_ISpatialAudioClient2_ = tt_wasapi::IID_ISpatialAudioClient2;
 
 class AudioSesActivator final : public tt::Com<AudioSesActivator, IMMDeviceActivator_> {
 public:
@@ -317,6 +319,7 @@ public:
 bool audioses_clsid_ok(const GUID &g)
 {
     return g == IID_IAudioClient_ || g == IID_IAudioClient2_ || g == IID_IAudioClient3_ ||
+           g == IID_ISpatialAudioClient_ || g == IID_ISpatialAudioClient2_ ||
            g == IID_IAudioSessionManager_ || g == IID_IAudioSessionManager2_ ||
            g == IID_IAudioEndpointVolume_ || g == IID_IAudioEndpointVolumeEx_ || g == IID_IAudioMeterInformation_;
 }
@@ -351,7 +354,8 @@ enum : UINT {
     MMSYSERR_NOMEM_ = 7,
     MODM_GETNUMDEVS = 1, MODM_GETDEVCAPS = 2, MODM_OPEN = 3, MODM_CLOSE = 4, MODM_PREPARE = 5, MODM_UNPREPARE = 6, MODM_DATA = 7,
     MODM_LONGDATA = 8, MODM_RESET = 9, MODM_GETVOLUME = 10, MODM_SETVOLUME = 11,
-    MIDM_GETNUMDEVS = 53, MIDM_GETDEVCAPS = 54, MIDM_OPEN = 55,
+    MIDM_GETNUMDEVS = 53, MIDM_GETDEVCAPS = 54, MIDM_OPEN = 55, MIDM_CLOSE = 56, MIDM_PREPARE = 57, MIDM_UNPREPARE = 58,
+    MIDM_ADDBUFFER = 59, MIDM_START = 60, MIDM_STOP = 61, MIDM_RESET = 62,
     AUXDM_GETNUMDEVS = 3, AUXDM_GETDEVCAPS = 4, AUXDM_GETVOLUME = 5, AUXDM_SETVOLUME = 6,
     CALLBACK_TYPEMASK_ = 0x70000, CALLBACK_WINDOW_ = 0x10000, CALLBACK_THREAD_ = 0x20000, CALLBACK_FUNCTION_ = 0x30000,
     CALLBACK_EVENT_ = 0x50000,
@@ -372,8 +376,10 @@ void WINAPI drv_midi_cb(HANDLE, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PT
     DrvMidi *m = (DrvMidi *)inst;
     switch (m->flags & CALLBACK_TYPEMASK_) {
     case CALLBACK_FUNCTION_:
-        if (m->desc.callback)
+        if (m->desc.callback && tt_mem_readable((void *)m->desc.callback, 1)) {
+            tt::AppCall app;
             ((void (WINAPI *)(HANDLE, UINT, DWORD_PTR, DWORD_PTR, DWORD_PTR))m->desc.callback)(m->desc.hMidi, msg, m->desc.instance, p1, p2);
+        }
         break;
     case CALLBACK_WINDOW_:
         api<BOOL (WINAPI *)(HANDLE, UINT, UINT_PTR, LONG_PTR)>("user32", "PostMessageW")((HANDLE)m->desc.callback, msg, (UINT_PTR)m->desc.hMidi, (LONG_PTR)p1);
@@ -411,12 +417,44 @@ static WINAPI DWORD tt_auxMessage(UINT, UINT msg, DWORD_PTR, DWORD_PTR, DWORD_PT
     default: return MMSYSERR_NOTSUPPORTED_;
     }
 }
-static WINAPI DWORD tt_midMessage(UINT, UINT msg, DWORD_PTR, DWORD_PTR, DWORD_PTR)
+static WINAPI DWORD tt_midMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR p1, DWORD_PTR p2)
 {
     switch (msg) {
     case DRVM_INIT_: case DRVM_EXIT_: case DRVM_ENABLE_: case DRVM_DISABLE_: return MMSYSERR_NOERROR_;
-    case MIDM_GETNUMDEVS: return 0;   /* no MIDI inputs */
-    case MIDM_GETDEVCAPS: case MIDM_OPEN: return MMSYSERR_BADDEVICEID_;
+    case MIDM_GETNUMDEVS: return api<UINT (WINAPI *)(void)>("winmm", "midiInGetNumDevs")();
+    case MIDM_GETDEVCAPS:
+        if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiInGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        return api<UINT (WINAPI *)(UINT_PTR, void *, UINT)>("winmm", "midiInGetDevCapsW")(dev, (void *)p1, (UINT)p2);
+    case MIDM_OPEN: {
+        const MidiOpenDesc *d = (const MidiOpenDesc *)p1;
+        if (!user || !d || !tt_mem_writable((void *)user, sizeof(DWORD_PTR)) || !tt_mem_readable(d, sizeof(*d)))
+            return MMSYSERR_INVALPARAM_;
+        if (dev >= api<UINT (WINAPI *)(void)>("winmm", "midiInGetNumDevs")()) return MMSYSERR_BADDEVICEID_;
+        DrvMidi *m = new (std::nothrow) DrvMidi;
+        if (!m) return MMSYSERR_NOMEM_;
+        m->desc = *d;
+        m->flags = (DWORD)p2;
+        *(DWORD_PTR *)user = (DWORD_PTR)m;
+        DWORD r = api<UINT (WINAPI *)(HANDLE *, UINT, DWORD_PTR, DWORD_PTR, DWORD)>("winmm", "midiInOpen")(
+            &m->out, dev, (DWORD_PTR)drv_midi_cb, (DWORD_PTR)m, CALLBACK_FUNCTION_ | (DWORD)(p2 & ~(DWORD_PTR)CALLBACK_TYPEMASK_));
+        if (r) { *(DWORD_PTR *)user = 0; m->magic = 0; delete m; }
+        return r;
+    }
+    case MIDM_PREPARE: case MIDM_UNPREPARE: return MMSYSERR_NOTSUPPORTED_;
+    default: break;
+    }
+    DrvMidi *m = drv_midi(user);
+    if (!m) return msg >= MIDM_CLOSE && msg <= MIDM_RESET ? MMSYSERR_INVALHANDLE_ : MMSYSERR_NOTSUPPORTED_;
+    switch (msg) {
+    case MIDM_CLOSE: {
+        DWORD r = api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInClose")(m->out);
+        if (!r) { m->magic = 0; delete m; }
+        return r;
+    }
+    case MIDM_ADDBUFFER: return api<UINT (WINAPI *)(HANDLE, void *, UINT)>("winmm", "midiInAddBuffer")(m->out, (void *)p1, (UINT)p2);
+    case MIDM_START: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStart")(m->out);
+    case MIDM_STOP: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInStop")(m->out);
+    case MIDM_RESET: return api<UINT (WINAPI *)(HANDLE)>("winmm", "midiInReset")(m->out);
     default: return MMSYSERR_NOTSUPPORTED_;
     }
 }
@@ -592,7 +630,7 @@ public:
             for (EvBox *b : hs) b->unpin();
             return E_OUTOFMEMORY;
         }
-        for (EvBox *b : hs) { b->p->Invoke(nullptr, args); b->unpin(); }
+        for (EvBox *b : hs) { { tt::AppCall app; b->p->Invoke(nullptr, args); } b->unpin(); }
         args->Release();
         return S_OK;
     }

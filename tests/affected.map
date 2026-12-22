@@ -8432,3 +8432,10 @@ src/ntdll.cpp                  ^test_p3_drm_integrity_1440\b
 src/ntdll_thread.cpp           ^test_p3_drm_integrity_1440\b
 src/hbroker.cpp                ^test_p3_drm_integrity_1440\b
 tests/test_p3_drm_integrity_1440.c ^test_p3_drm_integrity_1440\b
+src/audio.cpp                  ^(test_p5d_pipewire_audio_1440|audio|mmdevapi|xaudio2|midi)\b
+src/audio_pw.cpp               ^(test_p5d_pipewire_audio_1440|audio|mmdevapi)\b
+src/mmdevapi.cpp               ^(test_p5d_pipewire_audio_1440|mmdevapi|audio)\b
+src/wasapi_com.h               ^(test_p5d_pipewire_audio_1440|audio|mmdevapi|midi)\b
+src/winmm_midi.cpp             ^(test_p5d_pipewire_audio_1440|midi|winmm)\b
+src/winmm_wave.cpp             ^(test_p5d_pipewire_audio_1440|winmm|midi)\b
+tests/test_p5d_pipewire_audio_1440.c ^test_p5d_pipewire_audio_1440\b

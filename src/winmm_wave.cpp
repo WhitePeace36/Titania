@@ -1419,169 +1419,13 @@ static WINAPI MMRESULT tt_waveInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR
 static WINAPI MMRESULT tt_waveInGetErrorTextW(MMRESULT e, WCHAR *b, UINT n) { return error_text(e, b, n); }
 static WINAPI MMRESULT tt_waveInGetErrorTextA(MMRESULT e, char *b, UINT n) { return error_text(e, b, n); }
 
-/* ================================================================== MIDI input & auxiliary audio */
+/* ================================================================== auxiliary audio (MIDI input lives in winmm_midi.cpp) */
 
 namespace {
-#pragma pack(push, 1)
-struct MIDIIN_HDR_ {
-    char *lpData;
-    DWORD dwBufferLength, dwBytesRecorded;
-    DWORD_PTR dwUser;
-    DWORD dwFlags;
-    MIDIIN_HDR_ *lpNext;
-    DWORD_PTR reserved;
-    DWORD dwOffset;
-    DWORD_PTR dwReserved[8];
-};
-#pragma pack(pop)
-constexpr UINT MIDIIN_HDR_MIN = offsetof(MIDIIN_HDR_, dwOffset);
-constexpr DWORD MIDIIN_MHDR_DONE = 1, MIDIIN_MHDR_PREPARED = 2, MIDIIN_MHDR_INQUEUE = 4;
-constexpr MMRESULT MIDIERR_UNPREPARED_ = 64, MIDIERR_STILLPLAYING_ = 65;
-
-struct MidiInDevice {
-    UINT dev_id = 0;
-    bool running = false;
-    std::vector<MIDIIN_HDR_ *> prepared;
-    std::vector<MIDIIN_HDR_ *> queued;
-};
-
-pthread_mutex_t g_midiin_lock = PTHREAD_MUTEX_INITIALIZER;
-std::unordered_map<HANDLE, std::unique_ptr<MidiInDevice>> g_midiin_devs;
-
-MidiInDevice *find_midiin_locked(HANDLE h)
-{
-    if (!h) return nullptr;
-    auto it = g_midiin_devs.find(h);
-    return it != g_midiin_devs.end() ? it->second.get() : nullptr;
-}
-
 pthread_mutex_t g_aux_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<DWORD> g_aux_volumes; /* empty on Vista+ WDM audio stack (auxGetNumDevs == 0) */
 } // namespace
 
-static WINAPI UINT tt_midiInGetNumDevs(void) { return 0; }
-static WINAPI MMRESULT tt_midiInGetDevCaps(UINT_PTR id, void *caps, UINT size)
-{
-    (void)id;
-    if (!size) return MMSYSERR_NOERROR;
-    if (!caps) return MMSYSERR_INVALPARAM;
-    return MMSYSERR_BADDEVICEID;
-}
-static WINAPI MMRESULT tt_midiInOpen(HANDLE *out, UINT id, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
-{
-    (void)id; (void)cb; (void)inst;
-    DWORD type = flags & CALLBACK_TYPEMASK;
-    if (flags & ~(CALLBACK_TYPEMASK | 0x20 /* MIDI_IO_STATUS */)) return MMSYSERR_INVALFLAG;
-    if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
-        return MMSYSERR_INVALFLAG;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
-    *out = nullptr;
-    return MMSYSERR_BADDEVICEID;
-}
-static WINAPI MMRESULT tt_midiInClose(HANDLE h)
-{
-    tt::ScopedLock lk(g_midiin_lock);
-    auto it = g_midiin_devs.find(h);
-    if (it == g_midiin_devs.end()) return MMSYSERR_INVALHANDLE;
-    if (!it->second->queued.empty()) return MIDIERR_STILLPLAYING_;
-    g_midiin_devs.erase(it);
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInReset(HANDLE h)
-{
-    std::vector<MIDIIN_HDR_ *> drained;
-    {
-        tt::ScopedLock lk(g_midiin_lock);
-        MidiInDevice *d = find_midiin_locked(h);
-        if (!d) return MMSYSERR_INVALHANDLE;
-        d->running = false;
-        drained.swap(d->queued);
-    }
-    for (MIDIIN_HDR_ *hdr : drained) {
-        if (hdr && tt_mem_writable(hdr, MIDIIN_HDR_MIN)) {
-            __atomic_store_n(&hdr->dwFlags, (hdr->dwFlags & ~MIDIIN_MHDR_INQUEUE) | MIDIIN_MHDR_DONE, __ATOMIC_RELEASE);
-        }
-    }
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInStart(HANDLE h)
-{
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
-    d->running = true;
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInStop(HANDLE h)
-{
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
-    d->running = false;
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInPrepareHeader(HANDLE h, void *hdr_p, UINT size)
-{
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
-    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
-    if (hdr->dwFlags & MIDIIN_MHDR_PREPARED) return MMSYSERR_NOERROR;
-    hdr->dwFlags = (hdr->dwFlags & ~(MIDIIN_MHDR_DONE | MIDIIN_MHDR_INQUEUE)) | MIDIIN_MHDR_PREPARED;
-    d->prepared.push_back(hdr);
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInUnprepareHeader(HANDLE h, void *hdr_p, UINT size)
-{
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
-    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
-    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MMSYSERR_NOERROR;
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
-    if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
-    hdr->dwFlags &= ~MIDIIN_MHDR_PREPARED;
-    d->prepared.erase(std::remove(d->prepared.begin(), d->prepared.end(), hdr), d->prepared.end());
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInAddBuffer(HANDLE h, void *hdr_p, UINT size)
-{
-    if (!hdr_p || size < MIDIIN_HDR_MIN || !tt_mem_writable(hdr_p, MIDIIN_HDR_MIN)) return MMSYSERR_INVALPARAM;
-    auto *hdr = (MIDIIN_HDR_ *)hdr_p;
-    if (!(hdr->dwFlags & MIDIIN_MHDR_PREPARED)) return MIDIERR_UNPREPARED_;
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_INVALHANDLE;
-    if (hdr->dwFlags & MIDIIN_MHDR_INQUEUE) return MIDIERR_STILLPLAYING_;
-    hdr->dwFlags = (hdr->dwFlags & ~MIDIIN_MHDR_DONE) | MIDIIN_MHDR_INQUEUE;
-    hdr->dwBytesRecorded = 0;
-    d->queued.push_back(hdr);
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInGetID(HANDLE h, UINT *id)
-{
-    if (!id) return MMSYSERR_INVALPARAM;
-    UINT dev_id = 0;
-    {
-        tt::ScopedLock lk(g_midiin_lock);
-        MidiInDevice *d = find_midiin_locked(h);
-        if (!d) return MMSYSERR_INVALHANDLE;
-        dev_id = d->dev_id;
-    }
-    if (!tt_mem_writable(id, sizeof(*id))) return MMSYSERR_INVALPARAM;
-    *id = dev_id;
-    return MMSYSERR_NOERROR;
-}
-static WINAPI MMRESULT tt_midiInMessage(HANDLE h, UINT m, DWORD_PTR a, DWORD_PTR b)
-{
-    (void)a; (void)b;
-    tt::ScopedLock lk(g_midiin_lock);
-    MidiInDevice *d = find_midiin_locked(h);
-    if (!d) return MMSYSERR_BADDEVICEID;
-    if (m == 0x3C3 /* MIDM_OPEN */ || m == 0x3C4 /* MIDM_CLOSE */) return MMSYSERR_NOTSUPPORTED;
-    return MMSYSERR_NOTSUPPORTED;
-}
 /* auxiliary audio devices: none on Vista+ WDM drivers, with full parameter & table validation */
 static WINAPI UINT tt_auxGetNumDevs(void)
 {
@@ -2547,11 +2391,7 @@ TT_EXPORTS("winmm", winmm_wave,
     TT_X(mixerGetNumDevs), TT_X(mixerGetDevCapsW), TT_X(mixerGetDevCapsA), TT_X(mixerOpen), TT_X(mixerClose), TT_X(mixerGetID),
     TT_X(mixerGetLineInfoW), TT_X(mixerGetLineInfoA), TT_X(mixerGetLineControlsW), TT_X(mixerGetLineControlsA),
     TT_X(mixerGetControlDetailsW), TT_X(mixerGetControlDetailsA), TT_X(mixerSetControlDetails), TT_X(mixerMessage),
-    TT_X(midiInGetNumDevs), { "midiInGetDevCapsW", (void *)tt_midiInGetDevCaps }, { "midiInGetDevCapsA", (void *)tt_midiInGetDevCaps },
-    TT_X(midiInOpen), TT_X(midiInClose), TT_X(midiInReset),
-    TT_X(midiInStart), TT_X(midiInStop),
-    TT_X(midiInPrepareHeader), TT_X(midiInUnprepareHeader), TT_X(midiInAddBuffer),
-    TT_X(midiInGetID), TT_X(midiInMessage), TT_X(auxGetNumDevs), { "auxGetDevCapsW", (void *)tt_auxGetDevCaps },
+    TT_X(auxGetNumDevs), { "auxGetDevCapsW", (void *)tt_auxGetDevCaps },
     { "auxGetDevCapsA", (void *)tt_auxGetDevCaps }, TT_X(auxGetVolume), TT_X(auxSetVolume), TT_X(auxOutMessage),
     { "midiOutGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiOutGetErrorTextA", (void *)tt_midiGetErrorTextA },
     { "midiInGetErrorTextW", (void *)tt_midiGetErrorTextW }, { "midiInGetErrorTextA", (void *)tt_midiGetErrorTextA })

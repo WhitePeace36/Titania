@@ -111,6 +111,14 @@ TT_GUID(IID_IAudioSessionEnumerator, 0xE2F5BB11, 0x0570, 0x40CA, 0xAC, 0xDD, 0x3
 TT_GUID(IID_IAudioEndpointVolume, 0x5CDF2C82, 0x841E, 0x4546, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A);
 TT_GUID(IID_IAudioEndpointVolumeEx, 0x66E11784, 0xF695, 0x4F28, 0xA5, 0x05, 0xA7, 0x08, 0x00, 0x81, 0xA7, 0x8F);
 TT_GUID(IID_IAudioMeterInformation, 0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00, 0xD0, 0x08, 0xE7, 0x3E, 0x00, 0x64);
+TT_GUID(IID_IAudioFormatEnumerator, 0xDCDAA858, 0x895A, 0x4A22, 0xA5, 0xEB, 0x67, 0xBD, 0xA5, 0x06, 0x09, 0x6D);
+TT_GUID(IID_ISpatialAudioClient, 0xBBF8E066, 0xAAAA, 0x49BE, 0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F);
+TT_GUID(IID_ISpatialAudioClient2, 0xCAABE452, 0xA66A, 0x4BEE, 0xA9, 0x3E, 0xE3, 0x20, 0x46, 0x3F, 0x6A, 0x53);
+TT_GUID(IID_ISpatialAudioObjectBase, 0xCCE0B8F2, 0x8D4D, 0x4EFB, 0xA8, 0xCF, 0x3D, 0x6E, 0xCF, 0x1C, 0x30, 0xE0);
+TT_GUID(IID_ISpatialAudioObject, 0xDDE28967, 0x521B, 0x46E5, 0x8F, 0x00, 0xBD, 0x6F, 0x2B, 0xC8, 0xAB, 0x1D);
+TT_GUID(IID_ISpatialAudioObjectRenderStreamNotify, 0xDDDF83E6, 0x68D7, 0x4C70, 0x88, 0x3F, 0xA1, 0x83, 0x6A, 0xFB, 0x4A, 0x50);
+TT_GUID(IID_ISpatialAudioObjectRenderStreamBase, 0xFEAAF403, 0xC1D8, 0x450D, 0xAA, 0x05, 0xE0, 0xCC, 0xEE, 0x75, 0x02, 0xA8);
+TT_GUID(IID_ISpatialAudioObjectRenderStream, 0xBAB5F473, 0xB423, 0x477B, 0x85, 0xF5, 0xB5, 0xA3, 0x32, 0xA0, 0x41, 0x53);
 
 TT_GUID(KSDATAFORMAT_SUBTYPE_PCM, 0x00000001, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
 TT_GUID(KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, 0x00000003, 0x0000, 0x0010, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71);
@@ -157,6 +165,42 @@ inline constexpr HRESULT AUDCLNT_E_BUFFER_SIZE_ERROR = (HRESULT)0x88890016;
 inline constexpr HRESULT AUDCLNT_E_INVALID_DEVICE_PERIOD = (HRESULT)0x88890020;
 inline constexpr HRESULT AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE = (HRESULT)0x88890022;
 inline constexpr HRESULT AUDCLNT_S_BUFFER_EMPTY = (HRESULT)0x08890001;
+inline constexpr HRESULT SPTLAUDCLNT_E_DESTROYED = (HRESULT)0x88890100;
+inline constexpr HRESULT SPTLAUDCLNT_E_OUT_OF_ORDER = (HRESULT)0x88890101;
+inline constexpr HRESULT SPTLAUDCLNT_E_RESOURCES_INVALIDATED = (HRESULT)0x88890102;
+inline constexpr HRESULT SPTLAUDCLNT_E_NO_MORE_OBJECTS = (HRESULT)0x88890103;
+inline constexpr HRESULT SPTLAUDCLNT_E_PROPERTY_NOT_SUPPORTED = (HRESULT)0x88890104;
+inline constexpr HRESULT SPTLAUDCLNT_E_ERRORS_IN_OBJECT_CALLS = (HRESULT)0x88890105;
+inline constexpr HRESULT SPTLAUDCLNT_E_METADATA_FORMAT_NOT_SUPPORTED = (HRESULT)0x88890106;
+inline constexpr HRESULT SPTLAUDCLNT_E_STREAM_NOT_AVAILABLE = (HRESULT)0x88890107;
+inline constexpr HRESULT SPTLAUDCLNT_E_INVALID_LICENSE = (HRESULT)0x88890108;
+inline constexpr HRESULT SPTLAUDCLNT_E_STREAM_NOT_STOPPED = (HRESULT)0x8889010A;
+inline constexpr HRESULT SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE = (HRESULT)0x8889010B;
+inline constexpr HRESULT SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE = (HRESULT)0x8889010C;
+inline constexpr HRESULT SPTLAUDCLNT_E_INTERNAL = (HRESULT)0x8889010D;
+
+enum AudioObjectType : UINT32 {
+    AudioObjectType_None             = 0x00000000,
+    AudioObjectType_Dynamic          = 0x00000001,
+    AudioObjectType_FrontLeft        = 0x00000002,
+    AudioObjectType_FrontRight       = 0x00000004,
+    AudioObjectType_FrontCenter      = 0x00000008,
+    AudioObjectType_LowFrequency     = 0x00000010,
+    AudioObjectType_SideLeft         = 0x00000020,
+    AudioObjectType_SideRight        = 0x00000040,
+    AudioObjectType_BackLeft         = 0x00000080,
+    AudioObjectType_BackRight        = 0x00000100,
+    AudioObjectType_TopFrontLeft     = 0x00000200,
+    AudioObjectType_TopFrontRight    = 0x00000400,
+    AudioObjectType_TopBackLeft      = 0x00000800,
+    AudioObjectType_TopBackRight     = 0x00001000,
+    AudioObjectType_BottomFrontLeft  = 0x00002000,
+    AudioObjectType_BottomFrontRight = 0x00004000,
+    AudioObjectType_BottomBackLeft   = 0x00008000,
+    AudioObjectType_BottomBackRight  = 0x00010000,
+    AudioObjectType_BackCenter       = 0x00020000,
+    AudioObjectType_AllStatic        = 0x0003FFFE,
+};
 
 enum { eRender = 0, eCapture = 1, eAll = 2 };
 enum { eConsole = 0, eMultimedia = 1, eCommunications = 2 };
@@ -405,6 +449,71 @@ struct IAudioMeterInformation : tt::IUnknown {
     virtual HRESULT WINAPI QueryHardwareSupport(DWORD *mask) = 0;
 };
 
+struct ISpatialAudioObjectRenderStreamBase;
+struct ISpatialAudioObjectRenderStreamNotify : tt::IUnknown {
+    virtual HRESULT WINAPI OnAvailableDynamicObjectCountChange(ISpatialAudioObjectRenderStreamBase *stream, int64_t deadline, UINT32 object_count) = 0;
+};
+
+struct SpatialAudioObjectRenderStreamActivationParams {
+    const WAVEFORMATEX *ObjectFormat;
+    UINT32 StaticObjectTypeMask;
+    UINT32 MinDynamicObjectCount;
+    UINT32 MaxDynamicObjectCount;
+    int Category;
+    HANDLE EventHandle;
+    ISpatialAudioObjectRenderStreamNotify *NotifyObject;
+};
+static_assert(sizeof(SpatialAudioObjectRenderStreamActivationParams) == (TT_64 ? 40 : 28));
+static_assert(offsetof(SpatialAudioObjectRenderStreamActivationParams, EventHandle) == (TT_64 ? 24 : 20));
+static_assert(offsetof(SpatialAudioObjectRenderStreamActivationParams, NotifyObject) == (TT_64 ? 32 : 24));
+
+struct IAudioFormatEnumerator : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(UINT32 *count) = 0;
+    virtual HRESULT WINAPI GetFormat(UINT32 index, WAVEFORMATEX **format) = 0;
+};
+
+struct ISpatialAudioClient : tt::IUnknown {
+    virtual HRESULT WINAPI GetStaticObjectPosition(UINT32 type, float *x, float *y, float *z) = 0;
+    virtual HRESULT WINAPI GetNativeStaticObjectTypeMask(UINT32 *mask) = 0;
+    virtual HRESULT WINAPI GetMaxDynamicObjectCount(UINT32 *value) = 0;
+    virtual HRESULT WINAPI GetSupportedAudioObjectFormatEnumerator(IAudioFormatEnumerator **enumerator) = 0;
+    virtual HRESULT WINAPI GetMaxFrameCount(const WAVEFORMATEX *format, UINT32 *count) = 0;
+    virtual HRESULT WINAPI IsAudioObjectFormatSupported(const WAVEFORMATEX *format) = 0;
+    virtual HRESULT WINAPI IsSpatialAudioStreamAvailable(const GUID &stream_uuid, const PROPVARIANT *info) = 0;
+    virtual HRESULT WINAPI ActivateSpatialAudioStream(const PROPVARIANT *params, const GUID &riid, void **stream) = 0;
+};
+
+struct ISpatialAudioClient2 : ISpatialAudioClient {
+    virtual HRESULT WINAPI IsOffloadCapable(int category, BOOL *is_offload_capable) = 0;
+    virtual HRESULT WINAPI GetMaxFrameCountForCategory(int category, BOOL offload_enabled, const WAVEFORMATEX *format, UINT32 *frame_count) = 0;
+};
+
+struct ISpatialAudioObjectBase : tt::IUnknown {
+    virtual HRESULT WINAPI GetBuffer(BYTE **buffer, UINT32 *bytes) = 0;
+    virtual HRESULT WINAPI SetEndOfStream(UINT32 frames) = 0;
+    virtual HRESULT WINAPI IsActive(BOOL *active) = 0;
+    virtual HRESULT WINAPI GetAudioObjectType(UINT32 *type) = 0;
+};
+
+struct ISpatialAudioObject : ISpatialAudioObjectBase {
+    virtual HRESULT WINAPI SetPosition(float x, float y, float z) = 0;
+    virtual HRESULT WINAPI SetVolume(float vol) = 0;
+};
+
+struct ISpatialAudioObjectRenderStreamBase : tt::IUnknown {
+    virtual HRESULT WINAPI GetAvailableDynamicObjectCount(UINT32 *count) = 0;
+    virtual HRESULT WINAPI GetService(const GUID &riid, void **service) = 0;
+    virtual HRESULT WINAPI Start() = 0;
+    virtual HRESULT WINAPI Stop() = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI BeginUpdatingAudioObjects(UINT32 *count, UINT32 *frames) = 0;
+    virtual HRESULT WINAPI EndUpdatingAudioObjects() = 0;
+};
+
+struct ISpatialAudioObjectRenderStream : ISpatialAudioObjectRenderStreamBase {
+    virtual HRESULT WINAPI ActivateSpatialAudioObject(UINT32 type, ISpatialAudioObject **object) = 0;
+};
+
 /* ------------------------------------------------------------------ COM ABI layout assertions */
 
 template <class I>
@@ -441,6 +550,14 @@ static_assert(is_valid_com_interface_v<IAudioEndpointVolumeCallback>);
 static_assert(is_valid_com_interface_v<IAudioEndpointVolume>);
 static_assert(is_valid_com_interface_v<IAudioEndpointVolumeEx> && std::is_base_of_v<IAudioEndpointVolume, IAudioEndpointVolumeEx>);
 static_assert(is_valid_com_interface_v<IAudioMeterInformation>);
+static_assert(is_valid_com_interface_v<IAudioFormatEnumerator>);
+static_assert(is_valid_com_interface_v<ISpatialAudioClient>);
+static_assert(is_valid_com_interface_v<ISpatialAudioClient2> && std::is_base_of_v<ISpatialAudioClient, ISpatialAudioClient2>);
+static_assert(is_valid_com_interface_v<ISpatialAudioObjectBase>);
+static_assert(is_valid_com_interface_v<ISpatialAudioObject> && std::is_base_of_v<ISpatialAudioObjectBase, ISpatialAudioObject>);
+static_assert(is_valid_com_interface_v<ISpatialAudioObjectRenderStreamNotify>);
+static_assert(is_valid_com_interface_v<ISpatialAudioObjectRenderStreamBase>);
+static_assert(is_valid_com_interface_v<ISpatialAudioObjectRenderStream> && std::is_base_of_v<ISpatialAudioObjectRenderStreamBase, ISpatialAudioObjectRenderStream>);
 
 /* ------------------------------------------------------------------ Win10 device interface path resolution */
 
