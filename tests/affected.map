@@ -8695,3 +8695,13 @@ src/seh.cpp                    ^test_opt_vm_alloc_prot_1440\b
 src/seh32.cpp                  ^test_opt_vm_alloc_prot_1440\b
 src/seh_diag.h                 ^test_opt_vm_alloc_prot_1440\b
 tests/test_opt_vm_alloc_prot_1440.c ^test_opt_vm_alloc_prot_1440\b
+src/file_map.cpp               ^test_perf_storm_assets_text_1440\b
+src/file_path.cpp              ^test_perf_storm_assets_text_1440\b
+src/dstorage.cpp               ^test_perf_storm_assets_text_1440\b
+src/util/gdeflate.h            ^test_perf_storm_assets_text_1440\b
+src/gdi_text.cpp               ^test_perf_storm_assets_text_1440\b
+src/dwrite*                    ^test_perf_storm_assets_text_1440\b
+src/gdiplus.cpp                ^test_perf_storm_assets_text_1440\b
+src/gdiplus_draw.cpp           ^test_perf_storm_assets_text_1440\b
+src/gdiplus_text.cpp           ^test_perf_storm_assets_text_1440\b
+tests/test_perf_storm_assets_text_1440.c ^test_perf_storm_assets_text_1440\b
