@@ -1632,17 +1632,19 @@ static bool kmt_reg_lookup_file(const char *leaf, pid_t *out_pid, uint64_t *out_
     if (dirfd < 0) return false;
     kmt_reg_entry ex = {};
     if (!kmt_reg_read_at(dirfd, leaf, &ex)) { close(dirfd); return false; }
+    bool stale = false;
     if (!tt_proc_alive((pid_t)ex.pid, ex.start)) {
         KmtRegDirLock lk(dirfd);
         kmt_reg_entry ex2 = {};
         if (!kmt_reg_read_at(dirfd, leaf, &ex2) || !tt_proc_alive((pid_t)ex2.pid, ex2.start)) {
             unlinkat(dirfd, leaf, 0);
-            close(dirfd);
-            return false;
+            stale = true;
+        } else {
+            ex = ex2;
         }
-        ex = ex2;
     }
     close(dirfd);
+    if (stale) return false;
     if (ex.pid == kmt_my_pid() && ex.start == kmt_my_start()) return false;
     *out_pid = (pid_t)ex.pid;
     *out_start = ex.start;

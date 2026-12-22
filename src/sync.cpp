@@ -3047,7 +3047,7 @@ void tt_thread_finished(tt_thread *t)
     tt_apc_drain_free(t);
     tt_object *o = t->handle_obj;
     if (!o) {
-        __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->finished, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&t->susp_count, __ATOMIC_SEQ_CST) > 0) tt_futex_wake(&t->susp_ack, INT32_MAX);
         tt_token_thread_exit(t);
         tt_timer_rundown(t);

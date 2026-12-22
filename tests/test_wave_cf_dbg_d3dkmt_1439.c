@@ -382,6 +382,7 @@ static void test_debugger_frozen_create_remote_thread(void)
 /* ---- Part 3: SuspendThread + named Job OFD lock & D3DKMT KmtRegDirLock flock ---- */
 
 static char g_job_name[96];
+static char g_job_name_miss[96];
 static volatile LONG g_job_stop = 0;
 static volatile LONG g_job_iters = 0;
 
@@ -389,10 +390,13 @@ static DWORD WINAPI job_ofd_worker_proc(LPVOID arg)
 {
     (void)arg;
     while (!InterlockedCompareExchange(&g_job_stop, 0, 0)) {
-        HANDLE h = OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, g_job_name);
-        if (h) CloseHandle(h);
-        HANDLE h2 = CreateJobObjectA(NULL, g_job_name);
-        if (h2) CloseHandle(h2);
+        /* g_job_name_miss has a .job file on disk but is never open in tt_named,
+         * so OpenJobObjectA always enters job_shm_open() -> job_ofd_lk(F_OFD_SETLKW). */
+        HANDLE hm = OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, g_job_name_miss);
+        if (hm) CloseHandle(hm);
+        /* Create+Close cycle on g_job_name hits job_shm_open() create + F_OFD_SETLKW. */
+        HANDLE hc = CreateJobObjectA(NULL, g_job_name);
+        if (hc) CloseHandle(hc);
         InterlockedIncrement(&g_job_iters);
     }
     return 0;
@@ -406,12 +410,38 @@ typedef struct {
     UINT PrivateRuntimeDataSize;
     UINT Flags;
 } CF_KMT_CREATEKM2;
+typedef struct {
+    UINT hSharedHandle;
+    UINT hKeyedMutex;
+    void *pPrivateRuntimeData;
+    UINT PrivateRuntimeDataSize;
+} CF_KMT_OPENKM2;
 typedef struct { UINT hKeyedMutex; } CF_KMT_DESTROYKM;
 typedef LONG (WINAPI *PFN_D3DKMTCreateKeyedMutex2)(CF_KMT_CREATEKM2 *);
+typedef LONG (WINAPI *PFN_D3DKMTOpenKeyedMutex2)(CF_KMT_OPENKM2 *);
 typedef LONG (WINAPI *PFN_D3DKMTDestroyKeyedMutex)(CF_KMT_DESTROYKM *);
 
 static PFN_D3DKMTCreateKeyedMutex2 g_pCreateKm2 = NULL;
+static PFN_D3DKMTOpenKeyedMutex2 g_pOpenKm2 = NULL;
 static PFN_D3DKMTDestroyKeyedMutex g_pDestroyKm = NULL;
+
+static int run_kmt_stale_child(void)
+{
+    HMODULE gdi = LoadLibraryA("gdi32.dll");
+    if (!gdi) return 2;
+    PFN_D3DKMTCreateKeyedMutex2 pCreate = (PFN_D3DKMTCreateKeyedMutex2)GetProcAddress(gdi, "D3DKMTCreateKeyedMutex2");
+    if (!pCreate) return 3;
+    CF_KMT_CREATEKM2 c;
+    memset(&c, 0, sizeof(c));
+    if (pCreate(&c) != 0 || !c.hSharedHandle) return 4;
+    char msg[32];
+    int n = snprintf(msg, sizeof(msg), "%x\n", c.hSharedHandle);
+    DWORD written = 0;
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), msg, (DWORD)n, &written, NULL);
+    /* Hard-exit without destroying the keyed mutex so g-<handle> stays on disk as a stale entry. */
+    TerminateProcess(GetCurrentProcess(), 0);
+    return 0;
+}
 static volatile LONG g_kmt_stop = 0;
 static volatile LONG g_kmt_iters = 0;
 
@@ -433,12 +463,19 @@ static DWORD WINAPI kmt_flock_worker_proc(LPVOID arg)
 
 static void test_suspend_job_ofd_and_kmt_flock(void)
 {
-    /* 3a: spawn.cpp job_shm_open F_OFD_SETLKW suspend-safety */
+    /* 3a: spawn.cpp job_shm_open F_OFD_SETLKW suspend-safety.
+     * Create and immediately close both seed jobs so their .job files exist on disk
+     * while neither stays pinned in tt_named (forcing every Open/Create into job_shm_open). */
     snprintf(g_job_name, sizeof(g_job_name), "Local\\tt_wave_cf_job_%lu_%lu",
              (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
-    HANDLE anchor = CreateJobObjectA(NULL, g_job_name);
-    CHECK(anchor != NULL, "anchor CreateJobObjectA failed: %lu", GetLastError());
-    if (anchor) {
+    snprintf(g_job_name_miss, sizeof(g_job_name_miss), "Local\\tt_wave_cf_jobm_%lu_%lu",
+             (unsigned long)GetCurrentProcessId(), (unsigned long)GetTickCount());
+    HANDLE seed1 = CreateJobObjectA(NULL, g_job_name);
+    HANDLE seed2 = CreateJobObjectA(NULL, g_job_name_miss);
+    CHECK(seed1 != NULL && seed2 != NULL, "seed CreateJobObjectA failed: %lu", GetLastError());
+    if (seed1) CloseHandle(seed1);
+    if (seed2) CloseHandle(seed2);
+    if (seed1 && seed2) {
         InterlockedExchange(&g_job_stop, 0);
         InterlockedExchange(&g_job_iters, 0);
         HANDLE w[2];
@@ -450,16 +487,20 @@ static void test_suspend_job_ofd_and_kmt_flock(void)
             HANDLE t = w[i & 1];
             if (!t) continue;
             if (SuspendThread(t) == (DWORD)-1) continue;
-            /* While worker is suspended, OpenJobObjectA must NOT deadlock on .job F_WRLCK. */
-            HANDLE h = OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, g_job_name);
-            if (h) { job_ok++; CloseHandle(h); }
+            /* While worker is suspended, both miss-Open (guaranteed job_shm_open F_OFD_SETLKW)
+             * and Create must complete without deadlocking on .job F_WRLCK. */
+            HANDLE hm = OpenJobObjectA(JOB_OBJECT_QUERY, FALSE, g_job_name_miss);
+            DWORD em = GetLastError();
+            HANDLE hc = CreateJobObjectA(NULL, g_job_name);
+            if (!hm && em == ERROR_FILE_NOT_FOUND && hc) job_ok++;
+            if (hm) CloseHandle(hm);
+            if (hc) CloseHandle(hc);
             ResumeThread(t);
         }
         InterlockedExchange(&g_job_stop, 1);
         DWORD wr = WaitForMultipleObjects(2, w, TRUE, 10000);
         CHECK(wr < WAIT_OBJECT_0 + 2, "job workers join failed: %lu", wr);
         for (int i = 0; i < 2; i++) if (w[i]) CloseHandle(w[i]);
-        CloseHandle(anchor);
         CHECK(job_ok == 40, "job OFD suspend probes: ok=%d/40 iters=%ld", job_ok, (long)g_job_iters);
     }
 
@@ -467,9 +508,12 @@ static void test_suspend_job_ofd_and_kmt_flock(void)
     HMODULE gdi = LoadLibraryA("gdi32.dll");
     if (gdi) {
         g_pCreateKm2 = (PFN_D3DKMTCreateKeyedMutex2)GetProcAddress(gdi, "D3DKMTCreateKeyedMutex2");
+        g_pOpenKm2 = (PFN_D3DKMTOpenKeyedMutex2)GetProcAddress(gdi, "D3DKMTOpenKeyedMutex2");
         g_pDestroyKm = (PFN_D3DKMTDestroyKeyedMutex)GetProcAddress(gdi, "D3DKMTDestroyKeyedMutex");
     }
-    if (g_pCreateKm2 && g_pDestroyKm) {
+    CHECK(g_pCreateKm2 != NULL && g_pOpenKm2 != NULL && g_pDestroyKm != NULL,
+          "gdi32 D3DKMTCreateKeyedMutex2/OpenKeyedMutex2/DestroyKeyedMutex missing");
+    if (g_pCreateKm2 && g_pOpenKm2 && g_pDestroyKm) {
         InterlockedExchange(&g_kmt_stop, 0);
         InterlockedExchange(&g_kmt_iters, 0);
         HANDLE w[2];
@@ -497,6 +541,52 @@ static void test_suspend_job_ofd_and_kmt_flock(void)
         CHECK(wr < WAIT_OBJECT_0 + 2, "kmt workers join failed: %lu", wr);
         for (int i = 0; i < 2; i++) if (w[i]) CloseHandle(w[i]);
         CHECK(kmt_ok == 40, "kmt flock suspend probes: ok=%d/40 iters=%ld", kmt_ok, (long)g_kmt_iters);
+
+        /* 3c: kmt_reg_lookup_file() stale-entry unlink must unlock KmtRegDirLock before close(dirfd). */
+        SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+        HANDLE rd = NULL, wrp = NULL;
+        CHECK(CreatePipe(&rd, &wrp, &sa, 0), "stale-kmt CreatePipe failed");
+        if (rd && wrp) {
+            SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+            char exe[MAX_PATH], cmd[MAX_PATH + 32];
+            GetModuleFileNameA(NULL, exe, MAX_PATH);
+            snprintf(cmd, sizeof(cmd), "\"%s\" --kmt-stale", exe);
+            STARTUPINFOA si;
+            memset(&si, 0, sizeof(si));
+            si.cb = sizeof(si);
+            si.dwFlags = STARTF_USESTDHANDLES;
+            si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+            si.hStdOutput = wrp;
+            si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+            PROCESS_INFORMATION pi;
+            memset(&pi, 0, sizeof(pi));
+            BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+            CloseHandle(wrp);
+            CHECK(ok, "stale-kmt CreateProcessA failed: %lu", GetLastError());
+            UINT stale_h = 0;
+            if (ok) {
+                char buf[32];
+                DWORD got = 0;
+                if (ReadFile(rd, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
+                    buf[got] = '\0';
+                    stale_h = (UINT)strtoul(buf, NULL, 16);
+                }
+                WaitForSingleObject(pi.hProcess, 5000);
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            CloseHandle(rd);
+            CHECK(stale_h != 0, "stale-kmt child did not report handle");
+            if (stale_h) {
+                CF_KMT_OPENKM2 om;
+                memset(&om, 0, sizeof(om));
+                om.hSharedHandle = stale_h;
+                LONG st1 = g_pOpenKm2(&om);
+                CHECK(st1 != 0, "stale-kmt open unexpectedly succeeded: %#lx", (unsigned long)st1);
+                LONG st2 = g_pOpenKm2(&om);
+                CHECK(st2 != 0, "stale-kmt second open unexpectedly succeeded: %#lx", (unsigned long)st2);
+            }
+        }
     }
 }
 
@@ -504,6 +594,8 @@ int main(int argc, char **argv)
 {
     if (argc >= 3 && strcmp(argv[1], "--debuggee") == 0)
         return run_debuggee(argv[2]);
+    if (argc >= 2 && strcmp(argv[1], "--kmt-stale") == 0)
+        return run_kmt_stale_child();
 
     test_suspend_rwlock_contention();
     test_debugger_frozen_create_remote_thread();
