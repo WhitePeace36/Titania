@@ -13,13 +13,15 @@
 
 extern bool tt_drive_root_path(const char *u);
 /* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
- * "file::$DATA"). Returns 0 on success (with *out_unix malloc'd, *is_ads set for named streams, and optional
- * *out_base_unix malloc'd for the main file), or ERROR_INVALID_NAME (123) on invalid chars/stream syntax. */
-DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads)
+ * "file::$DATA"). Returns 0 on success (with *out_unix set — sbo_buf if it fits, else malloc'd — *is_ads set for
+ * named streams, and optional *out_base_unix malloc'd for the main file), or ERROR_INVALID_NAME (123). */
+DWORD tt_ads_resolve_unix_ex(const char *wpath, char *sbo_buf, size_t sbo_cap, char **out_unix, char **out_base_unix,
+                             bool *is_ads, struct stat *out_st, int *out_state)
 {
     if (out_unix) *out_unix = nullptr;
     if (out_base_unix) *out_base_unix = nullptr;
     if (is_ads) *is_ads = false;
+    if (out_state) *out_state = 0;
     if (!wpath || !*wpath) return ERROR_PATH_NOT_FOUND;
     {
         bool all_space = true;
@@ -134,7 +136,7 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     const char *c1 = strchr(tail, ':');
     if (!c1 || (is_z_drive && c1 == tail + 1 && isalpha((unsigned char)tail[0]) && !c1[1])) {
         if (out_unix) {
-            *out_unix = tt_win_to_unix(wpath);
+            *out_unix = tt_win_to_unix_ex(wpath, sbo_buf, sbo_cap, out_st, out_state);
             if (!*out_unix) return is_unc ? 53 /* ERROR_BAD_NETPATH */ : ERROR_PATH_NOT_FOUND;
         }
         return 0;
@@ -213,6 +215,10 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     if (is_ads) *is_ads = true;
     return 0;
 }
+DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads)
+{
+    return tt_ads_resolve_unix_ex(wpath, nullptr, 0, out_unix, out_base_unix, is_ads, nullptr, nullptr);
+}
 
 /* a "not found" for a name no Windows file can have ("cc:\foo": a ':' or wildcard in a folder name) is
  * ERROR_INVALID_NAME, as GetFileAttributes says (bug: ninja's stat cache took "cc:\*" for a missing folder). Only on
@@ -250,7 +256,10 @@ static void ads_unlink_children(const char *base_unix)
     closedir(d);
     for (const auto &v : victims) {
         struct stat vst;
-        if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) && tt_ads_sidecar_ours(v.c_str())) unlink(v.c_str());
+        if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode) && tt_ads_sidecar_ours(v.c_str()) && !unlink(v.c_str())) {
+            extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+            tt_ci_cache_invalidate_dir(v.c_str());
+        }
     }
 }
 
@@ -535,14 +544,36 @@ static DWORD u8_GetFileAttributes(LPCSTR p)
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_FILE_ATTRIBUTES; }
     }
+    char u_sbo[PATH_MAX];
     char *u = nullptr;
-    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
-    if (DWORD terr = check_trailing_dir(p, u, true)) { free(u); tt_set_last_error(terr); return INVALID_FILE_ATTRIBUTES; }
-    struct stat st; DWORD rp;
-    if (stat_win(u, &st, &rp) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
-    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
+    struct stat st;
+    int res_state = 0;
+    if (DWORD err = tt_ads_resolve_unix_ex(p, u_sbo, sizeof u_sbo, &u, nullptr, nullptr, &st, &res_state)) {
+        tt_set_last_error(err);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    auto free_u = [&]() { if (u != u_sbo) free(u); };
+    bool trailing = has_trailing_sep(p);
+    if (res_state == -1 && !trailing) {
+        free_u();
+        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    if (trailing) {
+        if (DWORD terr = check_trailing_dir(p, u, true)) { free_u(); tt_set_last_error(terr); return INVALID_FILE_ATTRIBUTES; }
+    }
+    DWORD rp = 0;
+    if (res_state == 1 && !S_ISLNK(st.st_mode)) {
+        extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
+        if (tt_reparse_custom_get(st.st_dev, st.st_ino, nullptr)) rp = 0x400u;
+    } else if (stat_win(u, &st, &rp) != 0) {
+        tt_set_last_error(tt_path_error(u, errno));
+        free_u();
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return INVALID_FILE_ATTRIBUTES; }   /* STATUS_DELETE_PENDING */
     DWORD a = attrs_from_stat(&st, u) | rp;
-    free(u);
+    free_u();
     return a;
 }
 DWORD tt_file_get_attrs_w(const WCHAR *p)
@@ -626,14 +657,21 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     }
     if (!strcmp(p, "\\\\?\\") || !strcmp(p, "\\??\\")) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+    char u_sbo[PATH_MAX];
     char *u = nullptr;
-    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
-    if (DWORD terr = check_trailing_dir(p, u, true)) { free(u); tt_set_last_error(terr); return FALSE; }
+    int res_state = 0;
+    if (DWORD err = tt_ads_resolve_unix_ex(p, u_sbo, sizeof u_sbo, &u, nullptr, nullptr, nullptr, &res_state)) { tt_set_last_error(err); return FALSE; }
+    auto free_u = [&]() { if (u != u_sbo) free(u); };
+    bool trailing = has_trailing_sep(p);
+    if (res_state == -1 && !trailing) { free_u(); tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (trailing) {
+        if (DWORD terr = check_trailing_dir(p, u, true)) { free_u(); tt_set_last_error(terr); return FALSE; }
+    }
     struct stat st; DWORD rp; struct timespec birth;
-    if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free(u); return FALSE; }
-    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free(u); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
-    if (!d || !tt_mem_writable(d, sizeof(*d))) { free(u); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free(u);
+    if (stat_win(u, &st, &rp, &birth) != 0) { TT_TRACE("GetFileAttributesEx(%s -> %s) failed: %s\n", p, u, strerror(errno)); tt_set_last_error(tt_path_error(u, errno)); free_u(); return FALSE; }
+    if (tt_share_path_delete_pending(st.st_dev, st.st_ino)) { free_u(); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* STATUS_DELETE_PENDING */
+    if (!d || !tt_mem_writable(d, sizeof(*d))) { free_u(); tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    d->dwFileAttributes = attrs_from_stat(&st, u) | rp; free_u();
     unix_to_ft(&birth, &d->ftCreationTime); unix_to_ft(&st.st_atim, &d->ftLastAccessTime); unix_to_ft(&st.st_mtim, &d->ftLastWriteTime);
     uint64_t sz = S_ISDIR(st.st_mode) ? 0 : (uint64_t)st.st_size;
     d->nFileSizeHigh = (DWORD)(sz >> 32); d->nFileSizeLow = (DWORD)sz;
@@ -2073,7 +2111,7 @@ DWORD tt_link_reparse(const char *path, const struct stat *ls, int kind, struct 
 static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
 {
     *rp = 0;
-    if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
+    if (birth ? tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth) : lstat(u, st)) return -1;
     if (!S_ISLNK(st->st_mode)) {
         extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
         if (tt_reparse_custom_get(st->st_dev, st->st_ino, nullptr)) *rp = 0x400u;

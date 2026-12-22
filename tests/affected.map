@@ -8674,3 +8674,8 @@ src/ntdll.cpp                  ^test_opt_sync_dup_ntq_1440\b
 src/debugapi.cpp               ^test_opt_sync_dup_ntq_1440\b
 src/util/clock_sync.h          ^test_opt_sync_dup_ntq_1440\b
 tests/test_opt_sync_dup_ntq_1440.c ^test_opt_sync_dup_ntq_1440\b
+src/process_env.cpp            ^test_fs_ci_cache_1440\b
+src/file_path.cpp              ^test_fs_ci_cache_1440\b
+src/file.cpp                   ^test_fs_ci_cache_1440\b
+src/share.cpp                  ^test_fs_ci_cache_1440\b
+tests/test_fs_ci_cache_1440.c  ^test_fs_ci_cache_1440\b

@@ -134,7 +134,11 @@ void tt_file_object_destroy(tt_object *o)
         bool check_reparse_del = !o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm &&
                                  (o->u.file.delete_on_close || o->u.file.posix_delete) &&
                                  o->u.file.fd >= 0 && !fstat(o->u.file.fd, &del_st);
-        std::string del_path = check_reparse_del && o->u.file.path ? o->u.file.path : "";
+        std::string del_path;
+        if (check_reparse_del) {
+            tt::Malloc<char> dp(tt_file_path_dup(o));
+            if (dp) del_path = dp.get();
+        }
         if (!o->u.file.pipe && !o->u.file.sock && !o->u.file.hid && !o->u.file.comm) tt_share_close(o);   /* delete on close; needs the fd */
         if (check_reparse_del) {
             struct stat chk{};
@@ -171,19 +175,71 @@ void tt_file_object_destroy(tt_object *o)
     }
 }
 
-/* NULL when out of memory: the fd is closed then as the object's destroy would (fd > 2), callers only report it */
-static std::string canonical_prefix_path(const char *up)
+/* Cached realpath(tt_prefix) so canonical_prefix_path avoids repeated realpath() walks. */
+static pthread_mutex_t prefix_real_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::string prefix_real_src, prefix_real_val, prefix_trimmed;
+static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
 {
-    if (!up || !tt_prefix || !*tt_prefix) return {};
-    char rp[PATH_MAX], pp[PATH_MAX];
-    if (!realpath(up, rp) || !realpath(tt_prefix, pp)) return {};
-    size_t pplen = strlen(pp);
-    while (pplen > 1 && pp[pplen - 1] == '/') pplen--;
-    if (strncmp(rp, pp, pplen) != 0 || (rp[pplen] != '/' && rp[pplen] != '\0')) return {};
-    std::string out(tt_prefix);
-    while (out.size() > 1 && out.back() == '/') out.pop_back();
-    out += (rp + pplen);
+    if (!tt_prefix || !*tt_prefix) return false;
+    tt::ScopedLock l(prefix_real_lock);
+    if (prefix_real_src != tt_prefix) {
+        char pp[PATH_MAX];
+        if (!realpath(tt_prefix, pp)) return false;
+        size_t pplen = strlen(pp);
+        while (pplen > 1 && pp[pplen - 1] == '/') pplen--;
+        prefix_real_src = tt_prefix;
+        prefix_real_val.assign(pp, pplen);
+        prefix_trimmed = tt_prefix;
+        while (prefix_trimmed.size() > 1 && prefix_trimmed.back() == '/') prefix_trimmed.pop_back();
+    }
+    if (prefix_real_val.empty()) return false;
+    pp_out = prefix_real_val;
+    trim_out = prefix_trimmed;
+    return true;
+}
+
+static std::string canonical_prefix_path_fd(int fd)
+{
+    if (fd < 0 || !tt_prefix || !*tt_prefix) return {};
+    char lnk[48], rp[PATH_MAX];
+    snprintf(lnk, sizeof lnk, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(lnk, rp, sizeof rp - 1);
+    if (n <= 0 || rp[0] != '/') return {};
+    rp[n] = '\0';
+    static constexpr char del[] = " (deleted)";
+    constexpr size_t dlen = sizeof del - 1;
+    struct stat st;
+    if ((size_t)n > dlen && !memcmp(rp + n - dlen, del, dlen) && !fstat(fd, &st) && st.st_nlink == 0) {
+        n -= (ssize_t)dlen;
+        rp[n] = '\0';
+    }
+    std::string pp, trim;
+    if (!get_prefix_real(pp, trim)) return {};
+    size_t pplen = pp.size();
+    if ((size_t)n < pplen || memcmp(rp, pp.data(), pplen) != 0 || (rp[pplen] != '/' && rp[pplen] != '\0')) return {};
+    std::string out(trim);
+    out.append(rp + pplen, (size_t)n - pplen);
     return out;
+}
+
+void tt_file_canonicalize_path(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&o->u.file.path_raw, __ATOMIC_ACQUIRE)) return;
+    int fd = o->u.file.fd;
+    std::string resolved = canonical_prefix_path_fd(fd);
+    char *dup = !resolved.empty() ? strdup(resolved.c_str()) : nullptr;
+    tt_obj_lock(o);
+    char *old = nullptr;
+    if (__atomic_load_n(&o->u.file.path_raw, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&o->u.file.path_raw, 0, __ATOMIC_RELEASE);
+        if (dup) {
+            if (o->u.file.path && !strcmp(o->u.file.path, dup)) { free(dup); dup = nullptr; }
+            else { old = o->u.file.path; o->u.file.path = dup; dup = nullptr; }
+        }
+    }
+    tt_obj_unlock(o);
+    free(dup);
+    free(old);
 }
 
 static tt_object *file_obj(int fd, const char *path)
@@ -192,6 +248,15 @@ static tt_object *file_obj(int fd, const char *path)
     if (!o) { if (fd > 2) close(fd); return NULL; }
     o->u.file.fd = fd;
     if (path && !(o->u.file.path = strdup(path))) { tt_object_release(o); return NULL; }
+    return o;
+}
+/* Transfer ownership of a malloc'd path directly into the file object (saves strdup+free on hot CreateFile). */
+static tt_object *file_obj_own(int fd, char *owned_path)
+{
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { if (fd > 2) close(fd); free(owned_path); return NULL; }
+    o->u.file.fd = fd;
+    o->u.file.path = owned_path;
     return o;
 }
 
@@ -627,10 +692,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
     if (flags & FILE_FLAG_DELETE_ON_CLOSE) rights |= 0x10000 /* DELETE */;
     DWORD granted = win32_file_granted(acc, flags);
-    extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
     char *up = nullptr, *base_up = nullptr;
     bool is_ads = false;
-    if (DWORD aerr = tt_ads_resolve_unix(wpath, &up, &base_up, &is_ads)) {
+    struct stat st;
+    int res_state = 0;
+    if (DWORD aerr = tt_ads_resolve_unix_ex(wpath, nullptr, 0, &up, &base_up, &is_ads, &st, &res_state)) {
         set_file_win_err(aerr);
         return INVALID_HANDLE_VALUE;
     }
@@ -646,7 +712,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             }
             if (errno == ENOENT) {
                 int bfd = open(base_up, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0644);
-                if (bfd >= 0) close(bfd);
+                if (bfd >= 0) {
+                    close(bfd);
+                    extern void tt_ci_cache_invalidate_dir(const char *unix_path);
+                    tt_ci_cache_invalidate_dir(base_up);
+                }
             }
         }
     }
@@ -660,7 +730,6 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     /* the last component a symlink (one lstat for anything else): FILE_FLAG_OPEN_REPARSE_POINT on a reparse point (a
      * directory, dangling or Windows-made link) opens the link itself; any other open of a link reaches its target but
      * remembers the link, which a delete or rename through the handle acts on (never the target: Z: is the host's /) */
-    struct stat st;
     extern bool tt_reparse_custom_any(void);
     extern bool tt_reparse_custom_get(dev_t dev, ino_t ino, ULONG *tag_out);
     extern bool tt_reparse_bad_target_status(const char *unix_path, NTSTATUS *st_out);
@@ -683,7 +752,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
             p = par.rfind('/');
         }
     }
-    bool existed = lstat(up, &st) == 0;
+    bool existed = (res_state == 1) ? true : (res_state == -1 ? false : (lstat(up, &st) == 0));
     {
         ULONG ctag = 0;
         if (existed && !S_ISLNK(st.st_mode) && !(flags & FILE_FLAG_OPEN_REPARSE_POINT) &&
@@ -858,8 +927,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (fd < 0 && (of & O_NOFOLLOW) && (errno == ELOOP || errno == ENOTDIR)) { free(up); set_file_err(4395 /* ERROR_REPARSE_POINT_ENCOUNTERED */, (NTSTATUS)0xC000050B); return INVALID_HANDLE_VALUE; }
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         std::string resolved;
-        if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path(up);
-        tt_object *o = file_obj(fd, !resolved.empty() ? resolved.c_str() : up); free(up);
+        if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path_fd(fd);
+        tt_object *o = !resolved.empty() ? (free(up), file_obj(fd, resolved.c_str())) : file_obj_own(fd, up);
         if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         o->u.file.is_dir = true;
         o->u.file.access = rights;
@@ -868,7 +937,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         /* (a prefix folder's handle names the prefix link too: never the host folder behind it, e.g. $HOME/Videos) */
         if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
-        if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
+        if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, &st)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
         HANDLE h = tt_handle_alloc_access(o, granted);
         if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
@@ -939,6 +1008,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_win_err(e);
         return INVALID_HANDLE_VALUE;
     }
+    struct stat nst{};
+    bool have_st = existed && link != TT_LINK_DANGLING;
     if (!existed) {
         DWORD dos = flags & tt_file::DOSATTRIB_STORED;
         const char *bn = strrchr(up, '/');
@@ -953,40 +1024,39 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
         extern void tt_reparse_raw_del(dev_t dev, ino_t ino);
         extern void tt_ci_cache_invalidate_dir(const char *unix_path);
-        struct stat nst{};
-        if (!fstat(fd, &nst)) tt_reparse_raw_del(nst.st_dev, nst.st_ino);
+        if (!fstat(fd, &nst)) { tt_reparse_raw_del(nst.st_dev, nst.st_ino); st = nst; have_st = true; }
         tt_ci_cache_invalidate_dir(up);
     }
-    std::string resolved;
-    if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path(up);
-    tt_object *o = file_obj(fd, !resolved.empty() ? resolved.c_str() : up);
-    if (!o) { free(up); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+    bool defer_canon = !(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE && tt_prefix && *tt_prefix;
+    if (wr || truncate) tt_shortcuts_changed_unix(up);
+    tt_object *o = file_obj_own(fd, up);
+    if (!o) { set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+    if (defer_canon) o->u.file.path_raw = 1;
     o->u.file.access = rights;
+    if (have_st && S_ISREG(st.st_mode)) o->u.file.waits = 2u;   /* regular file: sync_waits never needs fstat on first ReadFile */
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
-    if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) {
+    if (DWORD e = tt_share_open_st(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE, have_st ? &st : nullptr)) {
         TT_TRACE("CreateFile(%s): share conflict %u\n", wpath, e);
-        tt_object_release(o); free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+        tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     struct stat now;   /* a file this call created is empty already: no change event for it */
     if (truncate && !fstat(fd, &now) && now.st_size) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
         extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
         if (tt_vm_file_is_mapped(now.st_dev, now.st_ino) || tt_file_map_has_section(now.st_dev, now.st_ino)) {
-            tt_object_release(o); free(up); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
+            tt_object_release(o); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
-        if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
+        if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
-    if (wr || truncate) tt_shortcuts_changed_unix(up);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
     struct stat rs;   /* the sector rules apply to regular files (unbuffered_misaligned) */
-    o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
+    o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && (have_st ? S_ISREG(st.st_mode) : (!fstat(fd, &rs) && S_ISREG(rs.st_mode)));
     o->u.file.append = append;
     DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
                        ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
     if (extra_mode) file_set_mode_extra(o, extra_mode);
-    free(up);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -1356,7 +1426,7 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
     (void)t;
     if (d < 1 || d > 5) { set_file_err(ERROR_INVALID_PARAMETER, (NTSTATUS)0xC000000D); return INVALID_HANDLE_VALUE; }
     if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-    bool strict_trunc = !tt_code_is_titania(tt_ntb_caller(__builtin_return_address(0)));
+    bool strict_trunc = (d == TRUNCATE_EXISTING) ? !tt_code_is_titania(tt_ntb_caller(__builtin_return_address(0))) : true;
     static void *s_ntcf;
     if (void *fn = tt_ntdll_hooked(&s_ntcf, "NtCreateFile")) {
         HANDLE h = create_file_via_nt(fn, n, a, s, sa, d, f, strict_trunc);
@@ -1371,14 +1441,16 @@ static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD
         }
         return h;
     }
-    char *p = tt_w2u(n, -1);
+    char ubuf[512];
+    char *heap = nullptr;
+    const char *p = (tt_utf16_to_utf8(n, -1, ubuf, (int)sizeof ubuf) > 0) ? ubuf : (heap = tt_w2u(n, -1));
     HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc);
     if (__builtin_expect(tt_debug && p, 0)) {
         DWORD saved = tt_get_last_error();
         tt_diag_note_activity(h != INVALID_HANDLE_VALUE ? "open" : "open-err", p, a, d, h != INVALID_HANDLE_VALUE ? 0u : (uint32_t)saved);
         tt_set_last_error(saved);
     }
-    free(p);
+    free(heap);
     return h;
 }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;

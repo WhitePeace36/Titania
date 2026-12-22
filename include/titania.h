@@ -1392,7 +1392,10 @@ typedef struct tt_object {
         struct { int fd; char *path; bool delete_on_close; bool is_dir; bool append; bool overlapped; bool unbuffered /* FILE_FLAG_NO_BUFFERING: sector-aligned, never completes at once */; struct tt_pipe *pipe; struct tt_sock *sock; struct tt_dirwatch *watch; struct tt_flocks *locks; struct tt_hidh *hid; struct tt_comm *comm; struct tt_xusbh *xusb;
                  struct tt_share *share; DWORD access; bool posix_delete; bool nsi; uint16_t lk_hint; uint16_t disk;
                  uint8_t link; /* TT_FILE_VIA_LINK, TT_FILE_LINK, TT_FILE_VIA_PLAIN (file.cpp create_file), 0 */
-                 uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */ bool ksecdd; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
+                 uint8_t waits; /* file.cpp: 0 not known yet, 1 transfers can wait (FIFO, terminal, device, socket), 2 they never do; | SyncIo::NO_NOWAIT */
+                 uint8_t share_bits; /* share.cpp: packed (acc & 7) | ((deny & 7) << 3) */
+                 uint8_t path_raw;   /* file.cpp: lazy canonical_prefix_path pending on tt_file_path_dup */
+                 bool ksecdd; } file;   /* pipe: named pipes (pipe.cpp); sock: Winsock state (ws2_32.cpp);
                  disk: 0x100 | N for \\.\PhysicalDriveN, 'A'..'Z' for the volume \\.\X: (diskdev.cpp);
                  share: CreateFile share mode and delete state (share.cpp); access: granted FILE_* rights (0: not opened by CreateFile); lk_hint: byte-range lock hint counter (file.cpp), 0 unknown */
         struct tt_event_state event;
@@ -1513,9 +1516,12 @@ bool tt_named_section_unbundle(int sock, int *data_fd, int *hold, int *slot);
  * semantics). All of this is plain futex code: native threads without a TEB may call it. */
 void tt_obj_lock(tt_object *o);
 void tt_obj_unlock(tt_object *o);
+void tt_file_canonicalize_path(tt_object *o);
 static inline char *tt_file_path_dup(tt_object *o)
 {
     if (!o) return NULL;
+    if (__builtin_expect(__atomic_load_n(&o->u.file.path_raw, __ATOMIC_ACQUIRE), 0))
+        tt_file_canonicalize_path(o);
     tt_obj_lock(o);
     char *p = o->u.file.path ? strdup(o->u.file.path) : NULL;
     tt_obj_unlock(o);
@@ -1524,6 +1530,7 @@ static inline char *tt_file_path_dup(tt_object *o)
 static inline void tt_file_path_set(tt_object *o, char *p)
 {
     tt_obj_lock(o);
+    __atomic_store_n(&o->u.file.path_raw, 0, __ATOMIC_RELEASE);
     char *old = o->u.file.path;
     if (old && p && !strcmp(old, p)) { tt_obj_unlock(o); free(p); return; }
     o->u.file.path = p;
@@ -2191,6 +2198,9 @@ static inline char *tt_w2acp(const WCHAR *w, int len) { return tt_w2a(w, len, tt
 static inline int tt_acp_to_utf16(const char *s, int slen, WCHAR *out, int outlen) { return tt_mb_to_utf16(tt_acp, s, slen, out, outlen); }
 static inline int tt_utf16_to_acp(const WCHAR *w, int wlen, char *out, int outlen) { return tt_utf16_to_mb(tt_acp, w, wlen, out, outlen); }
 char  *tt_win_to_unix(const char *win);          /* malloc'd; resolves case-insensitively */
+/* Stack-buffer + stat-forwarding variant of tt_win_to_unix: returns sbo_buf if result fits, else malloc'd.
+ * *out_state: 1 = exact lstat succeeded (*out_st valid), -1 = parent dir exists & settled negative miss, 0 = normal. */
+char  *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct stat *out_st, int *out_state);
 extern __thread DWORD tt_wow64_fsredir_off;     /* not 0: this thread turned WOW64 file-system redirection off (32-bit processes; tt_win_to_unix) */
 char  *tt_unix_to_win(const char *unix_path);    /* malloc'd */
 /* host symlinks as Windows sees them (file_path.cpp tt_link_kind): a directory link and a dangling one are reparse points

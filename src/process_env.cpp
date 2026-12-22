@@ -7,6 +7,7 @@
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include <list>
+#include <string_view>
 #include <unordered_map>
 #include <sys/file.h>
 
@@ -56,12 +57,21 @@ struct CiDirKeyHash {
         return (size_t)(h ^ (h >> 31));
     }
 };
+struct CiNameHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept { return std::hash<std::string_view>{}(sv); }
+    size_t operator()(const std::string &s) const noexcept { return std::hash<std::string_view>{}(s); }
+};
+struct CiNameEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
 struct CiDirEntry {
     CiDirKey key;
     struct timespec mtim, ctim;
     nlink_t nlink;
     off_t size;
-    std::unordered_map<std::string, std::string> names;   /* case-folded -> on-disk d_name */
+    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> names;   /* case-folded -> on-disk d_name */
     uint8_t referenced = 0;                               /* atomic CLOCK bit set under ScopedRdLock */
     bool settled = false;                                 /* true once ctime predates coarse clock tick */
 };
@@ -197,15 +207,34 @@ static bool match_short_from_list(const std::vector<std::pair<std::string, std::
     }
     return false;
 }
-bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
-                   const struct stat *pre_st)
+static bool fold_ascii_fast(const char *s, size_t n, char *buf)
 {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 0x80u) return false;
+        buf[i] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : (char)c;
+    }
+    buf[n] = '\0';
+    return true;
+}
+bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
+                   const struct stat *pre_st, bool *settled_miss_out = nullptr)
+{
+    if (settled_miss_out) *settled_miss_out = false;
     struct stat dst;
     if (pre_st) dst = *pre_st;
     else if (stat(dir_path, &dst) != 0) return false;
     if (!S_ISDIR(dst.st_mode)) return false;
 
-    std::string low = tt_name_fold(comp, cl);
+    char low_stack[NAME_MAX + 1];
+    std::string low_heap;
+    std::string_view low;
+    if (cl <= NAME_MAX && fold_ascii_fast(comp, cl, low_stack)) {
+        low = std::string_view(low_stack, cl);
+    } else {
+        low_heap = tt_name_fold(comp, cl);
+        low = low_heap;
+    }
     bool try_short = looks_like_short_comp(comp, cl);
     CiDirKey key{ dst.st_dev, dst.st_ino };
     CiDirCache &c = ci_cache();
@@ -232,7 +261,10 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
                     if (e.settled) return true;
                     verify_pos = true;
                 } else if (e.settled) {
-                    if (!try_short) return false;
+                    if (!try_short) {
+                        if (settled_miss_out) *settled_miss_out = true;
+                        return false;
+                    }
                     cached_entries.assign(e.names.begin(), e.names.end());
                     cache_short_hit = true;
                 } else {
@@ -267,32 +299,44 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
             }
         }
     }
-    if (cache_short_hit) return match_short_from_list(cached_entries, comp, cl, out_comp);
+    if (cache_short_hit) {
+        if (match_short_from_list(cached_entries, comp, cl, out_comp)) return true;
+        if (settled_miss_out) *settled_miss_out = true;
+        return false;
+    }
 
-    struct timespec now_ts;
-    clock_gettime(CLOCK_REALTIME, &now_ts);
     DIR *d = opendir(dir_path);
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
-    /* Overflow-safe age comparison: settled once ctime is older than the kernel coarse-clock
-     * margin (50 ms) or 3 s for coarse 1-2 s filesystems (e.g. FAT32) where tv_nsec == 0. */
+    /* Read CLOCK_REALTIME_COARSE AFTER fstat(dirfd): on coarse-only kernels fdst.st_ctim <= coarse_now,
+     * so ctim < coarse_now proves the next mutation lands on a strictly newer tick; on Linux 6.13+
+     * multi-grain timestamps ctim > coarse_now (within 50ms) proves fine nanosecond timestamps where
+     * fstat() sets I_CTIME_QUERIED so any later mutation strictly advances ctim. FAT32 (tv_nsec==0): 3s. */
+    struct timespec coarse_now;
+    clock_gettime(CLOCK_REALTIME_COARSE, &coarse_now);
     bool settled = false;
     if (have_fstat) {
-        time_t dsec = now_ts.tv_sec - fdst.st_ctim.tv_sec;
-        long dnsec = now_ts.tv_nsec - fdst.st_ctim.tv_nsec;
         if (fdst.st_ctim.tv_nsec == 0) {
-            settled = (now_ts.tv_sec > fdst.st_ctim.tv_sec) &&
-                      (dsec > 3 || (dsec == 3 && dnsec >= 0));
+            time_t dsec = coarse_now.tv_sec - fdst.st_ctim.tv_sec;
+            settled = (coarse_now.tv_sec > fdst.st_ctim.tv_sec) &&
+                      (dsec > 3 || (dsec == 3 && coarse_now.tv_nsec >= 0));
         } else {
-            settled = (now_ts.tv_sec >= fdst.st_ctim.tv_sec) &&
-                      (dsec > 1 || (dsec == 1 && dnsec >= -950000000L) || (dsec == 0 && dnsec >= 50000000L));
+            bool earlier = (fdst.st_ctim.tv_sec < coarse_now.tv_sec) ||
+                           (fdst.st_ctim.tv_sec == coarse_now.tv_sec && fdst.st_ctim.tv_nsec < coarse_now.tv_nsec);
+            bool mg_fine = false;
+            if (!earlier && (fdst.st_ctim.tv_sec != coarse_now.tv_sec || fdst.st_ctim.tv_nsec != coarse_now.tv_nsec)) {
+                int64_t diff_ns = ((int64_t)fdst.st_ctim.tv_sec - (int64_t)coarse_now.tv_sec) * 1000000000LL +
+                                  ((int64_t)fdst.st_ctim.tv_nsec - (int64_t)coarse_now.tv_nsec);
+                mg_fine = (diff_ns > 0 && diff_ns <= 50000000LL);
+            }
+            settled = earlier || mg_fine;
         }
     }
     bool cacheable = have_fstat;
 
     bool matched = false;
-    std::unordered_map<std::string, std::string> names;
+    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> names;
     std::vector<std::pair<std::string, std::string>> short_entries;
     struct dirent *de;
     if (!cacheable) {
@@ -313,12 +357,15 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         return matched;
     }
 
+    char dn_fold[NAME_MAX + 1];
     while ((de = readdir(d))) {
         const char *dn = de->d_name;
         if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
         size_t dl = strlen(dn);
-        std::string folded = tt_name_fold(dn, dl);
-        if (!matched && folded == low) {
+        std::string folded;
+        if (dl <= NAME_MAX && fold_ascii_fast(dn, dl, dn_fold)) folded.assign(dn_fold, dl);
+        else folded = tt_name_fold(dn, dl);
+        if (!matched && std::string_view(folded) == low) {
             size_t rl = dl <= NAME_MAX ? dl : NAME_MAX;
             memcpy(out_comp, dn, rl);
             out_comp[rl] = '\0';
@@ -367,6 +414,7 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         c.total_entries += add;
         c.cached_dirs.store(c.map.size(), std::memory_order_release);
     }
+    if (!matched && settled && settled_miss_out) *settled_miss_out = true;
     return matched;
 }
 } // namespace
@@ -455,13 +503,33 @@ bool tt_resolve_comp_in_dir(const char *dir_path, const char *comp, size_t cl, c
     return ci_lookup_dir(dir_path && *dir_path ? dir_path : ".", comp, cl, out, nullptr);
 }
 
+static char *copy_path_sbo(const char *src, size_t len, char *sbo_buf, size_t sbo_cap)
+{
+    if (sbo_buf && len < sbo_cap) {
+        memcpy(sbo_buf, src, len);
+        sbo_buf[len] = '\0';
+        return sbo_buf;
+    }
+    char *out = (char *)malloc(len + 1);
+    if (!out) return NULL;
+    memcpy(out, src, len);
+    out[len] = '\0';
+    return out;
+}
+
 /* Resolve a unix path case-insensitively, component by component. Only does directory
  * scans when the exact-case lookup fails (fast path = one lstat). Casefolded file systems
  * (ext4/f2fs +F) make the slow path unnecessary. */
-static char *resolve_ci(const char *path, size_t keep = 0)
+static char *resolve_ci_ex(const char *path, size_t keep, char *sbo_buf, size_t sbo_cap,
+                           struct stat *out_st, int *out_state)
 {
+    if (out_state) *out_state = 0;
     struct stat st;
-    if (lstat(path, &st) == 0) return strdup(path);
+    if (lstat(path, &st) == 0) {
+        if (out_st) *out_st = st;
+        if (out_state) *out_state = 1;
+        return copy_path_sbo(path, strlen(path), sbo_buf, sbo_cap);
+    }
     size_t plen = strlen(path);
     /* Fast path: if only the final component is mismatched or missing, stat() the parent
      * directory once and resolve the leaf via the LRU cache instead of lstat()ing every ancestor. */
@@ -486,11 +554,16 @@ static char *resolve_ci(const char *path, size_t keep = 0)
                 struct stat dst;
                 if (stat(dir_buf, &dst) == 0 && S_ISDIR(dst.st_mode)) {
                     char matched[NAME_MAX + 1];
-                    bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst);
+                    bool settled_miss = false;
+                    bool hit = ci_lookup_dir(dir_buf, leaf, leaf_len, matched, &dst, &settled_miss);
                     if (dir_buf != dir_stack) free(dir_buf);
-                    if (!hit) return strdup(path);
+                    if (!hit) {
+                        if (out_state && settled_miss) *out_state = -1;
+                        return copy_path_sbo(path, plen, sbo_buf, sbo_cap);
+                    }
                     size_t mlen = strlen(matched);
-                    char *out = (char *)malloc(dir_len + 1 + mlen + 1);
+                    size_t tot = dir_len + 1 + mlen;
+                    char *out = (sbo_buf && tot < sbo_cap) ? sbo_buf : (char *)malloc(tot + 1);
                     if (!out) return NULL;
                     if (dir_len) memcpy(out, path, dir_len);
                     out[dir_len] = '/';
@@ -542,7 +615,11 @@ static char *resolve_ci(const char *path, size_t keep = 0)
         p += orig_cl;
         if (*p == '/') { out.push_back('/'); while (*p == '/') p++; }
     }
-    return strdup(out.c_str());
+    return copy_path_sbo(out.c_str(), out.size(), sbo_buf, sbo_cap);
+}
+static char *resolve_ci(const char *path, size_t keep = 0)
+{
+    return resolve_ci_ex(path, keep, nullptr, 0, nullptr, nullptr);
 }
 
 /* <prefix>/<rel> (prefix NULL: tt_prefix), every component that exists in some case spelt as it is on disk. Windows
@@ -868,8 +945,9 @@ void tt_cwd_publish(void) { cwd_publish_impl(false); }
 void tt_cwd_publish_reopen(void) { cwd_publish_impl(true); }
 
 extern "C" bool tt_dos_device_lookup_drive(char drive_lower, char *out, size_t cap);
-char *tt_win_to_unix(const char *win)
+char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct stat *out_st, int *out_state)
 {
+    if (out_state) *out_state = 0;
     if (!win || !*win) return NULL;
     size_t wlen = strlen(win);
     bool all_space = true;
@@ -906,7 +984,7 @@ char *tt_win_to_unix(const char *win)
         std::string d = std::string(verbatim ? "\\\\?\\" : "") + "C:\\windows" + (*rest ? rest : "");
         if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
         free_tmp();
-        return tt_win_to_unix(d.c_str());
+        return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
     }
     /* "\Device\HarddiskVolumeN\..." (bare or under \\?\GLOBALROOT\): reverse-map via tt_fp::nt_volume() */
     {
@@ -926,7 +1004,7 @@ char *tt_win_to_unix(const char *win)
                     std::string d = std::string(verbatim ? "\\\\?\\" : "") + letter + ":" + (*end ? end : "/");
                     if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
                     free_tmp();
-                    return tt_win_to_unix(d.c_str());
+                    return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
                 }
             }
         }
@@ -937,7 +1015,7 @@ char *tt_win_to_unix(const char *win)
             std::string d = std::string(verbatim ? "\\\\?\\" : "") + l + ":" + (s + 44);
             if (verbatim) for (char &ch : d) if (ch == '/') ch = '\\';
             free_tmp();
-            return tt_win_to_unix(d.c_str());
+            return tt_win_to_unix_ex(d.c_str(), sbo_buf, sbo_cap, out_st, out_state);
         }
     }
     /* Wine's "\??\unix\..." / "\\?\unix\..." NT symlink -> direct Linux root path (case-preserving). */
@@ -947,7 +1025,7 @@ char *tt_win_to_unix(const char *win)
         while (rest[0] == '/' && rest[1] == '/') rest++;
         size_t rlen = strlen(rest);
         while (rlen > 1 && rest[rlen - 1] == '/') rest[--rlen] = '\0';
-        char *out = strdup(rlen ? rest : "/");
+        char *out = copy_path_sbo(rlen ? rest : "/", rlen ? rlen : 1, sbo_buf, sbo_cap);
         free_tmp();
         return out;
     }
@@ -968,7 +1046,7 @@ char *tt_win_to_unix(const char *win)
         free(w);
         char *full = f && f[0] && f[1] == ':' && f[2] == '\\' ? tt_w2u(f, -1) : nullptr;
         free(f);
-        if (full) { free_tmp(); char *r = tt_win_to_unix(full); free(full); return r; }
+        if (full) { free_tmp(); char *r = tt_win_to_unix_ex(full, sbo_buf, sbo_cap, out_st, out_state); free(full); return r; }
     }
     char res_stack[PATH_MAX];
     char *res = res_stack;
@@ -1035,7 +1113,7 @@ char *tt_win_to_unix(const char *win)
             for (const char *q = rest; *q; q++) mapped.push_back(*q == '/' ? '\\' : *q);
             free_tmp();
             dosdev_depth++;
-            char *r = tt_win_to_unix(mapped.c_str());
+            char *r = tt_win_to_unix_ex(mapped.c_str(), sbo_buf, sbo_cap, out_st, out_state);
             dosdev_depth--;
             return r;
         }
@@ -1077,7 +1155,7 @@ char *tt_win_to_unix(const char *win)
                         for (char &c : full) if (c == '/') c = '\\';
                         free(cw); free_tmp();
                         peb_rel_depth++;
-                        char *r = tt_win_to_unix(full.c_str());
+                        char *r = tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
                         peb_rel_depth--;
                         return r;
                     }
@@ -1096,7 +1174,7 @@ char *tt_win_to_unix(const char *win)
             for (char &c : full) if (c == '/') c = '\\';
             free_tmp();
             peb_rel_depth++;
-            char *r = tt_win_to_unix(full.c_str());
+            char *r = tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
             peb_rel_depth--;
             return r;
         }
@@ -1112,7 +1190,7 @@ char *tt_win_to_unix(const char *win)
                 for (char &c : full) if (c == '/') c = '\\';
                 if (full.size() >= 10 && !strncasecmp(full.c_str() + 3, "windows", 7) && (full[10] == '\\' || !full[10])) {
                     free(cw); free_tmp();
-                    return tt_win_to_unix(full.c_str());
+                    return tt_win_to_unix_ex(full.c_str(), sbo_buf, sbo_cap, out_st, out_state);
                 }
             }
             free(cw);
@@ -1123,7 +1201,7 @@ char *tt_win_to_unix(const char *win)
              * logical Windows CWD so lstat(".") sees the symlink rather than Linux's resolved chdir target. */
             char *cw = tt_cwd_get();
             if (cw && isalpha((unsigned char)cw[0]) && cw[1] == ':') {
-                char *r = tt_win_to_unix(cw);
+                char *r = tt_win_to_unix_ex(cw, sbo_buf, sbo_cap, out_st, out_state);
                 free(cw);
                 if (r) { free_tmp(); return r; }
             } else free(cw);
@@ -1135,9 +1213,14 @@ char *tt_win_to_unix(const char *win)
     }
     free_tmp();
     while (l > 1 && res[l - 1] == '/') res[--l] = 0;
-    char *r = resolve_ci(res, keep <= l ? keep : 0);
+    char *r = resolve_ci_ex(res, keep <= l ? keep : 0, sbo_buf, sbo_cap, out_st, out_state);
     if (res != res_stack) free(res);
     return r;
+}
+
+char *tt_win_to_unix(const char *win)
+{
+    return tt_win_to_unix_ex(win, nullptr, 0, nullptr, nullptr);
 }
 
 char *tt_unix_to_win(const char *up)

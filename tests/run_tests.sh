@@ -3548,6 +3548,7 @@ run "test_heap_4k_tcache_1440 (Wave 1440: 4..16 KiB LFH per-thread cache, batch 
 run "test_opt_reg_rwlock_1440 (Wave 1440: Registry striped rwlock, single-pass locate symlinks, concurrent RW/delete/notify stress & 8T RO scaling)" "TEST_OPT_REG_RWLOCK_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_reg_rwlock_1440.exe
 run "test_opt_sync_dup_ntq_1440 (Wave 1440 opt: 64-stripe handle table, TLS object cache, SRW_WBARRIER, IOCP Dekker/depth & TOD TZ cache)" "TEST_OPT_SYNC_DUP_NTQ_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_sync_dup_ntq_1440.exe
 run "test_gdi_blt_lock_stress_1440 (Wave 1440: parallel GDI BitBlt/SelectObject/DC churn lifetime, exclusivity & invalidation stress)" "TEST_GDI_BLT_LOCK_STRESS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_gdi_blt_lock_stress_1440.exe
+run "test_fs_ci_cache_1440 (Wave 1440: CI directory cache invalidation, share-mode solo->xproc handoff & concurrent FS mutations)" "TEST_FS_CI_CACHE_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fs_ci_cache_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

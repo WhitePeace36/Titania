@@ -31,6 +31,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <string>
@@ -43,7 +45,7 @@ void tt_link_mark_copy(const char *from, const struct stat *ls, const char *to, 
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 
 namespace {
-enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, B_IMAGE = 8, NB = 9 };
+enum { B_GUARD = 0, B_ACC = 1, B_DENY = 4, B_OPEN = 7, B_IMAGE = 8, B_PIN = 9, NB = 9 };
 constexpr DWORD FILE_READ_DATA_ = 1, FILE_WRITE_DATA_ = 2, FILE_APPEND_DATA_ = 4, FILE_EXECUTE_ = 0x20, DELETE_ = 0x10000;
 constexpr NTSTATUS ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_CANNOT_DELETE = (NTSTATUS)0xC0000121,
                    ST_DIRECTORY_NOT_EMPTY = (NTSTATUS)0xC0000101, ST_NAME_COLLISION = (NTSTATUS)0xC0000035,
@@ -59,6 +61,8 @@ struct entry {
     int refs;
     bool idle;
     bool removed;
+    entry *idle_prev;
+    entry *idle_next;
     pthread_mutex_t mu;
 };
 struct dev_ino {
@@ -71,16 +75,33 @@ struct dev_ino_hash {
         return (size_t)(h ^ (h >> 32));
     }
 };
-constexpr size_t IDLE_MAX = 32;   /* entries kept after their last open: reopening a file stays cheap */
 struct content { uint32_t magic; uint8_t delete_pending; uint8_t pad[3]; };
-constexpr uint32_t MAGIC = 0x54534831;   /* "TSH1" */
-/* Lock order: per-entry e->mu (canonical (dev, ino) order for pairs) -> share_rwlock.
- * Blocking open/F_OFD_SETLKW/pread/pwrite/unlink/rename/linkat never hold share_rwlock. */
-pthread_rwlock_t share_rwlock = PTHREAD_RWLOCK_INITIALIZER;
-std::unordered_map<dev_ino, entry *, dev_ino_hash> entries;
-std::vector<entry *> idle;   /* oldest first */
+constexpr uint32_t MAGIC = 0x54534831;        /* "TSH1" */
+constexpr uint32_t HINT_MAGIC = 0x54534848;   /* "TSHH" */
+struct share_hint {
+    uint32_t magic;
+    uint32_t multi;         /* 0 while this process is the sole live Titania process in lock_dir; 1 once any peer joins */
+    uint32_t del_pending;   /* count of lock files in lock_dir with delete_pending == 1 */
+    uint32_t pad;
+};
+/* Lock order: per-entry e->mu (canonical (dev, ino) order for pairs) -> shard.mu -> idle_mu.
+ * Blocking open/F_OFD_SETLKW/pread/pwrite/unlink/rename/linkat never hold shard.mu or idle_mu. */
+constexpr size_t SHARD_COUNT = 32;
+struct shard {
+    pthread_rwlock_t mu = PTHREAD_RWLOCK_INITIALIZER;
+    std::unordered_map<dev_ino, entry *, dev_ino_hash> entries;
+};
+shard shards[SHARD_COUNT];
+inline shard &shard_for(dev_t dev, ino_t ino) { return shards[dev_ino_hash{}(dev_ino{ dev, ino }) & (SHARD_COUNT - 1)]; }
+pthread_mutex_t idle_mu = PTHREAD_MUTEX_INITIALIZER;
+entry *idle_head = nullptr, *idle_tail = nullptr;
+size_t idle_count = 0;
+size_t idle_limit = 256;   /* tuned in init_lock_dir from RLIMIT_NOFILE */
+pthread_mutex_t images_mu = PTHREAD_MUTEX_INITIALIZER;
 char lock_dir[PATH_MAX];
 pthread_once_t lock_dir_once = PTHREAD_ONCE_INIT;
+share_hint *hint_ptr = nullptr;
+int hint_fd = -1;
 
 void entry_ref(entry *e) { __atomic_add_fetch(&e->refs, 1, __ATOMIC_ACQ_REL); }
 void entry_unref(entry *e)
@@ -106,8 +127,45 @@ void entry_unlock(entry *e)
     tt_nosuspend_leave();
 }
 
+bool lk_range(int fd, int cmd, short type, int start, int len)
+{
+    struct flock f = {};
+    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = start; f.l_len = len;
+    int r;
+    do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
+    return r == 0;
+}
+bool lk(int fd, int cmd, short type, int byte) { return lk_range(fd, cmd, type, byte, 1); }
+/* another open file description (another process) holds a lock on any byte in [start, start+len) */
+bool others_range(int fd, int start, int len)
+{
+    struct flock f = {};
+    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = start; f.l_len = len;
+    if (fcntl(fd, F_OFD_GETLK, &f)) return false;
+    return f.l_type != F_UNLCK;
+}
+bool others(int fd, int byte) { return others_range(fd, byte, 1); }
+void lock_bitmask(int fd, uint8_t mask, short type)
+{
+    int b = 1;
+    while (mask) {
+        while (b < 8 && !(mask & (1u << b))) b++;
+        if (b >= 8) break;
+        int start = b;
+        while (b < 8 && (mask & (1u << b))) { mask &= (uint8_t)~(1u << b); b++; }
+        lk_range(fd, F_OFD_SETLK, type, start, b - start);
+    }
+}
+
 void init_lock_dir(void)
 {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        size_t cap = (size_t)(rl.rlim_cur / 8);
+        if (cap < 32) cap = 32;
+        if (cap > 512) cap = 512;
+        idle_limit = cap;
+    }
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && *rt && tt_safe_parent_dir(rt)) {
         snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
@@ -115,29 +173,46 @@ void init_lock_dir(void)
     }
     if (!lock_dir[0] && !tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir))
         snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
+    char hp[PATH_MAX + 32];
+    if (lock_dir[0] && strncmp(lock_dir, "/nonexistent/", 13) != 0 &&
+        (size_t)snprintf(hp, sizeof hp, "%s/.hint", lock_dir) < sizeof hp) {
+        int fd = open(hp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd >= 0) {
+            if (tt_fd_fill(fd, 4096)) {
+                void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    auto *h = (share_hint *)m;
+                    tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+                    lk(fd, F_OFD_SETLKW, F_WRLCK, 0);
+                    __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
+                    if (!others(fd, 1)) {
+                        __atomic_store_n(&h->magic, HINT_MAGIC, __ATOMIC_RELAXED);
+                        __atomic_store_n(&h->multi, 0u, __ATOMIC_RELAXED);
+                        __atomic_store_n(&h->del_pending, 0u, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_store_n(&h->multi, 1u, __ATOMIC_SEQ_CST);
+                    }
+                    lk(fd, F_OFD_SETLK, F_RDLCK, 1);
+                    lk(fd, F_OFD_SETLK, F_UNLCK, 0);
+                    hint_fd = fd;
+                    __atomic_store_n(&hint_ptr, h, __ATOMIC_RELEASE);
+                } else close(fd);
+            } else close(fd);
+        }
+    }
 }
 const char *dir_path(void) { pthread_once(&lock_dir_once, init_lock_dir); return lock_dir; }
+inline share_hint *get_hint(void)
+{
+    share_hint *h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!h, 0)) { dir_path(); h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE); }
+    return h;
+}
 using lock_name = char[PATH_MAX + 64];
 const char *lock_path_in(lock_name &b, dev_t dev, ino_t ino)
 {
     snprintf(b, sizeof b, "%s/%llx-%llx", dir_path(), (unsigned long long)dev, (unsigned long long)ino);
     return b;
-}
-bool lk(int fd, int cmd, short type, int byte)
-{
-    struct flock f = {};
-    f.l_type = type; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
-    int r;
-    do r = fcntl(fd, cmd, &f); while (r < 0 && errno == EINTR);
-    return r == 0;
-}
-/* another open file description (another process) holds a lock on the byte */
-bool others(int fd, int byte)
-{
-    struct flock f = {};
-    f.l_type = F_WRLCK; f.l_whence = SEEK_SET; f.l_start = byte; f.l_len = 1;
-    if (fcntl(fd, F_OFD_GETLK, &f)) return false;
-    return f.l_type != F_UNLCK;
 }
 bool held(entry *e, int byte) { return e->cnt[byte] > 0 || others(e->fd, byte); }
 void guard(int fd)
@@ -154,25 +229,70 @@ void count(entry *e, int byte, int d)
     if (!before && e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_RDLCK, byte);
     else if (before && !e->cnt[byte]) lk(e->fd, F_OFD_SETLK, F_UNLCK, byte);
 }
-bool pending(entry *e)
+bool pending_raw(entry *e)
 {
     content c = {};
     ssize_t r;
     do { r = pread(e->fd, &c, sizeof c, 0); } while (r < 0 && errno == EINTR);
     return r == (ssize_t)sizeof c && c.magic == MAGIC && c.delete_pending;
 }
+bool pending(entry *e)
+{
+    share_hint *h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE);
+    if (h && !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE)) return false;
+    return pending_raw(e);
+}
 void set_pending(entry *e, bool on)
 {
+    bool was = pending_raw(e);
+    share_hint *h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE);
+    if (on && !was && h) __atomic_add_fetch(&h->del_pending, 1u, __ATOMIC_SEQ_CST);
     content c = { MAGIC, (uint8_t)on, {} };
     ssize_t w;
     do { w = pwrite(e->fd, &c, sizeof c, 0); } while (w < 0 && errno == EINTR);
+    if (!on && was && h) {
+        uint32_t cur = __atomic_load_n(&h->del_pending, __ATOMIC_RELAXED);
+        while (cur > 0 && !__atomic_compare_exchange_n(&h->del_pending, &cur, cur - 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+    }
+}
+
+void idle_unlink_locked(entry *e)
+{
+    if (!e->idle) return;
+    if (e->idle_prev) e->idle_prev->idle_next = e->idle_next;
+    else idle_head = e->idle_next;
+    if (e->idle_next) e->idle_next->idle_prev = e->idle_prev;
+    else idle_tail = e->idle_prev;
+    e->idle_prev = e->idle_next = nullptr;
+    e->idle = false;
+    __atomic_sub_fetch(&idle_count, 1, __ATOMIC_RELAXED);
+}
+void idle_remove(entry *e)
+{
+    if (!__atomic_load_n(&e->idle, __ATOMIC_RELAXED)) return;
+    tt::ScopedLock il(idle_mu);
+    idle_unlink_locked(e);
+}
+void idle_add(entry *e)
+{
+    tt::ScopedLock il(idle_mu);
+    if (!e->removed && !e->idle) {
+        e->idle = true;
+        e->idle_prev = idle_tail;
+        e->idle_next = nullptr;
+        if (idle_tail) idle_tail->idle_next = e;
+        else idle_head = e;
+        idle_tail = e;
+        __atomic_add_fetch(&idle_count, 1, __ATOMIC_RELAXED);
+    }
 }
 
 entry *lookup_entry(dev_t dev, ino_t ino)
 {
-    tt::ScopedRdLock rl(share_rwlock);
-    auto it = entries.find({ dev, ino });
-    if (it == entries.end()) return nullptr;
+    shard &sh = shard_for(dev, ino);
+    tt::ScopedRdLock rl(sh.mu);
+    auto it = sh.entries.find({ dev, ino });
+    if (it == sh.entries.end()) return nullptr;
     entry *e = it->second;
     entry_ref(e);
     return e;
@@ -180,57 +300,43 @@ entry *lookup_entry(dev_t dev, ino_t ino)
 entry *get_or_create_entry(dev_t dev, ino_t ino)
 {
     if (entry *e = lookup_entry(dev, ino)) return e;
-    tt::ScopedWrLock wl(share_rwlock);
-    entry *&slot = entries[{ dev, ino }];
+    shard &sh = shard_for(dev, ino);
+    tt::ScopedWrLock wl(sh.mu);
+    entry *&slot = sh.entries[{ dev, ino }];
     if (!slot)
-        slot = new entry{ dev, ino, -1, {}, 1, false, false, PTHREAD_MUTEX_INITIALIZER };
+        slot = new entry{ dev, ino, -1, {}, 1, false, false, nullptr, nullptr, PTHREAD_MUTEX_INITIALIZER };
     entry_ref(slot);
     return slot;
 }
-/* remove e from entries/idle (e->mu held); returns true if the table's ref must be dropped after unlock */
+/* remove e from shard/idle (e->mu held); returns true if the table's ref must be dropped after unlock */
 bool remove_entry_locked(entry *e)
 {
-    tt::ScopedWrLock wl(share_rwlock);
-    if (e->idle) {
-        for (size_t k = 0; k < idle.size(); k++)
-            if (idle[k] == e) { idle.erase(idle.begin() + (long)k); break; }
-        e->idle = false;
+    shard &sh = shard_for(e->dev, e->ino);
+    tt::ScopedWrLock wl(sh.mu);
+    {
+        tt::ScopedLock il(idle_mu);
+        idle_unlink_locked(e);
     }
     e->removed = true;
-    auto it = entries.find({ e->dev, e->ino });
-    if (it != entries.end() && it->second == e) {
-        entries.erase(it);
+    auto it = sh.entries.find({ e->dev, e->ino });
+    if (it != sh.entries.end() && it->second == e) {
+        sh.entries.erase(it);
         return true;
     }
     return false;
 }
-/* open/verify lock file and acquire OFD guard (e->mu held, share_rwlock NOT held) */
+/* open/verify lock file and acquire OFD guard (e->mu held, shard.mu NOT held) */
 bool ensure_guarded_locked(entry *e)
 {
-    lock_name pbuf;
-    const char *p = lock_path_in(pbuf, e->dev, e->ino);
     if (e->fd >= 0) {
         guard(e->fd);
-        {
-            tt::ScopedWrLock wl(share_rwlock);
-            if (e->idle) {
-                for (size_t k = 0; k < idle.size(); k++)
-                    if (idle[k] == e) { idle.erase(idle.begin() + (long)k); break; }
-                e->idle = false;
-            }
-        }
-        /* Return early only if this process already has an active open holding B_OPEN;
-         * otherwise (including when trim_idle/tt_share_exit cleared e->idle before we took e->mu)
-         * re-verify the lock file inode and clear any stale delete_pending flag. */
-        if (e->cnt[B_OPEN] > 0) return true;
-        struct stat a, b;   /* nobody held it: another process may have removed the lock file */
-        if (!fstat(e->fd, &a) && !stat(p, &b) && a.st_ino == b.st_ino && a.st_dev == b.st_dev) {
-            if (!others(e->fd, B_OPEN) && pending(e)) set_pending(e, false);
-            return true;
-        }
-        close(e->fd);
-        e->fd = -1;
+        idle_remove(e);
+        /* B_PIN is held for the lifetime of e->fd, so no other process can unlink our lock file. */
+        if (e->cnt[B_OPEN] == 0 && pending(e) && !others(e->fd, B_OPEN)) set_pending(e, false);
+        return true;
     }
+    lock_name pbuf;
+    const char *p = lock_path_in(pbuf, e->dev, e->ino);
     int fd;
     for (int tries = 0;; tries++) {
         fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
@@ -241,8 +347,9 @@ bool ensure_guarded_locked(entry *e)
         close(fd);   /* the last user removed it meanwhile: take the new one */
         if (tries > 100) return false;
     }
+    lk(fd, F_OFD_SETLK, F_RDLCK, B_PIN);
     e->fd = fd;
-    if (!others(fd, B_OPEN) && pending(e)) set_pending(e, false);   /* left by a process that died */
+    if (pending(e) && !others(fd, B_OPEN)) set_pending(e, false);   /* left by a process that died */
     return true;
 }
 /* the process' entry for a file, its mutex & OFD guard taken; NULL when no lock file can be
@@ -306,10 +413,10 @@ void attach_pair(dev_t d1, ino_t i1, dev_t d2, ino_t i2, entry **e1_out, entry *
         return;
     }
 }
-/* remove the lock file only if nobody else holds B_OPEN and the path still names this exact inode */
-void unlink_if_same(entry *e)   /* guard held */
+/* remove the lock file only if nobody else holds B_OPEN, B_IMAGE, or B_PIN and the path still names this exact inode */
+void unlink_if_same(entry *e)   /* guard held, our B_PIN already released */
 {
-    if (others(e->fd, B_OPEN)) return;
+    if (others_range(e->fd, B_OPEN, 3)) return;
     lock_name pbuf;
     const char *p = lock_path_in(pbuf, e->dev, e->ino);
     struct stat a, b;
@@ -318,13 +425,7 @@ void unlink_if_same(entry *e)   /* guard held */
 }
 void release_no_evict(entry *e)
 {
-    if (e->cnt[B_OPEN] == 0 && e->fd >= 0) {
-        tt::ScopedWrLock wl(share_rwlock);
-        if (!e->removed && !e->idle) {
-            e->idle = true;
-            idle.push_back(e);
-        }
-    }
+    if (e->cnt[B_OPEN] == 0 && e->fd >= 0) idle_add(e);
     unguard(e->fd);
     entry_unlock(e);
     entry_unref(e);
@@ -332,20 +433,21 @@ void release_no_evict(entry *e)
 /* evict excess idle entries one by one with no other mutex/OFD guard held (prevents ABBA deadlock) */
 void trim_idle()
 {
+    if (__builtin_expect(__atomic_load_n(&idle_count, __ATOMIC_RELAXED) <= idle_limit, 1)) return;
     for (;;) {
         entry *old = nullptr;
         {
-            tt::ScopedWrLock wl(share_rwlock);
-            if (idle.size() <= IDLE_MAX) break;
-            old = idle.front();
-            idle.erase(idle.begin());
-            old->idle = false;
+            tt::ScopedLock il(idle_mu);
+            if (idle_count <= idle_limit || !idle_head) break;
+            old = idle_head;
+            idle_unlink_locked(old);
             entry_ref(old);
         }
         entry_lock(old);
         bool drop_tbl = false;
         if (!old->removed && old->cnt[B_OPEN] == 0 && old->fd >= 0) {
             guard(old->fd);
+            lk(old->fd, F_OFD_SETLK, F_UNLCK, B_PIN);
             unlink_if_same(old);
             close(old->fd);
             old->fd = -1;
@@ -366,6 +468,14 @@ void release(entry *e)
 uint8_t acc_bits(DWORD a)
 {
     return (uint8_t)(((a & (FILE_READ_DATA_ | FILE_EXECUTE_)) ? 1 : 0) | ((a & (FILE_WRITE_DATA_ | FILE_APPEND_DATA_)) ? 2 : 0) | ((a & DELETE_) ? 4 : 0));
+}
+bool conflict_local(entry *e, uint8_t acc, uint8_t deny)
+{
+    for (int b = 0; b < 3; b++) {
+        if ((acc >> b & 1) && e->cnt[B_DENY + b] > 0) return true;
+        if ((deny >> b & 1) && e->cnt[B_ACC + b] > 0) return true;
+    }
+    return false;
 }
 bool conflict(entry *e, uint8_t acc, uint8_t deny)
 {
@@ -447,31 +557,95 @@ bool tt_handle_name(tt_object *o, std::string *out)
     *out = p.get();
     return true;
 }
-struct tt_share { entry *e; uint8_t acc, deny; };
-
+/* o->u.file.share stores entry* directly; acc/deny live in o->u.file.share_bits (0 heap allocs per open/close). */
 DWORD tt_share_access_bits(DWORD access) { return acc_bits(access); }
 
 /* a new open of o->u.file.fd with these FILE_* rights and FILE_SHARE_* mode: 0, or the error
  * (ERROR_SHARING_VIOLATION; ERROR_ACCESS_DENIED when the file is delete-pending) */
-DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close)
+DWORD tt_share_open_st(tt_object *o, DWORD access, DWORD share, bool delete_on_close, const struct stat *st_hint)
 {
-    struct stat st;
-    if (o->u.file.fd < 0 || fstat(o->u.file.fd, &st) || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 0;
+    struct stat st_buf;
+    const struct stat *st = st_hint;
+    if (!st) {
+        if (o->u.file.fd < 0 || fstat(o->u.file.fd, &st_buf)) return 0;
+        st = &st_buf;
+    }
+    if (!(S_ISREG(st->st_mode) || S_ISDIR(st->st_mode))) return 0;
     uint8_t acc = acc_bits(access), deny = acc ? (uint8_t)(~share & 7) : 0;
-    entry *e = attach(st.st_dev, st.st_ino);
+    share_hint *h = get_hint();
+    /* Fast path: already-cached entry with B_PIN held while this process is sole Titania process and no delete_pending.
+     * Kernel F_RDLCK locks are still acquired BEFORE SEQ_CST re-check of h->multi so any peer joining later sees them. */
+    if (h && __builtin_expect(!__atomic_load_n(&h->multi, __ATOMIC_ACQUIRE) &&
+                              !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE), 1)) {
+        if (entry *e = lookup_entry(st->st_dev, st->st_ino)) {
+            entry_lock(e);
+            if (!e->removed && e->fd >= 0) {
+                idle_remove(e);
+                if (acc && conflict_local(e, acc, deny)) {
+                    if (e->cnt[B_OPEN] == 0) idle_add(e);
+                    entry_unlock(e); entry_unref(e);
+                    return ERROR_SHARING_VIOLATION_;
+                }
+                if (delete_on_close && e->cnt[B_IMAGE] > 0) {
+                    if (e->cnt[B_OPEN] == 0) idle_add(e);
+                    entry_unlock(e); entry_unref(e);
+                    return ERROR_ACCESS_DENIED;
+                }
+                uint8_t add_mask = 0;
+                if (e->cnt[B_OPEN]++ == 0) add_mask |= (uint8_t)(1u << B_OPEN);
+                for (int b = 0; b < 3; b++) {
+                    if ((acc >> b & 1) && e->cnt[B_ACC + b]++ == 0) add_mask |= (uint8_t)(1u << (B_ACC + b));
+                    if ((deny >> b & 1) && e->cnt[B_DENY + b]++ == 0) add_mask |= (uint8_t)(1u << (B_DENY + b));
+                }
+                if (add_mask) lock_bitmask(e->fd, add_mask, F_RDLCK);
+                if (__builtin_expect(__atomic_load_n(&h->multi, __ATOMIC_SEQ_CST) == 0 &&
+                                     __atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE) == 0, 1)) {
+                    o->u.file.share_bits = (uint8_t)((acc & 7u) | ((deny & 7u) << 3));
+                    entry_ref(e);
+                    __atomic_store_n(&o->u.file.share, (tt_share *)e, __ATOMIC_RELEASE);
+                    entry_unlock(e);
+                    entry_unref(e);
+                    return 0;
+                }
+                /* Peer joined or delete_pending changed mid-open: roll back and take the guarded slow path. */
+                e->cnt[B_OPEN]--;
+                for (int b = 0; b < 3; b++) {
+                    if (acc >> b & 1) e->cnt[B_ACC + b]--;
+                    if (deny >> b & 1) e->cnt[B_DENY + b]--;
+                }
+                if (add_mask) lock_bitmask(e->fd, add_mask, F_UNLCK);
+            }
+            entry_unlock(e);
+            entry_unref(e);
+        }
+    }
+    entry *e = attach(st->st_dev, st->st_ino);
     if (!e) return 0;
     DWORD err = 0;
     if (pending(e)) err = ERROR_ACCESS_DENIED;
-    else if (acc && conflict(e, acc, deny)) err = ERROR_SHARING_VIOLATION_;
-    else if (delete_on_close && held(e, B_IMAGE)) err = ERROR_ACCESS_DENIED;   /* a running image cannot be deleted */
     else {
-        count(e, B_OPEN, 1);
-        for (int b = 0; b < 3; b++) { if (acc >> b & 1) count(e, B_ACC + b, 1); if (deny >> b & 1) count(e, B_DENY + b, 1); }
-        entry_ref(e);
-        __atomic_store_n(&o->u.file.share, new tt_share{ e, acc, deny }, __ATOMIC_RELEASE);
+        bool other = others(e->fd, B_OPEN);
+        if (acc && (other ? conflict(e, acc, deny) : conflict_local(e, acc, deny))) err = ERROR_SHARING_VIOLATION_;
+        else if (delete_on_close && (other ? held(e, B_IMAGE) : e->cnt[B_IMAGE] > 0)) err = ERROR_ACCESS_DENIED;   /* a running image cannot be deleted */
+        else {
+            uint8_t add_mask = 0;
+            if (e->cnt[B_OPEN]++ == 0) add_mask |= (uint8_t)(1u << B_OPEN);
+            for (int b = 0; b < 3; b++) {
+                if ((acc >> b & 1) && e->cnt[B_ACC + b]++ == 0) add_mask |= (uint8_t)(1u << (B_ACC + b));
+                if ((deny >> b & 1) && e->cnt[B_DENY + b]++ == 0) add_mask |= (uint8_t)(1u << (B_DENY + b));
+            }
+            if (add_mask) lock_bitmask(e->fd, add_mask, F_RDLCK);
+            o->u.file.share_bits = (uint8_t)((acc & 7u) | ((deny & 7u) << 3));
+            entry_ref(e);
+            __atomic_store_n(&o->u.file.share, (tt_share *)e, __ATOMIC_RELEASE);
+        }
     }
     release(e);
     return err;
+}
+DWORD tt_share_open(tt_object *o, DWORD access, DWORD share, bool delete_on_close)
+{
+    return tt_share_open_st(o, access, share, delete_on_close, nullptr);
 }
 /* would an open of the file (dev/ino) with these rights and share mode succeed now? 0 or the error
  * tt_share_open would give, without opening anything: for readers that would open and close at once
@@ -482,18 +656,14 @@ DWORD tt_share_check(dev_t dev, ino_t ino, DWORD access, DWORD share)
     if (entry *known = lookup_entry(dev, ino)) {
         entry_lock(known);
         if (!known->removed && known->fd >= 0) {
-            /* the process' own entry, still the lock file at the path: the state without the guard (a
-             * check races with opens anyway) */
-            lock_name lp;
-            struct stat a, st;
-            if (known->cnt[B_OPEN] || (!fstat(known->fd, &a) && !stat(lock_path_in(lp, dev, ino), &st) && a.st_ino == st.st_ino && a.st_dev == st.st_dev)) {
-                DWORD r = (!known->cnt[B_OPEN] && !others(known->fd, B_OPEN)) ? 0
-                        : pending(known) ? ERROR_ACCESS_DENIED
-                        : (acc && conflict(known, acc, deny)) ? ERROR_SHARING_VIOLATION_ : 0;
-                entry_unlock(known);
-                entry_unref(known);
-                return r;
-            }
+            /* B_PIN keeps the lock file live while known is in entries. */
+            bool other = others(known->fd, B_OPEN);
+            DWORD r = (!known->cnt[B_OPEN] && !other) ? 0
+                    : pending(known) ? ERROR_ACCESS_DENIED
+                    : (acc && (other ? conflict(known, acc, deny) : conflict_local(known, acc, deny))) ? ERROR_SHARING_VIOLATION_ : 0;
+            entry_unlock(known);
+            entry_unref(known);
+            return r;
         }
         entry_unlock(known);
         entry_unref(known);
@@ -518,17 +688,24 @@ void tt_share_adopt(tt_object *o, uint8_t acc, uint8_t deny)
     entry *e = attach(st.st_dev, st.st_ino);
     if (!e) return;
     if (__atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE)) { release(e); return; }
-    count(e, B_OPEN, 1);
-    for (int b = 0; b < 3; b++) { if (acc >> b & 1) count(e, B_ACC + b, 1); if (deny >> b & 1) count(e, B_DENY + b, 1); }
+    uint8_t add_mask = 0;
+    if (e->cnt[B_OPEN]++ == 0) add_mask |= (uint8_t)(1u << B_OPEN);
+    for (int b = 0; b < 3; b++) {
+        if ((acc >> b & 1) && e->cnt[B_ACC + b]++ == 0) add_mask |= (uint8_t)(1u << (B_ACC + b));
+        if ((deny >> b & 1) && e->cnt[B_DENY + b]++ == 0) add_mask |= (uint8_t)(1u << (B_DENY + b));
+    }
+    if (add_mask) lock_bitmask(e->fd, add_mask, F_RDLCK);
+    o->u.file.share_bits = (uint8_t)((acc & 7u) | ((deny & 7u) << 3));
     entry_ref(e);
-    __atomic_store_n(&o->u.file.share, new tt_share{ e, acc, deny }, __ATOMIC_RELEASE);
+    __atomic_store_n(&o->u.file.share, (tt_share *)e, __ATOMIC_RELEASE);
     release(e);
 }
 bool tt_share_info(tt_object *o, uint8_t *acc, uint8_t *deny)
 {
     tt_share *s = __atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE);
     if (!s) return false;
-    *acc = s->acc; *deny = s->deny;
+    uint8_t bits = o->u.file.share_bits;
+    *acc = bits & 7u; *deny = (bits >> 3) & 7u;
     return true;
 }
 
@@ -543,21 +720,66 @@ void tt_share_close(tt_object *o)
         o->u.file.delete_on_close = o->u.file.posix_delete = false;
     }
     if (tt_share *s = __atomic_exchange_n(&o->u.file.share, (tt_share *)NULL, __ATOMIC_ACQ_REL)) {
-        entry *e = s->e;   /* transfers s's ref on e to release(e) */
+        entry *e = (entry *)s;   /* transfers o->u.file.share's ref on e to release */
+        uint8_t bits = o->u.file.share_bits;
+        uint8_t acc = bits & 7u, deny = (bits >> 3) & 7u;
         entry_lock(e);
+        share_hint *h = __atomic_load_n(&hint_ptr, __ATOMIC_ACQUIRE);
+        if (!o->u.file.posix_delete && !o->u.file.delete_on_close && h &&
+            __builtin_expect(!__atomic_load_n(&h->multi, __ATOMIC_ACQUIRE) &&
+                             !__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE), 1)) {
+            uint8_t drop_mask = 0;
+            if (--e->cnt[B_OPEN] == 0) drop_mask |= (uint8_t)(1u << B_OPEN);
+            for (int b = 0; b < 3; b++) {
+                if ((acc >> b & 1) && --e->cnt[B_ACC + b] == 0) drop_mask |= (uint8_t)(1u << (B_ACC + b));
+                if ((deny >> b & 1) && --e->cnt[B_DENY + b] == 0) drop_mask |= (uint8_t)(1u << (B_DENY + b));
+            }
+            if (e->cnt[B_OPEN] == 0 && !e->cnt[B_IMAGE]) lk_range(e->fd, F_OFD_SETLK, F_UNLCK, 1, 7);
+            else if (drop_mask) lock_bitmask(e->fd, drop_mask, F_UNLCK);
+            if (__builtin_expect(__atomic_load_n(&h->del_pending, __ATOMIC_SEQ_CST) != 0, 0)) {
+                guard(e->fd);
+                if (!e->cnt[B_OPEN] && !others(e->fd, B_OPEN) && pending_raw(e)) {
+                    std::string name;
+                    if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);
+                    set_pending(e, false);
+                }
+                unguard(e->fd);
+            }
+            if (e->cnt[B_OPEN] == 0 && e->fd >= 0) idle_add(e);
+            entry_unlock(e);
+            entry_unref(e);
+            trim_idle();
+            return;
+        }
         guard(e->fd);
         std::string name;
         if (o->u.file.posix_delete) {
             if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);
             set_pending(e, false);   /* done: the name is gone, the other handles keep the file */
         } else if (o->u.file.delete_on_close) set_pending(e, true);
-        count(e, B_OPEN, -1);
-        for (int b = 0; b < 3; b++) { if (s->acc >> b & 1) count(e, B_ACC + b, -1); if (s->deny >> b & 1) count(e, B_DENY + b, -1); }
-        if (!e->cnt[B_OPEN] && !others(e->fd, B_OPEN) && pending(e)) {
+        uint8_t drop_mask = 0;
+        if (--e->cnt[B_OPEN] == 0) drop_mask |= (uint8_t)(1u << B_OPEN);
+        for (int b = 0; b < 3; b++) {
+            if ((acc >> b & 1) && --e->cnt[B_ACC + b] == 0) drop_mask |= (uint8_t)(1u << (B_ACC + b));
+            if ((deny >> b & 1) && --e->cnt[B_DENY + b] == 0) drop_mask |= (uint8_t)(1u << (B_DENY + b));
+        }
+        if (!e->cnt[B_OPEN] && !e->cnt[B_IMAGE]) {
+            if (pending(e) && !others(e->fd, B_OPEN)) {
+                if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
+                set_pending(e, false);
+            }
+            if (e->fd >= 0) idle_add(e);
+            lk_range(e->fd, F_OFD_SETLK, F_UNLCK, 0, 8);   /* release B_GUARD + B_ACC + B_DENY + B_OPEN in one syscall */
+            entry_unlock(e);
+            entry_unref(e);
+            trim_idle();
+            return;
+        }
+        if (drop_mask) lock_bitmask(e->fd, drop_mask, F_UNLCK);
+        if (!e->cnt[B_OPEN] && pending(e) && !others(e->fd, B_OPEN)) {
             if (tt_fd_path(fd, &name)) remove_name(name.c_str(), e->dev, e->ino);   /* a non-empty directory stays */
             set_pending(e, false);
         }
-        delete s;
         release(e);
         return;
     }
@@ -578,7 +800,7 @@ bool tt_share_delete_pending(tt_object *o, nlink_t nlink)
     if (nlink == 0) return true;
     tt_share *s = __atomic_load_n(&o->u.file.share, __ATOMIC_ACQUIRE);
     if (!s) return false;
-    entry *e = s->e;
+    entry *e = (entry *)s;
     entry_lock(e);
     bool r = o->u.file.posix_delete || (e->fd >= 0 && pending(e));
     entry_unlock(e);
@@ -589,6 +811,9 @@ bool tt_share_delete_pending(tt_object *o, nlink_t nlink)
  * valid while some open of it is left in any process. Makes no lock file. */
 bool tt_share_path_delete_pending(dev_t dev, ino_t ino)
 {
+    share_hint *h = get_hint();
+    if (h && __builtin_expect(!__atomic_load_n(&h->del_pending, __ATOMIC_ACQUIRE), 1))
+        return false;
     if (entry *e = lookup_entry(dev, ino)) {
         entry_lock(e);
         if (!e->removed && e->fd >= 0) {
@@ -660,7 +885,7 @@ NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags)
         o->u.file.delete_on_close = flags & 1;
         return 0;
     }
-    entry *e = s->e;
+    entry *e = (entry *)s;
     entry_lock(e);
     guard(e->fd);
     if ((flags & 1) && held(e, B_IMAGE)) {   /* a running image */
@@ -758,7 +983,10 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
     }
     if (!st) {
         /* replacing another hard link of the file: rename(2) does nothing there, the source name goes */
-        if (one_file && !same) { if (unlink(src)) st = errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A; }
+        if (one_file && !same) {
+            if (unlink(src)) st = errno == EACCES || errno == EPERM ? ST_ACCESS_DENIED : (NTSTATUS)0xC000003A;
+            else tt_ci_cache_invalidate_dir(src);
+        }
         else if (target && !same && S_ISDIR(ss.st_mode) && !S_ISDIR(ds.st_mode)) {
             /* Windows allows replacing a non-open, non-readonly file with a directory; POSIX rename(2) rejects it with ENOTDIR.
              * Exchange atomically first so dst is never lost if src->dst fails (e.g. moving a dir into itself: EINVAL). */
@@ -838,7 +1066,7 @@ NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *c
         if (!(flags & 1)) return ST_NAME_COLLISION;
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
         if (ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) {
-            if (strcmp(dst, final_dst) != 0) (void)rename(dst, final_dst);
+            if (strcmp(dst, final_dst) != 0 && !rename(dst, final_dst)) tt_ci_cache_invalidate_dir(final_dst);
             return 0;   /* already a name of the file (casing updated if requested) */
         }
     }
@@ -893,7 +1121,7 @@ const void *tt_share_image_by_inode(const char *path)
 {
     struct stat st;
     if (!path || stat(path, &st) || !S_ISREG(st.st_mode)) return nullptr;
-    tt::ScopedRdLock rl(share_rwlock);
+    tt::ScopedLock il(images_mu);
     for (const auto &h : images) {
         if (h.e && h.e->dev == st.st_dev && h.e->ino == st.st_ino) return h.key;
     }
@@ -908,7 +1136,7 @@ void tt_share_image_add(const void *key, const char *path)
     count(e, B_OPEN, 1); count(e, B_DENY + 1, 1); count(e, B_IMAGE, 1);
     entry_ref(e);
     {
-        tt::ScopedWrLock wl(share_rwlock);
+        tt::ScopedLock il(images_mu);
         images.push_back({ key, e });
     }
     release(e);
@@ -917,7 +1145,7 @@ void tt_share_image_remove(const void *key)
 {
     entry *e = nullptr;
     {
-        tt::ScopedWrLock wl(share_rwlock);
+        tt::ScopedLock il(images_mu);
         for (size_t i = 0; i < images.size(); i++) {
             if (images[i].key != key) continue;
             e = images[i].e;
@@ -945,7 +1173,7 @@ bool tt_share_datafile_add_fd(const void *key, int fd)
     count(e, B_OPEN, 1); count(e, B_DENY + 1, 1);
     entry_ref(e);
     {
-        tt::ScopedWrLock wl(share_rwlock);
+        tt::ScopedLock il(images_mu);
         df_excl.push_back({ key, e });
     }
     release(e);
@@ -955,7 +1183,7 @@ void tt_share_datafile_remove(const void *key)
 {
     entry *e = nullptr;
     {
-        tt::ScopedWrLock wl(share_rwlock);
+        tt::ScopedLock il(images_mu);
         for (size_t i = 0; i < df_excl.size(); i++) {
             if (df_excl[i].key != key) continue;
             e = df_excl[i].e;
@@ -974,23 +1202,35 @@ void tt_share_datafile_remove(const void *key)
  * the lock, another process the guard) */
 void tt_share_exit(void)
 {
-    if (pthread_rwlock_trywrlock(&share_rwlock)) return;
+    if (pthread_mutex_trylock(&idle_mu)) return;
     std::vector<entry *> to_drop;
-    to_drop.swap(idle);
-    for (entry *e : to_drop) { e->idle = false; entry_ref(e); }
-    pthread_rwlock_unlock(&share_rwlock);
+    for (entry *e = idle_head; e; ) {
+        entry *next = e->idle_next;
+        e->idle_prev = e->idle_next = nullptr;
+        e->idle = false;
+        entry_ref(e);
+        to_drop.push_back(e);
+        e = next;
+    }
+    idle_head = idle_tail = nullptr;
+    __atomic_store_n(&idle_count, 0, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&idle_mu);
     for (entry *e : to_drop) {
         if (pthread_mutex_trylock(&e->mu) == 0) {
             bool drop_tbl = false;
             if (!e->removed && e->cnt[B_OPEN] == 0 && e->fd >= 0) {
-                if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD)) unlink_if_same(e);
+                if (lk(e->fd, F_OFD_SETLK, F_WRLCK, B_GUARD)) {
+                    lk(e->fd, F_OFD_SETLK, F_UNLCK, B_PIN);
+                    unlink_if_same(e);
+                }
                 close(e->fd);
                 e->fd = -1;
-                if (pthread_rwlock_trywrlock(&share_rwlock) == 0) {
+                shard &sh = shard_for(e->dev, e->ino);
+                if (pthread_rwlock_trywrlock(&sh.mu) == 0) {
                     e->removed = true;
-                    auto it = entries.find({ e->dev, e->ino });
-                    if (it != entries.end() && it->second == e) { entries.erase(it); drop_tbl = true; }
-                    pthread_rwlock_unlock(&share_rwlock);
+                    auto it = sh.entries.find({ e->dev, e->ino });
+                    if (it != sh.entries.end() && it->second == e) { sh.entries.erase(it); drop_tbl = true; }
+                    pthread_rwlock_unlock(&sh.mu);
                 }
             }
             pthread_mutex_unlock(&e->mu);
