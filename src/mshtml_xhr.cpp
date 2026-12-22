@@ -1,0 +1,1697 @@
+/*
+ * MSHTML IHTMLXMLHttpRequest / IHTMLXMLHttpRequest2 / IHTMLXMLHttpRequestFactory
+ * and IHTMLXDomainRequest / IHTMLXDomainRequestFactory, backed by Titania's native
+ * HTTP engine (src/http.cpp) with apartment-thread HWND_MESSAGE event dispatch.
+ */
+#include "mshtml_internal.h"
+#include "http.h"
+#include "util/ascii.h"
+#include "util/str_conv.h"
+#include "util/com_box.h"
+
+#include <cstring>
+#include <deque>
+#include <new>
+#include <pthread.h>
+#include <strings.h>
+#include <utility>
+#include <vector>
+
+extern HRESULT tt_VariantChangeType(VARIANT *dst, const VARIANT *src, USHORT flags, VARTYPE vt);
+extern bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+
+namespace tt_mshtml {
+
+static constexpr WORD kDispMethod = 1; /* DISPATCH_METHOD */
+static constexpr HRESULT kEAbort = (HRESULT)0x80004004u; /* E_ABORT */
+
+#define XHR_GUID(name, l, w1, w2, b0,b1,b2,b3,b4,b5,b6,b7) \
+    static constexpr GUID name = { l, w1, w2, { b0,b1,b2,b3,b4,b5,b6,b7 } }
+
+XHR_GUID(IID_IDispatch_x,                  0x00020400, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+XHR_GUID(IID_ITypeInfo_x,                  0x00020401, 0x0000, 0x0000, 0xC0,0x00, 0x00,0x00,0x00,0x00,0x00,0x46);
+XHR_GUID(IID_IDispatchEx_x,                0xA6EF9860, 0xC720, 0x11D0, 0x93,0x37, 0x00,0xA0,0xC9,0x0D,0xCA,0xA9);
+XHR_GUID(IID_IHTMLXMLHttpRequest_x,        0x3051040A, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(IID_IHTMLXMLHttpRequest2_x,       0x30510482, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(IID_IHTMLXMLHttpRequestFactory_x, 0x3051040C, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(DIID_DispHTMLXMLHttpRequest_x,    0x3050F596, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(IID_IHTMLXDomainRequest_x,        0x30510454, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(IID_IHTMLXDomainRequestFactory_x, 0x30510456, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(DIID_DispXDomainRequest_x,        0x3050F599, 0x98B5, 0x11CF, 0xBB,0x82, 0x00,0xAA,0x00,0xBD,0xCE,0x0B);
+XHR_GUID(CLSID_DOMDocument_x,              0x2933BF90, 0x7B36, 0x11D2, 0xB2,0x0E, 0x00,0xC0,0x4F,0x98,0x3E,0x60);
+XHR_GUID(IID_IXMLDOMDocument_x,            0x2933BF81, 0x7B36, 0x11D2, 0xB2,0x0E, 0x00,0xC0,0x4F,0x98,0x3E,0x60);
+XHR_GUID(IID_IObjectSafety_x,              0xCB5BDC81, 0x93C1, 0x11CF, 0x8F,0x20, 0x00,0x80,0x5F,0x2C,0xD0,0x64);
+
+/* Exact DISPIDs from mshtmdid.h */
+static constexpr DISPID kDispidThis = -613;
+static constexpr DISPID kDispidNormalFirst = 1000;
+static constexpr DISPID kDispidEvents = -2147412080; /* DISPID_EVENTS = DISPID_XOBJ_BASE(0x80010000) + 0x1770 = 0x80011770 */
+
+/* Interfaces (named namespace -> immune to GCC anonymous-namespace IPA devirtualization) */
+
+struct IDispatchEx_x : IDispatch {
+    virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
+    virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                                    VARIANT *pvarRes, EXCEPINFO *pei, void *pspCaller) = 0;
+    virtual HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) = 0;
+    virtual HRESULT WINAPI DeleteMemberByDispID(DISPID id) = 0;
+    virtual HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) = 0;
+    virtual HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) = 0;
+    virtual HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) = 0;
+    virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) = 0;
+};
+
+struct IObjectSafety_x : tt::IUnknown {
+    virtual HRESULT WINAPI GetInterfaceSafetyOptions(const GUID &riid, DWORD *pdwSupported, DWORD *pdwEnabled) = 0;
+    virtual HRESULT WINAPI SetInterfaceSafetyOptions(const GUID &riid, DWORD dwOptionSetMask, DWORD dwEnabledOptions) = 0;
+};
+
+struct IHTMLXMLHttpRequest_x : IDispatch {
+    virtual HRESULT WINAPI get_readyState(LONG *p) = 0;
+    virtual HRESULT WINAPI get_responseBody(VARIANT *p) = 0;
+    virtual HRESULT WINAPI get_responseText(BSTR *p) = 0;
+    virtual HRESULT WINAPI get_responseXML(IDispatch **p) = 0;
+    virtual HRESULT WINAPI get_status(LONG *p) = 0;
+    virtual HRESULT WINAPI get_statusText(BSTR *p) = 0;
+    virtual HRESULT WINAPI put_onreadystatechange(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_onreadystatechange(VARIANT *p) = 0;
+    virtual HRESULT WINAPI abort() = 0;
+    virtual HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl, VARIANT varAsync, VARIANT varUser, VARIANT varPassword) = 0;
+    virtual HRESULT WINAPI send(VARIANT varBody) = 0;
+    virtual HRESULT WINAPI getAllResponseHeaders(BSTR *p) = 0;
+    virtual HRESULT WINAPI getResponseHeader(BSTR bstrHeader, BSTR *p) = 0;
+    virtual HRESULT WINAPI setRequestHeader(BSTR bstrHeader, BSTR bstrValue) = 0;
+};
+
+struct IHTMLXMLHttpRequest2_x : IDispatch {
+    virtual HRESULT WINAPI put_timeout(LONG v) = 0;
+    virtual HRESULT WINAPI get_timeout(LONG *p) = 0;
+    virtual HRESULT WINAPI put_ontimeout(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_ontimeout(VARIANT *p) = 0;
+};
+
+struct IHTMLXMLHttpRequestFactory_x : IDispatch {
+    virtual HRESULT WINAPI create(IHTMLXMLHttpRequest_x **p) = 0;
+};
+
+struct IHTMLXDomainRequest_x : IDispatch {
+    virtual HRESULT WINAPI get_responseText(BSTR *p) = 0;
+    virtual HRESULT WINAPI put_timeout(LONG v) = 0;
+    virtual HRESULT WINAPI get_timeout(LONG *p) = 0;
+    virtual HRESULT WINAPI get_contentType(BSTR *p) = 0;
+    virtual HRESULT WINAPI put_onprogress(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_onprogress(VARIANT *p) = 0;
+    virtual HRESULT WINAPI put_onerror(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_onerror(VARIANT *p) = 0;
+    virtual HRESULT WINAPI put_ontimeout(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_ontimeout(VARIANT *p) = 0;
+    virtual HRESULT WINAPI put_onload(VARIANT v) = 0;
+    virtual HRESULT WINAPI get_onload(VARIANT *p) = 0;
+    virtual HRESULT WINAPI abort() = 0;
+    virtual HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl) = 0;
+    virtual HRESULT WINAPI send(VARIANT varBody) = 0;
+};
+
+struct IHTMLXDomainRequestFactory_x : IDispatch {
+    virtual HRESULT WINAPI create(IHTMLXDomainRequest_x **p) = 0;
+};
+
+/* ================================================================== Minimal ITypeInfo */
+
+class SimpleDispTypeInfo final : public ::ITypeInfo {
+    LONG refs_ = 1;
+    GUID diid_;
+    ~SimpleDispTypeInfo() = default;
+public:
+    explicit SimpleDispTypeInfo(const GUID &diid) : diid_(diid) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_ITypeInfo_x) {
+            AddRef(); *ppv = static_cast<::ITypeInfo *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeAttr(TYPEATTR **pp) override
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        auto *ta = (TYPEATTR *)tt_heap_alloc(sizeof(TYPEATTR), true);
+        if (!ta) return E_OUTOFMEMORY;
+        ta->guid = diid_;
+        ta->typekind = 4; /* TKIND_DISPATCH */
+        *pp = ta;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeComp(ITypeComp **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetFuncDesc(UINT, FUNCDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetVarDesc(UINT, VARDESC **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetNames(MEMBERID, BSTR *, UINT, UINT *pc) override { if (pc && tt_mem_writable(pc, sizeof(UINT))) *pc = 0; return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeOfImplType(UINT, HREFTYPE *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetImplTypeFlags(UINT, INT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(WCHAR **, UINT, MEMBERID *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(void *, MEMBERID, WORD, DISPPARAMS *, VARIANT *, EXCEPINFO *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDocumentation(MEMBERID, BSTR *, BSTR *, DWORD *, BSTR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetDllEntry(MEMBERID, int, BSTR *, BSTR *, WORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetRefTypeInfo(HREFTYPE, ::ITypeInfo **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI AddressOfMember(MEMBERID, int, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *, const GUID &, void **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetMops(MEMBERID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetContainingTypeLib(ITypeLib **p, UINT *i) override
+    {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        if (i && tt_mem_writable(i, sizeof(UINT))) *i = 0;
+        return E_NOTIMPL;
+    }
+    void WINAPI ReleaseTypeAttr(TYPEATTR *p) override { if (p) tt_heap_free(p); }
+    void WINAPI ReleaseFuncDesc(FUNCDESC *) override {}
+    void WINAPI ReleaseVarDesc(VARDESC *) override {}
+};
+
+HRESULT tt_mshtml_create_disp_typeinfo(const GUID &diid, ::ITypeInfo **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *ti = new (std::nothrow) SimpleDispTypeInfo(diid);
+    if (!ti) return E_OUTOFMEMORY;
+    *out = ti;
+    return S_OK;
+}
+
+/* ================================================================== Apartment-thread HWND_MESSAGE dispatch */
+
+enum : UINT {
+    WM_MSHTML_DOC_READY = 0x0400 + 0x61,
+    WM_MSHTML_XHR_STATE = 0x0400 + 0x62,
+    WM_MSHTML_XDR_DONE  = 0x0400 + 0x63,
+};
+
+class HtmlXhrObj;
+class HtmlXdrObj;
+static void deliver_xhr_msg(HtmlXhrObj *x, WPARAM wp);
+static void deliver_xdr_msg(HtmlXdrObj *x, WPARAM wp);
+
+static LRESULT WINAPI mshtml_msg_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_MSHTML_DOC_READY && lp) {
+        auto *host = reinterpret_cast<IMshtmlDocumentHost *>(lp);
+        host->host_fire_readystate_notify();
+        host->host_release();
+        return 0;
+    }
+    if (msg == WM_MSHTML_XHR_STATE && lp) {
+        deliver_xhr_msg(reinterpret_cast<HtmlXhrObj *>(lp), wp);
+        return 0;
+    }
+    if (msg == WM_MSHTML_XDR_DONE && lp) {
+        deliver_xdr_msg(reinterpret_cast<HtmlXdrObj *>(lp), wp);
+        return 0;
+    }
+    typedef LRESULT (WINAPI *def_fn)(HWND, UINT, WPARAM, LPARAM);
+    static void *def_slot_;
+    def_fn const def = (def_fn)tt_cached_builtin(&def_slot_, "user32", "DefWindowProcW");
+    return def ? def(h, msg, wp, lp) : 0;
+}
+
+TT_IMAGE_PROCS("mshtml", wndproc_mshtml_async, (void *)mshtml_msg_wndproc)
+
+static __thread HWND t_mshtml_wnd = nullptr;
+
+static HWND mshtml_thread_window()
+{
+    typedef BOOL (WINAPI *is_window_fn)(HWND);
+    static void *is_window_slot_;
+    is_window_fn const is_window = (is_window_fn)tt_cached_builtin(&is_window_slot_, "user32", "IsWindow");
+    if (t_mshtml_wnd && is_window && is_window(t_mshtml_wnd)) return t_mshtml_wnd;
+
+    static const WCHAR kCls[] = { 'T','T','M','S','H','T','M','L','A','S','Y','N','C', 0 };
+    struct WNDCLASSW_x { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; };
+    typedef WORD (WINAPI *reg_fn)(const WNDCLASSW_x *);
+    typedef HWND (WINAPI *create_fn)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *);
+    static void *reg_slot_;
+    static void *create_slot_;
+    reg_fn const reg = (reg_fn)tt_cached_builtin(&reg_slot_, "user32", "RegisterClassW");
+    create_fn const create = (create_fn)tt_cached_builtin(&create_slot_, "user32", "CreateWindowExW");
+    if (!reg || !create) return nullptr;
+
+    static bool mod_loaded = false;
+    if (!__atomic_load_n(&mod_loaded, __ATOMIC_ACQUIRE)) {
+        if (tt_load_library("mshtml.dll", nullptr))
+            __atomic_store_n(&mod_loaded, true, __ATOMIC_RELEASE);
+    }
+    WNDCLASSW_x wc = {};
+    wc.proc = (void *)mshtml_msg_wndproc;
+    wc.name = kCls;
+    reg(&wc);
+    t_mshtml_wnd = create(0, kCls, kCls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    return t_mshtml_wnd;
+}
+
+void tt_mshtml_post_doc_ready(IMshtmlDocumentHost *host)
+{
+    if (!host) return;
+    HWND w = mshtml_thread_window();
+    if (!w) return;
+    host->host_addref();
+    if (!tt_post_native(w, WM_MSHTML_DOC_READY, 0, (LPARAM)host))
+        host->host_release();
+}
+
+/* ================================================================== Helpers */
+
+static bool read_bstr_x(BSTR b, std::u16string &out, size_t max_len = 65536)
+{
+    out.clear();
+    if (!b) return true;
+    return tt_read_guest_wstr(reinterpret_cast<const WCHAR *>(b), out, max_len);
+}
+
+static BSTR utf8_to_bstr(const std::string &s)
+{
+    std::u16string u16 = tt_utf8_to_u16(s);
+    return tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(u16.c_str()), (UINT)u16.size());
+}
+
+static std::string decode_response_text_u8(const std::string &body)
+{
+    /* Strip UTF-8 BOM if present */
+    if (body.size() >= 3 && (uint8_t)body[0] == 0xEF && (uint8_t)body[1] == 0xBB && (uint8_t)body[2] == 0xBF)
+        return body.substr(3);
+    return body;
+}
+
+static std::string resolve_xhr_url(const std::u16string &base_u16, const std::u16string &req_u16)
+{
+    if (req_u16.find(u"://") != std::u16string::npos || base_u16.empty())
+        return tt_u16_to_utf8(req_u16);
+    typedef HRESULT (WINAPI *comb_fn)(const WCHAR *, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD *, DWORD);
+    static void *comb_slot_;
+    comb_fn const comb = (comb_fn)tt_cached_builtin(&comb_slot_, "urlmon", "CoInternetCombineUrl");
+    if (comb) {
+        WCHAR buf[4096] = {};
+        DWORD cch = 0;
+        HRESULT hr = comb(reinterpret_cast<const WCHAR *>(base_u16.c_str()),
+                          reinterpret_cast<const WCHAR *>(req_u16.c_str()),
+                          0, buf, 4096, &cch, 0);
+        if (hr >= 0 && buf[0])
+            return tt_u16_to_utf8(reinterpret_cast<const char16_t *>(buf), tt_wcslen(buf));
+    }
+    return tt_u16_to_utf8(req_u16);
+}
+
+static HRESULT extract_body_bytes(const VARIANT &in, std::string &out, bool *is_text)
+{
+    if (is_text) *is_text = false;
+    VARIANT v = in;
+    if (v.vt == (VT_VARIANT | VT_BYREF)) {
+        if (!v.pvarVal || !tt_mem_readable(v.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        memcpy(&v, v.pvarVal, sizeof(v));
+    }
+    switch (v.vt) {
+    case VT_EMPTY:
+    case VT_NULL:
+    case VT_ERROR:
+        return S_OK;
+    case VT_BSTR: {
+        std::u16string u16;
+        if (v.bstrVal && !read_bstr_x(v.bstrVal, u16, 16u * 1024u * 1024u)) return E_INVALIDARG;
+        out = tt_u16_to_utf8(u16);
+        if (is_text) *is_text = true;
+        return S_OK;
+    }
+    case VT_ARRAY | VT_UI1:
+    case VT_ARRAY | VT_I1:
+        if (v.parray) {
+            if (!tt_mem_readable(v.parray, sizeof(SAFEARRAY))) return E_INVALIDARG;
+            SAFEARRAY sa{};
+            memcpy(&sa, v.parray, sizeof(sa));
+            if (sa.cDims < 1) return E_INVALIDARG;
+            ULONG n = sa.rgsabound[0].cElements;
+            if (n > 64u * 1024u * 1024u) return E_OUTOFMEMORY;
+            if (n > 0) {
+                if (!sa.pvData || !tt_mem_readable(sa.pvData, n)) return E_INVALIDARG;
+                out.assign(static_cast<const char *>(sa.pvData), n);
+            }
+        }
+        return S_OK;
+    default: {
+        VARIANT c;
+        tt_VariantInit(&c);
+        if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_INVALIDARG;
+        std::u16string u16;
+        if (c.bstrVal) read_bstr_x(c.bstrVal, u16, 16u * 1024u * 1024u);
+        tt_VariantClear(&c);
+        out = tt_u16_to_utf8(u16);
+        if (is_text) *is_text = true;
+        return S_OK;
+    }
+    }
+}
+
+/* Invoke an MSHTML event handler (onreadystatechange / onload / onerror / ontimeout / onprogress)
+ * using IE/Win11's exact IDispatchEx::InvokeEx(DISPID_VALUE, DISPATCH_METHOD, DISPID_THIS=self) convention,
+ * falling back to IDispatch::Invoke when the handler does not implement IDispatchEx.
+ * MUST be called off-lock. */
+static void invoke_mshtml_event_handler(IDispatch *handler, IDispatch *self_disp)
+{
+    if (!handler || !tt_probe_com_iface(handler, 7, true)) return;
+
+    void *dispex_raw = nullptr;
+    HRESULT qhr = E_NOINTERFACE;
+    { tt::AppCall ac; qhr = handler->QueryInterface(IID_IDispatchEx_x, &dispex_raw); }
+    if (qhr >= 0 && dispex_raw && tt_probe_com_iface(dispex_raw, 9, true)) {
+        auto *dispex = static_cast<IDispatchEx_x *>(dispex_raw);
+        VARIANT vthis;
+        tt_VariantInit(&vthis);
+        vthis.vt = VT_DISPATCH;
+        vthis.pdispVal = self_disp;
+        DISPID named = kDispidThis;
+        DISPPARAMS dp{};
+        dp.rgvarg = &vthis;
+        dp.rgdispidNamedArgs = &named;
+        dp.cArgs = 1;
+        dp.cNamedArgs = 1;
+        VARIANT vres;
+        tt_VariantInit(&vres);
+        EXCEPINFO ei{};
+        { tt::AppCall ac; dispex->InvokeEx(0 /* DISPID_VALUE */, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
+        tt_VariantClear(&vres);
+        { tt::AppCall ac; dispex->Release(); }
+        return;
+    }
+    if (dispex_raw && tt_probe_com_iface(dispex_raw, 3, true)) {
+        tt::AppCall ac;
+        static_cast<tt::IUnknown *>(dispex_raw)->Release();
+    }
+
+    static const GUID kNullGuid = {};
+    DISPPARAMS dp{};
+    VARIANT vres;
+    tt_VariantInit(&vres);
+    EXCEPINFO ei{};
+    { tt::AppCall ac; handler->Invoke(0, kNullGuid, 0, kDispMethod, &dp, &vres, &ei, nullptr); }
+    tt_VariantClear(&vres);
+}
+
+static HRESULT set_handler_var(pthread_mutex_t &mu, tt::ComBox<IDispatch> &slot, const VARIANT &v)
+{
+    VARIANT src = v;
+    if (src.vt == (VT_VARIANT | VT_BYREF)) {
+        if (!src.pvarVal || !tt_mem_readable(src.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+        memcpy(&src, src.pvarVal, sizeof(src));
+    }
+    tt::ComBox<IDispatch> next;
+    if (src.vt == VT_DISPATCH && src.pdispVal) {
+        if (!tt_probe_com_iface(src.pdispVal, 7, true)) return E_INVALIDARG;
+        auto *node = tt::ComBoxNode<IDispatch>::retain(src.pdispVal);
+        if (!node) return E_OUTOFMEMORY;
+        next = tt::ComBox<IDispatch>(node);
+    } else if (src.vt != VT_NULL && src.vt != VT_EMPTY && src.vt != VT_DISPATCH) {
+        return E_INVALIDARG;
+    }
+    tt::ComBox<IDispatch> old;
+    {
+        tt::ScopedLock l(mu);
+        old = std::move(slot);
+        slot = std::move(next);
+    }
+    return S_OK;
+}
+
+static HRESULT get_handler_var(pthread_mutex_t &mu, const tt::ComBox<IDispatch> &slot, VARIANT *p)
+{
+    if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
+    tt_VariantInit(p);
+    tt::ComBox<IDispatch> snap;
+    { tt::ScopedLock l(mu); snap = slot; }
+    IDispatch *d = snap.get();
+    if (!d) {
+        p->vt = VT_NULL;
+        return S_OK;
+    }
+    tt::com_addref_safe(d);
+    p->vt = VT_DISPATCH;
+    p->pdispVal = d;
+    return S_OK;
+}
+
+static HRESULT read_http_body_all(tt_http_req *r, std::string &out)
+{
+    std::vector<char> buf(65536);
+    for (;;) {
+        long n = tt_http_read(r, buf.data(), buf.size(), true);
+        if (n < 0) return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
+        if (n == 0) return S_OK;
+        if (out.size() + (size_t)n > 128u * 1024u * 1024u) return E_OUTOFMEMORY;
+        out.append(buf.data(), (size_t)n);
+    }
+}
+
+/* ================================================================== HtmlXhrObj */
+
+class HtmlXhrObj final : public IHTMLXMLHttpRequest_x {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IMshtmlDocumentHost *host_;
+
+    /* State */
+    LONG ready_state_ = 0;
+    bool async_mode_ = true;
+    bool in_flight_ = false;
+    LONG timeout_ms_ = 0;
+    unsigned gen_ = 0;
+    tt_http_req *cur_req_ = nullptr;
+    std::deque<LONG> pending_states_;
+
+    /* Request */
+    std::string method_;
+    std::string url_;
+    std::string user_;
+    std::string pass_;
+    std::vector<std::pair<std::string, std::string>> req_headers_;
+
+    /* Response */
+    LONG status_ = 0;
+    std::string status_text_;
+    std::vector<std::pair<std::string, std::string>> resp_headers_;
+    std::string raw_headers_;
+    std::string resp_body_;
+
+    /* Handlers */
+    tt::ComBox<IDispatch> onreadystatechange_;
+    tt::ComBox<IDispatch> ontimeout_;
+
+    struct Xhr2Sub final : public IHTMLXMLHttpRequest2_x {
+        HtmlXhrObj *o_;
+        explicit Xhr2Sub(HtmlXhrObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, n, c, l, d); }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
+        HRESULT WINAPI put_timeout(LONG v) override
+        {
+            if (v < 0) return E_INVALIDARG;
+            tt::ScopedLock l(o_->mu_);
+            o_->timeout_ms_ = v;
+            return S_OK;
+        }
+        HRESULT WINAPI get_timeout(LONG *p) override
+        {
+            if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+            tt::ScopedLock l(o_->mu_);
+            *p = o_->timeout_ms_;
+            return S_OK;
+        }
+        HRESULT WINAPI put_ontimeout(VARIANT v) override { return set_handler_var(o_->mu_, o_->ontimeout_, v); }
+        HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(o_->mu_, o_->ontimeout_, p); }
+    };
+
+    struct DispExSub final : public IDispatchEx_x {
+        HtmlXhrObj *o_;
+        explicit DispExSub(HtmlXhrObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, n, c, l, d); }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
+        HRESULT WINAPI GetDispID(BSTR bstrName, DWORD, DISPID *pid) override
+        {
+            if (!pid || !tt_mem_writable(pid, sizeof(DISPID))) return E_POINTER;
+            *pid = -1;
+            WCHAR *nm = reinterpret_cast<WCHAR *>(bstrName);
+            return o_->GetIDsOfNames(IID_IUnknown, &nm, 1, 0, pid);
+        }
+        HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                                VARIANT *pvarRes, EXCEPINFO *pei, void *) override
+        {
+            return o_->Invoke(id, IID_IUnknown, lcid, wFlags, pdp, pvarRes, pei, nullptr);
+        }
+        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    };
+
+    Xhr2Sub xhr2_{ this };
+    DispExSub dispex_{ this };
+
+    struct Job {
+        HtmlXhrObj *self;
+        tt_http_req *req;
+        unsigned gen;
+        HWND wnd;
+    };
+
+    void fire_readystatechange_now()
+    {
+        tt::ComBox<IDispatch> h;
+        { tt::ScopedLock l(mu_); h = onreadystatechange_; }
+        if (h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+    }
+
+    void take_headers_locked(tt_http_req *r)
+    {
+        status_ = (LONG)r->status;
+        status_text_ = r->status_text;
+        resp_headers_ = r->resp;
+        size_t eol = r->raw.find("\r\n");
+        raw_headers_ = (eol == std::string::npos) ? std::string() : r->raw.substr(eol + 2);
+        while (raw_headers_.size() >= 4 && raw_headers_.compare(raw_headers_.size() - 4, 4, "\r\n\r\n") == 0)
+            raw_headers_.resize(raw_headers_.size() - 2);
+    }
+
+    bool post_states_locked(const Job *j, std::initializer_list<LONG> states)
+    {
+        if (j->gen != gen_) return false;
+        for (LONG s : states) pending_states_.push_back(s);
+        __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!tt_post_native(j->wnd, WM_MSHTML_XHR_STATE, 0, (LPARAM)this))
+            __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        return true;
+    }
+
+    static void *worker_proc(void *arg)
+    {
+        Job *j = static_cast<Job *>(arg);
+        HtmlXhrObj *x = j->self;
+        tt_http_req *r = j->req;
+        bool ok = false;
+        bool timed_out = false;
+        if (tt_http_wait_headers(r)) {
+            bool live = false;
+            {
+                tt::ScopedLock l(x->mu_);
+                live = (j->gen == x->gen_);
+                if (live) {
+                    x->take_headers_locked(r);
+                    live = x->post_states_locked(j, { 2, 3 });
+                }
+            }
+            std::string body;
+            if (live && read_http_body_all(r, body) >= 0) {
+                tt::ScopedLock l(x->mu_);
+                if (j->gen == x->gen_) {
+                    x->resp_body_.swap(body);
+                    ok = true;
+                }
+            } else if (r->err == TT_HTTP_TIMEOUT) {
+                timed_out = true;
+            }
+        } else if (r->err == TT_HTTP_TIMEOUT) {
+            timed_out = true;
+        }
+        {
+            tt::ScopedLock l(x->mu_);
+            if (j->gen == x->gen_) {
+                if (!ok) {
+                    x->status_ = 0;
+                    x->status_text_.clear();
+                    x->resp_headers_.clear();
+                    x->raw_headers_.clear();
+                    x->resp_body_.clear();
+                }
+                x->cur_req_ = nullptr;
+                x->in_flight_ = false;
+                x->post_states_locked(j, { 4 });
+                if (timed_out) {
+                    __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                    if (!tt_post_native(j->wnd, WM_MSHTML_XHR_STATE, 2, (LPARAM)x))
+                        __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                }
+            }
+            /* Hand worker's own reference back to the apartment thread for safe Release */
+            tt_post_native(j->wnd, WM_MSHTML_XHR_STATE, 1, (LPARAM)x);
+        }
+        tt_http_stop(r);
+        delete r;
+        delete j;
+        return nullptr;
+    }
+
+    ~HtmlXhrObj()
+    {
+        onreadystatechange_ = nullptr;
+        ontimeout_ = nullptr;
+        if (host_) host_->host_release();
+        pthread_mutex_destroy(&mu_);
+    }
+
+public:
+    explicit HtmlXhrObj(IMshtmlDocumentHost *host) : host_(host)
+    {
+        if (host_) host_->host_addref();
+    }
+
+    void on_async_msg(WPARAM wp)
+    {
+        if (wp == 1) {
+            Release();
+            return;
+        }
+        if (wp == 2) {
+            tt::ComBox<IDispatch> h;
+            { tt::ScopedLock l(mu_); h = ontimeout_; }
+            if (h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+            Release();
+            return;
+        }
+        for (;;) {
+            LONG next_state = -1;
+            {
+                tt::ScopedLock l(mu_);
+                if (pending_states_.empty()) break;
+                next_state = pending_states_.front();
+                pending_states_.pop_front();
+                ready_state_ = next_state;
+            }
+            fire_readystatechange_now();
+        }
+        Release();
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_x || giid == IID_IHTMLXMLHttpRequest_x) {
+            AddRef(); *ppv = static_cast<IHTMLXMLHttpRequest_x *>(this); return S_OK;
+        }
+        if (giid == IID_IHTMLXMLHttpRequest2_x) {
+            AddRef(); *ppv = static_cast<IHTMLXMLHttpRequest2_x *>(&xhr2_); return S_OK;
+        }
+        if (giid == IID_IDispatchEx_x) {
+            AddRef(); *ppv = static_cast<IDispatchEx_x *>(&dispex_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    /* IDispatch */
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER;
+        *n = 1;
+        return S_OK;
+    }
+    HRESULT WINAPI GetTypeInfo(UINT iTInfo, LCID, ::ITypeInfo **ti) override
+    {
+        if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
+        *ti = nullptr;
+        if (iTInfo != 0) return DISP_E_BADINDEX;
+        return tt_mshtml_create_disp_typeinfo(DIID_DispHTMLXMLHttpRequest_x, ti);
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    {
+        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
+        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
+            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        std::u16string nm;
+        if (!tt_read_guest_wstr(names[0], nm, 128)) {
+            ids[0] = -1;
+            return DISP_E_UNKNOWNNAME;
+        }
+        struct Entry { const char *k; DISPID id; };
+        static const Entry kMap[] = {
+            { "readyState",            kDispidNormalFirst + 2 },
+            { "responseBody",          kDispidNormalFirst + 3 },
+            { "responseText",          kDispidNormalFirst + 4 },
+            { "responseXML",           kDispidNormalFirst + 5 },
+            { "status",                kDispidNormalFirst + 6 },
+            { "statusText",            kDispidNormalFirst + 7 },
+            { "onreadystatechange",    kDispidEvents + 25 },
+            { "abort",                 kDispidNormalFirst + 9 },
+            { "open",                  kDispidNormalFirst + 10 },
+            { "send",                  kDispidNormalFirst + 11 },
+            { "getAllResponseHeaders", kDispidNormalFirst + 12 },
+            { "getResponseHeader",     kDispidNormalFirst + 13 },
+            { "setRequestHeader",      kDispidNormalFirst + 14 },
+            { "timeout",               kDispidNormalFirst + 15 },
+            { "ontimeout",             kDispidEvents + 112 },
+        };
+        /* Win11 mshtml XHR GetIDsOfNames fills ids[0] and leaves ids[1..cNames-1] untouched on match */
+        for (const auto &e : kMap) {
+            if (tt_u16_ascii_ieq(nm, e.k)) {
+                ids[0] = e.id;
+                return S_OK;
+            }
+        }
+        ids[0] = -1;
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && !tt_mem_writable(res, sizeof(VARIANT))) return E_POINTER;
+        if (res) tt_VariantInit(res);
+        if (flags & 2 /* DISPATCH_PROPERTYGET */) {
+            if (id == kDispidNormalFirst + 2) {
+                LONG v = 0; HRESULT hr = get_readyState(&v);
+                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
+                return hr;
+            }
+            if (id == kDispidNormalFirst + 4) {
+                BSTR b = nullptr; HRESULT hr = get_responseText(&b);
+                if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else if (b) tt_SysFreeString(b);
+                return hr;
+            }
+            if (id == kDispidNormalFirst + 6) {
+                LONG v = 0; HRESULT hr = get_status(&v);
+                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
+                return hr;
+            }
+            if (id == kDispidNormalFirst + 7) {
+                BSTR b = nullptr; HRESULT hr = get_statusText(&b);
+                if (hr >= 0 && res) { res->vt = VT_BSTR; res->bstrVal = b; } else if (b) tt_SysFreeString(b);
+                return hr;
+            }
+            if (id == kDispidNormalFirst + 15) {
+                LONG v = 0; HRESULT hr = xhr2_.get_timeout(&v);
+                if (hr >= 0 && res) { res->vt = VT_I4; res->lVal = v; }
+                return hr;
+            }
+        }
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    /* IHTMLXMLHttpRequest */
+    HRESULT WINAPI get_readyState(LONG *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+        tt::ScopedLock l(mu_);
+        *p = ready_state_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_responseBody(VARIANT *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(VARIANT))) return E_POINTER;
+        tt_VariantInit(p);
+        std::string snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 3) return E_FAIL;
+            snap = resp_body_;
+        }
+        typedef SAFEARRAY *(WINAPI *sacv_fn)(VARTYPE, LONG, ULONG);
+        static void *sacv_slot_;
+        sacv_fn const sacv = (sacv_fn)tt_cached_builtin(&sacv_slot_, "oleaut32", "SafeArrayCreateVector");
+        SAFEARRAY *sa = sacv ? sacv(VT_UI1, 0, (ULONG)snap.size()) : nullptr;
+        if (!sa) return E_OUTOFMEMORY;
+        if (!snap.empty() && sa->pvData) memcpy(sa->pvData, snap.data(), snap.size());
+        p->vt = VT_ARRAY | VT_UI1;
+        p->parray = sa;
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_responseText(BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::string snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 3) return S_OK;
+            snap = resp_body_;
+        }
+        std::string decoded = decode_response_text_u8(snap);
+        BSTR b = utf8_to_bstr(decoded);
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_responseXML(IDispatch **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        std::string snap;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 4) return S_OK;
+            snap = resp_body_;
+        }
+        typedef HRESULT (WINAPI *cci_fn)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+        static void *cci_slot_;
+        cci_fn const cci = (cci_fn)tt_cached_builtin(&cci_slot_, "ole32", "CoCreateInstance");
+        if (!cci) return E_FAIL;
+
+        IDispatch *xml_disp = nullptr;
+        HRESULT hr = cci(&CLSID_DOMDocument_x, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IXMLDOMDocument_x, (void **)&xml_disp);
+        if (hr < 0 || !xml_disp) return hr < 0 ? hr : E_FAIL;
+
+        /* Match IE/Win11: enable full IObjectSafety options on responseXML document */
+        IObjectSafety_x *safety = nullptr;
+        if (xml_disp->QueryInterface(IID_IObjectSafety_x, (void **)&safety) >= 0 && safety) {
+            constexpr DWORD kAllSafe = 0x0bu; /* UNTRUSTED_CALLER | UNTRUSTED_DATA | USES_SECURITY_MANAGER */
+            safety->SetInterfaceSafetyOptions(IID_IDispatch_x, kAllSafe, kAllSafe);
+            safety->Release();
+        }
+
+        /* Load response body via IXMLDOMDocument::loadXML (IDispatch Invoke or direct vtable) */
+        std::string decoded = decode_response_text_u8(snap);
+        BSTR xml_bstr = utf8_to_bstr(decoded);
+        if (xml_bstr) {
+            static const WCHAR kLoadXml[] = { 'l','o','a','d','X','M','L', 0 };
+            WCHAR *nm = const_cast<WCHAR *>(kLoadXml);
+            DISPID did = -1;
+            static const GUID kNullG = {};
+            if (xml_disp->GetIDsOfNames(kNullG, &nm, 1, 0, &did) >= 0) {
+                VARIANT arg;
+                tt_VariantInit(&arg);
+                arg.vt = VT_BSTR;
+                arg.bstrVal = xml_bstr;
+                DISPPARAMS dp{};
+                dp.rgvarg = &arg;
+                dp.cArgs = 1;
+                VARIANT vres;
+                tt_VariantInit(&vres);
+                xml_disp->Invoke(did, kNullG, 0, kDispMethod, &dp, &vres, nullptr, nullptr);
+                tt_VariantClear(&vres);
+            }
+            tt_SysFreeString(xml_bstr);
+        }
+        *p = xml_disp;
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_status(LONG *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_POINTER;
+        *p = 0;
+        tt::ScopedLock l(mu_);
+        if (ready_state_ < 2) return E_FAIL;
+        *p = status_;
+        return S_OK;
+    }
+
+    HRESULT WINAPI get_statusText(BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::string st;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 2) return E_FAIL;
+            st = status_text_;
+        }
+        BSTR b = utf8_to_bstr(st);
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+
+    HRESULT WINAPI put_onreadystatechange(VARIANT v) override { return set_handler_var(mu_, onreadystatechange_, v); }
+    HRESULT WINAPI get_onreadystatechange(VARIANT *p) override { return get_handler_var(mu_, onreadystatechange_, p); }
+
+    HRESULT WINAPI abort() override
+    {
+        bool fire_done = false;
+        {
+            tt::ScopedLock l(mu_);
+            gen_++;
+            pending_states_.clear();
+            if (cur_req_) {
+                tt_http_cancel(cur_req_);
+                cur_req_ = nullptr;
+            }
+            if (in_flight_ || ready_state_ == 2 || ready_state_ == 3) {
+                in_flight_ = false;
+                ready_state_ = 4;
+                fire_done = true;
+            } else {
+                ready_state_ = 0;
+            }
+            status_ = 0;
+            status_text_.clear();
+            resp_headers_.clear();
+            raw_headers_.clear();
+            resp_body_.clear();
+        }
+        if (fire_done) {
+            fire_readystatechange_now();
+            tt::ScopedLock l(mu_);
+            if (ready_state_ == 4) ready_state_ = 0;
+        }
+        return S_OK;
+    }
+
+    HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl, VARIANT varAsync, VARIANT varUser, VARIANT varPassword) override
+    {
+        std::u16string m16, u16;
+        if (!bstrMethod || !read_bstr_x(bstrMethod, m16) || m16.empty()) return E_INVALIDARG;
+        if (!bstrUrl || !read_bstr_x(bstrUrl, u16) || u16.empty()) return E_INVALIDARG;
+
+        bool async_flag = true;
+        VARIANT va = varAsync;
+        if (va.vt == (VT_VARIANT | VT_BYREF)) {
+            if (!va.pvarVal || !tt_mem_readable(va.pvarVal, sizeof(VARIANT))) return E_INVALIDARG;
+            memcpy(&va, va.pvarVal, sizeof(va));
+        }
+        if (va.vt != VT_EMPTY && va.vt != VT_ERROR && va.vt != VT_NULL) {
+            VARIANT conv;
+            tt_VariantInit(&conv);
+            if (tt_VariantChangeType(&conv, &va, 0, VT_BOOL) >= 0) {
+                async_flag = (conv.boolVal != VARIANT_FALSE);
+                tt_VariantClear(&conv);
+            }
+        }
+
+        std::string user, pass;
+        if (varUser.vt != VT_EMPTY && varUser.vt != VT_ERROR && varUser.vt != VT_NULL) {
+            VARIANT c; tt_VariantInit(&c);
+            if (tt_VariantChangeType(&c, &varUser, 0, VT_BSTR) >= 0 && c.bstrVal) {
+                std::u16string tmp; if (read_bstr_x(c.bstrVal, tmp)) user = tt_u16_to_utf8(tmp);
+            }
+            tt_VariantClear(&c);
+        }
+        if (varPassword.vt != VT_EMPTY && varPassword.vt != VT_ERROR && varPassword.vt != VT_NULL) {
+            VARIANT c; tt_VariantInit(&c);
+            if (tt_VariantChangeType(&c, &varPassword, 0, VT_BSTR) >= 0 && c.bstrVal) {
+                std::u16string tmp; if (read_bstr_x(c.bstrVal, tmp)) pass = tt_u16_to_utf8(tmp);
+            }
+            tt_VariantClear(&c);
+        }
+
+        std::string method = tt_u16_to_utf8(m16);
+        for (char &ch : method) ch = (char)tt_ascii_toupper((unsigned char)ch);
+        std::u16string base = host_ ? host_->host_get_url() : std::u16string();
+        std::string resolved = resolve_xhr_url(base, u16);
+
+        {
+            tt::ScopedLock l(mu_);
+            gen_++;
+            pending_states_.clear();
+            if (cur_req_) { tt_http_cancel(cur_req_); cur_req_ = nullptr; }
+            in_flight_ = false;
+            method_ = std::move(method);
+            url_ = std::move(resolved);
+            user_ = std::move(user);
+            pass_ = std::move(pass);
+            async_mode_ = async_flag;
+            req_headers_.clear();
+            resp_headers_.clear();
+            raw_headers_.clear();
+            resp_body_.clear();
+            status_ = 0;
+            status_text_.clear();
+            ready_state_ = 1;
+        }
+        fire_readystatechange_now();
+        return S_OK;
+    }
+
+    HRESULT WINAPI send(VARIANT varBody) override
+    {
+        bool as = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ != 1 || in_flight_) return E_FAIL;
+            as = async_mode_;
+        }
+
+        std::string body_data;
+        bool body_is_text = false;
+        HRESULT bhr = extract_body_bytes(varBody, body_data, &body_is_text);
+        if (bhr < 0) return bhr;
+
+        /* Win11/IE11 fires onreadystatechange(OPENED=1) at start of send() */
+        fire_readystatechange_now();
+
+        HWND w = as ? mshtml_thread_window() : nullptr;
+        if (as && !w) return E_OUTOFMEMORY;
+
+        tt_http_req *r = new (std::nothrow) tt_http_req();
+        if (!r) return E_OUTOFMEMORY;
+
+        unsigned my_gen = 0;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ != 1 || in_flight_) { delete r; return E_FAIL; }
+            r->method = method_;
+            r->url = url_;
+            r->user = user_;
+            r->pass = pass_;
+            r->headers = req_headers_;
+            auto has_hdr = [&](const char *nm) {
+                for (const auto &p : r->headers) if (!strcasecmp(p.first.c_str(), nm)) return true;
+                return false;
+            };
+            if (body_is_text && !body_data.empty() && !has_hdr("Content-Type"))
+                r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
+            r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
+            if (timeout_ms_ > 0) {
+                r->connect_ms = timeout_ms_;
+                r->recv_ms = timeout_ms_;
+                r->total_ms = timeout_ms_;
+            }
+            r->decompress = true;
+            if (!body_data.empty() || r->method == "POST" || r->method == "PUT") {
+                r->upload_total = body_data.size();
+                if (!r->upload_total) r->headers.push_back({ "Content-Length", "0" });
+            }
+            if (!tt_http_start(r)) {
+                delete r;
+                return (HRESULT)0x800C0005u /* INET_E_RESOURCE_NOT_FOUND */;
+            }
+            if (!body_data.empty()) tt_http_write(r, body_data.data(), body_data.size());
+            cur_req_ = r;
+            in_flight_ = true;
+            my_gen = gen_;
+            if (as) {
+                Job *j = new (std::nothrow) Job{ this, r, my_gen, w };
+                pthread_t th;
+                AddRef();
+                if (j && pthread_create(&th, nullptr, worker_proc, j) == 0) {
+                    pthread_detach(th);
+                    return S_OK;
+                }
+                __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+                cur_req_ = nullptr;
+                in_flight_ = false;
+                l.unlock();
+                delete j;
+                tt_http_stop(r);
+                delete r;
+                return E_OUTOFMEMORY;
+            }
+        }
+
+        /* Synchronous transfer */
+        HRESULT hr = S_OK;
+        if (!tt_http_wait_headers(r)) {
+            hr = (HRESULT)0x800C0005u;
+        } else {
+            bool live = false;
+            {
+                tt::ScopedLock l(mu_);
+                live = (gen_ == my_gen);
+                if (live) { take_headers_locked(r); ready_state_ = 2; }
+            }
+            if (live) fire_readystatechange_now();
+            {
+                tt::ScopedLock l(mu_);
+                live = (gen_ == my_gen);
+                if (live) ready_state_ = 3;
+            }
+            if (live) fire_readystatechange_now();
+            std::string body;
+            { tt::ScopedLock l(mu_); live = (gen_ == my_gen); }
+            if (live) hr = read_http_body_all(r, body);
+            tt::ScopedLock l(mu_);
+            if (gen_ == my_gen && hr >= 0) resp_body_.swap(body);
+        }
+        bool live = false;
+        {
+            tt::ScopedLock l(mu_);
+            live = (gen_ == my_gen);
+            if (live) {
+                cur_req_ = nullptr;
+                in_flight_ = false;
+                ready_state_ = (hr >= 0) ? 4 : 0;
+            }
+        }
+        tt_http_stop(r);
+        delete r;
+        if (!live) return kEAbort;
+        if (hr < 0) return hr;
+        fire_readystatechange_now();
+        return S_OK;
+    }
+
+    HRESULT WINAPI getAllResponseHeaders(BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::string raw;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 2) return E_FAIL;
+            raw = raw_headers_;
+        }
+        BSTR b = utf8_to_bstr(raw);
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+
+    HRESULT WINAPI getResponseHeader(BSTR bstrHeader, BSTR *p) override
+    {
+        /* Win11 checks out-pointer BEFORE bstrHeader (NULL, NULL -> E_POINTER) */
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::u16string h16;
+        if (!bstrHeader || !read_bstr_x(bstrHeader, h16) || h16.empty()) return E_INVALIDARG;
+        std::string hh = tt_u16_to_utf8(h16);
+        std::string out;
+        bool found = false;
+        {
+            tt::ScopedLock l(mu_);
+            if (ready_state_ < 2) return E_FAIL;
+            for (const auto &kv : resp_headers_) {
+                if (!strcasecmp(kv.first.c_str(), hh.c_str())) {
+                    if (found) out += ", ";
+                    out += kv.second;
+                    found = true;
+                }
+            }
+        }
+        if (!found) {
+            *p = tt_SysAllocStringLen(nullptr, 0);
+            return *p ? S_OK : E_OUTOFMEMORY;
+        }
+        BSTR b = utf8_to_bstr(out);
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+
+    HRESULT WINAPI setRequestHeader(BSTR bstrHeader, BSTR bstrValue) override
+    {
+        std::u16string h16, v16;
+        if (!bstrHeader || !read_bstr_x(bstrHeader, h16) || h16.empty()) return E_INVALIDARG;
+        if (!read_bstr_x(bstrValue, v16)) return E_INVALIDARG;
+        std::string hh = tt_u16_to_utf8(h16);
+        std::string vv = tt_u16_to_utf8(v16);
+        if (hh.find_first_of(":\r\n") != std::string::npos || vv.find_first_of("\r\n") != std::string::npos)
+            return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        if (ready_state_ != 1 || in_flight_) return E_FAIL;
+        for (auto &kv : req_headers_) {
+            if (!strcasecmp(kv.first.c_str(), hh.c_str())) {
+                kv.second += ", " + vv;
+                return S_OK;
+            }
+        }
+        req_headers_.push_back({ std::move(hh), std::move(vv) });
+        return S_OK;
+    }
+};
+
+static void deliver_xhr_msg(HtmlXhrObj *x, WPARAM wp) { x->on_async_msg(wp); }
+
+class HtmlXhrFactoryObj final : public IHTMLXMLHttpRequestFactory_x {
+    LONG refs_ = 1;
+    IMshtmlDocumentHost *host_;
+    ~HtmlXhrFactoryObj() { if (host_) host_->host_release(); }
+public:
+    explicit HtmlXhrFactoryObj(IMshtmlDocumentHost *host) : host_(host)
+    {
+        if (host_) host_->host_addref();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_x || giid == IID_IHTMLXMLHttpRequestFactory_x) {
+            AddRef(); *ppv = static_cast<IHTMLXMLHttpRequestFactory_x *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **ti) override { if (ti && tt_mem_writable(ti, sizeof(void *))) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    {
+        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
+        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
+            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && tt_mem_writable(res, sizeof(VARIANT))) tt_VariantInit(res);
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI create(IHTMLXMLHttpRequest_x **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        auto *obj = new (std::nothrow) HtmlXhrObj(host_);
+        if (!obj) return E_OUTOFMEMORY;
+        *p = obj;
+        return S_OK;
+    }
+};
+
+HRESULT tt_mshtml_create_xhr_factory(IMshtmlDocumentHost *host, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    auto *f = new (std::nothrow) HtmlXhrFactoryObj(host);
+    if (!f) return E_OUTOFMEMORY;
+    *ppv = static_cast<IDispatch *>(f);
+    return S_OK;
+}
+
+/* ================================================================== HtmlXdrObj (IHTMLXDomainRequest) */
+
+class HtmlXdrObj final : public IHTMLXDomainRequest_x {
+    LONG refs_ = 1;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    IMshtmlDocumentHost *host_;
+
+    LONG timeout_ms_ = -1; /* IE11 default for XDomainRequest */
+    unsigned gen_ = 0;
+    tt_http_req *cur_req_ = nullptr;
+    bool opened_ = false;
+    bool in_flight_ = false;
+
+    std::string method_;
+    std::string url_;
+    std::string resp_body_;
+    std::string content_type_;
+    bool has_content_type_ = false;
+    bool nosniff_ = false;
+
+    tt::ComBox<IDispatch> onprogress_;
+    tt::ComBox<IDispatch> onerror_;
+    tt::ComBox<IDispatch> ontimeout_;
+    tt::ComBox<IDispatch> onload_;
+
+    struct DispExSub final : public IDispatchEx_x {
+        HtmlXdrObj *o_;
+        explicit DispExSub(HtmlXdrObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return o_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return o_->GetTypeInfoCount(n); }
+        HRESULT WINAPI GetTypeInfo(UINT i, LCID l, ::ITypeInfo **t) override { return o_->GetTypeInfo(i, l, t); }
+        HRESULT WINAPI GetIDsOfNames(const GUID &r, WCHAR **n, UINT c, LCID l, DISPID *d) override { return o_->GetIDsOfNames(r, n, c, l, d); }
+        HRESULT WINAPI Invoke(DISPID id, const GUID &r, LCID l, WORD f, DISPPARAMS *dp, VARIANT *vr, EXCEPINFO *ei, UINT *ae) override { return o_->Invoke(id, r, l, f, dp, vr, ei, ae); }
+        HRESULT WINAPI GetDispID(BSTR, DWORD, DISPID *pid) override { if (pid && tt_mem_writable(pid, sizeof(DISPID))) *pid = -1; return DISP_E_UNKNOWNNAME; }
+        HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp, VARIANT *pvarRes, EXCEPINFO *pei, void *) override { return o_->Invoke(id, IID_IUnknown, lcid, wFlags, pdp, pvarRes, pei, nullptr); }
+        HRESULT WINAPI DeleteMemberByName(BSTR, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI DeleteMemberByDispID(DISPID) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberProperties(DISPID, DWORD, DWORD *p) override { if (p && tt_mem_writable(p, sizeof(DWORD))) *p = 0; return E_NOTIMPL; }
+        HRESULT WINAPI GetMemberName(DISPID, BSTR *p) override { if (p && tt_mem_writable(p, sizeof(BSTR))) *p = nullptr; return E_NOTIMPL; }
+        HRESULT WINAPI GetNextDispID(DWORD, DISPID, DISPID *p) override { if (p && tt_mem_writable(p, sizeof(DISPID))) *p = -1; return S_FALSE; }
+        HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **p) override { if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr; return E_NOTIMPL; }
+    };
+
+    DispExSub dispex_{ this };
+
+    enum : WPARAM { XDR_MSG_LOAD = 0, XDR_MSG_ERROR = 1, XDR_MSG_TIMEOUT = 2, XDR_MSG_RELEASE = 3 };
+
+    struct Job {
+        HtmlXdrObj *self;
+        tt_http_req *req;
+        unsigned gen;
+        HWND wnd;
+    };
+
+    static void *worker_proc(void *arg)
+    {
+        Job *j = static_cast<Job *>(arg);
+        HtmlXdrObj *x = j->self;
+        tt_http_req *r = j->req;
+        WPARAM outcome = XDR_MSG_ERROR;
+        std::string body, ct;
+        bool nosniff = false;
+        if (tt_http_wait_headers(r)) {
+            for (const auto &kv : r->resp) {
+                if (!strcasecmp(kv.first.c_str(), "Content-Type")) {
+                    ct = kv.second;
+                    size_t sc = ct.find(';');
+                    if (sc != std::string::npos) ct.resize(sc);
+                    while (!ct.empty() && (ct.back() == ' ' || ct.back() == '\t')) ct.pop_back();
+                } else if (!strcasecmp(kv.first.c_str(), "X-Content-Type-Options")) {
+                    if (tt_ascii_ieq(kv.second, "nosniff")) nosniff = true;
+                }
+            }
+            if (read_http_body_all(r, body) >= 0) outcome = XDR_MSG_LOAD;
+        } else if (r->err == TT_HTTP_TIMEOUT) {
+            outcome = XDR_MSG_TIMEOUT;
+        }
+        {
+            tt::ScopedLock l(x->mu_);
+            if (j->gen == x->gen_) {
+                x->cur_req_ = nullptr;
+                x->in_flight_ = false;
+                if (outcome == XDR_MSG_LOAD) {
+                    x->resp_body_.swap(body);
+                    x->content_type_.swap(ct);
+                    x->nosniff_ = nosniff;
+                    x->has_content_type_ = !x->content_type_.empty();
+                }
+                __atomic_add_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+                if (!tt_post_native(j->wnd, WM_MSHTML_XDR_DONE, outcome, (LPARAM)x))
+                    __atomic_sub_fetch(&x->refs_, 1, __ATOMIC_ACQ_REL);
+            }
+            tt_post_native(j->wnd, WM_MSHTML_XDR_DONE, XDR_MSG_RELEASE, (LPARAM)x);
+        }
+        tt_http_stop(r);
+        delete r;
+        delete j;
+        return nullptr;
+    }
+
+    ~HtmlXdrObj()
+    {
+        onprogress_ = nullptr;
+        onerror_ = nullptr;
+        ontimeout_ = nullptr;
+        onload_ = nullptr;
+        if (host_) host_->host_release();
+        pthread_mutex_destroy(&mu_);
+    }
+
+public:
+    explicit HtmlXdrObj(IMshtmlDocumentHost *host) : host_(host)
+    {
+        if (host_) host_->host_addref();
+    }
+
+    void on_async_msg(WPARAM wp)
+    {
+        if (wp == XDR_MSG_RELEASE) {
+            Release();
+            return;
+        }
+        if (wp == XDR_MSG_LOAD) {
+            /* IE11/Win11 XDomainRequest runs urlmon MIME sniffing (unless X-Content-Type-Options: nosniff)
+             * on the apartment thread before firing onload. */
+            std::string url_snap, ct_snap, sample;
+            bool nosniff = false;
+            {
+                tt::ScopedLock l(mu_);
+                url_snap = url_;
+                ct_snap = content_type_;
+                nosniff = nosniff_;
+                size_t n = resp_body_.size() < 256u ? resp_body_.size() : 256u;
+                sample.assign(resp_body_.data(), n);
+            }
+            if (!nosniff) {
+                typedef HRESULT (WINAPI *fmd_fn)(void *, const WCHAR *, const void *, DWORD, const WCHAR *, DWORD, WCHAR **, DWORD);
+                typedef void (WINAPI *ctmf_fn)(void *);
+                static void *fmd_slot_;
+                static void *ctmf_slot_;
+                fmd_fn const fmd = (fmd_fn)tt_cached_builtin(&fmd_slot_, "urlmon", "FindMimeFromData");
+                ctmf_fn const ctmf = (ctmf_fn)tt_cached_builtin(&ctmf_slot_, "ole32", "CoTaskMemFree");
+                if (fmd) {
+                    std::u16string u16_url = tt_utf8_to_u16(url_snap);
+                    std::u16string u16_ct = tt_utf8_to_u16(ct_snap);
+                    WCHAR *sniffed = nullptr;
+                    HRESULT shr = fmd(nullptr,
+                                      u16_url.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u16_url.c_str()),
+                                      sample.empty() ? nullptr : sample.data(),
+                                      (DWORD)sample.size(),
+                                      u16_ct.empty() ? nullptr : reinterpret_cast<const WCHAR *>(u16_ct.c_str()),
+                                      0, &sniffed, 0);
+                    if (shr >= 0 && sniffed && *sniffed) {
+                        std::string final_ct = tt_u16_to_utf8(reinterpret_cast<const char16_t *>(sniffed), tt_wcslen(sniffed));
+                        tt::ScopedLock l(mu_);
+                        content_type_ = std::move(final_ct);
+                        has_content_type_ = !content_type_.empty();
+                    }
+                    if (sniffed && ctmf) ctmf(sniffed);
+                }
+            }
+        }
+        tt::ComBox<IDispatch> h;
+        {
+            tt::ScopedLock l(mu_);
+            if (wp == XDR_MSG_LOAD) h = onload_;
+            else if (wp == XDR_MSG_TIMEOUT) h = ontimeout_;
+            else h = onerror_;
+        }
+        if (h.get()) invoke_mshtml_event_handler(h.get(), static_cast<IDispatch *>(this));
+        Release();
+    }
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_x || giid == IID_IHTMLXDomainRequest_x) {
+            AddRef(); *ppv = static_cast<IHTMLXDomainRequest_x *>(this); return S_OK;
+        }
+        if (giid == IID_IDispatchEx_x) {
+            AddRef(); *ppv = static_cast<IDispatchEx_x *>(&dispex_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 1; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT iTInfo, LCID, ::ITypeInfo **ti) override
+    {
+        if (!ti || !tt_mem_writable(ti, sizeof(void *))) return E_POINTER;
+        *ti = nullptr;
+        if (iTInfo != 0) return DISP_E_BADINDEX;
+        return tt_mshtml_create_disp_typeinfo(DIID_DispXDomainRequest_x, ti);
+    }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    {
+        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
+        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
+            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && tt_mem_writable(res, sizeof(VARIANT))) tt_VariantInit(res);
+        return DISP_E_MEMBERNOTFOUND;
+    }
+
+    HRESULT WINAPI get_responseText(BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::string snap;
+        { tt::ScopedLock l(mu_); snap = resp_body_; }
+        BSTR b = utf8_to_bstr(decode_response_text_u8(snap));
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+    HRESULT WINAPI put_timeout(LONG v) override
+    {
+        if (v < 0) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        timeout_ms_ = v;
+        return S_OK;
+    }
+    HRESULT WINAPI get_timeout(LONG *p) override
+    {
+        /* Win11 IHTMLXDomainRequest::get_timeout(NULL) returns E_INVALIDARG */
+        if (!p || !tt_mem_writable(p, sizeof(LONG))) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        *p = timeout_ms_;
+        return S_OK;
+    }
+    HRESULT WINAPI get_contentType(BSTR *p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(BSTR))) return E_POINTER;
+        *p = nullptr;
+        std::string ct;
+        bool has = false;
+        { tt::ScopedLock l(mu_); ct = content_type_; has = has_content_type_; }
+        if (!has) return S_OK;
+        BSTR b = utf8_to_bstr(ct);
+        if (!b) return E_OUTOFMEMORY;
+        *p = b;
+        return S_OK;
+    }
+    HRESULT WINAPI put_onprogress(VARIANT v) override { return set_handler_var(mu_, onprogress_, v); }
+    HRESULT WINAPI get_onprogress(VARIANT *p) override { return get_handler_var(mu_, onprogress_, p); }
+    HRESULT WINAPI put_onerror(VARIANT v) override { return set_handler_var(mu_, onerror_, v); }
+    HRESULT WINAPI get_onerror(VARIANT *p) override { return get_handler_var(mu_, onerror_, p); }
+    HRESULT WINAPI put_ontimeout(VARIANT v) override { return set_handler_var(mu_, ontimeout_, v); }
+    HRESULT WINAPI get_ontimeout(VARIANT *p) override { return get_handler_var(mu_, ontimeout_, p); }
+    HRESULT WINAPI put_onload(VARIANT v) override { return set_handler_var(mu_, onload_, v); }
+    HRESULT WINAPI get_onload(VARIANT *p) override { return get_handler_var(mu_, onload_, p); }
+
+    HRESULT WINAPI abort() override
+    {
+        tt::ScopedLock l(mu_);
+        gen_++;
+        if (cur_req_) { tt_http_cancel(cur_req_); cur_req_ = nullptr; }
+        in_flight_ = false;
+        return S_OK;
+    }
+
+    HRESULT WINAPI open(BSTR bstrMethod, BSTR bstrUrl) override
+    {
+        std::u16string m16, u16;
+        if (!bstrMethod || !read_bstr_x(bstrMethod, m16) || m16.empty()) return E_INVALIDARG;
+        if (!bstrUrl || !read_bstr_x(bstrUrl, u16) || u16.empty()) return E_INVALIDARG;
+        std::string method = tt_u16_to_utf8(m16);
+        for (char &ch : method) ch = (char)tt_ascii_toupper((unsigned char)ch);
+        std::u16string base = host_ ? host_->host_get_url() : std::u16string();
+        std::string resolved = resolve_xhr_url(base, u16);
+        tt::ScopedLock l(mu_);
+        gen_++;
+        if (cur_req_) { tt_http_cancel(cur_req_); cur_req_ = nullptr; }
+        in_flight_ = false;
+        opened_ = true;
+        method_ = std::move(method);
+        url_ = std::move(resolved);
+        resp_body_.clear();
+        content_type_.clear();
+        has_content_type_ = false;
+        return S_OK;
+    }
+
+    HRESULT WINAPI send(VARIANT varBody) override
+    {
+        std::string body_data;
+        bool body_is_text = false;
+        HRESULT bhr = extract_body_bytes(varBody, body_data, &body_is_text);
+        if (bhr < 0) return bhr;
+
+        HWND w = mshtml_thread_window();
+        if (!w) return E_OUTOFMEMORY;
+
+        tt_http_req *r = new (std::nothrow) tt_http_req();
+        if (!r) return E_OUTOFMEMORY;
+
+        tt::ScopedLock l(mu_);
+        if (!opened_ || in_flight_) { delete r; return E_FAIL; }
+        r->method = method_;
+        r->url = url_;
+        r->agent = "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0)";
+        if (host_) {
+            MshtmlParsedUrl orig = tt_mshtml_parse_url(host_->host_get_url());
+            if (orig.has_host) {
+                std::string orig_hdr = tt_u16_to_utf8(orig.protocol + u"//" + orig.hostname);
+                r->headers.push_back({ "Origin", std::move(orig_hdr) });
+            }
+        }
+        if (timeout_ms_ > 0) {
+            r->connect_ms = timeout_ms_;
+            r->recv_ms = timeout_ms_;
+            r->total_ms = timeout_ms_;
+        }
+        r->decompress = true;
+        if (!body_data.empty() && method_ == "POST") {
+            r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
+            r->upload_total = body_data.size();
+        }
+        if (!tt_http_start(r)) {
+            delete r;
+            return (HRESULT)0x800C0005u;
+        }
+        if (!body_data.empty() && method_ == "POST") tt_http_write(r, body_data.data(), body_data.size());
+        cur_req_ = r;
+        in_flight_ = true;
+        Job *j = new (std::nothrow) Job{ this, r, gen_, w };
+        pthread_t th;
+        AddRef();
+        if (j && pthread_create(&th, nullptr, worker_proc, j) == 0) {
+            pthread_detach(th);
+            return S_OK;
+        }
+        __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        cur_req_ = nullptr;
+        in_flight_ = false;
+        l.unlock();
+        delete j;
+        tt_http_stop(r);
+        delete r;
+        return E_OUTOFMEMORY;
+    }
+};
+
+static void deliver_xdr_msg(HtmlXdrObj *x, WPARAM wp) { x->on_async_msg(wp); }
+
+class HtmlXdrFactoryObj final : public IHTMLXDomainRequestFactory_x {
+    LONG refs_ = 1;
+    IMshtmlDocumentHost *host_;
+    ~HtmlXdrFactoryObj() { if (host_) host_->host_release(); }
+public:
+    explicit HtmlXdrFactoryObj(IMshtmlDocumentHost *host) : host_(host)
+    {
+        if (host_) host_->host_addref();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!mshtml_probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IDispatch_x || giid == IID_IHTMLXDomainRequestFactory_x) {
+            AddRef(); *ppv = static_cast<IHTMLXDomainRequestFactory_x *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (r == 0) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n || !tt_mem_writable(n, sizeof(UINT))) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfo(UINT, LCID, ::ITypeInfo **ti) override { if (ti && tt_mem_writable(ti, sizeof(void *))) *ti = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT cNames, LCID, DISPID *ids) override
+    {
+        if (!names || !ids || cNames == 0 || cNames > 32) return E_INVALIDARG;
+        if (!tt_mem_readable(names, (size_t)cNames * sizeof(WCHAR *)) ||
+            !tt_mem_writable(ids, (size_t)cNames * sizeof(DISPID))) return E_POINTER;
+        for (UINT i = 0; i < cNames; i++) ids[i] = -1;
+        return DISP_E_UNKNOWNNAME;
+    }
+    HRESULT WINAPI Invoke(DISPID, const GUID &, LCID, WORD, DISPPARAMS *, VARIANT *res, EXCEPINFO *, UINT *) override
+    {
+        if (res && tt_mem_writable(res, sizeof(VARIANT))) tt_VariantInit(res);
+        return DISP_E_MEMBERNOTFOUND;
+    }
+    HRESULT WINAPI create(IHTMLXDomainRequest_x **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        auto *obj = new (std::nothrow) HtmlXdrObj(host_);
+        if (!obj) return E_OUTOFMEMORY;
+        *p = obj;
+        return S_OK;
+    }
+};
+
+HRESULT tt_mshtml_create_xdr_factory(IMshtmlDocumentHost *host, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    auto *f = new (std::nothrow) HtmlXdrFactoryObj(host);
+    if (!f) return E_OUTOFMEMORY;
+    *ppv = static_cast<IDispatch *>(f);
+    return S_OK;
+}
+
+} // namespace tt_mshtml

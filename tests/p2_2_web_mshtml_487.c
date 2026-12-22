@@ -499,10 +499,12 @@ static void test_protocols(void)
     CHECK(hr == S_OK && about != NULL, "CoCreateInstance(AboutProtocol)");
     if (about) {
         CHECK(IInternetProtocol_Start(about, L"about:hello", NULL, NULL, 0, 0) == S_OK, "AboutProtocol::Start");
-        char buf[64] = { 0 };
+        static const WCHAR expect_hello[] = { 0xfeff,'<','H','T','M','L','>','h','e','l','l','o','<','/','H','T','M','L','>',0 };
+        BYTE buf[64] = { 0 };
         ULONG got = 0;
-        CHECK(IInternetProtocol_Read(about, buf, sizeof(buf) - 1, &got) == S_OK && got == 18 && strcmp(buf, "<HTML>hello</HTML>") == 0,
-              "AboutProtocol::Read got '%s' (%lu)", buf, (unsigned long)got);
+        CHECK(IInternetProtocol_Read(about, buf, sizeof(buf), &got) == S_OK &&
+              got == sizeof(expect_hello) && memcmp(buf, expect_hello, sizeof(expect_hello)) == 0,
+              "AboutProtocol::Read got %lu bytes (expected %lu)", (unsigned long)got, (unsigned long)sizeof(expect_hello));
         LARGE_INTEGER z = { { 0, 0 } };
         ULARGE_INTEGER np = { { 0, 0 } };
         CHECK(IInternetProtocol_Seek(about, z, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 0, "AboutProtocol::Seek");
@@ -521,8 +523,10 @@ static void test_protocols(void)
 
             WCHAR out[128] = { 0 };
             DWORD cch = 0;
-            CHECK(IInternetProtocolInfo_ParseUrl(info, L"about:blank", PARSE_SCHEMA, 0, out, 128, &cch, 0) == S_OK &&
-                  wcscmp(out, L"about") == 0, "About ParseUrl(PARSE_SCHEMA)");
+            CHECK(IInternetProtocolInfo_ParseUrl(info, L"about:blank", PARSE_SCHEMA, 0, out, 128, &cch, 0) == INET_E_DEFAULT_ACTION,
+                  "About ParseUrl(PARSE_SCHEMA) == INET_E_DEFAULT_ACTION");
+            CHECK(IInternetProtocolInfo_ParseUrl(info, L"about:blank", PARSE_SECURITY_URL, 0, out, 128, &cch, 0) == S_OK &&
+                  wcscmp(out, L"about:blank") == 0, "About ParseUrl(PARSE_SECURITY_URL)");
             DWORD val = 99, cb = 0;
             CHECK(IInternetProtocolInfo_QueryInfo(info, L"about:blank", QUERY_USES_NETWORK, 0, &val, sizeof val, &cb, 0) == S_OK && val == 0,
                   "About QUERY_USES_NETWORK == 0");
@@ -587,10 +591,11 @@ static void test_protocols(void)
     hr = CoCreateInstance(&MY_CLSID_ResProtocol, NULL, CLSCTX_INPROC_SERVER, &IID_IInternetProtocolInfo, (void **)&res_info);
     CHECK(hr == S_OK && res_info != NULL, "CoCreateInstance(ResProtocol, Info)");
     if (res_info) {
-        WCHAR out[256] = { 0 };
+        WCHAR out[256] = { 0 }, expected_sec[MAX_PATH + 16] = L"file://";
         DWORD cch = 0;
-        CHECK(IInternetProtocolInfo_ParseUrl(res_info, L"res://ieframe.dll/navcancl.htm", PARSE_SECURITY_URL, 0, out, 256, &cch, 0) == S_OK &&
-              wcscmp(out, L"res://ieframe.dll") == 0, "Res ParseUrl(SECURITY_URL)");
+        DWORD splen = SearchPathW(NULL, L"ieframe.dll", NULL, MAX_PATH, expected_sec + 7, NULL);
+        CHECK(splen > 0 && IInternetProtocolInfo_ParseUrl(res_info, L"res://ieframe.dll/navcancl.htm", PARSE_SECURITY_URL, 0, out, 256, &cch, 0) == S_OK &&
+              wcscmp(out, expected_sec) == 0, "Res ParseUrl(SECURITY_URL) got '%ls' expected '%ls'", out, expected_sec);
         IInternetProtocolInfo_Release(res_info);
     }
 }

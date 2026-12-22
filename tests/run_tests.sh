@@ -3257,6 +3257,7 @@ run "p2_com_winrt_1440 (Phase 2 Wave 1B: COM/WinRT E_NOTIMPL burn-down across co
 run "test_p2_i386_loader_aslr_1440 (Phase 2 Wave 1G: LdrShutdownProcess vs ExitThread, i386 WoW64 unredirected system32 datafile/image resource, SetProcessLaunchForegroundPolicy, inetmib1 MIB-II GETNEXT)" "TEST_P2_I386_LOADER_ASLR_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_loader_aslr_1440.exe
 run "p2_com_shell_script_1440 (Phase 2 Wave 1F: COM E_NOTIMPL burn-down across launcher_ui/web_script/explorer/comdlg/shell_ext/richedit/ole32_ext/urlmon)" "TEST_P2_COM_SHELL_SCRIPT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_com_shell_script_1440.exe
 run "p2_i386_media_p0_1440 (Phase 2 Wave 2C: MFCreateVideoMediaTypeFromVideoInfoHeader*/BitMapInfoHeaderEx MF_MT_DRM_FLAGS/PAD/CONTENT_HINT/PAN_SCAN flags parity & probing)" "TEST_P2_I386_MEDIA_P0_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_i386_media_p0_1440.exe
+run "p2_mshtml_w1_1440 (Phase 2 Wave 2A: mshtml protocol/misc/htmllocation/xmlhttprequest Win11 parity)" "TEST_P2_MSHTML_W1_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_p2_mshtml_w1_1440.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
