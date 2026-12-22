@@ -1,0 +1,122 @@
+/* Phase 2 Wave 2N regression test:
+ * - prntvpt: Win11 26100 WoW64 (i386) rejects cross-thread PTCloseProvider/UnbindPTProviderThunk with
+ *   E_HANDLE without closing the handle (so the owning thread still closes with S_OK, and double-close
+ *   returns E_HANDLE), while x86_64 allows cross-thread close with S_OK (matching Win11 26100 x86_64).
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winspool.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_checks, g_fails;
+#define CHECK(c, ...) do { \
+    g_checks++; \
+    if (!(c)) { \
+        printf("FAIL line %d: " #c " — ", __LINE__); \
+        printf(__VA_ARGS__); \
+        printf("\n"); \
+        g_fails++; \
+    } \
+} while (0)
+
+typedef HRESULT (WINAPI *pfn_PTOpenProvider)(PCWSTR, DWORD, HANDLE *);
+typedef HRESULT (WINAPI *pfn_PTOpenProviderEx)(PCWSTR, DWORD, DWORD, HANDLE *, DWORD *);
+typedef HRESULT (WINAPI *pfn_PTCloseProvider)(HANDLE);
+
+struct close_ctx {
+    pfn_PTCloseProvider fn;
+    HANDLE hprov;
+    HRESULT hr;
+};
+
+static DWORD WINAPI close_worker(void *arg)
+{
+    struct close_ctx *ctx = (struct close_ctx *)arg;
+    ctx->hr = ctx->fn(ctx->hprov);
+    return 0;
+}
+
+static void check_cross_thread_close(const char *label, pfn_PTCloseProvider close_fn, HANDLE hprov)
+{
+    struct close_ctx ctx = { close_fn, hprov, (HRESULT)0xdeadbeef };
+    HANDLE th = CreateThread(NULL, 0, close_worker, &ctx, 0, NULL);
+    CHECK(th != NULL, "%s: CreateThread failed (%lu)", label, GetLastError());
+    if (!th) return;
+    CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0, "%s: worker wait failed", label);
+    CloseHandle(th);
+#ifdef _WIN64
+    CHECK(ctx.hr == S_OK, "%s: x64 cross-thread close got %#lx, want S_OK", label, (unsigned long)ctx.hr);
+    /* Already closed by worker; second close must fail with E_HANDLE */
+    HRESULT hr2 = close_fn(hprov);
+    CHECK(hr2 == E_HANDLE, "%s: x64 double-close got %#lx, want E_HANDLE", label, (unsigned long)hr2);
+#else
+    CHECK(ctx.hr == E_HANDLE, "%s: i386 cross-thread close got %#lx, want E_HANDLE", label, (unsigned long)ctx.hr);
+    /* Handle must still be live on the owning thread */
+    HRESULT hr2 = close_fn(hprov);
+    CHECK(hr2 == S_OK, "%s: i386 owner close after rejected cross-thread close got %#lx, want S_OK", label, (unsigned long)hr2);
+    /* Double-close on owning thread must return E_HANDLE */
+    HRESULT hr3 = close_fn(hprov);
+    CHECK(hr3 == E_HANDLE, "%s: i386 double-close got %#lx, want E_HANDLE", label, (unsigned long)hr3);
+#endif
+}
+
+static void test_prntvpt_thread_affinity(void)
+{
+    HMODULE spool = LoadLibraryA("winspool.drv");
+    HMODULE pt = LoadLibraryA("prntvpt.dll");
+    CHECK(spool != NULL && pt != NULL, "LoadLibrary winspool/prntvpt failed");
+    if (!spool || !pt) return;
+
+    typedef BOOL (WINAPI *pfn_GetDefaultPrinterW)(LPWSTR, LPDWORD);
+    pfn_GetDefaultPrinterW pGetDef = (pfn_GetDefaultPrinterW)(void *)GetProcAddress(spool, "GetDefaultPrinterW");
+    pfn_PTOpenProvider pOpen = (pfn_PTOpenProvider)(void *)GetProcAddress(pt, "PTOpenProvider");
+    pfn_PTOpenProviderEx pOpenEx = (pfn_PTOpenProviderEx)(void *)GetProcAddress(pt, "PTOpenProviderEx");
+    pfn_PTCloseProvider pClose = (pfn_PTCloseProvider)(void *)GetProcAddress(pt, "PTCloseProvider");
+    pfn_PTCloseProvider pUnbind = (pfn_PTCloseProvider)(void *)GetProcAddress(pt, "UnbindPTProviderThunk");
+    CHECK(pGetDef && pOpen && pOpenEx && pClose && pUnbind, "missing prntvpt/winspool exports");
+    if (!pGetDef || !pOpen || !pOpenEx || !pClose || !pUnbind) return;
+
+    WCHAR def_name[256] = { 0 };
+    DWORD sz = 256;
+    CHECK(pGetDef(def_name, &sz) && def_name[0] != 0, "GetDefaultPrinterW failed (%lu)", GetLastError());
+    if (!def_name[0]) return;
+
+    /* Invalid handle always E_HANDLE */
+    CHECK(pClose(NULL) == E_HANDLE, "PTCloseProvider(NULL) should be E_HANDLE");
+
+    /* PTOpenProvider + cross-thread PTCloseProvider */
+    HANDLE h1 = NULL;
+    HRESULT hr = pOpen(def_name, 1, &h1);
+    CHECK(hr == S_OK && h1 != NULL, "PTOpenProvider failed %#lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && h1)
+        check_cross_thread_close("PTOpenProvider/PTCloseProvider", pClose, h1);
+
+    /* PTOpenProviderEx + cross-thread PTCloseProvider */
+    HANDLE h2 = NULL;
+    DWORD used = 0;
+    hr = pOpenEx(def_name, 1, 1, &h2, &used);
+    CHECK(hr == S_OK && h2 != NULL && used == 1, "PTOpenProviderEx failed %#lx used=%lu", (unsigned long)hr, used);
+    if (SUCCEEDED(hr) && h2)
+        check_cross_thread_close("PTOpenProviderEx/PTCloseProvider", pClose, h2);
+
+    /* PTOpenProvider + cross-thread UnbindPTProviderThunk */
+    HANDLE h3 = NULL;
+    hr = pOpen(def_name, 1, &h3);
+    CHECK(hr == S_OK && h3 != NULL, "PTOpenProvider(3) failed %#lx", (unsigned long)hr);
+    if (SUCCEEDED(hr) && h3)
+        check_cross_thread_close("PTOpenProvider/UnbindPTProviderThunk", pUnbind, h3);
+
+    /* Version validation sanity */
+    HANDLE hbad = (HANDLE)(ULONG_PTR)0xdead;
+    CHECK(pOpen(def_name, 0, &hbad) == E_INVALIDARG && hbad == NULL, "PTOpenProvider ver=0 failed");
+    CHECK(pOpen(def_name, 2, &hbad) == (HRESULT)0x80040001u && hbad == NULL, "PTOpenProvider ver=2 failed");
+}
+
+int main(void)
+{
+    test_prntvpt_thread_affinity();
+    printf("%d checks, %d failures\n", g_checks, g_fails);
+    if (!g_fails) printf("TEST_P2_I386_URLMON_SHELL_1440 OK\n");
+    return g_fails != 0;
+}

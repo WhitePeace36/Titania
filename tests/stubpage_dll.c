@@ -26,7 +26,7 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
  * functions leave it alone). */
 __declspec(dllimport) HRESULT WINAPI SHCreateDefClassObject(REFIID, void **, void *, DWORD *, REFIID);
 __declspec(dllimport) NTSTATUS WINAPI NtWow64AllocateVirtualMemory64(HANDLE, ULONG64 *, ULONG64, ULONG64 *, ULONG, ULONG);
-__declspec(dllimport) DWORD WINAPI RasSrvCleanupService(void);
+__declspec(dllimport) UINT __cdecl __wine_msi_call_dll_function(DWORD, const void *);
 __declspec(dllimport) void WINAPI DisposeLZ32Handle(DWORD);
 __declspec(dllimport) HANDLE WINAPI DosFileHandleToWin32Handle(DWORD);
 __declspec(dllimport) DWORD WINAPI GetProcessDword(DWORD, LONG);
@@ -51,7 +51,7 @@ __declspec(dllexport) int stub_kinds(void)
         EXPECT((ULONG)SHCreateDefClassObject(&nil_iid, &hk, NULL, NULL, &nil_iid), 0x80004001 /* E_NOTIMPL */, ERROR_CALL_NOT_IMPLEMENTED);
         SCHECK(hk == (void *)(ULONG_PTR)0x5a5a);
         EXPECT((ULONG)NtWow64AllocateVirtualMemory64(NULL, NULL, 0, NULL, 0, 0), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
-        EXPECT(RasSrvCleanupService(), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
+        EXPECT(__wine_msi_call_dll_function(0, NULL), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)DosFileHandleToWin32Handle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)TtApisetDosHandle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT(GetProcessDword(0, 0), 0, ERROR_CALL_NOT_IMPLEMENTED);

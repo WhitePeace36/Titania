@@ -59,6 +59,9 @@ enum : DWORD {
 struct pt_provider {
     tt_wstr printer_name;
     DWORD version = 1;
+#if !TT_64
+    pthread_t owner_thread = 0;
+#endif
 };
 
 pthread_mutex_t pt_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -532,6 +535,9 @@ static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DW
     pt_provider *p = new pt_provider();
     p->printer_name = d.name;
     p->version = 1;
+#if !TT_64
+    p->owner_thread = pthread_self();
+#endif
     { tt::ScopedLock g(pt_mu); pt_providers.insert(p); }
     *provider = p;
     *used_version = 1;
@@ -554,6 +560,11 @@ static WINAPI HRESULT tt_PTCloseProvider(void *provider)
     tt::ScopedLock g(pt_mu);
     auto it = pt_providers.find((pt_provider *)provider);
     if (it == pt_providers.end()) return HR_E_HANDLE;
+#if !TT_64
+    /* Win11 26100 WoW64 (32-bit prntvpt -> splwow64) rejects cross-thread PTCloseProvider with E_HANDLE;
+     * native x86_64 prntvpt allows cross-thread close (S_OK). */
+    if (!pthread_equal((*it)->owner_thread, pthread_self())) return HR_E_HANDLE;
+#endif
     delete *it;
     pt_providers.erase(it);
     return S_OK;
