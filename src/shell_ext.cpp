@@ -232,6 +232,17 @@ static void split_params(const std::u16string &p, std::vector<std::u16string> *o
 /* HKCR, which is Windows' merged view of HKCU\Software\Classes over HKLM\Software\Classes (src/registry.cpp; review F5:
  * per-user protocol and file type registrations, as Discord, Epic or a per-user browser make them) */
 static bool cr_str(const std::u16string &sub, const char16_t *name, std::u16string *out) { return reg_str(HKCR_, sub, name, out); }
+static bool cr_has_value(const std::u16string &sub, const char16_t *name)
+{
+    tt_reg_system reg_sys_;
+    HANDLE k = nullptr;
+    if (adv<rok_t>("RegOpenKeyExW")(HKCR_, (LPCWSTR)sub.c_str(), 0, 0x20019u, &k) != 0 || !k) return false;
+    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    DWORD type = 0, cb = 0;
+    LONG r = adv<rqv_t>("RegQueryValueExW")(k, (LPCWSTR)name, nullptr, &type, nullptr, &cb);
+    adv<rck_t>("RegCloseKey")(k);
+    return r == 0 || r == 234 /* ERROR_MORE_DATA */;
+}
 static bool cr_verb(const std::u16string &cls, const std::u16string &verb, std::u16string *cmd,
                     std::u16string *verb_key_out = nullptr)
 {
@@ -368,6 +379,10 @@ static int host_open(const std::u16string &arg, int depth)
         for (auto &c : low) c = (char16_t)tt_downcase16_hot(c);
         size_t q = low.find(u'?');
         if (q != std::u16string::npos && low.find(u"attach", q) != std::u16string::npos) return 1155;
+    }
+    if (s == u"http" || s == u"https") {
+        extern void tt_uri_auto_sync_if_enabled(void);
+        tt_uri_auto_sync_if_enabled();
     }
     tt::U8 a8((const WCHAR *)encode_url(arg).c_str());
     return xdg_open(a8.c_str()) ? 0 : 1155;
@@ -736,8 +751,8 @@ static int shell_execute(SEIW *e, int depth = 0)
             if (!prog && !found) found = cr_verb(cname, verb, &cmd, &verb_key);
         }
     } else if (url) {
-        std::u16string scheme = scheme_of(file), proto_mark;
-        found = cr_str(scheme, u"URL Protocol", &proto_mark) && cr_verb(scheme, verb, &cmd, &verb_key);
+        std::u16string scheme = scheme_of(file);
+        found = cr_has_value(scheme, u"URL Protocol") && cr_verb(scheme, verb, &cmd, &verb_key);
     } else {
         if (depth == 0 && ieq(ext, ".lnk")) {
             tt::U8 f8((const WCHAR *)file.c_str());
@@ -873,7 +888,15 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {
     /* a wrong cbSize: ERROR_ACCESS_DENIED, as Windows (audit2 3.5: was ERROR_INVALID_PARAMETER) */
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (e->cbSize != sizeof(SEIW)) { e->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!tt_mem_readable(e, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, e, sizeof cb);
+    if (cb != sizeof(SEIW)) {
+        if (tt_mem_writable(&e->hInstApp, sizeof(e->hInstApp))) e->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */;
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!tt_mem_writable(e, sizeof(SEIW))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     e->hProcess = nullptr;
     HRESULT hook_hr = try_shellexecute_hooks(e, true);
     if (hook_hr == S_OK) {
@@ -910,7 +933,15 @@ typedef struct {
 static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (a->cbSize != sizeof(SEIA)) { a->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!tt_mem_readable(a, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    DWORD cb = 0;
+    memcpy(&cb, a, sizeof cb);
+    if (cb != sizeof(SEIA)) {
+        if (tt_mem_writable(&a->hInstApp, sizeof(a->hInstApp))) a->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */;
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if (!tt_mem_writable(a, sizeof(SEIA))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     HRESULT hook_hr = try_shellexecute_hooks(a, false);
     if (hook_hr == S_OK) {
         if ((intptr_t)a->hInstApp <= 32) a->hInstApp = (HINSTANCE)42;
@@ -935,6 +966,49 @@ static WINAPI HINSTANCE tt_ShellExecuteA(HWND h, LPCSTR op, LPCSTR file, LPCSTR 
 {
     tt::A16 o(op), f(file), p(par), d(dir);
     return tt_ShellExecuteW(h, op ? o.c_str() : nullptr, file ? f.c_str() : nullptr, par ? p.c_str() : nullptr, dir ? d.c_str() : nullptr, show);
+}
+
+/* Dispatch a custom URI scheme inside the current prefix (used by `titania --open-uri URI`).
+ * Refuses to invoke hostopen.exe so an XDG handler can never recurse back into xdg-open. */
+int tt_shell_open_uri_in_prefix(const char *uri)
+{
+    if (!uri || !*uri) return 2;
+    tt::U16 w(uri);
+    std::u16string u = (const char16_t *)w.c_str();
+    if (!is_url(u)) return 2;
+    std::u16string scheme = scheme_of(u);
+    std::u16string cmd, verb_key;
+    if (!cr_has_value(scheme, u"URL Protocol") || !cr_verb(scheme, u"open", &cmd, &verb_key)) {
+        fprintf(stderr, "titania: no Windows URL handler registered for scheme '%s'\n",
+                tt::U8((const WCHAR *)scheme.c_str()).c_str());
+        return 1;
+    }
+    std::vector<std::u16string> tok = split_command(cmd);
+    if (tok.empty() || is_hostopen(tok[0])) {
+        fprintf(stderr, "titania: refusing to dispatch hostopen.exe for --open-uri scheme '%s'\n",
+                tt::U8((const WCHAR *)scheme.c_str()).c_str());
+        return 1;
+    }
+    SEIW e = {};
+    e.cbSize = sizeof e;
+    e.fMask = SEE_MASK_NOCLOSEPROCESS;
+    e.lpVerb = (LPCWSTR)u"open";
+    e.lpFile = (LPCWSTR)u.c_str();
+    e.nShow = 1; /* SW_SHOWNORMAL */
+    if (!tt_ShellExecuteExW(&e)) {
+        fprintf(stderr, "titania: failed to launch URI handler (error %lu)\n", (unsigned long)tt_get_last_error());
+        return 1;
+    }
+    DWORD exit_code = 0;
+    if (e.hProcess) {
+        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
+        typedef BOOL (WINAPI *gecp_t)(HANDLE, DWORD *);
+        typedef BOOL (WINAPI *ch_t)(HANDLE);
+        if (auto wfso = k32<wfso_t>("WaitForSingleObject")) wfso(e.hProcess, 0xFFFFFFFFu /* INFINITE */);
+        if (auto gecp = k32<gecp_t>("GetExitCodeProcess")) gecp(e.hProcess, &exit_code);
+        if (auto ch = k32<ch_t>("CloseHandle")) ch(e.hProcess);
+    }
+    return (int)exit_code;
 }
 
 /* ------------------------------------------------------------------ shell32: the rest */

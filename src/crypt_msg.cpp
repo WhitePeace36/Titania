@@ -562,6 +562,31 @@ bool dpapi_key(unsigned char key[32], bool reload = false)
 }
 }
 bool tt_dpapi_key(unsigned char key[32], bool reload) { return dpapi_key(key, reload); }   /* the credential manager's file store (credman.cpp) */
+bool tt_dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)
+{
+    return cr::dpapi_seal(in, n, out, aad, naad);
+}
+bool tt_dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)
+{
+    return cr::dpapi_open(in, n, out, aad, naad);
+}
+namespace {
+bool dpapi_scope_key(bool local_machine, unsigned char out_key[32])
+{
+    unsigned char master[32];
+    if (!dpapi_key(master)) return false;
+    if (!local_machine) {
+        memcpy(out_key, master, 32);
+        OPENSSL_cleanse(master, sizeof master);
+        return true;
+    }
+    static const unsigned char kMachineLabel[] = "DPAPI-LOCAL-MACHINE";
+    unsigned len = 32;
+    bool ok = HMAC(EVP_sha256(), master, 32, kMachineLabel, sizeof(kMachineLabel) - 1, out_key, &len) != nullptr && len == 32;
+    OPENSSL_cleanse(master, sizeof master);
+    return ok;
+}
+}
 /* sealing for other modules (persisted private keys): nonce[12] | tag[16] | AES-256-GCM ciphertext */
 namespace cr {
 bool dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad)
@@ -597,13 +622,14 @@ bool dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aa
 static const BYTE dpapi_prefix[20] = { 1, 0, 0, 0, 0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15, 0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97, 0xEB };
 static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
 {
-    (void)res; (void)prompt; (void)flags;
+    (void)res;
     unsigned char key[32];
     if (!in || !out) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!tt_mem_readable(in, sizeof *in) || !tt_mem_writable(out, sizeof *out)) {
+    if (!tt_mem_readable(in, sizeof *in) || !tt_mem_writable(out, sizeof *out) ||
+        (prompt && !tt_mem_readable(prompt, sizeof(DWORD)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -651,12 +677,13 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
         return FALSE;
     }
     DWORD dl = (DWORD)dl64, hdr = (DWORD)hdr64, total = (DWORD)total64;
-    if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    bool local_machine = (flags & 0x4u /* CRYPTPROTECT_LOCAL_MACHINE */) != 0;
+    if (!dpapi_scope_key(local_machine, key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     BYTE *blob = (BYTE *)tt_local_alloc(total, false);
     if (!blob) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BYTE *b = blob + sizeof dpapi_prefix;
     memcpy(blob, dpapi_prefix, sizeof dpapi_prefix);
-    memcpy(b, "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
+    memcpy(b, local_machine ? "TTDM" : "TTDP", 4); memcpy(b + 4, &dl, 4); if (dl) memcpy(b + 8, desc, dl);
     BYTE *nonce = b + hdr, *tag = nonce + 12, *ct = tag + 16;
     if (!fill_random(nonce, 12)) { OPENSSL_cleanse(key, 32); tt_heap_free(blob); return FALSE; }
     EVP_CIPHER_CTX *c = EVP_CIPHER_CTX_new(); int l = 0, l2 = 0;
@@ -672,11 +699,12 @@ static WINAPI BOOL tt_CryptProtectData(DATA_BLOB_ *in, const WCHAR *desc, DATA_B
 }
 static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB_ *entropy, void *res, void *prompt, DWORD flags, DATA_BLOB_ *out)
 {
-    (void)res; (void)prompt; (void)flags;
+    (void)res; (void)flags;
     unsigned char key[32];
     if (!in || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_readable(in, sizeof *in) || !tt_mem_writable(out, sizeof *out) ||
-        (desc && !tt_mem_writable(desc, sizeof *desc))) {
+        (desc && !tt_mem_writable(desc, sizeof *desc)) ||
+        (prompt && !tt_mem_readable(prompt, sizeof(DWORD)))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
@@ -695,7 +723,9 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     const BYTE *bp = in_s.pbData; DWORD bn = in_s.cbData;
     if (bn >= sizeof dpapi_prefix && !memcmp(bp, dpapi_prefix, sizeof dpapi_prefix)) { bp += sizeof dpapi_prefix; bn -= sizeof dpapi_prefix; }
     /* bytes that are no blob of ours: ERROR_INVALID_DATA (Win11 26100) */
-    if (bn < 36 || memcmp(bp, "TTDP", 4)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    bool is_user = bn >= 36 && !memcmp(bp, "TTDP", 4);
+    bool is_machine = bn >= 36 && !memcmp(bp, "TTDM", 4);
+    if (!is_user && !is_machine) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (entropy && ent_s.cbData && (!ent_s.pbData || ent_s.cbData > (DWORD)INT32_MAX)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
     if (entropy && ent_s.cbData && !tt_mem_readable(ent_s.pbData, ent_s.cbData)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD dl; memcpy(&dl, bp + 4, 4);
@@ -703,7 +733,7 @@ static WINAPI BOOL tt_CryptUnprotectData(DATA_BLOB_ *in, WCHAR **desc, DATA_BLOB
     DWORD hdr = 8 + dl;
     DWORD clen = bn - hdr - 28;
     if (clen > (DWORD)INT32_MAX) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
-    if (!dpapi_key(key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!dpapi_scope_key(is_machine, key)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     const BYTE *nonce = bp + hdr, *tag = nonce + 12, *ct = tag + 16;
     BYTE *p = (BYTE *)tt_local_alloc(clen ? clen : 1, false);
     if (!p) { OPENSSL_cleanse(key, 32); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

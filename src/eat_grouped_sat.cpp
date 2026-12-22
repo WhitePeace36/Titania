@@ -56,6 +56,8 @@ extern LONG tt_lsa_create_secret_impl(HANDLE pol, void *secret_name, DWORD acces
 extern LONG tt_lsa_open_secret_impl(HANDLE pol, void *secret_name, DWORD access, HANDLE *secret_out);
 extern LONG tt_lsa_query_secret_impl(HANDLE secret_h, void **curr_val, int64_t *curr_time, void **old_val, int64_t *old_time);
 extern LONG tt_lsa_delete_impl(HANDLE obj_h);
+extern bool tt_dpapi_seal(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad);
+extern bool tt_dpapi_open(const BYTE *in, size_t n, std::vector<BYTE> &out, const BYTE *aad, size_t naad);
 
 namespace {
 
@@ -410,9 +412,11 @@ struct sat_sec_user_data {
     void *pSid;
 };
 
-/* CredProtect prefix */
-static const char kCredProtPrefixA[] = "TTCP1:";
-static const char16_t kCredProtPrefixW[] = u"TTCP1:";
+/* CredProtect prefix (TTCP2: AES-256-GCM via prefix DPAPI key; TTCP1: legacy compat) */
+static const char kCredProtPrefixA[] = "TTCP2:";
+static const char16_t kCredProtPrefixW[] = u"TTCP2:";
+static const char kCredProtLegacyA[] = "TTCP1:";
+static const char16_t kCredProtLegacyW[] = u"TTCP1:";
 
 bool validate_sid_readable(const void *sid)
 {
@@ -2141,10 +2145,14 @@ static WINAPI BOOL tt_CredProtectW(BOOL f_as_self, WCHAR *psz_cred, DWORD cch_cr
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    std::vector<uint8_t> raw((size_t)cch_cred * sizeof(WCHAR));
-    memcpy(raw.data(), psz_cred, raw.size());
-    xor_stream(raw.data(), raw.size(), 0x43524544u);
-    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(raw.data(), raw.size());
+    std::vector<BYTE> sealed;
+    static const BYTE kAadW[] = "CredProtectW";
+    if (!tt_dpapi_seal((const BYTE *)psz_cred, (size_t)cch_cred * sizeof(WCHAR), sealed, kAadW, sizeof(kAadW) - 1)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
+    explicit_bzero(sealed.data(), sealed.size());
     DWORD needed = (DWORD)(encoded.size() + 1);
     if (prot_type) *prot_type = 1 /* CredUserProtection */;
     if (!psz_prot || *pcch_max < needed) {
@@ -2176,10 +2184,14 @@ static WINAPI BOOL tt_CredProtectA(BOOL f_as_self, char *psz_cred, DWORD cch_cre
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    std::vector<uint8_t> raw(cch_cred);
-    memcpy(raw.data(), psz_cred, cch_cred);
-    xor_stream(raw.data(), raw.size(), 0x43524541u);
-    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(raw.data(), raw.size());
+    std::vector<BYTE> sealed;
+    static const BYTE kAadA[] = "CredProtectA";
+    if (!tt_dpapi_seal((const BYTE *)psz_cred, cch_cred, sealed, kAadA, sizeof(kAadA) - 1)) {
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    std::string encoded = std::string(kCredProtPrefixA) + b64_encode(sealed.data(), sealed.size());
+    explicit_bzero(sealed.data(), sealed.size());
     DWORD needed = (DWORD)(encoded.size() + 1);
     if (prot_type) *prot_type = 1 /* CredUserProtection */;
     if (!psz_prot || *pcch_max < needed) {
@@ -2211,27 +2223,47 @@ static WINAPI BOOL tt_CredUnprotectW(BOOL f_as_self, WCHAR *psz_prot, DWORD cch_
     std::u16string ws((const char16_t *)psz_prot, len);
     std::string as = u16_to_ascii(ws);
     size_t plen = strlen(kCredProtPrefixA);
-    if (as.size() <= plen || as.compare(0, plen, kCredProtPrefixA) != 0) {
+    bool is_v2 = as.size() > plen && as.compare(0, plen, kCredProtPrefixA) == 0;
+    bool is_v1 = !is_v2 && as.size() > plen && as.compare(0, plen, kCredProtLegacyA) == 0;
+    if (!is_v2 && !is_v1) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
     std::vector<uint8_t> raw;
-    if (!b64_decode(as.substr(plen), raw) || (raw.size() & 1u) != 0) {
+    if (!b64_decode(as.substr(plen), raw)) {
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    xor_stream(raw.data(), raw.size(), 0x43524544u);
-    DWORD wchars = (DWORD)(raw.size() / sizeof(WCHAR));
+    std::vector<BYTE> plain;
+    if (is_v2) {
+        static const BYTE kAadW[] = "CredProtectW";
+        if (!tt_dpapi_open(raw.data(), raw.size(), plain, kAadW, sizeof(kAadW) - 1) || (plain.size() & 1u) != 0) {
+            if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
+            tt_set_last_error(ERR_INVALID_DATA_);
+            return FALSE;
+        }
+    } else {
+        if ((raw.size() & 1u) != 0) {
+            tt_set_last_error(ERR_INVALID_DATA_);
+            return FALSE;
+        }
+        xor_stream(raw.data(), raw.size(), 0x43524544u);
+        plain.swap(raw);
+    }
+    DWORD wchars = (DWORD)(plain.size() / sizeof(WCHAR));
     if (!psz_cred || *pcch_max < wchars) {
         *pcch_max = wchars;
+        if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
         tt_set_last_error(ERR_INSUFFICIENT_BUF_);
         return FALSE;
     }
-    if (!tt_mem_writable(psz_cred, raw.size())) {
+    if (!tt_mem_writable(psz_cred, plain.size())) {
+        if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    memcpy(psz_cred, raw.data(), raw.size());
+    memcpy(psz_cred, plain.data(), plain.size());
+    if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
     *pcch_max = wchars;
     return TRUE;
 }
@@ -2250,7 +2282,9 @@ static WINAPI BOOL tt_CredUnprotectA(BOOL f_as_self, char *psz_prot, DWORD cch_p
     while (len > 0 && psz_prot[len - 1] == 0) len--;
     std::string as(psz_prot, len);
     size_t plen = strlen(kCredProtPrefixA);
-    if (as.size() <= plen || as.compare(0, plen, kCredProtPrefixA) != 0) {
+    bool is_v2 = as.size() > plen && as.compare(0, plen, kCredProtPrefixA) == 0;
+    bool is_v1 = !is_v2 && as.size() > plen && as.compare(0, plen, kCredProtLegacyA) == 0;
+    if (!is_v2 && !is_v1) {
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
@@ -2259,18 +2293,32 @@ static WINAPI BOOL tt_CredUnprotectA(BOOL f_as_self, char *psz_prot, DWORD cch_p
         tt_set_last_error(ERR_INVALID_DATA_);
         return FALSE;
     }
-    xor_stream(raw.data(), raw.size(), 0x43524541u);
-    DWORD needed = (DWORD)raw.size();
+    std::vector<BYTE> plain;
+    if (is_v2) {
+        static const BYTE kAadA[] = "CredProtectA";
+        if (!tt_dpapi_open(raw.data(), raw.size(), plain, kAadA, sizeof(kAadA) - 1)) {
+            if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
+            tt_set_last_error(ERR_INVALID_DATA_);
+            return FALSE;
+        }
+    } else {
+        xor_stream(raw.data(), raw.size(), 0x43524541u);
+        plain.swap(raw);
+    }
+    DWORD needed = (DWORD)plain.size();
     if (!psz_cred || *pcch_max < needed) {
         *pcch_max = needed;
+        if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
         tt_set_last_error(ERR_INSUFFICIENT_BUF_);
         return FALSE;
     }
     if (!tt_mem_writable(psz_cred, needed)) {
+        if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
         tt_set_last_error(ERR_INVALID_PARAM_);
         return FALSE;
     }
-    memcpy(psz_cred, raw.data(), needed);
+    memcpy(psz_cred, plain.data(), needed);
+    if (!plain.empty()) explicit_bzero(plain.data(), plain.size());
     *pcch_max = needed;
     return TRUE;
 }
@@ -2281,7 +2329,8 @@ static WINAPI BOOL tt_CredIsProtectedW(WCHAR *psz_prot, DWORD *prot_type)
     if (!read_wstr(psz_prot, 65536, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (prot_type && !tt_mem_writable(prot_type, sizeof(*prot_type))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     size_t plen = sizeof(kCredProtPrefixW) / sizeof(kCredProtPrefixW[0]) - 1;
-    bool prot = s.size() > plen && s.compare(0, plen, kCredProtPrefixW) == 0;
+    bool prot = s.size() > plen &&
+                (s.compare(0, plen, kCredProtPrefixW) == 0 || s.compare(0, plen, kCredProtLegacyW) == 0);
     if (prot_type) *prot_type = prot ? 1u /* CredUserProtection */ : 0u /* CredUnprotected */;
     return TRUE;
 }
@@ -2292,7 +2341,8 @@ static WINAPI BOOL tt_CredIsProtectedA(char *psz_prot, DWORD *prot_type)
     if (!read_astr(psz_prot, 65536, s)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (prot_type && !tt_mem_writable(prot_type, sizeof(*prot_type))) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     size_t plen = strlen(kCredProtPrefixA);
-    bool prot = s.size() > plen && s.compare(0, plen, kCredProtPrefixA) == 0;
+    bool prot = s.size() > plen &&
+                (s.compare(0, plen, kCredProtPrefixA) == 0 || s.compare(0, plen, kCredProtLegacyA) == 0);
     if (prot_type) *prot_type = prot ? 1u : 0u;
     return TRUE;
 }

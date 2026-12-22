@@ -336,6 +336,33 @@ std::string session_file()
     return dir + name;
 }
 
+/* Keep a shared flock on "<session_file>.alive" for this process's lifetime.
+ * On a cold prefix start (no live process holds LOCK_SH), LOCK_EX|LOCK_NB succeeds
+ * and clears stale CRED_PERSIST_SESSION credentials from any prior cold run before
+ * downgrading to LOCK_SH. Called under cred_lock. */
+void session_ensure_alive(const std::string &sf)
+{
+    static int s_alive_fd = -1;
+    static std::string s_alive_path;
+    if (s_alive_fd >= 0 && s_alive_path == sf) return;
+    int fd = open((sf + ".alive").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    {
+        file_lock fl(sf);
+        int r;
+        do { r = flock(fd, LOCK_EX | LOCK_NB); } while (r < 0 && errno == EINTR);
+        if (r == 0) {
+            unlink(sf.c_str());
+            do { r = flock(fd, LOCK_SH); } while (r < 0 && errno == EINTR);
+        } else if (errno == EWOULDBLOCK) {
+            (void)tt_flock_lock_ns(fd, LOCK_SH);
+        }
+    }
+    if (s_alive_fd >= 0) close(s_alive_fd);
+    s_alive_fd = fd;
+    s_alive_path = sf;
+}
+
 /* ------------------------------------------------------------------ Secret Service (libsecret) */
 
 typedef struct { uint32_t domain; int code; char *message; } GError_;
@@ -469,6 +496,7 @@ bool store_list(const std::string *key, std::vector<cred_rec> *out, DWORD *err)
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     std::vector<cred_rec> s;
     std::string sf = session_file();
+    session_ensure_alive(sf);
     { file_lock fl(sf); file_load(sf, &s); }
     std::string pf = persistent_file();
     std::vector<cred_rec> p;
@@ -515,7 +543,9 @@ bool store_delete(const std::string &key, bool *found, DWORD *err)
         for (cred_rec &x : q) OPENSSL_cleanse(x.blob.data(), x.blob.size());
         if (had) { if (!ss_delete(key)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; } *found = true; }
     }
-    if (!file_remove(session_file(), key, found) || !file_remove(persistent_file(), key, found)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
+    std::string sf = session_file();
+    session_ensure_alive(sf);
+    if (!file_remove(sf, key, found) || !file_remove(persistent_file(), key, found)) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     return true;
 }
 bool store_put(const cred_rec &r, DWORD *err)
@@ -524,9 +554,11 @@ bool store_put(const cred_rec &r, DWORD *err)
     if (b == BK_UNKNOWN) { *err = ERROR_NO_SUCH_LOGON_SESSION_; return false; }
     std::string key = key_of(r.type, r.target);
     bool ok;
+    std::string sf = session_file();
+    session_ensure_alive(sf);
     if (r.persist == CRED_PERSIST_SESSION || b == BK_FILE) {
-        std::string dst = r.persist == CRED_PERSIST_SESSION ? session_file() : persistent_file();
-        std::string other = r.persist == CRED_PERSIST_SESSION ? persistent_file() : session_file();
+        std::string dst = r.persist == CRED_PERSIST_SESSION ? sf : persistent_file();
+        std::string other = r.persist == CRED_PERSIST_SESSION ? persistent_file() : sf;
         /* replace+save atomically under one lock so a crash or concurrent reader never sees the credential vanish */
         {
             file_lock fl(dst);
@@ -557,7 +589,7 @@ bool store_put(const cred_rec &r, DWORD *err)
         ok = ss_delete(key) && ss_store(r);
         if (ok) {
             bool found = false;
-            if (!file_remove(session_file(), key, &found) || !file_remove(persistent_file(), key, &found)) ok = false;
+            if (!file_remove(sf, key, &found) || !file_remove(persistent_file(), key, &found)) ok = false;
         }
     }
     if (!ok) *err = ERROR_NO_SUCH_LOGON_SESSION_;
@@ -662,26 +694,55 @@ wstr in_str(const char *s) { return from_a(s); }
 ostr in_ostr(const WCHAR *s) { return ocopy(s); }
 ostr in_ostr(const char *s) { return ofrom_a(s); }
 
+bool cred_str_readable(const char *s) { size_t n = 0; return tt_safe_cstrnlen(s, 131072, &n); }
+bool cred_str_readable(const WCHAR *s) { size_t n = 0; return tt_safe_cwcsnlen(s, 131072, &n); }
+
 template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
 {
-    if (!in || !in->TargetName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!in) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_readable(in, sizeof(*in))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    CREDENTIAL_<C> snap = {};
+    memcpy(&snap, in, sizeof snap);
+    asm volatile("" : "+m"(snap));
+    if (!snap.TargetName) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cred_str_readable(snap.TargetName) ||
+        (snap.Comment && !cred_str_readable(snap.Comment)) ||
+        (snap.TargetAlias && !cred_str_readable(snap.TargetAlias)) ||
+        (snap.UserName && !cred_str_readable(snap.UserName))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     cred_rec r;
-    r.flags = in->Flags; r.type = in->Type; r.persist = in->Persist;
-    r.target = in_str(in->TargetName); r.comment = in_ostr(in->Comment); r.alias = in_ostr(in->TargetAlias); r.user = in_ostr(in->UserName);
-    if (in->CredentialBlobSize && !in->CredentialBlob) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    r.flags = snap.Flags; r.type = snap.Type; r.persist = snap.Persist;
+    r.target = in_str(snap.TargetName); r.comment = in_ostr(snap.Comment); r.alias = in_ostr(snap.TargetAlias); r.user = in_ostr(snap.UserName);
+    if (snap.CredentialBlobSize && !snap.CredentialBlob) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     /* the size bound is in the RPC interface to LSA: its stub rejects a bigger blob */
-    if (in->CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(1783 /* RPC_X_BAD_STUB_DATA */); return FALSE; }
-    if (in->AttributeCount > CRED_MAX_ATTRIBUTES || (in->AttributeCount && !in->Attributes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (DWORD i = 0; i < in->AttributeCount; i++) {
-        const CRED_ATTRIBUTE_<C> &a = in->Attributes[i];
+    if (snap.CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(1783 /* RPC_X_BAD_STUB_DATA */); return FALSE; }
+    if (snap.CredentialBlobSize && !tt_mem_readable(snap.CredentialBlob, snap.CredentialBlobSize)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (snap.AttributeCount > CRED_MAX_ATTRIBUTES || (snap.AttributeCount && !snap.Attributes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (snap.AttributeCount && !tt_mem_readable(snap.Attributes, (size_t)snap.AttributeCount * sizeof(CRED_ATTRIBUTE_<C>))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    for (DWORD i = 0; i < snap.AttributeCount; i++) {
+        CRED_ATTRIBUTE_<C> a = {};
+        memcpy(&a, &snap.Attributes[i], sizeof a);
+        asm volatile("" : "+m"(a));
         if (!a.Keyword || a.ValueSize > CRED_MAX_VALUE_SIZE || (a.ValueSize && !a.Value)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!cred_str_readable(a.Keyword) || (a.ValueSize && !tt_mem_readable(a.Value, a.ValueSize))) {
+            tt_set_last_error(998 /* ERROR_NOACCESS */);
+            return FALSE;
+        }
         cred_attr x; x.keyword = in_str(a.Keyword); x.flags = a.Flags;
         if (a.ValueSize) x.value.assign((const char *)a.Value, a.ValueSize);
         r.attrs.push_back(x);
     }
     if (DWORD e = validate(r, flags)) { tt_set_last_error(e); return FALSE; }
     /* the secret only past every check: each path from here cleanses it */
-    if (in->CredentialBlobSize) r.blob.assign((const char *)in->CredentialBlob, in->CredentialBlobSize);
+    if (snap.CredentialBlobSize) r.blob.assign((const char *)snap.CredentialBlob, snap.CredentialBlobSize);
     r.written = now_ft();
     tt::ScopedLock l(cred_lock);
     DWORD err = 0;
@@ -700,12 +761,11 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     tt_set_last_error(0);
     return TRUE;
 }
-bool cred_str_readable(const char *s) { size_t n = 0; return tt_safe_cstrnlen(s, 131072, &n); }
-bool cred_str_readable(const WCHAR *s) { size_t n = 0; return tt_safe_cwcsnlen(s, 131072, &n); }
 
 template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CREDENTIAL_<C> **out)
 {
     if (!target || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(out, sizeof(*out))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!cred_str_readable(target)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (!target[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -755,6 +815,11 @@ template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *coun
     /* Win11 26100: a filter with CRED_ENUMERATE_ALL_CREDENTIALS is ERROR_INVALID_FLAGS */
     if ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter) { tt_set_last_error(1004 /* ERROR_INVALID_FLAGS */); return FALSE; }
     if (!count || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(out, sizeof(*out)) ||
+        (filter && !cred_str_readable(filter))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     *count = 0; *out = NULL;
     wstr f; if (filter) f = in_str(filter);
     tt::ScopedLock l(cred_lock);

@@ -8492,3 +8492,10 @@ src/file_reparse.cpp           ^(test_p6b_pfr_rm_fs_1440|wave_1032_reparse_symli
 src/share.cpp                  ^(test_p6b_pfr_rm_fs_1440|files|shared)\b
 src/rstrtmgr.cpp               ^(test_p6b_pfr_rm_fs_1440|msi|wave_1257_unify_probe_utf)\b
 tests/test_p6b_pfr_rm_fs_1440.c ^test_p6b_pfr_rm_fs_1440\b
+src/uri_handler.cpp            ^test_p6a_oauth_cred_webauthn_1440\b
+src/webauthn.cpp               ^test_p6a_oauth_cred_webauthn_1440\b
+src/credman.cpp                ^(test_p6a_oauth_cred_webauthn_1440|credman)\b
+src/crypt_msg.cpp              ^(test_p6a_oauth_cred_webauthn_1440|wave_1016_sweep71_72|wave_1040_sweep81_82)\b
+src/eat_grouped_sat.cpp        ^(test_p6a_oauth_cred_webauthn_1440|eat_sparse_grouped_472|wave_1360_hunt1_safety_unify_abi)\b
+src/shell_ext.cpp              ^(test_p6a_oauth_cred_webauthn_1440|shelldefaults|shelllink)\b
+tests/test_p6a_oauth_cred_webauthn_1440.c ^test_p6a_oauth_cred_webauthn_1440\b

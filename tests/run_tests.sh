@@ -3319,6 +3319,23 @@ run "test_p6b_pfr_rm_fs_1440 (Phase 6 Wave 6B: PendingFileRenameOperations cold 
   TITANIA_STRICT=1 TITANIA_VCREDIST=0 TITANIA_PREFIX="$D/pfx" ../titania test_p6b_pfr_rm_fs_1440.exe --pfr-verify &&
   (trap "" TERM; TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe --rm-sigterm-ign) &&
   TITANIA_STRICT=1 ../titania test_p6b_pfr_rm_fs_1440.exe
+run "test_p6a_oauth_cred_webauthn_1440 (Phase 6 Wave 6A: OAuth custom URI scheme bridging & routing, persistent Credential Manager/DPAPI & cold restart, webauthn.dll FIDO2/ES256)" "TEST_P6A_OAUTH_CRED_WEBAUTHN_1440 ALL OK" sh -c '
+  D=$(mktemp -d); trap "rm -rf \"$D\"" EXIT
+  PFX="$D/pfx"; XDATA="$D/xdg_data"; XCFG="$D/xdg_cfg"
+  mkdir -p "$PFX" "$XDATA" "$XCFG"
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania test_p6a_oauth_cred_webauthn_1440.exe &&
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania test_p6a_oauth_cred_webauthn_1440.exe --setup-cold &&
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --sync-uri-handlers "$PFX" &&
+  DESKTOP=$(ls "$XDATA/applications"/titania-uri-*.desktop 2>/dev/null | head -n 1) && [ -f "$DESKTOP" ] &&
+  grep -q "MimeType=.*x-scheme-handler/testoauth1440;" "$DESKTOP" &&
+  ! grep -q "x-scheme-handler/https;" "$DESKTOP" &&
+  grep -q "x-scheme-handler/testoauth1440=$(basename "$DESKTOP")" "$XCFG/mimeapps.list" &&
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --open-uri "testoauth1440://cb?code=oauth_xyz&state=s99" &&
+  ! DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --open-uri "http://example.com" 2>/dev/null &&
+  DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$PFX" XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania test_p6a_oauth_cred_webauthn_1440.exe --verify-cold &&
+  XDG_DATA_HOME="$XDATA" XDG_CONFIG_HOME="$XCFG" ../titania --remove-uri-handlers "$PFX" &&
+  [ ! -e "$DESKTOP" ] && ! grep -q "testoauth1440" "$XCFG/mimeapps.list" &&
+  echo "TEST_P6A_OAUTH_CRED_WEBAUTHN_1440 ALL OK"
 '
 par_flush
 par_flush_serial

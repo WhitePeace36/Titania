@@ -2564,6 +2564,8 @@ static int exit_status;
 static bool steam_launcher;
 static int steam_target_argc;
 static char **steam_target_argv;
+static int uri_cli_mode; /* 1 = --open-uri, 2 = --sync-uri-handlers */
+static const char *uri_cli_arg;
 
 /* A .NET Framework executable (an IL-only image: the loader mapped it without imports or entry point)
  * starts as on Windows, in the shim mscoree.dll's _CorExeMain, which picks the runtime the program
@@ -2793,8 +2795,8 @@ static void *win_main_thread(void *p)
     tt_proclist_register();
     { extern void tt_anticheat_process_start(void); tt_anticheat_process_start(); }   /* EOS Easy Anti-Cheat's pid record, after the process list entry it leads to (anticheat.cpp) */
     { extern void tt_anticheat_image_ready(bool mapped); tt_anticheat_image_ready(true); }   /* and the process's name: the original thread gives it (anticheat.cpp) */
-    if (!steam_launcher) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
-    if (!steam_launcher) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
+    if (!steam_launcher && !uri_cli_mode) { extern void tt_services_process_start(void); tt_services_process_start(); }   /* the always-running services' svchost.exe, before any program code (services.cpp); not for steam.exe, Steam's launcher, not a program */
+    if (!steam_launcher && !uri_cli_mode) { extern void tt_steam_bridge_setup(const char *unix_exe); tt_steam_bridge_setup(exe_path); }   /* src/steam.cpp: before any DllMain or entry point */
     /* CREATE_SUSPENDED: nothing of the program runs before ResumeThread (no DllMain, no TLS callback), as on Windows,
      * where the image is mapped and the thread waits at RtlUserThreadStart with the entry point in rcx (eax) and the
      * PEB in rdx (ebx). The parent may read and change that context (launchers, injectors); a changed one is where
@@ -2828,6 +2830,14 @@ static void *win_main_thread(void *p)
     if (steam_launcher) {
         extern int tt_steam_launcher_main(int argc, char **argv);
         tt_exit_process((UINT)tt_steam_launcher_main(steam_target_argc, steam_target_argv));
+    }
+    if (uri_cli_mode == 1) {
+        extern int tt_uri_dispatch_in_prefix(const char *uri);
+        tt_exit_process((UINT)tt_uri_dispatch_in_prefix(uri_cli_arg));
+    }
+    if (uri_cli_mode == 2) {
+        extern int tt_uri_sync_live(bool verbose);
+        tt_exit_process((UINT)tt_uri_sync_live(true));
     }
     extern int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);
     if (int (*builtin)(void) = tt_builtin_program_entry(m->base, m->unix_path)) tt_exit_process((UINT)builtin());   /* msiexec.exe etc. */
@@ -3184,6 +3194,50 @@ int main(int argc, char **argv)
             extern int tt_shortcuts_main(int argc, char **argv, int ai);
             return tt_shortcuts_main(argc, argv, ai);
         }
+        else if (!strcmp(argv[ai], "--open-uri")) {
+            if (ai + 1 >= argc) { fprintf(stderr, "usage: titania --open-uri URI\n"); return 2; }
+            extern bool tt_uri_validate(const char *uri, std::string *scheme_out);
+            if (!tt_uri_validate(argv[ai + 1], nullptr)) {
+                fprintf(stderr, "titania: invalid URI: %s\n", argv[ai + 1]);
+                return 2;
+            }
+            extern void tt_builtin_programs_install(const char *prefix);
+            extern bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore);
+            char buf[PATH_MAX], pfx[PATH_MAX], stub[PATH_MAX + 64];
+            const char *p = prefix_path(buf, sizeof buf);
+            mkdirs(p);
+            if (!realpath(p, pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", p); return 2; }
+            tt_prefix_path(stub, sizeof stub, pfx, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+            if (*stub) mkdirs(stub);
+            tt_builtin_programs_install(pfx);
+            tt_builtin_program_stub(pfx, "hostopen", stub, sizeof stub, true);
+            if (!*stub) { fprintf(stderr, "titania: the prefix's path is too long: %s\n", pfx); return 2; }
+            uri_cli_mode = 1;
+            uri_cli_arg = argv[ai + 1];
+            exe_path = strdup(stub);
+            break;
+        }
+        else if (!strcmp(argv[ai], "--sync-uri-handlers")) {
+            if (ai + 1 < argc) setenv("TITANIA_PREFIX", argv[ai + 1], 1);
+            extern void tt_builtin_programs_install(const char *prefix);
+            extern bool tt_builtin_program_stub(const char *prefix, const char *name, char *buf, size_t n, bool restore);
+            char buf[PATH_MAX], pfx[PATH_MAX], stub[PATH_MAX + 64];
+            const char *p = prefix_path(buf, sizeof buf);
+            mkdirs(p);
+            if (!realpath(p, pfx)) { fprintf(stderr, "titania: cannot use the prefix %s\n", p); return 2; }
+            tt_prefix_path(stub, sizeof stub, pfx, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64");
+            if (*stub) mkdirs(stub);
+            tt_builtin_programs_install(pfx);
+            tt_builtin_program_stub(pfx, "hostopen", stub, sizeof stub, true);
+            if (!*stub) { fprintf(stderr, "titania: the prefix's path is too long: %s\n", pfx); return 2; }
+            uri_cli_mode = 2;
+            exe_path = strdup(stub);
+            break;
+        }
+        else if (!strcmp(argv[ai], "--remove-uri-handlers")) {
+            extern int tt_uri_remove_handlers(const char *prefix);
+            return tt_uri_remove_handlers(ai + 1 < argc ? argv[ai + 1] : nullptr);
+        }
         else if (!strcmp(argv[ai], "--ffmpeg")) {
 #ifdef TT_HAVE_FFMPEG
             extern int tt_av_report(void);
@@ -3241,7 +3295,7 @@ int main(int argc, char **argv)
     }
     if (getenv("TITANIA_DEBUG")) tt_debug = atoi(getenv("TITANIA_DEBUG"));
     (void)tt_process::tt_log_fd();   /* pre-open TITANIA_LOG at startup so signal handlers never call getenv()/open() */
-    if (!steam_launcher && ai >= argc) {
+    if (!steam_launcher && !uri_cli_mode && ai >= argc) {
         fprintf(stderr, "usage: titania [--debug] program.exe [args...]\n"
                         "       titania --imports program.exe   (list unresolved imports of it and its DLLs, run nothing)\n"
                         "       titania --native-path WINPATH (the Linux path of a Windows path in TITANIA_PREFIX)\n"
@@ -3254,14 +3308,17 @@ int main(int argc, char **argv)
                         "       titania --list-redist [PFX]     (the redistributables Titania can install, and their state in PFX)\n"
                         "       titania --builtin NAME [ARGS]   (run a builtin program: msiexec, regsvr32, explorer, netsh, schtasks, hostopen, steam)\n"
                         "       titania --open FILE             (run a .exe/.lnk from the desktop; the prefix is the one FILE is in)\n"
+                        "       titania --open-uri URI          (dispatch a custom Windows URI scheme registered in TITANIA_PREFIX)\n"
                         "       titania --sync-shortcuts [PFX]  (menu entries for the Windows shortcuts of a prefix)\n"
                         "       titania --remove-shortcuts [PFX] (remove the menu entries Titania made, for PFX or all)\n"
+                        "       titania --sync-uri-handlers [PFX] (register XDG URI handlers for custom URL protocols in PFX)\n"
+                        "       titania --remove-uri-handlers [PFX] (remove Titania XDG URI handlers, for PFX or all)\n"
                         "env: TITANIA_PREFIX, TITANIA_DLL_PATH (dirs with native DLLs, e.g. DXVK), TITANIA_FFMPEG_PATH (a dir with FFmpeg's\n"
                         "     libraries; TITANIA_FFMPEG=0: none), TITANIA_DEBUG, TITANIA_STRICT\n");
         return 2;
     }
     int launcher = 0;
-    if (!steam_launcher) {
+    if (!steam_launcher && !uri_cli_mode) {
     if (char *u = wine_cli_dos_program(argv[ai])) argv[ai] = u;   /* the program stays allocated for the process */
     exe_path = argv[ai];
     /* a Windows Installer package runs in msiexec.exe (the builtin stub in the prefix's system32) */
@@ -3419,6 +3476,9 @@ int main(int argc, char **argv)
         free(tt_argv[0]); tt_argv[0] = strdup("C:\\Program Files (x86)\\Steam\\steam.exe");
         free(tt_cmdline_a); tt_cmdline_a = strdup("\"C:\\Program Files (x86)\\Steam\\steam.exe\"");
         free(tt_cmdline_w); tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
+    } else if (uri_cli_mode) {
+        char *uargv[2] = { (char *)"C:\\windows\\system32\\hostopen.exe", NULL };
+        tt_init_environment(1, uargv, exe_path);
     } else {
         tt_init_environment(argc - ai, argv + ai, exe_path);
     }

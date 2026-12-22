@@ -704,6 +704,7 @@ void tt_shortcuts_changed_unix(const char *path)
 /* tt_exit_process: bring the menu up to date for this prefix */
 void tt_shortcuts_exit(void)
 {
+    { extern void tt_uri_auto_sync_if_enabled(void); tt_uri_auto_sync_if_enabled(); }
     if (!__atomic_load_n(&shortcuts_changed, __ATOMIC_RELAXED) || !tt_prefix) return;
     const char *e = getenv("TITANIA_SHORTCUTS");
     if (e && !strcmp(e, "0")) return;
