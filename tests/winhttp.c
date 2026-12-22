@@ -331,9 +331,11 @@ static void CALLBACK burst_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID i
 
 struct bdo_stack_ctx {
     HANDLE done;
-    DWORD total, bad, depth, max_depth, inline_reads, deferred_breaks, err, chunk_cap;
+    DWORD total, bad, max_depth, inline_reads, deferred_breaks, err, chunk_cap;
     BOOL in_da, saw_read_inside_da;
 };
+/* per thread: after a deferred read the next callback runs on another thread while this one still unwinds */
+static __thread DWORD bdo_depth;
 static void CALLBACK bdo_stack_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
 {
     struct bdo_stack_ctx *sc = (struct bdo_stack_ctx *)ctx;
@@ -354,15 +356,15 @@ static void CALLBACK bdo_stack_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVO
         if (want > sc->chunk_cap) want = sc->chunk_cap;
         if (want > sizeof sbuf) want = sizeof sbuf;
         DWORD got = 0xdeadbeef;
-        sc->depth++;
-        if (sc->depth > sc->max_depth) sc->max_depth = sc->depth;
+        bdo_depth++;
+        if (bdo_depth > sc->max_depth) sc->max_depth = bdo_depth;
         BOOL prev_da = sc->in_da;
         sc->in_da = TRUE;
         SetLastError(0x1234);
         BOOL ok = WinHttpReadData(h, sbuf, want, &got);
         DWORD gle = GetLastError();
         sc->in_da = prev_da;
-        sc->depth--;
+        bdo_depth--;
         if (!ok) { sc->err = gle ? gle : 1; SetEvent(sc->done); break; }
         if (gle == ERROR_SUCCESS) sc->inline_reads++;
         else if (gle == ERROR_IO_PENDING) sc->deferred_breaks++;
@@ -378,12 +380,12 @@ static void CALLBACK bdo_stack_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVO
         }
         sc->total += len;
         if (!len) { SetEvent(sc->done); break; }
-        sc->depth++;
-        if (sc->depth > sc->max_depth) sc->max_depth = sc->depth;
+        bdo_depth++;
+        if (bdo_depth > sc->max_depth) sc->max_depth = bdo_depth;
         SetLastError(0x1234);
         BOOL qok = WinHttpQueryDataAvailable(h, NULL);
         DWORD qgle = GetLastError();
-        sc->depth--;
+        bdo_depth--;
         if (!qok) { sc->err = qgle ? qgle : 1; SetEvent(sc->done); break; }
         if (qgle == ERROR_IO_PENDING) sc->deferred_breaks++;
         break;
