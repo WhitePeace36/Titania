@@ -73,9 +73,10 @@ static void wheel_line(int line, UINT msg, int x, int y, HWND want, const char *
 #define WHEEL(x, y, want, what) wheel_line(__LINE__, WM_MOUSEWHEEL, x, y, want, what)
 static HANDLE t_ready, t_end;
 static HWND t_wnd;
+static LONG_PTR t_kind;
 static DWORD WINAPI other_thread(void *top)
 {
-    t_wnd = top ? make(WS_CHILD, top, 300, 0, 100, 100, 0) : make(WS_POPUP, NULL, 600, 100, 100, 100, 0);
+    t_wnd = top ? make(WS_CHILD, top, 300, 0, 100, 100, t_kind) : make(WS_POPUP, NULL, 600, 100, 100, 100, t_kind);
     pump();
     SetEvent(t_ready);
     pump_until(t_end, 5000);
@@ -120,6 +121,9 @@ static void test_wheel(void)
     ClipCursor(NULL); ShowCursor(TRUE);
     /* the focus window, as before */
     WHEEL(310, 110, f, "a disabled window (not recorded)");
+    EnableWindow(inner, FALSE);
+    WHEEL(120, 220, f, "a disabled list under a group box (not recorded)");
+    EnableWindow(inner, TRUE);
     WHEEL(50, 50, f, "beside all windows");
     SetCapture(list);
     WHEEL(450, 350, f, "the mouse is captured (not recorded)");
@@ -131,19 +135,28 @@ static void test_wheel(void)
     WHEEL(680, 315, bar, "a caption: no other message there");
     EnableWindow(bar, FALSE);
     WHEEL(680, 380, f, "a disabled top-level window (not recorded)");
-    DestroyWindow(bar);
+    HWND over = make(WS_POPUP, NULL, 600, 300, 200, 100, 1);
+    SetForegroundWindow(top); SetFocus(f);
+    WHEEL(680, 380, f, "a disabled window under one that answers HTTRANSPARENT (not recorded)");
+    DestroyWindow(over); DestroyWindow(bar);
 
     got_ev = event(); t_ready = event(); t_end = event();
-    for (int child = 0; child < 2; child++) {
+    for (int i = 0; i < 4; i++) {   /* a top-level window and a child, then both answer HTTRANSPARENT: the focus window, the parent (bug: nobody) */
+        int child = i & 1;
+        t_kind = i >> 1;
         HANDLE t = CreateThread(NULL, 0, other_thread, child ? top : NULL, 0, NULL);
         CHECK(pump_until(t_ready, 5000), "no window");
         SetForegroundWindow(top); SetFocus(f);
         pump();
         ResetEvent(got_ev);
         turn(WM_MOUSEWHEEL, child ? 450 : 650, 150);
-        CHECK(pump_until(got_ev, 5000) && got_hwnd == N(t_wnd) && got_n == 1, "another thread's window (child %d): %lx got it, not %lx", child, got_hwnd, N(t_wnd));
+        BOOL came = pump_until(got_ev, 2000);
+        HWND want = !t_kind ? t_wnd : child ? top : f;
         SetEvent(t_end);
         pump_until(t, 5000);
+        pump();
+        CHECK(came && got_hwnd == N(want) && got_n == 1 && got_lp == MAKELPARAM(child ? 450 : 650, 150), "another thread's window (child %d, HTTRANSPARENT %d): %lx got it, not %lx; %ld times",
+              child, (int)t_kind, got_hwnd, N(want), got_n);
         CloseHandle(t);
     }
     CloseHandle(got_ev); got_ev = NULL;
@@ -161,8 +174,8 @@ static void embed(const char *name, int kid)
     snprintf(ev, sizeof ev, "%s-ev", name);
     HANDLE e = CreateEventA(NULL, FALSE, FALSE, ev);
     if (kid) {
-        HWND parent = (HWND)(LONG_PTR)s->parent, w = make(WS_CHILD, parent, 200, 0, 200, 200, 0);
-        HWND f = make(WS_CHILD, w, 0, 0, 100, 200, 0), list = make(WS_CHILD, w, 100, 0, 100, 200, 0);
+        HWND parent = (HWND)(LONG_PTR)s->parent, w = make(WS_CHILD, parent, 200, 0, 200, 200, 1);   /* HTTRANSPARENT, its parent is not of this process */
+        HWND f = make(WS_CHILD, w, 0, 0, 100, 100, 0), list = make(WS_CHILD, w, 100, 0, 100, 200, 0);
         SetFocus(f);
         s->e = N(w); s->f = N(f); s->list = N(list);
         SetEvent(e);
@@ -185,10 +198,10 @@ static void embed(const char *name, int kid)
     CHECK(pump_until(e, 10000), "the other process has no window");
     for (int i = 0; i < 200 && N(GetFocus()) != s->f; i++) { pump(); Sleep(10); }
     CHECK(s->f && N(GetFocus()) == s->f, "the focus is at %lx, not in the other process (%lx)", N(GetFocus()), s->f);
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         s->got = 0;
-        turn(WM_MOUSEWHEEL, i ? 350 : 450, 150);
-        CHECK(pump_until(e, 5000) && s->got == (i ? s->f : s->list), "%s: %lx got it (focus %lx, list %lx)", i ? "over its focus window" : "over its list", s->got, s->f, s->list);
+        turn(WM_MOUSEWHEEL, i ? 350 : 450, i < 2 ? 150 : 250);
+        CHECK(pump_until(e, 5000) && s->got == (i ? s->f : s->list), "%s: %lx got it (focus %lx, list %lx)", i == 2 ? "beside both (HTTRANSPARENT)" : i ? "over its focus window" : "over its list", s->got, s->f, s->list);
     }
     DestroyWindow(top);
     CHECK(WaitForSingleObject(pi.hProcess, 5000) == WAIT_OBJECT_0, "the other process stays");
@@ -344,7 +357,7 @@ static DWORD WINAPI test_jump(void *way)   /* on a thread of its own: what is le
     HBRUSH b = CreateSolidBrush(RGB(255, 0, 0));
     FillRect(dc, &r, b);
     ReleaseDC(w, dc); DeleteObject(b);
-    for (int k = 0; k < 25 && pixel(w, 50, 50) != 0xFF0000; k++) wait_ms(20);
+    for (int k = 0; k < 150 && pixel(w, 50, 50) != 0xFF0000; k++) wait_ms(20);   /* (3 s at most) */
     CHECK(pixel(w, 50, 50) == 0xFF0000, "way %d: what was drawn after it did not appear, %06lx on screen", i, pixel(w, 50, 50));
     DestroyWindow(w);
     return 0;

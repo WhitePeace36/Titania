@@ -2304,13 +2304,13 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
     for (int depth = 0;; depth++) {
-        if (depth >= 64) return false;
+        if (depth >= 64) { if (wheel) break; return false; }
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
         if (ht == -1 /* HTTRANSPARENT */) {
             if (tt_is_child(w)) {
                 /* Check lower visible siblings under the same parent before falling back to parent (win.c:10785). */
                 LONG pox = 0, poy = 0;
-                bool have_po = false;
+                bool have_po = false, sib_disabled = false;
                 tt_window *p = tt_window_get(w->parent);
                 if (p) { client_origin(p, &pox, &poy); have_po = true; }
                 else if (w->parent) {
@@ -2324,6 +2324,7 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
                     tt_window *sib = topmost_child(w->parent, [&](tt_window *c) {
                         return c != w && c->visible && z_above(w, c) && on_window(c, pcp);
                     });
+                    sib_disabled = sib && !sib->enabled;
                     if (sib && sib->enabled) {
                         tt_window *tgt = deepest_child(sib, m->pt);
                         if (tgt->thread && w->thread && tgt->thread != w->thread) {
@@ -2336,7 +2337,12 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
                         continue;
                     }
                 }
-                if (!p) return false;
+                if (wheel && sib_disabled) break;
+                if (!p) { if (wheel) break; return false; }
+                if (wheel && p->thread != w->thread) {   /* bug: this thread retrieved it for the parent, and DispatchMessage dropped it */
+                    queue_input(p->thread, p->hwnd, msg, m->wParam, spt, true, 0, input_src);
+                    return false;
+                }
                 w = p;
                 continue;
             }
@@ -2346,6 +2352,7 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
                 if (tt_window_is_click_through(c)) return false;
                 return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
             });
+            if (wheel && (!next || !next->enabled)) break;
             if (!next) return false;
             tt_window *tgt = deepest_child(next, m->pt);
             if (tgt->thread && tgt->thread != w->thread) {
@@ -2360,6 +2367,16 @@ template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t i
         break;
     }
     if (wheel) {
+        if (ht == -1) {   /* nobody under the pointer takes it: the focus window, in an embedded child of another process the one below that */
+            tt_window *f = tt_window_get(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
+            HWND er = embed_root(w);
+            if (f && (!er || embed_root(f) == er)) w = f;
+            if (w->thread != tt_ensure_thread()) {
+                queue_input(w->thread, w->hwnd, msg, m->wParam, spt, false, 0, input_src);
+                return false;
+            }
+            ht = 1;
+        }
         m->hwnd = w->hwnd; m->lParam = spt;
         return !(hooked(WH_MOUSE_) && mouse_hook_eats_src(m, ht));
     }
