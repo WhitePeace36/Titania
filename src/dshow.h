@@ -952,7 +952,7 @@ public:
     MiscFlags misc_{ this };
     bool flushing_ = false, eos_ = false, ready_ = false, complete_sent_ = false;
     bool rendering_ = false;     /* a Receive is between its wait and its render */
-    bool stopping_ = false;      /* on_stop() waits, without lock_ */
+    int stopping_ = 0;           /* calls of on_stop() that wait, without lock_: one can come from a message that another answers */
     REFERENCE_TIME last_end_ = 0;  /* stream time of the end of the last sample */
     bool have_cur_time_ = false;
     REFERENCE_TIME cur_sample_start_ = 0;

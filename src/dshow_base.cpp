@@ -1617,8 +1617,8 @@ HRESULT Renderer::on_stop()
 {
     /* no further sample while the waits below are without the lock (bug: the next one got in; the audio renderer of a
      * paused graph then waited for room in its buffer, and Stop for that render, for good) */
-    stopping_ = true;
-    tt_unwind_entry u(this, [](void *r) { ((Renderer *)r)->stopping_ = false; });
+    stopping_++;
+    tt_unwind_entry u(this, [](void *r) { ((Renderer *)r)->stopping_--; });
     if (decommit_on_stop() && in_ && in_->alloc_) in_->alloc_->Decommit();
     ready_ = false; eos_ = false; complete_sent_ = false;
     eos_gen_++;
@@ -1628,7 +1628,7 @@ HRESULT Renderer::on_stop()
     if (th) { pthread_mutex_unlock(&lock_); thread_join(th); pthread_mutex_lock(&lock_); }
     ready_ = false; last_end_ = 0; have_cur_time_ = false; cur_sample_start_ = 0;
     stopped();
-    stopping_ = false;   /* lock_ is held until state_ is State_Stopped */
+    stopping_--;   /* lock_ is held until state_ is State_Stopped */
     return S_OK;
 }
 HRESULT Renderer::on_pause()
@@ -1739,7 +1739,7 @@ HRESULT Renderer::receive(InputPin *, IMediaSample_ *s)
                     if (!ready_) { ready_ = true; cond_broadcast(); }
                     cond_wait();
                 }
-                if (state_ == State_Stopped || flushing_) return S_OK;
+                if (state_ == State_Stopped || stopping_ || flushing_) return S_OK;
                 if (wait_until(st - lead())) break;
             }
             if (drop_late() && clock_ && en > st && stream_now() > en + 500000) { last_end_ = en; return S_OK; }   /* 50 ms past its end */
