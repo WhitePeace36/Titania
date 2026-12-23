@@ -2013,7 +2013,20 @@ static __attribute__((noinline)) void raise_minus(int odd, ULONG_PTR at)
     for (i = 0; i < 1000; i++) b[i] = (i ^ odd) & 1 ? at : (ULONG_PTR)-1;
     do_raise(NULL);
 }
-static void place_raise(void *p) { int k = (int)(LONG_PTR)p; g_raise = 2; CHECK(jump_bare(k & 2 ? stale_send : stale_read), "no jump"); raise_minus(k & 1, (ULONG_PTR)&k); }
+/* ... or { 0, 0 }, as a record that was cleared with its stack, which no handler is asked about (test_main_stack_1440): not this one */
+static __attribute__((noinline)) void raise_zero(void)
+{
+    ULONG_PTR volatile b[1000];
+    int i;
+    for (i = 0; i < 1000; i++) b[i] = 0;
+    do_raise(NULL);
+}
+static void place_raise(void *p)
+{
+    int k = (int)(LONG_PTR)p;
+    g_raise = 2; CHECK(jump_bare(k & 2 ? stale_send : stale_read), "no jump");
+    if (k & 4) raise_zero(); else raise_minus(k & 1, (ULONG_PTR)&k);
+}
 static void x_bare_place(void)
 {
     MMIOINFO i;
@@ -2021,9 +2034,9 @@ static void x_bare_place(void)
     memset(&i, 0, sizeof i); i.pIOProc = io_proc;
     g_io = mmioOpenW(NULL, &i, MMIO_READ);
     stale_dpi();
-    for (k = 0; k < 4; k++) {
+    for (k = 0; k < 8; k++) {
         struct node n = { take, NULL, 0, 0, 0 };
-        CHECK(seh_call(place_raise, (void *)(LONG_PTR)(3 - k), &n) == 1 && n.asked == 1 && n.code == CODE, "%d: asked %ld, %#lx", 3 - k, n.asked, n.code);
+        CHECK(seh_call(place_raise, (void *)(LONG_PTR)(7 - k), &n) == 1 && n.asked == 1 && n.code == CODE, "%d: asked %ld, %#lx", 7 - k, n.asked, n.code);
     }
 }
 /* These four are not Windows' answer: it ENDS the program there, all 20 recorded rows (sweep209, q1440.jump.window_procedure.*,
@@ -2712,10 +2725,11 @@ static void x_builtin_tables(void)
  * recorded and the same: mmio, bare_mmio, bare_place, jump_mmio_rows, mmio_rows, close_mmio_end (sweep165, 209), close_mmio, mmio_during_rows
  *   (169: mmio2), winhttp, winhttp_jump, winhttp_rows (169: jump), acm_remove_rows, acm_remove_twice (169: acm), metafile,
  *   richedit (its EN_CHANGE) (143: cb2_state), iphlpapi (its handler: NotifyIpInterfaceChange), exception_list (223: chain).
+ *   Of bare_place not the places that hold { 0, 0 }.
  * recorded for the calls they are made of, not for the whole: nested, unwind_raise, fiber, dpi, longjmp_lock (138: SendMessageW.same_thread,
  *   DispatchMessageW.posted, EnumThreadWindows, SwitchToFiber, LdrEnumerateLoadedModules), new_thread_depths (EnumSystemLocalesEx,
- *   InitOnceExecuteOnce), kernel_stack_end (EnumDisplayMonitors), stub_stack_end (qsort), stacks_timer (TIMERPROC), stacks_kernel
- *   (143: SetWindowPos.WM_WINDOWPOSCHANGING).
+ *   InitOnceExecuteOnce), kernel_stack_end (EnumDisplayMonitors), stub_stack_end (qsort), stacks_timer, stacks_given_up (TIMERPROC),
+ *   stacks_kernel (143: SetWindowPos.WM_WINDOWPOSCHANGING).
  * recorded, and not Windows' answer, by decision: a jump out of a window procedure, a hook or another thread's message and an exception
  *   later (209: Windows ends the program): bare_send, bare_pos, bare_sent, bare_sent_dpi, bare_kinds, jump_sent, jump_create,
  *   jump_create_api, jump_bounded.

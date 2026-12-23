@@ -2420,7 +2420,10 @@ static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
                    vb[8], vb[9], vb[10], vb[11], vb[12], vb[13], vb[14], vb[15]);
     }
 }
-static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0, DWORD exit_code = 0)
+extern bool tt_thread_start_frame_gone(void);   /* process.cpp */
+enum class TopFilter { Ask, Skip };   /* (a type of its own: neither the exit code nor a bool can land there) */
+static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, bool retriable = false, DWORD64 orig_rip = 0, DWORD64 orig_rsp = 0,
+                      DWORD exit_code = 0, TopFilter filter = TopFilter::Ask)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
@@ -2440,7 +2443,7 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
             if (retriable_continue(ctx, retriable, orig_rip, orig_rsp)) return;
             tt_RtlRestoreContext(ctx, NULL);
         }
-    } else {
+    } else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -2995,6 +2998,7 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
     }
     DISPATCHER_CONTEXT *collided = NULL;   /* a running unwind's frame comes next */
     DWORD64 nested_limit = 0;              /* highest NestedFrame EstablisherFrame (EXCEPTION_NESTED_CALL scope) */
+    TopFilter filter = TopFilter::Ask;     /* the handler of the thread's first frame calls the top-level filter: not when that was cleared */
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
@@ -3092,12 +3096,13 @@ static __attribute__((noinline)) void dispatch_frames(EXCEPTION_RECORD *rec, CON
                     while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < ctx.Rsp) level--;
                 continue;
             }
+            if (tt_thread_start_frame_gone()) filter = TopFilter::Skip;
             break;
         }
         ctx = next;
     }
     ddepth = level;
-    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp);
+    unhandled(rec, orig, region.count, region.blocked, retriable, orig_rip, orig_rsp, 0, filter);
 }
 /* Runs on the faulting thread's stack, as Windows' KiUserExceptionDispatcher does: the vectored handlers get as little of
  * it below the fault as there (Go keeps 4 KB under each goroutine's stack guard for that and throws "exception dispatched

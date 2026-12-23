@@ -844,14 +844,15 @@ static void raise_caller(const EXCEPTION_RECORD *rec, const CONTEXT *ctx, char *
     if (loc.found) snprintf(out, n, ", raised by %s+%#lx", loc.name, (unsigned long)(ret - (uintptr_t)loc.base));
     else snprintf(out, n, ", raised by %#lx", (unsigned long)ret);
 }
-static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code)
+enum class TopFilter { Ask, Skip };   /* (a type of its own: neither the exit code nor a bool can land there) */
+static void __attribute__((noreturn)) unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int blocked, const FLOATING_SAVE_AREA *orig_fp, DWORD exit_code, TopFilter filter)
 {
     if (__builtin_expect(__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) != 0, 0))
         tt_exit_process((int)rec->ExceptionCode);
     EXCEPTION_POINTERS ep = { rec, ctx };
     if (check_resource_write(rec)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); }
     if (tt_dbg_on) { if (tt_dbg_exception(rec, ctx, false, false)) { tt_nosuspend = region; tt_ns_blocked = blocked; restore_context(ctx, orig_fp); } }   /* the debugger's second chance (seh.cpp) */
-    else {
+    else if (filter == TopFilter::Ask) {
         LONG tf = call_top_filter(&ep);
         if (tf == -1) {
             tt_nosuspend = region; tt_ns_blocked = blocked;
@@ -1004,6 +1005,25 @@ extern "C" void tt_undo_unlink(const tt_undo_list::entry *e, bool below)
         live = std::max(live, (uintptr_t)f + 1);
         f = (EXCEPTION_REGISTRATION_RECORD *)link;
     }
+}
+/* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
+ * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
+ * first_frames). (Other faults of a chain: the walk of dispatch_exception.) A call that a jump left with its fs:0 has no record any more,
+ * whatever lies there: its entry says where the chain goes on. live: all below it is gone. */
+static bool chain_cleared(uintptr_t live)
+{
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
+        void *next = nullptr, *handler = nullptr;
+        const tt_undo_list::entry *u = __builtin_expect(tt_undos.top != tt_undos.e, 0) ? undo_entry(f, live) : nullptr;
+        live = std::max(live, (uintptr_t)f + 1);
+        if (u) { f = (EXCEPTION_REGISTRATION_RECORD *)u->next; continue; }
+        if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
+        if (!handler && !next) return true;
+        if ((uintptr_t)next <= (uintptr_t)f && !undo_entry(next, live)) return false;
+        f = (EXCEPTION_REGISTRATION_RECORD *)next;
+    }
+    return false;
 }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
@@ -1164,6 +1184,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
              rec->ExceptionCode == 0x80000004u || (rec->ExceptionCode == 0xC0000005u && veh_r == -1)), 0))
         trace_veh_disp32(rec->ExceptionCode, orig_eip, ctx, veh_hit, veh_r);
     if (veh_r == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (chain_cleared(live)) unhandled(rec, ctx, region.count, region.blocked, &orig_fp, 0, TopFilter::Skip);
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     DWORD exit_code = 0;
@@ -1207,7 +1228,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (next_raw != REG_END && (uintptr_t)next_raw <= (uintptr_t)f && !undo_entry(next_raw, live)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
         f = (EXCEPTION_REGISTRATION_RECORD *)next_raw;
     }
-    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, exit_code);
+    unhandled(rec, ctx, region.count, region.blocked, &orig_fp, exit_code, TopFilter::Ask);
 }
 
 void tt_capture_fp_context32(CONTEXT *ctx)
