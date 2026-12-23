@@ -428,8 +428,6 @@ def jobs_case(name, arg):
                 break
         code = j.finish(8)
         out = j.text().replace(b"\r\n", b"\n")
-        if alt:                                # (Alt+[ is Escape and [ for the console, with an answer due or not: CON-13)
-            out = out.replace(b"[1b:1b]\n[db:5b]\n", b"[db:5b]\n")
         check(code == 0 and out.endswith(b"go\n" + want), "it ended with %s, or an echo" % j.code)
     elif name == "kill" and arg == "wait":     # SIGKILL in a wait, which is raw, also after a line: nothing is left that could give the terminal back
         j = Job(run + ["idle", "ct"])
@@ -504,6 +502,30 @@ def jobs_case(name, arg):
             time.sleep(0.03)
             os.write(j.fd, b"1Rw\r")
         check(j.finish(8) == 0 and b"<Rxyzw>" in j.out, "it ended with %s, or keys are gone" % j.code)
+    elif name == "close":                      # SIGHUP and SIGTERM are CTRL_CLOSE_EVENT; every way ends the program by that signal
+        sig, how = arg.split()
+        # Of the 5 s that Windows gives, 0.5 are left for a handler that hangs. For the others it is 65 s: only a program that waits for it is still there after 8 s.
+        os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_CLOSE_LESS="4500" if how == "hang" else "-60000")
+        j = Job(run + ["close", how], leader=sig == "terminal")
+        check(j.said(b"@ready") and j.until(lambda: reads(j), 3), "it did not start")
+        start = time.monotonic()
+        if sig == "terminal":                  # the terminal's window is closed
+            os.close(j.tty)
+            os.close(j.fd)
+        else:
+            os.kill(j.pid, getattr(signal, "SIG" + sig))
+            time.sleep(0.05)
+            if not j.ended():
+                os.kill(j.pid, getattr(signal, "SIG" + sig))   # the shell and the kernel both send it
+        while not j.ended() and time.monotonic() < start + 8:
+            time.sleep(0.005)
+        took = time.monotonic() - start
+        check(j.code == -getattr(signal, "SIG" + ("HUP" if sig == "terminal" else sig)), "it ended with %s" % j.code)
+        check(os.path.exists(os.environ["SIGNS"] + "saved2") == (how in "01"), "the handler did not save, or ran")
+        check(how != "hang" or took > 0.45, "it took %.2f s" % took)
+        if sig == "terminal":
+            j.kill()
+            return bad
     elif name == "query":
         j = Job(run + ["query"], answers=False)
         check(j.said(b"\x1b[6n"), "it did not ask")
@@ -561,6 +583,8 @@ CASES += [("keys", "cat " + how) for how in ("look", "peek", "kbhit", "mode", "r
 CASES += [("gone", how) for how in ("line", "getch", "wait", "race", "kill", "pipe", "pipe reads")] + [("echo", ""), ("echo", "2"), ("flush", ""), ("keys", "alt")]
 CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
+GROUPS = {"events": [("close", how) for how in ("HUP 1", "HUP 0", "TERM 1", "terminal 1", "terminal 0", "HUP hang", "TERM none")]}
+
 
 def jobs():
     def one(name, arg):
@@ -575,7 +599,7 @@ def jobs():
 
     which = sys.argv[2] if len(sys.argv) > 4 else "1/1"   # a name, or K/N: one part of N
     part = re.fullmatch(r"(\d+)/(\d+)", which)
-    todo = CASES[int(part[1]) - 1::int(part[2])] if part else [c for c in CASES if c[0] == which]
+    todo = CASES[int(part[1]) - 1::int(part[2])] if part else GROUPS.get(which) or [c for c in CASES if c[0] == which]
     failed, running, total = 0, 0, len(todo)
     while todo or running:
         while todo and running < 4:

@@ -597,6 +597,16 @@ static void end(const char *how)
     Sleep(5000);
 }
 static BOOL WINAPI on_ctrl(DWORD ev) { say(ev == CTRL_C_EVENT ? "@again\n" : "FAIL event\n", ""); return TRUE; }
+/* saves for 200 ms (the file savedEVENT in %SIGNS%), or never ends */
+static const char *closing;
+static BOOL WINAPI on_close(DWORD ev)
+{
+    char p[400];
+    Sleep(*closing == 'h' ? INFINITE : 200);
+    sprintf(p, "Z:%.300ssaved%lu", getenv("SIGNS"), ev);
+    CloseHandle(CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL));
+    return *closing == '1';
+}
 static int jobs(const char *what, const char *arg)
 {
     INPUT_RECORD rec[16];
@@ -636,6 +646,14 @@ static int jobs(const char *what, const char *arg)
         SetConsoleMode(in, LINE);
         ask("ready");
         for (int i = 0; i < 3; i++) if (ReadFile(in, b, 60, &n, NULL) && n) { b[n] = 0; say("<%s>\n", strtok(b, "\r\n")); break; }
+    } else if (!strcmp(what, "close")) {       /* CTRL_CLOSE_EVENT; arg: what the handler returns, hang, none: it is gone again */
+        closing = arg;
+        CHECK(SetConsoleCtrlHandler(on_close, TRUE));
+        if (*arg == 'n') CHECK(SetConsoleCtrlHandler(on_close, FALSE));
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        ask("ready");
+        ReadFile(in, b, 60, &n, NULL);         /* (the terminal is closed: this end of the input ends no handler) */
+        return 7;
     } else if (!strcmp(what, "stop")) {        /* Ctrl+Z while it reads nothing, without echo */
         SetConsoleMode(in, LINE);
         ask("ready");
