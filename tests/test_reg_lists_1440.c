@@ -2,7 +2,7 @@
  * read them with an index that counts up, one call per entry; when another process deleted a key or value before the index, the next
  * entry was skipped, when it added one, an entry came twice: a restricted site became an Internet one for the life of the process,
  * reg export wrote a backup without a key and said 0, a Windows Installer rollback lost what it had skipped, TreeSetNamedSecurityInfo
- * left a subkey with its old rights and returned success. A key that could not be read counted as empty.
+ * left a subkey with its old rights and returned success. Nothing is deleted or written anew because a list could not be read.
  * A second process creates and deletes entries before the ones each function must list: these must all be there, once, in every run.
  * Values are listed in the order they were made in, so there the second process deletes them in turn and makes each one again: at
  * any moment at most one is missing and none is there twice.
@@ -42,7 +42,7 @@ static const GUID NIL;
 
 /* ------------------------------------------------------------------ the second process */
 enum { CALM, KEYS, VALUES, QUIT };
-struct order { volatile LONG seq, done[2]; int kind, first, n; ULONG_PTR root; WCHAR path[300], fmt[100]; };
+struct order { volatile LONG seq, done[2], changes; int kind, first, n; ULONG_PTR root; WCHAR path[300], fmt[100]; };
 static struct order *order;
 static HANDLE churner;
 
@@ -68,10 +68,12 @@ static DWORD WINAPI churn(void *arg)
             for (; order->seq == seq; i = (i + 1) % o.n) {
                 LONG r = 0;
                 if (o.kind == KEYS) {
+                    InterlockedExchangeAdd(&order->changes, 6);
                     for (int j = me * 3; j < me * 3 + 3 && !r; j++) { swprintf(name, 120, o.fmt, j); if (!(r = RegCreateKeyExW(k, name, 0, NULL, 0, KEY_READ, NULL, &s, NULL))) RegCloseKey(s); }
                     for (int j = me * 3; j < me * 3 + 3; j++) { swprintf(name, 120, o.fmt, j); RegDeleteKeyW(k, name); }
                 } else {
                     BYTE d[1000]; DWORD t, size = sizeof d;
+                    InterlockedExchangeAdd(&order->changes, 2);
                     swprintf(name, 120, o.fmt, o.first + i);
                     if (!(r = RegQueryValueExW(k, name, NULL, &t, d, &size)) && !(r = RegDeleteValueW(k, name))) r = RegSetValueExW(k, name, 0, t, d, size);
                 }
@@ -94,9 +96,9 @@ static void storm_values(HKEY root, const WCHAR *path, const WCHAR *fmt, int fir
 static void calm(void) { give(CALM, NULL, NULL, NULL, 0, 0); }
 
 /* ------------------------------------------------------------------ helpers */
-#define MS 60   /* per place */
-/* runs the block until the time is over or a run was wrong (it sets bad) */
-#define RUNS(place) { int runs = 0; int bad = 0; const char *pl = place; for (ULONGLONG stop = GetTickCount64() + MS; !bad && (!runs || GetTickCount64() < stop); runs++) {
+/* runs the block until the others have made n changes (at most 1.5 s) or a run was wrong (it sets bad) */
+#define RUNS_N(place, n) { int runs = 0; int bad = 0; const char *pl = place; order->changes = 0; for (ULONGLONG stop = GetTickCount64() + 1500; !bad && (!runs || (order->changes < (n) && GetTickCount64() < stop)); runs++) {
+#define RUNS(place) RUNS_N(place, 800)
 #define END } calm(); if (bad) { printf("FAIL %s: wrong in run %d\n", pl, runs); fails++; } }
 
 static HKEY make(HKEY root, const WCHAR *path)
@@ -134,6 +136,31 @@ static LONG set_access(HKEY root, const WCHAR *path, const WCHAR *sddl)
     LocalFree(sd); RegCloseKey(k);
     return r;
 }
+/* nobody may read a key for a while (the descriptor of Windows sweep156, "denied") */
+struct denied { HKEY k; BYTE old[2000]; };
+static void deny(struct denied *d, const WCHAR *path)
+{
+    DWORD n = sizeof d->old; PSECURITY_DESCRIPTOR sd;
+    CHECK(!RegOpenKeyExW(CU, path, 0, READ_CONTROL | WRITE_DAC, &d->k)); CHECK(!RegGetKeySecurity(d->k, DACL_SECURITY_INFORMATION, d->old, &n));
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(D;;0x19;;;WD)(A;;KA;;;WD)", SDDL_REVISION_1, &sd, NULL);
+    CHECK(!RegSetKeySecurity(d->k, DACL_SECURITY_INFORMATION, sd)); LocalFree(sd);
+}
+static void allow(struct denied *d) { CHECK(!RegSetKeySecurity(d->k, DACL_SECURITY_INFORMATION, d->old)); RegCloseKey(d->k); }
+/* the tokens of that sweep's rows */
+enum { NORMAL, ANONYMOUS, RESTRICTED, IDENTIFICATION };
+static void become(int who)
+{
+    HANDLE t, l; BYTE code[SECURITY_MAX_SID_SIZE]; SID_AND_ATTRIBUTES only = { code, 0 }; DWORD n = sizeof code;
+    if (who == ANONYMOUS) CHECK(ImpersonateAnonymousToken(GetCurrentThread()));
+    if (who == IDENTIFICATION) CHECK(ImpersonateSelf(SecurityIdentification));
+    if (who != RESTRICTED) return;
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &t));
+    /* (the sweep's token had no restricting SID; Titania takes WRITE_RESTRICTED for nothing yet. RESTRICTED CODE may read the
+     * user's keys and not write them, so this token is refused the same) */
+    CHECK(CreateWellKnownSid(WinRestrictedCodeSid, NULL, code, &n));
+    CHECK(CreateRestrictedToken(t, WRITE_RESTRICTED | DISABLE_MAX_PRIVILEGE, 0, NULL, 0, NULL, 1, &only, &l)); CHECK(ImpersonateLoggedOnUser(l));
+    CloseHandle(t); CloseHandle(l);
+}
 /* which of n numbered things were seen, and how often */
 static BYTE seen[8192];
 static void see(int i) { if (i >= 0 && i < (int)sizeof seen) seen[i]++; }
@@ -142,7 +169,7 @@ static int twice(int n) { int m = 0; for (int i = 0; i < n; i++) m += seen[i] > 
 
 /* console programs, also several at a time: end() gives the exit code, and out holds what it wrote. ask: what it must write
  * before before_answer runs and "y" is sent */
-static char out[4000000];
+static char out[32000000];
 struct program { HANDLE process, out, in; };
 static struct program start(const WCHAR *line)
 {
@@ -173,7 +200,7 @@ static DWORD end(struct program p) { return end_ask(p, NULL, NULL); }
 /* a .reg file as chars */
 static BOOL load(const WCHAR *file)
 {
-    static WCHAR t[4000000]; DWORD n = 0;
+    static WCHAR t[32000000]; DWORD n = 0;
     HANDLE f = CreateFileW(file, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return FALSE;
     ReadFile(f, t, sizeof t, &n, NULL); CloseHandle(f);
@@ -190,7 +217,8 @@ static void see_all(const char *before, int digits)   /* every "before123" in ou
 /* ------------------------------------------------------------------ the places */
 static void zonemap(void)
 {
-    static const WCHAR DOM[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\\ZoneMap\\Domains";
+#define IE L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
+    static const WCHAR DOM[] = IE L"\\ZoneMap\\Domains";
     IInternetSecurityManager *sm = NULL; WCHAR b[300]; DWORD z;
     for (int i = 0; i < 200; i++) { swprintf(b, 300, L"%ls\\tt%03d.invalid", DOM, i); put_dword(CU, b, L"*", 4); }
     CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK);
@@ -198,31 +226,100 @@ static void zonemap(void)
 #define ZONE(u) (z = 99, IInternetSecurityManager_MapUrlToZone(sm, u, &z, 0), z)
     storm(CU, DOM, L"0%d.invalid");
     RUNS("zone map: a restricted site") RELOAD(); for (int i = 0; i < 200; i++) { swprintf(b, 300, L"http://tt%03d.invalid/", i); bad |= ZONE(b) != 4; } END
-    /* what cannot be read is Restricted, not Internet, and is read as soon as it can be */
+    /* what cannot be read counts as not there (Win11 26100) and is read as soon as it can be */
     swprintf(b, 300, L"%ls\\den.invalid", DOM); put_dword(CU, b, L"*", 2);
     CHECK(!set_access(CU, b, DENIED)); RELOAD();
-    CHECK(ZONE(L"http://den.invalid/") == 4); CHECK(ZONE(L"http://www.den.invalid/") == 4); CHECK(ZONE(L"http://free.invalid/") == 3);
+    CHECK(ZONE(L"http://den.invalid/") == 3); CHECK(ZONE(L"http://www.den.invalid/") == 3); CHECK(ZONE(L"http://tt000.invalid/") == 4);
     CHECK(!set_access(CU, b, ALLOWED));
     CHECK(ZONE(L"http://den.invalid/") == 2);
     swprintf(b, 300, L"%ls\\par.invalid\\kid", DOM); put_dword(CU, b, L"*", 2);
     CHECK(!set_access(CU, b, DENIED)); RELOAD();
-    CHECK(ZONE(L"http://kid.par.invalid/") == 4); CHECK(ZONE(L"http://other.par.invalid/") == 3);
+    CHECK(ZONE(L"http://kid.par.invalid/") == 3); CHECK(ZONE(L"http://other.par.invalid/") == 3);
     CHECK(!set_access(CU, b, ALLOWED));
     CHECK(ZONE(L"http://kid.par.invalid/") == 2);
     CHECK(!set_access(CU, DOM, DENIED)); RELOAD();
-    CHECK(ZONE(L"http://free.invalid/") == 4);
+    CHECK(ZONE(L"http://den.invalid/") == 3);
     CHECK(!set_access(CU, DOM, ALLOWED));
     CHECK(ZONE(L"http://free.invalid/") == 3); CHECK(ZONE(L"http://den.invalid/") == 2);
     IInternetSecurityManager_Release(sm);
+    /* Win11 26100, sweep156 zone.MapUrlToZone.*: a mapped host, another one, localhost, a file. The first look-up of the map is made
+     * with the row's rights, and it is the map of the process: the mapped host is known as such to every token */
+    static const struct { const char *row; const WCHAR *key; int who; DWORD z[4]; } rows[] = {
+        { "normal", NULL, NORMAL, { 2, 3, 1, 0 } }, { "domain_key_denied", IE L"\\ZoneMap\\Domains\\zone1440b.example", NORMAL, { 3, 3, 1, 0 } },
+        { "Domains_denied", IE L"\\ZoneMap\\Domains", NORMAL, { 3, 3, 1, 0 } }, { "ZoneMap_denied", IE L"\\ZoneMap", NORMAL, { 3, 3, 3, 0 } },
+        { "anonymous", NULL, ANONYMOUS, { ~0u, ~0u, ~0u, 0 } }, { "restricted_token", NULL, RESTRICTED, { 3, 3, 3, 0 } },
+        { "identification_level", NULL, IDENTIFICATION, { ~0u, ~0u, ~0u, 0 } }, { "Zones_denied", IE L"\\Zones", NORMAL, { ~0u, 3, 1, 0 } },
+        { "normal again", NULL, NORMAL, { 2, 3, 1, 0 } } };
+    static const WCHAR *const url[] = { L"http://zone1440b.example/", L"http://other1440.example/", L"http://localhost/", L"file:///C:/x.htm" };
+    put_dword(CU, IE L"\\ZoneMap\\Domains\\zone1440b.example", L"http", 2);
+    for (int i = 0; i < 9; i++) {
+        struct denied d;
+        if (rows[i].key) deny(&d, rows[i].key);
+        CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK); RELOAD(); IInternetSecurityManager_Release(sm);
+        become(rows[i].who);
+        CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK);
+        for (int j = 0; j < 4; j++) {
+            HRESULT hr = (z = 99, IInternetSecurityManager_MapUrlToZone(sm, url[j], &z, 0)), want = !j && rows[i].z[0] == ~0u ? E_UNEXPECTED : S_OK;
+            if (hr != want || z != rows[i].z[j]) { printf("FAIL zone.MapUrlToZone.%s: %ls gives %#lx, zone %ld\n", rows[i].row, url[j], hr, z); fails++; }
+        }
+        RevertToSelf();
+        IInternetSecurityManager_Release(sm);
+        if (rows[i].key) allow(&d);
+    }
 }
 
-/* TreeSetNamedSecurityInfo: which subkeys it came to; the ones named "gone" are deleted meanwhile */
+/* TreeSetNamedSecurityInfo: which subkeys it came to; "gonf" is deleted before its turn */
+static DWORD root_status;
 static VOID WINAPI visited(LPWSTR name, DWORD status, PPROG_INVOKE_SETTING s, PVOID gone, BOOL set)
 {
-    (void)status; (void)s; (void)set;
+    (void)s;
     WCHAR *p = wcsrchr(name, '\\');
-    if (p[1] == 'k') see(_wtoi(p + 2));
-    if (gone && !wcscmp(p, L"\\gone")) CHECK(!RegDeleteKeyW(CU, BASE L"\\few\\gone"));
+    root_status = status;   /* (the root is the last) */
+    if (p[1] == 'k' && (set || status)) see(_wtoi(p + 2));
+    if (gone && !wcscmp(p, L"\\gone")) CHECK(!RegDeleteKeyW(CU, BASE L"\\few\\gonf"));
+}
+/* the calls as Windows sweep156 wrote them down: name=status/set/setting */
+static char calls[1000];
+static VOID WINAPI write_down(LPWSTR name, DWORD status, PPROG_INVOKE_SETTING s, PVOID arg, BOOL set)
+{
+    (void)arg;
+    sprintf(calls + strlen(calls), " %ls=%lu/%d/%d", wcsstr(name, L"q1440t"), status, set, *s);
+}
+#define Q L"Software\\q1440t"
+static void tree_rows(void)
+{
+#define K0 " q1440t\\k0\\in=0/1/2 q1440t\\k0=0/1/2 q1440t\\k1=0/0/2"
+#define K1 " q1440t\\k1\\in=0/1/2 q1440t\\k1=0/1/2"
+#define K2 " q1440t\\k2=0/0/2 q1440t\\k2\\in=0/1/2 q1440t\\k2=0/1/2 q1440t=0/1/2"
+    static const struct { const char *row; const WCHAR *denied; DWORD ret; const char *set[2], *reset[2]; } rows[] = {   /* [0] ProgressInvokeOnError, [1] ...EveryObject */
+        { "normal", NULL, 0, { "", K0 K1 K2 }, { "", K0 K1 K2 } },
+        { "one_subkey_denied", Q L"\\k1", 0, { " q1440t\\k1=5/1/3", K0 " q1440t\\k1=5/1/2" K2 }, { "", K0 K1 K2 } },
+        { "root_denied", Q, 0, { "", K0 K1 K2 }, { "", K0 K1 K2 } },
+        { "missing", NULL, 2, { " q1440t_none=2/0/3", " q1440t_none=2/0/2" }, { " q1440t_none=2/0/3", " q1440t_none=2/0/2" } } };
+    PSECURITY_DESCRIPTOR sd; PACL acl; BOOL has, def; HKEY k;
+    ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;CI;KA;;;WD)(A;CI;KR;;;AN)", SDDL_REVISION_1, &sd, NULL);
+    GetSecurityDescriptorDacl(sd, &has, &acl, &def);
+    for (int i = 0; i < 16; i++) {
+        int row = i / 4, reset = i / 2 % 2, every = i % 2, entry = 0;
+        const char *want = (reset ? rows[row].reset : rows[row].set)[every];
+        WCHAR *name = row == 3 ? L"CURRENT_USER\\" Q L"_none" : L"CURRENT_USER\\" Q;
+        struct denied d; DWORD r;
+        for (int j = 0; j < 3; j++) { WCHAR b[60]; swprintf(b, 60, Q L"\\k%d\\in", j); RegCloseKey(make(CU, b)); }
+        if (rows[row].denied) deny(&d, rows[row].denied);
+        calls[0] = 0;
+        if (reset) r = TreeResetNamedSecurityInfoW(name, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL, FALSE, (FN_PROGRESS)(void *)write_down, every ? ProgressInvokeEveryObject : ProgressInvokeOnError, NULL);
+        else r = TreeSetNamedSecurityInfoW(name, SE_REGISTRY_KEY, DACL_SECURITY_INFORMATION | UNPROTECTED_DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL, TREE_SEC_INFO_SET, (FN_PROGRESS)(void *)write_down, every ? ProgressInvokeEveryObject : ProgressInvokeOnError, NULL);
+        for (int j = 0; j < 3; j++) {   /* did the entry for anonymous arrive? */
+            WCHAR b[60]; static BYTE have[3000]; DWORD n = sizeof have; char *t = NULL;
+            swprintf(b, 60, Q L"\\k%d", j); CHECK(!RegOpenKeyExW(CU, b, 0, READ_CONTROL, &k)); RegGetKeySecurity(k, DACL_SECURITY_INFORMATION, have, &n); RegCloseKey(k);
+            if (ConvertSecurityDescriptorToStringSecurityDescriptorA(have, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &t, NULL)) entry += strstr(t, ";;;AN)") != NULL;
+            LocalFree(t);
+        }
+        if (r != rows[row].ret || strcmp(calls, want) || entry != (row == 3 ? 0 : 3)) { printf("FAIL tree.Tree%sNamedSecurityInfoW.%s.%s: %lu, new entry in %d,%s\n", reset ? "Reset" : "Set", every ? "ProgressInvokeEveryObject" : "ProgressInvokeOnError", rows[row].row, r, entry, calls); fails++; }
+        if (rows[row].denied) allow(&d);
+        RegDeleteTreeW(CU, Q);
+    }
+    LocalFree(sd);
 }
 static DWORD tree_set(const WCHAR *key, const WCHAR *sddl, void *arg)
 {
@@ -239,25 +336,80 @@ static void treeset(void)
 {
     make_keys(CU, BASE L"\\tree", L"k%03d", 200);
     storm(CU, BASE L"\\tree", L"a%d");
-    RUNS("TreeSetNamedSecurityInfo") tree_set(BASE L"\\tree", ALLOWED, NULL); bad = missing(200) || twice(200); END
+    RUNS("TreeSetNamedSecurityInfo") bad = tree_set(BASE L"\\tree", ALLOWED, NULL) || missing(200) || twice(200); END
     /* all of them, however many (it stopped after 4096 and said success) */
     make_keys(CU, BASE L"\\many", L"k%04d", 4200);
     CHECK(tree_set(BASE L"\\many", ALLOWED, NULL) == ERROR_SUCCESS); CHECK(!missing(4200));
-    /* new rights without "list the subkeys": the subkeys get them too; the next time they cannot be found, which is an error */
+    /* new rights without "list the subkeys": the subkeys get them too; the next time they cannot be found: the root's status */
     make_keys(CU, BASE L"\\few", L"k%d", 3);
-    RegCloseKey(make(CU, BASE L"\\few\\gone"));
-    CHECK(tree_set(BASE L"\\few", ALLOWED, L"") == ERROR_SUCCESS); CHECK(!missing(3));   /* a key deleted before its subkeys are listed */
+    RegCloseKey(make(CU, BASE L"\\few\\gone")); RegCloseKey(make(CU, BASE L"\\few\\gonf"));
+    CHECK(tree_set(BASE L"\\few", ALLOWED, L"") == ERROR_SUCCESS); CHECK(!missing(3));   /* a key deleted before its turn */
     CHECK(tree_set(BASE L"\\few", L"D:P(A;;0xF0037;;;WD)", NULL) == ERROR_SUCCESS); CHECK(!missing(3));
-    CHECK(tree_set(BASE L"\\few", L"D:P(A;;0xF0037;;;WD)", NULL) == ERROR_ACCESS_DENIED); CHECK(missing(3) == 3);
+    CHECK(tree_set(BASE L"\\few", L"D:P(A;;0xF0037;;;WD)", NULL) == ERROR_SUCCESS); CHECK(missing(3) == 3 && root_status == ERROR_ACCESS_DENIED);
+    tree_rows();
+}
+
+/* reg.exe with one subkey that may not be read, and with HKLM's closed keys: Win11 26100, sweep156 tool.* */
+static BOOL there(const WCHAR *path) { HKEY k; LONG r = RegOpenKeyExW(CU, path, 0, READ_CONTROL, &k); if (!r) RegCloseKey(k); return !r; }
+static DWORD values_of(const WCHAR *path) { HKEY k; DWORD n = 99; if (!RegOpenKeyExW(CU, path, 0, KEY_READ, &k)) { RegQueryInfoKeyW(k, NULL, NULL, NULL, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL); RegCloseKey(k); } return n; }
+static void reg_rows(void)
+{
+#define HK "HKEY_CURRENT_USER\\Software\\q1440t"
+#define V0 "|    v0    REG_SZ    x|"
+#define FILE_ L"C:\\windows\\temp\\w1440j.reg"
+#define NO "ERROR: Access is denied.|"
+#define YES "The operation completed successfully.|"
+    static const struct { const char *row; const WCHAR *line; DWORD code; const char *text; int file, copy, copied, left, values; } rows[] = {   /* bits: k0 1, k1 2, k2 4 */
+        { "export", L"reg.exe export HKCU\\" Q L" " FILE_ L" /y", 0, YES, 5, 0, 0, 7, 2 },
+        { "query_s", L"reg.exe query HKCU\\" Q L" /s", 0, "|" HK V0 "    v1    REG_SZ    x|" HK "\\k0" V0 HK "\\k0\\in" V0 HK "\\k1|" HK "\\k2" V0 HK "\\k2\\in" V0, 0, 0, 0, 7, 2 },
+        { "copy_s", L"reg.exe copy HKCU\\" Q L" HKCU\\" Q L"2 /s /f", 1, NO, 0, 1, 2, 7, 2 },
+        { "delete_va.with_a_denied_subkey", L"reg.exe delete HKCU\\" Q L" /va /f", 0, YES, 0, 0, 0, 7, 0 },
+        { "delete_va.on_the_denied_key", L"reg.exe delete HKCU\\" Q L"\\k1 /va /f", 1, NO, 0, 0, 0, 7, 2 },
+        { "delete_f.with_a_denied_subkey", L"reg.exe delete HKCU\\" Q L" /f", 1, "ERROR: Delete request is partially completed.|", 0, 0, 0, 2, 2 },
+        { "query.the_denied_key", L"reg.exe query HKCU\\" Q L"\\k1", 1, NO, 0, 0, 0, 7, 2 },
+        { "export.the_denied_key", L"reg.exe export HKCU\\" Q L"\\k1 " FILE_ L" /y", 1, NO, 0, 0, 0, 7, 2 },
+        { "export.HKLM_SECURITY", L"reg.exe export HKLM\\SECURITY " FILE_ L" /y", 1, NO, 0, 0, 0, 7, 2 }, { "query_s.HKLM_SECURITY", L"reg.exe query HKLM\\SECURITY /s", 1, NO, 0, 0, 0, 7, 2 },
+        { "export.HKLM_SAM", L"reg.exe export HKLM\\SAM " FILE_ L" /y", 0, YES, 8, 0, 0, 7, 2 }, { "query_s.HKLM_SAM", L"reg.exe query HKLM\\SAM /s", 0, "|HKEY_LOCAL_MACHINE\\SAM\\SAM|", 0, 0, 0, 7, 2 },
+        { "query.HKLM_SECURITY", L"reg.exe query HKLM\\SECURITY", 1, NO, 0, 0, 0, 7, 2 } };
+    static const WCHAR *const keys[] = { Q, Q L"\\k0", Q L"\\k0\\in", Q L"\\k1", Q L"\\k1\\in", Q L"\\k2", Q L"\\k2\\in" };
+    for (int i = 0; i < 13; i++) {
+        struct denied d; char text[1000]; int m = 0, file = 0, copy = 0, left = 0;
+        for (int j = 0; j < 7; j++) put_text(CU, keys[j], L"v0", L"x");
+        put_text(CU, Q, L"v1", L"x");
+        deny(&d, Q L"\\k1"); DeleteFileW(FILE_);
+        DWORD code = end(start(rows[i].line));
+        for (const char *p = out; *p && m < 999; p++) if (*p != '\r') { char c = *p == '\n' || *p == '\t' ? '|' : *p; if (c != '|' || !m || text[m - 1] != '|') text[m++] = c; }
+        text[m] = 0;
+        if (load(FILE_)) file = !!strstr(out, "\\k0]") | !!strstr(out, "\\k1]") << 1 | !!strstr(out, "\\k2]") << 2 | (strstr(out, "[HKEY_LOCAL_MACHINE\\SAM]") && !strstr(out, "SAM\\SAM")) << 3;
+        for (int j = 0; j < 3; j++) { WCHAR b[60]; swprintf(b, 60, Q L"2\\k%d", j); copy |= there(b) << j; swprintf(b, 60, Q L"\\k%d", j); left |= there(b) << j; }
+        DWORD copied = there(Q L"2") ? values_of(Q L"2") : 0, values = values_of(Q);
+        if (code != rows[i].code || strcmp(text, rows[i].text) || file != rows[i].file || copy != rows[i].copy || (int)copied != rows[i].copied || left != rows[i].left || (int)values != rows[i].values) {
+            printf("FAIL tool.%s: exit code %lu [%s] file %d, copy %d with %lu values, left %d with %lu values\n", rows[i].row, code, text, file, copy, copied, left, values); fails++;
+        }
+        allow(&d); RegDeleteTreeW(CU, Q); RegDeleteTreeW(CU, Q L"2");
+    }
 }
 
 static void delete_va(void) { CHECK(!RegDeleteKeyW(CU, BASE L"\\va")); }
 #define KEY "HKCU\\Software\\W1440\\"
 #define T(s) L"C:\\windows\\temp\\w1440" s
-#define NOT_THERE(f) (GetFileAttributesW(f) == INVALID_FILE_ATTRIBUTES)
 static void regexe(void)
 {
     struct program q[9], p[3]; HKEY k; WCHAR b[300], c[300]; static BYTE big[200000], back[200000]; DWORD t, n;
+    /* everything, as it is in a new prefix (sweep159 whole.*): with the performance keys (Perflib\009: two values) and SAM, without
+     * SAM\SAM and SECURITY, which only the system may open; a query names these two */
+    q[0] = start(L"reg export HKLM\\SOFTWARE C:\\windows\\temp\\w1440g.reg /y");
+    q[1] = start(L"reg export HKLM C:\\windows\\temp\\w1440h.reg /y");
+    q[2] = start(L"C:\\windows\\regedit.exe /s /e C:\\windows\\temp\\w1440i.reg");
+    q[3] = start(L"reg query HKLM /s");
+#define NT "\\Microsoft\\Windows NT\\CurrentVersion\\"
+#define WHOLE() (strstr(out, NT "Perflib") && strstr(out, "Costly") && (sizeof(void *) == 4 /* (not in this view) */ || strstr(out, NT "ProfileList")))
+    CHECK(end(q[0]) == 0); CHECK(load(T("g.reg")) && WHOLE());
+#define CLOSED() (strstr(out, "[HKEY_LOCAL_MACHINE\\SAM]") && !strstr(out, "\\SAM\\SAM") && !strstr(out, "HKEY_LOCAL_MACHINE\\SECURITY"))
+    CHECK(end(q[1]) == 0); CHECK(load(T("h.reg")) && CLOSED() && WHOLE() && strstr(out, "\\CurrentControlSet\\Control\\"));
+    CHECK(end(q[2]) == 0); CHECK(load(T("i.reg")) && CLOSED() && WHOLE() && strstr(out, "[HKEY_CURRENT_USER\\"));
+    CHECK(end(q[3]) == 0); CHECK(strstr(out, "\nHKEY_LOCAL_MACHINE\\SAM\\SAM\n") || strstr(out, "\nHKEY_LOCAL_MACHINE\\SAM\\SAM\r")); CHECK(strstr(out, "\nHKEY_LOCAL_MACHINE\\SECURITY") && !strstr(out, "HKEY_LOCAL_MACHINE\\SECURITY\\") && !strstr(out, "ERROR"));
+    CHECK(WHOLE() && strstr(out, "\\CurrentControlSet\\Control\\"));
     /* these run while the lists below are tested; they use other keys.
      * the values as they were made: order, types, no data, data over 64 KB, a long name */
     const struct { const WCHAR *name; DWORD type, size; } v[] = { { L"z", REG_SZ, 6 }, { L"a", REG_DWORD, 4 }, { L"", REG_EXPAND_SZ, 6 }, { L"big", REG_BINARY, sizeof big },
@@ -274,6 +426,7 @@ static void regexe(void)
         CHECK(!RegSetValueExW(k, i ? L"v64" : L"v32", 0, REG_SZ, (const BYTE *)L"x", 4)); RegCloseKey(k);
     }
     make_keys(CU, BASE L"\\den", L"k%d", 3);
+    put_dword(CU, BASE L"\\den\\k2", L"v", 1);
     CHECK(!set_access(CU, BASE L"\\den\\k1", DENIED));
     put_dword(CU, BASE L"\\va", L"v", 1);
     q[0] = start(L"reg copy " KEY "vals " KEY "vals2 /f");
@@ -318,18 +471,20 @@ static void regexe(void)
     RegCloseKey(k);
     CHECK(end(q[1]) == 0); CHECK(load(T("c.reg")) && strstr(out, "\"v32\"") && !strstr(out, "\"v64\""));
     CHECK(end(q[2]) == 0); CHECK(load(T("d.reg")) && strstr(out, "\"v64\"") && !strstr(out, "\"v32\""));
-    /* a key that cannot be read is an error, not a key less */
-    CHECK(end(q[3]) == 1); CHECK(NOT_THERE(T("e.reg")));
-    CHECK(end(q[4]) == 1); CHECK(NOT_THERE(T("f.reg")));
+    /* a key that may not be opened is left out, also by regedit and a search; a copy fails, a query names it (reg_rows) */
+#define WITHOUT_K1() (strstr(out, "\\den\\k0") && !strstr(out, "\\den\\k1") && strstr(out, "\\den\\k2"))
+    CHECK(end(q[3]) == 0); CHECK(load(T("e.reg")) && WITHOUT_K1());
+    CHECK(end(q[4]) == 0); CHECK(load(T("f.reg")) && WITHOUT_K1());
     CHECK(end(q[5]) == 1);
-    CHECK(end(q[6]) == 1); CHECK(strstr(out, "\\den\\k2"));
-    CHECK(end(q[7]) == 1);
+    CHECK(end(q[6]) == 0); CHECK(strstr(out, "\\den\\k1") && strstr(out, "\\den\\k2"));
+    CHECK(end(q[7]) == 0); CHECK(strstr(out, "\\den\\k2"));
     /* a key deleted between its opening and its listing has no values: no error */
     CHECK(end_ask(q[8], "(Yes/No)?", delete_va) == 0);
     /* a root's own rights are looked at when it is listed, not when it is opened */
     CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, DENIED));
     CHECK(end(start(L"reg query HKCR")) == 1);
     CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, ALLOWED));
+    reg_rows();
 }
 
 /* ---- Windows Installer */
@@ -342,7 +497,8 @@ static void sql(MSIHANDLE db, const char *q)
     MsiCloseHandle(v);
 }
 #define OLD "{11111440-0000-0000-0000-0000000000AA}"   /* the upgrade code */
-static void build_package(const char *file)
+enum { ROLLBACK, SERVICE, APPEND };   /* deletes HKCU\Software\W1440\msi and fails; deletes a service; adds to a list and a variable */
+static void build_package(const char *file, int kind)
 {
     MSIHANDLE db, si;
     CHECK(!MsiOpenDatabaseA(file, MSIDBOPEN_CREATE, &db));
@@ -364,22 +520,80 @@ static void build_package(const char *file)
     sql(db, "INSERT INTO `Feature` (`Feature`, `Display`, `Level`, `Attributes`) VALUES ('F', 1, 1, 0)");
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F', 'C')");
     sql(db, "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `Attributes`, `ActionProperty`) VALUES ('" OLD "', '0.0.0', 258, 'OLDONES')");
-    sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 1, 'Software\\W1440\\msi', '-', 'C')");
+    if (kind == ROLLBACK) sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 1, 'Software\\W1440\\msi', '-', 'C')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('Fail', 19, 'fails')");
-    static const char *const seq[] = { "'CostInitialize', 800", "'FileCost', 900", "'CostFinalize', 1000", "'InstallValidate', 1400", "'InstallInitialize', 1500", "'RemoveRegistryValues', 2600", "'InstallExecute', 6400", "'Fail', 6500", "'InstallFinalize', 6600" };
-    for (int i = 0; i < 9; i++) { char q[300]; snprintf(q, 300, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, q); }
+    static const char *const seq[] = { "'CostInitialize', 800", "'FileCost', 900", "'CostFinalize', 1000", "'InstallValidate', 1400", "'InstallInitialize', 1500", "'RemoveRegistryValues', 2600", "'InstallExecute', 6400", "'InstallFinalize', 6600", "'Fail', 6500" };
+    if (kind == SERVICE) {
+        sql(db, "CREATE TABLE `ServiceControl` (`ServiceControl` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL LOCALIZABLE, `Event` SHORT NOT NULL, `Arguments` CHAR(255), `Wait` SHORT, `Component_` CHAR(72) NOT NULL PRIMARY KEY `ServiceControl`)");
+        sql(db, "INSERT INTO `ServiceControl` (`ServiceControl`, `Name`, `Event`, `Wait`, `Component_`) VALUES ('s', 'W1440svc', 8, 1, 'C')");
+        sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('DeleteServices', 2000)");
+    }
+    if (kind == APPEND) {
+        sql(db, "CREATE TABLE `Registry` (`Registry` CHAR(72) NOT NULL, `Root` SHORT NOT NULL, `Key` CHAR(255) NOT NULL LOCALIZABLE, `Name` CHAR(255) LOCALIZABLE, `Value` CHAR(0) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Registry`)");
+        sql(db, "CREATE TABLE `Environment` (`Environment` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL LOCALIZABLE, `Value` CHAR(255) LOCALIZABLE, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Environment`)");
+        sql(db, "INSERT INTO `Registry` (`Registry`, `Root`, `Key`, `Name`, `Value`, `Component_`) VALUES ('a', 1, 'Software\\W1440\\add', 'list', '[~]new', 'C')");
+        sql(db, "INSERT INTO `Environment` (`Environment`, `Name`, `Value`, `Component_`) VALUES ('e', '=-W1440VAR', '[~];new', 'C')");
+        sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteEnvironmentStrings', 5200)");
+        sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteRegistryValues', 5300)");
+    }
+    for (int i = 0; i < (kind == ROLLBACK ? 9 : 8); i++) { char q[300]; snprintf(q, 300, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, q); }
     CHECK(!MsiGetSummaryInformationA(db, NULL, 10, &si));
     MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, "Intel;1033"); MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{11111440-0000-0000-0000-000000000002}");
     MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 0, NULL, NULL);
     CHECK(!MsiSummaryInfoPersist(si)); MsiCloseHandle(si);
     CHECK(!MsiDatabaseCommit(db)); MsiCloseHandle(db);
 }
+/* what is there when the caller may write a key and not read it is not lost */
+#define UNREADABLE L"D:P(D;;0x1;;;WD)(A;;KA;;;WD)"
+static BOOL is_value(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *v, DWORD chars)
+{
+    WCHAR b[100]; DWORD n = sizeof b;
+    return !RegGetValueW(root, path, name, RRF_RT_ANY, NULL, b, &n) && n == chars * 2 && !memcmp(b, v, n);
+}
+static void msi_unreadable(void)
+{
+    static const char SVC[] = "C:\\windows\\temp\\w1440s.msi", ADD[] = "C:\\windows\\temp\\w1440t.msi";
+    HKEY k; SC_HANDLE scm, s;
+    /* a service is deleted, also when a key below it is the system's alone */
+#define SVCKEY L"SYSTEM\\CurrentControlSet\\Services\\W1440svc"
+    build_package(SVC, SERVICE);
+    CHECK((scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS)) != NULL);
+    CHECK((s = CreateServiceW(scm, L"W1440svc", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, 0, L"C:\\none.exe", NULL, NULL, NULL, NULL, NULL)) != NULL);
+    CloseServiceHandle(s);
+    RegCloseKey(make(LM, SVCKEY L"\\Security2"));
+    CHECK(!set_access(LM, SVCKEY L"\\Security2", L"D:P(A;;KA;;;SY)"));
+    CHECK(MsiInstallProductA(SVC, "ALLUSERS=1") == ERROR_SUCCESS);
+    CHECK(!OpenServiceW(scm, L"W1440svc", SERVICE_QUERY_CONFIG) && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
+    CHECK(RegOpenKeyExW(LM, SVCKEY, 0, READ_CONTROL, &k) == ERROR_FILE_NOT_FOUND);
+    CloseServiceHandle(scm);
+
+    /* a list and a variable that something is added to */
+    build_package(ADD, APPEND);
+    k = make(CU, BASE L"\\add"); CHECK(!RegSetValueExW(k, L"list", 0, REG_MULTI_SZ, (const BYTE *)L"old\0", 10)); RegCloseKey(k);
+    put_text(CU, L"Environment", L"W1440VAR", L"old");
+    CHECK(!set_access(CU, BASE L"\\add", UNREADABLE)); CHECK(!set_access(CU, L"Environment", UNREADABLE));
+    MsiInstallProductA(ADD, NULL);
+    CHECK(!set_access(CU, BASE L"\\add", ALLOWED)); CHECK(!set_access(CU, L"Environment", ALLOWED));
+    CHECK(is_value(CU, BASE L"\\add", L"list", L"old\0", 5)); CHECK(is_value(CU, L"Environment", L"W1440VAR", L"old", 4));
+    CHECK(MsiInstallProductA(ADD, NULL) == ERROR_SUCCESS);
+    CHECK(is_value(CU, BASE L"\\add", L"list", L"old\0new\0", 9)); CHECK(is_value(CU, L"Environment", L"W1440VAR", L"old;new", 8));
+
+    /* the list of sources */
+#define SOURCES L"Software\\Classes\\Installer\\Products\\04411111000000000000000000BB0000\\SourceList"
+    put_text(LM, SOURCES L"\\Net", L"1", L"\\\\old\\one\\");
+    CHECK(!set_access(LM, SOURCES L"\\Net", UNREADABLE));
+    UINT r = MsiSourceListAddSourceExW(L"{11111440-0000-0000-0000-000000BB0000}", NULL, MSIINSTALLCONTEXT_MACHINE, MSISOURCETYPE_NETWORK, L"\\\\new\\one\\", 0);
+    CHECK(!set_access(LM, SOURCES L"\\Net", ALLOWED));
+    CHECK(is_value(LM, SOURCES L"\\Net", L"1", L"\\\\old\\one\\", 11));
+    CHECK(r == ERROR_SUCCESS ? is_value(LM, SOURCES L"\\Net", L"2", L"\\\\new\\one\\", 11) : r == ERROR_ACCESS_DENIED);
+}
 static void msi(void)
 {
     static const char PKG[] = "C:\\windows\\temp\\w1440.msi";
     static WCHAR deep[400] = BASE L"\\msi\\k000"; static BYTE big[100000]; HKEY k; WCHAR b[400]; DWORD n;
-    build_package(PKG);
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
+    msi_unreadable();
+    build_package(PKG, ROLLBACK);
 
     /* a rollback brings the tree back that the package deleted, whatever other programs do in it: every key, at any depth, all data */
     make_keys(CU, BASE L"\\msi", L"k%03d", 900);
@@ -419,9 +633,11 @@ static void msi(void)
 
 /* ---- crypt32 */
 #define CERTS L"Software\\Microsoft\\SystemCertificates"
+static int stores;
 static BOOL WINAPI store_cb(const void *name, DWORD flags, PCERT_SYSTEM_STORE_INFO info, void *res, void *arg)
 {
     (void)flags; (void)info; (void)res; (void)arg;
+    stores++;
     if (!wcsncmp(name, L"Zz", 2)) see(_wtoi((const WCHAR *)name + 2));
     return TRUE;
 }
@@ -446,11 +662,26 @@ static void crypt(void)
     make_keys(CU, CERTS, L"Zz%02d", 60);
     storm(CU, CERTS, L"0s%d");
     RUNS("CertEnumSystemStore") memset(seen, 0, 60); bad = !CertEnumSystemStore(CERT_SYSTEM_STORE_CURRENT_USER, NULL, NULL, store_cb) || missing(60) || twice(60); END
+    /* Win11 26100, sweep156 enum.CertEnumSystemStore.{CurrentUser,LocalMachine}.{normal,key_denied,identification_level,anonymous} */
+    RegCloseKey(make(LM, CERTS));
+    for (int i = 0; i < 8; i++) {
+        static const struct { const char *row; int who; BOOL deny; } rows[] = { { "normal", NORMAL, FALSE }, { "key_denied", NORMAL, TRUE }, { "identification_level", IDENTIFICATION, FALSE }, { "anonymous", ANONYMOUS, FALSE } };
+        const int lm = i / 4, row = i % 4; struct denied d; stores = 0;
+        if (lm && row == 1) continue;
+        if (rows[row].deny) deny(&d, CERTS);
+        become(rows[row].who); SetLastError(0);
+        BOOL ok = CertEnumSystemStore(lm ? CERT_SYSTEM_STORE_LOCAL_MACHINE : CERT_SYSTEM_STORE_CURRENT_USER, NULL, NULL, store_cb); DWORD e = GetLastError();
+        RevertToSelf();
+        if (rows[row].deny) allow(&d);
+        if (row ? ok || e != ERROR_ACCESS_DENIED || stores : !ok || !stores) { printf("FAIL enum.CertEnumSystemStore.%s.%s: %d, error %lu, %d stores\n", lm ? "LocalMachine" : "CurrentUser", rows[row].row, ok, e, stores); fails++; }
+    }
+    /* (CertEnumPhysicalStore: not recorded) */
     make_keys(CU, CERTS L"\\Phys1440\\PhysicalStores", L"p%02d", 60);
     storm(CU, CERTS L"\\Phys1440\\PhysicalStores", L"a%d");
     RUNS("CertEnumPhysicalStore") memset(seen, 0, 60); bad = !CertEnumPhysicalStore(L"Phys1440", CERT_SYSTEM_STORE_CURRENT_USER, NULL, physical_cb) || missing(60) || twice(60); END
     CHECK(!set_access(CU, CERTS L"\\Phys1440\\PhysicalStores", DENIED));
-    CHECK(!CertEnumPhysicalStore(L"Phys1440", CERT_SYSTEM_STORE_CURRENT_USER, NULL, physical_cb) && GetLastError() == ERROR_ACCESS_DENIED);
+    memset(seen, 0, 60);
+    CHECK(CertEnumPhysicalStore(L"Phys1440", CERT_SYSTEM_STORE_CURRENT_USER, NULL, physical_cb)); CHECK(missing(60) == 60);
     CHECK(!set_access(CU, CERTS L"\\Phys1440\\PhysicalStores", ALLOWED));
 
     /* key identifiers: read once each, so every run makes new ones */
@@ -501,6 +732,15 @@ static void media(void)
     CHECK(!set_access(ROOT_, L"DirectShow\\MediaObjects\\Categories\\z", DENIED));   /* it may name the DMO */
     CHECK(DMOUnregister(&X, &LOW) == S_FALSE); CHECK(!RegOpenKeyExW(ROOT_, b, 0, KEY_READ, &k)); RegCloseKey(k);
     CHECK(!set_access(ROOT_, L"DirectShow\\MediaObjects\\Categories\\z", ALLOWED));
+    CHECK(!set_access(ROOT_, L"DirectShow\\MediaObjects\\Categories", DENIED));
+    CHECK(DMOUnregister(&X, &LOW) == S_FALSE); CHECK(!RegOpenKeyExW(ROOT_, b, 0, KEY_READ, &k)); RegCloseKey(k);
+    CHECK(!set_access(ROOT_, L"DirectShow\\MediaObjects\\Categories", ALLOWED));
+    {
+        WCHAR c[400]; swprintf(c, 400, L"%ls\\Categories\\z\\%ls", MO, x + 1);
+        CHECK(!set_access(ROOT_, c, DENIED));
+        CHECK(DMOUnregister(&X, &LOW) == S_FALSE); CHECK(!RegOpenKeyExW(ROOT_, b, 0, KEY_READ, &k)); RegCloseKey(k);
+        CHECK(!set_access(ROOT_, c, ALLOWED));
+    }
     RegDeleteTreeW(ROOT_, L"DirectShow\\MediaObjects\\Categories\\z");
     make_keys(ROOT_, L"DirectShow\\MediaObjects\\Categories", L"k%02d", 60);
     storm(ROOT_, L"DirectShow\\MediaObjects\\Categories", L"0%d");
@@ -525,6 +765,10 @@ static void media(void)
     StringFromGUID2(&CAT, x, 40);
     swprintf(b, 400, MFT L"\\Categories\\%ls", x);
     make_keys(LM, MFT, L"{1440%04d-0000-0000-0000-000000000000}", 60); make_keys(LM, b, L"{1440%04d-0000-0000-0000-000000000000}", 60);
+    {   /* a longer name than the old buffer had room for ended the list */
+        WCHAR c[400]; swprintf(c, 400, L"%ls\\!", b); for (int i = 0; i < 100; i++) wcscat(c, L"2");
+        RegCloseKey(make(LM, c));
+    }
     storm(LM, b, L"{0000000%d-0000-0000-0000-000000000000}");
     RUNS("MFTEnumEx")
         IMFActivate **a = NULL; UINT32 n = 0;
@@ -570,14 +814,34 @@ static void com(void)
         if (e) IEnumGUID_Release(e);
         bad |= missing(200) || twice(200);
     END
-    /* what a class requires cannot be read: it is not offered */
+    /* what cannot be read counts as not there, also what a class requires (Windows' answer is not recorded for a class) */
     CLSIDFromString(L"{FFFF0000-0000-0000-0000-000000000000}", &last);
     swprintf(b, 400, L"Software\\Classes\\CLSID\\{FFFF0000-0000-0000-0000-000000000000}\\Required Categories\\%ls", x); RegCloseKey(make(CU, b));
     *wcsrchr(b, '\\') = 0;
     CHECK(ICatInformation_IsClassOfCategories(ci, &last, 1, (CATID *)&CAT, 1, (CATID *)&CAT) == S_OK);
     CHECK(!set_access(CU, b, DENIED));
-    CHECK(ICatInformation_IsClassOfCategories(ci, &last, 1, (CATID *)&CAT, 1, (CATID *)&CAT) == S_FALSE);
+    CHECK(ICatInformation_IsClassOfCategories(ci, &last, 1, (CATID *)&CAT, 0, NULL) == S_OK);
     CHECK(!set_access(CU, b, ALLOWED));
+    CHECK(ICatInformation_IsClassOfCategories(ci, &last, 1, (CATID *)&CAT, 0, NULL) == S_FALSE);
+    IEnumCATEGORYINFO *ec = NULL; IEnumGUID *eg = NULL;
+    swprintf(b, 400, L"Software\\Classes\\Component Categories\\%ls", x); put_text(LM, b, L"409", L"W1440");
+    /* Win11 26100, sweep156 enum.ICatInformation_EnumCategories.{normal,identification_level,anonymous} */
+    for (int who = NORMAL; who <= IDENTIFICATION; who++) {
+        CATEGORYINFO one; ULONG got = 0;
+        if (who == RESTRICTED) continue;
+        ec = NULL; become(who); HRESULT hr = ICatInformation_EnumCategories(ci, 0x409, &ec), next = ec ? IEnumCATEGORYINFO_Next(ec, 1, &one, &got) : E_FAIL; RevertToSelf();
+        if (hr != S_OK || next != (who == NORMAL ? S_OK : S_FALSE)) { printf("FAIL enum.ICatInformation_EnumCategories (token %d): %#lx, Next %#lx\n", who, hr, next); fails++; }
+        if (ec) IEnumCATEGORYINFO_Release(ec);
+    }
+    *wcsrchr(b, '\\') = 0;
+    CHECK(!set_access(LM, b, DENIED));
+    CHECK(ICatInformation_EnumCategories(ci, 0x409, &ec) == S_OK && ec);
+    CHECK(!set_access(LM, b, ALLOWED));
+    if (ec) IEnumCATEGORYINFO_Release(ec);
+    CHECK(!set_access(CU, L"Software\\Classes\\CLSID\\{FFFF0000-0000-0000-0000-000000000000}\\Implemented Categories", DENIED));
+    CHECK(ICatInformation_EnumImplCategoriesOfClass(ci, &last, &eg) == S_OK && eg);
+    CHECK(!set_access(CU, L"Software\\Classes\\CLSID\\{FFFF0000-0000-0000-0000-000000000000}\\Implemented Categories", ALLOWED));
+    if (eg) IEnumGUID_Release(eg);
     ICatInformation_Release(ci);
 
     StringFromGUID2(&LIB, x, 40);
@@ -587,13 +851,14 @@ static void com(void)
     put_text(CU, b, NULL, L"C:\\last.tlb");
     swprintf(b, 400, L"Software\\Classes\\TypeLib\\%ls", x);
     storm(CU, b, L"0.%d");
-    RUNS("QueryPathOfRegTypeLib") s = NULL; bad = QueryPathOfRegTypeLib(&LIB, 1, 0xff, 0, &s) != S_OK || !s; SysFreeString(s); END
+    RUNS_N("QueryPathOfRegTypeLib", 4000) s = NULL; bad = QueryPathOfRegTypeLib(&LIB, 1, 0xff, 0, &s) != S_OK || !s; SysFreeString(s); END
     wcscat(b, L"\\1."); for (int i = 0; i < 80; i++) wcscat(b, L"0");
     RegCloseKey(make(CU, b));   /* a longer name than the old buffer had room for ended the list */
     s = NULL; CHECK(QueryPathOfRegTypeLib(&LIB, 1, 0xff, 0, &s) == S_OK && s); SysFreeString(s);
 }
 
 /* ---- WMI: StdRegProv */
+static HKEY wmi_root = CU;
 static HRESULT reg_method(IWbemServices *svc, const WCHAR *method, const WCHAR *key, VARIANT *names, DWORD *rc)
 {
     BSTR cls = SysAllocString(L"StdRegProv"), m = SysAllocString(method); VARIANT v;
@@ -603,7 +868,7 @@ static HRESULT reg_method(IWbemServices *svc, const WCHAR *method, const WCHAR *
     if (!hr) hr = IWbemClassObject_GetMethod(c, method, 0, &in, NULL);
     if (!hr) hr = IWbemClassObject_SpawnInstance(in, 0, &args);
     if (!hr) {
-        V_VT(&v) = VT_I4; V_I4(&v) = (LONG)0x80000001; IWbemClassObject_Put(args, L"hDefKey", 0, &v, 0);
+        V_VT(&v) = VT_I4; V_I4(&v) = (LONG)(ULONG_PTR)wmi_root; IWbemClassObject_Put(args, L"hDefKey", 0, &v, 0);
         V_VT(&v) = VT_BSTR; V_BSTR(&v) = SysAllocString(key); IWbemClassObject_Put(args, L"sSubKeyName", 0, &v, 0); VariantClear(&v);
         hr = IWbemServices_ExecMethod(svc, cls, m, 0, NULL, args, &res, NULL);
     }
@@ -638,6 +903,13 @@ static void wmi(void)
     for (int i = 0; i < 300; i++) { swprintf(b, 40, L"v%03d", i); put_dword(CU, BASE L"\\wmiv", b, i); }
     storm_values(CU, BASE L"\\wmiv", L"v%03d", 0, 300);
     RUNS("StdRegProv.EnumValues") bad = reg_method(svc, L"EnumValues", BASE L"\\wmiv", &v, &rc) || rc; see_names(&v); bad |= missing(300) > 1 || twice(300); END
+    /* all of them, however many (it stopped after 4096); the performance keys' two values */
+    make_keys(CU, BASE L"\\many", L"k%04d", 4200);
+    CHECK(reg_method(svc, L"EnumKey", BASE L"\\many", &v, &rc) == S_OK && !rc); see_names(&v); CHECK(!missing(4200) && !twice(4200));
+    wmi_root = LM;
+    CHECK(reg_method(svc, L"EnumValues", L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", &v, &rc) == S_OK && !rc);
+    LONG hi = -1; if (V_VT(&v) == (VT_ARRAY | VT_BSTR)) SafeArrayGetUBound(V_ARRAY(&v), 1, &hi);
+    CHECK(hi == 1); VariantClear(&v);
     IWbemServices_Release(svc); IWbemLocator_Release(loc); SysFreeString(ns);
 }
 
@@ -654,7 +926,7 @@ static void eventlog(void)
     RegQueryInfoKeyW(k, NULL, NULL, NULL, &n, NULL, NULL, NULL, NULL, NULL, NULL, NULL); RegCloseKey(k);
     make_keys(LM, LOGS, L"T%04d", 1023 - n);
     storm(LM, LOGS, L"0log%d");
-    RUNS("the event log of a name") h = OpenEventLogW(NULL, L"ZLog1440"); bad = !GetNumberOfEventLogRecords(h, &n) || n != 7; CloseEventLog(h); END
+    RUNS_N("the event log of a name", 4000) h = OpenEventLogW(NULL, L"ZLog1440"); bad = !GetNumberOfEventLogRecords(h, &n) || n != 7; CloseEventLog(h); END
 }
 static void rights(void)
 {
@@ -678,6 +950,7 @@ static int firewall_process(void)   /* the rules are read once per process */
     if (CoCreateInstance(&CLSID_NetFwPolicy2, NULL, CLSCTX_INPROC_SERVER, &IID_INetFwPolicy2, (void **)&p) || INetFwPolicy2_get_Rules(p, &r)) return 9;
     for (int i = 0; i < 600; i++) { swprintf(b, 40, L"rule%03d", i); BSTR s = SysAllocString(b); if (!INetFwRules_Item(r, s, &one)) INetFwRule_Release(one); else count++; SysFreeString(s); }
     if (count > 1) return 1;   /* missing */
+    BSTR big = SysAllocString(L"w1440big"); if (INetFwRules_Item(r, big, &one)) return 3; else INetFwRule_Release(one); SysFreeString(big);
     if (INetFwRules_get__NewEnum(r, &unk) || IUnknown_QueryInterface(unk, &IID_IEnumVARIANT, (void **)&e)) return 8;
     for (VariantInit(&v); IEnumVARIANT_Next(e, 1, &v, NULL) == S_OK; VariantClear(&v)) {
         BSTR s = NULL;
@@ -691,9 +964,12 @@ static void firewall(void)
 {
     WCHAR b[100], self[MAX_PATH], line[MAX_PATH + 20];
     for (int i = 0; i < 600; i++) { WCHAR name[20]; swprintf(name, 20, L"r%03d", i); swprintf(b, 100, L"v2.30|Action=Allow|Active=TRUE|Dir=In|Name=rule%03d|", i); put_text(LM, RULES, name, b); }
+    static WCHAR big[600100] = L"v2.30|Action=Allow|Active=TRUE|Dir=In|Name=w1440big|Desc=";   /* a text of over 1 MiB */
+    for (int i = (int)wcslen(big); i < 600000; i++) big[i] = 'd';
+    big[600000] = '|'; put_text(LM, RULES, L"big", big);
     GetModuleFileNameW(NULL, self, MAX_PATH); swprintf(line, MAX_PATH + 20, L"\"%ls\" firewall", self);
     storm_values(LM, RULES, L"r%03d", 0, 600);
-    CHECK(end(start(line)) == 0);
+    { DWORD c = end(start(line)); if (c) printf("firewall process: %lu\n", c); CHECK(c == 0); }
     calm();
 }
 static void packages(void)
@@ -723,10 +999,15 @@ static void packages(void)
 }
 
 /* ---- HKCU\Environment, read when a program is started from Linux: the storm runs until DIR\stop is there */
+static const DWORD ODD[] = { 1, 5, 4097 };
 static int env_storm(const char *dir)
 {
     char f[MAX_PATH]; WCHAR b[40], self[MAX_PATH], line[MAX_PATH + 20]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
     for (int i = 0; i < 600; i++) { swprintf(b, 40, L"TT1440_%03d", i); put_text(CU, L"Environment", b, L"value"); }
+    static BYTE odd[4097]; HKEY k = make(CU, L"Environment");   /* texts of an odd number of bytes: of the whole characters */
+    for (int i = 0; i < 4097; i++) odd[i] = i % 2 ? 0 : 'o';
+    for (int i = 0; i < 3; i++) { swprintf(b, 40, L"TT1440_ODD%d", ODD[i]); RegSetValueExW(k, b, 0, REG_SZ, odd, ODD[i]); }
+    RegCloseKey(k);
     map_order();
     GetModuleFileNameW(NULL, self, MAX_PATH); swprintf(line, MAX_PATH + 20, L"\"%ls\" churn", self);
     if (!CreateProcessW(NULL, line, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return 1;
@@ -742,6 +1023,11 @@ static int env_check(void)
 {
     for (int i = 0; i < 600; i++) { char b[40], v[20]; snprintf(b, 40, "TT1440_%03d", i); if (GetEnvironmentVariableA(b, v, 20) == 5 && !strcmp(v, "value")) see(i); }
     if (missing(600) > 1) { printf("FAIL environment: %d variables missing\n", missing(600)); return 1; }
+    for (int i = 0; i < 3; i++) {
+        char b[40]; static char v[5000]; snprintf(b, 40, "TT1440_ODD%lu", ODD[i]); memset(v, 0, sizeof v);
+        DWORD n = GetEnvironmentVariableA(b, v, sizeof v);
+        if (n != ODD[i] / 2 || strspn(v, "o") != n) { printf("FAIL environment: a text of %lu bytes gives %lu characters: %.20s\n", ODD[i], n, v); return 1; }
+    }
     puts("ENVIRONMENT OK");
     return 0;
 }
