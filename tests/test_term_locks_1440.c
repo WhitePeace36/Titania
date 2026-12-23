@@ -616,21 +616,14 @@ static HRESULT rk_work(int i)
     return hr;
 }
 static void rk_close(void) { IDWriteTextLayout2_Release(g_lay2); rd_close(); }
-static IFillLockBytes *g_fill;
-static HRESULT (WINAPI *p_fill)(ILockBytes *, IFillLockBytes **);
+/* Windows 11 has no IFillLockBytes on a program's array (own test hunt6_wave_n:733, sweep206 fill.*): the array is changed through a storage */
 static void rl_open(void)
 {
-    p_fill = (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "StgGetIFillLockBytesOnILockBytes");
-    CHECK(!CreateILockBytesOnHGlobal(NULL, TRUE, &g_lb) && p_fill && !p_fill(&g_mylb, &g_fill), "rounds: IFillLockBytes");
+    IFillLockBytes *f = (void *)1;
+    HRESULT (WINAPI *fill)(ILockBytes *, IFillLockBytes **) = (void *)GetProcAddress(GetModuleHandleA("ole32.dll"), "StgGetIFillLockBytesOnILockBytes");
+    rs_open_app();
+    CHECK(fill && fill(&g_mylb, &f) == (HRESULT)0x800300FE && f == (void *)1, "rounds: IFillLockBytes");
 }
-static HRESULT rl_work(int i)
-{
-    BYTE b[64]; ULONG n = 0;
-    memset(b, i, sizeof b);
-    HRESULT hr = IFillLockBytes_FillAppend(g_fill, b, sizeof b, &n);
-    return hr ? hr : n == sizeof b ? S_OK : E_FAIL;
-}
-static void rl_close(void) { IFillLockBytes_Release(g_fill); ILockBytes_Release(g_lb); }
 static HRESULT rh_work(int i)
 {
     BYTE b[600], d[32];
@@ -648,11 +641,11 @@ static HRESULT rc_work(int i)   /* the key's lock, then the hash's */
     return ok ? S_OK : HRESULT_FROM_WIN32(GetLastError());
 }
 static void rc_close(void) { CryptDestroyHash(g_h); CryptDestroyKey(g_k); CryptReleaseContext(g_prov, 0); }
-/* crowd: what three more threads do meanwhile */
+/* app: 1 the program's array may be left damaged, 2 the thread is suspended before its end, 3 both. crowd: what three more threads do meanwhile */
 static const struct rounds { const char *name; void (*open)(void); HRESULT (*work)(int); void (*close)(void); int n, app; HRESULT (*crowd)(int); } rounds[] = {
     { "ILockBytes", rs_open_app, rs_work, rs_close, 300, 1 }, { "storage", rs_open_own, rs_work, rs_close, 200 }, { "property set", rp_open, rp_work, rp_close, 200 },
     { "DirectWrite", rd_open, rd_work, rd_close, 120 }, { "GDI+", rg_open, rg_work, rg_close, 200 },
-    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "getters", rk_open, rk_work, rk_close, 100, 2 }, { "FillAppend", rl_open, rl_work, rl_close, 600, 2 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
+    { "own layouts", rd_open, rd_work, rd_close, 60, 0, rd_own }, { "program fonts", rf_open, rf_work, rd_close, 60, 2 }, { "getters", rk_open, rk_work, rk_close, 100, 2 }, { "ILockBytes, suspended", rl_open, rs_work, rs_close, 600, 3 }, { "busy DirectWrite", rd_open, rd_work, rd_close, 60, 0, rd_work },
     { "busy storage", rs_open_own, rs_work, rs_close, 100, 0, rs_work }, { "busy ILockBytes", rs_open_app, rs_work, rs_close, 100, 1, rs_work }, { "busy property set", rp_open, rp_work, rp_close, 100, 0, rp_work },
     { "busy GDI+", rg_open, rg_work, rg_close, 100, 0, rg_work }, { "busy BCrypt", cng_open, rh_work, rh_close, 150, 0, rh_work }, { "busy CryptoAPI", capi_open, rc_work, rc_close, 150, 0, rc_work } };
 static volatile HRESULT g_hr;
@@ -674,13 +667,13 @@ static void t_rounds(const struct rounds *r)
         rnd = rnd * 1103515245u + 12345u;
         QueryPerformanceCounter(&a);
         do QueryPerformanceCounter(&b); while ((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart < (rnd >> 16) % 700);
-        if (r->app == 2) CHECK(SuspendThread(t) == 0, "rounds: suspend");   /* from here on none of the program's code runs */
+        if (r->app >= 2) CHECK(SuspendThread(t) == 0, "rounds: suspend");   /* from here on none of the program's code runs */
         LONG n = g_prog;
         TerminateThread(t, 9);
         CHECK(WaitForSingleObject(t, 0) == WAIT_OBJECT_0, "rounds: %s: not ended", r->name);
-        if (r->app != 2) n = g_prog;
+        if (r->app < 2) n = g_prog;
         CloseHandle(t);
-        if (!r->crowd && (i % 16 == 0 || r->app == 2)) { Sleep(1); CHECK(g_prog == n, "rounds: %s: the program's code runs on", r->name); }
+        if (!r->crowd && (i % 16 == 0 || r->app >= 2)) { Sleep(1); CHECK(g_prog == n, "rounds: %s: the program's code runs on", r->name); }
         g_quit = 1;
         if (r->crowd && WaitForMultipleObjects(N(c), c, TRUE, 5000) != WAIT_OBJECT_0) { printf("FAIL: rounds: %s: another thread HANGS in round %d\n", r->name, i); TerminateProcess(GetCurrentProcess(), 3); }
         for (int k = 0; r->crowd && k < N(c); k++) CloseHandle(c[k]);
@@ -688,7 +681,7 @@ static void t_rounds(const struct rounds *r)
         if (!t) { CHECK(0, "rounds: %s: no thread in round %d", r->name, i); return; }
         if (WaitForSingleObject(t, 5000) != WAIT_OBJECT_0) { printf("FAIL: rounds: %s: HANG in round %d\n", r->name, i); TerminateProcess(GetCurrentProcess(), 3); }
         CloseHandle(t);
-        if (r->app == 1 && g_hr == STG_E_REVERTED) broken++;
+        if ((r->app == 1 || r->app == 3) && g_hr == STG_E_REVERTED) broken++;
         else if (g_hr) { bad++; if (bad == 1) printf("rounds: %s: %#lx in round %d\n", r->name, (unsigned long)g_hr, i); }
         r->close();
     }
