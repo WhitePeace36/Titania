@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/guid.h"
+#include "util/io_threads.h"
 #include "util/random.h"
 #include "util/str_conv.h"
 #include <dirent.h>
@@ -35,10 +36,26 @@ static constexpr HRESULT BG_E_NOT_FOUND_                     = (HRESULT)0x802000
 static constexpr HRESULT BG_E_INVALID_STATE_                 = (HRESULT)0x80200002;
 static constexpr HRESULT BG_E_EMPTY_                         = (HRESULT)0x80200003;
 static constexpr HRESULT BG_E_ERROR_INFORMATION_UNAVAILABLE_ = (HRESULT)0x8020000F;
+static constexpr HRESULT BG_E_FILE_NOT_AVAILABLE_             = (HRESULT)0x80200004;
+static constexpr HRESULT BG_E_PROTOCOL_NOT_AVAILABLE_         = (HRESULT)0x80200005;
+static constexpr HRESULT BG_E_MISSING_FILE_SIZE_              = (HRESULT)0x80200011;
+static constexpr HRESULT BG_E_INSUFFICIENT_HTTP_SUPPORT_      = (HRESULT)0x80200012;
+static constexpr HRESULT BG_E_INSUFFICIENT_RANGE_SUPPORT_     = (HRESULT)0x80200013;
+static constexpr HRESULT BG_S_PARTIAL_COMPLETE_               = 0x00200017;
+static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
+static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x8020002B;
+static constexpr HRESULT BG_E_HTTP_ERROR_0_                   = (HRESULT)0x80190000;   /* + the status */
 static constexpr uint64_t BG_SIZE_UNKNOWN_                   = ~(uint64_t)0;
+static constexpr uint64_t BG_LENGTH_TO_EOF_                  = ~(uint64_t)0;
+static constexpr DWORD BG_ERROR_CONTEXT_LOCAL_FILE_  = 4;
+static constexpr DWORD BG_ERROR_CONTEXT_REMOTE_FILE_ = 5;
 
 static constexpr DWORD BG_JOB_STATE_QUEUED_       = 0;
+static constexpr DWORD BG_JOB_STATE_CONNECTING_   = 1;
+static constexpr DWORD BG_JOB_STATE_TRANSFERRING_ = 2;
 static constexpr DWORD BG_JOB_STATE_SUSPENDED_    = 3;
+static constexpr DWORD BG_JOB_STATE_ERROR_        = 4;
+static constexpr DWORD BG_JOB_STATE_TRANSIENT_ERROR_ = 5;
 static constexpr DWORD BG_JOB_STATE_TRANSFERRED_  = 6;
 static constexpr DWORD BG_JOB_STATE_ACKNOWLEDGED_ = 7;
 static constexpr DWORD BG_JOB_STATE_CANCELLED_    = 8;
@@ -46,6 +63,7 @@ static constexpr DWORD BG_JOB_STATE_CANCELLED_    = 8;
 static constexpr DWORD BG_JOB_PRIORITY_NORMAL_    = 2;
 static constexpr DWORD BG_NOTIFY_JOB_TRANSFERRED_ = 0x0001;
 static constexpr DWORD BG_NOTIFY_JOB_ERROR_       = 0x0002;
+static constexpr DWORD BG_NOTIFY_DISABLE_         = 0x0004;
 
 TT_GUID(CLSID_BackgroundCopyManager_,    0x4991D34B, 0x80A1, 0x4291, 0x83, 0xB6, 0x33, 0x28, 0x36, 0x6B, 0x90, 0x97);
 TT_GUID(CLSID_BackgroundCopyManager1_5_, 0xF087771F, 0xD74F, 0x4C1A, 0xBB, 0x8A, 0xE1, 0x6A, 0xCA, 0x91, 0x24, 0xEA);
@@ -62,6 +80,9 @@ TT_GUID(IID_IBackgroundCopyJob4_,        0x659CDEAE, 0x489E, 0x11D9, 0xA9, 0xCD,
 TT_GUID(IID_IBackgroundCopyJob5_,        0xE847030C, 0xBBBA, 0x4657, 0xAF, 0x6D, 0x48, 0x4A, 0xA4, 0x2B, 0xF1, 0xFE);
 TT_GUID(IID_IBackgroundCopyFile_,        0x01B7BD23, 0xFB88, 0x4A77, 0x84, 0x90, 0x58, 0x91, 0xD3, 0xE4, 0x65, 0x3A);
 TT_GUID(IID_IEnumBackgroundCopyFiles_,   0xCA51E165, 0xC365, 0x424C, 0x8D, 0x41, 0x24, 0xAA, 0xA4, 0xFF, 0x3C, 0x40);
+TT_GUID(IID_IBackgroundCopyError_,       0x19C613A0, 0xFCB8, 0x4F28, 0x81, 0xAE, 0x89, 0x7C, 0x3D, 0x07, 0x8F, 0x81);
+TT_GUID(IID_IBackgroundCopyCallback_,    0x97EA99C7, 0x0186, 0x4AD4, 0x8D, 0xF9, 0xC5, 0xB4, 0xE0, 0xED, 0x6B, 0x22);
+TT_GUID(IID_IContextCallback_,           0x000001DA, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 struct alignas(8) BG_FILE_PROGRESS_ {
     uint64_t BytesTotal;
@@ -163,6 +184,24 @@ struct IBackgroundCopyJob_ : IUnknown {
     virtual HRESULT WINAPI SetProxySettings(DWORD ProxyUsage, const WCHAR *ProxyList, const WCHAR *ProxyBypassList) = 0;
     virtual HRESULT WINAPI GetProxySettings(DWORD *pProxyUsage, LPWSTR *pProxyList, LPWSTR *pProxyBypassList) = 0;
     virtual HRESULT WINAPI TakeOwnership() = 0;
+};
+
+struct IBackgroundCopyError_ : IUnknown {
+    virtual HRESULT WINAPI GetError(DWORD *pContext, HRESULT *pCode) = 0;
+    virtual HRESULT WINAPI GetFile(IBackgroundCopyFile_ **pVal) = 0;
+    virtual HRESULT WINAPI GetErrorDescription(DWORD LanguageId, LPWSTR *pErrorDescription) = 0;
+    virtual HRESULT WINAPI GetErrorContextDescription(DWORD LanguageId, LPWSTR *pContextDescription) = 0;
+    virtual HRESULT WINAPI GetProtocol(LPWSTR *pProtocol) = 0;
+};
+
+struct IBackgroundCopyCallback_ : IUnknown {   /* the program's */
+    virtual HRESULT WINAPI JobTransferred(IBackgroundCopyJob_ *pJob) = 0;
+    virtual HRESULT WINAPI JobError(IBackgroundCopyJob_ *pJob, IBackgroundCopyError_ *pError) = 0;
+    virtual HRESULT WINAPI JobModification(IBackgroundCopyJob_ *pJob, DWORD dwReserved) = 0;
+};
+
+struct IContextCallback_ : IUnknown {
+    virtual HRESULT WINAPI ContextCallback(HRESULT (WINAPI *cb)(void *), void *param, const GUID *iid, int method, IUnknown *unk) = 0;
 };
 
 struct IBackgroundCopyJob2_ : IBackgroundCopyJob_ {
@@ -282,9 +321,14 @@ static void bits_unpersist_job(const GUID &id)
 
 struct NotifyRef {
     IUnknown *p = nullptr;
-    explicit NotifyRef(IUnknown *x) : p(x) {}
+    IContextCallback_ *home = nullptr;   /* the apartment SetNotifyInterface was called in; null: none */
+    explicit NotifyRef(IUnknown *x) : p(x)
+    {
+        api<LONG (WINAPI *)(const GUID *, void **)>("ole32", "CoGetObjectContext")(&IID_IContextCallback_, (void **)&home);
+    }
     ~NotifyRef()
     {
+        if (home) home->Release();
         if (p) {
             tt::AppCall app;
             p->Release();
@@ -298,6 +342,15 @@ struct FileData {
     uint64_t bytes_total = BG_SIZE_UNKNOWN_;
     uint64_t bytes_transferred = 0;
     BOOL completed = FALSE;
+    std::vector<BG_FILE_RANGE_> ranges;   /* AddFileWithRanges, in the program's order; empty: the whole file */
+    std::u16string tmp;                   /* what arrived so far, next to local_name until Complete; "": nothing */
+    std::u16string etag, date;            /* the server's version of what is in tmp */
+};
+
+struct TransferError {
+    HRESULT code = S_OK;   /* S_FALSE: the job was stopped */
+    DWORD context = 0;     /* BG_ERROR_CONTEXT */
+    bool transient = false;
 };
 
 struct JobData {
@@ -332,9 +385,20 @@ struct JobData {
     BG_JOB_TIMES_ times = {};
     std::vector<std::shared_ptr<FileData>> files;
 
+    uint32_t run = 0;           /* changes when the program stops or starts the job; the waiting worker watches it */
+    bool worker = false;        /* there is a thread for this job */
+    tt_io_threads busy;         /* in a transfer: tmp and the temporary files are that thread's */
+    pthread_cond_t idle = PTHREAD_COND_INITIALIZER;
+    void *request = nullptr;    /* the WinHTTP request under way; who takes it out closes it */
+    TransferError error;        /* of the states ERROR and TRANSIENT_ERROR */
+    std::shared_ptr<FileData> error_file;
+    ULONG error_count = 0;
+    uint64_t stuck_since = 0;   /* tt_monotonic_100ns of the first transient error without progress after it; 0: none */
+
     ~JobData()
     {
         notify_iface.reset();
+        pthread_cond_destroy(&idle);
         pthread_mutex_destroy(&mu);
     }
 };
@@ -360,6 +424,42 @@ static void remove_job_from_manager(const GUID &id)
     }
     dropped.clear();
     bits_unpersist_job(id);
+}
+
+/* A job's transfer is stopped in two steps, as closing a request may take locks of its own: under mu, then without it */
+static void *stop_transfer(JobData &j)
+{
+    __atomic_add_fetch(&j.run, 1, __ATOMIC_SEQ_CST);
+    return std::exchange(j.request, nullptr);
+}
+static void transfer_stopped(JobData &j, void *request)
+{
+    api<void (WINAPI *)(void *)>("kernel32", "WakeByAddressAll")(&j.run);
+    if (request) api<BOOL (WINAPI *)(void *)>("winhttp", "WinHttpCloseHandle")(request);
+}
+static void delete_file(const std::u16string &name)
+{
+    if (!name.empty()) api<BOOL (WINAPI *)(LPCWSTR)>("kernel32", "DeleteFileW")((LPCWSTR)name.c_str());
+}
+static HRESULT last_error_hr() { return (HRESULT)(0x80070000u | (tt_get_last_error() & 0xFFFFu)); }
+static bool is_http(const std::u16string &url)
+{
+    size_t colon = url.find(u':');
+    std::u16string_view scheme = std::u16string_view(url).substr(0, colon == url.npos ? 0 : colon);
+    return tt_u16_ascii_ieq(scheme, "http") || tt_u16_ascii_ieq(scheme, "https");
+}
+static bool full_path(const std::u16string &p)
+{
+    auto slash = [&](size_t i) { return p.size() > i && (p[i] == u'\\' || p[i] == u'/'); };
+    return (slash(0) && slash(1)) || (p.size() > 3 && p[1] == u':' && slash(2));
+}
+static HRESULT start_job(const std::shared_ptr<JobData> &job);
+static const char16_t *error_text(HRESULT hr)
+{
+    if (hr == BG_E_NOT_FOUND_) return u"The requested job was not found.";
+    if (hr == BG_E_EMPTY_) return u"There are currently no files in the job.";
+    if (hr == BG_E_INVALID_STATE_) return u"The requested action is not allowed in the current job state.";
+    return u"Background Intelligent Transfer Service error.";
 }
 
 class BackgroundCopyFileImpl final : public tt::Com<BackgroundCopyFileImpl, IBackgroundCopyFile_> {
@@ -403,6 +503,57 @@ public:
         }
         *pVal = pr;
         return S_OK;
+    }
+};
+
+class BackgroundCopyErrorImpl final : public tt::Com<BackgroundCopyErrorImpl, IBackgroundCopyError_> {
+    std::shared_ptr<JobData> job_;
+    std::shared_ptr<FileData> file_;
+    const TransferError err_;
+public:
+    BackgroundCopyErrorImpl(std::shared_ptr<JobData> j, std::shared_ptr<FileData> f, const TransferError &e)
+        : job_(std::move(j)), file_(std::move(f)), err_(e) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+        return qi(*p, out, { &IID_IBackgroundCopyError_ });
+    }
+    HRESULT WINAPI GetError(DWORD *pContext, HRESULT *pCode) override
+    {
+        if (!pContext || !tt_mem_writable(pContext, sizeof(*pContext)) || !pCode || !tt_mem_writable(pCode, sizeof(*pCode))) return E_POINTER;
+        *pContext = err_.context;
+        *pCode = err_.code;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFile(IBackgroundCopyFile_ **pVal) override
+    {
+        if (!pVal || !tt_mem_writable(pVal, sizeof(*pVal))) return E_POINTER;
+        *pVal = nullptr;
+        if (!file_) return BG_E_FILE_NOT_AVAILABLE_;
+        *pVal = new (std::nothrow) BackgroundCopyFileImpl(job_, file_);
+        return *pVal ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI GetErrorDescription(DWORD, LPWSTR *pErrorDescription) override { return text(error_text(err_.code), pErrorDescription); }
+    HRESULT WINAPI GetErrorContextDescription(DWORD, LPWSTR *pContextDescription) override
+    {
+        return text(err_.context == BG_ERROR_CONTEXT_LOCAL_FILE_ ? u"The error occurred while the local file was being processed."
+                                                                 : u"The error occurred while the remote file was being processed.", pContextDescription);
+    }
+    HRESULT WINAPI GetProtocol(LPWSTR *pProtocol) override
+    {
+        std::u16string url;
+        if (file_) { tt::ScopedLock l(job_->mu); url = file_->remote_url; }
+        size_t colon = url.find(u':');
+        return colon == url.npos ? (HRESULT)BG_E_PROTOCOL_NOT_AVAILABLE_ : text(url.substr(0, colon), pProtocol);
+    }
+private:
+    static HRESULT text(const std::u16string &s, LPWSTR *out)
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        return dup_cotask_u16(s, out);
     }
 };
 
@@ -506,7 +657,7 @@ public:
         entries.reserve(cFileCount);
         for (ULONG i = 0; i < cFileCount; i++) {
             std::u16string r, loc;
-            if (!probe_u16(pFileSet[i].RemoteName, r) || r.empty() || !probe_u16(pFileSet[i].LocalName, loc) || loc.empty())
+            if (!probe_u16(pFileSet[i].RemoteName, r) || r.empty() || !probe_u16(pFileSet[i].LocalName, loc) || !full_path(loc))
                 return E_INVALIDARG;
             entries.emplace_back(std::move(r), std::move(loc));
         }
@@ -523,7 +674,7 @@ public:
     HRESULT WINAPI AddFile(LPCWSTR RemoteUrl, LPCWSTR LocalName) override
     {
         std::u16string r, loc;
-        if (!probe_u16(RemoteUrl, r) || r.empty() || !probe_u16(LocalName, loc) || loc.empty())
+        if (!probe_u16(RemoteUrl, r) || r.empty() || !probe_u16(LocalName, loc) || !full_path(loc))
             return E_INVALIDARG;
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
@@ -548,89 +699,66 @@ public:
     }
     HRESULT WINAPI Suspend() override
     {
-        tt::ScopedLock l(data_->mu);
-        if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-        data_->state = BG_JOB_STATE_SUSPENDED_;
+        void *request;
+        {
+            tt::ScopedLock l(data_->mu);
+            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
+            data_->state = BG_JOB_STATE_SUSPENDED_;
+            request = stop_transfer(*data_);
+        }
+        transfer_stopped(*data_, request);
         return S_OK;
     }
-    HRESULT WINAPI Resume() override
+    HRESULT WINAPI Resume() override { return start_job(data_); }
+    HRESULT WINAPI Cancel() override { return end_job(BG_JOB_STATE_CANCELLED_); }
+    HRESULT WINAPI Complete() override { return end_job(BG_JOB_STATE_ACKNOWLEDGED_); }
+    HRESULT end_job(DWORD state)
     {
+        GUID id{};
+        std::shared_ptr<NotifyRef> old_notify;
         std::vector<std::shared_ptr<FileData>> files;
+        void *request;
         {
             tt::ScopedLock l(data_->mu);
             if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-            if (data_->files.empty()) return BG_E_EMPTY_;
-            data_->state = BG_JOB_STATE_QUEUED_;
+            data_->state = state;
+            id = data_->id;
             files = data_->files;
+            request = stop_transfer(*data_);
         }
-        auto copy_w = api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL)>("kernel32", "CopyFileW");
-        bool all_ok = true;
+        transfer_stopped(*data_, request);
+        {
+            tt::ScopedLock l(data_->mu);
+            data_->busy.wait_out(&data_->idle, &data_->mu);
+        }
+        /* in a final state and without a transfer the files are this call's alone */
+        HRESULT hr = S_OK, failed = S_OK;
         for (const auto &f : files) {
-            std::u16string remote_url, dst_w;
-            {
-                tt::ScopedLock l(data_->mu);
-                remote_url = f->remote_url;
-                dst_w = f->local_name;
+            if (state == BG_JOB_STATE_ACKNOWLEDGED_ && f->completed) {
+                if (f->tmp.empty()) continue;
+                api<BOOL (WINAPI *)(LPCWSTR, DWORD)>("kernel32", "SetFileAttributesW")((LPCWSTR)f->tmp.c_str(), 0x80 /* FILE_ATTRIBUTE_NORMAL */);
+                if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, DWORD)>("kernel32", "MoveFileExW")(
+                        (LPCWSTR)f->tmp.c_str(), (LPCWSTR)f->local_name.c_str(), 1 /* MOVEFILE_REPLACE_EXISTING */)) {
+                    failed = last_error_hr();
+                    continue;
+                }
+            } else {
+                delete_file(f->tmp);
+                if (state == BG_JOB_STATE_ACKNOWLEDGED_) hr = BG_S_PARTIAL_COMPLETE_;
             }
-            std::u16string src_w;
-            if (!tt_file_url_to_win_path(remote_url, &src_w) || src_w.empty()) { all_ok = false; break; }
-            if (!copy_w || !copy_w((LPCWSTR)src_w.c_str(), (LPCWSTR)dst_w.c_str(), FALSE)) {
-                all_ok = false;
-                break;
-            }
-            uint64_t fsz = 0;
-            std::string u8 = tt_u16_to_utf8(dst_w);
-            char *up = tt_win_to_unix(u8.c_str());
-            if (up) {
-                struct stat st;
-                if (stat(up, &st) == 0 && st.st_size >= 0) fsz = (uint64_t)st.st_size;
-                free(up);
-            }
-            tt::ScopedLock l(data_->mu);
-            f->bytes_total = fsz;
-            f->bytes_transferred = fsz;
-            f->completed = TRUE;
+            f->tmp.clear();
         }
         {
             tt::ScopedLock l(data_->mu);
-            if (!is_terminal(data_->state)) {
-                data_->state = all_ok ? BG_JOB_STATE_TRANSFERRED_ : 4 /* BG_JOB_STATE_ERROR */;
-                BG_FILETIME_ now = bits_now_ft();
-                data_->times.ModificationTime = now;
-                if (all_ok) data_->times.TransferCompletionTime = now;
+            if (failed != S_OK) {   /* the program may repair the cause and call Complete again */
+                data_->state = BG_JOB_STATE_TRANSFERRED_;
+                return failed;
             }
-        }
-        return S_OK;
-    }
-    HRESULT WINAPI Cancel() override
-    {
-        GUID id{};
-        std::shared_ptr<NotifyRef> old_notify;
-        {
-            tt::ScopedLock l(data_->mu);
-            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-            data_->state = BG_JOB_STATE_CANCELLED_;
-            id = data_->id;
             old_notify = std::move(data_->notify_iface);
         }
         remove_job_from_manager(id);
         old_notify.reset();
-        return S_OK;
-    }
-    HRESULT WINAPI Complete() override
-    {
-        GUID id{};
-        std::shared_ptr<NotifyRef> old_notify;
-        {
-            tt::ScopedLock l(data_->mu);
-            if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
-            data_->state = BG_JOB_STATE_ACKNOWLEDGED_;
-            id = data_->id;
-            old_notify = std::move(data_->notify_iface);
-        }
-        remove_job_from_manager(id);
-        old_notify.reset();
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI GetId(GUID *pVal) override
     {
@@ -685,7 +813,16 @@ public:
     {
         if (!ppError || !tt_mem_writable(ppError, sizeof(*ppError))) return E_POINTER;
         *ppError = nullptr;
-        return BG_E_ERROR_INFORMATION_UNAVAILABLE_;
+        TransferError e;
+        std::shared_ptr<FileData> f;
+        {
+            tt::ScopedLock l(data_->mu);
+            if (data_->state != BG_JOB_STATE_ERROR_ && data_->state != BG_JOB_STATE_TRANSIENT_ERROR_) return BG_E_ERROR_INFORMATION_UNAVAILABLE_;
+            e = data_->error;
+            f = data_->error_file;
+        }
+        *ppError = new (std::nothrow) BackgroundCopyErrorImpl(data_, std::move(f), e);
+        return *ppError ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetOwner(LPWSTR *pVal) override
     {
@@ -844,7 +981,9 @@ public:
     HRESULT WINAPI GetErrorCount(ULONG *Errors) override
     {
         if (!Errors || !tt_mem_writable(Errors, sizeof(*Errors))) return E_POINTER;
-        *Errors = 0;
+        ULONG v = 0;
+        { tt::ScopedLock l(data_->mu); v = data_->error_count; }
+        *Errors = v;
         return S_OK;
     }
     HRESULT WINAPI SetProxySettings(DWORD ProxyUsage, const WCHAR *ProxyList, const WCHAR *ProxyBypassList) override
@@ -1047,6 +1186,460 @@ public:
         return S_OK;
     }
 };
+
+/* ---- the transfer. Web files come through WinHTTP, as BITS gets them on Windows, on a thread of the job ---- */
+struct WinHttp {
+#define WH(ret, name, ...) ret (WINAPI *name)(__VA_ARGS__) = api<ret (WINAPI *)(__VA_ARGS__)>("winhttp", "WinHttp" #name)
+    WH(void *, Open, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+    WH(BOOL, SetTimeouts, void *, int, int, int, int);
+    WH(BOOL, CrackUrl, LPCWSTR, DWORD, DWORD, void *);
+    WH(void *, Connect, void *, LPCWSTR, WORD, DWORD);
+    WH(void *, OpenRequest, void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+    WH(BOOL, SendRequest, void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
+    WH(BOOL, ReceiveResponse, void *, void *);
+    WH(BOOL, QueryHeaders, void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+    WH(BOOL, ReadData, void *, void *, DWORD, DWORD *);
+    WH(BOOL, CloseHandle, void *);
+#undef WH
+};
+static const WinHttp &winhttp() { static const WinHttp w; return w; }
+struct UrlParts {   /* URL_COMPONENTS */
+    DWORD dwStructSize; LPWSTR lpszScheme; DWORD dwSchemeLength; int nScheme; LPWSTR lpszHostName; DWORD dwHostNameLength; WORD nPort;
+    LPWSTR lpszUserName; DWORD dwUserNameLength; LPWSTR lpszPassword; DWORD dwPasswordLength; LPWSTR lpszUrlPath; DWORD dwUrlPathLength;
+    LPWSTR lpszExtraInfo; DWORD dwExtraInfoLength;
+};
+
+/* one turn of a job, from CONNECTING to a pause or the end */
+struct Transfer {
+    JobData &job;
+    const uint32_t run;
+    void *session = nullptr, *connection = nullptr;
+
+    Transfer(JobData &j, uint32_t r) : job(j), run(r) {}
+    ~Transfer()
+    {
+        if (connection) winhttp().CloseHandle(connection);
+        if (session) winhttp().CloseHandle(session);
+    }
+    Transfer(const Transfer &) = delete;
+    Transfer &operator=(const Transfer &) = delete;
+};
+struct Request {   /* closed here, or by who stops the job meanwhile */
+    JobData &job;
+    void *h = nullptr;
+    explicit Request(JobData &j) : job(j) {}
+    ~Request()
+    {
+        void *mine = nullptr;
+        if (h) { tt::ScopedLock l(job.mu); if (job.request == h) mine = std::exchange(job.request, nullptr); }
+        if (mine) winhttp().CloseHandle(mine);
+    }
+    Request(const Request &) = delete;
+    Request &operator=(const Request &) = delete;
+};
+
+static TransferError local_error() { return { last_error_hr(), BG_ERROR_CONTEXT_LOCAL_FILE_, false }; }
+static TransferError remote_error(HRESULT hr, bool transient = false) { return { hr, BG_ERROR_CONTEXT_REMOTE_FILE_, transient }; }
+/* the last error of a WinHTTP call. Another try can help after: timeout, name not resolved, cannot connect, connection lost */
+static TransferError http_error()
+{
+    DWORD e = tt_get_last_error();
+    return remote_error((HRESULT)(0x80070000u | e), e == 12002 || e == 12007 || e == 12029 || e == 12030);
+}
+
+static std::u16string http_header(void *request, DWORD query)
+{
+    WCHAR buf[512];
+    DWORD n = sizeof buf;
+    return winhttp().QueryHeaders(request, query, nullptr, buf, &n, nullptr) ? std::u16string((const char16_t *)buf, n / sizeof(WCHAR)) : std::u16string();
+}
+static bool take_number(std::u16string_view &s, uint64_t *out)
+{
+    size_t n = 0;
+    uint64_t v = 0;
+    for (; n < s.size() && s[n] >= u'0' && s[n] <= u'9'; n++)
+        if (__builtin_mul_overflow(v, 10u, &v) || __builtin_add_overflow(v, (uint64_t)(s[n] - u'0'), &v)) return false;
+    s.remove_prefix(n);
+    *out = v;
+    return n != 0;
+}
+static bool take(std::u16string_view &s, std::u16string_view what)
+{
+    if (s.substr(0, what.size()) != what) return false;
+    s.remove_prefix(what.size());
+    return true;
+}
+/* "bytes 5-9/100"; total BG_SIZE_UNKNOWN_ for "*" */
+static bool content_range(void *request, uint64_t *first, uint64_t *last, uint64_t *total)
+{
+    std::u16string h = http_header(request, 53 /* WINHTTP_QUERY_CONTENT_RANGE */);
+    std::u16string_view s = h;
+    *total = BG_SIZE_UNKNOWN_;
+    return take(s, u"bytes ") && take_number(s, first) && take(s, u"-") && take_number(s, last) && take(s, u"/") &&
+           (take(s, u"*") || take_number(s, total)) && s.empty() && *first <= *last && *last < *total;
+}
+
+/* sends a GET with the headers in extra and waits for the answer's */
+static TransferError http_get(Transfer &t, const std::u16string &url, const std::u16string &extra, Request &r, DWORD *status)
+{
+    const WinHttp &w = winhttp();
+    UrlParts u = {};
+    u.dwStructSize = sizeof u;
+    u.dwSchemeLength = u.dwHostNameLength = u.dwUserNameLength = u.dwPasswordLength = u.dwUrlPathLength = u.dwExtraInfoLength = (DWORD)-1;
+    if (!w.CrackUrl((LPCWSTR)url.c_str(), 0, 0, &u)) return http_error();
+    std::u16string host((const char16_t *)u.lpszHostName, u.dwHostNameLength);
+    std::u16string path((const char16_t *)u.lpszUrlPath, u.dwUrlPathLength);
+    path.append((const char16_t *)u.lpszExtraInfo, u.dwExtraInfoLength);
+    path = path.substr(0, path.find(u'#'));
+    if (t.connection) w.CloseHandle(t.connection);
+    t.connection = w.Connect(t.session, (LPCWSTR)host.c_str(), u.nPort, 0);
+    void *h = t.connection ? w.OpenRequest(t.connection, (LPCWSTR)u"GET", (LPCWSTR)path.c_str(), nullptr, nullptr, nullptr,
+                                           u.nScheme == 2 /* https */ ? 0x00800000u /* WINHTTP_FLAG_SECURE */ : 0) : nullptr;
+    if (!h) return http_error();
+    {
+        tt::ScopedLock l(t.job.mu);
+        if (t.job.run == t.run) r.h = t.job.request = h;
+    }
+    if (!r.h) { w.CloseHandle(h); return { S_FALSE }; }
+    std::u16string headers = u"Accept: */*\r\nAccept-Encoding: identity\r\n" + extra;
+    DWORD n = sizeof *status;
+    if (!w.SendRequest(h, (LPCWSTR)headers.c_str(), (DWORD)headers.size(), nullptr, 0, 0, 0) || !w.ReceiveResponse(h, nullptr) ||
+        !w.QueryHeaders(h, 19u | 0x20000000u /* WINHTTP_QUERY_STATUS_CODE, FLAG_NUMBER */, nullptr, status, &n, nullptr)) return http_error();
+    return {};
+}
+
+/* the temporary file, next to where Complete will put it: the one there is when resume, else a new one */
+static HANDLE open_temp(JobData &job, FileData &f, const std::u16string &local, bool *resume)
+{
+    auto create = api<HANDLE (WINAPI *)(LPCWSTR, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    if (*resume) {
+        HANDLE h = create((LPCWSTR)f.tmp.c_str(), 0x40000000u /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) return h;
+        *resume = false;
+    }
+    delete_file(f.tmp);
+    for (int i = 0;; i++) {
+        uint16_t rnd = 0;
+        tt_getrandom_full(&rnd, sizeof rnd, 0);
+        char name[16];
+        snprintf(name, sizeof name, "BIT%04X.tmp", rnd);
+        std::u16string tmp = local.substr(0, local.find_last_of(u"\\/") + 1) + tt_utf8_to_u16(name);
+        HANDLE h = create((LPCWSTR)tmp.c_str(), 0x40000000u, 1, nullptr, 1 /* CREATE_NEW */, 2 /* FILE_ATTRIBUTE_HIDDEN */, nullptr);
+        bool taken = h == INVALID_HANDLE_VALUE && tt_get_last_error() == 80 /* ERROR_FILE_EXISTS */;
+        if (taken && i < 1000) continue;
+        tt::ScopedLock l(job.mu);
+        f.tmp = h == INVALID_HANDLE_VALUE ? std::u16string() : tmp;
+        return h;
+    }
+}
+
+static TransferError copy_body(Transfer &t, FileData &f, HANDLE file, void *request, uint64_t length, uint64_t *done)
+{
+    auto write = api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile");
+    std::vector<BYTE> buf(65536);
+    while (length) {
+        DWORD n = 0, put = 0;
+        if (!winhttp().ReadData(request, buf.data(), (DWORD)std::min<uint64_t>(length, buf.size()), &n)) return http_error();
+        if (!n) return length == BG_SIZE_UNKNOWN_ ? TransferError{} : remote_error((HRESULT)0x80072EFE /* ERROR_WINHTTP_CONNECTION_ERROR */, true);
+        if (!write(file, buf.data(), n, &put, nullptr)) return local_error();
+        if (put != n) return { (HRESULT)0x80070070 /* ERROR_DISK_FULL */, BG_ERROR_CONTEXT_LOCAL_FILE_, false };
+        if (length != BG_SIZE_UNKNOWN_) length -= n;
+        *done += n;
+        tt::ScopedLock l(t.job.mu);
+        f.bytes_transferred = *done;
+        t.job.stuck_since = 0;
+        if (t.job.run != t.run) return { S_FALSE };
+    }
+    return {};
+}
+
+static TransferError transfer_http(Transfer &t, FileData &f, const std::u16string &url, const std::u16string &local, bool dynamic)
+{
+    auto seek = api<BOOL (WINAPI *)(HANDLE, LONGLONG, LONGLONG *, DWORD)>("kernel32", "SetFilePointerEx");
+    const bool ranged = !f.ranges.empty();
+    /* a part from before goes on where it ended if the server still has the same file.
+     * shortcut: a file of ranges starts again; go on inside the range when large ones are seen */
+    const bool strong = !f.etag.empty() && f.etag[0] == u'"';
+    uint64_t done = f.bytes_transferred;
+    bool resume = !ranged && !f.tmp.empty() && done && done < f.bytes_total && (strong || !f.date.empty());
+    HANDLE file = open_temp(t.job, f, local, &resume);
+    if (file == INVALID_HANDLE_VALUE) return local_error();
+    struct Closer { HANDLE h; ~Closer() { api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h); } } closer{ file };
+    auto set_done = [&](uint64_t n) {
+        done = n;
+        { tt::ScopedLock l(t.job.mu); f.bytes_transferred = n; }
+        return seek(file, (LONGLONG)n, nullptr, 0 /* FILE_BEGIN */);
+    };
+    if (!set_done(resume ? done : 0)) return local_error();
+
+    for (size_t i = 0; i < (ranged ? f.ranges.size() : 1);) {
+        const BG_FILE_RANGE_ want = ranged ? f.ranges[i] : BG_FILE_RANGE_{ resume ? done : 0, BG_LENGTH_TO_EOF_ };
+        std::u16string extra;
+        if (ranged || resume)
+            extra = u"Range: bytes=" + tt_utf8_to_u16(std::to_string(want.InitialOffset)) + u"-" +
+                    (want.Length == BG_LENGTH_TO_EOF_ ? u"" : tt_utf8_to_u16(std::to_string(want.InitialOffset + want.Length - 1))) + u"\r\n";
+        if (resume) extra += u"If-Range: " + (strong ? f.etag : f.date) + u"\r\n";
+        Request r(t.job);
+        DWORD status = 0;
+        TransferError e = http_get(t, url, extra, r, &status);
+        if (e.code != S_OK) return e;
+        std::u16string etag = http_header(r.h, 54 /* WINHTTP_QUERY_ETAG */), date = http_header(r.h, 11 /* WINHTTP_QUERY_LAST_MODIFIED */);
+        uint64_t length = 0, first = 0, last = 0, total = BG_SIZE_UNKNOWN_;
+        if (status == 206 && (ranged || resume)) {
+            if (!content_range(r.h, &first, &last, &total)) return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
+            const bool other = etag != f.etag || date != f.date || total != f.bytes_total;
+            if (resume && (other || first != done || last != total - 1)) { resume = false; if (!set_done(0)) return local_error(); continue; }
+            if (first != want.InitialOffset) return remote_error(BG_E_INVALID_SERVER_RESPONSE_);
+            uint64_t end = want.Length == BG_LENGTH_TO_EOF_ ? total == BG_SIZE_UNKNOWN_ ? last : total - 1 : first + want.Length - 1;
+            if (last != end) return remote_error(last < end ? BG_E_INVALID_RANGE_ : BG_E_INVALID_SERVER_RESPONSE_);
+            length = last - first + 1;
+            if (ranged && i && (etag != f.etag || date != f.date)) return remote_error(BG_E_INVALID_SERVER_RESPONSE_, true);   /* a new version meanwhile: all again */
+        } else if (status == 416 && ranged) {
+            return remote_error(BG_E_INVALID_RANGE_);
+        } else if (status == 416 && resume) {
+            resume = false;
+            if (!set_done(0)) return local_error();
+            continue;
+        } else if (status == 200 && ranged) {
+            return remote_error(BG_E_INSUFFICIENT_RANGE_SUPPORT_);
+        } else if (status == 200) {
+            std::u16string h = http_header(r.h, 5 /* WINHTTP_QUERY_CONTENT_LENGTH */);
+            std::u16string_view s = h;
+            if (!take_number(s, &total) || !s.empty()) {
+                if (!dynamic) return remote_error(BG_E_MISSING_FILE_SIZE_);
+                total = BG_SIZE_UNKNOWN_;
+            }
+            length = total;
+            if (resume && !set_done(0)) return local_error();   /* another version: this answer is all of it */
+            resume = false;
+        } else {
+            return remote_error(BG_E_HTTP_ERROR_0_ + (HRESULT)(status & 0xFFFFu), status >= 500);
+        }
+        {
+            tt::ScopedLock l(t.job.mu);
+            if (t.job.run != t.run) return { S_FALSE };
+            t.job.state = BG_JOB_STATE_TRANSFERRING_;
+            f.etag = etag;
+            f.date = date;
+            if (!ranged) {
+                f.bytes_total = total;
+            } else if (total != BG_SIZE_UNKNOWN_) {
+                uint64_t sum = 0;
+                for (const auto &x : f.ranges) {
+                    if (x.InitialOffset >= total || (x.Length != BG_LENGTH_TO_EOF_ && x.Length > total - x.InitialOffset)) return remote_error(BG_E_INVALID_RANGE_);
+                    sum += x.Length == BG_LENGTH_TO_EOF_ ? total - x.InitialOffset : x.Length;   /* (none overlaps: at most total) */
+                }
+                f.bytes_total = sum;
+            }
+        }
+        e = copy_body(t, f, file, r.h, length, &done);
+        if (e.code != S_OK) return e;
+        i++;
+    }
+    if (!api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(file)) return local_error();   /* (a longer part of an older version) */
+    return {};
+}
+
+static TransferError transfer_file(Transfer &t, FileData &f)
+{
+    std::u16string url, local;
+    bool dynamic;
+    {
+        tt::ScopedLock l(t.job.mu);
+        url = f.remote_url;
+        local = f.local_name;
+        dynamic = t.job.dynamic_content;
+    }
+    /* shortcut: no uploads; a program that sends files with BITS is told so */
+    if (t.job.type != 0 /* BG_JOB_TYPE_DOWNLOAD */) return remote_error(BG_E_INSUFFICIENT_HTTP_SUPPORT_);
+    uint64_t size = 0;
+    if (is_http(url)) {
+        if (!t.session) {
+            t.session = winhttp().Open((LPCWSTR)u"Microsoft BITS/7.8", 4 /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY */, nullptr, nullptr, 0);
+            if (!t.session) return http_error();
+            winhttp().SetTimeouts(t.session, 300000, 60000, 300000, 300000);   /* no answer or no data for so long is an error */
+        }
+        TransferError e = transfer_http(t, f, url, local, dynamic);
+        if (e.code != S_OK) return e;
+        tt::ScopedLock l(t.job.mu);
+        f.bytes_total = f.bytes_transferred;
+        f.completed = TRUE;
+        return {};
+    }
+    std::u16string src;
+    if (!tt_file_url_to_win_path(url, &src) || src.empty()) return remote_error(BG_E_PROTOCOL_NOT_AVAILABLE_);
+    bool resume = false;
+    HANDLE file = open_temp(t.job, f, local, &resume);
+    if (file == INVALID_HANDLE_VALUE) return local_error();
+    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(file);
+    if (!api<BOOL (WINAPI *)(LPCWSTR, LPCWSTR, BOOL)>("kernel32", "CopyFileW")((LPCWSTR)src.c_str(), (LPCWSTR)f.tmp.c_str(), FALSE))
+        return remote_error(last_error_hr());
+    if (char *up = tt_win_to_unix(tt_u16_to_utf8(f.tmp).c_str())) {
+        struct stat st;
+        if (stat(up, &st) == 0 && st.st_size >= 0) size = (uint64_t)st.st_size;
+        free(up);
+    }
+    tt::ScopedLock l(t.job.mu);
+    f.bytes_total = f.bytes_transferred = size;
+    f.completed = TRUE;
+    return {};
+}
+
+/* ---- the end of a job is told to the program: its interface, JobTransferred or JobError ---- */
+struct CallbackCall {
+    std::shared_ptr<NotifyRef> iface;
+    std::shared_ptr<JobData> job;
+    std::shared_ptr<FileData> file;
+    TransferError error;
+};
+static HRESULT WINAPI call_interface(void *p)
+{
+    CallbackCall &c = *(CallbackCall *)p;
+    IBackgroundCopyCallback_ *cb = nullptr;
+    HRESULT hr;
+    { tt::AppCall app; hr = c.iface->p->QueryInterface(IID_IBackgroundCopyCallback_, (void **)&cb); }
+    if (hr >= 0 && !tt_probe_com_iface(cb, 6, true)) hr = E_NOINTERFACE;
+    if (hr >= 0) {
+        auto *job = new (std::nothrow) BackgroundCopyJobImpl(c.job);
+        auto *err = new (std::nothrow) BackgroundCopyErrorImpl(c.job, c.file, c.error);
+        hr = E_OUTOFMEMORY;
+        {
+            tt::AppCall app;
+            if (job && err) hr = c.error.code == S_OK ? cb->JobTransferred(job) : cb->JobError(job, err);
+            cb->Release();
+        }
+        if (job) job->Release();
+        if (err) err->Release();
+    }
+    c.iface.reset();   /* its last Release belongs on this thread too */
+    return hr;
+}
+static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
+{
+    CallbackCall c;
+    {
+        tt::ScopedLock l(job->mu);
+        if (job->run != run) return;
+        const bool ok = job->state == BG_JOB_STATE_TRANSFERRED_;
+        if ((job->notify_flags & BG_NOTIFY_DISABLE_) || !(job->notify_flags & (ok ? BG_NOTIFY_JOB_TRANSFERRED_ : BG_NOTIFY_JOB_ERROR_))) return;
+        c.iface = job->notify_iface;
+        c.job = job;
+        if (!ok) { c.error = job->error; c.file = job->error_file; }
+    }
+    if (c.iface) {
+        /* in the apartment the program gave it in, as COM would; the apartment's thread has to dispatch messages for that */
+        HRESULT in = api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 0 /* COINIT_MULTITHREADED */);
+        IContextCallback_ *home = c.iface->home;
+        if (home) home->AddRef();
+        HRESULT hr = home ? home->ContextCallback(call_interface, &c, &IID_IBackgroundCopyCallback_, 5, nullptr) : call_interface(&c);
+        if (home) home->Release();
+        c.iface.reset();
+        if (in >= 0) api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
+        if (hr < 0) TT_TRACE("BITS: the notification interface of a job fails: %#x\n", (unsigned)hr);
+    }
+}
+
+static void run_job(const std::shared_ptr<JobData> &job)
+{
+    const pid_t me = tt_current()->tid;
+    for (;;) {
+        uint32_t run;
+        uint64_t wait_ms = 0;
+        {
+            tt::ScopedLock l(job->mu);
+            if (job->state != BG_JOB_STATE_QUEUED_) { job->worker = false; return; }
+            job->state = BG_JOB_STATE_CONNECTING_;
+            run = job->run;
+            job->busy.enter();
+        }
+        TransferError e;
+        {
+            Transfer t(*job, run);
+            for (std::shared_ptr<FileData> f;;) {
+                {
+                    tt::ScopedLock l(job->mu);
+                    if (job->run != run) { e.code = S_FALSE; break; }
+                    auto next = std::find_if(job->files.begin(), job->files.end(), [](const auto &x) { return !x->completed; });
+                    if (next == job->files.end()) {
+                        job->state = BG_JOB_STATE_TRANSFERRED_;
+                        job->times.ModificationTime = job->times.TransferCompletionTime = bits_now_ft();
+                        break;
+                    }
+                    f = *next;
+                }
+                e = transfer_file(t, *f);
+                if (e.code != S_OK) {
+                    tt::ScopedLock l(job->mu);
+                    if (job->run != run) { e.code = S_FALSE; break; }
+                    job->error_file = f;
+                    break;
+                }
+            }
+        }
+        {
+            tt::ScopedLock l(job->mu);
+            job->busy.leave(me);
+            pthread_cond_broadcast(&job->idle);
+            const uint64_t now = tt_monotonic_100ns();
+            if (job->run != run) continue;   /* stopped, and perhaps started again */
+            if (e.code != S_OK) {
+                if (!job->stuck_since) job->stuck_since = now;
+                const uint64_t stuck = (now - job->stuck_since) / 10000000u;
+                if (job->min_retry_delay > job->no_progress_timeout || stuck >= job->no_progress_timeout) e.transient = false;
+                job->error = e;
+                job->error_count++;
+                job->state = e.transient ? BG_JOB_STATE_TRANSIENT_ERROR_ : BG_JOB_STATE_ERROR_;
+                job->times.ModificationTime = bits_now_ft();
+                wait_ms = std::min<uint64_t>((uint64_t)job->min_retry_delay * 1000u, 0xFFFFFFFEu);
+            }
+        }
+        if (!e.transient) { notify_end(job, run); continue; }
+        api<BOOL (WINAPI *)(volatile void *, void *, SIZE_T, DWORD)>("kernel32", "WaitOnAddress")(&job->run, &run, sizeof run, (DWORD)wait_ms);
+        tt::ScopedLock l(job->mu);
+        if (job->run == run && job->state == BG_JOB_STATE_TRANSIENT_ERROR_) job->state = BG_JOB_STATE_QUEUED_;
+    }
+}
+static DWORD WINAPI job_thread(void *p)
+{
+    std::unique_ptr<std::shared_ptr<JobData>> job((std::shared_ptr<JobData> *)p);
+    run_job(*job);
+    return 0;
+}
+
+static HRESULT start_job(const std::shared_ptr<JobData> &job)
+{
+    bool now, fresh;
+    void *request;
+    {
+        tt::ScopedLock l(job->mu);
+        if (is_terminal(job->state)) return BG_E_INVALID_STATE_;
+        if (job->files.empty()) return BG_E_EMPTY_;
+        if (job->state <= BG_JOB_STATE_TRANSFERRING_) return S_OK;   /* it runs */
+        const bool all = std::all_of(job->files.begin(), job->files.end(), [](const auto &f) { return f->completed; });
+        if (job->state == BG_JOB_STATE_TRANSFERRED_ && all) return S_OK;
+        /* local files are copied at once, but a callback never comes inside the program's own Resume */
+        now = !job->notify_iface && std::none_of(job->files.begin(), job->files.end(), [](const auto &f) { return !f->completed && is_http(f->remote_url); });
+        job->state = BG_JOB_STATE_QUEUED_;
+        job->stuck_since = 0;
+        request = stop_transfer(*job);
+        fresh = !std::exchange(job->worker, true);
+    }
+    transfer_stopped(*job, request);
+    if (!fresh) return S_OK;   /* the job's thread goes on with it */
+    if (now) { run_job(job); return S_OK; }
+    auto *arg = new (std::nothrow) std::shared_ptr<JobData>(job);
+    HANDLE h = arg ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(
+                         nullptr, 0, job_thread, arg, 0, nullptr) : nullptr;
+    if (!h) {
+        delete arg;
+        tt::ScopedLock l(job->mu);
+        job->worker = false;
+        if (!is_terminal(job->state)) job->state = BG_JOB_STATE_SUSPENDED_;
+        return E_OUTOFMEMORY;
+    }
+    api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(h);
+    return S_OK;
+}
 
 class EnumBackgroundCopyJobsImpl final : public tt::Com<EnumBackgroundCopyJobsImpl, IEnumBackgroundCopyJobs_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
@@ -1255,11 +1848,7 @@ public:
         (void)LanguageId;
         if (!pErrorDescription || !tt_mem_writable(pErrorDescription, sizeof(*pErrorDescription))) return E_POINTER;
         *pErrorDescription = nullptr;
-        const char16_t *msg = u"Background Intelligent Transfer Service error.";
-        if (hResult == BG_E_NOT_FOUND_) msg = u"The requested job was not found.";
-        else if (hResult == BG_E_EMPTY_) msg = u"There are currently no files in the job.";
-        else if (hResult == BG_E_INVALID_STATE_) msg = u"The requested action is not allowed in the current job state.";
-        return dup_cotask_u16(msg, pErrorDescription);
+        return dup_cotask_u16(error_text(hResult), pErrorDescription);
     }
 };
 

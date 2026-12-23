@@ -10008,3 +10008,6 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# test_bits_1440: BITS jobs with web files: download, ranges, notification, proxy and time limits, credentials
+src/qmgr.cpp                   ^test_bits_1440\b
+tests/test_bits_1440.c         ^test_bits_1440\b
