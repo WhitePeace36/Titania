@@ -28,6 +28,7 @@
 #include "util/call_refs.h"
 #include "util/guest_probe.h"
 #include "util/overread.h"
+#include "util/sent_messages.h"
 #include "wasapi_com.h"
 #include "wic.h"
 #ifdef TT_HAVE_FFMPEG
@@ -422,17 +423,13 @@ public:
         if (sws_scale_.ctx) av.sws_freeContext((SwsContext *)sws_scale_.ctx);
         if (sws_nv12_.ctx) av.sws_freeContext((SwsContext *)sws_nv12_.ctx);
 #endif
+        { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
         for (auto &c : cmds_) if (c.ev) c.ev->Release();
-        for (auto &e : video_effects_) if (e.obj) e.obj->drop();
-        for (auto &e : audio_effects_) if (e.obj) e.obj->drop();
+        drop_program_objects();
         delete frame_;
         delete held_;
         for (FrameBuf *b : spare_) delete b;
         if (audio_sess_) audio_sess_->Release();
-        if (ext_) ext_->drop();
-        drop_notify(notify_);
-        if (dxgi_) dxgi_->Release();
-        if (bytes_) bytes_->drop();
         tt_mf_ifaces::delete_timed_text_state(tt_state_);
         tt_mf_ifaces::delete_engine_ext_state(ext_state_);
         pthread_mutex_destroy(&xfer_lock_);
@@ -440,6 +437,22 @@ public:
         pthread_mutex_destroy(&frame_lock_);
         pthread_cond_destroy(&cond_);
         pthread_mutex_destroy(&lock_);
+    }
+    /* once nothing calls them any more: the worker is over (or this is the worker) and the program gave its last reference */
+    void drop_program_objects()
+    {
+        for (auto &e : video_effects_) if (e.obj) e.obj->drop();
+        video_effects_.clear();
+        for (auto &e : audio_effects_) if (e.obj) e.obj->drop();
+        audio_effects_.clear();
+        if (ext_) ext_->drop();
+        ext_ = nullptr;
+        drop_notify(notify_);   /* null after Shutdown; set when the worker could not be started */
+        notify_ = nullptr;
+        if (dxgi_) dxgi_->Release();
+        dxgi_ = nullptr;
+        if (bytes_) bytes_->drop();
+        bytes_ = nullptr;
     }
     void release_audio_session()
     {
@@ -512,10 +525,35 @@ public:
             pthread_mutex_lock(&lock_);
             if (c.kind == C_SHUTDOWN) break;
         }
+        if (!__atomic_load_n(&app_refs_, __ATOMIC_ACQUIRE)) {   /* the last Release came in a callback, or waits for worker_done_ */
+            pthread_mutex_unlock(&lock_);
+            drop_program_objects();
+            pthread_mutex_lock(&lock_);
+        }
+        /* the reference first: wait_worker() waits for worker_done_, and after it the program's last Release has to be
+         * the end of the engine */
+        bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         worker_done_ = true;
         pthread_cond_broadcast(&cond_);
         pthread_mutex_unlock(&lock_);
-        unref();
+        if (last) delete this;
+    }
+    bool on_worker_locked() { return worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))(); }
+    /* no callback after it: waits for the worker's end and answers sent messages, a callback may be sending one (at
+     * most 10 s, in case a callback blocks on the caller in another way). false: in a callback, or not over */
+    bool wait_worker()
+    {
+        tt::ScopedLock l(lock_);
+        if (on_worker_locked()) return false;
+        struct timespec end, now;
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        end.tv_sec += 10;
+        while (!worker_done_) {
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            if (now.tv_sec > end.tv_sec || (now.tv_sec == end.tv_sec && now.tv_nsec >= end.tv_nsec)) return false;
+            tt::cond_wait_answering(&cond_, &lock_);
+        }
+        return true;
     }
     double current_time_locked()
     {
@@ -1262,7 +1300,11 @@ public:
     ULONG WINAPI Release() override
     {
         LONG r = __atomic_sub_fetch(&app_refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) { Shutdown(); unref(); }
+        if (!r) {
+            Shutdown();
+            if (wait_worker()) drop_program_objects();   /* after a Shutdown in a callback too */
+            unref();
+        }
         return (ULONG)r;
     }
 
@@ -1630,7 +1672,6 @@ public:
     }
     HRESULT WINAPI Shutdown() override
     {
-        bool from_worker;
         NotifyRef *n;
         {
             tt::ScopedLock l(lock_);
@@ -1641,15 +1682,8 @@ public:
             gen_++;
             cmds_.push_back({ C_SHUTDOWN, gen_, 0, nullptr });
             pthread_cond_broadcast(&cond_);
-            from_worker = worker_tid_ && worker_tid_ == ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         }
-        if (!from_worker) {   /* from a callback: the worker shuts down after it */
-            /* no callback after Shutdown returns: wait for the worker (bounded, in case a callback blocks on the caller) */
-            tt::ScopedLock l(lock_);
-            struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-            ts.tv_sec += 10;
-            while (!worker_done_) if (pthread_cond_clockwait(&cond_, &lock_, CLOCK_MONOTONIC, &ts)) break;
-        }
+        wait_worker();   /* in a callback: the worker shuts down after it */
         drop_notify(n);   /* the program may free or unload its callback once Shutdown has returned */
         return S_OK;
     }
@@ -2502,7 +2536,7 @@ public:
         e->ref();   /* the worker's */
         if (!tt_mf_thread(Engine::worker_main, e)) {
             e->unref();
-            e->shutdown_ = true;
+            e->shutdown_ = e->worker_done_ = true;
             e->Release();
             return E_OUTOFMEMORY;
         }
