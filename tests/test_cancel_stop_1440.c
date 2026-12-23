@@ -802,7 +802,11 @@ static void run_starts(void)
     starts("SetConsoleCtrlHandler", SetConsoleCtrlHandler(ctrl_cb, TRUE));
     CM_NOTIFY_FILTER nf = { sizeof nf, CM_NOTIFY_FILTER_FLAG_ALL_INTERFACE_CLASSES, CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE };
     HCMNOTIFICATION note;
+    region(22, 0);   /* the watcher's first start fails: the next registration starts it (bug: never again) */
+    CHECK(CM_Register_Notification(&nf, NULL, dev_cb, &note) == CR_SUCCESS, "CM_Register_Notification, no thread");
+    region(21, 1);   /* (used up by the next thread start) */
     starts("CM_Register_Notification", CM_Register_Notification(&nf, NULL, dev_cb, &note) == CR_SUCCESS);
+    CHECK(!region(24, 0), "the device watcher is not started again");
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     CHECK(CreateStreamOnHGlobal(NULL, TRUE, &a) == S_OK && CreateStreamOnHGlobal(NULL, TRUE, &b) == S_OK, "CreateStreamOnHGlobal");
     starts("CoMarshalInterface", CoMarshalInterface(a, &IID_IStream, (IUnknown *)b, MSHCTX_LOCAL, NULL, MSHLFLAGS_NORMAL) == S_OK);

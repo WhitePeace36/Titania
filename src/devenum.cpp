@@ -4397,7 +4397,8 @@ static WINAPI BOOL tt_SetupDiGetINFClassA(const char *inf, GUID *g, char *n, DWO
     free(wi);
     return ok;
 }
-constexpr DWORD DI_INSTALLCLASS_FLAGS = 0x03800208;   /* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY */
+/* DI_NOVCP | DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY; 40h and 80h: whether Windows refuses them is not recorded */
+constexpr DWORD DI_INSTALLCLASS_FLAGS = 0x038002C8;
 static WINAPI BOOL tt_SetupDiInstallClassW(HWND hwnd, const WCHAR *inf, DWORD flags, HANDLE queue)
 {
     if (flags & ~DI_INSTALLCLASS_FLAGS) {

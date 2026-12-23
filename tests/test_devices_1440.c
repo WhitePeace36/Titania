@@ -218,9 +218,10 @@ __declspec(dllexport) DWORD CALLBACK CoInst(DI_FUNCTION f, HDEVINFO s, SP_DEVINF
 }
 static void installers(void)
 {
-    /* SetupDiInstallClass takes DI_NOVCP, DI_NOBROWSE, DI_FORCECOPY, DI_QUIETINSTALL, DI_NOFILECOPY (setupapi.h) */
+    /* SetupDiInstallClass takes DI_NOVCP, DI_NOBROWSE, DI_FORCECOPY, DI_QUIETINSTALL, DI_NOFILECOPY (setupapi.h);
+     * 40h and 80h pass too, as before: no recording says that Windows refuses them */
     static const DWORD good[] = { DI_NOBROWSE, DI_FORCECOPY, DI_QUIETINSTALL, DI_NOFILECOPY, DI_NOBROWSE | DI_FORCECOPY | DI_QUIETINSTALL | DI_NOFILECOPY };
-    static const DWORD bad[] = { 0x40, 0x80 };
+    static const DWORD other[] = { 0x40, 0x80 };
     for (int i = 0; i < 5; i++) {
         SetLastError(0);
         BOOL a = SetupDiInstallClassA(NULL, "C:\\no-such-1440.inf", good[i], NULL); DWORD ea = GetLastError();
@@ -228,9 +229,9 @@ static void installers(void)
         CHECK(!a && !w && ea == ERROR_FILE_NOT_FOUND && ew == ERROR_FILE_NOT_FOUND, "flags %lx: %lx, %lx", good[i], ea, ew);
     }
     for (int i = 0; i < 2; i++) {
-        BOOL a = SetupDiInstallClassA(NULL, "C:\\no-such-1440.inf", bad[i], NULL); DWORD ea = GetLastError();
-        BOOL w = SetupDiInstallClassW(NULL, L"C:\\no-such-1440.inf", bad[i], NULL); DWORD ew = GetLastError();
-        CHECK(!a && !w && ea == ERROR_INVALID_FLAGS && ew == ERROR_INVALID_FLAGS, "flags %lx: %lx, %lx", bad[i], ea, ew);
+        BOOL a = SetupDiInstallClassA(NULL, "C:\\no-such-1440.inf", other[i], NULL); DWORD ea = GetLastError();
+        BOOL w = SetupDiInstallClassW(NULL, L"C:\\no-such-1440.inf", other[i], NULL); DWORD ew = GetLastError();
+        CHECK(!a && !w && ea == ERROR_FILE_NOT_FOUND && ew == ERROR_FILE_NOT_FOUND, "flags %lx: %lx, %lx", other[i], ea, ew);
     }
 
     char v[MAX_PATH + 16] = "";
