@@ -738,11 +738,24 @@ static void no_room(int cls)
     CHECK(!r && err == (nt_class(cls) ? 0xC000007F : ERROR_DISK_FULL) && holds(in(D, L"old"), "old text") && GetFileAttributesW(in(D, L"old:x")) == INVALID_FILE_ATTRIBUTES, "%s, class %d: success %d (%lX)", api, cls, r, err);
 }
 
-/* arguments: none; a folder to work in instead of the temporary one (rename_casefold.sh); "noxattr"; "host" and the folder with the files (rename_host_files.sh) */
+/* TITANIA_TEST_RENAME_FAULTS=nocopy: the new empty file takes the marks, but not the attributes of "old" */
+static void no_copy(int cls)
+{
+    const char *api; DWORD err; HANDLE h = fresh(DELETE);
+    const DWORD a = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
+    CHECK(SetFileAttributesW(in(D, L"old"), a));
+    BOOL r = change(h, cls, L":x", &api, &err);
+    CloseHandle(h);
+    CHECK(!r && err == (nt_class(cls) ? 0xC0000022 : ERROR_ACCESS_DENIED) && holds(in(D, L"old"), "old text") && GetFileAttributesW(in(D, L"old")) == a && GetFileAttributesW(in(D, L"old:x")) == INVALID_FILE_ATTRIBUTES,
+          "%s, class %d: success %d (%lX), attributes %lX", api, cls, r, err, GetFileAttributesW(in(D, L"old")));
+    CHECK(SetFileAttributesW(in(D, L"old"), FILE_ATTRIBUTE_NORMAL));
+}
+
+/* arguments: none; a folder to work in instead of the temporary one (rename_casefold.sh); "noxattr"; "nocopy"; "host" and the folder with the files (rename_host_files.sh) */
 int main(int argc, char **argv)
 {
     WCHAR tmp[MAX_PATH], base[MAX_PATH], cwd[MAX_PATH];
-    const BOOL noxattr = argc == 2 && !strcmp(argv[1], "noxattr");
+    const BOOL noxattr = argc == 2 && !strcmp(argv[1], "noxattr"), nocopy = argc == 2 && !strcmp(argv[1], "nocopy");
     if (argc == 3 && !strcmp(argv[1], "runs")) { HANDLE ev = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]); SetEvent(ev); Sleep(20000); return 0; }   /* delete_itself */
     if (argc == 3 && !strcmp(argv[1], "put")) {   /* other_puts */
         HANDLE f = CreateFileA(argv[2], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL); DWORD n;
@@ -759,7 +772,7 @@ int main(int argc, char **argv)
         printf(g_fail ? "test_rename_handle_1440: %d failures\n" : "TEST_RENAME_HANDLE_1440 OK\n", g_fail);
         return !!g_fail;
     }
-    if (argc < 2 || noxattr || !MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, tmp, MAX_PATH)) GetTempPathW(MAX_PATH, tmp);
+    if (argc < 2 || noxattr || nocopy || !MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, tmp, MAX_PATH)) GetTempPathW(MAX_PATH, tmp);
     _snwprintf(base, MAX_PATH, L"%lsrh1440_%lu", tmp, GetCurrentProcessId());
     _snwprintf(D, MAX_PATH, L"%ls\\d", base); _snwprintf(E, MAX_PATH, L"%ls\\e", base);
     if (!CreateDirectoryW(base, NULL) || !CreateDirectoryW(D, NULL) || !CreateDirectoryW(E, NULL)) { printf("FAIL: no folder %ls (%lu)\n", base, GetLastError()); return 1; }
@@ -767,6 +780,7 @@ int main(int argc, char **argv)
     CHECK(SetCurrentDirectoryW(E));
     static const int all[] = { 3, 22, 10, 65, 11, 72, -1, -2, -3, -4, -5, -6, -7 };
     if (noxattr) { for (int i = 0; i < 4; i++) no_room(all[i]); goto done; }
+    if (nocopy) { for (int i = 0; i < 4; i++) no_copy(all[i]); goto done; }
     for (int cls = FileRenameInfo; cls <= 22; cls += 22 - FileRenameInfo) { names(cls); nul_places(cls); edge(cls); both_files(cls); }   /* 22: FileRenameInfoEx */
     counted(10); counted(65); counted(11);
     devices();

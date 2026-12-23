@@ -8,6 +8,7 @@
 #include <winioctl.h>
 #include <aclapi.h>
 #include <sddl.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -406,6 +407,14 @@ static void test_item4_afd_thread_exit(void)
     WSACleanup();
 }
 
+static jmp_buf env_back; static volatile LONG env_armed; static volatile DWORD env_raised;
+static LONG CALLBACK env_veh(EXCEPTION_POINTERS *x)
+{
+    if (!env_armed) return EXCEPTION_CONTINUE_SEARCH;
+    env_armed = 0; env_raised = x->ExceptionRecord->ExceptionCode; longjmp(env_back, 1);
+}
+#define ENV_RAISED(call) __extension__({ env_raised = 0; if (!setjmp(env_back)) { env_armed = 1; (void)(call); } env_armed = 0; env_raised; })
+
 /* Item 6: RtlCreateProcessParametersEx & Rtl*Environment* unprobed/TOCTOU guest env */
 static void test_item6_env_probes(void)
 {
@@ -460,11 +469,13 @@ static void test_item6_env_probes(void)
 
     PVOID env_ptr = bad_env;
     USTR vset; init_ustr(&vset, L"VAL");
-    st = pSEnv(&env_ptr, &nm, &vset);
-    CHECK(st == ST_ACCESS_VIOLATION, "RtlSetEnvironmentVariable(bad_env) st=%#lx", (unsigned long)st);
+    /* setting raises the access violation; expanding finds no variable and keeps the text (Win11 26100, own-tests run6, x64 and x86:
+     * line 463 of this test raised, 467 and 480 gave status 0) */
+    void *veh = AddVectoredExceptionHandler(1, env_veh);
+    CHECK(ENV_RAISED(pSEnv(&env_ptr, &nm, &vset)) == (DWORD)ST_ACCESS_VIOLATION && env_ptr == (PVOID)bad_env, "RtlSetEnvironmentVariable(bad_env) raised %#lx", (unsigned long)env_raised);
 
-    st = pExp(bad_env, L"%FOO%", 5, vbuf, 32, &rlen);
-    CHECK(st == ST_ACCESS_VIOLATION, "RtlExpandEnvironmentStrings(bad_env) st=%#lx", (unsigned long)st);
+    st = -1;
+    CHECK(ENV_RAISED(st = pExp(bad_env, L"%FOO%", 5, vbuf, 32, &rlen)) == 0 && st == ST_OK && rlen == 6 && !wcscmp(vbuf, L"%FOO%"), "RtlExpandEnvironmentStrings(bad_env) st=%#lx raised %#lx", (unsigned long)st, (unsigned long)env_raised);
 
     /* Overflow length (SIZE_T)-1 must return STATUS_ACCESS_VIOLATION, never STATUS_SUCCESS */
     st = pQEnv(good_env, L"FOO", (SIZE_T)-1, vbuf, 32, &rlen);
@@ -476,8 +487,9 @@ static void test_item6_env_probes(void)
 
     USTR esrc; init_ustr(&esrc, L"%FOO%");
     ULONG elen = 0;
-    st = pExpU(bad_env, &esrc, &val, &elen);
-    CHECK(st == ST_ACCESS_VIOLATION, "RtlExpandEnvironmentStrings_U(bad_env) st=%#lx", (unsigned long)st);
+    st = -1; vbuf[0] = 0;
+    CHECK(ENV_RAISED(st = pExpU(bad_env, &esrc, &val, &elen)) == 0 && st == ST_OK && elen == 12 && val.Length == 10 && !wcscmp(vbuf, L"%FOO%"), "RtlExpandEnvironmentStrings_U(bad_env) st=%#lx raised %#lx", (unsigned long)st, (unsigned long)env_raised);
+    RemoveVectoredExceptionHandler(veh);
 
     PVOID old_env = NULL;
     st = pSetCur(bad_env, &old_env);

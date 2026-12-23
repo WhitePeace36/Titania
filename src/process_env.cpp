@@ -4,14 +4,17 @@
 #include "nls.h"
 #include "nt_io.h"   /* tt_poke */
 #include "util/ascii.h"
+#include "util/crc32.h"
 #include "util/flock_ns.h"
 #include "util/guest_probe.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/host_move.h"
 #include <list>
+#include <memory>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <sys/file.h>
 
 /* ------------------------------------------------------------------ paths */
@@ -38,6 +41,14 @@ DWORD tt_errno_to_win(int e)
     case EFAULT: return 998;  /* ERROR_NOACCESS: a bad buffer (STATUS_ACCESS_VIOLATION) */
     case ECANCELED: return 995;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo (tt::SyncIo) */
     case ELOOP: return 1921;  /* ERROR_CANT_RESOLVE_FILENAME: a link loop (STATUS_REPARSE_POINT_NOT_RESOLVED; bug: ERROR_GEN_FAILURE) */
+    /* (bug: ERROR_GEN_FAILURE for all of these. A program closes files, copies instead of moving, or tries again only when it is told) */
+    case EMFILE: case ENFILE: return 4;   /* ERROR_TOO_MANY_OPEN_FILES */
+    case EXDEV: return 17;    /* ERROR_NOT_SAME_DEVICE */
+    case ETXTBSY: return 32;  /* ERROR_SHARING_VIOLATION: writing to a program that runs */
+    case EMLINK: return 1142; /* ERROR_TOO_MANY_LINKS */
+    case ENOSYS: case EOPNOTSUPP: return 50;   /* ERROR_NOT_SUPPORTED */
+    case ETIMEDOUT: return 121;   /* ERROR_SEM_TIMEOUT (STATUS_IO_TIMEOUT) */
+    case ENODEV: return 1167; /* ERROR_DEVICE_NOT_CONNECTED: a device that was unplugged */
     default: return 31;       /* ERROR_GEN_FAILURE */
     }
 }
@@ -72,14 +83,20 @@ struct CiNameEq {
     using is_transparent = void;
     bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
 };
+typedef std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> CiNames;   /* case-folded -> on-disk d_name; the first one that is read stays */
+struct CiShortNames {   /* the 8.3 names of a folder, all worked out at once */
+    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> to_long;   /* "simila~1.txt" -> on-disk d_name */
+    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> to_short;  /* case-folded -> "SIMILA~1.TXT" */
+};
 struct CiDirEntry {
     CiDirKey key;
     struct timespec mtim, ctim;
     nlink_t nlink;
     off_t size;
-    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> names;   /* case-folded -> on-disk d_name */
+    CiNames names;
     uint8_t referenced = 0;                               /* atomic CLOCK bit set under ScopedRdLock */
     bool settled = false;                                 /* true once ctime predates coarse clock tick */
+    std::shared_ptr<const CiShortNames> shorts;           /* made when first asked for */
 };
 struct CiDirCache {
     static constexpr size_t MAX_DIRS = 512;
@@ -171,47 +188,30 @@ static bool looks_like_short_comp(const char *comp, size_t cl)
     if (!tilde || tilde == comp || tilde + 1 >= comp + cl) return false;
     return isdigit((unsigned char)tilde[1]) != 0;
 }
-static bool match_short_from_list(const std::vector<std::pair<std::string, std::string>> &entries,
-                                  const char *comp, size_t cl, char out_comp[NAME_MAX + 1])
+/* The numbers go by the sorted names, so they are the same in every process; a number is left out where a file has that name. */
+static std::shared_ptr<const CiShortNames> ci_short_names(const CiNames &names)
 {
-    char want[16];
-    for (size_t i = 0; i < cl; i++) want[i] = (char)toupper((unsigned char)comp[i]);
-    want[cl] = '\0';
-    const char *wdot = strchr(want, '.');
-    const char *wext = wdot ? wdot + 1 : "";
-    std::vector<const std::pair<std::string, std::string> *> cands;
-    cands.reserve(8);
-    for (const auto &kv : entries) {
-        char b6[7], e3[4];
-        if (!dos_short_parts(kv.second.c_str(), b6, e3)) continue;
-        if (strcmp(e3, wext) != 0) continue;
-        cands.push_back(&kv);
+    struct cand { const std::string *fold, *name; char b6[7], e3[4]; };
+    std::vector<cand> cands;
+    std::unordered_set<std::string> taken;
+    auto lower = [](const char *n) { std::string r(n); for (char &c : r) c = (char)tt_ascii_tolower((unsigned char)c); return r; };
+    for (const auto &[fold, name] : names) {
+        if (name.size() <= 12 && name.find('~') != name.npos) taken.insert(lower(name.c_str()));
+        cand c;
+        c.fold = &fold; c.name = &name;
+        if (dos_short_parts(name.c_str(), c.b6, c.e3)) cands.push_back(c);
     }
-    if (cands.empty()) return false;
-    std::sort(cands.begin(), cands.end(), [](const auto *a, const auto *b) {
-        return a->first != b->first ? a->first < b->first : a->second < b->second;
-    });
-    std::unordered_map<std::string, unsigned> seq;
-    for (const auto *kv : cands) {
-        char b6[7], e3[4];
-        dos_short_parts(kv->second.c_str(), b6, e3);
-        unsigned &idx = seq[b6];
+    std::sort(cands.begin(), cands.end(), [](const cand &a, const cand &b) { return *a.fold != *b.fold ? *a.fold < *b.fold : *a.name < *b.name; });
+    auto r = std::make_shared<CiShortNames>();
+    std::unordered_map<std::string, unsigned> last;
+    for (const cand &c : cands) {
+        unsigned &idx = last[std::string(c.b6) + '.' + c.e3];
         char sh[16];
-        do {
-            idx++;
-            format_dos_short(b6, e3, idx, sh);
-        } while (std::any_of(entries.begin(), entries.end(), [&](const auto &e) {
-            return strcasecmp(e.second.c_str(), sh) == 0;
-        }));
-        if (strcmp(sh, want) == 0) {
-            size_t rl = kv->second.size();
-            if (rl > NAME_MAX) rl = NAME_MAX;
-            memcpy(out_comp, kv->second.data(), rl);
-            out_comp[rl] = '\0';
-            return true;
-        }
+        do format_dos_short(c.b6, c.e3, ++idx, sh); while (!taken.insert(lower(sh)).second);
+        r->to_long.emplace(lower(sh), *c.name);
+        r->to_short.emplace(*c.fold, sh);
     }
-    return false;
+    return r;
 }
 static bool fold_ascii_fast(const char *s, size_t n, char *buf)
 {
@@ -223,8 +223,29 @@ static bool fold_ascii_fast(const char *s, size_t n, char *buf)
     buf[n] = '\0';
     return true;
 }
+static std::string ci_fold(const char *n, size_t l)
+{
+    char b[NAME_MAX + 1];
+    return l <= NAME_MAX && fold_ascii_fast(n, l, b) ? std::string(b, l) : tt_name_fold(n, l);
+}
+/* c.mu held for writing */
+static void ci_drop(CiDirCache &c, std::list<CiDirEntry>::iterator e)
+{
+    c.total_entries -= e->names.size();
+    c.map.erase(e->key);
+    c.lru.erase(e);
+    c.cached_dirs.store(c.map.size(), std::memory_order_release);
+}
+/* the list says what is in the folder now (dst: its stat) */
+static bool ci_current(const CiDirEntry &e, const struct stat &dst)
+{
+    return e.mtim.tv_sec == dst.st_mtim.tv_sec && e.mtim.tv_nsec == dst.st_mtim.tv_nsec &&
+           e.ctim.tv_sec == dst.st_ctim.tv_sec && e.ctim.tv_nsec == dst.st_ctim.tv_nsec &&
+           e.nlink == dst.st_nlink && e.size == dst.st_size;
+}
+/* shorts_out: all short names of the folder instead of the name comp */
 bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_comp[NAME_MAX + 1],
-                   const struct stat *pre_st, bool *settled_miss_out = nullptr)
+                   const struct stat *pre_st, bool *settled_miss_out = nullptr, std::shared_ptr<const CiShortNames> *shorts_out = nullptr)
 {
     if (settled_miss_out) *settled_miss_out = false;
     struct stat dst;
@@ -241,80 +262,67 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
         low_heap = tt_name_fold(comp, cl);
         low = low_heap;
     }
-    bool try_short = looks_like_short_comp(comp, cl);
+    bool try_short = shorts_out || looks_like_short_comp(comp, cl);
     CiDirKey key{ dst.st_dev, dst.st_ino };
     CiDirCache &c = ci_cache();
-    bool cache_short_hit = false;
-    bool stale_entry = false;
-    bool verify_pos = false;
-    std::vector<std::pair<std::string, std::string>> cached_entries;
+    enum { READ, HIT, CHECK, MISS } r = READ;
+    auto found = [&](const std::string &name) {
+        size_t rl = std::min<size_t>(name.size(), NAME_MAX);
+        memcpy(out_comp, name.data(), rl);
+        out_comp[rl] = '\0';
+    };
+    auto find_short = [&](const std::shared_ptr<const CiShortNames> &all) {
+        if (shorts_out) { *shorts_out = all; return true; }
+        auto it = all->to_long.find(low);
+        if (it != all->to_long.end()) found(it->second);
+        return it != all->to_long.end();
+    };
+    auto look = [&](CiDirEntry &e, bool excl) {
+        if (!__atomic_load_n(&e.referenced, __ATOMIC_RELAXED)) __atomic_store_n(&e.referenced, 1, __ATOMIC_RELAXED);
+        auto ni = shorts_out ? e.names.end() : e.names.find(low);
+        if (ni != e.names.end()) { found(ni->second); return e.settled ? HIT : CHECK; }
+        if (!e.settled) return READ;
+        if (!try_short) return MISS;
+        if (!e.shorts) {
+            if (!excl) return READ;
+            e.shorts = ci_short_names(e.names);
+        }
+        return find_short(e.shorts) ? HIT : MISS;
+    };
+    bool known = false;
     {
         tt::ScopedRdLock l(c.mu);
         auto it = c.map.find(key);
-        if (it != c.map.end()) {
-            CiDirEntry &e = *it->second;
-            if (e.mtim.tv_sec == dst.st_mtim.tv_sec && e.mtim.tv_nsec == dst.st_mtim.tv_nsec &&
-                e.ctim.tv_sec == dst.st_ctim.tv_sec && e.ctim.tv_nsec == dst.st_ctim.tv_nsec &&
-                e.nlink == dst.st_nlink && e.size == dst.st_size) {
-                if (!__atomic_load_n(&e.referenced, __ATOMIC_RELAXED))
-                    __atomic_store_n(&e.referenced, 1, __ATOMIC_RELAXED);
-                auto ni = e.names.find(low);
-                if (ni != e.names.end()) {
-                    size_t rl = ni->second.size();
-                    if (rl > NAME_MAX) rl = NAME_MAX;
-                    memcpy(out_comp, ni->second.data(), rl);
-                    out_comp[rl] = '\0';
-                    if (e.settled) return true;
-                    verify_pos = true;
-                } else if (e.settled) {
-                    if (!try_short) {
-                        if (settled_miss_out) *settled_miss_out = true;
-                        return false;
-                    }
-                    cached_entries.assign(e.names.begin(), e.names.end());
-                    cache_short_hit = true;
-                } else {
-                    stale_entry = true;
-                }
-            } else {
-                stale_entry = true;
-            }
-        }
+        known = it != c.map.end();
+        if (known && ci_current(*it->second, dst)) r = look(*it->second, false);
     }
-    if (verify_pos) {
+    if (r == CHECK) {
         std::string full(dir_path);
         if (!full.empty() && full.back() != '/') full.push_back('/');
         full += out_comp;
         struct stat cst;
         if (lstat(full.c_str(), &cst) == 0) return true;
-        stale_entry = true;
+        r = READ;
     }
-    if (stale_entry) {
+    if (known && r == READ) {
         tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(key);
         if (it != c.map.end()) {
-            const CiDirEntry &e = *it->second;
-            if (!e.settled ||
-                e.mtim.tv_sec != dst.st_mtim.tv_sec || e.mtim.tv_nsec != dst.st_mtim.tv_nsec ||
-                e.ctim.tv_sec != dst.st_ctim.tv_sec || e.ctim.tv_nsec != dst.st_ctim.tv_nsec ||
-                e.nlink != dst.st_nlink || e.size != dst.st_size) {
-                c.total_entries -= e.names.size();
-                c.lru.erase(it->second);
-                c.map.erase(it);
-                c.cached_dirs.store(c.map.size(), std::memory_order_release);
-            }
+            CiDirEntry &e = *it->second;
+            if (e.settled && ci_current(e, dst)) r = look(e, true);
+            else ci_drop(c, it->second);
         }
     }
-    if (cache_short_hit) {
-        if (match_short_from_list(cached_entries, comp, cl, out_comp)) return true;
-        if (settled_miss_out) *settled_miss_out = true;
-        return false;
+    if (r != READ) {
+        if (settled_miss_out) *settled_miss_out = r == MISS;
+        return r == HIT;
     }
 
     DIR *d = opendir(dir_path);
     if (!d) return false;
     struct stat fdst;
     bool have_fstat = (fstat(dirfd(d), &fdst) == 0 && S_ISDIR(fdst.st_mode));
+    rewinddir(d);   /* btrfs fixes the end of a folder at opendir: a file made between that and the stat was missing in a list that looked current */
     /* Read CLOCK_REALTIME_COARSE AFTER fstat(dirfd): on whole-ms / 10ms FSes (exFAT, ms-rounded FUSE/SMB,
      * coarse jiffy ticks) require a >= 50ms margin; on sub-ms nanosecond timestamps (including Linux 6.13+
      * multi-grain fine clock where fstat sets I_CTIME_QUERIED), settle once earlier or within 10ms ahead.
@@ -347,80 +355,38 @@ bool ci_lookup_dir(const char *dir_path, const char *comp, size_t cl, char out_c
     bool cacheable = have_fstat;
 
     bool matched = false;
-    std::unordered_map<std::string, std::string, CiNameHash, CiNameEq> names;
-    std::vector<std::pair<std::string, std::string>> short_entries;
-    struct dirent *de;
-    if (!cacheable) {
-        while ((de = readdir(d))) {
-            const char *dn = de->d_name;
-            size_t dl = strlen(dn);
-            if (tt_name_eq(dn, dl, comp, cl)) {
-                snprintf(out_comp, NAME_MAX + 1, "%s", dn);
-                matched = true;
-                break;
-            }
-            if (try_short && !(dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))))
-                short_entries.emplace_back(tt_name_fold(dn, dl), std::string(dn, dl));
-        }
-        closedir(d);
-        if (!matched && try_short && !short_entries.empty())
-            matched = match_short_from_list(short_entries, comp, cl, out_comp);
-        return matched;
-    }
-
-    char dn_fold[NAME_MAX + 1];
-    while ((de = readdir(d))) {
+    CiNames names;
+    std::shared_ptr<const CiShortNames> shorts;
+    while (struct dirent *de = readdir(d)) {
         const char *dn = de->d_name;
         if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
-        size_t dl = strlen(dn);
-        std::string folded;
-        if (dl <= NAME_MAX && fold_ascii_fast(dn, dl, dn_fold)) folded.assign(dn_fold, dl);
-        else folded = tt_name_fold(dn, dl);
-        if (!matched && std::string_view(folded) == low) {
-            size_t rl = dl <= NAME_MAX ? dl : NAME_MAX;
-            memcpy(out_comp, dn, rl);
-            out_comp[rl] = '\0';
-            matched = true;
-        }
-        if (try_short && !matched) short_entries.emplace_back(folded, std::string(dn, dl));
-        if (cacheable) {
-            if (names.size() >= CiDirCache::MAX_DIR_ENTRIES) {
-                names.clear();
-                cacheable = false;
-                if (matched) break;
-            } else {
-                names.emplace(std::move(folded), std::string(dn, dl));
-            }
-        } else if (matched) {
-            break;
-        }
+        std::string name(dn), folded = ci_fold(dn, name.size());
+        if (!matched && !shorts_out && std::string_view(folded) == low) { found(name); matched = true; }
+        if (names.size() >= CiDirCache::MAX_DIR_ENTRIES) cacheable = false;
+        if (cacheable || (try_short && !matched)) names.emplace(std::move(folded), std::move(name));
+        else if (matched) break;
     }
     closedir(d);
-    if (!matched && try_short && !short_entries.empty())
-        matched = match_short_from_list(short_entries, comp, cl, out_comp);
+    if (!matched && try_short) {
+        shorts = ci_short_names(names);
+        matched = find_short(shorts);
+    }
 
     if (cacheable) {
         CiDirKey fkey{ fdst.st_dev, fdst.st_ino };
         size_t add = names.size();
         tt::ScopedWrLock l(c.mu);
         auto it = c.map.find(fkey);
-        if (it != c.map.end()) {
-            c.total_entries -= it->second->names.size();
-            c.lru.erase(it->second);
-            c.map.erase(it);
-        }
+        if (it != c.map.end()) ci_drop(c, it->second);
         while (!c.lru.empty() && (c.lru.size() >= CiDirCache::MAX_DIRS || c.total_entries + add > CiDirCache::MAX_TOTAL_ENTRIES)) {
             size_t tries = c.lru.size();
             while (tries-- > 0 && __atomic_load_n(&c.lru.back().referenced, __ATOMIC_RELAXED)) {
                 __atomic_store_n(&c.lru.back().referenced, 0, __ATOMIC_RELAXED);
                 c.lru.splice(c.lru.begin(), c.lru, std::prev(c.lru.end()));
             }
-            auto &back = c.lru.back();
-            c.total_entries -= back.names.size();
-            c.map.erase(back.key);
-            c.lru.pop_back();
+            ci_drop(c, std::prev(c.lru.end()));
         }
-        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled });
+        c.lru.push_front({ fkey, fdst.st_mtim, fdst.st_ctim, fdst.st_nlink, fdst.st_size, std::move(names), 0, settled, std::move(shorts) });
         c.map[fkey] = c.lru.begin();
         c.total_entries += add;
         c.cached_dirs.store(c.map.size(), std::memory_order_release);
@@ -449,12 +415,7 @@ void tt_ci_cache_invalidate_dir(const char *unix_path)
     CiDirKey key{ st.st_dev, st.st_ino };
     tt::ScopedWrLock l(c.mu);
     auto it = c.map.find(key);
-    if (it != c.map.end()) {
-        c.total_entries -= it->second->names.size();
-        c.lru.erase(it->second);
-        c.map.erase(it);
-        c.cached_dirs.store(c.map.size(), std::memory_order_release);
-    }
+    if (it != c.map.end()) ci_drop(c, it->second);
 }
 
 /* Pure-string 8.3 short-name (~1, zero syscalls) for FindFirstFile fast-path matching. */
@@ -472,37 +433,11 @@ bool tt_dir_short_name(const char *dir_path, const char *name, char out[16])
     char b6[7], e3[4];
     if (!dos_short_parts(name, b6, e3)) return false;
     if (!dir_path || !*dir_path) { format_dos_short(b6, e3, 1, out); return true; }
-    std::vector<std::pair<std::string, std::string>> same;
-    std::vector<std::string> all_names;
-    if (DIR *d = opendir(dir_path)) {
-        while (struct dirent *de = readdir(d)) {
-            const char *dn = de->d_name;
-            if (dn[0] == '.' && (dn[1] == '\0' || (dn[1] == '.' && dn[2] == '\0'))) continue;
-            all_names.emplace_back(dn);
-            char cb[7], ce[4];
-            if (dos_short_parts(dn, cb, ce) && !strcmp(cb, b6) && !strcmp(ce, e3))
-                same.emplace_back(tt_name_fold(dn, strlen(dn)), std::string(dn));
-        }
-        closedir(d);
-    }
-    if (same.empty()) { format_dos_short(b6, e3, 1, out); return true; }
-    std::sort(same.begin(), same.end(), [](const auto &a, const auto &b) {
-        return a.first != b.first ? a.first < b.first : a.second < b.second;
-    });
-    size_t nlen = strlen(name);
-    unsigned idx = 0;
-    for (const auto &e : same) {
-        char sh[16];
-        do {
-            idx++;
-            format_dos_short(b6, e3, idx, sh);
-        } while (std::any_of(all_names.begin(), all_names.end(), [&](const std::string &a) {
-            return strcasecmp(a.c_str(), sh) == 0;
-        }));
-        if (tt_name_eq(e.second.c_str(), e.second.size(), name, nlen)) {
-            memcpy(out, sh, strlen(sh) + 1);
-            return true;
-        }
+    std::shared_ptr<const CiShortNames> all;
+    ci_lookup_dir(dir_path, "", 0, nullptr, nullptr, nullptr, &all);
+    if (all) {
+        auto it = all->to_short.find(tt_name_fold(name, strlen(name)));
+        if (it != all->to_short.end()) { strcpy(out, it->second.c_str()); return true; }
     }
     format_dos_short(b6, e3, 1, out);
     return true;
@@ -800,6 +735,29 @@ void tt_cwd_set(const char *win, const char *host)
     }
     free(ow); free(oh);
 }
+/* Folders whose name ends in a dot or a space by their short name: every path built from "Z:\\R.E.M." names "Z:\\R.E.M" (bug: a
+ * program started in such a folder read and wrote there, or got error 3). win: malloc'd, what host is to Windows.
+ * shortcut: a parent folder that may not be listed has no short names, there the name stays as it is. */
+static char *cwd_short_parts(char *win, const char *host)
+{
+    size_t wl = win ? strlen(win) : 0, hl = strlen(host);
+    std::string out;
+    for (size_t s = 3, e; s < wl; s = e + 1) {
+        const char *n = strchr(win + s, '\\');
+        e = n ? (size_t)(n - win) : wl;
+        if (e == s || (win[e - 1] != '.' && win[e - 1] != ' ')) continue;
+        const size_t back = wl - s, cl = e - s;   /* the end of both paths is the same */
+        char sh[16], found[NAME_MAX + 1];
+        if (back >= hl || host[hl - back - 1] != '/' || memcmp(host + hl - back, win + s, cl)) continue;
+        const std::string dir(host, hl - back), name(win + s, cl);
+        if (!tt_dir_short_name(dir.c_str(), name.c_str(), sh) || !tt_resolve_comp_in_dir(dir.c_str(), sh, strlen(sh), found) || name != found) continue;
+        if (out.empty()) out = win;
+        out.replace(out.size() - back, cl, sh);
+    }
+    if (out.empty()) return win;
+    free(win);
+    return strdup(out.c_str());
+}
 static char *cwd_get_host(void)
 {
     char cwd[PATH_MAX];
@@ -809,7 +767,7 @@ static char *cwd_get_host(void)
         tt::ScopedRdLock l(cwd_lock);
         if (cwd_host && !strcmp(cwd, cwd_host)) r = strdup(cwd_win);
     }
-    char *w = r ? r : tt_unix_to_win(cwd);
+    char *w = cwd_short_parts(r ? r : tt_unix_to_win(cwd), cwd);
     if (w && tt_no_z_drive() && (w[0] == 'Z' || w[0] == 'z') && w[1] == ':') {
         free(w);
         return strdup("C:\\");
@@ -1615,8 +1573,9 @@ static bool fd_wine_marked_at(int dfd, const char *n)
  * flag; kernel ntfs3: RENAME_NOREPLACE only) still merge (review 220 R-M1). Test hook (TITANIA_TEST_HOOKS=1):
  * TITANIA_TEST_RENAME_FAULTS, a list of norename2 (renameat2 with flags: EINVAL), noexchange (RENAME_EXCHANGE:
  * EINVAL), noxattr (tt_set_mark: ENOSPC), exdev (the twin's move out of drive_c: EXDEV), noout (every move of the twin
- * itself: EACCES, a merge that cannot finish). */
-enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16 };
+ * itself: EACCES, a merge that cannot finish), nocopy (tt_set_mark works, but main_to_stream's new file takes no other
+ * attribute: EACCES), pfrkill (the start is killed right after the second pending rename; with fewer, when their list is deleted). */
+enum { RF_NORENAME2 = 1, RF_NOEXCHANGE = 2, RF_NOXATTR = 4, RF_EXDEV = 8, RF_NOOUT = 16, RF_NOCOPY = 32, RF_PFRKILL = 64 };
 static unsigned rename_faults(void)
 {
     static int f = -1;
@@ -1629,6 +1588,8 @@ static unsigned rename_faults(void)
             if (strstr(e, "noxattr")) f |= RF_NOXATTR;
             if (strstr(e, "exdev")) f |= RF_EXDEV;
             if (strstr(e, "noout")) f |= RF_NOOUT;
+            if (strstr(e, "nocopy")) f |= RF_NOCOPY;
+            if (strstr(e, "pfrkill")) f |= RF_PFRKILL;
         }
     }
     return (unsigned)f;
@@ -1643,7 +1604,11 @@ static int rename2(int fd, const char *n, int fd2, const char *n2, unsigned flag
 int tt_set_mark(int fd, const char *name)
 {
     if (rename_faults() & RF_NOXATTR) { errno = ENOSPC; return -1; }
-    return fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
+    const bool nocopy = rename_faults() & RF_NOCOPY;
+    if (nocopy) fchmod(fd, 0600);
+    const int r = fsetxattr(fd, name, "1", 1, 0) && errno != ENOTSUP ? -1 : 0;
+    if (nocopy && !strcmp(name, "user.titania.left")) fchmod(fd, 0400);
+    return r;
 }
 /* moves fd/n to fd2/n2 unless n2 exists (EEXIST then; both stay). renameat2(RENAME_NOREPLACE); without it a plain rename
  * after n2 was found absent (as place_new). shortcut: what another makes there between the two calls is replaced. The atomic
@@ -3197,89 +3162,118 @@ static bool pfr_copy_replace(const char *usrc, const char *udst, mode_t mode, bo
     return true;
 }
 
+static void pfr_execute(const std::pair<std::u16string, std::u16string> &pr)
+{
+    char *usrc = pfr_nt_path_to_unix(pr.first);
+    if (!usrc) return;
+    struct stat ss, ds;
+    if (lstat(usrc, &ss) != 0) { free(usrc); return; }
+    if (pr.second.empty()) {
+        int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
+        if (r == 0) {
+            tt_ci_cache_invalidate_dir(usrc);
+            tt_shortcuts_changed_unix(usrc);
+        }
+        free(usrc);
+        return;
+    }
+    std::u16string dst_str = pr.second;
+    bool replace = (!dst_str.empty() && dst_str[0] == u'!');
+    if (replace) dst_str.erase(0, 1);
+    std::string name;
+    char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
+    if (!udst) { free(usrc); return; }
+    /* (as tt_share_rename) */
+    const bool old_streams = replace && !lstat(udst, &ds) && S_ISREG(ds.st_mode) && ds.st_nlink == 1 &&
+                             !(ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) && tt_has_streams(udst);
+    /* (no share checks: at a restart nobody has the files open) */
+    bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
+    if (moved) {
+        if (old_streams) tt_streams_unlink(udst);   /* (bug: the new file had them) */
+        if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
+        tt_ci_cache_invalidate_dir(usrc);
+        tt_ci_cache_invalidate_dir(udst);
+        tt_shortcuts_changed_unix(usrc);
+        tt_shortcuts_changed_unix(udst);
+    }
+    free(udst);
+    free(usrc);
+}
+
 static void pfr_execute_all_locked(void)
 {
     tt_reg_system reg_sys_;
     typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *delv_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     auto reg_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
     auto reg_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto reg_setv = (setv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto reg_delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     auto reg_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!reg_open || !reg_query || !reg_delv || !reg_close) return;
+    if (!reg_open || !reg_query || !reg_setv || !reg_delv || !reg_close) return;
 
     DWORD saved_gle = tt_get_last_error();
     static const char16_t sm_key[] = u"SYSTEM\\CurrentControlSet\\Control\\Session Manager";
     static const char16_t val_names[2][32] = { u"PendingFileRenameOperations", u"PendingFileRenameOperations2" };
+    /* How far a list is done: the number of its first entries and their checksum (another list does not match). A start that is
+     * killed goes on from there. An entry that was done but not counted is done twice, which changes nothing; a whole list is not
+     * (a -> b, c -> a: the new a would go to b). */
+    static const char16_t done_name[] = u"TitaniaPendingRenamesDone";
 
-    /* Snapshot and clear both values atomically under pfr_reg_mu + pfr-reg.lock so concurrent
-     * writers (e.g. an internal service host) cannot have newly queued entries wiped. */
-    std::vector<std::pair<std::u16string, std::u16string>> all_pairs;
-    {
-        tt::ScopedLock sl(pfr_reg_mu);
-        tt::ScopedFlockFd fl;
-        const char *rdir = tt_prefix_run_dir();
-        if (rdir && *rdir) {
-            char lp[PATH_MAX];
-            if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
-                int lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-                if (lfd >= 0) { fl.reset(lfd); fl.lock(LOCK_EX); }
-            }
-        }
-        HANDLE hk = nullptr;
-        if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
-                     0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) == 0 && hk) {
-            for (int vi = 0; vi < 2; vi++) {
-                DWORD type = 0, cb = 0;
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb) != 0 ||
-                    type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR) || cb > (16u << 20))
-                    continue;
-                std::vector<BYTE> raw(cb + sizeof(WCHAR), 0);
-                DWORD got = cb;
-                if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7)
-                    continue;   /* not read: it stays for the next start */
-                auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
-                all_pairs.insert(all_pairs.end(), std::make_move_iterator(pairs.begin()),
-                                 std::make_move_iterator(pairs.end()));
-                reg_delv(hk, (const WCHAR *)val_names[vi]);
-            }
-            reg_close(hk);
+    /* Held until the values are gone, so that nothing a concurrent writer (e.g. an internal service host) queues is
+     * deleted with them (bug: they were deleted first, a start killed during the renames lost the rest) */
+    tt::ScopedLock sl(pfr_reg_mu);
+    tt::ScopedFlockFd fl;
+    const char *rdir = tt_prefix_run_dir();
+    if (rdir && *rdir) {
+        char lp[PATH_MAX];
+        if ((size_t)snprintf(lp, sizeof lp, "%s/pfr-reg.lock", rdir) < sizeof lp) {
+            int lfd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+            if (lfd >= 0) { fl.reset(lfd); fl.lock(LOCK_EX); }
         }
     }
-
-    for (const auto &pr : all_pairs) {
-        char *usrc = pfr_nt_path_to_unix(pr.first);
-        if (!usrc) continue;
-        struct stat ss;
-        if (lstat(usrc, &ss) != 0) { free(usrc); continue; }
-        if (pr.second.empty()) {
-            int r = S_ISDIR(ss.st_mode) ? rmdir(usrc) : unlink(usrc);
-            if (r == 0) {
-                tt_ci_cache_invalidate_dir(usrc);
-                tt_shortcuts_changed_unix(usrc);
+    HANDLE hk = nullptr;
+    if (reg_open((HANDLE)(LONG_PTR)(LONG)0x80000002 /* HKLM */, (const WCHAR *)sm_key, 0,
+                 0x20019 /* KEY_READ */ | 0x20006 /* KEY_WRITE */ | 0x0100 /* KEY_WOW64_64KEY */, &hk) == 0 && hk) {
+        bool unread = false;
+        for (int vi = 0; vi < 2; vi++) {
+            DWORD type = 0, cb = 0;
+            const LONG e = reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, nullptr, &cb);
+            if (e || type != 7 /* REG_MULTI_SZ */ || cb < sizeof(WCHAR)) {
+                if (e && e != ERROR_FILE_NOT_FOUND) unread = true;
+                continue;
             }
-            free(usrc);
-            continue;
+            std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);
+            DWORD got = cb;
+            if (reg_query(hk, (const WCHAR *)val_names[vi], nullptr, &type, raw.data(), &got) != 0 || type != 7) {
+                unread = true;   /* it stays for the next start */
+                continue;
+            }
+            const auto pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));
+            struct { uint32_t n, crc; } done = {}, now = {};
+            got = sizeof done;
+            if (reg_query(hk, (const WCHAR *)done_name, nullptr, &type, (BYTE *)&done, &got) != 0 || got != sizeof done) done.n = 0;
+            auto count = [&](const std::pair<std::u16string, std::u16string> &pr) {
+                for (const std::u16string *t : { &pr.first, &pr.second }) now.crc = tt_crc32_update(now.crc, t->c_str(), (t->size() + 1) * sizeof(char16_t));
+                now.n++;
+            };
+            while (now.n < done.n && now.n < pairs.size()) count(pairs[now.n]);
+            if (now.n != done.n || now.crc != done.crc) now = {};
+            while (now.n < pairs.size()) {
+                pfr_execute(pairs[now.n]);
+                if (now.n == 1 && (rename_faults() & RF_PFRKILL)) kill(getpid(), SIGKILL);
+                count(pairs[now.n]);
+                reg_setv(hk, (const WCHAR *)done_name, 0, 3 /* REG_BINARY */, (const BYTE *)&now, sizeof now);
+            }
+            reg_delv(hk, (const WCHAR *)val_names[vi]);
+            if (rename_faults() & RF_PFRKILL) kill(getpid(), SIGKILL);
         }
-        std::u16string dst_str = pr.second;
-        bool replace = (!dst_str.empty() && dst_str[0] == u'!');
-        if (replace) dst_str.erase(0, 1);
-        std::string name;
-        char *udst = pfr_nt_path_to_unix(dst_str, &name, usrc);
-        if (!udst) { free(usrc); continue; }
-        /* (no share checks: at a restart nobody has the files open) */
-        bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
-        if (moved) {
-            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
-            tt_ci_cache_invalidate_dir(usrc);
-            tt_ci_cache_invalidate_dir(udst);
-            tt_shortcuts_changed_unix(usrc);
-            tt_shortcuts_changed_unix(udst);
-        }
-        free(udst);
-        free(usrc);
+        /* also without a list: a start that was killed right here left it (bug: the same list, queued again, counted as done) */
+        if (!unread) reg_delv(hk, (const WCHAR *)done_name);
+        reg_close(hk);
     }
     tt_set_last_error(saved_gle);
 }
@@ -3339,7 +3333,7 @@ bool tt_pfr_record_rename(const char *src_nt_u8, const char *dst_nt_u8)
     LONG q = reg_query(hk, (const WCHAR *)val_name, nullptr, &type, nullptr, &cb);
     bool readable = !q || q == ERROR_FILE_NOT_FOUND;
     if (!q && type == 7 /* REG_MULTI_SZ */ && cb >= sizeof(WCHAR)) {
-        std::vector<BYTE> raw(std::min(cb, 16u << 20) + sizeof(WCHAR), 0);
+        std::vector<BYTE> raw((size_t)cb + sizeof(WCHAR), 0);   /* (bug: with more than 16 MB every later call failed) */
         DWORD got = (DWORD)(raw.size() - sizeof(WCHAR));
         readable = !reg_query(hk, (const WCHAR *)val_name, nullptr, &type, raw.data(), &got) && type == 7;
         if (readable) pairs = pfr_parse_pairs((const WCHAR *)raw.data(), got / sizeof(WCHAR));

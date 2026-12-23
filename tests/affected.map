@@ -10059,3 +10059,8 @@ src/util/flock_ns.h            ^test_disk_full_1440 lock
 tests/test_disk_full_1440.c    ^test_disk_full_1440\b
 tests/disk_full.sh             ^test_disk_full_1440\b
 tests/norename.c               ^test_disk_full_1440 excl
+src/process_env.cpp            ^test_short_names_1440\b
+src/rtl_env.cpp                ^test_short_names_1440\b
+tests/test_short_names_1440.c  ^test_short_names_1440\b
+tests/short_names.sh           ^test_short_names_1440\b
+tests/dir_reads.c              ^test_short_names_1440\b
