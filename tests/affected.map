@@ -111,6 +111,7 @@ src/vblank.cpp          ^dwm|^pace|^vkinfo|^vkclear|^d3d|^opengl|remote swapchai
 src/xembed.cpp          ^xwindow|embedded|remote swapchain
 src/xwindow.cpp         ^xwindow|embedded|remote swapchain|^clipboard across|^vk_rswap_timing_504\b
 src/user32_events.cpp   ^codepage (editchar|awmsg)
+src/user32.cpp          ^dpi
 src/user32_xlate.cpp    ^codepage (ansi|editchar|awmsg)|^window \(|^msgqueue|ANSI entry points|^combobox|^wndproc_image_575|^wave_1099_user32_ansi_subclass_text
 src/user32_xproc.cpp    ^xwindow|embedded|^winhier
 src/user32_pointer.cpp  ^user32|export_parity|syscall
@@ -634,7 +635,7 @@ src/crypto_capi_rsa.inc   ^wave_843\b
 src/crypto_cng_asym.inc   ^wave_843\b
 src/crypto_ncrypt.inc     ^wave_843\b
 src/crypto_ssl.inc        ^wave_843\b
-src/crypt_asn1.cpp        ^(wave_843|wave_954|wave_1061_wine_conf_crypt32)\b
+src/crypt_asn1.cpp        ^wave_843\b
 src/crypt_cert.cpp        ^wave_843\b
 src/crypt_msg.cpp         ^wave_843\b
 src/crypt_sip.cpp         ^wave_843\b
