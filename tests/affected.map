@@ -9184,3 +9184,10 @@ tests/own_prefix.h             ^test_data_loss_1440\b
 src/atl.cpp                    ^test_data_loss_1440 atl\b
 src/crypt32.cpp                ^test_data_loss_1440 cert\b
 src/crypt32_ext.cpp            ^test_data_loss_1440 cert\b
+src/shcore_ext.cpp             ^test_data_loss_1440 siblings\b
+src/mapi32.cpp                 ^test_data_loss_1440 siblings\b
+src/p4_satellites.cpp          ^test_data_loss_1440 siblings\b
+src/mfsource.cpp               ^test_data_loss_1440 siblings\b
+src/advpack.cpp                ^test_data_loss_1440 siblings\b
+src/p3_nobuiltin_c.cpp         ^test_data_loss_1440 siblings\b
+src/util/stream_copy.h         ^test_data_loss_1440 siblings\b

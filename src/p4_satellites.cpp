@@ -28,6 +28,7 @@
 #include "util/k32_alloc.h"
 #include "wmi_internal.h"
 #include "util/sized_read.h"
+#include "util/stream_copy.h"
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -313,6 +314,7 @@ struct VirtualStreamImpl final : IStream_sat {
         if (pcbR && !tt_mem_writable(pcbR, sizeof(ULONGLONG))) return E_POINTER;
         if (pcbW && !tt_mem_writable(pcbW, sizeof(ULONGLONG))) return E_POINTER;
         if (!sat_stream_vtable_ok(pstm, 4)) return E_POINTER;
+        if (pstm == this) return tt_copy_in_stream<IStream_sat>(this, this, cb, pcbR, pcbW);
         uint8_t tmp[4096];
         ULONGLONG tr = 0, tw = 0;
         while (tr < cb) {

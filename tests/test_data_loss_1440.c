@@ -2,6 +2,7 @@
  *   storage  a copy whose target lies around its source, on it or behind it in the same stream; a commit on a full disk
  *   atl      the ATL registrar: ForceRemove, NoRemove, Delete and unregistering with an empty name, CLSID, a backslash
  *   cert     deleting a certificate store whose name is empty or has a backslash
+ *   siblings the same two mistakes in other DLLs (the refusals are ours: Windows' answers are not recorded)
  * One part: its name as argument; none: all. Windows' answers: sweep195 and sweep196 (10.0.26100, x64 and x86 alike). */
 #define COBJMACROS
 #include "own_prefix.h"
@@ -396,9 +397,49 @@ static void cert(void)
     }
 }
 
+/* ================================================================== siblings of the three */
+static BOOL there(HKEY root, const WCHAR *path) { HKEY k; if (RegOpenKeyExW(root, path, 0, KEY_READ, &k)) return FALSE; RegCloseKey(k); return TRUE; }
+static BOOL make(HKEY root, const WCHAR *path) { HKEY k; if (RegCreateKeyExW(root, path, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL)) return FALSE; RegCloseKey(k); return TRUE; }
+#define FN(ret, name, dll, args) ret (WINAPI *name) args = (ret (WINAPI *) args)GetProcAddress(LoadLibraryA(dll), #name); CHECK(name != NULL, dll " " #name)
+static void siblings(void)
+{
+    static const GUID ras_iid = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda } };
+    static const WCHAR comp[] = L"Software\\Microsoft\\Active Setup\\Installed Components", comp1[] = L"Software\\Microsoft\\Active Setup\\Installed Components\\{q1440}";
+    WCHAR dir[MAX_PATH], file[MAX_PATH]; char a[MAX_PATH]; IStream *s = NULL; IUnknown *u = NULL; HKEY k; HRESULT h;
+    /* streams that copied onto themselves piece by piece */
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file); WideCharToMultiByte(CP_ACP, 0, file, -1, a, MAX_PATH, NULL, NULL);
+    FN(HRESULT, CreateRandomAccessStreamOnFile, "shcore.dll", (LPCWSTR, DWORD, REFIID, void **)); FN(HRESULT, CreateStreamOverRandomAccessStream, "shcore.dll", (IUnknown *, REFIID, void **));
+    HR(CreateRandomAccessStreamOnFile(file, 1 /* ReadWrite */, &ras_iid, (void **)&u), S_OK);
+    if (u) { HR(CreateStreamOverRandomAccessStream(u, &IID_IStream, (void **)&s), S_OK); IUnknown_Release(u); }
+    if (s) { same_stream(s, NULL, "stream over a random access stream"); IStream_Release(s); s = NULL; }
+    FN(HRESULT, OpenStreamOnFile, "mapi32.dll", (void *, void *, ULONG, const char *, const char *, IStream **));
+    HR(OpenStreamOnFile(NULL, NULL, STGM_READWRITE | 0x1000, a, NULL, &s), S_OK);
+    if (s) { same_stream(s, NULL, "MAPI file stream"); IStream_Release(s); s = NULL; }
+    DeleteFileW(file);
+    FN(HRESULT, MimeOleCreateVirtualStream, "inetcomm.dll", (IStream **));
+    HR(MimeOleCreateVirtualStream(&s), S_OK);
+    if (s) { same_stream(s, NULL, "MIME virtual stream"); IStream_Release(s); s = NULL; }
+    FN(HRESULT, MFCreateTempFile, "mfplat.dll", (int, int, int, IUnknown **)); FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IUnknown *, IStream **));
+    FN(HRESULT, MFStartup, "mfplat.dll", (ULONG, DWORD)); FN(HRESULT, MFShutdown, "mfplat.dll", (void));
+    HR(MFStartup(0x20070, 0), S_OK); u = NULL; HR(MFCreateTempFile(3 /* read and write */, 4 /* delete if there */, 0, &u), S_OK);
+    if (u) { HR(MFCreateStreamOnMFByteStream(u, &s), S_OK); IUnknown_Release(u); }
+    if (s) { same_stream(s, NULL, "stream on a media byte stream"); IStream_Release(s); }
+    MFShutdown();
+
+    /* names that stand for the key above */
+    FN(LONG, UserUnInstStubWrapperW, "advpack.dll", (HWND, HINSTANCE, const WCHAR *, INT));
+    CHECK(make(HKEY_LOCAL_MACHINE, comp) && make(HKEY_CURRENT_USER, comp1), "no component");
+    h = UserUnInstStubWrapperW(NULL, NULL, L"\\", 0); CHECK(FAILED(h) && there(HKEY_CURRENT_USER, comp1), "UserUnInstStubWrapper(\"\\\") = %08lx, or the user's components are gone", (unsigned long)h);
+    FN(LONG, recursiveDeleteKey, "npptools.dll", (HKEY, const char *));
+    CHECK(make(HKEY_CURRENT_USER, L"Software\\q1440n\\c") && !RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\q1440n", 0, KEY_ALL_ACCESS, &k), "no key");
+    CHECK(make(HKEY_CURRENT_USER, L"Software\\Classes\\q1440n"), "no class");
+    CHECK(recursiveDeleteKey(HKEY_CLASSES_ROOT, "\\") && recursiveDeleteKey(k, "\\") && recursiveDeleteKey(k, "") && there(HKEY_CLASSES_ROOT, L"q1440n") && there(k, L"c"), "recursiveDeleteKey(\"\\\") emptied the parent");
+    CHECK(!recursiveDeleteKey(k, "c") && !there(k, L"c"), "recursiveDeleteKey"); RegCloseKey(k);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert } };
+    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert }, { "siblings", siblings } };
     unsigned i;
     need_own_prefix();
     CoInitialize(NULL);

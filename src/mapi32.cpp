@@ -14,6 +14,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/random.h"
+#include "util/stream_copy.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -1847,6 +1848,9 @@ struct MapiMemoryStream final : IStream_ {
     }
     HRESULT WINAPI CopyTo(IStream_ *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override {
         if (!pstm) return E_POINTER;
+        if (pstm == this)
+            return tt_copy_in_stream<IStream_>(this, this, cb, tt_mem_writable(pcbRead, sizeof(ULONGLONG)) ? pcbRead : nullptr,
+                                               tt_mem_writable(pcbWritten, sizeof(ULONGLONG)) ? pcbWritten : nullptr);
         uint8_t buf[4096];
         ULONGLONG tot_r = 0, tot_w = 0;
         while (tot_r < cb) {

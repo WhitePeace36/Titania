@@ -18,6 +18,7 @@
 #include "util/guest_probe.h"
 #include "util/locked_copy.h"
 #include "util/sent_messages.h"
+#include "util/stream_copy.h"
 #include <deque>
 #include <new>
 #include <unordered_set>
@@ -948,6 +949,7 @@ public:
         if (!tt_probe_com_iface(dst, 5, true) || (read && !tt_mem_writable(read, sizeof *read))
             || (written && !tt_mem_writable(written, sizeof *written)))
             return STG_E_INVALIDPOINTER_;
+        if (dst == this) return tt_copy_in_stream<IStream_>(this, this, cb, read, written);
         if (read) *read = 0;
         if (written) *written = 0;
         AddRef();

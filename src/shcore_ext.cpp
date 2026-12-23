@@ -15,6 +15,7 @@
 #include "winrt.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <atomic>
@@ -1531,6 +1532,7 @@ struct StreamOverRas final : IStream_ {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(uint64_t))) return STG_E_INVALIDPOINTER_;
         if (!pstm || !tt_mem_readable(pstm, sizeof(void *))) return STG_E_INVALIDPOINTER_;
+        if (pstm == this) return tt_copy_in_stream<IStream_>(this, this, cb, pcbRead, pcbWritten);
         uint64_t total_rd = 0, total_wr = 0;
         BYTE tmp[16384];
         HRESULT hr = S_OK;
