@@ -15,6 +15,7 @@
 #define COBJMACROS
 #define INITGUID
 #define _WIN32_WINNT 0x0A00
+#include "own_prefix.h"
 #include <windows.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -486,6 +487,17 @@ static BOOL drop_link(HKEY root, const WCHAR *path)   /* the link itself; whethe
     CHECK(!RegOpenKeyExW(root, path, REG_OPTION_OPEN_LINK, KEY_ALL_ACCESS, &k)); CHECK(!((LONG (WINAPI *)(HKEY))GetProcAddress(GetModuleHandleW(L"ntdll"), "NtDeleteKey"))(k)); RegCloseKey(k);
     return TRUE;
 }
+static BOOL is_value(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *v, DWORD chars)
+{
+    WCHAR b[100]; DWORD n = sizeof b;
+    return !RegGetValueW(root, path, name, RRF_RT_ANY, NULL, b, &n) && n == chars * 2 && !memcmp(b, v, n);
+}
+static WCHAR *user_sid(void)   /* LocalFree */
+{
+    BYTE user[200]; DWORD n = sizeof user; WCHAR *sid = NULL; HANDLE t; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t));
+    CHECK(GetTokenInformation(t, TokenUser, user, n, &n)); CloseHandle(t); CHECK(ConvertSidToStringSidW(((TOKEN_USER *)user)->User.Sid, &sid));
+    return sid;
+}
 /* the ways to delete a key; the answer */
 enum { REG, REG_VA, REG_M0, TREE, TREE_HANDLE, SHELL, KEY_, VALUE_M0, REG_TWICE, TREE_TWICE };
 static DWORD delete_by(int how, HKEY root, const char *root_name, const WCHAR *path)
@@ -596,6 +608,14 @@ static void callers(void)
         { "reg import", by_reg_import, L"w1440cls" }, { "scrobj, program id", by_scrobj, L"w1440cls" }, { "scrobj, class", by_scrobj, L"CLSID\\" CLS_ID_W }, { "IRegistrar", by_atl, L"w1440cls" },
         { "ICatRegister", by_comcat, L"Component Categories\\" CLS_ID_W }, { "DMOUnregister", by_dmo, L"DirectShow\\MediaObjects\\FFFF1441-0000-0000-0000-000000000000" }, { "NdrDllUnregisterProxy", by_proxy, L"CLSID\\" CLS_ID_W }, { "npptools", by_npptools, L"w1440cls" } };
     RegCloseKey(make(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\Categories"));
+    /* a script without a name does not empty the root it stands in */
+    {
+        static const GUID ID = { 0x44EC053A, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } }, IID = { 0x44EC053B, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } };
+        IUnknown *r = NULL; put_text(CU, BASE L"\\noname", L"v", L"whole"); CHECK(CoCreateInstance(&ID, NULL, CLSCTX_INPROC_SERVER, &IID, (void **)&r) == S_OK);
+        for (int i = 9; r && i < 11; i++) (*(HRESULT (WINAPI ***)(void *, LPCOLESTR))r)[i](r, L"HKCU { ForceRemove '' }");   /* StringRegister, StringUnregister */
+        if (r) IUnknown_Release(r);
+        CHECK(is_value(CU, BASE L"\\noname", L"v", L"whole", 6)); RegDeleteTreeW(CU, BASE L"\\noname");
+    }
     for (int i = 0; i < 2 * (int)(sizeof by / sizeof *by); i++) {
         const int in = i % 2 ? 2 : 3; WCHAR path[200]; char user[600] = "", machine[600] = "";
         swprintf(path, 200, L"Software\\Classes\\%ls", by[i / 2].key);
@@ -623,8 +643,7 @@ static void link_in_a_part(void)
 {
 #define OTHER L"Software\\Classes\\w1440other"
     static const int by[] = { TREE, TREE_HANDLE, REG, SHELL };
-    HKEY k; BYTE user[200]; DWORD n = sizeof user; WCHAR *sid = NULL, to[300]; char is[600];
-    HANDLE t; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)); CHECK(GetTokenInformation(t, TokenUser, user, n, &n)); CloseHandle(t); CHECK(ConvertSidToStringSidW(((TOKEN_USER *)user)->User.Sid, &sid));
+    HKEY k; WCHAR *sid = user_sid(), to[300]; char is[600];
     for (int i = 0; i < 4; i++) {
         /* the machine's is a link: it stays one, with its target */
         put_class(CU, CLS); put_class(LM, OTHER); put_link(LM, CLS, L"\\Registry\\Machine\\" OTHER);
@@ -852,9 +871,10 @@ static void regexe(void)
     /* a key deleted between its opening and its listing has no values: no error */
     CHECK(end_ask(q[8], "(Yes/No)?", delete_va) == 0);
     /* a root's own rights are looked at when it is listed, not when it is opened */
+    static BYTE own[4096]; DWORD size = sizeof own; CHECK(!RegGetKeySecurity(HKEY_CLASSES_ROOT, DACL_SECURITY_INFORMATION, own, &size));
     CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, DENIED));
     CHECK(end(start(L"reg query HKCR")) == 1);
-    CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, ALLOWED));
+    CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, ALLOWED)); CHECK(!RegSetKeySecurity(HKEY_CLASSES_ROOT, DACL_SECURITY_INFORMATION, own));   /* what is made below inherits again */
     reg_rows();
     classes_rows(); callers(); link_in_a_part(); link_rows();
 }
@@ -870,6 +890,7 @@ static void sql(MSIHANDLE db, const char *q)
 }
 #define OLD "{11111440-0000-0000-0000-0000000000AA}"   /* the upgrade code */
 enum { ROLLBACK, CLASS_BACK, CLASS, SERVICE, APPEND, APPEND_OFTEN };   /* deletes HKCU\Software\W1440\msi and fails; deletes a class and fails; deletes it; deletes a service; adds to a list and a variable */
+static struct { int root; char key[200]; } gone = { 0, "w1440cls" };   /* what CLASS and CLASS_BACK delete */
 static void build_package(const char *file, int kind)
 {
     MSIHANDLE db, si;
@@ -893,7 +914,7 @@ static void build_package(const char *file, int kind)
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F', 'C')");
     sql(db, "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `Attributes`, `ActionProperty`) VALUES ('" OLD "', '0.0.0', 258, 'OLDONES')");
     if (kind == ROLLBACK) sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 1, 'Software\\W1440\\msi', '-', 'C')");
-    if (kind == CLASS || kind == CLASS_BACK) sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 0, 'w1440cls', '-', 'C')");
+    if (kind == CLASS || kind == CLASS_BACK) { char q[400]; snprintf(q, 400, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', %d, '%s', '-', 'C')", gone.root, gone.key); sql(db, q); }
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('Fail', 19, 'fails')");
     static const char *const seq[] = { "'CostInitialize', 800", "'FileCost', 900", "'CostFinalize', 1000", "'InstallValidate', 1400", "'InstallInitialize', 1500", "'RemoveRegistryValues', 2600", "'InstallExecute', 6400", "'InstallFinalize', 6600", "'Fail', 6500" };
     if (kind == SERVICE) {
@@ -921,11 +942,6 @@ static void build_package(const char *file, int kind)
 }
 /* what is there when the caller may write a key and not read it is not lost */
 #define UNREADABLE L"D:P(D;;0x1;;;WD)(A;;KA;;;WD)"
-static BOOL is_value(HKEY root, const WCHAR *path, const WCHAR *name, const WCHAR *v, DWORD chars)
-{
-    WCHAR b[100]; DWORD n = sizeof b;
-    return !RegGetValueW(root, path, name, RRF_RT_ANY, NULL, b, &n) && n == chars * 2 && !memcmp(b, v, n);
-}
 /* a value that the installer only adds to: short, then at once long, and still the old one with something added? */
 struct grow { const WCHAR *path, *name; DWORD type; volatile LONG stop, changes, lost; };
 static DWORD WINAPI grow(void *arg)
@@ -1004,6 +1020,21 @@ static void msi(void)
         CHECK(MsiInstallProductA(PKG, NULL) == (i ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE)); tree(CU, CLS, user); tree(LM, CLS, machine);
         if (strcmp(user, i ? "GONE" : U0) || strcmp(machine, i < 2 ? M0 : "GONE")) { printf("FAIL RemoveRegistry of a class, %d: HKCU=%s HKLM=%s\n", i, user, machine); fails++; }
         RegDeleteTreeW(CU, CLS); RegDeleteTreeW(LM, CLS);
+    }
+    /* what cannot be deleted is not emptied: the user's own hive; a hive loaded from a file is let go, the file stays whole (bug: emptied through a handle, then deleted) */
+    {
+        WCHAR *sid = user_sid(); const WCHAR *hive = L"C:\\windows\\temp\\w1440.dat"; BOOLEAN was;
+        BOOLEAN (WINAPI *priv)(ULONG, BOOLEAN, BOOLEAN, BOOLEAN *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "RtlAdjustPrivilege");
+        priv(17, TRUE, FALSE, &was); priv(18, TRUE, FALSE, &was); DeleteFileW(hive);
+        put_text(CU, BASE L"\\hive\\sub", L"v", L"whole"); k = make(CU, BASE L"\\hive"); CHECK(!RegSaveKeyW(k, hive, NULL)); RegCloseKey(k);
+        for (int i = 0; i < 3; i++) {
+            const HKEY root = i == 1 ? LM : HKEY_USERS;
+            gone.root = i == 1 ? 2 : 3; snprintf(gone.key, sizeof gone.key, "%ls", i ? L"W1440hive" : sid); build_package(PKG, CLASS);
+            if (i) { CHECK(!RegLoadKeyW(root, L"W1440hive", hive)); CHECK(is_value(root, L"W1440hive\\sub", L"v", L"whole", 6)); }
+            CHECK(MsiInstallProductA(PKG, NULL) == ERROR_SUCCESS); CHECK(is_value(CU, BASE L"\\hive\\sub", L"v", L"whole", 6));
+            if (i) { RegUnLoadKeyW(root, L"W1440hive"); CHECK(!RegLoadKeyW(root, L"W1440hive", hive)); CHECK(is_value(root, L"W1440hive\\sub", L"v", L"whole", 6)); CHECK(!RegUnLoadKeyW(root, L"W1440hive")); }
+        }
+        LocalFree(sid);
     }
     build_package(PKG, ROLLBACK);
 
@@ -1454,6 +1485,7 @@ static int env_check(void)
 
 int main(int argc, char **argv)
 {
+    need_own_prefix();
     static const struct { const char *name; void (*run)(void); } places[] = { { "zonemap", zonemap }, { "treeset", treeset }, { "regexe", regexe }, { "msi", msi }, { "crypt", crypt },
         { "media", media }, { "com", com }, { "wmi", wmi }, { "eventlog", eventlog }, { "rights", rights }, { "firewall", firewall }, { "packages", packages } };
     WCHAR self[MAX_PATH], line[MAX_PATH + 20]; STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;

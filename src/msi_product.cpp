@@ -96,8 +96,7 @@ bool reg_key_exists(HKEY_ root, const ustr &key, DWORD view)
     close_key(h);
     return true;
 }
-/* the key in that view (RegDeleteTree has none: a handle of the root has it), by name in one call: what refuses to go, the user's
- * own hive below HKEY_USERS, is not emptied (bug) */
+/* the key in that view, by name in one call: what refuses to go is not emptied */
 void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
 {
     SysWrite sys_;
@@ -110,10 +109,7 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
         if (!e) close_key(h);
         return reg_delete_tree(reg_root(tt_reg_gone(e) ? 2 : 1), cls, view);
     }
-    if (!rb_reg_tree(root, key, view)) return;
-    if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
-    api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));
-    close_key(h);
+    if (rb_reg_tree(root, key, view)) tt_reg_delete_tree(root, key.c_str(), view);
 }
 void reg_delete_value(HKEY_ root, const ustr &key, const ustr &name, DWORD view)
 {

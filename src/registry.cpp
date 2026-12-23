@@ -5326,7 +5326,14 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
-LONG tt_reg_delete_tree(HANDLE h, const char16_t *sub, DWORD sam) { TT_REG_CALL; return delete_key(h, sub, true, sam, nullptr, true); }
+LONG tt_reg_delete_tree(HANDLE h, const char16_t *sub, DWORD sam)
+{
+    const char16_t *name = sub;
+    while (name && *name == u'\\') name++;
+    if (!name || !*name) return ERROR_INVALID_PARAMETER;   /* RegDeleteTree would empty the key of h, which may be a root */
+    TT_REG_CALL;
+    return delete_key(h, sub, true, sam, nullptr, true);
+}
 LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {
 
