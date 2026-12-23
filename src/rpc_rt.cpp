@@ -422,7 +422,7 @@ struct Itf {
     void *epv;
     unsigned flags;
     void *callback;               /* RPC_IF_CALLBACK_FN */
-    unsigned max_size;            /* MaxRpcSize; 0 is taken as no limit (not recorded) */
+    unsigned max_size;            /* MaxRpcSize, documented: not for ncalrpc; 0 is taken as no limit (not recorded) */
     std::shared_ptr<int> calls;   /* in progress (srv_lock); RpcServerUnregisterIf waits for them after the entry is gone */
 };
 struct Endpoint { Protseq ps; std::string protseq, name, path; int fd; };
@@ -514,7 +514,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     /* documented: with this flag calls over ncacn_* are refused, except ncacn_np */
     else if ((itf->flags & 0x20 /* RPC_IF_ALLOW_LOCAL_ONLY */) && a->ps == PS_TCP) st = RPC_S_ACCESS_DENIED;
     else if ((itf->flags & 8 /* RPC_IF_ALLOW_SECURE_ONLY */) && a->ps != PS_LRPC && (h.flags & 0xFF) <= 1 /* RPC_C_AUTHN_LEVEL_NONE */) st = RPC_S_ACCESS_DENIED;
-    else if (itf->max_size && plen > itf->max_size) st = RPC_S_ACCESS_DENIED;
+    else if (itf->max_size && a->ps != PS_LRPC && plen > itf->max_size) st = RPC_S_ACCESS_DENIED;
     if (!st) {
         msg.Handle = &call.binding;
         msg.DataRepresentation = 0x10;
