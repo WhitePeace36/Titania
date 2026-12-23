@@ -9,7 +9,7 @@ cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/sxs-test.XXXXXX") || exit 1
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0

@@ -11,7 +11,7 @@ B=${1:-build32}; B64=${2:-build}
 R=$(cd "$B" && pwd)/titania
 command -v openssl >/dev/null || { echo "SKIP: no openssl command"; exit 0; }
 T=$(mktemp -d "$(cd "$B" && pwd)/redist-msxml-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 S=$T/srv; mkdir -p "$S"

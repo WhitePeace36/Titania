@@ -13,7 +13,7 @@ BT=$(cd "$B" && pwd)/tests
 R=$(cd "$B" && pwd)/titania
 T=$(mktemp -d "$(cd "$B" && pwd)/steambridge-test.XXXXXX") || exit 1
 SPID=
-trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; [ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$SPID" ] && kill $SPID 2>/dev/null; [ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0; n=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); printf '%s\n' "$out" | tail -6; tail -4 "$T/err"; fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0 TITANIA_BUNDLED=0 TITANIA_MSGBOX=auto

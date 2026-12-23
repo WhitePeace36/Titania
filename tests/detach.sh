@@ -16,7 +16,7 @@ cleanup() {   # a job still running from a failed check: only titania processes 
     for p in $(pgrep -f -- "--vcredist-job $T/" 2>/dev/null); do
         [ "$(cat /proc/$p/comm 2>/dev/null)" = titania ] && tr '\0' ' ' </proc/$p/cmdline | grep -q -- "--vcredist-job $T/" && kill "$p"
     done
-    [ -n "$KEEP" ] || rm -rf "$T"
+    [ -n "$KEEP" ] || rm_prefixes "$R" "$T"
 }
 trap cleanup EXIT
 fails=0

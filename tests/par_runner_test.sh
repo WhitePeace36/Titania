@@ -325,6 +325,16 @@ out=$(timeout -k 2 100 bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink u
     for f; do timeout -k 1 2 sh "$f" no >/dev/null 2>&1 </dev/null; for d in $dirs; do [ -d "$d/keep" ] || { echo "$f deleted $d"; mkdir -p "$d/keep"; }; done; done; echo END' sh "$dirs" "$@" 2>&1)
 ck "no script deletes a folder of / when its build directory is missing" '[ "$out" = END ]' || printf '%s\n' "$out" | head -8
 
+# rm_prefixes: a prefix's svchost writes to it for some seconds after the last program. It is ended first (bug: rm failed at the end of a
+# script and left the prefix, thousands of files, in build/)
+printf '%s\n' '#!/bin/sh' '[ "$1" = --kill-prefix ] && echo "ends ${2##*/}" >>"${0%/*}/ended" && kill "$(cat "$2/pid")"' >"$D/kill-rt"; chmod +x "$D/kill-rt"
+TITANIA_TEST_NO_SANDBOX=1 sh -c '. tests/in_sandbox.sh; mkdir -p "$1/a b/services" "$1/idle/services" "$1/shm"; : >"$1/idle/services/svchost.lock"
+    { while :; do mkdir -p "$1/a b/x" && : >"$1/a b/x/$((i=i+1))"; done; } 4>"$1/a b/services/svchost.lock" 2>/dev/null & echo $! >"$1/a b/pid"; flock -s "$1/a b/services/svchost.lock" sleep 5 &
+    sleep 0.3; rm_prefixes "$2" "$1" "$1/shm"; rc=$?; sleep 0.1; ls -A "$1" 2>/dev/null; kill $(jobs -p) 2>/dev/null; exit $rc' sh "$D/rmp" "$D/kill-rt" >"$D/rmp.out" 2>&1; rc=$?
+ck "rm_prefixes ends the session of each prefix in use, then deletes" '[ $rc = 0 ] && [ ! -s "$D/rmp.out" ] && [ "$(cat "$D/ended")" = "ends a b" ]' || cat "$D/rmp.out" "$D/ended"
+plain=$(grep -lE 'mktemp -d "(\$\(cd )?"?\$B' $asks | xargs grep -lE '(TITANIA_PREFIX|HOME)=' | xargs grep -L 'rm_prefixes "')
+ck "every script with prefixes in the build directory deletes them with rm_prefixes" '[ -z "$plain" ]' || printf '%s\n' "$plain"
+
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"
 mj() { env -u TITANIA_TEST_JOBS -u TEST_JOBS -u MAKEFLAGS -u MAKELEVEL -u MFLAGS "$@" --no-print-directory -f "$D/mk" _print; }

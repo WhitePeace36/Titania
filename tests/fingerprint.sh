@@ -15,7 +15,7 @@ B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 EXE=$(cd "$B/tests" && pwd)/fingerprint.exe
 T=$(mktemp -d "$(cd "$B" && pwd)/fingerprint-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 export TITANIA_VCREDIST=0 TITANIA_STRICT=1
@@ -30,7 +30,7 @@ TITANIA_PREFIX=$T/wipe "$R" "$EXE" wipe >"$T/wipe.txt" 2>&1 || { cat "$T/wipe.tx
 # persisted in the prefix)
 mkdir -p "$T/dvol" && ln -sfn "$T/dvol" "$TITANIA_PREFIX/dosdevices/d:"
 SHM=/dev/shm/titania-fp-$$; mkdir -p "$SHM" && ln -sfn "$SHM" "$TITANIA_PREFIX/dosdevices/e:"
-trap '[ -n "$KEEP" ] || rm -rf "$T" "$SHM"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T" "$SHM"' EXIT
 # the serial does not depend on which API asks first: an attributes-only handle on an unreadable file, in a fresh process
 # (bug, review 136 F2: GetFileInformationByHandle stored a random serial where GetVolumeInformation took the ioctl's)
 for d in d e; do
@@ -162,7 +162,7 @@ echo LVM-fakevgfakelv >"$F/sys/devices/virtual/block/dm-0/dm/uuid"; echo 0a1b2c3
 echo /var/lib/images/fake.img >"$s/loop0/loop/backing_file"; echo 1048576 >"$s/loop0/loop/offset"
 echo 'E:ID_FS_UUID=1234-ABCD' >"$F/run/udev/data/b8:33"
 SHM2=/dev/shm/titania-fp-vol-$$; mkdir -p "$SHM2" && ln -sfn "$SHM2" "$TITANIA_PREFIX/dosdevices/d:"
-trap '[ -n "$KEEP" ] || rm -rf "$T" "$SHM" "$SHM2"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T" "$SHM" "$SHM2"' EXIT
 vol() { TITANIA_FP_VOLDEV=$1 "$R" "$EXE" vol D >"$T/vol.txt" 2>&1 || { cat "$T/vol.txt"; fail "vol D ($1)"; }; sed -i 's/\r$//' "$T/vol.txt"; }
 vol 8:33   # a partition: its disk's serial and start; the serial from the file system UUID udev shows
 grep -qxF 'volkey=D:2011BAB0:part:SAS-0042:2048=1234ABCD' "$T/vol.txt" && grep -qxF 'serial=1234ABCD' "$T/vol.txt" || { cat "$T/vol.txt"; fail "partition key"; }

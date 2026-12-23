@@ -11,7 +11,7 @@ B=${1:-build}
 R=$(cd "$B" && pwd)/titania
 D=$(cd "$B" && pwd)/tests
 T=$(mktemp -d "$(cd "$B" && pwd)/prefixcase-test.XXXXXX") || exit 1   # scratch prefixes under the build directory
-trap '[ -n "$KEEP" ] || rm -rf "$T"' EXIT
+trap '[ -n "$KEEP" ] || rm_prefixes "$R" "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export TITANIA_VCREDIST=0 TITANIA_SHORTCUTS=0 TITANIA_PROTON=0
