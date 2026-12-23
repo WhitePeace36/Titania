@@ -1,7 +1,10 @@
 /* security_sd.cpp: SDDL, account lookup, security descriptors and ACLs (split from security.cpp) */
 #include "security_internal.h"
+#include "util/fd_io.h"
 #include "util/guid.h"
+#include "util/sd_tail.h"
 #include "util/sid.h"
+#include <openssl/sha.h>
 
 /* ------------------------------------------------------------------ SDDL */
 
@@ -693,8 +696,8 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
 /* ---- the security of files and kernel objects
  * Files keep the descriptor programs set (SetFileSecurity, SetNamedSecurityInfo, SetSecurityInfo,
  * SetKernelObjectSecurity) in the "user.wine.sd" extended attribute in Wine's layout (see
- * parse_wine_sd), so prefixes moved between Wine and Titania keep it. A file system that cannot
- * keep it (no user xattrs, too large, read-only) keeps nothing and the call still succeeds.
+ * parse_wine_sd), so prefixes moved between Wine and Titania keep it. A file system without
+ * user xattrs keeps nothing and the call still succeeds; every other failure is the call's (write_sd).
  * Parts never set read as the defaults: the user owns everything, the group is the user's
  * primary group, and a NULL DACL (no restriction; Titania does not enforce file ACLs). Reading or
  * writing the SACL needs SeSecurityPrivilege enabled, as on Windows. Other kernel objects report
@@ -1017,24 +1020,71 @@ eff_dacl tt_sec::profile_root(void)
     eff_dacl e; e.acl = make_acl(aces, n); e.ctrl = 0x1000;
     return e;
 }
+/* A file system keeps about 4 KB (ext4) or 16 KB (btrfs) in an attribute, none more than 64 KB. A longer descriptor is the file
+ * <prefix>/security/<its SHA-256>, never changed, and the attribute is LONG_SD and the hash (bug: ERROR_DISK_FULL). So it goes
+ * wherever the attribute goes (rename, second name, copy, ReplaceFile) and one is stored for all files with the same list. It
+ * stays when the last of them is gone, as in NTFS' $Secure. Not found (deleted by hand, another user's or prefix's file): the
+ * file is one without a descriptor, as it is to a Titania that does not know LONG_SD. */
+static const BYTE LONG_SD[4] = { 'T', 'S', 'D', 1 };
+constexpr size_t LONG_SD_REF = sizeof LONG_SD + SHA256_DIGEST_LENGTH;
+static std::string long_sd_path(const BYTE *ref)
+{
+    std::string p = std::string(tt_prefix ? tt_prefix : "") + "/security/";
+    for (size_t i = sizeof LONG_SD; i < LONG_SD_REF; i++) { char h[3]; snprintf(h, sizeof h, "%02x", ref[i]); p += h; }
+    return p;
+}
+static std::vector<BYTE> long_sd_get(const BYTE *ref)
+{
+    std::vector<BYTE> b;
+    tt_read_regular_file(long_sd_path(ref).c_str(), b, TT_SD_MAX);
+    return b;
+}
+static bool long_sd_put(const std::vector<BYTE> &b, BYTE *ref)
+{
+    if (!tt_prefix) return false;
+    memcpy(ref, LONG_SD, sizeof LONG_SD);
+    SHA256(b.data(), b.size(), ref + sizeof LONG_SD);
+    if (long_sd_get(ref) == b) return true;
+    mkdir((std::string(tt_prefix) + "/security").c_str(), 0700);
+    return tt_write_file_atomic(long_sd_path(ref).c_str(), b.data(), b.size(), 0600);
+}
+/* the attribute as it is; empty: none, errno says why */
+static std::vector<BYTE> sd_attr(int fd, const char *upath)
+{
+    auto get = [&](BYTE *b, size_t n) { return fd >= 0 ? fgetxattr(fd, SD_XATTR, b, n) : getxattr(upath, SD_XATTR, b, n); };
+    BYTE small[512];
+    ssize_t n = get(small, sizeof small);
+    if (n > 0) return { small, small + n };
+    if (n < 0 && errno == ERANGE) {
+        std::vector<BYTE> b(65536 /* XATTR_SIZE_MAX */);
+        if ((n = get(b.data(), b.size())) > 0) { b.resize((size_t)n); return b; }
+    }
+    if (!n) errno = ENODATA;
+    return {};
+}
+/* 0 or the errno; then the older one stays */
+static int put_sd_attr(int fd, const char *upath, const std::vector<BYTE> &b)
+{
+    auto put = [&](const BYTE *p, size_t n) { return (fd >= 0 ? fsetxattr(fd, SD_XATTR, p, n, 0) : setxattr(upath, SD_XATTR, p, n, 0)) ? errno : 0; };
+    BYTE ref[LONG_SD_REF];
+    int e = put(b.data(), b.size());
+    return (e == ENOSPC || e == E2BIG || e == ERANGE || e == EDQUOT || e == EFBIG /* ntfs3 */) && b.size() > sizeof ref && long_sd_put(b, ref) ? put(ref, sizeof ref) : e;
+}
 stored_t tt_sec::stored_sd(int fd, const char *upath)
 {
     stored_t r;
-    BYTE small[512];
-    std::vector<BYTE> big;
-    BYTE *b = small; size_t cap = sizeof small;
-    ssize_t n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap);
-    if (n < 0 && errno == ERANGE) {
-        n = fd >= 0 ? fgetxattr(fd, SD_XATTR, NULL, 0) : getxattr(upath, SD_XATTR, NULL, 0);
-        if (n > 0 && n <= 65536) { big.resize((size_t)n); b = big.data(); cap = big.size(); n = fd >= 0 ? fgetxattr(fd, SD_XATTR, b, cap) : getxattr(upath, SD_XATTR, b, cap); }
+    std::vector<BYTE> b = sd_attr(fd, upath);
+    const bool ref = b.size() == LONG_SD_REF && !memcmp(b.data(), LONG_SD, sizeof LONG_SD);
+    if (ref) b = long_sd_get(b.data());
+    r.sd = parse_wine_sd(b.data(), b.size(), &r.dyn);
+    if (ref && r.sd.empty()) {
+        static int warned;
+        if (!warned++) tt_log("security: the access list of a file is not in %s/security: treated as a file without one\n", tt_prefix);
     }
-    if (n <= 0 || (size_t)n > cap) return r;
-    r.sd = parse_wine_sd(b, (size_t)n, &r.dyn);
     return r;
 }
-/* writes a file's descriptor in Wine's layout; 0 or the error (a file system without such attributes, or a file that is not
- * the user's: 0, nothing kept, an older stored descriptor dropped). One with no room for it (ext4 about 4 KB, btrfs 16 KB):
- * ERROR_DISK_FULL, the older one stays (bug: success, and the file had neither) */
+/* writes a file's descriptor in Wine's layout; 0 or the error, then the older one stays. What cannot have one keeps none and it
+ * is 0: a file system without such attributes, a device (bug: also a file that is not the user's or on a read-only mount) */
 uint64_t tt_sec::sd_gen;   /* bumped by every descriptor this process stores (the directory DACL cache below) */
 DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 {
@@ -1042,30 +1092,28 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
     /* cached directory DACLs are stale once the descriptor changed, so on every way out (bug: counted before the
      * write, a reader in between kept the old DACL as the current one for a second) */
     struct after_write { ~after_write() { __atomic_add_fetch(&sd_gen, 1, __ATOMIC_ACQ_REL); } } bump;
-    auto put = [&]() { return fd >= 0 ? fsetxattr(fd, SD_XATTR, out.data(), out.size(), 0) : setxattr(upath, SD_XATTR, out.data(), out.size(), 0); };
-    int r = put();
-    if (r && errno == EACCES) {
-        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops
-         * the w bits) lacks; on Windows READONLY does not stop WRITE_DAC. The owner lends itself u+w. */
-        struct stat st;
-        if (!(fd >= 0 ? fstat(fd, &st) : stat(upath, &st)) && st.st_uid == geteuid() && S_ISREG(st.st_mode) && !(st.st_mode & S_IWUSR)) {
+    int e = put_sd_attr(fd, upath, out);
+    struct stat st;
+    if ((e == EACCES || e == EPERM) && !(fd >= 0 ? fstat(fd, &st) : stat(upath, &st))) {
+        if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
+        /* user.* xattrs need write permission, which a read-only file (FILE_ATTRIBUTE_READONLY drops the w bits) or a directory
+         * made with a descriptor that lets nobody write lacks; on Windows neither stops WRITE_DAC. The owner lends itself u+w. */
+        if (e == EACCES && st.st_uid == geteuid() && !(st.st_mode & S_IWUSR)) {
             mode_t m = st.st_mode & 07777;
             if (!(fd >= 0 ? fchmod(fd, m | S_IWUSR) : chmod(upath, m | S_IWUSR))) {
-                r = put();
-                int e = errno;
+                e = put_sd_attr(fd, upath, out);
                 if (fd >= 0) fchmod(fd, m); else chmod(upath, m);
-                errno = e;
             }
         }
+        /* Linux looks at the w bits first (bug: error 5 for such a file on FAT) */
+        if (e && sd_attr(fd, upath).empty() && errno == ENOTSUP) e = ENOTSUP;
     }
-    if (!r) return 0;
-    int e = errno;
     switch (e) {
-    case ENOSPC: case E2BIG: case ERANGE: case EDQUOT: return 112 /* ERROR_DISK_FULL */;
-    case ENOTSUP: case EPERM: case EACCES: case EROFS: {
+    case E2BIG: case ERANGE: return 112 /* ERROR_DISK_FULL */;
+    case EROFS: return 19 /* ERROR_WRITE_PROTECT */;
+    case ENOTSUP: {
         static int warned;
         if (!warned++) tt_log("security: cannot keep a file's security descriptor (%s); it is not stored\n", strerror(e));
-        if (fd >= 0) fremovexattr(fd, SD_XATTR); else removexattr(upath, SD_XATTR);
         return 0;
     }
     }
@@ -1073,11 +1121,9 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 }
 int tt_sd_file_copy(int from, int to)
 {
-    BYTE b[65536];
-    ssize_t n = fgetxattr(from, SD_XATTR, b, sizeof b);
-    if (n >= 0) return fsetxattr(to, SD_XATTR, b, (size_t)n, 0) && errno != ENOTSUP ? errno : 0;
-    if (errno != ENODATA) return errno == ENOTSUP ? 0 : errno;
-    return fremovexattr(to, SD_XATTR) && errno != ENODATA && errno != ENOTSUP ? errno : 0;
+    std::vector<BYTE> b = sd_attr(from, nullptr);
+    int e = !b.empty() ? put_sd_attr(to, nullptr, b) : errno != ENODATA ? errno : fremovexattr(to, SD_XATTR) && errno != ENODATA ? errno : 0;
+    return e == ENOTSUP ? 0 : e;
 }
 /* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
  * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a

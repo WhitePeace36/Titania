@@ -53,31 +53,37 @@ struct tt_sd_tail_lock {
     tt_sd_tail_lock(const tt_sd_tail_lock &) = delete;
     tt_sd_tail_lock &operator=(const tt_sd_tail_lock &) = delete;
 };
+/* at the tail's offset: which of the two places behind it has the descriptor, and its length (0: none). A put fills the
+ * place that is not in use, then writes this at once (bug: written over the old one, a process killed on the way left a
+ * mixture of both) */
+struct tt_sd_tail_at {
+    uint32_t n, place;
+    uint64_t where(off_t at) const { return (uint64_t)at + sizeof *this + place * TT_SD_MAX; }
+};
+static_assert(sizeof(tt_sd_tail_at) == 8);
 /* at: the same page-aligned offset behind the object's pages for every user of the file. sd empty: none from now on */
 static inline bool tt_sd_tail_put(int fd, off_t at, const std::vector<BYTE> &sd)
 {
     struct stat st;
-    uint32_t n = (uint32_t)sd.size();
-    if (!n && !fstat(fd, &st) && st.st_size <= at) return true;
+    if (sd.empty() && !fstat(fd, &st) && st.st_size <= at) return true;
     tt_sd_tail_lock l(fd, at, F_WRLCK);
-    if (!l.ok) return false;
-    int e;
-    do e = posix_fallocate(fd, at, (off_t)(sizeof n + sd.size())); while (e == EINTR);   /* the room first: the writes cannot fail half way */
-    if (e) { errno = e; return false; }
-    return tt_pwrite_all(fd, sd.data(), sd.size(), (uint64_t)at + sizeof n) && tt_pwrite_all(fd, &n, sizeof n, (uint64_t)at);
+    tt_sd_tail_at w = {};
+    if (!l.ok || tt_pread_some(fd, &w, sizeof w, (uint64_t)at) < 0) return false;
+    w = { (uint32_t)sd.size(), w.n && !w.place };
+    return tt_pwrite_all(fd, sd.data(), sd.size(), w.where(at)) && tt_pwrite_all(fd, &w, sizeof w, (uint64_t)at);
 }
 /* false: there is none */
 static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
 {
-    uint32_t n = 0;
-    ssize_t r = tt_pread_some(fd, &n, sizeof n, (uint64_t)at);
-    if (!r || (r == (ssize_t)sizeof n && !n)) return false;
+    tt_sd_tail_at w = {};
+    ssize_t r = tt_pread_some(fd, &w, sizeof w, (uint64_t)at);
+    if (!r || (r == (ssize_t)sizeof w && !w.n)) return false;
     tt_sd_tail_lock l(fd, at, F_RDLCK);
-    if (l.ok && tt_pread_all(fd, &n, sizeof n, (uint64_t)at)) {
-        if (!n) return false;
-        if (n >= 20 && n <= TT_SD_MAX) {
-            out->resize(n);
-            if (tt_pread_all(fd, out->data(), n, (uint64_t)at + sizeof n)) return true;
+    if (l.ok && tt_pread_all(fd, &w, sizeof w, (uint64_t)at)) {
+        if (!w.n) return false;
+        if (w.n >= 20 && w.n <= TT_SD_MAX && w.place <= 1) {
+            out->resize(w.n);
+            if (tt_pread_all(fd, out->data(), w.n, w.where(at))) return true;
         }
     }
     out->assign(TT_SD_NOBODY.sd, TT_SD_NOBODY.sd + TT_SD_NOBODY.n);
@@ -85,8 +91,8 @@ static inline bool tt_sd_tail_get(int fd, off_t at, std::vector<BYTE> *out)
 }
 
 /* A shared event, mutex, semaphore or timer (tt_shared_page, one layout for 32- and 64-bit processes): the second half
- * of its page is a length and up to 2044 bytes; a longer descriptor goes into the tail. Under tt_shobj_lock, or before
- * another process has the page. */
+ * of its page is a length and up to 2044 bytes; a longer descriptor goes into the tail, and one that replaces another. Under
+ * tt_shobj_lock, or before another process has the page. */
 constexpr size_t TT_SHOBJ_SD_OFF = 2048, TT_SHOBJ_SD_MAX = 2044;
 constexpr uint32_t TT_SHOBJ_SD_IN_TAIL = 0xFFFFFFFFu;
 constexpr off_t TT_SD_TAIL_OFF = 4096;   /* behind the one page of a shared object, a section's record, a job, a private namespace */
@@ -94,7 +100,7 @@ static inline bool tt_shobj_sd_put(int fd, void *page, const std::vector<BYTE> &
 {
     BYTE *slot = (BYTE *)page + TT_SHOBJ_SD_OFF;
     uint32_t n = (uint32_t)sd.size();
-    if (n <= TT_SHOBJ_SD_MAX) memcpy(slot + 4, sd.data(), n);
+    if (!n || (n <= TT_SHOBJ_SD_MAX && !__atomic_load_n((uint32_t *)slot, __ATOMIC_RELAXED))) memcpy(slot + 4, sd.data(), n);
     else if (tt_sd_tail_put(fd, TT_SD_TAIL_OFF, sd)) n = TT_SHOBJ_SD_IN_TAIL;
     else return false;
     __atomic_store_n((uint32_t *)slot, n, __ATOMIC_RELEASE);

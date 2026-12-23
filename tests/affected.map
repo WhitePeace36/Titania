@@ -10031,3 +10031,7 @@ src/rpcrt4_ext.cpp             ^test_rpc_security_1440\b
 tests/test_rpc_security_1440.c ^test_rpc_security_1440\b
 src/security_objects.cpp       ^test_rpc_security_1440\b
 src/security_access.cpp        ^test_rpc_security_1440\b
+src/security_sd.cpp            ^test_access_lists_1440\b
+src/security_objects.cpp       ^test_access_lists_1440\b
+src/util/sd_tail.h             ^test_access_lists_1440\b
+tests/test_access_lists_1440.c ^test_access_lists_1440\b
