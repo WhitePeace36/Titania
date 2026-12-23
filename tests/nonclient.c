@@ -5,10 +5,23 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <setjmp.h>
 #include <windows.h>
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
+/* e raises an access violation */
+static jmp_buf jb;
+static volatile DWORD armed;
+static LONG CALLBACK veh(EXCEPTION_POINTERS *e)
+{
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || armed != GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH;
+    armed = 0;
+    longjmp(jb, 1);
+}
+#define RAISES(e) do { volatile int hit = 0; void *v_ = AddVectoredExceptionHandler(1, veh); \
+    if (!setjmp(jb)) { armed = GetCurrentThreadId(); (void)(e); armed = 0; } else hit = 1; \
+    RemoveVectoredExceptionHandler(v_); CHECK(hit && #e); } while (0)
 
 /* ------------------------------------------------------------------ message log */
 
@@ -535,7 +548,7 @@ static void test_frame_control(void)
     CHECK(DrawFrameControl(dc, &r, DFC_MENU, DFCS_MENUCHECK));
     CHECK(GetPixel(dc, 0, 0) == RGB(255, 255, 255) && GetPixel(dc, 7, 10) == RGB(0, 0, 0));
     CHECK(!DrawFrameControl(dc, &r, 0, 0));
-    CHECK(!DrawFrameControl(dc, NULL, DFC_SCROLL, 0));
+    RAISES(DrawFrameControl(dc, NULL, DFC_SCROLL, 0));   /* Windows 11 26100, both arches (run 5) */
     DeleteDC(dc); DeleteObject(bmp);
 }
 
@@ -842,11 +855,14 @@ static void test_contextmenu(void)
     i = log_find(top, WM_CONTEXTMENU, 0);
     CHECK(i >= 0 && logv[i].wp == (WPARAM)c && logv[i].lp == MAKELPARAM(o.x + 3, o.y + 4));   /* the parent hears it too */
     log_clear();
+    /* the menu key posts it, Shift+F10 sends it when F10 goes down (Windows 11 26100: user32:msg WmVkAppsSeq, WmShiftF10Seq) */
     SendMessageW(c, WM_KEYUP, VK_APPS, 0);
+    CHECK(log_find(c, WM_CONTEXTMENU, 0) < 0);
+    pump();
     i = log_find(c, WM_CONTEXTMENU, 0); CHECK(i >= 0 && logv[i].lp == -1);
     BYTE ks[256]; GetKeyboardState(ks); BYTE saved = ks[VK_SHIFT]; ks[VK_SHIFT] = 0x80; SetKeyboardState(ks);
     log_clear();
-    SendMessageW(c, WM_SYSKEYUP, VK_F10, 0);
+    SendMessageW(c, WM_SYSKEYDOWN, VK_F10, 0);
     i = log_find(c, WM_CONTEXTMENU, 0); CHECK(i >= 0 && logv[i].lp == -1);
     ks[VK_SHIFT] = saved; SetKeyboardState(ks);
     /* a child that handles it keeps it */

@@ -1282,7 +1282,7 @@ static void test_wmvcore_seh_unwind(void)
     if (!pCreate) return;
 
     /* Build a minimal 8 kHz 16-bit mono PCM WAV (>64 KiB so seeking passes FFmpeg's 32 KiB AVIO buffer) */
-    const uint32_t data_sz = 131072;
+    const uint32_t data_sz = 4u << 20;   /* (128 KB were in the reader's buffer as a whole after the opening: no read was left to fault) */
     const uint32_t wav_sz = 44 + data_sz;
     BYTE *wav = (BYTE *)calloc(1, wav_sz);
     CHECK(wav != NULL, "calloc WAV");
@@ -1344,7 +1344,7 @@ static void test_wmvcore_seh_unwind(void)
             g_seh_tid = GetCurrentThreadId();
             fs->arm_read_seek = 1;
             if (setjmp(g_seh_jmp) == 0) {
-                r2->lpVtbl->SetRange(r2, 60000000ull, 0);
+                r2->lpVtbl->SetRange(r2, 2000000000ull /* 200 s: byte 3200000 */, 0);
                 void *smp = NULL;
                 ULONGLONG ts = 0, dur = 0;
                 DWORD fl = 0, out = 0;
