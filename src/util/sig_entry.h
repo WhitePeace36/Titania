@@ -28,6 +28,8 @@ struct alignas(16) tt_sig_top {
     int timer;         /* ... and what ends it, the last one's number; -1: there was none */
     int again;         /* ... unless there was a reason for it in the meantime */
     int site[3];       /* x64: the breakpoints at the known stores, descriptor + 1; -1: other code is there now */
+    uintptr_t stale_by, stale;   /* the pointer at base[0] minus what a store that nothing saw left there; the last address made from that ... */
+    uint64_t stale_until;        /* ... and until when others are looked for (tt_tls_address_back) */
 };
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);

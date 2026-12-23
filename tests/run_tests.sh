@@ -103,6 +103,7 @@ have_vulkan() {
     return 1
 }
 NO_VK=; have_vulkan || NO_VK=1
+NO_WATCH=; [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -le 2 ] || NO_WATCH=1   # the kernel gives a program no hardware watchpoint
 
 TT_JOBS=${TITANIA_TEST_JOBS:-1}
 case "$TT_JOBS" in
@@ -2127,7 +2128,7 @@ run "test_segment_registers_1440 storm (signals from outside while the program w
     out=$(env -u TITANIA_DEBUG WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe window 2>&1); rc=$?; printf "%s\n" "$out"
     n=1; [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -le 2 ] || n=0   # (without a watchpoint none is known)
     [ $rc = 0 ] && printf "%s\n" "$out" | grep -q "SEGMENT WINDOW OK" && [ "$(printf "%s\n" "$out" | grep -c "] a store of the program at fs:\[0\] may have raised no access violation")" = $n ] && echo "SEGMENT WINDOW SAID ONCE"'
-[ "$B" = build ] && run "test_segment_registers_1440 places (the known stores and the program's debug registers take all four places of the CPU: a store by a new instruction still raises; the watchpoint opened by two at once, a timer signal while there is a new reason for it)" "SEGMENT PLACES OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe places
+[ "$B" = build ] && run "test_segment_registers_1440 places (the known stores and the program's debug registers take all four places of the CPU: a store by a new instruction still raises; the watchpoint opened by two at once, a timer signal while there is a new reason for it)" "SEGMENT PLACES OK" ${NO_WATCH:+skip="SEGMENT PLACES SKIP"} env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe places
 [ "$B" = build ] && run "test_segment_registers_1440 store log (TITANIA_DEBUG=1 says where the program wrote fs:[0], the instruction's bytes, raised or only repaired, with a watchpoint or not; nothing without it)" "STORE LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '
     ulimit -c 0
     lines() { printf "%s\n" "$out" | grep -E "\] program wrote fs:\[0\] "; }

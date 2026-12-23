@@ -2681,6 +2681,9 @@ void tt_fs_watch_start(tt_sig_top *top)
 int tt_fs_open_test;
 __attribute__((noinline, cold)) static void fs_open_test_signal(const tt_sig_top *top)
 {
+    sigset_t m;
+    sigemptyset(&m); sigaddset(&m, SIG_STACKDUMP);
+    pthread_sigmask(SIG_UNBLOCK, &m, NULL);   /* (it comes right here, not when the fault handler is through) */
     siginfo_t q = {};
     q.si_signo = SIG_STACKDUMP; q.si_code = SI_TIMER; q.si_timerid = tt_fs_open_test == 2 ? top->timer : ~top->timer;
     for (int n = tt_fs_open_test; --n; ) syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIG_STACKDUMP, &q);

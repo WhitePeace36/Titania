@@ -200,7 +200,8 @@ process and its children always see each other.
   When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
   nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
   where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the
-  right one (`tt_tls_address_back`); a value that points at readable memory is found by the next signal only.
+  right one, as does one with another copy of that address, in a register or later from the stack (`tt_tls_address_back`); a value that
+  points at readable memory is found by the next signal only.
   `TITANIA_DEBUG=1`: "program wrote fs:[0] at ..., bytes ..., raised | only repaired, watchpoint yes | no".
   Not covered: a load from `fs:[small offset]` reads the host's data instead of raising {0, 0}; a store at another small offset
   overwrites them silently (`fs:[8]` when it becomes 0 and `fs:[10h]` are put back by the next signal); AVX stores, `xadd`, `cmpxchg`,

@@ -444,6 +444,9 @@ static void reap_retired(void)
 static DWORD tt_block_input_owner_tid = 0;
 void tt_user_thread_exit(tt_thread *t)
 {
+    /* The program's last code is through. When it overwrote the pointer to the host's thread data (util/sig_entry.h) this faults and is put
+     * right, before a loop over an array of them has its end from the wrong one (bug: tt_xm_thread_exit wrote over what follows) */
+    (void)*(const volatile int *)&errno;
     if (t && t->tid) {
         DWORD owner = (DWORD)t->tid;
         __atomic_compare_exchange_n(&tt_block_input_owner_tid, &owner, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);

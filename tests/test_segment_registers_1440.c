@@ -690,9 +690,9 @@ static guard_t guard;
 static DWORD WINAPI signalled(void *p)
 {
     struct store s = stores[0];
-    CHECKX(guard(NULL, p, 0x7E570008), 0);
+    CHECKX(guard(NULL, p, 0x7E57000B), 0);
     do_store(&s); check_calls(&s, 1);
-    CHECKX(guard(NULL, NULL, 0x7E570008), 1);   /* (it was sent) */
+    CHECKX(guard(NULL, NULL, 0x7E57000B), 1);   /* (it was sent) */
     return 7;
 }
 static void known_stores(void)
@@ -773,7 +773,7 @@ static int places(void)
     form = "fs.nothing"; step = "places";
     guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
-    if (no_watchpoint()) { printf("SEGMENT PLACES OK\n"); return 0; }
+    if (no_watchpoint()) { printf("SEGMENT PLACES SKIP\n"); return 0; }
     run("opened by two at once", opened_twice, NULL); step = "places";
     do_store(&null_store); do_store(&s); check_store(&s);   /* one is known */
     Sleep(500);                                             /* (a new thread has the watchpoint too for this time) */
@@ -914,6 +914,39 @@ static void rows(void)
 }
 #endif
 
+/* A store at address 0 of the segment that nothing sees (x64: the program has all four debug registers) while a host function has the address of
+ * its thread data in more than one place. Bug: only the first of them was put right: _wfopen of a missing file and a locale's name were an
+ * access violation, and the end of a 32-bit thread took the process with it */
+static DWORD WINAPI unseen(void *p)
+{
+    static volatile ULONG_PTR var[4];
+    codefn over = sizeof(void *) == 8 ? CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0) : CODE(0x65, 0x89, 0x0D, 0, 0, 0, 0);
+    CONTEXT c;
+    int i;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)&var[0]; c.Dr1 = (ULONG_PTR)&var[1]; c.Dr2 = (ULONG_PTR)&var[2]; c.Dr3 = (ULONG_PTR)&var[3]; c.Dr7 = 0x55 | (sizeof(void *) == 8 ? 0x99990000 : 0xDDDD0000);
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    if (p) {
+        over(0); CHECK(!_wfopen(L"C:\\q1440\\none\\x", L"r"));
+        over(0); CHECK(IsValidLocaleName(L"de-DE")); over(0); CHECK(!IsValidLocaleName(L"q1440"));   /* (a loop over an array of its thread) */
+        for (i = 0; i < 2; i++) { HDC dc; over(0); dc = CreateCompatibleDC(NULL); CHECK(dc); over(0); CHECK(DeleteDC(dc)); }   /* (addresses of two variables, x86: one on the stack, then read under a lock) */
+        over(0); CHECK(!CreateDirectoryW(L"C:\\windows", NULL)); CHECKX(GetLastError(), ERROR_ALREADY_EXISTS);   /* (the look at the registers fails and keeps errno) */
+        /* the value is near the numbers that are in registers: they stay (seen while this was repaired) */
+        for (i = 1; i < 0x10000; i += 0x123) { over((ULONG_PTR)i); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); CHECKX(GetLastError(), ERROR_PATH_NOT_FOUND); }
+    }
+    over(0);
+    return 7;
+}
+static void unseen_stores(void)
+{
+    ULONG_PTR i;
+    form = "nothing"; step = "a store that nothing sees";
+    for (i = 0; i < 2; i++) {
+        DWORD x = 0;
+        HANDLE t = CreateThread(NULL, 0, unseen, (void *)i, 0, NULL);
+        CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7); CloseHandle(t);
+    }
+}
 /* Signals from outside (tests/run_tests.sh) while the program writes FS (x64), GS (i386) and calls: bug: one between the host's fault and its
  * handler put the register right first, the handler found nothing to repair, and the program got the fault */
 static int storm(void)
@@ -960,8 +993,10 @@ int main(int argc, char **argv)
     base_0();
     store_0();
     debug_registers();
+    unseen_stores();
 #else
     store_0();
+    unseen_stores();
     rows();
 #endif
     if (fails) printf("%d failures\n", fails);

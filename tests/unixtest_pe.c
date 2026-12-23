@@ -298,8 +298,8 @@ __declspec(dllexport) int run_unix_tests(void)
             sp.mode = 7;
             CHECK(dispatch(handle, 6, &sp) == 0 && sp.ok == 1 && sp.stray == 0);
             /* a SIGSYS from outside with no handler, a fault behind a stale host entry with the default recorded: the
-             * process dies (a forked child); a host SIGSYS handler's mask is the kernel's */
-            for (int m = 8; m <= 10; m++) {
+             * process dies (a forked child); a host SIGSYS handler's mask is the kernel's; a library's own timer on the runtime's signal */
+            for (int m = 8; m <= 11; m++) {
                 sp.mode = m; sp.ok = 0;
                 NTSTATUS d = dispatch(handle, 6, &sp);
                 if (d != 0 || sp.ok != 1) printf("signal path %d: dispatch %#lx ok %d\n", m, (unsigned long)d, sp.ok);

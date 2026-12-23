@@ -363,6 +363,10 @@ static long fault_marked(void)
     return r;
 }
 #endif
+#ifdef __x86_64__
+static volatile int timer_seen;
+static void timer_handler(int sig, siginfo_t *si, void *uc) { (void)sig; (void)uc; if (si->si_code == SI_TIMER) timer_seen++; }
+#endif
 static NTSTATUS sig_call(void *args)
 {
     struct sig_params *p = args;
@@ -408,6 +412,24 @@ static NTSTATUS sig_call(void *args)
         syscall(SYS_tgkill, getpid(), syscall(SYS_gettid), SIGSYS);
         sigaction(SIGSYS, &old, NULL);
         p->ok = sys_seen == 1 && sys_ok;
+        return 0;
+    }
+    if (m == 11) {   /* a library's timer on a signal that the runtime uses too (bug: taken for the runtime's own timer) */
+        struct sigevent ev;
+        struct itimerspec it = { { 0, 0 }, { 0, 1000000 } };
+        struct timespec ts = { 0, 1000000 };
+        timer_t t;
+        memset(&ev, 0, sizeof ev);
+        ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIGRTMIN + 6; ev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
+        sa.sa_sigaction = timer_handler; sa.sa_flags = SA_SIGINFO;
+        timer_seen = 0;
+        if (sigaction(SIGRTMIN + 6, &sa, &old)) return 0;
+        if (!timer_create(CLOCK_MONOTONIC, &ev, &t)) {
+            timer_settime(t, 0, &it, NULL);
+            for (int i = 0; i < 2000 && !timer_seen; i++) nanosleep(&ts, NULL);
+            timer_delete(t);
+        }
+        p->ok = timer_seen == 1 && !sigaction(SIGRTMIN + 6, &old, &q) && q.sa_sigaction == timer_handler;
         return 0;
     }
     if (m == 7) {
