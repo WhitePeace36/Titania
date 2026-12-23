@@ -227,6 +227,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     LONG url_codepage = 65001;         /* SXH_OPTION_URL_CODEPAGE */
     bool escape_percent = false;       /* SXH_OPTION_ESCAPE_PERCENT_IN_URL */
     std::string proxy;                 /* "": environment/system, "-": direct */
+    std::string proxy_user, proxy_pass; /* sent only to a proxy that asked (407) */
     DWORD safety_opts = 0;
     std::string site_url;
     struct SiteBox {
@@ -737,7 +738,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         r->connect_ms = timeout_connect; r->recv_ms = timeout_recv;
         /* SXH_SERVER_CERT_IGNORE_*: each flag drops one check, the default verifies everything */
         tt_http_apply_sec_flags(r, cert_flags);
-        r->proxy = proxy;
+        r->proxy = proxy; r->proxy_user = proxy_user; r->proxy_pass = proxy_pass;
         r->decompress = true;
         if (!data.empty() || method == "POST" || method == "PUT") {
             r->upload_total = data.size();
@@ -1260,7 +1261,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         default: return E_INVALIDARG;
         }
     }
-    HRESULT WINAPI setProxyCredentials(BSTR, BSTR) override { return S_OK; }
+    HRESULT WINAPI setProxyCredentials(BSTR user_name, BSTR password) override
+    {
+        std::string u = utf8(user_name), p = utf8(password);
+        tt::ScopedLock l(mu);
+        proxy_user.swap(u);
+        proxy_pass.swap(p);
+        return S_OK;
+    }
 };
 
 LRESULT WINAPI xhr_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
