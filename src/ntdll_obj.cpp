@@ -21,6 +21,7 @@
 #include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "util/traced.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -2011,9 +2012,15 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
     return ST_SUCCESS;
 }
 
+/* the trace line of a create or open call; its work is always_inline, as it was when it had one caller only: a call more would
+ * cost the untraced way what the trace no longer does */
+#define TRACE_OBJ(name, create) \
+    [](NTSTATUS st, const void *ra, HANDLE *out, ACCESS_MASK access, const OA *oa, auto...) { if (tt_debug) tt_trace_obj_nt(name, oa, access, out, st, create, ra); }
+#define TRACED_WORK static inline __attribute__((always_inline))
+
 /* ================================================================== events */
 
-static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
+TRACED_WORK NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2032,11 +2039,9 @@ static NTSTATUS nt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtCreateEvent(HANDLE *out, ACCESS_MASK access, const OA *oa, int type, BOOLEAN initial)
 {
-    NTSTATUS st = nt_NtCreateEvent(out, access, oa, type, initial);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateEvent", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtCreateEvent, TRACE_OBJ("NtCreateEvent", true), out, access, oa, type, initial);
 }
-static NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
+TRACED_WORK NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2055,9 +2060,7 @@ static NTSTATUS nt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 }
 static WINAPI NTSTATUS tt_NtOpenEvent(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    NTSTATUS st = nt_NtOpenEvent(out, access, oa);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenEvent", oa, access, out, st, false, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtOpenEvent, TRACE_OBJ("NtOpenEvent", false), out, access, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtSetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 0, prev); }
 static WINAPI TT_NOSP NTSTATUS tt_NtResetEvent(HANDLE h, LONG *prev) { return tt_nt_event_op(h, 1, prev); }
@@ -2088,7 +2091,7 @@ static WINAPI NTSTATUS tt_NtQueryEvent(HANDLE h, int cls, void *buf, ULONG len, 
 
 /* ================================================================== mutants */
 
-static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
+TRACED_WORK NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2106,11 +2109,9 @@ static NTSTATUS nt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa,
 }
 static WINAPI NTSTATUS tt_NtCreateMutant(HANDLE *out, ACCESS_MASK access, const OA *oa, BOOLEAN owner)
 {
-    NTSTATUS st = nt_NtCreateMutant(out, access, oa, owner);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateMutant", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtCreateMutant, TRACE_OBJ("NtCreateMutant", true), out, access, oa, owner);
 }
-static NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
+TRACED_WORK NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2129,9 +2130,7 @@ static NTSTATUS nt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 }
 static WINAPI NTSTATUS tt_NtOpenMutant(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    NTSTATUS st = nt_NtOpenMutant(out, access, oa);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenMutant", oa, access, out, st, false, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtOpenMutant, TRACE_OBJ("NtOpenMutant", false), out, access, oa);
 }
 /* MUTANT_BASIC_INFORMATION.CurrentCount: 1 free, 0 owned once, -(n-1) owned n times */
 static void mutant_state(tt_object *o, LONG *count, bool *mine, bool *abandoned)
@@ -2188,7 +2187,7 @@ static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len,
 
 /* ================================================================== semaphores */
 
-static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
+TRACED_WORK NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2207,11 +2206,9 @@ static NTSTATUS nt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *
 }
 static WINAPI NTSTATUS tt_NtCreateSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa, LONG init, LONG max)
 {
-    NTSTATUS st = nt_NtCreateSemaphore(out, access, oa, init, max);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateSemaphore", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtCreateSemaphore, TRACE_OBJ("NtCreateSemaphore", true), out, access, oa, init, max);
 }
-static NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
+TRACED_WORK NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2230,9 +2227,7 @@ static NTSTATUS nt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa
 }
 static WINAPI NTSTATUS tt_NtOpenSemaphore(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    NTSTATUS st = nt_NtOpenSemaphore(out, access, oa);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenSemaphore", oa, access, out, st, false, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtOpenSemaphore, TRACE_OBJ("NtOpenSemaphore", false), out, access, oa);
 }
 static WINAPI TT_NOSP NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev) { return tt_nt_release_semaphore(h, n, prev); }
 static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
@@ -2263,7 +2258,7 @@ static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG l
 
 /* ================================================================== timers */
 
-static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
+TRACED_WORK NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2282,11 +2277,9 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
 }
 static WINAPI NTSTATUS tt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, int type)
 {
-    NTSTATUS st = nt_NtCreateTimer(out, access, oa, type);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtCreateTimer, TRACE_OBJ("NtCreateTimer", true), out, access, oa, type);
 }
-static NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
+TRACED_WORK NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
     KeepLastError keep;
     NTSTATUS pst = 0;
@@ -2305,9 +2298,7 @@ static NTSTATUS nt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 }
 static WINAPI NTSTATUS tt_NtOpenTimer(HANDLE *out, ACCESS_MASK access, const OA *oa)
 {
-    NTSTATUS st = nt_NtOpenTimer(out, access, oa);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtOpenTimer", oa, access, out, st, false, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_NtOpenTimer, TRACE_OBJ("NtOpenTimer", false), out, access, oa);
 }
 static bool timer_signaled(tt_object *o) { tt_obj_lock(o); tt_shobj_lock(o); bool s = tt_tms(o)->signaled; tt_shobj_unlock(o); tt_obj_unlock(o); return s; }
 /* the APC routine has the PTIMERAPCROUTINE signature; period in ms */
@@ -2419,11 +2410,13 @@ static NTSTATUS nt_create_timer2_impl(HANDLE *out, void *reserved1, const OA *oa
     { NoOpenIfGuard ng(oa ? &oa_copy : nullptr); h = tt_timer2_create(&sa, manual, wname(n), access); }
     return created(h, oa ? &oa_copy : nullptr, out, access);
 }
+static void trace_create_timer2(NTSTATUS st, const void *ra, HANDLE *out, void *, const OA *oa, ULONG, ACCESS_MASK access)
+{
+    if (tt_debug) tt_trace_obj_nt("NtCreateTimer2", oa, access, out, st, true, ra);
+}
 static WINAPI NTSTATUS tt_NtCreateTimer2(HANDLE *out, void *reserved1, const OA *oa, ULONG attrs, ACCESS_MASK access)
 {
-    NTSTATUS st = nt_create_timer2_impl(out, reserved1, oa, attrs, access);
-    if (__builtin_expect(tt_debug, 0)) tt_trace_obj_nt("NtCreateTimer2", oa, access, out, st, true, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(nt_create_timer2_impl, trace_create_timer2, out, reserved1, oa, attrs, access);
 }
 static WINAPI NTSTATUS tt_NtCreateIRTimer(HANDLE *out, void *timer_id, ACCESS_MASK access)
 {
@@ -2845,9 +2838,10 @@ static WINAPI NTSTATUS tt_NtOpenKeyedEvent(HANDLE *out, ACCESS_MASK access, cons
     memcpy(out, &h, sizeof h);
     return ST_SUCCESS;
 }
-static __attribute__((noinline)) void trace_direct_keyed_wait(HANDLE h, const void *key, BOOLEAN alertable,
-                                                              const LONGLONG *timeout, NTSTATUS st, const void *ra)
+static __attribute__((noinline, cold)) void trace_direct_keyed_wait(NTSTATUS st, const void *ra, HANDLE h, const void *key, BOOLEAN alertable,
+                                                                    const LONGLONG *timeout, bool)
 {
+    if (!tt_debug) return;
     const void *caller = tt_sud_unwrap_caller(ra);
     if (caller == ra) return;   /* direct raw syscall (SUD) only */
     void tt_code_name(const void *pc, char *out, size_t n);
@@ -2858,10 +2852,7 @@ static __attribute__((noinline)) void trace_direct_keyed_wait(HANDLE h, const vo
 }
 static WINAPI NTSTATUS tt_NtWaitForKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
-    NTSTATUS st = keyed_op(h, key, alertable, timeout, false);
-    if (__builtin_expect(tt_debug, 0))
-        trace_direct_keyed_wait(h, key, alertable, timeout, st, __builtin_return_address(0));
-    return st;
+    return TT_TRACED(keyed_op, trace_direct_keyed_wait, h, key, alertable, timeout, false);
 }
 static WINAPI NTSTATUS tt_NtReleaseKeyedEvent(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *timeout)
 {
