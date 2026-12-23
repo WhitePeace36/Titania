@@ -482,13 +482,18 @@ static void test_monitor(void)
     snprintf(cmd, sizeof cmd, "\"%s\" child %s nap", self, map_name);
     CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &own));
     CHECK(wait_for(&sh->spin_tid));
+    FILETIME before, after, ft[4];
+    GetSystemTimeAsFileTime(&before);
     sh->count = 1;                      /* the thread ends, */
     Sleep(200);
     sh->pad = 1;                        /* then our child */
     CHECK(WaitForSingleObject(own.hProcess, 2000) == WAIT_OBJECT_0);
+    GetSystemTimeAsFileTime(&after);
     CHECK(GetExitCodeProcess(own.hProcess, &code) && code == 7);
     CHECK(WaitForSingleObject(t, 60000) == WAIT_OBJECT_0);
     CHECK(GetExitCodeThread(t, &code) && code == 77);
+    /* it ended then, not when its slow process told us the exit code */
+    CHECK(GetThreadTimes(t, &ft[0], &ft[1], &ft[2], &ft[3]) && CompareFileTime(&ft[1], &before) >= 0 && CompareFileTime(&ft[1], &after) <= 0);
     CloseHandle(t); CloseHandle(own.hThread); CloseHandle(own.hProcess);
     finish(&pi);
 }

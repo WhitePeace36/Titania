@@ -1327,7 +1327,8 @@ static void rthread_signal(tt_object *t, DWORD code)
     tt_obj_lock(t);
     if (!t->u.thread.ended && t->u.thread.byid) {   /* (a primary thread's end is in the page) */
         tt::ScopedLock lk(proc_times_lock);
-        proc_times_map[t].exit_ft = tt_now_ft100();
+        uint64_t &e = proc_times_map[t].exit_ft;
+        if (!e) e = tt_now_ft100();   /* (rthread_end_seen took it) */
     }
     if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
     tt_obj_unlock(t);
@@ -1367,6 +1368,10 @@ static void rthread_end_seen(tt_object *t)
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
     if (t->u.thread.byid) {   /* a thread of another process (its thread pidfd): that process knows the exit code, if it lives */
+        {   /* now: its process may take up to 30 s to say the exit code */
+            tt::ScopedLock lk(proc_times_lock);
+            proc_times_map[t].exit_ft = tt_now_ft100();
+        }
         tt_object *p = t->u.thread.proc;
         if (p) tt_spawn_sync_obj(p);   /* sync exited/status if [t, p] arrived in that epoll order */
         if (p && t->u.thread.tid && !__atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) && !tt_proc_stopped(p->u.process.pid)) {
