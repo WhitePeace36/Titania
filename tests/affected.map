@@ -9224,3 +9224,13 @@ src/kernel32_vm.cpp            ^remote_state_1440\b
 src/debugapi.cpp               ^remote_state_1440\b
 src/ntdll_thread.cpp           ^remote_state_1440\b
 tests/remote_state_1440.c      ^remote_state_1440\b
+src/dwrite.cpp                 ^test_dwrite_reads_1440\b
+src/dwrite_layout.cpp          ^test_dwrite_reads_1440\b
+src/dwrite_tables.cpp          ^test_dwrite_reads_1440\b
+src/dwrite_analysis.cpp        ^test_dwrite_reads_1440\b
+src/dwrite_fontset.cpp         ^test_dwrite_reads_1440\b
+src/dwrite_fallback.cpp        ^test_dwrite_reads_1440\b
+src/dwrite.h                   ^test_dwrite_reads_1440\b
+src/util/read_once.h           ^test_dwrite_reads_1440\b
+src/util/unwind_lock.h         ^test_dwrite_reads_1440\b
+tests/test_dwrite_reads_1440.c ^test_dwrite_reads_1440\b

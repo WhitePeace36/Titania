@@ -584,7 +584,7 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
                 return S_OK;
             }
         }
-        std::string path = key_to_unix(key, size);
+        std::string path = key_to_unix(ckey.data(), (UINT32)ckey.size());
         int fd = path.empty() ? -1 : open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return DWRITE_E_FILENOTFOUND;
         struct stat st{};
@@ -621,16 +621,24 @@ struct LocalLoader final : tt::Com<LocalLoader, IDWriteLocalFontFileLoader> {
         *stream = s;
         return S_OK;
     }
+    /* the characters of a key's path: a key of the program may have no NUL */
+    static UINT32 path_length(const void *key, UINT32 size)
+    {
+        const WCHAR *p = (const WCHAR *)((const uint8_t *)key + 8);
+        UINT32 n = 0;
+        while (n < (size - 8) / 2 && p[n]) n++;
+        return n;
+    }
     HRESULT WINAPI GetFilePathLengthFromKey(const void *key, UINT32 size, UINT32 *len) override
     {
         if (!key || size < 10 || !len) return E_INVALIDARG;
-        *len = (UINT32)tt_wcslen((const WCHAR *)((const uint8_t *)key + 8));
+        *len = path_length(key, size);
         return S_OK;
     }
     HRESULT WINAPI GetFilePathFromKey(const void *key, UINT32 size, WCHAR *path, UINT32 len) override
     {
         if (!key || size < 10) return E_INVALIDARG;
-        return copy_out(W((const WCHAR *)((const uint8_t *)key + 8)), path, len);
+        return copy_out(ws((const char16_t *)((const uint8_t *)key + 8), path_length(key, size)), path, len);
     }
     HRESULT WINAPI GetLastWriteTimeFromKey(const void *key, UINT32 size, int64_t *t) override
     {
@@ -3156,7 +3164,8 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         size_t plen = 0;
         if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
         if (t && !tt_mem_readable(t, sizeof(FILETIME))) return E_INVALIDARG;
-        char *u = tt_w2u(path, (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
+        ws norm((const char16_t *)path, plen);   /* the file and the key are the same name */
+        char *u = tt_w2u((const WCHAR *)norm.c_str(), (int)plen), *x = u ? tt_win_to_unix(u) : nullptr; free(u);
         std::string up = x ? x : ""; free(x);
         if (!t) {
             *f = up.empty() ? NULL : local_file(up);
@@ -3168,12 +3177,7 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
         if (!ff) return E_OUTOFMEMORY;
         struct stat st;
         if (!up.empty() && stat(up.c_str(), &st) == 0) ff->unix_path = up;
-        ws norm(plen, 0);
-        for (size_t i = 0; i < plen; i++) {
-            WCHAR c = path[i];
-            if (c >= 'A' && c <= 'Z') c = (WCHAR)(c + ('a' - 'A'));
-            norm[i] = c;
-        }
+        for (char16_t &c : norm) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
         ff->key.resize(8 + (norm.size() + 1) * 2);
         memcpy(ff->key.data(), t, 8);
         memcpy(ff->key.data() + 8, norm.c_str(), (norm.size() + 1) * 2);
@@ -3207,13 +3211,16 @@ struct Factory final : tt::Com<Factory, IDWriteFactory8> {
     {
         if (!face || !tt_mem_writable(face, sizeof(void *))) return E_INVALIDARG;
         *face = NULL;
-        if (!n || !files || !tt_mem_readable(files, sizeof(void *)) || !files[0]) return E_INVALIDARG;
+        if (!n || !files || !tt_mem_readable(files, sizeof(void *))) return E_INVALIDARG;
+        IDWriteFontFile *file;
+        tt_read_once(file, files);
+        if (!file) return E_INVALIDARG;
         if ((sims & ~3) != 0) return E_INVALIDARG;
         if (type == 7 /* RAW_CFF */) return DWRITE_E_UNSUPPORTEDOPERATION;
         if (type < 0 || type > 7 || type == 3 || type == 4 || type == 5) return E_INVALIDARG;
-        auto ff = as_font_file(files[0]);
+        auto ff = as_font_file(file);
         IDWriteFontFace *created = NULL;
-        HRESULT hr = make_face(files[0], ff ? ff->unix_path : std::string(), index, sims, &created);
+        HRESULT hr = make_face(file, ff ? ff->unix_path : std::string(), index, sims, &created);
         if (FAILED(hr)) return hr;
         if (type != 6 /* UNKNOWN */ && created->GetType() != type) {
             created->Release();
@@ -4146,16 +4153,19 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
     auto wr32 = [](uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; };
     if (container_type == DWRITE_CONTAINER_TYPE_WOFF_) {
         if (data_size < 44 || memcmp(b, "wOFF", 4) != 0) return DWRITE_E_FILEFORMAT;
-        uint32_t flavor = be32(b + 4);
-        uint32_t woff_len = be32(b + 8);
-        uint16_t num_tables = be16(b + 12);
-        uint32_t total_sfnt = be32(b + 16);
+        uint8_t hdr[44];
+        tt_read_once(hdr, b);
+        uint32_t flavor = be32(hdr + 4);
+        uint32_t woff_len = be32(hdr + 8);
+        uint16_t num_tables = be16(hdr + 12);
+        uint32_t total_sfnt = be32(hdr + 16);
         if (!num_tables || num_tables >= 4096 || woff_len > data_size || 44u + (uint64_t)num_tables * 20u > data_size || total_sfnt > (128u << 20))
             return DWRITE_E_FILEFORMAT;
+        std::vector<uint8_t> dir(b + 44, b + 44 + (size_t)num_tables * 20u);   /* what is checked is what is used */
         uint32_t sfnt_off = 12u + (uint32_t)num_tables * 16u;
         uint64_t need = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = b + 44u + (size_t)i * 20u;
+            const uint8_t *e = dir.data() + (size_t)i * 20u;
             uint32_t off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12);
             if (clen > olen || (uint64_t)off + clen > data_size) return DWRITE_E_FILEFORMAT;
             need += ((uint64_t)olen + 3u) & ~3ull;
@@ -4171,7 +4181,7 @@ HRESULT dwrite_unpack_font_file(DWRITE_CONTAINER_TYPE_ container_type, const voi
         wr32(dst + 0, flavor); wr16(dst + 4, num_tables); wr16(dst + 6, sr); wr16(dst + 8, es); wr16(dst + 10, rs);
         uint32_t cur = sfnt_off;
         for (uint16_t i = 0; i < num_tables; i++) {
-            const uint8_t *e = b + 44u + (size_t)i * 20u;
+            const uint8_t *e = dir.data() + (size_t)i * 20u;
             uint32_t tag = be32(e + 0), off = be32(e + 4), clen = be32(e + 8), olen = be32(e + 12), csum = be32(e + 16);
             uint8_t *rec = dst + 12u + (size_t)i * 16u;
             wr32(rec + 0, tag); wr32(rec + 4, csum); wr32(rec + 8, cur); wr32(rec + 12, olen);
