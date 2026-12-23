@@ -4685,7 +4685,8 @@ public:
         /* the sound device, for the next connection: a device moniker's bag names it (bug: always the default one) */
         HRESULT WINAPI Load(IPropertyBag_r_ *bag, void *log) override
         {
-            if (!bag || !tt_probe_com_iface(bag)) return E_POINTER;
+            if (!bag) return S_OK;
+            if (!tt_probe_com_iface(bag)) return E_POINTER;
             GUID guid{};
             UINT id = WAVE_MAPPER_;
             VARIANT v;
@@ -4702,7 +4703,7 @@ public:
                 if (!bad) id = (UINT)v.lVal;
             }
             tt_VariantClear(&v);
-            if (bad) return E_INVALIDARG;
+            if (bad) return S_OK;   /* the device stays */
             tt::ScopedLock l(r_->dev_lock_);
             r_->ds_guid_ = guid;
             r_->wave_id_ = id;
@@ -4710,7 +4711,8 @@ public:
         }
         HRESULT WINAPI Save(IPropertyBag_r_ *bag, BOOL, BOOL) override
         {
-            if (!bag || !tt_probe_com_iface(bag)) return E_POINTER;
+            if (!bag) return S_OK;
+            if (!tt_probe_com_iface(bag)) return E_POINTER;
             VARIANT v;
             tt_VariantInit(&v);
             if (r_->dsound_) {

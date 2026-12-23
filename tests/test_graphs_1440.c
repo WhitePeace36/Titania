@@ -292,6 +292,7 @@ static IMoniker *stored(IMoniker *m)
     CHECK(at.QuadPart > 0 && at.QuadPart <= max.QuadPart, "Save wrote %lu bytes, GetSizeMax says %lu", (unsigned long)at.QuadPart, (unsigned long)max.QuadPart);
     IStream_Write(s, &end, 4, NULL);
     IStream_Seek(s, zero, STREAM_SEEK_SET, NULL);
+    CHECK(IMoniker_Load(m, s) == S_OK, "Load of a moniker that has a name");   /* (reads nothing: the next Load starts here) */
     CLSID c;
     CHECK(IMoniker_GetClassID(m, &c) == S_OK && CoCreateInstance(&c, NULL, CLSCTX_INPROC_SERVER, &IID_IMoniker, (void **)&back) == S_OK, "no empty moniker");
     if (back) CHECK(IMoniker_Load(back, s) == S_OK, "Load of the moniker");
@@ -314,6 +315,19 @@ static void part_sound(void)
     hr = connect_with(&CLSID_DSoundRender, &bag, &saved);
     CHECK(FAILED(hr), "a DirectSound device that is not there: %#lx", hr);
     CHECK(V_VT(&saved.v) == VT_BSTR && !lstrcmpiW(V_BSTR(&saved.v), none), "Save gives another DSGuid");
+    /* no bag, or one with something that is no device: S_OK, and the device stays */
+    IPersistPropertyBag *pp = NULL;
+    CHECK(CoCreateInstance(&CLSID_DSoundRender, NULL, CLSCTX_INPROC_SERVER, &IID_IPersistPropertyBag, (void **)&pp) == S_OK, "no IPersistPropertyBag");
+    if (pp) {
+        CHECK(IPersistPropertyBag_Load(pp, &bag.b, NULL) == S_OK && IPersistPropertyBag_Load(pp, NULL, NULL) == S_OK && IPersistPropertyBag_Save(pp, NULL, TRUE, TRUE) == S_OK, "Load and Save without a bag");
+        V_BSTR(&bag.v) = SysAllocString(L"no device");
+        CHECK(IPersistPropertyBag_Load(pp, &bag.b, NULL) == S_OK, "Load of a DSGuid that is no GUID");
+        V_VT(&bag.v) = VT_I4;
+        CHECK(IPersistPropertyBag_Load(pp, &bag.b, NULL) == S_OK, "Load of a DSGuid that is a number");
+        VariantClear(&saved.v);
+        CHECK(IPersistPropertyBag_Save(pp, &saved.b, TRUE, TRUE) == S_OK && V_VT(&saved.v) == VT_BSTR && !lstrcmpiW(V_BSTR(&saved.v), none), "the device did not stay");
+        IPersistPropertyBag_Release(pp);
+    }
     bag.name = saved.name = L"WaveOutId";
     V_VT(&bag.v) = VT_I4; V_I4(&bag.v) = -1;
     hr = connect_with(&CLSID_AudioRender, &bag, &saved);

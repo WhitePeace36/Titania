@@ -2492,9 +2492,10 @@ HRESULT WINAPI DeviceMonikerImpl::Save(void *pStm, BOOL)
 }
 HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
 {
+    if (pStm && !display_name_.empty()) return S_OK;   /* a moniker does not change: others may be reading it */
     ISeqStream_ds *stm = nullptr;
     if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
-    HRESULT hr = display_name_.empty() ? S_OK : E_UNEXPECTED;   /* a moniker does not change: others may be reading it */
+    HRESULT hr = S_OK;
     std::u16string name;
     while (hr >= 0) {
         char16_t c = 0;
