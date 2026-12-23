@@ -2370,8 +2370,8 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             struct tt_msgq *q = my_queue();
             if (q && q != &dead_queue) {
                 msgq_lock(q);
-                if (q->coalesce_mm_idx >= 0 && q->coalesce_mm_idx < QMAX &&
-                    q->ring[q->coalesce_mm_idx].message == WM_MOUSEMOVE) {
+                if (q->coalesce_mm_idx >= 0 &&
+                    q->e[q->coalesce_mm_idx].msg.message == WM_MOUSEMOVE) {
                     q->coalesce_mm_peeked = true;
                     __atomic_or_fetch(&q->changed, (uint32_t)QS_MOUSEMOVE_, __ATOMIC_RELEASE);
                 }

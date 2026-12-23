@@ -1169,10 +1169,22 @@ static void test_touch_pointer(void)
             while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) {
                 if (m.message == WM_TOUCH) { waiting++; if (!CloseTouchInputHandle((HTOUCHINPUT)m.lParam)) dead++; }
             }
-            CHECK(refused == 0 && waiting > 1000 && waiting < 4096 && dead == 0);
+            CHECK(refused == 0 && waiting == 5000 && dead == 0);   /* 10000 places for input (question 260); a touch takes two, WM_POINTERUPDATE and WM_TOUCH */
             memset(&ti_check, 0, sizeof ti_check);
             CHECK(GetTouchInputInfo(ht_live, 1, &ti_check, sizeof ti_check) && ti_check.dwID == 45);
             CHECK(CloseTouchInputHandle(ht_live));
+
+            /* A program that closes none: the oldest handles go, never one just made (bug: after 65536 touches the numbers came
+             * again, and the newest handle was taken for the oldest) */
+            HTOUCHINPUT newest = NULL;
+            int touches = 0, lost = 0;
+            for (int i = 0; i < 70000; i++) {
+                pInjectTouch(1, &tl);
+                while (PeekMessageW(&m, tw, 0, 0, PM_REMOVE)) if (m.message == WM_TOUCH) { newest = (HTOUCHINPUT)m.lParam; touches++; }
+                if (!GetTouchInputInfo(newest, 1, &ti_check, sizeof ti_check)) lost++;
+            }
+            if (lost) printf("  %d of %d touches without data\n", lost, touches);
+            CHECK(touches == 70000 && lost == 0);
 
             /* Injecting toward a destroyed touch window also does not leak or crash */
             HWND tw_gone = CreateWindowW(L"TitaniaPtrTestWnd", L"gone", WS_POPUP | WS_VISIBLE, 600, 100, 50, 50, NULL, NULL, pwc.hInstance, NULL);

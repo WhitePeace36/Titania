@@ -128,11 +128,12 @@ void tt_dcomp_window_changed(void);   /* dcomp.cpp: animations in a hidden, mini
 #define WS_HSCROLL 0x00100000
 #define SWP_NOREDRAW 0x8
 
-#define QMAX 16384
-static_assert((QMAX & (QMAX - 1)) == 0, "QMAX power of two");
-/* the posted messages a thread's queue takes from programs (recorded on Windows 11 26100, question 220), and the places of input
- * beside them, so that neither takes the other's: a key still arrives in a queue full of posted messages */
-enum { QPOST_MAX = 10000, QINPUT_MAX = 4096 };
+enum { QMIN = 64, QMAX = 32768 };   /* the ring's entries: at first, and what it grows to (doubling) */
+static_assert((QMAX & (QMAX - 1)) == 0 && (QMIN & (QMIN - 1)) == 0, "powers of two");
+/* the posted messages a thread's queue takes from programs, and the places of input beside them (recorded on Windows 11 26100,
+ * questions 220 and 260): neither takes the other's, all input still arrives in a queue full of posted messages */
+enum { QPOST_MAX = 10000, QINPUT_MAX = 10000 };
+enum : UINT { MSG_LAST = 0x1FFFF };   /* the numbers above are refused (recorded, question 261) */
 static_assert(QINPUT_MAX + QPOST_MAX < QMAX);
 typedef struct tt_timer {
     HWND hwnd;
@@ -186,16 +187,20 @@ static inline uint16_t input_src_pack(uint8_t dev, uint8_t org)
 {
     return (uint16_t)dev | ((uint16_t)org << 8);
 }
+struct msgq_entry {
+    MSG msg;
+    LPARAM extra;              /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
+    alignas(8) uint64_t xc;    /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
+    uint32_t pointer_frame_id; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
+    uint16_t qs;               /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
+    uint16_t input_src;        /* packed (device | (origin << 8)) (GetCurrentInputMessageSource) */
+    uint8_t hw;                /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
+};
 struct tt_msgq {
     uint32_t qlock;            /* 3-state futex mutex (0=free, 1=held, 2=contended; msgq_lock/unlock) */
-    MSG ring[QMAX];
-    uint8_t hw[QMAX];          /* 1: mouse input still to be hit-tested (WM_NCHITTEST) when retrieved */
-    uint16_t qs[QMAX];         /* the entry's QS_* class: posted (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) or input */
-    uint64_t xc[QMAX];         /* a key-down's characters for TranslateMessage (key_chars_pack), 0: none */
-    uint32_t pointer_frame_id[QMAX]; /* pointer frameId for QS_POINTER_ entries (0 for non-pointer messages) */
-    LPARAM extra[QMAX];        /* dwExtraInfo for hardware input entries (GetMessageExtraInfo) */
-    uint16_t input_src[QMAX];  /* packed (device | (origin << 8)) per slot (GetCurrentInputMessageSource) */
-    int head, tail;
+    int mask;                  /* entries of the ring - 1 */
+    struct msgq_entry *e;      /* the ring (malloc; msgq_grow): only under the lock */
+    int head, tail;            /* (equal: empty; read without the lock, too) */
     int n_of[14];              /* entries in the ring per QS_* bit (msgq_count) */
     int coalesce_mm_idx;       /* ring slot of last coalescable hardware WM_MOUSEMOVE (-1: none) */
     bool coalesce_mm_peeked;   /* true once PeekMessage(PM_NOREMOVE) exposed coalesce_mm_idx (blocks RIDEV_NOLEGACY drop while keeping coalescing) */
@@ -243,8 +248,8 @@ typedef struct { POINT ptReserved, ptMaxSize, ptMaxPosition, ptMinTrackSize, ptM
 typedef struct { HWND hwnd, hwndInsertAfter; int x, y, cx, cy; UINT flags; } WINDOWPOS;
 
 typedef struct { DWORD dwType, dwSize; HANDLE hDevice; WPARAM wParam; union { struct { USHORT usFlags, pad; USHORT usButtonFlags, usButtonData; ULONG ulRawButtons; LONG lLastX, lLastY; ULONG ulExtraInformation; } mouse; struct { USHORT MakeCode, Flags, Reserved, VKey; UINT Message; ULONG ExtraInformation; } kb; } d; } RAWINPUT;
-#define RAW_RING (4 * QINPUT_MAX)                           /* divides 1 << 24 */
-static_assert((1u << 24) % RAW_RING == 0, "the sequence numbers wrap with the ring");
+#define RAW_RING 16384                                      /* divides 1 << 24 */
+static_assert((1u << 24) % RAW_RING == 0 && RAW_RING > QINPUT_MAX, "the sequence numbers wrap with the ring; a full queue fits");
 struct raw_route { bool on; DWORD flags; HWND target; };
 #define SMTO_BLOCK_ 0x1
 #define SMTO_ABORTIFHUNG_ 0x2
@@ -436,7 +441,7 @@ void update_pointer_mode(void);   /* the pointer lock and ClipCursor confinement
 void pointer_mode_cache_invalidate_locked(void);   /* caller holds input_state_lock */
 bool pointer_message(UINT m, WPARAM wp, LPARAM lp);
 extern tt_window *pointer_window;
-void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp, uint16_t input_src = 0);
+void post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp);
 void post_mouse(tt_window *w, UINT msg, WPARAM extra);
 void post_raw(RAWINPUT *ri, bool remote_fg_consumed = false);
 void post_raw_key(uint8_t scan, bool ext, uint8_t vk, bool down);
@@ -456,6 +461,7 @@ static inline uint32_t qs_report(uint16_t qs)
 bool queue_input(tt_thread *t, HWND h, UINT m, WPARAM w, LPARAM l, bool hw = false, uint64_t xc = 0, uint16_t input_src = 0);
 struct tt_msgq *queue_of(tt_thread *t);
 WINAPI __attribute__((noinline, cold)) void msgq_lock_slow(uint32_t *lk);
+WINAPI bool msgq_grow(struct tt_msgq *q);
 WINAPI __attribute__((noinline, cold)) void msgq_unlock_wake(uint32_t *lk);
 WINAPI __attribute__((noinline, cold)) void msgq_nosuspend_leave_slow(void);
 WINAPI __attribute__((noinline, cold)) void thread_wake_ms(tt_thread *t);
@@ -767,29 +773,27 @@ static inline void msgq_count(struct tt_msgq *q, uint16_t qs, int d)
         __atomic_store_n(n, *n + d, __ATOMIC_RELEASE);
     }
 }
-static inline int msgq_used(const struct tt_msgq *q) { return (q->tail - q->head) & (QMAX - 1); }
-/* no place for one more entry of class qs. Posted ones (Titania posts the system's past QPOST_MAX) and Titania's own leave the
- * others' places alone: while fewer than QPOST_MAX are posted the ring is never full, PostMessage's fast path relies on it */
-static inline bool msgq_full(const struct tt_msgq *q, uint16_t qs)
+static inline int msgq_used(const struct tt_msgq *q) { return (q->tail - q->head) & q->mask; }
+/* room for n more entries of class qs (the ring grows for them). Posted ones (Titania posts the system's past QPOST_MAX) and
+ * Titania's own leave the others' places alone */
+static inline bool msgq_room(struct tt_msgq *q, uint16_t qs, unsigned n = 1)
 {
-    int used = msgq_used(q), other = used - msgq_n(q, QS_POSTMESSAGE_);
-    return used == QMAX - 1 || (!(qs & QS_POSTED_) && other >= (qs & QS_INTERNAL_ ? QMAX - 1 - QPOST_MAX : QINPUT_MAX - 1));
-}
-static inline void msgq_move(struct tt_msgq *q, int to, int from)
-{
-    q->ring[to] = q->ring[from]; q->hw[to] = q->hw[from]; q->qs[to] = q->qs[from]; q->xc[to] = q->xc[from];
-    q->pointer_frame_id[to] = q->pointer_frame_id[from]; q->extra[to] = q->extra[from]; q->input_src[to] = q->input_src[from];
+    unsigned used = (unsigned)msgq_used(q);
+    int other = (int)used - msgq_n(q, QS_POSTMESSAGE_);
+    if (used + n >= QMAX || (!(qs & QS_POSTED_) && other >= (qs & QS_INTERNAL_ ? QMAX - 1 - QPOST_MAX : QINPUT_MAX))) return false;
+    while (used + n > (unsigned)q->mask) if (!msgq_grow(q)) return false;
+    return true;
 }
 /* takes out every entry i with drop(i), in one pass; the others stay in order. The classes of those that went */
 template <class F> static uint16_t msgq_drop_if(struct tt_msgq *q, F drop)
 {
     uint16_t gone = 0;
     int w = q->head, mm = -1;
-    for (int r = q->head; r != q->tail; r = (r + 1) & (QMAX - 1)) {
-        if (drop(r)) { gone |= q->qs[r]; msgq_count(q, q->qs[r], -1); continue; }
+    for (int r = q->head; r != q->tail; r = (r + 1) & q->mask) {
+        if (drop(r)) { gone |= q->e[r].qs; msgq_count(q, q->e[r].qs, -1); continue; }
         if (r == q->coalesce_mm_idx) mm = w;
-        if (w != r) msgq_move(q, w, r);
-        w = (w + 1) & (QMAX - 1);
+        if (w != r) q->e[w] = q->e[r];
+        w = (w + 1) & q->mask;
     }
     q->coalesce_mm_idx = mm;
     if (mm < 0) q->coalesce_mm_peeked = false;

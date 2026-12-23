@@ -851,15 +851,15 @@ bool tt_post_ime_keys_then_call(HWND h, unsigned nback, unsigned ndel, void (*fn
      * first, the call is then the first input-ordered entry and stays behind the keys */
     unsigned n = nback * 3 + ndel * 2 + 1;
     msgq_lock(q);
-    if ((unsigned)msgq_used(q) + n >= QMAX || msgq_full(q, QS_INTERNAL_)) { msgq_unlock(q); return false; }   /* no room: the caller runs the rest now */
-    int start = (q->head - (int)n + QMAX) % QMAX;
+    if (!msgq_room(q, QS_INTERNAL_, n)) { msgq_unlock(q); return false; }   /* no room: the caller runs the rest now */
+    int start = (q->head - (int)n) & q->mask;
     int i = start;
     DWORD t = msg_time();
     auto put = [&](UINT m, WPARAM wp, LPARAM lp, uint16_t qs, uint64_t xc) {
-        q->ring[i] = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_get() };
-        q->hw[i] = false; q->qs[i] = qs; q->xc[i] = xc; q->pointer_frame_id[i] = 0; q->extra[i] = 0; q->input_src[i] = 0;
+        q->e[i].msg = (MSG){ m == TT_WM_CALL ? NULL : h, m, wp, lp, t, cursor_pos_get() };
+        q->e[i].hw = false; q->e[i].qs = qs; q->e[i].xc = xc; q->e[i].pointer_frame_id = 0; q->e[i].extra = 0; q->e[i].input_src = 0;
         msgq_count(q, qs, 1);
-        i = (i + 1) % QMAX;
+        i = (i + 1) & q->mask;
     };
     uint64_t none = key_chars_pack(nullptr, 0, false, false);   /* TranslateMessage adds nothing */
     for (unsigned k = 0; k < nback; k++) {
@@ -1094,9 +1094,8 @@ void tt_user_on_focus(tt_window *w, bool focused)
  * (so GetRawInputData works from WM_INPUT). An entry remembers its sequence number, so a handle whose
  * data was overwritten, or taken out by GetRawInputBuffer, is ERROR_INVALID_HANDLE (bug: 1024 entries,
  * no check: after a burst of high-rate mouse input an old WM_INPUT read a newer event's data). The ring
- * holds four full message queues: an entry is only made for a WM_INPUT that is queued (queue_raw), so
- * one flooded thread cannot overwrite its own queued events, and it takes four flooded queues to reach
- * another thread's. */
+ * holds more than a full message queue: an entry is only made for a WM_INPUT that is queued (queue_raw), so
+ * one flooded thread cannot overwrite its own queued events. */
 RAWINPUT tt_user32::raw_ring[RAW_RING];
 uint32_t tt_user32::raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
 static uint32_t raw_next = 1;
@@ -1230,18 +1229,18 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     if (msgq_n(q, QS_RAWINPUT_) && msgq_used(q) - msgq_n(q, QS_POSTMESSAGE_) >= QINPUT_MAX - 256 && ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
         bool merged = false;
         for (int r = q->tail; r != q->head; ) {
-            r = (r + QMAX - 1) % QMAX;
-            if (q->ring[r].message != WM_INPUT || !(q->qs[r] & QS_RAWINPUT_)) continue;
+            r = (r - 1) & q->mask;
+            if (q->e[r].msg.message != WM_INPUT || !(q->e[r].qs & QS_RAWINPUT_)) continue;
             pthread_mutex_lock(&raw_lock);
-            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
-            if (i >= 0 && q->ring[r].hwnd == h && q->ring[r].wParam == ri->wParam) {
+            int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
+            if (i >= 0 && q->e[r].msg.hwnd == h && q->e[r].msg.wParam == ri->wParam) {
                 RAWINPUT &o = raw_ring[i];
                 if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
                     o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
                     o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
-                    q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_get();
-                    q->extra[r] = ext;
-                    q->input_src[r] = raw_src;
+                    q->e[r].msg.time = msg_time(); q->e[r].msg.pt = cursor_pos_get();
+                    q->e[r].extra = ext;
+                    q->e[r].input_src = raw_src;
                     merged = true;
                 }
             }
@@ -1255,7 +1254,7 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
             return true;
         }
     }
-    if (msgq_full(q, qs)) {
+    if (!msgq_room(q, qs)) {
         msgq_unlock(q);
         TT_FIXME("message queue overflow: raw input dropped\n");
         return false;
@@ -1263,15 +1262,15 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri, bool remote_inje
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);
     pthread_mutex_unlock(&raw_lock);
-    q->ring[q->tail] = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
-    q->hw[q->tail] = false;
-    q->qs[q->tail] = qs;
-    q->xc[q->tail] = 0;
-    q->pointer_frame_id[q->tail] = 0;
-    q->extra[q->tail] = ext;
-    q->input_src[q->tail] = raw_src;
+    q->e[q->tail].msg = (MSG){ h, WM_INPUT, ri->wParam, (LPARAM)hr, msg_time(), cursor_pos_get() };
+    q->e[q->tail].hw = false;
+    q->e[q->tail].qs = qs;
+    q->e[q->tail].xc = 0;
+    q->e[q->tail].pointer_frame_id = 0;
+    q->e[q->tail].extra = ext;
+    q->e[q->tail].input_src = raw_src;
     msgq_count(q, qs, 1);
-    __atomic_store_n(&q->tail, (q->tail + 1) % QMAX, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->tail, (q->tail + 1) & q->mask, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
     msgq_unlock(q);
     wake_raw_target(t);
@@ -1433,10 +1432,10 @@ static uint64_t key_chars(HANDLE hkl, uint32_t evdev, uint8_t vk, uint32_t utf32
  * loop the ANSI code page (a double-byte character as two messages, lead byte first) and DispatchMessageW
  * translates for an ANSI procedure (bug: post_chars queued ANSI bytes by the window's kind, which a W loop
  * then saw, and an A loop on a builtin control got UTF-16 codes from GetMessageA) */
-void tt_user32::post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp, uint16_t input_src)
+void tt_user32::post_chars(tt_window *w, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
-    for (int i = 0; i < n; i++)
-        queue_post(w->thread, w->hwnd, msg, c[i], lp, false, 0, 0, 0, input_src);
+    /* like a program's: lost with error 1816 when 10000 messages wait (Windows 11 26100, question 260) */
+    for (int i = 0; i < n; i++) queue_post_slow_ms(w->thread, w->hwnd, msg, c[i], lp);
 }
 void tt_post_chars(HWND h, UINT msg, const WCHAR *c, int n, LPARAM lp)
 {
@@ -1501,9 +1500,10 @@ static void hotkey_portal_activated(uint64_t token)
     pthread_mutex_unlock(&hotkey_lock);
     if (pruned) tt_portal_shortcuts_sync(pgen, snap, hotkey_portal_activated);
     if (found)
-        queue_post(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)), false, QS_POSTED_ | QS_HOTKEY_);
+        queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
 }
-/* a key-down: a registered combination posts WM_HOTKEY and eats the key */
+/* a key-down: a registered combination posts WM_HOTKEY and eats the key (lost, too, when 10000 posted messages wait: Windows 11
+ * 26100, question 260) */
 bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
@@ -1515,7 +1515,7 @@ bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
         tt_hotkey hit = k;
         pthread_mutex_unlock(&hotkey_lock);
         if (!(repeat && (hit.mods & MOD_NOREPEAT_)))
-            queue_post(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)), false, QS_POSTED_ | QS_HOTKEY_);
+            queue_post_program(hit.thread, hit.hwnd, 0x0312 /* WM_HOTKEY */, (WPARAM)hit.id, (LPARAM)((hit.vk << 16) | (hit.mods & 0xF)));
         return true;
     }
     pthread_mutex_unlock(&hotkey_lock);

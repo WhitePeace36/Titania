@@ -169,7 +169,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
             if (q && q != &dead_queue) {
                 msgq_lock(q);
                 int idx = q->coalesce_mm_idx;
-                if (idx >= 0 && idx < QMAX && !q->coalesce_mm_peeked && q->head != q->tail && q->ring[idx].message == WM_MOUSEMOVE) {
+                if (idx >= 0 && !q->coalesce_mm_peeked && q->head != q->tail && q->e[idx].msg.message == WM_MOUSEMOVE) {
                     msgq_drop_if(q, [&](int r) { return r == idx; });
                     if (!msgq_n(q, QS_MOUSEMOVE_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_MOUSEMOVE_, __ATOMIC_ACQ_REL);
                 }
@@ -318,8 +318,8 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
     pthread_mutex_lock(&raw_lock);                           /* the ring, once for the whole scan (lock order: queue, ring) */
     msgq_drop_if(q, [&](int r) {
         bool keep = true;
-        if (q->ring[r].message == WM_INPUT && (q->qs[r] & QS_RAWINPUT_) && !next) {
-            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
+        if (q->e[r].msg.message == WM_INPUT && (q->e[r].qs & QS_RAWINPUT_) && !next) {
+            int i = raw_index_locked((uintptr_t)q->e[r].msg.lParam);
             if (!data) {                                     /* the size of the first block only */
                 if (i >= 0) { next = ohdr + raw_data_size(raw_ring[i]); found = true; }
             } else if (i < 0) keep = false;                  /* its data is gone: drop it */
@@ -335,7 +335,7 @@ static WINAPI __attribute__((noinline)) UINT get_raw_input_buffer_slow(void *dat
                     memcpy(o + ohdr, &ri.d, bsize - ohdr);
                     raw_tag[i] = 0;                          /* taken: GetRawInputData no longer finds it */
                     total += (bsize + 7) & ~7u;
-                    time = q->ring[r].time;
+                    time = q->e[r].msg.time;
                     count++;
                     keep = false;
                 }
@@ -374,7 +374,7 @@ static WINAPI TT_NOSP UINT tt_GetRawInputBuffer(void *data, UINT *size, UINT hdr
     return get_raw_input_buffer_slow(data, size);
 }
 /* a thread ends (process.cpp, on the thread, after DLL_THREAD_DETACH): its raw input scratch goes, and its
- * message queue when no window of it is left (bug: ~240 KB per thread that ever looked at messages was
+ * message queue when no window of it is left (bug: that of every thread that ever looked at messages was
  * never freed; SDL restarts its raw input thread per relative-mode toggle, review 85). Later posts to the
  * thread fail on the dead queue. Other threads hold a queue while they use it (queue_ref): a retired
  * queue is freed once nobody does, by this or a later thread end. */
@@ -403,7 +403,8 @@ static void free_queue(struct tt_msgq *q)
         x = n;
     }
     if (q->xwait_fd1 > 0) close(q->xwait_fd1 - 1);
-    munmap(q, sizeof *q);
+    free(q->e);
+    free(q);
     __atomic_sub_fetch(&queues_live, 1, __ATOMIC_RELAXED);
 }
 static void reap_retired(void)
@@ -521,6 +522,8 @@ static WINAPI INT_PTR tt_TitaniaXmTest(int what, HWND h, const void *in, UINT n,
     }
     return -1;
 }
+/* the PC "slept" ms now (a TITANIA_TEST_SUSPEND_OFFSET_MS the test sets off itself, once everything waits) */
+static WINAPI BOOL tt_TitaniaTestSlept(int ms) { if (!test_hooks_on()) return FALSE; __atomic_store_n(&tt_suspend_test_ms, ms, __ATOMIC_RELAXED); return TRUE; }
 static WINAPI int tt_TitaniaTestQueues(void) { return test_hooks_on() ? __atomic_load_n(&queues_live, __ATOMIC_RELAXED) : -1; }
 typedef struct { HANDLE hDevice; DWORD dwType; } RAWINPUTDEVICELIST;
 /* raw input devices: the mouse (1), the keyboard (2) and every game controller as a HID device
@@ -1117,7 +1120,7 @@ static WINAPI BOOL tt_BlockInput(BOOL b)
     return TRUE;
 }
 
-TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
+TT_EXPORTS("user32", user32_testhooks_rawinput, TT_X(TitaniaTestQueues), TT_X(TitaniaTestSlept), TT_X(TitaniaTestXwinSteal), TT_X(TitaniaXmTest))
 TT_EXPORTS("user32", user32_rawinput, TT_X(RegisterRawInputDevices), TT_X(GetRawInputData), TT_X(GetRawInputBuffer), TT_X(GetRawInputDeviceList),
     TT_X(GetRawInputDeviceInfoW), TT_X(GetRawInputDeviceInfoA), TT_X(GetRegisteredRawInputDevices), TT_X(DefRawInputProc), TT_X(TrackMouseEvent),
     TT_X(GetDoubleClickTime), TT_X(SwapMouseButton), TT_X(mouse_event), TT_X(keybd_event), TT_X(SendInput), TT_X(BlockInput))

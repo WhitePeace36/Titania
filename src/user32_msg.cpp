@@ -177,8 +177,15 @@ static WINAPI __attribute__((noinline, cold)) void broadcast_send(UINT m, WPARAM
     LRESULT r;
     for (HWND h : list) send_message_ex(h, m, w, l, from, flags, timeout, &r);
 }
+/* 0 with the error of a message that is refused for its number or, below WM_USER, for its pointer */
+static WINAPI __attribute__((noinline, cold)) BOOL refuse_message(UINT m)
+{
+    tt_set_last_error(m > MSG_LAST ? ERROR_INVALID_PARAMETER : 1159 /* ERROR_MESSAGE_SYNC_ONLY */);
+    return FALSE;
+}
 static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
+    if (__builtin_expect(m > MSG_LAST, 0)) return refuse_message(m);
     if (__builtin_expect(is_broadcast_hwnd(h), 0)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
     return send_message_from(h, m, w, l, from);
 }
@@ -191,6 +198,7 @@ static WINAPI TT_NOSP LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l
  * then. HWND_BROADCAST: every top-level window, each with the timeout; TRUE. */
 static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
+    if (m > MSG_LAST) return FALSE;   /* no error set (recorded, question 261) */
     if (f & ~(SMTO_BLOCK_ | SMTO_ABORTIFHUNG_ | SMTO_NOTIMEOUTIFNOTHUNG_ | SMTO_ERRORONEXIT_)) return FALSE;
     NTSTATUS pst = 0;
     if (r && !tt_probe_write_range(r, sizeof *r, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -296,6 +304,7 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
  * thread's gets it as a sent message without the sender waiting */
 static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from, bool broadcast = false)
 {
+    if (m > MSG_LAST) return refuse_message(m);
     if (is_broadcast_hwnd(h)) {                   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window */
         if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
@@ -445,22 +454,19 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
     DWORD ts = (DWORD)((tt_qpc_fast_100ns() + tt_tick_offset_100ns) / 10000);
     POINT pt = cursor_pos_get();
     msgq_lock(q);
-    int slot = q->tail, posted = msgq_n(q, QS_POSTMESSAGE_);
-    if (__builtin_expect(posted >= QPOST_MAX, 0)) {   /* (fewer: the ring has room, msgq_full) */
+    int slot = q->tail, next = (slot + 1) & q->mask, posted = msgq_n(q, QS_POSTMESSAGE_);
+    if (__builtin_expect(next == q->head || posted >= QPOST_MAX, 0)) {   /* the ring has to grow, or the limit is reached */
         msgq_unlock(q);
         if (ref_held) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
         return queue_post_slow_ms(t, h, m, wp, lp);
     }
-    MSG *dst = &q->ring[slot];
-    dst->hwnd = h; dst->message = m; dst->wParam = wp; dst->lParam = lp; dst->time = ts; dst->pt = pt;
-    q->hw[slot] = 0;
-    q->qs[slot] = QS_POSTED_;
+    struct msgq_entry *e = &q->e[slot];
+    e->msg.hwnd = h; e->msg.message = m; e->msg.wParam = wp; e->msg.lParam = lp; e->msg.time = ts; e->msg.pt = pt;
+    e->extra = 0; e->xc = 0;
+    e->pointer_frame_id = 0; e->qs = QS_POSTED_; e->input_src = 0;   /* (side by side: one store) */
+    e->hw = 0;
     __atomic_store_n(&q->n_of[__builtin_ctz(QS_POSTMESSAGE_)], posted + 1, __ATOMIC_RELEASE);
-    q->xc[slot] = 0;
-    q->pointer_frame_id[slot] = 0;
-    q->extra[slot] = 0;
-    q->input_src[slot] = 0;
-    __atomic_store_n(&q->tail, (slot + 1) & (QMAX - 1), __ATOMIC_RELEASE);
+    __atomic_store_n(&q->tail, next, __ATOMIC_RELEASE);
     __atomic_or_fetch(&q->changed, (uint32_t)QS_POSTED_, __ATOMIC_RELEASE);
     msgq_unlock(q);   /* (a full barrier: a waiter counted in msg_waiting before it looked) */
     if (__builtin_expect(__atomic_load_n(&t->msg_waiting, __ATOMIC_SEQ_CST) != 0 ||
@@ -469,10 +475,14 @@ static inline __attribute__((always_inline)) BOOL queue_post_fast_ms(tt_thread *
     if (__builtin_expect(ref_held, 0)) __atomic_sub_fetch(&q->users, 1, __ATOMIC_RELEASE);
     return TRUE;
 }
+/* a number above MSG_LAST; or a pointer, which would outlive what it points at: Windows refuses these even for the own thread */
+static inline __attribute__((always_inline)) bool post_refused(UINT m, WPARAM wp, LPARAM lp)
+{
+    return __builtin_expect(m - 0x0400u > MSG_LAST - 0x0400u, 0) && (m > MSG_LAST || pointer_message_winapi(m, wp, lp));
+}
 WINAPI TT_NOSP BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
-    /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
-    if (__builtin_expect(m < 0x0400u && pointer_message_winapi(m, wp, lp), 0)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
+    if (__builtin_expect(post_refused(m, wp, lp), 0)) return refuse_message(m);
     if (!h) {
         tt_thread *me = tt_current();
         if (__builtin_expect(me != NULL, 1)) return queue_post_fast_ms(me, NULL, m, wp, lp);
@@ -529,10 +539,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL post_thread_message_slow(DWOR
 }
 static WINAPI TT_NOSP BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
-    if (__builtin_expect(m < 0x0400u && pointer_message_winapi(m, wp, lp), 0)) {
-        tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
-        return FALSE;
-    }
+    if (__builtin_expect(post_refused(m, wp, lp), 0)) return refuse_message(m);
     tt_thread *me = tt_current();
     if (__builtin_expect(me != NULL && (DWORD)me->tid == tid, 1))
         return queue_post_fast_ms(me, NULL, m, wp, lp);
@@ -634,18 +641,14 @@ bool tt_user32::hwnd_matches(HWND filter, HWND h)
 static bool range_matches(UINT fmin, UINT fmax, UINT m) { return (!fmin && !fmax) || (m >= fmin && m <= fmax); }
 void tt_user32::remove_entry(struct tt_msgq *q, int i)
 {
-    msgq_count(q, q->qs[i], -1);
+    msgq_count(q, q->e[i].qs, -1);
     if (q->coalesce_mm_idx >= 0) {
         if (q->coalesce_mm_idx == i) { q->coalesce_mm_idx = -1; q->coalesce_mm_peeked = false; }
-        else if (((q->coalesce_mm_idx - q->head + QMAX) % QMAX) < ((i - q->head + QMAX) % QMAX))
-            q->coalesce_mm_idx = (q->coalesce_mm_idx + 1) % QMAX;
+        else if (((q->coalesce_mm_idx - q->head) & q->mask) < ((i - q->head) & q->mask))
+            q->coalesce_mm_idx = (q->coalesce_mm_idx + 1) & q->mask;
     }
-    for (int j = i; j != q->head; ) { int p = (j - 1) & (QMAX - 1); msgq_move(q, j, p); j = p; }
-    int head = (q->head + 1) & (QMAX - 1);
-    /* empty (the queue's own thread took the last one): from the start again, so that a thread that keeps up with its messages uses
-     * the first page of each array, not the whole ring in turn */
-    if (head == q->tail) { head = 0; __atomic_store_n(&q->tail, 0, __ATOMIC_RELEASE); }
-    __atomic_store_n(&q->head, head, __ATOMIC_RELEASE);
+    for (int j = i; j != q->head; ) { int p = (j - 1) & q->mask; q->e[j] = q->e[p]; j = p; }
+    __atomic_store_n(&q->head, (q->head + 1) & q->mask, __ATOMIC_RELEASE);
 }
 /* the QS_* bits of the entries in the ring. An input-ordered internal message behind a key cannot run yet: not one for MsgWait to run */
 static uint32_t entry_bits_locked(struct tt_msgq *q)
@@ -658,10 +661,10 @@ static uint32_t entry_bits_locked(struct tt_msgq *q)
         return b & QS_POSTMESSAGE_ ? b | QS_ALLPOSTMESSAGE_ : b;
     }
     bool key_before = false;
-    for (int i = q->head; i != q->tail; i = (i + 1) & (QMAX - 1)) {
-        uint32_t r = qs_report(q->qs[i]);
-        if ((q->qs[i] & QS_INTERNAL_) && (q->qs[i] & QS_KEY_) && key_before) r &= ~(uint32_t)QS_INTERNAL_;
-        if (key_class(q->qs[i], q->ring[i].message)) key_before = true;
+    for (int i = q->head; i != q->tail; i = (i + 1) & q->mask) {
+        uint32_t r = qs_report(q->e[i].qs);
+        if ((q->e[i].qs & QS_INTERNAL_) && (q->e[i].qs & QS_KEY_) && key_before) r &= ~(uint32_t)QS_INTERNAL_;
+        if (key_class(q->e[i].qs, q->e[i].msg.message)) key_before = true;
         b |= r;
     }
     return b;
@@ -684,9 +687,9 @@ extern "C" void tt_user32_purge_window_msgs(tt_thread *t, HWND h)
     if (!q || q == &dead_queue) return;
     msgq_lock(q);
     uint16_t dropped_qs = msgq_drop_if(q, [&](int i) {
-        if ((q->qs[i] & QS_INTERNAL_) || q->ring[i].hwnd != h) return false;
-        if (q->ring[i].message == WM_QUIT && !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
-            q->quit_code = (int)q->ring[i].wParam;
+        if ((q->e[i].qs & QS_INTERNAL_) || q->e[i].msg.hwnd != h) return false;
+        if (q->e[i].msg.message == WM_QUIT && !__atomic_load_n(&q->quit, __ATOMIC_ACQUIRE)) {
+            q->quit_code = (int)q->e[i].msg.wParam;
             __atomic_store_n(&q->quit, true, __ATOMIC_RELEASE);
             __atomic_or_fetch(&q->changed, QS_POSTMESSAGE_ | QS_ALLPOSTMESSAGE_, __ATOMIC_ACQ_REL);
         }
@@ -744,33 +747,34 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     for (int pass = 0; pass < 2; pass++) {   /* 0: posted (and internal), 1: hardware input */
         int i = q->head;
         /* nothing of the pass there: not walked (with one of Titania's own there both are: a key counts in the first pass, too) */
-        if ((pass || !(q->qs[i] & QS_POSTED_)) && !msgq_n(q, QS_INTERNAL_) &&
+        if ((pass || !(q->e[i].qs & QS_POSTED_)) && !msgq_n(q, QS_INTERNAL_) &&
             msgq_n(q, QS_POSTMESSAGE_) + msgq_n(q, QS_TIMER_) == (pass ? msgq_used(q) : 0)) i = q->tail;
-        for (; i != q->tail; i = (i + 1) & (QMAX - 1)) {
-            MSG *m = &q->ring[i];
-            uint16_t c = q->qs[i];
-            int pos = (i - q->head) & (QMAX - 1);
+        for (; i != q->tail; i = (i + 1) & q->mask) {
+            const struct msgq_entry *x = &q->e[i];
+            const MSG *m = &x->msg;
+            uint16_t c = x->qs;
+            auto pos = [&] { return (i - q->head) & q->mask; };
             if (c & QS_INTERNAL_) {
                 if (pass != ((c & QS_KEY_) ? 1 : 0)) continue;   /* any filter; input-ordered ones with the input */
-                if ((c & QS_KEY_) && key_skipped < pos) continue;
+                if ((c & QS_KEY_) && key_skipped < pos()) continue;
             } else {
                 if (pass == 0 ? !(c & (QS_POSTED_ | QS_TIMER_)) : (c & (QS_POSTED_ | QS_TIMER_))) continue;
                 if (!(c & mask) || !hwnd_matches(filter, m->hwnd) || !range_matches(fmin, fmax, m->message)) {
-                    if (key_class(c, m->message) && pos < key_skipped) key_skipped = pos;
+                    if (key_class(c, m->message) && pos() < key_skipped) key_skipped = pos();
                     continue;
                 }
             }
             *out = *m;
-            if (hw) *hw = q->hw[i];
-            if (extra) *extra = q->extra[i];
-            if (in_src) *in_src = c & QS_INTERNAL_ ? (uint16_t)SRC_INTERNAL : q->input_src[i];
-            if (q->xc[i]) key_chars_stash(out, q->xc[i]);   /* for TranslateMessage */
+            if (hw) *hw = x->hw;
+            if (extra) *extra = x->extra;
+            if (in_src) *in_src = c & QS_INTERNAL_ ? (uint16_t)SRC_INTERNAL : x->input_src;
+            if (x->xc) key_chars_stash(out, x->xc);   /* for TranslateMessage */
             /* mouse input stays queued until hit-tested and past WH_MOUSE (dropped before HCBT_CLICKSKIPPED); queued: the caller drops it */
-            bool defer_rm = (c & (QS_MOUSEMOVE_ | QS_MOUSEBUTTON_)) && (q->hw[i] || (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_)));
+            bool defer_rm = (c & (QS_MOUSEMOVE_ | QS_MOUSEBUTTON_)) && (x->hw || (__atomic_load_n(&hook_mask, __ATOMIC_RELAXED) & HOOK_BIT(WH_MOUSE_)));
             *queued = !(c & QS_INTERNAL_) && (!remove || defer_rm);
             if ((remove && !defer_rm) || (c & QS_INTERNAL_)) {
-                if ((c & QS_POINTER_) && q->pointer_frame_id[i])
-                    pointer_note_retrieved(q->pointer_frame_id[i], (uint16_t)(out->wParam & 0xFFFFu));
+                if ((c & QS_POINTER_) && x->pointer_frame_id)
+                    pointer_note_retrieved(x->pointer_frame_id, (uint16_t)(out->wParam & 0xFFFFu));
                 remove_entry(q, i);
                 if (c & QS_INTERNAL_) internal_left_locked(q, c);
                 else if (pass == 0 && (mask & QS_POSTMESSAGE_)) quit_qs_sticky = false;
@@ -843,8 +847,9 @@ paint:
             return true;
         }
     }
-    /* timers last (min-heap: O(log M) unfiltered, due-prefix DFS when filtered) */
-    if ((mask & QS_TIMER_) && timer_due && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
+    /* timers last (min-heap: O(log M) unfiltered, due-prefix DFS when filtered); none while the posted messages are at their limit
+     * (Windows 11 26100, question 260: not even asked for by its number) */
+    if ((mask & QS_TIMER_) && timer_due && msgq_n(q, QS_POSTMESSAGE_) < QPOST_MAX && (range_matches(fmin, fmax, WM_TIMER) || range_matches(fmin, fmax, 0x0118 /* WM_SYSTIMER */))) {
         msgq_lock(q);
         tt_timer_store *ts = q->timer_store;
         if (ts && !ts->heap.empty()) {
@@ -881,17 +886,17 @@ paint:
                     timers_changed_locked(q);
                 } else {
                     /* Materialize peeked timer at ring tail so messages posted later do not preempt it (user32:msg:14777). */
-                    if (!msgq_full(q, QS_TIMER_)) {
+                    if (msgq_room(q, QS_TIMER_)) {
                         int slot = q->tail;
-                        q->ring[slot] = *out;
-                        q->hw[slot] = false;
-                        q->qs[slot] = QS_TIMER_;
-                        q->xc[slot] = 0;
-                        q->pointer_frame_id[slot] = 0;
-                        q->extra[slot] = 0;
-                        q->input_src[slot] = 0;
+                        q->e[slot].msg = *out;
+                        q->e[slot].hw = false;
+                        q->e[slot].qs = QS_TIMER_;
+                        q->e[slot].xc = 0;
+                        q->e[slot].pointer_frame_id = 0;
+                        q->e[slot].extra = 0;
+                        q->e[slot].input_src = 0;
                         msgq_count(q, QS_TIMER_, 1);
-                        __atomic_store_n(&q->tail, (slot + 1) % QMAX, __ATOMIC_RELEASE);
+                        __atomic_store_n(&q->tail, (slot + 1) & q->mask, __ATOMIC_RELEASE);
                         hit->due = timer_next_due(hit, now);
                         heap_update(ts->heap, hit->heap_idx, old_due);
                         timers_changed_locked(q);
@@ -949,7 +954,7 @@ static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
     uint64_t earliest = __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE);
-    if (earliest == ~0ull) return -1;
+    if (earliest == ~0ull || msgq_n(q, QS_POSTMESSAGE_) >= QPOST_MAX) return -1;   /* (peek_queue gives none) */
     bool want_t = range_matches(fmin, fmax, WM_TIMER), want_s = range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */);
     if (!want_t && !want_s) return -1;
     uint64_t now = now_100ns();
@@ -1261,9 +1266,9 @@ void tt_user32::drop_input(const MSG *m)
 {
     struct tt_msgq *q = my_queue();
     msgq_guard l(q);
-    for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
-        const MSG &e = q->ring[i];
-        if ((q->qs[i] & (QS_POSTED_ | QS_INTERNAL_)) || e.hwnd != m->hwnd || e.message != m->message || e.wParam != m->wParam || e.lParam != m->lParam || e.time != m->time) continue;
+    for (int i = q->head; i != q->tail; i = (i + 1) & q->mask) {
+        const MSG &e = q->e[i].msg;
+        if ((q->e[i].qs & (QS_POSTED_ | QS_INTERNAL_)) || e.hwnd != m->hwnd || e.message != m->message || e.wParam != m->wParam || e.lParam != m->lParam || e.time != m->time) continue;
         remove_entry(q, i);
         return;
     }
@@ -1557,11 +1562,11 @@ static void drain_internal(struct tt_msgq *q)
     for (;;) {
         MSG m; bool found = false, key_before = false;
         msgq_lock(q);
-        for (int i = q->head; i != q->tail; i = (i + 1) % QMAX) {
-            uint16_t c = q->qs[i];
-            if (!(c & QS_INTERNAL_)) { if (key_class(c, q->ring[i].message)) key_before = true; continue; }
+        for (int i = q->head; i != q->tail; i = (i + 1) & q->mask) {
+            uint16_t c = q->e[i].qs;
+            if (!(c & QS_INTERNAL_)) { if (key_class(c, q->e[i].msg.message)) key_before = true; continue; }
             if ((c & QS_KEY_) && key_before) continue;
-            m = q->ring[i]; remove_entry(q, i); internal_left_locked(q, c); found = true; break;
+            m = q->e[i].msg; remove_entry(q, i); internal_left_locked(q, c); found = true; break;
         }
         msgq_unlock(q);
         if (!found) return;
@@ -1686,7 +1691,7 @@ static WINAPI __attribute__((noinline, cold)) BOOL translate_keydown_slow(const 
     LPARAM lp = m->lParam & ~((LPARAM)1 << 31);
     if (n > 0) {
         tt_window *w = tt_window_get(m->hwnd);
-        if (w) post_chars(w, msg, c, n, lp, 0);   /* Win11: WM_CHAR/WM_SYSCHAR/WM_*DEADCHAR report IMDT_UNAVAILABLE/IMO_UNAVAILABLE */
+        if (w) post_chars(w, msg, c, n, lp);   /* Win11: WM_CHAR/WM_SYSCHAR/WM_*DEADCHAR report IMDT_UNAVAILABLE/IMO_UNAVAILABLE */
         else for (int i = 0; i < n; i++) tt_PostMessageW(m->hwnd, msg, c[i], lp);
     }
     return TRUE;
@@ -1754,6 +1759,7 @@ static WINAPI TT_NOSP LRESULT dispatch_message(const MSG *m, bool unicode)
     UINT msg = m->message;
     WPARAM wp = m->wParam;
     LPARAM lp = m->lParam;
+    if (__builtin_expect(msg > MSG_LAST, 0)) return refuse_message(msg);
     if (__builtin_expect((msg == WM_TIMER || (msg == 0x0118 /* WM_SYSTIMER */ && lp == (LPARAM)(uintptr_t)tme_hover_timer_proc)) && lp, 0))
         return dispatch_timer_slow(m);
     HWND hwnd = m->hwnd;
@@ -1829,7 +1835,7 @@ static void purge_materialized_timer_locked(struct tt_msgq *q, HWND h, UINT_PTR 
 {
     if (!msgq_n(q, QS_TIMER_)) return;
     UINT tmsg = sys ? 0x0118u : (UINT)WM_TIMER;
-    if (msgq_drop_if(q, [&](int r) { return q->qs[r] == QS_TIMER_ && q->ring[r].message == tmsg && q->ring[r].hwnd == h && q->ring[r].wParam == id; }))
+    if (msgq_drop_if(q, [&](int r) { return q->e[r].qs == QS_TIMER_ && q->e[r].msg.message == tmsg && q->e[r].msg.hwnd == h && q->e[r].msg.wParam == id; }))
         internal_left_locked(q, QS_TIMER_);
 }
 /* the queue-lock work of SetTimer / KillTimer: no TEB, no LastError (err), so that window_timer can run on the Wayland thread */

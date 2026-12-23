@@ -97,7 +97,8 @@ constexpr UINT32 MAX_TOUCHPAD_COUNT_       = 5;
 constexpr size_t MAX_POINTER_DEVICES       = 64;
 constexpr size_t MAX_POINTER_FRAMES        = 64;
 constexpr size_t MAX_HISTORY_PER_POINTER   = 32;
-constexpr size_t MAX_TOUCH_HANDLES         = 4 * QINPUT_MAX;   /* more than queues hold: a waiting WM_TOUCH keeps its data */
+constexpr size_t MAX_TOUCH_HANDLES         = 16384;   /* more than a queue holds: a waiting WM_TOUCH keeps its data */
+static_assert(MAX_TOUCH_HANDLES > QINPUT_MAX);
 constexpr size_t MAX_NOTIFY_WINDOWS        = 256;
 constexpr int HIMETRIC_PER_INCH            = 2540;
 constexpr uint8_t TOUCH_REGISTERED         = 0x80;   /* tt_window.touch: registered, plus TWF_* flags */
@@ -309,7 +310,7 @@ PointerDevice touch_inj_dev = {};
 bool touch_inj_ready = false;
 
 std::deque<PointerFrame> frame_ring;     /* chronological order, capped at MAX_POINTER_FRAMES */
-std::map<HANDLE, std::vector<TOUCHINPUT_>> touch_handles;   /* in the order made; capped at MAX_TOUCH_HANDLES (programs that close none) */
+std::map<HANDLE, std::vector<TOUCHINPUT_>> touch_handles;   /* capped at MAX_TOUCH_HANDLES (programs that close none) */
 std::vector<DevNotifyEntry> dev_notify_windows;
 std::vector<WndGesture> gesture_cfgs;
 std::vector<GestureHandleEntry> gesture_handles;
@@ -523,13 +524,15 @@ static HANDLE alloc_device_handle_locked()
 
 static HANDLE alloc_touch_handle_locked(std::vector<TOUCHINPUT_> &&inputs)
 {
-    if (touch_handles.size() >= MAX_TOUCH_HANDLES)
-        touch_handles.erase(touch_handles.begin());
+    if (touch_handles.size() >= MAX_TOUCH_HANDLES) {   /* the oldest goes: the first one from the next number on, round the end */
+        auto old = touch_handles.lower_bound((HANDLE)(uintptr_t)(0x54490000u + (next_touch_seq & 0xFFFFFu)));
+        touch_handles.erase(old != touch_handles.end() ? old : touch_handles.begin());
+    }
     HANDLE h = nullptr;
     for (;;) {
         uint32_t seq = next_touch_seq++ & 0xFFFFFu;
         if (!seq) continue;
-        h = (HANDLE)(uintptr_t)(0x54490000u | seq);
+        h = (HANDLE)(uintptr_t)(0x54490000u + seq);
         if (!touch_handles.count(h)) break;
     }
     touch_handles.emplace(h, std::move(inputs));
@@ -1864,8 +1867,8 @@ static WINAPI BOOL tt_SkipPointerFrameMessages(UINT32 pointerId)
     msgq_lock(q);
     if (msgq_n(q, QS_POINTER_))
         msgq_drop_if(q, [&](int r) {
-            return (q->qs[r] & QS_POINTER_) && q->pointer_frame_id[r] == target_fid &&
-                   q->ring[r].message >= WM_NCPOINTERUPDATE_ && q->ring[r].message <= WM_POINTERHWHEEL_;
+            return (q->e[r].qs & QS_POINTER_) && q->e[r].pointer_frame_id == target_fid &&
+                   q->e[r].msg.message >= WM_NCPOINTERUPDATE_ && q->e[r].msg.message <= WM_POINTERHWHEEL_;
         });
     if (!msgq_n(q, QS_POINTER_)) __atomic_and_fetch(&q->changed, ~(uint32_t)QS_POINTER_, __ATOMIC_ACQ_REL);
     msgq_unlock(q);
