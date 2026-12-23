@@ -30,7 +30,7 @@
 #include "gdi.h"
 #include "xwindow.h"
 #include "util/dib.h"
-#include "util/exact_name.h"
+#include "util/host_name.h"
 #include "util/fd_io.h"
 #include "util/file_url.h"
 #include "util/k32_alloc.h"
@@ -419,10 +419,9 @@ std::string hdrop_from_urilist(const std::string &l)
         if (!line.empty() && line.back() == '\r') line.pop_back();
         std::string path;
         if (line.empty() || line[0] == '#' || !tt_posix_file_uri_to_path(line, path)) continue;
-        char *w = tt_unix_to_win_exact(path.c_str());
-        if (!w) continue;
-        files += utf16(w); files += u'\0';
-        free(w);
+        auto w = tt_win_name_of_host(path);
+        if (w.empty()) continue;
+        files.append((const char16_t *)w.c_str(), w.size() + 1);
     }
     if (files.empty()) return std::string();
     files += u'\0';
@@ -2268,7 +2267,8 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         pub_gen = __atomic_add_fetch(&local_pub_gen, 1, __ATOMIC_ACQ_REL);
         shm_blob = serialize_clip_shm();
     }
-    uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, 1, 1, false);
+    gap();
+    uint32_t seq = publish_clip_shm(std::move(shm_blob), pub_gen, -1, 1, 1, true);   /* (its window may have closed it meanwhile) */
     if (seq) {
         tt::ScopedLock l(clip_lock);
         advance_local_shm_seq(seq, true);

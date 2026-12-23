@@ -6,7 +6,7 @@
  *   threads  a window thread that ends without a look at its queue: the drag's source and a program that pastes get their answer
  *   names    pasted files whose names Windows changes ("foo.", a folder "R.E.M.") open the right file
  *   race     FORMATETC.cfFormat changes during GetData
- * "open?": the other process: exit code 0, or the error of OpenClipboard; "hold": it holds the clipboard open */
+ * "open?": the other process: opens the clipboard each time it is asked (other_opens); "hold": it holds the clipboard open */
 #define COBJMACROS
 #include <windows.h>
 #include <ole2.h>
@@ -33,13 +33,31 @@ static HANDLE child(const char *arg)
     return pi.hProcess;
 }
 static DWORD ended(HANDLE h) { DWORD c = ~0u; CHECK(WaitForSingleObject(h, 10000) == WAIT_OBJECT_0); GetExitCodeProcess(h, &c); CloseHandle(h); return c; }
-static DWORD other_opens(void) { return ended(child("open?")); }
+/* one other process answers every time: 0, or the error of its OpenClipboard */
+static HANDLE ask, answer;
+enum { LEAVE = 0x1440 };
+static volatile DWORD *answered;
+static BOOL asking(void)
+{
+    HANDLE m = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, sizeof *answered, "clip1440 value");
+    ask = CreateEventA(NULL, FALSE, FALSE, "clip1440 ask"); answer = CreateEventA(NULL, FALSE, FALSE, "clip1440 answer");
+    return ask && answer && m && (answered = MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, 0)) != NULL;
+}
+static DWORD other_opens(void)
+{
+    *answered = ~0u;
+    SetEvent(ask);
+    CHECK(WaitForSingleObject(answer, 10000) == WAIT_OBJECT_0);
+    return *answered;
+}
 
 static int draws;
 static BOOL draw_leaves;
 static jmp_buf back;
+static void (*on_destroy)(void);
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_DESTROY && on_destroy) on_destroy();
     if (m == WM_DRAWCLIPBOARD) { draws++; if (draw_leaves) longjmp(back, 1); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
@@ -76,12 +94,24 @@ static DWORD WINAPI reopener(void *p)
     CloseClipboard();
     return 0;
 }
+static DWORD WINAPI emptier(void *p)   /* stopped in EmptyClipboard, which it calls in the window's WM_DESTROY */
+{
+    (void)p;
+    if (!OpenClipboard(open_wnd)) return 1;
+    SetEvent(opened);
+    WaitForSingleObject(go_on, 10000);
+    stop_at_gap(0);
+    return EmptyClipboard() ? 0 : 2;
+}
+static void empties(void) { SetEvent(go_on); CHECK(at_gap(0, 10000)); }
 static HANDLE thread(LPTHREAD_START_ROUTINE f, void *p) { return CreateThread(NULL, 0, f, p, 0, NULL); }
 static DWORD joined(HANDLE t) { DWORD c = ~0u; CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0); GetExitCodeThread(t, &c); CloseHandle(t); return c; }
 static void test_open(void)
 {
     opened = CreateEventW(NULL, FALSE, FALSE, NULL); go_on = CreateEventW(NULL, TRUE, FALSE, NULL);
     clip_test(0, (void *)gaps);
+    CHECK(asking());
+    HANDLE other = child("open?");
     CHECK(other_opens() == 0);
 
     /* one thread closes the clipboard while the owner's window goes with a format it never rendered */
@@ -133,6 +163,19 @@ static void test_open(void)
     let_go(0);
     CHECK(joined(a) == 0);
     CHECK(GetOpenClipboardWindow() == NULL && other_opens() == 0);
+
+    /* emptied for a window that is going: at its WM_DESTROY it is still there, at the end it is gone */
+    open_wnd = window();
+    ResetEvent(go_on);
+    a = thread(emptier, NULL);
+    CHECK(WaitForSingleObject(opened, 10000) == WAIT_OBJECT_0);
+    CHECK(other_opens() == ERROR_ACCESS_DENIED);
+    on_destroy = empties;
+    DestroyWindow(open_wnd);
+    on_destroy = NULL;
+    let_go(0);
+    CHECK(joined(a) == 0);
+    CHECK(GetOpenClipboardWindow() == NULL && other_opens() == 0);
     clip_test(0, NULL);
 
     /* the text of a Wayland program, mirrored by one process while another one has the clipboard open */
@@ -145,6 +188,9 @@ static void test_open(void)
     SetEvent(done);
     CHECK(ended(h) == 0);
     CHECK(OpenClipboard(NULL) && CloseClipboard());
+    *answered = LEAVE;
+    SetEvent(ask);
+    CHECK(ended(other) == 0);
 }
 
 /* ---- poll ---- */
@@ -358,7 +404,16 @@ static void test_race(void)
 int main(int argc, char **argv)
 {
     const char *part = argc > 1 ? argv[1] : "";
-    if (!strcmp(part, "open?")) { DWORD e = OpenClipboard(NULL) ? 0 : GetLastError(); if (!e) CloseClipboard(); return (int)e; }
+    if (!strcmp(part, "open?")) {
+        if (!asking()) return 1;
+        while (WaitForSingleObject(ask, 10000) == WAIT_OBJECT_0 && *answered != LEAVE) {
+            DWORD e = OpenClipboard(NULL) ? 0 : GetLastError();
+            if (!e) CloseClipboard();
+            *answered = e;
+            SetEvent(answer);
+        }
+        return *answered != LEAVE;
+    }
     if (!strcmp(part, "text")) {
         HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, 8);
         memcpy(GlobalLock(g), L"abc", 8); GlobalUnlock(g);

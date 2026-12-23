@@ -294,12 +294,13 @@ public:
         if (!f || !m) return E_INVALIDARG;
         FORMATETC_ fe;
         tt_read_once(fe, f);
-        const std::string *mime;
-        HRESULT hr = check(fe, &mime);
+        const std::string *found;
+        HRESULT hr = check(fe, &found);
         if (hr != S_OK) return hr;
+        const std::string mime = *found;   /* the program may release the object during the read */
         std::string b;
-        if (!offer_read(id_, mime->c_str(), b)) return E_UNEXPECTED_;
-        std::string d = tt_clip_import(fe.cfFormat, *mime, b);
+        if (!offer_read(id_, mime.c_str(), b)) return E_UNEXPECTED_;
+        std::string d = tt_clip_import(fe.cfFormat, mime, b);
         if (d.empty()) return E_UNEXPECTED_;
         m->tymed = TYMED_HGLOBAL; m->hGlobal = global_from(d); m->pUnkForRelease = nullptr;
         return m->hGlobal ? S_OK : E_OUTOFMEMORY;
@@ -751,7 +752,6 @@ void source_over(void *) { tt::ScopedLock l(drop_lock); src = source_state(); }
 /* a thread ends (its windows are gone): what is left in its queue is answered, and a drag it was in the middle of ends */
 void tt_ole_thread_exit(tt_thread *t)
 {
-    if (posted.empty() && src_posted.empty() && __atomic_load_n(&src.thread, __ATOMIC_RELAXED) != t) return;
     bool drag = false;
     for (;;) {
         dnd_event *e; src_event *s;
