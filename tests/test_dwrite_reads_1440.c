@@ -7,8 +7,9 @@
  * Inferred for Windows (the old runtime ended the process or gave random results in each of them): the results are those
  * of the first read. A change before the first read or between two calls counts for the next call.
  *
- * A program's object that is asked while the layout walks its ranges cannot change them (0x8007139F, inferred: the old
- * runtime went on for ever or used freed memory), and one that leaves a call for good leaves a layout that works.
+ * Recorded on Windows 11 10.0.26100 (sweep179): what the AddRef or Release of a drawing effect may do with the layout
+ * (q1440.effect.*, "rows", "addref", "gone") and how long names may be (q1440.names.*, "locale"). An object that leaves a
+ * call for good leaves a layout that works (inferred: the old runtime crashed or hung).
  *
  * No argument: every case but "length" (a run of its own: MALLOC_PERTURB_ would fill its 4 GB). "NAME": one of them. */
 #define COBJMACROS
@@ -160,10 +161,13 @@ static LONG CALLBACK leave_veh(EXCEPTION_POINTERS *e)
     if (e->ExceptionRecord->ExceptionCode == 0xE0001440) longjmp(g_out, 1);
     return EXCEPTION_CONTINUE_SEARCH;
 }
-/* a drawing effect. Its last Release makes all ranges the same (0), changes the layout and asks it (1), or leaves (2 and
- * more); its AddRef changes the ranges and asks the layout (1: in a SetXxx, 2: in an analysis), or leaves (3 and more) */
-static LONG g_refs, g_asked, g_refused;
+/* a drawing effect. Its last Release makes all ranges the same (0), changes the layout and asks it (1), or leaves (2 to 4);
+ * its AddRef changes the ranges and asks the layout (1), leaves (3 to 5), or asks the layout and that call is left half way
+ * (6). 9: the next one of them calls act(); 8: the last Release does, and AddRef and Release of the layout */
+static LONG g_refs, g_asked;
 static int g_last, g_hook;
+static int g_change;
+static void act(void);
 static ULONG STDMETHODCALLTYPE fx_addref(IUnknown *o)
 {
     int hook = g_hook; DWRITE_TEXT_METRICS m;
@@ -171,19 +175,27 @@ static ULONG STDMETHODCALLTYPE fx_addref(IUnknown *o)
     g_refs++;
     if (!hook) return g_refs;
     g_hook = 0;
+    if (hook == 9) { act(); return g_refs; }
+    if (hook == 6) {
+        g_change = 5;
+        if (!setjmp(g_out)) { IDWriteTextLayout_GetMetrics(g_lay, &m); CHECK(0, "the call came back"); }
+        return g_refs;
+    }
     if (hook >= 3) leave(hook - 3);
     g_asked++;
-    g_refused += IDWriteTextLayout_SetFontSize(g_lay, 12, g_all) == (HRESULT)0x8007139F;
-    HRESULT hr = IDWriteTextLayout_GetMetrics(g_lay, &m);
-    CHECK(hr == (hook == 1 ? S_OK : (HRESULT)0x8007139F), "GetMetrics %#lx", hr);
+    HRESULT hr = IDWriteTextLayout_SetFontSize(g_lay, 12, g_all), hr2 = IDWriteTextLayout_GetMetrics(g_lay, &m);
+    CHECK(!hr && !hr2, "SetFontSize %#lx, GetMetrics %#lx", hr, hr2);
     g_hook = hook;
     return g_refs;
 }
 static ULONG STDMETHODCALLTYPE fx_release(IUnknown *o)
 {
     (void)o;
-    if (--g_refs) return g_refs;
-    if (g_last >= 2) leave(g_last - 2);
+    --g_refs;
+    if (g_last == 9) { g_last = 0; act(); return g_refs; }
+    if (g_refs) return g_refs;
+    if (g_last == 8) { g_last = 0; IDWriteTextLayout_AddRef(g_lay); act(); IDWriteTextLayout_Release(g_lay); }
+    else if (g_last >= 2) leave(g_last - 2);
     else if (g_last) grow();
     else CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 12, g_all), "size");
     return 0;
@@ -192,7 +204,6 @@ static IUnknownVtbl fx_vtbl = { any_qi, fx_addref, fx_release };
 static IUnknown g_fx = { &fx_vtbl };
 /* at the next call. 1: grow. 2: the layout's last analysis alone holds the effect, whose Release does that after the call.
  * 3: vertical text. 4: an analysis asked for from here is left half way, and that caught here. 5: such a leave */
-static int g_change;
 static void change_layout(void)
 {
     int how = g_change;
@@ -277,39 +288,126 @@ static void case_release(void)
     IDWriteTextLayout_Release(g_lay);
 }
 
-/* ---- the AddRef of a drawing effect wants to change the ranges, while SetDrawingEffect, SetFontSize or an analysis is at work on them */
+/* ---- the AddRef or Release of a drawing effect changes or asks the layout that is at work on its ranges. The numbers are those
+ * of Windows 11 (sweep179): q1440.effect.<outer call>.<AddRef or Release>.<what it does>, ten times each length */
+enum { A_NONE, A_SIZE, A_WIDTH, A_METRICS, A_NO_EFFECT, A_ELSEWHERE, A_HIT, A_FAMILY, ACTS };
+static const struct { const char *outer; struct { short width, height, lines, size, effect /* 0 none, 1 given */; } want[ACTS]; } g_rows[] = {
+    { "SetDrawingEffect.AddRef",              { { 1379, 184, 1, 160, 1 }, { 3446, 460, 1, 400, 1 }, { 543, 552, 3, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1540, 198, 1, 160, 1 } } },
+    { "GetDrawingEffect.AddRef",              { { 1379, 184, 1, 160, 1 }, { 3446, 460, 1, 400, 1 }, { 543, 552, 3, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 0 }, { 1379, 184, 1, 160, 1 }, { 1379, 184, 1, 160, 1 }, { 1540, 198, 1, 160, 1 } } },
+    /* (the last and the third last: Windows is left with a layout of no lines, which is not wanted here) */
+    { "SetFontSize_part_of_the_range.AddRef", { { 1412, 230, 1, 160, 1 }, { 3280, 460, 1, 400, 1 }, { 565, 644, 3, 160, 1 }, { 1412, 230, 1, 160, 1 }, { 1412, 230, 1, 160, 0 }, { 0 }, { 1412, 230, 1, 160, 1 }, { 0 } } },
+    { "GetMetrics.AddRef",                    { { 1387, 195, 1, 160, 1 }, { 2926, 460, 1, 400, 1 }, { 548, 575, 3, 160, 1 }, { 1387, 195, 1, 160, 1 }, { 1387, 195, 1, 160, 0 }, { 1387, 195, 1, 160, 1 }, { 1387, 195, 1, 160, 1 }, { 1515, 201, 1, 160, 1 } } },
+    { "GetMetrics.Release",                   { { 1387, 195, 1, 160, 1 }, { 2926, 460, 1, 400, 1 }, { 548, 575, 3, 160, 1 }, { 1387, 195, 1, 160, 1 }, { 1387, 195, 1, 160, 0 }, { 1387, 195, 1, 160, 1 }, { 1387, 195, 1, 160, 1 }, { 1515, 201, 1, 160, 1 } } },
+};
+static IUnknownVtbl other_vtbl = { any_qi, any_ref, any_ref };
+static IUnknown g_other = { &other_vtbl };
+static int g_act;
+static HRESULT g_nested;
+static void act(void)
+{
+    DWRITE_TEXT_METRICS m; DWRITE_HIT_TEST_METRICS h; BOOL t, in; DWRITE_TEXT_RANGE two = { 12, 2 }, half = { 0, 9 };
+    switch (g_act) {
+    case A_NONE: g_nested = S_OK; break;
+    case A_SIZE: g_nested = IDWriteTextLayout_SetFontSize(g_lay, 40, g_all); break;
+    case A_WIDTH: g_nested = IDWriteTextLayout_SetMaxWidth(g_lay, 60); break;
+    case A_METRICS: g_nested = IDWriteTextLayout_GetMetrics(g_lay, &m); break;
+    case A_NO_EFFECT: g_nested = IDWriteTextLayout_SetDrawingEffect(g_lay, NULL, g_all); break;
+    case A_ELSEWHERE: g_nested = IDWriteTextLayout_SetDrawingEffect(g_lay, &g_other, two); break;
+    case A_HIT: g_nested = IDWriteTextLayout_HitTestPoint(g_lay, 30, 5, &t, &in, &h); break;
+    case A_FAMILY: g_nested = IDWriteTextLayout_SetFontFamilyName(g_lay, L"Courier New", half); break;
+    }
+}
+static int ten(FLOAT f) { return (int)(f * 10 + 0.5f); }
+static void case_rows(void)
+{
+    IDWriteTextFormat *was = g_fmt;
+    CHECK(!IDWriteFactory_CreateTextFormat(g_f0, L"Arial", NULL, 400, 0, 5, 16, L"en-us", &g_fmt), "format");
+    for (int k = 0; k < 5; k++) for (int a = 0; a < ACTS; a++) {
+        DWRITE_TEXT_RANGE at = { 2, 8 }, in = { 4, 2 }; DWRITE_TEXT_METRICS m = { 0 }; IUnknown *e = NULL; FLOAT size = 0; HRESULT hr;
+        g_lay = layout(L"abcd efgh ijkl mnop", 500);
+        g_refs = 1; g_act = a; g_nested = 0x7FFFFFFF;
+        if (k) CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, at), "effect");
+        if (k >= 3) CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 17, in), "size");
+        *(k == 4 ? &g_last : &g_hook) = 9;
+        hr = k == 0 ? IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, at) : k == 1 ? IDWriteTextLayout_GetDrawingEffect(g_lay, 3, &e, NULL) :
+             k == 2 ? IDWriteTextLayout_SetFontSize(g_lay, 20, in) : IDWriteTextLayout_GetMetrics(g_lay, &m);
+        CHECK(!hr && !g_nested && !g_hook && !g_last, "%s.%d: %#lx, nested %#lx", g_rows[k].outer, a, hr, g_nested);
+        g_hook = g_last = 0;
+        if (e) IUnknown_Release(e);
+        e = NULL;
+        CHECK(!IDWriteTextLayout_GetMetrics(g_lay, &m) && !IDWriteTextLayout_GetFontSize(g_lay, 3, &size, NULL) && !IDWriteTextLayout_GetDrawingEffect(g_lay, 3, &e, NULL), "%s.%d", g_rows[k].outer, a);
+        if (g_rows[k].want[a].width) {
+            CHECK(ten(m.width) == g_rows[k].want[a].width && ten(m.height) == g_rows[k].want[a].height && (int)m.lineCount == g_rows[k].want[a].lines, "%s.%d: %d %d, %u lines",
+                  g_rows[k].outer, a, ten(m.width), ten(m.height), m.lineCount);
+            CHECK(ten(size) == g_rows[k].want[a].size && e == (g_rows[k].want[a].effect ? &g_fx : NULL), "%s.%d: size %g, effect %p", g_rows[k].outer, a, size, (void *)e);
+        } else CHECK(m.width > 100 && m.lineCount == 1, "%s.%d: %g", g_rows[k].outer, a, m.width);
+        if (e) IUnknown_Release(e);
+        IDWriteTextLayout_Release(g_lay);
+        CHECK(g_refs == 1, "%s.%d: %ld references left", g_rows[k].outer, a, g_refs - 1);
+    }
+    IDWriteTextFormat_Release(g_fmt);
+    g_fmt = was;
+}
+/* ---- many ranges, and every AddRef changes them */
 static void case_addref(void)
 {
     DWRITE_TEXT_RANGE r = { 0, 1 }; FLOAT size = 0, plain;
     g_lay = layout(L"abcdefghijklmnopqrst", 1000);
     plain = text_width(g_lay);
     for (; r.startPosition < 20; r.startPosition++) CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 20.0f + r.startPosition, r), "size");
-    g_refs = 1; g_hook = 1; g_asked = g_refused = 0;
-    CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, g_all), "effect");
-    CHECK(g_asked >= 20 && g_refused == g_asked, "%ld of %ld refused", g_refused, g_asked);
+    /* one that does nothing: twenty ranges with a reference each, their sizes as they were */
+    IUnknown *e = NULL;
+    g_refs = 1;
+    CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, g_all) && g_refs >= 21, "%ld", g_refs);
     for (UINT32 i = 0; i < 20; i++) {
-        IUnknown *e = NULL;
-        g_hook = 0;
+        e = NULL;
         CHECK(!IDWriteTextLayout_GetFontSize(g_lay, i, &size, &r) && size == 20.0f + i && r.startPosition == i && r.length == 1, "%u: %g, %u for %u", i, size, r.startPosition, r.length);
         CHECK(!IDWriteTextLayout_GetDrawingEffect(g_lay, i, &e, NULL) && e == &g_fx, "%u: %p", i, (void *)e);
         if (e) IUnknown_Release(e);
     }
+    CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, NULL, g_all) && g_refs == 1, "%ld", g_refs);
+    g_hook = 1; g_asked = 0;
+    CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, g_all) && g_asked, "effect");
+    g_hook = 0;
+    e = NULL;
+    CHECK(!IDWriteTextLayout_GetFontSize(g_lay, 7, &size, &r) && size == 12 && !r.startPosition, "%g, %u for %u", size, r.startPosition, r.length);
+    CHECK(!IDWriteTextLayout_GetDrawingEffect(g_lay, 7, &e, &r) && e == &g_fx && !r.startPosition && r.length == 1000, "%p, %u for %u", (void *)e, r.startPosition, r.length);
+    if (e) IUnknown_Release(e);
+    CHECK(text_width(g_lay) == plain, "%g %g", text_width(g_lay), plain);
     r.startPosition = 5; r.length = 10;
     CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 30, r), "size");
-    r.startPosition = 8; r.length = 2; g_hook = 1; g_asked = g_refused = 0;   /* cuts the ten in three */
-    CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 31, r) && g_asked == 2 && g_refused == 2, "%ld of %ld refused", g_refused, g_asked);
+    r.startPosition = 8; r.length = 2; g_hook = 1; g_asked = 0;   /* cuts the ten in three; then the ten are no more */
+    CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 31, r) && g_asked, "size");
     g_hook = 0;
-    CHECK(!IDWriteTextLayout_GetFontSize(g_lay, 7, &size, &r) && size == 30 && r.startPosition == 5 && r.length == 3, "%g, %u for %u", size, r.startPosition, r.length);
+    CHECK(!IDWriteTextLayout_GetFontSize(g_lay, 7, &size, &r) && size == 12 && !r.startPosition && r.length == 8, "%g, %u for %u", size, r.startPosition, r.length);
     CHECK(!IDWriteTextLayout_GetFontSize(g_lay, 9, &size, &r) && size == 31 && r.startPosition == 8 && r.length == 2, "%g, %u for %u", size, r.startPosition, r.length);
-    g_hook = 2; g_asked = g_refused = 0;
-    text_width(g_lay);
-    CHECK(g_asked && g_refused == g_asked, "%ld of %ld refused", g_refused, g_asked);
+    g_hook = 1; g_asked = 0;
+    CHECK(text_width(g_lay) > 0 && g_asked, "no AddRef");
     g_hook = 0;
     CHECK(!IDWriteTextLayout_SetFontSize(g_lay, 12, g_all) && text_width(g_lay) == plain, "%g %g", text_width(g_lay), plain);
     CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, NULL, g_all), "effect");
     text_width(g_lay);
     CHECK(g_refs == 1, "%ld", g_refs);
     IDWriteTextLayout_Release(g_lay);
+}
+/* ---- the last Release asks the layout that goes away (q1440.effect.layout_Release.Release.GetMetrics), and takes and gives back
+ * a reference to it. As a drawing effect; as an effect that only the last analysis has; as the trimming sign */
+static void case_gone(void)
+{
+    static IDWriteInlineObjectVtbl vt; static IDWriteInlineObject sign = { &vt };
+    DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; DWRITE_TEXT_RANGE r = { 2, 8 };
+    vt = io_vtbl; vt.AddRef = (void *)fx_addref; vt.Release = (void *)fx_release;
+    for (int k = 0; k < 3; k++) {
+        g_lay = layout(L"abcd efgh ijkl mnop", 60);
+        g_refs = 1;
+        CHECK(!(k == 2 ? IDWriteTextLayout_SetTrimming(g_lay, &tr, &sign) : IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, r)), "%d", k);
+        text_width(g_lay);
+        if (k == 1) CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, NULL, g_all), "effect");
+        g_last = 8; g_act = A_METRICS; g_nested = 0x7FFFFFFF;
+        fx_release(&g_fx);
+        CHECK(IDWriteTextLayout_Release(g_lay) == 0 && !g_refs && !g_last && !g_nested, "%d: %ld references, nested %#lx", k, g_refs, g_nested);
+        g_last = 0;
+    }
 }
 /* ---- and it leaves the call for good */
 static DWORD WINAPI leave_thread(void *arg)
@@ -357,6 +455,16 @@ static void case_leave(void)
         g_refs = 100;   /* the call that was left keeps what it had */
         IDWriteTextLayout_Release(g_lay);
     }
+    /* the AddRef asks for an analysis that is left half way; the one that called it goes on */
+    DWRITE_TEXT_RANGE two = { 0, 2 }, obj = { 5, 1 };
+    g_lay = layout(L"abcdefghijklmnopqrst", 1000);
+    CHECK(!IDWriteTextLayout_SetInlineObject(g_lay, &g_io, obj), "inline");
+    FLOAT plain = text_width(g_lay);
+    g_refs = 1;
+    CHECK(!IDWriteTextLayout_SetDrawingEffect(g_lay, &g_fx, two), "effect");
+    g_hook = 6;
+    CHECK(text_width(g_lay) == plain && !g_hook && !g_change, "%g, not %g", text_width(g_lay), plain);
+    IDWriteTextLayout_Release(g_lay);
     RemoveVectoredExceptionHandler(veh);
 }
 
@@ -436,7 +544,7 @@ static void case_format(void)
         CHECK(!IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && n == 5, "%u", n);
         IDWriteTextLayout_Release(l);
     }
-    for (int k = 0; k < 2; k++) {   /* a long name is no error */
+    for (int k = 0; k < 2; k++) {   /* a long name of the program's format is no error (not recorded for its locale name) */
         *(k ? &vt->GetLocaleNameLength : &vt->GetFontFamilyNameLength) = fm_long; l = NULL;
         HRESULT hr = IDWriteFactory_CreateTextLayout(g_f0, L"abc", 3, t, 100, 100, &l);
         CHECK(!hr && l, "%d: %#lx", k, hr);
@@ -463,14 +571,33 @@ static void case_length(void)   /* two billion characters: a layout, or an error
     }
 }
 
-static void case_locale(void)   /* 84 characters at most, whatever another thread does to the text */
+/* q1440.names.<CreateTextFormat.family, CreateTextFormat.locale, SetFontFamilyName, SetLocaleName>.<length>: a locale name of 31
+ * characters or more is refused and the old one stays, a family name may have any length. Whatever another thread does */
+static void case_locale(void)
 {
-    WCHAR name[101]; IDWriteTextLayout *l = layout(L"abc", 100); UINT32 n = 0;
-    for (int i = 0; i < 100; i++) name[i] = 'a';
-    name[100] = 0;
-    RACE(&name[80], 2, 'a', 0) {
+    static const UINT32 len[] = { 0, 1, 31, 32, 33, 84, 85, 86, 255, 65536 };
+    static WCHAR name[1048578]; IDWriteTextLayout *l = layout(L"abc", 100); IDWriteTextFormat *t; UINT32 n = 0;
+    for (size_t i = 0; i < sizeof len / sizeof *len; i++) {
+        BOOL ok = len[i] < 31;
+        for (UINT32 k = 0; k < len[i]; k++) name[k] = 'x';
+        CHECK(!IDWriteTextLayout_SetLocaleName(l, L"en-us", g_all), "en-us");
         HRESULT hr = IDWriteTextLayout_SetLocaleName(l, name, g_all);
-        CHECK((!hr || hr == E_INVALIDARG) && !IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && n < 85, "%#lx, %u", hr, n);
+        CHECK(hr == (ok ? S_OK : E_INVALIDARG) && !IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && n == (ok ? len[i] : 5), "SetLocaleName.%u: %#lx, %u", len[i], hr, n);
+        t = NULL;
+        hr = IDWriteFactory_CreateTextFormat(g_f0, L"Arial", NULL, 400, 0, 5, 16, name, &t);
+        CHECK(hr == (ok ? S_OK : E_INVALIDARG) && !t == !ok && (!t || IDWriteTextFormat_GetLocaleNameLength(t) == len[i]), "CreateTextFormat.locale.%u: %#lx", len[i], hr);
+        if (t) IDWriteTextFormat_Release(t);
+    }
+    for (UINT32 k = 0; k < 1048577; k++) name[k] = 'x';
+    t = NULL;
+    CHECK(!IDWriteFactory_CreateTextFormat(g_f0, name, NULL, 400, 0, 5, 16, L"en-us", &t) && IDWriteTextFormat_GetFontFamilyNameLength(t) == 1048577, "CreateTextFormat.family.1048577");
+    if (t) IDWriteTextFormat_Release(t);
+    CHECK(!IDWriteTextLayout_SetFontFamilyName(l, name, g_all) && !IDWriteTextLayout_GetFontFamilyNameLength(l, 0, &n, NULL) && n == 1048577, "SetFontFamilyName.1048577: %u", n);
+    name[40] = 0;
+    RACE(&name[20], 2, 'x', 0) {
+        HRESULT hr = IDWriteTextLayout_SetLocaleName(l, name, g_all);
+        CHECK((!hr || hr == E_INVALIDARG) && !IDWriteTextLayout_GetLocaleNameLength(l, 0, &n, NULL) && (n == 20 || (hr && n == 5)), "%#lx, %u", hr, n);
+        CHECK(!IDWriteTextLayout_SetLocaleName(l, L"en-us", g_all), "en-us");
     }
     IDWriteTextLayout_Release(l);
 }
@@ -691,7 +818,7 @@ static void case_key(void)
 }
 
 static const struct { const char *name; void (*run)(void); } g_cases[] = {
-    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "addref", case_addref }, { "empty", case_empty },
+    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "empty", case_empty },
     { "fallback", case_fallback }, { "format", case_format }, { "length", case_length }, { "locale", case_locale }, { "justified", case_justified }, { "spacing", case_spacing },
     { "woff", case_woff }, { "indices", case_indices }, { "match", case_match }, { "builder", case_builder }, { "file", case_file }, { "path", case_path }, { "key", case_key },
     { "leave", case_leave },   /* the last: a call left half way leaves font faces behind, "file" wants none */

@@ -30,8 +30,11 @@
  */
 #include "dwrite.h"
 #include "util/unwind_lock.h"
+#include "util/read_once.h"
 #include <math.h>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 #include <algorithm>
 #include <unicode/ubrk.h>
@@ -50,6 +53,16 @@ ws lower_locale(const WCHAR *s)
     for (char16_t &c : r) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
     return r;
 }
+/* the same for a name of the program, each character read once; false: 31 characters or more, which Windows 11 refuses in
+ * SetLocaleName and CreateTextFormat (q1440.names.*; 2 to 30 are not recorded) */
+bool read_locale(const WCHAR *s, ws &out)
+{
+    for (WCHAR c; tt_read_once(c, s), c; s++) {
+        if (out.size() == 30) return false;
+        out.push_back(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+    }
+    return true;
+}
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
     if (!buf || size < s.size() + 1) { if (buf && size) buf[0] = 0; return E_NOT_SUFFICIENT_BUFFER_; }
@@ -58,8 +71,8 @@ HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 }
 template <class T> T *addref(T *p) { if (p) { tt::CallOut app; p->AddRef(); } return p; }
 template <class T> void release(T *p) { tt::CallOut app; p->Release(); }
-/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting),
- * and not any more in a thread that was ended (tt::CallOut). A move calls neither, so vectors move their elements. */
+/* owning pointer to an object of the program: its AddRef and Release run under the layout's lock (copies of the formatting)
+ * and may change the layout, and not any more in a thread that was ended (tt::CallOut). A move calls neither. */
 template <class T> class AppPtr {
     T *p_ = nullptr;
 public:
@@ -67,7 +80,8 @@ public:
     explicit AppPtr(T *p) : p_(p) {}   /* adopts the reference */
     AppPtr(const AppPtr &o) : p_(addref(o.p_)) {}
     AppPtr(AppPtr &&o) noexcept : p_(o.p_) { o.p_ = nullptr; }
-    AppPtr &operator=(AppPtr o) noexcept { std::swap(p_, o.p_); return *this; }
+    AppPtr &operator=(AppPtr o) noexcept { swap(o); return *this; }
+    void swap(AppPtr &o) noexcept { std::swap(p_, o.p_); }
     ~AppPtr() { if (T *p = p_) { p_ = nullptr; release(p); } }
     T *operator->() const { return p_; }
     T *get() const { return p_; }
@@ -107,9 +121,9 @@ struct FormatData {
 /* a format's or layout's lock (review 139 L5): recursive, since the analysis calls the program (inline
  * objects, the trimming sign) and that may call the layout again */
 struct LayoutLock : tt::CallMutex {
-    /* the depth of the call that analyses, or that walks or copies the ranges (0: none): a call of the program's object
-     * from inside it is refused. If that object ends the thread or leaves by an exception or longjmp, drop clears it */
-    unsigned analyzing = 0, walking = 0;
+    /* the depth of the call that analyses (0: none): one that a program's object asks for from inside it is refused. If
+     * that object ends the thread or leaves by an exception or longjmp, drop clears it */
+    unsigned analyzing = 0;
     bool aborted = false;             /* an analysis was left half way */
 };
 /* (a thread that is ended finishes the call, or ends where it would call the program: tt::CallEntry) */
@@ -120,7 +134,6 @@ struct LockGuard {
     {
         LayoutLock *x = (LayoutLock *)p;
         if (!x) return;
-        if (x->walking == x->depth) x->walking = 0;
         if (x->analyzing == x->depth) { x->analyzing = 0; x->aborted = true; }
         x->unlock();
     }
@@ -437,25 +450,31 @@ struct EllipsisSign final : tt::Com<EllipsisSign, IDWriteInlineObject> {
 
 /* ================================================================== layout */
 
-struct Props {
+struct RangeObjects {
     AppPtr<IDWriteFontCollection> coll;
+    AppPtr<tt::IUnknown> effect;
+    AppPtr<IDWriteInlineObject> inl;
+    AppPtr<IDWriteTypography> typo;
+    bool none() const { return !coll && !effect && !inl && !typo; }
+};
+struct RangeValues {
     ws family, locale;
     int weight, style, stretch;
     FLOAT size;
     BOOL underline = FALSE, strike = FALSE;
-    AppPtr<tt::IUnknown> effect;
-    AppPtr<IDWriteInlineObject> inl;
-    AppPtr<IDWriteTypography> typo;
     BOOL kern = FALSE;                         /* IDWriteTextLayout1 */
     FLOAT lead = 0, trail = 0, min_adv = 0;
     std::vector<DWRITE_FONT_AXIS_VALUE_> axes; /* IDWriteTextLayout4 */
+};
+struct Props : RangeObjects, RangeValues {
+    __attribute__((always_inline)) static bool same_name(const ws &a, const ws &b) { return a.size() == b.size() && !memcmp(a.data(), b.data(), a.size() * 2); }
     bool same_font(const Props &o) const
     {
         /* the names last: neighbours differ in something cheaper as a rule */
         if (!(effect.get() == o.effect.get() && size == o.size && weight == o.weight && style == o.style && stretch == o.stretch &&
               underline == o.underline && strike == o.strike && coll.get() == o.coll.get() && inl.get() == o.inl.get() && typo.get() == o.typo.get() &&
               kern == o.kern && lead == o.lead && trail == o.trail && min_adv == o.min_adv && axes.size() == o.axes.size() &&
-              family == o.family && locale == o.locale))
+              same_name(family, o.family) && same_name(locale, o.locale)))
             return false;
         for (size_t i = 0; i < axes.size(); i++)
             if (axes[i].axisTag != o.axes[i].axisTag || axes[i].value != o.axes[i].value) return false;
@@ -605,7 +624,24 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     std::map<UINT32, Props> spans;
     LaidRef L;                         /* the analysis (under mu) */
 
-    ~TextLayout() { settle(); }
+    ~TextLayout()
+    {
+        settle();
+        /* the last Release of a program's object may still ask the layout (q1440.effect.layout_Release.Release.GetMetrics), or
+         * take and give back a reference to it: all of them go while it is whole */
+        AddRef();
+        dirty = true;
+        {
+            LaidData laid = std::move(*L.get());
+            auto coll = std::move(fd.coll); auto sign = std::move(fd.sign); auto fallback = std::move(fd.fallback);
+            for (auto it = spans.begin(); it != spans.end(); ) {
+                UINT32 at = it->first;
+                { RangeObjects o = std::move(static_cast<RangeObjects &>(it->second)); }
+                it = spans.upper_bound(at);
+            }
+        }
+        settle();
+    }
     /* an analysis that was left half way may have left L as anything: it stays behind */
     void settle() { if (__builtin_expect(mu.aborted, 0)) renew(); }
     __attribute__((noinline, cold)) void renew() { mu.aborted = false; dirty = true; new (&L) LaidRef(); }
@@ -638,51 +674,90 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
         auto it = spans.upper_bound(pos);
         return it == spans.begin() ? spans.begin() : std::prev(it);
     }
-    std::map<UINT32, Props>::iterator split(UINT32 pos)
+    unsigned changes = 0;   /* counts the walks of set_range */
+    /* References to a range's objects, for a copy of it. The program's AddRef (and Release: the copy may have held others)
+     * may change the ranges, as on Windows: so each is taken while the object is in its place, and never during a walk.
+     * false: they have changed, `of` may be gone; what `o` holds by then is not asked for again.
+     * twice: the analysis takes one more for a moment (q1440.effect.GetMetrics.Release) */
+    bool hold(RangeObjects &o, const RangeObjects &of, bool twice = false)
     {
-        if (pos == UINT32_MAX) return spans.end();
-        auto it = span_at(pos);
-        if (it->first == pos) return it;
-        return spans.emplace_hint(std::next(it), pos, it->second);
+        const unsigned c = changes;
+        auto one = [&](auto &p, const auto &q) {
+            if (p.get() != q.get()) { p = ref(q.get()); if (twice) auto again = p; }
+            return c == changes;
+        };
+        return one(o.coll, of.coll) && one(o.effect, of.effect) && one(o.inl, of.inl) && one(o.typo, of.typo);
+    }
+    /* it, a span that begins before pos and goes on after it, ends at pos; nxt: the one after it, o: from hold. The rest of it */
+    std::map<UINT32, Props>::iterator cut(std::map<UINT32, Props>::iterator it, std::map<UINT32, Props>::iterator nxt, UINT32 pos, RangeObjects &o)
+    {
+        return spans.emplace_hint(nxt, std::piecewise_construct, std::forward_as_tuple(pos),
+            std::forward_as_tuple(std::move(o), static_cast<const RangeValues &>(it->second)));
     }
     /* the spans cover [0, ~0u): formatting set past the end of the text is kept (the getters return it),
-     * the rest of that is the format's */
-    template <class F> HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply)
+     * the rest of that is the format's.
+     * What a program's AddRef changes meanwhile comes first, then this call (q1440.effect.SetDrawingEffect.AddRef and
+     * SetFontSize_part_of_the_range.AddRef): `ready` and the cuts take their references until none of them changed the
+     * ranges, then the walk calls nobody. The Releases come after the lock */
+    template <class F, class R> HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply, R ready)
     {
+        struct Held { RangeObjects o[2]; std::unique_ptr<std::vector<RangeObjects>> more; };   /* for the cuts; then of what goes away */
+        std::optional<Held> held;
+        auto h = [&]() -> Held & { return held ? *held : held.emplace(); };
         LockGuard g(mu);
         if (r.length > UINT32_MAX - r.startPosition) return E_INVALIDARG;
         if (!r.length) return S_OK;
-        if (mu.walking) return E_NOT_VALID_STATE_;   /* from an AddRef or Release below: the ranges are being walked */
-        bool seen = r.startPosition < len() || (len() == 0 && r.startPosition == 0);
-        dirty |= seen;   /* already here: such a call may leave by an exception */
-        mu.walking = mu.depth;
-        UINT32 end = r.startPosition + r.length;
-        auto i0 = split(r.startPosition);
-        auto i1 = split(end);
-        for (auto it = i0; it != i1; ++it) apply(it->second);
+        const UINT32 start = r.startPosition, end = start + r.length;
+        std::map<UINT32, Props>::iterator i0, i0n, i1;   /* the span that holds start, the next one, the span that holds end */
+        bool one = true;                                  /* the range is in one span */
+        for (unsigned c = changes - 1; c != changes; ) {
+            c = changes;
+            i0 = span_at(start);
+            i0n = std::next(i0);
+            one = i0n == spans.end() || i0n->first >= end;
+            if (!one) i1 = end == UINT32_MAX ? spans.end() : span_at(end);
+            else i1 = (i0n == spans.end() ? end == UINT32_MAX : i0n->first == end) ? i0n : i0;
+            if (i0->first != start && !hold(h().o[0], i0->second)) continue;
+            if (i1 != spans.end() && i1->first != end && !hold(h().o[1], i1->second)) continue;
+            ready(i0, one ? i0 : i1, end);
+        }
+        changes++;
+        if (start < len() || (len() == 0 && start == 0)) dirty = true;
+        if (i0->first != start) { bool both = i0 == i1; i0 = cut(i0, i0n, start, held->o[0]); if (both) i1 = i0; }
+        if (i1 != spans.end() && i1->first != end) i1 = cut(i1, one ? i0n : std::next(i1), end, held->o[1]);
+        if (one) apply(i0->second);
+        else for (auto it = i0; it != i1; ++it) apply(it->second);
         /* coalesce adjacent identical spans across the modified range and its boundaries */
         auto cur = (i0 != spans.begin()) ? std::prev(i0) : i0;
         for (bool last = false; !last;) {   /* i1 is the last one looked at */
             auto nxt = std::next(cur);
             if (nxt == spans.end()) break;
             last = nxt == i1;
-            if (nxt->second.same_font(cur->second)) spans.erase(nxt);
-            else cur = nxt;
+            if (nxt->second.same_font(cur->second)) {
+                RangeObjects *o = h().o, &gone = nxt->second;
+                if (o[0].none()) o[0] = std::move(gone);
+                else if (o[1].none()) o[1] = std::move(gone);
+                else {
+                    if (!held->more) held->more = std::make_unique<std::vector<RangeObjects>>();
+                    held->more->push_back(std::move(gone));
+                }
+                spans.erase(nxt);
+            } else cur = nxt;
         }
-        mu.walking = 0;
-        dirty |= seen;   /* again: or it may have asked for an analysis meanwhile */
         return S_OK;
     }
-    /* an object for the range. The old ones go after the lock: the last Release of one may change the layout, which set_range
-     * would refuse */
-    template <class T> HRESULT set_object(DWRITE_TEXT_RANGE_ r, AppPtr<T> Props::*m, T *o)
+    template <class F> HRESULT set_range(DWRITE_TEXT_RANGE_ r, F apply) { return set_range(r, apply, [](auto, auto, UINT32) {}); }
+    /* an object for the range */
+    template <class T> HRESULT set_object(DWRITE_TEXT_RANGE_ r, AppPtr<T> RangeObjects::*m, T *o)
     {
-        AppPtr<T> old;   /* one object as a rule: no memory for it */
-        std::vector<AppPtr<T>> more;
-        return set_range(r, [&](Props &p) {
-            AppPtr<T> was = std::exchange(p.*m, ref(o));
-            if (!old) old = std::move(was);
-            else if (was && was.get() != old.get()) more.push_back(std::move(was));
+        AppPtr<T> one;   /* a reference for each span, then what the span had; more than one is rare: no memory for it */
+        std::optional<std::vector<AppPtr<T>>> more;
+        size_t have = 0, used = 0;
+        return set_range(r, [&](Props &p) { (p.*m).swap(used ? (*more)[used - 1] : one); used++; }, [&](auto i0, auto i1, UINT32 end) {
+            const unsigned c = changes;
+            size_t n = 1;
+            if (i0 != i1) for (auto it = std::next(i0); it != spans.end() && it->first < end; ++it) n++;
+            for (; have < n && c == changes; have++) { if (!have) one = ref(o); else (more ? *more : more.emplace()).push_back(ref(o)); }
         });
     }
     /* the value at pos and the unified formatting run containing it (to ~0u when it runs to the end, as on Windows) */
@@ -710,8 +785,8 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
     HRESULT WINAPI SetTypography(IDWriteTypography *t, DWRITE_TEXT_RANGE_ r) override { return set_object(r, &Props::typo, t); }
     HRESULT WINAPI SetLocaleName(const WCHAR *name, DWRITE_TEXT_RANGE_ r) override
     {
-        ws l = lower_locale(name);
-        if (!name || l.size() >= 85 /* LOCALE_NAME_MAX_LENGTH */) return E_INVALIDARG;
+        ws l;
+        if (!name || !read_locale(name, l)) return E_INVALIDARG;
         return set_range(r, [&](Props &p) { p.locale = l; });
     }
     FLOAT WINAPI TT_NOSP GetMaxWidth() override { LockGuard g(mu); return maxw; }
@@ -879,35 +954,58 @@ struct TextLayout final : tt::Com<TextLayout, FormatImpl<LayoutIfaces>> {
      * spacing only the lines (runs and clusters are kept) */
     /* under mu. A call from the program while the analysis runs (an inline object's or the trimming
      * sign's GetMetrics asking the layout) fails rather than read a half-made analysis; changes made
-     * meanwhile mark it out of date again. */
+     * meanwhile mark it out of date again. The AddRef and Release for the ranges come before that: they may ask the layout
+     * (q1440.effect.GetMetrics.AddRef.GetMetrics). */
     HRESULT analyze()
     {
         if (mu.analyzing) return E_NOT_VALID_STATE_;
         settle();
-        if ((fd.reading >= 2) == (fd.flow < 2)) return DWRITE_E_FLOWDIRECTIONCONFLICTS;   /* lines must cross the flow */
-        if (!dirty && !relayout) return S_OK;
-        bool all = dirty;
+        if (conflict()) return DWRITE_E_FLOWDIRECTIONCONFLICTS;
+        return !dirty && !relayout ? S_OK : analyze_changed();
+    }
+    bool conflict() const { return (fd.reading >= 2) == (fd.flow < 2); }   /* lines must cross the flow */
+    __attribute__((noinline)) HRESULT analyze_changed()
+    {
+        const bool all = dirty;
+        std::vector<Span> now;
+        if (all) {   /* the program may do anything in here, an analysis of its own too */
+            if (!L.shared()) now.swap(L->spans);
+            now.clear();
+            copy_ranges(now);
+            settle();
+            if (conflict()) { dirty = true; return DWRITE_E_FLOWDIRECTIONCONFLICTS; }
+        }
         dirty = relayout = false;
         mu.analyzing = mu.depth;
         HRESULT hr = S_OK;
-        if (all) hr = analyze_all();
+        if (all) hr = analyze_all(now);
         else relayout_lines();
         mu.analyzing = 0;
         if (hr) dirty = true;
         return hr;
     }
-    HRESULT analyze_all()
+    /* The ranges with references to their objects, one after the other, each with the values it has before its AddRef: a
+     * change that an AddRef or Release makes meanwhile counts from the next range on, and is taken as seen, as on Windows
+     * (q1440.effect.GetMetrics.AddRef and .Release, SetFontSize_40 and SetFontFamilyName) */
+    void copy_ranges(std::vector<Span> &now)
+    {
+        now.reserve(spans.size());
+        for (UINT32 at = 0, next; ; at = next) {
+            auto it = span_at(at), after = std::next(it);
+            next = after == spans.end() ? 0 : after->first;
+            Span &s = now.emplace_back();
+            s.start = at; static_cast<RangeValues &>(s.p) = it->second;
+            while (!hold(s.p, it->second, true)) it = span_at(at);
+            if (!next) break;
+        }
+    }
+    HRESULT analyze_all(std::vector<Span> &now)
     {
         if (L.shared()) L.reset(new Laid());   /* being drawn: analyse into a new one */
         L->reading = fd.reading; L->flow = fd.flow;
         AppPtr<IDWriteFontFallback> own_fallback = fd.fallback;   /* the program's code it calls may take it from the format */
         L->runs.clear(); L->cl.clear(); L->lines.clear(); L->max_level = 0;
-        L->spans.clear();
-        L->spans.reserve(spans.size());
-        bool walk = !mu.walking;   /* (else asked for by an AddRef inside set_range) */
-        if (walk) mu.walking = mu.depth;
-        for (const auto &kv : spans) L->spans.push_back({ kv.first, kv.second });
-        if (walk) mu.walking = 0;
+        L->spans = std::move(now);
         UINT32 n = len();
         Analysis a; AnalysisSink sink; sink.a = &a;
         /* the analyzer's bidi takes BOTTOM_TO_TOP as RTL; a layout's bottom-to-top lines are LTR text turned (rtl_para) */
@@ -2038,9 +2136,11 @@ HRESULT dwrite_create_text_format(const WCHAR *family, IDWriteFontCollection *c,
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!family || !locale || !(size > 0) || !valid_weight(weight) || !valid_style(style) || !valid_stretch(stretch)) return E_INVALIDARG;
+    ws loc;
+    if (!read_locale(locale, loc)) return E_INVALIDARG;
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
-    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
+    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = std::move(loc);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     publish(f);
     *out = static_cast<IDWriteTextFormat *>(f);
