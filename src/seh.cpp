@@ -1292,7 +1292,7 @@ static inline CONTEXT *dstack_ctx(int i) { return (CONTEXT *)((uintptr_t)dstack[
  * was unhandled.) raise: an exception or unwind starts at sp, nothing live lies below. */
 static bool dstack_dead(int i, uintptr_t sp, bool raise)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase), e = (uintptr_t)dstack_ctx(i);
+    uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase), e = (uintptr_t)dstack_ctx(i);
     if (e < lo || e >= hi || sp < lo || sp > hi) return false;   /* (in thread memory, or another stack's) */
     return (raise && e < sp) || dstack_ctx(i)->P1Home != e || dstack_ctx(i)->Rsp < sp;
 }
@@ -1440,7 +1440,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
          * never returns): bug, their entries stayed, the stack filled up after 64 managed exceptions and later
          * walks went on into dead contexts ("target frame not found"). */
         uint8_t *teb = tt_teb();
-        uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
+        uintptr_t lo = tt_stack_low(teb), hi = *(uintptr_t *)(teb + TEB_StackBase), sp = (uintptr_t)safe_ctx.Rsp;
         uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
         bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
         bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
@@ -1557,7 +1557,7 @@ static bool stack_ok(DWORD64 frame)
 {
     if (tt_syscall_on_stack((uintptr_t)frame) || tt_ntb_on_stack((uintptr_t)frame)) return !(frame & 7);
     uint8_t *teb = tt_teb();
-    DWORD64 lo = *(DWORD64 *)(teb + TEB_DeallocationStack), hi = *(DWORD64 *)(teb + TEB_StackBase);
+    DWORD64 lo = tt_stack_low(teb), hi = *(DWORD64 *)(teb + TEB_StackBase);
     if (!lo || !hi) return true;
     return frame >= lo && frame <= hi && !(frame & 7);
 }
@@ -1809,7 +1809,7 @@ static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatc
 static bool on_this_stack(uintptr_t a)
 {
     if (tt_syscall_on_stack(a) || tt_ntb_on_stack(a)) return true;
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     return !lo || !hi || (a >= lo && a < hi);
 }
 /* the most frames a walk of this stack can step through (each is 8 bytes at least): the end of one that goes in circles.
@@ -1821,7 +1821,7 @@ static size_t walk_limit(void)
 }
 static bool frame_left(uintptr_t a, uintptr_t sp)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     uintptr_t slo = 0, shi = 0, nlo = 0, nhi = 0;
     bool has_sys = tt_syscall_stack_bounds(&slo, &shi);
     bool has_ntb = tt_ntb_stack_bounds(&nlo, &nhi);
@@ -1861,7 +1861,7 @@ static WINAPI __attribute__((noinline, cold)) void guards_full(void)
 static __thread guard_list guards;
 static unsigned guard_push(uintptr_t sp, seh_guard *g, void *ret)
 {
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
+    uintptr_t lo = tt_stack_low(tt_teb()), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
     unsigned n = guards.n;
     if (__builtin_expect(ddepth > 0, 0)) ddepth = dstack_live(ddepth, sp, true);   /* (the guard is found at its nesting) */
     while (n && __builtin_expect(guards.e[n - 1].sp <= sp, 0) && guards.e[n - 1].sp >= lo && sp < hi) n--;   /* left without a jump we saw */
@@ -2698,7 +2698,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     if (slot) {
         for (int i = 0, n = std::max(ddepth, slot->ddepth); i < n; i++) std::swap(dstack_low[i], slot->dstack_low[i]);
         tt_list_swap(guards, slot->guards);
-        std::swap(tt_undos, slot->undos);
+        tt_undo_swap(slot->undos);
         ddepth = slot->ddepth;
         if (ddepth > 0) memcpy(dstack, slot->dstack, (size_t)ddepth * sizeof(CONTEXT *));
         nt_continue_apc_ctx = slot->nt_continue_apc_ctx;
@@ -2717,7 +2717,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
     if (slot) {
         static_cast<seh_fiber_state &>(*slot) = cur;
         memcpy(slot->dstack_low, dstack_low, (size_t)ddepth * sizeof *dstack_low);
-        std::swap(tt_undos, slot->undos);
+        tt_undo_swap(slot->undos);
         tt_list_swap(guards, slot->guards);
     }
     guards.n = 0;

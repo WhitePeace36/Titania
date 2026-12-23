@@ -288,39 +288,68 @@ bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note
 #include "util/unwind_undo.h"
 __thread tt_undo_list tt_undos;   /* tt::UnwindUndo, both arches */
 __thread tt_pin_list tt_pins;
+static void run_at_end(tt_undo_list &l) { while (l.top != l.e) if (auto e = *--l.top; e.at_end) e.undo(e.obj); }   /* the thread ended in a callback */
+/* TerminateThread and ExitProcess: t stopped for good, or it is this thread and ends itself (bug: it stays parked, its thread_locals are
+ * never destroyed, and who waited for the end of its call waited for good). It stopped outside of every no-suspend region: it holds none
+ * of the locks an undo takes, and its lists are whole. The undos drop its pins, not this thread's. */
+void tt_undo_thread_ended(tt_thread *t)
+{
+    const bool self = pthread_equal(t->pthread, pthread_self());
+    if (!self && __atomic_load_n(&t->susp_in, __ATOMIC_ACQUIRE) != 1) return;   /* (it could not be stopped) */
+    const intptr_t there = self ? 0 : (intptr_t)t->pthread - (intptr_t)pthread_self();   /* (glibc: pthread_t is the thread pointer) */
+    auto &undos = *(tt_undo_list *)((intptr_t)&tt_undos + there);
+    auto &pins = *(tt_pin_list *)((intptr_t)&tt_pins + there);
+    if (!undos.cap || undos.top == undos.e) return;
+    tt_nosuspend_enter();
+    if (!self) std::swap(tt_pins, pins);
+    run_at_end(undos);
+    if (!self) std::swap(tt_pins, pins);
+    tt_nosuspend_leave();
+}
 static void free_at_thread_end()
 {
     static thread_local struct at_end { ~at_end() {
-        while (tt_undos.top != tt_undos.e) if (auto e = *--tt_undos.top; e.at_end) e.undo(e.obj);   /* the thread ended in a callback */
+        run_at_end(tt_undos);
         tt_undos.drop(); tt_undos = {}; free(tt_pins.e); tt_pins = {};
     } } at_end;
     (void)&at_end;
 }
+extern "C" void tt_undo_take(unsigned i, [[maybe_unused]] bool below)
+{
+    tt_undo_list::entry e = tt_undos.e[i];
+    tt_nosuspend_enter();   /* (ended halfway, the thread would leave an entry twice, or none and what it holds) */
+    memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n() - i - 1) * sizeof e);
+    tt_undos.top--;
+    if (!e.at_end) tt_nosuspend_leave();   /* (it may call the program) */
+#if !TT_64
+    tt_undo_unlink(&e, below);
+#endif
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    e.undo(e.obj);
+    if (e.at_end) tt_nosuspend_leave();
+}
 /* Runs the entries whose frame lies below sp, or below that of a newer entry, on this stack, the newest first (bug: the first
  * entry of a call further out ended the search), and with self those that this object made at the same frame: it is being made
  * again, so that call is over. Others of that frame may be of the call that asks. (limit: two objects for the same variable in
- * one frame go back in the wrong order.) */
-static void undo_left(uintptr_t sp, uintptr_t self)
+ * one frame go back in the wrong order.) true: one ran */
+static bool undo_left(uintptr_t sp, uintptr_t self)
 {
     const uint8_t *teb = (const uint8_t *)tt_teb();
-    if (!teb) return;
-    uintptr_t lo = *(const uintptr_t *)(teb + TEB_DeallocationStack), hi = *(const uintptr_t *)(teb + TEB_StackBase);
-    if (sp < lo || sp >= hi) return;
+    if (!teb) return false;
+    uintptr_t lo = tt_stack_low(teb), hi = *(const uintptr_t *)(teb + TEB_StackBase);
+    if (sp < lo || sp >= hi) return false;
     uintptr_t live = sp;
+    bool ran = false;
     for (unsigned i = tt_undos.n(); i--;) {
         if (i >= tt_undos.n()) continue;   /* (an undo ended more) */
-        tt_undo_list::entry e = tt_undos.e[i];
-        if (e.frame < lo || e.frame >= hi) continue;   /* another fiber's */
+        const tt_undo_list::entry &e = tt_undos.e[i];
+        if (e.frame < lo || e.frame >= hi) continue;   /* another stack's */
         if (e.frame > live) { live = e.frame; continue; }
         if (e.frame == live && !(self && e.self == self)) continue;
-        memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n() - i - 1) * sizeof e);
-        tt_undos.top--;
-#if !TT_64
-        tt_undo_unlink(&e, e.frame != live);
-#endif
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        e.undo(e.obj);
+        tt_undo_take(i, e.frame != live);
+        ran = true;
     }
+    return ran;
 }
 extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_left_slow(uintptr_t sp) { undo_left(sp, 0); }
 /* no list yet, but calls in progress whose entries were lost: ~UnwindUndo looks at the last one */
@@ -331,21 +360,17 @@ extern "C" void tt_undo_ready(void)
 }
 extern "C" WINAPI __attribute__((noinline, cold)) void tt_undo_back(uintptr_t self, bool pop)
 {
-    unsigned i = tt_undos.n();
-    while (i && tt_undos.e[i - 1].self != self) i--;
-    if (!i) return;   /* (there was no memory for it) */
-    const bool newer = tt_undos.n() > i;
-    while (tt_undos.n() > i) {
-        tt_undo_list::entry e = *--tt_undos.top;
-#if !TT_64
-        tt_undo_unlink(&e, true);
-#endif
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
-        e.undo(e.obj);
-    }
-    if (!pop) return;
-    tt_undo_list::entry e = *--tt_undos.top;
-    if (newer && e.value) e.undo(e.obj);
+    auto place = [self] { unsigned i = tt_undos.n(); while (i && tt_undos.e[i - 1].self != self) i--; return i; };   /* + 1; 0: there was no memory for it */
+    unsigned i = place();
+    if (!i) return;
+    const bool ran = undo_left(tt_undos.e[i - 1].frame, 0);
+    if (!pop || !(i = place())) return;
+    const tt_undo_list::entry e = tt_undos.e[i - 1];
+    tt_nosuspend_enter();
+    memmove(&tt_undos.e[i - 1], &tt_undos.e[i], (tt_undos.n() - i) * sizeof e);
+    tt_undos.top--;
+    tt_nosuspend_leave();
+    if (ran && e.value) e.undo(e.obj);
 }
 extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_grow(uintptr_t frame, uintptr_t self)
 {
@@ -354,25 +379,29 @@ extern "C" WINAPI __attribute__((noinline, cold)) tt_undo_list::entry *tt_undo_g
     if (n < tt_undos.cap) return tt_undos.top;
     free_at_thread_end();
     unsigned cap = tt_undos.cap ? tt_undos.cap * 2 : 32;
+    tt_nosuspend_enter();
     auto *e = (tt_undo_list::entry *)realloc(tt_undos.cap ? tt_undos.e - 1 : nullptr, (cap + 1) * sizeof *tt_undos.e);
     if (!e) {
         tt_log("no memory: an exception out of this callback leaves the state of its call behind\n");
         tt_undo_ready();
+        tt_nosuspend_leave();
         return nullptr;
     }
     *e++ = {};
     e[-1].frame = UINTPTR_MAX;
     tt_undos = { e + n, e + 24, e, cap };
+    tt_nosuspend_leave();
     return tt_undos.top;
 }
 extern "C" bool tt_pin_grow(void)
 {
     free_at_thread_end();
     unsigned cap = tt_pins.cap ? tt_pins.cap * 2 : 8;
+    tt_nosuspend_enter();
     void **e = (void **)realloc(tt_pins.e, cap * sizeof *e);
-    if (!e) return false;
-    tt_pins.e = e; tt_pins.cap = cap;
-    return true;
+    if (e) { tt_pins.e = e; tt_pins.cap = cap; }
+    tt_nosuspend_leave();
+    return e;
 }
 extern "C" void tt_pin_drop_older(void *what)
 {

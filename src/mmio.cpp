@@ -292,7 +292,7 @@ struct MmioUse {
     const bool calls;            /* it has a procedure (closed_ioproc keeps that true) */
     /* an exception out of the program's MMIOPROC, or the thread's end in it. Without a procedure nothing leaves the call */
     union { tt::UnwindUndo use_unwind; };
-    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), calls(m && m->proc) { if (calls) new (&use_unwind) tt::UnwindUndo(m, unuse, true); }
+    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), calls(m && m->proc) { if (calls) new (&use_unwind) tt::UnwindUndo(m, unuse, true, false); }   /* (recorded: after a jump out of the procedure fs:0 is the program's record) */
     static mmio *use(HANDLE h)
     {
         if (!h) return nullptr;

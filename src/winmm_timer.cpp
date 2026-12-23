@@ -19,6 +19,7 @@
  */
 #include "titania.h"
 #include "mmcss.h"
+#include "util/code_ptr.h"
 #include <sys/mman.h>
 #include <time.h>
 
@@ -67,23 +68,6 @@ void period_ref(UINT p, bool begin)
     if (!p) return;
     typedef UINT (WINAPI *period_t)(UINT);
     ((period_t)tt_builtin_lookup("winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
-}
-
-bool cb_executable(const void *p)
-{
-    if (!p) return false;
-    struct {
-        void *BaseAddress, *AllocationBase;
-        DWORD AllocationProtect;
-#ifdef __x86_64__
-        WORD PartitionId, Pad;
-#endif
-        SIZE_T RegionSize;
-        DWORD State, Protect, Type;
-    } mbi{};
-    DWORD err = 0;
-    return tt_virtual_query(p, &mbi, sizeof(mbi), &err) >= sizeof(mbi) &&
-           mbi.State == 0x1000u && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x100u);
 }
 
 /* Cache callback executability per slot keyed on the process VM generation page so steady-state
@@ -150,7 +134,7 @@ DWORD WINAPI timer_thread(void *)
             if (vg && cc.id == t.id && cc.func == t.func && cc.gen == gen) {
                 exec_ok = cc.ok;
             } else {
-                exec_ok = cb_executable(t.func);
+                exec_ok = tt_code_executable(t.func);
                 if (vg) { cc.id = t.id; cc.func = t.func; cc.gen = gen; cc.ok = exec_ok; }
             }
             if (exec_ok) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);

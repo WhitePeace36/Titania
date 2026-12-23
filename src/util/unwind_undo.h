@@ -8,6 +8,15 @@
 #include <type_traits>
 #include <stdlib.h>
 
+/* Which entries run:
+ * - at a return (~UnwindUndo, back): what lies below the call's own frame on the stack it runs on; then only its own entry goes,
+ *   wherever it stands in the list (bug: every newer one ran, also those of calls in progress on another stack).
+ * - at an unwind, a longjmp or the next entry: what lies below the target on that stack; entries of another stack do not end the search.
+ * - at the thread's end: every entry of its list made with at_end, on whichever stack: none of them goes on.
+ * A program that switches stacks by hand has one list for all of them, and the TEB's bounds tell them apart; with SwitchToFiber each
+ * fiber has its own list, which stays with it; else there is one stack. shortcut: on a stack entered without its bounds in the TEB only
+ * the return and the thread's end count; a call that goes on on another thread by hand is given back a second time when the first ends. */
+
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). A jump nobody reports
  * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, the return of the
  * call around it (bug: that threw them away: a close waited for good), or the next
@@ -17,6 +26,7 @@ struct tt_undo_list {
     struct entry { uintptr_t frame; void *obj; void (*undo)(void *obj); uintptr_t self; bool at_end, value;
 #if !TT_64
         uintptr_t next;   /* what follows self's registration record in the chain; 0: it is not in the chain */
+        bool quiet;       /* made without a record: RtlUnwind cannot tell whether it leaves the call and leaves the entry to the next one, the return or tt_undo_left */
 #endif
     } *top, *limit, *e;   /* e: the outermost, behind a stop whose frame is above all; top: behind the innermost; from limit on tt_undo_grow has a look */
     unsigned cap;
@@ -26,6 +36,7 @@ struct tt_undo_list {
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread tt_undo_list tt_undos;   /* seh_host_unwind.cpp */
 extern "C" WINAPI __attribute__((visibility("hidden"))) tt_undo_list::entry *tt_undo_grow(uintptr_t frame, uintptr_t self);   /* the place for the entry; NULL: no memory */
 extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_back(uintptr_t self, bool pop);
+extern "C" __attribute__((visibility("hidden"))) void tt_undo_take(unsigned i, bool below);   /* entry i goes and runs; below: all below its record is gone */
 extern "C" WINAPI __attribute__((visibility("hidden"))) void tt_undo_left_slow(uintptr_t sp);
 /* Ends what jumps out of callbacks left on this stack, below the function that asks: for one that waits until calls into
  * the program are over (bug: it waited for its own thread's), or that refuses while one is in progress (bug: it refused
@@ -41,6 +52,15 @@ extern "C" __attribute__((visibility("hidden"))) void tt_undo_unlink(const tt_un
 static inline __attribute__((always_inline)) uintptr_t tt_undo_chain(void) { uintptr_t p; __asm__ volatile("movl %%fs:0, %0" : "=r"(p)); return p; }
 static inline __attribute__((always_inline)) void tt_undo_chain_set(uintptr_t p) { __asm__ volatile("movl %0, %%fs:0" : : "r"(p) : "memory"); }
 #endif
+/* the lowest address of the stack that the TEB describes. A program that switches stacks by hand may set StackBase and StackLimit
+ * only (bug: up to DeallocationStack, the other stack counted as part of this one); a thread's own StackLimit goes down with its use */
+static inline uintptr_t tt_stack_low(const uint8_t *teb)
+{
+    uintptr_t lo = *(const uintptr_t *)(teb + TEB_StackLimit), alloc = *(const uintptr_t *)(teb + TEB_DeallocationStack);
+    return alloc && alloc < lo && lo - alloc <= 0x10000 ? alloc : lo;
+}
+/* a fiber switch: not stopped halfway, tt_undo_thread_ended may read the list of a thread that was ended there */
+static inline void tt_undo_swap(tt_undo_list &other) { tt_nosuspend_enter(); std::swap(tt_undos, other); tt_nosuspend_leave(); }
 /* What this thread (all its fibers) keeps from going away while it calls the program; who waits for the end of such calls
  * must not wait for these. false: no memory. */
 struct tt_pin_list { unsigned n, cap; void **e; };
@@ -75,8 +95,10 @@ class UnwindUndo {
 public:
     /* Declare it before the change it undoes: older entries can run here, which put back what they know. So a value
      * that is to be put back comes from a function: it reads (and keeps) the value once they ran (bug: read before, the
-     * value a jump had left behind came back for good). at_end: the thread may end in the call, somebody waits for this. */
-    template <class Obj> __attribute__((always_inline)) UnwindUndo(Obj get, void (*undo)(void *), bool at_end = false)
+     * value a jump had left behind came back for good). at_end: the thread may end in the call, somebody waits for this: such an
+     * undo runs on the thread that ended this one, too, and must not look at its TEB, stack or thread-locals (tt_pins: see
+     * tt_undo_thread_ended). record: false where Windows shows the program its own fs:0 after a jump out of the callback. */
+    template <class Obj> __attribute__((always_inline)) UnwindUndo(Obj get, void (*undo)(void *), bool at_end = false, [[maybe_unused]] bool record = true)
     {
         tt_undo_list::entry *t = tt_undos.top;
         if (__builtin_expect(t >= tt_undos.limit || t[-1].frame <= (uintptr_t)__builtin_frame_address(0), 0)) t = tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
@@ -85,13 +107,13 @@ public:
 #if !TT_64
         uintptr_t next = tt_undo_chain();
         rec_[1] = (uintptr_t)tt_undo_record_handler; rec_[2] = (uintptr_t)__builtin_frame_address(0);
-        if (__builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
+        if (!record || __builtin_expect(next <= (uintptr_t)this, 0)) next = 0;
         rec_[0] = next;
 #endif
         if (__builtin_expect(t != nullptr, 1)) {
             *t = { (uintptr_t)__builtin_frame_address(0), obj, undo, (uintptr_t)this, at_end, std::is_invocable_v<Obj &>
 #if !TT_64
-                   , next
+                   , next, !record
 #endif
             };
             __atomic_signal_fence(__ATOMIC_SEQ_CST);
@@ -101,6 +123,14 @@ public:
 #if !TT_64
         if (next) tt_undo_chain_set((uintptr_t)this);
 #endif
+    }
+    /* For what another thread waits for: make the entry with nullptr, then count and call this under one lock, and give back and end()
+     * under it too. A thread that is ended stops outside of the lock: it has both or neither (bug: a count given back while the entry
+     * was still listed, or taken before it was, went back twice or never). */
+    void held(void *obj)
+    {
+        for (auto *t = tt_undos.top; t-- != tt_undos.e;)
+            if (t->self == (uintptr_t)this) { t->obj = obj; break; }
     }
     /* the entry is over: call it before a put-back that calls the program again (else an exception there runs it twice) */
     void end()
@@ -131,14 +161,15 @@ template <class Locks, class Left> static inline void tt_unwind_entries_drop(Loc
 {
     for (;;) {
         uintptr_t lock_frame = locks.n ? locks.e[locks.n - 1].frame & ~(uintptr_t)1 : 0;   /* (bit 0 is a mark of tt::CallLock) */
-        bool lock = locks.n && left(lock_frame, sp), undo = tt_undos.top != tt_undos.e && left(tt_undos.top[-1].frame, sp);
-        if (undo && !(lock && lock_frame < tt_undos.top[-1].frame)) {
-            auto e = *--tt_undos.top;
-#if !TT_64
-            tt_undo_unlink(&e, false);
+        bool lock = locks.n && left(lock_frame, sp);
+        unsigned i = tt_undos.n();
+#if TT_64
+        while (i && !left(tt_undos.e[i - 1].frame, sp)) i--;
+#else
+        while (i && (tt_undos.e[i - 1].quiet || !left(tt_undos.e[i - 1].frame, sp))) i--;
 #endif
-            e.undo(e.obj);
-        } else if (lock) {
+        if (i && !(lock && lock_frame < tt_undos.e[i - 1].frame)) tt_undo_take(i - 1, false);
+        else if (lock) {
             auto e = locks.e[--locks.n];
             e.drop(e.obj);
         } else return;

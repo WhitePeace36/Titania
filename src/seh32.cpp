@@ -23,6 +23,7 @@
 #include "frame_trace.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
+#include "util/code_ptr.h"
 #include "util/endian.h"
 #include "util/rwlock.h"
 #include "module_lookup.h"
@@ -462,11 +463,7 @@ static __thread int top_filter_depth;         /* same-filter re-entrancy depth *
 static __thread bool top_filter_unhandled;    /* entered via unhandled() dispatcher */
 /* the lowest address code of this thread may run at: below StackLimit lies the room for the handlers of a stack
  * overflow (64 KiB at most; bug: RtlUnwind in such a handler refused its frames, STATUS_INVALID_DISPOSITION) */
-static uintptr_t stack_low(void)
-{
-    uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_StackLimit), alloc = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack);
-    return alloc && alloc < lo && lo - alloc <= 0x10000 ? alloc : lo;
-}
+static uintptr_t stack_low(void) { return tt_stack_low(tt_teb()); }
 /* every jump that leaves frames (RtlRestoreContext/RtlUnwind targets, longjmp) reports its new stack pointer:
  * a filter call below it was left without returning (bug: the stale guard skipped the filter for every later
  * call deeper on the stack, which includes most real crashes) */
@@ -953,7 +950,9 @@ static bool undo_program(const void *f)
 {
     for (size_t steps = walk_limit(); steps; steps--) {
         void *next, *handler;
-        if (!frame_ok((EXCEPTION_REGISTRATION_RECORD *)f) || !tt_peek_ptr(f, &next) || !tt_peek_ptr((void **)f + 1, &handler) || !handler) return false;
+        /* (bug: { -1, an address on the stack }, the end of an MSVC C++ frame, was called as a handler) */
+        if (!frame_ok((EXCEPTION_REGISTRATION_RECORD *)f) || !tt_peek_ptr(f, &next) || !tt_peek_ptr((void **)f + 1, &handler) ||
+            ((uintptr_t)handler >= stack_low() && (uintptr_t)handler < *(uintptr_t *)(tt_teb() + TEB_StackBase)) || !tt_code_executable(handler)) return false;
         if (next == REG_END) return true;
         for (unsigned i = tt_undos.n(); i--;) if (tt_undos.e[i].next && tt_undos.e[i].self == (uintptr_t)next) return true;
         if ((uintptr_t)next <= (uintptr_t)f) return false;
@@ -1036,7 +1035,7 @@ extern "C" void *tt_seh_fiber_swap(void *to_raw)
         std::swap(s->top_filter_depth, top_filter_depth);
         std::swap(s->top_filter_unhandled, top_filter_unhandled);
         std::swap(s->dispatch_held, dispatch_held);
-        std::swap(tt_undos, s->undos);
+        tt_undo_swap(s->undos);
     };
     if (slot) swap(slot);
     else { seh32_fiber_state lost = {}; swap(&lost); lost.undos.drop(); }   /* no memory */
