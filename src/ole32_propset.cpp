@@ -1615,7 +1615,8 @@ static WINAPI HRESULT tt_PropStgNameToFmtId(const WCHAR *name, GUID *fmtid)
 {
     if (!fmtid) return E_INVALIDARG;
     if (!name) return cfb::STG_E_INVALIDNAME;
-    return name_fmtid(wz(name), fmtid);
+    if (name_fmtid(wz(name), fmtid) < 0) memset(fmtid, 0, sizeof *fmtid);   /* any other name: S_OK too (Win11 26100) */
+    return S_OK;
 }
 
 /* Pure scalar VARTYPEs that own no heap/COM/array resources and copy/clear with plain stores. */
