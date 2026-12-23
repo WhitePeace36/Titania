@@ -429,7 +429,8 @@ struct Registry {
         off_t log_off = 0;               /* how much of it is in the live tree */
         int log_ro = 0;                  /* errno: why it could be opened for reading only */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
-        ino_t named_ino = 0;             /* the log whose name RegFlushKey has made durable */
+        ino_t named_ino = 0;             /* the log whose name RegFlushKey has made durable, */
+        uint64_t named_epoch = 0;        /* and its epoch: a file system uses the numbers of deleted files again */
         FileId snap;                     /* the snapshot the live tree was built from (settle) */
         uint64_t epoch = 0;              /* its epoch */
         int load_err = 0;                /* errno: the files could not be read, so nothing may be written over them (read_failed) */
@@ -7076,28 +7077,38 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
 }
 /* the changes are in the log (a loaded hive's in its file) already: make them durable. Nothing is left to write, so a full
  * disk is no failure (recorded: 0 on Windows 11 26100). A compaction put new files in the place of the old ones, and the change
- * may be in them: their names too (bug: after a power failure the old files could be back, without it) */
+ * may be in them: their names too (bug: after a power failure the old files could be back, without it). Every change of a loaded
+ * hive puts a new file there */
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
     TT_REG_CALL;
     int fd = -1, err = 0;
     Registry::Hive *h;
-    ino_t unnamed;   /* the log, when its name is not known to be on the disk */
+    ino_t ino;
+    uint64_t epoch;
+    bool named;        /* the log's name is known to be on the disk */
+    std::string dir;   /* a loaded hive's */
     {
         RegLock l;
         Key *key = key_of(k);
         if (!key) return no_key();
-        h = &reg.hv[key->hive]; unnamed = h->log_ino == h->named_ino ? 0 : h->log_ino;
+        h = &reg.hv[key->hive]; ino = h->log_ino; epoch = h->epoch;
+        named = ino == h->named_ino && epoch == h->named_epoch;
+        if (const Mount *m = mount_of(key)) dir = m->file.substr(0, m->file.rfind('/') + 1);
         if (h->log_fd >= 0 && (fd = fcntl(h->log_fd, F_DUPFD_CLOEXEC, 0)) < 0) err = tt_fd_sync(h->log_fd, true);   /* no free descriptor */
     }
     /* the sync without the registry lock (it can take 10-500 ms): other threads' registry calls go on. A dup, so a
      * compaction meanwhile closing the log cannot make it sync another file */
     if (fd >= 0) { err = tt_fd_sync(fd, true); close(fd); }
-    if (!err && unnamed) {
-        if ((fd = (int)TEMP_FAILURE_RETRY(open(tt_prefix, O_RDONLY | O_DIRECTORY | O_CLOEXEC))) < 0) err = errno;
-        else { err = tt_fd_sync(fd, false); close(fd); }
-        if (!err) { RegLock l; h->named_ino = unnamed; }
-    }
+    auto sync_dir = [](const char *d) {
+        int f = (int)TEMP_FAILURE_RETRY(open(d, O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (f < 0) return errno;
+        int e = tt_fd_sync(f, false);
+        close(f);
+        return e;
+    };
+    if (!err && !named && !(err = sync_dir(tt_prefix))) { RegLock l; h->named_ino = ino; h->named_epoch = epoch; }
+    if (!err && !dir.empty()) err = sync_dir(dir.c_str());
     return err ? save_error(err) : ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); return open_key(HKEY_CURRENT_USER, u"", true, out, nullptr, false, sam); }   /* a handle of its own */

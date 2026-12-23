@@ -1,7 +1,7 @@
 /* The registry's change log and snapshots between processes, and what deletes a tree. Run by tests/registry_speed.sh.
- *   deletes FILE   RegDeleteTreeW, RegDeleteKeyW, NtDeleteKey, SHDeleteKeyW, reg.exe on keys that refuse, on the root keys of loaded
- *                  hives and on HKEY_CLASSES_ROOT itself, as recorded on Windows 11 26100 (q1440.import.*, .root.*, .names.*);
- *                  values deleted one by one; FILE and FILE.reg: files to write
+ *   deletes FILE   RegDeleteTreeW, reg.exe on keys that refuse; roots FILE: RegDeleteTreeW, RegDeleteKeyW, NtDeleteKey,
+ *                  SHDeleteKeyW, reg.exe on the root keys of loaded hives and on HKEY_CLASSES_ROOT
+ *                  itself, as recorded on Windows 11 26100 (q1440.import.*, .root.*, .names.*); values deleted one by one; FILE and FILE.reg: files to write
  *   classes        the machine's classes deleted while a class of the user is watched
  *   write u|m NAME a value in HKCU or HKLM and a normal end: a compaction
  *   spin | turns   a program that writes without a pause; how long another one waits for its turn
@@ -257,11 +257,12 @@ static void blobs(const char *f)
 int main(int argc, char **argv)
 {
     const char *c = argc > 1 ? argv[1] : "", *a = argc > 2 ? argv[2] : "";
-    if (!strcmp(c, "deletes")) {
+    if (!strcmp(c, "deletes")) refusing(a);
+    else if (!strcmp(c, "roots")) {
         char exe[MAX_PATH], cmd[MAX_PATH + 20];
         *(FARPROC *)&nt_delete = GetProcAddress(GetModuleHandleA("ntdll"), "NtDeleteKey");
         *(FARPROC *)&sh_delete = GetProcAddress(LoadLibraryA("shlwapi"), "SHDeleteKeyA");
-        privileges(); refusing(a); roots(a); values(); class_roots();
+        privileges(); roots(a); values(); class_roots();
         GetModuleFileNameA(0, exe, sizeof exe); snprintf(cmd, sizeof cmd, "\"%s\" classes", exe);
         DWORD r = run(cmd, 0, 0, 5000); CHECK(!r, "the machine's classes deleted: %lu (97: it hung)", r);
     }

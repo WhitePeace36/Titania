@@ -3,6 +3,8 @@
  *   o  open/fopen fails with errno        r  pread fails with errno
  *   k  the process is killed right after a write to the file
  *   s  fsync and fdatasync of the file fail with errno
+ *   i  as s, and (also without $REGFAULT_ON) every change log has the same inode number: ext4 and XFS give a new file the number of
+ *      one that is gone
  *   f  flock of the file fails with errno
  *   n  as on NFS: no exclusive flock of the file through a descriptor open for reading only (EBADF)
  *   x  from the first flock of the file on, the process has no free descriptor
@@ -18,6 +20,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static char op, path[256], on[4096];
@@ -25,7 +28,7 @@ static int err;
 __attribute__((constructor)) static void init(void)
 {
     const char *f = getenv("REGFAULT"), *o = getenv("REGFAULT_ON");
-    if (!f || !o || sscanf(f, "%c:%255[^:]:%d", &op, path, &err) < 2 || (strchr("orfs", op) && err <= 0)) abort();   /* a fault that cannot happen would pass */
+    if (!f || !o || sscanf(f, "%c:%255[^:]:%d", &op, path, &err) < 2 || (strchr("orfsi", op) && err <= 0)) abort();   /* a fault that cannot happen would pass */
     snprintf(on, sizeof on, "%s", o);
     unsetenv("LD_PRELOAD");   /* this process only, not the services it starts */
 }
@@ -68,8 +71,25 @@ ssize_t write(int fd, const void *b, size_t n)
     if (hit_fd('k', fd)) kill(getpid(), SIGKILL);
     return r;
 }
-int fsync(int fd) { if (hit_fd('s', fd)) { errno = err; return -1; } return NEXT(fsync)(fd); }
-int fdatasync(int fd) { if (hit_fd('s', fd)) { errno = err; return -1; } return NEXT(fdatasync)(fd); }
+static int no_sync(int fd) { return hit_fd('s', fd) || hit_fd('i', fd); }
+int fsync(int fd) { if (no_sync(fd)) { errno = err; return -1; } return NEXT(fsync)(fd); }
+int fdatasync(int fd) { if (no_sync(fd)) { errno = err; return -1; } return NEXT(fdatasync)(fd); }
+static int one_number(const char *p) { size_t n = strlen(p); return op == 'i' && n > 8 && !strcmp(p + n - 8, ".reg.log"); }
+static int one_number_fd(int fd)
+{
+    char l[32], p[4096];
+    if (op != 'i') return 0;
+    snprintf(l, sizeof l, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(l, p, sizeof p - 1);
+    if (n < 0) return 0;
+    p[n] = 0;
+    return one_number(p);
+}
+#define STAT(name, type) \
+int name(const char *p, struct type *s) { int r = NEXT(name)(p, s); if (!r && one_number(p)) s->st_ino = 1440; return r; } \
+int f##name(int fd, struct type *s) { int r = NEXT(f##name)(fd, s); if (!r && one_number_fd(fd)) s->st_ino = 1440; return r; }
+STAT(stat, stat)
+STAT(stat64, stat64)
 int flock(int fd, int how)
 {
     if (hit_fd('f', fd)) { errno = err; return -1; }

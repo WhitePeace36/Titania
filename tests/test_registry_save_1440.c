@@ -257,6 +257,7 @@ static void app_share(const char *dir)
     CHECK(get_dw(k, "A") == 3 && get_dw(k, "B") == 2 && get_dw(k, "C") == 2, "after a close: A %lx B %lx C %lx", get_dw(k, "A"), get_dw(k, "B"), get_dw(k, "C"));
     RegCloseKey(k);
 }
+static LONG grow(HKEY k) { LONG r = 0; for (int i = 0; i < 30 && !r; i++) r = RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); return r; }   /* over 1 MB of log: a compaction */
 /* carries out the commands on its standard input, one per line, answering "<command> <result>"; ends without a compaction */
 static void serve(void)
 {
@@ -274,6 +275,7 @@ static void serve(void)
         else if (*c == 'v') { HKEY v = 0; r = RegCreateKeyExA(k, "Vol", 0, 0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, 0, &v, 0); if (!r) r = set_dw(v, "V", 1); RegCloseKey(v); }
         else if (*c == 'd') r = RegDeleteKeyA(k, a);
         else if (*c == 'F') r = RegFlushKey(k);
+        else if (*c == 'G') r = grow(k);
         else if (*c == 'S') {   /* NtSaveKey */
             LONG (WINAPI *nt_save)(HANDLE, HANDLE);
             HANDLE f = CreateFileA(a, GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
@@ -362,7 +364,7 @@ int main(int argc, char **argv)
     }
     else if (!strcmp(c, "serve")) serve();
     else if (!strcmp(c, "volatile")) check_volatile();
-    else if (!strcmp(c, "grow")) { HKEY k = open_k(*a == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY); for (int i = 0; i < 30; i++) RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); }   /* over 1 MB of log: a compaction */
+    else if (!strcmp(c, "grow")) { HKEY k = open_k(*a == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY); grow(k); }
     else if (!strcmp(c, "mount-full")) mount_full(a);
     else if (!strcmp(c, "load") || !strcmp(c, "write") || !strcmp(c, "unload") || !strcmp(c, "reload")) load_steps(c, a);
     else if (!strcmp(c, "app-share")) app_share(a);

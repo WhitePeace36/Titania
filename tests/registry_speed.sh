@@ -1,5 +1,5 @@
 #!/bin/sh
-# sh tests/sandbox.sh -w "$PWD/build" sh tests/registry_speed.sh <runtime> <folder of the test programs> deletes|log|lock: what one process
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/registry_speed.sh <runtime> <folder of the test programs> deletes|roots|log|lock: what one process
 # does with the registry's files and what the others have to do for it (tests/test_registry_speed_1440.c; its answers are asked
 # of tests/test_registry_save_1440.c, "serve"). Failing and held file operations: regfault.so (tests/regfault_unix.c).
 . "$(dirname "$0")/in_sandbox.sh"
@@ -14,7 +14,7 @@ faults="LD_PRELOAD=$(realpath "$2/regfault.so") REGFAULT_ON=$T/on"
 U=$TITANIA_PREFIX/user.reg S=$TITANIA_PREFIX/system.reg
 rchar() { sed -n 's/^rchar: //p' /proc/$1/io; }
 number() { od -An -tu8 -j$1 -N8 "$TITANIA_PREFIX/registry.gen" | tr -d ' '; }
-if [ "$3" = deletes ]; then new deletes "Z:$T/f/hive"; printf '%s\n' "$out" | grep cycles; fi
+if [ "$3" = deletes ] || [ "$3" = roots ]; then new "$3" "Z:$T/f/hive"; printf '%s\n' "$out" | grep cycles; fi
 if [ "$3" = log ]; then
     # the services of the prefix would write defaults meanwhile
     step prep "Z:$T/f"; "$R" --kill-prefix "$TITANIA_PREFIX" >/dev/null 2>&1
@@ -51,6 +51,11 @@ if [ "$3" = lock ]; then
     # a compaction has put new files there: their names have to be on the disk too, once
     what="the names of the files"; serve 8 $faults REGFAULT=s:/pfx:5; ask 8 "su Two" 0; : >"$T/on"; ask 8 Fu 3f8; rm "$T/on"; ask 8 Fu 0
     : >"$T/on"; ask 8 Fu 0; new write u Three; ask 8 Fu 3f8; rm "$T/on"; quit 8
+    # also when the newer log has the inode number of the one whose name is there already
+    what="an inode number used again"; serve 8 $faults REGFAULT=i:/pfx:5; ask 8 "su Five" 0; ask 8 Fu 0; ask 8 Gu 0; : >"$T/on"; ask 8 Fu 3f8; rm "$T/on"; ask 8 Fu 0
+    : >"$T/on"; ask 8 Fu 0; rm "$T/on"; quit 8
+    # each change of a loaded hive puts a new file into the hive's directory
+    what="the name of a loaded hive's file"; serve 8 $faults REGFAULT=s:/f:5; ask 8 "Su Z:$T/f/flush.dat" 0; ask 8 "Load Z:$T/f/flush.dat" 0; ask 8 "sl One" 0; : >"$T/on"; ask 8 Fl 3f8; ask 8 Fu 0; rm "$T/on"; ask 8 Fl 0; ask 8 Unload 0; quit 8
     # the lock was stuck, its holder went without a change; long after that a healthy program has it for a moment
     what="stuck long ago"; L=$U.lock; serve 8 TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=700; ask 8 "su Four" 0
     exec 7>>"$L"; flock 7; ask 8 "su Stuck" 3f8; exec 7>&-; sleep 0.8
