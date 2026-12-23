@@ -10,7 +10,8 @@
  * Enumeration follows insertion order and survives deleting the previous context.
  *
  * Stores: memory, collection (live: siblings are enumerated as they are), registry (an HKEY with
- * Certificates/CRLs/CTLs subkeys holding serialized elements, written through on every change),
+ * Certificates/CRLs/CTLs subkeys holding serialized elements, written through on every change: one
+ * that cannot be saved fails and changes nothing in memory either),
  * file (serialized store, PKCS#7 or one certificate; written back with
  * CERT_FILE_STORE_COMMIT_ENABLE_FLAG or CertControlStore(COMMIT)), PKCS#7, serialized, message,
  * and the system stores: Software\Microsoft\SystemCertificates\<name> under HKCU and HKLM (and
@@ -124,9 +125,11 @@ struct store {
     HANDLE hkey = nullptr;                 /* SK_REG */
     std::string cert_dir;                  /* SK_REG: CurrentUser\My's certificates are files here (unix path) */
     std::string path; HANDLE hfile = nullptr; bool commit = false; int file_fmt = 0;   /* SK_FILE: 0 serialized, 1 PKCS#7 */
-    /* SK_FILE: changes made (persist_change) and saved; file_save runs one at a time under io_lock */
+    /* SK_FILE: changes made (store_changed) and saved; file_save runs one at a time under io_lock */
     uint64_t dirty_gen = 0, flushed_gen = 0;
     pthread_mutex_t io_lock = PTHREAD_MUTEX_INITIALIZER;
+    /* one change at a time: saved first (SK_REG), then made in items. Taken before lock, not by loading */
+    pthread_mutex_t change_lock = PTHREAD_MUTEX_INITIALIZER;
     bool readonly = false, permanent = false, tls_trust = false;
     DWORD access = 0;                      /* CERT_ACCESS_STATE_PROP_ID bits for its contexts */
     std::vector<prop> props;               /* CertSetStoreProperty */
@@ -139,14 +142,15 @@ struct store {
 };
 
 void store_addref(store *s) { __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL); }
-void store_free(store *s);
-void store_release(store *s)
+DWORD store_free(store *s);
+/* 0, or why the file store that this freed could not be saved */
+DWORD store_release(store *s)
 {
-    if (!s || s->permanent) return;
+    if (!s || s->permanent) return 0;
     LONG r = __atomic_load_n(&s->refs, __ATOMIC_ACQUIRE);
     while (r > 1) {
         if (__atomic_compare_exchange_n(&s->refs, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-            return;
+            return 0;
     }
     bool drop = false;
     {
@@ -156,7 +160,7 @@ void store_release(store *s)
             drop = true;
         }
     }
-    if (drop) store_free(s);
+    return drop ? store_free(s) : 0;
 }
 store *store_grant_handle(store *s)
 {
@@ -335,16 +339,16 @@ void ser_put(std::vector<BYTE> &o, DWORD id, const BYTE *d, size_t n)
     o.insert(o.end(), (const BYTE *)&h, (const BYTE *)&h + sizeof h);
     if (n) o.insert(o.end(), d, d + n);
 }
-void serialize_ctx(const context *c, bool omit_hashes, std::vector<BYTE> &o)
+std::vector<prop> props_of(cprops *p) { tt::ScopedLock l(p->lock); return p->list; }
+void serialize_el(const cdata *d, const std::vector<prop> &list, bool omit_hashes, std::vector<BYTE> &o)
 {
-    std::vector<prop> list;
-    { tt::ScopedLock l(c->p->lock); list = c->p->list; }
     /* newest property first, as Windows keeps them (Win11 26100: a SHA-256 hash fetched after the cached SHA-1
      * comes before it) */
     for (auto it = list.rbegin(); it != list.rend(); ++it)
         if (!(omit_hashes && is_hash_prop(it->id))) ser_put(o, it->id, it->v.data(), it->v.size());
-    ser_put(o, prop_of_type(c->d->type), c->d->der.data(), c->d->der.size());
+    ser_put(o, prop_of_type(d->type), d->der.data(), d->der.size());
 }
+void serialize_ctx(const context *c, bool omit_hashes, std::vector<BYTE> &o) { serialize_el(c->d, props_of(c->p), omit_hashes, o); }
 /* one serialized element -> (type, data, properties); false when malformed */
 bool parse_element(const BYTE *d, size_t n, size_t *used, ctype *t, cdata **data, std::vector<prop> &props, DWORD *err, DWORD allowed_types = 0xFFFFFFFFu)
 {
@@ -408,31 +412,65 @@ uint64_t newer_key(const context *c)
     default: return ft64(((CTL_INFO *)c->d->info)->ThisUpdate);
     }
 }
+/* true when to lacked one */
+bool add_missing(std::vector<prop> &to, const std::vector<prop> &from)
+{
+    size_t n = to.size();
+    for (auto &p : from) {
+        bool have = false;
+        for (auto &q : to) if (q.id == p.id) have = true;
+        if (!have) to.push_back(p);
+    }
+    return to.size() != n;
+}
 void copy_missing_props(cprops *to, cprops *from)
 {
     if (to == from) return;
-    std::vector<prop> src;
-    { tt::ScopedLock l(from->lock); src = from->list; }
+    std::vector<prop> src = props_of(from);
     tt::ScopedLock l(to->lock);
-    for (auto &p : src) {
-        bool have = false;
-        for (auto &q : to->list) if (q.id == p.id) have = true;
-        if (!have) to->list.push_back(p);
-    }
+    add_missing(to->list, src);
 }
 
-void reg_write_ctx(store *s, context *c);
-void reg_delete_ctx(store *s, context *c);
-void file_save(store *s, bool force);
+void prop_set(std::vector<prop> &list, DWORD id, const BYTE *d, size_t n)
+{
+    std::vector<BYTE> v;
+    if (n) v.assign(d, d + n);
+    for (auto &x : list) if (x.id == id) { x.v = std::move(v); return; }
+    list.push_back({ id, std::move(v) });
+}
+/* the savers: 0 or the error, and then what was stored before is still stored */
+[[nodiscard]] DWORD reg_write(store *s, cdata *d, std::vector<prop> &list);
+[[nodiscard]] DWORD reg_delete(store *s, cdata *d);
+[[nodiscard]] DWORD file_save(store *s, bool force);
 bool file_dirty(store *s) { return __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE) != __atomic_load_n(&s->flushed_gen, __ATOMIC_ACQUIRE); }
 void tls_trust_changed();
-void persist_change(store *s, context *c, bool removed)
+/* the contents changed (and, in a registry store, are saved already) */
+void store_changed(store *s)
 {
-    if (s->kind == SK_REG) {
-        if (removed) reg_delete_ctx(s, c); else reg_write_ctx(s, c);
-        trust_changed();
-        if (s->tls_trust) tls_trust_changed();
-    } else if (s->kind == SK_FILE) { __atomic_add_fetch(&s->dirty_gen, 1, __ATOMIC_ACQ_REL); trust_changed(); }
+    if (s->kind == SK_FILE) __atomic_add_fetch(&s->dirty_gen, 1, __ATOMIC_ACQ_REL);
+    if (s->kind == SK_FILE || s->kind == SK_REG) trust_changed();
+    if (s->kind == SK_REG && s->tls_trust) tls_trust_changed();
+}
+struct change_guard {
+    store *s;
+    explicit change_guard(store *st) : s(st) { if (s) pthread_mutex_lock(&s->change_lock); }
+    ~change_guard() { if (s) pthread_mutex_unlock(&s->change_lock); }
+    change_guard(const change_guard &) = delete;
+    change_guard &operator=(const change_guard &) = delete;
+};
+/* saves an element that takes the place of others (a registry store; elsewhere nothing happens yet) */
+[[nodiscard]] DWORD reg_replace(store *s, cdata *d, std::vector<prop> &list, const std::vector<context *> &olds)
+{
+    if (s->kind != SK_REG) return 0;
+    DWORD err = reg_write(s, d, list);
+    if (err) return err;
+    for (context *x : olds)
+        if (!err && memcmp(data_sha1(x->d), data_sha1(d), 20)) err = reg_delete(s, x->d);   /* (the same certificate has the same key) */
+    if (!err) return 0;
+    /* one stays: the others back, the new one out. As far as that can be saved: nothing more to be done if not */
+    (void)!reg_delete(s, d);
+    for (context *x : olds) { std::vector<prop> l = props_of(x->p); (void)!reg_write(s, x->d, l); }
+    return err;
 }
 /* the store a collection adds to: its first sibling that allows adding (returns a referenced store) */
 store *add_target(store *s)
@@ -576,8 +614,9 @@ context *find_existing_in_store(store *s, context *probe, store **owner_out, boo
     return found;
 }
 constexpr DWORD ADD_NEW = 1, ADD_USE_EXISTING = 2, ADD_REPLACE = 3, ADD_ALWAYS = 4, ADD_REPLACE_INHERIT = 5, ADD_NEWER = 6, ADD_NEWER_INHERIT = 7;
-/* add data (with these properties) to s under the disposition; *out gets the stored context (referenced) */
-BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out, bool loading = false)
+/* add data (with these properties) to s under the disposition; *out gets the stored context (referenced).
+ * -1: another thread changed the store in between, decide again */
+int store_try_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out, bool loading)
 {
     if (out) *out = nullptr;
     if (disp < ADD_NEW || disp > ADD_NEWER_INHERIT) return fail(E_INVALIDARG_);
@@ -607,8 +646,17 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         case ADD_NEW: ctx_release(existing); store_release(owner); return fail(E_EXISTS);
         case ADD_USE_EXISTING:
             if (src_props && owner_writable) {
-                copy_missing_props(existing->p, src_props);
-                if (!loading) persist_change(owner, existing, false);
+                DWORD err = 0;
+                bool grew = false, stale;
+                {
+                    change_guard g(owner);
+                    stale = !existing->in_store;
+                    std::vector<prop> list = props_of(existing->p);
+                    if (!stale) grew = add_missing(list, props_of(src_props));   /* nothing new: nothing to save */
+                    if (grew && !(err = reg_replace(owner, existing->d, list, {}))) copy_missing_props(existing->p, src_props);
+                }
+                if (stale || err) { ctx_release(existing); store_release(owner); return stale ? -1 : fail(err); }
+                if (grew) store_changed(owner);
             }
             if (out) *out = (s0->kind == SK_COLLECTION) ? coll_wrap(s0, existing) : existing;
             else ctx_release(existing);
@@ -645,61 +693,62 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
         data_sha1(d);   /* precompute outside s->lock */
         ctx_hash_20(&probe, pk.b, false);
     }
-    std::vector<context *> removed;
+    std::vector<context *> olds;   /* what the new one takes the place of (referenced) */
+    DWORD err = 0;
+    bool stale = false;
     {
-        tt::ScopedLock l(s->lock);
-        if (existing && disp != ADD_ALWAYS) {
+        change_guard g(loading ? nullptr : s);
+        if (existing) {
             bool replace_all = (disp == ADD_REPLACE || disp == ADD_REPLACE_INHERIT);
-            if (d->type == CT_CERT) {
-                auto erase_one = [&](context *x) {
-                    auto it = std::lower_bound(s->items.begin(), s->items.end(), x->seq,
-                                               [](const context *y, uint64_t v) { return y->seq < v; });
-                    if (it != s->items.end() && *it == x) s->items.erase(it);
-                    cert_idx_erase_locked(s, x);
-                    x->in_store = false;
-                };
-                if (replace_all) {
-                    std::vector<context *> targets;
-                    auto it = s->cert_idx.find(pk);
-                    if (it != s->cert_idx.end()) targets = it->second;
-                    bool saw_existing = false;
-                    for (context *x : targets) {
-                        if (x == existing) saw_existing = true;
-                        else { ctx_addref(x); removed.push_back(x); }
-                        erase_one(x);
-                    }
-                    if (!saw_existing) erase_one(existing);
-                } else {
-                    erase_one(existing);
-                }
-            } else {
-                for (auto it = s->items.begin(); it != s->items.end(); ) {
-                    context *x = *it;
-                    if (x == existing || (replace_all && matches_for_add(x, &probe))) {
-                        x->in_store = false;
-                        if (x != existing) { ctx_addref(x); removed.push_back(x); }
-                        it = s->items.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
+            tt::ScopedLock l(s->lock);
+            stale = !existing->in_store;
+            if (!stale) olds.push_back(ctx_addref(existing));
+            if (!stale && replace_all && d->type == CT_CERT) {
+                auto it = s->cert_idx.find(pk);
+                if (it != s->cert_idx.end()) for (context *x : it->second) if (x != existing) olds.push_back(ctx_addref(x));
+            } else if (!stale && replace_all) {
+                for (context *x : s->items) if (x != existing && matches_for_add(x, &probe)) olds.push_back(ctx_addref(x));
             }
-            existing->in_store = false;
+        } else if (disp != ADD_ALWAYS && !loading) {   /* two threads that add the same: the second finds it now */
+            store *o = nullptr;
+            if (context *now = find_existing_in_store(s0, &probe, &o, writable_only)) { stale = true; ctx_release(now); store_release(o); }
         }
-        c->in_store = true; c->seq = s->next_seq++;
-        s->items.push_back(c);
-        cert_idx_insert_locked(s, c);
-        ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c during persist_change */
+        if (!stale && !loading) {
+            std::vector<prop> list = props_of(c->p);
+            err = reg_replace(s, d, list, olds);
+            /* Windows caches CERT_HASH_PROP_ID on contexts persisted to a registry store */
+            if (!err && s->kind == SK_REG) set_prop_raw(c->p, 3, data_sha1(d), 20);
+        }
+        if (!stale && !err) {
+            tt::ScopedLock l(s->lock);
+            for (context *x : olds) {
+                auto it = std::lower_bound(s->items.begin(), s->items.end(), x->seq,
+                                           [](const context *y, uint64_t v) { return y->seq < v; });
+                if (it != s->items.end() && *it == x) s->items.erase(it);
+                cert_idx_erase_locked(s, x);
+                x->in_store = false;
+            }
+            c->in_store = true; c->seq = s->next_seq++;
+            s->items.push_back(c);
+            cert_idx_insert_locked(s, c);
+            ctx_addref(c);   /* pin before unlocking so concurrent delete/RESYNC cannot free c */
+        }
     }
-    if (!loading && existing && disp != ADD_ALWAYS) persist_change(s, existing, true);
-    for (context *x : removed) {
-        if (!loading) persist_change(s, x, true);
-        ctx_release(x);
-    }
+    for (context *x : olds) ctx_release(x);
     if (existing) ctx_release(existing);
-    if (!loading) persist_change(s, c, false);
+    if (stale || err) { ctx_free(c); return stale ? -1 : fail(err); }
+    if (!loading) {
+        if (link_to && s->kind == SK_REG) cert_idx_reindex_props(c->p);
+        store_changed(s);
+    }
     if (out) *out = c; else ctx_release(c);
     return TRUE;
+}
+BOOL store_add(store *s, cdata *d, cprops *src_props, context *link_to, DWORD disp, context **out, bool loading = false)
+{
+    int r;
+    while ((r = store_try_add(s, d, src_props, link_to, disp, out, loading)) < 0) {}
+    return r;
 }
 /* remove one context from its store; the caller still holds its reference */
 BOOL store_remove(context *c)
@@ -716,6 +765,9 @@ BOOL store_remove(context *c)
     }
     if (s->readonly) return fail(E_ACCESSDENIED_);
     {
+        change_guard g(s);
+        if (!c->in_store) return TRUE;   /* another thread was faster */
+        if (s->kind == SK_REG) if (DWORD err = reg_delete(s, c->d)) return fail(err);
         tt::ScopedLock l(s->lock);
         auto it = std::lower_bound(s->items.begin(), s->items.end(), c->seq,
                                    [](const context *x, uint64_t v) { return x->seq < v; });
@@ -723,7 +775,7 @@ BOOL store_remove(context *c)
         cert_idx_erase_locked(s, c);
         c->in_store = false;
     }
-    persist_change(s, c, true);
+    store_changed(s);
     return TRUE;
 }
 
@@ -801,24 +853,27 @@ std::vector<context *> all_of(store *s, ctype t)
     return v;
 }
 
-void store_free(store *s)
+DWORD store_free(store *s)
 {
+    DWORD err = 0;
     if (s->kind == SK_FILE && s->commit && file_dirty(s)) {
         /* the save enumerates the store: references taken and dropped there must not free it again */
         __atomic_store_n(&s->refs, 1, __ATOMIC_RELEASE);
-        file_save(s, false);
+        err = file_save(s, false);
         __atomic_store_n(&s->refs, 0, __ATOMIC_RELEASE);
     }
     std::vector<context *> to_free;
     { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s, to_free); }
     for (context *c : to_free) ctx_free(c);
-    for (auto &sb : s->sibs) store_release(sb.s);
+    for (auto &sb : s->sibs) { DWORD e = store_release(sb.s); if (!err) err = e; }
     if (s->hkey) api<LONG (WINAPI *)(HANDLE)>("advapi32", "RegCloseKey")(s->hkey);
     if (s->hfile) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(s->hfile);
     tt::kill_magic(s->magic);
     pthread_mutex_destroy(&s->lock);
     pthread_mutex_destroy(&s->io_lock);
+    pthread_mutex_destroy(&s->change_lock);
     delete s;
+    return err;
 }
 
 /* ================================================================== registry stores */
@@ -830,20 +885,22 @@ typedef LONG (WINAPI *reg_query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE
 typedef LONG (WINAPI *reg_set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *reg_delete_tree_t)(HANDLE, const WCHAR *);
 const char *reg_sub(ctype t) { return t == CT_CERT ? "Certificates" : t == CT_CRL ? "CRLs" : "CTLs"; }
-HANDLE reg_child(HANDLE k, const char *name, bool create)
+HANDLE reg_child(HANDLE k, const char *name, bool create, DWORD *err = nullptr, DWORD *disp = nullptr)
 {
     std::vector<WCHAR> w = u2w(name);
     HANDLE h = nullptr;
-    LONG r = create ? api<reg_create_t>("advapi32", "RegCreateKeyExW")(k, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &h, nullptr)
+    LONG r = create ? api<reg_create_t>("advapi32", "RegCreateKeyExW")(k, w.data(), 0, nullptr, 0, 0xF003F, nullptr, &h, disp)
                     : api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0xF003F, &h);
     /* a store the caller may only read (the machine's, unelevated): read it, as Windows does */
     if (r == 5 /* ERROR_ACCESS_DENIED */ && !create) r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(k, w.data(), 0, 0x20019 /* KEY_READ */, &h);
+    if (err) *err = (DWORD)r;
     return r ? nullptr : h;
 }
 std::string hex_upper(const BYTE *d, size_t n) { static const char hx[] = "0123456789ABCDEF"; std::string s; for (size_t i = 0; i < n; i++) { s += hx[d[i] >> 4]; s += hx[d[i] & 15]; } return s; }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n);
+DWORD save_err(int e);
 bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_only = false);
-bool write_unix(const std::string &path, const std::vector<BYTE> &d);
+[[nodiscard]] DWORD write_unix(const std::string &path, const std::vector<BYTE> &d);
 std::string unix_of(const std::string &win);
 /* CurrentUser\My keeps its certificates as files, each the serialized element the registry would hold under its
  * SHA-1 (Windows: %APPDATA%\Microsoft\SystemCertificates\My\Certificates; its CRLs and CTLs stay in the registry) */
@@ -868,52 +925,63 @@ bool is_sha1_name(const char *n)
 }
 /* CERT_STORE_DELETE_FLAG on CurrentUser\My: its certificate files go with the registry key (links and other
  * strangers in the directory stay) */
-void my_cert_files_delete()
+[[nodiscard]] DWORD my_cert_files_delete()
 {
     std::string d = my_cert_dir(false);
     DIR *dir = d.empty() ? nullptr : opendir(d.c_str());
-    if (!dir) return;
+    if (!dir) return d.empty() || errno == ENOENT ? 0 : save_err(errno);
+    DWORD err = 0;
     while (dirent *e = readdir(dir)) {
         struct stat st;
-        if (is_sha1_name(e->d_name) && !fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode))
-            unlinkat(dirfd(dir), e->d_name, 0);
+        if (is_sha1_name(e->d_name) && !fstatat(dirfd(dir), e->d_name, &st, AT_SYMLINK_NOFOLLOW) && S_ISREG(st.st_mode) &&
+            unlinkat(dirfd(dir), e->d_name, 0) && errno != ENOENT) err = save_err(errno);
     }
     closedir(dir);
+    return err;
 }
-void reg_delete_key(store *s, context *c)
+/* a key with all below it; a missing one is no error */
+[[nodiscard]] DWORD reg_delete_tree(HANDLE k, const WCHAR *name)
 {
-    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), false);
-    if (!sub) return;
-    std::vector<WCHAR> w = u2w(hex_upper(data_sha1(c->d), 20));
-    api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(sub, w.data());
-    api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(sub, w.data());
+    LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(k, name);
+    return r == ERROR_FILE_NOT_FOUND ? 0 : (DWORD)r;
+}
+[[nodiscard]] DWORD reg_delete_key(store *s, cdata *d)
+{
+    DWORD err = 0;
+    HANDLE sub = reg_child(s->hkey, reg_sub(d->type), false, &err);
+    if (!sub) return err == ERROR_FILE_NOT_FOUND || err == 1018 /* ERROR_KEY_DELETED */ ? 0 : err;
+    err = reg_delete_tree(sub, u2w(hex_upper(data_sha1(d), 20)).data());
     api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+    return err;
 }
-void reg_write_ctx(store *s, context *c)
+DWORD reg_write(store *s, cdata *d, std::vector<prop> &list)
 {
-    /* Windows caches CERT_HASH_PROP_ID on contexts persisted to a registry store */
-    set_prop_raw(c->p, 3, data_sha1(c->d), 20);
-    cert_idx_reindex_props(c->p);
-    if (!s->cert_dir.empty() && c->d->type == CT_CERT) {
-        std::vector<BYTE> blob; serialize_ctx(c, false, blob);
-        if (write_unix(s->cert_dir + "/" + hex_upper(data_sha1(c->d), 20), blob)) reg_delete_key(s, c);   /* moved off an older registry copy */
-        return;
+    prop_set(list, 3, data_sha1(d), 20);   /* CERT_HASH_PROP_ID, as Windows */
+    std::string name = hex_upper(data_sha1(d), 20);
+    std::vector<BYTE> blob; serialize_el(d, list, false, blob);
+    if (!s->cert_dir.empty() && d->type == CT_CERT) {
+        DWORD err = write_unix(s->cert_dir + "/" + name, blob);
+        if (!err) (void)!reg_delete_key(s, d);   /* moved off an older registry copy (a leftover one is not loaded) */
+        return err;
     }
-    HANDLE sub = reg_child(s->hkey, reg_sub(c->d->type), true);
-    if (!sub) return;
-    HANDLE k = reg_child(sub, hex_upper(data_sha1(c->d), 20).c_str(), true);
+    DWORD err = 0, disp = 0;
+    HANDLE sub = reg_child(s->hkey, reg_sub(d->type), true, &err);
+    if (!sub) return err;
+    HANDLE k = reg_child(sub, name.c_str(), true, &err, &disp);
     if (k) {
-        std::vector<BYTE> blob; serialize_ctx(c, false, blob);
-        std::vector<WCHAR> name = u2w("Blob");
-        api<reg_set_t>("advapi32", "RegSetValueExW")(k, name.data(), 0, 3 /* REG_BINARY */, blob.data(), (DWORD)blob.size());
+        err = (DWORD)api<reg_set_t>("advapi32", "RegSetValueExW")(k, u2w("Blob").data(), 0, 3 /* REG_BINARY */, blob.data(), (DWORD)blob.size());
         api<reg_close_t>("advapi32", "RegCloseKey")(k);
+        if (err && disp == 1 /* REG_CREATED_NEW_KEY */) (void)!reg_delete_tree(sub, u2w(name).data());
     }
     api<reg_close_t>("advapi32", "RegCloseKey")(sub);
+    return err;
 }
-void reg_delete_ctx(store *s, context *c)
+DWORD reg_delete(store *s, cdata *d)
 {
-    if (!s->cert_dir.empty() && c->d->type == CT_CERT) unlink((s->cert_dir + "/" + hex_upper(data_sha1(c->d), 20)).c_str());
-    reg_delete_key(s, c);
+    DWORD err = reg_delete_key(s, d);
+    if (!err && !s->cert_dir.empty() && d->type == CT_CERT && unlink((s->cert_dir + "/" + hex_upper(data_sha1(d), 20)).c_str()) && errno != ENOENT)
+        err = save_err(errno);
+    return err;
 }
 void add_loaded(store *s, cdata *d, std::vector<prop> &props)
 {
@@ -985,7 +1053,7 @@ store *reg_store(HANDLE key, DWORD flags, const std::string &cert_dir = std::str
     LONG r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, s->readonly ? 0x20019 : 0xF003F, &dup);
     bool ro = s->readonly;
     if (r == 5 /* ERROR_ACCESS_DENIED: a store the caller may only read */ && !ro) { ro = true; r = api<reg_open_t>("advapi32", "RegOpenKeyExW")(key, &empty, 0, 0x20019, &dup); }
-    if (r) { delete s; return nullptr; }
+    if (r) { store_release(s); return nullptr; }   /* (bug: delete left its address among the live stores) */
     s->hkey = dup;
     s->access = ro ? 0 : 1;   /* CERT_ACCESS_STATE_WRITE_PERSIST_FLAG */
     reg_load(s);
@@ -1148,48 +1216,91 @@ bool read_unix(const std::string &path, std::vector<BYTE> &out, bool regular_onl
     size_t got = 0;
     while (got < out.size()) {
         ssize_t r = read(fd, out.data() + got, out.size() - got);
-        if (r < 0) { if (errno == EINTR) continue; break; }
+        if (r < 0) { if (errno == EINTR) continue; close(fd); return false; }   /* (not a shorter store, which a save would make true) */
         if (r == 0) break;
         got += (size_t)r;
     }
     close(fd); out.resize(got);
     return true;
 }
-bool write_unix(const std::string &path, const std::vector<BYTE> &d)
-{
-    mode_t mode = 0644;
-    struct stat st;
-    if (lstat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode))
-        mode &= static_cast<mode_t>(st.st_mode & 0777u);
-    return tt_write_file_atomic(path.c_str(), d.data(), d.size(), mode, true);
-}
 typedef BOOL (WINAPI *rw_t)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
-bool read_handle(HANDLE h, std::vector<BYTE> &out)
+typedef BOOL (WINAPI *handle_t)(HANDLE);
+/* from the file pointer to the end; 0 or the error */
+[[nodiscard]] DWORD read_handle(HANDLE h, std::vector<BYTE> &out)
 {
     out.clear();
     std::vector<BYTE> buf(65536); DWORD got;
-    while (api<rw_t>("kernel32", "ReadFile")(h, buf.data(), buf.size(), &got, nullptr) && got) out.insert(out.end(), buf.data(), buf.data() + got);
-    return true;
+    for (;;) {
+        if (!api<rw_t>("kernel32", "ReadFile")(h, buf.data(), (DWORD)buf.size(), &got, nullptr)) {
+            DWORD e = tt_get_last_error();
+            return e == 38 /* ERROR_HANDLE_EOF */ || e == 109 /* ERROR_BROKEN_PIPE */ ? 0 : e;
+        }
+        if (!got) return 0;
+        out.insert(out.end(), buf.data(), buf.data() + got);
+    }
 }
-bool write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
+/* rewrite: in place of the whole old content, which is put back when the new does not fit (its room is still there) */
+[[nodiscard]] DWORD write_handle(HANDLE h, const std::vector<BYTE> &d, bool rewrite)
 {
-    if (rewrite) api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0);
-    DWORD done = 0;
-    if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, d.data(), (DWORD)d.size(), &done, nullptr) || done != d.size()) return false;
-    if (rewrite) api<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEndOfFile")(h);
-    return true;
+    auto put = [h](const std::vector<BYTE> &b) -> DWORD {
+        DWORD done = 0;
+        if (!api<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("kernel32", "WriteFile")(h, b.data(), (DWORD)b.size(), &done, nullptr)) return tt_get_last_error();
+        return done == b.size() ? 0 : 112 /* ERROR_DISK_FULL */;
+    };
+    if (!rewrite) return put(d);
+    auto start = [h] { api<seek_t>("kernel32", "SetFilePointer")(h, 0, nullptr, 0); };
+    auto cut = [h]() -> DWORD { return api<handle_t>("kernel32", "SetEndOfFile")(h) ? 0 : tt_get_last_error(); };
+    std::vector<BYTE> old;
+    start();
+    DWORD err = read_handle(h, old);
+    if (err) return err;
+    start();
+    err = put(d);
+    if (!err) err = cut();
+    if (err) { start(); if (!put(old)) (void)cut(); }
+    return err;
+}
+/* the error of a write to the host: a quota is a full disk too (112: recorded for CERT_STORE_CTRL_COMMIT) */
+DWORD save_err(int e) { return e == EDQUOT || e == EFBIG ? 112 /* ERROR_DISK_FULL */ : e == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(e); }
+/* A new file takes the place of the old one, which is whole at any time, and gets its mode. Where that would change the
+ * owner or the directory is closed to us: in place, as Windows writes. */
+DWORD write_unix(const std::string &path, const std::vector<BYTE> &d)
+{
+    struct stat st;
+    bool had = !lstat(path.c_str(), &st) && S_ISREG(st.st_mode);
+    if (had && access(path.c_str(), W_OK)) return save_err(errno);   /* a read-only file is not replaced */
+    if (had && (st.st_uid != geteuid() || st.st_gid != getegid() || access(path.substr(0, path.rfind('/') + 1).c_str(), W_OK | X_OK))) {
+        char *win = tt_unix_to_win(path.c_str());
+        HANDLE h = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW")(
+            u2w(win ? win : "").data(), 0xC0000000 /* GENERIC_READ | GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        free(win);
+        if (h == INVALID_HANDLE_VALUE) return tt_get_last_error();
+        DWORD err = write_handle(h, d, true);
+        api<handle_t>("kernel32", "CloseHandle")(h);
+        return err;
+    }
+    if (!tt_write_file_atomic(path.c_str(), d.data(), d.size(), had ? st.st_mode & 0777 : 0644, true)) return save_err(errno);
+    if (had) (void)!chmod(path.c_str(), st.st_mode & 07777);   /* (without the umask) */
+    return 0;
+}
+/* a link to a file: the file, so that a save does not replace the link */
+std::string follow_link(std::string path)
+{
+    if (char *t = realpath(path.c_str(), nullptr)) { path = t; free(t); }
+    return path;
 }
 /* saves run one at a time (the handle's file pointer); the generation is taken before the snapshot, so a change made
  * after it keeps the store dirty */
-void file_save(store *s, bool force)
+DWORD file_save(store *s, bool force)
 {
     tt::ScopedLock l(s->io_lock);
     uint64_t gen = __atomic_load_n(&s->dirty_gen, __ATOMIC_ACQUIRE);
-    if (!force && gen <= s->flushed_gen) return;
+    if (!force && gen <= s->flushed_gen) return 0;
     std::vector<BYTE> d = s->file_fmt == 1 ? store_pkcs7(s) : store_serialized(s);
-    bool ok = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d);
-    if (ok && gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
+    DWORD err = s->hfile ? write_handle(s->hfile, d, true) : write_unix(s->path, d);
+    if (!err && gen > s->flushed_gen) __atomic_store_n(&s->flushed_gen, gen, __ATOMIC_RELEASE);
+    return err;
 }
 std::string unix_of(const std::string &win) { char *u = tt_win_to_unix(win.c_str()); std::string s(u ? u : ""); free(u); return s; }
 
@@ -1331,10 +1442,8 @@ void coll_add(store *coll, store *sib, DWORD flags, DWORD prio)
 void system_store_delete(DWORD loc, const std::string &name, DWORD *err)
 {
     std::vector<WCHAR> w = u2w(std::string(loc_path(loc)) + name);
-    LONG r = api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
-    if (!r) api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")(loc_root(loc), w.data());
-    if (loc == LOC_CU && name == "MY") my_cert_files_delete();
-    *err = r ? (DWORD)r : 0;
+    *err = (DWORD)api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")(loc_root(loc), w.data());
+    if (loc == LOC_CU && name == "MY") { DWORD e = my_cert_files_delete(); if (!*err) *err = e; }
     physical_forget(loc, name);
     trust_changed();
     if (is_tls_trust_name(name)) tls_trust_changed();
@@ -1403,10 +1512,11 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
     case 4: {   /* CERT_STORE_PROV_REG: an HKEY */
         if (!para) { *err = ERROR_INVALID_HANDLE; return nullptr; }
         if (flags & OPEN_DELETE) {
-            for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { std::vector<WCHAR> w = u2w(reg_sub(t)); api<reg_delete_tree_t>("advapi32", "RegDeleteTreeW")((HANDLE)para, w.data()); api<LONG (WINAPI *)(HANDLE, const WCHAR *)>("advapi32", "RegDeleteKeyW")((HANDLE)para, w.data()); }
+            *err = 0;
+            for (ctype t : { CT_CERT, CT_CRL, CT_CTL }) { DWORD e = reg_delete_tree((HANDLE)para, u2w(reg_sub(t)).data()); if (!*err) *err = e; }
             trust_changed();
             tls_trust_changed();
-            *err = 0; return nullptr;
+            return nullptr;
         }
         store *s = reg_store((HANDLE)para, flags);
         if (!s) *err = ERROR_INVALID_HANDLE;
@@ -1466,7 +1576,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             DWORD l = 0;
             if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, nullptr, &l)) continue;
             std::vector<BYTE> c(l);
-            api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, c.data(), &l);
+            if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 12, i, c.data(), &l)) continue;   /* another thread deleted it: l is not c's size */
             DWORD e; std::vector<prop> none;
             if (cdata *cd = data_from_der(CT_CERT, c.data(), l, &e)) add_loaded(s, cd, none);
         }
@@ -1476,7 +1586,7 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
                 DWORD l = 0;
                 if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 14, i, nullptr, &l)) continue;
                 std::vector<BYTE> c(l);
-                api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 14, i, c.data(), &l);
+                if (!api<param_t>("crypt32", "CryptMsgGetParam")((void *)para, 14, i, c.data(), &l)) continue;
                 DWORD e; std::vector<prop> none;
                 if (cdata *cd = data_from_der(CT_CRL, c.data(), l, &e)) add_loaded(s, cd, none);
             }
@@ -1494,17 +1604,18 @@ static store *open_store(const char *provider, DWORD enc, ULONG_PTR prov, DWORD 
             tt_duplicate_handle_internal(self, (HANDLE)para, self, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */);
             if (!dup) { store_release(s); *err = ERROR_INVALID_HANDLE; return nullptr; }
             s->hfile = dup;
-            read_handle(dup, f);
+            if (DWORD e = read_handle(dup, f)) { store_release(s); *err = e; return nullptr; }   /* (bug: opened empty, a save then lost the content) */
         } else {
             std::string win = id == 7 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para);
             s->path = unix_of(win);
             if (flags & OPEN_DELETE) { *err = unlink(s->path.c_str()) ? ERROR_FILE_NOT_FOUND : 0; store_release(s); return nullptr; }
+            s->path = follow_link(std::move(s->path));
             struct stat stt;
             bool exists = !stat(s->path.c_str(), &stt);
             if ((flags & OPEN_EXISTING) && !exists) { store_release(s); *err = ERROR_FILE_NOT_FOUND; return nullptr; }
             if ((flags & OPEN_CREATE_NEW) && exists) { store_release(s); *err = ERROR_FILE_EXISTS; return nullptr; }
             if (exists && !read_unix(s->path, f)) { store_release(s); *err = ERROR_ACCESS_DENIED; return nullptr; }
-            if (!exists && !s->readonly && s->commit) { std::vector<BYTE> none; if (!write_unix(s->path, store_serialized(s))) { store_release(s); *err = ERROR_PATH_NOT_FOUND; return nullptr; } (void)none; }
+            if (!exists && !s->readonly && s->commit) if (DWORD e = write_unix(s->path, store_serialized(s))) { store_release(s); *err = e; return nullptr; }
             size_t dot = win.rfind('.');
             if (dot != std::string::npos && (!tt_ascii_strcasecmp(win.c_str() + dot, ".p7c") || !tt_ascii_strcasecmp(win.c_str() + dot, ".spc") || !tt_ascii_strcasecmp(win.c_str() + dot, ".p7b"))) s->file_fmt = 1;
         }
@@ -1553,12 +1664,13 @@ static WINAPI void *tt_CertDuplicateStore(void *h)
     }
     return h;
 }
+/* FALSE with the write's error when the file store could not be saved (closed all the same, as with CRYPT_E_PENDING_CLOSE) */
 static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
 {
     if (!h) return TRUE;
     store *w = world();
     store *s = nullptr;
-    LONG left = 0;
+    bool last, gone;
     {
         tt::ScopedWrLock l(store_table_lock);
         if (!live_stores || !live_stores->count(h)) return fail(E_INVALIDARG_);
@@ -1566,12 +1678,18 @@ static WINAPI BOOL tt_CertCloseStore(void *h, DWORD flags)
         if (s == w) return fail(0x8000FFFFu /* E_UNEXPECTED */);
         if (s->permanent) return TRUE;
         if (__atomic_load_n(&s->handles, __ATOMIC_RELAXED) <= 0) return fail(E_INVALIDARG_);
-        __atomic_sub_fetch(&s->handles, 1, __ATOMIC_ACQ_REL);
-        left = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
-        if (left == 0) live_stores->erase(s);
+        last = __atomic_sub_fetch(&s->handles, 1, __ATOMIC_ACQ_REL) == 0;
     }
-    if (left == 0) { store_free(s); return TRUE; }
-    if (flags & CLOSE_CHECK) return fail(E_PENDING_CLOSE);
+    /* contexts that are still out keep the store, not its save (CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG: that too) */
+    DWORD err = last && s->kind == SK_FILE && s->commit && !(s->flags & 4) ? file_save(s, false) : 0;
+    {
+        tt::ScopedWrLock l(store_table_lock);
+        gone = __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) == 0;
+        if (gone) live_stores->erase(s);
+    }
+    if (gone) err = store_free(s);
+    if (err) return fail(err);
+    if (!gone && (flags & CLOSE_CHECK)) return fail(E_PENDING_CLOSE);
     return TRUE;
 }
 /* CertControlStore: RESYNC re-reads a persisted store; COMMIT writes a file store; change notification
@@ -1584,10 +1702,13 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
     switch (ctrl) {
     case 1: /* CERT_STORE_CTRL_RESYNC */
         if (s->kind == SK_REG) {
-            std::vector<context *> to_free;
-            { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s.get(), to_free); }
-            for (context *c : to_free) ctx_free(c);
-            reg_load(s.get());
+            {
+                change_guard g(s.get());
+                std::vector<context *> to_free;
+                { tt::ScopedLock l(s->lock); cert_idx_detach_all_locked(s.get(), to_free); }
+                for (context *c : to_free) ctx_free(c);
+                reg_load(s.get());
+            }
             trust_changed();
             if (s->tls_trust) tls_trust_changed();
         }
@@ -1597,15 +1718,15 @@ static WINAPI BOOL tt_CertControlStore(void *h, DWORD flags, DWORD ctrl, const v
         if (s->kind == SK_MEMORY) return fail(ERROR_CALL_NOT_IMPLEMENTED);
         if (s->kind == SK_FILE) {
             if ((s->flags & OPEN_READONLY) || !s->commit) return fail(ERROR_CALL_NOT_IMPLEMENTED);
-            file_save(s.get(), flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */);
-            return TRUE;
+            DWORD err = file_save(s.get(), flags & 1 /* CERT_STORE_CTRL_COMMIT_FORCE_FLAG */);
+            return !err || fail(err);
         }
         if (s->kind == SK_COLLECTION) {
             std::vector<store *> subs;
             { tt::ScopedLock l(s->lock); for (auto &sb : s->sibs) { store_addref(sb.s); subs.push_back(sb.s); } }
             BOOL ok = TRUE; DWORD err = 0;
             for (store *sub : subs) {
-                if (ok && !tt_CertControlStore(sub, flags, ctrl, para)) { ok = FALSE; err = tt_get_last_error(); }
+                if (!tt_CertControlStore(sub, flags, ctrl, para) && ok) { ok = FALSE; err = tt_get_last_error(); }   /* the others are saved all the same */
                 store_release(sub);
             }
             if (!ok) return fail(err);
@@ -1990,11 +2111,8 @@ bool find_prop(cprops *p, DWORD id, std::vector<BYTE> &out)
 }
 void set_prop_raw(cprops *p, DWORD id, const BYTE *d, size_t n)
 {
-    std::vector<BYTE> v;
-    if (n) v.assign(d, d + n);
     tt::ScopedLock l(p->lock);
-    for (auto &x : p->list) if (x.id == id) { x.v = std::move(v); return; }
-    p->list.push_back({ id, std::move(v) });
+    prop_set(p->list, id, d, n);
 }
 /* computed properties, cached as stored ones the way Windows does */
 const char *cng_sig_alg_of_oid(const char *oid)
@@ -2255,32 +2373,47 @@ BOOL set_prop(context *c, DWORD id, DWORD flags, const void *data)
         if (!(flags & 0x80000000)) return fail(E_ACCESSDENIED_);
         inhibit = true;
     }
+    std::vector<BYTE> v;
+    DWORD spec = 0;
     if (!data) {
-        tt::ScopedLock l(p->lock);
-        for (auto it = p->list.begin(); it != p->list.end(); ++it) if (it->id == id) { p->list.erase(it); break; }
     } else if (id == 2) {
-        std::vector<BYTE> v;
         if (!kpi_flatten((const KEY_PROV_INFO *)data, v)) return fail(E_INVALIDARG_);
-        set_prop_raw(p, id, v.data(), v.size());
-    } else if (id == 6) {
-        if (!tt_mem_readable(data, sizeof(DWORD))) return fail(E_INVALIDARG_);
-        DWORD spec = 0; memcpy(&spec, data, sizeof spec);
-        set_prop_raw(p, id, (const BYTE *)&spec, sizeof spec);
-        tt::ScopedLock l(p->lock); if (p->has_key_ctx) p->key_spec = spec;
-    } else if (id == 27) {
-        if (!tt_mem_readable(data, sizeof(FT))) return fail(E_INVALIDARG_);
-        FT ft{}; memcpy(&ft, data, sizeof ft);
-        set_prop_raw(p, id, (const BYTE *)&ft, sizeof ft);   /* DATE_STAMP: a FILETIME */
+    } else if (id == 6 || id == 27) {   /* KEY_SPEC: a DWORD; DATE_STAMP: a FILETIME */
+        size_t n = id == 6 ? sizeof(DWORD) : sizeof(FT);
+        if (!tt_mem_readable(data, n)) return fail(E_INVALIDARG_);
+        v.assign((const BYTE *)data, (const BYTE *)data + n);
+        if (id == 6) memcpy(&spec, v.data(), sizeof spec);
     } else {
         if (!tt_mem_readable(data, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB b{}; memcpy(&b, data, sizeof b);
         if (b.cbData && (!b.pbData || !tt_mem_readable(b.pbData, b.cbData))) return fail(E_INVALIDARG_);
-        set_prop_raw(p, id, b.pbData, b.cbData);
+        if (b.cbData) v.assign(b.pbData, b.pbData + b.cbData);
     }
+    auto apply = [&](std::vector<prop> &list) {
+        if (data) return prop_set(list, id, v.data(), v.size());
+        for (auto it = list.begin(); it != list.end(); ++it) if (it->id == id) { list.erase(it); break; }
+    };
     context *t = ctx_target(c);
-    if (id == 3) cert_idx_reindex_props(p);
     /* bug: 0x80000000 (IGNORE_PERSIST_ERROR) was taken for INHIBIT_PERSIST (0x40000000) */
-    if (t->st && t->in_store && !inhibit) persist_change(t->st, t, false);
+    store *s = t->st && t->in_store && !inhibit ? t->st : nullptr;
+    bool rehash = id == 3;
+    {
+        change_guard g(s);
+        bool saved = false;
+        if (s && s->kind == SK_REG && t->in_store) {
+            std::vector<prop> list = props_of(p);
+            apply(list);
+            DWORD err = reg_write(s, t->d, list);
+            if (err && !(flags & 0x80000000)) return fail(err);
+            saved = !err;
+        }
+        tt::ScopedLock l(p->lock);
+        apply(p->list);
+        if (saved) { prop_set(p->list, 3, data_sha1(t->d), 20); rehash = true; }   /* as reg_write saved it */
+        if (id == 6 && data && p->has_key_ctx) p->key_spec = spec;
+    }
+    if (rehash) cert_idx_reindex_props(p);
+    if (s) store_changed(s);
     return TRUE;
 }
 DWORD enum_props(context *c, DWORD prev)
@@ -2361,7 +2494,7 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
     }
     tt_set_last_error(E_NOT_FOUND);   /* Windows: its context enumeration's end, left on success */
     switch (to) {
-    case 1: if (!write_handle((HANDLE)para, d, false)) return FALSE; return TRUE;   /* CERT_STORE_SAVE_TO_FILE */
+    case 1: { DWORD err = write_handle((HANDLE)para, d, false); return !err || fail(err); }   /* CERT_STORE_SAVE_TO_FILE */
     case 2: {                                                                        /* MEMORY */
         if (!tt_mem_writable(para, sizeof(BLOB))) return fail(E_INVALIDARG_);
         BLOB *b = (BLOB *)para;
@@ -2376,8 +2509,8 @@ static WINAPI BOOL tt_CertSaveStore(void *h, DWORD enc, DWORD as, DWORD to, void
         if (to == 3 ? !tt_safe_cstrnlen((const char *)para, 4096, &flen) : !tt_safe_cwcsnlen((const WCHAR *)para, 4096, &flen))
             return fail(E_INVALIDARG_);
         std::string path = unix_of(to == 3 ? std::string(tt::AU((const char *)para, tt_file_cp()).c_str()) : w2u((const WCHAR *)para));
-        if (path.empty() || !write_unix(path, d)) return fail(ERROR_PATH_NOT_FOUND);
-        return TRUE;
+        DWORD err = path.empty() ? ERROR_PATH_NOT_FOUND : write_unix(follow_link(path), d);
+        return !err || fail(err);
     }
     default: return fail(E_INVALIDARG_);
     }

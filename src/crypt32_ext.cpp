@@ -420,22 +420,23 @@ static WINAPI BOOL tt_CertRegisterPhysicalStore(const void *sys_store, DWORD fla
     HANDLE hk = nullptr;
     LONG rc = rcreate(root, wfull.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
     if (rc != 0 || !hk) return fail((DWORD)rc);
-    rset(hk, (const WCHAR *)u"OpenFlags", 0, 4, (const BYTE *)&snap.dwOpenFlags, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"Flags", 0, 4, (const BYTE *)&snap.dwFlags, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"Priority", 0, 4, (const BYTE *)&snap.dwPriority, sizeof(DWORD));
-    rset(hk, (const WCHAR *)u"OpenEncodingType", 0, 4, (const BYTE *)&snap.dwOpenEncodingType, sizeof(DWORD));
+    auto set = [&](const char16_t *n, DWORD type, const void *d, size_t cb) { if (!rc) rc = rset(hk, (const WCHAR *)n, 0, type, (const BYTE *)d, (DWORD)cb); };
+    set(u"OpenFlags", 4, &snap.dwOpenFlags, sizeof(DWORD));
+    set(u"Flags", 4, &snap.dwFlags, sizeof(DWORD));
+    set(u"Priority", 4, &snap.dwPriority, sizeof(DWORD));
+    set(u"OpenEncodingType", 4, &snap.dwOpenEncodingType, sizeof(DWORD));
     if (prov_is_str) {
         std::vector<WCHAR> wprov = u2w(prov_str);
-        rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 1, (const BYTE *)wprov.data(), (DWORD)(wprov.size() * 2));
+        set(u"OpenStoreProvider", 1, wprov.data(), wprov.size() * 2);
     } else if (snap.pszOpenStoreProvider) {
         DWORD pid = (DWORD)((uintptr_t)snap.pszOpenStoreProvider & 0xFFFFu);
-        rset(hk, (const WCHAR *)u"OpenStoreProvider", 0, 4, (const BYTE *)&pid, sizeof(DWORD));
+        set(u"OpenStoreProvider", 4, &pid, sizeof(DWORD));
     }
     if (!open_params.empty()) {
-        rset(hk, (const WCHAR *)u"OpenParameters", 0, 3, open_params.data(), (DWORD)open_params.size());
+        set(u"OpenParameters", 3, open_params.data(), open_params.size());
     }
     rclose(hk);
-    return TRUE;
+    return !rc || fail((DWORD)rc);
 }
 
 static WINAPI BOOL tt_CertUnregisterPhysicalStore(const void *sys_store, DWORD flags, const WCHAR *phys_name)
@@ -787,27 +788,25 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it == g_keyids.end()) return fail(ERROR_FILE_NOT_FOUND);
+        LONG rc = api<rd_t>("advapi32", "RegDeleteKeyW")(reg_root, wsub.data());
+        if (rc && rc != ERROR_FILE_NOT_FOUND) return fail((DWORD)rc);
         g_keyids.erase(it);
-        auto rdel = api<rd_t>("advapi32", "RegDeleteKeyW");
-        if (rdel) rdel(reg_root, wsub.data());
         return TRUE;
     }
     if (!data) {   /* one property; an unknown identifier is created empty (Win11 26100) */
         tt::ScopedLock lk(keyid_lock);
         keyid_load_one_locked(k);
+        auto it = g_keyids.find(k);
+        if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
+        HANDLE hk = nullptr;
+        LONG rc = api<rc_t>("advapi32", "RegCreateKeyExW")(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+        if (rc) return fail((DWORD)rc);
+        rc = api<rd_t>("advapi32", "RegDeleteValueW")(hk, wval.data());
+        rclose(hk);
+        if (rc && rc != ERROR_FILE_NOT_FOUND) return fail((DWORD)rc);
         auto &props = g_keyids[k];
-        if (keyid_corrupt(props)) return fail(E_FILE_ERROR);
         for (size_t i = 0; i < props.size(); i++)
             if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }
-        auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
-        auto rdelv = api<rd_t>("advapi32", "RegDeleteValueW");
-        if (rcreate && rdelv && rclose) {
-            HANDLE hk = nullptr;
-            if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
-                rdelv(hk, wval.data());
-                rclose(hk);
-            }
-        }
         return TRUE;
     }
 
@@ -861,26 +860,23 @@ static WINAPI BOOL tt_CryptSetKeyIdentifierProperty(const BLOB *key_id, DWORD pr
         keyid_load_one_locked(k);
         auto it = g_keyids.find(k);
         if (it != g_keyids.end() && keyid_corrupt(it->second)) return fail(E_FILE_ERROR);
-        auto &props = g_keyids[k];
-        for (size_t i = 0; i < props.size(); i++) {
-            if (props[i].id != prop_id) continue;
-            if (flags & KEYID_SET_NEW) return fail(E_EXISTS);
-            props.erase(props.begin() + (long)i);   /* a replaced value moves to the end */
-            break;
-        }
-        props.push_back({ prop_id, payload });
+        if (it != g_keyids.end() && (flags & KEYID_SET_NEW))
+            for (auto &x : it->second) if (x.id == prop_id) return fail(E_EXISTS);
         typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
-        auto rcreate = api<rc_t>("advapi32", "RegCreateKeyExW");
-        auto rset = api<rs_t>("advapi32", "RegSetValueExW");
         /* handle properties (HCRYPTPROV, KEY_CONTEXT, NCRYPT_KEY_HANDLE) are process-local: never persist them */
         bool local = prop_id == 1 || prop_id == 5 || prop_id == 78 || prop_id == 79;
-        if (!local && rcreate && rset && rclose) {
+        if (!local) {
             HANDLE hk = nullptr;
-            if (rcreate(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
-                rset(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
-                rclose(hk);
-            }
+            LONG rc = api<rc_t>("advapi32", "RegCreateKeyExW")(reg_root, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+            if (rc) return fail((DWORD)rc);
+            rc = api<rs_t>("advapi32", "RegSetValueExW")(hk, wval.data(), 0, 3 /* REG_BINARY */, payload.empty() ? (const BYTE *)"" : payload.data(), (DWORD)payload.size());
+            rclose(hk);
+            if (rc) return fail((DWORD)rc);
         }
+        auto &props = g_keyids[k];
+        for (size_t i = 0; i < props.size(); i++)
+            if (props[i].id == prop_id) { props.erase(props.begin() + (long)i); break; }   /* a replaced value moves to the end */
+        props.push_back({ prop_id, payload });
     }
     return TRUE;
 }
@@ -891,6 +887,8 @@ static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags,
 {
     (void)flags; (void)reserved;
     if (!safe_store_is(store1) || !safe_store_is(store2)) return fail(E_INVALIDARG_);
+    DWORD err = 0;   /* the first; the rest is still updated */
+    auto did = [&](BOOL r) { if (!r && !err) err = tt_get_last_error(); };
 
     auto enum_cert = api<const CERT_CONTEXT *(WINAPI *)(void *, const CERT_CONTEXT *)>("crypt32", "CertEnumCertificatesInStore");
     auto dup_cert  = api<const CERT_CONTEXT *(WINAPI *)(const CERT_CONTEXT *)>("crypt32", "CertDuplicateCertificateContext");
@@ -902,10 +900,10 @@ static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags,
         while ((c = enum_cert(store1, c)) != nullptr) {
             if (!store_has_cert(store2, c)) to_del.push_back(dup_cert(c));
         }
-        for (const CERT_CONTEXT *d : to_del) del_cert(d);
+        for (const CERT_CONTEXT *d : to_del) did(del_cert(d));
         c = nullptr;
         while ((c = enum_cert(store2, c)) != nullptr)
-            add_cert(store1, c, 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
+            did(add_cert(store1, c, 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr));
     }
 
     auto enum_crl = api<const CRL_CONTEXT *(WINAPI *)(void *, const CRL_CONTEXT *)>("crypt32", "CertEnumCRLsInStore");
@@ -925,9 +923,9 @@ static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags,
             }
             if (!found) to_del.push_back(dup_crl(r));
         }
-        for (const CRL_CONTEXT *d : to_del) del_crl(d);
+        for (const CRL_CONTEXT *d : to_del) did(del_crl(d));
         for (const CRL_CONTEXT *x : s2_crls) {
-            add_crl(store1, x, 3, nullptr);
+            did(add_crl(store1, x, 3, nullptr));
             crl_free(x);
         }
     }
@@ -952,13 +950,13 @@ static WINAPI BOOL tt_I_CertUpdateStore(void *store1, void *store2, DWORD flags,
             }
             if (!found) to_del.push_back(dup_ctl(t));
         }
-        for (const CTL_CONTEXT *d : to_del) del_ctl(d);
+        for (const CTL_CONTEXT *d : to_del) did(del_ctl(d));
         for (const CTL_CONTEXT *x : s2_ctls) {
-            add_ctl(store1, x, 3, nullptr);
+            did(add_ctl(store1, x, 3, nullptr));
             free_ctl(x);
         }
     }
-    return TRUE;
+    return !err || fail(err);
 }
 
 /* ================================================================== I_Crypt* TLS */

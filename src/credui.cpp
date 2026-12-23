@@ -564,12 +564,11 @@ static WINAPI DWORD tt_CredUIStoreSSOCredW(const WCHAR *pszRealm, const WCHAR *p
         SsoEntry e;
         e.username = user;
         e.password = pass;
-        e.persisted = (bPersist != FALSE);
+        e.persisted = bPersist && !cm_err;
         st.sso[std::move(key)] = std::move(e);
     }
     if (!pass.empty()) explicit_bzero(&pass[0], pass.size() * sizeof(char16_t));
-    (void)cm_err;
-    return ERROR_SUCCESS;
+    return bPersist ? cm_err : ERROR_SUCCESS;   /* (without it the credential is for this session: st.sso) */
 }
 
 static WINAPI DWORD tt_CredUIStoreSSOCredA(const char *pszRealm, const char *pszUsername,

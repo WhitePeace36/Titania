@@ -9006,3 +9006,13 @@ src/registry.cpp               ^test_registry_save_1440\b
 tests/registry_save.sh         ^test_registry_save_1440\b
 tests/test_registry_save_1440.c ^test_registry_save_1440\b
 tests/regfault_unix.c          ^test_registry_save_1440\b
+# test_cert_store_save_1440 (tests/cert_store_save.sh): what cannot be saved is reported and changes nothing
+src/crypt32.cpp                ^test_cert_store_save_1440\b
+src/crypt32_ext.cpp            ^test_cert_store_save_1440\b
+src/crypt_asn1.cpp             ^test_cert_store_save_1440\b
+src/wintrust_cat.cpp           ^test_cert_store_save_1440\b
+src/credui.cpp                 ^test_cert_store_save_1440\b
+src/credman.cpp                ^test_cert_store_save_1440\b
+src/safe_util.cpp              ^test_cert_store_save_1440\b
+tests/cert_store_save.sh       ^test_cert_store_save_1440\b
+tests/test_cert_store_save_1440.c ^test_cert_store_save_1440\b

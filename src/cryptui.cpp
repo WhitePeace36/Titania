@@ -374,7 +374,7 @@ static bool read_host_file(const WCHAR *win_path, std::vector<BYTE> &out)
 static bool write_host_file(const WCHAR *win_path, const BYTE *data, size_t len)
 {
     std::string u8;
-    if (!read_wstr_utf8(win_path, u8)) return false;
+    if (!read_wstr_utf8(win_path, u8)) { tt_set_last_error(E_INVALIDARG_U32_); return false; }
     DWORD e = tt_save_file(u8.c_str(), data, len);
     if (e) tt_set_last_error(e);   /* (inferred) */
     return !e;

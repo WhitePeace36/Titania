@@ -1279,11 +1279,11 @@ bool read_all_fd(int fd, std::vector<unsigned char> &out, size_t max_bytes)
 }
 bool write_file_atomic(const std::string &dst, const void *buf, size_t n, unsigned default_mode)
 {
-    if (dst.empty()) return false;
+    if (dst.empty()) { errno = ENOENT; return false; }
     unsigned mode = default_mode;
     struct stat st;
     if (lstat(dst.c_str(), &st) == 0) {
-        if (!S_ISREG(st.st_mode)) return false;
+        if (!S_ISREG(st.st_mode)) { errno = EPERM; return false; }
         mode = static_cast<unsigned>(st.st_mode & 0777);
     }
     return tt_write_file_atomic(dst.c_str(), buf, n, mode, true);

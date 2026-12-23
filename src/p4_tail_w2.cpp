@@ -534,17 +534,24 @@ static HRESULT cryptext_query_and_maybe_add(LPCWSTR pszFile, DWORD content_flags
     } else if (do_add && pvCtx) {
         auto fn_open = (HANDLE (WINAPI *)(HANDLE, LPCWSTR))tt_cached_builtin(&s_copen_sys, "crypt32", "CertOpenSystemStoreW");
         HANDLE dstStore = fn_open ? fn_open(nullptr, (LPCWSTR)u"MY") : nullptr;
+        BOOL added = dstStore != nullptr;
         if (dstStore) {
             if (ctype == 1 || ctype == 4) {
                 auto fn_add = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, const void **))tt_cached_builtin(&s_cadd_cert, "crypt32", "CertAddCertificateContextToStore");
-                if (fn_add) fn_add(dstStore, pvCtx, 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
+                added = fn_add && fn_add(dstStore, pvCtx, 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
             } else if (ctype == 3 || ctype == 6) {
                 auto fn_add = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, const void **))tt_cached_builtin(&s_cadd_crl, "crypt32", "CertAddCRLContextToStore");
-                if (fn_add) fn_add(dstStore, pvCtx, 3, nullptr);
+                added = fn_add && fn_add(dstStore, pvCtx, 3, nullptr);
             } else if (ctype == 2 || ctype == 5) {
                 auto fn_add = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, const void **))tt_cached_builtin(&s_cadd_ctl, "crypt32", "CertAddCTLContextToStore");
-                if (fn_add) fn_add(dstStore, pvCtx, 3, nullptr);
+                added = fn_add && fn_add(dstStore, pvCtx, 3, nullptr);
             }
+        }
+        if (!added) {
+            DWORD err = tt_get_last_error();
+            hr = err & 0x80000000u ? (HRESULT)err : (HRESULT)(0x80070000u | (err & 0xFFFFu));
+        }
+        if (dstStore) {
             auto fn_close = (BOOL (WINAPI *)(HANDLE, DWORD))tt_cached_builtin(&s_cclose_store, "crypt32", "CertCloseStore");
             if (fn_close) fn_close(dstStore, 0);
         }

@@ -2816,22 +2816,25 @@ static WINAPI BOOL tt_CryptRegisterOIDInfo(const OID_INFO_ *info, DWORD flags)
     auto rcreate = (rc_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
     auto rset = (rs_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto rclose = (cl_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    LONG rc = ERROR_CALL_NOT_IMPLEMENTED;
     if (rcreate && rset && rclose) {
         std::string sub = "Software\\Microsoft\\Cryptography\\OID\\EncodingType 0\\CryptDllFindOIDInfo\\" +
                           oid_str + "!" + std::to_string(in.dwGroupId);
         std::vector<WCHAR> wsub = u2w(sub);
         HANDLE hk = nullptr;
-        if (rcreate((HANDLE)(LONG_PTR)(int)0x80000002, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) == 0 && hk) {
-            if (flags) rset(hk, (const WCHAR *)u"Flags", 0, 4, (const BYTE *)&flags, sizeof(flags));
-            if (name_w.size() > 1) rset(hk, (const WCHAR *)u"Name", 0, 1, (const BYTE *)name_w.data(), (DWORD)(name_w.size() * 2));
-            if (in.Algid) rset(hk, (const WCHAR *)u"Algid", 0, 4, (const BYTE *)&in.Algid, sizeof(DWORD));
-            if (in.ExtraInfo.cbData) rset(hk, (const WCHAR *)u"ExtraInfo", 0, 3, in.ExtraInfo.pbData, in.ExtraInfo.cbData);
-            if (!cng_w.empty()) rset(hk, (const WCHAR *)u"CNGAlgid", 0, 1, (const BYTE *)cng_w.data(), (DWORD)(cng_w.size() * 2));
-            if (!cng2_w.empty()) rset(hk, (const WCHAR *)u"CNGExtraAlgid", 0, 1, (const BYTE *)cng2_w.data(), (DWORD)(cng2_w.size() * 2));
+        rc = rcreate((HANDLE)(LONG_PTR)(int)0x80000002, wsub.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+        if (!rc && hk) {
+            auto set = [&](const char16_t *n, DWORD type, const void *d, size_t cb) { if (!rc) rc = rset(hk, (const WCHAR *)n, 0, type, (const BYTE *)d, (DWORD)cb); };
+            if (flags) set(u"Flags", 4, &flags, sizeof(flags));
+            if (name_w.size() > 1) set(u"Name", 1, name_w.data(), name_w.size() * 2);
+            if (in.Algid) set(u"Algid", 4, &in.Algid, sizeof(DWORD));
+            if (in.ExtraInfo.cbData) set(u"ExtraInfo", 3, in.ExtraInfo.pbData, in.ExtraInfo.cbData);
+            if (!cng_w.empty()) set(u"CNGAlgid", 1, cng_w.data(), cng_w.size() * 2);
+            if (!cng2_w.empty()) set(u"CNGExtraAlgid", 1, cng2_w.data(), cng2_w.size() * 2);
             rclose(hk);
         }
     }
-    return TRUE;
+    return !rc || fail((DWORD)rc);
 }
 
 static WINAPI BOOL tt_CryptUnregisterOIDInfo(const OID_INFO_ *info)
@@ -3346,7 +3349,8 @@ std::vector<std::u16string> read_default_dlls(DWORD enc, const char *func)
     rclose(hk);
     return out;
 }
-bool write_default_dlls(DWORD enc, const char *func, const std::vector<std::u16string> &dlls)
+/* 0 or the error */
+[[nodiscard]] DWORD write_default_dlls(DWORD enc, const char *func, const std::vector<std::u16string> &dlls)
 {
     typedef LONG (WINAPI *rc_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *rs_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
@@ -3356,14 +3360,14 @@ bool write_default_dlls(DWORD enc, const char *func, const std::vector<std::u16s
     auto rset = (rs_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto rdelv = (rd_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     auto rclose = (cl_t)tt_builtin_lookup("advapi32", "RegCloseKey");
-    if (!rcreate || !rset || !rclose) return false;
+    if (!rcreate || !rset || !rclose) return ERROR_CALL_NOT_IMPLEMENTED;
     std::vector<WCHAR> wkey = u2w(default_oid_reg_key(enc, func));
     HANDLE hk = nullptr;
-    if (rcreate((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) != 0 || !hk)
-        return false;
-    bool ok = true;
+    LONG rc = rcreate((HANDLE)(LONG_PTR)(int)0x80000002, wkey.data(), 0, nullptr, 0, 0x20006, nullptr, &hk, nullptr);
+    if (rc != 0 || !hk) return (DWORD)rc;
     if (dlls.empty()) {
-        if (rdelv) rdelv(hk, (const WCHAR *)u"Dll");
+        if (rdelv) rc = rdelv(hk, (const WCHAR *)u"Dll");
+        if (rc == ERROR_FILE_NOT_FOUND) rc = 0;
     } else {
         std::vector<WCHAR> msz;
         for (const auto &d : dlls) {
@@ -3371,10 +3375,10 @@ bool write_default_dlls(DWORD enc, const char *func, const std::vector<std::u16s
             msz.push_back(0);
         }
         msz.push_back(0);
-        ok = rset(hk, (const WCHAR *)u"Dll", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)msz.data(), (DWORD)(msz.size() * 2)) == 0;
+        rc = rset(hk, (const WCHAR *)u"Dll", 0, 7 /* REG_MULTI_SZ */, (const BYTE *)msz.data(), (DWORD)(msz.size() * 2));
     }
     rclose(hk);
-    return ok;
+    return (DWORD)rc;
 }
 bool load_func_from_dll(const WCHAR *dll, const char *func_name, HMODULE *lib_out, void **fn_out)
 {
@@ -3643,7 +3647,7 @@ static WINAPI BOOL tt_CryptRegisterDefaultOIDFunction(DWORD enc, const char *fun
     }
     if (index >= dlls.size()) dlls.push_back(target);
     else dlls.insert(dlls.begin() + (long)index, target);
-    if (!write_default_dlls(enc, func, dlls)) return fail(ERROR_ACCESS_DENIED);
+    if (DWORD err = write_default_dlls(enc, func, dlls)) return fail(err);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *func, const WCHAR *dll)
@@ -3664,7 +3668,7 @@ static WINAPI BOOL tt_CryptUnregisterDefaultOIDFunction(DWORD enc, const char *f
         }
     }
     if (!found) return fail(ERROR_FILE_NOT_FOUND);
-    if (!write_default_dlls(enc, func, dlls)) return fail(ERROR_ACCESS_DENIED);
+    if (DWORD err = write_default_dlls(enc, func, dlls)) return fail(err);
     return TRUE;
 }
 static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, const char *oid, const WCHAR *dll, const char *fn)
@@ -3693,14 +3697,14 @@ static WINAPI BOOL tt_CryptRegisterOIDFunction(DWORD enc, const char *name, cons
     if (rc != 0 || !hk) return fail((DWORD)rc);
     if (dll) {
         std::u16string wdll((const char16_t *)dll, dlen);
-        rset(hk, (const WCHAR *)u"Dll", 0, 1, (const BYTE *)wdll.c_str(), (DWORD)((wdll.size() + 1) * 2));
+        rc = rset(hk, (const WCHAR *)u"Dll", 0, 1, (const BYTE *)wdll.c_str(), (DWORD)((wdll.size() + 1) * 2));
     }
-    if (fn) {
+    if (fn && !rc) {
         std::vector<WCHAR> wfn = u2w(std::string(fn, flen));
-        rset(hk, (const WCHAR *)u"FuncName", 0, 1, (const BYTE *)wfn.data(), (DWORD)(wfn.size() * 2));
+        rc = rset(hk, (const WCHAR *)u"FuncName", 0, 1, (const BYTE *)wfn.data(), (DWORD)(wfn.size() * 2));
     }
     rclose(hk);
-    return TRUE;
+    return !rc || fail((DWORD)rc);
 }
 static WINAPI BOOL tt_CryptUnregisterOIDFunction(DWORD enc, const char *name, const char *oid)
 {

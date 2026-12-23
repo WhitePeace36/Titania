@@ -226,6 +226,7 @@ bool file_load(const std::string &path, std::vector<cred_rec> *out)
         data.append(buf.data(), (size_t)k);
     }
     close(fd);
+    if (k < 0) return false;   /* (not a damaged store to set aside) */
     if (data.empty()) return true;
     if (data.size() < 32 || memcmp(data.data(), "TTCR", 4)) { file_set_aside(path, "is not a credential store"); return access(path.c_str(), F_OK) != 0; }
     const unsigned char *nonce = (const unsigned char *)data.data() + 4, *tag = nonce + 12, *ct = tag + 16;

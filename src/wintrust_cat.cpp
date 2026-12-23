@@ -30,7 +30,6 @@ constexpr DWORD ERROR_INSUFFICIENT_BUFFER_ = 122;
 constexpr DWORD ERROR_NOT_FOUND_ = 1168;
 constexpr DWORD ERROR_FILE_NOT_FOUND_ = 2;
 constexpr DWORD ERROR_INVALID_DATA_ = 13;
-constexpr DWORD ERROR_WRITE_FAULT_ = 29;
 constexpr DWORD ERROR_FILENAME_EXCED_RANGE_ = 206;
 constexpr DWORD ERROR_CANCELLED_ = 1223;
 constexpr DWORD ERROR_INVALID_WINDOW_HANDLE_ = 1400;
@@ -1044,20 +1043,20 @@ bool write_provider_reg(const std::string &guid_str, const char *stage, const CR
     auto rset = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
     auto rclose = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     HANDLE k = nullptr;
-    if (rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr) != 0) return false;
+    if (LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006 /* KEY_WRITE */, nullptr, &k, nullptr)) return fail((DWORD)r);
     size_t dl = 0; while (e.pwszDLLName[dl]) dl++;
     size_t fl = 0; while (e.pwszFunctionName[fl]) fl++;
     LONG r1 = rset(k, (const WCHAR *)u"$DLL", 0, 1 /* REG_SZ */, (const BYTE *)e.pwszDLLName, (DWORD)(dl + 1) * 2);
     LONG r2 = rset(k, (const WCHAR *)u"$Function", 0, 1 /* REG_SZ */, (const BYTE *)e.pwszFunctionName, (DWORD)(fl + 1) * 2);
     rclose(k);
-    return r1 == 0 && r2 == 0;
+    return (!r1 && !r2) || fail((DWORD)(r1 ? r1 : r2));
 }
 
-void delete_provider_reg(const std::string &guid_str, const char *stage)
+LONG delete_provider_reg(const std::string &guid_str, const char *stage)
 {
     std::vector<WCHAR> path = u2w(std::string("Software\\Microsoft\\Cryptography\\Providers\\Trust\\") + stage + "\\" + guid_str);
     auto rdel = (reg_delete_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
-    rdel((HANDLE)(ULONG_PTR)0x80000002, path.data());
+    return rdel((HANDLE)(ULONG_PTR)0x80000002, path.data());
 }
 
 } // namespace
@@ -1478,8 +1477,10 @@ static WINAPI BOOL tt_WintrustAddActionID(GUID_ *pgActionID, DWORD fdwFlags, CRY
     ok = ok && write_provider_reg(g, "FinalPolicy", psProvInfo->sFinalPolicyProvider);
     ok = ok && write_provider_reg(g, "DiagnosticPolicy", psProvInfo->sTestPolicyProvider);
     ok = ok && write_provider_reg(g, "Cleanup", psProvInfo->sCleanupProvider);
+    DWORD err = tt_get_last_error();   /* write_provider_reg's */
     invalidate_action_cache(action_guid);
-    return ok ? TRUE : fail(ERROR_ACCESS_DENIED);
+    tt_set_last_error(err);
+    return ok;
 }
 
 static WINAPI BOOL tt_WintrustRemoveActionID(GUID_ *pgActionID)
@@ -1493,9 +1494,10 @@ static WINAPI BOOL tt_WintrustRemoveActionID(GUID_ *pgActionID)
     memcpy(&action_guid, pgActionID, sizeof action_guid);
     std::string g = guid_to_braced_upper(action_guid);
     static const char *const stages[] = { "Initialization", "Message", "Signature", "Certificate", "CertCheck", "FinalPolicy", "DiagnosticPolicy", "Cleanup" };
-    for (const char *s : stages) delete_provider_reg(g, s);
+    LONG err = 0;
+    for (const char *s : stages) { LONG r = delete_provider_reg(g, s); if (r != ERROR_FILE_NOT_FOUND_ && !err) err = r; }
     invalidate_action_cache(action_guid);
-    return TRUE;
+    return !err || fail((DWORD)err);
 }
 
 static WINAPI BOOL tt_WintrustAddDefaultForUsage(const char *pszUsageOID, CRYPT_PROVIDER_REGDEFUSAGE_ *psDefUsage)
@@ -1534,18 +1536,13 @@ static WINAPI BOOL tt_WintrustAddDefaultForUsage(const char *pszUsageOID, CRYPT_
     LONG r = rcreate((HANDLE)(ULONG_PTR)0x80000002, path.data(), 0, nullptr, 0, 0x20006, nullptr, &k, nullptr);
     if (r != 0) return fail((DWORD)r);
     std::vector<WCHAR> gw = u2w(guid_to_braced_upper(*psDefUsage->pgActionID));
-    rset(k, (const WCHAR *)u"DefaultId", 0, 1, (const BYTE *)gw.data(), (DWORD)(gw.size() * sizeof(WCHAR)));
-    rset(k, (const WCHAR *)u"CallbackDll", 0, 1, (const BYTE *)dll_w.data(), (DWORD)(dll_w.size() * sizeof(WCHAR)));
-    if (!load_fn_str.empty()) {
-        std::vector<WCHAR> lw = u2w(load_fn_str);
-        rset(k, (const WCHAR *)u"CallbackAllocFunction", 0, 1, (const BYTE *)lw.data(), (DWORD)(lw.size() * sizeof(WCHAR)));
-    }
-    if (!free_fn_str.empty()) {
-        std::vector<WCHAR> fw = u2w(free_fn_str);
-        rset(k, (const WCHAR *)u"CallbackFreeFunction", 0, 1, (const BYTE *)fw.data(), (DWORD)(fw.size() * sizeof(WCHAR)));
-    }
+    auto set = [&](const char16_t *n, const std::vector<WCHAR> &v) { if (!r) r = rset(k, (const WCHAR *)n, 0, 1, (const BYTE *)v.data(), (DWORD)(v.size() * sizeof(WCHAR))); };
+    set(u"DefaultId", gw);
+    set(u"CallbackDll", dll_w);
+    if (!load_fn_str.empty()) set(u"CallbackAllocFunction", u2w(load_fn_str));
+    if (!free_fn_str.empty()) set(u"CallbackFreeFunction", u2w(free_fn_str));
     rclose(k);
-    return TRUE;
+    return !r || fail((DWORD)r);
 }
 
 static WINAPI BOOL tt_WintrustGetDefaultForUsage(DWORD dwAction, const char *pszUsageOID, CRYPT_PROVIDER_DEFUSAGE_ *psUsage)
@@ -2498,7 +2495,7 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
 
     std::string dst = unix_dir + "/" + target_name;
     if (!write_file_atomic(dst, data.data(), data.size(), 0644))
-        return (void *)(intptr_t)fail(ERROR_WRITE_FAULT_);
+        return (void *)(intptr_t)fail(tt_errno_to_win(errno));
     if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "SetFileAttributesW"))
         sfa(win_full_w.data(), 4 /* FILE_ATTRIBUTE_SYSTEM */);
 
@@ -3379,7 +3376,7 @@ static BOOL persist_cat_store(HANDLE hCatalog, uint64_t expected_id = 0)
     }
 
     if (!write_file_atomic(unix_path, pkcs7_der.data(), pkcs7_der.size(), 0644))
-        return fail(ERROR_WRITE_FAULT_);
+        return fail(tt_errno_to_win(errno));
     return TRUE;
 }
 
@@ -3739,12 +3736,19 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
         }
     }
     if (!cdf) return fail(ERROR_INVALID_PARAMETER);
+    DWORD err = 0;   /* of the catalog's write: everything is closed all the same */
 
     /* Close owned handles only (never trust caller-mutable fields in CRYPTCATCDF).
      * Persist the catalog store before closing so CDF-built catalogs are written to disk on Windows. */
     if (cdf->owned_hcat && cdf->owned_hcat != (HANDLE)(intptr_t)-1) {
         DWORD saved_err = tt_get_last_error();
-        persist_cat_store(cdf->owned_hcat, cdf->owned_hcat_id);
+        bool there;   /* (the program may have closed it) */
+        {
+            tt::ScopedLock l(catstore_lock);
+            CatStore *s = find_cat_store_locked(cdf->owned_hcat);
+            there = s && s->id == cdf->owned_hcat_id;
+        }
+        if (there && !persist_cat_store(cdf->owned_hcat, cdf->owned_hcat_id)) err = tt_get_last_error();
         tt_set_last_error(saved_err);
         CatStore *s = nullptr;
         {
@@ -3771,7 +3775,7 @@ static WINAPI BOOL tt_CryptCATCDFClose(CRYPTCATCDF_ *pCDF)
     }
     tt::kill_magic(cdf->magic);
     delete cdf;
-    return TRUE;
+    return !err || fail(err);
 }
 
 static CRYPTCATATTRIBUTE_ *cat_put_attr_checked(HANDLE hCatalog, uint64_t expected_id, WCHAR *tag,
