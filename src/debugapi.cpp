@@ -41,6 +41,7 @@
 #include "util/rwlock.h"
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
+#include "util/sig_entry.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 struct SD_;
@@ -2564,6 +2565,65 @@ int dr_open(pid_t tid, uint64_t addr, unsigned rw, unsigned len, int idx)
 }
 }
 static pthread_mutex_t dr_lock = PTHREAD_MUTEX_INITIALIZER;
+/* The program's store at fs:0 (sig_entry.h) is seen by a fifth breakpoint of the runtime's, reported directly behind the store,
+ * before any host code runs. Dr0-3 are the program's: when it needs all four, this one gives way.
+ * While it is there the thread is slow: "rep movsb" 30 times (the CPU's fast copy is off), a caught violation 1.6 us, a thread switch
+ * 0.5 us. So only a thread has it that stored at address 0 and caught that, or that starts in a program which has stored at fs:0
+ * before; and it goes when tt_fs_watch_ms pass without either. */
+#ifdef __x86_64__
+unsigned tt_fs_watch_ms = 10000;
+static bool fs_watch_shut(tt_sig_top *top)   /* true: it was open */
+{
+    int old = __atomic_load_n(&top->watch, __ATOMIC_ACQUIRE);
+    const int timer = top->timer;   /* (read before: the thread may open the next one right after the exchange) */
+    if (old <= 0 || !__atomic_compare_exchange_n(&top->watch, &old, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return false;
+    syscall(SYS_timer_delete, timer);
+    close(old - 1);
+    return true;
+}
+void tt_fs_watch_open(tt_sig_top *top)
+{
+    top->again = 1;
+    if (__atomic_load_n(&top->watch, __ATOMIC_RELAXED)) return;
+    const int e = errno;
+    int fd = dr_open(0, top->base, 1, 2 /* 8 bytes */, TT_FS_WATCH - 1);
+    if (fd >= 0) {
+        struct sigevent ev = {};
+        ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIGTRAP; ev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
+        const struct timespec t = { (time_t)(tt_fs_watch_ms / 1000), (long)(tt_fs_watch_ms % 1000) * 1000000 };
+        const struct itimerspec it = { t, t };
+        if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &ev, &top->timer) != 0) { const int why = errno; close(fd); fd = -1; errno = why; }
+        else syscall(SYS_timer_settime, top->timer, 0, &it, NULL);
+    }
+    __atomic_store_n(&top->watch, fd >= 0 ? fd + 1 : -errno, __ATOMIC_RELEASE);
+    errno = e;
+}
+void tt_fs_watch_tick(tt_sig_top *top)
+{
+    const int e = errno;
+    if (!top->again) fs_watch_shut(top);
+    top->again = 0;
+    errno = e;
+}
+void tt_fs_watch_end(tt_sig_top *top)
+{
+    tt::ScopedLock l(dr_lock);   /* (a SetThreadContext that found the TEB before is through with it) */
+    fs_watch_shut(top);
+}
+#endif
+static tt_sig_top *sig_top_of_thread(tt_thread *t)   /* null: it has none yet, or no more */
+{
+    uint8_t *teb = TT_64 ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : NULL;
+    return teb ? (tt_sig_top *)teb - 1 : NULL;
+}
+static bool fs_watch_close(tt_thread *t)   /* true: it was open (i386: never) */
+{
+#ifdef __x86_64__
+    if (tt_sig_top *top = sig_top_of_thread(t)) return fs_watch_shut(top);
+#endif
+    (void)t;
+    return false;
+}
 /* the debug registers of a context for thread t (set: Dr0-3/Dr7 become its breakpoints) */
 void tt_dr_set(tt_thread *t, const CONTEXT *c)
 {
@@ -2589,9 +2649,14 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
         if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
         if (on && t->tid) {
             int fd = dr_open(t->tid, dr[i], rw, len, i);
+            if (fd < 0 && errno == ENOSPC && fs_watch_close(t)) fd = dr_open(t->tid, dr[i], rw, len, i);
             if (fd >= 0) { if (int old = __atomic_exchange_n(&t->dr_fd1[i], fd + 1, __ATOMIC_ACQ_REL)) close(old - 1); }
             else { static int said; if (!said++) tt_log("hardware breakpoints: perf_event_open refused (%s): Dr0-3 are kept but never hit\n", strerror(errno)); }
         }
+    }
+    if (tt_sig_top *top = sig_top_of_thread(t)) {   /* (one may be free now) */
+        int refused = __atomic_load_n(&top->watch, __ATOMIC_RELAXED);
+        if (refused < 0) __atomic_compare_exchange_n(&top->watch, &refused, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
     }
     for (int i = 0; i < 4; i++) __atomic_store_n(&t->dr[i], dr[i], __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, dr6, __ATOMIC_RELEASE);
@@ -2621,6 +2686,7 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
 void tt_dr_clear(tt_thread *t)
 {
     tt::ScopedLock l(dr_lock);
+    fs_watch_close(t);
     for (int i = 0; i < 4; i++) if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
     __atomic_store_n(&t->dr7, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, 0u, __ATOMIC_RELEASE);

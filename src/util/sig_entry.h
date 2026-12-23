@@ -17,13 +17,45 @@
 #include <ucontext.h>
 #include <unistd.h>
 
-#ifdef __x86_64__
-#include <asm/prctl.h>
-/* The thread's FS base, right above the signal stack that thread_bind registers: the kernel names that stack in every signal
- * frame. A signal stack of this size with the mark above it is ours. */
-struct tt_sig_top { uintptr_t fs_base; uint64_t mark; };
+/* What a handler needs to find the thread data again, right above the signal stack that thread_bind registers: the kernel names
+ * that stack in every signal frame. A signal stack of this size with the mark above it is ours. */
+struct alignas(16) tt_sig_top {
+    uintptr_t base;    /* the base of the host's segment (FS on x64, GS on i386) */
+    uint64_t mark;
+    uintptr_t dtv;     /* what lay at base[1] when a handler last looked */
+    int watch;         /* x64: the watchpoint at fs:0 (debugapi.cpp), its descriptor + 1; below 0: refused, -errno */
+    int timer;         /* ... and what ends it */
+    int again;         /* ... unless there was a reason for it in the meantime */
+};
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
+/* The mark of the thread that runs this handler; null: not a thread of the program's */
+[[gnu::always_inline]] static inline tt_sig_top *tt_sig_top_of(const void *ucv)
+{
+    const stack_t *ss = &((const ucontext_t *)ucv)->uc_stack;
+    if (ss->ss_size != TT_SIG_STACK_SIZE) return nullptr;
+    tt_sig_top *top = (tt_sig_top *)(void *)((char *)ss->ss_sp + ss->ss_size);
+    return top->mark == TT_SIG_TOP_MARK ? top : nullptr;
+}
+/* glibc keeps the segment's base in the segment itself, at 0 and 2 (in words): code that takes the address of a thread-local
+ * variable reads it there ("mov %fs:0, %rax", errno too). The program can overwrite it, "mov fs:[0], rax" being a store at its
+ * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). */
+void tt_sig_tcb_back(tt_sig_top *top, const void *ucv);   /* seh.cpp, seh32.cpp */
+[[gnu::always_inline]] static inline void tt_sig_tcb(tt_sig_top *top, const void *ucv)
+{
+    const uintptr_t *tcb = (const uintptr_t *)top->base;
+    if (__builtin_expect(tcb[0] == top->base && tcb[2] == top->base, 1)) top->dtv = tcb[1];
+    else tt_sig_tcb_back(top, ucv);
+}
+
+#ifdef __x86_64__
+#include <asm/prctl.h>
+extern bool tt_fs_stored;   /* seh.cpp: a thread of this program has stored at fs:0 */
+enum { TT_FS_WATCH = 5 };   /* the SIGTRAP of its watchpoint (Dr0-3 are 1 to 4) */
+void tt_fs_watch_open(tt_sig_top *top);   /* debugapi.cpp; for the calling thread, async-signal-safe */
+void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal, SIGTRAP with SI_TIMER */
+extern unsigned tt_fs_watch_ms;
+void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */
 extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */
 [[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)
 {
@@ -40,14 +72,6 @@ bool tt_thread_has_teb(void);
 #endif
 
 #ifdef __x86_64__
-/* The mark of the thread that runs this handler; null: not a thread of the program's */
-[[gnu::always_inline]] static inline const tt_sig_top *tt_sig_top_of(const void *ucv)
-{
-    const stack_t *ss = &((const ucontext_t *)ucv)->uc_stack;
-    if (ss->ss_size != TT_SIG_STACK_SIZE) return nullptr;
-    const tt_sig_top *top = (const tt_sig_top *)((const char *)ss->ss_sp + ss->ss_size);
-    return top->mark == TT_SIG_TOP_MARK ? top : nullptr;
-}
 [[gnu::always_inline]] static inline void tt_fs_base_set(uintptr_t v)
 {
     if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");   /* (the program still reads its selector) */
@@ -65,16 +89,17 @@ static inline void tt_sig_teb(const void *ucv)
 }
 #endif
 
-/* The registers as the host needs them. true: the one with the thread data was wrong */
+/* The registers and the thread pointer as the host needs them. true: the one with the thread data was wrong */
 [[gnu::always_inline]] static inline bool tt_sig_segments(const void *ucv)
 {
 #ifdef __x86_64__
-    const tt_sig_top *top = tt_sig_top_of(ucv);
-    if (!top || __builtin_expect(tt_fs_base() == top->fs_base, 1)) return false;
-    tt_fs_base_set(top->fs_base);
-    return true;
+    tt_sig_top *top = tt_sig_top_of(ucv);
+    if (!top) return false;
+    const bool bad = __builtin_expect(tt_fs_base() != top->base, 0);
+    if (bad) tt_fs_base_set(top->base);
+    tt_sig_tcb(top, ucv);
+    return bad;
 #else
-    (void)ucv;
     uint16_t gs, ds, es, fs;
     bool bad = false;
     __asm__ volatile("movw %%gs, %0; movw %%ds, %1; movw %%es, %2; movw %%fs, %3" : "=rm"(gs), "=rm"(ds), "=rm"(es), "=rm"(fs));
@@ -82,6 +107,7 @@ static inline void tt_sig_teb(const void *ucv)
     if (__builtin_expect(tt_host_ds && ds != tt_host_ds, 0)) __asm__ volatile("movw %0, %%ds" : : "rm"(tt_host_ds) : "memory");
     if (__builtin_expect(tt_host_es && es != tt_host_es, 0)) __asm__ volatile("movw %0, %%es" : : "rm"(tt_host_es) : "memory");
     if (__builtin_expect(tt_teb_fs && fs != tt_teb_fs, 0) && tt_thread_has_teb()) __asm__ volatile("movw %0, %%fs" : : "rm"(tt_teb_fs) : "memory");
+    if (tt_sig_top *top = tt_sig_top_of(ucv)) tt_sig_tcb(top, ucv);
     return bad;
 #endif
 }

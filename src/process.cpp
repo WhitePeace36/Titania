@@ -1206,6 +1206,9 @@ static void thread_free_memory(tt_thread *t)
     tt_heap_free(*(void **)(t->teb + TEB_ReservedForOle));   /* ole32's SOleTlsData (src/misc.cpp) */
     *(void **)(t->teb + TEB_ReservedForOle) = NULL;
     __atomic_store_n(&t->teb, (uint8_t *)NULL, __ATOMIC_RELEASE);
+#ifdef __x86_64__
+    tt_fs_watch_end((tt_sig_top *)(blk + SYSSTACK_TOTAL + ALTSTACK_SIZE) - 1);
+#endif
     tt_tls_free_thread(t);
     free(t->init_ctx); t->init_ctx = NULL;
     if (t->owned_stack) {
@@ -1271,13 +1274,13 @@ static void thread_bind(tt_thread *t)
     bound_thread = t;
     /* signal alt stack: fault handlers build the SEH frame on the thread's own stack */
     stack_t ss = {}; ss.ss_sp = t->teb - WOW_TEB64_SIZE - ALTSTACK_SIZE; ss.ss_size = ALTSTACK_SIZE;
-#ifdef __x86_64__
     static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
     ss.ss_size = TT_SIG_STACK_SIZE;
-    *(tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size) = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK };   /* (the thread pointer: where %fs:0 is) */
-#endif
+    tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);
+    *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, 0, 0, 0, 0 };   /* (the thread pointer: where %fs:0, %gs:0 is) */
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
+    if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_open(top);   /* (else from the thread's first store at address 0 on) */
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
      * syscall / int 0x2e / instrumentation trampolines completely off the guest stack red zone */
     tt_syscall_stack_init(t->teb - ALTSTACK_SIZE - SYSSTACK_SIZE, t->teb - ALTSTACK_SIZE);

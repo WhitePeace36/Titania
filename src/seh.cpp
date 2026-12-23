@@ -4831,6 +4831,9 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         rec->NumberParameters = 1;
         break;
     }
+    /* a store at address 0: the next one may be to fs:[0], which is the same address (debugapi.cpp) */
+    if (__builtin_expect(rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] < 8, 0))
+        if (tt_sig_top *top = tt_sig_top_of(uc)) tt_fs_watch_open(top);
     /* the CONTEXT_EX Windows' kernel puts there without XSTATE (Wine's tests of it, unix/signal_x86_64.c
      * context_init_xstate): All the CONTEXT and CONTEXT_EX without its 8 alignment bytes, XState offset 0 length 25 */
     ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
@@ -5193,26 +5196,166 @@ static __attribute__((noinline, cold)) void log_fs(DWORD64 pc, const char *what,
     p = crash_append_str(buf, sizeof buf, p, what);
     p = crash_append_hex(buf, sizeof buf, p, was);
     p = crash_append_str(buf, sizeof buf, p, ", at");
-    p = append_host_addr(buf, sizeof buf, p, pc);
+    p = append_code_addr(buf, sizeof buf, p, pc);
     if (lines == 4) p = crash_append_str(buf, sizeof buf, p, " (the thread's last line about it)");
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
     errno = e;
+}
+bool tt_fs_stored;   /* util/sig_entry.h */
+/* the program's last store at fs:0, for the log and the last words. pc: its start when size is known, else what ran when it was found
+ * (watch > 0: right behind it); watch: tt_sig_top's */
+static struct { uintptr_t pc, value; int size, watch; } fs_store;
+static __attribute__((noinline, cold)) void write_fs_store(int fd, bool last)
+{
+    char buf[512]; size_t p = 0;
+    const auto s = fs_store;
+    const uintptr_t from = s.size ? s.pc : s.pc - 15;
+    uint8_t code[15];
+    p = crash_append_str(buf, sizeof buf, p, s.size ? "program wrote fs:[0] at" : s.watch > 0 ? "program wrote fs:[0] right before" : "program wrote fs:[0] some time before");
+    p = append_code_addr(buf, sizeof buf, p, s.pc);
+    if (s.size || s.watch > 0) {
+        const int n = s.size ? s.size : 15;
+        p = crash_append_str(buf, sizeof buf, p, s.size ? ", bytes" : ", the 15 bytes there");
+        if (tt_seh_safe_read(from, code, (size_t)n)) for (int i = 0; i < n; i++) { p = crash_append_str(buf, sizeof buf, p, " "); p = crash_append_hex2(buf, sizeof buf, p, code[i]); }
+        else p = crash_append_str(buf, sizeof buf, p, " not readable");
+    }
+    p = crash_append_str(buf, sizeof buf, p, s.size ? ", raised" : ", only repaired");
+    p = crash_append_str(buf, sizeof buf, p, s.watch > 0 ? ", watchpoint yes" : s.watch ? ", watchpoint no: refused, error " : ", watchpoint no: not armed");
+    if (s.watch < 0) p = crash_append_dec(buf, sizeof buf, p, -s.watch);
+    p = crash_append_str(buf, sizeof buf, p, ", value 0x");
+    p = crash_append_hex(buf, sizeof buf, p, s.value);
+    if (last) p = crash_append_str(buf, sizeof buf, p, " (the thread's last line about it)");
+    crash_write_line(fd, buf, p);
+}
+static __attribute__((noinline, cold)) void note_fs_store(uintptr_t pc, uintptr_t value, int size, int watch)
+{
+    static __thread uint8_t lines;
+    fs_store = { pc, value, size, watch };   /* (two threads at once: a mixed line at worst) */
+    if (__builtin_expect(!tt_debug, 1) || lines >= 4) return;
+    const int e = errno;   /* (the host code that goes on may be about to read it) */
+    write_fs_store(tt_process::tt_log_fd_cached(), ++lines == 4);
+    errno = e;
+}
+/* what the program overwrote at fs:0: whole again */
+__attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void *ucv)
+{
+    uintptr_t *tcb = (uintptr_t *)top->base;
+    const uintptr_t was = tcb[0];
+    if (!tcb[1]) tcb[1] = top->dtv;   /* (a store of 16 zero bytes) */
+    tcb[2] = top->base;
+    syscall(SYS_arch_prctl, ARCH_GET_FS, tcb);   /* the kernel stores the base there: a store of ours would meet the watchpoint */
+    __atomic_store_n(&tt_fs_stored, true, __ATOMIC_RELAXED);
+    if (top->watch <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, top->watch);   /* (else fs_stored does) */
+    tt_fs_watch_open(top);
+}
+/* The watchpoint at fs:0 reports behind the store. The length of the instruction that ends at pc: the shortest code before it that
+ * is one whole store with the prefix fs: to an address that reaches fs:[0..8), the registers being what they are, and that leaves
+ * what is there now. The registers it changed are put back (an operation's flags are lost). 0: not found, nothing changed.
+ * Not known here: AVX stores, shifts, xadd, cmpxchg, bts */
+static int fs_store_back(greg_t *g, const uintptr_t now, const uintptr_t base)
+{
+    const uintptr_t pc = (uintptr_t)g[REG_RIP];
+    uint8_t code[15 + 16] = {}, *const end = code + 15;
+    unsigned have = 15;
+    if (!tt_seh_safe_read(pc - 15, code, 15)) {
+        have = pc & 0xFFF;
+        if (have >= 15 || !tt_seh_safe_read(pc - have, end - have, have)) return 0;
+    }
+    for (unsigned n = 3; n <= have; n++) {
+        const uint8_t *p = end - n;
+        bool fs = false, op16 = false, ad32 = false;
+        uint8_t rex = 0, rep = 0;
+        for (; p < end; p++) {
+            if ((*p & 0xF0) == 0x40) { rex = *p; continue; }
+            if (*p == 0x64 || *p == 0x65) fs = *p == 0x64;
+            else if (*p == 0x66) op16 = true;
+            else if (*p == 0x67) ad32 = true;
+            else if (*p == 0xF2 || *p == 0xF3) rep = *p;
+            else if (*p != 0xF0 && *p != 0x26 && *p != 0x2E && *p != 0x36 && *p != 0x3E) break;
+            rex = 0;
+        }
+        if (!fs) continue;
+        const uint8_t op = *p++;
+        unsigned size = (rex & 8) ? 8 : op16 ? 2 : 4, imm = 0, digits = 0xFF;   /* digits: the /n that store */
+        enum { MOV, MOV_IMM, XCHG, POP, OTHER } kind = OTHER;
+        if (op == 0x0F) {
+            const uint8_t op2 = *p++;
+            if (op2 == 0x11) size = rep == 0xF3 ? 4 : rep ? 8 : 16;                        /* movups, movupd, movss, movsd */
+            else if (op2 == 0x29 || op2 == 0x2B || op2 == 0x7F || op2 == 0xE7) size = 16;   /* movaps, movntps, movdqa, movdqu, movntdq */
+            else if (op2 == 0x13 || op2 == 0x17 || op2 == 0xD6) size = 8;                  /* movlps, movhps, movq */
+            else if (op2 == 0x7E) size = (rex & 8) ? 8 : 4;                                /* movd, movq */
+            else if (op2 != 0xC3) continue;                                                /* movnti */
+        } else {
+            if (!(op & 1)) size = 1;
+            if ((op & 0xFE) == 0x88 || (op & 0xFE) == 0xA2) kind = MOV;
+            else if ((op & 0xFE) == 0xC6) { kind = MOV_IMM; imm = size == 8 ? 4 : size; digits = 1; }
+            else if ((op & 0xFE) == 0x86) kind = XCHG;
+            else if (op == 0x8F) { kind = POP; size = op16 ? 2 : 8; digits = 1; }
+            else if (op == 0x80 || op == 0x81 || op == 0x83) { imm = op != 0x81 ? 1 : size == 8 ? 4 : size; digits = 0x7F; }   /* add ... xor, not cmp */
+            else if ((op & 0xFE) == 0xF6) digits = 0x0C;                                   /* not, neg */
+            else if ((op & 0xFE) == 0xFE) digits = 0x03;                                   /* inc, dec */
+            else if (op >= 0x38 || (op & 7) > 1) continue;                                 /* add ... xor r/m, r */
+        }
+        uintptr_t ea = 0;
+        unsigned r = 0, disp = 0;
+        if ((op & 0xFE) == 0xA2) { disp = ad32 ? 4 : 8; memcpy(&ea, p, disp); }            /* mov [moffs], al/ax/eax/rax */
+        else {
+            const uint8_t m = *p;
+            int from;
+            r = ((m >> 3) & 7) | ((rex & 4) << 1);
+            if (!((digits >> (r & 7)) & 1) || !tt_insn_mem(p, rex, g, pc, &ea, &from, &disp)) continue;
+            if (ad32) ea = (uint32_t)ea;
+        }
+        if (p + disp + imm != end || ea + size - 1 >= size + 7) continue;
+        if (kind == OTHER) return (int)n;
+        if (kind == POP) { g[REG_RSP] -= size; return (int)n; }
+        const bool high = size == 1 && !rex && r >= 4;   /* ah, ch, dh, bh */
+        if (ea || high) { if (kind == XCHG) continue; return (int)n; }
+        if (kind == XCHG) { memcpy(&g[tt_insn_reg[r]], &now, size); return (int)n; }
+        uint64_t val = (uint64_t)g[tt_insn_reg[r]], want = base;
+        if (kind == MOV_IMM) { int32_t v = 0; memcpy(&v, p + disp, imm); val = (uint64_t)(int64_t)v; }
+        memcpy(&want, &val, size);
+        if (want == now || now == base /* another handler was here first */) return (int)n;
+    }
+    return 0;
+}
+/* the program's store at fs:[0], address 0 on Windows. true: it is to run again with FS base 0, the CPU then raises the violation */
+static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t now, uintptr_t base)
+{
+    greg_t *g = uc->uc_mcontext.gregs;
+    const uintptr_t pc = (uintptr_t)g[REG_RIP];
+    const int n = host_exec_code(pc) ? 0 : fs_store_back(g, now, base);
+    g[REG_RIP] -= n;
+    note_fs_store(pc - (uintptr_t)n, now, n, 1);
+    return n != 0;
 }
 /* the way in from the kernel (util/sig_entry.h) */
 [[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
 {
     const uintptr_t pc = (uintptr_t)((ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP];
-    const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
-    bool lost = tt_sig_segments(ucv);
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) {
         tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached());
         core_skip_reservations();   /* (the signal is at its default action now: a fault from here on only ends the process, as the return does) */
+        if (fs_store.pc) { tt_sig_segments(ucv); write_fs_store(tt_process::tt_log_fd_cached(), false); }
         if (crash_stop_test) syscall(SYS_kill, getpid(), SIGSTOP);
         return;
     }
+    const uintptr_t was = __builtin_expect(tt_debug, 0) ? tt_fs_base() : 0;
+    tt_sig_top *const top = tt_sig_top_of(ucv);
+    const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
+    bool lost = tt_sig_segments(ucv);
+    if (__builtin_expect(sig == SIGTRAP && si->si_code == SI_TIMER, 0)) { if (top) tt_fs_watch_tick(top); return; }
+    if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
+        uintptr_t which;   /* si_perf_data: right after si_addr */
+        memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
+        if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top->base)) tt_fs_base_set(0); return; }
+    }
     if (__builtin_expect(lost, 0) && tt_debug) log_fs(pc, " put back for the host, it was 0x", was);
-    /* the host's own access through the FS base that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) return;
+    /* the host's own access through the FS base or the pointers at fs:0 that the program had changed: again (a fault for another reason comes back) */
+    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (host_exec_code(pc) || tt_relay_code(pc))) {
+        if (top) lost |= tt_tls_address_back((const uint8_t *)pc, ((ucontext_t *)ucv)->uc_mcontext.gregs, now, top->base);
+        if (lost) return;
+    }
     if (((ucontext_t *)ucv)->uc_mcontext.gregs[REG_TRAPNO] == 14) tt_sig_teb(ucv);   /* (a page fault only: recorded q1440.gs.wrbase_own.memory) */
     /* fs:[x] of the program is the memory at x, FS having the base 0 on Windows: again with that (a fault that comes back finds the
      * base changed and is the program's; the host finds its own again as after any write of FS) */
@@ -5252,7 +5395,7 @@ void tt_seh_init(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK | SA_RESTART;   /* alt stack: the fault frame is built on the thread stack; restart: tt_fs_watch_tick */
     sigemptyset(&sa.sa_mask);
     sigaddset(&sa.sa_mask, SIG_SUSPEND);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
@@ -5448,6 +5591,12 @@ static void test_raise(DWORD code) { tt_RaiseException(code, 0, 0, NULL); }
 static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg, DWORD only)
 {
     guard_test t = { cb, arg, only == 0x7E570001 };
+    if (only == 0x7E570007) {   /* the time a watchpoint at fs:0 stays, arg in ms (tests/test_segment_registers_1440.c) */
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        tt_fs_watch_ms = (unsigned)(uintptr_t)arg;
+        return 0;
+    }
     if (t.held || (only >= 0x7E570002 && only <= 0x7E570006)) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;

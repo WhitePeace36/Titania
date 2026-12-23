@@ -2118,6 +2118,15 @@ run "test_segment_registers_1440 log (TITANIA_DEBUG=1 names the FS base, i386: t
     out=$(TITANIA_DEBUG=1 ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines | head -5; [ $rc = 0 ] || { printf "%s\n" "$out" | tail -20; exit 1; }
     most=$(lines | grep -o "\[titania:[0-9]*\]" | sort | uniq -c | sort -rn | sed -n "1s/ *\([0-9]*\) .*/\1/p"); echo "at most ${most:-no} lines a thread"; [ "${most:-0}" -ge 1 ] && [ "$most" -le 4 ] || exit 1
     out=$(env -u TITANIA_DEBUG ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines; [ $rc = 0 ] && ! lines >/dev/null && echo "SEGMENT LOG CHECKED"'
+[ "$B" = build ] && run "test_segment_registers_1440 window (what sees a store at fs:[0] slows the CPU's fast copy: not in a program that only catches loads, and not for long)" "SEGMENT WINDOW OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_segment_registers_1440.exe window
+[ "$B" = build ] && run "test_segment_registers_1440 store log (TITANIA_DEBUG=1 says where the program wrote fs:[0], the instruction's bytes, raised or only repaired, with a watchpoint or not; nothing without it)" "STORE LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 sh -c '
+    ulimit -c 0
+    lines() { printf "%s\n" "$out" | grep -E "\] program wrote fs:\[0\] "; }
+    out=$(TITANIA_DEBUG=1 ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines | head -5; [ $rc = 0 ] || { printf "%s\n" "$out" | tail -20; exit 1; }
+    lines | grep -qE "at 0x[0-9a-f]+.*, bytes 64 48 89 0c 25 00 00 00 00, raised, watchpoint yes, value 0x" ||
+        { [ "$(cat /proc/sys/kernel/perf_event_paranoid)" -gt 2 ] && lines | grep -qE "some time before 0x[0-9a-f]+.*, only repaired, watchpoint no: refused, error [0-9]+, value 0x"; } || exit 1
+    most=$(lines | grep -o "\[titania:[0-9]*\]" | sort | uniq -c | sort -rn | sed -n "1s/ *\([0-9]*\) .*/\1/p"); echo "at most $most lines a thread"; [ "$most" -le 4 ] || exit 1
+    out=$(env -u TITANIA_DEBUG ../titania test_segment_registers_1440.exe 2>&1); rc=$?; lines; [ $rc = 0 ] && ! lines >/dev/null && echo "STORE LOG CHECKED"'
 run "ntdll_hook_space_518 (x64 ntdll >= 64 MiB upward VirtualAlloc headroom, 24-byte clean prologue, E9 rel32 + FF 25 detours)" "NTDLL_HOOK_SPACE_518 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_hook_space_518.exe
 run "user32_docgaps (CalculatePopupWindowPosition, EndTask, feedback settings, EvaluateProximityToPolygon, CreateDesktopEx)" "USER32_DOCGAPS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_docgaps.exe
 run "user32_585 (windows and classes over the end of threads and modules, faults under locks, menus, font files)" "USER32_585 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania user32_585.exe

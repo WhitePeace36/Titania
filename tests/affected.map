@@ -9173,3 +9173,4 @@ src/thread_profiling.cpp       ^(test_thread_profiling_1440|kernel32_win10_txf_5
 src/thread_times.h             ^(test_thread_profiling_1440|test_thread_times_1440)\b
 src/ntdll.cpp                  ^test_thread_profiling_1440\b
 tests/test_thread_profiling_1440.c ^test_thread_profiling_1440\b
+src/debugapi.cpp               ^test_segment_registers_1440\b

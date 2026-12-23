@@ -2260,15 +2260,16 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
 }
 
 extern bool tt_relay_code(uintptr_t pc);   /* loader.cpp */
-/* TITANIA_DEBUG: GS was not the host's (the program changed it); the thread's first four times */
-static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, unsigned was)
+/* TITANIA_DEBUG: GS or the pointer at gs:0 was not the host's (the program changed it); the thread's first four times */
+static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, const char *what, uintptr_t was)
 {
-    static __thread uint8_t lines;
+    static __thread uint8_t count[2];
+    uint8_t &lines = count[*what == 'p'];
     if (lines >= 4) return;
     lines++;
     const int e = errno;   /* (the host code that goes on may be about to read it) */
     char buf[256]; size_t p = crash32_prefix(buf, sizeof buf);
-    p = crash32_str(buf, sizeof buf, p, "GS put back for the host, it was 0x");
+    p = crash32_str(buf, sizeof buf, p, what);
     p = crash32_hex(buf, sizeof buf, p, was);
     p = crash32_str(buf, sizeof buf, p, ", at 0x");
     p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
@@ -2276,15 +2277,29 @@ static __attribute__((noinline, cold)) void log_gs(uintptr_t pc, unsigned was)
     crash32_write_log(buf, p);
     errno = e;
 }
+/* what the program overwrote at gs:0 (util/sig_entry.h): whole again */
+__attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void *ucv)
+{
+    uintptr_t *tcb = (uintptr_t *)top->base;
+    const uintptr_t was = tcb[0];
+    tcb[0] = tcb[2] = top->base;
+    if (!tcb[1]) tcb[1] = top->dtv;
+    if (__builtin_expect(tt_debug, 0)) log_gs((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_EIP], "program wrote gs:[0] some time before, only repaired, watchpoint no, value 0x", was);
+}
 /* the way in from the kernel (util/sig_entry.h) */
 [[gnu::no_stack_protector]] static void fault_handler_entry(int sig, siginfo_t *si, void *ucv)
 {
     greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
-    bool lost = tt_sig_segments(ucv);
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, (uintptr_t)g[REG_EIP], (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
-    if (__builtin_expect(lost, 0) && tt_debug) log_gs((uintptr_t)g[REG_EIP], (unsigned)g[REG_GS] & 0xffff);
-    /* the host's own access through the GS that the program had changed: again (a fault for another reason comes back) */
-    if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) { host_segments(g); return; }
+    const tt_sig_top *top = tt_sig_top_of(ucv);
+    const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
+    bool lost = tt_sig_segments(ucv);
+    if (__builtin_expect(lost, 0) && tt_debug) log_gs((uintptr_t)g[REG_EIP], "GS put back for the host, it was 0x", (uintptr_t)g[REG_GS] & 0xffff);
+    /* the host's own access through the GS or the pointers at gs:0 that the program had changed: again (a fault for another reason comes back) */
+    if (__builtin_expect(lost || (top && (now[0] != top->base || now[1] != top->base)), 0) && (sig == SIGSEGV || sig == SIGBUS) && (in_host_code((uintptr_t)g[REG_EIP]) || tt_relay_code((uintptr_t)g[REG_EIP]))) {
+        if (top) lost |= tt_tls_address_back((const uint8_t *)(uintptr_t)g[REG_EIP], g, now, top->base);
+        if (lost) { host_segments(g); return; }
+    }
     fault_handler(sig, si, ucv);
 }
 

@@ -174,6 +174,25 @@ process and its children always see each other.
   (`tt_selector_53_insn`). Not covered: a base written with `wrfsbase` that points at readable memory, because nothing
   faults then (a check costs 0.9 ns on every API call, +20 %); a signal or exception repairs it.
   32-bit code: a wrong FS (the TEB) is the program's own fault as on Windows, an API call ends in an access violation.
+- **Memory the program reaches through FS** (x64): FS has the base 0 on Windows, here it is the host's, so `fs:[0]` is glibc's pointer
+  to the thread itself, from which the address of every thread-local variable is computed (3417 places in the runtime, 52 in libc,
+  `errno` among them; accesses like `%fs:offset` do not read it). A base of 0 while program code runs would cost 21 to 26 ns
+  on every API call. Instead a hardware watchpoint (`tt_fs_watch_open`, a fifth one beside Dr0-3) reports a store there directly behind the
+  instruction: the kernel puts the pointer back, the handler goes to the start of the instruction (`fs_store_back`), takes back what
+  `xchg` or `pop` changed, and lets it run again with the base 0: the CPU raises the access violation Windows raises, {1, 0}
+  (recorded: q1440.segmem.*). While a thread has the watchpoint, "rep movsb" is 30 times slower on it
+  (4 KB: 65 ns, then 1900 ns; Ryzen 5800X), a caught violation takes 1.6 us more, a thread switch 0.5 us. So only a thread gets it that
+  has stored at address 0 and caught that (`fs:[0]` is the same address), or that starts or stores in a program which has stored
+  at `fs:[0]` before, and it goes away after 10 s without such a store (`tt_fs_watch_ms`). A thread's first store without either is only repaired.
+  When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
+  nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
+  where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the
+  right one (`tt_tls_address_back`); a value that points at readable memory is found by the next signal only.
+  `TITANIA_DEBUG=1`: "program wrote fs:[0] at ..., bytes ..., raised | only repaired, watchpoint yes | no".
+  Not covered: a load from `fs:[small offset]` reads the host's data instead of raising {0, 0}; a store at another small offset
+  overwrites them silently (`fs:[8]` when it becomes 0 and `fs:[10h]` are put back by the next signal); AVX stores, `xadd`, `cmpxchg`,
+  `bts`, `stmxcsr` and shifts at `fs:[0]` are only repaired; after `add`, `inc`, `or` ... the flags are those of the operation, after a
+  4-byte `xchg` the upper half of the register is 0.
 
 ## Direct system calls (`src/syscall.cpp`)
 

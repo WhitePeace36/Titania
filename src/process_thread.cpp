@@ -1338,7 +1338,7 @@ void tt_process::thread_teardown_subsys(tt_thread *t)
 {
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock calls never return: their fds close with the socket */
     ::tt_xusb_thread_gone(t->serial);   /* its device waits (xusb.cpp) */
-    if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
+    tt_dr_clear(t);   /* its hardware breakpoints (it stays parked: bug, their descriptors stayed; review 157 L7) */
     susp_ctx_lock(t); pe_thread_gone(t); susp_ctx_unlock(t);   /* SetThreadContexts pending on its stack (parked: never freed) */
 }
 /* everything but the drop from the live threads (no TEB needed) */
