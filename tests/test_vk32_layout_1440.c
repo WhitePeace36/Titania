@@ -32,7 +32,7 @@ static uint64_t ask_driver(unsigned what)
 /* every structure starts as garbage: a field nobody sets shows up on the other side */
 static void inputs(PFN_vkGetDeviceProcAddr gdpa)
 {
-    DEV(CmdPipelineBarrier2); DEV(UpdateDescriptorSets); DEV(CmdBeginRendering); DEV(QueueSubmit2); DEV(CmdCopyBuffer2);
+    DEV(CmdPipelineBarrier2); DEV(UpdateDescriptorSets); DEV(CmdBeginRendering); DEV(QueueSubmit2); DEV(CmdCopyBuffer2); DEV(CmdCopyBufferToImage2);
     DEV(CmdBuildAccelerationStructuresKHR); DEV(GetDescriptorEXT); DEV(CmdPushDataEXT); DEV(WriteResourceDescriptorsEXT);
 
     VkMemoryBarrier2 mb[2]; VkBufferMemoryBarrier2 bb[3]; VkImageMemoryBarrier2 ib[4]; VkDependencyInfo d;
@@ -113,6 +113,16 @@ static void inputs(PFN_vkGetDeviceProcAddr gdpa)
     ci.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2; ci.pNext = NULL; ci.regionCount = 2; ci.pRegions = r;
     VKL_FILL(COPY_BUFFER, &ci, 140);
     CmdCopyBuffer2(cb, &ci);
+
+    VkBufferImageCopy2 ir[2]; VkCopyBufferToImageInfo2 ti;
+    GARBAGE(ir); GARBAGE(ti);
+    for (unsigned i = 0; i < 2; i++) {
+        ir[i].sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2; ir[i].pNext = NULL;
+        VKL_FILL(IMAGE_REGION, &ir[i], 146 + i);
+    }
+    ti.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2; ti.pNext = NULL; ti.regionCount = 2; ti.pRegions = ir;
+    VKL_FILL(COPY_TO_IMAGE, &ti, 145);
+    CmdCopyBufferToImage2(cb, &ti);
 
     VkAccelerationStructureGeometryKHR g[3]; const VkAccelerationStructureGeometryKHR *gp[3]; VkAccelerationStructureBuildGeometryInfoKHR b;
     VkAccelerationStructureBuildRangeInfoKHR range[3] = {{0}}; const VkAccelerationStructureBuildRangeInfoKHR *rp = range;
@@ -297,7 +307,7 @@ static void price(PFN_vkGetDeviceProcAddr gdpa)
     unsigned copy = CHEAPEST(copy_words(7 * (sizeof w[0] + sizeof ii[0]) / 4));
     ask_driver(VKL_CHECK_AGAIN);
     printf("%s: 1 write %u, 8 writes %u, a copy of the bytes of 7 writes %u\n", unit, one, eight, copy);
-    CHECK(eight - one <= 10 * copy);
+    CHECK(eight <= one + 10 * copy);   /* eight - one wraps around where noise makes one write the dearer one */
 }
 
 int main(void)
@@ -337,7 +347,7 @@ int main(void)
         outputs(gdpa, inst, pd);
     }
     unsigned arrived = (unsigned)ask_driver(VKL_ASK_COMMANDS);
-    CHECK(arrived == 2 * 13);
+    CHECK(arrived == 2 * 14);
     callback_data(inst);
     unsigned wrong = (unsigned)ask_driver(VKL_ASK_FAILURES);
     if (wrong) { failures++; printf("FAIL: %u fields arrived wrong at the driver\n", wrong); }

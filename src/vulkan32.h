@@ -150,7 +150,7 @@ typedef struct { VkStructureType sType; void *pNext; } vk32_base;   /* identical
 
 /* In 4-byte steps, n a multiple of 4 (the generator checks it): memcpy and memset of an unknown length are rep movsb and
  * rep stosl on i386, 30 cycles for 4 bytes, and wider loads would wait for the narrower stores the program just made.
- * The asm keeps the compiler from turning the loops back into those. */
+ * The asm keeps the compiler from turning the loops back into those; tools/audit_guardrails.py looks for them in the object. */
 static inline __attribute__((always_inline)) void vk32_copy4(char *to, const char *from)
 {
     uint32_t v;
@@ -171,6 +171,14 @@ static inline __attribute__((always_inline)) void vk32_clear(char *to, int n)
 {
     static const uint32_t zero = 0;
     for (int i = 0; i < n; i += 4) vk32_copy4(to + i, (const char *)&zero);
+}
+static inline __attribute__((always_inline)) void vk32_copy_bytes(char *to, const char *from, int n)   /* no from: zeroes */
+{
+    for (int i = 0; i < n; i++) {
+        int v = from ? from[i] : 0;
+        __asm__("" : "+q"(v));
+        to[i] = (char)v;
+    }
 }
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth = 0, bool walk_pnext = true);
 static void *vk32_in_d(vk32_arena *a, int s, const void *win, uint32_t count, int depth);
@@ -294,7 +302,7 @@ static VkGraphicsPipelineLibraryFlagsEXT vk32_gpl_linked_flags(VkDevice dev, con
     VkPipeline stack_libs[32];
     VkPipeline *tmp = n <= 32u ? stack_libs : (VkPipeline *)malloc(bytes);
     if (!tmp) { if (a) a->oom = true; return 0; }
-    memcpy(tmp, libs, bytes);
+    vk32_copy((char *)tmp, (const char *)libs, (int)bytes);
     VkGraphicsPipelineLibraryFlagsEXT out = 0;
     pthread_mutex_lock(&vk32_gpl_lock);
     auto *m = vk32_gpl_map();
@@ -360,10 +368,11 @@ static void vk32_gpl_parse_info(VkDevice dev, const char *w, vk32_arena *a, bool
             }
         } else if (hdr.sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
             VkPipelineRenderingCreateInfo rc;
-            if (!tt_probe_read_val((const VkPipelineRenderingCreateInfo *)p, &rc, &pst)) {
+            if (!tt_probe_read_range(p, sizeof rc, &pst)) {
                 if (a) a->oom = true;
                 return;
             }
+            vk32_copy((char *)&rc, (const char *)p, sizeof rc);
             dyn_rend_found = true;
             dyn_rend_has_ds = rc.depthAttachmentFormat != VK_FORMAT_UNDEFINED || rc.stencilAttachmentFormat != VK_FORMAT_UNDEFINED;
             dyn_rend_has_color = rc.colorAttachmentCount > 0;
@@ -490,7 +499,8 @@ static uint32_t vk32_gfx_pipe_active_mask(vk32_arena *a, const char *w)
     bool dyn_raster_discard = false, dyn_vertex_input = false;
     if (dyn) {
         VkPipelineDynamicStateCreateInfo dyn_copy;
-        if (!tt_probe_read_val(dyn, &dyn_copy, &pst)) { a->oom = true; return 0; }
+        if (!tt_probe_read_range(dyn, sizeof dyn_copy, &pst)) { a->oom = true; return 0; }
+        vk32_copy((char *)&dyn_copy, (const char *)dyn, sizeof dyn_copy);
         if (dyn_copy.dynamicStateCount && dyn_copy.pDynamicStates) {
             if (dyn_copy.dynamicStateCount > 4096u) { a->oom = true; return 0; }
             size_t dyn_bytes = 0;
@@ -511,9 +521,9 @@ static uint32_t vk32_gfx_pipe_active_mask(vk32_arena *a, const char *w)
     bool has_tess = (stage_bits & (VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)) != 0;
     bool rast_discard_static = false;
     if (has_prerast && rast && !dyn_raster_discard) {
-        VkPipelineRasterizationStateCreateInfo rast_copy;
-        if (!tt_probe_read_val(rast, &rast_copy, &pst)) { a->oom = true; return 0; }
-        rast_discard_static = rast_copy.rasterizerDiscardEnable != 0;
+        VkBool32 discard;
+        if (!tt_probe_read_val(&rast->rasterizerDiscardEnable, &discard, &pst)) { a->oom = true; return 0; }
+        rast_discard_static = discard != 0;
     }
 
     uint32_t mask = 0;
@@ -612,14 +622,14 @@ static inline __attribute__((always_inline)) void vk32_in_step(vk32_arena *a, in
         }
         break;
     }
-    case VK32_BYTES: memcpy(to, from, (size_t)m->n); break;
-    case VK32_ZERO: memset(to, 0, (size_t)m->n); break;
+    case VK32_BYTES: vk32_copy_bytes(to, from, m->n); break;
+    case VK32_ZERO: vk32_copy_bytes(to, NULL, m->n); break;
     }
 }
 static void vk32_conv_in(vk32_arena *a, int s, const char *w, char *h, int depth, bool walk_pnext)
 {
     const vk32_struct *st = &vk32_structs[s];
-    if (depth >= 64) { memset(h, 0, st->hsize); return; }
+    if (depth >= 64) { vk32_clear(h, (int)st->hsize); return; }
     uint32_t gfx_mask = s == VK32_S_VkGraphicsPipelineCreateInfo ? vk32_gfx_pipe_active_mask(a, w) : ~0u;
     if (a->oom) return;   /* the call fails without the host seeing h */
     for (int i = 0; i < st->nm; i++) vk32_in_step(a, s, &vk32_members[st->first + i], w, h, depth, walk_pnext, gfx_mask);
@@ -693,7 +703,7 @@ static void vk32_conv_out(int s, char *w, const char *h, int depth = 0, bool wal
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
         case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, m->n); break;
-        case VK32_BYTES: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
+        case VK32_BYTES: vk32_copy_bytes(w + m->woff, h + m->hoff, m->n); break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
             for (int k = 0; k < m->n; k++) vk32_conv_out(m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);
@@ -779,12 +789,12 @@ static void vk32_conv_to_win(vk32_arena *a, int s, char *w, const char *h, int d
 {
     if (depth >= 64) return;
     const vk32_struct *st = &vk32_structs[s];
-    memset(w, 0, st->wsize);
+    vk32_clear(w, (int)st->wsize);
     for (int i = 0; i < st->nm; i++) {
         const vk32_member *m = &vk32_members[st->first + i];
         switch (m->kind) {
         case VK32_COPY: vk32_copy(w + m->woff, h + m->hoff, m->n); break;
-        case VK32_BYTES: memcpy(w + m->woff, h + m->hoff, (size_t)m->n); break;
+        case VK32_BYTES: vk32_copy_bytes(w + m->woff, h + m->hoff, m->n); break;
         case VK32_INLINE: {
             const vk32_struct *e = &vk32_structs[m->aux];
             for (int k = 0; k < m->n; k++) vk32_conv_to_win(a, m->aux, w + m->woff + k * e->wsize, h + m->hoff + k * e->hsize, depth + 1, true);

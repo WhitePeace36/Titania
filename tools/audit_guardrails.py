@@ -184,6 +184,10 @@ recurring across new code:
        Not seen: an entry declared before the member that holds the lock, a pop()
        after the unlock, a std::optional entry, an entry in a base class, entries
        pushed to tt_unwind_locks by hand.
+ 42. vk32-rep-string-op:
+       Disassembles the i386 `vulkan.o` (`<obj>32/`) and flags `rep movs`/`rep stos` in the
+       32-bit Vulkan converter (`vk32_*`): 30 cycles for a member of 4 bytes, and an
+       instruction count sees one instruction.
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -759,6 +763,41 @@ def check_xmm_and_canary(obj_dir: str, explicit_obj: bool, allow_missing: bool =
             message=f"--obj `{obj_dir}` contained 0 valid x86_64 .o files to inspect",
         ))
     return findings, notes
+
+
+# ---------------------------------------------------------------------------
+# Check 42: string instructions in the 32-bit Vulkan converter
+# ---------------------------------------------------------------------------
+
+# the functions that convert; every other `vk32_*` function is looked at too
+VK32_CONVERTERS = ("vk32_in_d", "vk32_conv_in", "vk32_conv_out", "vk32_conv_to_win")
+_REP_RE = re.compile(r"\brep[nz]* (?:movs|stos)")
+
+
+def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
+    check = "vk32-rep-string-op"
+    path = os.path.join(os.path.normpath(obj_dir) + "32", "vulkan.o")
+    objdump = shutil.which("objdump")
+    if not os.path.isfile(path) or not objdump:
+        return [], [f"{check}: skipped, no {path if objdump else 'objdump'}"]
+    proc = subprocess.run([objdump, "-d", "-C", "--no-show-raw-insn", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, errors="replace", env=dict(os.environ, LC_ALL="C"), check=False)
+    if proc.returncode != 0:
+        return [Finding(check, path, 0, "objdump-failed", f"objdump failed on {path}: {proc.stderr.strip()}")], []
+    found: Dict[str, int] = {}
+    sym = ""
+    for line in proc.stdout.splitlines():
+        m = _OBJ_HDR_RE.match(line)
+        if m:   # a local label (.L12) does not end the function
+            if not m.group(1).startswith(".L"):
+                sym = _canonical_sym_name(m.group(1))
+                if sym.startswith("vk32_"):
+                    found.setdefault(sym, 0)
+        elif sym in found and _REP_RE.search(line):
+            found[sym] += 1
+    out = [Finding(check, path, 0, f"{f}:missing", f"`{f}` not found in `{path}` (renamed or inlined?)") for f in VK32_CONVERTERS if f not in found]
+    out += [Finding(check, path, 0, f, f"`{f}` has {n} `rep movs`/`rep stos` (use vk32_copy/vk32_clear)") for f, n in sorted(found.items()) if n]
+    return out, []
 
 
 # ---------------------------------------------------------------------------
@@ -4583,6 +4622,9 @@ def run_audit(
         xmm_findings, xmm_notes = check_xmm_and_canary(obj_dir, explicit_obj)
         all_findings.extend(xmm_findings)
         notes.extend(xmm_notes)
+        rep_findings, rep_notes = check_vk32_rep(obj_dir)
+        all_findings.extend(rep_findings)
+        notes.extend(rep_notes)
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -5823,6 +5865,20 @@ def run_self_test() -> int:
                 print(f"  [SKIP] check 1 synthetic compile failed: {p.stderr.strip()}")
         else:
             print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
+
+        # 3b. Check 42: string instructions in the i386 converter, also behind a local label, and only there
+        as32 = shutil.which("as")
+        if as32 and shutil.which("objdump"):
+            os.makedirs(os.path.join(tmp, "obj32"), exist_ok=True)
+            src_s = os.path.join(tmp, "syn_vk32.s")
+            _write(tmp, "syn_vk32.s", "vk32_in_d:\n ret\nvk32_conv_in:\n nop\n.Llater:\n rep movsb\n ret\n"
+                   "vk32_conv_out:\n rep stosl\n ret\nother:\n rep movsl\n ret\n")
+            p = subprocess.run([as32, "--32", "--keep-locals", src_s, "-o", os.path.join(tmp, "obj32", "vulkan.o")],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False)
+            keys = [f.key for f in check_vk32_rep(os.path.join(tmp, "obj"))[0]] if p.returncode == 0 else [p.stderr.strip()]
+            expect(keys == ["vk32_conv_to_win:missing", "vk32_conv_in", "vk32_conv_out"], f"check 42 finds rep movs/stos in vk32_* and a missing converter (got: {keys})")
+        else:
+            print("  [SKIP] check 42 (as/objdump unavailable)")
 
         # 4. Regression tests for Wave 665 tool fixes (#2, #7, #8, #9, #10, #11)
         reg_root = os.path.join(tmp, "reg665")

@@ -35,6 +35,8 @@ static inline int vkl_same(const void *p, size_t n, unsigned seed, unsigned fiel
 #define SEMAPHORE_SUBMIT(F) F(semaphore) F(value) F(stageMask) F(deviceIndex)
 #define COPY_BUFFER(F) F(srcBuffer) F(dstBuffer)
 #define COPY_REGION(F) F(srcOffset) F(dstOffset) F(size)
+#define COPY_TO_IMAGE(F) F(srcBuffer) F(dstImage) F(dstImageLayout)
+#define IMAGE_REGION(F) F(bufferOffset) F(bufferRowLength) F(bufferImageHeight) F(imageSubresource) F(imageOffset) F(imageExtent)
 #define BUILD_INFO(F) F(type) F(flags) F(mode) F(srcAccelerationStructure) F(dstAccelerationStructure) F(scratchData)
 #define TRIANGLES(F) F(vertexFormat) F(vertexData) F(vertexStride) F(maxVertex) F(indexType) F(indexData) F(transformData)
 #define AABBS(F) F(data) F(stride)

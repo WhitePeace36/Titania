@@ -128,11 +128,11 @@ TAGGED_UNIONS = {
         ("VK_CLUSTER_ACCELERATION_STRUCTURE_OP_TYPE_GET_CLUSTER_TEMPLATE_INDICES_NV", "pTriangleClusters"),
     ]),
 }
-# members src/vulkan32.h decides about by their offset; they and the discriminators above are never joined with neighbours
+# members src/vulkan32.h decides about by their offset: never joined with neighbours
 OWN_ENTRY = {
     ("VkWriteDescriptorSet", "pBufferInfo"), ("VkWriteDescriptorSet", "pTexelBufferView"),
     ("VkGraphicsPipelineCreateInfo", "stageCount"),
-} | {(parent, disc) for (parent, _), (disc, _) in TAGGED_UNIONS.items()}
+}
 GLOBAL = {"vkCreateInstance", "vkEnumerateInstanceExtensionProperties",
           "vkEnumerateInstanceLayerProperties", "vkEnumerateInstanceVersion", "vkGetInstanceProcAddr"}
 BLOCKING = {
@@ -180,7 +180,7 @@ def join_entries(members, hsize):
         end = e.hoff + e.hbytes
     return out
 
-def check_entries(struct, members, prog, hsize):
+def check_entries(struct, members, prog, hsize, wsize):
     """prog writes every host byte exactly once, each with what its member says (gaps: zero), and a count or
     discriminator before the entry that reads it there: src/vulkan32.h clears nothing beforehand."""
     def written(entries):
@@ -196,6 +196,7 @@ def check_entries(struct, members, prog, hsize):
     if set(got) != set(range(hsize)): raise RuntimeError(f"gen_vulkan32: {struct}: host bytes {sorted(set(got) ^ set(range(hsize)))} are missing or outside")
     for b in got:
         if got[b] != want.get(b, "zero"): raise RuntimeError(f"gen_vulkan32: {struct}: host byte {b} gets {got[b]}, not {want.get(b, 'zero')}")
+    if hsize % 4 or wsize % 4: raise RuntimeError(f"gen_vulkan32: {struct}: {wsize} and {hsize} bytes are no whole 4-byte steps")
     for e in prog:
         if e.kind in ("VK32_COPY", "VK32_UNION") and e.n % 4: raise RuntimeError(f"gen_vulkan32: {struct}.{e.name}: {e.n} bytes are no whole 4-byte steps")
     for e in members:
@@ -477,7 +478,7 @@ def main():
             prev_count = took if (ptr and took) else (prev_count if ptr and prev_count and prev_name and prev_name.startswith('p') else None)
             prev_name = name
         prog = join_entries(members, h[0])
-        check_entries(n, members, prog, h[0])
+        check_entries(n, members, prog, h[0], w[0])
         progs[n] = (pos, len(prog))
         pos += len(prog)
         for e in prog: o.append(f"    {{ {e.kind}, {e.woff}, {e.hoff}, {e.n}, {e.cwoff}, {e.choff}, {e.aux} }},   /* {n}.{e.name} */")

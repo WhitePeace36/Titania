@@ -107,6 +107,17 @@ static VKAPI_ATTR void VKAPI_CALL CmdCopyBuffer2(VkCommandBuffer cb, const VkCop
     VKL_CHECK(COPY_BUFFER, c, 140);
     for (unsigned i = 0; i < 2; i++) VKL_CHECK(COPY_REGION, &c->pRegions[i], 141 + i);
 }
+static VKAPI_ATTR void VKAPI_CALL CmdCopyBufferToImage2(VkCommandBuffer cb, const VkCopyBufferToImageInfo2 *c)
+{
+    ARRIVED();
+    (void)cb;
+    WANT(c->sType == VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2 && !c->pNext && c->regionCount == 2);
+    VKL_CHECK(COPY_TO_IMAGE, c, 145);
+    for (unsigned i = 0; i < 2; i++) {
+        WANT(c->pRegions[i].sType == VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2 && !c->pRegions[i].pNext);
+        VKL_CHECK(IMAGE_REGION, &c->pRegions[i], 146 + i);
+    }
+}
 /* another thread changes the count of the two arrays meanwhile: as many arrive as the count says */
 static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2(VkDevice dev, const VkRenderPassCreateInfo2 *c, const VkAllocationCallbacks *a, VkRenderPass *out)
 {
@@ -320,7 +331,7 @@ static PFN_vkVoidFunction find(const char *name)
 {
     static const struct { const char *name; PFN_vkVoidFunction fn; } tab[] = {
 #define T(f) { "vk" #f, (PFN_vkVoidFunction)f },
-        T(CmdPipelineBarrier2) T(UpdateDescriptorSets) T(CmdBeginRendering) T(QueueSubmit2) T(CmdCopyBuffer2) T(CreateRenderPass2) T(CmdBuildAccelerationStructuresKHR)
+        T(CmdPipelineBarrier2) T(UpdateDescriptorSets) T(CmdBeginRendering) T(QueueSubmit2) T(CmdCopyBuffer2) T(CmdCopyBufferToImage2) T(CreateRenderPass2) T(CmdBuildAccelerationStructuresKHR)
         T(GetDescriptorEXT) T(CmdPushDataEXT) T(WriteResourceDescriptorsEXT) T(CreateComputePipelines) T(CreateGraphicsPipelines) T(GetBufferMemoryRequirements2) T(GetLatencyTimingsNV)
         T(GetPhysicalDeviceMemoryProperties) T(GetPhysicalDeviceMemoryProperties2) T(GetSemaphoreCounterValue)
         T(EnumerateInstanceExtensionProperties) T(EnumerateDeviceExtensionProperties) T(CreateInstance) T(DestroyInstance) T(EnumeratePhysicalDevices)
