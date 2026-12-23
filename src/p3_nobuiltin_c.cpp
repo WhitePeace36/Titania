@@ -5097,7 +5097,7 @@ static WINAPI DWORD tt_WriteBlobToFile(HBLOB hBlob, const char *pFileName)
         if (!npp_valid_blob_locked(s, hBlob, &b)) return NMERR_INVALID_BLOB_;
         if (!npp_serialize_blob_locked(b, &wire)) return NMERR_OUT_OF_MEMORY_;
     }
-    DWORD e = tt_save_file(fname.c_str(), wire.data(), wire.size());
+    DWORD e = tt_save_file(tt::AU(fname.c_str()), wire.data(), wire.size());
     return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 
@@ -5108,7 +5108,7 @@ static WINAPI DWORD tt_ReadBlobFromFile(HBLOB *phBlob, const char *pFileName)
     if (!pFileName) return NMERR_INVALID_PARAMETER_;
     std::string fname;
     if (!read_guest_astr(pFileName, &fname) || fname.empty()) return NMERR_INVALID_PARAMETER_;
-    char *upath = tt_win_to_unix(fname.c_str());
+    char *upath = tt_win_to_unix(tt::AU(fname.c_str()));
     if (!upath) return NMERR_FILE_NOT_FOUND_;
     int fd = open(upath, O_RDONLY | O_CLOEXEC);
     free(upath);
@@ -5156,7 +5156,7 @@ static WINAPI DWORD tt_WriteCrackedBlobToFile(HBLOB hBlob, const char *pFileName
             }
         }
     }
-    DWORD e = tt_save_file(fname.c_str(), text.data(), text.size());
+    DWORD e = tt_save_file(tt::AU(fname.c_str()), text.data(), text.size());
     return !e ? NMERR_SUCCESS_ : e == 112 /* ERROR_DISK_FULL */ ? NMERR_OUT_OF_MEMORY_ : NMERR_FILE_NOT_FOUND_;   /* (inferred) */
 }
 

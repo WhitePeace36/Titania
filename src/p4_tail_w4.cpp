@@ -3419,7 +3419,8 @@ static WINAPI int tt_ATMMakePFMA(LPCSTR lpAfmFile, LPCSTR lpPfmFile, LPCSTR lpPf
     std::string afm, pfm, pfb;
     if (!w4_read_astr(lpAfmFile, afm, 4096) || !w4_read_astr(lpPfmFile, pfm, 4096)) return ATM_BADPARM_;
     if (lpPfbFile && !w4_read_astr(lpPfbFile, pfb, 4096)) return ATM_BADPARM_;
-    return atm_make_pfm_impl(afm, pfm, pfb);
+    auto u8 = [](const std::string &s) { return tt_u16_to_utf8(tt_acp_to_u16(s)); };
+    return atm_make_pfm_impl(u8(afm), u8(pfm), u8(pfb));
 }
 
 static WINAPI int tt_ATMMakePFM(LPCSTR lpAfmFile, LPCSTR lpPfmFile, LPCSTR lpPfbFile, int nFlag)
@@ -6122,7 +6123,7 @@ static WINAPI HRESULT tt_HrGetLastOpenFileDirectory(int cchMax, LPSTR pszDir)
     HRESULT hr = tt_HrGetLastOpenFileDirectoryW(512, tmp);
     if (FAILED(hr)) return hr;
     std::u16string ws((const char16_t *)tmp);
-    return w4_copy_out_a(tt_u16_to_utf8(ws), pszDir, (size_t)cchMax) ? S_OK : E_INVALIDARG;
+    return w4_copy_out_a(tt_u16_to_acp(ws), pszDir, (size_t)cchMax) ? S_OK : E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_HrSaveAttachToFile(IMimeMessageTree_w4 *pMsg, HANDLE hAttach, LPWSTR *ppszFileName)

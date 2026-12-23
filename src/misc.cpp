@@ -100,7 +100,7 @@ static int mkdir_p_nofollow(const char *path, int *out_errno, bool *final_nondir
     for (size_t i = 0; i + 1 < comps.size(); i++) {
         int next;
         do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
-        if (next < 0 && errno == ENOENT) {
+        if (next < 0 && errno == ENOENT && strcasecmp(comps[i].c_str(), "nul")) {   /* (making "NUL" makes nothing: run17 sweep215 devname) */
             if (make(comps[i]) || errno == EEXIST) {
                 do { next = openat(cur, comps[i].c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); } while (next < 0 && errno == EINTR);
             }
@@ -575,17 +575,20 @@ static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, const void *sa)
     if (DWORD bad = own.check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
+    /* "C:\dir\NUL": the folders above it, never a folder NUL, and success, as CreateDirectory */
+    char dev[8];
+    bool device = tt_path_device(a, dev) != 0;
+    if (device) { char *end = a + strlen(a); while (end > a && end[-1] != '\\' && end[-1] != '/') end--; *end = 0; }
     char *u = tt_win_to_unix(a); free(a);
     if (!u || !*u) { free(u); tt_set_last_error(161); return 161; }
     int e = 0;
     bool final_file = false;
     int r = mkdir_p_nofollow(u, &e, &final_file, sa);
     free(u);
-    if (r == 0) return 0;
-    if (e == EEXIST) return 183;          /* ERROR_ALREADY_EXISTS */
-    if (final_file) return 80;            /* ERROR_FILE_EXISTS */
-    if (e == ENOSPC) return 112;          /* ERROR_DISK_FULL */
-    return 3;                             /* ERROR_PATH_NOT_FOUND */
+    DWORD err = r == 0 || (device && e == EEXIST) ? 0 : e == EEXIST ? ERROR_ALREADY_EXISTS
+              : final_file && !device ? 80 /* ERROR_FILE_EXISTS */ : e == ENOSPC ? 112 /* ERROR_DISK_FULL */ : ERROR_PATH_NOT_FOUND;
+    tt_set_last_error(err);
+    return (LONG)err;
 }
 static WINAPI int tt_SHCreateDirectory(HWND h, LPCWSTR p)
 {

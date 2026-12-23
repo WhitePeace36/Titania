@@ -91,7 +91,7 @@ static bool read_wstr(const WCHAR *s, std::u16string &out, size_t max_len = 4096
 }
 
 static std::string str_lower(const std::string &s) { return tt_ascii_lower_str(s); }
-static std::u16string ansi_to_u16(const std::string &s) { return tt_ascii_to_u16(s); }
+static std::u16string ansi_to_u16(const std::string &s) { return tt_acp_to_u16(s); }
 
 static bool read_file_bytes_w(const WCHAR *path, std::vector<uint8_t> &out)
 {

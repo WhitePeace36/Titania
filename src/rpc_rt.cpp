@@ -76,6 +76,7 @@ WCHAR *dup_w(const std::string &s)
     if (p) { if (n > 0) tt_utf8_to_utf16(s.c_str(), -1, p, n); else p[0] = 0; }
     return p;
 }
+std::string from_a(const char *a) { tt::AU u(a); return u ? std::string(u) : std::string(); }
 std::string from_w(const WCHAR *w) { if (!w) return std::string(); tt::U8 u(w); return u.c_str() ? std::string(u.c_str()) : std::string(); }
 std::string guid_text(const GUID &g)
 {
@@ -1266,7 +1267,7 @@ static LONG set_auth_info(void *h, const std::string &princ, ULONG level, ULONG 
 /* authentication: local transports always authenticate the caller (one user); the settings are stored and returned by InqAuthInfo */
 static WINAPI LONG tt_RpcBindingSetAuthInfoA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
-    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, nullptr);
+    return set_auth_info(h, from_a(p), lv, sv, id, az, nullptr);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az)
 {
@@ -1274,7 +1275,7 @@ static WINAPI LONG tt_RpcBindingSetAuthInfoW(void *h, const WCHAR *p, ULONG lv, 
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExA(void *h, const char *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
-    return set_auth_info(h, p ? std::string(p) : std::string(), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
+    return set_auth_info(h, from_a(p), lv, sv, id, az, (const RPC_SECURITY_QOS_ *)qos);
 }
 static WINAPI LONG tt_RpcBindingSetAuthInfoExW(void *h, const WCHAR *p, ULONG lv, ULONG sv, void *id, ULONG az, void *qos)
 {
@@ -1666,7 +1667,7 @@ static WINAPI LONG tt_RpcBindingInqAuthClientA(void *h, void **privs, char **pri
     if (princ && !tt_mem_writable(princ, sizeof(*princ))) return RPC_S_INVALID_ARG;
     WCHAR *w = nullptr;
     LONG st = tt_RpcBindingInqAuthClientW(h, privs, princ ? &w : nullptr, level, svc, authz);
-    if (!st && princ) { *princ = w ? dup_a(from_w(w)) : nullptr; tt_heap_free(w); }
+    if (!st && princ) { tt::A8 a(w); *princ = a ? dup_a(a.c_str()) : nullptr; tt_heap_free(w); }
     return st;
 }
 /* RpcExceptionFilter: as I_RpcExceptionFilter (src/rpcrt4.cpp) */

@@ -10,6 +10,7 @@
 #include <linux/fs.h>
 #include <unordered_map>
 #include <new>
+#include "util/dos_device.h"
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
@@ -325,17 +326,6 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
     if (has_del_st) tt_reparse_raw_del(del_st.st_dev, del_st.st_ino);
     return TRUE;
 }
-/* a device name ("C:\\dir\\nul", "CON", "lpt1"; tt_path_device) in a call that changes the namespace: it names the
- * device, not a host file of that name, so the call fails and leaves such a file alone (review 100 R3: DeleteFile,
- * MoveFile, CreateDirectory, ... deleted, renamed or made host files named nul or con). err: the error for the device. */
-static bool device_refused(const char *wpath, DWORD err)
-{
-    char dev[8];
-    int kind = tt_path_device(wpath, dev);
-    if (!kind) return false;
-    tt_set_last_error(kind == TT_PATH_DEVICE_NODIR ? ERROR_PATH_NOT_FOUND : err);
-    return true;
-}
 static bool has_trailing_sep(const char *p)
 {
     size_t n = p ? strlen(p) : 0;
@@ -377,7 +367,7 @@ static DWORD check_trailing_dir(const char *p, const char *u, bool allow_dir_lin
 }
 static BOOL u8_DeleteFile(LPCSTR p)
 {
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (DWORD e = tt_device_error(p, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
     if (has_trailing_sep(p)) {
         char *u = tt_win_to_unix(p);
         DWORD err = !u ? ERROR_PATH_NOT_FOUND : check_trailing_dir(p, u, true);
@@ -415,7 +405,7 @@ static BOOL u8_RemoveDirectory(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    if (device_refused(p, 267 /* ERROR_DIRECTORY: no directory */)) return FALSE;
+    if (DWORD e = tt_device_error(p, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
     char *u = nullptr;
     bool is_ads = false;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, &is_ads)) { tt_set_last_error(err); return FALSE; }
@@ -469,7 +459,11 @@ static BOOL u8_CreateDirectory(LPCSTR p, const void *sa, struct stat *made = nul
     if (refused && refused != 1314 /* ERROR_PRIVILEGE_NOT_HELD: only for a new one (sweep190, q1440.exists.CreateDirectoryW.*) */) { tt_set_last_error(refused); return FALSE; }
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (DWORD e = tt_device_error(p, TT_DEV_MKDIR)) {
+        if (e == TT_DEV_DONE) return TRUE;
+        tt_set_last_error(e);
+        return FALSE;
+    }
     /* NTFS names: '<', '>', '|', '"', control characters or bad stream syntax ERROR_INVALID_NAME; a named stream
      * ("dir:s") is no directory, STATUS_NOT_A_DIRECTORY (bug: Linux made a host directory "invalid>" or "test:lol") */
     char *u = nullptr;
@@ -604,7 +598,7 @@ static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { return tt_file_get_attrs_
 static BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
     if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
+    if (DWORD e = tt_device_error(p, TT_DEV_ATTRS)) { tt_set_last_error(e); return FALSE; }
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return FALSE; }
     if (!u) { tt_set_last_error(name_error(p, ERROR_FILE_NOT_FOUND)); return FALSE; }
@@ -662,10 +656,7 @@ static BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA 
         return TRUE;
     }
     if (is_raw_disk_device_path(p)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (int k = device_attrs(p)) {
-        if (k == TT_PATH_DEVICE) tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if (DWORD e = tt_device_error(p, TT_DEV_QUERY)) { tt_set_last_error(e); return FALSE; }
     if (local_device_prefix(p) && !strchr(p + 4, '\\') && !strchr(p + 4, '/')) {
         char dev[8];
         if (tt_path_device(p + 4, dev) == TT_PATH_DEVICE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -763,10 +754,12 @@ static std::string pfr_make_nt_path(const char *p)
 static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
 {
     if (!a) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
-    if (device_refused(a, ERROR_ACCESS_DENIED) || (b && device_refused(b, ERROR_ACCESS_DENIED))) return FALSE;
+    DWORD onto = b ? tt_device_error(b, TT_DEV_ONTO) : 0;   /* (after the source: a missing one is the first error; with DELAY_UNTIL_REBOOT before it) */
+    if (DWORD e = onto && (flags & 4) ? 0 : tt_device_error(a, TT_DEV_OPEN)) { tt_set_last_error(e); return FALSE; }
     if (flags & 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */) {
         if (flags & 2 /* MOVEFILE_COPY_ALLOWED */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!*a || (b && !*b)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        if (onto) { tt_set_last_error(onto); return FALSE; }
         std::string nt_src = pfr_make_nt_path(a);
         if (nt_src.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
         std::string nt_dst;
@@ -782,10 +775,9 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
         tt_set_last_error(0);
         return TRUE;
     }
-    if (!b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *ua = nullptr, *ub = nullptr;
     if (DWORD ea = tt_ads_resolve_unix(a, &ua, nullptr, nullptr)) { tt_set_last_error(ea); return FALSE; }
-    if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) {
+    if (DWORD eb = !b ? ERROR_PATH_NOT_FOUND : onto ? onto : tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) {
         struct stat sa;
         DWORD err = lstat(ua, &sa) ? tt_path_error(ua, errno) : eb;
         free(ua);
@@ -813,13 +805,13 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
      * CRT reports as EXDEV; review 221 L2: CopyFile's error for a directory) */
     struct stat sd;
     bool dir = st == (NTSTATUS)0xC00000D4 && ua && !stat(ua, &sd) && S_ISDIR(sd.st_mode);
-    bool src_there = st && ua && !lstat(ua, &sd);   /* the source opens first: else the new name failed */
+    DWORD src_err = st && lstat(ua, &sd) ? tt_path_error(ua, errno) : 0;   /* the source opens first: else the new name failed */
     free(ua); free(ub);
     if (st == (NTSTATUS)0xC00000D4 /* NOT_SAME_DEVICE */ && (flags & 2 /* MOVEFILE_COPY_ALLOWED */) && !dir)
         return u8_CopyFile(a, b, !(flags & 1)) && u8_DeleteFile(a);
     if (st) {
         DWORD base_err = tt_set_last_nt_error(st);
-        tt_set_last_error(src_there ? name_error(b, base_err) : name_error(a, base_err));
+        tt_set_last_error(src_err ? name_error(a, src_err) : name_error(b, base_err));
         return FALSE;
     }
     return TRUE;
@@ -831,12 +823,71 @@ static bool keep_sd(HANDLE from, HANDLE to)
     tt::Ref f = tt::handle(from, TT_OBJ_FILE), t = tt::handle(to, TT_OBJ_FILE);
     return f && t && !tt_sd_file_copy(f->u.file.fd, t->u.file.fd);
 }
+extern bool tt_same_entry(const char *a, const char *b);   /* share.cpp */
+/* p, or a link on the way from p to its file, is the entry b */
+static bool leads_to(std::string p, const char *b)
+{
+    char t[PATH_MAX];
+    for (int i = 0; i < 40 /* the kernel's limit */; i++) {
+        if (tt_same_entry(p.c_str(), b)) return true;
+        ssize_t n = readlink(p.c_str(), t, sizeof t);
+        if (n <= 0) return false;
+        p.replace(*t == '/' ? 0 : p.rfind('/') + 1, std::string::npos, t, (size_t)n);
+    }
+    return false;
+}
+/* ReplaceFile: the host path of the backup name, or why it can be none (run2 sweep113 link, run17 sweep215 devname, names, run18 sweep222 backup).
+ * ud, us: the replaced file and the replacement; a rename onto one of them, or onto what it leads to as a link, loses its contents. */
+static DWORD replace_backup(const char *backup, const char *ud, const char *us, char **ub)
+{
+    char dev[8];
+    int kind = tt_path_device(backup, dev);
+    if (kind == TT_PATH_DEVICE_NODIR || !*backup) return ERROR_PATH_NOT_FOUND;
+    const char *c = strrchr(backup, ':');   /* a stream, not a drive */
+    if (kind || (c && c > backup + 1 && !strpbrk(c, "\\/")) || tt_ads_resolve_unix(backup, ub, nullptr, nullptr) || !*ub || leads_to(us, *ub))
+        return 1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */;
+    return leads_to(ud, *ub) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT : 0;
+}
+/* the volume of the folder that has p */
+static dev_t folder_dev(const char *p)
+{
+    std::string d(p, strrchr(p, '/') ? (size_t)(strrchr(p, '/') - p) + 1 : 0);
+    struct stat st;
+    return stat(d.empty() ? "." : d.c_str(), &st) ? 0 : st.st_dev;
+}
+/* ReplaceFile: ud becomes ub (may be null), us becomes ud. 0, or the error, and then every file has its name back: an older backup waits under
+ * another name until the second step is done (bug, DATA LOSS: that step was refused, the older backup overwritten and ud gone). */
+static DWORD replace_moves(const char *ud, const char *us, const char *ub)
+{
+    if (!ub) return rename(us, ud) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT : 0;
+    std::string kept;
+    struct stat st;
+    if (!lstat(ub, &st)) {
+        if (S_ISDIR(st.st_mode)) return 1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */;
+        static unsigned seq;
+        const char *sl = strrchr(ub, '/');
+        char leaf[64];
+        do {
+            snprintf(leaf, sizeof leaf, "~tt-bak-%x-%x.tmp", (unsigned)getpid(), __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED));
+            kept.assign(ub, sl ? (size_t)(sl - ub) + 1 : 0) += leaf;
+        } while (!lstat(kept.c_str(), &st));
+        /* a second link, so that the backup name is never missing; no links (exFAT): the file itself.
+         * shortcut: on a full disk neither may work, then only the replaced file comes back; RENAME_EXCHANGE needs no room */
+        if (link(ub, kept.c_str()) && rename(ub, kept.c_str())) kept.clear();
+    }
+    DWORD e = rename(ud, ub) ? 1175 : 0;
+    if (!e && rename(us, ud)) e = rename(ub, ud) ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT;
+    if (kept.empty()) return e;
+    if (e == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 || (e && rename(kept.c_str(), ub))) tt_log("ReplaceFile: %s left as %s\n", ub, kept.c_str());
+    else unlink(kept.c_str());   /* (after the rename back too: onto a link of the same file it does nothing) */
+    return e;
+}
 /* ReplaceFile: the replaced file (which must exist) optionally moves to the backup name, then
  * the replacement takes its place. Both steps are renames, so the replace itself is atomic.
  * The replaced file's descriptor stays (bug: a protected document that a program saved this way was open to everybody).
  * As Windows, both files stay open across the renames: the replaced one sharing everything, the
  * replacement exclusively, so any other open of the replacement (or the same file named twice)
- * fails with ERROR_SHARING_VIOLATION. */
+ * fails with ERROR_SHARING_VIOLATION. The backup name is looked at only then. */
 static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
 {
     (void)x; (void)y;
@@ -844,22 +895,28 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
     if (DWORD e = tt_ads_resolve_unix(replaced, &ud, nullptr, nullptr)) { tt_set_last_error(e); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }
-    if (backup) {
-        if (DWORD e = tt_ads_resolve_unix(backup, &ub, nullptr, nullptr)) { free(ud); free(us); tt_set_last_error(e); return FALSE; }
-    }
     BOOL ok = FALSE;
+    DWORD e;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;
     struct stat dst_st{};
-    if (!ud || !us || lstat(ud, &dst_st) != 0 || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (ud && lstat(ud, &dst_st) != 0) tt_set_last_error(tt_path_error(ud, errno));
+    else if (!ud || !us || access(us, F_OK) != 0) tt_set_last_error(ERROR_FILE_NOT_FOUND);
     else if (S_ISDIR(dst_st.st_mode) || !(dst_st.st_mode & S_IWUSR)) tt_set_last_error(ERROR_ACCESS_DENIED);
     else if ((hd = create_file(replaced, GENERIC_READ | 0x110000u /* DELETE | SYNCHRONIZE */, 7, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
     else if ((hs = create_file(replacement, GENERIC_READ | GENERIC_WRITE | 0x150000u /* DELETE | WRITE_DAC | SYNCHRONIZE */, 0, OPEN_EXISTING, 0)) == INVALID_HANDLE_VALUE) {}
+    else if (backup && (e = replace_backup(backup, ud, us, &ub)) != 0) tt_set_last_error(e);
+    /* from another volume the second step cannot succeed: before the first one takes the older backup (bug: 1177) */
+    else if (ub && folder_dev(us) != folder_dev(ud)) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
+    /* directly before the moves: a call refused above leaves the replacement's descriptor alone */
     else if (!keep_sd(hd, hs) && !(flags & 6 /* REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS */)) tt_set_last_error(1175 /* ERROR_UNABLE_TO_REMOVE_REPLACED */);
-    else if (ub && rename(ud, ub) != 0) tt_set_last_error(ERROR_UNABLE_TO_MOVE_REPLACEMENT);
-    else if (rename(us, ud) != 0) { if (ub) { tt_ci_cache_invalidate_dir(ud); tt_ci_cache_invalidate_dir(ub); } tt_set_last_error(ub ? ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 : ERROR_UNABLE_TO_MOVE_REPLACEMENT); }
-    else { tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub); ok = TRUE; }
+    else {
+        if ((e = replace_moves(ud, us, ub)) != 0) tt_set_last_error(e);
+        else ok = TRUE;
+        tt_ci_cache_invalidate_dir(us); tt_ci_cache_invalidate_dir(ud); if (ub) tt_ci_cache_invalidate_dir(ub);
+    }
     if (hs != INVALID_HANDLE_VALUE) tt_handle_close(hs);
     if (hd != INVALID_HANDLE_VALUE) tt_handle_close(hd);
+    if (ok) tt_set_last_error(backup ? 203 /* ERROR_ENVVAR_NOT_FOUND, as recorded */ : 0);
     free(ud); free(us); free(ub);
     return ok;
 }

@@ -9478,3 +9478,25 @@ src/seh.cpp                    ^test_main_stack_1440\b
 src/seh32.cpp                  ^test_main_stack_1440\b
 tests/test_main_stack_1440.c   ^test_main_stack_1440\b
 tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b
+# test_ansi_paths_1440: names outside ASCII in the A functions
+src/kernel32_ext.cpp           ^test_ansi_paths_1440\b
+src/lzexpand.cpp               ^test_ansi_paths_1440\b
+src/ntdll_ldr.cpp              ^test_ansi_paths_1440\b
+src/file_path.cpp              ^test_ansi_paths_1440\b
+src/misc.cpp                   ^test_ansi_paths_1440\b
+src/pdh.cpp                    ^test_ansi_paths_1440\b
+src/p3_zero_empty.cpp          ^test_ansi_paths_1440\b
+src/gdiplus_draw.cpp           ^test_ansi_paths_1440\b
+src/avicap32.cpp               ^test_ansi_paths_1440\b
+src/cfgmgr32_ext.cpp           ^test_ansi_paths_1440\b
+src/jsproxy.cpp                ^test_ansi_paths_1440\b
+src/p3_nobuiltin_c.cpp         ^test_ansi_paths_1440\b
+src/p3_nobuiltin_a.cpp         ^test_ansi_paths_1440\b
+src/rpc_rt.cpp                 ^test_ansi_paths_1440\b
+src/rpcrt4_ext.cpp             ^test_ansi_paths_1440\b
+src/p4_tail_w4.cpp             ^test_ansi_paths_1440\b
+src/util/acp_cut.h             ^test_ansi_paths_1440\b
+src/share.cpp                  ^test_ansi_paths_1440\b
+src/util/dos_device.h          ^(test_ansi_paths_1440|ntdll|crtext)\b
+src/msvcrt_file.cpp            ^(test_ansi_paths_1440|ntdll|crtext)\b
+tests/test_ansi_paths_1440.c   ^test_ansi_paths_1440\b
