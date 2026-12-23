@@ -690,7 +690,7 @@ static int free_kb(void) { MEMORYSTATUSEX m = { sizeof m }; GlobalMemoryStatusEx
 static void test_every_frame(void)
 {
     enum { COUNT = 8192 };
-    HANDLE h = slab_heap(48);
+    HANDLE h = GetProcessHeap();   /* (the only heap: what is kept grows with their number) */
     SIZE_T before = committed_kb();
     int room = free_kb();
     frames(h, 0, 512, 4);
@@ -717,6 +717,37 @@ static void test_every_frame(void)
     CHECK(ten <= 2624 + 3072 && kept <= 2624 + 3072, "%d KB of memory are kept when all blocks of ten sizes are freed, and later %d", ten, kept);
     CHECK(room <= 6144, "%d KB of address space are kept", room);
     CHECK(g_most <= 1 << 20, "one call gave %d KB back to the system", (int)(g_most >> 10));
+    CHECK(HeapValidate(h, 0, NULL), "the heap");
+}
+/* the slabs that empty are kept for each heap (up to four), and go when they are in the way or their heap does */
+static void test_reserve(void)
+{
+    enum { COUNT = 8192, HEAPS = 4, EACH = 24 * 31 };   /* 31 blocks of 2000 bytes fill a slab */
+    static BYTE *slab[HEAPS][EACH];
+    HANDLE of[HEAPS];
+    int gone = 0;
+    SIZE_T before = committed_kb();
+    for (int i = 0; i < HEAPS; i++) of[i] = slab_heap(48);
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < HEAPS; k++) for (int i = 0; i < EACH; i++) slab[k][i] = HeapAlloc(of[k], 0, 2000);
+        for (int k = 0; k < HEAPS; k++) for (int i = 0; i < EACH; i++) CHECK(HeapFree(of[k], 0, slab[k][i * 5003 % EACH]), "HeapFree");
+    }
+    for (int k = 0; k < HEAPS; k++) for (int i = 0; i < EACH; i++) {
+        MEMORY_BASIC_INFORMATION m;
+        slab[k][i] = (BYTE *)((ULONG_PTR)slab[k][i] & ~(ULONG_PTR)0xFFFF);
+        for (int j = 0; j < i; j++) if (slab[k][j] == slab[k][i]) goto seen;
+        gone += VirtualQuery(slab[k][i], &m, sizeof m) && m.State == MEM_FREE;
+        seen:;
+    }
+    CHECK(!gone, "%d of the slabs that four heaps use every frame go back to the system", gone);
+    for (int i = 0; i < HEAPS; i++) CHECK(HeapDestroy(of[i]), "HeapDestroy");
+    int left = (int)(committed_kb() - before);
+    CHECK(left <= 2048 + 1024, "%d KB are kept when the four heaps are gone", left);
+    HeapCompact(GetProcessHeap(), 0);
+
+    HANDLE h = slab_heap(48);
+    before = committed_kb();
+    frames(h, 0, COUNT, 3);
     HeapCompact(h, 0);
     int after = (int)(committed_kb() - before);
     CHECK(after <= 3072, "%d KB kept after HeapCompact", after);
@@ -802,6 +833,11 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "free")) {
         test_large_frees();
         printf(g_fail ? "TEST_HEAP_THREADS_1440 FREE FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 FREE OK\n", g_fail);
+        return g_fail != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "reserve")) {
+        test_reserve();
+        printf(g_fail ? "TEST_HEAP_THREADS_1440 RESERVE FAILED (%d)\n" : "TEST_HEAP_THREADS_1440 RESERVE OK\n", g_fail);
         return g_fail != 0;
     }
     if (argc > 1 && !strcmp(argv[1], "frames")) {
