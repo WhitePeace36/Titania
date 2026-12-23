@@ -2287,6 +2287,8 @@ constexpr INT FLG_ADDREG_BINVALUETYPE = 1, FLG_ADDREG_NOCLOBBER = 2, FLG_ADDREG_
               FLG_ADDREG_KEYONLY = 0x10, FLG_ADDREG_OVERWRITEONLY = 0x20, FLG_ADDREG_TYPE_MULTI_SZ = 0x10000,
               FLG_ADDREG_TYPE_EXPAND_SZ = 0x20000, FLG_ADDREG_TYPE_DWORD = 0x10001, FLG_ADDREG_TYPE_NONE = 0x20001,
               FLG_ADDREG_TYPE_MASK = (INT)0xFFFF0001, FLG_DELREG_KEYONLY_COMMON = 0x2000;
+/* the half of the registry the flags of an AddReg, DelReg or BitReg line name (FLG_*_32BITKEY, FLG_*_64BITKEY); 0: the program's */
+DWORD flg_view(INT flags) { return flags & 0x4000 ? 0x200 /* KEY_WOW64_32KEY */ : flags & 0x1000 ? 0x100 /* KEY_WOW64_64KEY */ : 0; }
 /* one AddReg/DelReg line: root, subkey, value name, flags, data */
 BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
 {
@@ -2306,14 +2308,14 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     if (tt_SetupGetStringFieldW(c, 3, b, MAX_STRING_LEN, nullptr)) { value = wz(b); have_value = true; }
     INT flags = 0;
     if (!tt_SetupGetIntField(c, 4, &flags)) flags = 0;
-    const DWORD KEY_ALL = 0xF003F;
+    const DWORD KEY_ALL = 0xF003F | flg_view(flags);
     if (del) {
         /* no subkey: the key would be the root itself (HKCU, HKLM, or the caller's HKR key). Windows'
          * setupapi deletes the opened key (NtDeleteKey), which fails on a predefined root; Titania
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub, flg_view(flags)); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
         adv<delv_t>("RegDeleteValueW")(k, wc(value));
