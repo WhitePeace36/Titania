@@ -1209,6 +1209,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
         for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
         if (!t) {
             w->arming++;
+            tt_nosuspend_enter();   /* (bug: a thread terminated in here left waiter_spawning raised, and every later wait hung) */
             for (;;) {
                 for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
                 if (t) break;
@@ -1234,6 +1235,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 if (!th) {
                     pthread_cond_broadcast(&wq_spawn_cv);
                     if (--w->arming == 0 && w->dead) pthread_cond_broadcast(&wq_spawn_cv);
+                    tt_nosuspend_leave();
                     was = w->wt != nullptr;
                     waiter_remove_locked(w);
                     pthread_mutex_unlock(&wq_lock);
@@ -1248,6 +1250,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 break;
             }
             if (--w->arming == 0 && w->dead) pthread_cond_broadcast(&wq_spawn_cv);
+            tt_nosuspend_leave();
             if (w->dead) {
                 was = w->wt != nullptr;
                 waiter_remove_locked(w);

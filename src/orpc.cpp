@@ -394,6 +394,21 @@ void apt_free(Apt *a)
     pthread_cond_destroy(&a->cond);
     delete a;
 }
+/* keeps a alive while a job is queued and posted; the thread cannot be stopped in between (bug: the apartment's end waited
+ * for good for one that was terminated there) */
+void apt_enter(Apt *a)
+{
+    tt_nosuspend_enter();
+    __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);
+}
+void apt_leave(Apt *a)
+{
+    {
+        tt::ScopedLock l(a->lock);
+        if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
+    }
+    tt_nosuspend_leave();
+}
 /* runs fn on apartment apt's thread without waiting for it (now when that is us or the MTA); false: the
  * apartment is gone */
 bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nullptr)
@@ -403,7 +418,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     {
         tt::ScopedLock l(apts_lock);
         for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
-        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);
+        if (a) apt_enter(a);
     }
     if (!a) return false;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
@@ -416,9 +431,7 @@ bool run_async(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     pthread_mutex_unlock(&a->lock);
     if (!dead) { uint64_t one = 1; (void)!write(a->efd, &one, sizeof one); post(a->hwnd, WM_ORPC, seq, 0); }
     else j->unref();
-    pthread_mutex_lock(&a->lock);
-    if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
-    pthread_mutex_unlock(&a->lock);
+    apt_leave(a);
     return !dead;
 }
 /* runs fn on apartment apt's thread (now when that is us or the MTA), waiting for it */
@@ -429,7 +442,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
     {
         tt::ScopedLock l(apts_lock);
         for (Apt *x : apts) if (x->id == apt && !x->dead) a = x;
-        if (a) __atomic_add_fetch(&a->users, 1, __ATOMIC_ACQ_REL);   /* keeps a alive during enqueue + post only */
+        if (a) apt_enter(a);
     }
     if (!a) return RPC_E_DISCONNECTED_;
     post_t post = __atomic_load_n(&post_message, __ATOMIC_ACQUIRE);
@@ -445,9 +458,7 @@ HRESULT run_in(long apt, void (*f)(void *), void *arg, void (*fail)(void *) = nu
         uint64_t one = 1; (void)!write(a->efd, &one, sizeof one);
         post(a->hwnd, WM_ORPC, seq, 0);
     }
-    pthread_mutex_lock(&a->lock);
-    if (!__atomic_sub_fetch(&a->users, 1, __ATOMIC_ACQ_REL) && a->dead) pthread_cond_broadcast(&a->cond);
-    pthread_mutex_unlock(&a->lock);
+    apt_leave(a);
     if (dead) { delete j; return RPC_E_DISCONNECTED_; }
     uint32_t st;
     while ((st = __atomic_load_n(&j->state, __ATOMIC_ACQUIRE)) == 0)

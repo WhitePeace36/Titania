@@ -490,6 +490,7 @@ void sync_nodes(bool force = false)
             if (last && sync_now_ms() - last < SYNC_TTL_MS) return;
         }
         sync_in_progress = true;
+        tt_nosuspend_enter();   /* (bug: a thread terminated in the scan left every later device query waiting for it) */
     }
     /* Collect hardware/sysfs/HID/display snapshots off sync_lock so I/O never blocks lock waiters. */
     int n = tt_hid_refresh();
@@ -671,6 +672,7 @@ void sync_nodes(bool force = false)
         __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
         sync_in_progress = false;
         pthread_cond_broadcast(&sync_cv);
+        tt_nosuspend_leave();
     }
 }
 static DWORD next_devinst_handle = 2;

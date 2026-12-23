@@ -26,6 +26,7 @@
 #include <pthread.h>
 #include <string>
 #include "util/random.h"
+#include "util/io_threads.h"
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -479,7 +480,7 @@ struct StubMgr {
     bool has_ec = false;
     bool disconnected = false;
     LONG cpp_refs = 1;
-    std::vector<pthread_t> pinners;
+    tt_io_threads pinners;            /* threads in a call of the identity: it is not released meanwhile */
     std::vector<StubIface> ifaces;    /* cached QI'd pointers owned by the stub until disconnected */
     std::vector<GUID> ps_created_iids; /* IIDs for which custom IPSFactoryBuffer::CreateStub was already called */
     void addref_cpp() { __atomic_add_fetch(&cpp_refs, 1, __ATOMIC_ACQ_REL); }
@@ -686,24 +687,17 @@ static bool stub_add_strong(StubMgr *sm)
     return true;
 }
 
-static bool stub_has_other_pinner_locked(const StubMgr *sm)
+/* (wait with tt_cond_wait_look: a thread that TerminateThread ended in its call never unpins) */
+static bool stub_has_other_pinner_locked(StubMgr *sm)
 {
-    pthread_t self = pthread_self();
-    for (pthread_t t : sm->pinners) {
-        if (!pthread_equal(t, self)) return true;
-    }
+    sm->pinners.drop_ended([](pid_t) {});
+    pid_t self = tt_current()->tid;
+    for (pid_t t : sm->pinners.tids) if (t != self) return true;
     return false;
 }
 static void stub_unpin_locked(StubMgr *sm)
 {
-    pthread_t self = pthread_self();
-    for (size_t i = 0; i < sm->pinners.size(); i++) {
-        if (pthread_equal(sm->pinners[i], self)) {
-            sm->pinners[i] = sm->pinners.back();
-            sm->pinners.pop_back();
-            break;
-        }
-    }
+    sm->pinners.leave(tt_current()->tid);
     pthread_cond_broadcast(&table_cv);
 }
 
@@ -727,7 +721,7 @@ static void stub_release_strong(StubMgr *sm, bool last_release_closes)
                                (sm->weak_refs == 0 || (last_release_closes && !sm->has_ec));
                 if (!destroy) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    pthread_cond_wait(&table_cv, &table_lock);
+                    tt_cond_wait_look(&table_cv, &table_lock);
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -752,7 +746,7 @@ static void stub_release_weak(StubMgr *sm)
             for (;;) {
                 if (sm->disconnected || sm->ext_strong_refs != 0 || sm->weak_refs != 0) break;
                 if (stub_has_other_pinner_locked(sm)) {
-                    pthread_cond_wait(&table_cv, &table_lock);
+                    tt_cond_wait_look(&table_cv, &table_lock);
                     continue;
                 }
                 td = stub_detach_locked(sm);
@@ -775,7 +769,7 @@ static tt::IUnknown *stub_acquire_identity(StubMgr *sm)
         if (sm->disconnected || !sm->identity) return nullptr;
         id = sm->identity;
         vtbl = sm->orig_vtbl;
-        sm->pinners.push_back(pthread_self());
+        sm->pinners.enter();
     }
     tt::IUnknown *ret = nullptr;
     if (valid_vtbl_match(id, vtbl)) {
@@ -805,7 +799,7 @@ static HRESULT stub_ensure_iface(StubMgr *sm, const GUID &iid, tt::IUnknown **ou
         else {
             for (const auto &it : sm->ifaces) if (it.iid == iid) { cached = it.ptr; break; }
         }
-        sm->pinners.push_back(pthread_self());
+        sm->pinners.enter();
     }
     if (cached) {
         HRESULT hr = RPC_E_DISCONNECTED_M;
@@ -1205,7 +1199,7 @@ public:
                 sm = stub_find_by_oid_locked(std_ref.oid);
                 if (sm) {
                     sm->addref_cpp();
-                    sm->pinners.push_back(pthread_self());
+                    sm->pinners.enter();
                     pinned = true;
                 }
             } else {
@@ -1924,16 +1918,11 @@ void disconnect(tt::IUnknown *identity)
     StubTeardown td;
     {
         tt::ScopedLock l(table_lock);
-        pthread_t self = pthread_self();
         for (;;) {
             StubMgr *sm = stub_find_by_id_locked(identity);
             if (!sm) break;
-            bool other_pinned = false;
-            for (pthread_t t : sm->pinners) {
-                if (!pthread_equal(t, self)) { other_pinned = true; break; }
-            }
-            if (other_pinned) {
-                pthread_cond_wait(&table_cv, &table_lock);
+            if (stub_has_other_pinner_locked(sm)) {
+                tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
             }
             uint64_t oid = sm->oid;
@@ -1988,7 +1977,7 @@ void tt_marshal_revoke_apartment(long apt)
             if (stub_has_other_pinner_locked(target)) {
                 target->addref_cpp();
                 waited_refs.push_back(target);
-                pthread_cond_wait(&table_cv, &table_lock);
+                tt_cond_wait_look(&table_cv, &table_lock);
                 continue;
             }
             int rem = target->ext_strong_refs;
