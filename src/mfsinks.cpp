@@ -3990,6 +3990,7 @@ HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaTyp
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     if (!bs) return E_POINTER;
+    if (!video && !audio) return E_INVALIDARG;   /* Win11: like the NULL stream, *out stays as it was */
     *out = nullptr;
     if (video && !archive_type_supported(kind, MFMediaType_Video, video)) return MF_E_INVALIDMEDIATYPE;
     if (audio && !archive_type_supported(kind, MFMediaType_Audio, audio)) return MF_E_INVALIDMEDIATYPE;
@@ -4004,6 +4005,7 @@ HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMedia
 {
     if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out) return E_POINTER;
+    if (!bs && kind == ARCHIVE_MP3) { tt_raise_av(); return E_INVALIDARG; }   /* Win11: the stream is used unchecked */
     *out = nullptr;
     if (!bs) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
     if (audio_required && !audio) return kind == ARCHIVE_WAVE ? E_POINTER : E_INVALIDARG;
