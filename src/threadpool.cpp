@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "nt_due.h"
 #include "nt_io.h"
+#include "util/io_threads.h"
 #include "util/pe_view.h"
 #include "util/random.h"
 #include "util/rwlock.h"
@@ -30,7 +31,6 @@ void *tt_ntdll_tpp_waiter_thread(void);   /* loader.cpp: ntdll!TppWaiterpThread 
 namespace {
 
 template <class F> F k32(const char *name) { return (F)tt_builtin_lookup("kernel32", name); }
-typedef HANDLE (WINAPI *CreateThread_fn)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
 typedef HANDLE (WINAPI *CreateEventW_fn)(void *, BOOL, BOOL, const WCHAR *);
 typedef BOOL (WINAPI *Handle_fn)(HANDLE);
 typedef BOOL (WINAPI *ReleaseSemaphore_fn)(HANDLE, LONG, LONG *);
@@ -531,16 +531,17 @@ DWORD WINAPI worker_main(void *arg)
 void start_workers(tp_pool *p, int n)
 {
     keep_last_error kle;
-    static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
-    static Handle_fn ch = k32<Handle_fn>("CloseHandle");
     pthread_mutex_lock(&p->lock);
     SIZE_T stack = p->stack_reserve > p->stack_commit ? p->stack_reserve : p->stack_commit;
     pthread_mutex_unlock(&p->lock);
     typedef DWORD (WINAPI *start_fn)(void *);
     start_fn entry = (start_fn)tt_ntdll_tpp_worker_thread();
     for (int i = 0; i < n; i++) {
-        HANDLE h = ct(nullptr, stack, entry ? entry : worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr);
-        if (h) ch(h);
+        /* (not CreateThread, which calls ntdll!NtCreateThreadEx and with it a program's hook: a completion in a no-suspend
+         * region comes here. On Windows the kernel starts these threads, no hook sees them) */
+        DWORD err;
+        HANDLE h = tt_thread_create_internal(stack, entry ? entry : worker_main, p, stack ? 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */ : 0, nullptr, &err);
+        if (h) tt_handle_close(h);
         else {
             int left = n - i;
             pthread_mutex_lock(&p->lock);
@@ -996,7 +997,7 @@ int64_t due_from_filetime(const int64_t *ft, int64_t *abs_ft = nullptr)
  * object: closing the handle does not end the wait), which only the waiter closes, after its wait returned. */
 struct waiter;
 struct wait_state { item_owner owner; HANDLE handle = nullptr; int64_t deadline = INT64_MAX;   /* wq_lock */
-                    uint64_t id = 0; waiter *wt = nullptr; int arming = 0; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
+                    uint64_t id = 0; waiter *wt = nullptr; tt_io_threads arming; bool dead = false; uint8_t kind = 0;   /* kind: give_back */
                     bool repeat = false; DWORD repeat_ms = 0xFFFFFFFF;   /* registered waits: re-armed by the waiter */
                     bool in_waiter = false; };   /* WT_EXECUTEINWAITTHREAD: the waiter runs it, its waits' callbacks one by one */
 /* what a satisfied wait took from its object, to give back when nobody gets the callback */
@@ -1191,7 +1192,6 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
 {
     keep_last_error kle;
     static CreateEventW_fn ce = k32<CreateEventW_fn>("CreateEventW");
-    static CreateThread_fn ct = k32<CreateThread_fn>("CreateThread");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle"), se = k32<Handle_fn>("SetEvent");
     pthread_mutex_lock(&wq_lock);
     bool was = w->wt != nullptr;
@@ -1208,8 +1208,7 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
     } else {
         for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
         if (!t) {
-            w->arming++;
-            tt_nosuspend_enter();   /* (bug: a thread terminated in here left waiter_spawning raised, and every later wait hung) */
+            w->arming.enter();
             for (;;) {
                 for (waiter *x : *waiters) if (x->n < WAITER_MAX) { t = x; break; }
                 if (t) break;
@@ -1218,6 +1217,8 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                     if (w->dead) break;
                     continue;
                 }
+                /* not stopped while others wait for it (bug: a thread terminated here made every later wait hang) */
+                tt_nosuspend_enter();
                 waiter_spawning = true;
                 pthread_mutex_unlock(&wq_lock);
                 waiter *nt = new (std::nothrow) waiter();
@@ -1227,15 +1228,16 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                     nt->wake = wake;
                     typedef DWORD (WINAPI *start_fn)(void *);
                     start_fn entry = (start_fn)tt_ntdll_tpp_waiter_thread();
-                    th = ct(nullptr, 0, entry ? entry : waiter_main, nt, 0, nullptr);
+                    DWORD err;
+                    th = tt_thread_create_internal(0, entry ? entry : waiter_main, nt, 0, nullptr, &err);   /* (as start_workers) */
                 }
-                if (th) ch(th);
+                if (th) tt_handle_close(th);
                 pthread_mutex_lock(&wq_lock);
                 waiter_spawning = false;
+                tt_nosuspend_leave();
                 if (!th) {
                     pthread_cond_broadcast(&wq_spawn_cv);
-                    if (--w->arming == 0 && w->dead) pthread_cond_broadcast(&wq_spawn_cv);
-                    tt_nosuspend_leave();
+                    w->arming.leave(tt_current()->tid);
                     was = w->wt != nullptr;
                     waiter_remove_locked(w);
                     pthread_mutex_unlock(&wq_lock);
@@ -1249,8 +1251,8 @@ bool wait_set(wait_state *w, bool arm, HANDLE h = nullptr, int64_t deadline = IN
                 t = nt;
                 break;
             }
-            if (--w->arming == 0 && w->dead) pthread_cond_broadcast(&wq_spawn_cv);
-            tt_nosuspend_leave();
+            w->arming.leave(tt_current()->tid);
+            if (w->dead) pthread_cond_broadcast(&wq_spawn_cv);
             if (w->dead) {
                 was = w->wt != nullptr;
                 waiter_remove_locked(w);
@@ -1274,7 +1276,7 @@ void wait_shutdown(wait_state *w)
     keep_last_error kle;
     pthread_mutex_lock(&wq_lock);
     w->dead = true;
-    while (w->arming > 0) pthread_cond_wait(&wq_spawn_cv, &wq_lock);
+    w->arming.wait_out(&wq_spawn_cv, &wq_lock);
     waiter_remove_locked(w);
     pthread_mutex_unlock(&wq_lock);
 }

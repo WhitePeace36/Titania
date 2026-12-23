@@ -1432,8 +1432,8 @@ void start_monitor()
         ifc_cache_invalidate();      /* not a snapshot from before the bind */
         ms->list = interfaces();     /* after bind: no change is lost between the two */
     }
-    typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-    HANDLE th = bound ? ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, monitor, ms, 0, nullptr) : NULL;
+    DWORD err;   /* (not CreateThread: it calls a program's hook on ntdll!NtCreateThreadEx, which must not run in here) */
+    HANDLE th = bound ? tt_thread_create_internal(64 << 10, monitor, ms, 0, nullptr, &err) : NULL;
     if (th) {
         tt_handle_close(th);
         tt::ScopedLock l(note_lock);

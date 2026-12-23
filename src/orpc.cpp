@@ -777,7 +777,8 @@ bool ensure_server(void)
     }
     listen_fd = fd;
     wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    HANDLE t = fn<ct_t>("kernel32", "CreateThread")(nullptr, 256 << 10, listener_thread, nullptr, 0, nullptr);
+    DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+    HANDLE t = tt_thread_create_internal(256 << 10, listener_thread, nullptr, 0, nullptr, &err);
     if (!t) {
         if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
         close(fd);
@@ -785,7 +786,7 @@ bool ensure_server(void)
         unlink(path.c_str());
         return false;
     }
-    fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle")(t);
+    tt_handle_close(t);
     __atomic_store_n(&server_started, true, __ATOMIC_RELEASE);
     return true;
 }

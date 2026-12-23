@@ -548,7 +548,8 @@ MMRESULT synth_acquire()
         g.quit = false; g.ready = false; g.idle = false;
         HANDLE ev = api<HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *)>("kernel32", "CreateEventW")(nullptr, FALSE, FALSE, nullptr);
         { tt::ScopedLock gl(g.lock); g.event = ev; }
-        g.thread = ev ? api<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("kernel32", "CreateThread")(nullptr, 0, render_thread, nullptr, 0, nullptr) : nullptr;
+        DWORD err;   /* (not CreateThread: under g.life no hook of the program on ntdll!NtCreateThreadEx may run) */
+        g.thread = ev ? tt_thread_create_internal(0, render_thread, nullptr, 0, nullptr, &err) : nullptr;
         if (!g.thread) { g.init_hr = E_OUTOFMEMORY; g.ready = true; }
     }
     while (!g.ready) pthread_cond_wait(&g.cv, &g.life);

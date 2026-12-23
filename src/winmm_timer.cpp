@@ -192,6 +192,7 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
     UINT req_period = down ? 0 : period;
     period_ref(req_period, true);   /* before publishing t.id so a concurrent kill/expiry cannot release before acquire */
     UINT id = 0;
+    HANDLE started = nullptr;
     {
         if (down) { if (pthread_mutex_trylock(&lock) != 0) { period_ref(req_period, false); return 0; } } else pthread_mutex_lock(&lock);   /* a frozen thread may hold it */
         UINT i = 0;
@@ -204,12 +205,12 @@ static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWOR
         t.period = req_period;
         t.due_ns = mono_ns() + (int64_t)delay * 1000000LL;
         if (!thread) {
-            thread = k32<HANDLE (WINAPI *)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *)>("CreateThread")(
-                nullptr, 0, timer_thread, nullptr, 0, &thread_id);
+            DWORD err;   /* (not CreateThread: no hook of the program on ntdll!NtCreateThreadEx may run under the lock) */
+            thread = started = tt_thread_create_internal(0, timer_thread, nullptr, 0, &thread_id, &err);
             if (!thread) { t.id = 0; t.period = 0; pthread_mutex_unlock(&lock); period_ref(req_period, false); return 0; }
-            k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(thread, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
         }
         pthread_mutex_unlock(&lock);
+        if (started) k32<BOOL (WINAPI *)(HANDLE, int)>("SetThreadPriority")(started, 15 /* THREAD_PRIORITY_TIME_CRITICAL */);
     }
     pthread_cond_signal(&wake);
     return id;

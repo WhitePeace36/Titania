@@ -10,6 +10,8 @@
  * From begin to end the thread cannot be stopped: SuspendThread and TerminateThread take effect after end, as on Windows,
  * where the kernel does this part (bug: a stopped thread held up every other cancel, a terminated one for good). So nothing
  * in between may call the program or wait for it, and its memory is touched with tt_poke & co. only (a fault is fatal there).
+ * The program is also called by what goes through a hookable ntdll function: kernel32's CreateThread (tt_thread_create_internal
+ * instead), CloseHandle (tt_handle_close) and file functions. An exception caught in its hook leaves the region's count wrong.
  * An operation that runs the program's code needs util/io_threads.h instead.
  */
 #ifndef TT_COMPLETING_H
