@@ -605,7 +605,8 @@ bool tt_registry_environment(bool path_only)
         for (auto &i : values) {
             if ((i.type != 1 /* REG_SZ */ && i.type != 2 /* REG_EXPAND_SZ */) || i.name.empty()) continue;
             if (i.data.size() > 65534) continue;   /* longer than an environment variable can be */
-            i.data.resize(i.data.size() / 2 * 2 + 2);   /* a terminator */
+            i.data.resize(i.data.size() / 2 * 2);
+            i.data.resize(i.data.size() + 2);   /* a terminator, also after an odd number of bytes */
             char *n8 = tt_w2u((const WCHAR *)i.name.c_str(), -1), *v8 = tt_w2u((const WCHAR *)i.data.data(), -1);
             if (!strchr(n8, '=')) {
                 if (i.type == 1) {
