@@ -43,6 +43,7 @@ static constexpr HRESULT BG_E_INSUFFICIENT_HTTP_SUPPORT_      = (HRESULT)0x80200
 static constexpr HRESULT BG_E_INSUFFICIENT_RANGE_SUPPORT_     = (HRESULT)0x80200013;
 static constexpr HRESULT BG_S_PARTIAL_COMPLETE_               = 0x00200017;
 static constexpr HRESULT BG_E_INVALID_SERVER_RESPONSE_        = (HRESULT)0x8020001B;
+static constexpr HRESULT BG_E_STRING_TOO_LONG_                = (HRESULT)0x80200021;
 static constexpr HRESULT BG_E_INVALID_RANGE_                  = (HRESULT)0x8020002B;
 static constexpr HRESULT BG_E_OVERLAPPING_RANGES_             = (HRESULT)0x8020002C;
 static constexpr HRESULT BG_E_TOO_MANY_RANGES_IN_FILE_        = (HRESULT)0x80200052;
@@ -1023,6 +1024,8 @@ public:
         std::u16string p, a;
         if (prog && !probe_u16(prog, p)) return E_INVALIDARG;
         if (params && !probe_u16(params, a)) return E_INVALIDARG;
+        if (!prog && params) return E_INVALIDARG;
+        if (p.size() > 260 /* MAX_PATH */ || a.size() > 4000) return BG_E_STRING_TOO_LONG_;
         tt::ScopedLock l(data_->mu);
         if (is_terminal(data_->state)) return BG_E_INVALID_STATE_;
         data_->notify_prog = std::move(p);
@@ -1503,7 +1506,7 @@ static TransferError transfer_file(Transfer &t, FileData &f)
     return {};
 }
 
-/* ---- the end of a job is told to the program: its interface, JobTransferred or JobError ---- */
+/* ---- the end of a job is told to the program: its interface, or if that fails the command line ---- */
 struct CallbackCall {
     std::shared_ptr<NotifyRef> iface;
     std::shared_ptr<JobData> job;
@@ -1535,6 +1538,7 @@ static HRESULT WINAPI call_interface(void *p)
 static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
 {
     CallbackCall c;
+    std::u16string prog, params;
     {
         tt::ScopedLock l(job->mu);
         if (job->run != run) return;
@@ -1543,6 +1547,8 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         c.iface = job->notify_iface;
         c.job = job;
         if (!ok) { c.error = job->error; c.file = job->error_file; }
+        prog = job->notify_prog;
+        params = job->notify_params;
     }
     if (c.iface) {
         /* in the apartment the program gave it in, as COM would; the apartment's thread has to dispatch messages for that */
@@ -1553,8 +1559,23 @@ static void notify_end(const std::shared_ptr<JobData> &job, uint32_t run)
         if (home) home->Release();
         c.iface.reset();
         if (in >= 0) api<void (WINAPI *)(void)>("ole32", "CoUninitialize")();
-        if (hr < 0) TT_TRACE("BITS: the notification interface of a job fails: %#x\n", (unsigned)hr);
+        if (hr >= 0) return;
     }
+    if (prog.empty()) return;
+    struct { DWORD cb; void *p[3]; DWORD d[8]; WORD w[2]; void *q[4]; } si = {};   /* STARTUPINFOW */
+    static_assert(sizeof si == (sizeof(void *) == 8 ? 104 : 68), "STARTUPINFOW");
+    struct { HANDLE process, thread; DWORD pid, tid; } pi = {};
+    si.cb = sizeof si;
+    /* shortcut: started once; Windows starts it again after the retry delay when it returns an error and the job is still there */
+    if (!api<BOOL (WINAPI *)(LPCWSTR, LPWSTR, void *, void *, BOOL, DWORD, void *, LPCWSTR, void *, void *)>("kernel32", "CreateProcessW")(
+            (LPCWSTR)prog.c_str(), params.empty() ? nullptr : (LPWSTR)params.data(), nullptr, nullptr, FALSE, 0x10 /* CREATE_NEW_CONSOLE: a service has none */,
+            nullptr, nullptr, &si, &pi)) {
+        TT_FIXME("BITS: the notification program of a job does not start (error %u)\n", (unsigned)tt_get_last_error());
+        return;
+    }
+    auto close = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    close(pi.process);
+    close(pi.thread);
 }
 
 static void run_job(const std::shared_ptr<JobData> &job)

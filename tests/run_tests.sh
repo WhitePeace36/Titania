@@ -4253,6 +4253,7 @@ run "test_gl_picture_1440 current (what a failing wglMakeCurrent leaves current,
 run "test_bits_1440 download (BITS: jobs with web files: temporary file until Complete, nothing left after Cancel, 404, 500, lost connections, going on in the middle, callbacks)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe download
 run "test_bits_1440 full (BITS: on a full disk the job says so and leaves nothing)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 TITANIA_IO_URING=wfail ../titania test_bits_1440.exe full
 run "test_bits_1440 ranges (BITS: AddFileWithRanges: only the ranges, one after the other, and what cannot be done)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe ranges
+run "test_bits_1440 cmdline (BITS: the program of SetNotifyCmdLine is started once, and when)" "TEST_BITS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_bits_1440.exe cmdline
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

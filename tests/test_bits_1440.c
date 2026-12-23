@@ -4,6 +4,7 @@
  *   download     a job with http URLs always ended in BG_JOB_STATE_ERROR; nothing was downloaded, no error told, no callback
  *   full         (run on a "full disk", TITANIA_IO_URING=wfail) the job says so and leaves no file
  *   ranges       AddFileWithRanges ignored the ranges and fetched the whole file, with success
+ *   cmdline      the program of SetNotifyCmdLine was never started
  */
 #define COBJMACROS
 #define INITGUID
@@ -453,6 +454,45 @@ static void test_ranges(void)
     }
 }
 
+static void test_cmdline(void)
+{
+    WCHAR self[MAX_PATH], line[600], sem_name[2][64];
+    HANDLE sem[2];
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    for (int i = 0; i < 2; i++) {
+        swprintf(sem_name[i], 64, L"bits1440_%lu_%d", GetCurrentProcessId(), i);
+        sem[i] = CreateSemaphoreW(NULL, 0, 100, sem_name[i]);
+    }
+    IBackgroundCopyJob3 *j = file_job("/f");
+    WCHAR big[300];
+    for (int i = 0; i < 299; i++) big[i] = 'x';
+    big[299] = 0;
+    CHECK(IBackgroundCopyJob3_SetNotifyCmdLine(j, NULL, L"x") == E_INVALIDARG, "parameters without a program");
+    CHECK(IBackgroundCopyJob3_SetNotifyCmdLine(j, big, NULL) == BG_E_STRING_TOO_LONG, "a long program name");
+    /* 0: transferred, 1: error, 2: error not asked for, 3: disabled, 4: the interface failed, 5: the interface worked */
+    static const struct { const char *path; ULONG flags; HRESULT cb; BOOL runs; } row[] = {
+        { "/f", 3, 1, TRUE }, { "/missing", 3, 1, TRUE }, { "/missing", 1, 1, FALSE }, { "/f", 7, 1, FALSE }, { "/f", 3, E_FAIL, TRUE }, { "/f", 3, S_OK, FALSE } };
+    IBackgroundCopyJob3_Cancel(j);
+    IBackgroundCopyJob3_Release(j);
+    for (int i = 0; i < (int)ARRAYSIZE(row); i++) {
+        BOOL bad = !strcmp(row[i].path, "/missing");
+        Callback c = callback();
+        c.ret = row[i].cb;
+        j = file_job(row[i].path);
+        swprintf(line, 600, L"\"%ls\" child %ls \"two words\"", self, sem_name[bad]);
+        HRESULT hr = IBackgroundCopyJob3_SetNotifyCmdLine(j, self, line);
+        CHECK(hr == S_OK, "SetNotifyCmdLine %#lx", hr);
+        IBackgroundCopyJob3_SetNotifyFlags(j, row[i].flags);
+        if (row[i].cb != 1) IBackgroundCopyJob3_SetNotifyInterface(j, (IUnknown *)&c.iface);
+        IBackgroundCopyJob3_Resume(j);
+        wait_for(j, bad ? BG_JOB_STATE_ERROR : BG_JOB_STATE_TRANSFERRED);
+        if (row[i].cb != 1) CHECK(pump_until(c.called, 3000), "row %d: the interface", i);
+        if (row[i].runs) CHECK(WaitForSingleObject(sem[bad], 5000) == WAIT_OBJECT_0, "row %d: the program was not started", i);
+        cancel(j);
+    }
+    CHECK(WaitForSingleObject(sem[0], 300) == WAIT_TIMEOUT && WaitForSingleObject(sem[1], 0) == WAIT_TIMEOUT, "started once too often");
+}
+
 int main(int argc, char **argv)
 {
     const char *what = argc > 1 ? argv[1] : "";
@@ -479,6 +519,7 @@ int main(int argc, char **argv)
         if (!strcmp(what, "download")) test_download();
         else if (!strcmp(what, "full")) fails_with(file_job("/f"), HRESULT_FROM_WIN32(ERROR_DISK_FULL), BG_ERROR_CONTEXT_LOCAL_FILE);
         else if (!strcmp(what, "ranges")) test_ranges();
+        else if (!strcmp(what, "cmdline")) test_cmdline();
         else CHECK(0, "which test?");
         IBackgroundCopyManager_Release(mgr);
     }
