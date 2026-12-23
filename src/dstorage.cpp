@@ -30,6 +30,8 @@
 #include <unordered_map>
 #include <vector>
 
+int tt_ds_result_pause_ms;   /* test hook: TitaniaRegionTest op 65 */
+
 using UINT8  = uint8_t;
 using INT8   = int8_t;
 using UINT16 = uint16_t;
@@ -1124,19 +1126,28 @@ public:
                 if (it != inflight_.end()) {
                     j = it->second;
                     inflight_.erase(it);
-                }
-            }
-            if (j) {
-                {
+                    /* done before lock_ goes: this thread may be terminated or suspended right there, and wake_waiters no longer
+                     * finds the request (bug: Close waited for ever) */
                     tt::ScopedLock jl(j->mu);
                     j->hr = res.Result;
                     j->done = true;
                     pthread_cond_signal(&j->cv);
                 }
-                j->release();
             }
+            if (int ms = __atomic_load_n(&tt_ds_result_pause_ms, __ATOMIC_RELAXED)) usleep((useconds_t)ms * 1000u);
+            if (j) j->release();
         }
         return S_OK;
+    }
+
+    /* a queue closes: its thread in submit_and_wait looks at its abort_flag, which is set already */
+    void wake_waiters()
+    {
+        tt::ScopedLock l(lock_);
+        for (auto &e : inflight_) {
+            tt::ScopedLock jl(e.second->mu);
+            pthread_cond_signal(&e.second->cv);
+        }
     }
 
     /* Ownership of host-allocated src/dst scratch buffers transfers into the refcounted Job so
@@ -1176,11 +1187,7 @@ public:
                     hr = hr_from_win32(995u /* ERROR_OPERATION_ABORTED */);
                     break;
                 }
-                struct timespec ts;
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                ts.tv_nsec += 50000000L; /* 50 ms poll for queue Close() wake */
-                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
-                pthread_cond_clockwait(&j->cv, &j->mu, CLOCK_MONOTONIC, &ts);
+                pthread_cond_wait(&j->cv, &j->mu);   /* wake_waiters: the queue closes */
             }
             if (j->done) { hr = j->hr; completed = true; }
         }
@@ -2091,6 +2098,7 @@ public:
                 }
             }
         }
+        if (custom_q_) custom_q_->wake_waiters();
         for (auto &c : leftover) release_cmd_refs(c);
         if (th) {
             if (k32().WaitForSingleObject) k32().WaitForSingleObject(th, INFINITE);

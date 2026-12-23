@@ -20,6 +20,7 @@
 #include "com.h"
 #include "nt_io.h"
 #include "util/completing.h"
+#include "util/io_closed.h"
 #include "util/steam_input_filter.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -392,7 +393,8 @@ struct HIDP_BUTTON_CAPS {
     USHORT BitField, LinkCollection;
     USAGE LinkUsage, LinkUsagePage;
     BOOLEAN IsRange, IsStringRange, IsDesignatorRange, IsAbsolute;
-    ULONG Reserved[10];
+    USHORT ReportCount, Reserved2;   /* since version 2 of the API */
+    ULONG Reserved[9];
     CapsRange Range;   /* NotRange shares it: Usage, -, StringIndex, -, DesignatorIndex, -, DataIndex, - */
 };
 struct HIDP_VALUE_CAPS {
@@ -416,6 +418,7 @@ struct HIDP_DATA { USHORT DataIndex, Reserved; ULONG RawValue; };
 struct USAGE_AND_PAGE { USAGE Usage, UsagePage; };
 #pragma pack(pop)
 static_assert(sizeof(HIDP_CAPS) == 64 && sizeof(HIDP_BUTTON_CAPS) == 72 && sizeof(HIDP_VALUE_CAPS) == 72, "hidpi.h layouts");
+static_assert(offsetof(HIDP_BUTTON_CAPS, ReportCount) == 16 && offsetof(HIDP_BUTTON_CAPS, Range) == 56 && offsetof(HIDP_VALUE_CAPS, ReportCount) == 20, "hidpi.h layouts");
 
 constexpr uint32_t USAGE_ANY = 0x10000;
 
@@ -628,6 +631,7 @@ static WINAPI NTSTATUS tt_HidP_GetSpecificButtonCaps(int type, USAGE page, USHOR
         d->LinkCollection = c->link_collection; d->LinkUsage = c->link_usage; d->LinkUsagePage = c->link_usage_page;
         d->IsRange = (c->flags & CAPS_RANGE) != 0; d->IsStringRange = (c->flags & CAPS_STRING_RANGE) != 0;
         d->IsDesignatorRange = (c->flags & CAPS_DESIGNATOR_RANGE) != 0; d->IsAbsolute = (c->flags & CAPS_ABSOLUTE) != 0;
+        d->ReportCount = (c->flags & CAPS_RANGE) ? 1 : c->report_count;   /* (a range: as HIDP_VALUE_CAPS, not seen on Windows) */
         fill_range(&d->Range, c);
         return HIDP_SUCCESS;
     });
@@ -1445,7 +1449,7 @@ int tt_hid_refresh(void)
             probes.push_back({ n, real });
     }
     tt_si_policy pol;
-    tt_si_load_policy(pol);
+    if (!probes.empty()) tt_si_load_policy(pol);
     std::vector<bool> seen;
     std::vector<std::string> to_scan;
     {
@@ -1753,7 +1757,13 @@ BOOL tt_hid_read_ex(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp,
     uint8_t stack_buf[512];
     std::vector<uint8_t> heap_buf;
     uint8_t *tmp = L <= sizeof stack_buf ? stack_buf : (heap_buf.resize(L), heap_buf.data());
+    tt_test_until_closed(o);
     pthread_mutex_lock(&h->m);
+    if (tt_io_closed(o)) {   /* nobody would end it any more (bug: it waited for ever) */
+        pthread_mutex_unlock(&h->m);
+        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+        return FALSE;
+    }
     if (!h->count && !h->dead && ov && o->u.file.overlapped) {
         if (!tt_poke(&ov->InternalHigh, (ULONG_PTR)0) || !tt_poke<true>(&ov->Internal, (ULONG_PTR)ST_PENDING)) {
             pthread_mutex_unlock(&h->m);

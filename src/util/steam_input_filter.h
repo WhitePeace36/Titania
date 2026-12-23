@@ -22,7 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#include <array>
 #include <string>
 #include <vector>
 
@@ -337,6 +339,47 @@ static inline void tt_si_load_policy(tt_si_policy &pol)
         else tt_si_parse_vidpid_list(v.c_str(), pol.proton_disable_list);
     }
 }
+
+/* Changes with a file, or with the entries of a directory; all 0: not there. Before Linux 6.13 two changes within a tick have
+ * the same time, so an id differs from itself once the last change is 20 ms old: what came in between is seen then. */
+using tt_si_file_id = std::array<uint64_t, 4>;
+static inline tt_si_file_id tt_si_file_id_of(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st)) return {};
+    auto ns = [](const struct timespec &t) { return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; };
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return { (uint64_t)st.st_ino, (uint64_t)st.st_size, ns(st.st_mtim), ns(st.st_ctim) | (ns(now) - ns(st.st_mtim) < 20000000u ? 1ull << 63 : 0) };
+}
+/* What a policy was read from: the environment and Steam's file. An answer that came from a policy holds as long as same()
+ * says so, without a search through the environment (bug: seven of them per joyGetPosEx). As Windows' loader does with PATH,
+ * it goes by EnvironmentVersion, which every change through the API raises. Take it before the policy is read. */
+struct tt_si_source {
+    void *env = nullptr, *version = nullptr;   /* env NULL: none (yet), never the same */
+    std::string file;
+    tt_si_file_id file_id = {};
+
+    static bool read_env(void **env, void **version)
+    {
+        void *pp;
+        return tt_peb && tt_peek_ptr(tt_peb + PEB_ProcessParameters, &pp) && pp &&
+               tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->Environment, env) &&
+               tt_peek_ptr(&((RTL_USER_PROCESS_PARAMETERS *)pp)->EnvironmentVersion, version);
+    }
+    static tt_si_source now()
+    {
+        tt_si_source s;
+        if (!read_env(&s.env, &s.version)) s.env = nullptr;
+        if (tt_si_getenv("SteamVirtualGamepadInfo", s.file)) s.file_id = tt_si_file_id_of(s.file.c_str());
+        return s;
+    }
+    bool same() const
+    {
+        void *e, *v;
+        return env && read_env(&e, &v) && e == env && v == version && (file.empty() || tt_si_file_id_of(file.c_str()) == file_id);
+    }
+};
 
 /* Returns true if the device should be HIDDEN on `backend`. */
 static inline bool tt_si_device_hidden(const tt_si_policy &pol, tt_si_backend backend,

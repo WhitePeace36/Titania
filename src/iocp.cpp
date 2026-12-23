@@ -46,6 +46,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#include "util/io_closed.h"
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -177,7 +178,6 @@ bool tt_ov_wait_event(void *ovp)
 enum { FD_KIND_SHIFT = 5, FD_KIND_MASK = 3u << FD_KIND_SHIFT,
        FD_KIND_SOCK = 1u << FD_KIND_SHIFT, FD_KIND_OTHER = 2u << FD_KIND_SHIFT,
        FD_NONBLOCK_SET = 0x80u };
-constexpr uint8_t TT_PORT_IO_CLOSED = 8u;   /* bit 3 of tt_object::port_flags: set by tt_io_last_close */
 constexpr uint8_t TT_PORT_ELSEWHERE = 0x80u;   /* bit 7: spawn.cpp: another process has, or had, a handle to the file object too */
 constexpr uint8_t TT_PORT_IO_SHARED_CLOSE = 0x40u;   /* bit 6: last handle in this process closed while another process holds a pipe dup */
 static inline bool fd_is_socket(tt_object *o, int fd)
@@ -945,18 +945,31 @@ uint32_t tt_iocp_lock_sleepers(tt_object *o) { port *p = port_of(o); return p ? 
  * 3: a primary thread that ends, once its creator has its exit code (process_suspend.cpp); pipe.cpp: 4: a blocking write
  * that is queued, before it sleeps, 5: the thread that finishes it, before it wakes it, 6: ConnectNamedPipe that listens,
  * 7: a thread that has completed a connection's requests, before it counts itself out, 8: after that, before it looks for sleepers,
- * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue */
-void tt_test_io_pause(int when)
+ * and who waits for it, between its look at the count and its sleep, 9: a blocking write that was taken back out of the queue;
+ * 10: tt_test_until_closed */
+static int test_io_pause_ms(int when)
 {
-    struct pause { int ms[10]; };
+    struct pause { int ms[11]; };
     static const pause p = [] {
         pause r = {};
         const char *hooks = getenv("TITANIA_TEST_HOOKS"), *e = getenv("TITANIA_TEST_IO_PAUSE");
-        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
-                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9]);
+        if (hooks && !strcmp(hooks, "1") && e) sscanf(e, "%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d", &r.ms[0], &r.ms[1], &r.ms[2], &r.ms[3], &r.ms[4],
+                                                                &r.ms[5], &r.ms[6], &r.ms[7], &r.ms[8], &r.ms[9], &r.ms[10]);
         return r;
     }();
-    if (__builtin_expect(p.ms[when] > 0, 0)) usleep((useconds_t)p.ms[when] * 1000u);
+    return p.ms[when];
+}
+void tt_test_io_pause(int when)
+{
+    int ms = test_io_pause_ms(when);
+    if (__builtin_expect(ms > 0, 0)) usleep((useconds_t)ms * 1000u);
+}
+void tt_test_until_closed(const tt_object *o)
+{
+    int ms = test_io_pause_ms(10);
+    if (__builtin_expect(ms <= 0, 1)) return;
+    while (ms-- > 0 && !tt_io_closed(o)) usleep(1000);
+    usleep(10000);   /* the close takes the queue's lock right after the mark: let it be first */
 }
 void tt_cancel_wake(void)   /* something cancel_wait looks at is done */
 {

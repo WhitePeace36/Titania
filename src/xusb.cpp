@@ -44,6 +44,7 @@
 #include "nt_io.h"
 #include "joystick.h"
 #include "util/completing.h"
+#include "util/io_closed.h"
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -250,7 +251,7 @@ void unlist_sync(tt_xusbh *h, tt_xusbh::sync *me)
 BOOL wait_sync(tt_xusbh *h, Wait w, WORD ver, uint8_t *out, DWORD out_len, DWORD *ret)
 {
     tt_xusbh::sync me = { tt_issuer(), false };
-    { tt::ScopedLock l(xs.lock); h->syncs.push_back(&me); }
+    { tt::ScopedLock l(xs.lock); me.cancelled = tt_io_closed(h->obj); h->syncs.push_back(&me); }
     for (;;) {
         pthread_mutex_lock(&xs.wake);
         uint64_t g = xs.gen;
@@ -367,6 +368,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
             return TRUE;
         }
         listen_once();
+        tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, w, ver, out, out_len, ret);
         bool ok = tt_joy_gamepad(h->joy, &s);
         pthread_mutex_lock(&xs.lock);
@@ -383,6 +385,7 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         if (!in || in_len < 4 || !out || out_len < 24) return fail(ERROR_INVALID_PARAMETER);
         if (!present || ((const uint8_t *)in)[2]) return fail(ERROR_DEVICE_NOT_CONNECTED_);
         listen_once();
+        tt_test_until_closed(h->obj);
         if (!ov || !h->obj->u.file.overlapped) return wait_sync(h, W_EVENT, 0x0103, out, out_len, ret);
         pthread_mutex_lock(&xs.lock);
         goto pend;
@@ -416,6 +419,10 @@ BOOL xusb_ioctl(tt_xusbh *h, DWORD code, void *in, DWORD in_len, void *out_, DWO
         return fail(ERROR_INVALID_FUNCTION_);
     }
 pend:   /* xs.lock held */
+    if (tt_io_closed(h->obj)) {   /* nobody would end it any more (bug: it waited for ever) */
+        pthread_mutex_unlock(&xs.lock);
+        return fail(995 /* ERROR_OPERATION_ABORTED */);
+    }
     {
         OVL *o = (OVL *)ov;
         Wait w = code == IOCTL_XUSB_WAIT_FOR_INPUT ? W_INPUT : code == IOCTL_XUSB_WAIT_GUIDE_BUTTON ? W_GUIDE : W_EVENT;

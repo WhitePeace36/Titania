@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <windows.h>
 #include <initguid.h>
+#include "thread_wakes.h"
 
 /* ---- DirectStorage 1.2+ ABI definitions ---- */
 
@@ -430,9 +431,84 @@ static size_t build_fixed_huffman_vector(uint8_t *out)
     return 12 + sizeof words;
 }
 
-int main(void)
+/* A decompression thread is terminated, or stands suspended, inside SetRequestResults right after it let go of the queue: Close
+ * comes back all the same (bug: the request was off the list and not marked as done, nobody woke the queue's thread).
+ * Needs TITANIA_TEST_HOOKS=1: the thread is held there. */
+static IDStorageCustomDecompressionQueue1 *held_cq;
+static DS_CUSTOM_RES held_res;
+static volatile DWORD held_tid, held_back;
+static DWORD WINAPI held_thread(void *arg)
+{
+    (void)arg;
+    held_tid = GetCurrentThreadId();
+    held_cq->lpVtbl->SetRequestResults(held_cq, 1, &held_res);
+    held_back = 1;
+    return 0;
+}
+static int test_ended(void)
+{
+    HRESULT (WINAPI *get)(REFIID, void **) = (void *)GetProcAddress(LoadLibraryA("dstorage.dll"), "DStorageGetFactory");
+    LONGLONG (WINAPI *hook)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
+    static uint8_t src[4096], dst[4096];
+    IDStorageFactory *factory = NULL;
+    ok(get(&IID_IDStorageFactory, (void **)&factory) == S_OK, "DStorageGetFactory");
+    ok(factory->lpVtbl->QueryInterface(factory, &IID_IDStorageCustomDecompressionQueue1, (void **)&held_cq) == S_OK, "the queue for custom formats");
+    HANDLE ev = held_cq->lpVtbl->GetEvent(held_cq);
+    ok(hook && !hook(65, 5000), "no test hook: is TITANIA_TEST_HOOKS set?");
+    for (int suspend = 0; suspend < 2; suspend++) {
+        const char *what = suspend ? "suspended" : "terminated";
+        DS_QUEUE_DESC qd = { DS_SOURCE_MEMORY, 128, DS_PRIO_NORMAL, what, NULL };
+        IDStorageQueue2 *q = NULL;
+        ok(factory->lpVtbl->CreateQueue(factory, &qd, &IID_IDStorageQueue2, (void **)&q) == S_OK, "CreateQueue");
+        DS_REQUEST r;
+        memset(&r, 0, sizeof r);
+        r.Options.CompressionFormat = DS_COMP_CUSTOM_0;
+        r.Options.Types = DS_TYPES(DS_SOURCE_MEMORY, DS_DST_MEMORY);
+        r.Source.Memory.Source = src;
+        r.Source.Memory.Size = sizeof src;
+        r.Destination.Memory.Buffer = dst;
+        r.Destination.Memory.Size = sizeof dst;
+        r.UncompressedSize = sizeof dst;
+        q->lpVtbl->EnqueueRequest(q, &r);
+        q->lpVtbl->Submit(q);
+        DS_CUSTOM_REQ req; UINT32 n = 0;
+        ok(WaitForSingleObject(ev, 3000) == WAIT_OBJECT_0 && held_cq->lpVtbl->GetRequests1(held_cq, DS_GET_REQ_SELECT_CUSTOM, 1, &req, &n) == S_OK && n == 1, "%s: no request", what);
+        held_res = (DS_CUSTOM_RES){ req.Id, S_OK };
+        held_tid = held_back = 0;
+        HANDLE t = CreateThread(NULL, 0, held_thread, NULL, 0, NULL);
+        while (!held_tid) SwitchToThread();
+        char p[MAX_PATH], l[256], state = 0;
+        snprintf(p, sizeof p, "Z:\\proc\\self\\task\\%lu\\status", held_tid);
+        while (state != 'S' && !held_back) {   /* until it sleeps in the call */
+            SwitchToThread();
+            FILE *f = fopen(p, "r");
+            while (f && fgets(l, sizeof l, f)) if (sscanf(l, "State: %c", &state) == 1) break;
+            if (f) fclose(f);
+        }
+        ok(state == 'S' && !held_back, "%s: the thread is not held", what);
+        if (suspend) ok(SuspendThread(t) == 0, "SuspendThread %lu", GetLastError());
+        else ok(TerminateThread(t, 7) && WaitForSingleObject(t, 3000) == WAIT_OBJECT_0, "TerminateThread %lu", GetLastError());
+        HANDLE c = CreateThread(NULL, 0, close_queue_thread, q, 0, NULL);
+        BOOL closed = WaitForSingleObject(c, 1500) == WAIT_OBJECT_0;
+        ok(closed, "Close waits for ever: the thread that reported the result is %s", what);
+        if (!closed) continue;
+        CloseHandle(c);
+        if (suspend) ok(ResumeThread(t) == 1 && WaitForSingleObject(t, 3000) == WAIT_OBJECT_0 && held_back, "the resumed thread does not come back");
+        CloseHandle(t);
+        q->lpVtbl->Release(q);
+    }
+    printf(fails ? "TEST_P6C_DSTORAGE_1440 FAIL (%d)\n" : "TEST_P6C_DSTORAGE_1440 OK\n", fails);
+    if (fails) TerminateProcess(GetCurrentProcess(), 1);   /* (threads may still wait) */
+    CloseHandle(ev);
+    held_cq->lpVtbl->Release(held_cq);
+    factory->lpVtbl->Release(factory);
+    return 0;
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "ended")) return test_ended();
     g_cq.vtbl = mock_cq_vtbl;
     g_ca.vtbl = mock_ca_vtbl;
     g_cl.vtbl = mock_cl_vtbl;
@@ -962,6 +1038,9 @@ int main(void)
         ok(WaitForSingleObject(cev, 5000) == WAIT_OBJECT_0, "abort custom event not signaled");
         DS_CUSTOM_REQ areq; UINT32 an = 0;
         ok(cq_abort->lpVtbl->GetRequests1(cq_abort, DS_GET_REQ_SELECT_CUSTOM, 1, &areq, &an) == S_OK && an == 1, "dequeue abort custom req");
+        /* the queue's thread sleeps until the program has decompressed (bug: it woke up 20 times a second to look for Close) */
+        int wakes = thread_wakes_most(500);
+        ok(wakes >= 0 && wakes <= 2, "a thread woke up %d times in half a second while the program decompresses", wakes);
         /* Review #5: concurrent Close() from two threads while custom decompression is still held by guest */
         HANDLE cth2 = CreateThread(NULL, 0, close_queue_thread, gq, 0, NULL);
         gq->lpVtbl->Close(gq);
