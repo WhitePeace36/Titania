@@ -116,6 +116,7 @@ NTSTATUS_ win32_to_status(DWORD e)
     case 53: return (NTSTATUS_)0xC00000BE;       /* ERROR_BAD_NETPATH -> STATUS_BAD_NETWORK_PATH */
     case 80: case 183: return ST_OBJECT_NAME_COLLISION;   /* ERROR_FILE_EXISTS / ALREADY_EXISTS */
     case 87: return ST_INVALID_PARAMETER;
+    case 112: return (NTSTATUS_)0xC000007F;      /* ERROR_DISK_FULL */
     case 122: return ST_BUFFER_TOO_SMALL;
     case 123: return ST_OBJECT_NAME_INVALID;
     case 145: return ST_DIRECTORY_NOT_EMPTY;
