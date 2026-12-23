@@ -168,8 +168,9 @@ static void test_udp_bound_cache(void)
     CHECK(recv(c2, (char *)&back2, sizeof back2, 0) == (int)sizeof back2 && back2 == tag, "c2 recv after ov autobind");
     closesocket(c2);
 
-    /* 4. connect(AF_UNSPEC) resets cached bound_fd: autobound-only UDP becomes unbound again,
-     *    while explicitly bound UDP stays bound. */
+    /* 4. connect(AF_UNSPEC) resets cached bound_fd; the socket stays bound, also when only connect() had bound it
+     *    (Win11 26100 x64 and x86: the recvfrom of c3 in this test waited there, it did not fail). */
+    u_long nb = 1;
     SOCKET c3 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(c3 != INVALID_SOCKET, "socket(c3)");
     CHECK(connect(c3, (struct sockaddr *)&sa, sizeof sa) == 0, "connect(c3)");
@@ -178,8 +179,10 @@ static void test_udp_bound_cache(void)
     unspec.sin_family = AF_UNSPEC;
     CHECK(connect(c3, (struct sockaddr *)&unspec, sizeof unspec) == 0, "connect(c3, AF_UNSPEC)");
     fromlen = sizeof from;
-    CHECK(recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
-          "c3 unbound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK(ioctlsocket(c3, FIONBIO, &nb) == 0, "c3 FIONBIO");
+    CHECK(recvfrom(c3, buf, sizeof buf, 0, (struct sockaddr *)&from, &fromlen) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK,
+          "c3 still bound after AF_UNSPEC err=%d", WSAGetLastError());
+    CHECK((nb = 0, ioctlsocket(c3, FIONBIO, &nb)) == 0, "c3 blocking again");
     /* After AF_UNSPEC (-2 sentinel), sendto() re-autobinds c3 and recvfrom() succeeds via getsockname() fallback */
     CHECK(sendto(c3, "r1", 2, 0, (struct sockaddr *)&sa, sizeof sa) == 2, "c3 sendto after AF_UNSPEC err=%d", WSAGetLastError());
     fromlen = sizeof from;
@@ -194,6 +197,8 @@ static void test_udp_bound_cache(void)
     /* After AF_UNSPEC (-2 sentinel), explicit bind() + recvfrom() succeeds */
     SOCKET c4 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     CHECK(c4 != INVALID_SOCKET, "socket(c4)");
+    DWORD limit = 1000;   /* a call below that fails must not wait for ever */
+    CHECK(setsockopt(c4, SOL_SOCKET, SO_RCVTIMEO, (char *)&limit, sizeof limit) == 0, "SO_RCVTIMEO(c4)");
     CHECK(connect(c4, (struct sockaddr *)&sa, sizeof sa) == 0, "connect(c4)");
     CHECK(connect(c4, (struct sockaddr *)&unspec, sizeof unspec) == 0, "connect(c4, AF_UNSPEC)");
     fromlen = sizeof from;

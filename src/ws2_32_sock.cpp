@@ -1011,6 +1011,20 @@ void tt_ws2::settle_connect(tt_sock *s, int fd)
     pollfd pf = { fd, POLLOUT, 0 };
     if (poll(&pf, 1, 0) > 0) finish_connecting(s, (uint32_t)pf.revents);
 }
+static bool v6_only(tt_sock *s, int fd);
+/* takes a UDP socket's peer back. The host forgets the port with it when the port was its own choice (bind to port 0, or
+ * no bind at all); on Windows the socket stays bound to it (Win11 26100 sweep86 fuzz.ws2_udp_ov.134) */
+static int udp_disconnect(sref &r, const sockaddr_storage *none, socklen_t n)
+{
+    sockaddr_storage was = {}, now = {}; socklen_t wl = sizeof was, nl = sizeof now;
+    bool bound = !getsockname(r.fd, (sockaddr *)&was, &wl) && (was.ss_family == AF_INET || was.ss_family == AF_INET6);
+    int rc = sock_connect(r.s, r.fd, (const sockaddr *)none, n);
+    if (rc || !bound || getsockname(r.fd, (sockaddr *)&now, &nl)) return rc;
+    static_assert(offsetof(sockaddr_in, sin_port) == offsetof(sockaddr_in6, sin6_port));
+    in_port_t &port = ((sockaddr_in *)&now)->sin_port;
+    if (!port && (port = ((sockaddr_in *)&was)->sin_port)) (void)!bind(r.fd, (sockaddr *)&now, nl);
+    return 0;
+}
 static WINAPI int tt_connect(SOCKET h, const void *a, int len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
@@ -1021,11 +1035,17 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         int min_len = r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : r.s->family == AF_INET6 ? 24 : 2;
         if (len < min_len) return fault();
         if (wf == 0) {
-            /* On Windows, connect(AF_UNSPEC) disconnects a SOCK_DGRAM socket only when the sockaddr is all zeroes. */
-            bool all_zero = r.s->type == SOCK_DGRAM;
+            /* All zeroes take a UDP socket's peer back, and a TCP connection answers as for any address (WSAEISCONN, below).
+             * With no peer, or with anything behind the family, the family is wrong (Win11 26100 sweep86 fuzz.ws2_udp_ov). */
+            bool conn = __atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_CONNECTED;
+            bool ok = false;
+            if (r.s->type == SOCK_DGRAM) {
+                sockaddr_storage ps; socklen_t pl = sizeof ps;
+                ok = conn || !getpeername(r.fd, (sockaddr *)&ps, &pl);   /* (connected by another process) */
+            } else if (r.s->type == SOCK_STREAM && r.s->family != AF_UNIX) ok = conn && !__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED);
             size_t chk = (size_t)std::min(len, r.s->family == AF_INET ? (int)sizeof(sockaddr_in) : (int)sizeof(sockaddr_in6));
-            for (size_t i = 0; all_zero && i < chk; i++) if (((const unsigned char *)a)[i]) all_zero = false;
-            if (!all_zero) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
+            for (size_t i = 0; ok && i < chk; i++) if (((const unsigned char *)a)[i]) ok = false;
+            if (!ok) { set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR; }
         } else if (hf != r.s->family) {
             set_wsa(WSAEAFNOSUPPORT); return SOCKET_ERROR;
         }
@@ -1044,9 +1064,12 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
+    /* an IPv4 address on a UDP socket for IPv6 only (the host says ENETUNREACH). TCP is not recorded. */
+    if (r.s->type == SOCK_DGRAM && ss.ss_family == AF_INET6 && IN6_IS_ADDR_V4MAPPED(&((sockaddr_in6 *)&ss)->sin6_addr) && v6_only(r.s, r.fd)) { set_wsa(WSAEADDRNOTAVAIL); return SOCKET_ERROR; }
     if (ss.ss_family == AF_UNSPEC) __atomic_store_n(&r.s->bound_fd, -2, __ATOMIC_RELEASE);
-    int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
+    int rc = ss.ss_family == AF_UNSPEC ? udp_disconnect(r, &ss, n) : sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
     if (!rc) {
+        if (r.s->type == SOCK_DGRAM && ss.ss_family != AF_UNSPEC) { tt::ScopedLock l(r.s->m); r.s->peer = ss; r.s->peer_len = n; }   /* the host has no peer to name when its port is 0 */
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
         else { if (ss.ss_family == AF_UNIX) un_path_set(r.s, uh, true); mark_bound(r.s, r.fd); dup_unbound_clear(h); reenable(r.s, WS_FD_CONNECT | WS_FD_WRITE, true); set_connected(r.s); }
         return wsa_ok(0);
@@ -1212,7 +1235,7 @@ static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
     sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (getpeername(r.fd, (sockaddr *)&ss, &n)) {
         int e = errno;
-        if (e == ENOTCONN && r.s->type == SOCK_STREAM) {
+        if (e == ENOTCONN) {
             settle_connect(r.s, r.fd);   /* a failed connect() nobody waited for: WSAENOTCONN, not its target */
             pthread_mutex_lock(&r.s->m);
             bool has = (r.s->state == ST_CONNECTED || r.s->state == ST_CONNECTING) && r.s->peer_len > 0;
