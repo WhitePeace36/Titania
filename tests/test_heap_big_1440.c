@@ -11,6 +11,7 @@
  *    zero where it has to be, can be written, cannot be read while it is free, and goes before the address space is full
  * 6. once calls had to wait for the heap's lock, a thread that frees and allocates one of 16 KB to 1 MB takes it no more (SCALE-6),
  *    and the freed one is a free block for all calls
+ * 7. small blocks that a program freed go back to the system, in whatever order it freed them (HEAP-FAST-1)
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -399,6 +400,30 @@ static void test_heap_gone(void)
     }
 }
 
+/* ---- 7. */
+#define SMALL 1000000
+static BYTE *g_small[SMALL];
+static void test_small(int disorder)
+{
+    static const SIZE_T size[] = { 32, 48, 64, 96, 128, 200 };   /* in turn: no slabs for them */
+    HANDLE h = HeapCreate(0, 0, 0);
+    SIZE_T before = committed();
+    unsigned r = 1;
+    for (int i = 0; i < SMALL; i++) if (!(g_small[i] = HeapAlloc(h, 0, size[i % 6]))) { CHECK(0, "HeapAlloc"); return; }
+    SIZE_T all = committed() - before;
+    if (disorder) for (int i = SMALL - 1; i > 0; i--) {
+        r = r * 1664525 + 1013904223;
+        int k = (int)(((ULONGLONG)r * (i + 1)) >> 32);
+        BYTE *x = g_small[i]; g_small[i] = g_small[k]; g_small[k] = x;
+    }
+    for (int i = 0; i < SMALL; i++) if (!HeapFree(h, 0, g_small[i])) { CHECK(0, "HeapFree"); return; }
+    SIZE_T left = committed();
+    left = left > before ? left - before : 0;   /* (what an earlier step had kept may be gone) */
+    printf("small blocks freed %s: %u of %u MB left\n", disorder ? "in disorder" : "in order", (unsigned)(left >> 20), (unsigned)(all >> 20));
+    CHECK(all > 90 * MB && left <= 20 * MB, "%u of %u MB are left when all is freed", (unsigned)(left >> 20), (unsigned)(all >> 20));
+    CHECK(HeapValidate(h, 0, NULL) && HeapDestroy(h), "the heap");
+    CHECK(committed() <= before + MB, "%u KB are left when the heap is gone", (unsigned)((committed() - before) >> 10));
+}
 static int kept(void)
 {
     HANDLE hs[2] = { GetProcessHeap(), HeapCreate(0, 0, 0) };
@@ -416,6 +441,8 @@ static int kept(void)
     }
     CHECK(HeapDestroy(hs[1]), "HeapDestroy");
     test_heap_gone();
+    test_small(0);
+    test_small(1);
     printf(g_fail ? "TEST_HEAP_BIG_1440 KEPT FAILED (%d)\n" : "TEST_HEAP_BIG_1440 KEPT OK\n", g_fail);
     return g_fail != 0;
 }

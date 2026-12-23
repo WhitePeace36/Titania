@@ -1,5 +1,6 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
+#include "util/guest_copy.h"
 #include "util/k32_alloc.h"
 #include "util/proc_numbers.h"
 #include "util/wow64_mirror.h"
@@ -228,6 +229,8 @@ struct xheap {
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     DWORD flags;
     bool fixed;
+    bool nocache;                      /* small chunks go back without the thread's cache: a heap of fixed size, or while it shrinks */
+    bool shrinking;                    /* xh_shrink */
     bool is_process;
     bool external_base;                /* caller supplied HeapBase: do not VirtualFree on destroy */
     bool lfh_on;                       /* private heap: HeapQueryInformation says LFH (asked for, or lfh_auto_note) */
@@ -239,6 +242,8 @@ struct xheap {
     commit_routine_t commit_routine;   /* RtlCreateHeap RTL_HEAP_PARAMETERS.CommitRoutine */
     unsigned lfh_class, lfh_run;       /* lfh_auto_note: the last small size class and its run of allocations */
     unsigned nfast;                    /* chunks in the fast lists */
+    unsigned nlive;                    /* chunks that are neither there nor free: blocks, and what threads keep */
+    size_t fast_bytes;                 /* the size of those in the fast lists */
     unsigned nlocks;                   /* times a call took the lock (TitaniaHeapTest) */
     unsigned waits;                    /* times one had to wait for it, up to XTB_WAITS */
     xchunk *given;                     /* chunks thread caches gave back: a chain pushed without the lock, taken in under it */
@@ -871,6 +876,25 @@ __attribute__((noinline)) static xh_tcache *xtc_switch(xheap *h)
 }
 static inline xh_tcache *xtc_for(xheap *h) { xh_tcache *t = xtc_p; return t && t->h == h && t->gen == h->gen ? t : NULL; }
 
+/* a chunk that was in use, into the fast lists or the bins (lock held) */
+static inline void xh_put(xheap *h, xchunk *c, bool fast = true)
+{
+    size_t sz = xh_csize(c);
+    h->nlive--;
+    if (fast && sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; h->fast_bytes += sz; }
+    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+}
+/* the small chunks of h that this thread has, back into it (lock held) */
+static void xtc_drain(xheap *h)
+{
+    xh_tcache *t = xtc_for(h);
+    if (!t || !t->total) return;
+    for (int i = 0; i < XTC_CLASSES; i++) {
+        for (xchunk *c = t->bin[i], *n; c; c = n) { n = xh_fast_next(c); xh_put(h, c); }
+        t->bin[i] = NULL; t->n[i] = 0;
+    }
+    t->total = 0;
+}
 /* the chunks thread caches gave back, into the fast lists (or the bins, from 1 KiB) (lock held) */
 __attribute__((noinline)) static void xh_take_given(xheap *h)
 {
@@ -878,9 +902,7 @@ __attribute__((noinline)) static void xh_take_given(xheap *h)
     for (xchunk *n; c; c = n) {
         if (!xh_find_seg(h, c)) { xh_corrupt_log("xh_take_given", h, c); break; }
         n = xh_fast_next(c);
-        size_t sz = xh_csize(c);
-        if (sz < XFAST_MAX) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-        else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+        xh_put(h, c);
     }
 }
 static void xh_consolidate(xheap *h);
@@ -908,7 +930,7 @@ static __attribute__((noinline)) int xtb_put(xheap *h, xchunk *c, size_t sz)
         xtb_chunk b = xtb_remove(t, 0);
         if (b.h != h || b.gen != h->gen) { xtb_give(b); continue; }
         xh_held taken = xh_enter(h);
-        xh_clear_inuse_for_release(b.c); xh_release(h, b.c);
+        xh_put(h, b.c);
         xh_leave(h, taken);
     }
     t->big[t->nbig++] = { c, h, sz, h->gen };
@@ -922,8 +944,7 @@ static bool xtb_drain(xheap *h)
     bool any = false;
     for (unsigned i = t ? t->nbig : 0; i--; )
         if (t->big[i].h == h && t->big[i].gen == h->gen) {
-            xchunk *c = xtb_remove(t, i).c;
-            xh_clear_inuse_for_release(c); xh_release(h, c);
+            xh_put(h, xtb_remove(t, i).c);
             any = true;
         }
     return any;
@@ -935,9 +956,11 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
     xh_held taken = xh_enter(h);
     xchunk *c = NULL;
     bool fresh = false;
+    h->nlive++;
+    if (__builtin_expect(h->shrinking, 0)) { h->shrinking = false; __atomic_store_n(&h->nocache, h->fixed, __ATOMIC_RELAXED); }
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < XFAST_MAX && (c = h->fast[need >> XSHIFT])) {   /* a freed chunk of this size, as it was */
-        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--;
+        h->fast[need >> XSHIFT] = xh_fast_next(c); h->nfast--; h->fast_bytes -= xh_csize(c);
         xh_revive(c, n);
         xh_leave(h, taken);
         if (fresh_out) *fresh_out = false;
@@ -967,14 +990,14 @@ search:
         if (!c) { c = xh_grow_commit(h, need, taken); from_bin = XNBINS; }
         if (!c) { c = xh_grow(h, need, &fresh); from_bin = XNBINS; }
     }
-    if (!c) { xh_leave(h, taken); return NULL; }
+    if (!c) { h->nlive--; xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
             h->bins[from_bin] = NULL;
             h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
         }
         c = xh_grow(h, need, &fresh);
-        if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
+        if (!c || !xh_unlink(h, c)) { h->nlive--; xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
     size_t csz = xh_csize(c);
@@ -1086,7 +1109,20 @@ static void xh_consolidate(xheap *h)
             n = xh_fast_next(c); h->nfast--; xh_clear_inuse_for_release(c); xh_release(h, c);
         }
     memset(h->fast, 0, sizeof h->fast);
-    h->nfast = 0;
+    h->nfast = 0; h->fast_bytes = 0;
+}
+/* After a free (lock held). More than 1 MiB in the fast lists goes into the bins, so that segments that are empty go back (bug: all
+ * that a program had freed stayed). From then on until the next allocation nothing stays in this thread's cache, and it happens
+ * again when more chunks are in the lists than in use: the last few would keep a segment each */
+static const size_t XFAST_KEEP = (size_t)1 << 20;
+static __attribute__((noinline, cold)) void xh_shrink(xheap *h)
+{
+    if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
+    if (h->fast_bytes <= XFAST_KEEP && h->nfast <= h->nlive) return;
+    xtc_drain(h);
+    xh_consolidate(h);
+    h->shrinking = h->seg0.next && (h->seg0.next != h->spare || h->seg0.next->next);
+    __atomic_store_n(&h->nocache, h->fixed || h->shrinking, __ATOMIC_RELAXED);
 }
 __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void *p)
 {
@@ -1096,9 +1132,8 @@ __attribute__((noinline)) static DWORD xh_free_locked(xheap *h, xchunk *c, void 
         xh_leave(h, taken);
         return ERROR_INVALID_PARAMETER;
     }
-    size_t sz = xh_csize(c);
-    if (sz < XFAST_MAX && !(h->flags & 1)) { xh_fast_next(c) = h->fast[sz >> XSHIFT]; h->fast[sz >> XSHIFT] = c; h->nfast++; }
-    else { xh_clear_inuse_for_release(c); xh_release(h, c); }
+    xh_put(h, c, !(h->flags & 1));
+    if (__builtin_expect(h->shrinking || h->fast_bytes > XFAST_KEEP, 0)) xh_shrink(h);
     xh_leave(h, taken);
     return 0;
 }
@@ -1178,7 +1213,7 @@ static inline DWORD xh_free(void *p)
     if (__builtin_expect(!h, 0)) return ERROR_INVALID_PARAMETER;
     size_t sz = xh_csize(c);
     xh_tcache *t;
-    if (sz < XALIGN * XTC_CLASSES && !h->fixed && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
+    if (sz < XALIGN * XTC_CLASSES && !__atomic_load_n(&h->nocache, __ATOMIC_RELAXED) && !(h->flags & 1) && !__atomic_load_n(&h->owner, __ATOMIC_ACQUIRE)
         && ((t = xtc_for(h)) || (t = xtc_switch(h))) && t->n[sz >> XSHIFT] < xtc_cap(sz)) {
         if (__builtin_expect(!xh_try_clear_live(c), 0))
             return ERROR_INVALID_PARAMETER;
@@ -1238,7 +1273,7 @@ static bool xh_resize_in_place(void *p, size_t n, bool commit)
             size_t k = xh_csize(nx) >> XSHIFT;
             if (xh_tcache *t = xtc_for(h); t && k < XTC_CLASSES)
                 for (xchunk **pp = &t->bin[k]; *pp; pp = &xh_fast_next(*pp))
-                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_clear_inuse_for_release(nx); xh_release(h, nx); break; }
+                    if (*pp == nx) { *pp = xh_fast_next(nx); t->n[k]--; t->total--; xh_put(h, nx, false); break; }
             if (xh_csize(nx) >= XTB_MIN) xtb_drain(h);
             if (nx == xh_next(c) && (nx->size & XH_INUSE) && (h->nfast || __atomic_load_n(&h->given, __ATOMIC_RELAXED))) xh_consolidate(h);
             nx = xh_next(c);
@@ -2516,7 +2551,7 @@ static xheap *xheap_create_internal(DWORD flags, SIZE_T initial, SIZE_T maximum,
     /* Windows RtlCreateHeap strips HEAP_TAIL_CHECKING_ENABLED (0x20), HEAP_FREE_CHECKING_ENABLED (0x40),
      * and HEAP_SHARED (0x04000000) unless enabled by NtGlobalFlag. */
     h->flags = (flags & ~0x04000060u) | dbg_flags;
-    h->fixed = maximum != 0 && !ext_base;
+    h->fixed = h->nocache = maximum != 0 && !ext_base;
     h->is_process = is_process;
     h->external_base = ext_base != nullptr;
     h->commit_routine = commit_fn;
@@ -3568,17 +3603,7 @@ static BOOL heap_walk_impl(HANDLE heap, PROCESS_HEAP_ENTRY_ *e, bool *is_lfh_out
     bool is_lfh = false;
     if (!local.lpData) {
         /* Drain calling thread's xheap cache directly under h->lock so freshly freed blocks coalesce cleanly. */
-        if (xh_tcache *t = xtc_for(h); t && t->total) {
-            for (int i = 0; i < XTC_CLASSES; i++) {
-                for (xchunk *c = t->bin[i], *n; c; c = n) {
-                    n = xh_fast_next(c);
-                    xh_clear_inuse_for_release(c);
-                    xh_release(h, c);
-                }
-                t->bin[i] = NULL; t->n[i] = 0;
-            }
-            t->total = 0;
-        }
+        xtc_drain(h);
         xtb_drain(h);
         if (lfh_tcache *tc = lfh_tc_have(h)) lfh_tc_flush(h, tc, false, true);   /* its never-used slots are no blocks */
         xh_consolidate(h);
@@ -4311,25 +4336,23 @@ extern "C" WINAPI TT_NOSP void *tt_LocalAlloc(UINT f, SIZE_T n)
     if (__builtin_expect(!p, 0)) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return p;
 }
-static inline void mem_busy_backoff(unsigned &spin)
+/* the entry of a handle, when no LocalReAlloc is at work on it (mem_handle_lock held). (Bug: who wanted it slept and looked again.)
+ * Between setting MEM_BUSY and clearing it a thread is in a no-suspend region: stopped there it would keep all others waiting */
+static pthread_cond_t mem_idle = PTHREAD_COND_INITIALIZER;
+static mem_entry *mem_from_handle_idle(void *h)
 {
-    if (spin < 64) __builtin_ia32_pause();
-    else if (spin < 128) sched_yield();
-    else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, nullptr); }
-    spin++;
+    mem_entry *m;
+    while ((m = mem_from_handle(h)) && (m->flags & MEM_BUSY)) pthread_cond_wait(&mem_idle, &mem_handle_lock);
+    return m;
 }
 static WINAPI __attribute__((noinline)) void *local_free_handle(void *h)
 {
-    for (unsigned spin = 0;;) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
-        void *p = m ? m->ptr : NULL;
-        if (m) mem_entry_release(m);
-        mem_handles_leave();
-        if (m) { if (p) tt_heap_free(p); return NULL; }
-        break;
-    }
+    mem_handles_enter();
+    mem_entry *m = mem_from_handle_idle(h);
+    void *p = m ? m->ptr : NULL;
+    if (m) mem_entry_release(m);
+    mem_handles_leave();
+    if (m) { if (p) tt_heap_free(p); return NULL; }
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return h;
 }
@@ -4362,16 +4385,12 @@ static WINAPI __attribute__((noinline, cold)) void *local_lock_moveable(void *h)
 {
     void *p = NULL;
     DWORD err = 0;
-    for (unsigned spin = 0;;) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
-        if (!m) err = ERROR_INVALID_HANDLE;
-        else if (!(p = m->ptr)) err = ERROR_DISCARDED_;
-        else if (m->lock < 0xFF) m->lock++;   /* the count saturates at GMEM_LOCKCOUNT */
-        mem_handles_leave();
-        break;
-    }
+    mem_handles_enter();
+    mem_entry *m = mem_from_handle_idle(h);
+    if (!m) err = ERROR_INVALID_HANDLE;
+    else if (!(p = m->ptr)) err = ERROR_DISCARDED_;
+    else if (m->lock < 0xFF) m->lock++;   /* the count saturates at GMEM_LOCKCOUNT */
+    mem_handles_leave();
     if (err) tt_set_last_error(err);
     return p;
 }
@@ -4406,15 +4425,11 @@ extern "C" WINAPI TT_NOSP BOOL tt_LocalUnlock(void *h)
 }
 static WINAPI __attribute__((noinline, cold)) SIZE_T local_size_moveable(void *h)
 {
-    for (unsigned spin = 0;;) {
-        mem_handles_enter();
-        mem_entry *m = mem_from_handle(h);
-        if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
-        SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
-        mem_handles_leave();
-        if (m) return n;
-        break;
-    }
+    mem_handles_enter();
+    mem_entry *m = mem_from_handle_idle(h);
+    SIZE_T n = m && m->ptr ? tt_heap_size(m->ptr) : 0;
+    mem_handles_leave();
+    if (m) return n;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return 0;
 }
@@ -4473,18 +4488,18 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
     void *ret = NULL; DWORD err = 0;
     bool zero = f & LMEM_ZEROINIT_;
     if (mem_handle_shaped(h)) {
-        for (unsigned spin = 0;;) {
+        for (;;) {
             void *old = NULL, *free_after = NULL, *moved_from = NULL, *moved_to = NULL;
             bool do_resize = false, in_place = false;
             mem_handles_enter();
-            mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
+            mem_entry *m = mem_from_handle_idle(h);
             if (!m) err = ERROR_INVALID_HANDLE;
             else if (f & LMEM_MODIFY_) { if (f & LMEM_DISCARDABLE_) m->flags |= MEM_DISCARDABLE; ret = h; }
             else if (f & LMEM_DISCARDABLE_) err = ERROR_INVALID_PARAMETER;
             else if (n) {
                 in_place = m->lock && !(f & LMEM_MOVEABLE_);
                 old = m->ptr;
+                tt_nosuspend_enter();
                 m->flags |= MEM_BUSY;   /* pin entry across unlocked alloc/copy/zero against GlobalFree+GlobalAlloc ABA */
                 do_resize = true;
             } else if ((f & LMEM_MOVEABLE_) && !m->lock) {
@@ -4583,8 +4598,14 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                     if (!np) {
                         err = ERROR_NOT_ENOUGH_MEMORY;
                     } else if (old) {
-                        if (cp) memcpy(np, old, cp);
-                        if (z) heap_zero_grown(np, old_sz, n);
+                        /* (another thread may have protected it since it was looked at: a fault of the program's, not in this region) */
+                        size_t done = 0;
+                        tt_peek_fault_vm = 0;
+                        if (!tt_poke_copy(np, old, cp, &done)) {
+                            fault_st = tt_peek_fault_vm == 1 ? (NTSTATUS)0x80000001 : STATUS_ACCESS_VIOLATION;
+                            fault_addr = (const uint8_t *)old + done;
+                            tt_heap_free(np); np = NULL;
+                        } else if (z) heap_zero_grown(np, old_sz, n);
                     }
                 }
             }
@@ -4593,6 +4614,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
             m = mem_from_handle(h);
             if (m) {
                 m->flags &= ~MEM_BUSY;
+                pthread_cond_broadcast(&mem_idle);
                 if (np) {
                     if (old) { moved_from = old; moved_to = np; free_after = old; }
                     mem_set_ptr(m, np);
@@ -4607,6 +4629,7 @@ extern "C" WINAPI void *tt_LocalReAlloc(void *h, SIZE_T n, UINT f)
                 if (!fault_st) err = ERROR_INVALID_HANDLE;
             }
             mem_handles_leave();
+            tt_nosuspend_leave();
 
             if (moved_from) heap_user_info_moved(moved_from, moved_to);
             if (free_after) tt_heap_free(free_after);
@@ -4807,14 +4830,11 @@ bool tt_global_size(void *h, size_t *n)
 {
     *n = 0;
     if (mem_handle_shaped(h)) {
-        for (unsigned spin = 0;;) {
-            mem_handles_enter();
-            mem_entry *m = mem_from_handle(h);
-            if (m && (m->flags & MEM_BUSY)) { mem_handles_leave(); mem_busy_backoff(spin); continue; }
-            if (m && m->ptr) *n = tt_heap_size(m->ptr);
-            mem_handles_leave();
-            return m != NULL;
-        }
+        mem_handles_enter();
+        mem_entry *m = mem_from_handle_idle(h);
+        if (m && m->ptr) *n = tt_heap_size(m->ptr);
+        mem_handles_leave();
+        return m != NULL;
     }
     if (!mem_fixed_valid(h)) return false;
     *n = tt_heap_size(h);
