@@ -1287,6 +1287,7 @@ static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const 
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
 {
+    if (has_crlf(verb)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return {}; }   /* it would add headers of its own */
     href h = create(K_REQUEST, ch, ctx);
     h->verb = verb.empty() ? "GET" : verb;
     h->flags = flags;

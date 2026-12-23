@@ -1083,8 +1083,10 @@ static WINAPI void *tt_WinHttpOpenRequest(void *c, const WCHAR *verb, const WCHA
         tt_set_last_error(ERROR_WINHTTP(17) /* ERROR_WINHTTP_OPERATION_CANCELLED */);
         return nullptr;
     }
+    std::string v = verb && *verb ? u8(verb) : "GET";
+    if (v.find_first_of("\r\n ") != std::string::npos) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* q1440.winhttp.OpenRequest.verb_*; the referrer goes out as it is */
     href h = create(K_REQUEST, ch.get());
-    h->verb = verb && *verb ? u8(verb) : "GET";
+    h->verb = std::move(v);
     h->secure = flags & 0x00800000;   /* WINHTTP_FLAG_SECURE */
     WORD port = ch->port ? ch->port : h->secure ? 443 : 80;
     std::string host = ch->host.find(':') != std::string::npos ? "[" + ch->host + "]" : ch->host;
