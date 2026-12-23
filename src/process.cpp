@@ -2072,6 +2072,9 @@ static uint8_t *end_stack_enter(tt_thread *t)
     if (win_stack_alloc(&lo, END_STACK_SIZE, 0x10000u, 0)) return nullptr;
     uint8_t *base = (uint8_t *)lo + END_STACK_SIZE;
     teb_set_stack(t, lo, base - 0x10000u, base);
+#ifndef __x86_64__
+    first_frames_build(t, (uintptr_t)base);
+#endif
     return (uint8_t *)lo;
 }
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
@@ -2110,12 +2113,18 @@ static void *thread_trampoline(void *p)
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
     void *const orig_dealloc = *(void **)(t->teb + TEB_DeallocationStack);
+#ifndef __x86_64__
+    void *const orig_chain = *(void **)(t->teb + TEB_ExceptionList);   /* first_frames_build's records */
+#endif
     /* the TEB describes the thread's own stack again */
     auto own_teb = [&] {
 #ifdef __x86_64__
         if (t->win_stack) { win_stack_restore_teb(t); return; }
 #endif
         teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
+#ifndef __x86_64__
+        *(void **)(t->teb + TEB_ExceptionList) = orig_chain;
+#endif
     };
     uintptr_t end_sp = t->init_sp;   /* where the program's code runs at the thread's end (win_stack_call); 0: end_stack_enter */
     uint32_t st;
@@ -2309,7 +2318,7 @@ static void *thread_trampoline(void *p)
     t->exit_code = code;
     {
         uint8_t *const volatile end_stack = end_sp ? nullptr : end_stack_enter(t);
-        if (!end_sp) end_sp = end_stack ? (uintptr_t)end_stack + END_STACK_SIZE : t->init_sp;
+        if (!end_sp) end_sp = end_stack ? stack_entry_sp((uintptr_t)end_stack + END_STACK_SIZE) : t->init_sp;
         sigjmp_buf td_jb;
         tt_teardown_exit_jmp = &td_jb;
         if (!sigsetjmp(td_jb, 0)) {
