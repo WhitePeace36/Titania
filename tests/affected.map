@@ -8845,6 +8845,8 @@ src/ws2_32.cpp                 ^test_sockets_1440\b
 src/ws2_32_sock.cpp            ^test_sockets_1440\b
 src/ws2_32_ext.cpp             ^test_sockets_1440\b
 src/ws2_32_internal.h          ^test_sockets_1440\b
+src/ws2_32_dns.cpp             ^test_sockets_1440\b
+src/ws2_32_ws1.cpp             ^test_sockets_1440\b
 tests/test_sockets_1440.c      ^test_sockets_1440\b
 # test_net_state_1440 (tests/net_state_wakes.sh): what a socket still knows after a call that ended early
 src/ws2_32.cpp                 ^(test_net_state_1440|net_state_wakes)\b

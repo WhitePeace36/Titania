@@ -1,7 +1,8 @@
 /* Sockets, Wave 1440. Only over loopback; wake-ups are counted, no time is measured. One argument per run line:
  *   waits      recv, send and TransmitFile behind queued overlapped calls sleep until those are done, and everything that ends
  *              such a wait still ends it (T-K); the last close ends a stream receive with 10053 (sweep162 closesocket_during.*)
- *   order      overlapped calls of several sockets: the order of one socket, cancelling, a thread that ends */
+ *   order      overlapped calls of several sockets: the order of one socket, cancelling, a thread that ends
+ *   answers    OWN-8, as recorded (sweep162 select, arrays, connect.refused, names, options.fragment) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -192,9 +193,72 @@ static void part_order(void)
     closesocket(t); CloseHandle(port);
 }
 
+/* ---- answers */
+#define ERR(call, want) do { WSASetLastError(0); int r_ = (call), e_ = WSAGetLastError(); CHECK(r_ == SOCKET_ERROR && e_ == (want), "%d, error %d", r_, e_); } while (0)
+static void part_answers(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    static const struct timeval over[] = { { 0, -1 }, { -1, -1 }, { -1, 0 }, { (-2147483647 - 1), 0 }, { -5, 500000 }, { -1, 1000000 }, { 0, (-2147483647 - 1) }, { (-2147483647 - 1), (-2147483647 - 1) } };
+    for (unsigned i = 0; i < sizeof over / sizeof *over; i++) {
+        fd_set r; struct timeval tv = over[i];
+        FD_ZERO(&r); FD_SET(s, &r); WSASetLastError(5);
+        CHECK(!select(0, &r, NULL, NULL, &tv) && !WSAGetLastError() && !r.fd_count, "row %u", i);
+        FD_ZERO(&r); FD_SET(c, &r);
+        CHECK(select(0, NULL, &r, NULL, &tv) == 1 && r.fd_count == 1, "row %u, ready", i);
+    }
+    /* seconds and microseconds are added: ready data ends the first at once, 1 s - 0.9 s is waited out */
+    fd_set r; struct timeval tv = { 1, -900000 }; FD_ZERO(&r); FD_SET(s, &r);
+    ULONGLONG t = GetTickCount64();
+    CHECK(!select(0, &r, NULL, NULL, &tv) && GetTickCount64() - t >= 85, "{1,-900000}: %llu ms", GetTickCount64() - t);
+
+    SOCKET fresh = socket(AF_INET, SOCK_STREAM, 0), u = udp4(); struct sockaddr_in a = loop4(port_of(u)); char b[4] = "abc"; WSABUF wb = { 3, b }; DWORD n;
+    for (int o = 0; o < 2; o++) {
+        WSAOVERLAPPED ov = { 0 }, *p = o ? &ov : NULL;
+        static const DWORD counts[] = { 0, 0x20000001, 0x7FFFFFFF, 0xFFFFFFFF };
+        for (int k = 0; k < 6; k++) {
+            WSABUF *w = k < 4 ? &wb : NULL; DWORD cnt = k < 4 ? counts[k] : k - 4;
+            ERR(WSASend(c, w, cnt, &n, 0, p, NULL), WSAEINVAL); ERR(WSASend(fresh, w, cnt, &n, 0, p, NULL), WSAENOTCONN); ERR(WSASend(u, w, cnt, &n, 0, p, NULL), WSAENOTCONN);
+            ERR(WSASendTo(c, w, cnt, &n, 0, NULL, 0, p, NULL), WSAEINVAL); ERR(WSASendTo(u, w, cnt, &n, 0, (struct sockaddr *)&a, sizeof a, p, NULL), WSAEINVAL);
+        }
+    }
+    closesocket(fresh); closesocket(c); closesocket(s);
+
+    a = loop4(port_of(u)); int v = -1, l = sizeof v;   /* a UDP port: nobody listens there for TCP */
+    c = socket(AF_INET, SOCK_STREAM, 0);
+    ERR(connect(c, (struct sockaddr *)&a, sizeof a), WSAECONNREFUSED);
+    CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&v, &l) && !v, "blocking connect: SO_ERROR %d", v);
+    closesocket(c); c = socket(AF_INET, SOCK_STREAM, 0); u_long one = 1; ioctlsocket(c, FIONBIO, &one);
+    ERR(connect(c, (struct sockaddr *)&a, sizeof a), WSAEWOULDBLOCK);
+    FD_ZERO(&r); FD_SET(c, &r); tv.tv_sec = 5; tv.tv_usec = 0;
+    CHECK(select(0, NULL, NULL, &r, &tv) == 1, "refused");
+    for (int k = 0; k < 2; k++) CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&v, &l) && v == WSAECONNREFUSED, "non-blocking connect: SO_ERROR %d", v);
+    closesocket(c);
+
+    for (int df = 0; df < 2; df++) for (int md = 1; md <= 3; md++) {
+        c = socket(AF_INET, SOCK_DGRAM, 0); v = df;
+        CHECK(!setsockopt(c, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, sizeof v), "IP_DONTFRAGMENT");
+        v = md; ERR(setsockopt(c, IPPROTO_IP, 71 /* IP_MTU_DISCOVER */, (char *)&v, sizeof v), WSAEINVAL);
+        CHECK(!getsockopt(c, IPPROTO_IP, IP_DONTFRAGMENT, (char *)&v, &l) && v == df, "IP_DONTFRAGMENT %d", v);
+        closesocket(c);
+    }
+
+    a = loop4(htons(80));
+    for (int size = 0; size <= 11; size++) {
+        char h[16], sv[16]; WCHAR hw[16], sw[16]; memset(h, '#', sizeof h); memset(sv, '#', sizeof sv);
+        for (int i = 0; i < 16; i++) hw[i] = sw[i] = '#';
+        int want = size && size < 10 ? ERROR_INSUFFICIENT_BUFFER : 0, got = getnameinfo((struct sockaddr *)&a, sizeof a, h, size, sv, 16, NI_NUMERICHOST | NI_NUMERICSERV), len = size < 10 ? size : 10;
+        CHECK(got == want && !memcmp(h, "127.0.0.1", len) && h[len] == '#', "host %d: %d", size, got);
+        want = size < 10 ? WSAEFAULT : 0; got = GetNameInfoW((struct sockaddr *)&a, sizeof a, hw, size, NULL, 0, NI_NUMERICHOST | NI_NUMERICSERV);
+        CHECK(got == want && (want ? hw[0] == '#' : !wcscmp(hw, L"127.0.0.1")), "hostW %d: %d", size, got);
+        want = size && size < 5 ? ERROR_INSUFFICIENT_BUFFER : 0; got = GetNameInfoW((struct sockaddr *)&a, sizeof a, NULL, 0, sw, size, 0); len = size < 5 ? size : 5;
+        CHECK(got == want && !memcmp(sw, L"http", len * 2) && sw[len] == '#', "serviceW %d: %d", size, got);
+    }
+    closesocket(u);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*fn)(void); } parts[] = { { "waits", part_waits }, { "order", part_order } };
+    static const struct { const char *name; void (*fn)(void); } parts[] = { { "waits", part_waits }, { "order", part_order }, { "answers", part_answers } };
     WSADATA wd;
     CHECK(!WSAStartup(MAKEWORD(2, 2), &wd), "WSAStartup");
     for (unsigned i = 0; i < sizeof parts / sizeof *parts; i++) {

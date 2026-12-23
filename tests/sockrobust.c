@@ -1216,7 +1216,7 @@ static void buffer_arrays(void)
     bind(srv, (struct sockaddr *)&sa, sizeof sa); getsockname(srv, (struct sockaddr *)&sa, &n);
     CHECK(!connect(u, (struct sockaddr *)&sa, sizeof sa));
     DWORD sent = 0, got = 0, flags = 0; char buf[64];
-    EXPECT_ERR(WSASend(u, null_ptr, 1, &sent, 0, NULL, NULL), WSAEFAULT);
+    EXPECT_ERR(WSASend(u, null_ptr, 1, &sent, 0, NULL, NULL), WSAEINVAL);   /* (Win11 26100, sockrobust:1211) */
     WSABUF one = { 4, "abcd" };
     EXPECT_ERR(WSASend(u, &one, 0x7fffffff, &sent, 0, NULL, NULL), WSAEINVAL);   /* bug: the vector allocation aborted (Win11 26100: as wave_950:66) */
     /* more buffers than the small array: one datagram, in order */
@@ -1456,16 +1456,15 @@ static void select_large_and_timeval(void)
     tv.tv_sec = 0; tv.tv_usec = 100000;
     r = select(0, NULL, (fd_set *)&ws, NULL, &tv);
     CHECK(r == N && ws.fd_count == N && __WSAFDIsSet(socks[79], (fd_set *)&ws) != 0);
-    /* a negative timeval is no infinite wait: { -1, 0 } is over at once without an error (Win11 26100,
-     * test_opt_ws2_select_1440:143), the others fail with WSAEINVAL */
+    /* a negative timeval is no infinite wait: it is over at once without an error (Win11 26100 sweep162 select.idle_socket.*) */
     static const struct timeval bad_tvs[] = {
         { -1, 0 }, { 0, -1 }, { -1, -1 }, { INT_MIN, 0 }, { 0, INT_MIN }, { -5, 500000 }
     };
     for (unsigned i = 0; i < sizeof bad_tvs / sizeof *bad_tvs; i++) {
         fd_set r1; FD_ZERO(&r1); FD_SET(socks[1], &r1);
         struct timeval btv = bad_tvs[i];
-        if (i == 0) { DWORD t = GetTickCount(); CHECK(select(0, &r1, NULL, NULL, &btv) == 0 && !r1.fd_count && GetTickCount() - t < 1000); }
-        else EXPECT_ERR(select(0, &r1, NULL, NULL, &btv), WSAEINVAL);
+        WSASetLastError(5);
+        DWORD t = GetTickCount(); CHECK(select(0, &r1, NULL, NULL, &btv) == 0 && !WSAGetLastError() && !r1.fd_count && GetTickCount() - t < 1000);
     }
     /* huge positive timeval must not overflow 32-bit ms into negative/infinite or WSAEINVAL */
     static const struct timeval big_tvs[] = {

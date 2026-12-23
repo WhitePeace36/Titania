@@ -1070,7 +1070,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX && r.s->nonblock;   /* (a blocking one is not recorded) */
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX || (!r.s->nonblock && !r.s->afd_polls);   /* (Win11 26100 sweep162 connect.refused; with an AFD poll waiting not recorded) */
         pthread_mutex_unlock(&r.s->m);
     }
     /* an IPv4 address on a UDP socket for IPv6 only (the host says ENETUNREACH). TCP is not recorded. */
@@ -1840,8 +1840,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         return 0;
     }
     case 71: {
-        /* IP_PMTUDISC_DONT is refused once IP_DONTFRAGMENT was set, to either value (Win11 26100; DO and PROBE are not recorded) */
-        if (v < 1 || v > 3 || (v == 2 && emu_get(r.s, 0, 14))) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        /* refused once IP_DONTFRAGMENT was set, to either value (Win11 26100 sweep162 options.fragment) */
+        if (v < 1 || v > 3 || emu_get(r.s, 0, 14)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         int p = pmtud_in(v);
         if (sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p)) return SOCKET_ERROR;
         emu_set(r.s, 0, 71, v);
@@ -2289,10 +2289,8 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     int64_t timeout_ns = -1;
     if (tv) {
         if (!user_readable(tv, sizeof *tv)) return fault();
-        LONG sec = tv->tv_sec, usec = tv->tv_usec;
-        if (sec == -1 && !usec) sec = 0;   /* over at once, no error (Win11 26100); other negative times are not recorded */
-        if (sec < 0 || usec < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        timeout_ns = sec * 1000000000LL + usec * 1000LL;   /* (two LONGs do not overflow this) */
+        /* the sum counts; none or less is over at once, no error (Win11 26100 sweep162 select). Two LONGs do not overflow this. */
+        timeout_ns = std::max<int64_t>(tv->tv_sec * 1000000000LL + tv->tv_usec * 1000LL, 0);
     }
     /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
     pollfd psmall[8]; std::vector<pollfd> pbig;
@@ -2598,6 +2596,7 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
             }
         }
     }
+    if (__builtin_expect(!n || !bufs, 0)) { set_wsa(send_connected(r.s, r.fd, tl) ? WSAEINVAL : WSAENOTCONN); return SOCKET_ERROR; }   /* (Win11 26100 sweep162 arrays) */
     if (ov && !r.s->sync_io) {
         DWORD local_sent = 0;
         int rc = submit_send_ov(r.o.get(), r.s, bufs, n, (int)(flags & 1), tl ? &ss : nullptr, tl, nullptr, 0, ov, cb, sent ? sent : &local_sent);

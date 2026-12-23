@@ -538,20 +538,16 @@ WINAPI int tt_ws2::tt_getnameinfo(const void *sa, int salen, char *host, DWORD h
     if (flags & 0x01) f |= NI_NOFQDN; if (flags & 0x02) f |= NI_NUMERICHOST; if (flags & 0x04) f |= NI_NAMEREQD;
     if (flags & 0x10) f |= NI_DGRAM;
     f |= NI_NUMERICSERV;
-    bool want_s = serv && sl;
+    bool want_h = host && hl, want_s = serv && sl;
     bool db_serv = want_s && !(flags & 0x08);   /* a service name comes from Windows' services database below, not the host's */
-    char sv[NI_MAXSERV];
-    if ((host && hl) || !db_serv)
-        if (int r = getnameinfo((sockaddr *)&ss, n, host, hl, db_serv || !want_s ? nullptr : sv, db_serv || !want_s ? 0 : sizeof sv, f)) { int e = eai_to_wsa(r); set_wsa(e); return e; }
+    char h[NI_MAXHOST], sv[NI_MAXSERV];
+    if (want_h || !db_serv)
+        if (int r = getnameinfo((sockaddr *)&ss, n, want_h ? h : nullptr, want_h ? sizeof h : 0, db_serv || !want_s ? nullptr : sv, db_serv || !want_s ? 0 : sizeof sv, f)) { int e = eai_to_wsa(r); set_wsa(e); return e; }
     if (db_serv)
         if (int e = serv_port_name(((sockaddr_in *)&ss)->sin_port, flags & 0x10, sv, sizeof sv)) { set_wsa(e); return e; }   /* (sin6_port: same offset) */
-    if (want_s) {
-        /* a service that does not fit: ERROR_INSUFFICIENT_BUFFER, and the buffer holds its first characters without a NUL
-         * (Win11 26100; a short host buffer is not recorded and fails as before) */
-        size_t len = strlen(sv) + 1;
-        memcpy(serv, sv, std::min<size_t>(len, sl));
-        if (len > sl) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
-    }
+    /* a text that does not fit: ERROR_INSUFFICIENT_BUFFER, and the buffer holds its first characters without a NUL (Win11 26100) */
+    auto put = [](char *out, DWORD cap, const char *s) { size_t len = strlen(s) + 1; memcpy(out, s, std::min<size_t>(len, cap)); return len <= cap; };
+    if ((want_h && !put(host, hl, h)) || (want_s && !put(serv, sl, sv))) { set_wsa(ERROR_INSUFFICIENT_BUFFER); return ERROR_INSUFFICIENT_BUFFER; }
     set_wsa(0);   /* Windows clears it on success (bug: an earlier call's error stayed) */
     return 0;
 }
