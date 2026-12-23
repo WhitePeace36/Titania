@@ -10041,3 +10041,15 @@ src/file.cpp                                 ^test_ww_answers_1440 log\b
 src/kernel32_heap.cpp          ^test_heap_search_1440\b
 tests/test_heap_search_1440.c  ^test_heap_search_1440\b
 tests/step_count.py            ^test_heap_search_1440\b
+src/util/disp_table.h                        ^test_script_objects_1440\b
+src/msxml.cpp                                ^test_script_objects_1440 (xml|script)\b
+src/msxml_http.cpp                           ^test_script_objects_1440 (http|script)\b
+src/hnetcfg.cpp                              ^test_script_objects_1440 (fw|script)\b
+src/ieframe_webbrowser.cpp                   ^test_script_objects_1440 (ie|script)\b
+src/shell32_pidl.cpp                         ^test_script_objects_1440 (shell|folders)\b
+src/misc.cpp                                 ^test_script_objects_1440 folders\b
+src/p4_com_classes.cpp                       ^test_script_objects_1440 (stream|const|script)\b
+src/p2_launcher_ui_classes.cpp               ^test_script_objects_1440 (shell|folders|script)\b
+src/shell32_menu.cpp                         ^test_script_objects_1440 shell\b
+src/http.cpp                                 ^test_script_objects_1440 http\b
+tests/test_script_objects_1440.c             ^test_script_objects_1440\b
