@@ -9131,6 +9131,7 @@ src/iocp.cpp                   ^test_frame_trace_1440\b
 src/dcomp.cpp                  ^test_dcomp_alpha_1440\b
 src/dcomp_animator.inc         ^test_dcomp_alpha_1440\b
 src/vulkan.cpp                 ^test_dcomp_alpha_1440\b
+src/opengl.cpp                 ^test_dcomp_alpha_1440\b
 src/wayland_foreign.cpp        ^test_dcomp_alpha_1440\b
 tests/test_dcomp_alpha_1440.cpp ^test_dcomp_alpha_1440\b
 tests/opaque_wire.awk          ^test_dcomp_alpha_1440\b

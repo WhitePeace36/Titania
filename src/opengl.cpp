@@ -116,7 +116,7 @@ struct pixfmt {
 static pthread_once_t gl_once = PTHREAD_ONCE_INIT;
 static pthread_mutex_t gl_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gl_cond;
-static bool gl_ok, gl_wayland, has_no_config, has_colorspace, has_no_error, pbuf_has_no_config;
+static bool gl_ok, gl_wayland, has_no_config, has_colorspace, has_present_opaque, has_no_error, pbuf_has_no_config;
 static EGLDisplay dpy = EGL_NO_DISPLAY, pbuf_dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
@@ -966,6 +966,7 @@ static void gl_init()
     const char *ext = h_eglQueryString(dpy, EGL_EXTENSIONS);
     has_no_config = ext && strstr(ext, "EGL_KHR_no_config_context");
     has_colorspace = ext && strstr(ext, "EGL_KHR_gl_colorspace");
+    has_present_opaque = ext && strstr(ext, "EGL_EXT_present_opaque");
     has_no_error = ext && strstr(ext, "EGL_KHR_create_context_no_error");
     if (gl_wayland) {
         EGLDisplay sld = h_eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, NULL);
@@ -2213,7 +2214,8 @@ static glsurf *surface_for(HWND hwnd, DWORD *err, EGLDisplay want_edpy = EGL_NO_
             s->wl_child = ch;
             s->wls = is_child ? nullptr : wls;
             s->ew = h_wl_egl_window_create(wls, s->w, s->h);
-            EGLAttrib a[] = { EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE };
+            /* a window is opaque on Windows whatever alpha its pixels have (without this the parent shone through) */
+            EGLAttrib a[] = { EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, f.alpha && has_present_opaque ? 0x31DF /* EGL_PRESENT_OPAQUE_EXT */ : EGL_NONE, EGL_TRUE, EGL_NONE };
             s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, has_colorspace ? a : a + 2);
             if (s->surf == EGL_NO_SURFACE && has_colorspace) s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, a + 2);
             if (s->surf == EGL_NO_SURFACE) {

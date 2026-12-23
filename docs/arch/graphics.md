@@ -125,8 +125,8 @@ PE-side GL would only add work.
   hundreds of ns.
 - Pixel formats are a fixed list (depth/stencil 24/8, 24/0, 16/0, 0/0; single and double
   buffered; 0/2/4/8 samples), each matched to an EGL config at startup. On Wayland the
-  configs are XRGB (opaque, eligible for direct scanout); `cAlphaBits` still reports 8, like
-  Windows ICDs. Surfaces are sRGB-capable when `EGL_KHR_gl_colorspace` exists, so
+  configs are XRGB (opaque, eligible for direct scanout) first; those with alpha, for programs that ask for
+  it, are presented opaque all the same (`EGL_EXT_present_opaque`), as Windows does with a window's pixels. Surfaces are sRGB-capable when `EGL_KHR_gl_colorspace` exists, so
   `GL_FRAMEBUFFER_SRGB` works as on Windows.
 - Contexts are created with `EGL_KHR_no_config_context`. `wglCreateContext` gives the newest
   compatibility profile. `wglCreateContextAttribsARB` maps version, profile (core, compat,
