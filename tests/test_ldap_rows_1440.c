@@ -47,14 +47,15 @@ static int take(SOCKET s, void *b, int n)
     LeaveCriticalSection(&g_lk);
     return r;
 }
-static BOOL password_seen(void)
+static int times_seen(const char *what)
 {
-    BOOL yes = FALSE;
+    int n = 0, l = (int)strlen(what);
     EnterCriticalSection(&g_lk);
-    for (int i = 0; i + (int)sizeof PASSWORD - 1 <= g_raw_n; i++) yes |= !memcmp(g_raw + i, PASSWORD, sizeof PASSWORD - 1);
+    for (int i = 0; i + l <= g_raw_n; i++) n += !memcmp(g_raw + i, what, l);
     LeaveCriticalSection(&g_lk);
-    return yes;
+    return n;
 }
+static BOOL password_seen(void) { return times_seen(PASSWORD) > 0; }
 static BOOL full(SOCKET s, unsigned char *b, int n)
 {
     for (int r; n; b += r, n -= r) if ((r = take(s, b, n)) <= 0) return FALSE;
@@ -601,24 +602,18 @@ static void reconnect_rows(void)
         check_log("a bind behind the loss", log[i]);
         end_session();
     }
-    /* not recorded: a server that refuses the bind now is asked once, and one with another name never sees the password */
-    for (int host = 0; host < 2; host++) {
-        char *other = "127.0.0.1";
-        new_session(0);
-        CHECK(bind_secret() == LDAP_SUCCESS, "bind");
-        lose();
-        g_raw_n = 0;
-        if (host) CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &other) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
-        else g_mode = BAD_BIND;
-        ULONG c1 = compare();
-        g_mode = NORMAL;
-        ULONG c2 = compare();
-        CHECK(c1 == LDAP_SERVER_DOWN && c2 == LDAP_SERVER_DOWN, "the bind %s: compare %lu %lu", host ? "was for another host" : "is refused", c1, c2);
-        check_log("a bind that is not repeated", host ? " c1:bind" : " c1:bind c2:bind");
-        CHECK(!host || !password_seen(), "the password went to another host");
-        CHECK(bind_secret() == LDAP_SUCCESS && compare() == LDAP_COMPARE_TRUE, "a new bind");
-        end_session();
-    }
+    /* RECORDED: q1440.ldap_a.lost.bound.the_repeated_bind_is_refused.compare: it is asked once. Not recorded: the new bind behind it */
+    new_session(0);
+    CHECK(bind_secret() == LDAP_SUCCESS, "bind");
+    lose();
+    g_mode = BAD_BIND;
+    ULONG r1 = compare();
+    g_mode = NORMAL;
+    ULONG r2 = compare();
+    CHECK(r1 == LDAP_SERVER_DOWN && r2 == LDAP_SERVER_DOWN, "the bind is refused: compare %lu %lu", r1, r2);
+    check_log("a bind that is not repeated", " c1:bind c2:bind");
+    CHECK(bind_secret() == LDAP_SUCCESS && compare() == LDAP_COMPARE_TRUE, "a new bind");
+    end_session();
     /* RECORDED: q1440.ldap.ldap_stop_tls_s.on_a_plain_connection */
     bound_session("ldap_stop_tls_s without TLS");
     BOOLEAN stopped = ldap_stop_tls_s(g_ld);
@@ -628,10 +623,8 @@ static void reconnect_rows(void)
 }
 
 /* ---- a password goes to the host it was given for and to no other: a session that is connected keeps its name (RECORDED:
- * q1440.ldap_b.name.*, sweep226_oracle.c: 53 and the old name; bind_secret() before it, compare() or a search behind it). Behind a
- * loss or before the first connection it can be changed (not recorded): then nothing goes to the new host before the next bind. Here
- * that is the same server under another name. (Bug: a bind that was answered after LDAP_OPT_HOST_NAME was set was repeated at the
- * new host.) ---- */
+ * q1440.ldap_b.name.*, sweep226_oracle.c: 53 and the old name; bind_secret() before it, compare() or a search behind it). The new name
+ * is the same server here. (Bug: a bind that was answered after LDAP_OPT_HOST_NAME was set was repeated at the new host.) ---- */
 static void rename_host(LDAP *ld, ULONG want)
 {
     char other[40], *host = other, *now = NULL;
@@ -672,6 +665,104 @@ static ULONG fetch_bind(ULONG id)
     struct l_timeval t = { 2, 0 };
     ULONG rc = ldap_result(g_ld, id, LDAP_MSG_ALL, &t, &res);
     return rc == LDAP_RES_BIND ? ldap_result2error(g_ld, res, TRUE) : 1000 + rc;
+}
+
+/* another server, where nobody listens yet */
+static SOCKET late_server(const char *ip, char *port)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = inet_addr(ip) };
+    int al = sizeof a;
+    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(l, (void *)&a, sizeof a) && !getsockname(l, (void *)&a, &al), "bind");
+    sprintf(port, "%s:%d", ip, ntohs(a.sin_port));
+    return l;
+}
+static BOOL nobody_came(SOCKET l)
+{
+    fd_set f;
+    struct timeval none = { 0, 0 };
+    FD_ZERO(&f);
+    FD_SET(l, &f);
+    return select(0, &f, NULL, NULL, &none) == 0;
+}
+static char g_got[100];
+static void step(ULONG rc) { sprintf(g_got + strlen(g_got), " %lu", rc); }
+
+/* ---- RECORDED: q1440.ldap_d.set_name.* (sweep253_oracle.c, x64 = x86; the row behind StartTLS is in tls_rows): a session that ever had
+ * a connection keeps its name and the last error; a bind as the first call behind a loss gives 52 and does not go out; the loss
+ * of a connection that has replaced another one ends the session: 52 once, then 81 ---- */
+enum { NEVER_CONNECTED, CONNECTED_LOST, BOUND_LOST, LOST_AND_BIND_FAILS, LOST_COMPARED_LOST };
+static void set_name_rows(void)
+{
+    static const struct { int before; BOOL binds, off; const char *got; int first, passwords; const char *log; } row[] = {   /* got: before, set, last error, then */
+        { NEVER_CONNECTED, TRUE, FALSE, " 0 82 0 6", 0, 1, " c1:bind c1:compare" },
+        { NEVER_CONNECTED, FALSE, FALSE, " 0 82 6 6", 0, 0, " c1:compare c1:compare" },
+        { NEVER_CONNECTED, TRUE, TRUE, " 0 82 0 6", 0, 1, " c1:bind c1:compare" },
+        { CONNECTED_LOST, TRUE, FALSE, " 0 53 0 52 6", 0, 0, " c2:compare" },
+        { CONNECTED_LOST, FALSE, FALSE, " 0 53 0 6 6", 0, 0, " c2:compare c2:compare" },
+        { CONNECTED_LOST, TRUE, TRUE, " 0 53 0 81 81", 0, 0, "" },
+        { BOUND_LOST, TRUE, FALSE, " 0 53 0 52 6", 1, 0, " c1:bind c2:compare" },
+        { BOUND_LOST, FALSE, FALSE, " 0 53 0 6 6", 2, 0, " c1:bind c2:bind c2:compare c2:compare" },
+        { BOUND_LOST, TRUE, TRUE, " 0 53 0 81 81", 1, 0, " c1:bind" },
+        { LOST_AND_BIND_FAILS, TRUE, FALSE, " 0 52 53 52 0 6", 1, 1, " c1:bind c2:bind c2:compare" },
+        { LOST_AND_BIND_FAILS, FALSE, FALSE, " 0 52 53 52 6 6", 1, 0, " c1:bind c2:compare c2:compare" },
+        { LOST_AND_BIND_FAILS, TRUE, TRUE, " 0 81 53 81 81 81", 1, 0, " c1:bind" },
+        { LOST_COMPARED_LOST, TRUE, FALSE, " 0 6 53 6 52 81", 2, 0, " c1:bind c2:bind c2:compare" },
+        { LOST_COMPARED_LOST, FALSE, FALSE, " 0 6 53 6 52 81", 2, 0, " c1:bind c2:bind c2:compare" },
+        { LOST_COMPARED_LOST, TRUE, TRUE, " 0 81 53 81 81 81", 1, 0, " c1:bind" } };
+    ULONG off = 0;
+    for (int i = 0; i < (int)(sizeof row / sizeof *row); i++) {
+        const int before = row[i].before;
+        char name[60], where[60], *to = where, *now = NULL;
+        sprintf(name, "set_name, row %d", i);
+        SOCKET l = late_server("127.0.0.2", where);
+        CHECK(!listen(l, 5), "listen");
+        new_session(0);
+        if (row[i].off) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_AUTO_RECONNECT, &off) == LDAP_SUCCESS, "LDAP_OPT_AUTO_RECONNECT");
+        g_got[0] = 0;
+        if (before == CONNECTED_LOST) { step(ldap_connect(g_ld, NULL)); connections(); }
+        if (before >= BOUND_LOST) step(ldap_simple_bind_sA(g_ld, "cn=q", "first"));
+        if (before) lose();
+        if (before == LOST_AND_BIND_FAILS) step(bind_secret());
+        if (before == LOST_COMPARED_LOST) { step(compare()); if (!row[i].off) lose(); }
+        step(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &to));
+        step(LdapGetLastError());
+        ULONG rc = ldap_get_option(g_ld, LDAP_OPT_HOST_NAME, &now);
+        CHECK(!rc && now && !strcmp(now, before ? "127.0.0.1" : where), "%s: the name is %s", name, now ? now : "gone");
+        if (!before) CloseHandle(CreateThread(NULL, 0, acceptor, (void *)l, 0, NULL));
+        step(row[i].binds ? bind_secret() : compare());
+        step(compare());
+        CHECK(!strcmp(g_got, row[i].got), "%s:%s, not%s", name, g_got, row[i].got);
+        check_log(name, row[i].log);
+        CHECK(times_seen("first") == row[i].first && times_seen(PASSWORD) == row[i].passwords, "%s: the server got the passwords %d and %d times", name, times_seen("first"), times_seen(PASSWORD));
+        CHECK(!before || nobody_came(l), "%s: a connection to the new name", name);
+        end_session();
+        if (before) closesocket(l);
+    }
+}
+/* RECORDED: q1440.ldap_d.list.*.bind (the rows with StartTLS are in nobody_rows): of a list of servers the one that listens gets the bind
+ * again behind the first loss; behind the second one nobody gets anything, not the other one either, which listens by then. */
+static void list_rows(void)
+{
+    for (int i = 0; i < 4; i++) {
+        char list[120], other[60], *q = list;
+        SOCKET l = late_server(i & 1 ? "127.0.0.1" : "127.0.0.2", other);
+        if (i & 2) sprintf(list, "127.0.0.1:%d %s", g_port, other); else sprintf(list, "%s 127.0.0.1:%d", other, g_port);
+        new_session(0);
+        CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &q) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+        g_got[0] = 0;
+        step(bind_secret()); step(compare());
+        lose();
+        step(compare());
+        CHECK(!listen(l, 5), "listen");
+        CloseHandle(CreateThread(NULL, 0, acceptor, (void *)l, 0, NULL));   /* (what it gets is in the same log) */
+        lose();
+        step(compare()); step(compare()); step(bind_secret()); step(compare());
+        CHECK(!strcmp(g_got, " 0 6 6 52 81 81 81"), "%s:%s", list, g_got);
+        check_log(list, " c1:bind c1:compare c2:bind c2:compare");
+        CHECK(times_seen(PASSWORD) == 2 && connections() == 2, "%s: the password came %d times, on %ld connections", list, times_seen(PASSWORD), g_conns);
+        end_session();
+    }
 }
 
 /* ---- a password does not stay in our memory (TL-12): as long as the session may have to repeat the bind there is one copy, and
@@ -738,6 +829,15 @@ static void memory_rows(void)
         CHECK(b == LDAP_SUCCESS && rc == LDAP_COMPARE_TRUE && before == 1 && after == 1, "wide %d: bind %lu, compare %lu, the password %d times in memory before ldap_result, %d behind it", wide, b, rc, before, after);
         end_session();
         CHECK((after = copies()) == 0, "wide %d: the password %d times in memory behind ldap_unbind", wide, after);
+
+        /* it was repeated: the session ends with that connection, and nobody sends it once more */
+        new_session(0);
+        b = fetch_bind(wide ? ldap_simple_bindW(g_ld, dnw, (WCHAR *)SECRET(L)) : ldap_simple_bindA(g_ld, "cn=q", SECRET()));
+        lose();
+        rc = compare();
+        after = copies();
+        CHECK(b == LDAP_SUCCESS && rc == LDAP_COMPARE_TRUE && after == 0, "wide %d: bind %lu, compare %lu, the password %d times in memory behind the repeated bind", wide, b, rc, after);
+        end_session();
 
         /* the server refuses it, or closes without an answer: nobody will send it again */
         for (int lost = 0; lost < 2; lost++) {
@@ -816,22 +916,23 @@ static void password_rows(void)
     end_session();
     g_lost = 0;
 
-    /* the server closes without an answer to the bind, and the other host sends the answer. (Bug: it counted, and the password went there) */
+    /* the server closes without an answer to the bind, and sends the answer on the next connection. (Bug: it counted, and the password
+     * went out there) */
     new_session(0);
     CHECK((c = ldap_connect(g_ld, NULL)) == LDAP_SUCCESS, "ldap_connect: %lu", c);
     g_mode = HANG_UP;
     g_old = ldap_simple_bindA(g_ld, "cn=q", PASSWORD);
-    check_log("a yes from the other host", " c1:bind");
+    check_log("a yes on the next connection", " c1:bind");
     for (int i = 0; i < 300 && g_live; i++) Sleep(10);
-    rename_host(g_ld, LDAP_SUCCESS);
+    rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
     g_raw_n = 0;
     g_mode = OLD_ANSWER;
     c = compare();
-    ULONG then = compare();
+    ULONG then = compare();   /* (the second loss) */
     b = fetch_bind(g_old);
-    CHECK(c == LDAP_SERVER_DOWN && then == LDAP_COMPARE_TRUE && b == 999, "a yes from the other host: compare %lu %lu, the bind %lu", c, then, b);
-    CHECK(!password_seen(), "a yes from the other host: it got the password");
-    check_log("a yes from the other host", " c1:bind c2:compare c3:compare");
+    CHECK(c == LDAP_SERVER_DOWN && then == LDAP_SERVER_DOWN && b == 999, "a yes on the next connection: compare %lu %lu, the bind %lu", c, then, b);
+    CHECK(!password_seen(), "a yes on the next connection: it got the password");
+    check_log("a yes on the next connection", " c1:bind c2:compare");
     end_session();
 
     /* the answer to the bind waits for ldap_result while the bind is repeated. (Bug: nothing was sent and every request failed) */
@@ -986,7 +1087,7 @@ static BOOL g_rename;
 static BOOLEAN __cdecl renaming_cert(PLDAP ld, PCCERT_CONTEXT *cert)
 {
     (void)cert;
-    if (g_rename) rename_host(ld, LDAP_SUCCESS);
+    if (g_rename) rename_host(ld, LDAP_UNWILLING_TO_PERFORM);
     return TRUE;
 }
 static ULONG g_inner[2];
@@ -1037,8 +1138,8 @@ static void tls_rows(void)
     }
 
     /* a bound TLS connection is lost: the new one is TLS as well and begins with the bind (only behind a bind does that server answer a
-     * single request). When the certificate callback of the new one sets another host, nothing goes out until the program binds again.
-     * (Bug: an empty message was "sent" and waited for) */
+     * single request). The certificate callback of the new one cannot set another host: the session had a connection (RECORDED:
+     * q1440.ldap_d.set_name.*). (Bug: it could, and an empty message was "sent" and waited for) */
     for (int renamed = 0; renamed < 2; renamed++) {
         new_session(1);
         g_mode = RELAY;
@@ -1052,10 +1153,10 @@ static void tls_rows(void)
         ULONG c2 = compare();
         t0 = GetTickCount64() - t0;
         g_rename = FALSE;
-        CHECK(b == LDAP_SUCCESS && c1 == LDAP_COMPARE_TRUE && c2 == (renamed ? LDAP_SERVER_DOWN : LDAP_COMPARE_TRUE) && t0 < 2000, "a lost TLS connection with a bind (renamed %d): bind %lu, compare %lu, then %lu after %llu ms", renamed, b, c1, c2, t0);
+        CHECK(b == LDAP_SUCCESS && c1 == LDAP_COMPARE_TRUE && c2 == LDAP_COMPARE_TRUE && t0 < 2000, "a lost TLS connection with a bind (renamed %d): bind %lu, compare %lu, then %lu after %llu ms", renamed, b, c1, c2, t0);
         b = bind_secret(); c1 = compare();
         CHECK(b == LDAP_SUCCESS && c1 == LDAP_COMPARE_TRUE, "a new bind over TLS (renamed %d): %lu, compare %lu", renamed, b, c1);
-        check_log("a lost TLS connection with a bind", renamed ? " c1:tls c2:tls c3:tls" : " c1:tls c2:tls");
+        check_log("a lost TLS connection with a bind", " c1:tls c2:tls");
         end_session();
     }
 
@@ -1087,6 +1188,25 @@ static void tls_rows(void)
     check_log("a lost StartTLS connection", " c1:extended c1:tls");
     end_session();
 
+    /* RECORDED: q1440.ldap_d.set_name.StartTLS_bound_then_lost.*: the name stays and nothing goes out any more */
+    for (int i = 0; i < 3; i++) {
+        new_session(0);
+        g_mode = RELAY;
+        if (i == 2) CHECK(ldap_set_optionW(g_ld, LDAP_OPT_AUTO_RECONNECT, &off) == LDAP_SUCCESS, "LDAP_OPT_AUTO_RECONNECT");
+        ULONG b = (rc = ldap_start_tls_sA(g_ld, &code, NULL, NULL, NULL)) ? rc : ldap_simple_bind_sA(g_ld, "cn=q", "first");
+        CHECK(b == LDAP_SUCCESS, "StartTLS and a bind: %lu", b);
+        g_cut = 1;
+        for (int n = 0; n < 300 && g_live; n++) Sleep(10);
+        g_cut = 0;
+        rename_host(g_ld, LDAP_UNWILLING_TO_PERFORM);
+        CHECK(LdapGetLastError() == LDAP_SUCCESS, "the last error behind LDAP_OPT_HOST_NAME: %lu", LdapGetLastError());
+        rc = i == 1 ? compare() : bind_secret(); b = compare();
+        CHECK(rc == LDAP_SERVER_DOWN && b == LDAP_SERVER_DOWN, "a lost StartTLS connection and a new name (%d): %lu, compare %lu", i, rc, b);
+        CHECK(connections() == 1, "a lost StartTLS connection and a new name: %ld connections", g_conns);
+        check_log("a lost StartTLS connection and a new name", " c1:extended c1:tls");
+        end_session();
+    }
+
     /* ldap_stop_tls_s after StartTLS without a bind; the server sends one more answer inside TLS that nobody waits for */
     new_session(0);
     g_mode = RELAY;
@@ -1111,8 +1231,6 @@ static void tls_rows(void)
  * is none here. ==== */
 enum { COMPARE, BIND, STARTTLS, SSL_OPTION, UNBIND, SEARCH, SEARCH_BIND_SEARCH, CONNECT, THENS };
 static const char *const g_then[THENS] = { "compare", "bind", "StartTLS", "LDAP_OPT_SSL", "unbind", "search", "search_bind_search", "ldap_connect" };
-static char g_got[100];
-static void step(ULONG rc) { sprintf(g_got + strlen(g_got), " %lu", rc); }
 static ULONG start_tls(void) { return ldap_start_tls_sA(g_ld, NULL, NULL, NULL, NULL); }
 static void then(int what)
 {
@@ -1164,16 +1282,6 @@ static void stop_rows(void)
         end_session();
     }
 }
-/* a port where nobody listens yet */
-static SOCKET late_server(const char *ip, char *port)
-{
-    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = inet_addr(ip) };
-    int al = sizeof a;
-    SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(!bind(l, (void *)&a, sizeof a) && !getsockname(l, (void *)&a, &al), "bind");
-    sprintf(port, "%s:%d", ip, ntohs(a.sin_port));
-    return l;
-}
 static void nobody_rows(void)
 {
     static const struct { int then; const char *got, *log; } row[] = {
@@ -1199,32 +1307,48 @@ static void nobody_rows(void)
         end_session();
     }
 
-    /* not recorded: of a list of servers only the one that has got the bind inside TLS gets it in clear text, also behind a second loss
-     * and when the other one differs by its port only. (Bugs: both) */
-    static const char *const ip[] = { "127.0.0.2", "127.0.0.1" };
+    /* RECORDED: q1440.ldap_d.list.*.StartTLS_bind_stop: the server that has got the bind inside TLS gets it once more in clear text, and
+     * behind the second loss nobody gets anything. Not recorded: the other one, by its address or its port, listens before the first
+     * loss already and gets nothing either (question 304). (Bugs: it got the bind) */
+    for (int i = 0; i < 4; i++) {
+        char list[120], other[60], *q = list;
+        SOCKET l = late_server(i & 1 ? "127.0.0.1" : "127.0.0.2", other);
+        if (i & 2) sprintf(list, "127.0.0.1:%d %s", g_port, other); else sprintf(list, "%s 127.0.0.1:%d", other, g_port);
+        new_session(0);
+        CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &q) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
+        g_mode = RELAY;
+        g_got[0] = 0;
+        step(start_tls()); step(ldap_simple_bind_sA(g_ld, "cn=bye0", "first")); step(ldap_stop_tls_s(g_ld));
+        CHECK(!listen(l, 5), "listen");
+        step(compare());
+        check_log(list, " c1:extended c1:tls c2:bind_first c2:compare");
+        lose();
+        step(compare()); step(compare()); step(bind_secret()); step(compare());
+        CHECK(!strcmp(g_got, " 0 0 0 6 52 81 81 81"), "%s:%s", list, g_got);
+        CHECK(nobody_came(l), "%s: a connection to the other one", list);
+        check_log(list, " c1:extended c1:tls c2:bind_first c2:compare");
+        closesocket(l);
+        end_session();
+    }
+    /* RECORDED: q1440.ldap_d.list.*.StartTLS_bind: without ldap_stop_tls_s nothing goes out behind the first loss */
     for (int i = 0; i < 2; i++) {
         char list[120], other[60], *q = list;
-        SOCKET l = late_server(ip[i], other);
+        SOCKET l = late_server(i ? "127.0.0.1" : "127.0.0.2", other);
         sprintf(list, "%s 127.0.0.1:%d", other, g_port);
         new_session(0);
         CHECK(ldap_set_option(g_ld, LDAP_OPT_HOST_NAME, &q) == LDAP_SUCCESS, "LDAP_OPT_HOST_NAME");
         g_mode = RELAY;
-        ULONG rc = start_tls(), b = ldap_simple_bind_sA(g_ld, "cn=bye0", "first"), s = ldap_stop_tls_s(g_ld);
+        g_got[0] = 0;
+        step(start_tls()); step(bind_secret()); step(compare());
+        g_cut = 1;
+        for (int n = 0; n < 300 && g_live; n++) Sleep(10);
+        g_cut = 0;
+        step(compare());
         CHECK(!listen(l, 5), "listen");
-        ULONG c = compare();
-        fd_set f;
-        struct timeval none = { 0, 0 };
-        FD_ZERO(&f);
-        FD_SET(l, &f);
-        CHECK(!rc && !b && !s && c == LDAP_COMPARE_TRUE, "a list of servers: StartTLS %lu, bind %lu, ldap_stop_tls_s %lu, compare %lu", rc, b, s, c);
-        CHECK(select(0, &f, NULL, NULL, &none) == 0, "a list of servers: a connection to the other one");
-        check_log("a list of servers", " c1:extended c1:tls c2:bind_first c2:compare");
-        lose();
-        c = compare();
-        FD_SET(l, &f);
-        CHECK(c == LDAP_COMPARE_TRUE, "a list of servers, %s, a second loss: compare %lu", other, c);
-        CHECK(select(0, &f, NULL, NULL, &none) == 0, "a list of servers, %s, a second loss: a connection to the other one", other);
-        check_log("a list of servers, a second loss", " c1:extended c1:tls c2:bind_first c2:compare c3:bind_first c3:compare");
+        step(compare()); step(compare()); step(bind_secret()); step(compare());
+        CHECK(!strcmp(g_got, " 0 0 6 81 81 81 81 81"), "%s, StartTLS:%s", list, g_got);
+        CHECK(nobody_came(l), "%s, StartTLS: a connection to the other one", list);
+        check_log(list, " c1:extended c1:tls");
         closesocket(l);
         end_session();
     }
@@ -1274,7 +1398,7 @@ int main(int argc, char **argv)
         if (part == 3) { starttls_rows(); open_starttls_rows(); }
         if (part == 4) { unbind_rows(); unbind_during_setup_rows(); }
         if (part == 5) udp_rows();
-        if (part == 6) { reconnect_rows(); name_rows(); password_rows(); lost_rows(); }
+        if (part == 6) { reconnect_rows(); name_rows(); list_rows(); set_name_rows(); password_rows(); lost_rows(); }
         if (part == 7) { udp_gone_row(); memory_rows(); }
     } else if (argc > 1 && !strcmp(argv[1], "limit")) {
         HANDLE late = CreateThread(NULL, 0, late_yes, NULL, 0, NULL);
