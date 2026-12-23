@@ -123,6 +123,8 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             "--dev", "/dev",
             "--proc", "/proc",
             "--tmpfs", "/tmp",
+            "--tmpfs", "/run",   # the sockets of the user's session and of the host's services, not only their variables
+            "--ro-bind-try", "/run/opengl-driver", "/run/opengl-driver",
             "--unshare-net",
             "--bind", tmph, tmph,
             "--chdir", tmph,
@@ -133,9 +135,6 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             "--setenv", "TITANIA_VCREDIST", "0",
             "--setenv", "TITANIA_AUDIO", "null",
         ]
-        session = f"/run/user/{os.getuid()}"   # the user's bus, PipeWire, systemd: hidden, not only their variables
-        if os.path.isdir(session):
-            cmd += ["--tmpfs", session]
         if os.path.exists("/dev/dri"):
             cmd += ["--dev-bind", "/dev/dri", "/dev/dri"]
         dll_path = detect_dll_path(arch)
