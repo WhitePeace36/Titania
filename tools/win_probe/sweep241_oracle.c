@@ -65,5 +65,7 @@ static void grp_gcvt(int arg)
     static const double v[] = { 1.5, -1.5, 0, 0.1, 0.01, 0.001, 0.0001, 100000, 1e10, 123456.789, 99999.5, 1e100, 1e-100 }; int k, f; (void)arg; libs();
     for (l_dll = 0; l_dll < 2; l_dll++) for (f = 0; f < 4; f++) for (k = 0; k < 13; k++) { char b[24]; static const char *const fn[] = { "_gcvt", "_gcvt_s.size_7", "_gcvt_s.size_8", "_gcvt_s.size_24" }; static const size_t z[] = { 0, 7, 8, 24 }; void *p = GET(lib[l_dll], f ? "_gcvt_s" : "_gcvt"); if (!CASE("%s.%s.%g.5_digits", ln[l_dll], fn[f], v[k])) continue; if (!p) { SKIPROW("no_export"); continue; } c_o[0] = 0; memset(b, 0x55, sizeof b); er0(); if (!f) CALL(((char *(__cdecl *)(double, int, char *))p)(v[k], 5, b) == b); else CALL(((int(__cdecl *)(char *, size_t, double, int))p)(b, z[f], v[k], 5)); c_hex(b, 16); b[23] = 0; g_err = SEED; ROW("\"%s\" errno=%d bytes:%s", b[0] && b[0] != 0x55 ? strtok(b, "U") : "", er_(), c_o); if (g_exc) NEXT_PROCESS(); }
 }
+#ifndef Q241_PART
 static const Group groups[] = { { "conv", grp_conv, 0, 0, 12000 }, { "errno", grp_errno, 0, 0, 10000 }, { "digits", grp_digits, 0, 0, 10000 }, { "names", grp_names, 0, 0, 10000 }, { "gcvt", grp_gcvt, 0, 0, 10000 }, { "loc", grp_loc, 0, 0, 20000 } };
 int main(int argc, char **argv) { (void)guarded; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440crtn"); }
+#endif

@@ -1,13 +1,13 @@
 /*
  * sweep247_oracle.c - suite "q1440revoke": question 286: which clients look whether a server's certificate was revoked, and what they say.
- *   revoke  a root of our own in the machine's Root store, a new server certificate for each case: without a list, with a list that does not name
+ *   revoke  a root of our own with a new name in the machine's Root store and a new server certificate for each case (Windows keeps one list for each issuer): without a list, with a list that does not name
  *           it, with one that does, with a list that answers 404, with an address where nobody listens. Each client asks twice.
  * Only on a throw-away machine. Servers and clients: sweep243_oracle.c. Frame and output: see q1440.h.
  */
 #define Q243_PART
 #ifndef Q247_FIRST       /* sweep248_oracle.c takes the last two lists, which cost Windows time */
-#define Q247_FIRST NO_LIST
-#define Q247_LAST REVOKED
+#define Q247_FIRST GOOD        /* (push 20 had NO_LIST) */
+#define Q247_LAST MISSING
 #define Q247_NAME "q1440revoke"
 #endif
 #include "sweep243_oracle.c"
@@ -24,16 +24,19 @@ static DWORD WINAPI ksrv(void *p)        /* https */
     n = 0; do { if (n > 4900 || rd(&c, b + n, 1) != 1) { rnote(n ? " part_of_a_request" : " handshake_done_but_no_request"); closesocket(c.s); return 0; } n++; b[n] = 0; } while (n < 4 || memcmp(b + n - 4, "\r\n\r\n", 4)); rnote(" request"); wr(&c, (const BYTE *)ok, sizeof ok - 1); Sleep(20); closesocket(c.s); return 0;
 }
 static DWORD WINAPI klisten(void *p) { SOCKET *l = p, s; int list = l[1] != 0; while ((s = accept(l[0], NULL, NULL)) != INVALID_SOCKET) CloseHandle(CreateThread(NULL, 0, list ? kconn : ksrv, (void *)(ULONG_PTR)s, 0, NULL)); return 0; }
+static void k_unroot(void) { HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT"); PCCERT_CONTEXT c; if (st && k_root && (c = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, k_root, NULL))) CertDeleteCertificateFromStore(c); if (st) CertCloseStore(st, 0); if (k_root) CertFreeCertificateContext(k_root); k_root = NULL; }
 static int k_up(void)
 {
-    static SOCKET l[3][2]; HCRYPTKEY k; CRYPT_KEY_PROV_INFO kpi; CRYPT_ALGORITHM_IDENTIFIER al; CERT_BASIC_CONSTRAINTS2_INFO bc = { TRUE, FALSE, 0 }; BYTE eb[40]; DWORD n = sizeof eb; CERT_EXTENSION ex; CERT_EXTENSIONS exs; HCERTSTORE st; int i; if (k_root) return 1; OleInitialize(NULL); start(); wh = LoadLibraryW(L"winhttp.dll"); wi = LoadLibraryW(L"wininet.dll");
-    k_nm.cbData = sizeof k_name; k_nm.pbData = k_name; { WCHAR w[60]; _snwprintf(w, 60, L"CN=q1440 root %lu", GetTickCount()); CertStrToNameW(X509_ASN_ENCODING, w, CERT_X500_NAME_STR, NULL, k_name, &k_nm.cbData, NULL); } k_ln.cbData = sizeof k_leafname; k_ln.pbData = k_leafname; CertStrToNameW(X509_ASN_ENCODING, L"CN=127.0.0.1", CERT_X500_NAME_STR, NULL, k_leafname, &k_ln.cbData, NULL);
+    static SOCKET l[3][2]; HCRYPTKEY k; CRYPT_KEY_PROV_INFO kpi; CRYPT_ALGORITHM_IDENTIFIER al; CERT_BASIC_CONSTRAINTS2_INFO bc = { TRUE, FALSE, 0 }; BYTE eb[40]; DWORD n = sizeof eb; CERT_EXTENSION ex; CERT_EXTENSIONS exs; HCERTSTORE st; int i; static int roots; if (k_root) { k_unroot(); goto root; } OleInitialize(NULL); start(); wh = LoadLibraryW(L"winhttp.dll"); wi = LoadLibraryW(L"wininet.dll");
+    k_ln.cbData = sizeof k_leafname; k_ln.pbData = k_leafname; CertStrToNameW(X509_ASN_ENCODING, L"CN=127.0.0.1", CERT_X500_NAME_STR, NULL, k_leafname, &k_ln.cbData, NULL);
     _snwprintf(k_cont, 60, L"q1440r_%lu", GetCurrentProcessId()); if (!CryptAcquireContextW(&k_cp, k_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_NEWKEYSET)) return 0; CryptGenKey(k_cp, AT_SIGNATURE, 2048u << 16, &k); CryptDestroyKey(k); CryptGenKey(k_cp, AT_KEYEXCHANGE, 2048u << 16, &k); CryptDestroyKey(k);
-    memset(&kpi, 0, sizeof kpi); kpi.pwszContainerName = k_cont; kpi.pwszProvName = (WCHAR *)MS_ENH_RSA_AES_PROV_W; kpi.dwProvType = PROV_RSA_AES; kpi.dwKeySpec = AT_SIGNATURE; memset(&al, 0, sizeof al); al.pszObjId = (char *)szOID_RSA_SHA256RSA; CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, &bc, eb, &n); ex.pszObjId = (char *)szOID_BASIC_CONSTRAINTS2; ex.fCritical = TRUE; ex.Value.cbData = n; ex.Value.pbData = eb; exs.cExtension = 1; exs.rgExtension = &ex;
-    k_root = CertCreateSelfSignCertificate(k_cp, &k_nm, 0, &kpi, &al, NULL, NULL, &exs); if (!k_root) return 0; st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT"); if (!st || !CertAddCertificateContextToStore(st, k_root, CERT_STORE_ADD_REPLACE_EXISTING, NULL)) SAY("the_root_does_not_go_into_Root(%lu) ", GetLastError());
+root:
+    k_nm.cbData = sizeof k_name; k_nm.pbData = k_name; { WCHAR w[60]; _snwprintf(w, 60, L"CN=q1440 root %lu %d", GetTickCount(), ++roots); CertStrToNameW(X509_ASN_ENCODING, w, CERT_X500_NAME_STR, NULL, k_name, &k_nm.cbData, NULL); }
+    n = sizeof eb; memset(&kpi, 0, sizeof kpi); kpi.pwszContainerName = k_cont; kpi.pwszProvName = (WCHAR *)MS_ENH_RSA_AES_PROV_W; kpi.dwProvType = PROV_RSA_AES; kpi.dwKeySpec = AT_SIGNATURE; memset(&al, 0, sizeof al); al.pszObjId = (char *)szOID_RSA_SHA256RSA; CryptEncodeObject(X509_ASN_ENCODING, X509_BASIC_CONSTRAINTS2, &bc, eb, &n); ex.pszObjId = (char *)szOID_BASIC_CONSTRAINTS2; ex.fCritical = TRUE; ex.Value.cbData = n; ex.Value.pbData = eb; exs.cExtension = 1; exs.rgExtension = &ex;
+    k_root = CertCreateSelfSignCertificate(k_cp, &k_nm, 0, &kpi, &al, NULL, NULL, &exs); if (!k_root) return 0; st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT"); if (!st || !CertAddCertificateContextToStore(st, k_root, CERT_STORE_ADD_REPLACE_EXISTING, NULL)) SAY("the_root_does_not_go_into_Root(%lu) ", GetLastError()); if (st) CertCloseStore(st, 0); if (roots > 1) return 1;
     for (i = 0; i < 3; i++) { struct sockaddr_in a; int z = sizeof a; l[i][0] = socket(AF_INET, SOCK_STREAM, 0); l[i][1] = i == 1; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); bind(l[i][0], (struct sockaddr *)&a, sizeof a); getsockname(l[i][0], (struct sockaddr *)&a, &z); k_port[i] = ntohs(a.sin_port); if (i < 2) { listen(l[i][0], 20); CloseHandle(CreateThread(NULL, 0, klisten, l[i], 0, NULL)); } } return 1;      /* the third one never listens */
 }
-static void k_down(void) { HCERTSTORE st = CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, CERT_SYSTEM_STORE_LOCAL_MACHINE, L"ROOT"); PCCERT_CONTEXT c; if (st && k_root && (c = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_EXISTING, k_root, NULL))) CertDeleteCertificateFromStore(c); if (st) CertCloseStore(st, 0); CryptAcquireContextW(&k_cp, k_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET); }
+static void k_down(void) { k_unroot(); CryptAcquireContextW(&k_cp, k_cont, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET); }
 /* a new certificate for the server, and the list for it */
 static int k_leaf(void)
 {
@@ -48,8 +51,8 @@ static int k_leaf(void)
     return 0;
 }
 static void CALLBACK k_told(HI h, DWORD_PTR c, DWORD st, void *info, DWORD n) { (void)h; (void)c; if (st == 0x10000 && info && n >= 4) k_flags |= *(DWORD *)info; }
-enum { WH_NOTHING, WH_REQ1, WH_SES1, WH_CON1, WH_REQ0, WH_REQ3, WH_HTTP, WR_DEFAULT, WR_18, WI_DEFAULT, WS_DEFAULT, WS_21, WS_IGNORE, WS_IGNORE_NONE, SC_CHAIN, SC_EXCLUDE_ROOT, SC_IGNORE, SC_END, N_CLIENT };
-static const char *const cn_[] = { "WinHTTP.nothing_set", "WinHTTP.option_79_1_on_the_request", "WinHTTP.option_79_1_on_the_session", "WinHTTP.option_79_1_on_the_connection", "WinHTTP.option_79_0_on_the_request", "WinHTTP.option_79_3_on_the_request", "WinHTTP.option_79_1_on_an_http_request", "WinHttpRequest.nothing_set", "WinHttpRequest.Option_18_TRUE", "WinINet.nothing_set", "webservices.nothing_set", "webservices.property_21_TRUE", "webservices.ignore_10(REVOCATION_OFFLINE)", "webservices.ignore_8", "Schannel.CHECK_CHAIN", "Schannel.CHECK_CHAIN_EXCLUDE_ROOT", "Schannel.CHECK_CHAIN.ignore_NO_CHECK_and_OFFLINE", "Schannel.CHECK_END_CERT" };
+enum { WH_NOTHING, WH_REQ1, WH_SES1, WH_CON1, WH_REQ0, WH_REQ3, WH_HTTP, WR_DEFAULT, WR_18, WI_DEFAULT, WS_DEFAULT, WS_21, WS_IGNORE, WS_IGNORE_0, WS_IGNORE_NONE, SC_CHAIN, SC_EXCLUDE_ROOT, SC_IGNORE, SC_END, N_CLIENT };
+static const char *const cn_[] = { "WinHTTP.nothing_set", "WinHTTP.option_79_1_on_the_request", "WinHTTP.option_79_1_on_the_session", "WinHTTP.option_79_1_on_the_connection", "WinHTTP.option_79_0_on_the_request", "WinHTTP.option_79_3_on_the_request", "WinHTTP.option_79_1_on_an_http_request", "WinHttpRequest.nothing_set", "WinHttpRequest.Option_18_TRUE", "WinINet.nothing_set", "webservices.nothing_set", "webservices.property_21_TRUE", "webservices.ignore_10(REVOCATION_OFFLINE)", "webservices.ignore_0", "webservices.ignore_8", "Schannel.CHECK_CHAIN", "Schannel.CHECK_CHAIN_EXCLUDE_ROOT", "Schannel.CHECK_CHAIN.ignore_NO_CHECK_and_OFFLINE", "Schannel.CHECK_END_CERT" };
 static int k_who;
 static void k_schannel(DWORD fl)
 {
@@ -61,7 +64,7 @@ static void k_schannel(DWORD fl)
 }
 static void k_ws(void)
 {
-    WS_SECURITY_DESCRIPTION sd; WS_SSL_TRANSPORT_SECURITY_BINDING b; WS_SECURITY_BINDING *l[1]; WS_SECURITY_BINDING_PROPERTY p; ULONG v = k_who == WS_IGNORE ? 0x10 : k_who == WS_IGNORE_NONE ? 8 : 1; WS_CHANNEL *c = NULL; WS_ENDPOINT_ADDRESS ep; WCHAR u[60]; WS_MESSAGE *m = NULL; HRESULT h; int seven = 7; memset(&sd, 0, sizeof sd); memset(&b, 0, sizeof b); b.binding.bindingType = (WS_SECURITY_BINDING_TYPE)1; l[0] = &b.binding; sd.securityBindings = l; sd.securityBindingCount = 1; if (k_who != WS_DEFAULT) { p.id = (WS_SECURITY_BINDING_PROPERTY_ID)(k_who == WS_21 ? 21 : 20); p.value = &v; p.valueSize = 4; b.binding.properties = &p; b.binding.propertyCount = 1; }
+    WS_SECURITY_DESCRIPTION sd; WS_SSL_TRANSPORT_SECURITY_BINDING b; WS_SECURITY_BINDING *l[1]; WS_SECURITY_BINDING_PROPERTY p; ULONG v = k_who == WS_IGNORE ? 0x10 : k_who == WS_IGNORE_0 ? 0 : k_who == WS_IGNORE_NONE ? 8 : 1; WS_CHANNEL *c = NULL; WS_ENDPOINT_ADDRESS ep; WCHAR u[60]; WS_MESSAGE *m = NULL; HRESULT h; int seven = 7; memset(&sd, 0, sizeof sd); memset(&b, 0, sizeof b); b.binding.bindingType = (WS_SECURITY_BINDING_TYPE)1; l[0] = &b.binding; sd.securityBindings = l; sd.securityBindingCount = 1; if (k_who != WS_DEFAULT) { p.id = (WS_SECURITY_BINDING_PROPERTY_ID)(k_who == WS_21 ? 21 : 20); p.value = &v; p.valueSize = 4; b.binding.properties = &p; b.binding.propertyCount = 1; }
     h = WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, NULL, 0, &sd, &c, NULL); if (h) { SAY("WsCreateChannel=%08lX ", (DWORD)h); return; } memset(&ep, 0, sizeof ep); ep.url.length = (ULONG)_snwprintf(u, 60, L"https://127.0.0.1:%d/q", k_port[0]); ep.url.chars = u; h = WsOpenChannel(c, &ep, NULL, NULL); if (h) { SAY("WsOpenChannel=%08lX ", (DWORD)h); return; } m = msg(c); h = WsSendMessage(c, m, &w_desc, WS_WRITE_REQUIRED_VALUE, &seven, sizeof seven, NULL, NULL); SAY("WsSendMessage=%08lX ", (DWORD)h);
 }
 static DWORD WINAPI k_client(void *arg)
@@ -76,7 +79,7 @@ static DWORD WINAPI k_client(void *arg)
 static void grp_revoke(int arg)
 {
     static const char *const kn[] = { "no_list", "list_without_it", "list_with_it", "list_is_404", "nobody_listens_for_the_list" }; static int last; (void)arg; if (!throwaway()) { if (CASE("all")) SKIPROW("not_on_a_throw_away_machine"); return; }
-    for (k_kind = Q247_FIRST; k_kind <= Q247_LAST; k_kind++) for (k_who = 0; k_who < N_CLIENT; k_who++) { HANDLE t; DWORD t0; BOOL w; if (k_who == WH_HTTP && k_kind) continue; if (!CASE("%s.%s", kn[k_kind], cn_[k_who])) continue; m_o[0] = r_log[0] = 0; if (!k_up() || (last = k_leaf())) { SAY("set_up_fails(%d,%lu) ", last, GetLastError()); g_ret = 0; g_exc = 0; ROWST("%s", m_o); continue; } k_fetched = 0; t0 = GetTickCount(); t = CreateThread(NULL, 0, k_client, NULL, 0, NULL); w = WaitForSingleObject(t, 12000) != 0; if (w) SAY("WAITS "); t0 = GetTickCount() - t0; Sleep(20); SAY("; the_server:%s; the_list_was_fetched=%ld time=%s", r_log[0] ? r_log : " nothing", k_fetched, t0 < 1500 ? "short" : t0 < 6000 ? "some_seconds" : "long"); g_ret = 0; g_exc = 0; ROWST("%s", m_o); if (w) { k_down(); NEXT_PROCESS(); } }
+    for (k_kind = Q247_FIRST; k_kind <= Q247_LAST; k_kind++) for (k_who = 0; k_who < N_CLIENT; k_who++) { HANDLE t; DWORD t0; BOOL w; if (k_who == WH_HTTP || (k_kind == MISSING && k_who != WS_DEFAULT && k_who != WS_IGNORE_0 && k_who != WS_IGNORE_NONE)) continue; if (!CASE("%s.%s", kn[k_kind], cn_[k_who])) continue; m_o[0] = r_log[0] = 0; if (!k_up() || (last = k_leaf())) { SAY("set_up_fails(%d,%lu) ", last, GetLastError()); g_ret = 0; g_exc = 0; ROWST("%s", m_o); continue; } k_fetched = 0; t0 = GetTickCount(); t = CreateThread(NULL, 0, k_client, NULL, 0, NULL); w = WaitForSingleObject(t, 12000) != 0; if (w) SAY("WAITS "); t0 = GetTickCount() - t0; Sleep(20); SAY("; the_server:%s; the_list_was_fetched=%ld time=%s", r_log[0] ? r_log : " nothing", k_fetched, t0 < 1500 ? "short" : t0 < 6000 ? "some_seconds" : "long"); g_ret = 0; g_exc = 0; ROWST("%s", m_o); if (w) { k_down(); NEXT_PROCESS(); } }
     if (k_root) k_down();
 }
 /* the algorithm of a certificate that is signed with CRYPT_ALGORITHM_IDENTIFIER.Parameters empty: inside (to be signed) and outside */
@@ -89,5 +92,10 @@ static void grp_alg(int arg)
         n = sizeof out; CALL(CryptSignAndEncodeCertificate(cp, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_TO_BE_SIGNED, &c, &al, NULL, out, &n)); r = (DWORD)g_ret; if (r) alg_at("certificate", out, n); else SAY("error=%lu ", g_err); memset(&ci, 0, sizeof ci); ci.dwVersion = CRL_V2; ci.SignatureAlgorithm = al; ci.Issuer = nb; ci.ThisUpdate = c.NotBefore; ci.NextUpdate = c.NotAfter; n = sizeof out; CALL(CryptSignAndEncodeCertificate(cp, AT_SIGNATURE, X509_ASN_ENCODING, X509_CERT_CRL_TO_BE_SIGNED, &ci, &al, NULL, out, &n)); if (g_ret) alg_at("list", out, n); else SAY("error=%lu ", g_err); CryptReleaseContext(cp, 0); CryptAcquireContextW(&cp, ct, MS_ENH_RSA_AES_PROV_W, PROV_RSA_AES, CRYPT_DELETEKEYSET); g_ret = r; ROWST("%s", m_o);
     }
 }
-static const Group groups[] = { { "alg", grp_alg, 0, 0, 5000 }, { "revoke", grp_revoke, 0, 0, 82000 } };
-int main(int argc, char **argv) { (void)main_150; (void)grp_ldap; (void)grp_ws2; (void)one_case; (void)y_cert; (void)grp_doc; (void)grp_whr; (void)get_opt; (void)grp_winhttp; (void)grp_wininet; (void)grp_cred; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, Q247_NAME); }
+static void grp_encoder(int arg)
+{
+    int k; (void)arg; for (k = 0; k < 4; k++) if (CASE("%s.Parameters_%s", k & 1 ? "X509_CERT_CRL_TO_BE_SIGNED" : "X509_CERT_TO_BE_SIGNED", k & 2 ? "05_00" : "empty")) { CERT_INFO c; CRL_INFO l; BYTE out[600], sn[2] = { 1, 2 }, nm[60]; CERT_NAME_BLOB nb; DWORD n = sizeof out, z; CRYPT_ALGORITHM_IDENTIFIER al; memset(&al, 0, sizeof al); al.pszObjId = (char *)szOID_RSA_SHA256RSA; if (k & 2) { al.Parameters.cbData = 2; al.Parameters.pbData = (BYTE *)"\x05"; } nb.cbData = sizeof nm; nb.pbData = nm; CertStrToNameW(X509_ASN_ENCODING, L"CN=q", CERT_X500_NAME_STR, NULL, nm, &nb.cbData, NULL); m_o[0] = 0; memset(&c, 0, sizeof c); memset(&l, 0, sizeof l);
+        c.dwVersion = CERT_V3; c.SerialNumber.cbData = 2; c.SerialNumber.pbData = sn; c.SignatureAlgorithm = al; c.Issuer = c.Subject = nb; c.SubjectPublicKeyInfo.Algorithm = al; c.SubjectPublicKeyInfo.PublicKey.cbData = 2; c.SubjectPublicKeyInfo.PublicKey.pbData = sn; l.dwVersion = CRL_V2; l.SignatureAlgorithm = al; l.Issuer = nb; CALL(CryptEncodeObject(X509_ASN_ENCODING, k & 1 ? X509_CERT_CRL_TO_BE_SIGNED : X509_CERT_TO_BE_SIGNED, k & 1 ? (void *)&l : (void *)&c, out, &n)); z = (DWORD)g_ret; if (z) alg_at("algorithm", out, n); ROW("%s", m_o); }
+}
+static const Group groups[] = { { "encoder", grp_encoder, 0, 0, 3000 }, { "revoke", grp_revoke, 0, 0, 82000 } };
+int main(int argc, char **argv) { (void)main_150; (void)grp_ldap; (void)grp_ws2; (void)one_case; (void)grp_alg; (void)y_cert; (void)grp_doc; (void)grp_whr; (void)get_opt; (void)grp_winhttp; (void)grp_wininet; (void)grp_cred; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, Q247_NAME); }

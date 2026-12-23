@@ -16,7 +16,8 @@ static HMODULE fw; static HANDLE eng;
 typedef DWORD (WINAPI *open_t_)(const WCHAR *, UINT32, void *, const FWPM_SESSION0 *, HANDLE *); typedef DWORD (WINAPI *add_t_)(HANDLE, const FWPM_FILTER0 *, void *, UINT64 *); typedef DWORD (WINAPI *delid_t)(HANDLE, UINT64); typedef DWORD (WINAPI *getk_t)(HANDLE, const GUID *, FWPM_FILTER0 **); typedef DWORD (WINAPI *getid_t)(HANDLE, UINT64, FWPM_FILTER0 **); typedef void (WINAPI *free_t_)(void **); typedef DWORD (WINAPI *ctx_t)(HANDLE, const void *, void *, UINT64 *); typedef DWORD (WINAPI *delk_t)(HANDLE, const GUID *);
 /* layer FWPM_LAYER_ALE_AUTH_CONNECT_V4, its sublayer FWPM_SUBLAYER_UNIVERSAL, FWPM_GENERAL_CONTEXT */
 static const GUID l_v4 = { 0xc38d57d1, 0x05a7, 0x4c33, { 0x90, 0x4f, 0x7f, 0xbc, 0xee, 0xe6, 0x0e, 0x82 } }, l_out = { 0x1e5c9fae, 0x8a84, 0x4135, { 0xa3, 0x31, 0x95, 0x0b, 0x54, 0x22, 0x9e, 0xcd } }, sub = { 0xeebecc03, 0xced4, 0x4380, { 0x81, 0x9a, 0x27, 0x34, 0x39, 0x7b, 0x2b, 0x74 } }, nobody = { 0x14401440, 0x1440, 0x1440, { 1, 4, 4, 0, 1, 4, 4, 1 } }, mine = { 0x14401440, 0x1440, 0x1440, { 1, 4, 4, 0, 1, 4, 4, 2 } }, fkey = { 0x14401440, 0x1440, 0x1440, { 1, 4, 4, 0, 1, 4, 4, 3 } };
-static DWORD up(void) { FWPM_SESSION0 s; if (eng) return 0; fw = LoadLibraryW(L"fwpuclnt.dll"); memset(&s, 0, sizeof s); s.flags = 1 /* dynamic */; return ((open_t_)FW("FwpmEngineOpen0"))(NULL, RPC_C_AUTHN_WINNT, NULL, &s, &eng); }
+static int lasting;      /* the IPsec calls refuse a dynamic session (push 20: 8032000B) */
+static DWORD up(void) { FWPM_SESSION0 s; if (eng) return 0; fw = LoadLibraryW(L"fwpuclnt.dll"); memset(&s, 0, sizeof s); s.flags = lasting ? 0 : 1 /* dynamic */; return ((open_t_)FW("FwpmEngineOpen0"))(NULL, RPC_C_AUTHN_WINNT, NULL, &s, &eng); }
 /* only for connections to 192.0.2.1, an address that nobody has: a callout that is missing blocks */
 static void f_new(FWPM_FILTER0 *f, DWORD action)
 {
@@ -50,5 +51,5 @@ static void grp_ipsec(int arg)
     /* no prototype is published for these: only how many bytes of parameters they take away (x86), from the first ret N that is followed by int 3 */
     { static const char *const un[] = { "FwpmIPsecTunnelAddConditions0", "IPsecKeyModuleUpdateAcquire0", "IPsecKeyModuleAdd0", "IPsecKeyModuleDelete0", "IPsecKeyModuleCompleteAcquire0", "IPsecSaContextUpdate0" }; for (i = 0; i < 6; i++) if (CASE("%s.bytes_of_parameters", un[i])) { const BYTE *p = FW(un[i]); int n = -1; if (!p) { SKIPROW("no_export"); continue; } if (sizeof(void *) == 8) { SKIPROW("x86_only"); continue; } TRY for (k = 0; k < 3000 && n < 0; k++) if (p[k] == 0xC2 && !p[k + 2] && p[k + 3] == 0xCC && !(p[k + 1] & 3)) n = p[k + 1]; CATCH g_ret = n; g_exc = 0; ROW("-"); } }
 }
-static const Group groups[] = { { "flags", grp_flags, 0, 0, 20000 }, { "action", grp_action, 0, 0, 10000 }, { "callouts", grp_callouts, 0, 0, 10000 }, { "ipsec", grp_ipsec, 0, 0, 20000 } };
-int main(int argc, char **argv) { (void)guarded; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440fwpm"); }
+static const Group groups[] = { { "ipsec", grp_ipsec, 0, 0, 20000 } };      /* (push 20 had flags, action and callouts too) */
+int main(int argc, char **argv) { (void)guarded; (void)grp_flags; (void)grp_action; (void)grp_callouts; lasting = 1; (void)grp_env; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440fwpm"); }

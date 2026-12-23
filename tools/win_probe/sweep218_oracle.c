@@ -244,6 +244,8 @@ static void grp_full(int arg)
         IStorage_Release(s); IStorage_Release(root); SAY(" after_Release: "); bytes_tree(&m, o, sizeof o); g_ret = ret; g_exc = x; ROWST("%s", o); free(m.b);
     }
 }
+#ifndef Q218_PART     /* sweep256_oracle.c takes the storages */
 static const Group groups[] = { { "stream3", grp_stream, 2, 0, 40000 } };
 static const Group groups_run18[] = { { "copies_env", grp_env, 0, 0, 5000 }, { "storage", grp_storage, 0, 0, 30000 }, { "half", grp_half, 0, 0, 5000 }, { "stream", grp_stream, 0, 0, 15000 }, { "stream2", grp_stream, 1, 0, 15000 }, { "full", grp_full, 0, 0, 20000 } };
 int main(int argc, char **argv) { (void)groups_run18; (void)guarded; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440copies"); }
+#endif

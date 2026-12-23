@@ -38,5 +38,7 @@ static void grp_process(int arg)
         g_ret = s1; g_exc = 0; ROWST("rows=%s ReturnLength=%s NULL_buffer=%08lX(ReturnLength=%s) %s=%08lX(ReturnLength=%s)", s1 ? "-" : n == count ? "all_of_GetProcessHandleCount" : n ? "another_number" : "0", got == 0x1440 ? "untouched" : got == want ? "exact" : got ? "another" : "0", (unsigned long)s0, g0 == 0x1440 ? "untouched" : g0 == want ? "exact" : g0 ? "another" : "0", c ? "4_bytes" : "16_bytes", (unsigned long)s2, g2 == 0x1440 ? "untouched" : g2 == want ? "exact" : g2 == 16 ? "16" : g2 ? "another" : "0"); CloseHandle(h); } }
     TerminateProcess(pi.hProcess, 0); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
+#ifndef Q238_PART
 static const Group groups[] = { { "handles2", grp_object, 0, 0, 10000 }, { "who", grp_who, 0, 0, 40000 }, { "process", grp_process, 0, 0, 15000 } };
 int main(int argc, char **argv) { GetModuleFileNameW(NULL, g_self, MAX_PATH); if (argc == 2 && !strcmp(argv[1], "sleep")) { Sleep(12000); return 0; } (void)seg_main; (void)forms; (void)grp_cpu; (void)grp_seg; (void)grp_handles; return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440handles2"); }
+#endif
