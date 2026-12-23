@@ -19,6 +19,7 @@
 #include "mf_dxva_ifaces.h"
 #include "com_server.h"
 #include "util/mpeg_audio.h"
+#include "util/call_refs.h"
 #include "util/com_alloc.h"
 #include "util/com_box.h"
 #include "util/guest_probe.h"
@@ -545,7 +546,12 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     size_t fifo_size() const { return fifo_.size() - fifo_head_; }
     AVFrame *ensure_frame() { if (!frame_ && tt_av_load()) frame_ = av.av_frame_alloc(); return frame_; }
     AVFrame *ensure_hw_tmp() { if (!hw_tmp_ && tt_av_load()) hw_tmp_ = av.av_frame_alloc(); return hw_tmp_; }
-    AVPacket *ensure_pkt() { if (!pkt_ && tt_av_load()) pkt_ = av.av_packet_alloc(); return pkt_; }
+    AVPacket *ensure_pkt()
+    {
+        if (!pkt_ && tt_av_load()) pkt_ = av.av_packet_alloc();
+        else if (pkt_) av.av_packet_unref(pkt_);   /* left behind by an exception while it was filled */
+        return pkt_;
+    }
     bool is_d3d11_capable() const { return info_->video && info_->decoder; }
     static UINT dxgi_format_for_subtype(const GUID &sub)
     {
@@ -630,11 +636,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                tt_guid_eq(*info_->clsid, CLSID_CWMVDecMediaObject) ||
                tt_guid_eq(*info_->clsid, CLSID_CResamplerMediaObject);
     }
-    void reset_stream()
+    void reset_stream(tt::CallRefs &refs)
     {
         if (has_pending_ && frame_) av.av_frame_unref(frame_);
         has_pending_ = false;
-        if (raw_) { raw_->Release(); raw_ = nullptr; }
+        release_raw(refs);
         mp3_pos_ = 0;
         mp3_first_ = true;
         wma_first_pkt_.clear();
@@ -657,7 +663,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         video_next_ts_ = 0;
         if (wmv_last_frame_) av.av_frame_unref(wmv_last_frame_);
     }
-    void close_decoder() { reset_stream(); if (dec_) av.avcodec_free_context(&dec_); }
+    void release_raw(tt::CallRefs &refs) { if (raw_) { refs.hold(raw_); raw_ = nullptr; } }
+    void close_decoder(tt::CallRefs &refs) { reset_stream(refs); if (dec_) av.avcodec_free_context(&dec_); }
 
     HRESULT open_decoder(IMFMediaType_ *t)
     {
@@ -752,12 +759,12 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         return S_OK;
     }
     /* an uncompressed input sample as an AVFrame (planes point into the locked buffer) */
-    bool wrap_input(IMFSample_ *s, IMFMediaBuffer_ **locked, IMF2DBuffer_ **locked2d, AVFrame *f)
+    bool wrap_input(IMFSample_ *s, tt::CallRefs &refs, void **locked, AVFrame *f)   /* *locked: refs.undo() unlocks it */
     {
         *locked = nullptr;
-        *locked2d = nullptr;
         IMFMediaBuffer_ *b = nullptr;
         if (s->ConvertToContiguousBuffer(&b) < 0 || !b) return false;
+        refs.hold(b);
         GUID sub; in_->GetGUID(MF_MT_SUBTYPE, &sub);
         LONGLONG ts = 0, dur = 0;
         s->GetSampleTime(&ts); s->GetSampleDuration(&dur);
@@ -766,24 +773,27 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             bool swap;
             AVPixelFormat pix = tt_av_pixel_format(sub, &swap);
             CustomYuvKind ck = (pix == AV_PIX_FMT_NONE) ? custom_yuv_kind(sub) : CY_NONE;
-            if (pix == AV_PIX_FMT_NONE && ck == CY_NONE) { b->Release(); return false; }
+            if (pix == AV_PIX_FMT_NONE && ck == CY_NONE) return false;
             ULONGLONG fs = 0; in_->GetUINT64(MF_MT_FRAME_SIZE, &fs);
             f->width = (int)(fs >> 32); f->height = (int)(UINT)fs;
             if (ck != CY_NONE) {
                 BYTE *p = nullptr; DWORD len = 0, max_len = 0;
-                if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
+                if (b->Lock(&p, &max_len, &len) < 0) return false;
+                refs.locked(b);
                 size_t avail = (len == 0 && is_videoproc()) ? max_len : len;
                 /* here and below: memory that is not readable fails the call before FFmpeg starts on it */
                 bool ok = tt_mem_readable(p, avail) && custom_yuv_unpack(ck, p, avail, f->width, f->height, &custom_in_buf_, f);
-                b->Unlock();
-                b->Release();
+                refs.undo(b);
                 return ok;
             }
             f->format = pix;
             IMF2DBuffer_ *b2 = nullptr;
             BYTE *scan0 = nullptr; LONG pitch = 0;
             if (is_videoproc() && f->width > 0 && f->height > 0 && b->QueryInterface(IID_IMF2DBuffer, (void **)&b2) >= 0 && b2) {
-                if (b2->Lock2D(&scan0, &pitch) >= 0 && scan0 && pitch != 0) {
+                refs.hold(b2);
+                bool ok = b2->Lock2D(&scan0, &pitch) >= 0;
+                if (ok) refs.locked2d(b2);
+                if (ok && scan0 && pitch != 0) {
                     int exp_lines[4] = {};
                     av.av_image_fill_linesizes(exp_lines, pix, f->width);
                     int64_t abs_pitch = pitch >= 0 ? (int64_t)pitch : -(int64_t)pitch;
@@ -803,8 +813,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     else
                         need2d = (uint64_t)abs_pitch * (uint64_t)f->height;
                     if (pitch_ok && (!bcap || need2d <= bcap)) {
-                        *locked2d = b2;
-                        b->Release();
+                        *locked = b2;
                         if (!(scan0 = tt_av_guard_2d(pix, f->width, f->height, scan0, pitch, src_copy_))) return false;
                         memset(f->data, 0, sizeof f->data);
                         memset(f->linesize, 0, sizeof f->linesize);
@@ -822,12 +831,12 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                         }
                         return true;
                     }
-                    b2->Unlock2D();
                 }
-                b2->Release();
+                if (ok) refs.undo(b2);
             }
             BYTE *p = nullptr; DWORD len = 0, max_len = 0;
-            if (b->Lock(&p, &max_len, &len) < 0) { b->Release(); return false; }
+            if (b->Lock(&p, &max_len, &len) < 0) return false;
+            refs.locked(b);
             *locked = b;
             DWORD need = (DWORD)av.av_image_get_buffer_size(pix, f->width, f->height, 1);
             if (need > len && !(is_videoproc() && len == 0 && need <= max_len)) return false;
@@ -844,7 +853,8 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             return true;
         }
         BYTE *p = nullptr; DWORD len = 0;
-        if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return false; }
+        if (b->Lock(&p, nullptr, &len) < 0) return false;
+        refs.locked(b);
         *locked = b;
         UINT32 bits = 16, ch = 1, rate = 0, align = 0;
         in_->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bits); in_->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch);
@@ -958,14 +968,16 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (rem == 0) fifo_ts_ = ts;
         return S_OK;
     }
-    bool feed_mp3_packet()
+    bool feed_mp3_packet(tt::CallRefs &refs)
     {
         if (!raw_ || !dec_) return false;
         IMFMediaBuffer_ *b = nullptr;
-        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { raw_->Release(); raw_ = nullptr; mp3_pos_ = 0; return false; }
+        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { release_raw(refs); mp3_pos_ = 0; return false; }
+        refs.hold(b);
         BYTE *p = nullptr; DWORD len = 0;
         bool sent = false;
         if (b->Lock(&p, nullptr, &len) >= 0) {
+            refs.locked(b);
             if (!tt_mem_readable(p, len)) mp3_pos_ = len;   /* dropped */
             if (mp3_pos_ < len) {
                 size_t pos = mp3_pos_;
@@ -992,25 +1004,25 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     }
                 }
             }
-            b->Unlock();
+            refs.undo(b);
         }
-        b->Release();
         if (mp3_pos_ >= len) {
-            raw_->Release();
-            raw_ = nullptr;
+            release_raw(refs);
             mp3_pos_ = 0;
             if (draining_) av.avcodec_send_packet(dec_, nullptr);
         }
         return sent;
     }
-    bool feed_wma_packet()
+    bool feed_wma_packet(tt::CallRefs &refs)
     {
         if (!raw_ || !dec_) return false;
         IMFMediaBuffer_ *b = nullptr;
-        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { raw_->Release(); raw_ = nullptr; return false; }
+        if (raw_->ConvertToContiguousBuffer(&b) < 0 || !b) { release_raw(refs); return false; }
+        refs.hold(b);
         BYTE *p = nullptr; DWORD len = 0;
         bool sent = false;
         if (b->Lock(&p, nullptr, &len) >= 0) {
+            refs.locked(b);
             AVPacket *pkt = ensure_pkt();
             if (!tt_mem_readable(p, len)) sent = true;   /* dropped */
             else if (pkt && av.av_new_packet(pkt, (int)len) >= 0) {
@@ -1033,12 +1045,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                         wma_first_pkt_.clear();
                 }
             }
-            b->Unlock();
+            refs.undo(b);
         }
-        b->Release();
         if (sent) {
-            raw_->Release();
-            raw_ = nullptr;
+            release_raw(refs);
             if (draining_) av.avcodec_send_packet(dec_, nullptr);
         }
         return sent;
@@ -1102,7 +1112,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (tpkt) av.av_packet_free(&tpkt);
         av.avcodec_free_context(&tmp);
     }
-    HRESULT next_audio_to_fifo()
+    HRESULT next_audio_to_fifo(tt::CallRefs &refs)
     {
         if (!info_->decoder) {
             if (!raw_) {
@@ -1117,16 +1127,14 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             AVFrame *f = ensure_frame();
             if (!f) return E_OUTOFMEMORY;
             av.av_frame_unref(f);
-            IMFMediaBuffer_ *b = nullptr;
-            IMF2DBuffer_ *b2 = nullptr;
-            HRESULT hr = wrap_input(raw_, &b, &b2, f) ? convert_audio_to_fifo(f) : E_INVALIDARG;
-            if (b2) { b2->Unlock2D(); b2->Release(); }
-            if (b) { b->Unlock(); b->Release(); }
+            void *locked;
+            HRESULT hr = wrap_input(raw_, refs, &locked, f) ? convert_audio_to_fifo(f) : E_INVALIDARG;
+            if (locked) refs.undo(locked);
             if (f->ch_layout.nb_channels) av.av_channel_layout_uninit(&f->ch_layout);
             f->extended_data = nullptr;
             memset(f->data, 0, sizeof f->data);
             av.av_frame_unref(f);
-            raw_->Release(); raw_ = nullptr;
+            release_raw(refs);
             return hr;
         }
         AVFrame *f = ensure_frame();
@@ -1135,7 +1143,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             av.av_frame_unref(f);
             int r = av.avcodec_receive_frame(dec_, f);
             while (r == AVERROR(EAGAIN) && raw_ && (is_mp3dec() || is_wmadec())) {
-                bool fed = is_mp3dec() ? feed_mp3_packet() : feed_wma_packet();
+                bool fed = is_mp3dec() ? feed_mp3_packet(refs) : feed_wma_packet(refs);
                 if (!fed) break;
                 r = av.avcodec_receive_frame(dec_, f);
             }
@@ -1205,9 +1213,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         return hr;
     }
     /* the next converted sample (video): S_OK, or MF_E_TRANSFORM_NEED_MORE_INPUT / STREAM_CHANGE */
-    HRESULT next(IMFSample_ **out, std::vector<tt::IUnknown *> &drop, bool override_flip = false, bool flip_val = false)
+    HRESULT next(IMFSample_ **out, tt::CallRefs &refs,   /* refs owns *out */
+                 bool override_flip = false, bool flip_val = false)
     {
         *out = nullptr;
+        const bool flip = override_flip ? flip_val : conv_.flip_out;
         if (!info_->decoder) {
             if (!raw_) { draining_ = false; return MF_E_TRANSFORM_NEED_MORE_INPUT; }
             if (is_videoproc()) {
@@ -1232,14 +1242,16 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                         IMFMediaBuffer_ *ib = nullptr, *ob = nullptr;
                         IMF2DBuffer_ *ib2 = nullptr;
                         IMFSample_ *ns = nullptr;
+                        LONGLONG dur = 0;
+                        bool has_dur = raw_->GetSampleDuration(&dur) >= 0;
                         HRESULT hr = raw_->ConvertToContiguousBuffer(&ib);
                         if (hr >= 0 && ib) {
-                            drop.push_back(ib);
+                            refs.hold(ib);
                             BYTE *sp = nullptr; LONG spitch = 0;
                             bool use_2d = false;
                             if (ib->QueryInterface(IID_IMF2DBuffer, (void **)&ib2) >= 0 && ib2) {
-                                drop.push_back(ib2);
-                                if (ib2->Lock2D(&sp, &spitch) >= 0) use_2d = true;
+                                refs.hold(ib2);
+                                if (ib2->Lock2D(&sp, &spitch) >= 0) { use_2d = true; refs.locked2d(ib2); }
                             }
                             if (use_2d) {
                                 int64_t abs_sp = spitch >= 0 ? (int64_t)spitch : -(int64_t)spitch;
@@ -1252,7 +1264,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                                     (bcap && need2d > bcap) || span > 0x40000000ull || !tt_mem_readable(lo, (size_t)span)) {
                                     hr = E_INVALIDARG;
                                 } else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
-                                    drop.push_back(ob);
+                                    refs.hold(ob);
                                     BYTE *dp = nullptr;
                                     if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
                                         for (int y = 0; y < conv_.h; ++y)
@@ -1261,20 +1273,19 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                                         ob->SetCurrentLength(need);
                                         ns->AddBuffer(ob);
                                         ns->SetSampleTime(ts);
-                                        LONGLONG dur = 0;
-                                        if (raw_->GetSampleDuration(&dur) >= 0) ns->SetSampleDuration(dur);
+                                        if (has_dur) ns->SetSampleDuration(dur);
                                         *out = ns;
-                                        ns = nullptr;
                                     } else hr = E_FAIL;
                                 }
-                                ib2->Unlock2D();
+                                refs.undo(ib2);
                             } else {
                                 DWORD slen = 0, smax = 0;
                                 if (ib->Lock(&sp, &smax, &slen) >= 0 && sp) {
+                                    refs.locked(ib);
                                     DWORD avail = slen ? slen : smax;
                                     if (avail < need || !tt_mem_readable(sp, need)) hr = E_INVALIDARG;
                                     else if ((hr = tt_mf_create_sample(&ns)) >= 0 && (hr = tt_mf_create_memory_buffer(need, &ob)) >= 0) {
-                                        drop.push_back(ob);
+                                        refs.hold(ob);
                                         BYTE *dp = nullptr;
                                         if (ob->Lock(&dp, nullptr, nullptr) >= 0 && dp) {
                                             memcpy(dp, sp, need);
@@ -1282,19 +1293,16 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                                             ob->SetCurrentLength(need);
                                             ns->AddBuffer(ob);
                                             ns->SetSampleTime(ts);
-                                            LONGLONG dur = 0;
-                                            if (raw_->GetSampleDuration(&dur) >= 0) ns->SetSampleDuration(dur);
+                                            if (has_dur) ns->SetSampleDuration(dur);
                                             *out = ns;
-                                            ns = nullptr;
                                         } else hr = E_FAIL;
                                     }
-                                    ib->Unlock();
+                                    refs.undo(ib);
                                 } else hr = E_FAIL;
                             }
                         }
-                        if (ns) drop.push_back(ns);
-                        drop.push_back(raw_);
-                        raw_ = nullptr;
+                        if (ns) refs.hold(ns);
+                        release_raw(refs);
                         draining_ = false;
                         return hr;
                     }
@@ -1303,23 +1311,20 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             AVFrame *f = ensure_frame();
             if (!f) return E_OUTOFMEMORY;
             av.av_frame_unref(f);
-            IMFMediaBuffer_ *b = nullptr;
-            IMF2DBuffer_ *b2 = nullptr;
-            bool saved_flip = conv_.flip_out;
-            if (override_flip) conv_.flip_out = flip_val;
-            HRESULT hr = wrap_input(raw_, &b, &b2, f) ? tt_av_convert(conv_, f, TB_100NS, AVRational{ 0, 1 }, out) : E_INVALIDARG;
+            void *locked;
+            LONGLONG dur = 0;
+            bool has_dur = info_->video && raw_->GetSampleDuration(&dur) >= 0;
+            HRESULT hr = wrap_input(raw_, refs, &locked, f) ? tt_av_convert(conv_, f, TB_100NS, AVRational{ 0, 1 }, out, flip) : E_INVALIDARG;
             if (hr >= 0 && *out && custom_out_ != CY_NONE)
                 hr = custom_yuv_pack_sample(custom_out_, conv_.w, conv_.h, *out, out);
-            conv_.flip_out = saved_flip;
-            LONGLONG dur = 0;
-            if (hr >= 0 && info_->video && raw_->GetSampleDuration(&dur) >= 0) (*out)->SetSampleDuration(dur);
-            if (b2) { b2->Unlock2D(); b2->Release(); }
-            if (b) { b->Unlock(); b->Release(); }
+            if (hr >= 0 && has_dur) (*out)->SetSampleDuration(dur);
+            if (hr >= 0 && *out) refs.hold(*out);
+            if (locked) refs.undo(locked);
             if (f->ch_layout.nb_channels) av.av_channel_layout_uninit(&f->ch_layout);
             f->extended_data = nullptr;
             memset(f->data, 0, sizeof f->data);
             av.av_frame_unref(f);
-            raw_->Release(); raw_ = nullptr;
+            release_raw(refs);
             draining_ = false;
             return hr;
         }
@@ -1364,10 +1369,10 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                             req->DeleteItem(MF_MT_FRAME_SIZE);
                             req->DeleteItem(MF_MT_DEFAULT_STRIDE);
                             req->DeleteItem(MF_MT_SAMPLE_SIZE);
-                            drop.push_back(req);
+                            refs.hold(req);
                             TtAvOut o; IMFMediaType_ *full = nullptr;
                             if (tt_av_output_type(req, geometry_, &o, &full) >= 0 && full) {
-                                drop.push_back(full);
+                                refs.hold(full);
                                 o.dst_x = 0; o.dst_y = 0; o.dst_w = f->width; o.dst_h = f->height;
                                 conv_.set_format(o);
                             }
@@ -1395,18 +1400,18 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                                 req->DeleteItem(MF_MT_FRAME_SIZE);
                                 req->DeleteItem(MF_MT_DEFAULT_STRIDE);
                                 req->DeleteItem(MF_MT_SAMPLE_SIZE);
-                                drop.push_back(req);
+                                refs.hold(req);
                                 TtAvOut o; IMFMediaType_ *full = nullptr;
                                 if (tt_av_output_type(req, geometry_, &o, &full) >= 0 && full) {
-                                    drop.push_back(out_);
+                                    refs.hold(out_);
                                     out_ = full;
                                     conv_.set_format(o);
                                 } else {
-                                    drop.push_back(out_);
+                                    refs.hold(out_);
                                     out_ = nullptr;
                                 }
                             } else {
-                                drop.push_back(out_);
+                                refs.hold(out_);
                                 out_ = nullptr;
                             }
                         }
@@ -1433,14 +1438,11 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
             if (geometry_->GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (int)(fr >> 32) > 0 && (int)(UINT)fr > 0)
                 fps = AVRational{ (int)(fr >> 32), (int)(UINT)fr };
         }
-        bool saved_flip = conv_.flip_out;
-        if (override_flip) conv_.flip_out = flip_val;
         int64_t raw_pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         int64_t raw_dur = f->duration;
-        HRESULT hr = tt_av_convert(conv_, f, TB_100NS, fps, out);
+        HRESULT hr = tt_av_convert(conv_, f, TB_100NS, fps, out, flip);
         if (hr >= 0 && *out && custom_out_ != CY_NONE)
             hr = custom_yuv_pack_sample(custom_out_, conv_.w, conv_.h, *out, out);
-        conv_.flip_out = saved_flip;
         if (hr >= 0 && *out) {
             if (is_h264dec()) {
                 LONGLONG frame_dur = (LONGLONG)((10000000ULL * (uint64_t)fps.den + (uint64_t)fps.num / 2) / (uint64_t)fps.num);
@@ -1454,6 +1456,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 (*out)->SetSampleDuration(raw_dur > 0 ? tt_av_to_100ns(raw_dur, TB_100NS) : 0);
             }
         }
+        if (hr >= 0 && *out) refs.hold(*out);
         av.av_frame_unref(f);
         has_pending_ = false;
         return hr;
@@ -1500,7 +1503,8 @@ public:
     }
     ~Transform()
     {
-        close_decoder();
+        tt::CallRefs refs;
+        close_decoder(refs);
         if (wmv_last_frame_) av.av_frame_free(&wmv_last_frame_);
         if (hw_tmp_) av.av_frame_free(&hw_tmp_);
         if (frame_) av.av_frame_free(&frame_);
@@ -2056,24 +2060,37 @@ public:
         if (drop) drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
+    /* The program's media type, copied before the lock: its methods may raise, which would leave half of a new type */
+    static HRESULT snapshot_type(IMFMediaType_ *user, tt::CallRefs &refs, IMFMediaType_ **type)
+    {
+        if (!user) return S_OK;
+        HRESULT hr = tt_mf_create_media_type(type);
+        if (hr < 0) return hr;
+        refs.hold(*type);
+        user->CopyAllItems(*type);
+        return S_OK;
+    }
+    HRESULT WINAPI SetInputType(DWORD id, IMFMediaType_ *user_type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        struct DropRef { IMFMediaType_ *p = nullptr; ~DropRef() { if (p) p->Release(); } } held;
-        if (is_videoproc() && type && !(flags & MFT_SET_TYPE_TEST_ONLY)) { type->AddRef(); held.p = type; }
-        std::vector<IMFMediaType_ *> drop;
+        tt::CallRefs refs;
+        IMFMediaType_ *type = nullptr;
+        HRESULT chr = snapshot_type(user_type, refs, &type);
+        if (chr < 0) return chr;
+        bool keep_user = is_videoproc() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
+        if (keep_user) { user_type->AddRef(); refs.hold(user_type); }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
-                    close_decoder();
-                    if (in_) { drop.push_back(in_); in_ = nullptr; }
+                    close_decoder(refs);
+                    if (in_) { refs.hold(in_); in_ = nullptr; }
                     in_sample_size_ = 0;
                     has_dmo_in_mt_ = false;
                     dmo_in_fmt_.clear();
-                    if (out_ && !is_resampler()) { drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
-                    if (out_ref_ && !is_resampler()) { drop.push_back(out_ref_); out_ref_ = nullptr; }
+                    if (out_ && !is_resampler()) { refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE; }
+                    if (out_ref_ && !is_resampler()) { refs.hold(out_ref_); out_ref_ = nullptr; }
                 }
             } else {
                 GUID major, sub;
@@ -2141,7 +2158,7 @@ public:
                                 TtAvOut o; IMFMediaType_ *full = nullptr;
                                 if (tt_av_output_type(type, type, &o, &full) >= 0 && full) {
                                     full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
-                                    drop.push_back(full);
+                                    refs.hold(full);
                                 }
                             }
                         }
@@ -2165,19 +2182,18 @@ public:
                         TtAvOut o; IMFMediaType_ *full;
                         if (tt_av_output_type(type, type, &o, &full) < 0) return MF_E_INVALIDMEDIATYPE;
                         full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_in_sz);
-                        drop.push_back(full);
+                        refs.hold(full);
                     }
                 }
                 if (flags & MFT_SET_TYPE_TEST_ONLY) {
                     if (compressed()) { AVCodecID c = tt_av_codec_of(major, sub); if (c != AV_CODEC_ID_NONE && !av.avcodec_find_decoder(c)) res = MF_E_INVALIDMEDIATYPE; }
                 } else {
-                    close_decoder();
+                    close_decoder(refs);
                     if (compressed()) res = open_decoder(type);
                     if (res >= 0) {
                         IMFMediaType_ *t = nullptr;
                         if (is_videoproc()) {
-                            t = held.p;
-                            held.p = nullptr;
+                            refs.give(t = user_type);
                         } else if (is_colorconv() || is_resizer()) {
                             TtAvOut o;
                             if (tt_av_output_type(type, type, &o, &t) < 0 || !t) {
@@ -2231,43 +2247,45 @@ public:
                             t->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &new_sr);
                             if (tt_guid_eq(old_sub, sub) && old_ch == new_ch && old_sr == new_sr) keep_out = true;
                         }
-                        if (in_) drop.push_back(in_);
+                        if (in_) refs.hold(in_);
                         in_ = t;
                         in_sample_size_ = new_in_sz;
                         has_dmo_in_mt_ = false;
                         dmo_in_fmt_.clear();
-                        if (geometry_) drop.push_back(geometry_);
+                        if (geometry_) refs.hold(geometry_);
                         tt_mf_create_media_type(&geometry_);
                         type->CopyAllItems(geometry_);
                         if (out_ && !keep_out) {
-                            drop.push_back(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
-                            if (out_ref_) { drop.push_back(out_ref_); out_ref_ = nullptr; }
+                            refs.hold(out_); out_ = nullptr; out_sample_size_ = 0; custom_out_ = CY_NONE;
+                            if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
                             has_dmo_out_mt_ = false;
                             dmo_out_fmt_.clear();
                         }
                         else if (out_ && is_videoproc()) {
-                            read_aperture(in_, &conv_.src_x, &conv_.src_y, &conv_.src_w, &conv_.src_h);
+                            read_aperture(type, &conv_.src_x, &conv_.src_y, &conv_.src_w, &conv_.src_h);
                         }
                     }
                 }
             }
         }
-        for (auto *m : drop) m->Release();
         return res;
     }
-    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *type, DWORD flags) override
+    HRESULT WINAPI SetOutputType(DWORD id, IMFMediaType_ *user_type, DWORD flags) override
     {
         if (id) return MF_E_INVALIDSTREAMNUMBER;
-        struct DropRef { IMFMediaType_ *p = nullptr; ~DropRef() { if (p) p->Release(); } } held;
-        if (is_h264dec() && type && !(flags & MFT_SET_TYPE_TEST_ONLY)) { type->AddRef(); held.p = type; }
-        std::vector<IMFMediaType_ *> drop;
+        tt::CallRefs refs;
+        IMFMediaType_ *type = nullptr;
+        HRESULT chr = snapshot_type(user_type, refs, &type);
+        if (chr < 0) return chr;
+        bool keep_user = is_h264dec() && type && !(flags & MFT_SET_TYPE_TEST_ONLY);
+        if (keep_user) { user_type->AddRef(); refs.hold(user_type); }
         HRESULT res = S_OK;
         {
             UnwindLock l(lock_);
             if (!type) {
                 if (!(flags & MFT_SET_TYPE_TEST_ONLY)) {
-                    if (out_) { drop.push_back(out_); out_ = nullptr; }
-                    if (out_ref_) { drop.push_back(out_ref_); out_ref_ = nullptr; }
+                    if (out_) { refs.hold(out_); out_ = nullptr; }
+                    if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
                     out_sample_size_ = 0;
                     has_dmo_out_mt_ = false;
                     dmo_out_fmt_.clear();
@@ -2278,6 +2296,8 @@ public:
                 }
             } else {
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+                int src_x = 0, src_y = 0, src_w = 0, src_h = 0;
+                if (is_videoproc()) read_aperture(in_, &src_x, &src_y, &src_w, &src_h);   /* the program's object: before anything changes */
                 GUID major, sub;
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
                 if (!tt_guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
@@ -2360,7 +2380,7 @@ public:
                         if (hr < 0) return hr;
                     }
                 }
-                if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) drop.push_back(full); }
+                if (flags & MFT_SET_TYPE_TEST_ONLY) { if (full) refs.hold(full); }
                 else {
                     UINT32 new_out_sz = 0;
                     if (full) full->GetUINT32(MF_MT_SAMPLE_SIZE, &new_out_sz);
@@ -2379,7 +2399,7 @@ public:
                         IMFMediaType_ *copy = nullptr;
                         res = tt_mf_create_media_type(&copy);
                         if (res < 0 || !copy) {
-                            if (full) drop.push_back(full);
+                            if (full) refs.hold(full);
                             res = res < 0 ? res : E_OUTOFMEMORY;
                         } else {
                             type->CopyAllItems(copy);
@@ -2388,7 +2408,7 @@ public:
                                 if (copy->GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &tmp) < 0) copy->SetUINT32(MF_MT_AVG_BIT_ERROR_RATE, 0);
                                 copy->SetUINT32(MF_MT_COMPRESSED, 0);
                             }
-                            if (full) drop.push_back(full);
+                            if (full) refs.hold(full);
                             stored = copy;
                         }
                     } else {
@@ -2436,10 +2456,10 @@ public:
                             if (out_->GetGUID(MF_MT_SUBTYPE, &old_sub) >= 0 && !tt_guid_eq(old_sub, sub))
                                 h264_out_change_pending_ = true;
                         }
-                        if (out_) drop.push_back(out_);
+                        if (out_) refs.hold(out_);
                         out_ = stored;
-                        if (out_ref_) { drop.push_back(out_ref_); out_ref_ = nullptr; }
-                        if (is_h264dec()) { out_ref_ = held.p; held.p = nullptr; }
+                        if (out_ref_) { refs.hold(out_ref_); out_ref_ = nullptr; }
+                        if (is_h264dec()) refs.give(out_ref_ = user_type);
                         has_dmo_out_mt_ = false;
                         dmo_out_fmt_.clear();
                         out_sample_size_ = new_out_sz;
@@ -2450,7 +2470,7 @@ public:
                                 UINT32 s_tmp = 0;
                                 bool has_s = type->GetUINT32(MF_MT_DEFAULT_STRIDE, &s_tmp) >= 0 && s_tmp != 0;
                                 if (!has_s && is_rgb_subtype(sub)) o.flip_out = true;
-                                read_aperture(in_, &o.src_x, &o.src_y, &o.src_w, &o.src_h);
+                                o.src_x = src_x; o.src_y = src_y; o.src_w = src_w; o.src_h = src_h;
                                 read_aperture(out_, &o.dst_x, &o.dst_y, &o.dst_w, &o.dst_h);
                             } else if (is_resizer()) {
                                 if (resizer_sw_ > 0 && resizer_sh_ > 0) { o.src_x = resizer_sx_; o.src_y = resizer_sy_; o.src_w = resizer_sw_; o.src_h = resizer_sh_; }
@@ -2465,7 +2485,6 @@ public:
                 }
             }
         }
-        for (auto *m : drop) m->Release();
         return res;
     }
     HRESULT WINAPI GetInputCurrentType(DWORD id, IMFMediaType_ **type) override
@@ -2563,9 +2582,10 @@ public:
             if (old_mgr) old_mgr->release();
             return S_OK;
         }
+        tt::CallRefs refs;
         tt::ScopedLock l(lock_);
         switch (msg) {
-        case MFT_MESSAGE_COMMAND_FLUSH: reset_stream(); return S_OK;
+        case MFT_MESSAGE_COMMAND_FLUSH: reset_stream(refs); return S_OK;
         case MFT_MESSAGE_COMMAND_DRAIN:
             if (dec_ && !draining_) {
                 if (is_wmvdec() && !output_ready()) return S_OK;
@@ -2584,8 +2604,9 @@ public:
         (void)flags;
         if (!sample) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::CallRefs refs;
         sample->AddRef();
-        bool kept = false;
+        refs.hold(sample);
         IMFMediaBuffer_ *b = nullptr;
         HRESULT hr = S_OK;
         {
@@ -2596,29 +2617,31 @@ public:
                 UINT32 disc = 0;
                 if (sample->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) discontinuity_ = true;
                 if (!compressed() || is_mp3dec()) {
-                    raw_ = sample;
+                    refs.give(raw_ = sample);
                     mp3_pos_ = 0;
-                    kept = true;
                 } else if (is_wmadec()) {
                     if (!dec_) hr = E_NOTIMPL;
                     else if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
                     else {
+                        refs.hold(b);
                         DWORD len = 0;
                         b->GetCurrentLength(&len);
                         UINT32 wma_ba = 0;
                         bool skip_wma = in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &wma_ba) >= 0 &&
                                         wma_ba > 0 && (len == 0 || (len % wma_ba) != 0);
-                        if (!skip_wma) { raw_ = sample; kept = true; }
+                        if (!skip_wma) refs.give(raw_ = sample);
                     }
                 } else if (!dec_) {
                     hr = E_NOTIMPL;
                 } else {
                     if (sample->ConvertToContiguousBuffer(&b) < 0) hr = E_INVALIDARG;
                     else {
+                        refs.hold(b);
                         BYTE *p = nullptr; DWORD len = 0;
                         if (b->Lock(&p, nullptr, &len) < 0) {
                             hr = E_FAIL;
                         } else {
+                            refs.locked(b);
                             if (len == 0) {
                                 /* Never send a 0-byte packet to avcodec_send_packet (FFmpeg treats it as EOF).
                                  * For WMV, a 0-byte packet is a skip frame that repeats the last decoded frame. */
@@ -2651,14 +2674,12 @@ public:
                                 }
                                 if (pkt) av.av_packet_unref(pkt);
                             }
-                            b->Unlock();
+                            refs.undo(b);
                         }
                     }
                 }
             }
         }
-        if (b) b->Release();
-        if (!kept) sample->Release();
         return hr;
     }
     HRESULT WINAPI ProcessOutput(DWORD flags, DWORD n, MFT_OUTPUT_DATA_BUFFER_ *bufs, DWORD *status) override
@@ -2670,7 +2691,7 @@ public:
         if (bufs[0].dwStreamID) return MF_E_INVALIDSTREAMNUMBER;
         bufs[0].dwStatus = 0;
         IMFSample_ *dst = bufs[0].pSample;
-        std::vector<tt::IUnknown *> drop;
+        tt::CallRefs refs;
         HRESULT res = S_OK;
         if (info_->video) {
             tt::ComBoxNode<IMFDXGIDeviceManager_> *snap_mgr = nullptr;
@@ -2679,7 +2700,7 @@ public:
                 tt::ScopedLock l(lock_);
                 if (!in_) return MF_E_TRANSFORM_TYPE_NOT_SET;
                 if (!dst && is_h264dec() && !d3d_mgr_) return E_INVALIDARG;
-                if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); }
+                if (d3d_mgr_) { snap_mgr = d3d_mgr_; snap_mgr->pin(); refs.hold(snap_mgr, [](void *m) { ((tt::ComBoxNode<IMFDXGIDeviceManager_> *)m)->release(); }); }
                 if (out_) out_->GetGUID(MF_MT_SUBTYPE, &snap_out_sub);
             }
             IMFMediaBuffer_ *dst_buf = nullptr;
@@ -2687,15 +2708,15 @@ public:
             BYTE *dst_scan0 = nullptr; LONG dst_pitch = 0;
             bool use_2d_dst = false;
             if (dst && (is_videoproc() || is_h264dec() || is_wmvdec()) && dst->GetBufferByIndex(0, &dst_buf) >= 0 && dst_buf) {
+                refs.hold(dst_buf);
                 if (dst_buf->QueryInterface(IID_IMF2DBuffer, (void **)&dst_2d) >= 0 && dst_2d) {
-                    drop.push_back(dst_2d);
-                    if (dst_2d->Lock2D(&dst_scan0, &dst_pitch) >= 0 && dst_scan0 && dst_pitch != 0) {
-                        use_2d_dst = true;
-                    } else {
-                        dst_2d = nullptr;
+                    refs.hold(dst_2d);
+                    if (dst_2d->Lock2D(&dst_scan0, &dst_pitch) >= 0) {
+                        if (dst_scan0 && dst_pitch != 0) use_2d_dst = true;
+                        refs.locked2d(dst_2d);
+                        if (!use_2d_dst) refs.undo(dst_2d);
                     }
                 }
-                drop.push_back(dst_buf);
             }
             IMFSample_ *s = nullptr;
             HRESULT hr = S_OK;
@@ -2720,7 +2741,7 @@ public:
                         flip_val = is_rgb_subtype(osub) && wmv_flip_;
                         if (is_rgb_subtype(osub)) wmv_flip_decided_ = true;
                     }
-                    hr = next(&s, drop, override_flip, flip_val);
+                    hr = next(&s, refs, override_flip, flip_val);
                     if (hr >= 0) {
                         had_discont = discontinuity_;
                         discontinuity_ = false;
@@ -2737,32 +2758,27 @@ public:
                 }
             }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-                if (dst_2d) { dst_2d->Unlock2D(); dst_2d = nullptr; }
                 bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
                 if (dst) *status = 0x100 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */;
                 res = hr;
             } else if (hr < 0) {
-                if (dst_2d) { dst_2d->Unlock2D(); dst_2d = nullptr; }
                 res = hr;
             } else {
                 if (had_discont) s->SetUINT32(MFSampleExtension_Discontinuity, 1);
                 if (!dst) {
                     if (snap_mgr) {
                         IMFSample_ *d3d_s = wrap_d3d11_sample(snap_mgr->ptr, s, snap_out_sub, conv_w, conv_h, is_h264dec());
-                        if (d3d_s) {
-                            drop.push_back(s);
-                            s = d3d_s;
-                        }
+                        if (d3d_s) { refs.hold(d3d_s); s = d3d_s; }
                     }
                     bufs[0].pSample = s;
+                    refs.give(s);
                     res = S_OK;
                 }   /* the transform provides the sample */
                 else if (use_2d_dst) {
-                    drop.push_back(s);
                     IMFMediaBuffer_ *src = nullptr;
                     if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
                     else {
-                        drop.push_back(src);
+                        refs.hold(src);
                         BYTE *sp = nullptr; DWORD slen = 0;
                         if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
                         else {
@@ -2837,9 +2853,8 @@ public:
                                 }
                             }
                             src->Unlock();
-                            dst_2d->Unlock2D();
+                            refs.undo(dst_2d);
                             if (!copy_ok) {
-                                dst_2d = nullptr;
                                 res = MF_E_BUFFERTOOSMALL;
                             } else {
                                 DWORD clen = 0;
@@ -2851,7 +2866,6 @@ public:
                                     if (dst_2d->GetContiguousLength(&clen) < 0 || !clen) clen = out_sz;
                                 }
                                 if (clen) dst_buf->SetCurrentLength(clen);
-                                dst_2d = nullptr;
                                 LONGLONG t = 0, d = 0;
                                 s->GetSampleTime(&t); dst->SetSampleTime(t);
                                 if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
@@ -2862,22 +2876,20 @@ public:
                             }
                         }
                     }
-                    if (dst_2d) { dst_2d->Unlock2D(); dst_2d = nullptr; }
                 } else {
-                    drop.push_back(s);
                     IMFMediaBuffer_ *src = nullptr, *db = nullptr;
                     if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
-                    else if (dst->ConvertToContiguousBuffer(&db) < 0) { drop.push_back(src); res = E_INVALIDARG; }
+                    else if (refs.hold(src), dst->ConvertToContiguousBuffer(&db) < 0) { res = E_INVALIDARG; }
                     else {
-                        drop.push_back(db);
-                        drop.push_back(src);
+                        refs.hold(db);
                         BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
                         if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
                         else if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); res = E_FAIL; }
                         else {
+                            refs.locked(db);
                             res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
                             if (res >= 0 && slen) memcpy(dp, sp, slen);
-                            db->Unlock(); src->Unlock();
+                            refs.undo(db); src->Unlock();
                             if (res >= 0) {
                                 db->SetCurrentLength(slen);
                                 LONGLONG t = 0, d = 0;
@@ -2891,7 +2903,6 @@ public:
                     }
                 }
             }
-            if (snap_mgr) snap_mgr->release();
         } else {
             bool own = !dst;
             UINT32 align = 1, rate = 1;
@@ -2919,7 +2930,7 @@ public:
                     if (!rate) rate = 1;
                     min_bytes = is_mp3dec() ? (size_t)(mp3_first_ ? 624u : 1152u) * align : 1u;
                     while (fifo_size() < min_bytes) {
-                        HRESULT hr = next_audio_to_fifo();
+                        HRESULT hr = next_audio_to_fifo(refs);
                         if (hr < 0) {
                             if (fifo_size()) break;
                             if (is_aacdec() && hr == MF_E_TRANSFORM_NEED_MORE_INPUT)
@@ -2937,14 +2948,14 @@ public:
             } else {
                 IMFMediaBuffer_ *db = nullptr;
                 HRESULT mk = S_OK;   /* no memory for our own sample: an error, not a crash */
-                if (own && (mk = tt_mf_create_sample(&dst)) >= 0 && (mk = tt_mf_create_memory_buffer((DWORD)avail, &db)) >= 0) dst->AddBuffer(db);
+                if (own && (mk = tt_mf_create_sample(&dst)) >= 0 && (refs.hold(dst), mk = tt_mf_create_memory_buffer((DWORD)avail, &db)) >= 0) dst->AddBuffer(db);
                 else if (!own && dst->ConvertToContiguousBuffer(&db) < 0) mk = E_INVALIDARG;
-                if (db) drop.push_back(db);
+                if (db) refs.hold(db);
                 BYTE *dp = nullptr; DWORD dmax = 0;
                 if (mk < 0 || !db || db->Lock(&dp, &dmax, nullptr) < 0) {
-                    if (own && dst) drop.push_back(dst);
                     res = mk < 0 ? mk : E_FAIL;
                 } else {
+                    refs.locked(db);
                     std::vector<BYTE> out_bytes;
                     DWORD take = 0;
                     LONGLONG sample_ts = 0, dur = 0;
@@ -2978,10 +2989,9 @@ public:
                         }
                     }
                     if (take) memcpy(dp, out_bytes.data(), take);
-                    db->Unlock();
+                    refs.undo(db);
                     db->SetCurrentLength(take);
                     if (!take) {
-                        if (own) drop.push_back(dst);
                         res = empty_fifo ? MF_E_TRANSFORM_NEED_MORE_INPUT : MF_E_BUFFERTOOSMALL;
                     } else {
                         dst->SetSampleTime(sample_ts);
@@ -2989,12 +2999,11 @@ public:
                         dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
                         if (had_discont) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
                         if (incomplete) bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_INCOMPLETE;
-                        if (own) bufs[0].pSample = dst;
+                        if (own) { bufs[0].pSample = dst; refs.give(dst); }
                     }
                 }
             }
         }
-        for (auto *u : drop) u->Release();
         return res;
     }
 };

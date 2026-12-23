@@ -116,8 +116,9 @@ struct TtAvOut {
 /* completes the requested uncompressed type `want` from the native one (size, rate, channels,
  * stride, sample size...) and fills `o`; MF_E_INVALIDMEDIATYPE if it is not one Titania produces */
 HRESULT tt_av_output_type(IMFMediaType_ *want, IMFMediaType_ *native, TtAvOut *o, IMFMediaType_ **full);
-/* the decoded frame (timestamps in `tb`) as a sample of the output type */
-HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out);
+/* the decoded frame (timestamps in `tb`) as a sample of the output type; flip: bottom-up RGB */
+HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip);
+static inline HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out) { return tt_av_convert(o, f, tb, fps, out, o.flip_out); }
 /* sws_scale of a whole frame into a `dw` x `dh` image of `pix` that touches only the image's own bytes. The source
  * must be readable TT_OVERREAD bytes past its end (FFmpeg's frames are; the program's memory: util/overread.h) */
 void tt_av_scale(SwsContext *c, const uint8_t *const src[4], const int src_lines[4], int src_h,

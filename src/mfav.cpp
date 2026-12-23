@@ -888,7 +888,7 @@ BYTE *tt_av_guard_2d(AVPixelFormat pix, int w, int h, BYTE *scan0, LONG pitch, s
     if (!tt_mem_readable(scan0 - top, n)) return nullptr;
     return (BYTE *)tt_overread_guard(scan0 - top, n, keep) + top;
 }
-HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out)
+HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMFSample_ **out, bool flip)
 {
     *out = nullptr;
     int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
@@ -945,7 +945,7 @@ HRESULT tt_av_convert(TtAvOut &o, AVFrame *f, AVRational tb, AVRational fps, IMF
         uint8_t *planes[4]; int lines[4];
         av.av_image_fill_arrays(planes, lines, p, o.pix, o.w, o.h, 1);
         if (o.swap_uv) { uint8_t *x = planes[1]; planes[1] = planes[2]; planes[2] = x; }
-        if (o.flip_out && planes[0] && !planes[1]) {
+        if (flip && planes[0] && !planes[1]) {
             planes[0] += (ptrdiff_t)lines[0] * (o.h - 1);
             lines[0] = -lines[0];
         }

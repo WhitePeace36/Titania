@@ -9,6 +9,7 @@
 #include "mf_d3d.h"
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
+#include "util/call_refs.h"
 #include "util/guest_probe.h"
 #include "util/unwind_lock.h"
 #include <deque>
@@ -1093,6 +1094,7 @@ public:
             copy_planes(dst, dpitch, src, width_);
         }
     }
+    static void unlock_rect(void *s) { ((IDirect3DSurface9_ *)s)->UnlockRect(); }
     HRESULT lock2d(DWORD flags, BYTE **scan0, LONG *pitch, BYTE **start, DWORD *len)
     {
         if (!scan0 || !pitch || !tt_mem_writable(scan0, sizeof(*scan0)) || !tt_mem_writable(pitch, sizeof(*pitch))) return E_POINTER;
@@ -1145,18 +1147,21 @@ public:
         if (!data || !tt_mem_writable(data, sizeof(*data))) return E_POINTER;
         if (max && !tt_mem_writable(max, sizeof(*max))) return E_POINTER;
         if (cur && !tt_mem_writable(cur, sizeof(*cur))) return E_POINTER;
+        tt::CallRefs refs;
         tt::UnwindLock l(lock_);
         if (!linear_) {
             if (locks_) return MF_E_INVALIDREQUEST;   /* currently locked via Lock2D */
             BYTE *buf = (BYTE *)malloc(plane_size_ ? plane_size_ : 1);
             if (!buf) return E_OUTOFMEMORY;
+            refs.hold(buf, free);
             D3DLOCKED_RECT_ r = {};
             HRESULT hr = surface_->LockRect(&r, nullptr, 0);
-            if (hr < 0) { free(buf); return hr; }
-            if (!r.pBits || r.Pitch <= 0 || (UINT)r.Pitch < width_) { surface_->UnlockRect(); free(buf); return E_FAIL; }
+            if (hr < 0) return hr;
+            refs.hold(surface_, unlock_rect);
+            if (!r.pBits || r.Pitch <= 0 || (UINT)r.Pitch < width_) { refs.undo(surface_); return E_FAIL; }
             copy_to_linear(buf, (const BYTE *)r.pBits, (UINT)r.Pitch);
-            surface_->UnlockRect();
-            linear_ = buf;
+            refs.undo(surface_);
+            refs.give(linear_ = buf);
         }
         locks_++;
         *data = linear_;
@@ -1166,18 +1171,21 @@ public:
     }
     HRESULT WINAPI Unlock() override
     {
+        tt::CallRefs refs;
         tt::UnwindLock l(lock_);
         if (!linear_) return HRESULT_ERROR_WAS_UNLOCKED;
         if (!--locks_) {
+            BYTE *buf = linear_;
+            linear_ = nullptr;   /* first: unlocked, also when the surface raises an exception */
+            refs.hold(buf, free);
             D3DLOCKED_RECT_ r = {};
             HRESULT hr = surface_->LockRect(&r, nullptr, 0);
             if (hr >= 0) {
-                if (r.pBits && r.Pitch > 0 && (UINT)r.Pitch >= width_) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, linear_);
+                refs.hold(surface_, unlock_rect);
+                if (r.pBits && r.Pitch > 0 && (UINT)r.Pitch >= width_) copy_from_linear((BYTE *)r.pBits, (UINT)r.Pitch, buf);
                 else hr = E_FAIL;
-                surface_->UnlockRect();
+                refs.undo(surface_);
             }
-            free(linear_);
-            linear_ = nullptr;
             return hr;
         }
         return S_OK;

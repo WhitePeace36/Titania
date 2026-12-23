@@ -9,7 +9,9 @@
  *   yvu9               planes of an odd width scaled from 4:1:0 to 4:2:0
  *   bad-*              the MFTs and the sink writer with an IMFMediaBuffer whose memory is not readable: an error (H.264:
  *                      an access violation in ProcessInput), and usable afterwards
- *   fault-*            an access violation raised in ProcessOutput by the buffer itself: caught, and no lock stays held
+ *   fault-*            an access violation raised by the program's object itself (buffer, media type, surface) or for its
+ *                      memory while a transform or a surface buffer uses it: caught, no lock and no reference stays held,
+ *                      and the state is the one before the call
  *   rects              IMFMediaEngine::TransferVideoFrame with unreadable rectangles: likewise, and usable afterwards
  *   texture            the same into BGRA and NV12 textures (needs D3D11), and a narrow NV12 texture
  */
@@ -46,6 +48,7 @@ typedef struct {
     LONG pitch;   /* 0: no IMF2DBuffer */
     UINT h;       /* rows of a bottom-up image */
     volatile BYTE *fault;   /* read by Lock and Lock2D: a page that is not readable */
+    LONG locks;
 } Frame;
 #define F2(i) ((Frame *)((BYTE *)(i) - offsetof(Frame, iface2d)))
 static HRESULT frame_qi(Frame *f, REFIID iid, void **out)
@@ -70,12 +73,13 @@ static HRESULT WINAPI fb_lock(IMFMediaBuffer *i, BYTE **p, DWORD *max, DWORD *le
 {
     Frame *f = (Frame *)i;
     if (f->fault) (void)*f->fault;
+    f->locks++;
     *p = f->p;
     if (max) *max = f->len;
     if (len) *len = f->len;
     return S_OK;
 }
-static HRESULT WINAPI fb_unlock(IMFMediaBuffer *i) { (void)i; return S_OK; }
+static HRESULT WINAPI fb_unlock(IMFMediaBuffer *i) { ((Frame *)i)->locks--; return S_OK; }
 static HRESULT WINAPI fb_getlen(IMFMediaBuffer *i, DWORD *n) { *n = ((Frame *)i)->len; return S_OK; }
 static HRESULT WINAPI fb_setlen(IMFMediaBuffer *i, DWORD n) { (void)i; (void)n; return S_OK; }
 static IMFMediaBufferVtbl fb_vtbl = { fb_qi, fb_addref, fb_release, fb_lock, fb_unlock, fb_getlen, fb_setlen, fb_getlen };
@@ -90,12 +94,13 @@ static HRESULT WINAPI f2_get(IMF2DBuffer *i, BYTE **p, LONG *pitch)
     *pitch = f->pitch;
     return S_OK;
 }
-static HRESULT WINAPI f2_unlock(IMF2DBuffer *i) { (void)i; return S_OK; }
+static HRESULT WINAPI f2_lock(IMF2DBuffer *i, BYTE **p, LONG *pitch) { HRESULT hr = f2_get(i, p, pitch); F2(i)->locks++; return hr; }
+static HRESULT WINAPI f2_unlock(IMF2DBuffer *i) { F2(i)->locks--; return S_OK; }
 static HRESULT WINAPI f2_iscontig(IMF2DBuffer *i, BOOL *c) { (void)i; *c = TRUE; return S_OK; }
 static HRESULT WINAPI f2_len(IMF2DBuffer *i, DWORD *n) { *n = F2(i)->len; return S_OK; }
 static HRESULT WINAPI f2_to(IMF2DBuffer *i, BYTE *d, DWORD n) { (void)i; (void)d; (void)n; return E_NOTIMPL; }
 static HRESULT WINAPI f2_from(IMF2DBuffer *i, const BYTE *s, DWORD n) { (void)i; (void)s; (void)n; return E_NOTIMPL; }
-static IMF2DBufferVtbl f2_vtbl = { f2_qi, f2_addref, f2_release, f2_get, f2_unlock, f2_get, f2_iscontig, f2_len, f2_to, f2_from };
+static IMF2DBufferVtbl f2_vtbl = { f2_qi, f2_addref, f2_release, f2_lock, f2_unlock, f2_get, f2_iscontig, f2_len, f2_to, f2_from };
 
 /* `len` bytes of the same noise each time; `guarded`: the last one is the last byte before a PAGE_NOACCESS page */
 static Frame *frame(DWORD len, BOOL guarded, LONG pitch, UINT h)
@@ -248,6 +253,12 @@ static IMFMediaType *atype(const GUID *sub, UINT bits, UINT align, UINT avg, con
     if (user) IMFMediaType_SetBlob(t, &MF_MT_USER_DATA, user, user_len);
     return t;
 }
+static ULONG refs_of(void *u) { IUnknown_AddRef((IUnknown *)u); return IUnknown_Release((IUnknown *)u); }
+/* only the test holds the sample, only the sample its buffer, and that is not locked */
+static void check_let_go(const char *name, const char *what, IMFSample *s, const Frame *f)
+{
+    CHECK(refs_of(s) == 1 && f->ref == 1 && !f->locks, "%s: %s: %lu references to the sample, %ld to its buffer, %ld locks", name, what, refs_of(s), f->ref, f->locks);
+}
 typedef struct { IMFTransform *m; IMFSample *s; HRESULT flush, in; } Good;
 static DWORD WINAPI good_thread(void *p)
 {
@@ -283,11 +294,14 @@ static void bad_mft(const char *name, const GUID *clsid, IMFMediaType *in, IMFMe
         IMFMediaBuffer *ob = NULL;
         MFT_OUTPUT_DATA_BUFFER o = { 0 };
         DWORD st;
-        IMFSample *s = sample_of(bad ? bad_frame(len, 0, 0) : frame(len, FALSE, 0, 0), 0);
+        Frame *f = bad ? bad_frame(len, 0, 0) : frame(len, FALSE, 0, 0);
+        IMFSample *s = sample_of(f, 0);
         HRESULT a = S_OK, b;
         if (bad && refused) {
             CHECK(RAISES_AV(IMFTransform_ProcessInput(m, 0, s, 0)), "%s: no access violation", name);
             if (!good_from_thread(name, m, len, 0, 0)) return;
+            check_let_go(name, "input", s, f);
+            IMFSample_Release(s);
             continue;
         }
         a = IMFTransform_ProcessInput(m, 0, s, 0);
@@ -305,29 +319,206 @@ static void bad_mft(const char *name, const GUID *clsid, IMFMediaType *in, IMFMe
     IMFMediaType_Release(in);
     IMFMediaType_Release(out);
 }
+static HRESULT output(IMFTransform *m, Frame *f, BYTE *dst)   /* a good call; f is released */
+{
+    DWORD st;
+    MFT_OUTPUT_DATA_BUFFER o = { 0, sample_of(f, 0) };
+    HRESULT hr = IMFTransform_ProcessOutput(m, 0, 1, &o, &st);
+    if (hr == S_OK) memcpy(dst, f->p, f->len);
+    IMFSample_Release(o.pSample);
+    return hr;
+}
 static void test_fault(const char *c)
 {
     BOOL pcm = !strcmp(c, "pcm");
     LONG pitch = !strcmp(c, "nv12-2d") ? 64 : 0;
-    DWORD len = pcm ? 8000 : 64 * 72, st;
+    DWORD len = pcm ? 8000 : 64 * 72, out_len = pcm ? 1 << 17 : 64 * 48 * 4, st;
     IMFTransform *m = NULL;
     HRESULT hr = CoCreateInstance(pcm ? &T_CLSID_Resampler : &T_CLSID_VideoProcessor, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
     if (hr == S_OK) hr = IMFTransform_SetInputType(m, 0, pcm ? atype(&MFAudioFormat_PCM, 16, 4, 176400, NULL, 0) : vtype(&MFVideoFormat_NV12, 64, 48, 64, NULL), 0);
-    if (hr == S_OK) hr = IMFTransform_SetOutputType(m, 0, pcm ? atype(&MFAudioFormat_Float, 32, 8, 352800, NULL, 0) : vtype(&MFVideoFormat_RGB32, 64, 48, 256, NULL), 0);
+    if (hr == S_OK) hr = IMFTransform_SetOutputType(m, 0, pcm ? atype(&MFAudioFormat_Float, 32, 8, 352800, NULL, 0) : vtype(&MFVideoFormat_RGB32, 64, 48, -256, NULL), 0);
+    IMFSample *s = sample_of(frame(len, FALSE, pitch, 48), 0);
+    if (hr == S_OK) hr = IMFTransform_ProcessInput(m, 0, s, 0);
+    IMFSample_Release(s);
+    if (hr == S_OK) hr = output(m, frame(out_len, FALSE, 0, 48), out_a);
     CHECK(hr == S_OK, "%s: set-up %#lx", c, hr);
     if (hr != S_OK) return;
-    IMFMediaBuffer *ob = NULL;
-    MFT_OUTPUT_DATA_BUFFER o = { 0 };
-    MFCreateSample(&o.pSample);
-    MFCreateMemoryBuffer(1 << 17, &ob);
-    IMFSample_AddBuffer(o.pSample, ob);
-    Frame *f = frame(len, FALSE, pitch, 48);
-    CHECK(IMFTransform_ProcessInput(m, 0, sample_of(f, 0), 0) == S_OK, "%s: input", c);
-    f->fault = f->base + ((len + 4095) & ~4095u) + 4096;   /* the PAGE_NOACCESS page */
-    CHECK(RAISES_AV(IMFTransform_ProcessOutput(m, 0, 1, &o, &st)), "%s: no access violation", c);
-    if (!good_from_thread(c, m, len, pitch, 48)) return;
-    hr = IMFTransform_ProcessOutput(m, 0, 1, &o, &st);
-    CHECK(hr == S_OK, "%s: good sample after it: %#lx", c, hr);
+    for (int i = 0; i < 2; i++) {   /* the source buffer raises it, the output's memory */
+        Frame *f = frame(len, FALSE, pitch, 48), *of = i ? bad_frame(out_len, pcm || !pitch ? 0 : 256, 48) : frame(out_len, FALSE, pcm ? 0 : 256, 48);
+        MFT_OUTPUT_DATA_BUFFER o = { 0, sample_of(of, 0) };
+        CHECK(IMFTransform_ProcessMessage(m, MFT_MESSAGE_COMMAND_FLUSH, 0) == S_OK, "%s: flush", c);
+        CHECK(IMFTransform_ProcessInput(m, 0, s = sample_of(f, 0), 0) == S_OK, "%s: input", c);
+        if (!i) f->fault = f->base + ((len + 4095) & ~4095u) + 4096;   /* the PAGE_NOACCESS page */
+        CHECK(RAISES_AV(IMFTransform_ProcessOutput(m, 0, 1, &o, &st)), "%s: no access violation", c);
+        if (!good_from_thread(c, m, len, pitch, 48)) return;
+        check_let_go(c, i ? "source, bad output" : "source", s, f);
+        check_let_go(c, i ? "bad output" : "output", o.pSample, of);
+        hr = output(m, frame(out_len, FALSE, 0, 48), out_b);
+        CHECK(hr == S_OK, "%s: good sample after it: %#lx", c, hr);
+        if (!pcm) CHECK(!memcmp(out_a, out_b, out_len), "%s: the next picture differs, %s", c, memcmp(out_a, out_b + out_len - 256, 256) ? "not flipped" : "upside down");
+        IMFSample_Release(s);
+        IMFSample_Release(o.pSample);
+    }
+    IMFTransform_Release(m);
+}
+/* an exception while ProcessOutput holds the device manager */
+typedef struct { IUnknownVtbl *vtbl; LONG ref; } Manager;
+static HRESULT WINAPI mgr_qi(IUnknown *i, REFIID iid, void **out) { (void)iid; IUnknown_AddRef(i); *out = i; return S_OK; }
+static ULONG WINAPI mgr_addref(IUnknown *i) { return InterlockedIncrement(&((Manager *)i)->ref); }
+static ULONG WINAPI mgr_release(IUnknown *i) { return InterlockedDecrement(&((Manager *)i)->ref); }
+static void test_fault_manager(void)
+{
+    static struct { IUnknownVtbl v; void *more[8]; } vt = { { mgr_qi, mgr_addref, mgr_release }, { NULL } };
+    static Manager mgr = { &vt.v, 1 };
+    IMFTransform *m = NULL;
+    DWORD st;
+    Frame *of = frame(64 * 72, FALSE, 64, 48);
+    MFT_OUTPUT_DATA_BUFFER o = { 0, sample_of(of, 0) };
+    for (int i = 0; i < 8; i++) vt.more[i] = (void *)mgr_addref;   /* never called */
+    HRESULT hr = CoCreateInstance(&T_CLSID_H264Dec, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
+    if (hr == S_OK) hr = IMFTransform_SetInputType(m, 0, vtype(&MFVideoFormat_H264, 64, 48, 0, NULL), 0);
+    if (hr == S_OK) hr = IMFTransform_SetOutputType(m, 0, vtype(&MFVideoFormat_NV12, 64, 48, 0, NULL), 0);
+    if (hr == S_OK) hr = IMFTransform_ProcessMessage(m, MFT_MESSAGE_SET_D3D_MANAGER, (ULONG_PTR)&mgr);
+    CHECK(hr == S_OK && mgr.ref == 2, "manager: set-up %#lx, %ld references", hr, mgr.ref);
+    if (hr != S_OK) return;
+    of->fault = of->base + ((of->len + 4095) & ~4095u) + 4096;
+    CHECK(RAISES_AV(IMFTransform_ProcessOutput(m, 0, 1, &o, &st)), "manager: no access violation");
+    check_let_go("manager", "output", o.pSample, of);
+    CHECK(IMFTransform_ProcessMessage(m, MFT_MESSAGE_SET_D3D_MANAGER, 0) == S_OK && mgr.ref == 1, "manager: %ld references", mgr.ref);
+    IMFTransform_Release(m);
+    IMFSample_Release(o.pSample);
+}
+/* a media type of Media Foundation whose n-th read raises an access violation */
+static IMFMediaTypeVtbl rt_vtbl, *rt_real;
+static int rt_n;
+static volatile BYTE *rt_bad;
+static void rt_read(void) { if (rt_n-- == 0) (void)*rt_bad; }
+static HRESULT WINAPI rt_guid(IMFMediaType *t, REFGUID k, GUID *v) { rt_read(); return rt_real->GetGUID(t, k, v); }
+static HRESULT WINAPI rt_u32(IMFMediaType *t, REFGUID k, UINT32 *v) { rt_read(); return rt_real->GetUINT32(t, k, v); }
+static HRESULT WINAPI rt_u64(IMFMediaType *t, REFGUID k, UINT64 *v) { rt_read(); return rt_real->GetUINT64(t, k, v); }
+static HRESULT WINAPI rt_blob(IMFMediaType *t, REFGUID k, UINT8 *p, UINT32 n, UINT32 *got) { rt_read(); return rt_real->GetBlob(t, k, p, n, got); }
+static HRESULT WINAPI rt_blobsize(IMFMediaType *t, REFGUID k, UINT32 *n) { rt_read(); return rt_real->GetBlobSize(t, k, n); }
+static HRESULT WINAPI rt_copy(IMFMediaType *t, IMFAttributes *to) { rt_read(); return rt_real->CopyAllItems(t, to); }
+static IMFMediaType *raising(IMFMediaType *t, int n)
+{
+    if (!rt_real) {
+        rt_bad = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+        rt_real = t->lpVtbl;
+        rt_vtbl = *rt_real;
+        rt_vtbl.GetGUID = rt_guid; rt_vtbl.GetUINT32 = rt_u32; rt_vtbl.GetUINT64 = rt_u64;
+        rt_vtbl.GetBlob = rt_blob; rt_vtbl.GetBlobSize = rt_blobsize; rt_vtbl.CopyAllItems = rt_copy;
+    }
+    t->lpVtbl = &rt_vtbl;
+    rt_n = n;
+    return t;
+}
+static DWORD WINAPI types_thread(void *p)   /* the frame width of the input type << 16 | of the output type */
+{
+    IMFMediaType *t[2] = { NULL, NULL };
+    UINT64 a = 0, b = 0;
+    if (IMFTransform_GetInputCurrentType((IMFTransform *)p, 0, &t[0]) == S_OK) IMFMediaType_GetUINT64(t[0], &MF_MT_FRAME_SIZE, &a);
+    if (IMFTransform_GetOutputCurrentType((IMFTransform *)p, 0, &t[1]) == S_OK) IMFMediaType_GetUINT64(t[1], &MF_MT_FRAME_SIZE, &b);
+    for (int i = 0; i < 2; i++) if (t[i]) IMFMediaType_Release(t[i]);
+    return (DWORD)(a >> 32) << 16 | (DWORD)(b >> 32);
+}
+static void test_fault_type(void)
+{
+    for (int i = 0; i < 4; i++) {   /* the video processor's input and output type, the H.264 decoder's */
+        const char *name = i == 0 ? "processor input" : i == 1 ? "processor output" : i == 2 ? "decoder input" : "decoder output";
+        const GUID *in = i < 2 ? &MFVideoFormat_NV12 : &MFVideoFormat_H264, *out = i < 2 ? &MFVideoFormat_RGB32 : &MFVideoFormat_NV12;
+        IMFTransform *m = NULL;
+        int n = 0, fails = g_fails;
+        HRESULT hr = CoCreateInstance(i < 2 ? &T_CLSID_VideoProcessor : &T_CLSID_H264Dec, NULL, CLSCTX_INPROC_SERVER, &IID_IMFTransform, (void **)&m);
+        if (hr == S_OK) hr = IMFTransform_SetInputType(m, 0, vtype(in, 64, 48, 0, NULL), 0);
+        if (hr == S_OK) hr = IMFTransform_SetOutputType(m, 0, vtype(out, 64, 48, 0, NULL), 0);
+        CHECK(hr == S_OK, "%s: set-up %#lx", name, hr);
+        for (; hr == S_OK && n < 100; n++) {
+            IMFMediaType *t = raising(vtype(i & 1 ? out : in, 128, 96, 0, NULL), n);
+            volatile HRESULT set = E_FAIL;
+            DWORD got = 0;
+            if (!RAISES_AV(set = i & 1 ? IMFTransform_SetOutputType(m, 0, t, 0) : IMFTransform_SetInputType(m, 0, t, 0))) {
+                CHECK(set == S_OK, "%s: good type: %#lx", name, set);
+                break;
+            }
+            HANDLE th = CreateThread(NULL, 0, types_thread, m, 0, NULL);
+            BOOL done = WaitForSingleObject(th, 5000) == WAIT_OBJECT_0;
+            CHECK(done, "%s: a call from another thread hangs", name);
+            if (!done) return;
+            GetExitCodeThread(th, &got);
+            CloseHandle(th);
+            CHECK(refs_of(t) == 1, "%s, read %d: %lu references to the type", name, n, refs_of(t));
+            CHECK(got == (64 << 16 | 64), "%s, read %d: the types changed: %#lx", name, n, got);
+            if (g_fails > fails) break;
+            IMFMediaType_Release(t);
+        }
+        CHECK(n > 0 && n < 100, "%s: %d reads", name, n);
+        if (m) IMFTransform_Release(m);
+    }
+}
+/* MFCreateDXSurfaceBuffer on a surface whose LockRect raises, or returns memory that does */
+typedef struct { INT Pitch; void *pBits; } LockedRect;
+typedef struct { void **vtbl; LONG ref, locks; BYTE *bits; BOOL raise; } Surface;
+static const GUID T_IID_Surface9 = { 0x0cfbaf3a, 0x9ff6, 0x429a, { 0x99, 0xb3, 0xa2, 0x79, 0x6a, 0xf8, 0xb8, 0x9b } };
+static HRESULT WINAPI su_qi(Surface *s, REFIID iid, void **out)
+{
+    *out = NULL;
+    if (!IsEqualIID(iid, &IID_IUnknown) && !IsEqualIID(iid, &T_IID_Surface9)) return E_NOINTERFACE;
+    s->ref++;
+    *out = s;
+    return S_OK;
+}
+static ULONG WINAPI su_addref(Surface *s) { return ++s->ref; }
+static ULONG WINAPI su_release(Surface *s) { return --s->ref; }
+static HRESULT WINAPI su_desc(Surface *s, DWORD *d) { (void)s; memset(d, 0, 32); d[0] = 22; d[1] = 1; d[6] = 64; d[7] = 48; return S_OK; }   /* X8R8G8B8 */
+static HRESULT WINAPI su_lock(Surface *s, LockedRect *r, const RECT *rc, DWORD flags)
+{
+    (void)rc; (void)flags;
+    if (s->raise) (void)*rt_bad;
+    if (s->locks) return E_FAIL;   /* as Direct3D: not twice */
+    s->locks++;
+    r->Pitch = 256;
+    r->pBits = s->bits;
+    return S_OK;
+}
+static HRESULT WINAPI su_unlock(Surface *s) { s->locks--; return S_OK; }
+static void test_fault_surface(void)
+{
+    static void *vt[17];
+    static BYTE bits[256 * 48];
+    static Surface s = { vt, 1, 0, bits, FALSE };
+    typedef HRESULT (WINAPI *create_t)(REFIID, IUnknown *, BOOL, IMFMediaBuffer **);
+    create_t create = (create_t)(void *)GetProcAddress(GetModuleHandleA("mfplat.dll"), "MFCreateDXSurfaceBuffer");
+    IMFMediaBuffer *b = NULL;
+    IMF2DBuffer *b2 = NULL;
+    BYTE *p, *bad;
+    LONG pitch;
+    bad = VirtualAlloc(NULL, sizeof bits, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    rt_bad = bad;
+    vt[0] = (void *)su_qi; vt[1] = (void *)su_addref; vt[2] = (void *)su_release; vt[12] = (void *)su_desc; vt[13] = (void *)su_lock; vt[14] = (void *)su_unlock;
+    HRESULT hr = create ? create(&T_IID_Surface9, (IUnknown *)&s, FALSE, &b) : E_NOTIMPL;
+    if (hr == S_OK) hr = IMFMediaBuffer_QueryInterface(b, &IID_IMF2DBuffer, (void **)&b2);
+    CHECK(hr == S_OK, "surface buffer: %#lx", hr);
+    if (hr != S_OK) return;
+    for (int i = 0; i < 4; i++) {   /* Lock, Unlock; LockRect raises, the memory does */
+        const char *name = i & 1 ? "Unlock" : "Lock";
+        if (i & 1) { hr = IMFMediaBuffer_Lock(b, &p, NULL, NULL); CHECK(hr == S_OK, "surface: Lock %#lx", hr); }
+        s.raise = i < 2;
+        s.bits = i < 2 ? bits : bad;
+        CHECK(RAISES_AV(i & 1 ? IMFMediaBuffer_Unlock(b) : IMFMediaBuffer_Lock(b, &p, NULL, NULL)), "surface: %s %d: no access violation", name, i);
+        CHECK(!s.locks, "surface: %s %d: %ld locks stay on the surface", name, i, s.locks);
+        s.raise = FALSE;
+        s.bits = bits;
+        s.locks = 0;
+        hr = IMF2DBuffer_Lock2D(b2, &p, &pitch);
+        CHECK(hr == S_OK && p == bits, "surface: Lock2D after %s %d: %#lx", name, i, hr);
+        if (hr == S_OK) IMF2DBuffer_Unlock2D(b2);
+        memset(bits, i + 1, sizeof bits);
+        hr = IMFMediaBuffer_Lock(b, &p, NULL, NULL);
+        CHECK(hr == S_OK && p[0] == i + 1, "surface: Lock after %s %d: %#lx, old contents", name, i, hr);
+        if (hr == S_OK) IMFMediaBuffer_Unlock(b);
+    }
+    IMF2DBuffer_Release(b2);
+    CHECK(IMFMediaBuffer_Release(b) == 0 && s.ref == 1, "surface: %ld references", s.ref);
 }
 static void test_badbuffer(const char *c)   /* one place that reads the buffer each: the first fault would hide the others */
 {
@@ -765,7 +956,7 @@ static void test_texture(void)
 
 int main(int argc, char **argv)
 {
-    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "rgb8", "yvu9", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "fault-nv12", "fault-nv12-2d", "fault-pcm", "rects", "texture" };
+    static const char *const CASES[] = { "vp1d", "vp2d", "convert", "encode", "aperture", "narrow", "rgb8", "yvu9", "bottomup", "y41p", "badvideo", "badaudio", "bad-nv12", "bad-nv12-2d", "bad-y41p", "bad-h264", "bad-pcm", "bad-mp3", "bad-wma", "bad-writer", "fault-nv12", "fault-nv12-2d", "fault-pcm", "fault-manager", "fault-type", "fault-surface", "rects", "texture" };
     if (argc > 1) {
         const char *c = argv[1];
         CoInitializeEx(NULL, COINIT_MULTITHREADED);
@@ -781,6 +972,9 @@ int main(int argc, char **argv)
         else if (!strcmp(c, "bottomup")) test_bottomup();
         else if (!strcmp(c, "y41p")) test_y41p();
         else if (!strcmp(c, "badvideo") || !strcmp(c, "badaudio")) test_bad_sample(c[3] == 'v');
+        else if (!strcmp(c, "fault-manager")) test_fault_manager();
+        else if (!strcmp(c, "fault-type")) test_fault_type();
+        else if (!strcmp(c, "fault-surface")) test_fault_surface();
         else if (!strncmp(c, "fault-", 6)) test_fault(c + 6);
         else if (!strcmp(c, "bad-writer")) test_bad_writer();
         else if (!strncmp(c, "bad-", 4)) test_badbuffer(c + 4);
