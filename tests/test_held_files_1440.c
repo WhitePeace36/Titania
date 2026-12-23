@@ -700,6 +700,50 @@ static void test_stages(void)
         CHECK(commit(t) && !there(f[0]) && holds(f[1], "NEW", 3), "a file deleted on close, %d: there %d, the other one %d", i, there(f[0]), there(f[1]));
         CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
     }
+    /* or through a handle, or it gave the file another name with one */
+    static const char *const ways[] = { "FileDispositionInfo", "FileDispositionInfoEx 1", "FileDispositionInfoEx 3", "FileDispositionInfoEx 9",
+                                        "NtSetInformationFile", "ReOpenFile", "OpenFileById", "FileRenameInfo" };
+    static const DWORD ex[] = { 0, 1 /* DELETE */, 3 /* and POSIX_SEMANTICS */, 9 /* and ON_CLOSE */ };
+    LONG (WINAPI *nt_set)(HANDLE, void *, void *, ULONG, int) = proc("ntdll", "NtSetInformationFile");
+    BOOLEAN yes = TRUE, no = FALSE;
+    in_dir(f[2], L"c.dat");
+    for (int i = 0; i < (int)ARRAYSIZE(ways); i++) {
+        BOOL ok = FALSE; HANDLE k = INVALID_HANDLE_VALUE; void *io[2]; BY_HANDLE_FILE_INFORMATION bi; FILE_ID_DESCRIPTOR id = { sizeof id };
+        union { FILE_RENAME_INFO r; BYTE room[sizeof(FILE_RENAME_INFO) + sizeof f[2]]; } to = { 0 };
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        CHECK((h = open(f[0], GENERIC_WRITE | DELETE, 7, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE, "a file");
+        if (!i) ok = SetFileInformationByHandle(h, FileDispositionInfo, &yes, sizeof yes);
+        else if (i < 4) ok = SetFileInformationByHandle(h, (FILE_INFO_BY_HANDLE_CLASS)21 /* FileDispositionInfoEx */, (void *)&ex[i], sizeof ex[i]);
+        else if (i == 4) ok = !nt_set(h, io, &yes, sizeof yes, 13 /* FileDispositionInformation */);
+        else if (i == 5) ok = (k = ReOpenFile(h, DELETE, 7, FILE_FLAG_DELETE_ON_CLOSE)) != INVALID_HANDLE_VALUE && CloseHandle(k);
+        else if (i == 6) {
+            ok = GetFileInformationByHandle(h, &bi);
+            id.FileId.QuadPart = (LONGLONG)((ULONGLONG)bi.nFileIndexHigh << 32 | bi.nFileIndexLow);
+            ok = ok && (k = OpenFileById(h, &id, DELETE, 7, NULL, FILE_FLAG_DELETE_ON_CLOSE)) != INVALID_HANDLE_VALUE && CloseHandle(k);
+        } else {
+            to.r.FileNameLength = (DWORD)(wcslen(f[2]) * sizeof(WCHAR)); wcscpy(to.r.FileName, f[2]);
+            ok = SetFileInformationByHandle(h, FileRenameInfo, &to, sizeof to);
+        }
+        CHECK(ok && CloseHandle(h), "%s", ways[i]);
+        CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && WriteFile(h, "NEW", 3, &w, NULL) && CloseHandle(h), "another file");
+        ok = commit(t);
+        CHECK(ok && !there(f[0]) && holds(f[1], "NEW", 3) && there(f[2]) == (i == 7), "%s, then a commit: %d, there %d, the other one %d, the new name %d",
+              ways[i], ok, there(f[0]), there(f[1]), there(f[2]));
+        CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]); DeleteFileW(f[2]);
+    }
+    /* deleted by the program, but there again (0: made again, 1: not deleted after all) when something else deletes it: an error */
+    for (int i = 0; i < 2; i++) {
+        t = create(NULL, NULL, 0, 0, 0, 0, NULL);
+        CHECK((h = open(f[0], GENERIC_WRITE | DELETE, 7, NULL, CREATE_NEW, i ? 0 : FILE_FLAG_DELETE_ON_CLOSE, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE, "a file");
+        if (i) CHECK(SetFileInformationByHandle(h, FileDispositionInfo, &yes, sizeof yes) && SetFileInformationByHandle(h, FileDispositionInfo, &no, sizeof no), "deleted and kept");
+        CHECK(CloseHandle(h), "CloseHandle");
+        if (!i) CHECK((h = open(f[0], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "made again");
+        CHECK((h = FindFirstFileW(in_dir(x, L".tt_ktm*"), &fd)) != INVALID_HANDLE_VALUE && FindClose(h) && DeleteFileW(in_dir(x, fd.cFileName)), "the staged file deleted");
+        CHECK((h = open(f[1], GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL, t, NULL, NULL)) != INVALID_HANDLE_VALUE && CloseHandle(h), "another file");
+        BOOL ok = commit(t);
+        CHECK(!ok && !there(f[0]) && !there(f[1]), "a commit without a file that was %s: %d, the other one %d", i ? "kept" : "made again", ok, there(f[1]));
+        rollback(t); CloseHandle(t); DeleteFileW(f[0]); DeleteFileW(f[1]);
+    }
 }
 /* exports and transforms over a file another program has open (each is a save) */
 static void test_msi_savers(void)

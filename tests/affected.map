@@ -9271,5 +9271,8 @@ src/ktm_internal.h             ^test_held_files_1440\b
 src/ntdll_ktm_syscalls.cpp     ^test_held_files_1440\b
 src/process_env.cpp            ^test_held_files_1440 pending
 src/kernel32_p3_ext.cpp        ^test_held_files_1440\b
+src/kernel32_more.cpp          ^test_held_files_1440 stages
+src/ntdll.cpp                  ^test_held_files_1440 stages
+src/file.cpp                   ^test_held_files_1440 stages
 src/file.cpp                   ^test_hunt6_sibs_batch3_1438\b
 src/ntdll_ktm_syscalls.cpp     ^test_hunt6_sibs_batch3_1438\b

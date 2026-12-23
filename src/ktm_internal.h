@@ -170,7 +170,7 @@ struct TxStagedFile {
     std::u16string stage_win;
     bool deleted = false;
     bool noreplace = false;
-    bool delete_on_close = false;   /* opened with FILE_FLAG_DELETE_ON_CLOSE: the stage may be gone at the commit */
+    uint8_t own_delete = 0;   /* the program itself takes the stage away, it may be gone at the commit: 1 a handle with DELETE_ON_CLOSE or a rename, 2 a disposition */
 };
 
 struct tx_state {

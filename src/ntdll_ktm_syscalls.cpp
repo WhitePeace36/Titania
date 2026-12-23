@@ -585,7 +585,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
         const TxStagedFile &sf = it->second;
         if (sf.deleted || sf.target_unix.empty()) continue;
         err = sync_file(sf.stage_unix);
-        if (err == ENOENT && sf.delete_on_close) err = 0;
+        if (err == ENOENT && sf.own_delete) err = 0;
     }
     for (auto it = staged.begin(); it != staged.end() && !err; ++it) {
         TxStagedFile &sf = it->second;
@@ -606,7 +606,7 @@ int tx_apply_staged_commit(tx_state *t, std::unordered_map<std::string, TxStaged
             if (e == ENOENT) continue;
             if (!e) sf.stage_unix = aside;
         } else if (!ino) {
-            if (sf.delete_on_close) continue;
+            if (sf.own_delete) continue;
             e = ENOENT;
         } else for (;;) {
             e = sf.noreplace ? ENOENT : swap_names(sf.stage_unix, to);

@@ -1989,6 +1989,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
         trace_query_info_file(h, cls, st, io, __builtin_return_address(0));
     return st;
 }
+extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
 static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {
     NTSTATUS pst = 0;
@@ -2118,6 +2119,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_file_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
+        tt_tx_stage_gone(o.get(), nullptr, 2, dflags & 1u);
         break;
     }
     case 16: {                                                                                                                 /* FileModeInformation */
@@ -2289,6 +2291,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags);
         NTSTATUS_ s = tt_share_rename(src.c_str(), o.get(), ux, flags);
         if (s) { free(ux); return io->Status = s; }
+        tt_tx_stage_gone(nullptr, src.c_str(), 1, true);
         tt_file_path_set(o.get(), ux);
         break;
     }
