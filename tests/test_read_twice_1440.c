@@ -14,6 +14,7 @@
 #include <initguid.h>
 #include <oleauto.h>
 #include <activscp.h>
+#include <dispex.h>
 #include <setupapi.h>
 #include <mmsystem.h>
 #include <wintrust.h>
@@ -770,6 +771,17 @@ static IDispatch *create(const WCHAR *progid)
     CHECK(CLSIDFromProgID(progid, &c) == S_OK && CoCreateInstance(&c, NULL, CLSCTX_INPROC_SERVER, &IID_IDispatch, (void **)&d) == S_OK && d);
     return d;
 }
+static IStream *to_other; static int proxied;
+static DWORD WINAPI other_apartment(void *f)   /* the same through the proxy of another apartment */
+{
+    IDispatchEx *d = NULL; VARIANT v; DISPPARAMS p = { &v, NULL, 1, 0 };
+    (void)f; CoInitialize(NULL);
+    CHECK(CoGetInterfaceAndReleaseStream(to_other, &IID_IDispatchEx, (void **)&d) == S_OK && d && (void *)d != f);
+    V_VT(&v) = VT_I4; V_I4(&v) = 5;
+    if (d) { CHECK(IDispatchEx_InvokeEx(d, DISPID_VALUE, 0, DISPATCH_METHOD, &p, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 6); IDispatchEx_Release(d); proxied = 1; }
+    CoUninitialize();
+    return 0;
+}
 static void jscript(void)
 {
     static const GUID js = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6, 0xd1, 0x00, 0xaa, 0x00, 0xbb, 0xbb, 0x58 } };
@@ -783,6 +795,10 @@ static void jscript(void)
     CHECK(IActiveScript_SetScriptState(as, SCRIPTSTATE_CONNECTED) == S_OK);
     CHECK(parse->lpVtbl->ParseScriptText(parse, L"f", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &f, NULL) == S_OK && V_VT(&f) == VT_DISPATCH);
     if (V_VT(&f) == VT_DISPATCH) {
+        CHECK(CoMarshalInterThreadInterfaceInStream(&IID_IDispatchEx, (IUnknown *)V_DISPATCH(&f), &to_other) == S_OK);
+        HANDLE t = CreateThread(NULL, 0, other_apartment, V_DISPATCH(&f), 0, NULL);
+        while (MsgWaitForMultipleObjects(1, &t, FALSE, 20000, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) { MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m); }
+        CloseHandle(t); CHECK(proxied == 1);
         DISPPARAMS p = { &v, NULL, 1, 0 };
         V_VT(&v) = VT_I4; V_I4(&v) = 5;
         CHECK(IDispatch_Invoke(V_DISPATCH(&f), DISPID_VALUE, &IID_NULL, 0, DISPATCH_METHOD, &p, &v, NULL, NULL) == S_OK && V_VT(&v) == VT_I4 && V_I4(&v) == 6);
