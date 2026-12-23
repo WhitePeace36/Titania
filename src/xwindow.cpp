@@ -1286,7 +1286,7 @@ bool embed_message(channel *c, const tt_xp_msg &m)
         bool take = m.id && e->focusable();
         if (take) {
             /* an embed of another process had it: it is told (review 104b R4) */
-            if (kbd && kbd != e) { kbd->focus = false; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0); }
+            if (kbd && kbd != e) { kbd->focus = false; embed_post(kbd, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)f); }
             kbd = e; e->focus = true; e->focus_win = f; e->focus_pending = true; e->refocus = NULL;
         }
         else if (kbd == e) { kbd = NULL; e->focus = false; e->focus_pending = false; }
@@ -1910,7 +1910,7 @@ bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc
     embed *t = kbd && !kbd->dead ? kbd : NULL;
     if (t && !t->focus_pending && (!fp || fp != t->pid)) {
         kbd = NULL; t->focus = false;
-        embed_post(t, XE_KILLFOCUS, 0, 0, 0);
+        embed_post(t, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)focus);
         t = NULL;
     }
     if (t) embed_post(t, XE_KEY, msg, 0, 0, 0, (uint64_t)wp, (uint64_t)(int64_t)lp, xc);
@@ -1950,12 +1950,11 @@ bool tt_xembed_owns_child(HWND h)
 }
 bool tt_xembed_take_focus(HWND focus)
 {
-    (void)focus;
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
     tt_wl_lock();
     embed *t = kbd;
     kbd = NULL;
-    if (t) { t->focus = false; embed_post(t, XE_KILLFOCUS, 0, 0, 0); }
+    if (t) { t->focus = false; embed_post(t, XE_KILLFOCUS, 0, 0, 0, 0, (uint64_t)(uintptr_t)focus); }
     tt_wl_unlock();
     return t != NULL;
 }

@@ -1921,40 +1921,44 @@ static WINAPI TT_NOSP HWND tt_GetFocus(void)
         return get_focus_slow(NULL, NULL);
     return NULL;
 }
-WINAPI HWND tt_user32::tt_SetFocus(HWND h)
+/* the focus leaves this thread's queue: SetFocus(NULL), or (to) a window of the process that shows ours in its window takes it */
+HWND tt_user32::drop_focus(HWND to)
 {
     DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
-    if (!h) {
-        HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
-        bool fg_mine = fg_owned_by_me(cur_act) && fg_allowed();
-        if (!fg_mine) {
-            HWND o = bg_focus_get_queue(my_tid);
-            if (!o) return NULL;
-            if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
-            HWND prev = bg_focus_swap_queue(my_tid, NULL);
+    HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
+    bool fg_mine = fg_owned_by_me(cur_act) && fg_allowed();
+    if (!fg_mine) {
+        HWND o = bg_focus_get_queue(my_tid);
+        if (!o) return NULL;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+        HWND prev = bg_focus_swap_queue(my_tid, NULL);
+        client_event(EVENT_OBJECT_FOCUS_, nullptr);
+        if (tt_window *ow = prev ? tt_window_get(prev) : nullptr; ow && !ow->destroyed)
+            send_notify(prev, WM_KILLFOCUS, (WPARAM)to, 0);
+        return prev;
+    }
+    for (;;) {
+        HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (!o) return NULL;
+        tt_window *ow = tt_window_get(o);
+        bool mine = ow ? own_input_queue(ow) : tt_xembed_owns_child(o);
+        if (!mine) return NULL;
+        if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
+        if (__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            bg_focus_swap_queue(my_tid, NULL);
+            if (!ow) tt_xembed_take_focus(to);
+            if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
             client_event(EVENT_OBJECT_FOCUS_, nullptr);
-            if (tt_window *ow = prev ? tt_window_get(prev) : nullptr; ow && !ow->destroyed)
-                send_notify(prev, WM_KILLFOCUS, 0, 0);
-            return prev;
-        }
-        for (;;) {
-            HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-            if (!o) return NULL;
-            tt_window *ow = tt_window_get(o);
-            bool mine = ow ? own_input_queue(ow) : tt_xembed_owns_child(o);
-            if (!mine) return NULL;
-            if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, 0, (LPARAM)o)) return NULL;
-            if (__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                bg_focus_swap_queue(my_tid, NULL);
-                if (!ow) tt_xembed_take_focus(o);
-                if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
-                client_event(EVENT_OBJECT_FOCUS_, nullptr);
-                if (ow) send_notify(o, WM_KILLFOCUS, 0, 0);
-                tt_imm_focus_changed(ow ? o : NULL, NULL);
-                return o;
-            }
+            if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)to, 0);
+            tt_imm_focus_changed(ow ? o : NULL, NULL);
+            return o;
         }
     }
+}
+WINAPI HWND tt_user32::tt_SetFocus(HWND h)
+{
+    if (!h) return drop_focus(NULL);
+    DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
     if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     tt_window *nw = tt_window_get(h);
     if (nw) { if (!own_input_queue(nw)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; } }
@@ -2093,7 +2097,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     tt_window *ow = tt_window_get(o);
     HWND ret = ow ? (own_input_queue(ow) ? o : NULL) : (o && tt_xembed_owns_child(o) ? o : NULL);
     if (o == h) return ret;
-    if (o && !ow) tt_xembed_take_focus(o);   /* a child of another process embedded here had it: it is told */
+    if (o && !ow) tt_xembed_take_focus(h);   /* a child of another process embedded here had it: it is told */
     {   /* a window under a child embedded in another process's window: that process routes the keys here */
         HWND oe = embed_root(ow), ne = embed_root(nw);
         if (oe && oe != ne) tt_xembed_focus(oe, NULL, false);

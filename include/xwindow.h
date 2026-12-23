@@ -190,7 +190,7 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     XE_MOUSE (id: the message, flags: its wParam, offset/stride: the point relative to E's window
  *     origin; WM_MOUSEWHEEL/HWHEEL: the screen point); XE_LEAVE (the pointer left E);
  *     XE_KEY (id: the message, modifier: wParam, point: lParam, stamp: the characters a key-down makes);
- *     XE_KILLFOCUS (P's process took the keyboard focus back); XE_EXPOSE (E is visible again: send the
+ *     XE_KILLFOCUS (P's process took the keyboard focus back; modifier: for this window); XE_EXPOSE (E is visible again: send the
  *     whole frame once more); XE_PARENT (id: P is on screen, WS_VISIBLE up to its toplevel: shown again E paints,
  *     as a child of P's process does; IsWindowVisible(E) follows); XE_SHMBUF (above); XE_FOCUSIN (modifier: the window under E that had the
  *     focus when P's toplevel was deactivated: it gets it back on activation).
@@ -227,7 +227,7 @@ void tt_xembed_capture(HWND e, bool on);
 bool tt_xembed_pointer_inside(void);
 /* user32.cpp, E's process, on the channel's native thread: input for windows under E */
 void tt_user_xembed_input(HWND e, const tt_xp_msg *m);
-void tt_user_xembed_killfocus(HWND e);
+void tt_user_xembed_killfocus(HWND e, HWND to);   /* to: the window that gets the focus, NULL: none */
 /* user32.cpp, P's process (native thread): a window under an embedded child took the keyboard focus (focus)
  * or gave it up (NULL); P's focus window is told */
 int tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* 1 taken, 0 refused (P hidden or disabled), -1 refused: P's toplevel is not active */
@@ -266,7 +266,7 @@ bool tt_xembed_route_mouse(HWND top, POINT screen, UINT msg, WPARAM wp, bool cap
 bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc);
 void tt_xembed_pointer_left(void);
 bool tt_xembed_owns_child(HWND h);        /* h belongs to a process with a child embedded here */
-bool tt_xembed_take_focus(HWND focus);     /* SetFocus in P's process: an embedded child had it (it is told) */
+bool tt_xembed_take_focus(HWND focus);     /* SetFocus(focus) in P's process: an embedded child had it (it is told) */
 bool tt_xembed_cursor_taken(void);         /* P's process sets a cursor of its own: an embedded child's showed until now */
 /* P's process: its toplevel top got (true) or lost the compositor's keyboard focus. Losing it: an embedded
  * child under it loses the focus and the capture (remembered). Getting it: the child that had the focus

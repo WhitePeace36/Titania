@@ -224,7 +224,7 @@ void *reader(void *arg)
             tt_user_xembed_input(c->e, &m);
             break;
         case XE_KILLFOCUS:
-            tt_user_xembed_killfocus(c->e);
+            tt_user_xembed_killfocus(c->e, (HWND)(uintptr_t)(uint32_t)m.modifier);
             break;
         }
     }
