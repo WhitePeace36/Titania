@@ -56,8 +56,10 @@ static BYTE *g_bad;   /* a page without access */
 #define BAD(type) ((type *)g_bad)
 static volatile LONG g_hold;   /* the object that would raise does not come back instead (part_ended) */
 static HANDLE g_held;
+static IMFMediaSink *g_hold_sink;   /* shut down first, from inside the call */
 static void raise_now(void)
 {
+    if (g_hold && g_hold_sink) IMFMediaSink_Shutdown(g_hold_sink);
     if (InterlockedExchange(&g_hold, 0)) { SetEvent(g_held); Sleep(INFINITE); }
     *(volatile BYTE *)g_bad = 1;
 }
@@ -2268,7 +2270,6 @@ static void ended(HRESULT (*fn)(void *), void *arg, volatile LONG *refs, IMFByte
 typedef struct { IPin *pin, *peer; AM_MEDIA_TYPE mt; } ConnectArg;
 static HRESULT pin_connect(void *p) { ConnectArg *a = p; return IPin_Connect(a->pin, a->peer, &a->mt); }
 static HRESULT pin_receive_connection(void *p) { ConnectArg *a = p; return IPin_ReceiveConnection(a->pin, a->peer, &a->mt); }
-static HRESULT process_sample(void *p) { void **a = p; return IMFStreamSink_ProcessSample((IMFStreamSink *)a[0], (IMFSample *)a[1]); }
 static HRESULT filter_state(void *f) { FILTER_STATE s; return IBaseFilter_GetState((IBaseFilter *)f, 0, &s); }
 static void part_ended(void)
 {
@@ -2295,6 +2296,15 @@ static void part_ended(void)
     ULONGLONG at = out.pos;
     CHECK(other_thread(process_sample, sample, &hr) && hr == S_OK && out.pos - at >= 64, "the next sample: %#lx, %llu bytes", hr, out.pos - at);
     CHECK(other_thread(sink_shutdown, sink, &hr) && hr == S_OK, "Shutdown of the file sink: %#lx", hr);
+    /* the program's Write shuts the sink down: the write has the last reference to the byte stream */
+    sink = make_mp3_sink(&out, &bs, &ss);
+    IMFByteStream_Release(bs);
+    sample[0] = ss;
+    out.raise = TRUE;
+    g_hold_sink = sink;
+    ended(process_sample, sample, &out.refs, NULL, "ProcessSample of a file sink that was shut down");
+    g_hold_sink = NULL;
+    out.raise = FALSE;
 
     int n = 0;
     audio_type((DMO_MEDIA_TYPE *)&c.mt);
