@@ -2089,7 +2089,12 @@ public:
                                                                  : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
     virtual ~DialogBase()
     {
-        for (auto &e : events_) { tt::AppCall app; e.second->Release(); }
+        while (!events_.empty()) {
+            IFileDialogEvents_ *ev = events_.front().second;
+            events_.erase(events_.begin());
+            tt::AppCall app;
+            ev->Release();
+        }
         if (item_filter_) { tt::AppCall app; item_filter_->Release(); }
     }
 
@@ -2141,11 +2146,6 @@ public:
                 wstr ext = fi >= 0 && fi < (int)exts.size() && !exts[fi].empty() ? exts[fi] : default_ext_;
                 if (!ext.empty() && !default_ext_.empty()) paths[0] += "." + to_u(ext.c_str());
             }
-            name_ = name_part(results_[0]);
-            has_name_ = true;
-            folder_ = dir_part(results_[0]);
-            shown_ok_ = true;
-            /* OnFileOk may refuse the choice (S_FALSE): ask again */
             results_.clear();
             shown_ok_ = false;
             for (auto &p : paths) {
@@ -2154,6 +2154,11 @@ public:
                 results_.push_back(w);
             }
             if (results_.size() != paths.size()) { results_.clear(); ret = (HRESULT)0x8007007B /* ERROR_INVALID_NAME */; break; }
+            name_ = name_part(results_[0]);
+            has_name_ = true;
+            folder_ = dir_part(results_[0]);
+            shown_ok_ = true;
+            /* OnFileOk may refuse the choice (S_FALSE): ask again */
             bool refused = false;
             auto evs = snap_events();
             for (auto *ev : evs) {
@@ -2188,7 +2193,7 @@ public:
     {
         if (!ev || !cookie) return E_INVALIDARG;
         DWORD c = next_cookie_++;
-        ev->AddRef();
+        { tt::AppCall app; ev->AddRef(); }
         events_.push_back({ c, ev });
         *cookie = c;
         return S_OK;
@@ -2196,7 +2201,12 @@ public:
     HRESULT WINAPI Unadvise(DWORD cookie) override
     {
         for (size_t i = 0; i < events_.size(); i++)
-            if (events_[i].first == cookie) { events_[i].second->Release(); events_.erase(events_.begin() + (long)i); return S_OK; }
+            if (events_[i].first == cookie) {
+                IFileDialogEvents_ *ev = events_[i].second;   /* out of the list first: its Release may come back here */
+                events_.erase(events_.begin() + (long)i);
+                { tt::AppCall app; ev->Release(); }
+                return S_OK;
+            }
         return E_INVALIDARG;
     }
     HRESULT WINAPI SetOptions(DWORD fos) override
