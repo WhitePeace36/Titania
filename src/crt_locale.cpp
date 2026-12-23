@@ -553,6 +553,7 @@ crt_locinfo *crt_locinfo_of(void *locale)
 }
 const tt_nls_locale *crt_category(crt_locinfo *li, int cat) { return li->cat[cat]; }
 const char *crt_decimal_point(void *locale) { return crt_locinfo_of(locale)->lconv->decimal_point; }
+const WCHAR *crt_decimal_point_w(void *locale) { return crt_locinfo_of(locale)->lconv->W_decimal_point; }
 const crt_lc_time_data *crt_time_data(void *locale) { return crt_locinfo_of(locale)->lc_time_curr; }
 
 /* ================================================================== setlocale and friends */

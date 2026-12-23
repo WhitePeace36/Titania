@@ -5,6 +5,7 @@
  *            and what they cost: the digits worked out (TITANIA_TEST_HOOKS=1), not the time
  *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
  *   math     rounding, square roots, fmin, fabs and others by their bits, with errno, _matherr and the status flags
+ *   locale   the decimal point of wide and narrow text where it is not ASCII
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -485,6 +486,43 @@ static void test_math(void)
     CHECK(tested == 28, "%d math functions found", tested);
 }
 
+/* ================================================================== locale */
+
+static int print_lw(void *l, WCHAR *b, const WCHAR *f, ...) { va_list a; va_start(a, f); int r = vswprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
+static int print_l(void *l, char *b, const char *f, ...) { va_list a; va_start(a, f); int r = vsprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
+static void test_locale(void)
+{
+    static const char *const tag[] = { "fa-IR", "ar-EG", "ar-SA", "ps-AF", "ur-IN", "de-DE", "en-US" };
+    /* before and behind the decimal point of 1.5 */
+    static const struct { const WCHAR *format, *before, *behind; } how[] = { { L"%.1f", L"1", L"5" }, { L"%e", L"1", L"500000e+00" }, { L"%G", L"1", L"5" },
+        { L"%6.1f|", L"   1", L"5|" }, { L"%-6.1f|", L"1", L"5   |" }, { L"%06.1f", L"0001", L"5" }, { L"%#.0f", L"2", L"" }, { L"%.1a", L"0x1", L"8p+0" } };
+    void *(__cdecl *create)(int, const char *) = SYM(0, "_create_locale");
+    void (__cdecl *release)(void *) = SYM(0, "_free_locale");
+    int beyond_ascii = 0;
+    CHECK(create && release, "_create_locale");
+    if (!create || !release || !vswprintf_u || !vsprintf_u) return;
+    for (int i = 0; i < 7; i++) {
+        char name[32]; WCHAR wtag[16], point[8] = L"", want[64], got[64]; char narrow[64], want8[128], got8[128];
+        sprintf(name, "%s.UTF-8", tag[i]); MultiByteToWideChar(CP_UTF8, 0, tag[i], -1, wtag, 16);
+        void *l = create(0 /* LC_ALL */, name);
+        CHECK(l && GetLocaleInfoEx(wtag, LOCALE_SDECIMAL | LOCALE_NOUSEROVERRIDE, point, 8), "%s", name);
+        if (!l) continue;
+        beyond_ascii += point[0] >= 0x80;
+        for (int k = 0; k < 8; k++) {
+            wcscpy(want, how[k].before); wcscat(want, point); wcscat(want, how[k].behind);
+            print_lw(l, got, how[k].format, 1.5);
+            CHECK(!wcscmp(got, want), "%s: wide %ls of 1.5: %04x %04x %04x %04x, the point is %04x", tag[i], how[k].format, got[0], got[1], got[2], got[3], point[0]);
+            WideCharToMultiByte(CP_UTF8, 0, how[k].format, -1, narrow, 64, NULL, NULL);
+            print_l(l, got8, narrow, 1.5);
+            if (strchr(narrow, '6')) continue;                          /* a width counts bytes there */
+            WideCharToMultiByte(CP_UTF8, 0, want, -1, want8, 128, NULL, NULL);
+            CHECK(!strcmp(got8, want8), "%s: %s of 1.5 is %s, expected %s", tag[i], narrow, got8, want8);
+        }
+        release(l);
+    }
+    CHECK(beyond_ascii, "no decimal point beyond ASCII");
+}
+
 int main(void)
 {
     dll[0] = LoadLibraryA("ucrtbase.dll"); dll[1] = LoadLibraryA("msvcrt.dll");
@@ -492,6 +530,7 @@ int main(void)
     test_print();
     test_strings();
     test_math();
+    test_locale();
     if (fails) printf("%d checks failed\n", fails); else printf("TEST_CRT_NUMBERS_1440 OK\n");
     return fails != 0;
 }

@@ -194,6 +194,18 @@ template <class C> void emit_padded(out_buf<C> &o, const spec &s, const std::bas
     else { o.put(' ', pad); o.append(prefix); o.append(body); }
 }
 template <class C> std::basic_string<C> widen_ascii(const std::string &a) { return std::basic_string<C>(a.begin(), a.end()); }
+/* a number's text: POINT stands for the locale's decimal point, which is not always one ASCII character (fa-IR: U+066B) */
+constexpr char POINT = '\1';
+template <class C> std::basic_string<C> widen_number(const std::string &a, void *loc)
+{
+    std::basic_string<C> r = widen_ascii<C>(a);
+    size_t at = a.find(POINT);
+    if (at == a.npos) return r;
+    const C *dp;
+    if constexpr (sizeof(C) == 1) dp = crt_decimal_point(loc); else dp = crt_decimal_point_w(loc);
+    if (*dp) r.replace(at, 1, dp); else r[at] = '.';
+    return r;
+}
 
 /* ---------------------------------------------------------------- integers */
 template <class C> void fmt_int(out_buf<C> &o, const spec &s, uint64_t raw, uint64_t opt)
@@ -275,8 +287,6 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
     char lc = (char)(conv | 0x20);
     bool neg = signbit(v);
     std::string prefix = neg ? "-" : s.plus ? "+" : s.space ? " " : "";
-    std::string dp = crt_decimal_point(loc);
-    if (dp.empty()) dp = ".";
     bool three = opt & O_THREE_DIGIT_EXP, standard = opt & O_STANDARD_ROUNDING;
     if (!isfinite(v)) {
         uint64_t bits; memcpy(&bits, &v, 8);
@@ -288,13 +298,13 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
             if (lc == 'a') body = std::string(upper ? "0X1" : "0x1") + "." + special_digits(frac, s.prec >= 0 ? s.prec : 13, true) + (upper ? "P+0" : "p+0");
             else if (lc == 'g') {
                 std::string f = special_digits(frac, (prec ? prec : 1) - 1, s.hash);
-                body = "1" + (f.empty() && !s.hash ? std::string() : dp + f);
+                body = "1" + (f.empty() && !s.hash ? std::string() : POINT + f);
             } else {
                 std::string f = special_digits(frac, prec, true);
-                body = "1" + (f.empty() && !s.hash ? std::string() : dp + f);
+                body = "1" + (f.empty() && !s.hash ? std::string() : POINT + f);
                 if (lc == 'e') body += std::string(upper ? "E" : "e") + (three ? "+000" : "+00");
             }
-            emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), s.zero && !s.minus);
+            emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
             return;
         }
         std::string body = isinf(v) ? "inf" : ind ? "nan(ind)" : snan ? "nan(snan)" : "nan";
@@ -322,11 +332,11 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         std::string frac;
         for (int i = 0; i < (prec < 13 ? prec : 13); i++) frac.push_back(hex[(mant >> ((prec < 13 ? prec : 13) - 1 - i) * 4) & 15]);
         if (prec > 13) frac.append(prec - 13, '0');
-        if (!frac.empty() || s.hash) body += dp + frac;
+        if (!frac.empty() || s.hash) body += POINT + frac;
         char eb[16]; snprintf(eb, sizeof eb, "%c%+d", upper ? 'P' : 'p', e2);
         body += eb;
         prefix += upper ? "0X" : "0x";
-        emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), s.zero && !s.minus);
+        emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
         return;
     }
     int prec = s.prec >= 0 ? s.prec : 6;
@@ -349,7 +359,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         std::string f;
         for (int e = -1; e >= -p; e--) f.push_back(digit_at(y, e));
         if (strip) while (!f.empty() && f.back() == '0') f.pop_back();
-        if (!f.empty() || s.hash) r += dp + f;
+        if (!f.empty() || s.hash) r += POINT + f;
         return r;
     };
     auto expo = [&](tt_decimal &y, int p, bool strip) {
@@ -358,7 +368,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         std::string r(1, y.d[0]), f;
         for (int i = 1; i <= p; i++) f.push_back(i < y.n ? y.d[i] : '0');
         if (strip) while (!f.empty() && f.back() == '0') f.pop_back();
-        if (!f.empty() || s.hash) r += dp + f;
+        if (!f.empty() || s.hash) r += POINT + f;
         return r + exp_str(e);
     };
     if (lc == 'f') body = fixed(x, prec, false);
@@ -369,7 +379,7 @@ template <class C> void fmt_float(out_buf<C> &o, const spec &sp, double v, uint6
         if (X < -4 || X >= P) body = expo(x, P - 1, !s.hash);
         else body = fixed(x, P - 1 - X, !s.hash);
     }
-    emit_padded(o, s, widen_ascii<C>(prefix), widen_ascii<C>(body), s.zero && !s.minus);
+    emit_padded(o, s, widen_ascii<C>(prefix), widen_number<C>(body, loc), s.zero && !s.minus);
 }
 
 /* ---------------------------------------------------------------- strings and characters */
