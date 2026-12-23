@@ -1207,7 +1207,7 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
         }
     }
     tt_ReleaseDC(h, hdc);
-    tt_user_painted();
+    if (defer_depth == 1) tt_user_painted();   /* (more: inside an UpdateWindow, whose caller may be half way through its own paint) */
     return TRUE;
 }
 static WINAPI BOOL tt_GdiFlush(void)

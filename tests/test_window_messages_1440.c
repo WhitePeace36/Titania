@@ -144,15 +144,18 @@ static DWORD WINAPI quits_without_queue(void *p) { (void)p; if (hook(NO_QUEUE, N
 /* a picture painted in WM_PAINT is shown when it is finished, not when the program looks for messages the next time; once, and
  * together with those of the windows that paint right after it */
 static HWND top, child;
+static int in_update;                                      /* pictures shown before the parent's EndPaint */
 static int in_paint;                                       /* pictures shown when EndPaint came back in the procedure */
-static BOOL by_dc;
+static BOOL by_dc, update_child;
 static LRESULT CALLBACK paint_proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
     RECT r = { 0, 0, 50, 50 };
     if (m == WM_PAINT) {
         PAINTSTRUCT ps;
         HDC dc = by_dc ? GetDC(h) : BeginPaint(h, &ps);
+        if (update_child && h == top) { InvalidateRect(child, NULL, FALSE); UpdateWindow(child); }
         FillRect(dc, &r, GetStockObject(GRAY_BRUSH));
+        if (update_child && h == top) in_update = hook(PRESENTS, top);
         if (by_dc) { ReleaseDC(h, dc); ValidateRect(h, NULL); } else EndPaint(h, &ps);
         in_paint = hook(PRESENTS, top);
         return 0;
@@ -198,6 +201,15 @@ static void test_paint(void)
     n = hook(PRESENTS, top);
     UpdateWindow(child);
     CHECK(presented(n) == 1, "UpdateWindow: %d pictures shown", presented(n));
+    /* the last invalid child is updated between the parent's BeginPaint and EndPaint: no half painted parent is shown */
+    update_child = TRUE;
+    InvalidateRect(top, NULL, FALSE);
+    n = hook(PRESENTS, top);
+    CHECK(PeekMessageW(&m, NULL, WM_PAINT, WM_PAINT, PM_REMOVE) && m.hwnd == top, "no WM_PAINT for the parent");
+    DispatchMessageW(&m);
+    drain();
+    CHECK(in_update == n && presented(n) == 1, "UpdateWindow of a child inside BeginPaint: %d pictures shown before EndPaint, %d in all", in_update - n, presented(n));
+    update_child = FALSE;
     DestroyWindow(top);
 }
 static void test_state(void)

@@ -576,7 +576,7 @@ static uint64_t timer_next_due(const tt_timer *t, uint64_t now)
 }
 
 /* Of the timers due now the one that became due first; of those due in the same tick of Windows' clock (15.625 ms) the one set last
- * (recorded on Windows 11 26100, RUN18 part AK). Under the lock; a node's children in the heap are never due before it */
+ * (recorded on Windows 11 26100, RUN18 part AK; that this also holds for different moments of one tick is inferred). Under the lock; a node's children in the heap are never due before it */
 static tt_timer *timer_due_pick(const std::vector<tt_timer *> &heap, uint64_t now, HWND filter, bool want_timer, bool want_sys)
 {
     constexpr uint64_t TICK = 156250;
