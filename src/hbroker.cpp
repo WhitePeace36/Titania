@@ -457,6 +457,12 @@ bool connector_ok(int c)
     if (pfd >= 0) close(pfd);
     return ok;
 }
+/* the one that sent the request on c no longer waits for the answer: it was told that the call failed */
+bool gave_up(int c)
+{
+    pollfd x = { c, POLLRDHUP, 0 };
+    return poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR));
+}
 /* one request on c (readable); true: the connection was handed over (WINPRESENT, WINEMBED, WINMSG) and must stay
  * open. need_pidfd: the socket passes the sender's pidfd (SO_PASSPIDFD). */
 bool serve(int c, bool need_pidfd)
@@ -484,6 +490,14 @@ bool serve(int c, bool need_pidfd)
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
     std::string extra_reply;
+    /* a request whose caller gave up (we were stopped from Linux) is not carried out late: it has been told it failed
+     * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
+     * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
+    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) && gave_up(c)) {
+        if (fd >= 0) close(fd);
+        if (m.op == HB_PUT && m.path[0]) tt_object_sd_discard(m.path);
+        return false;
+    }
     switch (m.op) {
     case HB_PUT: {
         tt_object *o = tt_object_import(&m.e, fd, m.path[0] ? m.path : NULL);
@@ -669,8 +683,6 @@ bool serve(int c, bool need_pidfd)
         DWORD il = q.il, rec;
         if (tt_spawn_child_il(sender, &rec) && rec < il) il = rec;
         if (il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }
-        /* a request whose caller gave up (we were stopped from Linux) is not carried out
-         * late: it has been told it failed (review 145 F5) */
         if (m.handle == TT_VM_GEN) {   /* our VM generation page, for the sender's WriteProcessMemory cache */
             int g = tt_vm_gen_fd();
             if (g < 0 || (out_fd = fcntl(g, F_DUPFD_CLOEXEC, 0)) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
@@ -680,10 +692,7 @@ bool serve(int c, bool need_pidfd)
             if ((out_fd = tt_process_token_fd()) < 0) r.status = ERROR_NOT_ENOUGH_MEMORY;
             break;
         }
-        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION) {
-            pollfd x = { c, POLLRDHUP, 0 };
-            if (poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR))) { r.status = ERROR_ACCESS_DENIED; break; }
-        }
+        if (m.handle != TT_VM_QUERY && m.handle != TT_VM_HCOUNT && m.handle != TT_VM_MAPPED_NAME && m.handle != TT_VM_REGION && gave_up(c)) { r.status = ERROR_ACCESS_DENIED; break; }
         if (m.handle == TT_VM_PINFO) {   /* a process setting (ntdll.cpp; the value checked on the caller's side, again there) */
             uint8_t d[24]; uint64_t w[3] = { q.addr, q.size, q.hi }; memcpy(d, w, sizeof d);
             hb_vm a = {};
