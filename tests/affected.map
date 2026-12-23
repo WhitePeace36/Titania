@@ -9035,3 +9035,8 @@ src/crypt_chain.cpp           ^test_distrust_unreadable_1440\b
 src/schannel.cpp              ^test_distrust_unreadable_1440\b
 src/http.cpp                  ^test_distrust_unreadable_1440\b
 tests/test_distrust_unreadable_1440.c ^test_distrust_unreadable_1440\b
+# test_fix_services_1440: the SCM does what it reports (full disk, races, failure actions, waits, stopped processes)
+src/services.cpp               ^(services|tasksched|test_fix_services_1440)\b
+src/util/flock_ns.h            ^(services|test_fix_services_1440)\b
+tests/test_fix_services_1440.c ^test_fix_services_1440\b
+tests/fix_services_1440.sh     ^test_fix_services_1440\b

@@ -1,0 +1,601 @@
+/* Wave 1440: the service control manager does what it reports. Each part is a run of its own (run_tests.sh: a fresh
+ * prefix; "Z:<dir>" is a directory for the services' logs):
+ *   disk    <prefix>/services is a full file system: CreateService, ChangeServiceConfig(2), SetServiceObjectSecurity fail
+ *           with ERROR_DISK_FULL and change nothing, starting and stopping still works; disk2: a second process agrees
+ *   config  what ChangeServiceConfig2 accepts is what the query returns
+ *   race    one name, two callers: one CreateService (one StartService) succeeds
+ *   actions the failure actions run
+ *   wait    waiting costs no wake-ups and misses nothing, also when the service process is killed
+ *   held    a stopped process holds the locks; stopped a service process that does not answer
+ *   up/down a service stays up while the next program is still loading
+ * Windows data: RUN2-ANSWERS.md (10.0.26100.34034): two CreateService calls with one name: exactly one succeeds, the other
+ * is 1073; full volume: writes and RegSetValueEx fail with 112. Everything else here is from Microsoft's documentation
+ * (named at the check) and not recorded on Windows. */
+#include <windows.h>
+#include <winsvc.h>
+#include <sddl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { DWORD e_ = GetLastError(); fails++; printf("FAIL line %d: %s (error %lu) ", __LINE__, #c, e_); printf(__VA_ARGS__); printf("\n"); fflush(stdout); } } while (0)
+/* a call that must fail with this error */
+#define FAILS(call, want) do { SetLastError(0xdeadbeef); BOOL ok_ = (call) != 0; DWORD g_ = GetLastError(); \
+    if (ok_ || g_ != (want)) { fails++; printf("FAIL line %d: %s: %s, error %lu, not %lu\n", __LINE__, #call, ok_ ? "succeeded" : "failed", g_, (DWORD)(want)); fflush(stdout); } } while (0)
+
+static WCHAR self[MAX_PATH], dir[MAX_PATH];
+static SC_HANDLE scm;
+
+/* ends the test when a call hangs */
+static DWORD WINAPI watchdog(void *ms) { Sleep((DWORD)(ULONG_PTR)ms); printf("FAIL: a call hangs\n"); fflush(stdout); TerminateProcess(GetCurrentProcess(), 9); return 0; }
+static void limit(DWORD ms) { CloseHandle(CreateThread(NULL, 0, watchdog, (void *)(ULONG_PTR)ms, 0, NULL)); }
+
+/* ---- the service: "self" svc <what> <dir>; every start appends "<tick> <argc> <length of argv[1]>" to <dir>\<name>.log */
+static SERVICE_STATUS_HANDLE sh;
+static HANDLE stop_ev;
+static const WCHAR *what;
+static void report(DWORD state, DWORD exit)
+{
+    SERVICE_STATUS s = { SERVICE_WIN32_OWN_PROCESS, state, state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP : 0, exit, 0, 0, 0 };
+    SetServiceStatus(sh, &s);
+}
+static DWORD WINAPI handler(DWORD code, DWORD type, void *data, void *ctx)
+{
+    (void)type; (void)data; (void)ctx;
+    if (code == SERVICE_CONTROL_STOP) { report(SERVICE_STOP_PENDING, 0); SetEvent(stop_ev); }
+    return NO_ERROR;
+}
+static int log_lines(const WCHAR *name, ULONGLONG *ticks, int max, char *last)
+{
+    WCHAR p[MAX_PATH]; char l[8192]; int n = 0;
+    swprintf(p, MAX_PATH, L"%ls\\%ls.log", dir, name);
+    FILE *f = _wfopen(p, L"r");
+    if (!f) return 0;
+    while (fgets(l, sizeof l, f)) { if (n < max && ticks) ticks[n] = _strtoui64(l, NULL, 10); if (last) strcpy(last, l); n++; }
+    fclose(f);
+    return n;
+}
+static void log_line(const WCHAR *name, const char *text)
+{
+    WCHAR p[MAX_PATH];
+    swprintf(p, MAX_PATH, L"%ls\\%ls.log", dir, name);
+    FILE *f = _wfopen(p, L"a");
+    if (f) { fprintf(f, "%s\n", text); fclose(f); }
+}
+static void WINAPI service_main(DWORD argc, WCHAR **argv)
+{
+    char t[128];
+    sh = RegisterServiceCtrlHandlerExW(argv[0], handler, NULL);
+    stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    sprintf(t, "%llu %lu %d %d", GetTickCount64(), argc, argc > 1 ? (int)wcslen(argv[1]) : 0, argc > 1 && wcschr(argv[1], '\n') ? 1 : 0);
+    log_line(argv[0], t);
+    int run = log_lines(argv[0], NULL, 0, NULL);
+    report(SERVICE_RUNNING, 0);
+    if (!wcscmp(what, L"crash") || (!wcsncmp(what, L"crash", 5) && run < _wtoi(what + 5))) TerminateProcess(GetCurrentProcess(), 7);   /* crash<n>: the nth start stays up */
+    if (!wcscmp(what, L"late") && run < 3) { Sleep(run == 1 ? 0 : 1300); TerminateProcess(GetCurrentProcess(), 7); }
+    if (!wcscmp(what, L"error") && run < 2) { report(SERVICE_STOPPED, ERROR_ACCESS_DENIED); return; }
+    WaitForSingleObject(stop_ev, INFINITE);
+    report(SERVICE_STOPPED, 0);
+}
+
+static SC_HANDLE make(const WCHAR *name, const WCHAR *how)
+{
+    WCHAR cmd[3 * MAX_PATH];
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" svc %ls %ls", self, how, dir);
+    SC_HANDLE h = CreateServiceW(scm, name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    CHECK(h, "CreateService(%ls)", name);
+    return h;
+}
+static SERVICE_STATUS_PROCESS query(SC_HANDLE h)
+{
+    SERVICE_STATUS_PROCESS s = { 0 }; DWORD n;
+    CHECK(QueryServiceStatusEx(h, SC_STATUS_PROCESS_INFO, (BYTE *)&s, sizeof s, &n), "query");
+    return s;
+}
+static BOOL reach(SC_HANDLE h, DWORD state)
+{
+    for (int i = 0; i < 1000; i++) { if (query(h).dwCurrentState == state) return TRUE; Sleep(10); }
+    return FALSE;
+}
+static void stop(SC_HANDLE h)
+{
+    SERVICE_STATUS s;
+    CHECK(ControlService(h, SERVICE_CONTROL_STOP, &s) && reach(h, SERVICE_STOPPED), "stop");
+}
+static BOOL starts(const WCHAR *name, int n)
+{
+    for (int i = 0; i < 1500; i++) { if (log_lines(name, NULL, 0, NULL) >= n) return TRUE; Sleep(10); }
+    return FALSE;
+}
+static BOOL reg_text(const WCHAR *svc, const WCHAR *value, WCHAR *out, DWORD cb)
+{
+    WCHAR k[256];
+    swprintf(k, 256, L"SYSTEM\\CurrentControlSet\\Services\\%ls", svc);
+    return !RegGetValueW(HKEY_LOCAL_MACHINE, k, value, RRF_RT_ANY, NULL, out, &cb);
+}
+static WCHAR *display(SC_HANDLE h)
+{
+    static BYTE b[8192]; DWORD n;
+    CHECK(QueryServiceConfigW(h, (QUERY_SERVICE_CONFIGW *)b, sizeof b, &n), "config");
+    return ((QUERY_SERVICE_CONFIGW *)b)->lpDisplayName;
+}
+
+/* ---- a full disk ---- */
+static void part_disk(BOOL second)
+{
+    WCHAR store[MAX_PATH], path[MAX_PATH], txt[256];
+    GetEnvironmentVariableW(L"TITANIA_PREFIX", path, MAX_PATH);
+    swprintf(store, MAX_PATH, L"Z:%ls\\services", path);
+    if (second) {   /* the next program: what failed was not stored, what succeeded was */
+        FAILS(OpenServiceW(scm, L"TfsFull", SERVICE_QUERY_CONFIG), ERROR_SERVICE_DOES_NOT_EXIST);
+        SC_HANDLE h = OpenServiceW(scm, L"TfsOld", SERVICE_ALL_ACCESS), g = OpenServiceW(scm, L"TfsAfter", SERVICE_ALL_ACCESS);
+        CHECK(h && !wcscmp(display(h), L"TfsOld"), "TfsOld");
+        CHECK(g != NULL, "TfsAfter");
+        return;
+    }
+    SC_HANDLE old = make(L"TfsOld", L"run");
+    if (!old) return;
+    static char junk[4096];
+    memset(junk, 'x', sizeof junk);
+    swprintf(path, MAX_PATH, L"%ls\\filler", store);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE, "filler");
+    DWORD n = sizeof junk, w, pages = 0;
+    while (n) { if (WriteFile(f, junk, n, &w, NULL) && w) { pages++; if (pages > 4096) break; } else n /= 2; }
+    CHECK(pages && pages <= 4096, "the services directory is on a small file system of its own (%lu pages)", pages);
+
+    WCHAR cmd[2 * MAX_PATH];
+    swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" svc run %ls", self, dir);
+    FAILS(CreateServiceW(scm, L"TfsFull", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL), ERROR_DISK_FULL);
+    FAILS(OpenServiceW(scm, L"TfsFull", SERVICE_QUERY_CONFIG), ERROR_SERVICE_DOES_NOT_EXIST);
+    CHECK(!reg_text(L"TfsFull", L"ImagePath", txt, sizeof txt), "a key of the failed service is left");
+    swprintf(path, MAX_PATH, L"%ls\\tfsfull*", store);
+    WIN32_FIND_DATAW fd;
+    HANDLE ff = FindFirstFileW(path, &fd);
+    CHECK(ff == INVALID_HANDLE_VALUE, "left behind: %ls", fd.cFileName);
+
+    FAILS(ChangeServiceConfigW(old, SERVICE_NO_CHANGE, SERVICE_DISABLED, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"New name"), ERROR_DISK_FULL);
+    CHECK(!wcscmp(display(old), L"TfsOld"), "display name %ls", display(old));
+    CHECK(reg_text(L"TfsOld", L"DisplayName", txt, sizeof txt) && !wcscmp(txt, L"TfsOld"), "registry: %ls", txt);
+    SERVICE_DESCRIPTIONW d = { (WCHAR *)L"text" };
+    FAILS(ChangeServiceConfig2W(old, SERVICE_CONFIG_DESCRIPTION, &d), ERROR_DISK_FULL);
+    PSECURITY_DESCRIPTOR sd;
+    CHECK(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)", SDDL_REVISION_1, &sd, NULL), "sddl");
+    FAILS(SetServiceObjectSecurity(old, DACL_SECURITY_INFORMATION, sd), ERROR_DISK_FULL);
+
+    /* the state is no part of the database: Windows' SCM keeps it in memory */
+    CHECK(StartServiceW(old, 0, NULL), "start on a full disk");
+    CHECK(reach(old, SERVICE_RUNNING), "state %lu", query(old).dwCurrentState);
+    stop(old);
+    CloseHandle(f);
+    swprintf(path, MAX_PATH, L"%ls\\filler", store);
+    CHECK(DeleteFileW(path), "filler");
+    CHECK(make(L"TfsAfter", L"run"), "room again");
+}
+
+/* ---- what is accepted is stored ---- */
+typedef struct { DWORD dwDataType, cbData; BYTE *pData; } trigger_item;
+typedef struct { DWORD dwTriggerType, dwAction; GUID *subtype; DWORD n; trigger_item *items; } trigger;
+typedef struct { DWORD n; trigger *t; BYTE *reserved; } trigger_info;
+static void actions_round_trip(SC_HANDLE h)
+{
+    static BYTE b[65536]; DWORD n;
+    SC_ACTION a[3] = { { SC_ACTION_RESTART, 60000 }, { SC_ACTION_RUN_COMMAND, 1 }, { SC_ACTION_REBOOT, 0xFFFFFFFE } };
+    SERVICE_FAILURE_ACTIONSW w = { 86400, (WCHAR *)L"Gr\xfc\xdf" L"e", (WCHAR *)L"cmd /fail=%1%", 3, a }, *q = (SERVICE_FAILURE_ACTIONSW *)b;
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &w), "set");
+    FAILS(QueryServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, sizeof *q, &n), ERROR_INSUFFICIENT_BUFFER);
+    CHECK(QueryServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, n, &n), "query with the size asked for");
+    CHECK(q->dwResetPeriod == 86400 && q->cActions == 3 && q->lpsaActions && !memcmp(q->lpsaActions, a, sizeof a), "reset %lu, %lu actions", q->dwResetPeriod, q->cActions);
+    CHECK(q->lpRebootMsg && !wcscmp(q->lpRebootMsg, w.lpRebootMsg) && q->lpCommand && !wcscmp(q->lpCommand, w.lpCommand), "texts");
+    SERVICE_FAILURE_ACTIONSA *qa = (SERVICE_FAILURE_ACTIONSA *)b;
+    CHECK(QueryServiceConfig2A(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, sizeof b, &n) && qa->lpCommand && !strcmp(qa->lpCommand, "cmd /fail=%1%") && qa->cActions == 3, "A query");
+    /* SERVICE_FAILURE_ACTIONS page: a NULL text, array: unchanged; "": removed; 0 actions with an array: actions and reset period removed */
+    SERVICE_FAILURE_ACTIONSW part = { 5, NULL, (WCHAR *)L"", 7, NULL };
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &part) && QueryServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, sizeof b, &n), "partly");
+    CHECK(q->dwResetPeriod == 86400 && q->cActions == 3 && q->lpRebootMsg && !q->lpCommand, "reset %lu, %lu actions", q->dwResetPeriod, q->cActions);
+    SERVICE_FAILURE_ACTIONSW none = { 5, NULL, NULL, 0, a };
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &none) && QueryServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, sizeof b, &n), "none");
+    CHECK(!q->dwResetPeriod && !q->cActions && !q->lpsaActions && q->lpRebootMsg, "reset %lu, %lu actions", q->dwResetPeriod, q->cActions);
+}
+static void part_config(BOOL second)
+{
+    static BYTE b[65536]; DWORD n;
+    if (second) {   /* another process: a standard service's changes are there too */
+        SC_HANDLE h = OpenServiceW(scm, L"BITS", SERVICE_QUERY_CONFIG);
+        SERVICE_FAILURE_ACTIONSW *q = (SERVICE_FAILURE_ACTIONSW *)b;
+        CHECK(h && QueryServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, b, sizeof b, &n) && q->lpRebootMsg && !wcscmp(q->lpRebootMsg, L"Gr\xfc\xdf" L"e"), "BITS");
+        return;
+    }
+    SC_HANDLE h = make(L"TfsCfg", L"run"), bits = OpenServiceW(scm, L"BITS", SERVICE_ALL_ACCESS);
+    CHECK(bits != NULL, "BITS");
+    if (!h || !bits) return;
+    actions_round_trip(h);
+    actions_round_trip(bits);
+    SC_ACTION bad = { (SC_ACTION_TYPE)9, 0 };
+    SERVICE_FAILURE_ACTIONSW fb = { 0, NULL, NULL, 1, &bad };
+    FAILS(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &fb), ERROR_INVALID_PARAMETER);
+
+    /* triggers (SERVICE_TRIGGER_INFO): network endpoint with a pipe name, first IP address without data */
+    GUID ep = { 0x1F81D131, 0x3FAC, 0x4537, { 0x9E, 0x0C, 0x7E, 0x7B, 0x0C, 0x2F, 0x4B, 0x55 } };
+    trigger_item it = { 2 /* STRING */, 12, (BYTE *)L"tfs\0\0" };
+    trigger t[2] = { { 6, 1, &ep, 1, &it }, { 2, 2, NULL, 0, NULL } };
+    trigger_info ti = { 2, t, NULL }, *q = (trigger_info *)b;
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, &ti), "triggers");
+    FAILS(QueryServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, b, sizeof *q, &n), ERROR_INSUFFICIENT_BUFFER);
+    CHECK(QueryServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, b, n, &n) && q->n == 2 && q->t, "%lu triggers", q->n);
+    if (q->n == 2) {
+        CHECK(q->t[0].dwTriggerType == 6 && q->t[0].dwAction == 1 && q->t[0].subtype && !memcmp(q->t[0].subtype, &ep, sizeof ep), "trigger 0");
+        CHECK(q->t[0].n == 1 && q->t[0].items && q->t[0].items->cbData == 12 && q->t[0].items->dwDataType == 2 && !memcmp(q->t[0].items->pData, L"tfs\0\0", 12), "its data");
+        CHECK(q->t[1].dwTriggerType == 2 && q->t[1].dwAction == 2 && !q->t[1].subtype && !q->t[1].n, "trigger 1");
+    }
+    ti.n = 0; ti.t = NULL;
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, &ti) && QueryServiceConfig2W(h, SERVICE_CONFIG_TRIGGER_INFO, b, sizeof b, &n) && !q->n, "removed");
+    /* SERVICE_PREFERRED_NODE_INFO: node 0, then fDelete */
+    struct { USHORT node; BOOLEAN del; } pn = { 0, FALSE }, *pq = (void *)b;
+    CHECK(ChangeServiceConfig2W(h, 9, &pn), "node");
+    b[0] = 0xcc;
+    CHECK(QueryServiceConfig2W(h, 9, b, sizeof b, &n) && n == 4 && pq->node == 0, "node %u", pq->node);
+    pn.del = TRUE;
+    CHECK(ChangeServiceConfig2W(h, 9, &pn), "node removed");
+    FAILS(QueryServiceConfig2W(h, 9, b, sizeof b, &n), ERROR_INVALID_PARAMETER);
+
+    /* long texts and arguments (lines of the configuration were cut at 8 KB, of the arguments at 4 KB and at a line break) */
+    WCHAR *big = calloc(9001, 2);
+    for (int i = 0; i < 9000; i++) big[i] = L'a' + i % 26;
+    SERVICE_DESCRIPTIONW d = { big }, *dq = (SERVICE_DESCRIPTIONW *)b;
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_DESCRIPTION, &d) && QueryServiceConfig2W(h, SERVICE_CONFIG_DESCRIPTION, b, sizeof b, &n) && dq->lpDescription &&
+          !wcscmp(dq->lpDescription, big), "a long description");
+    CHECK(display(h) && !wcscmp(display(h), L"TfsCfg"), "the rest of the configuration");
+    big[4000] = L'\n';
+    const WCHAR *args[] = { big };
+    char last[8192] = "";
+    unsigned long long tick; DWORD argc = 0; int len = 0, nl = 0;
+    CHECK(StartServiceW(h, 1, args) && reach(h, SERVICE_RUNNING), "start");
+    log_lines(L"TfsCfg", NULL, 0, last);
+    sscanf(last, "%llu %lu %d %d", &tick, &argc, &len, &nl);
+    CHECK(argc == 2 && len == 9000 && nl == 1, "a long argument: %s", last);
+    stop(h);
+
+    /* CreateService and ChangeServiceConfig pages: ERROR_DUPLICATE_SERVICE_NAME, "exists ... as a service name or as another display name" */
+    CHECK(ChangeServiceConfigW(h, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs shown"), "display name");
+    FAILS(CreateServiceW(scm, L"TfsDup", L"tfs SHOWN", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL), ERROR_DUPLICATE_SERVICE_NAME);
+    SC_HANDLE o = make(L"TfsOther", L"run");
+    FAILS(ChangeServiceConfigW(o, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, L"Tfs shown"), ERROR_DUPLICATE_SERVICE_NAME);
+    CHECK(!wcscmp(display(o), L"TfsOther"), "unchanged");
+}
+
+/* ---- two callers ---- */
+static HANDLE go, done;
+static const WCHAR *race_name;
+static SC_HANDLE race_svc;
+static volatile LONG next_side;
+static DWORD race_err[2];
+static DWORD WINAPI race_create(void *p)
+{
+    int me = (int)(INT_PTR)p;
+    WCHAR cmd[2 * MAX_PATH];
+    swprintf(cmd, 2 * MAX_PATH, L"C:\\side%d.exe", me);
+    WaitForSingleObject(go, INFINITE);
+    SetLastError(0);
+    SC_HANDLE h = CreateServiceW(scm, race_name, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
+    race_err[me] = h ? 0 : GetLastError();
+    if (h) CloseServiceHandle(h);
+    return 0;
+}
+static DWORD WINAPI race_start(void *p)
+{
+    int me = (int)(INT_PTR)p;
+    WaitForSingleObject(go, INFINITE);
+    race_err[me] = StartServiceW(race_svc, 0, NULL) ? 0 : GetLastError();
+    return 0;
+}
+static void two(DWORD (WINAPI *fn)(void *))
+{
+    HANDLE t[2];
+    ResetEvent(go);
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, fn, (void *)(INT_PTR)i, 0, NULL);
+    SetEvent(go);
+    WaitForMultipleObjects(2, t, TRUE, INFINITE);
+    CloseHandle(t[0]); CloseHandle(t[1]);
+}
+static BOOL one_of(DWORD other) { return (!race_err[0] && race_err[1] == other) || (!race_err[1] && race_err[0] == other); }
+static void remove_named(const WCHAR *name)
+{
+    SC_HANDLE h = OpenServiceW(scm, name, DELETE);
+    if (h) { DeleteService(h); CloseServiceHandle(h); }
+}
+/* the second process: creates each round's name when the round's event comes (names "Local\\TfsGo<n>") */
+static int race_child(int rounds)
+{
+    int made = 0;
+    for (int i = 0; i < rounds; i++) {
+        WCHAR n[32]; char cmd[32];
+        swprintf(n, 32, L"TfsX%d", i);
+        WaitForSingleObject(go, INFINITE);
+        SC_HANDLE h = CreateServiceW(scm, n, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\child.exe", NULL, NULL, NULL, NULL, NULL);
+        if (h) made++;
+        else if (GetLastError() != ERROR_SERVICE_EXISTS) made += 1000;
+        if (h) CloseServiceHandle(h);
+        (void)cmd;
+        SetEvent(done);
+    }
+    return made;
+}
+static void part_race(void)
+{
+    int both = 0, odd = 0;
+    WCHAR n[32];
+    for (int i = 0; i < 40; i++) {
+        swprintf(n, 32, L"TfsRace%d", i);
+        race_name = n;
+        two(race_create);
+        if (!race_err[0] && !race_err[1]) both++;
+        else if (!one_of(ERROR_SERVICE_EXISTS)) { odd++; printf("  round %d: %lu %lu\n", i, race_err[0], race_err[1]); }
+        remove_named(n);
+    }
+    CHECK(!both && !odd, "CreateService, two threads: both succeeded in %d of 40 rounds, %d other results", both, odd);
+
+    /* two processes */
+    go = CreateEventW(NULL, FALSE, FALSE, L"TfsGo"); done = CreateEventW(NULL, FALSE, FALSE, L"TfsDone");
+    WCHAR cmd[2 * MAX_PATH];
+    swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" racechild %ls", self, dir);
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi), "child");
+    WaitForSingleObject(done, 20000);   /* it is there */
+    int mine = 0;
+    for (int i = 0; i < 40; i++) {
+        swprintf(n, 32, L"TfsX%d", i);
+        SetEvent(go);
+        SC_HANDLE h = CreateServiceW(scm, n, NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\parent.exe", NULL, NULL, NULL, NULL, NULL);
+        if (h) mine++;
+        else if (GetLastError() != ERROR_SERVICE_EXISTS) mine += 1000;
+        CHECK(WaitForSingleObject(done, 20000) == WAIT_OBJECT_0, "round %d", i);
+        if (h) CloseServiceHandle(h);
+    }
+    DWORD theirs = 0;
+    CHECK(WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &theirs), "child's end");
+    CHECK(mine + theirs == 40, "two processes, 40 names: %d and %lu created", mine, theirs);
+
+    /* StartService page: ERROR_SERVICE_ALREADY_RUNNING; one process is made */
+    race_svc = make(L"TfsStart", L"run");
+    go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int i = 0; race_svc && i < 5; i++) {
+        two(race_start);
+        CHECK(one_of(ERROR_SERVICE_ALREADY_RUNNING), "StartService twice at once: %lu %lu", race_err[0], race_err[1]);
+        CHECK(reach(race_svc, SERVICE_RUNNING), "running");
+        stop(race_svc);
+        CHECK(log_lines(L"TfsStart", NULL, 0, NULL) == i + 1, "%d service processes after %d starts", log_lines(L"TfsStart", NULL, 0, NULL), i + 1);
+    }
+}
+
+/* ---- failure actions ---- */
+static void set_actions(SC_HANDLE h, DWORD reset, const WCHAR *cmd, DWORD n, SC_ACTION *a)
+{
+    SERVICE_FAILURE_ACTIONSW f = { reset, NULL, (WCHAR *)cmd, n, a };
+    CHECK(ChangeServiceConfig2W(h, SERVICE_CONFIG_FAILURE_ACTIONS, &f), "failure actions");
+}
+static SC_HANDLE fence_svc;
+static int fences;
+/* a service of its own crashes and is restarted: every failure before it has been dealt with then */
+static void fence(void)
+{
+    SC_ACTION a = { SC_ACTION_RESTART, 0 };
+    WCHAR n[32];
+    swprintf(n, 32, L"TfsFence%d", ++fences);
+    fence_svc = make(n, L"crash2");
+    set_actions(fence_svc, INFINITE, NULL, 1, &a);
+    CHECK(StartServiceW(fence_svc, 0, NULL), "fence");
+    CHECK(starts(n, 2), "a crashed service is restarted (fence)");
+    CHECK(reach(fence_svc, SERVICE_RUNNING), "fence runs");
+    stop(fence_svc);
+}
+static void part_actions(void)
+{
+    ULONGLONG t[8];
+    char last[8192];
+    WCHAR cmd[3 * MAX_PATH];
+    /* the nth failure takes the nth action, after its delay; the command gets the number of failures */
+    SC_HANDLE h = make(L"TfsCrash", L"crash");
+    SC_ACTION a[3] = { { SC_ACTION_RESTART, 0 }, { SC_ACTION_RESTART, 600 }, { SC_ACTION_RUN_COMMAND, 0 } };
+    swprintf(cmd, 3 * MAX_PATH, L"\"%ls\" failcmd %ls /fail=%%1%%", self, dir);
+    set_actions(h, INFINITE, cmd, 3, a);
+    CHECK(StartServiceW(h, 0, NULL), "start");
+    CHECK(starts(L"failcmd", 1), "the command ran");
+    int n = log_lines(L"TfsCrash", t, 8, NULL);
+    CHECK(n == 3, "%d starts, not 3", n);
+    if (n == 3) { CHECK(t[2] - t[1] >= 600, "the second restart after %llu ms, not 600", t[2] - t[1]); printf("restarts after %llu and %llu ms\n", t[1] - t[0], t[2] - t[1]); }
+    last[0] = 0; log_lines(L"failcmd", NULL, 0, last);
+    CHECK(strstr(last, "/fail=3 admin=1"), "the command's line: %s", last);
+    SERVICE_STATUS_PROCESS s = query(h);
+    CHECK(s.dwCurrentState == SERVICE_STOPPED && s.dwWin32ExitCode == ERROR_PROCESS_ABORTED, "state %lu, error %lu", s.dwCurrentState, s.dwWin32ExitCode);
+
+    /* the last action again and again; no reset (INFINITE) and a period of 0 (every failure is the first) */
+    SC_ACTION once[2] = { { SC_ACTION_RESTART, 0 }, { SC_ACTION_NONE, 0 } };
+    SC_HANDLE inf = make(L"TfsInf", L"crash"), zero = make(L"TfsZero", L"crash4"), late = make(L"TfsLate", L"late"), rep = make(L"TfsRep", L"crash4");
+    set_actions(inf, INFINITE, NULL, 2, once);
+    set_actions(zero, 0, NULL, 2, once);
+    set_actions(late, 1, NULL, 2, once);   /* its second failure comes 1.3 s after the first */
+    set_actions(rep, INFINITE, NULL, 1, once);
+    CHECK(StartServiceW(late, 0, NULL) && StartServiceW(inf, 0, NULL) && StartServiceW(zero, 0, NULL) && StartServiceW(rep, 0, NULL), "start");
+    CHECK(starts(L"TfsZero", 4), "reset period 0: %d starts, not 4", log_lines(L"TfsZero", NULL, 0, NULL));
+    CHECK(starts(L"TfsRep", 4), "last action repeated: %d starts, not 4", log_lines(L"TfsRep", NULL, 0, NULL));
+    CHECK(starts(L"TfsLate", 3), "failures further apart than the reset period: %d starts, not 3", log_lines(L"TfsLate", NULL, 0, NULL));
+
+    /* SERVICE_STOPPED with an error counts only with the flag (SERVICE_FAILURE_ACTIONS_FLAG page) */
+    SC_HANDLE e = make(L"TfsErr", L"error"), ef = make(L"TfsErrFlag", L"error");
+    set_actions(e, INFINITE, NULL, 1, once);
+    set_actions(ef, INFINITE, NULL, 1, once);
+    SERVICE_FAILURE_ACTIONS_FLAG fl = { TRUE };
+    CHECK(ChangeServiceConfig2W(ef, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, &fl), "flag");
+    CHECK(StartServiceW(e, 0, NULL) && StartServiceW(ef, 0, NULL), "start");
+    CHECK(starts(L"TfsErrFlag", 2), "with the flag a stop with an error is a failure");
+
+    /* a stop as asked is no failure; SC_ACTION_REBOOT leaves the computer and the services alone; a service without
+     * actions stays down */
+    SC_HANDLE ok = make(L"TfsStop", L"run"), boot = make(L"TfsBoot", L"crash"), no = make(L"TfsNone", L"crash");
+    SC_ACTION rb = { SC_ACTION_REBOOT, 0 };
+    set_actions(ok, INFINITE, NULL, 1, once);
+    set_actions(boot, INFINITE, NULL, 1, &rb);
+    CHECK(StartServiceW(ok, 0, NULL) && reach(ok, SERVICE_RUNNING), "start");
+    stop(ok);
+    CHECK(StartServiceW(boot, 0, NULL) && StartServiceW(no, 0, NULL), "start");
+    CHECK(reach(boot, SERVICE_STOPPED) && reach(no, SERVICE_STOPPED), "crashed");
+    fence();
+    CHECK(log_lines(L"TfsInf", NULL, 0, NULL) == 2, "no reset: %d starts, not 2", log_lines(L"TfsInf", NULL, 0, NULL));
+    CHECK(log_lines(L"TfsErr", NULL, 0, NULL) == 1, "without the flag: %d starts, not 1", log_lines(L"TfsErr", NULL, 0, NULL));
+    CHECK(log_lines(L"TfsStop", NULL, 0, NULL) == 1, "stopped as asked: %d starts, not 1", log_lines(L"TfsStop", NULL, 0, NULL));
+    CHECK(log_lines(L"TfsBoot", NULL, 0, NULL) == 1 && log_lines(L"TfsNone", NULL, 0, NULL) == 1, "reboot, none: starts");
+    for (int i = 0; i < 4; i++) stop((SC_HANDLE[]){ zero, late, rep, ef }[i]);
+}
+
+/* ---- waiting ---- */
+/* how often the threads of a process went to sleep so far (Linux' count); not counted: this thread and tt-kuser, the clock
+ * of KUSER_SHARED_DATA, which ticks once a millisecond in every process whatever the program does */
+static ULONGLONG sleeps(DWORD pid)
+{
+    WCHAR p[MAX_PATH]; WIN32_FIND_DATAW fd; ULONGLONG sum = 0; char l[256];
+    swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\*", pid);
+    HANDLE f = FindFirstFileW(p, &fd);
+    CHECK(f != INVALID_HANDLE_VALUE, "/proc/%lu/task", pid);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (fd.cFileName[0] == '.' || (DWORD)_wtoi(fd.cFileName) == GetCurrentThreadId()) continue;
+        swprintf(p, MAX_PATH, L"Z:\\proc\\%lu\\task\\%ls\\status", pid, fd.cFileName);
+        FILE *s = _wfopen(p, L"r");
+        if (s && fgets(l, sizeof l, s) && !strncmp(l, "Name:\ttt-kuser", 14)) { fclose(s); continue; }
+        while (s && fgets(l, sizeof l, s)) if (!strncmp(l, "voluntary_ctxt_switches:", 24)) sum += _strtoui64(l + 24, NULL, 10);
+        if (s) fclose(s);
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    return sum;
+}
+/* SERVICE_NOTIFY_2W (mingw has the first version) */
+typedef struct { DWORD dwVersion; void (CALLBACK *pfn)(void *); void *pContext; DWORD dwNotificationStatus; SERVICE_STATUS_PROCESS ServiceStatus;
+                 DWORD dwNotificationTriggered; WCHAR *pszServiceNames; } notify2;
+static int told;
+static notify2 seen;
+static WCHAR names[256];
+static void CALLBACK notified(void *p)
+{
+    told++;
+    seen = *(notify2 *)p;
+    names[0] = 0;
+    for (WCHAR *n = seen.pszServiceNames; n && *n; n += wcslen(n) + 1) { wcscat(names, n); wcscat(names, L";"); }
+    if (seen.pszServiceNames) LocalFree(seen.pszServiceNames);   /* SERVICE_NOTIFY page: the callback frees it */
+}
+static BOOL wait_told(int n) { ULONGLONG end = GetTickCount64() + 10000; while (told < n && GetTickCount64() < end) SleepEx(1000, TRUE); return told >= n; }
+static void part_wait(void)
+{
+    notify2 n = { 2, notified, NULL }, m = { 2, notified, NULL };
+    SC_HANDLE h = make(L"TfsWait", L"run");
+    if (!h) return;
+    CHECK(StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    DWORD pid = query(h).dwProcessId;
+    CHECK(!NotifyServiceStatusChangeW(h, SERVICE_NOTIFY_STOPPED | SERVICE_NOTIFY_DELETE_PENDING, (void *)&n), "watch");
+    CHECK(!NotifyServiceStatusChangeW(scm, SERVICE_NOTIFY_CREATED | SERVICE_NOTIFY_DELETED, (void *)&m), "watch the SCM");
+    Sleep(200);
+    ULONGLONG a = sleeps(GetCurrentProcessId()), sa = sleeps(pid);
+    Sleep(1000);
+    a = sleeps(GetCurrentProcessId()) - a; sa = sleeps(pid) - sa;
+    printf("wake-ups in one second: %llu with a watched service, %llu in the idle service\n", a, sa);
+    CHECK(a <= 3, "an idle watch wakes the program %llu times a second", a);
+    CHECK(sa <= 1, "an idle service wakes %llu times a second", sa);
+    CHECK(!told, "nothing happened yet");
+    /* the service process is killed: no state file is written, its end is the news */
+    HANDLE p = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+    ULONGLONG t0 = GetTickCount64();
+    CHECK(p && TerminateProcess(p, 3), "kill");
+    CHECK(wait_told(1) && seen.dwNotificationTriggered == SERVICE_NOTIFY_STOPPED && seen.ServiceStatus.dwCurrentState == SERVICE_STOPPED &&
+          seen.ServiceStatus.dwWin32ExitCode == ERROR_PROCESS_ABORTED, "told %d, %#lx", told, seen.dwNotificationTriggered);
+    printf("a killed service was reported after %llu ms\n", GetTickCount64() - t0);
+    /* services made and removed (SERVICE_NOTIFY page: a MULTI_SZ, "/" before the created ones) */
+    SC_HANDLE o = make(L"TfsNews", L"run");
+    CHECK(wait_told(2) && seen.dwNotificationTriggered == SERVICE_NOTIFY_CREATED && !wcscmp(names, L"/TfsNews;"), "told %d: %#lx %ls", told, seen.dwNotificationTriggered, names);
+    CHECK(!NotifyServiceStatusChangeW(scm, SERVICE_NOTIFY_CREATED | SERVICE_NOTIFY_DELETED, (void *)&m), "watch the SCM again");
+    CHECK(DeleteService(o) && CloseServiceHandle(o), "delete");
+    CHECK(wait_told(3) && seen.dwNotificationTriggered == SERVICE_NOTIFY_DELETED && !wcscmp(names, L"TfsNews;"), "told %d: %#lx %ls", told, seen.dwNotificationTriggered, names);
+    CHECK(!NotifyServiceStatusChangeW(h, SERVICE_NOTIFY_DELETE_PENDING, (void *)&n), "watch the deletion");
+    CHECK(DeleteService(h), "delete");
+    CHECK(wait_told(4) && seen.dwNotificationTriggered == SERVICE_NOTIFY_DELETE_PENDING, "told %d: %#lx", told, seen.dwNotificationTriggered);
+}
+
+/* ---- processes that do not run ---- */
+static void part_held(const WCHAR *mode)
+{
+    limit(12000);
+    if (!wcscmp(mode, L"db")) {   /* a stopped process holds services/scm.lock (CreateService may wait, not for good) */
+        ULONGLONG t = GetTickCount64();
+        SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"500");   /* (5 s) */
+        FAILS(CreateServiceW(scm, L"TfsHeld", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, L"C:\\x.exe", NULL, NULL, NULL, NULL, NULL),
+              ERROR_SERVICE_DATABASE_LOCKED);
+        printf("refused after %llu ms\n", GetTickCount64() - t);
+        return;
+    }
+    if (!wcscmp(mode, L"sched")) {   /* ... the Schedule service's start lock */
+        SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"500");
+        SC_HANDLE s = OpenServiceW(scm, L"Schedule", SERVICE_START);
+        CHECK(s && !StartServiceW(s, 0, NULL), "Schedule");
+        return;
+    }
+    if (!wcscmp(mode, L"control")) {   /* ... the lock file older versions kept beside the service's socket */
+        SC_HANDLE h = make(L"TfsHeld", L"run");
+        CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+        stop(h);
+        return;
+    }
+    /* a service process that does not answer: ERROR_SERVICE_REQUEST_TIMEOUT (ControlService page), each time in bounded
+     * time, also with its queue of connections full (8 fit) */
+    SC_HANDLE h = make(L"TfsStuck", L"run");
+    CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start");
+    HANDLE p = OpenProcess(PROCESS_ALL_ACCESS, FALSE, query(h).dwProcessId);
+    LONG (WINAPI *suspend)(HANDLE) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll"), "NtSuspendProcess");
+    CHECK(p && !suspend(p), "suspend");
+    SetEnvironmentVariableW(L"TITANIA_TEST_SCM_TIMEOUT", L"200");
+    for (int i = 0; i < 12; i++) { SERVICE_STATUS s; FAILS(ControlService(h, SERVICE_CONTROL_INTERROGATE, &s), ERROR_SERVICE_REQUEST_TIMEOUT); }
+    TerminateProcess(p, 0);
+}
+
+int main(void)
+{
+    int argc;
+    WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    setvbuf(stdout, NULL, _IONBF, 0);
+    GetModuleFileNameW(NULL, self, MAX_PATH);
+    if (argc < 3) { printf("usage: test_fix_services_1440 <part> <dir>\n"); return 2; }
+    if (!wcscmp(argv[1], L"svc")) {
+        SERVICE_TABLE_ENTRYW table[] = { { (WCHAR *)L"", service_main }, { NULL, NULL } };
+        what = argv[2];
+        wcscpy(dir, argv[3]);
+        return StartServiceCtrlDispatcherW(table) ? 0 : 1;
+    }
+    wcscpy(dir, argv[2]);
+    if (!wcscmp(argv[1], L"failcmd")) {
+        char t[128];
+        sprintf(t, "%ls admin=%d", argc > 3 ? argv[3] : L"", OpenSCManagerW(NULL, NULL, SC_MANAGER_CREATE_SERVICE) != NULL);
+        log_line(L"failcmd", t);
+        return 0;
+    }
+    scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_ALL_ACCESS);
+    CHECK(scm != NULL, "SCM");
+    if (!wcscmp(argv[1], L"racechild")) {
+        go = CreateEventW(NULL, FALSE, FALSE, L"TfsGo"); done = CreateEventW(NULL, FALSE, FALSE, L"TfsDone");
+        SetEvent(done);
+        return race_child(40);
+    }
+    go = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!wcscmp(argv[1], L"disk") || !wcscmp(argv[1], L"disk2")) part_disk(argv[1][4] != 0);
+    else if (!wcscmp(argv[1], L"config") || !wcscmp(argv[1], L"config2")) part_config(argv[1][6] != 0);
+    else if (!wcscmp(argv[1], L"race")) part_race();
+    else if (!wcscmp(argv[1], L"actions")) part_actions();
+    else if (!wcscmp(argv[1], L"wait")) part_wait();
+    else if (!wcsncmp(argv[1], L"held-", 5)) part_held(argv[1] + 5);
+    else if (!wcscmp(argv[1], L"up")) { SC_HANDLE h = make(L"TfsUp", L"run"); CHECK(h && StartServiceW(h, 0, NULL) && reach(h, SERVICE_RUNNING), "start"); }
+    else if (!wcscmp(argv[1], L"down")) {
+        SC_HANDLE h = OpenServiceW(scm, L"TfsUp", SERVICE_ALL_ACCESS);
+        CHECK(h && query(h).dwCurrentState == SERVICE_RUNNING, "the service was stopped while this program was loading: state %lu", query(h).dwCurrentState);
+        if (h && query(h).dwCurrentState == SERVICE_RUNNING) stop(h);
+    } else { printf("FAIL: no part %ls\n", argv[1]); return 2; }
+    printf(fails ? "TFS %ls: %d failures\n" : "TFS %ls OK\n", argv[1], fails);
+    return fails != 0;
+}
