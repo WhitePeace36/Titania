@@ -1893,7 +1893,7 @@ HWND tt_user32::window_from_point(POINT pt) { return window_from_point_impl(pt, 
 HWND tt_user32::window_from_point_geom(POINT pt) { return window_from_point_impl(pt, false); }
 static WINAPI HWND tt_WindowFromPoint(POINT p) { return window_from_point(p); }
 /* the deepest visible, enabled descendant of w (or w) whose client area holds pt (screen coordinates) */
-tt_window *tt_user32::deepest_child(tt_window *w, POINT pt)
+static inline __attribute__((always_inline)) tt_window *deepest_child_or(tt_window *w, POINT pt, bool *disabled)
 {
     tt_window *cur = w;
     for (int depth = 0; depth < 64; depth++) {
@@ -1901,10 +1901,21 @@ tt_window *tt_user32::deepest_child(tt_window *w, POINT pt)
         POINT cp = { pt.x - ox, pt.y - oy };
         if (cp.x < 0 || cp.y < 0 || cp.x >= cur->client.right - cur->client.left || cp.y >= cur->client.bottom - cur->client.top) break;
         tt_window *next = topmost_child(cur->hwnd, [&](tt_window *c) { return c->visible && on_window(c, cp); });
-        if (!next || !next->enabled) break;
+        if (!next || !next->enabled) { *disabled = next != NULL; break; }
         cur = next;
     }
     return cur;
+}
+tt_window *tt_user32::deepest_child(tt_window *w, POINT pt) { bool disabled; return deepest_child_or(w, pt, &disabled); }
+/* Who gets the wheel: the window under the pointer, in w (NULL: none of ours is there). Bug: always the focus window, so that no list
+ * scrolled beside it. *under: hit_test_input finishes it. While the mouse is captured or over a disabled window: the focus window (not
+ * recorded, probe-wheel-routing.c) */
+tt_window *tt_user32::wheel_target(tt_window *w, POINT pt, tt_window *focus, bool *under)
+{
+    bool disabled = false;
+    tt_window *t = w && w->enabled && !tt_window_get(capture_hwnd) ? deepest_child_or(w, pt, &disabled) : NULL;
+    *under = t && !disabled;
+    return *under ? t : focus;
 }
 /* the window under a surface point of top that takes dropped files: the deepest window there, or
  * the nearest ancestor with WS_EX_ACCEPTFILES (DragAcceptFiles) */
@@ -2094,10 +2105,11 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     pthread_mutex_lock(&input_state_lock);
     cursor_pos_store(pt.x, pt.y); vcur_x = pt.x; vcur_y = pt.y;
     pthread_mutex_unlock(&input_state_lock);
-    if (wheel) {   /* to the focus under E, else the window under the pointer */
-        tt_window *t = tt_window_get(focus_hwnd);
-        if (!t || embed_root(t) != eh) t = deepest_child(e, pt);
-        queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)));
+    if (wheel) {
+        bool under;
+        tt_window *f = tt_window_get(focus_hwnd), *t = wheel_target(e, pt, embed_root(f) == eh ? f : NULL, &under);
+        if (!t) t = deepest_child(e, pt);
+        queue_input(t->thread, t->hwnd, msg, wp, (LPARAM)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)), under);
         return;
     }
     tt_window *t = tt_window_get(capture_hwnd);
@@ -2239,11 +2251,12 @@ static __thread struct { UINT msg; HWND hwnd; DWORD time; POINT pt; WPARAM x; } 
  * press becomes a double click for CS_DBLCLKS windows and non-client areas, sends WM_PARENTNOTIFY
  * and WM_MOUSEACTIVATE (MA_* decides about activation and whether the click is eaten), and every
  * message is preceded by WM_SETCURSOR(hwnd, MAKELONG(hit, message)). HTNOWHERE and HTERROR only get
- * WM_SETCURSOR. False: the input is dropped. */
-bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig, bool *queued)
+ * WM_SETCURSOR. False: the input is dropped.
+ * wheel: it only passes the windows that answer HTTRANSPARENT (a group box over a list) and stays the same message, with its
+ * screen coordinates, wherever it is on the window. */
+template <bool wheel> static bool hit_test_mouse(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig, bool *queued)
 {
     UINT msg = m->message;
-    if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL) return true;
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return false;
     auto mouse_hook_eats_src = [&](MSG *mm, LRESULT htr) -> bool {
@@ -2251,7 +2264,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
         return mouse_hook_eats(mm, htr, remove, extra, orig, queued);
     };
     bool press = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
-    if (tt_window *c = tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
+    if (tt_window *c = wheel ? NULL : tt_window_get(__atomic_load_n(&capture_hwnd, __ATOMIC_ACQUIRE))) {   /* captured since it was queued */
         if (remove) track_motion();
         retarget(m, c);
         if (press) {
@@ -2272,7 +2285,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     /* Re-resolve target window against current visibility/Z-order when retrieved (Windows: hiding or
      * showing a window before PeekMessage redirects or drops queued hardware mouse input). Never bounce
      * a still-visible window's mouse input back to a different thread's covering HTTRANSPARENT window. */
-    if (!embed_root(w)) {
+    if (!wheel && !embed_root(w)) {
         bool w_gone = !w->visible || w->minimized || !shown_on_screen(w) || tt_window_is_click_through(w);
         HWND cur_at = window_from_point_geom(m->pt);
         if (!cur_at) return false;
@@ -2294,13 +2307,13 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     LPARAM spt = (LPARAM)(((m->pt.y & 0xFFFF) << 16) | (m->pt.x & 0xFFFF));
     LRESULT ht = 0;
     for (int depth = 0;; depth++) {
-        if (depth >= 64) return false;
+        if (depth >= 64) { if (wheel) break; return false; }
         ht = send_message(w->hwnd, WM_NCHITTEST, 0, spt);
         if (ht == -1 /* HTTRANSPARENT */) {
             if (tt_is_child(w)) {
                 /* Check lower visible siblings under the same parent before falling back to parent (win.c:10785). */
                 LONG pox = 0, poy = 0;
-                bool have_po = false;
+                bool have_po = false, sib_disabled = false;
                 tt_window *p = tt_window_get(w->parent);
                 if (p) { client_origin(p, &pox, &poy); have_po = true; }
                 else if (w->parent) {
@@ -2314,6 +2327,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
                     tt_window *sib = topmost_child(w->parent, [&](tt_window *c) {
                         return c != w && c->visible && z_above(w, c) && on_window(c, pcp);
                     });
+                    sib_disabled = sib && !sib->enabled;
                     if (sib && sib->enabled) {
                         tt_window *tgt = deepest_child(sib, m->pt);
                         if (tgt->thread && w->thread && tgt->thread != w->thread) {
@@ -2326,7 +2340,12 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
                         continue;
                     }
                 }
-                if (!p) return false;
+                if (wheel && sib_disabled) break;
+                if (!p) { if (wheel) break; return false; }
+                if (wheel && p->thread != w->thread) {   /* bug: this thread retrieved it for the parent, and DispatchMessage dropped it */
+                    queue_input(p->thread, p->hwnd, msg, m->wParam, spt, true, 0, input_src);
+                    return false;
+                }
                 w = p;
                 continue;
             }
@@ -2336,6 +2355,7 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
                 if (tt_window_is_click_through(c)) return false;
                 return c->thread && w->thread && same_input_queue((DWORD)w->thread->tid, (DWORD)c->thread->tid);
             });
+            if (wheel && (!next || !next->enabled)) break;
             if (!next) return false;
             tt_window *tgt = deepest_child(next, m->pt);
             if (tgt->thread && tgt->thread != w->thread) {
@@ -2348,6 +2368,20 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
             continue;
         }
         break;
+    }
+    if (wheel) {
+        if (ht == -1) {   /* nobody under the pointer takes it: the focus window, in an embedded child of another process the one below that */
+            tt_window *f = tt_window_get(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
+            HWND er = embed_root(w);
+            if (f && (!er || embed_root(f) == er)) w = f;
+            if (w->thread != tt_ensure_thread()) {
+                queue_input(w->thread, w->hwnd, msg, m->wParam, spt, false, 0, input_src);
+                return false;
+            }
+            ht = 1;
+        }
+        m->hwnd = w->hwnd; m->lParam = spt;
+        return !(hooked(WH_MOUSE_) && mouse_hook_eats_src(m, ht));
     }
     if (ht == -2 /* HTERROR */ || ht == 0 /* HTNOWHERE */) {
         m->hwnd = w->hwnd;
@@ -2420,6 +2454,13 @@ bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM e
     /* the raw message, even for non-client input */
     send_message(w->hwnd, WM_SETCURSOR, (WPARAM)w->hwnd, (LPARAM)(((DWORD)msg << 16) | (WORD)ht));
     return !eat;
+}
+bool tt_user32::hit_test_input(MSG *m, bool remove, uint16_t input_src, LPARAM extra, const MSG *orig, bool *queued)
+{
+    UINT msg = m->message;
+    if (msg < WM_MOUSEMOVE || msg > 0x020D || msg == WM_MOUSEWHEEL)
+        return (msg != WM_MOUSEWHEEL && msg != WM_MOUSEHWHEEL) || hit_test_mouse<true>(m, remove, input_src, extra, orig, queued);
+    return hit_test_mouse<false>(m, remove, input_src, extra, orig, queued);
 }
 static WINAPI HWND tt_ChildWindowFromPoint(HWND h, POINT p) { return child_from_point(h, p, 0, false); }
 static WINAPI HWND tt_ChildWindowFromPointEx(HWND h, POINT p, UINT f) { return child_from_point(h, p, f, false); }

@@ -2177,7 +2177,8 @@ static WINAPI TT_NOSP HWND tt_GetCapture(void)
  * rate are the compositor's. Nothing is asked for the active window.
  * Returns 0x8000 when the caption was "on" before the call, else 0 (Windows 11, never 1). flash_state: 0 no flashing,
  * FLASH_OFF or FLASH_ON, with FLASH_HALF after an odd number of calls and FLASH_OVER when the count is used up (the next call
- * only ends it and returns 0). FLASHW_CAPTION starts as if the caption was on. Not sent: a WM_NCACTIVATE per call. */
+ * only ends it and returns 0). FLASHW_CAPTION starts as if the caption was on. WM_NCACTIVATE (recorded, run 3, flash.*): the new
+ * state with FLASHW_CAPTION, the real one when the flashing ends. No timer: FLASHW_TIMER only counts the call. */
 enum : uint8_t { FLASH_OFF = 1, FLASH_ON = 2, FLASH_OVER = 4, FLASH_HALF = 8 };
 struct FLASHWINFO_ { UINT cbSize; HWND hwnd; DWORD dwFlags; UINT uCount; DWORD dwTimeout; };
 static BOOL flash(HWND h, DWORD flags, UINT count)
@@ -2189,12 +2190,14 @@ static BOOL flash(HWND h, DWORD flags, UINT count)
     if (flags && top && !active && top->visible && top->wl) tt_wl_request_attention(top->wl);
     uint8_t st = w->flash_state;
     bool prev = st ? st & FLASH_ON : active || (flags & 1 /* FLASHW_CAPTION */);
-    if (!flags && !count) { w->flash_state = 0; return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
-    if (st & FLASH_OVER) { w->flash_state = 0; return 0; }
+    auto over = [&] { w->flash_state = 0; send_notify(h, WM_NCACTIVATE, active, 0); };
+    if (!flags && !count) { over(); return prev ? 0x8000 : 0; }   /* FLASHW_STOP */
+    if (st & FLASH_OVER) { over(); return 0; }
     w->flash_state = (uint8_t)(prev ? FLASH_OFF : FLASH_ON);
     if (!(st & FLASH_HALF)) w->flash_state |= FLASH_HALF;
-    else if (flags & 8 /* FLASHW_TIMERNOFG's own bit */) w->flash_state = 0;
+    else if (flags & 8 /* FLASHW_TIMERNOFG's own bit */) { over(); return prev ? 0x8000 : 0; }
     else if (count == 1) w->flash_state |= FLASH_OVER;
+    if (flags & 1) send_notify(h, WM_NCACTIVATE, !prev, 0);
     return prev ? 0x8000 : 0;
 }
 static WINAPI BOOL tt_FlashWindow(HWND h, BOOL invert) { return flash(h, invert ? 3 /* FLASHW_ALL */ : 0, 1); }
@@ -2323,6 +2326,7 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
 void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_ | RDW_NOCHILDREN_); }
 static void update_now_batched(tt_window *w, UINT f)
 {
+    tt::UnwindUndo on_unwind(nullptr, [](void *) { tt_gdi_defer(false); });   /* a jump out of WM_PAINT: nothing the thread drew later appeared */
     tt_gdi_defer(true);
     update_now(w, f);
     tt_gdi_defer(false);
