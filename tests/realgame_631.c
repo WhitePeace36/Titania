@@ -62,9 +62,10 @@ static void test_cpuset_ex(void)
     st = pQsiEx(175, &proc_null, 3, buf, sizeof(buf), &got);
     CHECK(st == (NTSTATUS_)0xC000000D);
 
-    /* Unreadable query pointer with qlen == sizeof(HANDLE) -> STATUS_ACCESS_VIOLATION (0xC0000005) */
+    /* no query with qlen == sizeof(HANDLE): STATUS_INVALID_PARAMETER as without a length (own-tests realgame_631:67, x64 and
+     * x86; q1440.lock.class_175.Ex.query_null.length_8) */
     st = pQsiEx(175, NULL, sizeof(HANDLE), buf, sizeof(buf), &got);
-    CHECK(st == (NTSTATUS_)0xC0000005);
+    CHECK(st == (NTSTATUS_)0xC000000D);
 }
 
 /* ---- 2. CoD Cold War: TaskDialogIndirect multi-button dialog ---- */
@@ -149,9 +150,37 @@ static HRESULT CALLBACK td_callback(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, L
     return S_OK;
 }
 
+/* the common controls 6.0 a game's manifest asks for: only they have task dialogs */
+static HMODULE load_comctl32_v6(void)
+{
+    static const char man[] =
+        "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"><dependency><dependentAssembly>"
+        "<assemblyIdentity type=\"win32\" name=\"Microsoft.Windows.Common-Controls\" version=\"6.0.0.0\" processorArchitecture=\"*\" "
+        "publicKeyToken=\"6595b64144ccf1df\" language=\"*\"/></dependentAssembly></dependency></assembly>";
+    char path[MAX_PATH + 40];
+    DWORD n = GetTempPathA(MAX_PATH, path), wr = 0;
+    snprintf(path + n, sizeof path - n, "rg631_%lu.manifest", (unsigned long)GetCurrentProcessId());
+    HANDLE f = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, man, sizeof man - 1, &wr, NULL));
+    CloseHandle(f);
+    ACTCTXA ac = { sizeof ac };
+    ac.lpSource = path;
+    HANDLE ctx = CreateActCtxA(&ac);
+    ULONG_PTR ck = 0;
+    HMODULE cc = NULL;
+    CHECK(ctx != INVALID_HANDLE_VALUE && ActivateActCtx(ctx, &ck));
+    if (ck) { cc = LoadLibraryA("comctl32.dll"); DeactivateActCtx(0, ck); }
+    if (ctx != INVALID_HANDLE_VALUE) ReleaseActCtx(ctx);
+    DeleteFileA(path);
+    return cc;
+}
+
 static void test_task_dialog(void)
 {
-    HMODULE cc = LoadLibraryA("comctl32.dll");
+    /* a program without that manifest gets version 5.82, which has none (own-tests realgame_631:159, x64 and x86) */
+    HMODULE old = LoadLibraryA("comctl32.dll");
+    CHECK(old != NULL && !GetProcAddress(old, "TaskDialogIndirect") && GetLastError() == ERROR_PROC_NOT_FOUND);
+    HMODULE cc = load_comctl32_v6();
     CHECK(cc != NULL);
     if (!cc) return;
     typedef HRESULT (WINAPI *tdi_t)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
