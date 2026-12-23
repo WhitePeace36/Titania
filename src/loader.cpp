@@ -2613,6 +2613,19 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     while (plan.by_fn_size < 2 * n) plan.by_fn_size *= 2;
     return true;
 }
+/* A base DLL's plan from builtin_module (sizes and CheckSum) for lazy_dir_build, by the index in lazy_dirs: a program's start
+ * needs both. Only until the program runs: it sees the same memory as without them. */
+static builtin_eat_plan lazy_dir_plans[LAZY_DIR_MAX];
+static bool lazy_dir_plans_on = true;
+void tt_lazy_dir_plans_end(void)   /* the main thread, its program loaded and nothing of it run yet */
+{
+    lazy_dir_plans_on = false;
+    for (int i = 0; i < lazy_dir_count; i++) {
+        builtin_eat_plan &p = lazy_dir_plans[i];
+        if (p.mem) munmap(p.mem, p.scratch);
+        p.mem = nullptr;
+    }
+}
 /* `titania --check-exports`: GetProcAddress finds nothing at all in this builtin */
 bool tt_builtin_exports_nothing(const char *lname)
 {
@@ -2638,7 +2651,7 @@ static size_t image_procs_visit(const char *lname, F &&f)
 static size_t image_proc_count(const char *lname) { return image_procs_visit(lname, [](size_t, void *) {}); }
 /* Measure compact page-aligned section spans for a non-base builtin DLL. Returns false if it has no
  * exportable code symbols (stays header-only, 4 KiB).
- * keep: gets the collected exports, for lazy_dir_fill, which unmaps them. */
+ * keep: gets the collected exports, for lazy_dir_fill; the caller unmaps them. */
 static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *thunk_span,
                              uint32_t *pdata_span, uint32_t *table_span, uint32_t *reloc_span, builtin_eat_plan *keep)
 {
@@ -2733,7 +2746,8 @@ static inline uint32_t rdata_export_end(const builtin_layout &L)
 }
 /* Fill .rdata export directory (at L.dir_rva), .text export thunks (at L.thunk_rva), x64 .pdata (at L.pdata_rva),
  * i386 .reloc (at L.reloc_rva), and .data function table (at L.table_rva). Any output buffer may be null (for
- * size measurement / disk checksum folding). Async-signal-safe (mmap only). */
+ * size measurement / disk checksum folding). kept: the exports collected before (the caller's).
+ * Async-signal-safe (mmap only). */
 static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_stubs, uint8_t *dir, uint8_t *thunks,
                           uint8_t *pdata, uint32_t *pdata_used, uint8_t *table, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, bool sentinel_table = false,
@@ -3376,7 +3390,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (disk_sum) *disk_sum = ok ? sum : 0;
     }
     if (funcs_arr) munmap(funcs_arr, funcs_map_sz);
-    munmap(plan.mem, plan.scratch);
+    if (!kept) munmap(plan.mem, plan.scratch);
     return ok;
 }
 /* The NT headers of a builtin's header page (in memory or the file's buffer): always at the offset builtin_headers
@@ -3445,6 +3459,7 @@ static void user32_unforward(lazy_dir &d, uint8_t *dir, bool relay)
 static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     const builtin_layout &L = d.layout;
+    builtin_eat_plan &kept = lazy_dir_plans[&d - lazy_dirs];
     size_t span = L.dir_end - L.dir_rva, tspan = L.thunk_end - L.thunk_rva;
     uint8_t *dir = scratch_map(span), *thunks = scratch_map(tspan), *table = scratch_map(L.table_span);
     uint8_t *pdata = L.pdata_span != 0 ? scratch_map(L.pdata_span) : NULL;
@@ -3471,11 +3486,13 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
 #endif
                             reloc,
 #ifndef __x86_64__
-                            &reloc_bytes
+                            &reloc_bytes,
 #else
-                            nullptr
+                            nullptr,
 #endif
-                            );
+                            false, nullptr, kept.mem ? &kept : nullptr);
+    if (kept.mem) munmap(kept.mem, kept.scratch);
+    kept.mem = nullptr;
 #ifndef __x86_64__
     if (ok && !strcmp(d.lname, "user32")) user32_unforward(d, dir, relay);
 #endif
@@ -4382,6 +4399,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
             pdata_bytes = 0;
             reloc_bytes = 0;
         }
+        if (kept.mem) munmap(kept.mem, kept.scratch);
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) patch_pdata_header(b, pdata_bytes);
@@ -5012,7 +5030,8 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->builtin_group = builtin_group(mod_stem);
     bool dir_slot = lazy_dir_count < (int)LAZY_DIR_MAX && strlen(lname_noext) < sizeof(lazy_dir::lname);
     std::vector<uint8_t> rsrc;
-    builtin_layout L = layout_with_rsrc(lname_noext, dir_slot, rsrc);
+    builtin_eat_plan kept = {};   /* only with L.dir */
+    builtin_layout L = layout_with_rsrc(lname_noext, dir_slot, rsrc, &kept);
     bool dir = L.dir;
     m->size = L.size;
     const uint64_t preferred_base = TT_64 ? 0x180000000ull : 0x10000000ull;
@@ -5266,10 +5285,14 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         /* Measure exact .pdata (x64) / .reloc (i386) size and fold the on-disk bytes of the lazy sections into
          * disk_sum so page 0 carries exact DataDirectory sizes and exact Windows PE CheckSum matching disk. */
         uint32_t pdata_bytes = 0, reloc_bytes = 0, lazy_sum = 0;
+        const bool keep = lazy_dir_plans_on && is_base_dll(d.lname);
+        if (keep) collect_builtin_exports(d.lname, kept);
         if (!lazy_dir_fill(d.lname, L, L.stubs, nullptr, nullptr, nullptr, &pdata_bytes, nullptr, false,
-                           (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum)) {
+                           (uint32_t)preferred_base, nullptr, &reloc_bytes, /*sentinel_table=*/true, &lazy_sum, kept.mem ? &kept : nullptr)) {
             pdata_bytes = 0; reloc_bytes = 0; lazy_sum = 0;
         }
+        if (keep) lazy_dir_plans[lazy_dir_count] = kept;
+        else if (kept.mem) munmap(kept.mem, kept.scratch);
 #ifdef __x86_64__
         (void)reloc_bytes;
         if (L.pdata_rva) {

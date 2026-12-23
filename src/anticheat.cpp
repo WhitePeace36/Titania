@@ -520,6 +520,8 @@ void tt_anticheat_image_ready(bool mapped)   /* the main thread, the image loade
         tt_builtin_file_back_base_dlls();
     }
 #endif
+    extern void tt_lazy_dir_plans_end(void);   /* loader.cpp */
+    tt_lazy_dir_plans_end();
     if (!eos_game()) return;
 #ifdef __x86_64__
     if (mapped) game_main_teb = tt_teb();
