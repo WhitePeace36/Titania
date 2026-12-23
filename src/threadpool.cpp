@@ -563,7 +563,7 @@ void start_workers(tp_pool *p, int n)
             p->workers -= left;
             pthread_mutex_unlock(&p->lock);
             pool_unref(p, left);
-            injector_kick();   /* it tries again while jobs wait (bug: they waited for the next submit) */
+            injector_kick();   /* it tries again while jobs wait. (If its thread cannot be made either, only a periodic timer or the next submit does: POOL-5) */
             break;
         }
     }

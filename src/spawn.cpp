@@ -1536,7 +1536,7 @@ static void monitor_start(void)
     pthread_mutex_lock(&monitor_lock);
     static bool started;
     if (monitor_epoll < 0) monitor_epoll = epoll_create1(EPOLL_CLOEXEC);
-    if (!started) {   /* (else at the next child, for this one, too; bug: no process handle signalled any more) */
+    if (!started && monitor_epoll >= 0) {   /* (else at the next child, for this one, too; bug: no process handle signalled any more) */
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         pthread_attr_setstacksize(&a, 128 << 10);
         started = !pthread_create(&th, &a, monitor_main, NULL);
