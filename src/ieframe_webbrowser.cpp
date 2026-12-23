@@ -23,6 +23,7 @@
 #include "util/com_alloc.h"
 #include "util/file_url.h"
 #include "util/guest_probe.h"
+#include "util/disp_table.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
 #include <algorithm>
@@ -838,6 +839,8 @@ struct IInternetExplorerManager_ie : tt::IUnknown {
 
 } /* namespace tt_ieframe_com */
 
+template <> inline constexpr bool tt::disp_variant<tt_ieframe_com::VAR_ie> = true;
+
 namespace {
 
 using namespace tt_ieframe_com;
@@ -1258,6 +1261,36 @@ public:
 };
 
 /* ---- Window-handle -> WebBrowserImpl* dispatch map ---- */
+
+/* names, numbers and argument names of IWebBrowser2 (exdisp.h, exdispid.h); without ClientToWindow: two changed integers */
+static constexpr tt::DispMember kWebBrowser[] = {
+    TT_DISP_METHOD(IWebBrowser2_ie, GoBack, "", 100), TT_DISP_METHOD(IWebBrowser2_ie, GoForward, "", 101),
+    TT_DISP_METHOD(IWebBrowser2_ie, GoHome, "", 102), TT_DISP_METHOD(IWebBrowser2_ie, GoSearch, "", 103),
+    tt::disp_method_out<&IWebBrowser2_ie::Navigate>("Navigate URL Flags? TargetFrameName? PostData? Headers?", 104),
+    TT_DISP_METHOD(IWebBrowser2_ie, Refresh, "", -550), tt::disp_method_out<&IWebBrowser2_ie::Refresh2>("Refresh2 Level?", 105),
+    TT_DISP_METHOD(IWebBrowser2_ie, Stop, "", 106), TT_DISP_GET(IWebBrowser2_ie, Application, 200),
+    TT_DISP_GET(IWebBrowser2_ie, Parent, 201), TT_DISP_GET(IWebBrowser2_ie, Container, 202), TT_DISP_GET(IWebBrowser2_ie, Document, 203),
+    TT_DISP_GET(IWebBrowser2_ie, TopLevelContainer, 204), TT_DISP_GET(IWebBrowser2_ie, Type, 205), TT_DISP_PROP(IWebBrowser2_ie, Left, 206),
+    TT_DISP_PROP(IWebBrowser2_ie, Top, 207), TT_DISP_PROP(IWebBrowser2_ie, Width, 208), TT_DISP_PROP(IWebBrowser2_ie, Height, 209),
+    TT_DISP_GET(IWebBrowser2_ie, LocationName, 210), TT_DISP_GET(IWebBrowser2_ie, LocationURL, 211), TT_DISP_GET(IWebBrowser2_ie, Busy, 212),
+    TT_DISP_METHOD(IWebBrowser2_ie, Quit, "", 300),
+    TT_DISP_METHOD(IWebBrowser2_ie, PutProperty, " Property vtValue", 302),
+    TT_DISP_METHOD(IWebBrowser2_ie, GetProperty, " Property", 303), TT_DISP_GET(IWebBrowser2_ie, Name, 0),
+    TT_DISP_GET(IWebBrowser2_ie, HWND, -515), TT_DISP_GET(IWebBrowser2_ie, FullName, 400),
+    TT_DISP_GET(IWebBrowser2_ie, Path, 401), TT_DISP_PROP(IWebBrowser2_ie, Visible, 402),
+    TT_DISP_PROP(IWebBrowser2_ie, StatusBar, 403), TT_DISP_PROP(IWebBrowser2_ie, StatusText, 404),
+    TT_DISP_PROP(IWebBrowser2_ie, ToolBar, 405), TT_DISP_PROP(IWebBrowser2_ie, MenuBar, 406),
+    TT_DISP_PROP(IWebBrowser2_ie, FullScreen, 407),
+    tt::disp_method_out<&IWebBrowser2_ie::Navigate2>("Navigate2 URL Flags? TargetFrameName? PostData? Headers?", 500),
+    TT_DISP_METHOD(IWebBrowser2_ie, QueryStatusWB, " cmdID", 501),
+    tt::disp_method_out<&IWebBrowser2_ie::ExecWB>("ExecWB cmdID cmdexecopt pvaIn? pvaOut?", 502),
+    tt::disp_method_out<&IWebBrowser2_ie::ShowBrowserBar>("ShowBrowserBar pvaClsid pvarShow? pvarSize?", 503),
+    TT_DISP_GET(IWebBrowser2_ie, ReadyState, -525), TT_DISP_PROP(IWebBrowser2_ie, Offline, 550),
+    TT_DISP_PROP(IWebBrowser2_ie, Silent, 551), TT_DISP_PROP(IWebBrowser2_ie, RegisterAsBrowser, 552),
+    TT_DISP_PROP(IWebBrowser2_ie, RegisterAsDropTarget, 553), TT_DISP_PROP(IWebBrowser2_ie, TheaterMode, 554),
+    TT_DISP_PROP(IWebBrowser2_ie, AddressBar, 555), TT_DISP_PROP(IWebBrowser2_ie, Resizable, 556),
+};
+static constexpr tt::DispTable kWebBrowserTable = { kWebBrowser, std::size(kWebBrowser) };
 
 class WebBrowserImpl;
 pthread_mutex_t g_wb_hwnd_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -4271,8 +4304,13 @@ public:
     /* ---- IDispatch ---- */
     HRESULT WINAPI GetTypeInfoCount(UINT *pct) override { if (!pct || !tt_mem_writable(pct, sizeof(*pct))) return E_POINTER; *pct = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(*pp))) *pp = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **, UINT, DWORD, LONG *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Invoke(LONG, const GUID &, DWORD, WORD, DISPPARAMS_ie *, VAR_ie *, void *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT n, DWORD, LONG *ids) override { return tt::disp_get_ids(kWebBrowserTable, names, n, ids); }
+    HRESULT WINAPI Invoke(LONG id, const GUID &, DWORD lcid, WORD flags, DISPPARAMS_ie *dp, VAR_ie *res, void *ei, UINT *ae) override
+    {
+        SelfPin pin(this);
+        return tt::disp_invoke(kWebBrowserTable, static_cast<IWebBrowser2_ie *>(this), id, lcid, flags, reinterpret_cast<DISPPARAMS *>(dp),
+                               reinterpret_cast<VARIANT *>(res), static_cast<EXCEPINFO *>(ei), ae);
+    }
 
     /* ---- IWebBrowser ---- */
     HRESULT WINAPI GoBack() override
