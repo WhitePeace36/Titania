@@ -865,6 +865,35 @@ static void case_locale(void)
     IDWriteTextLayout_Release(l);
 }
 
+/* q1440.locale.<CreateTextFormat, SetLocaleName, IDWriteFactory6.CreateTextFormat>.<name>: parts of 1 to 8 letters or digits with one
+ * - or _ between them, the first of letters; as many as wanted */
+static void case_names(void)
+{
+    static const WCHAR *const good[] = { L"en", L"en-us", L"EN-US", L"en_us", L"zh-hant-tw", L"de-DE-x-private", L"abcdefgh-abcdefgh", L"abcdefgh-abcdefgh-abcdefgh-abcd", L"abcdefgh-abcdefgh-abcdefgh-abcdefgh",
+        L"en-1", L"zh-Hans-CN", L"zh-hans-cn-pinyin", L"i-klingon", L"de-DE_phoneb", L"a-b-c-d-e-f-g-h", L"en-1234567", L"en-12345678", L"abcd", L"abcde", L"en-us-us-us", NULL /* parts of 8 */, NULL, NULL, NULL, NULL };
+    static const int parts[] = { 6, 9, 10, 11, 20 };
+    static const WCHAR *const bad[] = { L"en--us", L"-en", L"en-", L"1", L"a1", L"1a", L"12", L"e.n", L"en/us", L"en.us", L"_en", L"en_", L"en@x", L"en-abcdefghi", L"abcdefghi-en", L"en-us-", L"en-us ", L"en-123456789", L"en us", L"\x00e9\x00e9" };
+    enum { GOOD = sizeof good / sizeof *good, BAD = sizeof bad / sizeof *bad };
+    IDWriteFactory6 *f6 = NULL; IDWriteTextLayout *l = layout(L"abc", 100); WCHAR name[200], back[200];
+    CHECK(!IDWriteFactory3_QueryInterface(g_f, &IID_IDWriteFactory6, (void **)&f6), "factory");
+    for (int i = 0; i < GOOD + BAD; i++) for (int f = 0; f < 3; f++) {
+        IDWriteTextFormat *t = NULL; IDWriteTextFormat3 *t3 = NULL; HRESULT want = i < GOOD ? S_OK : E_INVALIDARG, hr;
+        const WCHAR *s = i < GOOD ? good[i] : bad[i - GOOD];
+        if (!s) { *name = 0; for (int k = 0; k < parts[i - (GOOD - 5)]; k++) lstrcatW(name, k ? L"-abcdefgh" : L"abcdefgh"); s = name; }
+        if (f == 1) {
+            CHECK(!IDWriteTextLayout_SetLocaleName(l, L"en-us", g_all), "en-us");
+            hr = IDWriteTextLayout_SetLocaleName(l, s, g_all);
+            CHECK(!IDWriteTextLayout_GetLocaleName(l, 0, back, 200, NULL) && !lstrcmpiW(back, i < GOOD ? s : L"en-us"), "SetLocaleName \"%ls\": \"%ls\"", s, back);
+        } else {
+            hr = f ? IDWriteFactory6_CreateTextFormat(f6, L"Arial", NULL, NULL, 0, 16, s, &t3) : IDWriteFactory_CreateTextFormat(g_f0, L"Arial", NULL, 400, 0, 5, 16, s, &t);
+            if (t3) t = (IDWriteTextFormat *)t3;
+            CHECK(!t == !!want && (!t || (!IDWriteTextFormat_GetLocaleName(t, back, 200) && !lstrcmpiW(back, s))), "%d \"%ls\"", f, s);
+            if (t) IDWriteTextFormat_Release(t);
+        }
+        CHECK(hr == want, "%d \"%ls\": %#lx", f, s, hr);
+    }
+    IDWriteTextLayout_Release(l); IDWriteFactory6_Release(f6);
+}
 
 /* ---- the cluster map: changed by the font face, and by another thread */
 static UINT16 g_map[4];
@@ -1082,7 +1111,7 @@ static void case_key(void)
 }
 
 static const struct { const char *name; void (*run)(void); } g_cases[] = {
-    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "asks", case_asks }, { "last", case_last }, { "find", case_find }, { "draw", case_draw }, { "empty", case_empty },
+    { "origins", case_origins }, { "analysis", case_analysis }, { "overhang", case_overhang }, { "sign", case_sign }, { "release", case_release }, { "rows", case_rows }, { "addref", case_addref }, { "gone", case_gone }, { "asks", case_asks }, { "last", case_last }, { "find", case_find }, { "names", case_names }, { "draw", case_draw }, { "empty", case_empty },
     { "fallback", case_fallback }, { "format", case_format }, { "length", case_length }, { "locale", case_locale }, { "justified", case_justified }, { "spacing", case_spacing },
     { "woff", case_woff }, { "indices", case_indices }, { "match", case_match }, { "builder", case_builder }, { "file", case_file }, { "path", case_path }, { "key", case_key },
     { "leave", case_leave },   /* the last: a call left half way leaves font faces behind, "file" wants none */

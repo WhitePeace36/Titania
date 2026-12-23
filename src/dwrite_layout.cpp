@@ -51,21 +51,21 @@ ws W(const WCHAR *s)
     r.resize(std::char_traits<char16_t>::length(r.c_str()));   /* the program may have changed it between the count and the copy */
     return r;
 }
-ws lower_locale(const WCHAR *s)
-{
-    ws r = W(s);
-    for (char16_t &c : r) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return r;
-}
-/* the same for a name of the program, each character read once; false: 31 characters or more, which Windows 11 refuses in
- * SetLocaleName and CreateTextFormat (q1440.names.*; 2 to 30 are not recorded) */
+/* a locale name of the program in lower case, each character read once. false: Windows 11 refuses it (q1440.locale.*): parts of 1
+ * to 8 letters or digits with one - or _ between them, the first of letters; as many as wanted, or none */
 bool read_locale(const WCHAR *s, ws &out)
 {
+    size_t part = 0;
+    bool first = true;
     for (WCHAR c; tt_read_once(c, s), c; s++) {
-        if (out.size() == 30) return false;
-        out.push_back(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
+        WCHAR low = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+        if (c == '-' || c == '_') {
+            if (!part) return false;
+            part = 0; first = false;
+        } else if (!((low >= 'a' && low <= 'z') || (!first && c >= '0' && c <= '9')) || ++part > 8) return false;
+        out.push_back(low);
     }
-    return true;
+    return part || out.empty();
 }
 HRESULT copy_out(const ws &s, WCHAR *buf, UINT32 size)
 {
@@ -2228,11 +2228,13 @@ HRESULT dwrite_create_text_format3(const WCHAR *family, IDWriteFontCollection *c
         return E_INVALIDARG;
     std::vector<DWRITE_FONT_AXIS_VALUE_> copy;
     if (num_axis) copy.assign(axis_values, axis_values + num_axis);
+    ws loc;
+    if (!read_locale(locale, loc)) return E_INVALIDARG;
     int weight = 400, stretch = 5, style = 0;
     if (num_axis) dwrite_axes_to_wss(copy.data(), num_axis, &weight, &stretch, &style);
     auto *f = new (std::nothrow) TextFormat();
     if (!f) return E_OUTOFMEMORY;
-    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = lower_locale(locale);
+    f->fd.coll = ref(c); f->fd.family = W(family); f->fd.locale = std::move(loc);
     f->fd.weight = weight; f->fd.style = style; f->fd.stretch = stretch; f->fd.size = size; f->fd.tab = size * 4;
     f->fd.axes = std::move(copy);
     publish(f);
