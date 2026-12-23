@@ -8,16 +8,21 @@
  * FFmpeg.
  *
  * Threading & lock discipline:
- *   - All asynchronous operations and all IMFPMediaPlayerCallback::OnMediaPlayerEvent calls run
- *     in strict FIFO order on the player's dedicated Windows worker thread.
+ *   - All asynchronous operations run in strict FIFO order on the player's dedicated Windows worker thread.
+ *   - OnMediaPlayerEvent, in the same order: with MFP_OPTION_FREE_THREADED_CALLBACK on that thread; without it a thread
+ *     in an STA that created the player gets the calls through its message loop (documented for MFPlay: a hidden window),
+ *     and none when it runs no loop or has ended. In the MTA the worker calls (nobody has to run a message loop there).
  *   - The player's non-recursive mutex (lock_) is NEVER held across OnMediaPlayerEvent,
  *     IMFSourceResolver, IMFMediaSession, IMFMediaSource, IMFVideoDisplayControl, or any COM
  *     IUnknown::Release() call.
  *   - Reentrant Shutdown() or state queries from inside OnMediaPlayerEvent never deadlock:
  *     Shutdown() detects worker_tid_ == GetCurrentThreadId() and lets the worker unwind cleanly.
+ *     On another thread it answers sent messages while it waits: a callback may be sending one to that thread.
  */
 #include "mf_attr.h"
+#include "com_server.h"
 #include "util/endian.h"
+#include "util/sent_messages.h"
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -73,6 +78,9 @@ enum : DWORD {
     MFP_EVENT_TYPE_PLAYBACK_ENDED_ = 11,
     MFP_EVENT_TYPE_ACQUIRE_USER_CREDENTIAL_ = 12,
 };
+
+constexpr UINT WM_MFP_EVENT = 0x0400 + 1;   /* our hidden window's: wParam is the MediaPlayer */
+bool tt_post_native(HWND h, UINT msg, WPARAM wp, LPARAM lp);   /* user32_events.cpp */
 
 constexpr HRESULT MF_E_REVERSE_UNSUPPORTED_ = (HRESULT)0xC00D36D2;
 constexpr HRESULT MF_E_END_OF_STREAM_mfp = (HRESULT)0xC00D3E84;
@@ -907,12 +915,22 @@ struct Cmd {
     bool auto_play = false;
 };
 
+/* an event on its way to the creating thread */
+struct QueuedEvent {
+    union { MFP_EVENT_HEADER_ header; MFP_RATE_SET_EVENT_ rate; MFP_MEDIAITEM_CREATED_EVENT_ created; } ev;
+    IMFPMediaItem_ *item;   /* referenced */
+};
+
 struct EffectEntry {
     tt::IUnknown *effect = nullptr;
     BOOL optional = FALSE;
 };
 
 class MediaPlayer;
+/* the players that are not shut down: a posted message can be older than the end of its player */
+pthread_mutex_t live_players_lock = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<MediaPlayer *> live_players;
+HWND thread_event_window();
 class PlayerPropertyStore final : public IPropertyStore_mfp {
 public:
     MediaPlayer *player_;
@@ -937,6 +955,8 @@ public:
     DWORD options_ = 0;
     HWND hwnd_ = nullptr;
     ComRef<IMFPMediaPlayerCallback_> callback_;
+    HWND event_wnd_ = nullptr;   /* the creating thread's: callbacks go through its message loop */
+    std::deque<QueuedEvent> events_;   /* one posted message each */
     PlayerPropertyStore prop_store_{ this };
     ComRef<IPropertyStore_mfp> props_;
     bool mf_started_ = false;
@@ -975,9 +995,13 @@ public:
         : options_(opts), hwnd_(hwnd), mf_started_(mf_started)
     {
         ComRef<IMFPMediaPlayerCallback_>::retain(cb, callback_);
+        if (cb && !(opts & MFP_OPTION_FREE_THREADED_CALLBACK_) && tt_com_apartment() > 0) event_wnd_ = thread_event_window();
+        tt::ScopedLock l(live_players_lock);
+        live_players.insert(this);
     }
     ~MediaPlayer()
     {
+        { tt::ScopedLock l(lock_); }   /* the worker is out of its unlock */
         for (auto &c : cmds_) release_cmd(c);
         cmds_.clear();
         for (auto &e : effects_) if (e.effect) e.effect->Release();
@@ -1052,8 +1076,32 @@ public:
         return ok;
     }
 
-    /* Fire callback unlocked; pin app_refs_ (C1), callback, and optional MediaItem across the call. */
-    void fire_event(MFP_EVENT_HEADER_ *hdr, IMFPMediaItem_ *pin_item = nullptr)
+    /* the callback itself or a message to the creating thread */
+    template <class E> void fire_event(E &ev, IMFPMediaItem_ *item = nullptr)
+    {
+        static_assert(sizeof(E) <= sizeof(QueuedEvent::ev));
+        QueuedEvent q = {};
+        memcpy(&q.ev, &ev, sizeof ev);
+        q.item = item;
+        if (item) item->AddRef();
+        bool sent = false;
+        {
+            tt::ScopedLock l(lock_);
+            q.ev.header.pMediaPlayer = this;
+            q.ev.header.eState = state_;
+            q.ev.header.pPropertyStore = nullptr;
+            if (event_wnd_ && !shutdown_ && callback_) {
+                events_.push_back(q);
+                sent = tt_post_native(event_wnd_, WM_MFP_EVENT, (WPARAM)this, 0);
+                if (!sent) events_.pop_back();   /* that thread has ended (or its queue is full): the event is lost */
+            }
+        }
+        if (sent) return;
+        if (!event_wnd_) call_back(q);
+        if (item) item->Release();
+    }
+    /* Unlocked; pins app_refs_ (C1) and the callback across the call. */
+    void call_back(QueuedEvent &q)
     {
         ComRef<IMFPMediaPlayerCallback_> cb;
         {
@@ -1061,15 +1109,29 @@ public:
             if (shutdown_ || !callback_) return;
             if (!try_add_app_ref()) return;
             cb = callback_;
-            hdr->pMediaPlayer = this;
-            hdr->eState = state_;
-            hdr->pPropertyStore = nullptr;
         }
-        if (pin_item) pin_item->AddRef();
-        cb.get()->OnMediaPlayerEvent(hdr);
-        if (pin_item) pin_item->Release();
+        cb.get()->OnMediaPlayerEvent(&q.ev.header);
         cb.reset();
         Release();   /* matches try_add_app_ref() */
+    }
+    /* WM_MFP_EVENT on the creating thread */
+    static void deliver(MediaPlayer *p)
+    {
+        {
+            tt::ScopedLock l(live_players_lock);
+            if (!live_players.count(p)) return;
+            p->ref();   /* it leaves live_players before its last reference goes */
+        }
+        QueuedEvent q = {};
+        bool have;
+        {
+            tt::ScopedLock l(p->lock_);
+            have = !p->events_.empty();
+            if (have) { q = p->events_.front(); p->events_.pop_front(); }
+        }
+        if (have) p->call_back(q);
+        if (q.item) q.item->Release();
+        p->unref();
     }
 
     static void worker_main(void *p) { ((MediaPlayer *)p)->worker(); }
@@ -1097,21 +1159,19 @@ public:
         }
         pthread_mutex_unlock(&lock_);
         teardown_session(true);
-        /* Drain remaining commands and release callback_ on Shutdown to break COM cycles (M1). */
         std::deque<Cmd> drop_cmds;
-        ComRef<IMFPMediaPlayerCallback_> drop_cb;
         {
             tt::ScopedLock l(lock_);
             drop_cmds.swap(cmds_);
-            drop_cb.swap(callback_);
         }
         for (auto &c : drop_cmds) release_cmd(c);
-        drop_cb.reset();
         pthread_mutex_lock(&lock_);
+        /* the reference first: Shutdown waits for worker_done_, and after it the program's last Release has to be the end */
+        bool last = !__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
         worker_done_ = true;
         pthread_cond_broadcast(&cond_);
         pthread_mutex_unlock(&lock_);
-        unref();
+        if (last) delete this;
     }
 
     /* ---- Source resolution (unlocked) ---- */
@@ -1470,7 +1530,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_SET_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
 
         if (hr >= 0 && auto_play) {
             do_play();
@@ -1499,7 +1559,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_MEDIAITEM_CLEARED_;
         ev.header.hrEvent = S_OK;
         ev.pMediaItem = old_item;
-        fire_event(&ev.header, old_item);
+        fire_event(ev, old_item);
         if (old_item) old_item->Release();
     }
 
@@ -1531,7 +1591,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_PLAY_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         item->Release();
     }
 
@@ -1567,7 +1627,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_PAUSE_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         item->Release();
     }
 
@@ -1605,7 +1665,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_STOP_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         item->Release();
     }
 
@@ -1636,7 +1696,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_POSITION_SET_;
         ev.header.hrEvent = hr;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         item->Release();
     }
 
@@ -1658,7 +1718,7 @@ public:
         ev.header.hrEvent = S_OK;
         ev.pMediaItem = item;
         ev.flRate = r;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         if (item) item->Release();
     }
 
@@ -1683,7 +1743,7 @@ public:
         ev.header.eEventType = MFP_EVENT_TYPE_FRAME_STEP_;
         ev.header.hrEvent = S_OK;
         ev.pMediaItem = item;
-        fire_event(&ev.header, item);
+        fire_event(ev, item);
         item->Release();
     }
 
@@ -1697,7 +1757,7 @@ public:
             MFP_ERROR_EVENT_ err = {};
             err.header.eEventType = MFP_EVENT_TYPE_ERROR_;
             err.header.hrEvent = status;
-            fire_event(&err.header, nullptr);
+            fire_event(err);
             return;
         }
         switch (type) {
@@ -1767,7 +1827,7 @@ public:
             end_ev.header.eEventType = MFP_EVENT_TYPE_PLAYBACK_ENDED_;
             end_ev.header.hrEvent = S_OK;
             end_ev.pMediaItem = item;
-            fire_event(&end_ev.header, item);
+            fire_event(end_ev, item);
             if (item) item->Release();
             break;
         }
@@ -1789,7 +1849,7 @@ public:
             ev.header.hrEvent = hr;
             ev.pMediaItem = item;
             ev.dwUserData = c.user_data;
-            fire_event(&ev.header, item);
+            fire_event(ev, item);
             if (item) item->Release();
             break;
         }
@@ -2432,36 +2492,63 @@ public:
     {
         DWORD cur_tid = ((DWORD (WINAPI *)(void))tt_builtin_lookup("kernel32", "GetCurrentThreadId"))();
         std::deque<Cmd> drop_cmds;
+        std::deque<QueuedEvent> drop_events;
         ComRef<IMFPMediaPlayerCallback_> drop_cb;
         bool need_direct_teardown = false;
+        {
+            tt::ScopedLock l(live_players_lock);
+            live_players.erase(this);
+        }
         {
             tt::ScopedLock l(lock_);
             if (!shutdown_) {
                 shutdown_ = true;
                 state_ = MFP_MEDIAPLAYER_STATE_SHUTDOWN_;
+                drop_events.swap(events_);
+                drop_cb.swap(callback_);   /* released on this thread; a call that runs holds its own reference */
                 if (worker_started_) {
                     Cmd c; c.kind = C_SHUTDOWN;
                     cmds_.push_back(std::move(c));
                     pthread_cond_broadcast(&cond_);
                 } else {
                     drop_cmds.swap(cmds_);
-                    drop_cb.swap(callback_);
                     need_direct_teardown = true;
                 }
             }
             if (worker_started_ && !worker_done_ && worker_tid_ != cur_tid) {
-                while (!worker_done_) {
-                    if (worker_tid_ == cur_tid) break;
-                    pthread_cond_wait(&cond_, &lock_);
-                }
+                while (!worker_done_) tt::cond_wait_answering(&cond_, &lock_, tt::INFINITE_MS);
             }
         }
         if (need_direct_teardown) teardown_session(true);
         for (auto &c : drop_cmds) release_cmd(c);
+        for (auto &q : drop_events) if (q.item) q.item->Release();
         drop_cb.reset();
         return S_OK;
     }
 };
+
+/* ---- the hidden window through which a thread gets its players' events; it goes with the thread ---- */
+LRESULT WINAPI event_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_MFP_EVENT) { MediaPlayer::deliver((MediaPlayer *)wp); return 0; }
+    static void *slot;
+    auto def = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_cached_builtin(&slot, "user32", "DefWindowProcW");
+    return def(h, msg, wp, lp);
+}
+TT_IMAGE_PROCS("mfplay", wndproc_mfplay, (void *)event_wndproc)
+HWND thread_event_window()
+{
+    static __thread HWND wnd;
+    if (wnd && mfapi<BOOL (WINAPI *)(HWND)>("user32", "IsWindow")(wnd)) return wnd;
+    static const WCHAR cls[] = { 'T', 'T', 'M', 'F', 'P', 'l', 'a', 'y', 0 };
+    struct { UINT style; void *proc; int ce, we; HINSTANCE inst; HANDLE icon, cursor, brush; const WCHAR *menu, *name; } wc = {};
+    wc.proc = (void *)event_wndproc;
+    wc.name = cls;
+    mfapi<WORD (WINAPI *)(const void *)>("user32", "RegisterClassW")(&wc);   /* fails harmlessly once the class exists */
+    wnd = mfapi<HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HANDLE, HINSTANCE, void *)>("user32", "CreateWindowExW")(
+        0, cls, cls, 0, 0, 0, 0, 0, (HWND)(LONG_PTR)-3 /* HWND_MESSAGE */, nullptr, nullptr, nullptr);
+    return wnd;
+}
 
 /* ---- PlayerPropertyStore ---- */
 HRESULT WINAPI PlayerPropertyStore::QueryInterface(const GUID &iid, void **out) { return player_->QueryInterface(iid, out); }
