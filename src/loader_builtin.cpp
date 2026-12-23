@@ -1239,12 +1239,13 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
      * Skip for the "msvcrt" group: CRT siblings (crtdll, msvcrtd, msvcr70, msvcr71, msvcrt40, msvcrt20, ucrtbase)
      * inherit only from "msvcrt" (loop 2 above) and must never leak private exports across siblings. */
     if (group && strcmp(group, "msvcrt") && !ord && !per_dll && !ntdll_block_k32)
-        for (tt_export_table *t = export_tables; t; t = t->next) {
-            const char *tg = builtin_group(t->dll, false);
-            if (!tg || strcmp(tg, group)) continue;
-            for (size_t i = 0; i < t->count; i++)
-                if (!strcmp(t->exports[i].name, func)) return t->exports[i].fn;
-        }
+        for (tt_export_table *t = export_tables; t; t = t->next)
+            for (size_t i = 0; i < t->count; i++) {
+                if (strcmp(t->exports[i].name, func)) continue;
+                const char *tg = builtin_group(t->dll, false);   /* only for a match: costs more than most tables' names */
+                if (tg && !strcmp(tg, group)) return t->exports[i].fn;
+                break;
+            }
     return NULL;
 }
 
@@ -1278,6 +1279,28 @@ int tt_check_exports(void)
                     printf("shadowed ordinal %s!%s (%s): ordinal export shadows named export\n", dll, name.c_str(), mapped);
                     dups++;
                 }
+            }
+        }
+    }
+    /* A name several tables export: a DLL gets its own function, else its group host's, else the one of the first table
+     * of the group, else (a DLL of another group) none. msvcrt's group and ntdll have rules of their own. */
+    size_t other = 0;
+    for (auto &[name, v] : by_name) {
+        if (v.size() < 2 || name[0] == '#' || hidden_export(name.c_str()) || is_per_dll_export(name.c_str())) continue;
+        if (std::all_of(v.begin(), v.end(), [&](const auto &e) { return e.second == v[0].second; })) continue;
+        const char *foreign = builtins[other++ % std::size(builtins)].name;
+        for (const auto &b : builtins) {
+            if (!strcmp(b.group, "msvcrt") || !strcmp(b.name, "ntdll")) continue;
+            int best = 0;
+            void *want = nullptr;
+            for (auto &[dll, fn] : v) {
+                const char *g = builtin_group(dll, false);
+                int rank = !strcmp(dll, b.name) ? 3 : !g || strcmp(g, b.group) ? 0 : !strcmp(dll, b.group) ? 2 : 1;
+                if (rank > best) { best = rank; want = fn; }
+            }
+            if ((best || b.name == foreign) && builtin_lookup_scan(b.name, name.c_str()) != want) {
+                printf("wrong lookup %s!%s\n", b.name, name.c_str());
+                dups++;
             }
         }
     }

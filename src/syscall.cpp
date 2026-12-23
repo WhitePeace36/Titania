@@ -592,6 +592,7 @@ constexpr size_t names_len()
     for (unsigned i = 0; i < NSYS; i++) { size_t l = 0; while (sc_list[i].name[l]) l++; n += 2 * (l + 1); }
     return n;
 }
+namespace tt_loader { bool ntdll_has_zw_alias(const char *nt_name); }   /* loader_builtin.cpp */
 static void unnamed_register(void)
 {
     static char names[names_len()];
@@ -600,6 +601,9 @@ static void unnamed_register(void)
     size_t n = 0, at = 0;
     for (unsigned i = 0; i < NSYS; i++)
         for (char pre : { 'N', 'Z' }) {
+            /* found by table_init; its Zw name falls back to it. Without this check every Zw name without an own entry
+             * searched all export tables first: 30 ms of each process start */
+            if (tt_nt_syscall_fn[i] && (pre == 'N' || tt_loader::ntdll_has_zw_alias(sc_list[i].name))) continue;
             char *nm = names + at;
             size_t l = strlen(sc_list[i].name);
             memcpy(nm, sc_list[i].name, l + 1);

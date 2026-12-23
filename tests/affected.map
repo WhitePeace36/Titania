@@ -8885,3 +8885,6 @@ src/gdi.cpp                    ^test_opt_gdiplus_font_text_1440\b
 src/gdi_dc.cpp                 ^test_opt_gdiplus_font_text_1440\b
 src/gdi_internal.h             ^test_opt_gdiplus_font_text_1440\b
 tests/test_opt_gdiplus_font_text_1440.c ^test_opt_gdiplus_font_text_1440\b
+src/loader_builtin.cpp         ^test_opt_startup_exports_1440\b
+src/syscall.cpp                ^test_opt_startup_exports_1440\b
+tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b
