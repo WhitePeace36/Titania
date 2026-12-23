@@ -265,13 +265,22 @@ static unsigned long reads(void)   /* read calls of this process so far */
 static void test_monitor(void)
 {
     char id[128], root[MAX_PATH], path[MAX_PATH]; WCHAR w[MAX_PATH]; BYTE e[256];
+    GetEnvironmentVariableA("TITANIA_DRM_ROOT", root, MAX_PATH);
+    sprintf(path, "Z:%s\\card0-HEADLESS-1\\vrr_capable", root);
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w, MAX_PATH);
+    CHECK(put(w, "1\n", 2), "vrr_capable");
     CHECK(monitor(id) && strstr(id, "TTA1234"), "the monitor: %s", id);
     unsigned long a = reads();
     for (int i = 0; i < 1000; i++) monitor(id);
     unsigned long b = reads();
     CHECK(a && b - a < 1000, "1000 queries: %lu reads", b - a);
+    /* a second later the EDID is read again (two reads), not the variable refresh rate (two more): on a real card that costs a frame */
+    Sleep(1100);
+    a = reads(); b = reads();
+    monitor(id);
+    unsigned long d = reads();
+    CHECK(d - b - (b - a) == 2, "a query after a second: %lu reads", d - b - (b - a));
     /* the display changes its EDID and stays the same output */
-    GetEnvironmentVariableA("TITANIA_DRM_ROOT", root, MAX_PATH);
     sprintf(path, "Z:%s\\card0-HEADLESS-1\\edid", root);
     MultiByteToWideChar(CP_UTF8, 0, path, -1, w, MAX_PATH);
     CHECK(slurp(w, (char *)e, sizeof e) == 128, "the EDID");

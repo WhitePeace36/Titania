@@ -338,7 +338,9 @@ static bool drm_connector_vrr(const std::string &conn)
     return capable;
 }
 
-static void read_monitor(int i, tt_display_mon *m)
+/* last: what was read before, null after a change of the monitors. The variable refresh rate is asked again only with another
+ * EDID: closing /dev/dri/cardN can take 13 to 17 ms, a lost frame */
+static void read_monitor(int i, tt_display_mon *m, const tt_display_mon *last)
 {
     memset(m, 0, sizeof *m);
     tt_monitor *wm = tt_wl_monitor(i);
@@ -347,7 +349,8 @@ static void read_monitor(int i, tt_display_mon *m)
     if (!conn.empty()) {
         m->edid_len = (int)read_file(std::string(drm_root()) + "/" + conn + "/edid", m->edid, sizeof m->edid);
         parse_edid(m);
-        m->vrr_capable = drm_connector_vrr(conn);
+        bool same = last && !strcmp(last->connector, m->connector) && !memcmp(last->edid, m->edid, sizeof m->edid);
+        m->vrr_capable = same ? last->vrr_capable : drm_connector_vrr(conn);
         const char *type = strchr(conn.c_str(), '-') + 1;
         std::string t = type;
         size_t dash = t.rfind('-');
@@ -359,19 +362,20 @@ static void read_monitor(int i, tt_display_mon *m)
     m->hash = tt_display_sysfs_hash(mkey.c_str());
 }
 
-/* A monitor is read from sysfs again when the monitors change, and once a second: a display that switches its variable
- * refresh rate or its EDID in its own menu stays the same Wayland output. */
+/* A monitor is read from sysfs again when the monitors change, and once a second: a display that switches to
+ * another EDID in its own menu stays the same Wayland output. */
 extern "C" WINAPI uint64_t tt_qpc_fast_100ns(void);
 void tt_display_monitor(int i, tt_display_mon *m)
 {
     struct known { std::atomic<uint64_t> at; std::atomic<uint32_t> topo; tt_display_mon mon; };
     static std::atomic<known *> list[16];
-    if (i < 0 || i >= 16) { read_monitor(i, m); return; }
+    if (i < 0 || i >= 16) { read_monitor(i, m, nullptr); return; }
     const uint32_t topo = tt_user_monitor_topology();   /* before the monitor is looked at: a change meanwhile makes this outdated */
     const uint64_t now = tt_qpc_fast_100ns();
     known *k = list[i].load(std::memory_order_acquire);
-    if (k && k->topo.load(std::memory_order_acquire) == topo && now - k->at.load(std::memory_order_relaxed) < 10000000) { *m = k->mon; return; }
-    read_monitor(i, m);
+    const bool same = k && k->topo.load(std::memory_order_acquire) == topo;
+    if (same && now - k->at.load(std::memory_order_relaxed) < 10000000) { *m = k->mon; return; }
+    read_monitor(i, m, same ? &k->mon : nullptr);
     if (!k || memcmp(&k->mon, m, sizeof *m)) {   /* the old one stays (someone may be copying it): 1 KB per change of a monitor */
         k = new known();
         memcpy(&k->mon, m, sizeof *m);
