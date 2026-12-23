@@ -2777,7 +2777,8 @@ static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. 
 }
 /* What Windows keeps of the debug registers of a SetThreadContext: no address above the program's, no reserved Dr7 bits (10..15
  * incl. GD=0x2000). User-mode breakpoints only arm via local enable bits (0x55); global-only Dr7 is cleared. x64, recorded on
- * 26100: Dr6 is not taken over, and with nothing armed all of them are 0. (x86, the WOW64 context: the addresses stay.) */
+ * 26100: Dr6 is not taken over, and with nothing armed all of them are 0 once the thread has run (before that: inferred, only that
+ * they do not stay is recorded). (x86, the WOW64 context: the addresses stay.) */
 static void dr_sanitize(uint64_t dr[4], uint32_t *dr6, uint32_t *dr7)
 {
     const uint64_t max_user = (uint64_t)(uintptr_t)tt_max_app_address();
@@ -2797,7 +2798,7 @@ void tt_dr_sanitize(CONTEXT *c)
 }
 #endif
 /* Bit 10 of the CPU's Dr7 is always set. Windows' x64 GetThreadContext shows it once the thread has run with the value; before that
- * it says what was set (recorded). It is kept in tt_thread::dr7. */
+ * it says what was set (recorded for another process' 32-bit thread, for the own thread inferred). It is kept in tt_thread::dr7. */
 static constexpr uint32_t DR7_RAN = 0x400;
 void tt_dr_ran(tt_thread *t)   /* t goes on */
 {

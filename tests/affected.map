@@ -9855,6 +9855,11 @@ tests/test_socket_security_1440.c            ^test_socket_security_1440\b
 src/iphlpapi.cpp                             ^nsi_dns\b
 src/debugapi.cpp                             ^test_ww_answers_1440 dr\b
 src/process_suspend.cpp                      ^test_ww_answers_1440 dr\b
+src/seh.cpp                                  ^test_ww_answers_1440 dr\b
+src/seh32.cpp                                ^test_ww_answers_1440 dr\b
+src/spawn.cpp                                ^test_ww_answers_1440 dr\b
+src/process_thread.cpp                       ^test_ww_answers_1440 dr\b
+src/kernel32_ext.cpp                         ^test_ww_answers_1440 dr\b
 src/ntdll_sysinfo.cpp                        ^test_ww_answers_1440 modules\b
 src/ntdll.cpp                                ^test_ww_answers_1440\b
 src/version.cpp                              ^test_ww_answers_1440 version\b

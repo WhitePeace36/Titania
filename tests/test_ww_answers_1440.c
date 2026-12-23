@@ -50,7 +50,7 @@ static void test_dr(void)
 {
     const ULONG_PTR a = (ULONG_PTR)&var[0], b = (ULONG_PTR)&var[1];
     const DWORD armed = 1 | 4 | 0x00DD0000;     /* writes of 4 bytes to a and b */
-    const DWORD ran = X64 ? 0x400 : 0;          /* bit 10 (own-tests test_wave_ap_wow64_dbg_1439.c:585, debugapi.c:1309 fails on x64 only) */
+    const DWORD ran = X64 ? 0x400 : 0;          /* bit 10 (own-tests test_wave_ap_wow64_dbg_1439.c:585, debugapi.c:1309 fails on x64 only; for the own thread inferred) */
     const HANDLE me = GetCurrentThread();
     NTF(LONG, NtContinue, CONTEXT *, BOOLEAN);
     NTF(LONG, NtGetContextThread, HANDLE, CONTEXT *);
@@ -97,7 +97,7 @@ static void test_dr(void)
     HANDLE ready = CreateEventW(NULL, FALSE, FALSE, NULL);
     go_on = CreateEventW(NULL, TRUE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, waiter, ready, CREATE_SUSPENDED, NULL);
-    /* a thread that never ran (own-tests wave_1312_track1_pass2_audit.c:231 to :266) */
+    /* a thread that never ran (own-tests wave_1312_track1_pass2_audit.c:231 to :266; x64, Dr0 and Dr1 0 with nothing armed: inferred) */
     cur = "never ran, nothing armed";
     set_dr(t, (ULONG_PTR)-0x1000, 0x12345000, 0xFFFFFFFF, 0xFC00);
     c = get_dr(t);

@@ -282,6 +282,13 @@ count_skip() { skip=$((skip+1)); skipped="$skipped        $1
 skip() { picked "$1" || return 0; count_skip "$1: $2"; printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 # a test that could not run although this computer has what it needs: a failure (call it where the test is selected)
 cannot_run() { fail=$((fail+1)); printf '  FAIL  %s: %s\n' "$1" "$2"; }
+# after the last flush: what still waits in a queue would never run (bug: run lines below it were dropped, silently)
+par_unflushed() {
+    [ "$TT_JOBS" -gt 1 ] || return 0
+    for _qf in "$PAR_DIR"/q/[0-9]* "$PAR_DIR"/s/[0-9]*; do
+        [ -f "$_qf" ] && cannot_run "$(tr '\0' '\n' <"$_qf" | sed -n 2p)" "queued after the last par_flush: it never ran"
+    done
+}
 # TITANIA_CI=1 (.github/workflows/tests.yml): ci_skip NAME skips a test tests/ci_skip.list names (what a CI runner
 # cannot do: hardware, Microsoft's redistributables unless TITANIA_CI_REDISTS=1), with its reason
 ci_skip() {
@@ -4135,9 +4142,6 @@ run "callback_exceptions_1440 rows_thread2 (the second half of them)" "CALLBACK_
 run "callback_exceptions_1440 more1 (the first third of: nested callbacks, longjmp, exceptions during an unwind, stack overflow, fibers, state kept across a callback, jumps nobody reports and closing handles after them, exceptions near the end of the stack and out of an API)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more1
 run "callback_exceptions_1440 more2 (the second third of them)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more2
 run "callback_exceptions_1440 more3 (the last third of them)" "CALLBACK_EXCEPTIONS_1440 OK" env TITANIA_TEST_HOOKS=1 WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania callback_exceptions_1440.exe more3
-par_flush
-par_flush_serial
-[ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
 run "test_ww_answers_1440 dr (debug registers as GetThreadContext and NtGetContextThread show them: all 0 with nothing armed, bit 10 of Dr7 once the thread has run; exceptions, a thread and a process that never ran)" "WW ANSWERS dr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe dr
 run "test_ww_answers_1440 modules (classes 11 and 77: Flags and LoadCount of every module as recorded, DefaultBase and TimeDateStamp 0 with SeDebugPrivilege too)" "WW ANSWERS modules OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe modules
 run "test_ww_answers_1440 harderr (NtRaiseHardError 50000018h: odd and long Length, bad buffers, the time in the 4th parameter, status codes, SEM_FAILCRITICALERRORS; what the box shows)" "WW ANSWERS harderr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania test_ww_answers_1440.exe harderr
@@ -4152,6 +4156,10 @@ run "test_ww_answers_1440 log (TITANIA_DEBUG=2 says the debug registers that are
     [ "$(count "GetProcAddress\(ntdll.dll, NtRaiseHardError\) -> 0x")" = 1 ] && [ "$(count "file closed: .*ww_answers_log.tmp size 5000 position 123$")" = 1 ] &&
     [ "$(count "s0=\"text\" \(Length 9, MaximumLength 2\)")" = 1 ] || exit 1
     out=$(env -u TITANIA_DEBUG ../titania test_ww_answers_1440.exe log 2>&1) && [ "$(count "$all")" = 0 ] && echo "WW LOG CHECKED"'
+par_flush
+par_flush_serial
+[ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
+par_unflushed
 [ -n "$skipped" ] && printf '== skipped, not passed:\n%s' "$skipped"
 echo "== $pass passed, $fail failed, $skip skipped"
 # a filter that matches nothing is a mistake, not a pass
