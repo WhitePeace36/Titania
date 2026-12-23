@@ -1604,11 +1604,15 @@ static WINAPI __attribute__((noinline)) HRESULT sa_variant_copy_held(SAFEARRAY *
     *to = copy;
     return S_OK;
 }
-/* an interface cell gets u: the old object's Release while the cell still has it, then the store (Win11 26100, sweep191) */
+/* an interface cell gets u: the old object's Release while the cell still has it, then the store (Win11 26100, sweep191). What that
+ * Release has put into the cell goes, too */
 static void sa_replace(IUnknown **cell, IUnknown *u)
 {
-    if (*cell) variant_unk_release_ms(*cell);
+    IUnknown *old = *cell;
+    if (old) variant_unk_release_ms(old);
+    IUnknown *put = *cell;
     *cell = u;
+    if (put && put != old) variant_unk_release_ms(put);
 }
 /* SafeArrayGetElement of an array with 65535 locks takes one of them away (Win11 26100) */
 static HRESULT sa_get_full(SAFEARRAY *psa) { tt_SafeArrayUnlock(psa); return E_UNEXPECTED_; }
@@ -1739,7 +1743,7 @@ static HRESULT sa_copy_cells(const SaCells &src, const SaCells &dst, bool fresh)
             if (hr < 0) return hr;
         }
     } else if (src.feat & FADF_VARIANT) {
-        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; if (swap) sa_clear_variant(d); tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
+        for (ULONG64 i = 0; i < n; i++) { VARIANT *d = (VARIANT *)dst.pv + i; if (swap) sa_clear_variant(d); else tt_VariantInit(d); HRESULT hr = tt_VariantCopy(d, (VARIANT *)src.pv + i); if (hr < 0) return hr; }
     } else if (src.feat & FADF_BSTR) {
         for (ULONG64 i = 0; i < n; i++) {
             BSTR s = ((BSTR *)src.pv)[i];
