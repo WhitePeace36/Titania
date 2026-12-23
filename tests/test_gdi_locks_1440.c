@@ -172,6 +172,25 @@ static void part_own(void)
         if (right != rows[k].right || !same) { printf("FAIL GetDIBits %s shift %d: %d right, not %d, places %s\n", rows[k].top ? "top down" : "bottom up", rows[k].shift, right, rows[k].right, same ? "right" : "wrong"); fails++; }
         DeleteObject(bm); DeleteDC(dc);
     }
+    /* to where the lines already are: the picture stays (bug: it was cleared first) */
+    static const int from_to[4][2] = { { 32, 32 }, { 24, 24 }, { 8, 8 }, { 32, 24 } };
+    for (int k = 0; k < 16; k++) {
+        const int from = from_to[k / 4][0], to = from_to[k / 4][1], down = k & 1, first = k & 2 ? 4 : 0, lines = first ? 4 : 16, size = lines * 64 * to / 8;
+        struct { BITMAPINFOHEADER h; RGBQUAD c[256]; } b = { { sizeof(BITMAPINFOHEADER), 64, down ? -16 : 16, 1, (WORD)from, BI_RGB } };
+        BYTE *q = NULL;
+        for (int i = 0; i < 256; i++) b.c[i].rgbRed = b.c[i].rgbGreen = b.c[i].rgbBlue = (BYTE)i;
+        HDC dc = CreateCompatibleDC(NULL);
+        HBITMAP bm = CreateDIBSection(dc, (BITMAPINFO *)&b, DIB_RGB_COLORS, (void **)&q, NULL, 0);
+        CHECK(dc && bm);
+        for (int i = 0; i < 64 * 16 * from / 8; i++) q[i] = (BYTE)(i * 7 + i / 256 + 1);
+        b.h.biBitCount = (WORD)to;
+        CHECK(GetDIBits(dc, bm, first, lines, tmp, (BITMAPINFO *)&b, DIB_RGB_COLORS) == lines);
+        BYTE *at = q + (first ? down ? 8 : 4 : 0) * 64 * from / 8;   /* line 4 from the bottom; top down the lines 8 to 11 */
+        if (from == to) CHECK(!memcmp(at, tmp, size));
+        CHECK(GetDIBits(dc, bm, first, lines, at, (BITMAPINFO *)&b, DIB_RGB_COLORS) == lines);
+        if (memcmp(at, tmp, size)) { printf("FAIL GetDIBits in place, %d to %d bpp, %s, from line %d: the picture is lost\n", from, to, down ? "top down" : "bottom up", first); fails++; }
+        DeleteObject(bm); DeleteDC(dc);
+    }
 }
 
 /* A program moves the picture in its own section by giving the section's bits as the source: the result is that of a copy of them (recorded for 32 bpp:
