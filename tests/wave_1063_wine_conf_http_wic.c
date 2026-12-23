@@ -189,7 +189,11 @@ static void test_inherit(void)
     CHECK(sdw(req, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 30000));
     CHECK(qdw(con, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == ~0u);
     CHECK(sdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, 48880));
-    CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 48880);
+    /* recorded on 10.0.26100: sweep111 q1440.winhttp.4response_on_session and .6value0-3, receive timeout 0xdead */
+    CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == 0xdead);
+    static const DWORD set_got[][2] = { { 0, 0xdead }, { ~0u, ~0u }, { 90000, 90000 }, { 100000, 100000 } };
+    for (int i = 0; i < 4; i++)
+        CHECK(sdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT, set_got[i][0]) && qdw(ses, WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT) == set_got[i][1]);
     CHECK(qdw(ses, WINHTTP_OPTION_RECEIVE_TIMEOUT) == 0xdead);
     WinHttpCloseHandle(req);
     WinHttpCloseHandle(con);
