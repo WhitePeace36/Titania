@@ -180,13 +180,16 @@ done
 # 3f. tests/sandbox.sh: only the -w directory of the host is writable, the private ones are empty, no network, no buses, no
 # compositor, no core dumps, the exit code comes back, what is left behind ends (the sleep would hold this pipe
 # for 60 s). The same where a user may not mount (bwrap's own tmpfs) and without /run/user/<uid> (a container)
-b=/mnt; net=$(readlink /proc/self/ns/net)   # (an empty tmpfs over /mnt: the directory that stays writable)
+b=/mnt/build; net=$(readlink /proc/self/ns/net)
+tree() {   # COMMAND beside a source tree of its own (an empty tmpfs over /mnt); each path but build breaks one rule of -w
+    timeout -k 2 20 bwrap --dev-bind / / --tmpfs /mnt --ro-bind tests/sandbox.sh /mnt/tests/sandbox.sh --dir $b/sub --dir "/mnt/build y" --dir /mnt/src --symlink / /mnt/build-z "$@"
+}
 mkdir -p "$D/nomount"; printf '#!/bin/sh\nexit 1\n' >"$D/nomount/unshare"; chmod +x "$D/nomount/unshare"
 sandboxed() {   # sandboxed NAME COMMAND...: COMMAND is what runs sandbox.sh
     n=$1; shift
-    out=$(WAYLAND_DISPLAY=w WAYLAND_SOCKET=9 timeout -k 2 20 bwrap --dev-bind / / --tmpfs "$b" "$@" tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
+    out=$(export WAYLAND_DISPLAY=w WAYLAND_SOCKET=9; tree "$@" /mnt/tests/sandbox.sh -w "$b" sh -c 'touch tests/sandbox-was-here 2>/dev/null && echo "the host is writable"; ls -A $(ls -d /tmp /dev/shm "/run/user/$(id -u)" 2>/dev/null) | grep -v ":$" | grep .
         awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; [ "$(readlink /proc/self/ns/net)" != "$1" ] || echo "the network of the host"
-        # (the kernel puts the second kind into every new network)
+        # (the kernel puts its own tunnel devices into every new network)
         sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -vxE "tunl0|sit0|ip6tnl0|gre0|gretap0|erspan0|ip_vti0|ip6_vti0|ip6gre0"
         sleep 60 & echo "$TITANIA_PREFIX ${WAYLAND_DISPLAY-none} ${WAYLAND_SOCKET-none} $DBUS_SESSION_BUS_ADDRESS $DBUS_SYSTEM_BUS_ADDRESS core=$(prlimit --pid $$ --core -o SOFT --noheadings | tr -d " ")"; exit 7' sh "$net"); rc=$?
     ck "sandbox.sh$n: exit code 7" '[ $rc = 7 ]'
@@ -199,9 +202,18 @@ sandboxed " (no mount)" env "PATH=$D/nomount:$PATH" sh
 sandboxed " (no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user sh
 sandboxed " (no mount, no /run/user/<uid>)" bwrap --dev-bind / / --tmpfs /run/user --setenv PATH "$D/nomount:$PATH" sh
 ln -s "$HOME" "$D/home"
-for w in "" relative "/a b" /tmp/x / // "$HOME" /run /run/user /dev //tmp "$PWD" "${PWD%/*}" "$PWD/tests" "$PWD/src" "$PWD/build/../src" "$b/../.." /no-such-directory "$D/home" /proc/self/cwd; do
+for w in "" relative "/a b" /tmp/x / // "$HOME" /run /run/user /dev //tmp "$PWD" "${PWD%/*}" "$PWD/tests" "$PWD/src" "$PWD/build/../src" /mnt/../.. /no-such-directory "$D/home" /proc/self/cwd \
+         /etc /usr "$PWD/build/../.." "$(git rev-parse --path-format=absolute --git-common-dir)"; do
     timeout -k 2 5 sh tests/sandbox.sh -w ${w:+"$w"} 2>"$D/w-err"; rc=$?
     ck "sandbox.sh -w '$w': refused with its message" '[ $rc = 125 ] && grep -qF "sandbox.sh: -w '"'$w'"':" "$D/w-err"' || cat "$D/w-err"
+done
+for w in /mnt "/mnt/build y" /mnt/src /mnt/build/sub /mnt/build/../src /mnt/build-z mnt/build; do
+    tree --chdir / sh /mnt/tests/sandbox.sh -w "$w" true 2>"$D/w-err"; rc=$?
+    ck "sandbox.sh -w '$w' (there, but not allowed): refused with its message" '[ $rc = 125 ] && grep -qF "sandbox.sh: -w '"'$w'"':" "$D/w-err"' || cat "$D/w-err"
+done
+for c in "" --version; do
+    timeout -k 2 5 sh tests/sandbox.sh ${c:+"$c"} >/dev/null 2>"$D/w-err"; rc=$?
+    ck "sandbox.sh with '$c' for COMMAND: refused" '[ $rc = 125 ] && grep -qF "sandbox.sh: no COMMAND: '"'$c'"'" "$D/w-err"' || cat "$D/w-err"
 done
 cp "$D/nomount/unshare" "$D/nomount/bwrap"   # (without mounts of its own, which would hide this /tmp)
 PATH=$D/nomount:$PATH timeout -k 2 5 sh tests/sandbox.sh true; rc=$?
@@ -209,6 +221,31 @@ ck "sandbox.sh: a sandbox that cannot be made is 125, not the command's exit cod
 # 3g. A test that ends by a signal leaves no core dump (bug: 5 s for each of them, 25 s in one test)
 ck "run_tests.sh: tests start without core dumps" '[ "$(prlimit --core=unlimited: sh -c "$(grep "^prlimit --pid" tests/run_tests.sh)
     exec prlimit --core -o SOFT --noheadings" | tr -d " ")" = 1 ]'
+
+# 3h. run_tests.sh starts nothing for an argument (bug: `--help` started the suite) and nothing outside a sandbox: the real
+# script up to its list, which is one line here that says so
+S=$D/standin; mkdir -p "$S/tests" "$D/rt" "$D/rt-bus"
+{ sed '/^nlog=0$/,$d' tests/run_tests.sh; echo 'echo "THE LIST STARTS"'; } >"$S/tests/run_tests.sh"
+python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$D/rt-bus/bus"
+eval "home=~$(id -un)"
+starts() {   # starts WANT-RC WANT-TEXT NAME COMMAND...: the exit code, a line of the output; whether the list starts: only if WANT-TEXT says so
+    want=$1 text=$2 n=$3; shift 3; command rm -rf "$S/build"
+    out=$(env -u TT_RUN_LOCKED -u TITANIA_TEST_NO_SANDBOX -u TITANIA_TEST_QUIET -u TITANIA_TEST_BUILD "$@" 2>&1); rc=$?
+    ck "run_tests.sh $n: exit code $want" '[ $rc = "$want" ]' || printf '%s\n' "$out" | head -5
+    ck "run_tests.sh $n: says $text" 'printf "%s\n" "$out" | grep -qF -- "$text"' || printf '%s\n' "$out" | head -5
+    [ "$text" = "THE LIST STARTS" ] || ck "run_tests.sh $n: starts nothing, makes nothing" '[ ! -e "$S/build" ] && ! printf "%s\n" "$out" | grep -q "THE LIST STARTS"'
+}
+box="bwrap --ro-bind / / --dev /dev --proc /proc --bind $D $D --setenv XDG_RUNTIME_DIR $D/rt"   # what the runner asks for
+for a in --help -h; do starts 0 "TITANIA_TEST_ONLY=regex" "$a" $box sh "$S/tests/run_tests.sh" $a; done
+for a in --list sync ../../build32 ""; do starts 2 "TITANIA_TEST_ONLY=regex" "with '$a'" $box sh "$S/tests/run_tests.sh" "$a"; done
+starts 0 "THE LIST STARTS" "in a sandbox" $box sh "$S/tests/run_tests.sh"
+starts 0 "THE LIST STARTS" "in tests/sandbox.sh" sh tests/sandbox.sh sh -c 'mkdir -p /tmp/r/tests && printf "%s\n" "$1" >/tmp/r/tests/run_tests.sh && sh /tmp/r/tests/run_tests.sh' sh "$(cat "$S/tests/run_tests.sh")"
+starts 2 "tests/sandbox.sh -w" "where / is writable" bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib \
+    --symlink usr/lib64 /lib64 --dev /dev --proc /proc --bind "$D" "$D" --setenv XDG_RUNTIME_DIR "$D/rt" sh "$S/tests/run_tests.sh"
+starts 2 "tests/sandbox.sh -w" "where the home directory is writable" $box --tmpfs "$home" --setenv HOME /nonexistent sh "$S/tests/run_tests.sh"
+starts 2 "tests/sandbox.sh -w" "beside the user's session" $box --setenv XDG_RUNTIME_DIR "$D/rt-bus" sh "$S/tests/run_tests.sh"
+starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
+ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
 
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"

@@ -1,6 +1,6 @@
 #!/bin/sh
 # tests/sandbox.sh [-w DIR]... COMMAND...: a test in the sandbox AGENTS.md asks for (Z: maps the host's root). Read-only but for
-# each DIR (absolute, no spaces, of the sources only build*); /tmp, /dev/shm and /run/user/<uid> are private and empty; no
+# each DIR (build* of this source tree, absolute, no spaces); /tmp, /dev/shm and /run/user/<uid> are private and empty; no
 # network, compositor, sound server, session or system bus, no core dumps; what COMMAND leaves behind ends with it.
 # TITANIA_PREFIX is /tmp/pfx. Put `timeout -k 2 SECONDS` in front. Of a worktree only the build directory is writable, so that no test can delete sources:
 #   timeout -k 2 60 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^files ' sh tests/run_tests.sh
@@ -19,12 +19,11 @@ fi
 binds=; root=$(realpath -- "$(dirname "$0")/..")
 while [ "$1" = -w ]; do   # (the directory that DIR leads to counts, not its text)
     w=; case $2 in /*) w=$(realpath -e -- "$2" 2>/dev/null) ;; esac
-    case $w/ in "$root"/build*) ;; /|//|*[[:space:]]*|/tmp/*|/dev/*|/run/*|/proc/*|/sys/*|"$root"/*) w= ;; esac
-    for d in "$HOME" "$root"; do case $(realpath -- "$d")/ in "$w"/*) w= ;; esac; done
-    [ -d "$w" ] && [ ! -e "$w/.git" ] || {
-        echo "sandbox.sh: -w '$2': an absolute directory without spaces, of the sources only build*, not \$HOME or one above it, not in /tmp, /dev, /run, /proc or /sys" >&2; exit 125; }
+    case $w in *[[:space:]]*|"$root"/build*/*) w= ;; "$root"/build*) ;; *) w= ;; esac
+    [ -d "$w" ] || { echo "sandbox.sh: -w '$2': only a directory $root/build* (absolute, no spaces)" >&2; exit 125; }
     binds="$binds --bind $w $w"; shift 2
 done
+case $1 in ''|-*) echo "sandbox.sh: no COMMAND: '$1'" >&2; exit 125 ;; esac   # (bwrap would take --bind for its own)
 box() { $x prlimit --core=1: bwrap --ro-bind / / --dev /dev --proc /proc $dirs $binds --unshare-net --unshare-pid --die-with-parent --chdir "$PWD" \
     --unsetenv WAYLAND_DISPLAY --unsetenv WAYLAND_SOCKET --unsetenv DISPLAY --unsetenv TT_SANDBOX_DIRS --unsetenv TT_SANDBOX_IDS \
     --setenv DBUS_SESSION_BUS_ADDRESS unix:path=/nonexistent --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/nonexistent \
