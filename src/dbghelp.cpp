@@ -20,6 +20,7 @@
 #include "util/k32_alloc.h"
 #include "util/oleaut_decl.h"
 #include "nt_internal.h"
+#include "remote_thread.h"
 #include "module_lookup.h"
 #include "fingerprint.h"
 #include <pthread.h>
@@ -5750,6 +5751,7 @@ void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
         if (n < 63) break;
     }
     (void)p;
+    bool names = true;   /* (a process that gave no name is not asked for every other thread's) */
     for (const tt_rthread_ent &e : ids) {
         thread_dump t = {}; t.id = e.tid; t.teb = e.teb;
         HANDLE h = api<ot_t>("kernel32", "OpenThread")(0x1FFFFF /* THREAD_ALL_ACCESS */, FALSE, e.tid);
@@ -5759,6 +5761,12 @@ void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
         bool susp = api<sr_t>("kernel32", "SuspendThread")(h) != (DWORD)-1;
         bool got = susp && api<gtc_t>("kernel32", "GetThreadContext")(h, &c);
         if (susp) api<sr_t>("kernel32", "ResumeThread")(h);
+        if (tt::Ref o = tt::handle(h, TT_OBJ_THREAD); got && names && o && tt_thread_obj_remote(o.get())) {
+            std::string s;
+            names = !tt_rthread_value(o.get(), false, TT_RT_NAME, s);
+            t.name.resize(s.size() / 2);
+            memcpy(t.name.data(), s.data(), t.name.size() * 2);
+        }
         tt_handle_close(h);
         if (!got) continue;
         t.ctx = c;
@@ -5769,7 +5777,6 @@ void remote_threads(HANDLE p, DWORD pid, std::vector<thread_dump> &out)
 #else
         read_stack_remote(p, t, t.ctx.Esp, stack_base);
 #endif
-        /* shortcut: remote thread descriptions are omitted until hbroker HB_TTHREAD carries them */
         out.push_back(std::move(t));
     }
 }

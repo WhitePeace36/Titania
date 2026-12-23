@@ -23,6 +23,7 @@
 #include "nt_io.h"
 #include "console_session.h"
 #include "proclist.h"
+#include "remote_thread.h"
 #include "display.h"
 #include "fingerprint.h"
 #include "util/clock_sync.h"
@@ -2965,6 +2966,19 @@ DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size)
     if (size) memcpy((uint8_t *)sh + sh->imp_off, blob, size);
     __atomic_store_n(&sh->imp_size, size, __ATOMIC_RELEASE);
     return 0;
+}
+/* a value its process keeps for it (remote_thread.h), at once when that process is stopped as a whole or has ended */
+LONG tt_rthread_value(tt_object *t, bool set, uint32_t what, std::string &data)
+{
+    const LONG ending = (LONG)0xC000010A;   /* STATUS_PROCESS_IS_TERMINATING */
+    tt_object *p = t->u.thread.proc;
+    auto process_gone = [p] { return __atomic_load_n(&p->u.process.exited, __ATOMIC_ACQUIRE) || (p->u.process.pidfd >= 0 && pidfd_readable(p->u.process.pidfd, 0)); };
+    if (process_gone()) return ending;
+    if (tt_proc_stopped(p->u.process.pid)) return (LONG)0xC0000022;
+    /* (end_fd is the monitor's once it was seen readable: closed and -1) */
+    if (rthread_gone(t) || (t->u.thread.byid && pidfd_readable(t->u.thread.end_fd, 0))) what |= TT_RT_ENDED;
+    LONG st = tt_hbroker_thread_value(p->u.process.pid, tt_rthread_tid(t), set, what, data);
+    return st && process_gone() ? ending : st;
 }
 /* ---- any thread of another Titania process, by its id (OpenThread; a debugger's thread handles): every call goes to
  * that process's handle broker (HB_TTHREAD), which does it as the process's own call on its thread */

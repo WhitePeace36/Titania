@@ -401,6 +401,9 @@ Titania process without ptrace: the debuggee reports its own events.
   `perf_event_open` breakpoints (no root; `perf_event_paranoid` <= 2) that deliver SIGTRAP to the
   thread, with DR6 rebuilt from the event. A step that enters Titania's own code ends there
   (the next exception is reported at the program's next trap), except across a system call (see Direct system calls).
-- **Minidumps.** `MiniDumpWriteDump` of another process (same architecture) reads its threads
+- **Values of another process's thread** (`src/remote_thread.h`). A handle to such a thread has no `tt_thread` here
+  (`tt_thread_obj_remote`): a function that keeps its value there asks the thread's own process (`tt_rthread_value`,
+  `HB_TTHREAD` with the THREADINFOCLASS), or fails; it never reports success without the work. Names go both ways.
+- **Minidumps.** `MiniDumpWriteDump` of another process (same architecture) reads its threads and their names
   through the broker (`HB_TTHREAD`), its modules from `PEB->Ldr` and its stacks with
   `ReadProcessMemory`; `ClientPointers` exception pointers are read from the dumped process.

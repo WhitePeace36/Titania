@@ -23,6 +23,7 @@
 #include "util/ascii.h"
 #include "module_lookup.h"
 #include "proclist.h"
+#include "remote_thread.h"
 #include "nt_io.h"
 #include "thread_times.h"
 #include "nt_internal.h"
@@ -5381,7 +5382,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
-    if (remote && cls != 0 && cls != 1 && cls != 9 && !(TT_64 && cls == 29)) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
+    if (remote && cls != 0 && cls != 1 && cls != 9 && cls != 38 && !(TT_64 && cls == 29)) return ST_ACCESS_DENIED;   /* other classes: only threads of this process (open item) */
     switch (cls) {
     case 0: {   /* ThreadBasicInformation */
         struct TBI { LONG ExitStatus; void *TebBaseAddress; ULONG_PTR UniqueProcess, UniqueThread; ULONG_PTR AffinityMask; LONG Priority, BasePriority; };
@@ -5574,7 +5575,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         extern size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap);
         size_t avail = (b && len > sizeof(UNICODE_STRING)) ? (size_t)(len - sizeof(UNICODE_STRING)) / sizeof(WCHAR) : 0;
         WCHAR *dst_chars = avail ? (WCHAR *)(b + sizeof(UNICODE_STRING)) : nullptr;
-        size_t chars = tt_thread_copy_description(t, dst_chars, avail);
+        size_t chars;
+        if (remote) {
+            std::string s;
+            if (LONG st = tt_rthread_value(href.get(), false, TT_RT_NAME, s)) return (NTSTATUS_)st;
+            chars = s.size() / sizeof(WCHAR);
+            if (chars && chars <= avail) memcpy(dst_chars, s.data(), chars * sizeof(WCHAR));
+        } else chars = tt_thread_copy_description(t, dst_chars, avail);
         ULONG byte_len = (ULONG)(chars * sizeof(WCHAR));
         ULONG need = (ULONG)sizeof(UNICODE_STRING) + byte_len;
         if (ret) memcpy(ret, &need, sizeof need);
@@ -5812,7 +5819,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
                    : (cls == 3 || cls == 38) ? 0x0420u /* THREAD_SET_(LIMITED_)INFORMATION */
                    : 0x0020u /* THREAD_SET_INFORMATION */;
         if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
-        if (remote && !(TT_64 && cls == 29)) return ST_NOT_SUPPORTED;
+        if (remote && cls != 38 && !(TT_64 && cls == 29)) return ST_NOT_SUPPORTED;
     }
     if (cls == 29) {
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
@@ -5858,8 +5865,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
             return ST_INVALID_PARAMETER;
         }
         extern LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d);
-        tt_set_thread_description_local(h, (const WCHAR *)n.c_str());
-        return ST_SUCCESS;
+        return (NTSTATUS_)(tt_set_thread_description_local(h, (const WCHAR *)n.c_str()) & ~0x10000000 /* FACILITY_NT_BIT */);
     }
     /* the settings kernel32 keeps per thread (process_thread.cpp; never the host's scheduling): set through it, so
      * both read the same values back (bug: these reported success and dropped the value) */

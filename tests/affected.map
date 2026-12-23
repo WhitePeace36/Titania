@@ -9137,3 +9137,10 @@ tests/test_dcomp_alpha_1440.cpp ^test_dcomp_alpha_1440\b
 tests/opaque_wire.awk          ^test_dcomp_alpha_1440\b
 tests/switch_wire.awk          ^test_dcomp_alpha_1440\b
 src/wayland_popup.cpp          ^test_dcomp_alpha_1440\b
+src/remote_thread.h            ^remote_threads_1440\b
+src/hbroker.cpp                ^remote_threads_1440\b
+src/process_thread.cpp         ^remote_threads_1440\b
+src/spawn.cpp                  ^remote_threads_1440\b
+src/ntdll.cpp                  ^remote_threads_1440\b
+src/dbghelp.cpp                ^remote_threads_1440\b
+tests/remote_threads_1440.c    ^remote_threads_1440\b

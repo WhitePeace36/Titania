@@ -798,6 +798,10 @@ else skip "process: a 64-bit runtime outside the standard layout drives its 32-b
 if [ -e "$_other/tests/process.exe" ]; then
     run "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "PROCESS REMOTEVM CROSS OK" env TITANIA_STRICT=1 ../titania process.exe remotevm-cross "Z:$PWD/$_other/tests/process.exe"
 else skip "process: VirtualAllocEx & co. between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
+run "remote_threads_1440 (names of another process's threads; sweep161)" "REMOTE_THREADS_1440 OK" env TITANIA_STRICT=1 ../titania remote_threads_1440.exe
+if [ -e "$_other/tests/remote_threads_1440.exe" ]; then
+    run "remote_threads_1440: between the 32- and the 64-bit runtime" "REMOTE_THREADS_1440 OK" env TITANIA_STRICT=1 ../titania remote_threads_1440.exe "Z:$PWD/$_other/tests/remote_threads_1440.exe"
+else skip "remote_threads_1440: between the 32- and the 64-bit runtime" "build the other architecture's test-bins"; fi
 par_group iocp
 run "iocp (completion ports, overlapped file I/O, notification modes, job messages)" "IOCP OK" env TITANIA_STRICT=1 ../titania iocp.exe
 run "iocp thread-pool I/O (CreateThreadpoolIo: start/cancel counting, waits, close, cleanup groups; BindIoCompletionCallback)" "IOCP TPIO OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania iocp.exe tpio

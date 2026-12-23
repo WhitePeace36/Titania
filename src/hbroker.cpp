@@ -24,6 +24,7 @@
  */
 #include "titania.h"
 #include "prefix_tools.h"
+#include "remote_thread.h"
 extern bool tt_vm_page_is_private(const void *va);
 extern int tt_console_current_shm_fd(void);
 #include <errno.h>
@@ -79,7 +80,8 @@ int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our liste
 namespace {
 enum { HB_PUT = 1, HB_GET = 2, HB_CLOSE = 3, HB_WININFO = 4, HB_WINPRESENT = 5, HB_WINMSG = 6, HB_THREAD = 7, HB_WINEMBED = 8, HB_VM = 9, HB_WINASK = 10, HB_TTHREAD = 11, HB_DEBUG = 12, HB_JOB = 13, HB_CONSOLE = 14, HB_KMT = 15 };
 /* HB_TTHREAD: m.handle the call (TT_MT_*), m.flags the thread id, m.access the CONTEXT's machine; hb_tt in m.path (the answer:
- * INFO's tt_rthread_info, LIST's entries with their count in r.handle) */
+ * INFO's tt_rthread_info, LIST's entries with their count in r.handle). TTX_THREAD_GET/SET (remote_thread.h): hb_tt.arg the
+ * value, which follows the message in the same record, both ways */
 struct hb_tt { uint32_t il, arg; };
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast, 8: a query (call); the request and the answer in m.path */
 struct hb_vm { uint64_t addr, size, hi; uint32_t type, prot, old, err, il, ntst; tt_vm_mbi mbi; };
@@ -442,9 +444,10 @@ bool connector_ok(int c)
 bool serve(int c, bool need_pidfd)
 {
     hb_msg m; int fd; pid_t sender; uid_t suid; int spfd;
-    alignas(16) CONTEXT ctx;   /* HB_THREAD's CONTEXT, in the request's record (R2: was a second record, 50 ms later at most) */
+    /* HB_THREAD's CONTEXT or a thread's name, in the request's record (R2: was a second record, 50 ms later at most) */
+    alignas(16) static uint8_t extra[TT_RT_MAX + 2];   /* (the listener's thread only) */
     size_t ctx_got;
-    if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, &ctx, sizeof ctx, &ctx_got)) return false;
+    if (!recv_msg(c, &m, &fd, &sender, &suid, &spfd, MSG_DONTWAIT, extra, sizeof extra, &ctx_got)) return false;
     /* H1: the process that sent this request, not the one that connected (it may have handed the socket on, or run
      * Titania only to connect) */
     bool ok = suid == getuid() && peer_same_ns(sender) && peer_is_titania(sender, spfd, need_pidfd);
@@ -598,8 +601,19 @@ bool serve(int c, bool need_pidfd)
     case HB_THREAD:
     case HB_TTHREAD:
         if (fd >= 0) close(fd);
-        if (thread_job_start(c, m, ctx, ctx_got, sender)) return true;   /* (the worker answers and closes c) */
-        thread_op(c, m, &ctx, ctx_got, sender);   /* no worker free: here, as before */
+        fd = -1;
+        if (m.op == HB_TTHREAD && (m.handle == TTX_THREAD_GET || m.handle == TTX_THREAD_SET)) {   /* short: here */
+            hb_tt q; memcpy(&q, m.path, sizeof q);
+            DWORD rec;
+            if (tt_spawn_child_il(sender, &rec) && rec < q.il) q.il = rec;
+            if (q.il < tt_process_il()) { r.status = ERROR_ACCESS_DENIED; break; }   /* (as thread_op) */
+            extra_reply.assign((const char *)extra, ctx_got);
+            r.status = (int32_t)tt_thread_value_serve(m.flags, m.handle == TTX_THREAD_SET, q.arg, extra_reply);
+            if (r.status || extra_reply.size() > TT_RT_MAX) extra_reply.clear();
+            break;
+        }
+        if (thread_job_start(c, m, *(const CONTEXT *)extra, ctx_got, sender)) return true;   /* (the worker answers and closes c) */
+        thread_op(c, m, (CONTEXT *)extra, ctx_got, sender);   /* no worker free: here, as before */
         return false;
     case HB_DEBUG: {
         /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
@@ -923,7 +937,7 @@ void *listener(void *arg)
     }
 }
 int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *keep = NULL, bool *transport_err = NULL,
-         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL)
+         void *extra = NULL, size_t extra_len = 0, size_t *extra_got = NULL, const void *req = NULL, size_t req_len = 0)
 {
     *reply_fd = -1;   /* callers close it on every path, also when no reply came */
     if (transport_err) *transport_err = false;
@@ -977,7 +991,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
     if (send_delay) usleep((useconds_t)send_delay * 1000);
     if (brief) { long l = left_ms(); if (l <= 0) { close(s); if (transport_err) *transport_err = true; return 1460; } set_timeouts(s, (int)l); }
     if (fast) set_timeouts(s, (m.flags & 8) ? 1000 : 5000);
-    bool ok = send_msg(s, m, fd) && recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got);
+    bool ok = send_msg(s, m, fd, req, req_len) && recv_msg(s, reply, reply_fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got);
     int io_err = ok ? 0 : errno;
     if (keep && ok && !reply->status) { set_timeouts(s, 0); *keep = s; } else close(s);
     if (!ok) { if (transport_err) *transport_err = true; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
@@ -1470,6 +1484,21 @@ DWORD tt_hbroker_tthread(pid_t pid, DWORD tid, int op, DWORD arg, void *ctx, uin
         *n = k;
     }
     return 0;
+}
+/* a value of thread tid of process pid (remote_thread.h): 0 or an NTSTATUS */
+LONG tt_hbroker_thread_value(pid_t pid, DWORD tid, bool set, uint32_t what, std::string &data)
+{
+    hb_msg m = {}; m.op = HB_TTHREAD; m.handle = set ? TTX_THREAD_SET : TTX_THREAD_GET; m.flags = tid;
+    hb_tt q = { tt_process_il(), what };
+    memcpy(m.path, &q, sizeof q);
+    std::string a(TT_RT_MAX, 0); size_t got = 0;
+    hb_msg r; int fd; bool lost = false;
+    int st = call(pid, m, -1, &r, &fd, NULL, &lost, a.data(), a.size(), &got, data.data(), data.size());
+    if (fd >= 0) close(fd);
+    if (lost || st > 0) return (LONG)0xC0000022;   /* no answer, or refused with a Win32 error */
+    a.resize(got);
+    data.swap(a);
+    return st;
 }
 /* a debugger's request to process pid (debugapi.cpp): op, arg, the port in fd (-1: none); *out: the answer */
 DWORD tt_hbroker_debug(pid_t pid, int op, uint32_t arg, int fd, uint32_t *out)

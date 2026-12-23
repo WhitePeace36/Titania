@@ -9,6 +9,8 @@
 #include "nt_io.h"
 #include "thread_times.h"
 #include <sys/resource.h>
+#include "remote_thread.h"
+#include "util/guest_probe.h"
 #include <unordered_map>
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
@@ -624,14 +626,17 @@ static WINAPI __attribute__((no_stack_protector)) DWORD tt_GetCurrentProcessorNu
 /* descriptions are kept per thread (GetThreadDescription) and become the host thread name
  * (15 characters: what tools like top and gdb show) */
 static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
-/* the thread a handle names, or the HRESULT_FROM_NT error Windows returns */
-static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
+/* the thread a handle with one of the rights `want` names, or NULL with the HRESULT_FROM_NT error Windows returns;
+ * NULL and 0: a thread of another process, o (bug: callers returned that 0 as success, with a NULL name) */
+static tt_thread *desc_thread(HANDLE h, DWORD want, tt::Ref &o, LONG *hr)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
     if (h == (HANDLE)(LONG_PTR)-1) { *hr = (LONG)0xD0000024; return NULL; }                /* the current process */
     o = tt::handle(h, 0);
     if (!o) { *hr = (LONG)0xD0000008; return NULL; }                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_THREAD) { *hr = (LONG)0xD0000024; return NULL; }                 /* STATUS_OBJECT_TYPE_MISMATCH */
+    if (!tt_process_access_ok(h, want)) { *hr = (LONG)0xD0000022; return NULL; }           /* STATUS_ACCESS_DENIED */
+    if (!o->u.thread.t && !tt_thread_obj_remote(o.get())) *hr = (LONG)0xD0000008;
     return o->u.thread.t;
 }
 /* both return HRESULT_FROM_NT(NtSetInformationThread's status): success is 0x10000000 (FACILITY_NT_BIT), not S_OK */
@@ -641,15 +646,9 @@ static __attribute__((noinline, cold)) void trace_thread_name(tt_thread *t, cons
     std::string u8 = tt_u16_to_utf8(d, n);
     TT_TRACE("thread name tid=%u: %s\n", t ? (unsigned)tt_thread_id(t) : 0u, u8.c_str());
 }
-/* a NULL description clears it (Windows) */
-LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
+/* (also on the broker's thread, for another process: no TEB) */
+static LONG set_description(tt_thread *t, const WCHAR *d, size_t n)
 {
-    tt::Ref o; LONG hr = 0;
-    tt_thread *t = desc_thread(h, o, &hr);
-    if (!t) return hr;
-    static const WCHAR empty[1] = { 0 };
-    if (!d) d = empty;
-    size_t n = tt_wcslen(d);
     WCHAR *copy = (WCHAR *)malloc((n + 1) * 2);
     if (!copy) return (LONG)0xD0000017;   /* HRESULT_FROM_NT(STATUS_NO_MEMORY) */
     memcpy(copy, d, (n + 1) * 2);
@@ -665,7 +664,7 @@ LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
         if (s) {
             size_t slen = strlen(s);
             if (slen > 15) { s[15] = 0; slen = 15; }
-            if (t == tt_current()) {
+            if (tt_thread_has_teb() && t == tt_current()) {
                 prctl(PR_SET_NAME, s, 0, 0, 0);
             } else {
                 pid_t tid = (pid_t)tt_thread_id(t);
@@ -684,6 +683,20 @@ LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
         }
     }
     return S_OK_NT;
+}
+/* a NULL description clears it (Windows) */
+LONG tt_set_thread_description_local(HANDLE h, LPCWSTR d)
+{
+    tt::Ref o; LONG hr = 0;
+    tt_thread *t = desc_thread(h, 0x420u /* THREAD_SET_(LIMITED_)INFORMATION */, o, &hr);
+    if (hr) return hr;
+    static const WCHAR empty[1] = { 0 };
+    if (!d) d = empty;
+    size_t n = tt_wcslen(d);
+    if (t) return set_description(t, d, n);
+    if (n * 2 > TT_RT_MAX) return (LONG)0xD0000106;   /* STATUS_NAME_TOO_LONG: RtlInitUnicodeStringEx's */
+    std::string s((const char *)d, n * 2);
+    return tt_rthread_value(o.get(), true, TT_RT_NAME, s) | S_OK_NT;
 }
 static __attribute__((noinline)) LONG set_thread_desc_via_nt(void *fn, HANDLE h, LPCWSTR d)
 {
@@ -708,9 +721,12 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
     if (void *fn = tt_ntdll_hooked(&s_sit, "NtSetInformationThread")) return set_thread_desc_via_nt(fn, h, d);
     return tt_set_thread_description_local(h, d);
 }
+/* the caller frees it with LocalFree. Windows gives the buffer it queried into, with room for 64 characters: LocalSize is
+ * 146 (138 in 32-bit programs) for a short name (sweep161) */
+static WCHAR *desc_alloc(size_t n) { return (WCHAR *)tt_local_alloc(sizeof(UNICODE_STRING) + (std::max<size_t>(n, 64) + 1) * 2, false); }
 static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h, WCHAR **out)
 {
-    if (!out) return (LONG)0x80070057;
+    if (!out) { tt_raise_av(true, out); return (LONG)0x80070057; }   /* (sweep161 Get.NULL_pointer) */
     *out = NULL;
     tt::GuestScratch<ULONG> ret_len;
     if (!ret_len) return (LONG)0x8007000E;
@@ -730,7 +746,7 @@ static __attribute__((noinline)) LONG get_thread_desc_via_nt(void *fn, HANDLE h,
     UNICODE_STRING us = {};
     memcpy(&us, qbuf, sizeof us);
     size_t n = us.Length / 2u;
-    WCHAR *r = (WCHAR *)tt_local_alloc((n + 1u) * 2u, false);
+    WCHAR *r = desc_alloc(n);
     if (!r) { tt_heap_free(qbuf); return (LONG)0x8007000E; }
     if (n && us.Buffer && tt_mem_readable(us.Buffer, n * 2u)) memcpy(r, us.Buffer, n * 2u);
     else n = 0;
@@ -743,31 +759,38 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 {
     static void *s_qit;
     if (void *fn = tt_ntdll_hooked(&s_qit, "NtQueryInformationThread")) return get_thread_desc_via_nt(fn, h, out);
-    if (!out) return (LONG)0x80070057;   /* E_INVALIDARG */
+    if (!out) { tt_raise_av(true, out); return (LONG)0x80070057; }   /* (sweep161 Get.NULL_pointer) */
     *out = NULL;
     tt::Ref o; LONG hr = 0;
-    tt_thread *t = desc_thread(h, o, &hr);
-    if (!t) return hr;
-    WCHAR *r = NULL;
-    size_t cap = 0;
-    for (;;) {
+    tt_thread *t = desc_thread(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */, o, &hr);
+    if (hr) return hr;
+    if (!t) {
+        std::string s;
+        if (LONG st = tt_rthread_value(o.get(), false, TT_RT_NAME, s)) return st | S_OK_NT;
+        size_t n = s.size() / 2;
+        WCHAR *r = desc_alloc(n);
+        if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+        memcpy(r, s.data(), n * 2); r[n] = 0;
+        *out = r;
+        return S_OK_NT;
+    }
+    for (size_t cap = 64;;) {
+        WCHAR *r = desc_alloc(cap);
+        if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
         pthread_mutex_lock(&desc_lock);
         const WCHAR *d = t->description;
         size_t n = d ? tt_wcslen(d) : 0;
-        if (r && n < cap) {
+        if (n <= cap) {
             if (n) memcpy(r, d, n * 2);
             r[n] = 0;
             pthread_mutex_unlock(&desc_lock);
-            break;
+            *out = r;
+            return S_OK_NT;
         }
         pthread_mutex_unlock(&desc_lock);
-        if (r) tt_heap_free(r);
-        cap = n + 1;
-        r = (WCHAR *)tt_local_alloc(cap * 2, false);   /* the caller frees it with LocalFree */
-        if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
+        tt_heap_free(r);
+        cap = n;
     }
-    *out = r;
-    return S_OK_NT;
 }
 size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
 {
@@ -789,6 +812,31 @@ size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
     }
     if (src) memcpy(out, src, n * sizeof(WCHAR));
     return n;
+}
+LONG tt_thread_value_serve(DWORD tid, bool set, uint32_t what, std::string &data)
+{
+    const LONG over = (LONG)0xC000004B;   /* STATUS_THREAD_IS_TERMINATING */
+    extern void tt_wait_main_thread_registered(DWORD tid);
+    tt_wait_main_thread_registered(tid);   /* (our parent knows the primary thread's ID a moment earlier) */
+    tt::Ref o(tt_thread_object_by_id(tid));
+    tt_thread *t = o ? o->u.thread.t : nullptr;
+    if (t && (what & TT_RT_ENDED) && !__atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) return over;   /* a new thread with its ID */
+    if (!t) return over;
+    switch (what & ~TT_RT_ENDED) {
+    case TT_RT_NAME:
+        if (set) {
+            std::u16string n(data.size() / 2, 0);
+            memcpy(n.data(), data.data(), n.size() * 2);
+            data.clear();
+            LONG hr = set_description(t, (const WCHAR *)n.c_str(), tt_wcslen((const WCHAR *)n.c_str()));
+            return hr & ~S_OK_NT;
+        }
+        tt::ScopedLock l(desc_lock);
+        const WCHAR *d = t->description;
+        data.assign(d ? (const char *)d : "", d ? std::min<size_t>(tt_wcslen(d) * 2, TT_RT_MAX) : 0);
+        return 0;
+    }
+    return (LONG)0xC0000003;   /* STATUS_INVALID_INFO_CLASS */
 }
 /* WOW64: a process is 32-bit when it runs in the 32-bit runtime (ELF class of /proc/<pid>/exe);
  * the system is always x86-64. -1: unknown process. */
