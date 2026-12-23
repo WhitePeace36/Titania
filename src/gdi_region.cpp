@@ -645,7 +645,8 @@ static void client_size(tt_window *w, int *cw, int *ch)
     *cw = std::max<LONG>(0, c.right - c.left);
     *ch = std::max<LONG>(0, c.bottom - c.top);
 }
-gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
+/* exact: UpdateLayeredWindow was given the size */
+static gdi_bitmap *window_surface(tt_window *top, bool create, bool exact)
 {
     gdi_guard g;
     RECT sr; tt_window_surface_rect(top, &sr);   /* client area plus menu bar and scroll bars */
@@ -656,7 +657,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
         gdi_surface_entry &e = it->second;
         gdi_bitmap *b = e.bmp;
         /* a minimized window keeps the picture UpdateLayeredWindow gave it (the program need not draw it again) */
-        if (top->minimized && tt_window_is_ulw(top)) { cw = std::max(cw, b->w); ch = std::max(ch, b->h); }
+        if (!exact && top->minimized && tt_window_is_ulw(top)) { cw = std::max(cw, b->w); ch = std::max(ch, b->h); }
         if (b->w != cw || b->h != ch) {   /* resized: keep what overlaps */
             int stride; size_t n;
             uint8_t *m = bitmap_size(cw, ch, 32, &stride, &n) ? (uint8_t *)calloc(1, n) : nullptr;
@@ -680,6 +681,7 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     b->surface_entry = &it->second;
     return b;
 }
+gdi_bitmap *gdi_window_surface(tt_window *top, bool create) { return window_surface(top, create, false); }
 extern "C" bool tt_gdi_is_own_dc(HDC h)
 {
     gdi_guard g;
@@ -741,7 +743,7 @@ void gdi_window_destroyed(tt_window *w)
 extern "C" bool tt_is_window_update_locked(HWND h);
 enum { DCX_WINDOW_ = 0x1, DCX_CLIPCHILDREN_ = 0x8, DCX_CLIPSIBLINGS_ = 0x10, DCX_EXCLUDERGN_ = 0x40, DCX_INTERSECTRGN_ = 0x80,
        DCX_INTERSECTUPDATE_ = 0x200, DCX_LOCKWINDOWUPDATE_ = 0x400, DCX_USESTYLE_ = 0x10000,
-       DCX_ULW_ = 0x40000000 /* ours: tt_gdi_ulw_dc */ };
+       DCX_ULW_ = 0x40000000, DCX_ULW_SIZE_ = 0x20000000 /* ours: tt_gdi_ulw_dc */ };
 extern bool tt_window_draws_nowhere(tt_window *w), tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 extern void tt_layered_compose(tt_window *w);
 static bool place_window_dc(gdi_dc *dc, DWORD flags)
@@ -749,7 +751,7 @@ static bool place_window_dc(gdi_dc *dc, DWORD flags)
     tt_window *w = tt_window_get(dc->hwnd);
     if (!w) return false;
     tt_window *top = toplevel_of(w);
-    dc->surface = gdi_window_surface(top, true);
+    dc->surface = window_surface(top, true, (flags & DCX_ULW_SIZE_) && w == top);
     RECT sr; tt_window_surface_rect(top, &sr);
     LONG cx, cy; tt_window_client_origin(w, &cx, &cy);   /* screen coordinates, through every ancestor */
     int cw, ch; client_size(w, &cw, &ch);
@@ -1024,10 +1026,10 @@ static WINAPI TT_NOSP HDC tt_GetDC(HWND h) { return window_dc(h, false, DCX_USES
 static WINAPI TT_NOSP HDC tt_GetWindowDC(HWND h) { return window_dc(h, true, DCX_USESTYLE_); }
 /* user32_ext.cpp: the DC UpdateLayeredWindow draws the picture with, the only one that draws on such a window. A mark on
  * the DC (bug: one on the window let other threads' DCs draw over the picture, and a resize meanwhile lost it) */
-HDC tt_gdi_ulw_dc(HWND h) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_); }
+HDC tt_gdi_ulw_dc(HWND h, bool size) { return window_dc(h, true, DCX_USESTYLE_ | DCX_ULW_ | (size ? DCX_ULW_SIZE_ : 0)); }
 static WINAPI HDC tt_GetDCEx(HWND h, HGDIOBJ clip, DWORD flags)
 {
-    flags &= ~DCX_ULW_;
+    flags &= ~(DCX_ULW_ | DCX_ULW_SIZE_);
     HDC h_dc = window_dc(h, (flags & DCX_WINDOW_) != 0, flags);
     if (h_dc && (flags & (DCX_INTERSECTRGN_ | DCX_EXCLUDERGN_ | DCX_LOCKWINDOWUPDATE_))) {
         gdi_guard g;

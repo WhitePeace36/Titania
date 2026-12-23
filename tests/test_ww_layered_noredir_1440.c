@@ -397,6 +397,17 @@ static void test_picture_kept(BOOL wl)
     CHECK(ulw(h, SECOND, 200, 120, 10), "UpdateLayeredWindowIndirect");
     if (wl) CHECK(wait_configured(h) && wait_shown(h, 190, 110, P_SECOND), "larger picture handed over while minimized: %08lx", shown_at(h, 190, 110));
     DestroyWindow(h);
+    /* INFERRED from q1440.kept.aware.popup.larger_and_back: a smaller one is all there is, the rest is transparent */
+    h = top_window(WS_EX_LAYERED, TRUE);
+    CHECK(ulw(h, FIRST, 200, 120, 0), "UpdateLayeredWindow");
+    ShowWindow(h, SW_MINIMIZE); pump_for(20);
+    CHECK(ulw(h, SECOND, 100, 60, 0), "UpdateLayeredWindow, smaller while minimized");
+    ShowWindow(h, SW_RESTORE);
+    CHECK(SetWindowPos(h, NULL, 0, 0, 200, 120, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), "SetWindowPos");
+    CHECK(ulw(h, FIRST, 200, 120, 10), "UpdateLayeredWindowIndirect");   /* the corner says that this frame is there */
+    if (wl) CHECK(wait_configured(h) && wait_shown(h, 5, 5, P_FIRST) && shown_at(h, 50, 50) == P_SECOND && shown_at(h, 190, 110) == 0,
+                  "smaller picture handed over while minimized: %08lx, %08lx outside it", shown_at(h, 50, 50), shown_at(h, 190, 110));
+    DestroyWindow(h);
 }
 /* one thread hands over pictures (WPF's render thread) while the window's own thread paints into it or resizes it */
 static HANDLE ut_go, ut_done;
