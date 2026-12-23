@@ -3513,6 +3513,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         }
     }
     bool pre_cow = (r.s->type != SOCK_STREAM) && !(flags & MSG_PEEK);
+    bool gave_up = false;
     for (;;) {
         n = recvmsg_no_ww(r.fd, m, flags | MSG_DONTWAIT, pre_cow);
         pre_cow = false;
@@ -3520,7 +3521,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
-        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) break;
+        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
     }
     if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
     int e = errno;
@@ -3529,7 +3530,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         oob_advance_after_recv_locked(r.s, r.fd, (size_t)n);
         pthread_mutex_unlock(&r.s->m);
     }
-    if (n < 0) note_stream_rst(r.s, e);
+    if (n < 0 && !gave_up) note_stream_rst(r.s, e);   /* the end of our own wait (SO_RCVTIMEO: ETIMEDOUT too) says nothing about the connection */
     if (n == 0 || (n < 0 && e == ENOTCONN)) {
         if (int pe = take_peek_err(r.s)) { n = -1; e = pe; }
         else if (n == 0 && r.s->type == SOCK_STREAM) {
