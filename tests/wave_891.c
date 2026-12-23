@@ -288,7 +288,7 @@ static void test_metafile_and_font(void)
 
     CHECK(BeginPath(emf) && Rectangle(emf, 0, 0, 10, 10) && EndPath(emf), "EMF path setup");
     SetLastError(0xdeadbeef);
-    CHECK(!SelectClipPath(emf, 0) && GetLastError() == ERROR_INVALID_PARAMETER, "EMF SelectClipPath mode=0 rejected");
+    CHECK(!SelectClipPath(emf, 0) && GetLastError() == (sizeof(void *) == 8 ? ERROR_INVALID_PARAMETER : 0xdeadbeef) /* recorded */, "EMF SelectClipPath mode=0 rejected");
     CHECK(SelectClipPath(emf, RGN_AND), "EMF SelectClipPath RGN_AND");
     HENHMETAFILE hemf = CloseEnhMetaFile(emf);
     CHECK(hemf != NULL, "CloseEnhMetaFile");

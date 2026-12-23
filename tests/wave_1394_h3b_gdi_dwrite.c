@@ -740,7 +740,7 @@ static void test_dib_overflow_safety(void)
     HBITMAP oldb = (HBITMAP)SelectObject(mdc, small_dib);
     SetLastError(0);
     HBITMAP big_compat = CreateCompatibleBitmap(mdc, 0x08000000, 16);
-    CHECK(big_compat == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+    CHECK(big_compat == NULL && GetLastError() == 0 /* recorded: the last error stays */,
           "CreateCompatibleBitmap(DIB) overflow rejected h=%p err=%lu", (void *)big_compat, (unsigned long)GetLastError());
     if (big_compat) DeleteObject(big_compat);
     SelectObject(mdc, oldb);

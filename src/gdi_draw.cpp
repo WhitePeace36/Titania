@@ -1310,7 +1310,7 @@ static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return FALSE;
     if (dc->mf && dc->kind == 4) {
-        if (mode < 1 || mode > 5) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (mode < 1 || mode > 5) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (WOW64 leaves the error alone: own test wave_891.c:291 on Windows) */
         if (!dc->path.closed) { path_state_err(); return FALSE; }
         tt_mf_path(dc, 67 /* EMR_SELECTCLIPPATH */, mode, true);
         dc->path = gdi_path();

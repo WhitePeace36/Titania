@@ -871,7 +871,8 @@ static WINAPI BOOL tt_ResizePalette(HGDIOBJ h, UINT n)
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
     if (!p || p->stock) return FALSE;
-    if (!n || n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!n) return FALSE;   /* the last error stays (own test gdi.c:344 on Windows) */
+    if (n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     p->entries.resize(n, 0);
     return TRUE;
 }
@@ -1181,6 +1182,8 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     if (!w || !h) return stock[21];
     if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
+    int stride; size_t size;
+    if (w <= 0x7FFFFFF && !bitmap_size(w, h, b, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:861 on Windows) */
     gdi_bitmap *bm = new_bitmap(w, h, b);
     if (!bm) return nullptr;
     if (bits && bpp) {
@@ -1210,7 +1213,7 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     if (dc->kind == 0 && dc->surface && dc->surface->dib) {
         gdi_bitmap *src = dc->surface;
         uint64_t st = 0, n64 = 0;
-        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (!tt_dib_size((uint64_t)w, (uint64_t)h, (uint32_t)src->bpp, &st, &n64, INT32_MAX) || !st) return nullptr;   /* the last error stays (own test wave_1394:743 on Windows) */
         gdi_bitmap *b = new (std::nothrow) gdi_bitmap();
         if (!b) return nullptr;
         b->type = G_BITMAP; b->dib = true;
@@ -1230,6 +1233,8 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     }
     /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
     bool mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
+    int stride; size_t size;
+    if (!bitmap_size(w, h, mono ? 1 : 32, &stride, &size)) return nullptr;   /* the last error stays (own test gdi.c:859 on Windows) */
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
     return b ? gdi_add(b) : nullptr;
 }
@@ -1934,8 +1939,9 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
             tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out) */
-    auto put = [out, ansi](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (ansi || !TT_64)) tt_set_last_error(ERROR_NOACCESS); return ok; };
+    /* what cannot be written: 0, with ERROR_NOACCESS for a 32-bit program only (sweep112, gdiptr.GetObjectW.out; own test gdi.c:678 on
+     * Windows) and for a font that GetObjectA converts */
+    auto put = [out, ansi, o](const void *from, size_t len) { bool ok = tt_poke_copy(out, from, len); if (!ok && (!TT_64 || (ansi && o->type == G_FONT))) tt_set_last_error(ERROR_NOACCESS); return ok; };
     switch (o->type) {
     case G_PEN: {
         gdi_pen *p = static_cast<gdi_pen *>(o);
@@ -2003,7 +2009,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
     }
     case G_FONT: {
         /* Win11 returns ENUMLOGFONTEXDVW (no design axes): W up to its 356 bytes, A the whole
-         * ENUMLOGFONTEXDVA when it fits, else up to EXTLOGFONTA's 192 */
+         * ENUMLOGFONTEXDVA, up to 260 (256 of 256 bytes: own test wave_946.c:380 on Windows) */
         gdi_font *f = static_cast<gdi_font *>(o);
         if (!out) return ansi ? 60 : (int)sizeof(LOGFONTW_);
         if (n <= 0) return 0;
@@ -2022,7 +2028,7 @@ static WINAPI __attribute__((noinline)) int get_object(HGDIOBJ h, int n, void *o
                 memcpy(ext + 28 + offs[i], tmp, (size_t)caps[i]);
                 if (i) ext[28 + offs[i] + caps[i] - 1] = 0;
             }
-            full = n >= 260 ? 260 : 192;
+            full = 260;
         } else {
             memcpy(ext, &f->lf, sizeof(LOGFONTW_));
             memcpy(ext + offsetof(LOGFONTW_, lfFaceName) + 31 * sizeof(WCHAR), &f->face_last, sizeof(WCHAR));   /* a 32-char face, unterminated */

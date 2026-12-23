@@ -1068,7 +1068,8 @@ static WINAPI BOOL tt_ScaleViewportExtEx(HDC h, int xn, int xd, int yn, int yd, 
     if (!dc || !xd || !yd) return FALSE;
     if (old) tt_poke_struct(old, dc->s.vp_ext);
     if (dc->s.mapmode < 7) return TRUE;
-    int64_t nx = (int64_t)dc->s.vp_ext.cx * xn / xd, ny = (int64_t)dc->s.vp_ext.cy * yn / yd;
+    /* the product has 32 bits, as recorded (own test wave_980.c:89, 91, 94 on Windows) */
+    int64_t nx = (int64_t)(int32_t)((uint32_t)dc->s.vp_ext.cx * (uint32_t)xn) / xd, ny = (int64_t)(int32_t)((uint32_t)dc->s.vp_ext.cy * (uint32_t)yn) / yd;
     if (!nx || !ny || nx < INT_MIN || nx > INT_MAX || ny < INT_MIN || ny > INT_MAX) return FALSE;
     dc->s.vp_ext = { (LONG)nx, (LONG)ny }; fix_isotropic(dc);
     dc_fast_publish(dc);

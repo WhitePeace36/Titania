@@ -132,7 +132,7 @@ static void test_font_object(void)
     memset(&a, 0x5A, sizeof a);
     CHECK(GetObjectA(f, sizeof a, &a) == (int)sizeof(ENUMLOGFONTEXDVA), "GetObjectA ENUMLOGFONTEXDVA");
     CHECK(!strcmp(a.elfEnumLogfontEx.elfLogFont.lfFaceName, "Arial") && a.elfEnumLogfontEx.elfFullName[0] == 0, "A fields");
-    CHECK(GetObjectA(f, 256, buf) == (int)sizeof(EXTLOGFONTA) && GetObjectA(f, 0, NULL) == (int)sizeof(LOGFONTA), "A 256 / size query");
+    CHECK(GetObjectA(f, 256, buf) == 256 && GetObjectA(f, 0, NULL) == (int)sizeof(LOGFONTA), "A 256 / size query");
     CHECK(GetObjectA(f, sizeof(LOGFONTA), buf) == (int)sizeof(LOGFONTA), "A LOGFONTA");
     DeleteObject(f);
 

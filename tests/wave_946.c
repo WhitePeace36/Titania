@@ -378,7 +378,7 @@ static void test_gdi_dc_dib_obj(void)
     CHECK(GetObjectW(hf, 0, NULL) == (int)sizeof(LOGFONTW) &&
           GetObjectW(hf, 256, buf) == 256, "GetObjectW(font, 256)");
     CHECK(GetObjectA(hf, 0, NULL) == (int)sizeof(LOGFONTA) &&
-          GetObjectA(hf, 256, buf) == (int)sizeof(EXTLOGFONTA), "GetObjectA(font, 256)");
+          GetObjectA(hf, 256, buf) == 256, "GetObjectA(font, 256)");
     DeleteObject(hf);
 
     struct { WORD ver, cnt; PALETTEENTRY e[2]; } lpal = { 0x0300, 2, { {255,0,0,0}, {0,255,0,0} } };

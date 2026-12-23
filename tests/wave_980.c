@@ -5,6 +5,7 @@
 #define _WIN32_WINNT 0x0A00
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <setjmp.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -86,12 +87,13 @@ static void test_scale_ext_overflow(void)
     CHECK(GetWindowExtEx(dc, &cur) && cur.cx == INT_MIN && cur.cy == 100, "wnd_ext mutated on INT_MIN/-1");
 
     CHECK(SetViewportExtEx(dc, 100000, 100000, NULL), "SetViewportExtEx(100000) failed");
-    CHECK(!ScaleViewportExtEx(dc, 100000, 1, 1, 1, &old), "ScaleViewportExtEx overflow should fail");
+    /* recorded on Windows 11: the product keeps its low 32 bits */
+    CHECK(ScaleViewportExtEx(dc, 100000, 1, 1, 1, &old) && old.cx == 100000 && old.cy == 100000, "ScaleViewportExtEx overflow should wrap");
     CHECK(!ScaleViewportExtEx(dc, 0, 1, 1, 1, &old), "ScaleViewportExtEx zero should fail");
-    CHECK(GetViewportExtEx(dc, &cur) && cur.cx == 100000 && cur.cy == 100000, "vp_ext mutated on overflow/zero");
+    CHECK(GetViewportExtEx(dc, &cur) && cur.cx == 1410065408 && cur.cy == 100000, "vp_ext after overflow/zero");
 
     CHECK(ScaleViewportExtEx(dc, 3, 2, 1, 2, &old), "valid ScaleViewportExtEx failed");
-    CHECK(GetViewportExtEx(dc, &cur) && cur.cx == 150000 && cur.cy == 50000, "valid vp_ext mismatch");
+    CHECK(GetViewportExtEx(dc, &cur) && cur.cx == -32385536 && cur.cy == 50000, "valid vp_ext mismatch");
 
     DeleteDC(dc);
 }
@@ -153,6 +155,16 @@ static void test_extcreateregion_bounds(void)
 }
 
 /* ---- 6. DrawTextExW/A huge positive count ---- */
+static jmp_buf ro_params_jb;
+static BYTE *volatile ro_params;
+static LONG CALLBACK ro_params_veh(EXCEPTION_POINTERS *e)
+{
+    const EXCEPTION_RECORD *r = e->ExceptionRecord;
+    if (r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->ExceptionInformation[0] != 1 ||
+        r->ExceptionInformation[1] - (ULONG_PTR)ro_params >= sizeof(DRAWTEXTPARAMS)) return EXCEPTION_CONTINUE_SEARCH;
+    ro_params = NULL;
+    longjmp(ro_params_jb, 1);
+}
 static void test_drawtext_bounds(void)
 {
     HDC dc = CreateCompatibleDC(NULL);
@@ -170,7 +182,12 @@ static void test_drawtext_bounds(void)
         ro_p->cbSize = sizeof(*ro_p);
         DWORD op = 0;
         VirtualProtect(ro_p, 4096, PAGE_READONLY, &op);
-        CHECK(DrawTextExW(dc, ws, 5, &rc, DT_CALCRECT, ro_p) == 0, "DrawTextExW(PAGE_READONLY params) should fail");
+        /* recorded on Windows 11: the write is the program's access violation */
+        void *veh = AddVectoredExceptionHandler(1, ro_params_veh);
+        ro_params = (BYTE *)ro_p;
+        if (!setjmp(ro_params_jb)) { DrawTextExW(dc, ws, 5, &rc, DT_CALCRECT, ro_p); CHECK(0, "DrawTextExW(PAGE_READONLY params) should raise"); }
+        CHECK(!ro_params, "the access violation is the write to the parameters");
+        RemoveVectoredExceptionHandler(veh);
         VirtualFree(ro_p, 0, MEM_RELEASE);
     }
     DeleteDC(dc);
