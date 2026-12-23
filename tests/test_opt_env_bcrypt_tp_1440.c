@@ -1,7 +1,7 @@
 /* Wave 1440: regression tests for the environment lookup, BCryptGenRandom and thread pool wake-up changes (x64 + i386):
  *   1. GetEnvironmentVariableW/A and RtlQueryEnvironmentVariable_U scan the live PEB block in place: every length and
  *      alignment, sizes, case, names with '=', a block the program wrote or installed itself, a block that ends at an
- *      unreadable page, readers against writers, a program that changes the '=' during a lookup.
+ *      unreadable page, readers against writers, a program that changes the '=' during a lookup, protected blocks.
  *   2. BCryptGenRandom: nothing outside the buffer written, no block handed out twice within or across threads, also
  *      when a call faults and the program's handler asks for random bytes.
  *   3. Thread pool: every submit still gets its own worker (callbacks that wait for each other), also when the workers
@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <winternl.h>
 #include <bcrypt.h>
 #include <tlhelp32.h>
 #include <stdint.h>
@@ -169,7 +170,7 @@ static void test_env_peb(void)
         EXPECT(L"TT_OWN_A", L"1");
         EXPECT(L"TT_OWN_B", L"changed");
         EXPECT(L"TT_OWN_C", L"3");
-        EXPECT(L"TT_OWN_D", L"4");                     /* twice in the block: the first counts, a delete takes both */
+        EXPECT(L"TT_OWN_D", L"4");                     /* twice in the block: the first counts, a delete takes both (the delete: inferred, no Windows data yet, question 77) */
         CHECK(SetEnvironmentVariableW(L"TT_OWN_D", NULL), "delete a name that is there twice");
         EXPECT(L"TT_OWN_D", NULL);
         EXPECT(L"TT_ENV_PEB", NULL);
@@ -203,7 +204,7 @@ static void test_env_peb(void)
         EXPECT(L"TT_OWN_C", NULL);
         EXPECT(L"TT_ENV_PEB", NULL);
         /* not terminated: what is before the unreadable page is found; a miss does not fault, nor find the variable the
-         * block above had */
+         * block above had (inferred, no Windows data yet, question 77) */
         WCHAR w[32];
         b[total - 1] = 'Z';
         CHECK(GetEnvironmentVariableW(L"TT_OWN_A", w, 32) == 1 && w[0] == '1', "unterminated block, hit");
@@ -213,6 +214,63 @@ static void test_env_peb(void)
     VirtualFree(m, 0, MEM_RELEASE);
     EXPECT(L"TT_ENV_PEB", L"before");
     CHECK(SetEnvironmentVariableW(L"TT_ENV_PEB", NULL), "delete");
+}
+
+/* A process block the program made unwritable or unreadable, then a set: a new block takes over (bug: the copy into the old
+ * one faulted under the environment lock, which ended the process). Inferred, no Windows data yet, question 77. */
+static WCHAR g_wide[5001];
+static void test_env_protected(void)
+{
+    static const DWORD prots[] = { PAGE_READONLY, PAGE_NOACCESS };
+    WCHAR *volatile *slot = peb_env_slot(), name[32];
+    WCHAR *w = HeapAlloc(GetProcessHeap(), 0, 0x8000 * sizeof(WCHAR));
+    DWORD prot;
+    CHECK(w != NULL, "HeapAlloc");
+    if (!w) return;
+    for (int k = 0; k < 4; k++) {
+        const BOOL inside = k < 2;   /* only the pages all of which are the block's, or every page it starts on or fills */
+        for (int i = 0; i < 5000; i++) g_wide[i] = (WCHAR)('a' + i % 26);
+        CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", g_wide), "set the big one");
+        BYTE *b = (BYTE *)*slot, *lo = (BYTE *)((ULONG_PTR)b & ~(ULONG_PTR)0xFFF);
+        if (inside) lo += 0x1000;
+        CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, prots[k & 1], &prot), "protect %d", k);
+        g_wide[0] = 'Z';                                    /* a change of the same size: it would fit in place */
+        CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", g_wide), "set with a protected block, %d", k);
+        CHECK(GetEnvironmentVariableW(L"TT_PROT_BIG", w, 0x8000) == 5000 && !wcscmp(w, g_wide), "the new value, %d", k);
+        CHECK((BYTE *)*slot != b, "a new block, %d", k);
+        for (int i = 0; i < 20; i++) {                      /* more changes than old blocks are kept */
+            wsprintfW(name, L"TT_PROT_%d_%d", k, i);
+            CHECK(SetEnvironmentVariableW(name, L"more"), "set %d", i);
+        }
+        EXPECT(name, L"more");
+        CHECK(VirtualProtect(lo, inside ? 0x1000 : 1, prot, &prot), "unprotect %d", k);
+        for (int i = 0; i < 20; i++) {
+            wsprintfW(name, L"TT_PROT_%d_%d", k, i);
+            SetEnvironmentVariableW(name, NULL);
+        }
+    }
+    CHECK(SetEnvironmentVariableW(L"TT_PROT_BIG", NULL), "delete");
+    CHECK(HeapValidate(GetProcessHeap(), 0, NULL), "the heap");
+    HeapFree(GetProcessHeap(), 0, w);
+
+    /* the process parameters themselves: nothing to publish to, but nobody dies of it */
+    BYTE **pp = (BYTE **)((BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock + (sizeof(void *) == 8 ? 0x20 : 0x10));
+    BYTE *old = *pp, *m = VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(m != NULL, "VirtualAlloc");
+    if (!m) return;
+    CHECK(SetEnvironmentVariableW(L"TT_PROT_PP", L"before"), "set");
+    memcpy(m, old, 0x440);
+    for (int k = 0; k < 2; k++) {
+        VirtualProtect(m, 0x2000, prots[k], &prot);
+        *pp = m;
+        SetEnvironmentVariableW(L"TT_PROT_PP", L"a longer value than the one there was before");
+        FreeEnvironmentStringsW(GetEnvironmentStringsW());
+        *pp = old;
+    }
+    CHECK(SetEnvironmentVariableW(L"TT_PROT_PP", L"after"), "set again");
+    EXPECT(L"TT_PROT_PP", L"after");
+    CHECK(SetEnvironmentVariableW(L"TT_PROT_PP", NULL), "delete");
+    VirtualFree(m, 0, MEM_RELEASE);
 }
 
 /* the program changes the name's '=' while others look the name up: found or not, never a copy past the entry's end
@@ -634,6 +692,7 @@ int main(void)
     test_env_basic();
     test_env_peb();
     test_env_concurrent();
+    test_env_protected();
     test_env_flip_eq();
     test_rng();
     test_faulting_page();
