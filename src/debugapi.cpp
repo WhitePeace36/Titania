@@ -687,7 +687,12 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered =
         if (sent && delivered) *delivered = true;
         if (alarm_left) alarm(alarm_left);
         if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
-        if (w.status != DBG_REPLY_LATER_) return w.status;
+        if (w.status != DBG_REPLY_LATER_) {
+            /* the caller drops ctx, but not the debug registers a debugger set at an event that is no exception (recorded q1440.event.*; an
+             * exception goes on with its context, the loader's breakpoint without) */
+            if (m->code != 1 && ctx && (ctx->ContextFlags & 0x10u)) tt_dr_restore(ctx);
+            return w.status;
+        }
         /* DBG_REPLY_LATER: the others went on and the lock is free; threads waiting with events of their own go first */
         if (__atomic_load_n(&ev_lock_word, __ATOMIC_ACQUIRE) == 2) {
             uint32_t s = __atomic_load_n(&ev_serial, __ATOMIC_ACQUIRE);
@@ -861,7 +866,8 @@ void tt_dbg_thread_start(tt_thread *t)
     void *sa = __atomic_load_n(&t->win32_start, __ATOMIC_ACQUIRE);
     m.a[1] = (uint64_t)(uintptr_t)t->teb; m.a[2] = (uint64_t)(uintptr_t)(sa ? sa : (void *)t->start);
     alignas(16) CONTEXT c;
-    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (changes are not taken) */
+    tt_thread_initial_context(t, &c);   /* at RtlUserThreadStart, as Windows shows it (only changed debug registers are taken) */
+    tt_dr_get(t, &c);                   /* (set before its start) */
     send_event(&m, &c);
 }
 void tt_dbg_thread_exit(tt_thread *t, DWORD code)
@@ -1004,11 +1010,22 @@ void tt_dbg_process_start(tt_module *main)
     dbg_msg m;
     int img;
     fill_process(&m, (DWORD)self->tid, (uint64_t)(uintptr_t)self->teb, (uint64_t)(uintptr_t)main->entry, &img);
-    alignas(16) CONTEXT c; capture(&c);
+    alignas(16) CONTEXT c, start; capture(&c);
     __atomic_store_n(&start_sent, 1, __ATOMIC_RELEASE);
     send_event(&m, &c, img);
-    for (const mod_info &i : modules_now(true)) { fill_dll(&m, i, (DWORD)self->tid); capture(&c); send_event(&m, &c, image_fd(i)); }
+    /* After its breakpoint the loader goes on with the context of the thread's start: debug registers that a debugger set after the first DLL
+     * (ntdll), at a later one or at the breakpoint, are gone (recorded q1440.event.at_first_breakpoint, q1440.change.write_A_watch) */
+    capture(&start);
+    bool first = true;
+    for (const mod_info &i : modules_now(true)) {
+        fill_dll(&m, i, (DWORD)self->tid);
+        send_event(&m, &c, image_fd(i));   /* (the first one: the thread has not run since CREATE_PROCESS) */
+        capture(&c);
+        if (first) start = c;
+        first = false;
+    }
     report_breakpoint(true);
+    tt_dr_restore(&start);
 }
 bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
@@ -1017,6 +1034,7 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
     if (d) {
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         extern void tt_xstate_ymm_set(CONTEXT *c, const uint8_t *ymmh);
+        extern void tt_dr_sanitize(CONTEXT *c);
         DWORD f = c->ContextFlags;
         const DWORD arch = TT_64 ? 0x00100000u : 0x00010000u;
         if (!set) {
@@ -1029,9 +1047,9 @@ bool tt_dbg_thread_context_ex(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
             DWORD sf = f & ~(DWORD)0x40;
             tt_context_copy(d, c, sf);
             d->ContextFlags = all | sf;
-            /* the thread's own at once: most events (the first breakpoint, a DLL, a string) drop their copy (bug: a debugger's hardware
-             * breakpoints were gone with it) */
-            if (sf & 0x10u) tt_dr_set(t, c);
+#ifdef __x86_64__
+            if (sf & 0x10u) tt_dr_sanitize(d);   /* read back at the event as Windows keeps them (recorded) */
+#endif
             if ((f & 0x40) && ymm && ymm->state) tt_xstate_ymm_set(d, ymm->h);
         }
     }

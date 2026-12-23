@@ -1,6 +1,6 @@
 /* Answers of the system that differed from recorded Windows 11 26100 ones (rows W19-65, W19-66, WW6-1, WW6-3 of the bug list).
  * One group per run: dr, modules, harderr, idle; log: what TITANIA_DEBUG=2 shall say;
- * break, debugger: rows WWA-2 and WWA-1 (what Windows documents, not recorded). "RUN18 CE" is the recording of the module list and of the message box,
+ * break, debugger: rows WWA-2 and WWA-1 (recorded: run18 p28_sweep277, p28_sweep278, p29_*). "RUN18 CE" is the recording of the module list and of the message box,
  * "own-tests" what Windows said to the lines of the tests named there. */
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
@@ -357,14 +357,15 @@ __asm__(".text\n.globl _guarded\n_guarded:\n\tpushl $_bp_frame\n\tpushl %fs:0\n\
 static volatile int went;
 static void __attribute__((noinline)) hw_1(void) { went++; }
 static void __attribute__((noinline)) hw_2(void) { went += 2; }
+static DWORD WINAPI hw_thread(void *p) { (void)p; hw_2(); return 0; }
 static int child(const char *what)
 {
     SetErrorMode(SEM_NOGPFAULTERRORBOX | SEM_FAILCRITICALERRORS);
     if (*what != 'd') { break_fn(atoi(what))(); return 1; }   /* no handler: the process ends */
-    hw_1();
     OutputDebugStringA("ww");
-    hw_2();
     break_fn(0)();
+    hw_1();
+    WaitForSingleObject(CreateThread(NULL, 0, hw_thread, NULL, 0, NULL), INFINITE);
     return went == 3 ? 7 : 1;
 }
 static HANDLE start(const char *what, DWORD flags, PROCESS_INFORMATION *pi)
@@ -399,48 +400,74 @@ static void test_break(void)
     }
     cur = "-";
 }
-static void set_bp(HANDLE t, int i, ULONG_PTR addr)
-{
-    CONTEXT c = { .ContextFlags = CONTEXT_DEBUG_REGISTERS };
-    CHECKX(GetThreadContext(t, &c), TRUE);
-    if (i) c.Dr1 = addr; else c.Dr0 = addr;
-    c.Dr7 |= (ULONG_PTR)1 << (2 * i);
-    CHECKX(SetThreadContext(t, &c), TRUE);
-}
-static void test_debugger(void)
+/* Where a debugger sets Dr0 (execute), what it reads there and at the thread's next event, and whether it hits: recorded on 26100, x64 and
+ * x86, p28_sweep277 q1440.event.at_* (armed_1, armed_execute_F_write_A) and p29_sweep282 q1440.change.write_A_watch.* */
+enum { AT_CREATE, AT_DLL_1, AT_DLL_2, AT_BREAK_1, AT_BREAK_2, AT_THREAD, AT_STRING, AT_COUNT };
+static const struct { const char *name; int hits, next; } dbg_case[AT_COUNT] = {   /* next: 0 all 0, 1 as set, 2 as set and the thread has run, -1 not recorded */
+    { "set at CREATE_PROCESS", 1, 1 }, { "set at the first LOAD_DLL", 1, 2 }, { "set at the second LOAD_DLL", 0, -1 }, { "set at the first breakpoint", 0, 0 },
+    { "set at the program's DebugBreak", 1, -1 }, { "set at CREATE_THREAD", 1, -1 }, { "set at a string's event", 1, 2 } };
+static void test_debugger_case(int at)
 {
     PROCESS_INFORMATION pi;
     DEBUG_EVENT ev;
-    ULONG_PTR f[2] = { (ULONG_PTR)hw_1, (ULONG_PTR)hw_2 };
-    int bps = 0, steps = 0;
+    ULONG_PTR f = at == AT_THREAD ? (ULONG_PTR)hw_2 : (ULONG_PTR)hw_1;
+    const DWORD ran = X64 ? 0x401 : 1;
+    int bps = 0, dlls = 0, steps = 0, is_set = 0;
     DWORD code = 0;
+    HANDLE t = NULL;
+    cur = dbg_case[at].name;
     if (!start("d", DEBUG_ONLY_THIS_PROCESS, &pi)) return;
     for (int n = 0; n < 500 && WaitForDebugEvent(&ev, 10000); n++) {
         DWORD go = DBG_CONTINUE;
+        int here = -1;
+        const EXCEPTION_RECORD *r = &ev.u.Exception.ExceptionRecord;
+        if (ev.dwDebugEventCode != CREATE_THREAD_DEBUG_EVENT && ev.dwDebugEventCode != EXIT_THREAD_DEBUG_EVENT) t = pi.hThread;
         if (ev.dwDebugEventCode == CREATE_PROCESS_DEBUG_EVENT) {
-            for (int i = 0; i < 2; i++) f[i] += (ULONG_PTR)ev.u.CreateProcessInfo.lpBaseOfImage - (ULONG_PTR)GetModuleHandleA(NULL);
+            f += (ULONG_PTR)ev.u.CreateProcessInfo.lpBaseOfImage - (ULONG_PTR)GetModuleHandleA(NULL);
             CloseHandle(ev.u.CreateProcessInfo.hFile);
-        } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) CloseHandle(ev.u.LoadDll.hFile);
-        else if (ev.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT) { cur = "set at a string's event"; set_bp(pi.hThread, 1, f[1]); }
+            here = AT_CREATE;
+        } else if (ev.dwDebugEventCode == LOAD_DLL_DEBUG_EVENT) {
+            CloseHandle(ev.u.LoadDll.hFile);
+            dlls++;
+            here = dlls == 1 ? AT_DLL_1 : dlls == 2 ? AT_DLL_2 : -1;
+        } else if (ev.dwDebugEventCode == CREATE_THREAD_DEBUG_EVENT) { t = ev.u.CreateThread.hThread; here = AT_THREAD; }
+        else if (ev.dwDebugEventCode == OUTPUT_DEBUG_STRING_EVENT) here = AT_STRING;
         else if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT) {
-            const EXCEPTION_RECORD *r = &ev.u.Exception.ExceptionRecord;
+            if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && at == AT_THREAD) t = OpenThread(THREAD_ALL_ACCESS, FALSE, ev.dwThreadId);
             CONTEXT c = { .ContextFlags = CONTEXT_CONTROL };
-            CHECKX(GetThreadContext(pi.hThread, &c), TRUE);
-            if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {   /* 1: the initial one; 2: DebugBreak */
+            CHECKX(GetThreadContext(t, &c), TRUE);
+            if (r->ExceptionCode == EXCEPTION_BREAKPOINT) {   /* 1: the loader's; 2: DebugBreak */
                 CHECKX(c.PCREG, (ULONG_PTR)r->ExceptionAddress + 1);
-                if (!bps++) { cur = "set at the first breakpoint"; set_bp(pi.hThread, 0, f[0]); }
+                here = !bps++ ? AT_BREAK_1 : AT_BREAK_2;
             } else if (r->ExceptionCode == EXCEPTION_SINGLE_STEP) {
-                CHECKX((ULONG_PTR)r->ExceptionAddress, f[steps & 1]); steps++;
+                CHECKX((ULONG_PTR)r->ExceptionAddress, f); steps++;
+                CONTEXT h = get_dr(t);
+                CHECKX(h.Dr0, f); CHECKX(h.Dr6, 0xFFFF0FF1); CHECKX(h.Dr7, ran);
                 c.EFlags |= 0x10000;   /* RF: go on over it */
-                CHECKX(SetThreadContext(pi.hThread, &c), TRUE);
+                CHECKX(SetThreadContext(t, &c), TRUE);
             } else go = DBG_EXCEPTION_NOT_HANDLED;
+        }
+        if (is_set == 1 && here >= 0) {
+            is_set = 2;
+            CONTEXT c = get_dr(t);
+            const int next = dbg_case[at].next;
+            if (next >= 0) { CHECKX(c.Dr0, next ? f : 0); CHECKX(c.Dr7, next == 2 ? ran : next); CHECKX(c.Dr6, next == 2 ? 0xFFFF0FF0 : 0); }
+        }
+        if (here == at) {
+            is_set = 1;
+            set_dr(t, f, 0, 0, 1);
+            CONTEXT c = get_dr(t);
+            CHECKX(c.Dr0, f); CHECKX(c.Dr1 | c.Dr2 | c.Dr3 | c.Dr6, 0); CHECKX(c.Dr7, 1);
         }
         CHECKX(ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, go), TRUE);
         if (ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT) { code = ev.u.ExitProcess.dwExitCode; break; }
     }
-    cur = "with a debugger";
-    CHECKX(bps, 2); CHECKX(steps, 2); CHECKX(code, 7);
+    CHECKX(is_set, at == AT_THREAD ? 1 : 2); CHECKX(bps, 2); CHECKX(steps, dbg_case[at].hits); CHECKX(code, 7);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+}
+static void test_debugger(void)
+{
+    for (int at = 0; at < AT_COUNT; at++) test_debugger_case(at);
     cur = "-";
 }
 
