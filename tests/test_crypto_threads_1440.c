@@ -10,6 +10,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <bcrypt.h>
+#include <psapi.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -467,6 +468,51 @@ static void fault_one(const char *name, fault_fn fn, void *obj)
     par(2, after_thread, &a);
     CHECK(a.ok == 2, "%s: the object after the fault", name);
 }
+/* a call left by an access violation gives back its references to the key: destroyed, the key is freed. No call shows a
+ * key that stays behind, the private memory does: some 700 bytes each */
+enum { LEAK = 256 << 10 };
+static volatile LONG g_leak_go, g_leak_done;
+static DWORD WINAPI leak_taker(void *p)
+{
+    LARGE_INTEGER f, a, b; DWORD old; (void)p;
+    QueryPerformanceFrequency(&f);
+    for (LONG n = 1;; n++) {
+        while (g_leak_go < n) { if (g_leak_go < 0) return 0; YieldProcessor(); }
+        QueryPerformanceCounter(&a);
+        do { YieldProcessor(); QueryPerformanceCounter(&b); } while (b.QuadPart - a.QuadPart < f.QuadPart / 20000);
+        VirtualProtect(g_big + LEAK - 4096, 4096, PAGE_NOACCESS, &old);
+        InterlockedExchange(&g_leak_done, n);
+    }
+}
+static SIZE_T private_bytes(void) { PROCESS_MEMORY_COUNTERS_EX m = { sizeof m }; GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&m, sizeof m); return m.PrivateUsage; }
+static void part_leak(void)
+{
+    enum { ROUNDS = 600 };
+    static const char *const names[] = { "CryptEncrypt", "CryptDecrypt" };
+    for (volatile int d = 0; d < 2; d++) {
+        volatile int faults = 0; volatile SIZE_T before = 0;
+        g_leak_go = g_leak_done = 0;
+        HANDLE t = CreateThread(NULL, 0, leak_taker, NULL, 0, NULL);
+        for (volatile int i = 0; i < ROUNDS; i++) {
+            DWORD n = LEAK, old;
+            volatile HCRYPTKEY k = capi_key(CALG_RC4, 16, 0);
+            if (i == ROUNDS / 5) { before = private_bytes(); faults = 0; }
+            if (!setjmp(g_jb)) {
+                g_leak_go = i + 1;
+                if (d) CryptDecrypt(k, 0, FALSE, 0, g_big, &n); else CryptEncrypt(k, 0, FALSE, 0, g_big, &n, n);
+            } else faults = faults + 1;
+            while (g_leak_done != i + 1) YieldProcessor();
+            VirtualProtect(g_big + LEAK - 4096, 4096, PAGE_READWRITE, &old);
+            CHECK(CryptDestroyKey(k), "%s: destroy", names[d]);
+        }
+        SIZE_T grown = private_bytes() - before;
+        g_leak_go = -1;
+        WaitForSingleObject(t, 5000); CloseHandle(t);
+        CHECK(faults > ROUNDS / 4, "%s: %d faults", names[d], faults);
+        CHECK((LONG_PTR)grown < faults * 350, "%s: %d keys left by a fault, %d KB more private memory", names[d], faults, (int)(grown >> 10));
+        printf("leak: %s: %d faults, %d KB\n", names[d], faults, (int)(LONG_PTR)grown / 1024);
+    }
+}
 static void part_fault(const char *only)
 {
     g_tid = GetCurrentThreadId();
@@ -502,6 +548,7 @@ static void part_fault(const char *only)
         { "SslHashHandshake", f_ssl_hash, (void *)sh }, { "CPHashData", f_dss_hash, (void *)dh },
         { "NCryptStreamUpdate", f_stream, &stream } };
     for (int i = 0; i < N(t); i++) if (!only || !strcmp(only, t[i].name)) fault_one(t[i].name, t[i].fn, t[i].o);
+    if (!only || !strcmp(only, "leak")) part_leak();
     BCryptDestroyKey(cbc); BCryptDestroyKey(gcm); BCryptDestroyHash(nh); CryptDestroyHash(h); CryptDestroyKey(k); ssl_free(sh, 0); p_stream_close(stream); desc_close(g_desc);
     RemoveVectoredExceptionHandler(veh);
     VirtualFree(g_big, 0, MEM_RELEASE);
