@@ -2761,30 +2761,39 @@ static bool region_overlaps_locked(uintptr_t lo, uintptr_t hi)
  * 9 ms, 18 ms for a view of 256 MB: a stutter). mremap moves the page tables elsewhere in microseconds and leaves the range
  * mapped and empty, so nothing else changes under the lock and nobody sees anything unfinished after it. (In those
  * microseconds a late access of another thread reads zeros; a late write is dropped with the range.) */
-static unsigned vm_away_count[2];   /* (tests) how often a move was tried, and in how many steps moved pages were freed */
+/* (tests) how often a move was tried, in how many steps moved pages were freed, and the most address space taken beyond a range */
+static unsigned vm_away_count[3];
 DWORD tt_test_vm_away(uintptr_t which)
 {
     const char *h = getenv("TITANIA_TEST_HOOKS");
-    return h && !strcmp(h, "1") ? __atomic_load_n(&vm_away_count[which & 1], __ATOMIC_RELAXED) : 0xFFFFFFFF;
+    return which < 3 && h && !strcmp(h, "1") ? __atomic_load_n(&vm_away_count[which], __ATOMIC_RELAXED) : 0xFFFFFFFF;
 }
-static int vm_away_test(void)   /* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7 */
+/* TITANIA_VM_TEST (tests). 1: pause before the pages are freed, 2: refuse, as before Linux 5.7, 4: late: a move is counted late,
+ * and an allocation that failed looks at the moves when they are over */
+static int vm_away_test(void)
 {
-    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : 0; }();
+    static const int v = [] { const char *m = getenv("TITANIA_VM_TEST"); return !m ? 0 : !strcmp(m, "pause") ? 1 : !strcmp(m, "refuse") ? 2 : !strcmp(m, "late") ? 5 : 0; }();
     return v;
 }
+static void vm_away_sleep(int ms) { timespec ts = { 0, ms * 1000000 }; nanosleep(&ts, NULL); }
 /* How many moves were begun (mem_lock) and how many are finished. i386: the pages take address space twice for a while */
 static uint32_t vm_away_begun, vm_away_done;
-/* An allocation found no room: the moves that are running are over when this returns true, and it may try once more. Not with
- * mem_lock, or any other lock that a free takes after it. */
-static bool vm_away_wait(void)
+uint32_t tt_vm_away_seen(void) { return sizeof(void *) == 8 ? 0 : __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE); }
+/* An allocation found no room, and tt_vm_away_seen was called before it looked: true when a move ended since then (those that are
+ * running are waited for), and it may try once more. Not with mem_lock, or any other lock that a free takes after it. */
+bool tt_vm_away_wait(uint32_t seen)
 {
     if (sizeof(void *) == 8) return false;
-    const uint32_t begun = __atomic_load_n(&vm_away_begun, __ATOMIC_ACQUIRE);
-    uint32_t done = __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE);
-    if (done == begun) return false;
-    for (; (int32_t)(begun - done) > 0; done = __atomic_load_n(&vm_away_done, __ATOMIC_ACQUIRE))
-        syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
-    return true;
+    const int e = errno;
+    auto now = [](const uint32_t *n) { return __atomic_load_n(n, __ATOMIC_ACQUIRE); };
+    if (vm_away_test() & 4) while (now(&vm_away_done) != now(&vm_away_begun)) vm_away_sleep(1);
+    mem_lock_enter();   /* (who looked without it may have met pages that were moved but not counted yet) */
+    const uint32_t begun = now(&vm_away_begun);
+    mem_lock_leave();
+    uint32_t done;
+    while ((int32_t)(begun - (done = now(&vm_away_done))) > 0) syscall(SYS_futex, &vm_away_done, FUTEX_WAIT_PRIVATE, done, NULL, NULL, 0);
+    errno = e;
+    return done != seen;
 }
 /* are 256 MB free beside [lo, hi)? (false, too, when the kernel cannot tell: before Linux 6.11) */
 static bool vm_room_beside(uintptr_t lo, uintptr_t hi)
@@ -2813,15 +2822,18 @@ struct vm_away {
     {
         /* a free place, aligned like the range (whole page tables move then). Only a hint: MREMAP_FIXED that fails can leave a
          * hole, which another thread's mapping may fill. i386: not where it would be scarce, others may want it meanwhile */
-        void *room = mmap(NULL, size + TABLE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        const size_t ask = size + TABLE;
+        void *room = mmap(NULL, ask, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (room == MAP_FAILED) return;
-        const bool scarce = sizeof(void *) == 4 && !vm_room_beside((uintptr_t)room, (uintptr_t)room + size + TABLE);
-        munmap(room, size + TABLE);
+        vm_away_count[2] = std::max(vm_away_count[2], (unsigned)(ask - size));
+        const bool scarce = sizeof(void *) == 4 && !vm_room_beside((uintptr_t)room, (uintptr_t)room + ask);
+        munmap(room, ask);
         if (scarce) return;
         int had = n;
         move((uintptr_t)a, (uintptr_t)room + (((uintptr_t)a - (uintptr_t)room) & (TABLE - 1)), size);
         if (had || !n) return;
         tt_nosuspend_enter();   /* (a thread terminated before drop would leave the memory behind) */
+        if (vm_away_test() & 4) vm_away_sleep(100);
         __atomic_fetch_add(&vm_away_begun, 1, __ATOMIC_RELEASE);
     }
 private:
@@ -2831,7 +2843,7 @@ private:
         __atomic_fetch_add(&vm_away_count[0], 1, __ATOMIC_RELAXED);
         tt_vm_hide_range((void *)to, size);   /* (first: a program that walks its address space must not find the pages there) */
         errno = EINVAL;
-        long p = vm_away_test() == 2 ? -1 : syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
+        long p = vm_away_test() & 2 ? -1 : syscall(SYS_mremap, a, size, size, MREMAP_MAYMOVE | MREMAP_DONTUNMAP, to);   /* (glibc before 2.41 drops the hint) */
         const bool pieces = p == -1 && errno == EFAULT;   /* several mappings */
         if (p != (long)to) tt_vm_unhide_range((void *)to, size);
         if (p != -1) {
@@ -2847,13 +2859,14 @@ private:
     __attribute__((noinline, cold)) void drop()
     {
         vm_changed();   /* (not only after the slow part: another process writes into what it remembers until it sees this) */
-        if (vm_away_test() == 1) { timespec ts = { 0, 200000000 }; nanosleep(&ts, NULL); }   /* (tests: what others can do meanwhile) */
+        if (vm_away_test() & 1) vm_away_sleep(200);   /* (tests: what others can do meanwhile) */
         for (int i = 0; i < n; i++) {
             /* munmap keeps the others' mmap and mprotect waiting as long as it frees pages, MADV_DONTNEED does not (before Linux
-             * 6.17 it lets them in between two steps). At most 17 steps, however little of the range is in use, and none ends
-             * within a huge page */
+             * 6.17 it lets them in between two steps: at most 16 MB each, up to 1 GB). At most 65 steps, however little of the
+             * range is in use, and none ends within a huge page */
             uintptr_t p = (uintptr_t)part[i].at;
-            const uintptr_t e = p + part[i].size, step = (part[i].size / 16 + TABLE - 1) & ~(TABLE - 1);
+            const size_t size = part[i].size, most = std::max(size / 64, std::min<size_t>(size / 16, 16u << 20));
+            const uintptr_t e = p + size, step = (most + TABLE - 1) & ~(TABLE - 1);
             for (uintptr_t next; p < e; p = next) {
                 const uintptr_t d = step - p % step;
                 next = e - p > d ? p + d : e;
@@ -3010,8 +3023,9 @@ static void *vm_map_try(void *addr, size_t size, int prot, unsigned flags)
 }
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags)
 {
+    const uint32_t seen = tt_vm_away_seen();
     void *p = vm_map_try(addr, size, prot, flags);
-    return p || !vm_away_wait() ? p : vm_map_try(addr, size, prot, flags);
+    return p || !tt_vm_away_wait(seen) ? p : vm_map_try(addr, size, prot, flags);
 }
 void tt_vm_unmap(void *addr, size_t size)
 {
@@ -3247,8 +3261,9 @@ static uintptr_t vm_find_try(size_t size, uintptr_t lo, uintptr_t hi, size_t ali
 }
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down)
 {
+    const uint32_t seen = tt_vm_away_seen();
     uintptr_t a = vm_find_try(size, lo, hi, align, top_down);
-    return a || !vm_away_wait() ? a : vm_find_try(size, lo, hi, align, top_down);
+    return a || !tt_vm_away_wait(seen) ? a : vm_find_try(size, lo, hi, align, top_down);
 }
 /* a new allocation (mem_lock held): at hint, or placed in [lo, hi] */
 static void *alloc_new_locked(void *hint, size_t size, DWORD type, DWORD prot, uintptr_t lo, uintptr_t hi, size_t align)
@@ -3676,11 +3691,12 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
          * requested pages of an unaligned addr); beyond_limit above keeps addr + bytes from wrapping */
         uintptr_t base = (uintptr_t)addr & ~0xFFFFul;
         if (addr) size = (((uintptr_t)addr + bytes + 0xFFF) & ~0xFFFul) - base;
+        const uint32_t seen = tt_vm_away_seen();
         res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);
         if (sizeof(void *) == 4 && !res) {
             const int e = errno;
             mem_lock_leave();
-            const bool again = vm_away_wait();
+            const bool again = tt_vm_away_wait(seen);
             mem_lock_enter();
             errno = e;
             if (again) res = alloc_new_locked((void *)base, size, type, prot, 0, 0, 0x10000);

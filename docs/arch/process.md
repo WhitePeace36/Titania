@@ -132,7 +132,8 @@ process and its children always see each other.
   - Freeing 4 MB or more (`VirtualFree`, `UnmapViewOfFile`, `DiscardVirtualMemory`; `vm_away`): under the memory lock the pages are
     only moved out of the range (`mremap` with `MREMAP_DONTUNMAP`, microseconds), the kernel frees them after it. Other
     threads' `VirtualAlloc` & co. do not wait for that (64 MB: 0.1 ms instead of 2 to 9 ms). The place the pages are moved to is
-    hidden from `VirtualQuery`. Not for ranges the kernel cannot move, and on i386 not where 256 MB would not stay free beside it.
+    hidden from `VirtualQuery`. Not for ranges the kernel cannot move, and on i386 not where 256 MB would not stay free beside it,
+    nor before Linux 6.11, where the kernel cannot tell.
     An i386 allocation that finds no room waits for the moves that are running and tries once more.
   - a released range is mapped afresh (`MAP_FIXED`), which is what makes "a free range is untouched
     `PROT_NONE`" true (an allocation there only changes the protection). If the kernel refuses

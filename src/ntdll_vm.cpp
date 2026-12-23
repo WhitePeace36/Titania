@@ -78,6 +78,8 @@ NTSTATUS tt_memory_unmap_refused(const void *p);   /* kernel32_vm.cpp */
 void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, bool commit_tail);   /* kernel32_vm.cpp */
 void tt_memory_section_put(void *sec);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
+uint32_t tt_vm_away_seen(void);   /* kernel32_vm.cpp */
+bool tt_vm_away_wait(uint32_t seen);   /* kernel32_vm.cpp */
 
 namespace {
 
@@ -315,7 +317,7 @@ NTSTATUS growth_status(uint64_t size)
  * mappings), so placed allocations first try where the last one with the same limits ended (gap_hint): a
  * program that allocates all its memory with a limit (LuaJIT: zero_bits = 1) pays one mmap per allocation,
  * like an unplaced one, and reads the list only when that address is taken. */
-uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down = false)
+uintptr_t find_gap_once(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down)
 {
     auto up = [&](uintptr_t v) { return (v + align - 1) & ~(uintptr_t)(align - 1); };
     uintptr_t cur = up(lo < 0x10000 ? 0x10000 : lo), found = 0;
@@ -366,6 +368,12 @@ uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool t
     close(fd);
     if (!done && fits(~(uintptr_t)0)) found = cur;   /* above the last mapping */
     return found;
+}
+uintptr_t find_gap(uintptr_t lo, uintptr_t hi, SIZE_T size, SIZE_T align, bool top_down = false)
+{
+    const uint32_t seen = tt_vm_away_seen();
+    uintptr_t at = find_gap_once(lo, hi, size, align, top_down);
+    return at || !tt_vm_away_wait(seen) ? at : find_gap_once(lo, hi, size, align, top_down);   /* (freed pages take address space for a moment) */
 }
 /* where the last placed allocation ended, and its limits: three words, read and written without a lock (a
  * mixed set is only a wrong guess: the address is checked against the caller's limits and mapped without

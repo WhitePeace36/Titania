@@ -3,7 +3,7 @@
  * With TITANIA_VM_TEST=pause the runtime waits 200 ms between "the range is free" and "the kernel has freed the pages".
  * Nobody may see the pages at the place they were moved to, and what the call does may not depend on the size of the address range.
  * With "refused" and TITANIA_VM_TEST=refuse the kernel does not move pages, as before Linux 5.7: they are freed the old way.
- * With "full" (i386) there is hardly any address space left.
+ * With "full" (i386) there is hardly any address space left; TITANIA_VM_TEST=late: an allocation that failed looks for the reason when it is gone.
  * A number runs one of the cases (enum below; then foreign_write, sparse). Run with "time", without that variable, it prints how long small and large frees take, and how long another thread waits for them (no verdict). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -196,7 +196,7 @@ static void foreign_write(void)
     CloseHandle(t); CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(done); CloseHandle(again);
 }
 
-/* how often the runtime tried to move pages (0), and in how many steps it freed moved ones (1) */
+/* how often the runtime tried to move pages (0), in how many steps it freed moved ones (1), and the most address space it took beyond a range (2) */
 static DWORD count(int which)
 {
     DWORD (WINAPI *hook)(void *, void *, DWORD) = (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "TitaniaSehGuardTest");
@@ -205,10 +205,10 @@ static DWORD count(int which)
     CHECK(n != 0xFFFFFFFF);
     return n;
 }
-/* A view of 4 GB (i386: 512 MB, there has to be room for it a second time) with 16 pages in it. Bug: the work was one step per 2 MB of address space */
-static void sparse(BOOL refused)
+/* A view with 16 pages in it. Bugs: the work was one step per 2 MB of address space; then 17 steps, however large (others may have to wait for a whole one) */
+static void sparse_view(ULONGLONG mb, DWORD least, BOOL refused)
 {
-    const ULONGLONG size = sizeof(void *) == 8 ? 4ull << 30 : 512ull << 20;
+    const ULONGLONG size = mb << 20;
     what = refused ? "sparse view, not moved" : "sparse view";
     HANDLE s = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)(size >> 32), (DWORD)size, NULL);
     CHECK(s);
@@ -218,20 +218,33 @@ static void sparse(BOOL refused)
     DWORD moves = count(0), steps = count(1);
     CHECK(UnmapViewOfFile(p));
     moves = count(0) - moves; steps = count(1) - steps;
-    printf("%s: %lu moves, %lu steps\n", what, (unsigned long)moves, (unsigned long)steps);
+    printf("%s, %u MB: %lu moves, %lu steps\n", what, (unsigned)mb, (unsigned long)moves, (unsigned long)steps);
     CHECK(moves == 1);   /* bug: on a kernel that never moves pages it was tried again for each half, down to 2 MB */
-    CHECK(refused ? steps == 0 : steps >= 1 && steps <= 17);
+    CHECK(refused ? steps == 0 : steps >= least && steps <= least + 1);   /* (one more where it does not start at a step's border) */
     CloseHandle(s);
+}
+static void sparse(BOOL refused)
+{
+    if (sizeof(void *) == 8) { sparse_view(4096, 64, refused); sparse_view(1024, 64, refused); }
+    else sparse_view(512, 32, refused);   /* (there has to be room for it a second time) */
+    sparse_view(256, 16, refused);
 }
 
 /* i386 (large address aware): the whole address space is in use but for one hole. Bugs: with 24 MB the pages were moved into it, and until
  * they were freed another thread could not allocate 20 MB; with 300 MB there is room for them, but not for 290 MB beside them */
-static void full(SIZE_T hole_mb, SIZE_T want_mb, BOOL view, DWORD moved)
+enum { PLAIN, VIEW, ALIGNED };
+static void full(SIZE_T hole_mb, SIZE_T want_mb, int how, DWORD moved)
 {
+    static const char *const whats[] = { "full address space", "full address space, view", "full address space, VirtualAlloc2" };
+    const BOOL view = how == VIEW;
+    MEM_ADDRESS_REQUIREMENTS req = { NULL, NULL, 0x10000 };
+    MEM_EXTENDED_PARAMETER param = { { MemExtendedParameterAddressRequirements, 0 }, { 0 } };
+    PVOID (WINAPI *alloc2)(HANDLE, PVOID, SIZE_T, ULONG, ULONG, MEM_EXTENDED_PARAMETER *, ULONG) = (void *)GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2");
     static void *chunk[1024];
     int chunks = 0;
     HANDLE section = view ? CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, (DWORD)(want_mb << 20), NULL) : NULL;
-    what = view ? "full address space, view" : "full address space"; mode = RELEASE; result = FALSE; ready = go = inside = 0;
+    param.Pointer = &req;
+    what = whats[how]; mode = RELEASE; result = FALSE; ready = go = inside = 0;
     CHECK((range = VirtualAlloc(NULL, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)) != NULL);
     void *between = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS), *hole = VirtualAlloc(NULL, hole_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
     CHECK(between && hole);
@@ -243,10 +256,13 @@ static void full(SIZE_T hole_mb, SIZE_T want_mb, BOOL view, DWORD moved)
     CHECK(chunks < 1024 && VirtualFree(hole, 0, MEM_RELEASE));
     const DWORD moves = count(0);
     go = 1;
-    while (state(range) != MEM_FREE) {}
-    void *p = view ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : VirtualAlloc(NULL, want_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
+    if (how == ALIGNED) { while (count(0) == moves && inside != 2) {} Sleep(20); }   /* (it looks without the memory lock: with "late" the free still has that) */
+    else while (state(range) != MEM_FREE) {}
+    void *p = view ? MapViewOfFile(section, FILE_MAP_READ, 0, 0, 0) : how == ALIGNED ? alloc2(NULL, NULL, want_mb << 20, MEM_RESERVE, PAGE_NOACCESS, &param, 1)
+            : VirtualAlloc(NULL, want_mb << 20, MEM_RESERVE, PAGE_NOACCESS);
     printf("%s, a hole of %u MB: %lu moves, %u MB %s\n", what, (unsigned)hole_mb, (unsigned long)(count(0) - moves), (unsigned)want_mb, p ? "allocated" : "refused");
     CHECK(p && count(0) - moves == moved);
+    CHECK(count(2) <= 2 << 20);   /* bug: 256 MB more than needed were reserved for a moment, which another thread may want in it */
     SetEvent(leave);
     CHECK(WaitForSingleObject(t, 20000) == WAIT_OBJECT_0 && result);
     CloseHandle(t);
@@ -328,9 +344,10 @@ int main(int argc, char **argv)
     if (argc > 5 && !strcmp(argv[1], "poke")) return poke(argv + 2);
     if (argc > 1 && !strcmp(argv[1], "refused")) { sparse(TRUE); special(); printf("VM FREE REFUSED OK\n"); return 0; }
     if (argc > 1 && !strcmp(argv[1], "full")) {
-        if (argc < 3 || atoi(argv[2]) == 0) full(24, 20, FALSE, 0);
-        if (argc < 3 || atoi(argv[2]) == 1) full(300, 290, FALSE, 1);
-        if (argc < 3 || atoi(argv[2]) == 2) full(300, 290, TRUE, 1);
+        if (argc < 3 || atoi(argv[2]) == 0) full(24, 20, PLAIN, 0);
+        if (argc < 3 || atoi(argv[2]) == 1) full(300, 290, PLAIN, 1);
+        if (argc < 3 || atoi(argv[2]) == 2) full(300, 290, VIEW, 1);
+        if (argc < 3 || atoi(argv[2]) == 3) full(300, 290, ALIGNED, 1);
         printf("VM FREE FULL OK\n");
         return 0;
     }
