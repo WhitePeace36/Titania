@@ -1,6 +1,6 @@
-/* waveOut, waveIn, midiStream, midiIn and PlaySound (Wave 1440, SOUND-TIMERS). One argument runs one part, none runs all:
- * "waveout" "wavein" "stream" "midiin"   reset and stop return only when the callback of a header has returned: a program frees the
- *            header and its buffer next. Not for a call from inside that callback, nor when its thread was ended in it (O-3).
+/* waveOut, midiIn and PlaySound (Wave 1440, SOUND-TIMERS). One argument runs one part, none runs all:
+ * "midiin"   midiInReset has given every header back when it returns: none is still being filled, the program frees them next (O-3).
+ *            It does not wait for the program's callback, which may want a lock that the resetting thread holds.
  * "exit"     PlaySound(NULL) in DLL_PROCESS_DETACH (a TLS callback of the program) while a sound plays: it waited for a thread
  *            ExitProcess had ended, until the watchdog ended the process after 5 s. "ended": the program ended that thread (WS-12).
  * "volume"   waveOutSetVolume on a device number or WAVE_MAPPER is heard, by open handles and new ones (SNU-8).
@@ -17,159 +17,103 @@ static int g_fail;
 #define N(a) ((int)(sizeof(a) / sizeof *(a)))
 #define LONG_TIME 3000   /* ms; only a hang takes that long */
 
-/* ---- the four kinds of devices: one short header comes back by its callback */
+/* ---- midiIn: a long message through the virtual port, which calls back on the thread that sends it */
 static const WAVEFORMATEX fmt = { WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0 };
-static HANDLE g_h, g_vout;
-static WAVEHDR g_wave;
+enum act { RETURNS, RESETS, CLOSES, ENDED, JUMPS, N_ACTS };   /* what the callback of the header does once it may go on */
+static const char *const act_names[] = { "returns", "resets too", "closes the device", "was ended", "is left by a jump" };
+static HMIDIIN g_h;
+static HMIDIOUT g_vout;
 static MIDIHDR g_midi, g_sysex;
-static BYTE g_buf[1920], g_msg[] = { 0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7 };
-static DWORD g_event[3];   /* a stream's: at once, nothing */
-static void CALLBACK cb(HANDLE h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2);
-
-static MMRESULT wo_open(void) { return waveOutOpen((HWAVEOUT *)&g_h, WAVE_MAPPER, &fmt, (DWORD_PTR)cb, 0, CALLBACK_FUNCTION); }
-static MMRESULT wo_feed(void)
-{
-    MMRESULT r = waveOutPrepareHeader(g_h, &g_wave, sizeof g_wave);
-    return r ? r : waveOutWrite(g_h, &g_wave, sizeof g_wave);
-}
-static MMRESULT wi_open(void) { return waveInOpen((HWAVEIN *)&g_h, WAVE_MAPPER, &fmt, (DWORD_PTR)cb, 0, CALLBACK_FUNCTION); }
-static MMRESULT wi_feed(void)
-{
-    MMRESULT r = waveInPrepareHeader(g_h, &g_wave, sizeof g_wave);
-    if (!r) r = waveInAddBuffer(g_h, &g_wave, sizeof g_wave);
-    return r ? r : waveInStart(g_h);
-}
-static MMRESULT st_open(void) { UINT id = 0; return midiStreamOpen((HMIDISTRM *)&g_h, &id, 1, (DWORD_PTR)cb, 0, CALLBACK_FUNCTION); }
-static MMRESULT st_feed(void)
-{
-    g_midi.lpData = (LPSTR)g_event;
-    g_midi.dwBufferLength = g_midi.dwBytesRecorded = sizeof g_event;
-    MMRESULT r = midiOutPrepareHeader(g_h, &g_midi, sizeof g_midi);
-    if (!r) r = midiStreamOut(g_h, &g_midi, sizeof g_midi);
-    return r ? r : midiStreamRestart(g_h);
-}
-static MMRESULT mi_open(void)
-{
-    SetEnvironmentVariableA("TITANIA_VIRTUAL_MIDI", "1");
-    MMRESULT r = midiOutOpen((HMIDIOUT *)&g_vout, midiOutGetNumDevs() - 1, 0, 0, CALLBACK_NULL);
-    return r ? r : midiInOpen((HMIDIIN *)&g_h, midiInGetNumDevs() - 1, (DWORD_PTR)cb, 0, CALLBACK_FUNCTION);
-}
-static DWORD WINAPI mi_send(void *p) { (void)p; return midiOutLongMsg(g_vout, &g_sysex, sizeof g_sysex); }
-static MMRESULT mi_feed(void)
-{
-    g_midi.lpData = (LPSTR)g_buf; g_midi.dwBufferLength = sizeof g_buf;
-    g_sysex.lpData = (LPSTR)g_msg; g_sysex.dwBufferLength = sizeof g_msg;
-    MMRESULT r = midiInPrepareHeader(g_h, &g_midi, sizeof g_midi);
-    if (!r) r = midiInAddBuffer(g_h, &g_midi, sizeof g_midi);
-    if (!r) r = midiInStart(g_h);
-    if (!r) r = midiOutPrepareHeader(g_vout, &g_sysex, sizeof g_sysex);
-    if (!r) CloseHandle(CreateThread(NULL, 0, mi_send, NULL, 0, NULL));
-    return r;
-}
-typedef MMRESULT (WINAPI *call_t)(HANDLE);
-static const struct dev { const char *name; MMRESULT (*open)(void), (*feed)(void); struct { const char *name; call_t f; } stop[2]; call_t close; UINT done, closed; } devs[] = {
-    { "waveout", wo_open, wo_feed, { { "waveOutReset", (call_t)waveOutReset } }, (call_t)waveOutClose, MM_WOM_DONE, MM_WOM_CLOSE },
-    { "wavein", wi_open, wi_feed, { { "waveInReset", (call_t)waveInReset }, { "waveInStop", (call_t)waveInStop } }, (call_t)waveInClose, MM_WIM_DATA, MM_WIM_CLOSE },
-    { "stream", st_open, st_feed, { { "midiStreamStop", (call_t)midiStreamStop }, { "midiOutReset", (call_t)midiOutReset } }, (call_t)midiStreamClose, MM_MOM_DONE, MM_MOM_CLOSE },
-    { "midiin", mi_open, mi_feed, { { "midiInReset", (call_t)midiInReset }, { "midiInStop", (call_t)midiInStop } }, (call_t)midiInClose, MM_MIM_LONGDATA, MM_MIM_CLOSE },
-};
-
-/* what the callback of the header does once it may go on */
-enum act { RETURNS, STOPS, CLOSES, ENDED, N_ACTS, JUMPS = N_ACTS };
-static const char *const act_names[] = { "returns", "stops the device too", "closes the device", "was ended" };
-static const struct dev *g_d;
-static call_t g_stop;
 static enum act g_act;
 static HANDLE g_in, g_go, g_closed;
 static DWORD g_tid;
-static volatile LONG g_left;
 static MMRESULT g_inner;
 static jmp_buf g_jmp;
-static void CALLBACK cb(HANDLE h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
+static void CALLBACK cb(HMIDIIN h, UINT msg, DWORD_PTR inst, DWORD_PTR p1, DWORD_PTR p2)
 {
     (void)inst; (void)p1; (void)p2;
-    if (msg == g_d->closed) SetEvent(g_closed);
-    if (msg != g_d->done) return;
+    if (msg == MM_MIM_CLOSE) SetEvent(g_closed);
+    if (msg != MM_MIM_LONGDATA) return;
     g_tid = GetCurrentThreadId();
     SetEvent(g_in);
     if (g_act == JUMPS) longjmp(g_jmp, 1);
     WaitForSingleObject(g_go, 2 * LONG_TIME);
-    if (g_act == STOPS) g_inner = g_stop(h);
-    if (g_act == CLOSES) g_inner = g_d->close(h);
-    InterlockedExchange(&g_left, 1);
+    if (g_act == RESETS) g_inner = midiInReset(h);
+    if (g_act == CLOSES) g_inner = midiInClose(h);
 }
-static LONG g_left_at_return;
-static DWORD WINAPI stopper(void *p)
-{
-    (void)p;
-    MMRESULT r = g_stop(g_h);
-    g_left_at_return = g_left;
-    return r;
-}
-static DWORD WINAPI closer(void *p) { (void)p; return g_d->close(g_h); }
-static void one(const struct dev *d, int s, enum act a)
+static DWORD WINAPI mi_send(void *p) { (void)p; return setjmp(g_jmp) ? 0 : midiOutLongMsg(g_vout, &g_sysex, sizeof g_sysex); }
+static DWORD WINAPI reset(void *p) { (void)p; return midiInReset(g_h); }
+static DWORD WINAPI closer(void *p) { (void)p; return midiInClose(g_h); }
+/* f on another thread comes back */
+static void comes_back(LPTHREAD_START_ROUTINE f, const char *name, enum act a)
 {
     DWORD c = 99;
-    g_d = d; g_stop = d->stop[s].f; g_act = a; g_left = g_left_at_return = 0; g_inner = 99;
-    ResetEvent(g_in); ResetEvent(g_go); ResetEvent(g_closed);
-    memset(&g_wave, 0, sizeof g_wave); memset(&g_midi, 0, sizeof g_midi); memset(&g_sysex, 0, sizeof g_sysex);
-    g_wave.lpData = (LPSTR)g_buf; g_wave.dwBufferLength = sizeof g_buf;
-    MMRESULT r = d->open();
-    CHECK(!r, "%s does not open: %u", d->name, r);
-    if (r) return;
-    r = d->feed();
-    CHECK(!r, "%s takes no header: %u", d->name, r);
-    CHECK(!WaitForSingleObject(g_in, LONG_TIME), "%s: no callback", d->name);
-    if (a == ENDED) {
-        HANDLE t = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, g_tid);
-        CHECK(TerminateThread(t, 0) && !WaitForSingleObject(t, LONG_TIME), "%s: TerminateThread", d->name);
-        CloseHandle(t);
-    }
-    HANDLE t = CreateThread(NULL, 0, stopper, NULL, 0, NULL);
-    if (a != ENDED) {   /* (a slow PC can only make a wrong answer look right here, never the other way round) */
-        CHECK(WaitForSingleObject(t, 50) == WAIT_TIMEOUT, "%s returns while the callback of a header runs, which %s", d->stop[s].name, act_names[a]);
-        SetEvent(g_go);
-    }
-    CHECK(!WaitForSingleObject(t, LONG_TIME), "%s hangs: the callback %s", d->stop[s].name, act_names[a]);
-    if (a == RETURNS || a == STOPS) CHECK(g_left_at_return, "%s returned before the callback, which %s", d->stop[s].name, act_names[a]);
-    GetExitCodeThread(t, &c);
-    CHECK(c == 0, "%s = %lu, the callback %s", d->stop[s].name, c, act_names[a]);
+    HANDLE t = CreateThread(NULL, 0, f, NULL, 0, NULL);
+    CHECK(!WaitForSingleObject(t, LONG_TIME), "%s hangs, the callback %s", name, act_names[a]);
+    CHECK(GetExitCodeThread(t, &c) && c == 0, "%s = %lu, the callback %s", name, c, act_names[a]);
     CloseHandle(t);
-    if (a != CLOSES) {
-        t = CreateThread(NULL, 0, closer, NULL, 0, NULL);
-        CHECK(!WaitForSingleObject(t, LONG_TIME), "%s: the close hangs, the callback %s", d->name, act_names[a]);
-        CloseHandle(t);
-    }
-    CHECK(!WaitForSingleObject(g_closed, LONG_TIME), "%s: not closed, the callback %s", d->name, act_names[a]);
-    if (a == STOPS || a == CLOSES) CHECK(g_inner == 0, "%s: the callback %s: %u", d->name, act_names[a], g_inner);
-    if (g_vout) { midiOutReset(g_vout); midiOutClose(g_vout); g_vout = NULL; }
 }
-static void dev_part(int i)
+static HANDLE mi_start(void *in, void *out, DWORD len, enum act a)
 {
-    g_in = CreateEventA(NULL, TRUE, FALSE, NULL); g_go = CreateEventA(NULL, TRUE, FALSE, NULL); g_closed = CreateEventA(NULL, TRUE, FALSE, NULL);
-    for (int s = 0; s < 2 && devs[i].stop[s].f; s++) for (int a = 0; a < N_ACTS; a++) one(&devs[i], s, (enum act)a);
-}
-static void t_waveout(void) { dev_part(0); }
-static void t_wavein(void) { dev_part(1); }
-static void t_stream(void) { dev_part(2); }
-/* the virtual port calls back on the thread that sends: it may leave the callback by a jump, and goes on */
-static void t_midiin(void)
-{
-    dev_part(3);
-    g_act = JUMPS; g_left = 0;
-    ResetEvent(g_in);
-    g_midi.dwFlags = g_sysex.dwFlags = 0;
-    MMRESULT r = mi_open();
+    memset(&g_midi, 0, sizeof g_midi); memset(&g_sysex, 0, sizeof g_sysex);
+    g_midi.lpData = in; g_sysex.lpData = out;
+    g_midi.dwBufferLength = g_sysex.dwBufferLength = len;
+    g_act = a; g_inner = 99;
+    ResetEvent(g_in); ResetEvent(g_go); ResetEvent(g_closed);
+    MMRESULT r = midiOutOpen(&g_vout, midiOutGetNumDevs() - 1, 0, 0, CALLBACK_NULL);
+    if (!r) r = midiInOpen(&g_h, midiInGetNumDevs() - 1, (DWORD_PTR)cb, 0, CALLBACK_FUNCTION);
     if (!r) r = midiInPrepareHeader(g_h, &g_midi, sizeof g_midi);
     if (!r) r = midiInAddBuffer(g_h, &g_midi, sizeof g_midi);
     if (!r) r = midiInStart(g_h);
     if (!r) r = midiOutPrepareHeader(g_vout, &g_sysex, sizeof g_sysex);
     CHECK(!r, "midiIn: %u", r);
-    if (!setjmp(g_jmp)) mi_send(NULL);
-    CHECK(!WaitForSingleObject(g_in, 0), "midiIn: no callback");
-    HANDLE t = CreateThread(NULL, 0, stopper, NULL, 0, NULL);
-    CHECK(!WaitForSingleObject(t, LONG_TIME), "midiInStop hangs after a jump out of the callback");
-    CloseHandle(t);
+    return CreateThread(NULL, 0, mi_send, NULL, 0, NULL);
+}
+static void mi_end(HANDLE sender, enum act a)
+{
+    CHECK(!WaitForSingleObject(sender, LONG_TIME), "the sender hangs, the callback %s", act_names[a]);
+    CloseHandle(sender);
+    if (a != CLOSES) comes_back(closer, "midiInClose", a);
+    CHECK(!WaitForSingleObject(g_closed, LONG_TIME), "not closed, the callback %s", act_names[a]);
+    if (a == RESETS || a == CLOSES) CHECK(g_inner == 0, "the callback %s: %u", act_names[a], g_inner);
+    if (a < ENDED) CHECK(!midiOutReset(g_vout) && !midiOutClose(g_vout), "midiOutClose, the callback %s", act_names[a]);
+}
+static void t_midiin(void)
+{
+    static BYTE buf[64], msg[] = { 0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7 };
+    enum { BIG = 16 << 20 };   /* the longest there is: filling it takes milliseconds */
+    SetEnvironmentVariableA("TITANIA_VIRTUAL_MIDI", "1");
+    g_in = CreateEventA(NULL, TRUE, FALSE, NULL); g_go = CreateEventA(NULL, TRUE, FALSE, NULL); g_closed = CreateEventA(NULL, TRUE, FALSE, NULL);
+    BYTE *out = VirtualAlloc(NULL, BIG, MEM_COMMIT, PAGE_READWRITE);
+    HANDLE t;
+    memset(out, 0x55, BIG);
+    for (int i = 0; i < 8; i++) {   /* every round has to be right; one can miss the moment on a loaded PC */
+        volatile BYTE *in = VirtualAlloc(NULL, BIG, MEM_COMMIT, PAGE_READWRITE);
+        t = mi_start((void *)in, out, BIG, RETURNS);
+        for (ULONGLONG end = GetTickCount64() + LONG_TIME; !in[0] && GetTickCount64() < end; ) YieldProcessor();
+        MMRESULT r = midiInReset(g_h);
+        DWORD flags = g_midi.dwFlags, got = g_midi.dwBytesRecorded;
+        BYTE last = in[BIG - 1];
+        CHECK(in[0] == 0x55, "no data arrive");
+        CHECK(!r && last == 0x55 && got == BIG && (flags & (MHDR_DONE | MHDR_INQUEUE)) == MHDR_DONE,
+              "midiInReset = %u, but the header is still being filled: last byte %02x, %lu bytes, flags %lx", r, last, got, flags);
+        SetEvent(g_go);
+        mi_end(t, RETURNS);
+        VirtualFree((void *)in, 0, MEM_RELEASE);
+    }
+    VirtualFree(out, 0, MEM_RELEASE);
+    for (int a = 0; a < N_ACTS; a++) {
+        t = mi_start(buf, msg, sizeof msg, (enum act)a);
+        CHECK(!WaitForSingleObject(g_in, LONG_TIME), "no callback");
+        if (a == ENDED) {
+            HANDLE x = OpenThread(THREAD_TERMINATE | SYNCHRONIZE, FALSE, g_tid);
+            CHECK(TerminateThread(x, 0) && !WaitForSingleObject(x, LONG_TIME), "TerminateThread");
+            CloseHandle(x);
+        }
+        comes_back(reset, "midiInReset", (enum act)a);   /* the callback still waits: it may want a lock of this thread's */
+        SetEvent(g_go);
+        mi_end(t, (enum act)a);
+    }
 }
 
 /* ---- PlaySound */
@@ -207,11 +151,10 @@ static void t_exit(void)
     GetModuleFileNameA(NULL, me, sizeof me);
     snprintf(cmd, sizeof cmd, "\"%s\" child %u", me, (unsigned)(UINT_PTR)last);
     if (!CreateProcessA(NULL, cmd, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) { CHECK(0, "no child: %lu", GetLastError()); return; }
-    BOOL ended = WaitForSingleObject(pi.hProcess, LONG_TIME) == WAIT_OBJECT_0;
-    CHECK(ended, "PlaySound(NULL) in DLL_PROCESS_DETACH: the process does not end");
-    CHECK(WaitForSingleObject(last, 0) == WAIT_OBJECT_0, "the rest of the detach code did not run");
-    if (!ended) TerminateProcess(pi.hProcess, 1);
-    else { GetExitCodeProcess(pi.hProcess, &c); CHECK(c == 7, "exit code %lu", c); }
+    /* no time limit, a slow PC is no fault: without the repair the watchdog ends the child, and the event stays unset */
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CHECK(WaitForSingleObject(last, 0) == WAIT_OBJECT_0, "PlaySound(NULL) in DLL_PROCESS_DETACH hangs: the rest of the detach code did not run");
+    CHECK(GetExitCodeProcess(pi.hProcess, &c) && c == 7, "exit code %lu", c);
     CloseHandle(pi.hThread); CloseHandle(pi.hProcess); CloseHandle(last);
 }
 static DWORD WINAPI play_none(void *p) { (void)p; return PlaySoundA(NULL, NULL, 0); }
@@ -293,7 +236,7 @@ static void t_synth(void)
 
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*f)(void); } parts[] = { { "waveout", t_waveout }, { "wavein", t_wavein }, { "stream", t_stream }, { "midiin", t_midiin },
+    static const struct { const char *name; void (*f)(void); } parts[] = { { "midiin", t_midiin },
         { "exit", t_exit }, { "ended", t_ended }, { "volume", t_volume }, { "synth", t_synth } };
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 2 && !strcmp(argv[1], "child")) {

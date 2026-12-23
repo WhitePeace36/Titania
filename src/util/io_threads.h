@@ -5,7 +5,6 @@
  *   enter/leave   under the object's lock; leave does nothing, and says false, for a thread that was already dropped
  *   drop_ended    under the object's lock: forgets the threads that have ended, calls gone(tid) for each
  *   wait_out      under the object's lock: until every thread has left or ended
- *   wait_others   the same, but no wait at all for a thread that is in it itself (a call out of the program's callback)
  *   tt_cond_wait_look   the wait of a loop that calls drop_ended: an ended thread signals nothing, so look now and then
  */
 #ifndef TT_IO_THREADS_H
@@ -45,10 +44,6 @@ struct tt_io_threads {
             drop_ended([](pid_t) {});
             if (idle()) return;
         }
-    }
-    void wait_others(pthread_cond_t *c, pthread_mutex_t *m)
-    {
-        if (std::find(tids.begin(), tids.end(), tt_current()->tid) == tids.end()) wait_out(c, m);
     }
 };
 
