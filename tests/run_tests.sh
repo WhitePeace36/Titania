@@ -4593,6 +4593,12 @@ run "test_script_speed_1440 speed (PERF-9: instructions for one turn of a JScrip
     each js 0 1000 60000; each vbs 0 1000 60000; each shift 1000 4000 100000; each redim 1000 4000 2000   # were 81000, 142000, 585000 and 56000, on i386 more
     echo "SCRIPT SPEED COUNTED"'
 run "test_nt_calls_1440 (VirtualUnlock without reading a list of all memory, instructions counted; new objects in a directory with an empty DACL, a link over a directory, NtCreateEventPair and EnableThreadProfiling with a bad pointer, as recorded on Windows)" "TEST_NT_CALLS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 python3 -I ../../tests/step_count.py ../titania test_nt_calls_1440.exe
+run "test_graphs_1440 ended (a thread ended in SetSyncSource, Run, Pause or Stop leaves no lock behind and the position runs on)" "GRAPHS ended OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe ended
+run "test_graphs_1440 wait (Stop waits once, a second at most, for a Pause that waits for its thread)" "GRAPHS wait OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe wait
+run "test_graphs_1440 seek (Stop during another thread's seek keeps the new position)" "GRAPHS seek OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe seek
+run "test_graphs_1440 run (Run and Pause during another thread's Stop come after it; Run on a thread that Stop waits for ends within two seconds, the graph stopped)" "GRAPHS run OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe run
+run "test_graphs_1440 sound (the audio renderers open the device of their property bag; the sound devices have a name each and come back out of a stream)" "GRAPHS sound OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_graphs_1440.exe sound
+run "test_graphs_1440 overlay (IOverlay of an unconnected video renderer as recorded on Windows)" "GRAPHS overlay OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_graphs_1440.exe overlay
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

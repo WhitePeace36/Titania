@@ -1939,6 +1939,25 @@ public:
     HRESULT WINAPI Write(const WCHAR *name, VARIANT *var) override;
 };
 
+struct ISeqStream_ds : tt::IUnknown {
+    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
+};
+TT_GUID(IID_ISeqStream_ds, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+
+/* the stream a program saves to or loads from, referenced */
+static HRESULT seq_stream_of(void *pStm, ISeqStream_ds **out)
+{
+    if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
+    ISeqStream_ds *stm = nullptr;
+    HRESULT hr;
+    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
+    if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
+    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
+    *out = stm;
+    return S_OK;
+}
+
 class DeviceMonikerParse final : public ttcom::IParseDisplayName {
 public:
     DeviceMonikerImpl *owner_;
@@ -1997,8 +2016,9 @@ public:
         return S_OK;
     }
     HRESULT WINAPI IsDirty() override { return S_FALSE; }
-    HRESULT WINAPI Load(void *stm) override { return stm ? S_OK : E_POINTER; }
-    HRESULT WINAPI Save(void *stm, BOOL) override { return stm ? S_OK : E_POINTER; }
+    /* what a program keeps of the device its user chose: the display name with its 0 (bug: nothing) */
+    HRESULT WINAPI Load(void *stm) override;
+    HRESULT WINAPI Save(void *stm, BOOL) override;
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
     {
         if (!sz || !tt_mem_writable(sz, sizeof(*sz))) return E_POINTER;
@@ -2023,24 +2043,22 @@ public:
             wrap->Release();
             return hr;
         }
-        if (target_clsid_ == CLSID_AVICo) {
-            tt::IUnknown *obj = nullptr;
-            HRESULT hr = co_create_helper(target_clsid_, IID_IUnknown, (void **)&obj);
-            if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
-            IPersistPropertyBag_ *ppb = nullptr;
-            if (obj->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) >= 0 && ppb) {
-                IPropertyBag_ *bag = nullptr;
-                if (BindToStorage(nullptr, nullptr, IID_IPropertyBag_, (void **)&bag) >= 0 && bag) {
-                    (void)ppb->Load(bag, nullptr);
-                    bag->Release();
-                }
-                ppb->Release();
+        /* the filter learns from the bag which device it is (bug: only the AVI compressor did, a sound device was ignored) */
+        tt::IUnknown *obj = nullptr;
+        HRESULT hr = co_create_helper(target_clsid_, IID_IUnknown, (void **)&obj);
+        if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
+        IPersistPropertyBag_ *ppb = nullptr;
+        if (obj->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) >= 0 && ppb) {
+            IPropertyBag_ *bag = nullptr;
+            if (BindToStorage(nullptr, nullptr, IID_IPropertyBag_, (void **)&bag) >= 0 && bag) {
+                (void)ppb->Load(bag, nullptr);
+                bag->Release();
             }
-            hr = obj->QueryInterface(g, out);
-            obj->Release();
-            return hr;
+            ppb->Release();
         }
-        return co_create_helper(target_clsid_, g, out);
+        hr = obj->QueryInterface(g, out);
+        obj->Release();
+        return hr;
     }
     HRESULT WINAPI BindToStorage(ttcom::IBindCtx *, ttcom::IMoniker *, const GUID &riid, void **out) override
     {
@@ -2219,7 +2237,7 @@ public:
                     if (!fdata.empty())
                         props.push_back({ u"FilterData", (VARTYPE)(VT_ARRAY | VT_UI1), {}, 0, std::move(fdata) });
                 }
-            } else if (is_cm && cat == CLSID_AudioRendererCategory) {
+            } else if (cat == CLSID_AudioRendererCategory) {
                 /* @device:cm:{E0F158E1-...}\DirectSound: {GUID} or \<FriendlyName> */
                 struct DsDev { GUID guid; std::u16string name; };
                 struct DsEnum {
@@ -2461,6 +2479,46 @@ public:
     }
 };
 
+HRESULT WINAPI DeviceMonikerImpl::Save(void *pStm, BOOL)
+{
+    ISeqStream_ds *stm = nullptr;
+    if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
+    const ULONG bytes = (ULONG)((display_name_.size() + 1) * sizeof(char16_t));
+    ULONG wr = 0;
+    HRESULT hr;
+    { tt::AppCall ac; hr = stm->Write(display_name_.c_str(), bytes, &wr); }
+    tt::com_release_safe(stm);
+    return hr < 0 ? hr : wr == bytes ? S_OK : E_FAIL;
+}
+HRESULT WINAPI DeviceMonikerImpl::Load(void *pStm)
+{
+    if (pStm && !display_name_.empty()) return S_OK;   /* a moniker does not change: others may be reading it */
+    ISeqStream_ds *stm = nullptr;
+    if (HRESULT hr = seq_stream_of(pStm, &stm); hr < 0) return hr;
+    HRESULT hr = S_OK;
+    std::u16string name;
+    while (hr >= 0) {
+        char16_t c = 0;
+        ULONG got = 0;
+        { tt::AppCall ac; hr = stm->Read(&c, sizeof c, &got); }
+        if (hr < 0 || (got == sizeof c && !c)) break;
+        if (got != sizeof c || name.size() >= 2047) hr = E_FAIL;
+        else name += c;
+    }
+    tt::com_release_safe(stm);
+    if (hr < 0) return hr;
+    ttcom::IMoniker *mk = nullptr;
+    hr = ParseDisplayName(nullptr, nullptr, (WCHAR *)name.data(), nullptr, &mk);
+    if (hr < 0) return hr;
+    auto *m = static_cast<DeviceMonikerImpl *>(mk);
+    category_ = m->category_;
+    target_clsid_ = m->target_clsid_;
+    is_dmo_ = m->is_dmo_;
+    props_ = std::move(m->props_);
+    display_name_ = std::move(name);
+    mk->Release();
+    return S_OK;
+}
 HRESULT WINAPI DeviceMonikerParse::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI DeviceMonikerParse::AddRef() { return owner_->AddRef(); }
 ULONG WINAPI DeviceMonikerParse::Release() { return owner_->Release(); }
@@ -2734,9 +2792,21 @@ static DeviceMonikerImpl *make_filter_moniker(const GUID &cat, const GUID &targe
     return new (std::nothrow) DeviceMonikerImpl(cat, target_clsid, std::move(disp), std::move(props));
 }
 
+/* the device a display name stands for (nullptr: none) */
+static DeviceMonikerImpl *moniker_of_name(std::u16string name)
+{
+    auto *parser = new (std::nothrow) DeviceMonikerImpl();
+    if (!parser) return nullptr;
+    ttcom::IMoniker *mk = nullptr;
+    parser->ParseDisplayName(nullptr, nullptr, (WCHAR *)name.data(), nullptr, &mk);
+    parser->Release();
+    auto *m = static_cast<DeviceMonikerImpl *>(mk);
+    if (m && m->target_clsid_ == GUID_NULL_) { m->Release(); return nullptr; }
+    return m;
+}
+
 /* Query real PipeWire audio endpoints via MMDevAPI (IMMDeviceEnumerator) */
-static void collect_wasapi_audio_devices(int flow, const GUID &cat, const GUID &filter_clsid,
-                                         std::vector<DeviceMonikerImpl *> &out)
+static void collect_wasapi_audio_devices(int flow, const GUID &cat, std::vector<DeviceMonikerImpl *> &out)
 {
     tt_wasapi::IMMDeviceEnumerator *en = nullptr;
     if (tt_com_create(tt_wasapi::CLSID_MMDeviceEnumerator, tt_wasapi::IID_IMMDeviceEnumerator, (void **)&en) < 0 || !en)
@@ -2749,6 +2819,21 @@ static void collect_wasapi_audio_devices(int flow, const GUID &cat, const GUID &
                 tt_wasapi::IMMDevice *dev = nullptr;
                 if (coll->Item(i, &dev) < 0 || !dev) continue;
                 std::u16string name;
+                if (flow == 0) {
+                    /* a wave device and a DirectSound device each, named by the endpoint's GUID (bug: all had the name and the
+                     * filter of the default device, so whichever the user chose, that one played) */
+                    WCHAR *id = nullptr;
+                    if (dev->GetId(&id) >= 0 && id) {
+                        safe_read_wstr(id, 256, &name);
+                        tt_CoTaskMemFree(id);
+                    }
+                    dev->Release();
+                    const size_t dot = name.find(u"}.");
+                    if (dot == std::u16string::npos) continue;
+                    for (const char16_t *kind : { u"\\wave:", u"\\DirectSound:" })
+                        if (auto *m = moniker_of_name(u"@device:sw:" + guid_to_u16(cat) + kind + name.substr(dot + 2))) out.push_back(m);
+                    continue;
+                }
                 tt_wasapi::IPropertyStore *ps = nullptr;
                 if (dev->OpenPropertyStore(0 /* STGM_READ */, &ps) >= 0 && ps) {
                     PROPVARIANT pv{};
@@ -2760,11 +2845,11 @@ static void collect_wasapi_audio_devices(int flow, const GUID &cat, const GUID &
                     ps->Release();
                 }
                 if (name.empty()) {
-                    name = (flow == 0) ? u"PipeWire Audio Output" : u"PipeWire Audio Input";
+                    name = u"PipeWire Audio Input";
                 }
                 std::vector<PropEntry> extra;
-                extra.push_back({ flow == 0 ? u"WaveOutId" : u"WaveInID", VT_I4, {}, (LONG)i });
-                DeviceMonikerImpl *m = make_filter_moniker(cat, filter_clsid, name, std::move(extra));
+                extra.push_back({ u"WaveInID", VT_I4, {}, (LONG)i });
+                DeviceMonikerImpl *m = make_filter_moniker(cat, CLSID_AudioRecord, name, std::move(extra));
                 if (m) out.push_back(m);
                 dev->Release();
             }
@@ -2938,7 +3023,7 @@ public:
             if (auto *m = make_filter_moniker(cat, CLSID_AudioRender, u"Default WaveOut Device",
                                               { { u"WaveOutId", VT_I4, {}, -1 } }))
                 list.push_back(m);
-            collect_wasapi_audio_devices(0 /* eRender */, cat, CLSID_DSoundRender, list);
+            collect_wasapi_audio_devices(0 /* eRender */, cat, list);
             pthread_mutex_lock(&g_reg_lock);
             seed_builtin_filters_locked();
             std::vector<FilterRegEntry> snap;
@@ -2955,7 +3040,7 @@ public:
             }
             collect_reg_sw_instances(cat, list);
         } else if (cat == CLSID_AudioInputDeviceCategory) {
-            collect_wasapi_audio_devices(1 /* eCapture */, cat, CLSID_AudioRecord, list);
+            collect_wasapi_audio_devices(1 /* eCapture */, cat, list);
             if (list.empty()) {
                 if (auto *m = make_filter_moniker(cat, CLSID_AudioRecord, u"Default Audio Capture Device",
                                                   { { u"WaveInID", VT_I4, {}, 0 } }))
@@ -12145,12 +12230,6 @@ struct ISpecifyPropertyPages_ : tt::IUnknown {
 TT_GUID(IID_IPersistMediaPropertyBag_, 0x5738e040, 0xb67f, 0x11d0, 0xbd, 0x4d, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
 TT_GUID(IID_ISpecifyPropertyPages_,    0xb196b28b, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
 
-struct ISeqStream_ds : tt::IUnknown {
-    virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
-    virtual HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) = 0;
-};
-TT_GUID(IID_ISeqStream_ds, 0x0c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
-
 class FileWriterPersistStream final : public IPersistStream_ {
 public:
     FileWriterFilter *owner_;
@@ -12320,12 +12399,9 @@ HRESULT WINAPI FileWriterPersistStream::IsDirty()
 }
 HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
 {
-    if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
     ISeqStream_ds *stm = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
-    if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
+    HRESULT hr = seq_stream_of(pStm, &stm);
+    if (hr < 0) return hr;
     DWORD hdr[3] = {};
     ULONG got = 0;
     { tt::AppCall ac; hr = stm->Read(hdr, sizeof(hdr), &got); }
@@ -12352,12 +12428,9 @@ HRESULT WINAPI FileWriterPersistStream::Load(void *pStm)
 }
 HRESULT WINAPI FileWriterPersistStream::Save(void *pStm, BOOL fClearDirty)
 {
-    if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
     ISeqStream_ds *stm = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
-    if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
+    HRESULT hr = seq_stream_of(pStm, &stm);
+    if (hr < 0) return hr;
     DWORD mode = 0;
     std::u16string path;
     {
@@ -14486,12 +14559,9 @@ ULONG WINAPI DmoWrapperPersistStreamTearOff::AddRef() { return owner_->AddRef();
 ULONG WINAPI DmoWrapperPersistStreamTearOff::Release() { return owner_->Release(); }
 HRESULT WINAPI DmoWrapperPersistStreamTearOff::Load(void *pStm)
 {
-    if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
     ISeqStream_ds *stm = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
-    if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
+    HRESULT hr = seq_stream_of(pStm, &stm);
+    if (hr < 0) return hr;
     GUID g[2]{};
     ULONG got = 0;
     { tt::AppCall ac; hr = stm->Read(g, sizeof(g), &got); }
@@ -14502,12 +14572,9 @@ HRESULT WINAPI DmoWrapperPersistStreamTearOff::Load(void *pStm)
 }
 HRESULT WINAPI DmoWrapperPersistStreamTearOff::Save(void *pStm, BOOL)
 {
-    if (!pStm || !tt_probe_com_iface(pStm)) return E_POINTER;
     ISeqStream_ds *stm = nullptr;
-    HRESULT hr = E_NOINTERFACE;
-    { tt::AppCall ac; hr = static_cast<tt::IUnknown *>(pStm)->QueryInterface(IID_ISeqStream_ds, (void **)&stm); }
-    if (hr < 0 || !stm) return hr < 0 ? hr : E_NOINTERFACE;
-    if (!tt_probe_com_iface(stm, 5, true)) { tt::com_release_safe(stm); return E_FAIL; }
+    HRESULT hr = seq_stream_of(pStm, &stm);
+    if (hr < 0) return hr;
     GUID g[2]{};
     {
         tt::ScopedLock l(owner_->lock_);
