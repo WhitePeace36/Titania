@@ -2238,13 +2238,13 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         if (nl) memcpy(n.data(), b + hdr, nl);
         if (n.find(u'\0') != std::u16string::npos) return io->Status = ST_OBJECT_NAME_INVALID;   /* sweep194 rename.* (bug: "there<NUL>ev" replaced the file "there") */
         HANDLE root = NULL; memcpy(&root, b + P, sizeof root);
-        char *ux;
+        char *ux = nullptr;
+        std::u16string dst;
         if (!root && !n.empty() && n[0] != u'\\') {   /* a relative name without a root: the file's own directory */
             std::string dir = src.substr(0, src.rfind('/'));
             std::string rel = utf8(n);
             for (char &c : rel) if (c == '\\') c = '/';
-            ux = tt_win_to_unix(tt::U8((const WCHAR *)win_name(dir + "/" + rel).c_str()));
-            if (!ux) return io->Status = ST_OBJECT_PATH_NOT_FOUND;
+            dst = win_name(dir + "/" + rel);
         } else {
             if (root) {
                 std::u16string dp;
@@ -2270,7 +2270,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 }
             }
             tt_oa oac = { sizeof(OBJECT_ATTRIBUTES_), root, 0, NULL, NULL, true, n };
-            std::u16string dst; NTSTATUS_ s = nt_to_win32_oa(oac, dst);
+            NTSTATUS_ s = nt_to_win32_oa(oac, dst);
             if (s) return io->Status = s;
             if (istarts(dst, "\\\\.\\")) {   /* a device, what "nul" and "C:\dir\nul" are, is no new name (sweep116 devnames.*; bug: a file "nul") */
                 const std::u16string dev = dst.substr(4);
@@ -2280,12 +2280,10 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
                 bool other = is("NUL") || is("CONIN$") || is("CONOUT$") || is("pipe") || istarts(dev, "pipe\\");
                 return io->Status = port ? ST_OBJECT_NAME_NOT_FOUND : con || volume ? ST_INVALID_PARAMETER : other ? (NTSTATUS_)0xC00000D4 /* STATUS_NOT_SAME_DEVICE */ : ST_OBJECT_PATH_NOT_FOUND;
             }
-            extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);
-            char *u8 = tt_w2u((const WCHAR *)dst.c_str(), -1);
-            DWORD aerr = u8 ? tt_ads_resolve_unix(u8, &ux, nullptr, nullptr) : ERROR_NOT_ENOUGH_MEMORY;
-            free(u8);
-            if (aerr) return io->Status = win32_to_status(aerr);
         }
+        extern DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix);   /* file_path.cpp */
+        const std::string written = utf8(dst);
+        if (DWORD e = tt_new_name_resolve_unix(written.c_str(), &ux)) return io->Status = win32_to_status(e);
         if (cls == 11 || cls == 72) {   /* FileLinkInformation(Ex): another name, the handle stays where it is */
             extern NTSTATUS tt_share_link(tt_object *o, const char *dst, ULONG flags, const char *cased_dst);
             std::string cased;

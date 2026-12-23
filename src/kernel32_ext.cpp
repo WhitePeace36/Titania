@@ -353,6 +353,7 @@ static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
 WCHAR *tt_rtl_full_alloc(const WCHAR *name, size_t *file_off, size_t *raw);   /* rtl_path.cpp */
 static char *w2unix(const WCHAR *w) { char *u = tt_w2u(w, -1); char *x = tt_win_to_unix(u); free(u); return x; }
 extern DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads);   /* file_path.cpp */
+extern DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix);   /* file_path.cpp */
 extern ULONG tt_link_mark_get(const char *path, const struct stat *ls, bool *dir);   /* file_path.cpp */
 extern void tt_link_mark_set(const char *path, ULONG tag, bool dir);   /* file_path.cpp */
 extern void tt_link_rtarget_set(const char *path, uint32_t flags, const std::string &sub, const std::string &print);   /* file_path.cpp */
@@ -364,7 +365,7 @@ static WINAPI BOOL tt_CreateHardLinkW(const WCHAR *link, const WCHAR *target, vo
     if (!link || !target) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     char *lu = tt_w2u(link, -1), *tu = tt_w2u(target, -1);
     char *l = nullptr, *t = nullptr;
-    DWORD le = lu ? tt_ads_resolve_unix(lu, &l, nullptr, nullptr) : ERROR_PATH_NOT_FOUND;
+    DWORD le = lu ? tt_new_name_resolve_unix(lu, &l) : ERROR_PATH_NOT_FOUND;
     DWORD te = !le ? (tu ? tt_ads_resolve_unix(tu, &t, nullptr, nullptr) : ERROR_PATH_NOT_FOUND) : 0;
     free(lu); free(tu);
     if (le || te) { free(l); free(t); return set_error_ret(le ? le : te, FALSE); }

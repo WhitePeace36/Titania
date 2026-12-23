@@ -219,6 +219,16 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
 {
     return tt_ads_resolve_unix_ex(wpath, nullptr, 0, out_unix, out_base_unix, is_ads, nullptr, nullptr);
 }
+/* the host path of a new name for a file (rename, link). A stream, in any spelling ("there:x", "there::$DATA"), is no such name:
+ * the call succeeded and the whole file became a stream of "there" (bug, DATA LOSS). The error code is not recorded (question 235). */
+DWORD tt_new_name_resolve_unix(const char *wpath, char **out_unix)
+{
+    const char *c = strrchr(wpath, ':');
+    if (DWORD e = tt_ads_resolve_unix(wpath, out_unix, nullptr, nullptr)) return e;
+    if (!c || c == wpath + 1 || !c[1] || strpbrk(c, "\\/")) return 0;   /* no colon in the last part but a drive's */
+    free(*out_unix); *out_unix = nullptr;
+    return 123 /* ERROR_INVALID_NAME */;
+}
 
 /* a "not found" for a name no Windows file can have ("cc:\foo": a ':' or wildcard in a folder name) is
  * ERROR_INVALID_NAME, as GetFileAttributes says (bug: ninja's stat cache took "cc:\*" for a missing folder). Only on
@@ -771,7 +781,7 @@ static BOOL u8_MoveFileEx(LPCSTR a, LPCSTR b, DWORD flags)
     if (!b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     char *ua = nullptr, *ub = nullptr;
     if (DWORD ea = tt_ads_resolve_unix(a, &ua, nullptr, nullptr)) { tt_set_last_error(ea); return FALSE; }
-    if (DWORD eb = tt_ads_resolve_unix(b, &ub, nullptr, nullptr)) {
+    if (DWORD eb = tt_new_name_resolve_unix(b, &ub)) {
         struct stat sa;
         DWORD err = lstat(ua, &sa) ? tt_path_error(ua, errno) : eb;
         free(ua);
@@ -822,10 +832,10 @@ static BOOL u8_ReplaceFile(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, D
     (void)flags; (void)x; (void)y;
     if (!replaced || !replacement) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char *ud = nullptr, *us = nullptr, *ub = nullptr;
-    if (DWORD e = tt_ads_resolve_unix(replaced, &ud, nullptr, nullptr)) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = tt_new_name_resolve_unix(replaced, &ud)) { tt_set_last_error(e); return FALSE; }
     if (DWORD e = tt_ads_resolve_unix(replacement, &us, nullptr, nullptr)) { free(ud); tt_set_last_error(e); return FALSE; }
     if (backup) {
-        if (DWORD e = tt_ads_resolve_unix(backup, &ub, nullptr, nullptr)) { free(ud); free(us); tt_set_last_error(e); return FALSE; }
+        if (DWORD e = tt_new_name_resolve_unix(backup, &ub)) { free(ud); free(us); tt_set_last_error(e); return FALSE; }
     }
     BOOL ok = FALSE;
     HANDLE hd = INVALID_HANDLE_VALUE, hs = INVALID_HANDLE_VALUE;

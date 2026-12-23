@@ -5,7 +5,7 @@
  * in the counted name is an error (bug: "there<NUL>ev" replaced the file "there").
  * Recorded on Windows 11 26100, x64 = x86: sweep205 rename.* (names: part BN of RUN16-ANSWERS.md), sweep194 rename.* (nul_places and
  * counted: part BG; its bare names ran with the current directory on another drive, 0/17, that they succeed on one drive follows from sweep205),
- * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end.
+ * sweep116 devnames.*.FileRenameInfo (devices). Not recorded: edge, our own promise for a name without an end, and streams.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -205,7 +205,50 @@ static void devices(void)
         ROW(what, h, FileRenameInfo, B, NAME_AT + R->Length + 2, c[i].err, c[i].err ? " old" : n ? leaf : "", c[i].err || n ? "" : leaf);
     }
 }
-
+/* one rename or link of D\\old to t: SetFileInformationByHandle for the classes 3 and 22, else NtSetInformationFile; how 1, 2, 3: MoveFileEx, CreateHardLink, ReplaceFile
+ * with t as the backup. TRUE: the call reports success */
+static BOOL change(HANDLE h, int cls, const WCHAR *t, const char **api, DWORD *err)
+{
+    static const char *const an[] = { "MoveFileEx", "CreateHardLink", "ReplaceFile with a backup" };
+    IOSB io; LONG st;
+    memset(B, 0, sizeof B);
+    R->Flags = 1; R->Length = (ULONG)wcslen(t) * 2; wcscpy(R->Name, t);
+    SetLastError(0);
+    if (cls < 0) {
+        const WCHAR *old = in(D, L"old");
+        BOOL r = cls == -1 ? MoveFileExW(old, t, MOVEFILE_REPLACE_EXISTING) : cls == -2 ? CreateHardLinkW(t, old, NULL) : ReplaceFileW(old, in(D, L"there"), t, 0, NULL, NULL);
+        *api = an[-cls - 1]; *err = GetLastError();
+        return r;
+    }
+    *api = cls == 3 || cls == 22 ? "SetFileInformationByHandle" : "NtSetInformationFile";
+    if (cls == 3 || cls == 22) { BOOL r = SetFileInformationByHandle(h, cls, B, NAME_AT + R->Length + 2); *err = GetLastError(); return r; }
+    st = pNtSet(h, &io, B, NAME_AT + R->Length, cls); *err = (DWORD)st;
+    return st >= 0;
+}
+/* A stream is no new name for a file (bug, DATA LOSS: "there:x" reported success and the whole file became a stream of "there", ":x" a host
+ * file that no name reaches). What Windows answers is question 235, for ":x" on the stream of the handle too: until then the call
+ * fails and nothing changes. */
+static void streams(int cls)
+{
+    static const WCHAR *const n[] = { L"there:x", L"old:x", L"new:x", L"there:x:$DATA", L"there::$DATA", L"new::$DATA", L":x", L"n?w" };   /* n?w: sweep113 rename.*.bad_character */
+    for (int full = 0; full < 2; full++) for (int i = 0; i < 8; i++) {
+        const char *api; DWORD err; WCHAR t[MAX_PATH + 8] = L""; HANDLE h = cls < 0 ? (CloseHandle(fresh(GENERIC_READ)), NULL) : fresh(DELETE | GENERIC_READ | FILE_WRITE_ATTRIBUTES);
+        put(in(D, L"there"), "there text");
+        if (full) _snwprintf(t, MAX_PATH, cls == 10 || cls == 65 || cls == 11 || cls == 72 ? L"\\??\\%ls\\" : L"%ls\\", D);
+        wcscat(t, n[i]);
+        BOOL r = change(h, cls, t, &api, &err);
+        if (h) CloseHandle(h);
+        const char *d = list(D, FALSE), *e = list(E, FALSE);
+        CHECK(!r && err && !strcmp(d, " old there") && !*e, "%s, class %d, %s\"%ls\": success %d (%lX), \"%s\", \"%s\"", api, cls, full ? "full path, " : "", n[i], r, err, d, e);
+        CHECK(holds(in(D, L"old"), "old text") && holds(in(D, L"there"), "there text"), "%s, class %d, \"%ls\"", api, cls, n[i]);
+        for (int k = 0; k < 6; k++) {
+            const WCHAR *s = in(k & 1 ? E : D, k < 2 ? L"there:x" : k < 4 ? L"old:x" : L"new:x");
+            if (GetFileAttributesW(s) == INVALID_FILE_ATTRIBUTES) continue;
+            CHECK(0, "%s, class %d, %s\"%ls\": %ls is there", api, cls, full ? "full path, " : "", n[i], wcsrchr(s, '\\') + 1);
+            DeleteFileW(s);
+        }
+    }
+}
 int main(void)
 {
     WCHAR tmp[MAX_PATH], base[MAX_PATH], cwd[MAX_PATH];
@@ -220,6 +263,8 @@ int main(void)
     for (int cls = FileRenameInfo; cls <= 22; cls += 22 - FileRenameInfo) { names(cls); nul_places(cls); edge(cls); both_files(cls); }   /* 22: FileRenameInfoEx */
     counted(10); counted(65); counted(11);
     devices();
+    static const int all[] = { 3, 22, 10, 65, 11, 72, -1, -2, -3 };
+    for (int i = 0; i < 9; i++) streams(all[i]);
     SetCurrentDirectoryW(cwd);
     list(D, TRUE); list(E, TRUE);
     CHECK(RemoveDirectoryW(D) && RemoveDirectoryW(E) && RemoveDirectoryW(base), "%lu", GetLastError());
