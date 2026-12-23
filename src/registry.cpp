@@ -5794,7 +5794,8 @@ LONG key_bytes(HANDLE h, DWORD format, std::vector<uint8_t> &buf, const char *pa
 LONG save_key(HANDLE h, const char16_t *file, const void *sa, DWORD format = TT_REGF_FMT_LATEST)
 {
     if (!file || !*file) return ERROR_INVALID_PARAMETER;
-    if (DWORD e = tt_sa_check(sa)) return (LONG)e;
+    tt_sa_copy own;   /* (read twice, what no longer passed became a DACL that allows nobody) */
+    if (DWORD e = own.check(sa)) return (LONG)e;
     std::string path = host_path(file);
     if (path.empty()) return ERROR_PATH_NOT_FOUND;
     std::vector<uint8_t> buf;

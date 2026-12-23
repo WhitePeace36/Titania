@@ -20,6 +20,7 @@
 #include "nls.h"
 #include "util/com_alloc.h"
 #include "util/random.h"
+#include "util/sa_copy.h"
 #include "util/sd_tail.h"
 #include "util/service_profile.h"
 #include <initializer_list>
@@ -563,14 +564,15 @@ static WINAPI LONG tt_SHGetKnownFolderPath(const GUID *id, DWORD f, HANDLE tok, 
     *out = res;
     return S_OK;
 }
-static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, void *sa)
+static WINAPI LONG tt_SHCreateDirectoryExW(HWND h, LPCWSTR p, const void *sa)
 {
     (void)h;
     if (!p || !*p) { tt_set_last_error(161 /* ERROR_BAD_PATHNAME */); return 161; }
     bool qualified = ((p[0] && p[1] == u':' && (p[2] == u'\\' || p[2] == u'/')) ||
                       (p[0] == u'\\' && p[1] == u'\\'));
     if (!qualified) { tt_set_last_error(0); return 1223 /* ERROR_CANCELLED */; }
-    if (DWORD bad = tt_sa_check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
+    tt_sa_copy own;   /* one copy for every folder of the way */
+    if (DWORD bad = own.check(sa)) { tt_set_last_error(bad); return (LONG)bad; }
     char *a = tt_w2u(p, -1);
     if (!a) { tt_set_last_error(8); return 8; }
     char *u = tt_win_to_unix(a); free(a);

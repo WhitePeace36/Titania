@@ -612,7 +612,7 @@ static void part_leftover(void)
 static void part_pipe(void)
 {
     ACL *acl = trap_acl();
-    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_ALL_ACCESS, everyone, 12);
+    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_GENERIC_READ | DELETE, everyone, 12);
     SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
     SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
     start(&acl->AceCount, 1, 2);
@@ -717,6 +717,52 @@ static void part_directory(void)
         if (g_fails) break;
     }
     stop();
+}
+/* SHCreateDirectoryEx and RegSaveKey: a DACL that cannot be read any more refuses the call. (Bug: checked, then read again,
+ * what was made had an empty one, and nobody could open it.) */
+static void part_later(void)
+{
+    WCHAR tmp[MAX_PATH], at[MAX_PATH];
+    BYTE buf[1024];
+    DWORD l, old;
+    HKEY k;
+    int (WINAPI *mk)(HWND, const WCHAR *, const SECURITY_ATTRIBUTES *) = (void *)GetProcAddress(LoadLibraryW(L"shell32.dll"), "SHCreateDirectoryExW");
+    ACL *acl = (ACL *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* its address ends in 0000 */
+    acl->AclRevision = 2; acl->AclSize = 28; acl->AceCount = 1;
+    put_ace((BYTE *)(acl + 1), 0, 0, 20, FILE_GENERIC_READ | DELETE, everyone, 12);
+    VirtualProtect((BYTE *)acl + 0x1000, 0x1000, PAGE_NOACCESS, &old);
+    SECURITY_DESCRIPTOR sd = new_sd(NULL, acl);
+    SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+    GetTempPathW(MAX_PATH - 32, tmp);
+    GetLongPathNameW(tmp, tmp, MAX_PATH - 32);
+    wsprintfW(at, L"%s\\sec_read_later_%lu", tmp, GetCurrentProcessId());
+    HANDLE tok = NULL;
+    TOKEN_PRIVILEGES tp = { 1, { { { 0, 0 }, SE_PRIVILEGE_ENABLED } } };
+    LookupPrivilegeValueA(NULL, "SeBackupPrivilege", &tp.Privileges[0].Luid);
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &tok);
+    AdjustTokenPrivileges(tok, FALSE, &tp, 0, NULL, NULL);
+    CloseHandle(tok);
+    CHECK(mk && !RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\sec_read_later", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &k, NULL), "a key to save");
+    if (g_fails) return;
+    for (int save = 0; save < 2; save++) {
+        start(&sd.Dacl, 0, 0x1000);
+        for (begin(); more(); ) {
+            const LONG e = save ? RegSaveKeyW(k, at, &sa) : mk(NULL, at, &sa);
+            BOOL has = FALSE, def;
+            ACL *d = NULL;
+            CHECK(!e || e == ERROR_NOACCESS, "%s: %ld", save ? "RegSaveKeyW" : "SHCreateDirectoryExW", e);
+            if (!e) {
+                g_ok++;
+                CHECK(GetFileSecurityW(at, DACL_SECURITY_INFORMATION, buf, sizeof buf, &l) && GetSecurityDescriptorDacl(buf, &has, &d, &def) && has && d && d->AceCount == 1,
+                      "%s: %d ACEs, not 1", save ? "RegSaveKeyW" : "SHCreateDirectoryExW", d ? d->AceCount : -1);
+            }
+            CHECK((save ? DeleteFileW(at) : RemoveDirectoryW(at)) == !e, "%s gave %ld, what it made is another matter", save ? "RegSaveKeyW" : "SHCreateDirectoryExW", e);
+            if (g_fails) break;
+        }
+        stop();
+    }
+    RegCloseKey(k);
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\sec_read_later");
 }
 /* a named object's descriptor lies in memory that every process sharing the object can write (Titania): a damaged one
  * must not allow what the good one refused */
@@ -901,7 +947,7 @@ static const struct { const char *name; void (*fn)(void); } parts[] = {
     { "getentries", part_getentries }, { "toaccess", part_toaccess }, { "inherit", part_inherit },
     { "access", part_access }, { "event", part_event }, { "setsec", part_setsec }, { "private", part_private }, { "sddl", part_sddl }, { "oldacl", part_oldacl },
     { "leftover", part_leftover }, { "pipe", part_pipe }, { "bigevent", part_bigevent }, { "process", part_process }, { "directory", part_directory }, { "damaged", part_damaged },
-    { "userobj", part_userobj }, { "sam", part_sam }, { "policyace", part_policyace },
+    { "userobj", part_userobj }, { "sam", part_sam }, { "policyace", part_policyace }, { "later", part_later },
 };
 int main(int argc, char **argv)
 {
