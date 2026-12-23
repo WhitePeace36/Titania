@@ -511,7 +511,7 @@ void *tt_uring_reaper(void *arg)
             if (stop) status = stop;
             else if (c.res >= 0) status = (bytes == 0 && x->n && !x->write) ? ST_END_OF_FILE : (x->write && bytes < x->n) ? 0xC000007Fu /* STATUS_DISK_FULL */ : 0;
             else if (c.res == -ECANCELED || c.res == -EINTR) status = ST_CANCELLED;
-            else if (c.res == -ENOSPC) status = 0xC000007F;   /* STATUS_DISK_FULL */
+            else if (tt_errno_to_win(-c.res) == 112 /* ERROR_DISK_FULL */) status = 0xC000007F;   /* STATUS_DISK_FULL (bug: a full quota was a device error) */
             else if (c.res == -EBADF) status = 0xC0000008;    /* STATUS_INVALID_HANDLE */
             else if (c.res == -EFAULT) status = 0xC0000005;   /* STATUS_ACCESS_VIOLATION */
             else status = 0xC0000185;                         /* STATUS_IO_DEVICE_ERROR */
