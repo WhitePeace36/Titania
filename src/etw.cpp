@@ -637,7 +637,7 @@ static void invoke_callbacks(const std::vector<PendingCallback> &cbs)
             p.cb_active++;
         }
 
-        tt::UnwindUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done, true);
+        tt::SharedUndo slot_unwind((void *)(uintptr_t)c.slot_idx, callback_done);
 
         if (!classic) {
             etw_event_filter_descriptor f = c.filter_copy;

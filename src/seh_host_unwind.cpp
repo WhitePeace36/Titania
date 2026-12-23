@@ -296,20 +296,23 @@ static void free_at_thread_end()
     } } at_end;
     (void)&at_end;
 }
-/* Runs the entries whose frame lies below sp on this stack, the newest first, and with self those that this object made at the
- * same frame: it is being made again, so that call is over. Others of that frame may be of the call that asks. An entry of a
- * call further out ends the search. (limit: two objects for the same variable in one frame go back in the wrong order.) */
+/* Runs the entries whose frame lies below sp, or below that of a newer entry, on this stack, the newest first (bug: the first
+ * entry of a call further out ended the search), and with self those that this object made at the same frame: it is being made
+ * again, so that call is over. Others of that frame may be of the call that asks. (limit: two objects for the same variable in
+ * one frame go back in the wrong order.) */
 static void undo_left(uintptr_t sp, uintptr_t self)
 {
     const uint8_t *teb = (const uint8_t *)tt_teb();
     if (!teb) return;
     uintptr_t lo = *(const uintptr_t *)(teb + TEB_DeallocationStack), hi = *(const uintptr_t *)(teb + TEB_StackBase);
     if (sp < lo || sp >= hi) return;
+    uintptr_t live = sp;
     for (unsigned i = tt_undos.n; i--;) {
         if (i >= tt_undos.n) continue;   /* (an undo ended more) */
         tt_undo_list::entry e = tt_undos.e[i];
-        if (e.frame < lo || e.frame >= sp + (self != 0)) return;
-        if (e.frame == sp && e.self != self) continue;
+        if (e.frame < lo || e.frame >= hi) continue;   /* another fiber's */
+        if (e.frame > live) { live = e.frame; continue; }
+        if (e.frame == live && !(self && e.self == self)) continue;
         memmove(&tt_undos.e[i], &tt_undos.e[i + 1], (tt_undos.n - i - 1) * sizeof e);
         tt_undos.n--;
         __atomic_signal_fence(__ATOMIC_SEQ_CST);

@@ -8,9 +8,9 @@
 #include <type_traits>
 
 /* obj is nothing on the stack and is never freed while the entry can be there (see tt_unwind_list). A jump nobody reports
- * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, or a list
- * that gets long (bug: 64 of them filled it, the next call's state was left behind for good): those of a frame below the
- * new one, and the one an earlier call made with the same object (self) of the same frame. seq: entries can go from the
+ * (__builtin_longjmp) out of a callback leaves its entries: the thread's next unwind runs them, tt_undo_left, or the next
+ * entry (bug: only a list that got long, so a call read what the jump had left): those of a frame below the new one, and the
+ * one an earlier call made with the same object (self) of the same frame. seq: entries can go from the
  * middle, so a call knows its own by a number, not by the place. */
 struct tt_undo_list {
     unsigned n, room, cap;   /* room: without a look for what jumps left */
@@ -26,6 +26,9 @@ static inline __attribute__((always_inline)) void tt_undo_left(void)
 {
     if (__builtin_expect(tt_undos.n != 0, 0)) tt_undo_left_slow((uintptr_t)__builtin_dwarf_cfa());
 }
+#if !TT_64
+extern "C" __attribute__((visibility("hidden"))) void tt_undo_record_enter(void *rec, uintptr_t frame), tt_undo_record_leave(void *rec);   /* seh32.cpp */
+#endif
 /* What this thread (all its fibers) keeps from going away while it calls the program; who waits for the end of such calls
  * must not wait for these. false: no memory. */
 struct tt_pin_list { unsigned n, cap; void **e; };
@@ -50,14 +53,15 @@ namespace tt {
 class UnwindUndo {
     unsigned at;
 public:
-    /* Declare it before the change it undoes: a long list runs older entries here, which put back what they know. So a value
+    /* Declare it before the change it undoes: older entries can run here, which put back what they know. So a value
      * that is to be put back comes from a function: it reads (and keeps) the value once they ran (bug: read before, the
      * value a jump had left behind came back for good). at_end: the thread may end in the call, somebody waits for this. */
     template <class Obj> __attribute__((always_inline)) UnwindUndo(Obj get, void (*undo)(void *), bool at_end = false)
     {
         unsigned n = tt_undos.n;
         at = n ? tt_undos.e[n - 1].seq + 1 : 0;
-        bool room = __builtin_expect(n < tt_undos.room, 1) || tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
+        bool room = __builtin_expect(n < tt_undos.room && (!n || tt_undos.e[n - 1].frame > (uintptr_t)__builtin_frame_address(0)), 1) ||
+                    tt_undo_grow((uintptr_t)__builtin_frame_address(0), (uintptr_t)this);
         void *obj;
         if constexpr (std::is_invocable_v<Obj &>) obj = get(); else obj = get;
         if (room) {
@@ -81,6 +85,24 @@ public:
     }
     UnwindUndo(const UnwindUndo &) = delete;
     UnwindUndo &operator=(const UnwindUndo &) = delete;
+};
+/* What another thread waits for: also undone when the thread ends in the call (at_end). On i386 the call gets a registration record:
+ * longjmp of Microsoft's static C runtime tells RtlUnwind only if fs:0 changed since setjmp (bug: the other thread waited for
+ * good). x64: that longjmp always calls RtlUnwindEx. */
+class SharedUndo : public UnwindUndo {
+#if !TT_64
+    uintptr_t rec_[3];
+#endif
+public:
+    template <class Obj> __attribute__((always_inline)) SharedUndo(Obj get, void (*undo)(void *), bool at_end = true) : UnwindUndo(get, undo, at_end)
+    {
+#if !TT_64
+        tt_undo_record_enter(rec_, (uintptr_t)__builtin_frame_address(0));
+#endif
+    }
+#if !TT_64
+    ~SharedUndo() { tt_undo_record_leave(rec_); }
+#endif
 };
 
 }

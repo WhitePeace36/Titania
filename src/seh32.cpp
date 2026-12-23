@@ -945,6 +945,17 @@ extern "C" void tt_kernel_callback_enter(void *p, void *)
     chain_set(r);
 }
 extern "C" void tt_kernel_callback_leave(void *p) { chain_set(((EXCEPTION_REGISTRATION_RECORD *)p)->Next); }
+/* tt::SharedUndo (util/unwind_undo.h) */
+struct undo_record { EXCEPTION_REGISTRATION_RECORD r; uintptr_t frame; };
+static EXCEPTION_DISPOSITION CDECL undo_record_handler(EXCEPTION_RECORD *, EXCEPTION_REGISTRATION_RECORD *, CONTEXT *, void *) { return ExceptionContinueSearch; }
+extern "C" void tt_undo_record_enter(void *p, uintptr_t frame)
+{
+    undo_record *u = (undo_record *)p;
+    u->r.Next = chain_head(); u->r.Handler = undo_record_handler; u->frame = frame;
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    chain_set(&u->r);
+}
+extern "C" void tt_undo_record_leave(void *p) { chain_set(((undo_record *)p)->r.Next); }
 static __thread int dispatch_held;   /* tt_nosuspend at the raise of the dispatch calling a handler (guard_handler) */
 struct nest_record { EXCEPTION_REGISTRATION_RECORD r; EXCEPTION_REGISTRATION_RECORD *frame; };
 static EXCEPTION_DISPOSITION CDECL nested_handler(EXCEPTION_RECORD *rec, EXCEPTION_REGISTRATION_RECORD *frame, CONTEXT *ctx, void *dc)
@@ -1217,8 +1228,9 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     if (!rec) { local.ExceptionCode = STATUS_UNWIND; local.ExceptionAddress = (void *)tt_real_return(ctx->Eip, ctx->Esp - 20); rec = &local; }
     rec->ExceptionFlags |= EXCEPTION_UNWINDING | (end ? 0 : EXCEPTION_EXIT_UNWIND);
     ctx->Eax = (DWORD)(uintptr_t)retval;   /* visible to unwind handlers, which may mutate it (Win11 RtlUnwind) */
-    EXCEPTION_REGISTRATION_RECORD *f = chain_head();
+    EXCEPTION_REGISTRATION_RECORD *f = chain_head(), *const first = f;
     size_t steps = walk_limit();
+    bool undo_only = false;
     /* a NULL link is no chain end: frame_ok fails it (STATUS_BAD_STACK, bug: the unwind returned as if done) */
     for (; f != REG_END && (!end || f != end) && steps; steps--) {
         /* the chain grows down: a frame above the target means the target is not on it (NT's RtlUnwind; bug: every
@@ -1228,7 +1240,10 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
         /* (bug: STATUS_INVALID_DISPOSITION) */
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next_raw) || !tt_peek_ptr(&f->Handler, &handler_raw)) unwind_raise(0xC0000028u /* STATUS_BAD_STACK */, rec);
         EXCEPTION_REGISTRATION_RECORD *dispatcher = nullptr;
-        unwind_calls_left((uintptr_t)f);   /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        const bool undo = handler_raw == (void *)undo_record_handler;
+        undo_only = undo && (undo_only || f == first);
+        /* frame by frame: its __finally block may end this unwind with a nearer one (seh.cpp) */
+        unwind_calls_left(undo ? ((undo_record *)f)->frame + 1 : (uintptr_t)f);
         /* Push unwind dispatcher record on FS:[0] (RtlpExecuteHandlerForUnwind) so collided unwinds
          * report ExceptionCollidedUnwind with f instead of re-executing f's handler. */
         unwind_record urec;
@@ -1263,7 +1278,9 @@ extern "C" void __attribute__((noreturn)) tt_rtl_unwind_impl32(void *end, void *
     }
     if (!steps && f != REG_END && f != end) unwind_raise(0xC0000028u, rec);   /* walk limit: the chain did not end */
     if (end && f != end) unwind_raise(0xC0000029u, rec);   /* the chain ended below a target not on it */
-    if (end) unwind_calls_left((uintptr_t)end);   /* the caller (__except, catch) continues in the frame of 'end' */
+    /* the caller (__except, catch) continues in the frame of 'end'. Only our own undo records on the way: a longjmp, to a frame
+     * that can lie far below 'end', with calls in between that go on */
+    if (end && !undo_only) unwind_calls_left((uintptr_t)end);
     restore_context(ctx);
 }
 
@@ -2516,7 +2533,7 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
 {
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
-    if (only == 0x7E570004) return arg ? tt_undos.n : 0;   /* as seh.cpp */
+    if (only == 0x7E570005) return arg ? tt_undos.n : 0;   /* as seh.cpp */
     guard_test t = { cb, arg, only == 0x7E570001 };
     if (t.held || only == 0x7E570002 || only == 0x7E570004 || only == 0x7E570006) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
