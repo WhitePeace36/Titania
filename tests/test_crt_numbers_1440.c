@@ -5,8 +5,8 @@
  *            and what they cost: the digits worked out (TITANIA_TEST_HOOKS=1), not the time
  *   strings  compares and searches of every length to 80 with a difference at every place, before an unreadable page
  *   math     rounding, square roots, fmin, fabs and others by their bits, with errno, _matherr and the status flags
- *   locale   the decimal point of wide and narrow text where it is not ASCII, and what strtod and wcstod read back
- *   read     long numbers, and how far strtod and wcstod look
+ *   locale   the decimal point of wide and narrow text where it is not ASCII, and what strtod, wcstod and scanf read back
+ *   read     long numbers, how far strtod and wcstod look, scanf's locale and its rounding
  *   control  the rounding modes, signalling NaNs, and denormals while the program has its exceptions unmasked (last: a
  *            runtime that raises one there ends the program)
  */
@@ -493,18 +493,35 @@ static void test_math(void)
 
 static int print_lw(void *l, WCHAR *b, const WCHAR *f, ...) { va_list a; va_start(a, f); int r = vswprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
 static int print_l(void *l, char *b, const char *f, ...) { va_list a; va_start(a, f); int r = vsprintf_u(0, b, 2000, f, l, a); va_end(a); return r; }
+static int scan_l(int d, void *l, const char *s, const char *f, ...)
+{
+    int (__cdecl *u)(uint64_t, const char *, size_t, const char *, void *, va_list) = SYM(0, "__stdio_common_vsscanf");
+    int (__cdecl *m)(const char *, const char *, void *, ...) = SYM(1, "_sscanf_l");
+    va_list a; va_start(a, f); void *p = va_arg(a, void *), *q = va_arg(a, void *); va_end(a);
+    va_start(a, f); int r = d ? m(s, f, l, p, q) : u(0, s, (size_t)-1, f, l, a); va_end(a); return r;
+}
+static int scan_lw(int d, void *l, const WCHAR *s, const WCHAR *f, ...)
+{
+    int (__cdecl *u)(uint64_t, const WCHAR *, size_t, const WCHAR *, void *, va_list) = SYM(0, "__stdio_common_vswscanf");
+    int (__cdecl *m)(const WCHAR *, const WCHAR *, void *, ...) = SYM(1, "_swscanf_l");
+    va_list a; va_start(a, f); void *p = va_arg(a, void *), *q = va_arg(a, void *); va_end(a);
+    va_start(a, f); int r = d ? m(s, f, l, p, q) : u(0, s, (size_t)-1, f, l, a); va_end(a); return r;
+}
 /* each DLL's own locale; msvcrt.dll knows only the long names, and no UTF-8 */
 static void *locale_of(int d, const char *name) { void *(__cdecl *create)(int, const char *) = SYM(d, "_create_locale"); return create ? create(0 /* LC_ALL */, name) : NULL; }
 static void locale_free(int d, void *l) { void (__cdecl *release)(void *) = SYM(d, "_free_locale"); if (l) release(l); }
 
-/* what printf wrote is the number again for strtod and wcstod of the same locale */
+/* what printf wrote is the number again for strtod, wcstod, sscanf and swscanf of the same locale: they all take the decimal
+ * point from the same place (that the scanf functions follow the locale is documented, not yet recorded: question 274) */
 static void read_back(int d, void *l, const char *name, const WCHAR *wide, const char *narrow, double want)
 {
     double (__cdecl *wide_to)(const WCHAR *, WCHAR **, void *) = SYM(d, "_wcstod_l"), (__cdecl *narrow_to)(const char *, char **, void *) = SYM(d, "_strtod_l");
     WCHAR *end = NULL; char *end8 = NULL;
-    double v = wide_to(wide, &end, l), v8 = narrow_to(narrow, &end8, l);
+    double v = wide_to(wide, &end, l), v8 = narrow_to(narrow, &end8, l), s = -1, s8 = -1;
     CHECK(v == want && (!want || !*end || *end == '|' || *end == ' '), "%s!_wcstod_l, %s: %g, stopped at %04x", dll_name[d], name, v, *end);
     CHECK(v8 == want && (!want || !*end8 || *end8 == '|' || *end8 == ' '), "%s!_strtod_l, %s: %s is %g, stopped at %02x", dll_name[d], name, narrow, v8, (BYTE)*end8);
+    CHECK(scan_lw(d, l, wide, L"%lf", &s) == 1 && s == want, "%s!swscanf, %s: %g", dll_name[d], name, s);
+    CHECK(scan_l(d, l, narrow, "%lf", &s8) == 1 && s8 == want, "%s!sscanf, %s: %s is %g", dll_name[d], name, narrow, s8);
 }
 static void test_locale(void)
 {
@@ -609,7 +626,35 @@ static void test_read(void)
                 CHECK(v == 1.5 && !looked_beyond, "%s!%s reads beyond the blank behind the number (locale %d), %g", dll_name[d], wide ? "_wcstod_l" : "_strtod_l", g, v);
             }
         }
+        /* scanf ends a number where strtod does (question 274): '.' is no part of it here */
+        int n = -1; double v = -1; float f = -1; char bytes[8] = ""; WCHAR chars[8] = L"";
+        CHECK(scan_l(d, l, "1.5", "%lf%n", &v, &n) == 1 && v == 1 && n == 1, "%s!sscanf(1.5) in German is %g, %d read", dll_name[d], v, n);
+        CHECK(scan_lw(d, l, L"1.5", L"%lf%n", &v, &n) == 1 && v == 1 && n == 1, "%s!swscanf(1.5) in German is %g, %d read", dll_name[d], v, n);
+        CHECK(scan_l(d, l, "-1,57e1", "%4lf%n", &v, &n) == 1 && v == -1.5 && n == 4, "%s!sscanf(%%4lf) in German is %g, %d read", dll_name[d], v, n);
+        CHECK(scan_l(d, NULL, "1,5", "%lf%n", &v, &n) == 1 && v == 1 && n == 1, "%s!sscanf(1,5) in C is %g, %d read", dll_name[d], v, n);
+        CHECK(scan_lw(d, NULL, L"1.5", L"%lf%n", &v, &n) == 1 && v == 1.5 && n == 3, "%s!swscanf(1.5) in C is %g, %d read", dll_name[d], v, n);
+        /* the text conversions use the code page of the same locale */
+        CHECK(scan_l(d, l, "\x80 1", "%ls%d", chars, &n) == 2 && chars[0] == 0x20ac && !chars[1], "%s!sscanf(%%ls) with 1252 is %04x", dll_name[d], chars[0]);
+        CHECK(scan_lw(d, l, L"\x20ac 1", L"%hs%d", bytes, &n) == 2 && !strcmp(bytes, "\x80"), "%s!swscanf(%%hs) with 1252 is %02x", dll_name[d], (BYTE)bytes[0]);
+        /* just below the middle of two floats, which is the double next to it: rounded once */
+        CHECK(scan_l(d, NULL, "1.00000017881393432617187499", "%f", &f) == 1 && bitsf(f) == 0x3f800001, "%s!sscanf(%%f) is %08x", dll_name[d], bitsf(f));
         locale_free(d, l);
+    }
+    /* the current locale, a stream, and a decimal point of two bytes: whole, and only its first one */
+    char *(__cdecl *set)(int, const char *) = SYM(0, "setlocale"); FILE *(__cdecl *temp)(void) = SYM(0, "tmpfile"); int (__cdecl *puts_)(const char *, FILE *) = SYM(0, "fputs");
+    void (__cdecl *rewind_)(FILE *) = SYM(0, "rewind"); int (__cdecl *close_)(FILE *) = SYM(0, "fclose"), (__cdecl *scan)(uint64_t, FILE *, const char *, void *, void *) = SYM(0, "__stdio_common_vfscanf");
+    FILE *f = temp();
+    CHECK(f && set(0 /* LC_ALL */, "fa-IR.UTF-8"), "a stream and fa-IR.UTF-8");
+    if (f) {
+        double v[3] = { -1, -1, -1 }; void *to[3] = { &v[0], &v[1], &v[2] };
+        puts_("1\xd9\xab" "5 2\xd9" "e3 4", f); rewind_(f);
+        int r = scan(0, f, "%lf%lf", NULL, to), r2;
+        CHECK(r == 2 && v[0] == 1.5 && v[1] == 2, "fscanf with a point of two bytes: %d, %g, %g", r, v[0], v[1]);
+        to[0] = text; to[1] = &v[2];
+        r2 = scan(0, f, "%s%lf", NULL, to);
+        CHECK(r2 == 2 && !strcmp(text, "e3") && v[2] == 4, "fscanf behind it: %d, %s, %g", r2, text, v[2]);
+        set(0, "C");
+        close_(f);
     }
     RemoveVectoredExceptionHandler(veh);
 }
