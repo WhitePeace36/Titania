@@ -55,6 +55,7 @@ extern bool tt_console_get_win_dims(HANDLE h, int *win_w, int *win_h, int *max_w
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+DWORD tt_file_get_attrs_w(const WCHAR *p);   /* file_path.cpp */
 
 extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
@@ -503,9 +504,9 @@ static BOOL delete_volume_mount_point_impl(const std::u16string &mp_w)
         tt::ScopedLock lk(g_dosdev_lock);
         auto it = g_vol_mounts.find(to_lower_ascii(ms));
         if (it == g_vol_mounts.end()) {
-            struct stat st;   /* (sweep130 mount.*: a plain folder) */
-            tt::Malloc<char> up(tt_win_to_unix(ms.c_str()));
-            tt_set_last_error(up && !stat(up, &st) && S_ISDIR(st.st_mode) ? 4390 /* ERROR_NOT_A_REPARSE_POINT */ : ERROR_FILE_NOT_FOUND);
+            lk.unlock();
+            DWORD a = tt_file_get_attrs_w((const WCHAR *)mp_w.c_str());   /* a link's own (sweep130 mount.*: a plain folder) */
+            tt_set_last_error(a != 0xFFFFFFFF && (a & 0x410) == 0x10 ? 4390 /* ERROR_NOT_A_REPARSE_POINT */ : ERROR_FILE_NOT_FOUND);
             return FALSE;
         }
         g_vol_mounts.erase(it);

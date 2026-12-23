@@ -1081,7 +1081,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     if (is_dir && (disp == 0 || disp == 4 || disp == 5)) return io->Status = ST_OBJECT_NAME_COLLISION;
-    DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
+    DWORD flags = attrs & 0x7fff;
+    /* FILE_FLAG_BACKUP_SEMANTICS: directories open too. Not with FILE_NON_DIRECTORY_FILE alone, what CreateFileW without
+     * either flag passes: a trailing backslash is answered differently then (file.cpp, seen_flags) */
+    if ((opts & 0x200040) != 0x40) flags |= 0x02000000;
     if (!(opts & 0x30u /* FILE_SYNCHRONOUS_IO_* */)) flags |= 0x40000000u /* FILE_FLAG_OVERLAPPED */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
     if (opts & 0x2) flags |= 0x80000000;      /* FILE_WRITE_THROUGH: FILE_FLAG_WRITE_THROUGH */

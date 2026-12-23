@@ -7,6 +7,7 @@
  * not supported. */
 #include "file_internal.h"
 #include "util/endian.h"
+#include "util/guest_copy.h"
 #include <atomic>
 #include <map>
 #include <string>
@@ -671,16 +672,19 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     *ret = 0;
     DWORD eff_acc = handle_access ? handle_access : (o->type == TT_OBJ_FILE ? o->u.file.access : 0);
     struct stat fs;
+    std::vector<uint8_t> copy;   /* the lengths in it are read more than once; what is longer than any reparse data fails by its length */
+    if (code != FSCTL_GET && in) copy.resize(inl < 0x10020 ? inl : 0x10020);
     if (o->type == TT_OBJ_FILE && o->u.file.pipe)
         *st = ST_NOT_SUPPORTED;
     else if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
         || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode) || (code == FSCTL_GET && S_ISSOCK(fs.st_mode))))   /* anonymous pipes, devices */
         *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
-    else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)))
+    else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)) ||
+             (!copy.empty() && !tt_peek_copy(copy.data(), in, copy.size())))
         *st = (NTSTATUS)0xC0000005;   /* a program's bad buffer: STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), never a fault here */
     else if (code == FSCTL_GET) *st = get_reparse(o, inl, out, outl, ret);
-    else if (code == FSCTL_SET) *st = set_reparse(o, eff_acc, in, inl);
-    else *st = delete_reparse(o, eff_acc, in, inl);
+    else if (code == FSCTL_SET) *st = set_reparse(o, eff_acc, copy.data(), inl);
+    else *st = delete_reparse(o, eff_acc, copy.data(), inl);
     if (*st) {
         tt::Malloc<char> fp(o->type == TT_OBJ_FILE ? tt_file_path_dup(o) : nullptr);
         TT_TRACE("reparse FSCTL %#x on %s: status %#x\n", (unsigned)code, fp ? fp.get() : "?", (unsigned)*st);

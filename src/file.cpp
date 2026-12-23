@@ -61,6 +61,7 @@ extern "C" void tt_file_set_mode_extra(tt_object *o, DWORD extra)
  * device, by name or by file id), besides u.file.overlapped */
 void tt_file_note_open_flags(tt_object *o, DWORD flags)
 {
+    if (o->u.file.unbuffered) flags &= ~0x20000000u;   /* tt_file_get_mode_flags has it from there */
     if (__builtin_expect(!(flags & 0xA8000000u), 1)) return;
     file_set_mode_extra(o, ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u : 0u) | ((flags & 0x20000000u /* FILE_FLAG_NO_BUFFERING */) ? 0x08u : 0u) |
                            ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u));
