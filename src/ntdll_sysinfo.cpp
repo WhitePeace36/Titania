@@ -229,38 +229,38 @@ static_assert(offsetof(RTL_PROCESS_MODULE_INFO_EX_, BaseInfo) == (TT_64 ? 8 : 4)
 
 /* every driver services.cpp reports Running (SCM, Win32_SystemDriver) is here too: on Windows a running driver is a
  * loaded module, and one missing from this list is the hidden-driver shape anti-cheats flag (AION 2).
- * Spelled as Windows 11 26100 does (recorded: tests/wave_1281_stub_pe_text.c) */
-static const char *const k_sys_modules[] = {
-    "\\SystemRoot\\system32\\ntoskrnl.exe",
-    "\\SystemRoot\\system32\\hal.dll",
-    "\\SystemRoot\\system32\\kd.dll",
-    "\\SystemRoot\\System32\\drivers\\CLFS.SYS",
-    "\\SystemRoot\\system32\\CI.dll",
-    "\\SystemRoot\\System32\\drivers\\cng.sys",
-    "\\SystemRoot\\System32\\drivers\\ksecdd.sys",
-    "\\SystemRoot\\system32\\drivers\\Wdf01000.sys",
-    "\\SystemRoot\\System32\\drivers\\ACPI.sys",
-    "\\SystemRoot\\System32\\drivers\\pci.sys",
-    "\\SystemRoot\\System32\\drivers\\volmgr.sys",
-    "\\SystemRoot\\System32\\drivers\\mountmgr.sys",
-    "\\SystemRoot\\System32\\drivers\\partmgr.sys",
-    "\\SystemRoot\\System32\\drivers\\CLASSPNP.SYS",
-    "\\SystemRoot\\System32\\drivers\\disk.sys",
-    "\\SystemRoot\\System32\\Drivers\\Ntfs.sys",
-    "\\SystemRoot\\System32\\Drivers\\Null.SYS",
-    "\\SystemRoot\\System32\\drivers\\condrv.sys",
-    "\\SystemRoot\\System32\\Drivers\\Npfs.SYS",
-    "\\SystemRoot\\System32\\Drivers\\Msfs.SYS",
-    "\\SystemRoot\\System32\\Drivers\\mup.sys",
-    "\\SystemRoot\\System32\\drivers\\FLTMGR.SYS",
-    "\\SystemRoot\\system32\\DRIVERS\\NDIS.SYS",
-    "\\SystemRoot\\System32\\drivers\\tcpip.sys",
-    "\\SystemRoot\\system32\\drivers\\nsiproxy.sys",
-    "\\SystemRoot\\system32\\drivers\\afd.sys",
-    "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys",
-    "\\SystemRoot\\System32\\win32k.sys",
-    "\\SystemRoot\\System32\\win32kbase.sys",
-    "\\SystemRoot\\System32\\win32kfull.sys",
+ * Spelled as Windows 11 26100 does, with its Flags and LoadCount (recorded: tests/wave_1281_stub_pe_text.c, test_ww_answers_1440.c) */
+static const struct { const char *path; ULONG flags; USHORT load_count; } k_sys_modules[] = {
+    { "\\SystemRoot\\system32\\ntoskrnl.exe", 0x08804000u, 100 },
+    { "\\SystemRoot\\system32\\hal.dll", 0x08004000u, 35 },
+    { "\\SystemRoot\\system32\\kd.dll", 0x08804080u, 2 },
+    { "\\SystemRoot\\System32\\drivers\\CLFS.SYS", 0x08004080u, 4 },
+    { "\\SystemRoot\\system32\\CI.dll", 0x0C0040A0u, 2 },
+    { "\\SystemRoot\\System32\\drivers\\cng.sys", 0x08004080u, 21 },
+    { "\\SystemRoot\\System32\\drivers\\ksecdd.sys", 0x080040A0u, 29 },
+    { "\\SystemRoot\\system32\\drivers\\Wdf01000.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\ACPI.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\pci.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\volmgr.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\mountmgr.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\partmgr.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\CLASSPNP.SYS", 0x0C004080u, 2 },
+    { "\\SystemRoot\\System32\\drivers\\disk.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\Drivers\\Ntfs.sys", 0x08004080u, 1 },
+    { "\\SystemRoot\\System32\\Drivers\\Null.SYS", 0x49106080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\condrv.sys", 0x49106080u, 1 },
+    { "\\SystemRoot\\System32\\Drivers\\Npfs.SYS", 0x49106080u, 1 },
+    { "\\SystemRoot\\System32\\Drivers\\Msfs.SYS", 0x49106080u, 1 },
+    { "\\SystemRoot\\System32\\Drivers\\mup.sys", 0x08004080u, 3 },
+    { "\\SystemRoot\\System32\\drivers\\FLTMGR.SYS", 0x08004080u, 16 },
+    { "\\SystemRoot\\system32\\DRIVERS\\NDIS.SYS", 0x08004080u, 27 },
+    { "\\SystemRoot\\System32\\drivers\\tcpip.sys", 0x080040A0u, 1 },
+    { "\\SystemRoot\\system32\\drivers\\nsiproxy.sys", 0x49106080u, 1 },
+    { "\\SystemRoot\\system32\\drivers\\afd.sys", 0x49106080u, 1 },
+    { "\\SystemRoot\\System32\\drivers\\dxgkrnl.sys", 0x080040A0u, 6 },
+    { "\\SystemRoot\\System32\\win32k.sys", 0x0C004080u, 5 },
+    { "\\SystemRoot\\System32\\win32kbase.sys", 0x49106080u, 3 },
+    { "\\SystemRoot\\System32\\win32kfull.sys", 0x49106080u, 1 },
 };
 /* from one load address to the next */
 constexpr uintptr_t KMOD_STEP = (TT_KERNEL_STUB_IMAGE_SIZE + 0xFFFFu) & ~0xFFFFu;
@@ -268,13 +268,13 @@ constexpr uintptr_t KMOD_STEP = (TT_KERNEL_STUB_IMAGE_SIZE + 0xFFFFu) & ~0xFFFFu
 void fill_kmod_entry(RTL_PROCESS_MODULE_INFO_ &e, ULONG idx, uintptr_t base)
 {
     memset(&e, 0, sizeof e);
-    const char *path = k_sys_modules[idx];
+    const char *path = k_sys_modules[idx].path;
     e.ImageBase = (void *)base;
     e.ImageSize = TT_KERNEL_STUB_IMAGE_SIZE;
-    e.Flags = 0x08004000u;   /* LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED */
+    e.Flags = k_sys_modules[idx].flags;
     e.LoadOrderIndex = (USHORT)idx;
     e.InitOrderIndex = 0;
-    e.LoadCount = 1;
+    e.LoadCount = k_sys_modules[idx].load_count;
     size_t plen = strlen(path);
     if (plen >= sizeof e.FullPathName) plen = sizeof e.FullPathName - 1;
     memcpy(e.FullPathName, path, plen);
@@ -344,8 +344,7 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
         RTL_PROCESS_MODULE_INFO_EX_ ex = {};
         ex.NextOffset = (USHORT)sizeof(RTL_PROCESS_MODULE_INFO_EX_);
         fill_kmod_entry(ex.BaseInfo, i, show_bases ? base : 0);
-        ex.ImageChecksum = kmod_checksum(k_sys_modules[i]);   /* TimeDateStamp: 0 on Windows (recorded), whatever the file says */
-        ex.DefaultBase = show_bases ? (void *)base : nullptr;
+        ex.ImageChecksum = kmod_checksum(k_sys_modules[i].path);   /* TimeDateStamp and DefaultBase: 0 on Windows (recorded), with SeDebugPrivilege too */
         memcpy((uint8_t *)buf + i * (ULONG)sizeof ex, &ex, sizeof ex);
         base += KMOD_STEP;
     }

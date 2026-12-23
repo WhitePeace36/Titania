@@ -94,7 +94,10 @@ static void test_apiset_redirection(void)
         void *woa = eat_find(gmh_synch, "WaitOnAddress", &fwd);
         CHECK(woa != NULL && !fwd && woa == (void *)GetProcAddress(gmh_synch, "WaitOnAddress"));
         void *ics = eat_find(gmh_synch, "InitializeCriticalSection", &fwd);
-        CHECK(ics != NULL && !fwd && ics == (void *)GetProcAddress(gmh_synch, "InitializeCriticalSection"));
+        /* recorded on 26100 (q1440_exports_x64/x86.tsv): kernelbase forwards it */
+        CHECK(ics != NULL && fwd && !strcmp((const char *)ics, "NTDLL.RtlInitializeCriticalSection"));
+        ics = eat_resolve(gmh_synch, "InitializeCriticalSection");
+        CHECK(ics != NULL && ics == (void *)GetProcAddress(gmh_synch, "InitializeCriticalSection"));
     }
     if (ll_synch) CHECK(FreeLibrary(ll_synch));
 

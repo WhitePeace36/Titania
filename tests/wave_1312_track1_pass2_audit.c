@@ -220,21 +220,24 @@ static void test_dr_sanitization(void)
     CONTEXT c;
     memset(&c, 0, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    c.Dr0 = (ULONG_PTR)-0x1000;   /* kernel address above max_app_address -> must clamp to 0 */
+    c.Dr0 = (ULONG_PTR)-0x1000;   /* a kernel address; x64: clamped to 0 */
     c.Dr1 = (ULONG_PTR)0x12345000u;
     c.Dr6 = 0xFFFFFFFFu;
-    c.Dr7 = 0x0000FC00u;          /* reserved + GD bits, no 0x55 local enable -> GetThreadContext reports Dr6=Dr7=0 */
+    c.Dr7 = 0x0000FC00u;          /* reserved + GD bits, no 0x55 local enable -> x64: all of them read 0 */
     CHECK(SetThreadContext(th, &c));
 
     memset(&c, 0xCC, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(th, &c));
-    CHECK(c.Dr0 == 0);
-    CHECK(c.Dr1 == (ULONG_PTR)0x12345000u);
-    CHECK(c.Dr6 == 0);
-    CHECK(c.Dr7 == 0);
+    /* recorded on Windows 11 26100, p28_sweep277 q1440.never.nothing_FC00 and .nothing_2: x64 all 0, x86 (never ran)
+     * gives back just what was set */
+    const BOOL x64 = sizeof(void *) == 8;
+    CHECK(c.Dr0 == (x64 ? 0 : (ULONG_PTR)-0x1000));
+    CHECK(c.Dr1 == (x64 ? 0 : (ULONG_PTR)0x12345000u));
+    CHECK(c.Dr6 == (x64 ? 0 : 0xFFFFFFFFu));
+    CHECK(c.Dr7 == (x64 ? 0 : 0xFC00u));
 
-    /* Global-only Dr7 (G0 = 0x2 without any 0x55 local enable) must be cleared and not armed */
+    /* Global-only Dr7 (G0 = 0x2 without any 0x55 local enable) is not armed: x64 cleared */
     memset(&c, 0, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     c.Dr0 = (ULONG_PTR)0x12345000u;
@@ -244,9 +247,9 @@ static void test_dr_sanitization(void)
     memset(&c, 0xCC, sizeof c);
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(th, &c));
-    CHECK(c.Dr0 == (ULONG_PTR)0x12345000u);
-    CHECK(c.Dr6 == 0);
-    CHECK(c.Dr7 == 0);
+    CHECK(c.Dr0 == (x64 ? 0 : (ULONG_PTR)0x12345000u));
+    CHECK(c.Dr6 == (x64 ? 0 : 0xF00Fu));
+    CHECK(c.Dr7 == (x64 ? 0 : 2u));
 
     /* Now arm L0 (0x01) with reserved/GD bits (0xFC00) and kernel Dr2 */
     memset(&c, 0, sizeof c);
@@ -261,10 +264,10 @@ static void test_dr_sanitization(void)
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(th, &c));
     CHECK(c.Dr0 == (ULONG_PTR)0x12345000u);
-    CHECK(c.Dr2 == 0);
-    CHECK((c.Dr7 & 0xFC00u) == 0);
+    CHECK(c.Dr2 == (x64 ? 0 : (ULONG_PTR)-0x2000));
+    CHECK((c.Dr7 & 0xFC00u) == (x64 ? 0 : 0xFC00u));
     CHECK((c.Dr7 & 1u) == 1u);
-    CHECK(c.Dr6 == 0xF00Fu);
+    CHECK(c.Dr6 == (x64 ? 0 : 0xFFFFFFFFu));
 
     /* Clean up DRs and finish thread */
     memset(&c, 0, sizeof c);

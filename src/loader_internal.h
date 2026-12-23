@@ -140,7 +140,7 @@ extern void tt_share_image_add(const void *key, const char *path);
 extern bool tt_share_image_can_map(const char *path);
 extern const void *tt_share_image_by_inode(const char *path);
 extern __thread bool tt_fwd_loop_err;
-extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked);
+extern tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency = false);
 
 namespace tt_loader {
 /* defined in one file of the loader.cpp group and used by the others */
@@ -199,6 +199,14 @@ struct ldr_dep_edge {
     ldr_dep_sle from_entry;
     LDR_DDAG_NODE *from;
 };
+/* the loader entry's counts after m->refcount or m->pinned changed. A builtin's LoadCount says nothing about its
+ * references, as Windows' system DLLs' (module_link): only its LDR_DDAG_NODE's follows them. */
+static inline void ldr_sync_refs(tt_module *m)
+{
+    if (!m->builtin) tt_module_sync_loadcount(m);
+    else if (m->ldr && m->ldr->DdagNode)
+        __atomic_store_n(&m->ldr->DdagNode->LoadCount, m->pinned ? -1 : (LONG)m->refcount, __ATOMIC_RELEASE);
+}
 void ddag_unlink_and_free(LDR_DDAG_NODE *dag);
 void reverse_init_order(std::vector<tt_module *> &v);
 bool resolve_imports(tt_module *m, DWORD *err = nullptr);

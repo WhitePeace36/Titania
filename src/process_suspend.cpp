@@ -18,6 +18,7 @@
  * count drops to zero. Suspension is synchronous: SuspendThread returns once the thread stopped. */
 extern void tt_ucontext_to_context(const void *uc, CONTEXT *c);
 extern void tt_context_to_ucontext(const CONTEXT *c, void *uc);
+extern void tt_dr_ran(tt_thread *t);   /* debugapi.cpp */
 #ifdef __x86_64__
 extern "C" void tt_ucontext_force_cs64(void *ucv);
 #endif
@@ -1950,6 +1951,7 @@ bool tt_process::thread_from_handle_ok(HANDLE h) { tt::Ref r; return thread_from
  * place for what ends with a suspension (ResumeThread, the end of a debugger's freeze, TerminateThread). */
 void tt_process::susp_release(tt_thread *t)
 {
+    if (t->dr7 && !t->suspended) tt_dr_ran(t);
     t->susp_slow = false;   /* (the next suspension waits for its stop again) */
     __atomic_add_fetch(&t->susp_req, 1, __ATOMIC_ACQ_REL);
     futex_op(&t->susp_req, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL);
@@ -1972,6 +1974,7 @@ DWORD tt_process::resume_thread(tt_thread *t)
         if (t->suspended) {
             tt_suspended_peb_restore();
             t->suspended = 0;
+            if (t->dr7) tt_dr_ran(t);
             uint32_t st = START_SUSPENDED;   /* not over a concurrent TerminateThread's START_KILLED */
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_GO, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             tt_futex_wake(&t->resume_futex, 1);
@@ -2549,7 +2552,10 @@ DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         }
     }
     DWORD err = thread_context_regs(t, c, set, ymm);
-    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
+    if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) {
+        if (set) tt_dr_set(t, c);
+        else if (TT_64 || !t->suspended) tt_dr_get(t, c);   /* (x86, a thread that never ran: just what was set, recorded; it is in c already) */
+    }
     return err;
 }
 /* a Get's YMM upper halves from the thread's (state 1), a Set's into them (pending: applied where it goes on) */
@@ -2739,7 +2745,8 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
              * ERROR_NOT_SUPPORTED, and nothing is applied. Segments are accepted and left as they are. The XSTATE
              * part's YMM upper halves go into the frame (x64: the entry loads them on the way out) or, 32-bit, into
              * the registers. */
-            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
+            /* the debug registers alone through the pseudo handle: also without this architecture's bit (recorded, q1440.handler.SetThreadContext) */
+            DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : h == (HANDLE)(LONG_PTR)-2 && (f & ~0x00110000u) == 0x10u ? 0x10u : 0;
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
 #ifdef __x86_64__
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }

@@ -303,8 +303,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_EnterSynchronizationBarrier",
         "tt_InitializeSynchronizationBarrier",
         "tt_DeleteSynchronizationBarrier",
-        "tt_RtlQueryPerformanceCounter",
-        "tt_RtlQueryPerformanceFrequency",
         "tt_RtlQueryUnbiasedInterruptTime",
         "tt_RtlGetSystemTimePrecise",
         "tt_RtlFlsGetValue",
@@ -342,6 +340,12 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_QueryUnbiasedInterruptTime",
         "tt_GetSystemTime",
         "tt_GetLocalTime",
+    ),
+    "kernel32_heap.o": (   # HeapAlloc.. and ntdll's RtlAllocateHeap.. (the same functions)
+        "tt_HeapAlloc",
+        "tt_HeapFree",
+        "tt_HeapReAlloc",
+        "tt_HeapSize",
     ),
     "user32_input.o": (
         "tt_GetKeyState",

@@ -582,7 +582,8 @@ static void test_wow64_set_thread_context(void)
     ctx.ContextFlags = CONTEXT_ALL;
     CHECK(GetThreadContext(pi.hThread, &ctx), "TT_MAIN_RUNNING GetThreadContext failed err=%lu", GetLastError());
     /* DRs set during TT_MAIN_READY should also have been applied on resume */
-    CHECK(ctx.Dr0 == 0x12340000 && ctx.Dr1 == 0x12340001 && ctx.Dr2 == 0x12340002 && ctx.Dr7 == 0x155,
+    /* bit 10 of Dr7 is there once the thread has run (own-tests run5 on Windows 11 26100: dr7=555) */
+    CHECK(ctx.Dr0 == 0x12340000 && ctx.Dr1 == 0x12340001 && ctx.Dr2 == 0x12340002 && ctx.Dr7 == 0x555,
           "DRs across TT_MAIN_READY->RUNNING got %Ix %Ix %Ix dr7=%Ix", ctx.Dr0, ctx.Dr1, ctx.Dr2, ctx.Dr7);
 
     ctx.Dr0 = 0x12340000;
@@ -652,7 +653,7 @@ static void test_wow64_set_thread_context(void)
 }
 #endif
 
-/* ---- Case 5 (x64 + i386): CREATE_SUSPENDED Dr0-Dr3 preserved across resume even when Dr7 == 0 (Finding 2) ---- */
+/* ---- Case 5: CREATE_SUSPENDED Dr0-Dr3 across the resume when Dr7 == 0: x64 all 0 (own-tests run5 on Windows 11 26100), i386 preserved ---- */
 static void test_suspended_dr_without_dr7(const char *self_exe)
 {
     char cmd[512];
@@ -684,7 +685,7 @@ static void test_suspended_dr_without_dr7(const char *self_exe)
     memset(&chk, 0xcc, sizeof chk);
     chk.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     CHECK(GetThreadContext(pi.hThread, &chk), "dr_no_dr7 GetThreadContext failed err=%lu", GetLastError());
-    CHECK(chk.Dr0 == 0x12340000 && chk.Dr1 == 0x12340004 && chk.Dr7 == 0,
+    CHECK(chk.Dr0 == (sizeof(void *) == 8 ? 0 : 0x12340000) && chk.Dr1 == (sizeof(void *) == 8 ? 0 : 0x12340004) && chk.Dr7 == 0,
           "dr_no_dr7 after resume got Dr0=0x%Ix Dr1=0x%Ix Dr7=0x%Ix",
           (ULONG_PTR)chk.Dr0, (ULONG_PTR)chk.Dr1, (ULONG_PTR)chk.Dr7);
 

@@ -1,6 +1,6 @@
 /*
  * Topic 550 (KB-5) regression test: FINAL 78 kernelbase.dll exports
- * (65 kernelbase-only + 13 shared with kernel32.dll).
+ * (67 kernelbase-only + 11 shared with kernel32.dll).
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -72,7 +72,7 @@ static int in_module_image(HMODULE mod, FARPROC p)
     return a >= lo && a < hi;
 }
 
-static const char *const kShared13[] = {
+static const char *const kShared11[] = {
     "BaseCheckAppcompatCache",
     "BaseCheckAppcompatCacheEx",
     "BaseCleanupAppcompatCacheSupport",
@@ -83,12 +83,10 @@ static const char *const kShared13[] = {
     "BaseUpdateAppcompatCache",
     "GetNamedPipeAttribute",
     "NotifyMountMgr",
-    "PrivCopyFileExW",
-    "WerpNotifyLoadStringResource",
-    "WerpNotifyUseStringResource"
+    "PrivCopyFileExW"
 };
 
-static const char *const kKbOnly65[] = {
+static const char *const kKbOnly67[] = {
     /* Documented & Ds NGC (4) */
     "DsBindWithSpnExW", "DsFreeNgcKey", "DsReadNgcKeyW", "DsWriteNgcKeyW",
     /* Pcw* (17) */
@@ -119,7 +117,9 @@ static const char *const kKbOnly65[] = {
     "GetAdjustObjectAttributesForPrivateNamespaceRoutine",
     "GetSerializedAtomBytes", "MoveFileWithProgressTransactedW",
     "NamedPipeEventEnum", "NamedPipeEventSelect", "ReplaceFileExInternal",
-    "__dllonexit3", "hgets", "hwprintf"
+    "__dllonexit3", "hgets", "hwprintf",
+    /* recorded, q1440_exports_x64/x86.tsv */
+    "WerpNotifyLoadStringResource", "WerpNotifyUseStringResource"
 };
 
 /* ---- Function pointer typedefs ---- */
@@ -210,25 +210,25 @@ static void __cdecl dummy_onexit_b(void) {}
 
 static void test_exports(HMODULE kb, HMODULE k32)
 {
-    size_t n13 = sizeof(kShared13) / sizeof(kShared13[0]);
-    size_t n65 = sizeof(kKbOnly65) / sizeof(kKbOnly65[0]);
-    CHECK(n13 == 13 && n65 == 65, "count mismatch %u + %u", (unsigned)n13, (unsigned)n65);
+    size_t n11 = sizeof(kShared11) / sizeof(kShared11[0]);
+    size_t n67 = sizeof(kKbOnly67) / sizeof(kKbOnly67[0]);
+    CHECK(n11 == 11 && n67 == 67, "count mismatch %u + %u", (unsigned)n11, (unsigned)n67);
 
-    for (size_t i = 0; i < n13; i++) {
-        FARPROC pkb = GetProcAddress(kb, kShared13[i]);
-        FARPROC pk32 = GetProcAddress(k32, kShared13[i]);
-        CHECK(pkb != NULL, "missing shared %s on kernelbase", kShared13[i]);
-        CHECK(pk32 != NULL, "missing shared %s on kernel32", kShared13[i]);
-        if (pkb) CHECK(in_module_image(kb, pkb), "%s not in kernelbase image", kShared13[i]);
+    for (size_t i = 0; i < n11; i++) {
+        FARPROC pkb = GetProcAddress(kb, kShared11[i]);
+        FARPROC pk32 = GetProcAddress(k32, kShared11[i]);
+        CHECK(pkb != NULL, "missing shared %s on kernelbase", kShared11[i]);
+        CHECK(pk32 != NULL, "missing shared %s on kernel32", kShared11[i]);
+        if (pkb) CHECK(in_module_image(kb, pkb), "%s not in kernelbase image", kShared11[i]);
         if (pk32) CHECK(in_module_image(k32, pk32) || in_module_image(kb, pk32),
-                        "%s not in k32/kb image", kShared13[i]);
+                        "%s not in k32/kb image", kShared11[i]);
     }
-    for (size_t i = 0; i < n65; i++) {
-        FARPROC pkb = GetProcAddress(kb, kKbOnly65[i]);
-        FARPROC pk32 = GetProcAddress(k32, kKbOnly65[i]);
-        CHECK(pkb != NULL, "missing kb-only %s on kernelbase", kKbOnly65[i]);
-        CHECK(pk32 == NULL, "kb-only %s leaked onto kernel32!", kKbOnly65[i]);
-        if (pkb) CHECK(in_module_image(kb, pkb), "%s not in kernelbase image", kKbOnly65[i]);
+    for (size_t i = 0; i < n67; i++) {
+        FARPROC pkb = GetProcAddress(kb, kKbOnly67[i]);
+        FARPROC pk32 = GetProcAddress(k32, kKbOnly67[i]);
+        CHECK(pkb != NULL, "missing kb-only %s on kernelbase", kKbOnly67[i]);
+        CHECK(pk32 == NULL, "kb-only %s leaked onto kernel32!", kKbOnly67[i]);
+        if (pkb) CHECK(in_module_image(kb, pkb), "%s not in kernelbase image", kKbOnly67[i]);
     }
 }
 
@@ -693,8 +693,8 @@ static void test_base_misc(HMODULE kb, HMODULE k32)
     }
 
     /* WER */
-    PFN_WerpLoadStr pWerLoad = (PFN_WerpLoadStr)GetProcAddress(k32, "WerpNotifyLoadStringResource");
-    PFN_WerpUseStr  pWerUse  = (PFN_WerpUseStr)GetProcAddress(k32, "WerpNotifyUseStringResource");
+    PFN_WerpLoadStr pWerLoad = (PFN_WerpLoadStr)GetProcAddress(kb, "WerpNotifyLoadStringResource");
+    PFN_WerpUseStr  pWerUse  = (PFN_WerpUseStr)GetProcAddress(kb, "WerpNotifyUseStringResource");
     SetLastError(SENTINEL_LE);
     CHECK(pWerLoad(NULL, L"hello", NULL, 0) == S_OK && GetLastError() == SENTINEL_LE);
     CHECK(pWerUse(L"hello") == S_OK && GetLastError() == SENTINEL_LE);
@@ -781,8 +781,8 @@ static void test_i386_abi(HMODULE kb, HMODULE k32)
     CHECK(abi32_esp_drift(GetProcAddress(kb, "RegKrnSetTermsrvRegistryExtensionFlags"), a1, 1, 0, NULL) == 0);
     CHECK(abi32_esp_drift(GetProcAddress(kb, "GetAdjustObjectAttributesForPrivateNamespaceRoutine"), NULL, 0, 0, NULL) == 0);
     unsigned a4[4] = { 0, 0, 0, 0 };
-    CHECK(abi32_esp_drift(GetProcAddress(k32, "WerpNotifyLoadStringResource"), a4, 4, 0, NULL) == 0);
-    CHECK(abi32_esp_drift(GetProcAddress(k32, "WerpNotifyUseStringResource"), a1, 1, 0, NULL) == 0);
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "WerpNotifyLoadStringResource"), a4, 4, 0, NULL) == 0);
+    CHECK(abi32_esp_drift(GetProcAddress(kb, "WerpNotifyUseStringResource"), a1, 1, 0, NULL) == 0);
     /* cdecl calls: verify caller_pops == n * 4 (callee does NOT pop caller args) */
     unsigned a_hw[3] = { (unsigned)(uintptr_t)INVALID_HANDLE_VALUE, (unsigned)(uintptr_t)L"bad %d", 1 };
     CHECK(abi32_esp_drift(GetProcAddress(kb, "hwprintf"), a_hw, 3, 12, NULL) == 0);

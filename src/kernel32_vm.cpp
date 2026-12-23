@@ -2338,6 +2338,14 @@ static void mark_allocation(void *alloc_base, uint16_t flag)
         rput(n->r.flags, (uint16_t)(n->r.flags | flag));
     mem_lock_leave();
 }
+/* a SEC_IMAGE_NO_EXECUTE view (file_map.cpp): register_flags_locked gives every image PAGE_EXECUTE_WRITECOPY */
+void tt_memory_set_alloc_prot(void *alloc_base, DWORD prot)
+{
+    mem_lock_enter();
+    for (region_node *n = region_lower_bound((const uint8_t *)alloc_base); n && n->r.alloc_base == (uint8_t *)alloc_base; n = region_next(n))
+        rput(n->r.alloc_prot, prot);
+    mem_lock_leave();
+}
 /* SEC_NO_CHANGE (ntdll_vm.cpp / file_map.cpp): lock page protections on every region of a mapped view */
 void tt_memory_mark_no_change(void *alloc_base) { mark_allocation(alloc_base, 1); }
 /* CreateDIBSection (gdi.cpp): readable, writable and there until GDI frees it (tt_memory_free_secured, or

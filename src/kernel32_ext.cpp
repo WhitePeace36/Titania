@@ -4596,7 +4596,13 @@ void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags)
 {
     if (!d || !s || (flags & CONTEXT_ARCH) != CONTEXT_ARCH || (s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return;
     DWORD eff = flags & s->ContextFlags & (TT_64 ? 0x1Fu : 0x3Fu);
+#ifdef __x86_64__
+    const DWORD64 debug_control = d->DebugControl;
     copy_context_fields(d, s, eff);
+    d->DebugControl = debug_control;   /* GetThreadContext leaves the caller's (recorded; CopyContext: not asked yet) */
+#else
+    copy_context_fields(d, s, eff);
+#endif
 #ifdef __x86_64__
     /* Sync FltSave.MxCsr with CONTEXT::MxCsr (Win11 x64 Set/GetThreadContext) and zero FXSAVE Reserved4 (464..511). */
     if (eff & 8) {

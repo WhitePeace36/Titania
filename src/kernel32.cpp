@@ -228,8 +228,8 @@ clamp:
 }
 static TT_K32_AI uint64_t qpc_fast_100ns(void) { return clock_fast_100ns<false>(); }
 static TT_K32_AI uint64_t tick_fast_ms(void) { uint32_t rem; return tt_div64_32(qpc_fast_100ns() + tt_tick_offset_100ns, 10000, &rem); }
-/* Direct leaf WINAPI entry point shared with src/rtl_sync.cpp so RtlQueryPerformanceCounter,
- * QueryPerformanceCounter, and NtQueryPerformanceCounter enforce one per-thread monotonic floor. */
+/* Direct leaf WINAPI entry point for the other files, so that they and QueryPerformanceCounter enforce one per-thread
+ * monotonic floor. */
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_qpc_fast_100ns(void) { return qpc_fast_100ns(); }
 extern "C" WINAPI TT_K32_NOSP uint64_t tt_awake_fast_100ns(void) { return clock_fast_100ns<true>(); }   /* user32's timers and time limits */
 /* QueryPerformanceCounter: CLOCK_BOOTTIME in 100 ns ticks (10 MHz, QueryPerformanceFrequency).
@@ -1166,7 +1166,17 @@ static WINAPI BOOL tt_CheckRemoteDebuggerPresent(HANDLE h, BOOL *p)
     memcpy(p, &v, sizeof v);
     return TRUE;
 }
-static WINAPI void tt_DebugBreak(void) { __asm__ volatile("int3"); }
+/* kernel32's: jumps to kernelbase's DebugBreak (loader.cpp raise_page_code), whose int3 is the exception's address for both exports, as on
+ * Windows (recorded, q1440.brk.*); the next frame is the program's. (Bug: an int3 of this code, "fatal signal 5 in host code": no handler and no debugger saw it) */
+asm(".text\n.p2align 4\n.globl tt_DebugBreak\n.hidden tt_DebugBreak\n.type tt_DebugBreak, @function\ntt_DebugBreak:\n"
+#ifdef __x86_64__
+    "movq tt_kb_debugbreak_pc(%rip), %rax\ntestq %rax, %rax\njz tt_DbgBreakPoint\njmp *%rax\n"
+#else
+    "call 1f\n1: popl %eax\naddl $_GLOBAL_OFFSET_TABLE_+(.-1b), %eax\n"
+    "movl tt_kb_debugbreak_pc@GOTOFF(%eax), %eax\ntestl %eax, %eax\njz tt_DbgBreakPoint\njmp *%eax\n"
+#endif
+    ".size tt_DebugBreak, . - tt_DebugBreak\n");
+extern "C" void WINAPI tt_DebugBreak(void);
 /* A handle is a console only when it refers to a terminal: 'i' for the input side, 'o' for output.
  * Redirected handles (files, pipes) must fail the console calls, as on Windows: runtimes such as
  * CPython and .NET pick console or file I/O from GetConsoleMode/GetNumberOfConsoleInputEvents. */
@@ -1905,5 +1915,7 @@ TT_EXPORTS("user32", k32_char_user32, TT_X(CharUpperW), TT_X(CharLowerW), TT_X(C
 /* ntdll exports forwarded by kernel32/kernelbase on Windows */
 TT_EXPORTS("ntdll", k32misc_nt,
     { "RtlRestoreLastWin32Error", (void *)tt_RestoreLastError },
+    { "RtlQueryPerformanceCounter", (void *)tt_QueryPerformanceCounter },
+    { "RtlQueryPerformanceFrequency", (void *)tt_QueryPerformanceFrequency },
     { "RtlEncodeSystemPointer", (void *)tt_EncodeSystemPointer },
     { "RtlDecodeSystemPointer", (void *)tt_DecodeSystemPointer })

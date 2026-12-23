@@ -2081,14 +2081,15 @@ static void test_builtin_export_dir(void)
         static const struct { const char *apiset, *host, *sym; } apiset_cases[] = {
             { "api-ms-win-security-base-l1-2-0.dll", "kernelbase.dll", "CheckTokenMembershipEx" },
             { "api-ms-win-core-synch-l1-2-0.dll",    "kernelbase.dll", "WaitOnAddress" },
-            { "api-ms-win-core-synch-l1-2-0.dll",    "kernelbase.dll", "InitializeCriticalSection" },
+            { "api-ms-win-core-synch-l1-2-0.dll",    "ntdll.dll",      "InitializeCriticalSection" },   /* 26100: kernelbase forwards it to NTDLL.RtlInitializeCriticalSection */
             { "ext-ms-win-ntuser-window-l1-1-0.dll", "user32.dll",     "GetWindowLongPtrW" },
             { "ext-ms-win-ntuser-window-l1-1-0.dll", "ntdll.dll",      "DefWindowProcW" },
         };
         for (unsigned i = 0; i < sizeof apiset_cases / sizeof apiset_cases[0]; i++) {
             HMODULE am = LoadLibraryA(apiset_cases[i].apiset);
             HMODULE hm = GetModuleHandleA(apiset_cases[i].host);
-            const char *hsym = !strcmp(apiset_cases[i].sym, "DefWindowProcW") ? "NtdllDefWindowProc_W" : apiset_cases[i].sym;
+            const char *hsym = !strcmp(apiset_cases[i].sym, "DefWindowProcW") ? "NtdllDefWindowProc_W" :
+                               !strcmp(apiset_cases[i].sym, "InitializeCriticalSection") ? "RtlInitializeCriticalSection" : apiset_cases[i].sym;
             void *afn = am ? (void *)GetProcAddress(am, apiset_cases[i].sym) : NULL;
             void *hfn = hm ? (void *)GetProcAddress(hm, hsym) : NULL;
             MEMORY_BASIC_INFORMATION mbi;

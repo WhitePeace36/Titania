@@ -291,6 +291,13 @@ count_skip() { skip=$((skip+1)); skipped="$skipped        $1
 skip() { picked "$1" || return 0; count_skip "$1: $2"; printf '  SKIP  %s (%s)\n' "$1" "$2"; }
 # a test that could not run although this computer has what it needs: a failure (call it where the test is selected)
 cannot_run() { fail=$((fail+1)); printf '  FAIL  %s: %s\n' "$1" "$2"; }
+# after the last flush: what still waits in a queue would never run (bug: run lines below it were dropped, silently)
+par_unflushed() {
+    [ "$TT_JOBS" -gt 1 ] || return 0
+    for _qf in "$PAR_DIR"/q/[0-9]* "$PAR_DIR"/s/[0-9]*; do
+        [ -f "$_qf" ] && cannot_run "$(tr '\0' '\n' <"$_qf" | sed -n 2p)" "queued after the last par_flush: it never ran"
+    done
+}
 # TITANIA_CI=1 (.github/workflows/tests.yml): ci_skip NAME skips a test tests/ci_skip.list names (what a CI runner
 # cannot do: hardware, Microsoft's redistributables unless TITANIA_CI_REDISTS=1), with its reason
 ci_skip() {
@@ -2512,8 +2519,8 @@ run "kernelbase_appmodel_547 (kernelbase Wave KB-2: 108 kernelbase-only AppModel
 run "siblings_545 (Topic 545: 123 host-pointer-to-tt_probe_* fixes across 39 files + 12 tt_handle_close_if TOCTOU/state-before-close APIs)" "SIBLINGS_545 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania siblings_545.exe
 run "ntdll_conf_583 (Topic 583: ntdll character functions, PEB TLS bitmap/current directory, heap environment blocks, object names, alerts, port close, self-closing pool objects, LPC_CLIENT_DIED, overlapped directory notify)" "NTDLL_CONF_583 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania ntdll_conf_583.exe
 run "kernelbase_state_548 (kernelbase Wave KB-3: 95 kernelbase-only State Repository/Roaming, Bem, Stm, Quirks & Group Policy Internal exports)" "KERNELBASE_STATE_548 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_state_548.exe
-run "kernelbase_nls_549 (kernelbase Wave KB-4: 56 NLS, Locale, MUI, TimeZone, String, Console & Shlwapi exports — 21 shared kernel32 + 35 kb-only)" "KERNELBASE_NLS_549 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_nls_549.exe
-run "kernelbase_internal_550 (kernelbase Wave KB-5: final 78 exports — Ds NGC, Pcw*, RegKrn*, Base*/AppCompat/File/Pipe/WER/CRT-3 + 13 shared kernel32)" "KERNELBASE_INTERNAL_550 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_internal_550.exe
+run "kernelbase_nls_549 (kernelbase Wave KB-4: 56 NLS, Locale, MUI, TimeZone, String, Console & Shlwapi exports — 18 shared kernel32 + 38 kb-only)" "KERNELBASE_NLS_549 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_nls_549.exe
+run "kernelbase_internal_550 (kernelbase Wave KB-5: final 78 exports — Ds NGC, Pcw*, RegKrn*, Base*/AppCompat/File/Pipe/WER/CRT-3 + 11 shared kernel32)" "KERNELBASE_INTERNAL_550 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernelbase_internal_550.exe
 run "kernel32_console_vdm_552 (Wave K32-3: final 71 kernel32-only exports — Console Internals, VDM/WOW16/SessionPath, Base*/AppCompat/Elevation/WER/LS-SL -> kernel32 100%)" "KERNEL32_CONSOLE_VDM_552 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_console_vdm_552.exe
 run "kernel32_nls_cal_551 (kernel32 Wave K32-2: 70 kernel32-only exports — GetDurationFormat, CALDATETIME/NLS/Sort/MUI/UAW, Heap/VirtualBuffer, AltComputerNames/LZ/Ini/ComPlus/EventLog)" "KERNEL32_NLS_CAL_551 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania kernel32_nls_cal_551.exe
 run "combase_proxy_554 (Wave CB-1: 73 combase exports — ObjectStublessClient3..32, NdrProxyForwardingFunction3..32, 4 MIDL/NDR ext, 4 HSTRING_User*64, + 5 shared ole32∩combase)" "COMBASE_PROXY_554 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania combase_proxy_554.exe
@@ -4260,6 +4267,7 @@ run "test_ww_layered_noredir_1440 diag (exit codes of children ended by a signal
     [ $ok = 1 ] && echo WW1440 LOG OK || grep "FAIL\|SIGNALME\|ended:\|CreateProcess failed" $o; rm -f $o'
 run "test_opt_gdiplus_font_text_1440 (Wave 1440 opt: GDI+ installed font list vs EnumFontFamiliesEx, private collections, 8T enumeration; GDI text extents and pixels on the shared lock vs the exclusive path, protected DIBs and bad pointers, font deletion and AddFontResource under concurrent drawing)" "TEST_OPT_GDIPLUS_FONT_TEXT_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_gdiplus_font_text_1440.exe
 run "test_opt_startup_exports_1440 (Wave 1440: a program finds the exports Windows has and no others: Nt/Zw pairs, table order, forwarders, unnamed ordinals, misses, wine_* names, system call numbers past the end, first lookup from 4 threads)" "TEST_OPT_STARTUP_EXPORTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_opt_startup_exports_1440.exe
+run "test_fix_kernel_exports_1440 (Wave 1440: the names, forwarders and directory names of kernel32 and kernelbase are the ones Windows 26100 has)" "TEST_FIX_KERNEL_EXPORTS_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_fix_kernel_exports_1440.exe
 run "test_file_saves_1440 (Wave 1440: saves over a file held without sharing, no short file during a save, .ini files and documents written by two processes at once, AVI files, installer databases closed without a commit, StdFont stream and property bag, the WinINet cache index of several processes)" "TEST_FILE_SAVES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_file_saves_1440.exe
 run "test_file_saves_1440 full (the same savers, colour profiles, AVI files, image certificates and event log backups on a full disk: an error, and the old file stays; bwrap)" "TEST_FILE_SAVES_1440 OK" skip="no usable bwrap" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_saves.sh ../titania test_file_saves_1440.exe
 run "test_file_saves_1440 native (another program holds an flock on an .ini file and a document: reads go on, writes fail soon with a sharing violation; a write-only file is saved)" "TEST_FILE_SAVES_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh ../../tests/file_saves.sh ../titania test_file_saves_1440.exe native
@@ -4514,9 +4522,28 @@ run "test_named_objects_1440 first (PERF-20: the first CompareString of a proces
 run "test_named_objects_1440 locales (PERF-20: further EnumSystemLocales calls take less than 12 million instructions for six lists, all with the same names in the same order)" "NAMED OBJECTS 1440 OK" skip="^SKIP: " sh ../../tests/named_objects_1440.sh ../titania locales
 run "test_named_objects_1440 launch (SV-16: CoCreateInstance gives up when another client holds the launch lock of the class longer than the limit)" "NAMED OBJECTS 1440 OK" sh ../../tests/named_objects_1440.sh ../titania launch
 run "test_named_objects_1440 export (LOCK-7: CoUninitialize returns although a thread was terminated in the AddRef of an exported object)" "NAMED OBJECTS 1440 OK" sh ../../tests/named_objects_1440.sh ../titania export
+run "test_dll_headers_1440 ldr (the loader's entry of a system DLL: OriginalBase is its address, LoadCount 6 or -1, LoadReason 0 for what another module imports)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe ldr
+run "test_dll_headers_1440 views (image views of a loaded system DLL, of its file and its KnownDlls section: STATUS_IMAGE_NOT_AT_BASE, the module's header and code, AllocationProtect)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe views
+run "test_dll_headers_1440 headers (a system DLL's headers, the same in memory and on disk: a valid relocation directory, stack and heap sizes, the checksum)" "DLL HEADERS 1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_dll_headers_1440.exe headers
+run "test_ww_answers_1440 dr (debug registers as GetThreadContext and NtGetContextThread show them: all 0 with nothing armed, bit 10 of Dr7 once the thread has run; exceptions, a thread and a process that never ran)" "WW ANSWERS dr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe dr
+run "test_ww_answers_1440 modules (classes 11 and 77: Flags and LoadCount of every module as recorded, DefaultBase and TimeDateStamp 0 with SeDebugPrivilege too)" "WW ANSWERS modules OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe modules
+run "test_ww_answers_1440 harderr (NtRaiseHardError 50000018h: odd and long Length, bad buffers, the time in the 4th parameter, status codes, SEM_FAILCRITICALERRORS; what the box shows)" "WW ANSWERS harderr OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_MSGBOX=dialog ../titania test_ww_answers_1440.exe harderr
+run "test_ww_answers_1440 idle (class 5: 8192 bytes of the Idle process)" "WW ANSWERS idle OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe idle
+run "test_ww_answers_1440 log (TITANIA_DEBUG=2 says the debug registers that are set, the count of the second call of classes 77 and 64 too, names GetProcAddress found, how far a file was read, the lengths of the texts of NtRaiseHardError; nothing of it without TITANIA_DEBUG)" "WW LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    count() { printf "%s\n" "$out" | grep -cE "$1"; }
+    all="NtSetContextThread: Dr0-3 |cls=(77|64)\) -> 0 count=|GetProcAddress\(.*, NtRaiseHardError\) -> 0x|file closed: .*ww_answers_log|s0=.*Length 9"
+    out=$(TITANIA_DEBUG=2 ../titania test_ww_answers_1440.exe log 2>&1) || { printf "%s\n" "$out" | tail -20; exit 1; }
+    printf "%s\n" "$out" | grep -E "$all"
+    [ "$(count "cls=77\) -> 0 count=[1-9]")" = 2 ] && [ "$(count "cls=64\) -> 0 count=[1-9]")" = 2 ] && [ "$(count "NtSetContextThread: Dr0-3 0 0x12345678 0 0 Dr6 0 Dr7 0")" = 1 ] &&
+    [ "$(count "GetProcAddress\(ntdll.dll, NtRaiseHardError\) -> 0x")" = 1 ] && [ "$(count "file closed: ww_answers_log.tmp size 5000 position 123$")" = 1 ] &&
+    [ "$(count "s0=\"text\" \(Length 9, MaximumLength 2\)")" = 1 ] || exit 1
+    out=$(env -u TITANIA_DEBUG ../titania test_ww_answers_1440.exe log 2>&1) && [ "$(count "$all")" = 0 ] && echo "WW LOG CHECKED"'
+run "test_ww_answers_1440 break (DebugBreak of kernel32 and kernelbase, DbgBreakPoint, DbgUserBreakPoint, the program's int3, RaiseException(80000003): a vectored handler, a frame's handler, none: the process ends with 80000003)" "WW ANSWERS break OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe break"
+run "test_ww_answers_1440 debugger (hardware breakpoints a debugger sets at CREATE_PROCESS, the first DLL, a string, a new thread and DebugBreak hit; set at a later DLL or the first breakpoint they are gone)" "WW ANSWERS debugger OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe debugger"
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
+par_unflushed
 [ -n "$skipped" ] && printf '== skipped, not passed:\n%s' "$skipped"
 now=$(built); [ "$now" = "$BUILT" ] || cannot_run "$B is as it was before the tests" "a test wrote into it, build again: $(
     printf '%s\n' "$BUILT" "$BUILT" "$now" | sort | uniq -u | sed -n '1,3p' | tr '\n' ' ')"

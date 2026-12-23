@@ -3219,10 +3219,11 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
 
 static void capture_debug_context(CONTEXT *ctx)
 {
+    ctx->DebugControl = 0;
     if (tt_thread_has_teb()) tt_dr_get(tt_current(), ctx);
     else {
         ctx->Dr0 = ctx->Dr1 = ctx->Dr2 = ctx->Dr3 = ctx->Dr6 = ctx->Dr7 = 0;
-        ctx->DebugControl = ctx->LastBranchToRip = ctx->LastBranchFromRip =
+        ctx->LastBranchToRip = ctx->LastBranchFromRip =
             ctx->LastExceptionToRip = ctx->LastExceptionFromRip = 0;
     }
     ctx->ContextFlags |= CONTEXT_AMD64 | 0x10u /* CONTEXT_DEBUG_REGISTERS */;
@@ -5796,6 +5797,8 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     nt_continue_apc_ctx = prev_apc_ctx;
     if (__builtin_expect(tt_debug >= 1 && veh_calls.n > 0 && __atomic_load_n(&veh_ntcont_n, __ATOMIC_RELAXED) < 16u, 0))
         trace_veh_ntcontinue(&local_ctx);
+    /* The debug registers alone, with either architecture's bit or none: they are applied and the call returns (recorded, q1440.handler.NtContinue) */
+    if ((local_ctx.ContextFlags & ~0x00110000u) == 0x10u) { tt_dr_restore(&local_ctx); return 0; }
     restore_context_local(&local_ctx, &local_ctx, NULL, false, ymmh, caller, caller != nullptr);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinueEx(CONTEXT *ctx, void *arg);

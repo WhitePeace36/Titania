@@ -357,6 +357,17 @@ mkdir -p "$D/e/q"
     (echo x >"$B/a.o"; echo x >"$B/new.o"; eval "$end") >"$D/v-endbuilt"; echo $? >"$D/rc-endbuilt"; BUILT=$(built)
     (cannot_run "no server" "it did not start"; eval "$end") >"$D/v-endfail"; echo $? >"$D/rc-endfail"
 )
+# run lines below the last flush: the script's own end names them and fails (bug: queued, never run, nothing said)
+mkdir -p "$D/u/q" "$D/u/s"
+(
+    set +u; unset TITANIA_TEST_ONLY TITANIA_CI TT_QUIET_RUN
+    eval "$(sed -n '/^built() {/p; /^par_serial_end() {/,/^# A private PipeWire server/p' tests/run_tests.sh)"
+    B=$D/u TT_JOBS=2 PAR_ACTIVE=1 PAR_TAIL= PAR_QSEQ=0 PAR_SSEQ=0 PAR_GROUP= PAR_DIR=$D/u nlog=0 pass=0 fail=0 skip=0 skipped=
+    run "too late" "T OK" sh -c 'echo T OK'
+    run_serial "too late too" "T OK" sh -c 'echo T OK'
+    eval "$(sed -n '/^par_flush_serial$/,$p' tests/run_tests.sh | sed -n '/^\[ -z "$ran_wayland" \]/d; 2,$p')"
+) >"$D/v-late"; echo $? >"$D/rc-late"
+ck "end: tests queued after the last flush fail by name" 'grep -q "^  FAIL  too late: " "$D/v-late" && grep -q "^  FAIL  too late too: " "$D/v-late" && grep -qx "== 0 passed, 2 failed, 0 skipped" "$D/v-late" && [ "$(cat "$D/rc-late")" = 1 ]' || cat "$D/v-late"
 ck "end: the pool's skip is counted" 'grep -qx "== 1 passed, 0 failed, 1 skipped" "$D/v-end"' || cat "$D/v-end"
 ck "end: the pool's skip is listed" 'grep -q "^== skipped, not passed:" "$D/v-end" && grep -q "^ *pool skip: T SKIP" "$D/v-end"' || cat "$D/v-end"
 ck "end: a skip is no failure (exit code 0)" '[ "$(cat "$D/rc-end")" = 0 ]'

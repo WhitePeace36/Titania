@@ -9011,6 +9011,12 @@ src/xinput.cpp                 ^test_opt_startup_exports_1440\b
 src/crypto.cpp                 ^test_opt_startup_exports_1440\b
 src/ntdll_csr.cpp              ^test_opt_startup_exports_1440\b
 tests/test_opt_startup_exports_1440.c ^test_opt_startup_exports_1440\b
+src/loader.cpp                 ^test_fix_kernel_exports_1440\b
+src/kernelbase_only.inc        ^test_fix_kernel_exports_1440\b
+src/kernel_forwarders.inc      ^test_fix_kernel_exports_1440\b
+src/eat_shared_names.inc       ^test_fix_kernel_exports_1440\b
+tests/kernel_exports_26100.inc ^test_fix_kernel_exports_1440\b
+tests/test_fix_kernel_exports_1440.c ^test_fix_kernel_exports_1440\b
 
 # Wave 1440: guest memory and callbacks under the media locks
 src/dshow_render.cpp           ^wave_1440_media_lock_faults\b
@@ -10225,3 +10231,27 @@ src/avifil32.cpp               ^test_video_codecs_1440 colours\b
 src/vfw_codecs.cpp             ^test_video_codecs_1440 (colours|lifetime)\b
 src/dshow_source.cpp           ^test_video_codecs_1440 (colours|lifetime)\b
 tests/test_video_codecs_1440.c ^test_video_codecs_1440\b
+# test_dll_headers_1440: loader entries, image views and headers of the system DLLs
+src/loader.cpp                 ^test_dll_headers_1440\b
+src/loader_api.cpp             ^test_dll_headers_1440 ldr\b
+src/loader_internal.h          ^test_dll_headers_1440 ldr\b
+src/file_map.cpp               ^test_dll_headers_1440 views\b
+src/ntdll_vm.cpp               ^test_dll_headers_1440 views\b
+src/kernel32_vm.cpp            ^test_dll_headers_1440 views\b
+src/builtin_image.h            ^test_dll_headers_1440 headers\b
+tests/test_dll_headers_1440.c  ^test_dll_headers_1440\b
+src/debugapi.cpp                             ^test_ww_answers_1440 (dr|break|debugger)\b
+src/process_suspend.cpp                      ^test_ww_answers_1440 dr\b
+src/seh.cpp                                  ^test_ww_answers_1440 (dr|break)\b
+src/seh32.cpp                                ^test_ww_answers_1440 (dr|break)\b
+src/spawn.cpp                                ^test_ww_answers_1440 dr\b
+src/process_thread.cpp                       ^test_ww_answers_1440 dr\b
+src/kernel32_ext.cpp                         ^test_ww_answers_1440 dr\b
+src/kernel32.cpp                             ^test_ww_answers_1440 (break|debugger)\b
+src/loader.cpp                               ^test_ww_answers_1440 (break|debugger)\b
+src/ntdll_sysinfo.cpp                        ^test_ww_answers_1440 modules\b
+src/ntdll.cpp                                ^test_ww_answers_1440\b
+tests/test_ww_answers_1440.c                 ^test_ww_answers_1440\b
+src/loader_api.cpp                           ^test_ww_answers_1440 log\b
+src/ntdll_thread.cpp                         ^test_ww_answers_1440 log\b
+src/file.cpp                                 ^test_ww_answers_1440 log\b
