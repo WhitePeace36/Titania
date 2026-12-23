@@ -191,7 +191,8 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     origin; WM_MOUSEWHEEL/HWHEEL: the screen point); XE_LEAVE (the pointer left E);
  *     XE_KEY (id: the message, modifier: wParam, point: lParam, stamp: the characters a key-down makes);
  *     XE_KILLFOCUS (P's process took the keyboard focus back); XE_EXPOSE (E is visible again: send the
- *     whole frame once more); XE_SHMBUF (above); XE_FOCUSIN (modifier: the window under E that had the
+ *     whole frame once more); XE_PARENT (id: P is on screen, WS_VISIBLE up to its toplevel: shown again E paints,
+ *     as a child of P's process does; IsWindowVisible(E) follows); XE_SHMBUF (above); XE_FOCUSIN (modifier: the window under E that had the
  *     focus when P's toplevel was deactivated: it gets it back on activation).
  * Swapchains on E (vulkan.cpp) use the presenter channel to P's process with E's HWND: their frames go
  * to the same subsurface (and GDI frames are held back while one presents there). */
@@ -210,7 +211,7 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
 enum { XPB_SHM = 1u << 31 };   /* XP_BUFFER.flags */
 enum { XE_GEOM_NO_INPUT = 1u };   /* XE_GEOM.flags: child is disabled or click-through (WS_DISABLED / WS_EX_TRANSPARENT) */
 enum { XE_GEOM = 16, XE_CURSOR = 17, XE_FOCUS = 18, XE_CAPTURE = 19, XE_ORIGIN = 20, XE_MOUSE = 21, XE_LEAVE = 22, XE_KEY = 23, XE_KILLFOCUS = 24, XE_EXPOSE = 25,
-       XE_SHMBUF = 26, XE_FOCUSIN = 27, XE_SUBCLIENT = 28 };
+       XE_SHMBUF = 26, XE_FOCUSIN = 27, XE_SUBCLIENT = 28, XE_PARENT = 29 };
 enum { XEMBED_DEPTH = 8, XEMBED_MAX_SUBS = 64 };   /* nesting levels below a root embed; XE_SUBCLIENT windows per embed */
 /* E's process (user32.cpp, gdi.cpp): E's parent, place or visibility changed (parent: a window of another
  * process, else the channel closes); E's GDI frame (false: E is not embedded); the screen origin of a
@@ -218,6 +219,7 @@ enum { XEMBED_DEPTH = 8, XEMBED_MAX_SUBS = 64 };   /* nesting levels below a roo
 void tt_xembed_update(HWND e, HWND parent, RECT rel, bool visible, bool accepts_input = true);
 bool tt_xembed_present(HWND e, const uint32_t *px, int w, int h, long pitch, const RECT *damage);
 bool tt_xembed_origin(HWND parent, POINT *origin);
+int tt_xembed_parent_shown(HWND e);        /* E's parent is on screen, as its process said last (XE_PARENT): 1, 0; -1: E is not embedded */
 pid_t tt_xembed_host(HWND e);              /* the process of an embedded E's parent, 0: E is not embedded */
 void tt_xembed_cursor(int idc);            /* while the pointer is over an embedded window of ours */
 void tt_xembed_focus(HWND e, HWND focus, bool on);   /* focus: the window under E that has it */
@@ -230,6 +232,7 @@ void tt_user_xembed_killfocus(HWND e);
  * or gave it up (NULL); P's focus window is told */
 int tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* 1 taken, 0 refused (P hidden or disabled), -1 refused: P's toplevel is not active */
 void tt_user_xembed_focusin(HWND e, HWND focus);   /* E's process: XE_FOCUSIN */
+void tt_user_xembed_parent_shown(HWND e);   /* E's process: XE_PARENT, the parent is on screen again */
 void tt_user_cursor_reapply(void);         /* P's process: the pointer left an embedded child (its cursor was shown) */
 int tt_wl_test_cursor_idc(void);
 void tt_wl_set_cursor_shape(int idc);
@@ -255,7 +258,7 @@ bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);   /* tt_xwin_inf
  * relative to P's client origin. top: the toplevel (its surface); pos: E's rectangle in surface pixels;
  * vis: the part not clipped away by P and its ancestors, relative to pos (empty: hidden); origin: P's
  * client origin on the screen. false: P is gone. */
-bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input);   /* input: P and its ancestors are enabled */
+bool tt_user_embed_geometry(HWND parent, RECT rel, bool visible, HWND *top, RECT *pos, RECT *vis, POINT *origin, bool *input, bool *shown);   /* input: P and its ancestors are enabled; shown: they are visible */
 /* P's process: things that move embedded children: a window was moved, resized, shown or hidden (any of
  * ours: its embedded descendants are placed again); mouse/key routing (true: it went to another process) */
 void tt_xembed_relayout(void);

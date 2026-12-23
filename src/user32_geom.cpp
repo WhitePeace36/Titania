@@ -782,7 +782,7 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         }
         /* SWP_NOMOVE/SWP_NOSIZE: the window's rectangle; SWP_NOCLIENTMOVE/SWP_NOCLIENTSIZE: its client area, which
          * DefWindowProc's WM_MOVE and WM_SIZE follow (Windows) */
-        bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
+        bool parent_vis = !tt_is_child(w) || parent_shown(w);
         UINT wp_flags = flags & ~(UINT)(SWP_NOMOVE | SWP_NOSIZE | 0x1800);
         if (was_visible) wp_flags &= ~(UINT)SWP_SHOWWINDOW;
         if (!moved) wp_flags |= SWP_NOMOVE;
@@ -823,11 +823,11 @@ static BOOL set_window_pos_core(HWND h, HWND after, int x, int y, int cx, int cy
         POINT pt = cursor_pos_get();
         RECT old_s = old, new_s = fin_r;
         if (tt_is_child(w) && w->parent) {
-            if (tt_window *pw = tt_window_get(w->parent)) {
-                LONG ox, oy; client_origin(pw, &ox, &oy);
-                old_s.left += ox; old_s.right += ox; old_s.top += oy; old_s.bottom += oy;
-                new_s.left += ox; new_s.right += ox; new_s.top += oy; new_s.bottom += oy;
-            }
+            LONG ox = 0, oy = 0;
+            if (tt_window *pw = tt_window_get(w->parent)) client_origin(pw, &ox, &oy);
+            else foreign_parent_origin(w, &ox, &oy);
+            old_s.left += ox; old_s.right += ox; old_s.top += oy; old_s.bottom += oy;
+            new_s.left += ox; new_s.right += ox; new_s.top += oy; new_s.bottom += oy;
         }
         if (pt_in(old_s, pt) || pt_in(new_s, pt)) {
             if (HWND target = window_from_point_geom(pt)) {
@@ -2821,7 +2821,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w = tt_window_get(h);
         if (!w) return old;
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
-        if (changed & WS_DISABLED) tt_xembed_relayout();
+        if (changed & (WS_DISABLED | WS_VISIBLE)) tt_xembed_relayout();
         if ((w = tt_window_get(h))) {
             ss.styleOld = (DWORD)old;
             ss.styleNew = w->style;

@@ -31,6 +31,7 @@ static std::unordered_map<HWND, zlist> foreign_zlists; /* protected by win_lock 
 static pthread_mutex_t implicit_attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<HWND, std::pair<DWORD, DWORD>> implicit_attach_map;
 static uint32_t implicit_attach_count = 0;
+static bool any_window(HWND h);
 
 /* WM_GETMINMAXINFO's default ptMinTrackSize; ins: the frame, with WS_EX_CLIENTEDGE */
 POINT default_min_track(DWORD style, DWORD ex, const RECT &ins)
@@ -749,10 +750,8 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if ((norm_style & WS_THICKFRAME) || !(norm_style & (WS_POPUP | WS_CHILD))) {
         RECT maxr = mr;
         if (w->parent && tt_is_child(w)) {
-            if (tt_window *pw = tt_window_get(w->parent))
-                maxr = (RECT){ 0, 0, pw->client.right - pw->client.left, pw->client.bottom - pw->client.top };
-            else
-                maxr = (RECT){ 0, 0, 0, 0 };
+            SIZE pc = parent_client_size(w);
+            maxr = (RECT){ 0, 0, pc.cx, pc.cy };
         }
         RECT ins; frame_insets(norm_style, norm_ex, &ins, tt_is_child(w));
         if (norm_ex & 0x200 /* WS_EX_CLIENTEDGE */) { ins.left += 2; ins.top += 2; ins.right += 2; ins.bottom += 2; }
@@ -841,14 +840,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         apply_create_minmax(w, SW_SHOWMAXIMIZED);
         if (!tt_window_get(w->hwnd) || w->destroyed) return NULL;
     }
-    if (tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && w->parent && tt_window_get(w->parent)) {
-        send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_CREATE | ((DWORD)(WORD)w->id << 16)), (LPARAM)w->hwnd);
-        if (w->destroyed) return NULL;
-    }
     if (tt_is_child_style(style) && parent && !tt_window_get(parent) && tt_xwin_owner(parent, NULL)) {   /* created into another process's window */
         xcall(parent, XC_CHILD_ADD, (uint64_t)(uintptr_t)w->hwnd, 0, 0, 0, NULL, false);
         if (pid_t pp = tt_xwin_owner(parent, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         embed_sync(w);
+    }
+    if (tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && any_window(w->parent)) {   /* (the other process finds its child then) */
+        send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_CREATE | ((DWORD)(WORD)w->id << 16)), (LPARAM)w->hwnd);
+        if (w->destroyed) return NULL;
     }
     if (tt_debug) {
         static unsigned cw_traces;
@@ -902,9 +901,28 @@ bool tt_user32::shown_on_screen(const tt_window *w)
     for (int d = 0; w && d < 64; d++) {
         if (!w->visible || !(w->style & WS_VISIBLE) || w->no_redraw || w->message_only) return false;   /* under the message root: never visible */
         if (!w->parent) return true;
-        w = tt_window_get(w->parent);
+        const tt_window *p = tt_window_get(w->parent);
+        if (!p) return tt_xembed_parent_shown(w->hwnd) != 0;   /* (locks may be held: what its process said last) */
+        w = p;
     }
     return w == nullptr || w->visible;
+}
+/* whether w's parent is on screen, as shown_on_screen; another process's too (bug: "no" for it, so an embedded browser's
+ * window was shown without WM_WINDOWPOSCHANGED, update region and WM_PAINT). What its process said last comes a moment
+ * late: "hidden" may be over, so it is asked then */
+bool tt_user32::parent_shown(const tt_window *w)
+{
+    if (const tt_window *p = tt_window_get(w->parent)) return shown_on_screen(p);
+    tt_xwin_info xi;
+    return tt_xembed_parent_shown(w->hwnd) > 0 || (foreign(w->parent, &xi) && xi.visible);
+}
+/* the size of the client area of w's parent, also of another process's (0 x 0: none) */
+SIZE tt_user32::parent_client_size(const tt_window *w)
+{
+    if (const tt_window *p = tt_window_get(w->parent)) return { client_w(p), client_h(p) };
+    tt_xwin_info xi;
+    if (foreign(w->parent, &xi)) return { xi.client.right - xi.client.left, xi.client.bottom - xi.client.top };
+    return { 0, 0 };
 }
 bool tt_user32::is_descendant(const tt_window *c, HWND root)
 {
@@ -977,6 +995,15 @@ bool tt_user32::ancestor_needs_paint(const tt_window *w)
     }
     return false;
 }
+/* w has painted: windows of other threads below it, whose WM_PAINT waited for that (peek), may go on */
+static __attribute__((noinline, cold)) void wake_painters(tt_window *w, const tt_thread *painted, int depth = 0)
+{
+    if (depth > 64) return;
+    for (tt_window *c : visible_children(w)) {
+        if (c->thread != painted && __atomic_load_n(&c->needs_paint, __ATOMIC_ACQUIRE)) upd_changed(c);   /* (its hint may be used up) */
+        wake_painters(c, painted, depth + 1);
+    }
+}
 /* needs_paint follows the region; the queue's hint makes peek() look for WM_PAINT */
 void tt_user32::upd_changed(tt_window *w)
 {
@@ -992,11 +1019,16 @@ void tt_user32::upd_changed(tt_window *w)
                 paint_dirty_set(q, w, true);
                 __atomic_store_n(&q->paint_hint, 1, __ATOMIC_RELEASE);
                 if (!was || w->visible) __atomic_or_fetch(&q->changed, (uint32_t)QS_PAINT_, __ATOMIC_RELEASE);
+                /* a child of another thread: the caller wakes only the thread of the window it invalidated */
+                if (__builtin_expect(__atomic_load_n(&implicit_attach_count, __ATOMIC_RELAXED) != 0, 0)) tt_thread_wake(w->thread);
             }
         } else if (was) {
-            queue_ref ref(w->thread);
-            struct tt_msgq *q = ref.q;
-            if (q != &dead_queue) paint_dirty_set(q, w, false);
+            {
+                queue_ref ref(w->thread);
+                struct tt_msgq *q = ref.q;
+                if (q != &dead_queue) paint_dirty_set(q, w, false);
+            }
+            if (__builtin_expect(__atomic_load_n(&implicit_attach_count, __ATOMIC_RELAXED) != 0, 0)) wake_painters(w, w->thread);
         }
     }
 }
@@ -1599,16 +1631,23 @@ static tt_window *next_active_zorder(tt_window *skip, bool allow_other_thread, b
 BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
 {
     HWND h = w->hwnd;
+    if (how == DESTROY_WITH_PARENT) {   /* as a child of the same process, which its parent's WM_DESTROY reached before */
+        if (focus_within(h)) tt_SetFocus(NULL);   /* the parent's process took it already; XE_KILLFOCUS may come later than this */
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
+        send_destroy(w);
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
+        how = DESTROY_CALL;
+    }
     const bool messages = how != DESTROY_THREAD_END && how != DESTROY_QUIET;
     if (w->destroying && how != DESTROY_THREAD_END) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
     w->destroying = true;
     if (how == DESTROY_CALL && !w->destroy_sent /* else it goes with its parent */ && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
-    if (how == DESTROY_CALL && !w->destroy_sent && tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && w->parent && tt_window_get(w->parent)) {
+    if (how == DESTROY_CALL && !w->destroy_sent && tt_is_child(w) && !(w->exstyle & 0x00000004u /* WS_EX_NOPARENTNOTIFY */) && any_window(w->parent)) {
         send_notify(w->parent, 0x0210 /* WM_PARENTNOTIFY */, (WPARAM)(WM_DESTROY | ((DWORD)(WORD)w->id << 16)), (LPARAM)h);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     bool was_vis = w->visible;
-    bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
+    bool parent_vis = !tt_is_child(w) || parent_shown(w);
     if (messages && how != DESTROY_NCCREATE_FAILED && w->visible && !w->destroy_sent) {
         if (tt_is_child(w) && (w->message_only || (w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)))) {
             call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
@@ -1667,7 +1706,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     overlay_uncover(w);
     {   /* children of other processes go with it: their threads destroy them (queued, as Windows' server does) */
         std::vector<HWND> xs; xchildren_of(h, xs);
-        for (HWND x : xs) { xcall(x, XC_DESTROY, 0, 0, 0, 0, NULL, true); xchild_note(h, x, false); }
+        for (HWND x : xs) { xcall(x, XC_DESTROY, 0, 1, 0, 0, NULL, true); xchild_note(h, x, false); }
     }
     bool top_owner = !w->parent && !tt_is_child(w);
     if (messages) { if (top_owner) destroy_children(h, true, true); }   /* owned windows of top-level first */
@@ -1859,10 +1898,10 @@ RECT tt_user32::compute_min_rect(tt_window *w)
     int min_cx = tt_GetSystemMetrics(57 /* SM_CXMINIMIZED */), min_cy = tt_GetSystemMetrics(58 /* SM_CYMINIMIZED */);
     if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
         tt_window *pw = tt_window_get(w->parent);
-        POINT mp = { 0, pw ? ((pw->client.bottom - pw->client.top) - min_cy) : 0 };
+        SIZE pc = parent_client_size(w);
+        POINT mp = { 0, pc.cy - min_cy };
         if (!placement_get_min_pos(w->hwnd, &mp)) {
-            int pcw = pw ? (pw->client.right - pw->client.left) : 0;
-            int sx = 0, sy = pw ? ((pw->client.bottom - pw->client.top) - min_cy) : 0;
+            int pcw = pc.cx, sx = 0, sy = pc.cy - min_cy;
             for (int tries = 0; tries < 64; tries++) {
                 bool clash = false;
                 pthread_mutex_lock(&win_lock);
@@ -1902,8 +1941,7 @@ static bool compute_max_rect(tt_window *w, RECT *out)
     if (w->message_only) { *out = w->rect; return true; }
     MINMAXINFO mmi = {};
     if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
-        tt_window *pw = tt_window_get(w->parent);
-        int pcw = pw ? (pw->client.right - pw->client.left) : 0, pch = pw ? (pw->client.bottom - pw->client.top) : 0;
+        auto [pcw, pch] = parent_client_size(w);
         RECT ins; frame_insets(w, &ins);
         int bx = ins.left;
         mmi = (MINMAXINFO){ { 0, 0 }, { pcw + 2 * bx, pch + 2 * bx }, { -bx, -bx }, { 0, 0 }, { 32767, 32767 } };
@@ -2066,7 +2104,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!w->thread || w->thread == tt_ensure_thread()) return call_wndproc(w, msg, wp, lp);
         return send_message(h, msg, wp, lp);
     };
-    bool parent_vis = !tt_is_child(w) || (tt_window_get(w->parent) && shown_on_screen(tt_window_get(w->parent)));
+    bool parent_vis = !tt_is_child(w) || parent_shown(w);
     bool want_min = cmd == SW_MINIMIZE || cmd == SW_SHOWMINIMIZED || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */;
     bool want_max = cmd == SW_SHOWMAXIMIZED;
     bool want_restore = cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == SW_NORMALNA;
@@ -2286,12 +2324,19 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 
 static inline HWND desktop_window() { return HWND_FROM_INDEX(DESKTOP_INDEX); }
 static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
+/* (a parent that is gone hides nothing). The cached "shown" first: every repaint asks this, and tt_xwin_owner costs microseconds */
+static WINAPI __attribute__((noinline, cold)) BOOL foreign_parent_visible(const tt_window *w)
+{
+    return tt_xembed_parent_shown(w->hwnd) > 0 || !tt_xwin_owner(w->parent, NULL) || parent_shown(w);
+}
 static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {
         if (!w->visible || !(w->style & WS_VISIBLE) || w->no_redraw || w->message_only) return false;
         if (!w->parent) return true;
-        w = tt_window_get(w->parent);
+        const tt_window *p = tt_window_get(w->parent);
+        if (__builtin_expect(!p, 0)) return foreign_parent_visible(w);
+        w = p;
     }
     return w == nullptr || w->visible;
 }

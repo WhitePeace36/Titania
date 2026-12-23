@@ -271,7 +271,8 @@ enum { EVENT_SYSTEM_FOREGROUND_ = 0x0003, EVENT_SYSTEM_MINIMIZESTART_ = 0x0016, 
        EVENT_OBJECT_LOCATIONCHANGE_ = 0x800B, EVENT_OBJECT_NAMECHANGE_ = 0x800C };
 /* how a window goes: DestroyWindow; a creation whose WM_CREATE returned -1 (WM_DESTROY and WM_NCDESTROY as
  * Windows sends them, no veto); one whose WM_NCCREATE returned FALSE (WM_NCDESTROY only) */
-enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED, DESTROY_THREAD_END, DESTROY_QUIET /* no messages, but its thread lives on */ };
+enum destroy_how { DESTROY_CALL, DESTROY_CREATE_FAILED, DESTROY_NCCREATE_FAILED, DESTROY_THREAD_END, DESTROY_QUIET /* no messages, but its thread lives on */,
+                    DESTROY_WITH_PARENT /* asked by its parent's process */ };
 enum { RDW_INVALIDATE_ = 0x1, RDW_INTERNALPAINT_ = 0x2, RDW_ERASE_ = 0x4, RDW_VALIDATE_ = 0x8, RDW_NOINTERNALPAINT_ = 0x10,
        RDW_NOERASE_ = 0x20, RDW_NOCHILDREN_ = 0x40, RDW_ALLCHILDREN_ = 0x80, RDW_UPDATENOW_ = 0x100, RDW_ERASENOW_ = 0x200,
        RDW_FRAME_ = 0x400, RDW_NOFRAME_ = 0x800 };
@@ -566,6 +567,8 @@ RECT compute_min_rect(tt_window *w);
 bool placement_get_min_pos(HWND h, POINT *pt);
 extern int show_cursor_count;
 bool shown_on_screen(const tt_window *w);
+bool parent_shown(const tt_window *w);
+SIZE parent_client_size(const tt_window *w);
 void sorted_children(HWND parent, std::vector<HWND> &out, bool msg_only = false);
 RECT surface_of(tt_window *w);
 void surface_origin(tt_window *w, LONG *x, LONG *y);
