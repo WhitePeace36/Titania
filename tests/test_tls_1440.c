@@ -464,6 +464,24 @@ static void ciphers(void)
         if (!i) CHECK(!(c.sattr & ASC_RET_MUTUAL_AUTH), "the server's attributes %lX", c.sattr);   /* q1440.mutual.* */
         drop(&c);
     }
+    /* what a server forbids. Its list has the AES-CBC ciphers too, and so has a credential for both directions: without GCM and CHACHA20 its client offers only them */
+    static SETTING cbc_only[] = { { 2, N(L"AES"), 1, gcm }, { 2, N(L"CHACHA20_POLY1305") } };
+    static struct { const char *what; SETTING off; BOOL cbc_client; int suite; } s[] = {
+        { "nothing", { 1, N(L"AES") }, TRUE, ANY }, { "AES", { 2, N(L"AES") }, TRUE, NO_CONNECTION }, { "AES-CBC", { 2, N(L"AES"), 1, cbc }, TRUE, NO_CONNECTION }, { "AES-GCM", { 2, N(L"AES"), 1, gcm }, TRUE, ANY },
+        { "AES", { 2, N(L"AES") }, FALSE, 0x1303 }, { "AES-CBC", { 2, N(L"AES"), 1, cbc }, FALSE, 0x1302 } };
+    for (unsigned i = 0; i < sizeof s / sizeof *s; i++) {
+        Tls c;
+        TimeStamp ttl;
+        PARAMS cp = { .ncrypto = s[i].cbc_client ? 2 : 0, .crypto = cbc_only }, sp = { .ncrypto = 1, .crypto = &s[i].off };
+        CREDS5 cc = { .version = 5, .creds = 1, .cred = &g_cert, .flags = SCH_CRED_MANUAL_CRED_VALIDATION, .nparams = 1, .params = &cp }, sc = { .version = 5, .creds = 1, .cred = &g_cert, .nparams = 1, .params = &sp };
+        SECURITY_STATUS st = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_BOTH, NULL, &cc, NULL, NULL, &c.cc, &ttl), s2 = AcquireCredentialsHandleW(NULL, (WCHAR *)UNISP_NAME_W, SECPKG_CRED_INBOUND, NULL, &sc, NULL, NULL, &c.sc, &ttl);
+        CHECK(!st && !s2, "the server forbids %s: credentials %#lx %#lx", s[i].what, U(st), U(s2));
+        st = join(&c, L"t1440.local", 0);
+        SecPkgContext_CipherInfo in = { .dwVersion = SECPKGCONTEXT_CIPHERINFO_V1 };
+        if (!st) QueryContextAttributesW(&c.c, SECPKG_ATTR_CIPHER_INFO, &in);
+        CHECK(s[i].suite == NO_CONNECTION ? FAILED(st) : !st && (s[i].suite == ANY || (int)in.dwCipherSuite == s[i].suite), "the server forbids %s, client %u: %#lx, suite %lX", s[i].what, i, U(st), in.dwCipherSuite);
+        drop(&c);
+    }
 }
 
 static void bench(int n, ULONG bytes)

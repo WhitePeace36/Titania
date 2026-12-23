@@ -1050,14 +1050,15 @@ static SECURITY_STATUS validate_schannel_certs(DWORD cCreds, const void *paCred,
  * leaves open changes nothing: palgSupportedAlgs, entries with bit lengths, key exchanges, signatures, hashes (SNU-6) */
 struct cipher_limits {
     DWORD min_bits = 0, max_bits = 0;   /* 0: the system's own */
-    bool no_gcm = false, no_chacha = false;
-    bool any() const { return min_bits || max_bits || no_gcm || no_chacha; }
+    bool no_aes = false, no_gcm = false, no_cbc = false, no_chacha = false;   /* no_gcm, no_cbc: with AES */
+    bool any() const { return min_bits || max_bits || no_aes || no_gcm || no_cbc || no_chacha; }
     bool allows(const SSL_CIPHER *ci) const
     {
         const DWORD bits = (DWORD)SSL_CIPHER_get_bits(ci, nullptr);
         const int nid = SSL_CIPHER_get_cipher_nid(ci);
         /* (-1: also those without encryption; ours all have it) */
         return !(min_bits && min_bits != ~0u && bits < min_bits) && !(max_bits && bits > max_bits) &&
+               !(no_aes && strstr(SSL_CIPHER_get_name(ci), "AES")) && !(no_cbc && (nid == NID_aes_128_cbc || nid == NID_aes_256_cbc)) &&
                !(no_gcm && (nid == NID_aes_128_gcm || nid == NID_aes_256_gcm)) && !(no_chacha && nid == NID_chacha20_poly1305);
     }
 };
@@ -1077,10 +1078,12 @@ void read_disabled(const void *list, DWORD n, cipher_limits &out)
         if (cs.usage != 2 /* TlsParametersCngAlgUsageCipher */ || cs.min_bits || cs.max_bits) continue;
         if (is(cs.alg, u"CHACHA20_POLY1305")) out.no_chacha = true;
         if (!is(cs.alg, u"AES")) continue;
-        if (!cs.nmodes) out.no_gcm = true;
+        if (!cs.nmodes) out.no_aes = true;
         for (DWORD k = 0; k < cs.nmodes && k < 16 /* SCH_CRED_MAX_SUPPORTED_CHAINING_MODES */; k++) {
             Name m;
-            if (tt_peek_copy(&m, cs.modes + k, sizeof m) && is(m, u"ChainingModeGCM")) out.no_gcm = true;
+            if (!tt_peek_copy(&m, cs.modes + k, sizeof m)) break;
+            if (is(m, u"ChainingModeGCM")) out.no_gcm = true;
+            if (is(m, u"ChainingModeCBC")) out.no_cbc = true;
         }
     }
 }
