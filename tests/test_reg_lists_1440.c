@@ -24,6 +24,7 @@
 #include <mftransform.h>
 #include <msi.h>
 #include <msiquery.h>
+#include <setupapi.h>
 #include <netfw.h>
 #include <ntsecapi.h>
 #include <shlwapi.h>
@@ -433,6 +434,18 @@ static void tree(HKEY r, const WCHAR *p, char *o)
     for (DWORD i = 0; n = 80, !RegEnumKeyExW(k, i, name, &n, NULL, NULL, NULL, NULL); i++) { sprintf(o + strlen(o), " %ls=", name); tree(k, name, o); }
     strcat(o, "}"); RegCloseKey(k);
 }
+static void put_link(HKEY root, const WCHAR *path, const WCHAR *to)
+{
+    HKEY k = NULL;
+    CHECK(!RegCreateKeyExW(root, path, 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL));
+    CHECK(!RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, (DWORD)wcslen(to) * 2)); RegCloseKey(k);
+}
+static BOOL drop_link(HKEY root, const WCHAR *path)   /* the link itself; whether there was one */
+{
+    HKEY k; char is[600] = ""; tree(root, path, is); if (strcmp(is, "LINK")) return FALSE;
+    CHECK(!RegOpenKeyExW(root, path, REG_OPTION_OPEN_LINK, KEY_ALL_ACCESS, &k)); CHECK(!((LONG (WINAPI *)(HKEY))GetProcAddress(GetModuleHandleW(L"ntdll"), "NtDeleteKey"))(k)); RegCloseKey(k);
+    return TRUE;
+}
 /* the ways to delete a key; the answer */
 enum { REG, REG_VA, REG_M0, TREE, TREE_HANDLE, SHELL, KEY_, VALUE_M0, REG_TWICE, TREE_TWICE };
 static DWORD delete_by(int how, HKEY root, const char *root_name, const WCHAR *path)
@@ -489,15 +502,113 @@ static void classes_rows(void)
     }
 }
 
+/* Titania's own functions that remove one registration: the user's class when there is one, else the machine's, the other whole (bug:
+ * RegDeleteTree empties both, as on Windows, and a second delete took the machine's) */
+#define CLS_ID "{FFFF1441-0000-0000-0000-000000000000}"
+#define CLS_ID_W L"{FFFF1441-0000-0000-0000-000000000000}"
+#define REGFILE "C:\\windows\\temp\\w1440c.reg"
+#define REGFILE_W L"C:\\windows\\temp\\w1440c.reg"
+static const GUID CLS_GUID = { 0xFFFF1441, 0, 0, { 0 } };
+static void write_text(const char *file, const char *text) { DWORD n; HANDLE h = CreateFileA(file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL); CHECK(WriteFile(h, text, (DWORD)strlen(text), &n, NULL)); CloseHandle(h); }
+static void by_inf(void)
+{
+    write_text("C:\\windows\\temp\\w1440c.inf", "[Version]\r\nSignature=\"$CHICAGO$\"\r\n[S]\r\nDelReg=D\r\n[D]\r\nHKCR,w1440cls\r\n");
+    HINF inf = SetupOpenInfFileW(L"C:\\windows\\temp\\w1440c.inf", NULL, INF_STYLE_WIN4, NULL); CHECK(inf != INVALID_HANDLE_VALUE);
+    CHECK(SetupInstallFromInfSectionW(NULL, inf, L"S", SPINST_REGISTRY, NULL, NULL, 0, NULL, NULL, NULL, NULL)); SetupCloseInfFile(inf);
+}
+static void by_delnode(void) { BOOL (WINAPI *f)(HKEY, LPCWSTR) = (void *)GetProcAddress(GetModuleHandleW(L"setupapi"), "pSetupRegistryDelnode"); CHECK(f && f(HKEY_CLASSES_ROOT, L"w1440cls")); }
+static void by_regedit(void) { write_text(REGFILE, "REGEDIT4\r\n\r\n[-HKEY_CLASSES_ROOT\\w1440cls]\r\n"); CHECK(!end(start(L"C:\\windows\\regedit.exe /s " REGFILE_W))); }
+static void by_reg_import(void) { write_text(REGFILE, "REGEDIT4\r\n\r\n[-HKEY_CLASSES_ROOT\\w1440cls]\r\n"); CHECK(!end(start(L"reg import " REGFILE_W))); }
+static void by_scrobj(void)
+{
+    write_text("C:\\windows\\temp\\w1440c.wsc", "<component><registration description=\"d\" progid=\"w1440cls\" version=\"1\" classid=\"" CLS_ID "\"/></component>");
+    HRESULT (WINAPI *f)(BOOL, LPCWSTR) = (void *)GetProcAddress(LoadLibraryW(L"scrobj"), "DllInstall"); CHECK(f && f(FALSE, L"C:\\windows\\temp\\w1440c.wsc") == S_OK);
+}
+static void by_atl(void)
+{
+    static const GUID ID = { 0x44EC053A, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } }, IID = { 0x44EC053B, 0x400F, 0x11D0, { 0x9D, 0xCD, 0x00, 0xA0, 0xC9, 0x03, 0x91, 0xD3 } };
+    IUnknown *r = NULL; CHECK(CoCreateInstance(&ID, NULL, CLSCTX_INPROC_SERVER, &IID, (void **)&r) == S_OK); if (!r) return;
+    CHECK((*(HRESULT (WINAPI ***)(void *, LPCOLESTR))r)[10](r, L"HKCR { ForceRemove w1440cls }") == S_OK); IUnknown_Release(r);   /* IRegistrar::StringUnregister */
+}
+static void by_comcat(void)
+{
+    ICatRegister *r = NULL; CHECK(CoCreateInstance(&CLSID_StdComponentCategoriesMgr, NULL, CLSCTX_INPROC_SERVER, &IID_ICatRegister, (void **)&r) == S_OK); if (!r) return;
+    CHECK(ICatRegister_UnRegisterCategories(r, 1, (CATID *)&CLS_GUID) == S_OK); ICatRegister_Release(r);
+}
+static void by_dmo(void) { CHECK(DMOUnregister(&CLS_GUID, &NIL) == S_OK); }
+static void by_proxy(void)
+{
+    static const BYTE info[128]; const void *list[2] = { info, NULL };   /* a ProxyFileInfo without interfaces */
+    HRESULT (WINAPI *f)(HMODULE, const void **, const GUID *) = (void *)GetProcAddress(LoadLibraryW(L"rpcrt4"), "NdrDllUnregisterProxy"); CHECK(f && f(GetModuleHandleW(NULL), list, &CLS_GUID) == S_OK);
+}
+static void by_npptools(void) { LONG (WINAPI *f)(HKEY, const char *) = (void *)GetProcAddress(LoadLibraryW(L"npptools"), "recursiveDeleteKey"); CHECK(f && !f(HKEY_CLASSES_ROOT, "w1440cls")); }
+/* both parts of a class: root a value v0 and one of its own, subkeys in both parts and in one */
+static void put_class(HKEY root, const WCHAR *path)
+{
+    const BOOL user = root == CU; WCHAR b[200];
+    put_text(root, path, L"v0", L"x"); put_text(root, path, user ? L"u0" : L"m0", L"y");
+    swprintf(b, 200, L"%ls\\both\\%ls", path, user ? L"ub" : L"mb"); put_text(root, b, L"v0", L"x");
+    swprintf(b, 200, user ? L"%ls\\uonly\\u" : L"%ls\\monly\\m", path); put_text(root, b, L"v0", L"x");
+}
+static void callers(void)
+{
+    static const struct { const char *name; void (*run)(void); const WCHAR *key; } by[] = { { "INF DelReg", by_inf, L"w1440cls" }, { "pSetupRegistryDelnode", by_delnode, L"w1440cls" }, { "regedit /s", by_regedit, L"w1440cls" },
+        { "reg import", by_reg_import, L"w1440cls" }, { "scrobj, program id", by_scrobj, L"w1440cls" }, { "scrobj, class", by_scrobj, L"CLSID\\" CLS_ID_W }, { "IRegistrar", by_atl, L"w1440cls" },
+        { "ICatRegister", by_comcat, L"Component Categories\\" CLS_ID_W }, { "DMOUnregister", by_dmo, L"DirectShow\\MediaObjects\\FFFF1441-0000-0000-0000-000000000000" }, { "NdrDllUnregisterProxy", by_proxy, L"CLSID\\" CLS_ID_W }, { "npptools", by_npptools, L"w1440cls" } };
+    RegCloseKey(make(HKEY_CLASSES_ROOT, L"DirectShow\\MediaObjects\\Categories"));
+    for (int i = 0; i < 2 * (int)(sizeof by / sizeof *by); i++) {
+        const int in = i % 2 ? 2 : 3; WCHAR path[200]; char user[600] = "", machine[600] = "";
+        swprintf(path, 200, L"Software\\Classes\\%ls", by[i / 2].key);
+        if (in & 1) put_class(CU, path);
+        put_class(LM, path);
+        by[i / 2].run(); tree(CU, path, user); tree(LM, path, machine);
+        if (strcmp(user, "GONE") || strcmp(machine, in == 3 ? M0 : "GONE")) { printf("FAIL %s, %s: HKCU=%s HKLM=%s\n", by[i / 2].name, in == 3 ? "both" : "HKLM only", user, machine); fails++; }
+        RegDeleteTreeW(CU, path); RegDeleteTreeW(LM, path);
+    }
+    /* a type library: the version key goes with the user's last language */
+#define TLB L"Software\\Classes\\TypeLib\\" CLS_ID_W
+    ICreateTypeLib2 *ct = NULL; ITypeLib *tl = NULL; char user[600] = "", machine[600] = "";
+    const SYSKIND sys = sizeof(void *) == 8 ? SYS_WIN64 : SYS_WIN32;
+    CHECK(CreateTypeLib2(sys, L"C:\\windows\\temp\\w1440c.tlb", &ct) == S_OK); ICreateTypeLib2_SetGuid(ct, &CLS_GUID); ICreateTypeLib2_SetVersion(ct, 1, 0); ICreateTypeLib2_SetLcid(ct, 0);
+    CHECK(ICreateTypeLib2_SaveAllChanges(ct) == S_OK); ICreateTypeLib2_Release(ct);
+    CHECK(LoadTypeLibEx(L"C:\\windows\\temp\\w1440c.tlb", REGKIND_NONE, &tl) == S_OK); HRESULT (WINAPI *for_user)(ITypeLib *, OLECHAR *, OLECHAR *) = (void *)GetProcAddress(GetModuleHandleW(L"oleaut32"), "RegisterTypeLibForUser"); CHECK(for_user && for_user(tl, L"C:\\windows\\temp\\w1440c.tlb", NULL) == S_OK); ITypeLib_Release(tl);
+    put_text(LM, TLB L"\\1.0", L"v0", L"x"); put_text(LM, TLB L"\\1.0\\FLAGS", L"v0", L"x"); put_text(LM, TLB L"\\1.0\\HELPDIR", L"v0", L"x");
+    CHECK(UnRegisterTypeLib(&CLS_GUID, 1, 0, 0, sys) == S_OK);
+    tree(CU, TLB L"\\1.0", user); tree(LM, TLB, machine);
+    if (strcmp(user, "GONE") || strcmp(machine, "0v{ 1.0=1v{ FLAGS=1v{} HELPDIR=1v{}}}")) { printf("FAIL UnRegisterTypeLib: HKCU=%s HKLM=%s\n", user, machine); fails++; }
+    RegDeleteTreeW(CU, TLB); RegDeleteTreeW(LM, TLB);
+}
+/* a link in one part of a class: what the asked name does not lead to stays (which keys Windows takes is not recorded) */
+static void link_in_a_part(void)
+{
+#define OTHER L"Software\\Classes\\w1440other"
+    static const int by[] = { TREE, TREE_HANDLE, REG, SHELL };
+    HKEY k; BYTE user[200]; DWORD n = sizeof user; WCHAR *sid = NULL, to[300]; char is[600];
+    HANDLE t; CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)); CHECK(GetTokenInformation(t, TokenUser, user, n, &n)); CloseHandle(t); CHECK(ConvertSidToStringSidW(((TOKEN_USER *)user)->User.Sid, &sid));
+    for (int i = 0; i < 4; i++) {
+        /* the machine's is a link: it stays one, with its target */
+        put_class(CU, CLS); put_class(LM, OTHER); put_link(LM, CLS, L"\\Registry\\Machine\\" OTHER);
+        CHECK(!delete_by(by[i], HKEY_CLASSES_ROOT, "HKCR", L"w1440cls"));
+        CHECK(!RegOpenKeyExW(LM, CLS, 0, KEY_READ, &k)); RegCloseKey(k); is[0] = 0; tree(LM, OTHER, is); if (strcmp(is, M0)) { printf("FAIL the machine's part is a link, %d: %s\n", by[i], is); fails++; }
+        RegDeleteTreeW(CU, CLS); CHECK(drop_link(LM, CLS)); RegDeleteTreeW(LM, OTHER);
+        /* the user's is a link to another class, which the machine has too */
+        if (by[i] == TREE_HANDLE) continue;   /* (such a handle is one to the other class) */
+        for (int own = 0; own < 2; own++) {
+            put_class(CU, OTHER); put_class(LM, OTHER); if (own) put_class(LM, CLS);
+            swprintf(to, 300, L"\\Registry\\User\\%ls\\" OTHER, sid); put_link(CU, CLS, to);
+            delete_by(by[i], HKEY_CLASSES_ROOT, "HKCR", L"w1440cls");
+            is[0] = 0; tree(LM, OTHER, is); if (strcmp(is, M0)) { printf("FAIL the user's part is a link, %d: the target's machine part %s\n", by[i], is); fails++; }
+            if (own) { is[0] = 0; tree(LM, CLS, is); if (strcmp(is, M0)) { printf("FAIL the user's part is a link, %d: the machine's part %s\n", by[i], is); fails++; } }
+            CHECK(drop_link(CU, CLS));
+            RegDeleteTreeW(CU, OTHER); RegDeleteTreeW(LM, OTHER); RegDeleteTreeW(LM, CLS);
+        }
+    }
+    LocalFree(sid);
+}
+
 /* A link in the tree goes and what it leads to stays, on purpose not as on Windows, which destroys it or never ends (q1440.regdel.*.link_*);
  * without a link as recorded (*.refused_subkey, *.no_link) */
 #define DEL L"SYSTEM\\W1440del"
-static void put_link(const WCHAR *path, const WCHAR *to)
-{
-    HKEY k = NULL;
-    CHECK(!RegCreateKeyExW(LM, path, 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL));
-    CHECK(!RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)to, (DWORD)wcslen(to) * 2)); RegCloseKey(k);
-}
 static void link_rows(void)
 {
 #define OUT_ " out=0v{ s1=0v{ deep=1v{}} s2=1v{}}"
@@ -508,7 +619,7 @@ static void link_rows(void)
         const int how = by[i % 5].how, c = i / 5, refused = in[c].refused; char is[600] = "", want[600]; WCHAR a[100], b[200];
         put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); put_text(LM, DEL L"\\out\\s2", L"v", L"x");
         put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
-        if (in[c].link) { swprintf(a, 100, DEL L"%ls", in[c].link); swprintf(b, 200, L"\\Registry\\Machine\\" DEL L"%ls", in[c].to); put_link(a, b); }
+        if (in[c].link) { swprintf(a, 100, DEL L"%ls", in[c].link); swprintf(b, 200, L"\\Registry\\Machine\\" DEL L"%ls", in[c].to); put_link(LM, a, b); }
         if (refused) { put_text(LM, DEL L"\\t\\n\\in", L"v", L"x"); CHECK(!set_access(LM, DEL L"\\t\\n", DENIED)); }
         DWORD r = delete_by(how, LM, "HKLM", DEL L"\\t"), ret = how == KEY_ || (refused && how != REG) ? 5 : refused;
         if (refused) CHECK(!set_access(LM, DEL L"\\t\\n", ALLOWED));
@@ -529,14 +640,14 @@ static void link_rows(void)
     /* the named key itself may be a link: it stays, and what it leads to goes (*_of_the_link, as on Windows) */
     for (int i = 0; i < 2; i++) {
         char is[600] = "";
-        put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); RegCloseKey(make(LM, DEL L"\\t")); put_link(DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\out");
+        put_text(LM, DEL L"\\out\\s1\\deep", L"v", L"x"); RegCloseKey(make(LM, DEL L"\\t")); put_link(LM, DEL L"\\t\\m", L"\\Registry\\Machine\\" DEL L"\\out");
         CHECK(!delete_by(i ? TREE : REG, LM, "HKLM", DEL L"\\t\\m")); tree(LM, DEL, is); CHECK(!strcmp(is, "0v{ t=0v{ m=LINK}}"));
         RegDeleteTreeW(LM, DEL);
     }
     /* reg copy /s: a link's keys are copied, one that leads to nothing ends the copy (reg_copy.link_*) */
     for (int i = 0; i < 2; i++) {
         char is[600] = "";
-        put_text(LM, DEL L"\\out\\s1", L"v", L"x"); put_text(LM, DEL L"\\t\\a", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x"); put_link(DEL L"\\t\\m", i ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
+        put_text(LM, DEL L"\\out\\s1", L"v", L"x"); put_text(LM, DEL L"\\t\\a", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x"); put_link(LM, DEL L"\\t\\m", i ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
         CHECK(end(start(L"reg copy HKLM\\" DEL L"\\t HKLM\\" DEL L"\\c /s /f")) == (DWORD)i); CHECK(!i == !strstr(out, "ERROR: The system was unable to find the specified registry key or value."));
         tree(LM, DEL L"\\c", is); CHECK(!strcmp(is, i ? "0v{ a=1v{}}" : "0v{ a=1v{} m=0v{ s1=1v{}} z=1v{}}"));
         RegDeleteTreeW(LM, DEL);
@@ -546,7 +657,7 @@ static void link_rows(void)
         static const char *const want[] = { "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{ x=1v{}}}", "1v{ a=0v{}}", "1v{ a=0v{ x=1v{}}}" };
         HKEY from = NULL, to = make(LM, DEL L"\\c"); char is[600] = "";
         put_text(LM, DEL L"\\out\\s1", L"v", L"x"); put_text(LM, DEL L"\\t", L"v", L"x"); put_text(LM, DEL L"\\t\\a\\x", L"v", L"x"); put_text(LM, DEL L"\\t\\z", L"v", L"x");
-        if (i < 3) put_link(i == 2 ? DEL L"\\t\\a\\m" : DEL L"\\t\\m", i == 1 ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
+        if (i < 3) put_link(LM, i == 2 ? DEL L"\\t\\a\\m" : DEL L"\\t\\m", i == 1 ? L"\\Registry\\Machine\\" DEL L"\\none" : L"\\Registry\\Machine\\" DEL L"\\out");
         else { put_text(LM, DEL L"\\t\\n\\in", L"v", L"x"); CHECK(!set_access(LM, DEL L"\\t\\n", DENIED)); }
         CHECK(!RegOpenKeyExW(LM, DEL L"\\t", 0, KEY_READ, &from)); CHECK(RegCopyTreeW(from, NULL, to) == (i < 3 ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED));
         RegCloseKey(from); RegCloseKey(to); if (i == 3) CHECK(!set_access(LM, DEL L"\\t\\n", ALLOWED));
@@ -652,7 +763,7 @@ static void regexe(void)
     CHECK(end(start(L"reg query HKCR")) == 1);
     CHECK(!set_access(HKEY_CLASSES_ROOT, NULL, ALLOWED));
     reg_rows();
-    classes_rows(); link_rows();
+    classes_rows(); callers(); link_in_a_part(); link_rows();
 }
 
 /* ---- Windows Installer */
@@ -665,7 +776,7 @@ static void sql(MSIHANDLE db, const char *q)
     MsiCloseHandle(v);
 }
 #define OLD "{11111440-0000-0000-0000-0000000000AA}"   /* the upgrade code */
-enum { ROLLBACK, SERVICE, APPEND, APPEND_OFTEN };   /* deletes HKCU\Software\W1440\msi and fails; deletes a service; adds to a list and a variable */
+enum { ROLLBACK, CLASS_BACK, CLASS, SERVICE, APPEND, APPEND_OFTEN };   /* deletes HKCU\Software\W1440\msi and fails; deletes a class and fails; deletes it; deletes a service; adds to a list and a variable */
 static void build_package(const char *file, int kind)
 {
     MSIHANDLE db, si;
@@ -689,6 +800,7 @@ static void build_package(const char *file, int kind)
     sql(db, "INSERT INTO `FeatureComponents` (`Feature_`, `Component_`) VALUES ('F', 'C')");
     sql(db, "INSERT INTO `Upgrade` (`UpgradeCode`, `VersionMin`, `Attributes`, `ActionProperty`) VALUES ('" OLD "', '0.0.0', 258, 'OLDONES')");
     if (kind == ROLLBACK) sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 1, 'Software\\W1440\\msi', '-', 'C')");
+    if (kind == CLASS || kind == CLASS_BACK) sql(db, "INSERT INTO `RemoveRegistry` (`RemoveRegistry`, `Root`, `Key`, `Name`, `Component_`) VALUES ('r', 0, 'w1440cls', '-', 'C')");
     sql(db, "INSERT INTO `CustomAction` (`Action`, `Type`, `Target`) VALUES ('Fail', 19, 'fails')");
     static const char *const seq[] = { "'CostInitialize', 800", "'FileCost', 900", "'CostFinalize', 1000", "'InstallValidate', 1400", "'InstallInitialize', 1500", "'RemoveRegistryValues', 2600", "'InstallExecute', 6400", "'InstallFinalize', 6600", "'Fail', 6500" };
     if (kind == SERVICE) {
@@ -707,7 +819,7 @@ static void build_package(const char *file, int kind)
         sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteEnvironmentStrings', 5200)");
         sql(db, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES ('WriteRegistryValues', 5300)");
     }
-    for (int i = 0; i < (kind == ROLLBACK ? 9 : 8); i++) { char q[300]; snprintf(q, 300, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, q); }
+    for (int i = 0; i < (kind <= CLASS_BACK ? 9 : 8); i++) { char q[300]; snprintf(q, 300, "INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (%s)", seq[i]); sql(db, q); }
     CHECK(!MsiGetSummaryInformationA(db, NULL, 10, &si));
     MsiSummaryInfoSetPropertyA(si, 7, VT_LPSTR, 0, NULL, "Intel;1033"); MsiSummaryInfoSetPropertyA(si, 9, VT_LPSTR, 0, NULL, "{11111440-0000-0000-0000-000000000002}");
     MsiSummaryInfoSetPropertyA(si, 14, VT_I4, 200, NULL, NULL); MsiSummaryInfoSetPropertyA(si, 15, VT_I4, 0, NULL, NULL);
@@ -792,6 +904,14 @@ static void msi(void)
     static WCHAR deep[400] = BASE L"\\msi\\k000"; static BYTE big[100000]; HKEY k; WCHAR b[400]; DWORD n;
     MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     msi_unreadable();
+    /* a class of an installation for the user: the user's part goes and the machine's stays whole; a rollback brings back what went */
+    for (int i = 0; i < 3; i++) {
+        char user[600] = "", machine[600] = "";
+        build_package(PKG, i ? CLASS : CLASS_BACK); put_class(LM, CLS); if (i < 2) put_class(CU, CLS);
+        CHECK(MsiInstallProductA(PKG, NULL) == (i ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE)); tree(CU, CLS, user); tree(LM, CLS, machine);
+        if (strcmp(user, i ? "GONE" : U0) || strcmp(machine, i < 2 ? M0 : "GONE")) { printf("FAIL RemoveRegistry of a class, %d: HKCU=%s HKLM=%s\n", i, user, machine); fails++; }
+        RegDeleteTreeW(CU, CLS); RegDeleteTreeW(LM, CLS);
+    }
     build_package(PKG, ROLLBACK);
 
     /* a rollback brings the tree back that the package deleted, whatever other programs do in it: every key, at any depth, all data */

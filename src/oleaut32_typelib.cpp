@@ -2242,7 +2242,6 @@ typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DW
 typedef LONG (WINAPI *setv_t)(HANDLE, const WCHAR *, DWORD, DWORD, const void *, DWORD);
 typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
 typedef LONG (WINAPI *enum_t)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
-typedef LONG (WINAPI *del_t)(HANDLE, const WCHAR *);
 typedef LONG (WINAPI *delex_t)(HANDLE, const WCHAR *, DWORD, DWORD);
 typedef LONG (WINAPI *close_t)(HANDLE);
 const WCHAR empty[1] = { 0 }, version_w[] = { 'V', 'e', 'r', 's', 'i', 'o', 'n', 0 };
@@ -2279,7 +2278,7 @@ struct Reg {
         return n;
     }
     void del(const char *sub) const { fn<delex_t>("advapi32", "RegDeleteKeyExW")(root, k(sub).c_str(), view, 0); }
-    void del_tree(const char *sub) const { if (!fn<del_t>("advapi32", "RegDeleteTreeW")(root, k(sub).c_str())) del(sub); }
+    void del_tree(const char *sub) const { tt_reg_delete_tree(root, (const char16_t *)k(sub).c_str(), view); }
 };
 void gstr(const GUID &g, char *b)
 {

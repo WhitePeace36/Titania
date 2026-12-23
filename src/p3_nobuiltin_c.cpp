@@ -14,6 +14,7 @@
 #include "util/guid.h"
 #include "util/file_save.h"
 #include "util/str_conv.h"
+#include "util/reg_list.h"
 #include "nls.h"
 #include "com.h"
 #include "oleauto.h"
@@ -5164,7 +5165,6 @@ typedef LONG (WINAPI *pfn_RegCreateKeyExA)(HKEY, const char *, DWORD, char *, DW
 typedef LONG (WINAPI *pfn_RegOpenKeyExA)(HKEY, const char *, DWORD, DWORD, HKEY *);
 typedef LONG (WINAPI *pfn_RegSetValueExA)(HKEY, const char *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *pfn_RegQueryValueExA)(HKEY, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
-typedef LONG (WINAPI *pfn_RegDeleteTreeA)(HKEY, const char *);
 typedef LONG (WINAPI *pfn_RegDeleteKeyA)(HKEY, const char *);
 typedef LONG (WINAPI *pfn_RegCloseKey)(HKEY);
 
@@ -5686,13 +5686,11 @@ static WINAPI LONG tt_recursiveDeleteKey(HKEY hKeyParent, const char *lpszKeyChi
     if (!hKeyParent || !lpszKeyChild) return 87L; /* ERROR_INVALID_PARAMETER */
     std::string sub;
     if (!read_guest_astr(lpszKeyChild, &sub) || sub.empty()) return 87L;
-    static void *s_deltree = nullptr, *s_delkey = nullptr;
-    auto fn_deltree = (pfn_RegDeleteTreeA)tt_cached_builtin(&s_deltree, "advapi32", "RegDeleteTreeA");
+    std::u16string wide;
+    if (!tt_acp_to_u16(sub.c_str(), sub.size(), wide)) return 87L;
+    if (!tt_reg_delete_tree(hKeyParent, wide.c_str())) return 0;
+    static void *s_delkey = nullptr;
     auto fn_delkey  = (pfn_RegDeleteKeyA)tt_cached_builtin(&s_delkey, "advapi32", "RegDeleteKeyA");
-    if (fn_deltree) {
-        LONG rc = fn_deltree(hKeyParent, sub.c_str());
-        if (rc == 0) return 0;
-    }
     return fn_delkey ? fn_delkey(hKeyParent, sub.c_str()) : 2L;
 }
 

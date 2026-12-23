@@ -99,7 +99,6 @@ struct RegApi {
     LONG (WINAPI *RegOpenKeyExW)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
     LONG (WINAPI *RegSetValueExW)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
     LONG (WINAPI *RegQueryValueExW)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
-    LONG (WINAPI *RegDeleteTreeW)(HANDLE, LPCWSTR);
     LONG (WINAPI *RegCloseKey)(HANDLE);
 };
 
@@ -113,7 +112,6 @@ static void init_reg_api()
     LOAD_REG(RegOpenKeyExW);
     LOAD_REG(RegSetValueExW);
     LOAD_REG(RegQueryValueExW);
-    LOAD_REG(RegDeleteTreeW);
     LOAD_REG(RegCloseKey);
 #undef LOAD_REG
 }
@@ -122,7 +120,7 @@ static bool ensure_reg_api()
 {
     pthread_once(&g_reg_once, init_reg_api);
     return g_reg.RegCreateKeyExW && g_reg.RegOpenKeyExW && g_reg.RegSetValueExW &&
-           g_reg.RegQueryValueExW && g_reg.RegDeleteTreeW &&
+           g_reg.RegQueryValueExW &&
            g_reg.RegCloseKey;
 }
 
@@ -536,7 +534,7 @@ static WINAPI HRESULT tt_DMORegister(
         err = g_reg.RegCreateKeyExW(dmo_key.h, wstr_u16(u"Keyed"), 0, nullptr, 0, KEY_WRITE_, nullptr, keyed.put(), nullptr);
         if (err != ERROR_SUCCESS_) return hresult_from_win32(err);
     } else {
-        g_reg.RegDeleteTreeW(dmo_key.h, wstr_u16(u"Keyed"));
+        tt_reg_delete_tree(dmo_key.h, (const char16_t *)wstr_u16(u"Keyed"));
     }
 
     RegKey cats;
@@ -585,7 +583,7 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
             for (const auto &name : names) {
                 RegKey cat_key;
                 if (g_reg.RegOpenKeyExW(cats.h, wstr_u16(name.c_str()), 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
-                    if (g_reg.RegDeleteTreeW(cat_key.h, dmo_str) == ERROR_SUCCESS_)
+                    if (tt_reg_delete_tree(cat_key.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
                         removed_any = true;
                 }
             }
@@ -594,14 +592,14 @@ static WINAPI HRESULT tt_DMOUnregister(const GUID *clsidDMO, const GUID *guidCat
             format_dmo_guid(*guidCategory, cat_str);
             RegKey cat_key;
             if (g_reg.RegOpenKeyExW(cats.h, cat_str, 0, KEY_READ_ | KEY_WRITE_ | KEY_DELETE_, cat_key.put()) == ERROR_SUCCESS_) {
-                if (g_reg.RegDeleteTreeW(cat_key.h, dmo_str) == ERROR_SUCCESS_)
+                if (tt_reg_delete_tree(cat_key.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
                     removed_any = true;
             }
         }
     }
 
     if (!is_dmo_referenced_in_any_category(cats.h, dmo_str)) {
-        if (g_reg.RegDeleteTreeW(root.h, dmo_str) == ERROR_SUCCESS_)
+        if (tt_reg_delete_tree(root.h, (const char16_t *)dmo_str) == ERROR_SUCCESS_)
             removed_any = true;
     }
 

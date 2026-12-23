@@ -66,15 +66,6 @@ HANDLE open_parent(HANDLE root, const ws &rest, DWORD sam, ws &leaf)
 bool has_nul(const ws &name) { return name.find(u'\0') != ws::npos; }
 bool is_root(HANDLE h) { return (uintptr_t)h >= 0x80000000 && (uintptr_t)h <= 0x80000006; }
 } // namespace
-LONG delete_tree(HANDLE p, const ws &name, DWORD sam)
-{
-    if (!sam || !is_root(p)) return RegDeleteTreeW_()(p, W(name));
-    HANDLE k;   /* the root with a view (an open of "" gives the root itself). By name, in one call: what refuses to go is not emptied */
-    if (LONG r = RegCreateKeyExW_()(p, W(ws()), 0, nullptr, 0, K_READ | sam, nullptr, &k, nullptr)) return r;
-    LONG r = RegDeleteTreeW_()(k, W(name));
-    RegCloseKey_()(k);
-    return r;
-}
 
 HANDLE parse_root(const ws &path, bool short_ok, ws *full, ws *rest)
 {
@@ -196,7 +187,7 @@ bool reg_import(const ws &text, RegImport &opt)
                 ws leaf;
                 HANDLE p = open_parent(root, rest, opt.sam, leaf);
                 if (!p) continue;
-                delete_tree(p, leaf, opt.sam);
+                tt_reg_delete_tree(p, leaf.c_str(), opt.sam);
                 if (p != root) RegCloseKey_()(p);
             } else if (rest.empty()) key = root;
             else if (RegCreateKeyExW_()(root, W(rest), 0, nullptr, 0, K_ALL | opt.sam, nullptr, &key, nullptr)) { key = nullptr; opt.keys_failed++; }
@@ -427,7 +418,7 @@ int regedit_main()
             ws rest, leaf;
             HANDLE root = parse_root(k, true, nullptr, &rest);
             HANDLE p = root && !rest.empty() ? open_parent(root, rest, 0, leaf) : nullptr;
-            if (!p || RegDeleteTreeW_()(p, W(leaf))) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
+            if (!p || tt_reg_delete_tree(p, leaf.c_str())) { box(silent, u"Cannot delete " + k + u": Error while deleting the key.", 0x10); rc = 1; }
             if (p && p != root) RegCloseKey_()(p);
         }
         return rc;

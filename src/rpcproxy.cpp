@@ -13,6 +13,7 @@
 #include "util/com_alloc.h"
 #include <pthread.h>
 #include "util/guest_probe.h"
+#include "util/reg_list.h"
 
 static inline bool rpc_probe_slot(const void *obj, size_t slot)
 {
@@ -864,7 +865,6 @@ static WINAPI HRESULT tt_NdrDllCanUnloadNow(CStdPSFactoryBuffer_ *factory) { ret
 typedef LONG (WINAPI *regcreate_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
 typedef LONG (WINAPI *regset_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
 typedef LONG (WINAPI *regclose_t)(HANDLE);
-typedef LONG (WINAPI *regtree_t)(HANDLE, const WCHAR *);
 static const HANDLE HKCR = (HANDLE)(LONG_PTR)(LONG)0x80000000;
 static LONG set_sz(HANDLE k, const char *name, const WCHAR *value)
 {
@@ -946,19 +946,18 @@ static WINAPI HRESULT tt_NdrDllUnregisterProxy(HMODULE dll, const ProxyFileInfo_
     if (!list || !*list) return E_NOINTERFACE;
     GUID dc;
     if (!dll_clsid_of(list, clsid, &dc)) return E_NOINTERFACE;
-    regtree_t tree = (regtree_t)tt_builtin_lookup("advapi32", "RegDeleteTreeW");
     WCHAR path[64], g[40];
     for (const ProxyFileInfo_ **l = list; *l; l++)
         for (int i = 0; i < (*l)->TableSize; i++) {
             guid_text(*(*l)->pStubVtblList[i]->header.piid, g);
             tt_utf8_to_utf16("Interface\\", -1, path, 64);
             memcpy(path + 10, g, sizeof g);
-            tree(HKCR, path);
+            tt_reg_delete_tree(HKCR, (const char16_t *)path);
         }
     guid_text(dc, g);
     tt_utf8_to_utf16("CLSID\\", -1, path, 64);
     memcpy(path + 6, g, sizeof g);
-    tree(HKCR, path);
+    tt_reg_delete_tree(HKCR, (const char16_t *)path);
     return S_OK;
 }
 /* not marked continuable-only: Windows raises it with no flags */

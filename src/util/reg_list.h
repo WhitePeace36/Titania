@@ -15,7 +15,12 @@ LONG tt_reg_list_values(HANDLE key, std::vector<tt_reg_item> &items);
 LONG tt_reg_nt_query_value(HANDLE key, const std::u16string &name, DWORD *type, std::vector<uint8_t> *data, std::u16string *stored_name);
 /* as reg.exe and SHDeleteKey delete (Win11 26100): a subkey that refuses stays, and with it the keys above it and their values:
  * ERROR_ACCESS_DENIED, some: other keys were deleted. Of HKEY_CLASSES_ROOT the user's key goes when there is one, else the
- * machine's, at every level. A link is deleted, never followed. No sub: the subkeys of key, not its values */
-LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, bool *some);
+ * machine's, at every level. A link is deleted, never followed. keep, or no sub: only the subkeys go, not the key and its
+ * values. * sam: a view (KEY_WOW64_*KEY); a root key has none of its own */
+LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *some, bool keep = false);
+/* RegDeleteTree for Titania's own callers, in the view of sam (KEY_WOW64_*KEY). RegDeleteTree on HKEY_CLASSES_ROOT empties the
+ * user's and the machine's key, as on Windows; this takes the user's when there is one, else the machine's, and leaves the
+ * other whole: who removes one registration calls this, and once */
+LONG tt_reg_delete_tree(HANDLE key, const char16_t *sub, DWORD sam = 0);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */
 inline bool tt_reg_gone(LONG err) { return err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 1018 /* ERROR_KEY_DELETED */; }

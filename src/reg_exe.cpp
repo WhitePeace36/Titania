@@ -374,7 +374,7 @@ int reg_delete(const std::vector<ws> &a)
         HANDLE p = key.root;
         if (bs != ws::npos && RegOpenKeyExW_()(key.root, W(key.rest.substr(0, bs)), 0, K_ALL | sam, &p)) return not_found();
         bool some;
-        LONG r = tt_reg_delete_listable(p, bs == ws::npos ? key.rest.c_str() : key.rest.c_str() + bs + 1, &some);
+        LONG r = tt_reg_delete_listable(p, bs == ws::npos ? key.rest.c_str() : key.rest.c_str() + bs + 1, sam, &some);
         if (p != key.root) RegCloseKey_()(p);
         if (r && some) { err(u"ERROR: Delete request is partially completed.\n"); return 1; }
         return !r || tt_reg_gone(r) ? done() : denied();

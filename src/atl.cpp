@@ -25,6 +25,7 @@
 #include "util/com_alloc.h"
 #include "util/fd_io.h"
 #include "util/oleaut_decl.h"
+#include "util/reg_list.h"
 #include "com.h"
 #include "com_server.h"
 #include <algorithm>
@@ -436,17 +437,7 @@ LONG atl_reg_del_val(HANDLE h, const WCHAR *name)
     auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteValueW");
     return fn ? fn(h, name) : ERROR_CALL_NOT_IMPLEMENTED;
 }
-LONG atl_reg_del_tree(HANDLE root, const WCHAR *sub)
-{
-    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *);
-    static void *slot_;
-    auto fn = (fn_t)tt_cached_builtin(&slot_, "advapi32", "RegDeleteTreeW");
-    if (fn) return fn(root, sub);
-    typedef LONG (WINAPI *dk_t)(HANDLE, const WCHAR *);
-    static void *dk_slot_;
-    auto dk = (dk_t)tt_cached_builtin(&dk_slot_, "advapi32", "RegDeleteKeyW");
-    return dk ? dk(root, sub) : ERROR_CALL_NOT_IMPLEMENTED;
-}
+LONG atl_reg_del_tree(HANDLE root, const WCHAR *sub) { return tt_reg_delete_tree(root, (const char16_t *)sub); }
 
 class Registrar final : public tt::Com<Registrar, IRegistrar_> {
     std::map<std::string, std::string> replacements_;

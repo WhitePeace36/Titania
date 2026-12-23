@@ -140,7 +140,7 @@ LONG delete_key(HANDLE k, const WCHAR *sub)
     LONG r = reg_open(k, sub, KEY_ALL_, &key.h);
     if (r) return r;
     bool some;
-    r = tt_reg_delete_listable(key.h, nullptr, &some);
+    r = tt_reg_delete_listable(k, (const char16_t *)sub, 0, &some, true);
     reg_close(key.h); key.h = nullptr;
     /* tried also when a subkey stayed: its answer is the result (Win11 26100, q1440.hkcr.SHDeleteKeyW.*) */
     return sub && *sub ? ADV(RegDeleteKeyW, LONG, HANDLE, const WCHAR *)(k, sub) : r;

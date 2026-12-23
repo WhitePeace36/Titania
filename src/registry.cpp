@@ -5250,8 +5250,9 @@ LONG delete_below(Key *k, Key *mach, bool again, bool *some)
     for (int i = 0; i < 2; i++) if (gone[i]) { touch(i ? mach : k); notify(i ? mach : k, NOTIFY_NAME); }
     return err;
 }
-/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some: tt_reg_delete_listable */
-LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr)
+/* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide; some and keep:
+ * tt_reg_delete_listable; one: tt_reg_delete_tree */
+LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *some = nullptr, bool one = false, bool keep = false)
 {
     if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     RegLock l;
@@ -5271,12 +5272,15 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
     /* RegDeleteKey opens the key for DELETE, so its descriptor decides */
     if (LONG e = sub && (!tree || *sub) ? need_key(k, right) : need(h, k, right)) return e;
     if (!tree && !k->children.empty()) return sub ? ERROR_ACCESS_DENIED : 145 /* ERROR_DIR_NOT_EMPTY */;   /* RegDeleteKey requires no subkeys */
-    const bool named = sub && *sub;
+    const bool named = sub && *sub && !keep;
     if (named && (!k->parent || is_builtin_user_hive(k))) return ERROR_ACCESS_DENIED;
     if (tm && t->hive == 0) t.reset();   /* the class is only the machine's: tm saves it (a nested Txn saves nothing) */
     Txn &w = t ? *t : *tm;
     if (tree && (k->parent || some)) {
-        Key *m = cr.on && k->hive == 1 && k != classes_of(1) ? counterpart(k, 0) : nullptr;
+        Key *m = !one && cr.on && k->hive == 1 && k != classes_of(1) ? counterpart(k, 0) : nullptr;
+        /* the machine's part is what the name asked for (or the handle) leads to there: with a link in either part that is another
+         * key than the one at k's place, and neither is touched */
+        if (m && (m->link || m != (!cr.mach || !sub || !*sub ? cr.mach : sub_key(cr.mach, open_view(sam, view), sub)))) m = nullptr;
         bool any = false;
         if (m || (some && !named) || !free_below(k)) {
             /* the walk is saved before anything else changes: what is undone after it knows only its own keys */
@@ -5307,7 +5311,8 @@ LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0, bool *s
 
 } // namespace
 LONG tt_reg_delete_handle(HANDLE h) { TT_REG_CALL; return delete_key(h, nullptr, false); }   /* NtDeleteKey */
-LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, bool *some) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, 0, some); }
+LONG tt_reg_delete_tree(HANDLE h, const char16_t *sub, DWORD sam) { TT_REG_CALL; return delete_key(h, sub, true, sam, nullptr, true); }
+LONG tt_reg_delete_listable(HANDLE h, const char16_t *sub, DWORD sam, bool *some, bool keep) { *some = false; TT_REG_CALL; return delete_key(h, sub, true, sam, some, false, keep); }
 namespace {
 
 /* ------------------------------------------------------------------ whole trees */

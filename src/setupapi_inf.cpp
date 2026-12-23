@@ -31,6 +31,7 @@
 #include "util/file_save.h"
 #include "util/k32_alloc.h"
 #include "util/sized_read.h"
+#include "util/reg_list.h"
 #include <algorithm>
 #include <atomic>
 #include <deque>
@@ -2294,7 +2295,6 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
     typedef LONG (WINAPI *setv_t)(HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
     typedef LONG (WINAPI *qv_t)(HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *delv_t)(HKEY, const WCHAR *);
-    typedef LONG (WINAPI *deltree_t)(HKEY, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HKEY);
     WCHAR b[MAX_STRING_LEN + 1];
     if (!tt_SetupGetStringFieldW(c, 1, b, MAX_STRING_LEN, nullptr)) return TRUE;
@@ -2313,7 +2313,7 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
          * deletes no key at all here, so one malformed line ("HKCU", "HKLM,,") cannot empty a hive.
          * A value named on such a line is deleted from the root, as on Windows. */
         if (sub.empty() && (!have_value || value.empty() || (flags & FLG_DELREG_KEYONLY_COMMON))) return TRUE;
-        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { adv<deltree_t>("RegDeleteTreeW")(root, wc(sub)); adv<delv_t>("RegDeleteKeyW")(root, wc(sub)); return TRUE; }
+        if (!have_value || (flags & FLG_DELREG_KEYONLY_COMMON)) { tt_reg_delete_tree(root, sub.c_str()); return TRUE; }
         HKEY k;
         if (adv<open_t>("RegOpenKeyExW")(root, wc(sub), 0, KEY_ALL, &k)) return TRUE;
         adv<delv_t>("RegDeleteValueW")(k, wc(value));
@@ -6460,7 +6460,7 @@ WINAPI BOOL tt_RegistryDelnode(HKEY hkey, const WCHAR *subkey)
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    LONG rc = adv<LONG (WINAPI *)(HKEY, const WCHAR *)>("RegDeleteTreeW")(hkey, wc(sk));
+    LONG rc = tt_reg_delete_tree(hkey, sk.c_str());
     if (rc != 0) { set_error((DWORD)rc); return FALSE; }
     set_error(0);
     return TRUE;

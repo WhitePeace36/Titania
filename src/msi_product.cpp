@@ -103,6 +103,13 @@ void reg_delete_tree(HKEY_ root, const ustr &key, DWORD view)
     SysWrite sys_;
     HKEY_ h = nullptr;
     if (!tt_reg_names_a_key(key) || key.back() == u'\\') return;   /* ("CLSID\\" and an empty name) */
+    /* a class: the user's when there is one, else the machine's, never both, and the rollback keeps that one only */
+    if (root == reg_root(0)) {
+        const ustr cls = u"Software\\Classes\\" + key;
+        LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(reg_root(1), wc(cls), 0, 0x20019 | view, &h);
+        if (!e) close_key(h);
+        return reg_delete_tree(reg_root(tt_reg_gone(e) ? 2 : 1), cls, view);
+    }
     if (!rb_reg_tree(root, key, view)) return;
     if (api<create_t>("advapi32", "RegCreateKeyExW")(root, (const WCHAR *)u"", 0, nullptr, 0, 0x20019 /* KEY_READ */ | view, nullptr, &h, nullptr)) return;
     api<LONG (WINAPI *)(HKEY_, const WCHAR *)>("advapi32", "RegDeleteTreeW")(h, wc(key));

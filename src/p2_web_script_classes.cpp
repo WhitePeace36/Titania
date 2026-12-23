@@ -28,6 +28,7 @@
 #include "util/str_conv.h"
 #include "util/url_pct.h"
 #include "util/win_path.h"
+#include "util/reg_list.h"
 #include "com.h"
 #include "com_moniker.h"
 #include "oleauto.h"
@@ -37420,14 +37421,7 @@ static bool scrobj_reg_set_default(const std::u16string &subkey, const std::u16s
     return r == 0;
 }
 
-static void scrobj_reg_delete_tree(const std::u16string &subkey)
-{
-    auto del_t = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *)>("advapi32", "RegDeleteTreeW");
-    auto del_k = lookup_fn<LONG (WINAPI *)(void *, const WCHAR *)>("advapi32", "RegDeleteKeyW");
-    void *hkcr = (void *)(intptr_t)(LONG)0x80000000;
-    if (del_t) del_t(hkcr, reinterpret_cast<const WCHAR *>(subkey.c_str()));
-    if (del_k) del_k(hkcr, reinterpret_cast<const WCHAR *>(subkey.c_str()));
-}
+static void scrobj_reg_delete_tree(const std::u16string &subkey) { tt_reg_delete_tree((HANDLE)(intptr_t)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, subkey.c_str()); }
 
 static bool wsc_is_valid_braced_guid(const std::string &s)
 {
