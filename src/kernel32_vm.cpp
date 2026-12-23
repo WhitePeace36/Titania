@@ -60,11 +60,6 @@ static uintptr_t mem_stack_defer_sp;
 static uint8_t mem_warn_kind;            /* (mem_lock) deferred vm warning emitted after unlock */
 static uintptr_t mem_warn_lo, mem_warn_hi;
 static void __attribute__((noinline, cold)) mem_stack_defer_reconcile_locked(void);
-static void __attribute__((noinline, cold)) mem_warn_emit(uint8_t kind, uintptr_t lo, uintptr_t hi)
-{
-    if (kind == 1) tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)lo, (unsigned long)hi);
-    else if (kind == 2) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)lo, (unsigned long)hi);
-}
 static inline void mem_lock_enter(void)
 {
     pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
@@ -72,17 +67,27 @@ static inline void mem_lock_enter(void)
     __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
+static inline void mem_lock_release(void)
+{
+    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
+}
+static void __attribute__((noinline, cold)) mem_lock_leave_warn(void)
+{
+    uint8_t kind = mem_warn_kind;
+    uintptr_t lo = mem_warn_lo, hi = mem_warn_hi;
+    mem_warn_kind = 0;
+    mem_lock_release();
+    if (kind == 1) tt_log("vm: %#lx-%#lx freed twice\n", (unsigned long)lo, (unsigned long)hi);
+    else if (kind == 2) tt_log("vm: %#lx-%#lx could not be reserved again: the range stays unused\n", (unsigned long)lo, (unsigned long)hi);
+}
 static inline void mem_lock_leave(void)
 {
     if (__builtin_expect(__atomic_load_n(&mem_stack_defer_page, __ATOMIC_ACQUIRE) != 0, 0))
         mem_stack_defer_reconcile_locked();
-    uint8_t wk = mem_warn_kind;
-    uintptr_t wlo = mem_warn_lo, whi = mem_warn_hi;
-    if (__builtin_expect(wk != 0, 0)) mem_warn_kind = 0;
-    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
-    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock);
-    if (__builtin_expect(wk != 0, 0)) mem_warn_emit(wk, wlo, whi);
+    if (__builtin_expect(mem_warn_kind != 0, 0)) mem_lock_leave_warn();
+    else mem_lock_release();
 }
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
  * change may see stale nodes, but nodes live in slabs that are never unmapped (and the walks are bounded), and the
@@ -3857,7 +3862,8 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
  * and size 0; MEM_DECOMMIT a range. Bug: MEM_RELEASE of any address inside a region (an image, a
  * file view, the middle of an allocation) unmapped the whole thing; Windows refuses (images and
  * views: STATUS_INVALID_PARAMETER, not the base: STATUS_FREE_VM_NOT_AT_BASE). */
-static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
+/* TR: with tt_trace_gate set, a cold copy of its own; the copy that runs otherwise has nothing of the trace in it */
+template <bool TR> static NTSTATUS virtual_free_as(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
 {
     vm_change changed_;   /* (when it returns) */
     constexpr DWORD MEM_COALESCE_PH = 0x1u, MEM_PRESERVE_PH = 0x2u;
@@ -3978,7 +3984,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; awe_released_gen = rget(n->r.awe_gen); }
-            if (__builtin_expect(tt_trace_gate, 0)) {
+            if (TR) {
                 tt_frame_count(TT_CALL_FREE);
                 vf_tr_kind = tt_debug > 1; vf_tr_ab = ab; vf_tr_total = total;
                 vf_tr_rbase = n->r.base; vf_tr_rsize = n->r.size; vf_tr_rtype = n->r.type;
@@ -4062,7 +4068,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
             tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         }
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
-        if (__builtin_expect(tt_trace_gate, 0)) {
+        if (TR) {
             tt_frame_count(TT_CALL_FREE);
             vf_tr_kind = tt_debug > 1 ? 2 : 0; vf_tr_ab = a; vf_tr_total = (size_t)size; vf_tr_req = (size_t)req_size;
         }
@@ -4070,7 +4076,7 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
     }
     vm_unmap_gen++;
     mem_lock_leave();
-    if (__builtin_expect(vf_tr_kind != 0, 0) && tt_trace_budget(&vfree_traces, "VirtualFree")) {
+    if (TR && vf_tr_kind && tt_trace_budget(&vfree_traces, "VirtualFree")) {
         if (vf_tr_kind == 1)
             TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, vf_tr_ab, vf_tr_total, vf_tr_rbase, vf_tr_rsize, vf_tr_rtype);
         else
@@ -4083,6 +4089,15 @@ static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_bas
     if (out_base) *out_base = wb_base;
     if (out_size) *out_size = wb_size;
     return 0;
+}
+static __attribute__((noinline, cold)) NTSTATUS virtual_free_traced(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
+{
+    return virtual_free_as<true>(addr, size, type, out_base, out_size, secured_too);
+}
+static inline NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
+{
+    if (__builtin_expect(tt_trace_gate, 0)) return virtual_free_traced(addr, size, type, out_base, out_size, secured_too);
+    return virtual_free_as<false>(addr, size, type, out_base, out_size, secured_too);
 }
 NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
 {
@@ -5113,7 +5128,8 @@ static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz,
         }
     }
 }
-static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr, const void *caller_fp = nullptr)
+/* TR: as virtual_free_as; caller and caller_fp are only for the trace */
+template <bool TR> static NTSTATUS virtual_protect_as(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller, const void *caller_fp)
 {
     vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
@@ -5227,11 +5243,11 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
+        if (TR && (tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0))
             trace_vp_exec(addr, size, cur, np, caller, true, caller_fp);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
-        if (__builtin_expect(tt_trace_gate, 0)) {
+        if (TR) {
             static unsigned vp_host_n;
             tt_frame_count(TT_CALL_PROTECT);
             if (tt_debug && tt_trace_budget(&vp_host_n, "VirtualProtect(host)"))
@@ -5262,7 +5278,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
     uint8_t *vp_tr_base = nullptr; size_t vp_tr_size = 0; DWORD vp_tr_state = 0;
-    if (__builtin_expect(tt_trace_gate, 0)) {
+    if (TR) {
         tt_frame_count(TT_CALL_PROTECT);
         want_vp_trace = tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08;
         vp_tr_base = n->r.base; vp_tr_size = n->r.size; vp_tr_state = n->r.state;
@@ -5321,7 +5337,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
-    if (__builtin_expect(want_vp_trace, 0)) {
+    if (TR && want_vp_trace) {
         if (tt_trace_budget(&vp_reg_n, "VirtualProtect"))
             TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, old_prot, vp_tr_base, vp_tr_size, vp_tr_state, rtype);
     }
@@ -5333,19 +5349,27 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         }
     }
     if (__builtin_expect(rtype == MEM_IMAGE && (prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
-    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
+    if (TR && (tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
     return 0;
 }
+static __attribute__((noinline, cold)) NTSTATUS virtual_protect_traced(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller, const void *caller_fp)
+{
+    return virtual_protect_as<true>(addr, size, prot, old, probe_user, caller, caller_fp);
+}
+/* a macro: the caller's address is only worked out for the trace */
+#define VIRTUAL_PROTECT(addr, size, prot, old, probe_user, caller, caller_fp) \
+    (__builtin_expect(tt_trace_gate, 0) ? virtual_protect_traced(addr, size, prot, old, probe_user, caller, caller_fp) \
+                                        : virtual_protect_as<false>(addr, size, prot, old, probe_user, nullptr, nullptr))
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    return tt_virtual_protect_nt_impl(addr, size, prot, old, false);
+    return VIRTUAL_PROTECT(addr, size, prot, old, false, nullptr, nullptr);
 }
 NTSTATUS tt_virtual_protect_nt_from(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *caller)
 {
-    return tt_virtual_protect_nt_impl(addr, size, prot, old, false, caller);
+    return VIRTUAL_PROTECT(addr, size, prot, old, false, caller, nullptr);
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)
 {
@@ -5370,7 +5394,7 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
 {
 #if !TT_64
     /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable, except the PAGE_NOACCESS that
-     * refusals report (tt_virtual_protect_nt_impl) */
+     * refusals report (virtual_protect_as) */
     bool refused = st == (NTSTATUS)0xC000002D || st == (NTSTATUS)0xC000004E || st == (NTSTATUS)0xC00000F2 ||
                    (st == (NTSTATUS)0xC0000045 && tt_valid_protect_prot(prot) && !((prot & 0x100) && (prot & 0xFF) == 0x01));
     if (o && !refused) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
@@ -5380,7 +5404,7 @@ static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0), __builtin_frame_address(0));
+    NTSTATUS st = VIRTUAL_PROTECT(addr, size, prot, old, true, __builtin_return_address(0), __builtin_frame_address(0));
     if (st) {
         vm_zero_old_wow64(old, st, prot);
         tt_set_last_nt_error(st);
@@ -5393,7 +5417,7 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st, 0); tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
-        NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0), __builtin_frame_address(0));
+        NTSTATUS st = VIRTUAL_PROTECT(a, s, pr, o, true, __builtin_return_address(0), __builtin_frame_address(0));
         if (st) {
             vm_zero_old_wow64(o, st, pr);
             tt_set_last_nt_error(st);
@@ -6126,7 +6150,7 @@ static bool is_builtin_pe_thunk_safe(const void *addr, uintptr_t mod_base, size_
     }
     return false;
 }
-void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *caller)
+static __attribute__((noinline, cold)) void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *caller)
 {
     void tt_trace_builtin_probe(const char *, const void *, const void *);
     void tt_code_name(const void *, char *, size_t);
@@ -6155,19 +6179,31 @@ void tt_trace_vm_builtin_probe(const char *api, const void *addr, const void *ca
 }
 void tt_trace_query_vm_ok(const char *api, HANDLE p, const void *base, int cls, const void *buf, SIZE_T len,
                           const SIZE_T *ret, const void *ra);   /* ntdll.cpp */
-static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
+static __attribute__((noinline, cold)) void trace_vquery(const char *api, HANDLE p, const void *addr, const MEMORY_BASIC_INFORMATION *mbi, SIZE_T r, const void *ra)
+{
+    if (!r || mbi->Type != MEM_PRIVATE) tt_trace_vm_builtin_probe(api, addr, ra);
+    if (r && tt_debug >= 2) tt_trace_query_vm_ok(api, p, addr, 0, mbi, sizeof *mbi, nullptr, ra);
+}
+/* ra: the caller for the trace, NULL without one (then nothing is kept for it over the query) */
+static inline __attribute__((always_inline)) SIZE_T virtual_query_call(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len, const void *ra)
 {
     if (len < sizeof *mbi) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
     NTSTATUS pst = (NTSTATUS)0xC0000005;
     if (!mbi || !tt_probe_write_range(mbi, sizeof *mbi, &pst)) { tt_set_last_nt_error(pst); return 0; }
     DWORD e;
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
-    if (__builtin_expect(tt_debug && (!r || mbi->Type != MEM_PRIVATE), 0))
-        tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
+    if (ra) trace_vquery("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, mbi, r, ra);
     if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
-    else if (__builtin_expect(tt_debug >= 2, 0))
-        tt_trace_query_vm_ok("VirtualQuery", (HANDLE)(LONG_PTR)-1, addr, 0, mbi, sizeof *mbi, nullptr, __builtin_return_address(0));
     return r;
+}
+static __attribute__((noinline, cold)) SIZE_T virtual_query_traced(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len, const void *ra)
+{
+    return virtual_query_call(addr, mbi, len, ra);
+}
+static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T len)
+{
+    if (__builtin_expect(tt_debug, 0)) return virtual_query_traced(addr, mbi, len, __builtin_return_address(0));
+    return virtual_query_call(addr, mbi, len, nullptr);
 }
 /* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
  * committed private range (writable without PAGE_GUARD when need_rw) and optionally madvise(MADV_DONTNEED)
@@ -6307,7 +6343,7 @@ bool tt_k32_wow64_host_mod_at(HANDLE p, pid_t pid, const void *addr,
                               WCHAR *wpath_out, size_t wpath_cap,
                               void *mbi_out);   /* kernel32_ext.cpp */
 #endif
-static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
+static inline __attribute__((always_inline)) SIZE_T virtual_query_ex_call(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l, const void *ra)
 {
     LONG_PTR pv = (LONG_PTR)p;
     if (pv == -2 || pv == -4 || pv == -5 || pv == -6) { tt_set_last_nt_error((NTSTATUS)0xC0000024); return 0; }
@@ -6319,27 +6355,31 @@ static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INF
     if (!pid) {
         DWORD e;
         SIZE_T r = tt_virtual_query(a, m, l, &e);
-        if (__builtin_expect(tt_debug && (!r || m->Type != MEM_PRIVATE), 0))
-            tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
+        if (ra) trace_vquery("VirtualQueryEx", p, a, m, r, ra);
         if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
-        else if (__builtin_expect(tt_debug >= 2, 0))
-            tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
         return r;
     }
 #ifdef __x86_64__
     if ((uintptr_t)a >= UINT64_C(0x100000000) &&
         tt_k32_wow64_host_mod_at(p, pid, a, nullptr, nullptr, nullptr, 0, m)) {
-        if (__builtin_expect(tt_debug >= 2, 0))
-            tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
+        if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, ra);
         return sizeof *m;
     }
 #endif
     tt_vm_mbi v;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
     if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
-    if (__builtin_expect(tt_debug >= 2, 0))
-        tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, __builtin_return_address(0));
+    if (ra && tt_debug >= 2) tt_trace_query_vm_ok("VirtualQueryEx", p, a, 0, m, sizeof *m, nullptr, ra);
     return sizeof *m;
+}
+static __attribute__((noinline, cold)) SIZE_T virtual_query_ex_traced(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l, const void *ra)
+{
+    return virtual_query_ex_call(p, a, m, l, ra);
+}
+static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
+{
+    if (__builtin_expect(tt_debug, 0)) return virtual_query_ex_traced(p, a, m, l, __builtin_return_address(0));
+    return virtual_query_ex_call(p, a, m, l, nullptr);
 }
 /* NtFlushInstructionCache's checks (ntdll.cpp); the current process's own code, the common call, needs none */
 static WINAPI __attribute__((noinline, cold)) BOOL flush_icache_slow(HANDLE p, const void *a, SIZE_T s)
