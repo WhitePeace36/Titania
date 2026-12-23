@@ -993,9 +993,10 @@ if command -v openssl >/dev/null && python3 -I -c 'import ctypes.util,sys; sys.e
     DUPPORT=$(mktemp -u); DUPCERT=$(mktemp); python3 -I tests/tls_duplex.py "$DUPPORT" "$DUPCERT" ${SRV_LIFE:-60} & DUPPID=$!
     for i in $(seq 1 25); do [ -s "$DUPPORT" ] && break; sleep 0.2; done
     run "test_ws_tls_duplex_1440 (Wave 1440: a webservices https channel read and written by two threads at once, KeyUpdate and renegotiation, abort/close/timeout with a blocked writer, responses in one piece)" "test_ws_tls_duplex_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_tls_duplex_1440.exe $(cat "$DUPPORT") "$DUPCERT"
+    run "test_ws_security_1440 (Wave 1440: webservices security descriptions: SSL over https with its certificate and protocol properties; what was asked for and cannot be done fails, nothing goes out in clear text)" "TEST_WS_SECURITY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_security_1440.exe $(cat "$DUPPORT") "$DUPCERT"
     run "test_ldap_shared_1440 tls (Wave 1440: threads that share an LDAP session, also over TLS 1.3)" "test_ldap_shared_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ldap_shared_1440.exe $(cut -d' ' -f1 "$DUPPORT")
     par_defer "kill $DUPPID 2>/dev/null; rm -f '$DUPPORT' '$DUPCERT'"
-else skip "test_ws_tls_duplex_1440, test_ldap_shared_1440 tls" "no openssl command or libssl for the test server"; fi
+else skip "test_ws_tls_duplex_1440, test_ws_security_1440, test_ldap_shared_1440 tls" "no openssl command or libssl for the test server"; fi
 fi
 #@ tls
 # Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte
