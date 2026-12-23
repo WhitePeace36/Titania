@@ -8,7 +8,9 @@
 #include <dshow.h>
 #include <ddraw.h>
 #include <amstream.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <wchar.h>
 
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL line %d: %s: ", __LINE__, #c); printf(__VA_ARGS__); printf("\n"); fflush(stdout); fails++; } } while (0)
@@ -107,6 +109,42 @@ static LRESULT CALLBACK driver(DWORD_PTR id, HDRVR h, UINT m, LPARAM a, LPARAM b
     }
     if (m == 0x600B) CHECK(a == -1, "ACMDM_DRIVER_ABOUT asks for a window: %ld", (long)a);   /* -1: only the question whether there is one */
     return m <= 6 ? 1 : MMSYSERR_NOTSUPPORTED;
+}
+/* a driver added with acmDriverAddA that fills the Unicode structures whatever cbStruct says (bug: it wrote over Titania's stack): behind
+ * the A structure there is room for them, all zero */
+static BOOL room(const char *what, const void *p, DWORD a, DWORD w)
+{
+    DWORD cb = *(const DWORD *)p, i = a;
+    while (i < w && !((const BYTE *)p)[i]) i++;
+    CHECK(cb == a && i == w, "%s: cbStruct %lu (the A structure: %lu), first used byte behind it: %lu", what, cb, a, i);
+    return i == w;
+}
+static LRESULT CALLBACK driver_a(DWORD_PTR id, HDRVR h, UINT m, LPARAM a, LPARAM b)
+{
+    if (m != 0x600A && m != 0x6019) return driver(id, h, m, a, b);
+    sprintf(said + strlen(said), " %x", m);
+    if (m == 0x600A) {
+        ACMDRIVERDETAILSW d = { .fccType = ACMDRIVERDETAILS_FCCTYPE_AUDIOCODEC, .fdwSupport = ACMDRIVERDETAILS_SUPPORTF_CODEC, .cFormatTags = 1 };
+        d.cbStruct = sizeof(ACMDRIVERDETAILSA);
+        wmemset(d.szShortName, 'x', (sizeof d - offsetof(ACMDRIVERDETAILSW, szShortName)) / sizeof(WCHAR));
+        memcpy((void *)a, &d, room("ACMDM_DRIVER_DETAILS", (void *)a, sizeof(ACMDRIVERDETAILSA), sizeof d) ? sizeof d : sizeof(ACMDRIVERDETAILSA));
+    } else {
+        ACMFORMATTAGDETAILSW d = { .cbStruct = sizeof(ACMFORMATTAGDETAILSA), .dwFormatTag = WAVE_FORMAT_PCM, .cbFormatSize = 16, .cStandardFormats = 1 };
+        wmemset(d.szFormatTag, 'x', 47);
+        memcpy((void *)a, &d, room("ACMDM_FORMATTAG_DETAILS", (void *)a, sizeof(ACMFORMATTAGDETAILSA), sizeof d) ? sizeof d : sizeof(ACMFORMATTAGDETAILSA));
+    }
+    return 0;
+}
+static void acm_driver_a(void)
+{
+    HACMDRIVERID id = NULL;
+    ACMDRIVERDETAILSA d = { .cbStruct = sizeof d };
+    said[0] = 0;
+    MMRESULT r = acmDriverAddA(&id, GetModuleHandleW(NULL), (LPARAM)driver_a, 0, ACM_DRIVERADDF_FUNCTION);
+    CHECK(!r && !strcmp(said, " 1 2 3 600a 6019 8 600b"), "acmDriverAddA: %u, sends%s", r, said);
+    r = acmDriverDetailsA(id, &d, 0);
+    CHECK(!r && d.cbStruct == sizeof d && d.cFormatTags == 1 && !strcmp(d.szShortName, "x"), "acmDriverDetailsA: %u, %lu tags, %s", r, d.cFormatTags, d.szShortName);
+    CHECK(!(r = acmDriverRemove(id, 0)), "acmDriverRemove: %u", r);
 }
 static struct { HACMDRIVERID ours; int all, found; DWORD support; } seen;
 static BOOL CALLBACK count_driver(HACMDRIVERID id, DWORD_PTR stop, DWORD support)
@@ -257,6 +295,7 @@ int main(int argc, char **argv)
     amstream_first();
     clock_idle();
     acm_driver();
+    acm_driver_a();
     at_process_end(argv[0]);
     mp3_pieces();
     CoUninitialize();
