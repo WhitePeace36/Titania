@@ -25,15 +25,16 @@ extern bool tt_drive_root_path(const char *u);
 extern void tt_ci_cache_invalidate_dir(const char *unix_path);
 extern NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG flags, std::string *name);
 /* fn(path, stream) for each host file "<file>:<stream>" of the file base, until it returns true. A file keeps its streams when its name gets another
- * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name. */
-template <class F> static void each_stream(const char *base, F fn)
+ * case (bug: only those with exactly its name were found), so the case does not count, unless another file has that very name.
+ * 0, or errno when the folder could not be read to its end: there may be more. */
+template <class F> static int each_stream(const char *base, F fn)
 {
     const char *sl = strrchr(base, '/'), *name = sl ? sl + 1 : base;
     const std::string dir(base, (size_t)(name - base));
     DIR *d = *name ? opendir(sl ? dir.c_str() : ".") : nullptr;
-    if (!d) return;
+    if (!d) return *name ? errno : 0;
     const size_t n = strlen(name);
-    while (struct dirent *de = readdir(d)) {
+    while (struct dirent *de = (errno = 0, readdir(d))) {
         const char *c = strchr(de->d_name, ':');
         if (!c || !c[1]) continue;
         const size_t fl = (size_t)(c - de->d_name);
@@ -41,9 +42,11 @@ template <class F> static void each_stream(const char *base, F fn)
         struct stat a, b;
         if ((fl != n || memcmp(de->d_name, name, n)) && !lstat((dir + std::string(de->d_name, fl)).c_str(), &a) &&
             (lstat(base, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino)) continue;
-        if (fn(dir + de->d_name, c + 1)) break;
+        if (fn(dir + de->d_name, c + 1)) { errno = 0; break; }
     }
+    const int e = errno;
     closedir(d);
+    return e;
 }
 /* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
  * "file::$DATA"). Returns 0 on success (with *out_unix set — sbo_buf if it fits, else malloc'd — *is_ads set for
@@ -285,15 +288,16 @@ static DWORD name_error(const char *wpath, DWORD err)
 #define LEFT_XATTR "user.titania.left"   /* the empty file of main_to_stream, until it has the file's name */
 /* a "<file>:<name>" host file is one of Titania's ADS sidecars: marked when made (file.cpp, main_to_stream), or inside the prefix,
  * where nothing else makes such names (older sidecars, file systems without user xattrs). Elsewhere (Z: is the
- * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). A file that has
+ * host's /, a folder of the prefix can be a link to ~/Documents) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). A file that has
  * streams is none (bug, DATA LOSS: renamed by a Linux program to "Notes: x.pdf" it went with "Notes"). */
+static const char *in_prefix(const char *u);
+extern bool tt_really_in_prefix(const char *dir);   /* file.cpp */
 bool tt_ads_sidecar_ours(const char *path)
 {
     struct stat st;
     if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0) return true;
     if (lgetxattr(path, LEFT_XATTR, nullptr, 0) >= 0 && !lstat(path, &st) && !st.st_size) return true;   /* (with data: a kill after the exchange, then written to) */
-    size_t pl = tt_prefix ? strlen(tt_prefix) : 0;
-    return pl && !strncmp(path, tt_prefix, pl) && (path[pl] == '/' || tt_prefix[pl - 1] == '/');
+    return in_prefix(path) && tt_really_in_prefix(std::string(path, (size_t)(strrchr(path, '/') - path)).c_str());
 }
 bool tt_is_stream(const char *path)
 {
@@ -410,10 +414,10 @@ bool tt_mark_streams(const char *path)
     chmod(path, st.st_mode & 07777);
     return r;
 }
-static const char *in_prefix(const char *u);
 /* May u have streams? (bug: DeleteFile read the whole folder each time.) Files that got theirs before TT_STREAMS_XATTR existed have no mark: the first
  * question of the process in a folder reads it and marks them (no mark on the folder: its watchers would be told). copying: outside of the prefix
- * the mark of the file alone counts, so that a source folder nobody can mark is not read for every file.
+ * the mark of the file alone counts, so that a source folder nobody can mark is not read for every file. A move asks as the delete after it does (bug,
+ * DATA LOSS: that one found and deleted a stream the copy had not seen). Yes when the folder cannot be read; but not where nobody may read it: a delete finds none there either.
  * shortcut: unmarked files with streams that a Linux program puts into a folder read before (cp without -a), or a new folder with the inode number of
  * a removed one: their streams stay after a delete, as those of a file whose mark found no room on the disk. */
 static bool has_streams(const char *u, bool copying)
@@ -427,25 +431,27 @@ static bool has_streams(const char *u, bool copying)
     const std::string dir = sl ? std::string(u, (size_t)(leaf - u)) : "./";
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     static auto &read_before = *new std::set<std::pair<dev_t, ino_t>>;
-    if (stat(dir.c_str(), &st)) return false;
+    if (stat(dir.c_str(), &st)) return true;
     { tt::ScopedLock l(lock); if (read_before.count({ st.st_dev, st.st_ino })) return false; }
     DIR *d = opendir(dir.c_str());
-    if (!d) return false;
+    if (!d) return errno != EACCES;
     std::vector<std::string> with;   /* the names of files with streams, folded: a stream follows its file into another case */
-    while (struct dirent *e = readdir(d)) {
+    while (struct dirent *e = (errno = 0, readdir(d))) {
         const char *c = strrchr(e->d_name, ':');
         if (c && c > e->d_name && c[1] && tt_ads_sidecar_ours((dir + e->d_name).c_str())) with.push_back(tt_name_fold(e->d_name, (size_t)(c - e->d_name)));
     }
-    bool all = true;
+    const bool read = !errno;
+    bool all = read;
     if (!with.empty()) {
         std::sort(with.begin(), with.end());
         rewinddir(d);
-        while (struct dirent *e = readdir(d))
+        while (struct dirent *e = (errno = 0, readdir(d)))
             if (std::binary_search(with.begin(), with.end(), tt_name_fold(e->d_name, strlen(e->d_name))) && !tt_mark_streams((dir + e->d_name).c_str())) all = false;
+        if (errno) all = false;
     }
     closedir(d);
     if (all) { tt::ScopedLock l(lock); read_before.insert({ st.st_dev, st.st_ino }); }
-    return std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
+    return !read || std::binary_search(with.begin(), with.end(), tt_name_fold(leaf, strlen(leaf)));
 }
 
 /* ------------------------------------------------------------------ path-based APIs */
@@ -1131,13 +1137,14 @@ struct copy2_error { DWORD type, pad, phase, stream; LONG hr; DWORD reserved; al
 static_assert(offsetof(copy2_message, v) == 16 + 2 * sizeof(void *) && sizeof(copy2_message) == 64 + 2 * sizeof(void *) && offsetof(copy2_error, v) == 24);
 #define COPY_KEEP 0x80000000u   /* with an error: the target stays as far as it is written */
 
-/* the new file for a stream of a copy (path: "<file>:<stream>"), or -1: *err, or 0 where the file system has no streams, as for a copy to FAT */
-static int new_stream(const char *path, DWORD *err)
+/* the new file for a stream of a copy (path: "<file>:<stream>"), or -1: *err, or 0 where the file system has no streams, as for a copy to FAT.
+ * A copy leaves out others that cannot be made too; not in a move, which deletes the source (bug, DATA LOSS) */
+static int new_stream(const char *path, bool move, DWORD *err)
 {
     int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
     if (fd < 0 && errno == EEXIST && tt_ads_sidecar_ours(path) && !unlink(path))   /* left by a file that is gone */
         fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644);
-    if (fd < 0) { *err = errno == ENOSPC || errno == EDQUOT || errno == EIO || errno == ENAMETOOLONG ? tt_errno_to_win(errno) : 0; return -1; }
+    if (fd < 0) { *err = (move ? errno != EINVAL && errno != ENOTSUP : errno == ENOSPC || errno == EDQUOT || errno == EIO || errno == ENAMETOOLONG) ? tt_errno_to_win(errno) : 0; return -1; }
     if (tt_set_mark(fd, "user.titania.ads")) *err = tt_errno_to_win(errno);
     if (!*err && tt_ads_sidecar_ours(path)) return fd;
     close(fd); unlink(path);
@@ -1158,8 +1165,12 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     struct stat ds;
     const bool there = ubp && !stat(ubp, &ds);
     if (there && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino) { tt_handle_close_if(h1, s.get()); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    if (call.sync && there && !S_ISREG(ds.st_mode)) { tt_handle_close_if(h1, s.get()); tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }   /* a device keeps nothing: the source would be lost */
     const bool old_streams = there && !to_stream && has_streams(ubp, true);
-    bool can_delete_dst = true;
+    /* the source is a stream of the target (or nobody can say): it goes neither with the target's old streams nor with a target that failed (bug, DATA LOSS) */
+    bool own = false;
+    if (old_streams && each_stream(ubp, [&](const std::string &path, const char *) { struct stat st; return own = !lstat(path.c_str(), &st) && st.st_dev == ss.st_dev && st.st_ino == ss.st_ino; })) own = true;
+    bool can_delete_dst = !own;
     HANDLE h2 = create_file(b, GENERIC_WRITE | 0x10000u /* DELETE */, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     if (h2 == INVALID_HANDLE_VALUE && tt_get_last_error() == 32 /* ERROR_SHARING_VIOLATION */) {
         can_delete_dst = false;
@@ -1180,15 +1191,19 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
     struct part { std::string from, stream; uint64_t size; };
     std::vector<part> parts(1);
     uint64_t total = parts[0].size = (uint64_t)ss.st_size, done = 0;
-    if (const char *us = s->u.file.path; us && !to_stream && !fstat(out, &os) && S_ISREG(os.st_mode) && has_streams(us, true))
-        each_stream(us, [&](const std::string &path, const char *stream) {
+    if (const char *us = s->u.file.path; us && !to_stream && !fstat(out, &os) && S_ISREG(os.st_mode) && has_streams(us, !call.sync)) {
+        int unread = 0;
+        const int e = each_stream(us, [&](const std::string &path, const char *stream) {
             struct stat st;
-            if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || !tt_ads_sidecar_ours(path.c_str())) return false;
+            if (lstat(path.c_str(), &st)) { unread = errno; return false; }
+            if (!S_ISREG(st.st_mode) || !tt_ads_sidecar_ours(path.c_str())) return false;
             parts.push_back({ path, std::string(":") + stream, (uint64_t)st.st_size });
             total += (uint64_t)st.st_size;
             return false;
         });
-    if (old_streams) tt_streams_unlink(ubp);   /* a file that is written anew loses them */
+        if (call.sync && (e || unread)) err = tt_errno_to_win(e ? e : unread);
+    }
+    if (old_streams && !own) tt_streams_unlink(ubp);   /* a file that is written anew loses them */
     size_t k = 0;
     uint64_t part_done = 0, chunk = 0;
     auto answer = [&](int r) {
@@ -1228,8 +1243,8 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_calls call
         int in = s->u.file.fd, w = out;
         if (k) {
             if (k == 1 && tt_set_mark(out, TT_STREAMS_XATTR)) { err = tt_errno_to_win(errno); break; }
-            if ((in = open(parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT) continue; err = tt_errno_to_win(errno); break; }
-            if ((w = new_stream((ubp + parts[k].stream).c_str(), &err)) < 0) { close(in); continue; }
+            if ((in = open(parts[k].from.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC)) < 0) { if (errno == ENOENT && !call.sync) continue; err = tt_errno_to_win(errno); break; }
+            if ((w = new_stream((ubp + parts[k].stream).c_str(), call.sync, &err)) < 0) { close(in); continue; }
         }
         part_done = 0; chunk = 0;
         if (report(C2_STREAM_STARTED)) for (;;) {

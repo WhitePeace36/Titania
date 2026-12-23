@@ -4,6 +4,8 @@ B=$1; shift
 T=$B/../titania X=$B/test_folders_1440.exe
 D=$(mktemp -d /tmp/ttfo-XXXXXX) O=$(mktemp -d /dev/shm/ttfo-XXXXXX) || exit 1
 trap 'rm -rf "$D" "$O"' EXIT
+mark() { python3 -I -c 'import os, sys; [os.setxattr(f, sys.argv[1], b"1") for f in sys.argv[2:]]' "$@" || exit 1; }
+linux() { for f; do [ "$(cat "$f" 2>&1)" = linux ] || { echo "FAIL: the Linux file $f is gone"; fail=1; }; done; }
 win() { printf 'Z:%s' "$1" | tr / '\\'; }
 fail=0
 for part; do
@@ -28,6 +30,7 @@ for part; do
         rm -rf "$p";;
     fails)
         head -c 5242880 /dev/zero >"$d/big5"
+        head -c 5242880 /dev/zero >"$d/e:big"; mark user.titania.ads "$d/e:big"
         prlimit --fsize=4194304 "$T" "$X" fails "$(win "$d")" || fail=1;;
     unsynced) LD_PRELOAD=$B/folder_faults.so "$T" "$X" unsynced "$(win "$d")" "$(win "$O")" || fail=1;;
     stuck)
@@ -36,6 +39,28 @@ for part; do
         chmod 444 "$d/a"; chmod 555 "$d"
         "$T" "$X" stuck "$(win "$d")" "$(win "$O")" || fail=1
         chmod 755 "$d";;
+    keeps)
+        mkdir "$O/ro"; printf old >"$O/ro/a"; chmod 555 "$O/ro"
+        printf linux >"$O/n:s"; ln -s /dev/null "$O/null"
+        printf data >"$d/m"; printf kept >"$d/m:s"; mark user.titania.ads "$d/m:s"
+        "$T" "$X" keeps "$(win "$d")" "$(win "$O")" || fail=1
+        linux "$O/n:s"
+        chmod 755 "$O/ro"; rm -rf "$O/ro" "$O/n:s" "$O/null";;
+    unread)
+        for f in a b; do printf data >"$d/$f"; printf kept >"$d/$f:s"; done
+        mark user.titania.ads "$d/a:s" "$d/b:s"; mark user.titania.streams "$d/a"
+        LD_PRELOAD=$B/folder_faults.so "$T" "$X" unread "$(win "$d")" "$(win "$O")" || fail=1;;
+    dropbox)
+        printf data >"$d/a"; chmod 311 "$d"
+        "$T" "$X" dropbox "$(win "$d")" "$(win "$O")" || fail=1
+        chmod 755 "$d";;
+    hostlink)
+        for f in c d m; do printf old >"$d/$f"; printf linux >"$d/$f:2024"; done
+        printf gone >"$d/c:s"; mark user.titania.ads "$d/c:s"
+        mkdir -p "$TITANIA_PREFIX/drive_c"; ln -s "$d" "$TITANIA_PREFIX/drive_c/ttlink-$$"
+        "$T" "$X" hostlink "C:\\ttlink-$$" || fail=1
+        linux "$d/c:2024" "$d/d:2024" "$d/m:2024"
+        rm "$TITANIA_PREFIX/drive_c/ttlink-$$";;
     threads) LD_PRELOAD=$B/one_dirent.so "$T" "$X" threads "$(win "$d")" || fail=1;;
     *)  "$T" "$X" "$part" "$(win "$d")" "$(win "$O")" || fail=1;;
     esac

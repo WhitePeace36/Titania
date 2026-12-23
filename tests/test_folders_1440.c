@@ -105,6 +105,14 @@ static void copy_to_stream(void)
     CHECK(CopyFileA(at("a"), "NUL", FALSE) == CopyFileA(at("q:x"), "NUL", FALSE), "%lu", GLE);
     empty(D);
 }
+/* FOL-21: the source is a stream of the target, and stays whatever the call answers (what Windows does is not recorded: FOL-26) */
+static void copy_own_stream(void)
+{
+    put(at("a"), "data"); put(at("a:s"), "stream");
+    CopyFileA(at("a:s"), at("a"), FALSE);
+    HOLDS(at("a:s"), "stream");
+    empty(D);
+}
 static HANDLE during = INVALID_HANDLE_VALUE;
 static DWORD CALLBACK open_target(LARGE_INTEGER t, LARGE_INTEGER d, LARGE_INTEGER s, LARGE_INTEGER sd, DWORD n, DWORD why, HANDLE a, HANDLE b, void *p)
 {
@@ -208,6 +216,50 @@ static void move_unsynced(void)
     CHECK(CopyFileA(at("nosync"), in(O, "nosync"), TRUE), "%lu", GLE);   /* a copy alone does not wait for the disk */
     empty(D); empty(O);
 }
+/* A move deletes the source only when every part of it has arrived. folders.sh made ro\\a in a folder nobody may write to, the Linux file "n:s" and the link "null" to
+ * /dev/null at the target, and at the source m with the stream m:s, whose file has no mark. The errors are not recorded: only what is left counts */
+static void move_keeps(void)
+{
+    CHECK(MoveFileA(at("m"), in(O, "m")), "%lu", GLE);   /* FOL-20; first: a delete in this folder marks m */
+    HOLDS(in(O, "m"), "data"); HOLDS(in(O, "m:s"), "kept"); HOLDS(at("m"), "(none)");
+    DeleteFileA(in(O, "m"));
+    put(at("a"), "data"); put(at("a:s"), "stream");   /* FOL-18: no stream can be made there */
+    CHECK(!MoveFileExA(at("a"), in(O, "ro\\a"), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING), "without its stream");
+    HOLDS(at("a"), "data"); HOLDS(at("a:s"), "stream");
+    put(at("n"), "data"); put(at("n:s"), "stream");   /* FOL-19: somebody else's file has the name of the stream */
+    CHECK(!MoveFileA(at("n"), in(O, "n")), "without its stream");
+    HOLDS(at("n"), "data"); HOLDS(at("n:s"), "stream"); HOLDS(in(O, "n"), "(none)");
+    put(at("d"), "data");   /* a device keeps nothing */
+    CHECK(!MoveFileExA(at("d"), in(O, "null"), MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING), "into a device");
+    HOLDS(at("d"), "data");
+    empty(D);
+}
+/* FOL-25: nobody can say whether a file has streams (folder_faults.c: no free descriptor to read this folder), marked or not: it stays */
+static void move_unread(void)
+{
+    CHECK(!MoveFileA(at("a"), in(O, "a")), "without its stream");
+    HOLDS(at("a"), "data"); HOLDS(at("a:s"), "kept"); HOLDS(in(O, "a"), "(none)");
+    CHECK(!MoveFileA(at("b"), in(O, "b")), "without its stream");
+    HOLDS(at("b"), "data"); HOLDS(at("b:s"), "kept"); HOLDS(in(O, "b"), "(none)");
+}
+/* a folder that may be written to but not read: a file without the mark moves all the same */
+static void move_dropbox(void)
+{
+    CHECK(MoveFileA(at("a"), in(O, "a")), "%lu", GLE);
+    HOLDS(in(O, "a"), "data"); HOLDS(at("a"), "(none)");
+    empty(O);
+}
+/* FOL-22: D is a folder of the prefix that is a link to a folder of the host: the Linux files "c:2024", "d:2024", "m:2024" there are nobody's streams (folders.sh
+ * looks after them), c:s is one. */
+static void host_link(void)
+{
+    put(at("new"), "new");
+    CHECK(CopyFileA(at("new"), at("c"), FALSE), "%lu", GLE);
+    HOLDS(at("c"), "new"); HOLDS(at("c:2024"), "linux"); HOLDS(at("c:s"), "(none)");
+    CHECK(DeleteFileA(at("d")), "%lu", GLE);
+    CHECK(MoveFileExA(at("new"), at("m"), MOVEFILE_REPLACE_EXISTING), "%lu", GLE);
+    HOLDS(at("m"), "new"); HOLDS(at("m:2024"), "linux");
+}
 /* FOL-8: a source that nobody can delete (folders.sh: its folder is not writable) keeps its attributes. The answer is not recorded (FOL-9) */
 static void move_stuck(void)
 {
@@ -222,6 +274,11 @@ static void move_stuck(void)
 /* ---- F-T4: a copy that fails (folders.sh: no file may be larger than 4 MB) leaves no target, also where one was: sweep113 volume.full.CopyFile.over_existing */
 static void copy_fails(void)
 {
+    /* FOL-23: unless the source is a stream of it (folders.sh made e:big, 5 MB): the source stays */
+    put(at("e"), "file"); put(at("e:s"), "stream");
+    CHECK(!CopyFileA(at("e:big"), at("e"), FALSE), "the copy of 5 MB");
+    CHECK(GetFileAttributesA(at("e:big")) != INVALID_FILE_ATTRIBUTES, "%lu", GLE); HOLDS(at("e:s"), "stream");
+    CHECK(DeleteFileA(at("e")), "%lu", GLE);
     put(at("t"), "old target"); put(at("t:s"), "its stream");
     CHECK(!CopyFileA(at("big5"), at("t"), FALSE), "the copy of 5 MB");
     HOLDS(at("t"), "(none)"); HOLDS(at("t:s"), "(none)");
@@ -407,13 +464,17 @@ int main(int argc, char **argv)
     else if (!strcmp(argv[1], "deletes")) deletes();
     else if (!strcmp(argv[1], "marks")) marks();
     else if (!strcmp(argv[1], "nomarks")) stream_goes("x", FILE_ATTRIBUTE_NORMAL);   /* FOL-7: a file system without attributes (folder_faults.c) */
-    else if (!strcmp(argv[1], "copy")) { copy_streams(); copy_to_stream(); copy_keeps(); copy_watched(); }
+    else if (!strcmp(argv[1], "copy")) { copy_streams(); copy_to_stream(); copy_own_stream(); copy_keeps(); copy_watched(); }
     else if (!strcmp(argv[1], "fails")) copy_fails();
     else if (!strcmp(argv[1], "copy2")) copy2();
     else if (!strcmp(argv[1], "replace")) replace();
     else if (!strcmp(argv[1], "move")) move_far();
     else if (!strcmp(argv[1], "unsynced")) move_unsynced();
     else if (!strcmp(argv[1], "stuck")) move_stuck();
+    else if (!strcmp(argv[1], "keeps")) move_keeps();
+    else if (!strcmp(argv[1], "unread")) move_unread();
+    else if (!strcmp(argv[1], "dropbox")) move_dropbox();
+    else if (!strcmp(argv[1], "hostlink")) host_link();
     else return 2;
     if (g_fail) { printf("%s: %d failed\n", argv[1], g_fail); return 1; }
     printf("part %s ok\n", argv[1]);

@@ -253,6 +253,15 @@ static bool get_prefix_real(std::string &pp_out, std::string &trim_out)
     return true;
 }
 
+/* the folder dir lies in the prefix, not behind a link to another place of the host (file_path.cpp) */
+bool tt_really_in_prefix(const char *dir)
+{
+    std::string pp, trim;
+    char rp[PATH_MAX];
+    if (!realpath(dir, rp) || !get_prefix_real(pp, trim)) return false;
+    return !strncmp(rp, pp.c_str(), pp.size()) && (!rp[pp.size()] || rp[pp.size()] == '/');
+}
+
 static std::string canonical_prefix_path_fd(int fd)
 {
     if (fd < 0 || !tt_prefix || !*tt_prefix) return {};

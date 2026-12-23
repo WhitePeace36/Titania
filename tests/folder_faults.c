@@ -1,5 +1,6 @@
 /* LD_PRELOAD for test_folders_1440.exe. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
@@ -39,4 +40,13 @@ int fsync(int fd)
     if (!strstr(path, "nosync")) return next(fd);
     errno = EIO;
     return -1;
+}
+
+/* no free descriptor for the folder of folders.sh unread */
+DIR *opendir(const char *path)
+{
+    NEXT(opendir);
+    if (!strstr(path, "/tt_reads_unread")) return next(path);
+    errno = EMFILE;
+    return NULL;
 }
