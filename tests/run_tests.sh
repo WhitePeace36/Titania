@@ -946,6 +946,13 @@ if command -v openssl >/dev/null; then
     run "Schannel (SSPI TLS client: handshake, stream messages, certificates)" "SCHANNEL OK" ../titania schannel.exe "$(cat $TLSPORT)" "$(cat $TLSCHAIN)"
     par_defer "kill $TLSPID 2>/dev/null; rm -f '$TLSPORT' '$TLSCHAIN'"
 else skip schannel "no openssl command for the test certificate"; fi
+# https that one thread reads while another writes; the server talks to libssl itself (KeyUpdate, renegotiation)
+if command -v openssl >/dev/null && python3 -I -c 'import ctypes.util,sys; sys.exit(not ctypes.util.find_library("ssl"))'; then
+    DUPPORT=$(mktemp -u); DUPCERT=$(mktemp); python3 -I tests/tls_duplex.py "$DUPPORT" "$DUPCERT" ${SRV_LIFE:-60} & DUPPID=$!
+    for i in $(seq 1 25); do [ -s "$DUPPORT" ] && break; sleep 0.2; done
+    run "test_ws_tls_duplex_1440 (Wave 1440: a webservices https channel read and written by two threads at once, KeyUpdate and renegotiation, abort/close/timeout with a blocked writer, responses in one piece)" "test_ws_tls_duplex_1440: all OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ws_tls_duplex_1440.exe $(cat "$DUPPORT") "$DUPCERT"
+    par_defer "kill $DUPPID 2>/dev/null; rm -f '$DUPPORT' '$DUPCERT'"
+else skip test_ws_tls_duplex_1440 "no openssl command or libssl for the test server"; fi
 fi
 #@ tls
 # Authenticode: a copy of hello.exe signed with a throwaway certificate, one with a changed byte

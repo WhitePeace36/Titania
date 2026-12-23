@@ -1265,25 +1265,53 @@ static bool sock_wait_io(int fd, short events, int timeoutMs) {
     return tt_poll_fd_eintr(fd, events, timeoutMs) > 0;
 }
 
-static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int timeoutMs) {
+/* The TLS connection of a channel: one thread may read while another writes, but OpenSSL allows only one call on an SSL
+ * at a time. The lock covers one SSL_* call with its SSL_get_error (the socket is non-blocking), never a wait: a peer
+ * that does not read holds up no reader, one that does not send no writer. */
+struct WsTls {
+    SSL *ssl;
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    explicit WsTls(SSL *s) : ssl(s) {}
+    ~WsTls() {
+        ERR_clear_error(); SSL_shutdown(ssl); SSL_free(ssl); ERR_clear_error();
+        pthread_mutex_destroy(&lock);
+    }
+    WsTls(const WsTls &) = delete;
+    WsTls &operator=(const WsTls &) = delete;
+};
+
+/* one SSL_read or SSL_write: its result, *err the SSL_get_error */
+template <class Call> static int ws_tls_io(WsTls *tls, int *err, Call call) {
+    tt::ScopedLock l(tls->lock);
+    int n;
+    do {
+        ERR_clear_error();
+        errno = 0;
+        n = call(tls->ssl);
+        int saved_errno = errno;
+        *err = n > 0 ? SSL_ERROR_NONE : SSL_get_error(tls->ssl, n);
+        errno = saved_errno;
+    } while (*err == SSL_ERROR_SYSCALL && n < 0 && errno == EINTR);
+    ERR_clear_error();
+    return n;
+}
+
+static bool sock_write_all(int fd, WsTls *tls, const BYTE *data, size_t len, int timeoutMs) {
     int64_t deadline = ws_deadline_ns(timeoutMs);
     size_t sent = 0;
     while (sent < len) {
         if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return false;
-        if (ssl) {
-            ERR_clear_error();
-            errno = 0;
-            int n = SSL_write(ssl, data + sent, (int)std::min<size_t>(len - sent, 65536));
-            int saved_errno = errno;
+        if (tls) {
+            int err = 0;
+            int n = ws_tls_io(tls, &err, [&](SSL *ssl) { return SSL_write(ssl, data + sent, (int)std::min<size_t>(len - sent, 65536)); });
             if (n > 0) { sent += (size_t)n; continue; }
-            int err = SSL_get_error(ssl, n);
-            ERR_clear_error();
             if (err == SSL_ERROR_WANT_READ) {
-                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return false;
+                /* in slices: the reader may take the bytes this write waits for, and nothing more arrives */
+                int left = ws_remaining_ms(deadline);
+                if (!sock_wait_io(fd, POLLIN, left < 0 ? 50 : std::min(left, 50)) && ws_remaining_ms(deadline) == 0) return false;
                 continue;
             }
             if (err == SSL_ERROR_WANT_WRITE) continue;
-            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
             return false;
         } else {
             ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
@@ -1295,32 +1323,15 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
     return true;
 }
 
-static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int timeoutMs) {
+static ssize_t sock_read_some(int fd, WsTls *tls, BYTE *buf, size_t maxLen, int timeoutMs) {
     int64_t deadline = ws_deadline_ns(timeoutMs);
-    if (ssl) {
-        while (true) {
-            if (SSL_pending(ssl) <= 0) {
-                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
-            }
-            ERR_clear_error();
-            errno = 0;
-            int n = SSL_read(ssl, buf, (int)std::min<size_t>(maxLen, 65536));
-            int saved_errno = errno;
-            if (n > 0) return n;
-            int err = SSL_get_error(ssl, n);
-            ERR_clear_error();
-            if (err == SSL_ERROR_WANT_READ) {
-                if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2;
-                continue;
-            }
-            if (err == SSL_ERROR_WANT_WRITE) {
-                if (!sock_wait_io(fd, POLLOUT, ws_remaining_ms(deadline))) return -2;
-                continue;
-            }
-            if (err == SSL_ERROR_SYSCALL && n < 0 && saved_errno == EINTR) continue;
-            if (err == SSL_ERROR_ZERO_RETURN) return 0;
-            return -1;
-        }
+    while (tls) {
+        int err = 0;
+        int n = ws_tls_io(tls, &err, [&](SSL *ssl) { return SSL_read(ssl, buf, (int)std::min<size_t>(maxLen, 65536)); });
+        if (n > 0) return n;
+        if (err == SSL_ERROR_ZERO_RETURN) return 0;
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return -1;
+        if (!sock_wait_io(fd, err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, ws_remaining_ms(deadline))) return -2; /* timeout */
     }
     if (!sock_wait_io(fd, POLLIN, ws_remaining_ms(deadline))) return -2; /* timeout */
     while (true) {
@@ -1353,10 +1364,10 @@ static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
     }
 }
 
-static bool sock_read_exact(int fd, SSL *ssl, BYTE *buf, size_t len, int timeoutMs) {
+static bool sock_read_exact(int fd, WsTls *tls, BYTE *buf, size_t len, int timeoutMs) {
     size_t got = 0;
     while (got < len) {
-        ssize_t n = sock_read_some(fd, ssl, buf + got, len - got, timeoutMs);
+        ssize_t n = sock_read_some(fd, tls, buf + got, len - got, timeoutMs);
         if (n <= 0) return false;
         got += (size_t)n;
     }
@@ -1416,11 +1427,11 @@ static void nmf_append_mbint31(std::vector<uint8_t> &out, uint32_t v) {
     out.push_back((uint8_t)v);
 }
 
-static bool nmf_read_mbint31(int fd, SSL *ssl, uint32_t *out, int timeoutMs) {
+static bool nmf_read_mbint31(int fd, WsTls *tls, uint32_t *out, int timeoutMs) {
     uint32_t val = 0;
     for (int shift = 0; shift < 35; shift += 7) {
         BYTE b = 0;
-        if (!sock_read_exact(fd, ssl, &b, 1, timeoutMs)) return false;
+        if (!sock_read_exact(fd, tls, &b, 1, timeoutMs)) return false;
         if (shift == 28 && (b & 0xF8u) != 0) return false;
         val |= (uint32_t)(b & 0x7Fu) << shift;
         if (!(b & 0x80u)) {
@@ -1485,6 +1496,8 @@ struct WS_CHANNEL {
     pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
     int activeIo = 0;
     bool aborted = false;
+    bool frameBusy[2] = { false, false };   /* a frame is being read, written (ChannelIoScope) */
+    bool closeWhenIdle = false;             /* the connection is over: closed by its last I/O */
     WS_CHANNEL_TYPE type = WS_CHANNEL_TYPE_REQUEST;
     WS_CHANNEL_BINDING binding = WS_HTTP_CHANNEL_BINDING;
     WS_CHANNEL_STATE state = WS_CHANNEL_STATE_CREATED;
@@ -1528,7 +1541,7 @@ struct WS_CHANNEL {
     int sockFd = -1;
     int connectFd = -1;                /* a connect or handshake in progress (channel_set_connect_fd) */
     SSL_CTX *sslCtx = nullptr;
-    SSL *ssl = nullptr;
+    WsTls *tls = nullptr;
     struct sockaddr_storage udpPeer{};
     socklen_t udpPeerLen = 0;
 
@@ -1536,6 +1549,7 @@ struct WS_CHANNEL {
     WS_XML_WRITER *activeWriter = nullptr;
     WS_XML_READER *activeReader = nullptr;
     std::vector<uint8_t> recvPayload;
+    std::string recvRest;                   /* HTTP: what came in one piece with the last message, the start of the next */
     bool nmfPreambleDone = false;
     std::deque<std::string> sessionDictStorage;
     std::vector<WS_XML_STRING> sessionDictEntries;
@@ -1552,7 +1566,7 @@ struct WS_CHANNEL {
     ~WS_CHANNEL() {
         if (activeWriter) WsFreeWriter(activeWriter);
         if (activeReader) WsFreeReader(activeReader);
-        if (ssl) { ERR_clear_error(); SSL_shutdown(ssl); SSL_free(ssl); ERR_clear_error(); }
+        delete tls;
         if (sslCtx) SSL_CTX_free(sslCtx);
         if (sockFd >= 0) close(sockFd);
         pthread_cond_destroy(&cond);
@@ -1619,49 +1633,85 @@ static size_t channel_max_msg_bytes(const WS_CHANNEL *ch) {
 
 /* Caller MUST hold ch->lock and ch->activeIo == 0 (or be in destructor). */
 static void channel_close_socket_locked(WS_CHANNEL *ch) {
-    if (ch->ssl) { ERR_clear_error(); SSL_shutdown(ch->ssl); SSL_free(ch->ssl); ERR_clear_error(); ch->ssl = nullptr; }
+    delete ch->tls;
+    ch->tls = nullptr;
     if (ch->sslCtx) { SSL_CTX_free(ch->sslCtx); ch->sslCtx = nullptr; }
     if (ch->sockFd >= 0) { close(ch->sockFd); ch->sockFd = -1; }
     ch->nmfPreambleDone = false;
+    ch->closeWhenIdle = false;
+    ch->recvRest.clear();
+}
+
+/* ends every I/O of the channel (ch->lock held): what waits for the peer and what waits for its turn */
+static void channel_wake_locked(WS_CHANNEL *ch) {
+    ch->aborted = true;
+    if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+    if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
+    pthread_cond_broadcast(&ch->cond);
 }
 
 static void channel_abort_native(WS_CHANNEL *ch) {
     if (!ch) return;
     pthread_mutex_lock(&ch->lock);
-    ch->aborted = true;
+    channel_wake_locked(ch);
     ch->state = WS_CHANNEL_STATE_FAULTED;
-    if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
-    if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     if (ch->activeIo == 0) channel_close_socket_locked(ch);
     pthread_mutex_unlock(&ch->lock);
 }
 
+/* An I/O on the channel's connection, which stays open until end(). Frames take turns: one thread at a time reads one,
+ * one writes one, or two threads would share out the bytes of a frame between them. */
 struct ChannelIoScope {
+    enum Dir { READ, WRITE };
     WS_CHANNEL *ch = nullptr;
     bool active = false;
     bool closeAfter = false;
-    bool begin(WS_CHANNEL *c) {
+    bool connected = false;   /* begin() found a connection */
+    int dir = -1;
+    /* no turn, any state: for a connection that is being made */
+    bool pin(WS_CHANNEL *c) {
+        tt::ScopedLock l(c->lock);
+        if (c->aborted) return false;
         ch = c;
-        pthread_mutex_lock(&ch->lock);
-        if (ch->aborted || ch->state != WS_CHANNEL_STATE_OPEN) {
-            pthread_mutex_unlock(&ch->lock);
-            return false;
-        }
         ++ch->activeIo;
-        active = true;
-        pthread_mutex_unlock(&ch->lock);
-        return true;
+        return active = true;
+    }
+    HRESULT begin(WS_CHANNEL *c, Dir d, int timeoutMs) {
+        int64_t deadline = ws_deadline_ns(timeoutMs);
+        struct timespec until = { (time_t)(deadline / 1000000000LL), (long)(deadline % 1000000000LL) };
+        HRESULT hr = S_OK;
+        ch = c;
+        {
+            tt::ScopedLock l(ch->lock);
+            ++ch->activeIo;   /* counted while it waits for its turn too: a close waits for it */
+            active = true;
+            while (!ch->aborted && ch->state == WS_CHANNEL_STATE_OPEN && ch->frameBusy[d] && hr == S_OK) {
+                if (deadline < 0) pthread_cond_wait(&ch->cond, &ch->lock);
+                else if (pthread_cond_clockwait(&ch->cond, &ch->lock, CLOCK_MONOTONIC, &until) == ETIMEDOUT) hr = WS_E_OPERATION_TIMED_OUT;
+            }
+            if (ch->aborted || ch->state != WS_CHANNEL_STATE_OPEN) hr = WS_E_OPERATION_ABORTED;
+            if (hr == S_OK) {
+                ch->frameBusy[d] = true;
+                dir = d;
+                connected = ch->sockFd >= 0;
+            }
+        }
+        if (FAILED(hr)) end();
+        return hr;
     }
     void end() {
         if (!active || !ch) return;
         active = false;
-        pthread_mutex_lock(&ch->lock);
+        tt::ScopedLock l(ch->lock);
         --ch->activeIo;
-        if (ch->activeIo == 0) {
-            if (ch->aborted || closeAfter) channel_close_socket_locked(ch);
-            pthread_cond_broadcast(&ch->cond);
+        if (dir >= 0) ch->frameBusy[dir] = false;
+        if (closeAfter) {
+            ch->closeWhenIdle = true;
+            /* half a frame went out: nothing more can follow it, and no answer will come for the reader */
+            if (dir == WRITE && ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
         }
-        pthread_mutex_unlock(&ch->lock);
+        if (ch->activeIo == 0 && (ch->aborted || ch->closeWhenIdle)) channel_close_socket_locked(ch);
+        pthread_cond_broadcast(&ch->cond);
     }
     ~ChannelIoScope() { end(); }
 };
@@ -1881,9 +1931,7 @@ HRESULT WINAPI WsCreateMessageForChannel(WS_CHANNEL *channel, const WS_MESSAGE_P
 void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     if (!ws_obj_unregister(channel, MAGIC_CHAN)) return;
     pthread_mutex_lock(&channel->lock);
-    channel->aborted = true;
-    if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
-    if (channel->connectFd >= 0) shutdown(channel->connectFd, SHUT_RDWR);
+    channel_wake_locked(channel);
     while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
     channel_close_socket_locked(channel);
     pthread_mutex_unlock(&channel->lock);
@@ -2044,11 +2092,7 @@ static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
 static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
     /* counted as an I/O: WsCloseChannel / WsFreeChannel shut the connect down and wait for it to give up */
     ChannelIoScope connecting;
-    pthread_mutex_lock(&ch->lock);
-    if (ch->aborted) { pthread_mutex_unlock(&ch->lock); return WS_E_OPERATION_ABORTED; }
-    ++ch->activeIo;
-    connecting.ch = ch; connecting.active = true;
-    pthread_mutex_unlock(&ch->lock);
+    if (!connecting.pin(ch)) return WS_E_OPERATION_ABORTED;
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : -1;
     int fd = tcp_connect_host(ch, ch->host, ch->port, timeout, ch->ipVersion);
     if (fd < 0) {
@@ -2059,9 +2103,10 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
     }
 
     SSL_CTX *ctx = nullptr;
-    SSL *ssl = nullptr;
+    WsTls *tls = nullptr;
     auto cleanup_local = [&]() {
-        if (ssl) { ERR_clear_error(); SSL_shutdown(ssl); SSL_free(ssl); ERR_clear_error(); ssl = nullptr; }
+        delete tls;
+        tls = nullptr;
         if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
         if (fd >= 0) { channel_set_connect_fd(ch, -1); close(fd); fd = -1; }
     };
@@ -2076,8 +2121,9 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
             SSL_CTX_set_default_verify_paths(ctx);
         SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, ws_tls_verify_cb);
         ERR_clear_error();
-        ssl = SSL_new(ctx);
+        SSL *ssl = SSL_new(ctx);
         if (!ssl) { ERR_clear_error(); cleanup_local(); return WS_E_SECURITY_SYSTEM_FAILURE; }
+        tls = new WsTls(ssl);
         std::string cleanHost = strip_ipv6_brackets(ch->host);
         struct in_addr a4{};
         struct in6_addr a6{};
@@ -2110,12 +2156,12 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         pre.insert(pre.end(), (const uint8_t *)ch->urlUtf8.data(), (const uint8_t *)ch->urlUtf8.data() + ch->urlUtf8.size());
         pre.push_back(0x03); pre.push_back(nmf_known_encoding(ch->envelopeVersion, ch->encoding));
         pre.push_back(0x0C); /* PreambleEnd */
-        if (!sock_write_all(fd, ssl, pre.data(), pre.size(), timeout)) {
+        if (!sock_write_all(fd, nullptr, pre.data(), pre.size(), timeout)) {
             cleanup_local();
             return WS_E_ENDPOINT_DISCONNECTED;
         }
         BYTE ack = 0;
-        if (!sock_read_exact(fd, ssl, &ack, 1, timeout) || ack != 0x0B) {
+        if (!sock_read_exact(fd, nullptr, &ack, 1, timeout) || ack != 0x0B) {
             cleanup_local();
             return WS_E_ENDPOINT_FAILURE;
         }
@@ -2131,7 +2177,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
     ch->connectFd = -1;
     ch->sockFd = fd;
     ch->sslCtx = ctx;
-    ch->ssl = ssl;
+    ch->tls = tls;
     ch->nmfPreambleDone = nmfDone;
     pthread_mutex_unlock(&ch->lock);
     return S_OK;
@@ -2200,9 +2246,7 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
         return hr;
     }
     pthread_mutex_lock(&channel->lock);
-    channel->aborted = true;
-    if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
-    if (channel->connectFd >= 0) shutdown(channel->connectFd, SHUT_RDWR);
+    channel_wake_locked(channel);
     while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
     channel_close_socket_locked(channel);
     channel->state = WS_CHANNEL_STATE_CLOSED;
@@ -2221,10 +2265,10 @@ HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONT
         return hr;
     }
     ChannelIoScope io;
-    if (io.begin(channel)) {
+    if (SUCCEEDED(io.begin(channel, ChannelIoScope::WRITE, 5000))) {
         if (channel->binding == WS_TCP_CHANNEL_BINDING && channel->sockFd >= 0) {
             BYTE endRec = 0x07; /* MC-NMF EndRecord */
-            sock_write_all(channel->sockFd, channel->ssl, &endRec, 1, 5000);
+            sock_write_all(channel->sockFd, channel->tls, &endRec, 1, 5000);
             shutdown(channel->sockFd, SHUT_WR);
         }
     }
@@ -2293,11 +2337,13 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
                                          bool *closeAfterOut, WS_ERROR *error) {
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(isResponse ? ch->recvRespTimeout : ch->recvTimeout) : -1;
     size_t maxMsg = channel_max_msg_bytes(ch);
-    std::string raw;
+    std::string raw = std::move(ch->recvRest);
+    ch->recvRest.clear();
     BYTE buf[4096];
-    size_t hdrEnd = std::string::npos;
+    size_t hdrEnd = raw.find("\r\n\r\n");
     while (hdrEnd == std::string::npos) {
-        ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+        if (!raw.empty()) *closeAfterOut = isResponse;   /* given up inside a response: the next one cannot be found */
+        ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
         if (n == -2) return WS_E_OPERATION_TIMED_OUT;
         if (n <= 0) return raw.empty() ? WS_S_END : WS_E_ENDPOINT_DISCONNECTED;
         raw.append((const char *)buf, (size_t)n);
@@ -2305,6 +2351,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         hdrEnd = raw.find("\r\n\r\n");
     }
 
+    *closeAfterOut = isResponse;
     std::string headerBlock = raw.substr(0, hdrEnd);
     std::string body = raw.substr(hdrEnd + 4);
 
@@ -2358,15 +2405,23 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
 
     if (chunked) {
         std::string decoded;
+        bool trailers = false;   /* after the last chunk: header lines up to an empty one */
+        size_t trailerBytes = 0;
         while (true) {
             size_t crlf = body.find("\r\n");
             while (crlf == std::string::npos) {
-                if (body.size() > 128) return WS_E_INVALID_FORMAT;
-                ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+                if (body.size() > (trailers ? 65536u : 128u)) return WS_E_INVALID_FORMAT;
+                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
                 crlf = body.find("\r\n");
+            }
+            if (trailers) {
+                body.erase(0, crlf + 2);
+                if (crlf == 0) break;
+                if ((trailerBytes += crlf) > 65536) return WS_E_QUOTA_EXCEEDED;
+                continue;
             }
             if (crlf == 0 || crlf > 128) return WS_E_INVALID_FORMAT;
             std::string szLine = body.substr(0, crlf);
@@ -2380,7 +2435,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             unsigned long long parsedLen = strtoull(szLine.c_str(), &ep, 16);
             if (errno != 0 || !ep || *ep != '\0') return WS_E_INVALID_FORMAT;
             body.erase(0, crlf + 2);
-            if (parsedLen == 0) break;
+            if (parsedLen == 0) { trailers = true; continue; }
             if (parsedLen > (unsigned long long)maxMsg) return WS_E_QUOTA_EXCEEDED;
             size_t chunkLen = (size_t)parsedLen;
             size_t newDecodedSz = 0;
@@ -2390,7 +2445,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             if (!tt::checked_add(chunkLen, (size_t)2, &needBytes))
                 return WS_E_QUOTA_EXCEEDED;
             while (body.size() < needBytes) {
-                ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+                ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
                 if (n == -2) return WS_E_OPERATION_TIMED_OUT;
                 if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
                 body.append((const char *)buf, (size_t)n);
@@ -2401,6 +2456,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
             body.erase(0, needBytes);
         }
         ch->recvPayload.assign((const uint8_t *)decoded.data(), (const uint8_t *)decoded.data() + decoded.size());
+        ch->recvRest = std::move(body);
     } else if (hasContentLength) {
         if (contentLength > (uint64_t)maxMsg)
             return WS_E_QUOTA_EXCEEDED;
@@ -2408,17 +2464,19 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         while (body.size() < need) {
             size_t rem = need - body.size();
             size_t toRead = std::min(rem, sizeof(buf));
-            ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, toRead, timeout);
+            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, toRead, timeout);
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) return WS_E_ENDPOINT_DISCONNECTED;
             body.append((const char *)buf, (size_t)n);
         }
         ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + need);
+        ch->recvRest = body.substr(need);
     } else {
         /* Read until EOF */
+        connClose = true;
         if (body.size() > maxMsg) return WS_E_QUOTA_EXCEEDED;
         while (true) {
-            ssize_t n = sock_read_some(ch->sockFd, ch->ssl, buf, sizeof(buf), timeout);
+            ssize_t n = sock_read_some(ch->sockFd, ch->tls, buf, sizeof(buf), timeout);
             if (n == -2) return WS_E_OPERATION_TIMED_OUT;
             if (n <= 0) break;
             size_t nextSz = 0;
@@ -2429,7 +2487,7 @@ static HRESULT channel_http_read_message(WS_CHANNEL *ch, WS_MESSAGE *msg, bool i
         ch->recvPayload.assign((const uint8_t *)body.data(), (const uint8_t *)body.data() + body.size());
     }
 
-    if (connClose && isResponse && closeAfterOut) *closeAfterOut = true;
+    *closeAfterOut = connClose && isResponse;
     if (isResponse && statusCode == 404) return WS_E_ENDPOINT_NOT_FOUND;
     if (isResponse && statusCode == 401) return WS_E_SERVER_REQUIRES_BASIC_AUTH;
     if (isResponse && statusCode == 403) return WS_E_ENDPOINT_ACCESS_DENIED;
@@ -2453,14 +2511,14 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     hr = xml_writer_get_bytes(channel->activeWriter, &payload, &payloadLen);
     if (FAILED(hr)) return hr;
 
-    ChannelIoScope io;
-    if (!io.begin(channel)) return WS_E_OPERATION_ABORTED;
-
     int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->sendTimeout) : -1;
+    ChannelIoScope io;
+    hr = io.begin(channel, ChannelIoScope::WRITE, timeout);
+    if (FAILED(hr)) return hr;
 
     if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
         if (!channel->isServerSide) {
-            if (channel->sockFd < 0) {
+            if (!io.connected) {
                 hr = channel_tcp_connect_and_preamble(channel, error);
                 if (FAILED(hr)) return hr;
             }
@@ -2481,8 +2539,8 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
             char clbuf[64];
             snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
             req += clbuf;
-            if (!sock_write_all(channel->sockFd, channel->ssl, (const BYTE *)req.data(), req.size(), timeout) ||
-                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->ssl, payload, payloadLen, timeout))) {
+            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)req.data(), req.size(), timeout) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, timeout))) {
                 io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
@@ -2499,8 +2557,8 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
             char clbuf[64];
             snprintf(clbuf, sizeof(clbuf), "Content-Length: %u\r\nConnection: keep-alive\r\n\r\n", (unsigned)payloadLen);
             resp += clbuf;
-            if (!sock_write_all(channel->sockFd, channel->ssl, (const BYTE *)resp.data(), resp.size(), timeout) ||
-                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->ssl, payload, payloadLen, timeout))) {
+            if (!sock_write_all(channel->sockFd, channel->tls, (const BYTE *)resp.data(), resp.size(), timeout) ||
+                (payloadLen > 0 && !sock_write_all(channel->sockFd, channel->tls, payload, payloadLen, timeout))) {
                 io.closeAfter = true;
                 return WS_E_ENDPOINT_DISCONNECTED;
             }
@@ -2509,7 +2567,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     }
 
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
-        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
         bool hasSessionDictHdr = (channel->encoding == WS_ENCODING_XML_BINARY_SESSION_1);
         std::vector<uint8_t> frame;
         frame.push_back(0x06); /* MC-NMF SizedEnvelopeRecord */
@@ -2517,7 +2575,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
         if (hasSessionDictHdr) frame.push_back(0x00); /* 0 new session dictionary bytes */
         if (payloadLen > 0 && payload)
             frame.insert(frame.end(), payload, payload + payloadLen);
-        if (!sock_write_all(channel->sockFd, channel->ssl, frame.data(), frame.size(), timeout)) {
+        if (!sock_write_all(channel->sockFd, channel->tls, frame.data(), frame.size(), timeout)) {
             io.closeAfter = true;
             return WS_E_ENDPOINT_DISCONNECTED;
         }
@@ -2525,9 +2583,12 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
     }
 
     if (channel->binding == WS_UDP_CHANNEL_BINDING) {
-        if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
+        struct sockaddr_storage peer;
+        socklen_t peerLen;
+        { tt::ScopedLock l(channel->lock); peer = channel->udpPeer; peerLen = channel->udpPeerLen; }
         ssize_t n = sendto(channel->sockFd, payload ? (const void *)payload : (const void *)"", payloadLen, 0,
-                           (const struct sockaddr *)&channel->udpPeer, channel->udpPeerLen);
+                           (const struct sockaddr *)&peer, peerLen);
         if (n < 0 || (ULONG)n != payloadLen) return WS_E_ENDPOINT_FAILURE;
         return S_OK;
     }
@@ -2543,42 +2604,48 @@ HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
         return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
 
     {
-        ChannelIoScope io;
-        if (!io.begin(channel)) return WS_E_OPERATION_ABORTED;
-
-        channel->recvPayload.clear();
         int timeout = channel->enableTimeouts ? ws_clamp_timeout(channel->recvTimeout) : -1;
+        ChannelIoScope io;
+        HRESULT turn = io.begin(channel, ChannelIoScope::READ, timeout);
+        if (FAILED(turn)) return turn;
+        channel->recvPayload.clear();
 
         if (channel->binding == WS_HTTP_CHANNEL_BINDING) {
-            if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+            if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             HRESULT hr = channel_http_read_message(channel, message, !channel->isServerSide, &io.closeAfter, error);
             if (hr == WS_S_END || FAILED(hr)) return hr;
         } else if (channel->binding == WS_TCP_CHANNEL_BINDING) {
-            if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+            if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             BYTE recType = 0;
-            if (!sock_read_exact(channel->sockFd, channel->ssl, &recType, 1, timeout))
-                return WS_S_END;
+            ssize_t got = sock_read_some(channel->sockFd, channel->tls, &recType, 1, timeout);
+            if (got == -2) return WS_E_OPERATION_TIMED_OUT;
+            if (got <= 0) return WS_S_END;
             if (recType == 0x07) { /* EndRecord */
                 channel->isSessionShutDown = TRUE;
                 return WS_S_END;
             }
             if (recType != 0x06) return WS_E_INVALID_FORMAT;
             uint32_t frameLen = 0;
-            if (!nmf_read_mbint31(channel->sockFd, channel->ssl, &frameLen, timeout))
+            io.closeAfter = true;   /* given up inside a frame: the next one cannot be found */
+            if (!nmf_read_mbint31(channel->sockFd, channel->tls, &frameLen, timeout))
                 return WS_E_ENDPOINT_DISCONNECTED;
             if (frameLen > channel_max_msg_bytes(channel))
                 return WS_E_QUOTA_EXCEEDED;
             channel->recvPayload.resize(frameLen);
-            if (frameLen > 0 && !sock_read_exact(channel->sockFd, channel->ssl, channel->recvPayload.data(), frameLen, timeout))
+            if (frameLen > 0 && !sock_read_exact(channel->sockFd, channel->tls, channel->recvPayload.data(), frameLen, timeout))
                 return WS_E_ENDPOINT_DISCONNECTED;
+            io.closeAfter = false;
         } else if (channel->binding == WS_UDP_CHANNEL_BINDING) {
-            if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+            if (!io.connected) return WS_E_ENDPOINT_DISCONNECTED;
             if (!sock_wait_io(channel->sockFd, POLLIN, timeout)) return WS_E_OPERATION_TIMED_OUT;
             channel->recvPayload.resize(65535);
-            channel->udpPeerLen = sizeof(channel->udpPeer);
+            struct sockaddr_storage peer{};
+            socklen_t peerLen = sizeof(peer);
             ssize_t n = recvfrom(channel->sockFd, channel->recvPayload.data(), channel->recvPayload.size(), 0,
-                                 (struct sockaddr *)&channel->udpPeer, &channel->udpPeerLen);
-            if (n <= 0) return WS_S_END;
+                                 (struct sockaddr *)&peer, &peerLen);
+            if (n < 0) return WS_S_END;
+            { tt::ScopedLock l(channel->lock); channel->udpPeer = peer; channel->udpPeerLen = peerLen; }
+            if (n == 0) return WS_S_END;
             channel->recvPayload.resize((size_t)n);
         } else {
             return WS_E_NOT_SUPPORTED;
@@ -3079,31 +3146,31 @@ static HRESULT accept_nmf_server_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
     int timeout = ch->enableTimeouts ? ws_clamp_timeout(ch->connectTimeout) : 10000;
     while (true) {
         BYTE rec = 0;
-        if (!sock_read_exact(ch->sockFd, ch->ssl, &rec, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+        if (!sock_read_exact(ch->sockFd, ch->tls, &rec, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
         if (rec == 0x00) { /* Version */
             BYTE ver[2];
-            if (!sock_read_exact(ch->sockFd, ch->ssl, ver, 2, timeout)) return WS_E_INVALID_FORMAT;
+            if (!sock_read_exact(ch->sockFd, ch->tls, ver, 2, timeout)) return WS_E_INVALID_FORMAT;
         } else if (rec == 0x01) { /* Mode */
             BYTE mode = 0;
-            if (!sock_read_exact(ch->sockFd, ch->ssl, &mode, 1, timeout)) return WS_E_INVALID_FORMAT;
+            if (!sock_read_exact(ch->sockFd, ch->tls, &mode, 1, timeout)) return WS_E_INVALID_FORMAT;
         } else if (rec == 0x02) { /* Via */
             uint32_t ulen = 0;
-            if (!nmf_read_mbint31(ch->sockFd, ch->ssl, &ulen, timeout) || ulen > 8192) return WS_E_INVALID_FORMAT;
+            if (!nmf_read_mbint31(ch->sockFd, ch->tls, &ulen, timeout) || ulen > 8192) return WS_E_INVALID_FORMAT;
             std::string via(ulen, '\0');
-            if (ulen > 0 && !sock_read_exact(ch->sockFd, ch->ssl, (BYTE *)via.data(), ulen, timeout))
+            if (ulen > 0 && !sock_read_exact(ch->sockFd, ch->tls, (BYTE *)via.data(), ulen, timeout))
                 return WS_E_INVALID_FORMAT;
             ch->urlUtf8 = via;
             ch->urlUtf16 = utf8_to_utf16(via.data(), via.size());
         } else if (rec == 0x03) { /* KnownEncoding */
             BYTE enc = 0;
-            if (!sock_read_exact(ch->sockFd, ch->ssl, &enc, 1, timeout)) return WS_E_INVALID_FORMAT;
+            if (!sock_read_exact(ch->sockFd, ch->tls, &enc, 1, timeout)) return WS_E_INVALID_FORMAT;
             if (enc == 0x00) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_1; ch->encoding = WS_ENCODING_XML_UTF8; }
             else if (enc == 0x03) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_UTF8; }
             else if (enc == 0x07) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_1; }
             else if (enc == 0x08) { ch->envelopeVersion = WS_ENVELOPE_VERSION_SOAP_1_2; ch->encoding = WS_ENCODING_XML_BINARY_SESSION_1; }
         } else if (rec == 0x0C) { /* PreambleEnd */
             BYTE ack = 0x0B; /* PreambleAck */
-            if (!sock_write_all(ch->sockFd, ch->ssl, &ack, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
+            if (!sock_write_all(ch->sockFd, ch->tls, &ack, 1, timeout)) return WS_E_ENDPOINT_DISCONNECTED;
             ch->nmfPreambleDone = true;
             return S_OK;
         } else {
@@ -3193,11 +3260,10 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
     channel->isServerSide = true;
     pthread_mutex_unlock(&channel->lock);
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
-        HRESULT hr = accept_nmf_server_preamble(channel, error);
+        ChannelIoScope preamble;   /* an abort must not close the socket under it */
+        HRESULT hr = preamble.pin(channel) ? accept_nmf_server_preamble(channel, error) : WS_E_OPERATION_ABORTED;
         if (FAILED(hr)) {
-            pthread_mutex_lock(&channel->lock);
-            channel_close_socket_locked(channel);
-            pthread_mutex_unlock(&channel->lock);
+            preamble.closeAfter = true;
             return hr;
         }
     }

@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""HTTPS server on 127.0.0.1 for tests/test_ws_tls_duplex_1440.c that reads and writes one connection at the same time.
+It drives libssl directly: Python's ssl module cannot send a TLS 1.3 KeyUpdate or start a TLS 1.2 renegotiation.
+The path of a connection's first request says what the server does with it:
+  /duplex/M/N  sends N responses (every 4th behind a KeyUpdate that asks for one, TLS 1.3) while it reads M requests, then
+               one with the number of good requests
+  /reneg/M/N   the same, with renegotiations instead (use the TLS 1.2 port)
+  /noread/N    sends N responses and reads nothing more
+  /nosend/M    reads M requests, then sends the one response with their number
+  /silent      reads and sends nothing more
+usage: tls_duplex.py PORTFILE CERTFILE SECONDS   (PORTFILE: "<TLS 1.3 port> <TLS 1.2 port>")"""
+import ctypes
+import ctypes.util
+import os
+import re
+import select
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+S = ctypes.CDLL(ctypes.util.find_library("ssl"))
+C = ctypes.CDLL(ctypes.util.find_library("crypto"))
+P, I, L = ctypes.c_void_p, ctypes.c_int, ctypes.c_long
+for lib, name, res, args in ((S, "TLS_server_method", P, []), (S, "SSL_CTX_new", P, [P]), (S, "SSL_new", P, [P]), (S, "SSL_free", None, [P]),
+                             (S, "SSL_CTX_ctrl", L, [P, I, L, P]), (S, "SSL_CTX_use_certificate_chain_file", I, [P, ctypes.c_char_p]),
+                             (S, "SSL_CTX_use_PrivateKey_file", I, [P, ctypes.c_char_p, I]), (S, "SSL_set_fd", I, [P, I]),
+                             (S, "SSL_accept", I, [P]), (S, "SSL_do_handshake", I, [P]), (S, "SSL_read", I, [P, P, I]),
+                             (S, "SSL_write", I, [P, ctypes.c_char_p, I]), (S, "SSL_get_error", I, [P, I]), (S, "SSL_key_update", I, [P, I]),
+                             (S, "SSL_renegotiate", I, [P]), (S, "SSL_renegotiate_pending", I, [P]), (C, "ERR_clear_error", None, [])):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = res, args
+WANT_READ, WANT_WRITE = 2, 3
+
+BODY = ('<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:a="http://www.w3.org/2005/08/addressing">'
+        '<s:Header><a:Action s:mustUnderstand="1">urn:titania:Rep</a:Action></s:Header><s:Body>'
+        '<Rep xmlns="urn:titania:tls">%d</Rep></s:Body></s:Envelope>%s')
+
+
+def response(value, pad):
+    body = (BODY % (value, " " * pad)).encode()
+    return b"HTTP/1.1 200 OK\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+
+
+class Conn:
+    def __init__(self, sock, ctx):
+        self.sock, self.ssl = sock, S.SSL_new(ctx)
+        sock.setblocking(False)
+        S.SSL_set_fd(self.ssl, sock.fileno())
+        self.buf, self.inp, self.good, self.requests, self.path = ctypes.create_string_buffer(65536), bytearray(), 0, 0, None
+
+    def call(self, f, *a):
+        """(result, SSL_get_error)"""
+        C.ERR_clear_error()
+        n = f(self.ssl, *a)
+        return n, 0 if n > 0 else S.SSL_get_error(self.ssl, n)
+
+    def wait(self, want, secs=0.05):
+        fd = [self.sock.fileno()]
+        select.select(fd, fd if want == WANT_WRITE else [], [], secs)
+
+    def read(self):
+        """False: nothing there; raises EOFError at the end"""
+        n, e = self.call(S.SSL_read, self.buf, 65536)
+        if n > 0:
+            self.inp += self.buf.raw[:n]
+            self.parse()
+            return True
+        if e not in (WANT_READ, WANT_WRITE):
+            raise EOFError
+        return False
+
+    def parse(self):
+        while True:
+            end = self.inp.find(b"\r\n\r\n")
+            if end < 0:
+                return
+            head = bytes(self.inp[:end])
+            m = re.match(rb"POST (\S+) HTTP/1\.1\r\n", head)
+            n = re.search(rb"\r\nContent-Length: (\d+)", head)
+            if not m or not n:
+                raise EOFError
+            if len(self.inp) < end + 4 + int(n.group(1)):
+                return
+            body = bytes(self.inp[end + 4:end + 4 + int(n.group(1))])
+            del self.inp[:end + 4 + len(body)]
+            v = re.search(rb">([a-z]+)</Req>", body)
+            text = v.group(1) if v else b""
+            self.path = self.path or m.group(1).decode()
+            if text and text == bytes([text[0]]) * len(text):
+                self.good += 1
+            self.requests += 1
+
+    def serve(self):
+        while True:
+            n, e = self.call(S.SSL_accept)
+            if n == 1:
+                break
+            if e not in (WANT_READ, WANT_WRITE):
+                return
+            self.wait(e)
+        while not self.path:
+            if not self.read():
+                self.wait(WANT_READ)
+        what, *a = self.path.strip("/").split("/")
+        a = [int(x) for x in a]
+        if what == "silent":
+            time.sleep(6)
+            return
+        reads = what != "noread"
+        m = {"duplex": a[0], "reneg": a[0], "nosend": a[0], "noread": 0}[what] if a else 0
+        n = {"duplex": a[-1], "reneg": a[-1], "nosend": 0, "noread": a[0]}[what] if a else 0
+        sent, last, out, handshake = 0, False, None, False
+        while True:
+            busy = False
+            if handshake:   # a TLS 1.2 renegotiation: no application data of ours until it is over
+                r, e = self.call(S.SSL_do_handshake)
+                if r != 1 and e not in (WANT_READ, WANT_WRITE):
+                    raise EOFError
+                handshake = r != 1 or S.SSL_renegotiate_pending(self.ssl) != 0
+            if reads or handshake:
+                busy = self.read()
+            if out is None and not handshake:
+                if sent < n:
+                    if what == "duplex" and sent % 4 == 3:
+                        S.SSL_key_update(self.ssl, 1)
+                    if what == "reneg" and sent % 50 == 49:
+                        S.SSL_renegotiate(self.ssl)
+                        handshake = True
+                    out = response(sent, 100 + sent * 997 % 9000)
+                    sent += 1
+                    if handshake:
+                        continue
+                elif not last and reads and self.requests >= m:
+                    out, last = response(self.good, 0), True
+            if out is not None and not handshake:
+                r, e = self.call(S.SSL_write, out, len(out))
+                if r > 0:
+                    out, busy = None, True
+                elif e not in (WANT_READ, WANT_WRITE):
+                    raise EOFError
+            if not busy:
+                if not reads and out is None and sent >= n:
+                    time.sleep(6)
+                    return
+                self.wait(WANT_WRITE if out is not None and not handshake else WANT_READ)
+
+    def run(self):
+        try:
+            self.serve()
+        except (EOFError, OSError):
+            pass
+        S.SSL_free(self.ssl)
+        self.sock.close()
+
+
+def listener(ctx, life):
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(16)
+    srv.settimeout(life)
+
+    def loop():
+        try:
+            while True:
+                threading.Thread(target=Conn(srv.accept()[0], ctx).run, daemon=True).start()
+        except socket.timeout:
+            pass
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return srv.getsockname()[1], t
+
+
+def main():
+    portfile, certfile, life = sys.argv[1], sys.argv[2], float(sys.argv[3])
+    d = tempfile.mkdtemp()
+    key = os.path.join(d, "key.pem")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1", "-days", "2", "-keyout", key, "-out", certfile], check=True, capture_output=True)
+    ports = []
+    for version in (0x0304, 0x0303):
+        ctx = S.SSL_CTX_new(S.TLS_server_method())
+        S.SSL_CTX_ctrl(ctx, 123, version, None)   # SSL_CTX_set_min_proto_version
+        S.SSL_CTX_ctrl(ctx, 124, version, None)   # SSL_CTX_set_max_proto_version
+        if S.SSL_CTX_use_certificate_chain_file(ctx, certfile.encode()) != 1 or S.SSL_CTX_use_PrivateKey_file(ctx, key.encode(), 1) != 1:
+            sys.exit("certificate")
+        ports.append(listener(ctx, life))
+    shutil.rmtree(d, ignore_errors=True)
+    with open(portfile + ".new", "w") as f:
+        f.write("%d %d" % (ports[0][0], ports[1][0]))
+    os.rename(portfile + ".new", portfile)
+    ports[0][1].join()
+
+
+if __name__ == "__main__":
+    main()
