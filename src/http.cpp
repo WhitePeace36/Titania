@@ -589,7 +589,7 @@ static long long cookie_date(std::string_view v)
         int n = digits && digits < 5 ? atoi(t.c_str()) : -1;
         if (t.find(':') != t.npos) { if (h < 0 && sscanf(t.c_str(), "%2d:%2d:%2d", &h, &m, &sec) < 2) return 0; }
         else if (!day && n > 0 && digits < 3) day = n;
-        else if (year < 0 && n >= 0 && digits > 1) year = digits > 2 ? n : n < 70 ? n + 2000 : n + 1900;
+        else if (year < 0 && n >= 0 && digits > 1) year = digits > 2 ? n : n < 80 ? n + 2000 : n + 1900;   /* run16/sweep163 q1440.years_*: 79 is 2079, 80 is 1980 */
         else if (!month && !digits && t.size() > 2)
             for (int k = 0; k < 12; k++) if (!strncasecmp(t.c_str(), mon[k], 3)) month = k + 1;
     }

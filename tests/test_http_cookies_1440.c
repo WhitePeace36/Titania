@@ -164,10 +164,15 @@ static void dates(void)
     static const struct { const char *date, *kept; } d[] = {   /* '-': the cookie is deleted; NULL date: long garbage */
         { "Thu, 01-Jan-1998 00:00:00 GMT", "-" }, { "Fri, 01-Jan-2038 00:00:00 GMT", "+" }, { "Fri, 01 Jan 2100 00:00:00 GMT", "+" },
         /* not recorded: other forms of dates, the last second before 1970 and 1970 itself */
-        { "Wed, 31 Dec 1969 23:59:59 GMT", "-" }, { "Thu, 01 Jan 1970 00:00:00 GMT", "-" }, { "Thu, 01-Jan-70 00:00:01 GMT", "-" },
+        { "Wed, 31 Dec 1969 23:59:59 GMT", "-" }, { "Thu, 01 Jan 1970 00:00:00 GMT", "-" }, { "Thu, 01-Jan-1970 00:00:01 GMT", "-" },
+        /* two digits, run16/sweep163 q1440.years_{blanks,hyphens}.{WinINet,WinHTTP}.year_NN (a server's): up to 79 it is 20NN, from 80
+         * on 19NN; InternetSetCookie: 69 and 70 (q1440.delete.InternetSetCookieA.*), from 71 on inferred. 1970 with four digits:
+         * q1440.delete.* */
+        { "Fri, 01 Jan 70 00:00:00 GMT", "+" }, { "Thu, 01-Jan-70 00:00:01 GMT", "+" }, { "Fri, 01 Jan 79 00:00:00 GMT", "+" }, { "Thu, 01-Jan-79 00:00:01 GMT", "+" },
+        { "Fri, 01 Jan 80 00:00:00 GMT", "-" }, { "Thu, 01-Jan-80 00:00:01 GMT", "-" },
         { "Thursday, 01-Jan-98 00:00:00 GMT", "-" }, { "Thu Jan  1 00:00:00 1998", "-" }, { "01 Jan 1998 00:00:00", "-" },
         { "Thu, 31-Dec-37 23:55:55 GMT", "+" }, { "Fri Jan  1 00:00:00 2100", "+" }, { "Sat, 31 Dec 9999 23:59:59 GMT", "+" },
-        { "", "+" }, { "never", "+" }, { "99999999999999999999", "+" }, { "Fri, 01 Foo 1998 00:00:00 GMT", "+" }, { "Thu, 01 Jan 1998 99:00:00 GMT", "+" } };
+        { "", "+" }, { "never", "+" /* as before; a server's is recorded since: WinHTTP so, WinINet deletes (run14/sweep149 q1440.expires.*.34) */ }, { "99999999999999999999", "+" }, { "Fri, 01 Foo 1998 00:00:00 GMT", "+" }, { "Thu, 01 Jan 1998 99:00:00 GMT", "+" } };
     char host[32], path[256], url[64];
     static char data[8192];
     for (int api = 0; api <= inet; api++)
