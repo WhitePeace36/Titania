@@ -73,7 +73,8 @@ static HRESULT WINAPI o_brk(Obj *o, int *a, int *b) { (void)o; act(W_BREAK); *a 
 static void *o_vt[] = { o_qi, o_add, o_rel, o_draw, o_met, o_over, o_brk };
 static Obj o_a = { o_vt, 1 }, o_b = { o_vt, 1 };
 /* a text renderer that draws nothing; it hands inline objects on */
-static HRESULT WINAPI r_qi(void *t, const GUID *g, void **p) { (void)g; *p = t; return S_OK; } static ULONG WINAPI r_ref(void *t) { (void)t; return 2; }
+/* only what the table really has: Windows asks for IDWriteTextRenderer1 and calls it when it gets one */
+static HRESULT WINAPI r_qi(void *t, const GUID *g, void **p) { static const GUID snap = { 0xeaf3a2da, 0xecf4, 0x4d24, { 0xb6, 0x44, 0xb3, 0x4f, 0x68, 0x42, 0x02, 0x4b } }, ren = { 0xef8a8135, 0x5cc6, 0x45fe, { 0x88, 0x25, 0xc5, 0xa0, 0x72, 0x4e, 0xb8, 0x19 } }; if (IsEqualGUID(g, &IID_IUnknown) || IsEqualGUID(g, &snap) || IsEqualGUID(g, &ren)) { *p = t; return S_OK; } *p = NULL; return E_NOINTERFACE; } static ULONG WINAPI r_ref(void *t) { (void)t; return 2; }
 static HRESULT WINAPI r_snap(void *t, void *c, BOOL *b) { (void)t; (void)c; *b = FALSE; return S_OK; } static HRESULT WINAPI r_tr(void *t, void *c, float *m) { (void)t; (void)c; memset(m, 0, 24); m[0] = m[3] = 1; return S_OK; } static HRESULT WINAPI r_ppd(void *t, void *c, float *f) { (void)t; (void)c; *f = 1; return S_OK; }
 static HRESULT WINAPI r_run(void *t, void *c, float x, float y, int m, const void *a, const void *b, void *e) { (void)t; (void)c; (void)x; (void)y; (void)m; (void)a; (void)b; (void)e; return S_OK; } static HRESULT WINAPI r_line(void *t, void *c, float x, float y, const void *u, void *e) { (void)t; (void)c; (void)x; (void)y; (void)u; (void)e; return S_OK; }
 static HRESULT WINAPI r_obj(void *t, void *c, float x, float y, void *o, BOOL s, BOOL rtl, void *e) { return VT(o, 3, void *, void *, float, float, BOOL, BOOL, void *)(o, c, t, x, y, s, rtl, e); }

@@ -36,8 +36,8 @@ static void *k_vt[] = { k_qi, r_ref, r_ref, k_count, k_get, k_find, k_face }; st
 static void *build_k(void) { void *f = NULL, *l = NULL; VT(d_f, 15, const WCHAR *, void *, int, int, int, float, const WCHAR *, void **)(d_f, L"Arial", &k_o, 400, 0, 5, 16, L"en-us", &f); if (f) VT(d_f, 18, const WCHAR *, UINT32, void *, float, float, void **)(d_f, TXT, 19, f, 90, 200, &l); rel(f); return l; }
 static void grp_find(int arg)
 {
-    int q, a; (void)arg; if (!dw()) { INFO("setup", "no dwrite"); return; } VT(d_f, 3, void **, BOOL)(d_f, &k_sys, FALSE); c_other = &o_b;
-    for (q = 0; q < QS; q++) for (a = 0; a < ACTS; a++) {
+    int q, a; if (!dw()) { INFO("setup", "no dwrite"); return; } VT(d_f, 3, void **, BOOL)(d_f, &k_sys, FALSE); c_other = &o_b;
+    for (q = arg; q < QS; q++) for (a = 0; a < ACTS; a++) {
         void *l; char o[200], o2[200], x[200], y[200], ran[40]; HRESULT h2; LONGLONG r; DWORD e; if (a == A_INLINE_OFF || a == A_EFFECT_OFF || a == A_EFFECT_ELSE || (q > Q_POINT && a != A_SIZE && a != A_METRICS)) continue; if (!CASE("%s.FindFamilyName.%s", qn[q], an[a])) continue;
         c_armed = 0; l = build_k(); ask(q, l, x); rel(l); l = build_k(); apply(l, a); ask(q, l, y); rel(l); l = build_k(); c_l = l; c_act = a; c_left = 1; c_hr = 0; k_calls = 0; c_armed = W_DRAW; o[0] = 0; CALL(ask(q, l, o)); r = g_ret; e = g_exc; c_armed = 0; if (c_left) strcpy(ran, "not called"); else sprintf(ran, "%08lX", c_hr); QUIET(h2 = ask(q, l, o2)); if (g_exc) h2 = (HRESULT)g_exc; g_ret = r; g_exc = e;
         ROWST("calls=%d nested=%s; result %s; asked again %08lX %s", k_calls, ran, !strcmp(x, y) ? "same either way" : !strcmp(o, x) ? "from before" : !strcmp(o, y) ? "from after" : "neither", h2, !strcmp(x, y) ? "same either way" : !strcmp(o2, x) ? "from before" : !strcmp(o2, y) ? "from after" : "neither"); rel(l);
@@ -112,5 +112,7 @@ static void grp_suspend(int arg)
         u_quit = 1; WaitForSingleObject(t, 5000); CloseHandle(t); if (me) SetThreadAffinityMask(GetCurrentThread(), me); g_exc = 0; ROWST("counter moves between two reads right after the return: %s; within the next 20000 turns of a loop: %s; within the millisecond after that: %s", often(near2, 300), often(late, 300), often(after, 300)); INFO("counts", "%s: %d, %d, %d of 300", n[k], near2, late, after);
     }
 }
+#ifndef Q_PART204
 static const Group groups204[] = { { "queue", grp_queue, 0, 0, 12000 }, { "suspend", grp_suspend, 0, 0, 8000 }, { "defproc", grp_defproc, 0, 0, 4000 }, { "jobui", grp_jobui, 0, 0, 4000 }, { "locale", grp_locale, 0, 0, 8000 }, { "lastrel", grp_lastrel, 0, 0, 10000 }, { "find", grp_find, 0, 0, 15000 }, { "sign", grp_inline, 1, 0, 40000 } };
 int main(int argc, char **argv) { (void)grp_names; (void)grp_effect; return frame_main(argc, argv, groups204, sizeof groups204 / sizeof *groups204, "q1440last"); }
+#endif
