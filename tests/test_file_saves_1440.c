@@ -479,9 +479,12 @@ static void test_full(void)
     h = open_profile(p, OPEN_EXISTING);
     CHECK(h && setsize(h, 0x54657374, 60000), "SetColorProfileElementSize");
     fill_disk();
-    BOOL ok = gle(close_profile(h));
+    SetLastError(0xDEADBEEF);
+    BOOL ok = close_profile(h);
+    DWORD ge = GetLastError();
     free_disk();
-    CHECK(!ok && g_err == ERROR_DISK_FULL, "CloseColorProfile on a full disk: %d, error %lu", ok, (unsigned long)g_err);
+    /* TRUE, the last error kept: win26100 sweep152 q1440.misc.CloseColorProfile.full_volume */
+    CHECK(ok == TRUE && ge == 0xDEADBEEF, "CloseColorProfile on a full disk: %d, error %lu", ok, (unsigned long)ge);
     CHECK(b && n && holds(p, b, n), "CloseColorProfile on a full disk: the old profile is lost");
     free(b); DeleteFileW(p);
 
