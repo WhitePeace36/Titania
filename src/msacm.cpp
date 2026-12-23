@@ -314,10 +314,10 @@ struct Mp3Dec {
     AVCodecContext *ctx = nullptr;
     AVPacket *pkt = nullptr;
     AVFrame *frm = nullptr;
-    std::vector<uint8_t> padded;
+    std::vector<uint8_t> held, padded;   /* held: input that is not a whole frame yet */
     std::vector<int16_t> pcm;
     size_t pcm_off = 0;
-    bool drained = false;
+    bool synced = false;   /* a frame begins at the start of `held` */
     ~Mp3Dec()
     {
         if (ctx) acm_av.avcodec_free_context(&ctx);
@@ -347,7 +347,8 @@ void mp3_dec_reset(Mp3Dec *m)
     if (m->ctx) acm_av.avcodec_flush_buffers(m->ctx);
     m->pcm.clear();
     m->pcm_off = 0;
-    m->drained = false;
+    m->held.clear();
+    m->synced = false;
 }
 size_t mp3_frame_bytes(const BYTE *h, size_t avail)
 {
@@ -619,41 +620,45 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
             }
             if (m->pcm_off >= m->pcm.size()) { m->pcm.clear(); m->pcm_off = 0; }
         };
+        /* Recorded on Windows 11 (run14 p3_sweep151, q1440.mp3.*): the whole input counts as used, also the part of a frame at its end,
+         * which the codec keeps; the first frame, also after a gap, is taken when the next one's header follows it; END flushes nothing. */
         flush_pcm();
-        while (used < src_len && dst_len - made >= d.align && m->pcm.empty()) {
-            size_t pos = used;
-            if (pos + 10 <= src_len && h->pbSrc[pos] == 'I' && h->pbSrc[pos + 1] == 'D' && h->pbSrc[pos + 2] == '3') {
-                size_t id3 = 10 + (((size_t)(h->pbSrc[pos + 6] & 0x7F) << 21) | ((size_t)(h->pbSrc[pos + 7] & 0x7F) << 14) |
-                                   ((size_t)(h->pbSrc[pos + 8] & 0x7F) << 7) | (size_t)(h->pbSrc[pos + 9] & 0x7F));
-                if (pos + id3 <= src_len) pos += id3;
+        for (bool full = false; !full && used < src_len; ) {
+            const DWORD n = std::min<DWORD>(src_len - used, 65536);
+            m->held.reserve(m->held.size() + n);   /* (first: the next line can fault on the program's memory) */
+            m->held.insert(m->held.end(), h->pbSrc + used, h->pbSrc + used + n);
+            used += n;
+            const BYTE *in = m->held.data();
+            const size_t len = m->held.size();
+            size_t pos = 0;
+            while (pos + 4 <= len && dst_len - made >= d.align && m->pcm.empty()) {
+                if (!m->synced && pos + 10 <= len && !memcmp(in + pos, "ID3", 3)) {
+                    size_t id3 = 10 + (((size_t)(in[pos + 6] & 0x7F) << 21) | ((size_t)(in[pos + 7] & 0x7F) << 14) | ((size_t)(in[pos + 8] & 0x7F) << 7) | (size_t)(in[pos + 9] & 0x7F));
+                    if (pos + id3 <= len) { pos += id3; continue; }
+                }
+                const size_t flen = mp3_frame_bytes(in + pos, len - pos);
+                if (!flen) { if (!m->synced) pos++; m->synced = false; continue; }
+                if (pos + flen + (m->synced ? 0 : 4) > len) break;
+                if (!m->synced && !mp3_frame_bytes(in + pos + flen, len - pos - flen)) { pos++; continue; }
+                m->synced = true;
+                m->padded.assign(in + pos, in + pos + flen);
+                m->padded.resize(flen + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+                m->pkt->data = m->padded.data();
+                m->pkt->size = (int)flen;
+                acm_av.avcodec_send_packet(m->ctx, m->pkt);
+                mp3_receive_pcm(m, d.channels);
+                pos += flen;
+                flush_pcm();
             }
-            while (pos + 4 <= src_len && mp3_frame_bytes(h->pbSrc + pos, src_len - pos) == 0) pos++;
-            if (pos + 4 > src_len) {
-                if ((flags & CONVERT_END) && used == 0) used = src_len;
-                break;
+            m->held.erase(m->held.begin(), m->held.begin() + (ptrdiff_t)pos);
+            /* the output is full: the program gets the frames that are left back (what Windows does then is not recorded) */
+            const size_t rest = m->held.size();
+            full = dst_len - made < d.align || !m->pcm.empty();
+            if (full && rest >= 4 && mp3_frame_bytes(m->held.data(), rest) <= rest) {
+                const DWORD back = (DWORD)std::min<size_t>(rest, used);
+                used -= back;
+                m->held.resize(rest - back);
             }
-            size_t flen = mp3_frame_bytes(h->pbSrc + pos, src_len - pos);
-            size_t chunk = flen;
-            if (flen > src_len - pos) {
-                if (!(flags & CONVERT_END) || used > 0) break;
-                chunk = src_len - pos;
-            }
-            m->padded.assign(h->pbSrc + pos, h->pbSrc + pos + chunk);
-            m->padded.resize(chunk + AV_INPUT_BUFFER_PADDING_SIZE, 0);
-            m->pkt->data = m->padded.data();
-            m->pkt->size = (int)chunk;
-            acm_av.avcodec_send_packet(m->ctx, m->pkt);
-            mp3_receive_pcm(m, d.channels);
-            used = (DWORD)(pos + chunk);
-            flush_pcm();
-        }
-        if ((flags & CONVERT_END) && used == src_len && dst_len - made >= d.align && m->pcm.empty() && !m->drained) {
-            m->drained = true;
-            m->pkt->data = nullptr;
-            m->pkt->size = 0;
-            acm_av.avcodec_send_packet(m->ctx, nullptr);
-            mp3_receive_pcm(m, d.channels);
-            flush_pcm();
         }
 #endif
         break;

@@ -198,6 +198,58 @@ static void at_process_end(const char *self)
     }
 }
 
+/* ---- MP3 (recorded on Windows 11, run14 p3_sweep151, q1440.mp3.*, x64 = x86): the whole input is used, the codec keeps the rest;
+ * a frame after a gap needs the header of the next one; no flag changes that (bug: whole frames only, and END gave a cut frame) */
+static BYTE mp3[20000], pcm[200000];
+static HACMSTREAM mp3_open(void)
+{
+    MPEGLAYER3WAVEFORMAT m = { { WAVE_FORMAT_MPEGLAYER3, 1, 44100, 16000, 1, 0, MPEGLAYER3_WFX_EXTRA_BYTES }, MPEGLAYER3_ID_MPEG, MPEGLAYER3_FLAG_PADDING_OFF, 417, 1, 1393 };
+    WAVEFORMATEX w = { WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0 };
+    HACMSTREAM h = NULL;
+    MMRESULT r = acmStreamOpen(&h, NULL, &m.wfx, &w, NULL, 0, 0, 0);
+    CHECK(!r, "acmStreamOpen: %u", r);
+    return h;
+}
+static void mp3_pieces(void)
+{
+    static const struct { DWORD in, out[4]; } w[] = {
+        { 100, { 0, 0, 0, 0 } }, { 417, { 0, 4608, 2304, 2304 } }, { 418, { 0, 0, 0, 0 } }, { 500, { 2304, 2304, 2304, 2304 } }, { 834, { 4608, 4608, 4608, 4608 } },
+        { 1000, { 4608, 4608, 4608, 4608 } }, { 1251, { 6912, 6912, 6912, 6912 } }, { 4170, { 23040, 23040, 23040, 23040 } }, { 9000, { 48384, 48384 } } };
+    static const DWORD flags[] = { 0, ACM_STREAMCONVERTF_START, ACM_STREAMCONVERTF_BLOCKALIGN, ACM_STREAMCONVERTF_START | ACM_STREAMCONVERTF_BLOCKALIGN, ACM_STREAMCONVERTF_END, ACM_STREAMCONVERTF_BLOCKALIGN | ACM_STREAMCONVERTF_END };
+    for (int i = 0; i + 417 < (int)sizeof mp3; i += 417) memcpy(mp3 + i, "\xFF\xFB\x90\xC4", 4);   /* silent frames, 128 kbit/s */
+    for (int f = 0; f < 6; f++) for (int i = 0; i < 9; i++) {
+        HACMSTREAM h = mp3_open();
+        if (!h) return;
+        ACMSTREAMHEADER a = { .cbStruct = sizeof a, .pbSrc = mp3, .cbSrcLength = w[i].in, .pbDst = pcm, .cbDstLength = sizeof pcm };
+        CHECK(!acmStreamPrepareHeader(h, &a, 0), "acmStreamPrepareHeader");
+        for (int k = 0; k < (w[i].in == 9000 ? 2 : 4); k++) {
+            MMRESULT r = acmStreamConvert(h, &a, k ? flags[f] & ~ACM_STREAMCONVERTF_START : flags[f]);
+            CHECK(!r && a.cbSrcLengthUsed == w[i].in && a.cbDstLengthUsed == w[i].out[k], "flags %#lx, piece %d of %lu bytes: %u, %lu used, %lu written, not %lu", flags[f], k, w[i].in, r, a.cbSrcLengthUsed, a.cbDstLengthUsed, w[i].out[k]);
+        }
+        acmStreamUnprepareHeader(h, &a, 0); acmStreamClose(h, 0);
+    }
+    /* our own: with room for less than the input gives, nothing gets lost and the call always gets on */
+    HACMSTREAM h = mp3_open();
+    DWORD at = 0, out = 0, calls = 0;
+    if (!h) return;
+    while (at < 4170 && calls++ < 100) {
+        ACMSTREAMHEADER a = { .cbStruct = sizeof a, .pbSrc = mp3 + at, .cbSrcLength = min(1000, 4170 - at), .pbDst = pcm, .cbDstLength = 1000 };
+        CHECK(!acmStreamPrepareHeader(h, &a, 0) && !acmStreamConvert(h, &a, 0) && a.cbDstLengthUsed <= 1000, "call %lu", calls);
+        at += a.cbSrcLengthUsed; out += a.cbDstLengthUsed;
+        CHECK(a.cbSrcLengthUsed || a.cbDstLengthUsed, "call %lu did nothing at %lu", calls, at);
+        acmStreamUnprepareHeader(h, &a, 0);
+    }
+    for (DWORD made = 1; made && calls++ < 200; out += made) {   /* what the codec still has */
+        static BYTE none[4];
+        ACMSTREAMHEADER a = { .cbStruct = sizeof a, .pbSrc = none, .cbSrcLength = 4, .pbDst = pcm, .cbDstLength = 1000 };
+        CHECK(!acmStreamPrepareHeader(h, &a, 0) && !acmStreamConvert(h, &a, 0), "call %lu", calls);
+        made = a.cbDstLengthUsed;
+        acmStreamUnprepareHeader(h, &a, 0);
+    }
+    CHECK(at == 4170 && out == 23040, "a small output: %lu bytes used, %lu written, not 23040", at, out);
+    acmStreamClose(h, 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2) return exit_child(atoi(argv[2]));
@@ -206,6 +258,7 @@ int main(int argc, char **argv)
     clock_idle();
     acm_driver();
     at_process_end(argv[0]);
+    mp3_pieces();
     CoUninitialize();
     if (!fails) printf("TEST_MEDIA_CLOCK_1440 OK\n");
     return fails != 0;
