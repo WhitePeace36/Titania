@@ -34,7 +34,7 @@ jobs:
           mkdir -p ../out ../bin
           git archive FETCH_HEAD bin | tar -x -C ..
           for s in $suites; do for a in x64 x86; do for n in 1; do
-            timeout -k 5 95 "../bin/$s/$a/${s}_oracle.exe" > "../out/client${n}_${s}_${a}.tsv" 2> /dev/null; echo "$s $a round $n rc=$?"
+            timeout -k 5 95 "../bin/$s/$a/${s}_oracle.exe" > "../out/client${n}_${s}_${a}.tsv" 2> /dev/null && rc=0 || rc=$?; echo "$s $a round $n rc=$rc"
           done; done; done
           for i in 1 2 3 4 5; do
             git fetch -q --depth=1 origin win-probe-results

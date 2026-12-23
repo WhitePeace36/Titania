@@ -25,6 +25,7 @@ static ID3D11Device *g_d; static ID3D11DeviceContext *g_c; static IDXGIFactory2 
 static COLORREF b_col[3] = { RGB(0, 200, 0), RGB(0, 0, 200), RGB(200, 200, 0) };        /* behind, parent, the window itself */
 static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b)
 {
+    if (m == WM_NCCREATE) SetWindowLongPtrW(w, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)b)->lpCreateParams);     /* before the first WM_ERASEBKGND */
     if (m == WM_ERASEBKGND) { LONG_PTR k = GetWindowLongPtrW(w, GWLP_USERDATA); RECT r; HBRUSH h; if (k < 0) return 1; h = CreateSolidBrush(b_col[k]); GetClientRect(w, &r); FillRect((HDC)a, &r, h); DeleteObject(h); return 1; }
     if (m == WM_PAINT) { PAINTSTRUCT p; BeginPaint(w, &p); EndPaint(w, &p); return 0; } return DefWindowProcW(w, m, a, b);
 }
@@ -32,7 +33,7 @@ static void pump(DWORD ms) { DWORD t = GetTickCount(); MSG m; do { while (PeekMe
 static HWND win(DWORD ex, DWORD st, int x, int y, int w, int h, HWND parent, int kind)
 {
     static WNDCLASSW c; HWND r; if (!c.lpszClassName) { c.lpfnWndProc = proc; c.hInstance = GetModuleHandleW(NULL); c.lpszClassName = L"q1440comp"; RegisterClassW(&c); }
-    r = CreateWindowExW(ex, L"q1440comp", L"q", st, x, y, w, h, parent, NULL, c.hInstance, NULL); SetWindowLongPtrW(r, GWLP_USERDATA, kind); return r;
+    r = CreateWindowExW(ex, L"q1440comp", L"q", st, x, y, w, h, parent, NULL, c.hInstance, (void *)(LONG_PTR)kind); return r;
 }
 static BOOL d3d(void)
 {

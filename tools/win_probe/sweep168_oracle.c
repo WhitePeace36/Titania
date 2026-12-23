@@ -427,6 +427,7 @@ static void grp_rpc2(int arg)
         first = f(0x10000); CALL(f(0x40000)); g_err = SEED; ROW("(second call, 256 KB) the state's call=%ld first call, 64 KB=%ld", r, first); NEXT_PROCESS();
     }
 }
+#ifndef Q_NO_GROUPS     /* sweep183 takes parts of this file */
 static const Group groups[] = {
 #ifndef PART2
     { "regdel", grp_regdel, 0, 0, 40000 }, { "hkcr", grp_hkcr, 0, 0, 30000 }, { "zone", grp_zone, 0, 0, 30000 }, { "refused", grp_refused, 0, 0, 30000 },
@@ -443,3 +444,4 @@ int main(int argc, char **argv)
     return frame_main(argc, argv, groups, sizeof groups / sizeof *groups, "q1440p5b");
 #endif
 }
+#endif

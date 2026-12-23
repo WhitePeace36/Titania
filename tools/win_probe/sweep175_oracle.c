@@ -12,9 +12,21 @@
  */
 #define Q_NO_MAIN
 #include "sweep152_oracle.c"
-#include <mfapi.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+/* mfapi.h of the SDK does not compile here for x86 */
+STDAPI MFStartup(ULONG version, DWORD flags);
+STDAPI MFShutdown(void);
+STDAPI MFCreateFile(MF_FILE_ACCESSMODE access, MF_FILE_OPENMODE open, MF_FILE_FLAGS flags, LPCWSTR url, IMFByteStream **stream);
+#ifndef MF_VERSION
+#define MF_VERSION 0x20070
+#endif
+#ifndef MFSTARTUP_FULL
+#define MFSTARTUP_FULL 0
+#endif
+#ifndef MFSTARTUP_LITE
+#define MFSTARTUP_LITE 1
+#endif
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfreadwrite.lib")
 #pragma comment(lib, "mfuuid.lib")
