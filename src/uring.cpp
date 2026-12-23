@@ -74,6 +74,7 @@ struct op {
     tt_thread *issuer_th = nullptr;
     bool inflight_tracked = false;
     bool cow_retried = false;
+    bool no_async = false;           /* the kernel could start no thread for it (reaper): submitted again without IOSQE_ASYNC */
     ring *r = nullptr;               /* the ring it was queued on: its cancel goes there too */
     op *next = nullptr, **link = nullptr;   /* by_obj (pending_lock) */
 };
@@ -294,7 +295,7 @@ submit_res submit_locked(ring &R, uint8_t opcode, int fd, uint64_t addr, unsigne
         s->opcode = opcode; s->fd = fd; s->addr = addr; s->len = len; s->off = off; s->user_data = user;
         if (opcode == IORING_OP_POLL_ADD) s->poll32_events = poll_events;
         /* bug: the kernel prepared it in the call below, under sq_lock */
-        if (opcode == IORING_OP_READ && len >= LONG_READ) s->flags = IOSQE_ASYNC;
+        if (opcode == IORING_OP_READ && len >= LONG_READ && !tracked->no_async) s->flags = IOSQE_ASYNC;
         R.sq_array[idx] = idx;
         __atomic_store_n(R.sq_tail, tail + 1, __ATOMIC_RELEASE);
         int r = (int)syscall(SYS_io_uring_enter, R.fd, 1, 0, 0, NULL, 0);
@@ -400,7 +401,11 @@ void *tt_uring_reaper(void *arg)
                     __atomic_store_n(&R.fin_o, x->o, __ATOMIC_RELEASE);
                     if (!x->ready) {
                         cow_retry = !x->write && c.res == -EFAULT && !x->cow_retried && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
-                        cont = (c.res > 0 && x->got + (DWORD)c.res < x->n);
+                        /* ECANCELED, but nobody cancelled it: no thread for IOSQE_ASYNC (RLIMIT_NPROC, a container's pids.max;
+                         * bug: the program got ERROR_OPERATION_ABORTED) */
+                        bool refused = !x->write && c.res == -ECANCELED && !x->no_async && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE);
+                        if (refused) { x->no_async = true; c.res = 0; }
+                        cont = refused || (c.res > 0 && x->got + (DWORD)c.res < x->n);
                         if (!cont && !cow_retry) {
                             erase_pending_locked(x);
                             if ((cancelled = __atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE))) tt_cancel_finishing(true);

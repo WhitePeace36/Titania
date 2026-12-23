@@ -1,6 +1,8 @@
 /* Reads that games stream their data with: overlapped ReadFile of files, through io_uring.
  * argv: disk FILE   FILE (52 MB) is not in the page cache: a 4 MB read returns before anything of it was fetched from the disk,
  *                   and nothing is written to the buffer after CancelIoEx + result, CloseHandle or the end of the thread
+ *       nothreads FILE DIR   the kernel may start no more threads (the runner sets the limit between DIR/ready and DIR/go): such a
+ *                   read succeeds all the same
  *       tmpfs       (working directory on tmpfs, which has no RWF_NOWAIT) an overlapped read is one read system call
  *       cancel A B  (two FIFOs, whose reads wait in io_uring; TITANIA_TEST_HOOKS=1) CancelIoEx of one file does not go through the
  *                   requests of others; it finds exactly those it should
@@ -106,6 +108,35 @@ static void test_disk(void)
     check_over(buf, &q.ov, "the end of the thread");
     CloseHandle(t); CloseHandle(q.h); CloseHandle(ov.hEvent);
     VirtualFree(buf, 0, MEM_RELEASE); VirtualFree(want, 0, MEM_RELEASE);
+}
+
+/* ---- nothreads ---- */
+static void test_nothreads(const char *dir)
+{
+    char p[MAX_PATH];
+    static BYTE small[4096];
+    BYTE *buf = (BYTE *)VirtualAlloc(NULL, 8 * MB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    OVERLAPPED ov = { 0 };
+    DWORD n = 0;
+    HANDLE h = open_file();
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    ov.Offset = 42 * MB;   /* starts io_uring and Titania's thread for it, but none of the kernel's */
+    CHECK(!ReadFile(h, small, sizeof small, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "a short read");
+    CHECK(GetOverlappedResult(h, &ov, &n, TRUE) && n == sizeof small, "a short read: %lu bytes", n);
+    snprintf(p, sizeof p, "%s\\ready", dir);
+    CloseHandle(CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, 0, NULL));
+    snprintf(p, sizeof p, "%s\\go", dir);
+    for (int i = 0; i < 1000 && GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES; i++) Sleep(10);
+    CHECK(GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES, "the runner has set no limit");
+    ov.Offset = 10 * MB;
+    CHECK(!ReadFile(h, buf, 4 * MB, NULL, &ov) && GetLastError() == ERROR_IO_PENDING, "ReadFile");
+    BOOL r = GetOverlappedResult(h, &ov, &n, TRUE);
+    CHECK(r && n == 4 * MB, "no thread for it: %d, %lu bytes", r, n);
+    HANDLE s = CreateFileA(g_file, GENERIC_READ, 7, NULL, OPEN_EXISTING, 0, NULL);
+    SetFilePointer(s, 10 * MB, NULL, FILE_BEGIN);
+    CHECK(ReadFile(s, buf + 4 * MB, 4 * MB, &n, NULL) && n == 4 * MB && !memcmp(buf, buf + 4 * MB, 4 * MB), "the data");
+    CloseHandle(s); CloseHandle(h); CloseHandle(ov.hEvent);
+    VirtualFree(buf, 0, MEM_RELEASE);
 }
 
 /* ---- tmpfs ---- */
@@ -265,6 +296,7 @@ int main(int argc, char **argv)
     const char *m = argc > 1 ? argv[1] : "";
     g_file = argc > 2 ? argv[2] : "";
     if (!strcmp(m, "disk")) test_disk();
+    else if (!strcmp(m, "nothreads") && argc > 3) test_nothreads(argv[3]);
     else if (!strcmp(m, "tmpfs")) test_tmpfs();
     else if (!strcmp(m, "cancel") && argc > 3) test_cancel(argv + 2);
     else if (!strcmp(m, "refused")) test_refused();
