@@ -175,7 +175,7 @@ static void test_lock(void)
     sh->cmd = 'q'; SetEvent(ev_go); WaitForSingleObject(h, 20000); CloseHandle(h);
     /* two instances of one process are two owners as well; JetTerm gives the file back */
     inst2 = start(L"tdf_b", &ses2);
-    IS(op(ses, 'a'), 0); IS(op(ses2, 'a'), -1216 /* JET_errDatabaseSharingViolation */); IS(op(ses2, 'o'), -1216);
+    IS(op(ses, 'a'), 0); IS(op(ses2, 'a'), -1215 /* JET_errDatabaseSharingViolation */); IS(op(ses2, 'o'), -1215);
     /* one instance, another spelling: the same database */
     lstrcpyW(up, db); CharUpperW(up); for (p = up; *p; p++) if (*p == '\\') *p = '/';
     IS(JetAttachDatabaseW(ses, up, 0), 1007 /* JET_wrnDatabaseAttached */); d = 0; IS(JetOpenDatabaseW(ses, up, NULL, &d, 0), 0);
