@@ -409,7 +409,8 @@ static int test_tty(void)
 
 /* ---- times ---- */
 static double now(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double)t.QuadPart * 1e9 / (double)f.QuadPart; }
-#define BENCH(name, count, stmt) do { double t0 = now(); for (int i_ = 0; i_ < (count); i_++) { stmt; } printf("%-34s %8.0f ns\n", name, (now() - t0) / (count)); } while (0)
+static const char *only;   /* bench NAME: that line alone, for perf stat -e instructions:u */
+#define BENCH(name, count, stmt) do { if (only && strcmp(only, name)) break; double t0 = now(); for (int i_ = 0; i_ < (count); i_++) { stmt; } printf("%-34s %8.0f ns\n", name, (now() - t0) / (count)); } while (0)
 static int bench(void)
 {
     HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL), pr, pw, ev = CreateEventW(NULL, TRUE, TRUE, NULL);
@@ -446,7 +447,7 @@ int main(int argc, char **argv)
     in = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(in != INVALID_HANDLE_VALUE);
     if (in == INVALID_HANDLE_VALUE) return 1;
-    if (argc > 1 && !strcmp(argv[1], "bench")) return bench();
+    if (argc > 1 && !strcmp(argv[1], "bench")) { only = argc > 2 ? argv[2] : NULL; return bench(); }
     test_pointers();
     test_ansi_records();
     test_conio();
