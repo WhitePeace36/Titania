@@ -2643,27 +2643,20 @@ static std::vector<ustr> reg_read_multi_sz(HKEY_ root, const ustr &key, const us
     std::vector<ustr> out;
     HKEY_ h = nullptr;
     typedef LONG (WINAPI *open_t)(HKEY_, const WCHAR *, DWORD, DWORD, HKEY_ *);
-    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
     typedef LONG (WINAPI *close_t)(HKEY_);
-    LONG o = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
-    if (err) *err = tt_reg_gone(o) ? 0 : o;
-    if (o) return out;
-    DWORD type = 0, size = 0;
-    LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
-    if (!e && type == 7 /* REG_MULTI_SZ */ && size >= 2 && size <= 64u * 1024u * 1024u) {
-        std::vector<uint8_t> d;
-        if (!tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); })) {
-            const char16_t *w = (const char16_t *)d.data();
-            size_t len = size / 2, i = 0;
-            while (i < len && w[i]) {
-                size_t j = i;
-                while (j < len && w[j]) j++;
-                out.emplace_back(w + i, j - i);
-                i = j + 1;
-            }
-        }
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    DWORD type = 0;
+    std::vector<uint8_t> d;
+    if (!e) { e = tt_reg_nt_query_value(h, name.c_str(), &type, &d, nullptr); api<close_t>("advapi32", "RegCloseKey")(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
+    if (e || type != 7 /* REG_MULTI_SZ */) return out;
+    ustr w(d.size() / 2, 0);
+    memcpy(w.data(), d.data(), w.size() * 2);
+    for (size_t i = 0; i < w.size() && w[i];) {
+        size_t j = std::min(w.find(u'\0', i), w.size());
+        out.push_back(w.substr(i, j - i));
+        i = j + 1;
     }
-    api<close_t>("advapi32", "RegCloseKey")(h);
     return out;
 }
 

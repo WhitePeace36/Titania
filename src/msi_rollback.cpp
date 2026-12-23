@@ -24,7 +24,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern LONG tt_reg_nt_query_value(HANDLE h, const std::u16string &name, DWORD *type, std::vector<BYTE> *data, std::u16string *stored_name);   /* registry.cpp */
 
 namespace msi {
 

@@ -64,18 +64,15 @@ bool reg_get_str(HKEY_ root, const ustr &key, const ustr &name, ustr &v, DWORD v
     SysWrite sys_;
     v.clear();
     HKEY_ h = nullptr;
-    LONG o = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
-    if (err) *err = tt_reg_gone(o) ? 0 : o;
-    if (o) return false;
-    typedef LONG (WINAPI *q_t)(HKEY_, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
-    DWORD type = 0, size = 0;
-    LONG e = api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, nullptr, &size);
+    LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), 0, 0x20019 | view, &h);
+    DWORD type = 0;
     std::vector<uint8_t> d;
-    if (!e) e = tt_sized_read(size, ERROR_MORE_DATA, [&](DWORD &n) { d.assign((size_t)n + 2, 0); return api<q_t>("advapi32", "RegQueryValueExW")(h, name.empty() ? nullptr : wc(name), nullptr, &type, d.data(), &n); });
-    close_key(h);
+    if (!e) { e = tt_reg_nt_query_value(h, name.c_str(), &type, &d, nullptr); close_key(h); }
+    if (err) *err = tt_reg_gone(e) ? 0 : e;
     if (e) return false;
-    if (type == 4 && size >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = itos(x); return true; }
-    v.assign((const char16_t *)d.data(), size / 2);
+    if (type == 4 && d.size() >= 4) { DWORD x; memcpy(&x, d.data(), 4); v = itos(x); return true; }
+    v.resize(d.size() / 2);
+    memcpy(v.data(), d.data(), v.size() * 2);
     while (!v.empty() && !v.back()) v.pop_back();
     return true;
 }
