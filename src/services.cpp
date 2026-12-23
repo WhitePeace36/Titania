@@ -2388,7 +2388,7 @@ static bool hosts_ended(unsigned look)
 {
     const uint64_t end = now_ms() + (test_hook("test-short-limit") ? 1000 : 10000);
     for (int gone = 0;;) {
-        bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends) */
+        bool runs = tt_sched_process_there && tt_sched_process_there();   /* (not its socket: closed before it ends; one of another container on the prefix counts too: up to 10 s longer) */
         for (int g = 0; g < shared_hosts().n; g++) runs = runs || host_listed(g);
         gone = runs && now_ms() < end ? 0 : gone + 1;
         if (tt_services_session_alive()) return false;

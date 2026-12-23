@@ -19,6 +19,36 @@ fails=0
 fail() { echo "FAIL: $1"; fails=$((fails+1)); }
 hosts_end() { for l in "$P/services/services.lock" "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its host does not end"; done; }
 
+# stops the host $K while each of its threads sleeps (poll, nanosleep, futex, ppoll, accept4), at the same place before and
+# after the stop, and it holds neither lock of the registry: every other host would wait for it (it waits for these locks with
+# nanosleep too: that alone says nothing)
+stop_host() {
+    for i in $(seq 500); do
+        kill -0 "$K" || return 1
+        x=$(cat "/proc/$K/task"/*/syscall 2>/dev/null)   # (refused for a moment while it starts)
+        if ! echo "$x" | grep -Evq '^(7|35|202|230|271|288) '; then
+            kill -STOP "$K"
+            while grep -L '^State:.[Tt]' "/proc/$K/task"/*/status | grep -q .; do sleep 0.01; done
+            [ "$(echo "$x" | awk '{print $(NF-1), $NF}')" = "$(cat "/proc/$K/task"/*/syscall | awk '{print $(NF-1), $NF}')" ] &&
+                ! grep -Eq " WRITE $K [^ ]*:($(stat -c %i "$P/system.reg.lock")|$(stat -c %i "$P/user.reg.lock")) " /proc/locks && return 0
+            kill -CONT "$K"
+        fi
+        sleep 0.02
+    done
+    return 1
+}
+
+# the program that keeps the session open and asks the Schedule service for something at every line it is sent
+client() {
+    timeout -k 2 10 "$T" $E resolve <"$P/in" >"$P/out" 2>"$P/v.txt" & C=$!
+    exec 3>"$P/in" 4<"$P/out"
+    answer ready "no program"
+}
+answer() { x=; read -r x <&4; case $x in "$1"*) ;; *) fail "$2: ${x:-no answer}"; cat "$P/v.txt"; return 1; esac; }
+endpoints() { (echo >&3); answer "80 endpoints, status 0" "$1"; }   # (a subshell: SIGPIPE when the program is gone)
+starts() { (echo s >&3); answer "20 starts, error 1056" "$1"; }
+client_ends() { exec 3>&- 4<&-; wait $C || fail "the client: exit code $?"; }
+
 done_() {
     hosts_end   # (they would write into the removed prefix)
     [ $fails = 0 ] && echo "SMALL BATCH2 SH OK"
@@ -42,20 +72,20 @@ for l in "$P"/services/svchost-*.lock; do flock -w 20 "$l" true || fail "$l: its
 flock -n "$P/services/services.lock" true && fail "svchost.exe ends with services.exe or after it"
 hosts_end
 
-# one svchost.exe is held up: its parent stays
-"$T" $E short || fail "short program: exit code $?"
+# from here on a second of the looks for the session's end is a tenth of one (tasksched/test-fast, TITANIA_TEST_HOOKS)
+: >"$S/test-fast"; mkfifo "$P/in" "$P/out"
+# one svchost.exe is held up: its parent stays (the client: the hosts of a short program would be gone before the look)
+client
 set -- "$P"/services/svchost-*.pid; H=${1%.pid}.lock
 read -r K x <"$1"
-# (in its loop: while it starts it can hold the registry's lock, and every other host waits for it)
-for i in $(seq 100); do cat "/proc/$K/task"/*/wchan 2>/dev/null | grep -q nanosleep && break; sleep 0.1; done
-kill -STOP "$K" || fail "no svchost.exe to stop"
+stop_host || fail "no svchost.exe to stop"
+client_ends
 for l in "$P"/services/svchost-*.lock; do [ "$l" = "$H" ] || flock -w 20 "$l" true || fail "$l: its host does not end"; done
-sleep 3.5
+LC_ALL=C flock -w 0.5 "$P/services/services.lock" true && fail "services.exe ends before a svchost.exe that still runs"
 flock -n "$H" true && fail "the stopped svchost.exe has ended"
-flock -n "$P/services/services.lock" true && fail "services.exe ends before a svchost.exe that still runs"
 kill -CONT "$K"
-flock -w 20 "$H" true || fail "$H: its host does not end"
-flock -n "$P/services/services.lock" true && fail "services.exe ends with a svchost.exe that was held up"
+flock -w 20 "$P/services/services.lock" true || fail "services.exe does not end after a svchost.exe that was held up"
+flock -n "$H" true || fail "services.exe ends before a svchost.exe that was held up"
 hosts_end
 
 TITANIA_NO_AUTOSTART_SERVICES=1 "$T" $E install || fail "CreateService: exit code $?"
@@ -84,10 +114,11 @@ rm -f "$D"
 echo "1 1" >"$P/svc.tmp"; mv -f "$P/svc.tmp" "$P/services/services.pid"   # as an older version writes it: a new file, no fixed width
 kept() { find "$P/services" -name 'svchost*.lock' -o -printf '%p %y %T@ %l\n' | sort; }
 kept >"$P/k1.txt"   # (tt_proc_start: the start time + 2)
-"$T" $E short || fail "short program: exit code $?"
+client
 for f in "$P/services/services.pid" "$P"/services/svchost-*.pid; do
     read -r h x <"$f"; [ "$(sed 's/.*) //' "/proc/$h/stat" | cut -d' ' -f20)" = "$((x - 2))" ] || fail "$f does not name its host: $h $x"
 done
+client_ends
 hosts_end
 [ -e "$D" ] && fail "the boot's services started a second time"
 kept >"$P/k2.txt"
@@ -95,35 +126,42 @@ kept >"$P/k2.txt"
 diff "$P/k1.txt" "$P/k2.txt" || fail "new hosts change the prefix (their .pid files are written in place, their times stay)"
 
 rm -f "$M"
-TITANIA_SERVICE=Sb2 "$T" $E query >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }
+TITANIA_SERVICE=Sb2 "$T" $E query 500 >"$P/q.txt" 2>&1 || { fail "a service's status query: exit code $?"; cat "$P/q.txt"; }
 hosts_end
 [ -e "$M" ] || [ -e "$D" ] && fail "auto-start for a service's status query alone"
 
-# at the session's end a service that asks for another one's status (it starts an ended svchost.exe again) and a task of 2.5 s
+# at the session's end a service that asks for another one's status (it starts an ended svchost.exe again) and a task of 1 s,
+# whose Schedule service stays until tasksched/test-late-end is removed: services.exe ends the service first, then waits for
+# its hosts (bug: the other way round it waited for hosts that the service started again; its limit of 10 s hides that)
+: >"$S/test-late-end"
 "$T" $E poll >"$P/p.txt" 2>&1 || { fail "a service that polls and a task: exit code $?"; cat "$P/p.txt"; }
 flock -n "$S/engine.lock" true && fail "the Schedule service does not run"
+read -r x x x x x x x K x <"$P/services/sb2poll.state"
+grep -q . "/proc/$K/environ" || fail "the service that polls does not run"
+for i in $(seq 250); do grep -q . "/proc/$K/environ" 2>/dev/null || break; sleep 0.02; done
+[ "$i" -lt 250 ] || fail "services.exe waits for its hosts before it ends a service that starts them again"
+LC_ALL=C flock -w 0.5 "$P/services/services.lock" true && fail "services.exe ends before the Schedule service, which has a task"
+flock -n "$S/engine.lock" true && fail "the Schedule service has ended: nothing to wait for"
+rm "$S/test-late-end"
 flock -w 10 "$S/engine.lock" true || fail "the Schedule service does not end"
-flock -n "$P/services/services.lock" true && fail "services.exe ends before the Schedule service, which has a task"
 flock -w 10 "$P/services/services.lock" true || fail "services.exe stays: a service starts the svchost.exe it waits for again"
 
-# from here on a second of the looks for the session's end is a tenth of one (tasksched/test-fast, TITANIA_TEST_HOOKS). One
-# program per session starts the Schedule service and looks for its RPC endpoints, 80 at every line it is sent
-: >"$S/test-fast"; mkfifo "$P/in" "$P/out"
-client() {
-    timeout -k 2 10 "$T" $E resolve <"$P/in" >"$P/out" 2>"$P/v.txt" & C=$!
-    exec 3>"$P/in" 4<"$P/out"
-    answer ready "no program"
-}
-answer() { x=; read -r x <&4; case $x in "$1"*) ;; *) fail "$2: ${x:-no answer}"; cat "$P/v.txt"; return 1; esac; }
-endpoints() { (echo >&3); answer "80 endpoints, status 0" "$1"; }   # (a subshell: SIGPIPE when the program is gone)
-client_ends() { exec 3>&- 4<&-; wait $C || fail "the program that looks for endpoints: exit code $?"; }
-
-# the lock that says whether the Schedule service's process is there is looked at right when that process starts
+# the lock that says whether the Schedule service's process is there is looked at right when that process starts: held until
+# the process has it open
+rm "$S/armed" || fail "no task to watch"   # (with it the program's own start starts the service)
 client
 flock -n "$S/engine.lock" true || fail "the Schedule service runs before anything asks for it"
-flock -s "$S/engine.lock" sleep 0.5 3>&- 4<&- & H=$!
-endpoints "the Schedule service does not start while something looks whether it runs" ||
-    { wait $H; endpoints "the Schedule service does not start"; }
+exec 5<"$S/engine.lock"; flock -s 5; (echo >&3)
+for i in $(seq 100); do
+    for K in $(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null); do
+        find "${K%environ}fd" -lname "$S/engine.lock" 2>/dev/null | grep -q . && break 2
+    done
+    sleep 0.01
+done
+[ "$i" -lt 100 ] || fail "no Schedule host asks for the lock"
+exec 5<&-
+answer "80 endpoints, status 0" "the Schedule service does not start while something looks whether it runs" ||
+    endpoints "the Schedule service does not start"
 # the Schedule service takes a while to end after its socket is gone (until tasksched/test-late-end is removed)
 : >"$S/test-late-end"
 A=$(grep -o "/[^ ]*/sched-$(stat -c %D "$P")-$(printf %x "$(stat -c %i "$P")")\$" /proc/net/unix | head -1)
@@ -142,8 +180,9 @@ flock -w 10 "$P/services/services.lock" true || fail "services.exe stays after t
 client
 endpoints "the Schedule service does not start"
 K=$(grep -lzx TITANIA_SERVICE=Schedule /proc/[0-9]*/environ 2>/dev/null | xargs -r grep -lzxF "TITANIA_PREFIX=$P" 2>/dev/null | tr -dc '0-9\n')
-kill -STOP "$K" || fail "no Schedule host to stop: $K"
+stop_host || fail "no Schedule host to stop: $K"
 endpoints "the RPC endpoint of a service that hangs"
+starts "StartService of a service that hangs"
 t=$(date +%s%N)
 client_ends
 flock -w 20 "$P/services/services.lock" true || fail "services.exe stays: it waits for the answer of a Schedule host that hangs"

@@ -891,7 +891,7 @@ static void WINAPI poll_main(DWORD argc, WCHAR **argv)
     poll_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
     SERVICE_STATUS_HANDLE h = RegisterServiceCtrlHandlerW(L"Sb2Poll", poll_control);
     SetServiceStatus(h, &st);
-    while (WaitForSingleObject(poll_stop, 200)) other_status();
+    while (WaitForSingleObject(poll_stop, 20)) other_status();   /* (as often as services.exe looks: tasksched/test-fast) */
     st.dwCurrentState = SERVICE_STOPPED;
     SetServiceStatus(h, &st);
 }
@@ -912,14 +912,15 @@ static int poll_and_task(void)
     swprintf(cmd, 2 * MAX_PATH, L"\"%ls\" polls", self);
     h = CreateServiceW(scm, L"Sb2Poll", NULL, SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL, cmd, NULL, NULL, NULL, NULL, NULL);
     CHECK(h && StartServiceW(h, 0, NULL), "the service: %lu", GetLastError());
-    swprintf(cmd, 3 * MAX_PATH, L"schtasks.exe /create /f /tn Sb2 /sc once /st 00:00 /ru SYSTEM /tr \"\\\"%ls\\\" query\"", self);
+    swprintf(cmd, 3 * MAX_PATH, L"schtasks.exe /create /f /tn Sb2 /sc once /st 00:00 /ru SYSTEM /tr \"\\\"%ls\\\" query 1000\"", self);
     CHECK(!run_line(cmd), "schtasks /create");
     wcscpy(cmd, L"schtasks.exe /run /tn Sb2");
     CHECK(!run_line(cmd), "schtasks /run");
     return fails != 0;
 }
-/* at every line of its input finds the Schedule service's RPC endpoint (and starts the service) more often than the socket
- * of a svchost.exe that hangs takes connections */
+/* keeps the session open until its input ends; at every line of it finds the Schedule service's RPC endpoint, which starts
+ * the service (80 times), or at "s" starts the service that runs (20 times): more often than the sockets of a svchost.exe
+ * that hangs take connections (64 and 16) */
 static int resolve(void)
 {
     static const RPC_CLIENT_INTERFACE atsvc = {
@@ -929,6 +930,13 @@ static int resolve(void)
     for (char line[8]; fgets(line, sizeof line, stdin);) {
         RPC_STATUS st = 0;
         int n = 0;
+        if (line[0] == 's') {
+            SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT), h = OpenServiceW(scm, L"Schedule", SERVICE_START);
+            while (n < 20 && !StartServiceW(h, 0, NULL) && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) n++;
+            printf("%d starts, error %lu\n", n, GetLastError()); fflush(stdout);
+            CloseServiceHandle(h); CloseServiceHandle(scm);
+            continue;
+        }
         while (n < 80 && !st) {
             RPC_BINDING_HANDLE h = NULL;
             st = RpcBindingFromStringBindingW((RPC_WSTR)L"ncalrpc:", &h);
@@ -950,7 +958,7 @@ int main(int argc, char **argv)
     if (only && !strcmp(only, "query")) {   /* as a service that asks for another one's status and stays a while */
         DWORD pid = other_status();
         printf("query pid %lu\n", pid); fflush(stdout);
-        Sleep(2500);
+        Sleep(argc > 2 ? strtoul(argv[2], NULL, 10) : 0);
         return !pid;
     }
     if (only && !strcmp(only, "polls")) {
