@@ -28,18 +28,16 @@ for i in 1 2 3 4; do
     ' sh "$D" "$i" >"$Q/$(printf '%05d' $i)"
 done
 
-# as long as ten times such jobs one at a time, right before and after: about 1100 ms (bug: 2000 ms at any load were too few at a load of 28)
-now() { python3 -I -c 'import time; print(int(time.monotonic()*1000))'; }
-one_by_one() { t=$(now); for i in 1 2 3 4; do bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent python3 -I -c 'import subprocess; subprocess.run(["sh", "-c", "stat -c %a /tmp; readlink /proc/self/ns/pid"], stdout=subprocess.DEVNULL)'; done; echo $(($(now) - t)); }
-ref=$(one_by_one)
-t0=$(now)
+# Beside it one such job after the other: the runner has to end before the 16th of them does (it takes 2 to 6; one that waits 1 s: 32).
+# No time: a limit in ms was red under load without a fault, one that grows with the load hid a fault
+job() { bwrap --dev-bind / / --unshare-pid --proc /proc --die-with-parent python3 -I -c 'import subprocess; subprocess.run(["sh", "-c", "stat -c %a /tmp; readlink /proc/self/ns/pid"], stdout=subprocess.DEVNULL)'; }
+job; : >"$D/beside"; while job; do echo >>"$D/beside"; done & beside=$!
 out=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q" --cwd "$D" --work "$W" --nlog 0 --logs "$L" --counts "$C")
-rc=$?
-dt=$(($(now) - t0)); ref=$(((ref + $(one_by_one)) * 5))
+rc=$?; n=$(wc -l <"$D/beside"); kill $beside; wait $beside 2>/dev/null
 
 ck "par_run --jobs 4 exited 0" '[ "$rc" = 0 ]'
 ck "par_run --jobs 4 ran the 4 at the same time (each waits for the other three)" '[ "$(cat "$C")" = "4 0 4" ]' || printf '%s\n' "$out"
-ck "par_run --jobs 4 took ${dt} ms, under ${ref} (ten times the same one at a time)" '[ "$dt" -lt "$ref" ]'
+ck "par_run --jobs 4 ended before the 16th job beside it (after $n)" '[ "$n" -gt 0 ] && [ "$n" -lt 16 ]'
 ck "all 4 tests got distinct TITANIA_PREFIX" '[ "$(cut -d"|" -f1 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct TMPDIR" '[ "$(cut -d"|" -f2 "$D"/env-* | sort -u | wc -l)" = 4 ]'
 ck "all 4 tests got distinct XDG_RUNTIME_DIR" '[ "$(cut -d"|" -f3 "$D"/env-* | sort -u | wc -l)" = 4 ]'
@@ -63,7 +61,7 @@ printf '%s\0' "" "bre brackets" 'MessageBox \[CapA\]: ansi' sh -c 'echo "Message
 printf '%s\0' "" "expected failure" "NEVER MATCHED" sh -c 'echo "diagnostic line"; exit 42' >"$Q2/00007"
 # Timeout kills grandchild in process group
 printf '%s\0' "" "timeout kills group" "NEVER" sh -c 'sleep "$2" & echo started > "$1/gc"; wait' sh "$D" "30.00$$" >"$Q2/00008"
-sleeps() { grep -laz "^30[.]00$$" /proc/[0-9]*/cmdline 2>/dev/null; }   # (its pid is one of another PID namespace; no other sleep has this time)
+sleeps() { grep -lazx "30[.]00$$" /proc/[0-9]*/cmdline 2>/dev/null; }   # (its pid is one of another PID namespace; no other sleep has this time)
 
 out2=$(python3 -I tests/par_run.py --jobs 4 --queue "$Q2" --cwd "$D" --work "$W2" --nlog 4 --logs "$L2" --counts "$C2" --timeout 1)
 rc2=$?
@@ -74,7 +72,7 @@ ck "failure output includes rc=42 and log path" 'printf "%s\n" "$out2" | grep -q
 ck "timeout reported rc=124" 'printf "%s\n" "$out2" | grep -q "FAIL  timeout kills group (rc=124)"'
 sleep 0.1
 ck "timed-out grandchild killed with process group" '[ -s "$D/gc" ] && [ -z "$(sleeps)" ]' || sleeps
-sleep "30.00$$" & p=$!; sleep 0.1
+sleep "30.00$$" & p=$!; for i in $(seq 100); do [ -z "$(sleeps)" ] || break; sleep 0.02; done
 ck "a grandchild that is left would be seen" '[ -n "$(sleeps)" ]'; kill $p; wait $p 2>/dev/null
 
 # 3b. A runner error (the template prefix holds a FIFO: copytree fails) and a job without a command are FAILs,
@@ -271,21 +269,26 @@ bare=$(for f in $asks; do sed -n '/^#/!q; p' $f | grep -HnE --label=$f "(^# +|: 
 ck "no script's head names a call without the sandbox" '[ -z "$bare" ]' || printf '%s\n' "$bare" | cut -c1-150
 ck "no document starts a test program or real programs without a sandbox" '! grep -rnE "(^|&& |\`)build(32)?/titania build" README.md docs && ! grep -rn "TITANIA_TEST_NO_SANDBOX=1 [a-z]" README.md docs'
 # gen/corpus.sh makes its own sandbox: only the prefix copy and the logs are writable
-mkdir -p "$D/cx/pfx/drive_c/Program Files/Python314" "$D/cx/bin" "$D/cx/home/.local/share/titania/default/drive_c" "$D/cx/share"
+mkdir -p "$D/cx/pfx/drive_c/Program Files/Python314" "$D/cx/bin" "$D/cx/home/.local/share/titania/default/drive_c" "$D/cx/home/drive_c" "$D/cx/user/.local/share/titania/default/drive_c" "$D/cx/user/drive_c" "$D/cx/share/titania/default/drive_c" "$D/cx/bound" "$D/cx/drive_c" "$D/cx/other"
+ln -s /mnt/user/.local/share/titania/default "$D/cx/link"
+sed "s|^\($(id -un):.*:\)[^:]*\(:[^:]*\)\$|\1/mnt/user\2|" /etc/passwd >"$D/passwd"
 printf '%s\n' '#!/bin/sh' 'touch here "$TITANIA_PREFIX/there" && echo "prefix writable"' \
     'awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; find /run -type s' >"$D/cx/bin/rt"
 printf '%s\n' '#!/bin/sh' 'exec python3 -I -c "import os, socket, time; socket.socket(socket.AF_UNIX).bind(os.environ[\"XDG_RUNTIME_DIR\"] + \"/tt-corpus\"); time.sleep(20)"' >"$D/cx/bin/weston"
 chmod +x "$D/cx/bin/rt" "$D/cx/bin/weston"
 # (the outer sandbox has $D on /mnt: /tmp is private in both)
-corpus() {   # corpus PREFIX RUN-NAME
-    timeout -k 2 20 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D/cx" /mnt --unshare-net --unshare-pid --die-with-parent --setenv PATH "/mnt/bin:$PATH" \
-        --setenv HOME /mnt/home --setenv TITANIA /mnt/bin/rt --setenv CORPUS /mnt --setenv ONLY python --setenv XDG_DATA_HOME /mnt/share --setenv TITANIA_PREFIX "$1" sh gen/corpus.sh "$2" 2>&1
+corpus() {   # corpus PREFIX RUN-NAME [HOME]
+    timeout -k 2 20 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D/rt-bus" /run/dbus --bind "$D/cx" /mnt \
+        --bind "$D/cx/user/.local/share/titania/default" /mnt/bound --ro-bind "$D/passwd" "$(realpath /etc/passwd)" --unshare-net --unshare-pid --die-with-parent --setenv PATH "/mnt/bin:$PATH" \
+        ${3---setenv HOME /mnt/home} --setenv TITANIA /mnt/bin/rt --setenv CORPUS /mnt --setenv ONLY python --setenv XDG_DATA_HOME /mnt/share --setenv TITANIA_PREFIX "$1" sh gen/corpus.sh "$2" 2>&1
 }
 out=$(corpus /mnt/pfx a); rc=$?
 ck "corpus.sh runs its programs with only the prefix and the logs writable, without network" '[ $rc = 0 ] && [ "$(grep -v "^$" "$D/cx/logs/a/python.log" | sort | tr "\n" "|")" = "exit=0|lo|prefix writable|rw /mnt/logs/a|rw /mnt/pfx|" ]' ||
     { printf '%s\n' "$out"; cat "$D/cx/logs/a/python.log"; }
-for a in "/mnt/home/.local/share/titania/default b" "/mnt/no b" "/mnt/pfx ../x" "/mnt/pfx --help"; do
-    out=$(corpus $a); rc=$?; ck "corpus.sh with '$a': refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
+u=/mnt/user/.local/share/titania
+for a in "/mnt/home/.local/share/titania/default b" "/mnt/no b" "/mnt/pfx ../x" "/mnt/pfx --help" "/mnt/bound b" "/mnt/link b" "/mnt/user b" "/mnt b" "/mnt/home b" "$u/../titania/default/ b" \
+         "$u/default b|--unsetenv HOME" "$u/default b|--setenv HOME /mnt/other" "/mnt/bound b|--unsetenv HOME" "/mnt/user b|--setenv HOME /mnt/other" "$u/default b|--setenv HOME relative"; do
+    h=${a#*|}; [ "$h" != "$a" ] || h="--setenv HOME /mnt/home"; out=$(corpus ${a%|*} "$h"); rc=$?; ck "corpus.sh with '$a': refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
 done
 # diff_run.py runs a program below a runtime only in tests/sandbox.sh
 printf '%s\n' '#!/bin/sh' 'awk "\$5 == \"/\" {print \"root\", substr(\$6, 1, 2)}" /proc/self/mountinfo | tail -1; echo "$PWD $TITANIA_PREFIX $TITANIA_STRICT"' >"$D/rt.sh"; chmod +x "$D/rt.sh"
@@ -302,24 +305,25 @@ for m in tables nodiag; do
     ck "run_tests.sh starts that test through live_lists.sh $m" 'grep -q "^run \"test_live_lists_1440 tables.*live_lists.sh $m " tests/run_tests.sh'
 done
 
-# run_san.sh and run_oracle.py have a bwrap of their own: the user's session is not reachable there, nor the network (NOSBX-10)
+# run_san.sh and run_oracle.py have a bwrap of their own: no socket of the user's session (NOSBX-10) or of the host's services (NOSBX-12)
+# is reachable there, nor the network
 mkdir -p "$D/san/tests/san" "$D/san/build-ubsan" "$D/san/build" "$D/oh" "$D/gcc"; command cp tests/san/run_san.sh "$D/san/tests/san/"; command cp -r tests/win_oracle "$D/san/tests/"
 printf '%s\n' '#!/bin/sh' 'find /run -type s; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"; echo END' >"$D/san/tests/run_tests.sh"
 command cp "$D/san/tests/run_tests.sh" "$D/san/build-ubsan/titania"; chmod +x "$D/san/tests/run_tests.sh" "$D/san/build-ubsan/titania"
-beside() { timeout -k 2 30 bwrap --dev-bind / / --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D" /mnt "$@" 2>&1; }   # COMMAND beside a stand-in for the user's session
+beside() { timeout -k 2 30 bwrap --dev-bind / / --tmpfs /run --bind "$D/rt-bus" "/run/user/$(id -u)" --bind "$D/rt-bus" /run/dbus --bind "$D" /mnt "$@" 2>&1; }   # COMMAND beside a stand-in for the user's session
 out=$(beside sh /mnt/san/tests/san/run_san.sh ubsan)
 ck "run_san.sh: no session, no network" '[ "$(tr "\n" "|" <"$D/san/build-ubsan/san-out/run.log")" = "lo|END|" ]' || { printf '%s\n' "$out"; cat "$D/san/build-ubsan/san-out/run.log"; }
 printf '%s\n' '#!/bin/sh' 'while [ "$1" != -o ]; do shift; done; echo program >"$2"' >"$D/gcc/x86_64-w64-mingw32-gcc"
 printf '%s\n' '#!/bin/sh' "[ \"\$(sh /mnt/san/tests/run_tests.sh | tr '\\n' '|')\" = 'lo|END|' ] && exit 44; exit 45" >"$D/san/build/titania"; chmod +x "$D/gcc/x86_64-w64-mingw32-gcc" "$D/san/build/titania"
 out=$(beside --setenv HOME /mnt/oh --setenv PATH "/mnt/gcc:$PATH" python3 -I /mnt/san/tests/win_oracle/run_oracle.py --arch x64)
 ck "run_oracle.py: no session, no network" 'printf "%s\n" "$out" | grep -q "oracle exited rc=44"' || printf '%s\n' "$out" | tail -5
-# A build directory that does not exist (NOSBX-11: /vcredist-prefix, /redist-dx-prefix, /dstorage-test went to rm -rf). In a root of its own,
-# where these folders exist
+# A build directory that does not exist (NOSBX-11: /vcredist-prefix and /redist-dx-prefix went to rm -rf). In a root of its own,
+# where these folders exist, side by side
 set -- $(grep -lE 'rm -rf' $asks); dirs=$(grep -ohE 'pwd\)/[A-Za-z0-9_-]+' "$@" | sed 's/.*)//' | grep -vx /titania | sort -u)
 out=$(timeout -k 2 100 bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --dev /dev --proc /proc --tmpfs /tmp \
     --ro-bind tests /t/tests --dir /t/no32 --symlink /usr/bin/true /t/no32/titania --symlink /usr/bin/true /titania --unshare-net --unshare-pid --die-with-parent --chdir /t --setenv HOME /nonexistent --setenv TITANIA_TEST_NO_SANDBOX 1 \
     --setenv TITANIA_TEST_DIRECTX_REDIST /etc/passwd sh -c 'dirs=$1; shift; for d in $dirs; do mkdir -p "$d/keep"; done
-    for f; do timeout -k 1 2 sh "$f" no >/dev/null 2>&1 </dev/null; for d in $dirs; do [ -d "$d/keep" ] || { echo "$f deleted $d"; mkdir -p "$d/keep"; }; done; done; echo END' sh "$dirs" "$@" 2>&1)
+    for f; do timeout -k 1 2 sh "$f" no >/dev/null 2>&1 </dev/null & done; wait; for d in $dirs; do [ -d "$d/keep" ] || echo "$d deleted"; done; echo END' sh "$dirs" "$@" 2>&1)
 ck "no script deletes a folder of / when its build directory is missing" '[ "$out" = END ]' || printf '%s\n' "$out" | head -8
 
 # rm_prefixes: a prefix's svchost writes to it for some seconds after the last program. It is ended first (bug: rm failed at the end of a
@@ -393,7 +397,9 @@ print(f'AFFECTED_OK count={len(ents)}')
 EOF
 )
 ck "affected.py parses run and run_serial entries" 'printf "%s\n" "$py_chk" | grep -q "AFFECTED_OK"' || printf '%s\n' "$py_chk"
-ck "affected.py maps tests/par_runner_test.sh to parallel test runner" 'python3 -I tests/affected.py --files tests/par_runner_test.sh 2>/dev/null | grep -q "parallel test runner"'
+for f in tests/par_runner_test.sh tests/registry_[s]ave.sh tests/win_[o]racle/run_oracle.py; do   # (a name spelled out here would select this test by itself)
+    ck "affected.py maps $f to parallel test runner" 'python3 -I tests/affected.py --files $f 2>/dev/null | grep -q "parallel test runner"'
+done
 
 [ "$fails" -eq 0 ] && echo "PAR RUNNER OK"
 exit "$fails"
