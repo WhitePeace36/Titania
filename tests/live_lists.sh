@@ -4,6 +4,7 @@
 #   processes: 300 entries in the prefix's process list, each of a living process of ours (sleep)
 #   routes: 600 routes and neighbours in a network namespace of our own, ip(8) adds and removes others
 # usage: live_lists.sh nodiag|processes|routes RUNTIME EXE   (in the test directory)
+. "$(dirname "$0")/in_sandbox.sh"
 what=$1 R=$2 EXE=$3
 case $what in
 nodiag)

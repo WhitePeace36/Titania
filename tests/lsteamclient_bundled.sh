@@ -6,6 +6,7 @@
 # unixtest.so as its Linux half (not loaded: the stand-in makes no unix call), no Steam needed.
 # tests/lsteamclient_bundled.sh <build-dir>: build (64-bit programs) or build32 (32-bit, needs build for the install)
 # prints LSTEAMCLIENT BUNDLED OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 case $B in /*) ;; *) B=$PWD/$B ;; esac

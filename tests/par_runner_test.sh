@@ -222,7 +222,7 @@ ck "sandbox.sh: a sandbox that cannot be made is 125, not the command's exit cod
 # 3h. run_tests.sh starts nothing for an argument (bug: `--help` started the suite) and nothing outside a sandbox: the real
 # script up to its list, which is one line here that says so
 S=$D/standin; mkdir -p "$S/tests" "$D/rt" "$D/rt-bus"
-{ sed '/^nlog=0$/,$d' tests/run_tests.sh; echo 'echo "THE LIST STARTS"'; } >"$S/tests/run_tests.sh"
+{ sed '/^nlog=0$/,$d' tests/run_tests.sh; echo 'echo "THE LIST STARTS"'; } >"$S/tests/run_tests.sh"; command cp tests/in_sandbox.sh "$S/tests/"
 python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$D/rt-bus/bus"
 eval "home=~$(id -un)"
 starts() {   # starts WANT-RC WANT-TEXT NAME COMMAND...: the exit code, a line of the output; whether the list starts: only if WANT-TEXT says so
@@ -236,7 +236,7 @@ box="bwrap --ro-bind / / --dev /dev --proc /proc --bind $D $D --setenv XDG_RUNTI
 for a in --help -h; do starts 0 "TITANIA_TEST_ONLY=regex" "$a" $box sh "$S/tests/run_tests.sh" $a; done
 for a in --list sync ../../build32 ""; do starts 2 "TITANIA_TEST_ONLY=regex" "with '$a'" $box sh "$S/tests/run_tests.sh" "$a"; done
 starts 0 "THE LIST STARTS" "in a sandbox" $box sh "$S/tests/run_tests.sh"
-starts 0 "THE LIST STARTS" "in tests/sandbox.sh" sh tests/sandbox.sh sh -c 'mkdir -p /tmp/r/tests && printf "%s\n" "$1" >/tmp/r/tests/run_tests.sh && sh /tmp/r/tests/run_tests.sh' sh "$(cat "$S/tests/run_tests.sh")"
+starts 0 "THE LIST STARTS" "in tests/sandbox.sh" sh tests/sandbox.sh sh -c 'mkdir -p /tmp/r/tests && command cp tests/in_sandbox.sh /tmp/r/tests/ && printf "%s\n" "$1" >/tmp/r/tests/run_tests.sh && sh /tmp/r/tests/run_tests.sh' sh "$(cat "$S/tests/run_tests.sh")"
 starts 2 "tests/sandbox.sh -w" "where / is writable" bwrap --ro-bind /usr /usr --ro-bind /etc /etc --symlink usr/bin /bin --symlink usr/lib /lib \
     --symlink usr/lib64 /lib64 --dev /dev --proc /proc --bind "$D" "$D" --setenv XDG_RUNTIME_DIR "$D/rt" sh "$S/tests/run_tests.sh"
 starts 2 "tests/sandbox.sh -w" "where the home directory is writable" $box --tmpfs "$home" --setenv HOME /nonexistent sh "$S/tests/run_tests.sh"
@@ -244,6 +244,40 @@ starts 2 "tests/sandbox.sh -w" "beside the user's session" $box --setenv XDG_RUN
 starts 2 "tests/sandbox.sh -w" "beside the user's session bus, found by its address" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$D/rt-bus/bus,guid=1" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
 ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
+
+# 3i. Every other script that starts Titania asks the same question (tests/in_sandbox.sh) before it does anything (bugs NOSBX-1 to
+# -9: they ran test programs, Microsoft's installers and real programs with the user's files writable). They are started here in a
+# sandbox whose home directory is writable but empty, in a tree without a runtime. Not theirs: what builds or only makes the sandbox
+mkdir -p "$D/tree"
+asks=$(ls tests/*.sh tests/comlocal_fuzz.py tests/dirwatch_ext.py tests/sd_xattr.py | grep -vxE 'tests/(sandbox|in_sandbox|par_runner_test|run_tests|cxxeh64_build|crypt32_fixtures)\.sh')
+out=$(env -u TITANIA_TEST_NO_SANDBOX timeout -k 2 100 $box --tmpfs "$home" --ro-bind tests "$D/tree/tests" --unshare-net --unshare-pid --die-with-parent --chdir "$D/tree" sh -c '
+    for f; do case $f in *.py) r="python3 -I" ;; *) r=sh ;; esac
+        o=$(timeout -k 1 2 $r $f build x y 2>&1 </dev/null); rc=$?; case $rc:$o in "2:${f##*/}: not in a sandbox ("*"nothing started"*"tests/sandbox.sh -w "*) echo "asks $f" ;; *) echo "$f: exit code $rc" ;; esac
+    done; ls -A' sh $asks 2>&1)
+ck "the scripts that start Titania ask for a sandbox first" '[ "$(printf "%s\n" "$out" | grep -v "^asks ")" = tests ] && [ "$(printf "%s\n" "$out" | grep -c "^asks ")" -ge 50 ]' || printf '%s\n' "$out" | grep -v '^asks '
+ck "the CI smoke job starts its script without a sandbox on purpose" 'grep -q "^  TITANIA_TEST_NO_SANDBOX: 1 " .github/workflows/ci.yml'
+ck "no document starts a test program or real programs without a sandbox" '! grep -rnE "(^|&& |\`)build(32)?/titania build" README.md docs && ! grep -rn "TITANIA_TEST_NO_SANDBOX=1 [a-z]" README.md docs'
+# gen/corpus.sh makes its own sandbox: only the prefix copy and the logs are writable
+mkdir -p "$D/cx/pfx/drive_c/Program Files/Python314" "$D/cx/bin" "$D/cx/share/titania/default/drive_c"
+printf '%s\n' '#!/bin/sh' 'touch here "$TITANIA_PREFIX/there" && echo "prefix writable"' \
+    'awk "\$6 ~ /^rw/ && \$5 !~ \"^/(dev|proc|tmp|run/user)(/|\$)\" {print \"rw\", \$5}" /proc/self/mountinfo; sed "1,2d; s/:.*//; s/ //g" /proc/net/dev | grep -x "lo\|[ew].*"' >"$D/cx/bin/rt"
+printf '%s\n' '#!/bin/sh' 'exec python3 -I -c "import os, socket, time; socket.socket(socket.AF_UNIX).bind(os.environ[\"XDG_RUNTIME_DIR\"] + \"/tt-corpus\"); time.sleep(20)"' >"$D/cx/bin/weston"
+chmod +x "$D/cx/bin/rt" "$D/cx/bin/weston"
+# (the outer sandbox has $D on /mnt: /tmp is private in both)
+corpus() {   # corpus PREFIX RUN-NAME
+    timeout -k 2 20 bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --bind "$D/cx" /mnt --unshare-net --unshare-pid --die-with-parent --setenv PATH "/mnt/bin:$PATH" \
+        --setenv TITANIA /mnt/bin/rt --setenv CORPUS /mnt --setenv ONLY python --setenv XDG_DATA_HOME /mnt/share --setenv TITANIA_PREFIX "$1" sh gen/corpus.sh "$2" 2>&1
+}
+out=$(corpus /mnt/pfx a); rc=$?
+ck "corpus.sh runs its programs with only the prefix and the logs writable, without network" '[ $rc = 0 ] && [ "$(grep -v "^$" "$D/cx/logs/a/python.log" | sort | tr "\n" "|")" = "exit=0|lo|prefix writable|rw /mnt/logs/a|rw /mnt/pfx|" ]' ||
+    { printf '%s\n' "$out"; cat "$D/cx/logs/a/python.log"; }
+for a in "/mnt/share/titania/default b" "/mnt/no b" "/mnt/pfx ../x" "/mnt/pfx --help"; do
+    out=$(corpus $a); rc=$?; ck "corpus.sh with '$a': refused, nothing started" '[ $rc = 2 ] && [ "$(ls "$D/cx/logs")" = a ]' || printf '%s\n' "$out" | tail -3
+done
+# diff_run.py runs a program below a runtime only in tests/sandbox.sh
+printf '%s\n' '#!/bin/sh' 'awk "\$5 == \"/\" {print \"root\", substr(\$6, 1, 2)}" /proc/self/mountinfo | tail -1; echo "$PWD $TITANIA_PREFIX $TITANIA_STRICT"' >"$D/rt.sh"; chmod +x "$D/rt.sh"
+timeout -k 2 20 bwrap --dev-bind / / --bind "$D" /mnt python3 -I tests/seq_fuzz/diff_run.py --runner /mnt/rt.sh --exe none.exe >"$D/dr" 2>&1   # (it prints what the stand-in says, which is no trace)
+ck "diff_run.py: the runtime runs in the sandbox" '[ "$(grep -A1 "^stdout=" "$D/dr" | tr "\n" "|")" = "stdout=root ro|/tmp /tmp/pfx 1|" ]' || cat "$D/dr"
 
 # 4. Makefile TEST_JOBS: -jN (bare -j: JOBS), TEST_JOBS or TITANIA_TEST_JOBS win, else serial (JOBS alone: build only)
 printf 'include Makefile\n_print:\n\t@echo "$(TEST_JOBS)"\n' >"$D/mk"

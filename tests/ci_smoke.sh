@@ -4,6 +4,7 @@
 # Left out: rtl (de-CH number format) and process (suspend in libc) fail on Ubuntu 24.04's runtime
 # (not investigated yet); registry and kernelext need other test programs.
 #   tests/ci_smoke.sh [test ...]     (default: the list below; run after `make runtime`)
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 TESTS=${*:-crt oleaut32 appmodel fiber sockets atom codepage iocp pipe vm formatmsg}
 make -j4 $(for t in $TESTS; do printf 'build/tests/%s.exe ' "$t"; done) || exit 1

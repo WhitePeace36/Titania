@@ -5,6 +5,7 @@
 # usage: PIPEWIRE_REMOTE=/abs/private/pipewire-0 audio_default.sh COMMAND...    (cwd: the test directory)
 # PIPEWIRE_REMOTE must name the private server's socket by absolute path (no runtime-dir lookup and no
 # fallback to another server); anything else, or a path under /run/user or /run/pipewire: SKIP, exit 0.
+. "$(dirname "$0")/in_sandbox.sh"
 skip() { echo "SKIP audio_default: $1 (needs PIPEWIRE_REMOTE = absolute path of a private PipeWire socket)"; exit 0; }
 case "$PIPEWIRE_REMOTE" in /*) ;; "") skip "PIPEWIRE_REMOTE unset" ;; *) skip "PIPEWIRE_REMOTE not absolute" ;; esac
 [ -S "$PIPEWIRE_REMOTE" ] || skip "no socket at $PIPEWIRE_REMOTE"

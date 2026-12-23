@@ -4,7 +4,8 @@
 # Wine's, native x86 DLLs load from it, Wine's own builtin files there are no native DLLs (a last resort only), a
 # SysWOW64 twin an older Titania made is merged into Wine's directory without losing a file, a too long prefix path
 # builds no path from the host's root, a Titania-made prefix keeps SysWOW64 with its syswow64 alias.
-# Run from the repository root: tests/prefix_case.sh [build-dir]. Prints PREFIX CASE OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/prefix_case.sh [build-dir]. Prints PREFIX CASE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

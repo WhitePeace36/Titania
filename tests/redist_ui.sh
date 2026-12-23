@@ -6,7 +6,8 @@
 # trace what it shows and press its buttons), a cached installer offline, an offline failure with Retry and
 # Cancel, a recent failure shown with Retry, the blocking trigger of vcruntime140 (no builtin any more), LoadLibrary of
 # a DLL needing it (window, Cancel: 126, Retry, headless, two threads) and waiting for a running background install.
-# Run from the repository root: tests/redist_ui.sh [build-dir]. Prints REDIST UI OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_ui.sh [build-dir]. Prints REDIST UI OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

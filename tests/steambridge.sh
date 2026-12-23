@@ -5,7 +5,8 @@
 # gets HKCU\Software\Valve\Steam(\ActiveProcess) and C:\Program Files (x86)\Steam\steamclient*.dll; "pid" is the
 # running Steam client and follows a Steam restart, 0 when Steam does not run or the pid file is stale/garbage;
 # nothing for other programs, without a Steam installation or with PROTON_DISABLE_LSTEAMCLIENT=1.
-# Run from the repository root: tests/steambridge.sh [build-dir]. Prints STEAMBRIDGE SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steambridge.sh [build-dir]. Prints STEAMBRIDGE SH OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 BT=$(cd "$B" && pwd)/tests

@@ -5,7 +5,8 @@
 # OriginalFilename, size limit), cached with where the link led, run with /silent /install, and the keys
 # WebView2Loader reads decide success; the registry-key trigger (WebView2Loader opening ClientState\{...}) starts a
 # background install, also from a 32-bit program. Run from the repository root:
-# tests/redist_webview2.sh [build-dir] [build32-dir]. Prints REDIST WEBVIEW2 OK.
+# sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_webview2.sh [build-dir] [build32-dir]. Prints REDIST WEBVIEW2 OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 B32=${2:-}

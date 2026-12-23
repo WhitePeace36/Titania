@@ -1,6 +1,7 @@
 #!/bin/sh
 # tests/file_saves.sh <runtime> <test exe>: test_file_saves_1440 full, with its folder on a 256 KiB file system
 # tests/file_saves.sh <runtime> <test exe> native: with files another program of this system holds an flock on
+. "$(dirname "$0")/in_sandbox.sh"
 R=$(realpath "$1") EXE=$(realpath "$2")
 T=$(mktemp -d) || exit 1
 W="Z:$(printf %s "$T" | tr / '\\')"

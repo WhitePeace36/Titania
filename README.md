@@ -247,7 +247,7 @@ titania [OPTIONS] [--] program.exe [args...]
 # the tests write and delete as you do (Z: is /), so tests/run_tests.sh runs only in a sandbox (needs bubblewrap)
 make runtime test-bins && sh tests/sandbox.sh -w "$PWD/build" sh tests/run_tests.sh   # all 64-bit tests
 make ARCH=i386 runtime test-bins && sh tests/sandbox.sh -w "$PWD/build32" env TITANIA_TEST_BUILD=build32 sh tests/run_tests.sh   # all 32-bit tests
-tests/ci_smoke.sh                      # runs the fast headless CI smoke subset
+make runtime && sh tests/sandbox.sh -w "$PWD/build" tests/ci_smoke.sh   # the fast headless CI smoke subset
 ```
 
 `tests/run_tests.sh` runs core runtime, headless Vulkan/window-manager, and private Wayland compositor checks (Weston by default; pass `TITANIA_TEST_KWIN=1` to run Wayland/remote-swapchain checks on KWin). Tests needing optional hardware (GPU/DXVK, `/dev/uinput`, FFmpeg) skip cleanly with a reason.
@@ -256,15 +256,16 @@ tests/ci_smoke.sh                      # runs the fast headless CI smoke subset
 
 ```sh
 # Build and run one test binary directly (64-bit or 32-bit)
-make build/tests/sync.exe && build/titania build/tests/sync.exe
-make ARCH=i386 build32/tests/sync.exe && build32/titania build32/tests/sync.exe
+make build/tests/sync.exe && sh tests/sandbox.sh -w "$PWD/build" build/titania build/tests/sync.exe
+make ARCH=i386 build32/tests/sync.exe && sh tests/sandbox.sh -w "$PWD/build32" build32/titania build32/tests/sync.exe
 
 # Run a single test or filtered subset through the harness (isolated prefix + environment)
 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_ONLY='^sync ' sh tests/run_tests.sh   # filter by test name (grep -E)
 sh tests/sandbox.sh -w "$PWD/build" env TITANIA_TEST_KWIN=1 sh tests/run_tests.sh          # run Wayland tests against KWin
 
 # Interactive gamepad test (requires read/write access to /dev/uinput or /dev/input/event*)
-build/titania build/tests/xinput.exe live 15
+bwrap --ro-bind / / --dev-bind /dev /dev --tmpfs /dev/shm --proc /proc --tmpfs /tmp --tmpfs "/run/user/$(id -u)" --unshare-net \
+    --unshare-pid --die-with-parent --setenv TITANIA_PREFIX /tmp/pfx build/titania build/tests/xinput.exe live 15
 ```
 
 ### Conformance, Win11 Ground-Truth Oracles & Guardrails

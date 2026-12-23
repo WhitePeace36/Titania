@@ -13,6 +13,7 @@ usage: comlocal_fuzz.py TITANIA            (run in build*/tests, as tests/run_te
    it. Review 103 F6. The process list (src/proclist.cpp) uses the same directory.
 """
 import glob, os, random, shutil, socket, stat, struct, subprocess, sys, tempfile, time
+if subprocess.call(['sh', '-c', '. "$1"', __file__, os.path.dirname(os.path.abspath(__file__)) + '/in_sandbox.sh']): sys.exit(2)
 
 TITANIA = os.path.abspath(sys.argv[1])
 fails = 0

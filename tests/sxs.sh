@@ -3,7 +3,8 @@
 # and a publisher policy, private assemblies next to manifests, a DLL with a manifest of its own; tests/sxs.c checks the
 # loader's binding and the activation context API on them. Then what must not bind: no policy (the exact version is
 # not installed), another architecture's assembly, a manifest that is another assembly's.
-# Run from the repository root: tests/sxs.sh [build-dir]. Prints SXS OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/sxs.sh [build-dir]. Prints SXS OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

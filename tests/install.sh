@@ -1,6 +1,7 @@
 #!/bin/sh
 # make install / make uninstall (packaging/install.sh) into a temporary DESTDIR, and
-# `titania --clean-cache`. Run from the repository root: tests/install.sh [build-dir]. Prints INSTALL OK.
+# `titania --clean-cache`. Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/install.sh [build-dir]. Prints INSTALL OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 T=$(mktemp -d) || exit 1

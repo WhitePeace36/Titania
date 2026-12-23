@@ -12,6 +12,7 @@
 #   - the SDK's x64 WebView2Loader.dll in TITANIA_TEST_WEBVIEW2_LOADER
 # and bwrap, a compositor (WAYLAND_DISPLAY) and DXVK in TITANIA_DLL_PATH. SKIP without them.
 # tests/webview2_sandbox.sh <build-dir>; prints WEBVIEW2 SANDBOX OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania

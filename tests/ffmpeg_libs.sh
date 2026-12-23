@@ -1,6 +1,7 @@
 #!/bin/sh
 # Where the runtime takes FFmpeg from (src/mfav.cpp tt_av_libs, `titania --ffmpeg`): TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH
-# (absolute only), all five libraries from one directory with at least the headers' version, else libavcodec alone. Usage: tests/ffmpeg_libs.sh RUNTIME [FFMPEG_DIR]; prints FFMPEG LIBS OK.
+# (absolute only), all five libraries from one directory with at least the headers' version, else libavcodec alone. Usage: sh tests/sandbox.sh -w "$PWD/build" sh tests/ffmpeg_libs.sh RUNTIME [FFMPEG_DIR]; prints FFMPEG LIBS OK.
+. "$(dirname "$0")/in_sandbox.sh"
 RT=$1; DIR=${2:-}
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT

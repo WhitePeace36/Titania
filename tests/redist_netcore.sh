@@ -8,7 +8,8 @@
 # need nothing, NETCore + AspNetCore install both in one run, a single-file bundle's embedded runtimeconfig.json,
 # `dotnet.exe app.dll` (and --roll-forward, --fx-version), the x86 runtime for a 32-bit apphost, and IL-only assemblies in
 # a 32-bit CoreCLR process (src/loader.cpp, coreclr_il_image).
-# Run from the repository root: tests/redist_netcore.sh [build-dir] [build32-dir]. Prints REDIST NETCORE OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/redist_netcore.sh [build-dir] [build32-dir]. Prints REDIST NETCORE OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 B32=${2:-}

@@ -2,7 +2,8 @@
 # The Steam compatibility tool (packaging/steam): make steam-tool's directory, its .vdf files, the
 # `proton` entry point's verbs and environment (with a stand-in runtime that reports what it got),
 # install/uninstall into a scratch compatibilitytools.d, and a real program run through the tool.
-# Run from the repository root: tests/steam_tool.sh [build-dir]. Prints STEAM TOOL OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/steam_tool.sh [build-dir]. Prints STEAM TOOL OK.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 case $B in /*) ;; *) B=$PWD/$B ;; esac

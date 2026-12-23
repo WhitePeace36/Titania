@@ -7,8 +7,9 @@
 #     values must be the ones in tests/fingerprint.golden. A change of a derivation fails here: change the
 #     golden file only for a deliberate change, and document it (docs/arch/identity.md).
 #  3./4. On the fake host: the persisted volume key per kind of block device, the persisted nominal clock.
-# Run from the repository root: tests/fingerprint.sh [build-dir]. Prints FINGERPRINT SH OK.
+# Run from the repository root: sh tests/sandbox.sh -w "$PWD/build" sh tests/fingerprint.sh [build-dir]. Prints FINGERPRINT SH OK.
 # FP_UPDATE_GOLDEN=1 rewrites the golden file from the fake host's dump.
+. "$(dirname "$0")/in_sandbox.sh"
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
 R=$(cd "$B" && pwd)/titania
