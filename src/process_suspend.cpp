@@ -1529,6 +1529,9 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         ~X64RegsGuard() { if (active) restore_x64_ext_regs(r); }
     } x64_guard(ucv);
 #endif
+#if TT_64
+    tt_sig_teb(ucv);
+#endif
     struct ErrnoGuard { int e; ~ErrnoGuard() { errno = e; } } eg{errno};
     if (si && tt_signal_foreign(sig, si, ucv)) return;
     if (!tt_thread_has_teb()) return;   /* not a Titania thread */
@@ -2430,7 +2433,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
-        DWORD sf = f & ~(DWORD)0xF8000040u;
+        DWORD sf = f & ~(DWORD)0xF8000044u;   /* (the segment registers, 4, are ignored: recorded q1440.*.SetThreadContext.*) */
 #ifdef __x86_64__
         DWORD prev_mx = s->MxCsr, prev_fmx = s->FltSave.MxCsr;
 #endif

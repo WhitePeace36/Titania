@@ -119,6 +119,19 @@ static void check_segs(const CONTEXT *c)        /* CONTEXT always shows these, w
 {
     CHECKX(c->SegFs, 0x53); CHECKX(c->SegGs, 0x2b); CHECKX(c->SegDs, 0x2b); CHECKX(c->SegEs, 0x2b); CHECKX(c->SegCs, SEG_CS); CHECKX(c->SegSs, 0x2b);
 }
+/* SetThreadContext takes other segment values without an error and ignores them (q1440.*.SetThreadContext.*) */
+static void set_segs(HANDLE suspended, CONTEXT c)
+{
+    static const WORD v[] = { 0, 3, 0x2b, 0x53, 0x33, 0x1234 };
+    size_t i;
+    for (i = 0; i < sizeof v / sizeof *v; i++) {
+        c.SegFs = c.SegGs = c.SegDs = c.SegEs = v[i];
+        CHECK(SetThreadContext(suspended, &c));
+        c.SegFs = c.SegGs = c.SegDs = c.SegEs = 0x77;
+        CHECK(GetThreadContext(suspended, &c));
+        check_segs(&c);
+    }
+}
 /* call f(arg); 1: it raised an exception that a frame's handler caught */
 #ifdef _WIN64
 int guarded(codefn f, ULONG_PTR arg);
@@ -229,6 +242,7 @@ static void threads(void)
                 memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
                 CHECK(GetThreadContext(t, &c));
                 check_segs(&c);
+                if (i == 0) set_segs(t, c);
                 CHECKX(ResumeThread(t), 1);
             }
             stop = 1; SetEvent(ev);
@@ -308,16 +322,18 @@ static void raising(void)
 }
 
 #ifdef _WIN64
-/* wrfsbase with an address of the program's: it can be read, so nothing faults (fs.wrbase_own.*) */
-static void own_base(void)
+/* wrfsbase and wrgsbase with an address of the program's: it can be read, so nothing faults (fs.wrbase_own.*, gs.wrbase_own.*) */
+static void own_base(int gs)
 {
-    static struct form f = { "fs.wrbase_own", NULL, (ULONG_PTR)&own[256] };
+    static struct form f[2] = { { "fs.wrbase_own", NULL, (ULONG_PTR)&own[256] }, { "gs.wrbase_own", NULL, (ULONG_PTR)&own[256] } };
+    ULONG_PTR teb = (ULONG_PTR)NtCurrentTeb();
     int k;
     if (!IsProcessorFeaturePresent(22)) return;
-    f.f = CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1);
-    F = &f; form = f.name;
+    f[gs].f = gs ? CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD9) : CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1);
+    F = &f[gs]; form = F->name;
     step = "try_av, veh"; faults();
-    step = "GetThreadContext.running";
+    CHECKX(NtCurrentTeb(), teb);
+    step = "GetThreadContext.running, SetThreadContext";
     for (k = 0; k < 2; k++) {
         CONTEXT c;
         HANDLE t;
@@ -328,10 +344,25 @@ static void own_base(void)
         memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL | CONTEXT_SEGMENTS;
         CHECK(GetThreadContext(t, &c));
         check_segs(&c);
+        set_segs(t, c);
         CHECKX(ResumeThread(t), 1);
         stop = 1;
         CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0);
         CloseHandle(t);
+    }
+}
+/* FS has the base 0: fs:[&variable] is the variable, fs:[0] an access violation (fs.nothing.memory) */
+static void base_0(void)
+{
+    static volatile ULONG_PTR variable = 0x1440;
+    codefn load_fs = CODE(0x64, 0x48, 0x8B, 0x01), store_fs = CODE(0x64, 0x48, 0x89, 0x09);
+    int k;
+    form = "fs.nothing"; step = "memory";
+    for (k = 0; k < 3; k++) {
+        variable = 0x1440 + k;
+        CHECKX(load_fs((ULONG_PTR)&variable), 0x1440 + k);
+        if (k) CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);   /* (the host has its base again) */
+        store_fs((ULONG_PTR)&variable); CHECKX(variable, (ULONG_PTR)&variable);
     }
 }
 #else
@@ -413,7 +444,9 @@ int main(int argc, char **argv)
     run_forms(0, nharmless);
     raising();
 #ifdef _WIN64
-    own_base();
+    own_base(0);
+    own_base(1);
+    base_0();
 #else
     rows();
 #endif

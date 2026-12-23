@@ -39,16 +39,39 @@ extern "C" __attribute__((visibility("hidden"))) uint16_t tt_teb_fs;            
 bool tt_thread_has_teb(void);
 #endif
 
+#ifdef __x86_64__
+/* The mark of the thread that runs this handler; null: not a thread of the program's */
+[[gnu::always_inline]] static inline const tt_sig_top *tt_sig_top_of(const void *ucv)
+{
+    const stack_t *ss = &((const ucontext_t *)ucv)->uc_stack;
+    if (ss->ss_size != TT_SIG_STACK_SIZE) return nullptr;
+    const tt_sig_top *top = (const tt_sig_top *)((const char *)ss->ss_sp + ss->ss_size);
+    return top->mark == TT_SIG_TOP_MARK ? top : nullptr;
+}
+[[gnu::always_inline]] static inline void tt_fs_base_set(uintptr_t v)
+{
+    if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");   /* (the program still reads its selector) */
+    else syscall(SYS_arch_prctl, ARCH_SET_FS, v);
+}
+/* The TEB (it follows the mark) as GS base again after a wrgsbase of the program's: an access violation and a thread switch do
+ * that on Windows, a system call does not (recorded: q1440.gs.wrbase_own.*). Base 0 is fault_handler's, at the first access. */
+static inline void tt_sig_teb(const void *ucv)
+{
+    const tt_sig_top *top = tt_has_fsgsbase ? tt_sig_top_of(ucv) : nullptr;
+    uintptr_t gs = 0;
+    if (!top) return;
+    __asm__ volatile("rdgsbase %0" : "=r"(gs));
+    if (__builtin_expect(gs != (uintptr_t)(top + 1), 0) && gs) __asm__ volatile("wrgsbase %0" : : "r"((uintptr_t)(top + 1)) : "memory");
+}
+#endif
+
 /* The registers as the host needs them. true: the one with the thread data was wrong */
 [[gnu::always_inline]] static inline bool tt_sig_segments(const void *ucv)
 {
 #ifdef __x86_64__
-    const stack_t *ss = &((const ucontext_t *)ucv)->uc_stack;
-    if (ss->ss_size != TT_SIG_STACK_SIZE) return false;   /* not a thread of the program's */
-    const tt_sig_top *top = (const tt_sig_top *)((const char *)ss->ss_sp + ss->ss_size);
-    if (top->mark != TT_SIG_TOP_MARK || __builtin_expect(tt_fs_base() == top->fs_base, 1)) return false;
-    if (tt_has_fsgsbase) __asm__ volatile("wrfsbase %0" : : "r"(top->fs_base) : "memory");   /* (the program still reads its selector) */
-    else syscall(SYS_arch_prctl, ARCH_SET_FS, top->fs_base);
+    const tt_sig_top *top = tt_sig_top_of(ucv);
+    if (!top || __builtin_expect(tt_fs_base() == top->fs_base, 1)) return false;
+    tt_fs_base_set(top->fs_base);
     return true;
 #else
     (void)ucv;

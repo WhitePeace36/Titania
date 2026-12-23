@@ -4359,6 +4359,20 @@ static bool de_is_overflow(const CONTEXT *c)
 }
 
 bool tt_has_fsgsbase;   /* util/sig_entry.h */
+/* the instruction at pc has the segment prefix seg */
+static bool insn_has_prefix(DWORD64 pc, uint8_t seg)
+{
+    for (int i = 0; i < 15; i++) {
+        uint8_t b = 0;
+        if (!tt_peek_u8((const uint8_t *)(uintptr_t)(pc + (DWORD64)i), &b)) return false;
+        if (b == seg) return true;
+        if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 || b == 0x65 ||
+            b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 ||
+            (b >= 0x40 && b <= 0x4f)) continue;
+        return false;
+    }
+    return false;
+}
 static inline unsigned long read_gs_base(void)
 {
     unsigned long gs = 0;
@@ -4425,15 +4439,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
     bool pe_thread = gs != 0;
     if (gs_restored && sig == SIGSEGV && si->si_code == SEGV_MAPERR && !(uc->uc_mcontext.gregs[REG_ERR] & 0x10)) {
         /* Program zeroed GS_BASE (e.g. push/pop %gs) then read %gs: (TEB): retry with GS_BASE restored. */
-        for (int i = 0; i < 15; i++) {
-            uint8_t b = 0;
-            if (!tt_peek_u8((const uint8_t *)(uintptr_t)(pc + (DWORD64)i), &b)) break;
-            if (b == 0x65) return;
-            if (b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e || b == 0x64 ||
-                b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 ||
-                (b >= 0x40 && b <= 0x4f)) continue;
-            break;
-        }
+        if (insn_has_prefix(pc, 0x65)) return;
     }
     if (sig == SIGABRT) {
         /* Strictly async-signal-safe Phase 1 only: SIGABRT frequently originates inside glibc
@@ -5176,6 +5182,11 @@ void tt_dump_thread_stacks(void)
     if (__builtin_expect(tt_sig_stack_low(ucv), 0)) { tt_sig_last_words(sig, pc, (uintptr_t)si->si_addr, tt_process::tt_log_fd_cached()); return; }
     /* the host's own access through the FS base that the program had changed: again (a fault for another reason comes back) */
     if (__builtin_expect(lost, 0) && (sig == SIGSEGV || sig == SIGBUS) && host_exec_code(pc)) return;
+    if (((ucontext_t *)ucv)->uc_mcontext.gregs[REG_TRAPNO] == 14) tt_sig_teb(ucv);   /* (a page fault only: recorded q1440.gs.wrbase_own.memory) */
+    /* fs:[x] of the program is the memory at x, FS having the base 0 on Windows: again with that (a fault that comes back finds the
+     * base changed and is the program's; the host finds its own again as after any write of FS) */
+    if (sig == SIGSEGV && !lost && !(((ucontext_t *)ucv)->uc_mcontext.gregs[REG_ERR] & 0x10) && insn_has_prefix(pc, 0x64) &&
+        !host_exec_code(pc) && tt_sig_top_of(ucv)) { tt_fs_base_set(0); return; }
     fault_handler(sig, si, ucv);
 }
 
