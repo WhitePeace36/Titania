@@ -2,6 +2,7 @@
 #include "gdi_internal.h"
 #include "nt_io.h"
 #include "util/dib.h"
+#include "util/tls_pointer.h"
 #include <cmath>
 #include <cstddef>
 #include <new>
@@ -165,7 +166,7 @@ gdi_dc *tt_gdi::new_dc(int kind)
     }
     return dc;
 }
-static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
+static __attribute__((noinline)) HDC create_compatible_dc(HDC ref)
 {
     ensure_stock();
     /* Lock-free parallel path when ref == NULL and this thread has a cached (dc, slot) pair. */
@@ -216,6 +217,7 @@ static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
     g_dc_pool.free_dc_no_slot(dc);
     return nullptr;
 }
+static WINAPI HDC tt_CreateCompatibleDC(HDC ref) { tt_tls_pointer_check(); return create_compatible_dc(ref); }
 HDC tt_gdi::screen_dc(int kind, int monitor)
 {
     gdi_guard g;
@@ -552,7 +554,7 @@ extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
 }
 void gdi_free_dc(gdi_dc *dc) { dc_free(dc); }
 void gdi_destroy_obj(gdi_obj *o) { destroy(o); }
-static WINAPI BOOL tt_DeleteDC(HDC h)
+static __attribute__((noinline)) BOOL delete_dc(HDC h)
 {
     /* Lock-free parallel path for clean memory DCs with only stock objects selected. */
     if (h && g_dc_pool.can_push()) {
@@ -610,6 +612,7 @@ static WINAPI BOOL tt_DeleteDC(HDC h)
     if (fh != (HANDLE)(intptr_t)-1) tt_mf_close_fh(fh);
     return TRUE;
 }
+static WINAPI BOOL tt_DeleteDC(HDC h) { tt_tls_pointer_check(); return delete_dc(h); }
 /* a printer DC takes the new DEVMODE (the printer's defaults where it sets nothing) from the next page on;
  * not during a page (NULL, as on Windows). The DEVMODE is resolved (CUPS) outside the GDI lock */
 static HDC reset_dc(HDC h, const void *dm, bool wide)

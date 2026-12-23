@@ -27,6 +27,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include <sys/uio.h>
 #include <setjmp.h>
 #include <signal.h>
@@ -1182,7 +1183,7 @@ static void capture_extra_context32(CONTEXT *ctx)
     tt_capture_fp_context32(ctx);
     ctx->ContextFlags |= 0x10u /* CONTEXT_DEBUG_REGISTERS */;
 }
-extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+static void __attribute__((noreturn, noinline)) raise_exception32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh[256];
     tt_xstate_raise(ctx, tt_xstate_raise_ymmh(ymmh));
@@ -1209,7 +1210,8 @@ extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, 
     for (DWORD i = 0; i < rec.NumberParameters; i++) rec.ExceptionInformation[i] = args[i];
     dispatch_exception(&rec, ctx);
 }
-extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+extern "C" void __attribute__((noreturn)) tt_raise_exception_impl32(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception32(code, flags, nargs, args, ctx); }
+static void __attribute__((noreturn, noinline)) rtl_raise32(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -1217,6 +1219,7 @@ extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *
     if (!rec->ExceptionAddress) rec->ExceptionAddress = (void *)(uintptr_t)ctx->Eip;
     raise_via_kued32(rec, ctx, ymmh);
 }
+extern "C" void __attribute__((noreturn)) tt_rtl_raise_impl32(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise32(rec, ctx); }
 static void __attribute__((noreturn)) unwind_raise(DWORD code, EXCEPTION_RECORD *rec)
 {
     EXCEPTION_RECORD nr = { code, EXCEPTION_NONCONTINUABLE, rec, rec->ExceptionAddress, 0, { 0 } };
@@ -2309,7 +2312,7 @@ __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void
     uintptr_t *tcb = (uintptr_t *)top->base;
     const uintptr_t was = tcb[0];
     tcb[0] = tcb[2] = top->base;
-    if (!tcb[1]) tcb[1] = top->dtv;
+    tt_sig_dtv(top);   /* (a store of 8 bytes) */
     if (__builtin_expect(tt_debug, 0)) log_gs((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_EIP], "program wrote gs:[0] some time before, only repaired, watchpoint no, value 0x", was);
 }
 /* the way in from the kernel (util/sig_entry.h) */
@@ -2351,8 +2354,8 @@ void tt_seh_init(void)
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;
     sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
-    sigemptyset(&sa.sa_mask);
-    sigaddset(&sa.sa_mask, SIG_SUSPEND);
+    sigfillset(&sa.sa_mask);   /* (as in seh.cpp) */
+    for (int s : { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT, SIGSYS }) sigdelset(&sa.sa_mask, s);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
     for (int s : sigs) sigaction(s, &sa, &prev_actions[s]);
 }

@@ -1,5 +1,6 @@
 /* user32_rawinput.cpp: raw input, thread exit, test hooks, TrackMouseEvent, SendInput (split from user32.cpp) */
 #include "user32_internal.h"
+#include "util/tls_pointer.h"
 
 /* raw input */
 typedef struct { USHORT usUsagePage, usUsage; DWORD dwFlags; HWND hwndTarget; } RAWINPUTDEVICE;
@@ -421,7 +422,7 @@ static void reap_retired(void)
     while (gone) { struct retired_q *r = gone; gone = r->next; free_queue(r->q); free(r); }
 }
 static DWORD tt_block_input_owner_tid = 0;
-void tt_user_thread_exit(tt_thread *t)
+static __attribute__((noinline)) void user_thread_exit(tt_thread *t)
 {
     if (t && t->tid) {
         DWORD owner = (DWORD)t->tid;
@@ -462,6 +463,8 @@ void tt_user_thread_exit(tt_thread *t)
         return;
     }
 }
+/* (bug: tt_xm_thread_exit's loop over an array of the thread had its end from the wrong pointer and wrote over what follows) */
+void tt_user_thread_exit(tt_thread *t) { tt_tls_pointer_check(); user_thread_exit(t); }
 static WINAPI BOOL tt_TitaniaTestXwinSteal(HWND h) { return test_hooks_on() && tt_xwin_test_steal(h); }
 int tt_xm_test_packet(pid_t pid, const tt_xm_hdr *hdr, const void *data, size_t n, uint64_t memfd_size, tt_xm_hdr *rep, std::vector<uint8_t> *out, int timeout_ms);
 int tt_xm_test_conns(pid_t pid, int count);

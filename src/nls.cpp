@@ -16,6 +16,7 @@
  * code page comes from the system locale (codepage.cpp's tt_codepage_init).
  */
 #include "nls.h"
+#include "util/tls_pointer.h"
 #include <initializer_list>
 #include <unordered_map>
 #define U_SHOW_CPLUSPLUS_API 0
@@ -99,7 +100,7 @@ static constexpr int NAME_CACHE_SZ = 8;
 __thread tt_nls_locale *name_cache[NAME_CACHE_SZ];
 __thread unsigned name_cache_next;
 
-tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false)
+__attribute__((noinline)) tt_nls_locale *lookup_name_do(const WCHAR *name, bool allow_transient)
 {
     for (int i = 0; i < NAME_CACHE_SZ; i++)
         if (name_cache[i] && (allow_transient || !name_cache[i]->transient) && ieq(name_cache[i]->name, name))
@@ -115,6 +116,7 @@ tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false)
     }
     return nullptr;
 }
+tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false) { tt_tls_pointer_check(); return lookup_name_do(name, allow_transient); }
 tt_nls_locale *lookup_lcid(DWORD lcid)
 {
     int n = nlocs.load(std::memory_order_acquire);

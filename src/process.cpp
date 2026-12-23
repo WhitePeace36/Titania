@@ -12,6 +12,7 @@
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include "util/fd_io.h"
 #include "util/filetime.h"
 #include "util/pe_view.h"
@@ -1305,10 +1306,10 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
     static_assert(TT_SIG_STACK_SIZE + sizeof(tt_sig_top) == ALTSTACK_SIZE);
     ss.ss_size = TT_SIG_STACK_SIZE;
     tt_sig_top *top = (tt_sig_top *)((uint8_t *)ss.ss_sp + ss.ss_size);
-    *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, 0, 0, 0, 0 };   /* (the thread pointer: where %fs:0, %gs:0 is) */
+    *top = { (uintptr_t)pthread_self(), TT_SIG_TOP_MARK, ((uintptr_t *)pthread_self())[1], 0, -1, 0, {}, 0 };   /* (the thread pointer: where %fs:0, %gs:0 is) */
     sigaltstack(&ss, NULL);
 #ifdef __x86_64__
-    if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_open(top);   /* (else from the thread's first store at address 0 on) */
+    if (__builtin_expect(tt_fs_stored, 0)) tt_fs_watch_start(top);   /* (else from the thread's first store at address 0 on) */
     /* dedicated per-thread host syscall stack (guard-bounded, below alt stack): keeps direct
      * syscall / int 0x2e / instrumentation trampolines completely off the guest stack red zone */
     tt_syscall_stack_init(t->teb - ALTSTACK_SIZE - SYSSTACK_SIZE, t->teb - ALTSTACK_SIZE);
@@ -1891,6 +1892,34 @@ TT_LIBC_REALIGN struct tm *localtime_r(const time_t *t, struct tm *out) noexcept
 }
 #undef TT_LIBC_REALIGN
 #endif
+/* errno's address, for us and the host's libraries. libc's own makes it from the word that the program can overwrite (util/tls_pointer.h), and 1790
+ * functions here keep it, in a register or on the stack (bug: SetThreadContext, _wfopen, tmpfile and CreateWindowEx after such a store
+ * were an access violation, or the end of the process). libc's errno lies in the static block: as far from the pointer in every thread. */
+static intptr_t errno_at;
+static __attribute__((noinline, cold)) intptr_t errno_find(void)
+{
+    const uintptr_t is = (uintptr_t)((int *(*)(void))dlsym(RTLD_NEXT, "__errno_location"))();
+    const intptr_t at = (intptr_t)(is - (uintptr_t)tt_tls_pointer());
+    __atomic_store_n(&errno_at, at, __ATOMIC_RELAXED);
+    return at;
+}
+__attribute__((constructor)) static void errno_init(void) { errno_find(); }   /* (dlsym is nothing for a signal handler) */
+static __attribute__((noinline, cold)) int *errno_slow(void)
+{
+    tt_tls_pointer_check();
+    intptr_t at = __atomic_load_n(&errno_at, __ATOMIC_RELAXED);
+    if (!at) at = errno_find();
+    return (int *)((char *)tt_tls_pointer() + at);
+}
+extern "C" __attribute__((visibility("default"))) int *__errno_location(void) noexcept
+{
+    void *p;
+    if (__builtin_expect(tt_tls_pointer_same(&p), 1)) {
+        const intptr_t at = __atomic_load_n(&errno_at, __ATOMIC_RELAXED);
+        if (__builtin_expect(at != 0, 1)) return (int *)((char *)p + at);
+    }
+    return errno_slow();
+}
 /* A program's stack grows by the fault of its guard page (tt_vm_fault). glibc blocks every signal while it starts a
  * thread or a process and while it signals a thread: with one of its frames the first below the guard, nobody could
  * handle the fault and the kernel ended the program without a word (bug: a WriteFile on a pipe, from one position of

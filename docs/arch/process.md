@@ -239,12 +239,30 @@ process and its children always see each other.
   `xchg` or `pop` changed, and lets it run again with the base 0: the CPU raises the access violation Windows raises, {1, 0}
   (recorded: q1440.segmem.*). While a thread has the watchpoint, "rep movsb" is 30 times slower on it
   (4 KB: 65 ns, then 1900 ns; Ryzen 5800X), a caught violation takes 1.6 us more, a thread switch 0.5 us. So only a thread gets it that
-  has stored at address 0 and caught that (`fs:[0]` is the same address), or that starts or stores in a program which has stored
-  at `fs:[0]` before, and it goes away after 10 s without such a store (`tt_fs_watch_ms`). A thread's first store without either is only repaired.
+  has stored at address 0 and caught that (`fs:[0]` is the same address), and it goes away after 3 s without another such store
+  (`tt_fs_watch_ms`). As long as the program has never stored at `fs:[0]` that is a guess: 100 ms, once a thread. The instruction it finds is remembered, three at most: a breakpoint there (`tt_fs_site_add`) is hit before the
+  store, so nothing has to be taken back, and costs only the 0.5 us at a thread switch. Threads that start later have those breakpoints
+  for good, and the watchpoint too: while no such instruction is known, for the 3 s after the last new one, and always when there are
+  more than three or a store was missed (`tt_fs_site_missed`). The resume flag, which would switch the breakpoint off when the program
+  goes on at such a store, is taken away there (`tt_fs_resume`). The program's debug registers come first: the breakpoints give way one
+  by one, and the watchpoint takes the place of one of them when they no longer all fit, or when it is wanted and the CPU's four places
+  are taken (`tt_fs_watch_open`). Where other code is at a remembered address the breakpoint is off until the watchpoint's time is over;
+  a thread that keeps running other code there therefore has the watchpoint, and the slow "rep movsb", nearly all the time: no store is
+  lost for speed.
+  Only repaired, the exception is lost: a first store without either, and, more than 3 s after the last new instruction, the first store
+  by another one in a later thread (one line in the log, also without `TITANIA_DEBUG`: "a store of the program at fs:[0] may have
+  raised no access violation").
+  Every other signal waits while the fault handler runs: its handler would put the FS base right in between. A thread that hangs in the
+  fault handler is therefore missing from the stack dump.
   When the program uses all four of its debug registers, or the kernel refuses (`perf_event_paranoid` above 2, a system call filter),
   nothing is raised and the program goes on behind its store: every signal handler puts the pointer back (`tt_sig_tcb`; i386 too, `gs:[0]`,
   where Windows raises nothing), and a host instruction that faults with an address computed from the overwritten one runs again with the
-  right one (`tt_tls_address_back`); a value that points at readable memory is found by the next signal only.
+  right one (`tt_tls_address_back`: one fault, one register; the function's other copies of it cannot be told from numbers of the
+  program); a value that points at readable memory is found by the next signal only. Where a function is known to make several such
+  addresses, its caller compares the two copies of the pointer first (`tt_tls_pointer_check`, `src/util/tls_pointer.h`): locale names,
+  `CreateCompatibleDC`, `DeleteDC`, `RaiseException` (i386), the end of a thread. The address of `errno`, which 1790 functions take, comes
+  from a `__errno_location` of our own that does the same, for the host's libraries too. Not covered: the other functions that do (about 530, some 45 of them take a lock: an access violation for the program there, or
+  its end), and an access violation of the program's own just below the stored value that is the first fault after the store: not raised.
   `TITANIA_DEBUG=1`: "program wrote fs:[0] at ..., bytes ..., raised | only repaired, watchpoint yes | no".
   Not covered: a load from `fs:[small offset]` reads the host's data instead of raising {0, 0}; a store at another small offset
   overwrites them silently (`fs:[8]` when it becomes 0 and `fs:[10h]` are put back by the next signal); AVX stores, `xadd`, `cmpxchg`,

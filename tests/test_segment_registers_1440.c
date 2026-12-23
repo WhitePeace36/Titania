@@ -106,15 +106,17 @@ static volatile LONG veh_mode, veh_calls;       /* 1: note and step over a two-b
 static EXCEPTION_RECORD seen;
 static CONTEXT seen_ctx;
 /* one thread's access under test: the handler notes it and goes on behind it */
-struct store { const char *name; codefn f; ULONG_PTR arg; int at, len, pop; int calls; EXCEPTION_RECORD rec; CONTEXT ctx; };
+struct store { const char *name; codefn f; ULONG_PTR arg; int at, len, pop, again /* so often the handler has it run once more */; int calls; EXCEPTION_RECORD rec; CONTEXT ctx; };
 static DWORD tls_store = TLS_OUT_OF_INDEXES;
 static LONG veh_store(EXCEPTION_POINTERS *ep, struct store *s)
 {
     s->calls++;
     s->rec = *ep->ExceptionRecord;
     s->ctx = *ep->ContextRecord;
+    if (s->rec.ExceptionCode == EXCEPTION_SINGLE_STEP && s->rec.ExceptionAddress == (BYTE *)(void *)s->f + s->at) ep->ContextRecord->EFlags |= 0x10000;   /* (a breakpoint at the instruction: over it) */
     if (s->rec.ExceptionCode == EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_EXECUTION;   /* (a debug register: behind the instruction already) */
     if (s->rec.ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
+    if (s->calls <= s->again) return EXCEPTION_CONTINUE_EXECUTION;
     IP(ep->ContextRecord) += s->len;
 #ifdef _WIN64
     ep->ContextRecord->Rsp += s->pop;
@@ -395,6 +397,9 @@ static struct store stores[] = {
     { .name = "xchg fs:[rdx], rcx", .arg = 0xABCD, .at = 2, .len = 4 }, { .name = "xchg fs:[rdx], ecx", .arg = 0xABCD, .at = 2, .len = 3 },
     { .name = "push rcx; pop fs:[0]", .arg = 0x77, .at = 1, .len = 8, .pop = 8 }, { .name = "movups fs:[rcx], xmm0", .arg = 0, .at = 3, .len = 4 },
     { .name = "and fs:[rcx], rcx", .arg = 0, .len = 4 }, { .name = "inc qword fs:[rcx]", .arg = 0, .len = 4 },
+    /* a prefix in front of fs:, as MASM writes them */
+    { .name = "lock and fs:[rcx], rcx (F0 64)", .arg = 0, .len = 5 }, { .name = "movdqa fs:[rcx], xmm0 (66 64)", .arg = 0, .at = 4, .len = 5 },
+    { .name = "xchg fs:[rdx], cx (66 64)", .arg = 0x1111222233334444ull, .at = 2, .len = 4 }, { .name = "push cx; pop word fs:[0] (66 64)", .arg = 0x77, .at = 2, .len = 9, .pop = 2 },
 };
 enum { NSTORES = sizeof stores / sizeof *stores };
 static struct store null_load = { .name = "mov eax, [0]", .len = 2 }, null_store = { .name = "mov [0], eax", .len = 2 };
@@ -408,6 +413,8 @@ static void make_stores(void)
         CODE(0x33, 0xD2, 0x64, 0x48, 0x87, 0x0A), CODE(0x33, 0xD2, 0x64, 0x87, 0x0A),
         CODE(0x51, 0x64, 0x8F, 0x04, 0x25, 0, 0, 0, 0), CODE(0x0F, 0x57, 0xC0, 0x64, 0x0F, 0x11, 0x01),
         CODE(0x64, 0x48, 0x21, 0x09), CODE(0x64, 0x48, 0xFF, 0x01),
+        CODE(0xF0, 0x64, 0x48, 0x21, 0x09), CODE(0x66, 0x0F, 0xEF, 0xC0, 0x66, 0x64, 0x0F, 0x7F, 0x01),
+        CODE(0x33, 0xD2, 0x66, 0x64, 0x87, 0x0A), CODE(0x66, 0x51, 0x66, 0x64, 0x8F, 0x04, 0x25, 0, 0, 0, 0),
     };
     int i;
     for (i = 0; i < NSTORES; i++) stores[i].f = f[i];
@@ -451,6 +458,16 @@ static DWORD WINAPI storer(void *p)
 }
 static struct store lone;
 static DWORD WINAPI lone_storer(void *p) { struct store l = null_load; (void)p; do_store(&lone); GetFileAttributesW(L"C:\\q1440\\none"); do_store(&l); return l.calls == 1 ? 7 : 8; }
+/* 16 bytes at fs:[0]: the word behind the pointer is the host's too (its table of thread-local storage), here the first thing a thread does.
+ * p: zeros, else ones. The load reads the host's data, not {0, 0} as on Windows (docs/arch/process.md) */
+static codefn load_8, wide[2];
+static DWORD WINAPI wide_storer(void *p)
+{
+    ULONG_PTR (*word)(void) = (ULONG_PTR (*)(void))(void *)load_8, before = word();
+    struct store s = { .f = wide[p != NULL], .arg = 0, .at = 4, .len = 4 }, l = null_load;
+    do_store(&s); do_store(&l);
+    return word() == before && l.calls == 1 ? 7 : 8;
+}
 static void store_0(void)
 {
     static struct form none = { "fs.nothing", NULL, 0 };
@@ -479,6 +496,12 @@ static void store_0(void)
     step = "stores, five threads";
     for (i = 0; i < 5; i++) t[i] = CreateThread(NULL, 0, storer, (void *)(ULONG_PTR)(i & 1), 0, NULL);
     for (i = 0; i < 5; i++) { CHECKX(WaitForSingleObject(t[i], 20000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[i], &x)); if (!blind) CHECKX(x, 0); CloseHandle(t[i]); }
+    step = "store, 16 bytes";
+    load_8 = CODE(0x64, 0x48, 0x8B, 0x04, 0x25, 8, 0, 0, 0); wide[0] = CODE(0x66, 0x0F, 0xEF, 0xC0, 0x64, 0x0F, 0x11, 0x01); wide[1] = CODE(0x66, 0x0F, 0x76, 0xC0, 0x64, 0x0F, 0x11, 0x01);
+    for (i = 0; i < 2; i++) {
+        t[0] = CreateThread(NULL, 0, wide_storer, (void *)(ULONG_PTR)i, 0, NULL);
+        CHECKX(WaitForSingleObject(t[0], 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t[0], &x)); CHECKX(x, 7); CloseHandle(t[0]);
+    }
     /* a load reads the host's data instead of raising {0, 0} (docs/arch/process.md); nothing may break */
     step = "load";
     { struct store l = { .f = CODE(0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0), .len = 9 }; do_store(&l); }
@@ -534,26 +557,283 @@ static double copy_ns(void)
     }
     return best * 1e9 / (double)f.QuadPart / 200;
 }
+/* the instruction being known, a new thread is as fast as any and still gets its violation */
+static DWORD WINAPI new_thread(void *p) { *(double *)p = copy_ns(); do_store(&lone); return 7; }
+/* A thread that starts when the stores are known has breakpoints at them, no watchpoint; these stores were lost there (review of a75b0ade8).
+ * pair: two stores, one directly behind the other */
+static struct store pair;
+static void check_calls(struct store *s, int calls)
+{
+    int i = s->calls;
+    CHECKX(i, calls);
+    if (i != calls) return;
+    s->calls = 1; check_store(s); s->calls = i;
+}
+static void run(const char *what, DWORD (WINAPI *f)(void *), void *arg)
+{
+    DWORD x = 0;
+    HANDLE t = CreateThread(NULL, 0, f, arg, 0, NULL);
+    step = what;
+    CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7); CloseHandle(t);
+}
+/* bug: the resume flag of the violation's context switched the breakpoint off, for the same instruction and for the one directly behind it */
+static DWORD WINAPI resumer(void *p)
+{
+    struct store s = p ? pair : stores[0];
+    s.again = !p;
+    do_store(&s); check_calls(&s, 2);
+    return 7;
+}
+/* bug: so did the one in the frame of a signal that came while the breakpoint's was handled */
+static volatile LONG stored, seen_stores;
+static DWORD WINAPI raiser(void *p)
+{
+    struct store s = stores[0];
+    (void)p;
+    for (go = 1; !stop; stored++) { do_store(&s); seen_stores += s.calls; }
+    return 7;
+}
+static void suspended(void)
+{
+    HANDLE t;
+    DWORD end, x = 0;
+    volatile unsigned n;
+    unsigned k = 0;
+    int i;
+    step = "a store loop, suspended again and again";
+    for (i = 0; i < 5; i++) {   /* (a thread lost one: from then on it had the watchpoint) */
+        go = stop = stored = seen_stores = 0;
+        t = CreateThread(NULL, 0, raiser, NULL, 0, NULL);
+        while (!go) Sleep(0);
+        for (end = GetTickCount() + 60; (int)(end - GetTickCount()) > 0 || (stored <= 50 && (int)(end + 5000 - GetTickCount()) > 0); ) {
+            LONG was = stored;
+            SuspendThread(t); ResumeThread(t);
+            while (stored == was && (int)(end + 5000 - GetTickCount()) > 0) ;   /* (it runs again, then a moment anywhere in the loop) */
+            k = k * 1103515245 + 12345;
+            for (n = (k >> 16) % 8000; n; n--) ;
+        }
+        stop = 1;
+        CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7); CloseHandle(t);
+        CHECK(stored > 50); CHECKX(seen_stores, stored);
+    }
+}
+/* bug: the program's debug registers took one place too many, and all breakpoints were gone, for good. p: the watchpoint is open too */
+static volatile ULONG_PTR dr_var[2][3];
+static DWORD WINAPI three_registers(void *p)
+{
+    volatile ULONG_PTR *var = dr_var[p != NULL];
+    struct store first = null_store, s = stores[0], two = pair, w = { .f = p ? CODE(0x48, 0x89, 0x09) : CODE(0x48, 0x89, 0x49, 0), .arg = (ULONG_PTR)&var[1] };
+    CONTEXT c;
+    int i;
+    if (p) do_store(&first);
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)&var[0]; c.Dr1 = (ULONG_PTR)&var[1]; c.Dr2 = (ULONG_PTR)&var[2]; c.Dr7 = 0x09990015;   /* writes, 8 bytes */
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    for (i = 0; i < 2; i++) {
+        do_store(&s); check_calls(&s, 1); do_store(&two); check_calls(&two, 2);
+        do_store(&w); CHECKX(w.calls, 1); CHECKX(w.rec.ExceptionCode, EXCEPTION_SINGLE_STEP);
+        if (!i) Sleep(900);   /* (longer than the watchpoint's time) */
+    }
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    do_store(&two); check_calls(&two, 2); do_store(&s); check_calls(&s, 1);
+    return 7;
+}
+/* the program's own breakpoint at such a store is hit first, then the store raises */
+static DWORD WINAPI own_breakpoint(void *p)
+{
+    struct store s = stores[0];
+    CONTEXT c;
+    (void)p;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS; c.Dr0 = (ULONG_PTR)(void *)s.f; c.Dr7 = 1;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    do_store(&s); check_calls(&s, 2);
+    return 7;
+}
+/* bug: other code at the address of a known store cost a signal at each run. Then the store is there again */
+static double run_ns(codefn f)
+{
+    LARGE_INTEGER q, a, b;
+    double best = 1e18;
+    int i, k;
+    QueryPerformanceFrequency(&q);
+    for (k = 0; k < 5; k++) {
+        QueryPerformanceCounter(&a);
+        for (i = 0; i < 5000; i++) f(1);
+        QueryPerformanceCounter(&b);
+        if ((double)(b.QuadPart - a.QuadPart) < best) best = (double)(b.QuadPart - a.QuadPart);
+    }
+    return best * 1e9 / (double)q.QuadPart / 5000;
+}
+static DWORD WINAPI other_code(void *p)
+{
+    struct store s = stores[0];
+    static const BYTE plain[9] = { 0x48, 0x8B, 0xC1, 0x48, 0x8B, 0xC1, 0x48, 0x8B, 0xC1 };
+    BYTE was[9];
+    double there, here;
+    (void)p;
+    memcpy(was, (void *)s.f, 9); memcpy((void *)s.f, plain, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    there = run_ns(s.f); here = run_ns(emit(plain, 9));
+    printf("other code at the address %.0f ns, elsewhere %.0f ns\n", there, here); CHECK(there < here * 10 + 50);
+    memcpy((void *)s.f, was, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    do_store(&s); check_calls(&s, 1);
+    /* the store comes back after the watchpoint's time (bug: the breakpoint there stayed off, the store was lost) */
+    memcpy((void *)s.f, plain, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    s.f(1); Sleep(900);
+    memcpy((void *)s.f, was, 9); FlushInstructionCache(GetCurrentProcess(), (void *)s.f, 9);
+    do_store(&s); check_calls(&s, 1);
+    return 7;
+}
+/* The race of suspended() without luck: the hook sends the thread this signal while the breakpoint's is handled: it comes right before the store */
+typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
+static guard_t guard;
+static DWORD WINAPI signalled(void *p)
+{
+    struct store s = stores[0];
+    CHECKX(guard(NULL, p, 0x7E57000B), 0);
+    do_store(&s); check_calls(&s, 1);
+    CHECKX(guard(NULL, NULL, 0x7E57000B), 1);   /* (it was sent) */
+    return 7;
+}
+static void known_stores(void)
+{
+    HANDLE t;
+    run("SIGRTMIN + 4, a suspension's, before the store", signalled, (void *)4);
+    run("SIGRTMIN + 6, the timer's, before the store", signalled, (void *)6);
+    run("once more", resumer, NULL);
+    run("one directly behind the other", resumer, (void *)1);
+    suspended();
+    run("the program's breakpoint there", own_breakpoint, NULL);
+    step = "three debug registers";
+    t = CreateThread(NULL, 0, three_registers, NULL, 0, NULL);
+    run("three debug registers", three_registers, (void *)1);
+    CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CloseHandle(t);
+    /* a store that is new long after the others: the first one is lost (docs/arch/process.md), from then on every one raises */
+    lone = stores[2]; run("a late store", lone_storer, NULL);
+    lone = stores[3]; run("the next late store", lone_storer, NULL); check_store(&lone);
+    run("other code at the address", other_code, NULL);
+}
+/* The CPU has four places: the program's registers and the breakpoints at the known stores can fill them all, and a caught store at address 0
+ * asks for the watchpoint (bug: it was refused then, for good, and no store by a new instruction raised any more).
+ * p: 0 three registers, a new store; 1 the program's breakpoint at the known store and two registers; 2 one register, a new store */
+static DWORD WINAPI full(void *p)
+{
+    static volatile ULONG_PTR var[3][3];
+    size_t what = (size_t)p;
+    volatile ULONG_PTR *v = var[what];
+    struct store first = null_store, s = stores[what == 0 ? 2 : what == 1 ? 0 : 4];
+    CONTEXT c;
+    int i;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = what == 1 ? (ULONG_PTR)(void *)s.f : (ULONG_PTR)&v[0]; c.Dr1 = (ULONG_PTR)&v[1]; c.Dr2 = (ULONG_PTR)&v[2];
+    c.Dr7 = what == 0 ? 0x09990015 : what == 1 ? 0x09900015 : 0x00090001;
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    do_store(&first); check_null_store(&first);
+    for (i = 0; i < 5; i++) { do_store(&s); check_calls(&s, what == 1 ? 2 : 1); }
+    return 7;
+}
+static int descriptors(void)
+{
+    WIN32_FIND_DATAA d;
+    HANDLE h = FindFirstFileA("Z:\\proc\\self\\fd\\*", &d);
+    int n = 0;
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE) { do n++; while (FindNextFileA(h, &d)); FindClose(h); }
+    return n;
+}
+/* Another thread opens this one's watchpoint at the same moment (bug: two were open, and one stayed for good) */
+static DWORD WINAPI opened_twice(void *p)
+{
+    int before, i;
+    (void)p;
+    descriptors(); before = descriptors();
+    CHECKX(guard(NULL, (void *)1, 0x7E570009), 0);
+    do_store(&null_store); check_null_store(&null_store);
+    CHECKX(guard(NULL, NULL, 0x7E570009), 1);
+    CHECKX(descriptors(), before + 1);
+    for (i = 0; i < 100 && descriptors() != before; i++) Sleep(20);   /* its time runs out */
+    CHECKX(descriptors(), before);
+    return 7;
+}
+/* The watchpoint is open, there is a new reason for it, and right then its timer's signal comes (p 2), or two of a timer that is not its own (3):
+ * it stays (bug: the next store by an instruction that is not known raised nothing) */
+static DWORD WINAPI ticked(void *p)
+{
+    struct store s = stores[(size_t)p + 3];
+    CHECKX(guard(NULL, p, 0x7E570009), 0);   /* (it is open since the thread began, more stores are known than places: nothing has asked for it since) */
+    do_store(&null_store); check_null_store(&null_store);
+    CHECKX(guard(NULL, NULL, 0x7E570009), 1);
+    do_store(&s); check_store(&s);
+    return 7;
+}
+static int places(void)
+{
+    struct store s;
+    make_stores(); s = stores[0];
+    form = "fs.nothing"; step = "places";
+    guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
+    if (no_watchpoint()) { printf("SEGMENT PLACES SKIP\n"); return 0; }
+    run("opened by two at once", opened_twice, NULL); step = "places";
+    do_store(&null_store); do_store(&s); check_store(&s);   /* one is known */
+    Sleep(500);                                             /* (a new thread has the watchpoint too for this time) */
+    run("one known store, the program's breakpoint there and two registers", full, (void *)1);
+    run("one known store, three registers", full, (void *)0);
+    s = stores[3]; step = "places";
+    do_store(&null_store); do_store(&s); check_store(&s);   /* three */
+    Sleep(500);
+    run("three known stores, one register", full, (void *)2);
+    run("its timer's signal while there is a new reason", ticked, (void *)2);
+    run("another timer's signals", ticked, (void *)3);
+    if (!fails) printf("SEGMENT PLACES OK\n");
+    return fails != 0;
+}
+/* A program that writes to address 0 again and again and never through FS (bug: each of them kept the watchpoint) */
+static DWORD WINAPI null_writer(void *p)
+{
+    int i;
+    do_store(&null_store); check_null_store(&null_store);
+    Sleep(250);
+    for (i = 0; i < 31; i++) { do_store(&null_store); check_null_store(&null_store); }
+    *(double *)p = copy_ns();
+    return 7;
+}
 static int window(void)
 {
-    typedef DWORD (WINAPI *guard_t)(void *, void *, DWORD);
-    guard_t guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
+    HANDLE t;
     double before, after;
     int i, blind = no_watchpoint();
     struct store s;
     make_stores(); s = stores[0];
     form = "fs.nothing"; step = "window";
+    guard = (guard_t)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaSehGuardTest");
     CHECK(guard && guard(NULL, (void *)400, 0x7E570007) == 0);
     before = copy_ns();
     for (i = 0; i < 50; i++) do_store(&null_load);
     after = copy_ns();
     printf("4 KB: %.0f ns, after caught loads %.0f ns", before, after); CHECK(after < before * 5);
-    for (i = 0; i < 9; i++) { do_store(&null_store); check_null_store(&null_store); do_store(&s); if (!blind) check_store(&s); Sleep(100); }   /* longer than the time: it stays */
+    run("stores at address 0, none through FS", null_writer, &after); step = "window";
+    printf(", after caught stores %.0f ns", after); CHECK(after < before * 5);
+    for (i = 0; i < 9; i++) { do_store(&null_store); check_null_store(&null_store); do_store(&s); if (!blind) check_store(&s);
+        if (!i) {   /* bug: one store known, a new thread had no watchpoint: another one there raised nothing */
+            pair = (struct store){ .name = "two stores", .f = CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0, 0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0), .arg = 0, .at = 9, .len = 9 };
+            lone = pair; run("a new thread, another store", lone_storer, NULL);
+            do_store(&pair);
+            if (!blind) { check_calls(&lone, 2); check_calls(&pair, 2); }
+            step = "window";
+        }
+        Sleep(100); }   /* longer than the time: it stays */
+    lone = stores[0];
+    t = CreateThread(NULL, 0, new_thread, &after, 0, NULL);
+    CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CloseHandle(t);
+    printf(", a new thread %.0f ns", after); CHECK(after < before * 5);
+    if (!blind) check_store(&lone);
     Sleep(1000);
     after = copy_ns();
     printf(", after the time %.0f ns\n", after); CHECK(after < before * 5);
     do_store(&null_store); do_store(&s);
     if (!blind) check_store(&s);
+    if (!blind) known_stores();
     if (!fails) printf("SEGMENT WINDOW OK\n");
     return fails != 0;
 }
@@ -576,6 +856,15 @@ static void store_0(void)
     none.f = CODE(0x90);
     F = &none; form = none.name; step = "store";
     for (k = 0; k < 3; k++) for (i = 0; i < 2; i++) { struct store s = { .f = f[i], .arg = 0, .len = 7 }; do_store(&s); api(); faults(); CHECKX(s.calls, 0); }
+    /* 8 bytes: the word behind the pointer is the host's too, its table of thread-local storage (bug: it kept the program's) */
+    step = "store, 8 bytes";
+    {
+        struct store s = { .f = CODE(0x66, 0x0F, 0x76, 0xC0, 0x65, 0x66, 0x0F, 0xD6, 0x05, 0, 0, 0, 0), .len = 9, .at = 4 };   /* pcmpeqd xmm0, xmm0; movq gs:[0], xmm0 */
+        codefn word = CODE(0x65, 0xA1, 4, 0, 0, 0);
+        ULONG_PTR before = word(0);
+        do_store(&s); api(); faults();
+        CHECKX(word(0), before); CHECKX(s.calls, 0);
+    }
 }
 /* FS in 32-bit code is the TEB: these end the process (or not), as the rows say */
 static int die(const char *row)
@@ -637,6 +926,136 @@ static void rows(void)
 }
 #endif
 
+/* The program's own violation in a host function, some time after such a store (bug: a null pointer lies near the small number that was stored and
+ * was taken for an address of the host's thread data: no exception, for good) */
+static void *(__cdecl *volatile copy)(void *, const void *, size_t);
+static size_t (__cdecl *volatile length)(const char *);
+static ULONG_PTR __fastcall copy_1(ULONG_PTR from) { char b[4]; copy(b, (const void *)from, 1); return 0; }
+static ULONG_PTR __fastcall length_of(ULONG_PTR s) { return length((const char *)s); }
+static void own_violation(codefn f)
+{
+    veh_mode = 2; veh_calls = 0;
+    CHECKX(guarded(f, 0), 1);
+    CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, EXCEPTION_ACCESS_VIOLATION); CHECKX(seen.ExceptionInformation[0], 0); CHECKX(seen.ExceptionInformation[1], 0);
+    veh_mode = 0;
+}
+/* f(a, b, c) with v in the registers that a call keeps: the bits that are different afterwards */
+ULONG_PTR __cdecl kept(void *f, ULONG_PTR a, ULONG_PTR b, ULONG_PTR c, ULONG_PTR v) __asm__("kept");
+#ifdef _WIN64
+__asm__(".text\n.globl kept\nkept:\npush %rbx\npush %rsi\npush %rdi\npush %rbp\npush %r12\npush %r13\npush %r14\npush %r15\nsubq $40, %rsp\n"
+        "movq %rcx, %rax\nmovq %rdx, %rcx\nmovq %r8, %rdx\nmovq %r9, %r8\nmovq 0x90(%rsp), %rbx\n"
+        "movq %rbx, %rsi\nmovq %rbx, %rdi\nmovq %rbx, %rbp\nmovq %rbx, %r12\nmovq %rbx, %r13\nmovq %rbx, %r14\nmovq %rbx, %r15\ncall *%rax\n"
+        "movq 0x90(%rsp), %rcx\nxorq %rcx, %rbx\nmovq %rbx, %rax\nxorq %rcx, %rsi\norq %rsi, %rax\nxorq %rcx, %rdi\norq %rdi, %rax\nxorq %rcx, %rbp\norq %rbp, %rax\n"
+        "xorq %rcx, %r12\norq %r12, %rax\nxorq %rcx, %r13\norq %r13, %rax\nxorq %rcx, %r14\norq %r14, %rax\nxorq %rcx, %r15\norq %r15, %rax\n"
+        "addq $40, %rsp\npop %r15\npop %r14\npop %r13\npop %r12\npop %rbp\npop %rdi\npop %rsi\npop %rbx\nret\n");
+#else
+__asm__(".text\n.globl kept\nkept:\npush %ebp\nmovl %esp, %ebp\npush %ebx\npush %esi\npush %edi\n"
+        "movl 24(%ebp), %ebx\nmovl %ebx, %esi\nmovl %ebx, %edi\npushl 20(%ebp)\npushl 16(%ebp)\npushl 12(%ebp)\ncall *8(%ebp)\n"
+        "movl 24(%ebp), %ecx\nxorl %ecx, %ebx\nmovl %ebx, %eax\nxorl %ecx, %esi\norl %esi, %eax\nxorl %ecx, %edi\norl %edi, %eax\n"
+        "leal -12(%ebp), %esp\npop %edi\npop %esi\npop %ebx\npop %ebp\nret\n");   /* (stdcall, cdecl) */
+#endif
+#ifdef _WIN64
+/* The FS base is an address of the program's own memory during a call that uses errno, or waits; its first and third word differ. A call may
+ * raise (it reads the program's words, docs/arch/process.md), the process lives. Bug: the host's base came back in the middle of a function
+ * whose stack check value was read through the other one: "stack smashing detected" */
+static ULONG_PTR __fastcall on_own_base(ULONG_PTR what)
+{
+    static ULONG_PTR block[0x4000];
+    static HANDLE ev;
+    long (__cdecl *to_long)(const char *, char **, int) = (long (__cdecl *)(const char *, char **, int))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "strtol");
+    codefn base = CODE(0xF3, 0x48, 0x0F, 0xAE, 0xD1);
+    ULONG_PTR r;
+    if (!ev) ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+    block[0x2000] = 0x100; block[0x2002] = 0x200;
+    base((ULONG_PTR)&block[0x2000]);
+    r = what ? WaitForSingleObject(ev, 5) : (ULONG_PTR)to_long("77", NULL, 10);
+    base(0);
+    CHECKX(r, what ? WAIT_TIMEOUT : 77);
+    return 0;
+}
+static DWORD WINAPI own_base_calls(void *p)
+{
+    ULONG_PTR i;
+    (void)p;
+    for (i = 0; i < 2; i++) { guarded(on_own_base, i); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); }
+    return 7;
+}
+#endif
+/* A store at address 0 of the segment that nothing sees (x64: the program has all four debug registers) while a host function has the address of
+ * its thread data in more than one place. Bug: only the first of them was put right: _wfopen of a missing file and a locale's name were an
+ * access violation, and the end of a 32-bit thread took the process with it */
+static DWORD WINAPI unseen(void *p)
+{
+    static volatile ULONG_PTR var[4];
+    codefn over = sizeof(void *) == 8 ? CODE(0x64, 0x48, 0x89, 0x0C, 0x25, 0, 0, 0, 0) : CODE(0x65, 0x89, 0x0D, 0, 0, 0, 0);
+    CONTEXT c;
+    int i;
+    memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    c.Dr0 = (ULONG_PTR)&var[0]; c.Dr1 = (ULONG_PTR)&var[1]; c.Dr2 = (ULONG_PTR)&var[2]; c.Dr3 = (ULONG_PTR)&var[3]; c.Dr7 = 0x55 | (sizeof(void *) == 8 ? 0x99990000 : 0xDDDD0000);
+    CHECK(SetThreadContext(GetCurrentThread(), &c));
+    if (p) {
+        static ULONG_PTR block[0x8000];   /* (the pointer to it can be read: no fault says that it is wrong) */
+        for (i = 0; i < 0x8000; i++) block[i] = 0x10;
+        over((ULONG_PTR)&block[0x4000]); CHECK(GetVersion());   /* (bug: the relay's trampoline went through its variable in there) */
+        for (i = -300; i >= -49000; i -= 2500) {   /* (bug: a register of the program with such a number was taken for an address too) */
+            over(0); CHECKX(kept((void *)DeleteObject, 0x1234, 0, 0, (ULONG_PTR)(LONG_PTR)i), 0);
+            over(0); CHECKX(kept((void *)strtoul, (ULONG_PTR)"99999999999999999999999", 0, 10, (ULONG_PTR)(LONG_PTR)i), 0);
+        }
+        over(1); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+        own_violation(copy_1); Sleep(1200); own_violation(copy_1);
+        over(0x100); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); own_violation(length_of);
+        {
+            static EXCEPTION_RECORD r = { .ExceptionCode = 0xE0001440 };
+            void (WINAPI *raise)(EXCEPTION_RECORD *) = (void (WINAPI *)(EXCEPTION_RECORD *))(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlRaiseException");
+            veh_mode = 1; veh_calls = 0;   /* (it goes on) */
+            over(0x10010); raise(&r); CHECKX(veh_calls, 1); CHECKX(seen.ExceptionCode, 0xE0001440);
+            over(0x10010); RaiseException(0xE0001440, 0, 0, NULL); CHECKX(veh_calls, 2); CHECKX(seen.ExceptionCode, 0xE0001440);
+            veh_mode = 0;
+        }
+        over(0); OutputDebugStringA("q1440");   /* (bug, x86: a register with the offset of a variable was taken for its address) */
+        over(0); CHECK(!_wfopen(L"C:\\q1440\\none\\x", L"r"));
+        { FILE *f; over(0); f = tmpfile(); CHECK(f); if (f) fclose(f); }   /* (errno kept in a register while another function used it) */
+        over(0); CHECK(IsValidLocaleName(L"de-DE")); over(0); CHECK(!IsValidLocaleName(L"q1440"));   /* (a loop over an array of its thread) */
+        for (i = 0; i < 2; i++) { HDC dc; over(0); dc = CreateCompatibleDC(NULL); CHECK(dc); over(0); CHECK(DeleteDC(dc)); }   /* (addresses of two variables, x86: one on the stack, then read under a lock) */
+        over(0); CHECK(!CreateDirectoryW(L"C:\\windows", NULL)); CHECKX(GetLastError(), ERROR_ALREADY_EXISTS);   /* (the look at the registers fails and keeps errno) */
+        /* the value is near the numbers that are in registers: they stay (seen while this was repaired) */
+        for (i = 1; i < 0x10000; i += 0x123) { over((ULONG_PTR)i); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES); CHECKX(GetLastError(), ERROR_PATH_NOT_FOUND); }
+    }
+    over(0);
+    return 7;
+}
+static void unseen_stores(void)
+{
+    ULONG_PTR i;
+    form = "nothing"; step = "a store that nothing sees";
+    copy = (void *(__cdecl *)(void *, const void *, size_t))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "memcpy");
+    length = (size_t (__cdecl *)(const char *))(void *)GetProcAddress(GetModuleHandleA("msvcrt.dll"), "strlen");
+    for (i = 0; i < 2; i++) {
+        DWORD x = 0;
+        HANDLE t = CreateThread(NULL, 0, unseen, (void *)i, 0, NULL);
+        CHECKX(WaitForSingleObject(t, 5000), WAIT_OBJECT_0); CHECK(GetExitCodeThread(t, &x)); CHECKX(x, 7); CloseHandle(t);
+    }
+}
+/* Signals from outside (tests/run_tests.sh) while the program writes FS (x64), GS (i386) and calls: bug: one between the host's fault and its
+ * handler put the register right first, the handler found nothing to repair, and the program got the fault */
+static int storm(void)
+{
+    codefn write = sizeof(void *) == 8 ? CODE(0x8E, 0xE1) : CODE(0x8E, 0xE9);   /* mov fs, ecx; mov gs, ecx */
+    codefn over = sizeof(void *) == 8 ? write : CODE(0x65, 0x89, 0x0D, 0, 0, 0, 0);   /* mov gs:[0], ecx (x64 raises a violation there) */
+    DWORD n, end;
+    int loops = 0;
+    form = "storm";
+    AllocConsole();
+    CHECK(GetNumberOfConsoleInputEvents(CreateFileA("CONIN$", GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL), &n));   /* (from here on the runtime handles SIGWINCH) */
+    for (end = GetTickCount() + 1000; (int)(end - GetTickCount()) > 0; loops++) {
+        write(0); SetLastError(5); CHECKX(GetLastError(), 5);
+        write(0); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+        over(0); CHECKX(GetFileAttributesW(L"C:\\q1440\\none"), INVALID_FILE_ATTRIBUTES);
+    }
+    printf("%d loops\n", loops);
+    if (!fails) printf("SEGMENT STORM OK\n");
+    return fails != 0;
+}
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -644,13 +1063,14 @@ int main(int argc, char **argv)
     code = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
     own[0] = own[256] = 0x51AB51AB;
     make_forms();
+    if (argc > 1 && !strcmp(argv[1], "storm")) return storm();
 #ifndef _WIN64
     if (argc > 1) return die(argv[1]);
 #endif
     AddVectoredExceptionHandler(1, veh);
     tls_store = TlsAlloc();
 #ifdef _WIN64
-    if (argc > 1) return (void)argv, window();
+    if (argc > 1) return strcmp(argv[1], "places") ? window() : places();
 #endif
     main_fiber = ConvertThreadToFiber(NULL);
     CHECK(main_fiber);
@@ -659,11 +1079,14 @@ int main(int argc, char **argv)
 #ifdef _WIN64
     own_base(0);
     own_base(1);
+    if (IsProcessorFeaturePresent(22)) { form = "fs.wrbase_own"; run("strtol, WaitForSingleObject", own_base_calls, NULL); }
     base_0();
     store_0();
     debug_registers();
+    unseen_stores();
 #else
     store_0();
+    unseen_stores();
     rows();
 #endif
     if (fails) printf("%d failures\n", fails);

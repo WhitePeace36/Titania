@@ -43,6 +43,8 @@
 #include "util/filetime.h"
 #include "util/poll_eintr.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
+#include "seh_diag.h"
 #include "nt_internal.h"
 #include "module_lookup.h"
 struct SD_;
@@ -2568,11 +2570,22 @@ static pthread_mutex_t dr_lock = PTHREAD_MUTEX_INITIALIZER;
 /* The program's store at fs:0 (sig_entry.h) is seen by a fifth breakpoint of the runtime's, reported directly behind the store,
  * before any host code runs. Dr0-3 are the program's: when it needs all four, this one gives way.
  * While it is there the thread is slow: "rep movsb" 30 times (the CPU's fast copy is off), a caught violation 1.6 us, a thread switch
- * 0.5 us. So only a thread has it that stored at address 0 and caught that, or that starts in a program which has stored at fs:0
- * before; and it goes when tt_fs_watch_ms pass without either. */
+ * 0.5 us. So only a thread has it that stored at address 0 and caught that, and it goes when tt_fs_watch_ms pass without another one.
+ * What it finds is remembered: a breakpoint at the instruction itself is hit before the store and costs the thread switch only. All
+ * later threads start with those; with the watchpoint too while no such instruction is known, for the same time after the last new
+ * one, and for good when there are more of them than breakpoints or one was missed. */
 #ifdef __x86_64__
-unsigned tt_fs_watch_ms = 10000;
-static bool fs_watch_shut(tt_sig_top *top)   /* true: it was open */
+unsigned tt_fs_watch_ms = 3000;
+static tt_sig_top *sig_top_of_thread(tt_thread *t)   /* null: it has none yet, or no more */
+{
+    uint8_t *teb = __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE);
+    return teb ? (tt_sig_top *)teb - 1 : NULL;
+}
+static constexpr unsigned fs_sites = sizeof tt_sig_top::site / sizeof(int);
+static uintptr_t fs_site[fs_sites];
+static uint64_t fs_site_new;   /* when the last one was found */
+static bool fs_site_more;
+static bool fs_data_shut(tt_sig_top *top)   /* true: it was open */
 {
     int old = __atomic_load_n(&top->watch, __ATOMIC_ACQUIRE);
     const int timer = top->timer;   /* (read before: the thread may open the next one right after the exchange) */
@@ -2581,17 +2594,121 @@ static bool fs_watch_shut(tt_sig_top *top)   /* true: it was open */
     close(old - 1);
     return true;
 }
-void tt_fs_watch_open(tt_sig_top *top)
+static bool fs_site_shut(tt_sig_top *top)   /* the last breakpoint at a known store; true: there was one */
 {
-    top->again = 1;
-    if (__atomic_load_n(&top->watch, __ATOMIC_RELAXED)) return;
+    for (unsigned i = fs_sites; i--; ) {
+        int old = __atomic_load_n(&top->site[i], __ATOMIC_ACQUIRE);
+        if (old > 0 && __atomic_compare_exchange_n(&top->site[i], &old, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) { close(old - 1); return true; }
+    }
+    return false;
+}
+static void fs_watch_shut(tt_sig_top *top) { fs_data_shut(top); while (fs_site_shut(top)) ; }
+/* The breakpoints at the known stores, for the thread itself (tid 0) or one that stands still. No place for all of them, the program
+ * uses its debug registers: the watchpoint, which sees every store, in the place of one */
+static void fs_sites_open(tt_sig_top *top, pid_t tid)
+{
     const int e = errno;
-    int fd = dr_open(0, top->base, 1, 2 /* 8 bytes */, TT_FS_WATCH - 1);
+    bool all = true;
+    for (unsigned i = 0; i < fs_sites && __atomic_load_n(&top->watch, __ATOMIC_RELAXED) >= 0; i++) {
+        const uintptr_t pc = __atomic_load_n(&fs_site[i], __ATOMIC_ACQUIRE);
+        if (!pc) break;
+        if (__atomic_load_n(&top->site[i], __ATOMIC_RELAXED)) continue;
+        const int fd = dr_open(tid, pc, 0, 0, TT_FS_SITE - 1);
+        if (fd < 0) all = false;
+        else if (int old = __atomic_exchange_n(&top->site[i], fd + 1, __ATOMIC_ACQ_REL); old > 0) close(old - 1);
+    }
+    if (!all) tt_fs_watch_open(top, tid);
+    errno = e;
+}
+void tt_fs_site_add(tt_sig_top *top, uintptr_t pc)
+{
+    for (unsigned i = 0; i < fs_sites; i++) {
+        uintptr_t is = __atomic_load_n(&fs_site[i], __ATOMIC_ACQUIRE);
+        if (!is) {
+            __atomic_store_n(&fs_site_new, tt_monotonic_100ns(), __ATOMIC_RELEASE);
+            __atomic_compare_exchange_n(&fs_site[i], &is, pc, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        }
+        if (is && is != pc) continue;
+        if (top->site[i] < 0) top->site[i] = 0;
+        return fs_sites_open(top, 0);
+    }
+    __atomic_store_n(&fs_site_more, true, __ATOMIC_RELAXED);
+    top->again = 1;   /* (no breakpoint for this one: the watchpoint is still needed) */
+}
+/* Other code is at pc by now: no more signals from there, and the store may be somewhere else */
+void tt_fs_site_gone(tt_sig_top *top, uintptr_t pc)
+{
+    for (unsigned i = 0; i < fs_sites; i++)
+        if (__atomic_load_n(&fs_site[i], __ATOMIC_ACQUIRE) == pc) if (int old = __atomic_exchange_n(&top->site[i], -1, __ATOMIC_ACQ_REL); old > 0) close(old - 1);
+    tt_fs_watch_open(top);
+}
+/* A store that nothing saw. In a thread with the breakpoints its instruction is not one of those: threads get both from now on */
+void tt_fs_site_missed(tt_sig_top *top)
+{
+    if (!top->watch && top->site[0]) { __atomic_store_n(&fs_site_more, true, __ATOMIC_RELAXED); tt_fs_lost_note(); }
+    fs_sites_open(top, 0);
+    tt_fs_watch_open(top);
+}
+/* The number + 1 of the program's own breakpoint at pc, in this thread */
+int tt_dr_exec(uintptr_t pc)
+{
+    const tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr;
+    const uint32_t dr7 = t ? __atomic_load_n(&t->dr7, __ATOMIC_ACQUIRE) : 0;
+    for (int i = 0; i < 4; i++) if ((dr7 >> (2 * i) & 1) && !(dr7 >> (16 + 4 * i) & 3) && __atomic_load_n(&t->dr[i], __ATOMIC_RELAXED) == pc) return i + 1;
+    return 0;
+}
+/* The program goes on at pc with the resume flag, which switches every breakpoint there off for one instruction, and with the host's FS
+ * base. true: the flag has to go, a known store is there. (Not with a breakpoint of the program's own there, it would be hit for
+ * ever: the watchpoint sees the store then) */
+bool tt_fs_resume(tt_sig_top *top, uintptr_t pc)
+{
+    if (!top && tt_thread_has_teb()) top = sig_top_of_thread(tt_current());
+    for (unsigned i = 0; top && i < fs_sites; i++) {
+        if (__atomic_load_n(&top->site[i], __ATOMIC_RELAXED) <= 0 || __atomic_load_n(&fs_site[i], __ATOMIC_RELAXED) != pc) continue;
+        if (!tt_dr_exec(pc)) return true;
+        tt_fs_watch_open(top);
+    }
+    return false;
+}
+void tt_fs_watch_start(tt_sig_top *top)
+{
+    fs_sites_open(top, 0);
+    /* (where one new store was found, a moment ago, there may be more) */
+    if (!__atomic_load_n(&fs_site[0], __ATOMIC_ACQUIRE) || __atomic_load_n(&fs_site_more, __ATOMIC_RELAXED) ||
+        tt_monotonic_100ns() - __atomic_load_n(&fs_site_new, __ATOMIC_ACQUIRE) < tt_fs_watch_ms * (uint64_t)10000) tt_fs_watch_open(top);
+}
+/* tests/test_segment_registers_1440.c, once: 1 opens the watchpoint again while it is being opened, as another thread does; where it is open
+ * already 2 sends the signal of its timer, 3 that of a timer of somebody else's twice */
+int tt_fs_open_test;
+__attribute__((noinline, cold)) static void fs_open_test_signal(const tt_sig_top *top)
+{
+    sigset_t m;
+    sigemptyset(&m); sigaddset(&m, SIG_STACKDUMP);
+    pthread_sigmask(SIG_UNBLOCK, &m, NULL);   /* (it comes right here, not when the fault handler is through) */
+    siginfo_t q = {};
+    q.si_signo = SIG_STACKDUMP; q.si_code = SI_TIMER; q.si_timerid = tt_fs_open_test == 2 ? top->timer : ~top->timer;
+    for (int n = tt_fs_open_test; --n; ) syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIG_STACKDUMP, &q);
+    tt_fs_open_test = 0;
+}
+void tt_fs_watch_open(tt_sig_top *top, pid_t tid)
+{
+    top->again = 1;   /* (first: its time may run out right now) */
+    int none = 0;
+    if (!__atomic_compare_exchange_n(&top->watch, &none, FS_WATCH_OPENING, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (__builtin_expect(tt_fs_open_test > 1, 0)) fs_open_test_signal(top);
+        return;
+    }
+    top->again = 0;
+    const int e = errno;
+    if (__builtin_expect(tt_fs_open_test == 1, 0)) { tt_fs_open_test = 0; tt_fs_watch_open(top, tid); }
+    int fd = dr_open(tid, top->base, 1, 2 /* 8 bytes */, TT_FS_WATCH - 1);
+    while (fd < 0 && errno == ENOSPC && fs_site_shut(top)) fd = dr_open(tid, top->base, 1, 2, TT_FS_WATCH - 1);   /* (it sees that store too) */
     if (fd >= 0) {
         struct sigevent ev = {};
-        ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIGTRAP; ev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
-        const struct timespec t = { (time_t)(tt_fs_watch_ms / 1000), (long)(tt_fs_watch_ms % 1000) * 1000000 };
-        const struct itimerspec it = { t, t };
+        ev.sigev_notify = SIGEV_THREAD_ID; ev.sigev_signo = SIG_STACKDUMP; ev._sigev_un._tid = tid ? tid : (pid_t)syscall(SYS_gettid);
+        /* (nothing has been stored there yet, it is a guess: 100 ms, the whole time when it was right) */
+        const unsigned ms = tt_fs_watch_ms, first = tt_fs_stored || ms < 100 ? ms : 100;
+        const struct itimerspec it = { { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000 }, { (time_t)(first / 1000), (long)(first % 1000) * 1000000 } };
         if (syscall(SYS_timer_create, CLOCK_MONOTONIC, &ev, &top->timer) != 0) { const int why = errno; close(fd); fd = -1; errno = why; }
         else syscall(SYS_timer_settime, top->timer, 0, &it, NULL);
     }
@@ -2601,8 +2718,13 @@ void tt_fs_watch_open(tt_sig_top *top)
 void tt_fs_watch_tick(tt_sig_top *top)
 {
     const int e = errno;
-    if (!top->again) fs_watch_shut(top);
+    const bool more = top->again;
     top->again = 0;
+    if (!more) {
+        fs_data_shut(top);
+        for (int &s : top->site) if (s < 0) s = 0;   /* (the store may be there again: one signal when it is not) */
+        fs_sites_open(top, 0);
+    }
     errno = e;
 }
 void tt_fs_watch_end(tt_sig_top *top)
@@ -2611,15 +2733,40 @@ void tt_fs_watch_end(tt_sig_top *top)
     fs_watch_shut(top);
 }
 #endif
-static tt_sig_top *sig_top_of_thread(tt_thread *t)   /* null: it has none yet, or no more */
+/* util/tls_pointer.h: what a signal handler does first, without a signal. The register itself stays: the functions on the stack have read
+ * their stack check value through it (bug: with a base of the program's the process ended, "stack smashing detected") */
+__attribute__((noinline, cold)) void tt_tls_pointer_back(void)
 {
-    uint8_t *teb = TT_64 ? __atomic_load_n(&t->teb, __ATOMIC_ACQUIRE) : NULL;
-    return teb ? (tt_sig_top *)teb - 1 : NULL;
+    ucontext_t uc = {};
+#ifdef __x86_64__
+    uc.uc_mcontext.gregs[REG_RIP] = (greg_t)__builtin_return_address(0);
+#else
+    uc.uc_mcontext.gregs[REG_EIP] = (greg_t)__builtin_return_address(0);
+#endif
+    tt_sig_top *const top = sigaltstack(NULL, &uc.uc_stack) == 0 ? tt_sig_top_of(&uc) : nullptr;
+#ifdef __x86_64__
+    const bool host = top && tt_fs_base() == top->base;
+#else
+    uint16_t gs;
+    __asm__ volatile("movw %%gs, %0" : "=rm"(gs));
+    const bool host = top && gs == tt_host_gs;
+#endif
+    if (host) tt_sig_tcb(top, &uc);
 }
-static bool fs_watch_close(tt_thread *t)   /* true: it was open (i386: never) */
+/* The word between the two pointers, libc's table of the thread-local storage of libraries: the program's store may have reached it, or
+ * libc has made a longer one since a handler last looked. That one has its length in front. */
+void tt_sig_dtv(tt_sig_top *top)
+{
+    const int e = errno;
+    uintptr_t *tcb = (uintptr_t *)top->base, n = 0;
+    if (tt_seh_safe_read(tcb[1] - 2 * sizeof(void *), &n, sizeof n) && n && n < 0x100000) top->dtv = tcb[1];
+    else tcb[1] = top->dtv;
+    errno = e;
+}
+static bool fs_place_free(tt_thread *t)   /* one, for the program's breakpoint. false: there was none (i386: never) */
 {
 #ifdef __x86_64__
-    if (tt_sig_top *top = sig_top_of_thread(t)) return fs_watch_shut(top);
+    if (tt_sig_top *top = sig_top_of_thread(t)) return fs_site_shut(top) || fs_data_shut(top);
 #endif
     (void)t;
     return false;
@@ -2649,15 +2796,18 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c)
         if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
         if (on && t->tid) {
             int fd = dr_open(t->tid, dr[i], rw, len, i);
-            if (fd < 0 && errno == ENOSPC && fs_watch_close(t)) fd = dr_open(t->tid, dr[i], rw, len, i);
+            while (fd < 0 && errno == ENOSPC && fs_place_free(t)) fd = dr_open(t->tid, dr[i], rw, len, i);
             if (fd >= 0) { if (int old = __atomic_exchange_n(&t->dr_fd1[i], fd + 1, __ATOMIC_ACQ_REL)) close(old - 1); }
             else { static int said; if (!said++) tt_log("hardware breakpoints: perf_event_open refused (%s): Dr0-3 are kept but never hit\n", strerror(errno)); }
         }
     }
+#ifdef __x86_64__
     if (tt_sig_top *top = sig_top_of_thread(t)) {   /* (one may be free now) */
         int refused = __atomic_load_n(&top->watch, __ATOMIC_RELAXED);
-        if (refused < 0) __atomic_compare_exchange_n(&top->watch, &refused, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (refused < 0 && refused != FS_WATCH_OPENING) __atomic_compare_exchange_n(&top->watch, &refused, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+        if (__builtin_expect(tt_fs_stored, 0) && t->tid) fs_sites_open(top, t->tid);
     }
+#endif
     for (int i = 0; i < 4; i++) __atomic_store_n(&t->dr[i], dr[i], __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, dr6, __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr7, dr7, __ATOMIC_RELEASE);
@@ -2686,7 +2836,7 @@ void tt_dr_get(tt_thread *t, CONTEXT *c)
 void tt_dr_clear(tt_thread *t)
 {
     tt::ScopedLock l(dr_lock);
-    fs_watch_close(t);
+    while (fs_place_free(t)) ;
     for (int i = 0; i < 4; i++) if (int old = __atomic_exchange_n(&t->dr_fd1[i], 0, __ATOMIC_ACQ_REL)) close(old - 1);
     __atomic_store_n(&t->dr7, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&t->dr6, 0u, __ATOMIC_RELEASE);

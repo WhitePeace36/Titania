@@ -17,6 +17,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#define SIG_STACKDUMP (SIGRTMIN + 6)   /* a thread logs its stack (seh.cpp); with SI_TIMER: tt_fs_watch_tick */
 /* What a handler needs to find the thread data again, right above the signal stack that thread_bind registers: the kernel names
  * that stack in every signal frame. A signal stack of this size with the mark above it is ours. */
 struct alignas(16) tt_sig_top {
@@ -24,8 +25,10 @@ struct alignas(16) tt_sig_top {
     uint64_t mark;
     uintptr_t dtv;     /* what lay at base[1] when a handler last looked */
     int watch;         /* x64: the watchpoint at fs:0 (debugapi.cpp), its descriptor + 1; below 0: refused, -errno */
-    int timer;         /* ... and what ends it */
+    int timer;         /* ... and what ends it, the last one's number; -1: there was none */
     int again;         /* ... unless there was a reason for it in the meantime */
+    int site[3];       /* x64: the breakpoints at the known stores, descriptor + 1; -1: other code is there now */
+    int guessed;       /* x64: the watchpoint was open for a store at address 0 that did not go through FS */
 };
 static constexpr uint64_t TT_SIG_TOP_MARK = 0x6B63615453676953ull;
 static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
@@ -39,22 +42,33 @@ static constexpr size_t TT_SIG_STACK_SIZE = 0x10000 - sizeof(tt_sig_top);
 }
 /* glibc keeps the segment's base in the segment itself, at 0 and 2 (in words): code that takes the address of a thread-local
  * variable reads it there ("mov %fs:0, %rax", errno too). The program can overwrite it, "mov fs:[0], rax" being a store at its
- * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). */
+ * address 0 on Windows (bug: the next host code that read it computed a wrong address; the fault handler itself died of it). Outside of a
+ * signal: util/tls_pointer.h. */
 void tt_sig_tcb_back(tt_sig_top *top, const void *ucv);   /* seh.cpp, seh32.cpp */
+void tt_sig_dtv(tt_sig_top *top);   /* debugapi.cpp: the word between them, which libc changes too */
 [[gnu::always_inline]] static inline void tt_sig_tcb(tt_sig_top *top, const void *ucv)
 {
     const uintptr_t *tcb = (const uintptr_t *)top->base;
-    if (__builtin_expect(tcb[0] == top->base && tcb[2] == top->base, 1)) top->dtv = tcb[1];
-    else tt_sig_tcb_back(top, ucv);
+    if (__builtin_expect(tcb[0] != top->base || tcb[2] != top->base, 0)) tt_sig_tcb_back(top, ucv);
+    else if (__builtin_expect(tcb[1] != top->dtv, 0)) tt_sig_dtv(top);
 }
 
 #ifdef __x86_64__
 #include <asm/prctl.h>
 extern bool tt_fs_stored;   /* seh.cpp: a thread of this program has stored at fs:0 */
-enum { TT_FS_WATCH = 5 };   /* the SIGTRAP of its watchpoint (Dr0-3 are 1 to 4) */
-void tt_fs_watch_open(tt_sig_top *top);   /* debugapi.cpp; for the calling thread, async-signal-safe */
-void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal, SIGTRAP with SI_TIMER */
+enum { TT_FS_WATCH = 5, TT_FS_SITE = 6 };   /* the SIGTRAP of its watchpoint, of a breakpoint at a known store (Dr0-3 are 1 to 4) */
+enum { FS_WATCH_OPENING = -0x7FFFFFFF };    /* tt_sig_top::watch while a thread opens it */
+void tt_fs_watch_open(tt_sig_top *top, pid_t tid = 0);   /* debugapi.cpp; for the calling thread, async-signal-safe */
+void tt_fs_watch_start(tt_sig_top *top);  /* ... that starts, tt_fs_stored being set */
+void tt_fs_site_add(tt_sig_top *top, uintptr_t pc);   /* ... that stored at fs:0 with the instruction at pc */
+void tt_fs_site_gone(tt_sig_top *top, uintptr_t pc);
+void tt_fs_site_missed(tt_sig_top *top);
+bool tt_fs_resume(tt_sig_top *top, uintptr_t pc);
+int tt_dr_exec(uintptr_t pc);
+void tt_fs_lost_note(void);               /* seh.cpp: a line in the log, once */
+void tt_fs_watch_tick(tt_sig_top *top);   /* ... its timer's signal (not SIGTRAP: the kernel keeps one waiting and drops a breakpoint's then) */
 extern unsigned tt_fs_watch_ms;
+extern int tt_fs_open_test;               /* TitaniaSehGuardTest 0x7E570009 */
 void tt_fs_watch_end(tt_sig_top *top);    /* the thread is gone, its memory goes next */
 extern "C" __attribute__((visibility("hidden"))) bool tt_has_fsgsbase;   /* seh.cpp */
 [[gnu::always_inline]] static inline uintptr_t tt_fs_base(void)
@@ -112,6 +126,16 @@ static inline void tt_sig_teb(const void *ucv)
 #endif
 }
 
+#ifdef __x86_64__
+/* A signal between the hit of the breakpoint at a known store and the store itself put the host's base back: the breakpoint is to be
+ * hit again (bug: the resume flag forbade that, the store went into the host's thread data) */
+[[gnu::always_inline]] static inline void tt_sig_fs_site(void *ucv)
+{
+    greg_t *g = ((ucontext_t *)ucv)->uc_mcontext.gregs;
+    if (__builtin_expect(!tt_fs_stored, 1) || !(g[REG_EFL] & 0x10000)) return;
+    if (tt_sig_top *top = tt_sig_top_of(ucv)) if (tt_fs_resume(top, (uintptr_t)g[REG_RIP])) g[REG_EFL] &= ~(greg_t)0x10000;
+}
+#endif
 template <void (*Handler)(int, siginfo_t *, void *)>
 [[gnu::no_stack_protector]] void tt_sig_entry(int sig, siginfo_t *si, void *ucv)
 {
@@ -124,6 +148,9 @@ template <void (*Handler)(int, siginfo_t *, void *)>
     auto h = Handler;
     __asm__("" : "+r"(h));   /* never inlined: nothing of it may read the thread data before the line above */
     h(sig, si, ucv);
+#ifdef __x86_64__
+    tt_sig_fs_site(ucv);
+#endif
 }
 
 extern "C" char __ehdr_start[], etext[];

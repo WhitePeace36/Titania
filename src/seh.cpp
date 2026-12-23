@@ -17,6 +17,7 @@
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
 #include "util/sig_entry.h"
+#include "util/tls_pointer.h"
 #include "nt_hook_call.h"
 #include <fcntl.h>
 #include <unwind.h>
@@ -1416,6 +1417,7 @@ static void __attribute__((noreturn)) restore_context_local(CONTEXT *sc, CONTEXT
     /* the trap or resume flag (a debugger's single step, a hardware breakpoint's way on): iretq, which loads them with
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
+    if (__builtin_expect(tt_fs_stored, 0) && (safe_ctx.EFlags & 0x10000) && tt_fs_resume(nullptr, (uintptr_t)safe_ctx.Rip)) safe_ctx.EFlags &= ~0x10000u;
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
     /* last before the asm, no host code after it: its fxrstor sets the lower halves and keeps these */
     if (ymmh) tt_ymmh_load(ymmh);
@@ -3040,7 +3042,7 @@ extern "C" __attribute__((visibility("hidden"))) void tt_seh_apc_leave(tt_apc_ds
     ddepth = g->prev_ddepth;
     nt_continue_apc_ctx = g->prev_continue_ctx;
 }
-extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
+static __attribute__((noinline)) WINAPI void raise_exception(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -3056,6 +3058,7 @@ extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD na
     if (args) { rec.NumberParameters = nargs; memcpy(rec.ExceptionInformation, args, nargs * sizeof(ULONG_PTR)); }
     dispatch_exception(&rec, ctx, false, false, resume);
 }
+extern "C" WINAPI void tt_raise_exception_impl(DWORD code, DWORD flags, DWORD nargs, const ULONG_PTR *args, CONTEXT *ctx) { tt_tls_pointer_check(); raise_exception(code, flags, nargs, args, ctx); }
 
 /* Retriable variant for builtin functions that raise Win32 faults from a PE caller's context:
  * returns if a handler returns EXCEPTION_CONTINUE_EXECUTION without redirecting Rip/Rsp so the
@@ -3072,7 +3075,7 @@ extern "C" WINAPI void tt_raise_exception_retriable(DWORD code, DWORD flags, DWO
     dispatch_exception(&rec, ctx, false, true);
 }
 
-extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
+static __attribute__((noinline)) WINAPI void rtl_raise(EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     alignas(16) uint8_t ymmh_buf[256];
     const uint8_t *ymmh = tt_xstate_raise_ymmh(ymmh_buf);
@@ -3087,6 +3090,7 @@ extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx)
     tt_xstate_raise(ctx, ymmh);
     dispatch_exception(rec, ctx, false, false, resume);
 }
+extern "C" WINAPI void tt_rtl_raise_impl(EXCEPTION_RECORD *rec, CONTEXT *ctx) { tt_tls_pointer_check(); rtl_raise(rec, ctx); }
 
 /* ------------------------------------------------------------------ phase 2 */
 
@@ -4836,9 +4840,10 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
         rec->NumberParameters = 1;
         break;
     }
-    /* a store at address 0: the next one may be to fs:[0], which is the same address (debugapi.cpp) */
+    /* a store at address 0: the next one may be to fs:[0], which is the same address (debugapi.cpp). In a program that has never done that:
+     * once a thread, for a short time (bug: each such store of a program that never writes there made its copies slow) */
     if (__builtin_expect(rec->ExceptionCode == (DWORD)STATUS_ACCESS_VIOLATION && rec->ExceptionInformation[0] == 1 && rec->ExceptionInformation[1] < 8, 0))
-        if (tt_sig_top *top = tt_sig_top_of(uc)) tt_fs_watch_open(top);
+        if (tt_sig_top *top = tt_sig_top_of(uc); top && (tt_fs_stored || !top->guessed) && !insn_has_prefix((DWORD64)rec->ExceptionAddress, 0x64)) { top->guessed = 1; tt_fs_watch_open(top); }
     /* the CONTEXT_EX Windows' kernel puts there without XSTATE (Wine's tests of it, unix/signal_x86_64.c
      * context_init_xstate): All the CONTEXT and CONTEXT_EX without its 8 alignment bytes, XState offset 0 length 25 */
     ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
@@ -4910,7 +4915,6 @@ void tt_fault_exec(void *ucv)
 /* ------------------------------------------------------------------ stack dumps (hang debugging) */
 /* Each Titania thread, on SIG_STACKDUMP, logs its Windows-side stack: module+offset per frame,
  * walked with the same unwinder exceptions use. Host frames (Titania itself) end a walk. */
-#define SIG_STACKDUMP (SIGRTMIN + 6)
 /* a thread interrupted in Titania's own code: walk host frames with their DWARF CFI up to the
  * first PE frame and recover the registers the PE unwinder needs there */
 struct host_walk { CONTEXT *ctx; char *line; int *len; int cap; DWORD64 prev_cfa; bool found; int frames; bool signal_safe; };
@@ -4997,6 +5001,12 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap, bool ret0)
 extern bool tt_signal_foreign(int sig, siginfo_t *si, void *ucv);   /* syscall.cpp: a host handler took a delivery from outside */
 static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
 {
+    if (si->si_code == SI_TIMER) {   /* (bug: a host library's own timer ended the watchpoint, and the library missed it) */
+        extern bool tt_signal_host_chain(int sig, siginfo_t *si, void *ucv);
+        if (tt_sig_top *top = tt_sig_top_of(ucv); top && si->si_timerid == top->timer) tt_fs_watch_tick(top);
+        else tt_signal_host_chain(sig, si, ucv);
+        return;
+    }
     if (tt_signal_foreign(sig, si, ucv)) return;
     unsigned long gs = read_gs_base();
     if (!gs) return;
@@ -5208,7 +5218,8 @@ static __attribute__((noinline, cold)) void log_fs(DWORD64 pc, const char *what,
 }
 bool tt_fs_stored;   /* util/sig_entry.h */
 /* the program's last store at fs:0, for the log and the last words. pc: its start when size is known, else what ran when it was found
- * (watch > 0: right behind it); watch: tt_sig_top's */
+ * (watch > 0: right behind it); watch: tt_sig_top's, FS_AT_SITE: a breakpoint at the instruction, before it stored */
+enum { FS_AT_SITE = 0x7FFFFFFF };
 static struct { uintptr_t pc, value; int size, watch; } fs_store;
 static __attribute__((noinline, cold)) void write_fs_store(int fd, bool last)
 {
@@ -5225,10 +5236,12 @@ static __attribute__((noinline, cold)) void write_fs_store(int fd, bool last)
         else p = crash_append_str(buf, sizeof buf, p, " not readable");
     }
     p = crash_append_str(buf, sizeof buf, p, s.size ? ", raised" : ", only repaired");
-    p = crash_append_str(buf, sizeof buf, p, s.watch > 0 ? ", watchpoint yes" : s.watch ? ", watchpoint no: refused, error " : ", watchpoint no: not armed");
+    p = crash_append_str(buf, sizeof buf, p, s.watch == FS_AT_SITE ? ", watchpoint yes, at the instruction" : s.watch > 0 ? ", watchpoint yes" : s.watch ? ", watchpoint no: refused, error " : ", watchpoint no: not armed");
     if (s.watch < 0) p = crash_append_dec(buf, sizeof buf, p, -s.watch);
-    p = crash_append_str(buf, sizeof buf, p, ", value 0x");
-    p = crash_append_hex(buf, sizeof buf, p, s.value);
+    if (s.watch != FS_AT_SITE) {
+        p = crash_append_str(buf, sizeof buf, p, ", value 0x");
+        p = crash_append_hex(buf, sizeof buf, p, s.value);
+    }
     if (last) p = crash_append_str(buf, sizeof buf, p, " (the thread's last line about it)");
     crash_write_line(fd, buf, p);
 }
@@ -5241,21 +5254,35 @@ static __attribute__((noinline, cold)) void note_fs_store(uintptr_t pc, uintptr_
     write_fs_store(tt_process::tt_log_fd_cached(), ++lines == 4);
     errno = e;
 }
+/* The program's store was seen too late for its exception (tt_fs_site_missed): said once, also without debug output */
+__attribute__((noinline, cold)) void tt_fs_lost_note(void)
+{
+    static bool said;
+    if (__atomic_exchange_n(&said, true, __ATOMIC_RELAXED)) return;
+    const int e = errno;   /* (in a signal handler) */
+    char buf[200];
+    const size_t p = crash_append_str(buf, sizeof buf, 0, "a store of the program at fs:[0] may have raised no access violation: a new instruction in a later thread; from now on they do");
+    crash_write_line(tt_process::tt_log_fd_cached(), buf, p);
+    errno = e;
+}
+static int fs_site_signal;   /* TitaniaSehGuardTest 0x7E57000B: this thread gets SIGRTMIN + this while the breakpoint's signal is handled, once */
 /* what the program overwrote at fs:0: whole again */
 __attribute__((noinline, cold)) void tt_sig_tcb_back(tt_sig_top *top, const void *ucv)
 {
     uintptr_t *tcb = (uintptr_t *)top->base;
     const uintptr_t was = tcb[0];
-    if (!tcb[1]) tcb[1] = top->dtv;   /* (a store of 16 zero bytes) */
     tcb[2] = top->base;
     syscall(SYS_arch_prctl, ARCH_GET_FS, tcb);   /* the kernel stores the base there: a store of ours would meet the watchpoint */
+    tt_sig_dtv(top);   /* (a store of 16 bytes) */
     __atomic_store_n(&tt_fs_stored, true, __ATOMIC_RELAXED);
-    if (top->watch <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, top->watch);   /* (else fs_stored does) */
-    tt_fs_watch_open(top);
+    if (const int w = top->watch; w <= 0) note_fs_store((uintptr_t)((const ucontext_t *)ucv)->uc_mcontext.gregs[REG_RIP], was, 0, w == FS_WATCH_OPENING ? 0 : w);   /* (else fs_stored does) */
+    if (was != top->base) tt_fs_site_missed(top);
+    else tt_fs_watch_open(top);
 }
 /* The watchpoint at fs:0 reports behind the store. The length of the instruction that ends at pc: the shortest code before it that
  * is one whole store with the prefix fs: to an address that reaches fs:[0..8), the registers being what they are, and that leaves
- * what is there now. The registers it changed are put back (an operation's flags are lost). 0: not found, nothing changed.
+ * what is there now. Prefixes in front of fs: (MASM writes them so: 66 64 0F 7F 01) belong to it when they make sense for it and what
+ * was stored agrees. The registers it changed are put back (an operation's flags are lost). 0: not found, nothing changed.
  * Not known here: AVX stores, shifts, xadd, cmpxchg, bts */
 static int fs_store_back(greg_t *g, const uintptr_t now, const uintptr_t base)
 {
@@ -5266,8 +5293,11 @@ static int fs_store_back(greg_t *g, const uintptr_t now, const uintptr_t base)
         have = pc & 0xFFF;
         if (have >= 15 || !tt_seh_safe_read(pc - have, end - have, have)) return 0;
     }
-    for (unsigned n = 3; n <= have; n++) {
-        const uint8_t *p = end - n;
+    enum kind_t { MOV, MOV_IMM, XCHG, POP, OTHER };
+    struct { unsigned n, size, r; kind_t kind; } is = {};
+    const uint64_t changed = now ^ base;
+    for (unsigned n = 3; n <= have && (!is.n || n == is.n + 1); n++) {
+        const uint8_t *p = end - n, first = *p;
         bool fs = false, op16 = false, ad32 = false;
         uint8_t rex = 0, rep = 0;
         for (; p < end; p++) {
@@ -5280,11 +5310,10 @@ static int fs_store_back(greg_t *g, const uintptr_t now, const uintptr_t base)
             rex = 0;
         }
         if (!fs) continue;
-        const uint8_t op = *p++;
+        const uint8_t op = *p++, op2 = op == 0x0F ? *p++ : 0;
         unsigned size = (rex & 8) ? 8 : op16 ? 2 : 4, imm = 0, digits = 0xFF;   /* digits: the /n that store */
-        enum { MOV, MOV_IMM, XCHG, POP, OTHER } kind = OTHER;
+        kind_t kind = OTHER;
         if (op == 0x0F) {
-            const uint8_t op2 = *p++;
             if (op2 == 0x11) size = rep == 0xF3 ? 4 : rep ? 8 : 16;                        /* movups, movupd, movss, movsd */
             else if (op2 == 0x29 || op2 == 0x2B || op2 == 0x7F || op2 == 0xE7) size = 16;   /* movaps, movntps, movdqa, movdqu, movntdq */
             else if (op2 == 0x13 || op2 == 0x17 || op2 == 0xD6) size = 8;                  /* movlps, movhps, movq */
@@ -5312,26 +5341,36 @@ static int fs_store_back(greg_t *g, const uintptr_t now, const uintptr_t base)
             if (ad32) ea = (uint32_t)ea;
         }
         if (p + disp + imm != end || ea + size - 1 >= size + 7) continue;
-        if (kind == OTHER) return (int)n;
-        if (kind == POP) { g[REG_RSP] -= size; return (int)n; }
         const bool high = size == 1 && !rex && r >= 4;   /* ah, ch, dh, bh */
-        if (ea || high) { if (kind == XCHG) continue; return (int)n; }
-        if (kind == XCHG) { memcpy(&g[tt_insn_reg[r]], &now, size); return (int)n; }
-        uint64_t val = (uint64_t)g[tt_insn_reg[r]], want = base;
-        if (kind == MOV_IMM) { int32_t v = 0; memcpy(&v, p + disp, imm); val = (uint64_t)(int64_t)v; }
-        memcpy(&want, &val, size);
-        if (want == now || now == base /* another handler was here first */) return (int)n;
+        if (kind == XCHG && (ea || high || memcmp(&g[tt_insn_reg[r]], &base, size) != 0)) continue;
+        if ((kind == MOV || kind == MOV_IMM) && !ea && !high && changed /* 0: another handler was here first */) {
+            uint64_t val = (uint64_t)g[tt_insn_reg[r]], want = base;
+            if (kind == MOV_IMM) { int32_t v = 0; memcpy(&v, p + disp, imm); val = (uint64_t)(int64_t)v; }
+            memcpy(&want, &val, size);
+            if (want != now) continue;
+        }
+        if (is.n) {   /* one more prefix */
+            const bool narrow = size >= 8 || ea || !(changed >> (8 * size));
+            if (!(first == 0xF0 ? op != 0x0F && (kind == XCHG || kind == OTHER)
+                  : first == 0x66 ? op == 0x0F ? op2 != 0xC3 : size == 2 && narrow
+                  : (first == 0xF2 || first == 0xF3) && op == 0x0F && (op2 == 0x11 || (op2 == 0x7F && first == 0xF3)) && narrow)) break;
+        }
+        is = { n, size, r, kind };
     }
-    return 0;
+    if (is.kind == XCHG) memcpy(&g[tt_insn_reg[is.r]], &now, is.size);
+    if (is.kind == POP) g[REG_RSP] -= is.size;
+    return (int)is.n;
 }
 /* the program's store at fs:[0], address 0 on Windows. true: it is to run again with FS base 0, the CPU then raises the violation */
-static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t now, uintptr_t base)
+static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t now, tt_sig_top *top)
 {
     greg_t *g = uc->uc_mcontext.gregs;
     const uintptr_t pc = (uintptr_t)g[REG_RIP];
-    const int n = host_exec_code(pc) ? 0 : fs_store_back(g, now, base);
+    const int n = host_exec_code(pc) ? 0 : fs_store_back(g, now, top->base);
     g[REG_RIP] -= n;
     note_fs_store(pc - (uintptr_t)n, now, n, 1);
+    if (n) tt_fs_site_add(top, pc - (uintptr_t)n);
+    if (n) g[REG_EFL] |= 0x10000;   /* RF, as in the violation's context: the new breakpoint there is not hit by this run */
     return n != 0;
 }
 /* the way in from the kernel (util/sig_entry.h) */
@@ -5349,11 +5388,25 @@ static __attribute__((noinline, cold)) bool fs_stored(ucontext_t *uc, uintptr_t 
     tt_sig_top *const top = tt_sig_top_of(ucv);
     const uintptr_t *const tcb = top ? (const uintptr_t *)top->base : nullptr, now[2] = { tcb ? tcb[0] : 0, tcb ? tcb[2] : 0 };
     bool lost = tt_sig_segments(ucv);
-    if (__builtin_expect(sig == SIGTRAP && si->si_code == SI_TIMER, 0)) { if (top) tt_fs_watch_tick(top); return; }
     if (__builtin_expect(sig == SIGTRAP && si->si_code == 6 /* TRAP_PERF */ && top, 0)) {
         uintptr_t which;   /* si_perf_data: right after si_addr */
         memcpy(&which, (const char *)&si->si_addr + sizeof(void *), sizeof which);
-        if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top->base)) tt_fs_base_set(0); return; }
+        if (which == TT_FS_SITE) {
+            if (const uintptr_t own = (uintptr_t)tt_dr_exec(pc)) memcpy((char *)&si->si_addr + sizeof(void *), &own, sizeof own);   /* the program's own there comes first */
+            else if (insn_has_prefix(pc, 0x64)) {
+                note_fs_store(pc, 0, 15, FS_AT_SITE);
+                if (const int s = __builtin_expect(fs_site_signal, 0)) {
+                    siginfo_t q = {};
+                    q.si_signo = SIGRTMIN + s; q.si_code = SI_TIMER; q.si_timerid = top->timer;
+                    syscall(SYS_rt_tgsigqueueinfo, getpid(), (pid_t)syscall(SYS_gettid), SIGRTMIN + s, &q);
+                    fs_site_signal = 0;
+                }
+                tt_fs_base_set(0);
+                return;
+            }
+            else return tt_fs_site_gone(top, pc);
+        }
+        if (which == TT_FS_WATCH) { if (fs_stored((ucontext_t *)ucv, now[0], top)) tt_fs_base_set(0); return; }
     }
     if (__builtin_expect(lost, 0) && tt_debug) log_fs(pc, " put back for the host, it was 0x", was);
     /* the host's own access through the FS base or the pointers at fs:0 that the program had changed: again (a fault for another reason comes back) */
@@ -5400,10 +5453,14 @@ void tt_seh_init(void)
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = fault_handler_entry;
-    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK | SA_RESTART;   /* alt stack: the fault frame is built on the thread stack; restart: tt_fs_watch_tick */
-    sigemptyset(&sa.sa_mask);
-    sigaddset(&sa.sa_mask, SIG_SUSPEND);
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;   /* alt stack: the fault frame is built on the thread stack */
+    /* Every other signal waits until this handler is through. At its start one would put the thread's register right first, this one would
+     * find nothing to repair and give the host's own fault to the program (bug); at its end one would put the host's FS base back where
+     * the program's store is to run with 0. Not the ones an instruction raises: blocked, they end the process */
+    sigfillset(&sa.sa_mask);
     int sigs[] = { SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGTRAP, SIGABRT };
+    for (int s : sigs) sigdelset(&sa.sa_mask, s);
+    sigdelset(&sa.sa_mask, SIGSYS);
     for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, &prev_actions[sigs[i]]);
 }
 
@@ -5603,6 +5660,12 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
         if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
         tt_fs_watch_ms = (unsigned)(uintptr_t)arg;
         return 0;
+    }
+    if (only == 0x7E57000B || only == 0x7E570009) {   /* fs_site_signal, tt_fs_open_test; arg 0: 1 when it was done */
+        const char *h = getenv("TITANIA_TEST_HOOKS");
+        if (!h || strcmp(h, "1")) return 0xFFFFFFFF;
+        const int left = __atomic_exchange_n(only == 0x7E57000B ? &fs_site_signal : &tt_fs_open_test, (int)(uintptr_t)arg, __ATOMIC_RELAXED);
+        return !arg && !left;
     }
     if (t.held || (only >= 0x7E570002 && only <= 0x7E570006)) {
         const char *h = getenv("TITANIA_TEST_HOOKS");
