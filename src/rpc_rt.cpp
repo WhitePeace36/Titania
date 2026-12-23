@@ -364,7 +364,8 @@ bool endpoint_sd_put(const std::string &path, const std::vector<BYTE> &sd)
     if (fd >= 0) close(fd);
     return ok;
 }
-/* what the calling thread's token gets from it: as a pipe or an ALPC port, checked where it is opened */
+/* what the calling thread's token gets from it: as a pipe or an ALPC port, checked where it is opened. A pipe's client needs
+ * to read and write, not FILE_CREATE_PIPE_INSTANCE, which GENERIC_WRITE holds and servers keep from clients (inferred, RPCS-5) */
 DWORD endpoint_sd_check(const std::string &path, Protseq ps)
 {
     int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -373,7 +374,7 @@ DWORD endpoint_sd_check(const std::string &path, Protseq ps)
     bool there = tt_sd_tail_get(fd, 0, &sd);
     close(fd);
     if (!there) return RPC_S_ACCESS_DENIED;
-    return (ps == PS_NP ? tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, 0xC0000000u /* GENERIC_READ | GENERIC_WRITE */, nullptr)
+    return (ps == PS_NP ? tt_sd_buf_access_check(sd, TT_OBJ_FILE, 0, 0x0012019Bu, nullptr)
                         : tt_sd_buf_access_check(sd, TT_OBJ_CUSTOM, tt_alpc::KIND_PORT_CONN, tt_alpc::PORT_CONNECT, nullptr)) ? RPC_S_ACCESS_DENIED : 0;
 }
 
