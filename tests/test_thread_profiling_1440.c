@@ -3,7 +3,7 @@
  * recorded(): the answers of Windows 11 26100 without a counter driver (rows q1440.profile.* of sweep189, part AJ of
  * RUN16-ANSWERS.md, and the lines of kernel32_win10_txf_543.c that ran there). The rest: CycleTime against
  * QueryThreadCycleTime, real context switches, threads that end while profiled, handles used by other threads, one state for
- * kernel32 and ntdll. NTSTATUS values are not recorded: only success or failure is checked.
+ * kernel32 and ntdll. NTSTATUS values: rows q1440.rtlprofile.* and q1440.proflines.* of sweep192, part AO.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -243,15 +243,45 @@ static DWORD WINAPI holds(void *unused)
     CHECK(pDisable(g_prof) == 0);
     return 0;
 }
+/* another thread disables this one twice, and the second handle has the value of the first: both times it is off (what
+ * Windows answers to another thread is not recorded) */
+static DWORD WINAPI held_twice(void *unused)
+{
+    static HANDLE e[1100];
+    HANDLE first;
+    int i, n = 0;
+    (void)unused;
+    CHECK(pEnable(GetCurrentThread(), 0, 0, &g_prof) == 0);
+    first = g_prof;
+    SignalObjectAndWait(g_step[0], g_step[1], 20000, FALSE);
+    CHECK(query(GetCurrentThread()) == FALSE);
+    /* Titania hands a thread every 64th value and the closed ones in turn: take all, until one is of the next row, and give
+     * back the one that is wanted */
+    do e[n] = CreateEventW(NULL, FALSE, FALSE, NULL); while (!(((ULONG_PTR)e[n++] ^ (ULONG_PTR)first) & 0xFC) && n < 1100);
+    for (i = 0; i < n; i++) if (e[i] == first) { CloseHandle(e[i]); e[i] = NULL; }
+    CHECK(pEnable(GetCurrentThread(), 0, 0, &g_prof) == 0 && g_prof == first, "%p, not %p again after %d events", g_prof, first, n);
+    SignalObjectAndWait(g_step[0], g_step[1], 20000, FALSE);
+    CHECK(query(GetCurrentThread()) == FALSE, "still profiled");
+    for (i = 0; i < n; i++) if (e[i]) CloseHandle(e[i]);
+    return 0;
+}
 static void reused(void)
 {
     HANDLE h = NULL, t;
+    int i;
     g_step[0] = CreateEventW(NULL, FALSE, FALSE, NULL); g_step[1] = CreateEventW(NULL, FALSE, FALSE, NULL);
     t = CreateThread(NULL, 0, holds, NULL, CREATE_SUSPENDED, NULL);
     CHECK(pEnable(GetCurrentThread(), 0, 0, &h) == 0 && pDisable(h) == 0);
     ResumeThread(t); WaitForSingleObject(g_step[0], 20000);
     CHECK(pDisable(h) == 4212, "%s", h == g_prof ? "the value names another thread's now" : "");
-    SetEvent(g_step[1]); WaitForSingleObject(t, 20000);
+    SetEvent(g_step[1]); WaitForSingleObject(t, 20000); CloseHandle(t);
+    t = CreateThread(NULL, 0, held_twice, NULL, 0, NULL);
+    for (i = 0; i < 2; i++) {
+        WaitForSingleObject(g_step[0], 20000);
+        CHECK(pDisable(g_prof) == 0, "another thread's handle, time %d", i + 1);
+        SetEvent(g_step[1]);
+    }
+    WaitForSingleObject(t, 20000);
     CloseHandle(t); CloseHandle(g_step[0]); CloseHandle(g_step[1]);
 }
 
@@ -306,6 +336,16 @@ static void ntdll(void)
     CHECK(rDisable(h) >= 0 && rQuery(GetCurrentThread(), &b) >= 0 && b == FALSE && query(GetCurrentThread()) == FALSE);
     CHECK(rDisable(h) < 0 && rDisable(NULL) < 0);
     CHECK(rEnable(GetCurrentThread(), 2, 0, &h2) < 0 && rEnable(NULL, 0, 0, &h2) < 0 && h2 == SENT);
+    CHECK(rDisable(NULL) == (LONG)0xC0000005);   /* returned, not raised */
+    /* the flags are looked at first, then the counters, then the thread */
+    CHECK(rEnable(GetCurrentThread(), 2, 0, &h2) == (LONG)0xC00000F0 && rEnable(GetCurrentThread(), 0xFFFFFFFF, 0x10000, &h2) == (LONG)0xC00000F0 && h2 == SENT);
+    CHECK(rEnable(GetCurrentThread(), 1, 0x10000, &h2) == (LONG)0xC00000F1 && rEnable(NULL, 0, 0x10000, &h2) == (LONG)0xC00000F1 && h2 == SENT);
+    h = OpenThread(0x400 /* THREAD_SET_LIMITED_INFORMATION */, FALSE, GetCurrentThreadId());
+    CHECK(h && rEnable(h, 0, 0, &h2) == (LONG)0xC0000022 && pEnable(h, 0, 0, &h2) == 5 && h2 == SENT);
+    CloseHandle(h);
+    h = OpenThread(THREAD_SET_INFORMATION, FALSE, GetCurrentThreadId());
+    CHECK(h && rEnable(h, 0, 0, &h2) == 0 && rDisable(h2) == 0);
+    CloseHandle(h);
 }
 #ifdef __i386__
 static void arity(void)
