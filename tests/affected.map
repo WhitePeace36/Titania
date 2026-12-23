@@ -125,13 +125,13 @@ src/builtin_programs.cpp ^(lutris tool|builtin|msi|services|comlocal|steambridge
 src/netsh.cpp           ^builtinprog
 src/regsvr32.cpp        ^(builtinprog|setupapi|comrt|redist)
 src/explorer.cpp        ^(comlocal|shelldefaults|shelllink|filedlg)
-src/cab.cpp             ^(msi|setupapi|redist|vcredist|Authenticode of Windows Installer|compat)
-src/lzx.cpp             ^(msi|setupapi|redist|vcredist|Authenticode of Windows Installer|compat)
-src/redist.cpp          ^(vcredist|redist|detach|msvcp140 shipped|install)
+src/cab.cpp             ^(msi|setupapi|redist|vcredist physx|Authenticode of Windows Installer|compat)
+src/lzx.cpp             ^(msi|setupapi|redist|vcredist physx|Authenticode of Windows Installer|compat)
+src/redist.cpp          ^(vcredist (?!wow |env1 )|redist|detach|msvcp140 shipped|install)
 src/redist_ui.cpp       ^(redist ui|builtinprog)
 src/redist_dotnet.cpp   ^(redist netcore)
 src/activeds.cpp        ^(activeds|eat_sparse_p3_470|redist netcore)
-src/http.cpp            ^(WinINet|WinHTTP|msxml|crypt32|vcredist|redist)
+src/http.cpp            ^(WinINet|WinHTTP|msxml|crypt32|vcredist (base|refused) |redist)
 src/icu.cpp             ^(codepage|kernelext|usp10|crtconf|crtext|rtl|compat|icu)
 src/dwrite*             ^dwrite
 src/harfbuzz*           ^(dwrite|usp10)

@@ -176,6 +176,16 @@ static int webview2(const char *base, int argc, char **argv)
     return 0;
 }
 
+static void held(void)
+{
+    char ev[16];
+    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) {
+        DWORD ms = (DWORD)atoi(ev), t0 = GetTickCount();
+        char until[MAX_PATH] = "";
+        if (!GetEnvironmentVariableA("VCFAKE_UNTIL", until, sizeof until)) Sleep(ms);
+        else while (GetTickCount() - t0 < ms && GetFileAttributesA(until) == INVALID_FILE_ATTRIBUTES) Sleep(20);
+    }
+}
 int main(int argc, char **argv)
 {
     if (argc == 3 && !strcmp(argv[1], "/open")) {
@@ -189,6 +199,8 @@ int main(int argc, char **argv)
     if (!_strnicmp(base, "webview2-standalone", 19)) return webview2(base, argc, argv);
     if (!_strnicmp(base, "MicrosoftEdgeWebview2Setup", 26)) {   /* a program's own WebView2 bootstrapper: slow (WV2FAKE_SLEEP ms) */
         char ev[16];
+        FILE *f = fopen("C:\\webview2boot.txt", "a");   /* it runs now (tests/redist_webview2.sh waits for this) */
+        if (f) fclose(f);
         if (GetEnvironmentVariableA("WV2FAKE_SLEEP", ev, sizeof ev)) Sleep((DWORD)atoi(ev));
         return webview2(base, argc, argv);
     }
@@ -197,6 +209,7 @@ int main(int argc, char **argv)
         char ev[16];
         for (int i = 1; i < argc; i++) { strncat(cl, argv[i], sizeof cl - strlen(cl) - 2); strcat(cl, " "); }
         if ((f = fopen("C:\\directxfake.txt", "a"))) { fprintf(f, "%s: %s\n", base, cl); fclose(f); }
+        held();
         if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) return atoi(ev);
         if (_stricmp(base, "DXSETUP.exe")) {   /* the archive: /Q /T:<dir> /C */
             const char *dir = NULL;
@@ -274,12 +287,7 @@ int main(int argc, char **argv)
     FILE *f = fopen(logp, "a");
     if (f) { fprintf(f, "%s\n", cl); fclose(f); }
     char ev[16];
-    if (GetEnvironmentVariableA("VCFAKE_SLEEP", ev, sizeof ev)) {
-        DWORD ms = (DWORD)atoi(ev), t0 = GetTickCount();
-        char until[MAX_PATH] = "";
-        if (!GetEnvironmentVariableA("VCFAKE_UNTIL", until, sizeof until)) Sleep(ms);
-        else while (GetTickCount() - t0 < ms && GetFileAttributesA(until) == INVALID_FILE_ATTRIBUTES) Sleep(20);
-    }
+    held();
     if (GetEnvironmentVariableA("VCFAKE_EXIT", ev, sizeof ev)) {
         /* Burn's log line with the whole exit code (a Linux exit status keeps 8 bits); VCFAKE_NOLOG=1: none, as a
          * Burn that fails before it opens its log */

@@ -71,6 +71,7 @@ def make_ctx(work_dir, rt_root, ctx_id, template):
         'run': run,
         'env': {
             'TITANIA_PREFIX': pfx,
+            'TITANIA_TEST_TEMPLATE': template,   # for old_prefix (tests/in_sandbox.sh)
             'TMPDIR': tmp,
             'XDG_RUNTIME_DIR': run,
             'XDG_DATA_HOME': data,

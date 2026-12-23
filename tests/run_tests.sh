@@ -397,7 +397,33 @@ if [ "$B" = build32 ]; then   # MSXML 4.0 is 32-bit only
     run "redist msxml (MSXML 4.0 SP3 entry: install checks in both registry views, COM class/ProgID/LoadLibrary triggers wait for the install, no builtin; fixtures)" "REDIST MSXML OK" sh ../../tests/redist_msxml.sh "$PWD/$B" "$PWD/build"
 fi
 if [ "$B" = build ]; then
-    run_serial "vcredist (download, Authenticode check, cache, install, background install of new prefixes, retries; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B"
+    run "vcredist base (download, Authenticode check, cache, install of both architectures, a second install skips it, --clean-cache; fixtures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" base
+    run "vcredist wine (a Wine-made prefix: the x86 runtime goes into windows/syswow64, a Wine builtin msvcp140.dll is no runtime)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" wine
+    run "vcredist cached (the cached installer: taken without the network, re-checked when old, thrown away when damaged)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" cached
+    run "vcredist table (--list-redist, --install-redist by id, unknown ids, the URL and SHA-256 variables, pins and the cache)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" table
+    run "vcredist refused (tampered, unsigned, foreign or non-code signatures, offline, installers below the version floor)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" refused
+    run "vcredist failing (the exit codes of a failing installer and its log)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" failing
+    run "vcredist newpfx (background install of a new prefix; no job from a Steam helper)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" newpfx
+    run "vcredist states (opt-out, existing prefixes, retries after a failure)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" states
+    run "vcredist older (the 2010, 2012 and 2013 runtimes; a killed job's installer copy is removed, nothing else)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" older
+    run "vcredist sxsless (the 2005 and 2008 runtimes are side-by-side assemblies: no manifest or an older build does not count)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" sxsless
+    run "vcredist pins (another file than the pinned one is refused, for each older runtime)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" pins
+    run "vcredist imports (a program importing msvcp100.dll: the runtime is installed first; TITANIA_VCREDIST=0, --imports)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" imports
+    run "vcredist loads (LoadLibrary of mfc120.dll waits for the install; a full path that does not exist starts none)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" loads
+    run "vcredist slow (LoadLibrary waits for an install that takes 3 s)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" slow
+    run "vcredist limit (the install at a program's start goes on in the background after the limit)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" limit
+    run "vcredist locked (the limit while another install holds the prefix: no second install beside it)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" locked
+    run "vcredist ctrlc (Ctrl-C during the install ends the installer too)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" ctrlc
+    run "vcredist failed (a failed install: ERROR_MOD_NOT_FOUND, the reason, no retry for a minute, then a new try)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" failed
+    run "vcredist vc90 (msvcp90.dll and msvcr90.dll through a manifest, bound to the installed assembly)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" vc90
+    run "vcredist directx (the DirectX End-User Runtime: one archive for both architectures, links and files in its way, failures)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" directx
+    run "vcredist dxtrig (LoadLibrary of d3dx9_43, d3dcompiler_43 and xaudio2_7 installs it; Windows' own DLLs do not)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" dxtrig
+    run "vcredist dxwine (Wine's d3dx9_43.dll is no fallback; a load by path starts no install)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" dxwine
+    run "vcredist wow (a prefix from before WOW64 redirection: 32-bit files are copied to SysWOW64 once)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" wow
+    run "vcredist none (DLL names that only look like a runtime's start no install)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" none
+    run "vcredist env1 (the environment a process started from Linux takes from the registry)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" env1
+    run "vcredist physx (NVIDIA's package: another signer is refused, msiexec, the registry's Path is read again)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" physx
+    run "vcredist all (--install-redist all: what an entry needs goes first, no .NET runtimes, a refusal downloads nothing)" "VCREDIST OK" sh ../../tests/vcredist.sh "$PWD/$B" all
     run "redist ui (the install window and its stderr form: blocking installs at program start and LoadLibrary, Retry/Cancel, offline with and without a cached installer, --install-redist preinstall; fixtures)" "REDIST UI OK" skip="REDIST UI SKIP" sh ../../tests/redist_ui.sh "$PWD/$B"
     run "redist dotnet48 (unpack, payload signature, install of the stand-in framework package; .NET programs and CLR hosts start in mscoree!_CorExeMain, installing it first)" "REDIST DOTNET OK" sh ../../tests/redist_dotnet.sh "$PWD/$B"
     run "redist gameinput (GameInput entry: installer out of a pinned NuGet package, its pin, the package's signed file, MSI service install, gameinput.dll forwarder; fixtures)" "REDIST GAMEINPUT OK" sh ../../tests/redist_gameinput.sh "$PWD/$B"

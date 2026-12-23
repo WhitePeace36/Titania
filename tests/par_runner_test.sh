@@ -474,5 +474,20 @@ for f in tests/par_runner_test.sh tests/registry_[s]ave.sh tests/win_[o]racle/ru
     ck "affected.py maps $f to parallel test runner" 'python3 -I tests/affected.py --files $f 2>/dev/null | grep -q "parallel test runner"'
 done
 
+# cases (tests/in_sandbox.sh): each in a directory of its own, one that fails or ends the shell is counted, one that is not in CASES too
+out=$(TITANIA_TEST_NO_SANDBOX=1; . tests/in_sandbox.sh; T=$D/cases; mkdir "$T"; fails=0; X=none; CASES="good bad quit"
+    good() { X=lost; [ -d "$T" ] && echo "good in ${T##*/}"; }; bad() { fails=2; }; quit() { exit 3; }
+    cases good; cases good 2>/dev/null; cases nosuch; echo "fails=$fails X=$X"; rm -r "$T"/*; cases; echo "fails=$fails")
+ck "the cases of a script: a failed one is counted, and one that does not exist" '[ "$out" = "good in good
+FAIL: there is no case nosuch
+fails=2 X=none
+good in good
+fails=4" ]' || printf '%s\n' "$out"
+for f in $(grep -l '^CASES="' tests/*.sh); do   # a case without a run line would never run
+    ck "each case of $f has an entry in run_tests.sh" '[ "$(sed -n "s/^CASES=\"\(.*\)\"$/\1/p" "$f" | tr " " "\n" | sort)" = "$(grep -oE "sh ../../$f .*" tests/run_tests.sh | sed "s/.* //" | sort)" ]'
+done
+TITANIA_TEST_NO_SANDBOX=1 sh -c '. tests/in_sandbox.sh; alone "$1/a b"; flock -n "$1/a b/services/explorer.lock" true && echo free; exit 0' sh "$D" >"$D/alone"
+ck "alone: the start locks of a prefix's service hosts are taken until the shell ends" '[ ! -s "$D/alone" ] && flock -w 10 "$D/a b/services/explorer.lock" true'
+
 [ "$fails" -eq 0 ] && echo "PAR RUNNER OK"
 exit "$fails"
