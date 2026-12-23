@@ -481,7 +481,21 @@ void tt_gdi::gdi_remove_memdc_shared(gdi_dc *dc, uint32_t i, int stripe)
     tt_gl_dc_erase(hdc);
     __atomic_fetch_sub(&g_gdi_stripes[stripe].live_delta, 1, __ATOMIC_RELAXED);
 }
-void tt_gdi::destroy_unlink_locked(gdi_obj *o)
+void gdi_late_bits::take(const gdi_bitmap *b)
+{
+    tt_nosuspend_enter();
+    taken = true;
+    map = b->map; view = b->view;
+    mem = b->owned ? b->mem : nullptr;
+}
+void gdi_late_bits::give_back()
+{
+    if (map) tt_memory_free_secured(map);
+    else if (view) tt_unmap_view_local(view, true);
+    else free(mem);
+    tt_nosuspend_leave();
+}
+void tt_gdi::destroy_unlink_locked(gdi_obj *o, gdi_late_bits *late)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i > 0u && i < GDI_MAX_HANDLES && gdi_slots[i].obj == o) {
@@ -514,15 +528,13 @@ void tt_gdi::destroy_unlink_locked(gdi_obj *o)
     if (o->type == G_FONT) gdi_font_destroy(static_cast<gdi_font *>(o));
     if (o->type == G_BITMAP) {
         tt_gdi_opm_obj_erase(o->handle);
-        gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
-        if (b->map) tt_memory_free_secured(b->map);
-        else if (b->view) tt_unmap_view_local(b->view, true);
-        else if (b->owned) free(b->mem);
+        gdi_late_bits now;   /* a caller that cannot wait, or its second bitmap: given back here */
+        (late && !late->taken ? late : &now)->take(static_cast<gdi_bitmap *>(o));
     }
 }
-void tt_gdi::destroy(gdi_obj *o)
+void tt_gdi::destroy(gdi_obj *o, gdi_late_bits *late)
 {
-    destroy_unlink_locked(o);
+    destroy_unlink_locked(o, late);
     delete o;
 }
 
@@ -1222,6 +1234,8 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     return b ? gdi_add(b) : nullptr;
 }
 static WINAPI HGDIOBJ tt_CreateDiscardableBitmap(HDC dc, int w, int h) { return tt_CreateCompatibleBitmap(dc, w, h); }
+/* Get/SetBitmapBits copy more than this without gdi_lock(), as SetDIBits does (bug: 32 MB held up the other threads for 4 ms) */
+static constexpr DWORD bits_under_lock = 65536;
 static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
 {
     gdi_guard g;
@@ -1232,9 +1246,14 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     if (!out) return total;
     DWORD want = std::min<DWORD>((DWORD)n, (DWORD)total);
     DWORD done = 0;
-    for (int y = 0; y < b->h && done < want; y++) {
+    const uint8_t *top = b->top; const int bh = b->h, pitch = b->pitch;
+    bool can_unlock = want > bits_under_lock && tt_gdi_lock_depth() == 1 && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
+    gdi_unlock_scope unlock(can_unlock);
+    for (int y = 0; y < bh && done < want; y++) {
         DWORD c = std::min<DWORD>((DWORD)ws, want - done);
-        if (!tt_copy_short((uint8_t *)out + done, b->top + (long)y * b->pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
+        if (!tt_copy_short((uint8_t *)out + done, top + (long)y * pitch, (size_t)c)) return 0;   /* the last error stays (sweep112) */
         done += c;
     }
     return (LONG)done;
@@ -1248,10 +1267,15 @@ static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
     uint64_t total = (uint64_t)ws * (uint64_t)b->h;
     DWORD want = (DWORD)std::min<uint64_t>(n, total);
+    uint8_t *top = b->top; const int pitch = b->pitch;
+    bool can_unlock = want > bits_under_lock && tt_gdi_lock_depth() == 1 && mem_bitmap_pinnable(b);
+    blit_pin pin;
+    if (can_unlock) pin.pin(b, nullptr, nullptr);
+    gdi_unlock_scope unlock(can_unlock);
     /* bits that cannot be read count as set all the same (sweep112, gdiptr.SetBitmapBits.bits) */
     for (DWORD y = 0, done = 0, c; done < want; y++, done += c) {
         c = std::min((DWORD)ws, want - done);
-        if (!tt_copy_short(b->top + (long)y * b->pitch, (const uint8_t *)in + done, c)) break;
+        if (!tt_copy_short(top + (long)y * pitch, (const uint8_t *)in + done, c)) break;
     }
     return (LONG)want;
 }
@@ -2055,6 +2079,7 @@ static WINAPI TT_NOSP DWORD tt_GetObjectType(HGDIOBJ h)
 WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
 {
     HANDLE fh = (HANDLE)(intptr_t)-1;
+    gdi_late_bits late;
     {
         gdi_guard g;
         gdi_obj *o = gdi_get(h);
@@ -2066,21 +2091,21 @@ WINAPI BOOL tt_gdi::tt_DeleteObject(HGDIOBJ h)
         if (o->type == G_DC || o->type == G_METADC || o->type == G_METAFILE || o->type == G_ENHMETAFILE) return FALSE;
         if (o->type == G_MEMDC || o->type == G_ENHMETADC) {   /* DeleteDC: recorder, selections, side maps */
             fh = tt_mf_detach_fh(o);
-            dc_free(static_cast<gdi_dc *>(o));
+            dc_free(static_cast<gdi_dc *>(o), &late);
         } else {
             tt_mf_object_deleted(o->handle);
             if (o->selected) { o->doomed = true; return TRUE; }   /* freed when deselected */
             fh = tt_mf_detach_fh(o);
-            destroy(o);
+            destroy(o, &late);
         }
     }
     tt_mf_close_fh(fh);
     return TRUE;
 }
-void tt_gdi::deselect(gdi_obj *o)
+void tt_gdi::deselect(gdi_obj *o, gdi_late_bits *late)
 {
     if (!o || o->stock) return;
-    if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o); }
+    if (--o->selected <= 0) { o->selected = 0; if (o->doomed) destroy(o, late); }
 }
 void gdi_unpin_obj(gdi_obj *o) { deselect(o); }
 void tt_gdi::select_ref(HGDIOBJ h)

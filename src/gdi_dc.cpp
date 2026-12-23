@@ -475,7 +475,7 @@ static inline __attribute__((always_inline)) uint32_t dc_get_state_fast(HDC h, i
     return dc_get_state_slow(h, field, def, reject_metadc);
 }
 
-static void dc_detach_locked(gdi_dc *dc)
+static void dc_detach_locked(gdi_dc *dc, gdi_late_bits *late)
 {
     if (dc->in_win_dcs) {
         if (dc->win_dc_prev) dc->win_dc_prev->win_dc_next = dc->win_dc_next;
@@ -495,7 +495,7 @@ static void dc_detach_locked(gdi_dc *dc)
     if (dc->visrgn) { pixman_region32_fini(dc->visrgn); delete dc->visrgn; dc->visrgn = nullptr; }
     if (dc->paint_rgn) { pixman_region32_fini(dc->paint_rgn); delete dc->paint_rgn; dc->paint_rgn = nullptr; }
     if (dc->dcex_rgn) { if (gdi_obj *o = gdi_get_locked(dc->dcex_rgn)) destroy(o); dc->dcex_rgn = nullptr; dc->dcex_flags = 0; }
-    if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface); }
+    if (dc->kind == 0 && dc->surface && dc->surface != default_bitmap) { dc->surface->in_dc = nullptr; deselect(dc->surface, late); }
     if (gdi_print *p = dc->print) {   /* an unfinished document is cancelled */
         if (dc->surface && dc->surface != default_bitmap && dc->surface != p->idle) destroy(dc->surface);   /* the page */
         if (p->idle) destroy(p->idle);
@@ -508,9 +508,9 @@ static void dc_detach_locked(gdi_dc *dc)
     state_release(dc->s);
     destroy_unlink_locked(dc);
 }
-void tt_gdi::dc_free(gdi_dc *dc)
+void tt_gdi::dc_free(gdi_dc *dc, gdi_late_bits *late)
 {
-    dc_detach_locked(dc);
+    dc_detach_locked(dc, late);
     delete dc;
 }
 /* for metafile.cpp: recording DCs (kind 4 enhanced, 5 Windows metafile) draw nowhere */
@@ -599,13 +599,14 @@ static __attribute__((noinline)) BOOL delete_dc(HDC h)
     }
     HANDLE fh = (HANDLE)(intptr_t)-1;
     gdi_dc *recycle = nullptr;
+    gdi_late_bits late;
     {
         gdi_lock_hold g;
         gdi_dc *dc = gdi_get_dc_locked(h);
         if (!dc || dc->type == G_METADC) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* (CloseMetaFile ends that one: sweep118) */
         if (dc->owner_kind != 0) return TRUE;
         if (dc->mf) fh = tt_mf_detach_fh(dc);
-        dc_detach_locked(dc);
+        dc_detach_locked(dc, &late);
         recycle = dc;
     }
     g_dc_pool.free_dc_no_slot(recycle);
@@ -658,7 +659,7 @@ static WINAPI int tt_SaveDC(HDC h)
     dc_saved_paths[dc].push_back(dc->path);
     return (int)dc->saved.size();
 }
-static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b);
+static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b, gdi_late_bits *late = nullptr);
 static WINAPI BOOL tt_RestoreDC(HDC h, int level)
 {
     gdi_guard g;
@@ -1550,7 +1551,7 @@ static void dc_fast_publish_blt_only(const gdi_dc *dc)
     }
 }
 
-static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b)
+static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b, gdi_late_bits *late)
 {
     gdi_bitmap *prev = (dc->surface && dc->surface != default_bitmap) ? dc->surface : nullptr;
     dc->surface = b;
@@ -1558,7 +1559,7 @@ static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b)
     dc->s.bitmap = b->handle;
     set_vis(dc);
     dc_fast_publish_blt_only(dc);
-    if (prev) { prev->in_dc = nullptr; deselect(prev); }
+    if (prev) { prev->in_dc = nullptr; deselect(prev, late); }
 }
 /* Parallel SelectObject(memdc, bitmap) under gdi_shared_guard + dc->fast_mu (no gdi_lock).
  * Returns true if handled (with *out_old set); false to fall back to select_object_slow. */
@@ -1621,6 +1622,7 @@ extern "C" HANDLE tt_gdi_select_colorspace_if_valid(HDC hdc, HANDLE hcs);
 
 static WINAPI __attribute__((noinline)) HGDIOBJ select_object_slow(HDC h, HGDIOBJ obj)
 {
+    gdi_late_bits late;
     gdi_lock_hold g;
     gdi_dc *dc = gdi_get_dc_locked(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
@@ -1645,7 +1647,7 @@ static WINAPI __attribute__((noinline)) HGDIOBJ select_object_slow(HDC h, HGDIOB
         if (dc->surface && dc->surface->kmt && b != dc->surface) return nullptr;   /* a D3DKMT DC keeps its memory */
         if (!b->dib && b->bpp != 1 && b->bpp != caps(dc, 12 /* BITSPIXEL */)) return nullptr;
         HGDIOBJ old = dc->s.bitmap;
-        if (b != dc->surface) attach_bitmap(dc, b);
+        if (b != dc->surface) attach_bitmap(dc, b, &late);
         return old;
     }
     case G_PAL: tt_set_last_error(ERROR_INVALID_FUNCTION); return nullptr;
