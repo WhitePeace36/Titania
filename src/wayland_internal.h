@@ -78,7 +78,7 @@ struct tt_wl_child {
 struct attention;
 struct tt_wl_window {
     tt_window *win;
-    char *cached_title;        /* owned UTF-8 title copy (tt_wl_lock): create_roles never reads win->title */
+    char *cached_title;        /* owned UTF-8 title copy, cut by wire_title (tt_wl_lock): create_roles never reads win->title */
     struct attention *attn;    /* an xdg_activation token on its way for FlashWindow (NULL: none) */
     int attn_requests, attn_sent;   /* test hooks: FlashWindow requests, activate requests made from them */
     struct attention *act;     /* a focus token (with our input serial) on its way for SetForegroundWindow (NULL: none) */
@@ -384,6 +384,14 @@ void create_bare_surface(struct tt_wl_window *ww, bool with_pace);
 void create_roles(struct tt_wl_window *ww);
 void create_surfaces(struct tt_wl_window *ww);
 bool toplevel_mapped(struct tt_wl_window *p);
+/* A title as the compositor gets it, cut in place at a character: a Wayland message holds 4096 bytes, and a compositor
+ * closes the connection over a longer one (bug: a window title of more than 4 KB ended the process). */
+static inline char *wire_title(char *s)
+{
+    size_t n = 4000;
+    if (s && strnlen(s, n + 1) > n) { while (((uint8_t)s[n] & 0xC0) == 0x80) n--; s[n] = 0; }
+    return s;
+}
 bool startup_activate(struct tt_wl_window *ww);
 bool tray_menu_pending(void);
 void dismiss_layers_locked(std::vector<tt_window *> &out);

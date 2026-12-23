@@ -934,7 +934,7 @@ void tt_wl_destroy(struct tt_wl_window *ww)
 void tt_wl_set_title(struct tt_wl_window *ww, const char *title)
 {
     if (!ww) return;
-    char *copy = title ? strdup(title) : NULL;
+    char *copy = title ? wire_title(strdup(title)) : NULL;
     tt_wl_lock();
     char *drop = copy;
     bool sent = false;

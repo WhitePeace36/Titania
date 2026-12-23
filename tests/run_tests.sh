@@ -1569,6 +1569,8 @@ if [ -n "$TITANIA_TEST_WESTON" ] && command -v weston >/dev/null && want wayland
         # a compositor without the optional hint protocols (and without a seat): nothing is sent
         run "wlhints on Weston (none of the hint globals, no seat)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe
         run "wlhints startup token on Weston (the first mapped window uses XDG_ACTIVATION_TOKEN)" "WLHINTS OK" env WAYLAND_DISPLAY=titania-weston-$$ XDG_ACTIVATION_TOKEN=test-token TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe startup 1
+        run "test_small_batch1_1440 title on Weston (window titles over 4 KB of UTF-8, WAYLAND_DEBUG checked by tests/title_wire.py)" "TITLE_WIRE OK" \
+            sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 ../titania test_small_batch1_1440.exe title 2>&1 | python3 -I ../../tests/title_wire.py"
         run "wlhints requests on Weston (WAYLAND_DEBUG checked by tests/wlproto.py: reshown toplevels keep title, app id, maximized, fullscreen; xdg parents of owned windows, dialogs, no cycles)" "WLPROTO OK" \
             sh -c "WAYLAND_DISPLAY=titania-weston-$$ WAYLAND_DEBUG=1 TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania wlhints.exe proto 2>&1 | python3 -I ../../tests/wlproto.py"
         kill $WPID 2>/dev/null; wait $WPID 2>/dev/null

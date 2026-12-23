@@ -2041,7 +2041,7 @@ struct tt_wl_window *tt_wl_create_toplevel(tt_window *w)
     struct tt_wl_window *ww = ((tt_wl_window*)calloc(1, sizeof *ww));
     if (!ww) return NULL;   /* out of memory: the window has no surface, as without a compositor */
     ww->win = w;
-    ww->cached_title = tt_user32_dup_title_utf8(w);
+    ww->cached_title = wire_title(tt_user32_dup_title_utf8(w));
     ww->scale = 0.0;   /* 0: no fractional scale received yet (dpi_scale_locked falls back to monitor scale) */
     ww->gdi_last = -1;
     ww->c_alpha = 255; ww->amod_sent = UINT32_MAX; ww->input_rects = -1;   /* not layered, no region */
