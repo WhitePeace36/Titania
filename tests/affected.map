@@ -9579,5 +9579,6 @@ src/builtin_programs.cpp       ^test_start_files_1440\b
 src/util/boot_id.h             ^test_start_files_1440\b
 tests/test_start_files_1440.c  ^test_start_files_1440\b
 tests/start_files_1440.sh      ^test_start_files_1440\b
-src/util/pe_view.h             ^pe_checksum\b
+tests/count_instructions.py    ^test_start_files_1440 images\b
+src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b

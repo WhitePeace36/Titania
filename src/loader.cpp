@@ -1467,11 +1467,13 @@ static bool is_non_eat_data_export(const char *lname, const char *name)
 #endif
     return false;
 }
+/* the walks over every export table and ordinal, a dozen for each DLL: nearly all names differ in the first letter already */
+static inline bool same_dll(const char *a, const char *b) { return *a == *b && !strcmp(a, b); }
 static void scan_table_only(const char *lname, const char *table_dll, dir_scratch &sc, bool (*keep)(const char *))
 {
     bool foreign = strcmp(table_dll, eat_dll_stem(lname)) != 0;
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, table_dll)) continue;
+        if (!same_dll(t->dll, table_dll)) continue;
         for (size_t i = 0; i < t->count && sc.n < sc.cap; i++) {
             const tt_export *e = &t->exports[i];
             /* Keep e->fn == nullptr tombstones (e.g. ucrtbase crt_nls_ucrt) through sorting and
@@ -2318,7 +2320,7 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         return join_str(buf, bufsz, "IPHLPAPI.", name);
     } else if (!strcmp(lname, "imagehlp")) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (strcmp(t->dll, "imagehlp")) continue;
+            if (!same_dll(t->dll, "imagehlp")) continue;
             for (size_t i = 0; i < t->count; i++)
                 if (t->exports[i].name && !strcmp(t->exports[i].name, name) && t->exports[i].fn)
                     return nullptr;
@@ -2388,7 +2390,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     size_t cap = 0, syn_cap = 0, syn_bytes = 0, ord_cap = 0, fwd_cap = 0;
     auto count_source = [&](const char *table_dll, bool (*keep)(const char *)) {
         for (tt_export_table *t = export_tables; t; t = t->next) {
-            if (strcmp(t->dll, table_dll)) continue;
+            if (!same_dll(t->dll, table_dll)) continue;
             for (size_t i = 0; i < t->count; i++) {
                 const char *nm = t->exports[i].name;
                 if (!nm || (keep && !keep(nm))) continue;
@@ -2407,7 +2409,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         visit_nonbase_sources(lname, count_source);
     }
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, ord_table)) continue;
+        if (!same_dll(t->dll, ord_table)) continue;
         for (size_t i = 0; i < t->count; i++)
             if (t->exports[i].name && t->exports[i].name[0] == '#') ord_cap++;
     }
@@ -2477,7 +2479,7 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
     /* Collect explicit "#N" exports (code or data) from lname's own table (matching builtin_lookup_scan). */
     size_t no = 0;
     for (tt_export_table *t = export_tables; t; t = t->next) {
-        if (strcmp(t->dll, ord_table)) continue;
+        if (!same_dll(t->dll, ord_table)) continue;
         for (size_t i = 0; i < t->count && no < ord_cap; i++) {
             const tt_export *e = &t->exports[i];
             WORD ord = 0;
@@ -2512,8 +2514,11 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
         return -1;
     };
     uint32_t max_pinned = 0;
+    const auto *own = std::end(eat_ordinals), *own_end = own;   /* from the first to behind the last ordinal of this DLL */
     for (const auto &o : eat_ordinals) {
-        if (strcmp(o.dll, ord_table) != 0) continue;
+        if (!same_dll(o.dll, ord_table)) continue;
+        if (own == std::end(eat_ordinals)) own = &o;
+        own_end = &o + 1;
         if (is_cc5 && comctl32_v6_only_ord(o.ordinal)) continue;
         if (o.ordinal > max_pinned) max_pinned = o.ordinal;
         int32_t idx = find_named(o.name);
@@ -2531,7 +2536,8 @@ static bool collect_builtin_exports(const char *lname, builtin_eat_plan &plan)
             if (slot[j] == (uint32_t)(ord - 1)) { match = (int32_t)j; break; }
         }
         if (match < 0) {
-            for (const auto &o : eat_ordinals) {
+            for (const auto *p = own; p != own_end; p++) {
+                const auto &o = *p;
                 if (o.ordinal == ord && !strcmp(o.dll, ord_table)) {
                     int32_t idx = find_named(o.name);
                     if (idx >= 0 && sc.ex[idx]->fn == ord_ex[k].fn) match = idx;
@@ -2599,9 +2605,10 @@ static size_t image_procs_visit(const char *lname, F &&f)
 }
 static size_t image_proc_count(const char *lname) { return image_procs_visit(lname, [](size_t, void *) {}); }
 /* Measure compact page-aligned section spans for a non-base builtin DLL. Returns false if it has no
- * exportable code symbols (stays header-only, 4 KiB). */
+ * exportable code symbols (stays header-only, 4 KiB).
+ * keep: gets the collected exports, for lazy_dir_fill, which unmaps them. */
 static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *thunk_span,
-                             uint32_t *pdata_span, uint32_t *table_span, uint32_t *reloc_span)
+                             uint32_t *pdata_span, uint32_t *table_span, uint32_t *reloc_span, builtin_eat_plan *keep)
 {
     builtin_eat_plan plan;
     if (!collect_builtin_exports(lname, plan)) return false;
@@ -2620,7 +2627,8 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
         else if (is_code(plan.ex[i]->fn)) non_fwd++;
     }
     for_each_ord_forwarder(lname, [&](WORD, const char *fwd) { strings += strlen(fwd) + 1; });
-    munmap(plan.mem, plan.scratch);
+    if (keep) *keep = plan;
+    else munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
     const size_t imp_res = !strcmp(lname, "shell32") ? SH_IMP_RESERVE : EMPTY_IMP_RESERVE;
     size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + imp_res;
@@ -2704,13 +2712,14 @@ static inline uint32_t rdata_export_end(const builtin_layout &L)
 static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_stubs, uint8_t *dir, uint8_t *thunks,
                           uint8_t *pdata, uint32_t *pdata_used, uint8_t *table, bool relay = false, uint32_t image_base = 0,
                           uint8_t *reloc = nullptr, uint32_t *reloc_used = nullptr, bool sentinel_table = false,
-                          uint32_t *disk_sum = nullptr)
+                          uint32_t *disk_sum = nullptr, const builtin_eat_plan *kept = nullptr)
 {
     if (pdata_used) *pdata_used = 0;
     if (reloc_used) *reloc_used = 0;
     if (disk_sum) *disk_sum = 0;
     builtin_eat_plan plan;
-    if (!collect_builtin_exports(lname, plan)) return false;
+    if (kept) plan = *kept;
+    else if (!collect_builtin_exports(lname, plan)) return false;
     const tt_export **ex = plan.ex;
     const size_t n = plan.n_names;
     const size_t n_procs = image_proc_count(lname);
@@ -3154,7 +3163,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
 #endif
         /* Secondary ordinals.inc aliases for the same named export (e.g. shell32!ReadCabinetState at #651 and #654). */
         for (const auto &o : eat_ordinals) {
-            if (strcmp(o.dll, dll_stem) != 0) continue;
+            if (!same_dll(o.dll, dll_stem)) continue;
             size_t lo = 0, hi = n;
             while (lo < hi) {
                 size_t mid = (lo + hi) / 2;
@@ -3691,7 +3700,7 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
  *   .rsrc  (all but API sets): RT_VERSION, user32's RT_STRING, ntdll/kernelbase/kernel32's RT_MESSAGETABLE
  *   .reloc (i386): HIGHLOW relocations for .text thunks & nt_body
  *   .data  (last): ntdll/kernel32/win32u body pointer/data page + thunk function pointer table */
-static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0)
+static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_size = 0, builtin_eat_plan *keep = nullptr)
 {
     builtin_layout L = {};
     uint32_t thunk_span = 0, dir_span = 0, pdata_span = 0;
@@ -3703,7 +3712,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
         L.table_span = LAZY_TABLE;
         L.reloc_span = LAZY_RELOC;
     } else if (dir_slot) {
-        if (lazy_dir_measure(lname, &dir_span, &thunk_span, &pdata_span, &L.table_span, &L.reloc_span))
+        if (lazy_dir_measure(lname, &dir_span, &thunk_span, &pdata_span, &L.table_span, &L.reloc_span, keep))
             L.dir = true;
     }
     if (!L.dir) { L.rsrc_rva = 0x1000; layout_rsrc(L, rsrc_size); return L; }   /* the header page [+ .rsrc] */
@@ -3753,9 +3762,9 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     return L;
 }
 /* the layout and .rsrc of a builtin (every one but an API set): built at its RVA, then the sections after it placed */
-static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc)
+static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::vector<uint8_t> &rsrc, builtin_eat_plan *keep = nullptr)
 {
-    builtin_layout L = layout_of(lname, dir_slot);
+    builtin_layout L = layout_of(lname, dir_slot, 0, keep);
     if (!is_apiset_name(lname)) {
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
         layout_rsrc(L, (uint32_t)rsrc.size());
@@ -4327,7 +4336,8 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
 {
     if (!strcmp(lname, "win32u")) tt_win32u_init();
     std::vector<uint8_t> rsrc;
-    builtin_layout L = layout_with_rsrc(lname, true, rsrc);
+    builtin_eat_plan kept = {};   /* (a base DLL's fixed sections are not measured: nothing kept) */
+    builtin_layout L = layout_with_rsrc(lname, true, rsrc, &kept);
 #ifdef __x86_64__
     size_t fsize = L.size;
 #else
@@ -4342,7 +4352,8 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (!lazy_dir_fill(lname, L, L.stubs, b + L.dir_rva, b + L.thunk_rva,
                            L.pdata_span ? b + L.pdata_rva : nullptr, &pdata_bytes,
                            TT_64 ? b + L.table_rva : nullptr, false, (uint32_t)image_base,
-                           L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, /*sentinel_table=*/true)) {
+                           L.reloc_rva ? b + L.reloc_rva : nullptr, &reloc_bytes, /*sentinel_table=*/true, nullptr,
+                           kept.mem ? &kept : nullptr)) {
             memset(b + L.thunk_rva, 0, L.thunk_end - L.thunk_rva);
             memset(b + L.dir_rva, 0, L.dir_end - L.dir_rva);
             if (L.pdata_span) memset(b + L.pdata_rva, 0, L.pdata_span);
