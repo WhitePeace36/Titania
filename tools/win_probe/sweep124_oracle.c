@@ -179,7 +179,7 @@ static void grp_import(int arg)
         { "Secure", "imp7.test\tFALSE\t/\tTRUE\t2145916800\ti7\t1", "imp7.test" }, { "expired", "imp8.test\tFALSE\t/\tFALSE\t1000000000\ti8\t1", "imp8.test" }, { "expires_0", "imp9.test\tFALSE\t/\tFALSE\t0\ti9\t1", "imp9.test" },
     };
     PF(BOOL, (WINAPI *imp))(const WCHAR *);
-    PF(BOOL, (WINAPI *ex))(const WCHAR *);
+    PF(BOOL, (WINAPI *ex))(const WCHAR *, BOOL);    /* one parameter less broke the stack of the x86 rows of run 7 */
     static char all[60000];
     WCHAR in[MAX_PATH], out[MAX_PATH];
     HMODULE m = GetModuleHandleW(L"wininet.dll");
@@ -208,7 +208,7 @@ static void grp_import(int arg)
             sprintf(log + strlen(log), "%s=%s/%s ", h, strcmp(sent(0, h, key), "1") ? "no" : "SENT", stored("http", h, key));
         }
         sprintf(log + strlen(log), "https=%s", stored("https", c[i].host, key));
-        ex(out);
+        ex(out, FALSE);
         f = CreateFileW(out, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         n = 0;
         if (f != INVALID_HANDLE_VALUE) { ReadFile(f, all, sizeof all - 1, &n, NULL); CloseHandle(f); DeleteFileW(out); }
