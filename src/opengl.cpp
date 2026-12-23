@@ -122,6 +122,8 @@ static bool gl_ok, gl_wayland, has_no_config, has_colorspace, has_present_opaque
 static EGLDisplay dpy = EGL_NO_DISPLAY, pbuf_dpy = EGL_NO_DISPLAY;
 static std::vector<pixfmt> fmts;   /* index + 1 = pixel format number */
 static std::unordered_map<HWND, int> win_format;
+static std::unordered_map<HWND, HDC> win_format_dc;   /* the DC SetPixelFormat was called with last (gl_lock) */
+static std::unordered_set<HDC> gone_dcs;              /* those that DestroyWindow ended, not ReleaseDC (gl_lock) */
 static pthread_mutex_t dc_fmt_lock = PTHREAD_MUTEX_INITIALIZER;   /* leaf lock: never nests with gl_lock or gdi_lock */
 static std::unordered_map<HDC, int> dc_format;
 static uint32_t dc_format_live = 0;
@@ -2375,6 +2377,11 @@ static void drop_current(void)
     bool d_valid = valid_dc(draw_dc), r_valid = (read_dc == draw_dc) ? d_valid : valid_dc(read_dc);
     if (!d_valid || !r_valid) {
         bool gone = !d_valid && draw_dc && draw_dc == cur_dc && cur_draw && __atomic_load_n(&cur_draw->dead, __ATOMIC_ACQUIRE);
+        if (!d_valid && draw_dc && !gone) {
+            pthread_mutex_lock(&gl_lock);
+            gone = gone_dcs.count(draw_dc) != 0;
+            pthread_mutex_unlock(&gl_lock);
+        }
         tt_set_last_error(gone ? (DWORD)ERROR_TRANSFORM_NOT_SUPPORTED_ : ERROR_INVALID_HANDLE);
         return false;
     }
@@ -2936,6 +2943,14 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
     EGLenum rebind_api = EGL_NONE;
     glsurf *rebind_pin = nullptr, *rebind_old = nullptr;
     pthread_mutex_lock(&gl_lock);
+    if (auto it = keep_format ? win_format_dc.end() : win_format_dc.find(hwnd); it != win_format_dc.end()) {
+        HDC dc = it->second;
+        win_format_dc.erase(it);
+        pthread_mutex_unlock(&gl_lock);   /* lock order */
+        bool live = tt_gdi_dc_window(dc) == hwnd;
+        pthread_mutex_lock(&gl_lock);
+        if (live) gone_dcs.insert(dc);
+    }
     if (!keep_format) win_format.erase(hwnd);
     auto it = surfaces.find(hwnd);
     if (it != surfaces.end()) {
@@ -3105,7 +3120,7 @@ static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
     pthread_mutex_lock(&gl_lock);
     auto it = win_format.find(w);
     BOOL ok = it == win_format.end() || it->second == i;   /* a window's pixel format is set once */
-    if (ok) win_format[w] = i;
+    if (ok) { win_format[w] = i; win_format_dc[w] = dc; }
     pthread_mutex_unlock(&gl_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
     return ok;
