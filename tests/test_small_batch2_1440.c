@@ -152,6 +152,7 @@ static void sched_del(IRegisteredTask *t, const WCHAR *name)
 #define DAILY(start, more) L"<CalendarTrigger><StartBoundary>" start L"</StartBoundary>" more L"<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger>"
 /* the runs of one trigger; to: may be NULL; -1: no answer */
 #define NO_MORE_RUNS ((HRESULT)0x00041304)   /* SCHED_S_TASK_NO_MORE_RUNS */
+#define NOT_SCHEDULED ((HRESULT)0x00041305)
 static int sched_runs(const WCHAR *trigger, SYSTEMTIME from, const SYSTEMTIME *to, DWORD want, SYSTEMTIME *first, HRESULT *ret)
 {
     IRegisteredTask *t = sched_reg(L"\\SB2", trigger);
@@ -242,8 +243,14 @@ static void part_sched(void)
     /* blanks around a value, which the schema allows */
     n = sched_runs(DAILY(L" 2027-01-01T10:00:00 ", L""), DAY(2027, 1, 1), NULL, 2, &r, NULL);
     CHECK(n == 2, "a StartBoundary with blanks: %d runs", n);
-    n = sched_runs(DAILY(L"2027-01-01T10:00:00", L"<Enabled> false </Enabled>"), DAY(2027, 1, 1), NULL, 2, &r, NULL);
-    CHECK(n == 0, "a disabled trigger with blanks: %d runs", n);
+    IRegisteredTask *bt = sched_reg(L"\\SB2B", DAILY(L"2027-01-01T10:00:00", L"<Enabled> false </Enabled>"));   /* (disabled triggers have run times: sweep169) */
+    ITaskDefinition *bd = NULL; ITriggerCollection *bc = NULL; ITrigger *b1 = NULL; VARIANT_BOOL on = 7;
+    if (bt && !IRegisteredTask_get_Definition(bt, &bd) && !ITaskDefinition_get_Triggers(bd, &bc) && !ITriggerCollection_get_Item(bc, 1, &b1)) ITrigger_get_Enabled(b1, &on);
+    CHECK(on == VARIANT_FALSE, "a disabled trigger with blanks: %d", on);
+    if (b1) ITrigger_Release(b1);
+    if (bc) ITriggerCollection_Release(bc);
+    if (bd) ITaskDefinition_Release(bd);
+    sched_del(bt, L"\\SB2B");
     /* the probe sweep156 on Windows 26100 (x64 and x86), rows runs.GetRunTimes.<name>: a daily task at 12:00 */
     static const struct { const char *name; SYSTEMTIME from, to; int no_end, null_start; DWORD want; HRESULT hr; DWORD n; WORD day; } win[] = {
         { "normal", DAY(2030, 3, 1), { 2030, 3, 0, 3, 23, 0, 0, 0 }, 0, 0, 0, S_OK, 3, 1 },
@@ -271,25 +278,87 @@ static void part_sched(void)
         hr = IRegisteredTask_GetRunTimes(wt, win[i].null_start ? NULL : &a, win[i].no_end ? NULL : &e, &c, &times);
         CHECK(hr == win[i].hr && c == win[i].n && !times == !win[i].n, "%s: %#lx, %lu runs, array %p", win[i].name, (unsigned long)hr, c, (void *)times);
         if (hr >= 0 && times && c == win[i].n) {
-            /* (null_start, zero_start: the date is INFERRED, the task's first run; the probe did not record it) */
+            /* (null_start, zero_start: from the task's first run on; recorded by sweep169, below) */
             const WORD y = win[i].day ? 2030 : 2026, m = win[i].day ? 3 : 1, d = win[i].day ? win[i].day : 1;
             CHECK(times[0].wYear == y && times[0].wMonth == m && times[0].wDay == d && times[0].wHour == 12, "%s: the first is %u-%u-%u %u", win[i].name, times[0].wYear, times[0].wMonth, times[0].wDay, times[0].wHour);
             CoTaskMemFree(times);
         }
     }
     sched_del(wt, L"\\SB2W");
-    /* INFERRED, not recorded: 4062 at most with an end too, an end of zeros, no time trigger (MS-TSCH 3.2.5.4.16), only disabled ones */
-    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L""), DAY(2030, 3, 1), (to = DAY(2050, 1, 1), &to), 0, &r, &hr);
-    CHECK(n == 4062 && hr == S_FALSE && r.wDay == 1, "20 years: %d runs, %#lx", n, (unsigned long)hr);
-    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L""), DAY(2030, 3, 1), (memset(&to, 0, sizeof to), &to), 0, &r, &hr);
-    CHECK(n == -1 && hr == E_INVALIDARG, "an end of zeros: %d runs, %#lx", n, (unsigned long)hr);
-    n = sched_runs(L"<LogonTrigger/>", DAY(2030, 3, 1), NULL, 0, &r, &hr);
-    CHECK(n == 0 && (ULONG)hr == 0x41305, "no time trigger: %d runs, %#lx", n, (unsigned long)hr);
-    n = sched_runs(L"", DAY(2030, 3, 1), NULL, 0, &r, &hr);
-    CHECK(n == 0 && (ULONG)hr == 0x41305, "no trigger: %d runs, %#lx", n, (unsigned long)hr);
-    n = sched_runs(DAILY(L"2026-01-01T12:00:00", L"<Enabled>false</Enabled>"), DAY(2030, 3, 1), NULL, 0, &r, &hr);
-    CHECK(n == 0 && hr == NO_MORE_RUNS, "a disabled trigger: %d runs, %#lx", n, (unsigned long)hr);
-    /* the other impossible ones (not recorded one by one: month and day 0, a year before 1601, 600 minutes) */
+    /* sweep169 on Windows 26100 (x64 = x86), rows runs.GetRunTimes.<task>.<query> and runs.NextRunTime.<task> */
+#define T2020 L"2020-01-01T12:00:00"
+#define T2030 L"2030-06-01T12:00:00"
+    enum { D2020, D2030, D1950, O2020, O2030, DIS, DIS2030, ENDED, LOGON, DISLOGON, BOOT, NONE, LOGON2030, FIVE, REG, IDLE };
+    static const struct { const char *n; const WCHAR *x; HRESULT next; int day; } tr[] = {   /* day: NextRunTime is the next 12:00 or 5 minutes (1), 2030-06-01 (2), 0.0 (0) */
+        { "daily_since_2020", DAILY(T2020, L""), S_OK, 1 }, { "daily_from_2030", DAILY(T2030, L""), S_OK, 2 }, { "daily_since_1950", DAILY(L"1950-01-01T12:00:00", L""), S_OK, 1 },
+        { "once_in_2020", L"<TimeTrigger><StartBoundary>" T2020 L"</StartBoundary></TimeTrigger>", NO_MORE_RUNS, 0 },
+        { "once_in_2030", L"<TimeTrigger><StartBoundary>" T2030 L"</StartBoundary></TimeTrigger>", S_OK, 2 },
+        { "disabled_daily", DAILY(T2020, L"<Enabled>false</Enabled>"), S_OK, 1 },
+        { "disabled_daily_and_daily_from_2030", DAILY(T2020, L"<Enabled>false</Enabled>") DAILY(T2030, L""), S_OK, 1 },
+        { "ended_daily", DAILY(T2020, L"<EndBoundary>2020-01-05T00:00:00</EndBoundary>"), NO_MORE_RUNS, 0 },
+        { "logon", L"<LogonTrigger/>", NOT_SCHEDULED, 0 }, { "disabled_logon", L"<LogonTrigger><Enabled>false</Enabled></LogonTrigger>", NOT_SCHEDULED, 0 },
+        { "boot", L"<BootTrigger/>", NOT_SCHEDULED, 0 }, { "no_trigger", L"", NOT_SCHEDULED, 0 }, { "logon_and_daily_from_2030", L"<LogonTrigger/>" DAILY(T2030, L""), S_OK, 2 },
+        { "every_5_minutes_since_2020", L"<TimeTrigger><Repetition><Interval>PT5M</Interval></Repetition><StartBoundary>2020-01-01T00:00:00</StartBoundary></TimeTrigger>", S_OK, 1 },
+        { "registration", L"<RegistrationTrigger/>", NOT_SCHEDULED, 0 }, { "idle", L"<IdleTrigger/>", NOT_SCHEDULED, 0 } };
+    enum { NN3, ZN3, N32, N21, N210, S19, S1601, S45, S5000, EZ, ZZ, M0, D0, Y0, HOUR, S37 };
+    static const struct { const char *n; SYSTEMTIME s, e; int ns, ne; DWORD c; } q[] = {
+        { "start_NULL.end_NULL.count_3", { 0 }, { 0 }, 1, 1, 3 }, { "start_zero.end_NULL.count_3", { 0 }, { 0 }, 0, 1, 3 }, { "start_NULL.end_2032.count_3", { 0 }, DAY(2032, 1, 1), 1, 0, 3 },
+        { "start_NULL.end_2021.count_3", { 0 }, DAY(2021, 1, 1), 1, 0, 3 }, { "start_NULL.end_2021.count_0", { 0 }, DAY(2021, 1, 1), 1, 0, 0 },
+        { "start_2019.end_NULL.count_3", DAY(2019, 1, 1), { 0 }, 0, 1, 3 }, { "start_1601.end_NULL.count_3", DAY(1601, 1, 1), { 0 }, 0, 1, 3 },
+        { "start_2019.end_2045.count_0", DAY(2019, 1, 1), DAY(2045, 1, 1), 0, 0, 0 }, { "start_2019.end_2045.count_5000", DAY(2019, 1, 1), DAY(2045, 1, 1), 0, 0, 5000 },
+        { "start_2019.end_zero.count_3", DAY(2019, 1, 1), { 0 }, 0, 0, 3 }, { "start_zero.end_zero.count_3", { 0 }, { 0 }, 0, 0, 3 },
+        { "start_month_0.end_NULL.count_3", DAY(2030, 0, 1), { 0 }, 0, 1, 3 }, { "start_day_0.end_NULL.count_3", DAY(2030, 1, 0), { 0 }, 0, 1, 3 },
+        { "start_year_0.end_NULL.count_3", DAY(0, 1, 1), { 0 }, 0, 1, 3 }, { "start_only_the_hour.end_NULL.count_3", { 0, 0, 0, 0, 5, 0, 0, 0 }, { 0 }, 0, 1, 3 },
+        { "start_2037.end_2039.count_0", DAY(2037, 9, 1), DAY(2039, 1, 1), 0, 0, 0 } };
+#define F2020 "2020-01-01T12:00 2020-01-02T12:00 "
+#define F2030 "2030-06-01T12:00 2030-06-02T12:00 "
+#define F2037 "2037-09-01T12:00 2037-09-02T12:00 2038-12-31T12:00"
+    static const struct { int t, q; HRESULT hr; DWORD n; const char *is; } want[] = {   /* is: the first, the second and the last run */
+        { D2020, NN3, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, ZN3, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, N32, S_FALSE, 3, F2020 "2020-01-03T12:00" },
+        { D2020, N21, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, N210, S_OK, 366, F2020 "2020-12-31T12:00" }, { D2020, S19, S_FALSE, 3, F2020 "2020-01-03T12:00" },
+        { D2020, S1601, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, S45, S_FALSE, 4062, F2020 "2031-02-13T12:00" }, { D2020, S5000, S_FALSE, 5000, F2020 "2033-09-08T12:00" },
+        { D2020, EZ, NO_MORE_RUNS, 0, "" }, { D2020, ZZ, NO_MORE_RUNS, 0, "" }, { D2020, M0, E_INVALIDARG, 0, "" }, { D2020, D0, E_INVALIDARG, 0, "" },
+        { D2020, Y0, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, HOUR, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { D2020, S37, S_OK, 487, F2037 },
+        { D2030, NN3, S_FALSE, 3, F2030 "2030-06-03T12:00" }, { D2030, ZN3, S_FALSE, 3, F2030 "2030-06-03T12:00" }, { D2030, N21, NO_MORE_RUNS, 0, "" }, { D2030, N210, NO_MORE_RUNS, 0, "" },
+        { D2030, S45, S_FALSE, 4062, F2030 "2041-07-14T12:00" }, { D2030, S5000, S_FALSE, 5000, F2030 "2044-02-07T12:00" }, { D2030, S37, S_OK, 487, F2037 },
+        { D1950, NN3, S_FALSE, 3, "1950-01-01T12:00 1950-01-02T12:00 1950-01-03T12:00" }, { D1950, N210, S_FALSE, 4062, "1950-01-01T12:00 1950-01-02T12:00 1961-02-13T12:00" },
+        { D1950, S19, S_FALSE, 3, "2019-01-01T12:00 2019-01-02T12:00 2019-01-03T12:00" }, { D1950, S45, S_FALSE, 4062, "2019-01-01T12:00 2019-01-02T12:00 2030-02-13T12:00" },
+        { O2020, NN3, S_OK, 1, "2020-01-01T12:00" }, { O2020, S5000, S_OK, 1, "2020-01-01T12:00" }, { O2020, EZ, NO_MORE_RUNS, 0, "" }, { O2020, S37, NO_MORE_RUNS, 0, "" },
+        { O2030, ZN3, S_OK, 1, "2030-06-01T12:00" }, { O2030, N21, NO_MORE_RUNS, 0, "" },
+        { DIS, NN3, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { DIS, N210, S_OK, 366, F2020 "2020-12-31T12:00" }, { DIS, S37, S_OK, 487, F2037 },
+        { DIS2030, S45, S_FALSE, 4062, F2020 "2030-10-07T12:00" }, { DIS2030, S5000, S_FALSE, 5000, F2020 "2032-01-19T12:00" },
+        { DIS2030, S37, S_OK, 974, "2037-09-01T12:00 2037-09-01T12:00 2038-12-31T12:00" },
+        { ENDED, NN3, S_FALSE, 3, F2020 "2020-01-03T12:00" }, { ENDED, S45, S_OK, 4, F2020 "2020-01-04T12:00" }, { ENDED, S37, NO_MORE_RUNS, 0, "" },
+        { LOGON, NN3, NOT_SCHEDULED, 0, "" }, { LOGON, EZ, NOT_SCHEDULED, 0, "" }, { LOGON, M0, E_INVALIDARG, 0, "" }, { LOGON, D0, E_INVALIDARG, 0, "" }, { LOGON, S45, NOT_SCHEDULED, 0, "" },
+        { DISLOGON, NN3, NOT_SCHEDULED, 0, "" }, { BOOT, NN3, NOT_SCHEDULED, 0, "" }, { NONE, NN3, NOT_SCHEDULED, 0, "" }, { NONE, M0, E_INVALIDARG, 0, "" },
+        { REG, NN3, NOT_SCHEDULED, 0, "" }, { IDLE, NN3, NOT_SCHEDULED, 0, "" },
+        { LOGON2030, NN3, S_FALSE, 3, F2030 "2030-06-03T12:00" }, { LOGON2030, N210, NO_MORE_RUNS, 0, "" },
+        { FIVE, NN3, S_FALSE, 3, "2020-01-01T00:00 2020-01-01T00:05 2020-01-01T00:10" }, { FIVE, S45, S_FALSE, 4062, "2020-01-01T00:00 2020-01-01T00:05 2020-01-15T02:25" },
+        { FIVE, S5000, S_FALSE, 5000, "2020-01-01T00:00 2020-01-01T00:05 2020-01-18T08:35" }, { FIVE, S37, S_FALSE, 4062, "2037-09-01T00:05 2037-09-01T00:10 2037-09-15T02:30" },
+    };
+    for (int i = 0; i < (int)ARRAYSIZE(tr); i++) {
+        IRegisteredTask *t = sched_reg(L"\\SB2Q", tr[i].x);
+        SYSTEMTIME now;
+        DATE dt = -1, dn;
+        if (!t) continue;
+        for (int k = 0; k < (int)ARRAYSIZE(want); k++) {
+            if (want[k].t != i) continue;
+            SYSTEMTIME *times = NULL, s = q[want[k].q].s, e = q[want[k].q].e;
+            DWORD c = q[want[k].q].c;
+            char is[80] = "";
+            hr = IRegisteredTask_GetRunTimes(t, q[want[k].q].ns ? NULL : &s, q[want[k].q].ne ? NULL : &e, &c, &times);
+            for (DWORD j = 0; hr >= 0 && times && j < c; j = j == 1 && c > 2 ? c - 1 : j + 1)
+                sprintf(is + strlen(is), "%s%04u-%02u-%02uT%02u:%02u", j ? " " : "", times[j].wYear, times[j].wMonth, times[j].wDay, times[j].wHour, times[j].wMinute);
+            CHECK(hr == want[k].hr && c == want[k].n && !times == !want[k].n && !strcmp(is, want[k].is), "%s.%s: %#lx, %lu runs: %s", tr[i].n, q[want[k].q].n, (unsigned long)hr, c, is);
+            if (hr >= 0) CoTaskMemFree(times);
+        }
+        GetLocalTime(&now); SystemTimeToVariantTime(&now, &dn);
+        hr = IRegisteredTask_get_NextRunTime(t, &dt);
+        CHECK(hr == tr[i].next && (tr[i].day == 2 ? dt == 47635.5 /* 2030-06-01 12:00 */ : tr[i].day ? dt > dn - 1e-4 && dt < dn + 1.05 : dt == 0),
+              "NextRunTime.%s: %#lx %f, now %f", tr[i].n, (unsigned long)hr, dt, dn);
+        sched_del(t, L"\\SB2Q");
+    }
+    /* INFERRED: a year from 1 to 1600 and 600 minutes are impossible too, and an end as a start */
     static const SYSTEMTIME bad[] = { DAY(2027, 13, 1), DAY(2027, 0, 1), DAY(2027, 2, 30), DAY(2027, 1, 0), DAY(1600, 1, 1), { 2027, 1, 0, 1, 24, 0, 0, 0 }, { 2027, 1, 0, 1, 0, 600, 0, 0 } };
     for (int i = 0; i < 7; i++) {
         n = sched_runs(DAILY(L"2027-01-01T10:00:00", L""), bad[i], NULL, 2, &r, &hr);
@@ -325,7 +394,9 @@ static void part_sched(void)
             DWORD c = 1;
             if (i == 1 && a.wHour < 4) continue;   /* (the hour that comes twice in autumn has one name) */
             HRESULT h = IRegisteredTask_GetRunTimes(t, &a, NULL, &c, &one);
-            int ok = h == S_FALSE && c == 1 && !memcmp(one, &times[k], sizeof *one);
+            DWORD nx = k;   /* (a moment of both triggers is there twice) */
+            while (nx < cnt - 1 && !memcmp(&times[nx], &a, sizeof a)) nx++;
+            int ok = h == S_FALSE && c == 1 && nx - k <= (i == 2) && !memcmp(one, &times[nx], sizeof *one);
             CHECK(ok, "%d, run %lu: %u-%u-%u %u", i, k, times[k].wYear, times[k].wMonth, times[k].wDay, times[k].wHour);
             if (h >= 0) CoTaskMemFree(one);
             if (!ok) break;
@@ -439,6 +510,11 @@ static void part_power(void)
     GUID none = CLSID_Orpc, fresh = CLSID_Orpc;
     none.Data3 = 0x4fff; fresh.Data3 = 0x4ffe;
     CHECK((e = dup_to(&none, &fresh)) == ERROR_FILE_NOT_FOUND, "%lu", e);
+    /* the last error (Windows 26100, sweep156 runs.PowerDuplicateScheme.*): 0, for one that exists 87, for an unknown source kept */
+    SetLastError(55); dup_to(&none, &fresh); CHECK(GetLastError() == 55, "unknown source: %lu", GetLastError());
+    SetLastError(55); dup_to(&g[2], &g[1]); CHECK(GetLastError() == 87, "an existing one: %lu", GetLastError());
+    SetLastError(55); e = dup_to(&high, &fresh); CHECK(!e && GetLastError() == 0, "%lu, last error %lu", e, GetLastError());
+    CHECK(!p_del(NULL, &fresh), "delete");
     CHECK((e = p_rd(NULL, &fresh, &proc, &min_state, &v)) == ERROR_FILE_NOT_FOUND, "%lu", e);
     /* a copy has its source's values, and from then on its own; a deleted scheme's do not come back */
     CHECK(!p_wr(NULL, &g[3], &proc, &min_state, 42) && !dup_to(&g[3], &fresh) && !p_wr(NULL, &g[3], &proc, &min_state, 43), "write");
