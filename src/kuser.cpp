@@ -53,9 +53,13 @@
  *  - QPC bypass is off: QPC callers go through QueryPerformanceCounter (10 MHz).
  */
 #include "titania.h"
+#include "util/fd_io.h"
 #include "util/secureboot.h"
 #include "util/filetime.h"
 #include "util/clock_sync.h"
+#include "util/file_stamp.h"
+#include "nt_due.h"
+#include "util/muldiv64.h"
 #include "util/random.h"
 #include "fingerprint.h"
 #include "util/known_wait.h"
@@ -81,21 +85,36 @@ static volatile uint32_t slow_us = TICK_US;     /* the same while the program pa
  * wrap-around without 49.7 days of uptime. Shifts GetTickCount(64), timeGetTime, message times and
  * the page's TickCount and InterruptTime together; QueryPerformanceCounter is not shifted. */
 uint64_t tt_tick_offset_100ns;
-static uint64_t bias_100ns, it_last; /* under update_lock */
+/* What the updater writes at every tick has cache lines of its own (bug: the lock lay on the line of tt_kuser_mapped and
+ * tt_tick_offset_100ns, which every reading of a clock looks at: a cache miss per core and tick) */
+static struct alignas(64) {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t it_last;
+    uint64_t prev_tsc0, prev_boot0_ns, prev_mul_ns;
+    uint64_t st_raised;
+    uint32_t prev_frac;
+} ticking;
+static_assert(sizeof ticking % 64 == 0);
+static constexpr uint64_t &it_last = ticking.it_last;   /* under update_lock */
+static constexpr uint64_t &st_raised = ticking.st_raised;   /* under update_lock: a file's stamp the SystemTime went up to, 0: none */
+static uint64_t bias_100ns;                     /* under update_lock */
 static uint32_t default_us = 1000;              /* the period while nobody asks for a finer one */
 static uint32_t period_wake;                    /* futex: the period changed */
 tt_qpc_tsc tt_qpc_tsc_state;                    /* seqlock for leaf ms_abi invariant-TSC QPC */
 extern uint64_t tt_qpc_tsc_mono0_ns;
 uint64_t tt_qpc_tsc_mono0_ns;                   /* CLOCK_MONOTONIC (ns) at its tsc0, under the same seqlock (tt_awake_fast_100ns, kernel32.cpp) */
 
-#ifdef __x86_64__
 static bool tsc_enabled;                        /* invariant TSC + Linux clocksource "tsc" + no test overrides */
 static bool tsc_cal_anchored;                   /* bracketed startup baseline acquired */
 static uint64_t tsc_cal0, boot_ns_cal0;         /* rolling calibration baseline (CLOCK_BOOTTIME) */
 static uint64_t tsc_base_mul_ns, tsc_max_dtsc;  /* calibrated (1e9 << 32) / tsc_hz and validity window */
 static uint64_t tsc_max_bracket = 50000;        /* max (t1 - t0) cycles for an un-preempted clock bracket (~10 us) */
-static uint64_t tsc_prev_tsc0, tsc_prev_boot0_ns, tsc_prev_mul_ns, tsc_prev_frac;
+static constexpr uint64_t &tsc_prev_tsc0 = ticking.prev_tsc0, &tsc_prev_boot0_ns = ticking.prev_boot0_ns, &tsc_prev_mul_ns = ticking.prev_mul_ns;
+static constexpr uint32_t &tsc_prev_frac = ticking.prev_frac;
 static int tsc_refine_stage;                    /* 0: uncalibrated, 1..4: 5ms/50ms/250ms/1s, 4+: rolling 4s NTP tracking */
+static bool tsc_unfit;                          /* the counter does not keep time: measured again, or given up, once the kernel's clock is reached */
+static bool tsc_test_hold;                      /* tests: every 8th update is interrupted while it writes */
+static uint64_t tsc_jump_ns;                    /* CLOCK_BOOTTIME when the counter was last 1 ms or more behind it */
 
 static bool has_invariant_tsc(void)
 {
@@ -107,12 +126,21 @@ static bool has_invariant_tsc(void)
 }
 static bool clocksource_is_tsc(void)
 {
+    /* (no stdio: the updater asks under update_lock, and a suspended thread may hold the heap's lock) */
     char buf[32] = "";
-    FILE *f = fopen("/sys/devices/system/clocksource/clocksource0/current_clocksource", "re");
-    if (!f) return false;
-    bool ok = fgets(buf, sizeof buf, f) != nullptr && (!strcmp(buf, "tsc\n") || !strcmp(buf, "tsc"));
-    fclose(f);
-    return ok;
+    int fd = open("/sys/devices/system/clocksource/clocksource0/current_clocksource", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    if (tt_read_some_fd(fd, buf, sizeof buf - 1) < 0) buf[0] = 0;
+    close(fd);
+    return !strcmp(buf, "tsc\n") || !strcmp(buf, "tsc");
+}
+static bool tsc_clock_allowed(void)
+{
+    /* TITANIA_TEST_TSC_CLOCK=1: tests, on a PC whose Linux has another clocksource (kvm-clock in a virtual machine);
+     * =2: only when it is asked for the first time, Linux changes its clocksource then */
+    static char test = [] { const char *e = getenv("TITANIA_TEST_TSC_CLOCK"); return e ? e[0] : '0'; }();
+    if (test == '2') { test = '3'; return true; }
+    return test == '1' || (test != '3' && has_invariant_tsc() && clocksource_is_tsc());
 }
 static inline uint64_t read_tsc_ordered(void)
 {
@@ -164,11 +192,11 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
         uint64_t dns = boot_ns - boot_ns_cal0;
         if (dns >= target_dns) {
             uint64_t dtsc = tsc_now - tsc_cal0;
-            uint64_t hz = (uint64_t)(((__uint128_t)dtsc * 1000000000ull) / dns);
+            for (; dns >> 32; dns >>= 1) dtsc >>= 1;   /* (1 in 2^31 at worst; no 128-bit division on i386) */
+            uint64_t new_mul = dtsc ? (dns << 32) / dtsc : 0, hz = new_mul ? (1000000000ull << 32) / new_mul : 0;
             if (hz >= 100000000ull && hz <= 20000000000ull) {
-                uint64_t new_mul = (uint64_t)(((__uint128_t)1000000000ull << 32) / hz);
                 /* After stage 1, ignore windows spanning a host suspend (rate jump > 0.2%). */
-                bool sane = !tsc_base_mul_ns ||
+                bool sane = !tsc_base_mul_ns || !tsc_refine_stage ||   /* (stage 0 again: the rate was wrong) */
                     (new_mul <= tsc_base_mul_ns + tsc_base_mul_ns / 500 &&
                      tsc_base_mul_ns <= new_mul + tsc_base_mul_ns / 500);
                 if (sane) {
@@ -177,6 +205,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
                     if (win_ms < 100) win_ms = 100;
                     if (win_ms > 2000) win_ms = 2000;
                     tsc_max_dtsc = (hz / 1000) * win_ms;
+                    if (tsc_max_dtsc > UINT32_MAX) tsc_max_dtsc = UINT32_MAX;   /* the readers multiply 32 bits */
                     uint64_t br = hz / 100000;   /* ~10 us bracket budget */
                     tsc_max_bracket = br < 4000 ? 4000 : br;
                 }
@@ -187,7 +216,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     }
     if (!tsc_base_mul_ns) return boot_ns;
     uint64_t new_boot0_ns = boot_ns;
-    uint64_t new_frac = 0;
+    uint32_t new_frac = 0;
     uint64_t cur_mul_ns = tsc_base_mul_ns;
     bool continuous = false;
     bool invalidated = tsc_prev_mul_ns &&
@@ -201,14 +230,40 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
         uint64_t dtsc = tsc_now - tsc_prev_tsc0;
         if (dtsc <= tsc_max_dtsc) {
             /* Exact sub-nanosecond accumulator: zero systematic rounding bias across 1 ms ticks. */
-            __uint128_t adv = ((__uint128_t)dtsc * tsc_prev_mul_ns) + tsc_prev_frac;
-            uint64_t pred_ns = tsc_prev_boot0_ns + (uint64_t)(adv >> 32);
-            uint64_t pred_frac = (uint64_t)adv & 0xFFFFFFFFull;
+            uint32_t pred_frac = tsc_prev_frac;
+            uint64_t pred_ns = tsc_prev_boot0_ns + tt_mul_q32(dtsc, tsc_prev_mul_ns, &pred_frac);
             int64_t err_ns = (boot_ns >= pred_ns)
                 ? (boot_ns - pred_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(boot_ns - pred_ns))
                 : -(pred_ns - boot_ns > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)(pred_ns - boot_ns));
-            if (err_ns >= 10000000LL) {
-                /* Large forward jump (>= 10 ms: host suspend/resume): follow CLOCK_BOOTTIME immediately
+            /* 1 ms off although it was steered every ms (the two are read within 10 us of each other): ahead, or behind again
+             * within 5 s, the rate is wrong. (Once behind: a suspend that nobody has noticed yet.) Bug: one more than 0.2 %
+             * off was never corrected, QPC ran away for good. */
+            if (err_ns >= 1000000) {
+                if (tsc_jump_ns && boot_ns - tsc_jump_ns < 5000000000) tsc_unfit = true;
+                tsc_jump_ns = boot_ns;
+            } else if (err_ns <= -1000000) tsc_unfit = true;
+            bool again = false;
+            if (tsc_unfit && err_ns >= 0) {   /* and the kernel's clock is reached: it is not behind what was read before */
+                tsc_unfit = false;
+                again = tsc_clock_allowed();
+                if (again) tsc_refine_stage = 0;   /* Linux still keeps time with the counter, a time service corrects its clock, by up
+                                                    * to 8 %: from here on the rate is measured again, in 5 ms */
+                else {
+                    /* Linux has found it unstable: the kernel's clock from now on. No reader, however long it was
+                     * interrupted after its look at `ready`, takes the old numbers any more */
+                    uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    __atomic_store_n(&tt_qpc_tsc_state.max_dtsc, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tt_qpc_tsc_state.seq, s + 2, __ATOMIC_RELEASE);
+                    __atomic_store_n(&tt_qpc_tsc_state.ready, 0, __ATOMIC_RELEASE);
+                    tsc_enabled = false;
+                    TT_TRACE("the time stamp counter does not keep time, back to the kernel's clock\n");
+                    return boot_ns;
+                }
+            }
+            if (again || err_ns >= 1000000) {
+                /* Forward jump (host suspend/resume): follow CLOCK_BOOTTIME immediately
                  * and re-anchor frequency calibration cleanly. */
                 new_boot0_ns = boot_ns;
                 new_frac = 0;
@@ -223,7 +278,8 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
                 int64_t ppm = err_ns / 200;   /* ~200 ms convergence time constant */
                 if (ppm > 500) ppm = 500;
                 if (ppm < -500) ppm = -500;
-                cur_mul_ns = (uint64_t)((__int128)tsc_base_mul_ns + ((__int128)tsc_base_mul_ns * ppm) / 1000000);
+                cur_mul_ns = tsc_base_mul_ns + (uint64_t)((int64_t)tsc_base_mul_ns * ppm / 1000000);   /* (the product: below 2^45) */
+                if (tsc_unfit) cur_mul_ns = tsc_base_mul_ns / 2;   /* ahead: slower, 2 ms for each, until the exact clock is there; never back */
             }
         }
     }
@@ -232,6 +288,7 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     uint32_t s = __atomic_load_n(&tt_qpc_tsc_state.seq, __ATOMIC_RELAXED);
     __atomic_store_n(&tt_qpc_tsc_state.seq, s + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (__builtin_expect(tsc_test_hold, 0) && !(s & 14)) usleep(300);
     if (continuous) {
         /* The new rate starts at a TSC read once the odd seq is visible: a reader that still got the old parameters
          * read its TSC before that, so it got at most this anchor's value, which the new parameters start from.
@@ -241,10 +298,9 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
         __asm__ volatile("mfence\n\tlfence\n\trdtsc" : "=a"(lo), "=d"(hi) : : "memory");
         uint64_t tsc_pub = ((uint64_t)hi << 32) | lo;
         if (tsc_pub < tsc_now) tsc_pub = tsc_now;   /* (migrated to a CPU whose TSC lags) */
-        __uint128_t adv = (__uint128_t)(tsc_pub - tsc_prev_tsc0) * tsc_prev_mul_ns + tsc_prev_frac;
+        new_frac = tsc_prev_frac;
+        new_boot0_ns = tsc_prev_boot0_ns + tt_mul_q32(tsc_pub - tsc_prev_tsc0, tsc_prev_mul_ns, &new_frac);
         tsc_now = tsc_pub;
-        new_boot0_ns = tsc_prev_boot0_ns + (uint64_t)(adv >> 32);
-        new_frac = (uint64_t)adv & 0xFFFFFFFFull;
     }
     tsc_prev_tsc0 = tsc_now;
     tsc_prev_boot0_ns = new_boot0_ns;
@@ -263,7 +319,6 @@ static uint64_t qpc_tsc_update_locked(uint64_t tsc_now, uint64_t boot_ns, uint32
     }
     return new_boot0_ns;
 }
-#endif
 
 template <typename T> static void put(size_t off, T v) { memcpy(rw + off, &v, sizeof v); }
 /* KSYSTEM_TIME { LowPart, High1Time, High2Time }: High2Time, then LowPart and High1Time in one 64-bit
@@ -278,10 +333,28 @@ static void ks_store(volatile uint32_t *k, uint64_t v)
     __atomic_store_n((volatile tt_u64_a4 *)k, v, __ATOMIC_RELEASE);
 }
 static void ks_write(size_t off, uint64_t v) { ks_store((volatile uint32_t *)(rw + off), v); }
-static uint64_t filetime_now(void) { return tt_now_ft100(); }
+/* SystemTime is the time of the kernel's last tick: it stamps a file with nothing earlier, so what a program makes after it
+ * has read the page is never older than that (bug: the exact clock; a file made right afterwards was up to a tick older).
+ * The stamp can be later, up to the exact time: util/file_stamp.h.
+ * With ticks longer than 1 ms (HZ below 1000) that time would be older than Windows' ever is, 2 ms: the exact clock there.
+ * shortcut: files can still be up to a tick older on such a kernel, until it stamps them with a finer clock itself */
+static uint64_t tick_100ns(void)   /* the kernel's tick, 0: the exact clock is used */
+{
+    static const uint32_t tick = [] {
+        struct timespec r;
+        return !clock_getres(CLOCK_REALTIME_COARSE, &r) && !r.tv_sec && r.tv_nsec <= 1000000 ? (uint32_t)(r.tv_nsec + 99) / 100 : 0;
+    }();
+    return tick;
+}
+static uint64_t filetime_now(void)
+{
+    struct timespec ts = {};
+    clock_gettime(tick_100ns() ? CLOCK_REALTIME_COARSE : CLOCK_REALTIME, &ts);
+    return tt_unix_timespec_to_ft100(ts);
+}
 /* two writers (the updater, a timeBeginPeriod caller): the clocks are read and written under one lock,
  * so the page never steps backwards and a KSYSTEM_TIME is never a mix of two writes */
-static pthread_mutex_t update_lock = PTHREAD_MUTEX_INITIALIZER;
+static constexpr pthread_mutex_t &update_lock = ticking.lock;
 uint32_t tt_kuser_bias_seq;                     /* odd: the page's bias and InterruptTime do not belong together (under update_lock) */
 uint64_t tt_kuser_resume_unbiased;
 static uint64_t tz_updated;                     /* InterruptTime of the last TimeZoneBias refresh */
@@ -296,7 +369,6 @@ static void update_clocks_locked(bool by_program)
      * when the cache disagrees with the clocks). Bugs: the check needed two MONOTONIC/BOOTTIME/MONOTONIC
      * readings within 200 ns each, which a clocksource that is a system call never delivers (the bias then
      * kept its value of before the suspend for good), and made up to 78 clock reads every tick there. */
-#ifdef __x86_64__
     uint64_t it = 0;
     if (tsc_enabled && !__atomic_load_n(&tt_suspend_test_ms, __ATOMIC_RELAXED)) {
         uint32_t ep0 = __atomic_load_n(&tt_suspend_bias_epoch, __ATOMIC_ACQUIRE);
@@ -305,15 +377,12 @@ static void update_clocks_locked(bool by_program)
             uint64_t pub_ns = qpc_tsc_update_locked(tsc_sample, boot_ns, ep0);
             it = pub_ns / 100 + tt_tick_offset_100ns;
         } else {
-            it = tt_tick_100ns();
+            it = tt_interrupt_time_precise_100ns();   /* (QPC's clock, too: CLOCK_BOOTTIME itself can be a little ahead of it) */
         }
     } else {
         it = tt_tick_100ns();
     }
     uint64_t ub = tt_unbiased_100ns();
-#else
-    uint64_t it = tt_tick_100ns(), ub = tt_unbiased_100ns();
-#endif
     uint64_t est = it > ub ? it - ub : 0;
     if (est > bias_100ns + 1000 || est + 1000 < bias_100ns) {
         int64_t bias = tt_suspend_bias_ns();
@@ -331,14 +400,20 @@ static void update_clocks_locked(bool by_program)
     bool tz = !by_program && (!tz_updated || it - tz_updated >= 10000000);   /* once a second, whatever the period */
     ks_write(0x008, it);                            /* InterruptTime */
     if (tt_kuser_bias_seq & 1) __atomic_store_n(&tt_kuser_bias_seq, tt_kuser_bias_seq + 1, __ATOMIC_RELEASE);
-    ks_write(0x014, filetime_now());                /* SystemTime */
+    uint64_t st = filetime_now();
+    if (__builtin_expect(st < st_raised, 0)) {      /* a file's stamp is ahead of the tick: no way back, unless the clock was set back */
+        if (st_raised <= tt_now_ft100()) st = st_raised;
+        else st_raised = 0;
+    }
+    ks_write(0x014, st);                            /* SystemTime */
     uint64_t ms = it / 10000;
     __atomic_store_n((uint32_t *)(rw + 0x000), (uint32_t)ms, __ATOMIC_RELEASE);   /* TickCountLowDeprecated */
     ks_write(0x320, ms);                            /* TickCount / TickCountQuad */
     if (tz) {
         time_t now = time(NULL); struct tm lt; localtime_r(&now, &lt);
         ks_write(0x020, (uint64_t)(-(int64_t)lt.tm_gmtoff * 10000000));   /* TimeZoneBias: UTC - local */
-        __atomic_store_n((uint32_t *)(rw + 0x240), lt.tm_isdst > 0 ? 2u : 1u, __ATOMIC_RELEASE);   /* TimeZoneId */
+        extern DWORD tt_tz_id_now(void);   /* kernel32.cpp */
+        __atomic_store_n((uint32_t *)(rw + 0x240), tt_tz_id_now(), __ATOMIC_RELEASE);   /* TimeZoneId */
         uint32_t stamp = __atomic_load_n((uint32_t *)(rw + 0x25C), __ATOMIC_RELAXED);
         if (!stamp) __atomic_store_n((uint32_t *)(rw + 0x25C), 1u, __ATOMIC_RELEASE);   /* TimeZoneBiasStamp */
         tz_updated = it;
@@ -383,6 +458,45 @@ void tt_kuser_stop(void)
 {
     { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
     kick();
+}
+/* The page's SystemTime goes up to t, a time that is over: the next reading is not before it */
+static void raise_system_time(uint64_t t)
+{
+    if (!rw) return;
+    tt::ScopedLock l(update_lock);
+    if (t > tt_ksystem_time((const volatile uint32_t *)(rw + 0x014))) { st_raised = t; ks_write(0x014, t); }
+}
+/* t, the stamp of a file, is after the page's SystemTime (util/file_stamp.h). One after the exact time was set by hand, or
+ * by another computer: not ours to follow */
+__attribute__((noinline, cold)) void tt_kuser_stamp_ahead(uint64_t t) { if (t <= tt_now_ft100()) raise_system_time(t); }
+/* How long (100 ns) until the SystemTime a program reads is at the absolute due time ft; 0: it is. Windows signals a timer
+ * and ends a wait in the tick that reaches the due time, so the program never reads an earlier one afterwards (recorded: 0 of
+ * 60). Bug: the exact clock decided, and the page was up to a few ms behind it. */
+WINAPI __attribute__((noinline, cold)) uint64_t tt_kuser_until_100ns(uint64_t ft)
+{
+    uint64_t t = filetime_now(), tick = tick_100ns();
+    if (t > tt_kuser_system_time()) raise_system_time(t);
+    if (tt_kuser_system_time() >= ft) return 0;
+    if (!tick || t >= ft) return ft > t ? ft - t : 1;
+    /* The kernel's clock goes on in whole ticks and shows one up to a whole tick after its own time, always about as late: every
+     * look narrows that down. 50 us for the tick to be served. Bug: a look every 50 us, 11 for each wait */
+    static uint32_t shown_late;
+    uint64_t now = tt_now_ft100(), off = now > t ? now - t : 0, late = __atomic_load_n(&shown_late, __ATOMIC_RELAXED), least = tick / 3;
+    if (off < 2 * tick && (off < late || off > late + tick)) {   /* (more: interrupted between the two clocks) */
+        late = off < late ? off : off - tick;
+        __atomic_store_n(&shown_late, (uint32_t)late, __ATOMIC_RELAXED);
+    }
+    uint64_t at = t + (ft - t + tick - 1) / tick * tick + late + 500;
+    return at > now + least ? at - now : least;
+}
+/* A wait with the absolute timeout ft is over: until the SystemTime is there. (Longer than a tick or two: the clock was set
+ * back meanwhile; the wait ends all the same, its timeout is converted once) */
+WINAPI __attribute__((noinline, cold)) void tt_kuser_reach(int64_t ft)
+{
+    for (uint64_t left; (left = tt_kuser_until_100ns((uint64_t)ft)) && left <= 100000;) {
+        struct timespec d = { 0, (long)left * 100 };
+        clock_nanosleep(CLOCK_MONOTONIC, 0, &d, nullptr);
+    }
 }
 
 /* ---- the updater's scheduling. It is a plain SCHED_OTHER thread that runs for microseconds per tick.
@@ -603,19 +717,15 @@ void tt_kuser_init(void)
     const char *no = getenv("TITANIA_TEST_NO_TICK_UPDATER");   /* tests: the paths that cannot rely on the updater */
     if (no && no[0] == '1' && !no[1]) TT_TRACE("KUSER_SHARED_DATA: TITANIA_TEST_NO_TICK_UPDATER\n");
     else {
-#ifdef __x86_64__
-        if (has_invariant_tsc() && clocksource_is_tsc() &&
+        if (tsc_clock_allowed() &&
             !getenv("TITANIA_TEST_SUSPEND_OFFSET_MS") && !getenv("TITANIA_TEST_SLOW_CLOCK_US")) {
             tsc_cal_anchored = sample_clock_bracketed(CLOCK_BOOTTIME, &tsc_cal0, &boot_ns_cal0, tsc_max_bracket);
             tsc_enabled = true;
         }
-#endif
         { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_RUNS); }
         if (pthread_create(&t, &a, updater, nullptr)) {
             { tt::ScopedLock l(update_lock); set_state_locked(CLOCK_NONE); }
-#ifdef __x86_64__
             tsc_enabled = false;
-#endif
             TT_TRACE("KUSER_SHARED_DATA: no updater thread, the clocks in the page are not kept current\n");
         }
     }
@@ -629,3 +739,17 @@ void tt_kuser_sync_cpus(int ncpu)
     put<uint16_t>(0x36A, (uint16_t)ncpu);           /* UnparkedProcessorCount */
     put<uint32_t>(0x3C0, (uint32_t)ncpu);           /* ActiveProcessorCount */
 }
+
+/* test hook (TITANIA_TEST_HOOKS=1, tests/test_clocks_1440.c): from now on the time stamp counter runs so many 1/1000 too fast
+ * (slow: below 0), and the updater is interrupted now and then while it writes; FALSE when the clocks do not read it */
+static WINAPI BOOL tt_TitaniaTestCounterRate(LONG permille)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    tt::ScopedLock l(update_lock);
+    if (!tsc_enabled || !tsc_base_mul_ns || !__atomic_load_n(&tt_qpc_tsc_state.ready, __ATOMIC_ACQUIRE)) return FALSE;
+    tsc_base_mul_ns += (uint64_t)((int64_t)tsc_base_mul_ns / 1000 * permille);
+    tsc_test_hold = permille != 0;
+    return TRUE;
+}
+TT_EXPORTS("kernel32", kuser_test, TT_X(TitaniaTestCounterRate))

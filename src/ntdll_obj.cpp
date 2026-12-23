@@ -21,6 +21,7 @@
 #include "util/sa_copy.h"
 #include "util/filetime.h"
 #include "util/rwlock.h"
+#include "nt_due.h"
 #include "nt_internal.h"
 #include "display.h"
 #include "fingerprint.h"
@@ -470,14 +471,11 @@ NTSTATUS typed(HANDLE h, int type, tt::Ref &r)
     if (!r) return ST_INVALID_HANDLE;
     return r->type == type ? ST_SUCCESS : ST_OBJECT_TYPE_MISMATCH;
 }
-uint64_t realtime_100ns(void) { return tt_now_ft100(); }
 int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 /* NT timeout (negative relative 100 ns, non-negative absolute FILETIME) -> relative 100 ns (clock sampled once) */
 static uint64_t nt_timeout_rel_100ns(LONGLONG v)
 {
-    if (v < 0) return 0 - (uint64_t)v;   /* unsigned: INT64_MIN */
-    uint64_t now = realtime_100ns(), abs = (uint64_t)v;
-    return abs > now ? abs - now : 0;
+    return v > 0 ? tt_kuser_until_100ns((uint64_t)v) : 0 - (uint64_t)v;   /* unsigned: INT64_MIN */
 }
 /* NT timeout value (negative relative 100 ns, positive absolute FILETIME) -> ms for kernel32 */
 DWORD timeout_val_ms(int64_t v)
@@ -494,26 +492,35 @@ struct obj_deadline {
     int64_t mono_ns;    /* < 0: infinite */
     uint64_t qpc_target;
     bool has_qpc;
+    int64_t ft;         /* an absolute timeout, or 0 */
 };
+/* the clocks are there, and an absolute timeout is over: when the program reads that system time (as tt_kuser_reach) */
+static bool obj_deadline_reached(obj_deadline &dl)
+{
+    uint64_t left = dl.ft ? tt_kuser_until_100ns((uint64_t)dl.ft) : 0;
+    if (!left || left > 100000) return true;
+    dl.mono_ns = mono_ns() + (int64_t)left * 100;
+    return false;
+}
 obj_deadline obj_deadline_make(int64_t v)
 {
     uint64_t d = nt_timeout_rel_100ns(v);
-    if (!d) return { mono_ns(), 0, false };
+    if (!d) return { mono_ns(), 0, false, 0 };
     /* beyond what the clock holds (the deadline's seconds must fit a 32-bit time_t on i386, and d * 100
      * overflowed before that): no deadline */
-    if (d / 10000000 >= 0x40000000) return { -1, 0, false };
+    if (d / 10000000 >= 0x40000000) return { -1, 0, false, 0 };
     uint64_t q0 = tt_qpc_fast_100ns();
     uint64_t qt = q0 + d;
     int64_t add_ns = (int64_t)(d / 10000000ull) * 1000000000LL + (int64_t)(d % 10000000ull) * 100LL;
-    return { mono_ns() + add_ns, qt, qt >= q0 };
+    return { mono_ns() + add_ns, qt, qt >= q0, v > 0 ? v : 0 };
 }
 bool obj_deadline_expired(obj_deadline &dl, bool mono_expired)
 {
     if (dl.mono_ns < 0) return false;
     if (!mono_expired && mono_ns() < dl.mono_ns) return false;
-    if (!dl.has_qpc) return true;
+    if (!dl.has_qpc) return obj_deadline_reached(dl);
     uint64_t qnow = tt_qpc_fast_100ns();
-    if (qnow >= dl.qpc_target) return true;
+    if (qnow >= dl.qpc_target) return obj_deadline_reached(dl);
     uint64_t rem = dl.qpc_target - qnow;
     int64_t add_ns = rem / 10000000ull >= 0x40000000ull
         ? (int64_t)0x3FFFFFFFull * 1000000000LL
@@ -2520,8 +2527,9 @@ static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait
     /* Match Windows 10/11 probe-before-handle precedence: probe optional Timeout before
      * validating handles/rights (and before signaling sig). */
     DWORD ms = INFINITE;
+    int64_t v = 0;
     if (timeout) {
-        int64_t v = 0; NTSTATUS st = 0;
+        NTSTATUS st = 0;
         if (!tt_probe_read_i64(timeout, &v, &st)) return st;
         ms = timeout_val_ms(v);
     }
@@ -2546,6 +2554,7 @@ static WINAPI NTSTATUS tt_NtSignalAndWaitForSingleObject(HANDLE sig, HANDLE wait
     KeepLastError keep;
     API(soaw, "kernel32", SignalObjectAndWait, DWORD (WINAPI *SignalObjectAndWait_t)(HANDLE, HANDLE, DWORD, BOOL));
     DWORD r = soaw(sig, wait, ms, alertable);
+    if (r == 0x102 /* STATUS_TIMEOUT */ && v > 0) tt_kuser_reach(v);
     if (r != WAIT_FAILED) return (NTSTATUS)r;   /* 0, 0x80 abandoned, 0xC0 user APC, 0x102 timeout */
     switch (tt_get_last_error()) {
     case ERROR_NOT_OWNER: return ST_MUTANT_NOT_OWNED;
@@ -2702,7 +2711,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, BOOLEAN alertable, const LONGLONG *
         pthread_mutex_unlock(&b->lock);
         return matched;
     };
-    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false };
+    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     while (!__atomic_load_n(&me.done, __ATOMIC_ACQUIRE)) {
         bool ok;
         if (me_t) {
@@ -2923,7 +2932,7 @@ static WINAPI NTSTATUS tt_NtWaitForAlertByThreadId(const void *address, const LO
     if (w == 1 && __atomic_compare_exchange_n(&me->alert_word, &w, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
         return ST_ALERTED;
     if (timeout && tv == 0) return ST_TIMEOUT;
-    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false };
+    obj_deadline deadline = timeout ? obj_deadline_make(tv) : obj_deadline{ -1, 0, false, 0 };
     for (;;) {
         w = __atomic_load_n(&me->alert_word, __ATOMIC_ACQUIRE);
         if (w == 1) {

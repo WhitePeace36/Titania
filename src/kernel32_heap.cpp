@@ -1,6 +1,7 @@
 /* kernel32_heap.cpp: the process heap, HeapAlloc & co, Local/Global memory (split from kernel32.cpp) */
 #include "kernel32_internal.h"
 #include "util/k32_alloc.h"
+#include "util/proc_numbers.h"
 #include "util/wow64_mirror.h"
 #include <unordered_map>
 
@@ -4289,11 +4290,10 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
     (void)lo;
     unsigned long pages = 0;
     char buf[64];
-    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
+    alignas(8) static uint64_t statm;
+    if (int fd = tt_proc_kept_fd(&statm, "/proc/self/statm"); fd >= 0) {
         ssize_t n;
-        do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
-        close(fd);
+        do { n = pread(fd, buf, sizeof buf - 1, 0); } while (n < 0 && errno == EINTR);
         if (n > 0) { buf[n] = 0; pages = strtoul(buf, NULL, 10); }
     }
     ULONGLONG total = (ULONGLONG)pages * 4096;

@@ -1,6 +1,7 @@
 /* msvcrt_file.cpp: files: stdio and the descriptors (the rest is in msvcrt_io.cpp) (split from msvcrt.cpp) */
 #include "msvcrt_internal.h"
 #include "util/dos_device.h"
+#include "util/file_stamp.h"
 #include "util/filetime.h"
 #include <sys/xattr.h>
 
@@ -611,6 +612,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     bool dir = S_ISDIR(s.st_mode);
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, !(s.st_mode & 0222), dir);
     m->st_size = dir ? 0 : s.st_size;
+    tt_file_stamp_seen(s);   /* time() is not a second behind st_mtime */
     m->st_atime_ = s.st_atime; m->st_mtime_ = s.st_mtime; m->st_ctime_ = birth.tv_sec;   /* MS st_ctime: creation */
     return 0;
 }

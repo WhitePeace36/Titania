@@ -193,6 +193,16 @@ recurring across new code:
        asked for again after the branch that has already returned for it: two branches of
        work took the same free number, and the second meaning is never reached.
        (Twice in a `switch` does not compile.)
+ 44. hot-clock-path:
+       The clock functions of kernel32.o, x86_64 and i386 (`<obj>32`): those of
+       the time stamp counter read it (`rdtsc`), none calls libgcc's 64-bit
+       division (`__udivdi3` & co, 40 to 90 instructions each on i386). In
+       kuser.o what every clock reads (`tt_kuser_mapped`) shares no cache line
+       with what the updater writes at every tick.
+ 45. pid-tid-syscall:
+       Flags `getpid()`/`gettid()`/`SYS_gettid` in the window, atom and input
+       files, which games call every frame (use `tt_self_pid()` and
+       `tt_current()->tid`).
 
 Usage:
   python3 -I tools/audit_guardrails.py [--obj build] [--strict]
@@ -323,6 +333,8 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_NtQuerySystemTime",
         "tt_QueryInterruptTime",
         "tt_QueryUnbiasedInterruptTime",
+        "tt_GetSystemTime",
+        "tt_GetLocalTime",
     ),
     "user32_input.o": (
         "tt_GetKeyState",
@@ -872,6 +884,94 @@ def check_vk32_rep(obj_dir: str) -> Tuple[List[Finding], List[str]]:
     out = [Finding(check, path, 0, f"{f}:missing", f"`{f}` not found in `{path}` (renamed or inlined?)") for f in VK32_CONVERTERS if f not in found]
     out += [Finding(check, path, 0, f, f"`{f}` has {n} `rep movs`/`rep stos` (use vk32_copy/vk32_clear)") for f, n in sorted(found.items()) if n]
     return out, []
+
+
+# ---------------------------------------------------------------------------
+# Check 44: the clocks read thousands of times per frame, both arches
+# ---------------------------------------------------------------------------
+
+CLOCK_TSC_FUNCTIONS = ("tt_qpc_fast_100ns", "tt_awake_fast_100ns", "tt_QueryPerformanceCounter", "tt_NtQueryPerformanceCounter",
+                       "tt_GetTickCount", "tt_GetTickCount64", "tt_timeGetTime")
+CLOCK_PAGE_FUNCTIONS = ("tt_GetSystemTime", "tt_GetLocalTime", "tt_GetSystemTimeAsFileTime", "tt_FileTimeToSystemTime")
+CLOCK_TICK_WRITTEN = ("ticking", "update_lock", "it_last")
+_LIBGCC_DIV_RE = re.compile(r"\b__u?(?:div|mod|divmod)[dt]i[34]\b")
+
+
+def check_hot_clock_path(obj_dir: str, allow_missing: bool = False) -> List[Finding]:
+    findings: List[Finding] = []
+    if not shutil.which("objdump"):
+        return findings
+
+    def dump(path: str, *opts: str) -> List[str]:
+        return subprocess.run(["objdump", "-C", *opts, path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              errors="replace", env=dict(os.environ, LC_ALL="C"), check=False).stdout.splitlines()
+
+    for d in (obj_dir, os.path.normpath(obj_dir) + "32"):
+        def bad(obj: str, key: str, message: str) -> None:
+            rel = os.path.join(os.path.basename(os.path.normpath(d)), obj)
+            findings.append(Finding(check="hot-clock-path", path=rel, line=0, key=f"{rel}:{key}", message=message))
+
+        path = os.path.join(d, "kernel32.o")
+        if os.path.isfile(path):
+            body: Dict[str, str] = {}
+            cur = ""
+            for line in dump(path, "-dr", "--no-show-raw-insn"):
+                m = _OBJ_HDR_RE.match(line)
+                if m:
+                    cur = _canonical_sym_name(m.group(1))
+                elif cur in CLOCK_TSC_FUNCTIONS or cur in CLOCK_PAGE_FUNCTIONS:
+                    body[cur] = body.get(cur, "") + line + "\n"
+            for fn, text in list(body.items()):   # of two functions with the same code one calls the other
+                for m in re.finditer(r"\b(?:call|jmp)\s+[0-9a-f]+ <([^+>]+)>", text):
+                    body[fn] += body.get(_canonical_sym_name(m.group(1)), "")
+            for fn in CLOCK_TSC_FUNCTIONS + CLOCK_PAGE_FUNCTIONS:
+                if fn not in body:
+                    if not allow_missing:
+                        bad("kernel32.o", f"{fn}:missing", f"clock function `{fn}` not found (renamed or moved?)")
+                    continue
+                if fn in CLOCK_TSC_FUNCTIONS and "rdtsc" not in body[fn]:
+                    bad("kernel32.o", f"{fn}:rdtsc", f"`{fn}` never reads the time stamp counter: every call takes the slow clock")
+                if _LIBGCC_DIV_RE.search(body[fn]):
+                    bad("kernel32.o", f"{fn}:division", f"`{fn}` calls libgcc's 64-bit division (tt_div64_32, util/muldiv64.h)")
+        path = os.path.join(d, "kuser.o")
+        if os.path.isfile(path):
+            syms: Dict[str, Tuple[str, int, int]] = {}   # the name -> section, address, size
+            for line in dump(path, "-t"):
+                m = re.match(r"([0-9a-f]+) .{7} (\S+)\s+([0-9a-f]+)\s+(?:\.hidden )?(.+)$", line)
+                if m:
+                    syms[m.group(4).split("::")[-1]] = (m.group(2), int(m.group(1), 16), int(m.group(3), 16))
+            flag = syms.get("tt_kuser_mapped")
+            for name in CLOCK_TICK_WRITTEN:
+                w = syms.get(name)
+                if flag and w and w[0] == flag[0] and w[1] // 64 <= flag[1] // 64 <= (w[1] + max(w[2], 1) - 1) // 64:
+                    bad("kuser.o", name, f"`{name}`, written at every tick, shares a cache line with `tt_kuser_mapped`, read by every clock")
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Check 45: system calls for the process and thread id in per-frame files
+# ---------------------------------------------------------------------------
+
+_PID_FILES_RE = re.compile(r"src/(?:atom|xwindow|user32\w*)\.cpp$")
+_PID_SYSCALL_RE = re.compile(r"\b(getpid\s*\(|gettid\s*\(|SYS_gettid\b)")
+
+
+def check_pid_tid_syscall(files: Sequence[Tuple[str, str]], cache: "CodeCache") -> List[Finding]:
+    findings: List[Finding] = []
+    for rel, _ in files:
+        if not _PID_FILES_RE.search(rel):
+            continue
+        code = cache.stripped_no_strings(rel)
+        for m in _PID_SYSCALL_RE.finditer(code):
+            enclosing, _ = find_enclosing_function(code, m.start())
+            findings.append(Finding(
+                check="pid-tid-syscall",
+                path=rel,
+                line=_line_no(code, m.start()),
+                key=f"{enclosing}:{m.group(1).rstrip('( ')}",
+                message=f"in `{enclosing}`: a system call for an id the process knows (`tt_self_pid()`, `tt_current()->tid`)",
+            ))
+    return findings
 
 
 # ---------------------------------------------------------------------------
@@ -4758,6 +4858,7 @@ def run_audit(
         rep_findings, rep_notes = check_vk32_rep(obj_dir)
         all_findings.extend(rep_findings)
         notes.extend(rep_notes)
+        all_findings.extend(check_hot_clock_path(obj_dir))
 
     all_findings.extend(check_cond_monotonic(files, cache))
     all_findings.extend(check_hot_process_vm_probe(files, cache))
@@ -4770,6 +4871,7 @@ def run_audit(
     all_findings.extend(check_curl_thread_share(files, cache))
     all_findings.extend(check_unwind_entry_outlives_undo(files, cache))
     all_findings.extend(check_test_hook_number_twice(files, cache))
+    all_findings.extend(check_pid_tid_syscall(files, cache))
     all_findings.extend(check_anon_ns_com_interface(files, cache))
     all_findings.extend(check_refguid_null_ub(files, cache))
     all_findings.extend(check_fake_ok_null_out(files, cache))
@@ -5265,6 +5367,10 @@ def run_self_test() -> int:
                'TT_EXPORTS("kernel32", bad_tab2, // 1) legacy comment\n'
                '    { "OopsZero", (void *)0 })\n')
         # Check 40 violations (the DNS cache may be shared)
+        _write(bad_root, "src/atom.cpp",
+               'static bool bad_owner(unsigned pid) { return pid == (unsigned)getpid(); }\n'
+               'static long bad_tid(void) { return syscall(SYS_gettid); }\n'
+               'static bool good_owner(unsigned pid) { return pid == tt_self_pid(); }   /* not getpid() */\n')
         _write(bad_root, "src/bad_curl_share.cpp",
                'static void bad_share(CURLSH *sh) {\n'
                '    curl_share_setopt(sh, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE);\n'
@@ -5732,6 +5838,11 @@ def run_self_test() -> int:
                 ("tt_TitaniaBadTest:52", 8), ("tt_TitaniaBadTest:5", 9), ("tt_TitaniaBadGuardTest:0x7e570008", 15)],
             f"check 43 catches a test hook number that stands for two things (got {[(f.key, f.line) for f in c43]})",
         )
+        c45 = by_check.get("pid-tid-syscall", [])
+        expect(
+            [f.key for f in c45] == ["bad_owner:getpid", "bad_tid:SYS_gettid"],
+            f"check 45 catches getpid and SYS_gettid in a per-frame file, not tt_self_pid (got {[f.key for f in c45]})",
+        )
         c10 = by_check.get("anon-ns-com-interface", [])
         expect(
             len(c10) == 4
@@ -6050,8 +6161,27 @@ def run_self_test() -> int:
                 )
             else:
                 print(f"  [SKIP] check 1 vector compile failed: {p.stderr.strip()}")
+
+            # Check 44: one clock with libgcc's division and without rdtsc, one as it should be; the updater's lock on the flag's line
+            clk_dir = os.path.join(tmp, "clk")
+            os.makedirs(clk_dir, exist_ok=True)
+            for name, src in (("kernel32", 'extern "C" unsigned long long __udivdi3(unsigned long long, unsigned long long);\n'
+                                           'extern unsigned long long now(void);\n'
+                                           'unsigned tt_GetTickCount(void) { return (unsigned)__udivdi3(now(), 10000); }\n'
+                                           'unsigned tt_timeGetTime(void) { return (unsigned)__builtin_ia32_rdtsc(); }\n'),
+                              ("kuser", 'struct alignas(64) line { bool tt_kuser_mapped; };\n'
+                                        '__asm__(".bss\\n.balign 64\\n.globl tt_kuser_mapped\\ntt_kuser_mapped: .zero 8\\n.size tt_kuser_mapped,1\\n"\n'
+                                        '        "update_lock: .zero 40\\n.size update_lock,40\\n.balign 64\\nticking: .zero 64\\n.size ticking,64\\n.text");\n')):
+                _write(clk_dir, name + ".cpp", src)
+                subprocess.run([gcc, "-O2", "-c", os.path.join(clk_dir, name + ".cpp"), "-o", os.path.join(clk_dir, name + ".o")],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            c44 = sorted(f.key for f in check_hot_clock_path(clk_dir, allow_missing=True))
+            expect(
+                c44 == ["clk/kernel32.o:tt_GetTickCount:division", "clk/kernel32.o:tt_GetTickCount:rdtsc", "clk/kuser.o:update_lock"],
+                f"check 44 catches a clock without rdtsc, libgcc's division and a lock on the flag's cache line (got: {c44})",
+            )
         else:
-            print("  [SKIP] check 1 synthetic ELF test (gcc/objdump unavailable)")
+            print("  [SKIP] checks 1 and 44: synthetic ELF test (gcc/objdump unavailable)")
 
         # 3b. Check 42: string instructions in the i386 converter, also behind a local label, and only there
         as32 = shutil.which("as")

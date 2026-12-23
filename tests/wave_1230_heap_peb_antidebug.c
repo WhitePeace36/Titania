@@ -400,10 +400,13 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 6. KUSER_SHARED_DATA.TimeZoneId (0x7FFE0240) in {1, 2} */
+    /* 6. KUSER_SHARED_DATA.TimeZoneId (0x7FFE0240) is GetTimeZoneInformation's (Windows 11 26100 in a zone without daylight
+     * saving time: 0, both arches; the check was "1 or 2") */
     {
         uint32_t tzid = *(const volatile uint32_t *)(uintptr_t)0x7FFE0240u;
-        CHECK(tzid == 1u || tzid == 2u, "KUSER_SHARED_DATA.TimeZoneId=%u (expected 1 or 2)", tzid);
+        TIME_ZONE_INFORMATION tzi;
+        DWORD want = GetTimeZoneInformation(&tzi);
+        CHECK(want <= 2u && tzid == want, "KUSER_SHARED_DATA.TimeZoneId=%u (GetTimeZoneInformation: %lu)", tzid, (unsigned long)want);
     }
 
     /* 7. H9: gdi32!pGdiSharedHandleTable holds pointer to PEB->GdiSharedHandleTable */

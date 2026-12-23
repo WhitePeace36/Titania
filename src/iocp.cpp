@@ -2606,15 +2606,19 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletion(HANDLE h, ULONG_PTR *key, voi
         return (LONG)st;
     }
     DWORD ms = INFINITE;
+    int64_t tv = 0;
     if (timeout) {
-        int64_t tv = 0;
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
     packet pk; size_t n;
     int r = port_remove(port_of(o), &pk, 1, &n, ms, false);
     iocp_oref_drop(o);
-    if (__builtin_expect(r != PR_OK, 0)) return r == PR_ABANDONED ? 0x80 /* STATUS_ABANDONED_WAIT_0 */ : 0x102;   /* STATUS_TIMEOUT */
+    if (__builtin_expect(r != PR_OK, 0)) {
+        if (r == PR_ABANDONED) return 0x80;   /* STATUS_ABANDONED_WAIT_0 */
+        if (tv > 0) tt_kuser_reach(tv);
+        return 0x102;   /* STATUS_TIMEOUT */
+    }
     memcpy(key, &pk.key, sizeof *key);
     memcpy(ctx, &pk.ov, sizeof *ctx);
     IOSB_ out = { (LONG)pk.status, pk.bytes };
@@ -2636,8 +2640,8 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
         return (LONG)st;
     }
     DWORD ms = INFINITE;
+    int64_t tv = 0;
     if (timeout) {
-        int64_t tv = 0;
         if (__builtin_expect(!tt_probe_read_i64(timeout, &tv, &st), 0)) { iocp_oref_drop(o); return (LONG)st; }
         ms = ms_nt_timeout_val_ms(tv);
     }
@@ -2647,7 +2651,11 @@ static WINAPI TT_NOSP LONG tt_NtRemoveIoCompletionEx(HANDLE h, FIOCI_ *info, ULO
     ULONG w = (ULONG)n;
     memcpy(written, &w, sizeof w);
     if (__builtin_expect(r == PR_ALERTED, 0)) { run_apcs_now(); return 0xC0; /* STATUS_USER_APC */ }
-    if (__builtin_expect(r != PR_OK, 0)) return r == PR_ABANDONED ? 0x80 : 0x102;
+    if (__builtin_expect(r != PR_OK, 0)) {
+        if (r == PR_ABANDONED) return 0x80;
+        if (tv > 0) tt_kuser_reach(tv);
+        return 0x102;
+    }
     for (size_t i = 0; i < n; i++) {
         FIOCI_ fi = { pk[i].key, (ULONG_PTR)pk[i].ov, { (LONG)pk[i].status, pk[i].bytes } };
         memcpy(info + i, &fi, sizeof fi);

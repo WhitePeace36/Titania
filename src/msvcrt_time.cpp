@@ -2,12 +2,16 @@
 #include "msvcrt_internal.h"
 #include "util/clock_sync.h"
 #include "util/filetime.h"
+#include "util/muldiv64.h"
 #include "util/rwlock.h"
 
 /* ------------------------------------------------------------------ time */
 
-static CDECL int64_t tt__time64(int64_t *t) { int64_t v = time(NULL); if (t) *t = v; return v; }
-static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)time(NULL); if (t) *t = v; return v; }
+/* GetSystemTimeAsFileTime's clock (recorded, 26100, both CRTs: up to a tick behind the exact one, never a second ahead of the
+ * page; bug: the time of the kernel's last tick, which the page does not have yet) */
+static int64_t page_seconds(void) { uint32_t r; return (int64_t)tt_div64_32(tt_kuser_system_time(), (uint32_t)TT_FT_TICKS_PER_SEC, &r) - TT_FT_EPOCH_SEC; }
+static CDECL int64_t tt__time64(int64_t *t) { int64_t v = page_seconds(); if (t) *t = v; return v; }
+static CDECL int32_t tt__time32(int32_t *t) { int32_t v = (int32_t)page_seconds(); if (t) *t = v; return v; }
 /* clock(): milliseconds (CLOCKS_PER_SEC is 1000) of QueryPerformanceCounter's clock since the CRT started. The
  * UCRT's is QPC since the CRT started, msvcrt.dll's the system time since the process started: both keep
  * counting while the machine is suspended, like QPC and GetTickCount (bug: CLOCK_MONOTONIC, which stops; a

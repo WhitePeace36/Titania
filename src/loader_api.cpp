@@ -1913,7 +1913,7 @@ static WCHAR *image_of(HANDLE process, DWORD *err, bool native)
     DWORD pid;
     tt::Ref proc_obj;
     if (process == (HANDLE)(LONG_PTR)-1) {
-        pid = (DWORD)getpid();
+        pid = tt_self_pid();
     } else {
         proc_obj = tt::handle(process, TT_OBJ_PROCESS);
         if (!proc_obj) { if (err) *err = ERROR_INVALID_HANDLE; return NULL; }

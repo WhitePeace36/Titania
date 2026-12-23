@@ -33,6 +33,7 @@
 #include "util/secureboot.h"
 #include "util/driver_diag.h"
 #include "util/str_conv.h"
+#include "nt_due.h"
 #include "nt_internal.h"
 #include "nt_io.h"
 #include "nt_hook_call.h"
@@ -160,6 +161,12 @@ using tt_alpc::read_us;
 using tt_alpc::read_oa_name;
 using tt_alpc::fold_ci;
 using tt_alpc::nt_timeout_to_mono;
+/* the end of a wait with that timeout: its status */
+static NTSTATUS port_timed_out(int64_t nt_val)
+{
+    if (nt_val > 0) tt_kuser_reach(nt_val);
+    return ST_TIMEOUT;
+}
 
 } // namespace
 
@@ -245,13 +252,9 @@ bool nt_timeout_to_mono(int64_t nt_val, struct timespec &ts)
         if (ticks > (uint64_t)INT64_MAX / 100ull) return false; /* effectively infinite */
         rel_ns = (int64_t)(ticks * 100ull);
     } else {
-        int64_t now_ft = (int64_t)tt_now_ft100();
-        if (nt_val <= now_ft) rel_ns = 0;
-        else {
-            uint64_t diff = (uint64_t)nt_val - (uint64_t)now_ft;
-            if (diff > (uint64_t)INT64_MAX / 100ull) return false;
-            rel_ns = (int64_t)(diff * 100ull);
-        }
+        uint64_t diff = tt_kuser_until_100ns((uint64_t)nt_val);
+        if (diff > (uint64_t)INT64_MAX / 100ull) return false;
+        rel_ns = (int64_t)(diff * 100ull);
     }
     constexpr int64_t MAX_TIME_T = (sizeof(time_t) < 8) ? (int64_t)INT32_MAX : (int64_t)INT64_MAX;
     int64_t sec = rel_ns / 1000000000ll;
@@ -567,8 +570,8 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
     }
     struct timespec deadline{};
     bool has_deadline = false;
+    int64_t tv = 0;
     if (timeout) {
-        int64_t tv = 0;
         if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
@@ -623,7 +626,7 @@ NTSTATUS alpc_connect_common(HANDLE *out, const std::u16string &name, const OA_ 
             srv->pending_connects.erase(mid);
             pthread_mutex_unlock(&srv->mu);
             trace_port_fail(ST_TIMEOUT);
-            return ST_TIMEOUT;
+            return port_timed_out(tv);
         }
     }
     bool ok = client_ch->accepted && !client_ch->rejected && !client_ch->disconnected;
@@ -992,8 +995,8 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     if (!probe_wr(recv_msg, sizeof *recv_msg, &st)) return st;
     struct timespec deadline{};
     bool has_deadline = false;
+    int64_t tv = 0;
     if (timeout) {
-        int64_t tv = 0;
         if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
@@ -1005,7 +1008,7 @@ static WINAPI NTSTATUS tt_NtReplyWaitReceivePortEx(HANDLE port_h, ULONG_PTR *por
     pthread_mutex_lock(&ch->mu);
     while (ch->inbox.empty() && !ch->disconnected) {
         int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
-        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return ST_TIMEOUT; }
+        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return port_timed_out(tv); }
     }
     if (ch->inbox.empty()) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
     PortMsg m = std::move(ch->inbox.front());
@@ -1242,8 +1245,8 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
     NTSTATUS st = 0;
     struct timespec deadline{};
     bool has_deadline = false;
+    int64_t tv = 0;
     if (timeout) {
-        int64_t tv = 0;
         if (!tt_probe_read_i64((const LONGLONG *)timeout, &tv, &st)) return st;
         has_deadline = nt_timeout_to_mono(tv, deadline);
     }
@@ -1355,14 +1358,14 @@ static WINAPI NTSTATUS tt_NtAlpcSendWaitReceivePort(HANDLE port_h, DWORD flags, 
                     req_target->pending_replies.erase(sent_mid);
                     pthread_mutex_unlock(&req_target->mu);
                 }
-                return ST_TIMEOUT;
+                return port_timed_out(tv);
             }
         }
     }
     pthread_mutex_lock(&ch->mu);
     while (ch->inbox.empty() && !ch->disconnected) {
         int rc = cond_wait_deadline(&ch->cv, &ch->mu, has_deadline ? &deadline : nullptr);
-        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return ST_TIMEOUT; }
+        if (rc == ETIMEDOUT) { pthread_mutex_unlock(&ch->mu); return port_timed_out(tv); }
     }
     if (ch->inbox.empty()) { pthread_mutex_unlock(&ch->mu); return ST_PORT_DISCONNECTED; }
     PortMsg m = std::move(ch->inbox.front());

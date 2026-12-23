@@ -165,7 +165,7 @@ void foreground(uint32_t *stamp, uint32_t *pid)
     uint64_t w = pg ? __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE) : 0;
     *stamp = (uint32_t)(w >> 32);
     *pid = (uint32_t)w;
-    if (*pid && *pid != (uint32_t)getpid() && !tt_pid_alive((pid_t)*pid)) *pid = 0;
+    if (*pid && *pid != tt_self_pid() && !tt_pid_alive((pid_t)*pid)) *pid = 0;
 }
 
 /* ---- subscriptions ---- */
@@ -212,7 +212,7 @@ void tt_wnf_foreground(bool set)
 {
     page *pg = map_page();
     if (!pg) return;
-    uint32_t me = (uint32_t)getpid();
+    uint32_t me = tt_self_pid();
     uint64_t w = __atomic_load_n(&pg->fg, __ATOMIC_ACQUIRE);
     for (;;) {
         uint32_t pid = (uint32_t)w;

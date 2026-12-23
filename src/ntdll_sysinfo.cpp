@@ -31,6 +31,7 @@
 #include "util/endian.h"
 #include "util/guid.h"
 #include "util/pe_view.h"
+#include "util/proc_numbers.h"
 #include "util/secureboot.h"
 extern int tt_process_is_32bit(HANDLE h);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -579,38 +580,16 @@ NTSTATUS supported_architectures(HANDLE process, void *buf, ULONG len, ULONG *re
  * resource notifications): MemTotal, MemAvailable as what is free (Windows' available = free + standby), the charge
  * Committed_AS against a limit of RAM + swap. Bug: GlobalMemoryStatusEx, SystemBasicInformation and WMI read sysinfo
  * (WMI's free memory: MemFree without the cache) next to GetPerformanceInfo's meminfo. Games poll GlobalMemoryStatusEx
- * every frame: one open + read into a stack buffer (the kernel builds the whole file on every read from the start),
- * no stdio. */
+ * every frame: the file stays open and is read into a stack buffer (the kernel builds all of it on every read from the
+ * start), no stdio. */
 void tt_mem_snapshot(tt_mem *m)
 {
-    static const struct { const char *name; size_t len; } names[] = {
-        { "MemTotal", 8 }, { "MemAvailable", 12 }, { "Committed_AS", 12 }, { "SwapTotal", 9 }, { "SwapFree", 8 },
-        { "Cached", 6 }, { "Buffers", 7 }, { "SReclaimable", 12 }, { "SUnreclaim", 10 } };
-    enum { TOTAL, AVAIL, COMMIT, SWAP, SWAPFREE, CACHED, BUFFERS, SRECL, SUNRECL };
-    constexpr size_t N = sizeof names / sizeof *names;
-    long long v[N]; for (long long &x : v) x = -1;
-    int fd = open(meminfo_path(), O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        char buf[4096]; size_t have = 0, left = N; bool eof = false;
-        while (left && !eof) {
-            ssize_t r = read(fd, buf + have, sizeof buf - 2 - have);   /* room for an added '\n' and the NUL */
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0) { if (!have) break; buf[have++] = '\n'; eof = true; }   /* a last line without its newline */
-            else have += (size_t)r;
-            buf[have] = 0;
-            char *s = buf, *e;
-            while (left && (e = (char *)memchr(s, '\n', (size_t)(buf + have - s)))) {
-                if (char *c = (char *)memchr(s, ':', (size_t)(e - s)))
-                    for (size_t i = 0; i < N; i++)
-                        if (v[i] < 0 && names[i].len == (size_t)(c - s) && !memcmp(s, names[i].name, names[i].len)) { v[i] = strtoll(c + 1, nullptr, 10); left--; break; }
-                s = e + 1;
-            }
-            have = (size_t)(buf + have - s);   /* keep a partial line for the next read */
-            if (have >= sizeof buf - 2) break; /* one line longer than the buffer: not meminfo */
-            memmove(buf, s, have);
-        }
-        close(fd);
-    }
+    static constexpr std::string_view names[] = { "MemTotal:", "MemAvailable:", "Buffers:", "Cached:", "SwapTotal:", "SwapFree:",
+        "SReclaimable:", "SUnreclaim:", "Committed_AS:" };
+    enum { TOTAL, AVAIL, BUFFERS, CACHED, SWAP, SWAPFREE, SRECL, SUNRECL, COMMIT, N };
+    alignas(8) static uint64_t file;
+    long long v[N];
+    tt_proc_numbers(tt_proc_kept_fd(&file, meminfo_path()), names, N, v);
     auto kb = [&](int i) { return v[i] > 0 ? (unsigned long long)v[i] : 0ull; };
     struct sysinfo si;
     if (v[TOTAL] <= 0 || v[AVAIL] < 0) sysinfo(&si);

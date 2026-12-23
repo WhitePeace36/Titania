@@ -10,6 +10,7 @@
 #include "frame_trace.h"
 #include "util/endian.h"
 #include "util/fd_sync.h"
+#include "util/file_stamp.h"
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/host_move.h"
@@ -1025,6 +1026,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); free(up); return INVALID_HANDLE_VALUE; }
         struct stat dfst{};
         bool have_dfst = (fstat(fd, &dfst) == 0);
+        if (have_dfst) tt_file_stamp_seen(dfst);
         std::string resolved;
         if (!(flags & FILE_FLAG_OPEN_REPARSE_POINT) && link == TT_LINK_NONE) resolved = canonical_prefix_path_fd(fd);
         tt_object *o = !resolved.empty() ? (free(up), file_obj(fd, resolved.c_str())) : file_obj_own(fd, up);
@@ -1115,6 +1117,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     struct stat fst{};
     bool have_fst = (fstat(fd, &fst) == 0);
+    if (have_fst) tt_file_stamp_seen(fst);
     if (!existed) {
         DWORD dos = flags & tt_file::DOSATTRIB_STORED;
         const char *bn = strrchr(up, '/');
@@ -3055,11 +3058,11 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
  * ext4 store 64-bit seconds) 0x7FFFFFFFFFFFFFFF, never a negative FILETIME (GW2 asserted on one) */
 int64_t tt_unix_ft64(const struct timespec *ts)
 {
-    return (int64_t)tt_unix_timespec_to_ft100(*ts);
+    return (int64_t)tt_file_stamp_ft100(*ts);
 }
 void tt_file::unix_to_ft(const struct timespec *ts, FILETIME *ft)
 {
-    tt_ft100_store(tt_unix_timespec_to_ft100(*ts), ft);
+    tt_ft100_store(tt_file_stamp_ft100(*ts), ft);
 }
 /* fstatat (AT_EMPTY_PATH: of the fd) plus the creation time, in one statx call. Windows' creation time is
  * fixed at create and the same through every API; the inode change time (ctime: moves on chmod, rename,

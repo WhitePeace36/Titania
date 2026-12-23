@@ -9,6 +9,7 @@
  * type_info's destructor and _adjust_fdiv.
  */
 #include "titania.h"
+#include "util/filetime.h"
 #include "crt_locale.h"
 #include <fcntl.h>
 #include <poll.h>
@@ -530,18 +531,22 @@ extern "C" void tt_crt_local_breakdown(int64_t t, void *out);   /* src/msvcrt_ti
 extern "C" void tt_crt_ftime_zone(int64_t t, int16_t *tz, int16_t *dst);   /* src/msvcrt_time.cpp */
 struct timeb64_ { I64 time_; uint16_t millitm; int16_t timezone_, dstflag; };
 struct timeb32_ { int32_t time_; uint16_t millitm; int16_t timezone_, dstflag; };
-static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst)
+/* page: msvcrt.dll reads GetSystemTimeAsFileTime's clock, the UCRT the exact one (recorded, 26100) */
+static void now_timeb(int64_t *t, uint16_t *ms, int16_t *tz, int16_t *dst, bool page)
 {
-    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    struct timespec ts = tt_ft100_to_unix_timespec(page ? tt_kuser_system_time() : tt_now_ft100());
     *t = ts.tv_sec; *ms = (uint16_t)(ts.tv_nsec / 1000000);
     /* _timezone / 60 (minutes west, standard time) and the CRT's summer-time flag (bug: the host zone was
      * asked, so a TZ set by the program was ignored, and a 30-minute summer shift counted as 60) */
     tt_crt_ftime_zone(ts.tv_sec, tz, dst);
 }
-static CDECL void tt__ftime64(timeb64_ *b) { if (!b) { invalid(EINVAL_); return; } int64_t t; now_timeb(&t, &b->millitm, &b->timezone_, &b->dstflag); b->time_ = t; }
-static CDECL int tt__ftime64_s(timeb64_ *b) { if (!b) return invalid(EINVAL_); tt__ftime64(b); return 0; }
-static CDECL void tt__ftime32(timeb32_ *b) { if (!b) { invalid(EINVAL_); return; } int64_t t; now_timeb(&t, &b->millitm, &b->timezone_, &b->dstflag); b->time_ = (int32_t)t; }
-static CDECL int tt__ftime32_s(timeb32_ *b) { if (!b) return invalid(EINVAL_); tt__ftime32(b); return 0; }
+template <class T, bool page> static CDECL int ftime_s(T *b)
+{
+    if (!b) return invalid(EINVAL_);
+    int64_t t; now_timeb(&t, &b->millitm, &b->timezone_, &b->dstflag, page); b->time_ = (decltype(b->time_))t;
+    return 0;
+}
+template <class T, bool page> static CDECL void ftime_v(T *b) { ftime_s<T, page>(b); }
 /* a negative time: errno only, no handler (UCRT: _VALIDATE_RETURN_NOEXC) */
 static CDECL double tt__difftime64(int64_t t1, int64_t t0) { if (t1 < 0 || t0 < 0) { fail(EINVAL_); return 0; } return (double)(t1 - t0); }
 static CDECL double tt__difftime32(int32_t t1, int32_t t0) { if (t1 < 0 || t0 < 0) { fail(EINVAL_); return 0; } return (double)t1 - (double)t0; }
@@ -994,8 +999,9 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
     TT_X(_wutime64), TT_X(_wsplitpath), TT_X(_wsplitpath_s), TT_X(_splitpath), TT_X(_splitpath_s), TT_X(_makepath_s), TT_X(_wmakepath_s), TT_X(_makepath), TT_X(_wmakepath), TT_X(_searchenv), TT_X(_searchenv_s),
     TT_X(_wsearchenv), TT_X(_wsearchenv_s), TT_X(_get_heap_handle), TT_X(_tempnam), TT_X(_wtempnam),
     TT_X(tmpnam), TT_X(tmpnam_s), TT_X(_wtmpnam), TT_X(_wtmpnam_s), TT_X(_mktemp), TT_X(_wmktemp), TT_X(_mktemp_s),
-    TT_X(_wmktemp_s), TT_X(_ftime64), TT_X(_ftime64_s), TT_X(_ftime32), TT_X(_ftime32_s),
-    { "_ftime", TT_64 ? (void *)tt__ftime64 : (void *)tt__ftime32 }, TT_X(_difftime64), TT_X(_difftime32),
+    TT_X(_wmktemp_s), { "_ftime64", (void *)ftime_v<timeb64_, true> }, { "_ftime64_s", (void *)ftime_s<timeb64_, true> },
+    { "_ftime32", (void *)ftime_v<timeb32_, true> }, { "_ftime32_s", (void *)ftime_s<timeb32_, true> },
+    { "_ftime", TT_64 ? (void *)ftime_v<timeb64_, true> : (void *)ftime_v<timeb32_, true> }, TT_X(_difftime64), TT_X(_difftime32),
     { "difftime", TT_64 ? (void *)tt__difftime64 : (void *)tt__difftime32 }, TT_X(_localtime64_s), TT_X(_localtime32_s),
     { "localtime_s", TT_64 ? (void *)tt__localtime64_s : (void *)tt__localtime32_s }, TT_X(_strdate), TT_X(_strtime),
     TT_X(_strdate_s), TT_X(_strtime_s), TT_X(_wstrdate), TT_X(_wstrtime), TT_X(_wstrdate_s), TT_X(_wstrtime_s), TT_X(_itow), TT_X(_itow_s), TT_X(_ltow), TT_X(_ltow_s), TT_X(_ui64tow), TT_X(_ui64tow_s),
@@ -1008,6 +1014,8 @@ TT_EXPORTS("msvcrt", msvcrt_extra,
    
     { "_adjust_fdiv", (void *)&adjust_fdiv })
 /* the UCRT's stat functions: a trailing slash on a directory is fine there */
+TT_EXPORTS("ucrtbase", ucrt_ftime, { "_ftime64", (void *)ftime_v<timeb64_, false> }, { "_ftime64_s", (void *)ftime_s<timeb64_, false> },
+    { "_ftime32", (void *)ftime_v<timeb32_, false> }, { "_ftime32_s", (void *)ftime_s<timeb32_, false> })
 TT_EXPORTS("ucrtbase", ucrt_stat,
     { "_stat32", (void *)ucrt__stat32 }, { "_wstat32", (void *)ucrt__wstat32 }, { "_stat32i64", (void *)ucrt__stat32i64 },
     { "_wstat32i64", (void *)ucrt__wstat32i64 }, { "_stat64i32", (void *)ucrt__stat64i32 }, { "_wstat64i32", (void *)ucrt__wstat64i32 },

@@ -18,6 +18,7 @@
 #include "util/acp_cut.h"
 #include "util/dos_device.h"
 #include "util/ldr_walk.h"
+#include "util/proc_numbers.h"
 #include "proclist.h"
 #include "nt_internal.h"
 #include "nt_hook_call.h"
@@ -999,7 +1000,7 @@ static inline uint64_t pss_tsc(void)
 }
 static DWORD pss_validate_proc(HANDLE hp, DWORD *out_pid, bool *out_self)
 {
-    if (hp == (HANDLE)(LONG_PTR)-1) { *out_pid = (DWORD)getpid(); *out_self = true; return ERROR_SUCCESS; }
+    if (hp == (HANDLE)(LONG_PTR)-1) { *out_pid = tt_self_pid(); *out_self = true; return ERROR_SUCCESS; }
     tt::Ref pr = tt::handle(hp, TT_OBJ_PROCESS);
     if (!pr) return ERROR_INVALID_HANDLE;
     if (!tt_process_access_ok(hp, 0x0400 /* PROCESS_QUERY_INFORMATION */) &&
@@ -2000,7 +2001,7 @@ static WINAPI BOOL tt_Toolhelp32ReadProcessMemory(DWORD pid, const void *base, v
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     K32(rpm, rpm_t, "ReadProcessMemory");
     if (!rpm) return set_error_ret(ERROR_INVALID_FUNCTION, FALSE);
-    if (!pid || pid == (DWORD)getpid()) return rpm((HANDLE)(LONG_PTR)-1, base, buf, size, nread);
+    if (!pid || pid == tt_self_pid()) return rpm((HANDLE)(LONG_PTR)-1, base, buf, size, nread);
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     K32(op, op_t, "OpenProcess");
     HANDLE hp = op ? op(0x0010 /* PROCESS_VM_READ */, FALSE, pid) : NULL;
@@ -2651,20 +2652,20 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 }
 struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
     QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; };
-/* the values (bytes) of n keys of /proc/<pid>/status (pid 0: this process), read once; a missing key: 0 */
-static void status_kb_pid(pid_t pid, const char *const *keys, SIZE_T *out, int n)
+/* the values (bytes) of n lines of /proc/<pid>/status (pid 0: this process), read once; a missing one: 0 */
+alignas(8) static uint64_t self_status;   /* tt_proc_kept_fd's */
+template <int n> static void status_kb_pid(pid_t pid, const std::string_view (&names)[n], SIZE_T (&out)[n])
 {
-    char p[48];
-    if (pid) snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
-    else snprintf(p, sizeof p, "/proc/self/status");
-    for (int i = 0; i < n; i++) out[i] = 0;
-    FILE *f = fopen(p, "re");
-    if (!f) return;
-    char line[256];
-    while (fgets(line, sizeof line, f))
-        for (int i = 0; i < n; i++)
-            if (size_t kl = strlen(keys[i]); !strncmp(line, keys[i], kl)) { out[i] = strtoull(line + kl, NULL, 10) * 1024; break; }
-    fclose(f);
+    long long kb[n];
+    if (!pid) tt_proc_numbers(tt_proc_kept_fd(&self_status, "/proc/self/status"), names, n, kb);
+    else {
+        char p[48];
+        snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        tt_proc_numbers(fd, names, n, kb);
+        if (fd >= 0) close(fd);
+    }
+    for (int i = 0; i < n; i++) out[i] = kb[i] > 0 ? (SIZE_T)(kb[i] * 1024) : 0;
 }
 static DWORD proc_page_faults(pid_t pid)
 {
@@ -2691,6 +2692,16 @@ static DWORD proc_page_faults(pid_t pid)
     }
     return (DWORD)(minflt + majflt);
 }
+/* The peak of a process' private memory; this one's is never below one given before (bug: it went down again when a section
+ * was touched, because the working set was nearer to its own peak then) */
+static uint64_t private_peak(bool self, uint64_t peak)
+{
+    alignas(8) static uint64_t most;
+    if (!self) return peak;
+    uint64_t m = __atomic_load_n(&most, __ATOMIC_RELAXED);
+    while (peak > m && !__atomic_compare_exchange_n(&most, &m, peak, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return peak > m ? peak : m;
+}
 extern bool tt_spawn_ended(HANDLE h);   /* spawn.cpp */
 static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_EX_ *c, DWORD cb)
 {
@@ -2708,12 +2719,14 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     PROCESS_MEMORY_COUNTERS_EX_ m = {};
     m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
     m.PageFaultCount = proc_page_faults(pid);
-    static const char *const keys[] = { "VmRSS:", "VmHWM:", "RssAnon:", "VmSwap:", "VmPeak:" };
-    SIZE_T v[5];
-    status_kb_pid(pid, keys, v, 5);
-    m.WorkingSetSize = v[0]; m.PeakWorkingSetSize = v[1];
+    static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "VmSwap:" };
+    SIZE_T v[4];
+    status_kb_pid(pid, names, v);
+    m.WorkingSetSize = v[1]; m.PeakWorkingSetSize = v[0];
     m.PagefileUsage = m.PrivateUsage = v[2] + v[3];
-    m.PeakPagefileUsage = v[4];
+    /* the working set's peak was one of private memory: files do not come and go like that (bug: VmPeak, the address space:
+     * 138 TB for every x64 program) */
+    m.PeakPagefileUsage = (SIZE_T)private_peak(!pid, m.PagefileUsage + (v[0] > v[1] ? v[0] - v[1] : 0));
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -3088,7 +3101,7 @@ static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, S
             if (next <= cur || next - 1 >= last) break;
             cur = next;
         }
-        pid = getpid();
+        pid = (pid_t)tt_self_pid();
     } else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
@@ -4353,7 +4366,7 @@ static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
     if (p != (HANDLE)(LONG_PTR)-1) {
         DWORD pid = gpid(p);
         if (!pid) return TT_64 ? (LONG)0x80070006 /* E_HANDLE */ : (LONG)0xD0000008 /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */;
-        if (pid != (DWORD)getpid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
+        if (pid != tt_self_pid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
     }
     *f = __atomic_load_n(&wer_flags, __ATOMIC_RELAXED);
     return 0;
@@ -4654,14 +4667,11 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
             tt_RaiseException(0xC0000005u, 0, 2, ei);
             return FALSE;
         }
-        static const char *const keys[] = { "VmSize:", "VmPeak:", "RssAnon:", "VmSwap:", "VmRSS:" };
+        static constexpr std::string_view names[] = { "VmHWM:", "VmRSS:", "RssAnon:", "RssShmem:", "VmSwap:" };
         SIZE_T v[5];
-        status_kb_pid(pid, keys, v, 5);
-        uint64_t priv = (uint64_t)v[2] + (uint64_t)v[3];
-        if (!priv) priv = (uint64_t)v[4];
-        uint64_t tot = (uint64_t)v[0] ? (uint64_t)v[0] : (priv ? priv : 4096ull);
-        if (priv > tot) priv = tot;
-        uint64_t peak = (uint64_t)v[1] > priv ? (uint64_t)v[1] : priv;
+        status_kb_pid(pid, names, v);
+        uint64_t priv = (uint64_t)v[2] + v[4], tot = priv + v[3];   /* private, and with the shared sections (bug: the address space, 138 TB) */
+        uint64_t peak = private_peak(!pid, priv + (v[0] > v[1] ? v[0] - v[1] : 0));   /* as GetProcessMemoryInfo's */
         struct sysinfo si;
         uint64_t avail = !sysinfo(&si) ? (uint64_t)si.freeram * (uint64_t)si.mem_unit : (1ull << 30);
         APP_MEMORY_INFORMATION_ ami = { avail, priv, peak, tot };
