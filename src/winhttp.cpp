@@ -89,6 +89,7 @@ struct whandle {
     DWORD connect_retries = 5, max_conns = 0xffffffffu, max_conns_1_0 = 0xffffffffu;
     DWORD autologon_policy = 0, max_redirects = 10, max_status_continue = 10;
     DWORD max_resp_hdr = 65536, max_resp_drain = 1048576, reject_userpwd = 0;
+    bool revocation = false, revocation_offline_ok = false;   /* ENABLE_FEATURE(SSL_REVOCATION), IGNORE_CERT_REVOCATION_OFFLINE */
     DWORD ws_recv_buf = 32768, ws_send_buf = 32768, opt132 = 0;
     DWORD sec_flags = 0, decompress = 0, redirect_policy = 1, disabled = 0, passport_auth = 0;
     DWORD secure_protocols = 0x0800u | 0x2000u;           /* TLS 1.2 | TLS 1.3 default */
@@ -222,7 +223,7 @@ href create(int kind, whandle *parent)
         h->autologon_policy = parent->autologon_policy;
         h->max_redirects = parent->max_redirects; h->max_status_continue = parent->max_status_continue;
         h->max_resp_hdr = parent->max_resp_hdr; h->max_resp_drain = parent->max_resp_drain;
-        h->reject_userpwd = parent->reject_userpwd; h->opt132 = parent->opt132;
+        h->reject_userpwd = parent->reject_userpwd; h->revocation_offline_ok = parent->revocation_offline_ok; h->opt132 = parent->opt132;
         h->decompress = parent->decompress; h->redirect_policy = parent->redirect_policy; h->disabled = parent->disabled;
         /* what a connect handle cannot hold (timeouts, WebSocket buffers, protocols): a request takes the session's current
          * values, so a change to the session after WinHttpConnect reaches it (Windows) */
@@ -264,7 +265,7 @@ DWORD map_err(tt_http_err e)
     case TT_HTTP_RESOLVE: return ERROR_WINHTTP(7);
     case TT_HTTP_CONNECT: return ERROR_WINHTTP(29);
     case TT_HTTP_TIMEOUT: return ERROR_WINHTTP(2);
-    case TT_HTTP_TLS: case TT_HTTP_CERT: return ERROR_WINHTTP(175);   /* SECURE_FAILURE */
+    case TT_HTTP_TLS: case TT_HTTP_CERT: case TT_HTTP_CERT_REVOKED: case TT_HTTP_CERT_REV_UNKNOWN: return ERROR_WINHTTP(175);   /* SECURE_FAILURE */
     case TT_HTTP_RESET: return ERROR_WINHTTP(30);   /* CONNECTION_ERROR */
     case TT_HTTP_PROTOCOL: return ERROR_WINHTTP(152);
     case TT_HTTP_REDIRECT:
@@ -284,13 +285,21 @@ bool post_job(whandle *h, std::function<void()> f)
     if (!ok) unref(h);
     return ok;
 }
+/* the request's error; a program learns from the callback why a connection is not secure, also for a synchronous request */
+DWORD secure_failure(whandle *h, DWORD err)
+{
+    if (err == ERROR_WINHTTP(175)) {
+        tt_http_err e = h->req ? tt_http_get_err(h->req) : TT_HTTP_TLS;
+        DWORD f = e == TT_HTTP_CERT ? 0x8 /* INVALID_CA */ : e == TT_HTTP_CERT_REVOKED ? 0x4 /* CERT_REVOKED */ :
+                  e == TT_HTTP_CERT_REV_UNKNOWN ? 0x1 /* CERT_REV_FAILED */ : 0x80000000u /* SECURITY_CHANNEL_ERROR */;
+        notify(h, 0x10000 /* SECURE_FAILURE */, &f, sizeof f);
+    }
+    return err;
+}
 void fail_async(whandle *h, DWORD api, DWORD err)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) return;
-    if (err == ERROR_WINHTTP(175)) {
-        DWORD f = h->req && tt_http_get_err(h->req) == TT_HTTP_CERT ? 0x8 /* INVALID_CA */ : 0x80000000u /* SECURITY_CHANNEL_ERROR */;
-        notify(h, 0x10000 /* SECURE_FAILURE */, &f, sizeof f);
-    }
+    secure_failure(h, err);
     async_result r{ api, err };
     notify(h, 0x200000 /* REQUEST_ERROR */, &r, sizeof r);
 }
@@ -1177,6 +1186,8 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
     r->want_tls = h->secure;
+    r->check_revocation = h->revocation;
+    r->revocation_offline_ok = h->revocation_offline_ok;
     {
         pthread_mutex_lock(&h->mu);
         if (h->ws_upgrade) {
@@ -1254,7 +1265,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
             if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         }
         /* as async: SENDING_REQUEST once connected (pinning may close the handle), REQUEST_SENT after the send */
-        if (!wait_sent(h.get(), 0)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        if (!wait_sent(h.get(), 0)) { tt_set_last_error(secure_failure(h.get(), map_err(tt_http_get_err(h->req)))); return FALSE; }
         if (h->parent && !h->parent->host.empty()) {
             tt::U16 wh(h->parent->host.c_str());
             DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
@@ -1268,7 +1279,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         notify(h.get(), 0x10 /* SENDING_REQUEST */, nullptr, 0);
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         tt_http_send_go(h->req);
-        if (!wait_sent(h.get(), first)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        if (!wait_sent(h.get(), first)) { tt_set_last_error(secure_failure(h.get(), map_err(tt_http_get_err(h->req)))); return FALSE; }
         DWORD n = (DWORD)tt_http_up_sent(h->req);
         notify(h.get(), 0x20 /* REQUEST_SENT */, &n, sizeof n);
         tt_set_last_error(0);
@@ -1411,7 +1422,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!h->async) {
         notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
-        if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        if (!tt_http_wait_headers(h->req)) { tt_set_last_error(secure_failure(h.get(), map_err(tt_http_get_err(h->req)))); return FALSE; }
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
         __atomic_store_n(&h->received, true, __ATOMIC_RELEASE);
         DWORD n = (DWORD)tt_http_raw_size(h->req);
@@ -2170,6 +2181,11 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     if (opt > 150) {
         if (opt <= 209 /* WINHTTP_LAST_OPTION */) {
             if (!buf || !len || !tt_mem_readable(buf, len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (opt == 155 /* WINHTTP_OPTION_IGNORE_CERT_REVOCATION_OFFLINE */ && len >= sizeof(BOOL)) {
+                BOOL on;
+                memcpy(&on, buf, sizeof on);
+                h->revocation_offline_ok = on != 0;
+            }
             tt_set_last_error(0);
             return TRUE;
         }
@@ -2316,6 +2332,7 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE); return FALSE; }
             if (v != 1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            h->revocation = true;
             break;
         case 100:
             if (!readable4 || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }

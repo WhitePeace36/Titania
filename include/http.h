@@ -29,7 +29,8 @@ bool tt_http_cookie_import_line(tt_http_share *s, const char *line);   /* one co
 
 /* why a transfer failed; each API maps these to its own error numbers */
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
-                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_HTTPS_TO_HTTP, TT_HTTP_CANCELLED, TT_HTTP_OTHER };
+                   TT_HTTP_TLS, TT_HTTP_CERT, TT_HTTP_RESET, TT_HTTP_PROTOCOL, TT_HTTP_REDIRECT, TT_HTTP_HTTPS_TO_HTTP, TT_HTTP_CANCELLED, TT_HTTP_OTHER,
+                   TT_HTTP_CERT_REVOKED, TT_HTTP_CERT_REV_UNKNOWN };
 
 /* single certificate checks a request may skip (ServerXMLHTTP's SXH_SERVER_CERT_IGNORE_*, WinHTTP's
  * SECURITY_FLAG_IGNORE_*); CA, date and usage need libcurl on OpenSSL, else they stay checked */
@@ -69,6 +70,8 @@ struct tt_http_req {
     DWORD secure_protocols = 0;                               /* WINHTTP_FLAG_SECURE_PROTOCOL_* (0: default) */
     size_t max_resp_hdr = 1u << 20;                           /* cap on raw response header bytes (1 MiB default) */
     bool want_tls = false;                                    /* capture the TLS peer (tt_http_tls_peer); off: no cost */
+    bool check_revocation = false;                            /* no request to an https server whose certificates may be revoked */
+    bool revocation_offline_ok = false;                       /* ... but a list that cannot be fetched is no reason */
     bool hold_send = false;                                   /* connected: wait for tt_http_send_go before sending */
 
     /* transfer state, under mu */

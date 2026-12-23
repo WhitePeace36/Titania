@@ -65,6 +65,67 @@ static HRESULT get(const WCHAR *url, int redirects, int to_http, LONG *status)
     return hr;
 }
 
+/* CLR-29: SetCredentials sent the password as Basic with the first request, to a server that never asked for it. It goes out after a
+ * 401 (407 for a proxy), by the best scheme that the server offers. (What Windows sends is inferred: question 268, addition 4) */
+static const char *offer;       /* the server's header, NULL: it never asks */
+static char authorizations[4][400];
+static volatile LONG asked;
+static DWORD WINAPI guarded_server(void *p)
+{
+    SOCKET c;
+    while ((c = accept((SOCKET)p, NULL, NULL)) != INVALID_SOCKET) {
+        char buf[4097] = "", out[400];
+        int n = 0, r;
+        while (n < 4096 && (r = recv(c, buf + n, 4096 - n, 0)) > 0) { n += r; buf[n] = 0; if (strstr(buf, "\r\n\r\n")) break; }
+        const BOOL proxy = offer && !strncmp(offer, "Proxy", 5);
+        char *a = strstr(buf, proxy ? "\r\nProxy-Authorization: " : "\r\nAuthorization: "), *seen = authorizations[asked & 3];
+        *seen = 0;
+        if (a) { a = strchr(a, ':') + 2; sprintf(seen, "%.*s", (int)min(strcspn(a, "\r"), 399), a); }
+        InterlockedIncrement(&asked);
+        if (offer && !a) sprintf(out, "HTTP/1.1 %s\r\n%s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", proxy ? "407 Proxy Authentication Required" : "401 Unauthorized", offer);
+        else strcpy(out, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nin");
+        send(c, out, (int)strlen(out), 0);
+        closesocket(c);
+    }
+    return 0;
+}
+static void credentials(void)
+{
+#define DIGEST "Digest realm=\"r\", nonce=\"0123456789abcdef\", qop=\"auth\", algorithm=MD5"
+    static const struct { const char *offer; LONG flag; const char *second; LONG status; } t[] = {   /* flag 1: HTTPREQUEST_SETCREDENTIALS_FOR_PROXY */
+        { NULL, 0, NULL, 200 }, { NULL, 1, NULL, 200 }, { "WWW-Authenticate: Basic realm=\"r\"", 0, "Basic dXNlcjpodW50ZXIy", 200 }, { "WWW-Authenticate: " DIGEST, 0, "Digest username=\"user\"", 200 },
+        { "WWW-Authenticate: Basic realm=\"r\"\r\nWWW-Authenticate: " DIGEST, 0, "Digest username=\"user\"", 200 }, { "WWW-Authenticate: Basic realm=\"r\"", 1, NULL, 401 },
+        { "Proxy-Authenticate: Basic realm=\"r\"", 1, "Basic dXNlcjpodW50ZXIy", 200 }, { "Proxy-Authenticate: Basic realm=\"r\"", 0, NULL, 407 } };
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int al = sizeof a;
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(!bind(s, (struct sockaddr *)&a, sizeof a) && !listen(s, 8) && !getsockname(s, (struct sockaddr *)&a, &al), "listen");
+    CloseHandle(CreateThread(NULL, 0, guarded_server, (void *)s, 0, NULL));
+    WCHAR url[64], server[64];
+    swprintf(server, 64, L"127.0.0.1:%u", ntohs(a.sin_port));
+    for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
+        const BOOL proxy = t[i].offer && !strncmp(t[i].offer, "Proxy", 5);
+        IWinHttpRequest *r = NULL;
+        VARIANT none = { .vt = VT_ERROR, .scode = DISP_E_PARAMNOTFOUND }, async = { .vt = VT_BOOL }, via = { .vt = VT_BSTR };
+        LONG status = 0;
+        swprintf(url, 64, proxy ? L"http://titania.invalid/" : L"http://%ls/", server);
+        BSTR verb = SysAllocString(L"GET"), u = SysAllocString(url), user = SysAllocString(L"user"), password = SysAllocString(L"hunter2");
+        via.bstrVal = SysAllocString(server);
+        offer = t[i].offer;
+        asked = 0;
+        HRESULT hr = CoCreateInstance(&clsid, NULL, CLSCTX_INPROC_SERVER, &iid, (void **)&r);
+        CHECK(hr == S_OK, "create %#lx", hr);
+        if (hr != S_OK) return;
+        CHECK(IWinHttpRequest_Open(r, verb, u, async) == S_OK && IWinHttpRequest_SetProxy(r, proxy ? 2 : 1, via, none) == S_OK && IWinHttpRequest_SetCredentials(r, user, password, t[i].flag) == S_OK, "open");
+        hr = IWinHttpRequest_Send(r, none);
+        if (hr == S_OK) IWinHttpRequest_get_Status(r, &status);
+        IWinHttpRequest_Release(r);
+        CHECK(hr == S_OK && status == t[i].status && asked == (t[i].second ? 2 : 1) && !*authorizations[0] && (!t[i].second || !strncmp(authorizations[1], t[i].second, strlen(t[i].second))),
+              "credentials, row %u: %#lx, status %ld, %ld requests with '%s', then '%s'", i, hr, status, asked, authorizations[0], asked > 1 ? authorizations[1] : "");
+        SysFreeString(verb); SysFreeString(u); SysFreeString(user); SysFreeString(password); SysFreeString(via.bstrVal);
+    }
+}
+
 int main(int argc, char **argv)
 {
     static const struct { int redirects, to_http; HRESULT hr; LONG status, requests; } t[] = {
@@ -113,6 +174,7 @@ int main(int argc, char **argv)
     CHECK((hr = get(url, -1, -1, &status)) == S_OK && status == 200, "https to https: %#lx, status %ld", hr, status);
     swprintf(url, 128, L"http://127.0.0.1:%u/again", ntohs(a.sin_port));
     CHECK((hr = get(url, -1, -1, &status)) == S_OK && status == 200 && requests == 2, "http to http: %#lx, status %ld, %ld requests", hr, status, requests);
+    credentials();
     if (!fails) printf("TEST_WINHTTPREQUEST_REDIRECT_1440 OK\n");
     fflush(stdout);
     return fails != 0;

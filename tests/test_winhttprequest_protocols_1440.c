@@ -16,11 +16,12 @@ static const GUID clsid = { 0x2087C2F4, 0x2CEF, 0x4953, { 0xA8, 0xAB, 0x66, 0x77
 static const GUID iid = { 0x016FE2EC, 0xB2C8, 0x45F8, { 0xB2, 0x3B, 0x39, 0xE5, 0x3A, 0x75, 0x39, 0x6B } };
 enum { TLS10 = 0x80, TLS11 = 0x200, TLS12 = 0x800, TLS13 = 0x2000 };
 
+static LONG ignore = 0x3300;   /* Option(SslErrorIgnoreFlags) */
 /* protocols 0: the option stays as it is; refused: tried after it, and changes nothing */
 static HRESULT post(const char *port, LONG protocols, LONG refused, LONG *status)
 {
     IWinHttpRequest *r = NULL;
-    VARIANT ign = { .vt = VT_I4, .lVal = 0x3300 }, v = { .vt = VT_I4, .lVal = protocols }, async = { .vt = VT_BOOL }, body = { .vt = VT_BSTR };
+    VARIANT ign = { .vt = VT_I4, .lVal = ignore }, v = { .vt = VT_I4, .lVal = protocols }, async = { .vt = VT_BOOL }, body = { .vt = VT_BSTR };
     WCHAR url[64];
     swprintf(url, 64, L"https://127.0.0.1:%hs/duplex/1/0", port);
     BSTR verb = SysAllocString(L"POST"), u = SysAllocString(url);
@@ -51,7 +52,9 @@ int main(int argc, char **argv)
 {
     static const struct { int server; LONG protocols; BOOL works; } t[] = {
         { 13, 0, TRUE }, { 12, 0, TRUE }, { 13, TLS13, TRUE }, { 12, TLS12, TRUE }, { 13, TLS12 | TLS13, TRUE }, { 12, TLS10 | TLS11 | TLS12, TRUE },
-        { 12, TLS13, FALSE }, { 13, TLS12, FALSE }, { 13, TLS10 | TLS11 | TLS12, FALSE }, { 12, TLS10 | TLS11, FALSE } };
+        { 12, TLS13, FALSE }, { 13, TLS12, FALSE }, { 13, TLS10 | TLS11 | TLS12, FALSE }, { 12, TLS10 | TLS11, FALSE },
+        /* CLR-5: a version left out in the middle was used, and SSL 2 and 3 alone became TLS */
+        { 12, TLS10 | TLS11 | TLS13, FALSE }, { 13, TLS10 | TLS11 | TLS13, TRUE }, { 12, TLS11 | TLS13, FALSE }, { 12, TLS10 | TLS12, TRUE }, { 13, 0x20 | TLS13, TRUE }, { 12, 0x20 | TLS13, FALSE } };
     if (argc < 3) return 2;
     CoInitialize(NULL);
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
@@ -67,6 +70,21 @@ int main(int argc, char **argv)
         CHECK(hr == S_OK && status == 200, "after %#lx was refused: %#lx, status %ld", refused[i], hr, status);
         hr = post(argv[1], TLS12, refused[i], &status);
         CHECK(FAILED(hr), "after TLS 1.2 alone and the refused %#lx: status %ld from a server with TLS 1.3", refused[i], status);
+    }
+    /* SSL 2 to TLS 1.1 are off in Windows 11: a list of nothing else fails (q1440.whr.protocols.put_8 to put_200) */
+    static const LONG old[] = { 8, 0x20, 0x28, TLS10, TLS11, TLS10 | TLS11 };
+    for (unsigned i = 0; i < sizeof old / sizeof *old; i++) for (int server = 1; server < 3; server++) {
+        LONG status;
+        HRESULT hr = post(argv[server], old[i], 0, &status);
+        CHECK(hr == (HRESULT)0x80072F7D /* ERROR_WINHTTP_SECURE_CHANNEL_ERROR */, "protocols %#lx, server %d: %#lx, status %ld", old[i], server, hr, status);
+    }
+    /* and what Send says about a server that nobody knows (q1440.whr.certificate.Option4_0, _1000, _100) */
+    static const struct { LONG ignore; HRESULT hr; } unknown[] = { { 0, (HRESULT)0x80072F0D /* ERROR_WINHTTP_SECURE_INVALID_CA */ }, { 0x1000, (HRESULT)0x80072F0D }, { 0x100, S_OK } };
+    for (unsigned i = 0; i < sizeof unknown / sizeof *unknown; i++) {
+        LONG status;
+        ignore = unknown[i].ignore;
+        HRESULT hr = post(argv[1], 0, 0, &status);
+        CHECK(hr == unknown[i].hr, "an unknown server, errors %#lx ignored: %#lx, status %ld", ignore, hr, status);
     }
     if (!fails) printf("TEST_WINHTTPREQUEST_PROTOCOLS_1440 OK\n");
     fflush(stdout);
