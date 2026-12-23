@@ -613,7 +613,7 @@ def main():
         if guard: o.append("    tt_nosuspend_leave();")
         for an in counts: o.append(f"    if ({an}) *{an} = n_{an};")
         if name == "vkCreateGraphicsPipelines":
-            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const char *)pCreateInfos, createInfoCount, pPipelines);")
+            o.append("    if ((r == VK_SUCCESS || r == VK_PIPELINE_COMPILE_REQUIRED) && pPipelines) vk32_gpl_record(device, (const VkGraphicsPipelineCreateInfo *)h3, createInfoCount, pPipelines);")
         if post:
             if ret == "VkResult":
                 o.append("    if (r == VK_SUCCESS || r == VK_INCOMPLETE) {")

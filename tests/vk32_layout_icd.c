@@ -130,6 +130,16 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateRenderPass2(VkDevice dev, const VkRe
     if (good < s->colorAttachmentCount) failures++;
     return VK_SUCCESS;
 }
+/* another thread changes the type of the structure in the chain meanwhile: one of the two arrives, whole */
+static VKAPI_ATTR VkResult VKAPI_CALL CreateSampler(VkDevice dev, const VkSamplerCreateInfo *c, const VkAllocationCallbacks *a, VkSampler *out)
+{
+    (void)dev; (void)a; (void)out;
+    const VkSamplerCustomBorderColorCreateInfoEXT *b = c->pNext;
+    const VkSamplerReductionModeCreateInfo *r = c->pNext;
+    if (!(b->sType == VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT ? (uint32_t)b->format == c->flags && b->customBorderColor.uint32[0] == c->flags
+          : r->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO && (uint32_t)r->reductionMode == c->flags)) failures++;
+    return VK_SUCCESS;
+}
 /* pointers to pointers and a union in all three forms */
 static VKAPI_ATTR void VKAPI_CALL CmdBuildAccelerationStructuresKHR(VkCommandBuffer cb, uint32_t n, const VkAccelerationStructureBuildGeometryInfoKHR *b, const VkAccelerationStructureBuildRangeInfoKHR *const *ranges)
 {
@@ -196,6 +206,18 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice dev, VkPip
 static VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPipelineCache pc, uint32_t n, const VkGraphicsPipelineCreateInfo *c, const VkAllocationCallbacks *a, VkPipeline *out)
 {
     (void)dev; (void)pc; (void)a;
+    if (c->subpass >= VKL_CHANGING && c->subpass <= VKL_LINKED) {
+#ifndef __x86_64__   /* which state pointers arrive fits what arrives of the states they depend on */
+        const VkPipelineRasterizationStateCreateInfo *raster = c->pRasterizationState;
+        if (c->subpass == VKL_CHANGING && (!c->pViewportState != !!raster->rasterizerDiscardEnable ||
+                                           !c->pDepthStencilState != (raster->rasterizerDiscardEnable || !c->renderPass))) failures++;
+        if (c->subpass == VKL_LIBRARY) WANT(c->pVertexInputState && c->pInputAssemblyState && !c->pViewportState && !c->pRasterizationState && !c->stageCount && !c->pStages);
+        if (c->subpass == VKL_LINKED) WANT(!c->pVertexInputState && !c->pInputAssemblyState && c->pViewportState && c->pRasterizationState && c->stageCount == 1 && c->pStages);
+#endif
+        if (c->subpass == VKL_LIBRARY) *program_word = 0;
+        out[0] = (VkPipeline)(uintptr_t)(0x300 + c->subpass);
+        return VK_SUCCESS;
+    }
     commands++;
     WANT(n == 1 && c->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO && c->stageCount == 1 && !strcmp(c->pStages[0].pName, "main"));
     VKL_CHECK(GRAPHICS, c, 200);
@@ -214,6 +236,23 @@ static VKAPI_ATTR VkResult VKAPI_CALL CreateGraphicsPipelines(VkDevice dev, VkPi
     WANT(!c->pTessellationState && !c->pViewportState && !c->pMultisampleState && !c->pDepthStencilState && !c->pColorBlendState);
 #endif
     out[0] = (VkPipeline)(uintptr_t)0x200;
+    return VK_SUCCESS;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL GetPipelineKeyKHR(VkDevice dev, const VkPipelineCreateInfoKHR *c, VkPipelineBinaryKeyKHR *key)
+{
+    (void)dev;
+    const VkGraphicsPipelineCreateInfo *g = c->pNext;
+    WANT(g && g->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO && g->pColorBlendState && g->pViewportState);
+    if (!g) return VK_SUCCESS;
+    const VkPipelineRenderingCreateInfo *r = g->pNext;
+    WANT(r && r->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO && r->colorAttachmentCount == 1 && !r->depthAttachmentFormat);
+    const VkMemoryBarrierAccessFlags3KHR *last = r ? r->pNext : NULL;
+    WANT(last && last->sType == VK_STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3_KHR && !last->pNext);
+    if (last) VKL_CHECK(ACCESS3, last, 203);
+#ifndef __x86_64__   /* no depth format in the node behind it, no render pass: the program left the pointer uninitialised */
+    WANT(!g->pDepthStencilState);
+#endif
+    key->keySize = 4;
     return VK_SUCCESS;
 }
 /* output structures: with a chain, with a pointer of the program's own, with arrays inside */
@@ -334,7 +373,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL EnumerateInstanceExtensionProperties(const
 static VKAPI_ATTR VkResult VKAPI_CALL EnumerateDeviceExtensionProperties(VkPhysicalDevice pd, const char *l, uint32_t *n, VkExtensionProperties *out)
 {
     static const VkExtensionProperties e[] = { { "VK_KHR_deferred_host_operations", 4 }, { "VK_KHR_acceleration_structure", 13 }, { "VK_EXT_descriptor_buffer", 1 },
-        { "VK_NV_low_latency2", 2 }, { "VK_KHR_maintenance8", 1 }, { "VK_EXT_line_rasterization", 1 }, { "VK_EXT_descriptor_heap", 1 }, { "VK_KHR_performance_query", 1 }, { "VK_EXT_device_fault", 2 }, { "VK_KHR_device_fault", 1 } };
+        { "VK_NV_low_latency2", 2 }, { "VK_KHR_maintenance8", 1 }, { "VK_EXT_line_rasterization", 1 }, { "VK_EXT_descriptor_heap", 1 }, { "VK_KHR_performance_query", 1 }, { "VK_EXT_device_fault", 2 }, { "VK_KHR_device_fault", 1 }, { "VK_KHR_pipeline_binary", 1 } };
     (void)pd; (void)l;
     return EnumerateExtensions(e, sizeof e / sizeof *e, n, out);
 }
@@ -381,8 +420,8 @@ static PFN_vkVoidFunction find(const char *name)
 {
     static const struct { const char *name; PFN_vkVoidFunction fn; } tab[] = {
 #define T(f) { "vk" #f, (PFN_vkVoidFunction)f },
-        T(CmdPipelineBarrier2) T(UpdateDescriptorSets) T(CmdBeginRendering) T(QueueSubmit2) T(CmdCopyBuffer2) T(CmdCopyBufferToImage2) T(CreateRenderPass2) T(CmdBuildAccelerationStructuresKHR)
-        T(GetDescriptorEXT) T(CmdPushDataEXT) T(WriteResourceDescriptorsEXT) T(CreateComputePipelines) T(CreateGraphicsPipelines) T(GetBufferMemoryRequirements2) T(GetLatencyTimingsNV)
+        T(CmdPipelineBarrier2) T(UpdateDescriptorSets) T(CmdBeginRendering) T(QueueSubmit2) T(CmdCopyBuffer2) T(CmdCopyBufferToImage2) T(CreateRenderPass2) T(CreateSampler) T(CmdBuildAccelerationStructuresKHR)
+        T(GetDescriptorEXT) T(CmdPushDataEXT) T(WriteResourceDescriptorsEXT) T(CreateComputePipelines) T(CreateGraphicsPipelines) T(GetPipelineKeyKHR) T(GetBufferMemoryRequirements2) T(GetLatencyTimingsNV)
         T(GetImageSparseMemoryRequirements2) T(EnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR) T(GetDeviceFaultInfoEXT) T(GetDeviceFaultReportsKHR)
         T(GetPhysicalDeviceMemoryProperties) T(GetPhysicalDeviceMemoryProperties2) T(GetSemaphoreCounterValue)
         T(EnumerateInstanceExtensionProperties) T(EnumerateDeviceExtensionProperties) T(CreateInstance) T(DestroyInstance) T(EnumeratePhysicalDevices)

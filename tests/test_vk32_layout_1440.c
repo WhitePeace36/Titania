@@ -192,6 +192,19 @@ static void pipelines(PFN_vkGetDeviceProcAddr gdpa)
     g.pVertexInputState = &vi; g.pInputAssemblyState = &ia; g.pRasterizationState = &r; g.pDynamicState = NULL;
     VKL_FILL(GRAPHICS, &g, 200);
     CHECK(CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &g, NULL, p) == VK_SUCCESS && (uintptr_t)p[0] == 0x200);
+
+    DEV(GetPipelineKeyKHR);   /* the pipeline as a node of a chain, with nodes behind it */
+    VkMemoryBarrierAccessFlags3KHR last = { VK_STRUCTURE_TYPE_MEMORY_BARRIER_ACCESS_FLAGS_3_KHR };
+    VKL_FILL(ACCESS3, &last, 203);
+    VkPipelineRenderingCreateInfo ri = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, &last, .colorAttachmentCount = 1 };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    VkPipelineColorBlendStateCreateInfo bs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    r.rasterizerDiscardEnable = VK_FALSE;
+    g.pNext = &ri; g.renderPass = VK_NULL_HANDLE; g.pViewportState = &vp; g.pMultisampleState = &ms; g.pColorBlendState = &bs;
+    VkPipelineCreateInfoKHR whole = { VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR, &g };
+    VkPipelineBinaryKeyKHR key = { VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR };
+    CHECK(GetPipelineKeyKHR(dev, &whole, &key) == VK_SUCCESS && key.keySize == 4);
 }
 
 static void outputs(PFN_vkGetDeviceProcAddr gdpa, VkInstance inst, VkPhysicalDevice pd)
@@ -320,6 +333,70 @@ static void changing_count(PFN_vkGetDeviceProcAddr gdpa)
     CloseHandle(t);
 }
 
+/* Whatever another thread writes meanwhile, what arrives fits together: a structure of a chain is as long as its type says, and
+ * the state pointers of a pipeline are the ones the states that arrived with them call for. */
+static struct { volatile uint32_t *at; uint32_t bits; } flips[2];
+static DWORD WINAPI flip_both(void *u)
+{
+    (void)u;
+    for (unsigned k = 0; !stop; k++) *flips[k & 1].at ^= flips[k & 1].bits;
+    return 0;
+}
+#define WHILE_FLIPPING(call) do { \
+    stop = 0; \
+    HANDLE thread = CreateThread(NULL, 0, flip_both, NULL, 0, NULL); \
+    CHECK(thread != NULL); \
+    for (DWORD end = GetTickCount() + 100; (LONG)(GetTickCount() - end) < 0; ) for (int i = 0; i < 100; i++) { call; } \
+    stop = 1; \
+    WaitForSingleObject(thread, INFINITE); \
+    CloseHandle(thread); } while (0)
+static void changing_states(PFN_vkGetDeviceProcAddr gdpa)
+{
+    DEV(CreateSampler); DEV(CreateGraphicsPipelines);
+    unsigned before = (unsigned)ask_driver(VKL_ASK_FAILURES);
+    VkSamplerCustomBorderColorCreateInfoEXT b = { VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT };   /* the longer one: 28 bytes, the other 12 */
+    VkSamplerCreateInfo sc = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, &b };
+    VkSampler sampler;
+    uint32_t unused = 0;
+    flips[0].at = (volatile uint32_t *)&b.sType; flips[0].bits = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT ^ VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO;
+    flips[1].at = &unused; flips[1].bits = 1;
+    WHILE_FLIPPING(sc.flags++; b.format = (VkFormat)sc.flags; b.customBorderColor.uint32[0] = sc.flags; CreateSampler(dev, &sc, NULL, &sampler));
+    unsigned mixed = (unsigned)ask_driver(VKL_ASK_FAILURES);
+    if (mixed != before) { failures++; printf("FAIL: %u structures arrived with the type of one and the length of another (type read more than once)\n", mixed - before); }
+
+    VkPipelineShaderStageCreateInfo st = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_VERTEX_BIT, VK_NULL_HANDLE, "main", NULL };
+    VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+    VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+    VkPipelineViewportStateCreateInfo vp = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+    VkPipelineRasterizationStateCreateInfo rs = { VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+    VkPipelineMultisampleStateCreateInfo ms = { VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+    VkPipelineDepthStencilStateCreateInfo ds = { VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+    VkPipelineColorBlendStateCreateInfo bs = { VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+    VkPipelineRenderingCreateInfo color_only = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1 };
+    VkGraphicsPipelineCreateInfo g = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &color_only, 0, 1, &st, &vi, &ia, NULL, &vp, &rs, &ms, &ds, &bs, NULL, .subpass = VKL_CHANGING };
+    VkPipeline library, linked;
+    flips[0].at = &rs.rasterizerDiscardEnable; flips[0].bits = 1;   /* the viewport, depth and blend states depend on it */
+    flips[1].at = (volatile uint32_t *)&g.renderPass; flips[1].bits = 0x500;   /* the depth state too, without a depth format */
+    WHILE_FLIPPING(CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &g, NULL, &linked));
+    unsigned wrong = (unsigned)ask_driver(VKL_ASK_FAILURES);
+    if (wrong != mixed) { failures++; printf("FAIL: %u pipelines arrived with the state pointers of other states (states read more than once)\n", wrong - mixed); }
+
+    /* the driver clears the library's flags while it is called: it is remembered as the library the driver was given */
+    VkGraphicsPipelineLibraryCreateInfoEXT part = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT, NULL, VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT };
+    VkGraphicsPipelineCreateInfo l;
+    GARBAGE(l);
+    l.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO; l.pNext = &part; l.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR;
+    l.pVertexInputState = &vi; l.pInputAssemblyState = &ia; l.pDynamicState = NULL; l.subpass = VKL_LIBRARY;
+    ask(dev, (VkSemaphore)(uintptr_t)VKL_WORD_AT, (uint64_t *)&l.flags);
+    CHECK(CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &l, NULL, &library) == VK_SUCCESS && l.flags == 0);
+    VkPipelineLibraryCreateInfoKHR parts = { VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, NULL, 1, &library };
+    rs.rasterizerDiscardEnable = VK_FALSE;
+    g.pNext = &parts; g.renderPass = VK_NULL_HANDLE; g.subpass = VKL_LINKED;
+    memset(&g.pVertexInputState, 0xA5, sizeof g.pVertexInputState); memset(&g.pInputAssemblyState, 0xA5, sizeof g.pInputAssemblyState);   /* the library has them */
+    CHECK(CreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &g, NULL, &linked) == VK_SUCCESS);
+    CHECK((unsigned)ask_driver(VKL_ASK_FAILURES) == wrong);
+}
+
 /* The converter copied every member on its own with a memcpy of variable length (rep movsb): seven descriptor writes more cost 27
  * times the instructions of a loop of 4-byte steps over the same bytes. At most 10 times now (it was 5 when this was written). */
 static const char *unit;
@@ -373,7 +450,7 @@ int main(void)
     vkGetPhysicalDeviceProperties(pd, &pp);
     if (strcmp(pp.deviceName, "vk32_layout")) { printf("FAIL: the driver is %s, not vk32_layout_icd.so (VK_DRIVER_FILES)\n", pp.deviceName); return 1; }
     float prio = 1;
-    const char *dext[] = { "VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_EXT_descriptor_buffer", "VK_NV_low_latency2", "VK_KHR_maintenance8", "VK_EXT_line_rasterization", "VK_EXT_descriptor_heap", "VK_KHR_performance_query", "VK_EXT_device_fault", "VK_KHR_device_fault" };
+    const char *dext[] = { "VK_KHR_deferred_host_operations", "VK_KHR_acceleration_structure", "VK_EXT_descriptor_buffer", "VK_NV_low_latency2", "VK_KHR_maintenance8", "VK_EXT_line_rasterization", "VK_EXT_descriptor_heap", "VK_KHR_performance_query", "VK_EXT_device_fault", "VK_KHR_device_fault", "VK_KHR_pipeline_binary" };
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, NULL, 0, 0, 1, &prio };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, NULL, 0, 1, &qci, 0, NULL, sizeof dext / sizeof *dext, dext, NULL };
     r = vkCreateDevice(pd, &dci, NULL, &dev);
@@ -399,6 +476,7 @@ int main(void)
     changing_count(gdpa);
     unsigned late = (unsigned)ask_driver(VKL_ASK_FAILURES) - wrong;
     if (late) { failures++; printf("FAIL: %u calls reached the driver with a count larger than its arrays (count read more than once)\n", late); }
+    changing_states(gdpa);
     price(gdpa);
     DestroyDevice(dev, NULL);
     printf(failures ? "TEST_VK32_LAYOUT_1440 FAILED (%d)\n" : "TEST_VK32_LAYOUT_1440 OK\n", failures);

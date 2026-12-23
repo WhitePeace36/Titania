@@ -63,6 +63,9 @@ static inline int vkl_same(const void *p, size_t n, unsigned seed, unsigned fiel
 #define FAULT(F) F(flags) F(groupId) F(description)
 #define COUNTER_TEXT(F) F(flags) F(name) F(category) F(description)
 
+/* VkGraphicsPipelineCreateInfo.subpass: what the driver looks at instead of the patterns */
+enum { VKL_CHANGING = 0x1440, VKL_LIBRARY, VKL_LINKED };
+
 /* vkGetSemaphoreCounterValue's semaphore: what the driver reports. VKL_WORD_AT: the value pointer is a word of the program that
  * the driver changes while it is called, as another thread of the program could just then. */
 enum { VKL_ASK_FAILURES = 1, VKL_ASK_COMMANDS, VKL_ASK_COST, VKL_COUNT_ONLY, VKL_CHECK_AGAIN, VKL_WORD_AT };
