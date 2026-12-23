@@ -1391,6 +1391,7 @@ char *tt_unix_to_win(const char *up)
 void tt_process::mkdirs(const char *path)
 {
     char tmp[PATH_MAX]; snprintf(tmp, sizeof tmp, "%s", path);
+    if (!mkdir(tmp, 0755) || errno != ENOENT) return;   /* (each start asks for a dozen that are there) */
     for (char *p = tmp + 1; *p; p++) if (*p == '/') { *p = 0; mkdir(tmp, 0755); *p = '/'; }
     mkdir(tmp, 0755);
 }
