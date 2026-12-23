@@ -490,6 +490,8 @@ public:
     pthread_t async_tid_{};
     bool async_tid_set_ = false;
     REFERENCE_TIME start_ = 0, pause_stream_ = 0;
+    REFERENCE_TIME told_ = INT64_MIN;   /* the latest stream time GetCurrentPosition gave since start_ */
+    bool settled_ = false;           /* pause_stream_ is the position already: the state follows once every filter has paused or stopped */
     REFERENCE_TIME resume_pos_ = -1; /* where the next start begins (after Stop) */
     LONGLONG seg_start_ = 0;         /* media time of stream time 0 */
     LONGLONG cached_stop_ = 0;       /* last valid GetStopPosition for completed graphs */
@@ -1825,6 +1827,7 @@ public:
     }
     void set_state(FILTER_STATE s)
     {
+        settled_ = false;
         __atomic_store_n(&state_, s, __ATOMIC_RELEASE);
         if (s != State_Running) {
             tt::ScopedLock el(ev_lock_);
@@ -1853,6 +1856,17 @@ public:
         if (resume_pos_ >= 0) { seg_start_ = resume_pos_; resume_pos_ = -1; }
         pause_stream_ = 0;
     }
+    /* the position stops here, at `clk`'s time (pinned; the graph ran since `st`). Bug: until every filter had paused or
+     * stopped it ran on for other threads, then stepped back */
+    void settle(ComBoxQ *clk, REFERENCE_TIME st)
+    {
+        REFERENCE_TIME t = now_100ns();
+        static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
+        clk->unpin();
+        tt::ScopedLock l(lock_);
+        pause_stream_ = std::max(t - st, told_);
+        settled_ = true;
+    }
     HRESULT pause()
     {
         Pin pin(this);
@@ -1873,13 +1887,7 @@ public:
             }
             cancel_run(State_Paused);
         }
-        if (clk) {
-            REFERENCE_TIME t = now_100ns();
-            static_cast<IReferenceClock_ *>(clk->p)->GetTime(&t);
-            clk->unpin();
-            tt::ScopedLock l(lock_);
-            pause_stream_ = t - st;
-        }
+        if (clk) settle(clk, st);
         if (from_stopped) prepare_from_stopped();
         reset_completion();
         HRESULT ret = S_OK;
@@ -1887,7 +1895,7 @@ public:
             BoxList fs{ snapshot_ordered_boxes() };
             for (auto *b : fs.v) {
                 HRESULT hr = b->f->Pause();
-                if (hr < 0) { stop_filters(); return hr; }
+                if (hr < 0) { stop_filters(); tt::ScopedLock l(lock_); settled_ = false; return hr; }
                 if (hr == S_FALSE) ret = S_FALSE;
             }
         }
@@ -2022,6 +2030,7 @@ public:
             if (gen != run_gen_) return S_OK;
             run_pending_ = false;
             start_ = start;
+            told_ = INT64_MIN;
             changers_.push_back({ pthread_self(), true });
             entry.held(this);
         }
@@ -2226,11 +2235,15 @@ public:
     HRESULT stop()
     {
         Pin pin(this);
+        ComBoxQ *clk = nullptr;
+        REFERENCE_TIME st = 0;
         {
             tt::ScopedLock l(lock_);
             tt::ScopedLock al(async_lock_);
             if (state_ == State_Stopped && !changing_elsewhere_locked()) return S_OK;
+            if (state_ == State_Running && !run_pending_ && clock_ && !settled_) { clk = clock_; clk->pin(); st = start_; }
         }
+        if (clk) settle(clk, st);
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
         HRESULT hr = halt();
@@ -2728,7 +2741,7 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
         pause_st = g->pause_stream_;
         start_t = g->start_;
         use_clock = (g->clock_ != nullptr || g->state_ == State_Stopped);
-        if (use_clock && g->running_now() && g->clock_) {
+        if (use_clock && g->running_now() && g->clock_ && !g->settled_) {
             run_clock = true;
             clk = g->clock_;
             clk->pin();
@@ -2740,6 +2753,12 @@ HRESULT Seeking::GetCurrentPosition(LONGLONG *cur)
             REFERENCE_TIME now = now_100ns();
             static_cast<IReferenceClock_ *>(clk->p)->GetTime(&now);
             st = now - start_t;
+            tt::ScopedLock l(g->lock_);
+            if (g->start_ == start_t && g->seg_start_ == pos) {
+                if (g->state_ == State_Running && !g->settled_) g->told_ = std::max(g->told_, st);
+                else if (g->state_ != State_Stopped) st = g->pause_stream_;   /* (it settled meanwhile) */
+                else if (g->resume_pos_ >= 0) { clk->unpin(); *cur = g->resume_pos_; return S_OK; }
+            }
         }
         if (clk) clk->unpin();
         if (st > 0) pos += (LONGLONG)(st * rate);
