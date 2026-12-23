@@ -2,6 +2,7 @@
 # tests/file_saves.sh <runtime> <test exe>: test_file_saves_1440 full, with its folder on a 256 KiB file system
 # tests/file_saves.sh <runtime> <test exe> native: with files another program of this system holds an flock on
 # tests/file_saves.sh <runtime> <test exe> names: in folders whose names Windows would change, with 400 descriptors
+# tests/file_saves.sh <runtime> <test exe> console: on a terminal of its own, with standard output in a file
 R=$(realpath "$1") EXE=$(realpath "$2")
 T=$(mktemp -d) || exit 1
 W="Z:$(printf %s "$T" | tr / '\\')"
@@ -20,6 +21,13 @@ if [ "$3" = native ]; then
     done
     "$R" "$EXE" native "$W"; rc=$?
     [ "$(stat -c %s "$T/writeonly.xml")" -gt 40000 ] || { echo "the write-only file was not saved"; rc=1; }
+    exit $rc
+fi
+if [ "$3" = console ]; then
+    command -v script >/dev/null || { rmdir "$T"; echo 'script(1) of util-linux is missing'; exit 1; }
+    trap 'rm -rf "$T"' EXIT
+    R=$R EXE=$EXE OUT=$T/out script -qec '"$R" "$EXE" console >"$OUT"' /dev/null </dev/null; rc=$?
+    cat "$T/out"
     exit $rc
 fi
 if [ "$3" = names ]; then

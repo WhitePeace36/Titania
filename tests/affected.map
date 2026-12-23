@@ -8945,6 +8945,7 @@ src/avifil32.cpp               ^test_file_saves_1440\b
 src/mfsource.cpp               ^test_file_saves_1440\b
 src/wpcap.cpp                  ^test_file_saves_1440\b
 src/file.cpp                   ^test_file_saves_1440\b
+src/msvcrt_io.cpp              ^test_file_saves_1440\b
 src/eventlog.cpp               ^test_file_saves_1440\b
 src/wininet.cpp                ^test_file_saves_1440\b
 src/cryptui.cpp                ^test_file_saves_1440\b

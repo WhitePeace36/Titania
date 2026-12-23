@@ -1206,7 +1206,7 @@ HRESULT AviFileImpl::open_file(const WCHAR *path, UINT mode, bool from_persist_l
     }
 
     struct stat st{};
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+    if (fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || (create && S_ISCHR(st.st_mode) /* NUL */)) || st.st_size < 0) {
         close(fd);
         free(unix_path);
         return AVIERR_FILEOPEN_;

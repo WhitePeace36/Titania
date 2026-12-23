@@ -1747,7 +1747,7 @@ static CDECL PcapDumper *tt_pcap_dump_open(PcapHandle *p, const char *fname)
         free(upath);
         if (fd >= 0) {
             struct stat st{};
-            if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            if (::fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISCHR(st.st_mode) /* NUL, CON */)) {
                 ::close(fd);
                 snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
                 return nullptr;
@@ -2258,7 +2258,7 @@ static CDECL PcapDumper *tt_pcap_dump_open_append(PcapHandle *p, const char *fna
     free(upath);
     if (fd < 0) { snprintf(p->errbuf, sizeof(p->errbuf), "%s", strerror(e)); return nullptr; }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::fstat(fd, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISCHR(st.st_mode))) {
         ::close(fd);
         snprintf(p->errbuf, sizeof(p->errbuf), "not a regular file");
         return nullptr;

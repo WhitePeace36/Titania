@@ -1134,7 +1134,7 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (truncate && ftruncate(fd, 0)) {
         DWORD e = tt_errno_to_win(errno);
         o->u.file.delete_on_close = false;
-        tt_handle_close(h); set_file_win_err(e); return INVALID_HANDLE_VALUE;
+        tt_handle_close_if(h, o); set_file_win_err(e); return INVALID_HANDLE_VALUE;
     }
     if (existed && disp == CREATE_ALWAYS && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
@@ -1324,7 +1324,6 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
         tt_object *o = file_obj(fd, up);
         if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
         o->u.file.is_dir = true;
-        o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
         o->u.file.access = rights;
         o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;   /* (bug: a directory opened by its id could not be watched asynchronously) */
         tt_file_note_open_flags(o, flags);

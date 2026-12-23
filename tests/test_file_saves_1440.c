@@ -7,6 +7,7 @@
  *       native DIR  another program of this system holds an flock on DIR\held.ini and DIR\held.xml until DIR\release
  *                   exists; DIR\writeonly.xml may only be written (tests/file_saves.sh)
  *       names DIR   the current folder has a name Windows would change, few descriptors are free (tests/file_saves.sh)
+ *       console     standard output is a file, the console a terminal (tests/file_saves.sh)
  *       keys, cache, docs child processes */
 #define COBJMACROS
 #define _WIN32_WINNT 0x0A00
@@ -814,6 +815,7 @@ static void test_emptied(void)
     CHECK(hr == S_OK && f, "AVIFileOpen OF_READWRITE through a directory's link: %#lx", (unsigned long)hr);
     if (f) AVIFileRelease(f);
     RemoveDirectoryW(l); DeleteFileW(q);
+    CHECK(empties(0, L"NUL") && empties(4, L"NUL") && empties(5, L"NUL"), "AVIFileOpen OF_CREATE %d, pcap_dump_open %d, pcap_dump_open_append %d of NUL", empties(0, L"NUL"), empties(4, L"NUL"), empties(5, L"NUL"));
     if (sizeof(void *) == 4) for (int c = 0; c < 8; c++) {   /* two folders for a 32-bit process, two files */
         static const WCHAR nat[] = L"C:\\windows\\sysnative\\fs1440.avi", wow[] = L"C:\\windows\\syswow64\\fs1440.avi";
         const void *old = c == 5 ? (const void *)cap : OLD; const DWORD len = c == 5 ? sizeof cap : sizeof OLD - 1;
@@ -822,6 +824,62 @@ static void test_emptied(void)
         CHECK(ok && (c == 5 || !holds(nat, old, len)) && holds(wow, old, len), "%s in sysnative: %d, the file in SysWOW64 %s", names[c], ok, holds(wow, old, len) ? "kept" : "gone");
         DeleteFileW(nat); DeleteFileW(wow);
     }
+}
+/* no stream, then no descriptor of the C runtime is left: a file is not emptied by an open that fails */
+static void test_crt_full(void)
+{
+    static const char *const dll[] = { "msvcrt", "ucrtbase" };
+    static void *f[9000]; static int d[9000];
+    WCHAR q[MAX_PATH]; char a[MAX_PATH];
+    swprintf(q, MAX_PATH, L"%ls\\crt.txt", g_dir);
+    WideCharToMultiByte(CP_ACP, 0, q, -1, a, MAX_PATH, NULL, NULL);
+    for (int c = 0; c < 2; c++) {
+        void *(__cdecl *open_f)(const char *, const char *) = proc(dll[c], "fopen");
+        int (__cdecl *close_f)(void *) = proc(dll[c], "fclose"), (__cdecl *open_d)(const char *, int, ...) = proc(dll[c], "_open"), (__cdecl *close_d)(int) = proc(dll[c], "_close");
+        int n = 0;
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        while (n < 9000 && (f[n] = open_f("NUL", "r"))) n++;
+        void *w = open_f(a, "w");
+        CHECK(n < 9000 && !w && holds(q, OLD, sizeof OLD - 1), "%s: %d streams, then fopen w: %s, old content %s", dll[c], n, w ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+        if (w) close_f(w);
+        if (n) close_f(f[--n]);
+        w = open_f(a, "w");
+        CHECK(w && holds(q, "", 0), "%s: fopen w with one stream free", dll[c]);
+        if (w) close_f(w);
+        while (n) close_f(f[--n]);
+        CHECK(put(q, OLD, sizeof OLD - 1), "old file");
+        while (n < 9000 && (d[n] = open_d("NUL", 0)) >= 0) n++;
+        w = open_f(a, "w");
+        int e = open_d(a, 0x201 /* _O_WRONLY | _O_TRUNC */);
+        CHECK(n < 9000 && !w && e < 0 && holds(q, OLD, sizeof OLD - 1), "%s: %d descriptors, then fopen w, _open _O_TRUNC: %s, old content %s", dll[c], n, w || e >= 0 ? "done" : "refused", holds(q, OLD, sizeof OLD - 1) ? "kept" : "gone");
+        if (w) close_f(w);
+        if (e >= 0) close_d(e);
+        if (n) close_d(d[--n]);
+        e = open_d(a, 0x201);
+        CHECK(e >= 0 && holds(q, "", 0), "%s: _open _O_TRUNC with one descriptor free", dll[c]);
+        if (e >= 0) close_d(e);
+        while (n) close_d(d[--n]);
+    }
+    DeleteFileW(q);
+}
+/* standard output is a file, the console a terminal (tests/file_saves.sh): a capture written to the console does not close it */
+static void test_console(void)
+{
+    static const char *const con[] = { "CON", "CONOUT$" };
+    void *(__cdecl *dead)(int, int) = proc("wpcap", "pcap_open_dead"), *p = dead(1, 65535);
+    void *(__cdecl *dump)(void *, const char *) = proc("wpcap", "pcap_dump_open"), (__cdecl *dclose)(void *) = proc("wpcap", "pcap_dump_close");
+    WCHAR q[MAX_PATH]; DWORD n;
+    swprintf(q, MAX_PATH, L"%ls\\next.txt", g_dir);
+    for (int i = 0; i < 2; i++) {
+        void *d = dump(p, con[i]);
+        CHECK(d, "pcap_dump_open(%s)", con[i]);
+        if (d) dclose(d);
+        HANDLE h = CreateFileW(q, GENERIC_READ | GENERIC_WRITE, 7, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "output\n", 7, &n, NULL) && n == 7, "standard output is closed after %s", con[i]);
+        CHECK(GetFileSize(h, NULL) == 0, "the output after %s went into the file opened next: %lu bytes", con[i], GetFileSize(h, NULL));
+        CloseHandle(h);
+    }
+    DeleteFileW(q);
 }
 /* no handle is left: a file is not emptied by an open that fails */
 static void test_full_table(void)
@@ -888,6 +946,8 @@ static void test_names(const WCHAR *dir)
     for (int i = 0; i < 2; i++) {
         void *(__cdecl *dump)(void *, const char *) = proc("wpcap", i ? "pcap_dump_open_append" : "pcap_dump_open");
         CHECK(!dump(p, "C:\\none\\x.cap") && strstr(err(p), "No such file or directory"), "pcap_geterr: '%s'", err(p));
+        CHECK(!dump(p, "C:\\") && strstr(err(p), "Is a directory"), "pcap_geterr of C:\\: '%s'", err(p));
+        CHECK(!dump(p, "C:\\windows\\") && strstr(err(p), "Is a directory"), "pcap_geterr of a folder: '%s'", err(p));
     }
     ((void (__cdecl *)(void *))proc("wpcap", "pcap_close"))(p);
 }
@@ -1157,6 +1217,7 @@ int main(void)
     else if (argc > 2 && !wcscmp(argv[1], L"full")) { wcscpy(g_full, argv[2]); test_full(); test_full_wm(); }
     else if (argc > 2 && !wcscmp(argv[1], L"native")) test_native(argv[2]);
     else if (argc > 2 && !wcscmp(argv[1], L"names")) test_names(argv[2]);
+    else if (argc > 1 && !wcscmp(argv[1], L"console")) test_console();
     else {
         test_font();
         test_held();
@@ -1167,6 +1228,7 @@ int main(void)
         test_avi_msi();
         test_emptied();
         test_full_table();
+        test_crt_full();
         test_cache();
     }
     RemoveDirectoryW(g_dir);

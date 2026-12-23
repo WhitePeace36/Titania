@@ -111,15 +111,16 @@ static inline int tt_save_open(const char *name, const char *unix_path, DWORD ac
     if (h == INVALID_HANDLE_VALUE) {
         bool there = !stat(unix_path, &st);
         if (there || (errno == ENOENT && *err != ERROR_FILE_NOT_FOUND && *err != ERROR_PATH_NOT_FOUND))   /* else stat's, as open()'s */
-            errno = *err == ERROR_ACCESS_DENIED ? there && S_ISDIR(st.st_mode) ? EISDIR : EACCES : *err == 32 /* ERROR_SHARING_VIOLATION */ ? EBUSY
+            errno = there && S_ISDIR(st.st_mode) ? EISDIR : *err == ERROR_ACCESS_DENIED || *err == 32 /* ERROR_SHARING_VIOLATION, as the C runtime */ ? EACCES
                   : *err == 267 /* ERROR_DIRECTORY */ ? ENOTDIR : *err == 112 /* ERROR_DISK_FULL */ ? ENOSPC : EIO;
         return -1;
     }
     tt::Ref f = tt::handle(h, TT_OBJ_FILE);
-    tt_handle_close(h);
     if (!f) { *err = ERROR_INVALID_HANDLE; errno = EBADF; return -1; }
-    /* the file is cut already, so its descriptor is taken over: a second one may not be had. (A console's is not the handle's own) */
-    if (fstat(f->u.file.fd, &st) || !S_ISREG(st.st_mode)) return fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
+    tt_handle_close_if(h, f.get());
+    /* the file is cut already, so its descriptor is taken over: a second one may not be had. Not a console's: 0 to 2 are the process',
+     * and may be regular files */
+    if (f->u.file.fd <= 2 || fstat(f->u.file.fd, &st) || !S_ISREG(st.st_mode)) return fcntl(f->u.file.fd, F_DUPFD_CLOEXEC, 3);
     return std::exchange(f->u.file.fd, -1);
 }
 /* may a file at a host path be opened for writing now, as another handle's share mode and the kind of link have it? 0 or the
