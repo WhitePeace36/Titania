@@ -3975,6 +3975,7 @@ run "test_read_twice_1440 script (DISPPARAMS, INFCONTEXT, patch ignore ranges, M
 rt_sk=; ! want rtcodec || have_av || rt_sk=skip=no.codec.for.CRAM
 run "test_read_twice_1440 codec (video decoder: formats and pictures that change or go away during the call)" "TEST_READ_TWICE_1440 OK" $rt_sk env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_read_twice_1440.exe codec codecrace
 #@ rtcodec
+run "pe_checksum (src/util/pe_view.h adds a PE checksum up 4 bytes at a time: the same as 16 bits at a time for every length, start, split and carry)" "PE_CHECKSUM OK" ./pe_checksum
 run "dump_union (two dumps of the sockets, whole or cut in parts, give each socket once)" "DUMP_UNION OK" ./dump_union
 run "task_children (the launcher's list of threads and children while threads end)" "TASK_CHILDREN OK" ./task_children
 run "test_gdi_guest_memory_1440 (Wave 1440: program memory in GDI calls: unreadable, protected or freed strings, arrays, pictures and outputs give Windows' answers and never fault under the GDI lock; DIB sections on reserved mappings, D3DKMT bitmaps, SetPixel mix modes, VirtualProtect refusals in another process)" "TEST_GDI_GUEST_MEMORY_1440 OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_gdi_guest_memory_1440.exe

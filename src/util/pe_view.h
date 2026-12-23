@@ -148,25 +148,19 @@ static inline size_t tt_pe_rva_to_off(const tt_pe_view *v, uint32_t rva, uint32_
     return TT_PE_NO_OFF;
 }
 
-/* Standard Windows PE CheckSum (CheckSumMappedFile): 16-bit one's complement fold-with-carry + file length. */
+/* Standard Windows PE CheckSum (CheckSumMappedFile): 16-bit one's complement fold-with-carry + file length.
+ * Added up 4 bytes at a time and folded at the end: 2^16 is 1 modulo 0xFFFF, so the result is that of folding after every
+ * 16-bit word, and only a sum of zeros is 0. (64 bits hold the sum of 16 GB, a PE file has less than 4.) */
 static inline uint32_t tt_pe_checksum_update(uint32_t sum, size_t off, const void *data, size_t len)
 {
     const uint8_t *p = static_cast<const uint8_t *>(data);
-    size_t i = 0;
-    if ((off & 1u) && len) {
-        sum += static_cast<uint32_t>(p[0]) << 8;
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-        i = 1;
-    }
-    for (; i + 1 < len; i += 2) {
-        sum += static_cast<uint32_t>(p[i]) | (static_cast<uint32_t>(p[i + 1]) << 8);
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    if (i < len) {
-        sum += static_cast<uint32_t>(p[i]);
-        sum = (sum & 0xFFFFu) + (sum >> 16);
-    }
-    return sum;
+    uint64_t s = sum;
+    if ((off & 1u) && len) { s += static_cast<uint32_t>(*p++) << 8; len--; }
+    for (; len >= 4; p += 4, len -= 4) s += tt_pe_rd32(p);
+    if (len >= 2) { s += tt_pe_rd16(p); p += 2; len -= 2; }
+    if (len) s += *p;
+    while (s >> 16) s = (s & 0xFFFFu) + (s >> 16);
+    return static_cast<uint32_t>(s);
 }
 
 static inline uint32_t tt_pe_checksum_finalize(uint32_t sum, size_t file_size, uint32_t skip_checksum = 0)
