@@ -9,6 +9,7 @@
 #include "shlwapi_int.h"
 #include "util/com_alloc.h"
 #include "util/sized_read.h"
+#include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include <wctype.h>
 #include <sys/stat.h>
@@ -535,6 +536,7 @@ struct Stream final : IStream_ {
             pthread_mutex_destroy(&m);
         }
         size_t len() const { return hg ? hsize : size; }
+        void *handle() { tt::ScopedLock l(m); return hg; }
         /* Materialize a real GMEM_MOVEABLE HGLOBAL for a stream created with CreateStreamOnHGlobal(NULL, ...), at the
          * first GetHGlobalFromStream or when it grows big (resize); caller holds m. */
         void *ensure_hglobal()
@@ -820,11 +822,14 @@ struct Stream final : IStream_ {
             }
         }
         if (!dst) return (HRESULT)0x80030009; /* STG_E_INVALIDPOINTER */
-        /* one of ours on the same memory: this stream or a clone */
-        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this) && static_cast<Stream *>(dst)->mb == mb)
-            return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+        if (*(void **)dst == *(void **)static_cast<IStream_ *>(this)) {   /* one of ours on the same memory? This stream, a clone or a second one on the HGLOBAL */
+            membuf *to = static_cast<Stream *>(dst)->mb;
+            void *h = to == mb ? nullptr : mb->handle();
+            if (to == mb || (h && to->handle() == h)) return tt_copy_in_stream<IStream_>(this, dst, n, rd, wr);
+        }
         uint64_t total = 0, written = 0; std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
+        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (total < n) {
             ULONG want = (ULONG)(n - total < buf.size() ? n - total : buf.size()), got = 0, put_ = 0;
             Read(buf.data(), want, &got);

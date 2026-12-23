@@ -20,6 +20,7 @@
 #include "ole32_storage.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include "util/unwind_lock.h"
 #include <pthread.h>
@@ -506,9 +507,9 @@ public:
         if (rd) *rd = 0;
         if (wr) *wr = 0;
         if (!dst) return cfb::STG_E_INVALIDPOINTER;
+        tt::CallRefs refs; AddRef(); refs.hold(this);
         uint64_t dpos;   /* Win11 asks the destination for its position first: a reverted one fails the copy */
         if (HRESULT dh = dst->Seek(0, 1 /* STREAM_SEEK_CUR */, &dpos); dh < 0) return dh;
-        struct Pin { Stream *s; explicit Pin(Stream *x) : s(x) { s->AddRef(); } ~Pin() { s->Release(); } } pin(this);
         if (*(void **)dst == *(void **)static_cast<IStream *>(this)) {   /* one of ours: this stream or a clone? */
             const Stream *to = static_cast<Stream *>(dst);
             if (to->doc == doc && to->e.tree == e.tree && to->e.node == e.node) return tt_copy_in_stream<IStream>(this, dst, n, rd, wr);
@@ -953,6 +954,7 @@ public:
                 if (!valid()) return cfb::STG_E_REVERTED;
                 src = child(vn);
             }
+            /* (here a refusal comes from the target, when its class, its state and the elements before are set already) */
             Copied *c = copying(src);
             HRESULT hr;
             { tt_unwind_entry u(c, copied); hr = copy_foreign(src.in, src.tree, src.node, src.gen, dst, no_stg, no_stm, skip); }
@@ -1050,6 +1052,7 @@ public:
                 if (hr < 0 || !got) break;
                 ULONG w = 0;
                 if ((hr = s->Write(buf.data(), (ULONG)got, &w)) < 0) break;
+                if (w < got) { hr = cfb::STG_E_MEDIUMFULL; break; }   /* a move destroys the source after S_OK */
                 off += got;
             }
             s->Release();

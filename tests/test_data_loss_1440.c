@@ -3,11 +3,14 @@
  *   atl      the ATL registrar: ForceRemove, NoRemove, Delete and unregistering with an empty name, CLSID, a backslash
  *   cert     deleting a certificate store whose name is empty or has a backslash
  *   siblings the same two mistakes in other DLLs (the refusals are ours: Windows' answers are not recorded)
- * One part: its name as argument; none: all. Windows' answers: sweep195 and sweep196 (10.0.26100, x64 and x86 alike). */
+ *   copies   IStream::CopyTo of other DLLs to a clone, to a second stream over the same data, to a full or short
+ *            target, and when a callback of the program drops the last reference in the middle
+ * One part: its name (or the start of it) as argument; none: all. Windows' answers: sweep195 and sweep196 (10.0.26100, x64 and x86 alike). */
 #define COBJMACROS
 #include "own_prefix.h"
 #include <objbase.h>
 #include <objidl.h>
+#include <mfobjects.h>
 #include <shlwapi.h>
 #include <stdlib.h>
 #include <setjmp.h>
@@ -223,6 +226,72 @@ static void streams(void)
     GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file);
     HR(SHCreateStreamOnFileW(file, STGM_READWRITE | STGM_CREATE, &s), S_OK);
     same_stream(s, NULL, "file stream"); IStream_Release(s); DeleteFileW(file);
+    { HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, 2 * BIG); LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w; ULONG got = 0;   /* two streams on one HGLOBAL */
+      HR(CreateStreamOnHGlobal(h, FALSE, &s), S_OK); HR(CreateStreamOnHGlobal(h, FALSE, &c), S_OK);
+      HR(IStream_Write(s, pat, BIG, &got), S_OK); IStream_Seek(s, z, STREAM_SEEK_SET, NULL); z.LowPart = 1000; IStream_Seek(c, z, STREAM_SEEK_SET, NULL); z.LowPart = 0;
+      n.QuadPart = BIG; HR(IStream_CopyTo(s, c, n, &r, &w), S_OK); IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Read(s, got_, 1000 + BIG, &got);
+      CHECK(r.QuadPart == BIG && w.QuadPart == BIG && !memcmp(got_, pat, 1000) && !memcmp(got_ + 1000, pat, BIG), "a second stream on the same HGLOBAL: bytes lost");
+      IStream_Release(c); IStream_Release(s); GlobalFree(h); }
+}
+
+/* a stream of the program: what it is given goes to `in` or, without one, to got_ */
+typedef struct { IStream iface; LONG refs; IStream *in; int half, fail, raise, writes; ULONG at; IStream *drop; } sink;
+static sink *sk(IStream *i) { return (sink *)i; }
+static HRESULT WINAPI sk_qi(IStream *i, REFIID r, void **o) { (void)r; sk(i)->refs++; *o = i; return S_OK; }
+static ULONG WINAPI sk_addref(IStream *i) { return ++sk(i)->refs; }
+static ULONG WINAPI sk_release(IStream *i) { LONG n = --sk(i)->refs; if (!n && sk(i)->in) IStream_Release(sk(i)->in); return n; }
+static HRESULT WINAPI sk_read(IStream *i, void *b, ULONG n, ULONG *got) { (void)i; (void)b; (void)n; if (got) *got = 0; return S_FALSE; }
+static HRESULT WINAPI sk_write(IStream *i, const void *b, ULONG n, ULONG *done)
+{
+    sink *s = sk(i); IStream *d = s->drop; ULONG w = 0; HRESULT h = S_OK;
+    s->drop = NULL; if (d) IStream_Release(d);
+    if (done) *done = 0;
+    if (++s->writes > 1 && s->fail) return STG_E_MEDIUMFULL;
+    if (s->raise) RaiseException(0xE0001440, 0, 0, NULL);
+    if (s->half) n /= 2;
+    if (s->in) h = IStream_Write(s->in, b, n, &w);
+    else if (s->at + n <= sizeof got_) { memcpy(got_ + s->at, b, w = n); s->at += n; }
+    if (done) *done = w;
+    return h;
+}
+static HRESULT WINAPI sk_seek(IStream *i, LARGE_INTEGER a, DWORD o, ULARGE_INTEGER *p) { (void)a; (void)o; if (p) p->QuadPart = sk(i)->at; return S_OK; }
+static HRESULT WINAPI sk_setsize(IStream *i, ULARGE_INTEGER n) { (void)i; (void)n; return S_OK; }
+static HRESULT WINAPI sk_copyto(IStream *i, IStream *d, ULARGE_INTEGER n, ULARGE_INTEGER *r, ULARGE_INTEGER *w) { (void)i; (void)d; (void)n; (void)r; (void)w; return E_NOTIMPL; }
+static HRESULT WINAPI sk_commit(IStream *i, DWORD f) { (void)i; (void)f; return S_OK; }
+static HRESULT WINAPI sk_revert(IStream *i) { (void)i; return S_OK; }
+static HRESULT WINAPI sk_lock(IStream *i, ULARGE_INTEGER a, ULARGE_INTEGER b, DWORD t) { (void)i; (void)a; (void)b; (void)t; return STG_E_INVALIDFUNCTION; }
+static HRESULT WINAPI sk_stat(IStream *i, STATSTG *s, DWORD f) { (void)i; (void)f; memset(s, 0, sizeof *s); s->type = STGTY_STREAM; return S_OK; }
+static HRESULT WINAPI sk_clone(IStream *i, IStream **o) { (void)i; *o = NULL; return E_NOTIMPL; }
+static IStreamVtbl sk_vtbl = { sk_qi, sk_addref, sk_release, sk_read, sk_write, sk_seek, sk_setsize, sk_copyto, sk_commit, sk_revert, sk_lock, sk_lock, sk_stat, sk_clone };
+
+/* a move through the program's IStorage whose streams take only half of each write: the copy is cut short, so the source stays */
+static HRESULT WINAPI w_mkhalf(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStream **o)
+{
+    static sink s; IStream *in = NULL; HRESULT h = IStorage_CreateStream(INNER(i), n, m, a, b, &in);
+    if (h) return h;
+    memset(&s, 0, sizeof s); s.iface.lpVtbl = &sk_vtbl; s.refs = 1; s.in = in; s.half = 1; *o = &s.iface; return S_OK;
+}
+static IStorageVtbl half_vtbl;
+static ULONG WINAPI w_subrelease(IStorage *i) { if (INNER(i)) IStorage_Release(INNER(i)); INNER(i) = NULL; return 0; }
+static HRESULT WINAPI w_mksub(IStorage *i, const OLECHAR *n, DWORD m, DWORD a, DWORD b, IStorage **o)
+{
+    static IStorageVtbl vtbl; static wrapped sub; HRESULT h = IStorage_CreateStorage(INNER(i), n, m, a, b, &sub.in);
+    vtbl = half_vtbl; vtbl.Release = w_subrelease; sub.iface.lpVtbl = &vtbl; *o = h ? NULL : &sub.iface; return h;
+}
+static void short_move(void)
+{
+    wrapped w = { { &half_vtbl }, NULL }; IStorage *from = docfile(), *to = docfile(), *a; IStream *s = NULL; STATSTG st; ULONG n = 0; HRESULT h; int k;
+    half_vtbl = w_vtbl; half_vtbl.CreateStream = w_mkhalf; half_vtbl.CreateStorage = w_mksub; w.in = to;
+    for (k = 0; k < BIG; k++) pat[k] = (BYTE)(k * 7 + (k >> 8) + (k >> 16));
+    HR(IStorage_CreateStream(from, L"s", RW_EX, 0, 0, &s), S_OK); HR(IStream_Write(s, pat, BIG, &n), S_OK); IStream_Release(s);
+    h = IStorage_MoveElementTo(from, L"s", &w.iface, L"s", STGMOVE_MOVE); s = NULL; memset(&st, 0, sizeof st);
+    if (!IStorage_OpenStream(from, L"s", NULL, RW_EX, 0, &s)) { IStream_Read(s, got_, sizeof got_, &n); IStream_Release(s); } else n = 0;
+    CHECK(h == STG_E_MEDIUMFULL && n == BIG && !memcmp(got_, pat, BIG), "MoveElementTo through a stream that takes half = %08lx, the source has %lu bytes", (unsigned long)h, n);
+    a = mk(from, L"A"); put(a, L"in", "precious"); IStorage_Release(a);   /* and one floor below */
+    h = IStorage_MoveElementTo(from, L"A", &w.iface, L"A", STGMOVE_MOVE); a = op(from, L"A", 0);
+    CHECK(h == STG_E_MEDIUMFULL && is(a, L"in", "precious"), "MoveElementTo of a storage through streams that take half = %08lx, the source is %s", (unsigned long)h, a ? "there" : "gone");
+    if (a) IStorage_Release(a);
+    IStorage_Release(from); IStorage_Release(to);
 }
 
 /* a transacted storage in a file that is open in direct mode: a commit that finds the disk full changes nothing, and
@@ -267,6 +336,7 @@ static void storage(void)
     int k; for (k = 0; k < 4; k++) around(k & 1, k >> 1);
     thrown();
     streams(); full_disk();
+    short_move();
 }
 
 /* ================================================================== registry: which of these keys are there? */
@@ -338,6 +408,8 @@ static void atl(void)
         have = keys_look(base, names, 5);
         CHECK(h == hw && !strcmp(have, want), "%s %ls = %08lx, keys %s; want %08lx, %s", u ? "Unregister" : "Register", s, (unsigned long)h, have, (unsigned long)hw, want);
     }
+    /* unregistering skips a Delete whose key is not there, as before (question 246: Windows' answer is not recorded) */
+    HR(((run_t)vt[10])(r, L"HKCU { Delete q1440missing NoRemove Software { Delete q1440missing } NoRemove q1440missing { Delete 'c' } q1440mine }"), S_OK);
     /* a script in a file can have a NUL in a name; the registry functions end the name there */
     static const char nul[][64] = { "HKCU { ForceRemove '\0' { } }", "HKCU { ForceRemove 'q1440x\0y' { } }", "HKCU { Delete 'q1440x\0y' }", "HKCU { '\0' }" };
     WCHAR rgs[MAX_PATH]; GetTempPathW(MAX_PATH - 16, rgs); wcscat(rgs, L"q1440.rgs");
@@ -437,13 +509,167 @@ static void siblings(void)
     CHECK(!recursiveDeleteKey(k, "c") && !there(k, L"c"), "recursiveDeleteKey"); RegCloseKey(k);
 }
 
+/* ================================================================== IStream::CopyTo of the other DLLs */
+static void fill(IStream *s)
+{
+    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n; ULONG got = 0; int k; for (k = 0; k < BIG; k++) pat[k] = (BYTE)(k * 7 + (k >> 8) + (k >> 16));
+    n.QuadPart = 0; IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_SetSize(s, n);
+    HR(IStream_Write(s, pat, BIG, &got), S_OK); CHECK(got == BIG, "wrote %lu", got); IStream_Seek(s, z, STREAM_SEEK_SET, NULL);
+}
+/* s to a second stream that has its data and its position: as s onto itself, the bytes go behind those that were read */
+static void one_position(IStream *s, IStream *same, const char *what)
+{
+    LARGE_INTEGER z = { { 0 } }; ULARGE_INTEGER n, r, w; ULONG got = 0;
+    fill(s); n.QuadPart = 3 * BIG; r.QuadPart = w.QuadPart = 7;
+    HR(IStream_CopyTo(s, same, n, &r, &w), S_OK);
+    IStream_Seek(s, z, STREAM_SEEK_SET, NULL); IStream_Read(s, got_, sizeof got_, &got);
+    CHECK(r.QuadPart == BIG && w.QuadPart == BIG && got == 2 * BIG && !memcmp(got_, pat, BIG) && !memcmp(got_ + BIG, pat, BIG), "%s: bytes lost (read %lu, written %lu, size %lu)", what, r.LowPart, w.LowPart, got);
+}
+/* the target leaves the copy with an exception: nothing holds s any more */
+static void raised(IStream *s, const char *what)
+{
+    static sink t; ULARGE_INTEGER n; void *veh = AddVectoredExceptionHandler(1, leave); out_of = GetCurrentThreadId();
+    fill(s); memset(&t, 0, sizeof t); t.iface.lpVtbl = &sk_vtbl; t.refs = 1; t.raise = 1; n.QuadPart = BIG;
+    if (!setjmp(out)) { IStream_CopyTo(s, &t.iface, n, NULL, NULL); CHECK(0, "%s: the exception did not arrive", what); }
+    RemoveVectoredExceptionHandler(veh); IStream_AddRef(s);
+    CHECK(IStream_Release(s) == 1, "%s: a copy that ended with an exception still holds it", what);
+}
+/* the target drops the last reference to s in the middle of the copy */
+static void dropped(IStream *s, const char *what)
+{
+    static sink t; ULARGE_INTEGER n, r, w; HRESULT h;
+    raised(s, what);
+    fill(s); memset(&t, 0, sizeof t); t.iface.lpVtbl = &sk_vtbl; t.refs = 1; t.drop = s; memset(got_, 0, BIG);
+    n.QuadPart = 3 * BIG; r.QuadPart = w.QuadPart = 7; printf("%s: released in the middle\n", what); fflush(stdout);
+    h = IStream_CopyTo(s, &t.iface, n, &r, &w);
+    CHECK(h == S_OK && r.QuadPart == BIG && w.QuadPart == BIG && t.at == BIG && !memcmp(got_, pat, BIG), "%s released in the middle = %08lx, read %lu, written %lu, or other bytes", what, (unsigned long)h, r.LowPart, w.LowPart);
+}
+/* a target that is full after the first piece */
+static void full_target(IStream *s, const char *what)
+{
+    static sink t; ULARGE_INTEGER n, r, w; HRESULT h;
+    fill(s); memset(&t, 0, sizeof t); t.iface.lpVtbl = &sk_vtbl; t.refs = 1; t.fail = 1; n.QuadPart = BIG; r.QuadPart = w.QuadPart = 7;
+    h = IStream_CopyTo(s, &t.iface, n, &r, &w);
+    CHECK(h == STG_E_MEDIUMFULL && t.writes == 2 && w.QuadPart == t.at && r.QuadPart > w.QuadPart, "%s to a full target = %08lx after %d writes, read %lu, written %lu", what, (unsigned long)h, t.writes, r.LowPart, w.LowPart);
+    /* and one that takes half of a write: the copy ends there, the count says so */
+    fill(s); t.fail = t.writes = 0; t.at = 0; t.half = 1; r.QuadPart = w.QuadPart = 7;
+    h = IStream_CopyTo(s, &t.iface, n, &r, &w);
+    CHECK(h == S_OK && t.writes == 1 && w.QuadPart == t.at && r.QuadPart == 2 * w.QuadPart, "%s to a target that takes half = %08lx after %d writes, read %lu, written %lu", what, (unsigned long)h, t.writes, r.LowPart, w.LowPart);
+}
+
+/* a media byte stream of the program */
+static struct bytes { IMFByteStream iface; BYTE p[4 * BIG]; QWORD len, pos; IStream *drop; int fail, writes; } by;
+static HRESULT WINAPI by_qi(IMFByteStream *i, REFIID r, void **o) { static const GUID me = { 0xad4c1b00, 0x4bf7, 0x422f, { 0x91, 0x75, 0x75, 0x66, 0x93, 0xd9, 0x13, 0x0d } }; if (!IsEqualIID(r, &IID_IUnknown) && !IsEqualIID(r, &me)) { *o = NULL; return E_NOINTERFACE; } *o = i; return S_OK; }
+static ULONG WINAPI by_ref(IMFByteStream *i) { (void)i; return 1; }
+static HRESULT WINAPI by_caps(IMFByteStream *i, DWORD *c) { (void)i; *c = 7; return S_OK; }
+static HRESULT WINAPI by_getlen(IMFByteStream *i, QWORD *n) { (void)i; *n = by.len; return S_OK; }
+static HRESULT WINAPI by_setlen(IMFByteStream *i, QWORD n) { (void)i; if (n > sizeof by.p) return E_FAIL; by.len = n; if (by.pos > n) by.pos = n; return S_OK; }
+static HRESULT WINAPI by_getpos(IMFByteStream *i, QWORD *n) { (void)i; *n = by.pos; return S_OK; }
+static HRESULT WINAPI by_setpos(IMFByteStream *i, QWORD n) { (void)i; by.pos = n; return S_OK; }
+static HRESULT WINAPI by_eos(IMFByteStream *i, BOOL *e) { (void)i; *e = by.pos >= by.len; return S_OK; }
+static HRESULT WINAPI by_read(IMFByteStream *i, BYTE *b, ULONG n, ULONG *got)
+{
+    IStream *d = by.drop; (void)i; by.drop = NULL; if (d) IStream_Release(d);
+    if (by.pos >= by.len) n = 0; else if (n > by.len - by.pos) n = (ULONG)(by.len - by.pos);
+    memcpy(b, by.p + by.pos, n); by.pos += n; *got = n; return S_OK;
+}
+static HRESULT WINAPI by_write(IMFByteStream *i, const BYTE *b, ULONG n, ULONG *put)
+{
+    (void)i; if (by.fail && ++by.writes == by.fail) return E_ACCESSDENIED;
+    if (by.pos + n > sizeof by.p) return E_FAIL;
+    memcpy(by.p + by.pos, b, n); by.pos += n; if (by.pos > by.len) by.len = by.pos;
+    *put = n; return S_OK;
+}
+static HRESULT WINAPI by_beginread(IMFByteStream *i, BYTE *b, ULONG n, IMFAsyncCallback *c, IUnknown *u) { (void)i; (void)b; (void)n; (void)c; (void)u; return E_NOTIMPL; }
+static HRESULT WINAPI by_beginwrite(IMFByteStream *i, const BYTE *b, ULONG n, IMFAsyncCallback *c, IUnknown *u) { (void)i; (void)b; (void)n; (void)c; (void)u; return E_NOTIMPL; }
+static HRESULT WINAPI by_end(IMFByteStream *i, IMFAsyncResult *r, ULONG *n) { (void)i; (void)r; (void)n; return E_NOTIMPL; }
+static HRESULT WINAPI by_seek(IMFByteStream *i, MFBYTESTREAM_SEEK_ORIGIN o, LONGLONG a, DWORD f, QWORD *n) { (void)i; (void)f; by.pos = (o ? by.pos : 0) + a; if (n) *n = by.pos; return S_OK; }
+static HRESULT WINAPI by_flush(IMFByteStream *i) { (void)i; return S_OK; }
+static IMFByteStreamVtbl by_vtbl = { by_qi, by_ref, by_ref, by_caps, by_getlen, by_setlen, by_getpos, by_setpos, by_eos, by_read, by_beginread, by_end, by_write, by_beginwrite, by_end, by_seek, by_flush, by_flush };
+
+static void media(void)
+{
+    IStream *s = NULL, *c = NULL, *hg = NULL; IMFByteStream *a = NULL, *b = NULL; ULARGE_INTEGER n, r, w; HRESULT h;
+    FN(HRESULT, MFStartup, "mfplat.dll", (ULONG, DWORD)); FN(HRESULT, MFShutdown, "mfplat.dll", (void));
+    FN(HRESULT, MFCreateStreamOnMFByteStream, "mfplat.dll", (IMFByteStream *, IStream **)); FN(HRESULT, MFCreateMFByteStreamOnStream, "mfplat.dll", (IStream *, IMFByteStream **));
+    HR(MFStartup(0x20070, 0), S_OK); by.iface.lpVtbl = &by_vtbl;
+    HR(MFCreateStreamOnMFByteStream(&by.iface, &s), S_OK); HR(IStream_Clone(s, &c), S_OK);
+    one_position(s, c, "media stream to its clone"); IStream_Release(c);
+    HR(MFCreateStreamOnMFByteStream(&by.iface, &c), S_OK); one_position(s, c, "media stream to a second one"); IStream_Release(c);
+    /* recorded (sweep85): the counts are 0 unless the whole copy succeeds */
+    fill(s); by.fail = 2; by.writes = 0; n.QuadPart = BIG; r.QuadPart = w.QuadPart = 7; h = IStream_CopyTo(s, s, n, &r, &w); by.fail = 0;
+    CHECK(h == E_ACCESSDENIED && !r.QuadPart && !w.QuadPart, "media stream onto itself, second write fails = %08lx, read %lu, written %lu", (unsigned long)h, r.LowPart, w.LowPart);
+    /* two byte streams on one IStream, each with its own position */
+    HR(CreateStreamOnHGlobal(NULL, TRUE, &hg), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &a), S_OK); HR(MFCreateMFByteStreamOnStream(hg, &b), S_OK); c = NULL;
+    { IStream *x = NULL; HR(MFCreateStreamOnMFByteStream(a, &x), S_OK); HR(MFCreateStreamOnMFByteStream(b, &c), S_OK); same_stream(x, c, "media stream on a shared IStream"); IStream_Release(x); IStream_Release(c); }
+    IMFByteStream_Release(a); IMFByteStream_Release(b); IStream_Release(hg);
+    fill(s); by.drop = s; n.QuadPart = 3 * BIG; printf("media stream onto itself: released in the middle\n"); fflush(stdout);
+    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK); CHECK(by.len == 2 * BIG && !memcmp(by.p, pat, BIG) && !memcmp(by.p + BIG, pat, BIG), "media stream released in the middle: bytes lost");
+    HR(MFCreateStreamOnMFByteStream(&by.iface, &s), S_OK); dropped(s, "media stream");
+    MFShutdown();
+}
+
+/* a random access stream of the program over an InMemoryRandomAccessStream */
+static const GUID iid_ras = { 0x905a0fe1, 0xbc53, 0x11df, { 0x8c, 0x49, 0x00, 0x1e, 0x4f, 0xc6, 0x86, 0xda } };
+static struct { void **vt; void *in; IStream *drop; } ra;
+#define RA(n, args) ((HRESULT (WINAPI *) args)(*(void ***)ra.in)[n])
+static HRESULT WINAPI ra_qi(void *i, REFIID r, void **o)
+{
+    IStream *d = ra.drop; if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &iid_ras)) { *o = i; return S_OK; }
+    ra.drop = NULL; if (d) IStream_Release(d);
+    return RA(0, (void *, REFIID, void **))(ra.in, r, o);
+}
+static ULONG WINAPI ra_ref(void *i) { (void)i; return 1; }
+static HRESULT WINAPI ra_iids(void *i, ULONG *n, GUID **g) { (void)i; return RA(3, (void *, ULONG *, GUID **))(ra.in, n, g); }
+static HRESULT WINAPI ra_4(void *i, void *a) { (void)i; return RA(4, (void *, void *))(ra.in, a); }
+static HRESULT WINAPI ra_5(void *i, void *a) { (void)i; return RA(5, (void *, void *))(ra.in, a); }
+static HRESULT WINAPI ra_getsize(void *i, ULONGLONG *n) { (void)i; return RA(6, (void *, ULONGLONG *))(ra.in, n); }
+static HRESULT WINAPI ra_putsize(void *i, ULONGLONG n) { (void)i; return RA(7, (void *, ULONGLONG))(ra.in, n); }
+static HRESULT WINAPI ra_at(void *i, ULONGLONG n, void **o) { (void)i; (void)n; *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI ra_getpos(void *i, ULONGLONG *n) { (void)i; return RA(10, (void *, ULONGLONG *))(ra.in, n); }
+static HRESULT WINAPI ra_seek(void *i, ULONGLONG n) { (void)i; return RA(11, (void *, ULONGLONG))(ra.in, n); }
+static HRESULT WINAPI ra_clone(void *i, void **o) { (void)i; return RA(12, (void *, void **))(ra.in, o); }
+static HRESULT WINAPI ra_canread(void *i, BYTE *b) { (void)i; *b = 1; return S_OK; }
+static void *ra_vtbl[] = { ra_qi, ra_ref, ra_ref, ra_iids, ra_4, ra_5, ra_getsize, ra_putsize, ra_at, ra_at, ra_getpos, ra_seek, ra_clone, ra_canread, ra_canread };
+static void random_access(void)
+{
+    static const WCHAR name[] = L"Windows.Storage.Streams.InMemoryRandomAccessStream"; void *str = NULL; IUnknown *u = NULL; IStream *s = NULL, *c = NULL; ULARGE_INTEGER n, r, w;
+    FN(HRESULT, WindowsCreateString, "combase.dll", (const WCHAR *, UINT32, void **)); FN(HRESULT, WindowsDeleteString, "combase.dll", (void *)); FN(HRESULT, RoActivateInstance, "combase.dll", (void *, IUnknown **));
+    FN(HRESULT, CreateStreamOverRandomAccessStream, "shcore.dll", (void *, REFIID, void **));
+    HR(WindowsCreateString(name, 50, &str), S_OK); HR(RoActivateInstance(str, &u), S_OK); WindowsDeleteString(str);
+    if (!u) return;
+    HR(IUnknown_QueryInterface(u, &iid_ras, &ra.in), S_OK); IUnknown_Release(u); ra.vt = ra_vtbl;
+    HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&s), S_OK); HR(IStream_Clone(s, &c), S_OK);
+    same_stream(s, c, "stream over an InMemoryRandomAccessStream"); IStream_Release(c);
+    HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); one_position(s, c, "second stream over an InMemoryRandomAccessStream"); IStream_Release(c);
+    full_target(s, "stream over a random access stream"); dropped(s, "stream over a random access stream");
+    HR(CreateStreamOverRandomAccessStream(&ra, &IID_IStream, (void **)&s), S_OK);
+    fill(s); ra.drop = s; n.QuadPart = 3 * BIG; printf("stream over the program's random access stream onto itself: released in the middle\n"); fflush(stdout);
+    HR(IStream_CopyTo(s, s, n, &r, &w), S_OK);
+    { LARGE_INTEGER z = { { 0 } }; ULONG got = 0; HR(CreateStreamOverRandomAccessStream(ra.in, &IID_IStream, (void **)&c), S_OK); IStream_Seek(c, z, STREAM_SEEK_SET, NULL); IStream_Read(c, got_, sizeof got_, &got); IStream_Release(c);
+      CHECK(got == 2 * BIG && !memcmp(got_, pat, BIG) && !memcmp(got_ + BIG, pat, BIG), "stream released in the middle: bytes lost (size %lu)", got); }
+    ((ULONG (WINAPI *)(void *))(*(void ***)ra.in)[2])(ra.in);
+}
+
+/* streams nobody holds any more */
+static void targets(void)
+{
+    WCHAR dir[MAX_PATH], file[MAX_PATH]; IStream *s = NULL;
+    GetTempPathW(MAX_PATH, dir); GetTempFileNameW(dir, L"dl", 0, file);
+    HR(CreateStreamOnHGlobal(NULL, TRUE, &s), S_OK); dropped(s, "HGLOBAL stream");
+    { IStorage *root = docfile(); HR(IStorage_CreateStream(root, L"s", RW_EX, 0, 0, &s), S_OK); dropped(s, "docfile stream"); IStorage_Release(root); }
+    HR(SHCreateStreamOnFileW(file, STGM_READWRITE | STGM_CREATE, &s), S_OK); dropped(s, "file stream");
+    DeleteFileW(file);
+}
+
 int main(int argc, char **argv)
 {
-    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert }, { "siblings", siblings } };
+    static const struct { const char *name; void (*run)(void); } parts[] = { { "storage", storage }, { "atl", atl }, { "cert", cert }, { "siblings", siblings },
+        { "copies-media", media }, { "copies-random", random_access }, { "copies-targets", targets } };
     unsigned i;
     need_own_prefix();
     CoInitialize(NULL);
-    for (i = 0; i < sizeof parts / sizeof *parts; i++) if (argc < 2 || !strcmp(argv[1], parts[i].name)) { printf("== %s\n", parts[i].name); fflush(stdout); parts[i].run(); }
+    for (i = 0; i < sizeof parts / sizeof *parts; i++) if (argc < 2 || !strncmp(argv[1], parts[i].name, strlen(argv[1]))) { printf("== %s\n", parts[i].name); fflush(stdout); parts[i].run(); }
     CoUninitialize();
     printf(fails ? "TEST_DATA_LOSS_1440 FAILED: %d\n" : "TEST_DATA_LOSS_1440 OK\n", fails);
     return fails != 0;

@@ -596,11 +596,14 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 else if (ut == "VAL") { is_val = true; if (!read_token(tok)) return DISP_E_EXCEPTION_; }
                 else if (ut == "DELETE") {
                     std::string del_key;
-                    if (!read_token(del_key) || !do_register || !one_key(del_key)) return DISP_E_EXCEPTION_;   /* (only when registering) */
-                    if (parent_key && !atl_shared_key(del_key)) {
-                        WCHAR *wk = tt_a2w(del_key.c_str(), -1, 65001);
-                        if (wk) { atl_reg_del_tree(parent_key, wk); free(wk); }
-                    }
+                    if (!read_token(del_key) || !one_key(del_key)) return DISP_E_EXCEPTION_;
+                    WCHAR *wk = parent_key ? tt_a2w(del_key.c_str(), -1, 65001) : nullptr;
+                    HANDLE there = nullptr;
+                    /* only when registering. (Recorded for a key that is there; one that is missing is skipped, question 246) */
+                    if (!do_register && wk && atl_reg_open(parent_key, wk, &there) == ERROR_SUCCESS) atl_reg_close(there);
+                    else if (do_register && wk && !atl_shared_key(del_key)) atl_reg_del_tree(parent_key, wk);
+                    free(wk);
+                    if (there) return DISP_E_EXCEPTION_;
                     continue;
                 }
 

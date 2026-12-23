@@ -11,6 +11,7 @@
 #include "util/k32_alloc.h"
 #include "util/com_alloc.h"
 #include "util/guest_probe.h"
+#include "util/call_refs.h"
 #include "util/stream_copy.h"
 #include <vector>
 
@@ -109,6 +110,7 @@ struct FileStream final : IStream_ {
         uint64_t in = 0, out = 0;
         std::vector<BYTE> buf(65536);
         HRESULT hr = S_OK;
+        tt::CallRefs refs; AddRef(); refs.hold(this);   /* the target can drop the last reference */
         while (in < n && dst) {
             ULONG want = (ULONG)(n - in < buf.size() ? n - in : buf.size()), got = 0, put_ = 0;
             if (FAILED(hr = Read(buf.data(), want, &got)) || !got) break;
