@@ -1082,9 +1082,17 @@ static void msi(void)
         for (int i = 0; i < 3; i++) CHECK(!hidden(names[i], chars[i], TRUE));
         swprintf(b, 400, L"\\Registry\\User\\%ls\\" BASE L"\\msi", sid); put_link(CU, BASE L"\\msi\\loop", b); put_link(CU, BASE L"\\msi\\loop2", b);
         swprintf(b, 400, L"\\Registry\\User\\%ls\\" BASE L"\\out", sid); put_link(CU, BASE L"\\msi\\link", b); LocalFree(sid);
+        /* a key is no link because it has a link's value (bug: its subkeys were lost and it became a link); a link's value may be written in any case */
+        static const WCHAR *const plain[] = { BASE L"\\msi\\full", BASE L"\\msi\\empty" }; const DWORD len = (DWORD)wcslen(b);
+        put_text(CU, BASE L"\\msi\\full\\in", L"v", L"kept");
+        for (int i = 0; i < 2; i++) { k = make(CU, plain[i]); CHECK(!RegSetValueExW(k, L"SymbolicLinkValue", 0, REG_LINK, (const BYTE *)b, len * 2)); RegCloseKey(k); }
+        CHECK(!RegCreateKeyExW(CU, BASE L"\\msi\\lower", 0, NULL, REG_OPTION_CREATE_LINK | REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &k, NULL)); CHECK(!RegSetValueExW(k, L"symboliclinkvalue", 0, REG_LINK, (const BYTE *)b, len * 2)); RegCloseKey(k);
+        CHECK(is_value(CU, BASE L"\\msi\\lower\\in", L"v", L"x", 2));
         CHECK(MsiInstallProductA(PKG, NULL) == ERROR_INSTALL_FAILURE);
         for (int i = 0; i < 3; i++) CHECK(!hidden(names[i], chars[i], FALSE));
         CHECK(is_value(CU, BASE L"\\msi\\k0\\in", L"v", L"plain", 6)); CHECK(is_value(CU, BASE L"\\msi\\link\\in", L"v", L"x", 2)); CHECK(is_value(CU, BASE L"\\msi\\loop2\\k0\\in", L"v", L"plain", 6));
+        CHECK(is_value(CU, BASE L"\\msi\\full\\in", L"v", L"kept", 5)); CHECK(is_value(CU, BASE L"\\msi\\lower\\in", L"v", L"x", 2)); CHECK(drop_link(CU, BASE L"\\msi\\lower"));
+        for (int i = 0; i < 2; i++) CHECK(is_value(CU, plain[i], L"SymbolicLinkValue", b, len));   /* (not where it leads) */
         CHECK(drop_link(CU, BASE L"\\msi\\loop")); CHECK(drop_link(CU, BASE L"\\msi\\loop2")); CHECK(drop_link(CU, BASE L"\\msi\\link")); tree(CU, BASE L"\\out", is); CHECK(!strcmp(is, "0v{ in=1v{}}"));
         RegDeleteTreeW(CU, BASE L"\\msi"); RegDeleteTreeW(CU, BASE L"\\out");
     }

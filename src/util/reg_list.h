@@ -28,6 +28,8 @@ LONG tt_reg_delete_listable(HANDLE key, const char16_t *sub, DWORD sam, bool *so
  * other whole: who removes one registration calls this, and once. It never empties the key of the handle: a name
  * without a component, or with a NUL (a counted name, cut), is ERROR_INVALID_PARAMETER */
 LONG tt_reg_delete_tree(HANDLE key, std::u16string_view sub, DWORD sam = 0);
+/* of an open key: 1 volatile, 2 a link; *user_flags, which may be null: its Wow64 flags */
+uint32_t tt_reg_key_flags(HANDLE key, uint32_t *user_flags);
 /* a hive's files could not be read: what is not found may be there */
 bool tt_reg_unread(void);
 /* the error means that the key is not there (any more): nothing is in it. Any other error: nobody knows what is in it */

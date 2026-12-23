@@ -63,7 +63,8 @@ static LONG read_tree(HKEY_ root, const ustr &key, DWORD view, RegTree &t, int d
     LONG e = api<open_t>("advapi32", "RegOpenKeyExW")(root, wc(key), depth ? 8 /* REG_OPTION_OPEN_LINK */ : 0, 0x20019 /* KEY_READ */ | view, &h);
     if (e) return e;
     e = tt_reg_list_values(h, t.values);
-    for (RegValue &v : t.values) { t.link |= depth && v.type == 6 /* REG_LINK */ && v.name == u"SymbolicLinkValue"; tt_reg_counted_name(&v.name); }
+    for (RegValue &v : t.values) tt_reg_counted_name(&v.name);
+    t.link = tt_reg_key_flags(h, nullptr) & 2;   /* (not by its value: any key may have one of that name and type) */
     if (!e && !t.link) e = tt_reg_list_keys(h, names);
     for (size_t i = 0; !e && i < names.size(); i++) {
         tt_reg_counted_name(&names[i]);
