@@ -822,7 +822,8 @@ static void run_starts(void)
  * take long, and after TerminateThread its wait object can be closed */
 static VOID CALLBACK tp_cb(TP_CALLBACK_INSTANCE *i, void *p, TP_WAIT *w, TP_WAIT_RESULT r) { (void)i; (void)p; (void)w; (void)r; }
 static HANDLE go_a, go_b;
-static DWORD WINAPI starts_waiter(void *p) { (void)p; WaitForSingleObject(go_a, INFINITE); region(21, 600); going = 1; waits_start(); return 0; }
+/* (126 waits: in the second round the waiter threads of the first have room for 63) */
+static DWORD WINAPI starts_waiter(void *p) { (void)p; WaitForSingleObject(go_a, INFINITE); region(21, 600); going = 1; waits_start(); waits_start(); return 0; }
 static DWORD WINAPI needs_waiter(void *p) { WaitForSingleObject(go_b, INFINITE); going = 2; SetThreadpoolWait(p, never, NULL); return 0; }
 static void run_waiter(void)
 {
@@ -835,9 +836,10 @@ static void run_waiter(void)
     for (int kill = 0; kill < 2; kill++) {
         TP_WAIT *tw = CreateThreadpoolWait(tp_cb, NULL, NULL);
         HANDLE a = CreateThread(NULL, 0, starts_waiter, NULL, 0, NULL), b = CreateThread(NULL, 0, needs_waiter, tw, 0, NULL);
+        enter("the start of a waiter thread");
         SetEvent(go_a);
         while (going != 1) Sleep(1);
-        Sleep(100);
+        while (region(24, 0)) Sleep(1);   /* (until it is inside that start: else the other thread makes it itself) */
         SetEvent(go_b);
         while (going != 2) Sleep(1);
         Sleep(50);

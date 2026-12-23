@@ -2072,6 +2072,7 @@ DWORD tt_process::suspend_thread(tt_thread *t, bool locked, DWORD *err)
  *       SuspendThread signal must already find it bound); 0.
  * op 21: the next CreateThread sleeps arg ms after listing the new thread, before starting it; 0.
  * op 22: the next CreateThread's host thread fails to start (as with EAGAIN) and it waits arg ms before cleaning up; 0.
+ * op 24: the delay of op 21 that no CreateThread has taken yet; 0: one sleeps in it, or did.
  * op 30: a broker thread call (suspend, then resume) on the main thread of process arg: 0 or the Win32 error.
  * op 50: sleeps arg ms with xmm6-15 overwritten (x64: in host code, saved by this function's prologue as any ms_abi
  *       export that calls SysV code does); 0x5A5A5A5A00000000 | arg, a 64-bit result (i386: in edx:eax). */
@@ -2275,6 +2276,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
     if (op == 17 && arg <= 1) { extern void tt_crt_flush_all_exit(int mode); tt_crt_flush_all_exit((int)arg); return 0; }
     if (op == 20) { __atomic_store_n(&bind_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
     if (op == 21) { __atomic_store_n(&create_delay_ms, (int)(arg > 5000 ? 5000 : arg), __ATOMIC_RELEASE); return 0; }
+    if (op == 24) return __atomic_load_n(&create_delay_ms, __ATOMIC_ACQUIRE);
     /* op 30: a broker thread call on the main thread of process arg (suspend, then resume): 0 or the Win32 error */
     if (op == 30) {
         DWORD out = 0, e = tt_hbroker_thread_op((pid_t)arg, TT_MT_SUSPEND, 0, NULL, &out);
