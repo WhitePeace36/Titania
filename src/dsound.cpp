@@ -1218,12 +1218,13 @@ HRESULT WINAPI Buffer::GetObjectInPath(const GUID &obj, DWORD index, const GUID 
     const GUID *pobj = tt_refiid_ptr(obj);
     const GUID *piid = tt_refiid_ptr(iid);
     if (!pobj || !piid) { *out = nullptr; return DSERR_INVALIDPARAM; }
+    const GUID want = *pobj;   /* the program's memory: read without the lock */
     FxRef found;
     {
         tt::ScopedLock l(dev->lock);
         DWORD k = 0;
         for (FxSlot &s : fx)
-            if ((*pobj == GUID_All_Objects || s.clsid == *pobj) && k++ == index) { found = s.box; break; }
+            if ((want == GUID_All_Objects || s.clsid == want) && k++ == index) { found = s.box; break; }
     }
     if (!found || !found->obj) return DSERR_OBJECTNOTFOUND;
     return found->obj->QueryInterface(*piid, out);

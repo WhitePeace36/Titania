@@ -12,6 +12,7 @@
  */
 #include "titania.h"
 #include "util/ascii.h"
+#include "util/guest_copy.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -322,9 +323,8 @@ static bool flush_buf(mmio *m, bool locked = false)
     m->info.dwFlags &= ~MMIO_DIRTY;
     if (locked && m->proc && n > 0) {
         /* Copy out before dropping m->mu so a concurrent mmioSetBuffer cannot free pchBuffer mid-write. */
-        if (!m->own_buf && !tt_mem_readable(m->info.pchBuffer, (size_t)n)) return false;
         std::vector<char> tmp((size_t)n);
-        memcpy(tmp.data(), m->info.pchBuffer, (size_t)n);
+        if (!tt_poke_copy(tmp.data(), m->info.pchBuffer, (size_t)n)) return false;   /* the program's buffer: it may be gone */
         return dev_write(m, off, tmp.data(), n, true) == n;
     }
     if (!m->own_buf && n > 0 && !tt_mem_readable(m->info.pchBuffer, (size_t)n)) return false;
@@ -346,8 +346,7 @@ static LONG fill_buf(mmio *m)
         if (!m->info.pchBuffer || m->info.cchBuffer <= 0) return 0;
         if (got > m->info.cchBuffer) got = m->info.cchBuffer;
         if (got > 0) {
-            if (!m->own_buf && !tt_mem_writable(m->info.pchBuffer, (size_t)got)) return 0;
-            memcpy(m->info.pchBuffer, tmp.data(), (size_t)got);
+            if (!tt_poke_copy(m->info.pchBuffer, tmp.data(), (size_t)got)) return 0;
         }
     } else {
         if (!m->own_buf && !tt_mem_writable(m->info.pchBuffer, (size_t)cch)) return 0;
@@ -696,8 +695,7 @@ static WINAPI LONG tt_mmioRead(HANDLE h, char *buf, LONG n)
             LONG avail = (LONG)(m->info.pchEndRead - m->info.pchNext);
             if (avail > 0) {
                 LONG k = avail < n - done ? avail : n - done;
-                if (!m->own_buf && !tt_mem_readable(m->info.pchNext, (size_t)k)) return -1;
-                memcpy(buf + done, m->info.pchNext, (size_t)k);
+                if (!tt_poke_copy(buf + done, m->info.pchNext, (size_t)k)) return -1;
                 m->info.pchNext += k; done += k;
                 continue;
             }
@@ -742,8 +740,7 @@ static WINAPI LONG tt_mmioWrite(HANDLE h, const char *buf, LONG n)
             m->info.pchNext = nb + pos; m->info.pchEndRead = nb + endr; m->info.pchEndWrite = nb + nsz;
         }
         if (n) {
-            if (!m->own_buf && !tt_mem_writable(m->info.pchNext, (size_t)n)) return -1;
-            memcpy(m->info.pchNext, buf, (size_t)n);
+            if (!tt_poke_copy(m->info.pchNext, buf, (size_t)n)) return -1;
         }
         m->info.pchNext += n;
         if (m->info.pchNext > m->info.pchEndRead) m->info.pchEndRead = m->info.pchNext;

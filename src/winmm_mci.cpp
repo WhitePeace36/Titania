@@ -23,6 +23,7 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/unwind_lock.h"
 #include "winmm_int.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -388,7 +389,9 @@ struct Device {
     }
 };
 
-pthread_mutex_t cmd_lock = PTHREAD_MUTEX_INITIALIZER;   /* every command (released while "play ... wait" waits); the player threads never take it */
+/* every command (released while "play ... wait" waits); the player threads never take it. Recursive, as the commands use the program's
+ * parameter blocks under it: a bad one raises an ordinary exception there (under a plain lock it ends the process), see send_command */
+pthread_mutex_t cmd_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 std::vector<Device *> devices;
 
 void cond_wait_us(pthread_cond_t *cv, pthread_mutex_t *m, int64_t us)
@@ -1075,12 +1078,13 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
         if ((flags & MCI_TO) && p) { to = to_ms(d, p->dwTo); if (to > len + 0.5) return MCIERR_OUTOFRANGE; }
         if (to < from) return MCIERR_OUTOFRANGE;
         if (from >= len && !(flags & MCI_FROM)) from = 0;   /* at the end: a new play starts over (Windows) */
+        HWND notify = (flags & MCI_NOTIFY) && p ? (HWND)p->dwCallback : nullptr;   /* read without d->lock */
         stop_player(d);
         {
             tt::ScopedLock l(d->lock);
             d->pos_ms = d->from_ms = from; d->to_ms = to;
             d->repeat = flags & MCI_DGV_PLAY_REPEAT && d->devtype == MCI_DEVTYPE_DIGITAL_VIDEO;
-            if ((flags & MCI_NOTIFY) && p) { d->notify_hwnd = (HWND)p->dwCallback; d->notify_pending = true; }
+            if ((flags & MCI_NOTIFY) && p) { d->notify_hwnd = notify; d->notify_pending = true; }
         }
         if (MCIERROR r2 = start_player(d)) {
             tt::ScopedLock l(d->lock);
@@ -1538,7 +1542,7 @@ MCIERROR command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, Ctx &cx)
 /* mciSendCommand: MCI_OPEN's strings come from the parameter block */
 MCIERROR send_command(UINT id, UINT msg, DWORD flags, DWORD_PTR param, bool wide)
 {
-    tt::ScopedLock l(cmd_lock);
+    tt::UnwindLock l(cmd_lock);   /* released when the program's handler unwinds from a bad parameter block */
     Ctx cx{ wide };
     cx.lk = &cmd_lock;
     if (msg == MCI_OPEN) {

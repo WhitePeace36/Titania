@@ -34,6 +34,7 @@
 #include "util/endian.h"
 #include "com.h"
 #include "util/com_alloc.h"
+#include "util/guest_copy.h"
 #include "mmcss.h"
 #include "winmm_int.h"
 #include "midi_synth.h"
@@ -910,12 +911,22 @@ bool resolve(HANDLE h, UINT *dev)
     return false;
 }
 
+/* returns a header to the program, which may have freed it meanwhile */
+void hdr_done(MIDIHDR_ *hdr)
+{
+    uint32_t f;
+    if (tt_peek_u32(&hdr->dwFlags, &f)) tt_poke<true>(&hdr->dwFlags, (DWORD)((f & ~MHDR_INQUEUE) | MHDR_DONE));
+}
+
 /* ================================================================ streams */
+/* The program may free a queued header or its events: the player holds the lock, so it uses these copies and touches the rest
+ * with fault-safe copies only. A header whose events are gone counts as played. */
+struct StreamBuf { MIDIHDR_ *hdr; const char *data; DWORD len; };
 struct Stream {
     MidiOut *out = nullptr;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv;
-    std::deque<MIDIHDR_ *> q;
+    std::deque<StreamBuf> q;
     DWORD off = 0;                 /* next event in q.front() */
     bool playing = false, quit = false, idle = true, self_close = false;
     DWORD tempo = 500000, timediv = 24;
@@ -976,17 +987,18 @@ DWORD WINAPI player(void *arg)
             pthread_cond_wait(&s->cv, &s->lock);
             continue;
         }
-        MIDIHDR_ *h = s->q.front();
-        if (h->dwBytesRecorded < s->off || h->dwBytesRecorded - s->off < 12) {   /* the header is played */
+        const StreamBuf sb = s->q.front();
+        MIDIHDR_ *h = sb.hdr;
+        BYTE e[12];
+        if (sb.len < s->off || sb.len - s->off < 12 || !tt_peek_copy(e, sb.data + s->off, 12)) {   /* the header is played */
             s->q.pop_front();
             s->off = 0;
-            h->dwFlags = (h->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+            hdr_done(h);
             pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_DONE, (DWORD_PTR)h);
             pthread_mutex_lock(&s->lock);
             continue;
         }
-        const BYTE *e = (const BYTE *)h->lpData + s->off;
         DWORD delta = rd32(e), ev = rd32(e + 8);
         uint64_t now = tt_monotonic_100ns();
         double el = s->ticks(now);
@@ -1000,8 +1012,8 @@ DWORD WINAPI player(void *arg)
         s->last_tick = due;
         uint64_t when = s->wall_of(due);   /* the event's own time, not the wake-up's: no player jitter */
         DWORD size = 12 + (ev & MEVT_F_LONG ? ((ev & 0xFFFFFF) + 3) & ~3u : 0), at = s->off;
-        bool whole = size <= h->dwBytesRecorded - s->off;
-        s->off = whole ? s->off + size : h->dwBytesRecorded;
+        bool whole = size <= sb.len - s->off;
+        s->off = whole ? s->off + size : sb.len;
         BYTE type = (BYTE)(ev >> 24) & ~0x40;
         if (type == MEVT_SHORTMSG) {
             if (s->out->kind == PORT_SYNTH) {
@@ -1022,20 +1034,22 @@ DWORD WINAPI player(void *arg)
             /* a tempo of 0 is ignored (bug: it made the clock inf/NaN for the rest of the stream) */
             if (ev & 0xFFFFFF) { s->rebase(when > now ? now : when); s->tempo = ev & 0xFFFFFF; }
         } else if (type == MEVT_LONGMSG && whole) {
-            if (s->out->kind == PORT_SYNTH) {
+            std::vector<uint8_t> tmp(ev & 0xFFFFFF);
+            if (!tt_poke_copy(tmp.data(), sb.data + at + 12, tmp.size())) {
+                s->off = sb.len;
+            } else if (s->out->kind == PORT_SYNTH) {
                 tt::ScopedLock gl(g.lock);
-                send_long(s->out, e + 12, ev & 0xFFFFFF, when);
+                send_long(s->out, tmp.data(), (DWORD)tmp.size(), when);
             } else if (s->out->kind == PORT_VIRTUAL) {
-                std::vector<uint8_t> tmp(e + 12, e + 12 + (ev & 0xFFFFFF));
                 pthread_mutex_unlock(&s->lock);
                 deliver_virtual_long(tmp.data(), (DWORD)tmp.size());
                 pthread_mutex_lock(&s->lock);
             } else {
-                alsa_send_bytes(s->out, e + 12, ev & 0xFFFFFF);
+                alsa_send_bytes(s->out, tmp.data(), tmp.size());
             }
         }
         if (ev & MEVT_F_CALLBACK) {
-            h->dwOffset = at;
+            tt_poke(&h->dwOffset, at);
             pthread_mutex_unlock(&s->lock);
             callback(s->out, MOM_POSITIONCB, (DWORD_PTR)h);
             pthread_mutex_lock(&s->lock);
@@ -1069,7 +1083,7 @@ void stream_stop(Stream *s, std::vector<MIDIHDR_ *> *done_out = nullptr)
     std::vector<MIDIHDR_ *> &done = done_out ? *done_out : local_done;
     {
         tt::ScopedLock l(s->lock);
-        for (auto *h : s->q) { h->dwFlags = (h->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE; done.push_back(h); }
+        for (auto &b : s->q) { hdr_done(b.hdr); done.push_back(b.hdr); }
         s->q.clear();
         s->off = 0;
         s->playing = false;
@@ -1363,17 +1377,13 @@ void deliver_in_short_unlocked(MidiIn *m, DWORD msg, int depth = 0)
 
 void deliver_in_long_cb(const CbInfo &cb, MIDIHDR_ *hdr, DWORD ts, const uint8_t *data, DWORD len)
 {
-    if (hdr && tt_mem_writable(hdr, HDR_MIN)) {
-        DWORD cap = hdr->dwBufferLength;
-        char *dst = hdr->lpData;
-        DWORD n = len < cap ? len : cap;
-        if (n && dst && tt_mem_writable(dst, n)) {
-            memcpy(dst, data, n);
-            hdr->dwBytesRecorded = n;
-        } else {
-            hdr->dwBytesRecorded = 0;
-        }
-        hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+    /* one of our threads, and the program may free the header or its buffer at any time */
+    MIDIHDR_ s;
+    if (hdr && tt_mem_writable(hdr, HDR_MIN) && tt_peek_copy(&s, hdr, HDR_MIN)) {
+        DWORD n = len < s.dwBufferLength ? len : s.dwBufferLength;
+        if (!tt_poke_copy(s.lpData, data, n)) n = 0;
+        tt_poke(&hdr->dwBytesRecorded, n);
+        hdr_done(hdr);
         fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
     }
 }
@@ -1939,7 +1949,7 @@ static WINAPI MMRESULT tt_midiInReset(HANDLE h)
     }
     for (MIDIHDR_ *hdr : drained) {
         if (hdr && tt_mem_writable(hdr, HDR_MIN)) {
-            hdr->dwFlags = (hdr->dwFlags & ~MHDR_INQUEUE) | MHDR_DONE;
+            hdr_done(hdr);
             fire_cb(cb, MIM_LONGDATA, (DWORD_PTR)hdr, (DWORD_PTR)ts);
         }
     }
@@ -2039,16 +2049,19 @@ static WINAPI MMRESULT tt_midiStreamOut(HANDLE h, MIDIHDR_ *hdr, UINT size)
     MidiOutUse u(h);
     MidiOut *o = u.get();
     if (!o || !o->strm) return MMSYSERR_INVALHANDLE;
-    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !hdr->lpData) return MMSYSERR_INVALPARAM;
-    if (hdr->dwBytesRecorded > hdr->dwBufferLength || hdr->dwBytesRecorded % 4) return MMSYSERR_INVALPARAM;
-    if (hdr->dwBufferLength && !tt_mem_readable(hdr->lpData, hdr->dwBufferLength)) return MMSYSERR_INVALPARAM;
-    if (!(hdr->dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
+    MIDIHDR_ c;
+    if (!hdr || size < HDR_MIN || !tt_mem_writable(hdr, HDR_MIN) || !tt_peek_copy(&c, hdr, HDR_MIN) || !c.lpData) return MMSYSERR_INVALPARAM;
+    if (c.dwBytesRecorded > c.dwBufferLength || c.dwBytesRecorded % 4) return MMSYSERR_INVALPARAM;
+    if (c.dwBufferLength && !tt_mem_readable(c.lpData, c.dwBufferLength)) return MMSYSERR_INVALPARAM;
+    if (!(c.dwFlags & MHDR_PREPARED)) return MIDIERR_UNPREPARED;
     Stream *s = o->strm;
     {
         tt::ScopedLock l(s->lock);
-        if (hdr->dwFlags & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
-        hdr->dwFlags = (hdr->dwFlags & ~MHDR_DONE) | MHDR_INQUEUE | MHDR_ISSTRM;
-        s->q.push_back(hdr);
+        uint32_t f;
+        if (!tt_peek_u32(&hdr->dwFlags, &f)) return MMSYSERR_INVALPARAM;
+        if (f & MHDR_INQUEUE) return MIDIERR_STILLPLAYING;
+        if (!tt_poke(&hdr->dwFlags, (DWORD)((f & ~MHDR_DONE) | MHDR_INQUEUE | MHDR_ISSTRM))) return MMSYSERR_INVALPARAM;
+        s->q.push_back({ hdr, c.lpData, c.dwBytesRecorded });
     }
     pthread_cond_broadcast(&s->cv);
     return MMSYSERR_NOERROR;

@@ -1,6 +1,7 @@
 /* dsound_fx.cpp: the standard effects and the effect DMOs (split from dsound.cpp) */
 #include "dsound_internal.h"
 #include "util/com_alloc.h"
+#include "util/unwind_lock.h"
 #include <atomic>
 #include <new>
 
@@ -495,7 +496,7 @@ struct DmoState {
     DWORD nparams = 0;
     void (*get)(tt::IUnknown *owner, uint32_t *words) = nullptr;            /* the DSFX structure */
     HRESULT (*set)(tt::IUnknown *owner, const uint32_t *words) = nullptr;   /* SetAllParameters */
-    pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_t m = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: the effect runs on the program's buffers under it, see UnwindLock */
     WAVEFORMATEX in = {}, out = {};
     bool in_set = false, out_set = false;
     bool attached = false;   /* on a buffer: the types are the buffer's format and stay */
@@ -875,7 +876,7 @@ public:
         DWORD new_dlen = dlen;
         IMediaBuffer *rel_held = nullptr;
         {
-            tt::ScopedLock l(st->m);
+            tt::UnwindLock l(st->m);
             if (hr == S_OK) {
                 if (!st->in_set || !st->out_set) hr = DMO_E_TYPE_NOT_SET;
                 else if (st->held != in_buf || st->held_gen != gen) hr = S_FALSE;
@@ -923,7 +924,7 @@ public:
     {
         if (flags & ~DMO_INPLACE_ZERO) return E_INVALIDARG;
         if (size && (!data || !tt_mem_writable(data, size))) return E_POINTER;
-        tt::ScopedLock l(st->m);
+        tt::UnwindLock l(st->m);
         if (!st->in_set || !st->out_set) return DMO_E_TYPE_NOT_SET;
         st->run(data, size, flags & DMO_INPLACE_ZERO);   /* bug: the zero flag was ignored */
         return S_OK;

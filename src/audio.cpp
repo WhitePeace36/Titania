@@ -865,6 +865,10 @@ public:
         v.channels = 2; v.v[0] = v.v[1] = tt_audio_be::VOL_NORM;
         be_device_update(0, "mock_sink", "Titania Mock Quantum Sink", 1, 48000, 2, 0x3, &v, 0);
         be_defaults("mock_sink", nullptr);
+        if (getenv("TITANIA_TEST_AUDIO_MOCK_MIC")) {
+            be_device_update(1, "mock_source", "Titania Mock Microphone", 2, 48000, 2, 0x3, &v, 0);
+            be_defaults(nullptr, "mock_source");
+        }
         return true;
     }
     tt_audio_be::Stream *open(const std::string &, int flow, bool, bool loopback, const tt_audio_be::StreamFormat &f,
@@ -1389,8 +1393,9 @@ public:
         const ACP *p = (const ACP *)props;
         if (p->cbSize != 12 && p->cbSize != sizeof(ACP)) return E_INVALIDARG;
         if (p->bIsOffload) return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
+        int options = p->cbSize == sizeof(ACP) ? p->Options : 0;
         tt::ScopedLock l(lock_);
-        options_ = p->cbSize == sizeof(ACP) ? p->Options : 0;   /* read by Initialize */
+        options_ = options;   /* read by Initialize */
         return S_OK;
     }
     HRESULT WINAPI GetBufferSizeLimits(const WAVEFORMATEX *, BOOL, REFERENCE_TIME *min, REFERENCE_TIME *max) override
@@ -1466,15 +1471,19 @@ public:
     {
         if (!data) return E_POINTER;
         *data = nullptr;
-        tt::ScopedLock l(lock_);
-        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
-        if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
-        if (n > bufsize_ - held_) return AUDCLNT_E_BUFFER_TOO_LARGE;
-        if (!n) return S_OK;
-        if (wpos_ + n <= bufsize_) getbuf_ptr_ = ring_ + (size_t)wpos_ * fmt_.block;
-        else { staging_.resize((size_t)n * fmt_.block); getbuf_ptr_ = staging_.data(); }   /* wraps: hand out a contiguous copy */
-        getbuf_pending_ = true; getbuf_frames_ = n;
-        *data = getbuf_ptr_;
+        BYTE *p;
+        {
+            tt::ScopedLock l(lock_);
+            if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
+            if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
+            if (n > bufsize_ - held_) return AUDCLNT_E_BUFFER_TOO_LARGE;
+            if (!n) return S_OK;
+            if (wpos_ + n <= bufsize_) p = ring_ + (size_t)wpos_ * fmt_.block;
+            else { staging_.resize((size_t)n * fmt_.block); p = staging_.data(); }   /* wraps: hand out a contiguous copy */
+            getbuf_ptr_ = p;
+            getbuf_pending_ = true; getbuf_frames_ = n;
+        }
+        *data = p;   /* the program's memory: never under lock_ (a bad pointer must raise an ordinary exception) */
         return S_OK;
     }
     HRESULT release_buffer(UINT32 n, DWORD flags)
@@ -1502,10 +1511,21 @@ public:
     {
         if (data) *data = nullptr;
         if (!data || !frames || !flags) return E_POINTER;
+        struct { BYTE *data; UINT32 frames; DWORD flags; UINT64 dev, qpc; } o = {};   /* the outputs are written without the lock */
+        HRESULT hr = cap_packet(o);
+        if (hr == AUDCLNT_E_OUT_OF_ORDER) return hr;   /* outputs other than data stay untouched, like Windows */
+        *frames = o.frames;
+        if (hr != S_OK) return hr;
+        *data = o.data; *flags = o.flags;
+        if (devpos) *devpos = o.dev;
+        if (qpcpos) *qpcpos = o.qpc;
+        return S_OK;
+    }
+    template <class O> HRESULT cap_packet(O &o)
+    {
         tt::ScopedLock l(lock_);
-        if (gone()) { *frames = 0; return AUDCLNT_E_DEVICE_INVALIDATED; }
-        if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;   /* outputs other than data stay untouched, like Windows */
-        *frames = 0;
+        if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
+        if (getbuf_pending_) return AUDCLNT_E_OUT_OF_ORDER;
         if (held_ < period_frames_) return AUDCLNT_S_BUFFER_EMPTY;
         UINT32 n = period_frames_, rpos = (wpos_ + bufsize_ - held_) % bufsize_;
         if (rpos + n <= bufsize_) getbuf_ptr_ = ring_ + (size_t)rpos * fmt_.block;
@@ -1523,9 +1543,7 @@ public:
             pkt_qpc_ = tt_qpc_fast_100ns() - (UINT64)held_ * 10000000 / fmt_.rate;   /* when its first frame was recorded, a QPC value */
         }
         getbuf_pending_ = true; getbuf_frames_ = n;
-        *data = getbuf_ptr_; *frames = n; *flags = pkt_flags_;
-        if (devpos) *devpos = read_pos_;
-        if (qpcpos) *qpcpos = pkt_qpc_;
+        o = { getbuf_ptr_, n, pkt_flags_, read_pos_, pkt_qpc_ };
         return S_OK;
     }
     HRESULT cap_release_buffer(UINT32 n)
@@ -1545,15 +1563,28 @@ public:
     HRESULT cap_next_packet(UINT32 *n)
     {
         if (!n) return E_POINTER;
-        tt::ScopedLock l(lock_);
-        if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
-        if (gone()) { *n = 0; return AUDCLNT_E_DEVICE_INVALIDATED; }
-        *n = held_ >= period_frames_ ? period_frames_ : 0;
-        return S_OK;
+        bool lost;
+        UINT32 frames;
+        {
+            tt::ScopedLock l(lock_);
+            if (!initialized_) return AUDCLNT_E_NOT_INITIALIZED;
+            lost = gone();
+            frames = !lost && held_ >= period_frames_ ? period_frames_ : 0;
+        }
+        *n = frames;
+        return lost ? AUDCLNT_E_DEVICE_INVALIDATED : S_OK;
     }
 
     UINT64 frequency() const { return shared_ ? (UINT64)fmt_.rate * fmt_.block : fmt_.rate; }
     HRESULT position(UINT64 *pos, UINT64 *qpc, bool frames)
+    {
+        UINT64 now, p;
+        if (HRESULT hr = position(&p, &now)) return hr;
+        if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
+        if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
+        return S_OK;
+    }
+    HRESULT position(UINT64 *frames, UINT64 *qpc)   /* outputs: ours, not the program's */
     {
         tt::ScopedLock l(lock_);
         if (gone()) return AUDCLNT_E_DEVICE_INVALIDATED;
@@ -1576,8 +1607,8 @@ public:
         }
         if (p < last_pos_) p = last_pos_;
         last_pos_ = p;
-        if (pos) *pos = shared_ && !frames ? p * fmt_.block : p;
-        if (qpc) *qpc = now;   /* QueryPerformanceCounter runs at 10 MHz */
+        *frames = p;
+        *qpc = now;
         return S_OK;
     }
     unsigned channels() const { return fmt_.channels; }
@@ -1602,6 +1633,10 @@ private:
         if (flags & ~AUDCLNT_FLAGS_KNOWN) return fail(E_INVALIDARG, "unknown flags");
         if (mode != AUDCLNT_SHAREMODE_SHARED && (flags & 0x80000000u /* AUTOCONVERTPCM */)) return fail(E_INVALIDARG, "exclusive autoconvert");
         if (HRESULT hr = validate_format(wf)) return fail(hr, "validate_format");   /* bug: malformed formats were accepted */
+        WAVEFORMATEXTENSIBLE wx = {};   /* the program's memory is read before lock_ */
+        memcpy(&wx, wf, wf->wFormatTag == 0xFFFE ? sizeof wx : 16 /* PCMWAVEFORMAT */);
+        wf = &wx.Format;
+        const GUID sess = session ? *session : GUID_NULL_;
         if (be.impl) be.impl->ensure_connected();
         tt::ScopedLock l(lock_);
         if (initialized_) return fail(AUDCLNT_E_ALREADY_INITIALIZED, "already initialized");
@@ -1669,7 +1704,7 @@ private:
                 if (!stream_) return fail(AUDCLNT_E_DEVICE_INVALIDATED, "open_stream");
             }
         }
-        session_ = session_get(d, session && !(*session == GUID_NULL_) ? session : nullptr);
+        session_ = session_get(d, sess == GUID_NULL_ ? nullptr : &sess);
         {
             tt::ScopedLock sl(sess_lock);
             session_->clients.push_back(this);
@@ -2767,7 +2802,10 @@ public:
     {
         if (!peaks) return E_POINTER;
         if (n != channels()) return E_INVALIDARG;
-        return collect(peaks, n);
+        float pk[32];
+        HRESULT hr = collect(pk, n);
+        memcpy(peaks, pk, n * sizeof *pk);
+        return hr;
     }
     HRESULT WINAPI QueryHardwareSupport(DWORD *mask) override
     {
@@ -3686,17 +3724,23 @@ public:
         if (bytes && tt_mem_writable(bytes, sizeof(*bytes))) *bytes = 0;
         if (!buffer || !bytes || !tt_mem_writable(buffer, sizeof(*buffer)) || !tt_mem_writable(bytes, sizeof(*bytes)))
             return E_POINTER;
-        tt::ScopedLock l(st_->lock);
-        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
-        if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
-        if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
-        if (buf_.size() < st_->cur_frames) buf_.resize(st_->cur_frames, 0.0f);
-        if (!updated_) {
-            memset(buf_.data(), 0, (size_t)st_->cur_frames * sizeof(float));
-            updated_ = true;
+        BYTE *p;
+        UINT32 n;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+            if (!st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+            if (!active_) return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
+            if (buf_.size() < st_->cur_frames) buf_.resize(st_->cur_frames, 0.0f);
+            if (!updated_) {
+                memset(buf_.data(), 0, (size_t)st_->cur_frames * sizeof(float));
+                updated_ = true;
+            }
+            p = (BYTE *)buf_.data();
+            n = st_->cur_frames * (UINT32)sizeof(float);
         }
-        *buffer = (BYTE *)buf_.data();
-        *bytes = st_->cur_frames * (UINT32)sizeof(float);
+        *buffer = p;
+        *bytes = n;
         return S_OK;
     }
     HRESULT WINAPI SetEndOfStream(UINT32 frames) override
@@ -3719,16 +3763,22 @@ public:
     HRESULT WINAPI IsActive(BOOL *active) override
     {
         if (!active || !tt_mem_writable(active, sizeof(*active))) return E_POINTER;
-        tt::ScopedLock l(st_->lock);
-        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
-        *active = active_ ? TRUE : FALSE;
+        BOOL v;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+            v = active_ ? TRUE : FALSE;
+        }
+        *active = v;
         return S_OK;
     }
     HRESULT WINAPI GetAudioObjectType(UINT32 *type) override
     {
         if (!type || !tt_mem_writable(type, sizeof(*type))) return E_POINTER;
-        tt::ScopedLock l(st_->lock);
-        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+        }
         *type = type_;
         return S_OK;
     }
@@ -3880,8 +3930,12 @@ public:
     HRESULT WINAPI GetAvailableDynamicObjectCount(UINT32 *count) override
     {
         if (!count || !tt_mem_writable(count, sizeof(*count))) return E_POINTER;
-        tt::ScopedLock l(st_->lock);
-        *count = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
+        UINT32 n;
+        {
+            tt::ScopedLock l(st_->lock);
+            n = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
+        }
+        *count = n;
         return S_OK;
     }
     HRESULT WINAPI GetService(const GUID &riid, void **service) override
@@ -3922,13 +3976,17 @@ public:
         UINT32 pad = 0;
         HRESULT phr = ac_->GetCurrentPadding(&pad);
         if (phr == AUDCLNT_E_DEVICE_INVALIDATED) return AUDCLNT_E_DEVICE_INVALIDATED;
-        tt::ScopedLock l(st_->lock);
-        if (st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
-        st_->in_update = true;
-        st_->cur_frames = st_->max_frames;
-        for (SpatialAudioObject *o : st_->objects) o->updated_ = false;
-        *count = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
-        *frames = st_->cur_frames;
+        UINT32 n, f;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->in_update) return SPTLAUDCLNT_E_OUT_OF_ORDER;
+            st_->in_update = true;
+            f = st_->cur_frames = st_->max_frames;
+            for (SpatialAudioObject *o : st_->objects) o->updated_ = false;
+            n = st_->max_dyn >= st_->active_dyn ? st_->max_dyn - st_->active_dyn : 0;
+        }
+        *count = n;
+        *frames = f;
         return S_OK;
     }
     HRESULT WINAPI EndUpdatingAudioObjects() override
@@ -4002,21 +4060,24 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        tt::ScopedLock l(st_->lock);
-        if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
-        if (type == AudioObjectType_Dynamic) {
-            if (st_->active_dyn >= st_->max_dyn) return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
-        } else {
-            if (!type || (type & (type - 1u)) != 0 || !(type & st_->static_mask))
-                return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
-            if (st_->active_static_mask & type)
-                return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
+        SpatialAudioObject *obj;
+        {
+            tt::ScopedLock l(st_->lock);
+            if (st_->destroyed) return SPTLAUDCLNT_E_DESTROYED;
+            if (type == AudioObjectType_Dynamic) {
+                if (st_->active_dyn >= st_->max_dyn) return SPTLAUDCLNT_E_NO_MORE_OBJECTS;
+            } else {
+                if (!type || (type & (type - 1u)) != 0 || !(type & st_->static_mask))
+                    return SPTLAUDCLNT_E_STATIC_OBJECT_NOT_AVAILABLE;
+                if (st_->active_static_mask & type)
+                    return SPTLAUDCLNT_E_OBJECT_ALREADY_ACTIVE;
+            }
+            obj = new (std::nothrow) SpatialAudioObject(st_, type);
+            if (!obj) return E_OUTOFMEMORY;
+            if (type == AudioObjectType_Dynamic) st_->active_dyn++;
+            else st_->active_static_mask |= type;
+            st_->objects.push_back(obj);
         }
-        auto *obj = new (std::nothrow) SpatialAudioObject(st_, type);
-        if (!obj) return E_OUTOFMEMORY;
-        if (type == AudioObjectType_Dynamic) st_->active_dyn++;
-        else st_->active_static_mask |= type;
-        st_->objects.push_back(obj);
         *out = obj;
         return S_OK;
     }

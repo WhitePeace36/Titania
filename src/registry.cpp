@@ -3539,54 +3539,24 @@ bool mem_out(void *p, size_t n)
 template <class T> bool out_ok(T *p) { return !p || mem_out(p, sizeof(T)); }          /* an optional output */
 /* Program memory touched with the registry lock held: another thread may unmap or protect it after the check, and a fault the program's
  * handler unwinds from would leave the lock (and in a write the hive's flock) held for ever. So these report it: false. */
-bool put_u32(void *p, uint32_t v)   /* p: optional */
-{
-    if (!p) return true;
-    __asm__ goto("1: movl %1, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(p), "r"(v) : "memory" : fault);
-    return true;
-fault:
-    return false;
-}
+bool put_u32(void *p, uint32_t v) { return !p || tt_poke((uint32_t *)p, v); }   /* p: optional */
 inline bool peek_word(const void *a, size_t *out)
 {
-    size_t v;
-    __asm__ goto("1: mov (%1), %0\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : "=r"(v) : "r"(a) : "memory" : fault);
-    *out = v;
+    void *v;
+    if (!tt_peek_ptr(a, &v)) return false;
+    *out = (size_t)v;
     return true;
-fault:
-    return false;
-}
-inline bool put_word(void *a, size_t v)
-{
-    __asm__ goto("1: mov %1, (%0)\n"
-                 ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                 : : "r"(a), "r"(v) : "memory" : fault);
-    return true;
-fault:
-    return false;
 }
 bool copy_user(void *dst, const void *src, size_t n)
 {
-    int ok;
     /* most names and values: a short rep movsb is slow */
     if (n == 4 && dst) { uint32_t dw; return tt_peek_u32(src, &dw) && put_u32(dst, dw); }
     if (size_t v; n >= sizeof v && n <= 64) {
-        auto word = [&](size_t at) { return peek_word((const char *)src + at, &v) && put_word((char *)dst + at, v); };
+        auto word = [&](size_t at) { return peek_word((const char *)src + at, &v) && tt_poke((size_t *)((char *)dst + at), v); };
         for (size_t at = 0; at + sizeof v <= n; at += sizeof v) if (!word(at)) return false;
         return n % sizeof v == 0 || word(n - sizeof v);
     }
-    __asm__ volatile("1: rep movsb\n\t"
-                     "movl $1, %0\n\t"
-                     "jmp 3f\n"
-                     "2: xorl %0, %0\n"
-                     "3:\n"
-                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
-                     : "=&r"(ok), "+S"(src), "+D"(dst), "+c"(n) : : "memory", "cc");
-    return ok;
+    return tt_poke_copy(dst, src, n);
 }
 bool str_ok(const char *s)
 {

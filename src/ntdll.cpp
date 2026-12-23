@@ -8715,34 +8715,7 @@ struct md5_resume_state {
  * with exact progress (n - rem) and faulting address intact. */
 static inline bool md5_copy_user(void *dst, const void *src, size_t n, bool write_user, size_t *done_out, md5_fault *flt)
 {
-    if (!n) { if (done_out) *done_out = 0; return true; }
-    const uint8_t *s = (const uint8_t *)src;
-    uint8_t *d = (uint8_t *)dst;
-    if (!write_user) {
-        /* Probe local stack buffer endpoints outside tt_peek_table so any t->stack_guard page
-         * expands via tt_stack_zone_host instead of being misreported as a user read fault. */
-        *(volatile uint8_t *)d = 0;
-        *(volatile uint8_t *)(d + n - 1) = 0;
-    }
-    size_t rem = n;
-    int ok;
-    __asm__ volatile(
-        "cld\n\t"
-        "1: rep movsb\n\t"
-        "movl $1, %0\n\t"
-        "jmp 3f\n\t"
-        "2: xorl %0, %0\n\t"
-        "3:\n\t"
-        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
-        : "=&r"(ok), "+S"(s), "+D"(d), "+c"(rem)
-        :
-        : "memory", "cc");
-    if (__builtin_expect(ok, 1)) {
-        if (done_out) *done_out = n;
-        return true;
-    }
-    size_t done = n - rem;
-    if (done_out) *done_out = done;
+    if (write_user ? tt_poke_copy(dst, src, n, done_out) : tt_peek_copy(dst, src, n, done_out)) return true;
     if (tt_peek_fault_vm < 0) {
         /* x64 #GP (non-canonical address): Windows reports { 0, ~(ULONG_PTR)0 }. */
         flt->code = 0xC0000005u /* STATUS_ACCESS_VIOLATION */;

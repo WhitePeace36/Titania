@@ -290,14 +290,16 @@ public:
     HRESULT WINAPI SetSourcePosition(const HrtfPosition *p) override
     {
         if (!p) return E_POINTER;
-        if (!finite_(p->x) || !finite_(p->y) || !finite_(p->z)) return E_INVALIDARG;
-        return d_->update([&](auto &v) { v.pos[0] = p->x; v.pos[1] = p->y; v.pos[2] = p->z; });
+        const HrtfPosition s = *p;   /* update runs under the lock */
+        if (!finite_(s.x) || !finite_(s.y) || !finite_(s.z)) return E_INVALIDARG;
+        return d_->update([&](auto &v) { v.pos[0] = s.x; v.pos[1] = s.y; v.pos[2] = s.z; });
     }
     HRESULT WINAPI SetSourceOrientation(const HrtfOrientation *o) override
     {
         if (!o) return E_POINTER;
-        for (float f : o->element) if (!finite_(f)) return E_INVALIDARG;
-        return d_->update([&](auto &v) { memcpy(v.rot, o->element, sizeof v.rot); });
+        const HrtfOrientation s = *o;   /* update runs under the lock */
+        for (float f : s.element) if (!finite_(f)) return E_INVALIDARG;
+        return d_->update([&](auto &v) { memcpy(v.rot, s.element, sizeof v.rot); });
     }
     HRESULT WINAPI SetSourceGain(float gain) override
     {

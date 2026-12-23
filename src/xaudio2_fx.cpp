@@ -94,6 +94,8 @@ public:
     void WINAPI GetParameters(void *p, UINT32 n) override { d_->get_params(p, n); }
 };
 
+constexpr UINT32 FX_CHUNK = 1024;   /* samples an effect processes per lock hold: a 10 ms stereo period at 48 kHz fits */
+
 class VolumeMeter final : public XapoBase<VolumeMeter> {
     float peak_[XAUDIO2_MAX_AUDIO_CHANNELS] = {}, rms_[XAUDIO2_MAX_AUDIO_CHANNELS] = {};
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -120,24 +122,31 @@ public:
         if (out) { out->ValidFrameCount = in->ValidFrameCount; out->BufferFlags = in->BufferFlags; }
         if (!enabled || !in->pBuffer) return;
         const float *s = (const float *)in->pBuffer;
-        UINT32 n = in->ValidFrameCount;
-        tt::ScopedLock l(lock_);
-        for (UINT32 c = 0; c < in_ch_ && c < XAUDIO2_MAX_AUDIO_CHANNELS; c++) {
+        UINT32 n = in->ValidFrameCount, ch = in_ch_;
+        float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];   /* a program may call this itself: its samples are read without the lock */
+        for (UINT32 c = 0; c < ch; c++) {
             float pk = 0; double e = 0;
-            for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[(size_t)i * in_ch_ + c]); if (x > pk) pk = x; e += (double)x * x; }
-            peak_[c] = pk; rms_[c] = n ? (float)sqrt(e / n) : 0.0f;
+            for (UINT32 i = 0; i < n; i++) { float x = fabsf(s[(size_t)i * ch + c]); if (x > pk) pk = x; e += (double)x * x; }
+            peak[c] = pk; rms[c] = n ? (float)sqrt(e / n) : 0.0f;
         }
+        tt::ScopedLock l(lock_);
+        memcpy(peak_, peak, ch * sizeof(float));
+        memcpy(rms_, rms, ch * sizeof(float));
     }
     void set_params(const void *, UINT32) {}
     void get_params(void *p, UINT32 n)
     {
         if (!p || n < (TT_64 ? 20u : 12u)) return;   /* the SDK packs XAUDIO2FX_VOLUMEMETER_LEVELS: 20 bytes on x86-64, 12 on x86 */
         auto *lv = (XAUDIO2FX_VOLUMEMETER_LEVELS *)p;
-        tt::ScopedLock l(lock_);
+        float peak[XAUDIO2_MAX_AUDIO_CHANNELS], rms[XAUDIO2_MAX_AUDIO_CHANNELS];   /* the program's memory is touched without the lock */
+        {
+            tt::ScopedLock l(lock_);
+            memcpy(peak, peak_, sizeof peak);
+            memcpy(rms, rms_, sizeof rms);
+        }
         UINT32 ch = lv->ChannelCount < in_ch_ ? lv->ChannelCount : in_ch_;
-        if (ch > XAUDIO2_MAX_AUDIO_CHANNELS) ch = XAUDIO2_MAX_AUDIO_CHANNELS;
-        if (lv->pPeakLevels) memcpy(lv->pPeakLevels, peak_, ch * sizeof(float));
-        if (lv->pRMSLevels) memcpy(lv->pRMSLevels, rms_, ch * sizeof(float));
+        if (lv->pPeakLevels) memcpy(lv->pPeakLevels, peak, ch * sizeof(float));
+        if (lv->pRMSLevels) memcpy(lv->pRMSLevels, rms, ch * sizeof(float));
     }
 };
 
@@ -207,10 +216,22 @@ public:
         float *o = (float *)out->pBuffer;
         out->ValidFrameCount = n;
         out->BufferFlags = 1;
+        /* a program may call this itself: its samples are copied in and out without the lock */
+        UINT32 ich = in_ch_, och = out_ch_, step = FX_CHUNK / (ich > och ? ich : och);
+        float si[FX_CHUNK], so[FX_CHUNK];
+        for (UINT32 k = 0; k < n; k += step, s += (size_t)step * ich, o += (size_t)step * och) {
+            UINT32 m = n - k < step ? n - k : step;
+            memcpy(si, s, (size_t)m * ich * sizeof(float));
+            if (!render(si, so, m, ich, och, enabled)) return;
+            memcpy(o, so, (size_t)m * och * sizeof(float));
+        }
+    }
+    bool render(const float *s, float *o, UINT32 n, UINT32 in_ch, UINT32 out_ch, BOOL enabled)
+    {
         tt::ScopedLock l(lock_);
-        if (!locked_ || comb_[0][0].d.empty() || !s || !o) return;
+        if (!locked_ || comb_[0][0].d.empty()) return false;
         for (UINT32 i = 0; i < n; i++) {
-            float x[2] = { s[i * in_ch_], s[i * in_ch_ + (in_ch_ > 1)] }, wet[2];
+            float x[2] = { s[i * in_ch], s[i * in_ch + (in_ch > 1)] }, wet[2];
             float mono = (x[0] + x[1]) * 0.5f;
             for (int side = 0; side < 2; side++) {
                 float acc = 0;
@@ -231,24 +252,29 @@ public:
                 }
                 wet[side] = acc;
             }
-            for (UINT32 c = 0; c < out_ch_; c++) {
-                float dry = c < in_ch_ ? s[i * in_ch_ + c] : 0.0f;
-                o[i * out_ch_ + c] = enabled ? dry * dry_ + wet[c & 1] * wet_ : dry;
+            for (UINT32 c = 0; c < out_ch; c++) {
+                float dry = c < in_ch ? s[i * in_ch + c] : 0.0f;
+                o[i * out_ch + c] = enabled ? dry * dry_ + wet[c & 1] * wet_ : dry;
             }
         }
+        return true;
     }
     void set_params(const void *p, UINT32 n)
     {
         if (!p || n < sizeof(XAUDIO2FX_REVERB_PARAMETERS) - sizeof(BOOL)) return;
+        XAUDIO2FX_REVERB_PARAMETERS v;
+        n = n < sizeof v ? n : sizeof v;
+        memcpy(&v, p, n);
         tt::ScopedLock l(lock_);
-        memcpy(&p_, p, n < sizeof p_ ? n : sizeof p_);
+        memcpy(&p_, &v, n);
         tune();
     }
     void get_params(void *p, UINT32 n)
     {
         if (!p) return;
-        tt::ScopedLock l(lock_);
-        memcpy(p, &p_, n < sizeof p_ ? n : sizeof p_);
+        XAUDIO2FX_REVERB_PARAMETERS v;
+        { tt::ScopedLock l(lock_); v = p_; }
+        memcpy(p, &v, n < sizeof v ? n : sizeof v);
     }
 };
 
@@ -288,16 +314,19 @@ public:
     void set_params(const void *p, UINT32 n)
     {
         if (!p || n != sizeof(P)) return;
+        P v;
+        memcpy(&v, p, sizeof v);
         tt::ScopedLock l(lock_);
-        memcpy(&p_, p, sizeof p_);
+        p_ = v;
         static_cast<D *>(this)->clamp();
         if (this->locked_) static_cast<D *>(this)->tune();
     }
     void get_params(void *p, UINT32 n)
     {
         if (!p || n != sizeof(P)) return;
-        tt::ScopedLock l(lock_);
-        memcpy(p, &p_, sizeof p_);
+        P v;
+        { tt::ScopedLock l(lock_); v = p_; }
+        memcpy(p, &v, sizeof v);
     }
     void locked() { tt::ScopedLock l(lock_); static_cast<D *>(this)->reset_state(); static_cast<D *>(this)->tune(); }
     void WINAPI Process(UINT32, const XAPO_PROCESS_BUFFER_PARAMETERS *in, UINT32, XAPO_PROCESS_BUFFER_PARAMETERS *out, BOOL enabled) override
@@ -318,8 +347,17 @@ public:
         out->ValidFrameCount = n;
         out->BufferFlags = in_s.BufferFlags;
         if (!enabled) return;
-        tt::ScopedLock l(lock_);
-        static_cast<D *>(this)->run((float *)out_s.pBuffer, n, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+        /* a program may call this itself: its samples are copied in and out without the lock */
+        float x[FX_CHUNK], *o = (float *)out_s.pBuffer;
+        for (UINT32 k = 0, step = FX_CHUNK / ch; k < n; k += step, o += (size_t)step * ch) {
+            UINT32 m = n - k < step ? n - k : step;
+            memcpy(x, o, (size_t)m * ch * sizeof(float));
+            {
+                tt::ScopedLock l(lock_);
+                static_cast<D *>(this)->run(x, m, ch, in_s.BufferFlags == 1 /* XAPO_BUFFER_VALID */);
+            }
+            memcpy(o, x, (size_t)m * ch * sizeof(float));
+        }
     }
 };
 

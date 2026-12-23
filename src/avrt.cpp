@@ -143,17 +143,23 @@ std::u16string lower(const WCHAR *s)
 
 HANDLE set_characteristics(const WCHAR *name, const Task &t, DWORD *index)
 {
+    DWORD idx = *index;   /* the program's memory: read and written without mm_lock */
+    bool fresh = !idx;
     Entry *e = new Entry;
     e->tid = gettid_();
     e->task = t;
     e->key = lower(name);
-    tt::ScopedLock sl(mm_lock);
-    DWORD &last = task_indexes[e->key];
-    if (*index > last) { delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
-    if (!*index) *index = ++last;
-    uintptr_t h = next_handle;
-    next_handle += 4;
-    handles[h] = e;
+    uintptr_t h;
+    {
+        tt::ScopedLock sl(mm_lock);
+        DWORD &last = task_indexes[e->key];
+        if (idx > last) { delete e; tt_set_last_error(ERR_INVALID_TASK_INDEX); return nullptr; }
+        if (fresh) idx = ++last;
+        h = next_handle;
+        next_handle += 4;
+        handles[h] = e;
+    }
+    if (fresh) *index = idx;
     return (HANDLE)h;
 }
 

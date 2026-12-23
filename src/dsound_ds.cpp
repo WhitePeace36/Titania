@@ -49,12 +49,14 @@ template <class F> HRESULT Buffer3D::set(DWORD apply, F f)
 HRESULT WINAPI Buffer3D::GetAllParameters(DS3DBUFFER *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DBUFFER)) return DSERR_INVALIDPARAM;
-    tt::ScopedLock l(o_->dev->lock);
-    *p = o_->pend3d;
-    p->dwSize = sizeof(DS3DBUFFER);
+    DS3DBUFFER v;
+    { tt::ScopedLock l(o_->dev->lock); v = o_->pend3d; }
+    v.dwSize = sizeof v;
+    *p = v;
     return DS_OK_;
 }
-#define GET3D(expr) do { tt::ScopedLock l(o_->dev->lock); const DS3DBUFFER &B = o_->pend3d; expr; } while (0)
+/* the outputs are the program's memory: written without the lock */
+#define GET3D(expr) do { DS3DBUFFER B; { tt::ScopedLock l(o_->dev->lock); B = o_->pend3d; } expr; } while (0)
 HRESULT WINAPI Buffer3D::GetConeAngles(DWORD *in, DWORD *out)
 {
     if (!in && !out) return DSERR_INVALIDPARAM;
@@ -136,11 +138,11 @@ template <class F> HRESULT Listener3D::set(DWORD apply, F f)
     else d->lis.dirty = true;
     return DS_OK_;
 }
-#define GETL(expr) do { tt::ScopedLock l(o_->dev->lock); const DS3DLISTENER &L = o_->dev->lis.pend; expr; } while (0)
+#define GETL(expr) do { DS3DLISTENER L; { tt::ScopedLock l(o_->dev->lock); L = o_->dev->lis.pend; } expr; } while (0)
 HRESULT WINAPI Listener3D::GetAllParameters(DS3DLISTENER *p)
 {
     if (!p || !tt_mem_writable(p, sizeof(*p)) || p->dwSize != sizeof(DS3DLISTENER)) return DSERR_INVALIDPARAM;
-    GETL(*p = L; p->dwSize = sizeof(DS3DLISTENER));
+    GETL(L.dwSize = sizeof L; *p = L);
     return DS_OK_;
 }
 HRESULT WINAPI Listener3D::GetDistanceFactor(float *f) { if (!f || !tt_mem_writable(f, sizeof(*f))) return DSERR_INVALIDPARAM; GETL(*f = L.flDistanceFactor); return DS_OK_; }
@@ -279,22 +281,26 @@ HRESULT WINAPI DSound::CreateSoundBuffer(const DSBUFFERDESC *desc, IDirectSoundB
     if ((fl & DSBCAPS_LOCDEFER) && (fl & (DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE))) return DSERR_INVALIDPARAM;
     if (fl & DSBCAPS_PRIMARYBUFFER) {
         if (d.lpwfxFormat || (fl & DSBCAPS_CTRLFX)) return DSERR_INVALIDPARAM;
-        tt::ScopedLock l(dev->lock);
-        if (!dev->primary) {
-            Buffer *p = new (std::nothrow) Buffer(dev, true);
-            if (!p) return DSERR_OUTOFMEMORY;
-            p->ref_ = 0; p->ifaces_ = 1;   /* DSound's owner ref, released in ~DSound() */
-            p->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
-            Fmt pf;
-            if (parse_format((const WAVEFORMATEX *)dev->primary_fmt.data(), &pf) != DS_OK_) pf = Fmt();
-            if (p->alloc_primary(pf) != DS_OK_) { delete p; return DSERR_OUTOFMEMORY; }
-            p->recalc();
-            dev->primary = p;
-        } else if (!__atomic_load_n(&dev->primary->ref_, __ATOMIC_ACQUIRE)) {   /* re-created after the last release: takes the new description's controls */
-            dev->primary->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
+        Buffer *prim;
+        {
+            tt::ScopedLock l(dev->lock);
+            if (!dev->primary) {
+                Buffer *p = new (std::nothrow) Buffer(dev, true);
+                if (!p) return DSERR_OUTOFMEMORY;
+                p->ref_ = 0; p->ifaces_ = 1;   /* DSound's owner ref, released in ~DSound() */
+                p->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
+                Fmt pf;
+                if (parse_format((const WAVEFORMATEX *)dev->primary_fmt.data(), &pf) != DS_OK_) pf = Fmt();
+                if (p->alloc_primary(pf) != DS_OK_) { delete p; return DSERR_OUTOFMEMORY; }
+                p->recalc();
+                dev->primary = p;
+            } else if (!__atomic_load_n(&dev->primary->ref_, __ATOMIC_ACQUIRE)) {   /* re-created after the last release: takes the new description's controls */
+                dev->primary->flags = (fl & ~(DSBCAPS_LOCHARDWARE | DSBCAPS_LOCSOFTWARE)) | DSBCAPS_LOCSOFTWARE;
+            }
+            prim = dev->primary;
+            prim->addref_internal();
         }
-        dev->primary->addref_internal();
-        *out = dev->primary;
+        *out = prim;
         return DS_OK_;
     }
     if (fl & DSBCAPS_LOCHARDWARE) return DSERR_UNSUPPORTED;   /* no hardware mixing since Vista */
@@ -344,26 +350,29 @@ HRESULT WINAPI DSound::DuplicateSoundBuffer(IDirectSoundBuffer *src, IDirectSoun
     if (!dev) return DSERR_UNINITIALIZED;
     if (!src || !out) return DSERR_INVALIDPARAM;
     *out = nullptr;
-    tt::ScopedLock l(dev->lock);
-    Buffer *s = nullptr;
-    for (Buffer *b : dev->buffers) if (static_cast<IDirectSoundBuffer *>(b) == src) s = b;
-    if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
-    if (s->flags & DSBCAPS_CTRLFX) return DSERR_INVALIDCALL;
-    Buffer *b = new (std::nothrow) Buffer(dev, false);
-    if (!b) return DSERR_OUTOFMEMORY;
-    b->data = s->data;
-    __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
-    b->flags = s->flags;
-    b->wfx = s->wfx;
-    b->fmt = s->fmt;
-    b->freq = s->freq;
-    b->vol = s->vol;
-    b->pan = s->pan;
-    b->cur3d = s->cur3d;
-    b->pend3d = s->pend3d;
-    b->lost = s->lost;
-    b->recalc();
-    dev->buffers.push_back(b);
+    Buffer *b;
+    {
+        tt::ScopedLock l(dev->lock);
+        Buffer *s = nullptr;
+        for (Buffer *x : dev->buffers) if (static_cast<IDirectSoundBuffer *>(x) == src) s = x;
+        if (!s) return DSERR_INVALIDCALL;   /* the primary buffer, or a buffer of another device */
+        if (s->flags & DSBCAPS_CTRLFX) return DSERR_INVALIDCALL;
+        b = new (std::nothrow) Buffer(dev, false);
+        if (!b) return DSERR_OUTOFMEMORY;
+        b->data = s->data;
+        __atomic_add_fetch(&s->data->refs, 1, __ATOMIC_ACQ_REL);
+        b->flags = s->flags;
+        b->wfx = s->wfx;
+        b->fmt = s->fmt;
+        b->freq = s->freq;
+        b->vol = s->vol;
+        b->pan = s->pan;
+        b->cur3d = s->cur3d;
+        b->pend3d = s->pend3d;
+        b->lost = s->lost;
+        b->recalc();
+        dev->buffers.push_back(b);
+    }
     *out = b;
     return DS_OK_;
 }

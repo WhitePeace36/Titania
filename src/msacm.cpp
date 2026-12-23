@@ -16,6 +16,7 @@
  */
 #include "acm.h"
 #include "util/mpeg_audio.h"
+#include "util/unwind_lock.h"
 #include <cmath>
 #include <set>
 #include <vector>
@@ -405,7 +406,8 @@ struct Stream {
     unsigned users = 0, converting = 0;
     bool closing = false;   /* acmStreamClose is waiting: new calls see an invalid handle */
     HANDLE drvh = nullptr;  /* the HACMDRIVER it was opened on (acmDriverClose: ACMERR_BUSY while it is open) */
-    pthread_mutex_t convert_lock = PTHREAD_MUTEX_INITIALIZER;   /* conversions on one stream from several threads take turns */
+    /* conversions on one stream from several threads take turns. Recursive: they work on the program's buffers, see UnwindLock */
+    pthread_mutex_t convert_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     Stream() = default;
     ~Stream() { delete mp3; pthread_mutex_destroy(&convert_lock); }
     Stream(const Stream &) = delete;
@@ -417,19 +419,25 @@ std::set<Stream *> streams;
 /* a stream handle in use: the stream stays alive until this goes out of scope
  * (bug: a bare pointer lookup let a concurrent acmStreamClose free the stream mid-call) */
 class StreamUse {
-    Stream *st_ = nullptr;
+    Stream *st_;
+    tt_unwind_entry on_unwind_;   /* a fault on the program's buffers may leave the call: acmStreamClose must not wait for it for ever */
+    static Stream *pin(HANDLE h)
+    {
+        tt::ScopedLock l(lock);
+        if (!streams.count((Stream *)h) || ((Stream *)h)->closing) return nullptr;
+        ((Stream *)h)->users++;
+        return (Stream *)h;
+    }
+    static void unpin(void *p)
+    {
+        Stream *st = (Stream *)p;
+        if (!st) return;
+        tt::ScopedLock l(lock);
+        if (!--st->users && st->closing) pthread_cond_broadcast(&idle);
+    }
 public:
-    explicit StreamUse(HANDLE h)
-    {
-        tt::ScopedLock l(lock);
-        if (streams.count((Stream *)h) && !((Stream *)h)->closing) { st_ = (Stream *)h; st_->users++; }
-    }
-    ~StreamUse()
-    {
-        if (!st_) return;
-        tt::ScopedLock l(lock);
-        if (!--st_->users && st_->closing) pthread_cond_broadcast(&idle);
-    }
+    __attribute__((always_inline)) explicit StreamUse(HANDLE h) : st_(pin(h)), on_unwind_(st_, unpin) {}
+    ~StreamUse() { unpin(st_); }
     StreamUse(const StreamUse &) = delete;
     StreamUse &operator=(const StreamUse &) = delete;
     Stream *get() const { return st_; }
@@ -442,8 +450,10 @@ bool stream_valid(HANDLE h)
 /* a conversion in progress, for acmStreamClose's ACMERR_BUSY */
 struct Converting {
     Stream *st;
-    explicit Converting(Stream *s) : st(s) { tt::ScopedLock l(lock); st->converting++; }
-    ~Converting() { tt::ScopedLock l(lock); st->converting--; }
+    tt_unwind_entry on_unwind;
+    static void add(Stream *s, int n) { tt::ScopedLock l(lock); s->converting += (unsigned)n; }
+    __attribute__((always_inline)) explicit Converting(Stream *s) : st((add(s, 1), s)), on_unwind(s, [](void *p) { add((Stream *)p, -1); }) {}
+    ~Converting() { add(st, -1); }
 };
 
 bool pcm16_or_8(const Format &f) { return f.tag == TAG_PCM && (f.bits == 8 || f.bits == 16) && f.channels <= 2; }
@@ -969,7 +979,7 @@ static WINAPI MMRESULT tt_acmStreamConvert(HANDLE has, ACMSTREAMHEADER_ *h, DWOR
 #endif
     h->fdwStatus &= ~STATUS_DONE;
     {
-        tt::ScopedLock cl(st->convert_lock);
+        tt::UnwindLock cl(st->convert_lock);
         convert(st, &hdr, flags);
     }
     h->cbSrcLengthUsed = hdr.cbSrcLengthUsed;

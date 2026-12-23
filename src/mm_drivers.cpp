@@ -17,6 +17,8 @@
  */
 #include "titania.h"
 #include "com.h"
+#include "util/guest_copy.h"
+#include "util/unwind_lock.h"
 #include "acm.h"
 #ifdef TT_HAVE_FFMPEG
 #include "mf_ffmpeg.h"
@@ -654,7 +656,7 @@ struct AcmDrvStream {
 #endif
 };
 
-static pthread_mutex_t g_acm_drv_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_acm_drv_mtx = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* recursive: conversions use the program's buffers under it, see UnwindLock */
 static std::map<DWORD_PTR, AcmDrvStream *> g_acm_streams;
 static std::atomic<uint32_t> g_acm_next_id{ 0x1000 };
 
@@ -1078,7 +1080,7 @@ static MMRESULT_ acm_stream_convert(LPARAM lp1, LPARAM lp2)
     if (hdr.cbDstLength > 0 && (!hdr.pbDst || !tt_mem_writable(hdr.pbDst, hdr.cbDstLength)))
         return MMSYSERR_INVALPARAM_;
 
-    tt::ScopedLock l(g_acm_drv_mtx);
+    tt::UnwindLock l(g_acm_drv_mtx);
     auto it = g_acm_streams.find(si.dwDriver);
     if (it == g_acm_streams.end()) return MMSYSERR_INVALHANDLE_;
     AcmDrvStream *st = it->second;
@@ -1998,8 +2000,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         case MCI_STATUS_CURRENT_TRACK_:    p.dwReturn = 1; break;
         default:                           return MCIERR_UNSUPPORTED_FUNCTION_;
         }
-        memcpy((void *)lParam2, &p, sizeof(p));
-        return 0;
+        return tt_poke_copy((void *)lParam2, &p, sizeof(p)) ? 0 : MCIERR_NULL_PARAMETER_BLOCK_;
     }
     case MCI_PLAY_: {
         tt::ScopedLock l(g_mci_audio_mtx);
@@ -2033,11 +2034,7 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        if (lParam2 && tt_mem_readable((void *)lParam2, sizeof(MCI_SEEK_PARMS_))) {
-            MCI_SEEK_PARMS_ p = {};
-            memcpy(&p, (const void *)lParam2, sizeof(p));
-            it->second.position = p.dwTo;
-        }
+        if (MCI_SEEK_PARMS_ p; lParam2 && tt_peek_copy(&p, (const void *)lParam2, sizeof(p))) it->second.position = p.dwTo;
         it->second.mode = MCI_MODE_STOP_;
         return 0;
     }
@@ -2045,11 +2042,8 @@ static LRESULT mci_audio_driver_proc(MciAudioKind kind, DWORD_PTR dwDriverId, HA
         tt::ScopedLock l(g_mci_audio_mtx);
         auto it = g_mci_audio_insts.find(dwDriverId);
         if (it == g_mci_audio_insts.end()) return MCIERR_INVALID_DEVICE_ID_;
-        if (lParam2 && tt_mem_readable((void *)lParam2, sizeof(MCI_SET_PARMS_))) {
-            MCI_SET_PARMS_ p = {};
-            memcpy(&p, (const void *)lParam2, sizeof(p));
-            if ((DWORD)lParam1 & 0x00000400u /* MCI_SET_TIME_FORMAT */) it->second.time_format = p.dwTimeFormat;
-        }
+        if (MCI_SET_PARMS_ p; lParam2 && tt_peek_copy(&p, (const void *)lParam2, sizeof(p)) && ((DWORD)lParam1 & 0x00000400u /* MCI_SET_TIME_FORMAT */))
+            it->second.time_format = p.dwTimeFormat;
         return 0;
     }
     default: {

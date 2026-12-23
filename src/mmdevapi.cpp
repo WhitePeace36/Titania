@@ -654,9 +654,13 @@ HRESULT add_handler(int flow, ITypedEventHandler *h, EventRegistrationToken *t)
     EvBox *box = new (std::nothrow) EvBox(h);
     if (!box) return E_OUTOFMEMORY;
     h->AddRef();
-    tt::ScopedLock l(ev_lock);
-    t->value = next_token++;
-    handlers[flow].push_back({ t->value, box });
+    int64_t token;
+    {
+        tt::ScopedLock l(ev_lock);
+        token = next_token++;
+        handlers[flow].push_back({ token, box });
+    }
+    t->value = token;   /* the program's memory: never under ev_lock */
     return S_OK;
 }
 HRESULT remove_handler(int flow, EventRegistrationToken t)

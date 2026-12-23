@@ -6,6 +6,7 @@
  */
 #pragma once
 #include "titania.h"
+#include "util/guest_copy.h"
 
 struct alignas(64) tt_nt_req {
     struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } ov;   /* first: what the engine sees */
@@ -49,44 +50,6 @@ void *tt_nt_req_find_pin(void *iosb, tt_nt_req **pin);
 size_t tt_nt_req_find_pin_all(void *iosb, tt_nt_req **out, size_t max);
 void tt_nt_req_unpin(tt_nt_req *r);
 
-/* A store the program's memory may refuse: it freed its OVERLAPPED or IO_STATUS_BLOCK with the operation pending. release: in order
- * with everything before and after it (what the "operation is over" word needs) */
-template <bool release = false, typename T> static inline __attribute__((always_inline)) bool tt_poke(T *p, T v)
-{
-    static_assert(sizeof(T) == 4 || sizeof(T) == sizeof(void *));
-    if constexpr (release)
-        __asm__ goto("1: xchg %0, (%1)\n"
-                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                     : "+r"(v) : "r"(p) : "memory" : fault);
-    else
-        __asm__ goto("1: mov %1, (%0)\n"
-                     ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long %l[fault] - .\n.popsection\n"
-                     : : "r"(p), "r"(v) : "memory" : fault);
-    return true;
-fault:
-    return false;
-}
-/* fault-safe write into user memory (e.g. from the reactor thread, where memory may be unmapped concurrently) */
-static inline bool tt_poke_copy(void *dst, const void *src, size_t n)
-{
-    if (!n) return true;
-    const uint8_t *s = (const uint8_t *)src;
-    uint8_t *d = (uint8_t *)dst;
-    size_t rem = n;
-    int ok;
-    __asm__ volatile(
-        "cld\n\t"
-        "1: rep movsb\n\t"
-        "movl $1, %0\n\t"
-        "jmp 3f\n\t"
-        "2: xorl %0, %0\n\t"
-        "3:\n\t"
-        ".pushsection tt_peek_table,\"aR\"\n.balign 4\n.long 1b - .\n.long 2b - .\n.popsection\n"
-        : "=&r"(ok), "+S"(s), "+D"(d), "+c"(rem)
-        :
-        : "memory", "cc");
-    return ok != 0;
-}
 /* a finished operation's result into its OVERLAPPED: Internal last, it says the operation is over */
 static inline __attribute__((always_inline)) void tt_ov_store(void *ov, DWORD status, ULONG_PTR bytes)
 {
