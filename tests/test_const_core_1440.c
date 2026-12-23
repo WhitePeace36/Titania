@@ -71,7 +71,7 @@ static void package_dependencies(void)
     POPS(GetPackageDependencyInformation, W(L"none"), 0, 0, 0, 0, 0, 0, 0, 0);
     POPS(GetProcessesUsingPackageDependency, W(L"none"), 0, 0, 0, 0);
     ALL_POP;
-    IS("TryCreatePackageDependency", TryCreatePackageDependency(NULL, L"Const.Core_1234567890abc", 0, 0, 0, NULL, 0, &id), 0);
+    IS("TryCreatePackageDependency", TryCreatePackageDependency(NULL, L"Const.Core_1234567890abc", 0, 0, 0, NULL, 1 /* do not look for the package */, &id), 0);
     IS("AddPackageDependency2", AddPackageDependency2(id, 0, 0, &ctx, &name), 0);
     IS("AddPackageDependency2 context", ctx && ctx != no, 1);
     IS("AddPackageDependency2 name", ctx != no && name && !wcsncmp(name, L"Const.Core_", 11), 1);

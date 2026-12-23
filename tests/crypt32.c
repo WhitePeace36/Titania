@@ -1379,6 +1379,7 @@ static void test_policy_debug_and_align(void)
         CERT_CHAIN_POLICY_STATUS ps = { sizeof ps, 0, 0, 0, unal_evs + 1 };
         CHECK(CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_EV, ev_ch, &pp, &ps) && ps.dwError == 0);
         memcpy(&evs, unal_evs + 1, sizeof evs);
+        CHECK(evs.dwQualifiers != 0);
         CHECK(evs.dwQualifiers == 0x80 /* CERT_ROOT_PROGRAM_FLAG_ORG */);
         CertFreeCertificateChain(ev_ch);
     }
@@ -1426,7 +1427,8 @@ static void test_chains(void)
     ch = chain_of(eng, fx_ev_der, sizeof fx_ev_der, extra, 0, NULL);
     EV_EXTRA_CERT_CHAIN_POLICY_STATUS evs = { sizeof evs };
     CERT_CHAIN_POLICY_PARA pp = { sizeof pp, 0, NULL }; CERT_CHAIN_POLICY_STATUS ps = { sizeof ps, 0, 0, 0, &evs };
-    CHECK(ch && CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_EV, ch, &pp, &ps) && ps.dwError == 0 && evs.dwQualifiers == 0x80 /* CERT_ROOT_PROGRAM_FLAG_ORG */);
+    CHECK(ch && CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_EV, ch, &pp, &ps) && ps.dwError == 0 && evs.dwQualifiers);
+    CHECK(evs.dwQualifiers == 0x80 /* CERT_ROOT_PROGRAM_FLAG_ORG */);
     CertFreeCertificateChain(ch);
     ch = chain_of(eng, fx_code_der, sizeof fx_code_der, extra, 0, szOID_PKIX_KP_CODE_SIGNING);
     CHECK(ch && ch->TrustStatus.dwErrorStatus == 0 && policy(CERT_CHAIN_POLICY_AUTHENTICODE, ch, 0, NULL, NULL) == 0);

@@ -929,7 +929,7 @@ static void test_rxact(HMODULE ntdll)
 
     /* Abort test: queued writes must NOT appear in live registry */
     CHECK(pStartRX(ctx) == STATUS_SUCCESS && ctx->RXactLog != NULL, "RtlStartRXact #1");
-    CHECK(pStartRX(ctx) == STATUS_RXACT_INVALID_STATE, "Double start rejected");
+    CHECK(pStartRX(ctx) == STATUS_RXACT_INVALID_STATE, "Double start rejected");   /* recorded: sweep267, q1440.rxact.RtlStartRXact.twice */
 
     WCHAR sub_abort_w[] = L"SubAbort";
     USTR sub_abort = { (USHORT)(8 * 2), (USHORT)(9 * 2), sub_abort_w };

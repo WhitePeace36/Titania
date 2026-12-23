@@ -9578,7 +9578,7 @@ src/credui.cpp                 ^test_const_core_1440\b
 src/crypto_capi_rsa.inc        ^test_const_core_1440\b
 src/etw.cpp                    ^test_const_core_1440\b
 src/kernel32_p3_ext.cpp        ^test_const_core_1440\b
-src/kernelbase_appmodel_ext.cpp^test_const_core_1440\b
+src/kernelbase_appmodel_ext.cpp ^test_const_core_1440\b
 src/kernelbase_nls_ext.cpp     ^test_const_core_1440\b
 src/kernelbase_win10_sec.cpp   ^test_const_core_1440\b
 src/ktm.cpp                    ^test_const_core_1440\b
