@@ -23,6 +23,7 @@
 #include "util/proxy_list.h"
 #include "util/rwlock.h"
 #include "util/url_pct.h"
+#include "util/wipe.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
@@ -265,16 +266,6 @@ LastRespState get_last_resp()
 struct inet;
 void unref(inet *h);
 int ftp_close_data_unlocked(inet *file_h, bool forced_abort);
-inline void scrub_string(std::string &s)
-{
-    if (!s.empty()) explicit_bzero(s.data(), s.size());
-    s.clear();
-}
-struct StrScrubber {
-    std::string &s;
-    explicit StrScrubber(std::string &str) : s(str) {}
-    ~StrScrubber() { scrub_string(s); }
-};
 constexpr size_t MAX_TABLE_ENTRIES = 16384;
 inline bool has_crlf(const std::string &s)
 {
@@ -300,7 +291,8 @@ struct inet {
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
     std::string autoconfig_url, autoconfig_secondary_url, autoconfig_last_detect_url;
     struct { DWORD lo = 0, hi = 0; } autoconfig_last_detect_time;
-    std::string host, user, pass; WORD port = 0; DWORD service = 3; /* connect */
+    std::string host; WORD port = 0; DWORD service = 3;            /* connect */
+    std::string user, pass, proxy_user, proxy_pass;                /* connect, request (its own win); mu */
     std::string verb, url; bool secure = false;                     /* request */
     std::atomic<bool> send_ex_failed{false};
     std::atomic<bool> received{false};   /* request: HttpSendRequest / HttpEndRequest got the headers; cleared by the next send */
@@ -337,7 +329,11 @@ struct inet {
         if (io.idle() && (io_closing || data_closing)) pthread_cond_broadcast(&io_cv);
     }
     ~inet() {
-        scrub_string(pass);
+        if (req) {
+            tt_http_stop(req);
+            tt_wipe(req->pass); tt_wipe(req->proxy_pass);
+        }
+        tt_wipe(pass); tt_wipe(proxy_pass);
         if (data_fd >= 0) { close(data_fd); data_fd = -1; }
         if (ftp_ctrl >= 0) { close(ftp_ctrl); ftp_ctrl = -1; }
         if (wake_fd >= 0) { close(wake_fd); wake_fd = -1; }
@@ -460,6 +456,24 @@ bool safe_u8(const WCHAR *w, std::string &out, size_t max_len = 8192)
     out = u8(w, (int)n);
     return true;
 }
+/* a user name or password for a tt_wipe'd string: as safe_a8 and safe_u8, and no copy stays behind */
+template <class C> bool safe_secret(const C *p, std::string &out)
+{
+    size_t n = 0;
+    if (p && !tt_safe_strnlen(p, sizeof(C), 1u << 20, &n)) return false;
+    char *u;
+    if constexpr (sizeof(C) == 1) {
+        if (!p || tt_au_same(p, tt_acp)) { out.assign(p ? p : "", n); return true; }
+        WCHAR *w = tt_a2w(p, (int)n, tt_acp);
+        u = w ? tt_w2u(w, -1) : nullptr;
+        if (w) explicit_bzero(w, tt_wcslen(w) * sizeof(WCHAR));
+        free(w);
+    } else u = p ? tt_w2u(p, (int)n) : nullptr;
+    out = u ? u : "";
+    if (u) explicit_bzero(u, strlen(u));
+    free(u);
+    return true;
+}
 /* UTF-8 as an A string */
 std::string ua8(const std::string &s) { tt::UA a(s.c_str()); return a.c_str(); }
 /* header blocks go on the wire as the caller's bytes (Windows sends A headers unconverted) */
@@ -554,6 +568,18 @@ void pick_proxy(inet *s, tt_http_req *r, bool secure)
     if (r->proxy.empty()) r->proxy = "-";   /* a list without this scheme */
     for (char &c : r->noproxy) if (c == ';' || c == ' ') c = ',';
 }
+/* name and password for server and proxy: the request's own, else the connection's */
+void pick_credentials(inet *h, tt_http_req *r)
+{
+    static constexpr struct { std::string inet::*from; std::string tt_http_req::*to; } f[] = {
+        { &inet::user, &tt_http_req::user }, { &inet::pass, &tt_http_req::pass }, { &inet::proxy_user, &tt_http_req::proxy_user }, { &inet::proxy_pass, &tt_http_req::proxy_pass } };
+    for (auto &x : f) { tt_wipe(r->*x.to); (r->*x.to).clear(); }
+    for (inet *i = h; i && i->kind != K_SESSION; i = i->parent) {
+        tt::ScopedLock l(i->mu);
+        for (auto &x : f) if ((r->*x.to).empty()) r->*x.to = i->*x.from;
+    }
+}
+
 /* the request's transfer from its settings; false with the error set */
 bool start(inet *h, const std::string &extra_headers, const void *body, DWORD body_len, DWORD total)
 {
@@ -595,7 +621,7 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
         r->proxy.clear();
         r->noproxy.clear();
     }
-    if (h->parent && h->parent->kind == K_CONNECT) { r->user = h->parent->user; r->pass = h->parent->pass; }
+    pick_credentials(h, r);
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
     DWORD sec_f = h->sec_flags.load(std::memory_order_acquire);
@@ -997,7 +1023,7 @@ int ftp_send_cmd(inet *ch, const std::string &cmd, std::string &reply)
     wire.reserve(cmd.size() + 2);
     wire.append(cmd);
     wire.append("\r\n", 2);
-    StrScrubber scrub_wire(wire);
+    tt_wipe_on_exit scrub_wire{ wire };
     if (!tcp_send_all(ch->ftp_ctrl, wire.data(), wire.size())) {
         tt_set_last_error(ERROR_FTP_DROPPED);
         return -1;
@@ -1269,11 +1295,11 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
         }
         std::string u = user.empty() ? "anonymous" : user;
         std::string pw = pass.empty() ? "anonymous@" : pass;
-        StrScrubber scrub_pw(pw);
+        tt_wipe_on_exit scrub_pw{ pw };
         code = ftp_send_cmd(h.get(), "USER " + u, rep);
         if (code == 331 || code == 332) {
             std::string pass_cmd = "PASS " + pw;
-            StrScrubber scrub_pass_cmd(pass_cmd);
+            tt_wipe_on_exit scrub_pass_cmd{ pass_cmd };
             code = ftp_send_cmd(h.get(), pass_cmd, rep);
         }
         if (code < 200 || code >= 300) {
@@ -1306,12 +1332,16 @@ static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const
     std::string hs = u8(h);
     if (hs.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     if (hs.find('\\') != std::string::npos) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
-    return inet_connect(s, hs, p, u8(u), u8(pw), sv, f, c);
+    std::string pws; tt_wipe_on_exit wipe{ pws };
+    if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, hs, p, u8(u), pws, sv, f, c);
 }
 static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c)
 {
     if (!h || !tt_mem_readable(h, 1) || !*h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    return inet_connect(s, a8(h), p, a8(u), a8(pw), sv, f, c);
+    std::string pws; tt_wipe_on_exit wipe{ pws };
+    if (!safe_secret(pw, pws)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, a8(h), p, a8(u), pws, sv, f, c);
 }
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
@@ -2589,7 +2619,14 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
             if (r) tt_set_last_error(0);
             return r;
         }
-        { BOOL r = put_string<C>("", buf, len); if (r) tt_set_last_error(0); return r; }
+        {
+            /* (28, 43: the names set on this request; a password is not handed out, not recorded) */
+            std::string v;
+            if (opt == 28 || opt == 43) { tt::ScopedLock l(h->mu); v = opt == 28 ? h->user : h->proxy_user; }
+            BOOL r = put_string<C>(sizeof(C) == 1 ? ua8(v) : v, buf, len);
+            if (r) tt_set_last_error(0);
+            return r;
+        }
     default:
         break;
     }
@@ -2749,6 +2786,13 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
         pthread_mutex_unlock(&h->mu);
     } break;
     case 65: h->decoding = v != 0; break;
+    case 28: case 29: case 43: case 44: {   /* USERNAME, PASSWORD, PROXY_USERNAME, PROXY_PASSWORD: for the next send. NUL-terminated as 41 */
+        std::string t; tt_wipe_on_exit wipe{ t };   /* (then the old one) */
+        if (!safe_secret((const C *)buf, t)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        tt::ScopedLock l(h->mu);
+        (opt == 28 ? h->user : opt == 29 ? h->pass : opt == 43 ? h->proxy_user : h->proxy_pass).swap(t);
+    } break;
+    default: TT_TRACE("InternetSetOption(%p, %u, %u bytes): no effect\n", hh, opt, len); break;   /* (84, the client certificate: CLR-20) */
     case 41: {
         if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!len) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
@@ -3595,18 +3639,18 @@ static WINAPI BOOL tt_CreateMD5SSOHash(WCHAR *challenge, WCHAR *realm, WCHAR *ta
         return FALSE;
     }
     std::string input = u8(challenge, (int)clen);
-    StrScrubber scrub_input(input);
+    tt_wipe_on_exit scrub_input{ input };
     if (target) {
         size_t tlen = 0;
         if (!tt_safe_wcsnlen(target, 4096, &tlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string ts = u8(target, (int)tlen);
-        StrScrubber scrub_ts(ts);
+        tt_wipe_on_exit scrub_ts{ ts };
         input += ts;
     } else if (realm) {
         size_t rlen = 0;
         if (!tt_safe_wcsnlen(realm, 4096, &rlen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         std::string rs = u8(realm, (int)rlen);
-        StrScrubber scrub_rs(rs);
+        tt_wipe_on_exit scrub_rs{ rs };
         input += rs;
     }
     unsigned char digest[16] = {};

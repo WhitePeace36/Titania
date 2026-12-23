@@ -10041,3 +10041,7 @@ src/file.cpp                                 ^test_ww_answers_1440 log\b
 src/kernel32_heap.cpp          ^test_heap_search_1440\b
 tests/test_heap_search_1440.c  ^test_heap_search_1440\b
 tests/step_count.py            ^test_heap_search_1440\b
+src/wininet.cpp            ^test_wininet_1440\b
+src/winhttp.cpp            ^test_wininet_1440\b
+src/http.cpp               ^test_wininet_1440\b
+tests/test_wininet_1440.c  ^test_wininet_1440\b
