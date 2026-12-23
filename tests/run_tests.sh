@@ -4278,6 +4278,14 @@ run "test_ww_answers_1440 break (DebugBreak of kernel32 and kernelbase, DbgBreak
 run "test_ww_answers_1440 debugger (hardware breakpoints a debugger sets at CREATE_PROCESS, the first DLL, a string, a new thread and DebugBreak hit; set at a later DLL or the first breakpoint they are gone)" "WW ANSWERS debugger OK" sh -c "ulimit -c 0; exec env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_ww_answers_1440.exe debugger"
 run "test_loader_speed_1440 counts (GetModuleHandleEx, FreeLibrary and LoadLibrary of a loaded DLL while another thread holds the loader lock; no change of eight threads is lost; pinned stays pinned)" "LOADER SPEED counts OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe counts
 run "test_loader_speed_1440 last (FreeLibrary that ends a DLL during a thread start, and while another thread asks for it)" "LOADER SPEED last OK" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 ../titania test_loader_speed_1440.exe last
+run "test_loader_speed_1440 log (a DLL that needs a missing one, five times: five lines with TITANIA_DEBUG=1, none without)" "LOADER LOG CHECKED" env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 sh -c '
+    for d in 1 ""; do
+        out=$(env ${d:+TITANIA_DEBUG=1} ../titania test_loader_speed_1440.exe log 2>&1) && printf "%s\n" "$out" | grep -q "LOADER SPEED log OK" || { printf "%s\n" "$out" | tail -20; exit 1; }
+        n=$(printf "%s\n" "$out" | grep -c "cannot load dependency unload_zzz.dll")
+        echo "TITANIA_DEBUG=$d: $n lines"
+        [ "$n" = "$([ -n "$d" ] && echo 5 || echo 0)" ] || exit 1
+    done
+    echo "LOADER LOG CHECKED"'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

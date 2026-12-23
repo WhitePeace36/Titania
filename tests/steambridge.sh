@@ -116,7 +116,7 @@ ck "a SteamExe naming no file is replaced" 'printf "%s" "$out" | grep -q "^STEAM
 #    client is not redirected, tier0_s64.dll is NOT rewritten to ntdll.dll stubs, and its load fails cleanly on tier0_s64.dll
 if [ "$SC" = steamclient64.dll ]; then
     mkdir -p "$T/nols"; command cp -f "$BT/steambridge.exe" "$BT/$SC" "$T/nols/"
-    np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
+    np; out=$(cd "$T/nols" && HOME="$T/nosteam" TITANIA_PREFIX="$P" TITANIA_DEBUG=1 "$R" "$T/nols/steambridge.exe" load-fails "$SC" 2>"$T/err")
     ck "an unredirected Windows Steam client does not rewrite tier0_s64.dll to ntdll stubs" \
         'printf "%s" "$out" | grep -q "^STEAMBRIDGE OK" && grep -q "lsteamclient.dll not found" "$T/err" && grep -q "cannot load dependency tier0_s64.dll" "$T/err" && ! grep -q "tier0_s64.dll!Plat_DebugString unresolved" "$T/err"'
 fi

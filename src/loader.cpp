@@ -113,6 +113,8 @@ static void modtab_update(tt_module *m, bool add)
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static bool loading_exe_imports;
+/* why a DLL cannot be loaded: always while the program starts, later only with TITANIA_DEBUG (a program may try it again and again) */
+#define LOAD_LOG(...) do { if (__builtin_expect(tt_debug || !__atomic_load_n(&processes_attached, __ATOMIC_RELAXED), 0)) tt_log(__VA_ARGS__); } while (0)
 tt_export_table *tt_loader::export_tables;
 static tt_module **dyn_tls_modules;
 static int dyn_tls_cap;
@@ -6453,18 +6455,18 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool *keep_locked,
             /* the TLS directory only where it will be used (review 116 F5): a program loaded as a library and the
              * redirected Steam client never register theirs, and Windows does not look at it for them either */
             if (!skip_imports && !tls_dir_ok(m->base, m->size, pe_dir(m->base, DIR_TLS))) {
-                tt_log("%s: TLS directory outside the image\n", m->name);
+                LOAD_LOG("%s: TLS directory outside the image\n", m->name);
                 pre = 193;   /* ERROR_BAD_EXE_FORMAT */
             }
             /* FORCE_INTEGRITY or LOAD_LIBRARY_REQUIRE_SIGNED_TARGET on an image without a certificate:
              * ERROR_INVALID_IMAGE_HASH (Windows; a signed one loads, its signature is not verified here) */
             if (((nth->OptionalHeader.DllCharacteristics & 0x80) || require_signed) && !pe_dir(m->base, 4 /* SECURITY */)->Size) {
-                tt_log("%s: an image that must be signed has no certificate\n", m->name);
+                LOAD_LOG("%s: an image that must be signed has no certificate\n", m->name);
                 pre = 577;
             }
             /* a subsystem newer than Windows 10 (not for DONT_RESOLVE_DLL_REFERENCES, as on Windows) */
             if (!no_resolve && nth->OptionalHeader.MajorSubsystemVersion > 10) {
-                tt_log("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
+                LOAD_LOG("%s: subsystem version %u is newer than this Windows\n", m->name, nth->OptionalHeader.MajorSubsystemVersion);
                 pre = 193;
             }
             if (pre) ierr = pre;
@@ -8684,7 +8686,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
     const IMAGE_DATA_DIRECTORY *id = pe_dir(m->base, DIR_IMPORT);
     if (!id->Size) return true;
     if (!import_dir_ok(m, id)) {
-        tt_log("%s: import directory outside the image\n", m->name);
+        LOAD_LOG("%s: import directory outside the image\n", m->name);
         if (err) *err = 193;   /* ERROR_BAD_EXE_FORMAT (STATUS_INVALID_IMAGE_FORMAT) */
         return false;
     }
@@ -8718,7 +8720,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
          * a DLL it imports that Titania lacks (imagehlp.dll) gets stubs instead of failing the load, as tier0 does
          * (bug: steamclient64.dll did not load, so steam_api64's SteamAPI_Init failed) */
         bool stub_all = !dep && m->steam_redirected;   /* only a client that was redirected (re-check N3) */
-        if (!dep && !stub_all) { tt_log("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
+        if (!dep && !stub_all) { LOAD_LOG("%s: cannot load dependency %s (error %u)\n", m->name, dll, err); rollback_deps(); return false; }
         for (; *ilt; ilt++, iat++) {
             void *fn; char fname[96];
             if (*ilt >> ord_bit) {
@@ -9229,7 +9231,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
         if (!init_module_rec(m->import_deps[i], visiting, attach_reserved)) { deps_ok = false; dep_status = m->import_deps[i]->init_status; }
     visiting.pop_back();
     if (!deps_ok && m != tt_main_module) {
-        tt_log("%s: a dependency failed to initialise\n", m->name);
+        LOAD_LOG("%s: a dependency failed to initialise\n", m->name);
         m->init_status = dep_status;
         if (m->ldr && m->ldr->DdagNode) __atomic_store_n(&m->ldr->DdagNode->State, LdrModulesInitError, __ATOMIC_RELEASE);
         tl_attaching_top = af.prev;
@@ -9250,7 +9252,7 @@ static bool init_module_rec(tt_module *m, std::vector<tt_module *> &visiting, vo
     if (m != tt_main_module && tt_module_entry(m)) {
         TT_TRACE("DllMain(%s, PROCESS_ATTACH)\n", m->name);
         if (!call_dllmain(m, DLL_PROCESS_ATTACH, attach_reserved)) {
-            if (!m->init_status) tt_log("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
+            if (!m->init_status) LOAD_LOG("DllMain of %s returned FALSE\n", m->name);   /* an exception was logged there */
             if (m->ldr) {
                 list_unlink(&m->ldr->InInitializationOrderLinks);
                 m->ldr->InInitializationOrderLinks = {};   /* (the next attach appends it) */
