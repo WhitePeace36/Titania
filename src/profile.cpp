@@ -689,6 +689,7 @@ void reg_enum_values(HKEY k, std::vector<std::pair<ws, ws>> &out, bool sz_only)
         WCHAR nbuf[512]; DWORD nlen = 512, type = 0;
         if (fn(k, idx, nbuf, &nlen, nullptr, &type, nullptr, nullptr) != 0) break;
         ws nm((const char16_t *)nbuf, nlen);
+        if (nm.find(u'\0') != ws::npos) continue;   /* (NtSetValueKey makes them) no name for a Win32 call: up to its NUL it is another value */
         if (sz_only) {
             if (type != REG_SZ_) continue;
             ws v;
