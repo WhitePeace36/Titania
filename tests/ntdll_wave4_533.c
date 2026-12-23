@@ -36,6 +36,7 @@ typedef LONG NTSTATUS;
 #define ST_OBJECT_NAME_EXISTS     ((NTSTATUS)0x40000000)
 #define ST_GUARD                  ((NTSTATUS)0x80000001)
 #define ST_NO_MORE_ENTRIES        ((NTSTATUS)0x8000001A)
+#define ST_NOT_IMPLEMENTED        ((NTSTATUS)0xC0000002)
 #define ST_INVALID_INFO_CLASS     ((NTSTATUS)0xC0000003)
 #define ST_INFO_LENGTH_MISMATCH   ((NTSTATUS)0xC0000004)
 #define ST_AV                     ((NTSTATUS)0xC0000005)
@@ -730,7 +731,9 @@ static void test_alpc_lpc(void)
     CloseHandle(dctx.listen_port);
 }
 
-/* ---- 2. EventPair (8 syscalls) ---- */
+/* ---- 2. EventPair (8 syscalls) ----
+ * Windows 11 26100 makes no event pair: C0000002 for every descriptor, name and access (sweep190 q1440.ntmore.NtCreateEventPair.*,
+ * x64 and x86; own-tests wave_1340:736, wave_1381:680 and 690). So every check that had a pair now has the answer without one. */
 typedef struct { HANDLE ep; int rounds; int ok; } EP_CTX_;
 static DWORD WINAPI ep_worker(void *arg)
 {
@@ -739,11 +742,11 @@ static DWORD WINAPI ep_worker(void *arg)
     ep1_t pWaitHigh = (ep1_t)ntn("WaitHighEventPair");
     ep1_t pSetLowWaitHigh = (ep1_t)ntn("SetLowWaitHighEventPair");
     ep1_t pSetLow = (ep1_t)ntn("SetLowEventPair");
-    if (pWaitHigh(c->ep) != ST_SUCCESS) return 1;
+    if (pWaitHigh(c->ep) != ST_INVALID_HANDLE) return 1;
     for (int i = 0; i < c->rounds - 1; i++) {
-        if (pSetLowWaitHigh(c->ep) != ST_SUCCESS) return 2;
+        if (pSetLowWaitHigh(c->ep) != ST_INVALID_HANDLE) return 2;
     }
-    if (pSetLow(c->ep) != ST_SUCCESS) return 3;
+    if (pSetLow(c->ep) != ST_INVALID_HANDLE) return 3;
     c->ok = 1;
     return 0;
 }
@@ -763,20 +766,20 @@ static void test_eventpair(void)
 
     /* Anonymous create + single-thread set/wait */
     HANDLE ep = NULL;
-    CHECKX(pCre(&ep, 0x001F0000 /* EVENT_PAIR_ALL_ACCESS */, NULL), ST_SUCCESS);
-    CHECK(ep != NULL);
-    check_obj_type(ep, L"EventPair");
-    CHECKX(pSH(ep), ST_SUCCESS);
-    CHECKX(pWH(ep), ST_SUCCESS);
-    CHECKX(pSL(ep), ST_SUCCESS);
-    CHECKX(pWL(ep), ST_SUCCESS);
+    CHECKX(pCre(&ep, 0x001F0000 /* EVENT_PAIR_ALL_ACCESS */, NULL), ST_NOT_IMPLEMENTED);
+    CHECK(ep == NULL);
+    CHECK(!CloseHandle(ep) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECKX(pSH(ep), ST_INVALID_HANDLE);
+    CHECKX(pWH(ep), ST_INVALID_HANDLE);
+    CHECKX(pSL(ep), ST_INVALID_HANDLE);
+    CHECKX(pWL(ep), ST_INVALID_HANDLE);
 
     /* Multi-round 2-thread ping-pong with SetHighWaitLow / SetLowWaitHigh */
     EP_CTX_ ctx = { ep, 8, 0 };
     HANDLE th = CreateThread(NULL, 0, ep_worker, &ctx, 0, NULL);
     CHECK(th != NULL);
     for (int i = 0; i < ctx.rounds; i++) {
-        CHECKX(pSHWL(ep), ST_SUCCESS);
+        CHECKX(pSHWL(ep), ST_INVALID_HANDLE);
     }
     CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
     CloseHandle(th);
@@ -786,28 +789,26 @@ static void test_eventpair(void)
     US_ nm; INIT_US(nm, L"\\BaseNamedObjects\\Wave4EventPairTest");
     OA_ oa; INIT_OA(oa); oa.ObjectName = &nm;
     HANDLE ep2 = NULL, ep3 = NULL, ep4 = NULL;
-    CHECKX(pCre(&ep2, 0x001F0000, &oa), ST_SUCCESS);
-    CHECKX(pCre(&ep3, 0x001F0000, &oa), ST_OBJECT_NAME_COLLISION);
+    CHECKX(pCre(&ep2, 0x001F0000, &oa), ST_NOT_IMPLEMENTED);
+    CHECKX(pCre(&ep3, 0x001F0000, &oa), ST_NOT_IMPLEMENTED);
     oa.Attributes = 0x80 /* OBJ_OPENIF */;
-    CHECKX(pCre(&ep3, 0x001F0000, &oa), ST_OBJECT_NAME_EXISTS);
-    CHECKX(pOpn(&ep4, SYNCHRONIZE, &oa), ST_SUCCESS);
-    /* Signal on ep2, wait on ep4 (same underlying object!) */
-    CHECKX(pSH(ep2), ST_SUCCESS);
-    CHECKX(pWH(ep4), ST_SUCCESS);
-    CHECKX(pSL(ep4), ST_SUCCESS);
-    CHECKX(pWL(ep2), ST_SUCCESS);
+    CHECKX(pCre(&ep3, 0x001F0000, &oa), ST_NOT_IMPLEMENTED);
+    CHECKX(pOpn(&ep4, SYNCHRONIZE, &oa), ST_OBJECT_NAME_NOT_FOUND);
+    CHECK(!ep2 && !ep3 && !ep4);
+    CHECKX(pSH(ep2), ST_INVALID_HANDLE);
+    CHECKX(pWH(ep4), ST_INVALID_HANDLE);
+    CHECKX(pSL(ep4), ST_INVALID_HANDLE);
+    CHECKX(pWL(ep2), ST_INVALID_HANDLE);
 
-    /* Access check via DuplicateHandle with READ_CONTROL and 0 (no 0x80000000 leak!) */
+    /* There is nothing to duplicate */
     HANDLE ro = NULL, zr = NULL;
-    CHECK(DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &ro, READ_CONTROL, FALSE, 0));
-    CHECKX(pSH(ro), ST_ACCESS_DENIED);
-    CHECKX(pWL(ro), ST_ACCESS_DENIED);
-    CHECKX(pSLWH(ro), ST_ACCESS_DENIED);
-    CloseHandle(ro);
-    CHECK(DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &zr, 0, FALSE, 0));
-    check_granted_access(zr, 0);
-    CHECKX(pSH(zr), ST_ACCESS_DENIED);
-    CloseHandle(zr);
+    CHECK(!DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &ro, READ_CONTROL, FALSE, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECKX(pSH(ro), ST_INVALID_HANDLE);
+    CHECKX(pWL(ro), ST_INVALID_HANDLE);
+    CHECKX(pSLWH(ro), ST_INVALID_HANDLE);
+    CHECK(!DuplicateHandle(GetCurrentProcess(), ep, GetCurrentProcess(), &zr, 0, FALSE, 0) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(zr == NULL);
+    CHECKX(pSH(zr), ST_INVALID_HANDLE);
 
     /* Errors: pseudo-handles, wrong handle type, PAGE_GUARD, NULL */
     CHECKX(pSH((HANDLE)(LONG_PTR)-1), ST_OBJECT_TYPE_MISMATCH);
@@ -825,13 +826,9 @@ static void test_eventpair(void)
     /* Raw direct syscalls */
     ep1_t rawSH = (ep1_t)emit_raw(1, 0x01a2, 1);
     ep1_t rawWH = (ep1_t)emit_raw(2, 0x01e7, 1);
-    CHECKX(rawSH(ep), ST_SUCCESS);
-    CHECKX(rawWH(ep), ST_SUCCESS);
+    CHECKX(rawSH(ep), ST_INVALID_HANDLE);
+    CHECKX(rawWH(ep), ST_INVALID_HANDLE);
 
-    CloseHandle(ep4);
-    CloseHandle(ep3);
-    CloseHandle(ep2);
-    CloseHandle(ep);
 }
 
 /* ---- 3. Enclave (5 syscalls) ---- */

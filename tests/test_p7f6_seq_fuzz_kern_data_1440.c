@@ -434,7 +434,6 @@ typedef struct {
 } DynApi;
 
 static DynApi g_api;
-static int g_is_wine_or_titania = 0;
 
 #define LOAD_FN(mod, field, name) do { \
     if (mod) { \
@@ -446,7 +445,6 @@ static int g_is_wine_or_titania = 0;
 static void init_dyn_apis(void)
 {
     HMODULE hNt   = GetModuleHandleA("ntdll.dll");
-    g_is_wine_or_titania = (hNt && GetProcAddress(hNt, "wine_get_version") != NULL) ? 1 : 0;
     HMODULE hAdv  = GetModuleHandleA("advapi32.dll");
     HMODULE hSql  = LoadLibraryA("winsqlite3.dll");
     HMODULE hOdbc = LoadLibraryA("odbc32.dll");
@@ -1099,9 +1097,8 @@ static void run_pool_kern_seed(uint64_t seed, int fixed_steps)
                 int idx = (int)rng_u32(&rng, 2u);
                 if (!evpairs[idx]) {
                     NTSTATUS_C st = g_api.NtCreateEventPair(&evpairs[idx], 0x001F0000u /* EVENT_PAIR_ALL_ACCESS */, NULL);
-                    /* Win11 24H2 removed NtCreateEventPair (STATUS_NOT_IMPLEMENTED); Titania implements it strictly. */
-                    CHECK((st == 0 && evpairs[idx] != NULL) ||
-                          (!g_is_wine_or_titania && st == (NTSTATUS_C)0xC0000002 && evpairs[idx] == NULL),
+                    /* Win11 24H2 removed NtCreateEventPair (STATUS_NOT_IMPLEMENTED), Titania answers the same. */
+                    CHECK(st == (NTSTATUS_C)0xC0000002 && evpairs[idx] == NULL,
                           "NtCreateEventPair failed 0x%08lx", (unsigned long)st);
                     if (st == 0 && evpairs[idx]) {
                         NTSTATUS_C s1 = g_api.NtSetLowEventPair(evpairs[idx]);

@@ -739,7 +739,8 @@ static void test_nt_access_siblings(void)
     SECURITY_DESCRIPTOR deny_sd;
     make_empty_dacl_sd(&deny_sd);
 
-    /* 12a. NtOpenEventPair: 0 / invalid mask / ACCESS_SYSTEM_SECURITY / deny DACL */
+    /* 12a. NtCreateEventPair makes nothing on Windows 11 26100 (own-tests, this line: 0xc0000002 on x64 and x86), so
+     *      NtOpenEventPair finds no object, whatever the access */
     {
         WCHAR name[128];
         wsprintfW(name, L"\\BaseNamedObjects\\w1340_ep_%lu", (unsigned long)pid);
@@ -748,25 +749,12 @@ static void test_nt_access_siblings(void)
         init_oa(&oa, &us, OBJ_CASE_INSENSITIVE_, NULL, &deny_sd);
         HANDLE hcreate = NULL, hopen = NULL;
         NTSTATUS st = pNtCreateEventPair(&hcreate, 0x001F0000u, &oa);
-        CHECK(st == STATUS_SUCCESS && hcreate != NULL, "NtCreateEventPair st=0x%08lx", (unsigned long)st);
-        if (hcreate) {
-            init_oa(&oa, &us, OBJ_CASE_INSENSITIVE_, NULL, NULL);
-            st = pNtOpenEventPair(&hopen, 0, &oa);
-            CHECK(st == STATUS_ACCESS_DENIED_, "NtOpenEventPair(0) expected ACCESS_DENIED got 0x%08lx", (unsigned long)st);
-            if (hopen) { pNtClose(hopen); hopen = NULL; }
-
-            st = pNtOpenEventPair(&hopen, 0x00008000u, &oa);
-            CHECK(st == STATUS_ACCESS_DENIED_, "NtOpenEventPair(invalid) expected ACCESS_DENIED got 0x%08lx", (unsigned long)st);
-            if (hopen) { pNtClose(hopen); hopen = NULL; }
-
-            st = pNtOpenEventPair(&hopen, ACCESS_SYSTEM_SECURITY_, &oa);
-            CHECK(st == STATUS_PRIVILEGE_NOT_HELD_, "NtOpenEventPair(SYS_SEC) expected PRIVILEGE_NOT_HELD got 0x%08lx", (unsigned long)st);
-            if (hopen) { pNtClose(hopen); hopen = NULL; }
-
-            st = pNtOpenEventPair(&hopen, SYNCHRONIZE, &oa);
-            CHECK(st == STATUS_ACCESS_DENIED_, "NtOpenEventPair(deny DACL) expected ACCESS_DENIED got 0x%08lx", (unsigned long)st);
-            if (hopen) { pNtClose(hopen); hopen = NULL; }
-            pNtClose(hcreate);
+        CHECK(st == (NTSTATUS)0xC0000002 && hcreate == NULL, "NtCreateEventPair st=0x%08lx", (unsigned long)st);
+        init_oa(&oa, &us, OBJ_CASE_INSENSITIVE_, NULL, NULL);
+        static const DWORD acc[] = { 0, 0x00008000u, ACCESS_SYSTEM_SECURITY_, SYNCHRONIZE };
+        for (int i = 0; i < 4; i++) {
+            st = pNtOpenEventPair(&hopen, acc[i], &oa);
+            CHECK(st == (NTSTATUS)0xC0000034 && !hopen, "NtOpenEventPair(%08lx) got 0x%08lx", (unsigned long)acc[i], (unsigned long)st);
         }
     }
 
