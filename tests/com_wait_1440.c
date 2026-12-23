@@ -13,11 +13,13 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL [%s:%d]: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
+static HWND wnd;
+static HANDLE acked;   /* the window handled a WM_DDE_ACK */
 static char got[200];   /* the messages the window handled, or the ones left in the queue */
 static void note(char *s, UINT m) { size_t n = strlen(s); if (n < 180) sprintf(s + n, " %x", m); }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
-    if ((m >= WM_DDE_FIRST && m <= WM_DDE_LAST) || m >= WM_USER) { note(got, m); return 0; }
+    if ((m >= WM_DDE_FIRST && m <= WM_DDE_LAST) || m >= WM_USER) { note(got, m); if (m == WM_DDE_ACK) SetEvent(acked); return 0; }
     return DefWindowProcW(h, m, w, l);
 }
 /* everything still queued, WM_QUIT with its exit code */
@@ -27,13 +29,12 @@ static const char *rest(void)
     MSG m;
     left[0] = 0;
     while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {
-        if (m.hwnd && m.message != WM_QUIT && m.message < WM_DDE_FIRST) { DispatchMessageW(&m); continue; }   /* the system's own */
+        if (m.hwnd && m.message != WM_QUIT && (m.hwnd != wnd || m.message < WM_DDE_FIRST)) { DispatchMessageW(&m); continue; }   /* the system's own, and COM's window's */
         note(left, m.message);
         if (m.message == WM_QUIT) sprintf(left + strlen(left), "(%d)", (int)m.wParam);
     }
     return left;
 }
-static HWND wnd;
 static DWORD main_tid;
 
 static void test_rows(void)
@@ -67,7 +68,7 @@ static DWORD WINAPI quit_then_dde(void *p)
     PostThreadMessageW(main_tid, WM_QUIT, 7, 0);
     SendMessageW(wnd, WM_USER + 5, 0, 0);
     PostMessageW(wnd, WM_DDE_ACK, 0, 0);
-    Sleep(20);
+    WaitForSingleObject(acked, 2000);   /* the wait must not end before it had the chance to handle it */
     SetEvent(done);
     return 0;
 }
@@ -77,7 +78,7 @@ static void test_quit(void)
     DWORD ix = 99;
     FILETIME c, x, k0, u0, k1, u1;
     MSG m;
-    rest(); got[0] = 0;
+    rest(); got[0] = 0; ResetEvent(acked);
     HANDLE t = CreateThread(NULL, 0, quit_then_dde, NULL, 0, NULL);
     HRESULT hr = CoWaitForMultipleHandles(0, 5000, 1, &done, &ix);
     CHECK(hr == S_OK && ix == 0, "WM_QUIT during the wait: %#lx, index %lu", hr, ix);
@@ -243,6 +244,7 @@ int main(void)
     RegisterClassW(&wc);
     wnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, NULL, NULL, wc.hInstance, NULL);
     done = CreateEventW(NULL, FALSE, FALSE, NULL);
+    acked = CreateEventW(NULL, FALSE, FALSE, NULL);
     test_rows();
     test_quit();
     test_calls();

@@ -2090,11 +2090,9 @@ bool orpc::run_sta_calls(void)
 {
     Apt *a = my_apt;
     if (!a) return false;
-    pthread_mutex_lock(&a->lock);
-    bool any = !a->q.empty();
-    pthread_mutex_unlock(&a->lock);
-    if (any) drain(a, true);   /* each call leaves the queue before it runs, without the lock; its WM_ORPC finds nothing then */
-    return any;
+    { tt::ScopedLock l(a->lock); if (a->q.empty()) return false; }
+    drain(a, true);   /* each call leaves the queue before it runs, without the lock; its WM_ORPC finds nothing then */
+    return true;
 }
 namespace {
 struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
