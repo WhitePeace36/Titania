@@ -123,6 +123,8 @@ static void file_cleanup(tt_object *o)
     if (check_reparse_del) {
         tt::Malloc<char> dp(tt_file_path_dup(o));
         if (dp) del_path = dp.get();
+        extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
+        if (dp) tt_tx_stage_gone(nullptr, dp, 2, true);   /* however this handle was opened; from here on it is a disposition of the file */
     }
     tt_share_close(o);
     o->u.file.delete_on_close = o->u.file.posix_delete = false;   /* the name may be a new file's from now on */
@@ -1328,8 +1330,6 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     tt_set_last_error(0);
     HANDLE h = tt_handle_alloc_access(o, granted);
     if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);
-    if (flags & FILE_FLAG_DELETE_ON_CLOSE) tt_tx_stage_gone(nullptr, up, 1, true);
     if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     return h;
 }

@@ -1482,6 +1482,7 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationByName(OBJECT_ATTRIBUTES_ *oa, IOSB
     tt_NtClose(h);
     return st;
 }
+extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
 static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
 {
     NTSTATUS pst = 0;
@@ -1557,6 +1558,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteFile(OBJECT_ATTRIBUTES_ *oa)
     }
     extern DWORD tt_share_delete_path(const char *path, bool dir);
     DWORD err = tt_share_delete_path(del_path, is_dir);
+    if (!err && oac.name.empty()) tt_tx_stage_gone(nullptr, del_path, 1, true);   /* the file of the handle in RootDirectory */
     free(up);
     if (!err) return ST_SUCCESS;
     if (is_dir && err == 145 /* ERROR_DIR_NOT_EMPTY */) return ST_SUCCESS;   /* Win11 NtDeleteFile opens DELETE_ON_CLOSE and closes */
@@ -1989,7 +1991,6 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
         trace_query_info_file(h, cls, st, io, __builtin_return_address(0));
     return st;
 }
-extern void tt_tx_stage_gone(tt_object *o, const char *path, uint8_t how, bool gone);   /* kernel32_p3_ext.cpp */
 static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {
     NTSTATUS pst = 0;
@@ -2119,7 +2120,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         extern NTSTATUS tt_file_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_file_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;
-        tt_tx_stage_gone(o.get(), nullptr, 2, dflags & 1u);
+        tt_tx_stage_gone(o.get(), nullptr, dflags & 8u ? 1 : 2, dflags & 1u);   /* ON_CLOSE is the handle's DELETE_ON_CLOSE */
         break;
     }
     case 16: {                                                                                                                 /* FileModeInformation */
