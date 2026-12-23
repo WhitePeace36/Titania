@@ -604,7 +604,7 @@ if command -v wixl >/dev/null 2>&1; then
     out=$(TITANIA_VCREDIST=0 runp "$P" regenv.exe load PhysXLoader.dll | tr -d '\r')
     new=$(TITANIA_VCREDIST=0 runp "$P" regenv.exe get PATH | tr -d '\r')   # what a new process gets: the registry's
     ck "physx installed but not in this process's PATH: the loader reads the registry's Path again and finds it" \
-        'printf "%s" "$out" | grep -q "^LOADED PhysXLoader.dll" && printf "%s" "$out" | grep -qxF "$new" && printf "%s" "$new" | grep -qix "PATH=C:.windows.system32;.*;C:.Program Files (x86).NVIDIA Corporation.PhysX.Common.\{0,1\}" || { printf "%s\n%s\n" "$out" "$new"; false; }'
+        'printf "%s" "$out" | grep -q "^LOADED PhysXLoader.dll" && printf "%s" "$out" | grep -qxF "$new" && printf "%s" "$new" | grep -qixF "PATH=C:\\windows\\system32;C:\\windows;C:\\windows\\System32\\Wbem;C:\\windows\\System32\\WindowsPowerShell\\v1.0\\;C:\\windows\\System32\\OpenSSH\\;C:\\Program Files (x86)\\NVIDIA Corporation\\PhysX\\Common\\" || { printf "%s\n%s\n" "$out" "$new"; false; }'
     ck "...and a variable the program removed stays removed" 'printf "%s" "$out" | grep -qx "RE_DIR unset"'
     phx "$P" physx.msi; rc=$?
     ck "physx: a second run installs nothing" '[ $rc -eq 0 ] && grep -q "x86: 9.14.0702 is already installed" "$T/out"'

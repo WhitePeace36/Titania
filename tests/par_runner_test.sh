@@ -171,6 +171,9 @@ ck "the waiting of Titania's clock threads does not count" 'python3 -I -c "impor
 import os, threading; pid, name = os.getpid(), \"/proc/thread-self/comm\"; go, end = threading.Event(), threading.Event()
 def clock(): open(name, \"w\").write(\"tt-kuser\"); go.set(); end.wait()
 t = threading.Thread(target=clock); t.start(); go.wait(); seen = queued(pid); end.set(); assert list(seen) == [str(pid)], seen"'
+ck "a thread name cut inside a character is no error of the runner (TTIME-8)" 'python3 -I -c "import sys; sys.path.insert(0, \"tests\"); from par_run import queued
+import os; open(\"/proc/self/comm\", \"wb\").write(b\"fourteen bytes\\xc3\"); assert open(\"/proc/self/comm\", \"rb\").read()[-2:] == b\"\\xc3\\n\"
+seen = queued(os.getpid()); assert list(seen) == [str(os.getpid())], seen"'
 grep -v '^#' tests/long_entries.txt >"$D/long"
 ck "tests/long_entries.txt names entries of run_tests.sh" \
     '! grep -vxF "$(grep -oE "(run|run_serial|run_dxvk) \"[^\"]*" tests/run_tests.sh | sed "s/^[^\"]*\"//; s/ (.*//")" "$D/long"'

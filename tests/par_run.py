@@ -162,8 +162,8 @@ def queued(pid):
         p = todo.pop()
         try:
             for t in os.listdir(f'/proc/{p}/task'):
-                with open(f'/proc/{p}/task/{t}/schedstat') as f, open(f'/proc/{p}/task/{t}/comm') as name:
-                    if name.read() != 'tt-kuser\n':
+                with open(f'/proc/{p}/task/{t}/schedstat') as f, open(f'/proc/{p}/task/{t}/comm', 'rb') as name:
+                    if name.read() != b'tt-kuser\n':   # bytes: a name is cut after 15, also inside a character
                         seen[t] = [int(x) for x in f.read().split()[:2]]
                 with open(f'/proc/{p}/task/{t}/children') as f:
                     todo += f.read().split()
