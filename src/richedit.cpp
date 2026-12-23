@@ -225,7 +225,7 @@ struct re {
     CF def_cf;                     /* SCF_DEFAULT */
     PF def_pf;
     CF ins_cf;                     /* the format typed text gets */
-    DWORD event_mask = 0, change_mask = 0;   /* change_mask: event_mask as the parent's EN_CHANGE handler got it */
+    DWORD event_mask = 0;
     bool auto_url = false;
     bool modified = false;
     long limit = 32767;
@@ -1090,6 +1090,7 @@ void paint(re *e, HDC dc)
 
 void notify_selchange(re *e)
 {
+    tt_undo_left();
     if (e->dead || !(e->event_mask & ENM_SELCHANGE) || e->in_notify) return;
     SELCHANGE_ sc = {};
     sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
@@ -1111,13 +1112,10 @@ void notify_changed(re *e)
         if (e->dead) return;
     }
     if (e->event_mask & ENM_CHANGE) {
-        DWORD during;
-        {
-            tt::UnwindUndo on_unwind(e, [](void *p) { re *e = (re *)p; if (e->event_mask == e->change_mask) e->event_mask |= ENM_CHANGE; });
-            e->event_mask &= ~(DWORD)ENM_CHANGE;
-            during = e->change_mask = e->event_mask;
-            notify_cmd(e, EN_CHANGE);
-        }
+        /* (an exception out of the parent's procedure leaves it masked: recorded on Windows 11) */
+        e->event_mask &= ~(DWORD)ENM_CHANGE;
+        DWORD during = e->event_mask;
+        notify_cmd(e, EN_CHANGE);
         if (e->dead) return;
         if (e->event_mask == during) e->event_mask |= ENM_CHANGE;   /* unless the parent set a new mask meanwhile */
     }
