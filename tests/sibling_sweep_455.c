@@ -302,7 +302,8 @@ static void test_vm_parity(const char *exe)
     CHECK(pNpvm && pNfvm);
 
     /* M5 + H6: TABLE_PAGE at 0x7FFE1000 is hidden as MEM_FREE on x64 and NtProtectVirtualMemory rejects it;
-     * on i386 non-LAA, user space ends at 2 GiB (0x7FFEFFFF) so >= 0x80000000 is rejected. */
+     * on i386 non-LAA, user space ends at 2 GiB (0x7FFEFFFF): NtProtectVirtualMemory rejects what is above, VirtualQuery
+     * shows it as reserved (Win11 26100, q1440.vm.nolaa.VirtualQuery.80000000). */
     MEMORY_BASIC_INFORMATION mbi;
 #ifdef _WIN64
     if (VirtualQuery((void *)(uintptr_t)0x7FFE1000u, &mbi, sizeof mbi) == sizeof mbi) {
@@ -314,8 +315,8 @@ static void test_vm_parity(const char *exe)
     CHECK_EQ(pNpvm(GetCurrentProcess(), &tp, &tsz, PAGE_READWRITE, &oldp), ST_CONFLICTING_ADDRS);
 #else
     SetLastError(0);
-    CHECK_EQ(VirtualQuery((void *)(uintptr_t)0x80000000u, &mbi, sizeof mbi), 0u);
-    CHECK_EQ(GetLastError(), ERROR_INVALID_PARAMETER);
+    CHECK_EQ(VirtualQuery((void *)(uintptr_t)0x80000000u, &mbi, sizeof mbi), sizeof mbi);
+    CHECK_EQ(GetLastError(), 0u);
     void *hi = (void *)(uintptr_t)0x80000000u;
     SIZE_T hisz = 0x1000;
     ULONG oldp = 0;
@@ -339,11 +340,19 @@ static void test_vm_parity(const char *exe)
     CHECK_EQ(consec_free, 0);
 
 #ifndef _WIN64
-    /* M7: i386 non-LAA VirtualQuery above 2 GiB must fail with ERROR_INVALID_PARAMETER */
-    SetLastError(0);
-    CHECK(VirtualQuery((void *)(uintptr_t)0x80000000u, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
-    SetLastError(0);
-    CHECK(VirtualQuery((void *)(uintptr_t)0xF7000000u, &mbi, sizeof mbi) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* M7: i386 non-LAA VirtualQuery above 2 GiB: one reserved region up to FFFF0000 (rows as above, .80010000, .FFFE0000) */
+    static const uintptr_t above[] = { 0x80000000u, 0xF7000000u };
+    for (int i = 0; i < 2; i++) {
+        memset(&mbi, 0xCC, sizeof mbi);
+        SetLastError(0);
+        CHECK(VirtualQuery((void *)above[i], &mbi, sizeof mbi) == sizeof mbi && GetLastError() == 0);
+        CHECK(mbi.BaseAddress == (void *)above[i] && mbi.AllocationBase == (void *)(uintptr_t)0x7FFF0000u);
+        CHECK_EQ(mbi.AllocationProtect, PAGE_READONLY);
+        CHECK_EQ(mbi.RegionSize, 0xFFFF0000u - above[i]);
+        CHECK_EQ(mbi.State, MEM_RESERVE);
+        CHECK_EQ(mbi.Protect, 0u);
+        CHECK_EQ(mbi.Type, MEM_PRIVATE);
+    }
 #endif
 
     /* L1: NtProtectVirtualMemory validates ProcessHandle before protection flags */
