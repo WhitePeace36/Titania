@@ -497,7 +497,8 @@ static void comctl32_v6_win_path(char *out, size_t outsz)
     snprintf(out, outsz, "C:\\windows\\WinSxS\\%s%016llx\\comctl32.dll", key, (unsigned long long)h);
 }
 
-static void module_link(tt_module *m, bool redirected = false)
+/* dependency: loaded because another module needs it, not by LoadLibrary */
+static void module_link(tt_module *m, bool redirected = false, bool dependency = false)
 {
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)tt_heap_alloc(sizeof *e, true);
@@ -508,6 +509,7 @@ static void module_link(tt_module *m, bool redirected = false)
     for (const WCHAR *p = m->win_path; *p; p++) if (*p == '\\') bn = p + 1;
     make_ustr(&e->BaseDllName, bn);
     bool is_ntdll = m->builtin && strcasecmp(m->name, "ntdll.dll") == 0;
+    const bool is_kernelbase = m->builtin && !strcasecmp(m->name, "kernelbase.dll");   /* kernel32 brings it */
     ULONG flags = LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES;
     ULONG stamp = 0;
     if (m->base) {
@@ -517,7 +519,8 @@ static void module_link(tt_module *m, bool redirected = false)
         if (TT_64 && (m->npdata > 0 || pe_dir(m->base, DIR_EXCEPTION)->Size > 0)) flags |= LDRP_IN_EXCEPTION_TABLE;
     }
     /* Win11 26100 LDR_DATA_TABLE_ENTRY.Flags & 0x000840EC:
-     * ntdll=0x0000C4 (LoadReason=0), main EXE=0x0000CC (LoadReason=4), kernel32/builtins=0x0800CC (LoadReason=4). */
+     * ntdll=0x0000C4, main EXE=0x0000CC, kernel32/builtins=0x0800CC. LoadReason (sweep274): 4 for the main EXE, kernel32
+     * and what LoadLibrary names, 0 for ntdll and what another module imports. */
     if (m == tt_main_module)
         flags |= LDRP_IMAGE_DLL | LDRP_LOAD_NOTIFICATIONS_SENT;
     else if (m->builtin)
@@ -527,10 +530,11 @@ static void module_link(tt_module *m, bool redirected = false)
     if (redirected) flags |= LDRP_REDIRECTED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
-    e->OriginalBase = m->original_base ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
+    /* the ImageBase of the header as Windows' memory manager maps it: a system DLL's is where it lies (sweep274) */
+    e->OriginalBase = m->original_base && !m->builtin ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
     e->LoadTime = ldr_now_filetime();
     e->BaseNameHashValue = ldr_hash_base_name(e->BaseDllName);
-    e->LoadReason = (is_ntdll || (!m->builtin && m != tt_main_module && loading_exe_imports))
+    e->LoadReason = (is_ntdll || is_kernelbase || dependency || (!m->builtin && m != tt_main_module && loading_exe_imports))
                     ? (ULONG)LoadReasonStaticDependency : (ULONG)LoadReasonDynamicLoad;
     LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
@@ -564,7 +568,11 @@ static void module_link(tt_module *m, bool redirected = false)
 #endif
     ldr_addr_insert(e);
     m->ldr = e;
-    tt_module_sync_loadcount(m);
+    ldr_sync_refs(m);
+    if (m->builtin) {   /* sweep274: -1 for these three, 6 for every other system DLL, however often it was loaded */
+        e->LoadCount = is_ntdll || is_kernelbase || !strcasecmp(m->name, "kernel32.dll") ? 0xFFFF : 6;
+        e->ReferenceCount = 1;
+    }
     m->next = NULL;
     tt_module **pp = &tt_modules;
     while (*pp) pp = &(*pp)->next;
@@ -5097,7 +5105,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
-static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr)
+static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
@@ -5440,7 +5448,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->tls_index = -1;
     m->refcount = 1;
     m->initialized = true;
-    module_link(m, cc6);
+    module_link(m, cc6, dependency);
     if (cc6) __atomic_store_n(&comctl32_v6_mod, m, __ATOMIC_RELEASE);
     else if (!strcmp(lname_noext, "comctl32")) __atomic_store_n(&comctl32_v5_mod, m, __ATOMIC_RELEASE);
     /* initialised as it is loaded: on the initialisation order list now, KERNELBASE before kernel32 as on Windows
@@ -6175,7 +6183,7 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -6219,7 +6227,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
     auto take = [&](tt_module *m) {
         int prev = m->refcount++;
-        tt_module_sync_loadcount(m);
+        ldr_sync_refs(m);
         if (m->builtin && prev == 0) { builtin_listed(m, true); notify_dll(m, 1); }
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
@@ -6302,7 +6310,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                             o = tt::find_module_by_addr_locked(ib);
                     }
                     free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -6396,7 +6404,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                     o = tt::find_module_by_addr_locked(ib);
             }
             free(rp);
-            if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -6466,7 +6474,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             /* nothing to initialise, ever: init_module_rec leaves it off InInitializationOrderModuleList and without
              * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
             if (no_resolve) m->initialized = true;
-            module_link(m);
+            module_link(m, false, dependency);
             /* Win11 26100 keeps LoadReason == LoadReasonDynamicLoad (4) for DONT_RESOLVE_DLL_REFERENCES. */
             if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
@@ -6544,7 +6552,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
-        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) { builtin_listed(m, true); notify_dll(m, 1); } }   /* by path: loaded already */
+        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; ldr_sync_refs(m); if (prev == 0) { builtin_listed(m, true); notify_dll(m, 1); } }   /* by path: loaded already */
         else {
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
@@ -6554,7 +6562,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                     }
                 }
             }
-            m = builtin_module(blname, ags_file);
+            m = builtin_module(blname, ags_file, dependency);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
@@ -6686,7 +6694,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
-            tt_module_sync_loadcount(t);
+            ldr_sync_refs(t);
             fwd_sink->push_back({ owner, t, false });
         }
     }
@@ -8713,7 +8721,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         DWORD err = 0;
         tt_module *prev_importer = sxs_importer;
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
-        tt_module *dep = tt_load_library(dll, &err);
+        tt_module *dep = tt_load_library_impl(dll, &err, false, true);
         sxs_importer = prev_importer;
         if (dep && dep != m) loaded_deps.push_back(dep);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
@@ -8802,7 +8810,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 ld->from = from_dag;
                 csl_append(&from_dag->DependenciesTail, &ld->to_entry);
                 csl_append(&to_dag->IncomingDependenciesTail, &ld->from_entry);
-                tt_module_sync_loadcount(dep);
+                ldr_sync_refs(dep);
             }
         }
     }

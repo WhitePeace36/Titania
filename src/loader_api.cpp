@@ -97,12 +97,12 @@ static HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0,
                 pthread_mutex_lock(&tt_loader_lock);
                 hooked_builtin_drop(m);
                 if (m->refcount > 0 && --m->refcount == 0) {
-                    tt_module_sync_loadcount(m);
+                    ldr_sync_refs(m);
                     notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
                     builtin_listed(m, false);
                     if (m->ldr) m->ldr->EntryPoint = m->entry;
                 } else {
-                    tt_module_sync_loadcount(m);
+                    ldr_sync_refs(m);
                 }
                 pthread_mutex_unlock(&tt_loader_lock);
                 load_init_status = 0xC0000142 /* STATUS_DLL_INIT_FAILED */;
@@ -212,7 +212,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = find_live_module_by_name_locked(name);
-        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && loaded->refcount > 0 && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; ldr_sync_refs(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = NULL;
     if (bare) {
@@ -249,7 +249,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
             }
         }
         free(rp);
-        if (loaded) { loaded->refcount++; tt_module_sync_loadcount(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
+        if (loaded) { loaded->refcount++; ldr_sync_refs(loaded); free(path); return loaded->base; }   /* this file, mapped as an image */
     }
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -733,10 +733,10 @@ void tt_loader::release_module(tt_module *m)
 {
     if (m->unloading) return;
     module_releases++;
-    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
+    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; ldr_sync_refs(m); return; }
     if (m->builtin) {
         if (m->refcount > 0 && --m->refcount == 0) {
-            tt_module_sync_loadcount(m);
+            ldr_sync_refs(m);
             bool was_hooked = hooked_builtin_drop(m);
             if (m->ldr && m->ldr->EntryPoint && m->ldr->EntryPoint != m->entry && was_hooked) {
                 typedef BOOL (WINAPI *dllmain_t)(HMODULE, DWORD, void *);
@@ -751,11 +751,11 @@ void tt_loader::release_module(tt_module *m)
             if (m->ldr) m->ldr->EntryPoint = m->entry;
             return;
         }
-        tt_module_sync_loadcount(m);
+        ldr_sync_refs(m);
         return;
     }
-    if (--m->refcount > 0) { tt_module_sync_loadcount(m); return; }
-    tt_module_sync_loadcount(m);
+    if (--m->refcount > 0) { ldr_sync_refs(m); return; }
+    ldr_sync_refs(m);
     unload_module(m);
 }
 /* FreeLibrary / LdrUnloadDll: false for a handle that is no loaded module */
@@ -1006,7 +1006,7 @@ static WINAPI __attribute__((noinline)) BOOL module_handle_ex_slow(DWORD flags, 
         if (m && m->base == (uint8_t *)h && !module_dying(m) && !(m->builtin && m->refcount <= 0)) {
             if (flags & 1 /* PIN */) m->pinned = true;
             else m->refcount++;
-            tt_module_sync_loadcount(m);
+            ldr_sync_refs(m);
         } else if (!null_name) {
             h = NULL;
         }
