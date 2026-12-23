@@ -302,11 +302,14 @@ char *tt_w2u(const WCHAR *w, int len)
     int wl = len < 0 ? (int)tt_wcslen(w) : len;
     int n = tt_utf16_to_utf8(w, wl, NULL, 0);
     char *s = ((char*)malloc(n + 1));
-    /* w may be the program's: when another thread changed it since the count, count and convert again */
-    while (__builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {
+    if (__builtin_expect(tt_utf16_to_utf8(w, wl, s, n) != n, 0)) {   /* another thread changes the program's string since the count: from a copy */
         free(s);
-        n = tt_utf16_to_utf8(w, wl, NULL, 0);
-        s = (char *)malloc(n + 1);
+        WCHAR *c = (WCHAR *)malloc((size_t)wl * 2 + 2);
+        for (int i = 0; i < wl; i++) c[i] = ((const volatile WCHAR *)w)[i];   /* (memcpy can go by bytes: a half of each of two characters, a 0 even) */
+        n = tt_utf16_to_utf8(c, wl, NULL, 0);
+        s = (char *)calloc(n + 1, 1);
+        tt_utf16_to_utf8(c, wl, s, n);
+        free(c);
     }
     s[n] = 0;
     return s;
@@ -318,10 +321,14 @@ WCHAR *tt_u2w(const char *s, int len)
     int sl = len < 0 ? (int)strlen(s) : len;
     int n = tt_utf8_to_utf16(s, sl, NULL, 0);
     WCHAR *w = ((WCHAR*)malloc((n + 1) * 2));
-    while (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
+    if (__builtin_expect(tt_utf8_to_utf16(s, sl, w, n) != n, 0)) {   /* as in tt_w2u */
         free(w);
-        n = tt_utf8_to_utf16(s, sl, NULL, 0);
-        w = (WCHAR *)malloc((n + 1) * 2);
+        char *c = (char *)malloc((size_t)sl + 1);
+        memcpy(c, s, (size_t)sl);
+        n = tt_utf8_to_utf16(c, sl, NULL, 0);
+        w = (WCHAR *)calloc(n + 1, 2);
+        tt_utf8_to_utf16(c, sl, w, n);
+        free(c);
     }
     w[n] = 0;
     return w;
