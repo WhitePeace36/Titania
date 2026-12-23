@@ -303,8 +303,6 @@ XMM_ENFORCED: Dict[str, Tuple[str, ...]] = {
         "tt_EnterSynchronizationBarrier",
         "tt_InitializeSynchronizationBarrier",
         "tt_DeleteSynchronizationBarrier",
-        "tt_RtlQueryPerformanceCounter",
-        "tt_RtlQueryPerformanceFrequency",
         "tt_RtlQueryUnbiasedInterruptTime",
         "tt_RtlGetSystemTimePrecise",
         "tt_RtlFlsGetValue",
