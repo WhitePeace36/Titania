@@ -583,6 +583,8 @@ static DWORD WINAPI second_thread(void *u)
 static void *silent_buf[5];
 static void silent_leave(const char *w) { if (!strcmp(w, "Release") && !asked++) __builtin_longjmp(silent_buf, 1); }
 static __attribute__((noinline)) void silent(int all) { if (!__builtin_setjmp(silent_buf)) { destroys((void *)(INT_PTR)all); CHECK(!"came back"); } }
+/* from a function whose large frame covers the one that was left */
+static __attribute__((noinline)) HRESULT deep_descriptor(void) { char room[65536]; __asm__ volatile("" :: "r"(room) : "memory"); HRESULT hr = SafeArrayDestroyDescriptor(arr); __asm__ volatile("" :: "r"(room) : "memory"); return hr; }
 static void *main_fiber; static SAFEARRAY *fiber_arr[2]; static int parked;
 static void park(const char *w) { if (!strcmp(w, "Release") && parked) SwitchToFiber(main_fiber); }
 static void WINAPI fiber_destroys(void *k) { SafeArrayDestroy(fiber_arr[(INT_PTR)k]); fiber_arr[(INT_PTR)k] = NULL; SwitchToFiber(main_fiber); }
@@ -642,6 +644,16 @@ static void owner(void)
         if (all) CHECK(SafeArrayRedim(arr, &one) == S_OK);
         CHECK(SafeArrayDestroy(arr) == S_OK && freed(desc)); all_released(__LINE__);
     }
+    /* the same with a block of the program, which frees it: the next exception that is reported writes nothing there */
+    CHECK(SafeArrayAllocDescriptor(1, &arr) == S_OK && (pv = HeapAlloc(GetProcessHeap(), 0, mine_size))); if (!arr || !pv) return;
+    arr->fFeatures = FADF_UNKNOWN | FADF_STATIC; arr->cbElements = sizeof(IUnknown *); arr->rgsabound[0].cElements = 4; arr->pvData = pv;
+    for (int i = 0; i < 4; i++) { ((IUnknown **)pv)[i] = (IUnknown *)&ob[i]; ob[i].refs = 2; }
+    asked = 0; on_call = silent_leave; silent(0); on_call = NULL;
+    CHECK(asked == 1 && HeapFree(GetProcessHeap(), 0, pv) && deep_descriptor() == S_OK);
+    take_blocks();
+    CHECK(LEFT(RaiseException(0xE0001440, 0, 0, NULL)));
+    check_blocks(__LINE__);
+    for (int i = 0; i < 4; i++) ob[i].refs = 1;
     /* two fibers whose Releases interleave */
     main_fiber = ConvertThreadToFiber(NULL);
     void *f[2];

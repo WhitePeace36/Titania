@@ -1047,6 +1047,7 @@ static void sa_unwound(void *psa)
 {
     SaTail *t = psa && tt_mem_readable(psa, sizeof(SAFEARRAY)) ? sa_tail((SAFEARRAY *)psa) : nullptr;
     if (!t) return;
+    if (t->gone) t->done = 0;   /* a block of the program can be freed by now */
     sa_left((SAFEARRAY *)psa, t);
     if (t->gone) { t->key = 0; tt_heap_free((uint8_t *)psa - 16); }
 }
