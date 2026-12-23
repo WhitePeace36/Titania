@@ -129,6 +129,8 @@ struct {
     void *(*bio_new)(const void *); const void *(*bio_s_mem)(void); long (*bio_ctrl)(void *, int, long, void *);
     int (*bio_read)(void *, void *, int); int (*bio_write)(void *, const void *, int);
     bool bio;
+    void *(*get_ex_data)(const void *, int); int (*set_ex_data)(void *, int, void *);   /* SSL_get_ex_data, SSL_set_ex_data */
+    int revocation = -1;   /* their index: a connection's answer of tt_tls_revocation */
 } ossl;
 struct OsslTrust {
     unsigned gen = 0;
@@ -203,6 +205,10 @@ void ossl_load(void)
     *(void **)&ossl.bio_read = dlsym(cu.lib, "BIO_read");
     *(void **)&ossl.bio_write = dlsym(cu.lib, "BIO_write");
     ossl.bio = ossl.set0_rbio && ossl.set0_wbio && ossl.bio_new && ossl.bio_s_mem && ossl.bio_ctrl && ossl.bio_read && ossl.bio_write;
+    *(void **)&ossl.get_ex_data = dlsym(cu.lib, "SSL_get_ex_data");
+    *(void **)&ossl.set_ex_data = dlsym(cu.lib, "SSL_set_ex_data");
+    if (auto ex = (int (*)(int, long, void *, void *, void *, void *))dlsym(cu.lib, "CRYPTO_get_ex_new_index"); ex && ossl.get_ex_data && ossl.set_ex_data)
+        ossl.revocation = ex(0 /* CRYPTO_EX_INDEX_SSL */, 0, nullptr, nullptr, nullptr, nullptr);
     if (!ossl.peer) tt_log("HTTP: libcurl's OpenSSL lacks the peer certificate functions; WinHTTP certificate queries fail\n");
 }
 bool ossl_ready(void) { pthread_once(&ossl_once, ossl_load); return ossl.ok; }
@@ -1248,9 +1254,12 @@ int on_prereq(void *u, char *primary_ip, char *local_ip, int primary_port, int l
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
-    /* shortcut: asked again for every request on a kept connection (a chain, the list from the disk cache); once per connection when that shows */
     if (r->check_revocation && ((ti && ti->internals) || (eff && !strncasecmp(eff, "https:", 6)))) {
-        DWORD e = tt_tls_revocation(t.certs);
+        /* once per connection, as Windows asks in the handshake; its answer stays with the SSL (1: good) */
+        const bool keeps = ti && ti->internals && ti->backend == CURLSSLBACKEND_OPENSSL && ossl.revocation >= 0;
+        const uintptr_t known = keeps ? (uintptr_t)ossl.get_ex_data(ti->internals, ossl.revocation) : 0;
+        const DWORD e = known ? known == 1 ? 0 : (DWORD)known : tt_tls_revocation(t.certs);
+        if (keeps && !known) ossl.set_ex_data(ti->internals, ossl.revocation, (void *)(uintptr_t)(e ? e : 1));
         if (e && !(r->revocation_offline_ok && e == 0x80092013u /* CRYPT_E_REVOCATION_OFFLINE */)) {
             pthread_mutex_lock(&r->mu);
             r->err = e == 0x80092010u /* CRYPT_E_REVOKED */ ? TT_HTTP_CERT_REVOKED : TT_HTTP_CERT_REV_UNKNOWN;

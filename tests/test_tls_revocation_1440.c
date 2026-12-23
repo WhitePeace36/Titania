@@ -163,6 +163,33 @@ static void channels(void)
     }
 }
 
+/* CLR-55: every request on a kept connection built the chain and read the list again; Windows asks in the handshake only. After the first
+ * request the CA revokes the good server: the connection that is there stays good, a new one is turned away */
+static void kept(void)
+{
+    HINTERNET s = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0), c = WinHttpConnect(s, L"127.0.0.1", port[GOOD], 0), p = WinHttpConnect(s, L"127.0.0.1", plain, 0);
+    for (int k = 0; k < 3; k++) {
+        DWORD on = WINHTTP_ENABLE_SSL_REVOCATION, n, e = 0;
+        char b[64];
+        HINTERNET r = WinHttpOpenRequest(k == 1 ? p : c, L"GET", k == 1 ? L"/revoke" : L"/f", NULL, NULL, NULL, k == 1 ? 0 : WINHTTP_FLAG_SECURE);
+        if (k != 1) CHECK(WinHttpSetOption(r, WINHTTP_OPTION_ENABLE_FEATURE, &on, sizeof on), "ENABLE_FEATURE: %lu", GetLastError());
+        if (!WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 0) || !WinHttpReceiveResponse(r, NULL)) e = GetLastError();
+        else while (WinHttpReadData(r, b, sizeof b, &n) && n) ;
+        WinHttpCloseHandle(r);
+        CHECK(!e, "%s: %lu", k == 0 ? "first request" : k == 1 ? "/revoke" : "second request on the connection", e);
+        if (k == 1) {   /* the new list into the cache, in place of the old one */
+            sprintf(b, "http://127.0.0.1:%d/ca.crl", plain);
+            const CRL_CONTEXT *crl = NULL;
+            CHECK(CryptRetrieveObjectByUrlA(b, CONTEXT_OID_CRL, CRYPT_WIRE_ONLY_RETRIEVAL, 5000, (void **)&crl, NULL, NULL, NULL, NULL) && crl->pCrlInfo->cCRLEntry == 2, "the new list: %lu", GetLastError());
+            if (crl) CertFreeCRLContext(crl);
+        }
+    }
+    WinHttpCloseHandle(c); WinHttpCloseHandle(p); WinHttpCloseHandle(s);
+    STATE st;
+    const DWORD e = get(GOOD, L"/g", TRUE, FALSE, FALSE, &st);
+    CHECK(e == ERROR_WINHTTP_SECURE_FAILURE, "revoked meanwhile, a new connection: %lu", e);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3 + SERVERS) return 2;
@@ -180,6 +207,7 @@ int main(int argc, char **argv)
     winhttp();
     winhttprequest();
     channels();
+    kept();
     if (!fails) printf("TEST_TLS_REVOCATION_1440 OK\n");
     fflush(stdout);
     return fails != 0;
