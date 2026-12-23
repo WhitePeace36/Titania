@@ -829,9 +829,9 @@ static void test_handle_close_hardening(void)
         if (pCch) {
             HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
             SetLastError(0);
-            CHECK(!pCch(ev) && GetLastError() == ERROR_INVALID_HANDLE);
-            CHECK(SetEvent(ev));
-            CloseHandle(ev);
+            /* it closes any handle: Wine kernel32 console.c:1796-1797 (test_DuplicateConsoleHandle) passes on 10.0.26100 */
+            CHECK(pCch(ev) && GetLastError() == 0);
+            CHECK(!SetEvent(ev) && GetLastError() == ERROR_INVALID_HANDLE);
 
             HANDLE cb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
             if (cb && cb != INVALID_HANDLE_VALUE) {
