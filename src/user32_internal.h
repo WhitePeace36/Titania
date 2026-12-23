@@ -629,6 +629,7 @@ WINAPI BOOL tt_RedrawWindow(HWND h, const RECT *r, void *rgn, UINT f);
 WINAPI LRESULT tt_SendMessageW(HWND h, UINT m, WPARAM w, LPARAM l);
 WINAPI BOOL tt_SetCursorPos(int x, int y);
 WINAPI HWND tt_SetFocus(HWND h);
+HWND drop_focus(HWND to);   /* SetFocus(NULL); to: what WM_KILLFOCUS names */
 HWND get_active_window(void);
 WINAPI HWND tt_SetParent(HWND h, HWND p);
 WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);

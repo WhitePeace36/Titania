@@ -374,7 +374,7 @@ struct tt_wl_embed {
     bool placed, mapped, opaque;        /* opaque: the buffer attached last has no alpha */
     bool keep, kept;                    /* the attached frame is a swapchain's / it is kept while unmapped (embed_unmap) */
     unsigned reshown;                   /* kept frames shown again (test hook) */
-    unsigned gen;                       /* subsurfaces made for it: a new one goes on top of its siblings */
+    unsigned gen;                       /* changes with every subsurface made for it, never that of another one: a new one goes on top of its siblings */
     unsigned above_gen;                 /* nested (topic 107): the gen of the embed it was placed above */
 };
 static std::vector<struct tt_wl_embed *> wl_embeds;   /* live ones, under tt_wl_lock */
@@ -509,7 +509,8 @@ bool tt_wl_embed_place(struct tt_wl_embed *e, tt_window *top, RECT pos, RECT vis
         if (ww->vk_surface) wl_subsurface_place_above(e->sub, top_content(ww));
         e->parent = ww->surface; e->parent_serial = ww->surf_serial;
         e->px = e->py = INT_MIN;
-        e->gen++;
+        static unsigned gens;
+        e->gen = ++gens;
         e->above_gen = 0;
     }
     e->placed = on;

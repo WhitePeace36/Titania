@@ -1403,7 +1403,7 @@ HCURSOR tt_set_cursor_internal(HCURSOR c, bool reapply, bool sync_thread)
     bool is_custom = visible && (uintptr_t)c >= 0x10000 &&
                      (!reapply || tt_cursoricon_gen(c) == __atomic_load_n(&current_cursor_gen, __ATOMIC_RELAXED));
     uint64_t epoch = is_custom ? tt_cursoricon_epoch() : 0;
-    if (c == applied && visible == applied_visible) {
+    if (c == applied && visible == applied_visible && !tt_xembed_cursor_taken()) {
         if (!is_custom || epoch == cursor_applied_epoch) return o;
         if (tt_cursoricon_gen(c) == cursor_applied_gen) { cursor_applied_epoch = epoch; return o; }
     }

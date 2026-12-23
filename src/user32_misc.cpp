@@ -2124,22 +2124,25 @@ void tt_user_xembed_parent_shown(HWND eh)
     if (e && !e->destroyed && e->visible && !tt_window_is_unredirected_layered(e)) redraw_tree(e);
 }
 /* the parent's process took the keyboard focus back: the focus under E goes (on its thread) */
+struct xembed_kill { HWND o, f; };   /* o loses the focus to f */
 static void xembed_killfocus_run(void *arg)
 {
-    HWND eh = (HWND)arg;
-    if (embed_root(tt_window_get(focus_hwnd)) == eh) tt_SetFocus(NULL);
+    xembed_kill k = *(xembed_kill *)arg;
+    delete (xembed_kill *)arg;
+    if (embed_root(tt_window_get(focus_hwnd)) == k.o) drop_focus(k.f);
 }
-void tt_user_xembed_killfocus(HWND eh)
+void tt_user_xembed_killfocus(HWND eh, HWND to)
 {
     tt_window *f = tt_window_get(focus_hwnd);
-    if (f && embed_root(f) == eh) tt_post_thread_call(f->thread, xembed_killfocus_run, (void *)eh);
+    if (!f || embed_root(f) != eh) return;
+    xembed_kill *k = new xembed_kill{ eh, to };
+    if (!tt_post_thread_call(f->thread, xembed_killfocus_run, k)) delete k;
 }
 /* the parent's side: a window under an embedded child took the focus (GetFocus returns it, as with the
  * input queues Windows attaches for parent and child threads), or gave it up. Taken only while the
  * parent's toplevel is the active window and the parent and its ancestors are visible and enabled
  * (review 104b M1). The focus window changes at once (keys typed now go to the child, H2); the window of
  * ours that had it gets WM_KILLFOCUS on its thread. */
-struct xembed_kill { HWND o, f; };
 static void xembed_kill_run(void *arg)
 {
     xembed_kill *k = (xembed_kill *)arg;

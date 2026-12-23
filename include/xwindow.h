@@ -190,12 +190,12 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     XE_MOUSE (id: the message, flags: its wParam, offset/stride: the point relative to E's window
  *     origin; WM_MOUSEWHEEL/HWHEEL: the screen point); XE_LEAVE (the pointer left E);
  *     XE_KEY (id: the message, modifier: wParam, point: lParam, stamp: the characters a key-down makes);
- *     XE_KILLFOCUS (P's process took the keyboard focus back); XE_EXPOSE (E is visible again: send the
+ *     XE_KILLFOCUS (P's process took the keyboard focus back; modifier: for this window); XE_EXPOSE (E is visible again: send the
  *     whole frame once more); XE_PARENT (id: P is on screen, WS_VISIBLE up to its toplevel: shown again E paints,
  *     as a child of P's process does; IsWindowVisible(E) follows); XE_SHMBUF (above); XE_FOCUSIN (modifier: the window under E that had the
  *     focus when P's toplevel was deactivated: it gets it back on activation).
  * Swapchains on E (vulkan.cpp) use the presenter channel to P's process with E's HWND: their frames go
- * to the same subsurface (and GDI frames are held back while one presents there). */
+ * to a second subsurface above that of the GDI frames. */
 /* Nested children (topic 107): a window W of a third process C whose parent is a window H of E's process
  * (E itself, or a descendant of E) is composed by P's process too, which owns the whole surface tree. C asks
  * E's process for the channel as usual (HB_WINEMBED); E's process, whose H is embedded elsewhere, does not
@@ -227,7 +227,7 @@ void tt_xembed_capture(HWND e, bool on);
 bool tt_xembed_pointer_inside(void);
 /* user32.cpp, E's process, on the channel's native thread: input for windows under E */
 void tt_user_xembed_input(HWND e, const tt_xp_msg *m);
-void tt_user_xembed_killfocus(HWND e);
+void tt_user_xembed_killfocus(HWND e, HWND to);   /* to: the window that gets the focus, NULL: none */
 /* user32.cpp, P's process (native thread): a window under an embedded child took the keyboard focus (focus)
  * or gave it up (NULL); P's focus window is told */
 int tt_user_xembed_focus_changed(HWND parent, HWND focus);   /* 1 taken, 0 refused (P hidden or disabled), -1 refused: P's toplevel is not active */
@@ -266,19 +266,20 @@ bool tt_xembed_route_mouse(HWND top, POINT screen, UINT msg, WPARAM wp, bool cap
 bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc);
 void tt_xembed_pointer_left(void);
 bool tt_xembed_owns_child(HWND h);        /* h belongs to a process with a child embedded here */
-bool tt_xembed_take_focus(HWND focus);     /* SetFocus in P's process: an embedded child had it (it is told) */
+bool tt_xembed_take_focus(HWND focus);     /* SetFocus(focus) in P's process: an embedded child had it (it is told) */
+bool tt_xembed_cursor_taken(void);         /* P's process sets a cursor of its own: an embedded child's showed until now */
 /* P's process: its toplevel top got (true) or lost the compositor's keyboard focus. Losing it: an embedded
  * child under it loses the focus and the capture (remembered). Getting it: the child that had the focus
  * gets it back; returns that window (another process's), NULL: none */
 HWND tt_xembed_activate(HWND top, bool active);
 enum { XEMBED_MAX_PEER = 64, XEMBED_MAX = 256 };   /* live embedded children per process / in all */
 /* test hook: the pixel E's process last committed at a point of P's toplevel surface, through the
- * embed (-1: none there); [1] frames committed on embeds of top, [2] shm/dmabuf frames */
+ * embed (-1: none there; x -10: the surface of a swapchain on a child of top: 0 none, 1 there, 2 above its GDI frames); [1] frames committed on embeds of top, [2] shm/dmabuf frames */
 int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4]);
 /* test hook (the child's side): an embed channel for child into parent that sends what a crafted
  * process would (what: 1-4 an XP_BUFFER with a memfd the compositor cannot map writable: write-sealed,
  * future-write-sealed, read-only, hugetlb; 5 XE_FOCUS before any XE_GEOM; 6 XE_CAPTURE without the
- * pointer; 7 a buffer asked for and drawn into; 8: channels until refused; 11: a nested request to process out[3]
+ * pointer; 7 a buffer asked for and drawn into; 8: channels until refused; 12: the channel of a swapchain on child, socket in out[2], 10 closes it; 11: a nested request to process out[3]
  * for child under parent, vouched for by our embedded window out[2]: 1 taken, 0 refused). Returns >= 0 (what it saw:
  * 1 XE_KILLFOCUS came, for 7 the pixel, for 8 the count), -1 failure. */
 int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4]);
