@@ -53,7 +53,7 @@ static void b_do(int k)
     HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
     PF(void, (WINAPI *f))(void) = GET(k == 0 ? g_k32 : k == 1 ? kb : g_nt, k < 2 ? "DebugBreak" : k == 2 ? "DbgBreakPoint" : "DbgUserBreakPoint");
     if (k < 4) { f(); return; }
-    if (k == 4) { PF(void, (WINAPI *g))(DWORD) = GET(g_nt, "DbgBreakPointWithStatus"); g(5); return; }
+    if (k == 4) { PF(void, (WINAPI *g))(DWORD) = GET(g_nt, "DbgBreakPointWithStatus"); if (g) g(5); else SAY(" | not exported"); return; }
     if (k == 12) { DebugBreakProcess(GetCurrentProcess()); Sleep(500); return; }
     b_code = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     memset(b_code, 0x90, 32);
@@ -156,13 +156,10 @@ static void grp_copy(int arg)
         memset(a, 0x11, sizeof *a); memset(d, 0xCC, sizeof *d); d->ContextFlags = arch | (s == 1 ? 0x1F : fl[i]); a->ContextFlags = arch | (s == 1 ? 0x1F : s == 2 ? 0 : fl[i]);
         o_[0] = 0; CALL(copy(d, arch | fl[i], a)); SAY("ContextFlags=%lX written:", d->ContextFlags); d->ContextFlags = 0xCCCCCCCC;
         for (j = 0; j <= (int)sizeof *d; j++) { int w = j < (int)sizeof *d && ((BYTE *)d)[j] == 0x11; if (w && from < 0) from = j; if (!w && from >= 0) { SAY(" %X-%X", from, j); from = -1; } }
-        SAY(" (Dr0 at %X, DebugControl at %X)", (int)offsetof(CONTEXT, Dr0),
+        SAY(" (Dr0 at %X)", (int)offsetof(CONTEXT, Dr0));
 #ifdef _WIN64
-            (int)offsetof(CONTEXT, DebugControl)
-#else
-            0
+        SAY(" (DebugControl at %X)", (int)offsetof(CONTEXT, DebugControl));
 #endif
-        );
         ROW("%s", o_);
     }
 }
