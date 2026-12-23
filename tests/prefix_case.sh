@@ -42,7 +42,9 @@ out=$(run ttwine.dll)
 ck "a native DLL in the prefix's $ARCHDIR loads by name ($out)" 'printf "%s" "$out" | grep -qix "LOADED C:.windows.$ARCHDIR.ttwine.dll"'
 ck "no SysWOW64 beside Wine's syswow64" '[ ! -e "$W/SysWOW64" ] && [ "$(ls "$W" | grep -ci "^syswow64$")" = 1 ] && [ -d "$W/syswow64" ] && [ ! -L "$W/syswow64" ]'
 out=$(run 'C:\windows\system32\ttwine.dll')
-ck "a system32 path loads from $ARCHDIR ($out)" 'printf "%s" "$out" | grep -qix "LOADED C:.windows.$ARCHDIR.ttwine.dll"'
+# (32-bit: the file in system32 is no PE file, so what loaded is syswow64's; its name keeps System32, as on Windows 11 26100
+# x86, q1440.load.*)
+ck "a system32 path loads from $ARCHDIR ($out)" 'printf "%s" "$out" | grep -qix "LOADED C:.windows.system32.ttwine.dll"'
 # Wine's own builtin files are no native DLLs: a native one found later in the search wins, Wine's file loads when
 # nothing else has that name (Wine's PE builds of DLLs Titania has no builtin for), never what is wined3d's
 for v in ttwinebi2 ttwineph ttwinecut; do cp "$D/fakedll.dll" "$T/$v.dll"; done   # the current directory (after the system's)
