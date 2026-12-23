@@ -627,17 +627,17 @@ void injector_kick(void)
 /* counted: the caller counted the callback queued already (it pinned the object) */
 void submit(item_owner *o, void *arg, tp_pool *pool = nullptr, bool counted = false)
 {
-    if (!counted) {
-        __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-    } else {   /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o) */
-        if (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP) {
-            if (o->free_arg) o->free_arg(arg);
-            owner_done(o, DONE_QUEUED);
-            return;
-        }
-    }
+    if (!counted) __atomic_fetch_add(&o->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
     tp_pool *p = pool ? pool : o->pool ? o->pool : default_pool_get();
     pthread_mutex_lock(&p->lock);
+    /* a fire counted before a cancel (review 235 L3): dropped here, as a worker would (may free o). Under the lock: after
+     * owner_drop and cancel_queued nothing of o is queued any more */
+    if (counted && (__atomic_load_n(&o->state, __ATOMIC_ACQUIRE) & ST_DROP)) {
+        pthread_mutex_unlock(&p->lock);
+        if (o->free_arg) o->free_arg(arg);
+        owner_done(o, DONE_QUEUED);
+        return;
+    }
     bool kick = false;
     int spawn = 0, nwk = 0;
     tt_thread *wk[WAKES];
@@ -885,9 +885,13 @@ void *timer_main(void *)
                 theap_sift_down(*timers, 0);
                 continue;
             }
-            /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
-            __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
-            fire.push_back(t->owner);
+            /* A periodic timer whose last callback still waits for a thread: this period is dropped, as on Windows (sweep214
+             * periodic.*; bug: all missed ones were called one after another once a thread was free, also after the stop). */
+            if (!t->period_ms || !st_queued(__atomic_load_n(&t->owner->state, __ATOMIC_ACQUIRE))) {
+                /* Pin owner before unlocking t_lock (as waiter_fire_locked) so a racing CloseThreadpoolTimer cannot free it. */
+                __atomic_fetch_add(&t->owner->state, ST_Q_ONE, __ATOMIC_ACQ_REL);
+                fire.push_back(t->owner);
+            } else if (__atomic_load_n(&injector_failed, __ATOMIC_RELAXED)) kick = true;   /* it waits for a thread that nobody makes: no submit comes */
             if (t->period_ms) {
                 int64_t period_ns = (int64_t)t->period_ms * 1000000LL;
                 t->due_ns = (t->due_ns > INT64_MAX - period_ns) ? INT64_MAX : t->due_ns + period_ns;
@@ -1572,7 +1576,9 @@ static WINAPI void tt_SetThreadpoolTimer(tp_timer *t, const int64_t *due, DWORD 
     if (!t) return;
     item_owner *o = tp_pin_owner(t, TP_KIND_TIMER);
     if (!o) return;
-    if (!due) timer_arm(&t->entry, 0, 0, false);             /* NULL cancels */
+    if (!due) {   /* NULL cancels; the callback a periodic one has queued goes, too */
+        if (timer_arm(&t->entry, 0, 0, false) && st_queued(__atomic_load_n(&o->state, __ATOMIC_ACQUIRE))) cancel_queued(o);
+    }
     else if (tt_mem_readable(due, sizeof(int64_t))) { int64_t ft; int64_t ns = due_from_filetime(due, &ft); timer_arm(&t->entry, ns, period, true, ft); }
     owner_unref(o);
 }
