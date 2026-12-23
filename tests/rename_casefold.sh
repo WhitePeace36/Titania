@@ -2,6 +2,7 @@
 # test_rename_handle_1440 in a folder of a case-insensitive host file system (tmpfs with casefold), where rename(2) of "old" to
 # "OLD" does nothing: the rename goes through another name. Bug: a replacing rename by handle of a non-ASCII name to its other
 # case unlinked the file. Usage: rename_casefold.sh <build directory>
+. "$(dirname "$0")/in_sandbox.sh"
 B=$(cd "${1:-build}" && pwd) || exit 1
 T=$(mktemp -d "${TMPDIR:-/tmp}/titania-casefold.XXXXXX"); trap 'rm -rf "$T"' EXIT
 mkdir "$T/m"

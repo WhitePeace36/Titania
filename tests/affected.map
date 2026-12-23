@@ -9644,8 +9644,8 @@ src/winhttp.cpp                ^(callback_exceptions_1440)\b
 src/winrt.cpp                  ^(callback_exceptions_1440)\b
 src/fiber.cpp                  ^(callback_exceptions_1440)\b
 src/cxx_eh64.cpp               ^(callback_exceptions_1440|cxx)\b
-src/util/kernel_callback.h     ^(callback_exceptions_1440|seh|seh32|user32|menu|cxxeh64)\b
-src/util/unwind_undo.h         ^(callback_exceptions_1440|seh|seh32|user32|cxxeh64|winhttp|etw|iphlpapi)\b
+src/util/kernel_callback.h     ^(callback_exceptions_1440|seh|seh32|user32|conf_menu_input_gdifont_1437|cxxeh64)\b
+src/util/unwind_undo.h         ^(callback_exceptions_1440|seh|seh32|user32|cxxeh64|WinHTTP|etw|IP helper)\b
 src/seh_host_unwind.cpp        ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
 src/process_thread.cpp         ^(callback_exceptions_1440)\b
 src/process_suspend.cpp        ^(callback_exceptions_1440)\b
