@@ -296,14 +296,15 @@ static tt_object *file_obj_own(int fd, char *owned_path)
 }
 
 static RTL_USER_PROCESS_PARAMETERS *std_peb_pp;
-static inline HANDLE *peb_std_slot(int i, bool write = false)
+/* for tt_peek_ptr and tt_poke: another thread can change the protection after the check (bug: a raw store under std_handles_lock) */
+static inline HANDLE *peb_std_slot(int i)
 {
     uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
     if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return nullptr;
     RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
     if (!pp) return nullptr;
     HANDLE *slot = i == 0 ? &pp->StdInput : i == 1 ? &pp->StdOutput : &pp->StdError;
-    if (!(write ? tt_mem_writable(slot, sizeof(HANDLE)) : tt_mem_readable(slot, sizeof(HANDLE)))) return nullptr;
+    if (!tt_mem_readable(slot, sizeof(HANDLE))) return nullptr;
     if (peb == tt_peb && __atomic_load_n(&std_peb_pp, __ATOMIC_RELAXED) != pp &&
         tt_mem_readable(&pp->StdInput, 3 * sizeof(HANDLE)))
         __atomic_store_n(&std_peb_pp, pp, __ATOMIC_RELEASE);
@@ -318,9 +319,9 @@ HANDLE tt_std_handle(int fd)
     {
         tt::ScopedLock l(std_handles_lock);
         if (!std_handles_set[fd]) {
-            if (HANDLE *rslot = peb_std_slot(fd, false)) {
-                HANDLE existing = __atomic_load_n(rslot, __ATOMIC_RELAXED);
-                if (existing) {
+            if (HANDLE *rslot = peb_std_slot(fd)) {
+                HANDLE existing = nullptr;
+                if (tt_peek_ptr(rslot, &existing) && existing) {
                     __atomic_store_n(&std_handles[fd], existing, __ATOMIC_RELAXED);
                     __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
                     return existing;
@@ -334,15 +335,12 @@ HANDLE tt_std_handle(int fd)
              * child given GetStdHandle(STD_ERROR_HANDLE) with bInheritHandles gets it (bug: ninja's cmd "1>&2" wrote to stdout) */
             tt_handle_set_flags(h, 1 /* HANDLE_FLAG_INHERIT */, 1);
             __atomic_store_n(&std_handles[fd], h, __ATOMIC_RELAXED);
-            if (HANDLE *wslot = peb_std_slot(fd, true)) {
-                __atomic_store_n(wslot, h, __ATOMIC_RELAXED);
-                need_sync = true;
-            }
+            if (HANDLE *wslot = peb_std_slot(fd)) need_sync = tt_poke(wslot, h);
             __atomic_store_n(&std_handles_set[fd], true, __ATOMIC_RELEASE);
             h_new = h;
         } else {
-            HANDLE *rslot = peb_std_slot(fd, false);
-            return rslot ? __atomic_load_n(rslot, __ATOMIC_RELAXED) : __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
+            HANDLE *rslot = peb_std_slot(fd), now = nullptr;
+            return rslot && tt_peek_ptr(rslot, &now) ? now : __atomic_load_n(&std_handles[fd], __ATOMIC_RELAXED);
         }
     }
 #if !TT_64
@@ -361,10 +359,7 @@ void tt_std_handle_adopt(int i, HANDLE h)
     {
         tt::ScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
-        if (HANDLE *slot = peb_std_slot(i, true)) {
-            __atomic_store_n(slot, h, __ATOMIC_RELAXED);
-            need_sync = true;
-        }
+        if (HANDLE *slot = peb_std_slot(i)) need_sync = tt_poke(slot, h);
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
 #if !TT_64
@@ -392,7 +387,7 @@ static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_slow_ms(DWOR
 }
 static WINAPI __attribute__((noinline, cold)) HANDLE get_std_handle_peb_slow_ms(unsigned idx)
 {
-    if (HANDLE *slot = peb_std_slot((int)idx, false))
+    if (HANDLE *slot = peb_std_slot((int)idx))
         return __atomic_load_n(slot, __ATOMIC_RELAXED);
     return __atomic_load_n(&std_handles[idx], __ATOMIC_RELAXED);
 }
@@ -421,10 +416,7 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
     {
         tt::ScopedLock l(std_handles_lock);
         __atomic_store_n(&std_handles[i], h, __ATOMIC_RELAXED);
-        if (HANDLE *slot = peb_std_slot(i, true)) {
-            __atomic_store_n(slot, h, __ATOMIC_RELAXED);
-            need_sync = true;
-        }
+        if (HANDLE *slot = peb_std_slot(i)) need_sync = tt_poke(slot, h);
         __atomic_store_n(&std_handles_set[i], true, __ATOMIC_RELEASE);
     }
 #if !TT_64

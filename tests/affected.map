@@ -8994,6 +8994,10 @@ src/ntdll_ldr.cpp              ^test_small_batch1_1440\b
 src/loader_api.cpp             ^test_small_batch1_1440\b
 src/dwrite_layout.cpp          ^test_small_batch1_1440\b
 src/process_env.cpp            ^test_small_batch1_1440\b
+src/file.cpp                   ^test_small_batch1_1440\b
+src/file_path.cpp              ^test_small_batch1_1440\b
+src/kernel32.cpp               ^test_small_batch1_1440\b
+src/shell_fileop.cpp           ^test_small_batch1_1440\b
 tests/test_small_batch1_1440.c ^test_small_batch1_1440\b
 tests/addr_first_change.sh     ^test_small_batch1_1440\b
 tests/title_wire.py            ^test_small_batch1_1440\b

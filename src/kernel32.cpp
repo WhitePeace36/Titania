@@ -16,6 +16,7 @@
 #include "module_lookup.h"
 #include "nls.h"
 #include "timezones.h"
+#include "nt_io.h"   /* tt_poke */
 #include <signal.h>
 #include "util/random.h"
 #include "util/rwlock.h"
@@ -1178,8 +1179,7 @@ static void update_peb_console_handle(bool on)
     void *pp_raw = nullptr;
     if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return;
     RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
-    if (tt_mem_writable(&pp->ConsoleHandle, sizeof(HANDLE))) {
-        pp->ConsoleHandle = on ? (HANDLE)(uintptr_t)0x3u : NULL;
+    if (tt_poke(&pp->ConsoleHandle, on ? (HANDLE)(uintptr_t)0x3u : (HANDLE)NULL)) {   /* (no fault when another thread makes them read-only) */
 #if !TT_64
         if (peb == tt_peb) tt_peb64_params_sync_std_console();
 #endif
@@ -1240,10 +1240,7 @@ static void adopt_console_std_handles(bool force_all, bool replace_console_only,
         void *pp_raw = nullptr;
         if (!peb || !tt_peek_ptr(peb + PEB_ProcessParameters, &pp_raw) || !pp_raw) return;
         RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)pp_raw;
-        if (!tt_mem_writable(&pp->StdInput, 3 * sizeof(HANDLE))) return;
-        if (idx == 0) pp->StdInput = h;
-        else if (idx == 1) pp->StdOutput = h;
-        else if (idx == 2) pp->StdError = h;
+        if (!tt_poke(idx == 0 ? &pp->StdInput : idx == 1 ? &pp->StdOutput : &pp->StdError, h)) return;
 #if !TT_64
         if (peb == tt_peb) tt_peb64_params_sync_std_console();
 #endif

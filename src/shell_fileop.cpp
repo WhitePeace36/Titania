@@ -239,6 +239,7 @@ typedef struct { HWND hwnd; UINT wFunc; LPCWSTR pFrom, pTo; WORD fFlags; BOOL fA
 #define NO_ATTR 0xFFFFFFFFu
 #define ERR_CANCELLED 1223
 #define ERROR_INVALID_NAME_ 123
+namespace tt_sec { extern uint64_t sd_gen; }   /* security_sd.cpp */
 namespace fileop {
 typedef std::u16string ws;
 static const WCHAR *W(const ws &s) { return (const WCHAR *)s.c_str(); }
@@ -379,6 +380,7 @@ static void strip_sd(const std::string &u)
     struct stat st;
     if (lstat(u.c_str(), &st) || S_ISLNK(st.st_mode)) return;
     removexattr(u.c_str(), "user.wine.sd");
+    __atomic_add_fetch(&tt_sec::sd_gen, 1, __ATOMIC_ACQ_REL);   /* (bug: what is inside kept showing the removed one for a second) */
     if (!S_ISDIR(st.st_mode)) return;
     if (DIR *d = opendir(u.c_str())) {
         while (dirent *e = readdir(d)) if (strcmp(e->d_name, ".") && strcmp(e->d_name, "..")) strip_sd(u + "/" + e->d_name);

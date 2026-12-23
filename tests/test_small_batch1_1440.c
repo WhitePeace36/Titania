@@ -1,11 +1,17 @@
-/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|crlf|cwd|mailslot|wnf|addr DIR];
+/* Wave 1440, small batch 1. Every part runs alone: test_small_batch1_1440.exe [title|sec|images|crlf|cwd|mailslot|wnf|console|addr DIR];
  * without a name: all parts that need neither a compositor (title) nor tests/addr_first_change.sh (addr).
  *  title    a window title of more than 4 KB in UTF-8 does not end the process; GetWindowText returns all of it
- *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it
- *  images   LR_SHARED images: one handle per name and size, and never the image of a module that was unloaded
+ *  sec      a child shows its directory's new DACL as soon as SetNamedSecurityInfo returns, other threads reading it, and
+ *           no removed one after a move with FOF_NOCOPYSECURITYATTRIBS
+ *  images   LR_SHARED images: one handle per name and size, never the image of a module that was unloaded, and no new
+ *           image with every load of the same DLL
  *  crlf     HitTestPoint at or past the end of a line that ends in CR LF gives the CR
- *  cwd      SetCurrentDirectory with process parameters that cannot be written or read does not end the process
- *  wnf      the session's foreground table is taken over from an earlier session without its foreground process (test hook)
+ *  cwd      SetCurrentDirectory with process parameters that cannot be written or read does not end the process;
+ *           GetCurrentDirectory gives a whole name then, and while another thread changes it
+ *  wnf      the session's foreground table is taken over from an earlier session without its foreground process. Needs the test
+ *           hook that came with the fix: a runtime without it fails for the missing hook and says nothing about the bug
+ *           (shown with the old order of the two stores put back)
+ *  console  AllocConsole and FreeConsole while another thread makes the process parameters read-only and writable again
  *  mailslot a cancelled mailslot read is complete when CancelIoEx returns, also for the thread that found nothing
  *  addr     NotifyAddrChange reports a change that comes right after it returned
  */
@@ -13,6 +19,8 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <aclapi.h>
+#include <shellapi.h>
+#include <psapi.h>
 #include <iphlpapi.h>
 #include <dwrite.h>
 #include <winternl.h>
@@ -132,7 +140,16 @@ static void part_sec(void)
     make_file(g_child);
     wcscat(other, L"\\f"); make_file(other);
     CHECK(world_mask(g_child) == world_mask(other), "a file in the new directory allows everyone %#lx, elsewhere %#lx", world_mask(g_child), world_mask(other));
-    DeleteFileW(g_child); RemoveDirectoryW(d); DeleteFileW(other); RemoveDirectoryW(in_tmp(L"sec2"));
+    DWORD fresh = world_mask(other);
+    DeleteFileW(other); RemoveDirectoryW(in_tmp(L"sec2"));
+    /* the directory goes away and comes back without its descriptor */
+    WCHAR from[MAX_PATH + 1] = { 0 }, to[MAX_PATH + 1] = { 0 };
+    wcscpy(from, in_tmp(L"sec2")); wcscpy(to, d);
+    CHECK(!set_dir(d, FILE_ALL_ACCESS) && world_mask(g_child) == FILE_ALL_ACCESS && MoveFileW(d, from), "move %lu", GetLastError());
+    SHFILEOPSTRUCTW op = { .wFunc = FO_MOVE, .pFrom = from, .pTo = to, .fFlags = FOF_NO_UI | FOF_NOCOPYSECURITYATTRIBS };
+    int e = SHFileOperationW(&op);
+    CHECK(!e && world_mask(g_child) == fresh, "SHFileOperation %d: allows everyone %#lx, not %#lx", e, world_mask(g_child), fresh);
+    DeleteFileW(g_child); RemoveDirectoryW(d);
 }
 
 /* ---- images */
@@ -202,6 +219,19 @@ static void part_images(void)
     CHECK(k == 100, "no image after %d modules with 90 sizes each: %lu", k, GetLastError());
     CHECK(icon_colour(priv) == 0x0000FF && icon_colour(copy) == 0x0000FF, "own images %06lx %06lx", icon_colour(priv), icon_colour(copy));
     CHECK(DestroyIcon(priv) && DestroyIcon(copy), "DestroyIcon %lu", GetLastError());
+    /* the same DLL again and again: no image more each time (that the handle is the same one is Titania's way, not recorded) */
+    HICON first = NULL; int others = 0;
+    PROCESS_MEMORY_COUNTERS a = { .cb = sizeof a }, b = a;
+    for (int r = 0; r < 200; r++) {
+        HMODULE m = LoadLibraryExW(red, NULL, LOAD_LIBRARY_AS_DATAFILE);
+        HICON h = LoadImageW(m, id, IMAGE_ICON, 256, 256, LR_SHARED);
+        if (!r) { first = h; K32GetProcessMemoryInfo(GetCurrentProcess(), &a, sizeof a); }
+        others += h != first;
+        FreeLibrary(m);
+    }
+    K32GetProcessMemoryInfo(GetCurrentProcess(), &b, sizeof b);
+    CHECK(first && !others && icon_colour(first) == 0xFF0000, "%d of 200 loads gave another handle, %06lx", others, icon_colour(first));
+    CHECK(b.PagefileUsage < a.PagefileUsage + (16u << 20), "%lu KB more after 200 loads", (unsigned long)((b.PagefileUsage - a.PagefileUsage) >> 10));
     DeleteFileW(red); DeleteFileW(blue);
 }
 
@@ -242,6 +272,20 @@ static void part_crlf(void)
 }
 
 /* ---- cwd */
+static WCHAR g_cwd[3][MAX_PATH];
+static volatile LONG g_torn, g_cwd_stop;
+static BOOL whole_cwd(WCHAR *now)   /* the current directory is one of g_cwd */
+{
+    DWORD n = GetCurrentDirectoryW(MAX_PATH, now);
+    for (int i = 0; i < 3; i++) if (n == wcslen(g_cwd[i]) && !lstrcmpiW(now, g_cwd[i])) return TRUE;
+    return FALSE;
+}
+static DWORD WINAPI cwd_reader(void *p)
+{
+    WCHAR now[MAX_PATH]; (void)p;
+    while (!g_cwd_stop) if (!whole_cwd(now)) InterlockedIncrement(&g_torn);
+    return 0;
+}
 static void part_cwd(void)
 {
     /* What SetCurrentDirectory returns here on Windows is not recorded: only that the process goes on is checked */
@@ -249,7 +293,10 @@ static void part_cwd(void)
     BYTE **slot = (BYTE **)((BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock + (sizeof(void *) == 8 ? 0x20 : 0x10)), *real = *slot;
     WCHAR d[2][MAX_PATH], old[MAX_PATH], now[MAX_PATH];
     GetCurrentDirectoryW(MAX_PATH, old);
-    for (int i = 0; i < 2; i++) { wcscpy(d[i], in_tmp(i ? L"cwd1" : L"cwd0")); CreateDirectoryW(d[i], NULL); }
+    wcscpy(d[0], in_tmp(L"cwd0")); wcscpy(d[1], in_tmp(L"cwd1"));
+    while (wcslen(d[1]) < 200) wcscat(d[1], L"x");
+    for (int i = 0; i < 2; i++) { CHECK(CreateDirectoryW(d[i], NULL), "%ls %lu", d[i], GetLastError()); wcscpy(g_cwd[i], d[i]); }
+    wcscpy(g_cwd[2], old);
     for (int i = 0; i < 2; i++) {
         DWORD o;
         BYTE *copy = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
@@ -257,8 +304,11 @@ static void part_cwd(void)
         VirtualProtect(copy, 8192, prot[i], &o);
         *slot = copy;
         SetCurrentDirectoryW(d[0]);
+        BOOL w0 = whole_cwd(now);
         SetCurrentDirectoryW(d[1]);
+        BOOL w1 = whole_cwd(now);
         *slot = real;
+        CHECK(w0 && w1, "protection %#lx: half a name (%d %d): %ls", prot[i], w0, w1, now);
         VirtualFree(copy, 0, MEM_RELEASE);
         /* with the parameters back everything works as before, no lock stayed taken */
         CHECK(SetCurrentDirectoryW(d[i]) && GetCurrentDirectoryW(MAX_PATH, now) && !lstrcmpiW(now, d[i]), "%ls, not %ls (%lu)", now, d[i], GetLastError());
@@ -269,6 +319,12 @@ static void part_cwd(void)
         HANDLE dir = *(HANDLE *)(u + 1); BY_HANDLE_FILE_INFORMATION fi;
         CHECK(GetFileInformationByHandle(dir, &fi) && (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY), "directory handle %p: %lu", dir, GetLastError());
     }
+    HANDLE t[2];
+    for (int i = 0; i < 2; i++) t[i] = CreateThread(NULL, 0, cwd_reader, NULL, 0, NULL);
+    for (DWORD k = 0, end = GetTickCount() + 1000; (LONG)(end - GetTickCount()) > 0; k++) SetCurrentDirectoryW(d[k & 1]);
+    g_cwd_stop = 1;
+    WaitForMultipleObjects(2, t, TRUE, INFINITE);
+    CHECK(!g_torn, "%ld times GetCurrentDirectory gave parts of two names", g_torn);
     SetCurrentDirectoryW(old);
     for (int i = 0; i < 2; i++) CHECK(RemoveDirectoryW(d[i]), "%ls is still open: %lu", d[i], GetLastError());
 }
@@ -352,6 +408,32 @@ static void part_wnf(void)
     CHECK(!g_stale, "%ld times the table was taken over with the previous session's foreground process", g_stale);
 }
 
+/* ---- console */
+static BYTE *g_params;
+static volatile LONG g_flip_stop;
+static DWORD WINAPI flipper(void *p)
+{
+    DWORD o; (void)p;
+    while (!g_flip_stop) { VirtualProtect(g_params, 8192, PAGE_READONLY, &o); VirtualProtect(g_params, 8192, PAGE_READWRITE, &o); }
+    return 0;
+}
+static void part_console(void)
+{
+    BYTE **slot = (BYTE **)((BYTE *)NtCurrentTeb()->ProcessEnvironmentBlock + (sizeof(void *) == 8 ? 0x20 : 0x10)), *real = *slot;
+    HANDLE std[3]; static const DWORD id[3] = { STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE };
+    for (int i = 0; i < 3; i++) std[i] = GetStdHandle(id[i]);
+    g_params = VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    memcpy(g_params, real, *(ULONG *)(real + 4) < 8192 ? *(ULONG *)(real + 4) : 8192);
+    *slot = g_params;
+    HANDLE t = CreateThread(NULL, 0, flipper, NULL, 0, NULL);
+    for (DWORD end = GetTickCount() + 700; (LONG)(end - GetTickCount()) > 0; ) { FreeConsole(); AllocConsole(); }
+    g_flip_stop = 1;
+    WaitForSingleObject(t, INFINITE);
+    *slot = real;
+    VirtualFree(g_params, 0, MEM_RELEASE);
+    for (int i = 0; i < 3; i++) SetStdHandle(id[i], std[i]);
+}
+
 /* ---- addr */
 static volatile LONG g_hold;
 static HANDLE g_let_go;
@@ -381,7 +463,7 @@ int main(void)
 {
     int argc; WCHAR **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     static const struct { const WCHAR *name; void (*fn)(void); } parts[] = {
-        { L"sec", part_sec }, { L"images", part_images }, { L"crlf", part_crlf }, { L"cwd", part_cwd }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"title", part_title },
+        { L"sec", part_sec }, { L"images", part_images }, { L"crlf", part_crlf }, { L"cwd", part_cwd }, { L"mailslot", part_mailslot }, { L"wnf", part_wnf }, { L"console", part_console }, { L"title", part_title },
     };
     const WCHAR *only = argc > 1 ? argv[1] : NULL;
     WCHAR base[MAX_PATH]; int ran = 0;

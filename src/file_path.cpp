@@ -954,18 +954,14 @@ static WINAPI LONG tt_CopyFile2(LPCWSTR a, LPCWSTR b, COPYFILE2_EXTENDED_PARAMET
 
 /* ------------------------------------------------------------------ directories */
 
+bool tt_peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len);   /* process_env.cpp */
 static bool peb_cwd_w(std::u16string &out)
 {
-    uint8_t *peb = tt_thread_has_teb() ? *(uint8_t *volatile *)(tt_teb() + TEB_Peb) : tt_peb;
-    if (!peb || !tt_mem_readable(peb + PEB_ProcessParameters, sizeof(void *))) return false;
-    RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS *volatile *)(peb + PEB_ProcessParameters);
-    if (!pp || !tt_mem_readable(&pp->CurrentDirectoryPath, sizeof(pp->CurrentDirectoryPath))) return false;
-    const WCHAR *p = *(const WCHAR *const volatile *)&pp->CurrentDirectoryPath.Buffer;
-    USHORT bytes = *(const volatile USHORT *)&pp->CurrentDirectoryPath.Length;
-    size_t len = bytes / sizeof(WCHAR);
-    if (!p || !len || !tt_mem_readable(p, len * sizeof(WCHAR))) return false;
-    out.resize(len);
-    memcpy(out.data(), p, len * sizeof(WCHAR));
+    WCHAR sbuf[512], *b = nullptr;
+    size_t len = 0;
+    if (!tt_peb_cwd_snapshot(sbuf, 512, &b, &len)) return false;
+    out.assign((const char16_t *)b, len);
+    if (b != sbuf) free(b);
     while (!out.empty() && out.back() == 0) out.pop_back();
     if (out.empty()) return false;
     if (out.size() > 3 && out.back() == u'\\') out.pop_back();

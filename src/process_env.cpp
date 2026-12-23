@@ -814,7 +814,7 @@ static char *cwd_get_host(void)
     }
     return w;
 }
-static bool peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len)
+static bool peb_cwd_read(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len)
 {
     void *peb_p = tt_peb;
     if (tt_thread_has_teb()) {
@@ -833,17 +833,28 @@ static bool peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *
     WCHAR *buf = len <= scap ? sbuf : (WCHAR *)malloc(len * sizeof(WCHAR));
     if (!buf) return false;
     const WCHAR *src = (const WCHAR *)p_raw;
-    for (size_t i = 0; i < len; i++) {
-        uint16_t ch = 0;
-        if (!tt_peek_u16(src + i, &ch)) {
-            if (buf != sbuf) free(buf);
-            return false;
-        }
-        buf[i] = ch;
+    if (!tt_poke_copy(buf, src, len * sizeof(WCHAR))) {   /* (a fault on either side ends it) */
+        if (buf != sbuf) free(buf);
+        return false;
     }
     *out_buf = buf;
     *out_len = len;
     return true;
+}
+/* the current directory in the PEB, whole (bug: half of the old and half of the new name while another thread set it):
+ * without the lock when nobody wrote meanwhile */
+static uint32_t cwd_peb_seq;   /* odd while cwd_publish_impl writes the PEB, under cwd_lock */
+bool tt_peb_cwd_snapshot(WCHAR *sbuf, size_t scap, WCHAR **out_buf, size_t *out_len)
+{
+    uint32_t s = __atomic_load_n(&cwd_peb_seq, __ATOMIC_ACQUIRE);
+    if (!(s & 1)) {
+        bool ok = peb_cwd_read(sbuf, scap, out_buf, out_len);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__builtin_expect(__atomic_load_n(&cwd_peb_seq, __ATOMIC_RELAXED) == s, 1)) return ok;
+        if (ok && *out_buf != sbuf) free(*out_buf);
+    }
+    tt::ScopedRdLock l(cwd_lock);
+    return peb_cwd_read(sbuf, scap, out_buf, out_len);
 }
 static char *cwd_snap_to_utf8(WCHAR *buf, size_t len)
 {
@@ -857,7 +868,7 @@ char *tt_cwd_get(void)
 {
     WCHAR sbuf[512], *buf = NULL;
     size_t len = 0;
-    if (peb_cwd_snapshot(sbuf, 512, &buf, &len)) {
+    if (tt_peb_cwd_snapshot(sbuf, 512, &buf, &len)) {
         char *u = cwd_snap_to_utf8(buf, len);
         if (buf != sbuf) free(buf);
         if (u) return u;
@@ -935,17 +946,22 @@ static void cwd_publish_impl(bool force_reopen)
             size_t max = std::min<size_t>(cwd_peb_chars * sizeof(WCHAR), 0xFFFE);
             void *old = NULL;
             /* The parameters and the buffer are the program's: a write they refuse leaves the PEB as it is, no fault under
-             * the lock (bug: that ended the process). Buffer before the lengths (one store), for readers without the lock. */
-            if (tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
+             * the lock (bug: that ended the process). The handle written back tells first whether they can be written (bug: the
+             * new text with the old length). Buffer before the lengths (one store), for the program's own readers. */
+            tt::ScopedWrLock wl(cwd_lock);
+            __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
+            if (tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, (HANDLE)old) &&
+                tt_poke_copy(buf, name.c_str(), (name.size() + 1) * sizeof(WCHAR)) && tt_poke(&pp->CurrentDirectoryPath.Buffer, buf) &&
                 tt_poke((uint32_t *)&pp->CurrentDirectoryPath.Length, (uint32_t)(max << 16 | name.size() * sizeof(WCHAR))) &&
-                tt_peek_ptr(&pp->CurrentDirectoryHandle, &old) && tt_poke(&pp->CurrentDirectoryHandle, h)) {
+                tt_poke(&pp->CurrentDirectoryHandle, h)) {
                 stale = old;
                 stale_obj = cwd_peb_obj;
                 cwd_peb_obj = hobj ? hobj.get() : NULL;
                 if (cwd_peb_obj) __atomic_add_fetch(&cwd_peb_obj->refs, 1, __ATOMIC_ACQ_REL);
-                tt::ScopedWrLock wl(cwd_lock);
                 cwd_published_w = std::move(name);
             } else stale = h;   /* nobody took it */
+            __atomic_add_fetch(&cwd_peb_seq, 1, __ATOMIC_SEQ_CST);
+            wl.unlock();
 #if !TT_64
             tt_process::peb64_params_sync_cwd();
 #endif
@@ -1156,7 +1172,7 @@ char *tt_win_to_unix_ex(const char *win, char *sbo_buf, size_t sbo_cap, struct s
         if (!verbatim && s[0] != '/' && *s && peb_rel_depth == 0) {
             WCHAR sbuf[512], *buf = NULL;
             size_t nch = 0;
-            if (peb_cwd_snapshot(sbuf, 512, &buf, &nch)) {
+            if (tt_peb_cwd_snapshot(sbuf, 512, &buf, &nch)) {
                 bool diverged = false;
                 {
                     tt::ScopedRdLock rl(cwd_lock);

@@ -318,16 +318,21 @@ icon_ref get_icon(HICON h)
     if (o) __atomic_add_fetch(&o->refs, 1, __ATOMIC_RELAXED);
     return icon_ref(o);
 }
+/* takes an image out of the table: the caller drops its last reference after the lock */
+icon_ref icon_take_locked(size_t i)
+{
+    icon_obj *o = icons[i];
+    shm_unpublish(o->shm_slot);
+    o->shm_slot = -1;
+    icon_clear_slot_locked(i);
+    return icon_ref(o);
+}
 /* Shared images whose module is gone keep their handles, a window may still use them; they go when the table is full
  * (a shared icon is valid as long as its module is loaded, DestroyIcon's documentation). The table's references move to gone. */
 bool free_orphans_locked(std::vector<icon_ref> &gone)
 {
-    for (size_t i = 0; i < icons.size(); i++) if (icons[i] && icons[i]->orphan && icons[i]->shared) {   /* (a private image or copy is the program's) */
-        shm_unpublish(icons[i]->shm_slot);
-        icons[i]->shm_slot = -1;
-        gone.emplace_back(icons[i]);
-        icon_clear_slot_locked(i);
-    }
+    for (size_t i = 0; i < icons.size(); i++)
+        if (icons[i] && icons[i]->orphan && icons[i]->shared) gone.push_back(icon_take_locked(i));   /* (a private image or copy is the program's) */
     return !gone.empty();
 }
 HICON add_icon(icon_obj *o)
@@ -650,6 +655,14 @@ bool same_name(const icon_obj *o, HMODULE m, LPCWSTR name)
 }
 /* (Two threads that load one image for the first time together each get a handle of their own, on Windows 26100 too:
  * q1440.shared_images.two_threads, 200 of 200 rounds. No second look when the name is attached.) */
+bool same_image(const icon_obj &a, const icon_obj &b)
+{
+    if (a.is_icon != b.is_icon || a.w != b.w || a.h != b.h || a.hx != b.hx || a.hy != b.hy || a.mask_h != b.mask_h || a.alpha != b.alpha ||
+        a.argb != b.argb || a.and_mask != b.and_mask || a.xor_mono != b.xor_mono || a.extra_mask != b.extra_mask ||
+        a.seq != b.seq || a.rate_ms != b.rate_ms || a.rate_jiffies != b.rate_jiffies || a.frames.size() != b.frames.size()) return false;
+    for (size_t i = 0; i < a.frames.size(); i++) if (!same_image(a.frames[i], b.frames[i])) return false;
+    return true;
+}
 HICON find_shared(HMODULE m, LPCWSTR name, bool icon, int cx, int cy)
 {
     tt::ScopedRdLock lk(icons_lock);
@@ -898,9 +911,20 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         h = from_file_data(ani, asz, false, cx, cy, flags);
     } else { return nullptr; }
     if (icon_ref o = get_icon(h)) {
+        icon_ref drop;   /* freed after the lock */
         tt::ScopedWrLock lk(icons_lock);
-        o->module = m;
         if ((uintptr_t)name < 0x10000) o->res_id = (WORD)(uintptr_t)name; else o->res_name = name;
+        /* the module was loaded before: its image from then takes the name again (bug: one more image with every load of a DLL) */
+        size_t mine = 0;
+        if ((flags & LR_SHARED) && icon_index(h, &mine)) for (size_t i = 0; i < icons.size(); i++) {
+            icon_obj *x = icons[i];
+            if (!x || !x->orphan || !x->shared || x->res_id != o->res_id || x->res_name != o->res_name || !same_image(*x, *o.get())) continue;
+            x->module = m;
+            x->orphan = false;
+            drop = icon_take_locked(mine);
+            return icon_handle(i);
+        }
+        o->module = m;
         o->shared = flags & LR_SHARED;
     }
     return h;
