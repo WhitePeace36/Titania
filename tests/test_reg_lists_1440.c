@@ -12,6 +12,7 @@
  *   unsaved-make | unsaved | unsaved-check   trees for a prefix that is then read-only; what deletes them there; what is left
  *   unread                 with a system.reg that cannot be read
  *   heldlock DIR           another program keeps the lock of HKLM for a while (files in DIR say when)
+ *   unread-user            with a user.reg that cannot be read
  *   envstorm DIR | envcheck   HKCU\Environment, read when a program is started from Linux (run_tests.sh) */
 #define COBJMACROS
 #define INITGUID
@@ -327,6 +328,7 @@ static void zonemap(void)
     CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK); RELOAD();
     CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2 && ZONE(url[0]) == 2);
     become(IDENTIFICATION); CHECK(ZONE(url[0]) == ~0u && ZONE(url[0]) == ~0u);
+    RevertToSelf(); CHECK(ImpersonateSelf(SecurityAnonymous)); CHECK(ZONE(url[0]) == ~0u); RevertToSelf();   /* (a refusal of its own: 1347) */
     CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2);
     deny(&d, IE L"\\ZoneMap"); CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3); allow(&d); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
     /* ... and the same token made Low (q1440.zone.MapUrlToZone.low_integrity), which is another ModifiedId */
@@ -1155,6 +1157,21 @@ static int held_lock(const char *dir)
     if (!fails) puts("HELD LOCK OK");
     return fails != 0;
 }
+/* a user.reg that cannot be read is not one that may not be read: a host is Internet and localhost the intranet, as without a zone map */
+static int unread_user(void)
+{
+    static const struct { const WCHAR *url; DWORD zone; } want[] = { { L"http://other1440.example/", 3 }, { L"http://localhost/", 1 }, { L"file:///C:/x.htm", 0 } };
+    IInternetSecurityManager *sm = NULL; HKEY k;
+    CHECK(RegOpenKeyExW(CU, L"Software\\W1440user", 0, KEY_READ, &k));   /* (made before) */
+    CHECK(CoInternetCreateSecurityManager(NULL, &sm, 0) == S_OK);
+    for (int i = 0; i < 3; i++) {
+        DWORD z = 99; HRESULT hr = IInternetSecurityManager_MapUrlToZone(sm, want[i].url, &z, 0);
+        if (hr != S_OK || z != want[i].zone) { printf("FAIL unreadable user.reg: %ls gives %#lx, zone %ld\n", want[i].url, hr, z); fails++; }
+    }
+    IInternetSecurityManager_Release(sm);
+    if (!fails) puts("UNREAD USER OK");
+    return fails != 0;
+}
 static void crypt(void)
 {
     WCHAR b[400]; BYTE id[4]; GUID g; DWORD n;
@@ -1550,6 +1567,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strncmp(argv[1], "unsaved", 7)) return unsaved(argv[1]);
     if (argc > 1 && !strcmp(argv[1], "unread")) return unread();
     if (argc > 2 && !strcmp(argv[1], "heldlock")) return held_lock(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "unread-user")) return unread_user();
     if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "envcheck")) return env_check();
     if (argc > 2 && !strcmp(argv[1], "envstorm")) return env_storm(argv[2]);

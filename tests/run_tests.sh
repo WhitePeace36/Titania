@@ -3907,11 +3907,12 @@ run "test_reg_lists_1440 (IV: in a prefix that cannot be written, a tree or valu
   chmod a-w "$P" "$P"/*.reg "$P"/*.reg.log; $T unsaved || rc=1; chmod u+w "$P" "$P"/*.reg "$P"/*.reg.log; $T unsaved-check || rc=1
   chmod 000 "$P/system.reg"; $T unread || rc=1; chmod 600 "$P/system.reg"; $T unsaved-check || rc=1
   rm -rf "$d"; [ $rc = 0 ] && echo "UNREAD TEST OK"; exit $rc'
-run "test_reg_lists_1440 (V: after a change that failed because another program had the lock HKLM is read as before)" "LOCK TEST OK" sh -c 'd=$(mktemp -d); export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_NO_AUTOSTART_SERVICES=1 TITANIA_STRICT=1 TITANIA_PREFIX="$d/pfx"
+run "test_reg_lists_1440 (V: after a change that failed because another program had the lock HKLM is read as before; with an unreadable user.reg hosts keep their zones)" "LOCK, ZONE TEST OK" sh -c 'd=$(mktemp -d); export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_NO_AUTOSTART_SERVICES=1 TITANIA_STRICT=1 TITANIA_PREFIX="$d/pfx"
   T="../titania test_reg_lists_1440.exe"; P="$d/pfx"; rc=0; w() { i=0; until [ -e "$d/$1" ] || [ $((i += 1)) -gt 1000 ]; do sleep .01; done; }; $T unsaved-make || rc=1
   (w ask; exec 9>>"$P/system.reg.lock"; flock 9; : >"$d/held"; w free; flock -u 9; : >"$d/freed") &
   TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300 $T heldlock "Z:$d" || rc=1; wait
-  rm -rf "$d"; [ $rc = 0 ] && echo "LOCK TEST OK"; exit $rc'
+  chmod 000 "$P/user.reg"; $T unread-user || rc=1; chmod 600 "$P/user.reg"
+  rm -rf "$d"; [ $rc = 0 ] && echo "LOCK, ZONE TEST OK"; exit $rc'
 run "test_reg_lists_1440 (III: the user's environment, read at the start of a program while another one changes it)" "ENVIRONMENT TEST OK" sh -c 'd=$(mktemp -d); export WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_PREFIX="$d/pfx"
   ../titania test_reg_lists_1440.exe envstorm "Z:$d" & p=$!
   for i in $(seq 500); do [ -e "$d/ready" ] && break; sleep 0.01; done

@@ -3805,7 +3805,8 @@ static ZonesAccess zones_access()   /* the calling thread's */
         HANDLE k = nullptr;
         LONG err = ((pRegOpenKeyExW_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW"))(HKEY_CU_UM, (const WCHAR *)key, 0, access, &k);
         if (!err) ((pRegCloseKey_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(k);
-        return err && !tt_reg_gone(err);
+        /* the rights or the token's level; a registry that cannot be read refuses nobody (bug: no host had a zone) */
+        return err == 5 || err == 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */ || err == 1347 /* ERROR_CANT_OPEN_ANONYMOUS */;
     };
 #define TT_IE_SETTINGS u"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
     if (refused(TT_IE_SETTINGS, KEY_READ_UM)) return ZONES_NOTHING;
