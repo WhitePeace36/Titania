@@ -46,8 +46,8 @@
  *      ReplaceFileExInternal, WerpNotifyLoadStringResource*,
  *      WerpNotifyUseStringResource*, __dllonexit3, hgets, hwprintf
  *
- * Registered via TT_EXPORTS("kernelbase", ...): the 65 symbols in
- * src/kernelbase_only.inc stay strictly kernelbase-only, while the 13 shared
+ * Registered via TT_EXPORTS("kernelbase", ...): the 67 symbols in
+ * src/kernelbase_only.inc stay strictly kernelbase-only, while the 11 shared
  * symbols automatically resolve on both kernelbase.dll and kernel32.dll.
  */
 #include "titania.h"

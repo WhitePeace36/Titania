@@ -173,7 +173,10 @@ static void test_resolution_and_hygiene(void)
         void *p_kb  = (void *)GetProcAddress(g_kb, kb3_names[i]);
         void *p_k32 = (void *)GetProcAddress(g_k32, kb3_names[i]);
         CHECK(p_kb != NULL, "kernelbase missing %s", kb3_names[i]);
-        CHECK(p_k32 == NULL, "kernel32 unexpectedly exports kernelbase-only %s", kb3_names[i]);
+        /* recorded on 26100 (q1440_exports_x64/x86.tsv): kernel32 exports these four, and none of the others */
+        BOOL shared = !strcmp(kb3_names[i], "CloseState") || !strcmp(kb3_names[i], "GetStateFolder") ||
+                      !strcmp(kb3_names[i], "OpenState") || !strcmp(kb3_names[i], "OpenStateExplicit");
+        CHECK(shared ? p_k32 != NULL : p_k32 == NULL, "kernel32 %s %s", shared ? "misses" : "unexpectedly exports kernelbase-only", kb3_names[i]);
     }
 }
 

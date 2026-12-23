@@ -129,7 +129,7 @@ static void test_kernel32_tz_and_perf(void)
     fn_gtz pGtz = (fn_gtz)sym("kernel32", "GetTimeZoneInformation");
     fn_gtz pGdtz = (fn_gtz)sym("kernel32", "GetDynamicTimeZoneInformation");
     fn_gtzy pGtzy = (fn_gtzy)sym("kernel32", "GetTimeZoneInformationForYear");
-    fn_geff pGeff = (fn_geff)sym("kernel32", "GetDynamicTimeZoneInformationEffectiveYears");
+    fn_geff pGeff = (fn_geff)sym("kernelbase", "GetDynamicTimeZoneInformationEffectiveYears");
     fn_perf pPerf = (fn_perf)sym("kernel32", "K32GetPerformanceInfo");
 
     for (int i = 0; i < 6; i++) {

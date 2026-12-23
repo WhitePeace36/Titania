@@ -3,10 +3,10 @@
  * Console & Shlwapi exports (plan-kernel-waves.md KB-4).
  *
  * All 56 exports are registered under TT_EXPORTS("kernelbase", ...):
- *   - 21 shared with kernel32.dll (absent from src/kernelbase_only.inc, so the
+ *   - 18 shared with kernel32.dll (absent from src/kernelbase_only.inc, so the
  *     loader's base forwarder exposes them automatically on BOTH kernelbase.dll
  *     and kernel32.dll).
- *   - 35 kernelbase-only (listed in src/kernelbase_only.inc, so they never leak
+ *   - 38 kernelbase-only (listed in src/kernelbase_only.inc, so they never leak
  *     into kernel32.dll).
  *
  * Groups:

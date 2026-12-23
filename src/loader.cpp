@@ -7,6 +7,7 @@
  * loader_api.cpp (LoadLibrary, GetModuleHandle, GetProcAddress, resources, Ldr*).
  */
 #include "loader_internal.h"
+#include "util/ascii.h"
 #include "util/wow64_mirror.h"
 #include "util/rwlock.h"
 #include "fingerprint.h"
@@ -1001,8 +1002,8 @@ static bool k32_advapi32_name(const char *n)
 {
     static const char *const exact[] = {
         "CreateProcessAsUserA", "CreateProcessAsUserW", "OpenProcessToken", "OpenThreadToken", "SetThreadToken",
-        "RegCloseKey", "RegCreateKeyExA", "RegCreateKeyExW", "RegDeleteKeyExA", "RegDeleteKeyExW",
-        "RegDeleteTreeA", "RegDeleteTreeW", "RegDeleteValueA", "RegDeleteValueW",
+        "RegCloseKey", "RegCopyTreeW", "RegCreateKeyExA", "RegCreateKeyExW", "RegDeleteKeyExA", "RegDeleteKeyExW",
+        "RegDeleteTreeA", "RegDeleteTreeW", "RegDeleteValueA", "RegDeleteValueW", "RegDisablePredefinedCacheEx",
         "RegEnumKeyExA", "RegEnumKeyExW", "RegEnumValueA", "RegEnumValueW", "RegFlushKey",
         "RegGetKeySecurity", "RegGetValueA", "RegGetValueW", "RegLoadKeyA", "RegLoadKeyW",
         "RegLoadMUIStringA", "RegLoadMUIStringW", "RegNotifyChangeKeyValue",
@@ -2245,104 +2246,7 @@ static const struct { const char *sym, *fwd; } user32_fwds[] = {
 /* own: eat_fwd_of(lname), for who asks for every name of a DLL */
 static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz, const eat_fwd_range *own)
 {
-    /* Real Windows kernel32/kernelbase -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS):
-     * emitted as PE export forwarder strings inside .rdata so GetProcAddress resolves to the exact
-     * same in-image ntdll thunk as GetProcAddress(ntdll, ...), matching Windows (kernelext test_tp_ntdll). */
-    static const struct { const char *sym, *fwd; } tp_fwds[] = {
-        { "CloseThreadpool",                       "NTDLL.TpReleasePool" },
-        { "SetThreadpoolThreadMaximum",            "NTDLL.TpSetPoolMaxThreads" },
-        { "SubmitThreadpoolWork",                  "NTDLL.TpPostWork" },
-        { "WaitForThreadpoolWorkCallbacks",        "NTDLL.TpWaitForWork" },
-        { "CloseThreadpoolWork",                   "NTDLL.TpReleaseWork" },
-        { "SetThreadpoolTimer",                    "NTDLL.TpSetTimer" },
-        { "SetThreadpoolTimerEx",                  "NTDLL.TpSetTimerEx" },
-        { "IsThreadpoolTimerSet",                  "NTDLL.TpIsTimerSet" },
-        { "WaitForThreadpoolTimerCallbacks",       "NTDLL.TpWaitForTimer" },
-        { "CloseThreadpoolTimer",                  "NTDLL.TpReleaseTimer" },
-        { "SetThreadpoolWait",                     "NTDLL.TpSetWait" },
-        { "SetThreadpoolWaitEx",                   "NTDLL.TpSetWaitEx" },
-        { "WaitForThreadpoolWaitCallbacks",        "NTDLL.TpWaitForWait" },
-        { "CloseThreadpoolWait",                   "NTDLL.TpReleaseWait" },
-        { "CloseThreadpoolCleanupGroup",           "NTDLL.TpReleaseCleanupGroup" },
-        { "CloseThreadpoolCleanupGroupMembers",    "NTDLL.TpReleaseCleanupGroupMembers" },
-        { "StartThreadpoolIo",                     "NTDLL.TpStartAsyncIoOperation" },
-        { "CancelThreadpoolIo",                    "NTDLL.TpCancelAsyncIoOperation" },
-        { "WaitForThreadpoolIoCallbacks",          "NTDLL.TpWaitForIoCompletion" },
-        { "CloseThreadpoolIo",                     "NTDLL.TpReleaseIoCompletion" },
-        { "SetEventWhenCallbackReturns",           "NTDLL.TpCallbackSetEventOnCompletion" },
-        { "ReleaseSemaphoreWhenCallbackReturns",   "NTDLL.TpCallbackReleaseSemaphoreOnCompletion" },
-        { "ReleaseMutexWhenCallbackReturns",       "NTDLL.TpCallbackReleaseMutexOnCompletion" },
-        { "LeaveCriticalSectionWhenCallbackReturns","NTDLL.TpCallbackLeaveCriticalSectionOnCompletion" },
-        { "FreeLibraryWhenCallbackReturns",        "NTDLL.TpCallbackUnloadDllOnCompletion" },
-        { "DisassociateCurrentThreadFromCallback", "NTDLL.TpDisassociateCallback" },
-    };
-    if (!strcmp(lname, "kernel32")) {
-        for (const auto &e : tp_fwds) if (tt_str_is(name, e.sym)) return e.fwd;
-        /* Verified identical-fn kernel32 -> NTDLL forwarders so inline hooks on ntdll also intercept
-         * calls through kernel32 (matching real Windows kernel32 EAT). Async-signal-safe (no locks/malloc). */
-        static const struct { const char *sym, *fwd; } k32_fwds[] = {
-            { "AcquireSRWLockExclusive",               "NTDLL.RtlAcquireSRWLockExclusive" },
-            { "AcquireSRWLockShared",                  "NTDLL.RtlAcquireSRWLockShared" },
-            { "InitializeSRWLock",                     "NTDLL.RtlInitializeSRWLock" },
-            { "ReleaseSRWLockExclusive",               "NTDLL.RtlReleaseSRWLockExclusive" },
-            { "ReleaseSRWLockShared",                  "NTDLL.RtlReleaseSRWLockShared" },
-            { "TryAcquireSRWLockExclusive",            "NTDLL.RtlTryAcquireSRWLockExclusive" },
-            { "TryAcquireSRWLockShared",               "NTDLL.RtlTryAcquireSRWLockShared" },
-            { "InitializeConditionVariable",           "NTDLL.RtlInitializeConditionVariable" },
-            { "WakeAllConditionVariable",              "NTDLL.RtlWakeAllConditionVariable" },
-            { "WakeConditionVariable",                 "NTDLL.RtlWakeConditionVariable" },
-            { "InitializeCriticalSection",             "NTDLL.RtlInitializeCriticalSection" },
-            { "DeleteCriticalSection",                 "NTDLL.RtlDeleteCriticalSection" },
-            { "EnterCriticalSection",                  "NTDLL.RtlEnterCriticalSection" },
-            { "LeaveCriticalSection",                  "NTDLL.RtlLeaveCriticalSection" },
-            { "TryEnterCriticalSection",               "NTDLL.RtlTryEnterCriticalSection" },
-            { "SetCriticalSectionSpinCount",           "NTDLL.RtlSetCriticalSectionSpinCount" },
-            { "InitOnceInitialize",                    "NTDLL.RtlRunOnceInitialize" },
-            { "AddVectoredExceptionHandler",           "NTDLL.RtlAddVectoredExceptionHandler" },
-            { "RemoveVectoredExceptionHandler",        "NTDLL.RtlRemoveVectoredExceptionHandler" },
-            { "AddVectoredContinueHandler",            "NTDLL.RtlAddVectoredContinueHandler" },
-            { "RemoveVectoredContinueHandler",         "NTDLL.RtlRemoveVectoredContinueHandler" },
-            { "EncodeSystemPointer",                   "NTDLL.RtlEncodeSystemPointer" },
-            { "DecodeSystemPointer",                   "NTDLL.RtlDecodeSystemPointer" },
-            { "EncodePointer",                         "NTDLL.RtlEncodePointer" },
-            { "DecodePointer",                         "NTDLL.RtlDecodePointer" },
-            { "InitializeSListHead",                   "NTDLL.RtlInitializeSListHead" },
-            { "InterlockedFlushSList",                 "NTDLL.RtlInterlockedFlushSList" },
-            { "InterlockedPopEntrySList",              "NTDLL.RtlInterlockedPopEntrySList" },
-            { "InterlockedPushEntrySList",             "NTDLL.RtlInterlockedPushEntrySList" },
-            { "InterlockedPushListSList",              "NTDLL.RtlInterlockedPushListSList" },
-            { "InterlockedPushListSListEx",            "NTDLL.RtlInterlockedPushListSListEx" },
-            { "QueryDepthSList",                       "NTDLL.RtlQueryDepthSList" },
-#ifndef __x86_64__
-            { "InterlockedCompareExchange64",          "NTDLL.RtlInterlockedCompareExchange64" },
-#endif
-            { "GetCurrentProcessorNumberEx",           "NTDLL.RtlGetCurrentProcessorNumberEx" },
-            { "ResolveDelayLoadedAPI",                 "NTDLL.LdrResolveDelayLoadedAPI" },
-            { "RestoreLastError",                      "NTDLL.RtlRestoreLastWin32Error" },
-            { "SetLastError",                          "NTDLL.RtlSetLastWin32Error" },
-            { "VerSetConditionMask",                   "NTDLL.VerSetConditionMask" },
-            { "HeapAlloc",                             "NTDLL.RtlAllocateHeap" },
-            { "HeapReAlloc",                           "NTDLL.RtlReAllocateHeap" },
-            { "HeapSize",                              "NTDLL.RtlSizeHeap" },
-            { "ExitThread",                            "NTDLL.RtlExitUserThread" },
-            { "GetCurrentProcessorNumber",             "NTDLL.RtlGetCurrentProcessorNumber" },
-            { "FlushProcessWriteBuffers",              "NTDLL.NtFlushProcessWriteBuffers" },
-            { "CtrlRoutine",                           "KERNELBASE.CtrlRoutine" },
-#ifdef __x86_64__
-            { "__C_specific_handler",                  "NTDLL.__C_specific_handler" },
-            { "__chkstk",                              "NTDLL.__chkstk" },
-            { "_local_unwind",                         "NTDLL._local_unwind" },
-#endif
-        };
-        for (const auto &e : k32_fwds) if (tt_str_is(name, e.sym)) return e.fwd;
-        if (k32_ntdll_name(name) && strcmp(name, "Wow64Transition")) return join_str(buf, bufsz, "NTDLL.", name);
-    } else if (!strcmp(lname, "kernelbase")) {
-        for (const auto &e : tp_fwds) if (tt_str_is(name, e.sym)) return e.fwd;
-        if (!strcmp(name, "CopyMemoryNonTemporal")) return "NTDLL.RtlCopyMemoryNonTemporal";
-        if (!strcmp(name, "WakeByAddressSingle")) return "NTDLL.RtlWakeAddressSingle";
-        if (!strcmp(name, "WakeByAddressAll")) return "NTDLL.RtlWakeAddressAll";
-        if (k32_ntdll_name(name) && strcmp(name, "Wow64Transition")) return join_str(buf, bufsz, "NTDLL.", name);
-    } else if (!strcmp(lname, "user32")) {
+    if (!strcmp(lname, "user32")) {
         /* Real Windows user32 -> NTDLL default window/dialog proc forwarders: keeps
          * GetProcAddress(user32, "DefWindowProc*") == GetProcAddress(ntdll, "NtdllDefWindowProc_*").
          * (x86: the file's; the loaded module's are replaced by the address, user32_unforward) */
@@ -2863,6 +2767,14 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dll_len <= sizeof dll_str) {
             memcpy(dll_str, dll_stem, l);
             if (has_ext) dll_str[l] = 0; else memcpy(dll_str + l, ".dll", 5);
+            static const char *const as_windows[] = {   /* "KERNEL32.dll"; recorded, so not for comctl32 v6 */
+#define TT_EAT_DIR_NAME
+#include "eat_shared_names.inc"
+#undef TT_EAT_DIR_NAME
+            };
+            if (dll_stem == lname)
+                for (const char *w : as_windows)
+                    if (tt_ascii_ieq(w, dll_str)) memcpy(dll_str, w, dll_len);
             if (dir) memcpy(dir + so, dll_str, dll_len);
             if (disk_sum) pe_sum_at(sum, at + so, dll_str, dll_len);
         }
@@ -6662,8 +6574,10 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
     if (is_apiset_name(apiset_lname)) {
         const char *host_dll = apiset_resolve_host_dll(apiset_lname);
         if (!host_dll) return NULL;
-        dll = host_dll;
-        from_apiset = true;
+        /* Windows' schema: a set that kernel32 hosts is kernelbase's when kernel32 itself asks */
+        const bool own = m->builtin && !strcmp(m->name, "kernel32.dll") && !strcmp(host_dll, "kernel32.dll");
+        dll = own ? "kernelbase.dll" : host_dll;
+        from_apiset = !own;
     }
     tt_module *t;
     {
@@ -8451,7 +8365,11 @@ static bool is_ntdll_only(const char *name)
     static const char *const kernel32_rtl[] = { "NtVdm64CreateProcessInternalW", "RtlAddFunctionTable", "RtlCaptureContext", "RtlCaptureStackBackTrace", "RtlCompareMemory",
         "RtlCopyMemory", "RtlDeleteFunctionTable", "RtlFillMemory", "RtlInstallFunctionTableCallback", "RtlIsEcCode", "RtlLookupFunctionEntry",
         "RtlMoveMemory", "RtlPcToFileHeader", "RtlRaiseException", "RtlRestoreContext", "RtlUnwind", "RtlUnwindEx", "RtlVirtualUnwind",
-        "RtlZeroMemory" };
+        "RtlZeroMemory",
+#ifdef __x86_64__
+        "RtlVirtualUnwind2",
+#endif
+    };
     for (const char *k : kernel32_rtl) if (tt_str_is(name, k)) return false;
     return true;
 }
