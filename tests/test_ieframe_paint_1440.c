@@ -129,6 +129,15 @@ static void test_class_background(void)
     CHECK(GetClassInfoW(NULL, L"Shell DocObject View", &wc) && wc.hbrBackground == (HBRUSH)(COLOR_WINDOW + 1), "Shell DocObject View brush %p", (void *)wc.hbrBackground);
     memset(&wc, 0, sizeof wc);
     CHECK(GetClassInfoW(NULL, L"Shell Embedding", &wc) && wc.hbrBackground == (HBRUSH)(COLOR_WINDOW + 1), "Shell Embedding brush %p", (void *)wc.hbrBackground);
+
+    /* the ATL window programs put the control into */
+    BOOL (WINAPI *ax)(void) = (BOOL (WINAPI *)(void))(void *)GetProcAddress(LoadLibraryW(L"atl.dll"), "AtlAxWinInit");
+    CHECK(ax != NULL, "atl!AtlAxWinInit");
+    if (ax) ax();
+    memset(&wc, 0, sizeof wc);
+    CHECK(GetClassInfoW(NULL, L"AtlAxWin", &wc) && wc.hbrBackground == (HBRUSH)(COLOR_WINDOW + 1), "AtlAxWin brush %p", (void *)wc.hbrBackground);
+    memset(&wc, 0, sizeof wc);
+    CHECK(GetClassInfoW(NULL, L"AtlAxWinLic", &wc) && wc.hbrBackground == (HBRUSH)(COLOR_WINDOW + 1), "AtlAxWinLic brush %p", (void *)wc.hbrBackground);
 }
 
 int main(void)

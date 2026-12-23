@@ -2092,6 +2092,7 @@ static WINAPI BOOL tt_AtlAxWinInit(void)
     wc.cbSize = sizeof(wc);
     wc.style = 0x4000u /* CS_GLOBALCLASS */;
     wc.lpfnWndProc = atl_ax_wndproc;
+    wc.hbrBackground = (HBRUSH)(ULONG_PTR)6 /* COLOR_WINDOW + 1 */;
     wc.lpszClassName = cls1;
     rcx(&wc);
     wc.lpszClassName = cls2;
