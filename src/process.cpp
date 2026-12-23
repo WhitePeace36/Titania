@@ -66,14 +66,28 @@ void tt_log(const char *fmt, ...)
     if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
 }
 /* a trace of a path a program can run in a tight loop (an anti-cheat's sweep over pids or memory: tens of MB of log):
- * true for the first 200 lines of counter n, then one line saying the rest of `what` are not logged */
-bool tt_trace_budget(unsigned *n, const char *what)
+ * true for the first `first` lines of counter n, then one line saying that further ones of `what` are left
+ * out; a tenth as many again 10 s later, and so on, so that a late thread or failure is not hidden for good. Calls that fail
+ * have a counter for each error, `n[err % 64]`: the frequent ones do not use up the lines of a rare one.
+ * n: the number of lines while there are some left, then the second (CLOCK_MONOTONIC) at which they ran out */
+bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first)
 {
-    if (__atomic_load_n(n, __ATOMIC_RELAXED) > 200) return false;
-    unsigned k = __atomic_fetch_add(n, 1, __ATOMIC_RELAXED);
-    if (k == 200) tt_log("%s: further lines are not logged\n", what);
-    return k < 200;
+    constexpr unsigned USED_UP = 0x80000000u;
+    timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+    const unsigned now = (unsigned)ts.tv_sec & ~USED_UP;
+    unsigned old = __atomic_load_n(n, __ATOMIC_RELAXED), lines;
+    do {
+        lines = old;
+        if (old & USED_UP) {
+            if (((now - old) & ~USED_UP) < 10) return false;
+            lines = first - std::max(first / 10, 1u);
+        }
+    } while (!__atomic_compare_exchange_n(n, &old, lines < first ? lines + 1 : USED_UP | now, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED));
+    if (lines >= first) tt_log("%s: further lines are not logged for up to 10 s\n", what);
+    return lines < first;
 }
+bool tt_trace_budget(unsigned *n, const char *what) { return tt_trace_budget_of(n, what, 200); }
 int tt_process::log_fd_cached = -2;
 int tt_process::tt_log_fd(void)
 {

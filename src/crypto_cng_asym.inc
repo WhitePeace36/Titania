@@ -500,8 +500,8 @@ static WINAPI NTSTATUS_ tt_BCryptGenerateKeyPair(void *alg, void **out, ULONG bi
     }
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned bc_gkp_n;
-        if (tt_trace_budget(&bc_gkp_n, "BCryptGenerateKeyPair"))
+        static unsigned bc_gkp_n[64];
+        if (tt_trace_budget(&bc_gkp_n[(unsigned)st % 64], "BCryptGenerateKeyPair"))
             TT_TRACE("BCryptGenerateKeyPair(%s, %u) -> %#x\n", a ? a->d->name : "?", bits, (unsigned)st);
     }
     obj_put(a);
@@ -543,8 +543,8 @@ static WINAPI NTSTATUS_ tt_BCryptFinalizeKeyPair(void *key, ULONG flags)
     }
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned bc_fkp_n;
-        if (tt_trace_budget(&bc_fkp_n, "BCryptFinalizeKeyPair"))
+        static unsigned bc_fkp_n[64];
+        if (tt_trace_budget(&bc_fkp_n[(unsigned)st % 64], "BCryptFinalizeKeyPair"))
             TT_TRACE("BCryptFinalizeKeyPair(%s %d) -> %#x\n", k ? k->alg.c_str() : "?", k ? k->bits : 0, (unsigned)st);
     }
     return st;
@@ -845,8 +845,8 @@ static WINAPI NTSTATUS_ tt_BCryptImportKeyPair(void *alg, void *import_key, cons
     }
     if (__builtin_expect(tt_debug, 0)) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned bc_imp_n;
-        if (tt_trace_budget(&bc_imp_n, "BCryptImportKeyPair"))
+        static unsigned bc_imp_n[64];
+        if (tt_trace_budget(&bc_imp_n[(unsigned)st % 64], "BCryptImportKeyPair"))
             TT_TRACE("BCryptImportKeyPair(%s, %s, %u bytes) -> %#x\n", a ? a->d->name : "?",
                      (type && tt_safe_cwcsnlen(type, 128, nullptr)) ? wstr8(type).c_str() : "?", cbin, (unsigned)st);
     }
@@ -1060,8 +1060,8 @@ static WINAPI NTSTATUS_ tt_BCryptExportKey(void *key, void *export_key, const WC
     OPENSSL_cleanse(v.data(), v.size());
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned bc_exp_n;
-        if (tt_trace_budget(&bc_exp_n, "BCryptExportKey"))
+        static unsigned bc_exp_n[64];
+        if (tt_trace_budget(&bc_exp_n[(unsigned)st % 64], "BCryptExportKey"))
             TT_TRACE("BCryptExportKey(%s, %s, %u) -> %#x (%u bytes)\n", ak ? ak->alg.c_str() : sk ? sk->d->name : "?", wstr8(type).c_str(), cb, (unsigned)st, res ? *res : 0);
     }
     return st;
@@ -1176,8 +1176,8 @@ static WINAPI NTSTATUS_ tt_BCryptSecretAgreement(void *priv, void *pub, void **o
     }
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned bc_sec_n;
-        if (tt_trace_budget(&bc_sec_n, "BCryptSecretAgreement"))
+        static unsigned bc_sec_n[64];
+        if (tt_trace_budget(&bc_sec_n[(unsigned)st % 64], "BCryptSecretAgreement"))
             TT_TRACE("BCryptSecretAgreement(%s, %s) -> %#x\n", a ? a->alg.c_str() : "?", b ? b->alg.c_str() : "?", (unsigned)st);
     }
     return st;

@@ -763,8 +763,8 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
     LONG r = p ? provider_property(p.get(), pname, out, cb, res) : key_property(k.get(), pname, out, cb, res);
     if (tt_debug) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned nc_getp_n;
-        if (tt_trace_budget(&nc_getp_n, "NCryptGetProperty"))
+        static unsigned nc_getp_n[64];
+        if (tt_trace_budget(&nc_getp_n[(unsigned)r % 64], "NCryptGetProperty"))
             TT_TRACE("NCryptGetProperty(%s, %s) -> %#x\n", p ? (p->is_pcp ? "pcp" : "provider") : k->alg.c_str(), wstr8(pname).c_str(), (unsigned)r);
     }
     return r;

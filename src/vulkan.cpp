@@ -4320,10 +4320,10 @@ static wsi_chain *wsi_owner(VkSurfaceKHR surface, VkDevice dev, VkSwapchainKHR o
  * create parameters, pNext chain sTypes, caller and recent Win32 relay calls to pinpoint loops */
 static __attribute__((noinline)) void wsi_log_recreate(const VkSwapchainCreateInfoKHR *ci, const void *caller)
 {
-    static unsigned n;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
-    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
-    if (k > 4) return;
+    static unsigned n, made;
+    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+    unsigned k = __atomic_add_fetch(&made, 1, __ATOMIC_RELAXED);
+    if (!tt_trace_budget_of(&n, "vkCreateSwapchainKHR recreate", 4)) return;
     char pnext[160] = "none";
     size_t pos = 0;
     int cnt = 0;
@@ -4686,35 +4686,29 @@ static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, cons
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
+bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);   /* process.cpp */
+/* (a counter for each result: the out-of-date results of a resize hid a lost device) */
 static __attribute__((noinline, cold)) void wsi_result_trace(const char *what, VkResult r)
 {
-    static unsigned n;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 16) return;
-    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
-    if (k <= 16) tt_log("vulkan: %s -> %d%s\n", what, (int)r, k == 16 ? " (no more of these logged)" : "");
+    static unsigned n[64];
+    if (tt_trace_budget_of(&n[(unsigned)r % 64], "vulkan presentation results", 16)) tt_log("vulkan: %s -> %d\n", what, (int)r);
 }
 static __attribute__((noinline, cold)) void wsi_timeout_trace(const char *what)
 {
     static unsigned n;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
-    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
-    if (k <= 4) tt_log("vulkan: %s -> VK_TIMEOUT%s\n", what, k == 4 ? " (no more of these logged)" : "");
+    if (tt_trace_budget_of(&n, "vulkan VK_TIMEOUT", 4)) tt_log("vulkan: %s -> VK_TIMEOUT\n", what);
 }
 static __attribute__((noinline, cold)) void wsi_not_ready_trace(const char *what)
 {
     static unsigned n;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 4) return;
-    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
-    if (k <= 4) tt_log("vulkan: %s -> VK_NOT_READY%s\n", what, k == 4 ? " (no more of these logged)" : "");
+    if (tt_trace_budget_of(&n, "vulkan VK_NOT_READY", 4)) tt_log("vulkan: %s -> VK_NOT_READY\n", what);
 }
 static __attribute__((noinline, cold)) void wsi_log_swapchain_images(VkSwapchainKHR s, VkResult r, bool query_only, uint32_t count)
 {
-    static unsigned n;
-    if (__atomic_load_n(&n, __ATOMIC_RELAXED) >= 8) return;
-    unsigned k = __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED);
-    if (k <= 8) tt_log("vulkan: vkGetSwapchainImagesKHR(sc %#llx, %s) -> %d, count=%u%s\n",
-                       (unsigned long long)s, query_only ? "count" : "fetch", (int)r, count,
-                       k == 8 ? " (no more logged)" : "");
+    static unsigned n[64];
+    if (tt_trace_budget_of(&n[(unsigned)r % 64], "vulkan vkGetSwapchainImagesKHR", 8))
+        tt_log("vulkan: vkGetSwapchainImagesKHR(sc %#llx, %s) -> %d, count=%u\n",
+               (unsigned long long)s, query_only ? "count" : "fetch", (int)r, count);
 }
 static inline VkResult wsi_result(const char *what, VkResult r)
 {

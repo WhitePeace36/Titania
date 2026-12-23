@@ -9118,3 +9118,11 @@ src/opengl.cpp                 ^test_frame_trace_1440\b
 src/sync.cpp                   ^test_frame_trace_1440\b
 tests/test_frame_trace_1440.c  ^test_frame_trace_1440\b
 tests/frame_trace_check.sh     ^test_frame_trace_1440\b
+src/process.cpp                ^test_trace_budget_1440\b
+src/kernel32_vm.cpp            ^test_trace_budget_1440\b
+src/kernel32_vm.cpp            ^test_frame_trace_1440\b
+src/ntdll_vm.cpp               ^test_frame_trace_1440\b
+src/file.cpp                   ^test_frame_trace_1440\b
+src/seh.cpp                    ^test_frame_trace_1440\b
+src/seh32.cpp                  ^test_frame_trace_1440\b
+tests/test_trace_budget_1440.c ^test_trace_budget_1440\b

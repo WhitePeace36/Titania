@@ -2502,8 +2502,8 @@ static WINAPI NTSTATUS tt_NtWriteFile(HANDLE h, HANDLE ev, void *apc, void *apc_
 static WINAPI __attribute__((noinline, cold)) void trace_large_nt_read(int fd, ULONG len, ULONG_PTR info, NTSTATUS st, const void *ra)
 {
     extern bool tt_trace_budget(unsigned *n, const char *what);
-    static unsigned cnt;
-    if (!tt_trace_budget(&cnt, "NtReadFile")) return;
+    static unsigned cnt[64];
+    if (!tt_trace_budget(&cnt[(unsigned)st % 64], "NtReadFile")) return;
     extern void tt_code_name(const void *pc, char *out, size_t n);
     char c[96], fname[256];
     tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);

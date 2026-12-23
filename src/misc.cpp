@@ -2743,8 +2743,8 @@ bool tt_open_thread_mic(pid_t pid, DWORD *rights, bool max)
 static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
 {
     bool tt_trace_budget(unsigned *n, const char *what);
-    static unsigned n;
-    if (tt_trace_budget(&n, "OpenProcess failures"))
+    static unsigned n[64];
+    if (tt_trace_budget(&n[tt_get_last_error() % 64], "OpenProcess failures"))
         TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(pid));
 }
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)

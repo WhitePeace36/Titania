@@ -4751,12 +4751,13 @@ static __attribute__((noinline, cold)) void trace_query_info_process(HANDLE h, i
     }
     if (st == 0) {
         if (tt_code_is_titania(caller)) return;
-        static int ok_n;
-        if (__atomic_load_n(&ok_n, __ATOMIC_RELAXED) >= 500 || __atomic_fetch_add(&ok_n, 1, __ATOMIC_RELAXED) >= 500) return;
+        extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+        static unsigned ok_n;
+        if (!tt_trace_budget_of(&ok_n, "NtQueryInformationProcess", 500)) return;
     } else {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned fail_n;
-        if (!tt_trace_budget(&fail_n, "NtQueryInformationProcess")) return;
+        static unsigned fail_n[64];
+        if (!tt_trace_budget(&fail_n[(unsigned)st % 64], "NtQueryInformationProcess failures")) return;
     }
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];

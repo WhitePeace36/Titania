@@ -176,8 +176,8 @@ int tt_ws2::wsa_started;
 
 static WINAPI __attribute__((noinline, cold)) void wsa_trace_err(int e)
 {
-    static unsigned wsa_err_n;
-    if (tt_trace_budget(&wsa_err_n, "winsock WSAGetLastError"))
+    static unsigned wsa_err_n[64];
+    if (tt_trace_budget(&wsa_err_n[(unsigned)e % 64], "winsock WSAGetLastError"))
         tt_log("winsock: WSAGetLastError = %d\n", e);
 }
 
@@ -2054,8 +2054,8 @@ void tt_ws2::finish(sock_op *op, DWORD status, bool sync)
     release_op_acc(op);
     DWORD bytes = (DWORD)op->done;
     if (__builtin_expect(tt_debug >= 2, 0) && op->kind == OP_RECV) {
-        static unsigned recv_done_n;
-        if (tt_trace_budget(&recv_done_n, "WSARecv completion"))
+        static unsigned recv_done_n[64];
+        if (tt_trace_budget(&recv_done_n[(unsigned)status % 64], "WSARecv completion"))
             tt_log("WSARecv(fd %d, ov %p) completed: status %#x, %u bytes\n", op->owner ? op->owner->u.file.fd : -1, (void *)op->ov, (unsigned)status, (unsigned)bytes);
     }
     if (op->cb && op->thread) {
@@ -2110,8 +2110,8 @@ void tt_ws2::set_bufs(sock_op *op, const WSABUF *b, DWORD n)
 static void finish_inline(tt_object *owner, WSAOV *ov, ws_cb cb, DWORD status, DWORD bytes, bool cb_ex = false)
 {
     if (__builtin_expect(tt_debug >= 2, 0)) {   /* (a WSASend or WSARecv that did not have to wait) */
-        static unsigned inline_io_n;
-        if (tt_trace_budget(&inline_io_n, "winsock inline I/O"))
+        static unsigned inline_io_n[64];
+        if (tt_trace_budget(&inline_io_n[(unsigned)status % 64], "winsock inline I/O"))
             tt_log("winsock: overlapped I/O (ov %p) completed at once: status %#x, %u bytes\n", (void *)ov, (unsigned)status, (unsigned)bytes);
     }
     if (cb) {

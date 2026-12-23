@@ -7077,13 +7077,14 @@ void tt_code_name(const void *pc, char *out, size_t n)
  * and imports give for every builtin DLL but ntdll's and kernel32's walked exports), with VirtualQuery,
  * NtQueryVirtualMemory, or an unresolved GetModuleHandleEx(FROM_ADDRESS) / RtlPcToFileHeader. On Windows that address
  * lies in its DLL's image; a protector that checks its imports that way sees the difference here. The detector for a
- * host pointer that still leaks to a program (topic 575: window procedures are covered by TT_IMAGE_PROCS). First 1000. */
+ * host pointer that still leaks to a program (topic 575: window procedures are covered by TT_IMAGE_PROCS). */
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller)
 {
-    static int n;
+    static unsigned n;
     uintptr_t off;
+    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
     if (!tt_debug || (!tt_code_is_titania(addr) && !in_relay_pool(addr, &off)) || tt_code_is_titania(caller) ||
-        __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 1000) return;
+        !tt_trace_budget_of(&n, "questions about builtin functions' addresses", 1000)) return;
     char c[96], a[96];
     tt_code_name(caller, c, sizeof c);
     tt_code_name(addr, a, sizeof a);

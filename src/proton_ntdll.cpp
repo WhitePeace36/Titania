@@ -620,10 +620,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
 }
 static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD access, HANDLE h, NTSTATUS st, const void *ra)
 {
-    static unsigned n = 0;
+    static unsigned n[64];
     const void *caller = tt_sud_unwrap_caller(ra);
     bool tt_trace_budget(unsigned *n, const char *what);
-    if (tt_code_is_titania(caller) || !tt_trace_budget(&n, "NtOpenProcess")) return;
+    if (tt_code_is_titania(caller) || !tt_trace_budget(&n[(unsigned)st % 64], "NtOpenProcess")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(caller, c, sizeof c);

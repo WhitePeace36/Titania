@@ -3152,8 +3152,8 @@ static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const 
     SECURITY_STATUS st = initialize(cred, ctx, target, req, in, nctx, out, attr, expiry);
     if (tt_debug > 1) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned isc_n;
-        if (tt_trace_budget(&isc_n, "Schannel ISC")) {
+        static unsigned isc_n[64];
+        if (tt_trace_budget(&isc_n[(unsigned)st % 64], "Schannel ISC")) {
             SecBuffer *ex = find(in, SECBUFFER_EXTRA);
             ULONG extra = ex ? ex->cbBuffer : 0;
             TT_TRACE("Schannel: ISC(%s) req %#x in %u (bufs %u) out %u/%u (%u bufs) -> %#x extra %u\n", target.c_str(), req, inlen,
@@ -3223,8 +3223,8 @@ static WINAPI SECURITY_STATUS tt_QueryContextAttributesW(SecHandle *h, ULONG att
     SECURITY_STATUS st = query_attr(h, attr, buf, true);
     if (tt_debug > 1) {
         extern bool tt_trace_budget(unsigned *n, const char *what);
-        static unsigned qca_n;
-        if (tt_trace_budget(&qca_n, "Schannel QueryContextAttributes"))
+        static unsigned qca_n[64];
+        if (tt_trace_budget(&qca_n[(unsigned)st % 64], "Schannel QueryContextAttributes"))
             TT_TRACE("Schannel: QueryContextAttributes(%#x) -> %#x\n", attr, (unsigned)st);
     }
     return st;
@@ -3244,9 +3244,9 @@ static WINAPI SECURITY_STATUS tt_SetContextAttributesA(SecHandle *h, ULONG attr,
 static __attribute__((noinline, cold)) void trace_bufs(const char *what, SecBufferDesc *d, SECURITY_STATUS st)
 {
     extern bool tt_trace_budget(unsigned *n, const char *what);
-    static unsigned msg_n;
+    static unsigned msg_n[64];
     SecBufSnap s;
-    if (tt_debug < 2 || !snap_bufdesc(d, s, false) || !tt_trace_budget(&msg_n, "Schannel Encrypt/DecryptMessage")) return;
+    if (tt_debug < 2 || !snap_bufdesc(d, s, false) || !tt_trace_budget(&msg_n[(unsigned)st % 64], "Schannel Encrypt/DecryptMessage")) return;
     char b[256]; int o = 0; b[0] = '\0';
     for (ULONG i = 0; i < s.count && o < 200; i++) o += snprintf(b + o, sizeof b - o, " [%u:%u]", btype(s.bufs[i]), s.bufs[i].cbBuffer);
     TT_TRACE("Schannel: %s ->%#x%s\n", what, (unsigned)st, b);

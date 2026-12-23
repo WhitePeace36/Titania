@@ -1112,14 +1112,13 @@ static std::unordered_map<HWND, glsurf *> surfaces;
 
 static __attribute__((noinline)) void gl_log_capped(unsigned *cnt, const char *fmt, ...)
 {
-    if (__atomic_load_n(cnt, __ATOMIC_RELAXED) >= 16) return;
-    unsigned k = __atomic_add_fetch(cnt, 1, __ATOMIC_RELAXED);
-    if (k > 16) return;
+    extern bool tt_trace_budget_of(unsigned *n, const char *what, unsigned first);
+    if (!tt_trace_budget_of(cnt, "OpenGL failures", 16)) return;
     char buf[256];
     va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    tt_log("OpenGL: %s%s\n", buf, k == 16 ? " (no more logged)" : "");
+    tt_log("OpenGL: %s\n", buf);
 }
 
 /* gl_lock held */

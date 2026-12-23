@@ -3545,8 +3545,11 @@ bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
 static unsigned vfree_traces;   /* VirtualFree's decommit and release lines (TITANIA_DEBUG=2) */
 static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD err, const void *ra)
 {
-    static unsigned n;   /* (a hook engine probes for free memory near a module with failing calls) */
-    if (tt_code_is_titania(ra) || !tt_trace_budget(&n, "VirtualAlloc failures")) return;
+    /* no memory: always, and with TITANIA_DEBUG=1 too. The rest has a budget: a hook engine probes for free memory near a
+     * module with failing calls (bug: 200 of those hid every later failure) */
+    static unsigned n[64];
+    const bool no_memory = err == ERROR_NOT_ENOUGH_MEMORY || err == 1455 /* ERROR_COMMITMENT_LIMIT */;
+    if (tt_code_is_titania(ra) || (!no_memory && (tt_debug < 2 || !tt_trace_budget(&n[err % 64], "VirtualAlloc failures")))) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
@@ -3563,7 +3566,7 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
     DWORD e;
     void *r = tt_virtual_alloc(addr, size, type, prot, &e);
     if (!r) {
-        if (__builtin_expect(tt_debug >= 2, 0))
+        if (__builtin_expect(tt_debug >= 1, 0))
             trace_valloc_fail(addr, size, type, prot, e, __builtin_return_address(0));
         tt_set_last_nt_error(tt_vm_status(e, TT_VM_ALLOC));
     }
@@ -3949,8 +3952,8 @@ int tt_vm_awe_remap_locked(const void *contig_base, size_t contig_size,
 }
 static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T size, DWORD type, NTSTATUS st, DWORD err, const void *ra)
 {
-    static unsigned n;
-    if (tt_code_is_titania(ra) || !tt_trace_budget(&n, "VirtualFree failures")) return;
+    static unsigned n[64];
+    if (tt_code_is_titania(ra) || !tt_trace_budget(&n[(unsigned)st % 64], "VirtualFree failures")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
@@ -5008,8 +5011,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0) &&
-                             __atomic_load_n(&vp_exec_n, __ATOMIC_RELAXED) <= 200u, 0))
+        if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (np & 0xF0) && !(cur & 0xF0), 0))
             trace_vp_exec(addr, size, cur, np, caller, true, caller_fp);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
@@ -5114,8 +5116,7 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         }
     }
     if (__builtin_expect(rtype == MEM_IMAGE && (prot & 0xCC) != 0, 0)) tt_note_ntdll_write(a, len);
-    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0) &&
-                         __atomic_load_n(&vp_exec_n, __ATOMIC_RELAXED) <= 200u, 0))
+    if (__builtin_expect((tt_debug >= 1 || tt_trace_syscalls) && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
         trace_vp_exec(addr, size, old_prot, prot, caller, rtype == MEM_PRIVATE, caller_fp);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;

@@ -1104,9 +1104,9 @@ static WINAPI int tt_send(SOCKET h, const char *b, int len, int flags)
     iovec v = { (void *)b, (size_t)(len > 0 ? len : 0) };
     ssize_t k = do_sendmsg(r, &v, 1, nullptr, 0, flags);
     if (__builtin_expect(tt_debug >= 2, 0)) {
-        static unsigned send_n;
+        static unsigned send_n[64];
         int e = errno;
-        if (::tt_trace_budget(&send_n, "winsock send"))
+        if (::tt_trace_budget(&send_n[k < 0 ? (unsigned)e % 64 : 0], "winsock send"))
             TT_TRACE("send(%p fd %d, %d) -> %zd%s%s\n", (void *)h, r.fd, len, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
         errno = e;
     }
@@ -1133,9 +1133,9 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
         msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
         ssize_t k = do_recvmsg(r, &m, host_rflags(flags) & ~MSG_WAITALL);
         if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
-            static unsigned recv_n;
+            static unsigned recv_n[64];
             int e = errno;
-            if (::tt_trace_budget(&recv_n, "winsock recv"))
+            if (::tt_trace_budget(&recv_n[k < 0 ? (unsigned)e % 64 : 0], "winsock recv"))
                 TT_TRACE("recv(%p fd %d, %d) -> %zd%s\n", (void *)h, r.fd, len, k, k < 0 ? strerror(e) : "");
             errno = e;
         }
@@ -2617,9 +2617,9 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
         off += adv;
     }
     if (__builtin_expect(tt_debug > 1, 0) && (tt_debug >= 3 || k >= 0 || errno != EAGAIN)) {
-        static unsigned wsa_recv_n;
+        static unsigned wsa_recv_n[64];
         int e = errno;
-        if (::tt_trace_budget(&wsa_recv_n, "WSARecv"))
+        if (::tt_trace_budget(&wsa_recv_n[k < 0 ? (unsigned)e % 64 : 0], "WSARecv"))
             TT_TRACE("WSARecv/WSARecvFrom(%p fd %d, %u bufs) -> %zd%s%s\n", (void *)h, r.fd, (unsigned)n, k, k < 0 ? " " : "", k < 0 ? strerror(e) : "");
         errno = e;
     }
