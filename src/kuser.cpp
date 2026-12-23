@@ -125,6 +125,9 @@ static bool has_invariant_tsc(void)
     __asm__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0x80000007u));
     return (edx & (1u << 8)) != 0;
 }
+/* Not with kvm-clock (CLK-1): Linux in a virtual machine takes the counter itself as soon as the virtual processor says that it
+ * is invariant. Where Linux stays with kvm-clock the processor does not say so (or Linux has found it unstable): nothing at the
+ * start proves that the two keep together, and the guest can move to a computer whose counter runs at another rate. */
 static bool clocksource_is_tsc(void)
 {
     /* (no stdio: the updater asks under update_lock, and a suspended thread may hold the heap's lock) */
