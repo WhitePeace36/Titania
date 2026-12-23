@@ -60,14 +60,14 @@ static BOOL holds(const WCHAR *p, const char *text)
 static const char *list(const WCHAR *dir, BOOL empty_it)
 {
     static char o[2][200]; static int k;
-    char name[5][32], *s = o[k++ & 1]; int n = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(in(dir, L"*"), &fd);
+    char name[8][32], *s = o[k++ & 1]; int n = 0; WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(in(dir, L"*"), &fd);
     *s = 0;
     if (h == INVALID_HANDLE_VALUE) return s;
     do {
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
         snprintf(name[n++], sizeof name[0], "%.30ls", fd.cFileName);
         if (empty_it) { SetFileAttributesW(in(dir, fd.cFileName), FILE_ATTRIBUTE_NORMAL); CHECK(DeleteFileW(in(dir, fd.cFileName)), "%ls: %lu", fd.cFileName, GetLastError()); }
-    } while (n < 5 && FindNextFileW(h, &fd));
+    } while (n < 8 && FindNextFileW(h, &fd));
     FindClose(h);
     qsort(name, (size_t)n, sizeof name[0], (int (*)(const void *, const void *))strcmp);
     for (int i = 0; i < n; i++) { strcat(s, " "); strcat(s, name[i]); }
@@ -455,6 +455,7 @@ static void streams_stay(int cls)
     h = FindFirstStreamW(in(D, L"OLD"), FindStreamInfoStandard, &sd, 0);
     if (h != INVALID_HANDLE_VALUE) { do n++; while (FindNextStreamW(h, &sd)); FindClose(h); }
     CHECK(n == 3, "%s, class %d: %d streams", api, cls, n);
+    if (cls != -4) CHECK(!strcmp(list(D, FALSE), " OLD"), "%s, class %d: \"%s\"", api, cls, list(D, FALSE));   /* (bug: the streams kept the name "old:s" and were listed. -4: RH-22) */
     CHECK(DeleteFileW(in(D, L"OLD")), "%lu", GetLastError());
     put(in(D, L"old"), "old text");
     CHECK(GetFileAttributesW(in(D, L"old:s")) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(in(D, L"old:\u00c4")) == INVALID_FILE_ATTRIBUTES, "%s, class %d: a new file has the streams of a deleted one", api, cls);
@@ -534,6 +535,36 @@ static void replaced_streams(void)
     CHECK(MoveFileW(in(D, L"old"), in(D, L"new")) && holds(in(D, L"new:s"), "stream text") && holds(in(D, L"new:t"), "other text"), "after ReplaceFile and MoveFile");
     put(in(D, L"old"), "");
     CHECK(GetFileAttributesW(in(D, L"old:s")) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(in(D, L"old:t")) == INVALID_FILE_ATTRIBUTES, "a new file has streams");
+}
+/* The file has another hard link: its streams are not deleted with one name (bug, DATA LOSS). They stay under that name, on Windows the other one has them
+ * (RH-44). */
+static void linked_streams(void)
+{
+    CloseHandle(fresh(GENERIC_READ));
+    put(in(D, L"old:s"), "stream text");
+    CHECK(CreateHardLinkW(in(D, L"new"), in(D, L"old"), NULL), "%lu", GetLastError());
+    HANDLE h = CreateFileW(in(D, L"old"), DELETE, 7, NULL, OPEN_EXISTING, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && CloseHandle(h), "%lu", GetLastError());
+    const char *d = list(D, FALSE);
+    CHECK(!strcmp(d, " new old:s") && holds(in(D, L"new"), "old text"), "deleted on close: \"%s\"", d);
+    put(in(D, L"old"), "");   /* no stream can be opened without its file */
+    CHECK(holds(in(D, L"old:s"), "stream text"), "the stream is not what it was");
+    put(in(D, L"there"), "there text"); put(in(D, L"there:t"), "other text");
+    CHECK(CreateHardLinkW(in(D, L"there2"), in(D, L"there"), NULL), "%lu", GetLastError());
+    CHECK(MoveFileExW(in(D, L"new"), in(D, L"there"), MOVEFILE_REPLACE_EXISTING), "%lu", GetLastError());
+    CHECK(holds(in(D, L"there"), "old text") && holds(in(D, L"there2"), "there text") && holds(in(D, L"there:t"), "other text"), "replaced: \"%s\"", list(D, FALSE));
+}
+/* the empty file that stays has a new last-write time and its old attributes (sweep239, part AN of RUN18-ANSWERS.md; bug: the time of the data) */
+static void colon_times(void)
+{
+    for (DWORD ro = 0; ro < 2; ro++) {
+        const FILETIME past = { 0, 0x01c00000 }; WIN32_FILE_ATTRIBUTE_DATA a = { 0 }; DWORD err = 0;
+        HANDLE h = fresh(FILE_WRITE_ATTRIBUTES);
+        CHECK(SetFileTime(h, NULL, NULL, &past) && CloseHandle(h) && (!ro || SetFileAttributesW(in(D, L"old"), FILE_ATTRIBUTE_READONLY)), "%lu", GetLastError());
+        CHECK(to_stream(in(D, L"old"), 3, 0, &err) && holds(in(D, L"old:x"), "old text"), "%lu", err);
+        CHECK(GetFileAttributesExW(in(D, L"old"), GetFileExInfoStandard, &a) && !a.nFileSizeLow && (a.dwFileAttributes & FILE_ATTRIBUTE_READONLY) == ro &&
+              a.ftLastWriteTime.dwHighDateTime > past.dwHighDateTime, "read-only %lu: %lx, %lx%08lx", ro, a.dwFileAttributes, a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime);
+    }
 }
 /* streams come in the order of their names, as NTFS keeps them (sweep237 after.old_to_-x.*; bug: in the order of the host folder) */
 static void stream_order(void)
@@ -675,13 +706,13 @@ static void replace_far(void)
 }
 
 /* rename_host_files.sh made these files in D, which is outside of the prefix: names with a colon that Linux programs gave are files, not streams (bug: no
- * listing had them; the last one here is hidden with "old", as it says that it is a stream) */
+ * listing had them). Quiz and Report.pdf had streams before they got their names (bug, DATA LOSS: they went with Movie). old:x says that it is a stream. */
 static void host_files(void)
 {
     static union { FILE_ID_BOTH_DIR_INFO i; BYTE b[4000]; } u;
     for (int gone = 0; gone < 2; gone++) {   /* also when the file beside it goes */
         if (gone) CHECK(DeleteFileW(in(D, L"Movie")), "%lu", GetLastError());
-        const char *want = gone ? " Movie: Part 2.mkv notes notes:2024 old" : " Movie Movie: Part 2.mkv notes notes:2024 old", *d = list(D, FALSE);
+        const char *want = gone ? " Movie: Part 2.mkv Movie: Quiz Movie: Report.pdf notes notes:2024 old" : " Movie Movie: Part 2.mkv Movie: Quiz Movie: Report.pdf notes notes:2024 old", *d = list(D, FALSE);
         char s[200] = "";
         CHECK(!strcmp(d, want), "\"%s\"", d);
         HANDLE h = CreateFileW(D, FILE_LIST_DIRECTORY, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
@@ -754,6 +785,8 @@ int main(int argc, char **argv)
     streams_come(-1); into_itself(-1);
     link_names();
     replaced_streams();
+    linked_streams();
+    colon_times();
     stream_order();
     listing();
     transacted();

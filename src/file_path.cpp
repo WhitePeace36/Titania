@@ -275,12 +275,16 @@ static DWORD name_error(const char *wpath, DWORD err)
     return tt_ads_resolve_unix(wpath, nullptr, nullptr, nullptr) == 123 ? 123 /* ERROR_INVALID_NAME */ : err;
 }
 
+#define LEFT_XATTR "user.titania.left"   /* the empty file of main_to_stream, until it has the file's name */
 /* a "<file>:<name>" host file is one of Titania's ADS sidecars: marked when made (file.cpp, main_to_stream), or inside the prefix,
  * where nothing else makes such names (older sidecars, file systems without user xattrs). Elsewhere (Z: is the
- * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). */
+ * host's /) an unmarked one is a host file of that name (bug: DeleteFile("notes") deleted "notes:2024"). A file that has
+ * streams is none (bug, DATA LOSS: renamed by a Linux program to "Notes: x.pdf" it went with "Notes"). */
 bool tt_ads_sidecar_ours(const char *path)
 {
-    if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0 || tt_has_streams(path)) return true;
+    struct stat st;
+    if (lgetxattr(path, "user.titania.ads", nullptr, 0) >= 0) return true;
+    if (lgetxattr(path, LEFT_XATTR, nullptr, 0) >= 0 && !lstat(path, &st) && !st.st_size) return true;   /* (with data: a kill after the exchange, then written to) */
     size_t pl = tt_prefix ? strlen(tt_prefix) : 0;
     return pl && !strncmp(path, tt_prefix, pl) && (path[pl] == '/' || tt_prefix[pl - 1] == '/');
 }
@@ -295,10 +299,11 @@ bool tt_any_stream(const char *base, bool (*fn)(const char *path))
     each_stream(base, [&](const std::string &path, const char *) { return r = tt_ads_sidecar_ours(path.c_str()) && fn(path.c_str()); });
     return r;
 }
-/* The data of src goes to the new stream "to", and src stays as an empty file with its attributes. The empty file is complete, under the name of the
- * stream, before the two change places; it is marked first and locked until then, so that clear_stream knows what a kill left. shortcut: the empty file
- * has another file id and creation time, and another hard link of src keeps the data; NTFS keeps both and changes the file for all its names. Without
- * RENAME_EXCHANGE src is missing between two renames (a kill there leaves the data as "to" and the empty file as <src>.wine). */
+/* The data of src goes to the new stream "to", and src stays as an empty file with its attributes and a new last-write time (sweep239). The empty file is
+ * complete, under the name of the stream, before the two change places; it is marked first and locked until then, so that clear_stream knows what a kill
+ * left. shortcut: the empty file has another file id and creation time, and another hard link of src keeps the data; NTFS keeps both and changes the file
+ * for all its names (RH-34). Without RENAME_EXCHANGE src is missing between two renames (a kill there leaves the data as "to" and the empty file as
+ * <src>.wine). */
 static int main_to_stream(const char *src, const struct stat &st, const char *to)
 {
     int in = open(src, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
@@ -312,21 +317,24 @@ static int main_to_stream(const char *src, const struct stat &st, const char *to
         if (fstat(out, &now) || !now.st_nlink) e = EEXIST;   /* the same call in another thread was faster and took it away */
     }
     if (e) { close(in); errno = e; return -1; }
-    const struct timespec ts[2] = { st.st_atim, st.st_mtim };
     const bool ro = !(st.st_mode & S_IWUSR);   /* no attribute can be set on a read-only file */
     if (ro) fchmod(in, st.st_mode | S_IWUSR);
     /* all of them or no rename (bug: on a full disk the file lost its security descriptor) */
-    if (tt_set_mark(out, TT_STREAMS_XATTR) || !tt_copy_xattrs(in, out) || tt_set_mark(in, "user.titania.ads")) e = errno;
+    if (tt_set_mark(out, LEFT_XATTR) || !tt_copy_xattrs(in, out) || tt_set_mark(out, TT_STREAMS_XATTR) || tt_set_mark(in, "user.titania.ads")) e = errno;
     if (ro) fchmod(in, st.st_mode);
     std::string kept;
     if (e) {}
-    else if (fchmod(out, st.st_mode & 07777) || futimens(out, ts) || tt_exchange(AT_FDCWD, src, AT_FDCWD, to, kept)) e = errno;
+    else if (fchmod(out, (st.st_mode & 07777) | S_IWUSR) || tt_exchange(AT_FDCWD, src, AT_FDCWD, to, kept)) e = errno;
     else if (kept != src && tt_move_noreplace(AT_FDCWD, kept.c_str(), AT_FDCWD, src)) {   /* (no RENAME_EXCHANGE) */
         e = errno;
         if (tt_move_noreplace(AT_FDCWD, to, AT_FDCWD, src)) tt_log("rename: %s left as %s (%s)\n", src, to, strerror(errno));
         to = kept.c_str();
     }
     if (e) { fremovexattr(in, "user.titania.ads"); unlink(to); }
+    else {
+        fremovexattr(out, LEFT_XATTR);
+        if (ro) fchmod(out, st.st_mode & 07777);
+    }
     close(in);
     errno = e;
     return e ? -1 : 0;
@@ -339,7 +347,7 @@ static bool clear_stream(const char *to, bool replace)
     tt::ScopedFlockFd f(open(to, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC));
     struct stat a, b;
     if (f.fd() < 0 || (f.lock(LOCK_EX | LOCK_NB) && errno == EWOULDBLOCK) || fstat(f.fd(), &a) || lstat(to, &b) || a.st_dev != b.st_dev || a.st_ino != b.st_ino) return false;
-    const bool left = f.locked() && fgetxattr(f.fd(), TT_STREAMS_XATTR, nullptr, 0) >= 0 && fgetxattr(f.fd(), "user.titania.ads", nullptr, 0) < 0;
+    const bool left = f.locked() && fgetxattr(f.fd(), LEFT_XATTR, nullptr, 0) >= 0;
     return S_ISREG(a.st_mode) && !a.st_size && (left || replace) && tt_ads_sidecar_ours(to) && !tt_share_check(a.st_dev, a.st_ino, 0x10000 /* DELETE */, 0) && !unlink(to);
 }
 /* As recorded (sweep215 setname.*, stream.*; sweep237 colon.*, after.*) */

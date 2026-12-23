@@ -500,7 +500,7 @@ int remove_name(const char *path, dev_t dev, ino_t ino)
     struct stat st;
     if (lstat(path, &st)) return errno;
     if (st.st_dev != dev || st.st_ino != ino) return ENOENT;
-    const bool streams = S_ISREG(st.st_mode) && tt_has_streams(path);
+    const bool streams = S_ISREG(st.st_mode) && st.st_nlink == 1 && tt_has_streams(path);   /* shortcut: another link keeps the file, and they stay under this name (RH-44) */
     int r = S_ISDIR(st.st_mode) ? rmdir(path) : unlink(path);
     if (r) return errno;
     if (streams) tt_streams_unlink(path);
@@ -1076,7 +1076,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         if (S_ISDIR(ds.st_mode) || (readonly_file(ds, dst) && !(flags & 0x40))) return ST_ACCESS_DENIED;
     }
     const std::string replaced = target && !one_file ? tt_dirwatch_replacing(dst) : std::string();   /* (takes no lock of ours) */
-    const bool old_streams = target && !one_file && S_ISREG(ds.st_mode) && tt_has_streams(dst);
+    const bool old_streams = target && !one_file && S_ISREG(ds.st_mode) && ds.st_nlink == 1 && tt_has_streams(dst);   /* (as remove_name) */
     /* two entries: always locked & guarded in canonical (dev, ino) order, so concurrent renames cannot deadlock */
     entry *es = NULL, *ed = NULL;
     if (target && !one_file) attach_pair(ss.st_dev, ss.st_ino, ds.st_dev, ds.st_ino, &es, &ed);
@@ -1100,7 +1100,7 @@ NTSTATUS tt_share_rename(const char *src, tt_object *o, const char *dst, ULONG f
         } else {
             /* sweep237 after.old_to_new.* (bug: they stayed as files "old:s", and dst had those of the replaced file) */
             if (old_streams) tt_streams_unlink(dst);
-            if (const char *now = name ? name->c_str() : dst; tt_has_streams(now) && !same_entry(src, now)) tt_streams_move(src, now, !one_file);
+            tt_streams_move(src, name ? name->c_str() : dst, !one_file);
             tt_ci_cache_invalidate_dir(src); tt_ci_cache_invalidate_dir(dst);
             if (target && !one_file) tt_link_mark_drop(dst, &ds);   /* a replaced link's mark goes with it */
             if (S_ISLNK(ss.st_mode)) tt_link_mark_copy(src, &ss, dst, true);   /* a Windows-made link stays one in another directory */

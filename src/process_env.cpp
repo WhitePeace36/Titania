@@ -3278,7 +3278,7 @@ static void pfr_execute_all_locked(void)
         /* (no share checks: at a restart nobody has the files open) */
         bool moved = !tt_host_move(usrc, udst, replace, &name) || (errno == EXDEV && S_ISREG(ss.st_mode) && pfr_copy_replace(usrc, udst, ss.st_mode, replace));
         if (moved) {
-            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, udst, true);
+            if (S_ISREG(ss.st_mode)) tt_streams_move(usrc, name.c_str(), true);
             tt_ci_cache_invalidate_dir(usrc);
             tt_ci_cache_invalidate_dir(udst);
             tt_shortcuts_changed_unix(usrc);

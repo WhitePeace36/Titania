@@ -281,7 +281,7 @@ static int run_pfr_stage(const WCHAR *self_exe)
      * (queued here, after the count of the pairs) */
     CHECK(write_text_file(L"C:\\p6b_pfr_dir\\src6.txt", "KEEP6") && write_text_file(L"C:\\p6b_pfr_dir\\there6.txt", "THERE6") &&
           MoveFileExW(L"C:\\p6b_pfr_dir\\src6.txt", L"C:\\p6b_pfr_dir\\there6.txt:x", MOVEFILE_DELAY_UNTIL_REBOOT), "queue rename 6 to a stream");
-    CHECK(write_text_file(L"C:\\p6b_pfr_dir\\case7.txt", "CASE7") &&
+    CHECK(write_text_file(L"C:\\p6b_pfr_dir\\case7.txt", "CASE7") && write_text_file(L"C:\\p6b_pfr_dir\\case7.txt:s", "STREAM7") &&
           MoveFileExW(L"C:\\p6b_pfr_dir\\case7.txt", L"C:\\p6b_pfr_dir\\CASE7.txt", MOVEFILE_DELAY_UNTIL_REBOOT), "queue rename 7 to another case");
 
     /* Write a truncated odd-count REG_MULTI_SZ (single string + single NUL, no dst) into
@@ -363,7 +363,10 @@ static int run_pfr_verify(void)
     CHECK(read_text_file(L"C:\\p6b_pfr_dir\\src6.txt", buf, sizeof(buf)) && strcmp(buf, "KEEP6") == 0, "src6 kept");
     CHECK(read_text_file(L"C:\\p6b_pfr_dir\\there6.txt", buf, sizeof(buf)) && strcmp(buf, "THERE6") == 0, "there6='%s'", buf);
     WIN32_FIND_DATAW fd = { 0 };
-    FindClose(FindFirstFileW(L"C:\\p6b_pfr_dir\\case7.txt", &fd));
+    HANDLE h7 = FindFirstFileW(L"C:\\p6b_pfr_dir\\case7*", &fd);
+    WIN32_FIND_DATAW more;
+    CHECK(!FindNextFileW(h7, &more) && read_text_file(L"C:\\p6b_pfr_dir\\CASE7.txt:s", buf, sizeof(buf)) && strcmp(buf, "STREAM7") == 0, "7: the stream came along (bug: listed as a file \"case7.txt:s\")");
+    FindClose(h7);
     CHECK(wcscmp(fd.cFileName, L"CASE7.txt") == 0 && read_text_file(L"C:\\p6b_pfr_dir\\CASE7.txt", buf, sizeof(buf)) && strcmp(buf, "CASE7") == 0,
           "7: the name is %ls", fd.cFileName);
     /* PendingFileRenameOperations & PendingFileRenameOperations2 cleared */
