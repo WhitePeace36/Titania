@@ -9853,3 +9853,12 @@ src/webservices_channel.cpp                  ^test_tls_revocation_1440\b
 src/fwpuclnt.cpp                             ^test_socket_security_1440\b
 tests/test_socket_security_1440.c            ^test_socket_security_1440\b
 src/iphlpapi.cpp                             ^nsi_dns\b
+src/xembed.cpp                               ^test_embedded_windows_1440\b
+src/xwindow.cpp                              ^test_embedded_windows_1440\b
+src/wayland_foreign.cpp                      ^test_embedded_windows_1440\b
+src/user32_events.cpp                        ^test_embedded_windows_1440\b
+src/user32_input.cpp                         ^test_embedded_windows_1440\b
+src/user32_misc.cpp                          ^test_embedded_windows_1440\b
+src/user32_geom.cpp                          ^test_embedded_windows_1440\b
+include/xwindow.h                            ^test_embedded_windows_1440\b
+tests/test_embedded_windows_1440.c           ^test_embedded_windows_1440\b

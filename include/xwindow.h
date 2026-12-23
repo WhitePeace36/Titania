@@ -195,7 +195,7 @@ int tt_xp_test(HWND hwnd, int what);   /* vulkan.cpp: test hook, see there */
  *     as a child of P's process does; IsWindowVisible(E) follows); XE_SHMBUF (above); XE_FOCUSIN (modifier: the window under E that had the
  *     focus when P's toplevel was deactivated: it gets it back on activation).
  * Swapchains on E (vulkan.cpp) use the presenter channel to P's process with E's HWND: their frames go
- * to the same subsurface (and GDI frames are held back while one presents there). */
+ * to a second subsurface above that of the GDI frames. */
 /* Nested children (topic 107): a window W of a third process C whose parent is a window H of E's process
  * (E itself, or a descendant of E) is composed by P's process too, which owns the whole surface tree. C asks
  * E's process for the channel as usual (HB_WINEMBED); E's process, whose H is embedded elsewhere, does not
@@ -278,7 +278,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4]);
 /* test hook (the child's side): an embed channel for child into parent that sends what a crafted
  * process would (what: 1-4 an XP_BUFFER with a memfd the compositor cannot map writable: write-sealed,
  * future-write-sealed, read-only, hugetlb; 5 XE_FOCUS before any XE_GEOM; 6 XE_CAPTURE without the
- * pointer; 7 a buffer asked for and drawn into; 8: channels until refused; 11: a nested request to process out[3]
+ * pointer; 7 a buffer asked for and drawn into; 8: channels until refused; 12: the channel of a swapchain on child, socket in out[2], 10 closes it; 11: a nested request to process out[3]
  * for child under parent, vouched for by our embedded window out[2]: 1 taken, 0 refused). Returns >= 0 (what it saw:
  * 1 XE_KILLFOCUS came, for 7 the pixel, for 8 the count), -1 failure. */
 int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4]);

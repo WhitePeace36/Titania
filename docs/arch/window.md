@@ -327,7 +327,8 @@
   clipped to P's and every ancestor's client area by `wp_viewport` (source crop), with an empty
   input region; frames are paced by its frame callbacks (newest wins), damage passed through. A
   swapchain on E (vulkan.cpp, 64-bit) uses the presenter channel to P's process with E's HWND, and
-  its dmabufs (explicit sync included) go to the same subsurface; GDI frames wait while one presents.
+  its dmabufs (explicit sync included) go to a second subsurface right above that of the GDI frames, made for the first
+  swapchain; it goes with the first GDI frame after the last one is destroyed.
   When E is visible again all of its GDI surface is sent anew (`XE_EXPOSE`), but only if something was ever drawn
   on it. `XE_ORIGIN` also says whether what is drawn into P is lost (P is in an `UpdateLayeredWindow` window or in a
   layered one that is not set up): then a plain E's GDI output does not show, and what it drew meanwhile does not come

@@ -18,6 +18,7 @@
  * coordinates) and requests to send the whole frame again (E visible again after a hide or clip).
  */
 #include "xwindow.h"
+#include "util/poll_eintr.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -30,6 +31,7 @@
 
 int tt_xembed_test_delay;   /* test hook (TitaniaXembedTest -8): ms our side waits before it reads an XE_ORIGIN */
 extern int tt_hbroker_window_embed(pid_t pid, uint32_t child, uint32_t parent);
+extern int tt_hbroker_window_channel(pid_t pid, uint32_t hwnd, void *out, size_t n);
 extern bool tt_window_hidden_layer(tt_window *w, bool parent_none, pixman_region32_t *layers);   /* user32_ext.cpp */
 
 namespace {
@@ -526,6 +528,13 @@ int64_t tt_xembed_test_raw(HWND child, HWND parent, int what, uint64_t out[4])
         int n = drain(s, 300, XE_MOUSE, NULL);
         close(s);
         return n;
+    }
+    if (what == 12) {   /* what a swapchain on child opens first (vulkan.cpp); 10 ends it */
+        tt_xwin_info i;
+        int s = tt_hbroker_window_channel(tt_xwin_owner(parent, NULL), (uint32_t)(uintptr_t)child, &i, sizeof i);
+        out[2] = (uint64_t)s;
+        pollfd p = { s, POLLIN, 0 };
+        return s >= 0 && tt_poll_eintr(&p, 1, 5000) == 1 ? s : -1;   /* (it knows of us once it sends its formats) */
     }
     if (what == 11) {   /* topic 107: a nested request to process out[3] for child under parent, vouched by our embedded out[2]: 1 taken */
         int s = tt_hbroker_window_embed_via((pid_t)out[3], (uint32_t)(uintptr_t)child, (uint32_t)(uintptr_t)parent, (uint32_t)out[2]);

@@ -966,7 +966,7 @@ struct embed {
     RECT hit;                    /* the visible part on the screen (input), empty: none */
     POINT origin; bool origin_sent;
     bool lost; uint64_t lost_since;   /* sent with it: what is drawn into the bitmap of the window above it does (not) show, since when */
-    int presenters;              /* swapchains of the child's process on it: GDI frames wait meanwhile */
+    int presenters;              /* swapchains of the child's process on it */
     bool dead, focus, captured, placed_once;
     remote_buf *last;            /* the shm frame committed last (test hook) */
     LONG dmg_right, dmg_bottom;  /* how far the damage of the shm frames went since the test hook looked (nothing before its first look) */
@@ -986,6 +986,10 @@ struct embed {
     embed *outer = NULL;
     int depth = 0;
     uint64_t start = 0;          /* nested: the child's process (tt_proc_start); its channel ends with it (review 107 H1) */
+    /* its swapchains' frames, above the GDI frames on surf (as a toplevel's content surface); made for the first swapchain,
+     * gone with the first GDI frame after the last one */
+    struct tt_wl_embed *over = NULL;
+    struct tt_wl_embed *front() const { return over ? over : surf; }
     /* windows of this embed's process under its child that host nested children: XE_SUBCLIENT as it came */
     std::vector<tt_xp_msg> subs;
 };
@@ -1001,6 +1005,7 @@ embed *root_of(embed *e) { for (int d = 0; e->outer && d <= XEMBED_DEPTH; d++) e
 void embed_forget(embed *e, struct wl_buffer *b)
 {
     tt_wl_embed_forget(e->surf, b);
+    tt_wl_embed_forget(e->over, b);
     if (e->last && e->last->buf == b) e->last = NULL;
 }
 bool show_embed(channel *c, const frame &f)
@@ -1009,8 +1014,7 @@ bool show_embed(channel *c, const frame &f)
     remote_buf *b = find(c, f.id);
     unpark(c);
     c->in_flight = false;
-    /* GDI frames wait while a swapchain of the child's process has the surface (the next exposure brings them) */
-    if (e->dead || !b || !b->buf || (c->ctl && e->presenters > 0)) { release_now(c, f); return false; }
+    if (e->dead || !b || !b->buf) { release_now(c, f); return false; }
     /* a swapchain's frame while the child is not on screen: held for a frame's time as for a hidden
      * toplevel (the presenter stays paced), the newest kept for when it is shown again */
     if (!c->ctl && !e->viewable) {
@@ -1027,7 +1031,7 @@ bool show_embed(channel *c, const frame &f)
     if (need_cb) { channel_ref(c); wf.shown = frame_shown; wf.shown_data = sf; }
     channel_ref(c);   /* frame_done's ref */
     c->generation++;
-    if (!tt_wl_embed_present(e->surf, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
+    if (!tt_wl_embed_present(c->ctl ? e->surf : e->over, b->buf, b->w, b->h, c->ctl ? &f.dmg : NULL, frame_done, (void *)c, &wf)) {
         if (sf) { delete sf; channel_unref(c); }
         channel_unref(c);
         release_now(c, f);
@@ -1037,6 +1041,7 @@ bool show_embed(channel *c, const frame &f)
     c->committed++;
     if (c->ctl) {
         e->frames_shm++; e->last = b;
+        if (e->over && !e->presenters) { tt_wl_embed_destroy(e->over); e->over = NULL; }   /* the last swapchain's last frame */
         if (__builtin_expect(dmg_wanted, 0)) { e->dmg_right = std::max(e->dmg_right, f.dmg.right); e->dmg_bottom = std::max(e->dmg_bottom, f.dmg.bottom); }
     } else { e->frames_dmabuf++; e->last = NULL; }
     c->in_flight = true; c->flight_since = now_ms();
@@ -1095,14 +1100,15 @@ void relayout_one(embed *e, int level = 0)
     tt_wl_lock();
     if (!e->dead) {
         if (nested) rel = e->rel;
-        struct tt_wl_embed *above = nested && e->outer && !e->outer->dead ? e->outer->surf : NULL;   /* stacked above the outer child */
+        struct tt_wl_embed *above = nested && e->outer && !e->outer->dead ? e->outer->front() : NULL;   /* stacked above the outer child */
         /* nothing moved: no commits (this runs after every SetWindowPos of the process); a toplevel surface
          * replaced or destroyed, or another scale, is a change (review 104b M4, L3), and so is an outer
          * child whose subsurface was made anew (a nested one would be under it) */
         bool same = e->placed_once && e->top == top && !memcmp(&e->pos, &pos, sizeof pos) && !memcmp(&e->vis, &vis, sizeof vis)
-                    && !tt_wl_embed_stale(e->surf, tw, above);
+                    && !tt_wl_embed_stale(e->surf, tw, above) && !tt_wl_embed_stale(e->over, tw, e->surf);
         e->top = top; e->pos = pos; e->vis = vis; e->placed_once = nested ? ok : true;   /* a root whose parent cannot be placed stays "placed" (review 107 L5: it was placed again and flushed at every SetWindowPos) */
         bool need = !same && tt_wl_embed_place(e->surf, tw, pos, vis, above);
+        if (!same) tt_wl_embed_place(e->over, tw, pos, vis, e->surf);
         if (!same) TT_TRACE("embedded child %p (depth %d): at %ld,%ld-%ld,%ld of %p, visible %ld,%ld-%ld,%ld\n", e->child, e->depth,
                             (long)pos.left, (long)pos.top, (long)pos.right, (long)pos.bottom, top, (long)vis.left, (long)vis.top, (long)vis.right, (long)vis.bottom);
         bool shows = ok && vis.right > vis.left && vis.bottom > vis.top;
@@ -1160,10 +1166,11 @@ void embed_end(embed *e)
     embeds.erase(std::remove(embeds.begin(), embeds.end(), e), embeds.end());   /* review 104b M5: nothing scans dead ones */
     /* nested children it vouched for go with it (topic 107): their channels close, their processes see it */
     for (embed *x : embeds) if (x->outer == e && x->ctl) x->ctl->broken = true;
-    struct tt_wl_embed *s = e->surf;
-    e->surf = NULL; e->last = NULL;
+    struct tt_wl_embed *s = e->surf, *o = e->over;
+    e->surf = e->over = NULL; e->last = NULL;
     tt_wl_unlock();
-    tt_wl_embed_destroy(s);   /* the subsurface goes: the child's pixels leave the parent's window */
+    tt_wl_embed_destroy(o);
+    tt_wl_embed_destroy(s);   /* the subsurfaces go: the child's pixels leave the parent's window */
     reapply_cursor();
     TT_TRACE("window %p: the embedded child %p of process %d is gone\n", e->parent, e->child, (int)e->pid);
 }
@@ -1397,8 +1404,9 @@ void *channel_thread(void *arg)
         tt_wl_lock();   /* with the registration: a presenter of our own that appears from now on tells this channel */
         c->offered = tt_xp_explicit_sync() && (c->e ? tt_wl_syncobj_available() : tt_wl_syncobj_usable(tt_window_get(c->hwnd)));
         channels.push_back(c);
-        if (c->e) c->e->presenters++;
+        bool fresh = c->e && !c->e->presenters++ && !c->e->dead && !c->e->over && (c->e->over = tt_wl_embed_create());
         tt_wl_unlock();
+        if (fresh) relayout_one(c->e, c->e->depth);
         send_formats(v, c->offered, true);
         TT_TRACE("window %p: another process presents into it\n", c->hwnd);
     }
@@ -1947,7 +1955,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
     if (x == -4) {   /* swapchain frames on embedded children of top shown again after a hide (review 104b M3) */
         int64_t n = 0;
         tt_wl_lock();
-        for (embed *e : embeds) if (e->top == top) n += tt_wl_embed_reshown(e->surf) + (int64_t)e->reparked;
+        for (embed *e : embeds) if (e->top == top) n += tt_wl_embed_reshown(e->over) + (int64_t)e->reparked;
         tt_wl_unlock();
         return n;
     }
@@ -1970,7 +1978,7 @@ int64_t tt_xembed_test(HWND top, int x, int y, uint64_t out[4])
         tt_window *tw = tt_window_get(top);
         int n = 0;
         tt_wl_lock();
-        for (embed *e : embeds) if (e->top == top && tt_wl_embed_stale(e->surf, tw)) n++;
+        for (embed *e : embeds) if (e->top == top && (tt_wl_embed_stale(e->surf, tw) || tt_wl_embed_stale(e->over, tw, e->surf))) n++;
         tt_wl_unlock();
         return n;
     }

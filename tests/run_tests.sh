@@ -1380,6 +1380,7 @@ wayland_tests() {  # compositor-label
     run "ime on Wayland (text-input-v3 enabled for the focus window; injected input method events)" "IME OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania ime.exe
     run "xwindow embed on Wayland (another process's child window: its GDI frames on a subsurface of the host at its place, clipped, moved, hidden, gone with its process; clicks and keys routed to it)" "XWINDOW EMBED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe embed
     run "test_embedded_paint_1440 on Wayland (the messages, update regions and WM_PAINT of a child in another process's window)" "TEST_EMBEDDED_PAINT_1440 OK" env TITANIA_STRICT=1 ../titania test_embedded_paint_1440.exe
+    run "test_embedded_windows_1440 both on Wayland (a child in another process's window draws with GDI while it has a swapchain: both show)" "TEST_EMBEDDED_WINDOWS_1440 OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania test_embedded_windows_1440.exe both
     run "xwindow nested on Wayland (a third process's window under an embedded child: composed by the host above it, clipped, moved, hidden, gone with its parent; clicks routed to it; forged nested requests refused)" "XWINDOW NESTED OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania xwindow.exe nested
     run "comctl32 on Wayland (tooltips as xdg_popups)" "COMCTL32 OK" env TITANIA_STRICT=1 ../titania comctl32.exe
     run "gdiwl (GDI-painted window -> wl_shm)"      "GDIWL OK"   ../titania gdiwl.exe 1500
