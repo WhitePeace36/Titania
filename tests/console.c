@@ -286,13 +286,13 @@ static void test_fonts_display(BOOL tty)
     if (!tty) CloseHandle(out);
 }
 
-struct con_read { HANDLE in; int kind; volatile LONG started; BOOL ok; DWORD err; };
+struct con_read { HANDLE in; int kind; volatile LONG started; BOOL ok; DWORD err, n; };
 static DWORD WINAPI con_read_thread(void *a)
 {
-    struct con_read *c = a; WCHAR w[16]; INPUT_RECORD r[4]; char b[16]; DWORD n;
+    struct con_read *c = a; WCHAR w[16]; INPUT_RECORD r[4]; char b[16];
     InterlockedExchange(&c->started, 1);
     SetLastError(0);
-    c->ok = c->kind == 0 ? ReadConsoleW(c->in, w, 16, &n, NULL) : c->kind == 1 ? ReadConsoleInputW(c->in, r, 4, &n) : ReadFile(c->in, b, sizeof b, &n, NULL);
+    c->ok = c->kind == 0 ? ReadConsoleW(c->in, w, 16, &c->n, NULL) : c->kind == 1 ? ReadConsoleInputW(c->in, r, 4, &c->n) : ReadFile(c->in, b, sizeof b, &c->n, NULL);
     c->err = GetLastError();
     return 0;
 }
@@ -300,13 +300,13 @@ static DWORD WINAPI con_read_thread(void *a)
  * cancelled in the middle of the UTF-8 character keeps the bytes it took; the next read returns the whole line */
 static int test_split(HANDLE in)
 {
-    struct con_read c = { in, 0, 0, TRUE, 0 };
+    struct con_read c = { in, 0, 0, FALSE, 0, 99 };
     HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
     while (!c.started) Sleep(1);
     printf("CONSOLE READY\n"); fflush(stdout);   /* run_tests.sh types from here on */
     Sleep(2500);   /* "x\xc3" has arrived and was taken */
     CHECK(CancelSynchronousIo(t));
-    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && !c.ok && c.err == ERROR_OPERATION_ABORTED);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0 && c.ok && c.n == 0 && c.err == ERROR_OPERATION_ABORTED);   /* sweep158 cancel.CancelSynchronousIo.ReadConsoleW.line: 1/995/0 */
     CloseHandle(t);
     WCHAR w[16]; DWORD got = 0;
     CHECK(ReadConsoleW(in, w, 16, &got, NULL));
@@ -398,7 +398,7 @@ int main(int argc, char **argv)
     /* ---- CancelSynchronousIo ends a read that waits for the terminal (nothing more is typed): ReadConsoleW,
        ReadConsoleInputW, ReadFile; the console stays usable ---- */
     for (int k = 0; k < 3; k++) {
-        struct con_read c = { in, k, 0, TRUE, 0 };
+        struct con_read c = { in, k, 0, k != 0, 0, 99 };
         HANDLE t = CreateThread(NULL, 0, con_read_thread, &c, 0, NULL);
         while (!c.started) Sleep(1);
         DWORD c0 = GetTickCount(); BOOL done;
@@ -406,7 +406,8 @@ int main(int argc, char **argv)
         CHECK(done);
         CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
         CloseHandle(t);
-        if (!c.ok && c.err == ERROR_OPERATION_ABORTED) continue;
+        /* sweep158 (10.0.26100.34034) cancel.CancelSynchronousIo.*: ReadConsoleW 1/995 with 0 characters, the others 0/995 */
+        if (c.ok == (k == 0) && c.n == 0 && c.err == ERROR_OPERATION_ABORTED) continue;
         printf("    cancelled read %d: ok %d error %lu\n", k, c.ok, c.err); fails++;
     }
     CHECK(WriteConsoleInputW(in, inj, 4, &n) && ReadConsoleW(in, line, 16, &got, NULL) && got == 4);

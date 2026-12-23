@@ -21,24 +21,32 @@ INPUT = {
     b"bad": [b"\xe9abc!!", b"\xff", b"\xc3", b"d\xc3\xa9."],
     b"lines": [b"one\r", b"two two\r", b"3\rfour\r"],
     b"again": [b"after\r"],
+    b"ready": [], b"cont": [], b"left": [],    # only signs for jobs_case
 }
 MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
 
 
 class Job:
-    """argv in a process group of its own in the foreground of a new terminal; this process is the shell"""
+    """argv in a process group of its own in the foreground of a new terminal; this process is the shell. leader: argv has the
+    terminal and the session for itself, as the program of a terminal window or of script(1)"""
 
-    def __init__(self, argv):
+    def __init__(self, argv, leader=False, ignore=()):
         self.fd, self.tty = pty.openpty()
-        fcntl.ioctl(self.tty, termios.TIOCSCTTY, 0)
+        self.leader = leader
+        if not leader:
+            fcntl.ioctl(self.tty, termios.TIOCSCTTY, 0)
         self.before = self.mode()
         self.out, self.asked, self.code = b"", 0, None
         self.pid = os.fork()
         if self.pid == 0:
-            os.setpgid(0, 0)
-            os.tcsetpgrp(self.tty, os.getpid())
+            if leader:
+                os.setsid()
+                fcntl.ioctl(self.tty, termios.TIOCSCTTY, 0)
+            else:
+                os.setpgid(0, 0)
+                os.tcsetpgrp(self.tty, os.getpid())
             for s in (signal.SIGTTOU, signal.SIGTTIN, signal.SIGTSTP, signal.SIGHUP, signal.SIGINT):
-                signal.signal(s, signal.SIG_DFL)
+                signal.signal(s, signal.SIG_IGN if s in ignore else signal.SIG_DFL)
             for i in range(3):
                 os.dup2(self.tty, i)
             os.close(self.fd)
@@ -56,7 +64,7 @@ class Job:
     def type_asked(self):
         for m in list(MARK.finditer(self.out))[self.asked:]:
             self.asked += 1
-            for piece in INPUT.get(m.group(1) or m.group(2), []):
+            for piece in INPUT[m.group(1) or m.group(2)]:
                 os.write(self.fd, piece)
                 time.sleep(0.004)
 
@@ -86,7 +94,8 @@ class Job:
         """the exit code, None: it still ran. The terminal is the shell's again; the output that is left is read"""
         if not self.until(self.ended, seconds):
             return None
-        os.tcsetpgrp(self.tty, os.getpgrp())
+        if not self.leader:
+            os.tcsetpgrp(self.tty, os.getpgrp())
         while select.select([self.fd], [], [], 0.05)[0]:
             self.pump(0)
         return self.code
@@ -210,8 +219,45 @@ def jobs_case(name, arg):
             check(j.mode() == j.before, "the parent left the terminal with " + differ(j.mode(), j.before))
         j.kill()
         time.sleep(0.05)
+    elif name == "hup":                        # the terminal goes away, and nothing ends the program
+        j = Job(run + ["hup"], ignore=(signal.SIGHUP,))
+        check(j.said(b"@ready") and j.until(lambda: j.mode()[4][termios.VSUSP] == b"\0", 3), "it does not wait")
+        os.close(j.tty)
+        os.close(j.fd)
+        end = time.monotonic() + 15
+        while not j.ended() and time.monotonic() < end:
+            time.sleep(0.01)
+        check(j.code == 0, "it ended with %s" % j.code)
+        j.kill()
+        return bad
+    elif name == "leader" and arg == "stop":   # Ctrl+Z stops no program that has the session: it goes on as before
+        j = Job(run + ["stop"], leader=True)
+        check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
+        time.sleep(0.05)
+        os.write(j.fd, b"\x1a")
+        check(j.said(b"@cont", 5), "it did not go on")
+        os.write(j.fd, b"secret\r")
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+        check(b"<secret>" in j.out and j.out.count(b"secret") == 1, "the line after it")
+    elif name == "race":                       # typed in the moment between a change of the mode and what counts the bytes
+        os.environ.update(TITANIA_TEST_HOOKS="1", TITANIA_TEST_TTY_WAIT="150")
+        j = Job(run + ["race"])
+        for sign, line in ((b"@ready", b"abcd"), (b"@cont", b"efgh")):
+            check(j.said(sign), "it did not come to " + sign.decode())
+            time.sleep(0.05)
+            os.write(j.fd, line + b"\r")
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+        for line in (b"abcd", b"efgh"):
+            check(b"<%s>" % line in j.out and j.out.count(line) == 2, "%s: %d times" % (line.decode(), j.out.count(line) - 1))
+    elif name == "query":
+        j = Job(run + ["query"])
+        check(j.said(b"\x1b[6n"), "it did not ask")
+        os.write(j.fd, b"abx\x7fc\r\x1b[1;1R")
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+        check(b"<abc>" in j.out and re.search(rb"abx\x08 \x08c\r+\n", j.out), "keys typed meanwhile")
     else:
-        j = Job(run + [name])
+        j = Job(run + [arg or name], leader=name == "leader")
+        name = arg or name
         if name == "handler":
             check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
             time.sleep(0.05)
@@ -231,6 +277,8 @@ def jobs_case(name, arg):
             for line in (b"one", b"two two", b"3", b"four"):
                 check(out.count(b"<%s>" % line) == 3, "the child read %s %d times of 3" % (line.decode(), out.count(b"<%s>" % line)))
                 check(len(re.findall(rb"(?<!<)\b%s\n" % line, out)) == 3, "echo of %s" % line.decode())
+        if name == "look":
+            check(out.count(b"<abcd>") == 3 and len(re.findall(rb"(?<!<)abcd\r*\n", out)) == 3, "a line typed ahead: shown %d times of 3" % (out.count(b"abcd") - 3))
         if name == "write":
             for c in b"ab":
                 check(out.count(b"[" + bytes([c]) * 58 + b"]\n") == 150, "whole lines of %c" % c)
@@ -244,7 +292,8 @@ def jobs_case(name, arg):
 
 CASES = [("signal", m + " " + s) for m in ("line", "secret", "wait", "events") for s in ("INT", "TERM", "HUP")]
 CASES += [("stop", "TSTP"), ("stop", "STOP"), ("stop", "key"), ("leave", ""), ("leave", "sh")]
-CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch", "write")]
+CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch", "write", "hup", "race", "query", "look")]
+CASES += [("leader", "role"), ("leader", "stop")]
 
 
 def jobs():

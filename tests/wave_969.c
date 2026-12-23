@@ -243,7 +243,7 @@ static void test_console_output(void *bad)
     SetLastError(0);
     CHECK(!SetConsoleTitleW((const WCHAR *)bad) && GetLastError() == ERROR_INVALID_ACCESS);   /* sweep125 conbuf.SetConsoleTitleW.noaccess: 0/12 */
     SetLastError(0);
-    CHECK(!SetConsoleTitleA((const char *)bad) && GetLastError() == ERROR_NOACCESS);
+    CHECK(!SetConsoleTitleA((const char *)bad) && GetLastError() == ERROR_INVALID_ACCESS);   /* sweep148 con3.SetConsoleTitleA.noaccess: 0/12 */
     CHECK_RAISES(GetConsoleMode(b, (DWORD *)bad));
     DWORD cmode = 0;
     CHECK(GetConsoleMode(b, &cmode));

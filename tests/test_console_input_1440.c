@@ -16,6 +16,7 @@ static int fails;
 static HANDLE in;
 enum { P = ENABLE_PROCESSED_INPUT, L = ENABLE_LINE_INPUT, LINE = P | L };
 #define MIX L"\x00E9\xD83D\xDE00\x4E2D" L"a\r"   /* e acute, an emoji, a Chinese character */
+#define KANA L"\x3042\x3044" L"a\r"
 
 static jmp_buf av_jmp;
 static LONG CALLBACK on_av(EXCEPTION_POINTERS *e)
@@ -45,17 +46,19 @@ static void type(const WCHAR *s)
 static DWORD events(void) { DWORD n = 99; CHECK(GetNumberOfConsoleInputEvents(in, &n)); return n; }
 
 /* ---- reads: "count:bytes" or "count:characters" ---- */
-typedef struct { int wide; DWORD want, n; BOOL ret; BYTE b[256]; } Rd;
+typedef struct { int wide; DWORD want, n; BOOL ret; BYTE b[256]; } Rd;   /* wide 1: ReadConsoleW, 2: ReadConsoleA */
 static DWORD WINAPI reader(void *a)
 {
     Rd *r = a;
-    r->ret = r->wide ? ReadConsoleW(in, r->b, r->want, &r->n, NULL) : ReadFile(in, r->b, r->want, &r->n, NULL);
+    SetLastError(0x1234);
+    r->ret = r->wide == 1 ? ReadConsoleW(in, r->b, r->want, &r->n, NULL) : r->wide ? ReadConsoleA(in, r->b, r->want, &r->n, NULL) : ReadFile(in, r->b, r->want, &r->n, NULL);
+    CHECK(!r->ret || GetLastError() == 0x1234);   /* a read that succeeds leaves it alone (sweep158 echo.*, ctrl.*: "kept") */
     return 0;
 }
 static void show(const Rd *r, char *out)
 {
     out += sprintf(out, r->ret ? "%lu:" : "failed:", r->n);
-    for (DWORD i = 0; i < r->n && i < 64; i++) out += r->wide ? sprintf(out, "%04X", ((const WCHAR *)r->b)[i]) : sprintf(out, "%02X", r->b[i]);
+    for (DWORD i = 0; i < r->n && i < 64; i++) out += r->wide == 1 ? sprintf(out, "%04X", ((const WCHAR *)r->b)[i]) : sprintf(out, "%02X", r->b[i]);
     strcpy(out, " ");
 }
 /* the reads of one row; the one that waits gets a typed "z" and Enter */
@@ -63,11 +66,11 @@ static void row(int line, UINT cp, const WCHAR *text, const char *steps, const c
 {
     char got[1200] = "";
     CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(cp));
-    for (const char *s = steps; *s; ) {   /* "L4 " a line read of 4, "R4" raw, "l4" without PROCESSED_INPUT, "wL4" ReadConsoleW */
+    for (const char *s = steps; *s; ) {   /* "L4 " a line read of 4, "R4" raw, "l4" without PROCESSED_INPUT, "wL4" ReadConsoleW, "aL4" ReadConsoleA */
         static Rd r;
-        int wide = *s == 'w', used = 0;
+        int wide = *s == 'w' ? 1 : *s == 'a' ? 2 : 0, used = 0;
         char m;
-        s += wide;
+        s += wide != 0;
         memset(&r, 0, sizeof r);
         r.wide = wide;
         sscanf(s, "%c%lu %n", &m, &r.want, &used);
@@ -104,6 +107,20 @@ static void test_reads(void)
     ROW(65001, MIX, "R64 R64", "13:C3A9EFBFBDEFBFBDE4B8AD610D waits,1:7A ");
     ROW(65001, MIX, "wL1 wL1 wL1 wL1 wL1 wL1 wL1 wL1", "1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D 1:000A waits,1:007A ");
     ROW(65001, MIX, "wR1 wR1 wR1 wR1 wR1 wR1 wR1", "1:00E9 1:D83D 1:DE00 1:4E2D 1:0061 1:000D waits,1:007A ");
+    /* sweep148 con2.utf8.emoji_abc.line.*: where the next read goes on after a pair, when the line did not fit */
+#define EMOJI L"\xD83D\xDE00" L"abc\r"
+    ROW(65001, EMOJI, "L4 L4 L4", "4:F09F9880 4:EFBFBD61 4:62630D0A ");
+    ROW(65001, EMOJI, "L6 L6", "6:F09F98806162 4:62630D0A ");
+    ROW(65001, EMOJI, "L5 L5", "5:F09F988061 5:6162630D0A ");
+    ROW(65001, EMOJI, "aL4 aL4 aL4", "4:F09F9880 4:EFBFBD61 4:62630D0A ");
+    ROW(65001, EMOJI, "aL6 aL6", "6:F09F98806162 4:62630D0A ");
+    ROW(65001, EMOJI, "wL4 wL4", "4:D83DDE0000610062 3:0063000D000A ");
+    /* sweep148 con2.cp932.kana.* */
+    ROW(932, KANA, "L1 L1 L1 L1 L1 L1 L1", "1:82 1:A0 1:82 1:A2 1:61 1:0D 1:0A ");
+    ROW(932, KANA, "aL1 aL1 aL1 aL1 aL1 aL1 aL1", "1:82 1:A0 1:82 1:A2 1:61 1:0D 1:0A ");
+    ROW(932, KANA, "L3 L3 L3", "3:82A082 3:A2610D 1:0A ");
+    ROW(932, KANA, "R1 R1 R1 R1 R1 R1", "1:82 1:A0 1:82 1:A2 1:61 1:0D ");
+    ROW(932, KANA, "L64", "7:82A082A2610D0A ");
     /* con.ctrl_z.*: Ctrl+Z at the start of what ReadFile takes is the end of the input: 0 bytes, what came with it is gone */
     ROW(437, L"\x1A" L"abc\r", "L64 L64", "0: waits,3:7A0D0A ");
     ROW(437, L"\x1A" L"abc\r", "L2 L2 L2", "0: 2:6263 2:0D0A ");
@@ -190,6 +207,8 @@ static void test_pointers(void)
 {
     char *none = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     HANDLE b = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 0, NULL, CONSOLE_TEXTMODE_BUFFER, NULL);
+    void *readonly = VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+    const HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(none && b != INVALID_HANDLE_VALUE);
     const COORD o = { 0, 0 };
     WCHAR c; WORD a; char s[8]; DWORD n;
@@ -261,12 +280,20 @@ static void test_pointers(void)
         FAILS(WriteConsoleInputW(NULL, rec, 1, &n), 6);
         FAILS(PeekConsoleInputW(in, (void *)q, 1, &n), 998); CHECK(n == 0);
         FAILS(SetConsoleTitleW(q), 12);
+        FAILS(SetConsoleTitleA(q), 12);   /* sweep148 con3.SetConsoleTitleA.null, .noaccess */
+        for (int k = 0; k < 3; k++) {     /* con3.PeekConsoleInputW.*, con3.ReadConsoleInputW.*: a null handle, an event, the console */
+            const HANDLE hs[3] = { NULL, ev, in };
+            FAILS(PeekConsoleInputW(hs[k], (void *)q, 1, &n), k == 1 ? 6 : 998); CHECK(n == 0);
+            FAILS(PeekConsoleInputW(hs[k], (void *)readonly, 1, &n), k == 1 ? 6 : 998); CHECK(n == 0);
+            FAILS(ReadConsoleInputW(hs[k], (void *)q, 1, &n), k == 2 ? 998 : 6); CHECK(n == 0);
+            FAILS(ReadConsoleInputW(hs[k], (void *)readonly, 1, &n), k == 2 ? 998 : 6); CHECK(n == 0);
+        }
         FAILS(GetConsoleTitleW((WCHAR *)q, 64), 998);
     }
     n = 99; SetLastError(0);
     CHECK(!ReadConsoleInputW(INVALID_HANDLE_VALUE, rec, 1, &n) && GetLastError() == ERROR_INVALID_HANDLE && n == 0);
-    CloseHandle(b);
-    VirtualFree(none, 0, MEM_RELEASE);
+    CloseHandle(b); CloseHandle(ev);
+    VirtualFree(none, 0, MEM_RELEASE); VirtualFree(readonly, 0, MEM_RELEASE);
 }
 
 /* ReadConsoleInputA: a character of several bytes is a record for each (conhost SplitToOem; bug: one '?'); what does not fit
@@ -281,6 +308,50 @@ static void test_ansi_records(void)
     CHECK(ReadConsoleInputA(in, r, 8, &n) && n == 6 && (BYTE)r[0].Event.KeyEvent.uChar.AsciiChar == 0xAD && r[0].Event.KeyEvent.bKeyDown &&
           !r[1].Event.KeyEvent.bKeyDown && r[4].Event.KeyEvent.uChar.AsciiChar == 'b');
     CHECK(events() == 0);
+}
+
+/* sweep148 con2.cp932.kana.*InputA_*: one record for each byte, "d82" down, "u82" up; the next one-record look at the queue
+ * goes on inside the character, and removes nothing */
+static void test_ansi_932(void)
+{
+    static const char *const want[] = { "8:d82 dA0 u82 uA0 d82 dA2 u82 uA2 ", "1:d82 ", "1:dA0 ", "8:d82 dA0 u82 uA0 d82 dA2 u82 uA2 ", "4:d61 u61 d0D u0D " };
+    INPUT_RECORD r[8];
+    DWORD n;
+    CHECK(FlushConsoleInputBuffer(in) && SetConsoleCP(932));
+    type(KANA);
+    for (int i = 0; i < 5; i++) {
+        char got[100], *o = got;
+        const DWORD k = i == 1 || i == 2 ? 1 : 8;
+        CHECK(i < 3 ? PeekConsoleInputA(in, r, k, &n) : ReadConsoleInputA(in, r, k, &n));
+        o += sprintf(o, "%lu:", n);
+        for (DWORD j = 0; j < n; j++) o += sprintf(o, "%c%02X ", r[j].Event.KeyEvent.bKeyDown ? 'd' : 'u', (BYTE)r[j].Event.KeyEvent.uChar.AsciiChar);
+        if (strcmp(got, want[i])) { printf("FAIL cp932 records %d: %s\n", i, got); fails++; }
+        if (i < 3) CHECK(events() == 8);
+    }
+    CHECK(events() == 0);
+}
+
+/* sweep158 echo.typed_ahead.*: the mode of the read decides whether what was typed before is shown, not the mode at that time */
+static void test_echo_ahead(void)
+{
+    const HANDLE out = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    const COORD z = { 0, 0 };
+    CHECK(out != INVALID_HANDLE_VALUE && SetConsoleCP(437));
+    for (int i = 0; i < 4; i++) {
+        static Rd r;
+        WCHAR before[9] = L"", after[9] = L"";
+        char got[40];
+        DWORD n;
+        CHECK(FillConsoleOutputCharacterW(out, L' ', 8, z, &n) && SetConsoleCursorPosition(out, z) && FlushConsoleInputBuffer(in));
+        CHECK(SetConsoleMode(in, i / 2 ? LINE | ENABLE_ECHO_INPUT : LINE));
+        type(L"xyz\r");
+        CHECK(ReadConsoleOutputCharacterW(out, before, 8, z, &n) && !wcscmp(before, L"        "));
+        CHECK(SetConsoleMode(in, i % 2 ? LINE | ENABLE_ECHO_INPUT : LINE));
+        memset(&r, 0, sizeof r); r.want = 32; reader(&r); show(&r, got);
+        CHECK(!strcmp(got, "5:78797A0D0A "));
+        CHECK(ReadConsoleOutputCharacterW(out, after, 8, z, &n) && !wcscmp(after, i % 2 ? L"xyz     " : L"        "));
+    }
+    CloseHandle(out);
 }
 
 /* a character cut between two writes to a screen buffer is one character (conhost keeps the first part; codepage.c conwrite
@@ -435,23 +506,25 @@ static void read_line(const char *mark)
 }
 static DWORD WINAPI blocked(void *a)
 {
-    char b[16]; WCHAR w[16]; INPUT_RECORD r; DWORD n;
+    char b[16]; WCHAR w[16]; INPUT_RECORD r; DWORD n = 99;
     SetLastError(0);
     const int k = (int)(INT_PTR)a;
     const BOOL ok = k == 0 ? ReadFile(in, b, 16, &n, NULL) : k == 1 ? ReadConsoleA(in, b, 16, &n, NULL) : k == 2 ? ReadConsoleW(in, w, 16, &n, NULL) :
                     k == 3 ? ReadConsoleInputW(in, &r, 1, &n) : ReadConsoleInputA(in, &r, 1, &n);
-    return ok ? 0 : GetLastError();
+    return n ? 1000000 + n : ok ? 10000 + GetLastError() : GetLastError();
 }
-/* CancelIoEx ends a console read, as it did before ReadFile went through the console's own reads (Windows: question 145) */
+/* sweep158 cancel.{CancelIoEx,CancelSynchronousIo}.*: the read ends with last error 995 and nothing read; ReadConsoleA and
+ * ReadConsoleW return TRUE, the others FALSE */
 static void test_cancel(void)
 {
-    for (int i = 0; i < 20; i++) {   /* each kind of read, code page 437 and 65001, a line and raw */
+    for (int i = 0; i < 40; i++) {   /* each kind of read, code page 437 and 65001, a line and raw */
         DWORD code = 1;
-        CHECK(SetConsoleCP(i / 5 % 2 ? 65001 : 437) && SetConsoleMode(in, i / 10 ? 0 : LINE));
+        const DWORD want = i % 5 == 1 || i % 5 == 2 ? 10995 : 995;
+        CHECK(SetConsoleCP(i / 5 % 2 ? 65001 : 437) && SetConsoleMode(in, i / 10 % 2 ? 0 : LINE));
         HANDLE t = CreateThread(NULL, 0, blocked, (void *)(INT_PTR)(i % 5), 0, NULL);
         CHECK(WaitForSingleObject(t, 25) == WAIT_TIMEOUT);
-        const BOOL ok = CancelIoEx(in, NULL);
-        if (!ok || WaitForSingleObject(t, 3000) || !GetExitCodeThread(t, &code) || code != ERROR_OPERATION_ABORTED) { printf("FAIL cancel %d: %d, the read ended with %lu\n", i, ok, code); fails++; }
+        const BOOL ok = i / 20 ? CancelSynchronousIo(t) : CancelIoEx(in, NULL);
+        if (!ok || WaitForSingleObject(t, 3000) || !GetExitCodeThread(t, &code) || code != want) { printf("FAIL cancel %d: %d, the read ended with %lu\n", i, ok, code); fails++; }
         if (code == 1) { type(L"z\r"); WaitForSingleObject(t, 3000); }
         CloseHandle(t);
     }
@@ -514,6 +587,37 @@ static int jobs(const char *what, const char *arg)
         ask("ready");
         Sleep(600);
         read_line("cont");
+    } else if (!strcmp(what, "hup")) {         /* the terminal is closed, SIGHUP ignored: the end of the input ends a wait */
+        FILETIME x, k[2], u[2];
+        const HANDLE h[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), in };
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        ask("ready");
+        if (WaitForSingleObject(in, 10000)) return 11;
+        if (WaitForSingleObject(in, 2000)) return 12;
+        GetProcessTimes(GetCurrentProcess(), &x, &x, &k[0], &u[0]);
+        if (WaitForMultipleObjects(2, h, TRUE, 500) != WAIT_TIMEOUT) return 13;
+        GetProcessTimes(GetCurrentProcess(), &x, &x, &k[1], &u[1]);   /* (bug: the look for input went round and round meanwhile) */
+        if (k[1].dwLowDateTime - k[0].dwLowDateTime + u[1].dwLowDateTime - u[0].dwLowDateTime > 1000000) return 14;
+        if (ReadFile(in, b, 60, &n, NULL) && n) return 15;
+        return 0;
+    } else if (!strcmp(what, "race")) {        /* TITANIA_TEST_TTY_WAIT: a line typed while the terminal's mode changes, to a line's and to raw */
+        SetConsoleMode(in, 0);
+        ask("ready"); SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT); read_line(NULL);
+        ask("cont"); SetConsoleMode(in, 0); SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT); read_line(NULL);
+    } else if (!strcmp(what, "query")) {       /* typed while the first output asks the terminal for the cursor position */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        say("go\n", "");
+        read_line(NULL);
+    } else if (!strcmp(what, "look")) {        /* typed ahead, then a look at the input or another mode: the read shows it once */
+        for (int i = 0; i < 3; i++) {          /* typed at the terminal's own echo; raw; without echo (sweep158 echo.typed_ahead.echo_off_while_typing.echo_on_while_reading) */
+            SetConsoleMode(in, i == 0 ? LINE | ENABLE_ECHO_INPUT : i == 1 ? 0 : LINE);
+            FlushConsoleInputBuffer(in);       /* (the key-up of Enter) */
+            ask("line");
+            Sleep(150);
+            if (i) SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+            if (i < 2) CHECK(WaitForSingleObject(in, 0) == WAIT_OBJECT_0 && PeekConsoleInputW(in, rec, 16, &n) && n >= 5 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'a');
+            read_line(NULL);
+        }
     } else if (!strcmp(what, "role")) {        /* an inherited standard input is one, in a child and in its child */
         if (*arg != '2') { HANDLE h = start(*arg ? "jobs role 2" : "jobs role 1"); WaitForSingleObject(h, 20000); GetExitCodeProcess(h, &m); return (int)m; }
         CHECK(GetFileType(in) == FILE_TYPE_CHAR && GetConsoleMode(in, &m) && (m & LINE) == LINE);
@@ -574,6 +678,13 @@ static int bench(void)
         BENCH("ReadConsoleInputW 1000", 10, ReadConsoleInputW(in, back, 1000, &n));
         SetConsoleMode(in, 0);
         BENCH("WriteConsoleInputW+ReadFile 1", 10000, WriteConsoleInputW(in, r, 1, &n); ReadFile(in, a4, 1, &n, NULL));
+        FlushConsoleInputBuffer(in);
+        for (int mode = 1; mode >= 0; mode--) {   /* nothing typed; on a terminal: console_pty_1440.py TITANIA EXE bench NAME */
+            SetConsoleMode(in, mode ? LINE | ENABLE_ECHO_INPUT : 0);
+            BENCH(mode ? "PeekConsoleInputW line" : "PeekConsoleInputW raw", 5000, PeekConsoleInputW(in, back, 1, &n));
+            BENCH(mode ? "Events line" : "Events raw", 5000, GetNumberOfConsoleInputEvents(in, &n));
+            BENCH(mode ? "WaitForSingleObject input line" : "WaitForSingleObject input raw", 5000, WaitForSingleObject(in, 0));
+        }
         BENCH("WaitForSingleObject event", 100000, WaitForSingleObject(ev, 0));
         BENCH("WaitForSingleObject process", 100000, WaitForSingleObject(GetCurrentProcess(), 0));
         BENCH("WaitForSingleObject pipe", 100000, WaitForSingleObject(pr, 0));
@@ -591,6 +702,8 @@ int main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "bench")) { only = argc > 2 ? argv[2] : NULL; return bench(); }
     test_pointers();
     test_ansi_records();
+    test_ansi_932();
+    test_echo_ahead();
     test_conio();
     test_split_writes();
     test_waits();
