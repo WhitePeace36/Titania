@@ -1134,6 +1134,7 @@ static DWORD WINAPI imp_thread(void *arg)
 }
 static void test_impersonation(void)
 {
+    HANDLE const failed_out = (HANDLE)(ULONG_PTR)(sizeof(void *) == 8 ? 0x1234 : 0);   /* (sweep192 q1440.token.OpenThreadToken.own_thread) */
     HANDLE t = (HANDLE)0x1234, proc, imp, imp2, prim;
     char me[128];
     BYTE buf[256]; DWORD l;
@@ -1142,7 +1143,7 @@ static void test_impersonation(void)
     CHECK(tok_dword(proc, TokenType) == TokenPrimary);
     SetLastError(0xdeadbeef); CHECK(!GetTokenInformation(proc, TokenImpersonationLevel, buf, sizeof buf, &l) && GetLastError() == ERROR_INVALID_PARAMETER);
     /* not impersonating */
-    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN && t == NULL);
+    SetLastError(0xdeadbeef); CHECK(!OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) && GetLastError() == ERROR_NO_TOKEN && t == failed_out);
     SetLastError(0xdeadbeef); CHECK(!GetTokenInformation((HANDLE)(LONG_PTR)-5 /* GetCurrentThreadToken */, TokenType, buf, sizeof buf, &l) && GetLastError() == ERROR_NO_TOKEN);
     CHECK(tok_dword((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, TokenType) == TokenPrimary);
     /* ImpersonateSelf: the thread gets an impersonation token of the user */

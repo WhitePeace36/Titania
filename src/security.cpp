@@ -456,9 +456,9 @@ DWORD token_access(DWORD a)
 }
 DWORD token_open_check(DWORD access)
 {
+    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;   /* before the privilege (sweep192 OpenProcessToken.own_process.impossible_access) */
     if ((access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
         return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
-    if (access & 0x0CE00000u) return ERROR_ACCESS_DENIED;
     if ((access & 0x001FFFFFu) & ~0x001F01FFu) return ERROR_ACCESS_DENIED;
     if (!token_access(access) && !(access & 0x01000000u)) return ERROR_ACCESS_DENIED;
     return 0;
@@ -679,6 +679,7 @@ NTSTATUS tt_sec_set_process_token(HANDLE proc_h, HANDLE tok_h)
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
     if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if constexpr (!TT_64) *t = NULL;   /* what a failed call leaves: 0 for a 32-bit program, what was there for a 64-bit one (Win11 26100) */
     token *tk = process_token();
     bool owned = false;
     if (p != (HANDLE)(LONG_PTR)-1) {
@@ -703,9 +704,10 @@ static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
     }
     /* no access / invalid bits / ACCESS_SYSTEM_SECURITY check (Win11 26100), after process handle checks */
     if (DWORD ae = token_open_check(access)) { if (owned) token_unref(tk); tt_set_last_error(ae); return FALSE; }
-    *t = token_handle(tk, access);
+    HANDLE h = token_handle(tk, access);
     if (owned) token_unref(tk);
-    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    *t = h;
     return TRUE;
 }
 /* the tt_thread a thread handle names (-2: the calling thread) */
@@ -728,7 +730,7 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
 {
     (void)self;
     if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
-    *t = NULL;
+    if constexpr (!TT_64) *t = NULL;   /* as OpenProcessToken */
     tt::Ref href; tt_thread *thr = thread_of(th, href);
     tt::Ref rref; tt_object *rthr = !thr ? remote_thread(th, rref) : nullptr;
     if (!thr && !rthr) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -744,9 +746,10 @@ static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE
     if (!k) { tt_set_last_error(ERROR_NO_TOKEN); return FALSE; }
     if ((k->kind & 0xFF) == 0 /* SecurityAnonymous */) { token_unref(k); tt_set_last_error(ERROR_CANT_OPEN_ANONYMOUS_); return FALSE; }
     if (DWORD ae = token_open_check(access)) { token_unref(k); tt_set_last_error(ae); return FALSE; }   /* as OpenProcessToken */
-    *t = token_handle(k, access);
+    HANDLE h = token_handle(k, access);
     token_unref(k);
-    if (!*t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+    if (!h) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }   /* handle table full */
+    *t = h;
     return TRUE;
 }
 /* DuplicateTokenEx/NtDuplicateToken: an independent copy; effective_only drops the disabled

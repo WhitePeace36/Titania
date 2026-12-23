@@ -185,7 +185,7 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOPTEx(selft, TOKEN_QUERY, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);   /* (sweep192 q1440.token.NtOpenProcessTokenEx.own_thread, both) */
 
     CHECK_EQ(pOTT(badh, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pOTT(selfp, TOKEN_QUERY, TRUE, (HANDLE *)badp), ST_ACCESS_VIOLATION);
@@ -194,7 +194,17 @@ static void test_group_a1_a2(HMODULE nt)
     CHECK(out == failed_out);
     out = (HANDLE)(uintptr_t)0xDEADBEEF;
     CHECK_EQ(pOTTEx(selfp, TOKEN_QUERY, TRUE, 0, &out), ST_OBJECT_TYPE_MISMATCH);
-    CHECK(out == (HANDLE)(uintptr_t)0xDEADBEEF);
+    CHECK(out == failed_out);   /* (sweep192 q1440.token.NtOpenThreadTokenEx.own_process, both) */
+
+    /* the Win32 calls leave the same (sweep192 q1440.token.OpenProcessToken.* and .OpenThreadToken.*, both) */
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenProcessToken(badh, TOKEN_QUERY, &out) && GetLastError() == ERROR_INVALID_HANDLE && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenProcessToken(selfp, 0x0FFFFFFF & ~MAXIMUM_ALLOWED, &out) && GetLastError() == ERROR_ACCESS_DENIED && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenThreadToken(badh, TOKEN_QUERY, TRUE, &out) && GetLastError() == ERROR_INVALID_HANDLE && out == failed_out);
+    out = (HANDLE)(uintptr_t)0xDEADBEEF;
+    CHECK(!OpenThreadToken(selft, TOKEN_QUERY, TRUE, &out) && GetLastError() == ERROR_NO_TOKEN && out == failed_out);
 
     CHECK_EQ(pDupTok(badh, TOKEN_QUERY, NULL, FALSE, 1, (HANDLE *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pDupTok(selfp, TOKEN_QUERY, badp, FALSE, 1, &out), ST_ACCESS_VIOLATION);
