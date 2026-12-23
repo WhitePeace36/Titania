@@ -4361,10 +4361,9 @@ static WINAPI LONG tt_WerSetFlags(DWORD f) { __atomic_store_n(&wer_flags, f, __A
 static WINAPI LONG tt_WerGetFlags(HANDLE p, DWORD *f)
 {
     if (!p || !f || !tt_mem_writable(f, sizeof(*f))) return wer_invalidarg;
-    typedef DWORD (WINAPI *gpid_t)(HANDLE);
-    static void *gpid_slot_; gpid_t const gpid = (gpid_t)tt_cached_builtin(&gpid_slot_, "kernel32", "GetProcessId");
     if (p != (HANDLE)(LONG_PTR)-1) {
-        DWORD pid = gpid(p);
+        extern DWORD tt_spawn_pid(HANDLE h);   /* (PROCESS_VM_READ is enough: not GetProcessId) */
+        DWORD pid = tt_spawn_pid(p);
         if (!pid) return TT_64 ? (LONG)0x80070006 /* E_HANDLE */ : (LONG)0xD0000008 /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */;
         if (pid != tt_self_pid()) return (LONG)0x80070032;   /* (ERROR_NOT_SUPPORTED) */
     }

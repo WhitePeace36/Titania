@@ -4,7 +4,7 @@
  *   overflow  a thread whose call has used up the stack shows the program's code that made the call (SE-3)
  *   many      many threads are stopped, looked at and resumed; none runs after SuspendThread returned (SCALE-4, HOT-8; Windows 11: 0
  *             of 300 suspensions, two reads of the counter at once and after 1 ms)
- *   rights    GetProcessId needs a query right (LOGIC-8)
+ *   rights    GetProcessId needs a query right (LOGIC-8), and the calls that need another one still know their own process (SUS-5)
  *   gap       a thread moved from the end of its wait, before the slow clock runs again, reads the right time (IW-9)
  * A thread that is stopped in the dispatcher or an unwinder is in user mode on Windows: the new context counts from the resume on,
  * no handler runs any more. */
@@ -325,6 +325,42 @@ static void group_rights(void)
         CHECK(want[i].ok ? pid == GetCurrentProcessId() : !pid && e == ERROR_ACCESS_DENIED, "GetProcessId with access %lx: %lu, error %lu", want[i].access, pid, e);
         CloseHandle(p);
     }
+    /* the calls that need another right: a handle with this right alone is the own process all the same */
+    HANDLE me = GetCurrentProcess(), p = NULL;
+    HMODULE k = GetModuleHandleA("kernel32.dll");
+    CHECK(DuplicateHandle(me, me, me, &p, PROCESS_SET_INFORMATION, FALSE, 0), "DuplicateHandle: %lu", GetLastError());
+    BOOL ok = SetPriorityClass(p, BELOW_NORMAL_PRIORITY_CLASS), off = FALSE;
+    CHECK(ok && GetPriorityClass(me) == BELOW_NORMAL_PRIORITY_CLASS, "SetPriorityClass: %d, error %lu, then the class is %lx", ok, GetLastError(), GetPriorityClass(me));
+    SetPriorityClass(me, NORMAL_PRIORITY_CLASS);
+    DWORD_PTR had = 0, sys, now = 0;
+    GetProcessAffinityMask(me, &had, &sys);
+    ok = SetProcessAffinityMask(p, had & (0 - had));
+    CHECK(ok && GetProcessAffinityMask(me, &now, &sys) && now == (had & (0 - had)), "SetProcessAffinityMask: %d, error %lu, then the mask is %llx of %llx", ok, GetLastError(), (ULONGLONG)now, (ULONGLONG)had);
+    SetProcessAffinityMask(me, had);
+    ok = SetProcessPriorityBoost(p, TRUE);
+    CHECK(ok && GetProcessPriorityBoost(me, &off) && off, "SetProcessPriorityBoost: %d, error %lu, then off is %d", ok, GetLastError(), off);
+    CloseHandle(p);
+    SIZE_T least = 0, most = 0;
+    CHECK(DuplicateHandle(me, me, me, &p, PROCESS_SET_QUOTA, FALSE, 0), "DuplicateHandle: %lu", GetLastError());
+    ok = SetProcessWorkingSetSize(p, 0x50000, 0x300000);
+    CHECK(ok && GetProcessWorkingSetSize(me, &least, &most) && least == 0x50000 && most == 0x300000, "SetProcessWorkingSetSize: %d, error %lu, then %zx, %zx", ok, GetLastError(), least, most);
+    CloseHandle(p);
+    /* (these three read the own process's memory: PROCESS_VM_READ, says their documentation) */
+    HRESULT (WINAPI *restart)(PCWSTR, DWORD) = (void *)GetProcAddress(k, "RegisterApplicationRestart"), (WINAPI *settings)(HANDLE, PWSTR, PDWORD, PDWORD) = (void *)GetProcAddress(k, "GetApplicationRestartSettings");
+    HRESULT (WINAPI *recovery)(PVOID, PVOID, DWORD, DWORD) = (void *)GetProcAddress(k, "RegisterApplicationRecoveryCallback"), (WINAPI *callback)(HANDLE, PVOID *, PVOID *, PDWORD, PDWORD) = (void *)GetProcAddress(k, "GetApplicationRecoveryCallback");
+    HRESULT (WINAPI *set_wer)(DWORD) = (void *)GetProcAddress(k, "WerSetFlags"), (WINAPI *get_wer)(HANDLE, PDWORD) = (void *)GetProcAddress(k, "WerGetFlags");
+    WCHAR line[64] = L"";
+    DWORD n = 64, f = 0, wait = 0;
+    PVOID cb = NULL, arg = NULL;
+    CHECK(DuplicateHandle(me, me, me, &p, PROCESS_VM_READ, FALSE, 0), "DuplicateHandle: %lu", GetLastError());
+    CHECK(restart(L"-again", 0) == S_OK && recovery((void *)spin_us, &n, 6000, 0) == S_OK && set_wer(4) == S_OK, "registering");
+    HRESULT hr = settings(p, line, &n, &f);
+    CHECK(hr == S_OK && !wcscmp(line, L"-again"), "GetApplicationRestartSettings: %lx, \"%ls\"", hr, line);
+    hr = callback(p, &cb, &arg, &wait, &f);
+    CHECK(hr == S_OK && cb == (void *)spin_us && arg == &n, "GetApplicationRecoveryCallback: %lx, %p", hr, cb);
+    hr = get_wer(p, &f);
+    CHECK(hr == S_OK && f == 4, "WerGetFlags: %lx, %lx", hr, f);
+    CloseHandle(p);
 }
 
 /* ---------------------------------------------------------------- gap */
