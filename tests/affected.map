@@ -9095,6 +9095,18 @@ tests/dump_union_unix.cpp      ^dump_union\b
 src/util/ldr_walk.h            ^test_live_lists_1440 modules\b
 src/util/sized_read.h          ^test_live_lists_1440 values\b
 src/util/task_children.h       ^(steambridge|task_children)\b
+src/oleaut32.cpp               ^test_read_twice_1440 safearray\b
+src/process_env.cpp            ^test_read_twice_1440 env\b
+src/process.cpp                ^test_read_twice_1440 env\b
+src/codepage.cpp               ^test_read_twice_1440 env\b
+src/kernel32_ext.cpp           ^test_read_twice_1440 env\b
+src/p2_web_script_classes.cpp  ^test_read_twice_1440 script\b
+src/setupapi_inf.cpp           ^test_read_twice_1440 script\b
+src/p2_inst_ext.cpp            ^test_read_twice_1440 script\b
+src/mapi32.cpp                 ^test_read_twice_1440 script\b
+src/wintrust_cat.cpp           ^test_read_twice_1440 script\b
+src/msvfw32.cpp                ^test_read_twice_1440 script\b
+tests/test_read_twice_1440.c   ^test_read_twice_1440\b
 tests/test_live_lists_1440.c   ^test_live_lists_1440\b
 tests/live_lists.sh            ^test_live_lists_1440\b
 tests/task_children_unix.cpp   ^task_children\b
