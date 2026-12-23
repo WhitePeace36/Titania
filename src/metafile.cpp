@@ -2299,13 +2299,13 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
         st.dev_px = { s32(d.data() + 72), s32(d.data() + 76) };
         st.dev_mm = { s32(d.data() + 80), s32(d.data() + 84) };
         st.prev = emf_cur;
-        emf_cur = &st;
         pushed = true;
     }
     dc_playing(h, 1);
     BOOL ok = TRUE;
     {
         tt::UnwindUndo playing_unwind(h, dc_playing_unwound), cur_unwind(pushed ? st.prev : emf_cur, [](void *p) { emf_cur = (emf_play_state *)p; });
+        if (pushed) emf_cur = &st;
         for (size_t off = 0; d.size() - off >= 8; ) {
             DWORD sz = get32(&d[off + 4]);
             if (sz < 8 || sz > d.size() - off) break;

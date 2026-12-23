@@ -774,7 +774,7 @@ public:
     static FuncDrv *use(HANDLE h)
     {
         tt::ScopedLock l(lock);
-        if (!func_drvs.count((FuncDrv *)h) || ((FuncDrv *)h)->removing) return nullptr;
+        if (!func_drvs.count((FuncDrv *)h) || ((FuncDrv *)h)->removing || !tt_pin_add(h)) return nullptr;
         ((FuncDrv *)h)->users++;
         return (FuncDrv *)h;
     }
@@ -782,6 +782,7 @@ public:
     {
         FuncDrv *fd = (FuncDrv *)p;
         if (!fd) return;
+        tt_pin_drop(fd);
         tt::ScopedLock l(lock);
         if (!--fd->users && fd->removing) pthread_cond_broadcast(&idle);
     }
@@ -1507,6 +1508,7 @@ static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, 
 static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
     FuncDrv *fd = nullptr;
+    tt_undo_left();
     {
         tt::ScopedLock l(lock);
         if (notifies.count((Notify *)hadid)) {
@@ -1516,6 +1518,7 @@ static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
         if (func_drvs.count((FuncDrv *)hadid) && !((FuncDrv *)hadid)->removing) {
             if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
+            if (tt_pin_count(fd)) return ACMERR_BUSY;   /* called from the driver's own procedure (bug: waited for itself for good) */
             fd->removing = true;
             while (fd->users) pthread_cond_wait(&idle, &lock);
             func_drvs.erase(fd);

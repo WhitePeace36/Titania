@@ -282,37 +282,27 @@ static HANDLE publish(mmio *m)
     pthread_mutex_unlock(&files_lock);
     return (HANDLE)m;
 }
-struct MmioUse;
-static thread_local MmioUse *tls_mmio_use = nullptr;
 struct MmioUse {
     mmio *m = nullptr;
-    MmioUse *prev = nullptr;
-    tt::UnwindUndo use_unwind, top_unwind;   /* an exception out of the program's MMIOPROC: mmioClose waits for users */
-    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), prev(tls_mmio_use), use_unwind(m, unuse), top_unwind(prev, [](void *p) { tls_mmio_use = (MmioUse *)p; })
-    {
-        if (m) tls_mmio_use = this;
-    }
+    tt::UnwindUndo use_unwind;   /* an exception out of the program's MMIOPROC: mmioClose waits for users */
+    __attribute__((always_inline)) explicit MmioUse(HANDLE h) : m(use(h)), use_unwind(m, unuse) {}
     static mmio *use(HANDLE h)
     {
         if (!h) return nullptr;
         tt::ScopedLock l(files_lock);
         for (mmio *x = open_files; x; x = x->next_open)
-            if ((HANDLE)x == h && !x->closing) { x->users++; return x; }
+            if ((HANDLE)x == h && !x->closing) { if (!tt_pin_add(x)) return nullptr; x->users++; return x; }
         return nullptr;
     }
     static void unuse(void *p)
     {
         mmio *m = (mmio *)p;
         if (!m) return;
+        tt_pin_drop(m);
         tt::ScopedLock l(files_lock);
         if (!--m->users && m->closing) pthread_cond_broadcast(&files_idle);
     }
-    ~MmioUse()
-    {
-        if (!m) return;
-        tls_mmio_use = prev;
-        unuse(m);
-    }
+    ~MmioUse() { unuse(m); }
     MmioUse(const MmioUse &) = delete;
     MmioUse &operator=(const MmioUse &) = delete;
     mmio *get() const { return m; }
@@ -602,8 +592,8 @@ static WINAPI HANDLE tt_mmioOpenA(char *name, MMIOINFO_ *in, DWORD flags)
 }
 static WINAPI UINT tt_mmioClose(HANDLE h, UINT flags)
 {
-    for (MmioUse *u = tls_mmio_use; u; u = u->prev)
-        if ((HANDLE)u->m == h) return MMIOERR_CANNOTCLOSE;
+    tt_undo_left();
+    if (tt_pin_count(h)) return MMIOERR_CANNOTCLOSE;   /* this thread is in a call that uses it (bug, after a jump out of the MMIOPROC: waited for itself for good) */
     mmio *m = nullptr;
     {
         tt::ScopedLock l(files_lock);

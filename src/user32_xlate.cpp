@@ -764,11 +764,12 @@ void tt_user32::process_sent(struct tt_msgq *q)
                           s->kind == SENT_CALLBACK ? ISMEX_CALLBACK_ : ISMEX_NOTIFY_;
             sent_frame *frame = (sent_frame *)malloc(sizeof *frame);
             if (!frame) { s->result = 0; sent_done(s); continue; }
-            *frame = { s, ismex, false, active_sent_frame, is_xproc ? s : nullptr };
-            active_sent_frame = frame;
+            *frame = { s, ismex, false, nullptr, is_xproc ? s : nullptr };
             LRESULT res;
             {
                 tt::UnwindUndo on_unwind(frame, [](void *f) { sent_frame_done((sent_frame *)f, 0); });
+                frame->prev = active_sent_frame;   /* (after the entry: it may end frames that a jump left) */
+                active_sent_frame = frame;
                 input_src_scope scope(0);
                 res = sent_hooked() ? call_wndproc_hooked(sw, s->msg, s->w, s->l, s->from, MAP_SEND, false)
                     : s->from ? call_wndproc_from(sw, s->msg, s->w, s->l, s->from == 2, MAP_SEND)

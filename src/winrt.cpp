@@ -730,10 +730,10 @@ HRESULT type_sig(SigCtx &c, std::string &out)
     RoBuilder b; b.vt = &rb_vtbl;
     PendingDefault pd, *saved = pending;
     pd.builder = &b;
-    pending = &pd;
     HRESULT hr;
     {
         tt::UnwindUndo on_unwind(saved, [](void *p) { pending = (PendingDefault *)p; });
+        pending = &pd;
         tt::AppCall call;
         hr = c.loc->vt->Locate(c.loc, raw_el, &b);
     }

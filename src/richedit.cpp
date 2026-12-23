@@ -1094,9 +1094,9 @@ void notify_selchange(re *e)
     SELCHANGE_ sc = {};
     sc.chrg.cpMin = sel_lo(e); sc.chrg.cpMax = sel_hi(e);
     sc.seltyp = sc.chrg.cpMin == sc.chrg.cpMax ? 0 : sc.chrg.cpMax - sc.chrg.cpMin > 1 ? (1 | 4) : 1;
-    e->in_notify = true;
     {
         tt::UnwindUndo on_unwind(e, [](void *p) { ((re *)p)->in_notify = false; });   /* an exception out of the parent's procedure */
+        e->in_notify = true;
         send_notify(e, &sc.hdr, EN_SELCHANGE);
     }
     e->in_notify = false;
@@ -1111,10 +1111,11 @@ void notify_changed(re *e)
         if (e->dead) return;
     }
     if (e->event_mask & ENM_CHANGE) {
-        e->event_mask &= ~(DWORD)ENM_CHANGE;
-        DWORD during = e->change_mask = e->event_mask;
+        DWORD during;
         {
             tt::UnwindUndo on_unwind(e, [](void *p) { re *e = (re *)p; if (e->event_mask == e->change_mask) e->event_mask |= ENM_CHANGE; });
+            e->event_mask &= ~(DWORD)ENM_CHANGE;
+            during = e->change_mask = e->event_mask;
             notify_cmd(e, EN_CHANGE);
         }
         if (e->dead) return;

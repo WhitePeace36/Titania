@@ -1191,7 +1191,6 @@ int monitor_state = 0;   /* 0 = stopped, 1 = starting, 2 = running */
 std::vector<std::pair<void (*)(void *), void *>> addr_hooks;   /* ws2_32's SIO_ADDRESS_LIST_CHANGE: called once at the next change */
 std::vector<std::pair<void (*)(void *), void *>> listeners;    /* netprofm: called at every change */
 HANDLE note_handle;
-__thread mib_sub *in_callback;   /* the subscription whose callback this thread runs */
 void sub_unref_locked(mib_sub *s) { if (!--s->refs) delete s; }
 /* calls one subscription's callback unless it is cancelled; CancelMibChangeNotify2 waits for it (bug: the callback
  * still ran after CancelMibChangeNotify2 returned, with a context the program had freed) */
@@ -1199,21 +1198,19 @@ void sub_call(mib_sub *s, void *row, int type)
 {
     {
         tt::ScopedLock l(note_lock);
-        if (s->cancelled) return;
+        if (s->cancelled || !tt_pin_add(s)) return;
         s->running++;
     }
     auto done = [](void *p) {
+        tt_pin_drop(p);
         tt::ScopedLock l(note_lock);
         ((mib_sub *)p)->running--;
         pthread_cond_broadcast(&note_cond);
     };
-    mib_sub *outer = in_callback;
     /* an exception out of the initial notification (on the program's thread): CancelMibChangeNotify2 waited for good */
-    tt::UnwindUndo running_unwind(s, done), outer_unwind(outer, [](void *p) { in_callback = (mib_sub *)p; });
-    in_callback = s;
+    tt::UnwindUndo running_unwind(s, done);
     if (s->kind == 3) ((teredo_cb)s->cb)(s->ctx, 0 /* MIB_INVALID_TEREDO_PORT_NUMBER */, type);
     else ((mib_cb)s->cb)(s->ctx, row, type);
-    in_callback = outer;
     done(s);
 }
 /* one subscription kind's callbacks: the changed interface (and address) in the row's identifying fields */
@@ -1581,13 +1578,14 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
     if (!h) return 6 /* ERROR_INVALID_HANDLE */;
     if (iph26_cancel_notify(h)) { tt_set_last_error(0); return NO_ERROR_; }
+    tt_undo_left();
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {
             mib_sub *s = subs[k];
             subs.erase(subs.begin() + (long)k);
             s->cancelled = true;
-            int own = in_callback == s;
+            int own = (int)tt_pin_count(s);   /* (bug: only the innermost callback's: a cancel in one inside another waited for itself) */
             /* at exit the other threads are frozen (tt_process_shutdown), possibly inside a callback: a cancel from
              * a static destructor or DllMain must not wait for them (Windows doesn't hang); the reference keeps s alive */
             static BOOLEAN (WINAPI *shutdown_in_progress)(void) =

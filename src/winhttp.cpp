@@ -276,6 +276,7 @@ DWORD map_err(tt_http_err e)
 }
 bool post_job(whandle *h, std::function<void()> f)
 {
+    tt_undo_left();   /* a strand that a jump out of an inline callback left claimed (bug: no job of the request ran any more) */
     pthread_mutex_lock(&h->mu);
     if (h->closing_worker) { pthread_mutex_unlock(&h->mu); return false; }
     if (!h->worker) h->worker = new tt_http_worker;
@@ -1465,6 +1466,7 @@ struct WinHttpInlineStrand {
     bool ok = false;
     explicit WinHttpInlineStrand(whandle *h)
     {
+        tt_undo_left();
         pthread_mutex_lock(&h->mu);
         if (!h->closing_worker) {
             if (!h->worker) h->worker = new (std::nothrow) tt_http_worker;
@@ -2380,6 +2382,7 @@ static WINAPI void *tt_WinHttpSetStatusCallback(void *hh, void *cb, DWORD flags,
 static void ws_close_handle(whandle *h);   /* below */
 static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
 {
+    tt_undo_left();
     whandle *h = detach(hh);
     if (!h) return FALSE;
     if (__builtin_expect(tt_debug != 0, 0) && h->req) {

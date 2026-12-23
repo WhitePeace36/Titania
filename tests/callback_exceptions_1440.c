@@ -100,10 +100,13 @@ static LONG WINAPI on_unhandled(EXCEPTION_POINTERS *ep) { see(&R->uef, ep->Excep
 
 /* the body of every callback: the first one of the process raises */
 static void count(void) { InterlockedIncrement(R->stage == 1 ? &R->calls : &g_n); }
-static __attribute__((noinline)) void boom(void)
+static void *g_jb[5];
+static __attribute__((noinline)) void boom(void)   /* g_raise 2: a jump nobody reports instead (jump_out) */
 {
+    LONG how;
     count();
-    if (!InterlockedExchange(&g_raise, 0)) return;
+    if (!(how = InterlockedExchange(&g_raise, 0))) return;
+    if (how == 2) __builtin_longjmp(g_jb, 1);
     if (g_kind) *g_bad = 1;
     else RaiseException(CODE, 0, 0, NULL);
     InterlockedIncrement(&R->went_on);
@@ -722,7 +725,9 @@ static void http_query(void *r) { WinHttpQueryDataAvailable(r, NULL); }
 static HINTERNET g_req;
 static char g_data[16];
 static LONGLONG http_read(void) { return WinHttpReadData(g_req, g_data, 10, NULL); }
-static void x_winhttp(void)
+static int jump_out(void (*f)(void));
+static void http_query_req(void) { http_query(g_req); }
+static void winhttp_leave(int how)
 {
     struct node n = { take, NULL, 0, 0, 0 };
     struct sockaddr_in a;
@@ -745,13 +750,16 @@ static void x_winhttp(void)
     WinHttpReceiveResponse(r, NULL);
     CHECK(!WaitForSingleObject(g_step, 3000), "receive");
     Sleep(100);
-    g_raise = 1;
-    CHECK(seh_call(http_query, r, &n) == 1, "handler");
-    ResetEvent(g_step);
     g_req = r;
-    CHECK(soon(http_read) && !WaitForSingleObject(g_step, 3000) && !memcmp(g_data, "0123456789", 10), "WinHttpReadData: '%.10s'", g_data);
+    g_raise = how;
+    if (how == 2) CHECK(jump_out(http_query_req), "no jump");
+    else CHECK(seh_call(http_query, r, &n) == 1, "handler");
+    ResetEvent(g_step);
+    CHECK((how == 2 ? http_read() || GetLastError() == ERROR_IO_PENDING : soon(http_read)) && !WaitForSingleObject(g_step, 3000) && !memcmp(g_data, "0123456789", 10), "WinHttpReadData: '%.10s'", g_data);
     CHECK(WinHttpCloseHandle(r) && !WaitForSingleObject(g_closed, 3000), "the request does not close: %lu", GetLastError());
 }
+static void x_winhttp(void) { winhttp_leave(1); }
+static void x_winhttp_jump(void) { winhttp_leave(2); }
 /* ---- the first exception of a new thread, at every offset inside a stack page: looking for the program's frame grows
  * the stack (bug: half of the depths found nothing, the exception became the API's own) ---- */
 static INIT_ONCE g_onces[64], g_ends[96];
@@ -803,7 +811,6 @@ static void x_no_walks(void)
 #endif
 }
 /* ---- a jump that nobody reports out of a callback: nothing of the dispatcher may lie on the stack it left ---- */
-static void *g_jb[5];
 static HWND g_jump;
 static LRESULT CALLBACK jump_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
 {
@@ -1232,6 +1239,196 @@ static void x_inferred_languages(void)      /* as EnumResourceTypes and EnumReso
     CHECK(!r && GetLastError() == CODE, "%d %#lx", r, GetLastError());
 }
 
+/* ... and the thread that jumped closes the handle itself (bug: it waited for its own call, which was over) */
+static void jump_acm(void) { static ACMDRIVERDETAILSW d; d.cbStruct = sizeof d; acm_ask(&d); }
+static void jump_ip(void) { ip_notify(NULL); }
+static void jump_etw(void) { etw_enable((void *)&g_prov[0]); }
+static MMRESULT g_self;
+static LRESULT CALLBACK acm_self(DWORD_PTR id, HACMDRIVERID h, UINT m, LPARAM a, LPARAM b) { (void)id; (void)a; (void)b; if (m == 0x600A) g_self = acmDriverRemove(h, 0); return m == 0x600A ? MMSYSERR_NOERROR : 1; }
+static HANDLE g_note2;
+static LONGLONG g_cancelled = -1;
+static void WINAPI on_ip_nested(void *ctx, void *row, int type)
+{
+    DWORD (WINAPI *f)(USHORT, void *, void *, BOOLEAN, HANDLE *) = GET(L"iphlpapi", "NotifyIpInterfaceChange");
+    (void)row;
+    if (type != 3) return;
+    if (ctx) g_cancelled = ip_cancel(); else f(AF_UNSPEC, (void *)on_ip_nested, &g_note2, TRUE, &g_note2);
+}
+static void *g_closer[2];
+static MMRESULT g_fiber_closed;
+static void CALLBACK close_fiber(void *p) { (void)p; g_fiber_closed = mmioClose(g_io, 0); SwitchToFiber(g_closer[0]); }
+static LRESULT CALLBACK io_switch(LPSTR info, UINT m, LPARAM a, LPARAM b) { (void)info; (void)a; (void)b; if (m == MMIOM_READ) SwitchToFiber(g_closer[1]); return 0; }
+static void x_close_mmio(void)
+{
+    MMIOINFO i;
+    MMRESULT r = 0;
+    char b[4];
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    g_raise = 2;
+    CHECK(jump_out(jump_read) && !(r = mmioClose(g_io, 0)), "mmioClose: %u", r);
+    /* a call of another fiber of the thread is in progress */
+    g_closer[0] = ConvertThreadToFiber(NULL); g_closer[1] = CreateFiber(0, close_fiber, NULL);
+    i.pIOProc = io_switch;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    io_read(b);
+    CHECK(g_fiber_closed == MMIOERR_CANNOTCLOSE && !(r = mmioClose(g_io, 0)), "another fiber: %u, then %u", g_fiber_closed, r);
+}
+static void x_close_acm(void)
+{
+    MMRESULT r = acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_proc, 0, ACM_DRIVERADDF_FUNCTION);
+    g_raise = 2;
+    CHECK(!r && jump_out(jump_acm) && !(r = acmDriverRemove(g_acm, 0)), "acmDriverRemove: %u", r);
+}
+static void x_close_acm_inside(void)
+{
+    MMRESULT r = acmDriverAddW(&g_acm, GetModuleHandleW(NULL), (LPARAM)acm_self, 0, ACM_DRIVERADDF_FUNCTION);
+    CHECK(!r, "acmDriverAdd: %u", r);
+    jump_acm();
+    if (g_self) CHECK(!(r = acmDriverRemove(g_acm, 0)), "acmDriverRemove: %u, %u", g_self, r);
+}
+static void x_close_ip(void)
+{
+    g_raise = 2;
+    CHECK(jump_out(jump_ip) && !ip_cancel(), "CancelMibChangeNotify2");
+}
+static void x_close_ip_inside(void)
+{
+    DWORD (WINAPI *notify)(USHORT, void *, void *, BOOLEAN, HANDLE *) = GET(L"iphlpapi", "NotifyIpInterfaceChange");
+    CHECK(!notify(AF_UNSPEC, (void *)on_ip_nested, NULL, TRUE, &g_note) && !g_cancelled, "%ld", (long)g_cancelled);
+}
+static void x_close_etw(void)
+{
+    struct { EVENT_TRACE_PROPERTIES p; WCHAR name[64]; } s;
+    memset(&s, 0, sizeof s);
+    s.p.Wnode.BufferSize = sizeof s; s.p.Wnode.Flags = WNODE_FLAG_TRACED_GUID; s.p.LogFileMode = EVENT_TRACE_REAL_TIME_MODE;
+    CHECK(!StartTraceW(&g_sess, L"q98jump", &s.p) && !EventRegister(&g_prov[0], on_enable, NULL, &g_reg), "StartTrace, EventRegister");
+    g_raise = 2;
+    CHECK(jump_out(jump_etw) && !etw_unregister(), "EventUnregister");
+    ControlTraceW(g_sess, NULL, &s.p, EVENT_TRACE_CONTROL_STOP);
+}
+/* jump after jump: what they leave does not pile up, and putting it back touches nothing of the calls in progress */
+static DPI_AWARENESS_CONTEXT g_want;
+static HWND g_other;
+static LRESULT CALLBACK dpi_wnd(HWND h, UINT m, WPARAM w, LPARAM l)
+{
+    if (m != WM_APP) return DefWindowProcW(h, m, w, l);
+    CHECK(AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), g_want), "call %ld: %p, not %p", g_n, GetThreadDpiAwarenessContext(), g_want);
+    boom();
+    return 0;
+}
+static void jump_dpi(void) { SendMessageW(g_other, WM_APP, 0, 0); }
+static HMMIO g_outer;
+static LRESULT CALLBACK io_outer(LPSTR info, UINT m, LPARAM a, LPARAM b)
+{
+    int i;
+    (void)info; (void)a; (void)b;
+    if (m != MMIOM_READ) return 0;
+    for (i = 0; i < 100; i++) { g_raise = 2; CHECK(jump_out(jump_read), "no jump"); }
+    do_raise(NULL);
+    return 0;
+}
+static void read_outer(void *p) { mmioRead(g_outer, p, 4); }
+static LONGLONG close_outer(void) { return mmioClose(g_outer, 0); }
+static void x_jump_bounded(void)
+{
+    DWORD (WINAPI *test)(void *, void *, DWORD) = GET(L"kernel32", "TitaniaSehGuardTest");
+    struct node n = { take, NULL, 0, 0, 0 };
+    DPI_AWARENESS_CONTEXT before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    MMIOINFO i;
+    char b[4];
+    int k;
+    g_other = window_of(dpi_wnd, L"dpijump", NULL);
+    g_want = GetThreadDpiAwarenessContext();
+    for (k = 0; k < 1000; k++) {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE);
+        g_raise = 2;
+        CHECK(jump_out(jump_dpi), "no jump");
+    }
+    if (test) CHECK(test(NULL, (void *)1, 0x7E570004) <= 32, "%lu entries", test(NULL, (void *)1, 0x7E570004));
+    SetThreadDpiAwarenessContext(before);
+    memset(&i, 0, sizeof i); i.pIOProc = io_proc;
+    g_io = mmioOpenW(NULL, &i, MMIO_READ);
+    i.pIOProc = io_outer;
+    g_outer = mmioOpenW(NULL, &i, MMIO_READ);
+    CHECK(seh_call(read_outer, b, &n) == 1 && n.code == CODE, "%#lx", n.code);
+    CHECK(soon(io_close) && !R->other_ret && soon(close_outer) && !R->other_ret, "mmioClose: back %ld, %ld", R->other_back, (long)R->other_ret);
+}
+/* ---- with less and less stack left, each on a new thread: the call itself uses up the end of the stack ---- */
+static __attribute__((noinline)) void with_left(size_t left, void (*fn)(void *), void *arg)
+{
+    char *end = *(char **)((char *)NtCurrentTeb() + (sizeof(void *) == 8 ? 0x1478 : 0xE0C)) /* DeallocationStack */ + left, here;
+    volatile char *a = _alloca((size_t)(&here - end));
+    a[0] = 1;
+    fn(arg);
+    a[0] = 2;
+}
+static int g_reached, g_unhandled;
+static BOOL CALLBACK raise_monitor(HMONITOR m, HDC dc, RECT *r, LPARAM l) { (void)m; (void)dc; (void)r; (void)l; do_raise(NULL); return TRUE; }
+static void enum_monitors(void *p) { (void)p; EnumDisplayMonitors(NULL, NULL, raise_monitor, 0); }
+static LONG WINAPI unhandled_monitor(EXCEPTION_POINTERS *ep) { (void)ep; g_unhandled++; ExitThread(0); }
+static void call_monitors(void *left) { with_left((size_t)left, enum_monitors, NULL); }
+static DWORD WINAPI kernel_end_thread(void *left)
+{
+    struct node n = { take, NULL, 0, 0, 0 };
+    int r = seh_call(call_monitors, left, &n);
+    if (r && n.code == STATUS_STACK_OVERFLOW) r = seh_call(call_monitors, left, &n);   /* the stack goes on now (x_stack_end) */
+    if (r) { CHECK(0, "%#lx bytes left: the program's handler took %#lx", (long)(LONG_PTR)left, n.code); g_reached++; }
+    return 0;
+}
+static void x_kernel_stack_end(void)
+{
+    int left;
+    SetUnhandledExceptionFilter(unhandled_monitor);
+    for (left = 0x7800; left < 0xA000; left += 0x40) {
+        HANDLE t = CreateThread(NULL, 0x100000, kernel_end_thread, (void *)(LONG_PTR)left, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        CHECK(!WaitForSingleObject(t, 3000), "%#x hangs", left);
+        CloseHandle(t);
+    }
+    CHECK(g_unhandled > 0 && !g_reached, "%d ended, %d reached the handler", g_unhandled, g_reached);
+}
+static int __cdecl cmp_raise(const void *a, const void *b) { (void)a; (void)b; do_raise(NULL); return 0; }
+static void end_sort(void *p) { int v[2] = { 2, 1 }; (void)p; qsort(v, 2, sizeof *v, cmp_raise); }
+static void (NTAPI *g_rtl_raise)(EXCEPTION_RECORD *);
+static void end_rtl(void *p) { EXCEPTION_RECORD r; (void)p; memset(&r, 0, sizeof r); r.ExceptionCode = CODE; g_rtl_raise(&r); }
+static jmp_buf g_end_jb;
+static int g_finally_ran;
+static void count_finally(struct node *n) { (void)n; g_finally_ran++; }
+static void end_jump(void *p) { (void)p; longjmp(g_end_jb, 1); }
+struct end_case { size_t left; void (*fn)(void *); };
+static void run_left(void *p) { struct end_case *e = p; with_left(e->left, e->fn, NULL); }
+static void run_end(void *p) { struct node n = { NULL, count_finally, 0, 0, 0 }; seh_call(run_left, p, &n); }
+static int run_end_once(struct end_case *e, struct node *n)   /* 1: its handler ran, 2: the jump landed */
+{
+    volatile int landed = 0;
+    int r = 0;
+    if (!setjmp(g_end_jb)) r = seh_call(run_end, e, n); else landed = 1;
+    return landed ? 2 : r;
+}
+static DWORD WINAPI end_thread(void *p)
+{
+    struct end_case *e = p;
+    struct node n = { take, NULL, 0, 0, 0 };
+    int want = e->fn == end_jump ? 2 : 1, r;
+    g_finally_ran = 0;
+    r = run_end_once(e, &n);
+    if (r == 1 && n.code == STATUS_STACK_OVERFLOW) { g_finally_ran = 0; r = run_end_once(e, &n); }   /* the stack goes on now (x_stack_end) */
+    CHECK(r == want && g_finally_ran == 1 && (want == 2 || n.code == CODE), "%#lx bytes left, case %d: %d, %#lx, __finally %d", (long)e->left, want == 2 ? 2 : e->fn == end_rtl, r, n.code, g_finally_ran);
+    return 0;
+}
+static void x_stub_stack_end(void)
+{
+    static void (*const fns[])(void *) = { end_sort, end_rtl, end_jump };
+    struct end_case e;
+    int k;
+    g_rtl_raise = GET(L"ntdll", "RtlRaiseException");
+    for (k = 0; k < 3; k++)
+        for (e.fn = fns[k], e.left = 0x7F00; e.left < 0x9000; e.left += 0x10) {
+            HANDLE t = CreateThread(NULL, 0x100000, end_thread, &e, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+            CHECK(!WaitForSingleObject(t, 3000), "%#lx hangs", (long)e.left);
+            CloseHandle(t);
+        }
+}
 static const struct { const char *name; void (*fn)(void); } more[] = {
     { "nested", x_nested }, { "longjmp", x_longjmp }, { "longjmp_lock", x_longjmp_lock }, { "unwind_raise", x_unwind_raise }, { "stack_overflow", x_stack_overflow },
     { "fiber", x_fiber }, { "continue", x_continue }, { "paint", x_paint }, { "dpi", x_dpi }, { "mmio", x_mmio }, { "acm", x_acm }, { "iphlpapi", x_iphlpapi },
@@ -1239,6 +1436,9 @@ static const struct { const char *name; void (*fn)(void); } more[] = {
     { "new_thread_depths", x_new_thread_depths }, { "no_walks", x_no_walks }, { "jump_create", x_jump_create }, { "jump_sent", x_jump_sent }, { "two_fibers", x_two_fibers },
     { "jump_create_api", x_jump_create_api }, { "jump_filter", x_jump_filter }, { "jump_finally", x_jump_finally }, { "jump_many", x_jump_many },
     { "stack_end", x_stack_end }, { "api_raises", x_api_raises }, { "wrapped_handler", x_wrapped_handler }, { "fiber_no_memory", x_fiber_no_memory },
+    { "winhttp_jump", x_winhttp_jump }, { "close_mmio", x_close_mmio }, { "close_acm", x_close_acm }, { "close_acm_inside", x_close_acm_inside },
+    { "close_ip", x_close_ip }, { "close_ip_inside", x_close_ip_inside }, { "close_etw", x_close_etw }, { "jump_bounded", x_jump_bounded },
+    { "kernel_stack_end", x_kernel_stack_end }, { "stub_stack_end", x_stub_stack_end },
     { "etw", x_etw }, { "script", x_script }, { "metafile", x_metafile }, { "combase", x_combase }, { "mshtml", x_mshtml },
 };
 enum { NMORE = sizeof more / sizeof *more };

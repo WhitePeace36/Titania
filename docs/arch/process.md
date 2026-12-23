@@ -474,12 +474,15 @@ What a builtin holds across a callback must go back when an exception or a longj
 runs: a mutex with `tt::UnwindLock`, a count, pin or thread-local mark with `tt::UnwindUndo`. The undo entries and the
 guards are lists in thread memory, one set per fiber (`tt_seh_fiber_swap`), never links through the stack: a jump that
 nobody reports (`__builtin_longjmp`) leaves entries behind. The thread's next unwind past their frames runs the undo
-entries (their list grows until then); a guard or a dispatcher context counts only while the object on the stack still
-names itself (`dstack_dead`). When the put-back itself calls the program, end the entry first (`UnwindUndo::end`).
+entries, and a full list runs those below the frame it is entered from before it grows; a guard or a dispatcher context
+counts only while the object on the stack still names itself (`dstack_dead`). When the put-back itself calls the program,
+end the entry first (`UnwindUndo::end`). A close that waits until such calls are over (`mmioClose`, `acmDriverRemove`,
+`CancelMibChangeNotify2`, `EventUnregister`, a WinHTTP request's strand) first ends what jumps left (`tt_undo_left`) and
+never waits for the calls of its own thread (`tt_pin_count`).
 
 Near the end of the stack the search uses up the last pages itself, and the fault handler makes the overflow pending: the
 return address into the program becomes a page that cannot be executed. Whoever reads return addresses (unwinders, stack
-walks, the crash log) asks `tt_real_return` for the real one.
+walks, the crash log, and what the stubs of `seh_asm.S` call with the context they took) asks `tt_real_return` for the real one.
 
 ## The Windows debugger API (`src/debugapi.cpp`)
 
