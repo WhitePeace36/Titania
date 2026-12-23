@@ -4191,7 +4191,7 @@ run "test_read_twice_1440 codec (video decoder: formats and pictures that change
 #@ vidcodec
 vc_sk=; ! want vidcodec || have_av || vc_sk=skip=no.codec:
 run "test_video_codecs_1440 colours (8-bit Microsoft Video 1 and Cinepak: the colours behind the header, with VfW, the codec DLLs, DrawDib, AVIFile and DirectShow)" "TEST_VIDEO_CODECS_1440 OK" $vc_sk env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_video_codecs_1440.exe vfw drawdib8 drivers avifile dshow
-run "test_video_codecs_1440 lifetime (a DirectShow pin that is let go while it is counted, pictures and headers whose pages go away while msvidc32.dll or DrawDib works)" "TEST_VIDEO_CODECS_1440 OK" $vc_sk env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_video_codecs_1440.exe pin gone gonedraw
+run "test_video_codecs_1440 lifetime (a DirectShow pin that is let go while it is counted, pictures and headers whose pages go away while msvidc32.dll or DrawDib works, a codec that fails under DrawDib)" "TEST_VIDEO_CODECS_1440 OK" $vc_sk env WAYLAND_DISPLAY=titania-none-$$ PIPEWIRE_REMOTE=titania-no-such-server TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania test_video_codecs_1440.exe pin gone gonedraw held
 #@ vidcodec
 run "pe_checksum (src/util/pe_view.h adds a PE checksum up 4 bytes at a time: the same as 16 bits at a time for every length, start, split and carry)" "PE_CHECKSUM OK" ./pe_checksum
 run "dump_union (two dumps of the sockets, whole or cut in parts, give each socket once)" "DUMP_UNION OK" ./dump_union

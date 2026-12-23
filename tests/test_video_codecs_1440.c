@@ -4,7 +4,8 @@
  *   avifile: AVIStreamGetFrame    dshow: the splitter, from the start and after a seek (bug: all of them gave black pictures)
  *   pin: the splitter lets go of a pin that is disconnected while its reference is taken
  *   gone, gonedraw: the pages of a picture go away while a codec driver or DrawDibDraw works (bug: the process ended)
- *   msvproc: msvproc.dll and the transform it makes */
+ *   held: an access violation in a codec under DrawDib, and a codec that calls DrawDib back (bug: the lock stayed held, headers were freed)
+ *   msvproc: msvproc.dll and the transform it makes (no entry in run_tests.sh yet: the DLL waits in branch w1440-parked-msvproc) */
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
@@ -73,7 +74,7 @@ static int wrong(int k, int frame, const BYTE *bits, int bpp)
                 int db = (w & 31) - four[j].rgbBlue / 8, dg = (w >> 5 & 31) - four[j].rgbGreen / 8, dr = (w >> 10 & 31) - four[j].rgbRed / 8, d = db * db + dg * dg + dr * dr;
                 if (d < least) { least = d; best = j; }
             }
-            n += best != (i & 3) || least > 120;
+            n += best != (i & 3) || least > 45;   /* (squared distance; measured: up to 38) */
         }
         else n += p[0] != c->rgbBlue || p[1] != c->rgbGreen || p[2] != c->rgbRed;
     }
@@ -107,6 +108,7 @@ static void vfw(void)
         if (kinds[k].codec == CRAM) {
             memset(&shown, 0xCC, sizeof shown);
             CHECK(ICDecompressGetFormatSize(ic, &in.h) == sizeof shown && ICDecompressGetFormat(ic, &in.h, &shown.h) == ICERR_OK && shown.h.biBitCount == 8);
+            CHECK_IN(shown.h.biClrUsed == in.h.biClrUsed, "ICDecompressGetFormat, %s: %lu colours", kinds[k].name, shown.h.biClrUsed);
             CHECK_IN(!memcmp(shown.c + index_at(k, 0, 0, 0), four, sizeof four), "ICDecompressGetFormat, %s", kinds[k].name);
         }
         CHECK(ICClose(ic) == ICERR_OK);
@@ -122,9 +124,15 @@ static void vfw(void)
 }
 
 /* a driver whose only output has 8 bits: DrawDibDraw asks it for the format and the colours */
+static UINT bad_at; static HDRAWDIB call_back;   /* part held: the message in which it fails, the DrawDib it calls back */
 static LRESULT CALLBACK only8(DWORD_PTR id, HDRVR h, UINT m, LPARAM a, LPARAM b)
 {
     (void)id; (void)h;
+    if (m == bad_at) { bad_at = 0; *(volatile int *)16 = 1; }
+    if (m == ICM_DECOMPRESS && call_back) {
+        BITMAPINFOHEADER big = { sizeof big, 512, 512, 1, 32, BI_RGB };
+        CHECK(DrawDibBegin(call_back, NULL, 512, 512, &big, 512, 512, 0)); call_back = NULL;
+    }
     BITMAPINFOHEADER *in = (void *)a, *out = (void *)b;
     switch (m) {
     case DRV_LOAD: case DRV_ENABLE: case DRV_OPEN: case DRV_CLOSE: case DRV_DISABLE: case DRV_FREE: return 1;
@@ -409,6 +417,40 @@ static void gonedraw(void)
     DrawDibClose(dd); VirtualFree(mem, 0, MEM_RELEASE);
 }
 
+static HDRAWDIB held_dd;
+static DWORD WINAPI draw(void *bi)   /* 64 x 64, all of the picture is there */
+{
+    static BYTE px[64 * 64 * 4];
+    return DrawDibDraw(held_dd, NULL, 0, 0, 64, 64, bi, px, 0, 0, 64, 64, DDF_DONTDRAW);
+}
+static void held(void)
+{
+    ICInstall(ICTYPE_VIDEO, mmioFOURCC('O', 'N', 'L', '8'), (LPARAM)only8, NULL, ICINSTALL_FUNCTION);
+    void *h = AddVectoredExceptionHandler(1, veh);
+    BYTE *mem = VirtualAlloc(NULL, 0x2000, MEM_RESERVE, PAGE_NOACCESS); CHECK(VirtualAlloc(mem, 4096, MEM_COMMIT, PAGE_READWRITE));   /* YUY2 needs 8192 bytes */
+    static Dib yuy2 = { { sizeof yuy2.h, 64, 64, 1, 16, mmioFOURCC('Y', 'U', 'Y', '2') } }, own = { { sizeof own.h, 64, 64, 1, 8, mmioFOURCC('O', 'N', 'L', '8') } };
+    static BYTE px[64 * 64 * 4]; armed_thread = GetCurrentThreadId();
+    static const char *const what[] = { "a YUY2 picture that is too short", "a codec that fails in ICM_DECOMPRESS", "a codec that fails in ICM_DECOMPRESS_BEGIN" };
+    for (volatile int i = 0; i < 3; i++) {
+        held_dd = DrawDibOpen(); bad_at = i == 1 ? ICM_DECOMPRESS : i == 2 ? ICM_DECOMPRESS_BEGIN : 0;
+        if (!setjmp(back)) {
+            armed = 1;
+            BOOL r = i == 2 ? DrawDibBegin(held_dd, NULL, 64, 64, &own.h, 64, 64, 0) : DrawDibDraw(held_dd, NULL, 0, 0, 64, 64, i ? &own.h : &yuy2.h, i ? px : mem, 0, 0, 64, 64, DDF_DONTDRAW);
+            armed = 0; CHECK_IN(!r && !i, "%s: no access violation", what[i]);
+        }
+        HANDLE t = CreateThread(NULL, 0, draw, i ? &own : &yuy2, 0, NULL); DWORD drawn = 0;
+        CHECK_IN(WaitForSingleObject(t, 1000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &drawn) && drawn == TRUE, "%s: the next thread hangs or draws nothing (%lu)", what[i], drawn);
+        CloseHandle(t);
+        if (drawn == TRUE) DrawDibClose(held_dd);
+    }
+    /* the codec begins another picture with the same DrawDib: the header that is kept is that of the frame */
+    call_back = held_dd = DrawDibOpen(); BITMAPINFOHEADER kept = { 0 };
+    CHECK(draw(&own) == TRUE && !call_back);
+    CHECK_IN(DrawDibGetBuffer(held_dd, &kept, sizeof kept, 0) && kept.biWidth == 64 && kept.biHeight == 64, "%ld x %ld", kept.biWidth, kept.biHeight);
+    CHECK(draw(&own) == TRUE); DrawDibClose(held_dd);
+    RemoveVectoredExceptionHandler(h); VirtualFree(mem, 0, MEM_RELEASE);
+}
+
 /* ------------------------------------------------------------------ msvproc.dll: Chromium loads it and makes the transform through DllGetClassObject */
 static IMFMediaType *type(const GUID *sub)
 {
@@ -455,7 +497,7 @@ static void msvproc(void)
 int main(int argc, char **argv)
 {
     static const struct { const char *name; void (*f)(void); } parts[] = {
-        { "vfw", vfw }, { "drawdib8", drawdib8 }, { "drivers", drivers }, { "avifile", avifile }, { "dshow", dshow }, { "pin", pin }, { "gone", gone }, { "gonedraw", gonedraw }, { "msvproc", msvproc } };
+        { "vfw", vfw }, { "drawdib8", drawdib8 }, { "drivers", drivers }, { "avifile", avifile }, { "dshow", dshow }, { "pin", pin }, { "gone", gone }, { "gonedraw", gonedraw }, { "held", held }, { "msvproc", msvproc } };
     setvbuf(stdout, NULL, _IONBF, 0);
     int ran = 0;
     for (int a = 1; a < argc; a++)
