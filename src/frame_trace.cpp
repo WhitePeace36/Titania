@@ -33,6 +33,7 @@ void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, 
 long (*tt_wait_syscall)(long nr, ...) = syscall, (*tt_present_wait_syscall)(long nr, ...) = syscall, (*tt_wake_syscall)(long nr, ...) = syscall;
 HWND tt_vk_swapchain_window(VkSwapchainKHR s);   /* vulkan.cpp */
 void tt_code_name(const void *pc, char *out, size_t n);   /* loader.cpp */
+bool tt_thread_tid_stopped(pid_t tid, bool suspended_too);   /* process_thread.cpp: terminated (it stays parked) or gone */
 extern __thread sigjmp_buf *tt_unwind_guard;   /* process_suspend.cpp: a fault in a walk over the stack comes back here */
 
 namespace {
@@ -211,10 +212,10 @@ unsigned read_clocks(used (&out)[THREADS])
 }
 /* The present that runs (one at a time: a second thread's is not watched), and what one that takes LONG_WAIT or more waits for:
  * the kernel's function and the libraries that called, from the return addresses on its stack: each once, at its innermost
- * place, up to the present itself (one that returned long ago may be among them). A layer, the driver and the kernel are told
+ * place, up to the present itself ("perhaps": it may have returned long ago). A layer, the driver and the kernel are told
  * apart that way. */
 struct { uint32_t tid; uintptr_t frame; uint64_t from; } presenting;
-struct { uint64_t from; char text[1024]; } stuck;   /* late_mu */
+struct { uint64_t from; char text[1152]; } stuck;   /* late_mu */
 bool begin_present(uint64_t from, const void *frame)
 {
     uint32_t none = 0;
@@ -228,6 +229,14 @@ void end_present(bool mine)
     if (!mine) return;
     __atomic_store_n(&presenting.from, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&presenting.tid, 0, __ATOMIC_RELEASE);
+}
+/* a thread that was terminated in its present does not end it. true: that was so */
+bool end_for_dead(uint32_t id, uint64_t from)
+{
+    if (!tt_thread_tid_stopped((pid_t)id, false)) return false;
+    if (__atomic_compare_exchange_n(&presenting.from, &from, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))   /* (else it did, and ended after that) */
+        __atomic_store_n(&presenting.tid, 0, __ATOMIC_RELEASE);
+    return true;
 }
 bool look(uint32_t id, uintptr_t frame, uint64_t from)   /* false: it did not sleep, look again */
 {
@@ -252,7 +261,7 @@ bool look(uint32_t id, uintptr_t frame, uint64_t from)   /* false: it did not sl
         words = std::min(words, std::size(stack));
         if (words && !tt_seh_safe_read(top, stack, words * sizeof *stack)) { words = 0; whole = false; }
         int n = snprintf(text, sizeof text, "  %.1f ms into the present: %s (system call %d)", at, in, atoi(regs));
-        const link_map *named[12];   /* (at most 72 bytes each) */
+        const link_map *named[12];   /* (at most 80 bytes each) */
         unsigned have = 0;
         for (size_t i = 0; i < words; i++) {
             dl_find_object at_ip;
@@ -263,7 +272,7 @@ bool look(uint32_t id, uintptr_t frame, uint64_t from)   /* false: it did not sl
             if (std::find(named, named + have, at_ip.dlfo_link_map) != named + have) continue;
             if (!tt_seh_safe_read(stack[i] - 7, b, 7) || !tt::call_before(b + 7)) continue;
             if (have == std::size(named)) { whole = false; break; }
-            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", have ? ", " : " from ", name, (unsigned long)(stack[i] - (uintptr_t)at_ip.dlfo_map_start));
+            n += snprintf(text + n, sizeof text - (size_t)n, "%s%.50s+%#lx", have ? ", perhaps " : " from ", name, (unsigned long)(stack[i] - (uintptr_t)at_ip.dlfo_map_start));
             named[have++] = at_ip.dlfo_link_map;
         }
         snprintf(text + n, sizeof text - (size_t)n, "%s%s", have ? ", " : " from ", whole ? "titania" : "...");
@@ -280,9 +289,11 @@ void *watch(void *)
     uint64_t looked = 0;
     for (;;) {
         uint64_t t = now(), next = t + LATE_MIN, frame = 0;
-        if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE); p && p != looked) {
+        if (uint64_t p = __atomic_load_n(&presenting.from, __ATOMIC_ACQUIRE)) {
+            const uint32_t id = __atomic_load_n(&presenting.tid, __ATOMIC_RELAXED);
             if (p + LONG_WAIT > t) next = std::min(next, p + LONG_WAIT);
-            else if (look(__atomic_load_n(&presenting.tid, __ATOMIC_RELAXED), __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), p)) looked = p;
+            else if (end_for_dead(id, p) || p == looked) {}
+            else if (look(id, __atomic_load_n(&presenting.frame, __ATOMIC_RELAXED), p)) looked = p;
             else next = std::min(next, t + MS);
         }
         {
@@ -318,22 +329,23 @@ void start_watch(void)
     pthread_create(&t, &a, watch, nullptr);   /* (without it the lines have no CPU times) */
     pthread_attr_destroy(&a);
 }
-/* the one that ended in [from, to] and is the longest there: how long it had lasted before does not count */
+/* the longest one that ended in [from, to]. Only its part in there counts, and is what *out has: before that it held nobody up */
 bool wait_of(uint32_t id, uint64_t from, uint64_t to, waited *out)
 {
-    auto inside = [&](const waited &w) { return w.to - std::max(w.from, from); };
     bool has = false;
     for (const waited &w : waits[id % SLOTS]) {
         if (__atomic_load_n(&w.tid, __ATOMIC_ACQUIRE) != id) continue;
         waited v = w;
         __atomic_thread_fence(__ATOMIC_ACQUIRE);
-        if (__atomic_load_n(&w.tid, __ATOMIC_RELAXED) != id || w.to != v.to || v.to <= from || v.to > to) continue;
-        if (has && inside(v) <= inside(*out)) continue;
+        if (__atomic_load_n(&w.tid, __ATOMIC_RELAXED) != id || w.to != v.to || v.to > to) continue;
+        v.from = std::max(v.from, from);
+        if (v.to < v.from + LONG_WAIT || (has && v.to - v.from <= out->to - out->from)) continue;
         *out = v;
         has = true;
     }
     return has;
 }
+bool gone(uint32_t id) { return syscall(SYS_tgkill, getpid(), id, 0) == -1 && errno == ESRCH; }
 /* `5 "Render thread"`: the name the program gave it (asked for as a program would), or Linux's */
 int put_name(char *out, size_t size, uint32_t id)
 {
@@ -419,7 +431,7 @@ void put_threads(char *out, size_t size, uint32_t who, uint64_t from, uint64_t t
         if (std::any_of(t, t + i, [&](const auto &x) { return x.tid == t[i].tid; })) continue;   /* (the chain came back to it) */
         n += (size_t)snprintf(out + n, size - n, i ? ", " : " ");
         n += (size_t)put_name(out + n, size - n, t[i].tid);
-        n += (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS);
+        n += t[i].cpu || !gone(t[i].tid) ? (size_t)snprintf(out + n, size - n, " %.1f ms", (double)t[i].cpu / MS) : (size_t)snprintf(out + n, size - n, " (ended)");
         if (i < chained || !t[i].has) continue;
         n += (size_t)snprintf(out + n, size - n, " (");
         n += (size_t)put_wait(out + n, size - n, t[i].w);
@@ -637,6 +649,13 @@ TIMED(vkWaitForPresentKHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, uint64
 TIMED(vkWaitForPresent2KHR, TT_FRAME_SHOWN, (VkDevice d, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi), (d, s, wi))
 TIMED(vkAllocateMemory, TT_FRAME_MEMORY, (VkDevice d, const VkMemoryAllocateInfo *ai, const VkAllocationCallbacks *a, VkDeviceMemory *out), (d, ai, a, out))
 
+/* TITANIA_FRAME_TEST=busy (tests): a present computes for 10 ms before it waits */
+void test_busy(void)
+{
+    static const char *const how = getenv("TITANIA_FRAME_TEST");
+    if (how && !strcmp(how, "busy")) for (uint64_t t = now(); now() - t < 10 * MS;) {}
+}
+
 VkResult (WINAPI *plain_vkQueuePresentKHR)(VkQueue q, const VkPresentInfoKHR *pi);
 WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
@@ -648,6 +667,7 @@ WINAPI VkResult timed_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
     if (n && tt_probe_read_range(info.pSwapchains, n * sizeof *sc, &st)) memcpy(sc, info.pSwapchains, n * sizeof *sc);
     else n = 0;
     const bool mine = begin_present(from, __builtin_frame_address(0));
+    test_busy();
     VkResult r = plain_vkQueuePresentKHR(q, pi);
     end_present(mine);
     if (r < 0) return r;
