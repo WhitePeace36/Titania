@@ -17,7 +17,8 @@ load; a writer applies the others' records before appending its own, so all proc
 order and no update is lost. RegNotifyChangeKeyValue sees other processes' changes through a
 native thread waiting on a futex word in the same page. A log over 1 MiB, and the changes left at
 process exit, are folded into a new snapshot (temp file + rename) with the next epoch; a log whose
-epoch is older than its snapshot (a crash between the two renames) is ignored. Volatile keys
+epoch is older than its snapshot (a crash between the two renames) is ignored, and the one that belongs to the snapshot,
+still named `<log>.new`, is read instead; the next writer renames it (`finish_compaction`). Volatile keys
 (`REG_OPTION_VOLATILE`, `HKLM\HARDWARE`) never reach a snapshot: they stay in the log, which
 records the boot it belongs to, so they are gone after a reboot.
 
@@ -28,8 +29,27 @@ the change is taken back in memory and the call returns the code. On a full volu
 other codes are inferred. There is no delayed write whose failure could come later, except the change of Titania's own
 housekeeping (seeding), which stays in memory. A failed compaction changes nothing: snapshot and log are written as new files,
 then renamed. Before a writer appends (`settle`) it cuts off a record a killed writer left unfinished, and reads the hive
-again and starts a new log when another process's compaction died between its two renames (it leaves its mark in `registry.gen[3 + hive]`); a line whose name is not closed is never applied. A
+again and finishes the renames when another process's compaction died between its two renames (it leaves its mark in `registry.gen[3 + hive]`); a line whose name is not closed is never applied. A
 hive that cannot be read (`load_err`) is not an empty hive: changes fail until it can be.
+
+An error of a host file operation is never taken for "empty", "old" or "free"; only ENOENT means that there is no file.
+Everywhere: EINTR repeats the call; EACCES gives 5, EROFS 19, a full disk 112, EMFILE, EIO and the rest 1016.
+
+| Operation | ENOENT | EACCES | EMFILE, EIO and others |
+|---|---|---|---|
+| snapshot, `<log>.new`: open, stat, read | a new hive; no unfinished compaction | `load_err`: reads answer from memory, changes fail, the next call tries again | the same |
+| log: open, stat, fstat, read | a new log with the snapshot's epoch | opened read-only: read, changes fail | `load_err`; nothing is cut off or replaced |
+| `<hive>.lock`: open, flock | `lock_err` (`--check-prefix`: nobody writes) | opened read-only, which is enough for flock | `lock_err`: nothing is written or taken over without the lock; a first load reads without it, and again as soon as it has it |
+| log: append, cut back | - | changes fail | the change fails and is taken back |
+| compaction: write, rename the snapshot | - | the files stay as they were, tried again when the log has grown by another MiB | the same |
+| compaction: rename or open the new log | - | `load_err`; the next writer finishes it | the same |
+| a loaded hive's file: load | 2 (`RegLoadAppKey` makes it) | the load fails | the load fails |
+| a private one's file: read again | written again with the next change | `Mount::err`: changes fail, the next writer tries again | the same |
+| `registry.gen`: open, mmap | - | no counter: this process looks at the files with every call; the others see its changes with their next own write | the same |
+
+A lock is waited for at most 30 s (`lock_limit`), 100 ms (a read: not at all) for as long as it stays taken after that.
+Holders let go within milliseconds, a compaction after one fsync; one that holds it this long is stopped (SIGSTOP, a
+debugger, a frozen cgroup). The call then fails or answers from memory as above.
 `HKCR` is Windows' merged view of `HKCU\Software\Classes` over `HKLM\Software\Classes`: a key
 opened through it has both halves (either may be missing; a half created later, or re-created, is found; the handle is deleted only when the half it was opened on is); values
 and subkeys are the union with the user's winning, writes go to the user's key when it exists, a
@@ -101,7 +121,7 @@ their own (`RegSaveKey`, `RegRestoreKey`, `RegLoadKey`, `RegLoadAppKey`, `RegRep
 `NtSaveKey`/`NtLoadKey`) use the same text format; a loaded hive's file is written anew
 (temp file, fsync, rename) by each change, before the call returns, and by nothing else. The files of the hives below `HKLM` are listed in a
 private volatile key (`mount_files`), so every process can change and unload them; an application hive another process
-has changed is read again first (`refresh_app_hives`). Hives loaded below `HKEY_USERS` exist in the loading process only.
+has changed is read again first (`refresh_private_hives`). Hives loaded below `HKEY_USERS` exist in the loading process only.
 After `RegReplaceKey` the loaded hive goes on in the old file, the new one is what is loaded next. A key's class name is a `#class="..."` line (a `K` record in the log; older builds
 skip both). Names of `Nt*Key` may hold NULs: such a key or value is one of its own, `\x00` in the files.
 

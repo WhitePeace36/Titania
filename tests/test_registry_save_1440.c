@@ -164,6 +164,25 @@ static void small_check(int saved)
     }
     check_base(k);
 }
+static BOOL count_value(HKEY k, DWORD *n) { return !RegQueryInfoKeyA(k, 0, 0, 0, 0, 0, 0, n, 0, 0, 0, 0); }
+/* below HKEY_USERS: the process that loaded it is the only one that has it */
+static void mount_full_users(const char *dir)
+{
+    char f[MAX_PATH]; LONG r; DWORD n = 0, m = 0;
+    snprintf(f, sizeof f, "%s\\load.dat", dir);
+    CHECK((r = RegLoadKeyA(HKEY_USERS, "TTLoad", f)) == 0, "load %ld", r);
+    HKEY k = open_k(HKEY_USERS, "TTLoad"), b = create_k(HKEY_CURRENT_USER, "Software\\TTBig"), s = open_k(k, "Sub");
+    CHECK(k && b && s && !RegSetValueExA(b, "Big", 0, REG_BINARY, big, BIG) && !set_dw(b, "Old", 77) && create_k(b, "Sub\\New"), "source");
+    CHECK(count_value(k, &n), "values");
+    CHECK((r = RegCopyTreeA(b, 0, k)) == 112, "RegCopyTree: %ld", r);
+    CHECK(has(k, "Big") == ERROR_FILE_NOT_FOUND && get_dw(k, "Old") == 1 && !open_k(k, "Sub\\New"), "a failed copy stays: Big %ld Old %lx", has(k, "Big"), get_dw(k, "Old"));
+    CHECK(count_value(k, &m) && m == n, "values: %lu, before %lu", m, n);
+    CHECK(get_dw(s, "Inner") == 7, "a handle to a subkey: %lx", get_dw(s, "Inner"));
+    CHECK((r = RegSetValueExA(k, "Big", 0, REG_BINARY, big, sizeof big)) == 112, "value: %ld", r);
+    CHECK(has(k, "Big") == ERROR_FILE_NOT_FOUND, "a failed value stays");
+    RegCloseKey(s); RegCloseKey(k);
+    CHECK((r = RegUnLoadKeyA(HKEY_USERS, "TTLoad")) == 0, "unload %ld", r);
+}
 /* only the loaded hive's own file is on a full disk */
 static void mount_full(const char *dir)
 {
@@ -177,6 +196,7 @@ static void mount_full(const char *dir)
     CHECK(run("no-big") == 0, "in another process");
     RegCloseKey(k);
     CHECK((r = RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad")) == 0, "unload %ld", r);
+    mount_full_users(dir);
 }
 static void load_steps(const char *step, const char *dir)
 {
@@ -229,6 +249,37 @@ static void app_share(const char *dir)
     CHECK(get_dw(k, "A") == 3 && get_dw(k, "B") == 2 && get_dw(k, "C") == 2, "after a close: A %lx B %lx C %lx", get_dw(k, "A"), get_dw(k, "B"), get_dw(k, "C"));
     RegCloseKey(k);
 }
+/* carries out the commands on its standard input, one per line, answering "<command> <result>"; ends without a compaction */
+static void serve(void)
+{
+    char line[600], c[16], a[560]; HKEY k, app = 0; LONG r;
+    privileges();
+    puts("ready"); fflush(stdout);
+    while (fgets(line, sizeof line, stdin)) {
+        a[0] = 0;
+        if (sscanf(line, "%15s %559[^\r\n]", c, a) < 1) continue;
+        /* u: HKCU's test key, m: HKLM's, l: the hive loaded as HKLM\TTLoad, a: the application hive */
+        k = c[1] == 'a' ? app : c[1] == 'l' ? open_k(HKEY_LOCAL_MACHINE, "TTLoad") : open_k(c[1] == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY);
+        if (*c == 's' || *c == 't') r = set_dw(k, a, *c == 's' ? 1 : 2);
+        else if (*c == 'g') r = (LONG)get_dw(k, a);
+        else if (*c == 'v') { HKEY v = 0; r = RegCreateKeyExA(k, "Vol", 0, 0, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, 0, &v, 0); if (!r) r = set_dw(v, "V", 1); RegCloseKey(v); }
+        else if (*c == 'L') r = RegLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad", a);
+        else if (*c == 'A') r = RegLoadAppKeyA(a, &app, KEY_ALL_ACCESS, 0, 0);
+        else if (*c == 'U') { RegCloseKey(k); k = 0; r = RegUnLoadKeyA(HKEY_LOCAL_MACHINE, "TTLoad"); }
+        else break;
+        if (k && k != app) RegCloseKey(k);
+        printf("%s%s%s %lx\n", c, *a ? " " : "", a, r); fflush(stdout);
+    }
+    TerminateProcess(GetCurrentProcess(), 0);
+}
+/* what only the log of a compaction carries over: volatile keys and which hives are loaded */
+static void check_volatile(void)
+{
+    HKEY u = open_k(HKEY_CURRENT_USER, KEY "\\Vol"), m = open_k(HKEY_LOCAL_MACHINE, KEY "\\Vol"), l = open_k(HKEY_LOCAL_MACHINE, "TTLoad");
+    CHECK(u && get_dw(u, "V") == 1, "HKCU's volatile key");
+    CHECK(m && get_dw(m, "V") == 1, "HKLM's volatile key");
+    CHECK(l && get_dw(l, "Old") == 1, "the loaded hive");
+}
 static int done(const char *what)
 {
     printf(fails ? "%s FAILED\n" : "%s OK\n", what);
@@ -268,7 +319,9 @@ int main(int argc, char **argv)
         fflush(stdout);
         TerminateProcess(GetCurrentProcess(), fails ? 1 : 0);   /* no compaction at exit */
     }
-    else if (!strcmp(c, "grow")) { HKEY k = open_k(HKEY_CURRENT_USER, KEY); for (int i = 0; i < 30; i++) RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); }   /* over 1 MB of log: a compaction */
+    else if (!strcmp(c, "serve")) serve();
+    else if (!strcmp(c, "volatile")) check_volatile();
+    else if (!strcmp(c, "grow")) { HKEY k = open_k(*a == 'm' ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, KEY); for (int i = 0; i < 30; i++) RegSetValueExA(k, "Grow", 0, REG_BINARY, big, BIG); }   /* over 1 MB of log: a compaction */
     else if (!strcmp(c, "mount-full")) mount_full(a);
     else if (!strcmp(c, "load") || !strcmp(c, "write") || !strcmp(c, "unload") || !strcmp(c, "reload")) load_steps(c, a);
     else if (!strcmp(c, "app-share")) app_share(a);

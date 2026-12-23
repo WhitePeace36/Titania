@@ -1,46 +1,84 @@
 #!/bin/sh
 # tests/registry_save.sh <runtime> <test exe>: registry changes on a full disk and after a writer's death, hives several
 # processes have loaded (tests/test_registry_save_1440.c).
-# "full" needs a small tmpfs of its own: unprivileged user namespaces.
+# "full" needs a small tmpfs of its own: unprivileged user namespaces. Failing file operations: regfault.so beside the test
+# (tests/regfault_unix.c).
 R=$(realpath "$1") EXE=$(realpath "$2"); SELF=$(realpath "$0")
 fail=0
 # step NAME [ARG...]: one process, which must say "NAME OK" and end with 0
 step() {
-    out=$("$R" "$EXE" "$@" 2>"$T/err"); rc=$?
+    out=$(timeout 60 "$R" "$EXE" "$@" 2>"$T/err"); rc=$?
     if [ $rc != 0 ] || ! printf '%s\n' "$out" | grep -q "^$1 OK"; then
         fail=1; echo "step $* (exit code $rc):"; printf '%s\n' "$out"; tail -3 "$T/err"
     fi
 }
+# the first program of a prefix starts services, which write defaults for 2-3 s: wait until they have ended (later ones find
+# the defaults there and write nothing)
+quiet() {
+    i=0; while grep -qs "$TITANIA_PREFIX/registry.gen" /proc/[0-9]*/maps; do
+        i=$((i + 1)); [ $i -lt 300 ] || { fail=1; echo "the prefix's background processes did not end"; break; }
+        sleep 0.1
+    done
+}
+# serve FD [VAR=VALUE...]: a process that runs on (tell FD COMMAND, expect FD COMMAND RESULT); REGFAULT: with that fault while $T/on exists
+serve() {
+    fd=$1; shift; rm -f "$T/go$fd"; mkfifo "$T/go$fd"
+    env "$@" "$R" "$EXE" serve <"$T/go$fd" >"$T/out$fd" 2>/dev/null &
+    eval "pid$fd=\$!; exec $fd>\"$T/go$fd\""
+    expect $fd ready
+}
+tell() { printf '%s\n' "$2" >&$1; }
+expect() {
+    for i in $(seq 400); do
+        got=$(tail -n 1 "$T/out$1" | tr -d '\r')
+        case "$got " in "$2 "*) break;; esac
+        sleep 0.05
+    done
+    [ "$got" = "$2${3:+ $3}" ] || { fail=1; echo "$what: expected '$2 $3', got '$got'"; }
+}
+ask() { tell "$1" "$2"; expect "$@"; }
+quit() { tell $1 Quit; eval "exec $1>&-; wait \$pid$1"; }
 if [ "$3" = full ]; then   # inside the namespace: $4 the mount point
     T=$(mktemp -d) || exit 1
     mount -t tmpfs -o size=128m tt "$4" || exit 1
     export TITANIA_PREFIX="$4/pfx"; mkdir -p "$TITANIA_PREFIX" "$4/f"
     W="Z:$4/f"
-    step prep "$W"
+    step prep "$W"; quiet
+    # one process stays, so that the services do, and none starts or ends and gives space back; until nothing changes any more
+    what=full; serve 9; was=; now=x
+    for i in $(seq 60); do [ "$was" != "$now" ] || break; was=$now; sleep 1; now=$(find "$4" -printf '%p %s %C@\n' | cksum); done
+    M=$4
+    fill() { dd if=/dev/zero bs=4k >>"$M/fill" 2>/dev/null; }
+    # space somebody gave back would let the changes succeed that must fail
+    still_full() { ! dd if=/dev/zero of="$M/probe" bs=4k count=1 2>/dev/null || { fail=1; echo "$1: the disk was not full"; }; rm -f "$M/probe"; }
     app=$(cksum <"$4/f/app.dat") load=$(cksum <"$4/f/load.dat")
-    dd if=/dev/zero of="$4/fill" bs=4k 2>/dev/null
-    step full "$W"
-    step base
-    step small; n=$(printf '%s\n' "$out" | sed -n 's/^saved //p')
-    step small-check "${n:-x}"
-    step tiny
+    fill
+    step full "$W"; still_full full
+    step base; fill
+    step small; still_full small; n=$(printf '%s\n' "$out" | sed -n 's/^saved //p')
+    step small-check "${n:-x}"; fill
+    step tiny; still_full tiny
     step kept
     [ "$app" = "$(cksum <"$4/f/app.dat")" ] || { fail=1; echo "a failed save changed the application hive"; }
     rm "$4/fill" "$4/f/new.dat"
     step free
     step small-check "${n:-x}"
+    quit 9; quiet
     # a loaded hive whose file is on the full disk, the prefix is not
     export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx"
-    dd if=/dev/zero of="$4/fill" bs=4k 2>/dev/null
-    step mount-full "$W"
+    fill
+    step mount-full "$W"; still_full mount-full
     [ "$load" = "$(cksum <"$4/f/load.dat")" ] || { fail=1; echo "a failed save changed the loaded hive"; }
-    rm -rf "$T"
+    quiet; rm -rf "$T"
     [ $fail = 0 ]; exit
 fi
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "$T"' EXIT
 export TITANIA_PREFIX="$T/pfx"; mkdir "$T/pfx" "$T/f" "$T/mnt"
-step prep "Z:$T/f"
+step prep "Z:$T/f"; quiet
+faults="LD_PRELOAD=$(dirname "$EXE")/regfault.so REGFAULT_ON=$T/on"
+if unshare -rm sh -c "mount -t tmpfs tt '$T/mnt'" 2>/dev/null; then unshare -rm sh "$SELF" "$R" "$EXE" full "$T/mnt" >"$T/full" 2>&1 & full=$!
+else full=; echo "SKIPPED: the full disk (no unprivileged user namespaces)"; fi
 # fresh: each case starts from the prepared prefix, whatever the ones before did to theirs
 P="$T/pfx" n=0
 fresh() {
@@ -48,6 +86,17 @@ fresh() {
     flock "$P/system.reg.lock" flock "$P/user.reg.lock" cp -a "$P" "$TITANIA_PREFIX" || fail=1
 }
 
+mark() { od -An -tu8 -j$1 -N8 "$TITANIA_PREFIX/registry.gen" | tr -d ' '; }   # 24 system.reg's, 32 user.reg's: a compaction is replacing the files
+# compacting u|m: a process ($grow) in a compaction, held between its two renames for as long as $T/on exists. It has the lock:
+# until it is killed no other one, a service that starts for instance, can finish the compaction and clear the mark
+compacting() {
+    h=user g=32; [ $1 = u ] || h=system g=24
+    rm -f "$T/on.hit"; : >"$T/on"
+    env $faults REGFAULT=p:$h.reg.log.new "$R" "$EXE" grow $1 >/dev/null 2>&1 8>&- 9>&- & grow=$!
+    i=0; while [ ! -e "$T/on.hit" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i + 1)); done
+    [ -e "$T/on.hit" ] || { fail=1; echo "$what: no compaction"; }
+    [ "$(mark $g)" = 1 ] || { fail=1; echo "$what: a compaction that did not end has no mark"; }
+}
 # a writer killed in the middle of a record: the next writer must not complete it
 fresh
 printf 'S 134000000000000000 "Software\\\\TTSave" "Keep"=hex(3):0102' >>"$L"
@@ -61,9 +110,9 @@ printf 'D 134000000000000000 "Software\\\\TTSave\n' >>"$L"
 step base
 
 # a compaction killed between the new snapshot and its log: a process that runs on must not write to the old log
-# ("files": the state it leaves, made by hand; "kill": a process that is killed there, TITANIA_TEST_REG_KILL)
+# ("files": the state it leaves, made by hand; "kill": a process that is killed there)
 for how in files kill; do
-    fresh; rm -f "$T/go"; mkfifo "$T/go"
+    what=$how; fresh; rm -f "$T/go"; mkfifo "$T/go"
     "$R" "$EXE" hold <"$T/go" >"$T/hold" 2>/dev/null & hold=$!
     exec 8>"$T/go"
     i=0; while ! grep -q ready "$T/hold" && [ $i -lt 200 ]; do sleep 0.05; i=$((i + 1)); done
@@ -73,14 +122,14 @@ for how in files kill; do
         sed "s/^TITANIA REGISTRY 1 $e\$/TITANIA REGISTRY 1 $((e + 1))/; s/^#titania-epoch=$e\$/#titania-epoch=$((e + 1))/" "$U" >"$U.n" && mv "$U.n" "$U"
         printf '\001' | dd of="$G" bs=1 seek=32 conv=notrunc 2>/dev/null
     else
-        TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_KILL=1 "$R" "$EXE" grow >/dev/null 2>&1 8>&-; rc=$?
+        compacting u
+        kill -9 $grow; wait $grow 2>/dev/null; rc=$?; rm "$T/on"
         [ $rc = 137 ] && [ "$(sed -n 's/^TITANIA REGISTRY 1 //p' "$U")" = $((e + 1)) ] || { fail=1; echo "not killed between the renames (exit code $rc)"; }
-        [ "$(od -An -tu8 -j32 -N8 "$G" | tr -d ' ')" = 1 ] || { fail=1; echo "a compaction that did not end has no mark"; }
     fi
     echo >&8; exec 8>&-
     wait $hold || { fail=1; echo "hold: $(cat "$T/hold")"; }
     step get After; step base; [ $how = files ] || step get Before   # (the file made by hand lacks it)
-    [ "$(od -An -tu8 -j32 -N8 "$G" | tr -d ' ')" = 0 ] || { fail=1; echo "$how: the mark of the dead compaction stays"; }
+    [ "$(mark 32)" = 0 ] || { fail=1; echo "$how: the mark of the dead compaction stays"; }
 done
 
 # a log that cannot be read is not replaced by a new one (as root it can always be read)
@@ -91,9 +140,74 @@ if [ "$(id -u)" != 0 ]; then
     step get Logged; step base
 fi
 
+# files that cannot be opened or read are neither empty nor old: a change fails (3f8: ERROR_REGISTRY_IO_FAILED), nothing is lost
+while read -r f code; do
+    what="fault $f"; fresh; step set First
+    serve 8 $faults REGFAULT=$f; serve 9
+    ask 9 "su Logged" 0
+    cp "$L" "$T/log"; : >"$T/on"
+    ask 8 "su After" $code
+    cmp "$L" "$T/log" || { fail=1; echo "$what: the log was changed"; }
+    rm "$T/on"
+    ask 8 "su Later" 0; ask 8 "gu Logged" 1
+    step get Logged; step get Later; quit 8; quit 9; step base
+done <<END
+o:user.reg:24 3f8
+r:user.reg.log:5 3f8
+o:user.reg:30 13
+END
+# an application hive that cannot be read again: what another process saved is not written over
+what="app hive"; fresh; serve 8 $faults REGFAULT=o:apps.dat:5; serve 9
+for i in 8 9; do ask $i "App Z:$T/f/apps.dat" 0; done
+ask 8 "sa One" 0; ask 9 "sa Two" 0; : >"$T/on"
+ask 8 "sa Three" 3f8; rm "$T/on"; ask 8 "sa Four" 0; ask 9 "ga Four" 1; ask 9 "ga Two" 1; ask 9 "ga Three" e0000002; quit 8; quit 9
+# without the lock nothing is written
+what="no lock"; fresh; : >"$T/on"; serve 8 $faults REGFAULT=o:user.reg.lock:24
+ask 8 "su Unlocked" 3f8; rm "$T/on"; ask 8 "su Locked" 0; ask 8 "gu Unlocked" e0000002; step get Locked; quit 8
+
+# a writer killed after its record, before it could tell the others: the next change of another process keeps it, and is the
+# later one of the two (both in the log and in that process)
+for next in "su Next" "tu Dead"; do
+    what="killed before the counter"; fresh; serve 9; ask 9 "su Mine" 0; serve 8 $faults REGFAULT=k:user.reg.log
+    : >"$T/on"; tell 8 "su Dead"; eval "wait $pid8"; rc=$?; exec 8>&-; rm "$T/on"
+    [ $rc = 137 ] || { fail=1; echo "$what: not killed ($rc)"; }
+    v=1; [ "$next" = "su Next" ] || v=2
+    ask 9 "$next" 0; ask 9 "gu Dead" $v; serve 8; ask 8 "gu Dead" $v; quit 8; quit 9
+done
+
+# a compaction that stops between its renames, while two processes write and one starts. Killed: nothing is lost, volatile keys and
+# loaded hives (only in the new log) neither
+for c in u m; do
+    what="compaction $c"; fresh; cp "$T/f/load.dat" "$T/f/l$c.dat"
+    serve 8; ask 8 "Load Z:$T/f/l$c.dat" 0; ask 8 vu 0; ask 8 vm 0; serve 9; ask 9 "s$c Mine" 0
+    compacting $c
+    # it holds the lock: others give up after a while, and read what is there
+    export TITANIA_TEST_HOOKS=1 TITANIA_TEST_REG_WAIT=300
+    step volatile; step base; [ $c = m ] || step set Blocked 1016
+    unset TITANIA_TEST_HOOKS TITANIA_TEST_REG_WAIT
+    tell 8 "s$c W1"; tell 9 "s$c W2"
+    "$R" "$EXE" volatile >"$T/start" 2>&1 8>&- 9>&- & start=$!
+    sleep 0.3; kill -9 $grow; wait $grow 2>/dev/null
+    expect 8 "s$c W1" 0; expect 9 "s$c W2" 0
+    wait $start || { fail=1; echo "$what: a process started meanwhile:"; cat "$T/start"; }
+    rm "$T/on"
+    ask 8 "gl Old" 1; ask 9 "gl Old" 1; ask 9 "s$c Then" 0
+    ask 8 "g$c W2" 1; ask 8 "g$c Then" 1; ask 9 "g$c W1" 1; step volatile; step base
+    [ "$(mark 24)$(mark 32)" = 00 ] || { fail=1; echo "$what: the mark stays"; }
+    quit 8; quit 9
+done
+
+# RegLoadKey while another process saves the file: what it saved is not written over
+what="load"; fresh; cp "$T/f/load.dat" "$T/f/lk.dat"
+serve 8; ask 8 "Load Z:$T/f/lk.dat" 0; ask 8 "sl Saved" 0; ask 8 Unload 0; quit 8
+mv "$T/f/lk.dat" "$T/f/saved.dat"; cp "$T/f/load.dat" "$T/f/lk.dat"
+serve 8; exec 7>>"$TITANIA_PREFIX/system.reg.lock"; flock 7
+tell 8 "Load Z:$T/f/lk.dat"; sleep 0.5; mv "$T/f/saved.dat" "$T/f/lk.dat"; exec 7>&-
+expect 8 "Load Z:$T/f/lk.dat" 0; ask 8 "gl Saved" 1; ask 8 "sl More" 0; ask 8 Unload 0
+ask 8 "Load Z:$T/f/lk.dat" 0; ask 8 "gl Saved" 1; quit 8
+
 fresh; step load "Z:$T/f"; step write "Z:$T/f"; step unload "Z:$T/f"; step reload "Z:$T/f"
 fresh; step app-share "Z:$T/f"
 
-if unshare -rm sh -c "mount -t tmpfs tt '$T/mnt'" 2>/dev/null; then unshare -rm sh "$SELF" "$R" "$EXE" full "$T/mnt" || fail=1
-else echo "SKIPPED: the full disk (no unprivileged user namespaces)"; fi
+[ -z "$full" ] || wait $full || { fail=1; cat "$T/full"; }
 [ $fail = 0 ] && echo "REGISTRY SAVE OK"

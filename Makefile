@@ -701,6 +701,9 @@ UNIXARCH := $(if $(filter i386,$(ARCH)),i386,x86_64)
 UNIXCC   := $(CC) $(if $(filter i386,$(ARCH)),-m32,)
 $(BUILD)/tests/unixcall.exe: tests/unixcall.c $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so $(BUILD)/tests/$(UNIXARCH)-unix/oncelib.so $(BUILD)/tests/forkprobe.so | $(BUILD)/tests
 	$(MINGW) -O2 -static -o $@ $< $(TEST_LIBS)
+$(BUILD)/tests/test_registry_save_1440.exe: $(BUILD)/tests/regfault.so
+$(BUILD)/tests/regfault.so: tests/regfault_unix.c | $(BUILD)/tests
+	$(UNIXCC) -O2 -Wall -Wextra -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h | $(BUILD)/tests

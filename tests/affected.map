@@ -9005,3 +9005,4 @@ tests/title_wire.py            ^test_small_batch1_1440\b
 src/registry.cpp               ^test_registry_save_1440\b
 tests/registry_save.sh         ^test_registry_save_1440\b
 tests/test_registry_save_1440.c ^test_registry_save_1440\b
+tests/regfault_unix.c          ^test_registry_save_1440\b
