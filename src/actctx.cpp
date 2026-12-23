@@ -1962,7 +1962,7 @@ template <class F> static bool with_sxs_sets(actctx *c, bool want_proc, F &&fn)
 /* The loader, before its ordinary search: the file an activation context redirects `name` (a bare
  * DLL name) to. Looked up in the importing module's own manifest (a DLL's resource 2), the calling
  * thread's active context, then the program's. Called with the loader lock held. */
-extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz)
+extern "C" char *tt_sxs_dll_path(tt_module *importer, const char *name)   /* free it; NULL: not redirected */
 {
     std::string lname = lower(name);
     if (lname.find('.') == std::string::npos) lname += ".dll";
@@ -2007,8 +2007,15 @@ extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out
         if (!found && c) found = set_find(ctx_sxs(c), lname, &path);
         if (!found && tt_main_module) found = set_find(process_sxs(), lname, &path);
     }
-    if (found) { snprintf(out, outsz, "%s", path.c_str()); TT_TRACE("sxs: %s -> %s\n", name, out); }
-    return found;
+    if (found) TT_TRACE("sxs: %s -> %s\n", name, path.c_str());
+    return found ? strdup(path.c_str()) : NULL;
+}
+extern "C" bool tt_sxs_find_dll(tt_module *importer, const char *name, char *out, size_t outsz)
+{
+    char *path = tt_sxs_dll_path(importer, name);
+    if (path) snprintf(out, outsz, "%s", path);
+    free(path);
+    return path != NULL;
 }
 extern "C" void tt_sxs_module_unloaded(const void *base)
 {
@@ -2479,6 +2486,8 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
 void tt_actctx_apply_exe_os_version(WORD pe_major, WORD pe_minor)
 {
     if (!tt_peb) return;
+    /* the program's context is complete before its first code, as on Windows; not on its stack, at the first GetModuleHandle */
+    with_sxs_sets(nullptr, true, [](const sxs_set *, const sxs_set *) { return true; });
     size_t len = 0;
     const char *xml = default_manifest(&len);
     if (!xml || !len) return;

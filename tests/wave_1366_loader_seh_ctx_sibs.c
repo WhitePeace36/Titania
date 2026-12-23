@@ -526,18 +526,29 @@ static void test_suspended_set_context(void)
 
 /* ================================================================== 4. W3-B #3 PAGE_GUARD on committed stack >= StackLimit */
 static volatile DWORD g_guard_exc = 0;
+static volatile LONG g_guard_count;
+static volatile DWORD g_guard_tid;
 static LONG CALLBACK stack_guard_veh(EXCEPTION_POINTERS *ep)
 {
     if (ep->ExceptionRecord->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION) {
         g_guard_exc = STATUS_GUARD_PAGE_VIOLATION;
+        g_guard_count++;
+        g_guard_tid = GetCurrentThreadId();
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+static DWORD WINAPI stack_guard_reader(void *p) { return *(volatile BYTE *)p; }
+static __attribute__((noinline)) void stack_used_before(void)
+{
+    volatile BYTE deep[128 * 1024];
+    for (int i = (int)sizeof deep - 1; i >= 0; i -= 1024) deep[i] = 0;
 }
 
 static __attribute__((noinline)) void test_stack_page_guard(void)
 {
     volatile BYTE buf[12288];
+    stack_used_before();
     buf[0] = 1; buf[4096] = 2; buf[8192] = 3;
     uintptr_t page = ((uintptr_t)buf + 4095u) & ~(uintptr_t)4095u;
     BYTE *teb = NULL;
@@ -557,11 +568,25 @@ static __attribute__((noinline)) void test_stack_page_guard(void)
     if (vp_ok) {
         volatile BYTE v = *(volatile BYTE *)page;
         (void)v;
-        uintptr_t lim_after = *(uintptr_t *)(teb + (sizeof(void *) == 8 ? 0x10 : 0x08));
-        CHECK(g_guard_exc == STATUS_GUARD_PAGE_VIOLATION,
-              "committed stack PAGE_GUARD swallowed! exc=%#lx", (unsigned long)g_guard_exc);
-        CHECK(lim_after == lim_before,
-              "committed stack PAGE_GUARD moved StackLimit from %p to %p", (void *)lim_before, (void *)lim_after);
+        volatile uintptr_t *limit = (volatile uintptr_t *)(teb + (sizeof(void *) == 8 ? 0x10 : 0x08));
+        uintptr_t lim_after = *limit;
+        /* Windows 11 26100 (sweep252, q1440.wave_1366.*, q1440.own.*): the thread's own access raises nothing, the page is
+         * stack again and StackLimit goes there; another thread's raises 80000001 and leaves StackLimit alone */
+        CHECK(g_guard_exc == 0, "own access to a PAGE_GUARD stack page raised %#lx", (unsigned long)g_guard_exc);
+        CHECK(lim_after > lim_before && lim_after <= page,
+              "own access to the PAGE_GUARD page %p moved StackLimit from %p to %p", (void *)page, (void *)lim_before, (void *)lim_after);
+        CHECK(buf[0] == 1 && buf[4096] == 2 && buf[8192] == 3 && *(volatile BYTE *)page == v && g_guard_count == 0,
+              "bytes %d %d %d, %ld exceptions", buf[0], buf[4096], buf[8192], g_guard_count);
+        *(volatile BYTE *)page = 77;
+        CHECK(VirtualProtect((void *)page, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp) && oldp == PAGE_READWRITE, "again: old %#lx", oldp);
+        uintptr_t lim_set = *limit;
+        DWORD tid = 0, got = 0;
+        HANDLE th = CreateThread(NULL, 0, stack_guard_reader, (void *)page, 0, &tid);
+        CHECK(th && WaitForSingleObject(th, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(th, &got) && got == 77, "another thread read %lu", got);
+        CHECK(g_guard_exc == STATUS_GUARD_PAGE_VIOLATION && g_guard_count == 1 && g_guard_tid == tid,
+              "another thread's access: %#lx, %ld times", (unsigned long)g_guard_exc, g_guard_count);
+        CHECK(*limit <= lim_set, "another thread's access moved StackLimit from %p to %p", (void *)lim_set, (void *)*limit);
+        CloseHandle(th);
     }
     RemoveVectoredExceptionHandler(vh);
 }

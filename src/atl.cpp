@@ -526,14 +526,11 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 tok = reg->expand_tokens(tok);
                 return true;
             }
-            /* only white space ends a word without quotes: a {, } or = in it is part of the name (Win11 26100, sweep219 script.*.brace.*) */
+            /* only white space ends a word without quotes: a {, } or = in it is part of the name, behind a {GUID} too (Win11 26100, sweep219
+             * script.*.brace.*, script4.*.guid.*) */
             const size_t from = pos;
             while (pos < src.size() && (unsigned char)src[pos] > ' ') pos++;
             tok = reg->expand_tokens(src.substr(from, pos - from));
-            /* ours, not recorded: a {GUID} also ends behind its }, so a class written as {GUID}{ is registered */
-            GUID g;
-            const size_t rest = tok.size() > 38 && tt_guid_parse_a(tok.c_str(), 38, &g, TT_GUID_BRACED_ONLY) ? tok.size() - 38 : 0;
-            if (rest && rest < pos - from && !src.compare(pos - rest, rest, tok, 38, rest)) { pos -= rest; tok.resize(38); }
             return !tok.empty();
         }
 
@@ -634,7 +631,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 if (name.empty()) sub = missing ? nullptr : key;
                 else if (key && !missing && w && atl_reg_open(key, w.get(), &sub) != ERROR_SUCCESS) {
                     sub = nullptr;
-                    if (do_register && atl_reg_create(key, w.get(), &sub) == ERROR_SUCCESS) made.push_back(path + name);
+                    if (do_register && atl_reg_create(key, w.get(), &sub) == ERROR_SUCCESS && remove) made.push_back(path + name);
                 }
                 HRESULT hr = do_register ? make(sub, name, path, t, depth) : unmake(key, sub, name, w.get(), path, t, remove, missing, depth);
                 if (sub && sub != key) atl_reg_close(sub);
@@ -664,7 +661,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
             const bool leaf = sub && !keys && !values;
             if (!read_token(t) || (t == "=" && !assign(nullptr, "", false, t))) return DISP_E_EXCEPTION_;
             if (leaf) return S_OK;
-            const bool has_block = t == "{";
+            const bool has_block = t[0] == '{';   /* the rest of this word is ignored; registering, {b is a key (Win11 26100, script4.*.letters_behind_the_opening_brace) */
             if (has_block) {
                 if (HRESULT hr = block(sub, path, depth + 1); hr < 0) return hr;
                 if (!read_token(t)) return DISP_E_EXCEPTION_;
@@ -684,7 +681,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                 HANDLE root = read_token(t) ? reg_root_from_name(t) : nullptr;
                 if (!root || !read_token(b) || b[0] != '{') return DISP_E_EXCEPTION_;   /* the rest of this word is ignored (Win11 26100) */
                 HRESULT hr = block(root, "", 0);
-                if (hr < 0) {   /* what was made goes again (Win11 26100); here only that, not what was there before or was put into it since */
+                if (hr < 0) {   /* what was made goes again, but not a NoRemove key (Win11 26100); here only that, not what was there before or was put into it since */
                     for (; !made.empty(); made.pop_back()) if (wide w{ tt_a2w(made.back().c_str(), -1, 65001), free }) atl_reg_del_key(root, w.get());
                     return hr;
                 }

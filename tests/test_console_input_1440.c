@@ -511,14 +511,25 @@ static void read_line(const char *mark)
     sprintf(t, "<%s>\n", b);
     say("%s", t);
 }
+static volatile LONG entered;
 static DWORD WINAPI blocked(void *a)
 {
     char b[16]; WCHAR w[16]; INPUT_RECORD r; DWORD n = 99;
     SetLastError(0);
     const int k = (int)(INT_PTR)a;
+    entered = 1;
     const BOOL ok = k == 0 ? ReadFile(in, b, 16, &n, NULL) : k == 1 ? ReadConsoleA(in, b, 16, &n, NULL) : k == 2 ? ReadConsoleW(in, w, 16, &n, NULL) :
                     k == 3 ? ReadConsoleInputW(in, &r, 1, &n) : ReadConsoleInputA(in, &r, 1, &n);
     return n ? 1000000 + n : ok ? 10000 + GetLastError() : GetLastError();
+}
+/* the thread is at its read when this returns (bug of the test: 25 ms from CreateThread on were not enough under load) */
+static HANDLE start_blocked(int k)
+{
+    entered = 0;
+    HANDLE t = CreateThread(NULL, 0, blocked, (void *)(INT_PTR)k, 0, NULL);
+    for (int i = 0; t && !entered && i < 3000; i++) Sleep(1);
+    CHECK(entered);
+    return t;
 }
 /* sweep158 cancel.{CancelIoEx,CancelSynchronousIo}.*: the read ends with last error 995 and nothing read; ReadConsoleA and
  * ReadConsoleW return TRUE, the others FALSE */
@@ -528,7 +539,7 @@ static void test_cancel(void)
         DWORD code = 1;
         const DWORD want = i % 5 == 1 || i % 5 == 2 ? 10995 : 995;
         CHECK(SetConsoleCP(i / 5 % 2 ? 65001 : 437) && SetConsoleMode(in, i / 10 % 2 ? 0 : LINE));
-        HANDLE t = CreateThread(NULL, 0, blocked, (void *)(INT_PTR)(i % 5), 0, NULL);
+        HANDLE t = start_blocked(i % 5);
         CHECK(WaitForSingleObject(t, 25) == WAIT_TIMEOUT);
         const BOOL ok = i / 20 ? CancelSynchronousIo(t) : CancelIoEx(in, NULL);
         if (!ok || WaitForSingleObject(t, 3000) || !GetExitCodeThread(t, &code) || code != want) { printf("FAIL cancel %d: %d, the read ended with %lu\n", i, ok, code); fails++; }
@@ -539,7 +550,7 @@ static void test_cancel(void)
     HANDLE console = in, pw = NULL;
     for (int i = 0; i < 2; i++) {
         if (i) CHECK(CreatePipe(&in, &pw, NULL, 0));
-        HANDLE t = CreateThread(NULL, 0, blocked, NULL, 0, NULL);
+        HANDLE t = start_blocked(0);
         CHECK(WaitForSingleObject(t, 50) == WAIT_TIMEOUT && TerminateThread(t, 1) && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
         CloseHandle(t);
         SetLastError(0);

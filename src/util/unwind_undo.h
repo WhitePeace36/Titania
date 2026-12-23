@@ -58,11 +58,13 @@ static inline __attribute__((always_inline)) uintptr_t tt_undo_chain(void) { uin
 static inline __attribute__((always_inline)) void tt_undo_chain_set(uintptr_t p) { __asm__ volatile("movl %0, %%fs:0" : : "r"(p) : "memory"); }
 #endif
 /* the lowest address of the stack that the TEB describes. A program that switches stacks by hand may set StackBase and StackLimit
- * only (bug: up to DeallocationStack, the other stack counted as part of this one); a thread's own StackLimit goes down with its use */
-static inline uintptr_t tt_stack_low(const uint8_t *teb)
+ * only (bug: up to DeallocationStack, the other stack counted as part of this one); a thread's own StackLimit goes down with its use,
+ * and x64: above the stack pointer when the program sets a guard page there (bug: the live frames below it had no handlers) */
+static inline __attribute__((always_inline)) uintptr_t tt_stack_low(const uint8_t *teb)
 {
     uintptr_t lo = *(const uintptr_t *)(teb + TEB_StackLimit), alloc = *(const uintptr_t *)(teb + TEB_DeallocationStack);
-    return alloc && alloc < lo && lo - alloc <= 0x10000 ? alloc : lo;
+    uintptr_t here = (uintptr_t)__builtin_dwarf_cfa();
+    return alloc && alloc < lo && (lo - alloc <= 0x10000 || (here < lo && here >= alloc)) ? alloc : lo;
 }
 /* a fiber switch: not stopped halfway, tt_undo_thread_ended may read the list of a thread that was ended there */
 static inline void tt_undo_swap(tt_undo_list &other) { tt_nosuspend_enter(); std::swap(tt_undos, other); tt_nosuspend_leave(); }

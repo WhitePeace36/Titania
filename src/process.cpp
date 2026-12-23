@@ -8,6 +8,7 @@
 #include "process_internal.h"
 #include "console_session.h"
 #include "frame_trace.h"
+#include "stack_room.h"
 #include "prefix_tools.h"
 #include "nt_io.h"
 #include "util/wow64_mirror.h"
@@ -1159,7 +1160,7 @@ static uint8_t *thread_block_alloc(void)
 /* NULL when out of memory */
 static tt_thread *thread_alloc(void)
 {
-    size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
+    size_t sz = (sizeof(tt_thread) + sizeof(tt_thread_end) + sizeof(tt_win_stack) + 63) & ~(size_t)63;   /* own cache lines: other threads write wake_seq */
     void *exp = tt_heap_alloc(TLS_EXPANSION_SLOTS * sizeof(void *), true);
     uint8_t *blk = exp ? thread_block_alloc() : NULL;
     if (!blk) { tt_heap_free(exp); return NULL; }
@@ -1235,14 +1236,11 @@ static void thread_free_memory(tt_thread *t)
         t->owned_stack = NULL;
         t->owned_stack_size = 0;
     }
-#ifdef __x86_64__
-    if (t->win_stack) {
-        extern NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size);
-        tt_virtual_free(t->win_stack, 0, 0x8000 /* MEM_RELEASE */, NULL, NULL);
-        t->win_stack = NULL;
-        t->win_stack_size = 0;
-        t->win_stack_commit = 0;
+    if (tt_win_stack_of(t)->base) {
+        tt_vm_stack_free(tt_win_stack_of(t)->base);
+        *tt_win_stack_of(t) = {};
     }
+#ifdef __x86_64__
     if (t->ntb_stack) {
         tt_vm_unhide_range(t->ntb_stack, t->ntb_stack_size);
         syscall(SYS_munmap, t->ntb_stack, t->ntb_stack_size);
@@ -1290,8 +1288,63 @@ int tt_process::create_fail_ms;   /* test hook (op 22): the next CreateThread's 
 static uintptr_t host_thread_top;
 /* the stack pointer a thread starts with on a stack that ends at sb: as at the entry of a function */
 static uintptr_t stack_entry_sp(uintptr_t sb) { return ((sb - 0x180u) & ~(uintptr_t)15) - sizeof(void *); }
-/* bind the calling host thread to t: GS, ids, stack bounds. prog_sb: where the program's part of the host thread's stack
- * begins, below the frames of the runtime that stay; 0: a thread that is not started here (tt_ensure_thread) */
+static void teb_ids_fill(tt_thread *t, DWORD cur_pid, DWORD cur_tid)
+{
+    *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)cur_pid;
+    *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)cur_tid;
+    memcpy(t->teb + (TT_64 ? 0x7D8 : 0x6B4) /* RealClientId: the same ids (Windows) */, t->teb + TEB_ClientId, 2 * sizeof(ULONG_PTR));
+    *(DWORD *)(t->teb + (TT_64 ? 0x7F0 : 0x6C0)) = cur_pid;   /* GdiClientPID */
+    *(DWORD *)(t->teb + (TT_64 ? 0x7F4 : 0x6C4)) = cur_tid;   /* GdiClientTID */
+#if !TT_64
+    uint8_t *teb64 = tt_teb64_of(t->teb);
+    *(uint64_t *)(teb64 + 0x40 /* TEB64.ClientId.UniqueProcess */) = (uint64_t)cur_pid;
+    *(uint64_t *)(teb64 + 0x48 /* TEB64.ClientId.UniqueThread */) = (uint64_t)cur_tid;
+    *(uint64_t *)(teb64 + TEB64_RealClientId) = (uint64_t)cur_pid;
+    *(uint64_t *)(teb64 + TEB64_RealClientId + 8u) = (uint64_t)cur_tid;
+    *(DWORD *)(teb64 + TEB64_GdiClientPID) = cur_pid;
+    *(DWORD *)(teb64 + TEB64_GdiClientTID) = cur_tid;
+#endif
+}
+/* the stack bounds of the calling host thread, in t and its TEB. prog_sb: where the program's part of the host thread's stack
+ * begins, below the frames of the runtime that stay; 0: a thread that is not started here (tt_ensure_thread), or the main
+ * thread, whose stack comes with the program's image (tt_main_stack_start) */
+static void thread_bind_stack(tt_thread *t, uintptr_t prog_sb)
+{
+    if (tt_win_stack_of(t)->base) {
+        void *lo = tt_win_stack_of(t)->base;
+        void *sb = (uint8_t *)lo + tt_win_stack_of(t)->size;
+        void *sl = (uint8_t *)sb - tt_win_stack_of(t)->commit;
+        *(void **)(t->teb + TEB_StackBase) = sb;
+        *(void **)(t->teb + TEB_StackLimit) = sl;
+        *(void **)(t->teb + TEB_DeallocationStack) = lo;
+        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
+        return;
+    }
+    pthread_attr_t a;
+    if (pthread_getattr_np(pthread_self(), &a) == 0) {
+        void *lo; size_t sz;
+        pthread_attr_getstack(&a, &lo, &sz);
+        pthread_attr_destroy(&a);
+        void *sl = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
+        void *sb = (uint8_t *)lo + sz;
+        const uintptr_t tp = (uintptr_t)pthread_self();
+        if (prog_sb > (uintptr_t)sl + 0x10000u && prog_sb < (uintptr_t)sb) sb = (void *)prog_sb;
+        else if (tp > (uintptr_t)lo && tp < (uintptr_t)sb) {   /* (the callers' frames stay in it, as a driver's do on Windows) */
+            sb = (void *)((tp - host_thread_top) & ~(uintptr_t)15);
+            if (sl >= sb) sl = lo;   /* (a small stack: no zone at its end) */
+        }
+        *(void **)(t->teb + TEB_StackBase) = sb;
+        *(void **)(t->teb + TEB_StackLimit) = sl;
+        *(void **)(t->teb + TEB_DeallocationStack) = lo;
+        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
+        __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
+        /* STATUS_STACK_OVERFLOW at the end (not of the main thread's host stack, where no program code runs) */
+        { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, main_thread ? sz : 0); }
+    }
+}
+/* bind the calling host thread to t: GS, ids, stack bounds (thread_bind_stack). All of it is there when the id is (bug: a
+ * creator that read the TEB of its suspended thread at once found StackBase 0) */
 static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 {
     set_gs(t->teb);
@@ -1324,65 +1377,19 @@ static void thread_bind(tt_thread *t, uintptr_t prog_sb)
 #ifndef __x86_64__
     { extern void *tt_syscall_wow64_transition(void); *(void **)(t->teb + 0xC0) = tt_syscall_wow64_transition(); }
 #endif
-    pid_t tid = (pid_t)syscall(SYS_gettid);
+    t->pthread = pthread_self();
+    const pid_t tid = (pid_t)syscall(SYS_gettid);
+    teb_ids_fill(t, (DWORD)getpid(), (DWORD)tid);
+    thread_bind_stack(t, prog_sb);
     dead_tid_clear((DWORD)tid);
     tt_proclist_thread_add((DWORD)tid);
-    __atomic_store_n(&t->tid, tid, __ATOMIC_RELEASE);   /* after GS: SuspendThread signals once it sees the tid */
+    __atomic_store_n(&t->tid, tid, __ATOMIC_RELEASE);   /* last: SuspendThread signals once it sees the tid, and its creator may read the TEB */
     if (__builtin_expect(bind_delay_ms, 0)) {   /* the test hook (TitaniaRegionTest op 20): widen the window after the tid store */
         int ms = __atomic_exchange_n(&bind_delay_ms, 0, __ATOMIC_ACQ_REL);
         struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000 };
         while (ms > 0 && nanosleep(&ts, &ts) < 0 && errno == EINTR) { }
     }
     tt_futex_wake((uint32_t *)&t->tid, INT32_MAX);   /* tt_thread_id() callers waiting for a new thread to start */
-    t->pthread = pthread_self();
-    DWORD cur_pid = (DWORD)getpid(), cur_tid = (DWORD)t->tid;
-    *(ULONG_PTR *)(t->teb + TEB_ClientId) = (ULONG_PTR)cur_pid;
-    *(ULONG_PTR *)(t->teb + TEB_ClientId + sizeof(ULONG_PTR)) = (ULONG_PTR)cur_tid;
-    memcpy(t->teb + (TT_64 ? 0x7D8 : 0x6B4) /* RealClientId: the same ids (Windows) */, t->teb + TEB_ClientId, 2 * sizeof(ULONG_PTR));
-    *(DWORD *)(t->teb + (TT_64 ? 0x7F0 : 0x6C0)) = cur_pid;   /* GdiClientPID */
-    *(DWORD *)(t->teb + (TT_64 ? 0x7F4 : 0x6C4)) = cur_tid;   /* GdiClientTID */
-#if !TT_64
-    uint8_t *teb64 = tt_teb64_of(t->teb);
-    *(uint64_t *)(teb64 + 0x40 /* TEB64.ClientId.UniqueProcess */) = (uint64_t)cur_pid;
-    *(uint64_t *)(teb64 + 0x48 /* TEB64.ClientId.UniqueThread */) = (uint64_t)cur_tid;
-    *(uint64_t *)(teb64 + TEB64_RealClientId) = (uint64_t)cur_pid;
-    *(uint64_t *)(teb64 + TEB64_RealClientId + 8u) = (uint64_t)cur_tid;
-    *(DWORD *)(teb64 + TEB64_GdiClientPID) = cur_pid;
-    *(DWORD *)(teb64 + TEB64_GdiClientTID) = cur_tid;
-#endif
-#ifdef __x86_64__
-    if (t->win_stack) {
-        void *lo = t->win_stack;
-        void *sb = (uint8_t *)lo + t->win_stack_size;
-        void *sl = (uint8_t *)sb - t->win_stack_commit;
-        *(void **)(t->teb + TEB_StackBase) = sb;
-        *(void **)(t->teb + TEB_StackLimit) = sl;
-        *(void **)(t->teb + TEB_DeallocationStack) = lo;
-        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
-        __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
-        return;
-    }
-#endif
-    pthread_attr_t a;
-    if (pthread_getattr_np(pthread_self(), &a) == 0) {
-        void *lo; size_t sz;
-        pthread_attr_getstack(&a, &lo, &sz);
-        pthread_attr_destroy(&a);
-        void *sl = (uint8_t *)lo + 0x10000;   /* stay above the guard area */
-        void *sb = (uint8_t *)lo + sz;
-        const uintptr_t tp = (uintptr_t)pthread_self();
-        if (prog_sb > (uintptr_t)sl + 0x10000u && prog_sb < (uintptr_t)sb) sb = (void *)prog_sb;
-        else if (tp > (uintptr_t)lo && tp < (uintptr_t)sb) {   /* (the callers' frames stay in it, as a driver's do on Windows) */
-            sb = (void *)((tp - host_thread_top) & ~(uintptr_t)15);
-            if (sl >= sb) sl = lo;   /* (a small stack: no zone at its end) */
-        }
-        *(void **)(t->teb + TEB_StackBase) = sb;
-        *(void **)(t->teb + TEB_StackLimit) = sl;
-        *(void **)(t->teb + TEB_DeallocationStack) = lo;
-        __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
-        __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
-        { extern void tt_stack_guard_arm(tt_thread *t, void *lo, size_t size); tt_stack_guard_arm(t, lo, sz); }   /* STATUS_STACK_OVERFLOW at the end */
-    }
 }
 
 /* the thread's ID. Windows assigns it at creation; here it is the Linux tid, known once the new
@@ -1404,15 +1411,12 @@ DWORD tt_thread_id(tt_thread *t)
     return (DWORD)id;
 }
 
-/* sb: the main thread's StackBase, else NULL (thread_bind) */
-tt_thread *tt_thread_setup(void *sb, void *sl)
+tt_thread *tt_thread_setup(void *, void *)
 {
-    (void)sl;
     tt_thread *t = thread_alloc();
     if (!t) { tt_log("out of memory for a thread's TEB\n"); abort(); }
     t->resume_futex = START_RUNNING;   /* foreign/main threads never run thread_trampoline */
-    if (sb) t->init_sp = stack_entry_sp((uintptr_t)sb);
-    thread_bind(t, (uintptr_t)sb);
+    thread_bind(t, 0);
     tt_thread_list_add(t);
     tt_tls_alloc_for_thread(t);
     tt_fls_thread_init(t);
@@ -1555,10 +1559,10 @@ extern "C" __attribute__((used, noinline)) uintptr_t tt_guest_thread_take_host_r
     guest_entry_host_rsp = 0;
     tt_thread *t = tt_thread_has_teb() ? tt_current() : nullptr;
     if (!sp) tt_ExitThread(code);
-    if (t && t->win_stack) {
+    if (t && tt_win_stack_of(t)->base) {
         uintptr_t cur_sp = (uintptr_t)__builtin_frame_address(0);
-        uintptr_t ws = (uintptr_t)t->win_stack;
-        if (cur_sp < ws || cur_sp >= ws + t->win_stack_size)
+        uintptr_t ws = (uintptr_t)tt_win_stack_of(t)->base;
+        if (cur_sp < ws || cur_sp >= ws + tt_win_stack_of(t)->size)
             tt_ExitThread(code);
     } else if (t && t->stack_limit && t->stack_base &&   /* (sp itself lies above the program's part) */
                (t->init_sp < (uintptr_t)t->stack_limit || t->init_sp >= (uintptr_t)t->stack_base)) {
@@ -1730,7 +1734,7 @@ static void thread_init_calls(void *p)
 #ifdef __x86_64__
     if (!(sf & TEB_STF_SKIP_LOADER_INIT)) {
         extern void *tt_instr_callback;
-        if (t->win_stack && !t->init_ctx && !tt_dbg_on &&
+        if (tt_win_stack_of(t)->base && !t->init_ctx && !tt_dbg_on &&
             !__atomic_load_n(&tt_instr_callback, __ATOMIC_RELAXED) &&
             !__atomic_load_n(&tt_ntdll_patched, __ATOMIC_ACQUIRE)) {
             thread_attach_and_apcs(t);
@@ -2007,7 +2011,6 @@ static inline void reset_win_fpu(void)
 }
 
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
-#ifdef __x86_64__
 static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)
 {
     extern SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
@@ -2026,8 +2029,8 @@ static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallbac
 }
 static void win_stack_restore_teb(tt_thread *t)
 {
-    uint8_t *lo = (uint8_t *)t->win_stack;
-    uint8_t *sb = lo + t->win_stack_size;
+    uint8_t *lo = (uint8_t *)tt_win_stack_of(t)->base;
+    uint8_t *sb = lo + tt_win_stack_of(t)->size;
     uint8_t *sl = *(uint8_t **)(t->teb + TEB_StackLimit);
     bool switched = *(void **)(t->teb + TEB_DeallocationStack) != lo || *(void **)(t->teb + TEB_StackBase) != sb;
     if (switched || sl < lo || sl > sb - 0x1000u) {
@@ -2036,53 +2039,74 @@ static void win_stack_restore_teb(tt_thread *t)
             *(void **)(t->teb + TEB_StackBase) = sb;
             __atomic_store_n(&t->stack_base, sb, __ATOMIC_RELEASE);
         }
-        sl = win_stack_query_limit(lo, sb, sb - t->win_stack_commit);
+        sl = win_stack_query_limit(lo, sb, sb - tt_win_stack_of(t)->commit);
         *(void **)(t->teb + TEB_StackLimit) = sl;
         __atomic_store_n(&t->stack_limit, sl, __ATOMIC_RELEASE);
     }
 }
 static void win_stack_free(tt_thread *t)
 {
-    if (t->win_stack) {
-        void *ws = t->win_stack;
-        size_t sz = t->win_stack_size;
-        t->win_stack = NULL;
-        t->win_stack_size = 0;
-        t->win_stack_commit = 0;
+    if (tt_win_stack_of(t)->base) {
+        void *ws = tt_win_stack_of(t)->base;
+        size_t sz = tt_win_stack_of(t)->size;
+        *tt_win_stack_of(t) = {};
         tt_pe_stack_gone(ws, (uint8_t *)ws + sz);
         __atomic_store_n(&t->stack_limit, (void *)NULL, __ATOMIC_RELEASE);
         __atomic_store_n(&t->stack_base, (void *)NULL, __ATOMIC_RELEASE);
-        tt_virtual_free(ws, 0, 0x8000 /* MEM_RELEASE */);
+        tt_vm_stack_free(ws);
     }
 }
-#endif
-/* A stack as Windows lays one out: rsv bytes reserved, com of them committed at its top, a guard page below those */
-static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits)
+/* A stack for the program (tt_vm_stack_alloc), with room below it for the host's code: as much as the main thread of a Linux
+ * program has. With 32-bit addresses the threads share that room with the program's memory: with their stack 2 MB. */
+static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits, bool initial = false)
 {
-    extern NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
-    extern NTSTATUS tt_nt_free_virtual_memory_internal(HANDLE, void **, SIZE_T *, ULONG);
-    void *wbase = NULL;
-    SIZE_T wrsz = rsv;
-    NTSTATUS wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &wbase, zero_bits, &wrsz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
-    if (!wst) {
-        uint8_t *top = (uint8_t *)wbase + rsv;
-        uint8_t *lim = top - com;
-        if (com < rsv) {
-            void *gp = lim - 0x1000u; SIZE_T gsz = 0x1000u;
-            wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &gp, 0, &gsz, 0x1000 /* MEM_COMMIT */, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
-        }
-        if (!wst) {
-            void *cp = lim; SIZE_T csz = com;
-            wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &cp, 0, &csz, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */);
-        }
-        if (wst) {
-            void *fb = wbase; SIZE_T fsz = 0;
-            tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000 /* MEM_RELEASE */);
-            wbase = NULL;
+    SIZE_T room = 8u << 20;
+    if (!initial && tt_max_app_address() <= 0xFFFFFFFFu) room = rsv < (2u << 20) - TT_STACK_ROOM_LEAST ? (2u << 20) - rsv : TT_STACK_ROOM_LEAST;
+    NTSTATUS st = tt_vm_stack_alloc(base, rsv, com, zero_bits, room);
+    return st && room > TT_STACK_ROOM_LEAST ? tt_vm_stack_alloc(base, rsv, com, zero_bits, TT_STACK_ROOM_LEAST) : st;
+}
+/* The sizes of a program thread's stack: those given (0: none), else those of the program's header, in the steps Windows
+ * makes. A commit size that fills the reserve makes a stack that is committed as a whole, without a guard page. least: what is
+ * committed when the thread's first function runs (all recorded: q1440.place.*). False: beyond all numbers */
+static bool win_stack_sizes(SIZE_T *rsv, SIZE_T *com, SIZE_T least)
+{
+    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {
+        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
+        const size_t size = tt_main_module->size, oh = (size_t)tt_pe_rd32(mb + 0x3C) + 24u;
+        if (oh > 24u && oh < size && size - oh >= 88u) {
+            const bool pe64 = tt_pe_rd16(mb + oh) == 0x20Bu;
+            if (pe64 || tt_pe_rd16(mb + oh) == 0x10Bu) {
+                if (!*rsv) *rsv = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 72) : tt_pe_rd32(mb + oh + 72);
+                if (!*com) *com = pe64 ? (SIZE_T)tt_pe_rd64(mb + oh + 80) : tt_pe_rd32(mb + oh + 76);
+            }
         }
     }
-    *base = wbase;
-    return wst || wbase ? wst : (NTSTATUS)0xC0000017u;
+    if (*rsv < 0x100000u) *rsv = 0x100000u;
+    if (*com < least) *com = least;
+    if (*com > SIZE_MAX - 0xFFFFFu || *rsv > SIZE_MAX - 0xFFFFu) return false;
+    *com = (*com + 0xFFFu) & ~(SIZE_T)0xFFFu;
+    *rsv = (*rsv + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
+    if (*com > *rsv) *rsv = (*com + 0xFFFFFu) & ~(SIZE_T)0xFFFFFu;
+    return true;
+}
+/* Where a thread's initialisation runs (TLS callbacks, DllMain): below the lower of its first stack pointer and the one that
+ * another thread or the parent has given it before it ran (ctx, or NULL), as Windows' LdrInitializeThunk runs below the
+ * initial context's. What was written above that is kept, and init_sp lies above tt_instr_kiuser_call's frame on every
+ * thread. (Bug: the main thread's ran below its first one: arguments that a parent had pushed were gone.) */
+static uintptr_t init_calls_sp(tt_thread *t, const CONTEXT *ctx)
+{
+    uintptr_t sp = t->init_sp, low = tt_win_stack_of(t)->base ? (uintptr_t)tt_win_stack_of(t)->base : (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
+    if (ctx && (uintptr_t)ctx->TT_CTX_SP < sp && (uintptr_t)ctx->TT_CTX_SP > low + 0x4000u) sp = (uintptr_t)ctx->TT_CTX_SP;
+    return (sp - (tt_win_stack_of(t)->base ? 0x80u : 1024u)) & ~(uintptr_t)15;
+}
+/* What the loader used of the stack before the program's first function is not the program's use */
+static void win_stack_trim(tt_thread *t)
+{
+    uint8_t *lo = (uint8_t *)tt_win_stack_of(t)->base, *lim = lo + tt_win_stack_of(t)->size - tt_win_stack_of(t)->commit;
+    if (*(uint8_t **)(t->teb + TEB_DeallocationStack) != lo || *(uint8_t **)(t->teb + TEB_StackLimit) >= lim) return;
+    tt_vm_stack_trim(lo, lim);
+    *(void **)(t->teb + TEB_StackLimit) = lim;
+    __atomic_store_n(&t->stack_limit, (void *)lim, __ATOMIC_RELEASE);
 }
 /* the thread runs on this stack from now on, without a handler registered */
 static void teb_set_stack(tt_thread *t, void *lo, void *limit, void *base)
@@ -2117,11 +2141,9 @@ static uint8_t *end_stack_enter(tt_thread *t)
  * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process).
  * sp: init_sp, or below the frames that ExitThread left, as on Windows: a TLS or FLS value may point to one of their
  * variables (bug: the calls ran from init_sp and wrote over them). Or the top of end_stack_enter's (own: false) */
-static void win_stack_call(tt_thread *t, void (*fn)(void *), uintptr_t sp, [[maybe_unused]] bool own = true)
+static void win_stack_call(tt_thread *t, void (*fn)(void *), uintptr_t sp, bool own = true)
 {
-#ifdef __x86_64__
-    if (own && t->win_stack) win_stack_restore_teb(t);
-#endif
+    if (own && tt_win_stack_of(t)->base) win_stack_restore_teb(t);
     tt_call_at_sp(fn, t, (sp - 0x80u) & ~(uintptr_t)15u);
 }
 
@@ -2134,9 +2156,7 @@ static void *thread_trampoline(void *p)
     /* what its initial context shows as the stack pointer: below everything this function uses, on a stack of its own or
      * on this one */
     uintptr_t prog_sb = ((uintptr_t)__builtin_frame_address(0) - 0x2000u) & ~(uintptr_t)0xFFFFu;
-#ifdef __x86_64__
-    if (t->win_stack) prog_sb = (uintptr_t)t->win_stack + t->win_stack_size;
-#endif
+    if (tt_win_stack_of(t)->base) prog_sb = (uintptr_t)tt_win_stack_of(t)->base + tt_win_stack_of(t)->size;
     t->init_sp = stack_entry_sp(prog_sb);
 #ifndef __x86_64__
     /* before the thread has an id: from then on another thread may set its context and write to this stack (bug: a return
@@ -2153,10 +2173,8 @@ static void *thread_trampoline(void *p)
 #endif
     /* the TEB describes the thread's own stack again */
     auto own_teb = [&] {
-#ifdef __x86_64__
-        if (t->win_stack) { win_stack_restore_teb(t); return; }
-#endif
-        teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
+        if (tt_win_stack_of(t)->base) win_stack_restore_teb(t);
+        else teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
 #ifndef __x86_64__
         *(void **)(t->teb + TEB_ExceptionList) = orig_chain;
 #endif
@@ -2178,29 +2196,7 @@ static void *thread_trampoline(void *p)
         t->exit_jmp = &ef;
         int jret = sigsetjmp(ef.jb, 0);
         if (!jret) {
-            /* Always run thread initialisation below the lower of init_sp and any SetThreadContext SP inside
-             * this thread's stack (as Windows' LdrInitializeThunk runs below the initial context's Rsp):
-             * preserves anything placed above the starting SP on suspended threads and keeps init_sp strictly
-             * above tt_instr_kiuser_call's frame on every thread. */
-            uintptr_t attach_sp = t->init_sp;
-            if (const CONTEXT *ic = t->init_ctx) {
-                uintptr_t ctx_sp = (uintptr_t)ic->TT_CTX_SP;
-#ifdef __x86_64__
-                uintptr_t stk_lo = t->win_stack ? (uintptr_t)t->win_stack
-                                                : (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
-#else
-                uintptr_t stk_lo = (uintptr_t)__atomic_load_n(&t->stack_limit, __ATOMIC_ACQUIRE);
-#endif
-                if (ctx_sp < attach_sp && ctx_sp > stk_lo + 0x4000u)
-                    attach_sp = ctx_sp;
-            }
-            tt_call_at_sp(thread_init_calls, t, (attach_sp -
-#ifdef __x86_64__
-                (t->win_stack ? 0x80u : 1024u)
-#else
-                1024u
-#endif
-            ) & ~(uintptr_t)15);
+            tt_call_at_sp(thread_init_calls, t, init_calls_sp(t, t->init_ctx));
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (st != START_KILLED) {
@@ -2248,7 +2244,7 @@ static void *thread_trampoline(void *p)
                     struct win_entry_arg { DWORD (WINAPI *start)(void *); void *arg; unsigned kind; DWORD code; } ea = {
                         start, arg, t->crt_kind ? (unsigned)TT_ENTRY_BEGINTHREAD : (unsigned)TT_ENTRY_THREAD, 0
                     };
-                    if (t->win_stack) win_stack_restore_teb(t);
+                    if (tt_win_stack_of(t)->base) win_stack_restore_teb(t);
                     start_ymm(t);
                     tt_call_at_sp([](void *p) {
                         auto *a = (win_entry_arg *)p;
@@ -2275,11 +2271,9 @@ static void *thread_trampoline(void *p)
              * fiber; cleanup already ran on the scratch stack and DeleteFiber/borrower exit has released S1. */
             free(ef.off_stack_buf);
             ef.off_stack_buf = nullptr;
-#ifdef __x86_64__
-            if (t->win_stack) {
+            if (tt_win_stack_of(t)->base) {
                 win_stack_free(t);
             } else
-#endif
             {
                 if (orig_stack_base) {
                     __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
@@ -2303,12 +2297,10 @@ static void *thread_trampoline(void *p)
             /* 32 KiB: more than the runtime's own code needs there. Above the end of the stack: orig_stack_limit, or the page
              * and the room that stack_grow_locked (kernel32_vm.cpp) keeps for an overflow (bug: it came in a callback) */
             uintptr_t low = (uintptr_t)orig_stack_limit + 0x8000u;
-#ifdef __x86_64__
-            if (t->win_stack) {
+            if (tt_win_stack_of(t)->base) {
                 const uint32_t want = *(uint32_t *)(t->teb + TEB_GuaranteedStackBytes);
-                low = (uintptr_t)t->win_stack + 0x1000u + (want > 0x7000u ? want : 0x7000u) + 0x8000u;
+                low = (uintptr_t)tt_win_stack_of(t)->base + 0x1000u + (want > 0x7000u ? want : 0x7000u) + 0x8000u;
             }
-#endif
             if (tt_exit_sp < low || tt_exit_sp >= (uintptr_t)orig_stack_base) end_sp = 0;
             else if (tt_exit_sp < end_sp) end_sp = tt_exit_sp;
             own_teb();   /* (i386: ExitThread left the frames of the handler chain) */
@@ -2334,11 +2326,9 @@ static void *thread_trampoline(void *p)
         thread_list_remove(t);
         sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
         pthread_sigmask(SIG_BLOCK, &m, NULL);
-#ifdef __x86_64__
-        if (t->win_stack) {
+        if (tt_win_stack_of(t)->base) {
             win_stack_free(t);
         } else
-#endif
         {
             if (orig_stack_base) {
                 __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
@@ -2376,7 +2366,7 @@ static void *thread_trampoline(void *p)
             own_teb();
             if (!left) {
                 tt_pe_stack_gone(end_stack, end_stack + END_STACK_SIZE);
-                tt_virtual_free(end_stack, 0, 0x8000 /* MEM_RELEASE */);
+                tt_vm_stack_free(end_stack);
             }
         }
     }
@@ -2397,11 +2387,9 @@ static void *thread_trampoline(void *p)
      * no-suspend regions). (After the list removal: ExitProcess suspends the listed threads while it holds the list lock.) */
     sigset_t m; sigemptyset(&m); sigaddset(&m, SIG_SUSPEND);
     pthread_sigmask(SIG_BLOCK, &m, NULL);
-#ifdef __x86_64__
-    if (t->win_stack) {
+    if (tt_win_stack_of(t)->base) {
         win_stack_free(t);
     } else
-#endif
     {
         if (orig_stack_base) {
             __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
@@ -2661,88 +2649,32 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     });
     if (t->counted) __atomic_add_fetch(&live_threads, 1, __ATOMIC_ACQ_REL);
     pthread_attr_t a; pthread_attr_init(&a);
-    /* The reservation: the size given with STACK_SIZE_PARAM_IS_A_RESERVATION, else (size 0, or a commit size) the
-     * program image's SizeOfStackReserve, as on Windows. Host code (Vulkan drivers, shader compilers) runs on
-     * these stacks too, so there is a floor: 8 MiB, on 32-bit 2 MiB (2 GiB of address space: 8 MiB a thread ended
-     * CreateThread after some 200 threads, terminated ones included).
-     * Bug: the image's reservation was never read; the 8 MiB floor hid that, the 2 MiB one did not (a 32-bit
-     * program linked with an 8 MiB stack overflowed it at 2 MiB). */
-    size_t image = 0, image_commit = 0;
-    if (tt_main_module && tt_main_module->base && tt_main_module->size >= 0x40) {
-        const uint8_t *mb = (const uint8_t *)tt_main_module->base;
-        uint32_t pe = tt_pe_rd32(mb + 0x3C);
-        size_t oh_off = 0;
-        if (pe && !__builtin_add_overflow((size_t)pe, (size_t)24u, &oh_off) && oh_off < tt_main_module->size) {
-            const uint8_t *oh = mb + oh_off;
-            size_t rem = tt_main_module->size - oh_off;
-            if (rem >= 88u && tt_pe_rd16(oh) == 0x20Bu) {
-                image = (size_t)tt_pe_rd64(oh + 72);
-                image_commit = (size_t)tt_pe_rd64(oh + 80);
-            } else if (rem >= 80u && tt_pe_rd16(oh) == 0x10Bu) {
-                image = tt_pe_rd32(oh + 72);
-                image_commit = tt_pe_rd32(oh + 76);
-            }
-        }
-    }
-    size_t floor = TT_64 ? (8u << 20) : (2u << 20);
-    size_t want = (flags & 0x10000 /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? stack : (stack > image ? stack : image);
-    size_t ss = want > floor ? want : floor;
     int fail_ms = __builtin_expect(create_fail_ms, 0) ? __atomic_exchange_n(&create_fail_ms, 0, __ATOMIC_ACQ_REL) : 0;
     pthread_t cth;
     int r = 0;
     NTSTATUS stack_ntst = 0;
-#ifdef __x86_64__
-    /* Allocate a real Windows-layout VM stack (MEM_RESERVE + PAGE_GUARD + MEM_COMMIT in regions[]) for x64
-     * guest threads; glibc keeps a modest host pthread stack for thread_trampoline/teardown/TLS. */
-    if (!is_host_titania_code((const void *)start) && tt_ntdll_rtl_user_thread_start()) {
-        SIZE_T def_res = image ? image : 0x100000u;
-        SIZE_T def_com = image_commit ? image_commit : 0x1000u;
-        SIZE_T rsv = reserve_req ? reserve_req : def_res;
-        SIZE_T com = commit_req ? commit_req : (def_com < 0x2000u ? 0x2000u : def_com);
-        if (com > SIZE_MAX - 0xFFFu || rsv > SIZE_MAX - 0xFFFFu) {
+    size_t ss;   /* the host thread's own stack */
+    /* The program's code runs on a stack in the program's memory, as on Windows (once ntdll's start code is there); on the host
+     * thread's stack only thread_trampoline does. Threads of the runtime's own stay on that one. */
+    if (!is_host_titania_code((const void *)start) && (!TT_64 || tt_ntdll_rtl_user_thread_start())) {
+        void *wbase;
+        SIZE_T rsv = reserve_req, com = commit_req;
+        if (!win_stack_sizes(&rsv, &com, TT_64 ? 0x2000u : 0x1000u)) {
             stack_ntst = (NTSTATUS)0xC000000Du;
             r = EINVAL;
-        } else {
-            com = (com + 0xFFFu) & ~(SIZE_T)0xFFFu;
-            if (com < 0x1000u) com = 0x1000u;
-            rsv = (rsv + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
-            if (rsv < 0x100000u) rsv = 0x100000u;
-            /* Always leave >= 2 pages below lim (bottom MEM_RESERVE page + PAGE_GUARD). */
-            if (com > rsv - 0x2000u) {
-                if (!reserve_req || (commit_req && com > rsv)) {
-                    if (com > SIZE_MAX - 0x11FFFu) { stack_ntst = (NTSTATUS)0xC000000Du; r = EINVAL; }
-                    else rsv = (com + 0x2000u + 0xFFFFu) & ~(SIZE_T)0xFFFFu;
-                } else {
-                    com = rsv - 0x2000u;
-                }
-            }
-        }
-        if (!r && rsv > tt_max_app_address()) {
-            /* A stack reservation larger than user VA space (e.g. 1ULL << 47) fails with STATUS_NO_MEMORY /
-             * ERROR_NOT_ENOUGH_MEMORY on Win11 rather than NtAllocateVirtualMemory's STATUS_INVALID_PARAMETER. */
-            stack_ntst = (NTSTATUS)0xC0000017u;
+        } else if ((stack_ntst = win_stack_alloc(&wbase, rsv, com, zero_bits))) {
             r = ENOMEM;
+        } else {
+            *tt_win_stack_of(t) = { (uint8_t *)wbase, rsv, com };
         }
-        if (!r) {
-            void *wbase;
-            if (NTSTATUS wst = win_stack_alloc(&wbase, rsv, com, zero_bits)) {
-                stack_ntst = wst;
-                r = ENOMEM;
-            } else {
-                t->win_stack = wbase;
-                t->win_stack_size = rsv;
-                t->win_stack_commit = com;
-                ss = 256u << 10;   /* host pthread stack for thread_trampoline/teardown only */
-            }
-        }
+        ss = 256u << 10;
+    } else {
+        ss = TT_64 ? 8u << 20 : 2u << 20;
+        if (stack > ss) ss = stack;
     }
-#else
-    (void)zero_bits;
-    (void)image_commit;
-#endif
 #ifndef __x86_64__
-    if (tt_max_app_address() < 0xFFFEFFFFu) {
-        /* 32-bit non-LAA: allocate the guest thread's stack explicitly below user_limit and pass it to
+    if (!r && tt_max_app_address() < 0xFFFEFFFFu) {
+        /* 32-bit non-LAA: allocate the host thread's stack explicitly below user_limit and pass it to
          * pthread_attr_setstack(). This bypasses glibc's internal stack_cache (which may hold freed host
          * thread stacks above 0x7FFEFFFF from preloaded GPU/audio libraries) and guarantees ESP <= user_limit. */
         if (ss > (~(size_t)0 - 0x1FFF)) {
@@ -2963,13 +2895,26 @@ void tt_wait_main_thread_registered(DWORD tid)
         tt_futex_wait(&main_registered, 0, &ts);
     }
 }
+/* The main thread's stack, as soon as the program's image is mapped (loader.cpp, tt_load_exe): its header has the sizes, and
+ * a fixed base may need the address. All of the program's code runs there: its DllMain and TLS callbacks, the entry point,
+ * and what ends the process. */
+void tt_main_stack_start(void)
+{
+    tt_thread *t = main_thread;
+    void *lo;
+    SIZE_T rsv = 0, com = 0;
+    if (!win_stack_sizes(&rsv, &com, 0x3000u) || win_stack_alloc(&lo, rsv, com, 0, true)) {   /* no room for that much: the usual size */
+        rsv = 0x100000u; com = 0x3000u;
+        if (win_stack_alloc(&lo, rsv, com, 0, true)) { tt_log("no memory for the main thread of %s\n", exe_path); _exit(2); }
+    }
+    *tt_win_stack_of(t) = { (uint8_t *)lo, rsv, com };
+    teb_set_stack(t, lo, (uint8_t *)lo + rsv - com, (uint8_t *)lo + rsv);
+    t->init_sp = stack_entry_sp((uintptr_t)lo + rsv);
+}
 static void *win_main_thread(void *p)
 {
     (void)p;
-    /* The program's stack begins 32 KiB below this frame: what this function still calls does not reach it. All of the
-     * program's code runs there: its DllMain and TLS callbacks, the entry point, and what ends the process. */
-    const uintptr_t prog_sb = ((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)0xFFFFu;
-    tt_thread *t = tt_thread_setup((void *)prog_sb, NULL);
+    tt_thread *t = tt_thread_setup(NULL, NULL);
     if (t->teb) {
         __atomic_fetch_or((uint16_t *)(t->teb + TEB_SameTebFlags), (uint16_t)TEB_STF_INITIAL_THREAD, __ATOMIC_RELEASE);
 #if !TT_64
@@ -3074,7 +3019,7 @@ static void *win_main_thread(void *p)
     const uintptr_t init_sp = t->init_sp;
     bool ctx_set = false;
 #ifndef __x86_64__
-    first_frames_build(t, prog_sb);   /* (before the parent sees the stack pointer: it may write there) */
+    first_frames_build(t, (uintptr_t)t->stack_base);   /* (before the parent sees the stack pointer: it may write there) */
 #endif
     if (tt_spawn_info) {
         /* test hook (TITANIA_TEST_HOOKS=1): TT_TEST_START_DELAY_MS in the environment holds the start this long before the
@@ -3124,7 +3069,8 @@ static void *win_main_thread(void *p)
             if (!clr_rva) { tt_log("%s has no entry point\n", exe_path); tt_exit_process(0xC000007B /* STATUS_INVALID_IMAGE_FORMAT */); }
             tt_exit_process((UINT)clr_exe_main(b, m->size, clr_rva));
         }
-    }, m, (init_sp - 1024) & ~(uintptr_t)15);
+    }, m, init_calls_sp(t, ctx_set ? &start_ctx : nullptr));
+    if (!ctx_set) win_stack_trim(t);
     void *main_ep = tt_module_entry(m);
     TT_TRACE("calling entry point %p\n", main_ep);
     reset_win_fpu();
@@ -3163,7 +3109,7 @@ static void *win_main_thread(void *p)
 #ifdef __x86_64__
     struct main_entry { DWORD (WINAPI *fn)(void *); void *arg; DWORD code; } me = { (DWORD (WINAPI *)(void *))entry, entry_arg, 0 };
     if (void *ew = tt_ntdll_rtl_user_thread_start()) {
-        clear_first_frames(init_sp, prog_sb);
+        clear_first_frames(init_sp, (uintptr_t)t->stack_base);
         me.code = tt_call_guest_thread_x64(ew, (void *)entry, entry_arg, nullptr, init_sp, &guest_entry_host_rsp);
     } else {
         tt_call_at_sp([](void *p) { auto *e = (main_entry *)p; e->code = tt_call_entry(e->fn, e->arg, TT_ENTRY_THREAD); }, &me, (init_sp - 0x80u) & ~(uintptr_t)15u);
@@ -3171,25 +3117,11 @@ static void *win_main_thread(void *p)
     /* returning from the entry point: ExitProcess, as the CRT's exit() does */
     tt_call_at_sp([](void *p) { tt_process_shutdown(((main_entry *)p)->code); }, &me, (init_sp - 0x80u) & ~(uintptr_t)15u);
 #else
-    first_frames_enter(prog_sb, (const void *)entry, TT_ENTRY_THREAD, entry_arg, 2);
+    first_frames_enter((uintptr_t)tt_win_stack_of(t)->base + tt_win_stack_of(t)->size, (const void *)entry, TT_ENTRY_THREAD, entry_arg, 2);
 #endif
     __builtin_unreachable();
 }
 
-/* SizeOfStackReserve of the program's header (bug: a program linked with more than 16 MB overflowed its main thread's
- * stack there); 0: none to be found */
-static size_t exe_stack_reserve(const char *exe)
-{
-    uint8_t h[4096];
-    tt_pe_view pv{};
-    int fd = tt_open_regular_ro(exe);
-    if (fd < 0) return 0;
-    ssize_t n = tt_pread_some(fd, h, sizeof h, 0);
-    close(fd);
-    if (n <= 0 || !tt_pe_parse(h, (size_t)n, &pv, false)) return 0;
-    const uint64_t r = pv.is_pe64 ? tt_pe_rd64(h + pv.opt_off + 72) : tt_pe_rd32(h + pv.opt_off + 72);
-    return r < SIZE_MAX / 2 ? (size_t)r : 0;
-}
 static uint32_t main_go;
 static void *win_main_thread_early(void *p)
 {
@@ -3726,7 +3658,7 @@ int main(int argc, char **argv)
         tt_no_z_ensure_safe_cwd();
     }
     { extern void tt_anticheat_name_prepare(void); tt_anticheat_name_prepare(); }   /* before the main thread reads it */
-    size_t main_ss = 16u << 20;   /* (host code runs on it too: graphics drivers, shader compilers) */
+    const size_t main_ss = TT_64 ? 8u << 20 : 4u << 20;   /* (the loader's; the program has a stack of its own: tt_main_stack_start) */
     void *main_stk = NULL;
     pthread_t th;
     auto start_main = [&] {
@@ -3749,15 +3681,7 @@ int main(int argc, char **argv)
         pthread_attr_destroy(&a);
         return ok;
     };
-    /* the program's reserve, and what lies above its part: the runtime's frames, the static TLS */
-    const size_t want_ss = (exe_stack_reserve(exe_path) + (256u << 10) + 0xFFFFu) & ~(size_t)0xFFFFu;
-    if (want_ss > main_ss) main_ss = want_ss;
-    if (!start_main()) {   /* no room for that much: with the usual size */
-        if (main_stk) munmap(main_stk, main_ss + 0x1000u);
-        main_stk = NULL;
-        main_ss = 16u << 20;
-        if (!start_main()) { fprintf(stderr, "titania: no memory for the main thread of %s\n", exe_path); return 2; }
-    }
+    if (!start_main()) { fprintf(stderr, "titania: no memory for the main thread of %s\n", exe_path); return 2; }
     pid_t early;
     while (!(early = __atomic_load_n(&main_early_tid, __ATOMIC_ACQUIRE))) tt_futex_wait((uint32_t *)&main_early_tid, 0, NULL);
     /* Hold prefix-live.lock LOCK_SH for CreateProcess children BEFORE tt_spawn_publish_tid_early() wakes

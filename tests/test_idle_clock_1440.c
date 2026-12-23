@@ -407,7 +407,7 @@ static void test_unknown(void)
 {
     LONGLONG (WINAPI *hook)(int, DWORD) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "TitaniaRegionTest");
     struct late t = { 0 };
-    for (int i = 0; i < ROUNDS; i++) { CHECK(hook && !hook(55, 40 + i), "run with TITANIA_TEST_HOOKS=1"); note(&t); }
+    for (int i = 0; i < ROUNDS; i++) { CHECK(hook && !hook(56, 40 + i), "run with TITANIA_TEST_HOOKS=1"); note(&t); }
     printf("first read after a wait that the clock does not know: at most %.2f ms behind\n", t.worst);
     CHECK(t.n <= 1, "after %d of 6 waits that the clock does not know the page was more than 5 ms behind (worst %.1f)", t.n, t.worst);
     test_waits(2);

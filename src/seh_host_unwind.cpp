@@ -17,16 +17,21 @@ extern "C" bool tt_seh_program_code(DWORD64 ip);   /* seh.cpp */
 extern "C" uintptr_t tt_real_return(uintptr_t ret, uintptr_t slot);   /* kernel32_vm.cpp */
 extern "C" const char tt_eh_call_ret[], tt_cxx_call_funclet_ret[];   /* seh.cpp, cxx_eh64.cpp */
 #include "host_walk.h"
+__thread unsigned tt_host_slow_walks;   /* tests/hostfault.c */
 /* libgcc's unwind-dw2-fde.h has no installed header: its declarations (stable ABI, GCC_3.0) */
 struct dwarf_eh_bases { void *tbase, *dbase, *func; };
 extern "C" const void *_Unwind_Find_FDE(void *pc, struct dwarf_eh_bases *bases);
 
 namespace {
 
-enum { XMM_FIRST = 23, XMM_N = 10 };   /* DWARF numbers of xmm6..xmm15 */
-enum : uint8_t { AT_NONE, AT_RSP, AT_RBP, AT_CFA };
-struct xmm_rule { uint8_t at; int64_t off; };
-struct xmm_rules { xmm_rule r[XMM_N]; };
+enum { XMM_FIRST = 23, XMM_N = 10 };   /* DWARF numbers of xmm6..xmm15; rbx, rsi, rdi, rbp: 3..6, r12..r15: 12..15, the return address: 16 */
+enum : uint8_t { AT_NONE, AT_RSP, AT_RBP, AT_CFA, AT_RBP_DEREF, AT_ODD };   /* AT_ODD: only libgcc knows (quick_walk) */
+struct rule { uint8_t at; int32_t off; };
+struct rules { rule cfa, r[XMM_FIRST + XMM_N - 3]; };
+static inline rule *rule_of(rules *t, uint64_t reg)
+{
+    return (reg >= 3 && reg <= 6) || (reg >= 12 && reg <= 16) || (reg >= XMM_FIRST && reg < XMM_FIRST + XMM_N) ? &t->r[reg - 3] : nullptr;
+}
 
 struct reader {
     const uint8_t *p, *end; bool bad;
@@ -50,18 +55,20 @@ struct reader {
     }
 };
 
-/* the call frame instructions in [r.p, r.end) up to target; false: something this reader does not know */
-bool run_cfa(reader r, uint64_t loc, uint64_t target, uint64_t code_align, int64_t data_align, xmm_rules *cur, const xmm_rules *initial)
+/* the call frame instructions in [r.p, r.end) up to target; false: something about xmm6-xmm15 that this reader does not know */
+bool run_cfa(reader r, uint64_t loc, uint64_t target, uint64_t code_align, int64_t data_align, rules *cur, const rules *initial)
 {
-    xmm_rules saved[4]; int depth = 0;
-    auto xmm = [&](uint64_t reg) -> xmm_rule * { return reg >= XMM_FIRST && reg < XMM_FIRST + XMM_N ? &cur->r[reg - XMM_FIRST] : nullptr; };
-    auto restore = [&](uint64_t reg) { if (xmm_rule *x = xmm(reg)) *x = initial ? initial->r[reg - XMM_FIRST] : xmm_rule{ AT_NONE, 0 }; };
+    rules saved[4]; int depth = 0;
+    auto set = [&](uint64_t reg, uint8_t at, int64_t off) { if (rule *x = rule_of(cur, reg)) *x = { at, (int32_t)off }; };
+    auto restore = [&](uint64_t reg) { if (rule *x = rule_of(cur, reg)) *x = initial ? initial->r[reg - 3] : rule{ AT_NONE, 0 }; };
+    auto odd = [&](uint64_t reg) { set(reg, AT_ODD, 0); return !(reg >= XMM_FIRST && reg < XMM_FIRST + XMM_N); };
+    auto base = [](uint64_t reg) -> uint8_t { return reg == 7 ? AT_RSP : reg == 6 ? AT_RBP : AT_ODD; };
     while (r.p < r.end && !r.bad) {
         uint8_t op = r.u8();
         uint64_t reg, n;
         switch (op >> 6) {
         case 1: loc += (op & 0x3f) * code_align; if (loc > target) return true; continue;
-        case 2: reg = op & 0x3f; n = r.uleb(); if (xmm_rule *x = xmm(reg)) *x = { AT_CFA, (int64_t)n * data_align }; continue;
+        case 2: set(op & 0x3f, AT_CFA, (int64_t)r.uleb() * data_align); continue;
         case 3: restore(op & 0x3f); continue;
         }
         switch (op) {
@@ -69,33 +76,42 @@ bool run_cfa(reader r, uint64_t loc, uint64_t target, uint64_t code_align, int64
         case 0x02: loc += r.fixed(1) * code_align; if (loc > target) return true; break;   /* advance_loc1/2/4 */
         case 0x03: loc += r.fixed(2) * code_align; if (loc > target) return true; break;
         case 0x04: loc += r.fixed(4) * code_align; if (loc > target) return true; break;
-        case 0x05: reg = r.uleb(); n = r.uleb(); if (xmm_rule *x = xmm(reg)) *x = { AT_CFA, (int64_t)n * data_align }; break;   /* offset_extended */
-        case 0x11: { reg = r.uleb(); int64_t o = r.sleb(); if (xmm_rule *x = xmm(reg)) *x = { AT_CFA, o * data_align }; break; }   /* offset_extended_sf */
+        case 0x05: reg = r.uleb(); set(reg, AT_CFA, (int64_t)r.uleb() * data_align); break;   /* offset_extended */
+        case 0x11: reg = r.uleb(); set(reg, AT_CFA, r.sleb() * data_align); break;     /* offset_extended_sf */
         case 0x06: restore(r.uleb()); break;                                           /* restore_extended */
-        case 0x08: reg = r.uleb(); if (xmm_rule *x = xmm(reg)) *x = { AT_NONE, 0 }; break;   /* same_value */
-        case 0x07: reg = r.uleb(); if (xmm(reg)) return false; break;                  /* undefined */
-        case 0x09: reg = r.uleb(); r.uleb(); if (xmm(reg)) return false; break;        /* register */
+        case 0x08: set(r.uleb(), AT_NONE, 0); break;                                   /* same_value */
+        case 0x07: if (!odd(r.uleb())) return false; break;                            /* undefined */
+        case 0x09: reg = r.uleb(); r.uleb(); if (!odd(reg)) return false; break;       /* register */
         case 0x0a: if (depth >= 4) return false; saved[depth++] = *cur; break;         /* remember_state */
         case 0x0b: if (!depth) return false; *cur = saved[--depth]; break;             /* restore_state */
-        case 0x0c: r.uleb(); r.uleb(); break;                                          /* def_cfa */
-        case 0x0d: case 0x0e: case 0x2e: r.uleb(); break;                              /* def_cfa_register, def_cfa_offset, GNU_args_size */
-        case 0x12: r.uleb(); r.sleb(); break;                                          /* def_cfa_sf */
-        case 0x13: r.sleb(); break;                                                    /* def_cfa_offset_sf */
-        case 0x0f: r.skip(r.uleb()); break;                                            /* def_cfa_expression */
+        case 0x0c: reg = r.uleb(); cur->cfa = { base(reg), (int32_t)r.uleb() }; break;   /* def_cfa */
+        case 0x0d: cur->cfa.at = base(r.uleb()); break;                                /* def_cfa_register */
+        case 0x0e: cur->cfa.off = (int32_t)r.uleb(); break;                            /* def_cfa_offset */
+        case 0x2e: r.uleb(); break;                                                    /* GNU_args_size */
+        case 0x12: reg = r.uleb(); cur->cfa = { base(reg), (int32_t)(r.sleb() * data_align) }; break;   /* def_cfa_sf */
+        case 0x13: cur->cfa.off = (int32_t)(r.sleb() * data_align); break;             /* def_cfa_offset_sf */
+        case 0x0f: {                                                                   /* def_cfa_expression: a function that aligns its stack */
+            n = r.uleb();
+            reader e = { r.p, r.p + n, false };
+            r.skip(n);
+            if (r.bad) break;
+            uint8_t b = e.u8(); int64_t o = e.sleb(); uint8_t deref = e.u8();   /* GCC: DW_OP_breg6 (rbp) and an offset, DW_OP_deref */
+            cur->cfa = { (uint8_t)(!e.bad && e.p == e.end && b == 0x76 && deref == 0x06 ? AT_RBP_DEREF : AT_ODD), (int32_t)o };
+            break;
+        }
         case 0x10: {                                                                   /* expression: where the register was saved */
             reg = r.uleb(); n = r.uleb();
             reader e = { r.p, r.p + n, false };
             r.skip(n);
-            xmm_rule *x = xmm(reg);
-            if (!x || r.bad) break;
-            uint8_t base = e.u8(); int64_t o = e.sleb();   /* GCC: DW_OP_breg7 (rsp) or DW_OP_breg6 (rbp) and an offset */
-            if (e.bad || e.p != e.end || (base != 0x77 && base != 0x76)) return false;
-            *x = { (uint8_t)(base == 0x77 ? AT_RSP : AT_RBP), o };
+            if (!rule_of(cur, reg) || r.bad) break;
+            uint8_t b = e.u8(); int64_t o = e.sleb();   /* GCC: DW_OP_breg7 (rsp) or DW_OP_breg6 (rbp) and an offset */
+            if (e.bad || e.p != e.end || (b != 0x77 && b != 0x76)) { if (!odd(reg)) return false; break; }
+            set(reg, b == 0x77 ? AT_RSP : AT_RBP, o);
             break;
         }
-        case 0x14: reg = r.uleb(); r.uleb(); if (xmm(reg)) return false; break;        /* val_offset */
-        case 0x15: reg = r.uleb(); r.sleb(); if (xmm(reg)) return false; break;        /* val_offset_sf */
-        case 0x16: reg = r.uleb(); r.skip(r.uleb()); if (xmm(reg)) return false; break;   /* val_expression */
+        case 0x14: reg = r.uleb(); r.uleb(); if (!odd(reg)) return false; break;       /* val_offset */
+        case 0x15: reg = r.uleb(); r.sleb(); if (!odd(reg)) return false; break;       /* val_offset_sf */
+        case 0x16: reg = r.uleb(); r.skip(r.uleb()); if (!odd(reg)) return false; break;   /* val_expression */
         default: return false;
         }
     }
@@ -114,7 +130,7 @@ static __attribute__((noinline, no_sanitize_address)) void unwind_copy_raw(void 
 }
 #endif
 
-bool read_rules(uint64_t pc, xmm_rules *out)
+bool read_rules(uint64_t pc, rules *out)
 {
     dwarf_eh_bases bases = {};
     const uint8_t *fde = (const uint8_t *)_Unwind_Find_FDE((void *)pc, &bases);
@@ -132,7 +148,7 @@ bool read_rules(uint64_t pc, xmm_rules *out)
     if (version != 1 && version != 3) return false;
     uint64_t code_align = r.uleb(); int64_t data_align = r.sleb();
     if (version == 1) r.u8(); else r.uleb();   /* the return address register */
-    uint8_t fde_enc = 0; bool z = aug[0] == 'z';
+    uint8_t fde_enc = 0; bool sig = false, z = aug[0] == 'z';
     if (z) {
         uint64_t alen = r.uleb();
         reader a = { r.p, r.p + alen, false };
@@ -142,38 +158,42 @@ bool read_rules(uint64_t pc, xmm_rules *out)
             if (*s == 'R') fde_enc = a.u8();
             else if (*s == 'P') a.skip_encoded(a.u8());
             else if (*s == 'L') a.u8();
-            else if (*s != 'S') break;   /* unknown: the length skipped it, R comes before in what GCC and glibc emit */
+            else if (*s == 'S') sig = true;
+            else break;   /* unknown: the length skipped it, R comes before in what GCC and glibc emit */
         }
         if (a.bad) return false;
     } else if (aug[0]) return false;
-    xmm_rules initial = {}, &cur = *out;
+    rules initial = {}, &cur = *out;
     if (r.bad || !run_cfa(r, 0, ~(uint64_t)0, code_align, data_align, &initial, nullptr)) return false;
     cur = initial;
     reader f = { fde + 8, fde + 4 + len, false };
     f.skip_encoded(fde_enc); f.skip_encoded(fde_enc & 0x0f);   /* pc_begin (bases.func has it), pc_range */
     if (z) f.skip(f.uleb());
     if (f.bad || !run_cfa(f, (uint64_t)(uintptr_t)bases.func, pc, code_align, data_align, &cur, &initial)) return false;
+    if (sig) cur.cfa.at = AT_ODD;
     return true;
 }
 /* The same few call sites are asked for again and again (a fifth of a walk). A slot is filled once and never
  * changes, so it is read without a lock; Titania's own code only, a library's may be unloaded. */
-struct xmm_slot { uint64_t pc; xmm_rules rules; };   /* pc: 0 free, 1 being filled */
-xmm_slot xmm_slots[256];
-bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+struct rule_slot { uint64_t pc; rules t; };   /* pc: 0 free, 1 being filled */
+rule_slot rule_slots[1024];
+inline rule_slot *slot_of(uint64_t pc) { return &rule_slots[(pc * 0x9E3779B97F4A7C15ull) >> 54]; }
+const rules *rules_at(uint64_t pc, rules *room)
 {
-    xmm_rules cur;
-    xmm_slot *s = &xmm_slots[(pc * 0x9E3779B97F4A7C15ull) >> 56];
+    rule_slot *s = slot_of(pc);
     uint64_t have = __atomic_load_n(&s->pc, __ATOMIC_ACQUIRE);
-    if (have == pc) cur = s->rules;
-    else {
-        if (!read_rules(pc, &cur)) return false;
-        if (!have && tt_code_is_titania((const void *)pc) && __atomic_compare_exchange_n(&s->pc, &have, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-            s->rules = cur;
-            __atomic_store_n(&s->pc, pc, __ATOMIC_RELEASE);
-        }
+    if (have == pc) return &s->t;
+    if (!read_rules(pc, room)) return nullptr;
+    if (!have && tt_code_is_titania((const void *)pc) && __atomic_compare_exchange_n(&s->pc, &have, 1, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        s->t = *room;
+        __atomic_store_n(&s->pc, pc, __ATOMIC_RELEASE);
     }
+    return room;
+}
+void restore_xmm(const rules *t, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT *c)
+{
     for (int i = 0; i < XMM_N; i++) {
-        const xmm_rule &x = cur.r[i];
+        const rule &x = t->r[XMM_FIRST - 3 + i];
         if (x.at == AT_NONE) continue;
         uint64_t base = x.at == AT_RSP ? rsp : x.at == AT_RBP ? rbp : cfa;
 #if defined(__SANITIZE_ADDRESS__)
@@ -182,7 +202,6 @@ bool restore_xmm(uint64_t pc, uint64_t rsp, uint64_t rbp, uint64_t cfa, CONTEXT 
         memcpy(&c->FltSave.XmmRegisters[6 + i], (const void *)(base + (uint64_t)x.off), sizeof(M128A));
 #endif
     }
-    return true;
 }
 
 struct walk { CONTEXT *out; uint64_t pc, rsp, rbp; bool started, have, found, bad; int frames; tt_host_walk_note *note; };
@@ -205,7 +224,12 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
         if (!w->note->eh_sp && (ip == (uint64_t)tt_eh_call_ret || ip == (uint64_t)tt_cxx_call_funclet_ret)) w->note->eh_sp = cfa;
         if (w->have && w->note->at >= w->rsp && w->note->at < cfa) w->note->at_ret = ip;
     }
-    if (w->have && !restore_xmm(w->pc, w->rsp, w->rbp, cfa, w->out)) { w->bad = true; return _URC_END_OF_STACK; }
+    if (w->have) {
+        rules room;
+        const rules *t = rules_at(w->pc, &room);
+        if (!t) { w->bad = true; return _URC_END_OF_STACK; }
+        restore_xmm(t, w->rsp, w->rbp, cfa, w->out);
+    }
     w->have = false;
     if (tt_seh_program_code(ip)) {
         CONTEXT *c = w->out;
@@ -217,6 +241,43 @@ _Unwind_Reason_Code frame(struct _Unwind_Context *uc, void *arg)
     }
     w->pc = exact ? ip : ip - 1; w->rsp = cfa; w->rbp = _Unwind_GetGR(uc, 6); w->have = true;
     return _URC_NO_REASON;
+}
+/* What frame() finds from a captured context, without libgcc: every exception that leaves a callback walks twice, and two thirds of
+ * what it cost was _Unwind_Backtrace. false: a frame this cannot step (a signal's, an expression GCC does not make): ask libgcc. */
+bool quick_walk(CONTEXT *c, tt_host_walk_note *note)
+{
+    uint64_t ip = c->Rip, sp = c->Rsp, below = 0;
+    for (int frames = 0; frames < 65536; frames++) {
+        if (note) {
+            if (!note->eh_sp && (ip == (uint64_t)tt_eh_call_ret || ip == (uint64_t)tt_cxx_call_funclet_ret)) note->eh_sp = sp;
+            if (frames && note->at >= below && note->at < sp) note->at_ret = ip;
+        }
+        const uint64_t pc = frames ? ip - 1 : ip;
+        /* (a slot is Titania's code: no need to look for the program's modules) */
+        if (__atomic_load_n(&slot_of(pc)->pc, __ATOMIC_ACQUIRE) != pc && tt_seh_program_code(ip)) { c->Rip = ip; c->Rsp = sp; return true; }
+        rules room;
+        const rules *t = rules_at(pc, &room);
+        if (!t) return false;
+        const uint64_t rbp = c->Rbp;
+        uint64_t cfa = (t->cfa.at == AT_RSP ? sp : rbp) + (int64_t)t->cfa.off;
+        if (t->cfa.at == AT_RBP_DEREF) cfa = *(const volatile uint64_t *)cfa;
+        else if (t->cfa.at != AT_RSP && t->cfa.at != AT_RBP) return false;
+        if (cfa <= sp) return false;
+        auto load = [&](unsigned reg, DWORD64 *v) {
+            const rule &x = t->r[reg - 3];
+            if (x.at == AT_NONE) return reg != 16;
+            if (x.at == AT_ODD) return false;
+            *v = *(const volatile uint64_t *)((x.at == AT_RSP ? sp : x.at == AT_RBP ? rbp : cfa) + (int64_t)x.off);
+            return true;
+        };
+        DWORD64 ret = 0;
+        if (!load(3, &c->Rbx) || !load(4, &c->Rsi) || !load(5, &c->Rdi) || !load(6, &c->Rbp) || !load(12, &c->R12) || !load(13, &c->R13) ||
+            !load(14, &c->R14) || !load(15, &c->R15) || !load(16, &ret) || !ret) return false;
+        restore_xmm(t, sp, rbp, cfa, c);
+        ip = tt_real_return(ret, cfa - 8);
+        below = sp; sp = cfa;
+    }
+    return false;
 }
 
 }   // namespace
@@ -281,6 +342,10 @@ __asm__(".pushsection .text\n"
         ".popsection\n");
 bool tt_host_ctx_caller(const CONTEXT *captured, CONTEXT *out, tt_host_walk_note *note)
 {
+    if (quick_walk(out, note)) return true;
+    tt_host_slow_walks++;
+    *out = *captured;
+    if (note) note->at_ret = note->eh_sp = 0;
     return tt_host_ctx_unwind_call(captured, out, host_ctx_walk, note);
 }
 #endif

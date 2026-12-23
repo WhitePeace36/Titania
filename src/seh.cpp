@@ -16,6 +16,7 @@
 #include "util/rwlock.h"
 #include "util/kernel_callback.h"
 #include "util/unwind_undo.h"
+#include "util/after_call.h"
 #include "module_lookup.h"
 #define TT_SEH_ENABLE_RESOURCE_WRITE 1
 #include "seh_diag.h"
@@ -1847,6 +1848,7 @@ static bool frame_left(uintptr_t a, uintptr_t sp)
 struct seh_guard {
     uintptr_t sp;               /* tt_seh_guard's frame: the guarded call runs below it */
     int ddepth;                 /* dispatcher contexts active when it was set: it catches only at that nesting */
+    unsigned id;                /* guard_push */
     uintptr_t call_sp;          /* inner call boundary below tt_seh_guard's saved registers */
     int nosuspend, ns_blocked;  /* restored with the jump */
     tt_seh_filter_fn filter; void *fctx;
@@ -1856,11 +1858,12 @@ struct seh_guard {
 /* The guards of this stack (outermost first; g NULL: a tt::KernelCallback), each fiber its own (tt_seh_fiber_swap). Thread
  * memory, not links through the frames: a jump nobody reports (__builtin_longjmp) leaves an entry behind, never a dead frame
  * that the next exception reads (bug: then a plain unhandled exception ended in host faults). */
-struct guard_rec { uintptr_t sp, ret; seh_guard *g; int ddepth; };   /* ret: the return address of the function whose frame holds sp */
+struct guard_rec { uintptr_t sp, ret; seh_guard *g; int ddepth; unsigned id; };   /* ret: the return address of the function whose frame holds sp */
 struct guard_list { unsigned n, cap; guard_rec *e; };
 static __thread guard_list guards;
+static __thread unsigned guard_ids;
 /* The list is full: calls that are over for good go (a coroutine given up inside a callback leaves its entry; the object on the stack
- * no longer names itself, or its stack is gone), else it grows. (Bug: 64 places, and the 65th call had no guard.) */
+ * no longer has its number, or its stack is gone), else it grows. (Bug: 64 places, and the 65th call had no guard.) */
 static WINAPI __attribute__((noinline, cold)) bool guard_room(void)
 {
     static thread_local struct at_end { ~at_end() { free(guards.e); guards = {}; } } at_end;
@@ -1869,7 +1872,7 @@ static WINAPI __attribute__((noinline, cold)) bool guard_room(void)
     for (unsigned i = 0; i < guards.n; i++) {
         DWORD64 v;
         guard_rec r = guards.e[i];
-        if (peek_u64(r.g ? (void *)r.g : (void *)r.sp, &v) && v == r.sp) guards.e[k++] = r;
+        if (peek_u64(r.g ? (void *)&r.g->id : (void *)r.sp, &v) && (unsigned)v == r.id) guards.e[k++] = r;   /* (not its address: a stack used again has the next call there) */
     }
     guards.n = k;
     if (guards.cap && k <= guards.cap / 2) return true;
@@ -1887,7 +1890,9 @@ static void guard_push(uintptr_t sp, seh_guard *g, void *ret)
     if (__builtin_expect(ddepth > 0, 0)) ddepth = dstack_live(ddepth, sp, true);   /* (the guard is found at its nesting) */
     while (guards.n && __builtin_expect(guards.e[guards.n - 1].sp <= sp, 0) && guards.e[guards.n - 1].sp >= lo && sp < hi) guards.n--;   /* left without a jump we saw */
     if (__builtin_expect(guards.n == guards.cap, 0) && !guard_room()) return;
-    guards.e[guards.n] = { sp, (uintptr_t)ret, g, ddepth };
+    const unsigned id = ++guard_ids;
+    if (g) g->id = id; else *(uintptr_t *)sp = id;
+    guards.e[guards.n] = { sp, (uintptr_t)ret, g, ddepth, id };
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     guards.n++;
 }
@@ -1911,7 +1916,7 @@ static inline void guard_pop(uintptr_t sp)
 }
 static __attribute__((noinline)) void guard_enter(seh_guard *g, void *ret) { guard_push(g->sp, g, ret); g->ddepth = ddepth; }   /* (out of the function with the setjmp) */
 /* tt::KernelCallback (util/kernel_callback.h) */
-extern "C" void tt_kernel_callback_enter(void *p, void *ret) { *(uintptr_t *)p = (uintptr_t)p; guard_push((uintptr_t)p, NULL, ret); }   /* (it names itself: guard_room) */
+extern "C" void tt_kernel_callback_enter(void *p, void *ret) { guard_push((uintptr_t)p, NULL, ret); }
 extern "C" void tt_kernel_callback_leave(void *p) { guard_pop((uintptr_t)p); }
 extern "C" void tt_wait_unwound(tt_thread *t, uintptr_t sp);   /* src/sync.cpp */
 static void unwind_locks_drop(uintptr_t sp)
@@ -2541,13 +2546,6 @@ static void unhandled(EXCEPTION_RECORD *rec, CONTEXT *ctx, int region, int block
     tt_exit_process((int)(exit_code ? exit_code : rec->ExceptionCode));
 }
 
-/* a return address: the instruction before v is a call */
-static bool after_call(DWORD64 v)
-{
-    uint8_t b[8];   /* b[j]: the byte at v - 8 + j */
-    for (int j = 0; j < 8; j += 2) { uint16_t w; if (!tt_peek_u16((const void *)(v - 8 + j), &w)) return false; memcpy(b + j, &w, 2); }
-    return tt::call_before(b + 8);
-}
 #include "host_walk.h"
 /* Titania's host frames above ctx have no .pdata: caller is the context of the program frame that called them, found with
  * their DWARF CFI. false: there is none (a thread's or fiber's start), or no usable CFI. */
@@ -2636,7 +2634,7 @@ static const guard_rec *guard_for(EXCEPTION_RECORD *rec, const CONTEXT *orig, co
         for (DWORD64 a = (rsp & ~7ull) + 0x20; !host_caller && a < scan_end; a += 8) {
             DWORD64 v = 0;
             if (!peek_u64((const void *)a, &v)) return nullptr;
-            if (program_return(v) && after_call(v)) {
+            if (program_return(v) && tt_after_call(v)) {
                 static int logged;
                 if (!logged++) tt_log("tt_seh_guard: exception %#x passes program frames above an API call: not caught\n", rec->ExceptionCode);
                 return nullptr;
@@ -3712,6 +3710,7 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp);   /* ke
 extern "C" void tt_stack_end_host(tt_thread *t, void *addr, void **slot);
 extern "C" bool tt_stack_guard_on_stack(tt_thread *t, void *addr, uintptr_t sp);
 extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr, int write, uintptr_t sp);
+extern "C" bool tt_stack_end_quiet(tt_thread *t, uintptr_t sp);
 extern "C" char tt_pe_ret_tramp[];
 extern "C" bool tt_pe_ret_apply(void *uc);
 extern "C" bool tt_stack_zone_open(tt_thread *t);
@@ -3732,7 +3731,7 @@ static _Unwind_Reason_Code ret_frame(struct _Unwind_Context *uc, void *arg)
 {
     ret_walk *w = (ret_walk *)arg;
     DWORD64 ip = (DWORD64)_Unwind_GetIP(uc);
-    if (!ip || ++w->frames > 128) return _URC_END_OF_STACK;
+    if (!ip || ++w->frames > 8192) return _URC_END_OF_STACK;   /* (128 were too few for a compiler in a graphics driver) */
     /* ip: the return address into this frame; the CFA here is still the callee's, right above that address */
     /* (tt_pe_ret_tramp: a return into the program that applies a pending SetThreadContext first, process.cpp) */
     if (program_code_addr(ip) || ip == (DWORD64)(uintptr_t)tt_pe_ret_tramp) { if (w->frames > 1) w->slot = (void **)((DWORD64)_Unwind_GetCFA(uc) - sizeof(void *)); return _URC_END_OF_STACK; }
@@ -4729,6 +4728,7 @@ static __attribute__((noinline)) void fault_handler(int sig, siginfo_t *si, void
             uc->uc_mcontext.gregs[REG_RIP] = (greg_t)pc;
             /* on to a SetThreadContext pending at that return (process.cpp): it applies first */
             if (ret == (void *)tt_pe_ret_tramp && tt_pe_ret_apply(ucv)) pc = (DWORD64)uc->uc_mcontext.gregs[REG_RIP];
+            if (tt_stack_end_quiet(tt_current(), (uintptr_t)uc->uc_mcontext.gregs[REG_RSP])) return;
             vm = 2; overflow_return = true;
         }
     }
@@ -5870,7 +5870,8 @@ static WINAPI void tt_RaiseFailFastException(EXCEPTION_RECORD *r, CONTEXT *c, DW
 /* tests/seh.c, seh32.c: tt_seh_guard around a program callback; only != 0: the one code it catches. 0: it returned.
  * only == 0x7E570001 with TITANIA_TEST_HOOKS=1: any code, the callback runs inside a no-suspend region (a lock the
  * host frames hold); without the hooks 0xFFFFFFFF. only == 0x7E57000A: this thread's DWARF walks so far; with arg 1 the count
- * of its tt::UnwindUndo entries, with arg 2 (and the hooks) also: the next SwitchToFiber gets no memory for this fiber's state */
+ * of its tt::UnwindUndo entries, 3: the walks that asked libgcc, 4: the entries in the list of guarded calls, with
+ * arg 2 (and the hooks) also: the next SwitchToFiber gets no memory for this fiber's state */
 struct guard_test { void (WINAPI *cb)(void *); void *arg; bool held; };
 static void guard_test_call(void *p)
 {
@@ -5893,7 +5894,10 @@ static WINAPI DWORD tt_TitaniaSehGuardTest(void (WINAPI *cb)(void *), void *arg,
     extern DWORD tt_test_vm_away(uintptr_t which);
     if (only == 0x7E570008) return tt_test_vm_away((uintptr_t)arg);   /* tests/test_vm_free_unlocked_1440.c */
     if (only == 0x7E57000A) {
+        extern __thread unsigned tt_host_slow_walks;
         if (!arg) return host_walks;
+        if (arg == (void *)3) return tt_host_slow_walks;
+        if (arg == (void *)4) return guards.n;
         const char *h = arg == (void *)2 ? getenv("TITANIA_TEST_HOOKS") : NULL;
         if (h && !strcmp(h, "1")) fiber_no_memory = true;
         return tt_undos.n();

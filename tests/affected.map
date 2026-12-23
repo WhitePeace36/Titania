@@ -9650,6 +9650,7 @@ src/seh_host_unwind.cpp        ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|
 src/process_thread.cpp         ^(callback_exceptions_1440)\b
 src/process_suspend.cpp        ^(callback_exceptions_1440)\b
 src/util/code_ptr.h            ^(callback_exceptions_1440|winmm)\b
+src/util/after_call.h          ^(callback_exceptions_1440|seh|seh32)\b
 src/host_walk.h                ^(callback_exceptions_1440|cxx|cxxeh64|hostfault|seh)\b
 src/seh_asm.S                  ^(callback_exceptions_1440)\b
 tests/callback_exceptions_1440.c ^(callback_exceptions_1440)\b
@@ -9660,6 +9661,17 @@ src/seh.cpp                    ^test_main_stack_1440\b
 src/seh32.cpp                  ^test_main_stack_1440\b
 tests/test_main_stack_1440.c   ^test_main_stack_1440\b
 tests/stack_wipe.h             ^(test_main_stack_1440|unixcall)\b
+src/process.cpp                ^test_stack_layout_1440\b
+src/kernel32_vm.cpp            ^test_stack_layout_1440\b
+src/stack_room.h               ^test_stack_layout_1440\b
+src/process_suspend.cpp        ^test_stack_layout_1440\b
+src/loader.cpp                 ^test_stack_layout_1440\b
+src/loader_api.cpp             ^test_stack_layout_1440\b
+src/actctx.cpp                 ^test_stack_layout_1440\b
+src/seh.cpp                    ^test_stack_layout_1440\b
+src/seh32.cpp                  ^test_stack_layout_1440\b
+src/ntdll_rtl_ext.cpp          ^test_stack_layout_1440\b
+tests/test_stack_layout_1440.c ^test_stack_layout_1440\b
 # test_ansi_paths_1440: names outside ASCII in the A functions
 src/kernel32_ext.cpp           ^test_ansi_paths_1440\b
 src/lzexpand.cpp               ^test_ansi_paths_1440\b

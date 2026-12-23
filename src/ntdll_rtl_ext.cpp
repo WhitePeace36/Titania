@@ -23,6 +23,7 @@
 #include "util/rwlock.h"
 #include "util/pe_view.h"
 #include "nt_internal.h"
+#include "stack_room.h"
 #include "nls.h"
 #include "codepage.h"
 #include "timezones.h"
@@ -2190,26 +2191,9 @@ static WINAPI NTSTATUS tt_RtlCreateUserStack(SIZE_T commit, SIZE_T reserve, ULON
         reserve = (commit + reserve_align - 1u) & ~(reserve_align - 1u);
     }
     void *base = nullptr;
-    SIZE_T rsz = reserve;
-    NTSTATUS ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &base, zero_bits, &rsz, 0x2000 /* MEM_RESERVE */, 0x04);
-    if (ret) return ret;
+    if (NTSTATUS ret = tt_vm_stack_alloc(&base, reserve, commit, zero_bits, 0)) return ret;
     BYTE *top = (BYTE *)base + reserve;
     BYTE *limit = top - commit;
-    if (commit < reserve) {
-        void *guard = limit - 0x1000u;
-        SIZE_T gsz = 0x1000u;
-        ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &guard, 0, &gsz, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
-    }
-    if (!ret && commit) {
-        void *comm = limit;
-        SIZE_T csz = commit;
-        ret = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &comm, 0, &csz, 0x1000, 0x04);
-    }
-    if (ret) {
-        void *fb = base; SIZE_T fsz = 0;
-        tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000);
-        return ret;
-    }
     stack->OldStackBase = nullptr;
     stack->OldStackLimit = nullptr;
     stack->DeallocationStack = base;
