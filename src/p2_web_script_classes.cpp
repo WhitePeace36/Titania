@@ -24,6 +24,7 @@
 #include "util/com_alloc.h"
 #include "util/disp_result.h"
 #include "util/k32_alloc.h"
+#include "util/lru_map.h"
 #include "util/guest_probe.h"
 #include "util/oleaut_decl.h"
 #include "util/str_conv.h"
@@ -7405,6 +7406,8 @@ struct ScriptEnterSuppress {
 
 static inline std::u16string script_ascii_lower(const std::u16string &s) { return tt_u16_ascii_lower(s); }
 static inline bool script_ieq(const std::u16string &a, const std::u16string &b) { return tt_u16_ieq(a, b); }
+/* a literal: no string is made of it (some 90 of them for one name in a script) */
+template <size_t N> static inline bool script_ieq(const std::u16string &a, const char16_t (&b)[N]) { return tt_u16_ieq(a, std::u16string_view(b, N - 1)); }
 
 class ActiveScriptErrorObj final : public IActiveScriptError_ {
     LONG refs_ = 1;
@@ -8067,8 +8070,39 @@ struct VbsClassDef {
     std::vector<VbsClassMember> members;
 };
 
+/* What the steps of script_eval_expr_impl found in the text of an expression. It follows from the text and the language alone, so
+ * it is kept by the text itself: code made at run time (eval, Execute) can never get the split of another text, and places in the
+ * source are none of its business. Two threads that find the same write the same. */
+struct ScriptSplit {
+    enum Step { COMMA, ASSIGN, TERNARY, LOGICAL, BITWISE = LOGICAL + 5, EQUALITY = BITWISE + 3, RELATION, VBS_COMPARE, SHIFT, CONCAT, ADD, MULTIPLY, POWER };
+    std::u16string text;        /* without blanks around it, JScript's comments and the parentheses around the whole */
+    bool unqualified = false;   /* VBScript: starts with '.' */
+    uint32_t none = 0;          /* atomic: the steps that find no operator */
+    uint32_t found = 0;         /* atomic: 1, the step that finds one (5 bits), what (7), its length (4), its place (12); 0: not known */
+
+    bool nothing(int step) const { return (__atomic_load_n(&none, __ATOMIC_RELAXED) >> step) & 1; }
+    /* true: the step has to look itself */
+    bool look(int step, size_t *pos, size_t *len = nullptr, int *kind = nullptr) const
+    {
+        if (nothing(step)) return false;
+        const uint32_t f = __atomic_load_n(&found, __ATOMIC_RELAXED);
+        if (f >> 23 != (32u | (uint32_t)step)) return true;
+        *pos = f & 0xfff;
+        if (len) *len = (f >> 12) & 15;
+        if (kind) *kind = (int)((f >> 16) & 127);
+        return false;
+    }
+    void note(int step, size_t pos, size_t len = 1, int kind = 0)
+    {
+        if (pos == std::u16string::npos) __atomic_fetch_or(&none, 1u << step, __ATOMIC_RELAXED);
+        else if (pos <= 0xfff) __atomic_store_n(&found, (32u | (uint32_t)step) << 23 | (uint32_t)kind << 16 | (uint32_t)len << 12 | (uint32_t)pos, __ATOMIC_RELAXED);
+    }
+};
+constexpr size_t SCRIPT_SPLITS_MAX = 1024, SCRIPT_SPLIT_CHARS_MAX = 1024;   /* kept by an engine: at most 6 MB */
+
 struct ScriptRuntimeState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    tt::LruMap<std::u16string, std::shared_ptr<ScriptSplit>> splits; /* guarded by mu */
     bool closed = false;
     bool uninitialized = false;
     bool is_vbscript = false;
@@ -17334,7 +17368,7 @@ static bool script_is_kw_at(const std::u16string &t, size_t i, const char16_t *k
         if (!after_vbs_num) return false;
     }
     if (i + kw_len < t.size() && script_is_ident_char(t[i + kw_len])) return false;
-    if (ci) return script_ieq(t.substr(i, kw_len), std::u16string(kw, kw_len));
+    if (ci) return tt_u16_ieq(std::u16string_view(t).substr(i, kw_len), std::u16string_view(kw, kw_len));
     return t.compare(i, kw_len, kw, kw_len) == 0;
 }
 static bool script_is_vbs_amp_suffix(const std::u16string &t, size_t idx)
@@ -17591,14 +17625,11 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
     return hr;
 }
 
-static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
-                                     const std::u16string &raw, VARIANT *out, bool want_res, int depth)
+/* the text of an expression as the steps see it */
+static void script_split_text(const std::u16string &raw, bool vbs, ScriptSplit *split)
 {
-    tt_VariantInit(out);
-    if (depth > 48) return S_OK;
-    std::u16string t = script_trim(raw);
-    if (t.empty()) return S_OK;
-    bool vbs = st && st->is_vbscript;
+    std::u16string &t = split->text;
+    t = script_trim(raw);
     /* Strip inline JS block comments inside expressions (e.g. throwEI(-2147467259 / * E_FAIL * /, false)) */
     if (!vbs && t.find(u"/*") != std::u16string::npos) {
         std::u16string cleaned;
@@ -17623,15 +17654,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             cleaned.push_back(ch);
         }
         t = script_trim(cleaned);
-        if (t.empty()) return S_OK;
     }
 
-    /* Unqualified leading `.ident` outside any With block -> VBScript runtime error 505 */
-    if (vbs && t.size() >= 2 && t[0] == '.' && (script_is_ident_start(t[1]) || t[1] == '[')) {
-        return script_raise_error(st, (HRESULT)0x800A01F9u /* MAKE_VBSERROR(505) */,
-                                  u"Microsoft VBScript runtime error", true,
-                                  u"Invalid or unqualified reference", true);
-    }
+    if (vbs && t.size() >= 2 && t[0] == '.' && (script_is_ident_start(t[1]) || t[1] == '[')) { split->unqualified = true; return; }
 
     /* Strip balanced outer parens */
     while (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
@@ -17650,7 +17675,43 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         if (!wraps) break;
         t = script_trim(t.substr(1, t.size() - 2));
     }
+}
+
+static std::shared_ptr<ScriptSplit> script_split_of(const std::shared_ptr<ScriptRuntimeState> &st, const std::u16string &raw)
+{
+    const bool keep = st && raw.size() <= SCRIPT_SPLIT_CHARS_MAX;
+    if (keep) {
+        pthread_mutex_lock(&st->mu);
+        auto *had = st->splits.find(raw);
+        std::shared_ptr<ScriptSplit> split = had ? *had : nullptr;
+        pthread_mutex_unlock(&st->mu);
+        if (split) return split;
+    }
+    auto split = std::make_shared<ScriptSplit>();
+    script_split_text(raw, st && st->is_vbscript, split.get());
+    if (keep) {
+        pthread_mutex_lock(&st->mu);
+        st->splits.put(raw, split, SCRIPT_SPLITS_MAX);
+        pthread_mutex_unlock(&st->mu);
+    }
+    return split;
+}
+
+static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
+                                     const std::u16string &raw, VARIANT *out, bool want_res, int depth)
+{
+    tt_VariantInit(out);
+    if (depth > 48) return S_OK;
+    const std::shared_ptr<ScriptSplit> split = script_split_of(st, raw);
+    const std::u16string &t = split->text;
     if (t.empty()) return S_OK;
+    bool vbs = st && st->is_vbscript;
+    /* Unqualified leading `.ident` outside any With block -> VBScript runtime error 505 */
+    if (split->unqualified) {
+        return script_raise_error(st, (HRESULT)0x800A01F9u /* MAKE_VBSERROR(505) */,
+                                  u"Microsoft VBScript runtime error", true,
+                                  u"Invalid or unqualified reference", true);
+    }
 
     /* Standalone JS RegExp literal /pattern/flags (before comma/operator passes) */
     if (!vbs && t.size() >= 2 && t.front() == '/' && t[1] != '/' && t[1] != '*') {
@@ -17670,10 +17731,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     }
 
     /* 0. Comma expression in JS */
-    if (!vbs) {
+    if (!vbs && !split->nothing(ScriptSplit::COMMA)) {
         std::vector<std::u16string> parts;
         script_split_top(t, ',', parts, false);
-        if (parts.size() > 1) {
+        if (parts.size() <= 1) split->note(ScriptSplit::COMMA, std::u16string::npos);
+        else {
             HRESULT hr = S_OK;
             for (size_t i = 0; i < parts.size(); i++) {
                 bool need_val = want_res && (i + 1 == parts.size());
@@ -17837,7 +17899,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     };
 
     /* 1. JS assignment expressions (=, +=, -=, *=, /=, %=, &=, |=, ^=, <<=, >>=, >>>=) */
-    if (!vbs) {
+    if (!vbs && !split->nothing(ScriptSplit::ASSIGN)) {
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         for (size_t i = 0; i < t.size(); i++) {
             if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
@@ -18105,10 +18167,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 return assign_lval(lhs, *out);
             }
         }
+        split->note(ScriptSplit::ASSIGN, std::u16string::npos);
     }
 
     /* 2. JS ternary cond ? a : b */
-    if (!vbs) {
+    if (!vbs && !split->nothing(ScriptSplit::TERNARY)) {
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t qpos = std::u16string::npos, cpos = std::u16string::npos;
         int tdepth = 0;
@@ -18130,6 +18193,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             tt_VariantClear(&cv);
             return script_eval_expr(scope, st, cond ? t.substr(qpos + 1, cpos - qpos - 1) : t.substr(cpos + 1), out, depth + 1);
         }
+        split->note(ScriptSplit::TERNARY, std::u16string::npos);
     }
 
     /* 3. Logical operators */
@@ -18139,9 +18203,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             char16_t ch = (pass == 0) ? '|' : '&';
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             size_t pos = std::u16string::npos;
-            for (size_t i = 0; i + 1 < t.size(); i++) {
-                if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
-                if (t[i] == ch && t[i + 1] == ch) { pos = i; i++; }
+            if (split->look(ScriptSplit::LOGICAL + pass, &pos)) {
+                for (size_t i = 0; i + 1 < t.size(); i++) {
+                    if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
+                    if (t[i] == ch && t[i + 1] == ch) { pos = i; i++; }
+                }
+                split->note(ScriptSplit::LOGICAL + pass, pos);
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv; tt_VariantInit(&lv);
@@ -18162,9 +18229,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         for (int oi = 0; oi < 5; oi++) {
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             size_t pos = std::u16string::npos;
-            for (size_t i = 0; i < t.size(); i++) {
-                if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-                if (script_is_kw_at(t, i, kVbsLog[oi].kw, kVbsLog[oi].len, true)) pos = i;
+            if (split->look(ScriptSplit::LOGICAL + oi, &pos)) {
+                for (size_t i = 0; i < t.size(); i++) {
+                    if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
+                    if (script_is_kw_at(t, i, kVbsLog[oi].kw, kVbsLog[oi].len, true)) pos = i;
+                }
+                split->note(ScriptSplit::LOGICAL + oi, pos);
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18216,11 +18286,14 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             char16_t op = bops[bi];
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             size_t pos = std::u16string::npos;
-            for (size_t i = 0; i < t.size(); i++) {
-                if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
-                if (t[i] == op && (i + 1 >= t.size() || t[i + 1] != op) && (i == 0 || t[i - 1] != op) &&
-                    (i + 1 >= t.size() || t[i + 1] != '='))
-                    pos = i;
+            if (split->look(ScriptSplit::BITWISE + bi, &pos)) {
+                for (size_t i = 0; i < t.size(); i++) {
+                    if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
+                    if (t[i] == op && (i + 1 >= t.size() || t[i + 1] != op) && (i == 0 || t[i - 1] != op) &&
+                        (i + 1 >= t.size() || t[i + 1] != '='))
+                        pos = i;
+                }
+                split->note(ScriptSplit::BITWISE + bi, pos);
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18243,15 +18316,18 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             size_t pos = std::u16string::npos, oplen = 0;
             int kind = 0; /* 1:== 2:!= 3:=== 4:!== */
-            for (size_t i = 0; i + 1 < t.size(); i++) {
-                if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
-                if (t[i] == '=' && t[i + 1] == '=') {
-                    if (i + 2 < t.size() && t[i + 2] == '=') { pos = i; oplen = 3; kind = 3; i += 2; }
-                    else { pos = i; oplen = 2; kind = 1; i += 1; }
-                } else if (t[i] == '!' && t[i + 1] == '=') {
-                    if (i + 2 < t.size() && t[i + 2] == '=') { pos = i; oplen = 3; kind = 4; i += 2; }
-                    else { pos = i; oplen = 2; kind = 2; i += 1; }
+            if (split->look(ScriptSplit::EQUALITY, &pos, &oplen, &kind)) {
+                for (size_t i = 0; i + 1 < t.size(); i++) {
+                    if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
+                    if (t[i] == '=' && t[i + 1] == '=') {
+                        if (i + 2 < t.size() && t[i + 2] == '=') { pos = i; oplen = 3; kind = 3; i += 2; }
+                        else { pos = i; oplen = 2; kind = 1; i += 1; }
+                    } else if (t[i] == '!' && t[i + 1] == '=') {
+                        if (i + 2 < t.size() && t[i + 2] == '=') { pos = i; oplen = 3; kind = 4; i += 2; }
+                        else { pos = i; oplen = 2; kind = 2; i += 1; }
+                    }
                 }
+                split->note(ScriptSplit::EQUALITY, pos, oplen, kind);
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18272,21 +18348,24 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             int par = 0, brk = 0, brc = 0; char16_t q = 0;
             size_t pos = std::u16string::npos, oplen = 0;
             int kind = 0; /* 1:< 2:> 3:<= 4:>= 5:instanceof 6:in */
-            for (size_t i = 0; i < t.size(); i++) {
-                if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
-                if (t[i] == '<') {
-                    if (i + 1 < t.size() && t[i + 1] == '<') { i++; continue; }
-                    if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 3; i++; }
-                    else { pos = i; oplen = 1; kind = 1; }
-                } else if (t[i] == '>') {
-                    if (i + 1 < t.size() && t[i + 1] == '>') { i++; if (i + 1 < t.size() && t[i + 1] == '>') i++; continue; }
-                    if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 4; i++; }
-                    else { pos = i; oplen = 1; kind = 2; }
-                } else if (script_is_kw_at(t, i, u"instanceof", 10, false)) {
-                    pos = i; oplen = 10; kind = 5; i += 9;
-                } else if (script_is_kw_at(t, i, u"in", 2, false)) {
-                    pos = i; oplen = 2; kind = 6; i += 1;
+            if (split->look(ScriptSplit::RELATION, &pos, &oplen, &kind)) {
+                for (size_t i = 0; i < t.size(); i++) {
+                    if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
+                    if (t[i] == '<') {
+                        if (i + 1 < t.size() && t[i + 1] == '<') { i++; continue; }
+                        if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 3; i++; }
+                        else { pos = i; oplen = 1; kind = 1; }
+                    } else if (t[i] == '>') {
+                        if (i + 1 < t.size() && t[i + 1] == '>') { i++; if (i + 1 < t.size() && t[i + 1] == '>') i++; continue; }
+                        if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 4; i++; }
+                        else { pos = i; oplen = 1; kind = 2; }
+                    } else if (script_is_kw_at(t, i, u"instanceof", 10, false)) {
+                        pos = i; oplen = 10; kind = 5; i += 9;
+                    } else if (script_is_kw_at(t, i, u"in", 2, false)) {
+                        pos = i; oplen = 2; kind = 6; i += 1;
+                    }
                 }
+                split->note(ScriptSplit::RELATION, pos, oplen, kind);
             }
             if (pos != std::u16string::npos) {
                 VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18373,24 +18452,27 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t pos = std::u16string::npos, oplen = 0;
         int kind = 0; /* 1:= 2:<> 3:< 4:> 5:<= 6:>= 7:Is */
-        for (size_t i = 0; i < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-            if (script_is_kw_at(t, i, u"not", 3, true)) break;
-            if (t[i] == '<') {
-                if (i + 1 < t.size() && t[i + 1] == '>') { pos = i; oplen = 2; kind = 2; i++; }
-                else if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 5; i++; }
-                else { pos = i; oplen = 1; kind = 3; }
-            } else if (t[i] == '>') {
-                if (i + 1 < t.size() && t[i + 1] == '<') { pos = i; oplen = 2; kind = 2; i++; }
-                else if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 6; i++; }
-                else { pos = i; oplen = 1; kind = 4; }
-            } else if (t[i] == '=') {
-                if (i + 1 < t.size() && t[i + 1] == '<') { pos = i; oplen = 2; kind = 5; i++; }
-                else if (i + 1 < t.size() && t[i + 1] == '>') { pos = i; oplen = 2; kind = 6; i++; }
-                else { pos = i; oplen = 1; kind = 1; }
-            } else if (script_is_kw_at(t, i, u"is", 2, true)) {
-                pos = i; oplen = 2; kind = 7; i++;
+        if (split->look(ScriptSplit::VBS_COMPARE, &pos, &oplen, &kind)) {
+            for (size_t i = 0; i < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
+                if (script_is_kw_at(t, i, u"not", 3, true)) break;
+                if (t[i] == '<') {
+                    if (i + 1 < t.size() && t[i + 1] == '>') { pos = i; oplen = 2; kind = 2; i++; }
+                    else if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 5; i++; }
+                    else { pos = i; oplen = 1; kind = 3; }
+                } else if (t[i] == '>') {
+                    if (i + 1 < t.size() && t[i + 1] == '<') { pos = i; oplen = 2; kind = 2; i++; }
+                    else if (i + 1 < t.size() && t[i + 1] == '=') { pos = i; oplen = 2; kind = 6; i++; }
+                    else { pos = i; oplen = 1; kind = 4; }
+                } else if (t[i] == '=') {
+                    if (i + 1 < t.size() && t[i + 1] == '<') { pos = i; oplen = 2; kind = 5; i++; }
+                    else if (i + 1 < t.size() && t[i + 1] == '>') { pos = i; oplen = 2; kind = 6; i++; }
+                    else { pos = i; oplen = 1; kind = 1; }
+                } else if (script_is_kw_at(t, i, u"is", 2, true)) {
+                    pos = i; oplen = 2; kind = 7; i++;
+                }
             }
+            split->note(ScriptSplit::VBS_COMPARE, pos, oplen, kind);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18589,13 +18671,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t pos = std::u16string::npos, oplen = 0;
         int kind = 0;
-        for (size_t i = 0; i + 1 < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
-            if (t[i] == '<' && t[i + 1] == '<') { pos = i; oplen = 2; kind = 1; i++; }
-            else if (t[i] == '>' && t[i + 1] == '>') {
-                if (i + 2 < t.size() && t[i + 2] == '>') { pos = i; oplen = 3; kind = 3; i += 2; }
-                else { pos = i; oplen = 2; kind = 2; i++; }
+        if (split->look(ScriptSplit::SHIFT, &pos, &oplen, &kind)) {
+            for (size_t i = 0; i + 1 < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, false)) continue;
+                if (t[i] == '<' && t[i + 1] == '<') { pos = i; oplen = 2; kind = 1; i++; }
+                else if (t[i] == '>' && t[i + 1] == '>') {
+                    if (i + 2 < t.size() && t[i + 2] == '>') { pos = i; oplen = 3; kind = 3; i += 2; }
+                    else { pos = i; oplen = 2; kind = 2; i++; }
+                }
             }
+            split->note(ScriptSplit::SHIFT, pos, oplen, kind);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18618,10 +18703,13 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (vbs) {
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t pos = std::u16string::npos;
-        for (size_t i = 0; i < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-            if (t[i] == '&' && i > 0 && !script_is_unary_ctx(t, i, true) && !script_is_vbs_amp_suffix(t, i))
-                pos = i;
+        if (split->look(ScriptSplit::CONCAT, &pos)) {
+            for (size_t i = 0; i < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
+                if (t[i] == '&' && i > 0 && !script_is_unary_ctx(t, i, true) && !script_is_vbs_amp_suffix(t, i))
+                    pos = i;
+            }
+            split->note(ScriptSplit::CONCAT, pos);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18646,19 +18734,22 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     /* 8. Additive (+, -) skipping scientific exponents (1e-5) and unary prefix +/- */
     {
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
-        size_t pos = std::u16string::npos;
-        char16_t op = 0;
-        for (size_t i = 0; i < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, vbs)) continue;
-            char16_t c = t[i];
-            if ((c == '+' || c == '-') && i > 0) {
-                /* Skip ++ / -- */
-                if (!vbs && ((i + 1 < t.size() && t[i + 1] == c) || t[i - 1] == c)) continue;
-                /* Skip scientific exponent 1e-5 / 1E+5 */
-                if (i >= 2 && (t[i - 1] == 'e' || t[i - 1] == 'E') && (t[i - 2] >= '0' && t[i - 2] <= '9')) continue;
-                if (script_is_unary_ctx(t, i, vbs)) continue;
-                pos = i; op = c;
+        size_t pos = std::u16string::npos, oplen = 1;
+        int op = 0;
+        if (split->look(ScriptSplit::ADD, &pos, &oplen, &op)) {
+            for (size_t i = 0; i < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, vbs)) continue;
+                char16_t c = t[i];
+                if ((c == '+' || c == '-') && i > 0) {
+                    /* Skip ++ / -- */
+                    if (!vbs && ((i + 1 < t.size() && t[i + 1] == c) || t[i - 1] == c)) continue;
+                    /* Skip scientific exponent 1e-5 / 1E+5 */
+                    if (i >= 2 && (t[i - 1] == 'e' || t[i - 1] == 'E') && (t[i - 2] >= '0' && t[i - 2] <= '9')) continue;
+                    if (script_is_unary_ctx(t, i, vbs)) continue;
+                    pos = i; op = c;
+                }
             }
+            split->note(ScriptSplit::ADD, pos, oplen, op);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18706,13 +18797,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t pos = std::u16string::npos, oplen = 1;
         int kind = 0; /* 1:* 2:/ 3:%/Mod 4:\ */
-        for (size_t i = 0; i < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, vbs)) continue;
-            if (vbs && script_is_kw_at(t, i, u"mod", 3, true)) { pos = i; oplen = 3; kind = 3; i += 2; }
-            else if (vbs && t[i] == '\\' && kind != 3) { pos = i; oplen = 1; kind = 4; }
-            else if ((t[i] == '*' || t[i] == '/' || (!vbs && t[i] == '%')) && i > 0 && (!vbs || (kind != 3 && kind != 4))) {
-                pos = i; oplen = 1; kind = (t[i] == '*') ? 1 : (t[i] == '/') ? 2 : 3;
+        if (split->look(ScriptSplit::MULTIPLY, &pos, &oplen, &kind)) {
+            for (size_t i = 0; i < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, vbs)) continue;
+                if (vbs && script_is_kw_at(t, i, u"mod", 3, true)) { pos = i; oplen = 3; kind = 3; i += 2; }
+                else if (vbs && t[i] == '\\' && kind != 3) { pos = i; oplen = 1; kind = 4; }
+                else if ((t[i] == '*' || t[i] == '/' || (!vbs && t[i] == '%')) && i > 0 && (!vbs || (kind != 3 && kind != 4))) {
+                    pos = i; oplen = 1; kind = (t[i] == '*') ? 1 : (t[i] == '/') ? 2 : 3;
+                }
             }
+            split->note(ScriptSplit::MULTIPLY, pos, oplen, kind);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -18756,9 +18850,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
     if (vbs) {
         int par = 0, brk = 0, brc = 0; char16_t q = 0;
         size_t pos = std::u16string::npos;
-        for (size_t i = 0; i < t.size(); i++) {
-            if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-            if (t[i] == '^' && i > 0) pos = i;
+        if (split->look(ScriptSplit::POWER, &pos)) {
+            for (size_t i = 0; i < t.size(); i++) {
+                if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
+                if (t[i] == '^' && i > 0) pos = i;
+            }
+            split->note(ScriptSplit::POWER, pos);
         }
         if (pos != std::u16string::npos) {
             VARIANT lv, rv; tt_VariantInit(&lv); tt_VariantInit(&rv);
@@ -22849,7 +22946,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
     /* JScript: hoist function declarations AND IE-legacy named function expressions (outside nested function bodies) */
     size_t n = code.size();
     {
-        size_t hi = 0;
+        size_t hi = code.find(u"function") == std::u16string::npos ? n : 0;   /* (the body of a loop comes here at every turn) */
         char16_t q = 0;
         while (hi < n) {
             char16_t c = code[hi];
