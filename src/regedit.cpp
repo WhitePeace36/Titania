@@ -342,7 +342,7 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
     t += NL;
 }
 
-/* 0 or the error of a key that cannot be read */
+/* 0 or why k cannot be read; a key below it that may not be opened is left out silently (Win11 26100) */
 LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
 {
     std::vector<tt_reg_item> values;
@@ -355,9 +355,9 @@ LONG export_key(ws &t, HANDLE k, const ws &path, bool unicode, DWORD sam)
     t += NL;
     for (const ws &s : subs) {
         HANDLE c;
-        r = RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c);
-        if (!r) { r = export_key(t, c, path + u"\\" + s, unicode, sam); RegCloseKey_()(c); }
-        if (r && !tt_reg_gone(r)) return r;
+        if (RegOpenKeyExW_()(k, W(s), 0, K_READ | sam, &c)) continue;
+        export_key(t, c, path + u"\\" + s, unicode, sam);
+        RegCloseKey_()(c);
     }
     return 0;
 }
@@ -367,17 +367,16 @@ LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text)
 {
     text = unicode ? ws(u"Windows Registry Editor Version 5.00") : ws(u"REGEDIT4");
     text += NL; text += NL;
-    LONG r = 0;
     if (key.empty()) {
-        for (auto &x : roots) if ((r = export_key(text, (HANDLE)x.h, x.full, unicode, sam)) && !tt_reg_gone(r)) return r;
+        for (auto &x : roots) export_key(text, (HANDLE)x.h, x.full, unicode, sam);
         return 0;
     }
     ws full, rest;
     HANDLE root = parse_root(key, true, &full, &rest);
     if (!root) return 2 /* ERROR_FILE_NOT_FOUND */;
     HANDLE k = root;
-    if (!rest.empty() && (r = RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k))) return r;
-    r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
+    if (!rest.empty()) if (LONG r = RegOpenKeyExW_()(root, W(rest), 0, K_READ | sam, &k)) return r;
+    LONG r = export_key(text, k, rest.empty() ? full : full + u"\\" + rest, unicode, sam);
     if (k != root) RegCloseKey_()(k);
     return r;
 }
@@ -413,8 +412,8 @@ int regedit_main()
     if (mode == 'e' || mode == 'a') {
         if (args.empty() || args.size() > 2) { err(u"regedit: /e needs a file name and at most one key\n"); return 1; }
         ws text;
-        if (LONG r = reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
-            box(silent, u"Cannot export " + args[0] + (tt_reg_gone(r) ? u": The specified key does not exist." : u": Error accessing the registry."), 0x10);
+        if (reg_export(args.size() > 1 ? args[1] : ws(), mode == 'e', 0, text)) {
+            box(silent, u"Cannot export " + args[0] + u": The specified key does not exist.", 0x10);
             return 1;
         }
         if (!write_text_file(args[0], text, mode == 'e')) {

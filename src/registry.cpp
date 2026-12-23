@@ -2750,7 +2750,7 @@ void seed_defaults()
     /* Titania's own data: HKLM\SECURITY\Runtime, which programs cannot open (find_key). A prefix from before kept it in
      * HKLM\Software\Titania, where any program could read it: moved (bug: a program saw a "Titania" key) */
     Key *tk = walk(m, PRIVATE_KEY, true);
-    walk(m, u"SAM", true);   /* listed under HKLM as on Windows, closed like SECURITY */
+    walk(m, u"SAM\\SAM", true);   /* both listed as on Windows, SAM\SAM closed like SECURITY (sam_root) */
     if (Key *old = walk(m, u"Software\\Titania", false)) {
         Key *sw = old->parent;
         merge_missing(tk, old);   /* values already moved win (an older Titania may have made the old key again) */
@@ -4062,6 +4062,13 @@ bool test_hooks()
     return v;
 }
 bool closed(Key *p, const char16_t *sub) { return in_security(p, sub) && !test_hooks(); }
+/* HKLM\SAM itself: opened and listed as on Windows, where only SAM\SAM is the system's (Win11 26100: reg query, export) */
+bool sam_root(Key *p, const char16_t *sub)
+{
+    while (sub && *sub == u'\\') sub++;
+    if (!sub || !*sub) return p && p->parent == &reg.machine && comp_is({ p->name.data(), p->name.size() }, "SAM");
+    return p == &reg.machine && comp_is({ sub, std::char_traits<char16_t>::length(sub) }, "SAM");
+}
 /* the HKLM root's closed subkeys (SECURITY, SAM) in a tree going into or out of HKLM as a whole: left out */
 bool closed_child(const Key *root, const Key *c) { return root == &reg.machine && !test_hooks() && in_security(const_cast<Key *>(c), nullptr); }
 void drop_closed(Key *tree)
@@ -4155,7 +4162,7 @@ void make_top()
 const char16_t LINK_VALUE[] = u"symboliclinkvalue";
 LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &bufs, Key **found_out = nullptr)
 {
-    if (closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+    if (closed(*p, *sub) && !sam_root(*p, *sub)) return ERROR_ACCESS_DENIED;
     bool moved = false;   /* another path than the one checked above */
     for (int hops = 0;; hops++) {
         auto next = [&](const char16_t *&s) {
@@ -4183,7 +4190,7 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
             }
         }
         resolve(*p, *sub, view, p, sub, bufs.view);
-        if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
+        if (moved && closed(*p, *sub) && !sam_root(*p, *sub)) return ERROR_ACCESS_DENIED;
         if (!__atomic_load_n(&have_links, __ATOMIC_ACQUIRE)) return ERROR_SUCCESS;
         Key *k = *p;
         const char16_t *s = *sub ? *sub : u"";
@@ -6225,7 +6232,14 @@ LONG tt_reg_list_values(HANDLE h, std::vector<tt_reg_item> &items)
 {
     items.clear();
     TT_REG_CALL;
-    if (is_performance(h)) return performance_key(h, 50 /* ERROR_NOT_SUPPORTED */);
+    if (is_performance(h)) {   /* NT perflib's two values (enum_value) */
+        for (const char16_t *n : { u"Global", u"Costly" }) {
+            DWORD t = 0;
+            std::vector<BYTE> d = tt_perf_key_value(n, &t);
+            items.push_back({ n, t, std::move(d) });
+        }
+        return ERROR_SUCCESS;
+    }
     RegRdLock l;
     Cr cr;
     Key *k = key_of_ro(l, h, nullptr, &cr, false, KEY_QUERY);

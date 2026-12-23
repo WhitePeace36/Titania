@@ -149,8 +149,8 @@ struct RegImport {
 bool reg_import(const ws &text, RegImport &opt);
 
 /* the .reg text of key (a full name such as "HKEY_CURRENT_USER\Software\x"; empty: the whole registry) with its
- * subkeys; unicode: "Windows Registry Editor Version 5.00" (else REGEDIT4, ANSI). 0 or the
- * registry's error: the key does not exist (tt_reg_gone), or it or a key in it cannot be read */
+ * subkeys, without those that may not be opened (Windows); unicode: "Windows Registry Editor Version 5.00" (else
+ * REGEDIT4, ANSI). 0 or why the key itself cannot be read */
 LONG reg_export(const ws &key, bool unicode, DWORD sam, ws &text);
 /* writes text to path: UTF-16LE with a BOM (unicode) or the ANSI code page */
 bool write_text_file(const ws &path, const ws &text, bool unicode);

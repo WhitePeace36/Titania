@@ -596,7 +596,16 @@ static void api(void)
         CHECK(RegDeleteKeyExA(HKEY_LOCAL_MACHINE, "SAM", KEY_WOW64_64KEY, 0) == ERROR_ACCESS_DENIED);
         CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY", L"Mine") == ERROR_ACCESS_DENIED);
         CHECK(RegRenameKey(HKEY_LOCAL_MACHINE, L"SECURITY\\Runtime", L"Mine") == ERROR_ACCESS_DENIED);
-        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
+        /* SAM itself is open, SAM\SAM is the system's (Win11 26100, sweep156 rows tool.export.HKLM_SAM and tool.query_s.HKLM_SAM) */
+        CHECK(!RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM", 0, KEY_READ, &k));
+        {
+            HKEY in; char name[16]; DWORD nl = sizeof name;
+            CHECK(!RegEnumKeyExA(k, 0, name, &nl, NULL, NULL, NULL, NULL) && !strcmp(name, "SAM"));
+            CHECK(RegOpenKeyExA(k, "SAM", 0, KEY_READ, &in) == ERROR_ACCESS_DENIED);
+            CHECK(RegDeleteTreeA(k, "SAM") == ERROR_ACCESS_DENIED); CHECK(RegDeleteTreeA(HKEY_LOCAL_MACHINE, "SAM") == ERROR_ACCESS_DENIED);
+        }
+        RegCloseKey(k);
+        CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SAM\\SAM", 0, KEY_READ, &k) == ERROR_ACCESS_DENIED);
         CHECK(RegOpenKeyExA(HKEY_LOCAL_MACHINE, "Mine", 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND);   /* nothing renamed */
         /* the whole of HKLM copied: without them */
         CHECK(!RegCopyTreeW(HKEY_LOCAL_MACHINE, NULL, dst));
