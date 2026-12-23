@@ -399,7 +399,7 @@ static DWORD WINAPI mt_worker(LPVOID arg)
         CHECK(GetFileAttributesW(am) != INVALID_FILE_ATTRIBUTES, "mt post-create tid=%d i=%d", c->tid, i);
         CHECK(MoveFileW(a, b), "mt rename tid=%d i=%d", c->tid, i);
         CHECK(GetFileAttributesW(am) == INVALID_FILE_ATTRIBUTES, "mt post-rename old tid=%d i=%d", c->tid, i);
-        CHECK(GetFileAttributesW(bm) != INVALID_FILE_ATTRIBUTES, "mt post-rename new tid=%d i=%d", c->tid, i);
+        CHECK(GetFileAttributesW(bm) != INVALID_FILE_ATTRIBUTES, "mt post-rename new tid=%d i=%d gle=%lu", c->tid, i, (unsigned long)GetLastError());
         CHECK(DeleteFileW(bm), "mt delete tid=%d i=%d", c->tid, i);
         CHECK(GetFileAttributesW(bm) == INVALID_FILE_ATTRIBUTES, "mt post-delete tid=%d i=%d", c->tid, i);
     }

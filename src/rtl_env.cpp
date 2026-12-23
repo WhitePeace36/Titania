@@ -11,6 +11,8 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "nls.h"
+#include "util/guest_copy.h"
+#include "util/guest_probe.h"
 #include <string>
 #include <vector>
 
@@ -123,12 +125,15 @@ extern bool tt_env_adopt_peb_block(WCHAR *env, WCHAR **old_out);   /* process_en
 static WINAPI NTSTATUS tt_RtlSetCurrentEnvironment(WCHAR *env, WCHAR **old)
 {
     if (!env) return ST_INVALID_PARAMETER;
-    NTSTATUS pst = 0;
-    if (old && !tt_probe_write_range(old, sizeof *old, &pst)) return pst;
-    std::vector<ustring> chk;
-    if (!entries(env, chk)) return ST_ACCESS_VIOLATION;
-    if (old) *old = NULL;   /* touch caller memory before taking tt_env_lock */
-    return tt_env_adopt_peb_block(env, old) ? ST_SUCCESS : ST_NO_MEMORY;
+    {
+        std::vector<ustring> chk;
+        if (!entries(env, chk)) return ST_ACCESS_VIOLATION;
+    }
+    WCHAR *prev = NULL;
+    if (!tt_env_adopt_peb_block(env, old ? &prev : NULL)) return ST_NO_MEMORY;
+    /* the block is the current one also when old cannot be written (Win11 26100, sweep130 env2.RtlSetCurrentEnvironment.old_*) */
+    if (old && !tt_poke(old, prev)) tt_raise_av(true, old);
+    return ST_SUCCESS;
 }
 
 /* value too small: Length is the size needed (no NUL), STATUS_BUFFER_TOO_SMALL */
@@ -172,9 +177,15 @@ static WINAPI NTSTATUS tt_RtlQueryEnvironmentVariable(const WCHAR *env, const WC
     value[v.size()] = 0;
     return ST_SUCCESS;
 }
-/* env NULL or *env NULL: the process environment; else the block, replaced by a new one (the old
- * one is freed). value NULL removes the variable. A '=' past the name's first character is invalid. */
-static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_STRING *name, const UNICODE_STRING *value)
+/* does the name of the entry e come after n? */
+static bool sorts_after(const ustring &e, const ustring &n)
+{
+    const size_t el = std::min(e.find(u'=', 1), e.size());
+    for (size_t i = 0; i < el && i < n.size(); i++)
+        if (up((WCHAR)e[i]) != up((WCHAR)n[i])) return up((WCHAR)e[i]) > up((WCHAR)n[i]);
+    return el > n.size();
+}
+static NTSTATUS set_variable(WCHAR **env, const UNICODE_STRING *name, const UNICODE_STRING *value, bool *bad_env)
 {
     NTSTATUS pst = 0;
     if (!name) return ST_INVALID_PARAMETER;
@@ -204,22 +215,35 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_S
         if (sev((const WCHAR *)n.c_str(), value ? (const WCHAR *)v.c_str() : NULL) || !value) return ST_SUCCESS;   /* removing a missing one is fine */
         return ST_NO_MEMORY;
     }
-    std::vector<ustring> es, out;
-    if (!entries(cur_env, es)) return ST_ACCESS_VIOLATION;
-    bool found = false;
-    for (const ustring &e : es) {
-        if (e.size() > n.size() && e[n.size()] == u'=' && name_eq(e.data(), n.data(), n.size())) {
-            found = true;
-            if (value) out.push_back(e.substr(0, n.size() + 1) + v);   /* keeps the name's spelling */
-        } else out.push_back(e);
+    std::vector<ustring> es;
+    if (!entries(cur_env, es)) { *bad_env = true; return ST_ACCESS_VIOLATION; }
+    /* of equal names the first one, and a new name goes to its place in the order (Win11 26100, sweep130 env2.twice; "=C:" goes
+     * to the end as before: not recorded) */
+    size_t at = 0;
+    while (at < es.size() && !(es[at].size() > n.size() && es[at][n.size()] == u'=' && name_eq(es[at].data(), n.data(), n.size()))) at++;
+    if (at < es.size()) {
+        if (value) es[at].replace(n.size() + 1, ustring::npos, v);   /* keeps the name's spelling */
+        else es.erase(es.begin() + (ptrdiff_t)at);
+    } else {
+        if (!value) return ST_SUCCESS;   /* nothing to remove (as Windows) */
+        if (n[0] != u'=') for (at = 0; at < es.size() && !sorts_after(es[at], n); ) at++;
+        es.insert(es.begin() + (ptrdiff_t)at, n + u"=" + v);
     }
-    if (!found && !value) return ST_SUCCESS;   /* nothing to remove (as Windows) */
-    if (!found) out.push_back(n + u"=" + v);
-    WCHAR *b = alloc_block(out);
+    WCHAR *b = alloc_block(es);
     if (!b) return ST_NO_MEMORY;
     free_block(cur_env);
     *env = b;
     return ST_SUCCESS;
+}
+/* env NULL or *env NULL: the process environment; else the block, replaced by a new one (the old
+ * one is freed). value NULL removes the variable. A '=' past the name's first character is invalid.
+ * An unreadable block raises, as in RtlExpandEnvironmentStrings; RtlQueryEnvironmentVariable returns the status (Win11 26100). */
+static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_STRING *name, const UNICODE_STRING *value)
+{
+    bool bad_env = false;
+    const NTSTATUS st = set_variable(env, name, value, &bad_env);
+    if (bad_env) tt_raise_av(false);
+    return st;
 }
 
 /* %NAME% replaced by its value (unknown names and an unfinished % stay as they are), into dst (count characters)
@@ -272,11 +296,13 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WC
     if (src_len && (!src || src_len > SIZE_MAX / sizeof(WCHAR) || !tt_probe_read_range(src, src_len * sizeof(WCHAR), &pst)))
         return src ? pst : ST_ACCESS_VIOLATION;
     if (dst && count && (count > SIZE_MAX / sizeof(WCHAR) || !tt_probe_write_range(dst, count * sizeof(WCHAR), &pst))) return pst;
-    ustring s(src_len ? (const char16_t *)src : u"", src_len);
-    size_t left = count;
+    size_t left = count, need;
     bool bad_env = false;
-    size_t need = expand_into(env, s.data(), s.size(), dst, left, &bad_env);
-    if (bad_env) return ST_ACCESS_VIOLATION;
+    {
+        ustring s(src_len ? (const char16_t *)src : u"", src_len);
+        need = expand_into(env, s.data(), s.size(), dst, left, &bad_env);
+    }
+    if (bad_env) { tt_raise_av(false); return ST_ACCESS_VIOLATION; }
     if (len) *len = need;
     return left ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
 }
@@ -290,11 +316,13 @@ static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings_U(const WCHAR *env, const 
     if (len && !tt_probe_write_range(len, sizeof *len, &pst)) return pst;
     if (su.Length && !tt_probe_read_range(su.Buffer, su.Length, &pst)) return pst;
     if (du.Buffer && du.MaximumLength && !tt_probe_write_range(du.Buffer, du.MaximumLength, &pst)) return pst;
-    ustring s(su.Length ? (const char16_t *)su.Buffer : u"", su.Length / 2);
-    size_t left = du.MaximumLength / 2;
+    size_t left = du.MaximumLength / 2, need;
     bool bad_env = false;
-    size_t need = expand_into(env, s.data(), s.size(), du.Buffer, left, &bad_env);
-    if (bad_env) return ST_ACCESS_VIOLATION;
+    {
+        ustring s(su.Length ? (const char16_t *)su.Buffer : u"", su.Length / 2);
+        need = expand_into(env, s.data(), s.size(), du.Buffer, left, &bad_env);
+    }
+    if (bad_env) { tt_raise_av(false); return ST_ACCESS_VIOLATION; }
     if (len) *len = (ULONG)(need * 2);
     if (!left || need > MAX_USTR_CHARS) return ST_BUFFER_TOO_SMALL;
     dst->Length = (USHORT)((need - 1) * 2);
