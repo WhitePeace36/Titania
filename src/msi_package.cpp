@@ -643,6 +643,8 @@ struct Formatter {
     int valid_keys = 0;
     int empty_keys = 0;
     int bad_keys = 0;
+    int blank_keys = 0;     /* values that are empty or only backslashes, outside of dropped groups */
+    bool dropped = false;   /* a {group} or {{comment}} was left out */
 
     static bool is_field_idx(const ustr &k, int &n)
     {
@@ -693,6 +695,7 @@ struct Formatter {
                     size_t j = s.find(u']', i + 3);
                     if (j != ustr::npos) {
                         out += s[i + 2];
+                        blank_keys += s[i + 2] == u'\\';
                         valid_keys++;
                         i = j;
                         continue;
@@ -723,6 +726,7 @@ struct Formatter {
                 if (eval_key(inner, v)) {
                     valid_keys++;
                     if (v.empty()) empty_keys++;
+                    blank_keys += v.find_first_not_of(u'\\') == ustr::npos;
                     out += v;
                 } else {
                     bad_keys++;
@@ -733,17 +737,20 @@ struct Formatter {
                 size_t j = s.find(u"}}", i + 2);
                 if (j != ustr::npos) {
                     i = j + 1;
+                    dropped = true;
                 } else {
                     raw_braces = true;
                     out += u"{{";
                     i++;
                 }
             } else if (!raw_braces && c == u'{') {
-                if (i + 1 < s.size() && s[i + 1] == u'}') { i++; continue; }
+                if (i + 1 < s.size() && s[i + 1] == u'}') { i++; dropped = true; continue; }
                 size_t j = s.find(u'}', i + 1);
                 if (j == ustr::npos) { out += c; continue; }
                 Formatter sub{ p, rec, pkg_pass, has_pkg };
                 ustr inner = sub.run(s.substr(i + 1, j - i - 1), true, depth + 1);
+                dropped |= sub.dropped || sub.empty_keys > 0;
+                if (sub.empty_keys == 0) blank_keys += sub.blank_keys;
                 if (has_pkg && sub.empty_keys > 0) {
                     /* with a package, any empty evaluated field/property inside {...} drops the group */
                 } else if (sub.valid_keys == 0 || sub.bad_keys > 0) out += u"{" + inner + u"}";
@@ -2643,15 +2650,19 @@ static bool cut_name(Package *p, const char *table, const ustr &row, int root, c
 {
     return (key + name).find(u'\0') != ustr::npos && skip_row(p, table, row, root, key, "a NUL in its key or name");
 }
-/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value would make it another key,
- * mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not recorded.) */
+/* the key of a row that deletes a tree; false: such a row deletes nothing. A property without a value (or "\") would make it another
+ * key, mostly one above (Key `[UNDEFINED]`: all of HKCU, bug); in a group, {\[X]}, it is meant to go. (Windows' answer is not
+ * recorded.) A value that ends in a backslash still names its key */
 static bool tree_key(Package *p, const char *table, const ustr &row, int root, ustr raw, ustr &key)
 {
     auto gap = [](const ustr &s) { return s.empty() || s.front() == u'\\' || s.back() == u'\\' || s.find(u"\\\\") != ustr::npos; };
     while (!raw.empty() && raw.back() == u'\\') raw.pop_back();
     Formatter f{ p, nullptr, true, true };
     key = f.run(raw);
-    if (!f.empty_keys && tt_reg_names_a_key(key) && (key == raw || !gap(key))) return true;
+    if (!f.blank_keys && tt_reg_names_a_key(key) && (!f.dropped || !gap(key))) {
+        while (key.back() == u'\\') key.pop_back();
+        return true;
+    }
     return !skip_row(p, table, row, root, key, "the name of the tree to delete is not complete");
 }
 

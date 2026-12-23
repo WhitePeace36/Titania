@@ -5351,7 +5351,8 @@ static int test_key_names(void)
         { 3, "[UserSID]", "-" }, { 1, "Software\\TitaniaOther[[GOOD]]", "-" }, { 1, "Software\\[NOPROP]TitaniaOther", "-" }, { 1, "Software\\TitaniaOther[NOPROP]\\sub", "-" },
         { 1, "Software\\TitaniaOther[~]zz", "V" }, { 1, "Software\\TitaniaOther", "V[~]zz" },
         { 1, "Software\\Titania[GOOD]", "-", TRUE }, { 1, "Software\\TitaniaGone\\", "-", TRUE }, { 1, "Software\\[GOOD2]\\sub", "-", TRUE },
-        { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE } };
+        { 1, "Software\\[GOOD2]\\", "-", TRUE }, { 1, "Software\\TitaniaGone{\\[NOPROP]}", "-", TRUE },
+        { 1, "[ENDS]", "-", TRUE }, { 1, "[ENDS]\\sub", "-", TRUE }, { 1, "Software[SLASH]", "-" }, { 1, "Software\\{[NOPROP]}", "-" } };
     char pkg[MAX_PATH]; need_own_prefix();
     GetTempPathA(MAX_PATH - 16, testdir); path(pkg, "names.msi"); MsiSetInternalUI(INSTALLUILEVEL_NONE, NULL);
     for (int c = 0; c < (int)(sizeof in / sizeof *in); c++) for (int removal = 0; removal < 2; removal++) {
@@ -5361,7 +5362,7 @@ static int test_key_names(void)
             for (int up = 0; up < 2; up++) { CHECK(!RegCreateKeyExA(i & 2 ? HKEY_LOCAL_MACHINE : HKEY_CURRENT_USER, sub, 0, NULL, 0, KEY_ALL_ACCESS | (i & 4 ? KEY_WOW64_64KEY : KEY_WOW64_32KEY), NULL, &k, NULL) && !RegSetValueExA(k, "V", 0, REG_SZ, (const BYTE *)"whole", 6)); RegCloseKey(k); *strrchr(sub, '\\') = 0; }
         }
         DeleteFileA(pkg); CHECKR(MsiOpenDatabaseA(pkg, MSIDBOPEN_CREATE, &db), 0); create_schema(db);
-        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'" };
+        static const char *const props[] = { "'ProductCode', '" PRODUCT "'", "'ProductName', 'Titania names'", "'ProductVersion', '1.0.0'", "'Manufacturer', 'Titania'", "'ProductLanguage', '1033'", "'GOOD', 'Gone'", "'GOOD2', 'TitaniaGone'", "'ENDS', 'Software\\TitaniaGone\\'", "'SLASH', '\\'" };
         for (int i = 0; i < (int)(sizeof props / sizeof *props); i++) sqlf(db, "INSERT INTO `Property` (`Property`, `Value`) VALUES (%s)", props[i]);
         sql(db, "INSERT INTO `Directory` (`Directory`, `Directory_Parent`, `DefaultDir`) VALUES ('TARGETDIR', '', 'SourceDir')");
         sql(db, "INSERT INTO `Component` (`Component`, `ComponentId`, `Directory_`, `Attributes`) VALUES ('C', '" COMP_MAIN "', 'TARGETDIR', 0)");
