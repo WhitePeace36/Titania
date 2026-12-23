@@ -4211,17 +4211,17 @@ static void timer_wake_locked(void)
         syscall(SYS_futex, &timer_seq, FUTEX_WAKE_PRIVATE, 1, NULL, NULL, 0);
     }
 }
+/* A thread that cannot be made is tried again at the next arming of any timer (bug: it was taken for started, and no timer of
+ * the process signalled any more) */
+static void timer_start_locked(void)
+{
+    pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&a, 128 << 10);
+    timer_started = !pthread_create(&th, &a, timer_main, NULL);
+    pthread_attr_destroy(&a);
+}
 static void timer_insert_locked(tt_object *o)
 {
-    bool just_started = false;
-    if (!timer_started) {
-        timer_started = true;
-        just_started = true;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_attr_setstacksize(&a, 128 << 10);
-        pthread_create(&th, &a, timer_main, NULL);
-        pthread_attr_destroy(&a);
-    }
     if (timer_heap_n == timer_heap_cap) {
         size_t ncap = timer_heap_cap ? timer_heap_cap * 2 : 64;
         tt_object **nh = (tt_object **)realloc(timer_heap, ncap * sizeof *nh);
@@ -4235,13 +4235,14 @@ static void timer_insert_locked(tt_object *o)
     timer_heap_set_idx(o, idx);
     o->u.timer.listed = true;
     timer_heap_sift_up(idx);
-    if (!just_started && timer_heap[0]->u.timer.ldue < old_root) timer_wake_locked();
+    if (timer_heap[0]->u.timer.ldue < old_root) timer_wake_locked();
 }
 /* object (and page) locked: put o on this process's heap for its state's due time, or take it off */
 static void timer_sched_locked(tt_object *o)
 {
     tt_timer_state *s = tt_tms(o);
     pthread_mutex_lock(&timer_lock);
+    if (s->armed && !timer_started) timer_start_locked();
     if (!s->armed) timer_unlink_locked(o);
     else if (!o->u.timer.listed) {
         o->u.timer.ldue = s->due;

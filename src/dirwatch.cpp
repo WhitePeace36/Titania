@@ -144,7 +144,8 @@ static std::map<tt_object *, tt_dirwatch *> notify_handles;   /* FindFirstChange
 static uint32_t notify_count = 0;
 static uint64_t next_id = 1;
 static int ep = -1, wake_fd = -1;   /* wake_fd: a flush left held events to the watcher (epoll data 0) */
-static pthread_once_t once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool started;   /* atomic: the watcher runs */
 
 struct dw_dir { std::string rel; int depth; int wd; };   /* a watched directory to scan */
 
@@ -1077,22 +1078,29 @@ static void *watcher(void *)
     }
     return nullptr;
 }
-static void start()
+/* false: no thread can be made now (bug: it was taken for started, and no folder watch signalled any more) */
+static bool start()
 {
-    ep = epoll_create1(EPOLL_CLOEXEC);
-    wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    epoll_event e = {}; e.events = EPOLLIN;
-    epoll_ctl(ep, EPOLL_CTL_ADD, wake_fd, &e);
+    if (__atomic_load_n(&started, __ATOMIC_ACQUIRE)) return true;
+    tt::ScopedLock l(start_lock);
+    if (started) return true;
+    if (ep < 0) {
+        ep = epoll_create1(EPOLL_CLOEXEC);
+        wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+        epoll_event e = {}; e.events = EPOLLIN;
+        epoll_ctl(ep, EPOLL_CTL_ADD, wake_fd, &e);
+    }
     pthread_t t; pthread_attr_t a; pthread_attr_init(&a);
     pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 256 << 10);
-    pthread_create(&t, &a, watcher, nullptr);
+    __atomic_store_n(&started, !pthread_create(&t, &a, watcher, nullptr), __ATOMIC_RELEASE);
     pthread_attr_destroy(&a);
+    return started;
 }
 
 /* build a watch tree outside dw_lock (may recurse up to MAX_SUBDIRS dirs) */
 static tt_dirwatch *watch_build(const char *root, bool subtree, DWORD filter)
 {
-    pthread_once(&once, start);
+    if (!start()) return nullptr;
     int ino = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (ino < 0) return nullptr;
     tt_dirwatch *w = new (std::nothrow) tt_dirwatch();

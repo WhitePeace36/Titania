@@ -527,6 +527,7 @@ DWORD WINAPI worker_main(void *arg)
         if (long_run) p->long_running--;
     }
 }
+void injector_kick(void);
 /* starts n workers of p (p->lock not held; their count and references are taken already) */
 void start_workers(tp_pool *p, int n)
 {
@@ -548,6 +549,7 @@ void start_workers(tp_pool *p, int n)
             p->workers -= left;
             pthread_mutex_unlock(&p->lock);
             pool_unref(p, left);
+            injector_kick();   /* it tries again while jobs wait (bug: they waited for the next submit) */
             break;
         }
     }
@@ -562,7 +564,7 @@ int reserve_workers_locked(tp_pool *p, int want)
 }
 /* the injector: a host thread that adds workers to private pools whose queue does not move */
 pthread_cond_t inject_cond = PTHREAD_COND_INITIALIZER;
-bool injector_started;
+bool injector_started, injector_failed;   /* failed (atomic): its thread could not be made */
 bool injector_ticking;   /* atomic: it looks at every pool again within INJECT_NS / 2, no kick needed */
 void *injector_main(void *)
 {
@@ -614,9 +616,9 @@ void injector_kick(void)
     if (__atomic_load_n(&injector_ticking, __ATOMIC_SEQ_CST)) return;
     pthread_mutex_lock(&pools_lock);
     if (!injector_started) {
-        injector_started = true;
         pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_create(&th, &a, injector_main, nullptr); pthread_attr_destroy(&a);
+        injector_started = !pthread_create(&th, &a, injector_main, nullptr); pthread_attr_destroy(&a);   /* (else at the next kick) */
+        __atomic_store_n(&injector_failed, !injector_started, __ATOMIC_RELAXED);
     }
     pthread_cond_signal(&inject_cond);
     pthread_mutex_unlock(&pools_lock);
@@ -874,6 +876,7 @@ void *timer_main(void *)
     pthread_mutex_lock(&t_lock);
     for (;;) {
         int64_t now = mono_ns();
+        bool kick = false;
         while (timers && !timers->empty() && (*timers)[0]->due_ns <= now) {
             timer_entry *t = (*timers)[0];
             if (uint64_t left = t->due_ft ? tt_timer_left_100ns(t->due_ft) : 0) {   /* the program does not read that time yet: the next tick */
@@ -896,8 +899,9 @@ void *timer_main(void *)
                 theap_remove(*timers, t);
             }
         }
-        if (!fire.empty()) {
+        if (!fire.empty() || kick) {
             pthread_mutex_unlock(&t_lock);
+            if (kick) injector_kick();
             for (item_owner *o : fire) submit(o, nullptr, nullptr, true);
             fire.clear();
             pthread_mutex_lock(&t_lock);
@@ -917,14 +921,16 @@ void *timer_main(void *)
     }
     return nullptr;
 }
-void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0)
+/* -> disarmed: the period it had */
+DWORD timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t due_ft = 0)
 {
     pthread_mutex_lock(&t_lock);
     if (!armed || t->dead) {
+        DWORD had = t->period_ms;
         t->armed = false; t->is_set = false; t->due_ft = 0;
         if (timers && t->heap_idx >= 0) theap_remove(*timers, t);
         pthread_mutex_unlock(&t_lock);
-        return;
+        return had;
     }
     if (!timers) timers = new std::vector<timer_entry *>();
     int64_t old_root = timers->empty() ? INT64_MAX : (*timers)[0]->due_ns;
@@ -935,14 +941,20 @@ void timer_arm(timer_entry *t, int64_t due_ns, DWORD period, bool armed, int64_t
     if (t->heap_idx >= 0) theap_update(*timers, t);
     else theap_push(*timers, t);
     bool wake = (*timers)[0]->due_ns < old_root;
-    if (!timer_thread_started) {
-        timer_thread_started = true;
-        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
-        pthread_create(&th, &a, timer_main, nullptr); pthread_attr_destroy(&a);
-        wake = false;
-    }
     pthread_mutex_unlock(&t_lock);
     if (wake) pthread_cond_signal(&t_cond);
+    return 0;
+}
+/* false: no thread can be made (bug: it was taken for started, and no pool timer of the process fired from then on) */
+bool timer_thread_start(void)
+{
+    if (__atomic_load_n(&timer_thread_started, __ATOMIC_ACQUIRE)) return true;
+    tt::ScopedLock l(t_lock);
+    if (!timer_thread_started) {
+        pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+        __atomic_store_n(&timer_thread_started, !pthread_create(&th, &a, timer_main, nullptr), __ATOMIC_RELEASE); pthread_attr_destroy(&a);
+    }
+    return timer_thread_started;
 }
 void timer_forget(timer_entry *t)
 {
@@ -1523,7 +1535,7 @@ static void destroy_timer(item_owner *o)
 static WINAPI tp_timer *tt_CreateThreadpoolTimer(TP_TIMER_CALLBACK cb, void *ctx, const callback_env *env)
 {
     if (!cb || !env_valid_priority(env)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tp_timer *t = new (std::nothrow) tp_timer();
+    tp_timer *t = timer_thread_start() ? new (std::nothrow) tp_timer() : nullptr;
     if (!t) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     t->owner.kind = 'T'; t->owner.cb = (void *)cb; t->owner.ctx = ctx; t->owner.run = run_timer; t->owner.destroy = destroy_timer; t->owner.free_mem = free_timer;
     t->entry.owner = &t->owner;
