@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <setjmp.h>
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
@@ -1407,8 +1408,9 @@ static void play_into_grabbers(const WCHAR *file, BYTE r, BYTE g_, BYTE b, doubl
     if (!(f > hz * 0.95 && f < hz * 1.05)) printf("  %ls: tone %.1f Hz (%d frames at %u Hz)\n", file, f, ga.pcm_frames, rate);
     CHECK(gv.starts >= 1 && gv.clocks >= 1 && gv.stops >= 1);
     CHECK(IMFMediaSession_Close(s) == S_OK && wait_event((IMFMediaEventGenerator *)s, MESessionClosed, 5000, NULL) == S_OK);
-    CHECK(gv.shutdowns == 1 && ga.shutdowns == 1);   /* Close shuts the activated sinks down */
+    CHECK(gv.shutdowns == 0 && ga.shutdowns == 0);   /* Close leaves the activated sinks alone, Shutdown shuts them down (row msclose.*, 26100) */
     IMFMediaSession_Shutdown(s);
+    CHECK(gv.shutdowns == 1 && ga.shutdowns == 1);
     IMFMediaSession_Release(s);
     IMFMediaSource_Shutdown(src);
     IMFMediaSource_Release(src);
@@ -3059,6 +3061,21 @@ static HRESULT WINAPI rsc_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
 }
 static IMFAsyncCallbackVtbl rsc_vtbl = { rsc_qi, rsc_addref, rsc_release, rsc_params, rsc_invoke };
 
+/* an access violation on this thread, caught */
+static jmp_buf av_jmp;
+static LONG CALLBACK on_av(PEXCEPTION_POINTERS ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION) longjmp(av_jmp, 1);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#define RAISES(call) do { \
+    void *veh_ = AddVectoredExceptionHandler(1, on_av); \
+    volatile int raised_ = 1; \
+    if (!setjmp(av_jmp)) { (void)(call); raised_ = 0; } \
+    RemoveVectoredExceptionHandler(veh_); \
+    if (!raised_) { printf("FAIL line %d: no access violation: %s\n", __LINE__, #call); fails++; } \
+} while (0)
+
 static void test_archive_sinks_basic(void)
 {
     HMODULE hmf = GetModuleHandleA("mf.dll");
@@ -3094,17 +3111,18 @@ static void test_archive_sinks_basic(void)
 
     /* invalid argument checks */
     CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
-    CHECK(pMPEG4(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    /* a refused call leaves the output as it was (rows mp4sink.*.NULL_stream, .no_types, 26100) */
+    CHECK(pMPEG4(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     sink = (IMFMediaSink *)1;
-    /* no streams is a sink without streams (Wine mf.c test_mpeg4_media_sink; E_INVALIDARG was broken()) */
-    CHECK(pMPEG4(bs, NULL, NULL, &sink) == S_OK && sink);
+    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && sink == (IMFMediaSink *)1);
     if (sink && sink != (IMFMediaSink *)1) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Release(sink); }
     sink = (IMFMediaSink *)1;
     CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
     CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
-    CHECK(p3GP(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
+    sink = (IMFMediaSink *)1;
+    CHECK(p3GP(NULL, h264, aac, &sink) == E_POINTER && sink == (IMFMediaSink *)1);
     CHECK(pMP3(bs, NULL) == E_POINTER);
-    CHECK(pMP3(NULL, &sink) == E_INVALIDARG && !sink);
+    RAISES(pMP3(NULL, &sink));   /* row mp4sink.*.line_3099, 26100 */
     CHECK(pAC3(bs, ac3, NULL) == E_POINTER);
     CHECK(pAC3(bs, NULL, &sink) == E_INVALIDARG && !sink);
     CHECK(pAC3(bs, pcm, &sink) == MF_E_INVALIDMEDIATYPE && !sink);

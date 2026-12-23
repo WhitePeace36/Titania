@@ -7,7 +7,7 @@
  * clock never runs backwards or stands, and an MFPlay callback arrives on the thread that made the player. A thread that
  * TerminateThread ends inside the program's object runs no Release and leaves nothing that others wait for.
  *
- * "wave_1440_media_lock_faults.exe <part>" runs one part only.
+ * "wave_1440_media_lock_faults.exe <part>" runs one part only, "directshow" and "mediafoundation" one half.
  */
 #define COBJMACROS
 #define INITGUID
@@ -25,6 +25,7 @@
 #include <mfreadwrite.h>
 #include <mfplay.h>
 #include <mfmediaengine.h>
+#pragma GCC diagnostic error "-Wunused-function"   /* a part that is missing in g_parts */
 #include <setjmp.h>
 #include <stdio.h>
 #include <string.h>
@@ -3156,34 +3157,46 @@ static void part_audio_late_marker(void)
     audio_close();
 }
 
-static const struct { const char *name; void (*fn)(void); } g_parts[] = {
-#define P(x) { #x, part_##x }
-    P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
-    P(graph_names), P(run_stop), P(run_stop_pausing), P(pause_run_pausing), P(graph_last_release), P(run_pause), P(run_stop_inside), P(run_stop_window),
-    P(render_window), P(stop_inside_stop), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(seek_last_release), P(notify_window),
-    P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order), P(filter_run_cueing), P(seek_cueing),
-    P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
-    P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
-    P(reader_raises), P(source_pause_raises), P(source_stop_raises), P(source_position), P(source_window), P(resolver_window), P(grabber_sink_window), P(file_sink_leaks), P(file_sink_window),
-    P(sink_last_release), P(clock_last_release), P(audio_start_order), P(audio_gap), P(audio_pause_inside), P(dmo_receive_raises), P(dmo_stop_raises), P(dmo_flush_raises), P(dmo_stop_receive), P(pin_connect_raises), P(ended),
-    P(mfplay_window), P(mfplay_sta), P(mfplay_modal), P(engine_window), P(engine_last_release), P(event_queue_window), P(render_small), P(mf_render_small), P(audio_rate), P(audio_late), P(audio_readers), P(audio_late_marker),
+/* The parts, each in one half. "wave_1440_media_lock_faults.exe directshow" and "... mediafoundation" run one half each, for two
+ * run lines side by side; without an argument all of them run. */
+enum { DIRECTSHOW = 1, MEDIAFOUNDATION = 2 };
+static const struct { const char *name; void (*fn)(void); int half; } g_parts[] = {
+#define DS(x) { #x, part_##x, DIRECTSHOW }
+#define MF(x) { #x, part_##x, MEDIAFOUNDATION }
+    DS(filter), DS(vmr_config), DS(vmr_size), DS(vmr_position), DS(evr), DS(video_samples), DS(audio_samples), DS(grabber), DS(async_reader),
+    DS(graph_names), DS(run_stop), DS(run_stop_pausing), DS(pause_run_pausing), DS(graph_last_release), DS(run_pause), DS(run_stop_inside), DS(run_stop_window),
+    DS(render_window), DS(stop_inside_stop), DS(paused_state_window), DS(eos_clock_raises), DS(render_file), DS(event_window), DS(stream_thread_window), DS(stop_full_renderer), DS(seek_last_release), DS(notify_window),
+    DS(run_state_window), DS(run_state_reenter), DS(run_release_now), DS(run_release_loop), DS(filter_run_order), DS(filter_run_cueing), DS(seek_cueing),
+    MF(queue_alloc), MF(queue_serial), MF(queue_shared), MF(queue_mmcss), MF(queue_timer), MF(queue_periodic), MF(queue_leaks), MF(queue_window),
+    MF(stream_raises), MF(file_stream), MF(reader), MF(source_raises), MF(grabber_sink_raises), MF(sink_events), MF(sink_events_reenter), MF(file_sink_raises),
+    MF(reader_raises), MF(source_pause_raises), MF(source_stop_raises), MF(source_position), MF(source_window), MF(resolver_window), MF(grabber_sink_window), MF(file_sink_leaks), MF(file_sink_window),
+    MF(sink_last_release), MF(clock_last_release), MF(audio_start_order), MF(audio_gap), MF(audio_pause_inside), DS(dmo_receive_raises), DS(dmo_stop_raises), DS(dmo_flush_raises), DS(dmo_stop_receive), DS(pin_connect_raises),
+    MF(ended), MF(mfplay_window), MF(mfplay_sta), MF(mfplay_modal), MF(engine_window), MF(engine_last_release), MF(event_queue_window), DS(render_small), MF(mf_render_small), MF(audio_rate), MF(audio_late), MF(audio_readers), MF(audio_late_marker),
 };
 
 int main(int argc, char **argv)
 {
     HRESULT hr;
+    const char *only = argc > 1 ? argv[1] : NULL;
+    const int half = only && !strcmp(only, "directshow") ? DIRECTSHOW : only && !strcmp(only, "mediafoundation") ? MEDIAFOUNDATION : 0;
+    if (half) only = NULL;
+    for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {   /* a part in neither half would be lost, one in both (or twice in the table) runs twice */
+        int halves = g_parts[i].half;
+        for (size_t k = 0; k < i; k++) if (!strcmp(g_parts[k].name, g_parts[i].name)) halves = DIRECTSHOW | MEDIAFOUNDATION;
+        if (halves != DIRECTSHOW && halves != MEDIAFOUNDATION) { g_fail++; printf("FAIL: part %s is in %s\n", g_parts[i].name, halves ? "both halves" : "neither half"); }
+    }
     CoInitializeEx(NULL, COINIT_MULTITHREADED);
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
-    CHECK(hr == S_OK, "MFStartup %#lx", hr);
+    if (half != DIRECTSHOW || hr != S_OK) CHECK(hr == S_OK, "MFStartup %#lx", hr);   /* counted in one half */
     g_bad = VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
     AddVectoredExceptionHandler(1, on_fault);
     g_sending = CreateEventW(NULL, FALSE, FALSE, NULL);
     for (size_t i = 0; i < sizeof g_parts / sizeof *g_parts; i++) {
-        if (argc > 1 && strcmp(argv[1], g_parts[i].name)) continue;
+        if ((only && strcmp(only, g_parts[i].name)) || (half && !(g_parts[i].half & half))) continue;
         g_part = g_parts[i].name;
         g_parts[i].fn();
     }
-    CHECK(*g_part, "no part '%s'", argc > 1 ? argv[1] : "");
+    if (half != MEDIAFOUNDATION || !*g_part) CHECK(*g_part, "no part '%s'", only ? only : "");
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (!g_fail) printf("wave_1440_media_lock_faults OK\n");
     fflush(stdout);
