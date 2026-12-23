@@ -79,7 +79,10 @@ class Pad:
     def __init__(self, node, hdr):
         os.makedirs(f"{d}/input", exist_ok=True)
         self.path = f"{d}/input/{node}"; self.hdr = hdr; self.conns = []
-        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.bind(self.path); self.s.listen(8); self.s.setblocking(False)
+        # under its name only once it listens: a program that saw the node before that was refused, and nothing told it to
+        # try again (the pads stayed missing)
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); self.s.bind(f"{d}/new-{node}"); self.s.listen(8); self.s.setblocking(False)
+        os.rename(f"{d}/new-{node}", self.path)
     def poll(self):
         try:
             while True:
