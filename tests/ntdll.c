@@ -4540,7 +4540,7 @@ static void test_known_dlls(void)
             HMODULE u32 = GetModuleHandleA("user32.dll");
             if (!u32) u32 = LoadLibraryA("user32.dll");
             void *uview = NULL; SIZE_T uvsz = 0;
-            CHECK(u32 != NULL && pNtMapViewOfSection(sec, GetCurrentProcess(), &uview, 0, 0, NULL, &uvsz, 2, 0, PAGE_READONLY) == 0 && uview != NULL);
+            CHECK(u32 != NULL && pNtMapViewOfSection(sec, GetCurrentProcess(), &uview, 0, 0, NULL, &uvsz, 2, 0, PAGE_READONLY) == 0x40000003 /* Windows 26100: sweep274 user32.dll KnownDlls_section */ && uview != NULL);
             if (u32 && uview) {
                 const BYTE *vb = (const BYTE *)uview, *mb = (const BYTE *)u32;
                 const IMAGE_NT_HEADERS *vnt = (const IMAGE_NT_HEADERS *)(vb + ((const IMAGE_DOS_HEADER *)vb)->e_lfanew);
@@ -4557,7 +4557,7 @@ static void test_known_dlls(void)
 #ifdef _WIN64
                         CHECK(!memcmp(vb + va, mb + va, sz));
 #else
-                        /* i386: apply .reloc delta (mb - vb) to a copy of view .text -> byte-for-byte parity */
+                        /* i386: apply .reloc delta (from the ImageBase of the view's header: Windows 26100, sweep274) to a copy of view .text -> byte-for-byte parity */
                         BYTE *copy = (BYTE *)malloc(sz);
                         CHECK(copy != NULL);
                         if (copy) {
@@ -4565,7 +4565,7 @@ static void test_known_dlls(void)
                             const IMAGE_DATA_DIRECTORY *rd = &vnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
                             const IMAGE_DATA_DIRECTORY *mrd = &mnt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
                             CHECK(rd->VirtualAddress && rd->Size >= 8 && rd->Size < 0x20000 && rd->Size == mrd->Size);
-                            DWORD delta = (DWORD)((ULONG_PTR)mb - (ULONG_PTR)vb);
+                            DWORD delta = (DWORD)((ULONG_PTR)mb - (ULONG_PTR)vnt->OptionalHeader.ImageBase);
                             DWORD at = 0, blks = 0, bad_rel = 0;
                             while (at < rd->Size) {
                                 if (rd->Size - at < 8) { bad_rel++; break; }
@@ -4670,7 +4670,7 @@ static void test_known_dlls(void)
                             const IMAGE_DATA_DIRECTORY *rd = &mnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
                             const IMAGE_DATA_DIRECTORY *lrd = &lnth->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
                             CHECK(rd->VirtualAddress && rd->Size >= 8 && rd->Size < 0x20000 && rd->Size == lrd->Size);
-                            DWORD delta = (DWORD)((ULONG_PTR)loaded - (ULONG_PTR)b);
+                            DWORD delta = (DWORD)((ULONG_PTR)loaded - (ULONG_PTR)mnth->OptionalHeader.ImageBase);   /* the view is fixed up for its header's ImageBase (sweep274) */
                             DWORD at = 0, blks = 0, bad_rel = 0;
                             while (at < rd->Size) {
                                 if (rd->Size - at < 8) { bad_rel++; break; }

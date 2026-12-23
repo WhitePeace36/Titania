@@ -10014,3 +10014,12 @@ src/syscall.cpp                ^test_start_files_1440 warm\b
 src/util/str_is.h              ^test_start_files_1440 (images|warm)\b
 src/util/pe_view.h             ^(pe_checksum|test_start_files_1440 images)\b
 tests/pe_checksum_unix.cpp     ^pe_checksum\b
+# test_dll_headers_1440: loader entries, image views and headers of the system DLLs
+src/loader.cpp                 ^test_dll_headers_1440\b
+src/loader_api.cpp             ^test_dll_headers_1440 ldr\b
+src/loader_internal.h          ^test_dll_headers_1440 ldr\b
+src/file_map.cpp               ^test_dll_headers_1440 views\b
+src/ntdll_vm.cpp               ^test_dll_headers_1440 views\b
+src/kernel32_vm.cpp            ^test_dll_headers_1440 views\b
+src/builtin_image.h            ^test_dll_headers_1440 headers\b
+tests/test_dll_headers_1440.c  ^test_dll_headers_1440\b

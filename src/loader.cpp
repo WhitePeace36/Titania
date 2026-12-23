@@ -498,7 +498,8 @@ static void comctl32_v6_win_path(char *out, size_t outsz)
     snprintf(out, outsz, "C:\\windows\\WinSxS\\%s%016llx\\comctl32.dll", key, (unsigned long long)h);
 }
 
-static void module_link(tt_module *m, bool redirected = false)
+/* dependency: loaded because another module needs it, not by LoadLibrary */
+static void module_link(tt_module *m, bool redirected = false, bool dependency = false)
 {
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = (LDR_DATA_TABLE_ENTRY *)tt_heap_alloc(sizeof *e, true);
@@ -509,6 +510,7 @@ static void module_link(tt_module *m, bool redirected = false)
     for (const WCHAR *p = m->win_path; *p; p++) if (*p == '\\') bn = p + 1;
     make_ustr(&e->BaseDllName, bn);
     bool is_ntdll = m->builtin && strcasecmp(m->name, "ntdll.dll") == 0;
+    const bool is_kernelbase = m->builtin && !strcasecmp(m->name, "kernelbase.dll");   /* kernel32 brings it */
     ULONG flags = LDRP_IN_LEGACY_LISTS | LDRP_IN_INDEXES;
     ULONG stamp = 0;
     if (m->base) {
@@ -518,7 +520,8 @@ static void module_link(tt_module *m, bool redirected = false)
         if (TT_64 && (m->npdata > 0 || pe_dir(m->base, DIR_EXCEPTION)->Size > 0)) flags |= LDRP_IN_EXCEPTION_TABLE;
     }
     /* Win11 26100 LDR_DATA_TABLE_ENTRY.Flags & 0x000840EC:
-     * ntdll=0x0000C4 (LoadReason=0), main EXE=0x0000CC (LoadReason=4), kernel32/builtins=0x0800CC (LoadReason=4). */
+     * ntdll=0x0000C4, main EXE=0x0000CC, kernel32/builtins=0x0800CC. LoadReason (sweep274): 4 for the main EXE, kernel32
+     * and what LoadLibrary names, 0 for ntdll and what another module imports. */
     if (m == tt_main_module)
         flags |= LDRP_IMAGE_DLL | LDRP_LOAD_NOTIFICATIONS_SENT;
     else if (m->builtin)
@@ -528,10 +531,11 @@ static void module_link(tt_module *m, bool redirected = false)
     if (redirected) flags |= LDRP_REDIRECTED;
     e->Flags = flags;
     e->TimeDateStamp = stamp;
-    e->OriginalBase = m->original_base ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
+    /* the ImageBase of the header as Windows' memory manager maps it: a system DLL's is where it lies (sweep274) */
+    e->OriginalBase = m->original_base && !m->builtin ? (ULONG_PTR)m->original_base : (ULONG_PTR)m->base;
     e->LoadTime = ldr_now_filetime();
     e->BaseNameHashValue = ldr_hash_base_name(e->BaseDllName);
-    e->LoadReason = (is_ntdll || (!m->builtin && m != tt_main_module && loading_exe_imports))
+    e->LoadReason = (is_ntdll || is_kernelbase || dependency || (!m->builtin && m != tt_main_module && loading_exe_imports))
                     ? (ULONG)LoadReasonStaticDependency : (ULONG)LoadReasonDynamicLoad;
     LDR_DDAG_NODE *dag = (LDR_DDAG_NODE *)tt_heap_alloc(sizeof *dag, true);
     if (dag) {
@@ -565,7 +569,11 @@ static void module_link(tt_module *m, bool redirected = false)
 #endif
     ldr_addr_insert(e);
     m->ldr = e;
-    tt_module_sync_loadcount(m);
+    ldr_sync_refs(m);
+    if (m->builtin) {   /* sweep274: -1 for these three, 6 for every other system DLL, however often it was loaded */
+        e->LoadCount = is_ntdll || is_kernelbase || !strcasecmp(m->name, "kernel32.dll") ? 0xFFFF : 6;
+        e->ReferenceCount = 1;
+    }
     m->next = NULL;
     tt_module **pp = &tt_modules;
     while (*pp) pp = &(*pp)->next;
@@ -1563,6 +1571,7 @@ struct builtin_layout {
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
     uint32_t reloc_rva, reloc_span;
+    uint32_t no_fixups_rva;   /* no_fixups_block, in an image without a .reloc section */
     uint32_t data_rva, table_rva, table_span;
 };
 /* table: function pointers the thunks jump through (base + layout.table_rva) */
@@ -1791,6 +1800,8 @@ enum : uint32_t {
     K32_BODY_DISP_OFF   = 0x80,   /* x64 in-image kernel32!GetProcAddress shared dispatch stub (12 bytes) */
     KB_RAISE_NTCALL_OFF = 0x40,   /* kernelbase raise page: call trampoline to program-hooked ntdll exports (x64: .pdata/.xdata) */
     NT_UNWIND_RESERVE   = 176u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (176 bytes used) */
+    NO_FIXUPS_LEN       = 12u,    /* no_fixups_block */
+    RDATA_TAIL          = 16u + (TT_64 ? NT_UNWIND_RESERVE : 0u),   /* the end of .rdata: the UNWIND_INFO records, no_fixups_block */
     EMPTY_IMP_RESERVE   = 32u,    /* .rdata tail reserved for 20-byte zero IMAGE_IMPORT_DESCRIPTOR (non-ntdll, non-x64-kernelbase) */
     SH_IMP_RESERVE      = 128u,   /* shell32 .rdata tail reserved for user32.dll!WaitForInputIdle import dir + IAT */
     SH_IMP_IAT_OFF      = 0x00u,  /* IMAGE_THUNK_DATA[2] (DIR_IAT) */
@@ -2612,7 +2623,7 @@ static bool lazy_dir_measure(const char *lname, uint32_t *dir_span, uint32_t *th
     else munmap(plan.mem, plan.scratch);
     constexpr size_t PTR = sizeof(void *);
     const size_t imp_res = !strcmp(lname, "shell32") ? SH_IMP_RESERVE : EMPTY_IMP_RESERVE;
-    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + (TT_64 ? NT_UNWIND_RESERVE : 0u) + imp_res;
+    size_t dir_bytes = sizeof(IMAGE_EXPORT_DIRECTORY) + 4u * (size_t)num_funcs + 6u * n + strings + RDATA_TAIL + imp_res;
     uint32_t ds = (uint32_t)((dir_bytes + 0xFFFu) & ~(size_t)0xFFFu);
 #ifdef __x86_64__
     /* Reserve 2 extra 32-byte slots at thunk_end: shared in-image dispatcher (-64) and DllMain stub (-32). */
@@ -2675,17 +2686,25 @@ static bool decode_x64_call_thunk(const uint8_t *base, size_t size, uint32_t cal
     return tt::x64_thunk_slot(base + target, target, (int64_t)call_rva + 5, slot_out);
 }
 #endif
+/* The relocation directory of an image that needs no fix-up (x86-64: everything is RIP-relative and .data's pointers are
+ * the loader's; an image of resources): one block for the page page_rva with two IMAGE_REL_BASED_ABSOLUTE entries, the
+ * padding a linker writes. DYNAMIC_BASE without a directory says the image cannot move; on Windows every system DLL has one. */
+static void no_fixups_block(uint8_t out[NO_FIXUPS_LEN], uint32_t page_rva)
+{
+    const uint32_t block[3] = { page_rva, NO_FIXUPS_LEN, 0 };
+    memcpy(out, block, sizeof block);
+}
 static inline uint32_t rdata_empty_imp_rva(const builtin_layout &L)
 {
     return (L.dir && !L.nt_body && !L.kb_imp_rva && !L.sh_imp_rva)
-         ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - EMPTY_IMP_RESERVE) : 0u;
+         ? (L.dir_end - RDATA_TAIL - EMPTY_IMP_RESERVE) : 0u;
 }
 static inline uint32_t rdata_export_end(const builtin_layout &L)
 {
     if (L.kb_imp_rva) return L.kb_imp_rva;
     if (L.sh_imp_rva) return L.sh_imp_rva;
     if (uint32_t imp = rdata_empty_imp_rva(L)) return imp;
-    return TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : L.dir_end;
+    return L.dir_end - RDATA_TAIL;
 }
 /* Fill .rdata export directory (at L.dir_rva), .text export thunks (at L.thunk_rva), x64 .pdata (at L.pdata_rva),
  * i386 .reloc (at L.reloc_rva), and .data function table (at L.table_rva). Any output buffer may be null (for
@@ -3235,6 +3254,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         }
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
+        if (L.no_fixups_rva) {
+            uint8_t block[NO_FIXUPS_LEN];
+            no_fixups_block(block, L.dir_rva);
+            if (dir) memcpy(dir + (L.no_fixups_rva - at), block, sizeof block);
+            if (disk_sum) pe_sum_at(sum, L.no_fixups_rva, block, sizeof block);
+        }
         if (L.sh_imp_rva) {
             if (dir) sh_import_dir_fill(dir + (L.sh_imp_rva - at), L.sh_imp_rva, !sentinel_table);
             if (disk_sum) {
@@ -3711,6 +3736,8 @@ static void layout_rsrc(builtin_layout &L, uint32_t rsrc_size)
     if (L.reloc_span != 0) {
         L.reloc_rva = (uint32_t)L.size;
         L.size += L.reloc_span;
+    } else {
+        L.no_fixups_rva = L.dir_end - 16u;
     }
     L.data_rva = (uint32_t)L.size;
     L.table_rva = L.data_rva + ((L.body || L.nt_body || L.w32_data || L.u32_data || (TT_64 && L.raise)) ? 0x1000u : 0u);
@@ -3775,9 +3802,9 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.text_end = (uint32_t)L.size;
     L.dir_rva = L.text_end;
     L.dir_end = L.dir_rva + dir_span;
-    L.unwind_rva = TT_64 ? (L.dir_end - NT_UNWIND_RESERVE) : 0u;
+    L.unwind_rva = TT_64 ? (L.dir_end - RDATA_TAIL) : 0u;
     L.kb_imp_rva = (TT_64 && L.raise) ? (L.dir_end - 0x2000u) : 0u;
-    L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - (TT_64 ? NT_UNWIND_RESERVE : 0u) - SH_IMP_RESERVE) : 0u;
+    L.sh_imp_rva = !strcmp(lname, "shell32") ? (L.dir_end - RDATA_TAIL - SH_IMP_RESERVE) : 0u;
     L.size = L.dir_end;
     if (pdata_span) {
         L.pdata_rva = (uint32_t)L.size;
@@ -3794,6 +3821,12 @@ static builtin_layout layout_with_rsrc(const char *lname, bool dir_slot, std::ve
     builtin_layout L = layout_of(lname, dir_slot, 0, keep);
     if (!is_apiset_name(lname)) {
         rsrc = builtin_rsrc_build(lname, L.rsrc_rva);
+        if (!L.dir && !rsrc.empty()) {   /* no .rdata: no_fixups_block follows the resources */
+            const size_t at = (rsrc.size() + 3) & ~(size_t)3;
+            rsrc.resize(at + NO_FIXUPS_LEN);
+            no_fixups_block(rsrc.data() + at, L.rsrc_rva);
+            L.no_fixups_rva = L.rsrc_rva + (uint32_t)at;
+        }
         layout_rsrc(L, (uint32_t)rsrc.size());
     }
     return L;
@@ -4235,7 +4268,14 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     nt->OptionalHeader.SectionAlignment = 0x1000;
     /* both part of the file recognition, see image_nt_off */
     nt->OptionalHeader.FileAlignment = TT_BUILTIN_FILE_ALIGN; nt->OptionalHeader.SizeOfHeaders = TT_BUILTIN_HEADERS_SIZE;
+    /* what the DLLs of Windows 26100 say (sweep274); a loader reads an EXE's only */
+    nt->OptionalHeader.SizeOfStackReserve = 0x40000; nt->OptionalHeader.SizeOfStackCommit = 0x1000;
+    nt->OptionalHeader.SizeOfHeapReserve = 0x100000; nt->OptionalHeader.SizeOfHeapCommit = 0x1000;
     nt->OptionalHeader.NumberOfRvaAndSizes = 16;
+    if (L.no_fixups_rva) {
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].VirtualAddress = L.no_fixups_rva;
+        nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size = NO_FIXUPS_LEN;
+    }
     IMAGE_SECTION_HEADER *sec = (IMAGE_SECTION_HEADER *)(void *)((uint8_t *)&nt->OptionalHeader + sizeof(IMAGE_OPTIONAL_HEADER_N));
     auto add = [&](const char *name, uint32_t rva, uint32_t vsize, uint32_t raw_size, uint32_t chars, bool raw) {
         IMAGE_SECTION_HEADER &h = sec[nt->FileHeader.NumberOfSections++];
@@ -4245,7 +4285,7 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
     };
     if (L.rsrc_size) {
         nt->OptionalHeader.DataDirectory[DIR_RESOURCE].VirtualAddress = L.rsrc_rva;
-        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.rsrc_size;
+        nt->OptionalHeader.DataDirectory[DIR_RESOURCE].Size = L.dir || !L.no_fixups_rva ? L.rsrc_size : L.no_fixups_rva - L.rsrc_rva;
     }
     if (!L.dir) {   /* a header page, and a DLL's .rsrc */
         if (L.rsrc_span) add(".rsrc", L.rsrc_rva, L.rsrc_size, L.rsrc_span, 0x40000040 /* initialized data, read */, true);
@@ -5009,7 +5049,7 @@ extern "C" bool tt_manual_builtin_fault(void *ucv, uintptr_t pc)
 /* A builtin module gets a small fake image (valid MZ/PE headers; the base DLLs an export
  * directory) so that HMODULE-based APIs and code that peeks at headers behave. GetProcAddress and imports are
  * served from the registry. */
-static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr)
+static tt_module *builtin_module(const char *lname_noext, const char *stands_for = nullptr, bool dependency = true)
 {
     if (!strcmp(lname_noext, "win32u")) tt_win32u_init();
     const bool cc6 = is_comctl32_v6_lname(lname_noext);
@@ -5352,7 +5392,7 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     m->tls_index = -1;
     m->refcount = 1;
     m->initialized = true;
-    module_link(m, cc6);
+    module_link(m, cc6, dependency);
     if (cc6) __atomic_store_n(&comctl32_v6_mod, m, __ATOMIC_RELEASE);
     else if (!strcmp(lname_noext, "comctl32")) __atomic_store_n(&comctl32_v5_mod, m, __ATOMIC_RELEASE);
     /* initialised as it is loaded: on the initialisation order list now, KERNELBASE before kernel32 as on Windows
@@ -6087,7 +6127,7 @@ static bool coreclr_il_image(tt_module *m)
     return tt::find_module_by_name_locked("coreclr.dll") != nullptr;
 }
 
-tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
+tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked, bool dependency)
 {
     DWORD dummy; if (!err) err = &dummy;
     if (!name) { *err = ERROR_MOD_NOT_FOUND; return NULL; }
@@ -6129,10 +6169,17 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
     bool allow_sys_builtin = !eff_lf || (eff_lf & 0x800) || known;
     bool builtin_only_dll = is_builtin_only(lname);
     bool proxy_builtin = builtin_only_dll && is_proxy_eligible_builtin(lname);
-    auto take = [&](tt_module *m) {
+    auto add_ref = [&](tt_module *m) {
         int prev = m->refcount++;
-        tt_module_sync_loadcount(m);
-        if (m->builtin && prev == 0) { builtin_listed(m, true); notify_dll(m, 1); }
+        ldr_sync_refs(m);
+        if (!m->builtin || prev != 0) return;
+        /* released by its last user before: a new load, with its own reason (LoadTime: builtin_listed) */
+        if (m->ldr) m->ldr->LoadReason = (ULONG)(dependency ? LoadReasonStaticDependency : LoadReasonDynamicLoad);
+        builtin_listed(m, true);
+        notify_dll(m, 1);
+    };
+    auto take = [&](tt_module *m) {
+        add_ref(m);
         if (!keep_locked || m->builtin) pthread_mutex_unlock(&tt_loader_lock);
         return m;
     };
@@ -6214,7 +6261,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                             o = tt::find_module_by_addr_locked(ib);
                     }
                     free(rp);
-                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+                    if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
                 }
             }
         }
@@ -6308,7 +6355,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                     o = tt::find_module_by_addr_locked(ib);
             }
             free(rp);
-            if (o && !o->builtin && !module_dying(o)) { o->refcount++; tt_module_sync_loadcount(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
+            if (o && !o->builtin && !module_dying(o)) { o->refcount++; ldr_sync_refs(o); free(stands_for); if (!keep_locked) pthread_mutex_unlock(&tt_loader_lock); return o; }
         }
         TT_TRACE("loading native %s from %s\n", name, path);
         /* Microsoft's 64-bit XAudio2 2.0-2.7 keeps heap pointers in 43 bits (Windows 7's 8 TB user space): it runs on the
@@ -6378,7 +6425,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
             /* nothing to initialise, ever: init_module_rec leaves it off InInitializationOrderModuleList and without
              * LDRP_PROCESS_ATTACH_CALLED (Windows; bug: it joined the list with no DllMain run) */
             if (no_resolve) m->initialized = true;
-            module_link(m);
+            module_link(m, false, dependency);
             /* Win11 26100 keeps LoadReason == LoadReasonDynamicLoad (4) for DONT_RESOLVE_DLL_REFERENCES. */
             if (sxs_redirect && m->ldr) __atomic_fetch_or(&m->ldr->Flags, LDRP_REDIRECTED, __ATOMIC_RELEASE);
             bool skip_imports = m->exe_as_library || steam_redirect(m, path);   /* Proton's lsteamclient bridge for the Windows Steam client */
@@ -6456,7 +6503,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
         }
     } else if (((builtin_group(lname) && ovr != OVR_NATIVE_ONLY) && (by_path || allow_sys_builtin)) || only_builtin) {
         const char *blname = comctl32_v6 ? "comctl32_v6" : lname;
-        if ((m = builtin_by_lname(blname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) { builtin_listed(m, true); notify_dll(m, 1); } }   /* by path: loaded already */
+        if ((m = builtin_by_lname(blname))) add_ref(m);   /* by path: loaded already */
         else {
             if (!strcmp(blname, "shell32")) {
                 for (const char *dep : { "win32u", "user32" }) {
@@ -6466,7 +6513,7 @@ tt_module *tt_load_library_impl(const char *name, DWORD *err, bool keep_locked)
                     }
                 }
             }
-            m = builtin_module(blname, ags_file);
+            m = builtin_module(blname, ags_file, dependency);
             new_builtin = true;
             if (m) notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
@@ -6600,7 +6647,7 @@ static void *resolve_forwarder_target(tt_module *m, const char *dll, const char 
             }
         } else if (t && t != m && fwd_sink && !t->initialized) {
             t->refcount++;
-            tt_module_sync_loadcount(t);
+            ldr_sync_refs(t);
             fwd_sink->push_back({ owner, t, false });
         }
     }
@@ -8631,7 +8678,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
         DWORD err = 0;
         tt_module *prev_importer = sxs_importer;
         sxs_importer = m;   /* its manifest's assemblies come first for its imports */
-        tt_module *dep = tt_load_library(dll, &err);
+        tt_module *dep = tt_load_library_impl(dll, &err, false, true);
         sxs_importer = prev_importer;
         if (dep && dep != m) loaded_deps.push_back(dep);
         PE_ULONG_PTR *iat = ((PE_ULONG_PTR*)rva(m, d->FirstThunk));
@@ -8720,7 +8767,7 @@ bool tt_loader::resolve_imports(tt_module *m, DWORD *err)
                 ld->from = from_dag;
                 csl_append(&from_dag->DependenciesTail, &ld->to_entry);
                 csl_append(&to_dag->IncomingDependenciesTail, &ld->from_entry);
-                tt_module_sync_loadcount(dep);
+                ldr_sync_refs(dep);
             }
         }
     }

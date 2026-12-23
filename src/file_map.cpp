@@ -6,6 +6,7 @@
 #include "util/rwlock.h"
 #include "util/fd_io.h"
 #include "nt_internal.h"
+#include "builtin_image.h"
 #include <map>
 #include <unordered_map>
 extern bool tt_fd_path(int fd, std::string *out);
@@ -19,7 +20,9 @@ extern bool tt_fd_path(int fd, std::string *out);
  * The .NET runtime reads assemblies this way (mscorlib.dll's metadata through a flat view was
  * garbage: "mscorlib.dll could not be opened"). The views are private copies: nothing writes back
  * to the file. */
+namespace tt_loader { bool in_system_dir(const char *unix_path); }   /* loader.cpp */
 uintptr_t tt_max_app_address(void);
+void tt_memory_set_alloc_prot(void *alloc_base, DWORD prot);   /* kernel32_vm.cpp */
 void *tt_vm_map(void *addr, size_t size, int prot, unsigned flags);   /* kernel32.cpp */
 void tt_vm_unmap(void *addr, size_t size);
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);   /* kernel32_vm.cpp */
@@ -156,6 +159,27 @@ bool apply_image_relocations(uint8_t *dst, size_t img_size, uint32_t pe, uint16_
     return true;
 }
 
+/* Where a view of a built-in DLL's file in the system folder, or of its \KnownDlls section (a memfd with the DLL's name:
+ * open_known_dll_section), has its module, 0: another image or not loaded. Windows' memory manager keeps one relocated
+ * copy of a system DLL, so every view has the header and the code of the loaded one, wherever it lies (sweep274). */
+static uint64_t loaded_builtin_base(int fd, const pe_layout &l, const std::vector<uint8_t> &hdr, size_t img_size)
+{
+    if (l.pe64 != (bool)TT_64 || !tt_builtin_image_nt_off(hdr.data(), hdr.size())) return 0;
+    std::string path;
+    if (tt_fd_path(fd, &path)) {
+        if (!tt_loader::in_system_dir(path.c_str())) return 0;
+    } else {
+        char link[64], name[288];   /* "/memfd:" + at most 249 bytes + " (deleted)" */
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(link, name, sizeof name - 1);
+        if (n < 17 || memcmp(name, "/memfd:", 7) || memcmp(name + n - 10, " (deleted)", 10)) return 0;
+        path.assign(name + 7, (size_t)n - 17);
+    }
+    return tt::with_module_by_name(path.c_str(), [&](tt_module *m) {
+        return m && m->builtin && m->size == img_size ? (uint64_t)(uintptr_t)m->base : 0;
+    });
+}
+
 void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_T req_len, uintptr_t hi_limit, bool no_exec, DWORD *err)
 {
     pe_layout l; std::vector<uint8_t> hdr;
@@ -180,7 +204,8 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
      * else the next free place on the allocation granularity, honoring hi_limit (zero_bits) if set */
     uint8_t *base = NULL;
     uintptr_t cap = (hi_limit && hi_limit < tt_max_app_address()) ? hi_limit : tt_max_app_address();
-    bool already_loaded = false;
+    const uint64_t loaded_base = loaded_builtin_base(fd, l, hdr, img_size);
+    bool already_loaded = loaded_base != 0;
     if (want) {
         if ((uintptr_t)want & 0xFFFF) { *err = 1132 /* ERROR_MAPPED_ALIGNMENT */; return NULL; }
         base = (uint8_t *)tt_vm_map(want, view_sz, PROT_READ | PROT_WRITE, 0);
@@ -189,7 +214,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         /* If this PE image is already loaded in the current process (e.g. ntdll.dll/kernel32.dll whose on-disk
          * ImageBase 0x180000000 differs from its live loaded base), Windows relocates the second view away from
          * its preferred ImageBase so NtMapViewOfSection reports STATUS_IMAGE_NOT_AT_BASE. */
-        if (!off) {
+        if (!off && !already_loaded) {
             std::string fpath;
             if (tt_fd_path(fd, &fpath)) {
                 const char *bn = strrchr(fpath.c_str(), '/');
@@ -232,7 +257,7 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         }
         if (!base) { *err = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
     }
-    uint64_t reloc_target = pref_base;
+    uint64_t reloc_target = loaded_base ? loaded_base : pref_base;
     const uint64_t base_u64 = (uint64_t)(uintptr_t)base;
     bool inserted_sec_base = false;
     bool reloc_failed = false;
@@ -277,8 +302,9 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
         if (tt_builtin_image_view_fill(dst, img_size) < 0) { *err = 193 /* ERROR_BAD_EXE_FORMAT */; return false; }
         /* Win11 26100: DYNAMIC_BASE SEC_IMAGE sections relocated away from preferred ImageBase get in-kernel
          * .reloc fixups + updated OptionalHeader.ImageBase (so NtMapViewOfSection returns STATUS_SUCCESS);
-         * non-DYNAMIC_BASE or already-loaded images stay unrelocated and return STATUS_IMAGE_NOT_AT_BASE. */
-        if (dyn_reloc && reloc_target != l.image_base && (l.pe64 || reloc_target <= 0xFFFFFFFFull)) {
+         * non-DYNAMIC_BASE or already-loaded images stay unrelocated and return STATUS_IMAGE_NOT_AT_BASE, but for a
+         * view of a loaded built-in DLL (SEC_IMAGE_NO_EXECUTE too): fixed up for where the module lies. */
+        if ((dyn_reloc || loaded_base) && reloc_target != l.image_base && (l.pe64 || reloc_target <= 0xFFFFFFFFull)) {
             int64_t delta = (int64_t)(reloc_target - l.image_base);
             if (apply_image_relocations(dst, img_size, pe, ohsize, nsec, l.headers, l.reloc_rva, l.reloc_size, delta)) {
                 if (l.pe64) {
@@ -336,6 +362,9 @@ void *map_image_view(int fd, tt_object *sec_obj, void *want, uint64_t off, SIZE_
             if (len > img_size - va) len = img_size - va;
             apply_slice(va, va + len, section_rwx_of(ch));
         }
+    }
+    if (no_exec) {   /* VirtualQuery's AllocationProtect of such a view (sweep274) */
+        tt_memory_set_alloc_prot(base, 0x02 /* PAGE_READONLY */);
     }
     tt::ScopedLock lk(image_views_lock);
     image_views[(uintptr_t)base] = { view_sz, false };
