@@ -94,7 +94,9 @@ struct hb_tt { uint32_t il, arg; };
 constexpr uint32_t HB_KEEP = 16;
 /* HB_TTHREAD calls of this file, beside TT_MT_*: every thread of the process (NtSuspendProcess, NtResumeProcess), an APC
  * for one (hb_apc behind hb_tt in m.path) */
-enum { TTX_SUSPEND_ALL = 100, TTX_RESUME_ALL, TTX_APC };
+enum { TTX_SUSPEND_ALL = 100, TTX_RESUME_ALL, TTX_APC, TTX_END = 104, TTX_RUN };   /* (103: TT_MT_BOOST) */
+/* a new thread that waits suspended for its creator's word: ended or let go also when the creator gave up, and never undone */
+inline bool ttx_anyway(const uint32_t op) { return op == TTX_END || op == TTX_RUN; }
 struct hb_apc { uint64_t fn, a[3]; uint32_t user, pad; };
 static_assert(sizeof(hb_apc) == 40, "one layout for 32- and 64-bit processes");
 /* HB_VM: m.handle the call (TT_VM_*), m.access the runtime's machine, m.flags 4 (PINFO): connect fast; the request and the answer in m.path */
@@ -436,6 +438,9 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
         r.handle = out;
     } else if (op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL) {
         tt_suspend_process_threads(op == TTX_RESUME_ALL, &resumed);
+    } else if (ttx_anyway((uint32_t)op)) {
+        DWORD out;
+        r.status = (int32_t)tt_thread_op_by_id(m.flags, op == TTX_RUN ? TT_MT_RESUME : TT_MT_TERMINATE, 0, NULL, &out, NULL);
     } else if (op == TTX_APC) {
         hb_apc a; memcpy(&a, m.path + sizeof q, sizeof a);
         r.status = m.access != (TT_64 ? 0x8664u : 0x14Cu) ? ERROR_NOT_SUPPORTED
@@ -448,7 +453,7 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
         r.handle = out;
         if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
     }
-    if (op == TT_MT_SUSPEND || op == TT_MT_RESUME || op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL) work_delay();
+    if (op == TT_MT_SUSPEND || op == TT_MT_RESUME || op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL || op == TTX_RUN) work_delay();
     if (!send_msg(c, r, -1)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
         DWORD out;
         if (r.status) return;
@@ -473,7 +478,7 @@ void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t 
 void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
 {
     op_turn t; turn_enter(&t, c);
-    if (!gave_up(c)) thread_op_work(c, m, ctx, ctx_got, sender);
+    if (ttx_anyway(m.handle) || !gave_up(c)) thread_op_work(c, m, ctx, ctx_got, sender);
     turn_leave(&t);
 }
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
@@ -575,7 +580,8 @@ int serve(int c, bool need_pidfd)
     /* a request whose caller gave up (we were stopped from Linux) is not carried out late: it has been told it failed
      * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
      * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
-    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) && gave_up(c)) {
+    if ((m.op == HB_PUT || m.op == HB_GET || m.op == HB_CLOSE || m.op == HB_THREAD || m.op == HB_TTHREAD || m.op == HB_DEBUG || m.op == HB_JOB) &&
+        !(m.op == HB_TTHREAD && ttx_anyway(m.handle)) && gave_up(c)) {
         if (fd >= 0) close(fd);
         if (m.op == HB_PUT && m.path[0]) tt_object_sd_discard(m.path);
         return SV_CLOSE;
@@ -1226,7 +1232,7 @@ int call(pid_t pid, const hb_msg &m, int fd, hb_msg *reply, int *reply_fd, int *
         usleep(1000);
         return call(pid, m, fd, reply, reply_fd, keep, transport_err, extra, extra_len, extra_got, req, req_len, again + 1);
     }
-    if (!ok) { if (transport_err) *transport_err = true; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
+    if (!ok) { if (transport_err) *transport_err = true; errno = io_err; return win && (io_err == EAGAIN || io_err == EWOULDBLOCK) ? 1460 /* the setup timed out */ : 109 /* ERROR_BROKEN_PIPE */; }
     return reply->status;
 }
 }
@@ -1723,8 +1729,8 @@ LONG tt_hbroker_thread_value(pid_t pid, DWORD tid, bool set, uint32_t what, std:
     data.swap(a);
     return st;
 }
-/* a TTX_* call: 0 or a Win32 error */
-static DWORD tthread_ext(pid_t pid, int op, DWORD tid, const hb_apc *apc)
+/* a TTX_* call: 0 or a Win32 error; *asked: it has the request, but we gave up waiting for the answer (recv_answer) */
+static DWORD tthread_ext(pid_t pid, int op, DWORD tid, const hb_apc *apc, bool *asked = NULL)
 {
     hb_msg m = {}; m.op = HB_TTHREAD; m.handle = (uint32_t)op; m.flags = tid; m.access = TT_64 ? 0x8664u : 0x14Cu;
     hb_tt q = { tt_process_il(), 0 };
@@ -1733,10 +1739,19 @@ static DWORD tthread_ext(pid_t pid, int op, DWORD tid, const hb_apc *apc)
     hb_msg r; int fd;
     bool lost = false;
     DWORD err = (DWORD)call(pid, m, -1, &r, &fd, NULL, &lost);
+    if (asked) *asked = lost && err == 109 && errno == EAGAIN;
     if (fd >= 0) close(fd);
     return lost ? ERROR_ACCESS_DENIED : err;
 }
 DWORD tt_hbroker_suspend_process(pid_t pid, bool resume) { return tthread_ext(pid, resume ? TTX_RESUME_ALL : TTX_SUSPEND_ALL, 0, NULL); }
+/* Lets the new, suspended thread tid of process pid go (run) or ends it. A process that is stopped does it when it goes on:
+ * that is no failure. Bug: the thread of a CreateRemoteThread that had worked stayed suspended for good */
+DWORD tt_hbroker_new_thread(pid_t pid, DWORD tid, bool run)
+{
+    bool asked;
+    const DWORD e = tthread_ext(pid, run ? TTX_RUN : TTX_END, tid, NULL, &asked);
+    return asked ? 0 : e;
+}
 DWORD tt_hbroker_queue_apc(pid_t pid, DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user)
 {
     const hb_apc a = { (uint64_t)(uintptr_t)fn, { a1, a2, a3 }, user, 0 };

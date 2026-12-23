@@ -9221,4 +9221,5 @@ src/spawn.cpp                  ^remote_state_1440\b
 src/loader.cpp                 ^remote_state_1440\b
 src/process_suspend.cpp        ^remote_state_1440\b
 src/kernel32_vm.cpp            ^remote_state_1440\b
+src/ntdll_thread.cpp           ^remote_state_1440\b
 tests/remote_state_1440.c      ^remote_state_1440\b

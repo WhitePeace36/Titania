@@ -19,6 +19,7 @@
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <tlhelp32.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
@@ -587,7 +588,8 @@ static void linux_stop(DWORD pid, BOOL on)
     printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
     for (int i = 0; i < 30000 && (linux_state(pid) == 'T') != on; i++) Sleep(1);
 }
-static DWORD WINAPI stop_350(void *pid) { Sleep(60); linux_stop((DWORD)(ULONG_PTR)pid, TRUE); Sleep(320); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
+static volatile LONG stop_at = 60;
+static DWORD WINAPI stop_350(void *pid) { Sleep((DWORD)stop_at); linux_stop((DWORD)(ULONG_PTR)pid, TRUE); Sleep(320); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
 /* bug: the child's memory generation began at 0, which also stood for "not known": a read that failed before it was known (the
  * child was stopped as it began) counted as failed ever after */
 static DWORD WINAPI go_on(void *pid) { Sleep(100); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
@@ -610,6 +612,13 @@ static void test_gen(void)
 #define STOPPED(ok, call, back) do { ok = TRUE; for (int k_ = 0; k_ < 6 && ok; k_++) { \
     HANDLE t_ = CreateThread(NULL, 0, stop_350, (void *)(ULONG_PTR)pi.dwProcessId, 0, NULL); \
     ok = (call); WaitForSingleObject(t_, INFINITE); CloseHandle(t_); if (ok) { back; } } CHECK(!ok); } while (0)
+static int threads_of(DWORD pid)
+{
+    THREADENTRY32 e = { sizeof e }; int n = 0; HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    for (BOOL k = Thread32First(s, &e); k; k = Thread32Next(s, &e)) n += e.th32OwnerProcessID == pid;
+    CloseHandle(s);
+    return n;
+}
 /* bug: a call that had been told it failed was done all the same, when the stop came while the child worked on it */
 static void test_late(void)
 {
@@ -635,6 +644,25 @@ static void test_late(void)
     CHECK(ResumeThread(w) == 1);
     STOPPED(ok, pSuspendProcess(p) == 0, pResumeProcess(p));
     CHECK(ResumeThread(w) == 0 && counting(60000));
+    /* a new thread, stopped while it is made (stop_at 60) and while it is let go (260): none, or one that runs. Bug: there was
+     * one, and it stayed suspended for good */
+    const int nt = threads_of(pi.dwProcessId);
+    LPTHREAD_START_ROUTINE f = (LPTHREAD_START_ROUTINE)GetProcAddress(GetModuleHandleA("kernel32.dll"), "Sleep");
+    int made = 0;
+    CHECK(nt > 0);
+    for (int i = 0; i < 6; i++) {
+        stop_at = i & 1 ? 260 : 60;
+        HANDLE st = CreateThread(NULL, 0, stop_350, (void *)(ULONG_PTR)pi.dwProcessId, 0, NULL);
+        HANDLE t = CreateRemoteThread(p, NULL, 0, f, (void *)1000, 0, NULL);
+        WaitForSingleObject(st, INFINITE); CloseHandle(st);
+        if (t) { made++; CHECK(WaitForSingleObject(t, 6000) == WAIT_OBJECT_0); CloseHandle(t); }
+        int now = threads_of(pi.dwProcessId);
+        for (int k = 0; k < 500 && now != nt; k++) { Sleep(10); now = threads_of(pi.dwProcessId); }
+        if (now != nt) printf("%d threads, %d before\n", now, nt);
+        CHECK(now == nt);
+    }
+    CHECK(made);
+    stop_at = 60;
     CHECK(GetProcessHandleCount(p, &n0));
     STOPPED(ok, DuplicateHandle(me, me, p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS), DuplicateHandle(p, d, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
     CHECK(GetProcessHandleCount(p, &n1) && n1 == n0);
