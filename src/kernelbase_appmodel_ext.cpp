@@ -17,6 +17,7 @@
 #include "util/filetime.h"
 #include "util/guest_probe.h"
 #include "util/reg_list.h"
+#include "util/reg_root.h"
 #include "util/sid.h"
 #include "fingerprint.h"
 
@@ -3195,21 +3196,57 @@ static std::atomic<UINT32> g_pkg_graph_rev{ 1 };
 static uintptr_t g_pkgdep_next_ctx = 0x50440001u;
 static uint32_t g_pkgdep_seq = 1;
 
+/* the file (kind 1) or registry key (kind 2, "HKCU\\...") a dependency lives as long as */
+static bool am_artifact_exists(DWORD kind, const std::u16string &name)
+{
+    static void *gfa_s, *open_s, *close_s;
+    if (kind == 1) {
+        auto gfa = (DWORD (WINAPI *)(const WCHAR *))tt_cached_builtin(&gfa_s, "kernel32", "GetFileAttributesW");
+        return gfa((const WCHAR *)name.c_str()) != 0xFFFFFFFFu;
+    }
+    auto open = (RegOpenKeyExW_t)tt_cached_builtin(&open_s, "advapi32", "RegOpenKeyExW");
+    auto close = (LONG (WINAPI *)(HANDLE))tt_cached_builtin(&close_s, "advapi32", "RegCloseKey");
+    std::u16string_view sub;
+    HANDLE root = tt_reg_root(name, &sub), key = nullptr;
+    if (!root || open(root, (const WCHAR *)sub.data() /* the end of name */, 0, 1 /* KEY_QUERY_VALUE */, &key)) return false;
+    close(key);
+    return true;
+}
+
+/* Windows 11: sweep117 install.TryCreatePackageDependency.* */
 static WINAPI HRESULT_W705 tt_TryCreatePackageDependency(HANDLE user, const WCHAR *pkgFamilyName, ULONG64 minVer,
                                                          DWORD archs, DWORD lifetimeKind, const WCHAR *lifetimeArtifact,
                                                          DWORD options, WCHAR **depIdOut)
 {
-    (void)user; (void)minVer; (void)archs; (void)lifetimeKind; (void)lifetimeArtifact; (void)options;
+    (void)user; (void)archs;
+    SaveLastError save_le;
     if (!depIdOut || !tt_mem_writable(depIdOut, sizeof(WCHAR *))) return (HRESULT_W705)0x80070057;
     *depIdOut = nullptr;
     std::u16string fam;
-    if (!am_read_wstr(pkgFamilyName, fam, 256) || fam.empty()) return (HRESULT_W705)0x80070057;
+    if (!am_read_wstr(pkgFamilyName, fam, 256)) return (HRESULT_W705)0x80070057;
+    if (lifetimeKind == 1 || lifetimeKind == 2) {
+        std::u16string artifact;
+        if (!am_read_wstr(lifetimeArtifact, artifact, 32768)) return (HRESULT_W705)0x80070057;
+        if (!am_artifact_exists(lifetimeKind, artifact)) return (HRESULT_W705)0x8007078B;   /* HRESULT_FROM_WIN32(ERROR_CONTEXT_EXPIRED) */
+    }
+    std::u16string full = fam + u"_1.0.0.0_neutral__0000000000000", name, pid;
+    if (!(options & 1 /* DoNotVerifyDependencyResolution */)) {
+        std::vector<std::u16string> found;
+        if (parse_family_name(fam, name, pid)) reg_enum_installed_packages_by_family(name, pid, found);
+        auto old = [&](const std::u16string &f) {
+            ParsedFullName p;
+            return !parse_full_name(f, p) || ((ULONG64)p.major << 48 | (ULONG64)p.minor << 32 | (ULONG64)p.build << 16 | p.revision) < minVer;
+        };
+        auto it = std::find_if_not(found.begin(), found.end(), old);
+        if (it == found.end()) return (HRESULT_W705)0x80670016;   /* STATEREPOSITORY_E_DEPENDENCY_NOT_RESOLVED */
+        full = std::move(*it);
+    } else if (fam.empty()) return (HRESULT_W705)0x80070057;
     pthread_mutex_lock(&g_pkgdep_lock);
     uint32_t seq = g_pkgdep_seq++;
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "pkgdep-%u", seq);
     std::u16string id = am_ascii_to_u16(tmp);
-    g_pkgdeps[id] = { id, fam, fam + u"_1.0.0.0_neutral__0000000000000", {} };
+    g_pkgdeps[id] = { id, fam, full, {} };
     pthread_mutex_unlock(&g_pkgdep_lock);
     WCHAR *dup = am_heap_dup_wstr(id);
     if (!dup) return (HRESULT_W705)0x8007000E;

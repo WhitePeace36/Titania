@@ -332,7 +332,6 @@ __thread DWORD tt_com_call_client;   /* the client process of the incoming call 
 __thread bool tt_com_call_impersonating;   /* CoImpersonateClient in that call (src/misc.cpp) */
 extern __thread bool tt_scm_system;   /* services.cpp: the SCM acts for RPCSS (service_class_object) */
 namespace {
-constexpr UINT WM_ORPC = 0x0400 + 0x2C7;   /* WM_USER + n on the apartment window */
 void apt_free(Apt *a);
 
 /* runs the queued jobs: all of them (an rpc() wait: Windows' modal loop) or, for a WM_ORPC, those queued
@@ -2104,6 +2103,15 @@ HRESULT orpc::local_class_object(const GUID &clsid, const GUID &iid, void **out)
 }
 
 bool orpc::sta_ready(void) { return sta_here() != nullptr; }
+HWND orpc::sta_window(void) { return my_apt ? my_apt->hwnd : nullptr; }
+bool orpc::run_sta_calls(void)
+{
+    Apt *a = my_apt;
+    if (!a) return false;
+    { tt::ScopedLock l(a->lock); if (a->q.empty()) return false; }
+    drain(a, true);   /* each call leaves the queue before it runs, without the lock; its WM_ORPC finds nothing then */
+    return true;
+}
 namespace {
 struct StaCall { void (*f)(void *); void *arg; HANDLE done; HRESULT hr; };
 void sta_call_run(void *p) { StaCall *c = (StaCall *)p; c->f(c->arg); fn<BOOL (WINAPI *)(HANDLE)>("kernel32", "SetEvent")(c->done); }

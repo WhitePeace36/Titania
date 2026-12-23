@@ -439,8 +439,6 @@ struct IExternalConnection_m : tt::IUnknown {
 };
 static const GUID IID_IExternalConnection_m = { 0x00000019, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
 extern tt::IUnknown *tt_com_current_message_filter(void);
-extern void tt_com_rpc_call_enter(void);
-extern void tt_com_rpc_call_leave(void);
 
 namespace {
 struct EcCallArg { tt::IUnknown *identity; BOOL last_closes; bool add; };
@@ -922,12 +920,10 @@ public:
         if (stub_apt_ > 0 && stub_apt_ != kSyntheticHostStaApt && cur != stub_apt_) {
             struct Args { tt_marshal_ps::IRpcStubBuffer_m *stub; RPCOLEMESSAGE_ *msg; IRpcChannelBuffer_ *ch; HRESULT hr; };
             Args a = { stub_, msg, this, S_OK };
-            tt_com_rpc_call_enter();
             HRESULT chr = orpc::call_sta(stub_apt_, [](void *p) {
                 auto *x = static_cast<Args *>(p);
                 x->hr = x->stub->Invoke(x->msg, x->ch);
             }, &a);
-            tt_com_rpc_call_leave();
             return chr < 0 ? chr : a.hr;
         }
         return stub_->Invoke(msg, this);
@@ -1388,7 +1384,6 @@ struct InprocProxyManager {
                     HRESULT hr;
                 };
                 CallCtx ctx = { cf_t, method, caller_tid, &fn, 0 /* SERVERCALL_ISHANDLED */, S_OK };
-                tt_com_rpc_call_enter();
                 HRESULT chr = orpc::call_sta(m->src_apt, [](void *p) {
                     auto *c = static_cast<CallCtx *>(p);
                     if (tt::IUnknown *mf_u = tt_com_current_message_filter()) {
@@ -1402,7 +1397,6 @@ struct InprocProxyManager {
                     }
                     c->hr = (*c->fn)(c->cf);
                 }, &ctx);
-                tt_com_rpc_call_leave();
                 if (chr < 0) return chr;
                 if (ctx.servercall == 0) return ctx.hr;
                 DWORD elapsed = (DWORD)((tt_monotonic_100ns() - t0) / 10000);
