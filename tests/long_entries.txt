@@ -19,7 +19,6 @@ kernelext
 kernelext from a shell with LANG/LC_TIME=de_AT
 kernelext tick-wrap
 kernelext tp-waits
-lutris tool
 mci
 mfengine playback
 mfplat
@@ -35,14 +34,8 @@ nvapi
 prefix case
 printing
 process
-process: Nt thread and job calls, thread memory and lifetime
-process: SuspendThread in locks, regions and libc, initial contexts
 propsys
-redist dotnet48
 redist gameinput
-redist netcore
-redist ui
-redist webview2
 regexe
 regexe views
 registry
@@ -54,8 +47,6 @@ shared
 shared across architectures
 shelldefaults
 skeleton
-steam tool
-steambridge
 sxs
 test_audio_lock_faults_1440
 test_distrust_unreadable_1440
