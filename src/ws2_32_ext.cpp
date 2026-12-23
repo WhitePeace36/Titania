@@ -185,7 +185,7 @@ static BOOL xmit_sync(sref &r, sock_op *op)
             return TRUE;
         }
         if (wq_busy) { usleep(1000); continue; }
-        if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
+        if (!wait_fd(r, POLLOUT, r.s->snd_ms)) { delete op; fail(); return FALSE; }
     }
 }
 static bool xmit_connected(sref &r)

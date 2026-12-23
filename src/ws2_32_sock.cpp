@@ -905,7 +905,7 @@ static WINAPI SOCKET accept_common(SOCKET h, void *a, int *len, accept_cond_t co
         if (fd >= 0) break;
         if (errno == EINTR || errno == ECONNABORTED) continue;
         if (errno != EAGAIN || r.s->nonblock) break;
-        if (!wait_fd(r.s, r.fd, POLLIN, 0)) break;
+        if (!wait_fd(r, POLLIN, 0)) break;
     }
     int e = errno;
     if (fd >= 0 || e == EAGAIN) reenable(r.s, WS_FD_ACCEPT, fd >= 0);
@@ -1100,7 +1100,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     set_state(r.s, ST_CONNECTING);
     if (__builtin_expect(tt_debug, 0)) { char b[80] = ""; int e = errno; tt_ws_fmt_peer(ss, b, sizeof b); TT_TRACE("connect(%p fd %d family %d %s): in progress, event select mask %#x armed %#x\n", (void *)h, r.fd, ss.ss_family, b, (unsigned)r.s->mask, r.s->armed); errno = e; }
     if (r.s->nonblock) { set_wsa(WSAEWOULDBLOCK); return SOCKET_ERROR; }
-    if (!wait_fd(r.s, r.fd, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
+    if (!wait_fd(r, POLLOUT, 0)) { set_state(r.s, ST_FRESH); return fail(); }   /* WSACancelBlockingCall */
     pthread_mutex_lock(&r.s->m);
     int err = connect_result_locked(r.s);
     if (err) update_interest(r.s);

@@ -419,7 +419,7 @@ constexpr size_t TT_IOV_MAX = 1024;
 static inline size_t iov_cap(size_t n) { return n < TT_IOV_MAX ? n : TT_IOV_MAX; }
 int waiter_add(tt_sock *s, sock_waiter *w, int fd);
 void waiter_remove(tt_sock *s, sock_waiter *w);
-bool wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable = true);
+bool wait_fd(sref &r, short ev, DWORD ms, bool alertable = true);
 bool wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool alertable = true);
 bool winsock2_caller();
 extern __thread int wsa_error;
@@ -503,6 +503,7 @@ struct pin_table { uint32_t n, cap; uintptr_t low; pin_rec r[]; };
 struct sref {
     tt::Ref o; tt_sock *s = nullptr; int fd = -1; tt_sock *pin = nullptr;
     tt_thread *owner = nullptr; int slot = -1; uintptr_t mark = 0;   /* mark: set by sref_array for heap srefs */
+    int64_t until = 0;   /* when this call's SO_RCVTIMEO or SO_SNDTIMEO runs out: call_end */
     sref() = default;
     sref(const sref &) = delete; sref &operator=(const sref &) = delete;
     ~sref() { if (pin) unpin(); }

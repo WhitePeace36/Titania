@@ -3421,9 +3421,18 @@ bool tt_ws2::wait_fd_ns(tt_sock *s, int cfd, short ev, int64_t timeout_ns, bool 
         if (timeout_ns == 0 || (timeout_ns > 0 && mono_ns() >= end)) { errno = ETIMEDOUT; return false; }
     }
 }
-bool tt_ws2::wait_fd(tt_sock *s, int cfd, short ev, DWORD ms, bool alertable)
+/* the end of a call with a time limit of ms (0: none), counted from its first wait: a wake-up that brought the call nothing, or
+ * not all, does not start it again */
+static int64_t call_end(sref &r, DWORD ms)
 {
-    return wait_fd_ns(s, cfd, ev, ms ? (int64_t)ms * 1000000LL : -1, alertable);
+    if (ms && !r.until) r.until = mono_ns() + (int64_t)ms * 1000000LL;
+    return ms ? r.until : 0;
+}
+bool tt_ws2::wait_fd(sref &r, short ev, DWORD ms, bool alertable)
+{
+    int64_t left = -1;
+    if (int64_t end = call_end(r, ms); end && (left = end - mono_ns()) <= 0) { errno = ETIMEDOUT; return false; }
+    return wait_fd_ns(r.s, r.fd, ev, left, alertable);
 }
 /* the kick for a thread in a Winsock wait that got a user APC (sync.cpp tt_queue_apc) */
 void tt_sock_apc_kick(tt_thread *t)
@@ -3517,7 +3526,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
             return -1;
         }
         at_once = false;
-        int64_t end = r.s->rcv_ms ? mono_ns() + (int64_t)r.s->rcv_ms * 1000000LL : 0;
+        int64_t end = call_end(r, r.s->rcv_ms);
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
         for (;;) {
@@ -3561,7 +3570,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool f
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
         if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
-        if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
+        if (!wait_fd(r, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) { gave_up = true; break; }
         at_once = false;
     }
     if (restore_iov) { m->msg_iov[saved_iov_idx].iov_len = saved_iov_len; m->msg_iovlen = saved_iovlen; }
@@ -3695,7 +3704,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     }
     if (r.s->type == SOCK_STREAM && !(flags & MSG_OOB) && !ctl_len &&
         (__atomic_load_n(&r.s->snd_buf_len, __ATOMIC_ACQUIRE) || __atomic_load_n(&r.s->wq_len, __ATOMIC_ACQUIRE))) {
-        int64_t end = r.s->snd_ms ? mono_ns() + (int64_t)r.s->snd_ms * 1000000LL : 0;
+        int64_t end = call_end(r, r.s->snd_ms);
         tt::SyncIo sio(r.s->sync_io);
         sio.begin();
         for (;;) {
@@ -3705,7 +3714,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
                 pthread_mutex_unlock(&r.s->m);
                 if (!drained) {
                     if (!force_block && r.s->nonblock) { errno = EAGAIN; return -1; }
-                    if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) return -1;
+                    if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) return -1;
                     continue;
                 }
             }
@@ -3742,7 +3751,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;
         if (errno == EAGAIN) {
             if (!force_block && r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE, true); errno = EAGAIN; return -1; }
-            if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
+            if (!wait_fd(r, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
             continue;
         }
         if (sent) break;
