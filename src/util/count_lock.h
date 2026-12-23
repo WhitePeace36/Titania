@@ -6,6 +6,7 @@
 #include "titania.h"
 
 extern __attribute__((visibility("hidden"), tls_model("local-exec"))) __thread uint32_t *tt_count_lock_wait;   /* the lock this thread sleeps for */
+WINAPI bool tt_count_lock_stop(uint32_t *l) __attribute__((cold));   /* process_suspend.cpp */
 
 static inline __attribute__((always_inline)) void tt_count_lock_sleep(uint32_t *l, int (WINAPI *futex_wait)(uint32_t *, uint32_t, const struct timespec *))
 {
@@ -16,6 +17,7 @@ static inline __attribute__((always_inline)) void tt_count_lock_sleep(uint32_t *
             continue;
         }
         tt_count_lock_wait = l; tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        if (__builtin_expect(tt_suspend_pending != 0, 0) && tt_count_lock_stop(l)) { v = __atomic_load_n(l, __ATOMIC_RELAXED); continue; }
         futex_wait(l, v, NULL);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_count_lock_wait = NULL;
         v = __atomic_load_n(l, __ATOMIC_RELAXED);

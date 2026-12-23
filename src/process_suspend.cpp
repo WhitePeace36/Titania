@@ -1790,6 +1790,17 @@ bool tt_stop_due(void)
     if (!tt_suspend_pending || tt_nosuspend != 1) return false;
     return !(in_call_lock() && tt_thread_has_teb() && __atomic_load_n(&tt_current()->term_deferred, __ATOMIC_SEQ_CST));
 }
+/* tt_count_lock_sleep: the stop that came before tt_ns_blocked++ happens here, not after the wait (its sender waited until
+ * the lock was free), and not counted as a sleeper: the thread may end in it */
+WINAPI bool tt_count_lock_stop(uint32_t *l)
+{
+    if (!tt_stop_due()) return false;
+    tt_ns_blocked--; tt_count_lock_wait = NULL;
+    __atomic_sub_fetch(l, 2u, __ATOMIC_RELAXED);
+    tt_nosuspend_leave(); tt_nosuspend_enter();
+    __atomic_add_fetch(l, 2u, __ATOMIC_RELAXED);
+    return true;
+}
 /* a region lock that is taken: wait for it as a blocked thread (see titania.h). The plain function: the name is
  * redirected to the region wrapper. */
 int tt_mutex_lock_blocked(pthread_mutex_t *m)

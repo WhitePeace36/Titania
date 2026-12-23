@@ -3007,6 +3007,19 @@ static WINAPI int tt_TitaniaTestWaitQueued(HANDLE thread)
     if ((uintptr_t)p & 1) return addr_waiter_linked((void *)((uintptr_t)p & ~(uintptr_t)1)) ? 1 : 0;
     return (int)((tt_wait_q *)p)->nlinked;
 }
+/* test hook: sleeps for the held lock *l, which a stop reaches after the thread has gone to sleep for it and before it
+ * counts as blocked */
+static WINAPI BOOL tt_TitaniaTestCountLockSleep(uint32_t *l, LONG *ready)
+{
+    const char *e = getenv("TITANIA_TEST_HOOKS");
+    if (!e || e[0] != '1') return FALSE;
+    tt_nosuspend_enter();
+    __atomic_store_n(ready, 1, __ATOMIC_RELEASE);
+    while (!*(volatile int *)&tt_suspend_pending) __builtin_ia32_pause();
+    tt_count_lock_sleep(l, ms_futex_wait);
+    tt_nosuspend_leave();
+    return TRUE;
+}
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObject(HANDLE h, DWORD ms) { return wait_single(h, ms, false, true); }
 static WINAPI TT_NOSP DWORD tt_WaitForSingleObjectEx(HANDLE h, DWORD ms, BOOL alertable) { return wait_single(h, ms, alertable, true); }
 static WINAPI DWORD tt_WaitForMultipleObjects(DWORD n, const HANDLE *h, BOOL all, DWORD ms) { return wait_multi(n, h, all, ms, false, NULL, true); }
@@ -6795,7 +6808,7 @@ extern "C" WINAPI BOOL tt_sync_release_sem(HANDLE h, LONG n, LONG *prev) { retur
 
 /* x86-64: through tt_ntb_bridge while ntdll is patched (they may call a program hook on an ntdll export) */
 TT_NT_BRIDGE(CloseHandle)
-TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestClockStep),
+TT_EXPORTS("kernel32", sync, TT_X(TitaniaTestWaitQueued), TT_X(TitaniaTestCountLockSleep), TT_X(TitaniaTestClockStep),
     TT_XNT(CloseHandle), TT_X(DuplicateHandle), TT_X(GetHandleInformation), TT_X(SetHandleInformation),
     TT_X(WaitForSingleObject), TT_X(WaitForSingleObjectEx), TT_X(WaitForMultipleObjects), TT_X(WaitForMultipleObjectsEx),
     TT_X(SignalObjectAndWait), TT_X(QueueUserAPC), TT_X(Sleep), TT_X(SleepEx), TT_X(NtDelayExecution),
