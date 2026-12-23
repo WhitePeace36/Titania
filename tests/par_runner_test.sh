@@ -245,6 +245,10 @@ starts 2 "tests/sandbox.sh -w" "where / is writable" bwrap --ro-bind /usr /usr -
 starts 2 "tests/sandbox.sh -w" "where the home directory is writable" $box --tmpfs "$home" --setenv HOME /nonexistent sh "$S/tests/run_tests.sh"
 starts 2 "tests/sandbox.sh -w" "beside the user's session" $box --setenv XDG_RUNTIME_DIR "$D/rt-bus" sh "$S/tests/run_tests.sh"
 starts 2 "tests/sandbox.sh -w" "beside the user's session bus, found by its address" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=$D/rt-bus/bus,guid=1" sh "$S/tests/run_tests.sh"
+for a in "unix:abstract=/tmp/dbus-1" "unix:path=/nonexistent,guid=1;unix:path=$D/rt-bus/bus" "unix:guid=1,path=$D/rt-bus/bus" "unix:path=$D/rt%2dbus/bus"; do
+    starts 2 "tests/sandbox.sh -w" "beside the bus $a" $box --setenv DBUS_SESSION_BUS_ADDRESS "$a" sh "$S/tests/run_tests.sh"
+done
+starts 0 "THE LIST STARTS" "with the address of a bus that is out of reach" $box --setenv DBUS_SESSION_BUS_ADDRESS "unix:path=/nonexistent/bus,guid=1" sh "$S/tests/run_tests.sh"
 starts 0 "THE LIST STARTS" "where the home directory is writable, on purpose" $box --tmpfs "$home" --setenv TITANIA_TEST_NO_SANDBOX 1 sh "$S/tests/run_tests.sh"
 ck "the workflow starts run_tests.sh without a sandbox on purpose" 'grep -q "^u env TITANIA_CI=1 TITANIA_TEST_NO_SANDBOX=1 " .github/ci/run-check.sh'
 
@@ -308,6 +312,17 @@ assert any(n.startswith('mfsession resume') for n in names), 'mfsession resume (
 # bug: "clipboard across processes on a seat" ran without its server: its setup's picked had only the name's start
 short = [n for n in re.findall(r'picked "([^"$]+)"', txt) if n not in names]
 assert not short, f'picked with a name no run line has: {short}'
+# bug NETST-5: 690 places of the map named tests that no run line has ("sockasync" for "async sockets"): each alternative selects one
+def alternatives(p):
+    m = re.search(r'\(([^()]*)\)(\??)', p.replace('\\(', '\1').replace('\\)', '\2'))
+    if not m: return set(p.split('|'))
+    q = m.string
+    return {x for w in m[1].split('|') + [''] * bool(m[2]) for x in alternatives((q[:m.start()] + w + q[m.end():]).replace('\1', '\\(').replace('\2', '\\)'))}
+all_names = '\n'.join(sorted(names)); nothing = {}
+for glob_, act, n in a.load_map():
+    for p in alternatives(act) if act not in ('FULL', 'NONE') else (): nothing.setdefault(p, []).append(n)
+nothing = {p: ns[:3] for p, ns in nothing.items() if not re.search(p, all_names, re.M)}
+assert not nothing, f'tests/affected.map names tests that no run line has (pattern: lines): {nothing}'
 # a marker that accepts SKIP makes a skip a pass
 assert not (bad := re.findall(r'\n *run\w* "(?:[^"\\]|\\.)*" "[^"]*SKIP[^"]*"', txt)), f'marker accepts SKIP: {bad}'
 # `! command` as a statement never fails under set -e
