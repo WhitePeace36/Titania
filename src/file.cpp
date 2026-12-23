@@ -1729,6 +1729,9 @@ static bool sync_waits(tt_object *o, int fd)
     }
     return w == 1;
 }
+/* the last CloseHandle came between the look-up of the handle and the tt_sio_on it waits for: the call ends as with a broken
+ * pipe, since nobody could end it any more (bug: a read of a pipe whose writer lives hung for ever) */
+static bool closed_before(tt_object *o) { return o->u.file.fd > 2 && __atomic_load_n(&o->handles, __ATOMIC_SEQ_CST) <= 0; }
 static bool regular_fd(int fd) { struct stat st; return !fstat(fd, &st) && S_ISREG(st.st_mode); }
 /* TITANIA_TEST_SHORT_READ=1 + TITANIA_TEST_HOOKS=1: a regular file's synchronous read comes back half first, as the
  * 0x7ffff000 cap or a signal cuts one (its own variable: uring.cpp's TITANIA_IO_URING=short changes the ring path) */
@@ -1820,7 +1823,10 @@ static BOOL file_read(HANDLE h, void *buf, DWORD n, DWORD *nread, OVERLAPPED *ov
     DWORD first = n > 1 && fd > 2 && sync_rshort_hook() && regular_fd(fd) ? n / 2 : n;
     if (seek) { do r = pread(fd, buf, first, at); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, at); }
     else if (__builtin_expect(!ov && !fd, 0) && tt_console_is_input_fd(fd)) r = tt_console_read_bytes(o.get(), buf, n, true);
-    else if (sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.read(fd, buf, n, &o->u.file.waits); }
+    else if (sync_waits(o.get(), fd)) {
+        tt_sio_on on(o.get()); tt::SyncIo sio;
+        r = closed_before(o.get()) ? 0 : sio.read(fd, buf, n, &o->u.file.waits);
+    }
     else { do r = read(fd, buf, first); while (r < 0 && errno == EINTR); r = read_rest(fd, buf, n, r, -1); }
     if (r < 0) { DWORD e = errno == EBADF ? ERROR_ACCESS_DENIED /* no read access (bug: ERROR_INVALID_HANDLE) */ : tt_errno_to_win(errno); set_file_win_err(e); if (nread) *nread = 0; return FALSE; }
     if (seek && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
@@ -2023,14 +2029,17 @@ static BOOL file_write(HANDLE h, const void *buf, DWORD n, DWORD *written, OVERL
         if (r >= 0 && !o->u.file.overlapped) lseek(fd, at + r, SEEK_SET);   /* a synchronous handle: the file pointer follows the transfer */
     }
     else if (!ov && console_conv(fd)) r = console_write(fd, buf, n);
-    else if (!o->u.file.append && sync_waits(o.get(), fd)) { tt_sio_on on(o.get()); tt::SyncIo sio; r = sio.write(fd, buf, n, &o->u.file.waits); }   /* (never a regular file: first == n) */
+    else if (!o->u.file.append && sync_waits(o.get(), fd)) {
+        tt_sio_on on(o.get()); tt::SyncIo sio;
+        if (closed_before(o.get())) { r = -1; errno = ECONNRESET; } else r = sio.write(fd, buf, n, &o->u.file.waits);
+    }   /* (never a regular file: first == n) */
     else if (to_end) r = write_at_end(fd, buf, n, !o->u.file.overlapped);   /* (FILE_APPEND_DATA-only handles: the fd is O_APPEND) */
     else {
         do r = write(fd, buf, first); while (r < 0 && errno == EINTR);
         r = write_rest(fd, buf, n, r, -1);
     }
     if (r < 0) {
-        DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno);
+        DWORD e = errno == EPIPE ? 232 /* ERROR_NO_DATA */ : errno == ECONNRESET ? 109 /* ERROR_BROKEN_PIPE: it has gone during the write */ : errno == EBADF ? ERROR_ACCESS_DENIED /* no write access */ : tt_errno_to_win(errno);
         TT_TRACE("WriteFile(%p, %u) failed: %s\n", h, n, strerror(errno));
         set_file_win_err(e);
         if (written) *written = 0;

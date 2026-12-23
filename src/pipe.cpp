@@ -31,6 +31,7 @@
 #include "util/sd_tail.h"
 #include "util/poll_eintr.h"
 #include "util/rwlock.h"
+#include "util/sleep_flag.h"
 #include "nt_io.h"
 #include "proclist.h"
 #include <errno.h>
@@ -57,6 +58,7 @@ extern bool tt_vm_cow_materialize(void *addr, size_t len);   /* src/kernel32_vm.
 #include <algorithm>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -71,6 +73,9 @@ extern void tt_sec_ref_pipe_token(void *tok);
 extern void tt_sec_release_pipe_token(void *tok);
 void tt_pipe_transfer_pends(tt_object *o);
 void tt_pipe_transfer_done(tt_object *o);
+extern void tt_test_io_pause(int when);   /* iocp.cpp */
+static const bool test_pauses = getenv("TITANIA_TEST_IO_PAUSE") != nullptr;   /* asked first where every completion passes */
+void tt_sio_wait_out(tt_object *o);       /* iocp.cpp */
 
 namespace {
 constexpr int NSLOTS = 256;
@@ -78,7 +83,7 @@ enum { S_FREE, S_LISTENING, S_CONNECTED, S_DISCONNECTED };
 struct ns_slot { uint32_t state, server_pid, client_pid, open_mode; uint64_t gen, disc_gen; uint32_t out_size, in_size, sock_id, accepting /* atomic: the server's overlapped ConnectNamedPipe operations not completed yet */; uint64_t s_wr, c_rd, c_wr, s_rd;
                  uint32_t c_sqos /* the client's SECURITY_QUALITY_OF_SERVICE: level | SQOS_STATIC | SQOS_EFFECTIVE_ONLY */,
                  listen_seq /* when it began to listen (the page's seq): a client takes the longest-listening instance */;
-                 uint32_t pw_pid, pw_total, pw_off, pw_flags /* cross-process pending write sidecar: bit 0 msg, bit 1 active, bit 2 from_client */;
+                 uint32_t pw_pid, pw_total, pw_off, pw_flags /* cross-process pending write sidecar: bit 0 msg, bit 1 active, bit 2 from_client, bit 3 somebody waits for its end (side_ms) */;
                  uint32_t s_rd_pend, c_rd_pend /* atomic SEQ_CST: pending readers per end for xpw Dekker guard */; };
 struct ns_page { uint32_t magic, seq, max_inst, pipe_mode, timeout, nslots /* slots ever used */; uint64_t next_gen; char name[256]; ns_slot slots[NSLOTS]; };
 static_assert(sizeof(ns_slot) == 112 && offsetof(ns_slot, gen) == 16 && offsetof(ns_slot, out_size) == 32 &&
@@ -162,9 +167,13 @@ struct pipe_pw {
     uint32_t sync_done = 0;
     NTSTATUS sync_st = 0;
     bool sync_shared = false;
+    uint32_t owners = 1;   /* atomic: the queue; with sync_efd the waiting thread too */
     PipeIssuerTrack issuer_track;
-    ~pipe_pw() { free(data); }
+    ~pipe_pw() { free(data); if (sync_efd >= 0) close(sync_efd); }
 };
+/* The last owner closes the eventfd (bug: the waiter, which saw sync_done, closed it while the other thread was about to
+ * write to it: 8 bytes went into whatever file or socket had got the number) */
+static void pipe_pw_drop(pipe_pw *w, uint32_t shares = 1) { if (__atomic_sub_fetch(&w->owners, shares, __ATOMIC_ACQ_REL) == 0) delete w; }
 struct pipe_pr {
     tt_object *reader_obj;
     OVERLAPPED_ *ov;
@@ -189,7 +198,7 @@ struct pipe_dir_q {
     std::vector<int> sync_rd_efd_pool;   /* reusable eventfds (capped at 4) to avoid eventfd()+close() per sync read */
     size_t write_bytes = 0;
     uint32_t flush_seq = 0;
-    uint32_t flush_waiters = 0;
+    uint32_t flush_waiters = 0;   /* sleep_flag.h */
     uint32_t broken = 0;   /* 1: peer closed with pending writes, 2: disconnected */
 };
 struct pipe_conn {
@@ -200,7 +209,7 @@ struct pipe_conn {
     bool closed = false;                         /* mu: an end's last handle was closed; its socket is shut down a moment later */
     uint32_t shared = 0;                         /* atomic: exported cross-process */
     uint32_t completing = 0;                     /* atomic futex: in-flight flush_pipe_done count */
-    uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE */
+    uint32_t finishing_waiters = 0;              /* atomic waiter count gating FUTEX_WAKE (not a sleep_flag.h: completing goes up and down) */
     int refs = 1;
 };
 static void conn_ref(pipe_conn *c) { if (c) __atomic_add_fetch(&c->refs, 1, __ATOMIC_RELAXED); }
@@ -208,7 +217,7 @@ static void conn_unref(pipe_conn *c)
 {
     if (!c || __atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
     for (int d = 0; d < 2; d++) {
-        for (pipe_pw *w : c->dir[d].writes) { if (w->writer_obj) tt_object_release(w->writer_obj); delete w; }
+        for (pipe_pw *w : c->dir[d].writes) { if (w->writer_obj) tt_object_release(w->writer_obj); pipe_pw_drop(w); }
         for (pipe_pr *r : c->dir[d].reads) { if (r->reader_obj) tt_object_release(r->reader_obj); delete r; }
         for (int efd : c->dir[d].sync_rd_efd_pool) if (efd >= 0) close(efd);
     }
@@ -251,8 +260,10 @@ static inline void pipe_conn_completing_add(pipe_conn *c)
 }
 static inline void pipe_conn_completing_done(pipe_conn *c)
 {
-    if (__atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST) == 0 &&
-        __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(7);
+    uint32_t left = __atomic_sub_fetch(&c->completing, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(test_pauses, 0)) tt_test_io_pause(8);
+    if (left == 0 && __atomic_load_n(&c->finishing_waiters, __ATOMIC_SEQ_CST) != 0)
         syscall(SYS_futex, &c->completing, FUTEX_WAKE_PRIVATE, INT_MAX, NULL, NULL, 0);
     tt_nosuspend_leave();
 }
@@ -263,6 +274,7 @@ static void pipe_conn_finishing(pipe_conn *c)
     for (;;) {
         uint32_t v = __atomic_load_n(&c->completing, __ATOMIC_SEQ_CST);
         if (!v) break;
+        tt_test_io_pause(8);
         tt_nosuspend_enter(); tt_ns_blocked++; __atomic_signal_fence(__ATOMIC_SEQ_CST);
         syscall(SYS_futex, &c->completing, FUTEX_WAIT_PRIVATE, v, NULL, NULL, 0);
         __atomic_signal_fence(__ATOMIC_SEQ_CST); tt_ns_blocked--; tt_nosuspend_leave();
@@ -294,9 +306,11 @@ static inline void pipe_pw_finish_locked(pipe_pw *w, NTSTATUS st, std::vector<Pi
     if (w->sync_efd >= 0) {
         w->sync_st = st;
         __atomic_store_n(&w->sync_done, 1u, __ATOMIC_RELEASE);
+        tt_test_io_pause(5);
         uint64_t one = 1;
         (void)!write(w->sync_efd, &one, sizeof one);
-        return;   /* caller thread owns and deletes w */
+        pipe_pw_drop(w);
+        return;
     }
     if (w->ov) done.push_back({ w->writer_obj, w->ov, st, st ? 0u : w->orig_n, w->apc, w->apc_thread, true });
     else if (w->writer_obj) tt_object_release(w->writer_obj);
@@ -611,12 +625,12 @@ struct tt_pipe {
     uint32_t pend_reads = 0;                          /* atomic: pending overlapped reads on this pipe end */
     uint64_t pend_read_bytes = 0;                     /* atomic: total byte capacity of pending overlapped reads */
     uint32_t read_seq = 0;                            /* atomic/futex: bumped when a pending read progresses or finishes */
-    uint32_t read_waiters = 0;                        /* Dekker-paired waiter count for read_seq futex wakes */
+    uint32_t read_waiters = 0;                        /* gates the read_seq futex wakes (sleep_flag.h) */
     bool released = false;           /* server: the instance was given up (last CloseHandle) */
     uint32_t closed = 0;             /* last handle of this end closed (wakes tt_pipe_flush) */
     bool shared = false;             /* another process holds this end too (inheritance, DuplicateHandle; atomic) */
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
-    uint32_t accept_waiters = 0;     /* Dekker waiter count gating SYS_futex wake on accepts */
+    uint32_t accept_waiters = 0;     /* waiter count gating the SYS_futex wake on accepts (as finishing_waiters) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
@@ -1010,6 +1024,46 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
     }
     return st;
 }
+/* What a call holds while its thread sleeps in it. TerminateThread, or ExitThread from an APC, ends the thread there and no
+ * destructor runs: tt_pipe_thread_gone then calls undo, the newest first (bug: descriptors of later clients stayed open, a write
+ * stayed queued, the handle never counted as idle again). Made after what it gives back is held, gone before that is given back. */
+struct pipe_hold { uint64_t thread; pipe_hold *prev, *next; void (*gone)(pipe_hold *); };
+pthread_mutex_t hold_lock = PTHREAD_MUTEX_INITIALIZER;
+pipe_hold *hold_head;   /* hold_lock; read without it for NULL */
+template <class F> struct PipeHold : pipe_hold {
+    F &undo;
+    explicit PipeHold(F &f) : pipe_hold{ tt_issuer(), nullptr, nullptr, [](pipe_hold *h) { static_cast<PipeHold *>(h)->undo(); } }, undo(f)
+    {
+        if (!thread) return;
+        tt::ScopedLock l(hold_lock);
+        next = hold_head;
+        if (next) next->prev = this;
+        __atomic_store_n(&hold_head, (pipe_hold *)this, __ATOMIC_RELEASE);
+    }
+    ~PipeHold()
+    {
+        if (!thread) return;
+        tt::ScopedLock l(hold_lock);
+        if (prev) prev->next = next; else __atomic_store_n(&hold_head, next, __ATOMIC_RELEASE);
+        if (next) next->prev = prev;
+    }
+    PipeHold(const PipeHold &) = delete;
+    PipeHold &operator=(const PipeHold &) = delete;
+};
+void hold_thread_gone(uint64_t serial)
+{
+    while (__atomic_load_n(&hold_head, __ATOMIC_ACQUIRE)) {
+        pipe_hold *h;
+        {
+            tt::ScopedLock l(hold_lock);
+            for (h = hold_head; h && h->thread != serial; h = h->next) {}
+            if (!h) return;
+            if (h->prev) h->prev->next = h->next; else __atomic_store_n(&hold_head, h->next, __ATOMIC_RELEASE);
+            if (h->next) h->next->prev = h->prev;
+        }
+        h->gone(h);
+    }
+}
 /* block: wait for data without holding the read lock (a peek from another thread does not wait). What arrives
  * while the read waits is the read's, even when the server disconnects right after writing it: Windows completes a
  * pending read at the write, and only data nobody was waiting for goes with DisconnectNamedPipe (bug: a client woken
@@ -1059,6 +1113,8 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
         errno = ECANCELED;
         return -1;
     }
+    auto undo = [&]() { disarm(false); };
+    std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
     uint64_t deadline_ns = 0;
     if (timeout_ms > 0) {
         timespec ts;
@@ -1073,6 +1129,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
             if (now_ns >= deadline_ns) {
                 for (size_t i = 0; i < nfds; i++) pfs[i].revents = 0;
+                hold.reset();
                 disarm(false);
                 return 0;
             }
@@ -1093,6 +1150,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             uint64_t v = 0;
             (void)!read(efd, &v, sizeof v);
             if (has_alert()) {
+                hold.reset();
                 disarm(false);
                 consume_alert();
                 errno = ECANCELED;
@@ -1102,6 +1160,7 @@ int pipe_sio_poll_n(tt::SyncIo &sio, bool alertable, struct pollfd *pfs, size_t 
             if (prev > 0) { uint64_t one = 1; (void)!write(prev - 1, &one, sizeof one); }
             continue;
         }
+        hold.reset();
         disarm(r >= 0 && (apfs[nfds].revents & POLLIN));
         if (r >= 0 && !any_user && consume_alert()) {
             errno = ECANCELED;
@@ -1165,7 +1224,7 @@ struct SidecarWatch {
         if (side_ino < 0) __atomic_store_n(&side_ino, inotify_init1(IN_NONBLOCK | IN_CLOEXEC), __ATOMIC_RELEASE);
         if (side_ino < 0 || inotify_add_watch(side_ino, path, IN_ATTRIB) < 0 || (fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) < 0) return false;
         side_waits.push_back({ p, fd, tt_issuer() });
-        __atomic_add_fetch(&side_count, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&side_count, 1, __ATOMIC_SEQ_CST);
         return true;
     }
     void woke(bool ino)
@@ -1176,6 +1235,23 @@ struct SidecarWatch {
     }
     ~SidecarWatch() { if (fd >= 0) side_drop(fd, 0); }
 };
+/* A write that waits until the pipe's sidecar is over (queue: and this process' writes behind it): the time for its next poll,
+ * 0 when it has to look again first. The watch as for a read: whoever clears a sidecar with bit 3 set touches the namespace
+ * file (xpw_clear), the end of the queue calls side_wake. (Bug: 200 looks a second for as long as the other end read nothing.)
+ * Another process that is killed tells nobody that its sidecar is over: a look once a second. */
+int side_ms(tt_pipe *p, SidecarWatch &side, int &looks, bool queue)
+{
+    if (side.fd < 0) {
+        if (++looks <= 20) return 5;
+        looks = 0;
+        return side.open(p) ? 0 : 5;
+    }
+    ns_slot *sl = slot_of(p);
+    uint32_t f = __atomic_load_n(&sl->pw_flags, __ATOMIC_SEQ_CST);
+    while ((f & 10u) == 2u && !__atomic_compare_exchange_n(&sl->pw_flags, &f, f | 8u, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    if (!(f & 2u)) return queue && __atomic_load_n(&p->xpw_busy, __ATOMIC_SEQ_CST) ? 1000 : 0;
+    return __atomic_load_n(&sl->pw_pid, __ATOMIC_ACQUIRE) == (uint32_t)tt_self_pid() ? -1 : 1000;
+}
 NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *got, bool sio_on = false, tt_object *owner = nullptr)
 {
     tt_sio_on on(sio_on && block ? owner : nullptr);   /* CancelIoEx(h, NULL) reaches the wait */
@@ -1188,6 +1264,8 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
         bool *on;
         ~SyncBusyGuard() { if (*on && o) tt_pipe_transfer_done(o); }
     } busy_guard = { owner, &marked_busy };
+    auto undo = [&]() { if (marked_busy) tt_pipe_transfer_done(owner); pipe_fd_unref(p); };   /* (the caller's pin) */
+    std::optional<PipeHold<decltype(undo)>> hold;
     for (;;) {
         if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
         /* Drain p->left and AF_UNIX before checking cross-process xpw sidecar so FIFO is never inverted. */
@@ -1220,6 +1298,7 @@ NTSTATUS pipe_recv(tt_pipe *p, int fd, void *buf, DWORD n, bool block, DWORD *go
             if (side.fd < 0 && ++looks > 20) { looks = 0; if (side.open(p)) continue; }   /* (what came before the watch) */
             if (side.fd >= 0) poll_ms = -1;
         }
+        if (!hold) hold.emplace(undo);
         struct pollfd pfs[3] = { { fd, POLLIN | POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side_ino, POLLIN, 0 } }, &pf = pfs[0];
         if (pipe_sio_poll_n(sio, sio_on && p->alertable, pfs, side.fd >= 0 ? 3 : 1, poll_ms) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
         if (pfs[1].revents || pfs[2].revents) side.woke(pfs[2].revents);
@@ -1301,17 +1380,30 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
     }
     tt_sio_on on(sio_on && block ? owner : nullptr);
     tt::SyncIo sio(sio_on);
+    /* the other end goes away: ERROR_NO_DATA for a write that finds it gone, ERROR_BROKEN_PIPE for one that waited or has
+     * written a part (Win11 26100: q1440.broken.write.*.sync.other_end_closed; bug: always the first) */
+    bool waited = false;
+    auto undo = [&]() { pipe_fd_unref(p); };   /* the caller's pin */
+    std::optional<PipeHold<decltype(undo)>> hold;
+    auto hold_on = [&]() { if (!hold) hold.emplace(undo); };
+    auto gone = [&]() { return client_dropped(p) ? ST_PIPE_DISCONNECTED : (waited || (block && *done)) ? ST_PIPE_BROKEN : ST_PIPE_CLOSING; };
     if (!xpw_drain && block) {
         /* Keep FIFO: wait for any active same-direction xpw sidecar or queued deferred writes to drain first. */
+        SidecarWatch side;
+        int looks = 0;
         while (::xpw_write_busy(p)) {
             if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE) ||
                 (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) ||
                 client_dropped(p)) return ST_PIPE_DISCONNECTED;
-            struct pollfd pf = { fd, POLLRDHUP, 0 };
-            int pr = pipe_sio_poll(sio, sio_on && p->alertable, &pf, 5);
-            if (pr < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
+            int ms = side_ms(p, side, looks, true);
+            struct pollfd pfs[3] = { { fd, POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side_ino, POLLIN, 0 } }, &pf = pfs[0];
+            hold_on();
+            int pr = pipe_sio_poll_n(sio, sio_on && p->alertable, pfs, side.fd >= 0 ? 3 : 1, ms);
+            if (pr < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; continue; }
+            if (pfs[1].revents || pfs[2].revents) side.woke(pfs[2].revents);
             if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
-            if (pf.revents & (POLLHUP | POLLRDHUP | POLLERR)) return client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING;
+            waited = true;
+            if (pf.revents & (POLLHUP | POLLRDHUP | POLLERR)) return gone();
         }
     }
     if (p->message) {
@@ -1334,15 +1426,17 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
             if (r < 0 && errno == EAGAIN) {
                 if (block) {
                     struct pollfd pf = { fd, POLLOUT, 0 };
+                    hold_on();
                     if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
                     if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
+                    waited = true;
                     continue;
                 }
                 return ST_PENDING;
             }
             if (r < 0) {
                 if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-                return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR);
+                return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? gone() : ST_IO_DEVICE_ERROR);
             }
             DWORD payload = first ? ((size_t)r > sizeof(uint32_t) ? (DWORD)((size_t)r - sizeof(uint32_t)) : 0u) : (DWORD)r;
             *done += payload;
@@ -1361,14 +1455,16 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         do r = send(fd, b + *done, n - *done, MSG_NOSIGNAL | MSG_DONTWAIT); while (r < 0 && errno == EINTR);
         if (r < 0 && errno == EAGAIN && block) {
             struct pollfd pf = { fd, POLLOUT, 0 };
+            hold_on();
             if (pipe_sio_poll(sio, sio_on && p->alertable, &pf, -1) < 0) { if (errno == ECANCELED) return ST_CANCELLED; if (errno != EINTR) return ST_IO_DEVICE_ERROR; }
             if ((pf.revents & POLLNVAL) || (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd)) return ST_PIPE_DISCONNECTED;
+            waited = true;
             continue;
         }
         if (r < 0 && errno == EAGAIN) return (p->nowait && *done) ? 0 : ST_PENDING;
         if (r < 0) {
             if (owner && __atomic_load_n(&owner->u.file.fd, __ATOMIC_ACQUIRE) != fd) return ST_PIPE_DISCONNECTED;
-            return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR);
+            return errno == EFAULT ? (NTSTATUS)0xC0000005 : (errno == EPIPE || errno == ECONNRESET ? gone() : ST_IO_DEVICE_ERROR);
         }
         *done += (DWORD)r;
         if (r > 0) {
@@ -1714,6 +1810,35 @@ bool tt_pipe_has_xpw(tt_object *o)
     if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return false;
     return xpw_active_dir(o->u.file.pipe, false);
 }
+/* the sidecar is over (the guard held): what waits for that looks again (side_ms) */
+static void xpw_clear(tt_pipe *p, ns_slot *sl)
+{
+    uint32_t f = __atomic_exchange_n(&sl->pw_flags, 0u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+    if (f & 8u) fchmod(p->n->fd, 0600);
+}
+/* so is this process' queue behind it (fd_lock held) */
+static void xpw_idle(tt_pipe *p)
+{
+    __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&side_count, __ATOMIC_SEQ_CST)) side_wake(p);
+}
+/* iocp.cpp's worker: until tt_pipe_xpw_write_busy ends; true: cancel_fd became readable first */
+bool tt_pipe_xpw_wait(tt_object *o, int cancel_fd)
+{
+    tt_pipe *p = o->u.file.pipe;
+    SidecarWatch side;
+    int looks = 0;
+    while (xpw_write_busy(p)) {
+        int ms = side_ms(p, side, looks, true);
+        struct pollfd pfs[3] = { { cancel_fd, POLLIN, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } };
+        if (tt_poll_eintr(pfs, 3, ms) <= 0) continue;
+        if (pfs[0].revents) return true;
+        side.woke(pfs[2].revents);
+    }
+    return false;
+}
 bool tt_pipe_xpw_write_busy(tt_object *o)
 {
     if (!o || o->type != TT_OBJ_FILE || !o->u.file.pipe) return false;
@@ -1764,7 +1889,7 @@ void tt_pipe_read_pend_end(tt_object *o, DWORD n, uint64_t rd_gen)
         __atomic_sub_fetch(&g_pend_rd_count, 1u, __ATOMIC_RELEASE);
     }
     __atomic_add_fetch(&p->read_seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&p->read_waiters, __ATOMIC_SEQ_CST))
+    if (tt_sleep_flag_take(&p->read_waiters))
         tt_futex_wake(&p->read_seq, INT32_MAX);
 }
 static uint64_t peer_pending_read_bytes(tt_pipe *p)
@@ -1818,12 +1943,11 @@ void tt_pipe_peer_sync_end(PipePeerSync &s, bool wrote_any)
             struct timespec ts = { 0, 50 * 1000000 };   /* 50 ms safety cap; normally wakes in ~10 us */
             if (__atomic_load_n(&cp->read_seq, __ATOMIC_ACQUIRE) == s.seq &&
                 __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
-                __atomic_add_fetch(&cp->read_waiters, 1u, __ATOMIC_SEQ_CST);
+                tt_sleep_flag_set(&cp->read_waiters);
                 if (__atomic_load_n(&cp->read_seq, __ATOMIC_SEQ_CST) == s.seq &&
                     __atomic_load_n(&cp->pend_reads, __ATOMIC_ACQUIRE) > 0) {
                     tt_futex_wait(&cp->read_seq, s.seq, &ts);
                 }
-                __atomic_sub_fetch(&cp->read_waiters, 1u, __ATOMIC_RELAXED);
             }
         }
     }
@@ -1842,7 +1966,7 @@ static uint64_t conn_sock_used(ns_slot *sl, int d)
 static void conn_wake_flush(pipe_dir_q &q)
 {
     __atomic_add_fetch(&q.flush_seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&q.flush_waiters, __ATOMIC_SEQ_CST))
+    if (tt_sleep_flag_take(&q.flush_waiters))
         tt_futex_wake(&q.flush_seq, INT32_MAX);
     for (sync_rd_efd_ent &e : q.sync_rd_efds) {
         if (e.fd >= 0) {
@@ -1852,6 +1976,44 @@ static void conn_wake_flush(pipe_dir_q &q)
             do { wr = write(e.fd, &one, sizeof one); } while (wr < 0 && errno == EINTR);
         }
     }
+}
+/* an eventfd that conn_wake_flush writes to, for a thread that sleeps until the direction moves (c->mu held); -1: out of descriptors */
+static int conn_efd_add_locked(pipe_dir_q &dq)
+{
+    int fd;
+    if (!dq.sync_rd_efd_pool.empty()) { fd = dq.sync_rd_efd_pool.back(); dq.sync_rd_efd_pool.pop_back(); }
+    else fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd >= 0) dq.sync_rd_efds.push_back({ fd, false });
+    return fd;
+}
+static bool conn_efd_unlist_locked(pipe_dir_q &dq, int fd)   /* whether it was written to */
+{
+    for (auto it = dq.sync_rd_efds.begin(); it != dq.sync_rd_efds.end(); ++it) {
+        if (it->fd != fd) continue;
+        bool signaled = it->signaled;
+        dq.sync_rd_efds.erase(it);
+        return signaled;
+    }
+    return false;
+}
+/* the thread is done with it; signaled: what conn_efd_unlist_locked said, when that came first */
+static void conn_efd_back(pipe_conn *c, int d, int fd, bool signaled = false)
+{
+    {
+        tt::ScopedLock l(c->mu);
+        pipe_dir_q &dq = c->dir[d];
+        if (conn_efd_unlist_locked(dq, fd)) signaled = true;
+        if (dq.sync_rd_efd_pool.size() < 4) {
+            if (signaled) {
+                uint64_t sink = 0;
+                ssize_t rr;
+                do { rr = read(fd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
+            }
+            dq.sync_rd_efd_pool.push_back(fd);
+            return;
+        }
+    }
+    close(fd);
 }
 static pipe_conn *conn_acquire(tt_object *o, tt_pipe *p, bool allow_shared = false)
 {
@@ -2125,7 +2287,7 @@ static uint32_t g_xpw_done_waiters;
 static inline void xpw_signal_done_wake()
 {
     __atomic_add_fetch(&g_xpw_done_seq, 1u, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&g_xpw_done_waiters, __ATOMIC_SEQ_CST) != 0)
+    if (tt_sleep_flag_take(&g_xpw_done_waiters))
         syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAKE_PRIVATE, INT32_MAX, NULL, NULL, 0);
 }
 static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD status,
@@ -2173,15 +2335,15 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
                 ++it;
             }
         }
-        if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+        if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         if (wake && op) xpw_wake_cancel_fd(op->cancel_fd);
     }
     if (wait_op) {
         /* Completion barrier: wait until xpw_watcher finishes writing the cancelled OVERLAPPED. */
         uint64_t end = tt_monotonic_100ns() + 5000000ull;   /* 500 ms bound */
-        __atomic_add_fetch(&g_xpw_done_waiters, 1u, __ATOMIC_SEQ_CST);
         for (;;) {
             uint32_t seq = __atomic_load_n(&g_xpw_done_seq, __ATOMIC_SEQ_CST);
+            tt_sleep_flag_set(&g_xpw_done_waiters);
             bool busy = false;
             {
                 tt::ScopedLock l(p->fd_lock);
@@ -2192,7 +2354,6 @@ static void xpw_signal_cancel(tt_pipe *p, void *ovp, tt_thread *only, DWORD stat
             struct timespec ts = { 0, 10000000 };
             syscall(SYS_futex, &g_xpw_done_seq, FUTEX_WAIT_PRIVATE, seq, &ts, NULL, 0);
         }
-        __atomic_sub_fetch(&g_xpw_done_waiters, 1u, __ATOMIC_RELAXED);
     }
     if (!done_out) flush_pipe_done(local_done);
 }
@@ -2207,6 +2368,11 @@ static void *xpw_watcher(void *arg)
         /* Phase 1a: watch our own published sidecar file until reader finishes or cancelled/disconnected. */
         NTSTATUS comp_st = 0;
         DWORD comp_bytes = op->orig_n;
+        PipeFdPin pin;
+        SidecarWatch side;
+        int looks = 0;
+        bool peer_gone = false;
+        if (p) end_fd_pin(o, p, pin);
         for (;;) {
             uint32_t cst = __atomic_load_n(&op->cancel_status, __ATOMIC_ACQUIRE);
             if (cst) { comp_st = (NTSTATUS)cst; comp_bytes = 0; break; }
@@ -2223,8 +2389,14 @@ static void *xpw_watcher(void *arg)
             if (!(fl & 2u) || (fl & 4u) != my_dir) {
                 comp_st = 0; comp_bytes = op->orig_n; break;
             }
-            tt_poll_fd_eintr(op->cancel_fd, POLLIN, 5);
+            if (peer_gone) { comp_st = ST_PIPE_BROKEN; comp_bytes = 0; break; }   /* (bug: it stayed pending for ever) */
+            int ms = side_ms(p, side, looks, false);
+            struct pollfd pfs[4] = { { op->cancel_fd, POLLIN, 0 }, { pin.fd, POLLRDHUP, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } };
+            if (tt_poll_eintr(pfs, 4, ms) <= 0) continue;
+            peer_gone = pfs[1].revents;
+            if (pfs[2].revents || pfs[3].revents) side.woke(pfs[3].revents);
         }
+        pin.release();
         close(op->fd);
         op->fd = -1;
         if (p && p->n && sl && comp_st != 0) {
@@ -2232,9 +2404,7 @@ static void *xpw_watcher(void *arg)
             uint32_t fl = __atomic_load_n(&sl->pw_flags, __ATOMIC_ACQUIRE);
             if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == op->gen && (fl & 2u) && (fl & 4u) == my_dir) {
                 unlink(op->path.c_str());
-                __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+                xpw_clear(p, sl);
             }
             unguard(p->n);
         }
@@ -2246,13 +2416,17 @@ static void *xpw_watcher(void *arg)
         xpw_signal_done_wake();
     } else if (p && sl && xpw_active_dir(p, true)) {
         /* Phase 1b: waiter mode — wait for another process's same-direction sidecar to clear before draining xpw_q. */
+        SidecarWatch side;
+        int looks = 0;
         while (xpw_active_dir(p, true)) {
             if (__atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) break;
             if (__atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) break;
             if (!p->server && __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) != p->gen) break;
-            short rev = 0;
-            int pr = tt_poll_fd_eintr(op->cancel_fd, POLLIN, 5, &rev);
-            if (pr > 0 && (rev & POLLIN)) {
+            int ms = side_ms(p, side, looks, false);
+            struct pollfd pfs[3] = { { op->cancel_fd, POLLIN, 0 }, { side.fd, POLLIN, 0 }, { side.fd >= 0 ? side_ino : -1, POLLIN, 0 } };
+            if (tt_poll_eintr(pfs, 3, ms) <= 0) continue;
+            if (pfs[1].revents || pfs[2].revents) side.woke(pfs[2].revents);
+            if (pfs[0].revents & POLLIN) {
                 uint64_t sink = 0;
                 ssize_t rr;
                 do { rr = read(op->cancel_fd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
@@ -2268,7 +2442,7 @@ static void *xpw_watcher(void *arg)
             op->cur_d = nullptr;
             if (p->xpw_q.empty()) {
                 if (p->xpw == op) p->xpw = nullptr;
-                __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+                xpw_idle(p);
                 break;
             }
             d = p->xpw_q.front();
@@ -2313,6 +2487,7 @@ static void *xpw_watcher(void *arg)
                 }
             }
         }
+        if (dst == ST_PIPE_CLOSING) dst = ST_PIPE_BROKEN;   /* it pended (q1440.broken.write.*.overlapped.other_end_closed: C000014B) */
         if (d->apc && d->ov) pipe_complete_apc(d->ov, dst, dst ? 0 : d->orig_n, d->apc, d->apc_thread, true);
         else if (d->ov) tt_overlapped_complete(d->o, d->ov, (DWORD)dst, dst ? 0 : d->orig_n, false);
         if (!d->skip_done && d->ov) tt_pipe_transfer_done(d->o);
@@ -2341,14 +2516,14 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
             cfd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
             if (cfd < 0) {
                 p->xpw_q.pop_back();
-                if (p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+                if (p->xpw_q.empty()) xpw_idle(p);
                 return false;
             }
             spawn_op = new (std::nothrow) xpw_op();
             if (!spawn_op) {
                 close(cfd);
                 p->xpw_q.pop_back();
-                if (p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+                if (p->xpw_q.empty()) xpw_idle(p);
                 return false;
             }
             spawn_op->o = o;
@@ -2378,7 +2553,7 @@ static bool xpw_enqueue_deferred(tt_object *o, tt_pipe *p, xpw_deferred *d)
                     delete qd;
                 }
                 if (p->xpw == spawn_op) p->xpw = nullptr;
-                if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+                if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
             }
             close(cfd);
             delete spawn_op;
@@ -2409,7 +2584,7 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     std::string sp = pw_sidecar_path(p->n, p->slot, g);
     int fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
+        xpw_clear(p, sl);
         unguard(p->n);
         return false;
     }
@@ -2418,9 +2593,7 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     bool alive = !fcntl(fd, F_OFD_GETLK, &fk) && fk.l_type != F_UNLCK;
     if (!alive) {
         close(fd);
-        __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+        xpw_clear(p, sl);
         unlink(sp.c_str());
         unguard(p->n);
         return false;
@@ -2449,7 +2622,7 @@ static bool xpw_try_read(tt_pipe *p, void *buf, DWORD n, DWORD *got, NTSTATUS *s
     bool msg_mode = p->message && p->read_mode;
     if (off >= total) {
         unlink(sp.c_str());
-        __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
+        xpw_clear(p, sl);
         *st_out = 0;
     } else {
         *st_out = msg_mode ? ST_BUFFER_OVERFLOW : 0;
@@ -2468,15 +2641,13 @@ static void xpw_peek(tt_pipe *p, void *buf, DWORD n, DWORD &got, DWORD &total, D
     if (!p->server && g != p->gen) { unguard(p->n); return; }
     std::string sp = pw_sidecar_path(p->n, p->slot, g);
     int fd = open(sp.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE); unguard(p->n); return; }
+    if (fd < 0) { xpw_clear(p, sl); unguard(p->n); return; }
     struct flock fk = {};
     fk.l_type = F_WRLCK; fk.l_whence = SEEK_SET; fk.l_start = 0; fk.l_len = 1;
     bool alive = !fcntl(fd, F_OFD_GETLK, &fk) && fk.l_type != F_UNLCK;
     if (!alive) {
         close(fd);
-        __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+        xpw_clear(p, sl);
         unlink(sp.c_str());
         unguard(p->n);
         return;
@@ -2639,9 +2810,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&sl->pw_flags, (uint32_t)((p->message ? 1u : 0u) | 2u | (p->server ? 0u : 4u)), __ATOMIC_SEQ_CST);
     if (__atomic_load_n(peer_rd_pend, __ATOMIC_SEQ_CST) != 0) {
-        __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+        xpw_clear(p, sl);
         unguard(p->n);
         close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
         return 0;
@@ -2649,9 +2818,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
     {
         tt::ScopedLock l(p->fd_lock);
         if (p->xpw || __atomic_load_n(&p->closed, __ATOMIC_ACQUIRE)) {
-            __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&sl->pw_off, 0u, __ATOMIC_RELEASE);
+            xpw_clear(p, sl);
             unguard(p->n);
             close(cfd); close(fd); unlink(sp.c_str()); delete op; tt_object_release(o);
             return 0;
@@ -2674,8 +2841,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
         guard(p->n);
         if (__atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == g) {
             if (__atomic_load_n(&sl->pw_off, __ATOMIC_ACQUIRE) == 0) {
-                __atomic_store_n(&sl->pw_flags, 0u, __ATOMIC_RELEASE);
-                __atomic_store_n(&sl->pw_total, 0u, __ATOMIC_RELEASE);
+                xpw_clear(p, sl);
                 unlink(sp.c_str());
             } else {
                 already_read = true;
@@ -2691,7 +2857,7 @@ static int xpw_try_start_write(tt_object *o, tt_pipe *p, const void *buf, DWORD 
                 delete qd;
             }
             if (p->xpw == op) p->xpw = nullptr;
-            if (!p->xpw && p->xpw_q.empty()) __atomic_store_n(&p->xpw_busy, 0u, __ATOMIC_RELEASE);
+            if (!p->xpw && p->xpw_q.empty()) xpw_idle(p);
         }
         unguard(p->n);
         bool skip_done = op->skip_done;
@@ -2916,6 +3082,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                                                 ptr, rlen, orig, msg, &ast);
                     if (!pw) { close(efd); action = 1; out_st = ast; out_bytes = 0; return true; }
                     pw->sync_efd = efd;
+                    pw->owners = 2;
                     dq.writes.push_back(pw);
                     conn_wake_flush(dq);
                     sync_pw = pw;
@@ -3040,6 +3207,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 ~SyncBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
             } busy_guard = { o, &marked_busy };
             if (!o->u.file.overlapped) { tt_pipe_transfer_pends(o); marked_busy = true; }
+            uint32_t shares = 1;   /* + 1: the queue's, once this thread has taken the write out of it */
             auto wait_shared_sync_done = [&]() {
                 while (!__atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE)) {
                     short rev = 0;
@@ -3052,74 +3220,58 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     }
                 }
             };
+            auto take_back = [&](NTSTATUS st) {   /* out of the queue, or what it has become */
+                bool already_done;
+                {
+                    tt::ScopedLock l(c->mu);
+                    already_done = __atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE) != 0;
+                    auto &wqs = c->dir[d].writes;
+                    auto it = already_done ? wqs.end() : std::find(wqs.begin(), wqs.end(), sync_pw);
+                    if (it != wqs.end()) {
+                        pipe_pw_dec_bytes(c->dir[d], sync_pw->len - sync_pw->off);
+                        wqs.erase(it);
+                        shares = 2;
+                        if (st == ST_CANCELLED) conn_drain_writes_locked(c, d, sl, done.items);
+                        conn_wake_flush(c->dir[d]);
+                        sync_pw->sync_st = st;
+                        __atomic_store_n(&sync_pw->sync_done, 1u, __ATOMIC_RELEASE);   /* undo takes it back again when the thread is ended now */
+                        already_done = true;
+                    }
+                    done.mark_locked();
+                }
+                if (!already_done) wait_shared_sync_done();
+            };
+            auto undo = [&]() {
+                take_back(ST_CANCELLED);
+                pipe_pw_drop(sync_pw, shares);
+                done.flush();
+                if (marked_busy) tt_pipe_transfer_done(o);
+                conn_unref(c);
+                pipe_fd_unref(p);   /* (the caller's pin) */
+            };
+            std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
+            tt_test_io_pause(4);
             for (;;) {
                 if (__atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE)) break;
                 struct pollfd pfs[2] = { { sync_pw->sync_efd, POLLIN, 0 }, { fd, POLLRDHUP, 0 } };
                 int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, 2, -1);
-                if (pr < 0 && errno == ECANCELED) {
-                    bool erased = false, already_done = false;
-                    {
-                        tt::ScopedLock l(c->mu);
-                        already_done = __atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE) != 0;
-                        if (!already_done) {
-                            auto &wqs = c->dir[d].writes;
-                            for (auto it = wqs.begin(); it != wqs.end(); ++it) {
-                                if (*it == sync_pw) {
-                                    pipe_pw_dec_bytes(c->dir[d], sync_pw->len - sync_pw->off);
-                                    wqs.erase(it);
-                                    conn_drain_writes_locked(c, d, sl, done.items);
-                                    conn_wake_flush(c->dir[d]);
-                                    erased = true;
-                                    break;
-                                }
-                            }
-                            if (erased) {
-                                sync_pw->sync_st = ST_CANCELLED;
-                                __atomic_store_n(&sync_pw->sync_done, 1u, __ATOMIC_RELEASE);
-                            }
-                        }
-                        done.mark_locked();
-                    }
-                    if (!erased && !already_done) wait_shared_sync_done();
-                    break;
-                }
+                if (pr < 0 && errno == ECANCELED) { take_back(ST_CANCELLED); break; }
                 if (pfs[0].revents & POLLIN) {
                     uint64_t sink = 0;
                     (void)!read(sync_pw->sync_efd, &sink, sizeof sink);
                     if (__atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE)) break;
                 }
                 if (pfs[1].revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL)) {
-                    bool erased = false, already_done = false;
-                    {
-                        tt::ScopedLock l(c->mu);
-                        already_done = __atomic_load_n(&sync_pw->sync_done, __ATOMIC_ACQUIRE) != 0;
-                        if (!already_done) {
-                            auto &wqs = c->dir[d].writes;
-                            for (auto it = wqs.begin(); it != wqs.end(); ++it) {
-                                if (*it == sync_pw) {
-                                    pipe_pw_dec_bytes(c->dir[d], sync_pw->len - sync_pw->off);
-                                    wqs.erase(it);
-                                    conn_wake_flush(c->dir[d]);
-                                    erased = true;
-                                    break;
-                                }
-                            }
-                            if (erased) {
-                                sync_pw->sync_st = (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd)
-                                                   ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING;
-                                __atomic_store_n(&sync_pw->sync_done, 1u, __ATOMIC_RELEASE);
-                            }
-                        }
-                    }
-                    if (!erased && !already_done) wait_shared_sync_done();
+                    take_back(client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN);
                     break;
                 }
             }
+            tt_test_io_pause(9);
+            hold.reset();
             NTSTATUS wst = sync_pw->sync_st;
             bool fell_shared = sync_pw->sync_shared;
             DWORD consumed = woff + (DWORD)sync_pw->off;
-            close(sync_pw->sync_efd);
-            delete sync_pw;
+            pipe_pw_drop(sync_pw, shares);
             if (fell_shared) {
                 done.flush();
                 conn_unref(c);
@@ -3135,7 +3287,15 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             tt::SyncIo sio(true);
             sio.begin();
             NTSTATUS wst = 0;
-            bool fell_shared = false;
+            bool fell_shared = false, settled = false;
+            int efd = -1;
+            auto undo = [&]() {
+                if (efd >= 0) conn_efd_back(c, d, efd);
+                done.flush();
+                conn_unref(c);
+                pipe_fd_unref(p);   /* (the caller's pin) */
+            };
+            std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
             while (woff < n) {
                 uint32_t fseq = 0;
                 bool progressed = false;
@@ -3153,7 +3313,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                     }
                     struct pollfd pf = { fd, POLLRDHUP, 0 };
                     if (poll(&pf, 1, 0) == 1 && (pf.revents & (POLLHUP | POLLRDHUP | POLLERR | POLLNVAL))) {
-                        wst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING; break;
+                        wst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; break;
                     }
                     uint64_t used = conn_sock_used(sl, d);
                     if (!dq.reads.empty() && used == 0 && dq.writes.empty()) {
@@ -3194,22 +3354,32 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                             if (pushed > 0) { woff += (DWORD)pushed; progressed = true; }
                             if (rc == EFAULT) { wst = (NTSTATUS)0xC0000005; break; }
                             if (rc != 0 && rc != EAGAIN) {
-                                wst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING; break;
+                                wst = client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN; break;
                             }
                         }
                     }
                     fseq = __atomic_load_n(&dq.flush_seq, __ATOMIC_ACQUIRE);
+                    if (settled && !progressed && efd < 0) efd = conn_efd_add_locked(dq);
                 }
                 done.flush();
                 if (woff >= n) break;
                 if (progressed) continue;
                 if (sio.cancelled()) { wst = ST_CANCELLED; break; }
+                if (efd >= 0) {   /* the reader takes its time: a sleep that every event ends (bug: a look every 5 ms) */
+                    struct pollfd pfs[2] = { { efd, POLLIN, 0 }, { fd, POLLRDHUP, 0 } };
+                    if (sio.poll(pfs, 2, -1) < 0 && errno != EINTR) { wst = errno == ECANCELED ? ST_CANCELLED : ST_IO_DEVICE_ERROR; break; }
+                    uint64_t sink = 0;
+                    if (pfs[0].revents & POLLIN) (void)!read(efd, &sink, sizeof sink);
+                    continue;
+                }
                 struct timespec ts = { 0, 5000000 };
-                __atomic_add_fetch(&c->dir[d].flush_waiters, 1u, __ATOMIC_SEQ_CST);
+                tt_sleep_flag_set(&c->dir[d].flush_waiters);
                 if (__atomic_load_n(&c->dir[d].flush_seq, __ATOMIC_SEQ_CST) == fseq)
                     tt_futex_wait(&c->dir[d].flush_seq, fseq, &ts);
-                __atomic_sub_fetch(&c->dir[d].flush_waiters, 1u, __ATOMIC_RELAXED);
+                settled = __atomic_load_n(&c->dir[d].flush_seq, __ATOMIC_SEQ_CST) == fseq;
             }
+            hold.reset();
+            if (efd >= 0) conn_efd_back(c, d, efd);
             if (fell_shared) {
                 done.flush();
                 conn_unref(c);
@@ -3312,13 +3482,7 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
                 if (client_dropped(p) || __atomic_load_n(&o->u.file.fd, __ATOMIC_ACQUIRE) != fd) {
                     action = 1; out_st = ST_PIPE_DISCONNECTED; out_bytes = 0;
                 } else {
-                    if (!dq.sync_rd_efd_pool.empty()) {
-                        rd_efd = dq.sync_rd_efd_pool.back();
-                        dq.sync_rd_efd_pool.pop_back();
-                    } else {
-                        rd_efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-                    }
-                    if (rd_efd >= 0) dq.sync_rd_efds.push_back({ rd_efd, false });
+                    rd_efd = conn_efd_add_locked(dq);
                     action = 3;
                 }
             }
@@ -3338,18 +3502,18 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
         NTSTATUS rst = 0;
         DWORD got = 0;
         bool fell_shared = false;
-        bool need_drain = false;
+        bool need_drain = true;
         /* c->mu held. A read that has its result leaves the list before it wakes the others (bug: it woke itself:
          * an eventfd write and the read that drained it again for every blocking read) */
-        auto unregister = [&](pipe_dir_q &dq) {
-            for (auto it = dq.sync_rd_efds.begin(); it != dq.sync_rd_efds.end(); ++it) {
-                if (it->fd == rd_efd) {
-                    need_drain = it->signaled;
-                    dq.sync_rd_efds.erase(it);
-                    break;
-                }
-            }
+        auto unregister = [&](pipe_dir_q &dq) { need_drain = conn_efd_unlist_locked(dq, rd_efd); };
+        auto undo = [&]() {
+            if (rd_efd >= 0) conn_efd_back(c, d, rd_efd);
+            done.flush();
+            if (marked_busy) tt_pipe_transfer_done(o);
+            conn_unref(c);
+            pipe_fd_unref(p);   /* (the caller's pin) */
         };
+        std::optional<PipeHold<decltype(undo)>> hold(std::in_place, undo);
         for (;;) {
             struct pollfd pfs[2] = { { fd, POLLIN | POLLRDHUP, 0 }, { rd_efd, POLLIN, 0 } };
             int pr = pipe_sio_poll_n(sio, !o->u.file.overlapped && p->alertable, pfs, rd_efd >= 0 ? 2 : 1, rd_efd >= 0 ? -1 : 5);
@@ -3398,24 +3562,8 @@ static int conn_try_io(tt_object *o, tt_pipe *p, int fd, void *buf, DWORD n, DWO
             }
             if (got_result) break;
         }
-        if (rd_efd >= 0) {
-            bool keep = false;
-            {
-                tt::ScopedLock l(c->mu);
-                pipe_dir_q &dq = c->dir[d];
-                unregister(dq);
-                if (dq.sync_rd_efd_pool.size() < 4) {
-                    if (need_drain) {
-                        uint64_t sink = 0;
-                        ssize_t rr;
-                        do { rr = read(rd_efd, &sink, sizeof sink); } while (rr < 0 && errno == EINTR);
-                    }
-                    dq.sync_rd_efd_pool.push_back(rd_efd);
-                    keep = true;
-                }
-            }
-            if (!keep) close(rd_efd);
-        }
+        hold.reset();
+        if (rd_efd >= 0) conn_efd_back(c, d, rd_efd, need_drain);
         if (fell_shared) {
             done.flush();
             conn_unref(c);
@@ -3560,6 +3708,7 @@ static void live_pipe_remove(tt_object *o)
 }
 void tt_pipe_thread_gone(tt_thread *t)
 {
+    if (t && t->serial) hold_thread_gone(t->serial);
     if (t && t->serial && __atomic_load_n(&side_count, __ATOMIC_RELAXED)) side_drop(-1, t->serial);
     if (!t || !t->serial || !__atomic_load_n(&g_live_pipes_n, __ATOMIC_ACQUIRE) || !pipe_issuer_has(t->serial)) return;
     std::vector<tt_object *> snap;
@@ -3887,7 +4036,8 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     guard(p->n);
     if (__atomic_load_n(&p->released, __ATOMIC_ACQUIRE)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_HANDLE); return trace_ret(FALSE); }
     ns_slot *s = slot_of(p);
-    if (s->state == S_DISCONNECTED) {   /* takes a client again, after the instances listening already */
+    const bool rearmed = s->state == S_DISCONNECTED;
+    if (rearmed) {   /* takes a client again, after the instances listening already */
         if (p->listen_fd < 0 && !server_bind_listen_locked(p)) { unguard(p->n); tt_set_last_error(ERROR_INVALID_FUNCTION_); return trace_ret(FALSE); }
         s->listen_seq = __atomic_add_fetch(&p->n->pg->seq, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&s->state, (uint32_t)S_LISTENING, __ATOMIC_RELEASE);
@@ -3906,18 +4056,21 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     struct Counted { tt_pipe *p; bool on; ~Counted() { if (on) slot_accept_drop(p); } } counted = { p, ref->u.file.overlapped && ov && !p->nowait && !__atomic_load_n(&p->released, __ATOMIC_ACQUIRE) };
     if (counted.on) slot_accept_add(p, s);
     unguard(p->n);
+    tt_test_io_pause(6);
     auto mark_ov_pending = [&]() {
         if (ov && ref->u.file.overlapped && tt_mem_writable(ov, sizeof(ULONG_PTR)))
             __atomic_store_n((ULONG_PTR *)ov, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
     };
-    if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
+    if (!rearmed && (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED)) {
         PipeFdPin pin;
         if (!end_fd_pin(ref.get(), p, pin) && pin.fd >= 0) {
             mark_ov_pending();
             return trace_ret(came_first(pin.fd));
         }
     }
-    int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
+    /* A client that is there now came before this call, unless the call itself let clients in again: that one ends the
+     * wait below with success (bug: ERROR_PIPE_CONNECTED, or ERROR_NO_DATA when it had closed already) */
+    int c = rearmed && !p->nowait ? -1 : accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);
     if (c >= 0) {
         PipeFdPin pin;
         __atomic_add_fetch(&p->fd_inflight, 1u, __ATOMIC_SEQ_CST);
@@ -3948,6 +4101,8 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
         }
         ~Busy() { pipe_idle_wake(o, &p->sync_connects); }
     } busy(ref.get(), p);
+    auto undo = [&]() { pipe_idle_wake(ref.get(), &p->sync_connects); };
+    PipeHold hold(undo);
     for (;;) {
         struct pollfd pf = { p->listen_fd, POLLIN, 0 };
         if (pipe_sio_poll(sio, !ref->u.file.overlapped && p->alertable, &pf, -1) < 0) {
@@ -3984,6 +4139,9 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
      * Windows. Not under the guard: the io_uring reaper that completes it may be releasing another pipe end, which
      * takes the guard, and the cancel can wait for the reaper (bug: both waited for each other) */
     unguard(p->n);
+    /* a synchronous handle does one thing at a time: a ReadFile or WriteFile goes on to its end first (Win11 26100:
+     * q1440.broken.*.DisconnectNamedPipe close_waits=1; ConnectNamedPipe is not recorded: it ends, as before) */
+    if (!ref->u.file.overlapped && !__atomic_load_n(&p->sync_connects, __ATOMIC_ACQUIRE)) tt_sio_wait_out(ref.get());
     tt_async_cancel_all(h, ref.get(), (DWORD)ST_PIPE_DISCONNECTED);   /* Windows: ERROR_PIPE_NOT_CONNECTED, not 995 */
     if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) wait_accepts(p, NULL);
     guard(p->n);
@@ -4452,6 +4610,8 @@ BOOL tt_pipe_flush(tt_object *o)
         bool *on;
         ~FlushBusyGuard() { if (*on && obj) tt_pipe_transfer_done(obj); }
     } flush_guard = { o, &marked_busy };
+    auto undo = [&]() { if (marked_busy) tt_pipe_transfer_done(o); pin.release(); };
+    std::optional<PipeHold<decltype(undo)>> hold;
     bool had_unread = false;
     int wait_ms = 1;
     for (;;) {
@@ -4490,6 +4650,7 @@ BOOL tt_pipe_flush(tt_object *o)
             return TRUE;
         }
         if (!marked_busy) { tt_pipe_transfer_pends(o); marked_busy = true; }
+        if (!hold) hold.emplace(undo);
         had_unread = true;
         struct pollfd pf = { fd, POLLRDHUP, 0 };
         int pr = pipe_sio_poll(sio, !o->u.file.overlapped && p->alertable, &pf, wait_ms);
@@ -5095,7 +5256,7 @@ void tt_pipe_shared(tt_object *o)
                             mst = (NTSTATUS)0xC000009A;
                         }
                     } else if (rc != 0) {
-                        mst = rc == EFAULT ? (NTSTATUS)0xC0000005 : (client_dropped(wp) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING);
+                        mst = rc == EFAULT ? (NTSTATUS)0xC0000005 : (client_dropped(wp) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN);
                     }
                     pipe_pw_finish_locked(pw, mst, done);
                 } else {
@@ -5149,7 +5310,7 @@ void tt_pipe_shared(tt_object *o)
                 }
                 delete pw;
             } else {
-                NTSTATUS est = rc == EFAULT ? (NTSTATUS)0xC0000005 : (client_dropped(wp) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING);
+                NTSTATUS est = rc == EFAULT ? (NTSTATUS)0xC0000005 : (client_dropped(wp) ? ST_PIPE_DISCONNECTED : ST_PIPE_BROKEN);
                 if (pw->ov && pw->writer_obj) done.push_back({ pw->writer_obj, pw->ov, est, 0, pw->apc, pw->apc_thread, true });
                 else if (pw->writer_obj) tt_object_release(pw->writer_obj);
                 delete pw;
