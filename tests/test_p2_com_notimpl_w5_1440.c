@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include "raises.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -118,15 +119,6 @@ static HRESULT WINAPI split_cb(IMFSample *s, void *ctx)
     g_split_count++;
     return S_OK;
 }
-
-typedef struct {
-    HRESULT (WINAPI *QI)(void *, REFIID, void **);
-    ULONG (WINAPI *AddRef)(void *);
-    ULONG (WINAPI *Release)(void *);
-    HRESULT (WINAPI *GetAction)(void *, DWORD *);
-    HRESULT (WINAPI *SetPolicy)(void *, void **, DWORD, BYTE **, DWORD *);
-} OTA_Vtbl;
-typedef struct { const OTA_Vtbl *vtbl; } OTA_Obj;
 
 typedef struct {
     HRESULT (WINAPI *QI)(void *, REFIID, void **);
@@ -407,16 +399,10 @@ static void test_mf_ext_and_video(void)
     fn_ota_t pVideoOTA = (fn_ota_t)GetProcAddress(hevr, "MFCreateVideoOTA");
     CHECK(pVideoOTA != NULL, "evr!MFCreateVideoOTA export");
     if (pVideoOTA) {
-        OTA_Obj *ota = NULL;
-        CHECK(pVideoOTA(&kIID_IMFOutputTrustAuth, NULL) == E_POINTER, "MFCreateVideoOTA(NULL)==E_POINTER");
-        hr = pVideoOTA(&kIID_IMFOutputTrustAuth, (void **)&ota);
-        CHECK(hr == S_OK && ota != NULL, "MFCreateVideoOTA ok hr=%08lx", (unsigned long)hr);
-        if (ota) {
-            DWORD action = 0;
-            CHECK(ota->vtbl->GetAction(ota, &action) == S_OK && action == 1, "VideoOTA GetAction==PEACTION_PLAY");
-            CHECK(ota->vtbl->SetPolicy(ota, NULL, 0, NULL, NULL) == S_OK, "VideoOTA SetPolicy S_OK");
-            ota->vtbl->Release(ota);
-        }
+        /* Windows 11 26100 raises for both (own-tests run, these lines): nobody gets an object */
+        void *ota = NULL;
+        CHECK(RAISES_AV(pVideoOTA(&kIID_IMFOutputTrustAuth, NULL)), "MFCreateVideoOTA(NULL) raises");
+        CHECK(RAISES_AV(pVideoOTA(&kIID_IMFOutputTrustAuth, &ota)), "MFCreateVideoOTA raises");
     }
 
     MFShutdown();

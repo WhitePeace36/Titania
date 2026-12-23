@@ -127,6 +127,18 @@ static LONG WINAPI test_lpk_tab_hook(HDC hdc, int x, int y, LPCWSTR s, int n, in
     return MAKELONG(77, 19);
 }
 
+/* 0, or the error; 1000: no desktop handle of its own */
+static DWORD WINAPI own_desktop_handle_thread(void *hwnd)
+{
+    BOOL (WINAPI *check)(HWND, DWORD) = (void *)GetProcAddress(GetModuleHandleA("user32.dll"), "CheckWindowThreadDesktop");
+    HDESK old = GetThreadDesktop(GetCurrentThreadId()), own = OpenDesktopW(L"Default", 0, FALSE, GENERIC_ALL);
+    if (!own || own == old || !SetThreadDesktop(own) || GetThreadDesktop(GetCurrentThreadId()) != own) return 1000;
+    DWORD r = check(hwnd, 0) ? 0 : GetLastError();
+    SetThreadDesktop(old);
+    CloseDesktop(own);
+    return r;
+}
+
 int main(void)
 {
     HMODULE u32 = GetModuleHandleA("user32.dll");
@@ -456,6 +468,11 @@ int main(void)
         SetLastError(0);
         CHECK(!fn_CheckWindowThreadDesktop((HWND)(uintptr_t)0xDEAD, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE,
               "CheckWindowThreadDesktop invalid hwnd");
+        HANDLE odt = CreateThread(NULL, 0, own_desktop_handle_thread, hwnd, 0, NULL);
+        DWORD odr = 9999;
+        CHECK(odt && WaitForSingleObject(odt, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(odt, &odr) && odr == 0,
+              "CheckWindowThreadDesktop from a thread on its own handle of Default: %lu", (unsigned long)odr);
+        CloseHandle(odt);
 
         CHECK(fn_EnableSessionForMMCSS(TRUE), "EnableSessionForMMCSS TRUE");
         CHECK(fn_EnableSessionForMMCSS(FALSE), "EnableSessionForMMCSS FALSE");

@@ -60,6 +60,7 @@ src/crypt_cmsg*         ^fuzz-regress
 src/wic*.cpp            ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 src/wic*.h              ^(wic|wic_conf_603|wave_899|gdiplus|fuzz-regress)
 tests/wave_899.c        ^wave_899\b
+tests/raises.h          ^nonclient\b|^p1_4_video_mf_482\b|^p2_com_notimpl_w5_1440\b|^wave_1244
 tests/own_prefix.h      ^regexe\b|^msi names|^test_reg_lists_1440\b
 src/util/reg_name.h     ^msi names|^test_reg_lists_1440\b
 src/metafile.cpp        ^fuzz-regress

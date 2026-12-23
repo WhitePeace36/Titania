@@ -5,23 +5,11 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#include <setjmp.h>
 #include <windows.h>
+#include "raises.h"
 
 static int fails;
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); fails++; } } while (0)
-/* e raises an access violation */
-static jmp_buf jb;
-static volatile DWORD armed;
-static LONG CALLBACK veh(EXCEPTION_POINTERS *e)
-{
-    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || armed != GetCurrentThreadId()) return EXCEPTION_CONTINUE_SEARCH;
-    armed = 0;
-    longjmp(jb, 1);
-}
-#define RAISES(e) do { volatile int hit = 0; void *v_ = AddVectoredExceptionHandler(1, veh); \
-    if (!setjmp(jb)) { armed = GetCurrentThreadId(); (void)(e); armed = 0; } else hit = 1; \
-    RemoveVectoredExceptionHandler(v_); CHECK(hit && #e); } while (0)
 
 /* ------------------------------------------------------------------ message log */
 
@@ -548,7 +536,7 @@ static void test_frame_control(void)
     CHECK(DrawFrameControl(dc, &r, DFC_MENU, DFCS_MENUCHECK));
     CHECK(GetPixel(dc, 0, 0) == RGB(255, 255, 255) && GetPixel(dc, 7, 10) == RGB(0, 0, 0));
     CHECK(!DrawFrameControl(dc, &r, 0, 0));
-    RAISES(DrawFrameControl(dc, NULL, DFC_SCROLL, 0));   /* Windows 11 26100, both arches (run 5) */
+    CHECK(RAISES_AV(DrawFrameControl(dc, NULL, DFC_SCROLL, 0)));   /* Windows 11 26100, both arches (run 5) */
     DeleteDC(dc); DeleteObject(bmp);
 }
 

@@ -756,11 +756,10 @@ struct IStorageFolder_t { const IStorageFolderVtbl_t *lpVtbl; };
 
 static void test_windows_storage(void)
 {
-    /* InMemoryRandomAccessStream factory supports IAgileObject */
+    /* InMemoryRandomAccessStream factory is not agile (Windows 11 26100: the mask 0x07 in wave_860.c, test_winrt_19) */
     HSTRING_ im_cls = mk_hstr(L"Windows.Storage.Streams.InMemoryRandomAccessStream");
     void *agile = NULL;
-    CHECK(SUCCEEDED(pRoGetAF(im_cls, &IID_IAgileObject_t, &agile)) && agile != NULL, "InMemoryRasFactory IAgileObject");
-    if (agile) ((IUnknown *)agile)->lpVtbl->Release((IUnknown *)agile);
+    CHECK(pRoGetAF(im_cls, &IID_IAgileObject_t, &agile) == E_NOINTERFACE && agile == NULL, "InMemoryRasFactory IAgileObject");
 
     IInsp_t *ras = NULL;
     CHECK(SUCCEEDED(pRoActInst(im_cls, (void **)&ras)) && ras != NULL, "Activate InMemoryRandomAccessStream");

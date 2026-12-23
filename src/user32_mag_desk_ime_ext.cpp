@@ -1232,6 +1232,7 @@ static WINAPI BOOL tt_CheckWindowThreadDesktop(HWND hwnd, DWORD dwThreadId)
     ULONG_PTR id = 0, target_id = 0;
     if (!is_foreign && w && w->thread && w->thread->tid) {
         win_desk = pGtd((DWORD)w->thread->tid);
+        if (win_desk && win_desk != target_desk) tt_GetDesktopID(win_desk, &id);   /* each thread can have its own handle */
     }
     if (!win_desk) {
         /* Desktop window, foreign window, or exited-owner window sits on the builtin "Default" desktop */

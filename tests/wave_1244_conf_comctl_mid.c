@@ -3,7 +3,7 @@
  * Pins every fixed behavior and edge case on both x86_64 and i386:
  *  - gdi32: MM_ISOTROPIC SetWindowExtEx sign preservation; D3DKMTCreateDCFromMemory
  *    X1R5G5B5/A1R5G5B5 WHITENESS/BLACKNESS raw all-1s/all-0s fill.
- *  - mpr: WNetGetUniversalNameA/W NULL lpBufferSize -> WN_BAD_POINTER before connection check.
+ *  - mpr: WNetGetUniversalNameA NULL lpBufferSize -> WN_BAD_POINTER before connection check; W at level 2 raises.
  *  - msi: MsiViewGetErrorA/W *pcchBuf==0 -> MSIDBERROR_FUNCTIONERROR (-1) before handle check,
  *    preserving buffer and *pcchBuf; NULL pcchBuf -> MSIDBERROR_INVALIDARG (-3).
  *  - nsi: NsiAllocateAndGetTable vs GetIpInterfaceTable parity for dad_transmits (v6 loopback)
@@ -38,6 +38,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "raises.h"
 
 static int g_pass, g_fail;
 
@@ -125,8 +126,8 @@ static void test_mpr(void)
     char buf[256];
     CHECK(fnA && fnA("C:", 2 /* REMOTE_NAME_INFO_LEVEL */, buf, NULL) == 487 /* WN_BAD_POINTER */,
           "WNetGetUniversalNameA NULL size");
-    CHECK(fnW && fnW(L"C:", 2 /* REMOTE_NAME_INFO_LEVEL */, buf, NULL) == 487 /* WN_BAD_POINTER */,
-          "WNetGetUniversalNameW NULL size");
+    /* Windows 11 26100, both arches (own-tests run, this line) */
+    CHECK(fnW && RAISES_AV(fnW(L"C:", 2 /* REMOTE_NAME_INFO_LEVEL */, buf, NULL)), "WNetGetUniversalNameW NULL size raises");
     FreeLibrary(hmpr);
 }
 
