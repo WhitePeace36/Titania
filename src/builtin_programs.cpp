@@ -171,7 +171,7 @@ const KernelStub kernel_stubs[] = {
 };
 /* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
 const char *const driver_stubs[] = {
-    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "CLASSPNP.SYS", "cng.sys", "condrv.sys",
+    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cdfs.sys", "CLASSPNP.SYS", "CLFS.SYS", "cng.sys", "condrv.sys",
     "disk.sys", "dxgkrnl.sys", "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "ksecdd.sys", "mountmgr.sys",
     "mouhid.sys", "msfs.sys", "mup.sys", "ndis.sys", "npfs.sys", "nsiproxy.sys", "ntfs.sys",
     "null.sys", "partmgr.sys", "pci.sys", "serial.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
@@ -652,9 +652,9 @@ std::vector<uint8_t> stub_pe(bool pe64, const char *file, bool dll, std::vector<
     *(uint16_t *)(oh + 40) = 10;                                   /* OS version */
     *(uint16_t *)(oh + 44) = 10;                                   /* Image version */
     *(uint16_t *)(oh + 48) = 10;                                   /* subsystem version */
-    *(uint32_t *)(oh + 56) = rsrc_rva + ((raw + 0xFFF) & ~0xFFFu); /* SizeOfImage */
-    *(uint32_t *)(oh + 60) = HDR;                                  /* SizeOfHeaders */
     bool native_sys = is_kernel_stub_file(file);
+    *(uint32_t *)(oh + 56) = native_sys && with_text ? TT_KERNEL_STUB_IMAGE_SIZE : rsrc_rva + ((raw + 0xFFF) & ~0xFFFu);   /* SizeOfImage */
+    *(uint32_t *)(oh + 60) = HDR;                                  /* SizeOfHeaders */
     /* Subsystem: native (kernel) / console (DLLs, console programs) / GUI */
     *(uint16_t *)(oh + 68) = native_sys ? 1 : (dll || is_console_program(file) ? 3 : 2);
     *(uint16_t *)(oh + 70) = 0x8140;                               /* DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE */

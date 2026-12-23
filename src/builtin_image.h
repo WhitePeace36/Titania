@@ -22,6 +22,9 @@ enum : uint32_t {
     TT_BUILTIN_HEADERS_SIZE = 0x1000,     /* SizeOfHeaders: a linker rounds up to FileAlignment only (0x400) */
     TT_BUILTIN_TIMESTAMP = 0x5F6B2000,    /* TimeDateStamp, in images since Topic 512: required of the 0xF8 form only */
 };
+/* SizeOfImage of the kernel files' stubs (stub_pe) and ImageSize of the kernel modules (ntdll_sysinfo.cpp): headers,
+ * .text and .rsrc, a page each */
+enum : uint32_t { TT_KERNEL_STUB_IMAGE_SIZE = 0x3000 };
 
 /* the DOS header, stub and padding into the zeroed b[0, TT_BUILTIN_NT_OFF) */
 void tt_builtin_dos_header(uint8_t *b);
