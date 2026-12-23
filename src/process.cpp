@@ -1838,8 +1838,8 @@ static inline void reset_win_fpu(void)
     __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
 }
 
-#ifdef __x86_64__
 extern "C" void tt_pe_stack_gone(const void *lo, const void *hi);
+#ifdef __x86_64__
 static uint8_t *win_stack_query_limit(uint8_t *lo, uint8_t *sb, uint8_t *fallback)
 {
     extern SIZE_T tt_virtual_query(const void *addr, void *mbi, SIZE_T len, DWORD *err);
@@ -1888,11 +1888,64 @@ static void win_stack_free(tt_thread *t)
     }
 }
 #endif
+/* A stack as Windows lays one out: rsv bytes reserved, com of them committed at its top, a guard page below those */
+static NTSTATUS win_stack_alloc(void **base, SIZE_T rsv, SIZE_T com, ULONG_PTR zero_bits)
+{
+    extern NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+    extern NTSTATUS tt_nt_free_virtual_memory_internal(HANDLE, void **, SIZE_T *, ULONG);
+    void *wbase = NULL;
+    SIZE_T wrsz = rsv;
+    NTSTATUS wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &wbase, zero_bits, &wrsz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
+    if (!wst) {
+        uint8_t *top = (uint8_t *)wbase + rsv;
+        uint8_t *lim = top - com;
+        if (com < rsv) {
+            void *gp = lim - 0x1000u; SIZE_T gsz = 0x1000u;
+            wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &gp, 0, &gsz, 0x1000 /* MEM_COMMIT */, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
+        }
+        if (!wst) {
+            void *cp = lim; SIZE_T csz = com;
+            wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &cp, 0, &csz, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */);
+        }
+        if (wst) {
+            void *fb = wbase; SIZE_T fsz = 0;
+            tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000 /* MEM_RELEASE */);
+            wbase = NULL;
+        }
+    }
+    *base = wbase;
+    return wst || wbase ? wst : (NTSTATUS)0xC0000017u;
+}
+/* the thread runs on this stack from now on, without a handler registered */
+static void teb_set_stack(tt_thread *t, void *lo, void *limit, void *base)
+{
+#ifndef __x86_64__
+    *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
+#endif
+    *(void **)(t->teb + TEB_StackBase) = base;
+    *(void **)(t->teb + TEB_StackLimit) = limit;
+    *(void **)(t->teb + TEB_DeallocationStack) = lo;
+    __atomic_store_n(&t->stack_limit, limit, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->stack_base, base, __ATOMIC_RELEASE);
+}
+/* A stack of the runtime's own for what runs at a thread's end, when ExitThread was called on another stack than the thread's
+ * (a coroutine's, a fiber's whose thread's own was deleted, x64: the runtime's for system calls) or near the end of its own:
+ * nobody knows how much is left there, and the frames that wait on the thread's own stack are the program's too (bug: the
+ * callbacks ran over one or the other). It grows and overflows as a thread's stack does. */
+static constexpr SIZE_T END_STACK_SIZE = 0x100000u;
+static uint8_t *end_stack_enter(tt_thread *t)
+{
+    void *lo;
+    if (win_stack_alloc(&lo, END_STACK_SIZE, 0x10000u, 0)) return nullptr;
+    uint8_t *base = (uint8_t *)lo + END_STACK_SIZE;
+    teb_set_stack(t, lo, base - 0x10000u, base);
+    return (uint8_t *)lo;
+}
 /* The program's code that runs while a thread ends (FLS callbacks, DllMain, COM): on the stack the TEB describes, so
  * that its exception handlers count. i386: below thread_trampoline's frame, which lies above TEB.StackBase (bug: the
  * calls ran there, seh32's frame_ok refused every handler and an exception in such a callback ended the process).
  * sp: init_sp, or below the frames that ExitThread left, as on Windows: a TLS or FLS value may point to one of their
- * variables (bug: the calls ran from init_sp and wrote over them). own: false on another stack than the thread's */
+ * variables (bug: the calls ran from init_sp and wrote over them). Or the top of end_stack_enter's (own: false) */
 static void win_stack_call(tt_thread *t, void (*fn)(void *), uintptr_t sp, [[maybe_unused]] bool own = true)
 {
 #ifdef __x86_64__
@@ -1931,18 +1984,11 @@ static void *thread_trampoline(void *p)
     /* the TEB describes the thread's own stack again */
     auto own_teb = [&] {
 #ifdef __x86_64__
-        if (t->win_stack) win_stack_restore_teb(t);
-#else
-        *(void **)(t->teb + TEB_ExceptionList) = (void *)-1;
-        *(void **)(t->teb + TEB_StackBase) = orig_stack_base;
-        *(void **)(t->teb + TEB_StackLimit) = orig_stack_limit;
-        *(void **)(t->teb + TEB_DeallocationStack) = orig_dealloc;
-        __atomic_store_n(&t->stack_limit, orig_stack_limit, __ATOMIC_RELEASE);
-        __atomic_store_n(&t->stack_base, orig_stack_base, __ATOMIC_RELEASE);
+        if (t->win_stack) { win_stack_restore_teb(t); return; }
 #endif
+        teb_set_stack(t, orig_dealloc, orig_stack_limit, orig_stack_base);
     };
-    uintptr_t end_sp = t->init_sp;   /* where the program's code runs at the thread's end (win_stack_call) */
-    bool end_own = true;
+    uintptr_t end_sp = t->init_sp;   /* where the program's code runs at the thread's end (win_stack_call); 0: end_stack_enter */
     uint32_t st;
     while ((st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE)) == START_SUSPENDED) tt_futex_wait(&t->resume_futex, START_SUSPENDED, NULL);
     if (st != START_KILLED) { freeze_gate(t); st = __atomic_load_n(&t->resume_futex, __ATOMIC_ACQUIRE); }   /* a debugger's freeze */
@@ -2093,23 +2139,15 @@ static void *thread_trampoline(void *p)
             extern void tt_instr_ldr_clear(void);
             tt_instr_ldr_clear();
 #endif
-            /* ExitThread on another stack (a coroutine's, a fiber's whose thread's own was deleted): the frames that wait on the
-             * thread's own stack are the program's too, nobody knows how far down they reach. So the rest runs on that stack
-             * below ExitThread, with the TEB as it is, as on Windows (bug: always at init_sp).
-             * shortcut: at init_sp when less than 32 KiB are left there, the need of the runtime's own code; a stack for that
-             * code alone when a program with smaller stacks keeps such values */
-            const uintptr_t lo = (uintptr_t)orig_dealloc;
-            const bool on_own = tt_exit_sp - lo < (uintptr_t)orig_stack_base - lo;
-            auto room = [&] {
-                const uintptr_t teb_lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack);
-                if (tt_exit_sp < *(uintptr_t *)(t->teb + TEB_StackBase) && tt_exit_sp - teb_lo < 0x8000u) return false;
-                /* downwards: a stack that is committed as it grows (guard page) grows */
-                for (uintptr_t p = tt_exit_sp; p > tt_exit_sp - 0x8000u; p -= 0x1000u) if (!tt_touch_write_byte((void *)p)) return false;
-                return true;
-            };
-            end_own = on_own || !room();
-            if (!end_own || (on_own && tt_exit_sp < end_sp)) end_sp = tt_exit_sp;
-            if (end_own) own_teb();   /* (i386: ExitThread left the frames of the handler chain) */
+            /* 32 KiB: more than the runtime's own code needs there */
+#ifdef __x86_64__
+            const uintptr_t low = (uintptr_t)(t->win_stack ? t->win_stack : orig_stack_limit) + 0x8000u;
+#else
+            const uintptr_t low = (uintptr_t)orig_stack_limit + 0x8000u;
+#endif
+            if (tt_exit_sp < low || tt_exit_sp >= (uintptr_t)orig_stack_base) end_sp = 0;
+            else if (tt_exit_sp < end_sp) end_sp = tt_exit_sp;
+            own_teb();   /* (i386: ExitThread left the frames of the handler chain) */
             st = START_GO;
             __atomic_compare_exchange_n(&t->resume_futex, &st, START_RUNNING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             code = t->exit_code;
@@ -2150,6 +2188,8 @@ static void *thread_trampoline(void *p)
     }
     t->exit_code = code;
     {
+        uint8_t *const volatile end_stack = end_sp ? nullptr : end_stack_enter(t);
+        if (!end_sp) end_sp = end_stack ? (uintptr_t)end_stack + END_STACK_SIZE : t->init_sp;
         sigjmp_buf td_jb;
         tt_teardown_exit_jmp = &td_jb;
         if (!sigsetjmp(td_jb, 0)) {
@@ -2159,13 +2199,22 @@ static void *thread_trampoline(void *p)
                 drop_live(th, th->exit_code);
                 { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
                 { extern void tt_thread_shutdown_detach(tt_thread *t); tt_thread_shutdown_detach(th); }
-            }, end_sp, end_own);
+            }, end_sp, !end_stack);
             if (tt_dbg_on) tt_dbg_thread_exit(t, t->exit_code);   /* EXIT_THREAD_DEBUG_EVENT (the last thread's is EXIT_PROCESS, from drop_live) */
             /* user32: message queue, raw input scratch */
-            win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); }, end_sp, end_own);
+            win_stack_call(t, [](void *p) { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit((tt_thread *)p); }, end_sp, !end_stack);
         }
         tt_teardown_exit_jmp = nullptr;
-        if (!end_own) own_teb();
+        if (end_stack) {
+            /* another stack in the TEB: a callback switched to a fiber that ended the thread, and what it left on this one may
+             * be resumed as a fiber too. Then it stays */
+            const bool left = *(void **)(t->teb + TEB_DeallocationStack) != end_stack;
+            own_teb();
+            if (!left) {
+                tt_pe_stack_gone(end_stack, end_stack + END_STACK_SIZE);
+                tt_virtual_free(end_stack, 0, 0x8000 /* MEM_RELEASE */);
+            }
+        }
     }
     tt_dbg_thread_teardown(t);   /* close TEB::DbgSsReserved[1] if this thread was a debugger */
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
@@ -2480,8 +2529,6 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
     /* Allocate a real Windows-layout VM stack (MEM_RESERVE + PAGE_GUARD + MEM_COMMIT in regions[]) for x64
      * guest threads; glibc keeps a modest host pthread stack for thread_trampoline/teardown/TLS. */
     if (!is_host_titania_code((const void *)start) && tt_ntdll_rtl_user_thread_start()) {
-        extern NTSTATUS tt_nt_allocate_virtual_memory_internal(HANDLE, void **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
-        extern NTSTATUS tt_nt_free_virtual_memory_internal(HANDLE, void **, SIZE_T *, ULONG);
         SIZE_T def_res = image ? image : 0x100000u;
         SIZE_T def_com = image_commit ? image_commit : 0x1000u;
         SIZE_T rsv = reserve_req ? reserve_req : def_res;
@@ -2511,28 +2558,9 @@ HANDLE tt_thread_create_ex(SIZE_T commit_req, SIZE_T reserve_req, ULONG zero_bit
             r = ENOMEM;
         }
         if (!r) {
-            void *wbase = NULL;
-            SIZE_T wrsz = rsv;
-            NTSTATUS wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &wbase, zero_bits, &wrsz, 0x2000 /* MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
-            if (!wst) {
-                uint8_t *top = (uint8_t *)wbase + rsv;
-                uint8_t *lim = top - com;
-                if (com < rsv) {
-                    void *gp = lim - 0x1000u; SIZE_T gsz = 0x1000u;
-                    wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &gp, 0, &gsz, 0x1000 /* MEM_COMMIT */, 0x104 /* PAGE_READWRITE | PAGE_GUARD */);
-                }
-                if (!wst) {
-                    void *cp = lim; SIZE_T csz = com;
-                    wst = tt_nt_allocate_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &cp, 0, &csz, 0x1000 /* MEM_COMMIT */, 0x04 /* PAGE_READWRITE */);
-                }
-                if (wst) {
-                    void *fb = wbase; SIZE_T fsz = 0;
-                    tt_nt_free_virtual_memory_internal((HANDLE)(LONG_PTR)-1, &fb, &fsz, 0x8000 /* MEM_RELEASE */);
-                    wbase = NULL;
-                }
-            }
-            if (wst || !wbase) {
-                stack_ntst = wst ? wst : (NTSTATUS)0xC0000017u;
+            void *wbase;
+            if (NTSTATUS wst = win_stack_alloc(&wbase, rsv, com, zero_bits)) {
+                stack_ntst = wst;
                 r = ENOMEM;
             } else {
                 t->win_stack = wbase;

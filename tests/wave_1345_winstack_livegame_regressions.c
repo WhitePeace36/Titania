@@ -268,19 +268,45 @@ static volatile LONG g_tls_seh_ok = 0;
 static volatile LONG g_teardown_armed = 0;
 static volatile LONG g_proc_detach_check = 0;
 
-/* ExitThread in a function whose local a TLS and an FLS value point to: the callbacks read it as the function left it. Also from
- * a stack that the thread switched to by hand, without (1) and with (2, 3, 4) that stack in the TEB (bug: the callbacks ran on
- * top of the frames that wait on the thread's own stack). 3: a stack that grows, 16 KiB of it committed. 4: 8 KiB, too little
- * for the runtime's own code: the memory below stays as it is */
-enum { EXIT_OWN_STACK, EXIT_BY_HAND, EXIT_BY_HAND_TEB, EXIT_BY_HAND_GROW, EXIT_BY_HAND_SMALL, EXIT_KINDS };
+/* ExitThread in a function whose local a TLS and an FLS value point to: the callbacks read it as the function left it, on a stack
+ * that the TEB describes. Also from a stack that the thread switched to by hand, without (1, 5) and with (2, 3, 4) that stack in
+ * the TEB (bug: the callbacks ran on top of the frames that wait on the thread's own stack). 3: a stack that grows, 16 KiB of it
+ * committed. 4, 5: 8 KiB (5: half of it in use), too little for the runtime's own code: the memory below stays as it is. 6: the own stack, after an
+ * overflow, with about 8 KiB left */
+enum { EXIT_OWN_STACK, EXIT_BY_HAND, EXIT_BY_HAND_TEB, EXIT_BY_HAND_GROW, EXIT_BY_HAND_SMALL, EXIT_BY_HAND_SMALL_NO_TEB, EXIT_OWN_STACK_END, EXIT_KINDS };
 static int g_exit_kind;
 static struct { unsigned char *low, *limit, *top; } g_exit_stack;
 static volatile LONG g_exit_teb_ok = 0;
+static void *volatile g_exit_cb_sp;   /* an address on the stack the FLS callback ran on */
+static volatile uintptr_t g_exit_sink;
+static __attribute__((noinline)) void overflow_stack(void)
+{
+    volatile BYTE pad[1024];
+    pad[0] = 1;
+    if (pad[0]) overflow_stack();
+    g_exit_sink += pad[0];
+}
+static __attribute__((noinline)) void exit_near_end(uintptr_t low)
+{
+    volatile BYTE pad[256];
+    pad[0] = 1;
+    if (cur_sp_approx() <= low + 0x2000) ExitThread(0x45);
+    exit_near_end(low);
+    g_exit_sink += pad[0];
+}
+static LONG CALLBACK exit_overflow_veh(EXCEPTION_POINTERS *ep)
+{
+    uintptr_t da, sl, sb;
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    get_teb_stack(&da, &sl, &sb);
+    exit_near_end(da + (sizeof(void *) == 8 ? 0x1000 : 0x2000));   /* (the pages without access at its end) */
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 static void call_on_custom_stack(void (*fn)(void *), void *arg, uintptr_t top_sp);
 static void exit_by_hand(void *unused)
 {
     (void)unused;
-    if (g_exit_kind != EXIT_BY_HAND) {
+    if (g_exit_kind != EXIT_BY_HAND && g_exit_kind != EXIT_BY_HAND_SMALL_NO_TEB) {
         BYTE *teb = (BYTE *)NtCurrentTeb();
         ((NT_TIB *)teb)->StackBase = g_exit_stack.top;
         ((NT_TIB *)teb)->StackLimit = g_exit_stack.limit;
@@ -299,8 +325,11 @@ static void check_locals(const BYTE *p)
 static void WINAPI w1345_locals_fls_cb(void *val)
 {
     check_locals((const BYTE *)val);
-    /* with the stack in the TEB the callback finds itself on it, and its handlers count */
-    if (g_exit_kind != EXIT_BY_HAND && sp_in_teb_stack(cur_sp_approx()) && trigger_seh_pair()) InterlockedIncrement(&g_exit_teb_ok);
+    g_exit_cb_sp = (void *)cur_sp_approx();
+    char self[MAX_PATH];   /* (calls that need some stack in the runtime) */
+    CHECK(GetModuleFileNameA(NULL, self, sizeof self) && GetFileAttributesA(self) != INVALID_FILE_ATTRIBUTES, "the test's own file from a callback");
+    /* the callback finds itself on the stack in the TEB, and its handlers count */
+    if (sp_in_teb_stack(cur_sp_approx()) && trigger_seh_pair()) InterlockedIncrement(&g_exit_teb_ok);
 }
 static DWORD WINAPI w1345_locals_worker(void *p)
 {
@@ -308,8 +337,142 @@ static DWORD WINAPI w1345_locals_worker(void *p)
     memset(locals, 0xA5, sizeof locals);
     FlsSetValue((DWORD)(uintptr_t)p, locals);
     TlsSetValue(g_locals_tls, locals);
-    if (g_exit_kind != EXIT_OWN_STACK) call_on_custom_stack(exit_by_hand, NULL, (uintptr_t)(g_exit_stack.top - 64));
+    if (g_exit_kind == EXIT_OWN_STACK_END) overflow_stack();
+    if (g_exit_kind != EXIT_OWN_STACK) call_on_custom_stack(exit_by_hand, NULL, (uintptr_t)(g_exit_stack.top - (g_exit_kind == EXIT_BY_HAND_SMALL_NO_TEB ? 0x1000 : 64)));
     ExitThread(0x45);
+}
+
+#ifdef _WIN64
+/* NtTerminateThread through a system call of the program's own: if callbacks run then, on the stack in the TEB (bug: on the
+ * runtime's stack for system calls) */
+static volatile LONG g_syscall_cb_bad = 0;
+static void WINAPI w1345_syscall_fls_cb(void *val) { (void)val; if (!sp_in_teb_stack(cur_sp_approx())) InterlockedIncrement(&g_syscall_cb_bad); }
+static DWORD WINAPI w1345_syscall_worker(void *p)
+{
+    const BYTE *stub = (const BYTE *)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtTerminateThread");
+    DWORD nr;
+    if (stub[3] != 0xB8) return 1;
+    memcpy(&nr, stub + 4, sizeof nr);
+    FlsSetValue((DWORD)(uintptr_t)p, (void *)(uintptr_t)1);
+    register uintptr_t r10 __asm__("r10") = (uintptr_t)-2;
+    register uintptr_t rdx __asm__("rdx") = 0x4A;
+    __asm__ __volatile__("syscall" : : "a"((uintptr_t)nr), "r"(r10), "r"(rdx) : "rcx", "r11", "memory");
+    return 2;
+}
+#endif
+
+/* What a callback may do on the stack it runs on when ExitThread came on another: end the thread again, overflow the stack and
+ * go on, delete the fiber the thread ended on, wait there on a fiber while its thread ends on another, be terminated */
+enum { ACT_EXIT, ACT_OVERFLOW, ACT_DELETE_FIBER, ACT_FIBER, ACT_TERMINATE, ACT_KINDS };
+static int g_act;
+static volatile LONG g_act_ok = 0;
+static void *volatile g_act_fiber, *volatile g_act_back, *volatile g_act_fiber_sp;
+static HANDLE g_act_ready;
+static CONTEXT g_act_ctx;
+static volatile LONG g_act_overflows = 0;
+static LONG CALLBACK act_overflow_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != STATUS_STACK_OVERFLOW) return EXCEPTION_CONTINUE_SEARCH;
+    InterlockedIncrement(&g_act_overflows);
+    *ep->ContextRecord = g_act_ctx;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#ifdef _WIN64
+#define CAPTURE_HERE() RtlCaptureContext(&g_act_ctx)
+#else   /* (x86: RtlCaptureContext gives the state as its caller's frame returns) */
+static __attribute__((noinline, optimize("no-omit-frame-pointer"))) void capture_in_caller(void) { RtlCaptureContext(&g_act_ctx); __asm__ __volatile__("" : : : "memory"); }
+#define CAPTURE_HERE() capture_in_caller()
+#endif
+static void WINAPI act_end_fiber(void *p)
+{
+    if (g_act == ACT_DELETE_FIBER) {   /* p: the fiber that ExitThread was called on. Its stack goes, no other memory */
+        MEMORY_BASIC_INFORMATION mbi;
+        DeleteFiber(p);
+        if (VirtualQuery(g_act_fiber_sp, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE) InterlockedIncrement(&g_act_ok);
+    }
+    ExitThread(0x46);
+}
+static void WINAPI w1345_act_fls_cb(void *val)
+{
+    static volatile LONG runs[ACT_KINDS];
+    volatile BYTE local[4096];
+    int bad = 0;
+    (void)val;
+    if (InterlockedIncrement(&runs[g_act]) != 1) return;
+    for (int i = 0; i < 4096; i++) local[i] = (BYTE)(i * 7);
+    switch (g_act) {
+    case ACT_EXIT: InterlockedIncrement(&g_act_ok); ExitThread(0x46);
+    case ACT_OVERFLOW:
+        CAPTURE_HERE();
+        if (!g_act_overflows) overflow_stack();
+        for (int i = 0; i < 4096; i++) bad += local[i] != (BYTE)(i * 7);
+        if (g_act_overflows == 1 && !bad && sp_in_teb_stack(cur_sp_approx())) InterlockedIncrement(&g_act_ok);
+        break;
+    case ACT_FIBER:
+        g_act_fiber = ConvertThreadToFiber(NULL);
+        SwitchToFiber(CreateFiber(0, act_end_fiber, NULL));
+        /* back, on the test's main thread: the thread itself is gone */
+        for (int i = 0; i < 4096; i++) bad += local[i] != (BYTE)(i * 7);
+        if (!bad) InterlockedIncrement(&g_act_ok);
+        SwitchToFiber(g_act_back);
+        break;
+    case ACT_DELETE_FIBER: SwitchToFiber(CreateFiber(0, act_end_fiber, GetCurrentFiber())); break;
+    case ACT_TERMINATE: SetEvent(g_act_ready); Sleep(INFINITE);
+    }
+}
+static void act_exit(void *unused) { (void)unused; ExitThread(0x45); }
+static void WINAPI act_exit_fiber(void *p)
+{
+    int here;
+    DeleteFiber(((void **)p)[0]);
+    g_act_fiber_sp = &here;
+    FlsSetValue((DWORD)(uintptr_t)((void **)p)[1], (void *)(uintptr_t)1);
+    ExitThread(0x45);
+}
+static DWORD WINAPI w1345_act_worker(void *p)
+{
+    if (g_act == ACT_DELETE_FIBER) {
+        static void *arg[2];
+        arg[0] = ConvertThreadToFiber(NULL); arg[1] = p;
+        SwitchToFiber(CreateFiber(0, act_exit_fiber, arg));
+    }
+    FlsSetValue((DWORD)(uintptr_t)p, (void *)(uintptr_t)1);
+    call_on_custom_stack(act_exit, NULL, (uintptr_t)(g_exit_stack.top - 64));
+    return 1;
+}
+static void test_exit_callback_acts(void)
+{
+    static const DWORD code[ACT_KINDS] = { 0x46, 0x45, 0x46, 0x46, 0x47 };
+    DWORD fls = FlsAlloc(w1345_act_fls_cb);
+    void *veh = AddVectoredExceptionHandler(1, act_overflow_veh);
+    BYTE *mem = (BYTE *)VirtualAlloc(NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(fls != FLS_OUT_OF_INDEXES && veh && mem, "set-up of the callback acts");
+    g_exit_stack.top = mem + 0x10000;
+    g_act_ready = CreateEventA(NULL, FALSE, FALSE, NULL);
+    for (g_act = 0; mem && g_act < ACT_KINDS; g_act++) {
+        DWORD ec = 0;
+        g_act_ok = 0;
+        HANDLE t = CreateThread(NULL, 0, w1345_act_worker, (void *)(uintptr_t)fls, 0, NULL);
+        CHECK(t != NULL, "CreateThread act %d", g_act);
+        if (!t) break;
+        if (g_act == ACT_TERMINATE) {
+            CHECK(WaitForSingleObject(g_act_ready, 10000) == WAIT_OBJECT_0, "act %d: callback", g_act);
+            CHECK(TerminateThread(t, 0x47), "act %d: TerminateThread", g_act);
+            g_act_ok = 1;
+        }
+        CHECK(WaitForSingleObject(t, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &ec) && ec == code[g_act], "act %d: exit code %#lx want %#lx", g_act, (unsigned long)ec, (unsigned long)code[g_act]);
+        CloseHandle(t);
+        if (g_act == ACT_FIBER) {
+            g_act_back = ConvertThreadToFiber(NULL);
+            CHECK(g_act_back && g_act_fiber, "ConvertThreadToFiber");
+            if (g_act_back && g_act_fiber) SwitchToFiber(g_act_fiber);
+            ConvertFiberToThread();
+        }
+        CHECK(g_act_ok == 1, "act %d of a callback after ExitThread on another stack: ok=%ld want 1", g_act, (long)g_act_ok);
+    }
+    RemoveVectoredExceptionHandler(veh);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    CloseHandle(g_act_ready);
 }
 
 static void WINAPI w1345_tls_cb(PVOID mod, DWORD reason, PVOID res)
@@ -540,6 +703,19 @@ static void test_fix1_arc_raiders(void)
     FlsFree(fls_idx);
     CHECK(g_chain_ok == 1, "FLS callback of a thread that ended on a fiber: stack and handlers ok=%ld want 1", (long)g_chain_ok);
 
+#ifdef _WIN64
+    fls_idx = FlsAlloc(w1345_syscall_fls_cb);
+    HANDLE t6 = CreateThread(NULL, 0, w1345_syscall_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
+    CHECK(fls_idx != FLS_OUT_OF_INDEXES && t6 != NULL, "CreateThread syscall worker");
+    if (t6) {
+        DWORD ec = 0;
+        CHECK(WaitForSingleObject(t6, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t6, &ec) && ec == 0x4A, "syscall worker exit code %#lx want 0x4A", (unsigned long)ec);
+        CloseHandle(t6);
+    }
+    CHECK(g_syscall_cb_bad == 0, "FLS callback after the program's own NtTerminateThread system call: %ld outside the TEB's stack", (long)g_syscall_cb_bad);
+    FlsFree(fls_idx);
+#endif
+
     fls_idx = FlsAlloc(w1345_locals_fls_cb);
     g_locals_tls = TlsAlloc();
     for (g_exit_kind = EXIT_OWN_STACK; g_exit_kind < EXIT_KINDS; g_exit_kind++) {
@@ -552,11 +728,12 @@ static void test_fix1_arc_raiders(void)
         if (g_exit_kind == EXIT_BY_HAND_GROW) {
             CHECK(VirtualAlloc(top - committed - 0x1000, 0x1000, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD), "VirtualAlloc guard page");
             g_exit_stack.low = mem;
-        } else if (g_exit_kind == EXIT_BY_HAND_SMALL) {
+        } else if (g_exit_kind == EXIT_BY_HAND_SMALL || g_exit_kind == EXIT_BY_HAND_SMALL_NO_TEB) {
             memset(top - committed, 0xA5, committed - 0x2000);
             g_exit_stack.low = g_exit_stack.limit = top - 0x2000;
         }
-        g_locals_ok = 0;
+        const LONG teb_ok = g_exit_teb_ok;
+        void *veh = g_exit_kind == EXIT_OWN_STACK_END ? AddVectoredExceptionHandler(1, exit_overflow_veh) : NULL;
         HANDLE t5 = CreateThread(NULL, 0, w1345_locals_worker, (void *)(uintptr_t)fls_idx, 0, NULL);
         CHECK(fls_idx != FLS_OUT_OF_INDEXES && g_locals_tls != TLS_OUT_OF_INDEXES && t5 != NULL, "CreateThread locals worker");
         if (t5) {
@@ -564,17 +741,24 @@ static void test_fix1_arc_raiders(void)
             CHECK(WaitForSingleObject(t5, 10000) == WAIT_OBJECT_0 && GetExitCodeThread(t5, &ec) && ec == 0x45, "locals worker %d exit code %#lx want 0x45", g_exit_kind, (unsigned long)ec);
             CloseHandle(t5);
         }
-        if (g_exit_kind == EXIT_BY_HAND_SMALL) {
+        if (veh) RemoveVectoredExceptionHandler(veh);
+        if (g_exit_kind == EXIT_BY_HAND_SMALL || g_exit_kind == EXIT_BY_HAND_SMALL_NO_TEB) {
             int bad = 0;
             for (unsigned char *p = top - committed; p < top - 0x2000; p++) bad += *p != 0xA5;
-            CHECK(!bad, "%d bytes below the 8 KiB stack overwritten", bad);
-        } else
-            CHECK(g_locals_ok == 2, "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: kind %d ok=%ld want 2", g_exit_kind, (long)g_locals_ok);
+            CHECK(!bad, "kind %d: %d bytes below the 8 KiB stack overwritten", g_exit_kind, bad);
+        }
+        CHECK(g_locals_ok == 2 * (g_exit_kind + 1), "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: kind %d ok=%ld want %d", g_exit_kind, (long)g_locals_ok, 2 * (g_exit_kind + 1));
+        CHECK(g_exit_teb_ok == teb_ok + 1, "FLS callback after ExitThread, stack in the TEB and handlers: kind %d ok=%ld want 1", g_exit_kind, (long)(g_exit_teb_ok - teb_ok));
         VirtualFree(mem, 0, MEM_RELEASE);
+        if (g_exit_kind != EXIT_OWN_STACK && g_exit_kind != EXIT_OWN_STACK_END) {   /* the stack the callbacks ran on is gone too */
+            MEMORY_BASIC_INFORMATION mbi;
+            CHECK(VirtualQuery(g_exit_cb_sp, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_FREE, "kind %d: the callbacks' stack is still there", g_exit_kind);
+        }
     }
-    CHECK(g_exit_teb_ok == 4, "FLS callback after ExitThread: stack in the TEB and handlers ok=%ld want 4", (long)g_exit_teb_ok);
     TlsFree(g_locals_tls); g_locals_tls = TLS_OUT_OF_INDEXES;
     FlsFree(fls_idx);
+    CHECK(g_locals_ok == 2 * EXIT_KINDS, "FLS callback and DLL_THREAD_DETACH after ExitThread see the thread's locals: ok=%ld want %d", (long)g_locals_ok, 2 * EXIT_KINDS);
+    CHECK(g_exit_teb_ok == EXIT_KINDS, "FLS callback after ExitThread, stack in the TEB and handlers: ok=%ld want %d", (long)g_exit_teb_ok, EXIT_KINDS);
 
     /* 1d. Fix 1b: UnhandledExceptionFilter recursion guard on off-TEB custom stack */
     unsigned char *cstack = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -1050,6 +1234,10 @@ int main(int argc, char **argv)
         test_fix2_aoe3_winstack_memlock();
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && strcmp(argv[1], "--exit-acts") == 0) {   /* (by hand: this part alone) */
+        test_exit_callback_acts();
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && strcmp(argv[1], "--child-last-thread") == 0) {
         if (!setup_x64_seh_stub()) return 2;
         InterlockedExchange(&g_proc_detach_check, 1);
@@ -1060,6 +1248,7 @@ int main(int argc, char **argv)
     }
 
     test_fix1_arc_raiders();
+    test_exit_callback_acts();
     test_fix2_aoe3_winstack_memlock();
     test_fix2_child_debug2();
     test_siblings_w1345();
