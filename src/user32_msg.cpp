@@ -1747,7 +1747,7 @@ static inline __attribute__((always_inline)) LRESULT dispatch_call(tt_window *w,
     if (!p) return 0;
     if (__builtin_expect(xlate_msg(msg), 0)) return dispatch_xlate_slow(w, msg, wp, lp, unicode);
     uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
-    if (__builtin_expect((w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx) | saved, 0)) return dispatch_ctx_slow(w, msg, wp, lp);
+    if (__builtin_expect((w->dpi_ctx == (pc ? pc : 0x6010u /* DPI_CTX_UNAWARE */) ? 0 : w->dpi_ctx) != saved || (saved && tt_undos.n), 0)) return dispatch_ctx_slow(w, msg, wp, lp);
     LRESULT r = p(w->hwnd, msg, wp, lp);
     thread_dpi_ctx = saved;
     return r;

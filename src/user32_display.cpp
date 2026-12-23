@@ -1394,7 +1394,7 @@ LRESULT tt_user32::call_proc_in_ctx(tt_window *w, WNDPROC p, HWND h, UINT m, WPA
 {
     uint32_t saved = thread_dpi_ctx, pc = __atomic_load_n(&proc_dpi_ctx, __ATOMIC_RELAXED);
     uint32_t ctx = w->dpi_ctx == (pc ? pc : DPI_CTX_UNAWARE) ? 0 : w->dpi_ctx;
-    if (__builtin_expect((ctx | saved) != 0, 0)) return call_proc_in_other_ctx(ctx, p, h, m, wp, lp);
+    if (__builtin_expect(ctx != saved || (saved && tt_undos.n), 0)) return call_proc_in_other_ctx(ctx, p, h, m, wp, lp);
     LRESULT r = p(h, m, wp, lp);
     thread_dpi_ctx = saved;
     return r;
