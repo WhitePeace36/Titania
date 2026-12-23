@@ -913,6 +913,7 @@ void tt_gdi_flush(void)
     }
     dispatch_presents(jobs);
 }
+int tt_gdi_test_presents(HWND top) { gdi_guard g; auto it = surfaces.find(top); return it == surfaces.end() ? 0 : (int)it->second.seq; }   /* (test hook) */
 void tt_gdi_defer(bool on)
 {
     if (on) { defer_depth++; return; }
@@ -1191,6 +1192,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
     if (erase) ps->fErase = !sm(h, 0x0014 /* WM_ERASEBKGND */, (WPARAM)dc, 0);
     return dc;
 }
+void tt_user_painted(void);   /* user32_msg.cpp */
 static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -1205,6 +1207,7 @@ static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
         }
     }
     tt_ReleaseDC(h, hdc);
+    tt_user_painted();
     return TRUE;
 }
 static WINAPI BOOL tt_GdiFlush(void)

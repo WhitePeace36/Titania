@@ -110,8 +110,9 @@
   windows needs painting or the queue is empty) and during RDW_UPDATENOW/UpdateWindow, window DCs
   released are not presented one by one; their damage collects per toplevel and is committed once at
   the end. A parent erased and drawn over its children is never on screen before they paint again
-  (4Classic's launcher flickered all over at each progress step). A single paint is presented at the
-  next message retrieval, a batch running longer than a frame presents anyway. Damage stays as small as
+  (4Classic's launcher flickered all over at each progress step). The batch ends in EndPaint (or
+  when DispatchMessage(WM_PAINT) returns) once no other window of the thread waits for its paint, so a
+  program that loads after it painted shows its picture; a batch running longer than a frame presents anyway. Damage stays as small as
   the paint (BeginPaint's clip) and adds up over frames held back while the compositor holds every buffer.
 
 ## Moving and sizing
