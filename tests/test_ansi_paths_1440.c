@@ -3,7 +3,7 @@
  * code page (file functions: the OEM code page after SetFileApisToOEM), never in UTF-8, and a length counts bytes.
  *  - SearchPathA, OpenFile, LZOpenFile, GetExpandedName (DUP-1), Process32First, Module32First, LdrQueryProcessModuleInformation
  *    (DUP-2), and the same mistake in msdelta, pdh, gdiplus, avicap32, cfgmgr32, jsproxy, npptools, rpcrt4, regapi, wdscore,
- *    inetcomm and atmlib
+ *    inetcomm, atmlib, inseng and odbcbcp
  *  - LZOpenFile with OF_CREATE, OF_DELETE, OF_WRITE or OF_READWRITE never turns to the packed name (DUP-10)
  *  - OpenFile, LZOpenFile and GetExpandedName with a folder or name outside the ANSI code page: never the file its best fit names
  *  - device names: the answers of Windows 11 26100 for links, moves, folders, deletes (run4 sweep116 devnames, run6 sweep119
@@ -484,17 +484,42 @@ static void t_msdelta(void)
 {
     typedef struct { const void *p; SIZE_T n; BOOL edit; } IN_;
     typedef struct { DWORD n; BYTE v[32]; } HASH;
+    typedef struct { INT64 types, type, flags; SIZE_T size; FILETIME time; DWORD alg; HASH hash; } INFO;
     HMODULE m = LoadLibraryA("msdelta.dll");
     PROC(BOOL, CreateDeltaA, (INT64, INT64, INT64, LPCSTR, LPCSTR, LPCSTR, LPCSTR, IN_, const FILETIME *, DWORD, LPCSTR));
     PROC(BOOL, ApplyDeltaA, (INT64, LPCSTR, LPCSTR, LPCSTR));
     PROC(BOOL, GetDeltaSignatureA, (INT64, DWORD, LPCSTR, HASH *));
     PROC(BOOL, GetDeltaSignatureW, (INT64, DWORD, LPCWSTR, HASH *));
+    PROC(BOOL, GetDeltaInfoA, (LPCSTR, INFO *));
     HASH a = { 0 }, w = { 0 };
+    INFO info = { 0 };
     IN_ none = { 0 };
     put(in_dir(L"src"), "one two three", 13); put(in_dir(L"tgt"), "one two four", 12);
     CHECK(pCreateDeltaA(1, 0, 0, A(in_dir(L"src")), A(in_dir(L"tgt")), NULL, NULL, none, NULL, 0x8004, A(in_dir(L"delta"))), "CreateDeltaA: %lu", GetLastError());
     CHECK(there(in_dir(L"delta")) && pApplyDeltaA(0, A(in_dir(L"src")), A(in_dir(L"delta")), A(in_dir(L"out"))) && there(in_dir(L"out")), "ApplyDeltaA: %lu", GetLastError());
     CHECK(pGetDeltaSignatureW(1, 0x8004, in_dir(L"tgt"), &w) && pGetDeltaSignatureA(1, 0x8004, A(in_dir(L"tgt")), &a) && a.n == 20 && !memcmp(&a, &w, sizeof a), "GetDeltaSignatureA: %lu", GetLastError());
+    CHECK(pGetDeltaInfoA(A(in_dir(L"delta")), &info) && info.size == 12 && !memcmp(&info.hash, &w, sizeof w), "GetDeltaInfoA: %lu, size %lu", GetLastError(), (DWORD)info.size);
+}
+static void t_inseng_odbcbcp(void)
+{
+    HMODULE m = LoadLibraryA("inseng.dll");
+    PROC(HRESULT, DownloadFile, (LPCSTR, LPCSTR, HWND, BOOL));
+    put(in_dir(L"from"), "data", 4);
+    HRESULT hr = pDownloadFile(A(in_dir(L"from")), A(in_dir(L"dl")), NULL, 0);
+    CHECK(!hr && holds(in_dir(L"dl"), "data"), "DownloadFile: %lx", hr);
+    m = LoadLibraryA("odbcbcp.dll");
+    HANDLE db = (HANDLE)0x1440;
+    LONG n = 0;
+    PROC(INT, bcp_initA, (HANDLE, LPCSTR, LPCSTR, LPCSTR, INT));
+    PROC(INT, bcp_exec, (HANDLE, LONG *));
+    PROC(INT, bcp_writefmtA, (HANDLE, LPCSTR));
+    PROC(INT, bcp_readfmtA, (HANDLE, LPCSTR));
+    PROC(LONG, bcp_done, (HANDLE));
+    CHECK(pbcp_initA(db, "t", A(in_dir(L"rows")), NULL, 2 /* DB_OUT */) == 1 && pbcp_exec(db, &n) == 1 && there(in_dir(L"rows")), "bcp_initA: no file");
+    CHECK(pbcp_writefmtA(db, A(in_dir(L"fmt"))) == 1 && there(in_dir(L"fmt")), "bcp_writefmtA: no file");
+    put(in_dir(L"fmt2"), "10.0\n0\n", 7);
+    CHECK(pbcp_readfmtA(db, A(in_dir(L"fmt2"))) == 1, "bcp_readfmtA does not find the file");
+    pbcp_done(db);
 }
 /* a font whose family has that name: Arial with another name table entry */
 static void t_gdiplus(void)
@@ -607,6 +632,47 @@ static void t_npptools(void)
     pDestroyBlob(b);
     if (back) pDestroyBlob(back);
 }
+/* the client's name as the server sees it, with A and with W */
+static const RPC_SYNTAX_IDENTIFIER ndr = { { 0x8A885D04, 0x1CEB, 0x11C9, { 0x9F, 0xE8, 0x08, 0x00, 0x2B, 0x10, 0x48, 0x60 } }, { 2, 0 } };
+static const RPC_SYNTAX_IDENTIFIER rpc_if = { { 0x5E1A1440, 0x2122, 0x4C0D, { 0x9A, 0x31, 0x10, 0x17, 0x21, 0x22, 0x00, 0x02 } }, { 1, 0 } };
+static int calls;
+static void __RPC_STUB who_calls(PRPC_MESSAGE msg)
+{
+    RPC_AUTHZ_HANDLE pr;
+    RPC_CSTR a = NULL;
+    RPC_WSTR w = NULL;
+    ULONG lv, sv, az;
+    calls++;
+    CHECK(!RpcBindingInqAuthClientA(msg->Handle, &pr, &a, &lv, &sv, &az) && !RpcBindingInqAuthClientW(msg->Handle, &pr, &w, &lv, &sv, &az), "RpcBindingInqAuthClient");
+    CHECK(a && w && !strcmp((char *)a, A((WCHAR *)w)), "RpcBindingInqAuthClientA: %s, not %s", hex((char *)a), w ? hex(A((WCHAR *)w)) : "");
+    if (a) RpcStringFreeA(&a);
+    if (w) RpcStringFreeW(&w);
+    msg->BufferLength = 0;
+    I_RpcGetBuffer(msg);
+}
+static void t_rpc_client(void)
+{
+    static RPC_DISPATCH_FUNCTION fn[] = { who_calls };
+    static RPC_DISPATCH_TABLE tab = { 1, fn, 0 };
+    static RPC_SERVER_INTERFACE si;
+    RPC_CLIENT_INTERFACE ci = { .Length = sizeof ci, .InterfaceId = rpc_if, .TransferSyntax = ndr };
+    RPC_MESSAGE msg = { 0 };
+    RPC_BINDING_HANDLE h = NULL;
+    char ep[64], sb[128];
+    si.Length = sizeof si; si.InterfaceId = rpc_if; si.TransferSyntax = ndr; si.DispatchTable = &tab;
+    sprintf(ep, "\\pipe\\ansi1440_%lu", GetCurrentProcessId());
+    sprintf(sb, "ncacn_np:[\\\\pipe\\\\ansi1440_%lu]", GetCurrentProcessId());
+    CHECK(!RpcServerUseProtseqEpA((RPC_CSTR)"ncacn_np", 10, (RPC_CSTR)ep, NULL) && !RpcServerRegisterIf(&si, NULL, NULL) && !RpcServerListen(1, 10, TRUE), "the server");
+    CHECK(!RpcBindingFromStringBindingA((RPC_CSTR)sb, &h) && !RpcBindingSetAuthInfoA(h, NULL, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0), "the client's binding");
+    msg.Handle = h; msg.RpcInterfaceInformation = &ci; msg.BufferLength = 4;
+    RPC_STATUS st = I_RpcGetBuffer(&msg);
+    if (!st) { memcpy(msg.Buffer, "ping", 4); st = I_RpcSendReceive(&msg); }
+    CHECK(!st && calls == 1, "the call: %ld, %d calls", (long)st, calls);
+    if (!st) I_RpcFreeBuffer(&msg);
+    RpcBindingFree(&h);
+    RpcMgmtStopServerListening(NULL);
+    RpcServerUnregisterIf(&si, NULL, FALSE);
+}
 static void t_rpc(void)
 {
     RPC_CSTR a = NULL;
@@ -625,6 +691,10 @@ static void t_rpc(void)
     CHECK(!RpcBindingSetAuthInfoW(h, (RPC_WSTR)name, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0) &&
           !RpcBindingInqAuthInfoA(h, &a, &lv, &sv, &id, &az) && !strcmp((char *)a, A(name)), "RpcBindingInqAuthInfoA: %s", hex((char *)a));
     if (a) RpcStringFreeA(&a);
+    w = NULL;
+    CHECK(!RpcBindingSetAuthInfoExA(h, (RPC_CSTR)A(name), RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_WINNT, NULL, 0, NULL) &&
+          !RpcBindingInqAuthInfoW(h, &w, &lv, &sv, &id, &az) && !wcscmp((WCHAR *)w, name), "RpcBindingSetAuthInfoExA: %s", hex(cv(CP_UTF8, w ? (WCHAR *)w : L"")));
+    if (w) RpcStringFreeW(&w);
     RpcBindingFree(&h);
 }
 static void t_regapi(void)
@@ -658,7 +728,43 @@ static void t_regapi(void)
         CHECK(hit && size == cb, "EnumerateA %d: %lu bytes, said %lu, found %d", k, size, cb, hit);
     }
     CHECK(!pRegCdDeleteA(s, A(name)) && !pRegWinStationDeleteA(s, A(name)), "DeleteA");
+    /* made with W and found with A, made with A and found with W */
+    static const char *const kind[] = { "Cd", "Pd", "Wd", "WinStation" };
+    BYTE out[256];
+    for (int k = 0; k < 4; k++) {
+        char fn[32];
+        DWORD got = 0;
+#define KIND(what) (sprintf(fn, "Reg%s" what, kind[k]), (void *)GetProcAddress(m, fn))
+        DWORD (WINAPI *cr_a)(HANDLE, LPCSTR, BOOL, const void *, DWORD) = KIND("CreateA"), (WINAPI *cr_w)(HANDLE, LPCWSTR, BOOL, const void *, DWORD) = KIND("CreateW");
+        DWORD (WINAPI *q_a)(HANDLE, LPCSTR, void *, DWORD, DWORD *) = KIND("QueryA"), (WINAPI *q_w)(HANDLE, LPCWSTR, void *, DWORD, DWORD *) = KIND("QueryW");
+        DWORD (WINAPI *del_a)(HANDLE, LPCSTR) = KIND("DeleteA"), (WINAPI *del_w)(HANDLE, LPCWSTR) = KIND("DeleteW");
+        DWORD r = cr_w(s, name, TRUE, cfg, sizeof cfg), r2 = q_a(s, A(name), out, sizeof out, &got), r3 = del_a(s, A(name));
+        CHECK(!r && !r2 && got == sizeof cfg && !r3, "%s made with W: QueryA %lu, DeleteA %lu", kind[k], r2, r3);
+        del_w(s, name);
+        got = 0;
+        r = cr_a(s, A(name), TRUE, cfg, sizeof cfg); r2 = q_w(s, name, out, sizeof out, &got); r3 = del_w(s, name);
+        CHECK(!r && !r2 && got == sizeof cfg && !r3, "%s made with A: QueryW %lu, DeleteW %lu", kind[k], r2, r3);
+        del_a(s, A(name));
+    }
+    PROC(DWORD, RegWinStationSetSecurityA, (HANDLE, LPCSTR, const void *, DWORD));
+    PROC(DWORD, RegWinStationSetSecurityW, (HANDLE, LPCWSTR, const void *, DWORD));
+    PROC(DWORD, RegWinStationQuerySecurityA, (HANDLE, LPCSTR, void *, DWORD, DWORD *));
+    PROC(DWORD, RegWinStationQuerySecurityW, (HANDLE, LPCWSTR, void *, DWORD, DWORD *));
+    PROC(DWORD, RegConsoleShadowQueryA, (HANDLE, LPCSTR, DWORD *));
+    static const BYTE sd[20] = { 1, 0, 1, 0x80 }, sd2[20] = { 1, 0, 2, 0x80 };   /* neither is the default */
+    DWORD got = 0, shadow = 77;
+    CHECK(!pRegWinStationCreateW(s, name, TRUE, cfg, sizeof cfg), "RegWinStationCreateW");
+    CHECK(!pRegWinStationSetSecurityW(s, name, sd, sizeof sd) && !pRegWinStationQuerySecurityA(s, A(name), out, sizeof out, &got) && got == sizeof sd && !memcmp(out, sd, sizeof sd), "RegWinStationQuerySecurityA");
+    CHECK(!pRegWinStationSetSecurityA(s, A(name), sd2, sizeof sd2) && !pRegWinStationQuerySecurityW(s, name, out, sizeof out, &got) && !memcmp(out, sd2, sizeof sd2), "RegWinStationSetSecurityA");
+    CHECK(!pRegConsoleShadowQueryA(s, A(name), &shadow) && shadow != 77, "RegConsoleShadowQueryA");
+    CHECK(!pRegWinStationDeleteA(s, A(name)), "RegWinStationDeleteA");
     pRegCloseServer(s);
+    /* the name of the server comes back from no function: only that these two take it */
+    PROC(HANDLE, RegOpenServerA, (LPCSTR));
+    PROC(DWORD, RegDefaultUserConfigQueryA, (LPCSTR, void *, DWORD, DWORD *));
+    static BYTE user[4096];
+    s = pRegOpenServerA(A(name));
+    CHECK(s && !pRegCloseServer(s) && !pRegDefaultUserConfigQueryA(A(name), user, sizeof user, &got), "RegOpenServerA, RegDefaultUserConfigQueryA");
 }
 static void t_wdscore(void)
 {
@@ -675,7 +781,26 @@ static void t_wdscore(void)
     CHECK(pWdsInitializeDataStringW(data, name) && pWdsSetBlackboardValue(bb, L"N", L"K", data), "WdsSetBlackboardValue");
     CHECK(pWdsGetBlackboardStringA(bb, L"N", L"K", a, sizeof a) && !strcmp(a, A(name)), "WdsGetBlackboardStringA: %s", hex(a));
     pWdsFreeData(data);
+    PROC(BOOL, WdsInitializeDataStringA, (void *, LPCSTR));
+    PROC(BOOL, WdsGetBlackboardStringW, (void *, const WCHAR *, const WCHAR *, WCHAR *, DWORD));
+    WCHAR w[64] = L"";
+    memset(data, 0, sizeof data);
+    CHECK(pWdsInitializeDataStringA(data, A(name)) && pWdsSetBlackboardValue(bb, L"N", L"A", data), "WdsSetBlackboardValue");
+    CHECK(pWdsGetBlackboardStringW(bb, L"N", L"A", w, 64) && !wcscmp(w, name), "WdsGetBlackboardStringW: %s", hex(cv(CP_UTF8, w)));
+    pWdsFreeData(data);
     pWdsDestroyBlackboard(bb);
+    PROC(BOOL, WdsSetupLogInit, (HMODULE, DWORD, const WCHAR *));
+    PROC(BOOL, WdsSetupLogDestroy, (void));
+    PROC(BOOL, StartMajorTask, (const WCHAR *));
+    PROC(BOOL, StartMinorTask, (const WCHAR *));
+    PROC(const char *, GetMajorTaskA, (void));
+    PROC(const char *, GetMinorTaskA, (void));
+    PROC(BOOL, EndMajorTask, (void));
+    PROC(BOOL, EndMinorTask, (void));
+    CHECK(pWdsSetupLogInit(NULL, 0, NULL) && pStartMajorTask(name) && pStartMinorTask(name), "StartMajorTask");
+    CHECK(!strcmp(pGetMajorTaskA(), A(name)), "GetMajorTaskA: %s", hex(pGetMajorTaskA()));
+    CHECK(!strcmp(pGetMinorTaskA(), A(name)), "GetMinorTaskA: %s", hex(pGetMinorTaskA()));
+    pEndMinorTask(); pEndMajorTask(); pWdsSetupLogDestroy();
 }
 static void t_inetcomm_atmlib(void)
 {
@@ -738,12 +863,14 @@ int main(int argc, char **argv)
     t_toolhelp();
     t_pdh_paths();
     t_msdelta();
+    t_inseng_odbcbcp();
     t_gdiplus();
     t_avicap();
     t_cfgmgr32();
     t_jsproxy();
     t_npptools();
     t_rpc();
+    t_rpc_client();
     t_regapi();
     t_wdscore();
     t_inetcomm_atmlib();
