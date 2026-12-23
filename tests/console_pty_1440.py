@@ -3,7 +3,7 @@
 prompt of pause):
   console_pty_1440.py PROGRAM...                    test_console_input_1440.c tty. Exit code: the program's; 90 and up: what this script found
   console_pty_1440.py --jobs [CASE] TITANIA EXE     its "jobs": signals, stopped jobs, more than one process on the terminal"""
-import fcntl, os, pty, re, select, signal, sys, termios, time
+import fcntl, os, pty, re, resource, select, signal, sys, termios, time
 
 KEYS = "".join(chr(97 + i % 26) for i in range(300)).encode()
 INPUT = {
@@ -21,6 +21,7 @@ INPUT = {
     b"bad": [b"\xe9abc!!", b"\xff", b"\xc3", b"d\xc3\xa9."],
     b"lines": [b"one\r", b"two two\r", b"3\rfour\r"],
     b"again": [b"after\r"],
+    b"abx": [b"abx"], b"fix": [b"\x7fc\r"], b"eot": [b"\x04", b"\r"], b"ctrl_d": [b"ab\x04c\x04\x7fd\r"], b"wake": [b"ab\x04"], b"yes": [b"yes\r"],
     b"ready": [], b"cont": [], b"left": [],    # only signs for jobs_case
 }
 MARK = re.compile(rb"@(\w+)\r?\n|(any key) to continue")
@@ -50,6 +51,7 @@ class Job:
             for i in range(3):
                 os.dup2(self.tty, i)
             os.close(self.fd)
+            resource.setrlimit(resource.RLIMIT_CORE, (1, 1))   # no core dump, also where a program takes them
             os.execvp(argv[0], argv)
 
     def mode(self):
@@ -220,7 +222,7 @@ def jobs_case(name, arg):
         j.kill()
         time.sleep(0.05)
     elif name == "hup":                        # the terminal goes away, and nothing ends the program
-        j = Job(run + ["hup"], ignore=(signal.SIGHUP,))
+        j = Job(run + ["hup", arg], ignore=(signal.SIGHUP,))
         check(j.said(b"@ready") and j.until(lambda: j.mode()[4][termios.VSUSP] == b"\0", 3), "it does not wait")
         os.close(j.tty)
         os.close(j.fd)
@@ -230,6 +232,28 @@ def jobs_case(name, arg):
         check(j.code == 0, "it ended with %s" % j.code)
         j.kill()
         return bad
+    elif name == "pager":                      # PROGRAM | pager, which puts back the mode it found
+        j = Job(["sh", "-c", '"$@" | { read x; m=$(stty -g </dev/tty); cat; stty "$m" </dev/tty; }', "sh"] + run + ["idle", "p" + arg])
+        check(j.finish(8) == 0, "it ended with %s" % j.code)
+    elif name in ("script", "left"):           # PROGRAM; read x. left: a child of it still looks at the input
+        j = Job(["sh", "-c", '"$@"; echo shell; read x; echo "<$x>"', "sh"] + run + (["idle", "s" + arg] if name == "script" else ["left", arg]))
+        if name == "left":
+            check(j.said(b"@ready") and j.said(b"shell"), "it did not start")
+            check(j.mode() == j.before, "the terminal has " + differ(j.mode(), j.before))
+            os.write(j.fd, b"yes\r")
+        check(j.said(b"<yes>", 4), "the script's read")
+        j.finish()
+        j.kill()
+    elif name == "kill":                       # a signal without a handler, after a look
+        j = Job(run + ["idle", "cl"])
+        check(j.said(b"@ready"), "it did not start")
+        time.sleep(0.1)
+        os.kill(j.pid, getattr(signal, "SIG" + arg))
+        check(j.finish(8) == -getattr(signal, "SIG" + arg), "it ended with %s" % j.code)
+    elif name == "end":                        # by itself, while it reads keys
+        j = Job(["sh", "-c", '"$@"; sleep 1', "sh"] + run + ["debug"] if arg == "debug" else run + ["end", arg])
+        check(j.said(b"@ready") and j.mode() != j.before, "it does not read")
+        check(j.finish(8) is not None, "it did not end")
     elif name == "leader" and arg == "stop":   # Ctrl+Z stops no program that has the session: it goes on as before
         j = Job(run + ["stop"], leader=True)
         check(j.said(b"@ready") and j.until(lambda: not j.mode()[3] & ECHO, 3), "it did not start")
@@ -266,6 +290,8 @@ def jobs_case(name, arg):
         out = j.text().replace(b"\r\n", b"\n")
         if name == "ahead":
             check(b"<hidden>" in out and out.count(b"hidden") == 2, "typed ahead without echo: shown or lost")
+        if name == "after":
+            check(out.count(b"<abc>") == 2 and len(re.findall(rb"(?<=\n)\x08 \x08c\r*\n", out)) == 2, "Backspace after a look")
         if name == "handler":
             check(b"<after>" in out and out.count(b"after") == 1, "the line after Ctrl+C")
         if name == "cancel":
@@ -293,7 +319,10 @@ def jobs_case(name, arg):
 CASES = [("signal", m + " " + s) for m in ("line", "secret", "wait", "events") for s in ("INT", "TERM", "HUP")]
 CASES += [("stop", "TSTP"), ("stop", "STOP"), ("stop", "key"), ("leave", ""), ("leave", "sh")]
 CASES += [(n, "") for n in ("ahead", "utf8", "cancel", "handler", "role", "watch", "write", "hup", "race", "query", "look")]
-CASES += [("leader", "role"), ("leader", "stop")]
+CASES += [("leader", "role"), ("leader", "stop"), ("hup", "events"), ("hup", "eventsA"), ("after", "")]
+CASES += [("signal", "secret " + s) for s in ("ABRT", "ALRM", "USR1")] + [("kill", s) for s in ("KILL", "ALRM", "USR1")]
+CASES += [(n, how) for n in ("pager", "script", "left") for how in ("l", "w")]   # it looks, it waits
+CASES += [("end", how) for how in ("fastfail", "FatalExit", "LdrFastFailInLoaderCallout", "exception", "debug")]
 
 
 def jobs():

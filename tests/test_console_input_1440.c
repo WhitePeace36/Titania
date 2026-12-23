@@ -542,6 +542,26 @@ static void test_cancel(void)
     in = console;
     CHECK(FlushConsoleInputBuffer(in));
 }
+static DWORD WINAPI later(void *name) { Sleep(100); ask(name); return 0; }
+static void ask_later(const char *name) { CloseHandle(CreateThread(NULL, 0, later, (void *)name, 0, NULL)); }
+static void look(void)
+{
+    INPUT_RECORD r; DWORD n = 9;
+    CHECK(WaitForSingleObject(in, 0) == WAIT_TIMEOUT && PeekConsoleInputW(in, &r, 1, &n) && !n && GetNumberOfConsoleInputEvents(in, &n) && !n);
+}
+/* ends while a thread of it reads keys */
+static void end(const char *how)
+{
+    SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+    CloseHandle(CreateThread(NULL, 0, blocked, (void *)3, 0, NULL));
+    ask_later("ready");
+    Sleep(300);
+    if (!strcmp(how, "fastfail")) __fastfail(7);
+    if (!strcmp(how, "FatalExit")) FatalExit(5);
+    if (!strcmp(how, "LdrFastFailInLoaderCallout")) ((void (WINAPI *)(void))(void *)GetProcAddress(GetModuleHandleW(L"ntdll"), how))();
+    if (!strcmp(how, "exception")) *(volatile int *)16 = 1;
+    Sleep(5000);
+}
 static BOOL WINAPI on_ctrl(DWORD ev) { say(ev == CTRL_C_EVENT ? "@again\n" : "FAIL event\n", ""); return TRUE; }
 static int jobs(const char *what, const char *arg)
 {
@@ -592,6 +612,10 @@ static int jobs(const char *what, const char *arg)
         const HANDLE h[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), in };
         SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
         ask("ready");
+        if (!strncmp(arg, "events", 6)) {      /* (bug: ReadConsoleInput never returned) */
+            for (int i = 0; i < 2; i++) if (blocked((void *)(INT_PTR)(arg[6] ? 4 : 3)) != ERROR_INVALID_HANDLE) return 21 + i;
+            return 0;
+        }
         if (WaitForSingleObject(in, 10000)) return 11;
         if (WaitForSingleObject(in, 2000)) return 12;
         GetProcessTimes(GetCurrentProcess(), &x, &x, &k[0], &u[0]);
@@ -618,6 +642,49 @@ static int jobs(const char *what, const char *arg)
             if (i < 2) CHECK(WaitForSingleObject(in, 0) == WAIT_OBJECT_0 && PeekConsoleInputW(in, rec, 16, &n) && n >= 5 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'a');
             read_line(NULL);
         }
+    } else if (!strcmp(what, "after")) {       /* typed after a look or a wait: Backspace, and Ctrl+D, which is a character (sweep165 console.line_read.*) */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        for (int i = 0; i < 2; i++) {
+            ask("abx");
+            Sleep(100);
+            CHECK(WaitForSingleObject(in, 0) == WAIT_OBJECT_0);
+            if (i) CHECK(PeekConsoleInputW(in, rec, 16, &n) && n >= 3 && rec[0].Event.KeyEvent.uChar.UnicodeChar == L'a');
+            ask_later("fix");
+            read_line(NULL);
+            FlushConsoleInputBuffer(in);       /* (the key-up of Enter) */
+            look();
+            if (i) ask_later("eot"); else { ask("eot"); Sleep(100); }
+            CHECK(WaitForSingleObject(in, 3000) == WAIT_OBJECT_0);
+            CHECK(ReadFile(in, b, 60, &n, NULL) && n == 3 && !memcmp(b, "\4\r\n", 3));
+            FlushConsoleInputBuffer(in);
+        }
+        for (int i = 0; i < 4; i++) {          /* before a read, and while it waits; ReadConsoleW and A */
+            if (i % 2) ask_later("ctrl_d"); else { ask("eot"); Sleep(100); }
+            const BOOL ok = i / 2 ? ReadConsoleA(in, wb, 60, &n, NULL) : ReadConsoleW(in, wb, 60, &n, NULL);
+            const DWORD want = i % 2 ? 7 : 3;   /* ab ^D cd; a ^D Backspace is gone */
+            CHECK(ok && n == want && !memcmp(wb, i / 2 ? (const void *)(i % 2 ? "ab\4cd\r\n" : "\4\r\n") : i % 2 ? L"ab\4cd\r\n" : L"\4\r\n", want * (i / 2 ? 1 : 2)));
+            FlushConsoleInputBuffer(in);
+        }
+        CONSOLE_READCONSOLE_CONTROL c = { sizeof c, 0, 1u << 4, 0 };
+        ask_later("wake");
+        CHECK(ReadConsoleW(in, wb, 60, &n, &c) && n == 3 && !memcmp(wb, L"ab\4", 6));   /* at once, without Enter */
+    } else if (!strcmp(what, "idle")) {        /* looks at the input or waits for it, and reads nothing */
+        SetConsoleMode(in, LINE | ENABLE_ECHO_INPUT);
+        const char *name = *arg == 's' ? "yes" : "ready";
+        say("go\n", "");                      /* (the first output asks the terminal for the cursor position, 200 ms without an answer) */
+        if (arg[1] == 'l') { look(); ask(name); Sleep(*arg == 'c' ? 3000 : 300); }
+        else { ask_later(name); WaitForSingleObject(in, *arg == 's' ? 5000 : *arg == 'c' ? 3000 : 500); Sleep(200); }
+    } else if (!strcmp(what, "left")) {        /* ends before its child, which does that */
+        WaitForSingleObject(start(*arg == 'l' ? "jobs idle cl" : "jobs idle cw"), 700);
+    } else if (!strcmp(what, "end")) {
+        end(arg);
+    } else if (!strcmp(what, "debug")) {       /* the debugger's end is that of the program */
+        STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DEBUG_EVENT ev; char me[MAX_PATH], line[MAX_PATH + 60];
+        GetModuleFileNameA(NULL, me, MAX_PATH);
+        sprintf(line, "\"%s\" jobs end not", me);
+        CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, DEBUG_PROCESS, NULL, NULL, &si, &pi));
+        for (const DWORD t0 = GetTickCount(); GetTickCount() - t0 < 1500;)
+            if (WaitForDebugEvent(&ev, 100)) ContinueDebugEvent(ev.dwProcessId, ev.dwThreadId, DBG_CONTINUE);
     } else if (!strcmp(what, "role")) {        /* an inherited standard input is one, in a child and in its child */
         if (*arg != '2') { HANDLE h = start(*arg ? "jobs role 2" : "jobs role 1"); WaitForSingleObject(h, 20000); GetExitCodeProcess(h, &m); return (int)m; }
         CHECK(GetFileType(in) == FILE_TYPE_CHAR && GetConsoleMode(in, &m) && (m & LINE) == LINE);
