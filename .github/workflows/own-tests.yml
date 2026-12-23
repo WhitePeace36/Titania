@@ -46,7 +46,13 @@ jobs:
           if [ ${{ matrix.arch }} = x86 ]; then t=i686-w64-mingw32; a=ARCH=i386; b=build32; else t=x86_64-w64-mingw32; a=; b=build; fi
           mkdir -p pack
           $t-gcc -Os -Wall -Wextra -Werror -c -o own.o "$own/own.c"
-          printf '#!/bin/sh\ncase " $* " in *" -shared "*|*" -nostdlib "*|*" -nodefaultlibs "*|*" -c "*) exec %s-gcc -g1 "$@";; esac\nexec %s-gcc -g1 %s "$@"\n' $t $t "$PWD/own.o" >mgcc
+          # x86 without optimization: own.c needs EBP frames and no values in registers to go on after a crash
+          {
+            echo '#!/bin/sh'
+            echo "case \" \$* \" in *' -shared '*|*' -nostdlib '*|*' -nodefaultlibs '*|*' -c '*) exec $t-gcc -g1 \"\$@\";; esac"
+            [ ${{ matrix.arch }} = x86 ] && echo "$t-gcc -g1 $PWD/own.o \"\$@\" -O0 && exit 0"
+            echo "exec $t-gcc -g1 $PWD/own.o \"\$@\""
+          } >mgcc
           chmod +x mgcc
           cd src
           mkdir -p $b/tests
@@ -80,7 +86,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [x64, x86]
-        shard: ["0", "1", "2", "3", "4", "last"]
+        shard: ["0", "1", "2", "3", "4", "5", "6", "7", "last"]
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -94,7 +100,7 @@ jobs:
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v DontShowUI /t REG_DWORD /d 1 /f
           reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting" /v Disabled /t REG_DWORD /d 1 /f
           mkdir C:\out
-          python -I run.py C:\pack ${{ matrix.shard }} 5 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json
+          python -I run.py C:\pack ${{ matrix.shard }} 8 C:\out\${{ matrix.arch }}-${{ matrix.shard }}.json
           copy build.log C:\out\build-${{ matrix.arch }}.log
           exit /b 0
       - if: always()

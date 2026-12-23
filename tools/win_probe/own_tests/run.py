@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Runs Titania's test programs on real Windows (own-tests.yml): run.py PACK SHARD SHARDS OUT.json
 PACK: jobs.json (pick.py), tests/ (the programs), http_server.py and tls_echo.py. Every job is a process of its own in a
-new directory with its files, a fresh environment and 20 s. Pass 1: 3 at a time; pass 2: one at a time, with
-OWN_TRACE (own.c) if pass 1 crashed or hung. SHARD "last": the jobs marked last, both passes one at a time."""
+new directory with its files, a fresh environment and 20 s. Pass 1: 3 at a time; pass 2: one at a time, and with
+OWN_TRACE (own.c: goes on after a crash) and 45 s if pass 1 crashed or hung. SHARD "last": the jobs marked last, both passes one at a time."""
 import ctypes, json, os, re, shutil, struct, subprocess, sys, threading, time
 from ctypes import wintypes as w
 
-LIMIT, DEADLINE = 20, time.time() + 40 * 60
+LIMIT, LIMIT_TRACE, DEADLINE = 20, 45, time.time() + 40 * 60
 ROOT = "C:\\t"
 k = ctypes.WinDLL("kernel32", use_last_error=True)
 k.CreateJobObjectW.restype = w.HANDLE
@@ -47,21 +47,21 @@ def servers(pack):
     print("servers:", sorted(ports))
 
 def lines(exe, offsets):
-    """offsets in the .exe -> tests/x.c:line (only the test's own files)"""
+    """{offset in the .exe: "x.c:line(function)"}, only for the test's own files"""
     d = open(exe, "rb").read(1024)
     pe = struct.unpack_from("<I", d, 0x3C)[0]
     base = struct.unpack_from("<Q", d, pe + 24 + 24)[0] if struct.unpack_from("<H", d, pe + 24)[0] == 0x20B else struct.unpack_from("<I", d, pe + 24 + 28)[0]
     tool = shutil.which("addr2line") or "C:\\mingw64\\bin\\addr2line.exe"
     try:
-        r = subprocess.run([tool, "-f", "-e", exe] + ["%x" % (base + int(o, 16)) for o in offsets], capture_output=True, text=True, timeout=60).stdout.splitlines()
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return "addr2line: %s" % type(e).__name__
-    out = []
-    for fn, at in zip(r[::2], r[1::2]):
+        r = subprocess.run([tool, "-f", "-e", exe], input="".join("%x\n" % (base + int(o, 16)) for o in offsets), capture_output=True, text=True, timeout=60).stdout.splitlines()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for o, fn, at in zip(offsets, r[::2], r[1::2]):
         m = re.search(r"tests[/\\](.+:\d+)", at)
         if m:
-            out.append("%s(%s)" % (m.group(1), fn))
-    return " < ".join(out)
+            out[o] = "%s(%s)" % (m.group(1), fn)
+    return out
 
 def one(pack, i, job, trace):
     d = os.path.join(ROOT, "%d%s" % (i, "t" if trace else ""))
@@ -72,7 +72,7 @@ def one(pack, i, job, trace):
         os.makedirs(os.path.dirname(to), exist_ok=True)
         shutil.copyfile(os.path.join(pack, "tests", f), to)
     exe = os.path.join(d, job["exe"] + ".exe")
-    env = dict(ENV, TEMP=d + "\\tmp", TMP=d + "\\tmp", **({"OWN_TRACE": "12"} if trace else {}))
+    env = dict(ENV, TEMP=d + "\\tmp", TMP=d + "\\tmp", **({"OWN_TRACE": "5"} if trace else {}))
     args = [ports.get(a[1:-1], "0") if a[:1] == "{" else a for a in job["args"]]
     log = os.path.join(ROOT, "%d.log" % i)
     jo = k.CreateJobObjectW(None, None)
@@ -89,7 +89,7 @@ def one(pack, i, job, trace):
         k.AssignProcessToJobObject(jo, int(p._handle))
         resume(int(p._handle))
         try:
-            rc = p.wait(LIMIT) & 0xFFFFFFFF
+            rc = p.wait(LIMIT_TRACE if trace else LIMIT) & 0xFFFFFFFF
         except subprocess.TimeoutExpired:
             rc = "timeout"
         k.TerminateJobObject(jo, 1)
@@ -101,7 +101,9 @@ def one(pack, i, job, trace):
     s = b.decode("utf-8", "replace").replace("\r", "").replace("\0", "")
     s = clean(s.replace(d, "<dir>"))
     if trace:
-        s = re.sub(r"(^OWN .*prog=)(.*)$", lambda m: m.group(1) + lines(exe, [x for x in m.group(2).split(",") if x]), s, flags=re.M)
+        pat = re.compile(r"(^OWN .*prog=)([0-9a-f,]*)$", re.M)
+        at = lines(exe, sorted({x for m in pat.finditer(s) for x in m.group(2).split(",") if x}))
+        s = pat.sub(lambda m: m.group(1) + " < ".join(dict.fromkeys(at[x] for x in m.group(2).split(",") if x in at)), s)
     shutil.rmtree(d, ignore_errors=True)
     return dict(rc=rc, sec=sec, out=s)
 

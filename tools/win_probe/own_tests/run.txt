@@ -1,4 +1,4 @@
 # ref: the commit of Titania whose tests are built (it must be on GitHub); names: "all" or test names, comma-separated
 ref=8e60def9faa9f1f0cf514fb1eb4ab061f9dc56a4
-names=hello,crt,crtconf,oleaut32,rtl,files,iocp,sync,registry,gdi,nonclient,wave_1307_ntdll_conformance,wave_911,procscope_581,winhttp,wininet,msxml,schannel,shlwapi,threads,kernelext,ntdll,audit_vm_seh,seh_parity_577,win26100_errcodes_786,pipe,process,console,user32sizes,dialog,com_conformance_586,test_conf_nls_comctl_gl_1437,wic,gdiplus,d2d1,dwrite2,crypt32,ncrypt,wmi,setupapi,addrspace,vm,sockext,wave_1243_conf_k32_ntdll
-# history: pilot of 44 programs
+names=all
+# history: pilot of 44 programs, all
