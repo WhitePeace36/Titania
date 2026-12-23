@@ -20,6 +20,7 @@ extern int tt_frame_trace;       /* TITANIA_DEBUG, or TITANIA_FRAME_TRACE=1 alon
 extern int tt_trace_gate;        /* tt_debug or tt_frame_trace: one test where a path both logs and counts */
 void tt_frame_trace_init(void);  /* after tt_debug is set */
 void tt_frame_count(tt_frame_call what);   /* only with tt_frame_trace set, or behind tt_trace_gate */
+void tt_frame_zero_sleep(void);            /* the same: a sleep of no time */
 /* the timed version of a Vulkan command's thunk (WINAPI), of a host GL function, of eglSwapBuffers; or `fn` itself */
 void *tt_frame_vk(const char *name, void *fn);
 void *tt_frame_gl(const char *name, void *fn);
@@ -27,6 +28,6 @@ void *tt_frame_gl(const char *name, void *fn);
 extern long (*tt_wait_syscall)(long nr, ...);
 extern long (*tt_present_wait_syscall)(long nr, ...);   /* the same for a present's wait for the compositor */
 extern long (*tt_wake_syscall)(long nr, ...);           /* and for a futex wake: who woke whom */
-const char *tt_waited_for(const void *word);   /* sync.cpp: what the calling thread waits for on this futex word, or NULL */
+const char *tt_waited_for(const void *word);   /* sync.cpp: what the calling thread waits for on this futex word, "" (time or a wake), or NULL */
 /* tt_virtual_alloc for a program's call; counted while tracing, in the same way */
 extern void *(*tt_virtual_alloc_call)(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err);

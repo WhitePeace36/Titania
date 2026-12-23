@@ -5,6 +5,7 @@ mode=$1
 if [ "$mode" = log ] || [ "$mode" = two ]; then   # the log's reader stops for 400 ms at the empty lines that fill it
     out=$({ { ../titania test_frame_trace_1440.exe $mode 2>&1 >&3; echo "exit code $?" >&3; } | { while IFS= read -r l && [ -n "$l" ]; do printf '%s\n' "$l"; done; sleep 0.4; cat; } | grep .; } 3>&1)
     case $out in *"exit code 0"*) rc=0 ;; *) rc=1 ;; esac
+elif [ "$mode" = own ]; then out=$(TITANIA_FRAME_TEST=own LD_PRELOAD="$PWD/own_wait.so" ../titania test_frame_trace_1440.exe own 2>&1); rc=$?
 else out=$(../titania test_frame_trace_1440.exe "$mode" 2>&1); rc=$?; fi
 out=$(printf '%s\n' "$out" | tr -d '\r'); printf '%s\n' "$out"
 [ $rc = 0 ] || { echo "FAIL: exit code $rc"; exit 1; }
@@ -20,6 +21,7 @@ if [ "$FRAME_TRACE_WANT" = none ]; then
 fi
 [ "$n" -ge "${own%-*}" ] && [ "$n" -le "${own#*-}" ] && { [ "$n" -ge 1 ] || [ "$mode" = uneven ]; } || { echo "FAIL: $n hitch lines"; exit 1; }
 ms='[0-9]*\.[0-9] ms'
+printf '%s\n' "$out" | grep ' for time at [^,;]*, woken by ' && { echo "FAIL: a wait that another thread ended was not for time"; exit 1; }
 case $mode in
     d3d*) printf '%s\n' "$hitches" | sed -n "s/.*hitch: \([0-9]*\)\.[0-9] ms, .*(Direct3D, window 0x[0-9a-f]*): .*waited for the game's next frame [1-9][0-9]*\.[0-9] ms.*, the rest $ms; .*all threads: \([0-9]*\)\.[0-9] ms on the CPU, \([0-9]*\) page faults + [0-9]* from the disk\$/\1 \2 \3/p" |
         awk -v mode="$mode" '$1 >= 80 { ok += mode == "d3dbusy" ? $2 >= 95 && $3 < 8000 : mode == "d3dsleep" ? $2 < 60 && $3 < 8000 : $3 >= 16000 } END { exit !ok }' ||
@@ -31,7 +33,23 @@ case $mode in
     feed) threads=$(printf '%s\n' "$out" | grep '\]   in that frame: thread [0-9]* "[^"]*" waited [0-9]*\.[0-9] ms for a semaphore at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* "FeederThread"')
         cpu='; on the CPU in the last [0-9.]* ms: .*'
         printf '%s\n' "$threads" | grep -q "\"FeederThread\" without a long wait$cpu\"FeederThread\" \([6-9][0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*; all threads: $ms, usually $ms per frame" || { echo "FAIL: no line for the thread that computed"; exit 1; }
+        printf '%s\n' "$out" | grep -q '\]   [0-9]* "FeederThread" from [0-9.]* to [0-9.]* ms into the frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: ' || { echo "FAIL: the bystander hides where the thread computed"; exit 1; }
+        printf '%s\n' "$out" | grep -q '\]   [0-9]* "Cruncher" (not in the chain above) from [0-9.]* to [0-9.]* ms into the frame of [0-9.]* ms ([0-9.]* ms on the CPU) was in: ' || { echo "FAIL: not where the busiest thread was"; exit 1; }
         printf '%s\n' "$threads" | grep -q "\"FeederThread\", which waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for time at test_frame_trace_1440.exe+0x[0-9a-f]*$cpu\"FeederThread\" [0-9]\.[0-9] ms, .*\"Cruncher\" " || { echo "FAIL: no line for the thread that slept"; exit 1; } ;;
+    where) said=$(printf '%s\n' "$out" | grep -c '\]   where a busy thread was is not known: the kernel refuses perf_event_open (')
+        lines=$(printf '%s\n' "$out" | grep '\]   [0-9]* "[^"]*" .* was in: ')
+        if [ "$TITANIA_FRAME_TEST" = refuse ]; then
+            [ "$said" = 1 ] && [ -z "$lines" ] || { echo "FAIL: said $said times that the kernel refuses it"; exit 1; }
+        else
+            [ "$said" = 0 ] || { echo "FAIL: the kernel refuses it here"; exit 1; }
+            in='" from [0-9.]* to [0-9.]* ms into the frame of [0-9.]* ms (\([2-9]\|1[0-9]\)[0-9]\.[0-9] ms on the CPU) was in: '
+            printf '%s\n' "$lines" | grep -q "\"OwnCode${in}test_frame_trace_1440.exe \([6-9][0-9]\|100\) % (+0x[0-9a-f]* [1-9][0-9]* %.*; SleepEx(0) 0 x" || { echo "FAIL: not the program's own code"; exit 1; }
+            printf '%s\n' "$lines" | grep -q "\"InTitania${in}Titania \([6-9][0-9]\|100\) % (tt_CompareStringOrdinal \([6-9][0-9]\|100\) %.*; SleepEx(0) 0 x; the process read [89]\.[0-9] MB, " || { echo "FAIL: not the function in Titania, or not what was read"; exit 1; }
+            zero=$(printf '%s\n' "$lines" | sed -n "s/.*\"Spinner${in}\(kernel\|Titania\) .*; SleepEx(0) \([0-9]*\) x.*/\3/p")
+            [ "${zero:-0}" -ge 1000 ] && [ "$zero" -le "$(printf '%s\n' "$out" | sed -n 's/^SPUN //p')" ] || { echo "FAIL: ${zero:-no} sleeps of no time"; exit 1; }
+        fi ;;
+    port) printf '%s\n' "$out" | grep -q "in that frame: thread [0-9]* \"[^\"]*\" waited \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms for a wake at test_frame_trace_1440.exe+0x[0-9a-f]*, woken by [0-9]* \"PostThread\", which waited $ms for time at " || { echo "FAIL: no line for the thread that posted"; exit 1; } ;;
+    own) printf '%s\n' "$out" | grep -A2 "\] frame hitch: .*present \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms" | grep "\]   $ms into the present: [a-z_0-9.]* (system call [0-9]*) from own_wait.so+0x[0-9a-f]*[ ,]" || { echo "FAIL: not the library that waits"; exit 1; } ;;
     shown) printf '%s\n' "$hitches" | grep -q "present waits \(9[0-9]\|[1-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the present wait"; exit 1; } ;;
     vblank) printf '%s\n' "$hitches" | grep -q "other waits \(1[4-9][0-9]\|[2-9][0-9][0-9]\)\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;
     io) printf '%s\n' "$hitches" | grep -q "other waits [1-9][0-9][0-9]\.[0-9] ms.*, the rest $ms; " || { echo "FAIL: no line for the wait"; exit 1; } ;;

@@ -19,4 +19,10 @@ inline bool call_before(const uint8_t *ra)
     return false;
 }
 
+/* i386: libc makes most of its system calls in the vDSO's __kernel_vsyscall, which is "int $0x80; ret", or "push %ecx; push %edx;
+ * push %ebp; ...; int $0x80; pop %ebp; ..." where the CPU has something faster. How many words lie on top of the return address to
+ * its caller during the call, by the first byte after it */
+constexpr int vsyscall_pushed(uint8_t after) { return after == 0xC3 ? 0 : 3; }
+static_assert(vsyscall_pushed(0xC3 /* ret */) == 0 && vsyscall_pushed(0x5D /* pop %ebp */) == 3);
+
 }

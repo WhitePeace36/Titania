@@ -376,12 +376,12 @@ static bool at_syscall(void *uc, uintptr_t *caller)
     if (!syscall_insn(pc) && !(before && syscall_insn(pc - 2))) return false;
     *caller = (uintptr_t)pc;
 #ifndef __x86_64__
-    /* __kernel_vsyscall: "int $0x80; ret", or "push %ecx; push %edx; push %ebp; mov %esp,%ebp; sysenter|syscall; int $0x80; pop %ebp; ..." */
+    /* __kernel_vsyscall */
     if (!in_ranges(ns->r, ns->n, (uintptr_t)pc)) {
         const uint8_t *after = syscall_insn(pc) ? pc + 2 : pc;
         if (syscall_insn(after)) after += 2;   /* sysenter followed by the int $0x80 its restart uses */
         const uintptr_t *sp = (const uintptr_t *)UC_SP(uc);
-        int ret = *after == 0xC3 ? 0 : 3;
+        const int ret = tt::vsyscall_pushed(*after);
         *caller = sp[ret];
         /* libc's helper for calls with six arguments (mmap2 among them): "push %ebx; push %edi; push %ebp; ...; call
          * *%gs:0x10; pop %ebp; pop %edi; pop %ebx; ret": the code that made the call is one frame up. (Found by

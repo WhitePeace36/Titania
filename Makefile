@@ -722,6 +722,9 @@ $(BUILD)/tests/forkprobe.so: tests/forkprobe.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $< -ldl
 $(BUILD)/tests/held_sync.so: tests/held_sync.c | $(BUILD)/tests
 	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
+$(BUILD)/tests/test_frame_trace_1440.exe: | $(BUILD)/tests/own_wait.so
+$(BUILD)/tests/own_wait.so: tests/own_wait.c | $(BUILD)/tests
+	$(UNIXCC) -O2 -shared -fPIC -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-windows/unixtest.dll: tests/unixtest_pe.c tests/stackalign.h | $(BUILD)/tests
 	mkdir -p $(dir $@) && $(MINGW) -O2 -shared -static -o $@ $<
 $(BUILD)/tests/$(UNIXARCH)-unix/unixtest.so: tests/unixtest_unix.c $(BUILD)/ntdll.so | $(BUILD)/tests
