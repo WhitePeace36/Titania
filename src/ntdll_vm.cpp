@@ -73,6 +73,7 @@ void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
 DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_map_placeholder_view(void *base, size_t size, int fd, uint64_t off, DWORD wp, void *rsec, bool file_backed);   /* kernel32_vm.cpp */
 NTSTATUS tt_vm_unmap_view_preserve(const void *p);   /* kernel32_vm.cpp */
+NTSTATUS tt_memory_unmap_refused(const void *p);   /* kernel32_vm.cpp */
 void *tt_memory_file_view_section(int fd, uint64_t size, uint64_t file_size, bool commit_tail);   /* kernel32_vm.cpp */
 void tt_memory_section_put(void *sec);   /* kernel32_vm.cpp */
 uintptr_t tt_vm_find(size_t size, uintptr_t lo, uintptr_t hi, size_t align, bool top_down);
@@ -768,7 +769,7 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
     pid_t pid = 0;
     if (NTSTATUS st = alloc_target(process, &pid)) return st;
     if (pid) return tt_hbroker_vm_unmap_view(pid, (uintptr_t)addr);
-    return tt_unmap_view_local(addr, false) ? ST_SUCCESS : ST_NOT_MAPPED_VIEW;
+    return tt_unmap_view_local(addr, false) ? ST_SUCCESS : tt_memory_unmap_refused(addr);
 }
 /* the file a mapped address shows in /proc/self/maps, as stat() identifies it (false: not file-backed, or
  * the path no longer names that inode). stat() on both sides: btrfs reports the superblock's device in

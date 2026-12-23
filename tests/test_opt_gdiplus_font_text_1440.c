@@ -345,7 +345,9 @@ static void test_pixels(void)
 
 /* The bits of a live DIB section cannot lose read or write access (bug: they could, and a fault under the GDI lock ended the
  * process). Windows 10.0.26100: sweep131_win26100_x64.tsv and _x86.tsv, rows q1440.dibprot.*: VirtualProtect=0, the pages
- * stay rw, every call draws. Not in the rows and inferred: error 87, status 0xC0000045, VirtualAlloc, the execute kinds. */
+ * stay rw, every call draws. The errors, the other protections and that nothing frees the bits: sweep137_win26100_x64.tsv and
+ * _x86.tsv, rows q1440.protect.*, q1440.unmap.dib.*, q1440.deleted.dib.*. Not in the rows and inferred: VirtualAlloc, PAGE_EXECUTE,
+ * the bits of CreateCompatibleBitmap. */
 #define DW 1024     /* a page per row */
 #define DH 8
 static void dib_calls(HDC dc, HDC other, HFONT f)
@@ -370,23 +372,50 @@ static void dib_calls(HDC dc, HDC other, HFONT f)
 }
 typedef LONG (NTAPI *protect_t)(HANDLE, void **, SIZE_T *, ULONG, ULONG *);
 static BOOL is_rw(const void *p) { MEMORY_BASIC_INFORMATION m; return VirtualQuery(p, &m, sizeof m) && m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE; }
+static const struct { DWORD prot; LONG priv, mapped; } prots[] = {   /* the status on private bits and on bits in a mapping */
+    { PAGE_READONLY, 0xC0000045, 0xC0000045 }, { PAGE_NOACCESS, 0xC0000045, 0xC0000045 }, { PAGE_READWRITE | PAGE_GUARD, 0xC0000045, 0xC0000045 },
+    { PAGE_EXECUTE, 0xC0000045, 0xC0000045 }, { PAGE_EXECUTE_READ, 0xC0000045, 0xC0000045 }, { PAGE_EXECUTE_READWRITE, 0, 0xC000004E },
+    { PAGE_WRITECOPY, 0xC00000F2, 0 }, { PAGE_READWRITE | PAGE_NOCACHE, 0, 0xC00000F2 }, { PAGE_READWRITE, 0, 0 },
+};
+/* one protection asked for in the three ways: the answer, the old value (PAGE_NOACCESS with a refusal) and what the page has then */
+static void ask(HANDLE self, void *at, SIZE_T n, DWORD prot, LONG st)
+{
+    protect_t nt_protect = (protect_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory");
+    DWORD o, then = st ? PAGE_READWRITE : prot & 0xFF;   /* PAGE_NOCACHE is not read back */
+    MEMORY_BASIC_INFORMATION m;
+    for (int way = 0; way < 3; way++) {
+        void *nt_at = at;
+        SIZE_T nt_n = n;
+        LONG r = 0;
+        BOOL ok = TRUE;
+        o = 0xDEADBEEF; SetLastError(0);
+        if (way == 2) r = nt_protect(GetCurrentProcess(), &nt_at, &nt_n, prot, &o);
+        else ok = way ? VirtualProtectEx(self, at, n, prot, &o) : VirtualProtect(at, n, prot, &o);
+        DWORD e = GetLastError();
+        CHECK(VirtualQuery(at, &m, sizeof m));
+        BOOL good = way == 2 ? r == st : ok == !st && e == (st ? ERROR_INVALID_PARAMETER : 0);
+        good = good && o == (st ? PAGE_NOACCESS : PAGE_READWRITE) && m.State == MEM_COMMIT && m.Protect == then;
+        if (!good) { InterlockedIncrement(&fails); printf("FAIL line %d: protection %lx, way %d: %d/%lu status %lx old %lx now %lx, Windows status %lx\n", __LINE__, prot, way, ok, e, r, o, m.Protect, st); }
+        if (m.Protect != PAGE_READWRITE) CHECK(VirtualProtect(at, n, PAGE_READWRITE, &o) && o == then);
+    }
+}
 static void test_protected(void)
 {
-    static const DWORD prots[] = { PAGE_READONLY, PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD, PAGE_EXECUTE, PAGE_EXECUTE_READ };
     static DWORD want[DW * DH];
     const SIZE_T bytes = sizeof want;
-    protect_t nt_protect = (protect_t)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtProtectVirtualMemory");
+    LONG (NTAPI *nt_unmap)(HANDLE, void *) = (void *)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtUnmapViewOfSection");
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), DW, -DH, 1, 32, BI_RGB } };
     WCHAR dir[MAX_PATH], path[MAX_PATH];
     DWORD o, *px;
+    void *unused;
     GetTempPathW(MAX_PATH, dir); CHECK(GetTempFileNameW(dir, L"dib", 0, path));
     HANDLE file = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
     HANDLE self = OpenProcess(PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, GetCurrentProcessId());
     HDC ref = CreateCompatibleDC(NULL), other = CreateCompatibleDC(NULL);
-    HBITMAP refb = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0), otherb = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, (void **)&o, NULL, 0);
+    HBITMAP refb = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0), otherb = CreateDIBSection(ref, &bi, DIB_RGB_COLORS, &unused, NULL, 0);
     HGDIOBJ refo = SelectObject(ref, refb), othero = SelectObject(other, otherb);
     HFONT f = new_font(-18, L"Arial");
-    CHECK(nt_protect && file != INVALID_HANDLE_VALUE && self && refb && otherb);
+    CHECK(nt_unmap && file != INVALID_HANDLE_VALUE && self && refb && otherb);
     dib_calls(ref, other, f);       /* the answer with nothing refused */
     memcpy(want, px, bytes);
     int lit = 0;
@@ -401,28 +430,48 @@ static void test_protected(void)
         CHECK(bmp && !map == !view && GetObjectW(bmp, sizeof ds, &ds) == sizeof ds);
         if (kind == 3) px = ds.dsBm.bmBits;
         HGDIOBJ old = SelectObject(dc, bmp);
-        for (int p = 0; p < 5; p++) for (int part = 0; part < 3; part++) {   /* all of it, one row, from inside a row to the next one */
+        for (int p = 0; p < (int)(sizeof prots / sizeof prots[0]); p++) for (int part = 0; part < 3; part++) {   /* all of it, one row, from inside a row to the next one */
             BYTE *at = (BYTE *)px + (part == 1 ? 4 * 4096 : part == 2 ? 3 * 4096 + 100 : 0);
-            SIZE_T n = part ? 4096 : bytes, nt_n = n;
-            void *nt_at = at;
-            ULONG nt_old = 0;
-            SetLastError(0);
-            CHECK(!VirtualProtect(at, n, prots[p], &o) && GetLastError() == ERROR_INVALID_PARAMETER);
-            SetLastError(0);
-            CHECK(!VirtualProtectEx(self, at, n, prots[p], &o) && GetLastError() == ERROR_INVALID_PARAMETER);
-            CHECK(nt_protect(GetCurrentProcess(), &nt_at, &nt_n, prots[p], &nt_old) == (LONG)0xC0000045);
-            if (!map && prots[p] == PAGE_READONLY) CHECK(!VirtualAlloc(at, n, MEM_COMMIT, prots[p]));
+            SIZE_T n = part ? 4096 : bytes;
+            ask(self, at, n, prots[p].prot, map ? prots[p].mapped : prots[p].priv);
+            if (!map && prots[p].prot == PAGE_READONLY) CHECK(!VirtualAlloc(at, n, MEM_COMMIT, PAGE_READONLY));
             for (int y = 0; y < DH; y++) CHECK(is_rw(px + y * DW));
         }
+        for (int k = 0; k < 2; k++) {   /* no protection at all, two at once: the old value is kept, WoW64 writes 0 */
+            o = 0xDEADBEEF; SetLastError(0);
+            CHECK(!VirtualProtect(px, bytes, k ? PAGE_READWRITE | PAGE_READONLY : 0, &o) && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(o == (sizeof(void *) == 8 ? 0xDEADBEEF : 0) && is_rw(px));
+        }
+        /* nothing frees them */
+        SetLastError(0); CHECK(!VirtualFree(px, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!VirtualFree(px, bytes, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!VirtualFree(px, 4096, MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!UnmapViewOfFile(px) && GetLastError() == (map ? ERROR_INVALID_PARAMETER : ERROR_INVALID_ADDRESS));
+        CHECK(nt_unmap(GetCurrentProcess(), px) == (LONG)(map ? 0xC0000045 : 0xC0000019));
+        CHECK(!VirtualAlloc(px, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        for (int y = 0; y < DH; y++) CHECK(is_rw(px + y * DW));
         CHECK(VirtualProtect(px, bytes, PAGE_READWRITE, &o) && o == PAGE_READWRITE && is_rw(px));
         memset(px, 0, bytes);
         dib_calls(dc, other, f);
         CHECK(!memcmp(px, want, bytes));
-        if (view) CHECK(VirtualProtect(view, bytes, PAGE_READONLY, &o) && o == PAGE_READWRITE && !is_rw(view));   /* that is not GDI's */
+        if (view) {   /* that is not GDI's */
+            ask(self, view, bytes, PAGE_EXECUTE_READ, 0xC000004E);
+            ask(self, view, bytes, PAGE_READWRITE | PAGE_NOCACHE, 0xC00000F2);
+            ask(self, view, bytes, PAGE_WRITECOPY, 0);
+            CHECK(VirtualProtect(view, bytes, PAGE_READONLY, &o) && o == PAGE_READWRITE && !is_rw(view));
+        }
+        CHECK(DeleteObject(bmp));   /* still selected: the bits stay as they are */
+        ask(self, px, bytes, PAGE_READWRITE, 0);
+        ask(self, px, bytes, PAGE_READONLY, 0xC0000045);
+        SetLastError(0); CHECK(!VirtualFree(px, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
         SelectObject(dc, old);
-        CHECK(DeleteObject(bmp) && DeleteDC(dc));
+        MEMORY_BASIC_INFORMATION m;
+        DeleteObject(bmp);
+        CHECK(VirtualQuery(px, &m, sizeof m) && m.State == MEM_FREE);
+        CHECK(DeleteDC(dc));
         if (view) CHECK(VirtualProtect(view, bytes, PAGE_NOACCESS, &o) && UnmapViewOfFile(view) && CloseHandle(map));
         BYTE *again = VirtualAlloc(px, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);   /* other memory in the same place */
+        if (again) ask(self, again, bytes, PAGE_WRITECOPY, 0xC00000F2);
         if (again) CHECK(VirtualProtect(again, bytes, PAGE_READONLY, &o) && !is_rw(again) && VirtualFree(again, 0, MEM_RELEASE));
     }
     /* q1440.dibprot.readonly_mapping.*: 0, error 87 */

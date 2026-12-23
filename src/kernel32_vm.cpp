@@ -28,8 +28,8 @@
 typedef struct { uint8_t *base, *alloc_base; size_t size; DWORD prot, type, alloc_prot, state; uint16_t flags; uint64_t awe_gen; } region;
 static constexpr uint16_t REG_F_WRITE_WATCH = 0x100u;
 static constexpr uint16_t REG_F_SECURED = 0x200u;   /* a DIB section's bits */
-/* Windows refuses to take read or write access from the bits of a live DIB section (sweep131, q1440.dibprot.*: read-only,
- * no-access and guard; the execute protections are inferred) */
+/* Windows refuses to take read or write access from the bits of a live DIB section, or to free them (sweep137_win26100,
+ * q1440.protect.dib.*, q1440.unmap.dib.*) */
 static bool secured_refuses(uint16_t flags, DWORD prot) { return (flags & REG_F_SECURED) && ((prot & 0x100) || !(prot & 0xCC)); }
 static uint64_t g_awe_region_gen = 1;
 /* O(log N) AVL tree of non-overlapping VM regions backed by async-signal-safe mmap slabs.
@@ -1957,7 +1957,8 @@ static void mark_allocation(void *alloc_base, uint16_t flag)
 }
 /* SEC_NO_CHANGE (ntdll_vm.cpp / file_map.cpp): lock page protections on every region of a mapped view */
 void tt_memory_mark_no_change(void *alloc_base) { mark_allocation(alloc_base, 1); }
-/* CreateDIBSection (gdi.cpp): readable and writable until the memory is freed or unmapped */
+/* CreateDIBSection (gdi.cpp): readable, writable and there until GDI frees it (tt_memory_free_secured, or
+ * tt_unmap_view_local with exact_base) */
 void tt_memory_mark_secured(void *alloc_base) { mark_allocation(alloc_base, REG_F_SECURED); }
 /* views of a SEC_RESERVE section (pagefile-backed, not named): their pages start reserved, VirtualAlloc(MEM_COMMIT)
  * commits them in the section, and every view of it sees them committed: a view mapped later at once, one mapped
@@ -2918,7 +2919,8 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
     if (!p) return false;
     mem_lock_enter();
     region_node *hit = region_find(p);
-    if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & (4 | 8))) {
+    if (!hit || (hit->r.type != 0x40000 /* MEM_MAPPED */ && hit->r.type != MEM_IMAGE) || (hit->r.flags & (4 | 8)) ||
+        ((hit->r.flags & REG_F_SECURED) && !exact_base /* only the runtime asks for that */)) {
         mem_lock_leave();
         return false;
     }
@@ -2960,6 +2962,16 @@ bool tt_memory_claim_view(const void *p, bool exact_base, void **base_out, size_
     if (size_out) *size_out = total;
     if (is_image_out) *is_image_out = is_image;
     return true;
+}
+
+/* why the program could not unmap p: a DIB section's bits (sweep137, q1440.unmap.dib.*), or no view */
+NTSTATUS tt_memory_unmap_refused(const void *p)
+{
+    mem_lock_enter();
+    region_node *n = region_find(p);
+    bool secured = n && n->r.type == 0x40000 /* MEM_MAPPED */ && (n->r.flags & REG_F_SECURED);
+    mem_lock_leave();
+    return secured ? (NTSTATUS)0xC0000045 /* STATUS_INVALID_PAGE_PROTECTION */ : (NTSTATUS)0xC0000019 /* STATUS_NOT_MAPPED_VIEW */;
 }
 
 /* MapViewOfFile3/NtMapViewOfSectionEx(MEM_REPLACE_PLACEHOLDER) (ntdll_vm.cpp map_view): a data view of fd over
@@ -3626,7 +3638,7 @@ static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWOR
  * and size 0; MEM_DECOMMIT a range. Bug: MEM_RELEASE of any address inside a region (an image, a
  * file view, the middle of an allocation) unmapped the whole thing; Windows refuses (images and
  * views: STATUS_INVALID_PARAMETER, not the base: STATUS_FREE_VM_NOT_AT_BASE). */
-NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
+static NTSTATUS virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size, bool secured_too)
 {
     vm_change changed_;   /* (when it returns) */
     constexpr DWORD MEM_COALESCE_PH = 0x1u, MEM_PRESERVE_PH = 0x2u;
@@ -3641,6 +3653,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     region_node *n = region_find(a_pg);
     if (!n || (n->r.flags & 16)) { mem_lock_leave(); return (NTSTATUS)0xC00000A0; }          /* STATUS_MEMORY_NOT_ALLOCATED */
     if (n->r.type == 0x1000000 /* MEM_IMAGE */ || n->r.type == 0x40000 /* MEM_MAPPED */) { mem_lock_leave(); return (NTSTATUS)0xC000000D; }
+    if ((n->r.flags & REG_F_SECURED) && !secured_too) { mem_lock_leave(); return (NTSTATUS)0xC0000045; }   /* (error 87 recorded, the status inferred) */
     void *awe_released_base = nullptr;
     size_t awe_released_size = 0;
     uint64_t awe_released_gen = 0;
@@ -3723,7 +3736,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
             }
             uintptr_t lo = (uintptr_t)ab, hi = lo + total;
             uintptr_t u_lo = lo & ~(uintptr_t)0xFFFFu, u_hi = up64k(hi);
-            if (vm_npool && !rflags && !__builtin_expect(vm_test_remap_fail, 0) &&
+            if (vm_npool && !(rflags & ~REG_F_SECURED) && !__builtin_expect(vm_test_remap_fail, 0) &&
                 vm_pool_of(u_lo, u_hi) >= 0 && !region_overlaps_locked(u_lo, u_hi)) {
                 /* Pool VA [u_lo, u_hi): mprotect(PROT_NONE) first revokes access atomically (blocking concurrent stale
                  * writers and merging split VMAs), then MADV_DONTNEED drops pages cleanly; VirtualLock/mlock falls back
@@ -3852,6 +3865,11 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
     if (out_size) *out_size = wb_size;
     return 0;
 }
+NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, SIZE_T *out_size)
+{
+    return virtual_free(addr, size, type, out_base, out_size, false);
+}
+void tt_memory_free_secured(void *alloc_base) { virtual_free(alloc_base, 0, MEM_RELEASE, nullptr, nullptr, true); }   /* DeleteObject (gdi.cpp) */
 
 /* Validate that [addr, addr + size) lies entirely within a live MEM_PHYSICAL AWE reservation. */
 static bool vm_awe_validate_range_locked(const void *addr, size_t size, uint64_t *gen_out = nullptr)
@@ -3943,7 +3961,7 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
     if (type == MEM_RELEASE && size) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
-    DWORD err = (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
+    DWORD err = (st == (NTSTATUS)0xC0000045 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
     if (__builtin_expect(tt_debug >= 2, 0))
         trace_vfree_fail(addr, size, type, st, err, __builtin_return_address(0));
@@ -4899,6 +4917,13 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     if (probe_user && old && !tt_probe_write_range(old, sizeof *old, &old_st)) return old_st;   /* STATUS_ACCESS_VIOLATION or STATUS_GUARD_PAGE_VIOLATION */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
+    /* Windows reports PAGE_NOACCESS with these refusals (Win11 26100, WoW64 too: q1440.protect.*; bug: the value was kept) */
+    auto put_old_noaccess = [&] {
+        DWORD na = 0x01;
+        if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
+        else *old = na;
+    };
+    auto refuse = [&](uint32_t st) { mem_lock_leave(); put_old_noaccess(); return (NTSTATUS)st; };
     mem_lock_enter();
     region_node *n = region_find(a);
     if (!n) {
@@ -4910,8 +4935,10 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
         mem_lock_leave();
-        if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)
-            return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: no WRITECOPY on private host memory */
+        if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80) {   /* no WRITECOPY on private memory (as below) */
+            if (old) put_old_noaccess();
+            return (NTSTATUS)0xC00000F2;
+        }
         if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a))
             return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
         if (!old) return (NTSTATUS)0xC0000005;        /* STATUS_ACCESS_VIOLATION */
@@ -5001,25 +5028,17 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
         mem_lock_leave();
         return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES: unallocated or cross-allocation range */
     }
-    if (single_reg ? (n->r.state != MEM_COMMIT) : !range_in_allocation(n, a, len, true)) {
-        mem_lock_leave();
-        DWORD na = 0x01;   /* Windows reports the reserved pages' PAGE_NOACCESS with the failure (Win11 26100, WoW64 too) */
-        if (probe_user) tt_protect_put_out(old, &na, sizeof na, a, 0, 0);
-        else *old = na;
-        return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
-    }
-    if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot))) {
-        mem_lock_leave();
-        return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE; for a DIB section's bits inferred */
-    }
-    if (n->r.type == MEM_PRIVATE && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
-        mem_lock_leave();
-        return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: no WRITECOPY on MEM_PRIVATE */
-    }
-    if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
-        mem_lock_leave();
-        return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
-    }
+    if (single_reg ? (n->r.state != MEM_COMMIT) : !range_in_allocation(n, a, len, true))
+        return refuse(0xC000002D);   /* STATUS_NOT_COMMITTED: uncommitted MEM_RESERVE pages */
+    if ((n->r.flags & (1 | REG_F_SECURED)) && ((n->r.flags & 1) || secured_refuses(n->r.flags, prot)))
+        return refuse(0xC0000045);   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE, a DIB section's bits */
+    /* no WRITECOPY on private memory, no PAGE_NOCACHE on a mapping (bug: the first gave STATUS_INVALID_PAGE_PROTECTION, the
+     * second worked). A section made with SEC_NOCACHE is not recorded */
+    if (n->r.type == MEM_PRIVATE ? (prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80
+                                 : n->r.type == 0x40000 /* MEM_MAPPED */ && (prot & 0x200) && !(n->r.alloc_prot & 0x200))
+        return refuse(0xC00000F2);   /* STATUS_INVALID_PARAMETER_4 */
+    if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot))
+        return refuse(0xC000004E);   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     DWORD old_prot = n->r.prot, rtype = n->r.type;   /* (written to the caller's pointer once mem_lock is dropped) */
     bool is_ww = (n->r.flags & REG_F_WRITE_WATCH) != 0;
     bool want_vp_trace = false;
@@ -5129,21 +5148,23 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     return tt_protect_nt_to_win(tt_virtual_protect_nt(addr, size, prot, old));
 }
-static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st)
+static inline void vm_zero_old_wow64(DWORD *o, NTSTATUS st, DWORD prot)
 {
 #if !TT_64
     /* Win11 WoW64 whNtProtectVirtualMemory zeroes *old on failure when writable, except the PAGE_NOACCESS that
-     * STATUS_NOT_COMMITTED reports */
-    if (o && st != (NTSTATUS)0xC000002D) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
+     * refusals report (tt_virtual_protect_nt_impl) */
+    bool refused = st == (NTSTATUS)0xC000002D || st == (NTSTATUS)0xC000004E || st == (NTSTATUS)0xC00000F2 ||
+                   (st == (NTSTATUS)0xC0000045 && tt_valid_protect_prot(prot) && !((prot & 0x100) && (prot & 0xFF) == 0x01));
+    if (o && !refused) { NTSTATUS pst = 0; if (tt_probe_write_range(o, sizeof *o, &pst)) *o = 0; }
 #else
-    (void)o; (void)st;
+    (void)o; (void)st; (void)prot;
 #endif
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0), __builtin_frame_address(0));
     if (st) {
-        vm_zero_old_wow64(old, st);
+        vm_zero_old_wow64(old, st, prot);
         tt_set_last_nt_error(st);
         return FALSE;
     }
@@ -5152,11 +5173,11 @@ static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD 
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
 {
     pid_t pid;
-    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st); tt_set_last_nt_error(st); return FALSE; }
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { vm_zero_old_wow64(o, st, 0); tt_set_last_nt_error(st); return FALSE; }
     if (!pid) {
         NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0), __builtin_frame_address(0));
         if (st) {
-            vm_zero_old_wow64(o, st);
+            vm_zero_old_wow64(o, st, pr);
             tt_set_last_nt_error(st);
             return FALSE;
         }
@@ -5166,7 +5187,7 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }
     uint64_t old = 0;
-    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o, 0); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { vm_zero_old_wow64(o, 0, 0); tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
     DWORD old32 = (DWORD)old;
     tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;

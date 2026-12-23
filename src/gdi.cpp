@@ -445,6 +445,10 @@ gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 static std::unordered_map<HGDIOBJ, std::vector<uint16_t>> dib_pal_brush_idx;
 static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 
+/* kernel32_vm.cpp, file_map.cpp: a DIB section's bits, which only GDI frees */
+void tt_memory_mark_secured(void *alloc_base);
+void tt_memory_free_secured(void *alloc_base);
+bool tt_unmap_view_local(const void *p, bool exact_base);
 extern "C" void tt_gdi_icm_mode_erase(HDC h);
 extern "C" void tt_gdi_ext_dc_erase(HDC h);
 extern "C" void tt_gdi_ext_obj_erase(HGDIOBJ h);
@@ -508,11 +512,9 @@ void tt_gdi::destroy_unlink_locked(gdi_obj *o)
     if (o->type == G_BITMAP) {
         tt_gdi_opm_obj_erase(o->handle);
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
-        if (b->map) tt_virtual_free(b->map, 0, 0x8000 /* MEM_RELEASE */);
-        else if (b->view) {
-            typedef BOOL (WINAPI *uv_t)(const void *);
-            static void *uv_slot; ((uv_t)tt_cached_builtin(&uv_slot, "kernel32", "UnmapViewOfFile"))(b->view);
-        } else if (b->owned) free(b->mem);
+        if (b->map) tt_memory_free_secured(b->map);
+        else if (b->view) tt_unmap_view_local(b->view, true);
+        else if (b->owned) free(b->mem);
     }
 }
 void tt_gdi::destroy(gdi_obj *o)
@@ -1131,7 +1133,6 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     }
     return gdi_add(bm);
 }
-void tt_memory_mark_secured(void *alloc_base);   /* kernel32_vm.cpp */
 static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
 {
     if (!b) return nullptr;

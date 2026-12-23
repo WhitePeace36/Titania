@@ -1004,6 +1004,8 @@ static WINAPI BOOL tt_UnmapViewOfFile(const void *p)
     /* only a view/image we mapped, and only its own extent: a stale or wrong address must not take
      * whatever is mapped there now (a thread's TEB, for one) */
     if (!tt_unmap_view_local(p, false)) {
+        extern NTSTATUS tt_memory_unmap_refused(const void *p);   /* kernel32_vm.cpp */
+        if (tt_memory_unmap_refused(p) == (NTSTATUS)0xC0000045) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* a DIB section's bits */
         TT_TRACE("UnmapViewOfFile(%p): not a view\n", p);
         { static int n; extern void tt_relay_dump(int); if (getenv("TITANIA_RELAY") && n++ < 2) tt_relay_dump(60); }
         tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */);

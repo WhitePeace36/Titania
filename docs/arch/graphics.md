@@ -328,7 +328,7 @@ d2d1.dll is a builtin on Direct3D 11 (DXVK). Geometry is done on the CPU, pixels
   A thread that waited 100 us for the lock and finds it taken again counts as late (`g_gdi_late`): new writers let the late ones
   go first, then the lock is open to all for eight times as long as that took.
 - The bits of a live DIB section keep read and write access: `CreateDIBSection` marks their region (`tt_memory_mark_secured`),
-  and `VirtualProtect` & co. refuse anything less, as Windows 11 does. So drawing never meets a page the program protected.
+  and `VirtualProtect`, `VirtualFree`, `UnmapViewOfFile` & co. refuse to take that away, as Windows 11 does. So drawing never meets a page the program protected.
 - GDI+'s installed font list is made once from fontconfig's names, without opening the font files, and never changes.
 - A window DC draws into a per-window surface, presented through three `wl_shm` buffers on
   the toplevel (in batches, see [window.md](window.md) "Finished frames only"); the runner checks the pixels with a

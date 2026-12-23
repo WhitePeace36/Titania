@@ -64,6 +64,7 @@ uint64_t tt_pidns_id(void);
 bool tt_other_runtime_candidates(char cand[4][PATH_MAX]);   /* process.cpp */
 extern bool tt_xembed_serve(int sock, uint32_t child, uint32_t parent, pid_t peer, uint32_t via, int *redirect, uint64_t *asked);   /* xwindow.cpp */
 void tt_memory_mark_no_change(void *alloc_base);   /* kernel32_vm.cpp */
+NTSTATUS tt_memory_unmap_refused(const void *p);   /* kernel32_vm.cpp */
 extern bool tt_xembed_serve_info(uint32_t child, void *out, size_t n);
 uintptr_t tt_max_app_address(void);   /* kernel32.cpp */
 extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
@@ -684,7 +685,7 @@ bool serve(int c, bool need_pidfd)
             a.ntst = (uint32_t)st;
             a.addr = (uint64_t)(uintptr_t)fb;
             a.size = (uint64_t)fs;
-            err = !st ? 0 : (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
+            err = !st ? 0 : (st == (NTSTATUS)0xC0000045 || st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER : 487 /* ERROR_INVALID_ADDRESS */;
             break;
         }
         case TT_VM_PROTECT: {
@@ -827,7 +828,7 @@ bool serve(int c, bool need_pidfd)
         }
         case TT_VM_UNMAP_VIEW: {
             bool ok = tt_unmap_view_local(addr, false);
-            a.ntst = ok ? 0u : 0xC0000019u /* STATUS_NOT_MAPPED_VIEW */;
+            a.ntst = ok ? 0u : (uint32_t)tt_memory_unmap_refused(addr);
             err = ok ? 0 : 487 /* ERROR_INVALID_ADDRESS */;
             break;
         }

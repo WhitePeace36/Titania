@@ -6760,8 +6760,7 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
         extern NTSTATUS tt_virtual_protect_nt_from(void *addr, SIZE_T size, DWORD prot, DWORD *old, const void *caller);
         NTSTATUS st = tt_virtual_protect_nt_from((void *)aligned_base, aligned_size, prot, &o, ra);
         if (st) {
-            if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ ||
-                st == (NTSTATUS)0xC000002D /* STATUS_NOT_COMMITTED */) {
+            if (st == (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ || o /* PAGE_NOACCESS: a refusal */) {
                 ULONG noacc = 1 /* PAGE_NOACCESS */;
                 memcpy(old, &noacc, sizeof noacc);
             }

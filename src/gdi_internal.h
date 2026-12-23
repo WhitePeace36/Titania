@@ -175,11 +175,11 @@ static inline bool mem_bitmap_pinnable(const gdi_bitmap *b)
 {
     return b && b->handle && !b->window_surface && !b->kmt;
 }
-/* Whether r (surface pixels) of a DIB can be written: the program can protect its pixels, and a fault under the GDI lock
- * ends the process. Row by row where a row spans pages: the pages beside r do not count. */
+/* Whether r (surface pixels) of a DIB can be written: the program can protect or free memory of its own that it draws in
+ * (D3DKMTCreateDCFromMemory; not a DIB section's bits), and a fault under the GDI lock ends the process. Row by row where a row spans pages: the pages beside r do not count. */
 static inline bool dib_writable(const gdi_bitmap *b, const RECT &r)
 {
-    if (!b || !b->dib || !b->top) return true;
+    if (!b || !b->dib || !b->top || b->map || b->view) return true;
     int64_t x0 = std::max<LONG>(r.left, 0), y0 = std::max<LONG>(r.top, 0), x1 = std::min<LONG>(r.right, b->w), y1 = std::min<LONG>(r.bottom, b->h);
     if (x0 >= x1 || y0 >= y1) return true;
     size_t lead = (size_t)(x0 * b->bpp / 8), len = (size_t)((x1 * b->bpp + 7) / 8) - lead, step = (size_t)std::abs(b->pitch);

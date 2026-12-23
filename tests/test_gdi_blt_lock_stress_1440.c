@@ -355,7 +355,8 @@ static void test_dib_seh_recovery(void)
     CHECK(BitBlt(ddc, 0, 0, 64, 64, sdc, 0, 0, SRCCOPY), "SEH prime BitBlt");
 
     /* Windows 10.0.26100 refuses the protections and goes on drawing: sweep131_win26100_x64.tsv and _x86.tsv, rows
-     * q1440.dibprot.private.{noaccess,guard}_{all,row_4}.BitBlt.{onto,from}: VirtualProtect=0, BitBlt 1, pages still rw */
+     * q1440.dibprot.private.{noaccess,guard}_{all,row_4}.BitBlt.{onto,from}: VirtualProtect=0, BitBlt 1, pages still rw.
+     * Error 87 and the old value 1: sweep137, q1440.protect.dib.private.{NOACCESS,READWRITE_GUARD}.* */
     static const DWORD prots[] = { PAGE_NOACCESS, PAGE_READWRITE | PAGE_GUARD };
     for (int k = 0; k < 4; k++) {   /* source and destination DIB, each protection */
         uint32_t *bits = k & 1 ? dbits : sbits;
@@ -363,7 +364,9 @@ static void test_dib_seh_recovery(void)
         BOOL blt = FALSE;
         MEMORY_BASIC_INFORMATION mbi = {0};
         memset(dbits, 0, 64 * 64 * 4);
-        CHECK(!VirtualProtect(bits, 4096, prots[k / 2], &oldp), "VirtualProtect of DIB bits refused");
+        SetLastError(0);
+        CHECK(!VirtualProtect(bits, 4096, prots[k / 2], &oldp) && GetLastError() == ERROR_INVALID_PARAMETER && oldp == PAGE_NOACCESS,
+              "VirtualProtect of DIB bits refused");
         CHECK(VirtualQuery(bits, &mbi, sizeof mbi) && mbi.Protect == PAGE_READWRITE, "DIB bits stay read/write");
         g_seh_code = 0;
         InterlockedExchange(&g_seh_armed, 1);
