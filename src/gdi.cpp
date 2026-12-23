@@ -16,9 +16,9 @@
 /* ------------------------------------------------------------------ handles */
 
 alignas(64) static uint32_t g_gdi_mu = 0;   /* 0=unlocked, 1=locked uncontended, 2=locked contended */
-alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers */
+alignas(64) static uint32_t g_gdi_excl = 0; /* 1 while exclusive gdi_lock() is active/draining readers, 2: and readers sleep on it */
 struct alignas(64) gdi_reader_stripe {
-    uint32_t in_use;
+    uint32_t in_use;   /* readers inside, and stripe_waited */
     int32_t  live_delta;
 };
 static gdi_reader_stripe g_gdi_stripes[64];
@@ -26,13 +26,22 @@ static uint32_t g_gdi_stripe_next = 0;
 static thread_local int g_gdi_my_stripe = -1;
 static thread_local int gdi_lock_depth = 0;
 
+constexpr uint32_t stripe_waited = 1u << 31;   /* the writer sleeps until the last reader has left */
+/* a reader can stay for a whole BitBlt. No tt_ns_blocked: this thread has g_gdi_mu, a suspend must wait for its release */
 static __attribute__((noinline)) void gdi_wait_stripe_idle(uint32_t k)
 {
-    uint32_t spins = 0;
-    while (__atomic_load_n(&g_gdi_stripes[k].in_use, __ATOMIC_ACQUIRE) != 0u) {
-        if (++spins < 1024u) __builtin_ia32_pause();
-        else sched_yield();
+    uint32_t *u = &g_gdi_stripes[k].in_use;
+    for (int i = 0; i < 1024; i++) {
+        if (__atomic_load_n(u, __ATOMIC_ACQUIRE) == 0u) return;
+        __builtin_ia32_pause();
     }
+    for (uint32_t v; (v = __atomic_fetch_or(u, stripe_waited, __ATOMIC_ACQUIRE) | stripe_waited) != stripe_waited; ) tt_futex_wait(u, v, nullptr);
+    __atomic_fetch_and(u, ~stripe_waited, __ATOMIC_RELAXED);
+}
+static inline __attribute__((always_inline)) void gdi_stripe_leave(int s)
+{
+    if (__builtin_expect(__atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE) == (stripe_waited | 1u), 0))
+        tt_futex_wake(&g_gdi_stripes[s].in_use, 1);
 }
 static __attribute__((noinline)) void gdi_lock_slow(void)
 {
@@ -50,6 +59,14 @@ static __attribute__((noinline)) void gdi_lock_slow(void)
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         tt_ns_blocked--;
     }
+}
+static inline __attribute__((always_inline)) void gdi_release(void)
+{
+    if (__builtin_expect(__atomic_exchange_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        tt_futex_wake(&g_gdi_excl, INT_MAX);
+    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
+        tt_futex_wake(&g_gdi_mu, 1);
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 }
 void gdi_lock(void)
 {
@@ -70,20 +87,14 @@ void gdi_unlock(void)
 {
     if (gdi_lock_depth <= 0) return;
     if (--gdi_lock_depth > 0) return;
-    __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_mu, 1);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    gdi_release();
     tt_nosuspend_leave();
 }
 void gdi_unlock_unwind(void)
 {
     if (gdi_lock_depth <= 0) return;
     if (--gdi_lock_depth > 0) return;
-    __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
-    if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
-        tt_futex_wake(&g_gdi_mu, 1);
-    __atomic_signal_fence(__ATOMIC_SEQ_CST);
+    gdi_release();
     if (tt_nosuspend > 0) tt_nosuspend_leave();
 }
 int gdi_unlock_all(void)
@@ -91,10 +102,7 @@ int gdi_unlock_all(void)
     int d = gdi_lock_depth;
     if (d > 0) {
         gdi_lock_depth = 0;
-        __atomic_store_n(&g_gdi_excl, 0u, __ATOMIC_RELEASE);
-        if (__builtin_expect(__atomic_exchange_n(&g_gdi_mu, 0u, __ATOMIC_RELEASE) == 2u, 0))
-            tt_futex_wake(&g_gdi_mu, 1);
-        __atomic_signal_fence(__ATOMIC_SEQ_CST);
+        gdi_release();
         tt_nosuspend_leave();
     }
     return d;
@@ -108,6 +116,15 @@ void gdi_relock_all(int depth)
 }
 extern "C" int tt_gdi_lock_depth(void) { return gdi_lock_depth; }
 
+/* A writer can stay for seconds (a font enumeration, a long string): sleep until it is gone, then go on as a reader. Taking
+ * gdi_lock() instead would make every waiting reader a writer that the others wait for, and the parallel run would not come back. */
+static __attribute__((noinline)) void gdi_wait_writer(void)
+{
+    uint32_t v = 1u;
+    if (__atomic_compare_exchange_n(&g_gdi_excl, &v, 2u, false, __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE) || v == 2u)
+        tt_futex_wait(&g_gdi_excl, 2u, nullptr);
+}
+/* -1: this thread has gdi_lock() already */
 int tt_gdi::gdi_shared_try_enter(void)
 {
     if (__builtin_expect(gdi_lock_depth > 0, 0)) return -1;
@@ -120,19 +137,19 @@ int tt_gdi::gdi_shared_try_enter(void)
     for (;;) {
         while (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_ACQUIRE) != 0u, 0)) {
             if (++spins < 256u) __builtin_ia32_pause();
-            else sched_yield();
+            else gdi_wait_writer();
         }
         tt_nosuspend_enter();
         __atomic_fetch_add(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_SEQ_CST);
         if (__builtin_expect(__atomic_load_n(&g_gdi_excl, __ATOMIC_SEQ_CST) == 0u, 1))
             return s;
-        __atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE);
+        gdi_stripe_leave(s);
         tt_nosuspend_leave();
     }
 }
 void tt_gdi::gdi_shared_leave(int stripe)
 {
-    __atomic_fetch_sub(&g_gdi_stripes[stripe].in_use, 1u, __ATOMIC_RELEASE);
+    gdi_stripe_leave(stripe);
     __atomic_signal_fence(__ATOMIC_SEQ_CST);
     tt_nosuspend_leave();
 }
@@ -140,7 +157,7 @@ void tt_gdi::gdi_shared_leave_unwind(void *stripe_ptr)
 {
     int s = (int)(intptr_t)stripe_ptr;
     if (s >= 0 && s < 64) {
-        __atomic_fetch_sub(&g_gdi_stripes[s].in_use, 1u, __ATOMIC_RELEASE);
+        gdi_stripe_leave(s);
         __atomic_signal_fence(__ATOMIC_SEQ_CST);
         if (tt_nosuspend > 0) tt_nosuspend_leave();
     }

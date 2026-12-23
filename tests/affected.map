@@ -8883,4 +8883,5 @@ src/gdiplus_text.cpp           ^test_opt_gdiplus_font_text_1440\b
 src/gdiplus_draw.cpp           ^test_opt_gdiplus_font_text_1440\b
 src/gdi.cpp                    ^test_opt_gdiplus_font_text_1440\b
 src/gdi_dc.cpp                 ^test_opt_gdiplus_font_text_1440\b
+src/gdi_internal.h             ^test_opt_gdiplus_font_text_1440\b
 tests/test_opt_gdiplus_font_text_1440.c ^test_opt_gdiplus_font_text_1440\b

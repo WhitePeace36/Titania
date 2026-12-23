@@ -64,6 +64,37 @@ static BYTE *renamed_arial(DWORD *size, WCHAR family[32])
     *size = len;
     return b;
 }
+static void wr16(BYTE *p, int v) { p[0] = (BYTE)(v >> 8); p[1] = (BYTE)v; }
+static void wr32(BYTE *p, DWORD v) { wr16(p, (int)(v >> 16)); wr16(p + 2, (int)(v & 0xFFFF)); }
+/* a font file with a name table of its own (family "Foo Family", style "Medium", full name "Arial") in place of f's */
+static BYTE *arial_by_full_name(const BYTE *f, DWORD *size)
+{
+    static const struct { int id; const char *s; } names[] = { { 1, "Foo Family" }, { 2, "Medium" }, { 4, "Arial" }, { 6, "Foo-Medium" } };
+    DWORD at = (*size + 3) & ~3u, used = 0;
+    BYTE *b = calloc(1, at + 256), *t = b + at, *str = t + 6 + 12 * 4;
+    memcpy(b, f, *size);
+    wr16(t + 2, 4); wr16(t + 4, 6 + 12 * 4);
+    for (int i = 0; i < 4; i++) {
+        BYTE *r = t + 6 + 12 * i;
+        int l = (int)strlen(names[i].s);
+        wr16(r, 3); wr16(r + 2, 1); wr16(r + 4, 0x409); wr16(r + 6, names[i].id); wr16(r + 8, 2 * l); wr16(r + 10, (int)used);
+        for (int k = 0; k < l; k++) str[used + 2 * k + 1] = (BYTE)names[i].s[k];
+        used += 2 * l;
+    }
+    for (int i = 0; i < be16(b + 4); i++) if (!memcmp(b + 12 + 16 * i, "name", 4)) { wr32(b + 12 + 16 * i + 8, at); wr32(b + 12 + 16 * i + 12, 6 + 12 * 4 + used); }
+    *size = at + 256;
+    return b;
+}
+static void temp_font(WCHAR path[MAX_PATH], const WCHAR *stem, const BYTE *data, DWORD size)
+{
+    WCHAR dir[MAX_PATH];
+    DWORD got = 0;
+    GetTempPathW(MAX_PATH, dir);
+    swprintf(path, MAX_PATH, L"%ls%ls_%lu.ttf", dir, stem, (unsigned long)GetCurrentProcessId());
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data, size, &got, NULL) && got == size);
+    CloseHandle(h);
+}
 static void run_threads(LPTHREAD_START_ROUTINE fn)
 {
     HANDLE th[THREADS];
@@ -367,6 +398,294 @@ static void test_bad_pointers(void)
     CHECK(VirtualFree(bad, 0, MEM_RELEASE));
 }
 
+/* A DIB protected in part (bug: a whole em around the text had to be writable): text that stays off those pages is drawn,
+ * text that reaches them is not. The first 16 rows in memory are the top ones, or a bottom-up DIB's bottom ones. */
+#define PW 1024
+#define PH 64
+static BOOL draw_part(HDC dc, int k)
+{
+    BOOL ok = TRUE;
+    SetBkMode(dc, k & 1 ? OPAQUE : TRANSPARENT);
+    switch (k / 2) {
+    case 0: ok = ExtTextOutW(dc, 4, 20, 0, NULL, texts[1], 19, NULL); break;
+    case 1: ok = ExtTextOutW(dc, 4, 20, ETO_OPAQUE, &(RECT){ 0, 17, 300, 47 }, texts[1], 19, NULL); break;
+    case 2:   /* the glyphs reach the protected rows, the clip rectangle keeps them off */
+        for (int y = 6; y < 50; y += 36) ok = ExtTextOutW(dc, 4, y, ETO_CLIPPED, &(RECT){ 0, 16, 300, 48 }, texts[1], 19, NULL) && ok;
+        break;
+    case 3: {   /* and so does a clip region, for an opaque rectangle too */
+        HRGN g = CreateRectRgn(0, 16, 300, 48);
+        SelectClipRgn(dc, g); DeleteObject(g);
+        for (int y = 6; y < 50; y += 36) ok = ExtTextOutW(dc, 4, y, ETO_OPAQUE, &(RECT){ 0, y - 6, 200, y + 14 }, texts[1], 19, NULL) && ok;
+        SelectClipRgn(dc, NULL);
+        break; }
+    }
+    return ok;
+}
+static void test_partly_protected(void)
+{
+    static const DWORD prots[] = { PAGE_READONLY, PAGE_NOACCESS };
+    for (int form = 0; form < 6; form++) {   /* 32 bpp top-down and bottom-up, 24 bpp; each also with an underlined font */
+        int bpp = form % 3 == 2 ? 24 : 32, pitch = PW * bpp / 8;
+        size_t bytes = (size_t)pitch * PH;
+        BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), PW, form % 3 == 1 ? PH : -PH, 1, (WORD)bpp, BI_RGB } };
+        HDC dc = CreateCompatibleDC(NULL);
+        BYTE *px = NULL, *want = malloc(bytes);
+        DWORD o;
+        HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+        HGDIOBJ oldb = SelectObject(dc, bmp);
+        HFONT f = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, form >= 3, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");
+        HGDIOBJ oldf = SelectObject(dc, f);
+        SetTextColor(dc, RGB(255, 200, 90)); SetBkColor(dc, RGB(10, 60, 120));
+        for (int k = 0; k < 8; k++) {
+            memset(px, 0, bytes);
+            CHECK(draw_part(dc, k));
+            memcpy(want, px, bytes);
+            int lit = 0;
+            for (size_t i = 0; i < bytes; i++) lit += want[i] != 0;
+            CHECK(lit > 0);
+            for (int p = 0; p < 2; p++) {
+                memset(px, 0, bytes);
+                CHECK(VirtualProtect(px, (size_t)pitch * 16, prots[p], &o));
+                BOOL ok = draw_part(dc, k);
+                CHECK(VirtualProtect(px, (size_t)pitch * 16, PAGE_READWRITE, &o));
+                CHECK(ok && !memcmp(px, want, bytes));
+                /* reaching the protected rows */
+                memset(px, 0, bytes);
+                CHECK(VirtualProtect(px, (size_t)pitch * 16, prots[p], &o));
+                ok = ExtTextOutW(dc, 4, form % 3 == 1 ? 38 : 6, 0, NULL, texts[1], 19, NULL);
+                CHECK(VirtualProtect(px, (size_t)pitch * 16, PAGE_READWRITE, &o));
+                lit = 0;
+                for (size_t i = 0; i < bytes; i++) lit += px[i] != 0;
+                CHECK(!ok && !lit);
+            }
+        }
+        SelectObject(dc, oldf); SelectObject(dc, oldb);
+        CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
+        free(want);
+    }
+    /* rows of two pages with the right one protected: text on the left one */
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 2 * PW, -PH, 1, 32, BI_RGB } };
+    HDC dc = CreateCompatibleDC(NULL);
+    DWORD *px = NULL, o;
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
+    HGDIOBJ oldb = SelectObject(dc, bmp);
+    HFONT f = new_font(-18, L"Arial"), oldf = SelectObject(dc, f);
+    SetTextColor(dc, RGB(255, 255, 255));
+    for (int y = 0; y < PH; y++) CHECK(VirtualProtect(px + (2 * y + 1) * PW, 4096, PAGE_READONLY, &o));
+    int lit = 0;
+    CHECK(TextOutW(dc, 4, 20, texts[1], 19));
+    for (int i = 0; i < 2 * PW * PH; i++) lit += (px[i] & 0xFFFFFF) != 0;
+    CHECK(lit > 0 && !TextOutW(dc, PW - 20, 20, texts[1], 19));
+    for (int i = 0; i < 2 * PW * PH; i++) lit -= (px[i] & 0xFFFFFF) != 0;
+    CHECK(!lit);
+    for (int y = 0; y < PH; y++) CHECK(VirtualProtect(px + (2 * y + 1) * PW, 4096, PAGE_READWRITE, &o));
+    SelectObject(dc, oldf); SelectObject(dc, oldb);
+    CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
+}
+/* A glyph reaching more than an em from the pen (bug: a bitmap that is not 32 bpp lost what lay beyond): the same picture */
+static void test_far_glyphs(void)
+{
+    static BYTE rgb[2][H][W][3];
+    for (int k = 0; k < 2; k++) {
+        Dib d = dib_new(k ? 24 : 32, TRUE);
+        HFONT f = CreateFontW(-18, 60, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");
+        HGDIOBJ old = SelectObject(d.dc, f);
+        int dx[2] = { 30, 0 }, far_px = 0;
+        SetBkMode(d.dc, TRANSPARENT);
+        CHECK(ExtTextOutW(d.dc, 12, 20, 0, NULL, L"IW", 2, dx) && GdiFlush());
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            memcpy(rgb[k][y][x], (BYTE *)d.px + (y * W + x) * (k ? 3 : 4), 3);
+            if (x > 12 + 30 + 18 + 1) far_px += (rgb[k][y][x][0] | rgb[k][y][x][1] | rgb[k][y][x][2]) != 0;
+        }
+        CHECK(far_px > 0);
+        SelectObject(d.dc, old); CHECK(DeleteObject(f));
+        dib_free(&d);
+    }
+    CHECK(!memcmp(rgb[0], rgb[1], sizeof rgb[0]));
+}
+
+/* What SetBoundsRect collects is the text's box at any depth, not just the pixels a 16/24 bpp bitmap converts; text
+ * without a pixel (bug: it counted as the whole bitmap) adds nothing like that */
+static void test_text_bounds(void)
+{
+    for (int line = 0; line < 3; line++) for (int t = 0; t < 3; t++) {
+        static const WCHAR *const what[] = { L"a.x", L" ", L"" };
+        RECT b[3];
+        UINT set[3];
+        for (int k = 0; k < 3; k++) {
+            Dib d = dib_new(32 - 8 * k, TRUE);
+            HFONT f = CreateFontW(-18, 0, 0, 0, FW_NORMAL, FALSE, line == 1, line == 2, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Arial");
+            HGDIOBJ old = SelectObject(d.dc, f);
+            SetBkMode(d.dc, TRANSPARENT);
+            SetBoundsRect(d.dc, NULL, DCB_ENABLE | DCB_RESET);
+            CHECK(ExtTextOutW(d.dc, 40, 20, 0, NULL, what[t], (UINT)lstrlenW(what[t]), NULL));
+            memset(&b[k], 0, sizeof b[k]);
+            set[k] = GetBoundsRect(d.dc, &b[k], 0) & DCB_SET;
+            CHECK(set[k] == set[0] && !memcmp(&b[k], &b[0], sizeof b[k]));
+            CHECK(b[k].right - b[k].left < 60 && b[k].bottom - b[k].top < 40);
+            CHECK(t || set[k] == DCB_SET);
+            SelectObject(d.dc, old); CHECK(DeleteObject(f));
+            dib_free(&d);
+        }
+    }
+}
+
+/* The program's string and spacing go away while the call rasterizes glyphs it had not cached, which gives the GDI lock
+ * back (bug: they were read again after it, and the fault ended the process). The call works on its copy. */
+typedef struct { WCHAR *s; HANDLE begun; DWORD delay; } Unmap;
+static DWORD WINAPI unmap_thread(void *p)
+{
+    Unmap *u = p;
+    WaitForSingleObject(u->begun, INFINITE);
+    Sleep(u->delay);
+    CHECK(VirtualFree(u->s, 8192, MEM_DECOMMIT));   /* still reserved: nothing else can move in and hide the fault */
+    return 0;
+}
+static void test_unmapped_text(void)
+{
+    static WCHAR s[600];
+    static int dx[600];
+    for (int i = 0; i < 600; i++) { int c = i % 188; s[i] = (WCHAR)(c < 94 ? 0x21 + c : 0xA1 + c - 94); dx[i] = i % 7; }
+    Dib d = dib_new(32, TRUE);
+    for (int k = 0; k < 4; k++) {   /* extents and drawing, of a string the stack holds and of a longer one */
+        int n = k & 1 ? 600 : 188;
+        HFONT f = new_font(-400 - 8 * k, L"Arial"), old = SelectObject(d.dc, f);   /* sizes nothing has cached */
+        Unmap u = { VirtualAlloc(NULL, 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE), CreateEventW(NULL, FALSE, FALSE, NULL), 12 };
+        int *udx = (int *)(u.s + 2048);
+        SIZE got = { 0 }, want = { 0 };
+        BOOL ok;
+        memcpy(u.s, s, sizeof s); memcpy(udx, dx, sizeof dx);
+        HANDLE th = CreateThread(NULL, 0, unmap_thread, &u, 0, NULL);
+        SetEvent(u.begun);
+        if (k < 2) ok = GetTextExtentPoint32W(d.dc, u.s, n, &got);
+        else ok = ExtTextOutW(d.dc, 0, 0, 0, NULL, u.s, (UINT)n, udx);
+        CHECK(WaitForSingleObject(th, 60000) == WAIT_OBJECT_0);
+        CloseHandle(th); CloseHandle(u.begun);
+        CHECK(VirtualFree(u.s, 0, MEM_RELEASE));
+        CHECK(GetTextExtentPoint32W(d.dc, s, n, &want) && want.cx > 0);
+        if (k < 2 && ok) CHECK(got.cx == want.cx && got.cy == want.cy);   /* !ok: gone before the call read it */
+        SelectObject(d.dc, old); CHECK(DeleteObject(f));
+    }
+    dib_free(&d);
+}
+
+/* While one thread keeps the GDI lock (a very long string), the others' calls sleep (bug: they spun until it was done) */
+static volatile LONG wait_stop, wait_ops[6];
+static ULONGLONG cycles(HANDLE th) { ULONG64 c = 0; CHECK(QueryThreadCycleTime(th, &c)); return c; }
+static DWORD WINAPI waiting_thread(void *p)
+{
+    int k = (int)(INT_PTR)p;
+    Dib d = dib_new(32, TRUE), e = dib_new(32, TRUE);
+    HFONT f = new_font(-18, L"Arial"), old = SelectObject(d.dc, f);
+    SIZE sz;
+    while (!wait_stop) {
+        switch (k) {
+        case 0: CHECK(GetTextExtentPoint32W(d.dc, texts[0], 19, &sz) && sz.cx > 0); break;
+        case 1: CHECK(ExtTextOutW(d.dc, 4, 4, 0, NULL, texts[0], 19, NULL)); break;
+        case 2: CHECK(BitBlt(d.dc, 0, 0, W, H, e.dc, 0, 0, SRCCOPY)); break;
+        case 3: { HDC dc = CreateCompatibleDC(NULL); CHECK(dc != NULL); CHECK(DeleteDC(dc)); break; }
+        case 4: CHECK(SelectObject(e.dc, e.old) == e.bmp && SelectObject(e.dc, e.bmp) == e.old); break;
+        case 5: { TEXTMETRICW tm; CHECK(GetTextMetricsW(d.dc, &tm) && tm.tmHeight > 0); break; }
+        }
+        InterlockedIncrement(&wait_ops[k]);
+        Sleep(1);
+    }
+    SelectObject(d.dc, old); CHECK(DeleteObject(f));
+    dib_free(&d); dib_free(&e);
+    return 0;
+}
+static void test_waiting_cpu(void)
+{
+    enum { LEN = 16 * 1024 * 1024 };
+    WCHAR *s = VirtualAlloc(NULL, LEN * sizeof *s, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    HDC dc = CreateCompatibleDC(NULL);
+    HFONT f = new_font(-18, L"Arial"), old = SelectObject(dc, f);
+    HANDLE th[6];
+    SIZE sz;
+    CHECK(s != NULL);
+    for (int i = 0; i < LEN; i++) s[i] = (WCHAR)('a' + i % 26);
+    /* as long a string as takes about 400 ms */
+    int n = 1024 * 1024;
+    ULONGLONG t0 = GetTickCount64();
+    CHECK(GetTextExtentPoint32W(dc, s, n, &sz));
+    ULONGLONG ms = GetTickCount64() - t0;
+    n = (int)min((ULONGLONG)LEN, (ULONGLONG)n * 400 / (ms ? ms : 1));
+    for (int i = 0; i < 6; i++) CHECK((th[i] = CreateThread(NULL, 0, waiting_thread, (void *)(INT_PTR)i, 0, NULL)) != NULL);
+    for (int i = 0; i < 6; i++) while (wait_ops[i] < 3) Sleep(1);
+    /* cycles, not GetThreadTimes' ticks: on a busy machine a thread that spins with a yield gets little of the CPU */
+    ULONGLONG cpu = 0, held = 0, tsc = 0;
+    for (int i = 0; i < 6; i++) cpu -= cycles(th[i]);
+    for (int k = 0; k < 8 && held < 300; k++) {   /* one call, or a few on a fast machine */
+        t0 = GetTickCount64(); tsc -= __builtin_ia32_rdtsc();
+        CHECK(GetTextExtentPoint32W(dc, s, n, &sz));
+        held += GetTickCount64() - t0; tsc += __builtin_ia32_rdtsc();
+    }
+    for (int i = 0; i < 6; i++) cpu += cycles(th[i]);
+    wait_stop = 1;
+    CHECK(WaitForMultipleObjects(6, th, TRUE, 60000) == WAIT_OBJECT_0);
+    for (int i = 0; i < 6; i++) CloseHandle(th[i]);
+    printf("GDI lock held %lu ms, six waiting threads used %.2f%% of a CPU\n", (unsigned long)held, 100.0 * (double)cpu / (double)tsc);
+    CHECK(held >= 100 && cpu < tsc / 20);
+    SelectObject(dc, old); CHECK(DeleteObject(f)); CHECK(DeleteDC(dc)); CHECK(VirtualFree(s, 0, MEM_RELEASE));
+}
+
+/* The other way round: a call that needs the lock for itself sleeps until the calls on the shared lock have ended (bug: it
+ * yielded in a loop). Its CPU time, and on a busy machine its context switches, stay small. */
+#define BIG 1000
+static volatile LONG long_stop, long_draws;
+static DWORD WINAPI long_draw_thread(void *p)   /* many large glyphs on one spot: a long time for one call */
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), BIG, -BIG, 1, 32, BI_RGB } };
+    static const int dx[256];
+    WCHAR s[256];
+    void *px;
+    (void)p;
+    for (int i = 0; i < 256; i++) s[i] = L'M';
+    HDC dc = CreateCompatibleDC(NULL);
+    HBITMAP bmp = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &px, NULL, 0);
+    HFONT f = new_font(-BIG, L"Arial");
+    HGDIOBJ oldb = SelectObject(dc, bmp), oldf = SelectObject(dc, f);
+    SetBkMode(dc, TRANSPARENT);
+    while (!long_stop) { CHECK(ExtTextOutW(dc, 0, 0, 0, NULL, s, 256, dx)); InterlockedIncrement(&long_draws); }
+    SelectObject(dc, oldf); SelectObject(dc, oldb);
+    CHECK(DeleteObject(f)); CHECK(DeleteObject(bmp)); CHECK(DeleteDC(dc));
+    return 0;
+}
+static long switches(void)   /* of this thread: voluntary and not */
+{
+    char b[4096];
+    DWORD n = 0;
+    HANDLE h = CreateFileW(L"Z:\\proc\\thread-self\\status", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE && ReadFile(h, b, sizeof b - 1, &n, NULL));
+    CloseHandle(h);
+    b[n] = 0;
+    const char *v = strstr(b, "\nvoluntary_ctxt_switches:"), *i = strstr(b, "\nnonvoluntary_ctxt_switches:");
+    CHECK(v && i);
+    return v && i ? atol(v + 26) + atol(i + 29) : 0;
+}
+static void test_waiting_for_readers(void)
+{
+    Dib d = dib_new(32, TRUE);
+    HANDLE th = CreateThread(NULL, 0, long_draw_thread, NULL, 0, NULL);
+    CHECK(th != NULL);
+    while (long_draws < 2) Sleep(1);
+    ULONGLONG tsc = 0, cpu = 0;
+    long sw = 0, ops = 0;
+    for (ULONGLONG t0 = GetTickCount64(); ops < 4 || GetTickCount64() - t0 < 300; ops++) {
+        Sleep(1);   /* into the middle of a call */
+        long s0 = switches();
+        ULONGLONG c0 = cycles(GetCurrentThread()), t = __builtin_ia32_rdtsc();
+        CHECK(SetPixel(d.dc, 1, 1, RGB(1, 2, 3)) == RGB(1, 2, 3));
+        tsc += __builtin_ia32_rdtsc() - t; cpu += cycles(GetCurrentThread()) - c0; sw += switches() - s0;
+    }
+    long_stop = 1;
+    CHECK(WaitForSingleObject(th, 60000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    printf("%ld calls waited for %ld long draws with %.2f%% of a CPU, %ld context switches\n", ops, (long)long_draws, 100.0 * (double)cpu / (double)tsc, sw);
+    CHECK(cpu < tsc / 20 && sw < 8 * ops);
+    dib_free(&d);
+}
+
 /* ------------------------------------------------------------------ text next to font deletion and resources */
 static HANDLE shared_font;      /* swapped and deleted under the drawing threads */
 static volatile LONG stop, drawn;
@@ -448,33 +767,144 @@ static DWORD WINAPI churn_thread(void *p)
     return 0;
 }
 
-int main(void)
+/* DCs and their bitmaps deleted, replaced and reselected by two threads under six that draw and measure on them */
+#define VICTIMS 6
+static HANDLE vic_dc[VICTIMS], vic_bmp[VICTIMS];
+static HFONT vic_font;
+static volatile LONG vic_stop, vic_text, vic_changes;
+static HBITMAP vic_dib(int bpp)
+{
+    BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 200, -40, 1, (WORD)bpp, BI_RGB } };
+    void *p;
+    return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, &p, NULL, 0);
+}
+static DWORD WINAPI victim_thread(void *p)
+{
+    unsigned r = (unsigned)(INT_PTR)p * 7919 + 1;
+    while (!vic_stop) {
+        r = r * 1103515245 + 12345;
+        int i = (int)((r >> 16) % VICTIMS);
+        if ((INT_PTR)p < 6) {   /* any of these may fail: the DC can be gone */
+            HDC dc = vic_dc[i];
+            SIZE sz;
+            TEXTMETRICW tm;
+            ExtTextOutW(dc, 3, 3, r >> 20 & ETO_OPAQUE, &(RECT){ 0, 0, 90, 30 }, texts[0], 19, NULL);
+            GetTextExtentPoint32W(dc, texts[1], 19, &sz);
+            GetTextMetricsW(dc, &tm);
+            InterlockedIncrement(&vic_text);
+            continue;
+        }
+        switch (r >> 24 & 3) {
+        case 0: {   /* the DC, then its bitmap */
+            HDC dc = CreateCompatibleDC(NULL);
+            HBITMAP b = vic_dib(32);
+            SelectObject(dc, vic_font); SelectObject(dc, b);
+            DeleteDC(InterlockedExchangePointer(&vic_dc[i], dc));
+            DeleteObject(InterlockedExchangePointer(&vic_bmp[i], b));
+            break; }
+        case 1: {   /* another bitmap, and the old one deleted */
+            HBITMAP b = vic_dib(r >> 8 & 1 ? 32 : 24);
+            HGDIOBJ was = SelectObject(vic_dc[i], b);
+            if (was) { DeleteObject(InterlockedExchangePointer(&vic_bmp[i], b)); DeleteObject(was); } else DeleteObject(b);
+            break; }
+        case 2: DeleteObject(vic_bmp[i]); break;   /* while it is selected */
+        case 3: {
+            HFONT f = new_font(-10 - (int)((r >> 10) % 20), L"Arial");
+            SelectObject(vic_dc[i], f); DeleteObject(f); SelectObject(vic_dc[i], vic_font);
+            break; }
+        }
+        InterlockedIncrement(&vic_changes);
+    }
+    return 0;
+}
+static DWORD WINAPI victim_timer(void *p) { (void)p; Sleep(500); vic_stop = 1; return 0; }
+static void test_dc_deletion(void)
+{
+    Dib d = dib_new(32, TRUE);
+    static DWORD want[W * H];
+    vic_font = new_font(-16, L"Arial");
+    HGDIOBJ old = SelectObject(d.dc, vic_font);
+    draw_case(d.dc, &cases[2], FALSE); memcpy(want, d.px, sizeof want);
+    for (int i = 0; i < VICTIMS; i++) {
+        vic_dc[i] = CreateCompatibleDC(NULL); vic_bmp[i] = vic_dib(32);
+        CHECK(SelectObject(vic_dc[i], vic_font) && SelectObject(vic_dc[i], vic_bmp[i]));
+    }
+    HANDLE timer = CreateThread(NULL, 0, victim_timer, NULL, 0, NULL);
+    run_threads(victim_thread);
+    CHECK(WaitForSingleObject(timer, 60000) == WAIT_OBJECT_0); CloseHandle(timer);
+    CHECK(vic_text > 100 && vic_changes > 100);
+    for (int i = 0; i < VICTIMS; i++) { DeleteDC(vic_dc[i]); DeleteObject(vic_bmp[i]); }
+    draw_case(d.dc, &cases[2], FALSE);   /* GDI and the font are as before */
+    CHECK(!memcmp(want, d.px, sizeof want));
+    SelectObject(d.dc, old); CHECK(DeleteObject(vic_font));
+    dib_free(&d);
+}
+
+/* In a process of its own, as the list is made once: a face whose full name is "Arial" does not hide the family Arial
+ * (bug: GDI+ lost it when no installed family had that name) */
+static int arial_by_full_name_child(void)
+{
+    WCHAR family[32], path[MAX_PATH];
+    DWORD size = 0;
+    BYTE *data = renamed_arial(&size, family), *mine = data ? arial_by_full_name(data, &size) : NULL;
+    ULONG_PTR tok = 0;
+    GdiplusStartupInput in = { 1, NULL, FALSE, FALSE };
+    if (!mine) return 2;
+    temp_font(path, L"foofam", mine, size);
+    CHECK(AddFontResourceExW(path, FR_PRIVATE, 0) == 1);
+    CHECK(enum_count(L"Foo Family") > 0 && enum_count(L"Arial") > 0);
+    CHECK(GdiplusStartup(&tok, &in, NULL) == Ok);
+    test_installed();
+    int foo = 0;
+    for (int i = 0; i < n_oracle; i++) foo += !lstrcmpW(oracle[i], L"Foo Family");
+    CHECK(foo == 1);
+    GdiplusShutdown(tok);
+    CHECK(RemoveFontResourceExW(path, FR_PRIVATE, 0) && DeleteFileW(path));
+    return fails != 0;
+}
+static void test_arial_by_full_name(void)
+{
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    STARTUPINFOW si = { sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 99;
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" arial-by-full-name", exe);
+    CHECK(CreateProcessW(exe, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    CHECK(WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 0);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+}
+
+int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "arial-by-full-name")) return arial_by_full_name_child();
     GdiplusStartupInput in = { 1, NULL, FALSE, FALSE };
     ULONG_PTR tok = 0;
     CHECK(GdiplusStartup(&tok, &in, NULL) == Ok);
     test_installed();   /* first: the list is made by the process's first enumeration */
 
-    WCHAR dir[MAX_PATH];
-    DWORD size = 0, got = 0;
+    DWORD size = 0;
     BYTE *data = renamed_arial(&size, uniq);
     if (data) {
-        GetTempPathW(MAX_PATH, dir);
-        swprintf(font_path, MAX_PATH, L"%lszqgpf_%lu.ttf", dir, (unsigned long)GetCurrentProcessId());
-        HANDLE h = CreateFileW(font_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-        CHECK(h != INVALID_HANDLE_VALUE && WriteFile(h, data, size, &got, NULL) && got == size);
-        CloseHandle(h);
+        temp_font(font_path, L"zqgpf", data, size);
         free(data);
         private_life();
         resource_life();
+        test_arial_by_full_name();
     } else { uniq[0] = 0; printf("SKIP private fonts: Arial's file cannot be renamed\n"); }
     run_threads(gdiplus_thread);
 
     test_extents();
     test_pixels();
     test_protected();
+    test_partly_protected();
+    test_far_glyphs();
+    test_text_bounds();
     test_bad_pointers();
+    test_unmapped_text();
+    test_waiting_cpu();
+    test_waiting_for_readers();
     shared_font = new_font(-18, L"Arial");
     HANDLE churn = CreateThread(NULL, 0, churn_thread, NULL, 0, NULL);
     run_threads(text_thread);
@@ -482,6 +912,7 @@ int main(void)
     CHECK(WaitForSingleObject(churn, 60000) == WAIT_OBJECT_0);
     CloseHandle(churn);
     CHECK(DeleteObject(shared_font) && drawn == THREADS * 250);
+    test_dc_deletion();
 
     if (font_path[0]) DeleteFileW(font_path);
     GdiplusShutdown(tok);
