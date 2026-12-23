@@ -656,6 +656,16 @@ static ISampleGrabberCBVtbl g_gcb_vtbl = { gcb_qi, (void *)one_ref, (void *)one_
 static ISampleGrabberCB g_gcb = { &g_gcb_vtbl };
 static void make_wave(BYTE *b, DWORD total);
 static HRESULT graph_run_op(void *mc) { HRESULT hr = IMediaControl_Run((IMediaControl *)mc); return hr; }
+/* the message comes from the first sample after the filters have started: a seek then pauses the graph and runs it again */
+static HRESULT graph_running_op(void *mc)
+{
+    OAFilterState st;
+    InterlockedExchange(&g_send, 0);
+    IMediaControl_Run((IMediaControl *)mc);
+    HRESULT hr = IMediaControl_GetState((IMediaControl *)mc, 3000, &st);
+    InterlockedExchange(&g_send, 1);
+    return hr;
+}
 static HRESULT graph_stop(void *mc) { return IMediaControl_Stop((IMediaControl *)mc); }
 static LONGLONG g_seek_to = 100000;
 static HRESULT graph_seek(void *mc)
@@ -670,6 +680,9 @@ static HRESULT graph_seek(void *mc)
 static IMediaControl *g_stream_mc;
 static void stop_again(void) { IMediaControl_Stop(g_stream_mc); }
 static void run_again(void) { IMediaControl_Run(g_stream_mc); }
+static DWORD WINAPI pause_op(void *mc) { return (DWORD)IMediaControl_Pause((IMediaControl *)mc); }
+static HANDLE g_pauser;
+static void pause_elsewhere(void) { g_pauser = CreateThread(NULL, 0, pause_op, g_stream_mc, 0, NULL); WaitForSingleObject(g_pauser, 100); }
 /* a graph that plays a wave file through a sample grabber, whose callback calls send_once(); its control: g_stream_mc */
 static IGraphBuilder *open_stream_graph(WCHAR *path, IBaseFilter *grab)
 {
@@ -717,6 +730,13 @@ static void part_stream_thread_window(void)
     CHECK((hr = IMediaControl_GetState(g_stream_mc, 1000, &st)) == S_OK && st == State_Stopped, "Stop during a seek: GetState %#lx, state %ld", hr, st);
     ANSWERED(graph_run_op, g_stream_mc, graph_stop, g_stream_mc);   /* and the next Run delivers samples again */
     IMediaControl_Stop(g_stream_mc);
+    g_on_message = pause_elsewhere;   /* a third thread's Pause during the seek comes after it (bug: it was lost) */
+    g_seek_to = 300000;
+    ANSWERED(graph_running_op, g_stream_mc, graph_seek, g_stream_mc);
+    CHECK(WaitForSingleObject(g_pauser, 3000) == WAIT_OBJECT_0, "Pause on another thread hangs");
+    CloseHandle(g_pauser);
+    CHECK((hr = IMediaControl_GetState(g_stream_mc, 1000, &st)) == S_OK && st == State_Paused, "Pause during a seek: GetState %#lx, state %ld", hr, st);
+    IMediaControl_Stop(g_stream_mc);
     IMediaControl_Release(g_stream_mc);
     IGraphBuilder_Release(g);
     IBaseFilter_Release(grab);
@@ -752,6 +772,48 @@ static void part_stop_full_renderer(void)
     IBaseFilter_Release(grab);
     DeleteFileW(path);
 }
+/* the handler of a message in SetPositions and SetRate releases the graph: it goes when the call is over */
+static IGraphBuilder *g_last_graph;
+static IMediaSeeking *g_last_seek;
+static IBaseFilter *g_last_grab;
+static BOOL in_graph(IBaseFilter *f)
+{
+    FILTER_INFO i = { .pGraph = NULL };
+    IBaseFilter_QueryFilterInfo(f, &i);
+    if (i.pGraph) IFilterGraph_Release(i.pGraph);
+    return i.pGraph != NULL;
+}
+static void release_graph(void)
+{
+    IMediaSeeking_Release(g_last_seek);
+    IMediaControl_Release(g_stream_mc);
+    IGraphBuilder_Release(g_last_graph);
+    CHECK(in_graph(g_last_grab), "the graph is gone while a call to it goes on");
+}
+static HRESULT last_seek(void *to) { return IMediaSeeking_SetPositions(g_last_seek, (LONGLONG *)to, AM_SEEKING_AbsolutePositioning, NULL, AM_SEEKING_NoPositioning); }
+static HRESULT last_rate(void *rate) { return IMediaSeeking_SetRate(g_last_seek, *(double *)rate); }
+static void part_seek_last_release(void)
+{
+    for (int rate = 0; rate < 2; rate++) {
+        WCHAR path[MAX_PATH];
+        LONGLONG to = 100000;
+        double twice = 2.0;
+        HRESULT hr = E_FAIL;
+        g_last_grab = make_filter(&CLSID_SampleGrabber);
+        g_last_graph = open_stream_graph(path, g_last_grab);
+        IGraphBuilder_QueryInterface(g_last_graph, &IID_IMediaSeeking, (void **)&g_last_seek);
+        g_on_message = release_graph;
+        if (answered(graph_running_op, g_stream_mc, rate ? last_rate : last_seek, rate ? (void *)&twice : (void *)&to, rate ? "SetRate" : "SetPositions", &hr)) {
+            CHECK(hr == S_OK, "%s: %#lx", rate ? "SetRate" : "SetPositions", hr);
+            for (int i = 0; i < 100 && in_graph(g_last_grab); i++) Sleep(10);
+            CHECK(!in_graph(g_last_grab), "the graph lives after its last Release");
+        }
+        IBaseFilter_Release(g_last_grab);
+        DeleteFileW(path);
+    }
+}
+
+
 /* the sink of the program's graph, told by the allocator notify of a VMR-9 */
 static IMediaEventSink g_sink;
 static HRESULT WINAPI fg_qi(IFilterGraph *g, REFIID iid, void **out)
@@ -943,6 +1005,34 @@ static void part_run_stop_pausing(void)
     }
 }
 
+/* and Run while another thread pauses the filters comes after that Pause (bug: it was lost) */
+static void part_pause_run_pausing(void)
+{
+    for (int filter = 0; filter < 2; filter++) {
+        RunTest t;
+        IMediaFilter *mf = NULL;
+        OAFilterState st = -1;
+        HRESULT hr;
+        HANDLE e[2] = { CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, TRUE, FALSE, NULL) };
+        run_test_open(&t);
+        IGraphBuilder_QueryInterface(t.g, &IID_IMediaFilter, (void **)&mf);
+        CHECK((hr = IMediaControl_Run(t.mc)) == S_OK, "Run %#lx", hr);
+        t.f[0].in_pause = t.f[1].in_pause = e[0];
+        t.f[0].pause_until = t.f[1].pause_until = e[1];
+        t.f[0].pause_ms = t.f[1].pause_ms = 50;
+        HANDLE h = CreateThread(NULL, 0, pause_op, t.mc, 0, NULL);
+        CHECK(WaitForSingleObject(e[0], 3000) == WAIT_OBJECT_0, "Pause did not pause a filter");
+        CHECK((hr = filter ? IMediaFilter_Run(mf, 5) : IMediaControl_Run(t.mc)) == S_OK, "Run during Pause %#lx", hr);
+        CHECK(WaitForSingleObject(h, 3000) == WAIT_OBJECT_0, "Pause hangs");
+        both_in(&t, State_Running, filter ? "IMediaFilter::Run during Pause" : "Run during Pause");
+        CHECK(IMediaControl_GetState(t.mc, 0, &st) == S_OK && st == State_Running, "graph state %ld", st);
+        t.f[0].in_pause = t.f[1].in_pause = NULL;
+        IMediaFilter_Release(mf);
+        run_test_close(&t);
+        for (int i = 0; i < 2; i++) CloseHandle(e[i]);
+        CloseHandle(h);
+    }
+}
 static void part_run_pause(void)
 {
     RunTest t;
@@ -2905,8 +2995,8 @@ static void part_audio_late_marker(void)
 static const struct { const char *name; void (*fn)(void); } g_parts[] = {
 #define P(x) { #x, part_##x }
     P(filter), P(vmr_config), P(vmr_size), P(vmr_position), P(evr), P(video_samples), P(audio_samples), P(grabber), P(async_reader),
-    P(graph_names), P(run_stop), P(run_stop_pausing), P(run_pause), P(run_stop_inside), P(run_stop_window),
-    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(notify_window),
+    P(graph_names), P(run_stop), P(run_stop_pausing), P(pause_run_pausing), P(run_pause), P(run_stop_inside), P(run_stop_window),
+    P(render_window), P(paused_state_window), P(eos_clock_raises), P(render_file), P(event_window), P(stream_thread_window), P(stop_full_renderer), P(seek_last_release), P(notify_window),
     P(run_state_window), P(run_state_reenter), P(run_release_now), P(run_release_loop), P(filter_run_order),
     P(queue_alloc), P(queue_serial), P(queue_shared), P(queue_mmcss), P(queue_timer), P(queue_periodic), P(queue_leaks), P(queue_window),
     P(stream_raises), P(file_stream), P(reader), P(source_raises), P(grabber_sink_raises), P(sink_events), P(sink_events_reenter), P(file_sink_raises),
