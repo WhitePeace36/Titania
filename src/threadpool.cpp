@@ -1056,14 +1056,15 @@ waiter *waiter_remove_locked(wait_state *w)
     static Handle_fn se = k32<Handle_fn>("SetEvent");
     waiter *t = w->wt;
     if (!t) return nullptr;
-    bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter != t;
+    bool takes = w->handle && w->kind != GB_NONE && t->waiting && w->id <= t->snap && tp_in_waiter != t &&
+                 !__atomic_load_n(&t->thread->finished, __ATOMIC_ACQUIRE);   /* (ExitProcess ends it inside its wait; bug: the cancel in a DLL's detach hung) */
     for (int i = 0; i < t->n; i++) if (t->ents[i] == w) { memmove(&t->ents[i], &t->ents[i + 1], (t->n - i - 1) * sizeof *t->ents); t->n--; break; }
     if (w->handle) t->stale.push_back(w->handle);
     w->handle = nullptr; w->wt = nullptr;
     /* asleep, all its objects queued: the wake event ends the wait at once, on this thread (then it is reset again) */
     bool asleep = takes && __atomic_load_n(&t->thread->wake_sleeping, __ATOMIC_SEQ_CST);
     se(t->wake);
-    if (asleep) if (tt::Ref o = tt::handle(t->wake, TT_OBJ_EVENT)) if (!__atomic_load_n(&tt_evs(o.get())->signaled, __ATOMIC_ACQUIRE)) takes = false;
+    if (asleep) if (tt::Ref o = tt::handle(t->wake, TT_OBJ_EVENT)) if (!__atomic_load_n(&tt_evs(o.get())->signaled, __ATOMIC_ACQUIRE)) t->waiting = takes = false;   /* (for the next cancel, too; bug: it hung while the thread was suspended) */
     return takes ? t : nullptr;
 }
 /* Until t has left the wait it was in and given back what that took (bug: a wait on its way to sleep took the signal of an
@@ -1132,7 +1133,7 @@ DWORD WINAPI waiter_main(void *arg)
 {
     waiter *t = (waiter *)arg;
     tp_in_waiter = t;
-    t->thread = tt_current();
+    tt_thread_ref(t->thread = tt_current());
     static WaitMulti_fn wmo = k32<WaitMulti_fn>("WaitForMultipleObjects");
     static WaitMultiEx_fn wmo_ex = k32<WaitMultiEx_fn>("WaitForMultipleObjectsEx");
     static Handle_fn ch = k32<Handle_fn>("CloseHandle");
@@ -1169,7 +1170,7 @@ DWORD WINAPI waiter_main(void *arg)
             for (auto it = waiters->begin(); it != waiters->end(); ++it) if (*it == t) { waiters->erase(it); break; }
             pthread_mutex_unlock(&wq_lock);
             for (HANDLE h : t->stale) ch(h);
-            ch(t->wake); delete t;
+            ch(t->wake); tt_thread_unref(t->thread); delete t;
             return 0;
         }
         int64_t now = mono_ns();
