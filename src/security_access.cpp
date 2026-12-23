@@ -174,8 +174,8 @@ static void access_check(const sd_view &sd, const token *tk, DWORD desired, cons
     const ACL_ *acl = (const ACL_ *)sd.part[3];
     if (!acl) granted |= max ? map->GenericAll | want : want;   /* no DACL: no restriction */
     else {
-        /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass
-         * the owner must be one of the restricting SIDs */
+        /* implicit owner rights, unless an OWNER RIGHTS ACE (S-1-3-4) applies; for the restricted pass (a write-restricted
+         * token: for both, recorded for keys and files) the owner must be one of the restricting SIDs */
         sid_buf ownr = make_sid(3, { 4 });
         bool has_ownr = false;
         const BYTE *p = (const BYTE *)(acl + 1);
@@ -548,7 +548,9 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
 {
     (void)rev;
     sid_buf sb;
-    if (!acl || !sid_valid(sid) || !sid_copy(sb, sid) || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    NTSTATUS st = 0;
+    if (!acl || !sid || !cnd || !(type == 9 || type == 0xA || type == 0xD || type == 0xE) || (flags & ~0xDFu)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sid_copy(sb, sid, &st)) { tt_set_last_error(st ? 1337 /* ERROR_INVALID_SID: unreadable (sweep164) */ : ERROR_INVALID_PARAMETER); return FALSE; }
     char *u = tt_w2u(cnd, -1);
     if (!u) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     std::vector<BYTE> bin;

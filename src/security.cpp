@@ -269,13 +269,13 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
     v.rev = (BYTE)h; v.sbz1 = (BYTE)(h >> 8); v.ctrl = (WORD)(h >> 16);
     const bool rel = v.ctrl & 0x8000;   /* SE_SELF_RELATIVE */
     if (!readable(sd, rel ? 20 : sizeof(SD_))) return false;
-    if (v.rev != 1) return refuse(1305 /* ERROR_UNKNOWN_REVISION */);
+    if (v.rev != 1 && !(any & SD_UNCHECKED)) return refuse(1305 /* ERROR_UNKNOWN_REVISION */);
     const BYTE *src[4];
     if (rel) {
         DWORD off[4];
         tt_read_once(off, (const BYTE *)sd + 4);
         for (int i = 0; i < 4; i++) {
-            if (off[i] && !(any & SD_ANY_PART)) {
+            if (off[i] && !(any & (SD_ANY_PART | SD_ANY_OFFSET | SD_UNCHECKED))) {
                 if (off[i] & 3) return refuse(998);   /* Windows' probe wants aligned addresses */
                 if (off[i] < 20) return refuse(1338 /* ERROR_INVALID_SECURITY_DESCR */);
             }
@@ -295,9 +295,9 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
         if (!readable(src[i], 8)) return false;
         tt_read_once(head[i], src[i]);
         if (i < 2) {
-            if (!(any & SD_ANY_SID) && (head[i][0] != 1 || head[i][1] > 15)) { sid_bad = true; continue; }
+            if (!(any & SD_ANY_SID) && ((head[i][0] != 1 && !(any & SD_UNCHECKED)) || head[i][1] > 15)) { sid_bad = true; continue; }
             len[i] = 8 + 4 * (size_t)head[i][1];
-        } else if ((len[i] = tt_rd16_le(head[i] + 2)) < 8) { acl_bad = true; continue; }
+        } else if ((len[i] = tt_rd16_le(head[i] + 2)) < (any & SD_UNCHECKED ? 4 : 8)) { acl_bad = true; continue; }
         if (!readable(src[i], len[i])) return false;
         total += (len[i] + 3) & ~(size_t)3;
     }
@@ -309,8 +309,8 @@ bool sd_copy(sd_snap &v, const SD_ *sd, NTSTATUS *st, bool *bad_acl, unsigned an
     for (int i = 0; i < 4; i++) {
         if (!len[i]) continue;
         memcpy(at, src[i], len[i]);
-        memcpy(at, head[i], 8);
-        if (i >= 2 && !acl_ok((const ACL_ *)at)) return refuse(1336);
+        memcpy(at, head[i], len[i] < 8 ? len[i] : 8);
+        if (i >= 2 && !(any & SD_UNCHECKED) && !acl_ok((const ACL_ *)at)) return refuse(1336);
         v.part[i] = at;
         at += (len[i] + 3) & ~(size_t)3;
     }

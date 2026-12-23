@@ -315,8 +315,9 @@ static inline bool acl_readable_ok(const ACL_ *a, ACL_ *hdr = nullptr)   /* hdr:
 bool sid_copy(sid_buf &out, const void *sid, NTSTATUS *st = nullptr);
 bool acl_copy(std::vector<BYTE> &out, const ACL_ *acl, NTSTATUS *st = nullptr);
 /* SD_ANY_SID: the owner and group with any revision and up to 255 sub-authorities. SD_ANY_PART: ACLs without their
- * SE_*_PRESENT bit and parts at odd offsets too (what the Rtl functions look at) */
-enum { SD_ANY_SID = 1, SD_ANY_PART = 2 };
+ * SE_*_PRESENT bit and parts at odd offsets too (what the Rtl functions look at). SD_ANY_OFFSET: only the latter.
+ * SD_UNCHECKED: parts at odd offsets, any revisions, any ACL of 4 bytes and more (RtlMakeSelfRelativeSD judges nothing) */
+enum { SD_ANY_SID = 1, SD_ANY_PART = 2, SD_ANY_OFFSET = 4, SD_UNCHECKED = 8 };
 bool sd_copy(sd_snap &out, const SD_ *sd, NTSTATUS *st = nullptr, bool *bad_acl = nullptr, unsigned any = 0);
 stored_t stored_sd(int fd, const char *upath);
 token *thread_token(tt_thread *t)   /* + a reference, or NULL */;

@@ -262,7 +262,7 @@ static void put_relative(SD_ *dst, const sd_snap &v)
     memcpy(dst, &r, sizeof r);
 }
 
-static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len)
+static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len, unsigned any)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!len) return ST_INVALID_PARAMETER;
@@ -270,7 +270,10 @@ static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len)
     if (!tt_probe_read_val(len, &cap, &st)) return st;
     if (!tt_probe_write_range(len, sizeof(*len), &st)) return st;
     sd_snap v;
-    if (!snap_sd(abs, v)) return ST_INVALID_SECURITY_DESCR;
+    if (!sd_copy(v, abs, &st, nullptr, any)) {
+        if (any == SD_UNCHECKED && abs && v.bad) (void)*(const volatile BYTE *)v.bad;   /* raises C0000005 as Windows does (sweep164) */
+        return ST_INVALID_SECURITY_DESCR;
+    }
     ULONG need = (ULONG)sizeof(SD_REL_) + parts_size(v);
     if (!rel || cap < need) {
         if (!tt_probe_write_val(len, need, &st)) return st;
@@ -819,8 +822,9 @@ static WINAPI NTSTATUS tt_RtlCreateSecurityDescriptor(SD_ *sd, DWORD rev)
 
 static WINAPI BOOLEAN tt_RtlValidSecurityDescriptor(const SD_ *sd)
 {
+    NTSTATUS st = ST_SUCCESS;
     sd_snap v;
-    return snap_sd(sd, v) ? TRUE : FALSE;
+    return sd_copy(v, sd, &st, nullptr, SD_ANY_OFFSET) ? TRUE : FALSE;
 }
 
 static WINAPI BOOLEAN tt_RtlValidRelativeSecurityDescriptor(const SD_ *sd, ULONG len, DWORD info)
@@ -1040,12 +1044,12 @@ static WINAPI NTSTATUS tt_RtlAbsoluteToSelfRelativeSD(const SD_ *abs, SD_ *rel, 
     NTSTATUS st = sd_check_readable(abs);
     if (st) return st;
     if (abs->Control & SE_SELF_RELATIVE_) return ST_BAD_DESCRIPTOR_FORMAT;
-    return make_self_relative_impl(abs, rel, len);
+    return make_self_relative_impl(abs, rel, len, SD_ANY_PART);
 }
 
 static WINAPI NTSTATUS tt_RtlMakeSelfRelativeSD(const SD_ *abs, SD_ *rel, DWORD *len)
 {
-    return make_self_relative_impl(abs, rel, len);
+    return make_self_relative_impl(abs, rel, len, SD_UNCHECKED);
 }
 
 static WINAPI NTSTATUS tt_RtlSelfRelativeToAbsoluteSD(const SD_ *rel, SD_ *abs, DWORD *abs_len,
