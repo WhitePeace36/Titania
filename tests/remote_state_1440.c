@@ -9,6 +9,8 @@
  *   look:  with TITANIA_TEST_LOOK_DELAY set: the child gets on and ends while we look at it
  *   slow:  with TITANIA_TEST_HB_BUSY set: the child's broker serves its first request late
  *   dlls:  with TITANIA_TEST_SLOW_DLL=<a DLL>: what another process reads of a DLL while and after the child loads it
+ *   late:  with TITANIA_TEST_HB_WORK_DELAY=200, its STOPME/CONTME lines obeyed (tests/run_tests.sh): a call that failed because
+ *          the child was stopped from Linux for 350 ms is not done afterwards
  *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
@@ -542,6 +544,7 @@ static void linux_stop(DWORD pid, BOOL on)
     printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
     for (int i = 0; i < 30000 && (linux_state(pid) == 'T') != on; i++) Sleep(1);
 }
+static DWORD WINAPI stop_350(void *pid) { Sleep(60); linux_stop((DWORD)(ULONG_PTR)pid, TRUE); Sleep(320); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
 /* bug: the child's memory generation began at 0, which also stood for "not known": a read that failed before it was known (the
  * child was stopped as it began) counted as failed ever after */
 static DWORD WINAPI go_on(void *pid) { Sleep(100); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
@@ -557,6 +560,53 @@ static void test_gen(void)
     sh->count = 1;
     CHECK(wait_for(&sh->wait_tid) && sh->pad);
     n = 0; CHECK(ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)sh->page, b, sizeof b, &n) && n == sizeof b);
+    finish(&pi);
+}
+/* call (its result in ok) while the child is stopped for 350 ms between the work and the answer, until it fails once; a call
+ * that worked is undone with back */
+#define STOPPED(ok, call, back) do { ok = TRUE; for (int k_ = 0; k_ < 6 && ok; k_++) { \
+    HANDLE t_ = CreateThread(NULL, 0, stop_350, (void *)(ULONG_PTR)pi.dwProcessId, 0, NULL); \
+    ok = (call); WaitForSingleObject(t_, INFINITE); CloseHandle(t_); if (ok) { back; } } CHECK(!ok); } while (0)
+/* bug: a call that had been told it failed was done all the same, when the stop came while the child worked on it */
+static void test_late(void)
+{
+    PROCESS_INFORMATION pi; BOOL ok; DWORD n0 = 0, n1 = 0; MEMORY_BASIC_INFORMATION m; HANDLE d = NULL, d2 = NULL;
+    if (!start(self, "idle", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    HANDLE w = OpenThread(THREAD_ALL_ACCESS, FALSE, (DWORD)sh->wait_tid), p = pi.hProcess, me = GetCurrentProcess();
+    CHECK(w != NULL);
+    /* bug: with the child stopped these two said 1 and were not done */
+    linux_stop(pi.dwProcessId, TRUE);
+    SetLastError(0); CHECK(SuspendThread(w) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); CHECK(ResumeThread(w) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); CHECK(SuspendThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    SetLastError(0); CHECK(ResumeThread(pi.hThread) == (DWORD)-1 && GetLastError() == ERROR_ACCESS_DENIED);
+    linux_stop(pi.dwProcessId, FALSE);
+    CHECK(pResumeProcess(p) == 0);
+    CHECK(ResumeThread(w) == 0 && ResumeThread(pi.hThread) == 0);
+
+    STOPPED(ok, SuspendThread(w) != (DWORD)-1, ResumeThread(w));
+    CHECK(ResumeThread(w) == 0);
+    CHECK(SuspendThread(w) == 0);
+    STOPPED(ok, ResumeThread(w) != (DWORD)-1, SuspendThread(w));
+    CHECK(ResumeThread(w) == 1);
+    STOPPED(ok, pSuspendProcess(p) == 0, pResumeProcess(p));
+    CHECK(ResumeThread(w) == 0 && counting(60000));
+    CHECK(GetProcessHandleCount(p, &n0));
+    STOPPED(ok, DuplicateHandle(me, me, p, &d, 0, FALSE, DUPLICATE_SAME_ACCESS), DuplicateHandle(p, d, NULL, NULL, 0, FALSE, DUPLICATE_CLOSE_SOURCE));
+    CHECK(GetProcessHandleCount(p, &n1) && n1 == n0);
+    HANDLE ev = CreateEventA(NULL, FALSE, FALSE, NULL);
+    CHECK(DuplicateHandle(me, ev, p, &d, EVENT_MODIFY_STATE, TRUE, 0));
+    STOPPED(ok, DuplicateHandle(p, d, me, &d2, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE), CloseHandle(d2); DuplicateHandle(me, ev, p, &d, EVENT_MODIFY_STATE, TRUE, 0));
+    d2 = NULL; CHECK(DuplicateHandle(p, d, me, &d2, 0, FALSE, DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) && d2);
+    DWORD hf = 0;   /* as it was: its rights, its inherit flag, its object */
+    CHECK(SetEvent(d2) && WaitForSingleObject(ev, 0) == WAIT_OBJECT_0 && WaitForSingleObject(d2, 0) == WAIT_FAILED && GetHandleInformation(d2, &hf));
+    CloseHandle(d2); CloseHandle(ev);
+    void *a = VirtualAllocEx(p, NULL, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    CHECK(a && VirtualFreeEx(p, a, 0, MEM_RELEASE));
+    STOPPED(ok, VirtualAllocEx(p, a, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) != NULL, VirtualFreeEx(p, a, 0, MEM_RELEASE));
+    CHECK(VirtualQueryEx(p, a, &m, sizeof m) == sizeof m && m.State == MEM_FREE);
+    CloseHandle(w);
     finish(&pi);
 }
 
@@ -594,6 +644,7 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "monitor")) test_monitor();
     else if (!strcmp(mode, "dlls")) test_dlls();
     else if (!strcmp(mode, "gen")) test_gen();
+    else if (!strcmp(mode, "late")) test_late();
     else {
         test_creation_class(prog);
         test_created_suspended(prog, !cross);

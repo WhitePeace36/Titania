@@ -142,7 +142,6 @@ static void monitor_start(void);
 static void monitor_add(tt_object *o);
 static void monitor_add_thread(tt_object *t);
 void tt_spawn_note_times(const tt_object *o, uint64_t create_ft, uint64_t kernel_100ns, uint64_t user_100ns);
-static void pending_rt_ops_clear(pid_t pid);
 static void process_finish(tt_object *o, bool from_monitor);
 bool tt_rthread_ended(tt_object *t, DWORD *code);
 DWORD tt_rthread_tid(tt_object *t);
@@ -1495,7 +1494,6 @@ static void process_finish(tt_object *o, bool from_monitor)
         rthread_signal(mt, __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) == TT_MAIN_ENDED ? sh->main_exit_code : code);
         tt_object_release(mt);
     }
-    pending_rt_ops_clear(o->u.process.pid);
     if (from_monitor) tt_object_release(o);   /* the monitor's reference */
 }
 static void *monitor_main(void *)
@@ -1622,7 +1620,6 @@ void tt_process_object_destroy(tt_object *o)
         for (tt_object *&p : process_objects) if (p == o) { p = process_objects.back(); process_objects.pop_back(); break; }
     }
     tt_spawn_forget_times(o);
-    pending_rt_ops_clear(o->u.process.pid);
     proc_shared_fd_drop(o);
     free(o->u.process.image);
     if (o->u.process.main_thread) tt_object_release(o->u.process.main_thread);
@@ -3135,35 +3132,9 @@ bool tt_rthread_boost(tt_object *t, DWORD arg, DWORD *out)
     if (err) tt_set_last_error(err);
     return !err;
 }
-struct pending_rt_op { pid_t pid; DWORD tid; bool resume; bool byid; };
-static pthread_mutex_t g_pending_rt_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::vector<pending_rt_op> g_pending_rt_ops;
-static std::atomic<uint32_t> g_pending_rt_cnt{ 0 };
-
-static void pending_rt_ops_clear(pid_t pid)
-{
-    if (pid <= 0 || !g_pending_rt_cnt.load(std::memory_order_acquire)) return;
-    tt::ScopedLock l(g_pending_rt_lock);
-    for (size_t i = 0; i < g_pending_rt_ops.size(); ) {
-        if (g_pending_rt_ops[i].pid == pid) {
-            g_pending_rt_ops.erase(g_pending_rt_ops.begin() + (ptrdiff_t)i);
-            g_pending_rt_cnt.fetch_sub(1, std::memory_order_release);
-        } else i++;
-    }
-}
-
 DWORD tt_rthread_suspend(tt_object *t, bool resume)
 {
     if (t->u.thread.byid) {
-        pid_t rpid = t->u.thread.proc ? t->u.thread.proc->u.process.pid : 0;
-        if (rpid > 0 && tt_proc_stopped(rpid)) {
-            tt::ScopedLock l(g_pending_rt_lock);
-            if (tt_proc_stopped(rpid)) {
-                g_pending_rt_ops.push_back({ rpid, tt_rthread_tid(t), resume, true });
-                g_pending_rt_cnt.fetch_add(1, std::memory_order_release);
-                return 1;
-            }
-        }
         DWORD out = 0, err = byid_call(t, resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, 0, 0, &out);
         if (err) { if (resume && rthread_gone(t)) return 0; tt_set_last_error(err); return (DWORD)-1; }
         return out;
@@ -3183,14 +3154,6 @@ DWORD tt_rthread_suspend(tt_object *t, bool resume)
         /* not started yet and not suspended: nobody else can have suspended it (the handle is ours alone, the child
          * cannot suspend it before it runs), so 0 at once (review 106 R3: it waited for the child's start) */
         if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) <= TT_MAIN_READY) return 0;
-    }
-    if (tt_proc_stopped(p->u.process.pid)) {
-        tt::ScopedLock l(g_pending_rt_lock);
-        if (tt_proc_stopped(p->u.process.pid)) {
-            g_pending_rt_ops.push_back({ p->u.process.pid, 0, resume, false });
-            g_pending_rt_cnt.fetch_add(1, std::memory_order_release);
-            return 1;
-        }
     }
     if (!(__atomic_load_n(&sh->flags, __ATOMIC_ACQUIRE) & TT_SPAWN_EXT_SUSPENDED) &&
         rthread_state_wait(t) == TT_MAIN_STARTING && !rthread_gone(t)) { tt_set_last_error(ERROR_ACCESS_DENIED); return (DWORD)-1; }
@@ -3222,30 +3185,10 @@ void tt_spawn_resume_process(HANDLE h)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
     if (!o) return;
-    pid_t pid = o->u.process.pid;
     if (o->u.process.shared) {
         tt_spawn_shared *sh = o->u.process.shared;
         if (__atomic_fetch_and(&sh->suspended, ~2u, __ATOMIC_ACQ_REL) & 2u) {
             if (!__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE)) futex(&sh->suspended, FUTEX_WAKE, 1);
-        }
-    }
-    std::vector<pending_rt_op> replay;
-    if (g_pending_rt_cnt.load(std::memory_order_acquire)) {
-        tt::ScopedLock l(g_pending_rt_lock);
-        for (size_t i = 0; i < g_pending_rt_ops.size(); ) {
-            if (g_pending_rt_ops[i].pid == pid) {
-                replay.push_back(g_pending_rt_ops[i]);
-                g_pending_rt_ops.erase(g_pending_rt_ops.begin() + (ptrdiff_t)i);
-                g_pending_rt_cnt.fetch_sub(1, std::memory_order_release);
-            } else i++;
-        }
-    }
-    if (!replay.empty()) {
-        for (int i = 0; i < 200 && tt_proc_stopped(pid); i++) usleep(500);
-        for (const pending_rt_op &op : replay) {
-            DWORD out = 0;
-            if (op.byid) tt_hbroker_tthread(op.pid, op.tid, op.resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, 0, 0, &out, NULL, NULL, NULL);
-            else tt_hbroker_thread_op(op.pid, op.resume ? TT_MT_RESUME : TT_MT_SUSPEND, 0, NULL, &out);
         }
     }
 }

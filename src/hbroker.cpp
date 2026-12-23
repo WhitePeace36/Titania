@@ -42,6 +42,7 @@ extern int tt_console_current_shm_fd(void);
 #include <unistd.h>
 #include <algorithm>
 #include <string>
+#include <vector>
 
 extern bool tt_object_export(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path);
 extern bool tt_object_export_ref(HANDLE h, tt_inherit_entry *e, int *fd, std::string *path, tt_object **out_obj);
@@ -74,7 +75,7 @@ extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp 
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 DWORD tt_job_serve(uint32_t id, uint32_t flags, pid_t child, pid_t sender, uint32_t *out);   /* spawn.cpp */
 int tt_process_token_fd(void);   /* security_access.cpp */
-void tt_suspend_process_threads(bool resume);                                     /* process_thread.cpp */
+void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed = nullptr);   /* process_thread.cpp */
 DWORD tt_queue_apc_by_id(DWORD tid, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3, bool user);   /* ntdll_thread.cpp */
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);                 /* loader.cpp */
 bool tt_vm_ws_materialize(const void *addr, size_t len);                          /* kernel32_vm.cpp */
@@ -373,13 +374,49 @@ bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
     if (!ok) { delete j; job_done(peer, kind); }
     return ok;
 }
+/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
+int test_delay(const char *var)
+{
+    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
+    return h && *h == '1' && v ? atoi(v) : 0;
+}
+/* test hook: between the work and its answer, where a stop from Linux can come too (not for what only asks) */
+void work_delay() { static const int ms = test_delay("TITANIA_TEST_HB_WORK_DELAY"); if (ms) usleep((useconds_t)ms * 1000); }
+/* the one that sent the request on c no longer waits for the answer: it was told that the call failed */
+bool gave_up(int c)
+{
+    pollfd x = { c, POLLRDHUP, 0 };
+    return poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR));
+}
+/* The thread operations at work, the newest first. One whose caller gave up (it hung up) is undone before a later one
+ * begins (bug: that caller's next call saw a suspend count that was about to be taken back). */
+struct op_turn { int c; op_turn *next; };
+op_turn *turns;
+pthread_mutex_t turn_lock = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t turn_cond = PTHREAD_COND_INITIALIZER;
+void turn_enter(op_turn *t, int c)
+{
+    tt::ScopedLock l(turn_lock);
+    *t = { c, turns }; turns = t;
+    for (op_turn *o = t->next; o; ) {
+        if (gave_up(o->c)) { pthread_cond_wait(&turn_cond, &turn_lock); o = t->next; }
+        else o = o->next;
+    }
+}
+void turn_leave(op_turn *t)   /* before its socket is closed */
+{
+    tt::ScopedLock l(turn_lock);
+    for (op_turn **o = &turns; *o; o = &(*o)->next) if (*o == t) { *o = t->next; break; }
+    pthread_cond_broadcast(&turn_cond);
+}
 /* HB_THREAD (our main thread) and HB_TTHREAD (any thread of ours by its id: another process's OpenThread handle, a
  * debugger's thread handles): the operation and its answer on c. HB_TTHREAD's rights were checked on its side, by its
  * handle, as Windows checks the handle; never for a process of a lower integrity level (as HB_VM). */
-void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+void thread_op_work(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
 {
     hb_msg r = {}; r.op = m.op;
     int op = (int)m.handle;
+    std::vector<DWORD> resumed;   /* by TTX_RESUME_ALL */
     bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
     hb_tt q; memcpy(&q, m.path, sizeof q);
     DWORD il = q.il, rec;
@@ -392,7 +429,7 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
         r.status = (int32_t)tt_main_thread_op(op, m.flags, has_ctx ? ctx : NULL, &out);
         r.handle = out;
     } else if (op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL) {
-        tt_suspend_process_threads(op == TTX_RESUME_ALL);
+        tt_suspend_process_threads(op == TTX_RESUME_ALL, &resumed);
     } else if (op == TTX_APC) {
         hb_apc a; memcpy(&a, m.path + sizeof q, sizeof a);
         r.status = m.access != (TT_64 ? 0x8664u : 0x14Cu) ? ERROR_NOT_SUPPORTED
@@ -405,7 +442,19 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
         r.handle = out;
         if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
     }
-    if (send_msg(c, r, -1) && !r.status && op == TT_MT_GETCTX) {
+    if (op == TT_MT_SUSPEND || op == TT_MT_RESUME || op == TTX_SUSPEND_ALL || op == TTX_RESUME_ALL) work_delay();
+    if (!send_msg(c, r, -1)) {   /* the caller gave up while we worked on it (recv_answer): it was told it failed, so it is undone */
+        DWORD out;
+        if (r.status) return;
+        work_delay();   /* (the caller's next request overtakes) */
+        if (op == TTX_SUSPEND_ALL) tt_suspend_process_threads(true);
+        for (DWORD tid : resumed) tt_thread_op_by_id(tid, TT_MT_SUSPEND, 0, NULL, &out, NULL);
+        if (op != TT_MT_SUSPEND && (op != TT_MT_RESUME || !r.handle)) return;
+        const int back = op == TT_MT_SUSPEND ? TT_MT_RESUME : TT_MT_SUSPEND;
+        if (m.op == HB_THREAD) tt_main_thread_op(back, 0, NULL, &out); else tt_thread_op_by_id(m.flags, back, 0, NULL, &out, NULL);
+        return;
+    }
+    if (!r.status && op == TT_MT_GETCTX) {
         size_t off = 0;
         while (off < sizeof *ctx) {
             ssize_t w = send(c, (const char *)ctx + off, sizeof *ctx - off, MSG_NOSIGNAL);
@@ -414,6 +463,12 @@ void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sende
             off += (size_t)w;
         }
     }
+}
+void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+{
+    op_turn t; turn_enter(&t, c);
+    if (!gave_up(c)) thread_op_work(c, m, ctx, ctx_got, sender);
+    turn_leave(&t);
 }
 /* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
  * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
@@ -440,6 +495,28 @@ bool thread_job_start(int c, const hb_msg &m, const CONTEXT &ctx, size_t ctx_got
     if (!ok) { delete j; job_done(peer, 2); }
     return ok;
 }
+/* what serve did for a caller that gave up meanwhile (recv_answer): it was told that it failed */
+void undo(const hb_msg &m, const hb_msg &r, tt::Ref &made, tt::Ref &moved, DWORD moved_access)
+{
+    if (made) {
+        const HANDLE h = (HANDLE)(uintptr_t)r.handle;
+        tt_handle_set_flags(h, 2, 0);   /* (protected from close, as its source) */
+        tt_handle_close_if(h, made.get());
+    }
+    if (moved) {
+        const HANDLE h = (HANDLE)(uintptr_t)m.handle;
+        __atomic_add_fetch(&moved->refs, 1, __ATOMIC_ACQ_REL);   /* (the handle's) */
+        if (tt_handle_install(h, moved.get(), (uint8_t)(r.flags & 3u))) tt_handle_set_access(h, moved_access);
+        else tt_object_release(moved.get());   /* (the value is in use again) */
+    }
+    if (m.op != HB_VM) return;
+    hb_vm q, a; memcpy(&q, m.path, sizeof q); memcpy(&a, r.path, sizeof a);
+    if (a.err || !a.addr) return;
+    DWORD out;
+    if (m.handle == TT_VM_ALLOC && (!q.addr || (q.type & 0x2000 /* MEM_RESERVE */))) tt_virtual_free((void *)(uintptr_t)a.addr, 0, 0x8000 /* MEM_RELEASE */);
+    else if (m.handle == TT_VM_MAP_VIEW) tt_unmap_view_local((void *)(uintptr_t)a.addr, true);
+    else if (m.handle == TT_VM_CREATE_THREAD) tt_thread_op_by_id((DWORD)a.addr, TT_MT_TERMINATE, 0, NULL, &out, NULL);   /* (it has not run) */
+}
 /* the process that connected (a first filter, so silent non-Titania clients go at once; every request is checked again
  * by its sender) */
 bool connector_ok(int c)
@@ -456,12 +533,6 @@ bool connector_ok(int c)
     bool ok = peer_is_titania(cr.pid, pfd, need);
     if (pfd >= 0) close(pfd);
     return ok;
-}
-/* the one that sent the request on c no longer waits for the answer: it was told that the call failed */
-bool gave_up(int c)
-{
-    pollfd x = { c, POLLRDHUP, 0 };
-    return poll(&x, 1, 0) > 0 && (x.revents & (POLLRDHUP | POLLHUP | POLLERR));
 }
 /* one request on c (readable); true: the connection was handed over (WINPRESENT, WINEMBED, WINMSG) and must stay
  * open. need_pidfd: the socket passes the sender's pidfd (SO_PASSPIDFD). */
@@ -490,6 +561,8 @@ bool serve(int c, bool need_pidfd)
     hb_msg r = {}; r.op = m.op;
     int out_fd = -1;
     std::string extra_reply;
+    tt::Ref made, moved;   /* HB_PUT's new handle's object; HB_GET's when its source was closed (its last close waits for the answer) */
+    DWORD moved_access = 0;
     /* a request whose caller gave up (we were stopped from Linux) is not carried out late: it has been told it failed
      * (review 145 F5; bug: only memory calls were dropped, a NtSuspendProcess that had failed still suspended us and a
      * DuplicateHandle that had failed still left a handle here). HB_VM below: not for its queries */
@@ -558,6 +631,7 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         if (m.flags & 3) tt_handle_set_flags(h, 3, (uint8_t)(m.flags & 3));
+        made = tt::handle(h, 0);
         r.handle = (uint32_t)(uintptr_t)h;
         break;
     }
@@ -578,7 +652,11 @@ bool serve(int c, bool need_pidfd)
         r.flags = tt_handle_flags((HANDLE)(uintptr_t)m.handle) & 3u;
         snprintf(r.path, sizeof r.path, "%s", path.c_str());
         if (m.flags & 2) {
+            moved_access = tt_handle_access((HANDLE)(uintptr_t)m.handle);
+            const bool pinned = tt_object_handle_pin(exp_ref.get());
             NTSTATUS cst = tt_handle_close_if_nt((HANDLE)(uintptr_t)m.handle, exp_ref.get());
+            if (pinned && cst) tt_object_handle_unpin(exp_ref.get());
+            else if (pinned) moved = std::move(exp_ref);
             if (cst == (NTSTATUS)0xC0000235) {
                 if (out_fd >= 0) { close(out_fd); out_fd = -1; }
                 if (r.path[0]) { tt_object_sd_discard(r.path); r.path[0] = 0; }
@@ -905,18 +983,15 @@ bool serve(int c, bool need_pidfd)
     default: r.status = ERROR_INVALID_PARAMETER;
     }
     if (fd >= 0) close(fd);
+    if (m.op == HB_PUT || m.op == HB_GET || (m.op == HB_VM && (m.handle == TT_VM_ALLOC || m.handle == TT_VM_CREATE_THREAD))) work_delay();
     bool sent = send_msg(c, r, out_fd, extra_reply.empty() ? NULL : extra_reply.data(), extra_reply.size());
     if (!sent && (m.op == HB_GET || m.op == HB_KMT) && r.path[0]) tt_object_sd_discard(r.path);
     if (out_fd >= 0) close(out_fd);
+    if (!sent && !r.status) undo(m, r, made, moved, moved_access);
+    if (moved) tt_object_handle_unpin(moved.get());
     return false;
 }
 bool listen_pidfd;   /* the listening socket passes pidfds (SO_PASSPIDFD; not on old kernels); set before the listener starts */
-/* test hook (TITANIA_TEST_HOOKS=1): ms the variable names, slept where a loaded machine preempts (review 141 R1) */
-int test_delay(const char *var)
-{
-    const char *h = getenv("TITANIA_TEST_HOOKS"), *v = getenv(var);
-    return h && *h == '1' && v ? atoi(v) : 0;
-}
 /* M2: one thread, a poll loop over the listening socket and the clients that have not sent their request yet (each
  * has 5 s; at most 64, the oldest goes). SOCK_SEQPACKET delivers a request whole, so a readable client is served at
  * once and nobody waits for a client that sends nothing (it held every request to this process 250 ms before). */
@@ -984,7 +1059,13 @@ bool recv_answer(int s, pid_t pid, uint64_t start, hb_msg *r, int *fd, void *ext
     for (int ms = 0; ; ms += WAIT_STEP_MS) {
         errno = 0;   /* (the peer closed: no error, not an old one) */
         if (recv_msg(s, r, fd, NULL, NULL, NULL, 0, extra, extra_len, extra_got)) return true;
-        if ((errno != EAGAIN && errno != EWOULDBLOCK) || ms >= WAIT_MAX_MS || !peer_runs(pid, start)) return false;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        if (ms < WAIT_MAX_MS && peer_runs(pid, start)) continue;
+        /* given up: from here on it cannot answer (it undoes what it did: thread_op, undo); what it had answered counts */
+        shutdown(s, SHUT_RDWR);
+        const bool ok = recv_msg(s, r, fd, NULL, NULL, NULL, MSG_DONTWAIT, extra, extra_len, extra_got);
+        errno = EAGAIN;
+        return ok;
     }
 }
 /* connects to a process's broker for a call on its threads: one that has just been started listens in a moment */

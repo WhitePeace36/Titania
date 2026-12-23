@@ -110,6 +110,9 @@ process and its children always see each other.
   suspend and resume every thread by its suspend count (`tt_suspend_process_threads`), never the process with a signal.
   The caller waits for the answer as long as the target lives and is not stopped from Linux (`recv_answer`; 30 s are
   only a net under a broker that hangs): no time limit decides whether a call works.
+  A caller gives up on a process that is stopped as a whole (from Linux) and closes its connection for good first; the
+  broker, which then cannot send its answer, undoes what it did (suspend counts, new handles, a source closed by
+  `DUPLICATE_CLOSE_SOURCE`, new memory, views and threads): a call that failed is not done afterwards. Nothing is queued.
   A state another process publishes is read again once that process was found dead (it may have published it and ended
   after the first look). APCs for another process's thread are queued by its broker, for a primary thread that has not
   started they wait in the shared page. A request whose caller gave up is dropped, not carried out late.

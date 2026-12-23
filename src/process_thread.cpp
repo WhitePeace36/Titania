@@ -1216,8 +1216,9 @@ void tt_unfreeze(void)
 /* NtSuspendProcess / NtResumeProcess on this process, for another one (hbroker.cpp, a native thread): one more or one less on
  * the suspend count of every thread, as Windows counts them (Wine ntdll exception.c test_suspend_process, recorded on
  * 10.0.26100): SuspendThread and ResumeThread see it, NtResumeProcess also ends a SuspendThread or CREATE_SUSPENDED. All are
- * signalled first and waited for afterwards; again for threads that one of them created meanwhile. */
-void tt_suspend_process_threads(bool resume)
+ * signalled first and waited for afterwards; again for threads that one of them created meanwhile.
+ * resumed: gets the threads whose count went down */
+void tt_suspend_process_threads(bool resume, std::vector<DWORD> *resumed)
 {
     struct item { tt_thread *t; uint32_t gen; bool wait; };
     std::vector<item> ts;
@@ -1249,7 +1250,7 @@ void tt_suspend_process_threads(bool resume)
     if (!resume && tt_spawn_info) __atomic_fetch_or(&tt_spawn_info->flags, TT_SPAWN_EXT_SUSPENDED, __ATOMIC_RELEASE);   /* (as suspend_thread) */
     extern bool tt_spawn_main_try_resume(void);
     for (const item &x : ts) {
-        if (resume && !resume_thread(x.t) && x.t == main_thread) tt_spawn_main_try_resume();
+        if (resume && (resume_thread(x.t) || (x.t == main_thread && tt_spawn_main_try_resume())) && resumed) resumed->push_back(tt_thread_id(x.t));
         tt_thread_unref(x.t);
     }
 }
