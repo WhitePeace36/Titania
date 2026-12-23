@@ -6,6 +6,7 @@
 #include "util/unwind_lock.h"
 #include <algorithm>
 #include <deque>
+#include <emmintrin.h>
 #include <math.h>
 #include <string>
 #include <unordered_map>
@@ -225,6 +226,29 @@ struct Resampler {
         if (is_unity(step)) return (UINT32)pos + n;
         return (UINT32)(pos + (n ? n - 1 : 0) * step) + 3;
     }
+    /* the weights of the four frames around a position, for one (float) or four (__m128) */
+    template <class T> static __attribute__((always_inline)) inline void cubic(T t, T *c)
+    {
+        T t2 = t * t, t3 = t2 * t;
+        c[0] = -0.5f * t3 + t2 - 0.5f * t;
+        c[1] = 1.5f * t3 - 2.5f * t2 + 1.0f;
+        c[2] = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
+        c[3] = 0.5f * t3 - 0.5f * t2;
+    }
+    /* one output frame of two or more channels from the four frames at s; c: the weights */
+    static __attribute__((always_inline)) inline void taps(float *dst, const float *s, UINT32 ch, __m128 c)
+    {
+        if (ch == 2) {
+            __m128 a = _mm_unpacklo_ps(c, c) * _mm_loadu_ps(s), b = _mm_unpackhi_ps(c, c) * _mm_loadu_ps(s + 4);
+            _mm_storel_pi((__m64 *)dst, a + _mm_movehl_ps(a, a) + b + _mm_movehl_ps(b, b));
+            return;
+        }
+        __m128 c0 = _mm_shuffle_ps(c, c, 0x00), c1 = _mm_shuffle_ps(c, c, 0x55), c2 = _mm_shuffle_ps(c, c, 0xAA), c3 = _mm_shuffle_ps(c, c, 0xFF);
+        const float *s1 = s + ch, *s2 = s1 + ch, *s3 = s2 + ch;
+        UINT32 k = 0;
+        for (; k + 4 <= ch; k += 4) _mm_storeu_ps(dst + k, c0 * _mm_loadu_ps(s + k) + c1 * _mm_loadu_ps(s1 + k) + c2 * _mm_loadu_ps(s2 + k) + c3 * _mm_loadu_ps(s3 + k));
+        for (; k < ch; k++) dst[k] = c0[0] * s[k] + c1[0] * s1[k] + c2[0] * s2[k] + c3[0] * s3[k];
+    }
     /* produces up to n frames; the rest of out stays as it is (silence); returns frames produced and the
      * stream frames the read position passed (not the padding) */
     UINT32 run(float *out, UINT32 n, double step, UINT32 *consumed)
@@ -236,45 +260,32 @@ struct Resampler {
             made = n < avail ? n : avail;
             if (made) memcpy(out, fifo.data() + (size_t)i * ch, (size_t)made * ch * sizeof(float));
             p += made;
-        } else if (ch == 1) {
-            for (; made < n; made++) {
-                UINT32 i = (UINT32)p;
-                if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s = &fifo[(size_t)(i - 1)];
-                out[made] = c0 * s[0] + c1 * s[1] + c2 * s[2] + c3 * s[3];
-                p += step;
-            }
-        } else if (ch == 2) {
-            for (; made < n; made++) {
-                UINT32 i = (UINT32)p;
-                if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s0 = &fifo[(size_t)(i - 1) * 2];
-                out[(size_t)made * 2] = c0 * s0[0] + c1 * s0[2] + c2 * s0[4] + c3 * s0[6];
-                out[(size_t)made * 2 + 1] = c0 * s0[1] + c1 * s0[3] + c2 * s0[5] + c3 * s0[7];
-                p += step;
-            }
         } else {
-            for (; made < n; made++) {
+            const float *f = fifo.data();
+            for (; made + 4 <= n; made += 4) {   /* four output frames at a time, the same operations in the same order */
+                double p1 = p + step, p2 = p1 + step, p3 = p2 + step;
+                int i[4] = { (int)p, (int)p1, (int)p2, (int)p3 };
+                if ((UINT32)i[3] + 2 >= frames) break;
+                __m128 c[4];
+                cubic(_mm_setr_ps((float)(p - i[0]), (float)(p1 - i[1]), (float)(p2 - i[2]), (float)(p3 - i[3])), c);
+                if (ch == 1) {
+                    __m128 s0 = _mm_loadu_ps(f + i[0] - 1), s1 = _mm_loadu_ps(f + i[1] - 1), s2 = _mm_loadu_ps(f + i[2] - 1), s3 = _mm_loadu_ps(f + i[3] - 1);
+                    _MM_TRANSPOSE4_PS(s0, s1, s2, s3);
+                    _mm_storeu_ps(out + made, c[0] * s0 + c[1] * s1 + c[2] * s2 + c[3] * s3);
+                } else {
+                    _MM_TRANSPOSE4_PS(c[0], c[1], c[2], c[3]);
+                    for (UINT32 k = 0; k < 4; k++) taps(out + (size_t)(made + k) * ch, f + (size_t)(i[k] - 1) * ch, ch, c[k]);
+                }
+                p = p3 + step;
+            }
+            for (; made < n; made++) {   /* the last ones */
                 UINT32 i = (UINT32)p;
                 if (i + 2 >= frames) break;
-                float t = (float)(p - i), t2 = t * t, t3 = t2 * t;
-                float c0 = -0.5f * t3 + t2 - 0.5f * t;
-                float c1 = 1.5f * t3 - 2.5f * t2 + 1.0f;
-                float c2 = -1.5f * t3 + 2.0f * t2 + 0.5f * t;
-                float c3 = 0.5f * t3 - 0.5f * t2;
-                const float *s0 = &fifo[(size_t)(i - 1) * ch], *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
+                float c[4];
+                cubic((float)(p - i), c);
+                const float *s0 = f + (size_t)(i - 1) * ch, *s1 = s0 + ch, *s2 = s1 + ch, *s3 = s2 + ch;
                 float *dst = out + (size_t)made * ch;
-                for (UINT32 c = 0; c < ch; c++) dst[c] = c0 * s0[c] + c1 * s1[c] + c2 * s2[c] + c3 * s3[c];
+                for (UINT32 k = 0; k < ch; k++) dst[k] = c[0] * s0[k] + c[1] * s1[k] + c[2] * s2[k] + c[3] * s3[k];
                 p += step;
             }
         }

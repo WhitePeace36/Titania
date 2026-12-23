@@ -555,7 +555,17 @@ static void decode_pcm_adpcm(Voice *v, const SrcFormat &f, const BYTE *data, UIN
     UINT32 ch = f.ch;
     switch (f.tag == 2 ? 0 : f.tag == 3 ? 32 + 1 : f.bits) {
     case 8: for (UINT32 i = 0; i < n * ch; i++) dst[i] = (data[(size_t)pos * ch + i] - 128) / 128.0f; break;
-    case 16: { const int16_t *s = (const int16_t *)data + (size_t)pos * ch; for (UINT32 i = 0; i < n * ch; i++) dst[i] = s[i] / 32768.0f; break; }
+    case 16: {
+        const int16_t *s = (const int16_t *)data + (size_t)pos * ch;
+        UINT32 i = 0, m = n * ch;
+        for (; i + 8 <= m; i += 8) {
+            __m128i x = _mm_loadu_si128((const __m128i *)(s + i));
+            _mm_storeu_ps(dst + i, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(x, x), 16)) / 32768.0f);
+            _mm_storeu_ps(dst + i + 4, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpackhi_epi16(x, x), 16)) / 32768.0f);
+        }
+        for (; i < m; i++) dst[i] = s[i] / 32768.0f;
+        break;
+    }
     case 24: {
         const BYTE *s = data + (size_t)pos * ch * 3;
         for (UINT32 i = 0; i < n * ch; i++) dst[i] = (int32_t)((uint32_t)s[i * 3] << 8 | (uint32_t)s[i * 3 + 1] << 16 | (uint32_t)s[i * 3 + 2] << 24) / 2147483648.0f;
