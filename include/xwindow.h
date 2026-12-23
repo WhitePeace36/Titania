@@ -266,7 +266,6 @@ bool tt_xembed_route_mouse(HWND top, POINT screen, UINT msg, WPARAM wp, bool cap
 bool tt_xembed_route_key(HWND focus, UINT msg, WPARAM wp, LPARAM lp, uint64_t xc);
 void tt_xembed_pointer_left(void);
 bool tt_xembed_owns_child(HWND h);        /* h belongs to a process with a child embedded here */
-bool tt_xembed_has_child(HWND h, pid_t pid);   /* a window of process pid is embedded in our window h */
 bool tt_xembed_take_focus(HWND focus);     /* SetFocus in P's process: an embedded child had it (it is told) */
 /* P's process: its toplevel top got (true) or lost the compositor's keyboard focus. Losing it: an embedded
  * child under it loses the focus and the capture (remembered). Getting it: the child that had the focus

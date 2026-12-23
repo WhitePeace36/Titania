@@ -344,8 +344,8 @@
   `IsWindowVisible` follows it, nothing under E paints while P is hidden, and all of it paints when P is shown
   again. Code of E's process that asks about a parent uses `parent_shown`/`parent_client_size` (user32_window.cpp),
   which also answer for another process's window: `tt_window_get(w->parent)` is null for it, not hidden or gone.
-  P gets `WM_PARENTNOTIFY`, and the focus when E loses it by a hide or `DestroyWindow` (`XC_SETFOCUS`, taken
-  from a process with a child in P). Measured (headless Weston GL, RADV, FIFO): a child's Vulkan frame
+  Every place that changes `WS_VISIBLE` outside of `ShowWindow`/`SetWindowPos` calls `tt_xembed_relayout`. P gets
+  `WM_PARENTNOTIFY`; the focus does not go to P when E is hidden or destroyed with it (not yet). Measured (headless Weston GL, RADV, FIFO): a child's Vulkan frame
   takes as long to the screen as one presented into another process's toplevel (present-to-display
   72.8 ms avg with 5 queued images, both; same 61 fps). A top-level window re-parented into another
   process's window (`SetParent`, `SetWindowLong` `WS_CHILD`: Chromium's browser window) drops its

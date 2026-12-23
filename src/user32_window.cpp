@@ -910,7 +910,7 @@ bool tt_user32::parent_shown(const tt_window *w)
 {
     if (const tt_window *p = tt_window_get(w->parent)) return shown_on_screen(p);
     tt_xwin_info xi;
-    return tt_xwin_owner(w->parent, NULL) && (tt_xembed_parent_shown(w->hwnd) > 0 || (foreign(w->parent, &xi) && xi.visible));
+    return tt_xembed_parent_shown(w->hwnd) > 0 || (foreign(w->parent, &xi) && xi.visible);
 }
 /* the size of the client area of w's parent, also of another process's (0 x 0: none) */
 SIZE tt_user32::parent_client_size(const tt_window *w)
@@ -919,13 +919,6 @@ SIZE tt_user32::parent_client_size(const tt_window *w)
     tt_xwin_info xi;
     if (foreign(w->parent, &xi)) return { xi.client.right - xi.client.left, xi.client.bottom - xi.client.top };
     return { 0, 0 };
-}
-/* the focus was on w or below it: w's parent gets it, also another process's. goes: w is being destroyed, and so may the parent be */
-static void focus_parent(tt_window *w, bool goes)
-{
-    tt_window *p = tt_window_get(w->parent);
-    if (p ? p->destroyed || (goes && p->destroying) : !tt_xwin_owner(w->parent, NULL)) return;
-    tt_SetFocus(w->parent);
 }
 bool tt_user32::is_descendant(const tt_window *c, HWND root)
 {
@@ -1675,8 +1668,10 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     if ((how == DESTROY_CALL || how == DESTROY_THREAD_END) && !w->destroy_sent) {
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
             if (messages && focus_within(h) && w->parent) {
-                focus_parent(w, true);
-                if (!tt_window_get(h) || w->destroyed) return TRUE;
+                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+                    tt_SetFocus(w->parent);
+                    if (!tt_window_get(h) || w->destroyed) return TRUE;
+                }
             }
         } else {
             if (__atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
@@ -1741,16 +1736,20 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
      * before WM_DESTROY and again before WM_NCDESTROY (msg.c:4403,4622,4677,4865). */
     if (how == DESTROY_CALL && !w->destroy_sent && messages && tt_is_child(w) &&
         w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
-        focus_parent(w, true);
-        if (!tt_window_get(h) || w->destroyed) return TRUE;
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+            tt_SetFocus(w->parent);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     if (messages && how != DESTROY_NCCREATE_FAILED) {
         send_destroy(w);
     }
     if (how == DESTROY_CALL && messages && tt_is_child(w) &&
         w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX) && focus_within(h)) {
-        focus_parent(w, true);
-        if (!tt_window_get(h) || w->destroyed) return TRUE;
+        if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed && !pw->destroying) {
+            tt_SetFocus(w->parent);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
     }
     if (messages) {
         std::vector<std::pair<tt_thread *, HWND>> cross_ncdestroy;
@@ -2126,7 +2125,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                 if (show) w->style |= WS_VISIBLE; else w->style &= ~WS_VISIBLE;
                 tt_dcomp_window_changed();
                 embed_sync(w); tt_xembed_relayout();
-                if (!show && __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) focus_parent(w, false);
+                if (!show && __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE) == h && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
+                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+                }
             }
             return was ? 0x18 : FALSE;
         }
@@ -2146,7 +2147,7 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
         if (!show && was) {
             if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
                 if (focus_within(h)) {
-                    focus_parent(w, false);
+                    if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
                     if (!tt_window_get(h) || w->destroyed) return was ? 0x18 : FALSE;
                 }
             } else if (!tt_is_child(w) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h) {
@@ -2262,7 +2263,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
 
     if (w->minimized && !was_min) {
         if (tt_is_child(w) && w->parent && w->parent != HWND_FROM_INDEX(DESKTOP_INDEX)) {
-            if (focus_within(h)) focus_parent(w, false);
+            if (focus_within(h) && w->parent) {
+                if (tt_window *pw = tt_window_get(w->parent); pw && !pw->destroyed) tt_SetFocus(w->parent);
+            }
         } else {
             HWND cur_act = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
             bool owned_active = (cur_act == h);
@@ -2317,8 +2320,11 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 
 static inline HWND desktop_window() { return HWND_FROM_INDEX(DESKTOP_INDEX); }
 static inline HWND message_window() { return HWND_FROM_INDEX(MESSAGE_INDEX); }
-/* (a parent that is gone hides nothing) */
-static WINAPI __attribute__((noinline, cold)) BOOL foreign_parent_visible(const tt_window *w) { return !tt_xwin_owner(w->parent, NULL) || parent_shown(w); }
+/* (a parent that is gone hides nothing). The cached "shown" first: every repaint asks this, and tt_xwin_owner costs microseconds */
+static WINAPI __attribute__((noinline, cold)) BOOL foreign_parent_visible(const tt_window *w)
+{
+    return tt_xembed_parent_shown(w->hwnd) > 0 || !tt_xwin_owner(w->parent, NULL) || parent_shown(w);
+}
 static inline __attribute__((always_inline)) bool shown_on_screen_fast(const tt_window *w)
 {
     for (int d = 0; w && d < 64; d++) {

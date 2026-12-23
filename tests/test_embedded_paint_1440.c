@@ -4,8 +4,8 @@
  * SetParent, got no update region and no WM_PAINT; what a browser paints in WM_PAINT never showed.
  *
  * Every step runs twice, on a child of another thread of this process and on one of another process: Windows keeps
- * windows outside of the processes, so the two logs must be the same. The first log is also compared with fixed text.
- * INFERRED: the rows of the other process are not recorded on Windows 11 themselves (RUN17-QUESTIONS 299).
+ * windows outside of the processes, so the two logs must be the same. That and the texts in recs are recorded on
+ * Windows 11 26100 (win-26100-q1440/RUN18-ANSWERS.md part AJ; run18/p20_sweep244_*, x64 and x86 alike).
  *
  * Then a third process gets a window in the child of the second one. EMBPAINT_LOG=1 prints the logs.
  * argv[1]: this program of the other word size, for the other processes.
@@ -19,7 +19,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf(" (error %lu)\n", GetLastError()); fflush(stdout); fails++; } } while (0)
 
-enum { K_CREATE, K_CREATE_HIDDEN, K_STATE, K_HIDE, K_SHOW, K_RESIZE, K_MOVE, K_GRANDCHILD, K_INVALIDATE, K_DESTROY, K_TOPLEVEL, K_SETPARENT, K_FOCUS, K_SWP_SHOW, K_MAXIMIZE, K_MINIMIZE, K_RESTORE, K_NUDGE, K_END };
+enum { K_CREATE, K_CREATE_HIDDEN, K_STATE, K_HIDE, K_SHOW, K_RESIZE, K_MOVE, K_GRANDCHILD, K_INVALIDATE, K_DESTROY, K_TOPLEVEL, K_SETPARENT, K_FOCUS, K_SWP_SHOW, K_MAXIMIZE, K_MINIMIZE, K_RESTORE, K_NUDGE, K_VISIBLE, K_END };
 typedef struct {
     LONG cmd, parent, e, g;          /* window handles have 32 significant bits */
     LONG want_ms;                    /* not 0: the log is known, wait this long for it (another process learns of the host's changes later) */
@@ -129,6 +129,19 @@ static void kid_loop(void)
         case K_RESIZE: SetWindowPos(e, NULL, 0, 0, 122, 92, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE); break;
         case K_MOVE: SetWindowPos(e, NULL, 30, 40, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); break;
         case K_NUDGE: SetWindowPos(e, NULL, 13, 23, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); break;
+        case K_VISIBLE: {   /* every repaint asks this: bug: 4500 ns for a child of another process; the best of 20 rounds, so load does not matter */
+            LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f);
+            double best = 1e9;
+            for (int i = 0; i < 20; i++) {
+                QueryPerformanceCounter(&a);
+                for (int k = 0; k < 50; k++) IsWindowVisible(e);
+                QueryPerformanceCounter(&b);
+                double ns = 1e9 * (double)(b.QuadPart - a.QuadPart) / (double)f.QuadPart / 50;
+                if (ns < best) best = ns;
+            }
+            if (best < 500) say(sh->log, "E:fast "); else say(sh->log, "E:slow%d ", (int)best);
+            break;
+        }
         case K_GRANDCHILD: sh->g = N(CreateWindowExW(0, L"embpaintkid", L"g", WS_CHILD | WS_VISIBLE, 5, 6, 40, 30, e, (HMENU)7, NULL, NULL)); break;
         case K_INVALIDATE: InvalidateRect(e, NULL, TRUE); break;
         case K_FOCUS: SetFocus(e); break;
@@ -139,6 +152,8 @@ static void kid_loop(void)
         }
         if (sh->e && c != K_STATE) kid_state();
         settle();
+        if (c == K_NUDGE)   /* Windows sends this one a moment later */
+            for (DWORD t = GetTickCount(); !strstr(sh->log, ":mouse") && GetTickCount() - t < 10000; ) { MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT); pump(); }
         /* what the host did reaches another process a moment later; then nothing more may come */
         if (sh->want_ms) {
             for (DWORD t = GetTickCount(); strncmp(sh->log, sh->want, strlen(sh->want)) && GetTickCount() - t < (DWORD)sh->want_ms; ) { MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT); pump(); }
@@ -176,7 +191,7 @@ static LRESULT CALLBACK host_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 #define STEPS 100
 static char logs[2][STEPS][4096], hosts[2][STEPS][512], names[STEPS][40];
-static int nstep, mode, asleep;
+static int nstep, mode, asleep, clipped;
 /* what the parent got, and who has the focus of the shared input queue */
 static void host_line(char *out, size_t n)
 {
@@ -196,8 +211,66 @@ static void kid_do(const char *name, int cmd)
         if (r == WAIT_TIMEOUT || GetTickCount() - t > 40000) { CHECK(0, "%s: the child's side does not answer", name); exit(1); }
     }
 }
-/* the child's side runs cmd (after the host did its part); fixed: the text wanted (NULL: only the same in both) */
-static void step(const char *name, int cmd, const char *fixed)
+#define ROW "W19-19"   /* scans/bugs.tsv: Titania's texts below go when it is repaired */
+/* What Windows sends (win, with WS_CLIPCHILDREN on the parent win_clip, NULL: the same); t, t_clip: what Titania is known to
+ * send instead, for a child of this process as well: printed, not failed; anything else fails. Not in here, only compared
+ * between the two kinds: steps recorded with the focus in the child (WWC2-18), and steps Windows was not asked about. */
+typedef struct { const char *name, *win, *win_clip, *t, *t_clip; } recorded;
+static const recorded recs[] = {
+    { "create visible", "E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", "E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 ",
+      NULL, "E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 " },
+    { "IsWindowVisible", "E:fast [visible1 update0:0,0-0,0] ", NULL, NULL, NULL },   /* (ours, not recorded) */
+    { "hide", "E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "show", "E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", "E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 ",
+      NULL, "E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 " },
+    { "resize", "E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 ", "E:changing16 E:ncpaint E:erase E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:paint0,0-120,90 ",
+      NULL, "E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 " },
+    { "move", "E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "maximise", "E:changing8020 E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:ncpaint E:erase E:paint0,0-300,200 ", "E:changing8020 E:ncpaint E:erase E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:paint0,0-300,200 ",
+      NULL, "E:changing8020 E:changed8024 E:move0,0 E:size300,200 [visible1 update1:0,0-300,200] E:ncpaint E:erase E:paint0,0-300,200 " },
+    { "restore from maximised", "E:changing8020 E:changed8024 E:move31,41 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:paint0,0-0,0 ", "E:changing8020 E:ncpaint E:erase E:changed8024 E:move31,41 E:size120,90 [visible1 update0:0,0-0,0] ",
+      "E:changing8020 E:changed8024 E:move31,41 E:size120,90 [visible1 update0:0,0-0,0] ", NULL },
+    { "minimise", "E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 ", "E:changing8174 E:ncpaint E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:paint0,0-0,0 ",
+      NULL, "E:changing8174 E:changed8134 E:move0,172 E:size0,0 [visible1 update1:0,0-0,0] E:ncpaint E:paint0,0-0,0 " },
+    { "restore from minimised", "E:changing8120 E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 ", "E:changing8120 E:ncpaint E:erase E:changed8124 E:move31,41 E:size120,90 E:focus [visible1 update1:0,0-120,90] E:paint0,0-120,90 ",
+      "E:changing8120 E:changed8124 E:move31,41 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 ", NULL },
+    { "focus", "E:unfocus E:focus [visible1 update0:0,0-0,0] ", NULL,
+      "E:focus [visible1 update0:0,0-0,0] ", NULL },
+    { "grandchild", "G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 E:erase G:ncpaint G:erase G:changed1857 [visible1 update1:5,6-45,36 G visible1 update1] E:paint0,0-0,0 G:paint0,0-40,30 ", NULL,
+      "G:create G:size40,30 G:move5,6 G:show1,0 G:changing57 G:changed1857 [visible1 update0:0,0-0,0 G visible1 update1] G:ncpaint G:erase G:paint0,0-40,30 ", NULL },
+    { "parent hidden", "[visible0 update0:0,0-0,0 G visible0 update0] ", NULL, NULL, NULL },
+    { "invalidated, parent hidden", "[visible0 update0:0,0-0,0 G visible0 update0] ", NULL,
+      "[visible0 update1:0,0-120,90 G visible0 update0] ", NULL },
+    { "show, parent hidden", "E:show1,0 [visible0 update0:0,0-0,0 G visible0 update0] ", NULL,
+      "E:show1,0 [visible0 update1:0,0-120,90 G visible0 update0] ", NULL },
+    { "parent shown", "E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "top-level hidden", "[visible0 update0:0,0-0,0 G visible0 update0] ", NULL, NULL, NULL },
+    { "top-level shown", "E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "minimised", "[visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "restored", "E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] ", NULL,
+      "[visible1 update0:0,0-0,0 G visible1 update0] ", NULL },
+    { "parent moved", "[visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "parent resized", "[visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "click", "E:down60,50 [visible1 update0:0,0-0,0 G visible1 update0] ", NULL, NULL, NULL },
+    { "create hidden", "E:create E:size100,80 E:move11,21 [visible0 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "SetWindowPos shows it", "E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", "E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 ",
+      NULL, "E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 " },
+    { "cursor over it", "[visible1 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "moved under the cursor", "E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 ", NULL, NULL, NULL },
+    { "destroy", "E:show0,0 E:changing97 E:changed1897 E:destroy ", NULL, NULL, NULL },
+    { "top-level window", "[visible1 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "SetParent", "E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", "E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 E:changing57 E:ncpaint E:erase E:changed1857 [visible1 update1:0,0-100,80] E:paint0,0-100,80 ",
+      "E:show0,0 E:changing1 E:changed80d E:move10,20 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", NULL },
+    { "top-level window 2", "[visible1 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "SetParent, parent hidden", "E:show0,0 E:changing97 E:changed20001897 E:changing5 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] ", NULL,
+      "E:show0,0 E:changing1 E:changed80d E:move10,20 E:show1,0 [visible0 update0:0,0-0,0] ", NULL },
+    { "parent shown 2", "E:ncpaint E:erase E:paint0,0-100,80 [visible1 update0:0,0-0,0] ", NULL, NULL, NULL },
+    { "parent destroyed", "E:destroy ", NULL, NULL, NULL },
+    { "create in another parent", "E:create E:size100,80 E:move11,21 E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-100,80] E:ncpaint E:erase E:paint0,0-100,80 ", NULL, NULL, NULL },
+    { NULL, NULL, NULL, NULL, NULL }
+};
+/* the child's side runs cmd (after the host did its part) */
+static void step(const char *name, int cmd)
 {
     int i = nstep++;
     if (i >= STEPS) { CHECK(0, "STEPS"); exit(1); }
@@ -217,15 +290,20 @@ static void step(const char *name, int cmd, const char *fixed)
     for (t = GetTickCount(); mode && strcmp(hosts[1][i], hosts[0][i]) && GetTickCount() - t < limit; ) { MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT); host_line(hosts[1][i], sizeof hosts[1][i]); }
     strcpy(logs[mode][i], sh->log);
     if (getenv("EMBPAINT_LOG")) printf("%d %-28s %s| %s\n", mode, name, sh->log, hosts[mode][i]);
-    if (fixed) CHECK(!strcmp(sh->log, fixed), "%s, %s:\n   got  %s\n   want %s", name, mode ? "other process" : "other thread", sh->log, fixed);
+    for (const recorded *w = recs; w->name; w++) {
+        if (strcmp(w->name, name)) continue;
+        const char *want = clipped && w->win_clip ? w->win_clip : w->win, *t = clipped && w->t_clip ? w->t_clip : w->t;
+        if (!strcmp(sh->log, want)) break;
+        if (t && !strcmp(sh->log, t)) { if (!mode) printf("KNOWN DIFFERENCE " ROW ", %s%s:\n   got     %s\n   Windows %s\n", name, clipped ? ", parent with WS_CLIPCHILDREN" : "", sh->log, want); }
+        else CHECK(0, "%s, %s:\n   got     %s\n   Windows %s", name, mode ? "other process" : "other thread", sh->log, want);
+        break;
+    }
     if (mode) {
         CHECK(!strcmp(logs[1][i], logs[0][i]), "%s: a child of another process differs from one of this process:\n   got  %s\n   want %s", name, logs[1][i], logs[0][i]);
         CHECK(!strcmp(hosts[1][i], hosts[0][i]), "%s: the parent of a child of another process:\n   got  %s\n   want %s", name, hosts[1][i], hosts[0][i]);
     }
     sh->log[0] = host_log[0] = 0;
 }
-#define SHOWN(w, h) "E:show1,0 E:changing57 E:changed1857 [visible1 update1:0,0-" #w "," #h "] E:ncpaint E:erase E:paint0,0-" #w "," #h " "
-#define HIDDEN "E:show0,0 E:changing97 E:changed1897 [visible0 update0:0,0-0,0] "
 static void run_all(void)
 {
     for (int clip = 0; clip < 2; clip++) {
@@ -233,80 +311,76 @@ static void run_all(void)
         par = CreateWindowExW(0, L"embpainthost", L"p", WS_CHILD | WS_VISIBLE | (clip ? WS_CLIPCHILDREN : 0), 20, 30, 300, 200, top, NULL, NULL, NULL);
         CHECK(top && par, "host windows");
         pump();
-        host_log[0] = 0;
+        host_log[0] = 0; clipped = clip;
         sh->parent = N(par); sh->e = sh->g = 0;
-        step("create visible", K_CREATE, "E:create E:size100,80 E:move11,21 " SHOWN(100, 80));
-        step("hide", K_HIDE, HIDDEN);
-        step("show", K_SHOW, SHOWN(100, 80));
-        step("resize", K_RESIZE, "E:changing16 E:changed1016 E:size120,90 [visible1 update1:0,0-120,90] E:ncpaint E:erase E:paint0,0-120,90 ");
-        step("move", K_MOVE, "E:changing15 E:changed815 E:move31,41 [visible1 update0:0,0-0,0] ");
-        step("maximise", K_MAXIMIZE, NULL);
-        step("restore from maximised", K_RESTORE, NULL);
-        step("minimise", K_MINIMIZE, NULL);
-        step("restore from minimised", K_RESTORE, NULL);
+        step("create visible", K_CREATE);
+        step("IsWindowVisible", K_VISIBLE);
+        step("hide", K_HIDE);
+        step("show", K_SHOW);
+        step("resize", K_RESIZE);
+        step("move", K_MOVE);
+        step("maximise", K_MAXIMIZE);
+        step("restore from maximised", K_RESTORE);
+        step("minimise", K_MINIMIZE);
+        step("restore from minimised", K_RESTORE);
         SetForegroundWindow(top); SetFocus(top);
-        step("focus", K_FOCUS, NULL);
-        step("hide with the focus", K_HIDE, NULL);
-        step("show again", K_SHOW, NULL);
-        step("focus again", K_FOCUS, NULL);
-        step("minimise with the focus", K_MINIMIZE, NULL);
-        step("restore again", K_RESTORE, NULL);
-        step("grandchild", K_GRANDCHILD, NULL);
-        ShowWindow(par, SW_HIDE); step("parent hidden", K_STATE, NULL);
-        step("invalidated, parent hidden", K_INVALIDATE, NULL);
-        step("hide, parent hidden", K_HIDE, NULL);
-        step("show, parent hidden", K_SHOW, NULL);
-        asleep = 1; ShowWindow(par, SW_SHOW); step("parent shown", K_STATE, "E:ncpaint E:erase E:paint0,0-120,90 G:ncpaint G:erase G:paint0,0-40,30 [visible1 update0:0,0-0,0 G visible1 update0] ");
-        ShowWindow(top, SW_HIDE); step("top-level hidden", K_STATE, NULL);
-        asleep = 1; ShowWindow(top, SW_SHOW); step("top-level shown", K_STATE, NULL);
-        ShowWindow(top, SW_MINIMIZE); step("minimised", K_STATE, NULL);
-        ShowWindow(top, SW_RESTORE); step("restored", K_STATE, NULL);
-        MoveWindow(par, 10, 15, 300, 200, TRUE); step("parent moved", K_STATE, NULL);
-        MoveWindow(par, 10, 15, 320, 220, TRUE); step("parent resized", K_STATE, NULL);
+        step("focus", K_FOCUS);
+        SetFocus(top); step("focus taken back", K_STATE);
+        step("grandchild", K_GRANDCHILD);
+        ShowWindow(par, SW_HIDE); step("parent hidden", K_STATE);
+        step("invalidated, parent hidden", K_INVALIDATE);
+        step("hide, parent hidden", K_HIDE);
+        step("show, parent hidden", K_SHOW);
+        asleep = 1; ShowWindow(par, SW_SHOW); step("parent shown", K_STATE);
+        ShowWindow(top, SW_HIDE); step("top-level hidden", K_STATE);
+        asleep = 1; ShowWindow(top, SW_SHOW); step("top-level shown", K_STATE);
+        ShowWindow(top, SW_MINIMIZE); step("minimised", K_STATE);
+        ShowWindow(top, SW_RESTORE); step("restored", K_STATE);
+        MoveWindow(par, 10, 15, 300, 200, TRUE); step("parent moved", K_STATE);
+        MoveWindow(par, 10, 15, 320, 220, TRUE); step("parent resized", K_STATE);
         {
             POINT at = { 30 + 1 + 60, 40 + 1 + 50 }; ClientToScreen(par, &at); SetCursorPos(at.x, at.y);
             INPUT c[2] = { { INPUT_MOUSE }, { INPUT_MOUSE } };
             c[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN; c[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
             CHECK(SendInput(2, c, sizeof c[0]) == 2, "SendInput");
         }
-        step("click", K_STATE, NULL);
-        step("focus before destroy", K_FOCUS, NULL);
-        step("destroy", K_DESTROY, NULL);
-        step("create hidden", K_CREATE_HIDDEN, NULL);
-        step("SetWindowPos shows it", K_SWP_SHOW, NULL);
+        step("click", K_STATE);
+        step("destroy with a grandchild", K_DESTROY);
+        step("create hidden", K_CREATE_HIDDEN);
+        step("SetWindowPos shows it", K_SWP_SHOW);
         {
             POINT at = { 10 + 1 + 60, 20 + 1 + 50 }; ClientToScreen(par, &at); SetCursorPos(at.x, at.y);
         }
-        step("cursor over it", K_STATE, NULL);
-        step("moved under the cursor", K_NUDGE, "E:changing15 E:changed815 E:move14,24 [visible1 update0:0,0-0,0] E:mouse57,47 ");
-        step("destroy", K_DESTROY, NULL);
-        step("top-level window", K_TOPLEVEL, NULL);
-        step("SetParent", K_SETPARENT, NULL);
-        step("destroy", K_DESTROY, NULL);
+        step("cursor over it", K_STATE);
+        step("moved under the cursor", K_NUDGE);
+        step("destroy", K_DESTROY);
+        step("top-level window", K_TOPLEVEL);
+        step("SetParent", K_SETPARENT);
+        step("destroy", K_DESTROY);
         ShowWindow(par, SW_HIDE);
-        step("top-level window 2", K_TOPLEVEL, NULL);
-        step("SetParent, parent hidden", K_SETPARENT, NULL);
-        ShowWindow(par, SW_SHOW); step("parent shown 2", K_STATE, NULL);
-        DestroyWindow(par); step("parent destroyed", K_STATE, NULL);
+        step("top-level window 2", K_TOPLEVEL);
+        step("SetParent, parent hidden", K_SETPARENT);
+        ShowWindow(par, SW_SHOW); step("parent shown 2", K_STATE);
+        DestroyWindow(par); step("parent destroyed", K_STATE);
         par = CreateWindowExW(0, L"embpainthost", L"p", WS_CHILD | WS_VISIBLE, 20, 30, 300, 200, top, NULL, NULL, NULL);
-        sh->parent = N(par);
-        step("create in another parent", K_CREATE, NULL);
-        step("focus in another parent", K_FOCUS, NULL);
-        DestroyWindow(top); step("top-level destroyed with the focus in the child", K_STATE, NULL);
+        sh->parent = N(par); clipped = 0;
+        step("create in another parent", K_CREATE);
+        step("focus in another parent", K_FOCUS);
+        DestroyWindow(top); step("top-level destroyed with the focus in the child", K_STATE);
         pump();
     }
 }
-/* G of a third process in E of the second one: it paints again whenever something above it is shown again */
+/* E of the second process and G of a third one in it: both paint again whenever something above them is shown again */
 static void third_does(const char *name, BOOL seen)
 {
     DWORD t = GetTickCount();
     BOOL ok;
-    while (!(ok = seen ? strstr(sh->third, "G:paint0,0-40,30") != NULL : !IsWindowVisible(H(sh->g))) && GetTickCount() - t < 10000) { MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT); pump(); }
-    CHECK(ok, "third process, %s: %s; it got %s", name, seen ? "no WM_PAINT" : "still visible", sh->third);
-    CHECK(IsWindowVisible(H(sh->g)) == seen, "third process, %s: IsWindowVisible", name);
-    if (!seen) { Sleep(30); CHECK(!strstr(sh->third, "paint"), "third process, %s: painted while hidden: %s", name, sh->third); }
-    if (getenv("EMBPAINT_LOG")) printf("3 %-28s %s\n", name, sh->third);
-    sh->third[0] = 0;
+    while (!(ok = seen ? strstr(sh->third, "G:paint0,0-40,30") && strstr(sh->log, "E:paint0,0-100,80") : !IsWindowVisible(H(sh->g)) && !IsWindowVisible(H(sh->e))) && GetTickCount() - t < 10000) { MsgWaitForMultipleObjects(0, NULL, FALSE, 5, QS_ALLINPUT); pump(); }
+    CHECK(ok, "third process, %s: %s; they got %s| %s", name, seen ? "no WM_PAINT" : "still visible", sh->log, sh->third);
+    CHECK(IsWindowVisible(H(sh->g)) == seen && IsWindowVisible(H(sh->e)) == seen, "third process, %s: IsWindowVisible", name);
+    if (!seen) { Sleep(30); CHECK(!strstr(sh->third, "paint") && !strstr(sh->log, "paint"), "third process, %s: painted while hidden: %s| %s", name, sh->log, sh->third); }
+    if (getenv("EMBPAINT_LOG")) printf("3 %-28s %s| %s\n", name, sh->log, sh->third);
+    sh->log[0] = sh->third[0] = 0;
 }
 static void run_third(const char *exe, const char *name)
 {
@@ -324,6 +398,13 @@ static void run_third(const char *exe, const char *name)
     ShowWindow(par, SW_SHOW); third_does("parent shown", TRUE);
     ShowWindow(top, SW_HIDE); third_does("top-level hidden", FALSE);
     ShowWindow(top, SW_SHOW); third_does("top-level shown", TRUE);
+    /* WS_VISIBLE without ShowWindow. Bug: told that the parent is hidden, the child never heard that it shows again */
+    SendMessageW(par, WM_SETREDRAW, FALSE, 0); SetWindowPos(top, NULL, 41, 50, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    third_does("parent without redraw, a window moved", FALSE);
+    SendMessageW(par, WM_SETREDRAW, TRUE, 0); third_does("parent with redraw", TRUE);
+    LONG st = GetWindowLongW(par, GWL_STYLE);
+    SetWindowLongW(par, GWL_STYLE, st & ~WS_VISIBLE); third_does("parent's style hidden", FALSE);
+    SetWindowLongW(par, GWL_STYLE, st); third_does("parent's style visible", TRUE);
     kid_do("third process", K_HIDE); third_does("child hidden", FALSE);
     kid_do("third process", K_SHOW); third_does("child shown", TRUE);
     kid_do("third process", K_DESTROY);

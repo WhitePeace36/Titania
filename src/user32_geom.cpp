@@ -1919,24 +1919,6 @@ static WINAPI TT_NOSP HWND tt_GetFocus(void)
         return get_focus_slow(NULL, NULL);
     return NULL;
 }
-/* SetFocus on another process's window that has a child of ours: parent and child threads share their input, so its
- * process gives it the focus (bug: refused, so a browser's window kept the focus when it was hidden or destroyed) */
-static HWND focus_foreign_parent(HWND h, DWORD my_tid)
-{
-    HWND o = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
-    tt_window *ow = tt_window_get(o);
-    bool mine = ow && own_input_queue(ow);
-    if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)(mine ? o : NULL))) return NULL;
-    if (!xcall(h, XC_SETFOCUS, 0, 0, 0, 0, NULL, true)) return NULL;
-    HWND bg = bg_focus_swap_queue(my_tid, NULL);
-    if (!mine || !__atomic_compare_exchange_n(&focus_hwnd, &o, (HWND)NULL, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) o = bg;
-    else if (HWND oe = embed_root(ow)) tt_xembed_focus(oe, NULL, false);
-    ow = tt_window_get(o);
-    if (!ow || ow->destroyed) return NULL;
-    send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
-    tt_imm_focus_changed(o, NULL);
-    return o;
-}
 WINAPI HWND tt_user32::tt_SetFocus(HWND h)
 {
     DWORD my_tid = (DWORD)tt_ensure_thread()->tid;
@@ -1974,7 +1956,6 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     if (h == tt_GetDesktopWindow()) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     tt_window *nw = tt_window_get(h);
     if (nw) { if (!own_input_queue(nw)) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; } }
-    else if (POINT at; tt_xembed_origin(h, &at)) return focus_foreign_parent(h, my_tid);   /* (h has a child of ours) */
     else if (!tt_xembed_owns_child(h)) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return NULL; }
     HWND cur_act0 = __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE);
     bool fg_mine0 = fg_owned_by_me(cur_act0) && fg_allowed();
@@ -2840,7 +2821,7 @@ WINAPI LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool uni
         w = tt_window_get(h);
         if (!w) return old;
         sync_toplevel(w); embed_sync(w);   /* WS_CHILD under another process's window: embedded now (or no more) */
-        if (changed & WS_DISABLED) tt_xembed_relayout();
+        if (changed & (WS_DISABLED | WS_VISIBLE)) tt_xembed_relayout();
         if ((w = tt_window_get(h))) {
             ss.styleOld = (DWORD)old;
             ss.styleNew = w->style;

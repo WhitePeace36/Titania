@@ -507,6 +507,7 @@ static WINAPI __attribute__((noinline)) LRESULT def_wndproc_w_slow(HWND h, UINT 
             w->style &= ~WS_VISIBLE;
         }
         embed_sync(w);
+        if (wp) tt_xembed_relayout();   /* what another window's move hid under it shows again; FALSE leaves the picture on screen */
         return 0;
     }
     case WM_NCACTIVATE: return TRUE;

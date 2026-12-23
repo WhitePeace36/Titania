@@ -1908,16 +1908,6 @@ HWND tt_xembed_activate(HWND top, bool active)
     tt_wl_unlock();
     return r;
 }
-/* a window of process pid is embedded in our window h */
-bool tt_xembed_has_child(HWND h, pid_t pid)
-{
-    if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
-    bool yes = false;
-    tt_wl_lock();
-    for (embed *e : embeds) yes |= !e->dead && !e->outer && e->parent == h && e->pid == pid;
-    tt_wl_unlock();
-    return yes;
-}
 bool tt_xembed_owns_child(HWND h)
 {
     if (!__atomic_load_n(&nembeds, __ATOMIC_RELAXED)) return false;
