@@ -84,6 +84,7 @@ struct whandle {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     whandle *parent = nullptr;
     bool async = false, closed = false, closing_worker = false;
+    bool left = false;   /* an exception or a jump left a status callback of a synchronous call */
     status_cb cb = nullptr; DWORD mask = 0; DWORD_PTR ctx = 0;
     DWORD resolve_ms = ~0u /* run1/sweep111 q1440.winhttp.1fresh.* */, connect_ms = 60000, send_ms = 30000, recv_ms = 30000;
     DWORD resp_ms = 90000;   /* RECEIVE_RESPONSE_TIMEOUT as set; read with resp_timeout() */
@@ -253,7 +254,13 @@ void notify(whandle *h, DWORD status, void *info, DWORD len)
     DWORD mask = h->mask;
     DWORD_PTR ctx = h->ctx;
     pthread_mutex_unlock(&h->mu);
-    if (cb && (mask & status)) { tt::AppCall app; cb(h->self, ctx, status, info, len); }
+    if (cb && (mask & status)) {
+        tt::AppCall app;
+        /* the call that was left keeps the handle on Windows 11: WinHttpCloseHandle works, HANDLE_CLOSING never comes (recorded
+         * for synchronous requests) */
+        tt::SharedUndo on_unwind(h->async ? nullptr : h, [](void *p) { if (p) __atomic_store_n(&((whandle *)p)->left, true, __ATOMIC_RELEASE); });
+        cb(h->self, ctx, status, info, len);
+    }
 }
 void created(whandle *h) { void *self = h->self; notify(h, 0x400 /* HANDLE_CREATED */, &self, sizeof self); }
 DWORD map_err(tt_http_err e)
@@ -1272,6 +1279,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         if (!wait_sent(h.get(), first)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
         DWORD n = (DWORD)tt_http_up_sent(h->req);
         notify(h.get(), 0x20 /* REQUEST_SENT */, &n, sizeof n);
+        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1420,8 +1428,7 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
         if (h->req->follow && !eff.empty() && canonical_http_url(eff) != canonical_http_url(h->url)) {
             if (!wh_notify_redirect_hop(h.get(), n, eff)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
         }
-        notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
-        if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17)); return FALSE; }
+        notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);   /* closed in this callback: TRUE (recorded on Windows 11), unlike the others */
         tt_set_last_error(0);
         return TRUE;
     }
@@ -1493,7 +1500,7 @@ static BOOL finish_async_inline(whandle *hp, WinHttpInlineStrand &strand, int ma
     if (winhttp_cb_depth < max_depth) {
         tt_set_last_error(0);
         {
-            tt::UnwindUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); });   /* an exception out of the status callback */
+            tt::SharedUndo strand_unwind(strand.claimed, [](void *w) { if (w) ((tt_http_worker *)w)->leave_inline(); }, false);   /* an exception out of the status callback (not at the thread's end: it can call the program) */
             WinHttpDepthGuard dg(winhttp_cb_depth);
             fn();
         }
@@ -2400,7 +2407,7 @@ static WINAPI BOOL tt_WinHttpCloseHandle(void *hh)
     pthread_mutex_unlock(&h->mu);
     auto release = [h, w] {
         void *self = h->self;
-        notify(h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);   /* the handle's last callback */
+        if (!__atomic_load_n(&h->left, __ATOMIC_ACQUIRE)) notify(h, 0x800 /* HANDLE_CLOSING */, &self, sizeof self);   /* the handle's last callback */
         delete w;
         unref(h);
     };
