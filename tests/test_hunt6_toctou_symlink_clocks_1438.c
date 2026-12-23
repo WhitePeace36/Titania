@@ -756,6 +756,9 @@ static void test_recycle_bin_symlinks(void)
     unix_to_z_win(trash_u, trash_w, MAX_PATH * 2);
     wsprintfW(files_w, L"%s\\files", trash_w);
     wsprintfW(info_w, L"%s\\info", trash_w);
+    for (WCHAR *p = trash_w + 3; (p = wcschr(p, L'\\')) != NULL; p++) {   /* a fresh home has no .local/share */
+        *p = 0; CreateDirectoryW(trash_w, NULL); *p = L'\\';
+    }
     CreateDirectoryW(trash_w, NULL);
     CreateDirectoryW(files_w, NULL);
     CreateDirectoryW(info_w, NULL);
