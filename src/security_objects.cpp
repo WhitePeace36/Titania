@@ -820,6 +820,18 @@ DWORD tt_file_xattr_access_check(const char *upath, bool is_dir, DWORD desired, 
     if (err || sd.size() < 20) return 0;
     DWORD g = 0;
     DWORD e = object_access((const SD_ *)sd.data(), desired, &file_mapping, &g);
+    if (e == ERROR_ACCESS_DENIED && (map_generic(desired, &file_mapping) & 0x00010000 /* DELETE */)) {
+        /* NTFS: DELETE comes from the folder too, by its FILE_DELETE_CHILD; the file must still grant the rest and the
+         * SYNCHRONIZE that CreateFile adds (sweep168, q1440.refused.token.*) */
+        std::string path = upath;
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        const std::string up = parent_dir(path);
+        std::vector<BYTE> dir = up.empty() ? std::vector<BYTE>() : file_sd(-1, up.c_str(), 0x17, &err, 1);
+        DWORD child = 0;
+        if (!err && dir.size() >= 20 && !object_access((const SD_ *)dir.data(), 0x40 /* FILE_DELETE_CHILD */, &file_mapping, &child))
+            e = object_access((const SD_ *)sd.data(), (map_generic(desired, &file_mapping) & ~0x00010000u) | 0x00100000, &file_mapping, &g);
+        g |= 0x00010000;
+    }
     if (!e && granted_out) *granted_out = g;
     return e;
 }
