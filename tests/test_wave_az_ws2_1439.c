@@ -131,12 +131,12 @@ static void test_raw_socket_parity(void)
                 CHECK(rc == 0 && WSAGetLastError() == 0, "v6 raw setsockopt(%d) rc=%d err=%d", v6_raw_opts[i], rc, WSAGetLastError());
             }
         }
-        /* Default AF_INET6 SOCK_RAW has emulated IPV6_V6ONLY==1 -> IPPROTO_IP/IP_TTL get==128 and set==WSAEINVAL */
+        /* Default AF_INET6 SOCK_RAW has emulated IPV6_V6ONLY==1 -> IPPROTO_IP/IP_TTL get==128, and a set is taken (Win11 26100, :139) */
         DWORD ttl = 0; int tlen = sizeof(ttl);
         CHECK(!getsockopt(raw6, IPPROTO_IP, IP_TTL, (char *)&ttl, &tlen) && ttl == 128,
               "v6 raw default IP_TTL get=%lu err=%d", (unsigned long)ttl, WSAGetLastError());
         ttl = 64;
-        CHECK(setsockopt(raw6, IPPROTO_IP, IP_TTL, (char *)&ttl, sizeof(ttl)) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
+        CHECK(setsockopt(raw6, IPPROTO_IP, IP_TTL, (char *)&ttl, sizeof(ttl)) == 0,
               "v6 raw default IP_TTL set err=%d", WSAGetLastError());
         /* IPV6_V6ONLY toggles while unbound, fails with WSAEINVAL once bound */
         BYTE b = 0; int bl = sizeof(b);

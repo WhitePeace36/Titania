@@ -228,7 +228,7 @@ static void test_winsock_before_startup(void)
           WSAGetLastError() == WSANOTINITIALISED,
           "WSAGetServiceClassNameByClassIdW uninit safe=%d", WSAGetLastError());
     CHECK(WSAGetServiceClassInfoW((LPGUID)(uintptr_t)0x1000, (LPGUID)(uintptr_t)0x1000, &len, NULL) == SOCKET_ERROR &&
-          WSAGetLastError() == WSANOTINITIALISED,
+          WSAGetLastError() == WSAEINVAL,   /* the NULL buffer first (Win11 26100, wave_874:230) */
           "WSAGetServiceClassInfoW uninit safe=%d", WSAGetLastError());
     CHECK(WSAGetServiceClassInfoW(NULL, NULL, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL,
           "WSAGetServiceClassInfoW zero_all=%d", WSAGetLastError());

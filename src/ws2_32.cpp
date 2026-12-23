@@ -390,6 +390,7 @@ bool tt_ws2::user_writable(void *p, size_t n) { return user_probe(p, n, true); }
 /* validate a WSABUF array before any element is read; the 1M bound keeps the iovec copy's size sane on i386 */
 bool tt_ws2::bufs_ok(const WSABUF *b, DWORD n, const tt_sock *s)
 {
+    if (n > UINT32_MAX / sizeof(WSABUF)) { set_wsa(WSAEINVAL); return false; }   /* the array's size does not fit a ULONG (Win11 26100) */
     if (n && !b) { set_wsa(WSAEFAULT); return false; }
     /* shortcut: a datagram must go in one call, so more than IOV_MAX buffers fail; coalesce into a bounce buffer if a program needs it */
     if (n > (1u << 20) || (n > TT_IOV_MAX && s->type != SOCK_STREAM)) { set_wsa(WSAENOBUFS); return false; }
@@ -1472,7 +1473,6 @@ static bool udp_icmp_recv_pending(tt_sock *s)
     if (s->type != SOCK_DGRAM) return false;
     if (!__atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED)) return false;
     if (!__atomic_exchange_n(&s->udp_reset_pending, false, __ATOMIC_ACQ_REL)) return false;
-    if (!__atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED)) return false;
     errno = ECONNRESET;
     return true;
 }
@@ -1482,18 +1482,18 @@ static bool udp_icmp_recv_pending(tt_sock *s)
 bool tt_ws2::udp_poll_err(tt_sock *s, int fd)
 {
     udp_note(s, udp_errq_take(fd, 0).cls);
-    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED) && __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
+    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED);
 }
 bool tt_ws2::udp_readable_pending(const tt_sock *s)
 {
-    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED) && __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
+    return __atomic_load_n(&s->udp_reset_pending, __ATOMIC_RELAXED);
 }
 /* a receive failed with err: 1 report ECONNRESET, 0 ignore it and receive again, -1 a real error */
 static int udp_icmp_recv(tt_sock *s, int fd, int err)
 {
     if (!is_udp(s) || err == EAGAIN || err == EINTR) return -1;
     udp_errs u = udp_errq_take(fd, err);   /* an ICMP error was taken (sk_err): its error-queue copy goes too */
-    if (err == ECONNREFUSED || (u.cls & UE_RESET)) { __atomic_store_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED); return __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED) ? 1 : 0; }
+    if (err == ECONNREFUSED || (u.cls & UE_RESET)) return __atomic_exchange_n(&s->udp_reset_pending, false, __ATOMIC_RELAXED) || __atomic_load_n(&s->udp_connreset, __ATOMIC_RELAXED);
     return u.icmp_match && !u.local_match ? 0 : -1;
 }
 /* NTSTATUS a failed receive completes with: Windows ends a UDP receive the ICMP port unreachable reset with
@@ -2312,7 +2312,10 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                            const sockaddr_storage *to, socklen_t tolen, const char *ctl, size_t ctl_len,
                            WSAOV *ov, void *cb, DWORD *bytes, bool cb_ex)
 {
-    if (!bufs_ok(bufs, n, s)) return SOCKET_ERROR;
+    if (!bufs_ok(bufs, n, s)) {
+        if (!stream_require_connected(s, s->o->u.file.fd)) set_wsa(WSAENOTCONN);   /* checked before the array (Win11 26100) */
+        return SOCKET_ERROR;
+    }
     if (s->type == SOCK_DGRAM && !tolen && s->state != ST_CONNECTED) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }

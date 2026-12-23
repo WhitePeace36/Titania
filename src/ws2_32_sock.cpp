@@ -634,11 +634,13 @@ static WINAPI int tt_shutdown(SOCKET h, int how)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->ctx_stale, __ATOMIC_RELAXED)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }   /* before SO_UPDATE_*_CONTEXT, even before how */
-    if (how < 0 || how > 2) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_STREAM) {
+    if (r.s->type == SOCK_STREAM) {   /* the connection before how (Win11 26100) */
         if (r.s->state == ST_LISTENING) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
         sockaddr_storage ss; socklen_t sl = sizeof ss;
         if (r.s->state != ST_CONNECTED && getpeername(r.fd, (sockaddr *)&ss, &sl)) { set_wsa(WSAENOTCONN); return SOCKET_ERROR; }
+    }
+    if (how < 0 || how > 2) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_STREAM) {
         /* On Windows, SD_RECEIVE only rejects new recv() calls with WSAESHUTDOWN while letting
          * already-queued overlapped WSARecv finish and keeping getpeername() valid. Calling Linux
          * shutdown(SHUT_RD) triggers false POLLHUP/FD_CLOSE and breaks getpeername() after SHUT_RDWR. */
@@ -1066,7 +1068,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { set_wsa(e); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = ss.ss_family == AF_UNIX;
         pthread_mutex_unlock(&r.s->m);
     }
     /* an IPv4 address on a UDP socket for IPv6 only (the host says ENETUNREACH). TCP is not recorded. */
@@ -1630,7 +1632,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
     }
     /* Win11: IP_TTL on an IPv6-only socket is WSAEINVAL (getsockopt reads back the hop limit) */
-    if (level == 0 && opt == 4 && v6_only(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (level == 0 && opt == 4 && r.s->type != SOCK_RAW && v6_only(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     int ho = d->ho, kind = d->kind;
     bool v6_emu = (level == 41 && r.s->family == AF_INET);
     bool sol_bool = (d->flags & OF_SOL_BOOL) != 0;
@@ -1662,6 +1664,11 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         }
         int bv = v != 0;
         return sso(s, IPPROTO_IPV6, IPV6_V6ONLY, &bv, sizeof bv);
+    }
+    if (level == 0 && opt == 4 && r.s->family == AF_INET6 && r.s->type == SOCK_RAW) {   /* a raw socket takes it also when IPv6-only (Win11 26100); the host has no IPv4 TTL there */
+        if (v < 0 || v > 255) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        emu_set(r.s, 0, 4, v ? v : 128);
+        return 0;
     }
     if (v6_emu) {
         if (opt == 12 || opt == 13) {   /* IPV6_ADD/DROP_MEMBERSHIP */
@@ -1826,10 +1833,13 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     }
     case 14: {
         int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT;
-        return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p);
+        if (sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p)) return SOCKET_ERROR;
+        emu_set(r.s, 0, 14, 1);
+        return 0;
     }
     case 71: {
-        if (v < 1 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (v < 1 || v > 3 || emu_get(r.s, 0, 14)) {   /* not after IP_DONTFRAGMENT was set, to either value (Win11 26100) */
+            set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         int p = pmtud_in(v);
         if (sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p)) return SOCKET_ERROR;
         emu_set(r.s, 0, 71, v);
@@ -1926,6 +1936,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         }
         return put_val(ev);
     }
+    if (int ttl; level == 0 && opt == 4 && r.s->family == AF_INET6 && r.s->type == SOCK_RAW && emu_find(r.s, 0, 4, &ttl)) return put_val(ttl);
     if (level == 0 && opt == 4 && v6_only(r.s, s)) { level = 41; hl = IPPROTO_IPV6; ho = IPV6_UNICAST_HOPS; }   /* IP_TTL: the hop limit */
     int v = 0;
     switch (kind) {
@@ -1964,11 +1975,12 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
                         r.s->peer_len = 0;   /* (connect() kept the target for getpeername) */
                         r.s->afd_mute = 0;
                         update_interest(r.s);
+                        if (r.s->err_told) v = 0;
                     }
                 } else if (r.s->peek_err) {
                     v = errno_to_wsa(r.s->peek_err);
                     r.s->peek_err = 0;
-                } else if (r.s->errs[4]) {
+                } else if (!r.s->err_told) {
                     v = r.s->errs[4];
                 }
                 pthread_mutex_unlock(&r.s->m);
@@ -1977,14 +1989,13 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
                 if (v) v = errno_to_wsa(v);
             }
             if (!v) {
-                int ev = 0;
-                if (emu_find(r.s, 0xFFFF, 0x1007, &ev) && ev) { v = ev; emu_set(r.s, 0xFFFF, 0x1007, 0); }
+                (void)emu_find(r.s, 0xFFFF, 0x1007, &v);   /* a value setsockopt stored stays, reading does not clear it (Win11 26100) */
             }
         } else if (hl == SOL_SOCKET && ho == SO_BROADCAST) v = __atomic_load_n(&r.s->so_broadcast, __ATOMIC_RELAXED);   /* not the host option (sock_connect) */
         else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v))
-            v = ho == SO_SNDBUF && r.s->type == SOCK_STREAM ? 0x20000 : 65536;   /* Windows' defaults (Win11 26100: TCP sends 128 KiB) */
+            v = is_udp(r.s) || (ho == SO_SNDBUF && r.s->type == SOCK_STREAM) ? 0x20000 : 65536;   /* Windows' defaults (Win11 26100: UDP both, TCP sends 128 KiB) */
         if (stream_tos(r.s, hl, ho)) emu_find(r.s, level, opt, &v);
         int set = 0;
         if (is_ttl_opt(level, opt) && !(emu_find(r.s, level, opt, &set) && set)) v = 128;   /* Windows' DefaultTTL, Linux's is 64 */
@@ -2276,15 +2287,9 @@ static WINAPI int tt_select(int nfds, WS_FD_SET *rs, WS_FD_SET *ws, WS_FD_SET *e
     int64_t timeout_ns = -1;
     if (tv) {
         if (!user_readable(tv, sizeof *tv)) return fault();
-        if (tv->tv_sec < 0 || tv->tv_usec < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
-        constexpr int64_t MAX_SEC = (INT64_MAX / 1000000000LL) - 1;
-        int64_t sec = tv->tv_sec, usec = tv->tv_usec;
-        if (sec >= MAX_SEC) timeout_ns = INT64_MAX;
-        else {
-            int64_t ns = sec * 1000000000LL;
-            int64_t uns = usec > (INT64_MAX - ns) / 1000LL ? (INT64_MAX - ns) : usec * 1000LL;
-            timeout_ns = ns + uns;
-        }
+        if (tv->tv_sec >= 0 && tv->tv_usec < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        /* negative seconds are over at once, no error (Win11 26100); two LONGs do not overflow this */
+        timeout_ns = std::max<int64_t>(tv->tv_sec * 1000000000LL + tv->tv_usec * 1000LL, 0);
     }
     /* poll() avoids FD_SETSIZE limits; rebuild Windows' arrays afterwards */
     pollfd psmall[8]; std::vector<pollfd> pbig;
@@ -2600,6 +2605,8 @@ static inline __attribute__((always_inline)) int wsa_send_to(SOCKET h, WSABUF *b
     if (ov && !user_writable(ov, sizeof *ov)) return fault();
     iov_list v;
     if (!v.set(r.s, bufs, n)) {
+        settle_connect(r.s, r.fd);
+        if (r.s->type == SOCK_STREAM && r.s->state != ST_CONNECTED) set_wsa(WSAENOTCONN);   /* checked before the array (Win11 26100) */
         if (dbg_send) trace_wsa_send(h, r.fd, n, dbg_total, ov, SOCKET_ERROR, true, 0, wsa_error, dbg_head, dbg_head_n);
         return SOCKET_ERROR;
     }

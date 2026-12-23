@@ -50,14 +50,14 @@ static void getnameinfo_clears_error(void)
     CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, sizeof serv, 0) && !strcmp(serv, "http"), "80: %s", serv);
     a.sin_port = htons(1);
     CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, sizeof serv, 0) && !strcmp(serv, "1"), "1: %s", serv);
-    /* a service name that does not fit: WSAEFAULT, the buffer untouched; one that just fits */
+    /* a service name that does not fit: ERROR_INSUFFICIENT_BUFFER, its first characters without a NUL (Win11 26100, wave_1102:56/60); one that just fits */
     a.sin_port = htons(80);
-    strcpy(serv, "xy");
-    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == WSAEFAULT && WSAGetLastError() == WSAEFAULT && !strcmp(serv, "xy"), "short service buffer: %s", serv);
+    memcpy(serv, "xy\0p", 5);
+    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == ERROR_INSUFFICIENT_BUFFER && WSAGetLastError() == ERROR_INSUFFICIENT_BUFFER && !strcmp(serv, "http"), "short service buffer: %s", serv);
     a.sin_port = htons(9535);
     CHECK(!getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 4, 0) && !strcmp(serv, "man"), "9535 in 4 bytes: %s", serv);
     a.sin_port = htons(12345);
-    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == WSAEFAULT, "short number buffer");
+    CHECK(getnameinfo((struct sockaddr *)&a, sizeof a, NULL, 0, serv, 3, 0) == ERROR_INSUFFICIENT_BUFFER && WSAGetLastError() == ERROR_INSUFFICIENT_BUFFER, "short number buffer");
     /* failure: still sets it */
     CHECK(getnameinfo(NULL, sizeof a, host, sizeof host, NULL, 0, 0) == WSAEFAULT && WSAGetLastError() == WSAEFAULT, "NULL address");
 }
@@ -251,7 +251,7 @@ static void afd_overlapped(SOCKET lis)
     closesocket(sock); closesocket(acc);
     /* misuse: a port handle that is not a port */
     ci.port = h;
-    CHECK(pSetInfo(h, &io, &ci, sizeof ci, 30) == (NTSTATUS)0xC0000024, "not a port");
+    CHECK(pSetInfo(h, &io, &ci, sizeof ci, 30) == (NTSTATUS)0xC000000D, "not a port, for a file that has one");   /* the file is looked at first (Win11 26100, wave_1102:254) */
     CloseHandle(h); CloseHandle(h2);
 }
 

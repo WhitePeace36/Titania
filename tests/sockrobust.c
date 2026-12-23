@@ -189,7 +189,7 @@ static void close_wakes_blocked(void)
         CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);   /* really blocked */
         CHECK(!closesocket(b.s));
         CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
-        CHECK(b.ret == SOCKET_ERROR && b.err == WSAEINTR);
+        CHECK(b.ret == SOCKET_ERROR && b.err == (kind ? WSAECONNABORTED : WSAEINTR));   /* (Win11 26100, sockrobust:191) */
         CloseHandle(t);
         if (c != INVALID_SOCKET) closesocket(c);
     }
@@ -216,7 +216,7 @@ static void last_close_wakes_blocked(void)
     CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);
     CHECK(CloseHandle((HANDLE)s));
     CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
-    CHECK(b.ret == SOCKET_ERROR && b.err == WSAEINTR);
+    CHECK(b.ret == SOCKET_ERROR && b.err == WSAECONNABORTED);   /* (Win11 26100, sockrobust:218) */
     CloseHandle(t); closesocket(c);
 
     tcp_pair(&c, &s);
@@ -258,7 +258,7 @@ static void close_race(void)
         closesocket(race_sock);
         SOCKET x = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);   /* takes the fd just freed */
         if (WaitForSingleObject(race_done, 3000) != WAIT_OBJECT_0) { printf("close race: recv still blocked at iteration %d\n", i); hung = 1; send(c, "x", 1, 0); }
-        else CHECK(race_ret == SOCKET_ERROR && (race_err == WSAEINTR || race_err == WSAENOTSOCK));
+        else CHECK(race_ret == SOCKET_ERROR && (race_err == WSAECONNABORTED || race_err == WSAENOTSOCK));
         closesocket(x); closesocket(c);
     }
     CHECK(!hung);
@@ -582,7 +582,7 @@ static void udp_unconnected_unreachable(void)
             closesocket(peer); closesocket(u);
         }
     }
-    /* switching SIO_UDP_CONNRESET off drops what is queued */
+    /* switching SIO_UDP_CONNRESET off keeps the reset that is queued, once (Win11 26100, sockrobust:592/593) */
     SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
     struct sockaddr_in to = loopback(unused_udp_port()); BOOL off = FALSE; DWORD size; char b[8];
     CHECK(!ioctlsocket(u, FIONBIO, &one));
@@ -590,7 +590,8 @@ static void udp_unconnected_unreachable(void)
     Sleep(50);
     CHECK(!WSAIoctl(u, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &size, NULL, NULL));
     fd_set rs; FD_ZERO(&rs); FD_SET(u, &rs); struct timeval tv = { 0, 50000 };
-    CHECK(select(0, &rs, NULL, NULL, &tv) == 0);
+    CHECK(select(0, &rs, NULL, NULL, &tv) == 1);
+    EXPECT_ERR(recv(u, b, sizeof b, 0), WSAECONNRESET);
     EXPECT_ERR(recv(u, b, sizeof b, 0), WSAEWOULDBLOCK);
     closesocket(u);
 }
@@ -1217,7 +1218,7 @@ static void buffer_arrays(void)
     DWORD sent = 0, got = 0, flags = 0; char buf[64];
     EXPECT_ERR(WSASend(u, null_ptr, 1, &sent, 0, NULL, NULL), WSAEFAULT);
     WSABUF one = { 4, "abcd" };
-    EXPECT_ERR(WSASend(u, &one, 0x7fffffff, &sent, 0, NULL, NULL), WSAENOBUFS);   /* bug: the vector allocation aborted */
+    EXPECT_ERR(WSASend(u, &one, 0x7fffffff, &sent, 0, NULL, NULL), WSAEINVAL);   /* bug: the vector allocation aborted (Win11 26100: as wave_950:66) */
     /* more buffers than the small array: one datagram, in order */
     WSABUF many[20]; char parts[20][2];
     for (int i = 0; i < 20; i++) { parts[i][0] = (char)('a' + i); many[i].buf = parts[i]; many[i].len = 1; }
@@ -1455,14 +1456,16 @@ static void select_large_and_timeval(void)
     tv.tv_sec = 0; tv.tv_usec = 100000;
     r = select(0, NULL, (fd_set *)&ws, NULL, &tv);
     CHECK(r == N && ws.fd_count == N && __WSAFDIsSet(socks[79], (fd_set *)&ws) != 0);
-    /* negative timeval must fail immediately with WSAEINVAL instead of infinite wait */
+    /* a negative timeval is no infinite wait: negative seconds are over at once without an error (Win11 26100,
+     * test_opt_ws2_select_1440:143), negative microseconds alone fail with WSAEINVAL */
     static const struct timeval bad_tvs[] = {
         { -1, 0 }, { 0, -1 }, { -1, -1 }, { INT_MIN, 0 }, { 0, INT_MIN }, { -5, 500000 }
     };
     for (unsigned i = 0; i < sizeof bad_tvs / sizeof *bad_tvs; i++) {
         fd_set r1; FD_ZERO(&r1); FD_SET(socks[1], &r1);
         struct timeval btv = bad_tvs[i];
-        EXPECT_ERR(select(0, &r1, NULL, NULL, &btv), WSAEINVAL);
+        if (btv.tv_sec < 0) { DWORD t = GetTickCount(); CHECK(select(0, &r1, NULL, NULL, &btv) == 0 && !r1.fd_count && GetTickCount() - t < 1000); }
+        else EXPECT_ERR(select(0, &r1, NULL, NULL, &btv), WSAEINVAL);
     }
     /* huge positive timeval must not overflow 32-bit ms into negative/infinite or WSAEINVAL */
     static const struct timeval big_tvs[] = {

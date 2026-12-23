@@ -105,7 +105,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     if (ss.ss_family == AF_UNIX) if (int e = un_path_in(ss, n, &uh)) { free(sbuf); set_wsa(e); return FALSE; }
     if (__atomic_load_n(&r.s->state, __ATOMIC_ACQUIRE) == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
-        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0;
+        __atomic_store_n(&r.s->errs[4], 0, __ATOMIC_RELEASE); r.s->connect_err = 0; r.s->peek_err = 0; r.s->err_told = true;
         pthread_mutex_unlock(&r.s->m);
     }
     int rc = sock_connect(r.s, r.fd, (sockaddr *)&ss, n);
@@ -201,7 +201,7 @@ static bool xmit_connected(sref &r)
 }
 /* a file handle's own fd for the operation, from offset `off` (-1: the file pointer; with zero_is_pointer, 0 on a
  * synchronous file handle too, as AFD's TransmitFile does); len 0: to the end */
-static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, tt::Ref *keep = nullptr, bool zero_is_pointer = false)
+static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, bool zero_is_pointer = false)
 {
     tt::Ref f = tt::handle(file, TT_OBJ_FILE);
     if (!f || f->u.file.fd < 0 || f->u.file.sock || f->u.file.pipe || f->u.file.is_dir) { set_wsa(WSAEINVAL); return false; }
@@ -213,12 +213,11 @@ static bool xmit_file_seg(HANDLE file, int64_t off, uint64_t len, xmit_seg *x, t
     x->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (x->fd < 0) { set_wsa(WSAENOBUFS); return false; }
     x->off = (off_t)off; x->len = len && len < avail ? len : avail;
-    if (keep) *keep = std::move(f);
     return true;
 }
 typedef struct { void *Head; DWORD HeadLength; void *Tail; DWORD TailLength; } WS_TRANSMIT_FILE_BUFFERS;
 /* TransmitFile: head buffer, the file (from the OVERLAPPED's offset, else the file pointer, which
- * then moves past what was sent; offset 0 of a synchronous file handle is its file pointer), tail buffer;
+ * stays where it is (Win11 26100); offset 0 of a synchronous file handle is its file pointer), tail buffer;
  * TF_DISCONNECT/TF_REUSE_SOCKET end the connection (bug: it was not implemented). A byte count past the end
  * of the file fails with WSAEINVAL and sends nothing (Win11 26100: an overlapped call pends and completes so) */
 static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_send, WSAOV *ov, void *buffers, DWORD flags)
@@ -241,11 +240,10 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     op->kind = OP_XMIT; op->xflags = flags;
     if (has_b && bsnap.Head && bsnap.HeadLength) { xmit_seg x; x.buf = (const char *)bsnap.Head; x.len = bsnap.HeadLength; op->segs.push_back(x); }
-    tt::Ref file_ref;
     if (file) {
         xmit_seg x;
         int64_t off = ov ? (int64_t)(((uint64_t)ov->OffsetHigh << 32) | ov->Offset) : -1;
-        if (!xmit_file_seg(file, off, n, &x, ov ? nullptr : &file_ref, true)) { if (ov) discard(op); else delete op; return FALSE; }
+        if (!xmit_file_seg(file, off, n, &x, true)) { if (ov) discard(op); else delete op; return FALSE; }
         if (n && x.len < n) {
             close(x.fd);
             if (!ov) { delete op; set_wsa(WSAEINVAL); return FALSE; }
@@ -260,11 +258,7 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
     }
     if (has_b && bsnap.Tail && bsnap.TailLength) { xmit_seg x; x.buf = (const char *)bsnap.Tail; x.len = bsnap.TailLength; op->segs.push_back(x); }
     if (ov) return submit_pending(r.s, op) == 0;
-    off_t start = 0; uint64_t flen = 0;
-    for (xmit_seg &x : op->segs) if (x.fd >= 0) { start = x.off; flen = x.len; }
-    BOOL ok = xmit_sync(r, op);
-    if (ok && file_ref && file_ref->u.file.fd >= 0) lseek(file_ref->u.file.fd, start + (off_t)flen, SEEK_SET);
-    return ok;
+    return xmit_sync(r, op);
 }
 /* TransmitPackets: memory and file elements in order (a datagram socket sends each as one datagram) */
 typedef struct { ULONG dwElFlags; ULONG cLength; union { struct { alignas(8) int64_t nFileOffset; HANDLE hFile; }; void *pBuffer; }; } WS_TP_ELEMENT;
@@ -474,6 +468,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (r.s->type != SOCK_DGRAM) return keep_fail(WSAEINVAL);
         bool on = false;
         for (DWORD i = 0; i < inl && i < sizeof(BOOL); i++) on |= ((const BYTE *)in)[i] != 0;
+        if (!on) udp_note(r.s, udp_errq_take(r.fd, 0).cls);   /* a reset that already came is still the next receive's (Win11 26100) */
         __atomic_store_n(&r.s->udp_connreset, on, __ATOMIC_RELAXED);
         if (r.s->family == AF_INET || r.s->family == AF_INET6) udp_recverr(r.fd, r.s->family, on);
         return done(0, true);

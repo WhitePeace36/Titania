@@ -100,7 +100,7 @@ static void test_poll(void)
     in.count = 0x7FFFFFFF;
     CHECK(pIoctl(afd, ev, NULL, NULL, &io, IOCTL_POLL, &in, PSIZE(1), &out, PSIZE(1)) == BADPARAM);
     CHECK(poll1(afd, ev, NULL, &io, (SOCKET)0xdeadbe0, ~0, 0, FALSE, &out) == BADHANDLE);
-    CHECK(poll1(afd, ev, NULL, &io, (SOCKET)ev, ~0, 0, FALSE, &out) == BADHANDLE);
+    CHECK(poll1(afd, ev, NULL, &io, (SOCKET)ev, ~0, 0, FALSE, &out) == (NTSTATUS)0xC0000024);   /* a handle of another type (Win11 26100, afd:103) */
     CHECK(poll1(afd, ev, NULL, &io, (SOCKET)afd, ~0, 0, FALSE, &out) == BADHANDLE);
     /* what is there at once */
     CHECK(now_(a, ~0) == (POLL_WRITE | POLL_CONNECT));
@@ -527,8 +527,8 @@ static void test_connect_refused(void)
         CHECK(!pConnectEx(c, (struct sockaddr *)&sa, sizeof sa, NULL, 0, NULL, &ov) && WSAGetLastError() == WSA_IO_PENDING);
         DWORD tr = 0;
         CHECK(!GetOverlappedResult((HANDLE)c, &ov, &tr, TRUE));
-        so_err = 0; el = sizeof so_err;
-        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+        so_err = -1; el = sizeof so_err;
+        CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == 0);   /* ConnectEx gave the error to its caller, SO_ERROR has none (Win11 26100, afd:531) */
     }
     closesocket(c);
     /* (d) F1: ConnectEx on refused port racing with AFD poll and getsockopt(SO_ERROR) never yields false success */
@@ -553,8 +553,8 @@ static void test_connect_refused(void)
             DWORD tr = 0;
             CHECK(!GetOverlappedResult((HANDLE)c, &ov, &tr, TRUE) && (NTSTATUS)ov.Internal == (NTSTATUS)0xC0000236);
             CHECK(!WaitForSingleObject(ev2, 5000) && !io.Status && out.count == 1 && out.e[0].flags == POLL_CONNECT_ERR && out.e[0].status == (int)0xC0000236);
-            so_err = 0; el = sizeof so_err;
-            CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == WSAECONNREFUSED);
+            so_err = -1; el = sizeof so_err;
+            CHECK(!getsockopt(c, SOL_SOCKET, SO_ERROR, (char *)&so_err, &el) && so_err == 0);   /* ConnectEx gave the error to its caller, SO_ERROR has none (Win11 26100, afd:557) */
             closesocket(c);
         }
         CloseHandle(ev2);
