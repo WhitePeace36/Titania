@@ -1002,8 +1002,11 @@ if ! pw_up && command -v pipewire >/dev/null && command -v wireplumber >/dev/nul
 if pw_up && command -v pw-record >/dev/null && command -v wpctl >/dev/null; then
     # the default sink's monitor, pinned: a stream without a target would follow the default source the tests add
     sink=$(pw-metadata -n default 0 default.audio.sink 2>/dev/null | sed -n 's/.*"name":"\([^"]*\)".*/\1/p' | head -1)
+    rm -f "$B/audio-capture.raw"
     pw-record --target "$sink" -P '{ stream.capture.sink = true node.dont-reconnect = true }' --raw --format s16 --rate 48000 --channels 2 - \
         2>/dev/null >"$B/audio-capture.raw" & REC=$!
+    # (once it records: a kill right after the fork can be lost, and the wait below never ended when no test ran in between)
+    i=0; until [ -s "$B/audio-capture.raw" ] || [ $i -ge 50 ]; do sleep 0.1; i=$((i+1)); done
     pwq=$(pw-metadata -n settings 0 clock.min-quantum 2>/dev/null | sed -n "s/.*value:'\([0-9]*\)'.*/\1/p" | head -1)
     # the granted quantum is checked against the server's clock.min-quantum; after an hour of host suspend: QPC positions
     run "audio on PipeWire (render, capture, loopback, endpoint volume, sessions, hotplug, low latency)" "AUDIO DEVICES OK" \
