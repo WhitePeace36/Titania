@@ -3752,11 +3752,12 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     sref r; r.o = tt::Ref(o); r.s = o->u.file.sock;
     if (!r.hold()) { set_wsa(WSAENOTSOCK); return 0; }
     if (done) *done = 0;
+    if (ovp && cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    /* with an OVERLAPPED or without, as recv: nothing would ever arrive (bug: a plain ReadFile waited for ever) */
+    if (write && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
+    if (!write && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
+    if (!write && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return 0; }
     if (ovp) {
-        if (cb && o->port) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (write && __atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
-        if (!write && __atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return 0; }
-        if (!write && r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return 0; }
         if (!r.s->sync_io) {
             WSABUF wb = { n, (char *)buf };
             int rc = write
