@@ -742,13 +742,14 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_QUERY: {
+            /* a ReadProcessMemory failed there: memory of ours that is only filled or opened when it is touched (before the
+             * query, which fills an export directory too; bug: then it was said to be nothing new) */
+            if (q.size) a.size = (uint64_t)tt_lazy_export_dir(addr, (size_t)q.size) | (uint64_t)tt_vm_ws_materialize(addr, (size_t)q.size);
             struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
             if (!tt_virtual_query(addr, &mb, sizeof mb, &err)) { if (!err) err = ERROR_INVALID_PARAMETER; break; }
             a.mbi.base = (uintptr_t)mb.BaseAddress; a.mbi.alloc_base = (uintptr_t)mb.AllocationBase; a.mbi.size = mb.RegionSize;
             a.mbi.alloc_prot = mb.AllocationProtect; a.mbi.state = mb.State; a.mbi.protect = mb.Protect; a.mbi.type = mb.Type;
             a.addr = tt_vm_page_is_private(addr) ? 1u : 0u;
-            /* a ReadProcessMemory failed there: memory of ours that is only filled or opened when it is touched */
-            if (q.size) a.size = (uint64_t)tt_lazy_export_dir(addr, (size_t)q.size) | (uint64_t)tt_vm_ws_materialize(addr, (size_t)q.size);
             break;
         }
         case TT_VM_HCOUNT: a.addr = (uint64_t)tt_handle_enum(NULL, 0, false); break;

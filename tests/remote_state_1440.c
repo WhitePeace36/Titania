@@ -8,6 +8,8 @@
  *   monitor: with TITANIA_TEST_HB_ACCEPT_DELAY=4000 set: a slow process does not keep the end of another one back
  *   look:  with TITANIA_TEST_LOOK_DELAY set: the child gets on and ends while we look at it
  *   slow:  with TITANIA_TEST_HB_BUSY set: the child's broker serves its first request late
+ *   dlls:  with TITANIA_TEST_SLOW_DLL=<a DLL>: what another process reads of a DLL while and after the child loads it
+ *   gen:   its STOPME/CONTME lines obeyed: a failed read is not remembered longer than it is true
  * Suspend counts: Wine ntdll exception.c test_suspend_process, passes on Windows 11 10.0.26100 (tests/conformance). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -96,6 +98,26 @@ static int child(const char *what)
     if (!strcmp(what, "end77")) {
         HANDLE e = CreateThread(NULL, 0, child_77, NULL, 0, (DWORD *)&sh->wait_tid);
         sh->ready = e != NULL;
+        while (!sh->quit) Sleep(1);
+        return 7;
+    }
+    if (!strncmp(what, "load:", 5)) {   /* the exports of these DLLs are not looked at here */
+        char list[200]; snprintf(list, sizeof list, "%s", what + 5);
+        sh->ready = 1;
+        while (!sh->count) Sleep(1);
+        int n = 0;
+        for (char *d = strtok(list, ","); d && n < 4; d = strtok(NULL, ",")) sh->bases[n++] = (uint64_t)(ULONG_PTR)LoadLibraryA(d);
+        sh->wait_tid = 1;
+        while (!sh->quit) Sleep(1);
+        return 7;
+    }
+    if (!strcmp(what, "open")) {   /* reserves; later: committed without access, then opened, never touched */
+        void *a = VirtualAlloc(NULL, 0x10000, MEM_RESERVE, PAGE_NOACCESS); DWORD old;
+        sh->page = (uint64_t)(ULONG_PTR)a;
+        sh->ready = 1;
+        while (!sh->count) Sleep(1);
+        sh->pad = VirtualAlloc(a, 0x10000, MEM_COMMIT, PAGE_NOACCESS) && VirtualProtect(a, 0x10000, PAGE_READWRITE, &old);
+        sh->wait_tid = 1;
         while (!sh->quit) Sleep(1);
         return 7;
     }
@@ -409,6 +431,95 @@ static void test_monitor(void)
     finish(&pi);
 }
 
+/* the export directory of the DLL at b in p; 0: no DLL there yet */
+static ULONG_PTR export_dir(HANDLE p, ULONG_PTR b)
+{
+    IMAGE_DOS_HEADER d; IMAGE_NT_HEADERS nt; SIZE_T n;
+    if (!ReadProcessMemory(p, (void *)b, &d, sizeof d, &n) || d.e_magic != IMAGE_DOS_SIGNATURE) return 0;
+    if (!ReadProcessMemory(p, (void *)(b + (ULONG_PTR)d.e_lfanew), &nt, sizeof nt, &n) || nt.Signature != IMAGE_NT_SIGNATURE) return 0;
+    const DWORD at = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
+    return at ? b + at : 0;
+}
+static int images(HANDLE p, ULONG_PTR *out, int max)
+{
+    MEMORY_BASIC_INFORMATION m; int n = 0;
+    for (ULONG_PTR a = 0x10000; VirtualQueryEx(p, (void *)a, &m, sizeof m) == sizeof m && n < max; ) {
+        if (m.Type == MEM_IMAGE && m.AllocationBase == m.BaseAddress) out[n++] = (ULONG_PTR)m.BaseAddress;
+        if ((ULONG_PTR)m.BaseAddress + m.RegionSize <= a) break;
+        a = (ULONG_PTR)m.BaseAddress + m.RegionSize;
+    }
+    return n;
+}
+static void test_dlls(void)
+{
+    static ULONG_PTR before[1000], now[1000];
+    IMAGE_EXPORT_DIRECTORY e; SIZE_T n; PROCESS_INFORMATION pi;
+    /* a debugger or an injector polls for a DLL. bug: a read that failed while the DLL was being set up was remembered */
+    if (!start(self, "load:version.dll", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    const int nb = images(pi.hProcess, before, 1000);
+    CHECK(nb > 0);
+    sh->count = 1;
+    ULONG_PTR dirs[16]; int nd = 0, early = 0;
+    for (int t = 0; !nd && t < 2000 && !sh->wait_tid; t++) {
+        const int k = images(pi.hProcess, now, 1000);
+        for (int i = 0; i < k; i++) {
+            int old = 0;
+            for (int j = 0; j < nb; j++) old |= before[j] == now[i];
+            const ULONG_PTR d = old ? 0 : export_dir(pi.hProcess, now[i]);
+            if (d && nd < 16) dirs[nd++] = d;
+        }
+        Sleep(1);
+    }
+    CHECK(nd > 0);
+    for (; !sh->wait_tid; Sleep(5)) for (int i = 0; i < nd; i++) early += !ReadProcessMemory(pi.hProcess, (void *)dirs[i], &e, sizeof e, &n);
+    printf("%d new, %d reads before it was there\n", nd, early);
+    CHECK(early > 0);
+    for (int i = 0; i < nd; i++) CHECK(ReadProcessMemory(pi.hProcess, (void *)dirs[i], &e, sizeof e, &n) && n == sizeof e && e.NumberOfFunctions);
+    finish(&pi);
+    /* bug: the first read of an export directory the child never looked at failed, the second worked */
+    if (!start(self, "load:winmm.dll,ws2_32.dll,crypt32.dll,dbghelp.dll", 0, &pi)) return;
+    sh->count = 1;
+    CHECK(wait_for(&sh->wait_tid));
+    for (int i = 0; i < 4; i++) {
+        const ULONG_PTR d = export_dir(pi.hProcess, (ULONG_PTR)sh->bases[i]);
+        CHECK(d != 0);
+        CHECK(ReadProcessMemory(pi.hProcess, (void *)d, &e, sizeof e, &n) && n == sizeof e && e.NumberOfFunctions);
+    }
+    finish(&pi);
+}
+static char linux_state(DWORD pid)
+{
+    char path[64], buf[512] = ""; snprintf(path, sizeof path, "Z:\\proc\\%lu\\stat", (unsigned long)pid);
+    FILE *f = fopen(path, "r"); if (!f) return 0;
+    if (!fgets(buf, sizeof buf, f)) buf[0] = 0;
+    fclose(f);
+    char *q = strrchr(buf, ')');
+    return q && q[1] ? q[2] : 0;
+}
+static void linux_stop(DWORD pid, BOOL on)
+{
+    printf("%s %lu\n", on ? "STOPME" : "CONTME", pid); fflush(stdout);
+    for (int i = 0; i < 30000 && (linux_state(pid) == 'T') != on; i++) Sleep(1);
+}
+/* bug: the child's memory generation began at 0, which also stood for "not known": a read that failed before it was known (the
+ * child was stopped as it began) counted as failed ever after */
+static DWORD WINAPI go_on(void *pid) { Sleep(100); linux_stop((DWORD)(ULONG_PTR)pid, FALSE); return 0; }
+static void test_gen(void)
+{
+    PROCESS_INFORMATION pi; BYTE b[16]; SIZE_T n;
+    if (!start(self, "open", 0, &pi)) return;
+    CHECK(wait_for(&sh->ready));
+    linux_stop(pi.dwProcessId, TRUE);
+    HANDLE t = CreateThread(NULL, 0, go_on, (void *)(ULONG_PTR)pi.dwProcessId, 0, NULL);
+    CHECK(!ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)sh->page, b, sizeof b, &n));
+    WaitForSingleObject(t, INFINITE); CloseHandle(t);
+    sh->count = 1;
+    CHECK(wait_for(&sh->wait_tid) && sh->pad);
+    n = 0; CHECK(ReadProcessMemory(pi.hProcess, (void *)(ULONG_PTR)sh->page, b, sizeof b, &n) && n == sizeof b);
+    finish(&pi);
+}
+
 int main(int argc, char **argv)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
@@ -441,6 +552,8 @@ int main(int argc, char **argv)
     else if (!strcmp(mode, "look")) test_look();
     else if (!strcmp(mode, "quick")) test_quick(prog);
     else if (!strcmp(mode, "monitor")) test_monitor();
+    else if (!strcmp(mode, "dlls")) test_dlls();
+    else if (!strcmp(mode, "gen")) test_gen();
     else {
         test_created_suspended(prog, !cross);
         test_starting(prog, !cross);

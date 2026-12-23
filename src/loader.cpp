@@ -5204,6 +5204,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
         disk_sum = (disk_sum & 0xFFFFu) + (disk_sum >> 16);
         size_t fsize = TT_64 ? L.size : (L.data_rva ? L.data_rva : L.size);
         builtin_nt(m->base)->OptionalHeader.CheckSum = pe_checksum_finalize(disk_sum, fsize);
+        /* test hook: this DLL is mapped, but its export directory is not known yet (what another process sees meanwhile) */
+        static const char *const slow = getenv("TITANIA_TEST_HOOKS") ? getenv("TITANIA_TEST_SLOW_DLL") : nullptr;
+        if (slow && !strcmp(slow, m->name)) usleep(600000);
         /* TITANIA_RELAY=1: built now, outside a fault handler and before the directory is published, so the thunks can
          * go through the relay (relay_wrap locks and allocates) and no fault handler builds it meanwhile (review 258 L4) */
         if (relay_enabled()) {
