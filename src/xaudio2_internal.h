@@ -741,6 +741,9 @@ public:
             TT_FIXME("xaudio2: wait for a running callback with the engine lock held recursively; not waiting\n");
             return;
         }
+        /* ExitProcess ended the engine thread before DLL_PROCESS_DETACH: it was waited for until the watchdog ended the process.
+         * What it was busy with stays as it is (in_pass: a voice destroyed now is never freed, it may be half changed) */
+        if (!api<DWORD (WINAPI *)(HANDLE, DWORD)>("kernel32", "WaitForSingleObject")(thread, 0)) return;
         busy_waiters++;
         tt_unwind_entry on_unwind(this, [](void *p) { Engine *e = (Engine *)p; EngineHold l(e->lock); e->busy_waiters--; });
         while (busy()) {   /* the engine may have started another one meanwhile */

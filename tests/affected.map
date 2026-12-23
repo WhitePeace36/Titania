@@ -9573,3 +9573,8 @@ src/msvcirt.cpp                ^test_crt_numbers_1440\b
 src/nls.cpp                    ^test_crt_numbers_1440\b
 src/crt_c99.cpp                ^test_crt_numbers_1440\b
 tests/test_crt_numbers_1440.c  ^test_crt_numbers_1440\b
+# Wave 1440 SOUND-MIX (XAudio2 engine lock, end of the process, mixer)
+src/xaudio2.cpp                ^test_sound_mix_1440\b
+src/xaudio2_internal.h         ^test_sound_mix_1440\b
+src/xaudio2_voice.cpp          ^test_sound_mix_1440\b
+tests/test_sound_mix_1440.c    ^test_sound_mix_1440\b
