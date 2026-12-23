@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ["sweep205"]
+        suite: ["sweep206", "sweep207"]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -140,6 +140,12 @@ jobs:
             } else {
               "${suite}_$arch BUILD_FAILED" | Out-File -Append $sum
             }
+          }
+
+          # question 223: DirectPlay Voice, if the image has the feature; the probe says what is there afterwards
+          if ($suite -eq 'sweep206') {
+            cmd /c "dism /online /enable-feature /featurename:DirectPlay /all /norestart" > "out\dplay_$arch.txt" 2>&1
+            "dism rc=$LASTEXITCODE" | Out-File -Append "out\dplay_$arch.txt"
           }
 
           if ($suite -like 'sweep*' -or $suite -eq 'proc' -or $suite -eq 'state') {
