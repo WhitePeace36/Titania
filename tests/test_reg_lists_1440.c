@@ -223,6 +223,31 @@ static void see_all(const char *before, int digits)   /* every "before123" in ou
 }
 
 /* ------------------------------------------------------------------ the places */
+/* the ids of a token; a token with ids to come: LUIDs of a process are counted up */
+static TOKEN_STATISTICS ids_of(HANDLE t) { TOKEN_STATISTICS s = { 0 }; DWORD n; CHECK(GetTokenInformation(t, TokenStatistics, &s, sizeof s, &n)); return s; }
+static DWORD use_ids(DWORD to) { LUID l = { 0 }; while (l.LowPart < to) CHECK(!((LONG (WINAPI *)(LUID *))GetProcAddress(GetModuleHandleW(L"ntdll"), "NtAllocateLocallyUniqueId"))(&l)); return l.LowPart; }
+static void set_low(HANDLE t)
+{
+    TOKEN_MANDATORY_LABEL il = { { NULL, SE_GROUP_INTEGRITY } }; CHECK(ConvertStringSidToSidW(L"S-1-16-4096", &il.Label.Sid));
+    CHECK(SetTokenInformation(t, TokenIntegrityLevel, &il, sizeof il)); LocalFree(il.Label.Sid);
+}
+static HANDLE token_with_ids(DWORD id, DWORD modified, BOOL low)
+{
+    HANDLE p, t = NULL; TOKEN_PRIVILEGES tp = { 1, { { { 23 /* SeChangeNotifyPrivilege */, 0 }, 0 } } };
+    CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &p)); use_ids(id - 1);
+    CHECK(DuplicateTokenEx(p, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &t)); CloseHandle(p);
+    if (low) set_low(t);
+    use_ids(modified - 1); CHECK(AdjustTokenPrivileges(t, FALSE, &tp, 0, NULL, NULL));
+    return t;
+}
+/* the other process: a Low token with those ids, handed to the first one; its handle there is the exit code */
+static DWORD lend_token(DWORD to, DWORD id, DWORD modified)
+{
+    HANDLE p = OpenProcess(PROCESS_DUP_HANDLE, FALSE, to), h = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), token_with_ids(id, modified, TRUE), p, &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    return fails ? 0 : (DWORD)(ULONG_PTR)h;
+}
+
 static void zonemap(void)
 {
 #define IE L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
@@ -299,7 +324,20 @@ static void zonemap(void)
     become(IDENTIFICATION); CHECK(ZONE(url[0]) == ~0u && ZONE(url[0]) == ~0u);
     CHECK(ImpersonateSelf(SecurityImpersonation)); CHECK(ZONE(url[0]) == 2);
     deny(&d, IE L"\\ZoneMap"); CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3); allow(&d); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
-    RevertToSelf(); IInternetSecurityManager_Release(sm);
+    /* ... and the same token made Low (q1440.zone.MapUrlToZone.low_integrity), which is another ModifiedId */
+    HANDLE t; CHECK(OpenThreadToken(GetCurrentThread(), TOKEN_ALL_ACCESS, TRUE, &t));
+    TOKEN_STATISTICS was = ids_of(t); set_low(t); TOKEN_STATISTICS is = ids_of(t); CloseHandle(t);
+    CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3); CHECK(is.TokenId.LowPart == was.TokenId.LowPart && is.ModifiedId.LowPart != was.ModifiedId.LowPart);
+    RevertToSelf();
+    /* ... and a Low token of another process that has the ids of ours */
+    const DWORD id = use_ids(0x110000) + 10; WCHAR self[MAX_PATH], line[MAX_PATH + 80];
+    HANDLE own = token_with_ids(id, id + 100, FALSE), theirs; was = ids_of(own); CHECK(was.TokenId.LowPart == id && was.ModifiedId.LowPart == id + 100);
+    GetModuleFileNameW(NULL, self, MAX_PATH); swprintf(line, MAX_PATH + 80, L"\"%ls\" lendtoken %lu %lu %lu", self, GetCurrentProcessId(), id, id + 100);
+    CHECK((theirs = (HANDLE)(ULONG_PTR)end(start(line))) != NULL); is = ids_of(theirs); CHECK(is.TokenId.LowPart == id && is.ModifiedId.LowPart == id + 100);
+    CHECK(SetThreadToken(NULL, own)); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
+    CHECK(SetThreadToken(NULL, theirs)); CHECK(ZONE(url[0]) == 3 && ZONE(url[2]) == 3);
+    CHECK(SetThreadToken(NULL, own)); CHECK(ZONE(url[0]) == 2 && ZONE(url[2]) == 1);
+    RevertToSelf(); CloseHandle(own); CloseHandle(theirs); IInternetSecurityManager_Release(sm);
 }
 
 /* TreeSetNamedSecurityInfo: which subkeys it came to; "gonf" is deleted before its turn */
@@ -1367,6 +1405,7 @@ int main(int argc, char **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "churn")) { map_order(); return churn(NULL); }
     if (argc > 1 && !strcmp(argv[1], "firewall")) return firewall_process();
+    if (argc > 4 && !strcmp(argv[1], "lendtoken")) return (int)lend_token(strtoul(argv[2], NULL, 0), strtoul(argv[3], NULL, 0), strtoul(argv[4], NULL, 0));
     if (argc > 1 && !strcmp(argv[1], "envcheck")) return env_check();
     if (argc > 2 && !strcmp(argv[1], "envstorm")) return env_storm(argv[2]);
     map_order();

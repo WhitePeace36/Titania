@@ -32,6 +32,7 @@
 #include "util/guest_probe.h"
 #include "util/k32_alloc.h"
 #include "util/reg_list.h"
+#include "util/token_serial.h"
 #include <deque>
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 uint64_t tt_reg_generation(void);   /* src/registry.cpp: moves with every write to the registry */
@@ -3796,7 +3797,6 @@ static LONG load_zonemap_values(HANDLE hk, std::unordered_map<std::string, DWORD
  *                 localhost is Internet
  * ZONES_NO_ZONES  Zones may not be read: a mapped host is E_UNEXPECTED, and no zone has a policy
  * ZONES_NOTHING   neither (an anonymous token, identification level): the same, and other hosts have no zone and no security id */
-static const HANDLE CURRENT_EFFECTIVE_TOKEN_UM = (HANDLE)(LONG_PTR)-6;
 enum ZonesAccess { ZONES_ALL, ZONES_NO_MAP, ZONES_NO_ZONES, ZONES_NOTHING };
 static ZonesAccess g_zones_access = ZONES_ALL;   /* the process's; under g_zonemap_mu */
 static ZonesAccess zones_access()   /* the calling thread's */
@@ -3813,24 +3813,13 @@ static ZonesAccess zones_access()   /* the calling thread's */
     return refused(TT_IE_SETTINGS u"\\Zones", KEY_READ_UM) ? ZONES_NO_ZONES : ZONES_ALL;
 }
 
-/* ... of a thread that impersonates: the last answer, while the token and the registry are the same */
+/* ... of a thread that impersonates: its last answer, while the token and the registry are the same */
 static ZonesAccess impersonated_zones_access()
 {
-    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static struct { uint64_t id, modified; uint64_t gen; ZonesAccess access; } last;
-    BYTE st[56]; ULONG n;   /* TOKEN_STATISTICS: TokenId at 0, ModifiedId at 48 */
-    if (((LONG (WINAPI *)(HANDLE, int, void *, ULONG, ULONG *))tt_builtin_lookup("ntdll", "NtQueryInformationToken"))(CURRENT_EFFECTIVE_TOKEN_UM, 10 /* TokenStatistics */, st, sizeof st, &n)) return zones_access();
-    decltype(last) now;
-    memcpy(&now.id, st, 8); memcpy(&now.modified, st + 48, 8);
-    now.gen = tt_reg_generation();   /* before the reading */
-    {
-        tt::ScopedLock l(mu);
-        if (last.gen == now.gen && last.id == now.id && last.modified == now.modified) return last.access;
-    }
-    now.access = zones_access();
-    tt::ScopedLock l(mu);
-    last = now;
-    return now.access;
+    static thread_local struct { uint64_t token, gen; ZonesAccess access; } last;
+    const uint64_t token = tt_impersonation_serial(), gen = tt_reg_generation();   /* before the reading */
+    if (!token || last.token != token || last.gen != gen) last = { token, gen, zones_access() };
+    return last.access;
 }
 
 /* The zone map of the process, whomever the calling thread impersonates. A key that is there but cannot be read counts as

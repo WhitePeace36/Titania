@@ -9438,7 +9438,10 @@ src/atl.cpp                   ^test_reg_lists_1440\b
 src/p2_web_script_classes.cpp ^test_reg_lists_1440\b
 src/p3_nobuiltin_c.cpp        ^test_reg_lists_1440\b
 src/rpcproxy.cpp              ^test_reg_lists_1440\b
+src/security.cpp              ^test_reg_lists_1440\b
+src/security_access.cpp       ^test_reg_lists_1440\b
 src/setupapi_inf.cpp          ^test_reg_lists_1440\b
+src/util/token_serial.h       ^test_reg_lists_1440\b
 src/wmi.cpp                   ^test_reg_lists_1440\b
 src/registry.cpp              ^test_reg_lists_1440\b
 src/shlwapi_reg.cpp           ^test_reg_lists_1440\b

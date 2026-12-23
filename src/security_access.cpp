@@ -1675,8 +1675,7 @@ static WINAPI NTSTATUS_S tt_RtlAdjustPrivilege(ULONG luid, BOOLEAN enable, BOOLE
         if (i < 0) return (NTSTATUS_S)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
         prev = (k->p[i].attrs & 2) != 0;
         DWORD na = enable ? k->p[i].attrs | 2u : k->p[i].attrs & ~2u;
-        if (na != k->p[i].attrs) k->modified = { next_luid(), 0 };
-        k->p[i].attrs = na;
+        if (na != k->p[i].attrs) { k->p[i].attrs = na; token_changed(k.t); }
     }
     if (was) *was = prev;
     return 0;

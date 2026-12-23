@@ -16,6 +16,7 @@
 #include "proclist.h"
 #include "util/random.h"
 #include "util/sa_copy.h"
+#include "util/token_serial.h"
 #include <unordered_map>
 #include <time.h>
 #include <new>
@@ -357,11 +358,14 @@ DWORD imp_kind(int level) { return (2u << 8) | (DWORD)level; }
 /* LUIDs for token ids and NtAllocateLocallyUniqueId (shared monotonic 64-bit counter) */
 static uint64_t next_luid64(void) { static uint64_t n = 0x100000ull; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
 uint32_t next_luid(void) { return (uint32_t)next_luid64(); }
+static uint64_t next_serial(void) { static uint64_t n; return __atomic_add_fetch(&n, 1, __ATOMIC_RELAXED); }
+/* after a change, under t->lock: a new ModifiedId, as Windows, and a new serial */
+void token_changed(token *t) { t->modified = { next_luid(), 0 }; __atomic_store_n(&t->serial, next_serial(), __ATOMIC_RELEASE); }
 token *token_new(DWORD kind)
 {
     token *t = new token();
     t->refs = 1; t->kind = kind; t->il = -1;
-    t->id = { next_luid(), 0 }; t->modified = t->id;
+    t->id = { next_luid(), 0 }; t->modified = t->id; t->serial = next_serial();
     pthread_mutex_init(&t->lock, NULL);
     return t;
 }
@@ -427,6 +431,17 @@ token *thread_token(tt_thread *t)   /* + a reference, or NULL */
     if (k) token_ref(k);
     return k;
 }
+} // namespace tt_sec
+uint64_t tt_impersonation_serial(void)
+{
+    if (!tt_thread_has_teb() || tt_as_process) return 0;
+    void *const *slot = &tt_current()->imp_token;
+    if (!__atomic_load_n(slot, __ATOMIC_ACQUIRE)) return 0;
+    tt::ScopedLock l(imp_lock);   /* another thread may take the token away (SetThreadToken) */
+    const token *k = (const token *)*slot;
+    return k ? __atomic_load_n(&k->serial, __ATOMIC_ACQUIRE) : 0;
+}
+namespace tt_sec {
 void set_thread_token(tt_thread *t, token *k)   /* takes over the caller's reference to k */
 {
     if (!t) { token_unref(k); return; }
@@ -1326,6 +1341,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
             tt::ScopedLock l(tk->lock);
             delete tk->dacl;
             tk->dacl = nd;
+            token_changed(tk.t);
             return TRUE;
         }
         if (!p) { tt_set_last_error(cls == 4 ? ERROR_INVALID_OWNER_ : ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
@@ -1349,6 +1365,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
             bool admins = sid_eq(local_sid.b, ba.b) && tk->elevated && !(tk->deny_only & (1u << admin_idx));
             if (!sid_eq(local_sid.b, u.b) && !admins) { tt_set_last_error(ERROR_INVALID_OWNER_); return FALSE; }
             tk->owner_admins = admins;
+            token_changed(tk.t);
             return TRUE;
         }
         group_def g[MAX_GROUPS]; int n = token_groups(tk.t, g); bool ok = sid_eq(local_sid.b, u.b);
@@ -1356,6 +1373,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         if (!ok) { tt_set_last_error(ERROR_INVALID_PRIMARY_GROUP_); return FALSE; }
         tt::ScopedLock l(tk->lock);
         tk->group = local_sid;
+        token_changed(tk.t);
         return TRUE;
     }
     case 25: {   /* TokenIntegrityLevel: TOKEN_MANDATORY_LABEL { { PSID, Attributes } } */
@@ -1385,6 +1403,7 @@ static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD l
         tt::ScopedLock l(tk->lock);
         if (rid > token_il(tk.t) && !tcb) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
         tk->il = (int)rid;
+        token_changed(tk.t);
         if (rid < 12288) tt_sec_limited = true;   /* (the process's token, or one a thread may use) */
         return TRUE;
     }
@@ -1611,8 +1630,8 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
         if (!too_small) {
             int n = 0;
             for (int i = 0; i < t->nprivs; i++) if (!removed[i]) { t->p[n].luid = t->p[i].luid; t->p[n].attrs = newattrs[i]; n++; }
-            if (changed) t->modified = { next_luid(), 0 };
             t->nprivs = n;
+            if (changed) token_changed(t);
         }
     }
     if (prev) {

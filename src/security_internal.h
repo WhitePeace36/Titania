@@ -153,6 +153,7 @@ struct token {
     int refs;
     DWORD kind;
     LUID_ id, modified;
+    uint64_t serial;             /* util/token_serial.h: this process's own, never another's */
     pthread_mutex_t lock;
     int nprivs;
     struct { DWORD luid, attrs; } p[MAX_PRIVS];
@@ -281,6 +282,7 @@ DWORD object_access_tok(const sd_view &v, DWORD desired, const GENERIC_MAPPING_ 
 std::vector<BYTE> mapped_acl(const ACL_ *acl, const GENERIC_MAPPING_ *map, bool drop_inherited = false, bool clear_inherited = false);
 std::vector<BYTE> merge_labels(const ACL_ *stored, const ACL_ *given);
 uint32_t next_luid(void);
+void token_changed(token *t);
 const GENERIC_MAPPING_ *object_mapping(const tt_object *o);
 bool priv_enabled(DWORD luid);
 int priv_index(token *t, DWORD luid);
