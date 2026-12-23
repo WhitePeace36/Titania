@@ -3338,6 +3338,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             reloc_add(ntb_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 2);
             reloc_add(ntb_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 2);
             reloc_add(ntb_rva + NT_BODY_KUED_OFF + NT_BODY_JMP + 2);
+            for (uint32_t i = 1; i <= 2; i++) reloc_add(ntb_rva + NT_BODY_START32_OFF + 16u * i + 2);
             reloc_add(ntb_rva + NT_BODY_WOW64_TRANS_OFF + 2);
             reloc_add(ntb_rva + NT_BODY_WOW64_SYSCALL_OFF + 2);
         }

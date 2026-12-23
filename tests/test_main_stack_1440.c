@@ -7,6 +7,8 @@
  * The same in the main thread's DllMain, TLS callback, entry point and main, and in a thread pool's callback (a thread
  * the runtime starts): the stack is cleared up to StackBase, and printf, a file, the heap, a new thread and an exception
  * with a handler on the stack go on; then the callers' frames come back and the program ends as programs do.
+ * What another thread or the parent pushes on the stack of a thread that has not run yet stays there (x86: the runtime put its
+ * first frames there after that).
  * Children: the stack cleared for good in main and ExitProcess, or ExitThread; a function that uses 40 MB of the 64 MB
  * the program's header asks for; and the rows recorded on Windows 11 26100 (tools/win_probe/sweep225_oracle.c, question
  * 295): where a stack begins, what lies on it above the entry point, and how a program ends after the wipe.
@@ -265,6 +267,46 @@ static DWORD child(const char *how)
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return code;
 }
+/* The suspended thread's first instruction is a "ret" to where it would have started: its return address is pushed on its
+ * stack, as injectors and launchers do. */
+static BOOL start_through_ret(HANDLE process, HANDLE thread)
+{
+    CONTEXT c = { .ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER };
+    BYTE *ret = VirtualAllocEx(process, NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+    if (!ret || !WriteProcessMemory(process, ret, "\xC3", 1, NULL) || !GetThreadContext(thread, &c)) return FALSE;
+#ifdef _WIN64
+    DWORD64 *sp = &c.Rsp, *pc = &c.Rip;
+#else
+    DWORD *sp = &c.Esp, *pc = &c.Eip;
+#endif
+    *sp -= sizeof *sp;
+    if (!WriteProcessMemory(process, (void *)*sp, pc, sizeof *pc, NULL)) return FALSE;
+    *pc = (ULONG_PTR)ret;
+    return SetThreadContext(thread, &c) && ResumeThread(thread) == 1;
+}
+static DWORD WINAPI returns_43(void *p) { return p == &pool_done ? 43 : 0; }
+static void pushed_before_the_start(void)
+{
+    STARTUPINFOA si = { .cb = sizeof si };
+    PROCESS_INFORMATION pi;
+    DWORD code = 0;
+    char exe[MAX_PATH], cmd[2 * MAX_PATH];
+    int lost = 0;
+    stage = "pushed before the start";
+    GetModuleFileNameA(NULL, exe, sizeof exe);
+    snprintf(cmd, sizeof cmd, "\"%s\" child row e0x", exe);
+    CHECK(CreateProcessA(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi), "error %lu", GetLastError());
+    CHECK(start_through_ret(pi.hProcess, pi.hThread), "error %lu", GetLastError());
+    if (WaitForSingleObject(pi.hProcess, 10000) != WAIT_OBJECT_0) TerminateProcess(pi.hProcess, 99);
+    CHECK(GetExitCodeProcess(pi.hProcess, &code) && code == 42, "%#lx", code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    for (int i = 0; i < 100; i++) {
+        HANDLE t = CreateThread(NULL, 0, returns_43, &pool_done, CREATE_SUSPENDED, NULL);
+        if (!start_through_ret(GetCurrentProcess(), t) || WaitForSingleObject(t, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(t, &code) || code != 43) lost++;
+        CloseHandle(t);
+    }
+    CHECK(!lost, "%d of 100 threads, the last code %#lx", lost, code);
+}
 int main(int argc, char **argv)
 {
     DWORD code;
@@ -307,6 +349,15 @@ int main(int argc, char **argv)
         stage = rows[i].how;
         CHECK((code = child(rows[i].how)) == want, "%#lx, Windows %#lx", code, want);
     }
+    pushed_before_the_start();
+#ifndef _WIN64
+    /* only a record cleared as a whole is one of those: with a next one behind an empty handler, the handlers before it run */
+    stage = "an empty handler";
+    struct frame none = { *(void **)NtCurrentTeb(), NULL, { 0 } };
+    __asm__ volatile("movl %0, %%fs:0" : : "r"(&none) : "memory");
+    CHECK(guarded(raise_1441) == 1, "no exception");
+    __asm__ volatile("movl %0, %%fs:0" : : "r"(none.next) : "memory");
+#endif
     fails += main_stack_dll_fails();
     if (!fails) printf("MAIN STACK 1440 OK\n");
     return fails ? 1 : 0;

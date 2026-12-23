@@ -827,7 +827,7 @@ static bool frame_ok(EXCEPTION_REGISTRATION_RECORD *f)
     return !(a & 3) && (!lo || !hi || (a >= lo && a + sizeof *f <= hi));
 }
 
-/* A record of the chain was cleared with the stack it lies on. Windows looks at the whole chain before it calls the first
+/* A record of the chain was cleared with the stack it lies on, both its words. Windows looks at the whole chain before it calls the first
  * handler: of such a one it calls none, nor the top-level filter, which belongs to the thread's first record (process.cpp,
  * first_frames). (Other faults of a chain: the walk of dispatch_exception.) */
 static bool chain_cleared(void)
@@ -836,7 +836,7 @@ static bool chain_cleared(void)
     for (size_t steps = walk_limit(); f != REG_END && steps; steps--) {
         void *next = nullptr, *handler = nullptr;
         if (!frame_ok(f) || !tt_peek_ptr(&f->Next, &next) || !tt_peek_ptr(&f->Handler, &handler)) return false;
-        if (!handler) return true;
+        if (!handler && !next) return true;
         if ((uintptr_t)next <= (uintptr_t)f) return false;
         f = (EXCEPTION_REGISTRATION_RECORD *)next;
     }
