@@ -1,15 +1,13 @@
 /*
- * kernel32.dll Wave K32-1 (Topic 543): 48 kernel32-only Win7/Win10 exports.
+ * kernel32.dll Wave K32-1 (Topic 543): 44 kernel32-only Win7/Win10 exports (thread profiling: thread_profiling.cpp).
  *
- * Documented (29):
+ * Documented (25):
  *   Secure memory cache (2): AddSecureMemoryCacheCallback, RemoveSecureMemoryCacheCallback
  *   AWE scatter (1):         MapUserPhysicalPagesScatter
  *   TxF transacted (14):     CopyFileTransactedA/W, CreateSymbolicLinkTransactedA/W,
  *                            FindFirstFileNameTransactedW, FindFirstStreamTransactedW,
  *                            GetCompressedFileSizeTransactedA/W, GetFullPathNameTransactedA/W,
  *                            GetLongPathNameTransactedA/W, SetFileAttributesTransactedA/W
- *   Thread profiling (4):    EnableThreadProfiling, DisableThreadProfiling,
- *                            QueryThreadProfiling, ReadThreadProfilingData
  *   Volume/File/NUMA (7):    CreateFileMappingNumaA, FindNextVolumeMountPointA/W,
  *                            GetFileBandwidthReservation, SetFileBandwidthReservation,
  *                            SetFileShortNameA/W
@@ -32,9 +30,7 @@
 #include <cstring>
 #include <pthread.h>
 #include <string>
-#include <sys/resource.h>
 #include <sys/stat.h>
-#include <time.h>
 #include <unordered_map>
 #include <vector>
 #include <new>
@@ -53,19 +49,16 @@ constexpr DWORD ERR_INVALID_FUNCTION            = 1u;
 constexpr DWORD ERR_ACCESS_DENIED               = 5u;
 constexpr DWORD ERR_INVALID_HANDLE              = 6u;
 constexpr DWORD ERR_NOT_ENOUGH_MEMORY           = 8u;
-constexpr DWORD ERR_BAD_LENGTH                  = 24u;
 constexpr DWORD ERR_NOT_SUPPORTED               = 50u;
 constexpr DWORD ERR_INVALID_PARAMETER           = 87u;
 constexpr DWORD ERR_CALL_NOT_IMPLEMENTED        = 120u;
 constexpr DWORD ERR_INSUFFICIENT_BUFFER         = 122u;
-constexpr DWORD ERR_ALREADY_EXISTS              = 183u;
 constexpr DWORD ERR_MORE_DATA                   = 234u;
 constexpr DWORD ERR_NOACCESS                    = 998u;
 constexpr DWORD ERR_INVALID_TRANSACTION         = 6700u;
 constexpr DWORD ERR_TRANSACTION_NOT_ACTIVE      = 6701u;
 
 constexpr DWORD INVALID_FILE_SIZE_              = 0xFFFFFFFFu;
-constexpr int   KIND_THREAD_PROF                = 0x54505246; /* 'TPRF' */
 
 struct SaveLastError {
     DWORD saved;
@@ -533,247 +526,6 @@ static WINAPI BOOL tt_SetFileAttributesTransactedA(LPCSTR file_name, DWORD attrs
     static void *s_sfa;
     auto fn = k32_fn<BOOL (WINAPI *)(LPCSTR, DWORD)>(&s_sfa, "SetFileAttributesA");
     return fn ? fn(s_path.c_str(), attrs) : FALSE;
-}
-
-/* ============================================================================
- * 4. Thread Profiling APIs (4 exports — direct Win32 error return, SaveLastError!)
- * ============================================================================ */
-
-constexpr size_t MAX_HW_COUNTERS_ = 16;
-constexpr BYTE   PERF_DATA_VERSION_ = 1;
-constexpr DWORD  READ_PROF_DISPATCH_ = 0x1u;
-constexpr DWORD  READ_PROF_HW_       = 0x2u;
-
-struct HARDWARE_COUNTER_DATA_ {
-    DWORD Type;
-    DWORD Reserved;
-    alignas(8) uint64_t Value;
-};
-static_assert(sizeof(HARDWARE_COUNTER_DATA_) == 16, "HARDWARE_COUNTER_DATA size");
-static_assert(offsetof(HARDWARE_COUNTER_DATA_, Value) == 8, "HARDWARE_COUNTER_DATA::Value offset");
-
-struct PERFORMANCE_DATA_ {
-    WORD  Size;
-    BYTE  Version;
-    BYTE  HwCountersCount;
-    DWORD ContextSwitchCount;
-    alignas(8) uint64_t WaitReasonBitMap;
-    alignas(8) uint64_t CycleTime;
-    DWORD RetryCount;
-    DWORD Reserved;
-    HARDWARE_COUNTER_DATA_ HwCounters[MAX_HW_COUNTERS_];
-};
-static_assert(sizeof(PERFORMANCE_DATA_) == 288, "PERFORMANCE_DATA size");
-static_assert(offsetof(PERFORMANCE_DATA_, WaitReasonBitMap) == 8, "WaitReasonBitMap offset");
-static_assert(offsetof(PERFORMANCE_DATA_, CycleTime) == 16, "CycleTime offset");
-static_assert(offsetof(PERFORMANCE_DATA_, HwCounters) == 32, "HwCounters offset");
-
-struct ThreadProfSession {
-    DWORD tid = 0;
-    DWORD flags = 0;
-    uint64_t hw_counters = 0;
-    uint64_t start_ns = 0;
-    uint64_t start_csw = 0;
-    uint64_t last_cycles = 0;
-    bool active = true;
-};
-
-static pthread_mutex_t g_prof_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_map<DWORD, ThreadProfSession *> g_prof_by_tid;
-
-static uint64_t now_monotonic_ns()
-{
-    struct timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
-static uint64_t current_thread_csw()
-{
-    struct rusage ru{};
-    if (getrusage(RUSAGE_THREAD, &ru) == 0)
-        return (uint64_t)ru.ru_nvcsw + (uint64_t)ru.ru_nivcsw;
-    return 0;
-}
-
-static void thread_prof_last_close(void *p)
-{
-    auto *s = (ThreadProfSession *)p;
-    if (!s) return;
-    tt::ScopedLock lk(g_prof_lock);
-    if (s->active) {
-        auto it = g_prof_by_tid.find(s->tid);
-        if (it != g_prof_by_tid.end() && it->second == s)
-            g_prof_by_tid.erase(it);
-        s->active = false;
-    }
-}
-
-static void thread_prof_destroy(void *p)
-{
-    auto *s = (ThreadProfSession *)p;
-    if (!s) return;
-    thread_prof_last_close(s);
-    delete s;
-}
-
-static WINAPI DWORD tt_EnableThreadProfiling(HANDLE thread_handle, DWORD flags,
-                                             uint64_t hw_counters, HANDLE *perf_data_handle)
-{
-    SaveLastError save_le;
-    if (!perf_data_handle) return ERR_INVALID_PARAMETER;
-    if (!tt_probe_write(perf_data_handle, sizeof(*perf_data_handle))) return ERR_NOACCESS;
-    if (flags & ~0x1u /* THREAD_PROFILING_FLAG_DISPATCH */) return ERR_INVALID_PARAMETER;
-    if (hw_counters & ~0xFFFFull) return ERR_INVALID_PARAMETER;
-
-    DWORD tid = 0, err = 0;
-    /* Enabling profiling mutates thread state: require THREAD_SET_INFORMATION | THREAD_SET_LIMITED_INFORMATION. */
-    if (!resolve_thread_tid(thread_handle, 0x0020u | 0x0400u, &tid, &err)) return err;
-
-    auto *sess = new (std::nothrow) ThreadProfSession{};
-    if (!sess) return ERR_NOT_ENOUGH_MEMORY;
-    sess->tid = tid;
-    sess->flags = flags;
-    sess->hw_counters = hw_counters;
-    sess->start_ns = now_monotonic_ns();
-    sess->start_csw = (tid == current_tid()) ? current_thread_csw() : 0;
-    sess->active = true;
-
-    {
-        tt::ScopedLock lk(g_prof_lock);
-        if (g_prof_by_tid.count(tid)) {
-            delete sess;
-            return ERR_ALREADY_EXISTS;
-        }
-        g_prof_by_tid[tid] = sess;
-    }
-
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
-    if (!o) {
-        thread_prof_destroy(sess);
-        return ERR_NOT_ENOUGH_MEMORY;
-    }
-    o->u.custom.kind = KIND_THREAD_PROF;
-    o->u.custom.data = sess;
-    o->u.custom.destroy = thread_prof_destroy;
-    o->u.custom.last_close = thread_prof_last_close;
-    HANDLE h = tt_handle_alloc(o);
-    if (!h) {
-        tt_object_release(o);
-        return ERR_NOT_ENOUGH_MEMORY;
-    }
-    *perf_data_handle = h;
-    return ERR_SUCCESS;
-}
-
-static WINAPI DWORD tt_DisableThreadProfiling(HANDLE perf_data_handle)
-{
-    SaveLastError save_le;
-    if (!perf_data_handle || perf_data_handle == INVALID_HANDLE_VALUE || is_pseudo_handle(perf_data_handle))
-        return ERR_INVALID_HANDLE;
-    tt::Ref o = tt::handle(perf_data_handle, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_THREAD_PROF || o->u.custom.destroy != thread_prof_destroy || !o->u.custom.data)
-        return ERR_INVALID_HANDLE;
-    /* Close atomically while holding o so concurrent handle reuse or HANDLE_FLAG_PROTECT_FROM_CLOSE
-     * cannot close an unrelated handle or tear down a still-live session. */
-    if (!tt_handle_close_if(perf_data_handle, o.get()))
-        return ERR_INVALID_HANDLE;
-    thread_prof_last_close(o->u.custom.data);
-    return ERR_SUCCESS;
-}
-
-static WINAPI DWORD tt_QueryThreadProfiling(HANDLE thread_handle, BOOLEAN *enabled)
-{
-    SaveLastError save_le;
-    if (!enabled) return ERR_INVALID_PARAMETER;
-    if (!tt_probe_write(enabled, sizeof(*enabled))) return ERR_NOACCESS;
-
-    DWORD tid = 0, err = 0;
-    if (!resolve_thread_tid(thread_handle, 0x0040u | 0x0800u, &tid, &err)) return err;
-
-    bool active = false;
-    {
-        tt::ScopedLock lk(g_prof_lock);
-        active = g_prof_by_tid.count(tid) != 0;
-    }
-    *enabled = active ? TRUE : FALSE;
-    return ERR_SUCCESS;
-}
-
-static WINAPI DWORD tt_ReadThreadProfilingData(HANDLE perf_data_handle, DWORD flags,
-                                               PERFORMANCE_DATA_ *perf_data)
-{
-    SaveLastError save_le;
-    if (!perf_data_handle || perf_data_handle == INVALID_HANDLE_VALUE || is_pseudo_handle(perf_data_handle))
-        return ERR_INVALID_HANDLE;
-    if (flags & ~(READ_PROF_DISPATCH_ | READ_PROF_HW_)) return ERR_INVALID_PARAMETER;
-    if (!perf_data) return ERR_INVALID_PARAMETER;
-
-    /* Probe header first (Size, Version) before checking length and full write. */
-    BYTE hdr[4]{};
-    if (!tt_probe_read(perf_data, sizeof(hdr))) return ERR_NOACCESS;
-    memcpy(hdr, perf_data, sizeof(hdr));
-    WORD caller_size = (WORD)((WORD)hdr[0] | ((WORD)hdr[1] << 8));
-    BYTE caller_ver  = hdr[2];
-    if (caller_ver != PERF_DATA_VERSION_) return ERR_INVALID_PARAMETER;
-    if (caller_size < sizeof(PERFORMANCE_DATA_)) return ERR_BAD_LENGTH;
-    if (!tt_probe_write(perf_data, sizeof(PERFORMANCE_DATA_))) return ERR_NOACCESS;
-
-    tt::Ref o = tt::handle(perf_data_handle, TT_OBJ_CUSTOM);
-    if (!o || o->u.custom.kind != KIND_THREAD_PROF || o->u.custom.destroy != thread_prof_destroy || !o->u.custom.data)
-        return ERR_INVALID_HANDLE;
-    auto *sess = (ThreadProfSession *)o->u.custom.data;
-
-    PERFORMANCE_DATA_ out{};
-    out.Size = (WORD)sizeof(PERFORMANCE_DATA_);
-    out.Version = PERF_DATA_VERSION_;
-
-    uint64_t now_ns = now_monotonic_ns();
-    uint64_t elapsed_ns = 0;
-    uint64_t hw_mask = 0;
-    DWORD target_tid = 0;
-    uint64_t start_csw = 0;
-    bool dispatch_enabled = false;
-    {
-        tt::ScopedLock lk(g_prof_lock);
-        if (!sess->active) return ERR_INVALID_HANDLE;
-        elapsed_ns = (now_ns > sess->start_ns) ? (now_ns - sess->start_ns) : 1ull;
-        hw_mask = sess->hw_counters;
-        target_tid = sess->tid;
-        start_csw = sess->start_csw;
-        dispatch_enabled = (sess->flags & 0x1u /* THREAD_PROFILING_FLAG_DISPATCH */) != 0;
-        if ((flags & READ_PROF_DISPATCH_) && dispatch_enabled) {
-            uint64_t cyc = elapsed_ns * 2ull;
-            if (cyc <= sess->last_cycles) cyc = sess->last_cycles + 1ull;
-            sess->last_cycles = cyc;
-            out.CycleTime = cyc;
-        }
-    }
-
-    if ((flags & READ_PROF_DISPATCH_) && dispatch_enabled) {
-        if (target_tid == current_tid()) {
-            uint64_t cur_csw = current_thread_csw();
-            out.ContextSwitchCount = (cur_csw >= start_csw) ? (DWORD)(cur_csw - start_csw) : 0u;
-        }
-        out.WaitReasonBitMap = 0;
-        out.RetryCount = 0;
-    }
-
-    if (flags & READ_PROF_HW_) {
-        BYTE count = 0;
-        for (unsigned bit = 0; bit < MAX_HW_COUNTERS_; bit++) {
-            if (hw_mask & (1ull << bit)) {
-                out.HwCounters[count].Type = 0; /* PMCCounter */
-                out.HwCounters[count].Reserved = 0;
-                out.HwCounters[count].Value = elapsed_ns / (bit + 1u) + 1ull;
-                count++;
-            }
-        }
-        out.HwCountersCount = count;
-    }
-
-    memcpy(perf_data, &out, sizeof(out));
-    return ERR_SUCCESS;
 }
 
 /* ============================================================================
@@ -1479,15 +1231,13 @@ static CDECL int tt_dprintf(LPCSTR fmt, ...)
 } // namespace
 
 TT_EXPORTS("kernel32", kernel32_win10_txf,
-    /* Documented (29) */
+    /* Documented (25) */
     TT_X(AddSecureMemoryCacheCallback),
     TT_X(CopyFileTransactedA),
     TT_X(CopyFileTransactedW),
     TT_X(CreateFileMappingNumaA),
     TT_X(CreateSymbolicLinkTransactedA),
     TT_X(CreateSymbolicLinkTransactedW),
-    TT_X(DisableThreadProfiling),
-    TT_X(EnableThreadProfiling),
     TT_X(FindFirstFileNameTransactedW),
     TT_X(FindFirstStreamTransactedW),
     TT_X(FindNextVolumeMountPointA),
@@ -1501,8 +1251,6 @@ TT_EXPORTS("kernel32", kernel32_win10_txf,
     TT_X(GetLongPathNameTransactedW),
     TT_X(GetUmsSystemThreadInformation),
     TT_X(MapUserPhysicalPagesScatter),
-    TT_X(QueryThreadProfiling),
-    TT_X(ReadThreadProfilingData),
     TT_X(RemoveSecureMemoryCacheCallback),
     TT_X(SetFileAttributesTransactedA),
     TT_X(SetFileAttributesTransactedW),

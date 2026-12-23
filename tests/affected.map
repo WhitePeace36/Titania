@@ -9169,3 +9169,7 @@ src/kernel32_more.cpp          ^test_segment_registers_1440\b
 src/process_suspend.cpp      ^test_suspend_after_unwind_1440\b
 src/seh_host_unwind.cpp     ^(test_suspend_after_unwind_1440|test_hunt5_boundary)\b
 tests/test_suspend_after_unwind_1440.c ^test_suspend_after_unwind_1440\b
+src/thread_profiling.cpp       ^(test_thread_profiling_1440|kernel32_win10_txf_543|export_parity|builtin)\b
+src/thread_times.h             ^(test_thread_profiling_1440|test_thread_times_1440)\b
+src/ntdll.cpp                  ^test_thread_profiling_1440\b
+tests/test_thread_profiling_1440.c ^test_thread_profiling_1440\b
