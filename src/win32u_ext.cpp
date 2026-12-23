@@ -2029,8 +2029,11 @@ static WINAPI NTSTATUS tt_NtUserBuildNameList(HANDLE winsta, ULONG size, W32_NAM
         if (fn) fn(w32_collect_name_cb, (LPARAM)&names);
     } else {
         W32_FN(BOOL, "user32", EnumDesktopsW, HANDLE, BOOL (WINAPI *)(WCHAR *, LPARAM), LPARAM);
-        if (!fn || !fn(winsta, w32_collect_name_cb, (LPARAM)&names))
+        DWORD err = tt_get_last_error();
+        tt_set_last_error(0);
+        if (!fn || (!fn(winsta, w32_collect_name_cb, (LPARAM)&names) && tt_get_last_error()))   /* FALSE without an error: no desktops */
             return W32_ST_INVALID_HANDLE;
+        tt_set_last_error(err);
     }
     size_t total_chars = 0;
     for (const auto &s : names) total_chars += s.size() + 1;

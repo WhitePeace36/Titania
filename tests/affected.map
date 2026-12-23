@@ -6992,6 +6992,8 @@ src/seh.cpp                    ^test_hunt5_vm_sync\b
 src/cursoricon.cpp             ^test_hunt5_vm_sync\b
 src/debugapi.cpp               ^test_hunt5_vm_sync\b
 src/kernel32_ext.cpp           ^test_hunt5_vm_sync\b
+src/kernel32_ext.cpp           ^export_parity\b
+src/user32_misc.cpp            ^export_parity\b
 src/kernel32_sysinfo.cpp       ^test_hunt5_vm_sync\b
 src/kernel32.cpp               ^test_hunt5_vm_sync\b
 src/process_thread.cpp         ^test_hunt5_vm_sync\b

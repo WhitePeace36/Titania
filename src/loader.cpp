@@ -2189,6 +2189,12 @@ static void for_each_named_forwarder(const char *lname, F &&fn)
     for (size_t i = lo; i < sizeof eat_fwd_named / sizeof *eat_fwd_named && !strcmp(eat_fwd_named[i].dll, lname); i++)
         fn(eat_fwd_named[i].name);
 }
+static const struct { const char *sym, *fwd; } user32_fwds[] = {
+    { "DefWindowProcA", "NTDLL.NtdllDefWindowProc_A" },
+    { "DefWindowProcW", "NTDLL.NtdllDefWindowProc_W" },
+    { "DefDlgProcA",    "NTDLL.NtdllDialogWndProc_A" },
+    { "DefDlgProcW",    "NTDLL.NtdllDialogWndProc_W" },
+};
 static const char *export_forwarder(const char *lname, const char *name, char *buf, size_t bufsz)
 {
     /* Real Windows kernel32/kernelbase -> NTDLL threadpool forwarders (src/threadpool.cpp TP_ALIAS):
@@ -2288,19 +2294,11 @@ static const char *export_forwarder(const char *lname, const char *name, char *b
         if (!strcmp(name, "WakeByAddressSingle")) return "NTDLL.RtlWakeAddressSingle";
         if (!strcmp(name, "WakeByAddressAll")) return "NTDLL.RtlWakeAddressAll";
         if (k32_ntdll_name(name) && strcmp(name, "Wow64Transition")) return join_str(buf, bufsz, "NTDLL.", name);
-#if TT_64
     } else if (!strcmp(lname, "user32")) {
-        /* Real Windows x64 user32 -> NTDLL default window/dialog proc forwarders: keeps
+        /* Real Windows user32 -> NTDLL default window/dialog proc forwarders: keeps
          * GetProcAddress(user32, "DefWindowProc*") == GetProcAddress(ntdll, "NtdllDefWindowProc_*").
-         * On 32-bit Windows these are direct user32 exports (user32:class:1033). */
-        static const struct { const char *sym, *fwd; } fwds[] = {
-            { "DefWindowProcA", "NTDLL.NtdllDefWindowProc_A" },
-            { "DefWindowProcW", "NTDLL.NtdllDefWindowProc_W" },
-            { "DefDlgProcA",    "NTDLL.NtdllDialogWndProc_A" },
-            { "DefDlgProcW",    "NTDLL.NtdllDialogWndProc_W" },
-        };
-        for (const auto &e : fwds) if (!strcmp(name, e.sym)) return e.fwd;
-#endif
+         * (x86: the file's; the loaded module's are replaced by the address, user32_unforward) */
+        for (const auto &e : user32_fwds) if (!strcmp(name, e.sym)) return e.fwd;
     } else if (!strcmp(lname, "shlwapi")) {
         if (!strcmp(name, "DelayLoadFailureHook")) return "KERNEL32.DelayLoadFailureHook";
         if (!strcmp(name, "_SHGetInstanceExplorer")) return "SHCORE.GetProcessReference";
@@ -3378,6 +3376,36 @@ static void patch_reloc_header(uint8_t *page0, uint32_t reloc_bytes)
             __atomic_store_n(&sec[i].VirtualSize, reloc_bytes, __ATOMIC_RELEASE);
 }
 #endif
+#ifndef __x86_64__
+static void lazy_dir_ensure(lazy_dir &d, bool relay);
+/* the slot of `name` in the export directory at `dir` (mapped at `dir_rva`) */
+static uint32_t *eat_slot(uint8_t *dir, uint32_t dir_rva, const char *name)
+{
+    const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)dir;
+    uint8_t *base = dir - dir_rva;
+    const uint32_t *names = (const uint32_t *)(const void *)(base + ed->AddressOfNames);
+    for (DWORD i = 0; i < ed->NumberOfNames; i++)
+        if (!strcmp((const char *)(base + names[i]), name))
+            return (uint32_t *)(void *)(base + ed->AddressOfFunctions) + ((const uint16_t *)(const void *)(base + ed->AddressOfNameOrdinals))[i];
+    return nullptr;
+}
+/* The loaded 32-bit user32 has no forwarders, unlike its file: ntdll's addresses stand there (Wine's user32:class
+ * test_wndproc_forwards; GetProcAddress of both names is equal on 26100 x86, own-tests export_parity:174) */
+static void user32_unforward(lazy_dir &d, uint8_t *dir, bool relay)
+{
+    for (int i = 0; i < lazy_dir_count; i++) {
+        lazy_dir &nt = lazy_dirs[i];
+        if (strcmp(nt.lname, "ntdll")) continue;
+        lazy_dir_ensure(nt, relay);
+        for (const auto &e : user32_fwds) {
+            uint32_t *slot = eat_slot(dir, d.layout.dir_rva, e.sym);
+            const uint32_t *to = eat_slot(nt.base + nt.layout.dir_rva, nt.layout.dir_rva, e.fwd + strlen("NTDLL."));
+            if (slot && to) *slot = (uint32_t)(uintptr_t)(nt.base + *to) - (uint32_t)(uintptr_t)d.base;
+        }
+        return;
+    }
+}
+#endif
 static void lazy_dir_build(lazy_dir &d, bool relay = false)
 {
     const builtin_layout &L = d.layout;
@@ -3412,6 +3440,9 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
                             nullptr
 #endif
                             );
+#ifndef __x86_64__
+    if (ok && !strcmp(d.lname, "user32")) user32_unforward(d, dir, relay);
+#endif
     /* the table, then .pdata/.reloc, then the thunks: whoever reads an RVA finds its thunk in place, and the thunk its function.
      * Both x86-64 and i386 .data sections are declared writable (IMAGE_SCN_MEM_WRITE), so keep d.table PROT_READ | PROT_WRITE. */
     constexpr int table_prot = PROT_READ | PROT_WRITE;
@@ -3435,7 +3466,7 @@ static void lazy_dir_build(lazy_dir &d, bool relay = false)
         if (L.reloc_span != 0) mprotect(d.base + L.reloc_rva, L.reloc_span, PROT_READ);
     }
 }
-static void lazy_dir_ensure(lazy_dir &d, bool relay = false)
+static void lazy_dir_ensure(lazy_dir &d, bool relay)
 {
     int st = __atomic_load_n(&d.state, __ATOMIC_ACQUIRE);
     if (st == 2) return;
