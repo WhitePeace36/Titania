@@ -674,7 +674,9 @@ static void test_utilities(void *ro_page, void *guard_page)
         initSz.QuadPart = 4096;
         CHECKX(fnCreateSection(&hFsec, SECTION_ALL_ACCESS, NULL, &initSz, PAGE_READWRITE, SEC_COMMIT, hf), ST_SUCCESS);
         sz.QuadPart = -1;
-        CHECKX(fnExtendSec(hFsec, &sz), ST_INVALID_PARAMETER);
+        /* C0000040 (STATUS_SECTION_TOO_BIG), size kept: sweep116_win26100_{x64,x86}.tsv:670 q1440.extend.NtExtendSection.minus1 */
+        CHECKX(fnExtendSec(hFsec, &sz), (NTSTATUS)0xC0000040);
+        CHECKX(sz.QuadPart == -1, 1);
         sz.QuadPart = 1024;
         CHECKX(fnExtendSec(hFsec, &sz), ST_SUCCESS);
         CHECKX(sz.QuadPart, 4096);
